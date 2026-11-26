@@ -1,0 +1,167 @@
+// `Stream.set_cancel`, `Listener.set_cancel`, `fiber.wait_readable_or` / `wait_writable_or`: a fiber parked on
+// a never-ready socket also parks on a `Cancel`; another fiber cancels it and the wait ends (`Cancelled`, or
+// `Err(Interrupted)` for read/accept), freeing the descriptor's waiter slot (a later wait is not
+// `AlreadyExists`).  No sleeps: the canceller yields, and the outcome is the same if it runs before the park.
+// expect-output:
+// ready: Ready
+// cancelled wait: Cancelled, slot free
+// parked read: Interrupted
+// parked accept: Interrupted
+// writable_or on a free socket: Ready
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.fiber.Woke
+import std.io
+import std.io.IoError
+import std.net
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.fmt
+import std.sync.Cancel
+import std.sync.Channel
+import std.time.Duration
+
+fn pair(n: &net.Net) IoError!(TcpStream, Conn) {
+    var l = TcpListener.bind(n, "127.0.0.1:0")?
+    errdefer l.close()
+    let addr = l.local_addr()?
+    let client = TcpStream.connect(n, addr)?
+    errdefer client.close()
+    let raw = l.accept()?
+    l.close()
+    match Conn.from(raw) {
+        Ok(c) => Ok((client, c)),
+        Err((e, back)) => {
+            back.close()
+            client.close()
+            Err(e)
+        },
+    }
+}
+
+fn yield_a_few() void {
+    var i: u32 = 0
+    while i < 3 {
+        fiber.yield_now()
+        i += 1
+    }
+}
+
+fn test_ready_and_cancelled(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    let (var peer, var server) = pair(env.net())?
+    errdefer peer.close()
+    errdefer server.close()
+    defer var ch = Channel(u8).unbounded(env.allocator())
+    let c = Cancel.of(&ch)
+    peer.write_all("x")?
+    let ready = fiber.wait_readable_or(Conn, &server, c, None)?
+    w.print("ready: {}\n", if ready is Woke.Ready { "Ready" } else { "Cancelled" })?
+    var buf: [4]u8 = [0u8] ** 4
+    let _ = server.read(&mut buf)?
+
+    let waiter = s.spawn_or_defer(65536, fn |&server, c| () bool {
+        fiber.wait_readable_or(Conn, &server, c, None) is Ok(Woke.Cancelled)
+    })
+    let canceller = s.spawn_or_defer(65536, fn |c| () bool {
+        yield_a_few()
+        c.cancel()
+        true
+    })
+    let got = waiter.join()
+    let _ = canceller.join()
+    let probe = s.spawn_or_defer(65536, fn |&server| () bool {
+        fiber.wait_readable_timeout(Conn, &server, Duration.ZERO) is Err(IoError.WouldBlock)
+    })
+    let slot_free = probe.join()
+    w.print(
+        "cancelled wait: {}\n",
+        if got and slot_free { "Cancelled, slot free" } else { "FAIL" },
+    )?
+    peer.close()
+    server.close()
+    Ok({})
+}
+
+fn test_parked_read(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    defer var ch = Channel(u8).unbounded(env.allocator())
+    let (peer, var server) = pair(env.net())?
+    errdefer peer.close()
+    errdefer server.close()
+    let c = Cancel.of(&ch)
+    server.set_cancel(Some(c))
+    let reader = s.spawn_or_defer(65536, fn |&mut server| () bool {
+        var buf: [4]u8 = [0u8] ** 4
+        server.read(&mut buf) is Err(IoError.Interrupted)
+    })
+    let canceller = s.spawn_or_defer(65536, fn |c| () bool {
+        yield_a_few()
+        c.cancel()
+        true
+    })
+    let ok = reader.join()
+    let _ = canceller.join()
+    w.print("parked read: {}\n", if ok { "Interrupted" } else { "FAIL" })?
+    peer.close()
+    server.close()
+    Ok({})
+}
+
+fn test_parked_accept(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    defer var ch = Channel(u8).unbounded(env.allocator())
+    var l = Listener.bind(env.net(), "127.0.0.1:0")?
+    errdefer l.close()
+    let c = Cancel.of(&ch)
+    l.set_cancel(Some(c))
+    let acceptor = s.spawn_or_defer(65536, fn |&mut l| () bool {
+        match l.accept() {
+            Ok(conn) => {
+                conn.close()
+                false
+            },
+            Err(e) => e is IoError.Interrupted,
+        }
+    })
+    let canceller = s.spawn_or_defer(65536, fn |c| () bool {
+        yield_a_few()
+        c.cancel()
+        true
+    })
+    let ok = acceptor.join()
+    let _ = canceller.join()
+    w.print("parked accept: {}\n", if ok { "Interrupted" } else { "FAIL" })?
+    l.close()
+    Ok({})
+}
+
+fn test_writable_ready(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    let (peer, server) = pair(env.net())?
+    errdefer peer.close()
+    errdefer server.close()
+    defer var ch = Channel(u8).unbounded(env.allocator())
+    let c = Cancel.of(&ch)
+    let r = fiber.wait_writable_or(Conn, &server, c, None)?
+    w.print("writable_or on a free socket: {}\n", if r is Woke.Ready { "Ready" } else { "FAIL" })?
+    peer.close()
+    server.close()
+    Ok({})
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    test_ready_and_cancelled(env, &s, w)?
+    test_parked_read(env, &s, w)?
+    test_parked_accept(env, &s, w)?
+    test_writable_ready(env, &s, w)?
+    s.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, &mut out)
+    env.finish()
+    r
+}

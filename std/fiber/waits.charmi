@@ -222,13 +222,14 @@ pub fn Stream(comptime S: Transport) type {
         stream: S,
         timeout: ?Duration,
         until: ?Until,
+        cancel: ?sync.Cancel,
 
         /// The connection of `stream`, switched to non-blocking mode; on
         /// failure the stream comes back.
         pub fn from(stream: S) (IoError, S)!Self {
             var s = stream
             match s.set_nonblocking(true) {
-                Ok(_) => Ok(Self { stream: s, timeout: None, until: None }),
+                Ok(_) => Ok(Self { stream: s, timeout: None, until: None, cancel: None }),
                 Err(e) => Err((e, s)),
             }
         }
@@ -248,6 +249,10 @@ pub fn Stream(comptime S: Transport) type {
                 None => None,
             }
         }
+
+        /// A stop for every wait of `read` and `write` (None: none): once `c` is cancelled, a parked or
+        /// would-block call ends with `Err(IoError.Interrupted)`.  Fibers park on the socket and the cancel at once.
+        pub fn set_cancel(self: &mut Self, c: ?sync.Cancel) void { self.cancel = c }
 
         // The longest the next wait may take: the timeout, cut to what is left before the deadline
         // (`Err(WouldBlock)` once it has passed).
@@ -269,9 +274,10 @@ pub fn Stream(comptime S: Transport) type {
             let limit = limit_of(wait)
             loop {
                 match self.stream.read(buf) {
-                    Err(IoError.WouldBlock) => wait_fd(
+                    Err(IoError.WouldBlock) => wait_fd_cancel(
                         self.stream.raw_fd(),
                         Interest.READABLE,
+                        self.cancel,
                         deadline,
                         limit,
                     )?,
@@ -288,9 +294,10 @@ pub fn Stream(comptime S: Transport) type {
             let limit = limit_of(wait)
             loop {
                 match self.stream.write(buf) {
-                    Err(IoError.WouldBlock) => wait_fd(
+                    Err(IoError.WouldBlock) => wait_fd_cancel(
                         self.stream.raw_fd(),
                         Interest.WRITABLE,
+                        self.cancel,
                         deadline,
                         limit,
                     )?,
@@ -327,7 +334,7 @@ pub fn Stream(comptime S: Transport) type {
 
         /// The stream, back in blocking mode.
         pub fn into_inner(self: Self) S {
-            let Self { stream, timeout: _, until: _ } = self
+            let Self { stream, timeout: _, until: _, cancel: _ } = self
             var s = stream
             let _ = s.set_nonblocking(false)
             s
@@ -336,7 +343,7 @@ pub fn Stream(comptime S: Transport) type {
         /// Closes the connection.
         @release
         pub fn close(self: Self) void {
-            let Self { stream, timeout: _, until: _ } = self
+            let Self { stream, timeout: _, until: _, cancel: _ } = self
             stream.close()
         }
     }
@@ -355,6 +362,7 @@ pub const RfcommConn = Stream(net.RfcommStream)
 /// arrives.  Linear.
 pub const Listener = @satisfies(Source) linear struct {
     inner: net.TcpListener,
+    cancel: ?sync.Cancel,
 
     /// Binds `addr` ("127.0.0.1:8080", port 0 for any free one) and listens
     /// for fibers: `net.TcpListener.bind` and `from` in one call.
@@ -373,10 +381,14 @@ pub const Listener = @satisfies(Source) linear struct {
     pub fn from(l: net.TcpListener) (IoError, net.TcpListener)!Listener {
         var x = l
         match x.set_nonblocking(true) {
-            Ok(_) => Ok(Listener { inner: x }),
+            Ok(_) => Ok(Listener { inner: x, cancel: None }),
             Err(e) => Err((e, x)),
         }
     }
+
+    /// A stop for `accept` (None: none): once `c` is cancelled, a parked or would-block `accept` ends with
+    /// `Err(IoError.Interrupted)`.  Fibers park on the socket and the cancel at once.
+    pub fn set_cancel(self: &mut Self, c: ?sync.Cancel) void { self.cancel = c }
 
     /// Accepts a connection, parking until one is pending.  Running out of
     /// descriptors is `Err(Os(EMFILE))` (or ENFILE) at once: level-triggered
@@ -394,9 +406,10 @@ pub const Listener = @satisfies(Source) linear struct {
                         },
                     }
                 },
-                Err(IoError.WouldBlock) => wait_fd(
+                Err(IoError.WouldBlock) => wait_fd_cancel(
                     self.inner.raw_fd(),
                     Interest.READABLE,
+                    self.cancel,
                     None,
                     None,
                 )?,
@@ -413,7 +426,7 @@ pub const Listener = @satisfies(Source) linear struct {
 
     /// The listener, back in blocking mode.
     pub fn into_inner(self: Self) net.TcpListener {
-        let Listener { inner } = self
+        let Listener { inner, cancel: _ } = self
         var l = inner
         let _ = l.set_nonblocking(false)
         l
@@ -422,7 +435,7 @@ pub const Listener = @satisfies(Source) linear struct {
     /// Closes the listener.
     @release
     pub fn close(self: Self) void {
-        let Listener { inner } = self
+        let Listener { inner, cancel: _ } = self
         inner.close()
     }
 }
@@ -487,7 +500,7 @@ fn finish_connect(comptime S: Connecting, stream: S, t: ?Duration) IoError!Strea
             return Err(e)
         },
     }
-    Ok(Stream(S) { stream: s, timeout: None, until: None })
+    Ok(Stream(S) { stream: s, timeout: None, until: None, cancel: None })
 }
 
 /// A queue other threads and fibers send to and a fiber receives from: now
@@ -536,7 +549,7 @@ pub(package) fn select(
     comptime T: type,
     rx: &mut sync.Receiver(T),
 ) IoError!Selected(T) {
-    select_on(S, src, T, rx.source(), None)
+    select_on(S, src, Interest.READABLE, T, rx.source(), None)
 }
 
 /// As `select`, waiting at most `t`: `Err(WouldBlock)` when neither the
@@ -548,7 +561,7 @@ pub(package) fn select_timeout(
     rx: &mut sync.Receiver(T),
     t: Duration,
 ) IoError!Selected(T) {
-    select_on(S, src, T, rx.source(), Some(t))
+    select_on(S, src, Interest.READABLE, T, rx.source(), deadline_of(Some(t)))
 }
 
 /// As `select_timeout` (no timeout when `t` is None), on a `Consumer` view:
@@ -562,16 +575,18 @@ pub(package) fn select_consumer(
     c: &sync.Consumer(T),
     t: ?Duration,
 ) IoError!Selected(T) {
-    select_on(S, src, T, c.source(), t)
+    select_on(S, src, Interest.READABLE, T, c.source(), deadline_of(t))
 }
 
-// `select` on the channel `chan` (None: a closed view), until the timeout `t`.
+// `select` on the channel `chan` (None: a closed view) and `src` becoming ready for `interest`, until the
+// scheduler-clock `deadline` (ns).
 fn select_on(
     comptime S: Source,
     src: &S,
+    interest: Interest,
     comptime T: type,
     chan: ?&sync.Channel(T),
-    t: ?Duration,
+    deadline: ?u64,
 ) IoError!Selected(T) {
     let Some(ch) = chan else { return Ok(Selected(T).Closed) }
     var w = sync.Waiter.here()
@@ -582,20 +597,20 @@ fn select_on(
     let fd = Fd { fd: src.raw_fd() }
     let Some((st, f)) = current_fiber() else {
         ch.delist(&mut w)
-        wait_off_fiber(fd.fd, Interest.READABLE, None, Some(Duration.ZERO))?
+        wait_off_fiber(fd.fd, interest, None, Some(Duration.ZERO))?
         return Ok(Selected(T).Readable)
     }
     // SAFETY: `f` is the running fiber of `st`; `w` is delisted before
     // `select` returns.
     unsafe {
-        if io_register(st, fd.fd, Interest.READABLE, f) is Err(e) {
+        if io_register(st, fd.fd, interest, f) is Err(e) {
             ch.delist(&mut w)
             return Err(e)
         }
-        let got = park_selected(T, ch, &mut w, st, f, deadline_of(t))
+        let got = park_selected(T, ch, &mut w, st, f, deadline)
         // The descriptor was registered here, so this cannot fail while it
         // is open; a value already taken is not dropped for its error.
-        let _ = io_unregister(st, fd.fd, Interest.READABLE, f)
+        let _ = io_unregister(st, fd.fd, interest, f)
         got.ok_or(IoError.WouldBlock)
     }
 }
@@ -653,6 +668,69 @@ unsafe fn park_selected(
                 return None
             }
         }
+    }
+}
+
+/// How a `wait_readable_or` / `wait_writable_or` ended.
+pub const Woke = enum {
+    /// The descriptor is ready.
+    Ready,
+    /// The `Cancel` fired first (a normal stop, not an error).
+    Cancelled,
+}
+
+// Waits for `src` to be ready for `interest`, `c` to be cancelled or the scheduler-clock `deadline` (ns)
+// to pass (`Err(WouldBlock)`).  On a fiber it parks on the descriptor and the cancel's channel at once, as
+// `select`; off the fibers it looks once at each (`Err(WouldBlock)` if neither is ready).
+fn wait_or(
+    comptime S: Source,
+    src: &S,
+    interest: Interest,
+    c: sync.Cancel,
+    deadline: ?u64,
+) IoError!Woke {
+    match select_on(S, src, interest, u8, c.c.source(), deadline)? {
+        .Readable => Ok(Woke.Ready),
+        _ => Ok(Woke.Cancelled),
+    }
+}
+
+/// Waits until `src` is readable, `c` is cancelled (`Cancelled`) or `t` has passed (`Err(WouldBlock)`).
+/// One read wait per descriptor, as `wait_readable`.  Fibers park on both at once; off them it looks once.
+pub(package) fn wait_readable_or(
+    comptime S: Source,
+    src: &S,
+    c: sync.Cancel,
+    t: ?Duration,
+) IoError!Woke {
+    wait_or(S, src, Interest.READABLE, c, deadline_of(t))
+}
+
+/// As `wait_readable_or`, for writability.
+pub(package) fn wait_writable_or(
+    comptime S: Source,
+    src: &S,
+    c: sync.Cancel,
+    t: ?Duration,
+) IoError!Woke {
+    wait_or(S, src, Interest.WRITABLE, c, deadline_of(t))
+}
+
+// `wait_fd`, also ending when `cancel` (if any) fires: `Err(Interrupted)` then.  Off the fibers the
+// cancel is only looked at before the wait.
+fn wait_fd_cancel(
+    fd: i32,
+    interest: Interest,
+    cancel: ?sync.Cancel,
+    deadline: ?u64,
+    limit: ?Duration,
+) IoError!void {
+    let c = cancel ?? return wait_fd(fd, interest, deadline, limit)
+    if c.is_cancelled() { return Err(IoError.Interrupted) }
+    if current_fiber() is None { return wait_fd(fd, interest, deadline, limit) }
+    match wait_or(Fd, &Fd { fd: fd }, interest, c, deadline)? {
+        Woke.Ready => Ok(),
+        Woke.Cancelled => Err(IoError.Interrupted),
     }
 }
 
