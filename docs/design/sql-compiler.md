@@ -73,9 +73,12 @@ std/db/sql/parse/dml.charmi      INSERT, UPDATE, DELETE, upsert, RETURNING
 std/db/sql/resolve.charmi        scopes, names, did-you-mean
 std/db/sql/type.charmi           the typing walk; type/expr.charmi, type/call.charmi, type/select.charmi by area
 std/db/sql/render.charmi         canonical SQL through the dialect's quoting and placeholders
-std/db/sql/dialect.charmi        the Dialect interface, with_functions / with_features / named
+std/db/sql/dialect.charmi        the Dialect interface and its lookups; with_functions / with_features / named (unit 7)
+std/db/sql/signature.charmi      FnSig, OpSig, Kind, Rule, Nulls, affinity: how a dialect's tables are written
+std/db/sql/grammar.charmi        Keyword, Prec, Production: the shape of a generated grammar
 std/db/sql/sqlite.charmi         the SQLite dialect value; sqlite/functions.charmi (tables by family: core,
-                                 date, math, json, aggregate, window), sqlite/grammar.charmi (generated)
+                                 date, math, json, aggregate, window), sqlite/operators.charmi,
+                                 sqlite/grammar.charmi (generated)
 std/db/orm/*                     the schema, the macros, binders and row decoders: callers of std.db.sql
 ```
 
@@ -106,17 +109,17 @@ through one API: the same `db.query { .. }` checks against SQLite on a laptop an
 production; only the driver type changes, and a construct the target lacks is an error at its token.
 
 ```
-pub const Dialect = struct {
-    pub name: []u8,                         // "SQLite 3.54"
-    pub version: u32,                       // 3054001: grammar gates ("RIGHT JOIN needs SQLite >= 3.39")
-    pub functions: []FnSig,                 // name, arity, argument kinds, result rule, nullability rule, kind
-    pub operators: []OpSig,                 // spelling, precedence, operand and result kinds (`->>`, `||`, `@>`)
-    pub types: []TypeMap,                   // SQL type name <-> Kind, affinity, Charmi type
-    pub keywords: [][]u8,                   // reserved words (completion, quoting)
-    pub features: Features,                 // grammar switches: right_join, returning, upsert, window, filter, ..
-    pub quote_ident: fn([]u8) []u8,         // "name" | `name`
-    pub placeholder: fn(usize) []u8,        // ?1 | $1 | ?
-    pub hooks: Hooks,                       // grammar extensions: extra primary forms, FROM items, clauses
+pub const Dialect = struct {               // std/db/sql/dialect.charmi (unit 2)
+    pub name: []u8,                         // "SQLite"
+    pub version: u32,                       // 3054001: grammar gates ("RIGHT JOIN needs SQLite 3.39")
+    pub gates: []Gate,                      // Feature -> the version that has it (NEVER: not in this dialect)
+    pub grammar: Grammar,                   // generated: keywords (+ fallback to identifier), precedences, productions
+    pub functions: []FnSig,                 // name, arity, argument kinds, result rule, nullability rule, since, doc
+    pub operators: []OpSig,                 // spelling, grammar token (its precedence), operand and result kinds
+    pub types: Types,                       // declared type name -> affinity rules (Kind via kind_of)
+    pub quoting: Quoting,                   // "name" | `name`: data, so a comptime caller quotes (quote_ident)
+    pub placeholder: Placeholder,           // ?1 | $1 | ?: data (placeholder(d, n))
+    pub hooks: []Hook,                      // grammar beyond the shared parser's: site, lead word, production
 }
 ```
 
