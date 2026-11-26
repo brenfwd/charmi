@@ -1162,5 +1162,17 @@ class UniquePathTest(unittest.TestCase):
             self.assertTrue(os.path.exists(first) and os.path.exists(second))
 
 
+class PortableDefinitionGrepTest(unittest.TestCase):
+    def test_definition_pattern_avoids_gnu_only_word_boundary(self):
+        # BSD regcomp (macOS git grep -E) treats `\b` as literal `b`; word boundaries come from `git grep -w`.
+        pat = nav.definition_pattern("helper")
+        self.assertNotIn(r"\b", pat)
+        with unittest.mock.patch.object(nav.subprocess, "run",
+                                        return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            nav.definition_hits(ROOT, pat, [])
+        argv = run.call_args.args[0]
+        self.assertIn("-nEw", argv)
+
+
 if __name__ == "__main__":
     unittest.main()
