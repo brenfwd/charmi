@@ -23,6 +23,7 @@ import tools.debpkg
 import tools.packagemeta
 import tools.packager
 import tools.pkgcmd
+import tools.sdunit
 
 pub const USAGE: []u8 =
     \\usage: charmi package [--target T]... [--all-targets] [--format F,..] [--prebuilt FILE]
@@ -51,6 +52,14 @@ pub const USAGE: []u8 =
     \\    pass-env      = ["VAR"] variables passed to hooks besides PATH and HOME
     \\  Checksums are computed after the hooks.
     \\
+    \\  Services (charmi.toml `[package.service]`, every key optional): a Linux target gets
+    \\  lib/systemd/system/NAME.service (DynamicUser, StateDirectory and working directory
+    \\  /var/lib/NAME, Restart=on-failure, hardened, secrets from systemd credentials NAME.*)
+    \\  and an empty etc/NAME/NAME.env (0600); a .deb enables and starts it.  A macOS target
+    \\  gets share/NAME/NAME.plist (launchd).
+    \\    kind = "simple" | "notify" | "oneshot"    user = "dynamic" | "root" | NAME
+    \\    state = true    listen = "ADDR"    systemd = 252 + credentials = ["ID"] (before 254)
+    \\
 
 const OUT_DIR: []u8 = "target/package"
 const ARTIFACTS_DIR: []u8 = "target/release/artifacts"
@@ -68,6 +77,8 @@ const Run = struct {
     epoch: u64,
     prebuilt: ?[]u8,
     formats: packagemeta.Formats,
+    /// `[package.service]` (`present` false: no service files).
+    service: &sdunit.Service,
 }
 
 // The command line, after the command.
@@ -248,6 +259,43 @@ fn stage_docs(env: &Env, run: &Run, st: &mut packager.Staging) Abort!bool {
     Ok(true)
 }
 
+/// The service of `[package.service]` for `tgt`: on Linux the systemd unit and the empty secrets file
+/// `etc/NAME/NAME.env` (0600), on macOS the launchd plist.  A unit the build emitted itself is kept.
+fn stage_service(run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!bool {
+    if not run.service.present { return Ok(true) }
+    let alloc = st.names.alloc
+    defer var path = List(u8).init(alloc)
+    defer var text = List(u8).init(alloc)
+    if is_macos(tgt) {
+        sdunit.plist_path(run.name, &mut path)?
+        sdunit.plist_text(run.name, &mut text)?
+        return st.put(path.as_slice(), text.as_slice(), false)
+    }
+    if debpkg.arch_of(tgt).is_none() { return Ok(true) }
+    sdunit.unit_path(run.name, &mut path)?
+    if not is_staged(st, path.as_slice()) {
+        sdunit.unit_text(run.service, run.name, run.meta.description.as_slice(), &mut text)?
+        if not st.put(path.as_slice(), text.as_slice(), false)? { return Ok(false) }
+    }
+    path.clear()
+    sdunit.env_file_path(run.name, &mut path)?
+    if is_staged(st, path.as_slice()) { return Ok(true) }
+    st.put_mode(path.as_slice(), "", packager.MODE_PRIVATE)
+}
+
+fn is_macos(tgt: []u8) bool {
+    mem.index_of_slice(u8, tgt, "macos").is_some() or
+        mem.index_of_slice(u8, tgt, "darwin").is_some()
+}
+
+// Whether a file is staged at `path`.
+fn is_staged(st: &packager.Staging, path: []u8) bool {
+    for it in st.items.iter() {
+        if eq(st.path_of(it), path) { return true }
+    }
+    false
+}
+
 // --- hooks ---
 
 /// The hook command `stage` for `tgt`: the target's table, else the shared one; false when there is none.
@@ -395,7 +443,8 @@ fn stage_target(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abor
     join(&mut bin_path, "bin/", run.name, "")?
     let staged = st.put(bin_path.as_slice(), bin.as_slice(), true)? and
         stage_tree(env, st, art_dir.as_slice(), "")? and
-        stage_docs(env, run, st)?
+        stage_docs(env, run, st)? and
+        stage_service(run, tgt, st)?
     if not staged { return fail(env, "a file path is too long for a tar header in ", tgt) }
     for it in st.items.iter() {
         let p = st.path_of(it)
@@ -654,6 +703,15 @@ fn note_deb_defaults(env: &Env, meta: &packagemeta.Meta, targets: [][]u8) void {
     }
 }
 
+/// Reads `[package.service]` into `service`.  False: a value is wrong (reported).
+fn load_service(env: &Env, manifest: []u8, service: &mut sdunit.Service) Abort!bool {
+    defer var msg = List(u8).init(env.allocator())
+    defer var help = List(u8).init(env.allocator())
+    if service.load(manifest, &mut msg, &mut help)? { return Ok(true) }
+    let _ = pkgcmd.refuse(env, msg.as_slice(), help.as_slice())
+    Ok(false)
+}
+
 /// The targets to package, by short name, sorted, each once: `wanted` from `--target`, else `[package.dist] targets`
 /// with `--all-targets` (its strings kept in `listed`), else the host.
 fn resolve_targets(
@@ -705,6 +763,8 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
         return fail(env, "--prebuilt names one executable: give it one target", "")
     }
     if formats.deb { note_deb_defaults(env, &meta, wanted.as_slice()) }
+    defer var service = sdunit.Service.init(alloc)
+    if not load_service(env, manifest.as_slice(), &mut service)? { return Ok(1) }
     let run = Run {
         manifest: manifest.as_slice(),
         meta: &meta,
@@ -713,6 +773,7 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
         epoch: archive_epoch(env)?,
         prebuilt: opts.prebuilt,
         formats: formats,
+        service: &service,
     }
     defer var archives = List(u8).init(alloc)
     for t in wanted.iter() {

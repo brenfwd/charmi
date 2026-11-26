@@ -36,7 +36,7 @@ const USR: []u8 = "usr/"
 /// The sysroot's directories that install below `/usr`.
 const USR_DIRS: [_][]u8 = ["bin/", "sbin/", "lib/", "libexec/", "share/", "include/"]
 
-/// Run after install and removal when the package has a systemd unit: systemd rereads its units.
+/// Run after removal when the package has a systemd unit: systemd rereads its units.
 const SYSTEMD_RELOAD: []u8 =
     \\#!/bin/sh
     \\set -e
@@ -44,6 +44,29 @@ const SYSTEMD_RELOAD: []u8 =
     \\    systemctl daemon-reload >/dev/null || true
     \\fi
     \\
+/// `postinst`, with `{UNITS}` the staged units: systemd rereads its units, then the first install enables and starts
+/// them (a unit that does not start says where to look, and the install still succeeds); an upgrade restarts them.
+const POSTINST: []u8 =
+    \\#!/bin/sh
+    \\set -e
+    \\if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    \\    systemctl daemon-reload >/dev/null || true
+    \\    if [ -z "$2" ]; then
+    \\        systemctl enable --now {UNITS} || echo "{UNITS} did not start: journalctl -u {UNITS}" >&2
+    \\    else
+    \\        systemctl try-restart {UNITS} || true
+    \\    fi
+    \\fi
+    \\
+/// `prerm`, with `{UNITS}` the staged units: removing the package stops and disables them (an upgrade does not).
+const PRERM: []u8 =
+    \\#!/bin/sh
+    \\set -e
+    \\if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    \\    systemctl disable --now {UNITS} >/dev/null || true
+    \\fi
+    \\
+const UNITS_KEY: [_][]u8 = ["UNITS"]
 
 /// The fields of the control file, from `charmi.toml`'s `[package]` and `[package.dist.deb]`.  A field that
 /// was not given is "".  `recommends` and `suggests` are Debian's comma-separated lists: optional companions (a
@@ -160,29 +183,62 @@ pub fn control_text(c: &Control, installed_kib: u64, out: &mut List(u8)) Abort!v
     put_field(out, "Description", c.description)
 }
 
-// The control archive's files: `control`, `conffiles` for `etc/`, and the systemd reload scripts for a unit.
+fn bytes_less(a: []u8, b: []u8) bool {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let ca = a.get(i) ?? &0u8
+        let cb = b.get(i) ?? &0u8
+        if *ca != *cb { return *ca < *cb }
+    }
+    a.len < b.len
+}
+
+// The control archive's files: `control`, `conffiles` for `etc/`, and for systemd units the scripts that
+// start, restart and stop them.
 fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.Staging) Abort!void {
+    let alloc = control.names.alloc
     var bytes: u64 = 0
-    var has_unit = false
-    defer var conffiles = List(u8).init(control.names.alloc)
+    defer var unit_list = List([]u8).init(alloc)
+    defer var conf_list = List([]u8).init(alloc)
     for it in files.items.iter() {
         let path = files.path_of(it)
         bytes +%= it.data_len as u64
-        if mem.starts_with(path, UNIT_DIR) { has_unit = true }
-        if mem.starts_with(path, CONF_DIR) {
-            conffiles.push(b'/')?
-            conffiles.extend_from_slice(path)?
-            conffiles.push(b'\n')?
+        if mem.starts_with(path, UNIT_DIR) {
+            unit_list.push(path.slice(UNIT_DIR.len, path.len) ?? "")?
         }
+        if mem.starts_with(path, CONF_DIR) { conf_list.push(path)? }
     }
-    defer var text = List(u8).init(control.names.alloc)
+    unit_list.sort_by(fn (a, b) { bytes_less(*a, *b) })?
+    conf_list.sort_by(fn (a, b) { bytes_less(*a, *b) })?
+    defer var units = List(u8).init(alloc)
+    for u in unit_list.iter() {
+        if units.len() > 0 { units.push(b' ')? }
+        units.extend_from_slice(*u)?
+    }
+    defer var conffiles = List(u8).init(alloc)
+    for p in conf_list.iter() {
+        conffiles.push(b'/')?
+        conffiles.extend_from_slice(*p)?
+        conffiles.push(b'\n')?
+    }
+    defer var text = List(u8).init(alloc)
     control_text(c, (bytes +% KIB -% 1) / KIB, &mut text)?
     let _ = control.put("control", text.as_slice(), false)?
     if conffiles.len() > 0 { let _ = control.put("conffiles", conffiles.as_slice(), false)? }
-    if has_unit {
-        let _ = control.put("postinst", SYSTEMD_RELOAD, true)?
-        let _ = control.put("postrm", SYSTEMD_RELOAD, true)?
-    }
+    if units.len() > 0 { stage_unit_scripts(units.as_slice(), control)? }
+    Ok()
+}
+
+// `postinst`, `prerm` and `postrm` for the space-separated `units`.
+fn stage_unit_scripts(units: []u8, control: &mut packager.Staging) Abort!void {
+    let vals: [_][]u8 = [units]
+    defer var postinst = List(u8).init(control.names.alloc)
+    packager.expand(POSTINST, &UNITS_KEY, &vals, &mut postinst)?
+    defer var prerm = List(u8).init(control.names.alloc)
+    packager.expand(PRERM, &UNITS_KEY, &vals, &mut prerm)?
+    let _ = control.put("postinst", postinst.as_slice(), true)?
+    let _ = control.put("prerm", prerm.as_slice(), true)?
+    let _ = control.put("postrm", SYSTEMD_RELOAD, true)?
     Ok()
 }
 
@@ -225,7 +281,7 @@ pub fn write_deb(
     for it in files.items.iter() {
         defer var path = List(u8).init(alloc)
         installed_path(files.path_of(it), &mut path)?
-        if not data.put(path.as_slice(), files.data_of(it), it.exec)? { return Ok(false) }
+        if not data.put_mode(path.as_slice(), files.data_of(it), it.mode)? { return Ok(false) }
     }
     defer var control = packager.Staging.init(alloc)
     stage_control(c, files, &mut control)?
@@ -313,12 +369,12 @@ test "conffiles for etc/, reload scripts for a unit" (alloc: mem.Allocator) {
     let _ = files.put("lib/systemd/system/greet.service", "[Unit]\n", false)?
     defer var control = packager.Staging.init(alloc)
     stage_control(&sample(), &files, &mut control)?
-    testing.expect(control.items.len() == 4)?
+    testing.expect(control.items.len() == 5)?  // control, conffiles, postinst, prerm, postrm
     let conf = testing.expect_some(&packager.Item, control.items.get(1))?
     testing.expect_eq([]u8, "conffiles", control.path_of(conf))?
     testing.expect_eq([]u8, "/etc/greet/greet.toml\n", control.data_of(conf))?
     let post = testing.expect_some(&packager.Item, control.items.get(2))?
-    testing.expect(post.exec)?
+    testing.expect(post.mode == packager.MODE_EXEC)?
 }
 
 test "the same files make the same .deb; paths install below /usr and /etc" (alloc: mem.Allocator) {

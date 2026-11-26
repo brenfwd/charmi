@@ -11,8 +11,10 @@ import std.testing
 
 const BLOCK: usize = 512
 const GZIP_LEVEL: u8 = 9
-const MODE_PLAIN: u64 = 420  // 0644
-const MODE_EXEC: u64 = 493  // 0755
+pub const MODE_PLAIN: u64 = 420  // 0644
+pub const MODE_EXEC: u64 = 493  // 0755
+/// Only root reads it: a file of secrets (`/etc/NAME/NAME.env`).
+pub const MODE_PRIVATE: u64 = 384  // 0600
 const SLASH: u8 = 47
 
 // ustar header (POSIX.1-1988): field widths in order; `put_header` writes them in this order.
@@ -42,13 +44,13 @@ fn byte_at(s: []u8, i: usize) u8 {
 
 fn part(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
 
-/// One staged file: where its path and bytes sit in the `Staging` arenas, and whether it is executable.
+/// One staged file: where its path and bytes sit in the `Staging` arenas, and its mode (`MODE_*`).
 pub const Item = struct {
     pub path_at: usize,
     pub path_len: usize,
     pub data_at: usize,
     pub data_len: usize,
-    pub exec: bool,
+    pub mode: u64,
 }
 
 /// The files of one archive, in any order (`write_tar` sorts them); paths and bytes live in two arenas.
@@ -75,13 +77,18 @@ pub const Staging = linear struct {
     /// Stages a copy of `data` at `path` (relative, `/`-separated).  False: the path cannot be written in a ustar
     /// header (over 255 bytes, or no `/` splits it into a 155-byte prefix and a 100-byte name).
     pub fn put(self: &mut Self, path: []u8, data: []u8, exec: bool) Abort!bool {
+        self.put_mode(path, data, if exec { MODE_EXEC } else { MODE_PLAIN })
+    }
+
+    /// `put` with the file's mode (`MODE_PRIVATE` for a file of secrets).
+    pub fn put_mode(self: &mut Self, path: []u8, data: []u8, mode: u64) Abort!bool {
         if not splits(path) { return Ok(false) }
         let item = Item {
             path_at: self.names.len(),
             path_len: path.len,
             data_at: self.blobs.len(),
             data_len: data.len,
-            exec: exec,
+            mode: mode,
         }
         self.names.extend_from_slice(path)?
         self.blobs.extend_from_slice(data)?
@@ -191,18 +198,19 @@ fn has_dir(entries: &List(Entry), arena: []u8, dir: []u8) bool {
 }
 
 // Adds to `entries` each parent directory (ending in `/`) of the path at `at..at + len` of `arena` that it does
-// not hold yet.
-fn add_parents(entries: &mut List(Entry), arena: &mut List(u8), at: usize, len: usize) Abort!void {
+// not hold yet.  False: a parent directory path cannot be written in a ustar header.
+fn add_parents(entries: &mut List(Entry), arena: &mut List(u8), at: usize, len: usize) Abort!bool {
     for i in 0..len {
         if byte_at(arena.as_slice(), at +% i) != SLASH { continue }
         defer var dir = List(u8).init(arena.alloc)
         dir.extend_from_slice(part(arena.as_slice(), at, at +% i +% 1))?
+        if not splits(dir.as_slice()) { return Ok(false) }
         if has_dir(entries, arena.as_slice(), dir.as_slice()) { continue }
         let start = arena.len()
         arena.extend_from_slice(dir.as_slice())?
         entries.push(Entry { path_at: start, path_len: i +% 1, item: NO_ITEM })?
     }
-    Ok()
+    Ok(true)
 }
 
 /// Appends the ustar archive of `top` (the archive's one top directory) and `files` to `out`: every directory
@@ -228,7 +236,7 @@ pub fn write_tar(
         // `put` checked the path alone; the top directory makes it longer
         if not splits(part(arena.as_slice(), start, start +% len)) { return Ok(false) }
         entries.push(Entry { path_at: start, path_len: len, item: idx })?
-        add_parents(&mut entries, &mut arena, start, len)?
+        if not add_parents(&mut entries, &mut arena, start, len)? { return Ok(false) }
         idx +%= 1
     }
     let paths = arena.as_slice()
@@ -244,13 +252,7 @@ pub fn write_tar(
             None => put_header(out, path, 0, MODE_EXEC, mtime)?,
             Some(it) => {
                 let data = files.data_of(it)
-                put_header(
-                    out,
-                    path,
-                    data.len,
-                    if it.exec { MODE_EXEC } else { MODE_PLAIN },
-                    mtime,
-                )?
+                put_header(out, path, data.len, it.mode, mtime)?
                 out.extend_from_slice(data)?
                 out.push_n((BLOCK -% data.len % BLOCK) % BLOCK, 0)?
             },
@@ -535,6 +537,16 @@ test "an executable is 0755, other files 0644" (alloc: mem.Allocator) {
     testing.expect(octal_at(t, 7 * BLOCK +% 100, 7) == 420)?
 }
 
+test "a private file keeps its 0600" (alloc: mem.Allocator) {
+    defer var s = Staging.init(alloc)
+    testing.expect(s.put_mode("etc/t/t.env", "", MODE_PRIVATE)?)?
+    defer var tar = List(u8).init(alloc)
+    testing.expect(write_tar(alloc, "t", &s, 0, &mut tar)?)?
+    // entries: t/, t/etc/, t/etc/t/, t/etc/t/t.env
+    testing.expect_eq([]u8, "t/etc/t/t.env", part(tar.as_slice(), 3 * BLOCK, 3 * BLOCK +% 13))?
+    testing.expect(octal_at(tar.as_slice(), 3 * BLOCK +% 100, 7) == 384)?
+}
+
 test "a long path splits into prefix and name, an unsplittable one is refused" (
     alloc: mem.Allocator,
 ) {
@@ -570,6 +582,21 @@ test "a path that fits alone but not below the top directory is refused" (alloc:
     testing.expect(s.put(path.as_slice(), "x", false)?)?
     defer var tar = List(u8).init(alloc)
     testing.expect(not write_tar(alloc, "top", &s, 0, &mut tar)? and tar.len() == 0)?
+}
+
+test "a path whose parent directory cannot split below the top directory is refused" (
+    alloc: mem.Allocator,
+) {
+    defer var s = Staging.init(alloc)
+    defer var path = List(u8).init(alloc)
+    path.push_n(W_NAME, b'd')?  // 100-byte dir: file splits after it, but `top/<dir>/` has a 101-byte name
+    path.push(SLASH)?
+    path.push(b'f')?
+    testing.expect(s.put(path.as_slice(), "x", false)?)?
+    defer var top = List(u8).init(alloc)
+    top.push_n(50, b't')?
+    defer var tar = List(u8).init(alloc)
+    testing.expect(not write_tar(alloc, top.as_slice(), &s, 0, &mut tar)? and tar.len() == 0)?
 }
 
 fn put_le(out: &mut List(u8), v: u64, n: usize) void {

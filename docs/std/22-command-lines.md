@@ -232,8 +232,13 @@ pub fn main(env: Env) !void {
   integer: any type with `NO_FORMAT`), is read from the file and the environment only: as a flag it is an error (`ps` would show it).
   `--print-config` and errors show `[REDACTED]`, and the error at a secret's line leaves the line out.  `cli.Secret`
   holds the text: `s.expose()` gives it, `s.len()` its length; `crypto.SecretBytes.copy_of(alloc, s.expose())` keeps
-  a copy that is wiped on release.  Production secrets go in the environment (systemd's `EnvironmentFile=`) or a
-  0600 file, never in a `.env` the program reads.
+  a copy that is wiped on release.  A secret with a variable is read from a **systemd credential** first
+  (flag > credential > variable > file > default): `$CREDENTIALS_DIRECTORY/NAME`, NAME the variable in lower case
+  (`env = "GEMINI_API_KEY"` is `gemini_api_key`), else `APP.NAME` with the variable's `PREFIX_` left out
+  (`FRIDGIE_TOKEN` is `fridgie.token`; `ImportCredential=fridgie.*` keeps the prefix).  One trailing newline is not
+  part of it.  A credential that is not there falls through to the variable quietly; an empty or unreadable one is
+  an error naming it (status 78).  `--print-config` says `credential fridgie.gemini_api_key`.  Never a `.env` the
+  program reads.
 * **Unknown names.**  A key no field reads is an error at its line with the nearest known key; `@cli.app(open)` makes
   it a warning (a file shared with a newer version).  A key of a `no_file` field says so.  An unknown `NAME_*`
   variable is a warning with the nearest known one (the environment is shared with other programs).
@@ -265,6 +270,60 @@ merge; Go's cobra+viper binds each flag to a key by hand (`viper.BindPFlag`) and
 program ships; Swift's ArgumentParser has no file or variables at all.  Here the struct is the schema of all three,
 generated at compile time, with one precedence and errors at the token.
 
+`cli.write_man` of an `@cli.app` struct has ENVIRONMENT (each variable, a secret's two credential names beside it)
+and FILES (the config search order, `$CREDENTIALS_DIRECTORY/`).
+
+### Running as a service: `std.service` and `[package.service]`
+
+`charmi package` turns a program into a systemd service with one table in `charmi.toml`; every key is optional:
+
+```toml
+[package.service]
+kind = "notify"            # simple (default) | notify (the program calls service.ready) | oneshot
+listen = "127.0.0.1:8737"  # said in the unit; the program's own default decides
+```
+
+```charmi
+let server = try http.listen(app.get().listen)
+try store.migrate(&db)
+service.ready(&env)        // std.service: sd_notify READY=1; a no-op outside systemd
+```
+
+A Linux target gets `lib/systemd/system/NAME.service` and an empty `etc/NAME/NAME.env` (0600, a conffile); the .deb
+enables and starts the unit on the first install, restarts it on an upgrade and stops it on removal.  The unit:
+`ExecStart=/usr/bin/NAME`, `Type=` from `kind`, `Restart=on-failure`, `After=`/`Wants=network-online.target`,
+`DynamicUser=yes` (`user = "root"` or a user's name instead), `StateDirectory=NAME` and `WorkingDirectory=/var/lib/NAME`
+(`state = false` drops both: a relative default such as `--db fridgie.db` lands in `/var/lib/NAME`),
+`EnvironmentFile=-/etc/NAME/NAME.env`, `ImportCredential=NAME.*`, and a sandbox (`ProtectSystem=strict`,
+`ProtectHome`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`, ..).  The config file is `/etc/NAME/NAME.toml`,
+where `@cli.app` already looks.  A macOS target gets the launchd agent `share/NAME/NAME.plist` instead.
+
+**Secrets** go into systemd's credential store, encrypted at rest; one line per secret, then a restart:
+
+```
+echo -n "$KEY" | sudo systemd-creds encrypt --name=fridgie.gemini_api_key - /etc/credstore.encrypted/fridgie.gemini_api_key
+```
+
+(or a plain 0600 file `/etc/credstore/fridgie.gemini_api_key`; or `GEMINI_API_KEY=..` in `/etc/fridgie/fridgie.env`).
+The package creates nothing in `/etc/credstore`.  `ImportCredential=` needs systemd 254 (Debian 13, Ubuntu 24.04);
+for Debian 12 write `systemd = 252` and `credentials = ["gemini_api_key"]`: each becomes
+`LoadCredential=fridgie.gemini_api_key:/etc/credstore/fridgie.gemini_api_key`, which systemd requires to exist (keep
+optional secrets in the `.env` file there).
+
+**Moving from a `systemd --user` install** (fridgie's before its .deb), once:
+
+```
+systemctl --user disable --now fridgie                    # the old unit
+sudo apt install ./fridgie_*.deb                          # starts fridgie.service with an empty /var/lib/fridgie
+sudo systemctl stop fridgie
+sudo cp ~/fridgie.db /var/lib/fridgie/fridgie.db           # wherever --db pointed (`fridgie --print-config`)
+sudo chown -R --reference=/var/lib/private/fridgie /var/lib/private/fridgie   # the service's dynamic user
+sudo mv ~/.config/fridgie/fridgie.toml /etc/fridgie/fridgie.toml   # drop a `db =` key: the default is right now
+sudo systemctl start fridgie
+```
+
+With `DynamicUser=yes`, `/var/lib/fridgie` is a link into `/var/lib/private/`, owned by the service's user.  Secrets that were in the user unit's environment move to the credential store as above.
+
 Not yet (later slices of docs/proposals/app-packager.md): the generated defaults file `etc/NAME/NAME.toml`, the
-`NAME.toml(5)` page and ENVIRONMENT / FILES sections, completions of the file's keys, a cross-field `check` method,
+`NAME.toml(5)` page, completions of the file's keys, a cross-field `check` method,
 `cli.reload`, `charmi run --env-file`; arrays of tables (`[]Rule`); per-option `[file: key]` notes in `--help`.
