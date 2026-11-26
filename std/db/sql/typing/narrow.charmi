@@ -1,0 +1,121 @@
+// std.db.sql.typing.narrow: null-narrowing from a core's WHERE (a module of std.db.sql.typing).  A column that an
+// AND-conjunct at the top of WHERE would make NULL-or-false when NULL is not NULL on any row the core keeps, so
+// reads of it are typed non-null (also through a FROM subquery or CTE, whose result column carries the type).
+// Sound under SQL's three-valued logic: nothing under OR, NOT, CASE, a function call, IS or IS DISTINCT counts,
+// nor does NOT IN (`NULL NOT IN ()` is true).
+
+import std.db.orm.core
+import std.db.orm.core.Parser
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.lex.same_name
+import std.db.sql.scope.column_key
+import std.db.sql.scope.entry_col
+import std.db.sql.typing.first
+
+/// Records the columns the conjuncts of `cond` (a core's WHERE, or NONE) prove non-NULL.  Emits nothing; a name
+/// it cannot resolve is left for the real pass to report.
+pub fn where_facts(p: &mut Parser, t: Ast, cond: usize) {
+    if cond == NONE { return }
+    if t.kind(cond) == NodeKind.Binary and t.at(cond).op == Op.And {
+        where_facts(p, t, t.kid(cond, ast.KID))
+        return where_facts(p, t, t.kid(cond, ast.VALUE))
+    }
+    conjunct(p, t, cond)
+}
+
+/// Operators that are NULL when either side is.
+fn null_strict(op: Op) bool {
+    op == Op.Eq or
+        op == Op.Ne or
+        op == Op.Lt or
+        op == Op.Le or
+        op == Op.Gt or
+        op == Op.Ge or
+        op == Op.Like or
+        op == Op.Glob or
+        op == Op.Regexp or
+        op == Op.Match
+}
+
+fn conjunct(p: &mut Parser, t: Ast, n: usize) {
+    let kind = t.kind(n)
+    let kid = t.kid(n, ast.KID)
+    if kind == NodeKind.Column {
+        return narrow(p, t, n)
+    } else if kind == NodeKind.Unary {
+        if t.at(n).op == Op.IsNotNull { narrow(p, t, kid) }
+    } else if kind == NodeKind.Binary {
+        let op = t.at(n).op
+        let right = t.kid(n, ast.VALUE)
+        if null_strict(op) {
+            narrow(p, t, kid)
+            narrow(p, t, right)
+        } else if op == Op.IsNot and t.kind(right) == NodeKind.Null {
+            narrow(p, t, kid)
+        }
+    } else if kind == NodeKind.Between {
+        narrow(p, t, kid)
+        narrow(p, t, t.kid(n, ast.LOW))
+        narrow(p, t, t.kid(n, ast.HIGH))
+    } else if kind == NodeKind.In {
+        if not t.has(n, ast.NOT) { narrow(p, t, kid) }
+    }
+}
+
+/// Column `n` (under COLLATE) is a column of this core's FROM: its key joins `p.narrowed`.
+fn narrow(p: &mut Parser, t: Ast, n: usize) {
+    var c = n
+    while t.kind(c) == NodeKind.Collate { c = t.kid(c, ast.KID) }
+    if t.kind(c) != NodeKind.Column { return }
+    let key = column_key_of(p, t, c) ?? return
+    if p.narrowed.n >= core.MAX_REFS or core.is_narrowed(p, key) { return }
+    p.narrowed.keys[p.narrowed.n] = key
+    p.narrowed.n += 1
+}
+
+/// The key of column node `c` as the real pass would bind it, at this core's level only (a correlated outer
+/// column is the outer core's to narrow); None when the name is unknown, ambiguous or merged.
+fn column_key_of(p: &Parser, t: Ast, c: usize) ?usize {
+    let col = first(t, t.kid(c, ast.KID))
+    let table = t.kid(c, ast.TABLE)
+    let e = if table != NONE {
+        alias_entry(p, first(t, table).text)
+    } else {
+        unique_entry(p, col.text)
+    }
+        ?? return None
+    if p.scope[e].level != p.level { return None }
+    let i = entry_col(p, e, col.text) ?? return None
+    let key = column_key(e, i)
+    if core.find_merged(p, key).is_some() { return None }
+    Some(key)
+}
+
+fn alias_entry(p: &Parser, alias: []u8) ?usize {
+    var e = p.nscope
+    while e > 0 {
+        e -= 1
+        if p.scope[e].alias.len > 0 and same_name(p.scope[e].alias, alias) { return Some(e) }
+    }
+    None
+}
+
+/// The entry of the innermost level having column `name` (visible to unqualified names); None if two there do.
+fn unique_entry(p: &Parser, name: []u8) ?usize {
+    var e = p.nscope
+    var found: ?usize = None
+    while e > 0 {
+        e -= 1
+        let en = p.scope[e]
+        if found is Some(f) { if en.level < p.scope[f].level { return found } }
+        let i = entry_col(p, e, name) ?? continue
+        if en.qualified_only or core.is_hidden(p, column_key(e, i)) { continue }
+        if found.is_some() { return None }
+        found = Some(e)
+    }
+    found
+}
