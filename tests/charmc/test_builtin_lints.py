@@ -33,6 +33,7 @@ OPT_IN = {
     "missing-docs": "pedantic",
     "throwaway-name": "pedantic",
     "allocator-first": "pedantic",
+    "manual-let-else": "pedantic",
     "heap-page": "restriction",
     "todo-owner": "restriction",
     "process-in-library": "restriction",
@@ -69,7 +70,7 @@ class FixtureTests(Tmp):
         names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
         have = {rule_of(p) for p in glob.glob(os.path.join(FIXTURES, "*.charmi"))}
         self.assertEqual(sorted(set(names) - have), [])
-        self.assertEqual(len(names), 25)
+        self.assertEqual(len(names), 26)
 
     def test_fixtures(self) -> None:
         for fixture in sorted(glob.glob(os.path.join(FIXTURES, "*.charmi"))):
@@ -183,8 +184,8 @@ class SettingsTests(Tmp):
         src = "fn g() void {}\n\nfn long() void {\n" + body + "}\n\npub fn main() void {}\n"
         self.assertEqual(finding_rules(run(["--check", "src"], self.package("", src)).stderr), [])
         r = run(["--check", "src"], self.package("[fmt.limits]\nfn-lines = 5\n", src))
-        self.assertIn("src/main.charmi:3:4: warning[too-long-fn]: this function is 8 lines long, blank and comment "
-                      "lines not counted (the limit is 5)\n", r.stderr)
+        self.assertIn("src/main.charmi:3:4: warning[too-long-fn]: this function is 8 lines long (blank and comment "
+                      "lines not counted; a dispatch `match` counts 3) (the limit is 5)\n", r.stderr)
         bad = run(["--check", "src"], self.package("[fmt.limits]\nfn-lines = 0\nnope = 3\n", src))
         self.assertEqual(bad.returncode, 2)
         self.assertIn("`fmt.limits.fn-lines` must be a whole number from 1", bad.stderr)

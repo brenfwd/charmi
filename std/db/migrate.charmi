@@ -23,11 +23,13 @@
 
 import std.collections.List
 import std.db
+import std.db.migrate.backup
 import std.db.orm
 import std.db.sqlite
 import std.io
 import std.io.IoError
 import std.mem
+import std.mem.AllocError
 import std.mem.Allocator
 import std.meta.annotation
 import std.meta.text
@@ -157,6 +159,13 @@ pub const Plan = struct {
     /// this plan migrated before it had the id, is marked, and so is nothing on a failed run.  An unmarked
     /// database with tables at version 0 is another program's, and refused.
     pub application_id: i32 = 0,
+    /// A directory, relative to the database file's own (or absolute), that `run` copies the database into
+    /// before it applies steps (`"backups/"`; empty: no backup).  One file per upgrade, named
+    /// `<database>-<UTC time>-v<version before>.db`; none for an up-to-date, new or in-memory database, or for
+    /// `preview`.  When the copy fails `run` stops with `MigrateError.Backup` and changes nothing.
+    pub backup_before_upgrade: []u8 = "",
+    /// How many backups of the database stay in that directory: the oldest are deleted (at least 1).
+    pub keep_backups: usize = 5,
 
     const Self = @This()
 
@@ -165,8 +174,10 @@ pub const Plan = struct {
 
     /// Brings the database up to `version()`: the steps it has not had, then the views and triggers, in
     /// one transaction with foreign keys checked at the end.  Up to date with the same views and triggers,
-    /// it writes nothing.  `MigrateError.TooNew` for a database newer than the plan.
+    /// it writes nothing.  `MigrateError.TooNew` for a database newer than the plan.  With
+    /// `backup_before_upgrade` set, a run that has steps to apply backs the database up first.
     pub fn run(self: &Self, conn: &mut sqlite.Conn) MigrateError!Report {
+        if self.backup_before_upgrade.len > 0 { back_up_first(self, conn)? }
         var log = Log { text: String.init(conn.alloc), on: false }
         let r = apply(self, conn, &mut log, true)
         let Log { text, on: _ } = log
@@ -517,6 +528,22 @@ pub const AppIds = @satisfies(Format) struct {
     }
 }
 
+/// The backup before an upgrade failed: the version it was to leave, the directory, and the reason.
+pub const BackupFailed = @satisfies(Format) struct {
+    pub from: i64,
+    pub dir: Detail,
+    pub reason: Detail,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print(
+            "could not back up the database into `{}` before upgrading it from version {}: {}; nothing was changed. Fix the directory or its permissions, or clear `Plan.backup_before_upgrade` to upgrade without a backup",
+            &self.dir,
+            self.from,
+            &self.reason,
+        )
+    }
+}
+
 /// Why a migration failed.  `{}` prints a sentence for the operator.
 pub const MigrateError = @satisfies(Format) enum {
     /// The database is at a version newer than the program's plan: an older binary on a newer database.
@@ -531,6 +558,8 @@ pub const MigrateError = @satisfies(Format) enum {
     Drift(Drift),
     /// The database carries another program's `application_id`, or tables without one; nothing was written.
     Foreign(AppIds),
+    /// `Plan.backup_before_upgrade`: the backup failed, so nothing was changed.
+    Backup(BackupFailed),
     /// Any other database failure.
     @from(db.Error) Db(db.Error),
 
@@ -545,6 +574,7 @@ pub const MigrateError = @satisfies(Format) enum {
             ),
             MigrateError.Drift(d) => d.format(w),
             MigrateError.Foreign(a) => a.format(w),
+            MigrateError.Backup(b) => b.format(w),
             MigrateError.Db(e) => e.format(w),
         }
     }
@@ -783,6 +813,36 @@ const OBJECTS_SQL =
 const DROP_OBJECTS_SQL =
     \\SELECT group_concat('DROP ' || upper(type) || ' IF EXISTS "' || replace(name, '"', '""') || '";', char(10))
     \\FROM sqlite_master WHERE type IN ('view', 'trigger')
+
+/// A formatted message as a `Detail`, freeing it.
+fn detail_of(said: AllocError!String) Detail {
+    match said {
+        Ok(text) => {
+            var s = text
+            let d = Detail.init(s.as_bytes())
+            s.deinit()
+            d
+        },
+        Err(_) => Detail.init("out of memory"),
+    }
+}
+
+/// The backup `Plan.backup_before_upgrade` asks for, when the database has steps to run.
+fn back_up_first(plan: &Plan, conn: &mut sqlite.Conn) MigrateError!void {
+    // Inside a transaction `apply` refuses; a database newer than the plan is refused there too.
+    if not conn.autocommit() { return Ok() }
+    let from = conn.scalar(i64, "PRAGMA user_version", &[])?
+    let has_tables = conn.scalar(i64, "SELECT count(*) FROM sqlite_master", &[])? > 0
+    if from >= plan.version() or (from == 0 and not has_tables) { return Ok() }
+    if backup.before_upgrade(conn, plan.backup_before_upgrade, plan.keep_backups, from) is Err(e) {
+        return Err(MigrateError.Backup(BackupFailed {
+            from: from,
+            dir: Detail.init(plan.backup_before_upgrade),
+            reason: detail_of(fmt("{}", &e).to_string(conn.alloc)),
+        }))
+    }
+    Ok()
+}
 
 fn apply(plan: &Plan, conn: &mut sqlite.Conn, log: &mut Log, commit: bool) MigrateError!Report {
     if not conn.autocommit() { return Err(MigrateError.InTransaction) }

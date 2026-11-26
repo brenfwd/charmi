@@ -41,9 +41,10 @@ def cmd_d(args: argparse.Namespace) -> int:
         return print_decisions(args, path, f"docs/decisions.md@{args.rev}")
 
 
-def unassigned_hits(rev: str, pattern: str) -> list[str]:
+def unassigned_hits(rev: str, pattern: str, *, word: bool = False) -> list[str]:
     """`FILE:LINE text` rows of the notes under docs/decisions/unassigned/ at `rev` that mention `pattern` (a regex)."""
-    rows = git("grep", "-nIiE", "-e", pattern, rev, "--", UNASSIGNED, cwd=ROOT)
+    flags = "-nIiEw" if word else "-nIiE"
+    rows = git("grep", flags, "-e", pattern, rev, "--", UNASSIGNED, cwd=ROOT)
     return [row.removeprefix(rev + ":")[:160] for row in rows.split("\n") if row][:MAX_UNASSIGNED]
 
 
@@ -79,7 +80,7 @@ def print_decisions(args: argparse.Namespace, path: str, label: str) -> int:
             if not from_range:  # a range skips the ids nobody assigned
                 missing = True
                 print(f"D-{wanted}: not in {label or 'docs/decisions.md'} (unassigned notes: {UNASSIGNED}/)")
-                for row in unassigned_hits(args.rev, rf"\bD-{wanted}\b") if args.rev else []:
+                for row in unassigned_hits(args.rev, f"D-{wanted}", word=True) if args.rev else []:
                     print(f"  {row}")
         else:
             found_any = True
