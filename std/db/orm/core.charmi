@@ -118,6 +118,8 @@ pub const Out = struct {
     pub ty: Ty,
     pub span: Span,
     pub bare: ?usize,
+    /// The item is the literal `0` or `1`: it fills a `bool` field as well as an integer one.
+    pub bit: bool,
 }
 
 /// A `$name`, `$a.b` or `$( expr )`: `code` is the caller's expression, bound to placeholder `slot`.
@@ -133,10 +135,28 @@ pub const Param = struct {
     pub list: bool,
     /// An argument of `coalesce(..)` before the last: a value that is never NULL makes the rest dead.
     pub coalesced: bool,
+    /// The column the parameter is written to as it is (`SET c = $x`, `VALUES ($x)`): an integer one must fit it.
+    pub stored: ?usize,
+    /// The source text of a `$name` or `$a.b` (else ""): the same text is the same value.
+    pub name: []u8,
+    /// Tested with `IS [NOT] NULL`: it, and every other `$` of the same name, accepts a `?T`.
+    pub null_tested: bool,
 }
 
 /// What a statement is: what the generated code does with it.
 pub const Verb = enum { Select, Insert, Update, Delete }
+
+/// A window a SELECT defines (`WINDOW name AS (..)`) or a call writes (`OVER (..)`): what its functions' types
+/// depend on.  `may_be_empty`: its frame can hold no row (`ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING`,
+/// `EXCLUDE CURRENT ROW`), so an aggregate or `first_value` over it may be NULL.
+pub const Win = struct {
+    pub name: []u8,
+    pub span: Span,
+    pub partitioned: bool,
+    pub ordered: bool,
+    pub framed: bool,
+    pub may_be_empty: bool,
+}
 
 pub const MAX_RELS: usize = 96
 /// Columns of the statement's own relations (CTEs, subqueries, table functions); a schema table's are read
@@ -146,6 +166,7 @@ pub const MAX_SCOPE: usize = 32
 pub const MAX_OUTS: usize = 128
 pub const MAX_PARAMS: usize = 48
 pub const MAX_REFS: usize = 64
+pub const MAX_WINS: usize = 16
 
 /// The translator's state.
 pub const Parser = struct {
@@ -171,8 +192,18 @@ pub const Parser = struct {
     pub level: usize,
     /// The SELECT being read has an aggregate.
     pub aggregates: bool,
+    /// The SELECT being read has a GROUP BY.
+    pub grouped: bool,
     /// The clause being read when aggregates are refused in it (`WHERE`, `ON`, `GROUP BY`), else "".
     pub no_aggregates: []u8,
+    /// The clause being read when window functions are refused in it (`HAVING`, a window's own definition), else "".
+    pub no_windows: []u8,
+    /// The SELECT being read has `min(x)` or `max(x)` as an aggregate (for the bare-column help).
+    pub min_max: bool,
+    /// The named windows of the SELECTs being read: this SELECT's are `wins[win_first .. nwins]`.
+    pub wins: [MAX_WINS]Win,
+    pub nwins: usize,
+    pub win_first: usize,
     /// Result names usable as values here (HAVING, ORDER BY): `outs[alias_first .. alias_first + alias_count]`.
     pub alias_first: usize,
     pub alias_count: usize,
@@ -327,6 +358,114 @@ pub fn kind_name(comptime k: Kind) []u8 {
 // ---------------------------------------------------------------------------
 // Reading tokens
 
+fn empty_rel() Rel {
+    Rel { name: "", first: 0, count: 0, table: None, pending: false }
+}
+
+fn empty_entry() Entry {
+    Entry { rel: 0, alias: "", prefix: "", nullable: false, level: 0, qualified_only: false }
+}
+
+fn empty_out(span: Span) Out {
+    Out { name: "", ty: UNTYPED, span: span, bare: None, bit: false }
+}
+
+fn empty_param(span: Span) Param {
+    Param {
+        code: quote {},
+        ty: UNTYPED,
+        span: span,
+        slot: 0,
+        patch: false,
+        list: false,
+        coalesced: false,
+        stored: None,
+        name: "",
+        null_tested: false,
+    }
+}
+
+fn empty_win(span: Span) Win {
+    Win {
+        name: "",
+        span: span,
+        partitioned: false,
+        ordered: false,
+        framed: false,
+        may_be_empty: false,
+    }
+}
+
+/// The tokens of `q` as comptime cells, with `End` (spanning the last token) after them; a parameter's
+/// tokens keep their `tree`, every other token holds `blank`.
+fn token_cells(q: Tokens, blank: TokenTree) []Tok {
+    let n = count_tokens(q)
+    let cells = @comptime_alloc(Tok, n + 1)
+    let _ = write_tokens(cells, 0, q, blank)
+    // SAFETY: `write_tokens` wrote cells 0 .. n, this cell n.
+    unsafe {
+        *cells.add(n) = Tok {
+            k: Tk.End,
+            text: "",
+            up: "",
+            span: (*cells.add(n - 1)).span,
+            tree: blank
+        }
+    }
+    unsafe { @comptime_slice(cells, n + 1) }  // SAFETY: cells 0 ..= n are written
+}
+
+/// A parser at the start of `toks`, with nothing read or declared yet (`none`: its `start` before the first token).
+fn fresh_parser(schema: Schema, toks: []Tok, span: Span, none: Tok) Parser {
+    Parser {
+        schema: schema,
+        toks: toks,
+        n: toks.len - 1,
+        pos: 0,
+        sql: "",
+        rels: [empty_rel()] ** MAX_RELS,
+        nrels: 0,
+        cols: [RCol { name: "", ty: UNTYPED }] ** MAX_RCOLS,
+        ncols: 0,
+        scope: [empty_entry()] ** MAX_SCOPE,
+        nscope: 0,
+        outs: [empty_out(span)] ** MAX_OUTS,
+        nouts: 0,
+        params: [empty_param(span)] ** MAX_PARAMS,
+        nparams: 0,
+        nslots: 0,
+        level: 0,
+        aggregates: false,
+        grouped: false,
+        no_aggregates: "",
+        no_windows: "",
+        min_max: false,
+        wins: [empty_win(span)] ** MAX_WINS,
+        nwins: 0,
+        win_first: 0,
+        alias_first: 0,
+        alias_count: 0,
+        alias_first_choice: false,
+        last_ref: None,
+        tracking: false,
+        refs: [0usize] ** MAX_REFS,
+        nrefs: 0,
+        grouped_outs: [0usize] ** MAX_REFS,
+        ngrouped_outs: 0,
+        defining: None,
+        defining_level: 0,
+        one_row: false,
+        verb: Verb.Select,
+        result_first: 0,
+        result_count: 0,
+        start: none,
+        expect: None,
+        expect_cols: [0usize] ** 128,
+        nexpect: 0,
+        expect_level: 0,
+    }
+}
+
 /// A parser over the tokens of `q` (parentheses become `Open` / `Close`), with `End` last, and the
 /// schema's tables and views as its first relations (relation `t` is table `t`).
 pub fn parser(schema: Schema, q: Tokens) Parser {
@@ -336,82 +475,9 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
         // Only a parameter's tokens are kept (`tree`); every other token holds this small one.
         let blank = quote { _ }.get(0) ?? fail(q.span(), "an empty query", "")
         let none = Tok { k: Tk.End, text: "", up: "", span: q.span(), tree: blank }
-        let n = count_tokens(q)
-        let cells = @comptime_alloc(Tok, n + 1)
-        let _ = write_tokens(cells, 0, q, blank)
-        // SAFETY: `write_tokens` wrote cells 0 .. n, this cell n.
-        unsafe {
-            *cells.add(n) = Tok {
-                k: Tk.End,
-                text: "",
-                up: "",
-                span: (*cells.add(n - 1)).span,
-                tree: blank
-            }
-        }
-        var p = Parser {
-            schema: schema,
-            toks: unsafe { @comptime_slice(cells, n + 1) },  // SAFETY: cells 0 ..= n are written
-            n: n,
-            pos: 0,
-            sql: "",
-            rels: [Rel { name: "", first: 0, count: 0, table: None, pending: false }] ** MAX_RELS,
-            nrels: 0,
-            cols: [RCol { name: "", ty: UNTYPED }] ** MAX_RCOLS,
-            ncols: 0,
-            scope: [
-                Entry {
-                    rel: 0,
-                    alias: "",
-                    prefix: "",
-                    nullable: false,
-                    level: 0,
-                    qualified_only: false
-                }
-            ] **
-                MAX_SCOPE,
-            nscope: 0,
-            outs: [Out { name: "", ty: UNTYPED, span: q.span(), bare: None }] ** MAX_OUTS,
-            nouts: 0,
-            params: [
-                Param {
-                    code: quote {},
-                    ty: UNTYPED,
-                    span: q.span(),
-                    slot: 0,
-                    patch: false,
-                    list: false,
-                    coalesced: false,
-                }
-            ] **
-                MAX_PARAMS,
-            nparams: 0,
-            nslots: 0,
-            level: 0,
-            aggregates: false,
-            no_aggregates: "",
-            alias_first: 0,
-            alias_count: 0,
-            alias_first_choice: false,
-            last_ref: None,
-            tracking: false,
-            refs: [0usize] ** MAX_REFS,
-            nrefs: 0,
-            grouped_outs: [0usize] ** MAX_REFS,
-            ngrouped_outs: 0,
-            defining: None,
-            defining_level: 0,
-            one_row: false,
-            verb: Verb.Select,
-            result_first: 0,
-            result_count: 0,
-            start: none,
-            expect: None,
-            expect_cols: [0usize] ** 128,
-            nexpect: 0,
-            expect_level: 0,
-        }
+        var p = fresh_parser(schema, token_cells(q, blank), q.span(), none)
         p.start = p.toks[0]
+        reject_line_comments(&p)
         for (t, tb) in schema.tables.enumerate() {
             let r = add_rel(&mut p, tb.name, Some(t))
             p.rels[r].first = tb.first
@@ -570,6 +636,28 @@ pub fn expect_close(p: &mut Parser) {
     p.pos += 1
 }
 
+/// `b` follows `a` with nothing between: the same line, at the column `a` ends.
+pub fn adjacent(a: Tok, b: Tok) bool {
+    a.span.line == b.span.line and b.span.col as usize == a.span.col as usize + a.text.len
+}
+
+/// SQL's `-- comment` is not supported: Charmi's lexer already reads `//` comments, so one spelling is enough, and
+/// `a--b` would otherwise silently drop the rest of the line in SQL but mean `a - -b` here.
+pub fn reject_line_comments(p: &Parser) {
+    for i in 0..p.n {
+        let a = p.toks[i]
+        let double = is_punct(a, "--") or
+            is_punct(a, "-") and is_punct(p.toks[i + 1], "-") and adjacent(a, p.toks[i + 1])
+        if double {
+            fail(
+                a.span,
+                "SQL `--` comments are not supported",
+                "write the comment with `//`, or put a space between the minus signs: `a - -b`",
+            )
+        }
+    }
+}
+
 pub fn emit(p: &mut Parser, s: []u8) { p.sql = text.concat(p.sql, s) }
 
 /// Words that end an expression, a list or a FROM item at their level.
@@ -584,6 +672,8 @@ const CLAUSE_WORDS = [
     "JOIN",
     "INNER",
     "LEFT",
+    "RIGHT",
+    "FULL",
     "CROSS",
     "ON",
     "UNION",
@@ -610,6 +700,10 @@ const CLAUSE_WORDS = [
     "FILTER",
     "NULLS",
     "COLLATE",
+    "OVER",
+    "PARTITION",
+    "PRECEDING",
+    "FOLLOWING",
 ]
 
 pub fn is_clause(t: Tok) bool {
@@ -631,8 +725,9 @@ pub fn number_sql(t: Tok) []u8 {
     out
 }
 
-/// `"text"` (a Charmi string token) as an SQL literal `'text'`: its bytes, `'` doubled.  SQL text has no
-/// escapes, so a `\` escape is refused rather than guessed.
+/// `"text"` (a Charmi string token) as an SQL literal `'text'`: the string's bytes, `'` doubled.  The Charmi
+/// escapes `\\`, `\"`, `\'`, `\n`, `\t`, `\r` become their characters (`ESCAPE "\\"` is SQL's `ESCAPE '\'`); the
+/// others are refused rather than guessed.
 pub fn sql_string(lit: Tok) []u8 {
     let s = lit.text
     if s.len < 2 or s[0] != b'"' {
@@ -640,18 +735,37 @@ pub fn sql_string(lit: Tok) []u8 {
     }
     var out: []u8 = "'"
     var start: usize = 1
-    for i in 1..s.len - 1 {
-        if s[i] == b'\\' {
-            fail(
-                lit.span,
-                "SQL text has no escapes",
-                "write the character itself, or bind the value as a `$parameter`",
-            )
-        }
+    var i: usize = 1
+    while i < s.len - 1 {
         if s[i] == b'\'' {
             out = cat(out, s[start..i + 1], "'")
             start = i + 1
+        } else if s[i] == b'\\' {
+            let e = s[i + 1]
+            let ch = if e == b'\\' {
+                "\\"
+            } else if e == b'"' {
+                "\""
+            } else if e == b'\'' {
+                "''"
+            } else if e == b'n' {
+                "\n"
+            } else if e == b't' {
+                "\t"
+            } else if e == b'r' {
+                "\r"
+            } else {
+                fail(
+                    lit.span,
+                    "this escape has no SQL spelling here",
+                    "write the character itself, or bind the value as a `$parameter`",
+                )
+            }
+            out = cat(out, s[start..i], ch)
+            i += 1
+            start = i + 1
         }
+        i += 1
     }
     cat(out, s[start..s.len - 1], "'")
 }

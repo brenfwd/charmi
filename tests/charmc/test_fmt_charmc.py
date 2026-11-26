@@ -293,7 +293,7 @@ class CliTests(Tmp):
 
     def test_crash_between_write_and_replace(self) -> None:
         p = self.write("a.charmi", UGLY)
-        r = run(["a.charmi"], self.dir, env_extra={"CHARMI_FMT_FAIL_REPLACE": "1"})
+        r = run(["a.charmi"], self.dir, env_extra={"CHARMI_TEST_HOOKS": "fmt-fail-replace"})
         self.assertEqual((r.returncode, r.stderr), (2, "error: cannot write `a.charmi`: Input/output error\n"))
         self.assertEqual(read(p), UGLY)
         self.assertEqual(sorted(os.listdir(self.dir)), ["a.charmi"], "the temporary file is removed")

@@ -401,7 +401,7 @@ class QueryTests(AffectedTest):
             "  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ part of a cycle\n"
             "  = note: `util` is first required by app -> util\n"
             f"  = note: in the dependency package `other 0.0.0` (path {real}/crates/other)\n"
-            "  = help: packages cannot depend on each other in a loop (decisions D-424)\n\n"
+            "  = help: packages cannot depend on each other in a loop\n\n"
             "error: aborting due to 1 previous error\n",
         )
 
@@ -429,6 +429,10 @@ class QueryTests(AffectedTest):
         self.assertEqual(
             r.stderr,
             "error[K0101]: workspace member `crates/other` does not exist\n"
+            " --> charmi.toml:2:1\n"
+            "  |\n"
+            '2 | members = ["crates/app", "crates/util", "crates/tools", "crates/other"]\n'
+            "  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ listed in `members`\n"
             "  = help: make it a package (`charmi new crates/other`), or remove it from `[workspace] members` "
             "in `charmi.toml`\n\n"
             "error: aborting due to 1 previous error\n",

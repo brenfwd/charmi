@@ -60,6 +60,7 @@ class FakeSteps:
         self.fixes = []
         self.kept, self.probe_count = [], 0
         self.spot_tests = None
+        self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
         self.master_ci_dir = master_ci_dir  # master-ci's verdicts (`latest`); none there unless a test writes one
 
@@ -88,8 +89,14 @@ class FakeSteps:
         self.spot_tests = tests
         return not self.has("spot-bad"), "FAIL: test_spot"
 
+    def quick(self):
+        self.calls.append("quick")
+        return not self.has("quick-bad"), "FAIL: corpus quick"
+
     def gate(self):
         self.calls.append("gate")
+        if self.on_gate:
+            self.on_gate()
         together = self.has("pair-a") and self.has("pair-b")  # red only when both lanes are in
         return not (self.has("gate-bad") or together), "VERIFY full=1 bootstrap=0\nFAIL: test_x"
 
@@ -410,6 +417,11 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual((self.lanes("landed"), self.lanes("needs-author"), self.lanes("train")), (["a", "c"], ["b"], []))
         self.assertRegex(self.events(), r" EVICTED b full gate VERIFY full=1 bootstrap=0 \| FAIL: test_x ")
         self.assertRegex(self.events(), r" NEEDS-AUTHOR b EVICTED full gate ")
+        # the bisect is announced, and each probe named, so that its gates do not look like restarts of the batch
+        self.assertRegex(self.events(), r" BISECT full gate red at [0-9a-f]{7,} \(VERIFY full=1 bootstrap=0 \| FAIL: test_x\)"
+                                        r": probing 3 lane\(s\)")
+        self.assertIn(" PROBE full gate on master + nothing\n", self.events())
+        self.assertIn(" PROBE full gate on master + a b\n", self.events())
         # the rest re-run only the red stage (and regen, which commits the merged tree's generated files)
         after = self.steps.calls[self.steps.calls.index("gate") + 1:]
         self.assertEqual([c for c in after if c in ("preflight", "regen", "spot", "gate")][-2:], ["regen", "gate"])
@@ -455,6 +467,46 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.run_queue(once=True)
         self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertIn(" RETRY a ", self.events())
+
+    def test_a_manual_eviction_abandons_the_gate_and_merges_the_rest_again(self):
+        self.set_evict(True)
+        for lane, name in (("a", "a.txt"), ("b", "b.txt"), ("c", "c.txt")):
+            self.commit(lane, name, "x")
+            self.add(lane)
+        calls = []
+
+        def evict_b_in_the_gate():
+            calls.append(1)
+            if len(calls) == 1:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(qr.main(["evict", "b", "--reason", "slow"]), 0)
+                raise qr.EvictionRequested()
+
+        self.steps.on_gate = evict_b_in_the_gate
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author"), self.lanes("train")), (["a", "c"], ["b"], []))
+        self.assertIn(" EVICTED b (manual: slow)\n", self.events())
+        self.assertEqual(len(calls), 2)  # the gate ran again on the remaining lanes
+        self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
+        self.assertEqual(os.listdir(qr.evict_dir()), [])
+
+    def test_evict_takes_a_pending_lane_to_needs_author_and_rm_removes_it(self):
+        self.commit("a", "a.txt", "x")
+        self.add("a")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(qr.main(["evict", "a", "--reason", "wrong"]), 0)
+            self.assertEqual((self.lanes("pending"), self.lanes("needs-author")), ([], ["a"]))
+            self.assertEqual(qr.main(["evict", "nope"]), 1)
+            self.assertEqual(qr.main(["rm", "a"]), 0)
+        self.assertEqual((self.lanes("needs-author"), self.lanes("removed")), ([], ["a"]))
+
+    def test_a_running_stage_is_killed_by_its_process_group_when_an_eviction_is_requested(self):
+        steps = qr.Steps(self.worktree)
+        self.patch(qr, "EVICT_POLL_SECONDS", 0.05)
+        with open(os.path.join(qr.evict_dir(), "x"), "w", encoding="utf-8") as f:
+            f.write("r\n")
+        with self.assertRaises(qr.EvictionRequested):
+            steps.sh("probe", "sh", "-c", "sleep 600 & wait", write_log=False)
 
     def test_a_single_red_lane_is_evicted_and_nothing_lands(self):
         self.set_evict(True)
@@ -848,6 +900,16 @@ class EvictionLogsTest(unittest.TestCase):
         self.assertLess(out.index("rename detection"), out.index("VERIFY"))  # in order, not stderr last
         self.assertEqual(qr.failure_lines(out), "charmc  FAIL | VERIFY full=1 bootstrap=0 1200 s")
         self.assertEqual(qr.failure_lines("warning: x\nlast line\nwarning: y\n"), "last line")
+
+    def test_failure_lines_lead_with_the_first_failing_test_and_name_a_kill(self):
+        noise = "".join(f"FAIL     t{i}\n" for i in range(8))
+        out = ("    FAIL: test_x (m.C.test_x)\n    Traceback (most recent call last):\n    AssertionError: -9 != 0 : \n"
+               + noise + "GATE FAILED quick tier\n")
+        got = qr.failure_lines(out)
+        self.assertTrue(got.startswith("killed (memory), retry | FAIL: test_x (m.C.test_x) | AssertionError: -9 != 0"), got)
+        self.assertTrue(got.endswith("GATE FAILED quick tier"), got)
+        plain = qr.failure_lines("ERROR: test_y (m.C.test_y)\nValueError: boom\n")
+        self.assertIn("ERROR: test_y (m.C.test_y)", plain)
 
 
 class EditAndServiceTest(unittest.TestCase):
@@ -1290,9 +1352,10 @@ class PickBatchTest(unittest.TestCase):
 
     @staticmethod
     def lanes(*names):
-        """`q!` quiet, `p^` priority, `f~` fast."""
-        return [types.SimpleNamespace(lane=n.rstrip("!^~"), quiet=n.endswith("!"), priority=n.endswith("^"),
-                                      lane_path=qr.FAST if n.endswith("~") else qr.GATED) for n in names]
+        """`q!` quiet, `p^` priority, `f~` fast, `o*` optimistic."""
+        paths = {"~": lane_class.FAST, "*": lane_class.OPTIMISTIC}
+        return [types.SimpleNamespace(lane=n.rstrip("!^~*"), quiet=n.endswith("!"), priority=n.endswith("^"),
+                                      lane_path=paths.get(n[-1], lane_class.GATED)) for n in names]
 
     def picked(self, *names, clashing=()):
         pairs = {frozenset(pair) for pair in clashing}
@@ -1303,6 +1366,7 @@ class PickBatchTest(unittest.TestCase):
         self.assertEqual(self.picked(*names), names[:qr.MAX_BATCH])
         self.assertEqual(qr.MAX_BATCH, 4)
         self.assertEqual(self.picked("f~", "a", "g~", "b"), ["a", "b"])
+        self.assertEqual(self.picked("o*", "a"), ["a"])  # an optimistic lane lands alone too
 
     def test_a_lane_that_clashes_with_a_chosen_one_waits_for_the_next_batch(self):
         self.assertEqual(self.picked("a", "b", "c", "d", "e", clashing=[("a", "c")]), ["a", "b", "d", "e"])
@@ -1381,6 +1445,20 @@ class ClassifyTest(QueueRepo, unittest.TestCase):
         git(self.main, "push", "-q", "origin", "master")
         self.assertEqual(self.classified("std/web.charmi")[0], lane_class.GATED)  # a new key: computed again
 
+    def test_charmc_changes_in_the_optimistic_table_are_optimistic(self):
+        self.assertEqual(self.classified("charmc/src/lsp/server.charmi"), (lane_class.OPTIMISTIC, ["lsp"]))
+        self.assertEqual(self.classified("charmc/src/sema/closures_diag.charmi"),
+                         (lane_class.OPTIMISTIC, ["diagnostics"]))
+        self.assertEqual(self.classified("charmc/src/backend/codegen.charmi")[0], lane_class.GATED)
+
+    def test_a_demoted_category_is_gated(self):
+        os.makedirs(self.cache)
+        with open(os.path.join(self.cache, lane_class.QUEUE_LOG), "w", encoding="utf-8") as f:
+            f.write("2026-11-25T10:00:00Z DEMOTED lsp (2 of its last 10 optimistic landings reverted)\n")
+        self.assertEqual(self.classified("charmc/src/lsp/server.charmi"),
+                         (lane_class.GATED, ["(category lsp demoted: ./x queue stats)"]))
+        self.assertEqual(self.classified("docs/x.md")[0], lane_class.FAST)  # a demotion gates its category alone
+
     def test_add_records_the_class_and_list_shows_it(self):
         self.patch(qr.lane_class, "classify", REAL_CLASSIFY)
         self.commit("f", "docs/x.md", "x\n")
@@ -1393,6 +1471,53 @@ class ClassifyTest(QueueRepo, unittest.TestCase):
         with contextlib.redirect_stdout(out):
             qr.main(["list"])
         self.assertIn("pending 2: f(fast) g(gated,priority)", out.getvalue())
+
+
+class OptimisticTableTest(unittest.TestCase):
+    """lane_class's optimistic table: which charmc paths land without the full gate, and the small-change limit."""
+
+    def test_the_categories_of_the_table(self):
+        for path, category in (("charmc/src/diagnostics/render.charmi", "diagnostics"),
+                               ("charmc/src/explain.charmi", "diagnostics"),
+                               ("charmc/src/codes.charmi", "diagnostics"),
+                               ("charmc/src/sema/methods_report.charmi", "diagnostics"),
+                               ("charmc/src/sema/coerce_help.charmi", "diagnostics"),
+                               ("charmc/src/lsp/features_hover.charmi", "lsp"),
+                               ("charmc/src/fmt/printer.charmi", "fmt"),
+                               ("charmc/src/tools/fix/typed.charmi", "tools"),
+                               ("charmc/src/cli/flags.charmi", "cli"),
+                               ("charmc/src/usage.charmi", "cli"),
+                               ("charmc/tests/goldens/a.txt", "tests"),
+                               ("tests/charmc/test_fmt_charmc.py", "tests"),
+                               ("charmc/src/sema/stmts.charmi", lane_class.SMALL),
+                               ("charmc/src/checkers/ranges.charmi", lane_class.SMALL)):
+            self.assertEqual(lane_class.optimistic_category(path), category, path)
+
+    def test_the_core_is_never_optimistic(self):
+        for path in ("charmc/src/backend/codegen.charmi", "charmc/src/middle/lower.charmi",
+                     "charmc/src/build/driver.charmi", "charmc/src/main.charmi", "charmc/src/frontend/parser.charmi",
+                     "charmc/src/sema/types.charmi", "charmc/src/sema/coerce.charmi", "charmc/src/sema/ct/eval.charmi",
+                     "charmc/src/sema/generics.charmi", "charmc/src/sema/hir.charmi", "charmc/src/sema/state.charmi",
+                     "charmc/src/checkers/borrow.charmi", "charmc/src/support/hash.charmi", "charmc/charmi.toml",
+                     "tests/charmc/wasm_build.py", "tests/charmc/golden.py", "bootstrap/wasm.c", "ci.sh",
+                     "third_party/deps.toml"):
+            self.assertEqual(lane_class.optimistic_category(path), "", path)
+            self.assertEqual(lane_class.decide([path], {path: 1}, set())[0], lane_class.GATED, path)
+
+    def test_a_small_change_is_optimistic_and_a_larger_one_gated(self):
+        files = [f"charmc/src/sema/s{i}.charmi" for i in range(lane_class.SMALL_FILES + 1)]
+        self.assertEqual(lane_class.decide(files[:1], {files[0]: lane_class.SMALL_LINES}, set()),
+                         (lane_class.OPTIMISTIC, [lane_class.SMALL]))
+        self.assertEqual(lane_class.decide(files[:1], {files[0]: lane_class.SMALL_LINES + 1}, set())[0], lane_class.GATED)
+        self.assertEqual(lane_class.decide(files, {f: 1 for f in files}, set())[0], lane_class.GATED)
+        lsp = "charmc/src/lsp/server.charmi"  # a large change in a table category does not count towards the limit
+        self.assertEqual(lane_class.decide([lsp, files[0]], {lsp: 900, files[0]: 5}, set()),
+                         (lane_class.OPTIMISTIC, ["lsp", lane_class.SMALL]))
+
+    def test_one_core_path_gates_the_lane(self):
+        paths = ["charmc/src/lsp/server.charmi", "charmc/src/backend/codegen.charmi"]
+        self.assertEqual(lane_class.decide(paths, {}, set()), (lane_class.GATED, paths[1:]))
+        self.assertEqual(lane_class.decide([], {}, {"lsp"}), (lane_class.FAST, []))
 
 
 class FastPathTest(QueueRepo, unittest.TestCase):
@@ -1448,6 +1573,46 @@ class FastPathTest(QueueRepo, unittest.TestCase):
         self.assertIn(" RETRY f ", self.events())
         self.assertTrue({"docs.txt", "fix.txt"} <= set(self.master_files()))  # the reverted work is back
         self.assertEqual(self.fast_steps.kicks, 3)  # each landing and the revert
+
+    def test_an_optimistic_lane_lands_alone_after_the_quick_tier(self):
+        self.commit("o", "charmc/src/lsp/server.charmi", "x\n")
+        self.add("o", "tests.unit.test_o")
+        self.assertRegex(self.events(), r" ADDED o tip=\w+ path=optimistic ")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["o"])
+        self.assertRegex(self.events(), r" LANDED o at [0-9a-f]{9} \(optimistic, \d+ s\) categories=lsp\n")
+        self.assertEqual(self.fast_steps.calls, ["fix_drift", "regen", "preflight", "spot", "quick"])
+        self.assertEqual(self.steps.calls, [])  # no batch, no full gate
+        self.assertEqual(self.first_parent_subjects()[0], "Merge origin/o (optimistic lane)")
+
+    def test_a_red_quick_tier_holds_the_optimistic_lane(self):
+        self.commit("o", "charmc/src/lsp/server.charmi", "x\n")
+        self.commit("o", "quick-bad", "x", branch_from="origin/o")
+        self.add("o")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("needs-author"), ["o"])
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR o FAST-RED quick tier: FAIL: corpus quick")
+
+    def test_reverts_demote_the_category_and_its_next_lane_is_gated(self):
+        reverted = []
+        for lane in ("o1", "o2"):
+            self.commit(lane, f"charmc/src/lsp/{lane}.charmi", "x\n")
+            self.add(lane)
+            self.run_queue(once=True)
+            merge = git(self.main, "rev-parse", "origin/master")
+            self.verdict(f"{merge} RED corpus culprit {merge}")
+            self.run_queue(once=True)
+            reverted.append(lane)
+            self.assertEqual(self.lanes("needs-author"), reverted)
+        self.assertEqual(self.events().count(" DEMOTED "), 1)
+        self.assertRegex(self.events(), r" DEMOTED lsp \(2 of its last 10 optimistic landings reverted\)")
+        self.assertTrue(self.first_parent_subjects()[0].startswith("Revert optimistic lane o2: "))
+        self.commit("o3", "charmc/src/lsp/o3.charmi", "x\n")
+        self.add("o3")
+        self.assertRegex(self.events(), r" ADDED o3 tip=\w+ path=gated")
+        self.assertEqual(qr.main(["promote", "lsp"]), 0)
+        self.assertIn(" PROMOTED lsp (by hand)\n", self.events())
+        self.assertEqual(qr.classify_entry(self.main, "o3", git(self.main, "rev-parse", "origin/o3")), lane_class.OPTIMISTIC)
 
     def test_a_culprit_that_is_not_a_fast_lane_is_left_to_a_fixer(self):
         self.verdict(f"{git(self.main, 'rev-parse', 'master')} RED corpus culprit {git(self.main, 'rev-parse', 'master')}")
@@ -1543,7 +1708,9 @@ class StatsTest(unittest.TestCase):
     LOG = """2026-11-25T10:00:00Z ADDED f tip=1 path=fast
 2026-11-25T10:00:00Z ADDED g tip=2 path=gated TESTS="x"
 2026-11-25T10:00:00Z ADDED old tip=3
+2026-11-25T10:00:00Z ADDED o tip=4 path=optimistic
 2026-11-25T10:30:00Z LANDED f at abc (fast, 1800 s)
+2026-11-25T11:00:00Z LANDED o at bcd (optimistic, 600 s) categories=lsp
 2026-11-25T12:00:00Z LANDED g old at def (900 s)
 2026-11-25T23:00:00Z TRUNK RED abc corpus culprit abc
 2026-11-25T23:10:00Z REVERTED f abc master-ci RED corpus at abc (revert 9)
@@ -1557,7 +1724,7 @@ class StatsTest(unittest.TestCase):
 
     def test_the_numbers_of_a_log(self):
         numbers = queue_stats.collect(self.LOG.splitlines())
-        self.assertEqual(numbers["latency"], {"fast": [0.5], "gated": [2.0, 2.0]})
+        self.assertEqual(numbers["latency"], {"fast": [0.5], "optimistic": [1.0], "gated": [2.0, 2.0]})
         self.assertEqual({day: round(h, 2) for day, h in numbers["red"].items()}, {"2026-11-25": 1.0, "2026-11-26": 1.0})
         self.assertEqual(dict(numbers["reverts"]), {"2026-11-25": 1})
         self.assertEqual(dict(numbers["evictions"]), {"2026-11-26": 2})
@@ -1569,5 +1736,37 @@ class StatsTest(unittest.TestCase):
                 f.write(self.LOG)
             out = io.StringIO()
             self.assertEqual(queue_stats.report(path, out=out), 0)
-        self.assertIn("fast  queue-to-land: 1 lanes, median 0.50 h, p90 0.50 h", out.getvalue())
-        self.assertIn("2026-11-25     1     2    1.0        1          0", out.getvalue())
+        self.assertIn("fast       queue-to-land: 1 lanes, median 0.50 h, p90 0.50 h, 1 reverted (100%)", out.getvalue())
+        self.assertIn("optimistic queue-to-land: 1 lanes, median 1.00 h, p90 1.00 h, 0 reverted (0%)", out.getvalue())
+        self.assertIn("optimistic lsp: 1 landed, 0 reverted (0%); last 1: 0 reverted", out.getvalue())
+        self.assertIn("optimistic demoted: none", out.getvalue())
+        self.assertIn("2026-11-25     1    1     2    1.0        1          0", out.getvalue())
+
+    def optimistic_log(self, outcomes, category="lsp"):
+        """A log of optimistic landings of `category`, each reverted where `outcomes` says True."""
+        lines = []
+        for i, reverted in enumerate(outcomes):
+            lines.append(f"2026-11-25T10:00:{i:02}Z LANDED l{i} at s{i} (optimistic, 60 s) categories={category},tests")
+            if reverted:
+                lines.append(f"2026-11-25T10:00:{i:02}Z REVERTED l{i} s{i} master-ci RED corpus at s{i} (revert r{i})")
+        return lines
+
+    def test_two_reverts_in_the_last_ten_landings_demote_the_category(self):
+        self.assertEqual(queue_stats.to_demote(self.optimistic_log([True])), [])  # 1 of 10: within the limit
+        self.assertEqual(queue_stats.to_demote(self.optimistic_log([True, False, True])), [("lsp", 2), ("tests", 2)])
+        # the first revert has left the window of the last 10
+        self.assertEqual(queue_stats.to_demote(self.optimistic_log([True] + [False] * 9 + [True])), [])
+        lines = self.optimistic_log([True, True]) + ["2026-11-25T11:00:00Z DEMOTED lsp (2 of ...)"]
+        self.assertEqual(queue_stats.demoted(lines), {"lsp"})
+        self.assertEqual(queue_stats.to_demote(lines), [("tests", 2)])  # lsp is demoted already
+        lines += ["2026-11-25T12:00:00Z PROMOTED lsp (by hand)"]
+        self.assertEqual(queue_stats.demoted(lines), set())
+        self.assertEqual(queue_stats.to_demote(lines), [("tests", 2)])  # a fresh window for lsp
+
+    def test_a_revert_counts_against_the_last_landing_only(self):
+        lines = self.optimistic_log([False]) + [
+            "2026-11-25T11:00:00Z LANDED l0 at x (fast, 5 s)",
+            "2026-11-25T11:05:00Z REVERTED l0 x master-ci RED corpus at x (revert y)"]
+        history, _ = queue_stats.optimistic_history(lines)
+        self.assertEqual(history["lsp"], [["l0", False]])  # the revert was of its fast landing
+        self.assertEqual(queue_stats.collect(lines)["reverts_by_path"], {"fast": 1})

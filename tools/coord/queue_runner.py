@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""The landing queue: `./x queue add | edit | run | list | rm | stats | restart | status` (hybrid model, 2026-11-25).
+"""The landing queue: `./x queue add | edit | run | list | rm | stats | promote | restart | status` (hybrid model,
+2026-11-25).
 
-`add` classifies the lane (tools/coord/lane_class.py): `gated` when `git diff origin/<trunk>...TIP` touches charmc/,
-bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or a std module charmc imports, else `fast`.  It test-merges
+`add` classifies the lane from its diff (tools/coord/lane_class.py): `fast` when `git diff origin/<trunk>...TIP`
+touches nothing of charmc/, bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or a std module charmc imports;
+`optimistic` when what it touches there is in lane_class's optimistic table (diagnostics, lsp, fmt, tools, cli,
+tests; small sema changes) and the category is not demoted; else `gated`.  It test-merges
 the tip onto origin/<trunk> and next to each queued lane and WARNS with the clashing files (log `CLASH`); it never
 refuses.  `add` never waits for a smoke (the batch's preflight, spot checks and gate are the check);
 `--smoke` opts in to `./ci.sh --smoke --affected` first (gated lanes only).  `--priority` puts the lane first on its path, alone.
@@ -12,6 +15,9 @@ origin/<trunk> in the worktree charmi-queue-fast, fmt and regen drift is folded 
 lane's --tests run, and the merge (`--no-ff`, one first-parent commit per lane) is pushed to the trunk under a short
 lock (push.lock).  master-ci is started at once.  A master-ci RED whose bisect names a fast lane's merge is reverted
 on the trunk: `REVERTED <lane> ...`, the lane to needs-author.  Its next landing reapplies the reverted work.
+An optimistic lane takes the same path after fast lanes, with one more check before the push: `./ci.sh --quick
+--affected` (no bootstrap, no -O2 build or variant matrix).  More than 2 reverts in a category's last 10 optimistic
+landings demote it (`DEMOTED <category>`, queue_stats): its lanes are gated until `./x queue promote CATEGORY`.
 
 Gated path: batches of at most MAX_BATCH lanes, oldest first, skipping lanes that clash with one already in the
 batch (they wait for the next), merged naively (`--no-ff`) as branch `integ`, pushed to origin/integ, then:
@@ -20,7 +26,7 @@ batch (they wait for the next), merged naively (`--no-ff`) as branch `integ`, pu
            ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next batch
 
 A conflict outside the generated files (VS Code snapshots, which take a side and are regenerated) sends the lane to
-needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (prefixes:
+needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (`BISECT`, one `PROBE` per prefix:
 master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red:
 `EVICTED <lane> <stage> <evidence>`, the lane to needs-author, the rest merged again and re-run from the red stage
 (regen always runs again).  A red it cannot pin on a lane (the trunk itself red, a flake, a push or fetch stage)
@@ -69,7 +75,7 @@ import merge_drivers
 import merge_queue
 import seed_step
 import session_trailer
-from lane_class import FAST, GATED
+from lane_class import GATED, LANDS_ALONE
 
 IDLE_SECONDS = 1800
 MAX_BATCH = 4  # lanes in one gated batch; the oldest first, the rest wait for the next batch
@@ -185,7 +191,7 @@ class Entry:
         self.cached_tests: str = data.get("tests", "")
         self.quiet: bool = bool(data.get("quiet", False))  # `add --quiet`: rides alone
         self.evicted_at: str = data.get("evicted_at", "")  # the lane tip a red train evicted it at ("" if never)
-        self.lane_path: str = data.get("path", "")  # FAST or GATED; "" for an entry of before the hybrid model
+        self.lane_path: str = data.get("path", "")  # FAST, OPTIMISTIC or GATED; "" for an entry of before the hybrid model
         self.priority: bool = bool(data.get("priority", False))  # `add --priority`: first on its path, alone
         self.held_at: str = data.get("held_at", "")  # needs-author: the lane tip it is held at
         self.revert: str = data.get("revert", "")  # the trunk commit that reverted the lane's last fast landing
@@ -241,6 +247,65 @@ def needing_author() -> list[Entry]:
     return entries(NEEDS_AUTHOR)
 
 
+class EvictionRequested(Exception):
+    """`./x queue evict` asked for a lane of the running train: the stage in flight was killed."""
+
+
+def evict_dir() -> str:
+    return state("evict")
+
+
+def evict_requests() -> dict[str, str]:
+    """The manual eviction requests (`./x queue evict`): lane (`/` as `%`) -> reason."""
+    found = {}
+    for name in sorted(n for n in os.listdir(evict_dir()) if not n.startswith(".")):
+        with contextlib.suppress(OSError), open(os.path.join(evict_dir(), name), encoding="utf-8") as f:
+            found[name] = f.read().strip()
+    return found
+
+
+def cmd_evict(args: argparse.Namespace) -> int:
+    """A coordinator takes a lane out of the batch in flight: the runner abandons the stage it runs and merges the
+    rest again (EVICTED <lane> (manual: ...)); a pending lane goes to needs-author at once."""
+    lane = args.lane.removeprefix("origin/")
+    reason = args.reason or "no reason given"
+    if any(e.lane == lane for e in in_train()):
+        name = lane.replace("/", "%")
+        tmp = os.path.join(evict_dir(), f".{name}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(reason + "\n")
+        os.replace(tmp, os.path.join(evict_dir(), name))
+        print(f"queue: eviction of {lane} requested; the runner abandons its stage and merges the rest again")
+        return 0
+    for e in pending():
+        if e.lane == lane:
+            log(f"EVICTED {lane} (manual: {reason})")
+            hold_for_author(e, "EVICTED", f"(manual: {reason})")
+            return 0
+    print(f"queue: {lane} is not in the train or pending", file=sys.stderr)
+    return 1
+
+
+def apply_evictions(worktree: str, train: list[Entry]) -> bool:
+    """Carry out the requested evictions of lanes in `train` (a request for another lane is dropped); True when a
+    lane left, the rest merged onto a fresh origin/<trunk> again."""
+    old_integ = rev(worktree, f"origin/{INTEG}")
+    evicted = False
+    for name, reason in evict_requests().items():
+        os.remove(os.path.join(evict_dir(), name))
+        entry = next((e for e in train if e.lane == name.replace("%", "/")), None)
+        if entry is None:
+            log(f"NOTE eviction of {name} dropped: not in the train")
+            continue
+        log(f"EVICTED {entry.lane} (manual: {reason})")
+        hold_for_author(entry, "EVICTED", f"(manual: {reason})", worktree)
+        train.remove(entry)
+        evicted = True
+    if evicted and train:
+        merge_train(worktree, train, keep_fixes_of=old_integ)
+    return evicted
+
+
 def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", **extra) -> None:
     """Move the lane to needs-author, held at its branch's tip until that moves, and log it in the stable form
     `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator relays to the lane's agent."""
@@ -273,13 +338,18 @@ def push_lock():
     return file_lock(PUSH_LOCK)
 
 
-def classify_entry(worktree: str, lane: str, tip: str) -> str:
-    """The lane's path (FAST or GATED); GATED, logged, when the classification fails."""
+def classified(worktree: str, lane: str, tip: str) -> tuple[str, list[str]]:
+    """lane_class.classify of the lane: (FAST, OPTIMISTIC or GATED, why); GATED, logged, when it fails."""
     try:
-        return lane_class.classify(worktree, ORIGIN_TRUNK, tip, queue_dir())[0]
+        return lane_class.classify(worktree, ORIGIN_TRUNK, tip, queue_dir())
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
         log(f"NOTE {lane}: classification failed, gated: {err!r}")
-        return GATED
+        return GATED, [f"(classification failed: {err!r})"]
+
+
+def classify_entry(worktree: str, lane: str, tip: str) -> str:
+    """The lane's path (FAST, OPTIMISTIC or GATED)."""
+    return classified(worktree, lane, tip)[0]
 
 
 # Words of a command line, not test targets: `--tests "uv run python -m unittest tests.unit.x"` became
@@ -463,7 +533,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
 def cmd_rm(args: argparse.Namespace) -> int:
     lane = args.lane.removeprefix("origin/")
-    for e in pending():
+    for e in pending() + needing_author():
         if e.lane == lane:
             e.move("removed", reason="removed by hand")
             log(f"REMOVED {e.lane}")
@@ -502,6 +572,19 @@ def listed(entry: Entry) -> str:
 def cmd_stats(args: argparse.Namespace) -> int:
     import queue_stats
     return queue_stats.report(os.path.join(queue_dir(), "log"), days=args.days)
+
+
+def cmd_promote(args: argparse.Namespace) -> int:
+    """Undo a DEMOTED line: the category's lanes are optimistic again, with a fresh revert window."""
+    categories = [c for c, _ in lane_class.OPTIMISTIC_PATHS] + [lane_class.SMALL]
+    if args.category not in categories:
+        print(f"queue: no optimistic category {args.category!r}; one of {' '.join(categories)}", file=sys.stderr)
+        return 2
+    if args.category not in lane_class.demoted_categories(queue_dir()):
+        print(f"queue: {args.category} is not demoted")
+        return 0
+    log(f"PROMOTED {args.category} (by hand)")
+    return 0
 
 
 def runner_alive() -> bool:
@@ -591,6 +674,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+EVICT_POLL_SECONDS = 3.0  # how often a running stage looks for a manual eviction request
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    """Kill a stage's process group (it started its own session) and reap it."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.communicate()
+
+
 class Steps:
     """The train's stages and its wait for a fixer.  The real ones run the repository's tools in the runner's
     worktree, each stage's output in log_dir (`./x why queue`); tests replace them."""
@@ -608,14 +701,24 @@ class Steps:
            write_log: bool = True) -> tuple[bool, str]:
         """Run one stage; its output goes to log_dir/train-STAGE.out (unless the caller writes it), with a
         `GATE FAILED` line when it is red."""
-        try:
-            # stderr into stdout, in order: appended after it, git's warnings ended the output and became the
-            # evidence of an EVICTED line instead of the verdict (r-codes, 2026-11-23).
-            done = subprocess.run(list(argv), cwd=self.worktree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, timeout=timeout, env={**os.environ, **(env or {})}, check=False)
-            ok, out = done.returncode == 0, done.stdout
-        except subprocess.TimeoutExpired:
-            ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
+        # stderr into stdout, in order: appended after it, git's warnings ended the output and became the
+        # evidence of an EVICTED line instead of the verdict (r-codes, 2026-11-23).
+        proc = subprocess.Popen(list(argv), cwd=self.worktree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, env={**os.environ, **(env or {})}, start_new_session=True)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                out, _ = proc.communicate(timeout=EVICT_POLL_SECONDS)
+                ok = proc.returncode == 0
+                break
+            except subprocess.TimeoutExpired:
+                if evict_requests():  # only this stage's own process group dies
+                    kill_group(proc)
+                    raise EvictionRequested() from None
+                if time.monotonic() >= deadline:
+                    kill_group(proc)
+                    ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
+                    break
         if write_log:
             self.write_stage_log(stage, ok, out)
         return ok, out
@@ -691,6 +794,16 @@ class Steps:
         ok = all(passed for passed, _ in results)
         self.write_stage_log("spot checks", ok, out)  # every run's output, once
         return ok, out
+
+    def quick(self) -> tuple[bool, str]:
+        """An optimistic lane's last check: ci.sh's quick tier on the stages its change affects (`--affected`
+        against origin/<trunk>), in its own memory-capped scope; no bootstrap, no -O2 build, no variant matrix.
+        master-ci runs the rest once it has landed."""
+        tmp = os.path.expanduser("~/.cache/charmi-tmp/ci")  # on disk, as gate.sh's: /tmp is a quota'd tmpfs
+        os.makedirs(tmp, exist_ok=True)
+        return self.sh("quick tier", os.path.join(self.worktree, "x"), "run", "--", "./ci.sh", "--quick", "--affected",
+                       "--no-preflight", env={"CHARMI_CI_JOBS": os.environ.get("CHARMI_CI_JOBS", "8"), "TMPDIR": tmp},
+                       timeout=3600)
 
     def gate(self) -> tuple[bool, str]:
         """The full gate, the same one a lane's `./x gate full` runs."""
@@ -805,12 +918,30 @@ FAILURE_LINE = re.compile(r"^(VERIFY |GATE |FAIL|ERROR|.*\b(FAIL|FAILED|Error|er
 GIT_WARNING = re.compile(r"^(warning|hint): ")
 
 
+UNITTEST_FAIL = re.compile(r"^(FAIL|ERROR): \S+")  # unittest's `FAIL: test_x (module.Class.test_x)`
+UNITTEST_ASSERT = re.compile(r"^\w*(Error|Exception)\b")  # the traceback's last line: `AssertionError: -9 != 0`
+KILLED = re.compile(r"\b(Killed|SIGKILL)\b|exit(?:ed)?(?: status| code)? (?:137|-9)\b|: -9 != 0\b")
+
+
+def first_unittest_failure(lines: list[str]) -> list[str]:
+    """The first failing test's name line and its assertion line (the next traceback end after it); [] if none."""
+    stripped = [line.strip() for line in lines]
+    for i, line in enumerate(stripped):
+        if UNITTEST_FAIL.match(line):
+            return [line, *[x for x in stripped[i + 1:] if UNITTEST_ASSERT.match(x)][:1]]
+    return []
+
+
 def failure_lines(text: str, n: int = 6) -> str:
-    """The evidence of a RED or EVICTED line: the output's failure lines (the last n), else its last lines; never
-    git's warnings (`warning: exhaustive rename detection was skipped`), which say nothing about the failure."""
+    """The evidence of a RED, EVICTED or FAST-RED line: the first failing test (name and assertion), then the
+    output's failure lines (the last n), else its last lines; never git's warnings (`warning: exhaustive rename
+    detection was skipped`), which say nothing about the failure.  A SIGKILLed child says so (memory: retry)."""
     lines = [line for line in text.strip().splitlines() if not GIT_WARNING.match(line.strip())]
     failing = [line for line in lines if FAILURE_LINE.match(line.strip())]
-    return last_lines("\n".join(failing or lines), n)
+    tail = (failing or lines)[-n:]
+    head = [line for line in first_unittest_failure(lines) if line not in [t.strip() for t in tail]]
+    note = ["killed (memory), retry"] if KILLED.search(text) else []
+    return last_lines("\n".join([*note, *head, *tail]), n + len(head) + len(note))
 
 
 def short(worktree: str) -> str:
@@ -1095,6 +1226,7 @@ UNPINNABLE_STAGES = ("push", "fetch", "moved", "conflict")
 
 def probe_red(worktree: str, steps, lanes: list[Entry], stage: str) -> tuple[bool, str]:
     """Is `stage` (or one before it) red on origin/<trunk> plus `lanes` merged, with nothing published?"""
+    log(f"PROBE {stage} on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
     git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
     merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
     with steps.probe_logs():
@@ -1171,12 +1303,16 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
     return True
 
 
-def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
+def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
     if stage in UNPINNABLE_STAGES:
         return False
     steps.keep_red_logs(short(worktree))
+    # Each probe runs the stages up to the red one (a full gate each for a red gate): say so, or the batch looks
+    # stuck, its gate restarting for no reason, for hours (2026-11-25).
+    log(f"BISECT {stage} red at {short(worktree)} ({failure_lines(out)}): probing {len(train)} lane(s), "
+        f"each probe up to the {stage} (./x why {QUEUE_LANE})")
     old_integ = rev(worktree, f"origin/{INTEG}")
     found = find_culprit(worktree, steps, train, stage)
     if found is None:
@@ -1209,25 +1345,36 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     started = time.time()
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
     while True:
+        if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
+            if not train:
+                return
+            resume_at = ""
+            continue
         missing = unmerged(worktree, train)
         if missing:
             log(f"CONFLICT {' '.join(missing)}: not merged into origin/{INTEG} (a fixer merges "
                 f"{' '.join('origin/' + lane for lane in missing)} into origin/{INTEG} and pushes)")
             await_fix(worktree, steps)
             continue
-        stage, out = run_stages(worktree, steps, train, resume_at=resume_at)
-        resume_at = ""
-        if not stage:
-            stage, out = land(worktree, steps, train)
+        try:
+            stage, out = run_stages(worktree, steps, train, resume_at=resume_at)
+            resume_at = ""
             if not stage:
-                break
+                stage, out = land(worktree, steps, train)
+                if not stage:
+                    break
+            evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
+        except EvictionRequested:  # the stage (or a bisect probe) was killed: the loop's top evicts, merges, restarts
+            log("ABANDONED the stage in flight: a lane is evicted by hand")
+            resume_at = ""
+            continue
         if stage == "moved":
             git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
             log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
             continue
         if stage == "conflict":
             log(out)
-        elif EVICT and evict_culprit(worktree, steps, train, stage):
+        elif evicted:
             if not train:
                 return
             resume_at = stage
@@ -1235,6 +1382,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         else:
             log(f"RED {stage} at {short(worktree)} (./x why {QUEUE_LANE}): {failure_lines(out)}; "
                 f"a fixer pushes the fix to origin/{INTEG}")
+        if evict_requests():  # do not wait for a fixer: the loop's top evicts first
+            continue
         await_fix(worktree, steps)
     head = short(worktree)
     for e in train:
@@ -1254,10 +1403,10 @@ def after_landing(main: str) -> None:
 
 
 def pick_batch(waiting: list[Entry], clash) -> list[Entry]:
-    """The next gated batch from the pending lanes (oldest first; fast lanes are the fast path's): a priority lane
+    """The next gated batch from the pending lanes (oldest first; fast and optimistic lanes are the fast path's): a priority lane
     alone, else a quiet lane alone when it is the oldest, else the oldest MAX_BATCH lanes that are not quiet,
     skipping each lane for which `clash(lane, chosen)` is true of a lane already chosen (it waits for the next)."""
-    gated = [e for e in waiting if e.lane_path != FAST]
+    gated = [e for e in waiting if e.lane_path not in LANDS_ALONE]
     first = next((e for e in gated if e.priority), gated[0] if gated else None)
     if first is None or first.priority or first.quiet:
         return [first] if first else []
@@ -1397,7 +1546,7 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
-SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats")
+SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
 
 
 def main(argv: list[str]) -> int:
@@ -1416,7 +1565,7 @@ def main(argv: list[str]) -> int:
                    help=f"a gated lane rides alone in its own batch; otherwise a batch takes the {MAX_BATCH} oldest "
                         "pending gated lanes that do not clash and the rest wait for the next one")
     a.add_argument("--priority", action="store_true",
-                   help="first on its path (fast or gated), alone: replaces landing by hand")
+                   help="first on its path (fast, optimistic or gated), alone: replaces landing by hand")
     a.set_defaults(run=cmd_add)
     r = sub.add_parser("run", help="run trains of all pending lanes (the service runs this with --forever)")
     r.add_argument("--once", action="store_true", help="one train, then exit")
@@ -1435,7 +1584,15 @@ def main(argv: list[str]) -> int:
     st = sub.add_parser("stats", help="queue-to-land per path, trunk red hours, reverts and evictions per day")
     st.add_argument("--days", type=int, default=14, help="the last DAYS UTC days (default 14)")
     st.set_defaults(run=cmd_stats)
-    rm = sub.add_parser("rm", help="take a pending lane out of the queue")
+    pr = sub.add_parser("promote", help="make a DEMOTED optimistic category optimistic again (a fresh revert window)")
+    pr.add_argument("category")
+    pr.set_defaults(run=cmd_promote)
+    ev = sub.add_parser("evict", help="take a lane out of the running batch (needs-author); the runner abandons "
+                                      "its stage and merges the rest again")
+    ev.add_argument("lane")
+    ev.add_argument("--reason", default="")
+    ev.set_defaults(run=cmd_evict)
+    rm = sub.add_parser("rm", help="take a pending or needs-author lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
     args = ap.parse_args(argv)
