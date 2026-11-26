@@ -82,6 +82,8 @@ fn kind_name(k: ErrorKind) []u8 {
         ErrorKind.AddrNotAvailable => "AddrNotAvailable",
         ErrorKind.NotConnected => "NotConnected",
         ErrorKind.TimedOut => "TimedOut",
+        ErrorKind.HostDown => "HostDown",
+        ErrorKind.Unsupported => "Unsupported",
         ErrorKind.Other => "Other",
     }
 }

@@ -1,0 +1,219 @@
+// std.db.sql.parse.from: FROM items and joins (a phase of std.db.sql.parse).
+//
+//     from  := item (join item [ON e | USING (col, ..)])*
+//     join  := , | [NATURAL] [LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER] | INNER | CROSS] JOIN
+//     item  := [schema.]table [[AS] alias] [INDEXED BY index | NOT INDEXED]
+//            | [schema.]function(e, ..) [[AS] alias]
+//            | (select) [[AS] alias]
+//            | (from) [[AS] alias]
+//
+// Each item after the first carries its join in `op` (and NATURAL, OUTER in flags) and its constraint.  A
+// column list after an alias (`AS v(a, b)`) is PostgreSQL's, not SQLite's: it is refused with the CTE form.
+
+import std.db.sql
+import std.db.sql.ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.dialect.Feature
+import std.db.sql.lex.Tk
+import std.db.sql.lex.describe_tok
+import std.db.sql.lex.is_punct
+import std.db.sql.lex.is_word
+import std.db.sql.parse.Parser
+import std.db.sql.parse.at
+import std.db.sql.parse.at_name
+import std.db.sql.parse.close
+import std.db.sql.parse.eat
+import std.db.sql.parse.eat_punct
+import std.db.sql.parse.expect
+import std.db.sql.parse.expect_close
+import std.db.sql.parse.expect_open
+import std.db.sql.parse.expr.expr
+import std.db.sql.parse.expr.expr_list
+import std.db.sql.parse.expr.starts_select
+import std.db.sql.parse.fail
+import std.db.sql.parse.name
+import std.db.sql.parse.name_list
+import std.db.sql.parse.need
+import std.db.sql.parse.open
+import std.db.sql.parse.select.alias
+import std.db.sql.parse.select.select_stmt
+import std.db.sql.parse.tok
+import std.db.sql.parse.tok_at
+import std.meta.text
+import std.testing
+
+/// The FROM items, FROM already read: the first item, the rest chained.
+pub fn from_clause(p: &mut Parser) usize {
+    var chain = ast.Chain.init()
+    chain.push(&mut p.ast, from_item(p))
+    loop {
+        let (op, flags) = join_op(p)
+        if op == Op.None { break }
+        let item = from_item(p)
+        p.ast.set_op(item, op)
+        p.ast.set_flag(item, flags)
+        join_constraint(p, item, flags & ast.NATURAL != 0)
+        chain.push(&mut p.ast, item)
+    }
+    chain.head
+}
+
+/// A join operator, moving past it: the join and its NATURAL / OUTER flags; Op.None when none is next.
+fn join_op(p: &mut Parser) (Op, u32) {
+    if eat_punct(p, ",") { return (Op.Comma, 0) }
+    var flags: u32 = 0
+    if eat(p, "NATURAL") { flags = ast.NATURAL }
+    let op = join_kind(p)
+    if op == Op.Left or op == Op.Right or op == Op.Full {
+        if eat(p, "OUTER") { flags = flags | ast.OUTER }
+    }
+    if op == Op.None and flags == 0 and not at(p, "JOIN") { return (Op.None, 0) }
+    expect(p, "JOIN", "write `LEFT JOIN t ON ..`")
+    (if op == Op.None { Op.Join } else { op }, flags)
+}
+
+/// LEFT, RIGHT, FULL, INNER or CROSS, moving past it (RIGHT and FULL need the dialect's gate); else Op.None.
+fn join_kind(p: &mut Parser) Op {
+    let op = if at(p, "LEFT") {
+        Op.Left
+    } else if at(p, "RIGHT") {
+        Op.Right
+    } else if at(p, "FULL") {
+        Op.Full
+    } else if at(p, "INNER") {
+        Op.Inner
+    } else if at(p, "CROSS") {
+        Op.Cross
+    } else {
+        Op.None
+    }
+    if op == Op.Right { need(p, Feature.RightJoin) }
+    if op == Op.Full { need(p, Feature.FullJoin) }
+    if op != Op.None { p.pos += 1 }
+    op
+}
+
+/// `ON cond` or `USING (col, ..)` after a joined item; a NATURAL join takes neither.
+fn join_constraint(p: &mut Parser, item: usize, natural: bool) {
+    let on = at(p, "ON")
+    let using = at(p, "USING")
+    if natural and (on or using) {
+        fail(
+            p,
+            "a NATURAL join matches its columns by name, so it takes no ON or USING",
+            "remove NATURAL, or the ON / USING",
+        )
+    }
+    if on {
+        p.pos += 1
+        p.ast.set_kid(item, ast.FROM_ON, expr(p))
+    } else if using {
+        p.pos += 1
+        expect_open(p, "`USING (column, ..)`")
+        p.ast.set_kid(item, ast.FROM_USING, name_list(p, "a column both sides have"))
+    }
+}
+
+/// One FROM item.
+pub fn from_item(p: &mut Parser) usize {
+    let t = tok(p)
+    if t.k == Tk.Open { return parenthesized_item(p) }
+    if not at_name(p) {
+        fail(
+            p,
+            text.concat("expected a table, found ", describe_tok(t)),
+            "name a table, a view or a CTE",
+        )
+    }
+    let n = open(p, NodeKind.TableRef)
+    qualified_name(p, n, "a table")
+    if tok(p).k == Tk.Open {
+        p.ast.set_kind(n, NodeKind.TableFn)
+        p.pos += 1
+        if tok(p).k != Tk.Close { p.ast.set_kid(n, ast.ARGS, expr_list(p)) }
+        expect_close(p)
+    }
+    item_alias(p, n)
+    if p.ast.kind(n) == NodeKind.TableRef { indexed(p, n) }
+    close(p, n)
+}
+
+/// `name` or `schema.name` into node `n`'s KID and SCHEMA.
+pub fn qualified_name(p: &mut Parser, n: usize, what: []u8) {
+    let first = name(p, what)
+    if is_punct(tok(p), ".") and tok_at(p, 1).k == Tk.Word {
+        p.pos += 1
+        p.ast.set_kid(n, ast.SCHEMA, first)
+        p.ast.set_kid(n, ast.KID, name(p, what))
+    } else {
+        p.ast.set_kid(n, ast.KID, first)
+    }
+}
+
+/// `( select )` or `( from )`, with its alias.
+fn parenthesized_item(p: &mut Parser) usize {
+    let sub = starts_select(tok_at(p, 1))
+    let n = open(p, if sub { NodeKind.SubqueryFrom } else { NodeKind.JoinGroup })
+    p.pos += 1
+    p.ast.set_kid(n, ast.KID, if sub { select_stmt(p) } else { from_clause(p) })
+    expect_close(p)
+    item_alias(p, n)
+    close(p, n)
+}
+
+/// A FROM item's `[AS] alias`.  SQLite names no columns there: `AS v(a, b)` is refused with the CTE that does.
+fn item_alias(p: &mut Parser, n: usize) {
+    let a = alias(p)
+    p.ast.set_kid(n, ast.ALIAS, a)
+    if a == NONE or tok(p).k != Tk.Open { return }
+    let what = if p.ast.kind(n) == NodeKind.TableFn {
+        "a table function's"
+    } else if is_values(p, n) {
+        "a VALUES table's"
+    } else {
+        "a FROM item's"
+    }
+    let named = p.ast.first(a).text
+    fail(
+        p,
+        text.concat("SQLite takes no column names after ", text.concat(what, " alias")),
+        text.concat(
+            "name the columns in a CTE: `WITH ",
+            text.concat(named, "(a, b) AS (..) SELECT .. FROM ..`"),
+        ),
+    )
+}
+
+/// Item `n` is `(VALUES ..)`.
+fn is_values(p: &Parser, n: usize) bool {
+    if p.ast.kind(n) != NodeKind.SubqueryFrom { return false }
+    let body = p.ast.kid(p.ast.kid(n, ast.KID), ast.SEL_BODY)
+    p.ast.kind(body) == NodeKind.Values
+}
+
+/// `INDEXED BY index` or `NOT INDEXED` after a table.
+pub fn indexed(p: &mut Parser, n: usize) {
+    if at(p, "INDEXED") {
+        p.pos += 1
+        expect(p, "BY", "write `INDEXED BY index_name`")
+        p.ast.set_kid(n, ast.INDEXED, name(p, "an index"))
+    } else if at(p, "NOT") and is_word(tok_at(p, 1), "INDEXED") {
+        p.pos += 2
+        p.ast.set_flag(n, ast.NOT_INDEXED)
+    }
+}
+
+test "joins carry their operator and constraint" {
+    let d = comptime {
+        sql.dump_sqlite(
+            quote { SELECT * FROM a NATURAL LEFT JOIN b, c RIGHT OUTER JOIN d USING (k) CROSS JOIN json_each(c.j) AS e },
+        )
+    }
+    testing.expect_eq(
+        []u8,
+        "(Select _ (Core (Star) [(TableRef (Name a)) (TableRef Left #8 (Name b)) (TableRef Comma (Name c)) (TableRef Right #16 (Name d) _ _ _ _ (Name k)) (TableFn Cross (Name json_each) _ (Name e) (Column (Name j) (Name c)))]))",
+        d,
+    )?
+}
