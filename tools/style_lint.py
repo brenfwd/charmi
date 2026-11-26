@@ -870,15 +870,19 @@ def fix_script(root: str, found: list[Finding]) -> str:
 
 def run(root: str = ROOT, update: bool = False, init: bool = False, quiet: bool = False, cc: str | None = None,
         fix: str | None = None) -> int:
-    if cc is None:
+    auto_cc = cc is None
+    current = True
+    if auto_cc:
         cc, current = find_compiler(root)
         found, ran, why = collect(root, cc)
         if cc:
-            cc = matching_compiler(root, cc, current, why)
-            if not cc:
+            picked = matching_compiler(root, cc, current, why)
+            if not picked:
                 print("style-lint: FAIL: no compiler of this tree to run the rules with: `./x dev` failed", file=sys.stderr)
                 return 1
-            found, ran, why = collect(root, cc)
+            if picked != cc:
+                cc, current = picked, True
+                found, ran, why = collect(root, cc)
     else:
         found, ran, why = collect(root, cc)
     unran = set(RULES) - ran
@@ -897,6 +901,19 @@ def run(root: str = ROOT, update: bool = False, init: bool = False, quiet: bool 
         print(f"style-lint: baseline written ({len(found)} rows)")
         return 0
     new, stale, lowered = compare(found, baseline, ran, lambda row: still_defines(root, row))
+    # A cached compiler from another tree may predate a rule change on trunk (e.g. an optimistic fmt lane landed
+    # without refreshing charmc-O2/latest); re-judge plugin discrepancies with this tree's dev compiler before failing.
+    if auto_cc and cc and not current and any(not RULES[x.rule].message for x in (*new, *stale, *lowered)):
+        print("style-lint: cached compiler disagrees with baseline; re-checking with ./x dev", file=sys.stderr)
+        rebuilt = build_dev(root)
+        if not rebuilt:
+            print("style-lint: FAIL: no compiler of this tree to run the rules with: `./x dev` failed", file=sys.stderr)
+            return 1
+        found, ran, why = collect(root, rebuilt)
+        if set(RULES) - ran:
+            print(f"style-lint: FAIL: the fmt plugin rules ({PLUGIN}) could not run: {why}", file=sys.stderr)
+            return 1
+        new, stale, lowered = compare(found, baseline, ran, lambda row: still_defines(root, row))
     if update and (stale or lowered):
         gone = collections.Counter(stale)
         lower = {Row(r.rule, r.path, r.item): r for r in lowered}
