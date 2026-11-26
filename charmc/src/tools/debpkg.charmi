@@ -11,6 +11,7 @@
 import diagnostics.Abort
 import std.ascii
 import std.collections.List
+import std.compress.gzip
 import std.mem
 import std.str.fmt_u64
 import std.testing
@@ -32,6 +33,10 @@ const KIB: u64 = 1024
 const TAR_TOP: []u8 = "."
 const CONF_DIR: []u8 = "etc/"
 const UNIT_DIR: []u8 = "lib/systemd/system/"
+const MAN_DIR: []u8 = "usr/share/man/"
+const GZ_EXT: []u8 = ".gz"
+/// Debian Policy 12.1: manual pages must be compressed with `gzip -9`.
+const MAN_GZIP_LEVEL: u8 = 9
 const USR: []u8 = "usr/"
 /// The sysroot's directories that install below `/usr`.
 const USR_DIRS: [_][]u8 = ["bin/", "sbin/", "lib/", "libexec/", "share/", "include/"]
@@ -268,6 +273,32 @@ pub fn ar_member(out: &mut List(u8), name: []u8, data: []u8, mtime: u64) Abort!v
     Ok()
 }
 
+fn needs_man_gzip(path: []u8) bool {
+    mem.starts_with(path, MAN_DIR) and not mem.ends_with(path, GZ_EXT)
+}
+
+// Stages one sysroot file into the `.deb` data archive, gzip-compressing
+// manual pages under `usr/share/man/` per Debian Policy 12.1.
+fn stage_data_file(
+    alloc: mem.Allocator,
+    data: &mut packager.Staging,
+    rel: []u8,
+    body: []u8,
+    mode: u64,
+) Abort!bool {
+    defer var path = List(u8).init(alloc)
+    installed_path(rel, &mut path)?
+    if needs_man_gzip(path.as_slice()) {
+        defer var gz = List(u8).init(alloc)
+        if gzip.compress(alloc, body, MAN_GZIP_LEVEL, &mut gz).is_err() {
+            return Err(Abort.OutOfMemory)
+        }
+        path.extend_from_slice(GZ_EXT)?
+        return data.put_mode(path.as_slice(), gz.as_slice(), mode)
+    }
+    data.put_mode(path.as_slice(), body, mode)
+}
+
 /// Appends the `.deb` of `files` (the sysroot, as the tarball stages it) to `out`, every entry at `mtime`.
 /// False: an installed path is too long for a tar header.
 pub fn write_deb(
@@ -279,9 +310,9 @@ pub fn write_deb(
 ) Abort!bool {
     defer var data = packager.Staging.init(alloc)
     for it in files.items.iter() {
-        defer var path = List(u8).init(alloc)
-        installed_path(files.path_of(it), &mut path)?
-        if not data.put_mode(path.as_slice(), files.data_of(it), it.mode)? { return Ok(false) }
+        if not stage_data_file(alloc, &mut data, files.path_of(it), files.data_of(it), it.mode)? {
+            return Ok(false)
+        }
     }
     defer var control = packager.Staging.init(alloc)
     stage_control(c, files, &mut control)?
@@ -405,4 +436,35 @@ test "only bin, sbin, lib, libexec, share, include and etc have a place" (alloc:
     defer var control = packager.Staging.init(alloc)
     stage_control(&sample(), &files, &mut control)?
     testing.expect(control.items.len() == 2)?  // control and conffiles; no unit, no scripts
+}
+
+test "man pages are gzip-compressed in data staging" (alloc: mem.Allocator) {
+    defer var data = packager.Staging.init(alloc)
+    testing.expect(
+        stage_data_file(
+            alloc,
+            &mut data,
+            "share/man/man1/greet.1",
+            ".TH GREET 1\n",
+            packager.MODE_PLAIN,
+        )?,
+    )?
+    testing.expect(
+        stage_data_file(
+            alloc,
+            &mut data,
+            "share/man/man1/old.1.gz",
+            "raw-gz",
+            packager.MODE_PLAIN,
+        )?,
+    )?
+    testing.expect(stage_data_file(alloc, &mut data, "bin/greet", "elf", packager.MODE_EXEC)?)?
+    testing.expect_eq(3 as usize, data.items.len())?
+    let man = data.items.get(0) ?? return Err(testing.fail("missing man item"))
+    testing.expect_eq([]u8, "usr/share/man/man1/greet.1.gz", data.path_of(man))?
+    let gz = data.data_of(man)
+    testing.expect(gz.len >= 10 and gz[0] == 0x1f and gz[1] == 0x8b)?
+    let old = data.items.get(1) ?? return Err(testing.fail("missing old item"))
+    testing.expect_eq([]u8, "usr/share/man/man1/old.1.gz", data.path_of(old))?
+    testing.expect_eq([]u8, "raw-gz", data.data_of(old))?
 }

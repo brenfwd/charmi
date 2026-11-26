@@ -17,6 +17,7 @@ system binary for the refusal), so no build runs:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import os
@@ -242,9 +243,12 @@ class DebTest(PackageCase):
             for m in t.getmembers():
                 self.assertEqual((m.uid, m.gid, m.mtime), (0, 0, int(EPOCH)), m.name)
             self.assertEqual(t.extractfile("./usr/bin/greet").read(), static_elf())
-        for want in ("./usr/bin/greet", "./etc/greet/greet.toml", "./usr/share/man/man1/greet.1",
+            man_gz = t.extractfile("./usr/share/man/man1/greet.1.gz").read()
+            self.assertEqual(gzip.decompress(man_gz), b".TH GREET 1\n")
+        for want in ("./usr/bin/greet", "./etc/greet/greet.toml", "./usr/share/man/man1/greet.1.gz",
                      "./usr/share/doc/greet/LICENSE"):
             self.assertIn(want, names)
+        self.assertNotIn("./usr/share/man/man1/greet.1", names)
         sums = slurp(os.path.join(root, "target/package/SHA256SUMS"))
         self.assertIn(f"{hashlib.sha256(data).hexdigest()}  {DEB}\n", sums)
         self.assertEqual(slurp(self.deb(root) + ".sha256"), f"{hashlib.sha256(data).hexdigest()}  {DEB}\n")
@@ -355,6 +359,32 @@ class DebTest(PackageCase):
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
         self.assertIn("cannot be a Debian package version", r.stderr)
+
+    def test_completions_false_omits_shell_completions(self) -> None:
+        manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\ncompletions = false\n')
+        root = self.project("nocomp", manifest)
+        art = os.path.join(root, "target/release/artifacts")
+        for rel, body in (
+            ("share/bash-completion/completions/greet", "_greet() { :; }\n"),
+            ("share/zsh/site-functions/_greet", "#compdef greet\n"),
+            ("share/fish/vendor_completions.d/greet.fish", "complete -c greet\n"),
+        ):
+            p = os.path.join(art, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(body)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root), "r:gz") as t:
+            names = t.getnames()
+        self.assertIn(TOP + "/share/man/man1/greet.1", names)
+        for omit in ("bash-completion", "zsh", "fish"):
+            self.assertFalse(any(omit in n for n in names), f"unexpected {omit} in {names}")
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            deb_names = t.getnames()
+        self.assertIn("./usr/share/man/man1/greet.1.gz", deb_names)
+        for omit in ("bash-completion", "zsh", "fish"):
+            self.assertFalse(any(omit in n for n in deb_names), f"unexpected {omit} in {deb_names}")
 
 
 SERVICE_MANIFEST = DEB_MANIFEST + '[package.service]\nkind = "notify"\nlisten = "127.0.0.1:8737"\n'
