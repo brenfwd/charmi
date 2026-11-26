@@ -254,11 +254,17 @@ fn stage_dir(
         }
         if skip_completions and is_completion_path(rel.as_slice()) { continue }
         defer let data = read_bytes(env, full.as_slice()) ?? continue
-        let exec = match env.fs().stat(full.as_slice()) {
-            Ok(m) => (m.mode() & 73) != 0,
-            Err(_) => false,
+        let mode = match env.fs().stat(full.as_slice()) {
+            Ok(m) => if (m.mode() & 73) != 0 {
+                packager.MODE_EXEC
+            } else if (m.mode() & 63) == 0 {
+                packager.MODE_PRIVATE
+            } else {
+                packager.MODE_PLAIN
+            },
+            Err(_) => packager.MODE_PLAIN,
         }
-        if not st.put(rel.as_slice(), data.as_slice(), exec)? { return Ok(false) }
+        if not st.put_mode(rel.as_slice(), data.as_slice(), mode)? { return Ok(false) }
     }
     Ok(true)
 }
@@ -270,18 +276,77 @@ fn is_license_name(name: []u8) bool {
     false
 }
 
-// Whether `path` is a clean relative archive path: non-empty, no leading or trailing `/`, no `..`, `.` or empty
-// path components.
-fn clean_archive_path(path: []u8) bool {
-    if path.len == 0 or mem.starts_with(path, "/") or mem.ends_with(path, "/") { return false }
-    var start: usize = 0
-    for i in 0..(path.len +% 1) {
-        if i < path.len and path[i] != 47 { continue }
-        let seg = path.slice(start, i) ?? ""
-        if seg.len == 0 or eq(seg, ".") or eq(seg, "..") { return false }
-        start = i +% 1
+// The number of leading `../` segments in `path` (ignoring leading `./`).
+fn leading_parent_count(path: []u8) usize {
+    var rest = path
+    var count: usize = 0
+    while true {
+        if mem.starts_with(rest, "../") {
+            count +%= 1
+            rest = rest.slice(3, rest.len) ?? ""
+        } else if mem.starts_with(rest, "./") {
+            rest = rest.slice(2, rest.len) ?? ""
+        } else {
+            break
+        }
     }
-    true
+    count
+}
+
+fn slash_count(path: []u8) usize {
+    var n: usize = 0
+    for b in path {
+        if b == 47 { n +%= 1 }
+    }
+    n
+}
+
+fn parent_dir(path: []u8) ?[]u8 {
+    if path.len <= 1 { return None }
+    var i = path.len -% 1
+    while i > 0 {
+        if *(path.get(i) ?? &0u8) == 47 { return Some(path.slice(0, i) ?? "/") }
+        i -%= 1
+    }
+    None
+}
+
+fn is_within_root(path: []u8, root: []u8) bool {
+    if eq(path, root) { return true }
+    if eq(root, "/") { return mem.starts_with(path, "/") }
+    mem.starts_with(path, root) and *(path.get(root.len) ?? &0u8) == 47
+}
+
+fn is_workspace_or_repo_root(env: &Env, dir: []u8) Abort!bool {
+    let alloc = env.allocator()
+    defer var git_path = List(u8).init(alloc)
+    join(&mut git_path, dir, "/.git", "")?
+    if env.fs().stat(git_path.as_slice()).is_ok() { return Ok(true) }
+    defer var toml_path = List(u8).init(alloc)
+    join(&mut toml_path, dir, "/charmi.toml", "")?
+    if read_bytes(env, toml_path.as_slice()) is Some(text) {
+        defer text.deinit()
+        let ws_key: [_][]u8 = ["workspace"]
+        if packagemeta.kind_at(alloc, text.as_slice(), &ws_key) is Some(.Table) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Finds the confinement root for `[package.dist] include`: the nearest ancestor with `[workspace]` or `.git`,
+// else `pkg_root` itself.
+fn find_confine_root(env: &Env, pkg_root: []u8, out: &mut List(u8)) Abort!void {
+    var cur = pkg_root
+    for _ in 0..32 {
+        if is_workspace_or_repo_root(env, cur)? {
+            out.extend_from_slice(cur)?
+            return Ok()
+        }
+        cur = parent_dir(cur) ?? break
+    }
+    out.extend_from_slice(pkg_root)?
+    Ok()
 }
 
 // The destination path below `share/doc/NAME/` for a `[package.dist] include` entry: leading `./` and `../`
@@ -298,19 +363,64 @@ fn doc_rel_path(path: []u8) ?[]u8 {
             break
         }
     }
-    if clean_archive_path(rest) { Some(rest) } else { None }
+    if packager.is_clean_path(rest) { Some(rest) } else { None }
 }
 
-/// `share/doc/NAME/` + the root's license files and `[package.dist] include` files (including `../` workspace paths).
-/// Exit status: 0 staged, 1 refused or path too long (reported).
+// Whether `file` climbs above the confinement root (`max_up` `../` segments allowed) or resolves outside it.
+fn include_escapes(alloc: mem.Allocator, file: []u8, max_up: usize, root: []u8) bool {
+    if leading_parent_count(file) > max_up { return true }
+    defer var resolved = List(u8).init(alloc)
+    inputs.realpath_now(file, &mut resolved) and not is_within_root(resolved.as_slice(), root)
+}
+
+fn refuse_include_path(env: &Env, file: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    join(&mut m, "`[package.dist] include` path `", file, "` is not a relative file path")?
+    Ok(
+        pkgcmd.refuse(
+            env,
+            m.as_slice(),
+            "write a relative path like `README.md` or `../LICENSE`, without leading `/` or inner `..`",
+        ),
+    )
+}
+
+fn refuse_include(env: &Env, file: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    join(&mut m, "`[package.dist] include` path `", file, "` escapes the package or workspace root")?
+    Ok(
+        pkgcmd.refuse(
+            env,
+            m.as_slice(),
+            "only files inside the package or workspace root may be included",
+        ),
+    )
+}
+
+/// `share/doc/NAME/` + the root's license files and `[package.dist] include` files (confined to the package or
+/// workspace root).  Exit status: 0 staged, 1 refused or path too long (reported).
 fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!u8 {
     let alloc = env.allocator()
+    defer var pkg_root = List(u8).init(alloc)
+    if not inputs.realpath_now(".", &mut pkg_root) {
+        return fail(env, "cannot resolve the package root directory", "")
+    }
+    defer var confine_root = List(u8).init(alloc)
+    find_confine_root(env, pkg_root.as_slice(), &mut confine_root)?
+    let max_up = if slash_count(pkg_root.as_slice()) >= slash_count(confine_root.as_slice()) {
+        slash_count(pkg_root.as_slice()) -% slash_count(confine_root.as_slice())
+    } else {
+        0
+    }
     defer var root = List(u8).init(alloc)
     if inputs.names_now(env, ".", &mut root) {
         defer var names = List([]u8).init(alloc)
         packagemeta.split_nul(root.as_slice(), &mut names)?
         for n in names.iter() {
             if not is_license_name(*n) or inputs.isdir_now(env, *n) { continue }
+            if include_escapes(alloc, *n, max_up, confine_root.as_slice()) {
+                return refuse_include(env, *n)
+            }
             defer let data = read_bytes(env, *n) ?? continue
             defer var rel = List(u8).init(alloc)
             join(&mut rel, "share/doc/", run.dist_name, "/")?
@@ -327,16 +437,9 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
     defer var files = List([]u8).init(alloc)
     packagemeta.split_nul(included.as_slice(), &mut files)?
     for f in files.iter() {
-        let dest = doc_rel_path(*f) ?? {
-            defer var m = List(u8).init(alloc)
-            join(&mut m, "`[package.dist] include` path `", *f, "` is not a relative file path")?
-            return Ok(
-                pkgcmd.refuse(
-                    env,
-                    m.as_slice(),
-                    "write a relative path like `README.md` or `../LICENSE`, without leading `/` or inner `..`",
-                ),
-            )
+        let dest = doc_rel_path(*f) ?? return refuse_include_path(env, *f)
+        if include_escapes(alloc, *f, max_up, confine_root.as_slice()) {
+            return refuse_include(env, *f)
         }
         defer let data = read_bytes(env, *f) ?? continue
         defer var rel = List(u8).init(alloc)
@@ -370,7 +473,7 @@ fn stage_links(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort
         let link_path = *(parts.get(i) ?? break)
         let link_target = *(parts.get(i +% 1) ?? break)
         i +%= 2
-        if not clean_archive_path(link_path) {
+        if not packager.is_clean_path(link_path) {
             defer var m = List(u8).init(alloc)
             join(
                 &mut m,
@@ -396,9 +499,44 @@ fn stage_links(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort
             )?
             return Ok(pkgcmd.refuse(env, m.as_slice(), "ustar symlink targets are 1 to 100 bytes"))
         }
+        let link_bad = check_link(env, st, link_path, link_target)?
+        if link_bad != 0 { return Ok(link_bad) }
         if not st.put_symlink(link_path, link_target)? {
             return fail(env, "a symlink path is too long for a tar header in ", tgt)
         }
+    }
+    Ok(0)
+}
+
+// Refuses a link whose target escapes the archive root or whose path collides with a staged entry.
+// Exit status: 0 fine, 1 refused.
+fn check_link(env: &Env, st: &packager.Staging, link_path: []u8, link_target: []u8) Abort!u8 {
+    let alloc = env.allocator()
+    defer var m = List(u8).init(alloc)
+    if not packager.is_safe_symlink(link_path, link_target) {
+        join(&mut m, "`[package.dist] links` target `", link_target, "` escapes the package prefix")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "write a relative symlink target that stays inside the archive root",
+            ),
+        )
+    }
+    if st.has_symlink_conflict(link_path, true) {
+        join(
+            &mut m,
+            "`[package.dist] links` path `",
+            link_path,
+            "` collides with a staged file or directory",
+        )?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "a symlink may not overwrite or shadow a staged path",
+            ),
+        )
     }
     Ok(0)
 }
@@ -423,7 +561,7 @@ fn stage_service(run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!bool {
     }
     path.clear()
     sdunit.env_file_path(run.name, &mut path)?
-    if is_staged(st, path.as_slice()) { return Ok(true) }
+    if st.set_mode(path.as_slice(), packager.MODE_PRIVATE) { return Ok(true) }
     st.put_mode(path.as_slice(), "", packager.MODE_PRIVATE)
 }
 
@@ -712,6 +850,17 @@ fn write_deb(
             ),
         )
     }
+    if debpkg.invalid_unit(st) is Some(path) {
+        defer var m = List(u8).init(alloc)
+        join(&mut m, "invalid systemd unit path in .deb: `", path, "`")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "unit names under lib/systemd/system/ must match `[A-Za-z0-9_.@-]+.(service|socket|timer|path|target)` or live in a `.d/` drop-in directory",
+            ),
+        )
+    }
     let control = debpkg.Control {
         name: name.as_slice(),
         version: version.as_slice(),
@@ -724,7 +873,7 @@ fn write_deb(
     }
     defer var deb = List(u8).init(alloc)
     if not debpkg.write_deb(alloc, &control, st, run.epoch, &mut deb)? {
-        return fail(env, "an installed path is too long for a tar header in the .deb of ", tgt)
+        return fail(env, "a path is too long for a tar header, or a member too large for ar, in the .deb of ", tgt)
     }
     defer var file = List(u8).init(alloc)
     debpkg.file_name(&control, &mut file)?
@@ -943,6 +1092,31 @@ fn finish_outputs(env: &Env, run: &Run, opts: &Options, archives: []u8) Abort!u8
     )
 }
 
+// Refuses a name, dist name or version that is not a plain identifier.  Exit status: 0 fine, 1 refused.
+fn check_meta(env: &Env, meta: &packagemeta.Meta) Abort!u8 {
+    if not packagemeta.is_valid_package_name(meta.name.as_slice()) {
+        return fail(env, "invalid [package] name: ", meta.name.as_slice())
+    }
+    if not packagemeta.is_valid_package_name(meta.dist_name.as_slice()) {
+        return fail(env, "invalid [package.dist] name: ", meta.dist_name.as_slice())
+    }
+    if not packagemeta.is_valid_version(meta.version.as_slice()) {
+        return fail(env, "invalid [package] version: ", meta.version.as_slice())
+    }
+    Ok(0)
+}
+
+// 0 when every wanted target name is valid and `--prebuilt` has exactly one target, else the refusal's status.
+fn check_targets(env: &Env, opts: &Options, wanted: [][]u8) Abort!u8 {
+    for t in wanted {
+        if not packagemeta.is_valid_target(t) { return fail(env, "invalid target name: ", t) }
+    }
+    if opts.prebuilt.is_some() and wanted.len != 1 {
+        return fail(env, "--prebuilt names one executable: give it one target", "")
+    }
+    Ok(0)
+}
+
 /// `charmi package` (`argv` after the command): 0 done, 1 refused or failed, 2 usage.
 pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     if argv.get(0) is Some(sub) {
@@ -971,13 +1145,14 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     if not meta.load(manifest.as_slice())? {
         return fail(env, "charmi.toml needs [package] name and version to package", "")
     }
+    let meta_bad = check_meta(env, &meta)?
+    if meta_bad != 0 { return Ok(meta_bad) }
     let formats_path: [_][]u8 = ["package", "dist", "formats"]
     packagemeta.strings_at(manifest.as_slice(), &formats_path, &mut words)?
     let formats = formats_of(env, words.as_slice())? ?? return Ok(1)
     resolve_targets(manifest.as_slice(), opts.all_targets, &mut listed, &mut wanted)?
-    if opts.prebuilt.is_some() and wanted.len() != 1 {
-        return fail(env, "--prebuilt names one executable: give it one target", "")
-    }
+    let targets_bad = check_targets(env, &opts, wanted.as_slice())?
+    if targets_bad != 0 { return Ok(targets_bad) }
     if formats.deb { note_deb_defaults(env, &meta, wanted.as_slice()) }
     defer var service = sdunit.Service.init(alloc)
     if not load_service(env, manifest.as_slice(), &mut service)? { return Ok(1) }
@@ -1015,12 +1190,12 @@ test "target names" {
 }
 
 test "archive and include path normalization" {
-    testing.expect(clean_archive_path("bin/charmi"))?
-    testing.expect(not clean_archive_path(""))?
-    testing.expect(not clean_archive_path("/bin/charmi"))?
-    testing.expect(not clean_archive_path("bin/charmi/"))?
-    testing.expect(not clean_archive_path("bin/../charmi"))?
-    testing.expect(not clean_archive_path("bin//charmi"))?
+    testing.expect(packager.is_clean_path("bin/charmi"))?
+    testing.expect(not packager.is_clean_path(""))?
+    testing.expect(not packager.is_clean_path("/bin/charmi"))?
+    testing.expect(not packager.is_clean_path("bin/charmi/"))?
+    testing.expect(not packager.is_clean_path("bin/../charmi"))?
+    testing.expect(not packager.is_clean_path("bin//charmi"))?
     testing.expect(doc_rel_path("../LICENSE") is Some("LICENSE"))?
     testing.expect(doc_rel_path("../../docs/README.md") is Some("docs/README.md"))?
     testing.expect(doc_rel_path("./NOTICE") is Some("NOTICE"))?

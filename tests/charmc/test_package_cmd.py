@@ -312,7 +312,7 @@ class DebTest(PackageCase):
             for script in ("./postinst", "./postrm"):
                 self.assertEqual(t.getmember(script).mode, 0o755)
                 self.assertIn(b"systemctl daemon-reload", t.extractfile(script).read())
-            self.assertIn(b"systemctl enable --now greet.service", t.extractfile("./postinst").read())
+            self.assertIn(b"systemctl enable --now 'greet.service'", t.extractfile("./postinst").read())
         with tar_of(members[2][1]) as t:
             self.assertIn("./usr/lib/systemd/system/greet.service", t.getnames())
 
@@ -489,10 +489,10 @@ class ServiceTest(PackageCase):
             postinst = t.extractfile("./postinst").read().decode()
             prerm = t.extractfile("./prerm").read().decode()
             self.assertIn(b"daemon-reload", t.extractfile("./postrm").read())
-        self.assertIn("systemctl enable --now greet.service", postinst)
-        self.assertIn("systemctl try-restart greet.service", postinst)
+        self.assertIn("systemctl enable --now 'greet.service'", postinst)
+        self.assertIn("systemctl try-restart 'greet.service'", postinst)
         self.assertIn('[ "$1" = remove ]', prerm)
-        self.assertIn("systemctl disable --now greet.service", prerm)
+        self.assertIn("systemctl disable --now 'greet.service'", prerm)
         with tar_of(data) as t:
             self.assertEqual(t.extractfile("./usr/" + UNIT).read().decode(), unit)
             self.assertEqual(t.getmember("./etc/greet/greet.env").mode, 0o600)
@@ -583,6 +583,8 @@ class ReleaseLayoutTest(PackageCase):
         ws = os.path.join(self.tmp, "ws")
         pkg = os.path.join(ws, "charmc")
         os.makedirs(pkg)
+        with open(os.path.join(ws, "charmi.toml"), "w") as f:
+            f.write('[workspace]\nmembers = ["charmc"]\n')
         shutil.copy2(os.path.join(ROOT, "charmc/charmi.toml"), os.path.join(pkg, "charmi.toml"))
         for fname, body in (
             ("README.md", "# Charmi\n"),
@@ -665,6 +667,16 @@ class SigningTest(PackageCase):
         r_dup = self._run_pkg(root, "keygen", "--out", "release", "--passphrase-file", pw_file)
         self.assertEqual(r_dup.returncode, 1)
         self.assertIn("already exists", r_dup.stderr)
+
+        # --force over a pre-existing world-readable key still ends 0600.
+        os.chmod(key_path, 0o644)
+        r_force = self._run_pkg(root, "keygen", "--out", "release", "--passphrase-file", pw_file, "--force")
+        self.assertEqual(r_force.returncode, 0, r_force.stderr)
+        self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+        pub_b64 = ""
+        for line in r_force.stdout.splitlines():
+            if line.startswith("public key: "):
+                pub_b64 = line.split("public key: ", 1)[1].strip()
 
         # Sign tarball, deb and SHA256SUMS.
         r_pkg = self._run_pkg(
@@ -769,6 +781,110 @@ class SigningTest(PackageCase):
         ms = subprocess.run(["minisign", "-V", "-p", "rel.pub", "-m", tgz], cwd=root,
                             capture_output=True, text=True, timeout=TIMEOUT)
         self.assertEqual(ms.returncode, 0, ms.stderr)
+
+
+class SecurityHardeningTest(PackageCase):
+    """Regression tests for App Packager security findings C-3, H-3, H-4, and M-3."""
+
+    def test_c3_unit_validation_and_shell_quoting(self) -> None:
+        root = self.project("c3-bad", DEB_MANIFEST)
+        unit_dir = os.path.join(root, "target/release/artifacts/lib/systemd/system")
+        os.makedirs(unit_dir, exist_ok=True)
+        with open(os.path.join(unit_dir, "evil;id.service"), "w") as f:
+            f.write("[Unit]\n")
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("invalid systemd unit path", r.stderr)
+
+        # Valid unit + .d drop-in + @.service template: only the valid unit is enabled, shell-quoted.
+        root2 = self.project("c3-ok", DEB_MANIFEST)
+        u2 = os.path.join(root2, "target/release/artifacts/lib/systemd/system")
+        os.makedirs(os.path.join(u2, "greet.service.d"), exist_ok=True)
+        with open(os.path.join(u2, "greet.service"), "w") as f:
+            f.write("[Unit]\n")
+        with open(os.path.join(u2, "worker@.service"), "w") as f:
+            f.write("[Unit]\n")
+        with open(os.path.join(u2, "greet.service.d/override.conf"), "w") as f:
+            f.write("[Service]\n")
+        r2 = self.package(root2)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        with tar_of(ar_members(slurp(os.path.join(root2, "target/package", DEB), "rb"))[1][1]) as t:
+            postinst = t.extractfile("./postinst").read().decode()
+            prerm = t.extractfile("./prerm").read().decode()
+        self.assertIn("systemctl enable --now 'greet.service'", postinst)
+        self.assertIn("systemctl disable --now 'greet.service'", prerm)
+        self.assertNotIn("worker@", postinst)
+        self.assertNotIn("override.conf", postinst)
+
+    def test_h3_include_confinement_links_and_metadata(self) -> None:
+        cases = (
+            (MANIFEST + '[package.dist]\ninclude = ["../../../../../../etc/passwd"]\n',
+             "escapes the package or workspace root"),
+            (MANIFEST + '[package.dist]\nlinks = { "share/out" = "../../../../tmp" }\n',
+             "escapes the package prefix"),
+            (MANIFEST + '[package.dist]\nlinks = { "bin/abs" = "/etc/passwd" }\n',
+             "escapes the package prefix"),
+            ('[package]\nname = "../evil"\nversion = "1.0.0"\n', "invalid [package] name"),
+            (MANIFEST + '[package.dist]\nname = "../../../cron.d"\n', "invalid [package.dist] name"),
+            ('[package]\nname = "greet"\nversion = "1.0/../x"\n', "invalid [package] version"),
+        )
+        for i, (manifest, want) in enumerate(cases):
+            root = self.project(f"h3-{i}", manifest)
+            r = self.package(root)
+            self.assertEqual(r.returncode, 1, manifest)
+            self.assertIn(want, r.stderr, manifest)
+
+        # Invalid --target rejected.
+        root_t = self.project("h3-tgt", MANIFEST)
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        rt = subprocess.run([*_compiler.command(), "package", "--prebuilt", self.elf,
+                             "--target", "../bad"], cwd=root_t, env=env,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(rt.returncode, 1)
+        self.assertIn("invalid target name", rt.stderr)
+
+        # Symlink-parent Tar-Slip collision refused.
+        root_s = self.project("h3-slip", MANIFEST + '[package.dist]\nlinks = { "share/esc" = "../bin" }\n')
+        os.makedirs(os.path.join(root_s, "target/release/artifacts/share/esc"), exist_ok=True)
+        with open(os.path.join(root_s, "target/release/artifacts/share/esc/job"), "w") as f:
+            f.write("x\n")
+        rs = self.package(root_s)
+        self.assertEqual(rs.returncode, 1)
+        self.assertIn("collides with a staged file or directory", rs.stderr)
+
+    def test_h4_sdunit_injection_and_credentials_refused(self) -> None:
+        cases = (
+            ('[package]\nname = "greet"\nversion = "1.2.0"\ndescription = "hi\\n[Service]\\nProtectSystem=no"\n'
+             '[package.service]\n', "control character"),
+            (MANIFEST + '[package.service]\nlisten = "127.0.0.1:80\\nExecStart=/bin/sh"\n',
+             "control character"),
+            (MANIFEST + '[package.service]\nsystemd = 252\ncredentials = ["k:/etc/shadow"]\n',
+             "invalid credential ID"),
+            (MANIFEST + '[package.service]\nsystemd = 252\ncredentials = ["../shadow"]\n',
+             "invalid credential ID"),
+        )
+        for i, (manifest, want) in enumerate(cases):
+            root = self.project(f"h4-{i}", manifest)
+            r = self.package(root)
+            self.assertEqual(r.returncode, 1, manifest)
+            self.assertIn(want, r.stderr, manifest)
+
+    def test_m3_prestaged_env_keeps_0600_mode(self) -> None:
+        root = self.project("m3-env", DEB_MANIFEST + "[package.service]\n")
+        env_dir = os.path.join(root, "target/release/artifacts/etc/greet")
+        os.makedirs(env_dir, exist_ok=True)
+        env_file = os.path.join(env_dir, "greet.env")
+        with open(env_file, "w") as f:
+            f.write("# template\n")
+        os.chmod(env_file, 0o644)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            m = t.getmember(f"{TOP}/etc/greet/greet.env")
+            self.assertEqual(m.mode, 0o600)
+        with tar_of(ar_members(slurp(os.path.join(root, "target/package", DEB), "rb"))[2][1]) as t:
+            m = t.getmember("./etc/greet/greet.env")
+            self.assertEqual(m.mode, 0o600)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ const KIB: u64 = 1024
 const TAR_TOP: []u8 = "."
 const CONF_DIR: []u8 = "etc/"
 const UNIT_DIR: []u8 = "lib/systemd/system/"
+const UNIT_SUFFIXES: [_][]u8 = [".service", ".socket", ".timer", ".path", ".target"]
 const MAN_DIR: []u8 = "usr/share/man/"
 const GZ_EXT: []u8 = ".gz"
 /// Debian Policy 12.1: manual pages must be compressed with `gzip -9`.
@@ -155,13 +156,14 @@ pub fn misplaced(files: &packager.Staging) ?[]u8 {
 }
 
 // Appends `Key: value` and a newline; nothing for an empty value.  A value's line breaks become spaces (every
-// field this writer uses is one line).
+// field this writer uses is one line) and NUL bytes are stripped.
 fn put_field(out: &mut List(u8), key: []u8, value: []u8) Abort!void {
     if value.len == 0 { return Ok() }
     out.extend_from_slice(key)?
     out.extend_from_slice(": ")?
     for b in value {
-        out.push(if b == b'\n' { b' ' } else { b })?
+        if b == 0 { continue }
+        out.push(if b == b'\n' or b == b'\r' { b' ' } else { b })?
     }
     Ok(out.push(b'\n')?)
 }
@@ -198,6 +200,63 @@ fn bytes_less(a: []u8, b: []u8) bool {
     a.len < b.len
 }
 
+fn unit_suffix_len(name: []u8) usize {
+    for suf in UNIT_SUFFIXES {
+        if mem.ends_with(name, suf) { return suf.len }
+    }
+    0
+}
+
+fn is_unit_stem_byte(b: u8) bool {
+    ascii.is_alnum(b) or b == b'_' or b == b'.' or b == b'@' or b == b'-'
+}
+
+// Whether `name` matches `[A-Za-z0-9_.@-]+\.(service|socket|timer|path|target)` without leading `-`/`.` or `..`.
+fn is_unit_file_syntax(name: []u8) bool {
+    let slen = unit_suffix_len(name)
+    if slen == 0 or name.len <= slen { return false }
+    let stem = name.slice(0, name.len -% slen) ?? ""
+    if stem.len == 0 or stem[0] == b'-' or stem[0] == b'.' { return false }
+    if mem.index_of_slice(u8, stem, "..").is_some() { return false }
+    for b in stem {
+        if not is_unit_stem_byte(b) { return false }
+    }
+    true
+}
+
+// Whether `name` is a template unit (`foo@.service`) that cannot be enabled without an instance.
+fn is_template_unit(name: []u8) bool {
+    let slen = unit_suffix_len(name)
+    if slen == 0 or name.len <= slen { return false }
+    let idx = name.len -% slen -% 1
+    is_unit_file_syntax(name) and *(name.get(idx) ?? &0u8) == b'@'
+}
+
+/// Whether `name` is an enableable systemd unit file name under `lib/systemd/system/`.
+pub fn is_valid_unit_name(name: []u8) bool {
+    is_unit_file_syntax(name) and not is_template_unit(name)
+}
+
+// Whether `rel` (below `lib/systemd/system/`) is inside a `.d/` drop-in directory.
+fn is_dropin_path(rel: []u8) bool {
+    let slash = mem.index_of(u8, rel, b'/') ?? return false
+    let dir = rel.slice(0, slash) ?? ""
+    mem.ends_with(dir, ".d")
+}
+
+/// The first staged file under `lib/systemd/system/` whose name is neither a valid unit (or template) nor a
+/// `.d/` drop-in file.
+pub fn invalid_unit(files: &packager.Staging) ?[]u8 {
+    for it in files.items.iter() {
+        if it.is_symlink { continue }
+        let path = files.path_of(it)
+        if not mem.starts_with(path, UNIT_DIR) { continue }
+        let rel = path.slice(UNIT_DIR.len, path.len) ?? ""
+        if not is_dropin_path(rel) and not is_unit_file_syntax(rel) { return Some(path) }
+    }
+    None
+}
+
 // The control archive's files: `control`, `conffiles` for `etc/`, and for systemd units the scripts that
 // start, restart and stop them.
 fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.Staging) Abort!void {
@@ -210,7 +269,8 @@ fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.S
         let path = files.path_of(it)
         bytes +%= it.data_len as u64
         if mem.starts_with(path, UNIT_DIR) {
-            unit_list.push(path.slice(UNIT_DIR.len, path.len) ?? "")?
+            let rel = path.slice(UNIT_DIR.len, path.len) ?? ""
+            if is_valid_unit_name(rel) { unit_list.push(rel)? }
         }
         if mem.starts_with(path, CONF_DIR) { conf_list.push(path)? }
     }
@@ -219,7 +279,9 @@ fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.S
     defer var units = List(u8).init(alloc)
     for u in unit_list.iter() {
         if units.len() > 0 { units.push(b' ')? }
+        units.push(b'\'')?
         units.extend_from_slice(*u)?
+        units.push(b'\'')?
     }
     defer var conffiles = List(u8).init(alloc)
     for p in conf_list.iter() {
@@ -248,30 +310,36 @@ fn stage_unit_scripts(units: []u8, control: &mut packager.Staging) Abort!void {
     Ok()
 }
 
-// `text` left-justified in `width` bytes, space-padded (ar's header fields).
-fn ar_field(out: &mut List(u8), text: []u8, width: usize) Abort!void {
+// `text` left-justified in `width` bytes, space-padded (ar's header fields).  False: `text` overflows `width`.
+fn ar_field(out: &mut List(u8), text: []u8, width: usize) Abort!bool {
+    if text.len > width { return Ok(false) }
     out.extend_from_slice(text)?
-    Ok(out.push_n(width -% text.len, b' ')?)
+    out.push_n(width -% text.len, b' ')?
+    Ok(true)
 }
 
-fn ar_number(out: &mut List(u8), value: u64, width: usize) Abort!void {
+fn ar_number(out: &mut List(u8), value: u64, width: usize) Abort!bool {
     defer var digits = List(u8).init(out.alloc)
     put_decimal(&mut digits, value)?
     ar_field(out, digits.as_slice(), width)
 }
 
 /// Appends one `ar` member: the 60-byte header (owner 0, mode 0644, `mtime`), the bytes, and a `\n` to an even size.
-pub fn ar_member(out: &mut List(u8), name: []u8, data: []u8, mtime: u64) Abort!void {
-    ar_field(out, name, AR_W_NAME)?
-    ar_number(out, mtime, AR_W_MTIME)?
-    ar_number(out, 0, AR_W_OWNER)?
-    ar_number(out, 0, AR_W_OWNER)?
-    ar_field(out, AR_FILE_MODE, AR_W_MODE)?
-    ar_number(out, data.len as u64, AR_W_SIZE)?
-    out.extend_from_slice(AR_HEADER_END)?
+/// False (nothing appended): a header field overflows its fixed ar width.
+pub fn ar_member(out: &mut List(u8), name: []u8, data: []u8, mtime: u64) Abort!bool {
+    defer var hdr = List(u8).init(out.alloc)
+    let ok = ar_field(&mut hdr, name, AR_W_NAME)? and
+        ar_number(&mut hdr, mtime, AR_W_MTIME)? and
+        ar_number(&mut hdr, 0, AR_W_OWNER)? and
+        ar_number(&mut hdr, 0, AR_W_OWNER)? and
+        ar_field(&mut hdr, AR_FILE_MODE, AR_W_MODE)? and
+        ar_number(&mut hdr, data.len as u64, AR_W_SIZE)?
+    if not ok { return Ok(false) }
+    hdr.extend_from_slice(AR_HEADER_END)?
+    out.extend_from_slice(hdr.as_slice())?
     out.extend_from_slice(data)?
     if data.len % 2 == 1 { out.push(b'\n')? }
-    Ok()
+    Ok(true)
 }
 
 fn needs_man_gzip(path: []u8) bool {
@@ -301,7 +369,7 @@ fn stage_data_file(
 }
 
 /// Appends the `.deb` of `files` (the sysroot, as the tarball stages it) to `out`, every entry at `mtime`.
-/// False: an installed path is too long for a tar header.
+/// False: an installed path is too long for a tar header, or a member is too large for an ar header.
 pub fn write_deb(
     alloc: mem.Allocator,
     c: &Control,
@@ -309,6 +377,7 @@ pub fn write_deb(
     mtime: u64,
     out: &mut List(u8),
 ) Abort!bool {
+    if invalid_unit(files).is_some() { return Ok(false) }
     defer var data = packager.Staging.init(alloc)
     for it in files.items.iter() {
         if it.is_symlink {
@@ -333,10 +402,10 @@ pub fn write_deb(
         packager.write_tar_gz(alloc, TAR_TOP, &data, mtime, &mut data_tgz)?
     if not written { return Ok(false) }
     out.extend_from_slice(AR_MAGIC)?
-    ar_member(out, "debian-binary", FORMAT_VERSION, mtime)?
-    ar_member(out, "control.tar.gz", control_tgz.as_slice(), mtime)?
-    ar_member(out, "data.tar.gz", data_tgz.as_slice(), mtime)?
-    Ok(true)
+    let ok = ar_member(out, "debian-binary", FORMAT_VERSION, mtime)? and
+        ar_member(out, "control.tar.gz", control_tgz.as_slice(), mtime)? and
+        ar_member(out, "data.tar.gz", data_tgz.as_slice(), mtime)?
+    Ok(ok)
 }
 
 fn sample() Control {
@@ -393,14 +462,14 @@ test "the control file: fields in order, one-line description, no Depends" (allo
 
 test "an ar member pads to an even size" (alloc: mem.Allocator) {
     defer var out = List(u8).init(alloc)
-    ar_member(&mut out, "debian-binary", FORMAT_VERSION, 7)?
+    testing.expect(ar_member(&mut out, "debian-binary", FORMAT_VERSION, 7)?)?
     testing.expect_eq(
         []u8,
         "debian-binary   7           0     0     100644  4         `\n2.0\n",
         out.as_slice(),
     )?
     defer var odd = List(u8).init(alloc)
-    ar_member(&mut odd, "x", "abc", 0)?
+    testing.expect(ar_member(&mut odd, "x", "abc", 0)?)?
     testing.expect(odd.len() == 60 +% 4)?
 }
 
@@ -494,4 +563,56 @@ test "symlinks install under usr/ in the deb without inflating Installed-Size" (
     defer var deb = List(u8).init(alloc)
     testing.expect(write_deb(alloc, &sample(), &files, 7, &mut deb)?)?
     testing.expect(mem.starts_with(deb.as_slice(), AR_MAGIC))?
+}
+
+test "unit names are validated, drop-ins and templates skipped, and scripts shell-quoted" (
+    alloc: mem.Allocator,
+) {
+    testing.expect(is_valid_unit_name("greet.service") and is_valid_unit_name("app@1.service"))?
+    testing.expect(is_valid_unit_name("app.socket") and is_valid_unit_name("app.timer"))?
+    testing.expect(not is_valid_unit_name("app@.service"))?
+    testing.expect(not is_valid_unit_name("app.service.d/override.conf"))?
+    testing.expect(not is_valid_unit_name("-bad.service"))?
+    testing.expect(not is_valid_unit_name("evil;id.service"))?
+    testing.expect(not is_valid_unit_name("evil$(id).service"))?
+    testing.expect(not is_valid_unit_name("app.txt"))?
+    defer var files = packager.Staging.init(alloc)
+    testing.expect(files.put("lib/systemd/system/greet.service", "[Unit]\n", false)?)?
+    testing.expect(files.put("lib/systemd/system/worker@.service", "[Unit]\n", false)?)?
+    testing.expect(
+        files.put("lib/systemd/system/greet.service.d/override.conf", "[Service]\n", false)?,
+    )?
+    testing.expect(invalid_unit(&files).is_none())?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    let post = control.items.get(1) ?? return Err(testing.fail("missing postinst"))
+    let prerm = control.items.get(2) ?? return Err(testing.fail("missing prerm"))
+    testing.expect(
+        mem
+            .index_of_slice(u8, control.data_of(post), "systemctl enable --now 'greet.service'")
+            .is_some(),
+    )?
+    testing.expect(
+        mem
+            .index_of_slice(u8, control.data_of(prerm), "systemctl disable --now 'greet.service'")
+            .is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, control.data_of(post), "worker@").is_none())?
+    testing.expect(mem.index_of_slice(u8, control.data_of(post), "override.conf").is_none())?
+    defer var bad = packager.Staging.init(alloc)
+    testing.expect(bad.put("lib/systemd/system/evil;id.service", "[Unit]\n", false)?)?
+    testing.expect(invalid_unit(&bad).is_some())?
+    defer var deb = List(u8).init(alloc)
+    testing.expect(not write_deb(alloc, &sample(), &bad, 7, &mut deb)?)?
+}
+
+test "ar_member rejects overflowing fields and put_field strips CR and NUL" (alloc: mem.Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(not ar_member(&mut out, "name-that-is-way-too-long", "x", 0)?)?
+    testing.expect_eq(0 as usize, out.len())?
+    testing.expect(not ar_member(&mut out, "ok", "x", 1000000000000)?)?
+    testing.expect_eq(0 as usize, out.len())?
+    defer var fld = List(u8).init(alloc)
+    put_field(&mut fld, "Description", "a\r\nb\x00c")?
+    testing.expect_eq([]u8, "Description: a  bc\n", fld.as_slice())?
 }
