@@ -13,6 +13,7 @@
 // once and it closes; one in the middle of a request finishes it first (with `Connection: close`).
 
 import std.collections.List
+import std.crypto.hash.sha256
 import std.embed
 import std.fiber
 import std.fiber.Conn
@@ -183,6 +184,15 @@ pub const Request = struct {
         }
     }
 
+    /// The body parsed as JSON, unchecked against any type; `BadRequest` (400) when it is not valid JSON, so
+    /// `?` works in a handler.  Free the document with `deinit`.
+    pub fn json_value(self: &Self) HttpError!json.Document {
+        match json.parse(self.alloc, self.body) {
+            Ok(d) => Ok(d),
+            Err(_) => Err(HttpError.BadRequest),
+        }
+    }
+
     /// `json`, strictly (`json.decode_strict`): a key `T` has no field for, or a missing `?T` key, is
     /// `BadRequest` too.  A `??T` field (a merge patch's) may still be left out.
     pub fn json_strict(self: &Self, comptime T: type) HttpError!T {
@@ -347,6 +357,24 @@ pub const Response = struct {
             return self.not_modified()
         }
         self.bytes(param.content_type_of(e.path), e.bytes)
+    }
+
+    /// Sets a strong `ETag` (the sha256 of `bytes`, quoted) and answers 304 when the request's `If-None-Match`
+    /// (a list, `W/` weak tags, or `*`) names it.  True = 304 sent: return; else send the body yourself.
+    ///
+    ///     if res.etag_bytes(req, photo) { return Ok() }
+    ///     res.bytes("image/png", photo)
+    pub fn etag_bytes(self: &mut Self, req: &Request, bytes: []u8) bool {
+        let hex = sha256(bytes).hex()
+        var tag: [66]u8 = [34u8] ** 66
+        for i in 0usize..64 { tag[i + 1] = hex[i] }
+        let etag: []u8 = &tag
+        _ = self.header("ETag", etag)
+        if req.header("if-none-match") is Some(want) and param.tag_listed(want, etag) {
+            self.not_modified()
+            return true
+        }
+        false
     }
 
     /// 304 Not Modified, with no body: the client's cached copy (its `If-None-Match` named this ETag) is current.
@@ -743,42 +771,6 @@ fn check_handler(comptime H: type, comptime pattern: []u8) void {
     }
 }
 
-// Does `path` match `pattern`?  Fills `req`'s parameters on a match.
-fn match_path(pattern: []u8, path: []u8, params: &mut Params) bool {
-    params.len = 0
-    var p = pattern
-    var s = path
-    loop {
-        if p.len == 0 { return s.len == 0 }
-        if s.len == 0 { return false }
-        // both start with '/'
-        if *(p.get(0) ?? &0) != b'/' or *(s.get(0) ?? &0) != b'/' { return false }
-        p = p.slice(1, p.len) ?? ""
-        s = s.slice(1, s.len) ?? ""
-        let pend = mem.index_of(p, b'/') ?? p.len
-        let seg = p.slice(0, pend) ?? ""
-        if seg.len >= 3 and *(seg.get(0) ?? &0) == b'{' and *(seg.get(1) ?? &0) == b'*' {
-            if not params.push(seg.slice(2, seg.len -% 1) ?? "", s) { return false }
-            return true
-        }
-        let send = mem.index_of(s, b'/') ?? s.len
-        let got = s.slice(0, send) ?? ""
-        if seg.len >= 2 and *(seg.get(0) ?? &0) == b'{' {
-            if got.len == 0 or not params.push(seg.slice(1, seg.len -% 1) ?? "", got) {
-                return false
-            }
-        } else if seg != got {
-            return false
-        }
-        p = p.slice(pend, p.len) ?? ""
-        s = s.slice(send, s.len) ?? ""
-    }
-}
-
-fn method_matches(route_method: []u8, method: []u8) bool {
-    route_method == "*" or route_method == method or (route_method == "GET" and method == "HEAD")
-}
-
 /// The handler's own state when there is none (`http.serve`).
 pub const NoState = struct {}
 
@@ -828,7 +820,8 @@ fn matched_limit(
             server_limit,
         )
     } else comptime if not is_routes(R) {
-        if match_path(routes.pattern, path, scratch) and method_matches(routes.method, method) {
+        if param.match_path(routes.pattern, path, scratch) and
+            param.method_matches(routes.method, method) {
             return Some(routes.body_limit ?? server_limit)
         }
         return None
@@ -871,10 +864,10 @@ fn takes(comptime R: type, comptime routes: R, method: ?[]u8, path: []u8) bool {
     } else comptime if not is_routes(R) {
         var scratch = Params.none()
         let method_ok = match method {
-            Some(m) => method_matches(routes.method, m),
+            Some(m) => param.method_matches(routes.method, m),
             None => true,
         }
-        return method_ok and match_path(routes.pattern, path, &mut scratch)
+        return method_ok and param.match_path(routes.pattern, path, &mut scratch)
     }
     comptime for f in R.fields {
         const r = @field(routes, f.name)
@@ -889,8 +882,8 @@ fn route_checks_origin(comptime R: type, comptime routes: R, method: []u8, path:
         return route_checks_origin(@type_of(routes.routes), routes.routes, method, path)
     } else comptime if not is_routes(R) {
         var scratch = Params.none()
-        if match_path(routes.pattern, path, &mut scratch) and
-            method_matches(routes.method, method) {
+        if param.match_path(routes.pattern, path, &mut scratch) and
+            param.method_matches(routes.method, method) {
             return routes.checks_origin
         }
         return false
@@ -961,8 +954,8 @@ fn run_handler_first(
         }
         return run_handler_first(S, state, @type_of(routes.routes), routes.routes, req, res)
     } else comptime if not is_routes(R) {
-        if match_path(routes.pattern, req.path, &mut req.params) and
-            method_matches(routes.method, req.head.method) {
+        if param.match_path(routes.pattern, req.path, &mut req.params) and
+            param.method_matches(routes.method, req.head.method) {
             run_handler(S, state, @type_of(routes.handler), routes.handler, req, res)
             return true
         }
@@ -990,7 +983,7 @@ fn allowed_methods(
         allowed_methods(@type_of(routes.routes), routes.routes, req, allow)
         return
     } else comptime if not is_routes(R) {
-        if match_path(routes.pattern, req.path, &mut req.params) {
+        if param.match_path(routes.pattern, req.path, &mut req.params) {
             if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
             _ = allow.extend_from_slice(routes.method)
             if routes.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
