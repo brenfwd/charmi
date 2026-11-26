@@ -45,6 +45,13 @@ fn step(n: u32) ConnError!u32 {
     Ok(d)
 }
 
+fn inferred(n: u32) !u32 {
+    if n == 1 { return Err(error.Closed) }
+    Ok(read(n)?)
+}
+
+fn whole(n: u32) ConnError!u32 { Ok(inferred(n)?) }
+
 pub fn main() void {
     let _ = step(1)
 }
@@ -84,6 +91,12 @@ class FromFeatureTest(unittest.TestCase):
         self.assertIn("lifts `IoError` into `ConnError.Io`", h)
         h = self.hover("grow(a)?", len("grow(a)"))
         self.assertIn("lifts `AllocError` into `ConnError.OutOfMemory`", h)
+
+    def test_hover_on_an_inferred_set_try(self):
+        # `?` lifts an inferred set variant by variant: through a `@from` source, or by name.
+        h = self.hover("inferred(n)?", len("inferred(n)"))
+        self.assertIn("lifts `inferred.Error", h)
+        self.assertIn("into `ConnError`: `Closed` by name", h)
 
     def test_hover_on_a_free_hand_back_try(self):
         # A free hand-back `(IoError, u32)` propagates `IoError` alone (decisions question-lift).
