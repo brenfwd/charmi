@@ -31,6 +31,7 @@ import middle.lower.places.lower_operand
 import middle.lower.places.span_text_of
 import middle.lower.purity.int_type
 import middle.lower.rvalue_to_temp
+import middle.lower.to_temp
 import middle.lower.scopes.finish_pending
 import middle.lower.set_merge
 import middle.lower.slice_base_tys
@@ -304,11 +305,38 @@ pub fn lower_slice_get(
     option_end(fl, x.ty, st, v, sp)
 }
 
+/// Whether an instruction from link `from` on (this block) may write `local`:
+/// `s[{ s = &mut other; 0 }]` reassigns `s` after `%base = &mut *s`.
+fn written_after(fl: &Fl, from: u32, local: cir.LocalId) bool {
+    var i = from
+    while i != NONE {
+        let link = fl.b.link(i) ?? return false
+        match link.inst {
+            cir.Inst.Assign(a) => {
+                if a.dest.local == local { return true }
+                match a.value {
+                    Rvalue.Ref(r) => if r.mut_ and r.place.local == local { return true },
+                    Rvalue.RawAddr(r) => if r.place.local == local { return true },
+                    _ => {},
+                }
+            },
+            cir.Inst.Call(k) => {
+                let d = k.dest ?? return false
+                if d.local == local { return true }
+            },
+            _ => {},
+        }
+        i = link.next
+    }
+    false
+}
+
 /// The slice a `[]mut` base temp reborrows (just emitted in this block),
 /// else `p`.
 pub fn reborrowed_slice(fl: &Fl, c: &mut Cir, ts: &mut Types, p: Place) Abort!Place {
     if p.proj.len != 0 { return Ok(p) }
     var found: ?Rvalue = None
+    var found_next = NONE
     var dest_whole = false
     let cur = fl.b.block(fl.b.current) ?? return Ok(p)
     var i = cur.first
@@ -316,6 +344,7 @@ pub fn reborrowed_slice(fl: &Fl, c: &mut Cir, ts: &mut Types, p: Place) Abort!Pl
         let link = fl.b.link(i) ?? break
         if link.inst is cir.Inst.Assign(a) and a.dest.local == p.local {
             found = Some(a.value)
+            found_next = link.next
             dest_whole = a.dest.proj.len == 0
         }
         i = link.next
@@ -335,7 +364,7 @@ pub fn reborrowed_slice(fl: &Fl, c: &mut Cir, ts: &mut Types, p: Place) Abort!Pl
                     }
                     let st = place_ty(fl, c, ts, src)?
                     match ts.kind(st) {
-                        Ty.Slice(_) => Ok(src),
+                        Ty.Slice(_) => if written_after(fl, found_next, src.local) { Ok(p) } else { Ok(src) },
                         _ => Ok(p),
                     }
                 },
@@ -413,6 +442,8 @@ pub fn lower_subslice(
         let rp = reborrowed_slice(fl, c, ts, bp)?
         let ln = c.add_text("len")?
         length = Operand.Copy(c.field(rp, 1, ln)?)
+        // `%base.len` is read before the `make_slice` below moves `%base`.
+        if rp.local == bp.local { length = to_temp(fl, c, ts, length, Some(x.span))? }
     } else {
         let (l, _) = base_length(fl, c, ts, base, false)?
         length = l
