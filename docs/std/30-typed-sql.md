@@ -138,12 +138,17 @@ column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?
 
 Every statement is first read by `std.db.sql`'s parser, which knows SQLite's whole grammar: a syntax error is
 reported at its token (a misspelt keyword read as an alias, `SELECT a FORM t`, is named as such), and a construct
-newer than the dialect's SQLite says which version brought it.  A statement that parses but uses a construct the
-checker does not type yet (JOIN USING / NATURAL, a parenthesized join, row values, `->` / `->>`, the bitwise
-operators, REGEXP / MATCH, `SET (a, b) = ..`, an alias on the written table, `INDEXED BY`, `LIMIT n, m`,
-`PRAGMA name`) still compiles: its tables are checked, its SQL is its own text (parameters numbered), and its result
-columns are checked at run time, so read it with `query_as(Row, ..)` (the full SQL compiler's units,
-docs/design/sql-compiler.md, type these).  OFFSET needs a LIMIT, as in SQLite: `LIMIT -1 OFFSET n`.  Triggers and
+newer than the dialect's SQLite says which version brought it.  A SELECT is then resolved and typed on that tree:
+JOIN USING / NATURAL merge their columns (`*` and an unqualified name see one), a JOIN without ON is a cross
+join, the bitwise operators, `->` / `->>`, REGEXP and MATCH are typed by the dialect's operator table, a CAST to
+any type name takes the dialect's affinity, `LIMIT n, m` renders as `LIMIT m OFFSET n`, and an alias may be a
+string (`AS "total"`).  A part with no precise rule (a row value) is of the type checked at run time.  A write
+that uses a construct its checker does not type yet (`SET (a, b) = ..`, an alias on the written table, a USING in
+its subquery) and `PRAGMA name` still compile: tables checked, SQL from its own text, result columns checked at
+run time (docs/design/sql-compiler.md, unit 4 types them).  When a column may be NULL and the row's field is not
+optional, the error says why: the optional side of an outer join, an aggregate of no rows, a window frame that can
+be empty, `lag` past the partition's edge, a CASE without ELSE, a subquery that finds no row.  OFFSET needs a
+LIMIT, as in SQLite: `LIMIT -1 OFFSET n`.  Triggers and
 `ALTER TABLE` are raw steps.  SQL text takes the Charmi escapes `\\ \" \' \n \t \r` as their characters:
 `name LIKE "%\\_%" ESCAPE "\\"` is SQL's `ESCAPE '\'`.
 

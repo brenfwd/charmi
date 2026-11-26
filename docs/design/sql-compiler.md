@@ -1,7 +1,8 @@
 # The SQL compiler of `std.db.orm`
 
 Decision `orm-sql-compiler` (docs/decisions/unassigned/orm-sql-compiler.md).  Status: unit 0 (window functions in
-the current checker, this design) landed by lane `orm-sql-windows`; units 1-8 below are planned.
+the current checker, this design) landed by lane `orm-sql-windows`; units 1-3 (parser, grammar tables, SELECT typed
+on the tree: std/db/sql/typing*, resolve, render) by lanes sql-compiler-1 to -3; units 4-8 are planned.
 
 `db.query { SELECT .. }` is checked while the program compiles: names, types, nullability, parameters, the row
 type.  Until now the checker was a single pass that parsed, typed and rendered a growing subset of SQLite, and
@@ -71,7 +72,8 @@ std/db/sql/parse/with.charmi     WITH, CTE columns, MATERIALIZED
 std/db/sql/parse/window.charmi   OVER, window definitions, frames, WINDOW
 std/db/sql/parse/dml.charmi      INSERT, UPDATE, DELETE, upsert, RETURNING
 std/db/sql/resolve.charmi        scopes, names, did-you-mean
-std/db/sql/type.charmi           the typing walk; type/expr.charmi, type/call.charmi, type/select.charmi by area
+std/db/sql/typing.charmi         the typing walk (`type` is a keyword); typing/expr, typing/call, typing/select,
+                                 typing/window by area
 std/db/sql/render.charmi         canonical SQL through the dialect's quoting and placeholders
 std/db/sql/dialect.charmi        the Dialect interface and its lookups; with_functions / with_features / named (unit 7)
 std/db/sql/signature.charmi      FnSig, OpSig, Kind, Rule, Nulls, affinity: how a dialect's tables are written
