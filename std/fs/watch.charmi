@@ -55,7 +55,11 @@ const INOTIFY_HDR_SIZE: usize = 16
 
 // Bounds per drain turn and queued events to prevent event-flood starvation or OOM.
 const MAX_DRAIN_READS: usize = 64
+// Past `MAX_QUEUED_EVENTS` undelivered events, further ones collapse into a single trailing
+// `Rescan` (the consumer must re-scan; nothing is dropped silently, memory stays bounded).
 const MAX_QUEUED_EVENTS: usize = 4096
+// `next_debounced` waits for `quiet` of silence but never longer than `quiet * MAX_DEBOUNCE_MULTIPLIER`
+// since the first event, so a continuous writer still gets an event delivered.
 const MAX_DEBOUNCE_MULTIPLIER: u64 = 10
 const NANOS_PER_SEC: u64 = 1000000000
 
@@ -607,6 +611,16 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         Ok()
     }
 
+    // Watches a subdirectory found while scanning.  When the OS refuses (e.g. ENOSPC, the
+    // inotify watch limit), changes under it are invisible, so queue a `Rescan` for the consumer.
+    fn watch_subdir(self: &mut Self, dir_path: []u8) AllocError!bool {
+        if self.ensure_dir_watch(dir_path, true, true, true) is Err(_) {
+            self.push_event("", WatchKind.Rescan)?
+            return Ok(false)
+        }
+        Ok(true)
+    }
+
     fn scan_one_dir(
         self: &mut Self,
         dir_path: []u8,
@@ -649,7 +663,7 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         if emit_existing {
             self.push_event(child.as_slice(), WatchKind.Created)?
         }
-        if child_is_dir and self.ensure_dir_watch(child.as_slice(), true, true, true).is_ok() {
+        if child_is_dir and self.watch_subdir(child.as_slice())? {
             match stack.try_push(child) {
                 Ok(_) => return Ok(),
                 Err((e, ret)) => {
@@ -816,7 +830,7 @@ pub const Watcher = @satisfies(event.Source) linear struct {
             (mask & linux.IN_ISDIR) != 0 and
             (mask & (linux.IN_CREATE | linux.IN_MOVED_TO)) != 0
         if is_new_dir {
-            if self.ensure_dir_watch(full.as_slice(), true, true, true).is_ok() {
+            if self.watch_subdir(full.as_slice())? {
                 self.walk_subdirs(full.as_slice(), true)?
             }
         }
@@ -1363,4 +1377,25 @@ test "push_event bounds queue and collapses overflow to Rescan" {
     testing.expect(bounded)?
     testing.expect(ends_rescan)?
     testing.expect_no_leaks(gpa)
+}
+
+test "a subdirectory the OS refuses to watch queues a Rescan" {
+    comptime if target.is_linux() {
+        errdefer let gpa = heap.Gpa.init(heap.page())?
+        let alloc = gpa.allocator()
+        errdefer var w = Watcher.init_unchecked(alloc)?
+        // Stand-in for ENOSPC: an invalid descriptor makes add-watch fail.
+        let real_fd = w.fd
+        w.fd = -1
+        let watched = w.watch_subdir(".")?
+        w.fd = real_fd
+        let queued_rescan = match w.queue.last() {
+            Some(ev) => ev.kind.is(WatchKind.Rescan),
+            None => false,
+        }
+        w.close()
+        testing.expect(not watched)?
+        testing.expect(queued_rescan)?
+        testing.expect_no_leaks(gpa)
+    }
 }

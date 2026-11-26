@@ -134,6 +134,16 @@ class CliAppExample(unittest.TestCase):
         self.assertIn("error: `doorbell_token [REDACTED]`: the systemd credential cannot be read", out.stderr)
         self.assertNotIn("--token", out.stderr)
 
+    def test_a_credential_in_an_unsearchable_directory_is_an_error_not_absent(self) -> None:
+        if os.geteuid() == 0:
+            return  # root searches a directory of mode 0
+        creds = self.credentials(doorbell_token="secret")
+        os.chmod(creds, 0)
+        self.addCleanup(os.chmod, creds, 0o700)
+        out = self.run_exe(CREDENTIALS_DIRECTORY=creds, DOORBELL_TOKEN="xy")
+        self.assertEqual(out.returncode, 78, out.stdout)
+        self.assertIn("the systemd credential cannot be read", out.stderr)
+
     def test_ready_is_sent_to_the_notify_socket(self) -> None:
         path = os.path.join(self.tmp.name, "notify.sock")
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
