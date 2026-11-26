@@ -1,0 +1,310 @@
+// Tests for IANA time zones, civil DateTime/TimeOfDay, DST gaps/overlaps,
+// southern hemisphere, historical transitions, POSIX TZ future rules, RFC 9557/3339, and Clock.now_in.
+// expect-output:
+// test std_time_tz: "tzdata metadata and unknown zone errors" ... ok
+// test std_time_tz: "UTC and fixed offset zones" ... ok
+// test std_time_tz: "DST spring-forward gap in America/Los_Angeles (2026-03-08)" ... ok
+// test std_time_tz: "DST fall-back overlap in America/Los_Angeles (2026-11-01)" ... ok
+// test std_time_tz: "Southern hemisphere DST (Australia/Sydney and Australia/Lord_Howe 30-min DST)" ... ok
+// test std_time_tz: "Historical changes and far-future POSIX TZ rules" ... ok
+// test std_time_tz: "RFC 9557 and RFC 3339 parse/format round-trip and mismatch rejection" ... ok
+// test std_time_tz: "TimeOfDay parse, format, comparison, and Clock.now_in" ... ok
+// test std_time_tz: "TimeZone.from_tzif rejects invalid data" ... ok
+// test std_time_tz: "every embedded IANA zone loads and evaluates cleanly" ... ok
+//
+// test result: ok. 10 passed; 0 failed; 0 filtered out
+
+import std.mem
+import std.mem.Allocator
+import std.str.fmt
+import std.testing
+import std.time
+
+test "tzdata metadata and unknown zone errors" {
+    testing.expect(mem.eql(u8, time.TimeZone.tzdata_version(), "2026f"))?
+    testing.expect(time.TimeZone.zone_count() >= 590)?
+
+    let first = time.TimeZone.zone_name_at(0) ?? ""
+    testing.expect(first.len > 0)?
+    testing.expect(time.TimeZone.zone_name_at(999999).is_none())?
+
+    // Invalid names must return Err(TzError.UnknownZone).
+    testing.expect(time.TimeZone.load("").is_err())?
+    testing.expect(time.TimeZone.load("Mars/Olympus_Mons").is_err())?
+    testing.expect(time.TimeZone.load("america/los_angeles").is_err())?
+    testing.expect(time.TimeZone.load("../etc/passwd").is_err())?
+}
+
+test "UTC and fixed offset zones" (alloc: Allocator) {
+    let utc = time.TimeZone.UTC
+    testing.expect(utc.is_utc())?
+    testing.expect(mem.eql(u8, utc.name(), "UTC"))?
+
+    let loaded_utc = time.TimeZone.load("UTC")?
+    testing.expect(loaded_utc.eq(&utc))?
+
+    let t = time.SystemTime.parse_rfc3339("2026-11-26T04:30:00Z") ?? time.UNIX_EPOCH
+    let z_utc = utc.at(t)
+    testing.expect(z_utc.offset_secs() == 0 and not z_utc.is_dst())?
+    testing.expect(mem.eql(u8, z_utc.abbr(), "UTC"))?
+    defer let s_full = fmt("{}", &z_utc).to_string(alloc)?
+    defer let s_rfc = fmt("{}", &z_utc.rfc3339()).to_string(alloc)?
+    testing.expect(mem.eql(u8, s_full.as_bytes(), "2026-11-26T04:30:00Z[UTC]"))?
+    testing.expect(mem.eql(u8, s_rfc.as_bytes(), "2026-11-26T04:30:00Z"))?
+
+    // Fixed offsets (+05:30 and out-of-range rejection).
+    let ist = time.TimeZone.fixed_minutes(330)?
+    let z_ist = ist.at(t)
+    testing.expect(z_ist.offset_secs() == 19800)?
+    testing.expect(z_ist.datetime.hour == 10 and z_ist.datetime.minute == 0)?
+    defer let s_ist = fmt("{}", &z_ist).to_string(alloc)?
+    testing.expect(mem.eql(u8, s_ist.as_bytes(), "2026-11-26T10:00:00+05:30"))?
+
+    testing.expect(time.TimeZone.fixed(86400).is_err())?
+    testing.expect(time.TimeZone.fixed(-86400).is_err())?
+    testing.expect(time.TimeZone.fixed_minutes(1440).is_err())?
+}
+
+test "DST spring-forward gap in America/Los_Angeles (2026-03-08)" (alloc: Allocator) {
+    let la = time.TimeZone.load("America/Los_Angeles")?
+
+    // 1 second before spring forward: 2026-03-08T09:59:59Z -> 01:59:59 PST (-08:00)
+    let before_t = time.SystemTime.parse_rfc3339("2026-03-08T09:59:59Z") ?? time.UNIX_EPOCH
+    let z_before = la.at(before_t)
+    testing.expect(
+        z_before.datetime.hour == 1 and
+            z_before.datetime.minute == 59 and
+            z_before.datetime.second == 59,
+    )?
+    testing.expect(z_before.offset_secs() == -28800 and not z_before.is_dst())?
+    testing.expect(mem.eql(u8, z_before.abbr(), "PST"))?
+
+    // At transition: 2026-03-08T10:00:00Z -> 03:00:00 PDT (-07:00)
+    let at_t = time.SystemTime.parse_rfc3339("2026-03-08T10:00:00Z") ?? time.UNIX_EPOCH
+    let z_at = la.at(at_t)
+    testing.expect(
+        z_at.datetime.hour == 3 and z_at.datetime.minute == 0 and z_at.datetime.second == 0,
+    )?
+    testing.expect(z_at.offset_secs() == -25200 and z_at.is_dst())?
+    testing.expect(mem.eql(u8, z_at.abbr(), "PDT"))?
+
+    // Local 02:30:00 does not exist (gap).
+    let gap_dt = time.DateTime.init(2026, 3, 8, 2, 30, 0)?
+    match la.resolve_ambiguous(gap_dt) {
+        time.Ambiguous.Gap(earlier, later) => {
+            // Earlier shifts backward -> 01:30:00 PST (-08:00)
+            testing.expect(earlier.datetime.hour == 1 and earlier.datetime.minute == 30)?
+            testing.expect(earlier.offset_secs() == -28800 and not earlier.is_dst())?
+            // Later / Compatible shifts forward -> 03:30:00 PDT (-07:00)
+            testing.expect(later.datetime.hour == 3 and later.datetime.minute == 30)?
+            testing.expect(later.offset_secs() == -25200 and later.is_dst())?
+        },
+        _ => testing.expect(false)?,
+    }
+
+    let z_compat = la.resolve(gap_dt, time.Disambiguate.Compatible)?
+    defer let s_compat = fmt("{}", &z_compat).to_string(alloc)?
+    testing.expect(
+        mem.eql(u8, s_compat.as_bytes(), "2026-03-08T03:30:00-07:00[America/Los_Angeles]"),
+    )?
+
+    let z_early = la.resolve(gap_dt, time.Disambiguate.Earlier)?
+    testing.expect(z_early.datetime.hour == 1 and z_early.offset_secs() == -28800)?
+
+    let z_late = la.resolve(gap_dt, time.Disambiguate.Later)?
+    testing.expect(z_late.datetime.hour == 3 and z_late.offset_secs() == -25200)?
+
+    match la.resolve(gap_dt, time.Disambiguate.Reject) {
+        Err(time.TzError.NonExistent) => {},
+        _ => testing.expect(false)?,
+    }
+}
+
+test "DST fall-back overlap in America/Los_Angeles (2026-11-01)" (alloc: Allocator) {
+    let la = time.TimeZone.load("America/Los_Angeles")?
+    let fold_dt = time.DateTime.init(2026, 11, 1, 1, 30, 0)?
+
+    match la.resolve_ambiguous(fold_dt) {
+        time.Ambiguous.Fold(earlier, later) => {
+            // Earlier is PDT (-07:00, 08:30Z); later is PST (-08:00, 09:30Z).
+            testing.expect(earlier.offset_secs() == -25200 and earlier.is_dst())?
+            testing.expect(later.offset_secs() == -28800 and not later.is_dst())?
+            testing.expect(later.unix_secs() -% earlier.unix_secs() == 3600)?
+        },
+        _ => testing.expect(false)?,
+    }
+
+    let z_compat = la.resolve(fold_dt, time.Disambiguate.Compatible)?
+    let z_early = la.resolve(fold_dt, time.Disambiguate.Earlier)?
+    let z_late = la.resolve(fold_dt, time.Disambiguate.Later)?
+    testing.expect(z_compat.eq(&z_early))?
+    testing.expect(z_compat.offset_secs() == -25200)?
+    testing.expect(z_late.offset_secs() == -28800)?
+
+    defer let s_late = fmt("{}", &z_late).to_string(alloc)?
+    testing.expect(
+        mem.eql(u8, s_late.as_bytes(), "2026-11-01T01:30:00-08:00[America/Los_Angeles]"),
+    )?
+
+    match la.resolve(fold_dt, time.Disambiguate.Reject) {
+        Err(time.TzError.Ambiguous) => {},
+        _ => testing.expect(false)?,
+    }
+}
+
+test "Southern hemisphere DST (Australia/Sydney and Australia/Lord_Howe 30-min DST)" {
+    let sydney = time.TimeZone.load("Australia/Sydney")?
+
+    // January is summer (AEDT, +11:00, DST=true).
+    let jan = time.SystemTime.parse_rfc3339("2026-01-15T00:00:00Z") ?? time.UNIX_EPOCH
+    let z_jan = sydney.at(jan)
+    testing.expect(z_jan.offset_secs() == 39600 and z_jan.is_dst())?
+    testing.expect(mem.eql(u8, z_jan.abbr(), "AEDT"))?
+
+    // July is winter (AEST, +10:00, DST=false).
+    let jul = time.SystemTime.parse_rfc3339("2026-07-15T00:00:00Z") ?? time.UNIX_EPOCH
+    let z_jul = sydney.at(jul)
+    testing.expect(z_jul.offset_secs() == 36000 and not z_jul.is_dst())?
+    testing.expect(mem.eql(u8, z_jul.abbr(), "AEST"))?
+
+    // 2026-10-04: Sydney springs forward 02:00 -> 03:00 AEDT.
+    let gap = time.DateTime.init(2026, 10, 4, 2, 30, 0)?
+    match sydney.resolve(gap, time.Disambiguate.Reject) {
+        Err(time.TzError.NonExistent) => {},
+        _ => testing.expect(false)?,
+    }
+    let z_gap = sydney.resolve(gap, time.Disambiguate.Compatible)?
+    testing.expect(
+        z_gap.datetime.hour == 3 and z_gap.datetime.minute == 30 and z_gap.offset_secs() == 39600,
+    )?
+
+    // 2026-04-05: Sydney falls back 03:00 AEDT -> 02:00 AEST.
+    let fold = time.DateTime.init(2026, 4, 5, 2, 30, 0)?
+    match sydney.resolve(fold, time.Disambiguate.Reject) {
+        Err(time.TzError.Ambiguous) => {},
+        _ => testing.expect(false)?,
+    }
+
+    // Australia/Lord_Howe has a 30-minute DST shift (+10:30 <-> +11:00).
+    let lh = time.TimeZone.load("Australia/Lord_Howe")?
+    testing.expect(lh.offset_at(jan).seconds == 39600 and lh.offset_at(jan).is_dst)?
+    testing.expect(lh.offset_at(jul).seconds == 37800 and not lh.offset_at(jul).is_dst)?
+}
+
+test "Historical changes and far-future POSIX TZ rules" {
+    // Pacific/Apia skipped 2011-12-30 entirely (-10:00 -> +14:00, 24h jump).
+    let apia = time.TimeZone.load("Pacific/Apia")?
+    let dec29 = time.SystemTime.parse_rfc3339("2011-12-30T09:59:59Z") ?? time.UNIX_EPOCH
+    let dec31 = time.SystemTime.parse_rfc3339("2011-12-30T10:00:00Z") ?? time.UNIX_EPOCH
+    testing.expect(apia.at(dec29).datetime.day == 29 and apia.offset_at(dec29).seconds == -36000)?
+    testing.expect(apia.at(dec31).datetime.day == 31 and apia.offset_at(dec31).seconds == 50400)?
+
+    let skipped = time.DateTime.init(2011, 12, 30, 12, 0, 0)?
+    match apia.resolve(skipped, time.Disambiguate.Reject) {
+        Err(time.TzError.NonExistent) => {},
+        _ => testing.expect(false)?,
+    }
+
+    // Europe/Moscow: permanent DST (+04:00) in 2012, back to +03:00 in 2015.
+    let msk = time.TimeZone.load("Europe/Moscow")?
+    let y2012 = time.SystemTime.parse_rfc3339("2012-01-15T00:00:00Z") ?? time.UNIX_EPOCH
+    let y2015 = time.SystemTime.parse_rfc3339("2015-01-15T00:00:00Z") ?? time.UNIX_EPOCH
+    testing.expect(msk.offset_at(y2012).seconds == 14400)?
+    testing.expect(msk.offset_at(y2015).seconds == 10800)?
+
+    // Far-future (year 2050, evaluated via TZif v2/v3 POSIX TZ footer):
+    // America/New_York: 2050-03-13 is 2nd Sunday of March; 2050-07-01 is EDT (-04:00); 2050-01-15 is EST (-05:00).
+    let ny = time.TimeZone.load("America/New_York")?
+    let fut_win = time.SystemTime.parse_rfc3339("2050-01-15T12:00:00Z") ?? time.UNIX_EPOCH
+    let fut_sum = time.SystemTime.parse_rfc3339("2050-07-01T12:00:00Z") ?? time.UNIX_EPOCH
+    testing.expect(ny.offset_at(fut_win).seconds == -18000 and not ny.offset_at(fut_win).is_dst)?
+    testing.expect(ny.offset_at(fut_sum).seconds == -14400 and ny.offset_at(fut_sum).is_dst)?
+
+    // Asia/Kathmandu: non-hour offset +05:45.
+    let ktm = time.TimeZone.load("Asia/Kathmandu")?
+    testing.expect(ktm.offset_at(fut_win).seconds == 20700)?
+}
+
+test "RFC 9557 and RFC 3339 parse/format round-trip and mismatch rejection" (alloc: Allocator) {
+    let parsed = time.ZonedDateTime.parse("2026-07-04T15:30:00.25-07:00[America/Los_Angeles]")?
+    testing.expect(mem.eql(u8, parsed.zone.name(), "America/Los_Angeles"))?
+    testing.expect(parsed.offset_secs() == -25200 and parsed.is_dst())?
+    testing.expect(parsed.datetime.nanos == 250_000_000)?
+
+    defer let formatted = fmt("{}", &parsed).to_string(alloc)?
+    testing.expect(
+        mem.eql(u8, formatted.as_bytes(), "2026-07-04T15:30:00.25-07:00[America/Los_Angeles]"),
+    )?
+
+    // Cross-zone conversion preserves instant.
+    let tokyo = time.TimeZone.load("Asia/Tokyo")?
+    let in_tokyo = parsed.in_zone(tokyo)
+    testing.expect(in_tokyo.unix_secs() == parsed.unix_secs())?
+    testing.expect(
+        in_tokyo.datetime.day == 5 and
+            in_tokyo.datetime.hour == 7 and
+            in_tokyo.datetime.minute == 30,
+    )?
+
+    // Wrong offset for the named zone must be rejected (July in LA is -07:00, not -08:00).
+    testing.expect(
+        time.ZonedDateTime.parse("2026-07-04T15:30:00-08:00[America/Los_Angeles]").is_err(),
+    )?
+    // Unknown zone in brackets must be rejected.
+    testing.expect(time.ZonedDateTime.parse("2026-07-04T15:30:00Z[No/Such_Zone]").is_err())?
+}
+
+test "TimeOfDay parse, format, comparison, and Clock.now_in" (alloc: Allocator) {
+    let hm = time.TimeOfDay.parse("08:30")?
+    testing.expect(hm.hour == 8 and hm.minute == 30 and hm.second == 0 and hm.nanos == 0)?
+    testing.expect(hm.seconds_since_midnight() == 30600)?
+
+    let hms = time.TimeOfDay.parse("23:59:59.5")?
+    testing.expect(
+        hms.hour == 23 and hms.minute == 59 and hms.second == 59 and hms.nanos == 500_000_000,
+    )?
+    testing.expect(hm.cmp(&hms) < 0 and hms.cmp(&hm) > 0 and hm.cmp(&hm) == 0)?
+
+    defer let s_hm = fmt("{}", &hm).to_string(alloc)?
+    defer let s_hms = fmt("{}", &hms).to_string(alloc)?
+    testing.expect(mem.eql(u8, s_hm.as_bytes(), "08:30:00"))?
+    testing.expect(mem.eql(u8, s_hms.as_bytes(), "23:59:59.5"))?
+
+    // Invalid TimeOfDay strings.
+    testing.expect(time.TimeOfDay.parse("").is_err())?
+    testing.expect(time.TimeOfDay.parse("24:00").is_err())?
+    testing.expect(time.TimeOfDay.parse("12:60").is_err())?
+    testing.expect(time.TimeOfDay.parse("12:30:60").is_err())?
+    testing.expect(time.TimeOfDay.parse("8:30").is_err())?
+    testing.expect(time.TimeOfDay.parse("08:30:00.").is_err())?
+
+    // Clock.now_in with manual clock (deterministic, no wall clock!).
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    // Advance manual clock to 2026-01-15T18:00:00Z (1768500000s since epoch).
+    clock.advance(time.Duration.from_secs(1768500000))
+    let la = time.TimeZone.load("America/Los_Angeles")?
+    let now_la = clock.now_in(la)
+    defer let s_iso = fmt("{}", &now_la.rfc3339()).to_string(alloc)?
+    testing.expect(mem.eql(u8, s_iso.as_bytes(), "2026-01-15T10:00:00-08:00"))?
+    testing.expect(now_la.time_of_day().hour == 10 and now_la.time_of_day().minute == 0)?
+}
+
+test "TimeZone.from_tzif rejects invalid data" {
+    testing.expect(time.TimeZone.from_tzif("Bad", "").is_err())?
+    testing.expect(time.TimeZone.from_tzif("Bad", "not tzif data at all").is_err())?
+}
+
+test "every embedded IANA zone loads and evaluates cleanly" {
+    let n = time.TimeZone.zone_count()
+    let sample = time.SystemTime.parse_rfc3339("2026-07-01T12:00:00Z") ?? time.UNIX_EPOCH
+    let future = time.SystemTime.parse_rfc3339("2050-01-15T12:00:00Z") ?? time.UNIX_EPOCH
+    for i in 0usize..n {
+        let name = time.TimeZone.zone_name_at(i) ?? ""
+        let tz = time.TimeZone.load(name)?
+        let o1 = tz.offset_at(sample)
+        let o2 = tz.offset_at(future)
+        testing.expect(o1.seconds >= -86400 and o1.seconds <= 86400)?
+        testing.expect(o2.seconds >= -86400 and o2.seconds <= 86400)?
+    }
+}

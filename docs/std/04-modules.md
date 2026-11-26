@@ -30,7 +30,11 @@ false at the end with nothing appended: one `var line` before the loop,
   `exit_code`, `name`), `listen(env.signals(), ...)`, `Listener`
   (linear: `stop`), `ListenError` -- see "Signals" below.
 * `std.time`: `Duration` (checked or saturating arithmetic; `Duration.parse("1h30m")`, and `{}` writes
-  `1h30m0s`, `1.5s`, `250ms`), `Instant`, `SystemTime`, `UNIX_EPOCH`, `Clock`;
+  `1h30m0s`, `1.5s`, `250ms`), `Instant`, `SystemTime`, `UNIX_EPOCH`, `Clock` (`now`, `wall`, `now_in(tz)`);
+  IANA time zones (`std.time.tz`): `TimeZone` (`UTC`, `load("America/Los_Angeles")`, `from_tzif`, `fixed`,
+  `offset_at`, `at`, `resolve`, `resolve_ambiguous`, `parse_local`, `parse_rfc3339`), `ZonedDateTime`
+  (RFC 9557 `{}` and `parse`, `rfc3339()`, `in_zone`), `ZoneOffset`, `DateTime`, `TimeOfDay` (`"HH:MM[:SS]"`),
+  `Weekday`, `Disambiguate` (`Compatible`, `Earlier`, `Later`, `Reject`), `Ambiguous` (`Unique`, `Fold`, `Gap`);
   `Backoff` (retry delays: exponential with full jitter, capped, `next()` None after the last attempt) and
   `TokenBucket` (a rate limit, `try_take(clock)`), both repeatable under `manual_clock()`.
 * `std.meta`: `lit`, `ident`, `gensym` (code values for macros), `assert`;
