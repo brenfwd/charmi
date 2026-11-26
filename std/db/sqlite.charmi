@@ -22,6 +22,11 @@ import std.collections.List
 import std.db
 import std.db.sql.dialect as sql_dialect
 import std.db.sql.sqlite as sql_sqlite
+import std.db.sqlite.handles
+import std.db.sqlite.handles.Handle
+import std.db.sqlite.handles.KIND_BLOB
+import std.db.sqlite.handles.KIND_CONN
+import std.db.sqlite.handles.KIND_STMT
 import std.io
 import std.mem
 import std.mem.AllocError
@@ -84,13 +89,13 @@ pub const OpenFlags = struct {
     pub const URI: i32 = 64
     /// An in-memory database, whatever the name.
     pub const MEMORY: i32 = 128
-    /// Do not share the connection between threads (the caller serializes).
-    pub const NO_MUTEX: i32 = 32768
-    /// Serialize every use of the connection.
+    /// Serialize every use of the connection (always enabled by the safe API).
     pub const FULL_MUTEX: i32 = 65536
     /// `READ_WRITE | CREATE`: what `Conn.open` uses.
     pub const DEFAULT: i32 = 6
 }
+
+const SQLITE_OPEN_NOMUTEX: i32 = 32768
 
 const OK: i32 = 0
 const BUSY: i32 = 5
@@ -100,6 +105,10 @@ const INTERRUPT: i32 = 9
 const CONSTRAINT: i32 = 19
 const ROW: i32 = 100
 const DONE: i32 = 101
+const TYPE_INTEGER: i32 = 1
+const TYPE_FLOAT: i32 = 2
+const TYPE_TEXT: i32 = 3
+const TYPE_BLOB: i32 = 4
 const TYPE_NULL: i32 = 5
 const CONSTRAINT_CHECK: i32 = 275
 const CONSTRAINT_FOREIGNKEY: i32 = 787
@@ -418,80 +427,183 @@ fn run_z(h: usize, z: []u8) Error!void {
 }
 
 // ---------------------------------------------------------------------------
+// Handle helpers
+
+// Invalidates and finalizes a statement handle.
+fn stmt_finalize(s: Stmt) void {
+    if handles.close_handle(Handle { slot: s.slot, gen: s.gen }, KIND_STMT) is Some(live) {
+        // SAFETY: the statement was prepared on an open connection and is finalized once after `active == 0`.
+        let _ = unsafe { c.sqlite3_finalize(stp(live.ptr)) }
+    }
+}
+
+// Closes the connection's handle and every still-open child `Stmt`/`Prepared`/`Blob` belonging to it,
+// waiting for any in-flight call to finish before calling SQLite's finalize/close functions.
+fn conn_close_all(conn: Handle) void {
+    let _ = handles.close_handle(conn, KIND_CONN)
+    while handles.close_next_child(conn.gen) is Some(child) {
+        if child.kind == KIND_STMT {
+            // SAFETY: child statement of this connection, finalized once after `active == 0`.
+            let _ = unsafe { c.sqlite3_finalize(stp(child.ptr)) }
+        } else if child.kind == KIND_BLOB {
+            // SAFETY: child blob of this connection, closed once after `active == 0`.
+            let _ = unsafe { c.sqlite3_blob_close(blobp(child.ptr)) }
+        }
+    }
+}
+
+// True when `s` is live and either has active bindings or is mid-execution (`sqlite3_stmt_busy` != 0).
+fn stmt_in_use(s: Stmt) bool {
+    let (bound, raw) = handles.check_bound_or_acquire(Handle { slot: s.slot, gen: s.gen })
+    if bound { return true }
+    if raw == 0 { return false }
+    defer handles.release(s.slot)
+    // SAFETY: `raw` is acquired (`active > 0`) and cannot be finalized until `handles.release`.
+    unsafe { c.sqlite3_stmt_busy(stp(raw)) } != 0
+}
+
+// Reads a text column from an already-acquired statement pointer.
+// SAFETY: `raw` is a live `sqlite3_stmt` acquired for this call and positioned on a row.
+unsafe fn read_column_text(raw: usize, col: i32) Error![]u8 {
+    unsafe {
+        let p = c.sqlite3_column_text(stp(raw), col) ?? {
+            return Err(
+                if c.sqlite3_column_type(stp(raw), col) == TYPE_NULL {
+                    Error.Mismatch
+                } else {
+                    Error.OutOfMemory
+                },
+            )
+        }
+        let n = c.sqlite3_column_bytes(stp(raw), col)
+        Ok(mem.from_raw_parts(u8, p, usize.try_from(n) ?? 0))
+    }
+}
+
+// Reads a blob column from an already-acquired statement pointer.
+// SAFETY: `raw` is a live `sqlite3_stmt` acquired for this call and positioned on a row.
+unsafe fn read_column_blob(raw: usize, col: i32) Error![]u8 {
+    unsafe {
+        let n = usize.try_from(c.sqlite3_column_bytes(stp(raw), col)) ?? 0
+        if n == 0 { return Ok("") }
+        let p = c.sqlite3_column_blob(stp(raw), col) ?? return Err(Error.OutOfMemory)
+        Ok(mem.from_raw_parts(u8, p, n))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Statements
 
-/// A prepared statement, as two handles (copyable: a statement from `Conn.statement` belongs to the connection's
-/// cache, one from `Conn.prepare` to its `Prepared`).  It is also the row `rows()` yields: the accessors
-/// read the statement's current row, valid until the next `step`.
-pub const Stmt = @satisfies(db.Stmt) struct {
-    handle: usize,
-    h: usize,
+/// A prepared statement handle (copyable, generation-checked: a statement from `Conn.statement` belongs to
+/// the connection's cache, one from `Conn.prepare` to its `Prepared`).  Using a copy after its owner closes
+/// or clears the cache returns `Error.Invalid` instead of touching freed memory.  It is also the row `rows()`
+/// yields: the accessors read the statement's current row, valid until the next `step`.  Neither `Send` nor
+/// `Sync`: keep a statement on the thread using its connection.
+pub const Stmt = @satisfies(db.Stmt) @send(false) @sync(false) struct {
+    slot: u32,
+    gen: u64,
 
     const Self = @This()
 
+    fn handle(self: &Self) Handle { Handle { slot: self.slot, gen: self.gen } }
+
     pub fn bind_int(self: &mut Self, i: i32, v: i64) Error!void {
-        // SAFETY: a live statement of an open connection.
-        checked(self.h, unsafe { c.sqlite3_bind_int64(stp(self.handle), i, v) })
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and cannot be finalized until `handles.release`.
+        checked(live.h, unsafe { c.sqlite3_bind_int64(stp(live.ptr), i, v) })?
+        handles.set_bound(self.handle(), true)
+        Ok()
     }
 
     pub fn bind_real(self: &mut Self, i: i32, v: f64) Error!void {
-        // SAFETY: a live statement of an open connection.
-        checked(self.h, unsafe { c.sqlite3_bind_double(stp(self.handle), i, v) })
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and cannot be finalized until `handles.release`.
+        checked(live.h, unsafe { c.sqlite3_bind_double(stp(live.ptr), i, v) })?
+        handles.set_bound(self.handle(), true)
+        Ok()
     }
 
     pub fn bind_text(self: &mut Self, i: i32, @noescape v: []u8) Error!void {
         let n = i32.try_from(v.len) ?? return Err(Error.Invalid)
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
         // SAFETY: SQLITE_TRANSIENT: SQLite copies the `n` bytes at `v.ptr` before returning.
-        checked(self.h, unsafe {
-            sqlite3_bind_text(stp(self.handle), i, @bit_cast(*i8, v.ptr), n, transient())
-        })
+        checked(live.h, unsafe {
+            sqlite3_bind_text(stp(live.ptr), i, @bit_cast(*i8, v.ptr), n, transient())
+        })?
+        handles.set_bound(self.handle(), true)
+        Ok()
     }
 
     pub fn bind_blob(self: &mut Self, i: i32, @noescape v: []u8) Error!void {
         let n = i32.try_from(v.len) ?? return Err(Error.Invalid)
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
         // SAFETY: SQLITE_TRANSIENT: SQLite copies the `n` bytes at `v.ptr` before returning.
-        checked(self.h, unsafe { sqlite3_bind_blob(stp(self.handle), i, v.ptr, n, transient()) })
+        checked(live.h, unsafe { sqlite3_bind_blob(stp(live.ptr), i, v.ptr, n, transient()) })?
+        handles.set_bound(self.handle(), true)
+        Ok()
     }
 
     pub fn bind_null(self: &mut Self, i: i32) Error!void {
-        // SAFETY: a live statement of an open connection.
-        checked(self.h, unsafe { c.sqlite3_bind_null(stp(self.handle), i) })
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and cannot be finalized until `handles.release`.
+        checked(live.h, unsafe { c.sqlite3_bind_null(stp(live.ptr), i) })?
+        handles.set_bound(self.handle(), true)
+        Ok()
     }
 
     /// Binds every parameter back to NULL.
     pub fn clear_bindings(self: &mut Self) void {
-        // SAFETY: a live statement of an open connection.
-        let _ = unsafe { c.sqlite3_clear_bindings(stp(self.handle)) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and cannot be finalized until `handles.release`.
+        let _ = unsafe { c.sqlite3_clear_bindings(stp(live.ptr)) }
+        handles.set_bound(self.handle(), false)
     }
 
     /// How many parameters the statement has.
     pub fn param_count(self: &Self) i32 {
-        // SAFETY: a live statement.
-        unsafe { c.sqlite3_bind_parameter_count(stp(self.handle)) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return 0
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and cannot be finalized until `handles.release`.
+        unsafe { c.sqlite3_bind_parameter_count(stp(live.ptr)) }
     }
 
     /// Advances: true with a row to read, false when the statement is done.
     pub fn step(self: &mut Self) Error!bool {
-        // SAFETY: a live statement of an open connection.
-        let rc = unsafe { c.sqlite3_step(stp(self.handle)) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and cannot be finalized until `handles.release`.
+        let rc = unsafe { c.sqlite3_step(stp(live.ptr)) }
         if rc == ROW { return Ok(true) }
-        if rc == DONE { return Ok(false) }
-        Err(last_error(self.h))
+        if rc == DONE {
+            handles.set_bound(self.handle(), false)
+            return Ok(false)
+        }
+        Err(last_error(live.h))
     }
 
     /// The rows left, for `for try row in stmt.rows()`: each `row` reads the current row.
     pub fn rows(self: &mut Self) RowIter { RowIter { stmt: *self } }
 
     pub fn column_count(self: &Self) i32 {
-        // SAFETY: a live statement.
-        unsafe { c.sqlite3_column_count(stp(self.handle)) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return 0
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and cannot be finalized until `handles.release`.
+        unsafe { c.sqlite3_column_count(stp(live.ptr)) }
     }
 
     /// The name of column `col` (as the SELECT names it; valid until the statement is reset or closed).
     pub fn column_name(self: &Self, col: i32) []u8 {
-        // SAFETY: a live statement; the name stays valid until the statement changes.
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return ""
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired; the name stays valid until the statement changes.
         unsafe {
-            match c.sqlite3_column_name(stp(self.handle), col) {
+            match c.sqlite3_column_name(stp(live.ptr), col) {
                 Some(p) => bytes_of(p),
                 None => "",
             }
@@ -499,58 +611,64 @@ pub const Stmt = @satisfies(db.Stmt) struct {
     }
 
     pub fn is_null(self: &Self, col: i32) bool {
-        // SAFETY: a live statement positioned on a row.
-        unsafe { c.sqlite3_column_type(stp(self.handle), col) } == TYPE_NULL
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return true
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and positioned on a row.
+        unsafe { c.sqlite3_column_type(stp(live.ptr), col) } == TYPE_NULL
     }
 
     pub fn column_int(self: &Self, col: i32) i64 {
-        // SAFETY: a live statement positioned on a row.
-        unsafe { c.sqlite3_column_int64(stp(self.handle), col) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return 0
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and positioned on a row.
+        unsafe { c.sqlite3_column_int64(stp(live.ptr), col) }
     }
 
     pub fn column_real(self: &Self, col: i32) f64 {
-        // SAFETY: a live statement positioned on a row.
-        unsafe { c.sqlite3_column_double(stp(self.handle), col) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return 0.0
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and positioned on a row.
+        unsafe { c.sqlite3_column_double(stp(live.ptr), col) }
     }
 
     /// The column's text, valid until the next `step`: callers copy it.  Call it on a column that is not NULL
     /// (`is_null`): then SQLite returns no pointer only when it could not allocate the text.
     pub fn column_text(self: &Self, col: i32) Error![]u8 {
-        // SAFETY: a live statement positioned on a row; the pointer and the byte count stay valid until the
-        // next step, reset or finalize.
-        unsafe {
-            let p = c.sqlite3_column_text(stp(self.handle), col) ?? {
-                return Err(if self.is_null(col) { Error.Mismatch } else { Error.OutOfMemory })
-            }
-            let n = c.sqlite3_column_bytes(stp(self.handle), col)
-            Ok(mem.from_raw_parts(u8, p, usize.try_from(n) ?? 0))
-        }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and positioned on a row.
+        unsafe { read_column_text(live.ptr, col) }
     }
 
     /// The column's bytes, valid until the next `step`.  An empty blob is an empty slice.
     pub fn column_blob(self: &Self, col: i32) Error![]u8 {
-        // SAFETY: as `column_text`.
-        unsafe {
-            let n = usize.try_from(c.sqlite3_column_bytes(stp(self.handle), col)) ?? 0
-            if n == 0 { return Ok("") }
-            let p = c.sqlite3_column_blob(stp(self.handle), col) ?? return Err(Error.OutOfMemory)
-            Ok(mem.from_raw_parts(u8, p, n))
-        }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and positioned on a row.
+        unsafe { read_column_blob(live.ptr, col) }
     }
 
     /// The column read as a `T`, in one call: `i64` and every other integer type (`Mismatch` when the value does
     /// not fit), `f64`, `bool` (non-zero), `[]u8` (text, valid until the next `step`).  A NULL is `Mismatch`:
     /// ask `get_opt` for a column that may be NULL.
     pub fn get(self: &Self, comptime T: type, col: i32) Error!T {
-        if self.is_null(col) { return Err(Error.Mismatch) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and positioned on a row.
+        if unsafe { c.sqlite3_column_type(stp(live.ptr), col) } == TYPE_NULL {
+            return Err(Error.Mismatch)
+        }
         comptime if T == f64 {
-            Ok(self.column_real(col))
+            Ok(unsafe { c.sqlite3_column_double(stp(live.ptr), col) })
         } else if T == bool {
-            Ok(self.column_int(col) != 0)
+            Ok(unsafe { c.sqlite3_column_int64(stp(live.ptr), col) } != 0)
         } else if T == []u8 {
-            self.column_text(col)
+            unsafe { read_column_text(live.ptr, col) }
         } else if T.kind_of == .Int {
-            Ok(T.try_from(self.column_int(col)) ?? return Err(Error.Mismatch))
+            Ok(
+                T.try_from(unsafe { c.sqlite3_column_int64(stp(live.ptr), col) })
+                    ?? return Err(Error.Mismatch),
+            )
         } else {
             @compile_error(
                 "`Stmt.get(T, col)` reads an integer type, f64, bool or []u8; use `column_value` for the rest",
@@ -560,30 +678,58 @@ pub const Stmt = @satisfies(db.Stmt) struct {
 
     /// Like `get`, with `None` for a NULL: `row.get_opt(i64, 2)?`.
     pub fn get_opt(self: &Self, comptime T: type, col: i32) Error!?T {
-        if self.is_null(col) { return Ok(None) }
-        Ok(Some(self.get(T, col)?))
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and positioned on a row.
+        if unsafe { c.sqlite3_column_type(stp(live.ptr), col) } == TYPE_NULL {
+            return Ok(None)
+        }
+        comptime if T == f64 {
+            Ok(Some(unsafe { c.sqlite3_column_double(stp(live.ptr), col) }))
+        } else if T == bool {
+            Ok(Some(unsafe { c.sqlite3_column_int64(stp(live.ptr), col) } != 0))
+        } else if T == []u8 {
+            Ok(Some(unsafe { read_column_text(live.ptr, col) }?))
+        } else if T.kind_of == .Int {
+            let v = T.try_from(unsafe { c.sqlite3_column_int64(stp(live.ptr), col) })
+                ?? return Err(Error.Mismatch)
+            Ok(Some(v))
+        } else {
+            @compile_error(
+                "`Stmt.get_opt(T, col)` reads an integer type, f64, bool or []u8; use `column_value` for the rest",
+            )
+        }
     }
 
     /// The column as a `db.Value`.
     pub fn column_value(self: &Self, col: i32) Error!db.Value {
-        // SAFETY: a live statement positioned on a row.
-        let t = unsafe { c.sqlite3_column_type(stp(self.handle), col) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return Err(Error.Invalid)
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and positioned on a row.
+        let t = unsafe { c.sqlite3_column_type(stp(live.ptr), col) }
         if t == TYPE_NULL { return Ok(db.Value.Null) }
-        if t == 1 { return Ok(db.Value.Int(self.column_int(col))) }
-        if t == 2 { return Ok(db.Value.Real(self.column_real(col))) }
-        if t == 3 { return Ok(db.Value.Text(self.column_text(col)?)) }
-        Ok(db.Value.Blob(self.column_blob(col)?))
+        if t == TYPE_INTEGER {
+            return Ok(db.Value.Int(unsafe { c.sqlite3_column_int64(stp(live.ptr), col) }))
+        }
+        if t == TYPE_FLOAT {
+            return Ok(db.Value.Real(unsafe { c.sqlite3_column_double(stp(live.ptr), col) }))
+        }
+        if t == TYPE_TEXT { return Ok(db.Value.Text(unsafe { read_column_text(live.ptr, col) }?)) }
+        Ok(db.Value.Blob(unsafe { read_column_blob(live.ptr, col) }?))
     }
 
     /// Ends this run of the statement, so it holds no lock while it waits for its next use.  Bindings stay.
     pub fn reset(self: &mut Self) void {
-        // SAFETY: a live statement of an open connection.
-        let _ = unsafe { c.sqlite3_reset(stp(self.handle)) }
+        let live = handles.acquire(self.handle(), KIND_STMT) ?? return
+        defer handles.release(self.slot)
+        // SAFETY: `live` is acquired and cannot be finalized until `handles.release`.
+        let _ = unsafe { c.sqlite3_reset(stp(live.ptr)) }
+        handles.set_bound(self.handle(), false)
     }
 }
 
 /// The iterator behind `Stmt.rows()`: `for try row in stmt.rows() { .. }`.
-pub const RowIter = struct {
+pub const RowIter = @send(false) @sync(false) struct {
     stmt: Stmt,
 
     /// The next row, or None at the end.
@@ -595,7 +741,7 @@ pub const RowIter = struct {
 
 /// A statement the connection owns for good: `Conn.prepare`.  Linear: `close` finalizes it (before the
 /// connection closes).
-pub const Prepared = linear struct {
+pub const Prepared = @send(false) @sync(false) linear struct {
     stmt: Stmt,
 
     const Self = @This()
@@ -616,12 +762,11 @@ pub const Prepared = linear struct {
     pub fn rows(self: &mut Self) RowIter { self.stmt.rows() }
     pub fn reset(self: &mut Self) void { self.stmt.reset() }
 
-    /// Finalizes the statement.
+    /// Finalizes the statement (invalidating any `Stmt` copy obtained from `stmt()` or `rows()`).
     @release
     pub fn close(self: Self) void {
         let Self { stmt } = self
-        // SAFETY: the statement was prepared on an open connection and is finalized once.
-        let _ = unsafe { c.sqlite3_finalize(stp(stmt.handle)) }
+        stmt_finalize(stmt)
     }
 }
 
@@ -629,17 +774,16 @@ pub const Prepared = linear struct {
 // Connections
 
 /// A prepared statement the connection caches, keyed by its SQL text (an owned copy).
-const Cached = struct { sql: String, stmt: usize }
+const Cached = struct { sql: String, stmt: Stmt }
 
-/// The most statements `Conn.statement` keeps.
+/// The most idle statements `Conn.statement` keeps.
 pub const CACHE_MAX: usize = 256
 
 /// Finalizes the cached statement `e` and frees its key.
 fn drop_cached(e: Cached) void {
     let Cached { sql, stmt } = e
     sql.deinit()
-    // SAFETY: the statement was prepared on an open connection and is finalized once.
-    let _ = unsafe { c.sqlite3_finalize(stp(stmt)) }
+    stmt_finalize(stmt)
 }
 
 /// Binds `params` to the parameters 1.. of `st`.
@@ -654,9 +798,11 @@ fn bind_all(st: &mut Stmt, @noescape params: []db.Value) Error!void {
 }
 
 /// An open SQLite connection: a linear resource, closed by `close()`, which also finalizes every statement it
-/// cached.
-pub const Conn = @satisfies(db.Conn) linear struct {
+/// cached or prepared and closes any open blobs.  `Send` (may move across threads or live inside a `Mutex`),
+/// not `Sync`.
+pub const Conn = @satisfies(db.Conn) @send(true) @sync(false) linear struct {
     h: usize,
+    conn: Handle,
     cache: List(Cached),
     // Application-defined scalar functions registered with `create_function`.
     funcs: List(Shared(ScalarFn)),
@@ -673,8 +819,10 @@ pub const Conn = @satisfies(db.Conn) linear struct {
         Conn.open_with(alloc, target, OpenFlags.DEFAULT)
     }
 
-    /// Opens `target` with `OpenFlags` (`OpenFlags.URI` makes it a `file:` URI).
+    /// Opens `target` with `OpenFlags` (`OpenFlags.URI` makes it a `file:` URI).  Connections always open in
+    /// serialized (`FULL_MUTEX`) mode; passing `SQLITE_OPEN_NOMUTEX` returns `Error.Invalid`.
     pub fn open_with(alloc: Allocator, @noescape target: []u8, flags: i32) Error!Conn {
+        if (flags & SQLITE_OPEN_NOMUTEX) != 0 { return Err(Error.Invalid) }
         var name = nul_terminated(alloc, target)?
         var p: ?*mut c.sqlite3 = None
         // SAFETY: `name` is NUL-terminated; SQLite writes the handle to `p`; no VFS name.
@@ -682,7 +830,7 @@ pub const Conn = @satisfies(db.Conn) linear struct {
             c.sqlite3_open_v2(
                 cp(name.as_bytes().ptr),
                 &mut p as *mut ?*mut c.sqlite3,
-                flags,
+                flags | OpenFlags.FULL_MUTEX,
                 null_of(*i8),
             )
         }
@@ -701,8 +849,17 @@ pub const Conn = @satisfies(db.Conn) linear struct {
         }
         // SAFETY: `h` is open.
         let _ = unsafe { c.sqlite3_extended_result_codes(dbp(h), 1) }
+        let conn = match handles.register(KIND_CONN, h, h, 0) {
+            Ok(c_h) => c_h,
+            Err(e) => {
+                // SAFETY: `h` was just opened and is not registered.
+                let _ = unsafe { c.sqlite3_close_v2(dbp(h)) }
+                return Err(e)
+            },
+        }
         Ok(Conn {
             h: h,
+            conn: conn,
             cache: List(Cached).init(alloc),
             funcs: List(Shared(ScalarFn)).init(alloc),
             commits: None,
@@ -710,13 +867,15 @@ pub const Conn = @satisfies(db.Conn) linear struct {
         })
     }
 
-    /// Finalizes the cached statements and closes the connection.
+    /// Finalizes all cached and prepared statements, closes any open blobs, invalidates transactions and
+    /// savepoints, and closes the connection.
     @release
     pub fn close(self: Self) void {
-        let Self { h, cache, funcs, commits, alloc: _ } = self
+        let Self { h, conn, cache, funcs, commits, alloc: _ } = self
         let empty = for e in cache.drain() { drop_cached(e) }
         empty.free_empty()
-        // SAFETY: `h` is open, and nothing uses it after this.
+        conn_close_all(conn)
+        // SAFETY: `h` is open, and every child handle has been finalized/closed with `active == 0`.
         let _ = unsafe { c.sqlite3_close_v2(dbp(h)) }
         // the hooks and functions went with the connection: their allocations may go now
         let empty_fns = for f in funcs.drain() { f.deinit() }
@@ -801,18 +960,55 @@ pub const Conn = @satisfies(db.Conn) linear struct {
         }
         let handle = prepare_handle(self.h, copy.as_bytes())
         copy.deinit()
-        Ok(Prepared { stmt: Stmt { handle: handle?, h: self.h } })
+        let raw = handle?
+        let h = match handles.register(KIND_STMT, raw, self.h, self.conn.gen) {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: `raw` was just prepared and is not registered.
+                let _ = unsafe { c.sqlite3_finalize(stp(raw)) }
+                return Err(e)
+            },
+        }
+        Ok(Prepared { stmt: Stmt { slot: h.slot, gen: h.gen } })
     }
 
-    /// The prepared statement of `sql`, reset and ready to bind: prepared on the first call, then taken from the
-    /// cache (by the text, which is copied).  The connection finalizes it at `close`; do not close it.
-    pub fn statement(self: &mut Self, @noescape sql: []u8) Error!Stmt {
-        for e in self.cache.as_slice() {
-            if mem.eql(e.sql.as_bytes(), sql) {
-                // SAFETY: `e.stmt` is a live statement of this connection.
-                let _ = unsafe { c.sqlite3_reset(stp(e.stmt)) }
-                return Ok(Stmt { handle: e.stmt, h: self.h })
+    // Evicts the least-recently-used idle cached statement, returning true if one was evicted.
+    fn evict_one_idle(self: &mut Self) bool {
+        var i: usize = 0
+        while i < self.cache.len() {
+            if not stmt_in_use(self.cache.as_slice()[i].stmt) {
+                if self.cache.remove(i) is Some(old) { drop_cached(old) }
+                return true
             }
+            i += 1
+        }
+        false
+    }
+
+    /// The prepared statement of `sql`, reset with cleared bindings and ready to bind: prepared on the first
+    /// call, then reused from the cache when idle (or prepared afresh if every cached copy of `sql` is bound
+    /// or mid-iteration).  Eviction is LRU and never evicts an in-use statement.  The connection finalizes
+    /// cached statements at `close`; do not close them.
+    pub fn statement(self: &mut Self, @noescape sql: []u8) Error!Stmt {
+        var i: usize = 0
+        while i < self.cache.len() {
+            let matched = mem.eql(self.cache.as_slice()[i].sql.as_bytes(), sql)
+            if matched and not stmt_in_use(self.cache.as_slice()[i].stmt) {
+                if self.cache.remove(i) is Some(entry) {
+                    var st = entry.stmt
+                    match self.cache.try_push(entry) {
+                        Ok(_) => {},
+                        Err((_, back)) => {
+                            drop_cached(back)
+                            return Err(Error.OutOfMemory)
+                        },
+                    }
+                    st.reset()
+                    st.clear_bindings()
+                    return Ok(st)
+                }
+            }
+            i += 1
         }
         var key = String.init(self.alloc)
         if key.push_bytes(sql) is Err(_) {
@@ -826,21 +1022,30 @@ pub const Conn = @satisfies(db.Conn) linear struct {
                 return Err(e)
             },
         }
-        // The cache holds `CACHE_MAX` statements: the oldest makes room (a hot statement is re-prepared once).
-        if self.cache.len() >= CACHE_MAX {
-            if self.cache.remove(0) is Some(old) { drop_cached(old) }
+        let reg = match handles.register(KIND_STMT, handle, self.h, self.conn.gen) {
+            Ok(s) => s,
+            Err(e) => {
+                key.deinit()
+                // SAFETY: `handle` was just prepared and is not registered.
+                let _ = unsafe { c.sqlite3_finalize(stp(handle)) }
+                return Err(e)
+            },
         }
-        match self.cache.try_push(Cached { sql: key, stmt: handle }) {
+        let st = Stmt { slot: reg.slot, gen: reg.gen }
+        // Evict the least-recently-used idle statements to stay within `CACHE_MAX`; never evict one in use.
+        while self.cache.len() >= CACHE_MAX {
+            if not self.evict_one_idle() { break }
+        }
+        match self.cache.try_push(Cached { sql: key, stmt: st }) {
             Ok(_) => {},
             Err((_, back)) => {
-                let Cached { sql: key, stmt: _ } = back
+                let Cached { sql: key, stmt: s } = back
                 key.deinit()
-                // SAFETY: `handle` was just prepared and is not cached.
-                let _ = unsafe { c.sqlite3_finalize(stp(handle)) }
+                stmt_finalize(s)
                 return Err(Error.OutOfMemory)
             },
         }
-        Ok(Stmt { handle: handle, h: self.h })
+        Ok(st)
     }
 
     /// Runs `sql` with `params` bound to its `?` placeholders in order, and returns the rows it changed: an
@@ -910,7 +1115,7 @@ pub const Conn = @satisfies(db.Conn) linear struct {
     /// connection: do not close it or begin another transaction before the handle ends.
     pub fn begin(self: &mut Self) Error!Tx {
         run_z(self.h, "BEGIN\0")?
-        Ok(Tx { h: self.h })
+        Ok(Tx { conn: self.conn })
     }
 
     /// Copies this whole database into `dest` (the online backup API): `dest`'s content is replaced.
@@ -1031,7 +1236,18 @@ pub const Conn = @satisfies(db.Conn) linear struct {
         col.deinit()
         if rc != OK { return Err(last_error(self.h)) }
         match p {
-            Some(b) => Ok(Blob { handle: blob_addr(b), h: self.h }),
+            Some(b) => {
+                let raw = blob_addr(b)
+                let h = match handles.register(KIND_BLOB, raw, self.h, self.conn.gen) {
+                    Ok(reg) => reg,
+                    Err(e) => {
+                        // SAFETY: `b` was just opened and is not registered.
+                        let _ = unsafe { c.sqlite3_blob_close(b) }
+                        return Err(e)
+                    },
+                }
+                Ok(Blob { handle: h })
+            },
             None => Err(Error.OutOfMemory),
         }
     }
@@ -1111,19 +1327,21 @@ fn blobp(h: usize) *mut c.sqlite3_blob {
 /// An open transaction: `commit()` or `rollback()` ends it, and the compiler makes sure one of them does (it is
 /// linear).  On an early exit, `errdefer tx.rollback()` ends it.  Statements are run on the connection as usual
 /// while it is open.
-pub const Tx = @satisfies(db.Tx) linear struct {
-    h: usize,
+pub const Tx = @satisfies(db.Tx) @send(false) @sync(false) linear struct {
+    conn: Handle,
 
     const Self = @This()
 
     /// Makes the transaction's changes permanent.  If that fails, the changes are rolled back and the error
     /// returned.
     pub fn commit(self: Self) Error!void {
-        let Self { h } = self
-        match run_z(h, "COMMIT\0") {
+        let Self { conn } = self
+        let live = handles.acquire(conn, KIND_CONN) ?? return Err(Error.Invalid)
+        defer handles.release(conn.slot)
+        match run_z(live.h, "COMMIT\0") {
             Ok(_) => Ok(),
             Err(e) => {
-                let _ = run_z(h, "ROLLBACK\0")
+                let _ = run_z(live.h, "ROLLBACK\0")
                 Err(e)
             },
         }
@@ -1131,8 +1349,10 @@ pub const Tx = @satisfies(db.Tx) linear struct {
 
     /// Discards the transaction's changes.
     pub fn rollback(self: Self) void {
-        let Self { h } = self
-        let _ = run_z(h, "ROLLBACK\0")
+        let Self { conn } = self
+        let live = handles.acquire(conn, KIND_CONN) ?? return
+        defer handles.release(conn.slot)
+        let _ = run_z(live.h, "ROLLBACK\0")
     }
 
     /// A savepoint named `name` (an identifier, quoted for you) inside the transaction: `release` keeps its
@@ -1146,8 +1366,10 @@ pub const Tx = @satisfies(db.Tx) linear struct {
             quoted.put(b)
         }
         quoted.put(b'"')
-        run_z(self.h, quoted.with_verb("SAVEPOINT ").z())?
-        Ok(Savepoint { h: self.h, quoted: quoted })
+        let live = handles.acquire(self.conn, KIND_CONN) ?? return Err(Error.Invalid)
+        defer handles.release(self.conn.slot)
+        run_z(live.h, quoted.with_verb("SAVEPOINT ").z())?
+        Ok(Savepoint { conn: self.conn, quoted: quoted })
     }
 }
 
@@ -1182,15 +1404,19 @@ const Sql = struct {
 }
 
 /// A savepoint (not linear: one never released goes away with the enclosing transaction).
-pub const Savepoint = struct {
-    h: usize,
+pub const Savepoint = @send(false) @sync(false) struct {
+    conn: Handle,
     /// The quoted name.
     quoted: Sql,
 
     const Self = @This()
 
     /// `verb "name"` run on the connection.
-    fn run(self: &Self, verb: []u8) Error!void { run_z(self.h, self.quoted.with_verb(verb).z()) }
+    fn run(self: &Self, verb: []u8) Error!void {
+        let live = handles.acquire(self.conn, KIND_CONN) ?? return Err(Error.Invalid)
+        defer handles.release(self.conn.slot)
+        run_z(live.h, self.quoted.with_verb(verb).z())
+    }
 
     /// Keeps the savepoint's changes (they commit or roll back with the enclosing transaction).
     pub fn release(self: &Self) Error!void { self.run("RELEASE ") }
@@ -1203,41 +1429,49 @@ pub const Savepoint = struct {
 }
 
 /// An open blob for incremental I/O (`Conn.open_blob`): its size is fixed; `close` ends it.
-pub const Blob = linear struct {
-    handle: usize,
-    h: usize,
+pub const Blob = @send(false) @sync(false) linear struct {
+    handle: Handle,
 
     const Self = @This()
 
     /// The blob's size in bytes.
     pub fn len(self: &Self) usize {
-        // SAFETY: an open blob.
-        usize.try_from(unsafe { c.sqlite3_blob_bytes(blobp(self.handle)) }) ?? 0
+        let live = handles.acquire(self.handle, KIND_BLOB) ?? return 0
+        defer handles.release(self.handle.slot)
+        // SAFETY: an open blob acquired for this call.
+        usize.try_from(unsafe { c.sqlite3_blob_bytes(blobp(live.ptr)) }) ?? 0
     }
 
     /// Reads `buf.len` bytes starting at `offset` into `buf`.
     pub fn read_at(self: &Self, offset: usize, @noescape buf: []mut u8) Error!void {
         let n = i32.try_from(buf.len) ?? return Err(Error.Invalid)
         let off = i32.try_from(offset) ?? return Err(Error.Invalid)
+        let live = handles.acquire(self.handle, KIND_BLOB) ?? return Err(Error.Invalid)
+        defer handles.release(self.handle.slot)
         // SAFETY: SQLite writes `n` bytes into `buf`.
-        checked(self.h, unsafe { sqlite3_blob_read(blobp(self.handle), buf.ptr, n, off) })
+        checked(live.h, unsafe { sqlite3_blob_read(blobp(live.ptr), buf.ptr, n, off) })
     }
 
     /// Writes `data` at `offset` (the blob was opened `writable`; its size does not change).
     pub fn write_at(self: &mut Self, offset: usize, @noescape data: []u8) Error!void {
         let n = i32.try_from(data.len) ?? return Err(Error.Invalid)
         let off = i32.try_from(offset) ?? return Err(Error.Invalid)
+        let live = handles.acquire(self.handle, KIND_BLOB) ?? return Err(Error.Invalid)
+        defer handles.release(self.handle.slot)
         // SAFETY: SQLite reads `n` bytes from `data`.
-        checked(self.h, unsafe { sqlite3_blob_write(blobp(self.handle), data.ptr, n, off) })
+        checked(live.h, unsafe { sqlite3_blob_write(blobp(live.ptr), data.ptr, n, off) })
     }
 
-    /// Closes the blob (a write error that surfaces only here is returned).
+    /// Closes the blob (a write error that surfaces only here is returned; `Error.Invalid` if its connection
+    /// was already closed).
     @release
     pub fn close(self: Self) Error!void {
-        let Self { handle, h } = self
-        // SAFETY: an open blob, closed once.
-        let rc = unsafe { c.sqlite3_blob_close(blobp(handle)) }
-        if rc != OK { return Err(error_of(h, rc)) }
+        let Self { handle } = self
+        let live = handles.close_handle(handle, KIND_BLOB) ?? return Err(Error.Invalid)
+        // SAFETY: an open blob, closed once after `active == 0`.  Pass `0` to `error_of` so a concurrent
+        // `Conn.close` freeing a zombie `sqlite3` inside `sqlite3_blob_close` cannot be dereferenced.
+        let rc = unsafe { c.sqlite3_blob_close(blobp(live.ptr)) }
+        if rc != OK { return Err(error_of(0, rc)) }
         Ok()
     }
 }
