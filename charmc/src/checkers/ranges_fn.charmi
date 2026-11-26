@@ -13,6 +13,7 @@
 
 import build.checkcache
 import build.checkkey
+import checkers.borrow
 import checkers.checkthreads
 import checkers.ranges
 import checkers.ranges.EMPTY
@@ -225,8 +226,6 @@ pub const Fr = linear struct {
     /// The latest call or `&mut` borrow that killed a local's facts (FF1).
     pub mut kill_sites: List(KillSite),
     pub mut reborrowed: List(Reborrow),
-    /// Writes per local (`setup`): assignments, call results, `&mut` / `&raw`.
-    pub mut local_writes: List(u32),
     pub mut accessors: List(Accessor),
     pub mut accessor_known: List(bool),
     /// `writes.field_writes` per `(fn, parameter)`.
@@ -308,7 +307,6 @@ pub const Fr = linear struct {
             reported: List(RKey).init(alloc),
             kill_sites: List(KillSite).init(alloc),
             reborrowed: List(Reborrow).init(alloc),
-            local_writes: List(u32).init(alloc),
             accessors: List(Accessor).init(alloc),
             accessor_known: List(bool).init(alloc),
             writes: List(u64).init(alloc),
@@ -383,7 +381,6 @@ pub const Fr = linear struct {
             reported,
             kill_sites,
             reborrowed,
-            local_writes,
             accessors,
             accessor_known,
             writes,
@@ -449,7 +446,6 @@ pub const Fr = linear struct {
         reported.deinit()
         kill_sites.deinit()
         reborrowed.deinit()
-        local_writes.deinit()
         accessors.deinit()
         accessor_known.deinit()
         writes.deinit()
@@ -545,12 +541,10 @@ fn setup(fr: &mut Fr, c: &Cir, fid: cir.FnId) Abort!void {
     fill_b(&mut fr.headers, fr.nb, false)?
     fr.latches.clear()
     // reborrowed: a temporary assigned `&mut *s` of a slice `s`.
-    fill_u(&mut fr.local_writes, fr.f.locals.len, 0)?
     var b: u32 = 0
     while b < fr.nb {
         let bb = block_at(c, fr, b)?
         for inst in c.inst_list(bb) {
-            note_writes(fr, c, inst)
             if inst is cir.Inst.Assign(a) {
                 if a.dest.proj.len != 0 { continue }
                 let loc = c.local(&fr.f, a.dest.local)?
@@ -567,37 +561,44 @@ fn setup(fr: &mut Fr, c: &Cir, fid: cir.FnId) Abort!void {
         }
         b +%= 1
     }
-    // `s[{ s = &mut big; 0 }]` rewrites `s` after `%t = &mut *s`: only a slice
-    // whose declaration is its single write (none for a parameter) is the
-    // same slice at every use of `%t`.
+    mark_rewritten_reborrows(fr, c)
+}
+
+/// `s[{ s = &mut big; 0 }]` rewrites `s` after `%t = &mut *s`: only a slice whose
+/// declaration is its single write (none for a parameter) is the same slice at every
+/// use of `%t`.
+fn mark_rewritten_reborrows(fr: &mut Fr, c: &Cir) Abort!void {
+    defer var writes = List(u32).init(fr.alloc)
+    fill_u(&mut writes, fr.f.locals.len, 0)?
+    var b: u32 = 0
+    while b < fr.nb {
+        for inst in c.inst_list(block_at(c, fr, b)?) { note_writes(c, inst, &mut writes) }
+        b +%= 1
+    }
     for r in &mut fr.reborrowed {
         let loc = c.local(&fr.f, r.place.local)?
         let allowed: u32 = if loc.kind is cir.LocalKind.Param { 0 } else { 1 }
-        if uget(&fr.local_writes, r.place.local.raw()) > allowed { r.bad = true }
+        if uget(&writes, r.place.local.raw()) > allowed { r.bad = true }
     }
     Ok()
 }
 
-/// Counts the writes `inst` makes to whole locals (`Fr.local_writes`).
-fn note_writes(fr: &mut Fr, c: &Cir, inst: cir.Inst) void {
+/// Counts the writes `inst` makes to whole locals: assignments, call results, `&mut` / `&raw`.
+fn note_writes(c: &Cir, inst: cir.Inst, writes: &mut List(u32)) void {
     var target: ?cir.Place = None
     match inst {
         cir.Inst.Assign(a) => {
             target = Some(a.dest)
-            match a.value {
-                cir.Rvalue.Ref(r) => if r.mut_ and not c.has_deref(r.place) { bump_writes(fr, r.place.local.raw()) },
-                cir.Rvalue.RawAddr(r) => if not c.has_deref(r.place) { bump_writes(fr, r.place.local.raw()) },
-                _ => {},
-            }
+            if borrow.mut_borrowed_local(c, a.value) is Some(l) { bump_writes(writes, l.raw()) }
         },
         cir.Inst.Call(k) => { target = k.dest },
         _ => {},
     }
-    if target is Some(p) { bump_writes(fr, p.local.raw()) }
+    if target is Some(p) { bump_writes(writes, p.local.raw()) }
 }
 
-fn bump_writes(fr: &mut Fr, local: u32) void {
-    uset(&mut fr.local_writes, local, uget(&fr.local_writes, local) +% 1)
+fn bump_writes(writes: &mut List(u32), local: u32) void {
+    uset(writes, local, uget(writes, local) +% 1)
 }
 
 fn note_reborrow(fr: &mut Fr, c: &Cir, local: u32, src: cir.Place) Abort!void {
