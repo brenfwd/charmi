@@ -15,6 +15,8 @@ pub const MODE_PLAIN: u64 = 420  // 0644
 pub const MODE_EXEC: u64 = 493  // 0755
 /// Only root reads it: a file of secrets (`/etc/NAME/NAME.env`).
 pub const MODE_PRIVATE: u64 = 384  // 0600
+/// Symbolic link mode in ustar / dpkg archives (`0777`).
+pub const MODE_SYMLINK: u64 = 511  // 0777
 const SLASH: u8 = 47
 
 // ustar header (POSIX.1-1988): field widths in order; `put_header` writes them in this order.
@@ -44,13 +46,15 @@ fn byte_at(s: []u8, i: usize) u8 {
 
 fn part(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
 
-/// One staged file: where its path and bytes sit in the `Staging` arenas, and its mode (`MODE_*`).
+/// One staged entry: where its path and bytes (or symlink target when `is_symlink`) sit in the `Staging` arenas,
+/// and its mode (`MODE_*`).
 pub const Item = struct {
     pub path_at: usize,
     pub path_len: usize,
     pub data_at: usize,
     pub data_len: usize,
     pub mode: u64,
+    pub is_symlink: bool,
 }
 
 /// The files of one archive, in any order (`write_tar` sorts them); paths and bytes live in two arenas.
@@ -89,9 +93,28 @@ pub const Staging = linear struct {
             data_at: self.blobs.len(),
             data_len: data.len,
             mode: mode,
+            is_symlink: false,
         }
         self.names.extend_from_slice(path)?
         self.blobs.extend_from_slice(data)?
+        self.items.push(item)?
+        Ok(true)
+    }
+
+    /// Stages a symbolic link at `path` pointing to `target`.  False: `path` cannot be written in a ustar header,
+    /// or `target` is empty or longer than the 100-byte ustar `linkname` field.
+    pub fn put_symlink(self: &mut Self, path: []u8, target: []u8) Abort!bool {
+        if not splits(path) or target.len == 0 or target.len > W_LINK { return Ok(false) }
+        let item = Item {
+            path_at: self.names.len(),
+            path_len: path.len,
+            data_at: self.blobs.len(),
+            data_len: target.len,
+            mode: MODE_SYMLINK,
+            is_symlink: true,
+        }
+        self.names.extend_from_slice(path)?
+        self.blobs.extend_from_slice(target)?
         self.items.push(item)?
         Ok(true)
     }
@@ -138,8 +161,15 @@ fn octal(h: &mut List(u8), value: u64, width: usize) Abort!void {
     Ok(h.push(0)?)
 }
 
-// Appends the 512-byte header of `path` (a directory when it ends in `/`).
-fn put_header(out: &mut List(u8), path: []u8, size: usize, mode: u64, mtime: u64) Abort!void {
+// Appends the 512-byte header of `path` (a directory when it ends in `/`, a symlink when `link` is non-empty).
+fn put_header(
+    out: &mut List(u8),
+    path: []u8,
+    size: usize,
+    mode: u64,
+    mtime: u64,
+    link: []u8,
+) Abort!void {
     let is_dir = byte_at(path, path.len -% 1) == SLASH
     let cut = split_at(path) ?? 0
     defer var h = List(u8).init(out.alloc)
@@ -154,8 +184,9 @@ fn put_header(out: &mut List(u8), path: []u8, size: usize, mode: u64, mtime: u64
     octal(&mut h, size as u64, W_SIZE)?
     octal(&mut h, mtime, W_MTIME)?
     field(&mut h, "        ", W_CHECKSUM)?
-    h.push(if is_dir { 53 } else { 48 })?
-    field(&mut h, "", W_LINK)?
+    let kind: u8 = if is_dir { 53 } else if link.len > 0 { 50 } else { 48 }
+    h.push(kind)?
+    field(&mut h, link, W_LINK)?
     field(&mut h, "ustar\x0000", 8)?
     field(&mut h, "root", W_OWNER)?
     field(&mut h, "root", W_OWNER)?
@@ -249,12 +280,16 @@ pub fn write_tar(
     for e in entries.iter() {
         let path = part(paths, e.path_at, e.path_at +% e.path_len)
         match files.items.get(e.item) {
-            None => put_header(out, path, 0, MODE_EXEC, mtime)?,
+            None => put_header(out, path, 0, MODE_EXEC, mtime, "")?,
             Some(it) => {
-                let data = files.data_of(it)
-                put_header(out, path, data.len, it.mode, mtime)?
-                out.extend_from_slice(data)?
-                out.push_n((BLOCK -% data.len % BLOCK) % BLOCK, 0)?
+                if it.is_symlink {
+                    put_header(out, path, 0, it.mode, mtime, files.data_of(it))?
+                } else {
+                    let data = files.data_of(it)
+                    put_header(out, path, data.len, it.mode, mtime, "")?
+                    out.extend_from_slice(data)?
+                    out.push_n((BLOCK -% data.len % BLOCK) % BLOCK, 0)?
+                }
             },
         }
     }
@@ -702,4 +737,25 @@ test "checksum line" (alloc: mem.Allocator) {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.tar.gz\n",
         out.as_slice(),
     )?
+}
+
+test "symlink entries write typeflag 2, zero size, mode 0777 and linkname" (alloc: mem.Allocator) {
+    defer var s = Staging.init(alloc)
+    testing.expect(s.put("bin/charmc", "elf", true)?)?
+    testing.expect(s.put_symlink("bin/charmi", "charmc")?)?
+    testing.expect(not s.put_symlink("bin/empty", "")?)?
+    defer var long_tgt = List(u8).init(alloc)
+    long_tgt.push_n(W_LINK +% 1, b'x')?
+    testing.expect(not s.put_symlink("bin/long", long_tgt.as_slice())?)?
+    defer var tar = List(u8).init(alloc)
+    testing.expect(write_tar(alloc, "c", &s, 7, &mut tar)?)?
+    let t = tar.as_slice()
+    // Blocks: 0 = c/, 1 = c/bin/, 2 = c/bin/charmc hdr, 3 = c/bin/charmc data, 4 = c/bin/charmi hdr, 5..6 = zero
+    testing.expect_eq(7 * BLOCK, t.len)?
+    let sym = 4 * BLOCK
+    testing.expect_eq([]u8, "c/bin/charmi", part(t, sym, sym +% 12))?
+    testing.expect_eq(MODE_SYMLINK, octal_at(t, sym +% 100, 7))?
+    testing.expect_eq(0 as u64, octal_at(t, sym +% 124, 11))?
+    testing.expect_eq(50 as u8, byte_at(t, sym +% OFF_TYPE))?
+    testing.expect_eq([]u8, "charmc", part(t, sym +% 157, sym +% 163))?
 }

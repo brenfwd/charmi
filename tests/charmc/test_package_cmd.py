@@ -535,5 +535,95 @@ class ServiceTest(PackageCase):
         self.assertFalse([n for n in names if "systemd" in n or n.endswith(".env")], names)
 
 
+class ReleaseLayoutTest(PackageCase):
+    """Symlinks (`[package.dist] links`), workspace-relative `include` (`../LICENSE`), `[package.dist] name`,
+    and Charmi's own `charmc/charmi.toml` release layout."""
+
+    def test_links_in_tarball_and_deb(self) -> None:
+        manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\nlinks = { "bin/hi" = "greet" }\n')
+        root = self.project("links", manifest)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            m = t.getmember(TOP + "/bin/hi")
+            self.assertTrue(m.issym())
+            self.assertEqual(m.linkname, "greet")
+            self.assertEqual((m.mode, m.size, m.uid, m.gid, m.mtime), (0o777, 0, 0, 0, int(EPOCH)))
+        deb_path = os.path.join(root, "target/package", DEB)
+        with tar_of(ar_members(slurp(deb_path, "rb"))[2][1]) as t:
+            m = t.getmember("./usr/bin/hi")
+            self.assertTrue(m.issym())
+            self.assertEqual(m.linkname, "greet")
+            self.assertEqual((m.mode, m.size, m.mtime), (0o777, 0, int(EPOCH)))
+        if shutil.which("dpkg-deb"):
+            listing = subprocess.run(["dpkg-deb", "--contents", deb_path], capture_output=True, text=True,
+                                     timeout=TIMEOUT)
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertIn("./usr/bin/hi -> greet", listing.stdout)
+            out = os.path.join(self.tmp, "unpacked-links")
+            self.assertEqual(subprocess.run(["dpkg-deb", "-x", deb_path, out], timeout=TIMEOUT).returncode, 0)
+            self.assertEqual(os.readlink(os.path.join(out, "usr/bin/hi")), "greet")
+
+    def test_bad_links_and_include_paths_are_refused(self) -> None:
+        cases = (
+            ('[package.dist]\nlinks = ["bin/hi"]\n', "must be a table of string targets"),
+            ('[package.dist]\nlinks = { "/bin/hi" = "greet" }\n', "not a clean archive path"),
+            ('[package.dist]\nlinks = { "bin/../hi" = "greet" }\n', "not a clean archive path"),
+            ('[package.dist]\nlinks = { "bin/hi" = "" }\n', "must be 1..100 bytes"),
+            ('[package.dist]\ninclude = ["/etc/passwd"]\n', "not a relative file path"),
+            ('[package.dist]\ninclude = ["a/../b"]\n', "not a relative file path"),
+        )
+        for i, (extra, want) in enumerate(cases):
+            root = self.project(f"bad-{i}", MANIFEST + extra)
+            r = self.package(root)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn(want, r.stderr, extra)
+
+    def test_charmc_manifest_produces_charmi_tarball_and_debs(self) -> None:
+        ws = os.path.join(self.tmp, "ws")
+        pkg = os.path.join(ws, "charmc")
+        os.makedirs(pkg)
+        shutil.copy2(os.path.join(ROOT, "charmc/charmi.toml"), os.path.join(pkg, "charmi.toml"))
+        for fname, body in (
+            ("README.md", "# Charmi\n"),
+            ("LICENSE", "Apache-2.0\n"),
+            ("NOTICE", "Notice\n"),
+            ("THIRD_PARTY_LICENSES.txt", "LLVM\n"),
+            ("COMMIT", "deadbeef\n"),
+        ):
+            with open(os.path.join(ws, fname), "w") as f:
+                f.write(body)
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        for tgt, deb_arch in (("x86_64-linux", "amd64"), ("aarch64-linux", "arm64")):
+            r = subprocess.run([*_compiler.command(), "package", "--prebuilt", self.elf,
+                                "--target", tgt, "--format", "deb"], cwd=pkg, env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            top = f"charmi-0.1.0-{tgt}"
+            tgz = os.path.join(pkg, "target/package", f"{top}.tar.gz")
+            deb = os.path.join(pkg, "target/package", f"charmi_0.1.0_{deb_arch}.deb")
+            self.assertTrue(os.path.isfile(tgz), tgz)
+            self.assertTrue(os.path.isfile(deb), deb)
+            with tarfile.open(tgz) as t:
+                names = t.getnames()
+                self.assertIn(f"{top}/bin/charmc", names)
+                sym = t.getmember(f"{top}/bin/charmi")
+                self.assertTrue(sym.issym())
+                self.assertEqual(sym.linkname, "charmc")
+                for doc in ("README.md", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt", "COMMIT"):
+                    self.assertIn(f"{top}/share/doc/charmi/{doc}", names)
+            with tar_of(ar_members(slurp(deb, "rb"))[1][1]) as t:
+                ctl = t.extractfile("./control").read().decode()
+            self.assertIn(f"Package: charmi\nVersion: 0.1.0\nArchitecture: {deb_arch}\n", ctl)
+            with tar_of(ar_members(slurp(deb, "rb"))[2][1]) as t:
+                dnames = t.getnames()
+                self.assertIn("./usr/bin/charmc", dnames)
+                sym = t.getmember("./usr/bin/charmi")
+                self.assertTrue(sym.issym())
+                self.assertEqual(sym.linkname, "charmc")
+                for doc in ("README.md", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt", "COMMIT"):
+                    self.assertIn(f"./usr/share/doc/charmi/{doc}", dnames)
+
+
 if __name__ == "__main__":
     unittest.main()
