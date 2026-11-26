@@ -100,6 +100,7 @@ Platform and tooling
 39. **`std.cli` rest positionals** (M, Opus; found converting examples/raft_kv, `client PORTS OP...`): a trailing positional that takes every remaining word (`[][]u8`-like, no allocation: a view of argv for `OsArgv` and `Argv`) with help, usage (`OP...`), completions and `--` handling; today a variable-length operand list is a quoted single string.
 40. **`std.cli` optional subcommand** (M, Opus; same lane): `@cli.arg(subcommand) cmd: ?Command` so "no command" is a value (examples/raft_kv: no words runs the simulation); needs `commands`, help, usage, completions, man and config to treat `?E`.  Today it is C0005 at the field (this lane; N0004 follow-ups from std.cli instances trail it, so no reject test: fix with this item) and a program adds an explicit `Idle` variant.
 41. **`std.cli` repeated options** (M, Opus): `List(T)` / linear field for `--tag a --tag b`, and bundled short switches (`-abc`).
+- **Build steps follow-ups** (S, Sonnet; review of lane build-steps, decision build-steps): the language server's stale-embed note recomputes the step key (git ls-files, `--version`, input hashes) on every analysis of the file: cache it by the step and its directory's listing, or run it on open/save only; the `Building ...` progress line goes to stderr even under `--json` (route it through the events sink); an `inputs` pattern that matches nothing, or names a path outside the step's directory, is silently ignored (K0206 at the call would be better).
 
 ## Review of c9bde6cc0..cdfc12ccc (review-std, 2026-11-21)
 
@@ -115,6 +116,14 @@ Platform and tooling
 - **`for x in seq` over a type with `iter()`.**  `rpc.Seq(T)` / `wire.Seq` need `.iter()`; `for` accepts arrays,
   slices, `List` and iterators only (T0001).
 
+## Ergonomics review of magic-error-boundaries (2026-11-24)
+
+- **T0001 for `?` names the set twice** ("propagates the error `f.Error {..}` of `f.Error {..}!u32`").  Low; the
+  message is shared by every `?` mismatch (`trycoalesce.check_try`), so a rewording touches many reject goldens.
+- **A missing `@from` import cascades.**  An N0001 inside `@from(AllocError)` leaves the enum without that lift, so
+  later `return Err(e)` lines also report T0001.  Low; suppressing needs a "lifts refused" mark on the enum
+  (`nominal.lift_source`).
+- **No unused warning for a never-used `else |e|` name.**  Low; unused-binding warnings are a separate lint family.
 ## Ergonomics review of magic-concurrency (2026-11-24)
 
 - **Closures without `()`.**  `fn |caps| { .. }` (backlog #15).  (`try_scope` landed in lane magic-try-scope; the
