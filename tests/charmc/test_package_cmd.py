@@ -55,6 +55,21 @@ def static_elf() -> bytes:
     return header + phdr + b"code"
 
 
+def elf_has_symtab(data: bytes) -> bool:
+    """Whether a 64-bit little-endian ELF carries an SHT_SYMTAB (type 2) section."""
+    if data[:5] != b"\x7fELF\x02":
+        return False
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    if e_shoff == 0 or e_shentsize < 8:
+        return False
+    for i in range(e_shnum):
+        sh_type = struct.unpack_from("<I", data, e_shoff + i * e_shentsize + 4)[0]
+        if sh_type == 2:  # SHT_SYMTAB
+            return True
+    return False
+
+
 class PackageCase(unittest.TestCase):
     """A fresh directory and a static ELF per test; `project` writes a fixture package, `package` runs the command."""
 
@@ -346,6 +361,7 @@ class DebTest(PackageCase):
         self.assertNotIn("is ignored", r.stderr)
         with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
             binary = t.extractfile("./usr/bin/greet").read()
+        self.assertFalse(elf_has_symtab(binary), "packaged Linux ELF should be stripped by default")
         exe = os.path.join(self.tmp, "greet")
         with open(exe, "wb") as f:
             f.write(binary)
@@ -353,6 +369,54 @@ class DebTest(PackageCase):
         if platform.machine() in ("x86_64", "AMD64") and sys.platform.startswith("linux"):
             out = subprocess.run([exe], capture_output=True, text=True, timeout=TIMEOUT)
             self.assertEqual(out.stdout, "hello from the deb\n")
+
+    def test_strip_false_keeps_symtab(self) -> None:
+        manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\nstrip = false\n')
+        root = self.project("unstripped", manifest)
+        os.makedirs(os.path.join(root, "src"))
+        with open(os.path.join(root, "src/main.charmi"), "w") as f:
+            f.write('import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n'
+                    '    io.println(&mut env.stdout(), "ok")\n}\n')
+        env = {**os.environ, "HOME": os.environ.get("HOME", self.tmp), "SOURCE_DATE_EPOCH": EPOCH}
+        r = subprocess.run([*_compiler.command(), "package", "--target", TARGET], cwd=root, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            binary = t.extractfile("./usr/bin/greet").read()
+        self.assertTrue(elf_has_symtab(binary), "strip = false should preserve SHT_SYMTAB")
+
+    def test_help_flag_prints_usage_and_exits_zero(self) -> None:
+        for flag in ("--help", "-h"):
+            r = subprocess.run([*_compiler.command(), "package", flag], cwd=self.tmp,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stderr, "")
+            self.assertIn("usage: charmi package", r.stdout)
+
+    def test_sha256sums_includes_existing_artifacts_across_runs(self) -> None:
+        root = self.project("multi", DEB_MANIFEST)
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        r1 = subprocess.run([*_compiler.command(), "package", "--target", "x86_64-linux", "--prebuilt", self.elf],
+                            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=TIMEOUT)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = subprocess.run([*_compiler.command(), "package", "--target", "aarch64-linux", "--prebuilt", self.elf],
+                            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=TIMEOUT)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        sums_text = slurp(os.path.join(root, "target/package/SHA256SUMS"))
+        lines = [line for line in sums_text.splitlines() if line]
+        expected_files = sorted([
+            "greet-1.2.0-x86_64-linux.tar.gz",
+            "greet_1.2.0_amd64.deb",
+            "greet-1.2.0-aarch64-linux.tar.gz",
+            "greet_1.2.0_arm64.deb",
+        ])
+        self.assertEqual([line.split("  ", 1)[1] for line in lines], expected_files)
+        for line in lines:
+            digest, name = line.split("  ", 1)
+            actual = hashlib.sha256(slurp(os.path.join(root, "target/package", name), "rb")).hexdigest()
+            self.assertEqual(digest, actual, name)
 
     def test_a_version_debian_refuses(self) -> None:
         root = self.project("ver", MANIFEST.replace("1.2.0", "v1") + '[package.dist]\nformats = ["deb"]\n')

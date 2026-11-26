@@ -41,10 +41,12 @@ pub const USAGE: []u8 =
     \\                        description, authors (the first is the Maintainer), homepage, and
     \\                        `[package.dist.deb] recommends` / `suggests`; no Depends (binaries are static)
     \\  --prebuilt FILE  package this executable for the one target instead of building it
+    \\  -h, --help       print this help and exit
     \\
-    \\  Inside the archive (top directory NAME-VERSION-TARGET/): bin/NAME; the files under
-    \\  target/release/artifacts/ (share/man/..., etc/NAME/...); LICENSE* and `[package.dist] include`
-    \\  files in share/doc/NAME/.  An executable with a dynamic loader or shared library is refused.
+    \\  Inside the archive (top directory NAME-VERSION-TARGET/): bin/NAME (stripped on Linux unless
+    \\  `[package.dist] strip = false`); the files under target/release/artifacts/ (share/man/...,
+    \\  etc/NAME/...); LICENSE* and `[package.dist] include` files in share/doc/NAME/.
+    \\  An executable with a dynamic loader or shared library is refused.
     \\
     \\  Hooks (charmi.toml): `[package.dist.hooks]` or `[package.dist.hooks."TARGET"]` with
     \\    post-link     = "CMD"   run on each linked binary ({binary}, {target}, {name}); may rewrite it
@@ -68,6 +70,7 @@ const ARTIFACTS_MANIFEST: []u8 = ".manifest"
 const LICENSE_PREFIXES: [_][]u8 = ["LICENSE", "COPYING", "NOTICE"]
 const HOOK_PATH: [_][]u8 = ["package", "dist", "hooks"]
 const COMPLETIONS_PATH: [_][]u8 = ["package", "dist", "completions"]
+const STRIP_PATH: [_][]u8 = ["package", "dist", "strip"]
 const COMPLETION_DIRS: [_][]u8 = ["share/bash-completion/", "share/zsh/", "share/fish/"]
 
 // What every target of one run shares.
@@ -81,6 +84,8 @@ const Run = struct {
     formats: packagemeta.Formats,
     /// `[package.dist] completions` (default true; false omits shell completions).
     completions: bool,
+    /// `[package.dist] strip` (default true; strips symbol tables on Linux ELF targets).
+    strip: bool,
     /// `[package.service]` (`present` false: no service files).
     service: &sdunit.Service,
 }
@@ -307,6 +312,16 @@ fn is_macos(tgt: []u8) bool {
         mem.index_of_slice(u8, tgt, "darwin").is_some()
 }
 
+fn is_linux(tgt: []u8) bool { mem.ends_with(short_of(tgt), "-linux") }
+
+fn is_package_artifact(name: []u8) bool {
+    mem.ends_with(name, ".tar.gz") or
+        mem.ends_with(name, ".deb") or
+        mem.ends_with(name, ".zip") or
+        mem.ends_with(name, ".rpm") or
+        mem.ends_with(name, ".tar.zst")
+}
+
 // Whether a file is staged at `path`.
 fn is_staged(st: &packager.Staging, path: []u8) bool {
     for it in st.items.iter() {
@@ -403,7 +418,8 @@ fn make_binary(env: &Env, run: &Run, tgt: []u8, path: []u8, art: []u8) Abort!boo
     defer exe.deinit()
     defer var emit = List(u8).init(env.allocator())
     join(&mut emit, "--emit-artifacts=", art, "")?
-    let argv: [_][]u8 = [
+    defer var argv = List([]u8).init(env.allocator())
+    for arg in [
         exe.as_slice(),
         "build",
         "--release",
@@ -412,8 +428,12 @@ fn make_binary(env: &Env, run: &Run, tgt: []u8, path: []u8, art: []u8) Abort!boo
         emit.as_slice(),
         "-o",
         path,
-    ]
-    let ok = match env.spawner().status(env.allocator(), &Command.new(&argv)) {
+    ] { argv.push(arg)? }
+    if run.strip and is_linux(tgt) {
+        argv.push("--link-arg")?
+        argv.push("-Wl,--strip-all")?
+    }
+    let ok = match env.spawner().status(env.allocator(), &Command.new(argv.as_slice())) {
         Ok(s) => s.success(),
         Err(_) => false,
     }
@@ -598,8 +618,8 @@ fn package_target(env: &Env, run: &Run, tgt: []u8, archives: &mut List(u8)) Abor
     write_deb(env, run, tgt, &st, archives)
 }
 
-/// Appends the `.sha256` file of the archive at `path` and its line of `sums`.
-fn checksum_archive(env: &Env, path: []u8, sums: &mut List(u8)) Abort!bool {
+/// Writes the `.sha256` sidecar for the archive at `path`.
+fn write_sidecar(env: &Env, path: []u8) Abort!bool {
     defer let data = read_bytes(env, path) ?? return Ok(false)
     var slash: usize = 0
     for i in 0..path.len {
@@ -610,7 +630,6 @@ fn checksum_archive(env: &Env, path: []u8, sums: &mut List(u8)) Abort!bool {
     packager.checksum_line(data.as_slice(), file, &mut line)?
     defer var side = List(u8).init(env.allocator())
     join(&mut side, path, ".sha256", "")?
-    sums.extend_from_slice(line.as_slice())?
     Ok(env.fs().write_file(side.as_slice(), line.as_slice()).is_ok())
 }
 
@@ -622,7 +641,7 @@ fn usage_error(env: &Env, msg: []u8, a: []u8, rest: []u8) u8 {
 }
 
 /// Reads the command line into `opts`, the targets into `wanted` and the `--format` words into `formats`.
-/// Some(status): a usage error (reported).
+/// Some(status): help (0) or a usage error (2), already printed.
 fn parse_args(
     env: &Env,
     argv: [][]u8,
@@ -634,6 +653,10 @@ fn parse_args(
     while i < argv.len {
         let word = *(argv.get(i) ?? break)
         i +%= 1
+        if eq(word, "-h") or eq(word, "--help") {
+            let _ = env.stdout().write_all(USAGE)
+            return Ok(Some(0))
+        }
         if eq(word, "--all-targets") {
             opts.all_targets = true
             continue
@@ -686,16 +709,34 @@ fn formats_of(env: &Env, words: []u8) Abort!?packagemeta.Formats {
     Ok(Some(f))
 }
 
-/// The checksums of every artifact (`FILE.sha256` and `SHA256SUMS`), after every hook has run.
+/// The checksums of every artifact (`FILE.sha256` for this run's outputs, and `SHA256SUMS` across all
+/// package artifacts in `target/package/`), after every hook has run.
 fn write_checksums(env: &Env, archives: []u8) Abort!u8 {
-    defer var paths = List([]u8).init(env.allocator())
+    let alloc = env.allocator()
+    defer var paths = List([]u8).init(alloc)
     packagemeta.split_nul(archives, &mut paths)?
-    defer var sums = List(u8).init(env.allocator())
     for p in paths.iter() {
-        if not checksum_archive(env, *p, &mut sums)? { return fail(env, "cannot checksum ", *p) }
+        if not write_sidecar(env, *p)? { return fail(env, "cannot checksum ", *p) }
         pkgcmd.status(env, "Packaged", *p)
     }
-    defer var sums_path = List(u8).init(env.allocator())
+    defer var names = List(u8).init(alloc)
+    if not inputs.names_now(env, OUT_DIR, &mut names) {
+        return fail(env, "cannot list ", OUT_DIR)
+    }
+    defer var items = List([]u8).init(alloc)
+    packagemeta.split_nul(names.as_slice(), &mut items)?
+    items.sort()?
+    defer var sums = List(u8).init(alloc)
+    for n in items.iter() {
+        if not is_package_artifact(*n) { continue }
+        defer var full = List(u8).init(alloc)
+        join(&mut full, OUT_DIR, "/", *n)?
+        if inputs.isdir_now(env, full.as_slice()) { continue }
+        defer let data = read_bytes(env, full.as_slice())
+            ?? return fail(env, "cannot checksum ", full.as_slice())
+        packager.checksum_line(data.as_slice(), *n, &mut sums)?
+    }
+    defer var sums_path = List(u8).init(alloc)
     join(&mut sums_path, OUT_DIR, "/SHA256SUMS", "")?
     if env.fs().write_file(sums_path.as_slice(), sums.as_slice()).is_err() {
         return fail(env, "cannot write ", sums_path.as_slice())
@@ -793,6 +834,7 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
         prebuilt: opts.prebuilt,
         formats: formats,
         completions: packagemeta.bool_at(alloc, manifest.as_slice(), &COMPLETIONS_PATH) ?? true,
+        strip: packagemeta.bool_at(alloc, manifest.as_slice(), &STRIP_PATH) ?? true,
         service: &service,
     }
     defer var archives = List(u8).init(alloc)
@@ -807,4 +849,10 @@ test "target names" {
     testing.expect_eq([]u8, "aarch64-macos", short_of(triple_of("aarch64-macos")))?
     testing.expect_eq([]u8, "wasm32-wasi", short_of("wasm32-wasi"))?
     testing.expect(parse_u64("1700000000") is Some(1700000000) and parse_u64("1x").is_none())?
+    testing.expect(is_linux("x86_64-linux") and is_linux("aarch64-unknown-linux-gnu"))?
+    testing.expect(not is_linux("aarch64-macos") and not is_linux("wasm32-wasi"))?
+    testing.expect(is_package_artifact("app-1.0-x86_64-linux.tar.gz"))?
+    testing.expect(is_package_artifact("app_1.0_amd64.deb"))?
+    testing.expect(not is_package_artifact("SHA256SUMS"))?
+    testing.expect(not is_package_artifact("app_1.0_amd64.deb.sha256"))?
 }

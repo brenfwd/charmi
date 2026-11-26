@@ -121,7 +121,8 @@ class CliAppExample(unittest.TestCase):
         creds = self.credentials(**{"doorbell.token": "\n"})
         out = self.run_exe(CREDENTIALS_DIRECTORY=creds, DOORBELL_TOKEN="xy")
         self.assertEqual(out.returncode, 78, out.stdout)
-        self.assertIn("the systemd credential is empty", out.stderr)
+        self.assertIn("error: `doorbell.token [REDACTED]`: the systemd credential is empty", out.stderr)
+        self.assertNotIn("--token", out.stderr)
         self.assertIn(" --> systemd credential doorbell.token", out.stderr)
         self.assertNotIn("xy", out.stderr)
         if os.geteuid() == 0:
@@ -130,7 +131,8 @@ class CliAppExample(unittest.TestCase):
         os.chmod(os.path.join(unreadable, "doorbell_token"), 0)
         out = self.run_exe(CREDENTIALS_DIRECTORY=unreadable)
         self.assertEqual(out.returncode, 78, out.stdout)
-        self.assertIn("the systemd credential cannot be read", out.stderr)
+        self.assertIn("error: `doorbell_token [REDACTED]`: the systemd credential cannot be read", out.stderr)
+        self.assertNotIn("--token", out.stderr)
 
     def test_ready_is_sent_to_the_notify_socket(self) -> None:
         path = os.path.join(self.tmp.name, "notify.sock")

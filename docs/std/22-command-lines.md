@@ -289,6 +289,10 @@ try store.migrate(&db)
 service.ready(&env)        // std.service: sd_notify READY=1; a no-op outside systemd
 ```
 
+`http.serve` (and `serve_with`, `serve_with_task`, `serve_with_options`) call `service.ready(&env)` after binding and
+`service.stopping(&env)` on shutdown automatically, so an HTTP server needs no `std.service` calls for
+`kind = "notify"`.
+
 A Linux target gets `lib/systemd/system/NAME.service` and an empty `etc/NAME/NAME.env` (0600, a conffile); the .deb
 enables and starts the unit on the first install, restarts it on an upgrade and stops it on removal.  The unit:
 `ExecStart=/usr/bin/NAME`, `Type=` from `kind`, `Restart=on-failure`, `After=`/`Wants=network-online.target`,
