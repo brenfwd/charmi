@@ -434,7 +434,7 @@ def referenced_names(lines: list[str], own: str) -> list[str]:
 def callee_definitions(top: str, names: list[str], near: str) -> dict[str, tuple[str, int, str]]:
     """{name: (path, line, declaration text)} of the function or type each of `names` is declared as, one tracked
     `.charmi` definition each (the one in the file `near` when there is one)."""
-    pattern = rf"\b(fn|macro|const) +({'|'.join(map(re.escape, names))})\b"
+    pattern = rf"(fn|macro|const) +({'|'.join(map(re.escape, names))})"
     found: dict[str, tuple[str, int, str]] = {}
     for path, line, text in definition_hits(top, pattern, []):
         m = CHARMI_DECL.match(text)
