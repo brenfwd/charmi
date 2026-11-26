@@ -5,7 +5,7 @@
 //
 //     let key = aead.Key(.ChaCha20Poly1305).generate(env.random())?
 //     defer key.deinit()
-//     var s = key.sealer([0u8] ** 4)               // the nonce counter, from 0
+//     defer var s = key.sealer([0u8] ** 4)         // linear: cannot be copied to reuse nonces
 //     s.seal(&key, "header", &mut buf)?            // buf: plaintext in, ciphertext || tag out
 //
 // Which algorithm: `.XChaCha20Poly1305` (random 192-bit nonces are safe: `Nonce.random`) or
@@ -133,6 +133,7 @@ pub fn Nonce(comptime a: Algo) type {
         }
 
         /// Gives up an unused nonce (a linear value must be consumed, but is never reused).
+        @release
         pub fn discard(self: Self) void {
             let _ = self.take()
         }
@@ -213,7 +214,8 @@ pub fn Key(comptime a: Algo) type {
             @noescape out: []mut u8,
         ) CryptoError!usize {
             let n = nonce.take()
-            if out.len < plain.len + TAG_LEN { return Err(CryptoError.InvalidLength) }
+            let need = plain.len.checked_add(TAG_LEN) ?? return Err(CryptoError.InvalidLength)
+            if out.len < need { return Err(CryptoError.InvalidLength) }
             var written: usize = 0
             // SAFETY: `out` has room for `plain.len + 16` bytes; `n` is `nonce_len(a)` bytes;
             // `plain`, `aad` are readable for their lengths; the context outlives the call.
@@ -294,7 +296,7 @@ pub fn Key(comptime a: Algo) type {
             self: &Self,
             @noescape n: &[nonce_len(a)]u8,
             @noescape aad: []u8,
-            @noescape buf: []mut u8,
+            buf: []mut u8,
         ) CryptoError!void {
             var written: usize = 0
             // SAFETY: in and out are the same `buf.len` bytes (allowed); `n` and `aad` are
@@ -314,6 +316,7 @@ pub fn Key(comptime a: Algo) type {
                 )
             }
             if ok != 1 {
+                ct.zero(buf)
                 error.clear()
                 return Err(CryptoError.BadTag)
             }
@@ -378,10 +381,10 @@ pub fn Key(comptime a: Algo) type {
     }
 }
 
-/// Seals a sequence of messages under counter nonces: no way to reuse one, and
-/// `NonceExhausted` after 2^64 - 1 messages.  `Send`, not `Sync`.
+/// Seals a sequence of messages under counter nonces: linear (never copied, so no way to
+/// reuse a nonce), and `NonceExhausted` after 2^64 - 1 messages.  `Send`, not `Sync`.
 pub fn Sealer(comptime a: Algo) type {
-    @send(true) struct {
+    @send(true) linear struct {
         prefix: [prefix_len(a)]u8,
         counter: u64,
 
@@ -407,13 +410,19 @@ pub fn Sealer(comptime a: Algo) type {
 
         /// The number of messages sealed so far.
         pub fn count(self: &Self) u64 { self.counter }
+
+        /// Releases the sealer when the stream ends.
+        @release
+        pub fn finish(self: Self) void {
+            let Self { prefix: _, counter: _ } = self
+        }
     }
 }
 
-/// Opens the sequence a `Sealer` with the same key and prefix produced; a message that
-/// fails to authenticate does not advance it.  `Send`, not `Sync`.
+/// Opens the sequence a `Sealer` with the same key and prefix produced; linear, and a
+/// message that fails to authenticate does not advance it.  `Send`, not `Sync`.
 pub fn Opener(comptime a: Algo) type {
-    @send(true) struct {
+    @send(true) linear struct {
         prefix: [prefix_len(a)]u8,
         counter: u64,
 
@@ -433,6 +442,12 @@ pub fn Opener(comptime a: Algo) type {
 
         /// The number of messages opened so far.
         pub fn count(self: &Self) u64 { self.counter }
+
+        /// Releases the opener when the stream ends.
+        @release
+        pub fn finish(self: Self) void {
+            let Self { prefix: _, counter: _ } = self
+        }
     }
 }
 
@@ -583,8 +598,8 @@ test "Sealer and Opener: a sequence, the receiver follows, replay is BadTag, exh
     let made = Key(Algo.Aes256Gcm).generate(&r)
     random.retire_random(r)
     defer let k = testing.expect_ok(Key(Algo.Aes256Gcm), CryptoError, made)?
-    var s = k.sealer([7u8] ** 4)
-    var o = k.opener([7u8] ** 4)
+    defer var s = k.sealer([7u8] ** 4)
+    defer var o = k.opener([7u8] ** 4)
     defer var xs = testing.expect_ok(
         List(u8),
         mem.AllocError,
@@ -613,7 +628,7 @@ test "a sealer at its last counter ends with NonceExhausted, and the counter non
         Key(Algo.ChaCha20Poly1305).from_bytes(&kb),
     )?
     defer k.deinit()
-    var s = k.sealer([1u8, 2, 3, 4])
+    defer var s = k.sealer([1u8, 2, 3, 4])
     s.counter = u64.MAX - 1
     let n = testing.expect_ok(Nonce(Algo.ChaCha20Poly1305), CryptoError, s.next())?
     let wire = n.bytes()

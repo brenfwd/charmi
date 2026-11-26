@@ -9,6 +9,7 @@
 //   with neither (curl, a server) it passes, as in Go's `http.CrossOriginProtection`.
 
 import std.ascii
+import std.http.parse
 import std.http.parse.Head
 import std.http.parse.Limits
 import std.mem
@@ -171,17 +172,33 @@ pub(package) fn host_allowed(opts: &Options, host: ?[]u8) bool {
 /// A method that changes nothing (RFC 9110 9.2.1): never refused as cross-origin.
 fn is_safe_method(method: []u8) bool { method == "GET" or method == "HEAD" or method == "OPTIONS" }
 
-/// Whether a request is a write sent by another site's page: `Sec-Fetch-Site` other than `same-origin` or `none`
-/// (typed, bookmarked); a browser without it, an `Origin` whose authority is not the Host.  Neither header: not a
-/// browser's cross-origin request (curl, another server), so it passes.
+/// Whether a request is a write sent by another site's page: duplicate `Sec-Fetch-Site` or `Origin` headers are
+/// refused; `Sec-Fetch-Site` other than `same-origin` or `none` (typed, bookmarked) is refused; a browser without
+/// it must send an `Origin` whose authority matches `Host` over `https://` (or `http://` only for loopback / IP
+/// literals).  Neither header: not a browser's cross-origin request (curl, another server), so it passes.
 pub(package) fn is_cross_origin_write(head: &Head) bool {
     if is_safe_method(head.method) { return false }
+    if head.header_count("sec-fetch-site") > 1 or head.header_count("origin") > 1 {
+        return true
+    }
     if head.header("sec-fetch-site") is Some(site) {
         return site != "same-origin" and site != "none"
     }
     let origin = head.header("origin") ?? return false
-    let start = mem.index_of_slice(origin, "://") ?? return true  // `null` (a sandboxed or file page) and junk
-    let authority = origin.slice(start +% 3, origin.len) ?? return true
+    let (insecure, authority) = if mem.starts_with(u8, origin, "https://") {
+        (false, origin.slice(8, origin.len) ?? return true)
+    } else if mem.starts_with(u8, origin, "http://") {
+        (true, origin.slice(7, origin.len) ?? return true)
+    } else {
+        return true  // `null` (sandboxed/file page) or non-HTTP scheme
+    }
+    if insecure {
+        let name = host_name(authority)
+        let local = is_ip_literal(name) or
+            host_matches("localhost", name) or
+            host_matches("*.localhost", name)
+        if not local { return true }
+    }
     not ascii.eq_ignore_case(authority, head.header("host") ?? "")
 }
 
@@ -263,6 +280,45 @@ test "Host: host and hosts add to the names, so a fixed name and a setting combi
     testing.expect(host_allowed(&full, Some("a.example")))?
     testing.expect(not host_allowed(&full, Some("late.example")))?
     testing.expect(full.host_lists_full)?
+}
+
+test "is_cross_origin_write enforces scheme match and rejects duplicate Origin/Sec-Fetch-Site" {
+    let lim = Options.default().limits
+    // Cleartext http:// Origin to a non-local Host is rejected as cross-origin.
+    let raw_http =
+        "POST /api HTTP/1.1\r\nHost: app.example.com\r\nOrigin: http://app.example.com\r\n\r\n"
+    match parse.parse_head(raw_http, &lim) {
+        parse.Parsed.Done(h) => testing.expect(is_cross_origin_write(&h))?,
+        _ => return Err(testing.fail("parse http origin")),
+    }
+    // Matching https:// Origin to the same Host is allowed.
+    let raw_https =
+        "POST /api HTTP/1.1\r\nHost: app.example.com\r\nOrigin: https://app.example.com\r\n\r\n"
+    match parse.parse_head(raw_https, &lim) {
+        parse.Parsed.Done(h) => testing.expect(not is_cross_origin_write(&h))?,
+        _ => return Err(testing.fail("parse https origin")),
+    }
+    // Localhost http:// Origin to localhost Host is allowed.
+    let raw_local =
+        "POST /api HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: http://localhost:8080\r\n\r\n"
+    match parse.parse_head(raw_local, &lim) {
+        parse.Parsed.Done(h) => testing.expect(not is_cross_origin_write(&h))?,
+        _ => return Err(testing.fail("parse local origin")),
+    }
+    // Conflicting duplicate Sec-Fetch-Site is rejected at parse time (400).
+    let raw_dup =
+        "POST /api HTTP/1.1\r\nHost: localhost:8080\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+    match parse.parse_head(raw_dup, &lim) {
+        parse.Parsed.Reject(code) => testing.expect_eq(u16, 400, code)?,
+        _ => return Err(testing.fail("expected 400 on conflicting Sec-Fetch-Site")),
+    }
+    // Identical duplicate Origin is rejected by is_cross_origin_write.
+    let raw_dup_orig =
+        "POST /api HTTP/1.1\r\nHost: app.example.com\r\nOrigin: https://app.example.com\r\nOrigin: https://app.example.com\r\n\r\n"
+    match parse.parse_head(raw_dup_orig, &lim) {
+        parse.Parsed.Done(h) => testing.expect(is_cross_origin_write(&h))?,
+        _ => return Err(testing.fail("parse dup origin")),
+    }
 }
 
 /// How long a client turned away (`Options.max_connections`, `Options.max_streams`) is asked to wait: the

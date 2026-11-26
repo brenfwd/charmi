@@ -31,6 +31,7 @@ import std.json
 import std.json.write.ListWriter
 import std.mem
 import std.mem.Allocator
+import std.net.Ipv4Addr
 import std.net.SocketAddr
 import std.net.policy.Policy
 import std.os.signal.Signal
@@ -44,6 +45,8 @@ import std.url
 import std.url.EncodeSet
 
 const FLOW_KEY_INFO: []u8 = "charmi-web-oidc-flow-v1"
+const TOKEN_BODY_LIMIT: usize = 65536
+const CLOCK_SKEW_SECS: i64 = 60
 const GOOGLE_AUTH_URL: []u8 = "https://accounts.google.com/o/oauth2/v2/auth"
 const GOOGLE_TOKEN_URL: []u8 = "https://oauth2.googleapis.com/token"
 const GOOGLE_ISSUER: []u8 = "https://accounts.google.com"
@@ -78,6 +81,7 @@ pub const OidcConfig = struct {
 
 /// Verified identity returned by `Oidc.finish_login`.
 pub const OidcLogin = linear struct {
+    pub const DISPOSABLE: bool = true
     pub email: String,
     pub name: ?String,
     pub pic: ?String,
@@ -163,6 +167,7 @@ const VerifiedFlow = linear struct {
 
 /// OpenID Connect Authorization Code + PKCE (`S256`) client.
 pub const Oidc = linear struct {
+    pub const DISPOSABLE: bool = true
     flow_key: Secret(32),
     client_id: String,
     client_secret: SecretBytes,
@@ -207,7 +212,19 @@ pub const Oidc = linear struct {
             cfg.flow_cookie.len == 0 {
             return Err(OidcError.InvalidConfig)
         }
-        errdefer let flow_key = crypto.hkdf(.Sha256, 32, cookie_key, "", FLOW_KEY_INFO)?
+        if not valid_endpoint_url(alloc, cfg.token_url, &cfg.allow)? or
+            not valid_endpoint_url(alloc, cfg.auth_url, &cfg.allow)? {
+            return Err(OidcError.InvalidConfig)
+        }
+        defer var flow_info = List(u8).init(alloc)
+        if flow_info.extend_from_slice(FLOW_KEY_INFO).is_err() or
+            flow_info.push(0).is_err() or
+            flow_info.extend_from_slice(cfg.issuer).is_err() or
+            flow_info.push(0).is_err() or
+            flow_info.extend_from_slice(cfg.client_id).is_err() {
+            return Err(OidcError.OutOfMemory)
+        }
+        errdefer let flow_key = crypto.hkdf(.Sha256, 32, cookie_key, "", flow_info.as_slice())?
         errdefer let client_id = copy_utf8(alloc, cfg.client_id)?
         errdefer let client_secret = SecretBytes.copy_of(alloc, cfg.client_secret)?
         errdefer let redirect_uri = copy_utf8(alloc, cfg.redirect_uri)?
@@ -412,7 +429,8 @@ pub const Oidc = linear struct {
         code: []u8,
         verifier: []u8,
     ) OidcError!String {
-        defer var body = List(u8).init(alloc)
+        var body = List(u8).init(alloc)
+        defer zero_and_deinit(body)
         let ok = push_param(&mut body, false, "grant_type", "authorization_code") and
             push_param(&mut body, true, "code", code) and
             push_param(&mut body, true, "redirect_uri", self.redirect_uri.as_bytes()) and
@@ -432,6 +450,7 @@ pub const Oidc = linear struct {
             allow: self.allow,
             timeout: self.timeout,
             redirects: 0,
+            body_limit: TOKEN_BODY_LIMIT,
         })?
         if resp.status != 200 { return Err(OidcError.TokenExchangeFailed) }
         defer let doc = match json.parse(alloc, resp.body()) {
@@ -452,7 +471,9 @@ pub const Oidc = linear struct {
         return_to: []u8,
         now: SystemTime,
     ) OidcError!OidcLogin {
-        let payload_b64 = jwt_payload_segment(id_token) ?? return Err(OidcError.InvalidIdToken)
+        let (header_b64, payload_b64) = jwt_segments(id_token)
+            ?? return Err(OidcError.InvalidIdToken)
+        verify_jwt_header(alloc, header_b64)?
         defer var payload_bytes = List(u8).init(alloc)
         if base64.decode(payload_b64, &mut payload_bytes, Alphabet.UrlNoPad).is_err() {
             return Err(OidcError.InvalidIdToken)
@@ -463,12 +484,21 @@ pub const Oidc = linear struct {
         }
         let root = doc.root()
         if not self.issuer_matches(root.get("iss")) { return Err(OidcError.InvalidClaims) }
-        if not aud_contains(root.get("aud"), self.client_id.as_bytes()) {
+        let aud_node = root.get("aud")
+        if not aud_contains(aud_node, self.client_id.as_bytes()) {
+            return Err(OidcError.InvalidClaims)
+        }
+        if not azp_valid(aud_node, root.get("azp"), self.client_id.as_bytes()) {
             return Err(OidcError.InvalidClaims)
         }
         let exp = (root.get("exp") ?? return Err(OidcError.InvalidClaims)).as_i64()
             ?? return Err(OidcError.InvalidClaims)
         if now.unix_secs() >= exp { return Err(OidcError.InvalidClaims) }
+        if root.get("nbf") is Some(nbf_node) {
+            let nbf = nbf_node.as_i64() ?? return Err(OidcError.InvalidClaims)
+            let allowed_now = now.unix_secs().checked_add(CLOCK_SKEW_SECS) ?? i64.MAX
+            if allowed_now < nbf { return Err(OidcError.InvalidClaims) }
+        }
         let nonce_raw = (root.get("nonce") ?? return Err(OidcError.InvalidClaims)).as_bytes()
             ?? return Err(OidcError.InvalidClaims)
         if not ct.eq(nonce_raw, expected_nonce) { return Err(OidcError.InvalidClaims) }
@@ -484,7 +514,7 @@ pub const Oidc = linear struct {
         errdefer let email = copy_utf8(alloc, email_raw)?
         errdefer let ret = copy_utf8(alloc, return_to)?
         let name = opt_claim(alloc, root.get("name"))?
-        let pic = match opt_claim(alloc, root.get("picture")) {
+        let pic = match safe_picture_claim(alloc, root.get("picture")) {
             Ok(v) => v,
             Err(e) => {
                 if name is Some(s) { s.deinit() }
@@ -571,20 +601,76 @@ fn random_token(env: &Env, alloc: Allocator) OidcError!String {
     list_to_string(out)
 }
 
+fn zero_and_deinit(buf: List(u8)) void {
+    var b = buf
+    ct.zero(b.as_mut_slice())
+    b.deinit()
+}
+
 fn push_param(out: &mut List(u8), amp: bool, key: []u8, val: []u8) bool {
     if amp and out.push(b'&').is_err() { return false }
     if out.extend_from_slice(key).is_err() or out.push(b'=').is_err() { return false }
     url.percent_encode(out, val, EncodeSet.Component).is_ok()
 }
 
-fn jwt_payload_segment(jwt: []u8) ?[]u8 {
+// Requires `https://`, or `http://` only when targeting loopback and `allow` permits loopback.
+fn valid_endpoint_url(alloc: Allocator, raw: []u8, allow: &Policy) OidcError!bool {
+    let parsed = match url.Url.parse(alloc, raw) {
+        Ok(u) => u,
+        Err(url.UrlError.OutOfMemory) => return Err(OidcError.OutOfMemory),
+        Err(_) => return Ok(false),
+    }
+    defer parsed.deinit()
+    if parsed.scheme() == "https" { return Ok(true) }
+    if parsed.scheme() == "http" {
+        let lo = Ipv4Addr.new(127, 0, 0, 1)
+        return Ok(parsed.is_loopback() and allow.allows_v4(&lo))
+    }
+    Ok(false)
+}
+
+fn jwt_segments(jwt: []u8) ?([]u8, []u8) {
     let first = mem.index_of(jwt, b'.')?
+    if first == 0 { return None }
+    let header = jwt.slice(0, first)?
     let rest = jwt.slice(first +% 1, jwt.len)?
     let second = mem.index_of(rest, b'.')?
     if second == 0 { return None }
-    let after = rest.slice(second +% 1, rest.len)?
-    if mem.index_of(after, b'.').is_some() { return None }
-    rest.slice(0, second)
+    let payload = rest.slice(0, second)?
+    let sig = rest.slice(second +% 1, rest.len)?
+    if sig.len == 0 or mem.index_of(sig, b'.').is_some() { return None }
+    Some((header, payload))
+}
+
+fn is_supported_jws_alg(alg: []u8) bool {
+    alg == "RS256" or
+        alg == "RS384" or
+        alg == "RS512" or
+        alg == "ES256" or
+        alg == "ES384" or
+        alg == "ES512" or
+        alg == "PS256" or
+        alg == "PS384" or
+        alg == "PS512" or
+        alg == "EdDSA" or
+        alg == "HS256" or
+        alg == "HS384" or
+        alg == "HS512"
+}
+
+fn verify_jwt_header(alloc: Allocator, header_b64: []u8) OidcError!void {
+    defer var header_bytes = List(u8).init(alloc)
+    if base64.decode(header_b64, &mut header_bytes, Alphabet.UrlNoPad).is_err() {
+        return Err(OidcError.InvalidIdToken)
+    }
+    defer let doc = match json.parse(alloc, header_bytes.as_slice()) {
+        Ok(d) => d,
+        Err(_) => return Err(OidcError.InvalidIdToken),
+    }
+    let alg = (doc.root().get("alg") ?? return Err(OidcError.InvalidIdToken)).as_bytes()
+        ?? return Err(OidcError.InvalidIdToken)
+    if alg.len == 0 or not is_supported_jws_alg(alg) { return Err(OidcError.InvalidIdToken) }
+    Ok()
 }
 
 fn aud_contains(aud_node: ?json.JsonRef, client_id: []u8) bool {
@@ -597,6 +683,41 @@ fn aud_contains(aud_node: ?json.JsonRef, client_id: []u8) bool {
         }
     }
     false
+}
+
+// OIDC Core 1.0 §3.1.3.7 rules 4-5: if `azp` is present, it must equal `client_id`; if `aud`
+// has multiple entries, `azp` must be present and equal `client_id`.
+fn azp_valid(aud_node: ?json.JsonRef, azp_node: ?json.JsonRef, client_id: []u8) bool {
+    let multi_aud = match aud_node {
+        Some(node) => node.as_bytes().is_none() and node.len() > 1,
+        None => false,
+    }
+    match azp_node {
+        Some(node) => {
+            let azp = node.as_bytes() ?? return false
+            azp == client_id
+        },
+        None => not multi_aud,
+    }
+}
+
+// Allows `https://` (or `http://` on loopback) picture URLs without ASCII controls; drops other
+// schemes (`javascript:`, `data:`, cleartext remote `http://`) to `None`.
+fn safe_picture_claim(alloc: Allocator, node: ?json.JsonRef) OidcError!?String {
+    let raw = (node ?? return Ok(None)).as_bytes() ?? return Ok(None)
+    if raw.len == 0 { return Ok(None) }
+    for b in raw {
+        if b < 0x20 or b == 0x7f { return Ok(None) }
+    }
+    let parsed = match url.Url.parse(alloc, raw) {
+        Ok(u) => u,
+        Err(url.UrlError.OutOfMemory) => return Err(OidcError.OutOfMemory),
+        Err(_) => return Ok(None),
+    }
+    defer parsed.deinit()
+    let allowed = parsed.scheme() == "https" or (parsed.scheme() == "http" and parsed.is_loopback())
+    if not allowed { return Ok(None) }
+    Ok(Some(copy_utf8(alloc, raw)?))
 }
 
 fn copy_utf8(alloc: Allocator, bytes: []u8) OidcError!String {
@@ -659,6 +780,157 @@ test "aud_contains accepts both string and array aud claims" (alloc: Allocator) 
     testing.expect(not aud_contains(d2.root().get("aud"), "missing"))?
 }
 
+fn make_test_jwt(alloc: Allocator, header_json: []u8, payload_json: []u8) OidcError!String {
+    var out = List(u8).init(alloc)
+    let ok = base64.encode(header_json, &mut out, Alphabet.UrlNoPad).is_ok() and
+        out.push(b'.').is_ok() and
+        base64.encode(payload_json, &mut out, Alphabet.UrlNoPad).is_ok() and
+        out.extend_from_slice(".sig").is_ok()
+    if not ok {
+        out.deinit()
+        return Err(OidcError.OutOfMemory)
+    }
+    list_to_string(out)
+}
+
+fn expect_oidc_err(comptime T: type, r: OidcError!T, want: OidcError) testing.TestError!void {
+    match r {
+        Ok(v) => {
+            mem.dispose(T, v)
+            Err(testing.fail("expected error, got Ok"))
+        },
+        Err(e) => testing.expect(e == want),
+    }
+}
+
+test "Oidc.custom enforces https endpoints and isolates flow keys per issuer/client_id" (
+    alloc: Allocator,
+) {
+    let key: [32]u8 = [0x42u8] ** 32
+    // Plaintext http:// on non-loopback host is rejected even if Policy allows it.
+    expect_oidc_err(Oidc, Oidc.custom(alloc, &key, OidcConfig {
+            client_id: "c1",
+            client_secret: "s1",
+            redirect_uri: "https://app.example/cb",
+            auth_url: "https://idp.example/auth",
+            token_url: "http://idp.example/token",
+            issuer: "https://idp.example",
+            allow: Policy.public_only(),
+        }), OidcError.InvalidConfig)?
+
+    // Plaintext http:// on loopback is rejected when allow does not permit loopback.
+    expect_oidc_err(Oidc, Oidc.custom(alloc, &key, OidcConfig {
+            client_id: "c1",
+            client_secret: "s1",
+            redirect_uri: "http://127.0.0.1/cb",
+            auth_url: "http://127.0.0.1/auth",
+            token_url: "http://127.0.0.1/token",
+            issuer: "http://127.0.0.1",
+            allow: Policy.public_only(),
+        }), OidcError.InvalidConfig)?
+
+    // Distinct issuer/client_id derive distinct flow_keys.
+    defer let o1 = Oidc.custom(alloc, &key, OidcConfig {
+        client_id: "c1",
+        client_secret: "s1",
+        redirect_uri: "https://app.example/cb",
+        auth_url: "https://idp1.example/auth",
+        token_url: "https://idp1.example/token",
+        issuer: "https://idp1.example",
+    })?
+    defer let o2 = Oidc.custom(alloc, &key, OidcConfig {
+        client_id: "c2",
+        client_secret: "s2",
+        redirect_uri: "https://app.example/cb",
+        auth_url: "https://idp1.example/auth",
+        token_url: "https://idp1.example/token",
+        issuer: "https://idp1.example",
+    })?
+    testing.expect(not ct.eq(o1.flow_key.expose(), o2.flow_key.expose()))?
+
+    // DISPOSABLE allows mem.dispose on ?Oidc and ?SessionCookie.
+    let maybe_oidc: ?Oidc = Some(Oidc.custom(alloc, &key, OidcConfig {
+            client_id: "c3",
+            client_secret: "s3",
+            redirect_uri: "https://app.example/cb",
+            auth_url: "https://idp1.example/auth",
+            token_url: "https://idp1.example/token",
+            issuer: "https://idp1.example",
+        })?)
+    mem.dispose(?Oidc, maybe_oidc)
+    let maybe_sc: ?SessionCookie = Some(SessionCookie.init(alloc, &key)?)
+    mem.dispose(?SessionCookie, maybe_sc)
+}
+
+test "verify_id_token enforces JWS alg, azp, nbf, and safe picture URLs" (alloc: Allocator) {
+    let key: [32]u8 = [0x11u8] ** 32
+    defer let oidc = Oidc.custom(alloc, &key, OidcConfig {
+        client_id: "my-client",
+        client_secret: "sec",
+        redirect_uri: "https://app.example/cb",
+        auth_url: "https://idp.example/auth",
+        token_url: "https://idp.example/token",
+        issuer: "https://idp.example",
+    })?
+    let now = SystemTime.from_parts(1700000000, 0) ?? return Err(testing.fail("bad time"))
+
+    // alg: none is rejected.
+    defer let jwt_none = make_test_jwt(
+        alloc,
+        "{\"alg\":\"none\"}",
+        "{\"iss\":\"https://idp.example\",\"aud\":\"my-client\",\"exp\":1700003600,\"nonce\":\"n1\",\"email\":\"a@b.c\",\"email_verified\":true}",
+    )?
+    expect_oidc_err(
+        OidcLogin,
+        oidc.verify_id_token(alloc, jwt_none.as_bytes(), "n1", "/", now),
+        OidcError.InvalidIdToken,
+    )?
+
+    // Multi-aud without azp is rejected; mismatched azp is rejected.
+    defer let jwt_no_azp = make_test_jwt(
+        alloc,
+        "{\"alg\":\"RS256\"}",
+        "{\"iss\":\"https://idp.example\",\"aud\":[\"other\",\"my-client\"],\"exp\":1700003600,\"nonce\":\"n1\",\"email\":\"a@b.c\",\"email_verified\":true}",
+    )?
+    expect_oidc_err(
+        OidcLogin,
+        oidc.verify_id_token(alloc, jwt_no_azp.as_bytes(), "n1", "/", now),
+        OidcError.InvalidClaims,
+    )?
+
+    defer let jwt_bad_azp = make_test_jwt(
+        alloc,
+        "{\"alg\":\"ES256\"}",
+        "{\"iss\":\"https://idp.example\",\"aud\":\"my-client\",\"azp\":\"other\",\"exp\":1700003600,\"nonce\":\"n1\",\"email\":\"a@b.c\",\"email_verified\":true}",
+    )?
+    expect_oidc_err(
+        OidcLogin,
+        oidc.verify_id_token(alloc, jwt_bad_azp.as_bytes(), "n1", "/", now),
+        OidcError.InvalidClaims,
+    )?
+
+    // nbf far in the future is rejected.
+    defer let jwt_future = make_test_jwt(
+        alloc,
+        "{\"alg\":\"RS256\"}",
+        "{\"iss\":\"https://idp.example\",\"aud\":\"my-client\",\"exp\":1700003600,\"nbf\":1700000600,\"nonce\":\"n1\",\"email\":\"a@b.c\",\"email_verified\":true}",
+    )?
+    expect_oidc_err(
+        OidcLogin,
+        oidc.verify_id_token(alloc, jwt_future.as_bytes(), "n1", "/", now),
+        OidcError.InvalidClaims,
+    )?
+
+    // Valid token with nbf within clock skew and javascript: picture drops picture to None.
+    defer let jwt_js_pic = make_test_jwt(
+        alloc,
+        "{\"alg\":\"RS256\"}",
+        "{\"iss\":\"https://idp.example\",\"aud\":[\"other\",\"my-client\"],\"azp\":\"my-client\",\"exp\":1700003600,\"nbf\":1700000030,\"nonce\":\"n1\",\"email\":\"a@b.c\",\"email_verified\":true,\"picture\":\"javascript:alert(1)\"}",
+    )?
+    defer let login = oidc.verify_id_token(alloc, jwt_js_pic.as_bytes(), "n1", "/", now)?
+    testing.expect(login.pic is None)?
+}
+
 // ---- end-to-end mock OIDC http.Server test -------------------------------------------------------------------
 
 const E2E_STACK: usize = 262144
@@ -687,6 +959,7 @@ const MockIdp = linear struct {
 const MockClaims = struct {
     pub iss: []u8,
     pub aud: [][]u8,
+    pub azp: []u8,
     pub exp: i64,
     pub nonce: []u8,
     pub email: []u8,
@@ -754,6 +1027,7 @@ fn mock_token_handler(idp: &MockIdp, req: &http.Request, res: &mut http.Response
     let claims = MockClaims {
         iss: "http://mock-idp.local",
         aud: &["other-aud", "test-client"],
+        azp: "test-client",
         exp: exp,
         nonce: nonce.as_slice(),
         email: "ada@example.com",
@@ -766,7 +1040,7 @@ fn mock_token_handler(idp: &MockIdp, req: &http.Request, res: &mut http.Response
     if json.encode(MockClaims, &claims, &mut w).is_err() { return Err(HttpError.BadRequest) }
 
     defer var jwt = List(u8).init(alloc)
-    let ok = base64.encode("{\"alg\":\"none\"}", &mut jwt, Alphabet.UrlNoPad).is_ok() and
+    let ok = base64.encode("{\"alg\":\"RS256\"}", &mut jwt, Alphabet.UrlNoPad).is_ok() and
         jwt.push(b'.').is_ok() and
         base64.encode(lw.bytes(), &mut jwt, Alphabet.UrlNoPad).is_ok() and
         jwt.extend_from_slice(".mock_sig").is_ok()

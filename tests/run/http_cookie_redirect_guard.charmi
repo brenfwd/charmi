@@ -94,11 +94,29 @@ const StructHandler = struct {
     }
 }
 
+fn api_upload(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    res.text("upload:ok")
+    Ok()
+}
+
+fn require_token_clear(app: &App, req: &http.Request, res: &mut http.Response) HttpError!void {
+    if (req.cookie("sid") ?? "") != app.expected_token {
+        res.clear_cookie("sid", false)
+        return Err(HttpError.Unauthorized)
+    }
+    Ok()
+}
+
 const ADMIN_ROUTES = http.guard(require_role, http.get("/api/admin", api_admin))
 
 const API_ROUTES = http.guard(
     require_token,
     (http.get("/api/me", api_me), http.get("/api/struct", StructHandler {}), ADMIN_ROUTES),
+)
+
+const UPLOAD_ROUTES = http.guard(
+    require_token_clear,
+    http.post("/api/upload", api_upload).max_body(2 * 1024 * 1024),
 )
 
 const ROUTES = (
@@ -108,6 +126,7 @@ const ROUTES = (
     http.get("/bad-redir", bad_redirect),
     http.guard(redirect_if_anon, http.get("/app", page_app)),
     API_ROUTES,
+    UPLOAD_ROUTES,
 )
 
 fn send_raw(env: &Env, addr: SocketAddr, line: []u8, headers: []u8) !List(u8) {
@@ -192,6 +211,33 @@ fn steps(env: &Env, addr: SocketAddr, w: Stdout) !void {
 
     defer let r11 = send_raw(env, addr, "GET /app", "Cookie: sid=good-tok\r\n")?
     w.print("page-authed: {} {}\n", status_of(r11.as_slice()), body_of(r11.as_slice()))?
+
+    // Unauthenticated POST with Expect: 100-continue + 1 MiB Content-Length is rejected BEFORE
+    // sending 100 Continue or waiting for body, and preserves Set-Cookie cleared by the guard!
+    var conn = fiber.connect(env.net(), addr)?
+    defer conn.close()
+    conn.write_all(
+        "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
+    )?
+    defer var r12 = List(u8).init(env.allocator())
+    var buf: [512]u8 = [0u8] ** 512
+    loop {
+        let n = conn.read(&mut buf).ok() ?? 0
+        if n == 0 { break }
+        let slice: []u8 = &buf
+        r12.extend_from_slice(slice.slice(0, n) ?? "")?
+    }
+    let no_100 = not has(r12.as_slice(), "100 Continue")
+    let has_clear_401 = has(
+        r12.as_slice(),
+        "Set-Cookie: sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n",
+    )
+    w.print(
+        "upload-anon-100: {} no100={} clear={}\n",
+        status_of(r12.as_slice()),
+        no_100,
+        has_clear_401,
+    )?
     Ok()
 }
 
@@ -238,3 +284,4 @@ pub fn main(env: Env) !void {
 // admin-ok: 200 admin:ok
 // page-anon: 303 redir=true
 // page-authed: 200 page:ok
+// upload-anon-100: 401 no100=true clear=true
