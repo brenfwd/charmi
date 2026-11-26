@@ -88,6 +88,11 @@ is kept: a `u32` column reads as `u32`.  A value that may be NULL is `?T`: a nul
 LEFT JOIN (the left side of a RIGHT JOIN, both of a FULL JOIN), an aggregate outside a GROUP BY (inside one, an
 aggregate of values that are not NULL is not NULL), a scalar subquery.
 
+A result column is named by its alias, its column (`name`), or its call (`count` for `count(*)`, `max_age` for
+`max(age)`).  A name an earlier column has takes its table's: `SELECT x.a, y.a` of a self-join gives `a` and `y_a`,
+`count(a.id), count(b.id)` gives `count_id` and `count_b_id`; any other unnamed column needs `AS name`.  An alias
+may be a string, as in SQLite: `AS "total"`.
+
 **Parameters** are `$name`, `$a.b.c` or `$(expression)`.  A parameter takes the type of where its value goes:
 `age > $min` binds the type of `age`; `SET notes = $notes` binds `?[]u8` when `notes` is nullable, so `None`
 writes NULL; `coalesce($quantity, 1)` takes a `?f64`.  A text parameter takes a `[]u8`, a `String` or a
@@ -123,9 +128,10 @@ more, so its SQL always pastes into sqlite3), `RIGHT` and `FULL [OUTER] JOIN`, `
 `json_each(..)` as a table; `INSERT .. VALUES | SELECT | DEFAULT VALUES`, `INSERT OR ..`,
 `ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. [FROM ..]
 WHERE` (SQLite 3.33: the FROM's tables and subqueries are in scope in the SET and WHERE, so a value worked out per
-row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: the aggregates, coalesce / ifnull / nullif / iif, scalar min / max, the text
-functions (trim, lower, upper, substr, instr, replace, printf, length, hex, ..), the date functions (date, time,
-datetime, julianday, strftime, unixepoch), the JSON functions, round and abs.  SQL text is written in double
+row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: every function of SQLite as std.db.sqlite builds it (the core, date and time, math, JSON, aggregate and
+window functions of sqlite.org's lists), each with its argument kinds, result type and nullability, from the
+dialect's table (`std.db.sql.sqlite.functions`; a math function with a domain, `sqrt`, `ln`, `pow`, is nullable;
+`floor`, `ceil`, `trunc` keep an integer an integer; `iif(c, v)` without an else is nullable).  SQL text is written in double
 quotes, `"Fridge"` (the macro renders `'Fridge'`).  A `""` inside the text is an escaped quote (`"say ""hi"""` is `say "hi"`).  SQL's `-- comment` is not supported (it is an error at the `--`): comments in a statement are Charmi's `//`.  A date function takes a number
 (Julian day, Unix time) as its time value as well as text.  A parameter tested with `IS NULL` (`($cat IS NULL OR category_id = $cat)`) binds a `?T`, in every place the same `$cat` is written.  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
 also fills a `bool` field, and a truth value meeting a number (`coalesce(done, 0)`, a CASE with a `1` branch) stays
@@ -135,8 +141,19 @@ integer `$param` binds as its own width: compared, it takes any integer type (an
 view's `i32` column alike); written to a column, any type the column holds every value of (`i32` into an `i64`
 column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?)`).
 
-Not covered yet: JOIN USING / NATURAL, row values, `->` / `->>`, the math
-and bitwise operators, `AS MATERIALIZED` (the full SQL compiler's units, docs/design/sql-compiler.md); triggers and
+Every statement is first read by `std.db.sql`'s parser, which knows SQLite's whole grammar: a syntax error is
+reported at its token (a misspelt keyword read as an alias, `SELECT a FORM t`, is named as such), and a construct
+newer than the dialect's SQLite says which version brought it.  A SELECT is then resolved and typed on that tree:
+JOIN USING / NATURAL merge their columns (`*` and an unqualified name see one), a JOIN without ON is a cross
+join, the bitwise operators, `->` / `->>`, REGEXP and MATCH are typed by the dialect's operator table, a CAST to
+any type name takes the dialect's affinity, `LIMIT n, m` renders as `LIMIT m OFFSET n`, and an alias may be a
+string (`AS "total"`).  A part with no precise rule (a row value) is of the type checked at run time.  A write
+that uses a construct its checker does not type yet (`SET (a, b) = ..`, an alias on the written table, a USING in
+its subquery) and `PRAGMA name` still compile: tables checked, SQL from its own text, result columns checked at
+run time (docs/design/sql-compiler.md, unit 4 types them).  When a column may be NULL and the row's field is not
+optional, the error says why: the optional side of an outer join, an aggregate of no rows, a window frame that can
+be empty, `lag` past the partition's edge, a CASE without ELSE, a subquery that finds no row.  OFFSET needs a
+LIMIT, as in SQLite: `LIMIT -1 OFFSET n`.  Triggers and
 `ALTER TABLE` are raw steps.  SQL text takes the Charmi escapes `\\ \" \' \n \t \r` as their characters:
 `name LIKE "%\\_%" ESCAPE "\\"` is SQL's `ESCAPE '\'`.
 
@@ -340,18 +357,18 @@ generated by `uv run python tools/sql_conformance.py docs`.
 <!-- sql-conformance:begin -->
 | Construct | Cases | Pass | Rejected as invalid | Not yet supported | Fail |
 |---|---:|---:|---:|---:|---:|
-| SELECT list and expressions | 108 | 87 | 12 | 8 | 1 |
-| WHERE | 71 | 62 | 5 | 4 | 0 |
+| SELECT list and expressions | 108 | 93 | 13 | 2 | 0 |
+| WHERE | 71 | 66 | 5 | 0 | 0 |
 | DISTINCT | 9 | 8 | 1 | 0 | 0 |
-| Aggregate functions | 27 | 25 | 1 | 1 | 0 |
-| GROUP BY / HAVING | 10 | 9 | 0 | 0 | 1 |
-| ORDER BY / LIMIT / OFFSET | 82 | 72 | 4 | 6 | 0 |
-| Inner / cross JOIN | 20 | 16 | 2 | 2 | 0 |
+| Aggregate functions | 27 | 26 | 1 | 0 | 0 |
+| GROUP BY / HAVING | 10 | 9 | 1 | 0 | 0 |
+| ORDER BY / LIMIT / OFFSET | 82 | 77 | 4 | 1 | 0 |
+| Inner / cross JOIN | 20 | 18 | 2 | 0 | 0 |
 | LEFT / RIGHT / FULL JOIN | 6 | 6 | 0 | 0 | 0 |
-| USING / NATURAL | 2 | 0 | 0 | 2 | 0 |
-| Compound (UNION, INTERSECT, EXCEPT) | 10 | 9 | 0 | 1 | 0 |
-| WITH / recursive CTE | 7 | 5 | 0 | 2 | 0 |
-| Subquery (scalar, IN, EXISTS) | 27 | 23 | 0 | 4 | 0 |
+| USING / NATURAL | 2 | 2 | 0 | 0 | 0 |
+| Compound (UNION, INTERSECT, EXCEPT) | 10 | 10 | 0 | 0 | 0 |
+| WITH / recursive CTE | 7 | 7 | 0 | 0 | 0 |
+| Subquery (scalar, IN, EXISTS) | 27 | 27 | 0 | 0 | 0 |
 | CASE | 6 | 5 | 1 | 0 | 0 |
 | CAST | 2 | 2 | 0 | 0 | 0 |
 | LIKE / GLOB / BETWEEN / IN | 18 | 16 | 2 | 0 | 0 |

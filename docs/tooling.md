@@ -383,6 +383,7 @@ plugin rule with a built-in rule's name takes its place.
 | `too-long-fn` | complexity | a function body over 60 lines, blank and comment-only lines not counted, a dispatch `match` (6+ arms, each simple) counted as 3 (`[fmt.limits] fn-lines`) | - |
 | `cognitive-complexity` | complexity | a function scoring over 25: +1 per `if`, `else`, loop, `match` and `and`/`or` run, +1 more per level of nesting (`[fmt.limits] cognitive-complexity`) | - |
 | `manual-range-loop` | complexity | `var i = 0` + `while i < n { ..; i += 1 }`, `i` unused after | `for i in 0..n { .. }` |
+| `manual-let-else` | pedantic | `let x = match e { Ok(v) => v, Err(err) => { ..; return .. } }` | `let x = e else \|err\| { ..; return .. }` |
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
 | `missing-docs` | pedantic | a `pub` function or constant without `///` | - |
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |

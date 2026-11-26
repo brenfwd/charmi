@@ -1,0 +1,454 @@
+// std.db.sql.typing.expr: expressions on the tree: operators, CASE, CAST, IN, subqueries, literals and
+// parameters (a module of std.db.sql.typing).  One function per node kind; each types its node, renders it into
+// `p.sql`, and returns its `Ty`.  An operator the core has no rule for (bitwise, `->`, `->>`, REGEXP, ..) is
+// typed by the dialect's operator table (std.db.sql.signature `OpSig`), so a dialect that adds one types it.
+
+import std.db.orm.core.Kind
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.cat
+import std.db.orm.core.emit
+import std.db.orm.core.fail
+import std.db.orm.core.nullable_of
+import std.db.orm.core.scalar
+import std.db.orm.parse.expr.arith
+import std.db.orm.parse.expr.expected_nullable
+import std.db.orm.parse.types.bool_of
+import std.db.orm.parse.types.boolish
+import std.db.orm.parse.types.compare
+import std.db.orm.parse.types.compared_with
+import std.db.orm.parse.types.settle_kind
+import std.db.orm.parse.types.unify
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.lex
+import std.db.sql.lex.Tok
+import std.db.sql.lex.is_punct
+import std.db.sql.render
+import std.db.sql.resolve
+import std.db.sql.typing.at
+import std.db.sql.typing.call
+import std.db.sql.typing.first
+import std.db.sql.typing.parenthesized
+import std.db.sql.typing.select
+import std.db.sql.typing.tok_before
+import std.db.sql.typing.why_null
+
+/// Expression `n`, rendered; its type.
+pub fn expr(p: &mut Parser, t: Ast, n: usize) Ty {
+    let kind = t.kind(n)
+    let own_parens = kind == NodeKind.RowValue or kind == NodeKind.Subquery
+    if not parenthesized(t, n) or own_parens { return node(p, t, n) }
+    emit(p, "(")
+    let ty = node(p, t, n)
+    emit(p, ")")
+    ty
+}
+
+/// Expression `n`, whose value goes where `e` says (None: nowhere that types a parameter).
+pub fn expect_expr(p: &mut Parser, t: Ast, n: usize, e: ?Ty) Ty {
+    let saved = p.expect
+    p.expect = e
+    let ty = expr(p, t, n)
+    p.expect = saved
+    ty
+}
+
+/// A condition (WHERE, ON, HAVING, WHEN, FILTER): true or false.
+pub fn condition(p: &mut Parser, t: Ast, n: usize) Ty {
+    let ty = expect_expr(p, t, n, None)
+    boolish(p, ty, at(t, n))
+    ty
+}
+
+fn node(p: &mut Parser, t: Ast, n: usize) Ty {
+    match t.kind(n) {
+        .Binary => binary(p, t, n),
+        .Unary => unary(p, t, n),
+        .Between => between(p, t, n),
+        .In => in_test(p, t, n),
+        .Collate => collate(p, t, n),
+        .Case => case_expr(p, t, n),
+        .Cast => cast_expr(p, t, n),
+        .Exists => exists(p, t, n),
+        .Subquery => scalar_subquery(p, t, n),
+        .RowValue => row_value(p, t, n),
+        .Call => call.call(p, t, n),
+        .Column => resolve.column_ref(p, t, n),
+        .Param => render.param(p, t, n),
+        _ => literal(p, t, n),
+    }
+}
+
+/// A number, text, NULL, TRUE / FALSE or CURRENT_TIME / _DATE / _TIMESTAMP.
+fn literal(p: &mut Parser, t: Ast, n: usize) Ty {
+    let tk = first(t, n)
+    match t.kind(n) {
+        .Number => {
+            emit(p, render.number(tk))
+            scalar(if tk.k == lex.Tk.Int { Kind.Int } else { Kind.Real })
+        },
+        .String => {
+            emit(p, render.string(t, n))
+            scalar(Kind.Text)
+        },
+        .Null => {
+            emit(p, "NULL")
+            Ty { kind: Kind.Null, nullable: true, column: None, param: None }
+        },
+        .Bool => {
+            emit(p, tk.up)
+            scalar(Kind.Bool)
+        },
+        .CurrentTime => {
+            emit(p, tk.up)
+            scalar(Kind.Text)
+        },
+        _ => fail(tk.span, "this is not a value", "write a column, a literal or a `$parameter`"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+
+/// The token of node `n`'s operator: the one after its left operand (after NOT for `NOT LIKE`, `NOT IN`, ..).
+fn op_tok(t: Ast, n: usize) Tok {
+    let i = t.at(t.kid(n, ast.KID)).end
+    if t.has(n, ast.NOT) { t.toks[i + 1] } else { t.toks[i] }
+}
+
+fn binary(p: &mut Parser, t: Ast, n: usize) Ty {
+    match t.at(n).op {
+        .Or | .And => logic(p, t, n),
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => comparison(p, t, n),
+        .Is | .IsNot | .IsDistinct | .IsNotDistinct => is_test(p, t, n),
+        .Like | .Glob => like(p, t, n),
+        .Add | .Sub | .Mul | .Div | .Mod => arithmetic(p, t, n),
+        .Concat => concat(p, t, n),
+        _ => table_operator(p, t, n),
+    }
+}
+
+/// `a AND b`, `a OR b`: conditions.
+fn logic(p: &mut Parser, t: Ast, n: usize) Ty {
+    let op = op_tok(t, n)
+    let l = expr(p, t, t.kid(n, ast.KID))
+    boolish(p, l, op.span)
+    emit(p, if t.at(n).op == Op.Or { " OR " } else { " AND " })
+    let right = t.kid(n, ast.VALUE)
+    let r = expr(p, t, right)
+    boolish(p, r, at(t, right))
+    bool_of(l, r)
+}
+
+/// How a comparison operator is written in SQL: `==` is `=`, Charmi's split `<` `>` is `<>`.
+fn comparison_sql(t: Ast, n: usize) []u8 {
+    let i = t.at(t.kid(n, ast.KID)).end
+    let op = t.toks[i]
+    if is_punct(op, "==") { return "=" }
+    let split = lex.split_op(t.toks, i)
+    if split.len > 0 { split } else { op.text }
+}
+
+/// `l op r` for `=`, `<>`, `<`, ..: values that compare; a parameter takes the other side's type.
+fn comparison(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = expr(p, t, t.kid(n, ast.KID))
+    emit(p, cat(" ", comparison_sql(t, n), " "))
+    let right = t.kid(n, ast.VALUE)
+    let r = expect_expr(p, t, right, compared_with(l))
+    compare(p, l, r, op_tok(t, n), at(t, right))
+    bool_of(l, r)
+}
+
+/// `l IS [NOT] [DISTINCT FROM] r`: never NULL; `$x IS NULL` lets `$x` be NULL.
+fn is_test(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = expr(p, t, t.kid(n, ast.KID))
+    let op = t.at(n).op
+    emit(p, " IS ")
+    if op == Op.IsNot or op == Op.IsNotDistinct { emit(p, "NOT ") }
+    if op == Op.IsDistinct or op == Op.IsNotDistinct { emit(p, "DISTINCT FROM ") }
+    let right = t.kid(n, ast.VALUE)
+    let r = expect_expr(p, t, right, compared_with(l))
+    compare(p, l, r, op_tok(t, n), at(t, right))
+    if r.kind == Kind.Null and l.param is Some(k) { p.params[k].null_tested = true }
+    scalar(Kind.Bool)
+}
+
+/// `l [NOT] LIKE r [ESCAPE e]` (and GLOB): text.
+fn like(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = expr(p, t, t.kid(n, ast.KID))
+    if t.has(n, ast.NOT) { emit(p, " NOT") }
+    emit(p, if t.at(n).op == Op.Like { " LIKE " } else { " GLOB " })
+    let right = t.kid(n, ast.VALUE)
+    let r = expect_expr(p, t, right, Some(scalar(Kind.Text)))
+    compare(p, l, r, op_tok(t, n), at(t, right))
+    let escape = t.kid(n, ast.ESCAPE)
+    if escape != NONE {
+        emit(p, " ESCAPE ")
+        let e = expr(p, t, escape)
+        settle_kind(p, e, Kind.Text)
+    }
+    bool_of(l, r)
+}
+
+/// The type the right operand of `l + ..` goes into: `l`'s, NULL where the whole may be.
+fn operand_expect(p: &Parser, l: Ty) ?Ty {
+    let e = compared_with(l) ?? return p.expect
+    Some(Ty { kind: e.kind, nullable: expected_nullable(p), column: e.column, param: None })
+}
+
+/// `+ - * / %`: numbers.
+fn arithmetic(p: &mut Parser, t: Ast, n: usize) Ty {
+    let op = op_tok(t, n)
+    let l = expr(p, t, t.kid(n, ast.KID))
+    emit(p, cat(" ", op.text, " "))
+    let r = expect_expr(p, t, t.kid(n, ast.VALUE), operand_expect(p, l))
+    arith(p, l, r, op)
+}
+
+/// `a || b`: text.
+fn concat(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = expr(p, t, t.kid(n, ast.KID))
+    emit(p, " || ")
+    let text_expect = Ty {
+        kind: Kind.Text,
+        nullable: expected_nullable(p),
+        column: None,
+        param: None
+    }
+    let r = expect_expr(p, t, t.kid(n, ast.VALUE), Some(text_expect))
+    settle_kind(p, l, Kind.Text)
+    settle_kind(p, r, Kind.Text)
+    Ty { kind: Kind.Text, nullable: l.nullable or r.nullable, column: None, param: None }
+}
+
+/// An operator typed by the dialect's table: `&`, `|`, `<<`, `>>`, `->`, `->>`, REGEXP, MATCH, ..
+fn table_operator(p: &mut Parser, t: Ast, n: usize) Ty {
+    let spelling = render.op_sql(t.at(n).op)
+    let sig = render.operator(spelling, 2, op_tok(t, n))
+    let l = expect_expr(p, t, t.kid(n, ast.KID), render.operand_expect(sig, 0))
+    if t.has(n, ast.NOT) { emit(p, " NOT") }
+    emit(p, cat(" ", spelling, " "))
+    let r = expect_expr(p, t, t.kid(n, ast.VALUE), render.operand_expect(sig, 1))
+    render.settle_operand(p, sig, 0, l)
+    render.settle_operand(p, sig, 1, r)
+    render.operator_type(sig, l.nullable or r.nullable, l.nullable)
+}
+
+fn unary(p: &mut Parser, t: Ast, n: usize) Ty {
+    match t.at(n).op {
+        .Neg | .Pos => sign(p, t, n),
+        .Not => {
+            emit(p, "NOT ")
+            let kid = t.kid(n, ast.KID)
+            let v = expr(p, t, kid)
+            boolish(p, v, at(t, kid))
+            Ty { kind: Kind.Bool, nullable: v.nullable, column: None, param: None }
+        },
+        .IsNull | .IsNotNull => null_test(p, t, n),
+        _ => {
+            let sig = render.operator("~", 1, first(t, n))
+            emit(p, "~")
+            let v = expect_expr(p, t, t.kid(n, ast.KID), render.operand_expect(sig, 0))
+            render.settle_operand(p, sig, 0, v)
+            render.operator_type(sig, v.nullable, v.nullable)
+        },
+    }
+}
+
+/// `-x`, `+x`: a number.
+fn sign(p: &mut Parser, t: Ast, n: usize) Ty {
+    let op = first(t, n)
+    emit(p, op.text)
+    let v = expr(p, t, t.kid(n, ast.KID))
+    settle_kind(p, v, Kind.Int)
+    if v.kind == Kind.Text {
+        fail(op.span, "a sign needs a number, and this is text", "remove the sign")
+    }
+    Ty { kind: v.kind, nullable: v.nullable, column: None, param: None }
+}
+
+/// `x IS NULL` written `x ISNULL`, `x NOTNULL` or `x NOT NULL`: rendered as IS [NOT] NULL.
+fn null_test(p: &mut Parser, t: Ast, n: usize) Ty {
+    let v = expr(p, t, t.kid(n, ast.KID))
+    emit(p, if t.at(n).op == Op.IsNull { " IS NULL" } else { " IS NOT NULL" })
+    if v.param is Some(k) { p.params[k].null_tested = true }
+    scalar(Kind.Bool)
+}
+
+/// `x [NOT] BETWEEN low AND high`.
+fn between(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = expr(p, t, t.kid(n, ast.KID))
+    let op = op_tok(t, n)
+    if t.has(n, ast.NOT) { emit(p, " NOT") }
+    emit(p, " BETWEEN ")
+    bound_operand(p, t, t.kid(n, ast.LOW), l, op)
+    emit(p, " AND ")
+    bound_operand(p, t, t.kid(n, ast.HIGH), l, op)
+    Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None }
+}
+
+fn bound_operand(p: &mut Parser, t: Ast, b: usize, l: Ty, op: Tok) {
+    let v = expect_expr(p, t, b, compared_with(l))
+    compare(p, l, v, op, at(t, b))
+}
+
+/// `x [NOT] IN (..)`, `IN (SELECT ..)`, `IN $list` or `IN table`.
+fn in_test(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = expr(p, t, t.kid(n, ast.KID))
+    if t.has(n, ast.NOT) { emit(p, " NOT") }
+    let op = op_tok(t, n)
+    let values = t.kid(n, ast.VALUE)
+    match t.kind(values) {
+        .Param => list_parameter(p, t, values, l, op),
+        .Select => in_select(p, t, values, l, op),
+        .Row => in_values(p, t, values, l, op),
+        _ => {
+            emit(p, " IN ")
+            resolve.in_table(p, t, values)
+        },
+    }
+    Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None }
+}
+
+/// `IN $ids`: a slice, array or `List` of values of the left side's type, bound as one JSON array and read
+/// back by `json_each`, so the statement stays one prepared statement whatever the length.
+fn list_parameter(p: &mut Parser, t: Ast, n: usize, left: Ty, op: Tok) {
+    emit(p, " IN (SELECT value FROM json_each(")
+    let v = expect_expr(p, t, n, compared_with(left))
+    compare(p, left, v, op, at(t, n))
+    let i = v.param ?? 0
+    p.params[i].list = true
+    p.params[i].ty.nullable = false
+    emit(p, "))")
+}
+
+/// `IN (SELECT ..)`: one column, compared with the left side.
+fn in_select(p: &mut Parser, t: Ast, n: usize, left: Ty, op: Tok) {
+    emit(p, " IN (")
+    let r = select.nested(p, t, n)
+    if r.1 != 1 {
+        fail(
+            tok_before(t, n, 1).span,  // the subquery's `(`
+            "a subquery after IN returns one column",
+            "select the one column to compare with",
+        )
+    }
+    compare(p, left, p.outs[r.0].ty, op, p.outs[r.0].span)
+    p.nouts = r.0
+    emit(p, ")")
+}
+
+/// `IN (a, b, ..)`: each compared with the left side.
+fn in_values(p: &mut Parser, t: Ast, n: usize, left: Ty, op: Tok) {
+    emit(p, " IN (")
+    for (i, v) in t.items(t.kid(n, ast.KID)).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        let ty = expect_expr(p, t, v, compared_with(left))
+        compare(p, left, ty, op, at(t, v))
+    }
+    emit(p, ")")
+}
+
+/// `x COLLATE name`.
+fn collate(p: &mut Parser, t: Ast, n: usize) Ty {
+    let v = expr(p, t, t.kid(n, ast.KID))
+    let c = first(t, t.kid(n, ast.VALUE))
+    let known = lex.is_word(c, "NOCASE") or lex.is_word(c, "BINARY") or lex.is_word(c, "RTRIM")
+    if not known {
+        fail(c.span, cat("unknown collation `", c.text, "`"), "SQLite has NOCASE, BINARY and RTRIM")
+    }
+    emit(p, cat(" COLLATE ", c.up, ""))
+    v
+}
+
+// ---------------------------------------------------------------------------
+// CASE, CAST, subqueries, row values
+
+/// `CASE [x] WHEN a THEN r .. [ELSE e] END`: the results' one type; NULL without ELSE.
+fn case_expr(p: &mut Parser, t: Ast, n: usize) Ty {
+    emit(p, "CASE")
+    let outer = p.expect
+    let operand = t.kid(n, ast.CASE_OPERAND)
+    var base: ?Ty = None
+    if operand != NONE {
+        emit(p, " ")
+        base = Some(expect_expr(p, t, operand, None))
+    }
+    var result: ?Ty = None
+    for w in t.items(t.kid(n, ast.CASE_WHENS)) {
+        emit(p, " WHEN ")
+        let cond = t.kid(w, ast.KID)
+        let c = expect_expr(p, t, cond, match base { Some(b) => compared_with(b), None => None })
+        match base {
+            Some(b) => compare(p, b, c, first(t, w), at(t, cond)),
+            None => boolish(p, c, at(t, cond)),
+        }
+        emit(p, " THEN ")
+        let value = t.kid(w, ast.VALUE)
+        result = Some(unify(p, result, expect_expr(p, t, value, outer), at(t, value)))
+    }
+    let other = t.kid(n, ast.CASE_ELSE)
+    if other != NONE {
+        emit(p, " ELSE ")
+        result = Some(unify(p, result, expect_expr(p, t, other, outer), at(t, other)))
+    }
+    emit(p, " END")
+    if other == NONE { why_null(p, "the CASE has no ELSE, so it is NULL when no WHEN holds") }
+    nullable_of(result ?? UNTYPED, other == NONE)
+}
+
+/// `CAST(x AS type)`: the type's kind (by the dialect's affinity rules for a name the core does not list).
+fn cast_expr(p: &mut Parser, t: Ast, n: usize) Ty {
+    emit(p, "CAST(")
+    let v = expect_expr(p, t, t.kid(n, ast.KID), None)
+    let ty = t.kid(n, ast.VALUE)
+    emit(p, cat(" AS ", render.type_name(t, ty), ")"))
+    let kind = render.cast_kind(t, ty)
+    settle_kind(p, v, kind)
+    Ty { kind: kind, nullable: v.nullable, column: None, param: None }
+}
+
+/// `EXISTS (SELECT ..)`.
+fn exists(p: &mut Parser, t: Ast, n: usize) Ty {
+    emit(p, "EXISTS (")
+    let r = select.nested(p, t, t.kid(n, ast.KID))
+    p.nouts = r.0
+    emit(p, ")")
+    scalar(Kind.Bool)
+}
+
+/// `(SELECT ..)` as a value: one column; NULL when it finds no row (unless it is an aggregate, which always
+/// returns one).
+fn scalar_subquery(p: &mut Parser, t: Ast, n: usize) Ty {
+    emit(p, "(")
+    let r = select.nested(p, t, t.kid(n, ast.KID))
+    emit(p, ")")
+    if r.1 != 1 {
+        fail(
+            at(t, n),
+            "a subquery used as a value returns one column",
+            "select the one column you need",
+        )
+    }
+    let ty = p.outs[r.0].ty
+    p.nouts = r.0
+    if not p.one_row { why_null(p, "the subquery may find no row") }
+    Ty { kind: ty.kind, nullable: ty.nullable or not p.one_row, column: ty.column, param: None }
+}
+
+/// `(a, b, ..)`: a row value, compared as a whole; typed `Any` (each part is checked where it is read).
+fn row_value(p: &mut Parser, t: Ast, n: usize) Ty {
+    emit(p, "(")
+    var nullable = false
+    for (i, v) in t.items(t.kid(n, ast.KID)).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        if expr(p, t, v).nullable { nullable = true }
+    }
+    emit(p, ")")
+    Ty { kind: Kind.Any, nullable: nullable, column: None, param: None }
+}

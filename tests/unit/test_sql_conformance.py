@@ -64,6 +64,11 @@ class SqlText(unittest.TestCase):
         out = sqltext.add_aliases("SELECT coalesce(a, 1), (SELECT max(b) FROM u) FROM t")
         self.assertEqual(out.count(" AS "), 2)
 
+    def test_aliases_the_select_after_with(self):
+        self.assertEqual(sqltext.add_aliases("WITH s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s) SELECT n, n*n FROM s"),
+                         "WITH s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s) SELECT n, n*n AS c2 FROM s")
+    def test_a_repeated_qualified_column_is_named_by_its_table(self):
+        self.assertEqual(sqltext.result_names("SELECT x.a, y.a FROM t AS x, t AS y", ["a", "a"]), ["a", "y_a"])
     def test_star_stays(self):
         self.assertEqual(sqltext.add_aliases("SELECT * FROM t"), "SELECT * FROM t")
 

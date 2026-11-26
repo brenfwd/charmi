@@ -1,0 +1,263 @@
+// std.db.sql.typing.call: function calls on the tree: arguments against the dialect's signature (std.db.sql
+// `FnSig`), aggregates (DISTINCT, ORDER BY inside, FILTER), window functions (`OVER`: type/window) and the
+// result's type and nullability (a module of std.db.sql.typing).
+
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.cat
+import std.db.orm.core.emit
+import std.db.orm.core.fail
+import std.db.orm.core.nullable_of
+import std.db.orm.parse.funcs.Args
+import std.db.orm.parse.funcs.MAX_ARGS
+import std.db.orm.parse.funcs.any_nullable
+import std.db.orm.parse.funcs.arg_expect
+import std.db.orm.parse.funcs.check_arg
+import std.db.orm.parse.funcs.check_arity
+import std.db.orm.parse.funcs.find_fn
+import std.db.orm.parse.funcs.result_of
+import std.db.orm.parse.funcs.type_coalesce_params
+import std.db.orm.parse.window.window_allowed_here
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.lex
+import std.db.sql.lex.Tok
+import std.db.sql.signature.FnSig
+import std.db.sql.signature.Nulls
+import std.db.sql.signature.Rule
+import std.db.sql.signature.window_only
+import std.db.sql.typing.at
+import std.db.sql.typing.expr
+import std.db.sql.typing.first
+import std.db.sql.typing.select
+import std.db.sql.typing.tok_before
+import std.db.sql.typing.why_null
+import std.db.sql.typing.window
+
+// Where a call's keywords are, by its nodes: `count ( *`, `FILTER ( WHERE cond`, `OVER w`, `OVER ( def`.
+const STAR_AFTER_NAME: usize = 2
+const FILTER_BEFORE_COND: usize = 3
+const OVER_BEFORE_NAME: usize = 1
+const OVER_BEFORE_DEF: usize = 2
+
+/// `name(args) [FILTER (WHERE cond)] [OVER ..]` (node `n`): the arguments checked against the function's
+/// signature; the result's type.
+pub fn call(p: &mut Parser, t: Ast, n: usize) Ty {
+    let name = first(t, t.kid(n, ast.KID))
+    let g = find_fn(name)
+    emit(p, cat(name.up, "(", ""))
+    let distinct = t.has(n, ast.DISTINCT)
+    if distinct { emit(p, "DISTINCT ") }
+    let args = call_args(p, t, n, g, name)
+    let order = t.kid(n, ast.CALL_ORDER)
+    if order != NONE { call_order_by(p, t, order, g, name) }
+    emit(p, ")")
+    check_arity(g, name, args.n)
+    for i in 0..args.n { check_arg(p, g, i, args.tys[i], args.ats[i], name) }
+    if g.rule == Rule.Coalesce { type_coalesce_params(p, args) }
+    let over = t.kid(n, ast.CALL_OVER)
+    let filter = t.kid(n, ast.CALL_FILTER)
+    let aggregate = g.agg or g.rule == Rule.MinMax and args.n == 1
+    if over != NONE {
+        check_window_call(p, t, n, g, aggregate)
+    } else if window_only(g) {
+        fail(
+            name.span,
+            cat("`", name.text, "` is a window function: it needs `OVER (..)`"),
+            cat("write `", lex.lower(name.text), "(..) OVER (PARTITION BY .. ORDER BY ..)`"),
+        )
+    }
+    var group_rows = false
+    if aggregate and over == NONE { group_rows = note_aggregate(p, g, name, filter == NONE) }
+    if filter != NONE {
+        if not aggregate and over == NONE {
+            not_aggregate_filter(
+                t,
+                filter,
+                name,
+                "remove the FILTER, or test the condition in the call's arguments",
+            )
+        }
+        filter_clause(p, t, filter)
+    }
+    let ty = result_of(p, g, args.tys, args.ats, args.n, group_rows)
+    if ty.nullable { note_why(p, g, name, aggregate and over == NONE) }
+    if over == NONE { return ty }
+    windowed_type(p, t, over, ty, args, aggregate, filter != NONE, g)
+}
+
+/// Why a call to `g` (`name`) may be NULL, when the function's own rule makes it so (`grouping`: an aggregate
+/// of the SELECT's rows, not a window's).
+fn note_why(p: &mut Parser, g: FnSig, name: Tok, grouping: bool) {
+    let f = lex.lower(name.text)
+    if g.rule == Rule.Lag {
+        return why_null(
+            p,
+            cat("`", f, "` is NULL past the partition's edge; a default fills it: `lag(x, 1, 0)`"),
+        )
+    }
+    if not grouping or g.nulls != Nulls.Always { return }
+    if p.grouped {
+        why_null(p, "FILTER can leave a group no row, and an aggregate of no rows is NULL")
+    } else {
+        why_null(
+            p,
+            cat(
+                "`",
+                f,
+                "` of no rows is NULL, and this SELECT has no GROUP BY: an empty table gives one row of NULL",
+            ),
+        )
+    }
+}
+
+/// The type of a call over a window: a frame or FILTER that can leave no row makes sum, avg, min, max,
+/// first_value, .. NULL; a frame that holds the current row reads one row at least, so an aggregate over it is
+/// NULL only when its values are.
+fn windowed_type(
+    p: &mut Parser,
+    t: Ast,
+    over: usize,
+    ty: Ty,
+    args: Args,
+    aggregate: bool,
+    filtered: bool,
+    g: FnSig,
+) Ty {
+    emit(p, " OVER ")
+    let w = window.over(p, t, over)
+    let none_read = w.may_be_empty or filtered
+    if none_read and g.nulls != Nulls.Never {
+        why_null(
+            p,
+            if w.may_be_empty {
+                "the window's frame can hold no row"
+            } else {
+                "FILTER can leave the window no row"
+            },
+        )
+    }
+    if aggregate and not none_read {
+        return Ty {
+            kind: ty.kind,
+            nullable: any_nullable(args.tys, args.n),
+            column: ty.column,
+            param: None
+        }
+    }
+    nullable_of(ty, none_read and g.nulls != Nulls.Never)
+}
+
+/// The arguments of call `n` to `g`: `*` (count only) or values, each typed by what it goes into.
+fn call_args(p: &mut Parser, t: Ast, n: usize, g: FnSig, name: Tok) Args {
+    var args = Args { tys: [UNTYPED] ** MAX_ARGS, ats: [name.span] ** MAX_ARGS, n: 0 }
+    if t.has(n, ast.STAR) {
+        if g.rule != Rule.Count {
+            let star = t.toks[t.at(t.kid(n, ast.KID)).tok + STAR_AFTER_NAME]
+            fail(
+                star.span,
+                cat("`*` is an argument of count only, not of ", name.text, ""),
+                "name a column",
+            )
+        }
+        emit(p, "*")
+        args.n = 1
+        return args
+    }
+    let outer = p.expect
+    for (i, a) in t.items(t.kid(n, ast.ARGS)).enumerate() {
+        if i >= MAX_ARGS { fail(at(t, a), "too many arguments", "") }
+        if i > 0 { emit(p, ", ") }
+        args.ats[i] = at(t, a)
+        args.tys[i] = expr.expect_expr(p, t, a, arg_expect(p, g, i, outer))
+        args.n = i + 1
+    }
+    args
+}
+
+/// `group_concat(x, ", " ORDER BY y)` (SQLite 3.44): the order an aggregate reads its rows in.
+fn call_order_by(p: &mut Parser, t: Ast, order: usize, g: FnSig, name: Tok) {
+    if not g.agg {
+        fail(
+            at(t, order),
+            cat(
+                "`ORDER BY` inside a call orders an aggregate's rows, and `",
+                name.text,
+                "` is not an aggregate",
+            ),
+            "move the ORDER BY to the end of the SELECT",
+        )
+    }
+    emit(p, " ORDER BY ")
+    let saved = p.expect
+    p.expect = None
+    let _ = select.order_terms(p, t, order)
+    p.expect = saved
+}
+
+/// An aggregate (not over a window) in this SELECT, where one may be: whether it reads a GROUP BY group's
+/// rows, which are never none (`unfiltered`: no FILTER removes them).
+fn note_aggregate(p: &mut Parser, g: FnSig, name: Tok, unfiltered: bool) bool {
+    if p.no_aggregates.len > 0 {
+        fail(
+            name.span,
+            cat("an aggregate cannot be used in ", p.no_aggregates, ""),
+            "filter groups after GROUP BY with `HAVING`",
+        )
+    }
+    p.aggregates = true
+    if g.rule == Rule.MinMax { p.min_max = true }
+    p.grouped and unfiltered
+}
+
+/// A call with `OVER`: an aggregate or a window function, in a place that may have one.
+fn check_window_call(p: &Parser, t: Ast, n: usize, g: FnSig, aggregate: bool) {
+    let name = first(t, t.kid(n, ast.KID))
+    let over = t.kid(n, ast.CALL_OVER)
+    let over_at = tok_before(
+        t,
+        over,
+        if t.kind(over) == ast.NodeKind.Name { OVER_BEFORE_NAME } else { OVER_BEFORE_DEF },
+    ).span
+    if not (aggregate or window_only(g)) {
+        let what = if g.rule == Rule.MinMax {
+            cat("`", name.text, "` of two or more values is not an aggregate")
+        } else {
+            cat("`", name.text, "` is not an aggregate or a window function")
+        }
+        fail(over_at, cat(what, ", so it takes no OVER", ""), "remove `OVER (..)`")
+    }
+    let filter = t.kid(n, ast.CALL_FILTER)
+    if window_only(g) and filter != NONE {
+        not_aggregate_filter(t, filter, name, "remove the FILTER, or leave the rows out with WHERE")
+    }
+    if t.has(n, ast.DISTINCT) {
+        fail(
+            name.span,
+            "DISTINCT does not work in a window function",
+            "drop DISTINCT, or count distinct values in a subquery",
+        )
+    }
+    window_allowed_here(p, name)
+}
+
+/// FILTER on a call to `name` that is not an aggregate: an error at FILTER, with `help`.
+fn not_aggregate_filter(t: Ast, filter: usize, name: Tok, help: []u8) never {
+    fail(
+        tok_before(t, filter, FILTER_BEFORE_COND).span,
+        cat("FILTER picks the rows an aggregate reads, and `", name.text, "` is not an aggregate"),
+        help,
+    )
+}
+
+/// `FILTER (WHERE cond)` after an aggregate.
+fn filter_clause(p: &mut Parser, t: Ast, cond: usize) {
+    emit(p, " FILTER (WHERE ")
+    let saved = p.no_aggregates
+    p.no_aggregates = "FILTER"
+    let _ = expr.condition(p, t, cond)
+    p.no_aggregates = saved
+    emit(p, ")")
+}
