@@ -1,0 +1,708 @@
+// minisign: the minisign public-key, secret-key and signature file formats (`.pub`, `.key`, `.minisig`)
+// used by `charmi package --sign`, `charmi package keygen` and `charmi package verify`
+// (docs/proposals/app-packager.md, section "Checksums and signatures").
+//
+// Only the file format (base64 lines, headers, little-endian integers and key IDs) lives here; every
+// cryptographic primitive comes from `std.crypto` (aws-lc Ed25519, scrypt, BLAKE2b-256, constant-time
+// compare/zero; reference C BLAKE2b-512).  Pure over byte slices and lists so every rule has a test here;
+// `packagesign` does the filesystem and terminal I/O.
+
+import std.base64
+import std.collections.List
+import std.crypto.ct
+import std.crypto.hash
+import std.crypto.kdf
+import std.crypto.secret.Secret
+import std.crypto.sign.ed25519
+import std.env.Env
+import std.mem
+import std.testing
+
+const SIG_ALG_LEGACY: [2]u8 = [0x45, 0x64]  // "Ed" (Ed25519 over raw message)
+const SIG_ALG_PREHASH: [2]u8 = [0x45, 0x44]  // "ED" (Ed25519 over BLAKE2b-512 of message)
+const KDF_ALG_SCRYPT: [2]u8 = [0x53, 0x63]  // "Sc" (scrypt key encryption)
+const KDF_ALG_NONE: [2]u8 = [0, 0]  // unencrypted secret key (`--no-passphrase`)
+const CKSUM_ALG_BLAKE2B: [2]u8 = [0x42, 0x32]  // "B2" (BLAKE2b-256 key checksum)
+
+const UNTRUSTED_PREFIX: []u8 = "untrusted comment: "
+const TRUSTED_PREFIX: []u8 = "trusted comment: "
+
+const PUB_BIN_LEN: usize = 42  // alg(2) + key_id(8) + pk(32)
+const SEC_BIN_LEN: usize = 158  // alg(2) + kdf(2) + cksum(2) + salt(32) + ops(8) + mem(8) + body(104)
+const SEC_BODY_OFFSET: usize = 54
+const SEC_BODY_LEN: usize = 104  // key_id(8) + sk(64) + chk(32)
+const SIG_BIN_LEN: usize = 74  // alg(2) + key_id(8) + sig(64)
+const GLOBAL_SIG_LEN: usize = 64
+
+/// Default scrypt work factors for `charmi package keygen`: maps through libsodium's `pickparams` to
+/// `N = 2^15, r = 8, p = 1` (32 MiB, matching `kdf.ScryptParams.DEFAULT`) and is accepted by `minisign` / `rsign2`.
+pub const DEFAULT_OPSLIMIT: u64 = 1048576
+pub const DEFAULT_MEMLIMIT: u64 = 33554432
+
+/// Upper memory bound accepted when decrypting a secret key: 1025 MiB so official `minisign` keys
+/// (`SENSITIVE`: 1 GiB + 3 blocks = 1073744896 B) decrypt while hostile multi-GiB parameters are rejected.
+const MAX_SCRYPT_MEM: usize = 1074790400
+
+const HEX_UPPER: []u8 = "0123456789ABCDEF"
+
+/// What parsing, decrypting, signing or verifying a minisign artifact can fail with.
+pub const MinisignError = enum {
+    InvalidFormat,
+    UnsupportedAlgorithm,
+    BadPassphrase,
+    KeyIdMismatch,
+    BadSignature,
+    BadGlobalSignature,
+    Crypto,
+    Alloc,
+
+    /// Human-readable description for CLI diagnostics.
+    pub fn message(self: Self) []u8 {
+        match self {
+            .InvalidFormat => "invalid minisign file format",
+            .UnsupportedAlgorithm => "unsupported minisign algorithm or KDF parameters",
+            .BadPassphrase => "wrong passphrase for signing key",
+            .KeyIdMismatch => "signature key ID does not match the public key",
+            .BadSignature => "signature does not match the file contents",
+            .BadGlobalSignature => "trusted comment signature is invalid",
+            .Crypto => "cryptographic operation failed",
+            .Alloc => "out of memory",
+        }
+    }
+}
+
+/// A parsed minisign public key (`Ed` + 8-byte key ID + 32-byte Ed25519 public key).
+pub const PublicKey = struct {
+    pub key_id: [8]u8,
+    pub key: ed25519.Ed25519Public,
+
+    /// Parses a two-line `.pub` file (`untrusted comment: ...` + base64).
+    pub fn parse_file(alloc: mem.Allocator, text: []u8) MinisignError!PublicKey {
+        var pos: usize = 0
+        let first = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
+        if not mem.starts_with(first, UNTRUSTED_PREFIX) { return Err(.InvalidFormat) }
+        let b64 = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
+        PublicKey.parse_base64(alloc, b64)
+    }
+
+    /// Parses a raw base64 minisign public key string (as passed to `--public-key` / `minisign -P`).
+    pub fn parse_base64(alloc: mem.Allocator, b64: []u8) MinisignError!PublicKey {
+        defer var raw = List(u8).init(alloc)
+        decode_b64(trim_line(b64), &mut raw)?
+        let bytes = raw.as_slice()
+        if bytes.len != PUB_BIN_LEN { return Err(.InvalidFormat) }
+        if not eq2(bytes, 0, &SIG_ALG_LEGACY) { return Err(.UnsupportedAlgorithm) }
+        var key_id: [8]u8 = [0u8] ** 8
+        copy_range(&mut key_id, bytes, 2)
+        var pk_bytes: [32]u8 = [0u8] ** 32
+        copy_range(&mut pk_bytes, bytes, 10)
+        Ok(PublicKey { key_id: key_id, key: ed25519.Ed25519Public.from_bytes(&pk_bytes) })
+    }
+
+    /// Appends the single-line base64 encoding (56 bytes, starting with `RW`) to `out`.
+    pub fn encode_base64(self: &Self, out: &mut List(u8)) MinisignError!void {
+        var bin: [PUB_BIN_LEN]u8 = [0u8] ** PUB_BIN_LEN
+        bin[0] = SIG_ALG_LEGACY[0]
+        bin[1] = SIG_ALG_LEGACY[1]
+        put_range(&mut bin, 2, &self.key_id)
+        put_range(&mut bin, 10, self.key.as_bytes())
+        encode_b64(&bin, out)
+    }
+
+    /// Appends the two-line `.pub` file to `out`.
+    pub fn format_file(self: &Self, comment: []u8, out: &mut List(u8)) MinisignError!void {
+        check_single_line(comment)?
+        append_slice(out, UNTRUSTED_PREFIX)?
+        append_slice(out, comment)?
+        append_byte(out, 10)?
+        self.encode_base64(out)?
+        append_byte(out, 10)
+    }
+
+    /// The 8-byte key ID as 16 uppercase hex digits (little-endian u64, matching `minisign`).
+    pub fn key_id_hex(self: &Self) [16]u8 {
+        var hex: [16]u8 = [0u8] ** 16
+        for i in 0usize..8 {
+            let b = self.key_id[7 -% i]
+            hex[i *% 2] = *(HEX_UPPER.get((b >> 4) as usize) ?? &0x30)
+            hex[i *% 2 +% 1] = *(HEX_UPPER.get((b & 15) as usize) ?? &0x30)
+        }
+        hex
+    }
+}
+
+/// A minisign Ed25519 secret key (8-byte key ID + 32-byte seed + 32-byte public key; wiped on `deinit`).
+pub const SecretKey = linear struct {
+    key_id: [8]u8,
+    seed: Secret(32),
+    public_key: ed25519.Ed25519Public,
+
+    /// Generates a fresh key pair and 8-byte key ID from `env`'s secure random source.
+    pub fn generate(env: &Env) MinisignError!SecretKey {
+        let seed = match Secret(32).random(env.random()) {
+            Ok(s) => s,
+            Err(_) => return Err(.Crypto),
+        }
+        var key_id: [8]u8 = [0u8] ** 8
+        if env.random().fill(&mut key_id).is_err() {
+            seed.deinit()
+            return Err(.Crypto)
+        }
+        let kp = ed25519.Ed25519.from_seed(&seed)
+        let pk = kp.public()
+        kp.deinit()
+        Ok(SecretKey { key_id: key_id, seed: seed, public_key: pk })
+    }
+
+    /// Builds a `SecretKey` from an existing 32-byte `seed` and 8-byte `key_id` (caller keeps `seed`).
+    pub fn from_seed_and_id(seed: &Secret(32), key_id: [8]u8) SecretKey {
+        let kp = ed25519.Ed25519.from_seed(seed)
+        let pk = kp.public()
+        kp.deinit()
+        SecretKey { key_id: key_id, seed: seed.duplicate(), public_key: pk }
+    }
+
+    /// The corresponding public key (plain data).
+    pub fn public(self: &Self) PublicKey {
+        PublicKey { key_id: self.key_id, key: self.public_key }
+    }
+
+    /// Wipes the secret seed and releases the key.
+    pub fn deinit(self: Self) void {
+        let SecretKey { key_id: _, seed, public_key: _ } = self
+        seed.deinit()
+    }
+
+    /// Reports whether the `.key` file text is encrypted (`Sc`) or unencrypted (`\0\0`).
+    pub fn is_encrypted(alloc: mem.Allocator, text: []u8) MinisignError!bool {
+        defer var raw = List(u8).init(alloc)
+        decode_sec_file(text, &mut raw)?
+        let bytes = raw.as_slice()
+        if eq2(bytes, 2, &KDF_ALG_SCRYPT) { return Ok(true) }
+        if eq2(bytes, 2, &KDF_ALG_NONE) { return Ok(false) }
+        Err(.UnsupportedAlgorithm)
+    }
+
+    /// Formats the two-line `.key` file into `out`.  `passphrase = Some(pw)` encrypts with scrypt
+    /// (`DEFAULT_OPSLIMIT`, `DEFAULT_MEMLIMIT`); `None` writes an unencrypted key (`\0\0`).
+    pub fn format_file(
+        self: &Self,
+        env: &Env,
+        passphrase: ?[]u8,
+        comment: []u8,
+        out: &mut List(u8),
+    ) MinisignError!void {
+        var salt: [32]u8 = [0u8] ** 32
+        if passphrase.is_some() {
+            if env.random().fill(&mut salt).is_err() { return Err(.Crypto) }
+        }
+        self.format_file_with_params(
+            passphrase,
+            &salt,
+            DEFAULT_OPSLIMIT,
+            DEFAULT_MEMLIMIT,
+            comment,
+            out,
+        )
+    }
+
+    /// Deterministic formatter for tests and custom scrypt work factors.
+    pub fn format_file_with_params(
+        self: &Self,
+        passphrase: ?[]u8,
+        salt: &[32]u8,
+        opslimit: u64,
+        memlimit: u64,
+        comment: []u8,
+        out: &mut List(u8),
+    ) MinisignError!void {
+        check_single_line(comment)?
+        var bin: [SEC_BIN_LEN]u8 = [0u8] ** SEC_BIN_LEN
+        defer ct.zero(&mut bin)
+        bin[0] = SIG_ALG_LEGACY[0]
+        bin[1] = SIG_ALG_LEGACY[1]
+        bin[4] = CKSUM_ALG_BLAKE2B[0]
+        bin[5] = CKSUM_ALG_BLAKE2B[1]
+
+        // Assemble plaintext body: key_id(8) || seed(32) || pk(32) || blake2b256("Ed"||key_id||seed||pk)(32)
+        var body: [SEC_BODY_LEN]u8 = [0u8] ** SEC_BODY_LEN
+        defer ct.zero(&mut body)
+        put_range(&mut body, 0, &self.key_id)
+        put_range(&mut body, 8, self.seed.expose())
+        put_range(&mut body, 40, self.public_key.as_bytes())
+        let chk = key_checksum(&self.key_id, self.seed.expose(), self.public_key.as_bytes())
+        put_range(&mut body, 72, chk.as_bytes())
+
+        match passphrase {
+            Some(pw) => {
+                bin[2] = KDF_ALG_SCRYPT[0]
+                bin[3] = KDF_ALG_SCRYPT[1]
+                put_range(&mut bin, 6, salt)
+                put_le64(&mut bin, 38, opslimit)
+                put_le64(&mut bin, 46, memlimit)
+                let params = pick_scrypt_params(opslimit, memlimit)
+                    ?? return Err(.UnsupportedAlgorithm)
+                let stream = match kdf.scrypt(pw, salt, SEC_BODY_LEN, params) {
+                    Ok(s) => s,
+                    Err(_) => return Err(.Crypto),
+                }
+                defer stream.deinit()
+                xor_into(&mut body, stream.expose())
+            },
+            None => {
+                bin[2] = KDF_ALG_NONE[0]
+                bin[3] = KDF_ALG_NONE[1]
+            },
+        }
+        put_range(&mut bin, SEC_BODY_OFFSET, &body)
+
+        append_slice(out, UNTRUSTED_PREFIX)?
+        append_slice(out, comment)?
+        append_byte(out, 10)?
+        encode_b64(&bin, out)?
+        append_byte(out, 10)
+    }
+
+    /// Parses and (when `Sc`) decrypts a two-line `.key` file using `passphrase`.
+    pub fn parse_file(alloc: mem.Allocator, text: []u8, passphrase: []u8) MinisignError!SecretKey {
+        defer var raw = List(u8).init(alloc)
+        decode_sec_file(text, &mut raw)?
+        let bytes = raw.as_slice()
+        let encrypted = if eq2(bytes, 2, &KDF_ALG_SCRYPT) {
+            true
+        } else if eq2(bytes, 2, &KDF_ALG_NONE) {
+            false
+        } else {
+            return Err(.UnsupportedAlgorithm)
+        }
+
+        var body: [SEC_BODY_LEN]u8 = [0u8] ** SEC_BODY_LEN
+        defer ct.zero(&mut body)
+        copy_range(&mut body, bytes, SEC_BODY_OFFSET)
+
+        if encrypted {
+            var salt: [32]u8 = [0u8] ** 32
+            copy_range(&mut salt, bytes, 6)
+            let opslimit = get_le64(bytes, 38)
+            let memlimit = get_le64(bytes, 46)
+            let params = pick_scrypt_params(opslimit, memlimit) ?? return Err(.UnsupportedAlgorithm)
+            let stream = match kdf.scrypt(passphrase, &salt, SEC_BODY_LEN, params) {
+                Ok(s) => s,
+                Err(_) => return Err(.Crypto),
+            }
+            defer stream.deinit()
+            xor_into(&mut body, stream.expose())
+        }
+
+        var key_id: [8]u8 = [0u8] ** 8
+        var seed_buf: [32]u8 = [0u8] ** 32
+        var pk_buf: [32]u8 = [0u8] ** 32
+        var chk_got: [32]u8 = [0u8] ** 32
+        defer ct.zero(&mut seed_buf)
+        copy_range(&mut key_id, &body, 0)
+        copy_range(&mut seed_buf, &body, 8)
+        copy_range(&mut pk_buf, &body, 40)
+        copy_range(&mut chk_got, &body, 72)
+
+        let chk_want = key_checksum(&key_id, &seed_buf, &pk_buf)
+        if not ct.eq(chk_want.as_bytes(), &chk_got) {
+            return Err(if encrypted { .BadPassphrase } else { .InvalidFormat })
+        }
+
+        let seed = Secret(32).take(&mut seed_buf)
+        let kp = ed25519.Ed25519.from_seed(&seed)
+        let derived_pk = kp.public()
+        kp.deinit()
+        if not ct.eq(derived_pk.as_bytes(), &pk_buf) {
+            seed.deinit()
+            return Err(.InvalidFormat)
+        }
+        Ok(SecretKey { key_id: key_id, seed: seed, public_key: derived_pk })
+    }
+
+    /// Signs `data` with prehashed Ed25519 (`ED`, BLAKE2b-512) and appends the four-line `.minisig` to `out`.
+    pub fn sign(
+        self: &Self,
+        alloc: mem.Allocator,
+        data: []u8,
+        untrusted_comment: []u8,
+        trusted_comment: []u8,
+        out: &mut List(u8),
+    ) MinisignError!void {
+        check_single_line(untrusted_comment)?
+        check_single_line(trusted_comment)?
+        let digest = hash.blake2b(data)
+        let kp = ed25519.Ed25519.from_seed(&self.seed)
+        defer kp.deinit()
+        let sig = kp.sign(digest.as_bytes())
+
+        var sig_bin: [SIG_BIN_LEN]u8 = [0u8] ** SIG_BIN_LEN
+        sig_bin[0] = SIG_ALG_PREHASH[0]
+        sig_bin[1] = SIG_ALG_PREHASH[1]
+        put_range(&mut sig_bin, 2, &self.key_id)
+        put_range(&mut sig_bin, 10, &sig)
+
+        defer var global_msg = List(u8).init(alloc)
+        append_slice(&mut global_msg, &sig)?
+        append_slice(&mut global_msg, trusted_comment)?
+        let global_sig = kp.sign(global_msg.as_slice())
+
+        append_slice(out, UNTRUSTED_PREFIX)?
+        append_slice(out, untrusted_comment)?
+        append_byte(out, 10)?
+        encode_b64(&sig_bin, out)?
+        append_byte(out, 10)?
+        append_slice(out, TRUSTED_PREFIX)?
+        append_slice(out, trusted_comment)?
+        append_byte(out, 10)?
+        encode_b64(&global_sig, out)?
+        append_byte(out, 10)
+    }
+}
+
+/// Verifies a four-line `.minisig` signature (`sig_text`) over `data` against `pub_key`.
+/// Supports both prehashed (`ED`, BLAKE2b-512) and legacy (`Ed`) signatures; appends the verified
+/// trusted comment (without the `trusted comment: ` prefix) to `trusted_out`.
+pub fn verify(
+    alloc: mem.Allocator,
+    pub_key: &PublicKey,
+    data: []u8,
+    sig_text: []u8,
+    trusted_out: &mut List(u8),
+) MinisignError!void {
+    var pos: usize = 0
+    let line1 = next_line(sig_text, &mut pos) ?? return Err(.InvalidFormat)
+    let line2 = next_line(sig_text, &mut pos) ?? return Err(.InvalidFormat)
+    let line3 = next_line(sig_text, &mut pos) ?? return Err(.InvalidFormat)
+    let line4 = next_line(sig_text, &mut pos) ?? return Err(.InvalidFormat)
+    if not mem.starts_with(line1, UNTRUSTED_PREFIX) { return Err(.InvalidFormat) }
+    if not mem.starts_with(line3, TRUSTED_PREFIX) { return Err(.InvalidFormat) }
+
+    defer var sig_raw = List(u8).init(alloc)
+    decode_b64(line2, &mut sig_raw)?
+    let sig_bytes = sig_raw.as_slice()
+    if sig_bytes.len != SIG_BIN_LEN { return Err(.InvalidFormat) }
+
+    let prehashed = if eq2(sig_bytes, 0, &SIG_ALG_PREHASH) {
+        true
+    } else if eq2(sig_bytes, 0, &SIG_ALG_LEGACY) {
+        false
+    } else {
+        return Err(.UnsupportedAlgorithm)
+    }
+
+    var key_id: [8]u8 = [0u8] ** 8
+    copy_range(&mut key_id, sig_bytes, 2)
+    if not ct.eq(&key_id, &pub_key.key_id) { return Err(.KeyIdMismatch) }
+
+    var sig: ed25519.Ed25519Signature = [0u8] ** 64
+    copy_range(&mut sig, sig_bytes, 10)
+
+    defer var global_raw = List(u8).init(alloc)
+    decode_b64(line4, &mut global_raw)?
+    if global_raw.len() != GLOBAL_SIG_LEN { return Err(.InvalidFormat) }
+    var global_sig: ed25519.Ed25519Signature = [0u8] ** 64
+    copy_range(&mut global_sig, global_raw.as_slice(), 0)
+
+    if prehashed {
+        let digest = hash.blake2b(data)
+        if pub_key.key.verify(digest.as_bytes(), &sig).is_err() { return Err(.BadSignature) }
+    } else {
+        if pub_key.key.verify(data, &sig).is_err() { return Err(.BadSignature) }
+    }
+
+    let trusted = line3.slice(TRUSTED_PREFIX.len, line3.len) ?? ""
+    defer var global_msg = List(u8).init(alloc)
+    append_slice(&mut global_msg, &sig)?
+    append_slice(&mut global_msg, trusted)?
+    if pub_key.key.verify(global_msg.as_slice(), &global_sig).is_err() {
+        return Err(.BadGlobalSignature)
+    }
+    append_slice(trusted_out, trusted)
+}
+
+/// Maps libsodium / minisign `(opslimit, memlimit)` to RFC 7914 scrypt parameters (`pickparams`),
+/// returning `None` when the parameters are invalid or exceed `MAX_SCRYPT_MEM`.
+pub fn pick_scrypt_params(opslimit: u64, memlimit: u64) ?kdf.ScryptParams {
+    if opslimit == 0 or memlimit == 0 { return None }
+    let ops = if opslimit < 32768 { 32768u64 } else { opslimit }
+    let r: u64 = 8
+    var n_log2: u32 = 1
+    var p: u64 = 1
+
+    if ops < memlimit / 32 {
+        let max_n = ops / (r *% 4)
+        while n_log2 < 63 and (1u64 << (n_log2 & 63)) <= max_n / 2 { n_log2 +%= 1 }
+    } else {
+        let max_n = memlimit / (r *% 128)
+        if max_n < 2 { return None }
+        while n_log2 < 63 and (1u64 << (n_log2 & 63)) <= max_n / 2 { n_log2 +%= 1 }
+        let max_rp = (ops / 4) / (1u64 << (n_log2 & 63))
+        let max_rp_capped = if max_rp > 0x3fffffff { 0x3fffffffu64 } else { max_rp }
+        p = max_rp_capped / r
+        if p == 0 { p = 1 }
+    }
+
+    let params = kdf.ScryptParams {
+        n_log2: n_log2,
+        r: r.truncate(u32),
+        p: p.truncate(u32),
+        max_mem: MAX_SCRYPT_MEM,
+    }
+    let need = params.memory() ?? return None
+    if need > MAX_SCRYPT_MEM { return None }
+    Some(params)
+}
+
+// --- helpers ---
+
+fn decode_sec_file(text: []u8, out: &mut List(u8)) MinisignError!void {
+    var pos: usize = 0
+    let first = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
+    if not mem.starts_with(first, UNTRUSTED_PREFIX) { return Err(.InvalidFormat) }
+    let b64 = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
+    decode_b64(b64, out)?
+    let bytes = out.as_slice()
+    if bytes.len != SEC_BIN_LEN { return Err(.InvalidFormat) }
+    if not eq2(bytes, 0, &SIG_ALG_LEGACY) { return Err(.UnsupportedAlgorithm) }
+    if not eq2(bytes, 4, &CKSUM_ALG_BLAKE2B) { return Err(.UnsupportedAlgorithm) }
+    Ok()
+}
+
+fn key_checksum(key_id: &[8]u8, seed: &[32]u8, pk: &[32]u8) hash.Digest(32) {
+    var buf: [74]u8 = [0u8] ** 74
+    defer ct.zero(&mut buf)
+    buf[0] = SIG_ALG_LEGACY[0]
+    buf[1] = SIG_ALG_LEGACY[1]
+    put_range(&mut buf, 2, key_id)
+    put_range(&mut buf, 10, seed)
+    put_range(&mut buf, 42, pk)
+    hash.blake2b256(&buf)
+}
+
+fn check_single_line(s: []u8) MinisignError!void {
+    for b in s {
+        if b == 10 or b == 13 { return Err(.InvalidFormat) }
+    }
+    Ok()
+}
+
+fn xor_into(dst: []mut u8, stream: []u8) void {
+    for i in 0usize..dst.len {
+        let s = *(stream.get(i) ?? &0u8)
+        if dst.get_mut(i) is Some(b) { *b ^= s }
+    }
+}
+
+fn eq2(bytes: []u8, at: usize, want: &[2]u8) bool {
+    let a = *(bytes.get(at) ?? return false)
+    let b = *(bytes.get(at +% 1) ?? return false)
+    a == want[0] and b == want[1]
+}
+
+fn copy_range(dst: []mut u8, src: []u8, offset: usize) void {
+    for i in 0usize..dst.len {
+        let v = *(src.get(offset +% i) ?? &0u8)
+        if dst.get_mut(i) is Some(d) { *d = v }
+    }
+}
+
+fn put_range(dst: []mut u8, offset: usize, src: []u8) void {
+    for i in 0usize..src.len {
+        let v = *(src.get(i) ?? &0u8)
+        if dst.get_mut(offset +% i) is Some(d) { *d = v }
+    }
+}
+
+fn put_le64(dst: []mut u8, offset: usize, v: u64) void {
+    for i in 0usize..8 {
+        if dst.get_mut(offset +% i) is Some(d) {
+            *d = ((v >> ((i *% 8) & 63)) & 0xff).truncate(u8)
+        }
+    }
+}
+
+fn get_le64(src: []u8, offset: usize) u64 {
+    var v: u64 = 0
+    for i in 0usize..8 {
+        let b = *(src.get(offset +% i) ?? &0u8) as u64
+        v |= b << ((i *% 8) & 63)
+    }
+    v
+}
+
+fn next_line(text: []u8, pos: &mut usize) ?[]u8 {
+    if *pos >= text.len { return None }
+    let start = *pos
+    var end = start
+    while end < text.len and *(text.get(end) ?? &0u8) != 10 { end +%= 1 }
+    *pos = if end < text.len { end +% 1 } else { end }
+    let line = text.slice(start, end) ?? ""
+    Some(trim_cr(line))
+}
+
+fn trim_cr(line: []u8) []u8 {
+    if line.len > 0 and *(line.get(line.len -% 1) ?? &0u8) == 13 {
+        return line.slice(0, line.len -% 1) ?? line
+    }
+    line
+}
+
+fn trim_line(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b {
+        let c = *(s.get(a) ?? &0u8)
+        if c == 32 or c == 9 or c == 10 or c == 13 { a +%= 1 } else { break }
+    }
+    while b > a {
+        let c = *(s.get(b -% 1) ?? &0u8)
+        if c == 32 or c == 9 or c == 10 or c == 13 { b -%= 1 } else { break }
+    }
+    s.slice(a, b) ?? ""
+}
+
+fn decode_b64(text: []u8, out: &mut List(u8)) MinisignError!void {
+    match base64.decode(text, out, .Standard) {
+        Ok(_) => Ok(),
+        Err(.OutOfMemory) => Err(.Alloc),
+        Err(_) => Err(.InvalidFormat),
+    }
+}
+
+fn encode_b64(data: []u8, out: &mut List(u8)) MinisignError!void {
+    match base64.encode(data, out, .Standard) {
+        Ok(_) => Ok(),
+        Err(_) => Err(.Alloc),
+    }
+}
+
+fn append_slice(out: &mut List(u8), s: []u8) MinisignError!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(.Alloc),
+    }
+}
+
+fn append_byte(out: &mut List(u8), b: u8) MinisignError!void {
+    match out.push(b) {
+        Ok(_) => Ok(),
+        Err(_) => Err(.Alloc),
+    }
+}
+
+// --- tests ---
+
+test "pick_scrypt_params matches libsodium interactive, default and sensitive" {
+    if pick_scrypt_params(524288, 16777216) is Some(inter) {
+        testing.expect(inter.n_log2 == 14 and inter.r == 8 and inter.p == 1)?
+    } else {
+        testing.expect(false)?
+    }
+    if pick_scrypt_params(DEFAULT_OPSLIMIT, DEFAULT_MEMLIMIT) is Some(def) {
+        testing.expect(def.n_log2 == 15 and def.r == 8 and def.p == 1)?
+    } else {
+        testing.expect(false)?
+    }
+    if pick_scrypt_params(33554432, 1073741824) is Some(sens) {
+        testing.expect(sens.n_log2 == 20 and sens.r == 8 and sens.p == 1)?
+    } else {
+        testing.expect(false)?
+    }
+    testing.expect(pick_scrypt_params(0, 16777216).is_none())?
+    testing.expect(pick_scrypt_params(268435456, 8 * 1024 * 1024 * 1024).is_none())?
+}
+
+test "minisign key format, encryption, sign and verify round-trip" (alloc: mem.Allocator) {
+    let raw_seed: [32]u8 = [0x42u8] ** 32
+    let seed = Secret(32).from(&raw_seed)
+    defer seed.deinit()
+    let key_id: [_]u8 = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
+    let sk = SecretKey.from_seed_and_id(&seed, key_id)
+    defer sk.deinit()
+    let pk = sk.public()
+    let id_hex = pk.key_id_hex()
+    testing.expect_eq([]u8, "EFCDAB8967452301", &id_hex)?
+
+    // Public key file and raw base64 round-trip.
+    defer var pub_text = List(u8).init(alloc)
+    pk.format_file("charmi test key", &mut pub_text)?
+    let pk2 = PublicKey.parse_file(alloc, pub_text.as_slice())?
+    testing.expect(ct.eq(&pk.key_id, &pk2.key_id) and ct.eq(pk.key.as_bytes(), pk2.key.as_bytes()))?
+    defer var pub_b64 = List(u8).init(alloc)
+    pk.encode_base64(&mut pub_b64)?
+    testing.expect(mem.starts_with(pub_b64.as_slice(), "RW"))?
+    let pk3 = PublicKey.parse_base64(alloc, pub_b64.as_slice())?
+    testing.expect(ct.eq(pk.key.as_bytes(), pk3.key.as_bytes()))?
+
+    // Encrypted secret key round-trip (light scrypt params for fast unit test).
+    let salt: [32]u8 = [0x5au8] ** 32
+    defer var enc_text = List(u8).init(alloc)
+    sk.format_file_with_params(
+        Some("hunter2"),
+        &salt,
+        32768,
+        2 * 1024 * 1024,
+        "secret",
+        &mut enc_text,
+    )?
+    testing.expect(SecretKey.is_encrypted(alloc, enc_text.as_slice())?)?
+    let sk_enc = SecretKey.parse_file(alloc, enc_text.as_slice(), "hunter2")?
+    defer sk_enc.deinit()
+    testing.expect(ct.eq(sk_enc.public().key.as_bytes(), pk.key.as_bytes()))?
+    match SecretKey.parse_file(alloc, enc_text.as_slice(), "wrong") {
+        Ok(k) => {
+            k.deinit()
+            testing.expect(false)?
+        },
+        Err(e) => testing.expect(e is .BadPassphrase)?,
+    }
+
+    // Unencrypted secret key round-trip.
+    defer var plain_text = List(u8).init(alloc)
+    sk.format_file_with_params(None, &salt, 0, 0, "unencrypted", &mut plain_text)?
+    testing.expect(not SecretKey.is_encrypted(alloc, plain_text.as_slice())?)?
+    let sk_plain = SecretKey.parse_file(alloc, plain_text.as_slice(), "")?
+    defer sk_plain.deinit()
+    testing.expect(ct.eq(sk_plain.public().key.as_bytes(), pk.key.as_bytes()))?
+
+    // Sign and verify (prehashed ED).
+    let payload: []u8 = "hello reproducible tarball\n"
+    defer var sig_text = List(u8).init(alloc)
+    sk.sign(
+        alloc,
+        payload,
+        "signature from charmi package",
+        "timestamp:1700000000\tfile:app.tar.gz",
+        &mut sig_text,
+    )?
+    defer var trusted = List(u8).init(alloc)
+    verify(alloc, &pk, payload, sig_text.as_slice(), &mut trusted)?
+    testing.expect_eq([]u8, "timestamp:1700000000\tfile:app.tar.gz", trusted.as_slice())?
+
+    // Wrong payload is BadSignature.
+    defer var unused = List(u8).init(alloc)
+    testing.expect(
+        verify(alloc, &pk, "tampered", sig_text.as_slice(), &mut unused) is Err(.BadSignature),
+    )?
+
+    // Wrong key ID is KeyIdMismatch.
+    let other_pk = PublicKey { key_id: [0u8] ** 8, key: pk.key }
+    testing.expect(
+        verify(alloc, &other_pk, payload, sig_text.as_slice(), &mut unused) is Err(.KeyIdMismatch),
+    )?
+
+    // Tampered trusted comment is BadGlobalSignature.
+    defer var tampered_sig = List(u8).init(alloc)
+    tampered_sig.extend_from_slice(sig_text.as_slice())?
+    if mem.index_of_slice(u8, tampered_sig.as_slice(), "app.tar.gz") is Some(at) {
+        if tampered_sig.get_mut(at) is Some(b) { *b = 0x62 }  // 'a' -> 'b'
+    } else {
+        testing.expect(false)?
+    }
+    testing.expect(
+        verify(alloc, &pk, payload, tampered_sig.as_slice(), &mut unused) is Err(
+            .BadGlobalSignature
+        ),
+    )?
+}

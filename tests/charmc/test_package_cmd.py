@@ -625,5 +625,151 @@ class ReleaseLayoutTest(PackageCase):
                     self.assertIn(f"./usr/share/doc/charmi/{doc}", dnames)
 
 
+class SigningTest(PackageCase):
+    def _run_pkg(self, root: str, *args: str, stdin_text: str | None = None,
+                 extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [*_compiler.command(), "package", *args],
+            cwd=root,
+            env=env,
+            input=stdin_text,
+            stdin=subprocess.DEVNULL if stdin_text is None else None,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+        )
+
+    def test_keygen_sign_verify_reproducible_and_tamper(self) -> None:
+        root = self.project("signed")
+        pw_file = os.path.join(root, "pw.txt")
+        with open(pw_file, "w") as f:
+            f.write("s3cr3t-pass\n")
+
+        # keygen with passphrase file, 0600 permissions, refuse overwrite without --force.
+        r = self._run_pkg(root, "keygen", "--out", "release", "--passphrase-file", pw_file)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key_path = os.path.join(root, "release.key")
+        pub_path = os.path.join(root, "release.pub")
+        self.assertTrue(os.path.isfile(key_path))
+        self.assertTrue(os.path.isfile(pub_path))
+        self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+        pub_b64 = ""
+        for line in r.stdout.splitlines():
+            if line.startswith("public key: "):
+                pub_b64 = line.split("public key: ", 1)[1].strip()
+        self.assertTrue(pub_b64.startswith("RW"), r.stdout)
+
+        r_dup = self._run_pkg(root, "keygen", "--out", "release", "--passphrase-file", pw_file)
+        self.assertEqual(r_dup.returncode, 1)
+        self.assertIn("already exists", r_dup.stderr)
+
+        # Sign tarball, deb and SHA256SUMS.
+        r_pkg = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux", "--format", "deb",
+            "--sign", key_path, "--passphrase-file", pw_file,
+        )
+        self.assertEqual(r_pkg.returncode, 0, r_pkg.stderr)
+        tgz = self.archive(root)
+        deb = os.path.join(root, "target/package/greet_1.2.0_amd64.deb")
+        sums = os.path.join(root, "target/package/SHA256SUMS")
+        for f in (tgz, deb, sums):
+            self.assertTrue(os.path.isfile(f + ".minisig"), f + ".minisig")
+
+        # Verify with --pub and with raw --public-key.
+        rv1 = self._run_pkg(root, "verify", tgz, "--pub", pub_path)
+        self.assertEqual(rv1.returncode, 0, rv1.stderr)
+        self.assertIn(f"timestamp:{EPOCH}\tfile:{TOP}.tar.gz", rv1.stdout)
+        rv2 = self._run_pkg(root, "verify", deb, "--public-key", pub_b64)
+        self.assertEqual(rv2.returncode, 0, rv2.stderr)
+        rv3 = self._run_pkg(root, "verify", sums, "--pub", pub_path)
+        self.assertEqual(rv3.returncode, 0, rv3.stderr)
+
+        # Deterministic signatures with SOURCE_DATE_EPOCH.
+        first_sig = slurp(tgz + ".minisig", "rb")
+        r_pkg2 = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux", "--format", "deb",
+            "--sign", key_path, "--passphrase-file", pw_file,
+        )
+        self.assertEqual(r_pkg2.returncode, 0, r_pkg2.stderr)
+        self.assertEqual(first_sig, slurp(tgz + ".minisig", "rb"))
+
+        # Wrong passphrase is rejected.
+        bad_pw = os.path.join(root, "bad.txt")
+        with open(bad_pw, "w") as f:
+            f.write("wrong\n")
+        r_bad_pw = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux",
+            "--sign", key_path, "--passphrase-file", bad_pw,
+        )
+        self.assertEqual(r_bad_pw.returncode, 1)
+        self.assertIn("wrong passphrase", r_bad_pw.stderr)
+
+        # Passphrase via stdin prompt works.
+        r_stdin = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux",
+            "--sign", key_path, stdin_text="s3cr3t-pass\n",
+        )
+        self.assertEqual(r_stdin.returncode, 0, r_stdin.stderr)
+
+        # Tampered artifact fails verify.
+        data = bytearray(slurp(tgz, "rb"))
+        data[-1] ^= 0xFF
+        with open(tgz, "wb") as f:
+            f.write(data)
+        rv_bad = self._run_pkg(root, "verify", tgz, "--pub", pub_path)
+        self.assertEqual(rv_bad.returncode, 1)
+        self.assertIn("does not match", rv_bad.stderr)
+
+    def test_manifest_sign_key_unencrypted(self) -> None:
+        root = self.project("autosign", MANIFEST + '[package.dist]\nsign-key = "ci.key"\n')
+        r_kg = self._run_pkg(root, "keygen", "--out", "ci.key", "--no-passphrase")
+        self.assertEqual(r_kg.returncode, 0, r_kg.stderr)
+        r_pkg = self._run_pkg(root, "--prebuilt", self.elf, "--target", "x86_64-linux")
+        self.assertEqual(r_pkg.returncode, 0, r_pkg.stderr)
+        tgz = self.archive(root)
+        self.assertTrue(os.path.isfile(tgz + ".minisig"))
+        rv = self._run_pkg(root, "verify", tgz, "--pub", os.path.join(root, "ci.pub"))
+        self.assertEqual(rv.returncode, 0, rv.stderr)
+
+    def test_external_sign_hook_and_conflict(self) -> None:
+        manifest = (
+            MANIFEST
+            + '[package.dist]\nsign = "printf \'%s:%s\' \\"$SIGN_TOKEN\\" \\"{file}\\" > \\"{file}.extsig\\""\n'
+            + '[package.dist.hooks]\npass-env = ["SIGN_TOKEN"]\n'
+        )
+        root = self.project("hooked", manifest)
+        r = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux",
+            extra_env={"SIGN_TOKEN": "tok42"},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tgz = self.archive(root)
+        sums = os.path.join(root, "target/package/SHA256SUMS")
+        self.assertEqual(slurp(tgz + ".extsig"), f"tok42:target/package/{TOP}.tar.gz")
+        self.assertEqual(slurp(sums + ".extsig"), "tok42:target/package/SHA256SUMS")
+
+        # Conflict between external hook and --sign is refused.
+        r_conflict = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux", "--sign", "some.key",
+        )
+        self.assertEqual(r_conflict.returncode, 1)
+        self.assertIn("cannot use both", r_conflict.stderr)
+
+    @unittest.skipUnless(shutil.which("minisign"), "minisign not installed")
+    def test_minisign_cli_interop(self) -> None:
+        root = self.project("interop")
+        r_kg = self._run_pkg(root, "keygen", "--out", "rel", "--no-passphrase")
+        self.assertEqual(r_kg.returncode, 0, r_kg.stderr)
+        r_pkg = self._run_pkg(root, "--prebuilt", self.elf, "--target", "x86_64-linux", "--sign", "rel.key")
+        self.assertEqual(r_pkg.returncode, 0, r_pkg.stderr)
+        tgz = self.archive(root)
+        ms = subprocess.run(["minisign", "-V", "-p", "rel.pub", "-m", tgz], cwd=root,
+                            capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(ms.returncode, 0, ms.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

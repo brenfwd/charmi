@@ -22,26 +22,33 @@ import std.testing
 import tools.debpkg
 import tools.packagemeta
 import tools.packager
+import tools.packagesign
 import tools.pkgcmd
 import tools.sdunit
 
 pub const USAGE: []u8 =
     \\usage: charmi package [--target T]... [--all-targets] [--format F,..] [--prebuilt FILE]
+    \\                      [--sign KEYFILE] [--passphrase-file FILE]
+    \\       charmi package keygen [--out PATH] [--pub PATH] [--passphrase-file FILE | --no-passphrase]
+    \\       charmi package verify FILE [--pub FILE | --public-key BASE64] [--sig FILE]
     \\
     \\  Builds the package in release mode for each target (default: this host) and writes
     \\  target/package/NAME-VERSION-TARGET.tar.gz, NAME-VERSION-TARGET.tar.gz.sha256 and SHA256SUMS.
     \\  Run it at the package's root.  The archive is reproducible: entries sorted, mtime
     \\  SOURCE_DATE_EPOCH (else the HEAD commit's time, else 0), owner root, gzip without a name or time.
     \\
-    \\  --target T       x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos or a triple (repeatable)
-    \\  --all-targets    the targets of `[package.dist] targets`
-    \\  --format F,..    also write these formats (repeatable; adds to `[package.dist] formats`):
-    \\                   deb  NAME_VERSION_ARCH.deb for each Linux target, installing to /usr (etc/ to /etc,
-    \\                        as conffiles); no dpkg needed.  Fields from [package] name, version,
-    \\                        description, authors (the first is the Maintainer), homepage, and
-    \\                        `[package.dist.deb] recommends` / `suggests`; no Depends (binaries are static)
-    \\  --prebuilt FILE  package this executable for the one target instead of building it
-    \\  -h, --help       print this help and exit
+    \\  --target T              x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos or a triple (repeatable)
+    \\  --all-targets           the targets of `[package.dist] targets`
+    \\  --format F,..           also write these formats (repeatable; adds to `[package.dist] formats`):
+    \\                          deb  NAME_VERSION_ARCH.deb for each Linux target, installing to /usr (etc/ to /etc,
+    \\                               as conffiles); no dpkg needed.  Fields from [package] name, version,
+    \\                               description, authors (the first is the Maintainer), homepage, and
+    \\                               `[package.dist.deb] recommends` / `suggests`; no Depends (binaries are static)
+    \\  --prebuilt FILE         package this executable for the one target instead of building it
+    \\  --sign KEYFILE          sign each archive and SHA256SUMS with a minisign Ed25519 key (writes .minisig);
+    \\                          overrides `[package.dist] sign-key`
+    \\  --passphrase-file FILE  read the signing key passphrase from FILE (overrides `sign-passphrase-file`)
+    \\  -h, --help              print this help and exit
     \\
     \\  Inside the archive (top directory NAME-VERSION-TARGET/, or `[package.dist] name`): bin/NAME
     \\  (stripped on Linux unless `[package.dist] strip = false`); symlinks from `[package.dist] links`
@@ -53,7 +60,8 @@ pub const USAGE: []u8 =
     \\    post-link     = "CMD"   run on each linked binary ({binary}, {target}, {name}); may rewrite it
     \\    post-archive  = "CMD"   run on each archive ({archive}, {target}, {name})
     \\    pass-env      = ["VAR"] variables passed to hooks besides PATH and HOME
-    \\  Checksums are computed after the hooks.
+    \\  Signing (after checksums): `[package.dist] sign-key = "KEYFILE"` (minisign Ed25519; optional
+    \\  `sign-passphrase-file`) or `[package.dist] sign = "CMD {file}"` (external signer hook).
     \\
     \\  Services (charmi.toml `[package.service]`, every key optional): a Linux target gets
     \\  lib/systemd/system/NAME.service (DynamicUser, StateDirectory and working directory
@@ -98,6 +106,8 @@ const Run = struct {
 const Options = struct {
     all_targets: bool,
     prebuilt: ?[]u8,
+    sign_key: ?[]u8,
+    passphrase_file: ?[]u8,
 }
 
 fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
@@ -777,7 +787,11 @@ fn parse_args(
         // `--opt value` or `--opt=value`
         let eq_at = mem.index_of(u8, word, 61)
         let a = word.slice(0, eq_at ?? word.len) ?? word
-        if not (eq(a, "--target") or eq(a, "--prebuilt") or eq(a, "--format")) {
+        if not (eq(a, "--target") or
+            eq(a, "--prebuilt") or
+            eq(a, "--format") or
+            eq(a, "--sign") or
+            eq(a, "--passphrase-file")) {
             return Ok(Some(usage_error(env, "unknown option `", a, "`")))
         }
         var v = word.slice((eq_at ?? 0) +% 1, word.len) ?? ""
@@ -789,6 +803,10 @@ fn parse_args(
             wanted.push(v)?
         } else if eq(a, "--prebuilt") {
             opts.prebuilt = Some(v)
+        } else if eq(a, "--sign") {
+            opts.sign_key = Some(v)
+        } else if eq(a, "--passphrase-file") {
+            opts.passphrase_file = Some(v)
         } else {
             add_words(v, formats)?
         }
@@ -905,13 +923,38 @@ fn resolve_targets(
     wanted.sort()?
     Ok(wanted.dedup())
 }
+fn finish_outputs(env: &Env, run: &Run, opts: &Options, archives: []u8) Abort!u8 {
+    let chk_status = write_checksums(env, archives)?  // covers what the hooks left
+    if chk_status != 0 { return Ok(chk_status) }
+    let alloc = env.allocator()
+    defer var sums_path = List(u8).init(alloc)  // outlives `to_sign`, which borrows it
+    join(&mut sums_path, OUT_DIR, "/SHA256SUMS", "")?
+    defer var to_sign = List([]u8).init(alloc)
+    packagemeta.split_nul(archives, &mut to_sign)?
+    to_sign.push(sums_path.as_slice())?
+    packagesign.sign_artifacts(
+        env,
+        run.manifest,
+        run.name,
+        run.epoch,
+        opts.sign_key,
+        opts.passphrase_file,
+        to_sign.as_slice(),
+    )
+}
+
 /// `charmi package` (`argv` after the command): 0 done, 1 refused or failed, 2 usage.
 pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
+    if argv.get(0) is Some(sub) {
+        let rest = argv.slice(1, argv.len) ?? argv.slice(0, 0) ?? argv
+        if eq(*sub, "keygen") { return packagesign.keygen_main(env, rest) }
+        if eq(*sub, "verify") { return packagesign.verify_main(env, rest) }
+    }
     let alloc = env.allocator()
     defer var listed = List(u8).init(alloc)  // before `wanted`, which holds slices of it
     defer var words = List(u8).init(alloc)
     defer var wanted = List([]u8).init(alloc)
-    var opts = Options { all_targets: false, prebuilt: None }
+    var opts = Options { all_targets: false, prebuilt: None, sign_key: None, passphrase_file: None }
     if parse_args(env, argv, &mut opts, &mut wanted, &mut words)? is Some(status) {
         return Ok(status)
     }
@@ -956,7 +999,7 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
         let st = package_target(env, &run, *t, &mut archives)?
         if st != 0 { return Ok(st) }
     }
-    write_checksums(env, archives.as_slice())  // last: they cover what the hooks left
+    finish_outputs(env, &run, &opts, archives.as_slice())
 }
 
 test "target names" {
