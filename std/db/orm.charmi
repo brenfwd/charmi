@@ -56,7 +56,9 @@ import std.db.orm.list.bind_list
 import std.db.orm.list.list_arg
 import std.db.orm.parse
 import std.db.orm.rows
+import std.db.sql.dialect.Dialect
 import std.db.sql.lex
+import std.db.sql.sqlite as sql_sqlite
 import std.json
 import std.mem
 import std.mem.Allocator
@@ -836,7 +838,7 @@ fn text_param_code(prm: core.Param, arg: Token, ty: Tokens, St: Tokens, n: Token
     if prm.patch {
         return (
             decl,
-            quote { $arg: json_param.TextParam(?$ty, $V), },
+            quote { $arg: json_param.TextPatchParam($ty, $V), },
             quote { json_param.bind_text_patch($St, $ty, $V, c.alloc, &mut st, $n, $arg)?  },
             quote { json_param.text_arg(?$ty, $V, &$code), },
         )
@@ -883,14 +885,10 @@ fn params_code(p: &core.Parser, db: Tokens, St: Tokens) (Tokens, Tokens, Tokens,
             passed = passed.concat(ps)
             continue
         }
-        params = params.concat(if prm.patch { quote { $arg: ?$ty, } } else { quote { $arg: $ty, } })
-        binds = binds.concat(
-            if prm.patch {
-                quote { bind_patch($St, $ty, &mut st, $n, $arg)?  }
-            } else {
-                quote { bind($St, $ty, &mut st, $n, $arg)?  }
-            },
-        )
+        let (e, pr, b) = args.plain_param_code(prm, arg, ty, St, n)
+        elems = elems.concat(e)
+        params = params.concat(pr)
+        binds = binds.concat(b)
         passed = passed.concat(
             if prm.ty.kind == Kind.Any or args.is_int_param(prm) {
                 args.value_arg_code(prm)
@@ -958,8 +956,14 @@ fn mode_code(mode: Mode, Row: Token, St: Tokens, reads: Tokens, inits: Tokens) (
 /// The code of a statement macro: a row struct, a function that prepares (once per connection), binds,
 /// steps and decodes, and its call.  `conn` is code for the driver's `&mut Conn`; `db_type` names the
 /// database type; `row` is the caller's row type, or empty.
+/// The SQL dialect of driver `D`: `D.DIALECT` when the driver declares one, else SQLite's default.
+pub fn driver_dialect(comptime D: type) Dialect {
+    comptime if D.has("DIALECT") { D.DIALECT } else { sql_sqlite.DIALECT }
+}
+
 pub fn statement_code(
     comptime S: type,
+    comptime d: Dialect,
     comptime db_type: Tokens,
     comptime conn: Tokens,
     comptime q: Tokens,
@@ -967,9 +971,9 @@ pub fn statement_code(
     comptime row: Tokens,
 ) Tokens {
     let p = if mode == Mode.Scalar {
-        parse.scalar_statement(describe(S), q)
+        parse.scalar_statement_with(describe(S), d, q)
     } else {
-        parse.statement(describe(S), q)
+        parse.statement_with(describe(S), d, q)
     }
     check_mode(&p, mode)
     // `Self` means the generated structs inside them: name the database type through a constant first.
@@ -1113,29 +1117,48 @@ fn check_mode(p: &core.Parser, mode: Mode) {
     }
 }
 
+fn stmt_for(
+    comptime S: type,
+    comptime d: Dialect,
+    comptime self: Ast(.Expr),
+    comptime q: Tokens,
+    comptime mode: Mode,
+    comptime row: Tokens,
+) Tokens {
+    statement_code(S, d, quote { Self }, quote { ($self).connection() }, q, mode, row)
+}
+
+/// The SQL `q` renders to in dialect `d`, as a string constant (what the macros prepare).
+pub fn sql_text_with(comptime S: type, comptime d: Dialect, comptime q: Tokens) Tokens {
+    let p = parse.statement_with(describe(S), d, q)
+    meta.lit(p.sql)
+}
+
 /// The SQL `q` renders to, as a string constant (what the macros prepare).
 pub fn sql_text(comptime S: type, comptime q: Tokens) Tokens {
-    let p = parse.statement(describe(S), q)
-    meta.lit(p.sql)
+    sql_text_with(S, sql_sqlite.DIALECT, q)
 }
 
 // ---------------------------------------------------------------------------
 // Databases and transactions
 
 /// A database of the tables `S` (a struct whose fields are the tables and views): a linear connection,
-/// closed by `close()`.  `D` is the driver (`std.db`; SQLite is `sqlite.Driver` of `std.db.sqlite`).
+/// closed by `close()`.  `D` is the driver (`std.db`; SQLite is `sqlite.Driver` of `std.db.sqlite`, or
+/// `sqlite.Driver.with_dialect(..)`).
 pub fn Database(comptime S: type, comptime D: type) type {
     comptime sdb.check_driver(D)
     linear struct {
         conn: D.Conn,
 
         pub const Driver = D
+        /// The SQL dialect this database checks and renders statements against (`D.DIALECT`).
+        pub const DIALECT: Dialect = driver_dialect(D)
         /// The schema struct (`struct { pub users: User, .. }`): the language server reads its tables and
         /// columns from it to complete and explain the SQL of the statement macros.
         pub const Tables = S
         pub const SCHEMA: Schema = describe(S)
         /// The schema's DDL (tables, indexes, views), NUL-terminated: what `create_tables` runs.
-        pub const CREATE: []u8 = create_sql(S)
+        pub const CREATE: []u8 = ddl.create_sql_with(S, Self.DIALECT)
 
         /// Opens the database at `path` (SQLite: a file name; `":memory:"`: in memory).
         pub fn open(alloc: Allocator, path: []u8) DbError!Self {
@@ -1162,77 +1185,35 @@ pub fn Database(comptime S: type, comptime D: type) type {
 
         /// `db.query { SELECT .. }`: every row, as a `List` of a struct with one field per result column.
         pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                q,
-                Mode.Rows,
-                quote {},
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Rows, quote {})
         }
 
         /// `db.query_as(Row, { SELECT .. })`: every row as the caller's struct `Row` (a field per column).
         pub fn query_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, ROW_FORM)
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                a.1,
-                Mode.Rows,
-                a.0,
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Rows, a.0)
         }
 
         /// `db.first { .. }`: the first row, or None.
         pub fn first(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                q,
-                Mode.First,
-                quote {},
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.First, quote {})
         }
 
         /// `db.first_as(Row, { .. })`: the first row as the caller's struct, or None.
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, ROW_FORM)
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                a.1,
-                Mode.FirstAs,
-                a.0,
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.FirstAs, a.0)
         }
 
         /// `db.scalar(T, { SELECT .. })`: the single column of the first row as `T` (`?T` or `OneRow(T)`).
         pub fn scalar(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, "db.scalar(T, { SELECT .. })")
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                a.1,
-                Mode.Scalar,
-                a.0,
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Scalar, a.0)
         }
 
         /// `db.exec { UPDATE .. }`: runs an INSERT, UPDATE or DELETE; the number of rows it changed.
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                q,
-                Mode.Exec,
-                quote {},
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Exec, quote {})
         }
 
         /// `Db.sql { .. }`: the SQL a statement macro would prepare.
@@ -1258,6 +1239,8 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
         tx: D.Tx,
 
         pub const Driver = D
+        /// The SQL dialect this transaction checks and renders statements against (`D.DIALECT`).
+        pub const DIALECT: Dialect = driver_dialect(D)
         /// The schema struct, as `Database(S, D).Tables` (the language server's SQL completion reads it).
         pub const Tables = S
 
@@ -1268,72 +1251,30 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
         }
 
         pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                q,
-                Mode.Rows,
-                quote {},
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Rows, quote {})
         }
 
         pub fn query_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, ROW_FORM)
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                a.1,
-                Mode.Rows,
-                a.0,
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Rows, a.0)
         }
 
         pub fn first(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                q,
-                Mode.First,
-                quote {},
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.First, quote {})
         }
 
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, ROW_FORM)
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                a.1,
-                Mode.FirstAs,
-                a.0,
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.FirstAs, a.0)
         }
 
         pub fn scalar(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, "tx.scalar(T, { SELECT .. })")
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                a.1,
-                Mode.Scalar,
-                a.0,
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Scalar, a.0)
         }
 
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            statement_code(
-                Self.Tables,
-                quote { Self },
-                quote { ($self).connection() },
-                q,
-                Mode.Exec,
-                quote {},
-            )
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Exec, quote {})
         }
 
         /// Makes the transaction's changes permanent.  If that fails, the changes are rolled back and the

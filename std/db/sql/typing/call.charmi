@@ -27,12 +27,12 @@ import std.db.sql.lex.Tk
 import std.db.sql.lex.Tok
 import std.db.sql.lex.did_you_mean
 import std.db.sql.scope.min_len
+import std.db.sql.signature
 import std.db.sql.signature.FnSig
 import std.db.sql.signature.MANY
 import std.db.sql.signature.Nulls
 import std.db.sql.signature.Rule
 import std.db.sql.signature.window_only
-import std.db.sql.sqlite
 import std.db.sql.typing.at
 import std.db.sql.typing.expr
 import std.db.sql.typing.first
@@ -60,7 +60,7 @@ const OVER_BEFORE_DEF: usize = 2
 /// signature; the result's type.
 pub fn call(p: &mut Parser, t: Ast, n: usize) Ty {
     let name = first(t, t.kid(n, ast.KID))
-    let g = find_fn(name)
+    let g = find_fn(p, name)
     emit(p, cat(name.up, "(", ""))
     let distinct = t.has(n, ast.DISTINCT)
     if distinct { emit(p, "DISTINCT ") }
@@ -379,12 +379,31 @@ fn filter_clause(p: &mut Parser, t: Ast, cond: usize) {
 // ---------------------------------------------------------------------------
 // The dialect's signatures applied
 
-/// The function `name` calls, from the dialect's function table (SQLite's: std.db.sql.sqlite.functions).
-pub fn find_fn(name: Tok) FnSig {
-    let d = sqlite.DIALECT
+/// The function `name` calls, from the parser's dialect function table.
+pub fn find_fn(p: &Parser, name: Tok) FnSig {
+    let d = p.dialect
     if dialect.function(d, name.text) is Some(f) { return f }
+    if signature.find(d.functions, name.text) is Some(f) {
+        let msg = if f.since == dialect.NEVER {
+            cat("`", name.text, cat("` is not in ", d.name, ""))
+        } else {
+            text.fmt(
+                "`{}` needs {} {}, and this dialect is {} {}",
+                (
+                    name.text,
+                    d.name,
+                    dialect.version_text(f.since),
+                    d.name,
+                    dialect.version_text(d.version),
+                ),
+            )
+        }
+        fail(name.span, msg, "upgrade the dialect version or use a function this dialect supports")
+    }
     var names = list.List([]u8).init()
-    for f in d.functions { names.push(f.name) }
+    for f in d.functions {
+        if d.version >= f.since { names.push(f.name) }
+    }
     fail(
         name.span,
         cat("unknown SQL function `", name.text, "`"),
@@ -466,13 +485,14 @@ pub fn arg_expect(p: &Parser, g: FnSig, i: usize, outer: ?Ty) ?Ty {
 
 /// The kind argument `i`'s letter in `g.args` names, as an expectation (None for `A`).
 /// The kind a letter of a signature's argument pattern names (std.db.sql.signature `FnSig`): `T` and `N` text (a
-/// date's time value also takes a number), `I` integer, `R` number, `B` condition, `A` anything.
+/// date's time value also takes a number), `I` integer, `R` number, `B` condition, `L` blob, `A` anything.
 fn letter_kind(c: u8) Kind {
     match c {
         b'T' | b'N' => Kind.Text,
         b'I' => Kind.Int,
         b'R' => Kind.Real,
         b'B' => Kind.Bool,
+        b'L' => Kind.Blob,
         _ => Kind.Any,
     }
 }
@@ -498,7 +518,13 @@ pub fn check_arg(p: &mut Parser, g: FnSig, i: usize, ty: Ty, at: Span, name: Tok
     if c == b'N' and (ty.kind == Kind.Int or ty.kind == Kind.Real) { return }
     settle_kind(p, ty, k)
     let numeric = ty.kind == Kind.Int or ty.kind == Kind.Real or ty.kind == Kind.Bool
-    let wrong = if k == Kind.Text { numeric } else { ty.kind == Kind.Text }
+    let wrong = if k == Kind.Blob {
+        ty.kind != Kind.Blob and ty.kind != Kind.Any and ty.kind != Kind.Null
+    } else if k == Kind.Text {
+        numeric or ty.kind == Kind.Blob
+    } else {
+        ty.kind == Kind.Text or ty.kind == Kind.Blob
+    }
     if wrong {
         let want = if k == Kind.Real { "a number" } else { kind_name(k) }
         fail(
