@@ -11,6 +11,7 @@
 
 import build.inputs
 import build.manifest_edit
+import build.toolchain
 import diagnostics.Abort
 import std.collections.List
 import std.env.Env
@@ -25,6 +26,7 @@ import tools.packagemeta
 import tools.packager
 import tools.packagesign
 import tools.pkgcmd
+import tools.readmetext
 import tools.sdunit
 
 pub const USAGE: []u8 =
@@ -49,6 +51,8 @@ pub const USAGE: []u8 =
     \\  --sign KEYFILE          sign each archive and SHA256SUMS with a minisign Ed25519 key (writes .minisig);
     \\                          overrides `[package.dist] sign-key`
     \\  --passphrase-file FILE  read the signing key passphrase from FILE (overrides `sign-passphrase-file`)
+    \\  --allow-toolchain-mismatch
+    \\                          package although the workspace `toolchain` pin is not this charmi (an error otherwise)
     \\  -h, --help              print this help and exit
     \\
     \\  Inside the archive (top directory NAME-VERSION-TARGET/, or `[package.dist] name`): bin/NAME
@@ -81,6 +85,9 @@ const LICENSE_PREFIXES: [_][]u8 = ["LICENSE", "COPYING", "NOTICE"]
 const DOC_PREFIX: []u8 = "share/doc/"
 const HOOK_PATH: [_][]u8 = ["package", "dist", "hooks"]
 const COMPLETIONS_PATH: [_][]u8 = ["package", "dist", "completions"]
+/// The `@cli.app` text the build leaves in `share/doc/NAME/` for the packager: read, never staged.
+const ABOUT_FILE: []u8 = ".about"
+const MAX_SYNOPSIS: usize = 80
 const STRIP_PATH: [_][]u8 = ["package", "dist", "strip"]
 const LINKS_PATH: [_][]u8 = ["package", "dist", "links"]
 const COMPLETION_DIRS: [_][]u8 = ["share/bash-completion/", "share/zsh/", "share/fish/"]
@@ -110,6 +117,7 @@ const Options = struct {
     prebuilt: ?[]u8,
     sign_key: ?[]u8,
     passphrase_file: ?[]u8,
+    allow_toolchain_mismatch: bool,
 }
 
 fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
@@ -243,7 +251,13 @@ fn stage_dir(
     defer var items = List([]u8).init(env.allocator())
     packagemeta.split_nul(names.as_slice(), &mut items)?
     for n in items.iter() {
-        if eq(*n, ".") or eq(*n, "..") or eq(*n, "") or eq(*n, ARTIFACTS_MANIFEST) { continue }
+        if eq(*n, ".") or
+            eq(*n, "..") or
+            eq(*n, "") or
+            eq(*n, ARTIFACTS_MANIFEST) or
+            eq(*n, ABOUT_FILE) {
+            continue
+        }
         defer var full = List(u8).init(env.allocator())
         join(&mut full, dir, "/", *n)?
         defer var rel = List(u8).init(env.allocator())
@@ -736,7 +750,13 @@ fn make_binary(env: &Env, run: &Run, tgt: []u8, path: []u8, art: []u8) Abort!boo
 /// Packages `tgt`; the archive's path goes to `archive`.  The exit status: 0 done, 1 failed.
 /// Builds `tgt` and stages its files into `st`: the binary (after the post-link hook and the static check), the
 /// artifacts and the docs.  The exit status: 0 staged, else refused or failed (reported).
-fn stage_target(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!u8 {
+fn stage_target(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    st: &mut packager.Staging,
+    long: &mut List(u8),
+) Abort!u8 {
     let alloc = env.allocator()
     defer var work = List(u8).init(alloc)
     join(&mut work, OUT_DIR, "/work/", tgt)?
@@ -780,6 +800,9 @@ fn stage_target(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abor
     if docs_st != 0 { return Ok(docs_st) }
     let links_st = stage_links(env, run, tgt, st)?
     if links_st != 0 { return Ok(links_st) }
+    if run.formats.deb and debpkg.arch_of(tgt).is_some() {
+        long_description(env, run, art_dir.as_slice(), long)?
+    }
     for it in st.items.iter() {
         let p = st.path_of(it)
         if packager.is_shared_library_name(p) {
@@ -854,7 +877,35 @@ fn deb_control(env: &Env, run: &Run, name: &mut List(u8), version: &mut List(u8)
     )
 }
 
-fn control_of(run: &Run, name: []u8, version: []u8, arch: []u8) debpkg.Control {
+/// The extended description of the .deb into `out`: `[package.dist.deb] long-description`, else the text the
+/// build left in `ART/share/doc/NAME/.about` (the `@cli.app` struct's help), else the README's opening prose.
+/// Nothing found: a note.
+fn long_description(env: &Env, run: &Run, art_dir: []u8, out: &mut List(u8)) Abort!void {
+    if run.meta.long_description.len() > 0 {
+        return Ok(out.extend_from_slice(run.meta.long_description.as_slice())?)
+    }
+    defer var about = List(u8).init(env.allocator())
+    join(&mut about, art_dir, "/share/doc/", run.name)?
+    join(&mut about, "/", ABOUT_FILE, "")?
+    if read_bytes(env, about.as_slice()) is Some(text) {
+        defer text.deinit()
+        return Ok(out.extend_from_slice(text.as_slice())?)
+    }
+    for readme in ["README.md", "README"] {
+        if read_bytes(env, readme) is Some(md) {
+            defer md.deinit()
+            readmetext.extract(md.as_slice(), out)?
+            if out.len() > 0 { return Ok() }
+        }
+    }
+    var e = env.stderr()
+    let _ = e.write_all(
+        "note: the .deb has no extended description: document the @cli.app struct or add a README\n",
+    )
+    Ok()
+}
+
+fn control_of(run: &Run, name: []u8, version: []u8, arch: []u8, long: []u8) debpkg.Control {
     let meta = run.meta
     debpkg.Control {
         name: name,
@@ -862,6 +913,7 @@ fn control_of(run: &Run, name: []u8, version: []u8, arch: []u8) debpkg.Control {
         arch: arch,
         maintainer: meta.maintainer.as_slice(),
         description: meta.description.as_slice(),
+        long_description: long,
         homepage: meta.homepage.as_slice(),
         recommends: meta.recommends.as_slice(),
         suggests: meta.suggests.as_slice(),
@@ -890,6 +942,7 @@ fn write_deb(
     run: &Run,
     tgt: []u8,
     st: &packager.Staging,
+    long: []u8,
     archives: &mut List(u8),
 ) Abort!u8 {
     let arch = debpkg.arch_of(tgt) ?? {
@@ -925,7 +978,7 @@ fn write_deb(
             ),
         )
     }
-    let control = control_of(run, name.as_slice(), version.as_slice(), arch)
+    let control = control_of(run, name.as_slice(), version.as_slice(), arch, long)
     defer var copyright = List(u8).init(alloc)
     debpkg.copyright_text(
         &control,
@@ -950,11 +1003,12 @@ fn write_deb(
 /// Packages one target in every asked format; appends each artifact's path and a NUL to `archives`.
 fn package_target(env: &Env, run: &Run, tgt: []u8, archives: &mut List(u8)) Abort!u8 {
     defer var st = packager.Staging.init(env.allocator())
-    let staged = stage_target(env, run, tgt, &mut st)?
+    defer var long = List(u8).init(env.allocator())
+    let staged = stage_target(env, run, tgt, &mut st, &mut long)?
     if staged != 0 { return Ok(staged) }
     let tarball = write_tarball(env, run, tgt, &st, archives)?
     if tarball != 0 or not run.formats.deb { return Ok(tarball) }
-    write_deb(env, run, tgt, &st, archives)
+    write_deb(env, run, tgt, &st, long.as_slice(), archives)
 }
 
 /// Writes the `.sha256` sidecar for the archive at `path`.
@@ -998,6 +1052,10 @@ fn parse_args(
         }
         if eq(word, "--all-targets") {
             opts.all_targets = true
+            continue
+        }
+        if eq(word, "--allow-toolchain-mismatch") {
+            opts.allow_toolchain_mismatch = true
             continue
         }
         // `--opt value` or `--opt=value`
@@ -1094,6 +1152,12 @@ fn write_checksums(env: &Env, archives: []u8) Abort!u8 {
 /// Notes once when a .deb will be written whose Maintainer has no `<email>` (the default, or a bare name).
 fn note_deb_defaults(env: &Env, meta: &packagemeta.Meta, targets: [][]u8) void {
     let maintainer = meta.maintainer.as_slice()
+    if meta.description.len() > MAX_SYNOPSIS {
+        var w = env.stderr()
+        let _ = w.write_all(
+            "warning: `[package] description` is over 80 bytes\n  = help: keep it to one short line; the long text comes from the @cli.app doc or README\n",
+        )
+    }
     if mem.index_of(u8, maintainer, 60).is_some() { return }  // has `<email>`
     var linux = false
     for t in targets {
@@ -1222,6 +1286,28 @@ fn check_targets(env: &Env, opts: &Options, wanted: [][]u8) Abort!u8 {
     Ok(0)
 }
 
+fn no_options() Options {
+    Options {
+        all_targets: false,
+        prebuilt: None,
+        sign_key: None,
+        passphrase_file: None,
+        allow_toolchain_mismatch: false
+    }
+}
+
+// The command line, then the toolchain pin; Some(status) ends the command.
+fn parse_and_gate(
+    env: &Env,
+    argv: [][]u8,
+    opts: &mut Options,
+    wanted: &mut List([]u8),
+    formats: &mut List(u8),
+) Abort!?u8 {
+    if parse_args(env, argv, opts, wanted, formats)? is Some(status) { return Ok(Some(status)) }
+    toolchain.package_gate(env, opts.allow_toolchain_mismatch)
+}
+
 /// `charmi package` (`argv` after the command): 0 done, 1 refused or failed, 2 usage.
 pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     if argv.get(0) is Some(sub) {
@@ -1233,8 +1319,8 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     defer var listed = List(u8).init(alloc)  // before `wanted`, which holds slices of it
     defer var words = List(u8).init(alloc)
     defer var wanted = List([]u8).init(alloc)
-    var opts = Options { all_targets: false, prebuilt: None, sign_key: None, passphrase_file: None }
-    if parse_args(env, argv, &mut opts, &mut wanted, &mut words)? is Some(status) {
+    var opts = no_options()
+    if parse_and_gate(env, argv, &mut opts, &mut wanted, &mut words)? is Some(status) {
         return Ok(status)
     }
     var manifest = match env.fs().read_file(alloc, "charmi.toml") {
