@@ -30,6 +30,7 @@ import std.cli.group_prefix
 import std.cli.head
 import std.cli.is_list
 import std.cli.kebab_variant
+import std.cli.mid
 import std.cli.name_eq
 import std.cli.put
 import std.cli.spec
@@ -234,6 +235,9 @@ pub(package) fn places(
             text.fmt("give `{}`, or set", shown)
         }
         if a.env is Some(v) { s = text.fmt("{} the environment variable `{}`", (s, v)) }
+        if is_secret(F, a) and a.env is Some(v) {
+            s = text.fmt("{} (or the systemd credential `{}`)", (s, credential_of(v)))
+        }
         if key.len > 0 {
             s = text.fmt(
                 "{}{} `{}` in the config file",
@@ -339,6 +343,211 @@ pub(package) fn read_or_exit(env: &Env, path: []u8, alloc: Allocator) []u8 {
             let _ = err.print("error: cannot read the config file `{}`\n", path)
             process.exit(CONFIG_EXIT)
         },
+    }
+}
+
+// -- systemd credentials ------------------------------------------------------------------
+//
+// A secret setting is also read from a systemd credential, before its
+// variable: `$CREDENTIALS_DIRECTORY/NAME`, NAME the variable in lower case
+// (`GEMINI_API_KEY` is `gemini_api_key`), else `APP.NAME` with the variable's
+// `PREFIX_` left out (`fridgie.gemini_api_key`: `ImportCredential=fridgie.*`
+// keeps the prefix).  A credential that is not there falls through to the
+// variable; an empty or unreadable one is an error naming it.
+
+/// The variable systemd sets to the directory of a service's credentials.
+const CREDENTIALS_DIRECTORY: []u8 = "CREDENTIALS_DIRECTORY"
+/// How a value from a credential says where it came from: `credential NAME`.
+pub(package) const CREDENTIAL_FROM: []u8 = "credential "
+const CREDENTIAL_HELP: []u8 =
+    "  = help: systemd passes it from /etc/credstore or /etc/credstore.encrypted: fill the file, or remove it to use the variable\n"
+
+/// What reading a secret's credential found.
+pub(package) const CredentialState = enum { Read, Empty, Unreadable }
+
+// A record's state byte, in the order of `CredentialState`.
+const STATE_BYTES: []u8 = "reu"
+// The width of a record's decimal length.
+const LEN_DIGITS: usize = 10
+
+/// A secret's systemd credential, read before the values are (a view of the
+/// records `read_credentials` keeps in the arena).
+pub(package) const Credential = struct {
+    /// The variable the secret is also read from (`GEMINI_API_KEY`): what `pick` looks it up by.
+    pub(package) var_name: []u8,
+    /// `credential NAME`: where the value came from, for `--print-config` and errors.
+    pub(package) from: []u8,
+    /// The file's bytes without one trailing newline (`echo KEY | systemd-creds ..` writes one).
+    pub(package) text: []u8,
+    pub(package) state: CredentialState,
+}
+
+const LOWER = "abcdefghijklmnopqrstuvwxyz"
+
+// `GEMINI_API_KEY` as `gemini_api_key`, at compile time.
+fn lower(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for i in 0..s.len {
+            let c = s[i]
+            out = if c >= b'A' and c <= b'Z' {
+                text.concat(out, LOWER[(c -% b'A') as usize..(c -% b'A') as usize +% 1])
+            } else {
+                text.concat(out, s[i..i +% 1])
+            }
+        }
+        out
+    }
+}
+
+/// The credential a secret read from the variable `v` is given as: `v` in lower case.
+pub(package) fn credential_of(comptime v: []u8) []u8 { comptime { lower(v) } }
+
+// The credential of the variable `v` under the program's name: `APP.NAME`,
+// the variable's `PREFIX_` left out (`FRIDGIE_TOKEN` is `fridgie.token`).
+pub(package) fn app_credential_of(comptime T: type, comptime v: []u8) []u8 {
+    comptime {
+        let start = text.concat(prefix_of(T), "_")
+        let rest = if v.len > start.len and v[0..start.len] == start {
+            v[start.len..v.len]
+        } else {
+            v
+        }
+        text.concat(text.concat(name_of(T), "."), lower(rest))
+    }
+}
+
+// Each secret of `G` (in the program `R`) that has a variable, a line
+// `VAR\tNAME\tAPP.NAME\n`: the variable and the two credentials it may be.
+pub(package) fn credential_table(comptime R: type, comptime G: type, comptime prefix: []u8) []u8 {
+    comptime {
+        var s: []u8 = ""
+        comptime for f in G.fields {
+            comptime if spec(G, f.name).flatten {
+                s = text.concat(s, credential_table(R, f.ty, group_prefix(prefix, G, f.name)))
+            } else if is_secret(f.ty, spec(G, f.name)) and
+                setting(R, prefix, G, f.name).env.is_some() {
+                let v = setting(R, prefix, G, f.name).env ?? ""
+                s = text.fmt("{}{}\t{}\t{}\n", (s, v, credential_of(v), app_credential_of(R, v)))
+            }
+        }
+        s
+    }
+}
+
+/// The credentials of `T`'s secrets that are in `$CREDENTIALS_DIRECTORY`, in
+/// `alloc` (the arena), as records `credential_for` reads; none without the
+/// variable.  A record is `VAR\tSTATE\tcredential NAME\tLEN\n` and LEN bytes.
+pub(package) fn read_credentials(comptime T: type, env: &Env, alloc: Allocator) []u8 {
+    var found = List(u8).init(alloc)
+    let table = comptime if T.kind_of == .Struct { credential_table(T, T, "") } else { "" }
+    let dir = env.vars().get(CREDENTIALS_DIRECTORY) ?? ""
+    var rest = if dir.len > 0 { table } else { "" }
+    loop {
+        let end = mem.index_of(u8, rest, b'\n') ?? break
+        let line = head(rest, end)
+        rest = tail(rest, end +% 1)
+        let tab = mem.index_of(u8, line, b'\t') ?? continue
+        let names = tail(line, tab +% 1)
+        let second = mem.index_of(u8, names, b'\t') ?? continue
+        for name in [head(names, second), tail(names, second +% 1)] {
+            if read_credential(env, alloc, dir, head(line, tab), name) is Some(c) {
+                // out of memory: the secret falls through to its variable
+                let _ = put_record(&mut found, &c)
+                break
+            }
+        }
+    }
+    kept(found)
+}
+
+// Appends the record of `c` to `out`.
+fn put_record(out: &mut List(u8), c: &Credential) mem.AllocError!void {
+    var digits: [10]u8 = [b'0'] ** 10
+    var n = c.text.len
+    var i = LEN_DIGITS
+    while i > 0 and n > 0 {
+        i -%= 1
+        digits[i] = b'0' +% (n % 10).truncate(u8)
+        n = n / 10
+    }
+    let state = mid(STATE_BYTES, c.state as usize, c.state as usize +% 1)
+    for part in [
+        c.var_name,
+        "\t",
+        state,
+        "\t",
+        c.from,
+        "\t",
+        digits.slice(0, LEN_DIGITS) ?? "",
+        "\n",
+        c.text,
+    ] {
+        out.extend_from_slice(part)?
+    }
+    Ok()
+}
+
+// The credential `dir/name` of the variable `var_name`, or None when there is no such file.
+fn read_credential(env: &Env, alloc: Allocator, dir: []u8, var_name: []u8, name: []u8) ?Credential {
+    let path = joined(alloc, dir, "/", name)
+    if path.len == 0 or not env.fs().exists(path) { return None }
+    let from = joined(alloc, CREDENTIAL_FROM, name, "")
+    let (got, state) = match env.fs().read_file(alloc, path) {
+        Ok(list) => {
+            let t = without_newline(kept(list))
+            (t, if t.len == 0 { CredentialState.Empty } else { CredentialState.Read })
+        },
+        Err(_) => ("", CredentialState.Unreadable),
+    }
+    Some(Credential { var_name: var_name, from: from, text: got, state: state })
+}
+
+// `t` without one trailing `\n` (or `\r\n`).
+fn without_newline(t: []u8) []u8 {
+    var n = t.len
+    if n > 0 and byte(t, n -% 1) == b'\n' { n -%= 1 }
+    if n > 0 and byte(t, n -% 1) == b'\r' { n -%= 1 }
+    head(t, n)
+}
+
+const CRED_VAR: usize = 0
+const CRED_STATE: usize = 1
+const CRED_FROM: usize = 2
+const CRED_LEN: usize = 3
+
+/// The credential read for the variable `var_name`, if any, from the records
+/// of `read_credentials`.
+pub(package) fn credential_for(records: []u8, var_name: []u8) ?Credential {
+    var rest = records
+    loop {
+        let end = mem.index_of(u8, rest, b'\n') ?? return None
+        var fields: [4][]u8 = [""] ** 4
+        var from: usize = 0
+        var k: usize = 0
+        for i in 0..end +% 1 {
+            if i == end or byte(rest, i) == b'\t' {
+                if k < 4 { fields[k] = mid(rest, from, i) }
+                k +%= 1
+                from = i +% 1
+            }
+        }
+        var len: usize = 0
+        for d in fields[CRED_LEN] { len = len *% 10 +% (d -% b'0') as usize }
+        let text_ = mid(rest, end +% 1, end +% 1 +% len)
+        rest = tail(rest, end +% 1 +% len)
+        if fields[CRED_VAR] != var_name { continue }
+        let state = match byte(fields[CRED_STATE], 0) {
+            b'r' => CredentialState.Read,
+            b'e' => CredentialState.Empty,
+            _ => CredentialState.Unreadable,
+        }
+        return Some(Credential {
+            var_name: fields[CRED_VAR],
+            from: fields[CRED_FROM],
+            text: text_,
+            state: state,
+        })
     }
 }
 
@@ -598,6 +807,12 @@ pub(package) fn write_error(e: &Error, found: &Found, env: &Env, w: dyn io.Write
                 break
             }
         }
+        return Ok(true)
+    }
+    if head(from, CREDENTIAL_FROM.len) == CREDENTIAL_FROM {
+        let name = tail(from, CREDENTIAL_FROM.len)
+        w.print(" --> systemd credential {}\n", name)?
+        put(w, CREDENTIAL_HELP)?
         return Ok(true)
     }
     if head(from, 4) == "env " {

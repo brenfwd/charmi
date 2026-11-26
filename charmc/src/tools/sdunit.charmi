@@ -1,0 +1,391 @@
+// sdunit: the service `charmi package` writes for `[package.service]` (docs/proposals/app-packager.md section 5,
+// rung 2): the systemd unit `lib/systemd/system/NAME.service`, the empty secrets file `etc/NAME/NAME.env` (0600)
+// it reads, and for macOS the launchd plist `share/NAME/NAME.plist`.
+//
+// Every key is optional; an empty `[package.service]` is a hardened service under a dynamic user with
+// `/var/lib/NAME` as its state and working directory, so a relative `--db fridgie.db` default lands there:
+//
+//     [package.service]
+//     kind = "notify"          # simple (default) | notify (the program calls std.service.ready) | oneshot
+//     user = "dynamic"         # dynamic (DynamicUser=yes, the default) | root | an existing user's name
+//     state = true             # StateDirectory=NAME, WorkingDirectory=/var/lib/NAME (default true)
+//     listen = "127.0.0.1:8737"   # said after install and in the unit; the program's own default decides
+//     systemd = 252            # the oldest systemd it must run on (default 254: ImportCredential=)
+//     credentials = ["gemini_api_key"]   # systemd < 254: each is LoadCredential=NAME.ID
+//
+// Secrets (`cli.Secret` settings) come from systemd credentials: `ImportCredential=NAME.*` imports every
+// `/etc/credstore{,.encrypted}/NAME.*`, and std.cli reads `$CREDENTIALS_DIRECTORY/NAME.ID` before the variable.
+// Pure functions over byte lists, so every rule has a test here; packagecmd does the I/O.
+
+import build.manifest_edit
+import diagnostics.Abort
+import std.collections.List
+import std.mem
+import std.testing
+import support.toml
+import tools.packagemeta
+
+/// The first systemd with `ImportCredential=` (Debian 13, Ubuntu 24.04); the default `systemd`.
+pub const IMPORT_CREDENTIAL_SINCE: u64 = 254
+const KINDS: [_][]u8 = ["simple", "notify", "oneshot"]
+const KINDS_HELP: []u8 =
+    "write `kind = \"simple\"`, `\"notify\"` (the program calls `service.ready(&env)`) or `\"oneshot\"`"
+const DYNAMIC: []u8 = "dynamic"
+const ROOT: []u8 = "root"
+
+/// The sandbox every unit gets.  `ProtectSystem=strict` leaves only the state directory writable.
+const HARDENING: []u8 =
+    \\NoNewPrivileges=yes
+    \\ProtectSystem=strict
+    \\ProtectHome=yes
+    \\PrivateTmp=yes
+    \\PrivateDevices=yes
+    \\ProtectKernelTunables=yes
+    \\ProtectKernelModules=yes
+    \\ProtectKernelLogs=yes
+    \\ProtectControlGroups=yes
+    \\ProtectClock=yes
+    \\ProtectHostname=yes
+    \\RestrictNamespaces=yes
+    \\RestrictRealtime=yes
+    \\RestrictSUIDSGID=yes
+    \\LockPersonality=yes
+    \\
+
+/// `[package.service]`.  `present` is false when the table is missing (no service is written).
+pub const Service = linear struct {
+    pub present: bool,
+    /// `Type=`: one of `KINDS`.
+    pub kind: List(u8),
+    /// `dynamic`, `root` or a user's name.
+    pub user: List(u8),
+    pub state: bool,
+    pub systemd: u64,
+    pub listen: List(u8),
+    /// The credential IDs (without `NAME.`), each followed by a NUL.
+    pub credentials: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Service {
+        Service {
+            present: false,
+            kind: List(u8).init(alloc),
+            user: List(u8).init(alloc),
+            state: true,
+            systemd: IMPORT_CREDENTIAL_SINCE,
+            listen: List(u8).init(alloc),
+            credentials: List(u8).init(alloc)
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Service { kind, user, listen, credentials, .. } = self
+        kind.deinit()
+        user.deinit()
+        listen.deinit()
+        credentials.deinit()
+    }
+
+    /// Reads `[package.service]` of `manifest`.  False: a value is wrong; `msg` and `help` say which and how.
+    pub fn load(
+        self: &mut Self,
+        manifest: []u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.kind.alloc
+        let table: [_][]u8 = ["package", "service"]
+        self.present = packagemeta.kind_at(alloc, manifest, &table) is Some(.Table)
+        if not self.present { return Ok(true) }
+        if not self.load_strings(manifest, msg, help)? { return Ok(false) }
+        let state: [_][]u8 = ["package", "service", "state"]
+        if packagemeta.kind_at(alloc, manifest, &state).is_some() {
+            self.state = packagemeta.bool_at(alloc, manifest, &state) ?? {
+                return refuse(
+                    msg,
+                    help,
+                    "`[package.service] state` is not true or false",
+                    "write `state = false` to run without /var/lib/NAME",
+                )
+            }
+        }
+        let systemd: [_][]u8 = ["package", "service", "systemd"]
+        if packagemeta.kind_at(alloc, manifest, &systemd).is_some() {
+            let v = packagemeta.int_at(alloc, manifest, &systemd) ?? 0
+            if v < 1 or v > 100000 {
+                return refuse(
+                    msg,
+                    help,
+                    "`[package.service] systemd` is not a systemd version",
+                    "write the oldest systemd the service must run on, e.g. `systemd = 252` (Debian 12)",
+                )
+            }
+            self.systemd = v.truncate(u64)
+        }
+        let credentials: [_][]u8 = ["package", "service", "credentials"]
+        packagemeta.strings_at(manifest, &credentials, &mut self.credentials)?
+        Ok(true)
+    }
+
+    // `kind`, `user` and `listen`, with their defaults.
+    fn load_strings(
+        self: &mut Self,
+        manifest: []u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let kind: [_][]u8 = ["package", "service", "kind"]
+        if not manifest_edit.lookup_str(manifest, &kind, &mut self.kind)? {
+            self.kind.extend_from_slice("simple")?
+        }
+        if not is_one_of(self.kind.as_slice(), &KINDS) {
+            msg.extend_from_slice("unknown `[package.service] kind`: ")?
+            msg.extend_from_slice(self.kind.as_slice())?
+            help.extend_from_slice(KINDS_HELP)?
+            return Ok(false)
+        }
+        let user: [_][]u8 = ["package", "service", "user"]
+        if not manifest_edit.lookup_str(manifest, &user, &mut self.user)? {
+            self.user.extend_from_slice(DYNAMIC)?
+        }
+        if not is_user_name(self.user.as_slice()) {
+            return refuse(
+                msg,
+                help,
+                "`[package.service] user` is not a user name",
+                "write `user = \"dynamic\"` (the default), `\"root\"` or an existing user's name",
+            )
+        }
+        let listen: [_][]u8 = ["package", "service", "listen"]
+        let _ = manifest_edit.lookup_str(manifest, &listen, &mut self.listen)?
+        Ok(true)
+    }
+
+    /// Whether the unit imports every `NAME.*` credential (systemd 254 and later).
+    pub fn imports_credentials(self: &Self) bool { self.systemd >= IMPORT_CREDENTIAL_SINCE }
+}
+
+fn refuse(msg: &mut List(u8), help: &mut List(u8), m: []u8, h: []u8) Abort!bool {
+    msg.extend_from_slice(m)?
+    help.extend_from_slice(h)?
+    Ok(false)
+}
+
+fn is_one_of(word: []u8, names: [][]u8) bool {
+    for n in names {
+        if mem.eql(word, n) { return true }
+    }
+    false
+}
+
+// A POSIX user name: letters, digits, `_`, `-` and `.`, not starting with `-`.
+fn is_user_name(s: []u8) bool {
+    if s.len == 0 or s.len > 32 or mem.starts_with(s, "-") { return false }
+    for c in s {
+        let ok = (c >= b'a' and c <= b'z') or
+            (c >= b'A' and c <= b'Z') or
+            (c >= b'0' and c <= b'9') or
+            c == b'_' or
+            c == b'-' or
+            c == b'.'
+        if not ok { return false }
+    }
+    true
+}
+
+fn put_all(out: &mut List(u8), parts: [][]u8) Abort!void {
+    for p in parts { out.extend_from_slice(p)? }
+    Ok()
+}
+
+/// Where the unit is staged: `lib/systemd/system/NAME.service` (`/usr/lib/systemd/system/` in a .deb).
+pub fn unit_path(name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["lib/systemd/system/", name, ".service"])
+}
+
+/// Where the secrets file is staged: `etc/NAME/NAME.env`, empty, mode 0600.
+pub fn env_file_path(name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["etc/", name, "/", name, ".env"])
+}
+
+/// Where the launchd plist is staged: `share/NAME/NAME.plist`.
+pub fn plist_path(name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["share/", name, "/", name, ".plist"])
+}
+
+/// The unit `NAME.service`: what to run, as whom, with which state, secrets and sandbox.
+pub fn unit_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &[
+        "# Written by `charmi package` from charmi.toml [package.service].  Change it with\n# `systemctl edit ",
+        name,
+        "`; a new package version replaces this file.\n",
+    ])?
+    if s.listen.len() > 0 { put_all(out, &["# Listens on ", s.listen.as_slice(), ".\n"])? }
+    put_all(out, &[
+        "[Unit]\nDescription=",
+        description,
+        "\nWants=network-online.target\nAfter=network-online.target\n\n",
+    ])?
+    put_all(out, &["[Service]\nType=", s.kind.as_slice(), "\nExecStart=/usr/bin/", name, "\n"])?
+    if not mem.eql(s.kind.as_slice(), "oneshot") { out.extend_from_slice("Restart=on-failure\n")? }
+    identity_lines(s, name, out)?
+    put_all(out, &["EnvironmentFile=-/etc/", name, "/", name, ".env\n"])?
+    credential_lines(s, name, out)?
+    out.extend_from_slice(HARDENING)?
+    Ok(out.extend_from_slice("\n[Install]\nWantedBy=multi-user.target\n")?)
+}
+
+// As whom the service runs, and its state directory.
+fn identity_lines(s: &Service, name: []u8, out: &mut List(u8)) Abort!void {
+    let user = s.user.as_slice()
+    if mem.eql(user, DYNAMIC) {
+        out.extend_from_slice("DynamicUser=yes\n")?
+    } else if not mem.eql(user, ROOT) {
+        put_all(out, &["User=", user, "\n"])?
+    }
+    if s.state {
+        put_all(out, &["StateDirectory=", name, "\nWorkingDirectory=/var/lib/", name, "\n"])?
+    }
+    Ok()
+}
+
+// The credentials: every `NAME.*` of systemd's store, or before systemd 254 one `LoadCredential=` per ID.
+fn credential_lines(s: &Service, name: []u8, out: &mut List(u8)) Abort!void {
+    if s.imports_credentials() { return put_all(out, &["ImportCredential=", name, ".*\n"]) }
+    defer var ids = List([]u8).init(out.alloc)
+    packagemeta.split_nul(s.credentials.as_slice(), &mut ids)?
+    for id in ids.iter() {
+        put_all(out, &[
+            "LoadCredential=",
+            name,
+            ".",
+            *id,
+            ":/etc/credstore/",
+            name,
+            ".",
+            *id,
+            "\n",
+        ])?
+    }
+    Ok()
+}
+
+/// The launchd agent of a macOS target (`launchctl bootstrap gui/$UID share/NAME/NAME.plist`): run at load,
+/// restarted when it fails.  The binary is `/usr/local/bin/NAME`, where the tarball's `bin/` is usually put.
+pub fn plist_text(name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &[
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+        "<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>",
+        name,
+        "</string>\n",
+        "  <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/",
+        name,
+        "</string>\n  </array>\n",
+        "  <key>RunAtLoad</key>\n  <true/>\n",
+        "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n",
+        "</dict>\n</plist>\n",
+    ])
+}
+
+fn loaded(alloc: mem.Allocator, manifest: []u8) Abort!Service {
+    errdefer var s = Service.init(alloc)
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    let _ = s.load(manifest, &mut msg, &mut help)?
+    Ok(s)
+}
+
+test "an empty [package.service] is a hardened dynamic-user service" (alloc: mem.Allocator) {
+    defer let s = loaded(alloc, "[package]\nname = \"greet\"\n[package.service]\n")?
+    testing.expect(s.present and s.state and s.imports_credentials())?
+    defer var u = List(u8).init(alloc)
+    unit_text(&s, "greet", "Say hello", &mut u)?
+    let want =
+        \\[Unit]
+        \\Description=Say hello
+        \\Wants=network-online.target
+        \\After=network-online.target
+        \\
+        \\[Service]
+        \\Type=simple
+        \\ExecStart=/usr/bin/greet
+        \\Restart=on-failure
+        \\DynamicUser=yes
+        \\StateDirectory=greet
+        \\WorkingDirectory=/var/lib/greet
+        \\EnvironmentFile=-/etc/greet/greet.env
+        \\ImportCredential=greet.*
+        \\NoNewPrivileges=yes
+        \\
+    let at = mem.index_of_slice(u8, u.as_slice(), "[Unit]") ?? 0
+    testing.expect(mem.starts_with(u.as_slice().slice(at, u.len()) ?? "", want))?
+    testing.expect(mem.ends_with(u8, u.as_slice(), "\n[Install]\nWantedBy=multi-user.target\n"))?
+    defer let none = loaded(alloc, "[package]\nname = \"greet\"\n")?
+    testing.expect(not none.present)?
+}
+
+test "before systemd 254 each credential is loaded by name" (alloc: mem.Allocator) {
+    let manifest =
+        \\[package.service]
+        \\kind = "notify"
+        \\user = "root"
+        \\state = false
+        \\systemd = 252
+        \\listen = "127.0.0.1:8737"
+        \\credentials = ["gemini_api_key", "smtp_password"]
+        \\
+    defer let s = loaded(alloc, manifest)?
+    defer var u = List(u8).init(alloc)
+    unit_text(&s, "fridgie", "Fridgie", &mut u)?
+    let t = u.as_slice()
+    testing.expect(mem.index_of_slice(u8, t, "# Listens on 127.0.0.1:8737.\n").is_some())?
+    testing.expect(mem.index_of_slice(u8, t, "Type=notify\n").is_some())?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                t,
+                "LoadCredential=fridgie.gemini_api_key:/etc/credstore/fridgie.gemini_api_key\nLoadCredential=fridgie.smtp_password:/etc/credstore/fridgie.smtp_password\n",
+            )
+            .is_some(),
+    )?
+    for absent in ["ImportCredential", "DynamicUser", "User=", "StateDirectory"] {
+        testing.expect(mem.index_of_slice(u8, t, absent).is_none())?
+    }
+}
+
+test "a bad kind, user or version is refused with help" (alloc: mem.Allocator) {
+    for bad in [
+        "[package.service]\nkind = \"forking\"\n",
+        "[package.service]\nuser = \"a b\"\n",
+        "[package.service]\nsystemd = \"252\"\n",
+        "[package.service]\nstate = \"yes\"\n",
+    ] {
+        defer var s = Service.init(alloc)
+        defer var msg = List(u8).init(alloc)
+        defer var help = List(u8).init(alloc)
+        testing.expect(not s.load(bad, &mut msg, &mut help)? and msg.len() > 0 and help.len() > 0)?
+    }
+    defer var named = loaded(alloc, "[package.service]\nuser = \"greeter\"\nkind = \"oneshot\"\n")?
+    defer var u = List(u8).init(alloc)
+    unit_text(&named, "greet", "g", &mut u)?
+    testing.expect(mem.index_of_slice(u8, u.as_slice(), "User=greeter\n").is_some())?
+    testing.expect(mem.index_of_slice(u8, u.as_slice(), "Restart=").is_none())?
+}
+
+test "paths and the plist" (alloc: mem.Allocator) {
+    defer var p = List(u8).init(alloc)
+    unit_path("greet", &mut p)?
+    env_file_path("greet", &mut p)?
+    plist_path("greet", &mut p)?
+    testing.expect_eq(
+        []u8,
+        "lib/systemd/system/greet.serviceetc/greet/greet.envshare/greet/greet.plist",
+        p.as_slice(),
+    )?
+    defer var x = List(u8).init(alloc)
+    plist_text("greet", &mut x)?
+    testing.expect(
+        mem.index_of_slice(u8, x.as_slice(), "<string>/usr/local/bin/greet</string>").is_some(),
+    )?
+}

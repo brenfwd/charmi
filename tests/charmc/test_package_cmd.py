@@ -8,15 +8,20 @@ system binary for the refusal), so no build runs:
   mtime, modes 0755 / 0644; the artifacts directory and the licenses are picked up;
 * a dynamic executable is refused (nothing written);
 * hooks run in order (post-link, then post-archive) with the placeholders filled and only PATH, HOME and `pass-env`
-  in their environment, and the checksums cover the bytes the hooks left.
+  in their environment, and the checksums cover the bytes the hooks left;
+* `--format deb` / `[package.dist] formats`: a native .deb (ar, control.tar.gz, data.tar.gz) that dpkg-deb reads
+  (when installed), installing below /usr with etc/ as conffiles; a misspelled or planned format is refused with help.
 
     uv run python -m unittest tests.charmc.test_package_cmd   (CHARMC=path overrides the binary)
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -50,7 +55,24 @@ def static_elf() -> bytes:
     return header + phdr + b"code"
 
 
-class PackageTest(unittest.TestCase):
+def elf_has_symtab(data: bytes) -> bool:
+    """Whether a 64-bit little-endian ELF carries an SHT_SYMTAB (type 2) section."""
+    if data[:5] != b"\x7fELF\x02":
+        return False
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    if e_shoff == 0 or e_shentsize < 8:
+        return False
+    for i in range(e_shnum):
+        sh_type = struct.unpack_from("<I", data, e_shoff + i * e_shentsize + 4)[0]
+        if sh_type == 2:  # SHT_SYMTAB
+            return True
+    return False
+
+
+class PackageCase(unittest.TestCase):
+    """A fresh directory and a static ELF per test; `project` writes a fixture package, `package` runs the command."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="charmi-package-")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -86,6 +108,8 @@ class PackageTest(unittest.TestCase):
     def archive(self, root: str) -> str:
         return os.path.join(root, "target/package", TOP + ".tar.gz")
 
+
+class PackageTest(PackageCase):
     def test_same_input_twice_is_byte_identical(self) -> None:
         a, b = self.project("a"), self.project("b")
         self.assertEqual(self.package(a, umask=0o022).returncode, 0)
@@ -179,6 +203,336 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("post-link hook failed", r.stderr)
         self.assertFalse(os.path.exists(self.archive(root)))
+
+
+DEB = "greet_1.2.0_amd64.deb"
+DEB_MANIFEST = MANIFEST + (
+    'description = "Say hello to people"\n'
+    'authors = ["Ada <ada@example.com>"]\n'
+    'homepage = "https://example.com/greet"\n'
+    '[package.dist]\nformats = ["deb"]\n'
+    '[package.dist.deb]\nrecommends = ["cups"]\n'
+)
+
+
+def ar_members(data: bytes) -> list[tuple[str, bytes]]:
+    """The members of an `ar` archive (deb(5)'s container), in order."""
+    assert data.startswith(b"!<arch>\n"), data[:8]
+    at, out = 8, []
+    while at < len(data):
+        header = data[at:at + 60]
+        assert header.endswith(b"`\n"), header
+        size = int(header[48:58])
+        out.append((header[:16].decode().rstrip(" /"), data[at + 60:at + 60 + size]))
+        at += 60 + size + size % 2
+    return out
+
+
+def tar_of(data: bytes) -> tarfile.TarFile:
+    return tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+
+
+class DebTest(PackageCase):
+    def deb(self, root: str) -> str:
+        return os.path.join(root, "target/package", DEB)
+
+    def test_deb_layout_control_and_checksums(self) -> None:
+        root = self.project("deb", DEB_MANIFEST)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("note:", r.stderr, "every control field was given")
+        data = slurp(self.deb(root), "rb")
+        members = ar_members(data)
+        self.assertEqual([m[0] for m in members], ["debian-binary", "control.tar.gz", "data.tar.gz"])
+        self.assertEqual(members[0][1], b"2.0\n")
+        with tar_of(members[1][1]) as t:
+            control = t.extractfile("./control").read().decode()
+            self.assertEqual(t.extractfile("./conffiles").read(), b"/etc/greet/greet.toml\n")
+        self.assertIn("Package: greet\nVersion: 1.2.0\nArchitecture: amd64\nMaintainer: Ada <ada@example.com>\n",
+                      control)
+        for line in ("Recommends: cups", "Homepage: https://example.com/greet", "Description: Say hello to people"):
+            self.assertIn(line + "\n", control)
+        self.assertNotIn("Depends", control)
+        with tar_of(members[2][1]) as t:
+            names = t.getnames()
+            for m in t.getmembers():
+                self.assertEqual((m.uid, m.gid, m.mtime), (0, 0, int(EPOCH)), m.name)
+            self.assertEqual(t.extractfile("./usr/bin/greet").read(), static_elf())
+            man_gz = t.extractfile("./usr/share/man/man1/greet.1.gz").read()
+            self.assertEqual(gzip.decompress(man_gz), b".TH GREET 1\n")
+        for want in ("./usr/bin/greet", "./etc/greet/greet.toml", "./usr/share/man/man1/greet.1.gz",
+                     "./usr/share/doc/greet/LICENSE"):
+            self.assertIn(want, names)
+        self.assertNotIn("./usr/share/man/man1/greet.1", names)
+        sums = slurp(os.path.join(root, "target/package/SHA256SUMS"))
+        self.assertIn(f"{hashlib.sha256(data).hexdigest()}  {DEB}\n", sums)
+        self.assertEqual(slurp(self.deb(root) + ".sha256"), f"{hashlib.sha256(data).hexdigest()}  {DEB}\n")
+
+    @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
+    def test_dpkg_reads_the_deb(self) -> None:
+        root = self.project("dpkg", DEB_MANIFEST)
+        self.assertEqual(self.package(root).returncode, 0)
+        info = subprocess.run(["dpkg-deb", "--field", self.deb(root), "Package", "Version", "Architecture"],
+                              capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(info.returncode, 0, info.stderr)
+        self.assertEqual(info.stdout, "Package: greet\nVersion: 1.2.0\nArchitecture: amd64\n")
+        listing = subprocess.run(["dpkg-deb", "--contents", self.deb(root)], capture_output=True, text=True,
+                                 timeout=TIMEOUT)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn("./usr/bin/greet", listing.stdout)
+        out = os.path.join(self.tmp, "unpacked")
+        self.assertEqual(subprocess.run(["dpkg-deb", "-x", self.deb(root), out], timeout=TIMEOUT).returncode, 0)
+        self.assertEqual(slurp(os.path.join(out, "usr/bin/greet"), "rb"), static_elf())
+
+    def test_the_same_input_makes_the_same_deb(self) -> None:
+        a, b = self.project("a", DEB_MANIFEST), self.project("b", DEB_MANIFEST)
+        self.assertEqual(self.package(a, umask=0o022).returncode, 0)
+        self.assertEqual(self.package(b, umask=0o077).returncode, 0)
+        self.assertEqual(slurp(self.deb(a), "rb"), slurp(self.deb(b), "rb"))
+
+    def test_format_flag_and_defaults_note(self) -> None:
+        root = self.project("flag")
+        r = self.package(root, "--format=tar.gz,deb")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("note: the .deb's Maintainer is `greet maintainers`; set `authors = [", r.stderr)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[1][1]) as t:
+            control = t.extractfile("./control").read().decode()
+        self.assertIn("Maintainer: greet maintainers\n", control)
+        self.assertIn("Description: greet\n", control)
+
+    def test_a_unit_gets_reload_scripts(self) -> None:
+        root = self.project("unit", DEB_MANIFEST)
+        units = os.path.join(root, "target/release/artifacts/lib/systemd/system")
+        os.makedirs(units)
+        with open(os.path.join(units, "greet.service"), "w") as f:
+            f.write("[Service]\nExecStart=/usr/bin/greet\n")
+        self.assertEqual(self.package(root).returncode, 0)
+        members = ar_members(slurp(self.deb(root), "rb"))
+        with tar_of(members[1][1]) as t:
+            for script in ("./postinst", "./postrm"):
+                self.assertEqual(t.getmember(script).mode, 0o755)
+                self.assertIn(b"systemctl daemon-reload", t.extractfile(script).read())
+            self.assertIn(b"systemctl enable --now greet.service", t.extractfile("./postinst").read())
+        with tar_of(members[2][1]) as t:
+            self.assertIn("./usr/lib/systemd/system/greet.service", t.getnames())
+
+    def test_one_target_by_two_names_is_packaged_once(self) -> None:
+        root = self.project("twice", DEB_MANIFEST)
+        r = self.package(root, "--target", "x86_64-unknown-linux-gnu")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sums = slurp(os.path.join(root, "target/package/SHA256SUMS")).splitlines()
+        self.assertEqual([line.split()[1] for line in sums], [TOP + ".tar.gz", DEB])
+
+    def test_a_non_linux_target_gets_no_deb(self) -> None:
+        root = self.project("mac", DEB_MANIFEST)
+        r = subprocess.run([*_compiler.command(), "package", "--target", "aarch64-macos", "--prebuilt", self.elf],
+                           cwd=root, env={**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH},
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Skipping the .deb of aarch64-macos", r.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.join(root, "target/package"))),
+                         ["SHA256SUMS", "greet-1.2.0-aarch64-macos.tar.gz", "greet-1.2.0-aarch64-macos.tar.gz.sha256",
+                          "work"])
+
+    def test_unknown_and_planned_formats_have_help(self) -> None:
+        root = self.project("bad")
+        r = self.package(root, "--format", "debian")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: unknown package format `debian`", r.stderr)
+        self.assertIn("help: did you mean `deb`?", r.stderr)
+        root = self.project("rpm", MANIFEST + '[package.dist]\nformats = ["rpm"]\n')
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the package format `rpm` is not written yet", r.stderr)
+        self.assertFalse(os.path.exists(self.archive(root)), "nothing is built before the formats are known")
+
+    def test_a_real_build_packages_and_runs(self) -> None:
+        """No --prebuilt: `charmi package` builds for the short target name (a `-gnu` triple is refused since
+        builds are static) and the metadata keys are not reported as ignored by the build."""
+        root = self.project("real", DEB_MANIFEST)
+        os.makedirs(os.path.join(root, "src"))
+        with open(os.path.join(root, "src/main.charmi"), "w") as f:
+            f.write('import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n'
+                    '    io.println(&mut env.stdout(), "hello from the deb")\n}\n')
+        env = {**os.environ, "HOME": os.environ.get("HOME", self.tmp), "SOURCE_DATE_EPOCH": EPOCH}
+        r = subprocess.run([*_compiler.command(), "package", "--target", TARGET], cwd=root, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("is ignored", r.stderr)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            binary = t.extractfile("./usr/bin/greet").read()
+        self.assertFalse(elf_has_symtab(binary), "packaged Linux ELF should be stripped by default")
+        exe = os.path.join(self.tmp, "greet")
+        with open(exe, "wb") as f:
+            f.write(binary)
+        os.chmod(exe, 0o755)
+        if platform.machine() in ("x86_64", "AMD64") and sys.platform.startswith("linux"):
+            out = subprocess.run([exe], capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(out.stdout, "hello from the deb\n")
+
+    def test_strip_false_keeps_symtab(self) -> None:
+        manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\nstrip = false\n')
+        root = self.project("unstripped", manifest)
+        os.makedirs(os.path.join(root, "src"))
+        with open(os.path.join(root, "src/main.charmi"), "w") as f:
+            f.write('import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n'
+                    '    io.println(&mut env.stdout(), "ok")\n}\n')
+        env = {**os.environ, "HOME": os.environ.get("HOME", self.tmp), "SOURCE_DATE_EPOCH": EPOCH}
+        r = subprocess.run([*_compiler.command(), "package", "--target", TARGET], cwd=root, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            binary = t.extractfile("./usr/bin/greet").read()
+        self.assertTrue(elf_has_symtab(binary), "strip = false should preserve SHT_SYMTAB")
+
+    def test_help_flag_prints_usage_and_exits_zero(self) -> None:
+        for flag in ("--help", "-h"):
+            r = subprocess.run([*_compiler.command(), "package", flag], cwd=self.tmp,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stderr, "")
+            self.assertIn("usage: charmi package", r.stdout)
+
+    def test_sha256sums_includes_existing_artifacts_across_runs(self) -> None:
+        root = self.project("multi", DEB_MANIFEST)
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        r1 = subprocess.run([*_compiler.command(), "package", "--target", "x86_64-linux", "--prebuilt", self.elf],
+                            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=TIMEOUT)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = subprocess.run([*_compiler.command(), "package", "--target", "aarch64-linux", "--prebuilt", self.elf],
+                            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=TIMEOUT)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        sums_text = slurp(os.path.join(root, "target/package/SHA256SUMS"))
+        lines = [line for line in sums_text.splitlines() if line]
+        expected_files = sorted([
+            "greet-1.2.0-x86_64-linux.tar.gz",
+            "greet_1.2.0_amd64.deb",
+            "greet-1.2.0-aarch64-linux.tar.gz",
+            "greet_1.2.0_arm64.deb",
+        ])
+        self.assertEqual([line.split("  ", 1)[1] for line in lines], expected_files)
+        for line in lines:
+            digest, name = line.split("  ", 1)
+            actual = hashlib.sha256(slurp(os.path.join(root, "target/package", name), "rb")).hexdigest()
+            self.assertEqual(digest, actual, name)
+
+    def test_a_version_debian_refuses(self) -> None:
+        root = self.project("ver", MANIFEST.replace("1.2.0", "v1") + '[package.dist]\nformats = ["deb"]\n')
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot be a Debian package version", r.stderr)
+
+    def test_completions_false_omits_shell_completions(self) -> None:
+        manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\ncompletions = false\n')
+        root = self.project("nocomp", manifest)
+        art = os.path.join(root, "target/release/artifacts")
+        for rel, body in (
+            ("share/bash-completion/completions/greet", "_greet() { :; }\n"),
+            ("share/zsh/site-functions/_greet", "#compdef greet\n"),
+            ("share/fish/vendor_completions.d/greet.fish", "complete -c greet\n"),
+        ):
+            p = os.path.join(art, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(body)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root), "r:gz") as t:
+            names = t.getnames()
+        self.assertIn(TOP + "/share/man/man1/greet.1", names)
+        for omit in ("bash-completion", "zsh", "fish"):
+            self.assertFalse(any(omit in n for n in names), f"unexpected {omit} in {names}")
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            deb_names = t.getnames()
+        self.assertIn("./usr/share/man/man1/greet.1.gz", deb_names)
+        for omit in ("bash-completion", "zsh", "fish"):
+            self.assertFalse(any(omit in n for n in deb_names), f"unexpected {omit} in {deb_names}")
+
+
+SERVICE_MANIFEST = DEB_MANIFEST + '[package.service]\nkind = "notify"\nlisten = "127.0.0.1:8737"\n'
+UNIT = "lib/systemd/system/greet.service"
+
+
+class ServiceTest(PackageCase):
+    """`[package.service]`: the systemd unit, the 0600 secrets file, the .deb's start/stop scripts, the plist."""
+
+    def deb_members(self, root: str) -> list[tuple[str, bytes]]:
+        return ar_members(slurp(os.path.join(root, "target/package", DEB), "rb"))
+
+    def unit_of(self, manifest: str, name: str = "unit") -> str:
+        root = self.project(name, manifest)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            return t.extractfile(f"{TOP}/{UNIT}").read().decode()
+
+    def test_the_unit_the_secrets_file_and_the_scripts(self) -> None:
+        root = self.project("svc", SERVICE_MANIFEST)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            unit = t.extractfile(f"{TOP}/{UNIT}").read().decode()
+            env_file = t.getmember(f"{TOP}/etc/greet/greet.env")
+            self.assertEqual((env_file.mode, env_file.size), (0o600, 0))
+        for line in ("Description=Say hello to people", "After=network-online.target", "Wants=network-online.target",
+                     "Type=notify", "ExecStart=/usr/bin/greet", "Restart=on-failure", "DynamicUser=yes",
+                     "StateDirectory=greet", "WorkingDirectory=/var/lib/greet", "EnvironmentFile=-/etc/greet/greet.env",
+                     "ImportCredential=greet.*", "ProtectSystem=strict", "WantedBy=multi-user.target",
+                     "# Listens on 127.0.0.1:8737."):
+            self.assertIn(line + "\n", unit)
+        self.assertNotIn("LoadCredential", unit)
+        control, data = self.deb_members(root)[1][1], self.deb_members(root)[2][1]
+        with tar_of(control) as t:
+            self.assertEqual(t.extractfile("./conffiles").read(), b"/etc/greet/greet.env\n/etc/greet/greet.toml\n")
+            postinst = t.extractfile("./postinst").read().decode()
+            prerm = t.extractfile("./prerm").read().decode()
+            self.assertIn(b"daemon-reload", t.extractfile("./postrm").read())
+        self.assertIn("systemctl enable --now greet.service", postinst)
+        self.assertIn("systemctl try-restart greet.service", postinst)
+        self.assertIn('[ "$1" = remove ]', prerm)
+        self.assertIn("systemctl disable --now greet.service", prerm)
+        with tar_of(data) as t:
+            self.assertEqual(t.extractfile("./usr/" + UNIT).read().decode(), unit)
+            self.assertEqual(t.getmember("./etc/greet/greet.env").mode, 0o600)
+
+    def test_before_systemd_254_credentials_are_loaded_by_name(self) -> None:
+        unit = self.unit_of(SERVICE_MANIFEST + 'systemd = 252\ncredentials = ["gemini_api_key"]\n')
+        self.assertIn("LoadCredential=greet.gemini_api_key:/etc/credstore/greet.gemini_api_key\n", unit)
+        self.assertNotIn("ImportCredential", unit)
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is not installed")
+    def test_systemd_analyze_verifies_both_units(self) -> None:
+        for i, extra in enumerate(("", 'systemd = 252\ncredentials = ["gemini_api_key"]\nuser = "root"\nkind = "oneshot"\n')):
+            # verify checks that ExecStart exists: point it at a binary this host has
+            unit = self.unit_of(SERVICE_MANIFEST.replace('kind = "notify"\n', "") + extra, f"unit-{i}")
+            unit = unit.replace("ExecStart=/usr/bin/greet", f"ExecStart={shutil.which('true')}")
+            path = os.path.join(self.tmp, "greet.service")
+            with open(path, "w") as f:
+                f.write(unit)
+            r = subprocess.run(["systemd-analyze", "verify", path], capture_output=True, text=True, timeout=TIMEOUT)
+            problems = [line for line in r.stderr.splitlines() if "greet.service" in line]
+            self.assertEqual((r.returncode, problems), (0, []), r.stderr)
+
+    def test_a_bad_service_key_is_refused_with_help(self) -> None:
+        root = self.project("bad", MANIFEST + '[package.service]\nkind = "forking"\n')
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unknown `[package.service] kind`: forking", r.stderr)
+        self.assertIn("help: write `kind = \"simple\"`", r.stderr)
+
+    def test_a_macos_target_gets_a_launchd_plist(self) -> None:
+        root = self.project("mac", MANIFEST + "[package.service]\n")
+        r = subprocess.run([*_compiler.command(), "package", "--target", "aarch64-macos", "--prebuilt", self.elf],
+                           cwd=root, env={**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH},
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(os.path.join(root, "target/package/greet-1.2.0-aarch64-macos.tar.gz")) as t:
+            names = t.getnames()
+            plist = t.extractfile("greet-1.2.0-aarch64-macos/share/greet/greet.plist").read().decode()
+        self.assertIn("<string>/usr/local/bin/greet</string>", plist)
+        self.assertFalse([n for n in names if "systemd" in n or n.endswith(".env")], names)
 
 
 if __name__ == "__main__":
