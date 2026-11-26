@@ -1,0 +1,294 @@
+// steps_exec: running a build step's shell command (build.steps) and the small processes its key asks
+// (`git ls-files`, `TOOL --version`): `sh -c`, a working directory, both pipes read together, a time limit.
+//
+// A step inherits the compiler's environment and process group placement, so under `./x` it runs inside the
+// compiler's own memory-capped scope (charmi.slice); it is cached, not sandboxed.
+
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.fs.FileKind
+import std.heap
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.process.pump
+import std.testing
+
+/// The most a step's command may run (seconds) before it is stopped.
+pub const STEP_LIMIT: u64 = 1800
+/// The most `TOOL --version` and `git ls-files` may run.
+pub const QUERY_LIMIT: u64 = 20
+/// The most output kept of one command (the rest is dropped; only the tail is shown).
+const OUT_MAX: usize = 16 * 1024 * 1024
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(s: []u8, i: usize) u8 { *(s.get(i) ?? &0) }
+
+/// How a command ended.
+pub const Ran = struct {
+    /// It could be started at all.
+    pub started: bool,
+    /// Its exit status (128 + N for signal N); 0 is success.
+    pub status: u32,
+    pub timed_out: bool,
+}
+
+pub fn ok(r: Ran) bool { r.started and not r.timed_out and r.status == 0 }
+
+/// Runs `argv` in `cwd` with no input, its standard output into `out` and its standard error into `err`, for at
+/// most `limit` s.
+pub fn run(
+    env: &Env,
+    argv: [][]u8,
+    cwd: []u8,
+    limit: u64,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) Ran {
+    var c = Command.new(argv)
+    if cwd.len > 0 { c.cwd = Some(cwd) }
+    c.stdin = Stdio.Null
+    c.stdout = Stdio.Pipe
+    c.stderr = Stdio.Pipe
+    c.new_group = true
+    var r = Ran { started: false, status: 127, timed_out: false }
+    var child = match env.spawner().spawn(env.allocator(), &c) {
+        Ok(ch) => ch,
+        Err(_) => return r,
+    }
+    r.started = true
+    match (child.take_stdout(), child.take_stderr()) {
+        (Some(o), Some(e)) => {
+            let p = pump.pump(env, &mut child, true, o, e, limit, OUT_MAX, pump.NO_WATCH, out, err)
+            r.timed_out = p.timed_out
+        },
+        (Some(o), None) => { let _ = o.close() },
+        (None, Some(e)) => { let _ = e.close() },
+        (None, None) => {},
+    }
+    r.status = match child.wait() {
+        Ok(ExitStatus.Exited(n)) => n as u32,
+        Ok(ExitStatus.Signaled(s)) => 128 +% (u32.try_from(s) ?? 0),
+        Err(_) => 1,
+    }
+    r
+}
+
+/// Runs the shell command `cmd` in `cwd` (`sh -c`).
+pub fn run_sh(
+    env: &Env,
+    cmd: []u8,
+    cwd: []u8,
+    limit: u64,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) Abort!Ran {
+    defer var argv = List([]u8).init(env.allocator())
+    argv.push("sh")?
+    argv.push("-c")?
+    argv.push(cmd)?
+    Ok(run(env, &argv, cwd, limit, out, err))
+}
+
+// -- the command's tool ------------------------------------------------------------------------------------
+
+/// Words a shell runs itself (no program on PATH to look for, no version to ask).
+const BUILTINS: [_][]u8 = [
+    "cd",
+    "exec",
+    "set",
+    "export",
+    "true",
+    "false",
+    "test",
+    "[",
+    "echo",
+    ":",
+    ".",
+    "source",
+    "if",
+    "for",
+    "while",
+    "case",
+    "{",
+    "(",
+    "!",
+    "exit",
+    "umask",
+    "ulimit",
+]
+
+fn is_space(c: u8) bool { c == 32 or c == 9 or c == 10 }
+
+/// The program the command `cmd` starts: its first word, after any `NAME=value` assignments ("" for a shell
+/// builtin or a quoted word, which are not looked up).
+pub fn tool_of(cmd: []u8) []u8 {
+    var i: usize = 0
+    loop {
+        while i < cmd.len and is_space(byte(cmd, i)) { i +%= 1 }
+        var j = i
+        while j < cmd.len and
+            not is_space(byte(cmd, j)) and
+            byte(cmd, j) != 59 and
+            byte(cmd, j) != 38 {
+            j +%= 1
+        }
+        let w = cmd.slice(i, j) ?? ""
+        if w.len == 0 { return "" }
+        if mem.index_of(w, 61).is_some() and byte(w, 0) != 61 {
+            i = j
+            continue
+        }
+        if mem.index_of(w, 34).is_some() or
+            mem.index_of(w, 39).is_some() or
+            mem.index_of(w, 36).is_some() {
+            return ""
+        }
+        for b in &BUILTINS {
+            if mem.eql(w, b) { return "" }
+        }
+        return w
+    }
+}
+
+/// Whether `tool` can be started from `cwd`: a path holding `/` names a file, a bare name is looked up in PATH.
+pub fn tool_found(env: &Env, tool: []u8, cwd: []u8) Abort!bool {
+    if tool.len == 0 { return Ok(true) }
+    defer var p = List(u8).init(env.allocator())
+    if mem.index_of(tool, 47).is_some() {
+        if byte(tool, 0) != 47 {
+            put(&mut p, cwd)?
+            put(&mut p, "/")?
+        }
+        put(&mut p, tool)?
+        return Ok(executable(env, &p))
+    }
+    let path = env.vars().get("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    var a: usize = 0
+    while a <= path.len {
+        var b = a
+        while b < path.len and byte(path, b) != 58 { b +%= 1 }
+        let dir = path.slice(a, b) ?? ""
+        p.clear()
+        put(&mut p, if dir.len == 0 { "." } else { dir })?
+        put(&mut p, "/")?
+        put(&mut p, tool)?
+        if executable(env, &p) { return Ok(true) }
+        a = b +% 1
+    }
+    Ok(false)
+}
+
+/// A regular file someone may run.
+fn executable(env: &Env, path: []u8) bool {
+    match env.fs().stat(path) {
+        Ok(m) => match m.kind() {
+            FileKind.File => m.mode() & 73 != 0,
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// What `TOOL --version` prints first (its first non-empty line, standard output else standard error), into
+/// `out`; nothing when it cannot be asked.  Best effort: the version only widens what invalidates a step.  A
+/// program named by its path (`./build.sh`) is not asked (a script would run its build): when it is below the
+/// step's directory its bytes are an input.
+pub fn tool_version(env: &Env, tool: []u8, cwd: []u8, out: &mut List(u8)) Abort!void {
+    if tool.len == 0 or mem.index_of(tool, 47).is_some() or not tool_found(env, tool, cwd)? {
+        return Ok()
+    }
+    defer var argv = List([]u8).init(env.allocator())
+    argv.push(tool)?
+    argv.push("--version")?
+    defer var so = List(u8).init(env.allocator())
+    defer var se = List(u8).init(env.allocator())
+    let r = run(env, &argv, cwd, QUERY_LIMIT, &mut so, &mut se)
+    if not r.started or r.timed_out { return Ok() }
+    let first = first_line(&so)
+    put(out, if first.len > 0 { first } else { first_line(&se) })
+}
+
+fn first_line(text: []u8) []u8 {
+    var i: usize = 0
+    while i < text.len {
+        var j = i
+        while j < text.len and byte(text, j) != 10 { j +%= 1 }
+        let l = trim(text.slice(i, j) ?? "")
+        if l.len > 0 { return l }
+        i = j +% 1
+    }
+    ""
+}
+
+fn trim(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b and (is_space(byte(s, a)) or byte(s, a) == 13) { a +%= 1 }
+    while b > a and (is_space(byte(s, b -% 1)) or byte(s, b -% 1) == 13) { b -%= 1 }
+    s.slice(a, b) ?? ""
+}
+
+/// The last `lines` non-empty lines of `text` (a failed command's standard error), into `out`.
+pub fn tail(text: []u8, lines: usize, out: &mut List(u8)) Abort!void {
+    var start = text.len
+    var seen: usize = 0
+    var k = text.len
+    while k > 0 and seen < lines {
+        var j = k
+        while j > 0 and byte(text, j -% 1) != 10 { j -%= 1 }
+        if trim(text.slice(j, k) ?? "").len > 0 {
+            seen +%= 1
+            start = j
+        }
+        k = if j > 0 { j -% 1 } else { 0 }
+    }
+    put(out, trim(text.slice(start, text.len) ?? ""))
+}
+
+/// How to install a program a step names, for the help of a missing one.
+pub fn install_hint(tool: []u8, out: &mut List(u8)) Abort!void {
+    let hint: []u8 = match tool {
+        "bun" |
+            "bunx" => "install Bun (https://bun.sh: `curl -fsSL https://bun.sh/install | bash`)",
+        "node" |
+            "npm" |
+            "npx" => "install Node.js (https://nodejs.org), which brings `npm` and `npx`",
+        "pnpm" => "install pnpm (https://pnpm.io/installation, or `npm install -g pnpm`)",
+        "yarn" => "install Yarn (`npm install -g yarn`, or `corepack enable`)",
+        "deno" => "install Deno (https://deno.land)",
+        "make" => "install make (your system's build-essential or Xcode command line tools)",
+        "python" |
+            "python3" |
+            "uv" => "install Python 3 (https://python.org) or uv (https://docs.astral.sh/uv)",
+        "cargo" => "install Rust (https://rustup.rs)",
+        "go" => "install Go (https://go.dev/dl)",
+        _ => "",
+    }
+    if hint.len > 0 {
+        put(out, hint)?
+        put(out, ", then build again")
+    } else {
+        put(out, "install `")?
+        put(out, tool)?
+        put(out, "` and put it on PATH, or change the step's command")
+    }
+}
+
+test "the tool of a command" {
+    testing.expect(mem.eql(tool_of("bun run build"), "bun"))?
+    testing.expect(mem.eql(tool_of("  NODE_ENV=production npm run build"), "npm"))?
+    testing.expect(mem.eql(tool_of("cd web && bun run build"), ""))?
+    testing.expect(mem.eql(tool_of("./build.sh"), "./build.sh"))?
+    testing.expect(mem.eql(tool_of("make;ls"), "make"))?
+    testing.expect(mem.eql(tool_of(""), ""))?
+}
+
+test "the tail of an error output" {
+    defer var out = List(u8).init(heap.page())
+    tail("a\nb\n\nc\nd\n", 2, &mut out)?
+    testing.expect(out.as_slice() == "c\nd")?
+}

@@ -1,0 +1,225 @@
+// std.db.sql.parse.window: OVER, window definitions, frames and WINDOW (a phase of std.db.sql.parse).
+//
+//     over   := OVER name | OVER (def)
+//     def    := [base] [PARTITION BY e, ..] [ORDER BY term, ..] [frame]
+//     frame  := (ROWS | RANGE | GROUPS) (BETWEEN start AND end | start) [EXCLUDE (NO OTHERS | CURRENT ROW | GROUP | TIES)]
+//     start  := UNBOUNDED PRECEDING | e PRECEDING | CURRENT ROW | e FOLLOWING
+//     end    := e PRECEDING | CURRENT ROW | e FOLLOWING | UNBOUNDED FOLLOWING
+//     window := WINDOW name AS (def), ..
+//
+// Whether a frame is sensible (it ends before it starts, GROUPS without ORDER BY) is the checker's question.
+
+import std.db.sql
+import std.db.sql.ast
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.dialect.Feature
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.describe_tok
+import std.db.sql.lex.is_word
+import std.db.sql.parse.Parser
+import std.db.sql.parse.at
+import std.db.sql.parse.at_name
+import std.db.sql.parse.close
+import std.db.sql.parse.eat
+import std.db.sql.parse.eat_punct
+import std.db.sql.parse.expect
+import std.db.sql.parse.expect_close
+import std.db.sql.parse.expect_open
+import std.db.sql.parse.expr.expr
+import std.db.sql.parse.expr.expr_list
+import std.db.sql.parse.fail
+import std.db.sql.parse.fail_at
+import std.db.sql.parse.name
+import std.db.sql.parse.need
+import std.db.sql.parse.open
+import std.db.sql.parse.select.order_terms
+import std.db.sql.parse.tok
+import std.db.sql.parse.tok_at
+import std.meta.text
+import std.testing
+
+/// `OVER name` or `OVER (def)`, at OVER: the window's `Name` or `WindowDef`.
+pub fn over_clause(p: &mut Parser) usize {
+    need(p, Feature.Window)
+    p.pos += 1
+    if tok(p).k != Tk.Open { return name(p, "a window: `OVER w` or `OVER (ORDER BY ..)`") }
+    p.pos += 1
+    let def = window_def(p)
+    expect_close(p)
+    def
+}
+
+/// `WINDOW name AS (def), ..`, at WINDOW: the first `NamedWindow`.
+pub fn window_clause(p: &mut Parser) usize {
+    need(p, Feature.Window)
+    p.pos += 1
+    var chain = ast.Chain.init()
+    loop {
+        let n = open(p, NodeKind.NamedWindow)
+        p.ast.set_kid(n, ast.KID, name(p, "the window's name"))
+        expect(p, "AS", "write `WINDOW w AS (ORDER BY ..)`")
+        expect_open(p, "the window in parentheses: `w AS (PARTITION BY .. ORDER BY ..)`")
+        p.ast.set_kid(n, ast.WIN_DEF, window_def(p))
+        expect_close(p)
+        chain.push(&mut p.ast, close(p, n))
+        if not eat_punct(p, ",") { break }
+    }
+    chain.head
+}
+
+/// The words that start a part of a window, for did-you-mean.
+const WINDOW_WORDS = ["PARTITION", "ORDER", "ROWS", "RANGE", "GROUPS"]
+
+/// The words that start a frame bound, for did-you-mean.
+const BOUND_WORDS = ["BETWEEN", "UNBOUNDED", "CURRENT"]
+
+/// The inside of a window's parentheses.
+fn window_def(p: &mut Parser) usize {
+    let n = open(p, NodeKind.WindowDef)
+    // A base window's name is followed by the window's next part or its end; any other word is a misspelling.
+    let next = tok_at(p, 1)
+    let base_follows = next.k == Tk.Close or
+        is_word(next, "PARTITION") or
+        is_word(next, "ORDER") or
+        is_frame_word(next)
+    let base_word = at_name(p) and
+        not at(p, "PARTITION") and
+        not at(p, "ORDER") and
+        not is_frame_word(tok(p)) and
+        base_follows
+    if base_word { p.ast.set_kid(n, ast.WIN_BASE, name(p, "a window")) }
+    if at(p, "PARTITION") {
+        p.pos += 1
+        expect(p, "BY", "write `PARTITION BY x`")
+        p.ast.set_kid(n, ast.WIN_PARTITION, expr_list(p))
+    }
+    if at(p, "ORDER") {
+        p.pos += 1
+        expect(p, "BY", "write `ORDER BY x`")
+        p.ast.set_kid(n, ast.WIN_ORDER, order_terms(p))
+    }
+    if is_frame_word(tok(p)) { p.ast.set_kid(n, ast.WIN_FRAME, frame(p)) }
+    if tok(p).k != Tk.Close {
+        let t = tok(p)
+        let help = if t.k == Tk.Word {
+            lex.did_you_mean(t.text, &WINDOW_WORDS)
+        } else {
+            "write the window's parts in this order: base window, PARTITION BY, ORDER BY, ROWS / RANGE / GROUPS"
+        }
+        fail(
+            p,
+            text.concat(
+                "expected PARTITION BY, ORDER BY or a frame in the window, found ",
+                describe_tok(t),
+            ),
+            help,
+        )
+    }
+    close(p, n)
+}
+
+fn is_frame_word(t: lex.Tok) bool {
+    is_word(t, "ROWS") or is_word(t, "RANGE") or is_word(t, "GROUPS")
+}
+
+/// `ROWS | RANGE | GROUPS` and its bounds and EXCLUDE.
+fn frame(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Frame)
+    let mode = if at(p, "ROWS") { Op.Rows } else if at(p, "RANGE") { Op.Range } else { Op.Groups }
+    if mode == Op.Groups { need(p, Feature.WindowExclude) }
+    p.ast.set_op(n, mode)
+    p.pos += 1
+    if eat(p, "BETWEEN") {
+        p.ast.set_kid(n, ast.FRAME_START, bound(p, true))
+        expect(p, "AND", "write `BETWEEN start AND end`")
+        p.ast.set_kid(n, ast.FRAME_END, bound(p, false))
+    } else {
+        p.ast.set_kid(n, ast.FRAME_START, bound(p, true))
+    }
+    if at(p, "EXCLUDE") { exclude(p, n) }
+    close(p, n)
+}
+
+/// A frame bound; `start` is the first of BETWEEN's (or the only one), which cannot be UNBOUNDED FOLLOWING,
+/// as an end cannot be UNBOUNDED PRECEDING.
+fn bound(p: &mut Parser, start: bool) usize {
+    let n = open(p, NodeKind.Bound)
+    if eat(p, "UNBOUNDED") {
+        let preceding = eat(p, "PRECEDING")
+        if not preceding {
+            expect(p, "FOLLOWING", "write `UNBOUNDED PRECEDING` or `UNBOUNDED FOLLOWING`")
+        }
+        if preceding != start {
+            let which = if start {
+                "a frame cannot start at UNBOUNDED FOLLOWING"
+            } else {
+                "a frame cannot end at UNBOUNDED PRECEDING"
+            }
+            fail(p, which, "a frame runs from its start to its end: swap the bounds")
+        }
+        p.ast.set_op(n, if preceding { Op.UnboundedPreceding } else { Op.UnboundedFollowing })
+        return close(p, n)
+    }
+    if at(p, "CURRENT") {
+        p.pos += 1
+        expect(p, "ROW", "write `CURRENT ROW`")
+        p.ast.set_op(n, Op.CurrentRow)
+        return close(p, n)
+    }
+    let offset = expr(p)
+    p.ast.set_kid(n, ast.KID, offset)
+    let unfinished = not at(p, "PRECEDING") and not at(p, "FOLLOWING")
+    if unfinished and p.ast.kind(offset) == NodeKind.Column {
+        // `ROWS BETWEN 1 PRECEDING ..`: a misspelt keyword read as a column.
+        let word = p.ast.first(offset)
+        fail_at(
+            word,
+            text.concat(
+                "expected BETWEEN, UNBOUNDED, CURRENT ROW or an offset in the frame, found ",
+                describe_tok(word),
+            ),
+            lex.did_you_mean(word.text, &BOUND_WORDS),
+        )
+    }
+    if eat(p, "PRECEDING") {
+        p.ast.set_op(n, Op.Preceding)
+    } else {
+        expect(p, "FOLLOWING", "write `n PRECEDING` or `n FOLLOWING`")
+        p.ast.set_op(n, Op.Following)
+    }
+    close(p, n)
+}
+
+/// `EXCLUDE NO OTHERS | CURRENT ROW | GROUP | TIES`, at EXCLUDE.
+fn exclude(p: &mut Parser, n: usize) {
+    need(p, Feature.WindowExclude)
+    p.pos += 1
+    let flag = if eat(p, "NO") {
+        expect(p, "OTHERS", "write `EXCLUDE NO OTHERS`")
+        ast.EXCLUDE_NO_OTHERS
+    } else if eat(p, "CURRENT") {
+        expect(p, "ROW", "write `EXCLUDE CURRENT ROW`")
+        ast.EXCLUDE_CURRENT_ROW
+    } else if eat(p, "GROUP") {
+        ast.EXCLUDE_GROUP
+    } else {
+        expect(p, "TIES", "write EXCLUDE NO OTHERS, CURRENT ROW, GROUP or TIES")
+        ast.EXCLUDE_TIES
+    }
+    p.ast.set_flag(n, flag)
+}
+
+test "a window call and a named window" {
+    let d = comptime {
+        sql.dump_sqlite(
+            quote { SELECT sum(x) FILTER (WHERE x > 0) OVER (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM t WINDOW w AS (PARTITION BY k ORDER BY x DESC NULLS LAST) },
+        )
+    }
+    testing.expect_eq(
+        []u8,
+        "(Select _ (Core (ResultCol (Call (Name sum) _ _ (Column (Name x)) (Binary Gt (Column (Name x)) (Number 0)) (WindowDef (Name w) _ _ (Frame Rows #1048576 (Bound Preceding (Number 1)) (Bound CurrentRow))))) (TableRef (Name t)) _ _ _ (NamedWindow (Name w) (WindowDef _ (Column (Name k)) (Term #2560 (Column (Name x)))))))",
+        d,
+    )?
+}

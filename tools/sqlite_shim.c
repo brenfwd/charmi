@@ -21,7 +21,38 @@ static int charmi_utimes(const char *path, const struct timeval times[2]) {
 #endif
 #endif
 
+#if defined(__has_include)
+#if __has_include(<__llvm-libc-common.h>)
+/* LLVM-libc has the float forms of the inverse hyperbolic functions but not
+ * the double ones, which SQLite's math functions (SQLITE_ENABLE_MATH_FUNCTIONS:
+ * acosh, asinh, atanh) call.  The textbook identities, through log1p where a
+ * plain log would lose precision near 0. */
+#include <math.h>
+#define SHIM_LN2 0.69314718055994530942
+#define SHIM_HUGE 1e8 /* above it x*x may overflow, and ln(2x) is exact to a double */
+static double charmi_asinh(double x) {
+  double a = fabs(x);
+  if (a > SHIM_HUGE) return copysign(log(a) + SHIM_LN2, x);
+  return copysign(log1p(a + a * a / (1.0 + sqrt(1.0 + a * a))), x);
+}
+static double charmi_acosh(double x) {
+  if (x > SHIM_HUGE) return log(x) + SHIM_LN2;
+  double t = x - 1.0; /* NaN below 1: SQLite returns NULL */
+  return log1p(t + sqrt(2.0 * t + t * t));
+}
+static double charmi_atanh(double x) { return 0.5 * log1p(2.0 * x / (1.0 - x)); }
+#define asinh charmi_asinh
+#define acosh charmi_acosh
+#define atanh charmi_atanh
+#endif
+#endif
+
 #include "sqlite3.c"  /* found through -I<the fetched amalgamation> (tools/cdep_build.py) */
 #ifdef utimes
 #undef utimes
+#endif
+#ifdef asinh
+#undef asinh
+#undef acosh
+#undef atanh
 #endif

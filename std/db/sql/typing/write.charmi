@@ -1,0 +1,680 @@
+// std.db.sql.typing.write: INSERT, UPDATE, DELETE, upsert, RETURNING and PRAGMA on the tree (a module of
+// std.db.sql.typing).
+//
+// A write names one table of the schema (not a view or a CTE), and every value it stores is checked against
+// the column it goes into: its kind, and NULL only where the column takes it.  A parameter there takes the
+// column's type (`?T` for a nullable column), and an INSERT gives every NOT NULL column that has no default.
+// In a SET, `$p ?? e` is the partial update: `$p` is a `?T` of the column's type, and None keeps `e`.
+//
+// The target is an entry of the statement's scope, as a FROM item is (`UPDATE .. FROM` adds the FROM's), so
+// WHERE, SET and RETURNING resolve their names through std.db.sql.resolve.  RETURNING names the target's
+// columns unqualified, as SQLite does.
+
+import std.db.orm
+import std.db.orm.core.Kind
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.Verb
+import std.db.orm.core.cat
+import std.db.orm.core.emit
+import std.db.orm.core.fail
+import std.db.orm.core.kind_name
+import std.db.orm.core.number_sql
+import std.db.orm.core.quoted
+import std.db.orm.core.sql_string
+import std.db.orm.fields.reason
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.dialect
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.Tok
+import std.db.sql.lex.did_you_mean
+import std.db.sql.lex.same_name
+import std.db.sql.render
+import std.db.sql.resolve
+import std.db.sql.scope.min_len
+import std.db.sql.scope.push_entry
+import std.db.sql.sqlite
+import std.db.sql.typing.at
+import std.db.sql.typing.expr
+import std.db.sql.typing.first
+import std.db.sql.typing.name_of
+import std.db.sql.typing.resume
+import std.db.sql.typing.rules.column_expect
+import std.db.sql.typing.rules.compatible
+import std.db.sql.typing.rules.type_text
+import std.db.sql.typing.select
+import std.db.sql.typing.set_aside
+import std.meta.text
+import std.testing
+
+/// The most columns an INSERT names.
+const MAX_TARGETS: usize = 128
+
+/// The most names a did-you-mean considers.
+const MAX_NAMES: usize = 64
+
+/// The statement `t` (INSERT, UPDATE, DELETE or PRAGMA) into `p`: its verb, rendered SQL, parameters and
+/// RETURNING columns.
+pub fn statement(p: &mut Parser, t: Ast) {
+    let n = t.root
+    match t.kind(n) {
+        .Insert => insert(p, t, n),
+        .Update => update(p, t, n),
+        .Delete => delete(p, t, n),
+        _ => pragma(p, t, n),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The target
+
+/// The table a write names, how its columns are qualified (its alias, else its name), and where it is.
+const Target = struct { table: usize, alias: []u8, at: Span }
+
+/// The target of write `n` (`[schema.]table [AS alias] [INDEXED BY i | NOT INDEXED]`), rendered.
+fn target(p: &mut Parser, t: Ast, n: usize) Target {
+    let item = t.kid(n, ast.DML_TABLE)
+    let name = first(t, t.kid(item, ast.KID))
+    let schema = t.kid(item, ast.SCHEMA)
+    if schema != NONE { emit(p, text.concat(quoted(first(t, schema).text), ".")) }
+    let i = schema_table(p, name)
+    let tb = p.schema.tables[i]
+    if tb.view {
+        fail(
+            name.span,
+            cat("`", name.text, "` is a view: its rows cannot be written"),
+            "write to the tables it reads",
+        )
+    }
+    emit(p, quoted(tb.name))
+    var alias = tb.name
+    let a = t.kid(item, ast.ALIAS)
+    if a != NONE {
+        alias = name_of(t, a)
+        emit(p, text.concat(" AS ", quoted(alias)))
+    }
+    let index = t.kid(item, ast.INDEXED)
+    if index != NONE { emit(p, text.concat(" INDEXED BY ", quoted(first(t, index).text))) }
+    if t.has(item, ast.NOT_INDEXED) { emit(p, " NOT INDEXED") }
+    Target { table: i, alias: alias, at: name.span }
+}
+
+/// The table of the schema named by `name`; else an error with did-you-mean.
+fn schema_table(p: &Parser, name: Tok) usize {
+    for i in 0..p.schema.tables.len {
+        if same_name(p.schema.tables[i].name, name.text) { return i }
+    }
+    var names: [MAX_NAMES][]u8 = [""] ** MAX_NAMES
+    let count = min_len(p.schema.tables.len, MAX_NAMES)
+    for k in 0..count { names[k] = p.schema.tables[k].name }
+    fail(
+        name.span,
+        cat("no table `", name.text, "` in the schema"),
+        did_you_mean(name.text, names[0..count]),
+    )
+}
+
+/// The column `name` of table `table`: its schema index.
+fn table_column(p: &Parser, table: usize, name: Tok) usize {
+    let tb = p.schema.tables[table]
+    var names: [MAX_TARGETS][]u8 = [""] ** MAX_TARGETS
+    for c in tb.first..tb.first + tb.count {
+        if same_name(p.schema.columns[c].name, name.text) { return c }
+        if c - tb.first < MAX_TARGETS { names[c - tb.first] = p.schema.columns[c].name }
+    }
+    fail(
+        name.span,
+        cat("table `", tb.name, cat("` has no column `", name.text, "`")),
+        did_you_mean(name.text, names[0..min_len(tb.count, MAX_TARGETS)]),
+    )
+}
+
+/// The target `tg` as an entry of the scope, so names resolve through it; its index.
+fn enter_target(p: &mut Parser, tg: Target) usize {
+    let e = p.nscope
+    push_entry(p, tg.table, tg.alias, false, false, tg.at)
+    e
+}
+
+/// ` OR REPLACE`, ` OR IGNORE`, .. of INSERT or UPDATE node `n`.
+fn or_conflict(p: &mut Parser, t: Ast, n: usize) {
+    let word = match t.at(n).op {
+        .Rollback => "ROLLBACK",
+        .Abort => "ABORT",
+        .Replace => "REPLACE",
+        .Fail => "FAIL",
+        .Ignore => "IGNORE",
+        _ => "",
+    }
+    if word.len > 0 { emit(p, cat(" OR ", word, "")) }
+}
+
+/// `WITH ..` of write `n`, rendered with a space after it.
+fn with_part(p: &mut Parser, t: Ast, n: usize) {
+    let with = t.kid(n, ast.DML_WITH)
+    if with != NONE { resolve.with_clause(p, t, with) }
+}
+
+// ---------------------------------------------------------------------------
+// Values into columns
+
+/// The value `v` (written at `at`) goes into column `c`: its kind, and NULL only where the column takes it.
+/// A parameter takes the column's own type (`?T` when the column is nullable).
+fn assign(p: &mut Parser, c: usize, v: Ty, at: Span) {
+    let col = p.schema.columns[c]
+    if v.param is Some(i) {
+        p.params[i].stored = Some(c)
+        if p.params[i].ty.kind == Kind.Any {
+            p.params[i].ty = Ty {
+                kind: col.kind,
+                nullable: col.nullable,
+                column: Some(c),
+                param: None
+            }
+            return
+        }
+    }
+    if not compatible(col.kind, v.kind) {
+        fail(
+            at,
+            cat(
+                "`",
+                col.name,
+                cat("` is ", kind_name(col.kind), text.concat(", and this is ", type_text(p, v))),
+            ),
+            "give the column a value of its type, or CAST it",
+        )
+    }
+    if v.kind == Kind.Null and not col.nullable {
+        fail(at, cat("`", col.name, "` is NOT NULL"), "give it a value, or make the field `?T`")
+    }
+    if v.nullable and not col.nullable and v.param.is_none() {
+        fail(
+            at,
+            cat("this may be NULL, and `", col.name, cat("` is NOT NULL", reason(p.why), "")),
+            "give a fallback: `coalesce(.., value)`",
+        )
+    }
+}
+
+/// Expression `v` stored into column `c`, rendered and checked.
+fn store(p: &mut Parser, t: Ast, v: usize, c: usize) {
+    p.why = ""
+    let ty = expr.expect_expr(p, t, v, column_expect(p, c))
+    assign(p, c, ty, at(t, v))
+}
+
+/// ` WHERE e` of a write, when `cond` is one.
+fn where_clause(p: &mut Parser, t: Ast, cond: usize) {
+    if cond == NONE { return }
+    emit(p, " WHERE ")
+    p.no_aggregates = "WHERE"
+    let _ = expr.condition(p, t, cond)
+    p.no_aggregates = ""
+}
+
+// ---------------------------------------------------------------------------
+// INSERT
+
+/// The columns an INSERT fills, in order.
+const Columns = struct { cols: [MAX_TARGETS]usize, n: usize }
+
+fn insert(p: &mut Parser, t: Ast, n: usize) {
+    p.verb = Verb.Insert
+    with_part(p, t, n)
+    emit(p, if t.has(n, ast.REPLACE_VERB) { "REPLACE" } else { "INSERT" })
+    or_conflict(p, t, n)
+    emit(p, " INTO ")
+    let tg = target(p, t, n)
+    var cols = insert_columns(p, t, n, tg.table)
+    let source = t.kid(n, ast.INS_SOURCE)
+    if t.kind(source) == NodeKind.DefaultValues {
+        emit(p, " DEFAULT VALUES")
+        cols.n = 0
+    } else if values_only(t, source) {
+        emit(p, " VALUES ")
+        values_rows(p, t, t.kid(t.kid(source, ast.SEL_BODY), ast.KID), cols)
+    } else {
+        emit(p, " ")
+        insert_select(p, t, source, cols, tg)
+    }
+    check_omitted(p, tg, cols)
+    let e = enter_target(p, tg)
+    upserts(p, t, t.kid(n, ast.INS_UPSERT), tg)
+    returning(p, t, n, e)
+}
+
+/// The INSERT's column list, rendered, or every column of the table when it has none.
+fn insert_columns(p: &mut Parser, t: Ast, n: usize, table: usize) Columns {
+    var cols = Columns { cols: [0usize] ** MAX_TARGETS, n: 0 }
+    let head = t.kid(n, ast.INS_COLS)
+    if head == NONE {
+        let tb = p.schema.tables[table]
+        for c in tb.first..tb.first + tb.count { cols = with_column(cols, c, at(t, n)) }
+        return cols
+    }
+    emit(p, " (")
+    for name in t.items(head) {
+        let c = table_column(p, table, first(t, name))
+        if cols.n > 0 { emit(p, ", ") }
+        emit(p, quoted(p.schema.columns[c].name))
+        cols = with_column(cols, c, at(t, name))
+    }
+    emit(p, ")")
+    cols
+}
+
+/// `cols` and column `c` after them (named at `at`).
+fn with_column(cols: Columns, c: usize, at: Span) Columns {
+    if cols.n >= MAX_TARGETS { fail(at, "too many columns in one statement", "") }
+    var out = cols
+    out.cols[out.n] = c
+    out.n += 1
+    out
+}
+
+/// The INSERT's source `s` is a plain `VALUES (..), ..`: each value is checked against its column, at its token.
+fn values_only(t: Ast, s: usize) bool {
+    let node = t.at(s)
+    let cores = t.items(node.kids[ast.SEL_BODY])
+    cores.len == 1 and
+        t.kind(cores[0]) == NodeKind.Values and
+        node.kids[ast.SEL_WITH] == NONE and
+        node.kids[ast.SEL_ORDER] == NONE and
+        node.kids[ast.SEL_LIMIT] == NONE
+}
+
+/// The rows of `VALUES (..), ..` (the first `Row` `head`), one value per column of `cols`.
+fn values_rows(p: &mut Parser, t: Ast, head: usize, cols: Columns) {
+    for (r, row) in t.items(head).enumerate() {
+        if r > 0 { emit(p, ", ") }
+        let values = t.items(t.kid(row, ast.KID))
+        if values.len < cols.n {
+            fail(
+                t.toks[t.at(row).end - 1].span,  // the row's `)`
+                text.fmt("this row has {} values for {} columns", (values.len, cols.n)),
+                "give one value per column",
+            )
+        }
+        if values.len > cols.n {
+            fail(
+                at(t, values[cols.n]),
+                text.fmt("this row has more than {} values", cols.n),
+                "give one value per column",
+            )
+        }
+        emit(p, "(")
+        for (k, v) in values.enumerate() {
+            if k > 0 { emit(p, ", ") }
+            store(p, t, v, cols.cols[k])
+        }
+        emit(p, ")")
+    }
+}
+
+/// `INSERT .. SELECT` (node `s`): the select list fills `cols` in order, each item typed by its column.
+fn insert_select(p: &mut Parser, t: Ast, s: usize, cols: Columns, tg: Target) {
+    for k in 0..cols.n { p.expect_cols[k] = cols.cols[k] }
+    p.nexpect = cols.n
+    p.expect_level = p.level + 1
+    let r = select.select(p, t, s)
+    p.nexpect = 0
+    if r.1 != cols.n {
+        fail(
+            tg.at,
+            text.fmt(
+                "the SELECT returns {} columns for {} columns of `{}`",
+                (r.1, cols.n, p.schema.tables[tg.table].name),
+            ),
+            "make the column list and the select list the same length",
+        )
+    }
+    for k in 0..cols.n {
+        p.why = p.outs[r.0 + k].why
+        assign(p, cols.cols[k], p.outs[r.0 + k].ty, p.outs[r.0 + k].span)
+    }
+    p.nouts = r.0
+}
+
+/// An INSERT gives every NOT NULL column that has no default (an integer primary key is the rowid).
+fn check_omitted(p: &Parser, tg: Target, cols: Columns) {
+    let tb = p.schema.tables[tg.table]
+    for c in tb.first..tb.first + tb.count {
+        var given = false
+        for k in 0..cols.n { if cols.cols[k] == c { given = true } }
+        let col = p.schema.columns[c]
+        let optional = col.nullable or col.has_default or col.primary and col.kind == Kind.Int
+        if not given and not optional {
+            fail(
+                tg.at,
+                cat(
+                    "this INSERT leaves out `",
+                    col.name,
+                    "`, which is NOT NULL and has no default",
+                ),
+                cat("give `", col.name, "` a value, or the field `@orm.default(..)`"),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upsert
+
+/// `ON CONFLICT [(target) [WHERE e]] DO NOTHING | DO UPDATE SET .. [WHERE e]`, each clause of the list at `head`;
+/// `excluded.col` is the row that was refused.
+fn upserts(p: &mut Parser, t: Ast, head: usize, tg: Target) {
+    var excluded = false
+    for u in t.items(head) {
+        emit(p, " ON CONFLICT")
+        conflict_target(p, t, u, tg)
+        if t.has(u, ast.DO_NOTHING) {
+            emit(p, " DO NOTHING")
+            continue
+        }
+        emit(p, " DO UPDATE")
+        if not excluded {
+            push_entry(p, tg.table, "excluded", false, true, at(t, u))
+            p.scope[p.nscope - 1].prefix = "excluded."
+            excluded = true
+        }
+        set_list(p, t, t.kid(u, ast.UPS_SET), tg.table)
+        where_clause(p, t, t.kid(u, ast.UPS_WHERE))
+    }
+}
+
+/// ` (col, ..) [WHERE e]` of upsert `u`: unique columns of the target (or an index's expressions), named
+/// unqualified.
+fn conflict_target(p: &mut Parser, t: Ast, u: usize, tg: Target) {
+    let head = t.kid(u, ast.UPS_TARGET)
+    if head == NONE { return }
+    let e = p.nscope - 1
+    let prefix = p.scope[e].prefix
+    p.scope[e].prefix = ""
+    emit(p, " (")
+    for (i, term) in t.items(head).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        conflict_term(p, t, term, tg)
+    }
+    emit(p, ")")
+    where_clause(p, t, t.kid(u, ast.UPS_TARGET_WHERE))
+    p.scope[e].prefix = prefix
+}
+
+/// One column of a conflict target: a column must be unique for a row to conflict on it.
+fn conflict_term(p: &mut Parser, t: Ast, term: usize, tg: Target) {
+    let value = t.kid(term, ast.KID)
+    if t.kind(value) == NodeKind.Column and t.kid(value, ast.TABLE) == NONE {
+        let name = first(t, t.kid(value, ast.KID))
+        let col = p.schema.columns[table_column(p, tg.table, name)]
+        if not (col.unique or col.primary) {
+            fail(
+                name.span,
+                cat("`", col.name, "` is not unique, so no row conflicts on it"),
+                "mark the field `@orm.unique` or `@orm.primary_key`, or name a unique column",
+            )
+        }
+        emit(p, quoted(col.name))
+    } else {
+        let _ = expr.expr(p, t, value)
+    }
+    if t.has(term, ast.ASC) { emit(p, " ASC") }
+    if t.has(term, ast.DESC) { emit(p, " DESC") }
+}
+
+// ---------------------------------------------------------------------------
+// SET
+
+/// ` SET col = value, ..` (the first `Assign` `head`) into table `table`.
+fn set_list(p: &mut Parser, t: Ast, head: usize, table: usize) {
+    emit(p, " SET ")
+    for (i, a) in t.items(head).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        if t.has(a, ast.MULTI) {
+            row_assignment(p, t, a, table)
+        } else {
+            let c = table_column(p, table, first(t, t.kid(a, ast.KID)))
+            emit(p, text.concat(quoted(p.schema.columns[c].name), " = "))
+            let v = t.kid(a, ast.VALUE)
+            if t.kind(v) == NodeKind.Patch { patch_value(p, t, v, c) } else { store(p, t, v, c) }
+        }
+    }
+}
+
+/// `col = $p ?? e`: a partial update.  `$p` is a `?T` of the column's type (a `??T` when the column is
+/// nullable: `Some(None)` sets NULL); None keeps `e`, usually the column itself.  `$p` binds two placeholders:
+/// whether it is given, and its value.
+fn patch_value(p: &mut Parser, t: Ast, v: usize, c: usize) {
+    let col = p.schema.columns[c]
+    let ty = Ty { kind: col.kind, nullable: col.nullable, column: Some(c), param: None }
+    let i = render.read_param(p, t, t.kid(v, ast.KID), ty)
+    p.params[i].patch = true
+    p.nslots += 1
+    let given = dialect.placeholder(sqlite.DIALECT, p.params[i].slot + 1)
+    let value = dialect.placeholder(sqlite.DIALECT, p.params[i].slot + 2)
+    emit(p, cat("CASE WHEN ", given, cat(" THEN ", value, " ELSE ")))
+    store(p, t, t.kid(v, ast.VALUE), c)
+    emit(p, " END")
+}
+
+/// `(a, b) = (x, y)` or `(a, b) = (SELECT ..)`: one value per column, each checked against its column.
+fn row_assignment(p: &mut Parser, t: Ast, a: usize, table: usize) {
+    var cols = Columns { cols: [0usize] ** MAX_TARGETS, n: 0 }
+    emit(p, "(")
+    for name in t.items(t.kid(a, ast.KID)) {
+        let c = table_column(p, table, first(t, name))
+        if cols.n > 0 { emit(p, ", ") }
+        emit(p, quoted(p.schema.columns[c].name))
+        cols = with_column(cols, c, at(t, name))
+    }
+    emit(p, ") = ")
+    let v = t.kid(a, ast.VALUE)
+    match t.kind(v) {
+        .RowValue => row_values(p, t, v, cols),
+        .Subquery => row_subquery(p, t, v, cols),
+        _ => fail(
+            at(t, v),
+            text.fmt("{} columns are set from one value", cols.n),
+            "give a value per column, `(a, b) = (x, y)`, or a subquery of as many columns",
+        ),
+    }
+}
+
+/// `(x, y, ..)` set into `cols`.
+fn row_values(p: &mut Parser, t: Ast, v: usize, cols: Columns) {
+    let values = t.items(t.kid(v, ast.KID))
+    if values.len != cols.n {
+        fail(
+            at(t, v),
+            text.fmt("{} values for {} columns", (values.len, cols.n)),
+            "give one value per column",
+        )
+    }
+    emit(p, "(")
+    for (k, value) in values.enumerate() {
+        if k > 0 { emit(p, ", ") }
+        store(p, t, value, cols.cols[k])
+    }
+    emit(p, ")")
+}
+
+/// `(SELECT ..)` set into `cols`: one row of as many columns, each typed by its column.  A subquery that finds
+/// no row sets NULL.
+fn row_subquery(p: &mut Parser, t: Ast, v: usize, cols: Columns) {
+    for k in 0..cols.n { p.expect_cols[k] = cols.cols[k] }
+    p.nexpect = cols.n
+    p.expect_level = p.level + 1
+    emit(p, "(")
+    let r = select.nested(p, t, t.kid(v, ast.KID))
+    emit(p, ")")
+    p.nexpect = 0
+    if r.1 != cols.n {
+        fail(
+            at(t, v),
+            text.fmt("the subquery returns {} columns for {} columns", (r.1, cols.n)),
+            "select one column per column set",
+        )
+    }
+    for k in 0..cols.n {
+        let o = p.outs[r.0 + k]
+        p.why = if p.one_row { o.why } else { "the subquery may find no row" }
+        let ty = Ty {
+            kind: o.ty.kind,
+            nullable: o.ty.nullable or not p.one_row,
+            column: None,
+            param: o.ty.param
+        }
+        assign(p, cols.cols[k], ty, o.span)
+    }
+    p.nouts = r.0
+}
+
+// ---------------------------------------------------------------------------
+// UPDATE, DELETE, RETURNING
+
+fn update(p: &mut Parser, t: Ast, n: usize) {
+    p.verb = Verb.Update
+    with_part(p, t, n)
+    emit(p, "UPDATE")
+    or_conflict(p, t, n)
+    emit(p, " ")
+    let tg = target(p, t, n)
+    let e = enter_target(p, tg)
+    // `UPDATE t SET .. FROM ..` (SQLite 3.33): the FROM's tables are read first, so the SET can name them.
+    var from_sql: []u8 = ""
+    let from = t.kid(n, ast.UPD_FROM)
+    if from != NONE {
+        let saved = set_aside(p)
+        resolve.from_clause(p, t, from)
+        from_sql = resume(p, saved)
+    }
+    set_list(p, t, t.kid(n, ast.UPD_SET), tg.table)
+    emit(p, from_sql)
+    where_clause(p, t, t.kid(n, ast.DML_WHERE))
+    // RETURNING reads the updated table's row only, as SQLite does.
+    p.nscope = e + 1
+    returning(p, t, n, e)
+}
+
+fn delete(p: &mut Parser, t: Ast, n: usize) {
+    p.verb = Verb.Delete
+    with_part(p, t, n)
+    emit(p, "DELETE FROM ")
+    let tg = target(p, t, n)
+    let e = enter_target(p, tg)
+    where_clause(p, t, t.kid(n, ast.DML_WHERE))
+    returning(p, t, n, e)
+}
+
+/// ` RETURNING ..` of write `n`, whose target is scope entry `e`: the statement's result columns.
+fn returning(p: &mut Parser, t: Ast, n: usize, e: usize) {
+    let head = t.kid(n, ast.DML_RETURNING)
+    if head == NONE { return }
+    emit(p, " RETURNING ")
+    p.scope[e].prefix = ""
+    p.result_first = p.nouts
+    select.select_list(p, t, head)
+    p.result_count = p.nouts - p.result_first
+}
+
+// ---------------------------------------------------------------------------
+// PRAGMA
+
+/// `PRAGMA [schema.]name [= value | (value)]`.  `PRAGMA name` returns one column, `name`; `PRAGMA name = v`
+/// sets it (as an UPDATE changes the database) and returns none.  `PRAGMA name(arg)` returns columns only its
+/// table function names.
+fn pragma(p: &mut Parser, t: Ast, n: usize) {
+    let node = t.at(n)
+    let name = first(t, node.kids[ast.KID])
+    let sets = node.op == Op.Eq
+    p.verb = if sets { Verb.Update } else { Verb.Select }
+    emit(p, "PRAGMA ")
+    let schema = node.kids[ast.SCHEMA]
+    if schema != NONE { emit(p, text.concat(quoted(first(t, schema).text), ".")) }
+    emit(p, name.text)
+    let value = node.kids[ast.PRAGMA_VALUE]
+    if value == NONE {
+        p.result_first = p.nouts
+        p.why = ""
+        select.add_out(
+            p,
+            lex.lower(name.text),
+            Ty { kind: Kind.Any, nullable: false, column: None, param: None },
+            name.span,
+            None,
+        )
+        p.result_count = 1
+        return
+    }
+    if not sets {
+        fail(
+            name.span,
+            cat("the columns of `PRAGMA ", name.text, "(..)` are not known here"),
+            cat("read it as a table: `SELECT .. FROM pragma_", lex.lower(name.text), "(..)`"),
+        )
+    }
+    emit(p, text.concat(" = ", pragma_value(t, value)))
+}
+
+/// A pragma's value: a name, a string, or a number with its sign.
+fn pragma_value(t: Ast, v: usize) []u8 {
+    var out: []u8 = ""
+    let node = t.at(v)
+    for i in node.tok..node.end {
+        let tk = t.toks[i]
+        let piece = if tk.k == Tk.Str {
+            sql_string(tk)
+        } else if tk.k == Tk.Int or tk.k == Tk.Real {
+            number_sql(tk)
+        } else {
+            tk.text
+        }
+        out = text.concat(out, piece)
+    }
+    out
+}
+
+const TestUser = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique pub name: []u8,
+    pub age: i64,
+    pub nickname: ?[]u8,
+}
+const TestSchema = struct { pub users: TestUser }
+
+test "a target's alias, a partial update and a row assignment are typed and rendered" {
+    let sql = orm.sql_text(
+        TestSchema,
+        { UPDATE users AS u SET age = $p.age ?? u.age, (name, nickname) = ($n, NULL) WHERE u.id IN $ids RETURNING id },
+    )
+    testing.expect_eq(
+        []u8,
+        "UPDATE \"users\" AS \"u\" SET \"age\" = CASE WHEN ?1 THEN ?2 ELSE \"u\".\"age\" END, (\"name\", \"nickname\") = (?3, NULL) WHERE \"u\".\"id\" IN (SELECT value FROM json_each(?4)) RETURNING \"id\"",
+        sql,
+    )?
+}
+
+test "upsert clauses, `excluded`, and a PRAGMA" {
+    let sql = orm.sql_text(
+        TestSchema,
+        { INSERT INTO users (name, age) VALUES ($n, 1) ON CONFLICT (name) DO UPDATE SET age = excluded.age + 1 ON CONFLICT DO NOTHING },
+    )
+    testing.expect_eq(
+        []u8,
+        "INSERT INTO \"users\" (\"name\", \"age\") VALUES (?1, 1) ON CONFLICT (\"name\") DO UPDATE SET \"age\" = excluded.\"age\" + 1 ON CONFLICT DO NOTHING",
+        sql,
+    )?
+    testing.expect_eq([]u8, "PRAGMA user_version = -3", orm.sql_text(
+        TestSchema,
+        { PRAGMA user_version = -3 },
+    ))?
+    testing.expect_eq([]u8, "PRAGMA \"main\".user_version = 1", orm.sql_text(
+        TestSchema,
+        { PRAGMA main.user_version = 1 },
+    ))?
+}

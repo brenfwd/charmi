@@ -1,0 +1,253 @@
+// std.db.sql.parse.select: SELECT (a phase of std.db.sql.parse).
+//
+//     select := [WITH ..] core (compound core)* [ORDER BY term, ..] [LIMIT e [(OFFSET | ,) e]]
+//     core   := SELECT [DISTINCT | ALL] col, .. [FROM from] [WHERE e] [GROUP BY e, ..] [HAVING e]
+//               [WINDOW name AS (..), ..]
+//             | VALUES (e, ..), ..
+//     col    := * | table.* | e [[AS] alias]
+//     term   := e [ASC | DESC] [NULLS (FIRST | LAST)]
+
+import std.db.sql
+import std.db.sql.ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.dialect.Feature
+import std.db.sql.lex.Tk
+import std.db.sql.lex.is_punct
+import std.db.sql.lex.is_word
+import std.db.sql.parse.Parser
+import std.db.sql.parse.at
+import std.db.sql.parse.close
+import std.db.sql.parse.eat
+import std.db.sql.parse.eat_punct
+import std.db.sql.parse.expect
+import std.db.sql.parse.expect_close
+import std.db.sql.parse.expr.expr
+import std.db.sql.parse.expr.expr_list
+import std.db.sql.parse.fail
+import std.db.sql.parse.from.from_clause
+import std.db.sql.parse.is_name
+import std.db.sql.parse.leaf
+import std.db.sql.parse.name
+import std.db.sql.parse.need
+import std.db.sql.parse.open
+import std.db.sql.parse.tok
+import std.db.sql.parse.tok_at
+import std.db.sql.parse.window.window_clause
+import std.db.sql.parse.with.with_clause
+import std.testing
+
+/// A SELECT (or VALUES), with its own WITH if it has one.
+pub fn select_stmt(p: &mut Parser) usize {
+    let with = if at(p, "WITH") { with_clause(p) } else { NONE }
+    select_with(p, with)
+}
+
+/// A SELECT whose WITH (or NONE) was read before it.
+pub fn select_with(p: &mut Parser, with: usize) usize {
+    let n = if with != NONE {
+        p.ast.push(NodeKind.Select, p.ast.at(with).tok)
+    } else {
+        open(p, NodeKind.Select)
+    }
+    p.ast.set_kid(n, ast.SEL_WITH, with)
+    var cores = ast.Chain.init()
+    cores.push(&mut p.ast, core(p))
+    loop {
+        let op = compound_op(p)
+        if op == Op.None { break }
+        let c = core(p)
+        p.ast.set_op(c, op)
+        cores.push(&mut p.ast, c)
+    }
+    p.ast.set_kid(n, ast.SEL_BODY, cores.head)
+    if at(p, "ORDER") {
+        p.pos += 1
+        expect(p, "BY", "write `ORDER BY x`")
+        p.ast.set_kid(n, ast.SEL_ORDER, order_terms(p))
+    }
+    limit_clause(p, n)
+    close(p, n)
+}
+
+/// UNION [ALL], INTERSECT or EXCEPT, moving past it; else Op.None.
+fn compound_op(p: &mut Parser) Op {
+    let op = if at(p, "UNION") {
+        if is_word(tok_at(p, 1), "ALL") { Op.UnionAll } else { Op.Union }
+    } else if at(p, "INTERSECT") {
+        Op.Intersect
+    } else if at(p, "EXCEPT") {
+        Op.Except
+    } else {
+        Op.None
+    }
+    if op == Op.UnionAll { p.pos += 1 }
+    if op != Op.None { p.pos += 1 }
+    op
+}
+
+/// `LIMIT count [OFFSET skip]` or `LIMIT skip, count`.  SQLite has no OFFSET without LIMIT.
+fn limit_clause(p: &mut Parser, n: usize) {
+    if at(p, "OFFSET") {
+        fail(
+            p,
+            "SQLite takes OFFSET only after LIMIT",
+            "write `LIMIT -1 OFFSET n` (-1 is no limit)",
+        )
+    }
+    if not eat(p, "LIMIT") { return }
+    let first = expr(p)
+    if eat(p, "OFFSET") {
+        p.ast.set_kid(n, ast.SEL_LIMIT, first)
+        p.ast.set_kid(n, ast.SEL_OFFSET, expr(p))
+    } else if eat_punct(p, ",") {
+        p.ast.set_flag(n, ast.LIMIT_COMMA)
+        p.ast.set_kid(n, ast.SEL_OFFSET, first)
+        p.ast.set_kid(n, ast.SEL_LIMIT, expr(p))
+    } else {
+        p.ast.set_kid(n, ast.SEL_LIMIT, first)
+    }
+}
+
+/// One SELECT core, or VALUES.
+fn core(p: &mut Parser) usize {
+    if at(p, "VALUES") { return values(p) }
+    let n = open(p, NodeKind.Core)
+    expect(p, "SELECT", "start each part of a compound with SELECT or VALUES")
+    if eat(p, "DISTINCT") {
+        p.ast.set_flag(n, ast.DISTINCT)
+    } else if eat(p, "ALL") {
+        p.ast.set_flag(n, ast.ALL)
+    }
+    p.ast.set_kid(n, ast.CORE_COLS, result_columns(p, true))
+    if eat(p, "FROM") { p.ast.set_kid(n, ast.CORE_FROM, from_clause(p)) }
+    if eat(p, "WHERE") { p.ast.set_kid(n, ast.CORE_WHERE, expr(p)) }
+    if at(p, "GROUP") {
+        p.pos += 1
+        expect(p, "BY", "write `GROUP BY x`")
+        p.ast.set_kid(n, ast.CORE_GROUP, expr_list(p))
+    }
+    if eat(p, "HAVING") { p.ast.set_kid(n, ast.CORE_HAVING, expr(p)) }
+    if at_window_clause(p) { p.ast.set_kid(n, ast.CORE_WINDOW, window_clause(p)) }
+    close(p, n)
+}
+
+/// `WINDOW name AS (..)` is next (WINDOW is a name elsewhere, as in SQLite's tokenizer).
+pub fn at_window_clause(p: &Parser) bool {
+    at(p, "WINDOW") and tok_at(p, 1).k == Tk.Word and is_word(tok_at(p, 2), "AS")
+}
+
+/// `VALUES (e, ..), (e, ..)`.
+pub fn values(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Values)
+    p.pos += 1
+    var rows = ast.Chain.init()
+    loop {
+        let row = open(p, NodeKind.Row)
+        if tok(p).k != Tk.Open {
+            fail(p, "expected `(` for a row of VALUES", "write `VALUES (1, \"a\"), (2, \"b\")`")
+        }
+        p.pos += 1
+        p.ast.set_kid(row, ast.KID, expr_list(p))
+        expect_close(p)
+        rows.push(&mut p.ast, close(p, row))
+        if not eat_punct(p, ",") { break }
+    }
+    p.ast.set_kid(n, ast.KID, rows.head)
+    close(p, n)
+}
+
+/// A select list or RETURNING list: `*`, `t.*` (when `qualified_star`) and `e [[AS] alias]`; the first node.
+pub fn result_columns(p: &mut Parser, qualified_star: bool) usize {
+    var chain = ast.Chain.init()
+    loop {
+        chain.push(&mut p.ast, result_column(p, qualified_star))
+        if not eat_punct(p, ",") { break }
+    }
+    chain.head
+}
+
+fn result_column(p: &mut Parser, qualified_star: bool) usize {
+    if is_punct(tok(p), "*") {
+        let star = open(p, NodeKind.Star)
+        p.pos += 1
+        return close(p, star)
+    }
+    if qualified_star and
+        is_name(p, tok(p)) and
+        is_punct(tok_at(p, 1), ".") and
+        is_punct(tok_at(p, 2), "*") {
+        let star = open(p, NodeKind.Star)
+        p.ast.set_kid(star, ast.KID, name(p, "a table"))
+        p.pos += 2
+        return close(p, star)
+    }
+    let n = open(p, NodeKind.ResultCol)
+    p.ast.set_kid(n, ast.KID, expr(p))
+    p.ast.set_kid(n, ast.ALIAS, alias(p))
+    close(p, n)
+}
+
+/// `[AS] name` after a result column or FROM item: its `Name`, or NONE.  Without AS, a word is an alias unless
+/// it is reserved or starts a clause (`WINDOW w AS`, `INDEXED BY`).
+pub fn alias(p: &mut Parser) usize {
+    if eat(p, "AS") {
+        // SQLite reads a string after AS as a name (`AS "total"`, its `AS 'total'`).
+        if tok(p).k == Tk.Str { return leaf(p, NodeKind.Name) }
+        return name(p, "a name after `AS`")
+    }
+    let t = tok(p)
+    if not is_name(p, t) or
+        is_word(t, "OFFSET") or
+        at_window_clause(p) or
+        is_word(t, "INDEXED") and is_word(tok_at(p, 1), "BY") {
+        return NONE
+    }
+    leaf(p, NodeKind.Name)
+}
+
+/// `term, ..` of an ORDER BY (the BY read): the first `Term`.
+pub fn order_terms(p: &mut Parser) usize {
+    var chain = ast.Chain.init()
+    loop {
+        chain.push(&mut p.ast, order_term(p))
+        if not eat_punct(p, ",") { break }
+    }
+    chain.head
+}
+
+/// `e [ASC | DESC] [NULLS (FIRST | LAST)]`.
+pub fn order_term(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Term)
+    p.ast.set_kid(n, ast.KID, expr(p))
+    if eat(p, "ASC") {
+        p.ast.set_flag(n, ast.ASC)
+    } else if eat(p, "DESC") {
+        p.ast.set_flag(n, ast.DESC)
+    }
+    if at(p, "NULLS") {
+        need(p, Feature.NullsOrder)
+        p.pos += 1
+        if eat(p, "FIRST") {
+            p.ast.set_flag(n, ast.NULLS_FIRST)
+        } else {
+            expect(p, "LAST", "write `NULLS FIRST` or `NULLS LAST`")
+            p.ast.set_flag(n, ast.NULLS_LAST)
+        }
+    }
+    close(p, n)
+}
+
+test "a compound SELECT: cores by `next`, ORDER BY and LIMIT on the whole" {
+    let d = comptime {
+        sql.dump_sqlite(
+            quote { SELECT DISTINCT a FROM t UNION ALL VALUES (1) ORDER BY 1 DESC LIMIT 2, 3 },
+        )
+    }
+    testing.expect_eq(
+        []u8,
+        "(Select #2097152 _ [(Core #1 (ResultCol (Column (Name a))) (TableRef (Name t))) (Values UnionAll (Row (Number 1)))] (Term #512 (Number 1)) (Number 3) (Number 2))",
+        d,
+    )?
+}

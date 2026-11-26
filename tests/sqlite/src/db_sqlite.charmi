@@ -486,3 +486,144 @@ test "sqlite send/sync bounds and NO_MUTEX rejection" {
     let c = m.into_inner()
     c.close()
 }
+
+fn bound_unstepped_no_alias(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    let q = "SELECT ?"
+    var a = conn.statement(q)?
+    a.bind_int(1, 10)?
+    // `a` is bound but not yet stepped: a second `statement(q)` must not alias or wipe `a`.
+    var b = conn.statement(q)?
+    b.bind_int(1, 20)?
+    testing.expect(conn.prepared() == 2)?
+    testing.expect(a.step()?)?
+    testing.expect(a.column_int(0) == 10)?
+    testing.expect(not a.step()?)?
+    testing.expect(b.step()?)?
+    testing.expect(b.column_int(0) == 20)?
+    testing.expect(not b.step()?)?
+    // After reaching DONE both are idle and reused without growing the cache.
+    var c = conn.statement(q)?
+    c.bind_int(1, 30)?
+    testing.expect(c.step()?)?
+    testing.expect(c.column_int(0) == 30)?
+    c.reset()
+    testing.expect(conn.prepared() == 2)?
+    Ok()
+}
+
+test "bound-but-unstepped cached statement is not aliased" {
+    bound_unstepped_no_alias(heap.page())?
+}
+
+fn handles_after_conn_close(alloc: Allocator) !void {
+    // 1. Prepared outliving Conn.close() fails with Invalid and closes cleanly.
+    var c1 = open(alloc)?
+    let p_res = c1.prepare("SELECT 1")
+    c1.close()
+    var p = p_res?
+    match p.step() {
+        Err(db.Error.Invalid) => {},
+        _ => {
+            p.close()
+            return Err(testing.fail("Prepared.step after Conn.close must return Invalid"))
+        },
+    }
+    p.close()
+
+    // 2. Tx outliving Conn.close(): commit returns Invalid, rollback is a safe no-op.
+    var c2 = open(alloc)?
+    let tx_res = c2.begin()
+    c2.close()
+    let tx = tx_res?
+    match tx.commit() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Tx.commit after Conn.close must return Invalid")),
+    }
+
+    var c3 = open(alloc)?
+    let tx2_res = c3.begin()
+    c3.close()
+    let tx2 = tx2_res?
+    tx2.rollback()
+
+    // 3. Savepoint outliving Conn.close() returns Invalid.
+    var c4 = open(alloc)?
+    errdefer c4.close()
+    var tx3 = c4.begin()?
+    let sp_res = tx3.savepoint("s1")
+    tx3.rollback()
+    c4.close()
+    let sp = sp_res?
+    match sp.release() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Savepoint.release after Conn.close must return Invalid")),
+    }
+    match sp.rollback_to() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Savepoint.rollback_to after Conn.close must return Invalid")),
+    }
+
+    // 4. Blob outliving Conn.close(): len is 0, read/write/close return Invalid.
+    var c5 = open(alloc)?
+    errdefer c5.close()
+    c5.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB)")?
+    c5.exec("INSERT INTO t (b) VALUES (zeroblob(4))")?
+    let blob_res = c5.open_blob("t", "b", 1, true)
+    c5.close()
+    var blob = blob_res?
+    errdefer blob.close()
+    testing.expect(blob.len() == 0)?
+    var buf: [4]u8 = [0u8] ** 4
+    match blob.read_at(0, &mut buf) {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Blob.read_at after Conn.close must return Invalid")),
+    }
+    match blob.write_at(0, "abcd") {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Blob.write_at after Conn.close must return Invalid")),
+    }
+    match blob.close() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Blob.close after Conn.close must return Invalid")),
+    }
+    Ok()
+}
+
+test "Prepared, Tx, Savepoint, and Blob after Conn.close return Invalid" {
+    handles_after_conn_close(heap.page())?
+}
+
+fn column_value_all_types(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    var st = conn.statement("SELECT 7, 1.5, 'hi', X'AABB', NULL")?
+    defer st.reset()
+    testing.expect(st.step()?)?
+    match st.column_value(0)? {
+        db.Value.Int(v) => testing.expect(v == 7)?,
+        _ => return Err(testing.fail("expected Int")),
+    }
+    match st.column_value(1)? {
+        db.Value.Real(v) => testing.expect(v == 1.5)?,
+        _ => return Err(testing.fail("expected Real")),
+    }
+    match st.column_value(2)? {
+        db.Value.Text(v) => testing.expect(v == "hi")?,
+        _ => return Err(testing.fail("expected Text")),
+    }
+    match st.column_value(3)? {
+        db.Value.Blob(v) => testing.expect(v.len == 2 and v[0] == 0xAA and v[1] == 0xBB)?,
+        _ => return Err(testing.fail("expected Blob")),
+    }
+    match st.column_value(4)? {
+        db.Value.Null => {},
+        _ => return Err(testing.fail("expected Null")),
+    }
+    Ok()
+}
+
+test "column_value handles all SQLite storage classes" {
+    column_value_all_types(heap.page())?
+}

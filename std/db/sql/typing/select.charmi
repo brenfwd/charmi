@@ -1,0 +1,543 @@
+// std.db.sql.typing.select: SELECT on the tree: WITH, compound parts, VALUES, the select list, WHERE, GROUP BY,
+// HAVING, WINDOW, ORDER BY and LIMIT (a module of std.db.sql.typing).  FROM is resolved first (std.db.sql.resolve)
+// so the select list's names bind; each clause renders on its own and the core is put back in SQL's order.
+
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Out
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.add_col
+import std.db.orm.core.cat
+import std.db.orm.core.col_at
+import std.db.orm.core.emit
+import std.db.orm.core.fail
+import std.db.orm.core.quoted
+import std.db.orm.core.scalar
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.same_name
+import std.db.sql.resolve
+import std.db.sql.scope.KEY_STRIDE
+import std.db.sql.scope.column_key
+import std.db.sql.scope.qualified_entry
+import std.db.sql.typing.at
+import std.db.sql.typing.expr
+import std.db.sql.typing.first
+import std.db.sql.typing.name_of
+import std.db.sql.typing.parenthesized
+import std.db.sql.typing.resume
+import std.db.sql.typing.rules.column_expect
+import std.db.sql.typing.rules.settle_kind
+import std.db.sql.typing.rules.type_text
+import std.db.sql.typing.rules.unify
+import std.db.sql.typing.set_aside
+import std.db.sql.typing.tok_before
+import std.db.sql.typing.window
+import std.meta.text
+
+/// What a SELECT nested in another (in an expression, FROM or a CTE) must not see of the one around it.
+const Outer = struct {
+    aggregates: bool,
+    min_max: bool,
+    grouped: bool,
+    no_aggregates: []u8,
+    no_windows: []u8,
+    alias_first: usize,
+    alias_count: usize,
+    alias_first_choice: bool,
+    tracking: bool,
+    expect: ?Ty,
+}
+
+/// A SELECT inside an expression, FROM or a CTE (node `n`): its own aggregates, aliases and GROUP BY.
+pub fn nested(p: &mut Parser, t: Ast, n: usize) (usize, usize) {
+    let outer = Outer {
+        aggregates: p.aggregates,
+        min_max: p.min_max,
+        grouped: p.grouped,
+        no_aggregates: p.no_aggregates,
+        no_windows: p.no_windows,
+        alias_first: p.alias_first,
+        alias_count: p.alias_count,
+        alias_first_choice: p.alias_first_choice,
+        tracking: p.tracking,
+        expect: p.expect,
+    }
+    p.expect = None
+    p.no_aggregates = ""
+    p.no_windows = ""
+    p.alias_count = 0
+    p.alias_first_choice = false
+    p.tracking = false
+    let r = select(p, t, n)
+    p.aggregates = outer.aggregates
+    p.min_max = outer.min_max
+    p.grouped = outer.grouped
+    p.no_aggregates = outer.no_aggregates
+    p.no_windows = outer.no_windows
+    p.alias_first = outer.alias_first
+    p.alias_count = outer.alias_count
+    p.alias_first_choice = outer.alias_first_choice
+    p.tracking = outer.tracking
+    p.expect = outer.expect
+    r
+}
+
+/// A whole SELECT (node `n`: WITH, compound parts, ORDER BY, LIMIT): its result columns, `outs[first ..][.. count]`.
+pub fn select(p: &mut Parser, t: Ast, n: usize) (usize, usize) {
+    p.level += 1
+    let mark = p.nscope
+    // The columns a USING or NATURAL join merges are this SELECT's (each core's): scope indexes are reused.
+    let hidden_mark = p.nhidden
+    let first_out = p.nouts
+    let with = t.kid(n, ast.SEL_WITH)
+    if with != NONE { resolve.with_clause(p, t, with) }
+    let cores = t.items(t.kid(n, ast.SEL_BODY))
+    select_core(p, t, cores[0])
+    let count = p.nouts - first_out
+    if p.defining is Some(r) {
+        if p.level == p.defining_level + 1 and p.rels[r].pending {
+            define_cte(p, r, first_out, count)
+        }
+    }
+    for c in cores[1..cores.len] {
+        p.nscope = mark
+        p.nhidden = hidden_mark
+        compound_part(p, t, c, first_out, count)
+    }
+    let order = t.kid(n, ast.SEL_ORDER)
+    if order != NONE { order_by(p, t, order, first_out, count) }
+    limit_clause(p, t, n)
+    if cores.len > 1 { p.one_row = false }
+    p.nscope = mark
+    p.nhidden = hidden_mark
+    p.level -= 1
+    (first_out, count)
+}
+
+/// ` UNION [ALL] | INTERSECT | EXCEPT core`: as many columns as the first core, each of one type with its own.
+fn compound_part(p: &mut Parser, t: Ast, c: usize, first_out: usize, count: usize) {
+    let op = t.at(c).op
+    // The compound's keyword: just before the core, or before ALL.
+    let word = tok_before(t, c, if op == Op.UnionAll { 2 } else { 1 })
+    emit(p, cat(" ", word.up, if op == Op.UnionAll { " ALL " } else { " " }))
+    let second = p.nouts
+    select_core(p, t, c)
+    if p.nouts - second != count {
+        fail(
+            word.span,
+            text.fmt(
+                "each SELECT of a {} returns the same number of columns ({} here, {} before)",
+                (word.up, p.nouts - second, count),
+            ),
+            "make the select lists the same length",
+        )
+    }
+    for i in 0..count {
+        let o = p.outs[second + i]
+        p.outs[first_out + i].ty = unify(p, Some(p.outs[first_out + i].ty), o.ty, o.span)
+    }
+    p.nouts = second
+}
+
+// ---------------------------------------------------------------------------
+// One SELECT core
+
+/// `SELECT .. FROM .. WHERE .. GROUP BY .. HAVING .. WINDOW ..` (node `c`), or VALUES.  FROM and WINDOW are
+/// read first, so the select list's names resolve; the SQL is put back in order.
+fn select_core(p: &mut Parser, t: Ast, c: usize) {
+    if t.kind(c) == NodeKind.Values { return values_core(p, t, c) }
+    let head = if t.has(c, ast.DISTINCT) { "SELECT DISTINCT " } else { "SELECT " }
+    p.aggregates = false
+    p.min_max = false
+    let outer_win_first = p.win_first
+    let outer_nwins = p.nwins
+    p.win_first = p.nwins
+    let outer_sql = set_aside(p)
+    let from = t.kid(c, ast.CORE_FROM)
+    if from != NONE { resolve.from_clause(p, t, from) }
+    let from_sql = resume(p, "")
+    p.grouped = t.kid(c, ast.CORE_GROUP) != NONE
+    let wins = t.kid(c, ast.CORE_WINDOW)
+    let windows = if wins != NONE { window.window_clause(p, t, wins) } else { "" }
+    let out_first = p.nouts
+    select_list(p, t, t.kid(c, ast.CORE_COLS))
+    let list_sql = resume(p, "")
+    clauses(p, t, c, out_first)
+    emit(p, windows)
+    p.one_row = p.aggregates and not p.grouped
+    p.nwins = outer_nwins
+    p.win_first = outer_win_first
+    p.sql = text.concat(outer_sql, cat(head, list_sql, text.concat(from_sql, p.sql)))
+}
+
+/// WHERE, GROUP BY and HAVING of core `c`, whose result columns start at `out_first`; then the GROUP BY check.
+fn clauses(p: &mut Parser, t: Ast, c: usize, out_first: usize) {
+    let cond = t.kid(c, ast.CORE_WHERE)
+    if cond != NONE {
+        emit(p, " WHERE ")
+        p.no_aggregates = "WHERE"
+        let _ = expr.condition(p, t, cond)
+        p.no_aggregates = ""
+    }
+    let refs_mark = p.nrefs
+    let grouped_mark = p.ngrouped_outs
+    p.alias_first = out_first
+    p.alias_count = p.nouts - out_first
+    let group = t.kid(c, ast.CORE_GROUP)
+    if group != NONE { group_by(p, t, group) }
+    let having = t.kid(c, ast.CORE_HAVING)
+    if having != NONE {
+        emit(p, " HAVING ")
+        p.no_windows = "HAVING"
+        let _ = expr.condition(p, t, having)
+        p.no_windows = ""
+    }
+    check_grouping(p, out_first, refs_mark, grouped_mark, group != NONE)
+    p.alias_count = 0
+}
+
+/// `VALUES (..), ..` where a SELECT goes: columns `column1 ..`, each of one type over all rows.
+fn values_core(p: &mut Parser, t: Ast, c: usize) {
+    emit(p, "VALUES ")
+    let rows = t.items(t.kid(c, ast.KID))
+    let first_row = t.items(t.kid(rows[0], ast.KID))
+    var tys: [MAX_VALUES_COLS]Ty = [UNTYPED] ** MAX_VALUES_COLS
+    if first_row.len > MAX_VALUES_COLS { fail(at(t, rows[0]), "too many columns in VALUES", "") }
+    for (r, row) in rows.enumerate() {
+        if r > 0 { emit(p, ", ") }
+        tys = values_row(p, t, row, r, first_row.len, tys)
+    }
+    p.why = ""
+    for i in 0..first_row.len { add_out(p, text.fmt("column{}", i + 1), tys[i], at(t, c), None) }
+    p.one_row = false
+}
+
+const MAX_VALUES_COLS: usize = 32
+
+/// Row `r` of a VALUES (node `row`, `width` values like the first): the column types so far, `tys`, met with
+/// its values'.
+fn values_row(
+    p: &mut Parser,
+    t: Ast,
+    row: usize,
+    r: usize,
+    width: usize,
+    tys: [MAX_VALUES_COLS]Ty,
+) [MAX_VALUES_COLS]Ty {
+    var out = tys
+    let values = t.items(t.kid(row, ast.KID))
+    if values.len != width {
+        fail(
+            at(t, row),
+            text.fmt("this row has {} values, the first has {}", (values.len, width)),
+            "give every row the same number of values",
+        )
+    }
+    emit(p, "(")
+    for (i, v) in values.enumerate() {
+        if i > 0 { emit(p, ", ") }
+        let ty = expr.expect_expr(p, t, v, None)
+        out[i] = if r == 0 {
+            Ty {
+                kind: ty.kind,
+                nullable: ty.nullable or ty.kind == Kind.Null,
+                column: None,
+                param: None
+            }
+        } else {
+            unify(p, Some(tys[i]), ty, at(t, v))
+        }
+    }
+    emit(p, ")")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The select list
+
+/// The select list (or a RETURNING's) starting at item `head`: its result columns.
+pub fn select_list(p: &mut Parser, t: Ast, head: usize) {
+    let out_first = p.nouts
+    for item in t.items(head) {
+        if p.nouts > out_first { emit(p, ", ") }
+        if t.kind(item) == NodeKind.Star {
+            star(p, t, item)
+        } else {
+            select_item(p, t, item, p.nouts - out_first)
+        }
+    }
+}
+
+/// `*` (every entry of this SELECT) or `a.*` (entry `a`); a column a USING or NATURAL join merged, once.
+fn star(p: &mut Parser, t: Ast, item: usize) {
+    let only = t.kid(item, ast.KID)
+    let chosen = if only != NONE { Some(qualified_entry(p, first(t, only))) } else { None }
+    var any = false
+    for e in 0..p.nscope {
+        let en = p.scope[e]
+        if en.level != p.level or en.qualified_only { continue }
+        if chosen is Some(o) { if o != e { continue } }
+        let r = p.rels[en.rel]
+        for i in r.first..r.first + r.count {
+            if core.is_hidden(p, column_key(e, i)) and chosen.is_none() { continue }
+            if any { emit(p, ", ") }
+            any = true
+            p.why = ""
+            let ty = resolve.column_type(p, e, i)
+            add_out(p, col_at(p, i).name, ty, at(t, item), Some(column_key(e, i)))
+        }
+    }
+    if not any { fail(at(t, item), "`*` has no table to take columns from", "add `FROM table`") }
+}
+
+/// `e [AS name]` (node `item`, the `index`th of the list): a result column named by its alias, its column, or
+/// its call (`count`, `max_age`).
+fn select_item(p: &mut Parser, t: Ast, item: usize, index: usize) {
+    let value = t.kid(item, ast.KID)
+    p.last_ref = None
+    p.why = ""
+    let ty = expr.expect_expr(p, t, value, insert_column(p, index))
+    let plain = not parenthesized(t, value)
+    let bare = if plain and t.kind(value) == NodeKind.Column { p.last_ref } else { None }
+    var name: []u8 = ""
+    if bare is Some(key) {
+        name = column_name(p, t, value, col_at(p, key % KEY_STRIDE).name, index)
+    } else if plain and t.kind(value) == NodeKind.Call {
+        name = call_name(p, t, value, index)
+    }
+    let alias = t.kid(item, ast.ALIAS)
+    if alias != NONE {
+        name = name_of(t, alias)
+        emit(p, text.concat(" AS ", quoted(name)))
+    }
+    add_out(p, name, ty, at(t, item), bare)
+    let tk = first(t, value)
+    p.outs[p.nouts - 1].bit = plain and
+        t.kind(value) == NodeKind.Number and
+        (tk.text == "0" or tk.text == "1")
+}
+
+/// The column of an INSERT the `index`th item of the select list being read fills (`INSERT .. SELECT`): its
+/// type, which a parameter there takes.
+fn insert_column(p: &Parser, index: usize) ?Ty {
+    if p.level != p.expect_level or index >= p.nexpect { return None }
+    column_expect(p, p.expect_cols[index])
+}
+
+/// The result name of column `c` named `name`, the `index`th of the list: `name`, or `t_name` for `t.name` when
+/// an earlier column has the name (`x.a, y.a` of a self-join are `a` and `y_a`).
+fn column_name(p: &Parser, t: Ast, c: usize, name: []u8, index: usize) []u8 {
+    let table = t.kid(c, ast.TABLE)
+    if table == NONE or not taken(p, index, name) { return name }
+    cat(first(t, table).text, "_", name)
+}
+
+/// An earlier column of the select list being read, whose `index`th column is next, is named `name`.
+fn taken(p: &Parser, index: usize, name: []u8) bool {
+    for o in p.nouts - index..p.nouts { if same_name(p.outs[o].name, name) { return true } }
+    false
+}
+
+/// The result name of call `c`: `count` for `count(*)`, `max_age` for `max(u.age)` (`max_u_age` when an
+/// earlier column has that name: a self-join), else "".
+fn call_name(p: &Parser, t: Ast, c: usize, index: usize) []u8 {
+    let fname = lex.lower(first(t, t.kid(c, ast.KID)).text)
+    if t.has(c, ast.STAR) { return fname }
+    let args = t.items(t.kid(c, ast.ARGS))
+    let simple = args.len == 1 and
+        not t.has(c, ast.DISTINCT) and
+        not t.has(c, ast.ALL) and
+        t.kid(c, ast.CALL_ORDER) == NONE and
+        t.kind(args[0]) == NodeKind.Column and
+        not parenthesized(t, args[0]) and
+        t.kid(args[0], ast.COL_SCHEMA) == NONE
+    if not simple { return "" }
+    let col = lex.lower(first(t, t.kid(args[0], ast.KID)).text)
+    let table = t.kid(args[0], ast.TABLE)
+    let name = cat(fname, "_", col)
+    if table == NONE or not taken(p, index, name) { return name }
+    cat(fname, "_", cat(lex.lower(first(t, table).text), "_", col))
+}
+
+/// A result column; when it may be NULL, `p.why` (reset before its value was read) says why.
+pub fn add_out(p: &mut Parser, name: []u8, ty: Ty, at: Span, bare: ?usize) {
+    if p.nouts >= core.MAX_OUTS { fail(at, "too many result columns in one statement", "") }
+    let why = if ty.nullable { p.why } else { "" }
+    p.outs[p.nouts] = Out { name: name, ty: ty, span: at, bare: bare, bit: false, why: why }
+    p.nouts += 1
+}
+
+// ---------------------------------------------------------------------------
+// GROUP BY, ORDER BY, LIMIT
+
+/// ` GROUP BY e, ..`: a term that is a whole integer names a result column (`GROUP BY 2`).
+fn group_by(p: &mut Parser, t: Ast, head: usize) {
+    emit(p, " GROUP BY ")
+    p.no_aggregates = "GROUP BY"
+    p.tracking = true
+    for (i, term) in t.items(head).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        if t.kind(term) == NodeKind.Number and first(t, term).k == Tk.Int {
+            positional_term(p, t, term)
+        } else {
+            let _ = expr.expr(p, t, term)
+        }
+    }
+    p.tracking = false
+    p.no_aggregates = ""
+}
+
+/// `GROUP BY 2`: the second result column.
+fn positional_term(p: &mut Parser, t: Ast, term: usize) {
+    let tk = first(t, term)
+    let digits = core.number_sql(tk)
+    var n: usize = 0
+    for b in digits {
+        if b < b'0' or b > b'9' {
+            fail(
+                tk.span,
+                "`GROUP BY` takes a result column's number in decimal",
+                "write `GROUP BY 1`",
+            )
+        }
+        n = n * 10 + (b - b'0') as usize
+    }
+    if n < 1 or n > p.alias_count {
+        fail(
+            tk.span,
+            text.fmt("`GROUP BY {}` is past the {} result columns", (n, p.alias_count)),
+            "count the select list from 1",
+        )
+    }
+    emit(p, digits)
+    if p.ngrouped_outs < core.MAX_REFS {
+        p.grouped_outs[p.ngrouped_outs] = p.alias_first + n - 1
+        p.ngrouped_outs += 1
+    }
+}
+
+/// ` ORDER BY ..` of a SELECT whose result columns are `outs[first ..][.. count]`: a result name, a column or
+/// an expression.
+fn order_by(p: &mut Parser, t: Ast, head: usize, first_out: usize, count: usize) {
+    emit(p, " ORDER BY ")
+    p.alias_first = first_out
+    p.alias_count = count
+    p.alias_first_choice = true
+    let _ = order_terms(p, t, head)
+    p.alias_count = 0
+    p.alias_first_choice = false
+}
+
+/// The terms of an ORDER BY (the first `Term` `head`): `e [ASC | DESC] [NULLS FIRST | LAST], ..`; how many
+/// there are, and the first one's type.
+pub fn order_terms(p: &mut Parser, t: Ast, head: usize) (usize, Ty) {
+    var count: usize = 0
+    var first_ty = UNTYPED
+    for term in t.items(head) {
+        if count > 0 { emit(p, ", ") }
+        let ty = expr.expect_expr(p, t, t.kid(term, ast.KID), p.expect)
+        if count == 0 { first_ty = ty }
+        count += 1
+        if t.has(term, ast.ASC) { emit(p, " ASC") }
+        if t.has(term, ast.DESC) { emit(p, " DESC") }
+        if t.has(term, ast.NULLS_FIRST) { emit(p, " NULLS FIRST") }
+        if t.has(term, ast.NULLS_LAST) { emit(p, " NULLS LAST") }
+    }
+    (count, first_ty)
+}
+
+/// ` LIMIT n [OFFSET m]` (`LIMIT m, n` is rendered this way too): integers.
+fn limit_clause(p: &mut Parser, t: Ast, n: usize) {
+    let limit = t.kid(n, ast.SEL_LIMIT)
+    if limit != NONE { count_value(p, t, limit, "LIMIT") }
+    let offset = t.kid(n, ast.SEL_OFFSET)
+    if offset != NONE { count_value(p, t, offset, "OFFSET") }
+}
+
+fn count_value(p: &mut Parser, t: Ast, v: usize, word: []u8) {
+    emit(p, cat(" ", word, " "))
+    let saved = p.no_aggregates
+    p.no_aggregates = word
+    let ty = expr.expect_expr(p, t, v, Some(scalar(Kind.Int)))
+    p.no_aggregates = saved
+    settle_kind(p, ty, Kind.Int)
+    if ty.kind != Kind.Int and ty.kind != Kind.Any {
+        fail(
+            at(t, v),
+            cat(word, " takes a number, not ", type_text(p, ty)),
+            "write a number or an integer `$parameter`",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CTE columns and the GROUP BY check
+
+/// A CTE's columns: from the first SELECT of its body (a recursive CTE refers to itself after it).
+pub fn define_cte(p: &mut Parser, r: usize, first: usize, count: usize) {
+    let listed_first = p.rels[r].first
+    let listed = p.rels[r].count
+    if listed > 0 and listed != count {
+        fail(
+            p.outs[first].span,
+            text.fmt("the CTE names {} columns, and its SELECT returns {}", (listed, count)),
+            "make the two lists the same length",
+        )
+    }
+    p.rels[r].first = p.ncols
+    p.rels[r].count = 0
+    for i in 0..count {
+        let name = if listed > 0 {
+            col_at(p, listed_first + i).name
+        } else {
+            p.outs[first + i].name
+        }
+        add_col(p, r, name, p.outs[first + i].ty, p.outs[first + i].span)
+    }
+    p.rels[r].pending = false
+}
+
+/// With an aggregate or GROUP BY, a result that is a plain column must be grouped.
+pub fn check_grouping(
+    p: &Parser,
+    out_first: usize,
+    refs_mark: usize,
+    grouped_mark: usize,
+    grouped: bool,
+) {
+    if not (p.aggregates or grouped) { return }
+    for o in out_first..p.nouts {
+        if p.outs[o].bare.is_none() { continue }
+        let key = p.outs[o].bare ?? 0
+        var ok = false
+        for k in refs_mark..p.nrefs { if p.refs[k] == key { ok = true } }
+        for k in grouped_mark..p.ngrouped_outs { if p.grouped_outs[k] == o { ok = true } }
+        if not ok {
+            let name = p.outs[o].name
+            // SQLite would read the row that holds the min or max; that bare-column rule is not taken (decision
+            // orm-sql-windows), so the help names the ways that say it.
+            let help = if p.min_max and not grouped {
+                cat(
+                    "to read the row that holds the min or max, order by it and take one: `ORDER BY x DESC LIMIT 1`, or compare with a subquery: `WHERE x = (SELECT max(x) FROM ..)`; else `GROUP BY ",
+                    name,
+                    "`",
+                )
+            } else {
+                cat(
+                    "add `GROUP BY ",
+                    name,
+                    "` or use it inside an aggregate (count, sum, min, max, avg)",
+                )
+            }
+            fail(p.outs[o].span, cat("`", name, "` is neither grouped nor aggregated"), help)
+        }
+    }
+}
