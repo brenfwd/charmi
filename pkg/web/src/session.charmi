@@ -1,0 +1,374 @@
+// web.session: stateless HMAC-SHA256 signed session cookies (`web.SessionCookie`, `web.User`, `web.Session`).
+//
+// Wire format: `<base64url(json)>.<base64url(hmac_sha256(key, base64url(json)))>` using
+// `base64.Alphabet.UrlNoPad` and `std.crypto.mac` (`Tag.verify` in constant time).
+// Keys must be at least 32 bytes and are stored in `SecretBytes` (wiped on `deinit`).
+
+import std.base64
+import std.base64.Alphabet
+import std.collections.List
+import std.crypto
+import std.crypto.secret.SecretBytes
+import std.http
+import std.io
+import std.json
+import std.json.write.ListWriter
+import std.mem
+import std.mem.Allocator
+import std.str.String
+import std.testing
+import std.time.Duration
+import std.time.SystemTime
+
+/// Minimum HMAC key length in bytes (256 bits).
+pub const MIN_KEY_LEN: usize = 32
+
+/// A borrowed authenticated user view (`email`, optional `name` and avatar `pic`).
+pub const User = struct {
+    pub email: []u8,
+    pub name: ?[]u8 = None,
+    pub pic: ?[]u8 = None,
+}
+
+/// A verified, owned session decoded from a `SessionCookie`.
+pub const Session = linear struct {
+    pub email: String,
+    pub name: ?String,
+    pub pic: ?String,
+    pub exp: i64,
+
+    /// Borrows this session's identity as a `User`.
+    pub fn user(self: &Self) User {
+        let name = match &self.name {
+            Some(s) => Some(s.as_bytes()),
+            None => None,
+        }
+        let pic = match &self.pic {
+            Some(s) => Some(s.as_bytes()),
+            None => None,
+        }
+        User { email: self.email.as_bytes(), name: name, pic: pic }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Session { email, name, pic, exp: _ } = self
+        email.deinit()
+        if name is Some(s) { s.deinit() }
+        if pic is Some(s) { s.deinit() }
+    }
+}
+
+/// Configuration for `SessionCookie`.
+/// Defaults: cookie `"session"`, `Path=/`, 7-day TTL, `Secure=true`, `HttpOnly=true`, `SameSite=Lax`.
+/// Set `secure: false` only for local `http://127.0.0.1` dev or smoke tests.
+pub const SessionOptions = struct {
+    pub name: []u8 = "session",
+    pub path: []u8 = "/",
+    pub ttl: Duration = Duration.from_secs(604800),
+    pub secure: bool = true,
+    pub same_site: http.SameSite = .Lax,
+}
+
+/// Why a `SessionCookie` operation failed.
+pub const SessionError = enum {
+    KeyTooShort,
+    InvalidUser,
+    @from(mem.AllocError) OutOfMemory,
+    @from(crypto.CryptoError) CryptoFailed,
+}
+
+const SessionPayload = struct {
+    pub email: []u8,
+    pub name: ?[]u8,
+    pub pic: ?[]u8,
+    pub exp: i64,
+}
+
+/// Stateless HMAC-SHA256 session cookie issuer and verifier.
+pub const SessionCookie = linear struct {
+    key: SecretBytes,
+    name: []u8,
+    path: []u8,
+    ttl_secs: i64,
+    secure: bool,
+    same_site: http.SameSite,
+
+    /// Creates a `SessionCookie` copying `key` (>= 32 bytes) into wiped `SecretBytes`.
+    pub fn init(
+        alloc: Allocator,
+        key: []u8,
+        opts: SessionOptions = SessionOptions {},
+    ) SessionError!SessionCookie {
+        if key.len < MIN_KEY_LEN { return Err(SessionError.KeyTooShort) }
+        let secret = SecretBytes.copy_of(alloc, key)?
+        Self.from_secret(secret, opts)
+    }
+
+    /// Creates a `SessionCookie` taking ownership of `key` (>= 32 bytes).
+    pub fn from_secret(
+        key: SecretBytes,
+        opts: SessionOptions = SessionOptions {},
+    ) SessionError!SessionCookie {
+        if key.len() < MIN_KEY_LEN {
+            key.deinit()
+            return Err(SessionError.KeyTooShort)
+        }
+        let ttl = i64.try_from(opts.ttl.as_secs()) ?? 604800
+        Ok(SessionCookie {
+            key: key,
+            name: opts.name,
+            path: opts.path,
+            ttl_secs: ttl,
+            secure: opts.secure,
+            same_site: opts.same_site,
+        })
+    }
+
+    /// Signs `u` into a `<b64url(json)>.<b64url(hmac)>` cookie value expiring at `now + ttl`.
+    pub fn issue_token(
+        self: &Self,
+        alloc: Allocator,
+        u: User,
+        now: SystemTime,
+    ) SessionError!String {
+        if u.email.len == 0 { return Err(SessionError.InvalidUser) }
+        let exp = now.unix_secs().checked_add(self.ttl_secs) ?? i64.MAX
+        let payload = SessionPayload { email: u.email, name: u.name, pic: u.pic, exp: exp }
+        defer var lw = ListWriter.init(alloc)
+        var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+        if json.encode(SessionPayload, &payload, &mut w).is_err() {
+            return Err(SessionError.OutOfMemory)
+        }
+        sign_payload(alloc, self.key.expose(), lw.bytes())
+    }
+
+    /// Issues a signed session cookie for `u` and sets it on `res` (`HttpOnly`, configured `Secure`/`SameSite`).
+    pub fn set(
+        self: &Self,
+        alloc: Allocator,
+        res: &mut http.Response,
+        u: User,
+        now: SystemTime,
+    ) SessionError!void {
+        defer let tok = self.issue_token(alloc, u, now)?
+        res.set_cookie(http.Cookie {
+            name: self.name,
+            value: tok.as_bytes(),
+            path: self.path,
+            max_age: Some(self.ttl_secs),
+            secure: self.secure,
+            http_only: true,
+            same_site: self.same_site,
+        })
+        Ok()
+    }
+
+    /// Clears the session cookie on `res` (`Max-Age=0`).
+    pub fn clear(self: &Self, res: &mut http.Response) void {
+        res.set_cookie(http.Cookie {
+            name: self.name,
+            value: "",
+            path: self.path,
+            max_age: Some(0),
+            secure: self.secure,
+            http_only: true,
+            same_site: self.same_site,
+        })
+    }
+
+    /// Reads and verifies this session cookie from `req` at wall time `now`.
+    pub fn verify(self: &Self, req: &http.Request, now: SystemTime) ?Session {
+        let raw = req.cookie(self.name) ?? return None
+        self.verify_token(req.allocator(), raw, now)
+    }
+
+    /// Verifies a raw signed cookie value at wall time `now`.
+    pub fn verify_token(self: &Self, alloc: Allocator, token: []u8, now: SystemTime) ?Session {
+        defer let raw_json = verify_signed(alloc, self.key.expose(), token)?
+        decode_session(alloc, raw_json.as_slice(), now)
+    }
+
+    pub fn deinit(self: Self) void {
+        let SessionCookie { key, name: _, path: _, ttl_secs: _, secure: _, same_site: _ } = self
+        key.deinit()
+    }
+}
+
+/// Signs `payload_bytes` as `<base64url(payload)>.<base64url(hmac_sha256(key, base64url(payload)))>`.
+pub(package) fn sign_payload(alloc: Allocator, key: []u8, payload_bytes: []u8) SessionError!String {
+    var out = List(u8).init(alloc)
+    if base64.encode(payload_bytes, &mut out, Alphabet.UrlNoPad).is_err() {
+        out.deinit()
+        return Err(SessionError.OutOfMemory)
+    }
+    let tag = match crypto.hmac(.Sha256, key, out.as_slice()) {
+        Ok(t) => t,
+        Err(_) => {
+            out.deinit()
+            return Err(SessionError.CryptoFailed)
+        },
+    }
+    let raw_tag = tag.declassify()
+    if out.push(b'.').is_err() or base64.encode(&raw_tag, &mut out, Alphabet.UrlNoPad).is_err() {
+        out.deinit()
+        return Err(SessionError.OutOfMemory)
+    }
+    match String.from_list(out) {
+        Ok(s) => Ok(s),
+        Err((_, b)) => {
+            b.deinit()
+            Err(SessionError.OutOfMemory)
+        },
+    }
+}
+
+/// Verifies `<b64url(payload)>.<b64url(mac)>` in constant time and returns decoded payload bytes.
+pub(package) fn verify_signed(alloc: Allocator, key: []u8, token: []u8) ?List(u8) {
+    let dot = mem.index_of(token, b'.')?
+    if dot == 0 or dot +% 1 >= token.len { return None }
+    let payload_b64 = token.slice(0, dot)?
+    let sig_b64 = token.slice(dot +% 1, token.len)?
+    if mem.index_of(sig_b64, b'.').is_some() { return None }
+
+    defer var sig_bytes = List(u8).init(alloc)
+    if base64.decode(sig_b64, &mut sig_bytes, Alphabet.UrlNoPad).is_err() { return None }
+    let expected = match crypto.hmac(.Sha256, key, payload_b64) {
+        Ok(t) => t,
+        Err(_) => return None,
+    }
+    if expected.verify(sig_bytes.as_slice()).is_err() { return None }
+
+    var payload = List(u8).init(alloc)
+    if base64.decode(payload_b64, &mut payload, Alphabet.UrlNoPad).is_err() {
+        payload.deinit()
+        return None
+    }
+    Some(payload)
+}
+
+fn decode_session(alloc: Allocator, text: []u8, now: SystemTime) ?Session {
+    defer let doc = match json.parse(alloc, text) {
+        Ok(d) => d,
+        Err(_) => return None,
+    }
+    let root = doc.root()
+    let exp = root.get("exp")?.as_i64()?
+    if now.unix_secs() >= exp { return None }
+    let email_raw = root.get("email")?.as_bytes()?
+    if email_raw.len == 0 { return None }
+
+    let email = copy_string(alloc, email_raw)?
+    let name = match optional_string(alloc, root.get("name")) {
+        Ok(v) => v,
+        Err(_) => {
+            email.deinit()
+            return None
+        },
+    }
+    let pic = match optional_string(alloc, root.get("pic")) {
+        Ok(v) => v,
+        Err(_) => {
+            email.deinit()
+            if name is Some(s) { s.deinit() }
+            return None
+        },
+    }
+    Some(Session { email: email, name: name, pic: pic, exp: exp })
+}
+
+fn copy_string(alloc: Allocator, bytes: []u8) ?String {
+    match String.from_utf8(alloc, bytes) {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+fn optional_string(alloc: Allocator, node: ?json.JsonRef) mem.AllocError!?String {
+    let n = node ?? return Ok(None)
+    let raw = n.as_bytes() ?? return Ok(None)
+    if raw.len == 0 { return Ok(None) }
+    match String.from_utf8(alloc, raw) {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => Ok(None),
+    }
+}
+
+// ---- tests ---------------------------------------------------------------------------------------------------
+
+test "SessionCookie rejects keys shorter than 32 bytes" (alloc: Allocator) {
+    let short_key = "too-short-key"
+    let is_short = match SessionCookie.init(alloc, short_key) {
+        Err(SessionError.KeyTooShort) => true,
+        Ok(s) => {
+            s.deinit()
+            false
+        },
+        Err(_) => false,
+    }
+    testing.expect(is_short)?
+}
+
+test "SessionCookie round-trips user with name and pic, and rejects tamper/expiry/wrong key" (
+    alloc: Allocator,
+) {
+    let key = "0123456789abcdef0123456789abcdef"
+    let other_key = "fedcba9876543210fedcba9876543210"
+    defer let sc = SessionCookie.init(alloc, key, SessionOptions {
+        ttl: Duration.from_secs(600),
+        secure: false
+    })?
+    defer let other = SessionCookie.init(alloc, other_key)?
+
+    let t0 = SystemTime.from_parts(1700000000, 0) ?? return Err(testing.fail("bad time"))
+    let u = User {
+        email: "ada@example.com",
+        name: Some("Ada Lovelace"),
+        pic: Some("https://lh3.example/ada.png?sz=96"),
+    }
+    defer let tok = sc.issue_token(alloc, u, t0)?
+
+    // Valid before expiry.
+    let t1 = SystemTime.from_parts(1700000599, 0) ?? return Err(testing.fail("bad time"))
+    defer let sess = sc.verify_token(alloc, tok.as_bytes(), t1)
+        ?? return Err(testing.fail("expected valid session"))
+    let got = sess.user()
+    testing.expect_eq([]u8, "ada@example.com", got.email)?
+    testing.expect_eq(?[]u8, Some("Ada Lovelace"), got.name)?
+    testing.expect_eq(?[]u8, Some("https://lh3.example/ada.png?sz=96"), got.pic)?
+
+    // Expired at exp.
+    let t_exp = SystemTime.from_parts(1700000600, 0) ?? return Err(testing.fail("bad time"))
+    let exp_none = match sc.verify_token(alloc, tok.as_bytes(), t_exp) {
+        None => true,
+        Some(s) => {
+            s.deinit()
+            false
+        },
+    }
+    testing.expect(exp_none)?
+
+    // Wrong key rejected.
+    let wrong_none = match other.verify_token(alloc, tok.as_bytes(), t1) {
+        None => true,
+        Some(s) => {
+            s.deinit()
+            false
+        },
+    }
+    testing.expect(wrong_none)?
+
+    // Tampered payload rejected.
+    defer var tampered = List(u8).init(alloc)
+    tampered.extend_from_slice(tok.as_bytes())?
+    let first = *(tampered.get(0) ?? &0)
+    let flipped: u8 = if first == b'A' { b'B' } else { b'A' }
+    if tampered.as_mut_slice().get_mut(0) is Some(slot) { *slot = flipped }
+    let bad_none = match sc.verify_token(alloc, tampered.as_slice(), t1) {
+        None => true,
+        Some(s) => {
+            s.deinit()
+            false
+        },
+    }
+    testing.expect(bad_none)?
+}

@@ -19,8 +19,10 @@ import std.fiber.Conn
 import std.fiber.InboxReceiver
 import std.fiber.JoinHandle
 import std.fiber.Listener
-import std.fs.path.extension
 import std.heap
+import std.http.cookie
+import std.http.cookie.Cookie
+import std.http.guard
 import std.http.options
 import std.http.options.BUSY_RESPONSE
 import std.http.options.BUSY_RETRY_AFTER
@@ -128,6 +130,9 @@ pub const Request = struct {
     /// The value of the first header field called `name` (any case).
     pub fn header(self: &Self, name: []u8) ?[]u8 { self.head.header(name) }
 
+    /// The value of the first cookie called `name` across all `Cookie` header fields.
+    pub fn cookie(self: &Self, @noescape name: []u8) ?[]u8 { cookie.find(&self.head, name) }
+
     /// The address of the connection's other end (None if the socket could not say).  Behind a proxy on the same
     /// machine (`tailscale serve`, Caddy) it is the proxy's, a loopback address; see `web.tailscale_login`.
     pub fn peer(self: &Self) ?net.SocketAddr { self.peer_addr }
@@ -230,13 +235,49 @@ pub const Response = struct {
 
     /// Adds a header field.  `Content-Length`, `Transfer-Encoding` and `Connection` are the server's.
     pub fn header(self: &mut Self, name: []u8, value: []u8) &mut Self {
-        if not valid_field(name, value) or reserved_field(name) {
+        if not valid_field(name, value) or param.reserved_field(name) {
             self.broken = true
             return self
         }
         if parse.eq_ignore_case(name, "content-type") { self.typed = true }
         self.push_field(name, value)
         self
+    }
+
+    /// Adds a `Set-Cookie` header field (rejecting CR/LF/`;`/control injection in attributes).
+    pub fn set_cookie(self: &mut Self, c: Cookie) void {
+        defer var buf = List(u8).init(self.alloc)
+        if not cookie.format_set_cookie(&c, &mut buf) {
+            self.broken = true
+            return
+        }
+        self.push_field("Set-Cookie", buf.as_slice())
+    }
+
+    /// Clears cookie `name` (`Path=/; Max-Age=0; HttpOnly; SameSite=Lax`, plus `Secure` when `secure`).
+    pub fn clear_cookie(self: &mut Self, @noescape name: []u8, secure: bool) void {
+        self.set_cookie(Cookie { name: name, value: "", max_age: Some(0), secure: secure })
+    }
+
+    /// Redirects to `location` with 303 See Other (rejecting CR/LF/control injection).
+    pub fn redirect(self: &mut Self, @noescape location: []u8) void {
+        self.redirect_with(303, location)
+    }
+
+    /// Redirects to `location` with a 3xx `status` (rejecting non-3xx or CR/LF/control injection).
+    pub fn redirect_with(self: &mut Self, status: u16, @noescape location: []u8) void {
+        if status < 300 or status > 399 or not cookie.valid_redirect_location(location) {
+            self.broken = true
+            return
+        }
+        self.code = status
+        self.body.clear()
+        self.push_field("Location", location)
+    }
+
+    /// True when a guard or handler has already set a non-default status, body, stream, or error.
+    pub(package) fn answered(self: &Self) bool {
+        self.phase != Phase.Pending or self.code != 200 or self.body.len() > 0 or self.broken
     }
 
     /// `s` as `text/plain; charset=utf-8`.
@@ -302,7 +343,7 @@ pub const Response = struct {
         if req.header("if-none-match") is Some(want) and param.etag_listed(&e, want) {
             return self.not_modified()
         }
-        self.bytes(content_type_of(e.path), e.bytes)
+        self.bytes(param.content_type_of(e.path), e.bytes)
     }
 
     /// 304 Not Modified, with no body: the client's cached copy (its `If-None-Match` named this ETag) is current.
@@ -651,12 +692,6 @@ const ENOMEM: i32 = 12
 
 fn valid_field(name: []u8, value: []u8) bool { parse.valid_field(name, value) }
 
-fn reserved_field(name: []u8) bool {
-    parse.eq_ignore_case(name, "content-length") or
-        parse.eq_ignore_case(name, "transfer-encoding") or
-        parse.eq_ignore_case(name, "connection")
-}
-
 // The status line, the fields and the framing; `length` None: chunked.
 fn render_head(
     alloc: Allocator,
@@ -666,80 +701,11 @@ fn render_head(
     keep_alive: bool,
 ) IoError!List(u8) {
     var out = List(u8).init(alloc)
-    if render_into(&mut out, code, fields, length, keep_alive).is_err() {
+    if param.render_head_into(&mut out, code, fields, length, keep_alive).is_err() {
         out.deinit()
         return Err(IoError.Os(ENOMEM))
     }
     Ok(out)
-}
-
-// Whether the rendered `Name: value\r\n` lines `fields` carry a field called `name` (lower case).
-fn has_field(fields: []u8, name: []u8) bool {
-    var rest = fields
-    loop {
-        if rest.len == 0 { return false }
-        let eol = mem.index_of_slice(u8, rest, "\r\n") ?? rest.len
-        let line = rest.slice(0, eol) ?? ""
-        let colon = mem.index_of(line, b':') ?? line.len
-        if parse.eq_ignore_case(line.slice(0, colon) ?? "", name) { return true }
-        rest = rest.slice(eol +% 2, rest.len) ?? ""
-    }
-}
-
-fn render_into(
-    out: &mut List(u8),
-    code: u16,
-    fields: []u8,
-    length: ?usize,
-    keep_alive: bool,
-) mem.AllocError!void {
-    out.extend_from_slice("HTTP/1.1 ")?
-    parse.push_decimal(out, code as usize)?
-    out.push(b' ')?
-    out.extend_from_slice(reason(code))?
-    out.extend_from_slice("\r\n")?
-    out.extend_from_slice(fields)?
-    // Every answer forbids type sniffing, unless the handler set the field itself.
-    if not has_field(fields, "x-content-type-options") {
-        out.extend_from_slice("X-Content-Type-Options: nosniff\r\n")?
-    }
-    let no_body = code < 200 or code == 204 or code == 304
-    if not no_body {
-        match length {
-            Some(n) => {
-                out.extend_from_slice("Content-Length: ")?
-                parse.push_decimal(out, n)?
-                out.extend_from_slice("\r\n")?
-            },
-            None => out.extend_from_slice("Transfer-Encoding: chunked\r\n")?,
-        }
-    }
-    if not keep_alive { out.extend_from_slice("Connection: close\r\n")? }
-    out.extend_from_slice("\r\n")
-}
-
-// Content types by extension, for embedded files.
-fn content_type_of(path: []u8) []u8 {
-    match extension(path) ?? "" {
-        "html" => "text/html; charset=utf-8",
-        "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
-        "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json",
-        "webmanifest" => "application/manifest+json",
-        "txt" => "text/plain; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" => "image/jpeg",
-        "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "ico" => "image/x-icon",
-        "wasm" => "application/wasm",
-        "woff2" => "font/woff2",
-        _ => "application/octet-stream",
-    }
 }
 
 // ---- routes --------------------------------------------------------------------------------------------------
@@ -863,14 +829,15 @@ fn is_routes(comptime T: type) bool { T.kind_of == .Tuple }
 
 // The largest body the server or any route takes: what a request head may announce.
 fn widest_body(comptime R: type, comptime routes: R, server_limit: usize) usize {
+    comptime if guard.is_guarded(R) {
+        return widest_body(@type_of(routes.routes), routes.routes, server_limit)
+    } else comptime if not is_routes(R) {
+        return if routes.body_limit is Some(n) and n > server_limit { n } else { server_limit }
+    }
     var most = server_limit
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            most = widest_body(@type_of(r), r, most)
-        } else {
-            if r.body_limit is Some(n) and n > most { most = n }
-        }
+        most = widest_body(@type_of(r), r, most)
     }
     most
 }
@@ -892,16 +859,25 @@ fn matched_limit(
     scratch: &mut Params,
     server_limit: usize,
 ) ?usize {
+    comptime if guard.is_guarded(R) {
+        return matched_limit(
+            @type_of(routes.routes),
+            routes.routes,
+            method,
+            path,
+            scratch,
+            server_limit,
+        )
+    } else comptime if not is_routes(R) {
+        if match_path(routes.pattern, path, scratch) and method_matches(routes.method, method) {
+            return Some(routes.body_limit ?? server_limit)
+        }
+        return None
+    }
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            if matched_limit(@type_of(r), r, method, path, scratch, server_limit) is Some(n) {
-                return Some(n)
-            }
-        } else {
-            if match_path(r.pattern, path, scratch) and method_matches(r.method, method) {
-                return Some(r.body_limit ?? server_limit)
-            }
+        if matched_limit(@type_of(r), r, method, path, scratch, server_limit) is Some(n) {
+            return Some(n)
         }
     }
     None
@@ -961,18 +937,19 @@ fn dispatch(
 
 // Whether a route of `R` takes a request for `method` (None: any method) and `path`.
 fn takes(comptime R: type, comptime routes: R, method: ?[]u8, path: []u8) bool {
-    var scratch = Params.none()
+    comptime if guard.is_guarded(R) {
+        return takes(@type_of(routes.routes), routes.routes, method, path)
+    } else comptime if not is_routes(R) {
+        var scratch = Params.none()
+        let method_ok = match method {
+            Some(m) => method_matches(routes.method, m),
+            None => true,
+        }
+        return method_ok and match_path(routes.pattern, path, &mut scratch)
+    }
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            if takes(@type_of(r), r, method, path) { return true }
-        } else {
-            let method_ok = match method {
-                Some(m) => method_matches(r.method, m),
-                None => true,
-            }
-            if method_ok and match_path(r.pattern, path, &mut scratch) { return true }
-        }
+        if takes(@type_of(r), r, method, path) { return true }
     }
     false
 }
@@ -987,26 +964,46 @@ fn run_first(
     res: &mut Response,
     opts: &Options,
 ) bool {
-    comptime for f in R.fields {
-        const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            // Into the nested tuple only when a route of it takes the request, and no further: the call lends
-            // `req` and `res`, which a state holding references would keep borrowed for the next iteration.
-            if takes(@type_of(r), r, Some(req.head.method), req.path) {
-                return run_first(S, state, @type_of(r), r, req, res, opts)
-            }
-        } else {
-            if match_path(r.pattern, req.path, &mut req.params) and
-                method_matches(r.method, req.head.method) {
-                if r.checks_origin and
-                    opts.check_origin and
-                    options.is_cross_origin_write(&req.head) {
-                    res.reset(403)
-                    return true
-                }
-                run_handler(S, state, @type_of(r.handler), r.handler, req, res)
+    comptime if guard.is_guarded(R) {
+        if not takes(@type_of(routes.routes), routes.routes, Some(req.head.method), req.path) {
+            return false
+        }
+        let r = guard.run_check(
+            S,
+            state,
+            @type_of(routes.check),
+            routes.check,
+            Request,
+            req,
+            Response,
+            res,
+        )
+        if r is Err(e) {
+            res.fail(status_of(&e))
+            return true
+        }
+        if res.answered() { return true }
+        return run_first(S, state, @type_of(routes.routes), routes.routes, req, res, opts)
+    } else comptime if not is_routes(R) {
+        if match_path(routes.pattern, req.path, &mut req.params) and
+            method_matches(routes.method, req.head.method) {
+            if routes.checks_origin and
+                opts.check_origin and
+                options.is_cross_origin_write(&req.head) {
+                res.reset(403)
                 return true
             }
+            run_handler(S, state, @type_of(routes.handler), routes.handler, req, res)
+            return true
+        }
+        return false
+    }
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        // Into a nested route group only when a route of it takes the request, and no further: the call lends
+        // `req` and `res`, which a state holding references would keep borrowed for the next iteration.
+        if takes(@type_of(r), r, Some(req.head.method), req.path) {
+            return run_first(S, state, @type_of(r), r, req, res, opts)
         }
     }
     false
@@ -1019,17 +1016,20 @@ fn allowed_methods(
     req: &mut Request,
     allow: &mut List(u8),
 ) void {
+    comptime if guard.is_guarded(R) {
+        allowed_methods(@type_of(routes.routes), routes.routes, req, allow)
+        return
+    } else comptime if not is_routes(R) {
+        if match_path(routes.pattern, req.path, &mut req.params) {
+            if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
+            _ = allow.extend_from_slice(routes.method)
+            if routes.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
+        }
+        return
+    }
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            allowed_methods(@type_of(r), r, req, allow)
-        } else {
-            if match_path(r.pattern, req.path, &mut req.params) {
-                if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
-                _ = allow.extend_from_slice(r.method)
-                if r.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
-            }
-        }
+        allowed_methods(@type_of(r), r, req, allow)
     }
 }
 

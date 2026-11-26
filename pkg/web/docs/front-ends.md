@@ -153,3 +153,41 @@ old one, in step with the page's reload.  It answers assets from the cache and p
 "tag", "icon"}`) with a tap that focuses the app.  A `sw-extra.js` in the tree is imported into it; a `sw.js` of your
 own replaces it.  `sw.js` is served `no-cache` with `Service-Worker-Allowed: /`.  An icon that is not in the tree is a
 compile error at the `web.Icon.png(..)` that names it.
+
+### Authentication: Tailscale, signed sessions and OIDC
+
+* **Tailscale (`web.tailscale_user`, `web.tailscale_login`).** Behind `tailscale serve`, `web.tailscale_user(req)`
+  returns `?web.TailscaleUser { login, name, pic }` from `Tailscale-User-Login`, `Tailscale-User-Name`, and
+  `Tailscale-User-Profile-Pic` only when `req.peer()` is a loopback address.
+* **Signed session cookies (`web.SessionCookie`, `web.User`, `web.Session`).** Stateless HMAC-SHA256 cookies
+  (`std.crypto.mac` with constant-time `Tag.verify`, `base64.Alphabet.UrlNoPad`, key >= 32 bytes stored in
+  `SecretBytes`) issuing `HttpOnly; SameSite=Lax` cookies (`secure = true` by default; pass `secure: false` in
+  `SessionOptions` for local `http://127.0.0.1` dev/smoke tests) preserving `email`, optional `name`, and optional
+  avatar `pic`:
+
+```charmi
+defer let sessions = web.SessionCookie.init(alloc, secret_key)?
+sessions.set(req.allocator(), res, web.User { email: "ada@example.com", name: Some("Ada"), pic: Some(url) }, env.clock().wall())?
+defer let sess = sessions.verify(req, env.clock().wall()) ?? return Err(http.HttpError.Unauthorized)
+sessions.clear(res)
+```
+
+* **OpenID Connect (`web.Oidc`).** Authorization Code + PKCE (`S256`) with a short-lived HMAC-signed flow cookie
+  (10-minute default TTL, cleared on callback, open-redirect-safe `return_to`).  Use `web.Oidc.google(alloc, key,
+  GoogleOptions { .. })` for Google (`openid email profile`, `Policy.public_only()`, accepts both
+  `https://accounts.google.com` and `accounts.google.com`) or `web.Oidc.custom(alloc, key, OidcConfig { .. })` for
+  any other provider or a loopback mock server (`allow: Policy.loopback_only()`) in tests:
+
+```charmi
+fn login(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    app.oidc.start_login(app.env, res, req.query("next"))
+}
+
+fn callback(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    defer let login = app.oidc.finish_login(app.env, req, res)?
+    app.sessions.set(req.allocator(), res, login.user(), app.env.clock().wall())?
+    res.redirect(login.return_to.as_bytes())
+    Ok()
+}
+```
+

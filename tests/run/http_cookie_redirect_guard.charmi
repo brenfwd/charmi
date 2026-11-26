@@ -1,0 +1,240 @@
+// End-to-end test of std.http cookies, redirects (including CRLF injection rejection),
+// and comptime route-group guards (`http.guard`) over a live in-process HTTP/1.1 server.
+import std.collections.List
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.http
+import std.http.HttpError
+import std.io.Stdout
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+
+const STACK: usize = 262144
+
+const App = struct {
+    pub expected_token: []u8,
+}
+
+fn require_token(app: &App, req: &http.Request) HttpError!void {
+    let tok = req.cookie("sid") ?? return Err(HttpError.Unauthorized)
+    if tok != app.expected_token { return Err(HttpError.Forbidden) }
+    Ok()
+}
+
+fn require_role(req: &http.Request) HttpError!void {
+    let role = req.cookie("role") ?? return Err(HttpError.Forbidden)
+    if role != "admin" { return Err(HttpError.Forbidden) }
+    Ok()
+}
+
+fn redirect_if_anon(app: &App, req: &http.Request, res: &mut http.Response) HttpError!void {
+    if req.cookie("sid") is Some(tok) and tok == app.expected_token { return Ok() }
+    res.redirect("/login")
+    Ok()
+}
+
+fn echo_cookies(req: &http.Request, res: &mut http.Response) !void {
+    let a = req.cookie("a") ?? "-"
+    let b = req.cookie("b") ?? "-"
+    let c = req.cookie("c") ?? "-"
+    defer var out = List(u8).init(req.allocator())
+    out.extend_from_slice(a)?
+    out.push(b',')?
+    out.extend_from_slice(b)?
+    out.push(b',')?
+    out.extend_from_slice(c)?
+    res.text(out.as_slice())
+    Ok()
+}
+
+fn do_login(req: &http.Request, res: &mut http.Response) !void {
+    res.set_cookie(http.Cookie {
+        name: "sid",
+        value: "good-tok",
+        max_age: Some(600),
+        secure: false
+    })
+    res.redirect("/app")
+    Ok()
+}
+
+fn do_logout(req: &http.Request, res: &mut http.Response) !void {
+    res.clear_cookie("sid", false)
+    res.redirect_with(302, "/bye")
+    Ok()
+}
+
+fn bad_redirect(req: &http.Request, res: &mut http.Response) !void {
+    res.redirect("/ok\r\nEvil: injected")
+    Ok()
+}
+
+fn api_me(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    res.text("me:ok")
+    Ok()
+}
+
+fn api_admin(req: &http.Request, res: &mut http.Response) !void {
+    res.text("admin:ok")
+    Ok()
+}
+
+fn page_app(req: &http.Request, res: &mut http.Response) !void {
+    res.text("page:ok")
+    Ok()
+}
+
+// Struct-dispatched handler (same shape as web.Live.stream / web.Push.routes).
+const StructHandler = struct {
+    pub fn serve(comptime S: type, state: &S, req: &http.Request, res: &mut http.Response) !void {
+        res.text("struct:ok")
+        Ok()
+    }
+}
+
+const ADMIN_ROUTES = http.guard(require_role, http.get("/api/admin", api_admin))
+
+const API_ROUTES = http.guard(
+    require_token,
+    (http.get("/api/me", api_me), http.get("/api/struct", StructHandler {}), ADMIN_ROUTES),
+)
+
+const ROUTES = (
+    http.get("/cookies", echo_cookies),
+    http.post("/login", do_login),
+    http.post("/logout", do_logout),
+    http.get("/bad-redir", bad_redirect),
+    http.guard(redirect_if_anon, http.get("/app", page_app)),
+    API_ROUTES,
+)
+
+fn send_raw(env: &Env, addr: SocketAddr, line: []u8, headers: []u8) !List(u8) {
+    defer var req = List(u8).init(env.allocator())
+    for part in [
+        line,
+        " HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        headers,
+        "Content-Length: 0\r\nConnection: close\r\n\r\n",
+    ] {
+        req.extend_from_slice(part)?
+    }
+    var conn = fiber.connect(env.net(), addr)?
+    defer conn.close()
+    conn.write_all(req.as_slice())?
+    errdefer var resp = List(u8).init(env.allocator())
+    var buf: [512]u8 = [0u8] ** 512
+    loop {
+        let n = conn.read(&mut buf).ok() ?? 0
+        if n == 0 { break }
+        let slice: []u8 = &buf
+        resp.extend_from_slice(slice.slice(0, n) ?? "")?
+    }
+    Ok(resp)
+}
+
+fn status_of(resp: []u8) []u8 {
+    if mem.starts_with(u8, resp, "HTTP/1.1 ") { resp.slice(9, 12) ?? "?" } else { "none" }
+}
+
+fn body_of(resp: []u8) []u8 {
+    let sep = mem.index_of_slice(u8, resp, "\r\n\r\n") ?? return ""
+    resp.slice(sep +% 4, resp.len) ?? ""
+}
+
+fn has(hay: []u8, needle: []u8) bool { mem.index_of_slice(u8, hay, needle).is_some() }
+
+fn steps(env: &Env, addr: SocketAddr, w: Stdout) !void {
+    defer let r1 = send_raw(env, addr, "GET /cookies", "Cookie: a=1; b=two\r\ncookie: c=3\r\n")?
+    w.print("multi-cookie: {} {}\n", status_of(r1.as_slice()), body_of(r1.as_slice()))?
+
+    defer let r2 = send_raw(env, addr, "POST /login", "")?
+    let has_loc = has(r2.as_slice(), "Location: /app\r\n")
+    let has_sc = has(
+        r2.as_slice(),
+        "Set-Cookie: sid=good-tok; Path=/; Max-Age=600; HttpOnly; SameSite=Lax\r\n",
+    )
+    w.print("login: {} loc={} cookie={}\n", status_of(r2.as_slice()), has_loc, has_sc)?
+
+    defer let r3 = send_raw(env, addr, "POST /logout", "")?
+    let has_bye = has(r3.as_slice(), "Location: /bye\r\n")
+    let has_clr = has(
+        r3.as_slice(),
+        "Set-Cookie: sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n",
+    )
+    w.print("logout: {} loc={} clear={}\n", status_of(r3.as_slice()), has_bye, has_clr)?
+
+    defer let r4 = send_raw(env, addr, "GET /bad-redir", "")?
+    w.print("crlf-redir: {}\n", status_of(r4.as_slice()))?
+
+    defer let r5 = send_raw(env, addr, "GET /api/me", "")?
+    w.print("api-anon: {}\n", status_of(r5.as_slice()))?
+
+    defer let r6 = send_raw(env, addr, "GET /api/me", "Cookie: sid=good-tok\r\n")?
+    w.print("api-authed: {} {}\n", status_of(r6.as_slice()), body_of(r6.as_slice()))?
+
+    defer let r7 = send_raw(env, addr, "GET /api/struct", "Cookie: sid=good-tok\r\n")?
+    w.print("api-struct: {} {}\n", status_of(r7.as_slice()), body_of(r7.as_slice()))?
+
+    defer let r8 = send_raw(env, addr, "GET /api/admin", "Cookie: sid=good-tok\r\n")?
+    w.print("admin-no-role: {}\n", status_of(r8.as_slice()))?
+
+    defer let r9 = send_raw(env, addr, "GET /api/admin", "Cookie: sid=good-tok; role=admin\r\n")?
+    w.print("admin-ok: {} {}\n", status_of(r9.as_slice()), body_of(r9.as_slice()))?
+
+    defer let r10 = send_raw(env, addr, "GET /app", "")?
+    w.print(
+        "page-anon: {} redir={}\n",
+        status_of(r10.as_slice()),
+        has(r10.as_slice(), "Location: /login\r\n"),
+    )?
+
+    defer let r11 = send_raw(env, addr, "GET /app", "Cookie: sid=good-tok\r\n")?
+    w.print("page-authed: {} {}\n", status_of(r11.as_slice()), body_of(r11.as_slice()))?
+    Ok()
+}
+
+fn run(env: &Env, w: Stdout) !void {
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    let state = App { expected_token: "good-tok" }
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &state, &mut rx| () {
+        srv.run(&state, ROUTES, &mut rx)
+    })
+    let client = sched.spawn_or_defer(STACK, fn |env, addr, w, stop| () {
+        if steps(env, addr, w).is_err() { _ = w.print("steps failed\n") }
+        _ = stop.try_send(Signal.Terminate)
+    })
+    client.join()
+    server.join()
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, out)
+    env.finish()
+    r
+}
+
+// expect-output:
+// multi-cookie: 200 1,two,3
+// login: 303 loc=true cookie=true
+// logout: 302 loc=true clear=true
+// crlf-redir: 500
+// api-anon: 401
+// api-authed: 200 me:ok
+// api-struct: 200 struct:ok
+// admin-no-role: 403
+// admin-ok: 200 admin:ok
+// page-anon: 303 redir=true
+// page-authed: 200 page:ok

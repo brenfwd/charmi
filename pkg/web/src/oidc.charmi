@@ -1,0 +1,1087 @@
+// web.oidc: OpenID Connect Authorization Code + PKCE (S256) login flow (`web.Oidc`).
+//
+// Uses a short-lived HMAC-SHA256 signed flow cookie (`state`, `nonce`, `code_verifier`, safe relative
+// `return_to`, 10-minute default TTL, cleared on callback) with HKDF domain separation from the app's
+// cookie key.  Exchanges `code` + `code_verifier` via `http.Client.fetch`, decodes the `id_token` JWT
+// payload, and verifies `iss`, `aud` (string or array), `exp`, `nonce`, and `email_verified == true`.
+
+import session
+import session.SessionCookie
+import session.SessionError
+import session.SessionOptions
+import session.User
+import std.base64
+import std.base64.Alphabet
+import std.collections.List
+import std.crypto
+import std.crypto.ct
+import std.crypto.secret.Secret
+import std.crypto.secret.SecretBytes
+import std.env.Env
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.http
+import std.http.HttpError
+import std.http.client.Fetch
+import std.http.client.FetchError
+import std.io
+import std.io.IoError
+import std.json
+import std.json.write.ListWriter
+import std.mem
+import std.mem.Allocator
+import std.net.SocketAddr
+import std.net.policy.Policy
+import std.os.signal.Signal
+import std.str
+import std.str.String
+import std.sync.Mutex
+import std.testing
+import std.time.Duration
+import std.time.SystemTime
+import std.url
+import std.url.EncodeSet
+
+const FLOW_KEY_INFO: []u8 = "charmi-web-oidc-flow-v1"
+const GOOGLE_AUTH_URL: []u8 = "https://accounts.google.com/o/oauth2/v2/auth"
+const GOOGLE_TOKEN_URL: []u8 = "https://oauth2.googleapis.com/token"
+const GOOGLE_ISSUER: []u8 = "https://accounts.google.com"
+const GOOGLE_ALT_ISSUER: []u8 = "accounts.google.com"
+const GOOGLE_SCOPE: []u8 = "openid email profile"
+
+/// Configuration for `Oidc.google`.
+pub const GoogleOptions = struct {
+    pub client_id: []u8,
+    pub client_secret: []u8,
+    pub redirect_uri: []u8,
+    pub flow_cookie: []u8 = "oidc_flow",
+    pub secure_cookie: bool = true,
+}
+
+/// Configuration for `Oidc.custom` (works with any OIDC provider or loopback mock in tests).
+pub const OidcConfig = struct {
+    pub client_id: []u8,
+    pub client_secret: []u8,
+    pub redirect_uri: []u8,
+    pub auth_url: []u8,
+    pub token_url: []u8,
+    pub issuer: []u8,
+    pub alt_issuer: ?[]u8 = None,
+    pub scope: []u8 = "openid email profile",
+    pub flow_cookie: []u8 = "oidc_flow",
+    pub secure_cookie: bool = true,
+    pub allow: Policy = Policy.public_only(),
+    pub timeout: Duration = Duration.from_secs(15),
+    pub flow_ttl: Duration = Duration.from_secs(600),
+}
+
+/// Verified identity returned by `Oidc.finish_login`.
+pub const OidcLogin = linear struct {
+    pub email: String,
+    pub name: ?String,
+    pub pic: ?String,
+    pub return_to: String,
+
+    /// Borrows this login's identity as a `web.User` (ready for `SessionCookie.set`).
+    pub fn user(self: &Self) User {
+        let name = match &self.name {
+            Some(s) => Some(s.as_bytes()),
+            None => None,
+        }
+        let pic = match &self.pic {
+            Some(s) => Some(s.as_bytes()),
+            None => None,
+        }
+        User { email: self.email.as_bytes(), name: name, pic: pic }
+    }
+
+    pub fn deinit(self: Self) void {
+        let OidcLogin { email, name, pic, return_to } = self
+        email.deinit()
+        if name is Some(s) { s.deinit() }
+        if pic is Some(s) { s.deinit() }
+        return_to.deinit()
+    }
+}
+
+/// Why an OIDC setup or login step failed.
+pub const OidcError = enum {
+    KeyTooShort,
+    InvalidConfig,
+    ProviderError,
+    MissingParams,
+    InvalidFlow,
+    StateMismatch,
+    TokenExchangeFailed,
+    InvalidIdToken,
+    InvalidClaims,
+    EmailNotVerified,
+    @from(mem.AllocError) OutOfMemory,
+    @from(crypto.CryptoError) CryptoFailed,
+    @from(IoError) RandomFailed,
+    @from(FetchError) HttpFailed,
+
+    /// Maps callback failures to HTTP statuses when returned directly from a handler.
+    pub fn http_status(self: &Self) u16 {
+        match *self {
+            OidcError.ProviderError => 401,
+            OidcError.MissingParams => 400,
+            OidcError.InvalidFlow => 400,
+            OidcError.StateMismatch => 400,
+            OidcError.TokenExchangeFailed => 502,
+            OidcError.InvalidIdToken => 502,
+            OidcError.InvalidClaims => 401,
+            OidcError.EmailNotVerified => 403,
+            _ => 500,
+        }
+    }
+}
+
+const FlowPayload = struct {
+    pub state: []u8,
+    pub nonce: []u8,
+    pub code_verifier: []u8,
+    pub return_to: []u8,
+    pub exp: i64,
+}
+
+const VerifiedFlow = linear struct {
+    state: String,
+    nonce: String,
+    code_verifier: String,
+    return_to: String,
+
+    fn deinit(self: Self) void {
+        let VerifiedFlow { state, nonce, code_verifier, return_to } = self
+        state.deinit()
+        nonce.deinit()
+        code_verifier.deinit()
+        return_to.deinit()
+    }
+}
+
+/// OpenID Connect Authorization Code + PKCE (`S256`) client.
+pub const Oidc = linear struct {
+    flow_key: Secret(32),
+    client_id: String,
+    client_secret: SecretBytes,
+    redirect_uri: String,
+    auth_url: String,
+    token_url: String,
+    issuer: String,
+    alt_issuer: ?String,
+    scope: String,
+    flow_cookie: String,
+    secure_cookie: bool,
+    allow: Policy,
+    timeout: Duration,
+    flow_ttl_secs: i64,
+
+    /// Google OIDC client (`openid email profile`, accepts both `https://accounts.google.com` and
+    /// `accounts.google.com`, `Policy.public_only()`).
+    pub fn google(alloc: Allocator, cookie_key: []u8, opts: GoogleOptions) OidcError!Oidc {
+        Self.custom(alloc, cookie_key, OidcConfig {
+            client_id: opts.client_id,
+            client_secret: opts.client_secret,
+            redirect_uri: opts.redirect_uri,
+            auth_url: GOOGLE_AUTH_URL,
+            token_url: GOOGLE_TOKEN_URL,
+            issuer: GOOGLE_ISSUER,
+            alt_issuer: Some(GOOGLE_ALT_ISSUER),
+            scope: GOOGLE_SCOPE,
+            flow_cookie: opts.flow_cookie,
+            secure_cookie: opts.secure_cookie,
+            allow: Policy.public_only(),
+        })
+    }
+
+    /// Custom OIDC client with configurable endpoints and `net.Policy`.
+    pub fn custom(alloc: Allocator, cookie_key: []u8, cfg: OidcConfig) OidcError!Oidc {
+        if cookie_key.len < session.MIN_KEY_LEN { return Err(OidcError.KeyTooShort) }
+        if cfg.client_id.len == 0 or
+            cfg.redirect_uri.len == 0 or
+            cfg.auth_url.len == 0 or
+            cfg.token_url.len == 0 or
+            cfg.issuer.len == 0 or
+            cfg.flow_cookie.len == 0 {
+            return Err(OidcError.InvalidConfig)
+        }
+        errdefer let flow_key = crypto.hkdf(.Sha256, 32, cookie_key, "", FLOW_KEY_INFO)?
+        errdefer let client_id = copy_utf8(alloc, cfg.client_id)?
+        errdefer let client_secret = SecretBytes.copy_of(alloc, cfg.client_secret)?
+        errdefer let redirect_uri = copy_utf8(alloc, cfg.redirect_uri)?
+        errdefer let auth_url = copy_utf8(alloc, cfg.auth_url)?
+        errdefer let token_url = copy_utf8(alloc, cfg.token_url)?
+        errdefer let issuer = copy_utf8(alloc, cfg.issuer)?
+        errdefer let scope = copy_utf8(alloc, cfg.scope)?
+        errdefer let flow_cookie = copy_utf8(alloc, cfg.flow_cookie)?
+        let alt_issuer = match cfg.alt_issuer {
+            Some(s) => Some(copy_utf8(alloc, s)?),
+            None => None,
+        }
+        let ttl = i64.try_from(cfg.flow_ttl.as_secs()) ?? 600
+        Ok(Oidc {
+            flow_key: flow_key,
+            client_id: client_id,
+            client_secret: client_secret,
+            redirect_uri: redirect_uri,
+            auth_url: auth_url,
+            token_url: token_url,
+            issuer: issuer,
+            alt_issuer: alt_issuer,
+            scope: scope,
+            flow_cookie: flow_cookie,
+            secure_cookie: cfg.secure_cookie,
+            allow: cfg.allow,
+            timeout: cfg.timeout,
+            flow_ttl_secs: ttl,
+        })
+    }
+
+    /// Starts an OIDC login: sets the short-lived HMAC-signed flow cookie and redirects (`303`) to the
+    /// provider's authorization endpoint with PKCE (`S256`), `state`, and `nonce`.
+    pub fn start_login(
+        self: &Self,
+        env: &Env,
+        res: &mut http.Response,
+        return_to: ?[]u8 = None,
+    ) OidcError!void {
+        let alloc = env.allocator()
+        defer let state = random_token(env, alloc)?
+        defer let nonce = random_token(env, alloc)?
+        defer let verifier = random_token(env, alloc)?
+        defer let challenge = pkce_s256(alloc, verifier.as_bytes())?
+        let safe_next = safe_return_to(return_to)
+
+        let exp = env.clock().wall().unix_secs().checked_add(self.flow_ttl_secs) ?? i64.MAX
+        defer let cookie_val = self.encode_flow(alloc, FlowPayload {
+            state: state.as_bytes(),
+            nonce: nonce.as_bytes(),
+            code_verifier: verifier.as_bytes(),
+            return_to: safe_next,
+            exp: exp,
+        })?
+        res.set_cookie(http.Cookie {
+            name: self.flow_cookie.as_bytes(),
+            value: cookie_val.as_bytes(),
+            path: "/",
+            max_age: Some(self.flow_ttl_secs),
+            secure: self.secure_cookie,
+            http_only: true,
+            same_site: .Lax,
+        })
+        defer let loc = self.build_auth_url(
+            alloc,
+            state.as_bytes(),
+            nonce.as_bytes(),
+            challenge.as_bytes(),
+        )?
+        res.redirect(loc.as_bytes())
+        Ok()
+    }
+
+    /// Completes the OIDC callback: clears the flow cookie, verifies `state` and TTL, exchanges `code` +
+    /// `code_verifier` at the token endpoint, and verifies the `id_token` claims.
+    pub fn finish_login(
+        self: &Self,
+        env: &Env,
+        req: &http.Request,
+        res: &mut http.Response,
+    ) OidcError!OidcLogin {
+        res.clear_cookie(self.flow_cookie.as_bytes(), self.secure_cookie)
+        if req.query("error").is_some() { return Err(OidcError.ProviderError) }
+
+        let alloc = req.allocator()
+        let raw_code = req.query("code") ?? return Err(OidcError.MissingParams)
+        let raw_state = req.query("state") ?? return Err(OidcError.MissingParams)
+        defer var code_buf = List(u8).init(alloc)
+        defer var state_buf = List(u8).init(alloc)
+        url.percent_decode(&mut code_buf, raw_code)?
+        url.percent_decode(&mut state_buf, raw_state)?
+        if code_buf.len() == 0 or state_buf.len() == 0 { return Err(OidcError.MissingParams) }
+
+        let cookie_raw = req.cookie(self.flow_cookie.as_bytes())
+            ?? return Err(OidcError.InvalidFlow)
+        let now = env.clock().wall()
+        defer let flow = self.decode_flow(alloc, cookie_raw, now)
+            ?? return Err(OidcError.InvalidFlow)
+        if not ct.eq(state_buf.as_slice(), flow.state.as_bytes()) {
+            return Err(OidcError.StateMismatch)
+        }
+
+        defer let id_token = self.exchange_code(
+            env,
+            alloc,
+            code_buf.as_slice(),
+            flow.code_verifier.as_bytes(),
+        )?
+        self.verify_id_token(
+            alloc,
+            id_token.as_bytes(),
+            flow.nonce.as_bytes(),
+            flow.return_to.as_bytes(),
+            now,
+        )
+    }
+
+    fn encode_flow(self: &Self, alloc: Allocator, p: FlowPayload) OidcError!String {
+        defer var lw = ListWriter.init(alloc)
+        var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+        if json.encode(FlowPayload, &p, &mut w).is_err() {
+            return Err(OidcError.OutOfMemory)
+        }
+        match session.sign_payload(alloc, self.flow_key.expose(), lw.bytes()) {
+            Ok(s) => Ok(s),
+            Err(SessionError.OutOfMemory) => Err(OidcError.OutOfMemory),
+            Err(_) => Err(OidcError.InvalidFlow),
+        }
+    }
+
+    fn decode_flow(self: &Self, alloc: Allocator, token: []u8, now: SystemTime) ?VerifiedFlow {
+        defer let raw = session.verify_signed(alloc, self.flow_key.expose(), token)?
+        defer let doc = match json.parse(alloc, raw.as_slice()) {
+            Ok(d) => d,
+            Err(_) => return None,
+        }
+        let root = doc.root()
+        let exp = root.get("exp")?.as_i64()?
+        if now.unix_secs() >= exp { return None }
+        let state_b = root.get("state")?.as_bytes()?
+        let nonce_b = root.get("nonce")?.as_bytes()?
+        let ver_b = root.get("code_verifier")?.as_bytes()?
+        let ret_b = root.get("return_to")?.as_bytes()?
+        if state_b.len == 0 or nonce_b.len == 0 or ver_b.len == 0 { return None }
+
+        let state = copy_str(alloc, state_b)?
+        let nonce = copy_str(alloc, nonce_b) ?? {
+            state.deinit()
+            return None
+        }
+        let verifier = copy_str(alloc, ver_b) ?? {
+            state.deinit()
+            nonce.deinit()
+            return None
+        }
+        let ret = copy_str(alloc, safe_return_to(Some(ret_b))) ?? {
+            state.deinit()
+            nonce.deinit()
+            verifier.deinit()
+            return None
+        }
+        Some(VerifiedFlow { state: state, nonce: nonce, code_verifier: verifier, return_to: ret })
+    }
+
+    fn build_auth_url(
+        self: &Self,
+        alloc: Allocator,
+        state: []u8,
+        nonce: []u8,
+        challenge: []u8,
+    ) OidcError!String {
+        var out = List(u8).init(alloc)
+        if out.extend_from_slice(self.auth_url.as_bytes()).is_err() {
+            out.deinit()
+            return Err(OidcError.OutOfMemory)
+        }
+        let sep: u8 = if mem.index_of(self.auth_url.as_bytes(), b'?').is_some() {
+            b'&'
+        } else {
+            b'?'
+        }
+        let ok = out.push(sep).is_ok() and
+            push_param(&mut out, false, "response_type", "code") and
+            push_param(&mut out, true, "client_id", self.client_id.as_bytes()) and
+            push_param(&mut out, true, "redirect_uri", self.redirect_uri.as_bytes()) and
+            push_param(&mut out, true, "scope", self.scope.as_bytes()) and
+            push_param(&mut out, true, "state", state) and
+            push_param(&mut out, true, "nonce", nonce) and
+            push_param(&mut out, true, "code_challenge", challenge) and
+            push_param(&mut out, true, "code_challenge_method", "S256")
+        if not ok {
+            out.deinit()
+            return Err(OidcError.OutOfMemory)
+        }
+        list_to_string(out)
+    }
+
+    fn exchange_code(
+        self: &Self,
+        env: &Env,
+        alloc: Allocator,
+        code: []u8,
+        verifier: []u8,
+    ) OidcError!String {
+        defer var body = List(u8).init(alloc)
+        let ok = push_param(&mut body, false, "grant_type", "authorization_code") and
+            push_param(&mut body, true, "code", code) and
+            push_param(&mut body, true, "redirect_uri", self.redirect_uri.as_bytes()) and
+            push_param(&mut body, true, "client_id", self.client_id.as_bytes()) and
+            push_param(&mut body, true, "client_secret", self.client_secret.expose()) and
+            push_param(&mut body, true, "code_verifier", verifier)
+        if not ok { return Err(OidcError.OutOfMemory) }
+
+        defer let client = http.client.Client.init(env)?
+        defer let resp = client.fetch(self.token_url.as_bytes(), Fetch {
+            method: "POST",
+            headers: &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Accept", "application/json"),
+            ],
+            body: body.as_slice(),
+            allow: self.allow,
+            timeout: self.timeout,
+            redirects: 0,
+        })?
+        if resp.status != 200 { return Err(OidcError.TokenExchangeFailed) }
+        defer let doc = match json.parse(alloc, resp.body()) {
+            Ok(d) => d,
+            Err(_) => return Err(OidcError.TokenExchangeFailed),
+        }
+        let tok = doc.root().get("id_token") ?? return Err(OidcError.InvalidIdToken)
+        let raw = tok.as_bytes() ?? return Err(OidcError.InvalidIdToken)
+        if raw.len == 0 { return Err(OidcError.InvalidIdToken) }
+        copy_utf8(alloc, raw)
+    }
+
+    fn verify_id_token(
+        self: &Self,
+        alloc: Allocator,
+        id_token: []u8,
+        expected_nonce: []u8,
+        return_to: []u8,
+        now: SystemTime,
+    ) OidcError!OidcLogin {
+        let payload_b64 = jwt_payload_segment(id_token) ?? return Err(OidcError.InvalidIdToken)
+        defer var payload_bytes = List(u8).init(alloc)
+        if base64.decode(payload_b64, &mut payload_bytes, Alphabet.UrlNoPad).is_err() {
+            return Err(OidcError.InvalidIdToken)
+        }
+        defer let doc = match json.parse(alloc, payload_bytes.as_slice()) {
+            Ok(d) => d,
+            Err(_) => return Err(OidcError.InvalidIdToken),
+        }
+        let root = doc.root()
+        if not self.issuer_matches(root.get("iss")) { return Err(OidcError.InvalidClaims) }
+        if not aud_contains(root.get("aud"), self.client_id.as_bytes()) {
+            return Err(OidcError.InvalidClaims)
+        }
+        let exp = (root.get("exp") ?? return Err(OidcError.InvalidClaims)).as_i64()
+            ?? return Err(OidcError.InvalidClaims)
+        if now.unix_secs() >= exp { return Err(OidcError.InvalidClaims) }
+        let nonce_raw = (root.get("nonce") ?? return Err(OidcError.InvalidClaims)).as_bytes()
+            ?? return Err(OidcError.InvalidClaims)
+        if not ct.eq(nonce_raw, expected_nonce) { return Err(OidcError.InvalidClaims) }
+
+        let verified = (root.get("email_verified")
+            ?? return Err(OidcError.EmailNotVerified)).as_bool()
+            ?? false
+        if not verified { return Err(OidcError.EmailNotVerified) }
+        let email_raw = (root.get("email") ?? return Err(OidcError.InvalidClaims)).as_bytes()
+            ?? return Err(OidcError.InvalidClaims)
+        if email_raw.len == 0 { return Err(OidcError.InvalidClaims) }
+
+        errdefer let email = copy_utf8(alloc, email_raw)?
+        errdefer let ret = copy_utf8(alloc, return_to)?
+        let name = opt_claim(alloc, root.get("name"))?
+        let pic = match opt_claim(alloc, root.get("picture")) {
+            Ok(v) => v,
+            Err(e) => {
+                if name is Some(s) { s.deinit() }
+                return Err(e)
+            },
+        }
+        Ok(OidcLogin { email: email, name: name, pic: pic, return_to: ret })
+    }
+
+    fn issuer_matches(self: &Self, iss_node: ?json.JsonRef) bool {
+        let raw = (iss_node ?? return false).as_bytes() ?? return false
+        if raw == self.issuer.as_bytes() { return true }
+        match &self.alt_issuer {
+            Some(alt) => raw == alt.as_bytes(),
+            None => false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Oidc {
+            flow_key,
+            client_id,
+            client_secret,
+            redirect_uri,
+            auth_url,
+            token_url,
+            issuer,
+            alt_issuer,
+            scope,
+            flow_cookie,
+            secure_cookie: _,
+            allow: _,
+            timeout: _,
+            flow_ttl_secs: _,
+        } = self
+        flow_key.deinit()
+        client_id.deinit()
+        client_secret.deinit()
+        redirect_uri.deinit()
+        auth_url.deinit()
+        token_url.deinit()
+        issuer.deinit()
+        if alt_issuer is Some(s) { s.deinit() }
+        scope.deinit()
+        flow_cookie.deinit()
+    }
+}
+
+/// Sanitizes a post-login `return_to` path: allows only relative paths starting with `/` (never `//`,
+/// `/\`, or control characters); everything else falls back to `"/"`.
+pub fn safe_return_to(raw: ?[]u8) []u8 {
+    let s = raw ?? return "/"
+    if s.len == 0 { return "/" }
+    if *(s.get(0) ?? &0) != b'/' { return "/" }
+    if s.len >= 2 {
+        let second = *(s.get(1) ?? &0)
+        if second == b'/' or second == b'\\' { return "/" }
+    }
+    for b in s {
+        if b < 0x20 or b == 0x7f { return "/" }
+    }
+    s
+}
+
+/// Computes RFC 7636 PKCE `S256` challenge: `base64url_nopad(sha256(verifier))`.
+pub fn pkce_s256(alloc: Allocator, verifier: []u8) OidcError!String {
+    let d = crypto.digest(.Sha256, verifier)
+    var out = List(u8).init(alloc)
+    if base64.encode(d.as_bytes(), &mut out, Alphabet.UrlNoPad).is_err() {
+        out.deinit()
+        return Err(OidcError.OutOfMemory)
+    }
+    list_to_string(out)
+}
+
+fn random_token(env: &Env, alloc: Allocator) OidcError!String {
+    var raw: [32]u8 = [0u8] ** 32
+    env.random().fill(&mut raw)?
+    var out = List(u8).init(alloc)
+    if base64.encode(&raw, &mut out, Alphabet.UrlNoPad).is_err() {
+        out.deinit()
+        return Err(OidcError.OutOfMemory)
+    }
+    list_to_string(out)
+}
+
+fn push_param(out: &mut List(u8), amp: bool, key: []u8, val: []u8) bool {
+    if amp and out.push(b'&').is_err() { return false }
+    if out.extend_from_slice(key).is_err() or out.push(b'=').is_err() { return false }
+    url.percent_encode(out, val, EncodeSet.Component).is_ok()
+}
+
+fn jwt_payload_segment(jwt: []u8) ?[]u8 {
+    let first = mem.index_of(jwt, b'.')?
+    let rest = jwt.slice(first +% 1, jwt.len)?
+    let second = mem.index_of(rest, b'.')?
+    if second == 0 { return None }
+    let after = rest.slice(second +% 1, rest.len)?
+    if mem.index_of(after, b'.').is_some() { return None }
+    rest.slice(0, second)
+}
+
+fn aud_contains(aud_node: ?json.JsonRef, client_id: []u8) bool {
+    let node = aud_node ?? return false
+    if node.as_bytes() is Some(single) { return single == client_id }
+    let n = node.len()
+    for i in 0..n {
+        if node.at(i) is Some(item) {
+            if item.as_bytes() is Some(s) and s == client_id { return true }
+        }
+    }
+    false
+}
+
+fn copy_utf8(alloc: Allocator, bytes: []u8) OidcError!String {
+    match String.from_utf8(alloc, bytes) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(OidcError.InvalidClaims),
+    }
+}
+
+fn opt_claim(alloc: Allocator, node: ?json.JsonRef) OidcError!?String {
+    let n = node ?? return Ok(None)
+    let raw = n.as_bytes() ?? return Ok(None)
+    if raw.len == 0 { return Ok(None) }
+    Ok(Some(copy_utf8(alloc, raw)?))
+}
+
+fn copy_str(alloc: Allocator, bytes: []u8) ?String {
+    match String.from_utf8(alloc, bytes) {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+fn list_to_string(out: List(u8)) OidcError!String {
+    match String.from_list(out) {
+        Ok(s) => Ok(s),
+        Err((_, b)) => {
+            b.deinit()
+            Err(OidcError.OutOfMemory)
+        },
+    }
+}
+
+// ---- unit tests ----------------------------------------------------------------------------------------------
+
+test "safe_return_to allows relative paths and rejects open redirects and CRLF" {
+    testing.expect_eq([]u8, "/recipes?sort=new", safe_return_to(Some("/recipes?sort=new")))?
+    testing.expect_eq([]u8, "/", safe_return_to(None))?
+    testing.expect_eq([]u8, "/", safe_return_to(Some("")))?
+    testing.expect_eq([]u8, "/", safe_return_to(Some("https://evil.com")))?
+    testing.expect_eq([]u8, "/", safe_return_to(Some("//evil.com/path")))?
+    testing.expect_eq([]u8, "/", safe_return_to(Some("/\\evil.com")))?
+    testing.expect_eq([]u8, "/", safe_return_to(Some("/ok\r\nEvil: 1")))?
+}
+
+test "pkce_s256 matches RFC 7636 Appendix B test vector" (alloc: Allocator) {
+    // RFC 7636 Appendix B: verifier -> S256 challenge.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    defer let got = pkce_s256(alloc, verifier)?
+    testing.expect_eq([]u8, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", got.as_bytes())?
+}
+
+test "aud_contains accepts both string and array aud claims" (alloc: Allocator) {
+    defer let d1 = json.parse(alloc, "{\"aud\":\"my-client\"}")?
+    testing.expect(aud_contains(d1.root().get("aud"), "my-client"))?
+    testing.expect(not aud_contains(d1.root().get("aud"), "other"))?
+
+    defer let d2 = json.parse(alloc, "{\"aud\":[\"other\",\"my-client\"]}")?
+    testing.expect(aud_contains(d2.root().get("aud"), "my-client"))?
+    testing.expect(not aud_contains(d2.root().get("aud"), "missing"))?
+}
+
+// ---- end-to-end mock OIDC http.Server test -------------------------------------------------------------------
+
+const E2E_STACK: usize = 262144
+
+const MockIdpData = linear struct {
+    challenge: List(u8),
+    nonce: List(u8),
+    exp: i64,
+
+    fn deinit(self: Self) void {
+        let MockIdpData { challenge, nonce, exp: _ } = self
+        challenge.deinit()
+        nonce.deinit()
+    }
+}
+
+const MockIdp = linear struct {
+    data: Mutex(MockIdpData),
+
+    fn deinit(self: Self) void {
+        let MockIdp { data } = self
+        data.into_inner().deinit()
+    }
+}
+
+const MockClaims = struct {
+    pub iss: []u8,
+    pub aud: [][]u8,
+    pub exp: i64,
+    pub nonce: []u8,
+    pub email: []u8,
+    pub email_verified: bool,
+    pub name: []u8,
+    pub picture: []u8,
+}
+
+const MockTokenResp = struct {
+    pub id_token: []u8,
+}
+
+fn form_value(alloc: Allocator, body: []u8, key: []u8) ?List(u8) {
+    var rest = body
+    while rest.len > 0 {
+        let end = mem.index_of(rest, b'&') ?? rest.len
+        let pair = rest.slice(0, end) ?? return None
+        rest = if end < rest.len { rest.slice(end +% 1, rest.len) ?? "" } else { "" }
+        let eq = mem.index_of(pair, b'=') ?? continue
+        if (pair.slice(0, eq) ?? "") == key {
+            var out = List(u8).init(alloc)
+            if url.percent_decode(&mut out, pair.slice(eq +% 1, pair.len) ?? "").is_err() {
+                out.deinit()
+                return None
+            }
+            return Some(out)
+        }
+    }
+    None
+}
+
+fn mock_token_handler(idp: &MockIdp, req: &http.Request, res: &mut http.Response) HttpError!void {
+    let alloc = req.allocator()
+    defer let code = form_value(alloc, req.body, "code") ?? return Err(HttpError.BadRequest)
+    defer let verifier = form_value(alloc, req.body, "code_verifier")
+        ?? return Err(HttpError.BadRequest)
+    defer let cid = form_value(alloc, req.body, "client_id") ?? return Err(HttpError.BadRequest)
+    defer let secret = form_value(alloc, req.body, "client_secret")
+        ?? return Err(HttpError.BadRequest)
+    if code.as_slice() != "mock-code-1" or
+        cid.as_slice() != "test-client" or
+        secret.as_slice() != "test-secret" {
+        return Err(HttpError.Unauthorized)
+    }
+    defer let got_challenge = match pkce_s256(alloc, verifier.as_slice()) {
+        Ok(s) => s,
+        Err(_) => return Err(HttpError.BadRequest),
+    }
+
+    defer var want_challenge = List(u8).init(alloc)
+    defer var nonce = List(u8).init(alloc)
+    var exp: i64 = 0
+    {
+        defer let g = fiber.lock(&idp.data)
+        if want_challenge.extend_from_slice(g.get().challenge.as_slice()).is_err() or
+            nonce.extend_from_slice(g.get().nonce.as_slice()).is_err() {
+            return Err(HttpError.BadRequest)
+        }
+        exp = g.get().exp
+    }
+    if got_challenge.as_bytes() != want_challenge.as_slice() {
+        return Err(HttpError.Unauthorized)
+    }
+
+    let claims = MockClaims {
+        iss: "http://mock-idp.local",
+        aud: &["other-aud", "test-client"],
+        exp: exp,
+        nonce: nonce.as_slice(),
+        email: "ada@example.com",
+        email_verified: true,
+        name: "Ada Lovelace",
+        picture: "https://cdn.example/ada.jpg",
+    }
+    defer var lw = ListWriter.init(alloc)
+    var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+    if json.encode(MockClaims, &claims, &mut w).is_err() { return Err(HttpError.BadRequest) }
+
+    defer var jwt = List(u8).init(alloc)
+    let ok = base64.encode("{\"alg\":\"none\"}", &mut jwt, Alphabet.UrlNoPad).is_ok() and
+        jwt.push(b'.').is_ok() and
+        base64.encode(lw.bytes(), &mut jwt, Alphabet.UrlNoPad).is_ok() and
+        jwt.extend_from_slice(".mock_sig").is_ok()
+    if not ok { return Err(HttpError.BadRequest) }
+
+    let resp = MockTokenResp { id_token: jwt.as_slice() }
+    res.json(&resp)
+    Ok()
+}
+
+const E2eApp = linear struct {
+    env: &Env,
+    oidc: Oidc,
+    sessions: SessionCookie,
+
+    fn deinit(self: Self) void {
+        let E2eApp { env: _, oidc, sessions } = self
+        oidc.deinit()
+        sessions.deinit()
+    }
+}
+
+fn e2e_require_user(app: &E2eApp, req: &http.Request) HttpError!void {
+    defer let _s = app.sessions.verify(req, app.env.clock().wall())
+        ?? return Err(HttpError.Unauthorized)
+    Ok()
+}
+
+fn e2e_login(app: &E2eApp, req: &http.Request, res: &mut http.Response) !void {
+    app.oidc.start_login(app.env, res, req.query("next"))
+}
+
+fn e2e_callback(app: &E2eApp, req: &http.Request, res: &mut http.Response) !void {
+    defer let login = app.oidc.finish_login(app.env, req, res)?
+    app.sessions.set(req.allocator(), res, login.user(), app.env.clock().wall())?
+    res.redirect(login.return_to.as_bytes())
+    Ok()
+}
+
+fn e2e_logout(app: &E2eApp, req: &http.Request, res: &mut http.Response) !void {
+    app.sessions.clear(res)
+    res.redirect("/logged-out")
+    Ok()
+}
+
+fn e2e_me(app: &E2eApp, req: &http.Request, res: &mut http.Response) !void {
+    defer let sess = app.sessions.verify(req, app.env.clock().wall())
+        ?? return Err(HttpError.Unauthorized)
+    let u = sess.user()
+    defer var out = List(u8).init(req.allocator())
+    out.extend_from_slice(u.email)?
+    out.push(b'|')?
+    out.extend_from_slice(u.name ?? "")?
+    out.push(b'|')?
+    out.extend_from_slice(u.pic ?? "")?
+    res.text(out.as_slice())
+    Ok()
+}
+
+const IDP_ROUTES = (http.post("/token", mock_token_handler),)
+
+const APP_ROUTES = (
+    http.get("/login", e2e_login),
+    http.get("/auth/callback", e2e_callback),
+    http.post("/logout", e2e_logout),
+    http.guard(e2e_require_user, (http.get("/api/me", e2e_me),)),
+)
+
+fn e2e_send(env: &Env, addr: SocketAddr, line: []u8, headers: []u8) !List(u8) {
+    defer var req = List(u8).init(env.allocator())
+    for part in [
+        line,
+        " HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        headers,
+        "Content-Length: 0\r\nConnection: close\r\n\r\n",
+    ] {
+        req.extend_from_slice(part)?
+    }
+    var conn = fiber.connect(env.net(), addr)?
+    defer conn.close()
+    conn.write_all(req.as_slice())?
+    errdefer var resp = List(u8).init(env.allocator())
+    var buf: [1024]u8 = [0u8] ** 1024
+    loop {
+        let n = conn.read(&mut buf).ok() ?? 0
+        if n == 0 { break }
+        let slice: []u8 = &buf
+        resp.extend_from_slice(slice.slice(0, n) ?? "")?
+    }
+    Ok(resp)
+}
+
+fn e2e_header(resp: []u8, prefix: []u8) ?[]u8 {
+    let at = mem.index_of_slice(u8, resp, prefix)?
+    let rest = resp.slice(at +% prefix.len, resp.len)?
+    let eol = mem.index_of_slice(u8, rest, "\r\n") ?? rest.len
+    rest.slice(0, eol)
+}
+
+fn e2e_cookie_val(resp: []u8, name_eq: []u8) ?[]u8 {
+    let at = mem.index_of_slice(u8, resp, name_eq)?
+    let rest = resp.slice(at +% name_eq.len, resp.len)?
+    let end = mem.index_of(rest, b';') ?? (mem.index_of_slice(u8, rest, "\r\n") ?? rest.len)
+    rest.slice(0, end)
+}
+
+fn e2e_query_param(loc: []u8, key_eq: []u8) ?[]u8 {
+    let q = mem.index_of(loc, b'?')?
+    var rest = loc.slice(q +% 1, loc.len)?
+    while rest.len > 0 {
+        let end = mem.index_of(rest, b'&') ?? rest.len
+        let pair = rest.slice(0, end) ?? return None
+        rest = if end < rest.len { rest.slice(end +% 1, rest.len) ?? "" } else { "" }
+        if mem.starts_with(u8, pair, key_eq) {
+            return pair.slice(key_eq.len, pair.len)
+        }
+    }
+    None
+}
+
+fn e2e_steps(env: &Env, app_addr: SocketAddr, idp: &MockIdp) bool {
+    let alloc = env.allocator()
+
+    // 1. Guarded route rejects unauthenticated caller with 401.
+    defer let r_unauth = match e2e_send(env, app_addr, "GET /api/me", "") {
+        Ok(r) => r,
+        Err(_) => return false,
+    }
+    if not mem.starts_with(u8, r_unauth.as_slice(), "HTTP/1.1 401") { return false }
+
+    // 2. /login redirects to IdP with PKCE S256 + state + nonce and sets flow cookie.
+    defer let r_login = match e2e_send(env, app_addr, "GET /login?next=/recipes", "") {
+        Ok(r) => r,
+        Err(_) => return false,
+    }
+    if not mem.starts_with(u8, r_login.as_slice(), "HTTP/1.1 303") { return false }
+    let loc = e2e_header(r_login.as_slice(), "Location: ") ?? return false
+    let state = e2e_query_param(loc, "state=") ?? return false
+    let nonce = e2e_query_param(loc, "nonce=") ?? return false
+    let challenge = e2e_query_param(loc, "code_challenge=") ?? return false
+    let method = e2e_query_param(loc, "code_challenge_method=") ?? return false
+    if method != "S256" { return false }
+    let flow_cookie = e2e_cookie_val(r_login.as_slice(), "Set-Cookie: oidc_flow=") ?? return false
+
+    // 3. Record challenge & nonce in mock IdP (simulating user approval at IdP).
+    {
+        defer var g = fiber.lock(&idp.data)
+        g.get_mut().challenge.clear()
+        if g.get_mut().challenge.extend_from_slice(challenge).is_err() { return false }
+        g.get_mut().nonce.clear()
+        if g.get_mut().nonce.extend_from_slice(nonce).is_err() { return false }
+        g.get_mut().exp = env.clock().wall().unix_secs().saturating_add(300)
+    }
+
+    // 4. Callback exchanges code + PKCE verifier, verifies id_token, sets SessionCookie, redirects.
+    defer var cb_line = List(u8).init(alloc)
+    if cb_line.extend_from_slice("GET /auth/callback?code=mock-code-1&state=").is_err() or
+        cb_line.extend_from_slice(state).is_err() {
+        return false
+    }
+    defer var cb_hdr = List(u8).init(alloc)
+    if cb_hdr.extend_from_slice("Cookie: oidc_flow=").is_err() or
+        cb_hdr.extend_from_slice(flow_cookie).is_err() or
+        cb_hdr.extend_from_slice("\r\n").is_err() {
+        return false
+    }
+
+    defer let r_cb = match e2e_send(env, app_addr, cb_line.as_slice(), cb_hdr.as_slice()) {
+        Ok(r) => r,
+        Err(_) => return false,
+    }
+    if not mem.starts_with(u8, r_cb.as_slice(), "HTTP/1.1 303") { return false }
+    if (e2e_header(r_cb.as_slice(), "Location: ") ?? "") != "/recipes" { return false }
+    if mem
+        .index_of_slice(u8, r_cb.as_slice(), "Set-Cookie: oidc_flow=; Path=/; Max-Age=0")
+        .is_none() {
+        return false
+    }
+    let sess_tok = e2e_cookie_val(r_cb.as_slice(), "Set-Cookie: session=") ?? return false
+    if sess_tok.len == 0 { return false }
+
+    // 5. Guarded /api/me accepts SessionCookie and preserves email, name, and picture -> pic.
+    defer var sess_hdr = List(u8).init(alloc)
+    if sess_hdr.extend_from_slice("Cookie: session=").is_err() or
+        sess_hdr.extend_from_slice(sess_tok).is_err() or
+        sess_hdr.extend_from_slice("\r\n").is_err() {
+        return false
+    }
+    defer let r_me = match e2e_send(env, app_addr, "GET /api/me", sess_hdr.as_slice()) {
+        Ok(r) => r,
+        Err(_) => return false,
+    }
+    if not mem.starts_with(u8, r_me.as_slice(), "HTTP/1.1 200") { return false }
+    let body_sep = mem.index_of_slice(u8, r_me.as_slice(), "\r\n\r\n") ?? return false
+    let body = r_me.as_slice().slice(body_sep +% 4, r_me.len()) ?? ""
+    if body != "ada@example.com|Ada Lovelace|https://cdn.example/ada.jpg" { return false }
+
+    // 6. Logout clears SessionCookie and subsequent /api/me is rejected with 401.
+    defer let r_out = match e2e_send(env, app_addr, "POST /logout", sess_hdr.as_slice()) {
+        Ok(r) => r,
+        Err(_) => return false,
+    }
+    if not mem.starts_with(u8, r_out.as_slice(), "HTTP/1.1 303") { return false }
+    if mem
+        .index_of_slice(u8, r_out.as_slice(), "Set-Cookie: session=; Path=/; Max-Age=0")
+        .is_none() {
+        return false
+    }
+    defer let r_after = match e2e_send(env, app_addr, "GET /api/me", "Cookie: session=\r\n") {
+        Ok(r) => r,
+        Err(_) => return false,
+    }
+    mem.starts_with(u8, r_after.as_slice(), "HTTP/1.1 401")
+}
+
+fn loopback_url(alloc: Allocator, addr: SocketAddr, path: []u8) mem.AllocError!List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    out.extend_from_slice("http://127.0.0.1:")?
+    http.parse.push_decimal(&mut out, addr.port() as usize)?
+    out.extend_from_slice(path)?
+    Ok(out)
+}
+
+fn run_e2e_servers(
+    env: &Env,
+    idp_srv: http.Server,
+    app_srv: http.Server,
+    app_addr: SocketAddr,
+    app: &E2eApp,
+    idp: &MockIdp,
+) !bool {
+    var idp_srv = idp_srv
+    defer idp_srv.deinit()
+    var app_srv = app_srv
+    defer app_srv.deinit()
+    let alloc = env.allocator()
+    var idp_stops = Inbox(Signal).init(alloc, 1)?
+    defer idp_stops.deinit()
+    let (idp_stop, idp_rx) = idp_stops.split()
+    var idp_rx = idp_rx
+    defer idp_rx.close()
+
+    var app_stops = Inbox(Signal).init(alloc, 1)?
+    defer app_stops.deinit()
+    let (app_stop, app_rx) = app_stops.split()
+    var app_rx = app_rx
+    defer app_rx.close()
+
+    let sched = Scheduler.init(alloc, env.clock())?
+    defer sched.close()
+    let f_idp = sched.spawn_or_defer(E2E_STACK, fn |&mut idp_srv, idp, &mut idp_rx| () {
+        idp_srv.run(idp, IDP_ROUTES, &mut idp_rx)
+    })
+    let f_app = sched.spawn_or_defer(E2E_STACK, fn |&mut app_srv, app, &mut app_rx| () {
+        app_srv.run(app, APP_ROUTES, &mut app_rx)
+    })
+    var passed = false
+    let f_client = sched.spawn_or_defer(E2E_STACK, fn |
+        env,
+        app_addr,
+        idp,
+        idp_stop,
+        app_stop,
+        &mut passed,
+    | () {
+        passed = e2e_steps(env, app_addr, idp)
+        _ = app_stop.try_send(Signal.Terminate)
+        _ = idp_stop.try_send(Signal.Terminate)
+    })
+    f_client.join()
+    f_app.join()
+    f_idp.join()
+    Ok(passed)
+}
+
+test "Oidc end-to-end: login redirect -> PKCE S256 -> token exchange -> SessionCookie -> guard -> logout" (
+    env: Env,
+) {
+    defer env.finish()
+    let alloc = env.allocator()
+
+    errdefer let idp_srv = http.Server.bind(&env, "127.0.0.1:0", http.Options.default())?
+    let idp_addr = idp_srv.local_addr()?
+
+    errdefer let app_srv = http.Server.bind(&env, "127.0.0.1:0", http.Options.default())?
+    let app_addr = app_srv.local_addr()?
+
+    defer let auth_url = loopback_url(alloc, idp_addr, "/auth")?
+    defer let token_url = loopback_url(alloc, idp_addr, "/token")?
+    defer let redir_uri = loopback_url(alloc, app_addr, "/auth/callback")?
+
+    let key = "0123456789abcdef0123456789abcdef"
+    errdefer let oidc_client = Oidc.custom(alloc, key, OidcConfig {
+        client_id: "test-client",
+        client_secret: "test-secret",
+        redirect_uri: redir_uri.as_slice(),
+        auth_url: auth_url.as_slice(),
+        token_url: token_url.as_slice(),
+        issuer: "http://mock-idp.local",
+        secure_cookie: false,
+        allow: Policy.loopback_only(),
+    })?
+    let sessions = SessionCookie.init(alloc, key, SessionOptions { secure: false })?
+    let app = E2eApp { env: &env, oidc: oidc_client, sessions: sessions }
+    defer app.deinit()
+
+    let idp = MockIdp {
+        data: Mutex(MockIdpData).init(MockIdpData {
+            challenge: List(u8).init(alloc),
+            nonce: List(u8).init(alloc),
+            exp: 0
+        },),
+    }
+    defer idp.deinit()
+
+    let passed = run_e2e_servers(&env, idp_srv, app_srv, app_addr, &app, &idp)?
+    testing.expect(passed)?
+}
