@@ -228,6 +228,8 @@ pub fn main(env: Env) !void {
   into `/opt`.  None is fine; a file named by `--config` or `$NAME_CONFIG` that cannot be read is an error.
 * **Per field**: `no_file` (a flag and variable, never a key: `--check`), `no_flag` (the file and the environment
   only: a long policy), `no_env` (no variable), `secret`, `non_empty` (rejects `""` with "must not be empty").
+  Write boolean modifiers bare before keyword arguments (`@cli.arg("..", non_empty, default = "x")`) or named
+  (`@cli.arg("..", default = "x", non_empty = true)`) in any order.
 * **Secrets.**  `@cli.arg(secret)`, or a field whose type is itself secret (`cli.Secret`, a `distinct(.secret)`
   integer: any type with `NO_FORMAT`), is read from the file and the environment only: as a flag it is an error (`ps` would show it).
   `--print-config` and errors show `[REDACTED]`, and the error at a secret's line leaves the line out.  `cli.Secret`
