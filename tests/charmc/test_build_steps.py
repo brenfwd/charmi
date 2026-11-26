@@ -198,6 +198,22 @@ class EmbedStepTests(BuildStepsTest):
         self.assertIn("is missing or empty afterwards", err)
         self.assertIn("src/main.charmi:1:", err)
 
+    def test_a_trailing_slash_still_checks_the_output(self) -> None:
+        pkg = self.app()
+        self.write("app/src/main.charmi", MAIN.format(extra="").replace('"../web/dist"', '"../web/dist/"'))
+        self.write("app/web/mode", "noout")
+        self.assertIn("is missing or empty afterwards", self.fails(pkg, "check"))
+
+    def test_a_declared_input_may_be_git_ignored(self) -> None:
+        pkg = self.app(extra=', inputs = ["src", ".env"]')
+        subprocess.run(["git", "init", "-q", os.path.join(pkg, "web")], check=True, capture_output=True)
+        self.write("app/web/.gitignore", "dist/\n.env\n")
+        self.write("app/web/.env", "A=1")
+        self.run_ok(pkg)
+        self.write("app/web/.env", "A=2")
+        self.run_ok(pkg)
+        self.assertEqual(self.runs(pkg), 2)
+
     def test_a_missing_tool_says_how_to_install_it(self) -> None:
         self.app()
         self.write("app/src/main.charmi", MAIN.format(extra="").replace("./build.sh", "bun run build"))

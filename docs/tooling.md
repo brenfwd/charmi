@@ -560,18 +560,24 @@ in front of `check`, `test` and `smoke`; a stale `dist` was embedded silently.  
 - The command runs with `sh -c` in the directory's parent (`web/`), with the compiler's environment, and prints
   `Building web/dist (bun run build)` on standard error when it runs.
 - It runs when its inputs changed or its output is missing or empty.  Inputs default to the files git tracks or
-  would track in `web/` (so `.gitignore`d files, `dist` and `node_modules` never count; without git, every file
-  but hidden ones); `inputs = ["src", "index.html", "*.config.ts"]` names them instead.  `env = ["VITE_API"]`
+  would track in `web/` (so `.gitignore`d files never count; without git, every file but `.git`); the output,
+  `node_modules` and a top-level `target/` never count.  `inputs = ["src", "index.html", "*.config.ts"]` names
+  them instead (paths and globs below `web/`; a git-ignored file named there counts).  `env = ["VITE_API"]`
   adds variables whose values the output depends on.  The program's `--version` and the command itself are part
   of the key too.  Contents are hashed; modification times are never read.
 - The key it last ran with is kept in the build cache (namespace `step`); `CHARMI_NO_CACHE=1` runs every step on
   every compile.
 - `charmi watch run` reruns the command when a file in the package changes; the step runs again only if its key
   changed.
+- A dependency's steps run in its own directory like the root's (as Cargo runs a dependency's `build.rs`).  A
+  generator's child compile (`[[build.generate]]`) runs no steps.
 - Errors (`K0206`) point at the `@embed_dir` call: a failing command with the end of its error output, a
   program not on `PATH` with how to install it (`bun`: https://bun.sh), an output the command did not make.
 - The language server never runs a step; it shows a note at an embed whose step would run.
 - A step no embed consumes goes in charmi.toml, on the same engine:
+
+  Its default inputs are the package's files (git's view), so name `inputs` to keep a `.charmi` edit from
+  running it again.
 
   ```toml
   [[build.step]]
@@ -583,7 +589,8 @@ in front of `check`, `test` and `smoke`; a stale `dist` was embedded silently.  
 
 **Cached, not sandboxed.**  A step can read and write anything and use the network; only its declared inputs and
 variables decide whether it runs again.  Undeclared dependencies (a global tool upgrade other than the program's
-`--version`, a file outside its directory) are not seen: name them in `inputs` or `env`.  A step is stopped after
+`--version`, a program under `node_modules`, a file outside its directory) are not seen: name them in `inputs` or
+`env`.  A step is stopped after
 30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
 
 ## charmi explain

@@ -38,6 +38,8 @@ pub const CODE: []u8 = "K0206"
 pub const NS: []u8 = "step"
 /// How many lines of a failed command's error output a diagnostic shows.
 const TAIL_LINES: usize = 15
+/// What an input-log answer adds to the key when the output is missing.
+const MISSING: []u8 = " missing"
 
 fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 
@@ -59,12 +61,11 @@ pub fn run_all(env: &Env, ds: &mut Diagnostics, steps: []Step) Abort!bool {
     Ok(true)
 }
 
-/// The stamp's key of a step: the hash of its directory and output (a command or inputs change keeps the slot).
+/// The stamp's key of a step: the hash of its directory, output and command (two steps writing one output keep
+/// their own stamps).
 fn stamp_id(s: Spec, out: &mut List(u8)) Abort!void {
     defer var t = out.init_like()
-    put(&mut t, s.dir)?
-    t.push(0)?
-    put(&mut t, s.out)?
+    steps_key.spell(Spec { dir: s.dir, out: s.out, cmd: s.cmd, inputs: "", env: "" }, &mut t)?
     inputs.hex(hash.sha256(&t).as_bytes(), out)
 }
 
@@ -100,27 +101,41 @@ fn stamp(env: &Env, s: Spec, key: []u8) Abort!void {
     Ok()
 }
 
-/// Whether `s` would run now: its key is not its stamp, or its output is missing.
+/// Whether `s` would run now (its key now is `key`): the key is not its stamp, or its output is missing.
+fn stale_with(env: &Env, s: Spec, key: []u8) Abort!bool {
+    Ok(not stamped(env, s, key)? or not output_ok(env, s)?)
+}
+
+/// Whether `s` would run now.
 pub fn stale(env: &Env, s: Spec) Abort!bool {
     defer var key = List(u8).init(env.allocator())
     steps_key.key(env, s, &mut key)?
-    Ok(not stamped(env, s, &key)? or not output_ok(env, s)?)
+    stale_with(env, s, &key)
 }
 
 fn run_one(env: &Env, ds: &mut Diagnostics, st: Step) Abort!bool {
     defer var text = List(u8).init(ds.alloc())
     put(&mut text, ds.get_text(st.spec))?
     let s = steps_key.parse(&text) ?? return Err(Abort.Internal)
-    if stale(env, s)? {
+    defer var key = List(u8).init(ds.alloc())
+    steps_key.key(env, s, &mut key)?
+    if stale_with(env, s, &key)? {
         if not execute(env, ds, st, s)? { return Ok(false) }
+        // The key after the run: equal to the one before unless an input changed while it ran, which leaves the
+        // step unstamped (it runs again next time) rather than stamping an output made from older inputs.
+        defer var after = List(u8).init(ds.alloc())
+        steps_key.key(env, s, &mut after)?
+        if mem.eql(after.as_slice(), key.as_slice()) { stamp(env, s, &key)? }
+        key.clear()
+        put(&mut key, &after)?
     }
-    defer var answer = List(u8).init(ds.alloc())
-    answer_of(env, s, &mut answer)?
-    ds.log_note(inputs.OP_STEP, &text, &answer)
+    // The record's answer: the key, and whether the output is there (answer_now asks both again).
+    if not output_ok(env, s)? { put(&mut key, MISSING)? }
+    ds.log_note(inputs.OP_STEP, &text, &key)
     Ok(true)
 }
 
-/// Runs the command of `s` and stamps it; false after a diagnostic.
+/// Runs the command of `s`; false after a diagnostic.
 fn execute(env: &Env, ds: &mut Diagnostics, st: Step, s: Spec) Abort!bool {
     let tool = steps_exec.tool_of(s.cmd)
     if not steps_exec.tool_found(env, tool, s.dir)? { return missing_tool(ds, st, s, tool) }
@@ -133,9 +148,6 @@ fn execute(env: &Env, ds: &mut Diagnostics, st: Step, s: Spec) Abort!bool {
         return failed(ds, st, s, r, if se.len() > 0 { se.as_slice() } else { so.as_slice() })
     }
     if not output_ok(env, s)? { return no_output(ds, st, s) }
-    defer var key = List(u8).init(ds.alloc())
-    steps_key.key(env, s, &mut key)?
-    stamp(env, s, &key)?
     Ok(true)
 }
 
@@ -162,7 +174,7 @@ fn shown_out(s: Spec, out: &mut List(u8)) Abort!void {
 /// The record's answer: the step's key now, and whether its output is there.
 fn answer_of(env: &Env, s: Spec, out: &mut List(u8)) Abort!void {
     steps_key.key(env, s, out)?
-    if not output_ok(env, s)? { put(out, " missing")? }
+    if not output_ok(env, s)? { put(out, MISSING)? }
     Ok()
 }
 
