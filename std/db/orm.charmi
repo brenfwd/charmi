@@ -43,10 +43,14 @@ import std.db.orm.core
 import std.db.orm.core.Kind
 import std.db.orm.core.Schema
 import std.db.orm.core.Ty
+import std.db.orm.ddl
 import std.db.orm.fields.FieldOf
 import std.db.orm.fields.expect_field
 import std.db.orm.fields.expect_only
+import std.db.orm.fields.expect_scalar
 import std.db.orm.fields.value_kind
+import std.db.orm.json_check
+import std.db.orm.json_param
 import std.db.orm.list.ListElem
 import std.db.orm.list.bind_list
 import std.db.orm.list.list_arg
@@ -126,7 +130,7 @@ fn kind_of(comptime T: type) ?Kind {
             Some(Kind.Bool)
         } else if B == f64 {
             Some(Kind.Real)
-        } else if B == []u8 or B == String {
+        } else if B == []u8 or B == String or is_name_enum(B) {
             Some(Kind.Text)
         } else if B == List(u8) {
             Some(Kind.Blob)
@@ -308,149 +312,27 @@ pub fn Owned(comptime T: type) type {
 }
 
 // ---------------------------------------------------------------------------
-// DDL: the schema as SQL (the seam for migrations: `tables_sql`, `table_ddl`, `views_sql`, `create_sql`)
-
-fn sql_type(comptime k: Kind) []u8 {
-    match k {
-        .Int | .Bool => "INTEGER",
-        .Real => "REAL",
-        .Blob => "BLOB",
-        _ => "TEXT",
-    }
-}
-
-fn collation_sql(comptime c: Collation) []u8 {
-    match c {
-        .Binary => "BINARY",
-        .Nocase => "NOCASE",
-        .Rtrim => "RTRIM",
-    }
-}
-
-/// An `INTEGER PRIMARY KEY` is SQLite's rowid, which is never NULL: it is written without `NOT NULL`, as
-/// hand-written DDL writes it, so `pragma_table_info` reads the same for both.
-fn is_rowid(comptime col: core.Column) bool { col.primary and sql_type(col.kind) == "INTEGER" }
-
-/// A column's definition, from the annotations of the field `col.name` of the row struct `T`.
-fn column_sql(comptime T: type, comptime col: core.Column) []u8 {
-    comptime {
-        var out = core.cat(core.quoted(col.name), " ", sql_type(col.kind))
-        if col.primary { out = text.concat(out, " PRIMARY KEY") }
-        if not col.nullable and not is_rowid(col) { out = text.concat(out, " NOT NULL") }
-        if col.unique { out = text.concat(out, " UNIQUE") }
-        if annotation.of_field(T, col.name, default) is Some(d) {
-            out = core.cat(out, " DEFAULT (", text.concat(d.sql, ")"))
-        }
-        if annotation.of_field(T, col.name, check) is Some(k) {
-            out = core.cat(out, " CHECK (", text.concat(k.sql, ")"))
-        }
-        if annotation.of_field(T, col.name, references) is Some(r) {
-            out = core.cat(out, " REFERENCES ", core.quoted(r.table))
-            if r.column is Some(rc) { out = core.cat(out, " (", text.concat(core.quoted(rc), ")")) }
-            if r.on_delete is Some(od) { out = core.cat(out, " ON DELETE ", od) }
-        }
-        out
-    }
-}
-
-/// The `CREATE INDEX` an `@orm.index` field of the row struct `T` asks for on table `table` ("" for none):
-/// named `"table.column"` unless the annotation names it (`.` cannot be in a field name, so no two defaults clash).
-fn index_sql(comptime table: []u8, comptime T: type, comptime column: []u8) []u8 {
-    comptime {
-        if annotation.of_field(T, column, index) is Some(ix) {
-            var key = core.quoted(column)
-            if ix.collate is Some(c) { key = core.cat(key, " COLLATE ", collation_sql(c)) }
-            core.cat(
-                core.cat(
-                    "CREATE INDEX IF NOT EXISTS ",
-                    core.quoted(ix.name ?? core.cat(table, ".", column)),
-                    " ON ",
-                ),
-                core.quoted(table),
-                core.cat(" (", key, ");"),
-            )
-        } else {
-            ""
-        }
-    }
-}
-
-/// `CREATE TABLE IF NOT EXISTS name (..)` and its indexes, for rows `T` whose columns are `cols`.
-fn row_table_sql(comptime name: []u8, comptime T: type, comptime cols: []core.Column) []u8 {
-    comptime {
-        var out = core.cat("CREATE TABLE IF NOT EXISTS ", core.quoted(name), " (")
-        var indexes: []u8 = ""
-        for (i, col) in cols.enumerate() {
-            if i > 0 { out = text.concat(out, ", ") }
-            out = text.concat(out, column_sql(T, col))
-            indexes = text.concat(indexes, index_sql(name, T, col.name))
-        }
-        core.cat(out, ");", indexes)
-    }
-}
+// DDL: the schema as SQL (std.db.orm.ddl: `tables_sql`, `table_ddl`, `views_sql`, `create_sql`)
 
 /// `CREATE TABLE IF NOT EXISTS` for table `t` of `S`, and its indexes.
 pub fn table_sql(comptime S: type, comptime s: Schema, comptime t: usize) []u8 {
-    comptime {
-        let tb = s.tables[t]
-        row_table_sql(tb.name, S.fields[t].ty, s.columns[tb.first..tb.first + tb.count])
-    }
+    comptime ddl.table_sql(S, s, t)
 }
 
 /// `DROP VIEW` and `CREATE VIEW` for view `t`: a view is derived, so it is made again from its SELECT.
-pub fn view_sql(comptime s: Schema, comptime t: usize) []u8 {
-    comptime {
-        let name = core.quoted(s.tables[t].name)
-        core.cat(
-            core.cat("DROP VIEW IF EXISTS ", name, "; CREATE VIEW "),
-            name,
-            core.cat(" AS ", parse.view_sql(s, t), ";"),
-        )
-    }
-}
-
-/// The DDL of the schema's tables or of its views, one statement group per line, in the order `S` declares them.
-fn ddl_of(comptime S: type, comptime views: bool) []u8 {
-    comptime {
-        let s = describe(S)
-        var out: []u8 = ""
-        for t in 0..s.tables.len {
-            if s.tables[t].view == views {
-                let one = if views { view_sql(s, t) } else { table_sql(S, s, t) }
-                out = core.cat(out, one, "\n")
-            }
-        }
-        out
-    }
-}
+pub fn view_sql(comptime s: Schema, comptime t: usize) []u8 { comptime ddl.view_sql(s, t) }
 
 /// Every table of `S` with its indexes, views left out: what a new database is made with, so a migration plan's
 /// first step is `Step.sql("tables", orm.tables_sql(Schema))` (docs/std/31-database-migrations.md).
-pub fn tables_sql(comptime S: type) []u8 { comptime ddl_of(S, false) }
+pub fn tables_sql(comptime S: type) []u8 { comptime ddl.ddl_of(S, false) }
 
 /// Every view of `S` (`DROP VIEW IF EXISTS` and `CREATE VIEW`), in declared order, so a view may read an earlier
 /// one: a migration plan's `objects`, which are made again after every change.
-pub fn views_sql(comptime S: type) []u8 { comptime ddl_of(S, true) }
+pub fn views_sql(comptime S: type) []u8 { comptime ddl.ddl_of(S, true) }
 
 /// The table `name` of `S` with its indexes, by name: `Step.rebuild("items", orm.table_ddl(Schema, "items"))`
 /// when a change to its struct is one `ALTER TABLE` cannot make.
-pub fn table_ddl(comptime S: type, comptime name: []u8) []u8 {
-    comptime {
-        let s = describe(S)
-        var tables = list.List([]u8).init()
-        for t in 0..s.tables.len {
-            if not s.tables[t].view {
-                if s.tables[t].name == name { return table_sql(S, s, t) }
-                tables.push(s.tables[t].name)
-            }
-        }
-        @compile_error_at(
-            @caller_span(),
-            core.cat("`", text.name(S), text.concat("` has no table `", text.concat(name, "`"))),
-            lex.did_you_mean(name, tables.as_slice()),
-        )
-    }
-}
+pub fn table_ddl(comptime S: type, comptime name: []u8) []u8 { comptime ddl.table_ddl(S, name) }
 
 /// The table `name` of rows `T` on its own, its annotations honoured as in a schema: what
 /// `migrate.Step.create_table` runs.
@@ -458,7 +340,7 @@ pub fn struct_table_sql(comptime name: []u8, comptime T: type) []u8 {
     comptime {
         var columns = list.List(core.Column).init()
         describe_columns(&mut columns, T, 0, false)
-        row_table_sql(name, T, columns.as_slice())
+        ddl.row_table_sql(name, T, columns.as_slice())
     }
 }
 
@@ -473,26 +355,16 @@ pub fn struct_column_sql(comptime table: []u8, comptime T: type, comptime field:
         describe_columns(&mut columns, T, 0, false)
         var found: ?([]u8, []u8) = None
         for col in columns.as_slice() {
-            if col.name == field { found = Some((column_sql(T, col), index_sql(table, T, field))) }
+            if col.name == field {
+                found = Some((ddl.column_sql(T, col), ddl.index_sql(table, T, field)))
+            }
         }
         found ?? ("", "")
     }
 }
 
 /// The DDL of the whole schema, tables and views in the order `S` declares them, NUL-terminated.
-pub fn create_sql(comptime S: type) []u8 {
-    comptime {
-        let s = describe(S)
-        var out: []u8 = ""
-        for t in 0..s.tables.len {
-            out = text.concat(
-                out,
-                if s.tables[t].view { view_sql(s, t) } else { table_sql(S, s, t) },
-            )
-        }
-        text.concat(out, "\0")
-    }
-}
+pub fn create_sql(comptime S: type) []u8 { comptime ddl.create_sql(S) }
 
 /// The index of the table whose rows are `T`.
 fn table_of(comptime S: type, comptime T: type) usize {
@@ -563,6 +435,8 @@ pub fn bind(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: T) 
         st.bind_real(i, v)
     } else if T.kind_of == .Int {
         st.bind_int(i, i64.try_from(v) ?? return Err(DbError.Mismatch))
+    } else if is_name_enum(T) {
+        st.bind_text(i, variant_name(T, &v))
     } else {
         @compile_error_at(
             @caller_span(),
@@ -642,7 +516,7 @@ pub fn Arg(comptime T: type, comptime blob: bool) type {
 }
 
 /// `[N]u8`: what `let s = "text"` makes, bound like a `[]u8`.
-fn is_byte_array(comptime T: type) bool {
+pub(package) fn is_byte_array(comptime T: type) bool {
     comptime if T.kind_of == .Array { return T.child == u8 }
     false
 }
@@ -750,7 +624,7 @@ fn read_json(comptime T: type, alloc: Allocator, text: []u8) DbError!T {
 }
 
 /// An enum whose variants carry nothing: a text column holds one by name (`status: Status` from `'active'`).
-fn is_name_enum(comptime T: type) bool {
+pub(package) fn is_name_enum(comptime T: type) bool {
     comptime if T.kind_of == .Enum and not is_option(T) {
         comptime for v in T.variants {
             comptime if v.has_payload { return false }
@@ -838,7 +712,7 @@ pub fn insert_row(
 
 /// What a statement macro returns: every row, the first row (`?Row`; `First(Row)` for `first_as`), or the number
 /// of rows changed.
-pub const Mode = enum { Rows, First, FirstAs, Exec }
+pub const Mode = enum { Rows, First, FirstAs, Scalar, Exec }
 
 /// The tokens of the Charmi type of result column `ty`: the column's own type when it is one, else the
 /// SQL kind's (`i64`, `f64`, `bool`, `String`).  `db` names the database type, whose `Out(t, c)` it is.
@@ -949,34 +823,38 @@ fn row_code(p: &core.Parser, db: Tokens, row: Tokens, St: Tokens) (Tokens, Token
     (made, reads, inits)
 }
 
-/// The code of a statement macro: a row struct, a function that prepares (once per connection), binds,
-/// steps and decodes, and its call.  `conn` is code for the driver's `&mut Conn`; `db_type` names the
-/// database type; `row` is the caller's row type, or empty.
-pub fn statement_code(
-    comptime S: type,
-    comptime db_type: Tokens,
-    comptime conn: Tokens,
-    comptime q: Tokens,
-    comptime mode: Mode,
-    comptime row: Tokens,
-) Tokens {
-    let p = parse.statement(describe(S), q)
-    check_mode(&p, mode)
-    // `Self` means the generated structs inside them: name the database type through a constant first.
-    let Db = meta.gensym("Db")
-    let db = quote { $Db }
-    let St = db.concat(quote { .Driver.Stmt })
-    let ConnTy = db.concat(quote { .Driver.Conn })
-    let Row = meta.gensym("Row")
-    let Query = meta.gensym("Query")
-    let values = value_type_consts(&p)
-    let (row_struct, reads, inits) = row_code(&p, db, row, St)
-    let checks = if row.len() > 0 { named_checks(&p, row) } else { quote {} }
+/// Code for one TEXT parameter (supports both byte/enum args and JSON-encoded structs/lists).
+fn text_param_code(prm: core.Param, arg: Token, ty: Tokens, St: Tokens, n: Tokens) (
+    Tokens,
+    Tokens,
+    Tokens,
+    Tokens,
+) {
+    let code = prm.code
+    let V = meta.gensym("TextVal")
+    let decl = quote { const $V = @type_of($code) }
+    if prm.patch {
+        return (
+            decl,
+            quote { $arg: json_param.TextParam(?$ty, $V), },
+            quote { json_param.bind_text_patch($St, $ty, $V, c.alloc, &mut st, $n, $arg)?  },
+            quote { json_param.text_arg(?$ty, $V, &$code), },
+        )
+    }
+    (
+        decl,
+        quote { $arg: json_param.TextParam($ty, $V), },
+        quote { json_param.bind_text($St, $ty, $V, c.alloc, &mut st, $n, $arg)?  },
+        quote { json_param.text_arg($ty, $V, &$code), },
+    )
+}
+
+/// Generates `(elems, params, binds, passed)` for every `$param` of `p`.
+fn params_code(p: &core.Parser, db: Tokens, St: Tokens) (Tokens, Tokens, Tokens, Tokens) {
+    var elems = quote {}
     var params = quote {}
     var binds = quote {}
     var passed = quote {}
-    // A list parameter's element type and the parameters' checks, named before the query struct.
-    var elems = quote {}
     for i in 0..p.nparams {
         let prm = p.params[i]
         let arg = meta.ident(text.fmt("p{}", i + 1))
@@ -997,29 +875,45 @@ pub fn statement_code(
         }
         elems = elems.concat(args.param_check_code(&p.schema, prm, quote { param_check }))
         if args.is_int_param(prm) { elems = elems.concat(args.int_check_code(&p.schema, prm, db)) }
-        if prm.patch {
-            params = params.concat(quote { $arg: ?$ty, })
-            binds = binds.concat(quote { bind_patch($St, $ty, &mut st, $n, $arg)?  })
-        } else {
-            params = params.concat(quote { $arg: $ty, })
-            binds = binds.concat(quote { bind($St, $ty, &mut st, $n, $arg)?  })
+        if prm.ty.kind == Kind.Text {
+            let (e, pr, b, ps) = text_param_code(prm, arg, ty, St, n)
+            elems = elems.concat(e)
+            params = params.concat(pr)
+            binds = binds.concat(b)
+            passed = passed.concat(ps)
+            continue
         }
-        // A text or blob parameter takes a `String`, a `List(u8)` or a reference too: `bytes_arg` reads its bytes.
-        let bytes = prm.ty.kind == Kind.Text or prm.ty.kind == Kind.Blob
-        let blob = meta.lit(prm.ty.kind == Kind.Blob)
-        passed = if prm.ty.kind == Kind.Any or args.is_int_param(prm) {
-            passed.concat(args.value_arg_code(prm))
-        } else if bytes {
-            passed.concat(quote { bytes_arg(@type_of($code), $blob, &$code), })
-        } else {
-            passed.concat(quote { $code, })
-        }
+        params = params.concat(if prm.patch { quote { $arg: ?$ty, } } else { quote { $arg: $ty, } })
+        binds = binds.concat(
+            if prm.patch {
+                quote { bind_patch($St, $ty, &mut st, $n, $arg)?  }
+            } else {
+                quote { bind($St, $ty, &mut st, $n, $arg)?  }
+            },
+        )
+        passed = passed.concat(
+            if prm.ty.kind == Kind.Any or args.is_int_param(prm) {
+                args.value_arg_code(prm)
+            } else if prm.ty.kind == Kind.Blob {
+                quote { bytes_arg(@type_of($code), true, &$code), }
+            } else {
+                quote { $code, }
+            },
+        )
     }
-    let sql = meta.lit(text.concat(p.sql, "\0"))
+    (elems, params, binds, passed)
+}
+
+/// Generates `(result, body, decode)` for statement `mode`.
+fn mode_code(mode: Mode, Row: Token, St: Tokens, reads: Tokens, inits: Tokens) (
+    Tokens,
+    Tokens,
+    Tokens,
+) {
     let result = match mode {
         .Rows => quote { DbError!Rows($Row) },
         .First => quote { DbError!?$Row },
-        .FirstAs => quote { DbError!First($Row) },
+        .FirstAs | .Scalar => quote { DbError!First($Row) },
         .Exec => quote { DbError!u64 },
     }
     let body = match mode {
@@ -1035,7 +929,7 @@ pub fn statement_code(
             if st.step()? { return Ok(Some(Self.decode(&st, c.alloc)?)) }
             Ok(None)
         },
-        .FirstAs => quote {
+        .FirstAs | .Scalar => quote {
             if st.step()? { return Ok(first_found($Row, Self.decode(&st, c.alloc)?)) }
             Ok(first_none($Row))
         },
@@ -1044,16 +938,63 @@ pub fn statement_code(
             Ok(c.changes())
         },
     }
-    let decode = if mode == Mode.Exec {
-        quote {}
-    } else {
-        quote {
+    let decode = match mode {
+        .Exec => quote {},
+        .Scalar => quote {
+            fn decode(st: &$St, alloc: Allocator) DbError!$Row {
+                read($St, $Row, alloc, st, 0)
+            }
+        },
+        .Rows | .First | .FirstAs => quote {
             fn decode(st: &$St, alloc: Allocator) DbError!$Row {
                 $reads
                 Ok($Row { $inits })
             }
-        }
+        },
     }
+    (result, body, decode)
+}
+
+/// The code of a statement macro: a row struct, a function that prepares (once per connection), binds,
+/// steps and decodes, and its call.  `conn` is code for the driver's `&mut Conn`; `db_type` names the
+/// database type; `row` is the caller's row type, or empty.
+pub fn statement_code(
+    comptime S: type,
+    comptime db_type: Tokens,
+    comptime conn: Tokens,
+    comptime q: Tokens,
+    comptime mode: Mode,
+    comptime row: Tokens,
+) Tokens {
+    let p = if mode == Mode.Scalar {
+        parse.scalar_statement(describe(S), q)
+    } else {
+        parse.statement(describe(S), q)
+    }
+    check_mode(&p, mode)
+    // `Self` means the generated structs inside them: name the database type through a constant first.
+    let Db = meta.gensym("Db")
+    let db = quote { $Db }
+    let St = db.concat(quote { .Driver.Stmt })
+    let ConnTy = db.concat(quote { .Driver.Conn })
+    let Row = meta.gensym("Row")
+    let Query = meta.gensym("Query")
+    let values = value_type_consts(&p)
+    let (row_struct, reads, inits) = if mode == Mode.Scalar {
+        (row, quote {}, quote {})
+    } else {
+        row_code(&p, db, row, St)
+    }
+    let checks = if mode == Mode.Scalar {
+        scalar_checks(&p, row)
+    } else if row.len() > 0 {
+        named_checks(&p, row)
+    } else {
+        quote {}
+    }
+    let (elems, params, binds, passed) = params_code(&p, db, St)
+    let (result, body, decode) = mode_code(mode, Row, St, reads, inits)
+    let sql = meta.lit(text.concat(p.sql, "\0"))
     quote {
         {
             const $Db = $db_type
@@ -1097,10 +1038,34 @@ fn named_checks(p: &core.Parser, row: Tokens) Tokens {
         } else {
             checks.concat(quote { comptime { expect_field($row, $name, $kind, $nullable, $why) } })
         }
+        if o.ty.shape is Some(sh) {
+            checks = checks.concat(
+                json_check.shape_checks(p, sh, quote { FieldOf($row, $name) }, o.name),
+            )
+        }
         names = core.cat(names, o.name, " ")
     }
     let all = meta.lit(names)
     checks.concat(quote { comptime { expect_only($row, $all) } })
+}
+
+/// `comptime expect_scalar(..)` and JSON shape checks for `d.scalar(T, { .. })`.
+fn scalar_checks(p: &core.Parser, target: Tokens) Tokens {
+    let o = p.outs[p.result_first]
+    let kind = meta.lit(if o.bit { "Bit" } else { kind_text(o.ty.kind) })
+    let nullable = meta.lit(o.ty.nullable)
+    let why = meta.lit(o.why)
+    var checks = if value_out(p, o) is Some(prm) {
+        let T = value_param_type(prm)
+        quote { comptime { expect_scalar($target, value_kind($T), is_option($T), "") } }
+    } else {
+        quote { comptime { expect_scalar($target, $kind, $nullable, $why) } }
+    }
+    if o.ty.shape is Some(sh) {
+        let label = if o.name.len > 0 { o.name } else { "scalar" }
+        checks = checks.concat(json_check.shape_checks(p, sh, target, label))
+    }
+    checks
 }
 
 /// How `query_as` and `first_as` are written, for their errors.
@@ -1245,6 +1210,19 @@ pub fn Database(comptime S: type, comptime D: type) type {
             )
         }
 
+        /// `db.scalar(T, { SELECT .. })`: the single column of the first row as `T` (`?T` or `OneRow(T)`).
+        pub fn scalar(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
+            let a = row_and_statement(args, "db.scalar(T, { SELECT .. })")
+            statement_code(
+                Self.Tables,
+                quote { Self },
+                quote { ($self).connection() },
+                a.1,
+                Mode.Scalar,
+                a.0,
+            )
+        }
+
         /// `db.exec { UPDATE .. }`: runs an INSERT, UPDATE or DELETE; the number of rows it changed.
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
             statement_code(
@@ -1331,6 +1309,18 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
                 quote { ($self).connection() },
                 a.1,
                 Mode.FirstAs,
+                a.0,
+            )
+        }
+
+        pub fn scalar(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
+            let a = row_and_statement(args, "tx.scalar(T, { SELECT .. })")
+            statement_code(
+                Self.Tables,
+                quote { Self },
+                quote { ($self).connection() },
+                a.1,
+                Mode.Scalar,
                 a.0,
             )
         }

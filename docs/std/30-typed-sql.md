@@ -29,10 +29,10 @@ defer db.close()
 db.create_tables()?                                  // CREATE TABLE / INDEX IF NOT EXISTS, views
 ```
 
-A column is an integer type, `bool`, `f64`, `[]u8` or `String` (TEXT), `List(u8)` (a BLOB), or `?` of one, and
-`NOT NULL` unless it is `?T`, except an `INTEGER PRIMARY KEY`: that is SQLite's rowid, never NULL, and the DDL
-writes it as SQLite's own idiom does (`"id" INTEGER PRIMARY KEY`), so `pragma_table_info` reads the same for an ORM
-table and a hand-written one.  `@orm.index` names its index `"table.column"`; `name =` names it, and `collate =`
+A column is an integer type, `bool`, `f64`, `[]u8` or `String` (TEXT), a plain `enum` without payloads (TEXT, with an
+auto-generated `CHECK ("col" IN ('v1', 'v2', ...))`), `List(u8)` (a BLOB), or `?` of one, and `NOT NULL` unless it is
+`?T`, except an `INTEGER PRIMARY KEY`: that is SQLite's rowid, never NULL, and the DDL writes it as SQLite's own idiom
+does (`"id" INTEGER PRIMARY KEY`), so `pragma_table_info` reads the same for an ORM table and a hand-written one.  `@orm.index` names its index `"table.column"`; `name =` names it, and `collate =`
 (`.Binary`, `.Nocase`, `.Rtrim`) makes it compare by that collation: the `brand` above is
 `CREATE INDEX "products_name" ON "products" ("brand" COLLATE NOCASE)`.
 
@@ -69,6 +69,7 @@ let rev = db.first { SELECT total_changes() + (SELECT data_version FROM pragma_d
 | `db.query { SELECT .. }` | every row: a `List` of a struct with one field per result column |
 | `db.query_as(Row, { .. })` | every row, as your struct `Row` |
 | `db.first { .. }` / `db.first_as(Row, { .. })` | the first row, or None |
+| `db.scalar(T, { .. })` | one column of the first row as `orm.First(T)` (no `AS` alias or wrapper struct needed) |
 | `db.exec { INSERT / UPDATE / DELETE .. }` | the number of rows changed (`u64`) |
 | `Db.sql { .. }` | the SQL the macros prepare, as a string |
 
@@ -236,10 +237,20 @@ An enum without payloads is a parameter too, mirroring the read: `$source` binds
 `?Source` binds NULL for None, and a `??Source` patch field works (`source = $body.source ?? source`).  An enum
 with payloads is an error at the parameter, with help.
 
+Any JSON-encodable value — a struct, `List(T)` (`T != u8`), tuple, slice or array — binds directly to a `TEXT`
+parameter (`INSERT`, `coalesce($b.lines, "[]")`, `$p.lines ?? lines`) as JSON text without a manual `json.to_bytes`
+step.  Nullability is checked against the column: `?List(T)` is rejected for a `NOT NULL` column.
+
+A single-column row list (such as `INSERT .. RETURNING id` or `SELECT id ..`) can be passed directly to `IN $made`
+without copying its column into a `List(i64)` or `List(String)`.
+
 A text column also fills a field that is an enum (by variant name: `'active'` is `Status.active`) or anything
 `std.json` decodes (a struct, `List(T)`, `Map(String, V)`, a tuple), from the JSON the column holds: what
-`json_object(..)`, `json_group_array(..)` or a JSON column give.  So the API's wire type can be the row type,
-nested parts and all, and `Rows(Row)` encodes as a JSON array:
+`json_object(..)`, `json_group_array(..)` or a JSON column give.  When a column is produced by `json_object(..)`
+or `json_group_array(..)` (including inside scalar subqueries and `coalesce`), its keys, element types and
+nullability are checked at compile time against the target struct or `List(E)` (decoding into `String` still reads
+raw JSON text).  So the API's wire type can be the row type, nested parts and all, and `Rows(Row)` encodes as a
+JSON array:
 
 ```charmi
 const Stock = struct { pub left: f64, pub unit: String }
