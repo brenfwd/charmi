@@ -1,0 +1,1211 @@
+// std.fs.watch: fiber-aware, zero-polling filesystem watching (inotify on Linux, kqueue on macOS).
+//
+// `Watcher` watches files, directories, multiple paths (`add`) and recursive directory trees
+// (`add_recursive`).  Watching a file watches its parent directory under the hood, so atomic
+// temp-write + `rename()` (vim, sed -i, editors), delete + recreate and files that do not yet
+// exist when the watch starts all deliver events without losing the watch.
+//
+// `Watcher` satisfies `event.Source`: `next`, `next_timeout`, `next_until` and `next_debounced`
+// park the current fiber on `std.event`'s reactor (0% CPU idle) and wake immediately on either a
+// filesystem event or a `sync.Cancel` (`http.Stop`).
+
+import std.collections.List
+import std.event
+import std.fiber
+import std.fs.path as fs_path
+import std.heap
+import std.io.ErrorKind
+import std.io.IoError
+import std.io.Op
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.os
+import std.sync
+import std.sync.Cancel
+import std.sys
+import std.sys.linux
+import std.sys.macos
+import std.target
+import std.testing
+import std.time.Duration
+
+// Linux inotify mask: content writes, metadata, renames, creates, deletes, self-removal.
+const LINUX_MASK: u32 = linux.IN_MODIFY |
+    linux.IN_ATTRIB |
+    linux.IN_CLOSE_WRITE |
+    linux.IN_MOVED_FROM |
+    linux.IN_MOVED_TO |
+    linux.IN_CREATE |
+    linux.IN_DELETE |
+    linux.IN_DELETE_SELF |
+    linux.IN_MOVE_SELF
+
+// macOS kqueue EVFILT_VNODE note mask.
+const MACOS_VNODE_NOTES: u32 = macos.NOTE_DELETE |
+    macos.NOTE_WRITE |
+    macos.NOTE_EXTEND |
+    macos.NOTE_ATTRIB |
+    macos.NOTE_LINK |
+    macos.NOTE_RENAME |
+    macos.NOTE_REVOKE
+
+// `struct inotify_event` fixed header size on Linux (wd: i32, mask: u32, cookie: u32, len: u32).
+const INOTIFY_HDR_SIZE: usize = 16
+
+/// What happened to a watched path.
+pub const WatchKind = enum {
+    /// A file or directory was created or appeared in a watched directory.
+    Created,
+    /// A file's contents or metadata changed.
+    Modified,
+    /// A file or directory was removed.
+    Removed,
+    /// A file or directory was renamed (moved in or out, including atomic save-over).
+    Renamed,
+    /// The OS event queue overflowed; re-read watched state to stay in sync.
+    Rescan,
+
+    /// True when `self` equals `k`.
+    pub fn is(self: WatchKind, k: WatchKind) bool { self == k }
+}
+
+/// One filesystem event from a `Watcher`.
+/// `path` borrows from the `Watcher` and is valid until the next call on it.
+pub const WatchEvent = struct {
+    /// The path that changed (matches the watched root's relative/absolute form).
+    pub path: []u8,
+    /// What happened to `path`.
+    pub kind: WatchKind,
+}
+
+// Adapter exposing a raw fd as an `event.Source` for `fiber.wait_readable` / `select_consumer`.
+const RawSource = @satisfies(event.Source) struct {
+    fd: i32,
+
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+}
+
+// A specific file target watched through its parent directory.
+const FileTarget = linear struct {
+    name: List(u8),
+    full_path: List(u8),
+    vnode_fd: i32,
+    existed: bool,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let FileTarget { name, full_path, vnode_fd, existed: _ } = self
+        if vnode_fd >= 0 {
+            let _ = os.close_fd(vnode_fd)
+        }
+        name.deinit()
+        full_path.deinit()
+    }
+}
+
+// One OS-watched directory (backing direct dir watches, recursive trees, and parent-dir file watches).
+const DirWatch = linear struct {
+    wd: i32,
+    dir_path: List(u8),
+    watch_dir: bool,
+    recursive: bool,
+    files: List(FileTarget),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let DirWatch { wd: _, dir_path, watch_dir: _, recursive: _, files } = self
+        var files = files
+        while files.pop() is Some(ft) {
+            ft.deinit()
+        }
+        files.deinit()
+        dir_path.deinit()
+    }
+}
+
+// An owned event waiting to be delivered by `next` / `try_next`.
+const QueuedEvent = linear struct {
+    path: List(u8),
+    kind: WatchKind,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let QueuedEvent { path, kind: _ } = self
+        path.deinit()
+    }
+}
+
+/// A fiber-aware, zero-polling filesystem watcher.
+///
+/// Create with `fs.watch(alloc, path)`, `fs.watch_recursive(alloc, path)` or `fs.watcher(alloc)`,
+/// receive events with `next`, `next_timeout`, `next_until` or `next_debounced`, and release with
+/// `close()`.  Satisfies `event.Source` for direct use with `std.event.Poller` or `fiber.select`.
+pub const Watcher = @satisfies(event.Source) linear struct {
+    alloc: Allocator,
+    fd: i32,
+    dirs: List(DirWatch),
+    queue: List(QueuedEvent),
+    cur_path: List(u8),
+
+    /// An empty watcher (created through `fs.watcher(alloc)`).
+    pub(package) fn init_unchecked(alloc: Allocator) !Watcher {
+        let fd = backend_init()?
+        Ok(Watcher {
+            alloc: alloc,
+            fd: fd,
+            dirs: List(DirWatch).init(alloc),
+            queue: List(QueuedEvent).init(alloc),
+            cur_path: List(u8).init(alloc),
+        })
+    }
+
+    /// Watches a single file or directory (created through `fs.watch(alloc, path)`).
+    pub(package) fn open_unchecked(alloc: Allocator, path: []u8) !Watcher {
+        errdefer var w = Watcher.init_unchecked(alloc)?
+        w.add(path)?
+        Ok(w)
+    }
+
+    /// Watches a directory tree recursively (created through `fs.watch_recursive(alloc, path)`).
+    pub(package) fn open_recursive_unchecked(alloc: Allocator, path: []u8) !Watcher {
+        errdefer var w = Watcher.init_unchecked(alloc)?
+        w.add_recursive(path)?
+        Ok(w)
+    }
+
+    /// The underlying OS watcher descriptor (inotify on Linux, kqueue on macOS).
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+
+    /// Adds a file or directory to this watcher.
+    /// Watching a file watches its parent directory under the hood, so atomic temp+rename,
+    /// delete+recreate and files created after `add` all work seamlessly.
+    // fmt-allow: a4-add-operand registers a path on Watcher, paired with add_recursive
+    pub fn add(self: &mut Self, target_path: []u8) !void {
+        if target_path.len == 0 {
+            return Err(IoError.Os(sys.EINVAL))
+        }
+        if is_dir_path(target_path) {
+            return self.ensure_dir_watch(target_path, true, false)
+        }
+        let parent = fs_path.dirname(target_path) ?? "."
+        let base = fs_path.basename(target_path)
+        if base.len == 0 or mem.eql(base, "/") {
+            return self.ensure_dir_watch(target_path, true, false)
+        }
+        self.add_file_in_dir(parent, base, target_path)
+    }
+
+    /// Adds a directory and every existing subdirectory recursively.
+    /// Newly created or moved-in subdirectories are registered automatically as events arrive.
+    pub fn add_recursive(self: &mut Self, root: []u8) !void {
+        if root.len == 0 {
+            return Err(IoError.Os(sys.EINVAL))
+        }
+        self.ensure_dir_watch(root, true, true)?
+        self.walk_subdirs(root, false)
+    }
+
+    /// Stops watching `target_path` (whether added as a file, directory, or recursive root).
+    pub fn remove(self: &mut Self, target_path: []u8) void {
+        self.clear_dir_watch(target_path)
+        let parent = fs_path.dirname(target_path) ?? "."
+        let base = fs_path.basename(target_path)
+        self.remove_file_target(parent, base)
+    }
+
+    fn clear_dir_watch(self: &mut Self, target_path: []u8) void {
+        var i: usize = 0
+        while i < self.dirs.len() {
+            let matched = match self.dirs.get(i) {
+                Some(d) => mem.eql(d.dir_path.as_slice(), target_path),
+                None => false,
+            }
+            if not matched {
+                i +%= 1
+                continue
+            }
+            let empty = match self.dirs.get_mut(i) {
+                Some(d) => {
+                    d.watch_dir = false
+                    d.recursive = false
+                    d.files.is_empty()
+                },
+                None => false,
+            }
+            if empty {
+                self.drop_dir_at(i)
+                continue
+            }
+            i +%= 1
+        }
+    }
+
+    fn remove_file_target(self: &mut Self, parent: []u8, base: []u8) void {
+        let Some(idx) = self.find_dir_index(parent) else { return }
+        let remove_dir = match self.dirs.get_mut(idx) {
+            Some(d) => remove_named_file(d, base),
+            None => false,
+        }
+        if remove_dir {
+            self.drop_dir_at(idx)
+        }
+    }
+
+    /// Returns the next pending event without blocking, or `None` if nothing is ready.
+    pub fn try_next(self: &mut Self) !?WatchEvent {
+        if self.queue.is_empty() {
+            self.drain_os()?
+        }
+        self.pop_queued()
+    }
+
+    /// Waits for the next filesystem event, parking the current fiber on `std.event`'s reactor.
+    pub fn next(self: &mut Self) !WatchEvent {
+        loop {
+            if self.try_next()? is Some(ev) {
+                return Ok(ev)
+            }
+            let src = RawSource { fd: self.fd }
+            fiber.wait_readable(RawSource, &src)?
+        }
+    }
+
+    /// Waits for the next filesystem event or returns `None` if `timeout` elapses first.
+    pub fn next_timeout(self: &mut Self, timeout: Duration) !?WatchEvent {
+        if self.try_next()? is Some(ev) {
+            return Ok(Some(ev))
+        }
+        if timeout.is_zero() {
+            return Ok(None)
+        }
+        let src = RawSource { fd: self.fd }
+        loop {
+            match fiber.wait_readable_timeout(RawSource, &src, timeout) {
+                Ok(_) => {},
+                Err(IoError.WouldBlock) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            if self.try_next()? is Some(ev) {
+                return Ok(Some(ev))
+            }
+        }
+    }
+
+    /// Waits for the next filesystem event or returns `None` immediately when `cancel` fires.
+    /// On a fiber, parks on the OS watcher descriptor and `cancel` simultaneously (0% CPU idle).
+    pub fn next_until(self: &mut Self, cancel: Cancel) !?WatchEvent {
+        self.wait_with_cancel(cancel, None)
+    }
+
+    /// Waits for the next filesystem event, returning `None` on `cancel` or after `timeout`.
+    pub fn next_until_timeout(self: &mut Self, cancel: Cancel, timeout: Duration) !?WatchEvent {
+        self.wait_with_cancel(cancel, Some(timeout))
+    }
+
+    /// Waits for a change and coalesces save bursts that arrive within `quiet`.
+    /// Returns `None` immediately when `cancel` is triggered.
+    /// With `quiet == Duration.ZERO`, drains already-pending events and returns without waiting.
+    pub fn next_debounced(self: &mut Self, cancel: Cancel, quiet: Duration) !?WatchEvent {
+        let Some(first) = self.next_until(cancel)? else { return Ok(None) }
+        var last_kind = first.kind
+        // Drain any already-queued or immediately-readable OS events.
+        loop {
+            match self.try_next()? {
+                Some(ev) => { last_kind = ev.kind },
+                None => break,
+            }
+        }
+        if quiet.is_zero() {
+            return Ok(Some(WatchEvent { path: self.cur_path.as_slice(), kind: last_kind }))
+        }
+        // Wait for `quiet` of silence; each arriving event resets the quiet window.
+        loop {
+            match self.wait_with_cancel(cancel, Some(quiet))? {
+                Some(ev) => {
+                    last_kind = ev.kind
+                    loop {
+                        match self.try_next()? {
+                            Some(more) => { last_kind = more.kind },
+                            None => break,
+                        }
+                    }
+                },
+                None => {
+                    if cancel.is_cancelled() {
+                        return Ok(None)
+                    }
+                    return Ok(Some(WatchEvent { path: self.cur_path.as_slice(), kind: last_kind }))
+                },
+            }
+        }
+    }
+
+    /// Pumps coalesced changes from this watcher into a `sync.Notify` until `stop` is cancelled.
+    pub fn pump_notify(self: &mut Self, notify: &sync.Notify, stop: Cancel, quiet: Duration) !void {
+        loop {
+            let Some(_) = self.next_debounced(stop, quiet)? else { return Ok() }
+            notify.notify()
+        }
+    }
+
+    /// Closes all OS watch descriptors and releases all memory.
+    @release
+    pub fn close(self: Self) void {
+        let Watcher { alloc: _, fd, dirs, queue, cur_path } = self
+        var dirs = dirs
+        var queue = queue
+        while dirs.pop() is Some(d) {
+            comptime if target.is_macos() {
+                if d.wd >= 0 {
+                    let _ = os.close_fd(d.wd)
+                }
+            }
+            d.deinit()
+        }
+        dirs.deinit()
+        while queue.pop() is Some(ev) {
+            ev.deinit()
+        }
+        queue.deinit()
+        cur_path.deinit()
+        if fd >= 0 {
+            let _ = os.close_fd(fd)
+        }
+    }
+
+    // -- internal waiting -------------------------------------------------------
+
+    fn wait_with_cancel(self: &mut Self, cancel: Cancel, timeout: ?Duration) !?WatchEvent {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(None)
+            }
+            if self.try_next()? is Some(ev) {
+                return Ok(Some(ev))
+            }
+            let ready = self.park_with_cancel(cancel, timeout)?
+            if not ready {
+                return Ok(None)
+            }
+        }
+    }
+
+    // Parks until `self.fd` is readable (true), or `cancel`/`timeout` ends the wait (false).
+    fn park_with_cancel(self: &Self, cancel: Cancel, timeout: ?Duration) IoError!bool {
+        let src = RawSource { fd: self.fd }
+        if fiber.now().is_some() {
+            match fiber.select_consumer(RawSource, &src, u8, &cancel.c, timeout) {
+                Ok(.Readable) => return Ok(true),
+                Ok(_) => return Ok(false),
+                Err(IoError.WouldBlock) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        // Off-fiber fallback: poll in short slices so cancel is noticed even on an OS thread.
+        let slice_ms = Duration.from_millis(10)
+        var remaining = timeout
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(false)
+            }
+            let step = match remaining {
+                Some(r) => {
+                    if r.is_zero() { return Ok(false) }
+                    if r.as_nanos() < slice_ms.as_nanos() { r } else { slice_ms }
+                },
+                None => slice_ms,
+            }
+            match fiber.wait_readable_timeout(RawSource, &src, step) {
+                Ok(_) => return Ok(true),
+                Err(IoError.WouldBlock) => {
+                    if remaining is Some(r) {
+                        let left_ns = r.as_nanos().saturating_sub(step.as_nanos())
+                        remaining = Some(Duration.from_nanos(u64.try_from(left_ns) ?? 0))
+                    }
+                },
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    // -- internal watch table management ----------------------------------------
+
+    fn find_dir_index(self: &Self, dir_path: []u8) ?usize {
+        var i: usize = 0
+        while i < self.dirs.len() {
+            if self.dirs.get(i) is Some(d) {
+                if mem.eql(d.dir_path.as_slice(), dir_path) {
+                    return Some(i)
+                }
+            }
+            i +%= 1
+        }
+        None
+    }
+
+    fn find_dir_by_wd(self: &Self, wd: i32) ?usize {
+        var i: usize = 0
+        while i < self.dirs.len() {
+            if self.dirs.get(i) is Some(d) {
+                if d.wd == wd {
+                    return Some(i)
+                }
+            }
+            i +%= 1
+        }
+        None
+    }
+
+    fn ensure_dir_watch(self: &mut Self, dir_path: []u8, watch_dir: bool, recursive: bool) !void {
+        if self.find_dir_index(dir_path) is Some(idx) {
+            if self.dirs.get_mut(idx) is Some(d) {
+                if watch_dir { d.watch_dir = true }
+                if recursive { d.recursive = true }
+            }
+            return Ok()
+        }
+        let wd = backend_add_dir(self.fd, dir_path)?
+        errdefer let path_copy = List(u8).from_slice(self.alloc, dir_path)?
+        let entry = DirWatch {
+            wd: wd,
+            dir_path: path_copy,
+            watch_dir: watch_dir,
+            recursive: recursive,
+            files: List(FileTarget).init(self.alloc),
+        }
+        match self.dirs.try_push(entry) {
+            Ok(_) => Ok(),
+            Err((e, returned)) => {
+                backend_remove_dir(self.fd, returned.wd)
+                returned.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    fn add_file_in_dir(self: &mut Self, parent: []u8, base: []u8, full_path: []u8) !void {
+        self.ensure_dir_watch(parent, false, false)?
+        let Some(idx) = self.find_dir_index(parent) else { return Ok() }
+        // Avoid duplicating an already-registered file target.
+        if self.dirs.get(idx) is Some(d) {
+            var j: usize = 0
+            while j < d.files.len() {
+                if d.files.get(j) is Some(ft) {
+                    if mem.eql(ft.name.as_slice(), base) {
+                        return Ok()
+                    }
+                }
+                j +%= 1
+            }
+        }
+        errdefer let name_copy = List(u8).from_slice(self.alloc, base)?
+        errdefer let full_copy = List(u8).from_slice(self.alloc, full_path)?
+        let vnode_fd = macos_arm_file(self.fd, full_path)
+        let existed = path_exists(full_path)
+        let ft = FileTarget {
+            name: name_copy,
+            full_path: full_copy,
+            vnode_fd: vnode_fd,
+            existed: existed,
+        }
+        if self.dirs.get_mut(idx) is Some(d) {
+            match d.files.try_push(ft) {
+                Ok(_) => {},
+                Err((e, returned)) => {
+                    returned.deinit()
+                    return Err(e)
+                },
+            }
+        } else {
+            ft.deinit()
+        }
+        Ok()
+    }
+
+    fn drop_dir_at(self: &mut Self, idx: usize) void {
+        let Some(d) = self.dirs.remove(idx) else { return }
+        backend_remove_dir(self.fd, d.wd)
+        d.deinit()
+    }
+
+    // Walks subdirectories of `root` iteratively (explicit stack) and registers recursive watches.
+    // When `emit_existing` is true, also queues `Created` events for entries already inside a
+    // newly created subdirectory (prevents the `mkdir -p a/b && touch a/b/c` race).
+    fn walk_subdirs(self: &mut Self, root: []u8, emit_existing: bool) !void {
+        let root_copy = List(u8).from_slice(self.alloc, root)?
+        var stack = List(List(u8)).init(self.alloc)
+        match stack.try_push(root_copy) {
+            Ok(_) => {},
+            Err((e, ret)) => {
+                ret.deinit()
+                stack.deinit()
+                return Err(e)
+            },
+        }
+        var err_out: ?AllocError = None
+        while stack.pop() is Some(dir_buf) {
+            let walk_res = self.scan_one_dir(dir_buf.as_slice(), &mut stack, emit_existing)
+            dir_buf.deinit()
+            if walk_res is Err(e) {
+                err_out = Some(e)
+                break
+            }
+        }
+        while stack.pop() is Some(rem) {
+            rem.deinit()
+        }
+        stack.deinit()
+        if err_out is Some(e) {
+            return Err(e)
+        }
+        Ok()
+    }
+
+    fn scan_one_dir(
+        self: &mut Self,
+        dir_path: []u8,
+        stack: &mut List(List(u8)),
+        emit_existing: bool,
+    ) AllocError!void {
+        var cbuf: [4096]u8 = [0u8] ** 4096
+        let Ok(cptr) = os.with_cpath(dir_path, &mut cbuf) else { return Ok() }
+        // SAFETY: `cptr` is NUL-terminated in `cbuf`.
+        let Some(handle) = unsafe { sys.opendir(cptr) } else { return Ok() }
+        var err_out: ?AllocError = None
+        loop {
+            sys.set_errno(0)
+            // SAFETY: `handle` is an open `DIR *`.
+            let Some(ent) = unsafe { sys.readdir(handle) } else { break }
+            // SAFETY: reading a pointer's bits is defined.
+            let addr = unsafe { @bit_cast(usize, ent) }
+            // SAFETY: `d_name` is NUL-terminated and `d_type` is one byte inside `struct dirent`.
+            let name = unsafe { sys.c_bytes(@bit_cast(*u8, addr +% sys.DIRENT_NAME)) }
+            let dtype = unsafe { @bit_cast(*u8, addr +% sys.DIRENT_TYPE).read() }
+            if mem.eql(name, ".") or mem.eql(name, "..") { continue }
+            let child = match join_path_bytes(self.alloc, dir_path, name) {
+                Ok(b) => b,
+                Err(e) => {
+                    err_out = Some(e)
+                    break
+                },
+            }
+            let child_is_dir = dtype == sys.DT_DIR or (dtype == 0 and is_dir_path(child.as_slice()))
+            if emit_existing {
+                if self.push_event(child.as_slice(), WatchKind.Created) is Err(e) {
+                    child.deinit()
+                    err_out = Some(e)
+                    break
+                }
+            }
+            if child_is_dir {
+                let _ = self.ensure_dir_watch(child.as_slice(), true, true)
+                match stack.try_push(child) {
+                    Ok(_) => {},
+                    Err((e, ret)) => {
+                        ret.deinit()
+                        err_out = Some(e)
+                        break
+                    },
+                }
+            } else {
+                child.deinit()
+            }
+        }
+        // SAFETY: `handle` was opened by `opendir` above and is closed once here.
+        unsafe { let _ = sys.closedir(handle) }
+        if err_out is Some(e) {
+            return Err(e)
+        }
+        Ok()
+    }
+
+    // -- internal event queue ---------------------------------------------------
+
+    fn push_event(self: &mut Self, event_path: []u8, kind: WatchKind) AllocError!void {
+        if self.queue.last() is Some(prev) {
+            if prev.kind.is(kind) and mem.eql(prev.path.as_slice(), event_path) {
+                return Ok()
+            }
+        }
+        let copy = List(u8).from_slice(self.alloc, event_path)?
+        let ev = QueuedEvent { path: copy, kind: kind }
+        match self.queue.try_push(ev) {
+            Ok(_) => Ok(),
+            Err((e, returned)) => {
+                returned.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    fn pop_queued(self: &mut Self) AllocError!?WatchEvent {
+        let Some(ev) = self.queue.remove(0) else { return Ok(None) }
+        let QueuedEvent { path, kind } = ev
+        self.cur_path.clear()
+        let res = self.cur_path.extend_from_slice(path.as_slice())
+        path.deinit()
+        res?
+        Ok(Some(WatchEvent { path: self.cur_path.as_slice(), kind: kind }))
+    }
+
+    // -- OS event draining ------------------------------------------------------
+
+    fn drain_os(self: &mut Self) !void {
+        comptime if target.is_linux() {
+            return self.drain_linux()
+        } else if target.is_macos() {
+            return self.drain_macos()
+        } else {
+            return Err(IoError.Os(sys.ENOSYS))
+        }
+    }
+
+    fn drain_linux(self: &mut Self) !void {
+        comptime if not target.is_linux() { return Ok() }
+        var buf: [4096]u8 = [0u8] ** 4096
+        loop {
+            let n = match os.read_fd(self.fd, &mut buf) {
+                Ok(0) => break,
+                Ok(k) => k,
+                Err(IoError.WouldBlock) => break,
+                Err(e) => return Err(e),
+            }
+            self.parse_inotify_buf(&buf, n)?
+        }
+        Ok()
+    }
+
+    fn parse_inotify_buf(self: &mut Self, buf: []u8, n: usize) !void {
+        var off: usize = 0
+        while off +% INOTIFY_HDR_SIZE <= n {
+            let wd = read_i32_le(buf, off)
+            let mask = read_u32_le(buf, off +% 4)
+            let name_len = read_u32_le(buf, off +% 12) as usize
+            let rec_end = off +% INOTIFY_HDR_SIZE +% name_len
+            if rec_end > n { break }
+            let raw_name = buf.slice(off +% INOTIFY_HDR_SIZE, rec_end) ?? ""
+            let name = trim_nul(raw_name)
+            self.handle_inotify_record(wd, mask, name)?
+            off = rec_end
+        }
+        Ok()
+    }
+
+    fn handle_inotify_record(self: &mut Self, wd: i32, mask: u32, name: []u8) !void {
+        if (mask & linux.IN_Q_OVERFLOW) != 0 {
+            return self.push_event("", WatchKind.Rescan)
+        }
+        if (mask & linux.IN_IGNORED) != 0 {
+            self.forget_wd(wd)
+            return Ok()
+        }
+        let Some(idx) = self.find_dir_by_wd(wd) else { return Ok() }
+        let kind = linux_mask_to_kind(mask)
+        if name.len == 0 {
+            return self.handle_inotify_self_event(idx, mask, kind)
+        }
+        self.emit_matching_file_target(idx, name, kind)?
+        self.handle_inotify_dir_child(idx, mask, name, kind)
+    }
+
+    fn forget_wd(self: &mut Self, wd: i32) void {
+        let Some(idx) = self.find_dir_by_wd(wd) else { return }
+        if self.dirs.remove(idx) is Some(d) {
+            d.deinit()
+        }
+    }
+
+    fn handle_inotify_self_event(self: &mut Self, idx: usize, mask: u32, kind: WatchKind) !void {
+        if (mask & (linux.IN_DELETE_SELF | linux.IN_MOVE_SELF)) == 0 {
+            return Ok()
+        }
+        let Some(d) = self.dirs.get(idx) else { return Ok() }
+        if not d.watch_dir { return Ok() }
+        errdefer let self_path = List(u8).from_slice(self.alloc, d.dir_path.as_slice())?
+        self.push_event(self_path.as_slice(), kind)?
+        self_path.deinit()
+        Ok()
+    }
+
+    fn emit_matching_file_target(self: &mut Self, idx: usize, name: []u8, kind: WatchKind) !void {
+        let Some(d) = self.dirs.get(idx) else { return Ok() }
+        let Some(full) = find_file_target_path(d, name) else { return Ok() }
+        errdefer let copy = List(u8).from_slice(self.alloc, full)?
+        self.push_event(copy.as_slice(), kind)?
+        copy.deinit()
+        Ok()
+    }
+
+    fn handle_inotify_dir_child(
+        self: &mut Self,
+        idx: usize,
+        mask: u32,
+        name: []u8,
+        kind: WatchKind,
+    ) !void {
+        let Some(d) = self.dirs.get(idx) else { return Ok() }
+        if not d.watch_dir { return Ok() }
+        let recursive = d.recursive
+        errdefer let full = join_path_bytes(self.alloc, d.dir_path.as_slice(), name)?
+        self.push_event(full.as_slice(), kind)?
+        let is_new_dir = recursive and
+            (mask & linux.IN_ISDIR) != 0 and
+            (mask & (linux.IN_CREATE | linux.IN_MOVED_TO)) != 0
+        if is_new_dir {
+            let _ = self.ensure_dir_watch(full.as_slice(), true, true)
+            self.walk_subdirs(full.as_slice(), true)?
+        }
+        full.deinit()
+        Ok()
+    }
+
+    fn drain_macos(self: &mut Self) !void {
+        comptime if not target.is_macos() { return Ok() }
+        var evs: [32]macos.KEvent = [zero_kevent()] ** 32
+        let zero_ts: [2]i64 = [0, 0]
+        loop {
+            // SAFETY: `evs` holds 32 writable `KEvent`s; `zero_ts` is a valid zero timespec.
+            let n = unsafe {
+                macos.kevent(
+                    self.fd,
+                    @bit_cast(*u8, &evs as *[32]macos.KEvent),
+                    0,
+                    @bit_cast(*mut u8, &mut evs as *mut [32]macos.KEvent),
+                    32,
+                    Some(@bit_cast(*i64, &zero_ts as *[2]i64)),
+                )
+            }
+            if n < 0 {
+                let e = sys.errno()
+                if e == sys.EINTR { continue }
+                return Err(os.err(e))
+            }
+            if n == 0 { break }
+            var i: usize = 0
+            let count = usize.try_from(n) ?? 0
+            while i < count {
+                if evs.get(i) is Some(kev) {
+                    self.handle_macos_kevent(kev)?
+                }
+                i +%= 1
+            }
+            if count < 32 { break }
+        }
+        Ok()
+    }
+
+    fn handle_macos_kevent(self: &mut Self, kev: &macos.KEvent) !void {
+        comptime if not target.is_macos() { return Ok() }
+        let fd = i32.try_from(kev.ident) ?? return Ok()
+        let kind = macos_notes_to_kind(kev.fflags)
+        if self.handle_macos_file_kevent(fd, kev.fflags, kind)? {
+            return Ok()
+        }
+        self.handle_macos_dir_kevent(fd, kind)
+    }
+
+    fn handle_macos_file_kevent(self: &mut Self, fd: i32, fflags: u32, kind: WatchKind) !bool {
+        comptime if not target.is_macos() { return Ok(false) }
+        var di: usize = 0
+        while di < self.dirs.len() {
+            errdefer var hit_path = List(u8).init(self.alloc)
+            let found = match self.dirs.get_mut(di) {
+                Some(d) => match_macos_file_fd(self.fd, d, fd, fflags, &mut hit_path),
+                None => false,
+            }
+            if found {
+                self.push_event(hit_path.as_slice(), kind)?
+                hit_path.deinit()
+                return Ok(true)
+            }
+            hit_path.deinit()
+            di +%= 1
+        }
+        Ok(false)
+    }
+
+    fn handle_macos_dir_kevent(self: &mut Self, fd: i32, kind: WatchKind) !void {
+        comptime if not target.is_macos() { return Ok() }
+        let Some(idx) = self.find_dir_by_wd(fd) else { return Ok() }
+        errdefer var dir_copy = List(u8).init(self.alloc)
+        errdefer var pending = List(QueuedEvent).init(self.alloc)
+        var watch_dir = false
+        var recursive = false
+        if self.dirs.get_mut(idx) is Some(d) {
+            watch_dir = d.watch_dir
+            recursive = d.recursive
+            dir_copy.extend_from_slice(d.dir_path.as_slice())?
+            reconcile_macos_file_targets(self.alloc, self.fd, d, &mut pending)?
+        }
+        while pending.remove(0) is Some(ev) {
+            let QueuedEvent { path, kind: ev_kind } = ev
+            let r = self.push_event(path.as_slice(), ev_kind)
+            path.deinit()
+            r?
+        }
+        pending.deinit()
+        if watch_dir {
+            self.push_event(dir_copy.as_slice(), kind)?
+            if recursive {
+                self.walk_subdirs(dir_copy.as_slice(), false)?
+            }
+        }
+        dir_copy.deinit()
+        Ok()
+    }
+}
+
+// -- OS backend primitives -----------------------------------------------------
+
+fn backend_init() IoError!i32 {
+    comptime if target.is_linux() {
+        // SAFETY: `inotify_init1` takes no pointers.
+        let fd = unsafe { linux.inotify_init1(linux.IN_NONBLOCK | linux.IN_CLOEXEC) }
+        if fd < 0 { return Err(os.last_err()) }
+        return Ok(fd)
+    } else if target.is_macos() {
+        // SAFETY: `kqueue` takes no pointers.
+        let kq = unsafe { macos.kqueue() }
+        if kq < 0 { return Err(os.last_err()) }
+        // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` takes no pointers.
+        if unsafe { macos.fcntl(kq, macos.F_SETFD, macos.FD_CLOEXEC) } < 0 {
+            let e = os.last_err()
+            let _ = os.close_fd(kq)
+            return Err(e)
+        }
+        return Ok(kq)
+    } else {
+        return Err(IoError.Os(sys.ENOSYS))
+    }
+}
+
+fn backend_add_dir(watch_fd: i32, dir_path: []u8) IoError!i32 {
+    comptime if target.is_linux() {
+        var cbuf: [4096]u8 = [0u8] ** 4096
+        let p = os.with_cpath(dir_path, &mut cbuf)?
+        // SAFETY: `p` is NUL-terminated in `cbuf`.
+        let wd = unsafe { linux.inotify_add_watch(watch_fd, p, LINUX_MASK) }
+        if wd < 0 {
+            return Err(os.last_err().at(Op.Open, dir_path))
+        }
+        return Ok(wd)
+    } else if target.is_macos() {
+        let fd = os.ctx(i32, os.open_path(dir_path, macos.O_EVTONLY, 0), Op.Open, dir_path)?
+        if macos_register_vnode(watch_fd, fd) is Err(e) {
+            let _ = os.close_fd(fd)
+            return Err(e)
+        }
+        return Ok(fd)
+    } else {
+        let _ = watch_fd
+        let _ = dir_path
+        return Err(IoError.Os(sys.ENOSYS))
+    }
+}
+
+fn backend_remove_dir(watch_fd: i32, wd: i32) void {
+    comptime if target.is_linux() {
+        if wd >= 0 {
+            // SAFETY: `watch_fd` and `wd` are valid inotify descriptors.
+            unsafe { let _ = linux.inotify_rm_watch(watch_fd, wd) }
+        }
+    } else if target.is_macos() {
+        let _ = watch_fd
+        if wd >= 0 {
+            let _ = os.close_fd(wd)
+        }
+    } else {
+        let _ = watch_fd
+        let _ = wd
+    }
+}
+
+fn macos_arm_file(kq: i32, file_path: []u8) i32 {
+    comptime if target.is_macos() {
+        let Ok(fd) = os.open_path(file_path, macos.O_EVTONLY, 0) else { return 0 - 1 }
+        if macos_register_vnode(kq, fd).is_err() {
+            let _ = os.close_fd(fd)
+            return 0 - 1
+        }
+        return fd
+    } else {
+        let _ = kq
+        let _ = file_path
+        return 0 - 1
+    }
+}
+
+fn macos_register_vnode(kq: i32, fd: i32) IoError!void {
+    comptime if target.is_macos() {
+        let ev = macos.KEvent {
+            ident: usize.try_from(fd) ?? 0,
+            filter: macos.EVFILT_VNODE,
+            flags: macos.EV_ADD | macos.EV_ENABLE | macos.EV_CLEAR,
+            fflags: MACOS_VNODE_NOTES,
+            data: 0,
+            udata: 0,
+        }
+        var dummy = zero_kevent()
+        // SAFETY: `ev` is one readable `KEvent`; `dummy` is unused (`nevents == 0`).
+        let r = unsafe {
+            macos.kevent(
+                kq,
+                @bit_cast(*u8, &ev as *macos.KEvent),
+                1,
+                @bit_cast(*mut u8, &mut dummy as *mut macos.KEvent),
+                0,
+                None,
+            )
+        }
+        if r < 0 { return Err(os.last_err()) }
+        return Ok()
+    } else {
+        let _ = kq
+        let _ = fd
+        return Ok()
+    }
+}
+
+fn zero_kevent() macos.KEvent {
+    macos.KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }
+}
+
+// -- small helpers -------------------------------------------------------------
+
+fn remove_named_file(d: &mut DirWatch, base: []u8) bool {
+    var j: usize = 0
+    while j < d.files.len() {
+        let hit = match d.files.get(j) {
+            Some(ft) => mem.eql(ft.name.as_slice(), base),
+            None => false,
+        }
+        if hit {
+            if d.files.remove(j) is Some(ft) {
+                ft.deinit()
+            }
+            break
+        }
+        j +%= 1
+    }
+    not d.watch_dir and d.files.is_empty()
+}
+
+fn find_file_target_path(d: &DirWatch, name: []u8) ?[]u8 {
+    var j: usize = 0
+    while j < d.files.len() {
+        if d.files.get(j) is Some(ft) {
+            if mem.eql(ft.name.as_slice(), name) {
+                return Some(ft.full_path.as_slice())
+            }
+        }
+        j +%= 1
+    }
+    None
+}
+
+fn match_macos_file_fd(
+    kq: i32,
+    d: &mut DirWatch,
+    fd: i32,
+    fflags: u32,
+    hit_path: &mut List(u8),
+) bool {
+    var fi: usize = 0
+    while fi < d.files.len() {
+        if d.files.get_mut(fi) is Some(ft) {
+            if ft.vnode_fd == fd {
+                let _ = hit_path.extend_from_slice(ft.full_path.as_slice())
+                let replaced = (fflags &
+                    (macos.NOTE_DELETE | macos.NOTE_RENAME | macos.NOTE_REVOKE)) !=
+                    0
+                if replaced {
+                    let _ = os.close_fd(ft.vnode_fd)
+                    ft.vnode_fd = macos_arm_file(kq, ft.full_path.as_slice())
+                    ft.existed = path_exists(ft.full_path.as_slice())
+                }
+                return true
+            }
+        }
+        fi +%= 1
+    }
+    false
+}
+
+fn reconcile_macos_file_targets(
+    alloc: Allocator,
+    kq: i32,
+    d: &mut DirWatch,
+    pending: &mut List(QueuedEvent),
+) AllocError!void {
+    var fi: usize = 0
+    while fi < d.files.len() {
+        if d.files.get_mut(fi) is Some(ft) {
+            if reconcile_one_macos_file(kq, ft) is Some(k) {
+                let p = List(u8).from_slice(alloc, ft.full_path.as_slice())?
+                match pending.try_push(QueuedEvent { path: p, kind: k }) {
+                    Ok(_) => {},
+                    Err((e, ret)) => {
+                        ret.deinit()
+                        return Err(e)
+                    },
+                }
+            }
+        }
+        fi +%= 1
+    }
+    Ok()
+}
+
+fn reconcile_one_macos_file(kq: i32, ft: &mut FileTarget) ?WatchKind {
+    let now_exists = path_exists(ft.full_path.as_slice())
+    if now_exists and not ft.existed {
+        ft.existed = true
+        ft.vnode_fd = macos_arm_file(kq, ft.full_path.as_slice())
+        return Some(WatchKind.Created)
+    }
+    if not now_exists and ft.existed {
+        ft.existed = false
+        if ft.vnode_fd >= 0 {
+            let _ = os.close_fd(ft.vnode_fd)
+            ft.vnode_fd = 0 - 1
+        }
+        return Some(WatchKind.Removed)
+    }
+    if now_exists and ft.vnode_fd < 0 {
+        ft.vnode_fd = macos_arm_file(kq, ft.full_path.as_slice())
+        return Some(WatchKind.Modified)
+    }
+    None
+}
+
+fn linux_mask_to_kind(mask: u32) WatchKind {
+    if (mask & linux.IN_CREATE) != 0 { return WatchKind.Created }
+    if (mask & (linux.IN_DELETE | linux.IN_DELETE_SELF)) != 0 { return WatchKind.Removed }
+    if (mask & (linux.IN_MOVED_FROM | linux.IN_MOVED_TO | linux.IN_MOVE_SELF)) != 0 {
+        return WatchKind.Renamed
+    }
+    WatchKind.Modified
+}
+
+fn macos_notes_to_kind(fflags: u32) WatchKind {
+    if (fflags & (macos.NOTE_DELETE | macos.NOTE_REVOKE)) != 0 { return WatchKind.Removed }
+    if (fflags & macos.NOTE_RENAME) != 0 { return WatchKind.Renamed }
+    WatchKind.Modified
+}
+
+fn path_exists(p: []u8) bool {
+    var sb: [256]u8 = [0u8] ** 256
+    os.stat_into(0 - 1, p, &mut sb).is_ok()
+}
+
+fn is_dir_path(p: []u8) bool {
+    var sb: [256]u8 = [0u8] ** 256
+    if os.stat_into(0 - 1, p, &mut sb).is_err() {
+        return false
+    }
+    let mode = sys.get_u32(&sb, sys.stat_mode_at()) & 65535
+    (mode & sys.S_IFMT) == sys.S_IFDIR
+}
+
+fn join_path_bytes(alloc: Allocator, dir: []u8, name: []u8) AllocError!List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    if dir.len == 0 or mem.eql(dir, ".") {
+        out.extend_from_slice(name)?
+        return Ok(out)
+    }
+    out.extend_from_slice(dir)?
+    let last = match dir.get(dir.len -% 1) { Some(b) => *b, None => 0 }
+    if last != b'/' {
+        out.push(b'/')?
+    }
+    out.extend_from_slice(name)?
+    Ok(out)
+}
+
+fn trim_nul(raw: []u8) []u8 {
+    let end = mem.index_of(raw, 0) ?? raw.len
+    raw.slice(0, end) ?? ""
+}
+
+fn read_u32_le(buf: []u8, off: usize) u32 {
+    sys.get_u32(buf, off)
+}
+
+fn read_i32_le(buf: []u8, off: usize) i32 {
+    read_u32_le(buf, off).truncate(i32)
+}
+
+test "join_path_bytes handles dot, trailing slash and nested names" {
+    errdefer let gpa = heap.Gpa.init(heap.page())?
+    let alloc = gpa.allocator()
+    errdefer let a = join_path_bytes(alloc, ".", "cfg.toml")?
+    let ok_a = a.as_slice() == "cfg.toml"
+    a.deinit()
+    testing.expect(ok_a)?
+    errdefer let b = join_path_bytes(alloc, "/a/dir", "a.txt")?
+    let ok_b = b.as_slice() == "/a/dir/a.txt"
+    b.deinit()
+    testing.expect(ok_b)?
+    errdefer let c = join_path_bytes(alloc, "/a/dir/", "a.txt")?
+    let ok_c = c.as_slice() == "/a/dir/a.txt"
+    c.deinit()
+    testing.expect(ok_c)?
+    testing.expect_no_leaks(gpa)
+}
+
+test "trim_nul strips trailing NUL padding" {
+    let raw: [8]u8 = [b'a', b'b', b'c', 0, 0, 0, 0, 0]
+    testing.expect(trim_nul(&raw) == "abc")?
+    let full: [3]u8 = [b'x', b'y', b'z']
+    testing.expect(trim_nul(&full) == "xyz")?
+}
+
+test "linux and macos event masks map to WatchKind" {
+    testing.expect(linux_mask_to_kind(linux.IN_CREATE).is(WatchKind.Created))?
+    testing.expect(linux_mask_to_kind(linux.IN_CLOSE_WRITE).is(WatchKind.Modified))?
+    testing.expect(linux_mask_to_kind(linux.IN_DELETE).is(WatchKind.Removed))?
+    testing.expect(linux_mask_to_kind(linux.IN_MOVED_TO).is(WatchKind.Renamed))?
+    testing.expect(macos_notes_to_kind(macos.NOTE_WRITE).is(WatchKind.Modified))?
+    testing.expect(macos_notes_to_kind(macos.NOTE_DELETE).is(WatchKind.Removed))?
+    testing.expect(macos_notes_to_kind(macos.NOTE_RENAME).is(WatchKind.Renamed))?
+}
+
+test "parse_inotify_buf maps IN_Q_OVERFLOW to WatchKind.Rescan" {
+    comptime if target.is_linux() {
+        errdefer let gpa = heap.Gpa.init(heap.page())?
+        let alloc = gpa.allocator()
+        errdefer var w = Watcher.init_unchecked(alloc)?
+        // Synthetic inotify_event: wd=-1, mask=IN_Q_OVERFLOW (0x4000), cookie=0, len=0.
+        let rec: [16]u8 = [
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0x00,
+            0x40,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]
+        w.parse_inotify_buf(&rec, 16)?
+        let ev = w.try_next()?
+        let ok = match ev {
+            Some(e) => e.kind.is(WatchKind.Rescan) and e.path.len == 0,
+            None => false,
+        }
+        w.close()
+        testing.expect(ok)?
+        testing.expect_no_leaks(gpa)
+    }
+}

@@ -39,4 +39,5 @@ standard library's I/O modules fit together.
 - [Typed SQL: `std.db.orm`](30-typed-sql.md)
 - [Database migrations: `std.db.migrate`](31-database-migrations.md)
 - [URLs: `std.url`](32-urls.md)
+- [File watching: `std.fs.watch`](33-file-watching.md)
 <!-- /split-docs:toc -->
