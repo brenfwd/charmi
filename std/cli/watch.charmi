@@ -59,37 +59,238 @@ pub const WatchError = enum {
     OutOfMemory,
 }
 
-// Refcounted immutable snapshot arena (non-generic so `Guard(T)` and `Live(T)`
-// hold no external borrows even when `T` contains `[]u8` / `[][]u8` fields).
+// Maximum refcount before aborting to prevent wrap-around UAF.
+const MAX_REFS: usize = usize.MAX / 2
+
+// Thread-safe refcounted mutex wrapper around a caller-supplied `Allocator`,
+// so concurrent `Live.reload`, `Watcher` allocations, and `Guard.deinit` on
+// any thread serialize access even when the caller passed a non-Sync allocator.
+const SharedAlloc = @satisfies(mem.RawAllocator) linear struct {
+    refs: sync.Atomic(usize),
+    mu: sync.Mutex(Allocator),
+    depth: u8,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) mem.AllocError!*mut u8 {
+        let g = self.mu.lock()
+        // SAFETY: layered allocator call to backing under mutex (bounded by `depth`).
+        let res = unsafe { (*g.get()).bytes(size, align) }
+        g.unlock()
+        res
+    }
+
+    // SAFETY: `p` is a live block of this allocator of the size given (RawAllocator's contract).
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        let g = self.mu.lock()
+        // SAFETY: forwarded to backing allocator under mutex.
+        unsafe { (*g.get()).free_bytes(p, size, align) }
+        g.unlock()
+    }
+
+    // SAFETY: `p` is a live block of this allocator of the size given (RawAllocator's contract).
+    pub unsafe fn resize_bytes(
+        self: &Self,
+        p: *mut u8,
+        old_size: usize,
+        new_size: usize,
+        align: usize,
+    ) bool {
+        let g = self.mu.lock()
+        // SAFETY: forwarded to backing allocator under mutex.
+        let ok = unsafe { (*g.get()).resize_bytes(p, old_size, new_size, align) }
+        g.unlock()
+        ok
+    }
+}
+
+fn alloc_shared_alloc(backing: Allocator) mem.AllocError!*mut SharedAlloc {
+    let d = backing.next_depth() ?? return Err(mem.AllocError.OutOfMemory)
+    let p = backing.create(SharedAlloc)?
+    // SAFETY: `p` is a fresh allocation for one `SharedAlloc`.
+    unsafe {
+        p.write(SharedAlloc {
+            refs: sync.Atomic(usize).init(1),
+            mu: sync.Mutex(Allocator).init(backing),
+            depth: d,
+        })
+    }
+    Ok(p)
+}
+
+fn retain_shared_alloc(sa: *mut SharedAlloc) void {
+    // SAFETY: caller holds a live reference, so `refs >= 1` and `sa` is valid.
+    let prev = unsafe { (&(*sa).refs).fetch_add(1, .Relaxed) }
+    if prev > MAX_REFS {
+        // SAFETY: aborting prevents refcount wrap-around UAF.
+        unsafe { process.abort() }
+    }
+}
+
+fn release_shared_alloc(sa: *mut SharedAlloc) void {
+    // SAFETY: `sa` is valid while our handle is live; AcqRel pairs with the
+    // last drop so all allocator calls happen-before freeing `SharedAlloc`.
+    let prev = unsafe { (&(*sa).refs).fetch_sub(1, .AcqRel) }
+    if prev != 1 { return }
+    sync.fence(.Acquire)
+    // SAFETY: last reference dropped; `sa` is exclusively owned here.
+    let inner = unsafe { sa.read() }
+    let SharedAlloc { refs, mu, depth: _ } = inner
+    let _ = refs.into_inner()
+    let backing = mu.into_inner()
+    // SAFETY: `sa` came from `backing.create(SharedAlloc)` and is not used again.
+    unsafe { backing.destroy(SharedAlloc, sa) }
+}
+
+fn shared_allocator(sa: *mut SharedAlloc) Allocator {
+    // SAFETY: `sa` stays alive for the lifetime of the caller's reference.
+    unsafe { Allocator.layered(dyn mem.RawAllocator(&*sa), (*sa).depth) }
+}
+
+// Owned deep copy of `Argv` stored inside `Live(T)` so custom `argv` words and
+// env entries never dangle across reloads if the caller's `Argv` was temporary.
+const OwnedArgv = linear struct {
+    words: List(List(u8)),
+    env: List(List(u8)),
+
+    pub const DISPOSABLE: bool = true
+
+    fn clone_from(alloc: Allocator, argv: Argv) mem.AllocError!OwnedArgv {
+        let words = clone_byte_slices(alloc, argv.words)?
+        let env = match clone_byte_slices(alloc, argv.env) {
+            Ok(e) => e,
+            Err(err) => {
+                deinit_byte_slices(words)
+                return Err(err)
+            },
+        }
+        Ok(OwnedArgv { words: words, env: env })
+    }
+
+    fn copy_into_arena(self: &Self, arena_a: Allocator) mem.AllocError!Argv {
+        let words = copy_owned_slices_into_arena(arena_a, &self.words)?
+        let env = copy_owned_slices_into_arena(arena_a, &self.env)?
+        Ok(Argv { words: words, env: env })
+    }
+
+    pub fn deinit(self: Self) void {
+        let OwnedArgv { words, env } = self
+        deinit_byte_slices(words)
+        deinit_byte_slices(env)
+    }
+}
+
+fn clone_byte_slices(alloc: Allocator, src: [][]u8) mem.AllocError!List(List(u8)) {
+    var out = List(List(u8)).init(alloc)
+    var i: usize = 0
+    while i < src.len {
+        let item = match List(u8).from_slice(alloc, src[i]) {
+            Ok(b) => b,
+            Err(e) => {
+                deinit_byte_slices(out)
+                return Err(e)
+            },
+        }
+        match out.try_push(item) {
+            Ok(_) => {},
+            Err((e, returned)) => {
+                returned.deinit()
+                deinit_byte_slices(out)
+                return Err(e)
+            },
+        }
+        i +%= 1
+    }
+    Ok(out)
+}
+
+fn deinit_byte_slices(items: List(List(u8))) void {
+    var list = items
+    while list.pop() is Some(buf) {
+        buf.deinit()
+    }
+    list.deinit()
+}
+
+fn copy_argv_into_arena(arena_a: Allocator, argv: Argv) mem.AllocError!Argv {
+    let words = copy_slices_into_arena(arena_a, argv.words)?
+    let env = copy_slices_into_arena(arena_a, argv.env)?
+    Ok(Argv { words: words, env: env })
+}
+
+fn copy_bytes_into_arena(arena_a: Allocator, item: []u8) mem.AllocError![]u8 {
+    if item.len == 0 { return Ok("") }
+    let dst_ptr = arena_a.alloc(u8, item.len)?
+    // SAFETY: `dst_ptr` holds `item.len` writable bytes in `arena_a`.
+    let dst = unsafe { mem.from_raw_parts_mut(u8, dst_ptr, item.len) }
+    let _ = mem.copy(u8, dst, item)
+    // SAFETY: `dst_ptr..item.len` was just initialized in `arena_a`.
+    Ok(unsafe { mem.from_raw_parts(u8, dst_ptr as *u8, item.len) })
+}
+
+fn copy_slices_into_arena(arena_a: Allocator, src: [][]u8) mem.AllocError![][]u8 {
+    if src.len == 0 { return Ok(&[]) }
+    let table_ptr = arena_a.alloc([]u8, src.len)?
+    var i: usize = 0
+    while i < src.len {
+        let copied = copy_bytes_into_arena(arena_a, src[i])?
+        // SAFETY: `i < src.len`, so `table_ptr.add(i)` is in-bounds of the fresh allocation.
+        unsafe { table_ptr.add(i).write(copied) }
+        i +%= 1
+    }
+    // SAFETY: all `src.len` elements of `table_ptr` have been initialized.
+    Ok(unsafe { mem.from_raw_parts([]u8, table_ptr as *[]u8, src.len) })
+}
+
+fn copy_owned_slices_into_arena(arena_a: Allocator, src: &List(List(u8))) mem.AllocError![][]u8 {
+    if src.len() == 0 { return Ok(&[]) }
+    let table_ptr = arena_a.alloc([]u8, src.len())?
+    var i: usize = 0
+    while i < src.len() {
+        let item = match src.get(i) {
+            Some(buf) => buf.as_slice(),
+            None => "",
+        }
+        let copied = copy_bytes_into_arena(arena_a, item)?
+        // SAFETY: `i < src.len()`, so `table_ptr.add(i)` is in-bounds of the fresh allocation.
+        unsafe { table_ptr.add(i).write(copied) }
+        i +%= 1
+    }
+    // SAFETY: all `src.len()` elements of `table_ptr` have been initialized.
+    Ok(unsafe { mem.from_raw_parts([]u8, table_ptr as *[]u8, src.len()) })
+}
+
+// Refcounted immutable snapshot arena (non-generic so `Live(T)` stores its
+// active cell in `sync.RwLock(usize)` without external borrows).
 const SnapshotCell = struct {
     handles: sync.Atomic(usize),
     value: *mut u8,
     arena: *mut Arena,
-    backing: Allocator,
+    shared_alloc: *mut SharedAlloc,
     cfg_path_ptr: *u8,
     cfg_path_len: usize,
 }
 
 fn alloc_snapshot(
     comptime T: type,
-    alloc: Allocator,
+    sa: *mut SharedAlloc,
     parsed: Parsed(T),
 ) mem.AllocError!*mut SnapshotCell {
-    let p = match alloc.create(SnapshotCell) {
+    let sa_alloc = shared_allocator(sa)
+    let p = match sa_alloc.create(SnapshotCell) {
         Ok(p) => p,
         Err(e) => {
             parsed.deinit()
             return Err(e)
         },
     }
-    let (value, arena, backing, cfg_path_ptr, cfg_path_len) = parsed.into_raw()
+    retain_shared_alloc(sa)
+    let (value, arena, _backing, cfg_path_ptr, cfg_path_len) = parsed.into_raw()
     // SAFETY: `p` is a fresh allocation for one `SnapshotCell`.
     unsafe {
         p.write(SnapshotCell {
             handles: sync.Atomic(usize).init(1),
             value: value,
             arena: arena,
-            backing: backing,
+            shared_alloc: sa,
             cfg_path_ptr: cfg_path_ptr,
             cfg_path_len: cfg_path_len,
         })
@@ -99,64 +300,67 @@ fn alloc_snapshot(
 
 fn retain_snapshot(cell: *mut SnapshotCell) void {
     // SAFETY: caller holds a live reference, so `handles >= 1` and `cell` is valid.
-    let _ = unsafe { (&(*cell).handles).fetch_add(1, .Relaxed) }
+    let prev = unsafe { (&(*cell).handles).fetch_add(1, .Relaxed) }
+    if prev > MAX_REFS {
+        // SAFETY: aborting prevents refcount wrap-around UAF.
+        unsafe { process.abort() }
+    }
 }
 
-fn release_snapshot(cell: *mut SnapshotCell, alloc: Allocator) void {
+fn release_snapshot(cell: *mut SnapshotCell) void {
     // SAFETY: `cell` is valid while our handle is live; AcqRel pairs with the
-    // last drop so all reader accesses happen-before freeing the arena.
+    // last drop so all reader accesses happen-before wiping and freeing the arena.
     let prev = unsafe { (&(*cell).handles).fetch_sub(1, .AcqRel) }
     if prev != 1 { return }
     sync.fence(.Acquire)
     // SAFETY: last handle dropped; `arena` and `cell` are exclusively owned here.
-    let (arena, backing) = unsafe { ((*cell).arena, (*cell).backing) }
-    close(arena, backing)
-    unsafe { alloc.destroy(SnapshotCell, cell) }
+    let (arena, sa) = unsafe { ((*cell).arena, (*cell).shared_alloc) }
+    let sa_alloc = shared_allocator(sa)
+    close(arena, sa_alloc)
+    // SAFETY: `cell` was allocated from `sa_alloc` and is not used again.
+    unsafe { sa_alloc.destroy(SnapshotCell, cell) }
+    release_shared_alloc(sa)
 }
 
 /// A reader's borrowed handle to an immutable configuration snapshot.
 /// Zero copying and zero allocation per read; the underlying snapshot arena is
-/// freed only after every `Guard(T)` and `Live(T)` referencing it drops.
+/// wiped and freed only after every `Guard(T)` and `Live(T)` referencing it drops.
 pub fn Guard(comptime T: type) type {
     @send(T.send and T.sync) @sync(T.send and T.sync) linear struct {
+        // Direct pointers into `cell.arena` so the borrow checker ties what
+        // `get()` and `config_path()` return to `self` (`L0104` / `B0102`).
+        value: *T,
+        cfg_path_ptr: *u8,
+        cfg_path_len: usize,
         cell_addr: usize,
-        alloc: Allocator,
 
         const Self = @This()
         const OWNS_POINTEE: bool = true
         pub const DISPOSABLE: bool = true
 
-        /// Borrows the snapshot's configuration struct.
+        /// Borrows the snapshot's configuration struct (tied to `self`).
         pub fn get(self: &Self) &T {
-            // SAFETY: `cell.value` points to a `T` inside `cell.arena`, which
-            // stays alive until `deinit`; the borrow is tied to `self`.
-            unsafe {
-                let cell = @bit_cast(*mut SnapshotCell, self.cell_addr)
-                &*@bit_cast(*T, (*cell).value)
-            }
+            // SAFETY: `value` points to a `T` inside `cell.arena`, which stays
+            // alive until `deinit`; the result borrows `self`.
+            unsafe { &*self.value }
         }
 
-        /// The resolved config file path for this snapshot, if any.
+        /// The resolved config file path for this snapshot, if any (tied to `self`).
         pub fn config_path(self: &Self) ?[]u8 {
-            // SAFETY: `cell` is alive until `deinit`, and `cfg_path_ptr..len`
-            // lives in `cell.arena` or static storage.
-            let (ptr, len) = unsafe {
-                let cell = @bit_cast(*mut SnapshotCell, self.cell_addr)
-                ((*cell).cfg_path_ptr, (*cell).cfg_path_len)
-            }
-            if len == 0 {
+            if self.cfg_path_len == 0 {
                 None
             } else {
-                // SAFETY: `ptr..len` is valid for the lifetime of `self`.
-                Some(unsafe { mem.from_raw_parts(u8, ptr, len) })
+                // SAFETY: `cfg_path_ptr..cfg_path_len` lives in `cell.arena`
+                // for the lifetime of `self`.
+                Some(unsafe { mem.from_raw_parts(u8, self.cfg_path_ptr, self.cfg_path_len) })
             }
         }
 
         /// Releases this reader's reference to the snapshot.
         pub fn deinit(self: Self) void {
-            let Self { cell_addr, alloc } = self
+            let Self { value: _, cfg_path_ptr: _, cfg_path_len: _, cell_addr } = self
             // SAFETY: `cell_addr` was created by `alloc_snapshot` and retained for `self`.
-            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, cell_addr) }, alloc)
+            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, cell_addr) })
         }
     }
 }
@@ -174,10 +378,10 @@ pub fn Live(comptime T: type) type {
     @send(T.send and T.sync) @sync(T.send and T.sync) linear struct {
         current: sync.RwLock(usize),
         notify: sync.Notify,
-        alloc: Allocator,
+        shared_alloc: *mut SharedAlloc,
         watch_path: List(u8),
         validate: ?fn(&T) ?[]u8,
-        override_argv: ?Argv,
+        override_argv: ?OwnedArgv,
 
         const Self = @This()
         const OWNS_POINTEE: bool = true
@@ -190,9 +394,19 @@ pub fn Live(comptime T: type) type {
             let r = self.current.read()
             let addr = *r.get()
             // SAFETY: `addr` is a live `SnapshotCell` protected by the read lock until retained.
-            retain_snapshot(unsafe { @bit_cast(*mut SnapshotCell, addr) })
+            let cell = unsafe { @bit_cast(*mut SnapshotCell, addr) }
+            retain_snapshot(cell)
+            // SAFETY: `cell` is retained for the returned `Guard(T)`.
+            let (val_ptr, cfg_ptr, cfg_len) = unsafe {
+                (@bit_cast(*T, (*cell).value), (*cell).cfg_path_ptr, (*cell).cfg_path_len)
+            }
             r.unlock()
-            Guard(T) { cell_addr: addr, alloc: self.alloc }
+            Guard(T) {
+                value: val_ptr,
+                cfg_path_ptr: cfg_ptr,
+                cfg_path_len: cfg_len,
+                cell_addr: addr,
+            }
         }
 
         /// Broadcast notification bumped on every valid config reload.
@@ -210,14 +424,15 @@ pub fn Live(comptime T: type) type {
         pub fn reload(self: &Self, env: &Env) bool {
             comptime assert_free(T)
             let path = self.config_path() ?? return false
+            let sa_alloc = shared_allocator(self.shared_alloc)
             var err_stream = env.stderr()
             let w = dyn io.Writer(&mut err_stream)
-            let parsed = match self.override_argv {
-                Some(argv) => reload_custom(T, &argv, path, env.fs(), self.alloc, self.validate, w),
-                None => reload_os(T, env, path, self.alloc, self.validate, w),
+            let parsed = match &self.override_argv {
+                Some(argv) => reload_custom(T, argv, path, env.fs(), sa_alloc, self.validate, w),
+                None => reload_os(T, env, path, sa_alloc, self.validate, w),
             }
                 ?? return false
-            let next_cell = match alloc_snapshot(T, self.alloc, parsed) {
+            let next_cell = match alloc_snapshot(T, self.shared_alloc, parsed) {
                 Ok(c) => c,
                 Err(_) => {
                     let _ = w.print("error: out of memory installing reloaded config\n")
@@ -230,7 +445,7 @@ pub fn Live(comptime T: type) type {
             let old_addr = mem.replace(usize, guard.get_mut(), next_addr)
             guard.unlock()
             // SAFETY: `old_addr` was the previous `SnapshotCell` owned by `self.current`.
-            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, old_addr) }, self.alloc)
+            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, old_addr) })
             self.notify.notify()
             true
         }
@@ -250,7 +465,8 @@ pub fn Live(comptime T: type) type {
                     return Ok()
                 },
             }
-            var w = env.fs().watch(self.alloc, path)?
+            let sa_alloc = shared_allocator(self.shared_alloc)
+            var w = env.fs().watch(sa_alloc, path)?
             defer w.close()
             loop {
                 let Some(_) = w.next_debounced(stop, quiet)? else { return Ok() }
@@ -271,14 +487,19 @@ pub fn Live(comptime T: type) type {
 
         /// Seals `changes()` and releases the current snapshot and path buffer.
         pub fn deinit(self: Self) void {
-            let Self { current, notify, alloc, watch_path, validate: _, override_argv: _ } = self
+            let Self { current, notify, shared_alloc, watch_path, validate: _, override_argv } =
+                self
             notify.seal()
             notify.deinit()
             var wp = watch_path
             wp.deinit()
+            if override_argv is Some(oa) {
+                oa.deinit()
+            }
             let addr = current.into_inner()
             // SAFETY: `addr` was the active `SnapshotCell` owned by `self.current`.
-            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, addr) }, alloc)
+            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, addr) })
+            release_shared_alloc(shared_alloc)
         }
     }
 }
@@ -332,9 +553,33 @@ pub fn follow(comptime S: type, comptime L: type, live: &L, env: &Env) impl fn(&
 
 fn watch_inner(comptime T: type, env: &Env, alloc: Allocator, validate: ?fn(&T) ?[]u8) Live(T) {
     comptime { emit_cli_artifacts(T) }
-    let arena = match open(alloc) {
-        Ok(a) => a,
+    let sa = match alloc_shared_alloc(alloc) {
+        Ok(s) => s,
         Err(_) => die(env),
+    }
+    let parsed = parse_initial_os(T, env, sa)
+    if reject_initial_validation(T, env, &parsed, validate) {
+        parsed.deinit()
+        release_shared_alloc(sa)
+        process.exit(settings.CONFIG_EXIT)
+    }
+    match build_live(T, parsed, sa, validate, None) {
+        Ok(live) => live,
+        Err(_) => {
+            release_shared_alloc(sa)
+            die(env)
+        },
+    }
+}
+
+fn parse_initial_os(comptime T: type, env: &Env, sa: *mut SharedAlloc) Parsed(T) {
+    let sa_alloc = shared_allocator(sa)
+    let arena = match open(sa_alloc) {
+        Ok(a) => a,
+        Err(_) => {
+            release_shared_alloc(sa)
+            die(env)
+        },
     }
     let found = comptime if configured(T) {
         read_config(T, env, arena_alloc(arena))
@@ -345,7 +590,8 @@ fn watch_inner(comptime T: type, env: &Env, alloc: Allocator, validate: ?fn(&T) 
         if toml.check(found.text) is Some(se) {
             var err = env.stderr()
             let _ = settings.write_toml_error(&se, found.path, dyn io.Writer(&mut err))
-            close(arena, alloc)
+            close(arena, sa_alloc)
+            release_shared_alloc(sa)
             process.exit(settings.CONFIG_EXIT)
         }
     }
@@ -359,35 +605,35 @@ fn watch_inner(comptime T: type, env: &Env, alloc: Allocator, validate: ?fn(&T) 
     }
     let src = match hold(OsArgv, arena, inner) {
         Ok(s) => s,
-        Err(_) => die(env),
+        Err(_) => {
+            close(arena, sa_alloc)
+            release_shared_alloc(sa)
+            die(env)
+        },
     }
-    let parsed = match run(T, Held(OsArgv), src) {
-        Ok(v) => match keep(T, arena, alloc, v, found.path) {
+    match run(T, Held(OsArgv), src) {
+        Ok(v) => match keep(T, arena, sa_alloc, v, found.path) {
             Ok(p) => p,
-            Err(_) => die(env),
+            Err(_) => {
+                release_shared_alloc(sa)
+                die(env)
+            },
         },
         Err(e) => handle_startup_error(T, env, &found, src, &e),
     }
-    let bad_initial = if validate is Some(check_fn) {
-        if check_fn(parsed.get()) is Some(msg) {
-            var err = env.stderr()
-            let w = dyn io.Writer(&mut err)
-            let _ = write_validation_error(msg, parsed.config_path(), w)
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    }
-    if bad_initial {
-        parsed.deinit()
-        process.exit(settings.CONFIG_EXIT)
-    }
-    match build_live(T, parsed, alloc, validate, None) {
-        Ok(live) => live,
-        Err(_) => die(env),
-    }
+}
+
+fn reject_initial_validation(
+    comptime T: type,
+    env: &Env,
+    parsed: &Parsed(T),
+    validate: ?fn(&T) ?[]u8,
+) bool {
+    let Some(check_fn) = validate else { return false }
+    let Some(msg) = check_fn(parsed.get()) else { return false }
+    var err = env.stderr()
+    let _ = write_validation_error(msg, parsed.config_path(), dyn io.Writer(&mut err))
+    true
 }
 
 fn handle_startup_error(
@@ -429,79 +675,133 @@ fn try_watch_inner(
     config_path: []u8,
     validate: ?fn(&T) ?[]u8,
 ) WatchError!Live(T) {
-    let arena = match open(alloc) {
+    let sa = match alloc_shared_alloc(alloc) {
+        Ok(s) => s,
+        Err(_) => return Err(WatchError.OutOfMemory),
+    }
+    let sa_alloc = shared_allocator(sa)
+    let parsed = match parse_initial_custom(T, fs_cap, sa_alloc, argv, config_path) {
+        Ok(p) => p,
+        Err(e) => {
+            release_shared_alloc(sa)
+            return Err(e)
+        },
+    }
+    let bad_val = if validate is Some(check_fn) { check_fn(parsed.get()).is_some() } else { false }
+    if bad_val {
+        parsed.deinit()
+        release_shared_alloc(sa)
+        return Err(WatchError.Validation)
+    }
+    let owned_argv = match OwnedArgv.clone_from(sa_alloc, argv) {
+        Ok(oa) => oa,
+        Err(_) => {
+            parsed.deinit()
+            release_shared_alloc(sa)
+            return Err(WatchError.OutOfMemory)
+        },
+    }
+    match build_live(T, parsed, sa, validate, Some(owned_argv)) {
+        Ok(live) => Ok(live),
+        Err(e) => {
+            release_shared_alloc(sa)
+            Err(e)
+        },
+    }
+}
+
+fn read_initial_config(fs_cap: &fs.Fs, arena_a: Allocator, config_path: []u8) WatchError![]u8 {
+    if config_path.len == 0 { return Ok("") }
+    match fs_cap.read_file(arena_a, config_path) {
+        Ok(list) => Ok(settings.kept(list)),
+        Err(e) => {
+            if e.kind().is(io.ErrorKind.NotFound) { Ok("") } else { Err(WatchError.ReadFailed) }
+        },
+    }
+}
+
+fn parse_initial_custom(
+    comptime T: type,
+    fs_cap: &fs.Fs,
+    sa_alloc: Allocator,
+    argv: Argv,
+    config_path: []u8,
+) WatchError!Parsed(T) {
+    let arena = match open(sa_alloc) {
         Ok(a) => a,
         Err(_) => return Err(WatchError.OutOfMemory),
     }
-    let text = if config_path.len > 0 and fs_cap.exists(config_path) {
-        match fs_cap.read_file(arena_alloc(arena), config_path) {
-            Ok(list) => settings.kept(list),
-            Err(_) => {
-                close(arena, alloc)
-                return Err(WatchError.ReadFailed)
-            },
-        }
-    } else {
-        ""
+    let text = match read_initial_config(fs_cap, arena_alloc(arena), config_path) {
+        Ok(t) => t,
+        Err(e) => {
+            close(arena, sa_alloc)
+            return Err(e)
+        },
     }
     if text.len > 0 {
         if toml.check(text) is Some(se) {
             let (line, col) = (se.line, se.column)
-            close(arena, alloc)
+            close(arena, sa_alloc)
             return Err(WatchError.MalformedToml(line, col))
         }
     }
-    let inner = ConfigArgv { words: argv.words, env: argv.env, config: text }
-    let src = match hold(ConfigArgv, arena, inner) {
-        Ok(s) => s,
+    let arena_argv = match copy_argv_into_arena(arena_alloc(arena), argv) {
+        Ok(a) => a,
         Err(_) => {
-            close(arena, alloc)
+            close(arena, sa_alloc)
             return Err(WatchError.OutOfMemory)
         },
     }
-    let parsed = match run(T, Held(ConfigArgv), src) {
-        Ok(v) => match keep(T, arena, alloc, v, config_path) {
-            Ok(p) => p,
-            Err(_) => return Err(WatchError.OutOfMemory),
+    let inner = ConfigArgv { words: arena_argv.words, env: arena_argv.env, config: text }
+    let src = match hold(ConfigArgv, arena, inner) {
+        Ok(s) => s,
+        Err(_) => {
+            close(arena, sa_alloc)
+            return Err(WatchError.OutOfMemory)
+        },
+    }
+    match run(T, Held(ConfigArgv), src) {
+        Ok(v) => match keep(T, arena, sa_alloc, v, config_path) {
+            Ok(p) => Ok(p),
+            Err(_) => Err(WatchError.OutOfMemory),
         },
         Err(e) => {
             let k = e.kind
-            close(arena, alloc)
-            return Err(WatchError.Parse(k))
+            close(arena, sa_alloc)
+            Err(WatchError.Parse(k))
         },
     }
-    let bad_val = if validate is Some(check_fn) {
-        check_fn(parsed.get()).is_some()
-    } else {
-        false
-    }
-    if bad_val {
-        parsed.deinit()
-        return Err(WatchError.Validation)
-    }
-    build_live(T, parsed, alloc, validate, Some(argv))
 }
 
 fn build_live(
     comptime T: type,
     parsed: Parsed(T),
-    alloc: Allocator,
+    sa: *mut SharedAlloc,
     validate: ?fn(&T) ?[]u8,
-    override_argv: ?Argv,
+    override_argv: ?OwnedArgv,
 ) WatchError!Live(T) {
-    let cell = match alloc_snapshot(T, alloc, parsed) {
+    let sa_alloc = shared_allocator(sa)
+    let cell = match alloc_snapshot(T, sa, parsed) {
         Ok(c) => c,
-        Err(_) => return Err(WatchError.OutOfMemory),
+        Err(_) => {
+            if override_argv is Some(oa) {
+                oa.deinit()
+            }
+            return Err(WatchError.OutOfMemory)
+        },
     }
-    var path_buf = List(u8).init(alloc)
+    var path_buf = List(u8).init(sa_alloc)
     // SAFETY: `cell` is newly allocated and exclusively owned here.
     let (ptr, len) = unsafe { ((*cell).cfg_path_ptr, (*cell).cfg_path_len) }
     if len > 0 {
-        // SAFETY: `ptr..len` lives in `cell.arena` or static storage.
+        // SAFETY: `ptr..len` lives in `cell.arena`.
         let p = unsafe { mem.from_raw_parts(u8, ptr, len) }
         if path_buf.extend_from_slice(p) is Err(_) {
             path_buf.deinit()
-            release_snapshot(cell, alloc)
+            if override_argv is Some(oa) {
+                oa.deinit()
+            }
+            release_snapshot(cell)
             return Err(WatchError.OutOfMemory)
         }
     }
@@ -510,7 +810,7 @@ fn build_live(
     Ok(Live(T) {
         current: sync.RwLock(usize).init(addr),
         notify: sync.Notify.init(),
-        alloc: alloc,
+        shared_alloc: sa,
         watch_path: path_buf,
         validate: validate,
         override_argv: override_argv,
@@ -581,7 +881,7 @@ fn reload_os(
 
 fn reload_custom(
     comptime T: type,
-    argv: &Argv,
+    argv: &OwnedArgv,
     path: []u8,
     fs_cap: &fs.Fs,
     alloc: Allocator,
@@ -608,7 +908,15 @@ fn reload_custom(
         close(arena, alloc)
         return None
     }
-    let inner = ConfigArgv { words: argv.words, env: argv.env, config: found.text }
+    let arena_argv = match argv.copy_into_arena(arena_alloc(arena)) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = w.print("error: out of memory reloading config\n")
+            close(arena, alloc)
+            return None
+        },
+    }
+    let inner = ConfigArgv { words: arena_argv.words, env: arena_argv.env, config: found.text }
     let src = match hold(ConfigArgv, arena, inner) {
         Ok(s) => s,
         Err(_) => {

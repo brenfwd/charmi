@@ -5,6 +5,8 @@
 // fiber_cancel=ok
 // notify_bridge=ok
 // follow=ok
+// recursive_symlinks=ok
+// sibling_noise_deadline=ok
 // all=ok
 
 import std.collections.List
@@ -409,6 +411,160 @@ fn test_follow(env: &Env, alloc: Allocator, root: []u8) !void {
     Ok()
 }
 
+extern "c" {
+    fn symlink(target: *u8, linkpath: *u8) i32
+}
+
+fn make_symlink(alloc: Allocator, target: []u8, linkpath: []u8) !void {
+    var tbuf = List(u8).from_slice(alloc, target)?
+    defer tbuf.deinit()
+    tbuf.push(0)?
+    var lbuf = List(u8).from_slice(alloc, linkpath)?
+    defer lbuf.deinit()
+    lbuf.push(0)?
+    // SAFETY: `tbuf` and `lbuf` are NUL-terminated.
+    let rc = unsafe { symlink(tbuf.as_slice().ptr, lbuf.as_slice().ptr) }
+    if rc != 0 { fail("symlink creation failed") }
+    Ok()
+}
+
+// 7. H-1 regression: `watch_recursive` never follows symlinks to outside
+//    directories or symlink loops (`..`).
+fn test_recursive_symlinks(fs_cap: &fs.Fs, alloc: Allocator, root: []u8) !void {
+    errdefer var tree = path_in(alloc, root, "sym_tree")?
+    errdefer var real_sub = path_in(alloc, tree.as_bytes(), "real_sub")?
+    errdefer var outside = path_in(alloc, root, "sym_outside")?
+    errdefer var link_out = path_in(alloc, tree.as_bytes(), "link_out")?
+    errdefer var link_loop = path_in(alloc, tree.as_bytes(), "link_loop")?
+    errdefer var out_file = path_in(alloc, outside.as_bytes(), "secret.txt")?
+    errdefer var real_file = path_in(alloc, real_sub.as_bytes(), "ok.txt")?
+
+    fs_cap.create_dir_all(real_sub.as_bytes())?
+    fs_cap.create_dir_all(outside.as_bytes())?
+    let _ = fs_cap.remove_file(link_out.as_bytes())
+    let _ = fs_cap.remove_file(link_loop.as_bytes())
+    make_symlink(alloc, outside.as_bytes(), link_out.as_bytes())?
+    make_symlink(alloc, "..", link_loop.as_bytes())?
+
+    // Must NOT hang on `link_loop` and must NOT watch `outside`.
+    var w = fs_cap.watch_recursive(alloc, tree.as_bytes())?
+    defer w.close()
+
+    fs_cap.write_file(out_file.as_bytes(), "outside-write")?
+    if w.try_next()?.is_some() {
+        fail("watch_recursive followed symlink into outside directory")
+    }
+
+    fs_cap.write_file(real_file.as_bytes(), "inside-write")?
+    let ev = w.next()?
+    if ev.path != real_file.as_bytes() {
+        fail("watch_recursive missed real_sub write")
+    }
+
+    let _ = fs_cap.remove_file(out_file.as_bytes())
+    let _ = fs_cap.remove_file(real_file.as_bytes())
+    let _ = fs_cap.remove_file(link_out.as_bytes())
+    let _ = fs_cap.remove_file(link_loop.as_bytes())
+    let _ = fs_cap.remove_dir(real_sub.as_bytes())
+    let _ = fs_cap.remove_dir(outside.as_bytes())
+    let _ = fs_cap.remove_dir(tree.as_bytes())
+    real_file.deinit()
+    out_file.deinit()
+    link_loop.deinit()
+    link_out.deinit()
+    outside.deinit()
+    real_sub.deinit()
+    tree.deinit()
+    Ok()
+}
+
+// 8. M-3 regression: continuous writes to an unrelated sibling file in the
+//    watched file's parent directory must NOT starve `next_debounced` or
+//    `next_timeout`.
+fn test_sibling_noise_deadline(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    errdefer var target = path_in(alloc, root, "debounced_cfg.toml")?
+    errdefer var sibling = path_in(alloc, root, "noisy_sibling.wal")?
+    let _ = fs_cap.remove_file(target.as_bytes())
+    let _ = fs_cap.remove_file(sibling.as_bytes())
+
+    errdefer var stop_ch = Channel(u8).unbounded(alloc)
+    let stop = Cancel.of(&stop_ch)
+    errdefer var ready_ch = Channel(u8).unbounded(alloc)
+    errdefer var done_ch = Channel(u8).unbounded(alloc)
+    let ready_tx = ready_ch.sender()
+    let ready_rx = ready_ch.consumer()
+    let done_tx = done_ch.sender()
+    let done_rx = done_ch.consumer()
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let target_slice = target.as_bytes()
+    let sibling_slice = sibling.as_bytes()
+
+    let h1 = match sched.spawn(65536, fn |fs_cap, alloc, target_slice, stop, ready_tx, done_tx| () {
+        let Ok(w_init) = fs_cap.watch(alloc, target_slice) else {
+            fail("noise watch open failed")
+        }
+        var w = w_init
+        defer w.close()
+        let _ = ready_tx.send(1)
+        let Ok(ev) = w.next_debounced(stop, Duration.from_millis(2)) else {
+            fail("noise next_debounced failed")
+        }
+        if ev.is_none() { fail("noise next_debounced returned None") }
+        let _ = done_tx.send(1)
+    }) {
+        Ok(h) => h,
+        Err(_) => fail("spawn noise watcher failed"),
+    }
+
+    let h2 = match sched.spawn(65536, fn |
+        fs_cap,
+        target_slice,
+        sibling_slice,
+        stop,
+        ready_rx,
+        done_rx,
+    | () {
+        let _ = ready_rx.recv()
+        if fs_cap.write_file(target_slice, "v1").is_err() {
+            stop.cancel()
+            fail("noise target write failed")
+        }
+        var n: usize = 0
+        while done_rx.try_recv().is_err() {
+            if n >= 20000 {
+                stop.cancel()
+                fail("sibling noise starved next_debounced")
+            }
+            let _ = fs_cap.write_file(sibling_slice, "wal-frame")
+            fiber.yield_now()
+            n +%= 1
+        }
+        stop.cancel()
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            h1.join()
+            sched.close()
+            fail("spawn noise writer failed")
+        },
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+    done_ch.deinit()
+    ready_ch.deinit()
+    stop_ch.deinit()
+    let _ = fs_cap.remove_file(target.as_bytes())
+    let _ = fs_cap.remove_file(sibling.as_bytes())
+    sibling.deinit()
+    target.deinit()
+    Ok()
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     errdefer let gpa = heap.Gpa.init(heap.page())?
@@ -433,6 +589,12 @@ pub fn main(env: Env) !void {
 
     test_follow(&env, alloc, root.as_bytes())?
     io.println(&mut env.stdout(), "follow=ok")?
+
+    test_recursive_symlinks(fs_cap, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "recursive_symlinks=ok")?
+
+    test_sibling_noise_deadline(&env, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "sibling_noise_deadline=ok")?
 
     let _ = fs_cap.remove_dir(root.as_bytes())
     root.deinit()

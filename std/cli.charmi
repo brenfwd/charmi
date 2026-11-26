@@ -759,8 +759,9 @@ pub fn follow(comptime S: type, comptime L: type, live: &L, env: &Env) impl fn(&
     live_watch.follow(S, L, live, env)
 }
 
-// `v` in `arena` as the `Parsed` that owns both; the arena is closed if it
-// has no room for `v`.
+// `v` in `arena` as the `Parsed` that owns both; `cfg_path` is copied into
+// `arena` so `Parsed.config_path()` never dangles if the caller's path was
+// temporary.  The arena is closed if it has no room.
 pub(package) fn keep(
     comptime T: type,
     arena: *mut Arena,
@@ -769,7 +770,24 @@ pub(package) fn keep(
     cfg_path: []u8,
 ) Error!Parsed(T) {
     comptime assert_free(T)
-    match arena_alloc(arena).create(T) {
+    let a = arena_alloc(arena)
+    let (path_ptr, path_len) = if cfg_path.len == 0 {
+        (cfg_path.ptr, 0usize)
+    } else {
+        match a.alloc(u8, cfg_path.len) {
+            Ok(dst_ptr) => {
+                // SAFETY: `dst_ptr` holds `cfg_path.len` writable bytes in `arena`.
+                let dst = unsafe { mem.from_raw_parts_mut(u8, dst_ptr, cfg_path.len) }
+                let _ = mem.copy(u8, dst, cfg_path)
+                (dst_ptr as *u8, cfg_path.len)
+            },
+            Err(_) => {
+                close(arena, backing)
+                return Err(out_of_memory())
+            },
+        }
+    }
+    match a.create(T) {
         Ok(p) => {
             // SAFETY: `p` is a fresh block for one `T`, freed with the arena.
             unsafe { p.write(v) }
@@ -777,8 +795,8 @@ pub(package) fn keep(
                 value: p,
                 arena: arena,
                 backing: backing,
-                cfg_path_ptr: cfg_path.ptr,
-                cfg_path_len: cfg_path.len,
+                cfg_path_ptr: path_ptr,
+                cfg_path_len: path_len,
             })
         },
         Err(_) => {
@@ -865,13 +883,14 @@ pub(package) fn open(backing: Allocator) Error!*mut Arena {
     }
 }
 
-// Frees the arena `open` made over `backing`, and all it holds.
+// Wipes and frees the arena `open` made over `backing`, and all it holds
+// (including any `cli.Secret` values and raw config/credential bytes).
 pub(package) fn close(arena: *mut Arena, backing: Allocator) void {
     // SAFETY: `arena` came from `open(backing)` and is not used again.
     unsafe {
         let a = arena.read()
         backing.destroy(Arena, arena)
-        a.deinit()
+        a.wipe_and_deinit()
     }
 }
 

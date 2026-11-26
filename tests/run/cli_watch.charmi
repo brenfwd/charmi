@@ -5,6 +5,9 @@
 // absent_then_created=ok
 // follow_cancel=ok
 // parsed_config_path=ok
+// owned_argv_and_guard=ok
+// concurrent_non_sync_alloc=ok
+// secret_reload=ok
 // all=ok
 
 import std.cli
@@ -516,6 +519,178 @@ fn test_parsed_config_path(env: &Env) void {
     if p.len == 0 { fail("expected non-empty config_path") }
 }
 
+@cli.app("Owned argv and secret test config.")
+const HostSecretConfig = struct {
+    @cli.arg("Host name", default = "default-host", env = "TEST_WATCH_HOST") pub host: []u8,
+    @cli.arg("API token", secret = true) pub token: ?cli.Secret,
+}
+
+fn make_live_with_temp_argv(fs_cap: &fs.Fs, alloc: Allocator, root: []u8) !cli.Live(
+    HostSecretConfig,
+) {
+    var dyn_path = path_in(alloc, root, "owned_argv.toml")?
+    defer dyn_path.deinit()
+    var dyn_host = String.init(alloc)
+    defer dyn_host.deinit()
+    dyn_host.push_str("ephemeral.example.internal")?
+    fs_cap.write_file(dyn_path.as_bytes(), "token = \"initial-secret-v1\"\n")?
+
+    let words: [3][]u8 = ["app", "--host", dyn_host.as_bytes()]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+    match cli.try_watch(HostSecretConfig, fs_cap, alloc, argv, dyn_path.as_bytes()) {
+        Ok(live) => Ok(live),
+        Err(_) => fail("make_live_with_temp_argv failed"),
+    }
+}
+
+// 7. C-1 regression: temporary argv words, env, and config_path are cloned into
+//    owned storage and each snapshot arena so Guard(T) and reloads never dangle,
+//    even after Live(T).deinit() and heap reuse.
+fn test_owned_argv_and_guard(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    errdefer let live = make_live_with_temp_argv(fs_cap, alloc, root)?
+
+    // Clobber heap with fresh allocations after temporary Strings were freed.
+    var noise1 = String.init(alloc)
+    defer noise1.deinit()
+    noise1.push_str("OVERWRITTEN_HEAP_PAYLOAD_AAAAAAAAAAAAAAAAAAAAAA")?
+    var noise2 = String.init(alloc)
+    defer noise2.deinit()
+    noise2.push_str("OVERWRITTEN_HEAP_PAYLOAD_BBBBBBBBBBBBBBBBBBBBBB")?
+
+    let g1 = live.read()
+    defer g1.deinit()
+    if g1.get().host != "ephemeral.example.internal" {
+        fail_e(env, "initial guard host dangled after caller argv freed")
+    }
+    let Some(p1) = g1.config_path() else { fail_e(env, "missing guard config_path") }
+    var expected_path = path_in(alloc, root, "owned_argv.toml")?
+    defer expected_path.deinit()
+    if p1 != expected_path.as_bytes() {
+        fail_e(env, "initial guard config_path dangled after caller path freed")
+    }
+
+    // Reload must still see the cloned CLI flag override (`--host`) and new file token.
+    fs_cap.write_file(expected_path.as_bytes(), "token = \"rotated-secret-v2\"\n")?
+    if not live.reload(env) { fail_e(env, "reload with owned argv failed") }
+
+    let g2 = live.read()
+    defer g2.deinit()
+    // Drop `live` while both `g1` and `g2` are still alive.
+    live.deinit()
+
+    var noise3 = String.init(alloc)
+    defer noise3.deinit()
+    noise3.push_str("OVERWRITTEN_AFTER_LIVE_DEINIT_CCCCCCCCCCCCCCCCC")?
+
+    if g2.get().host != "ephemeral.example.internal" {
+        fail_e(env, "reloaded guard host dangled after live.deinit")
+    }
+    let Some(p2) = g2.config_path() else { fail_e(env, "missing reloaded guard config_path") }
+    if p2 != expected_path.as_bytes() {
+        fail_e(env, "reloaded guard config_path dangled after live.deinit")
+    }
+    if g1.get().host != "ephemeral.example.internal" {
+        fail_e(env, "old guard host corrupted after live.deinit")
+    }
+    let _ = fs_cap.remove_file(expected_path.as_bytes())
+    Ok()
+}
+
+// 8. H-7 regression: concurrent read/reload/Guard.deinit over a non-Sync
+//    allocator (`FixedBuffer`) serializes allocator access cleanly.
+fn test_concurrent_non_sync_alloc(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    var cfg_path = path_in(alloc, root, "concurrent.toml")?
+    defer cfg_path.deinit()
+    fs_cap.write_file(cfg_path.as_bytes(), "port = 8100\nmax_req = 10\n")?
+
+    var backing_buf: [524288]u8 = [0u8] ** 524288
+    let fb = heap.FixedBuffer.init(&mut backing_buf)
+    let words: [1][]u8 = ["app"]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+
+    let live = match cli.try_watch(Config, fs_cap, fb.allocator(), argv, cfg_path.as_bytes()) {
+        Ok(l) => l,
+        Err(_) => fail_e(env, "concurrent FixedBuffer init failed"),
+    }
+    defer live.deinit()
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let live_ref = &live
+    let h1 = match sched.spawn(65536, fn |live_ref, env| () {
+        var i: usize = 0
+        while i < 12 {
+            let _ = live_ref.reload(env)
+            fiber.yield_now()
+            i +%= 1
+        }
+    }) {
+        Ok(h) => h,
+        Err(_) => fail_e(env, "spawn reloader fiber failed"),
+    }
+    let h2 = match sched.spawn(65536, fn |live_ref, env| () {
+        var i: usize = 0
+        while i < 24 {
+            let g = live_ref.read()
+            if g.get().port != 8100 { fail_e(env, "concurrent reader saw bad port") }
+            fiber.yield_now()
+            g.deinit()
+            i +%= 1
+        }
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            h1.join()
+            sched.close()
+            fail_e(env, "spawn reader fiber failed")
+        },
+    }
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+    let _ = fs_cap.remove_file(cfg_path.as_bytes())
+    Ok()
+}
+
+// 9. M-1 regression: reloading a config with `cli.Secret` rotates cleanly and
+//    wipes the old snapshot arena on release.
+fn test_secret_reload(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    var cfg_path = path_in(alloc, root, "secret.toml")?
+    defer cfg_path.deinit()
+    fs_cap.write_file(cfg_path.as_bytes(), "token = \"OLD_SECRET_ALPHA_1111\"\n")?
+
+    let words: [1][]u8 = ["app"]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+    let live = match cli.try_watch(HostSecretConfig, fs_cap, alloc, argv, cfg_path.as_bytes()) {
+        Ok(l) => l,
+        Err(_) => fail_e(env, "secret_reload init failed"),
+    }
+    defer live.deinit()
+
+    {
+        let g = live.read()
+        defer g.deinit()
+        let Some(tok) = g.get().token else { fail_e(env, "missing initial secret") }
+        if tok.expose() != "OLD_SECRET_ALPHA_1111" { fail_e(env, "initial secret mismatch") }
+    }
+    fs_cap.write_file(cfg_path.as_bytes(), "token = \"NEW_SECRET_BETA_2222\"\n")?
+    if not live.reload(env) { fail_e(env, "secret reload failed") }
+    {
+        let g = live.read()
+        defer g.deinit()
+        let Some(tok) = g.get().token else { fail_e(env, "missing reloaded secret") }
+        if tok.expose() != "NEW_SECRET_BETA_2222" { fail_e(env, "reloaded secret mismatch") }
+    }
+    let _ = fs_cap.remove_file(cfg_path.as_bytes())
+    Ok()
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     let alloc = env.allocator()
@@ -540,6 +715,15 @@ pub fn main(env: Env) !void {
 
     test_parsed_config_path(&env)
     let _ = io.println(&mut env.stdout(), "parsed_config_path=ok")
+
+    test_owned_argv_and_guard(&env, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "owned_argv_and_guard=ok")
+
+    test_concurrent_non_sync_alloc(&env, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "concurrent_non_sync_alloc=ok")
+
+    test_secret_reload(&env, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "secret_reload=ok")
 
     let _ = fs_cap.remove_dir(root.as_bytes())
     root.deinit()

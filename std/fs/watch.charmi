@@ -53,6 +53,12 @@ const MACOS_VNODE_NOTES: u32 = macos.NOTE_DELETE |
 // `struct inotify_event` fixed header size on Linux (wd: i32, mask: u32, cookie: u32, len: u32).
 const INOTIFY_HDR_SIZE: usize = 16
 
+// Bounds per drain turn and queued events to prevent event-flood starvation or OOM.
+const MAX_DRAIN_READS: usize = 64
+const MAX_QUEUED_EVENTS: usize = 4096
+const MAX_DEBOUNCE_MULTIPLIER: u64 = 10
+const NANOS_PER_SEC: u64 = 1000000000
+
 /// What happened to a watched path.
 pub const WatchKind = enum {
     /// A file or directory was created or appeared in a watched directory.
@@ -189,23 +195,24 @@ pub const Watcher = @satisfies(event.Source) linear struct {
             return Err(IoError.Os(sys.EINVAL))
         }
         if is_dir_path(target_path) {
-            return self.ensure_dir_watch(target_path, true, false)
+            return self.ensure_dir_watch(target_path, true, false, true)
         }
         let parent = fs_path.dirname(target_path) ?? "."
         let base = fs_path.basename(target_path)
         if base.len == 0 or mem.eql(base, "/") {
-            return self.ensure_dir_watch(target_path, true, false)
+            return self.ensure_dir_watch(target_path, true, false, false)
         }
         self.add_file_in_dir(parent, base, target_path)
     }
 
     /// Adds a directory and every existing subdirectory recursively.
     /// Newly created or moved-in subdirectories are registered automatically as events arrive.
+    /// Symlinks inside the watched tree are never followed.
     pub fn add_recursive(self: &mut Self, root: []u8) !void {
         if root.len == 0 {
             return Err(IoError.Os(sys.EINVAL))
         }
-        self.ensure_dir_watch(root, true, true)?
+        self.ensure_dir_watch(root, true, true, true)?
         self.walk_subdirs(root, false)
     }
 
@@ -282,9 +289,15 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         if timeout.is_zero() {
             return Ok(None)
         }
+        let deadline_ns = monotonic_now_ns().saturating_add(dur_ns(timeout))
         let src = RawSource { fd: self.fd }
         loop {
-            match fiber.wait_readable_timeout(RawSource, &src, timeout) {
+            let now = monotonic_now_ns()
+            if now >= deadline_ns {
+                return Ok(None)
+            }
+            let rem = Duration.from_nanos(deadline_ns -% now)
+            match fiber.wait_readable_timeout(RawSource, &src, rem) {
                 Ok(_) => {},
                 Err(IoError.WouldBlock) => return Ok(None),
                 Err(e) => return Err(e),
@@ -322,9 +335,20 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         if quiet.is_zero() {
             return Ok(Some(WatchEvent { path: self.cur_path.as_slice(), kind: last_kind }))
         }
-        // Wait for `quiet` of silence; each arriving event resets the quiet window.
+        let quiet_ns = dur_ns(quiet)
+        let overall_deadline = monotonic_now_ns().saturating_add(
+            quiet_ns.saturating_mul(MAX_DEBOUNCE_MULTIPLIER),
+        )
+        // Wait for `quiet` of silence, bounded by `overall_deadline` so continuous
+        // writes cannot starve delivery forever.
         loop {
-            match self.wait_with_cancel(cancel, Some(quiet))? {
+            let now = monotonic_now_ns()
+            if now >= overall_deadline {
+                return Ok(Some(WatchEvent { path: self.cur_path.as_slice(), kind: last_kind }))
+            }
+            let rem_overall = overall_deadline -% now
+            let step_ns = if quiet_ns < rem_overall { quiet_ns } else { rem_overall }
+            match self.wait_with_cancel(cancel, Some(Duration.from_nanos(step_ns)))? {
                 Some(ev) => {
                     last_kind = ev.kind
                     loop {
@@ -380,6 +404,10 @@ pub const Watcher = @satisfies(event.Source) linear struct {
     // -- internal waiting -------------------------------------------------------
 
     fn wait_with_cancel(self: &mut Self, cancel: Cancel, timeout: ?Duration) !?WatchEvent {
+        let deadline_ns: ?u64 = match timeout {
+            Some(t) => Some(monotonic_now_ns().saturating_add(dur_ns(t))),
+            None => None,
+        }
         loop {
             if cancel.is_cancelled() {
                 return Ok(None)
@@ -387,7 +415,15 @@ pub const Watcher = @satisfies(event.Source) linear struct {
             if self.try_next()? is Some(ev) {
                 return Ok(Some(ev))
             }
-            let ready = self.park_with_cancel(cancel, timeout)?
+            let rem: ?Duration = match deadline_ns {
+                Some(dl) => {
+                    let now = monotonic_now_ns()
+                    if now >= dl { return Ok(None) }
+                    Some(Duration.from_nanos(dl -% now))
+                },
+                None => None,
+            }
+            let ready = self.park_with_cancel(cancel, rem)?
             if not ready {
                 return Ok(None)
             }
@@ -460,7 +496,13 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         None
     }
 
-    fn ensure_dir_watch(self: &mut Self, dir_path: []u8, watch_dir: bool, recursive: bool) !void {
+    fn ensure_dir_watch(
+        self: &mut Self,
+        dir_path: []u8,
+        watch_dir: bool,
+        recursive: bool,
+        no_follow: bool,
+    ) !void {
         if self.find_dir_index(dir_path) is Some(idx) {
             if self.dirs.get_mut(idx) is Some(d) {
                 if watch_dir { d.watch_dir = true }
@@ -468,7 +510,7 @@ pub const Watcher = @satisfies(event.Source) linear struct {
             }
             return Ok()
         }
-        let wd = backend_add_dir(self.fd, dir_path)?
+        let wd = backend_add_dir(self.fd, dir_path, no_follow)?
         errdefer let path_copy = List(u8).from_slice(self.alloc, dir_path)?
         let entry = DirWatch {
             wd: wd,
@@ -488,7 +530,7 @@ pub const Watcher = @satisfies(event.Source) linear struct {
     }
 
     fn add_file_in_dir(self: &mut Self, parent: []u8, base: []u8, full_path: []u8) !void {
-        self.ensure_dir_watch(parent, false, false)?
+        self.ensure_dir_watch(parent, false, false, false)?
         let Some(idx) = self.find_dir_index(parent) else { return Ok() }
         // Avoid duplicating an already-registered file target.
         if self.dirs.get(idx) is Some(d) {
@@ -571,10 +613,7 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         stack: &mut List(List(u8)),
         emit_existing: bool,
     ) AllocError!void {
-        var cbuf: [4096]u8 = [0u8] ** 4096
-        let Ok(cptr) = os.with_cpath(dir_path, &mut cbuf) else { return Ok() }
-        // SAFETY: `cptr` is NUL-terminated in `cbuf`.
-        let Some(handle) = unsafe { sys.opendir(cptr) } else { return Ok() }
+        let Some(handle) = open_dir_nofollow(dir_path) else { return Ok() }
         var err_out: ?AllocError = None
         loop {
             sys.set_errno(0)
@@ -586,40 +625,40 @@ pub const Watcher = @satisfies(event.Source) linear struct {
             let name = unsafe { sys.c_bytes(@bit_cast(*u8, addr +% sys.DIRENT_NAME)) }
             let dtype = unsafe { @bit_cast(*u8, addr +% sys.DIRENT_TYPE).read() }
             if mem.eql(name, ".") or mem.eql(name, "..") { continue }
-            let child = match join_path_bytes(self.alloc, dir_path, name) {
-                Ok(b) => b,
-                Err(e) => {
-                    err_out = Some(e)
-                    break
+            if self.visit_dir_entry(dir_path, name, dtype, stack, emit_existing) is Err(e) {
+                err_out = Some(e)
+                break
+            }
+        }
+        // SAFETY: `handle` was opened by `fdopendir` above and is closed once here.
+        unsafe { let _ = sys.closedir(handle) }
+        if err_out is Some(e) { return Err(e) }
+        Ok()
+    }
+
+    fn visit_dir_entry(
+        self: &mut Self,
+        dir_path: []u8,
+        name: []u8,
+        dtype: u8,
+        stack: &mut List(List(u8)),
+        emit_existing: bool,
+    ) AllocError!void {
+        errdefer let child = join_path_bytes(self.alloc, dir_path, name)?
+        let child_is_dir = dtype == sys.DT_DIR or (dtype == 0 and is_dir_path(child.as_slice()))
+        if emit_existing {
+            self.push_event(child.as_slice(), WatchKind.Created)?
+        }
+        if child_is_dir and self.ensure_dir_watch(child.as_slice(), true, true, true).is_ok() {
+            match stack.try_push(child) {
+                Ok(_) => return Ok(),
+                Err((e, ret)) => {
+                    ret.deinit()
+                    return Err(e)
                 },
             }
-            let child_is_dir = dtype == sys.DT_DIR or (dtype == 0 and is_dir_path(child.as_slice()))
-            if emit_existing {
-                if self.push_event(child.as_slice(), WatchKind.Created) is Err(e) {
-                    child.deinit()
-                    err_out = Some(e)
-                    break
-                }
-            }
-            if child_is_dir {
-                let _ = self.ensure_dir_watch(child.as_slice(), true, true)
-                match stack.try_push(child) {
-                    Ok(_) => {},
-                    Err((e, ret)) => {
-                        ret.deinit()
-                        err_out = Some(e)
-                        break
-                    },
-                }
-            } else {
-                child.deinit()
-            }
         }
-        // SAFETY: `handle` was opened by `opendir` above and is closed once here.
-        unsafe { let _ = sys.closedir(handle) }
-        if err_out is Some(e) {
-            return Err(e)
-        }
+        child.deinit()
         Ok()
     }
 
@@ -629,6 +668,22 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         if self.queue.last() is Some(prev) {
             if prev.kind.is(kind) and mem.eql(prev.path.as_slice(), event_path) {
                 return Ok()
+            }
+        }
+        if self.queue.len() >= MAX_QUEUED_EVENTS {
+            if self.queue.last() is Some(prev) {
+                if prev.kind.is(WatchKind.Rescan) {
+                    return Ok()
+                }
+            }
+            let empty = List(u8).init(self.alloc)
+            let rescan = QueuedEvent { path: empty, kind: WatchKind.Rescan }
+            match self.queue.try_push(rescan) {
+                Ok(_) => return Ok(),
+                Err((e, returned)) => {
+                    returned.deinit()
+                    return Err(e)
+                },
             }
         }
         let copy = List(u8).from_slice(self.alloc, event_path)?
@@ -667,7 +722,8 @@ pub const Watcher = @satisfies(event.Source) linear struct {
     fn drain_linux(self: &mut Self) !void {
         comptime if not target.is_linux() { return Ok() }
         var buf: [4096]u8 = [0u8] ** 4096
-        loop {
+        var reads: usize = 0
+        while reads < MAX_DRAIN_READS and self.queue.len() < MAX_QUEUED_EVENTS {
             let n = match os.read_fd(self.fd, &mut buf) {
                 Ok(0) => break,
                 Ok(k) => k,
@@ -675,19 +731,23 @@ pub const Watcher = @satisfies(event.Source) linear struct {
                 Err(e) => return Err(e),
             }
             self.parse_inotify_buf(&buf, n)?
+            reads +%= 1
         }
         Ok()
     }
 
     fn parse_inotify_buf(self: &mut Self, buf: []u8, n: usize) !void {
+        let limit = if n < buf.len { n } else { buf.len }
         var off: usize = 0
-        while off +% INOTIFY_HDR_SIZE <= n {
+        loop {
+            let Some(hdr_end) = off.checked_add(INOTIFY_HDR_SIZE) else { break }
+            if hdr_end > limit { break }
             let wd = read_i32_le(buf, off)
             let mask = read_u32_le(buf, off +% 4)
             let name_len = read_u32_le(buf, off +% 12) as usize
-            let rec_end = off +% INOTIFY_HDR_SIZE +% name_len
-            if rec_end > n { break }
-            let raw_name = buf.slice(off +% INOTIFY_HDR_SIZE, rec_end) ?? ""
+            let Some(rec_end) = hdr_end.checked_add(name_len) else { break }
+            if rec_end > limit { break }
+            let raw_name = buf.slice(hdr_end, rec_end) ?? ""
             let name = trim_nul(raw_name)
             self.handle_inotify_record(wd, mask, name)?
             off = rec_end
@@ -756,8 +816,9 @@ pub const Watcher = @satisfies(event.Source) linear struct {
             (mask & linux.IN_ISDIR) != 0 and
             (mask & (linux.IN_CREATE | linux.IN_MOVED_TO)) != 0
         if is_new_dir {
-            let _ = self.ensure_dir_watch(full.as_slice(), true, true)
-            self.walk_subdirs(full.as_slice(), true)?
+            if self.ensure_dir_watch(full.as_slice(), true, true, true).is_ok() {
+                self.walk_subdirs(full.as_slice(), true)?
+            }
         }
         full.deinit()
         Ok()
@@ -767,7 +828,8 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         comptime if not target.is_macos() { return Ok() }
         var evs: [32]macos.KEvent = [zero_kevent()] ** 32
         let zero_ts: [2]i64 = [0, 0]
-        loop {
+        var reads: usize = 0
+        while reads < MAX_DRAIN_READS and self.queue.len() < MAX_QUEUED_EVENTS {
             // SAFETY: `evs` holds 32 writable `KEvent`s; `zero_ts` is a valid zero timespec.
             let n = unsafe {
                 macos.kevent(
@@ -793,6 +855,7 @@ pub const Watcher = @satisfies(event.Source) linear struct {
                 }
                 i +%= 1
             }
+            reads +%= 1
             if count < 32 { break }
         }
         Ok()
@@ -883,18 +946,28 @@ fn backend_init() IoError!i32 {
     }
 }
 
-fn backend_add_dir(watch_fd: i32, dir_path: []u8) IoError!i32 {
+fn backend_add_dir(watch_fd: i32, dir_path: []u8, no_follow: bool) IoError!i32 {
     comptime if target.is_linux() {
         var cbuf: [4096]u8 = [0u8] ** 4096
         let p = os.with_cpath(dir_path, &mut cbuf)?
+        let mask = if no_follow {
+            LINUX_MASK | linux.IN_DONT_FOLLOW | linux.IN_ONLYDIR
+        } else {
+            LINUX_MASK | linux.IN_ONLYDIR
+        }
         // SAFETY: `p` is NUL-terminated in `cbuf`.
-        let wd = unsafe { linux.inotify_add_watch(watch_fd, p, LINUX_MASK) }
+        let wd = unsafe { linux.inotify_add_watch(watch_fd, p, mask) }
         if wd < 0 {
             return Err(os.last_err().at(Op.Open, dir_path))
         }
         return Ok(wd)
     } else if target.is_macos() {
-        let fd = os.ctx(i32, os.open_path(dir_path, macos.O_EVTONLY, 0), Op.Open, dir_path)?
+        let flags = if no_follow {
+            macos.O_EVTONLY | macos.O_NOFOLLOW | macos.O_DIRECTORY
+        } else {
+            macos.O_EVTONLY | macos.O_DIRECTORY
+        }
+        let fd = os.ctx(i32, os.open_path(dir_path, flags, 0), Op.Open, dir_path)?
         if macos_register_vnode(watch_fd, fd) is Err(e) {
             let _ = os.close_fd(fd)
             return Err(e)
@@ -903,6 +976,7 @@ fn backend_add_dir(watch_fd: i32, dir_path: []u8) IoError!i32 {
     } else {
         let _ = watch_fd
         let _ = dir_path
+        let _ = no_follow
         return Err(IoError.Os(sys.ENOSYS))
     }
 }
@@ -1102,13 +1176,41 @@ fn path_exists(p: []u8) bool {
     os.stat_into(0 - 1, p, &mut sb).is_ok()
 }
 
+fn open_dir_nofollow(dir_path: []u8) ?*mut u8 {
+    let dir_flags: i32 = comptime if target.is_linux() {
+        sys.O_RDONLY | linux.O_DIRECTORY | linux.O_NOFOLLOW
+    } else if target.is_macos() {
+        sys.O_RDONLY | macos.O_DIRECTORY | macos.O_NOFOLLOW
+    } else {
+        sys.O_RDONLY
+    }
+    let Ok(dir_fd) = os.open_path(dir_path, dir_flags, 0) else { return None }
+    // SAFETY: `dir_fd` is a valid open directory descriptor; `fdopendir` takes ownership on success.
+    let Some(handle) = unsafe { sys.fdopendir(dir_fd) } else {
+        let _ = os.close_fd(dir_fd)
+        return None
+    }
+    Some(handle)
+}
+
 fn is_dir_path(p: []u8) bool {
     var sb: [256]u8 = [0u8] ** 256
-    if os.stat_into(0 - 1, p, &mut sb).is_err() {
+    if os.lstat_into(p, &mut sb).is_err() {
         return false
     }
     let mode = sys.get_u32(&sb, sys.stat_mode_at()) & 65535
     (mode & sys.S_IFMT) == sys.S_IFDIR
+}
+
+fn monotonic_now_ns() u64 {
+    let (s, n) = sys.clock_now(sys.CLOCK_MONOTONIC)
+    let su = u64.try_from(s) ?? 0
+    let nu = u64.try_from(n) ?? 0
+    su.saturating_mul(NANOS_PER_SEC).saturating_add(nu)
+}
+
+fn dur_ns(d: Duration) u64 {
+    u64.try_from(d.as_nanos()) ?? u64.MAX
 }
 
 fn join_path_bytes(alloc: Allocator, dir: []u8, name: []u8) AllocError!List(u8) {
@@ -1208,4 +1310,57 @@ test "parse_inotify_buf maps IN_Q_OVERFLOW to WatchKind.Rescan" {
         testing.expect(ok)?
         testing.expect_no_leaks(gpa)
     }
+}
+
+test "parse_inotify_buf handles overflowing name_len without wrap" {
+    comptime if target.is_linux() {
+        errdefer let gpa = heap.Gpa.init(heap.page())?
+        let alloc = gpa.allocator()
+        errdefer var w = Watcher.init_unchecked(alloc)?
+        // Synthetic inotify_event with name_len = 0xffff_fff0 (would wrap 32-bit add).
+        let rec: [16]u8 = [
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x02,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0xf0,
+            0xff,
+            0xff,
+            0xff,
+        ]
+        w.parse_inotify_buf(&rec, 16)?
+        let is_none = w.try_next()?.is_none()
+        w.close()
+        testing.expect(is_none)?
+        testing.expect_no_leaks(gpa)
+    }
+}
+
+test "push_event bounds queue and collapses overflow to Rescan" {
+    errdefer let gpa = heap.Gpa.init(heap.page())?
+    let alloc = gpa.allocator()
+    errdefer var w = Watcher.init_unchecked(alloc)?
+    var i: usize = 0
+    while i < MAX_QUEUED_EVENTS + 16 {
+        let p = if (i & 1) == 0 { "a" } else { "b" }
+        w.push_event(p, WatchKind.Modified)?
+        i +%= 1
+    }
+    let bounded = w.queue.len() == MAX_QUEUED_EVENTS + 1
+    let ends_rescan = match w.queue.last() {
+        Some(ev) => ev.kind.is(WatchKind.Rescan),
+        None => false,
+    }
+    w.close()
+    testing.expect(bounded)?
+    testing.expect(ends_rescan)?
+    testing.expect_no_leaks(gpa)
 }
