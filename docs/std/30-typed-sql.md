@@ -331,6 +331,63 @@ defer let made = tx.query { INSERT INTO shopping (name) VALUES ("Tea"), ("Coffee
 tx.commit()?
 ```
 
+## Extending the dialect
+
+A driver carries its SQL dialect in `pub const DIALECT: std.db.sql.Dialect` (`sqlite.Driver.DIALECT` is SQLite
+as `std.db.sqlite` vendors it).  `orm.Database(S, D)` reads `D.DIALECT`, so you can derive a dialect variant
+(libSQL, an older SQLite release, or application-defined functions) without forking `std`:
+
+```charmi
+import std.db.orm
+import std.db.sql
+import std.db.sqlite
+
+// Derive a dialect variant: add functions, switch features, rename for diagnostics.
+pub const LIBSQL = sqlite.Driver.DIALECT
+    .named("libSQL")
+    .with_functions(&[
+        sql.function("vector_distance_cos")
+            .arg(.Blob)
+            .arg(.Blob)
+            .returns(.Real)
+            .null_if_any_arg()
+            .with_doc("cosine distance between two vector blobs"),
+    ])
+    .with_features(&[(sql.Feature.RightJoin, true), (sql.Feature.JsonArrows, false)])
+
+pub const Driver = sqlite.Driver.with_dialect(LIBSQL)
+```
+
+Register the runtime implementation on the SQLite connection with `conn.create_function(name, nargs, callback)`:
+
+```charmi
+fn slugify(args: &sqlite.FnArgs, out: &mut sqlite.FnResult) void {
+    if args.is_null(0) { out.set_null(); return }
+    // transform args.text(0) and write out.text(..)
+}
+
+const APP = LIBSQL.with_functions(&[
+    sql.function("slugify").arg(.Text).returns(.Text).null_if_any_arg(),
+])
+const Db = orm.Database(Schema, sqlite.Driver.with_dialect(APP))
+
+var db = Db.open(alloc, ":memory:")?
+defer db.close()
+db.connection().create_function("slugify", 1, slugify)?
+```
+
+`Dialect` methods are pure compile-time transformations:
+- `.named("libSQL")`: sets the dialect name shown in errors (`"RIGHT JOIN is not in libSQL"`).
+- `.at_version(3038000)`: pins the engine version (`major * 1_000_000 + minor * 1_000 + patch`); newer
+  constructs and functions fail at their token naming both versions.
+- `.with_functions(&[..])`: adds or overrides function signatures built with `sql.function(name)` (`.arg(k)`,
+  `.optional_arg(k)`, `.variadic(k)`, `.returns(k)`, `.with_rule(r)`, `.null_if_any_arg()`,
+  `.null_if_first_arg()`, `.always_nullable()`, `.never_null()`, `.as_aggregate()`, `.from(v)`, `.with_doc(..)`).
+- `.with_features(&[(Feature.X, bool)])`: turns grammar features on or off; `.with_gates(&[..])` sets
+  version-specific gates; `.with_operators(&[..])` adds or overrides operators.
+- `sqlite.Driver.with_dialect(D)`: wraps the SQLite driver so `orm.Database(S, Driver)` checks queries, views and
+  transactions against `D`.
+
 ## Editor support
 
 The language server reads the schema the macros check against (the database type's `Tables`, the schema struct),
