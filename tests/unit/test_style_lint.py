@@ -361,6 +361,26 @@ class MatchingCompilerTests(unittest.TestCase):
                 mock.patch.object(sl, "build_dev", return_value=""):
             self.assertEqual(sl.run(ROOT, quiet=True), 1)
 
+    def test_stale_compiler_plugin_discrepancy_rechecks_with_dev_build(self) -> None:
+        stale_finding = sl.Finding("too-long-fn", "charmc/src/a.charmi", 1, "foo", value=90)
+        all_rules = set(sl.RULES)
+        calls: list[str | None] = []
+
+        def fake_collect(_root: str, cc: str | None):
+            calls.append(cc)
+            if cc == "/old":
+                return ([stale_finding], all_rules, "")
+            return ([], all_rules, "")
+
+        with mock.patch.object(sl, "find_compiler", return_value=("/old", False)), \
+                mock.patch.object(sl, "rules_changed", return_value=False), \
+                mock.patch.object(sl, "read_tsv", return_value=[]), \
+                mock.patch.object(sl, "collect", side_effect=fake_collect), \
+                mock.patch.object(sl, "build_dev", return_value="/dev") as build:
+            self.assertEqual(sl.run(ROOT, quiet=True), 0)
+        build.assert_called_once_with(ROOT)
+        self.assertEqual(calls, ["/old", "/dev"])
+
 
 if __name__ == "__main__":
     unittest.main()

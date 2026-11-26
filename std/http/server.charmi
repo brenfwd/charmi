@@ -27,6 +27,8 @@ import std.http.options.BUSY_RETRY_AFTER
 import std.http.options.BUSY_SSE_BODY
 import std.http.options.Guard
 import std.http.options.StreamSlots
+import std.http.param
+import std.http.param.Params
 import std.http.parse
 import std.http.parse.BodyKind
 import std.http.parse.ChunkScan
@@ -100,13 +102,10 @@ pub fn status_of(comptime E: type, e: &E) u16 { status.status_of(E, e) }
 // ---- requests ------------------------------------------------------------------------------------------------
 
 /// The most `{name}` segments a route can have.
-pub const MAX_PARAMS: usize = 8
+pub const MAX_PARAMS: usize = param.MAX_PARAMS
 
 /// One path parameter: the route's `{name}` and the request path's segment (raw, not percent-decoded).
-pub const Param = struct {
-    pub name: []u8,
-    pub value: []u8,
-}
+pub const Param = param.Param
 
 /// A request: views of the connection's buffer, valid while the handler runs.
 pub const Request = struct {
@@ -135,6 +134,16 @@ pub const Request = struct {
 
     /// The path segment the route's `{name}` (or `{*name}`) matched.
     pub fn param(self: &Self, name: []u8) ?[]u8 { self.params.get(name) }
+
+    /// The path segment `{name}` parsed as `T` (integers, floats, `bool`, `[]u8`, or any type with
+    /// `parse([]u8) ?Self`); `BadRequest` (400) when missing or invalid.
+    pub fn param_as(self: &Self, comptime T: type, name: []u8) HttpError!T {
+        let raw = self.param(name) ?? return Err(HttpError.BadRequest)
+        match param.parse_as(T, raw) {
+            Some(v) => Ok(v),
+            None => Err(HttpError.BadRequest),
+        }
+    }
 
     /// The raw value of the first `name=value` pair of the query (`""` for a bare `name`), not percent-decoded.
     pub fn query(self: &Self, name: []u8) ?[]u8 {
@@ -187,29 +196,6 @@ pub const Request = struct {
     /// with `Cancelled` at once on SIGINT or SIGTERM, and `stop.closed()` is a `select` arm (with `let _ = stop.recv()`).  An SSE stream has it
     /// built in (`Sse.wait`, and every `send` fails with `Stopping`).
     pub fn stop(self: &Self) Stop { Cancel { c: self.stop } }
-}
-
-// The path parameters a route matched.
-const Params = struct {
-    list: [8]Param,
-    len: usize,
-
-    fn none() Params { Params { list: [Param { name: "", value: "" }] ** 8, len: 0 } }
-
-    fn push(self: &mut Self, name: []u8, value: []u8) bool {
-        if self.len >= MAX_PARAMS { return false }
-        self.list[self.len] = Param { name: name, value: value }
-        self.len +%= 1
-        true
-    }
-
-    fn get(self: &Self, name: []u8) ?[]u8 {
-        for k in 0..self.len {
-            let p = self.list.get(k) ?? return None
-            if p.name == name { return Some(p.value) }
-        }
-        None
-    }
 }
 
 // ---- responses -----------------------------------------------------------------------------------------------
@@ -267,7 +253,33 @@ pub const Response = struct {
     }
 
     /// `*v` encoded as JSON (`std.json`'s reflection) as `application/json`.
+    /// For a single-row container (`orm.OneRow(R)`), writes the row as JSON or 404 when empty.
     pub fn json(self: &mut Self, comptime T: type, v: &T) void {
+        comptime if param.is_one_row(T) {
+            match v.get() {
+                Some(row) => self.encode_json(row),
+                None => self.not_found(),
+            }
+        } else {
+            self.encode_json(v)
+        }
+    }
+
+    /// `*v` (an optional `?R` or `orm.OneRow(R)`) encoded as JSON, or 404 Not Found when empty.
+    pub fn json_or_404(self: &mut Self, comptime T: type, v: &T) void {
+        comptime if param.is_one_row(T) {
+            self.json(T, v)
+        } else if param.is_option(T) {
+            match v {
+                Some(row) => self.encode_json(row),
+                None => self.not_found(),
+            }
+        } else {
+            @compile_error("Response.json_or_404: expected an optional (?T) or orm.OneRow(T)")
+        }
+    }
+
+    fn encode_json(self: &mut Self, comptime T: type, v: &T) void {
         var lw = ListWriter.init(self.alloc)
         var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
         let ok = json.encode(T, v, &mut w).is_ok()
@@ -275,18 +287,19 @@ pub const Response = struct {
         lw.deinit()
     }
 
+    fn not_found(self: &mut Self) void {
+        _ = self.status(404)
+        self.text("not found\n")
+    }
+
     /// An embedded file (`@embed_dir`'s `Dir.entry`): 404 for `None`, 304 when the request's `If-None-Match`
     /// names its sha256 ETag, else the bytes with `Content-Type` from the extension and the `ETag`.
     pub fn file(self: &mut Self, req: &Request, entry: ?embed.Entry) void {
-        let Some(e) = entry else {
-            _ = self.status(404)
-            self.text("not found\n")
-            return
-        }
+        let Some(e) = entry else { return self.not_found() }
         let tag = e.etag()
         let etag: []u8 = &tag
         _ = self.header("ETag", etag)
-        if req.header("if-none-match") is Some(want) and etag_listed(&e, want) {
+        if req.header("if-none-match") is Some(want) and param.etag_listed(&e, want) {
             return self.not_modified()
         }
         self.bytes(content_type_of(e.path), e.bytes)
@@ -294,7 +307,7 @@ pub const Response = struct {
 
     /// 304 Not Modified, with no body: the client's cached copy (its `If-None-Match` named this ETag) is current.
     pub fn not_modified(self: &mut Self) void {
-        _ = self.status(304)
+        self.status(304)
         self.body.clear()
     }
 
@@ -703,18 +716,6 @@ fn render_into(
     }
     if not keep_alive { out.extend_from_slice("Connection: close\r\n")? }
     out.extend_from_slice("\r\n")
-}
-
-// Whether an `If-None-Match` list (`"a", W/"b"` or `*`) names the entry.
-fn etag_listed(e: &embed.Entry, list: []u8) bool {
-    var rest = list
-    loop {
-        let comma = mem.index_of(rest, b',')
-        let tag = parse.trim_ows(rest.slice(0, comma ?? rest.len) ?? "")
-        if tag == "*" or e.etag_matches(tag) { return true }
-        let Some(c) = comma else { return false }
-        rest = rest.slice(c +% 1, rest.len) ?? ""
-    }
 }
 
 // Content types by extension, for embedded files.

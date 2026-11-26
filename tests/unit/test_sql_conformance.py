@@ -101,6 +101,15 @@ class Schema(unittest.TestCase):
     def test_not_a_table(self):
         self.assertIsNone(schema.parse_create_table("CREATE INDEX i ON t(a)"))
 
+    def test_create_view(self):
+        t = schema.parse_create_table("CREATE TABLE t3(a INTEGER, b TEXT)")
+        v = schema.parse_create_view("CREATE VIEW v3 AS SELECT a FROM t3", [("a", "INTEGER")])
+        self.assertIsNotNone(v)
+        src = schema.schema_source([t], [v])
+        self.assertIn("pub const Row_v3 = struct {", src)
+        self.assertIn("pub const View_v3 = orm.view(Row_v3, {", src)
+        self.assertIn("pub v3: View_v3,", src)
+
 
 class Oracle(unittest.TestCase):
     def test_answers_and_types(self):
