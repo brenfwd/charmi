@@ -1,8 +1,11 @@
-// std.db.orm.parse.names: column references: entry lookup, aliases, unknown-column help (a phase of std.db.orm.parse).
-//
-// The phases import each other (SQL expressions, SELECT and writes nest); names resolve lazily.
+// std.db.sql.scope: the scopes a statement's names resolve through (docs/design/sql-compiler.md "Layers"):
+// FROM entries and their relations, column keys, result-column aliases, SQLite's own tables, and the errors
+// with did-you-mean for a name none of them has.  The state is std.db.orm.core's `Parser` (`scope`, `rels`,
+// `cols`); std.db.sql.resolve binds the tree's names through these.
 
 import std.db.orm.core
+import std.db.orm.core.Entry
+import std.db.orm.core.Kind
 import std.db.orm.core.Parser
 import std.db.orm.core.Ty
 import std.db.orm.core.cat
@@ -11,13 +14,11 @@ import std.db.orm.core.emit
 import std.db.orm.core.fail
 import std.db.orm.core.nullable_of
 import std.db.orm.core.quoted
-import std.db.orm.core.tok
-import std.db.orm.core.tok_at
 import std.db.sql.lex.Tk
 import std.db.sql.lex.Tok
 import std.db.sql.lex.did_you_mean
-import std.db.sql.lex.is_punct
 import std.db.sql.lex.same_name
+import std.mem
 import std.meta.text
 
 /// The column key of column `i` (of `p.cols`) read through FROM entry `e`: a self-join reads one column
@@ -76,37 +77,6 @@ pub fn use_alias(p: &mut Parser, o: usize) Ty {
     }
     p.last_ref = None
     p.outs[o].ty
-}
-
-/// A column written `name` or `alias.name` at `p.pos`; moves past it.  An unqualified name is looked up in
-/// the innermost SELECT that has it, and must be in one of its FROM entries only.
-pub fn column_ref(p: &mut Parser) Ty {
-    let t = tok(p)
-    if is_punct(tok_at(p, 1), ".") and tok_at(p, 2).k == Tk.Word {
-        let col = tok_at(p, 2)
-        p.pos += 3
-        let e = qualified_entry(p, t)
-        let i = entry_col(p, e, col.text) ?? {
-            let r = p.scope[e].rel
-            let names = rel_names(p, r)
-            fail(
-                col.span,
-                cat("`", t.text, cat("` has no column `", col.text, "`")),
-                did_you_mean(col.text, names[0..min_len(p.rels[r].count, 64)]),
-            )
-        }
-        return use_col(p, e, i)
-    }
-    p.pos += 1
-    if p.alias_first_choice {
-        if find_alias(p, t.text) is Some(o) { return use_alias(p, o) }
-    }
-    if unqualified_entry(p, t) is Some(e) {
-        let i = entry_col(p, e, t.text) ?? 0
-        return use_col(p, e, i)
-    }
-    if find_alias(p, t.text) is Some(o) { return use_alias(p, o) }
-    unknown_column(p, t)
 }
 
 pub fn qualified_entry(p: &Parser, t: Tok) usize {
@@ -188,4 +158,138 @@ pub fn unknown_column(p: &Parser, t: Tok) never {
         cat("no column `", t.text, cat("` ", where_, "")),
         did_you_mean(t.text, names[0..k]),
     )
+}
+
+/// A column of a table SQLite keeps: `sqlite_master`, a `pragma_*` table.
+pub const SysCol = struct { pub name: []u8, pub kind: Kind, pub nullable: bool }
+
+fn sys_col(name: []u8, kind: Kind, nullable: bool) SysCol {
+    SysCol { name: name, kind: kind, nullable: nullable }
+}
+
+/// A table SQLite keeps, read like a schema table (read-only): `arg` when it is a function of a table name.
+pub const System = struct { pub name: []u8, pub arg: bool, pub cols: []SysCol }
+
+const SYSTEM = [
+    System {
+        name: "SQLITE_MASTER",
+        arg: false,
+        cols: &[
+            sys_col("type", Kind.Text, false),
+            sys_col("name", Kind.Text, false),
+            sys_col("tbl_name", Kind.Text, false),
+            sys_col("rootpage", Kind.Int, true),
+            sys_col("sql", Kind.Text, true),
+        ],
+    },
+    System {
+        name: "SQLITE_SCHEMA",
+        arg: false,
+        cols: &[
+            sys_col("type", Kind.Text, false),
+            sys_col("name", Kind.Text, false),
+            sys_col("tbl_name", Kind.Text, false),
+            sys_col("rootpage", Kind.Int, true),
+            sys_col("sql", Kind.Text, true),
+        ],
+    },
+    System {
+        name: "PRAGMA_TABLE_INFO",
+        arg: true,
+        cols: &[
+            sys_col("cid", Kind.Int, false),
+            sys_col("name", Kind.Text, false),
+            sys_col("type", Kind.Text, false),
+            sys_col("notnull", Kind.Bool, false),
+            sys_col("dflt_value", Kind.Text, true),
+            sys_col("pk", Kind.Int, false),
+        ],
+    },
+    System {
+        name: "PRAGMA_INDEX_LIST",
+        arg: true,
+        cols: &[
+            sys_col("seq", Kind.Int, false),
+            sys_col("name", Kind.Text, false),
+            sys_col("unique", Kind.Bool, false),
+            sys_col("origin", Kind.Text, false),
+            sys_col("partial", Kind.Bool, false),
+        ],
+    },
+    System {
+        name: "PRAGMA_DATA_VERSION",
+        arg: false,
+        cols: &[sys_col("data_version", Kind.Int, false)]
+    },
+    System {
+        name: "PRAGMA_USER_VERSION",
+        arg: false,
+        cols: &[sys_col("user_version", Kind.Int, false)]
+    },
+]
+
+pub fn find_system(t: Tok) ?System {
+    if t.k != Tk.Word { return None }
+    for s in SYSTEM { if mem.eql(t.up, s.name) { return Some(s) } }
+    None
+}
+
+pub fn push_entry(
+    p: &mut Parser,
+    rel: usize,
+    alias: []u8,
+    nullable: bool,
+    qualified_only: bool,
+    at: Span,
+) {
+    for e in 0..p.nscope {
+        if alias.len > 0 and p.scope[e].level == p.level and same_name(p.scope[e].alias, alias) {
+            fail(
+                at,
+                cat("`", alias, "` is already a table of this query"),
+                "give one of them another name: `AS other`",
+            )
+        }
+    }
+    if p.nscope >= core.MAX_SCOPE { fail(at, "too many tables in FROM", "") }
+    let prefix = if alias.len == 0 { "" } else { text.concat(quoted(alias), ".") }
+    p.scope[p.nscope] = Entry {
+        rel: rel,
+        alias: alias,
+        prefix: prefix,
+        nullable: nullable,
+        level: p.level,
+        qualified_only: qualified_only
+    }
+    p.nscope += 1
+}
+
+/// The relation a FROM item names: a CTE (the latest of that name), else a table or view of the schema.
+pub fn find_rel(p: &Parser, t: Tok) usize {
+    var r = p.nrels
+    while r > p.schema.tables.len {
+        r -= 1
+        if p.rels[r].name.len > 0 and same_name(p.rels[r].name, t.text) {
+            if p.rels[r].pending and p.rels[r].count == 0 {
+                fail(
+                    t.span,
+                    cat("`", t.text, "` is defined by this query"),
+                    "a recursive CTE reads itself after `UNION ALL`, in the second SELECT",
+                )
+            }
+            return r
+        }
+    }
+    for i in 0..p.schema.tables.len { if same_name(p.schema.tables[i].name, t.text) { return i } }
+    var names: [64][]u8 = [""] ** 64
+    var k: usize = 0
+    for i in 0..p.nrels {
+        if p.rels[i].name.len > 0 and
+            (i < p.schema.tables.len or not p.rels[i].pending) and
+            k < 64 {
+            names[k] = p.rels[i].name
+            k += 1
+        }
+    }
+    fail(t.span, cat("no table `", t.text, "` in the schema"), did_you_mean(t.text, names[0..k]))
 }

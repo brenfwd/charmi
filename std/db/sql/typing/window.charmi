@@ -13,27 +13,20 @@ import std.db.orm.core.emit
 import std.db.orm.core.fail
 import std.db.orm.core.quoted
 import std.db.orm.core.scalar
-import std.db.orm.parse.types.settle_kind
-import std.db.orm.parse.types.type_text
-import std.db.orm.parse.window.CURRENT_ROW
-import std.db.orm.parse.window.OFFSET_FOLLOWING
-import std.db.orm.parse.window.OFFSET_PRECEDING
-import std.db.orm.parse.window.Ordering
-import std.db.orm.parse.window.UNBOUNDED_FOLLOWING
-import std.db.orm.parse.window.UNBOUNDED_PRECEDING
-import std.db.orm.parse.window.check_bounds
-import std.db.orm.parse.window.check_range_ordering
-import std.db.orm.parse.window.find_win
 import std.db.sql.ast
 import std.db.sql.ast.Ast
 import std.db.sql.ast.NONE
 import std.db.sql.ast.NodeKind
 import std.db.sql.ast.Op
+import std.db.sql.lex.Tok
+import std.db.sql.lex.did_you_mean
 import std.db.sql.lex.same_name
 import std.db.sql.typing.at
 import std.db.sql.typing.expr
 import std.db.sql.typing.first
 import std.db.sql.typing.resume
+import std.db.sql.typing.rules.settle_kind
+import std.db.sql.typing.rules.type_text
 import std.db.sql.typing.select
 import std.db.sql.typing.set_aside
 import std.db.sql.typing.tok_before
@@ -275,4 +268,109 @@ pub fn window_clause(p: &mut Parser, t: Ast, head: usize) []u8 {
         p.nwins += 1
     }
     resume(p, saved)
+}
+
+// ---------------------------------------------------------------------------
+// Frames and named windows
+
+/// A frame bound's place in the order SQLite requires a frame's start not to come after its end in.
+pub const UNBOUNDED_PRECEDING: usize = 0
+
+pub const OFFSET_PRECEDING: usize = 1
+
+pub const CURRENT_ROW: usize = 2
+
+pub const OFFSET_FOLLOWING: usize = 3
+
+pub const UNBOUNDED_FOLLOWING: usize = 4
+
+pub const WINDOW_HELP: []u8 =
+    "write `OVER (PARTITION BY .. ORDER BY ..)`, or `OVER w` with `WINDOW w AS (..)` after HAVING"
+
+/// A window function may be read here: not in WHERE, ON, GROUP BY, HAVING, FILTER, LIMIT or a window's own
+/// definition, which SQLite evaluates before (or apart from) the windows.
+pub fn window_allowed_here(p: &Parser, name: Tok) {
+    let place = if p.no_aggregates.len > 0 { p.no_aggregates } else { p.no_windows }
+    if place.len == 0 { return }
+    fail(
+        name.span,
+        text.concat("a window function cannot be used in ", place),
+        "compute it in a subquery or CTE (`WITH r AS (SELECT .., rank() OVER (..) AS rnk ..)`), then filter that",
+    )
+}
+
+/// What a window's ORDER BY gives its frame: how many terms (a RANGE offset needs one) and the first one's type
+/// (what a RANGE offset measures).  A base window's ORDER BY counts as one term.
+pub const Ordering = struct { pub terms: usize, pub first: Ty }
+
+/// SQLite's order of bounds: a frame's start does not come after its end, nor at either unbounded edge's wrong side.
+pub fn check_bounds(start: usize, start_at: Span, end: usize, end_at: Span) {
+    if start == UNBOUNDED_FOLLOWING {
+        fail(
+            start_at,
+            "a frame cannot start at UNBOUNDED FOLLOWING",
+            "start it at CURRENT ROW or `n FOLLOWING`",
+        )
+    }
+    if end == UNBOUNDED_PRECEDING {
+        fail(
+            end_at,
+            "a frame cannot end at UNBOUNDED PRECEDING",
+            "end it at CURRENT ROW or `n PRECEDING`",
+        )
+    }
+    if start > end {
+        fail(
+            end_at,
+            "this frame ends before it starts",
+            "order the bounds: UNBOUNDED PRECEDING, n PRECEDING, CURRENT ROW, n FOLLOWING, UNBOUNDED FOLLOWING",
+        )
+    }
+}
+
+/// A RANGE offset measures from the window's one ORDER BY value, a number.
+pub fn check_range_ordering(p: &Parser, t: Tok, ordering: Ordering) {
+    if ordering.terms != 1 {
+        fail(
+            t.span,
+            text.fmt(
+                "a RANGE offset measures from the window's one ORDER BY value, and it orders by {} terms",
+                ordering.terms,
+            ),
+            "order the window by one value, or count rows with `ROWS`",
+        )
+    }
+    if ordering.first.kind == Kind.Text {
+        fail(
+            t.span,
+            text.concat(
+                "a RANGE offset measures numbers, and the window orders by ",
+                type_text(p, ordering.first),
+            ),
+            "count rows with `ROWS`",
+        )
+    }
+}
+
+/// This SELECT defines a window named `t`.
+fn has_win(p: &Parser, t: Tok) bool {
+    for i in p.win_first..p.nwins { if same_name(p.wins[i].name, t.text) { return true } }
+    false
+}
+
+/// The window this SELECT defines as `name` (`WINDOW name AS (..)`).
+pub fn find_win(p: &Parser, t: Tok) Win {
+    for i in p.win_first..p.nwins { if same_name(p.wins[i].name, t.text) { return p.wins[i] } }
+    var names: [16][]u8 = [""] ** 16
+    var k: usize = 0
+    for i in p.win_first..p.nwins {
+        names[k] = p.wins[i].name
+        k += 1
+    }
+    let help = if k == 0 {
+        "define it after HAVING: `WINDOW w AS (ORDER BY ..)`, or write the window in place: `OVER (ORDER BY ..)`"
+    } else {
+        did_you_mean(t.text, names[0..k])
+    }
+    fail(t.span, cat("no window `", t.text, "` in this SELECT"), help)
 }
