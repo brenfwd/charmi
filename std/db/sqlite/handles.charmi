@@ -1,0 +1,368 @@
+// std.db.sqlite.handles: process-wide generation-checked handle table for `std.db.sqlite`.
+// Maps copyable or unborrowed SQLite handles (`Conn`, `Stmt`/`Prepared`, `Blob`, and `Tx`/`Savepoint` via
+// their `Conn`) to `(slot, gen)` pairs so stale handles after cache eviction, `clear_cache`, `Prepared.close`
+// or `Conn.close` fail with `Error.Invalid` instead of touching freed memory.
+
+import std.db
+import std.heap
+import std.sys
+import std.testing
+
+@intrinsic("heap.process_state")
+fn process_state() *mut u8
+
+// Header bytes 9224..9264 of `heap.process_state()` sit after `std.sys`'s parking lot (1024..9220) and before
+// `std.heap.gpa`'s `NEXT_STRIPE_AT` (10176).  The heap-allocated slot array is freed whenever `live` reaches
+// 0, so closed programs leave no allocations behind.
+const HANDLE_LOCK_AT: usize = 9224
+const HANDLE_PTR_AT: usize = 9232
+const HANDLE_CAP_AT: usize = 9240
+const HANDLE_LIVE_AT: usize = 9248
+const HANDLE_GEN_AT: usize = 9256
+const HANDLE_INITIAL_CAP: usize = 16
+
+pub(package) const KIND_FREE: u8 = 0
+pub(package) const KIND_CONN: u8 = 1
+pub(package) const KIND_STMT: u8 = 2
+pub(package) const KIND_BLOB: u8 = 3
+
+pub(package) const Handle = struct {
+    pub slot: u32,
+    pub gen: u64,
+}
+
+pub(package) const HandleLive = struct {
+    pub ptr: usize,
+    pub h: usize,
+}
+
+pub(package) const ClosedChild = struct {
+    pub kind: u8,
+    pub ptr: usize,
+}
+
+const HandleSlot = struct {
+    kind: u8,
+    ptr: usize,
+    conn_h: usize,
+    conn_gen: u64,
+    gen: u64,
+    active: u32,
+    closing: bool,
+    bound: bool,
+}
+
+fn empty_slot() HandleSlot {
+    HandleSlot {
+        kind: KIND_FREE,
+        ptr: 0,
+        conn_h: 0,
+        conn_gen: 0,
+        gen: 0,
+        active: 0,
+        closing: false,
+        bound: false,
+    }
+}
+
+fn handle_lock() *mut u32 {
+    // SAFETY: byte 9224 is 4-aligned inside the 16 KiB `heap.process_state()` global.
+    unsafe { @bit_cast(*mut u32, process_state().add(HANDLE_LOCK_AT)) }
+}
+
+fn handle_word(at: usize) *mut usize {
+    // SAFETY: `at` is one of the 8-aligned `HANDLE_*_AT` offsets inside `heap.process_state()`.
+    unsafe { @bit_cast(*mut usize, process_state().add(at)) }
+}
+
+fn handle_gen_word() *mut u64 {
+    // SAFETY: byte 9256 is 8-aligned inside `heap.process_state()`.
+    unsafe { @bit_cast(*mut u64, process_state().add(HANDLE_GEN_AT)) }
+}
+
+// SAFETY: `ptr` is the live `HandleSlot` array of length `cap`, `idx < cap`, and `handle_lock` is held.
+unsafe fn slot_at(ptr: usize, idx: usize) *mut HandleSlot {
+    unsafe { @bit_cast(*mut HandleSlot, ptr).add(idx) }
+}
+
+// Grows the handle table, returning the new base address or 0 on OOM.
+// SAFETY: `handle_lock` is held.
+unsafe fn grow_table(old_ptr: usize, old_cap: usize) usize {
+    let new_cap = if old_cap == 0 { HANDLE_INITIAL_CAP } else { old_cap *% 2 }
+    if new_cap <= old_cap or new_cap > (u32.MAX as usize) { return 0 }
+    let mem_ptr = match heap.process().alloc(HandleSlot, new_cap) {
+        Ok(p) => p,
+        Err(_) => return 0,
+    }
+    var i: usize = 0
+    while i < old_cap {
+        // SAFETY: `old_ptr` has `old_cap` initialized slots and `mem_ptr` has `new_cap`.
+        unsafe { mem_ptr.add(i).write(slot_at(old_ptr, i).read()) }
+        i += 1
+    }
+    while i < new_cap {
+        // SAFETY: `i < new_cap`.
+        unsafe { mem_ptr.add(i).write(empty_slot()) }
+        i += 1
+    }
+    if old_ptr != 0 {
+        // SAFETY: `old_ptr` was allocated with `heap.process().alloc(HandleSlot, old_cap)`.
+        unsafe { heap.process().free(HandleSlot, @bit_cast(*mut HandleSlot, old_ptr), old_cap) }
+    }
+    let addr = unsafe { @bit_cast(usize, mem_ptr) }
+    unsafe {
+        handle_word(HANDLE_PTR_AT).write(addr)
+        handle_word(HANDLE_CAP_AT).write(new_cap)
+    }
+    addr
+}
+
+// Frees the backing slot array when no handles remain live.
+// SAFETY: `handle_lock` is held.
+unsafe fn maybe_free_table() void {
+    unsafe {
+        if handle_word(HANDLE_LIVE_AT).read() == 0 {
+            let ptr = handle_word(HANDLE_PTR_AT).read()
+            let cap = handle_word(HANDLE_CAP_AT).read()
+            if ptr != 0 {
+                handle_word(HANDLE_PTR_AT).write(0)
+                handle_word(HANDLE_CAP_AT).write(0)
+                heap.process().free(HandleSlot, @bit_cast(*mut HandleSlot, ptr), cap)
+            }
+        }
+    }
+}
+
+/// Registers a live SQLite handle (`KIND_CONN`, `KIND_STMT`, or `KIND_BLOB`).
+pub(package) fn register(kind: u8, raw_ptr: usize, conn_h: usize, conn_gen: u64) db.Error!Handle {
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        var ptr = handle_word(HANDLE_PTR_AT).read()
+        var cap = handle_word(HANDLE_CAP_AT).read()
+        var found: usize = cap
+        var i: usize = 0
+        while i < cap {
+            if (*slot_at(ptr, i)).kind == KIND_FREE {
+                found = i
+                break
+            }
+            i += 1
+        }
+        if found == cap {
+            let grown = grow_table(ptr, cap)
+            if grown == 0 {
+                sys.unlock_word(handle_lock())
+                return Err(db.Error.OutOfMemory)
+            }
+            ptr = grown
+            found = cap
+        }
+        let slot = u32.try_from(found) ?? {
+            sys.unlock_word(handle_lock())
+            return Err(db.Error.OutOfMemory)
+        }
+        var next_gen = handle_gen_word().read() +% 1
+        if next_gen == 0 { next_gen = 1 }
+        handle_gen_word().write(next_gen)
+        let owner_gen = if kind == KIND_CONN { next_gen } else { conn_gen }
+        slot_at(ptr, found).write(HandleSlot {
+            kind: kind,
+            ptr: raw_ptr,
+            conn_h: conn_h,
+            conn_gen: owner_gen,
+            gen: next_gen,
+            active: 0,
+            closing: false,
+            bound: false,
+        })
+        handle_word(HANDLE_LIVE_AT).write(handle_word(HANDLE_LIVE_AT).read() +% 1)
+        sys.unlock_word(handle_lock())
+        Ok(Handle { slot: slot, gen: next_gen })
+    }
+}
+
+/// Acquires a live handle of `kind` for the duration of one SQLite call; pair with `release`.
+pub(package) fn acquire(h: Handle, kind: u8) ?HandleLive {
+    if h.gen == 0 { return None }
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        let ptr = handle_word(HANDLE_PTR_AT).read()
+        let cap = handle_word(HANDLE_CAP_AT).read()
+        let idx = h.slot as usize
+        if ptr == 0 or idx >= cap {
+            sys.unlock_word(handle_lock())
+            return None
+        }
+        let e = slot_at(ptr, idx)
+        if (*e).kind != kind or (*e).gen != h.gen or (*e).closing {
+            sys.unlock_word(handle_lock())
+            return None
+        }
+        (*e).active +%= 1
+        let out = HandleLive { ptr: (*e).ptr, h: (*e).conn_h }
+        sys.unlock_word(handle_lock())
+        Some(out)
+    }
+}
+
+/// Acquires a live statement only if `bound` is false; returns `None` if dead, or `(true, 0)` if bound,
+/// or `(false, raw_ptr)` with `active` incremented (caller must call `release`).
+pub(package) fn check_bound_or_acquire(h: Handle) (bool, usize) {
+    if h.gen == 0 { return (false, 0) }
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        let ptr = handle_word(HANDLE_PTR_AT).read()
+        let cap = handle_word(HANDLE_CAP_AT).read()
+        let idx = h.slot as usize
+        if ptr == 0 or idx >= cap {
+            sys.unlock_word(handle_lock())
+            return (false, 0)
+        }
+        let e = slot_at(ptr, idx)
+        if (*e).kind != KIND_STMT or (*e).gen != h.gen or (*e).closing {
+            sys.unlock_word(handle_lock())
+            return (false, 0)
+        }
+        if (*e).bound {
+            sys.unlock_word(handle_lock())
+            return (true, 0)
+        }
+        (*e).active +%= 1
+        let raw = (*e).ptr
+        sys.unlock_word(handle_lock())
+        (false, raw)
+    }
+}
+
+/// Releases a handle acquired by `acquire` or `check_bound_or_acquire`.
+pub(package) fn release(slot: u32) void {
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        let ptr = handle_word(HANDLE_PTR_AT).read()
+        let cap = handle_word(HANDLE_CAP_AT).read()
+        let idx = slot as usize
+        if ptr != 0 and idx < cap {
+            let e = slot_at(ptr, idx)
+            if (*e).active > 0 { (*e).active -%= 1 }
+        }
+        sys.unlock_word(handle_lock())
+    }
+}
+
+/// Marks a live statement slot as having active bindings (or cleared).
+pub(package) fn set_bound(h: Handle, bound: bool) void {
+    if h.gen == 0 { return }
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        let ptr = handle_word(HANDLE_PTR_AT).read()
+        let cap = handle_word(HANDLE_CAP_AT).read()
+        let idx = h.slot as usize
+        if ptr != 0 and idx < cap {
+            let e = slot_at(ptr, idx)
+            if (*e).kind == KIND_STMT and (*e).gen == h.gen and not (*e).closing {
+                (*e).bound = bound
+            }
+        }
+        sys.unlock_word(handle_lock())
+    }
+}
+
+// Marks slot `idx` closing, waits until every in-flight call on it finishes (`active == 0`), clears the slot,
+// and returns its `(ptr, conn_h)`.  Unlocks `handle_lock` before returning.
+// SAFETY: `handle_lock` is held, `ptr != 0`, `idx < cap`, and slot `idx` is live and not yet closing.
+unsafe fn close_slot_locked(idx: usize) HandleLive {
+    unsafe {
+        var ptr = handle_word(HANDLE_PTR_AT).read()
+        var e = slot_at(ptr, idx)
+        (*e).closing = true
+        (*e).gen = 0
+        loop {
+            if (*e).active == 0 { break }
+            sys.unlock_word(handle_lock())
+            sys.yield_now()
+            sys.lock_word(handle_lock())
+            ptr = handle_word(HANDLE_PTR_AT).read()
+            e = slot_at(ptr, idx)
+        }
+        let out = HandleLive { ptr: (*e).ptr, h: (*e).conn_h }
+        e.write(empty_slot())
+        handle_word(HANDLE_LIVE_AT).write(handle_word(HANDLE_LIVE_AT).read() -% 1)
+        maybe_free_table()
+        sys.unlock_word(handle_lock())
+        out
+    }
+}
+
+/// Invalidates `h` of `kind`, waits for any in-flight call to finish, and returns its `(ptr, conn_h)`.
+pub(package) fn close_handle(h: Handle, kind: u8) ?HandleLive {
+    if h.gen == 0 { return None }
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        let ptr = handle_word(HANDLE_PTR_AT).read()
+        let cap = handle_word(HANDLE_CAP_AT).read()
+        let idx = h.slot as usize
+        if ptr == 0 or idx >= cap {
+            sys.unlock_word(handle_lock())
+            return None
+        }
+        let e = slot_at(ptr, idx)
+        if (*e).kind != kind or (*e).gen != h.gen or (*e).closing {
+            sys.unlock_word(handle_lock())
+            return None
+        }
+        Some(close_slot_locked(idx))
+    }
+}
+
+/// Claims and closes one remaining child slot (`KIND_STMT` or `KIND_BLOB`) owned by `conn_gen`, waiting for
+/// `active == 0`.  Returns `None` once no child slots remain.
+pub(package) fn close_next_child(conn_gen: u64) ?ClosedChild {
+    if conn_gen == 0 { return None }
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        let ptr = handle_word(HANDLE_PTR_AT).read()
+        let cap = handle_word(HANDLE_CAP_AT).read()
+        var i: usize = 0
+        while i < cap {
+            let e = slot_at(ptr, i)
+            if (*e).kind != KIND_FREE and (*e).conn_gen == conn_gen and not (*e).closing {
+                let kind = (*e).kind
+                let live = close_slot_locked(i)
+                return Some(ClosedChild { kind: kind, ptr: live.ptr })
+            }
+            i += 1
+        }
+        sys.unlock_word(handle_lock())
+        None
+    }
+}
+
+test "handle table registers, checks generation, tracks bound, and closes children" {
+    let c = register(KIND_CONN, 100, 100, 0)?
+    let s = register(KIND_STMT, 200, 100, c.gen)?
+    let b = register(KIND_BLOB, 300, 100, c.gen)?
+    let live_s = acquire(s, KIND_STMT) ?? return Err(testing.fail("stmt must be live"))
+    testing.expect(live_s.ptr == 200 and live_s.h == 100)?
+    release(s.slot)
+    set_bound(s, true)
+    let (bound, _) = check_bound_or_acquire(s)
+    testing.expect(bound)?
+    set_bound(s, false)
+    let (bound2, raw) = check_bound_or_acquire(s)
+    testing.expect(not bound2 and raw == 200)?
+    release(s.slot)
+    let _ = close_handle(c, KIND_CONN)
+    testing.expect(acquire(c, KIND_CONN) is None)?
+    var closed: usize = 0
+    while close_next_child(c.gen) is Some(_) { closed +%= 1 }
+    testing.expect(closed == 2)?
+    testing.expect(acquire(s, KIND_STMT) is None)?
+    testing.expect(acquire(b, KIND_BLOB) is None)?
+}

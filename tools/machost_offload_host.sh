@@ -48,6 +48,7 @@ cd "$O/$lane" || { echo "offload: REFUSED no lane directory"; exit 3; }
 command -v systemd-run > /dev/null || export CHARMI_BOOTSTRAP_SCOPE=
 echo "offload: building charmc"
 if ! timeout "$tmo" uv run -q python tests/charmc/wasm_build.py > .offload-build.log 2>&1 < /dev/null; then
+    grep -v '^ *$' .offload-build.log | tail -15 | sed 's/^/offload-build: /'
     echo "offload: REFUSED the charmc build failed on $(hostname -s): $(grep -v '^ *$' .offload-build.log | tail -1)"
     exit 3
 fi

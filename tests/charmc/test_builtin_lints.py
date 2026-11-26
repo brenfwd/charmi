@@ -183,8 +183,8 @@ class SettingsTests(Tmp):
         src = "fn g() void {}\n\nfn long() void {\n" + body + "}\n\npub fn main() void {}\n"
         self.assertEqual(finding_rules(run(["--check", "src"], self.package("", src)).stderr), [])
         r = run(["--check", "src"], self.package("[fmt.limits]\nfn-lines = 5\n", src))
-        self.assertIn("src/main.charmi:3:4: warning[too-long-fn]: this function is 8 lines long, blank and comment "
-                      "lines not counted (the limit is 5)\n", r.stderr)
+        self.assertIn("src/main.charmi:3:4: warning[too-long-fn]: this function is 8 lines long (blank and comment "
+                      "lines not counted; a dispatch `match` counts 3) (the limit is 5)\n", r.stderr)
         bad = run(["--check", "src"], self.package("[fmt.limits]\nfn-lines = 0\nnope = 3\n", src))
         self.assertEqual(bad.returncode, 2)
         self.assertIn("`fmt.limits.fn-lines` must be a whole number from 1", bad.stderr)
