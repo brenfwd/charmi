@@ -681,10 +681,37 @@ def write_baseline(root: str, rows: list[Row]) -> None:
             fh.write(f"{r.rule}\t{r.path}\t{r.item}" + (f"\t{r.value}" if r.rule in MEASURED else "") + "\n")
 
 
-def find_compiler(root: str) -> str:
+def find_compiler(root: str) -> tuple[str, bool]:
+    """preflight's cached compiler and whether it is this tree's."""
     import preflight  # the same compiler preflight formats with
 
-    return preflight.find_cached_compiler(root)[0]
+    return preflight.find_cached_compiler(root)
+
+
+def rules_changed(root: str) -> bool:
+    """Whether this lane changes the built-in rules or the fmt code (a compiler of another tree then judges
+    differently from the one the gate builds)."""
+    import preflight
+
+    return any(p.startswith("charmc/src/fmt/") for p in preflight.changed_files("", root))
+
+
+def build_dev(root: str) -> str:
+    """This tree's build/dev/charmc (`./x dev`), or "" when the build failed."""
+    done = subprocess.run(["sh", os.path.join(root, "tools", "coord", "devbuild.sh")], cwd=root,
+                          capture_output=True, text=True, check=False)
+    cc = os.path.join(root, "build", "dev", "charmc")
+    return cc if done.returncode == 0 and os.path.isfile(cc) else ""
+
+
+def matching_compiler(root: str, cc: str, current: bool, why: str) -> str:
+    """`cc` when it judges as this tree's would; else this tree's dev compiler, built now; "" when that fails.  The
+    measured rules never go unchecked: a compiler without them (NO_MEASURES), or one of another tree while the lane
+    changes the rules, is replaced, not skipped."""
+    if why != NO_MEASURES and (current or not rules_changed(root)):
+        return cc
+    print("style-lint: the cached compiler does not judge as this tree's does; building one (./x dev)", file=sys.stderr)
+    return build_dev(root)
 
 
 def collect(root: str, cc: str | None) -> tuple[list[Finding], set[str], str]:
@@ -702,10 +729,12 @@ def collect(root: str, cc: str | None) -> tuple[list[Finding], set[str], str]:
     return [f for f in found if in_scope(f) and not allowed(f, allow)], ran, why
 
 
-def compare(found: list[Finding], baseline: list[Row], ran: set[str]) -> tuple[list[Finding], list[Row]]:
+def compare(found: list[Finding], baseline: list[Row], ran: set[str],
+            defined=lambda row: False) -> tuple[list[Finding], list[Row], list[Row]]:
     """The findings the baseline does not hold, and the baseline rows (of rules that ran) nothing matches.  A row
     is matched by rule, file and item; then a finding left over takes a row left over of the same rule and item in
-    another file (a function that moved keeps its row)."""
+    another file (a function that moved keeps its row) unless `defined(row)`: its file still defines the item, so
+    the item did not move (a same-named new offender must not take a fixed function's row)."""
     left = collections.Counter(Row(r.rule, r.path, r.item) for r in baseline if r.rule in ran)
     measure = {Row(r.rule, r.path, r.item): r.value for r in baseline}
     unmatched = []
@@ -722,7 +751,8 @@ def compare(found: list[Finding], baseline: list[Row], ran: set[str]) -> tuple[l
         else:
             unmatched.append(f)
     for f in unmatched:
-        moved = next((r for r in left if left[r] > 0 and (r.rule, r.item) == (f.rule, f.item)), None)
+        moved = next((r for r in left if left[r] > 0 and (r.rule, r.item) == (f.rule, f.item) and not defined(r)),
+                     None)
         if moved is None or (f.rule in MEASURED and f.value > measure[moved]):
             new.append(f)
         else:
@@ -734,6 +764,16 @@ def compare(found: list[Finding], baseline: list[Row], ran: set[str]) -> tuple[l
             left[row] -= 1
             stale.append(r)
     return new, stale, lowered
+
+
+def still_defines(root: str, row: Row) -> bool:
+    """Whether the row's file still has a function named like its item."""
+    name = row.item.split(".")[-1].split("=")[0]
+    try:
+        with open(os.path.join(root, row.path), encoding="utf-8", errors="replace") as fh:
+            return re.search(rf"\bfn {re.escape(name)}\b", fh.read()) is not None
+    except OSError:
+        return False
 
 
 def describe(f: Finding) -> str:
@@ -831,9 +871,17 @@ def fix_script(root: str, found: list[Finding]) -> str:
 def run(root: str = ROOT, update: bool = False, init: bool = False, quiet: bool = False, cc: str | None = None,
         fix: str | None = None) -> int:
     if cc is None:
-        cc = find_compiler(root)
-    found, ran, why = collect(root, cc)
-    unran = set(RULES) - ran - (set(MEASURED) if why == NO_MEASURES else set())
+        cc, current = find_compiler(root)
+        found, ran, why = collect(root, cc)
+        if cc:
+            cc = matching_compiler(root, cc, current, why)
+            if not cc:
+                print("style-lint: FAIL: no compiler of this tree to run the rules with: `./x dev` failed", file=sys.stderr)
+                return 1
+            found, ran, why = collect(root, cc)
+    else:
+        found, ran, why = collect(root, cc)
+    unran = set(RULES) - ran
     if unran:
         if cc:  # a compiler is there, so a plugin that cannot run is a broken setup, not a reason to pass
             print(f"style-lint: FAIL: the fmt plugin rules ({PLUGIN}) could not run: {why}", file=sys.stderr)
@@ -848,7 +896,7 @@ def run(root: str = ROOT, update: bool = False, init: bool = False, quiet: bool 
         write_baseline(root, [Row(f.rule, f.path, f.item, f.value) for f in found])
         print(f"style-lint: baseline written ({len(found)} rows)")
         return 0
-    new, stale, lowered = compare(found, baseline, ran)
+    new, stale, lowered = compare(found, baseline, ran, lambda row: still_defines(root, row))
     if update and (stale or lowered):
         gone = collections.Counter(stale)
         lower = {Row(r.rule, r.path, r.item): r for r in lowered}
