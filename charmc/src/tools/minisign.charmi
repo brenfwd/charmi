@@ -29,6 +29,10 @@ const TRUSTED_PREFIX: []u8 = "trusted comment: "
 
 const PUB_BIN_LEN: usize = 42  // alg(2) + key_id(8) + pk(32)
 const SEC_BIN_LEN: usize = 158  // alg(2) + kdf(2) + cksum(2) + salt(32) + ops(8) + mem(8) + body(104)
+// Offsets of the two-byte algorithm tags in a secret key file's binary header.
+const SEC_SIG_ALG_AT: usize = 0
+const SEC_KDF_ALG_AT: usize = 2
+const SEC_CKSUM_ALG_AT: usize = 4
 const SEC_BODY_OFFSET: usize = 54
 const SEC_BODY_LEN: usize = 104  // key_id(8) + sk(64) + chk(32)
 const SIG_BIN_LEN: usize = 74  // alg(2) + key_id(8) + sig(64)
@@ -49,24 +53,24 @@ const HEX_UPPER: []u8 = "0123456789ABCDEF"
 pub const MinisignError = enum {
     InvalidFormat,
     UnsupportedAlgorithm,
-    BadPassphrase,
+    InvalidPassphrase,
     KeyIdMismatch,
-    BadSignature,
-    BadGlobalSignature,
+    InvalidSignature,
+    InvalidGlobalSignature,
     Crypto,
-    Alloc,
+    OutOfMemory,
 
     /// Human-readable description for CLI diagnostics.
     pub fn message(self: Self) []u8 {
         match self {
             .InvalidFormat => "invalid minisign file format",
             .UnsupportedAlgorithm => "unsupported minisign algorithm or KDF parameters",
-            .BadPassphrase => "wrong passphrase for signing key",
+            .InvalidPassphrase => "wrong passphrase for signing key",
             .KeyIdMismatch => "signature key ID does not match the public key",
-            .BadSignature => "signature does not match the file contents",
-            .BadGlobalSignature => "trusted comment signature is invalid",
+            .InvalidSignature => "signature does not match the file contents",
+            .InvalidGlobalSignature => "trusted comment signature is invalid",
             .Crypto => "cryptographic operation failed",
-            .Alloc => "out of memory",
+            .OutOfMemory => "out of memory",
         }
     }
 }
@@ -81,14 +85,14 @@ pub const PublicKey = struct {
         var pos: usize = 0
         let first = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
         if not mem.starts_with(first, UNTRUSTED_PREFIX) { return Err(.InvalidFormat) }
-        let b64 = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
-        PublicKey.parse_base64(alloc, b64)
+        let base64_line = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
+        PublicKey.parse_base64(alloc, base64_line)
     }
 
     /// Parses a raw base64 minisign public key string (as passed to `--public-key` / `minisign -P`).
-    pub fn parse_base64(alloc: mem.Allocator, b64: []u8) MinisignError!PublicKey {
+    pub fn parse_base64(alloc: mem.Allocator, base64_line: []u8) MinisignError!PublicKey {
         defer var raw = List(u8).init(alloc)
-        decode_b64(trim_line(b64), &mut raw)?
+        decode_b64(trim_line(base64_line), &mut raw)?
         let bytes = raw.as_slice()
         if bytes.len != PUB_BIN_LEN { return Err(.InvalidFormat) }
         if not eq2(bytes, 0, &SIG_ALG_LEGACY) { return Err(.UnsupportedAlgorithm) }
@@ -219,10 +223,8 @@ pub const SecretKey = linear struct {
         check_single_line(comment)?
         var bin: [SEC_BIN_LEN]u8 = [0u8] ** SEC_BIN_LEN
         defer ct.zero(&mut bin)
-        bin[0] = SIG_ALG_LEGACY[0]
-        bin[1] = SIG_ALG_LEGACY[1]
-        bin[4] = CKSUM_ALG_BLAKE2B[0]
-        bin[5] = CKSUM_ALG_BLAKE2B[1]
+        put_range(&mut bin, SEC_SIG_ALG_AT, &SIG_ALG_LEGACY)
+        put_range(&mut bin, SEC_CKSUM_ALG_AT, &CKSUM_ALG_BLAKE2B)
 
         // Assemble plaintext body: key_id(8) || seed(32) || pk(32) || blake2b256("Ed"||key_id||seed||pk)(32)
         var body: [SEC_BODY_LEN]u8 = [0u8] ** SEC_BODY_LEN
@@ -235,8 +237,7 @@ pub const SecretKey = linear struct {
 
         match passphrase {
             Some(pw) => {
-                bin[2] = KDF_ALG_SCRYPT[0]
-                bin[3] = KDF_ALG_SCRYPT[1]
+                put_range(&mut bin, SEC_KDF_ALG_AT, &KDF_ALG_SCRYPT)
                 put_range(&mut bin, 6, salt)
                 put_le64(&mut bin, 38, opslimit)
                 put_le64(&mut bin, 46, memlimit)
@@ -250,8 +251,7 @@ pub const SecretKey = linear struct {
                 xor_into(&mut body, stream.expose())
             },
             None => {
-                bin[2] = KDF_ALG_NONE[0]
-                bin[3] = KDF_ALG_NONE[1]
+                put_range(&mut bin, SEC_KDF_ALG_AT, &KDF_ALG_NONE)
             },
         }
         put_range(&mut bin, SEC_BODY_OFFSET, &body)
@@ -306,7 +306,7 @@ pub const SecretKey = linear struct {
 
         let chk_want = key_checksum(&key_id, &seed_buf, &pk_buf)
         if not ct.eq(chk_want.as_bytes(), &chk_got) {
-            return Err(if encrypted { .BadPassphrase } else { .InvalidFormat })
+            return Err(if encrypted { .InvalidPassphrase } else { .InvalidFormat })
         }
 
         let seed = Secret(32).take(&mut seed_buf)
@@ -406,9 +406,9 @@ pub fn verify(
 
     if prehashed {
         let digest = hash.blake2b(data)
-        if pub_key.key.verify(digest.as_bytes(), &sig).is_err() { return Err(.BadSignature) }
+        if pub_key.key.verify(digest.as_bytes(), &sig).is_err() { return Err(.InvalidSignature) }
     } else {
-        if pub_key.key.verify(data, &sig).is_err() { return Err(.BadSignature) }
+        if pub_key.key.verify(data, &sig).is_err() { return Err(.InvalidSignature) }
     }
 
     let trusted = line3.slice(TRUSTED_PREFIX.len, line3.len) ?? ""
@@ -416,7 +416,7 @@ pub fn verify(
     append_slice(&mut global_msg, &sig)?
     append_slice(&mut global_msg, trusted)?
     if pub_key.key.verify(global_msg.as_slice(), &global_sig).is_err() {
-        return Err(.BadGlobalSignature)
+        return Err(.InvalidGlobalSignature)
     }
     append_slice(trusted_out, trusted)
 }
@@ -460,8 +460,8 @@ fn decode_sec_file(text: []u8, out: &mut List(u8)) MinisignError!void {
     var pos: usize = 0
     let first = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
     if not mem.starts_with(first, UNTRUSTED_PREFIX) { return Err(.InvalidFormat) }
-    let b64 = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
-    decode_b64(b64, out)?
+    let base64_line = next_line(text, &mut pos) ?? return Err(.InvalidFormat)
+    decode_b64(base64_line, out)?
     let bytes = out.as_slice()
     if bytes.len != SEC_BIN_LEN { return Err(.InvalidFormat) }
     if not eq2(bytes, 0, &SIG_ALG_LEGACY) { return Err(.UnsupportedAlgorithm) }
@@ -565,7 +565,7 @@ fn trim_line(s: []u8) []u8 {
 fn decode_b64(text: []u8, out: &mut List(u8)) MinisignError!void {
     match base64.decode(text, out, .Standard) {
         Ok(_) => Ok(),
-        Err(.OutOfMemory) => Err(.Alloc),
+        Err(.OutOfMemory) => Err(.OutOfMemory),
         Err(_) => Err(.InvalidFormat),
     }
 }
@@ -573,21 +573,21 @@ fn decode_b64(text: []u8, out: &mut List(u8)) MinisignError!void {
 fn encode_b64(data: []u8, out: &mut List(u8)) MinisignError!void {
     match base64.encode(data, out, .Standard) {
         Ok(_) => Ok(),
-        Err(_) => Err(.Alloc),
+        Err(_) => Err(.OutOfMemory),
     }
 }
 
 fn append_slice(out: &mut List(u8), s: []u8) MinisignError!void {
     match out.extend_from_slice(s) {
         Ok(_) => Ok(),
-        Err(_) => Err(.Alloc),
+        Err(_) => Err(.OutOfMemory),
     }
 }
 
 fn append_byte(out: &mut List(u8), b: u8) MinisignError!void {
     match out.push(b) {
         Ok(_) => Ok(),
-        Err(_) => Err(.Alloc),
+        Err(_) => Err(.OutOfMemory),
     }
 }
 
@@ -655,7 +655,7 @@ test "minisign key format, encryption, sign and verify round-trip" (alloc: mem.A
             k.deinit()
             testing.expect(false)?
         },
-        Err(e) => testing.expect(e is .BadPassphrase)?,
+        Err(e) => testing.expect(e is .InvalidPassphrase)?,
     }
 
     // Unencrypted secret key round-trip.
@@ -680,10 +680,10 @@ test "minisign key format, encryption, sign and verify round-trip" (alloc: mem.A
     verify(alloc, &pk, payload, sig_text.as_slice(), &mut trusted)?
     testing.expect_eq([]u8, "timestamp:1700000000\tfile:app.tar.gz", trusted.as_slice())?
 
-    // Wrong payload is BadSignature.
+    // Wrong payload is InvalidSignature.
     defer var unused = List(u8).init(alloc)
     testing.expect(
-        verify(alloc, &pk, "tampered", sig_text.as_slice(), &mut unused) is Err(.BadSignature),
+        verify(alloc, &pk, "tampered", sig_text.as_slice(), &mut unused) is Err(.InvalidSignature),
     )?
 
     // Wrong key ID is KeyIdMismatch.
@@ -692,7 +692,7 @@ test "minisign key format, encryption, sign and verify round-trip" (alloc: mem.A
         verify(alloc, &other_pk, payload, sig_text.as_slice(), &mut unused) is Err(.KeyIdMismatch),
     )?
 
-    // Tampered trusted comment is BadGlobalSignature.
+    // Tampered trusted comment is InvalidGlobalSignature.
     defer var tampered_sig = List(u8).init(alloc)
     tampered_sig.extend_from_slice(sig_text.as_slice())?
     if mem.index_of_slice(u8, tampered_sig.as_slice(), "app.tar.gz") is Some(at) {
@@ -702,7 +702,7 @@ test "minisign key format, encryption, sign and verify round-trip" (alloc: mem.A
     }
     testing.expect(
         verify(alloc, &pk, payload, tampered_sig.as_slice(), &mut unused) is Err(
-            .BadGlobalSignature
+            .InvalidGlobalSignature
         ),
     )?
 }
