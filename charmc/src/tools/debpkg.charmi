@@ -33,6 +33,8 @@ const TAR_TOP: []u8 = "."
 const CONF_DIR: []u8 = "etc/"
 const UNIT_DIR: []u8 = "lib/systemd/system/"
 const USR: []u8 = "usr/"
+/// The sysroot's directories that install below `/usr`.
+const USR_DIRS: [_][]u8 = ["bin/", "sbin/", "lib/", "libexec/", "share/", "include/"]
 
 /// Run after install and removal when the package has a systemd unit: systemd rereads its units.
 const SYSTEMD_RELOAD: []u8 =
@@ -65,29 +67,33 @@ pub fn arch_of(target: []u8) ?[]u8 {
     None
 }
 
-/// The Debian package name of a Charmi package name: lower case, `_` as `-` (Debian allows `a-z0-9+.-`).
-pub fn name_of(name: []u8, out: &mut List(u8)) Abort!void {
+/// The Debian package name of a Charmi package name: lower case, `_` as `-`.  False: it is not one Debian
+/// accepts (two or more of `a-z 0-9 + . -`, starting with a letter or digit).
+pub fn name_of(name: []u8, out: &mut List(u8)) Abort!bool {
     for b in name {
-        out.push(if b == b'_' { b'-' } else { ascii.to_lower(b) })?
+        let d = if b == b'_' { b'-' } else { ascii.to_lower(b) }
+        let allowed = ascii.is_lower(d) or ascii.is_digit(d) or d == b'+' or d == b'.' or d == b'-'
+        if not allowed { return Ok(false) }
+        out.push(d)?
     }
-    Ok()
+    Ok(name.len >= 2 and ascii.is_alnum(name[0]))
 }
 
-/// The Debian version of a semantic version: a pre-release's `-` becomes `~`, so `1.2.0~rc.1` sorts before
-/// `1.2.0` as SemVer says.  False: `semver` does not start with a digit or holds a byte Debian refuses.
+/// The Debian version of a semantic version: before the build metadata every `-` becomes `~` (`1.2.0-rc.1` ->
+/// `1.2.0~rc.1`, which dpkg sorts before `1.2.0` as SemVer does), after it `.`; the result never holds a `-`, so
+/// dpkg reads no Debian revision into it.  False: `semver` does not start with a digit or holds a byte other than
+/// letters, digits, `.`, `+`, `-` and `~`.
 pub fn version_of(semver: []u8, out: &mut List(u8)) Abort!bool {
     if semver.len == 0 or not ascii.is_digit(semver[0]) { return Ok(false) }
     var in_build = false
-    var seen_pre = false
     for b in semver {
         if b == b'+' { in_build = true }
         let allowed = ascii.is_alnum(b) or b == b'.' or b == b'+' or b == b'-' or b == b'~'
         if not allowed { return Ok(false) }
-        if b == b'-' and not in_build and not seen_pre {
-            seen_pre = true
-            out.push(b'~')?
-        } else {
+        if b != b'-' {
             out.push(b)?
+        } else {
+            out.push(if in_build { b'.' } else { b'~' })?
         }
     }
     Ok(true)
@@ -101,10 +107,23 @@ pub fn file_name(c: &Control, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
-/// Where a sysroot path installs, without the leading `/`: `etc/` stays, everything else goes below `usr/`.
+/// Where a sysroot path installs, without the leading `/`: `etc/` stays, the `USR_DIRS` go below `usr/`.
 fn installed_path(path: []u8, out: &mut List(u8)) Abort!void {
     if not mem.starts_with(path, CONF_DIR) { out.extend_from_slice(USR)? }
     Ok(out.extend_from_slice(path)?)
+}
+
+/// The first staged path that has no place in a .deb (its top directory is neither `etc/` nor one of `USR_DIRS`).
+pub fn misplaced(files: &packager.Staging) ?[]u8 {
+    for it in files.items.iter() {
+        let path = files.path_of(it)
+        var placed = mem.starts_with(path, CONF_DIR)
+        for d in USR_DIRS {
+            if mem.starts_with(path, d) { placed = true }
+        }
+        if not placed { return Some(path) }
+    }
+    None
 }
 
 // Appends `Key: value` and a newline; nothing for an empty value.  A value's line breaks become spaces (every
@@ -133,6 +152,7 @@ pub fn control_text(c: &Control, installed_kib: u64, out: &mut List(u8)) Abort!v
     put_field(out, "Architecture", c.arch)?
     put_field(out, "Maintainer", c.maintainer)?
     put_field(out, "Installed-Size", size.as_slice())?
+    put_field(out, "Section", "misc")?
     put_field(out, "Priority", "optional")?
     put_field(out, "Recommends", c.recommends)?
     put_field(out, "Suggests", c.suggests)?
@@ -210,9 +230,10 @@ pub fn write_deb(
     defer var control = packager.Staging.init(alloc)
     stage_control(c, files, &mut control)?
     defer var control_tgz = List(u8).init(alloc)
-    packager.write_tar_gz(alloc, TAR_TOP, &control, mtime, &mut control_tgz)?
     defer var data_tgz = List(u8).init(alloc)
-    packager.write_tar_gz(alloc, TAR_TOP, &data, mtime, &mut data_tgz)?
+    let written = packager.write_tar_gz(alloc, TAR_TOP, &control, mtime, &mut control_tgz)? and
+        packager.write_tar_gz(alloc, TAR_TOP, &data, mtime, &mut data_tgz)?
+    if not written { return Ok(false) }
     out.extend_from_slice(AR_MAGIC)?
     ar_member(out, "debian-binary", FORMAT_VERSION, mtime)?
     ar_member(out, "control.tar.gz", control_tgz.as_slice(), mtime)?
@@ -240,13 +261,19 @@ test "architectures, names and versions" (alloc: mem.Allocator) {
     )?
     testing.expect(arch_of("aarch64-macos").is_none() and arch_of("wasm32-wasi").is_none())?
     defer var n = List(u8).init(alloc)
-    name_of("My_Tool", &mut n)?
+    testing.expect(name_of("My_Tool", &mut n)?)?
     testing.expect_eq([]u8, "my-tool", n.as_slice())?
+    defer var refused = List(u8).init(alloc)
+    testing.expect(not name_of("x", &mut refused)? and not name_of("caf\u{e9}", &mut refused)?)?
     defer var v = List(u8).init(alloc)
-    testing.expect(version_of("1.2.0-rc.1+build-7", &mut v)?)?
-    testing.expect_eq([]u8, "1.2.0~rc.1+build-7", v.as_slice())?
+    testing.expect(version_of("1.0.0-rc-1+build-7", &mut v)?)?
+    testing.expect_eq([]u8, "1.0.0~rc~1+build.7", v.as_slice())?
+    defer var file = List(u8).init(alloc)
+    file_name(&sample(), &mut file)?
+    testing.expect_eq([]u8, "greet_1.2.0_amd64.deb", file.as_slice())?
     defer var bad = List(u8).init(alloc)
     testing.expect(not version_of("v1.0", &mut bad)? and not version_of("1.0 beta", &mut bad)?)?
+    testing.expect(not version_of("", &mut bad)?)?
 }
 
 test "the control file: fields in order, one-line description, no Depends" (alloc: mem.Allocator) {
@@ -258,6 +285,7 @@ test "the control file: fields in order, one-line description, no Depends" (allo
         \\Architecture: amd64
         \\Maintainer: Ada <ada@example.com>
         \\Installed-Size: 3
+        \\Section: misc
         \\Priority: optional
         \\Recommends: cups
         \\Description: Say hello to people
@@ -309,4 +337,16 @@ test "the same files make the same .deb; paths install below /usr and /etc" (all
     defer var man = List(u8).init(alloc)
     installed_path("share/man/man1/greet.1", &mut man)?
     testing.expect_eq([]u8, "usr/share/man/man1/greet.1", man.as_slice())?
+}
+
+test "only bin, sbin, lib, libexec, share, include and etc have a place" (alloc: mem.Allocator) {
+    defer var files = packager.Staging.init(alloc)
+    let _ = files.put("bin/greet", "elf", true)?
+    let _ = files.put("etc/greet/greet.toml", "", false)?
+    testing.expect(misplaced(&files).is_none())?
+    let _ = files.put("var/lib/greet/db", "", false)?
+    testing.expect(misplaced(&files) is Some("var/lib/greet/db"))?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    testing.expect(control.items.len() == 2)?  // control and conffiles; no unit, no scripts
 }

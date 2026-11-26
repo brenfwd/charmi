@@ -439,7 +439,9 @@ fn write_tarball(
     join(&mut top, run.name, "-", run.version)?
     join(&mut top, "-", tgt, "")?
     defer var tgz = List(u8).init(alloc)
-    packager.write_tar_gz(alloc, top.as_slice(), st, run.epoch, &mut tgz)?
+    if not packager.write_tar_gz(alloc, top.as_slice(), st, run.epoch, &mut tgz)? {
+        return fail(env, "a file path is too long for a tar header below ", top.as_slice())
+    }
     top.extend_from_slice(".tar.gz")?
     write_artifact(env, run, tgt, top.as_slice(), tgz.as_slice(), archives)
 }
@@ -447,15 +449,24 @@ fn write_tarball(
 /// The Debian package name and version of the package, into `name` and `version`.  The exit status: 0, else
 /// refused (reported).
 fn deb_control(env: &Env, run: &Run, name: &mut List(u8), version: &mut List(u8)) Abort!u8 {
-    debpkg.name_of(run.name, name)?
-    if debpkg.version_of(run.version, version)? { return Ok(0) }
     defer var m = List(u8).init(env.allocator())
+    if not debpkg.name_of(run.name, name)? {
+        join(&mut m, "the package name `", run.name, "` cannot be a Debian package name")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "a .deb name is two or more of a-z, 0-9, `+`, `.`, `-` and `_`",
+            ),
+        )
+    }
+    if debpkg.version_of(run.version, version)? { return Ok(0) }
     join(&mut m, "the version `", run.version, "` cannot be a Debian package version")?
     Ok(
         pkgcmd.refuse(
             env,
             m.as_slice(),
-            "write `[package] version` as MAJOR.MINOR.PATCH (a .deb version starts with a digit)",
+            "write `[package] version` as SemVer, e.g. `1.2.0` or `1.2.0-rc.1`: a digit first, then only letters, digits, `.`, `+`, `-` and `~`",
         ),
     )
 }
@@ -479,6 +490,17 @@ fn write_deb(
     defer var version = List(u8).init(alloc)
     let refused = deb_control(env, run, &mut name, &mut version)?
     if refused != 0 { return Ok(refused) }
+    if debpkg.misplaced(st) is Some(path) {
+        defer var m = List(u8).init(alloc)
+        join(&mut m, "`", path, "` has no place in a .deb")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "put a package's files in bin/, lib/, share/ (they install below /usr) or etc/ (installs at /etc)",
+            ),
+        )
+    }
     let control = debpkg.Control {
         name: name.as_slice(),
         version: version.as_slice(),
@@ -524,7 +546,6 @@ fn checksum_archive(env: &Env, path: []u8, sums: &mut List(u8)) Abort!bool {
     Ok(env.fs().write_file(side.as_slice(), line.as_slice()).is_ok())
 }
 
-/// `charmi package` (`argv` after the command): 0 done, 1 refused or failed, 2 usage.
 /// Prints `error: MSG` and the usage; the exit status 2.
 fn usage_error(env: &Env, msg: []u8, a: []u8, rest: []u8) u8 {
     var e = env.stderr()
@@ -543,17 +564,23 @@ fn parse_args(
 ) Abort!?u8 {
     var i: usize = 0
     while i < argv.len {
-        let a = *(argv.get(i) ?? break)
+        let word = *(argv.get(i) ?? break)
         i +%= 1
-        if eq(a, "--all-targets") {
+        if eq(word, "--all-targets") {
             opts.all_targets = true
             continue
         }
+        // `--opt value` or `--opt=value`
+        let eq_at = mem.index_of(u8, word, 61)
+        let a = word.slice(0, eq_at ?? word.len) ?? word
         if not (eq(a, "--target") or eq(a, "--prebuilt") or eq(a, "--format")) {
             return Ok(Some(usage_error(env, "unknown option `", a, "`")))
         }
-        let v = *(argv.get(i) ?? return Ok(Some(usage_error(env, "", a, " needs a value"))))
-        i +%= 1
+        var v = word.slice((eq_at ?? 0) +% 1, word.len) ?? ""
+        if eq_at.is_none() {
+            v = *(argv.get(i) ?? return Ok(Some(usage_error(env, "", a, " needs a value"))))
+            i +%= 1
+        }
         if eq(a, "--target") {
             wanted.push(v)?
         } else if eq(a, "--prebuilt") {
@@ -608,21 +635,45 @@ fn write_checksums(env: &Env, archives: []u8) Abort!u8 {
     Ok(0)
 }
 
-/// Says once which defaults a .deb's control file took, and the keys that set them.
-fn note_deb_defaults(env: &Env, meta: &packagemeta.Meta) void {
-    var e = env.stderr()
-    if not meta.given_maintainer {
-        let _ = e.write_all("note: the .deb's Maintainer is `")
-        let _ = e.write_all(meta.maintainer.as_slice())
-        let _ = e.write_all("`; set `authors = [\"Name <email>\"]` in charmi.toml's [package]\n")
+/// Notes once when a .deb will be written whose Maintainer has no `<email>` (the default, or a bare name).
+fn note_deb_defaults(env: &Env, meta: &packagemeta.Meta, targets: [][]u8) void {
+    let maintainer = meta.maintainer.as_slice()
+    if mem.index_of(u8, maintainer, 60).is_some() { return }  // has `<email>`
+    var linux = false
+    for t in targets {
+        if debpkg.arch_of(short_of(t)).is_some() { linux = true }
     }
-    if not meta.given_description {
-        let _ = e.write_all(
-            "note: the .deb's Description is the package name; set `description` in [package]\n",
-        )
+    if not linux { return }
+    var e = env.stderr()
+    for s in [
+        "note: the .deb's Maintainer is `",
+        maintainer,
+        "`; set `authors = [\"Name <email>\"]` in [package]\n",
+    ] {
+        let _ = e.write_all(s)
     }
 }
 
+/// The targets to package, by short name, sorted, each once: `wanted` from `--target`, else `[package.dist] targets`
+/// with `--all-targets` (its strings kept in `listed`), else the host.
+fn resolve_targets(
+    manifest: []u8,
+    all_targets: bool,
+    listed: &mut List(u8),
+    wanted: &mut List([]u8),
+) Abort!void {
+    if all_targets {
+        let path: [_][]u8 = ["package", "dist", "targets"]
+        packagemeta.strings_at(manifest, &path, listed)?
+        packagemeta.split_nul(listed.as_slice(), wanted)?
+    }
+    if wanted.len() == 0 { wanted.push(host_short())? }
+    for k in 0..wanted.len() {  // `x86_64-unknown-linux-gnu` and `x86_64-linux` are one target
+        if wanted.get_mut(k) is Some(t) { *t = short_of(*t) }
+    }
+    wanted.sort()?
+    Ok(wanted.dedup())
+}
 /// `charmi package` (`argv` after the command): 0 done, 1 refused or failed, 2 usage.
 pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     let alloc = env.allocator()
@@ -649,17 +700,11 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     let formats_path: [_][]u8 = ["package", "dist", "formats"]
     packagemeta.strings_at(manifest.as_slice(), &formats_path, &mut words)?
     let formats = formats_of(env, words.as_slice())? ?? return Ok(1)
-    if opts.all_targets {
-        let path: [_][]u8 = ["package", "dist", "targets"]
-        packagemeta.strings_at(manifest.as_slice(), &path, &mut listed)?
-        packagemeta.split_nul(listed.as_slice(), &mut wanted)?
-    }
-    if wanted.len() == 0 { wanted.push(host_short())? }
+    resolve_targets(manifest.as_slice(), opts.all_targets, &mut listed, &mut wanted)?
     if opts.prebuilt.is_some() and wanted.len() != 1 {
         return fail(env, "--prebuilt names one executable: give it one target", "")
     }
-    wanted.sort()?
-    if formats.deb { note_deb_defaults(env, &meta) }
+    if formats.deb { note_deb_defaults(env, &meta, wanted.as_slice()) }
     let run = Run {
         manifest: manifest.as_slice(),
         meta: &meta,
@@ -671,7 +716,7 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     }
     defer var archives = List(u8).init(alloc)
     for t in wanted.iter() {
-        let st = package_target(env, &run, short_of(*t), &mut archives)?
+        let st = package_target(env, &run, *t, &mut archives)?
         if st != 0 { return Ok(st) }
     }
     write_checksums(env, archives.as_slice())  // last: they cover what the hooks left

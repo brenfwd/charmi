@@ -208,13 +208,14 @@ fn add_parents(entries: &mut List(Entry), arena: &mut List(u8), at: usize, len: 
 /// Appends the ustar archive of `top` (the archive's one top directory) and `files` to `out`: every directory
 /// listed, entries sorted bytewise by path (a directory before its contents), `mtime` on every entry, uid/gid 0,
 /// owners `root`, mode 0755 for directories and executables and 0644 otherwise, two zero blocks at the end.
+/// False (nothing appended): a path below `top` is too long for a ustar header.
 pub fn write_tar(
     alloc: mem.Allocator,
     top: []u8,
     files: &Staging,
     mtime: u64,
     out: &mut List(u8),
-) Abort!void {
+) Abort!bool {
     defer var entries = List(Entry).init(alloc)
     defer var arena = List(u8).init(alloc)
     var idx: usize = 0
@@ -224,6 +225,8 @@ pub fn write_tar(
         arena.push(SLASH)?
         arena.extend_from_slice(files.path_of(it))?
         let len = arena.len() -% start
+        // `put` checked the path alone; the top directory makes it longer
+        if not splits(part(arena.as_slice(), start, start +% len)) { return Ok(false) }
         entries.push(Entry { path_at: start, path_len: len, item: idx })?
         add_parents(&mut entries, &mut arena, start, len)?
         idx +%= 1
@@ -253,22 +256,23 @@ pub fn write_tar(
             },
         }
     }
-    Ok(out.push_n(2 * BLOCK, 0)?)
+    out.push_n(2 * BLOCK, 0)?
+    Ok(true)
 }
 
 /// Appends the reproducible `.tar.gz` of `top` and `files`: `write_tar` then gzip (header mtime 0, no name,
-/// OS byte 255).
+/// OS byte 255).  False: as `write_tar`.
 pub fn write_tar_gz(
     alloc: mem.Allocator,
     top: []u8,
     files: &Staging,
     mtime: u64,
     out: &mut List(u8),
-) Abort!void {
+) Abort!bool {
     defer var tar = List(u8).init(alloc)
-    write_tar(alloc, top, files, mtime, &mut tar)?
+    if not write_tar(alloc, top, files, mtime, &mut tar)? { return Ok(false) }
     match gzip.compress(alloc, tar.as_slice(), GZIP_LEVEL, out) {
-        Ok(_) => Ok(),
+        Ok(_) => Ok(true),
         Err(_) => Err(Abort.OutOfMemory),
     }
 }
@@ -477,8 +481,8 @@ test "the same input packages to the same bytes" (alloc: mem.Allocator) {
     defer let s = staged(alloc)?
     defer var a = List(u8).init(alloc)
     defer var b = List(u8).init(alloc)
-    write_tar_gz(alloc, "t-1.0-x86_64-linux", &s, 7, &mut a)?
-    write_tar_gz(alloc, "t-1.0-x86_64-linux", &s, 7, &mut b)?
+    testing.expect(write_tar_gz(alloc, "t-1.0-x86_64-linux", &s, 7, &mut a)?)?
+    testing.expect(write_tar_gz(alloc, "t-1.0-x86_64-linux", &s, 7, &mut b)?)?
     testing.expect(a.len() > 20 and mem.eql(a.as_slice(), b.as_slice()))?
     // gzip header: magic, no flags, mtime 0, OS byte 255
     let g = a.as_slice()
@@ -489,7 +493,7 @@ test "the same input packages to the same bytes" (alloc: mem.Allocator) {
 test "the layout: sorted, every directory, owners and modes" (alloc: mem.Allocator) {
     defer let s = staged(alloc)?
     defer var tar = List(u8).init(alloc)
-    write_tar(alloc, "t-1.0-x86_64-linux", &s, 7, &mut tar)?
+    testing.expect(write_tar(alloc, "t-1.0-x86_64-linux", &s, 7, &mut tar)?)?
     let t = tar.as_slice()
     defer var names = List(u8).init(alloc)
     var at: usize = 0
@@ -522,7 +526,7 @@ test "the layout: sorted, every directory, owners and modes" (alloc: mem.Allocat
 test "an executable is 0755, other files 0644" (alloc: mem.Allocator) {
     defer let s = staged(alloc)?
     defer var tar = List(u8).init(alloc)
-    write_tar(alloc, "t", &s, 0, &mut tar)?
+    testing.expect(write_tar(alloc, "t", &s, 0, &mut tar)?)?
     let t = tar.as_slice()
     // entries: t/, t/bin/, t/bin/t (3 bytes: one data block), t/share/, t/share/doc/, t/share/doc/t/, LICENSE
     testing.expect_eq([]u8, "t/bin/t", part(t, 2 * BLOCK, 2 * BLOCK +% 7))?
@@ -542,7 +546,7 @@ test "a long path splits into prefix and name, an unsplittable one is refused" (
         "a-name-with-no-slash-at-all-that-is-far-too-long-for-the-100-byte-name-field-of-a-ustar-header-0123456789"
     testing.expect(not s.put(flat, "x", false)?)?
     defer var tar = List(u8).init(alloc)
-    write_tar(alloc, "t", &s, 0, &mut tar)?
+    testing.expect(write_tar(alloc, "t", &s, 0, &mut tar)?)?
     // the file's header is the last: name `f.txt`, prefix `t/d123456789/...`
     let t = tar.as_slice()
     var at: usize = 0
@@ -555,6 +559,17 @@ test "a long path splits into prefix and name, an unsplittable one is refused" (
     testing.expect(
         mem.starts_with(part(t, last +% OFF_PREFIX, last +% OFF_PREFIX +% 16), "t/d123456789/d12"),
     )?
+}
+
+test "a path that fits alone but not below the top directory is refused" (alloc: mem.Allocator) {
+    defer var s = Staging.init(alloc)
+    defer var path = List(u8).init(alloc)
+    path.push_n(W_PREFIX, b'p')?  // a 155-byte prefix, then a name: the most `put` accepts
+    path.push(SLASH)?
+    path.push_n(9, b'n')?
+    testing.expect(s.put(path.as_slice(), "x", false)?)?
+    defer var tar = List(u8).init(alloc)
+    testing.expect(not write_tar(alloc, "top", &s, 0, &mut tar)? and tar.len() == 0)?
 }
 
 fn put_le(out: &mut List(u8), v: u64, n: usize) void {

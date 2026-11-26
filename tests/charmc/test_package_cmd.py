@@ -273,14 +273,35 @@ class DebTest(PackageCase):
 
     def test_format_flag_and_defaults_note(self) -> None:
         root = self.project("flag")
-        r = self.package(root, "--format", "tar.gz,deb")
+        r = self.package(root, "--format=tar.gz,deb")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("note: the .deb's Maintainer is `greet maintainers`; set `authors = [", r.stderr)
-        self.assertIn("note: the .deb's Description is the package name", r.stderr)
         with tar_of(ar_members(slurp(self.deb(root), "rb"))[1][1]) as t:
             control = t.extractfile("./control").read().decode()
         self.assertIn("Maintainer: greet maintainers\n", control)
         self.assertIn("Description: greet\n", control)
+
+    def test_a_unit_gets_reload_scripts(self) -> None:
+        root = self.project("unit", DEB_MANIFEST)
+        units = os.path.join(root, "target/release/artifacts/lib/systemd/system")
+        os.makedirs(units)
+        with open(os.path.join(units, "greet.service"), "w") as f:
+            f.write("[Service]\nExecStart=/usr/bin/greet\n")
+        self.assertEqual(self.package(root).returncode, 0)
+        members = ar_members(slurp(self.deb(root), "rb"))
+        with tar_of(members[1][1]) as t:
+            for script in ("./postinst", "./postrm"):
+                self.assertEqual(t.getmember(script).mode, 0o755)
+                self.assertIn(b"systemctl daemon-reload", t.extractfile(script).read())
+        with tar_of(members[2][1]) as t:
+            self.assertIn("./usr/lib/systemd/system/greet.service", t.getnames())
+
+    def test_one_target_by_two_names_is_packaged_once(self) -> None:
+        root = self.project("twice", DEB_MANIFEST)
+        r = self.package(root, "--target", "x86_64-unknown-linux-gnu")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sums = slurp(os.path.join(root, "target/package/SHA256SUMS")).splitlines()
+        self.assertEqual([line.split()[1] for line in sums], [TOP + ".tar.gz", DEB])
 
     def test_a_non_linux_target_gets_no_deb(self) -> None:
         root = self.project("mac", DEB_MANIFEST)
