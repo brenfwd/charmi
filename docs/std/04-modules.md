@@ -30,9 +30,15 @@ false at the end with nothing appended: one `var line` before the loop,
   `exit_code`, `name`), `listen(env.signals(), ...)`, `Listener`
   (linear: `stop`), `ListenError` -- see "Signals" below.
 * `std.time`: `Duration` (checked or saturating arithmetic; `Duration.parse("1h30m")`, and `{}` writes
-  `1h30m0s`, `1.5s`, `250ms`), `Instant`, `SystemTime`, `UNIX_EPOCH`, `Clock`;
-  `Backoff` (retry delays: exponential with full jitter, capped, `next()` None after the last attempt) and
-  `TokenBucket` (a rate limit, `try_take(clock)`), both repeatable under `manual_clock()`.
+  `1h30m0s`, `1.5s`, `250ms`), `Instant`, `SystemTime`, `UNIX_EPOCH`, `Clock` (`now`, `wall`, `now_in(tz)`,
+  `set_wall`); IANA time zones (`std.time.tz`): `TimeZone` (`UTC`, `load("America/Los_Angeles")`, `from_tzif`,
+  `fixed`, `offset_at`, `at`, `resolve`, `resolve_ambiguous`, `parse_local`, `parse_rfc3339`), `ZonedDateTime`
+  (RFC 9557 `{}` and `parse`, `rfc3339()`, `date()`, `in_zone`), `ZoneOffset`, `Date` (`parse`, `add_days`,
+  `days_since`, `at`, `midnight`, `{}` as `YYYY-MM-DD`), `DateTime` (`date()`, `add_days`, `with_time`),
+  `TimeOfDay` (`parse`, strict `parse_hm` for `"HH:MM"`, `hm()` adapter), `Weekday`, `Disambiguate`
+  (`Compatible`, `Earlier`, `Later`, `Reject`), `Ambiguous` (`Unique`, `Fold`, `Gap`); `Backoff` (retry delays:
+  exponential with full jitter, capped, `next()` None after the last attempt) and `TokenBucket` (a rate limit,
+  `try_take(clock)`), both repeatable under `manual_clock()` / `manual_clock_at(wall)`.
 * `std.meta`: `lit`, `ident`, `gensym` (code values for macros), `assert`;
   `std.meta.ast` builds `Ast(.Expr)` nodes.  A macro documents what it emits
   with the attribute `///` is sugar for: `let d = meta.lit(text)`, then

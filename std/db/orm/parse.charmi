@@ -6,64 +6,30 @@
 // constant beside a typed binder and row decoder (std/db/orm.charmi), so no SQL is built or parsed at run time
 // and no value can be spliced into the text.
 //
-// The grammar is SQLite's, as much of it as an application needs:
-//
-//     statement := [WITH [RECURSIVE] cte, ..] (select | insert | update | delete)
-//     select    := core ((UNION [ALL] | INTERSECT | EXCEPT) core)* [ORDER BY ..] [LIMIT e [OFFSET e]]
-//     core      := SELECT [DISTINCT] items [FROM from] [WHERE e] [GROUP BY e, ..] [HAVING e]
-//     from      := item (, item | [LEFT|INNER|CROSS] JOIN item [ON e])*
-//     item      := table [[AS] a] | ( select ) [[AS] a] | json_each(e) [[AS] a]
-//     insert    := INSERT [OR ..] INTO t [(cols)] (VALUES (..), .. | select | DEFAULT VALUES)
-//                  [ON CONFLICT [(cols)] DO (NOTHING | UPDATE SET c = e, .. [WHERE e])] [RETURNING items]
-//     update    := UPDATE [OR ..] t SET c = e, .. [WHERE e] [RETURNING items]
-//     delete    := DELETE FROM t [WHERE e] [RETURNING items]
-//
-// Expressions: literals, `$name` / `$a.b` / `$( expr )` parameters, columns, the operators, CASE, CAST,
-// EXISTS, IN (list or subquery), BETWEEN, LIKE, IS [NOT], COLLATE, scalar subqueries, and the functions of
-// `FUNCS` (aggregates with DISTINCT and FILTER (WHERE ..)).  In a SET, `$p ?? e` is the partial update:
-// `$p` is a `?T`, None keeps `e`.
+// The statement is SQLite's whole grammar (std.db.sql.parse reads it into a tree, every syntax error at its
+// token); std.db.sql.typing resolves, types and renders the tree (docs/design/sql-compiler.md).  This module is
+// the macros' side: the checks on the whole statement (each result column named once, every parameter typed)
+// and on a view's SELECT against the view's struct.
 
 import std.db.orm.core
 import std.db.orm.core.Entry
 import std.db.orm.core.Kind
 import std.db.orm.core.Out
-import std.db.orm.core.Param
 import std.db.orm.core.Parser
 import std.db.orm.core.Schema
-import std.db.orm.core.Tk
-import std.db.orm.core.Tok
-import std.db.orm.core.Ty
-import std.db.orm.core.UNTYPED
-import std.db.orm.core.Verb
-import std.db.orm.core.add_col
-import std.db.orm.core.add_rel
-import std.db.orm.core.at_word
 import std.db.orm.core.cat
-import std.db.orm.core.describe_tok
-import std.db.orm.core.did_you_mean
-import std.db.orm.core.eat
-import std.db.orm.core.emit
-import std.db.orm.core.expect_close
-import std.db.orm.core.expect_word
 import std.db.orm.core.fail
-import std.db.orm.core.is_clause
-import std.db.orm.core.is_punct
-import std.db.orm.core.is_word
 import std.db.orm.core.kind_name
-import std.db.orm.core.nullable_of
-import std.db.orm.core.number_sql
 import std.db.orm.core.quoted
-import std.db.orm.core.same_name
-import std.db.orm.core.scalar
-import std.db.orm.core.sql_string
-import std.db.orm.core.tok
-import std.db.orm.core.tok_at
-import std.db.orm.parse.select.select_stmt
-import std.db.orm.parse.select.with_clause
-import std.db.orm.parse.types.compatible
-import std.db.orm.parse.write.delete_stmt
-import std.db.orm.parse.write.insert_stmt
-import std.db.orm.parse.write.update_stmt
+import std.db.orm.fields.reason
+import std.db.sql.ast.NodeKind
+import std.db.sql.dialect.Dialect
+import std.db.sql.lex.did_you_mean
+import std.db.sql.lex.same_name
+import std.db.sql.parse as sql_parse
+import std.db.sql.sqlite
+import std.db.sql.typing
+import std.db.sql.typing.rules.compatible
 import std.mem
 import std.meta.text
 import std.testing
@@ -71,20 +37,14 @@ import std.testing
 // ---------------------------------------------------------------------------
 // Entry points
 
-/// The statement `q`, read and checked against `schema`: the rendered SQL is `p.sql`, the result columns
-/// `p.outs[p.result_first ..][.. p.result_count]`, the parameters `p.params[.. p.nparams]`.
-pub fn statement(schema: Schema, q: Tokens) Parser {
+/// The statement `q`, read and checked against `schema` in dialect `d`: the rendered SQL is `p.sql`, the
+/// result columns `p.outs[p.result_first ..][.. p.result_count]`, the parameters `p.params[.. p.nparams]`.
+pub fn statement_with(schema: Schema, d: Dialect, q: Tokens) Parser {
     {
-        var p = core.parser(schema, q)
-        read_statement(&mut p)
-        let end = tok(&p)
-        if end.k != Tk.End {
-            fail(
-                end.span,
-                cat("unexpected ", describe_tok(end), " at the end of the statement"),
-                "remove it, or start a new statement",
-            )
-        }
+        var p = core.parser_with(schema, d, q)
+        // The grammar first: a syntax error is the parser's, at its token, for every statement.
+        let tree = sql_parse.statement(d, p.toks)
+        typing.statement(&mut p, tree)
         share_null_tests(&mut p)
         check_params(&p)
         check_result_names(&p)
@@ -92,16 +52,46 @@ pub fn statement(schema: Schema, q: Tokens) Parser {
     }
 }
 
-/// The SELECT of view `t` of `schema`, checked against the view's struct: its rendered SQL.
-pub fn view_sql(schema: Schema, t: usize) []u8 {
+/// The statement `q`, read and checked against `schema` in SQLite's default dialect.
+pub fn statement(schema: Schema, q: Tokens) Parser { statement_with(schema, sqlite.DIALECT, q) }
+
+/// A single-column statement for `d.scalar(T, { .. })` in dialect `d`: the single result column needs no `AS name`.
+pub fn scalar_statement_with(schema: Schema, d: Dialect, q: Tokens) Parser {
+    var p = core.parser_with(schema, d, q)
+    let tree = sql_parse.statement(d, p.toks)
+    typing.statement(&mut p, tree)
+    share_null_tests(&mut p)
+    check_params(&p)
+    if p.result_count != 1 {
+        fail(
+            p.start.span,
+            cat("`scalar` expects 1 result column, not ", text.fmt("{}", p.result_count), ""),
+            if p.result_count == 0 {
+                "write a `SELECT` or `RETURNING` with one column, or use `exec`"
+            } else {
+                "select one column, or use `first` / `first_as` for a row"
+            },
+        )
+    }
+    p
+}
+
+/// A single-column statement for `d.scalar(T, { .. })` in SQLite's default dialect.
+pub fn scalar_statement(schema: Schema, q: Tokens) Parser {
+    scalar_statement_with(schema, sqlite.DIALECT, q)
+}
+
+/// The SELECT of view `t` of `schema`, checked against the view's struct in dialect `d`: its rendered SQL.
+pub fn view_sql_with(schema: Schema, d: Dialect, t: usize) []u8 {
     {
         let tb = schema.tables[t]
-        var p = core.parser(schema, tb.query)
-        let r = select_stmt(&mut p)
-        let end = tok(&p)
-        if end.k != Tk.End {
-            fail(end.span, cat("unexpected ", describe_tok(end), " at the end of the view"), "")
+        var p = core.parser_with(schema, d, tb.query)
+        let tree = sql_parse.statement(d, p.toks)
+        if tree.kind(tree.root) != NodeKind.Select {
+            fail(p.start.span, "a view's query is a SELECT", "write `SELECT .. FROM ..`")
         }
+        typing.select_statement(&mut p, tree)
+        let r = (p.result_first, p.result_count)
         if p.nparams > 0 {
             fail(
                 p.params[0].span,
@@ -114,27 +104,8 @@ pub fn view_sql(schema: Schema, t: usize) []u8 {
     }
 }
 
-fn read_statement(p: &mut Parser) {
-    if at_word(p, "WITH") { with_clause(p) }
-    let t = tok(p)
-    if is_word(t, "SELECT") {
-        let r = select_stmt(p)
-        p.result_first = r.0
-        p.result_count = r.1
-    } else if is_word(t, "INSERT") or is_word(t, "REPLACE") {
-        insert_stmt(p)
-    } else if is_word(t, "UPDATE") {
-        update_stmt(p)
-    } else if is_word(t, "DELETE") {
-        delete_stmt(p)
-    } else {
-        fail(
-            t.span,
-            text.concat("expected SELECT, INSERT, UPDATE or DELETE, found ", describe_tok(t)),
-            "start the statement with its verb",
-        )
-    }
-}
+/// The SELECT of view `t` of `schema`, checked against the view's struct in SQLite's default dialect.
+pub fn view_sql(schema: Schema, t: usize) []u8 { view_sql_with(schema, sqlite.DIALECT, t) }
 
 /// `($x IS NULL OR col = $x)`: a parameter tested for NULL may be one, so every `$x` of that name takes a `?T`.
 fn share_null_tests(p: &mut Parser) {
@@ -184,61 +155,7 @@ fn check_result_names(p: &Parser) {
 /// A view's SELECT gives each field of the view's struct, with a type the field can hold.
 fn check_view(p: &Parser, t: usize, first: usize, count: usize) {
     let tb = p.schema.tables[t]
-    var names: [128][]u8 = [""] ** 128
-    for c in tb.first..tb.first + tb.count { names[c - tb.first] = p.schema.columns[c].name }
-    for i in first..first + count {
-        let o = p.outs[i]
-        var found: ?usize = None
-        for c in tb.first..tb.first + tb.count {
-            if same_name(p.schema.columns[c].name, o.name) { found = Some(c) }
-        }
-        let c = found
-            ?? fail(
-                o.span,
-                cat("the view `", tb.name, cat("` has no field `", o.name, "` for this column")),
-                text.concat(
-                    "add the field to the view's struct, or rename the column with `AS`; ",
-                    did_you_mean(o.name, names[0..tb.count]),
-                ),
-            )
-        let col = p.schema.columns[c]
-        if not compatible(col.kind, o.ty.kind) {
-            fail(
-                o.span,
-                cat(
-                    "`",
-                    o.name,
-                    cat(
-                        "` is ",
-                        kind_name(o.ty.kind),
-                        cat(", and the view's field is ", kind_name(col.kind), ""),
-                    ),
-                ),
-                if col.kind == Kind.Text {
-                    "the field reads text: a `String`, an enum (a variant's name) or JSON (a struct, a `List`); select text, or change the field's type"
-                } else {
-                    "change the field's type, or CAST the column"
-                },
-            )
-        }
-        // A number is no truth value: only a literal 0 or 1 is (`count(*) > 0` says which).
-        if col.kind == Kind.Bool and
-            (o.ty.kind == Kind.Int or o.ty.kind == Kind.Real) and
-            not o.bit {
-            fail(
-                o.span,
-                cat("`", o.name, "` is a number, and the view's field is `bool`"),
-                "select a truth value: a comparison (`count(*) > 0`), TRUE or FALSE, or a literal 0 or 1",
-            )
-        }
-        if o.ty.nullable and not col.nullable {
-            fail(
-                o.span,
-                cat("`", o.name, "` may be NULL, and the view's field is not optional"),
-                "make the field `?T`",
-            )
-        }
-    }
+    for i in first..first + count { check_view_column(p, tb, p.outs[i]) }
     for c in tb.first..tb.first + tb.count {
         var given = false
         for i in first..first + count {
@@ -258,26 +175,65 @@ fn check_view(p: &Parser, t: usize, first: usize, count: usize) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Names
+/// Result column `o` of view `tb`'s SELECT is a field of the view, of a type the field holds.
+fn check_view_column(p: &Parser, tb: core.Table, o: core.Out) {
+    let col = p.schema.columns[view_field(p, tb, o)]
+    if not compatible(col.kind, o.ty.kind) {
+        fail(
+            o.span,
+            cat(
+                "`",
+                o.name,
+                cat(
+                    "` is ",
+                    kind_name(o.ty.kind),
+                    cat(", and the view's field is ", kind_name(col.kind), ""),
+                ),
+            ),
+            if col.kind == Kind.Text {
+                "the field reads text: a `String`, an enum (a variant's name) or JSON (a struct, a `List`); select text, or change the field's type"
+            } else {
+                "change the field's type, or CAST the column"
+            },
+        )
+    }
+    // A number is no truth value: only a literal 0 or 1 is (`count(*) > 0` says which).
+    if col.kind == Kind.Bool and (o.ty.kind == Kind.Int or o.ty.kind == Kind.Real) and not o.bit {
+        fail(
+            o.span,
+            cat("`", o.name, "` is a number, and the view's field is `bool`"),
+            "select a truth value: a comparison (`count(*) > 0`), TRUE or FALSE, or a literal 0 or 1",
+        )
+    }
+    if o.ty.nullable and not col.nullable {
+        fail(
+            o.span,
+            cat(
+                "`",
+                o.name,
+                cat("` may be NULL, and the view's field is not optional", reason(o.why), ""),
+            ),
+            "make the field `?T`",
+        )
+    }
+}
 
-// ---------------------------------------------------------------------------
-// Types
-
-// ---------------------------------------------------------------------------
-// Expressions, by precedence: OR, AND, NOT, comparisons, + -, * / %, ||, unary, primary
-
-// ---------------------------------------------------------------------------
-// Functions
-
-// ---------------------------------------------------------------------------
-// SELECT
-
-// ---------------------------------------------------------------------------
-// FROM
-
-// ---------------------------------------------------------------------------
-// INSERT, UPDATE, DELETE
+/// The column of view `tb` that result column `o` fills.
+fn view_field(p: &Parser, tb: core.Table, o: core.Out) usize {
+    var names: [128][]u8 = [""] ** 128
+    for c in tb.first..tb.first + tb.count {
+        if same_name(p.schema.columns[c].name, o.name) { return c }
+        names[c - tb.first] = p.schema.columns[c].name
+    }
+    fail(
+        o.span,
+        cat("the view `", tb.name, cat("` has no field `", o.name, "` for this column")),
+        text.concat(
+            "add the field to the view's struct, or rename the column with `AS`; ",
+            did_you_mean(o.name, names[0..tb.count]),
+        ),
+    )
+}
 
 test "numbers compare with numbers and text only with text" {
     testing.expect(compatible(Kind.Int, Kind.Real))?

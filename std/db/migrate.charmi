@@ -188,8 +188,14 @@ pub const Plan = struct {
     /// The SQL `run` would execute on this database, one statement per line (nothing is written: it runs
     /// and rolls back, so it also checks that the plan applies).  For a `--print` flag; `deinit` it.
     pub fn preview(self: &Self, conn: &mut sqlite.Conn) MigrateError!String {
+        if not conn.autocommit() { return Err(MigrateError.InTransaction) }
+        defer var clone = sqlite.Conn.open(conn.alloc, ":memory:")?
+        conn.backup_to(&mut clone)?
+        if conn.scalar(i64, "PRAGMA foreign_keys", &[])? != 0 {
+            clone.exec("PRAGMA foreign_keys = ON")?
+        }
         var log = Log { text: String.init(conn.alloc), on: true }
-        let r = apply(self, conn, &mut log, false)
+        let r = apply(self, &mut clone, &mut log, false)
         let up_to_date = match r { Ok(done) => not done.changed(), Err(_) => false }
         if up_to_date { let _ = log.put("-- up to date\n") }
         let Log { text, on: _ } = log
@@ -638,8 +644,7 @@ fn put_byte(s: &mut String, b: u8) db.Error!void {
 /// each column default, the expressions normalised by `put_normal`.
 fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
     errdefer var out = text_of(conn, SCHEMA_SQL, &[])?
-    var tables = conn.statement(TABLES_SQL)?
-    defer tables.reset()
+    defer var tables = conn.statement(TABLES_SQL)?
     while tables.step()? {
         let name = tables.column_text(0)?
         let sql = tables.column_text(1)?
@@ -649,8 +654,7 @@ fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
             put_normal(&mut out, expr)?
         }
     }
-    var defaults = conn.statement(DEFAULTS_SQL)?
-    defer defaults.reset()
+    defer var defaults = conn.statement(DEFAULTS_SQL)?
     while defaults.step()? {
         put_line_start(&mut out, "default ", defaults.column_text(0)?, defaults.column_text(1)?)?
         put_normal(&mut out, defaults.column_text(2)?)?
@@ -755,29 +759,76 @@ fn trim_space(s: []u8) []u8 {
     s.slice(from, to) ?? s
 }
 
+/// The end (exclusive) of a quoted identifier (`"x"`, `` `x` `` or `[x]`) at `e[at]` whose body is a plain
+/// identifier, or 0 when `e[at]` opens anything else (a string, a body with spaces or an escaped quote).
+fn plain_ident_end(e: []u8, at: usize) usize {
+    let open = byte_at(e, at)
+    if open != b'"' and open != b'`' and open != b'[' { return 0 }
+    let close: u8 = if open == b'[' { b']' } else { open }
+    var i = at +% 1
+    while i < e.len and e[i] != close {
+        let b = e[i]
+        let first = i == at +% 1
+        if not is_word_byte(b) or (first and b >= b'0' and b <= b'9') { return 0 }
+        i +%= 1
+    }
+    if i >= e.len or i == at +% 1 { return 0 }
+    let doubled = open != b'[' and i +% 1 < e.len and byte_at(e, i +% 1) == open
+    if doubled { 0 } else { i +% 1 }
+}
+
+/// Appends the quoted run (`'..'`, `".."` or `` `..` ``; a doubled quote is an escape) that opens at `e[at]`
+/// as written; returns the index after it.
+fn put_quoted_run(out: &mut String, e: []u8, at: usize) db.Error!usize {
+    let open = byte_at(e, at)
+    put_byte(out, open)?
+    var i = at +% 1
+    while i < e.len {
+        let b = byte_at(e, i)
+        put_byte(out, b)?
+        i +%= 1
+        if b != open { continue }
+        if i >= e.len or byte_at(e, i) != open { break }
+        put_byte(out, open)?
+        i +%= 1
+    }
+    Ok(i)
+}
+
 /// Appends `expr` with whitespace runs squeezed (dropped beside punctuation), keywords in lower case and
-/// redundant outer parentheses removed; quoted text is kept as written.
+/// redundant outer parentheses removed; single-quoted text is kept as written, a quoted plain identifier
+/// is written bare in lower case (SQLite identifiers are ASCII case-insensitive).
 fn put_normal(out: &mut String, expr: []u8) db.Error!void {
     var e = trim_space(expr)
     while e.len >= 2 and e[0] == b'(' and matching_paren(e, 0) == e.len - 1 {
         e = trim_space(e.slice(1, e.len - 1) ?? e)
     }
-    var in_quote: u8 = 0
     var pending = false
     var last: u8 = 0
-    for b in e {
-        if in_quote != 0 {
-            put_byte(out, b)?
-            if b == in_quote { in_quote = 0 }
-            last = b
-        } else if is_space_byte(b) {
+    var i: usize = 0
+    while i < e.len {
+        let b = byte_at(e, i)
+        if is_space_byte(b) {
             pending = true
-        } else {
-            if pending and is_word_byte(last) and is_word_byte(b) { put_byte(out, b' ')? }
-            pending = false
-            if is_quote_byte(b) { in_quote = b }
-            put_byte(out, if in_quote == 0 { lower(b) } else { b })?
+            i +%= 1
+            continue
+        }
+        let ident_end = plain_ident_end(e, i)
+        if pending and is_word_byte(last) and (ident_end != 0 or is_word_byte(b)) {
+            put_byte(out, b' ')?
+        }
+        pending = false
+        if ident_end != 0 {
+            for c in e.slice(i +% 1, ident_end -% 1) ?? e { put_byte(out, lower(c))? }
+            i = ident_end
+            last = b'a'
+        } else if is_quote_byte(b) {
+            i = put_quoted_run(out, e, i)?
             last = b
+        } else {
+            put_byte(out, lower(b))?
+            last = b
+            i +%= 1
         }
     }
     Ok()
@@ -791,8 +842,7 @@ fn text_of(
     @noescape params: []db.Value,
 ) db.Error!String {
     errdefer var out = String.init(conn.alloc)
-    var st = conn.statement(sql)?
-    defer st.reset()
+    defer var st = conn.statement(sql)?
     var i: i32 = 1
     for p in params {
         db.bind_value(sqlite.Stmt, &mut st, i, p)?
@@ -853,8 +903,24 @@ fn apply(plan: &Plan, conn: &mut sqlite.Conn, log: &mut Log, commit: bool) Migra
     if fk_on { conn.exec("PRAGMA foreign_keys = OFF")? }
     let r = apply_in_tx(plan, conn, log, commit, target)
     if fk_on {
-        let restored = conn.exec("PRAGMA foreign_keys = ON")
-        if r is Ok(_) { restored? }
+        // Ensure the connection is back in autocommit before restoring foreign_keys: SQLite
+        // silently ignores `PRAGMA foreign_keys = ON` inside an open transaction.
+        var attempts: u32 = 0
+        while not conn.autocommit() and attempts < 8 {
+            let _ = conn.exec("ROLLBACK")
+            attempts +%= 1
+        }
+        let restored = if conn.autocommit() {
+            conn.exec("PRAGMA foreign_keys = ON")
+        } else {
+            Err(db.Error.Busy)
+        }
+        if r is Ok(_) {
+            restored?
+            if conn.scalar(i64, "PRAGMA foreign_keys", &[])? == 0 {
+                return Err(MigrateError.Db(db.Error.Invalid))
+            }
+        }
     }
     r
 }

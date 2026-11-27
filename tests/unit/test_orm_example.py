@@ -179,7 +179,7 @@ def doc_example() -> str:
 
 # Run-time behaviour the compile-time checks cannot show: a self-join reads each
 # side through its own alias (and only the LEFT side is nullable), LIMIT /
-# OFFSET take `$n`, OFFSET without LIMIT runs, text literals keep `'` and
+# OFFSET take `$n`, `LIMIT -1 OFFSET n` reads the rest, text literals keep `'` and
 # non-ASCII bytes, an aggregate in HAVING makes a grouped query.
 RUN_MAIN = r"""import std.db.orm
 import std.db.sqlite
@@ -212,7 +212,7 @@ pub fn main(env: Env) !void {
     let page = db.query { SELECT name FROM emps ORDER BY id LIMIT $n OFFSET $n }?
     defer page.deinit()
     for r in page.as_slice() { out.println("page {}", &r.name)? }
-    let rest = db.query { SELECT id FROM emps ORDER BY id OFFSET 2 }?
+    let rest = db.query { SELECT id FROM emps ORDER BY id LIMIT -1 OFFSET 2 }?
     defer rest.deinit()
     for r in rest.as_slice() { out.println("rest {}", r.id)? }
     let quoted = db.query { SELECT id FROM emps WHERE name = "café's" }?
@@ -248,7 +248,7 @@ pub fn main(env: Env) !void {
     for r in counts.as_slice() { out.println("counts {} {}", r.count_id, r.count_b_id)? }
     // a statement text that is not NUL-terminated
     var st = db.connection().statement("SELECT sqlite_version()")?
-    defer st.reset()
+    defer st.finish()
     if st.step()? { out.println("sqlite {}", st.column_text(0)?)? }
     // a query inside a transaction
     var tx = db.transaction()?

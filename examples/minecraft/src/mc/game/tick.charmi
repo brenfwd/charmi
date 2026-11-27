@@ -738,6 +738,13 @@ pub const Game = linear struct {
         }
     }
 
+    fn ack_keep_alive(self: &mut Self, i: usize, k: i64) void {
+        let Some(p) = self.players.get_mut(i) else { return }
+        if p.keep_alive is Some(want) and want == k {
+            p.keep_alive = None
+        }
+    }
+
     fn packet(self: &mut Self, id: ConnId, m: PlayIn, clock: &Clock) void {
         let i = self.find(id) ?? {
             m.deinit()
@@ -753,17 +760,7 @@ pub const Game = linear struct {
         }
         match m {
             PlayIn.TeleportConfirm(t) => self.confirm(i, t),
-            PlayIn.KeepAlive(k) => match self.players.get_mut(i) {
-                Some(p) => match p.keep_alive {
-                    Some(want) => {
-                        if want == k {
-                            p.keep_alive = None
-                        }
-                    },
-                    None => {},
-                },
-                None => {},
-            },
+            PlayIn.KeepAlive(k) => self.ack_keep_alive(i, k),
             PlayIn.Move(mv) => self.moved(i, &mv),
             PlayIn.Chat(text) => {
                 self.chat(i, &text)
@@ -890,33 +887,35 @@ pub const Game = linear struct {
 
     // Up to `CHUNKS_PER_TICK` chunks of the view the client lacks, nearest
     // first (rings around the center), in one chunk batch.
+    fn collect_ring_chunks(p: &Player, want: &mut List(u64)) void {
+        let v = p.view as i32
+        var d: i32 = 0
+        while d <= v and want.len() < CHUNKS_PER_TICK {
+            var dx = 0 - d
+            while dx <= d and want.len() < CHUNKS_PER_TICK {
+                var dz = 0 - d
+                while dz <= d and want.len() < CHUNKS_PER_TICK {
+                    let ring = dx == 0 - d or dx == d or dz == 0 - d or dz == d
+                    if ring {
+                        let k = world.chunk_key(p.center_x +% dx, p.center_z +% dz)
+                        if not p.loaded.contains(&k) { let _ = want.push(k) }
+                    }
+                    dz +%= 1
+                }
+                dx +%= 1
+            }
+            d +%= 1
+        }
+    }
+
     fn stream(self: &mut Self, i: usize) void {
         defer var want = List(u64).init(self.alloc)
         let id = match self.players.get(i) {
             Some(p) => {
-                let v = p.view as i32
-                var d: i32 = 0
-                while d <= v and want.len() < CHUNKS_PER_TICK {
-                    var dx = 0 - d
-                    while dx <= d and want.len() < CHUNKS_PER_TICK {
-                        var dz = 0 - d
-                        while dz <= d and want.len() < CHUNKS_PER_TICK {
-                            let ring = dx == 0 - d or dx == d or dz == 0 - d or dz == d
-                            if ring {
-                                let k = world.chunk_key(p.center_x +% dx, p.center_z +% dz)
-                                if not p.loaded.contains(&k) { let _ = want.push(k) }
-                            }
-                            dz +%= 1
-                        }
-                        dx +%= 1
-                    }
-                    d +%= 1
-                }
+                Game.collect_ring_chunks(p, &mut want)
                 p.id
             },
-            None => {
-                return
-            },
+            None => return,
         }
         if want.len() == 0 {
             return
@@ -1146,40 +1145,50 @@ pub const Game = linear struct {
         }
     }
 
+    fn is_alive_entity(self: &Self, e: EntityId) bool {
+        for o in self.players.as_slice() {
+            if o.entity == e and o.ready and not o.kicked { return true }
+        }
+        false
+    }
+
+    fn collect_visibility(
+        self: &Self,
+        me: &Player,
+        show: &mut List(EntityId),
+        hide: &mut List(EntityId),
+    ) void {
+        if not me.ready or me.kicked { return }
+        for o in self.players.as_slice() {
+            if o.entity == me.entity { continue }
+            let near = o.ready and
+                not o.kicked and
+                chunk_distance(
+                    world.chunk_of(block_of(o.x)),
+                    world.chunk_of(block_of(o.z)),
+                    me.center_x,
+                    me.center_z,
+                ) <=
+                    (me.view as u64)
+            let seen = me.sees(o.entity)
+            if near and not seen { let _ = show.push(o.entity) }
+            if seen and not near { let _ = hide.push(o.entity) }
+        }
+        for e in me.visible.as_slice() {
+            if not self.is_alive_entity(e) { let _ = hide.push(e) }
+        }
+    }
+
     fn visibility_of(self: &mut Self, v: usize) void {
         defer var show = List(EntityId).init(self.alloc)
         defer var hide = List(EntityId).init(self.alloc)
-        let viewer = match self.players.get(v) {
+        let id = match self.players.get(v) {
             Some(me) => {
-                if me.ready and not me.kicked {
-                    for o in self.players.as_slice() {
-                        if o.entity == me.entity { continue }
-                        let near = o.ready and
-                            not o.kicked and
-                            chunk_distance(
-                                world.chunk_of(block_of(o.x)),
-                                world.chunk_of(block_of(o.z)),
-                                me.center_x,
-                                me.center_z,
-                            ) <=
-                                (me.view as u64)
-                        let seen = me.sees(o.entity)
-                        if near and not seen { let _ = show.push(o.entity) }
-                        if seen and not near { let _ = hide.push(o.entity) }
-                    }
-                    for e in me.visible.as_slice() {
-                        var alive = false
-                        for o in self.players.as_slice() {
-                            if o.entity == e and o.ready and not o.kicked { alive = true }
-                        }
-                        if not alive { let _ = hide.push(e) }
-                    }
-                }
-                Some(me.id)
+                self.collect_visibility(me, &mut show, &mut hide)
+                me.id
             },
-            None => None,
+            None => return,
         }
-        let id = viewer ?? return
         for e in show.as_slice() {
             if self.info_update(e) is Some(b) {
                 self.outbox.push(id, b)
@@ -1293,6 +1302,43 @@ pub const Game = linear struct {
     pub fn kicks_pending(self: &Self) usize { self.kicks.len() }
 }
 
+fn encode_entity_move(
+    p: &Player,
+    delta: ?(i16, i16, i16),
+    turned: bool,
+    yaw: u8,
+    pitch: u8,
+    alloc: Allocator,
+) ?List(u8) {
+    let id = p.entity.raw()
+    if delta is Some((x, y, z)) {
+        if turned {
+            let t = play.EntityPositionRotation {
+                id: id,
+                dx: x,
+                dy: y,
+                dz: z,
+                yaw: yaw,
+                pitch: pitch,
+                on_ground: p.on_ground,
+            }
+            return encode(play.EntityPositionRotation, &t, alloc).ok()
+        }
+        let t = play.EntityPosition { id: id, dx: x, dy: y, dz: z, on_ground: p.on_ground }
+        return encode(play.EntityPosition, &t, alloc).ok()
+    }
+    let t = play.TeleportEntity {
+        id: id,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        yaw: yaw,
+        pitch: pitch,
+        on_ground: p.on_ground,
+    }
+    encode(play.TeleportEntity, &t, alloc).ok()
+}
+
 // The move packets of `p` since the last broadcast (position and / or
 // rotation, or a teleport past 8 blocks; and the head rotation), its
 // entity; None when it did not move.
@@ -1318,34 +1364,7 @@ fn move_packets(p: &mut Player, alloc: Allocator) ?(EntityId, ?List(u8), ?List(u
         None
     }
     let id = p.entity.raw()
-    let first: ?List(u8) = if delta is Some((x, y, z)) {
-        if turned {
-            let t = play.EntityPositionRotation {
-                id: id,
-                dx: x,
-                dy: y,
-                dz: z,
-                yaw: yaw,
-                pitch: pitch,
-                on_ground: p.on_ground,
-            }
-            encode(play.EntityPositionRotation, &t, alloc).ok()
-        } else {
-            let t = play.EntityPosition { id: id, dx: x, dy: y, dz: z, on_ground: p.on_ground }
-            encode(play.EntityPosition, &t, alloc).ok()
-        }
-    } else {
-        let t = play.TeleportEntity {
-            id: id,
-            x: p.x,
-            y: p.y,
-            z: p.z,
-            yaw: yaw,
-            pitch: pitch,
-            on_ground: p.on_ground,
-        }
-        encode(play.TeleportEntity, &t, alloc).ok()
-    }
+    let first = encode_entity_move(p, delta, turned, yaw, pitch, alloc)
     let head: ?List(u8) = if yaw != p.sent_yaw {
         match encode(play.HeadRotation, &play.HeadRotation { id: id, yaw: yaw }, alloc) {
             Ok(b) => Some(b),
@@ -1363,6 +1382,21 @@ fn move_packets(p: &mut Player, alloc: Allocator) ?(EntityId, ?List(u8), ?List(u
 }
 
 // -- the thread -------------------------------------------------------------------
+
+fn drain_until(r: &mut Receiver(ToTick), g: &mut Game, clock: &Clock, next: Instant) bool {
+    loop {
+        let now = clock.now()
+        let wait = next.since(now) ?? return false
+        match r.recv_timeout(wait) {
+            Ok(m) => {
+                if g.handle(m, clock) { return true }
+            },
+            Err(RecvError.TimedOut) => return false,
+            Err(RecvError.Empty) => return false,
+            Err(RecvError.Closed) => return true,
+        }
+    }
+}
 
 /// Runs the tick thread until `Stop`; then the stop path (see the module
 /// doc).  Returns the counters.
@@ -1387,28 +1421,7 @@ pub fn run(
     }
     let step = Duration.from_millis(TICK_MS)
     var next = clock.now().checked_add(step) ?? clock.now()
-    var stop = false
-    while not stop {
-        // messages until the deadline
-        loop {
-            let now = clock.now()
-            let wait = next.since(now) ?? break
-            match r.recv_timeout(wait) {
-                Ok(m) => {
-                    if g.handle(m, clock) {
-                        stop = true
-                        break
-                    }
-                },
-                Err(RecvError.TimedOut) => break,
-                Err(RecvError.Empty) => break,
-                Err(RecvError.Closed) => {
-                    stop = true
-                    break
-                },
-            }
-        }
-        if stop { break }
+    while not drain_until(&mut r, &mut g, clock, next) {
         g.tick(clock, rng)
         g.flush(&net)
         if settings.autosave_ticks > 0 and g.outbox.stats.ticks % settings.autosave_ticks == 0 {

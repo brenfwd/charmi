@@ -20,11 +20,13 @@
 
 import std.heap
 import std.rpc.observe.TraceContext
+import std.sync
 import std.sys
 import std.testing
 import std.thread
 import std.time
 import std.time.Clock
+import std.time.ClockRef
 import std.time.Duration
 
 /// Why a scope is done.
@@ -37,8 +39,9 @@ const NO_DEADLINE: u64 = 18446744073709551615
 // entire lifetime, so moving `Scope` or `CallCtx` never dangles.
 const ScopeNode = @sync(true) struct {
     refs: usize,
-    // 0: None, else `*Clock` (the caller's `Clock` outlives scopes created on it).
-    clock_addr: usize,
+    // Owned handle on the clock the deadlines are measured on (released with the node), so the node
+    // never depends on the caller's `Clock` staying put.
+    clock: ?ClockRef,
     // Owned (+1 ref) parent node, released when this node's refcount reaches 0.
     parent: ?*mut ScopeNode,
     // Absolute on `clock`, in nanoseconds; NO_DEADLINE for none.
@@ -67,23 +70,19 @@ fn alloc_or_exit(comptime T: type) *mut T {
     }
 }
 
+// `clock` is a handle the new node owns.
 fn alloc_node(
-    clock: ?&Clock,
+    clock: ?ClockRef,
     parent: ?*mut ScopeNode,
     deadline_ns: u64,
     trace: TraceContext,
 ) *mut ScopeNode {
-    let clk: usize = match clock {
-        // SAFETY: only the clock's address is stored; read back while the scope lives.
-        Some(c) => unsafe { @bit_cast(usize, c as *Clock) },
-        None => 0,
-    }
     let ptr = alloc_or_exit(ScopeNode)
     // SAFETY: `ptr` is a freshly allocated `ScopeNode` block.
     unsafe {
         ptr.write(ScopeNode {
             refs: 1,
-            clock_addr: clk,
+            clock: clock,
             parent: parent,
             deadline_ns: deadline_ns,
             cancelled: 0,
@@ -97,7 +96,9 @@ fn alloc_node(
 // SAFETY: `p` is a live `ScopeNode` with refcount >= 1.
 unsafe fn retain_node(p: *mut ScopeNode) void {
     // SAFETY: `refs` is this node's own atomic refcount word.
-    unsafe { let _ = sys.atomic_add(usize, &mut (*p).refs as *mut usize, 1, sys.RELAXED) }
+    unsafe {
+        sync.refcount_guard(sys.atomic_add(usize, &mut (*p).refs as *mut usize, 1, sys.RELAXED))
+    }
 }
 
 // SAFETY: `p` is a live `ScopeNode` and the caller owns one reference to it.
@@ -114,6 +115,7 @@ unsafe fn release_node(p: *mut ScopeNode) void {
         unsafe { sys.atomic_fence(sys.ACQUIRE) }
         // SAFETY: refcount reached 0; this thread is the sole owner of `node`.
         let next = unsafe { (*node).parent }
+        if unsafe { (*node).clock } is Some(c) { c.deinit() }
         var bx = unsafe { (*node).trace_box }
         while bx != 0 {
             // SAFETY: every box on the chain was made by `node_set_trace` for this node alone.
@@ -128,14 +130,9 @@ unsafe fn release_node(p: *mut ScopeNode) void {
 }
 
 // SAFETY: `p` is a live `ScopeNode`.
-unsafe fn node_clock(p: *mut ScopeNode) ?&Clock {
-    let addr = unsafe { (*p).clock_addr }
-    if addr == 0 {
-        None
-    } else {
-        // SAFETY: non-zero `clock_addr` came from a live `&Clock` in `alloc_node`.
-        Some(unsafe { &*@bit_cast(*Clock, addr) })
-    }
+unsafe fn node_clock(p: *mut ScopeNode) ?ClockRef {
+    // SAFETY: `clock` is immutable after `alloc_node`; the node owns its handle.
+    unsafe { (*p).clock }
 }
 
 // SAFETY: `p` is a live `ScopeNode`.
@@ -164,7 +161,7 @@ unsafe fn node_remaining_ns(p: *mut ScopeNode) ?u64 {
     var left: ?u64 = None
     var at: ?*mut ScopeNode = Some(p)
     while at is Some(n) {
-        // SAFETY: `n` is a live `ScopeNode` on the refcounted ancestor chain; `deadline_ns` and `clock_addr` are immutable.
+        // SAFETY: `n` is a live `ScopeNode` on the refcounted ancestor chain; `deadline_ns` and `clock` are immutable.
         let dl = unsafe { (*n).deadline_ns }
         if dl != NO_DEADLINE {
             if unsafe { node_clock(n) } is Some(c) {
@@ -323,9 +320,10 @@ pub const CallCtx = @send(true) @sync(true) linear struct {
     /// True if this scope (or an ancestor) carries a non-empty `TraceContext`.
     pub fn has_trace(@noescape self: &Self) bool { not self.trace().is_empty() }
 
-    pub(package) fn clock(self: &Self) ?&Clock {
+    // A new handle on the node's clock: `time.release_clock` it.
+    pub(package) fn clock(self: &Self) ?ClockRef {
         // SAFETY: `self` keeps the node alive.
-        unsafe { node_clock(self.ptr()) }
+        if unsafe { node_clock(self.ptr()) } is Some(c) { Some(c.retain()) } else { None }
     }
 }
 
@@ -355,15 +353,16 @@ pub const Scope = @send(true) @sync(true) linear struct {
 
     /// A scope without a deadline (cancel only).
     pub fn new(clock: ?&Clock) Scope {
-        let p = alloc_node(clock, None, NO_DEADLINE, TraceContext.EMPTY)
+        let p = alloc_node(time.share_clock(clock), None, NO_DEADLINE, TraceContext.EMPTY)
         // SAFETY: `p` is a freshly allocated `ScopeNode` with refcount 1 owned by the returned `Scope`.
         Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
     }
 
     /// A scope whose deadline is `d` from now on `clock`.
     pub fn timeout(clock: &Clock, d: Duration) Scope {
-        let dl = absolute(clock, saturate(d.as_nanos()))
-        let p = alloc_node(Some(clock), None, dl, TraceContext.EMPTY)
+        let handle = clock.share()
+        let dl = absolute(&handle, saturate(d.as_nanos()))
+        let p = alloc_node(Some(handle), None, dl, TraceContext.EMPTY)
         // SAFETY: `p` is a freshly allocated `ScopeNode` with refcount 1 owned by the returned `Scope`.
         Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
     }
@@ -383,7 +382,7 @@ pub const Scope = @send(true) @sync(true) linear struct {
     pub fn child(self: &Self, timeout: ?Duration) Scope {
         let clk = self.inner.clock()
         let dl = match (clk, timeout) {
-            (Some(c), Some(d)) => absolute(c, saturate(d.as_nanos())),
+            (Some(c), Some(d)) => absolute(&c, saturate(d.as_nanos())),
             _ => NO_DEADLINE,
         }
         let parent_ptr = self.inner.ptr()
@@ -416,11 +415,12 @@ pub const Scope = @send(true) @sync(true) linear struct {
             },
             None => None,
         }
-        let dl = match clock {
-            Some(c) => if remaining_ns == 0 { NO_DEADLINE } else { absolute(c, remaining_ns) },
+        let handle = time.share_clock(clock)
+        let dl = match handle {
+            Some(c) => if remaining_ns == 0 { NO_DEADLINE } else { absolute(&c, remaining_ns) },
             None => NO_DEADLINE,
         }
-        let p = alloc_node(clock, pnode, dl, trace)
+        let p = alloc_node(handle, pnode, dl, trace)
         // SAFETY: `p` is a freshly allocated `ScopeNode` with refcount 1 owned by the returned `Scope`.
         Scope { inner: CallCtx { node_addr: unsafe { @bit_cast(usize, p) } } }
     }
@@ -456,7 +456,7 @@ pub const Scope = @send(true) @sync(true) linear struct {
 fn saturate(ns: u128) u64 { u64.try_from(ns) ?? NO_DEADLINE - 1 }
 
 // `ns` from now on `clock`, saturating below NO_DEADLINE; at least 1 so that "0 left" stays "expired".
-fn absolute(clock: &Clock, ns: u64) u64 {
+fn absolute(clock: &ClockRef, ns: u64) u64 {
     let now = clock.now().nanos()
     (now.checked_add(ns) ?? NO_DEADLINE).min(NO_DEADLINE - 1)
 }

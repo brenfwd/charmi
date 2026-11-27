@@ -1,0 +1,381 @@
+// std.db.sql.ast: the syntax tree of one SQL statement (std.db.sql, docs/design/sql-compiler.md "Layers").
+//
+// The tree is flat: nodes live in one compile-time array and name their children by index, so a pass walks it
+// without recursion over Charmi values.  Index 0 is no node (`NONE`): an absent child, the end of a list.  A
+// list (the select list, a call's arguments, the FROM items) is its first node, the rest chained by `next`.
+// Every node keeps its first token and one past its last (`tok`, `end`), so a later error sits at the token and
+// a pass can print the node's source again.  `kids` holds the children by slot; each kind's slots are named
+// below, beside the kind.
+
+import std.db.sql.lex.Tok
+import std.meta.list
+
+pub const NONE: usize = 0
+
+/// What a node is.  The children each kind holds are its slot constants (`SEL_*` for `Select`, ..).
+pub const NodeKind = enum {
+    None,
+    // Statements and their parts
+    Select,  // SEL_WITH, SEL_BODY (cores, by `next`, each but the first with its compound `op`), SEL_ORDER, SEL_LIMIT, SEL_OFFSET
+    Core,  // CORE_COLS, CORE_FROM, CORE_WHERE, CORE_GROUP, CORE_HAVING, CORE_WINDOW; flags DISTINCT / ALL
+    Values,  // VALUES (..), (..): KID (a list of `Row`)
+    Row,  // ( e, .. ): KID (the values)
+    ResultCol,  // KID (the expression), ALIAS
+    Star,  // `*` or `t.*`: KID (the table's `Name`, or NONE)
+    With,  // KID (the `Cte` list); flag RECURSIVE
+    Cte,  // CTE_NAME, CTE_COLS, CTE_BODY; flags MATERIALIZED / NOT_MATERIALIZED
+    Term,  // an ORDER BY term or a conflict target's column: KID; flags ASC / DESC / NULLS_FIRST / NULLS_LAST
+    NamedWindow,  // WINDOW name AS (..): KID (the `Name`), WIN_DEF
+    Insert,  // DML_WITH, DML_TABLE, INS_COLS, INS_SOURCE, INS_UPSERT, DML_RETURNING; `op` the OR conflict; flag REPLACE_VERB
+    DefaultValues,
+    Upsert,  // UPS_TARGET (`Term`s), UPS_TARGET_WHERE, UPS_SET, UPS_WHERE; flag DO_NOTHING
+    Update,  // DML_WITH, DML_TABLE, UPD_SET, UPD_FROM, DML_WHERE, DML_RETURNING; `op` the OR conflict
+    Delete,  // DML_WITH, DML_TABLE, DML_WHERE, DML_RETURNING
+    Pragma,  // PRAGMA [schema.]name [= value | (value)]: KID (the `Name`), SCHEMA, PRAGMA_VALUE; `op` Eq for `= value`
+    Assign,  // SET c = e: KID (the column `Name`s), VALUE; flag MULTI for `(a, b) = ..`
+    // FROM items; each but the first carries its join `op` (and NATURAL / OUTER), and FROM_ON or FROM_USING
+    TableRef,  // KID (the `Name`), SCHEMA, ALIAS, INDEXED (an index `Name`), FROM_ON, FROM_USING; flag NOT_INDEXED
+    TableFn,  // KID (the `Name`), SCHEMA, ALIAS, ARGS, FROM_ON, FROM_USING
+    SubqueryFrom,  // KID (the `Select`), _, ALIAS, _, FROM_ON, FROM_USING
+    JoinGroup,  // ( a JOIN b ): KID (the items), _, ALIAS, _, FROM_ON, FROM_USING
+    // Expressions
+    Name,  // an identifier; also a column of a column list
+    Column,  // KID (the column's `Name`), TABLE, SCHEMA
+    Number,
+    String,  // `tok .. end` are the adjacent string tokens that make one literal
+    Null,
+    Bool,
+    CurrentTime,  // CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP
+    Param,  // `$name`, `$a.b`, `$( expr )`: `tok` is the `$`
+    Patch,  // `$p ?? e` (a partial update's value): KID (the `Param`), VALUE
+    Unary,  // `op` Neg / Pos / BitNot / Not, or postfix IsNull / IsNotNull: KID
+    Binary,  // `op`: KID (left), VALUE (right); Like / Glob / Regexp / Match: ESCAPE too; flag NOT
+    Between,  // KID, LOW, HIGH; flag NOT
+    In,  // KID, VALUE (a `Row` list, a `Select`, a `TableRef` / `TableFn`, or a list `Param`); flag NOT
+    Collate,  // KID, VALUE (the collation's `Name`)
+    Case,  // CASE_OPERAND, CASE_WHENS (`When`s), CASE_ELSE
+    When,  // KID (the condition), VALUE (the result)
+    Cast,  // KID, VALUE (the `TypeName`)
+    TypeName,  // a type's tokens: `tok .. end`
+    Exists,  // KID (the `Select`)
+    Subquery,  // ( SELECT .. ) as a value: KID (the `Select`)
+    RowValue,  // ( a, b, .. ): KID (the values)
+    Call,  // KID (the function's `Name`), ARGS, CALL_ORDER, CALL_FILTER, CALL_OVER; flags DISTINCT / STAR
+    // Windows
+    WindowDef,  // WIN_BASE (a `Name`), WIN_PARTITION, WIN_ORDER, WIN_FRAME
+    Frame,  // `op` Rows / Range / Groups: FRAME_START, FRAME_END (`Bound`s); flags EXCLUDE_*
+    Bound,  // `op` UnboundedPreceding / Preceding / CurrentRow / Following / UnboundedFollowing: KID (the offset)
+}
+
+/// An operator, compound, join, frame, bound or conflict resolution: what `op` of a node says, by its kind.
+pub const Op = enum {
+    None,
+    // Binary and unary operators
+    Or,
+    And,
+    Not,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Is,
+    IsNot,
+    IsDistinct,
+    IsNotDistinct,
+    Like,
+    Glob,
+    Regexp,
+    Match,
+    BitAnd,
+    BitOr,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
+    Arrow,
+    Arrow2,
+    Neg,
+    Pos,
+    BitNot,
+    IsNull,
+    IsNotNull,
+    // Compound SELECTs
+    Union,
+    UnionAll,
+    Intersect,
+    Except,
+    // Joins
+    Comma,
+    Join,
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+    // Frames and their bounds
+    Rows,
+    Range,
+    Groups,
+    UnboundedPreceding,
+    Preceding,
+    CurrentRow,
+    Following,
+    UnboundedFollowing,
+    // INSERT OR .., UPDATE OR ..
+    Rollback,
+    Abort,
+    Replace,
+    Fail,
+    Ignore,
+}
+
+// Flags (`Node.flags`), by the kinds that set them.
+pub const DISTINCT: u32 = 1
+pub const ALL: u32 = 2
+pub const NOT: u32 = 4
+pub const NATURAL: u32 = 8
+pub const OUTER: u32 = 16
+pub const RECURSIVE: u32 = 32
+pub const MATERIALIZED: u32 = 64
+pub const NOT_MATERIALIZED: u32 = 128
+pub const ASC: u32 = 256
+pub const DESC: u32 = 512
+pub const NULLS_FIRST: u32 = 1024
+pub const NULLS_LAST: u32 = 2048
+pub const STAR: u32 = 4096
+pub const DO_NOTHING: u32 = 8192
+pub const MULTI: u32 = 16384
+pub const REPLACE_VERB: u32 = 32768
+pub const NOT_INDEXED: u32 = 65536
+pub const EXCLUDE_NO_OTHERS: u32 = 131072
+pub const EXCLUDE_CURRENT_ROW: u32 = 262144
+pub const EXCLUDE_GROUP: u32 = 524288
+pub const EXCLUDE_TIES: u32 = 1048576
+/// A LIMIT written `LIMIT offset, count` (the count is SEL_LIMIT either way).
+pub const LIMIT_COMMA: u32 = 2097152
+
+// Child slots.  Most kinds use KID for their main child and VALUE for a second one.
+pub const SLOTS: usize = 6
+pub const KID: usize = 0
+pub const VALUE: usize = 1
+pub const LOW: usize = 1
+pub const HIGH: usize = 2
+pub const ESCAPE: usize = 2
+
+pub const SEL_WITH: usize = 0
+pub const SEL_BODY: usize = 1
+pub const SEL_ORDER: usize = 2
+pub const SEL_LIMIT: usize = 3
+pub const SEL_OFFSET: usize = 4
+
+pub const CORE_COLS: usize = 0
+pub const CORE_FROM: usize = 1
+pub const CORE_WHERE: usize = 2
+pub const CORE_GROUP: usize = 3
+pub const CORE_HAVING: usize = 4
+pub const CORE_WINDOW: usize = 5
+
+pub const ALIAS: usize = 2
+pub const SCHEMA: usize = 1
+pub const TABLE: usize = 1
+pub const COL_SCHEMA: usize = 2
+pub const INDEXED: usize = 3
+pub const ARGS: usize = 3
+pub const FROM_ON: usize = 4
+pub const FROM_USING: usize = 5
+
+pub const CTE_NAME: usize = 0
+pub const CTE_COLS: usize = 1
+pub const CTE_BODY: usize = 2
+
+pub const WIN_DEF: usize = 1
+pub const WIN_BASE: usize = 0
+pub const WIN_PARTITION: usize = 1
+pub const WIN_ORDER: usize = 2
+pub const WIN_FRAME: usize = 3
+pub const FRAME_START: usize = 0
+pub const FRAME_END: usize = 1
+
+pub const CALL_ORDER: usize = 2
+pub const CALL_FILTER: usize = 4
+pub const CALL_OVER: usize = 5
+
+pub const CASE_OPERAND: usize = 0
+pub const CASE_WHENS: usize = 1
+pub const CASE_ELSE: usize = 2
+
+pub const DML_WITH: usize = 0
+pub const DML_TABLE: usize = 1
+pub const DML_WHERE: usize = 4
+pub const DML_RETURNING: usize = 5
+pub const INS_COLS: usize = 2
+pub const INS_SOURCE: usize = 3
+pub const INS_UPSERT: usize = 4
+pub const UPD_SET: usize = 2
+pub const UPD_FROM: usize = 3
+
+pub const UPS_TARGET: usize = 0
+pub const UPS_TARGET_WHERE: usize = 1
+pub const UPS_SET: usize = 2
+pub const UPS_WHERE: usize = 3
+pub const PRAGMA_VALUE: usize = 2
+
+pub const Node = struct {
+    pub kind: NodeKind,
+    pub op: Op,
+    pub flags: u32,
+    /// The node's first token, and one past its last.
+    pub tok: usize,
+    pub end: usize,
+    pub kids: [SLOTS]usize,
+    /// The next node of the list this one is in, or NONE.
+    pub next: usize,
+}
+
+/// A statement's tree: `nodes[root]` is the statement, over the tokens `toks` (`End` last).
+pub const Ast = struct {
+    pub nodes: []Node,
+    pub toks: []Tok,
+    pub root: usize,
+
+    pub fn at(self: &Ast, n: usize) Node { self.nodes[n] }
+
+    pub fn kind(self: &Ast, n: usize) NodeKind { self.nodes[n].kind }
+
+    pub fn kid(self: &Ast, n: usize, slot: usize) usize { self.nodes[n].kids[slot] }
+
+    pub fn has(self: &Ast, n: usize, flag: u32) bool { self.nodes[n].flags & flag != 0 }
+
+    /// The first token of node `n`.
+    pub fn first(self: &Ast, n: usize) Tok { self.toks[self.nodes[n].tok] }
+
+    /// The nodes of the list that starts at `head`, in order (NONE: empty).
+    pub fn items(self: &Ast, head: usize) []usize { chain_items(self.nodes, head) }
+}
+
+/// The nodes of `nodes` on the list that starts at `head`, in order.
+fn chain_items(comptime nodes: []Node, comptime head: usize) []usize {
+    comptime {
+        var out = list.List(usize).init()
+        var n = head
+        while n != NONE {
+            out.push(n)
+            n = nodes[n].next
+        }
+        out.as_slice()
+    }
+}
+
+/// The finished tree of builder `t`, `root` its statement.
+pub fn finish(t: Tree, root: usize) Ast {
+    Ast { nodes: t.nodes.as_slice(), toks: t.toks, root: root }
+}
+
+/// A tree being built (the parser's): nodes are added and their children set as they are read; `finish(tree)`
+/// makes the `Ast`.  A `Tree` lives in its builder's state only: a function cannot return one (it holds
+/// compile-time memory that is gone at run time).
+pub const Tree = struct {
+    nodes: list.List(Node),
+    pub toks: []Tok,
+
+    /// An empty tree over `toks`; `start` adds node 0 (NONE).
+    pub fn init(toks: []Tok) Tree { Tree { nodes: list.List(Node).init(), toks: toks } }
+
+    /// Adds node 0, NONE, before the first real node.
+    pub fn start(self: &mut Tree) { self.nodes.push(blank(NodeKind.None, 0)) }
+
+    pub fn at(self: &Tree, n: usize) Node { self.nodes.at(n) }
+
+    pub fn kind(self: &Tree, n: usize) NodeKind { self.nodes.at(n).kind }
+
+    pub fn kid(self: &Tree, n: usize, slot: usize) usize { self.nodes.at(n).kids[slot] }
+
+    pub fn first(self: &Tree, n: usize) Tok { self.toks[self.nodes.at(n).tok] }
+
+    /// The nodes of the list that starts at `head`, in order.
+    pub fn items(self: &Tree, head: usize) []usize { chain_items(self.nodes.as_slice(), head) }
+
+    /// A new node of `kind` starting at token `tok`; its end is set by `set_end`.
+    pub fn push(self: &mut Tree, kind: NodeKind, tok: usize) usize {
+        self.nodes.push(blank(kind, tok))
+        self.nodes.len() - 1
+    }
+
+    pub fn set_kid(self: &mut Tree, n: usize, slot: usize, child: usize) {
+        var node = self.nodes.at(n)
+        node.kids[slot] = child
+        let _ = self.nodes.set(n, node)
+    }
+
+    pub fn set_kind(self: &mut Tree, n: usize, kind: NodeKind) {
+        var node = self.nodes.at(n)
+        node.kind = kind
+        let _ = self.nodes.set(n, node)
+    }
+
+    pub fn set_op(self: &mut Tree, n: usize, op: Op) {
+        var node = self.nodes.at(n)
+        node.op = op
+        let _ = self.nodes.set(n, node)
+    }
+
+    pub fn set_flag(self: &mut Tree, n: usize, flag: u32) {
+        var node = self.nodes.at(n)
+        node.flags = node.flags | flag
+        let _ = self.nodes.set(n, node)
+    }
+
+    /// Node `n` spans tokens `tok .. end` (an expression with the parentheses around it).
+    pub fn span(self: &mut Tree, n: usize, tok: usize, end: usize) {
+        var node = self.nodes.at(n)
+        node.tok = tok
+        node.end = end
+        let _ = self.nodes.set(n, node)
+    }
+
+    /// Node `n` ends before token `end`.
+    pub fn set_end(self: &mut Tree, n: usize, end: usize) {
+        var node = self.nodes.at(n)
+        node.end = end
+        let _ = self.nodes.set(n, node)
+    }
+
+    /// Chains `n` after `prev` in a list.
+    pub fn link(self: &mut Tree, prev: usize, n: usize) {
+        var node = self.nodes.at(prev)
+        node.next = n
+        let _ = self.nodes.set(prev, node)
+    }
+}
+
+fn blank(kind: NodeKind, tok: usize) Node {
+    Node {
+        kind: kind,
+        op: Op.None,
+        flags: 0,
+        tok: tok,
+        end: tok,
+        kids: [NONE] ** SLOTS,
+        next: NONE
+    }
+}
+
+/// A list being built: its first and last node.
+pub const Chain = struct {
+    pub head: usize,
+    pub tail: usize,
+
+    pub fn init() Chain { Chain { head: NONE, tail: NONE } }
+
+    /// Appends node `n`.
+    pub fn push(self: &mut Chain, ast: &mut Tree, n: usize) {
+        if self.head == NONE { self.head = n } else { ast.link(self.tail, n) }
+        self.tail = n
+    }
+}
