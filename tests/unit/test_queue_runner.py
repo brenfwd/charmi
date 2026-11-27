@@ -66,6 +66,8 @@ class FakeSteps:
         self.smoke_probes = []  # the `checks` of each smoke probe
         self.spot_names = []  # corpus tests a red `spot-bad` stage names
         self.rerun_runs = None
+        self.rerun_always_red = False  # the spot re-run is red on every tree: master itself
+        self.rerun_times_out_without_a_red_file = False  # ... or hits its timeout where no `spotr-` file is
         self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
         self.fmt_noop = False  # fmt changes nothing (a formatter that disagrees with the check)
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
@@ -155,6 +157,10 @@ class FakeSteps:
         self.rerun_runs = runs
         asked = {w for run in runs for w in run}
         red = [n for n in self.spot_red_names() if f"run/{n}.charmi" in asked]
+        if self.rerun_always_red:
+            return False, self.spot_red_output(["master"])
+        if self.rerun_times_out_without_a_red_file and not red:
+            return False, "x test --local: no result in 1800 s"
         return not red, self.spot_red_output(red)
 
     def quick(self):
@@ -607,15 +613,37 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.steps.calls.count("spot"), 2)  # the red one, and the resumed one that is green
         self.assertIn(" ATTRIBUTE green after evicting b: resuming at the spot checks", events)
 
-    def test_a_spot_red_its_re_run_does_not_show_is_bisected_with_the_spot_stage(self):
+    def test_a_spot_red_whose_re_run_is_green_on_the_train_is_a_flake_and_the_train_continues(self):
         self.set_evict(True)
         self.steps.spot_names = ["run/flaky.charmi"]
         self.add_lanes(("a", "a.txt"), ("b", "spot-bad"))
         self.run_queue(once=True)
-        self.assertIn("ATTRIBUTE spot re-run does not pin it (green on the train): bisecting with spot probes", self.events())
-        self.assertIn(" PROBE spot checks on master + a b\n", self.events())
-        self.assertRegex(self.events(), r" EVICTED b spot checks ")
-        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a"], ["b"]))
+        events = self.events()
+        self.assertIn(" FLAKE 1 target(s): run/flaky.charmi: green on the train when run again; continuing at the smoke stage", events)
+        self.assertNotIn(" PROBE spot", events)
+        self.assertEqual(self.steps.calls.count("spot"), 1)  # not run again
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "b"], []))
+
+    def test_a_spot_red_that_is_red_on_master_alone_waits_for_a_fix_without_bisecting(self):
+        self.set_evict(True)
+        self.steps.rerun_always_red = True
+        self.add_lanes(("a", "spotr-A"), ("b", "b.txt"))
+        with self.assertRaises(StillWaiting):  # no fixer pushes
+            self.run_queue(once=True)
+        events = self.events()
+        self.assertRegex(events, r" MASTER RED run/A.charmi fail on origin/master without the train")
+        self.assertNotIn(" BISECT spot checks", events.replace(" BISECT spot checks red at", ""))
+        self.assertNotIn(" EVICTED", events)
+        self.assertIn("a fixer pushes the fix", events)
+
+    def test_a_re_run_that_times_out_on_master_does_not_read_as_a_red_master(self):
+        self.set_evict(True)
+        self.steps.rerun_times_out_without_a_red_file = True
+        self.add_lanes(("a", "spotr-A"), ("b", "b.txt"))
+        self.run_queue(once=True)
+        self.assertNotIn(" MASTER RED", self.events())
+        self.assertRegex(self.events(), r" EVICTED a spot checks \(re-run: run/A.charmi\) ")
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["b"], ["a"]))
 
     def test_a_smoke_red_is_attributed_with_smoke_probes_of_the_failing_check_only(self):
         self.set_evict(True)
@@ -1532,11 +1560,74 @@ class SpotFailuresTest(unittest.TestCase):
         out = self.run_out("charmc/src/x.charmi std.y", 'test no.such.module: "t" ... FAILED')
         self.assertEqual(qr.spot_failures(out, "/nonexistent"), [["charmc/src/x.charmi", "std.y"]])
 
-    def test_more_than_attribute_max_targets_keep_the_run_whole(self):
-        body = "\n".join(f"FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX + 1))
-        self.assertEqual(qr.spot_failures(self.run_out("-k run", body, "x test: corpus FAILED")), [["-k", "run"]])
+    def test_more_than_attribute_max_targets_keep_the_first_attribute_max(self):
+        body = "\n".join(f"FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX + 5))
+        runs = qr.spot_failures(self.run_out("-k run", body, "x test: corpus FAILED"))
+        self.assertEqual(runs, [[w for i in range(qr.ATTRIBUTE_MAX) for w in ("-k", f"run/t{i}.charmi")]])
+        self.assertTrue(runs.capped)
         body = "\n".join(f"FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX))
-        self.assertEqual(len(qr.spot_failures(self.run_out("-k run", body))[0]), 2 * qr.ATTRIBUTE_MAX)
+        runs = qr.spot_failures(self.run_out("-k run", body))
+        self.assertEqual((len(runs[0]), runs.capped), (2 * qr.ATTRIBUTE_MAX, False))
+
+    def test_a_unittest_module_is_narrowed_to_its_failing_tests_once_each(self):
+        out = self.run_out("tests.unit.test_big", "FAIL: test_a (tests.unit.test_big.C.test_a) (program='x')\n"
+                           "FAIL: test_a (tests.unit.test_big.C.test_a) (program='y')\nFAIL: test_b (tests.unit.test_big.D.test_b)")
+        self.assertEqual(qr.spot_failures(out), [["tests.unit.test_big", "-k", "test_a", "-k", "test_b"]])
+
+    def test_the_real_red_log_of_4c833eec1_yields_only_its_failing_targets_not_the_200_it_listed(self):
+        """Its 4 runs listed 209 targets (a 200-test corpus run kept whole: 26 min); 3 are red, each now capped."""
+        with open(os.path.join(os.path.dirname(__file__), "data", "spot_red_4c833eec1.out"), encoding="utf-8") as f:
+            out = f.read()
+        runs = qr.spot_failures(out)
+        self.assertEqual(len(runs), 3)  # the green run 2 is dropped
+        self.assertEqual(runs[0], ["tests.unit.test_std", "-k", "test_safety_comments", "tests.unit.test_cross", "-k",
+                                   "test_corpus_links_and_runs", "-k", "test_std_tests_build_for_aarch64_linux", "-k",
+                                   "test_std_tests_build_for_macos", "-k", "test_std_tests_run_on_aarch64_linux_static"])
+        self.assertEqual(len(runs[1]), 4)  # the 2 failed of 153
+        self.assertEqual(len(runs[2]), 2 * qr.ATTRIBUTE_MAX)  # 17 failed, the first 12 are kept
+        self.assertTrue(runs.capped)
+        self.assertLess(len(qr.spot_target_names(runs)), 30)
+
+
+class RerunInconclusiveTest(unittest.TestCase):
+    def test_a_timeout_and_a_failed_dev_build_say_nothing_about_the_tests(self):
+        self.assertTrue(qr.rerun_inconclusive("x test --local: no result in 1800 s"))
+        self.assertTrue(qr.rerun_inconclusive("dev build failed\nerror"))
+        self.assertFalse(qr.rerun_inconclusive("FAIL     run/x.charmi"))
+
+
+class ToolingUnitModulesTest(unittest.TestCase):
+    """tooling_unit_modules: the tests/unit modules a fast lane touching tools/ or tests/unit must also run."""
+
+    def setUp(self):
+        self.tree = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tree.cleanup)
+        unit = os.path.join(self.tree.name, "tests", "unit")
+        os.makedirs(unit)
+        for name, text in {"test_a.py": "from tools.coord import queue_runner as qr\n", "test_b.py": "import os\n",
+                           "test_c.py": "PATH = 'tools/coord/smoke.sh'\n", "test_d.py": "import queue_runner_other\n",
+                           "helper.py": "import queue_runner\n"}.items():
+            with open(os.path.join(unit, name), "w", encoding="utf-8") as f:
+                f.write(text)
+
+    def modules(self, *files):
+        return qr.tooling_unit_modules(self.tree.name, set(files))
+
+    def test_the_modules_that_import_or_name_a_changed_tools_file(self):
+        self.assertEqual(self.modules("tools/coord/queue_runner.py"), ["tests.unit.test_a"])
+        self.assertEqual(self.modules("tools/coord/smoke.sh", "tools/coord/queue_runner.py"), ["tests.unit.test_a", "tests.unit.test_c"])
+
+    def test_a_changed_test_module_runs_itself(self):
+        self.assertEqual(self.modules("tests/unit/test_b.py"), ["tests.unit.test_b"])
+
+    def test_a_lane_outside_tooling_runs_none(self):
+        self.assertEqual(self.modules("std/str.charmi", "docs/x.md"), [])
+
+    def test_tooling_unit_runs_skips_modules_the_lane_names_itself(self):
+        entry = types.SimpleNamespace(lane="t", tests="tests.unit.test_a")
+        with mock.patch.object(qr, "lane_files", return_value={"t": {"tools/coord/queue_runner.py", "tools/coord/smoke.sh"}}), \
+                mock.patch.object(qr, "log"):
+            self.assertEqual(qr.tooling_unit_runs(self.tree.name, [entry]), [["tests.unit.test_c"]])
 
 
 class DevRerunTest(unittest.TestCase):
