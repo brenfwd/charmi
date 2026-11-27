@@ -71,6 +71,7 @@ import sys
 import threading
 import time
 import tomllib
+from typing import NamedTuple
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
@@ -92,6 +93,13 @@ FULL_GATE_DEPS = ("seed", "llvm", "llvm-libc", "llvm-libc-macos", "libcxx", "llv
 DEPS_TOML = "third_party/deps.toml"
 SPOT_CORPUS_CAP = 200  # import-closure corpus tests in the spot checks (distance-first: every direct importer of a typical lane)
 ATTRIBUTE_MAX = 12  # failing tests a dev re-run attributes a bootstrap red with; more only slow each probe
+AUTOFMT_MAX = 20  # files an fmt-only red may have reformatted on integ; more is a lane's mess
+FORMATTER_PATHS = ("charmc/src/fmt/", "charmc/src/frontend/")  # a change here reformats files nobody wrote
+# A lane touching one of these changes what the checks accept: a red file it did not touch may be its doing.
+# (The style-lint allow/baseline tsv files are per-file data: another lane lowering its rows cannot redden mine.)
+RULE_PATHS = (*FORMATTER_PATHS, "tools/style_lint.py", "tools/ratchet.py", "tools/lint.py",
+              "tools/preflight.py", "tools/codemods/defer_let.py", "bootstrap/")
+TRAIN_CHARMC = "train-charmc"  # under the log directory: the compiler the red preflight built, for fmt probes
 MAX_BATCH = 4  # lanes in one gated batch; the oldest first, the rest wait for the next batch
 NEEDS_AUTHOR = "needs-author"  # state directory: lanes held until their branch moves
 PUSH_LOCK = "push.lock"  # under the queue directory: held for each push to the trunk (fast lanes, batch landings)
@@ -705,6 +713,7 @@ class Steps:
     def __init__(self, worktree: str, logs: str = QUEUE_LANE):
         self.worktree = worktree
         self.probes = 0
+        self.train_charmc = ""  # the compiler the red preflight built (saved by keep_red_logs), for fmt probes
         self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{logs}")
         self.master_ci_dir = os.path.expanduser(MASTER_CI_DIR)
         # Every lane waits on this one gate: its scopes get ten times a lane build's share of the CPUs (lib.sh).
@@ -745,6 +754,9 @@ class Steps:
     def begin(self) -> None:
         """A new train: the previous train's stage and gate logs go, so that `./x why queue` shows only this one's."""
         self.probes = 0
+        self.train_charmc = ""
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(self.log_dir, TRAIN_CHARMC))
         for path in glob.glob(os.path.join(self.log_dir, "*.out")) + glob.glob(os.path.join(self.log_dir, "*.log")):
             with contextlib.suppress(OSError):
                 os.remove(path)
@@ -756,7 +768,10 @@ class Steps:
 
     def keep_red_logs(self, sha: str) -> None:
         """The logs of the red stage move to log_dir/red-SHA before the eviction bisect probes (`./x why queue`
-        lists them first)."""
+        lists them first).  The dev compiler the red preflight built is kept too: fmt probes judge by it."""
+        built = os.path.join(self.worktree, "build", "dev", "charmc")
+        if os.path.isfile(built):
+            self.train_charmc = shutil.copy2(built, os.path.join(self.log_dir, TRAIN_CHARMC))
         keep = os.path.join(self.log_dir, f"red-{sha}")
         os.makedirs(keep, exist_ok=True)
         for path in glob.glob(os.path.join(self.log_dir, "*.out")) + glob.glob(os.path.join(self.log_dir, "*.log")):
@@ -784,9 +799,26 @@ class Steps:
         finally:
             self.log_dir = main
 
-    def preflight(self) -> tuple[bool, str]:
-        """Seconds: fmt --check, tracked scratch files, the seed check, the lint tests."""
-        return self.sh("preflight", os.path.join(self.worktree, "x"), "preflight", timeout=900)
+    def preflight(self, only: str | None = None, train_charmc: bool = False) -> tuple[bool, str]:
+        """Seconds: fmt --check, tracked scratch files, the seed check, the lint tests.  `only`: one check (a probe's
+        question); `train_charmc`: fmt by the compiler the red run built, not one built for this tree."""
+        argv = ["--only", only] if only else []
+        env = {"CHARMC": self.train_charmc} if train_charmc and self.train_charmc else None
+        ok, out = self.sh("preflight", os.path.join(self.worktree, "x"), "preflight", *argv, timeout=900, env=env)
+        laps = re.findall(r"^preflight: ([\w-]+ \d+ s)$", out, re.MULTILINE)
+        if laps:
+            log("PREFLIGHT " + ", ".join(laps))
+        return ok, out
+
+    def fmt(self, files: list[str]) -> tuple[bool, str]:
+        """Format `files` with this tree's dev compiler (the red preflight just built it) and commit them."""
+        ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *files)
+        if ok and git(self.worktree, "status", "--porcelain", "--", *files).stdout.strip():
+            git(self.worktree, "add", "--", *files)
+            ok = git(self.worktree, "commit", "-q", "-m", f"integ: charmi fmt ({' '.join(files)})").returncode == 0
+        else:
+            ok = False  # nothing changed: the formatter does not agree with the check
+        return ok, out
 
     def regen(self) -> tuple[bool, str]:
         """VS Code snapshots and decision numbers of the merged tree, committed (seconds; no charmc)."""
@@ -987,6 +1019,43 @@ def failure_lines(text: str, n: int = 6) -> str:
     head = [line for line in first_unittest_failure(lines) if line not in [t.strip() for t in tail]]
     note = ["killed (memory), retry"] if KILLED.search(text) else []
     return last_lines("\n".join([*note, *head, *tail]), n + len(head) + len(note))
+
+
+class PreflightFailure(NamedTuple):
+    check: str  # scratch | trailer | lint | style-lint | ratchet | defer-let | fmt | seed | "" (not a preflight red)
+    files: list[str]  # repo paths the output names; [] = cannot attribute
+    commits: list[str]  # trailer only
+    autofmt: bool  # fmt, and every file from a `Diff in` line (not a syntax error: that is broken code)
+
+
+PREFLIGHT_FAIL = re.compile(r"^preflight: FAIL: (.*)$", re.MULTILINE)
+PREFLIGHT_FILE_LINES = {  # check -> the output lines that name its files (group 1 of each pattern)
+    "scratch": [r"^  (scratch/\S+)$"],
+    "style-lint": [r"^(\S+?):\d+: style-lint\[", r"^style-lint: tools/style-lint-baseline\.tsv: `[^\t`]+\t(\S+)\t"],
+    "ratchet": [r"^ratchet: decision citations: (\S+) rose", r"^ratchet: (?:files|functions) over .*: new ([\w./-]+\.\w+)"],
+    "seed": [r"^\s*--> (\S+?):\d+:\d+"],
+    "fmt": [r"^Diff in (\S+):$", r"^error: (\S+) not formatted"],
+}
+FMT_SYNTAX = re.compile(r"^error: (\S+) not formatted", re.MULTILINE)
+FAIL_CHECKS = (("tracked files under scratch/", "scratch"), ("Claude-Session trailer", "trailer"),
+               ("unconverted", "defer-let"), ("formatting check failed", "fmt"), ("uses a construct newer", "seed"))
+
+
+def preflight_failure(out: str) -> PreflightFailure:
+    """Which preflight check is red and the repo files its output names (the FAIL line decides the check)."""
+    fails = PREFLIGHT_FAIL.findall(out)
+    if not fails:
+        return PreflightFailure("", [], [], False)
+    fail = fails[-1]
+    check = next((name for text, name in FAIL_CHECKS if text in fail), "")
+    if not check and fail.startswith("lint"):  # style-lint and ratchet name files; the lint tests do not
+        check = next((c for c in ("style-lint", "ratchet") if re.search(rf"^{c}: FAIL", out, re.MULTILINE)), "lint")
+    commits = re.findall(r"\b[0-9a-f]{7,40}\b", fail.split(":")[0]) if check == "trailer" else []
+    files = [f for pattern in PREFLIGHT_FILE_LINES.get(check, []) for f in re.findall(pattern, out, re.MULTILINE)]
+    if check == "defer-let":
+        files = [f.strip() for f in fail.split(" in ", 1)[-1].split("\n")[0].split(",") if f.strip()]
+    autofmt = check == "fmt" and bool(files) and not FMT_SYNTAX.search(out)
+    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt)
 
 
 BOOTSTRAP_FAIL = re.compile(r"^\s*FAIL\s+((?:run|reject|test)/\S+)$", re.MULTILINE)
@@ -1334,6 +1403,16 @@ def probe_red(worktree: str, steps, lanes: list[Entry], stage: str) -> tuple[boo
     return bool(red), out
 
 
+def probe_preflight(worktree: str, steps, lanes: list[Entry], check: str, train_charmc: bool = False) -> tuple[bool, str]:
+    """Is the one preflight `check` red on origin/<trunk> plus `lanes` merged?  Seconds, not a full preflight."""
+    log(f"PROBE preflight[{check}] on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.preflight(only=check, train_charmc=train_charmc)
+    return not ok, out
+
+
 def probe_dev(worktree: str, steps, lanes: list[Entry], names: list[str]) -> tuple[bool, str]:
     """Is the dev re-run of the failing tests `names` red on origin/<trunk> plus `lanes` merged?  No preflight,
     regen or spot checks: the corpus run needs none of them."""
@@ -1436,6 +1515,74 @@ def attribute_with_dev(worktree: str, steps, train: list[Entry], stage: str, out
     return found
 
 
+def lane_files(worktree: str, train: list[Entry]) -> dict[str, set[str]]:
+    """The repo files each lane changes against the trunk (its own changes: three dots)."""
+    return {e.lane: set(git(worktree, "diff", "--name-only", "--no-renames", f"{ORIGIN_TRUNK}...{e.ref}").stdout.split())
+            for e in train}
+
+
+def touches(paths: set[str], prefixes: tuple[str, ...]) -> bool:
+    return any(p.startswith(prefixes) for p in paths)
+
+
+def attribute_by_file(worktree: str, train: list[Entry], out: str, touched: dict[str, set[str]]):
+    """A red preflight that names its files (a style-lint finding, an fmt diff, ...): the train lane that changes
+    them is the culprit, with no probe.  (culprit, None, out), or None (names no file, no lane or several touch it,
+    another lane changes the rules): the caller bisects."""
+    f = preflight_failure(out)
+    if not f.check:
+        return None
+    if f.check == "trailer":
+        what = " ".join(f.commits)
+        owners = [e for e in train if any(git(worktree, "merge-base", "--is-ancestor", c, e.ref).returncode == 0
+                                          for c in f.commits)]
+    else:
+        what = ", ".join(f.files)
+        owners = [e for e in train if touched[e.lane] & set(f.files)]
+    if not what:
+        log(f"ATTRIBUTE preflight[{f.check}] red names no file: bisecting")
+        return None
+    if len(owners) != 1:
+        who = f"touched by {', '.join(e.lane for e in owners)}" if owners else "touched by no lane"
+        log(f"ATTRIBUTE preflight[{f.check}] ambiguous: {what} {who}: bisecting")
+        return None
+    culprit = owners[0]
+    for e in train:
+        if e is not culprit and touches(touched[e.lane], RULE_PATHS):
+            log(f"ATTRIBUTE preflight[{f.check}] lane {e.lane} changes the rules: bisecting")
+            return None
+    log(f"ATTRIBUTE preflight[{f.check}] red: {what} is touched only by {culprit.lane}")
+    return culprit, None, out
+
+
+def autofmt(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> dict[str, list[str]]:
+    """A preflight red that is only formatting of lane files: format them on integ (like regen) and go on; the
+    lane branches are never written.  {lane: files} formatted ({} when not applicable or it failed: the caller
+    attributes the red).  Once per tree (`tried`), at most AUTOFMT_MAX files, none of it a formatter change's doing."""
+    f = preflight_failure(out)
+    head = rev(worktree, "HEAD")
+    if not f.autofmt or len(f.files) > AUTOFMT_MAX or head in tried:
+        return {}
+    tried.add(head)
+    touched = lane_files(worktree, train)
+    train_touched = set().union(*touched.values())
+    if touches(train_touched, FORMATTER_PATHS) or not set(f.files) <= train_touched:
+        return {}
+    ok, fmt_out = steps.fmt(f.files)
+    if not ok:
+        log(f"AUTOFMT failed: {failure_lines(fmt_out)}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return {}
+    by_lane = {e.lane: [p for p in f.files if p in touched[e.lane]] for e in train}
+    by_lane = {lane: files for lane, files in by_lane.items() if files}
+    log(f"AUTOFMT preflight: reformatted {len(f.files)} file(s) on origin/{INTEG} at {short(worktree)}: "
+        + ", ".join(f"{p} ({lane})" for lane, files in by_lane.items() for p in files))
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return by_lane
+
+
 def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
@@ -1448,8 +1595,20 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str
         f"each probe up to the {stage} (./x why {QUEUE_LANE})")
     old_integ = rev(worktree, f"origin/{INTEG}")
     found, how = attribute_with_dev(worktree, steps, train, stage, out), ""
+    failure = preflight_failure(out) if stage == "preflight" else None
     if found:
         how = f"(dev re-run: {' '.join(bootstrap_failures(out))}) "
+    elif failure and failure.check:
+        touched = lane_files(worktree, train)
+        found = attribute_by_file(worktree, train, out, touched)
+        if found:
+            how = f"(file: {' '.join(failure.files or failure.commits)}) "
+        else:  # one probed check instead of a full preflight; the train's compiler judges fmt unless a lane changes it
+            only = "lint" if failure.check in ("style-lint", "ratchet") else failure.check
+            reuse = failure.check == "fmt" and not touches(set().union(*touched.values()), FORMATTER_PATHS)
+            log(f"ATTRIBUTE preflight[{only}] bisecting with preflight --only {only}")
+            found = find_culprit(worktree, steps, train, stage,
+                                 lambda lanes: probe_preflight(worktree, steps, lanes, only, reuse))
     else:
         found = find_culprit(worktree, steps, train, stage)
     if found is None:
@@ -1490,6 +1649,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     Every pass first checks that integ holds every lane of the train: no stage runs, and nothing lands, without one."""
     started = time.time()
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
+    formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on integ
+    fmt_tried: set[str] = set()  # trees autofmt has run on: once each
     while True:
         if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
             if not train:
@@ -1509,6 +1670,11 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                 stage, out = land(worktree, steps, train)
                 if not stage:
                     break
+            done = autofmt(worktree, steps, train, out, fmt_tried) if stage == "preflight" and EVICT else {}
+            if done:
+                for lane, files in done.items():
+                    formatted[lane] = formatted.get(lane, []) + files
+                continue
             evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
         except EvictionRequested:  # the stage (or a bisect probe) was killed: the loop's top evicts, merges, restarts
             log("ABANDONED the stage in flight: a lane is evicted by hand")
@@ -1533,7 +1699,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         await_fix(worktree, steps)
     head = short(worktree)
     for e in train:
-        e.move("landed", commit=head, merge=merge_of(worktree, e))
+        extra = {"autofmt": formatted[e.lane]} if e.lane in formatted else {}  # shown by `./x queue list`
+        e.move("landed", commit=head, merge=merge_of(worktree, e), **extra)
     log(f"LANDED {' '.join(e.lane for e in train)} at {head} ({int(time.time() - started)} s)")
 
 
