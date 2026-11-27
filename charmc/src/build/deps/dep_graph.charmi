@@ -31,6 +31,7 @@ import build.deps.packages.relpath
 import build.deps.packages.strip_git_prefix
 import build.deps.report_moves
 import build.deps.trees.hash_directory
+import build.driver
 import build.inputs
 import build.mvs
 import build.project
@@ -177,6 +178,7 @@ pub fn chain_text(ds: &mut Diagnostics, chain: []Text, name: Text) Abort!void {
 }
 
 pub fn spec_source_text(ds: &mut Diagnostics, spec: &DepSpec) Abort!void {
+    if spec.toolchain { return ds.push("the toolchain") }
     if spec.path is Some(p) {
         ds.push("path `")?
         ds.push_text(p)?
@@ -841,11 +843,16 @@ pub fn same_source(
     existing: u32,
 ) Abort!?bool {
     let spec = req.spec
-    if spec.path.is_some() {
+    // A patched package has one source, the patch, whoever asks for it.
+    if patch_of(ds, sp, r, spec.name) is Some(_) { return Ok(Some(true)) }
+    if spec.path.is_some() or spec.toolchain {
         defer var d = List(u8).init(ds.alloc())
-        if not path_dir(ds, sp, r, req, &mut d)? {
-            return Ok(None)
+        let found = if spec.toolchain {
+            toolchain_dir(env, ds, sp, r, req, &mut d)?
+        } else {
+            path_dir(ds, sp, r, req, &mut d)?
         }
+        if not found { return Ok(None) }
         let rt = real_text(ds, &d)?
         d.deinit()
         let same = match sp.packages.get(existing as usize) {
@@ -859,7 +866,8 @@ pub fn same_source(
         Some(p) => (p.url, p.subdir, p.spec, p.commit),
         None => return Ok(None),
     }
-    if esub.len != 0 or not same_canon_url(ds.alloc(), ds.get_text(eurl), ds.get_text(git))? {
+    if not ds.text_eq(esub, spec.subdir ?? diagnostics.EMPTY) or
+        not same_canon_url(ds.alloc(), ds.get_text(eurl), ds.get_text(git))? {
         return Ok(Some(false))
     }
     let (ekind, evalue) = match espec {
@@ -984,7 +992,7 @@ pub fn path_dir(
 ) Abort!bool {
     let spec = req.spec
     let sp_path = spec.path ?? diagnostics.EMPTY
-    defer var base = out.new_like()
+    defer var base = out.init_like()
     var checkout = diagnostics.EMPTY
     var rname = diagnostics.EMPTY
     match req.requester {
@@ -998,15 +1006,15 @@ pub fn path_dir(
         },
         None => put(&mut base, dirname(ds.get_text(spec.manifest)))?,
     }
-    defer var rb = out.new_like()
+    defer var rb = out.init_like()
     realpath_into(ds, if base.len() == 0 { "." } else { base.as_slice() }, &mut rb)?
-    defer var j = out.new_like()
+    defer var j = out.init_like()
     join(&mut j, &rb, ds.get_text(sp_path))?
     out.clear()
     root_search.normpath(&j, out)?
     var ok = true
     if req.requester.is_some() and checkout.len != 0 {
-        defer var real = out.new_like()
+        defer var real = out.init_like()
         realpath_into(ds, &out, &mut real)?
         if not starts_dir(&real, ds.get_text(checkout)) {
             let m = ds.mark()
@@ -1037,6 +1045,125 @@ pub fn path_dir(
         }
     }
     Ok(ok)
+}
+
+/// The directory of the first-party package `req` names with `"toolchain"`: `pkg/<name>` beside the toolchain's std
+/// (a source tree), else `.pkg/<name>` inside it (a release's extracted std).  K0101 when the toolchain has neither.
+pub fn toolchain_dir(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    out: &mut List(u8),
+) Abort!bool {
+    defer var name = out.init_like()
+    put(&mut name, ds.get_text(req.spec.name))?
+    // The search path's std (`--stdlib`), else the toolchain's own (`charmi fetch` and `add` resolve without one).
+    defer var stdlib = out.init_like()
+    put(&mut stdlib, ds.get_text(sp.stdlib))?
+    if stdlib.len() == 0 { driver.default_stdlib(env, &mut stdlib)? }
+    defer var beside = out.init_like()
+    pkg_root_beside(&stdlib, &mut beside)?
+    defer var inside = out.init_like()
+    join(&mut inside, &stdlib, project.EMBEDDED_PKG_DIR)?
+    for root in [beside.as_slice(), inside.as_slice()] {
+        defer var cand = out.init_like()
+        join(&mut cand, root, &name)?
+        defer var manifest = out.init_like()
+        join(&mut manifest, &cand, project.MANIFEST_NAME)?
+        if inputs.exists(env, ds, &manifest) {
+            out.clear()
+            root_search.normpath(&cand, out)?
+            return Ok(true)
+        }
+    }
+    let m = ds.mark()
+    ds.push("the toolchain has no package `")?
+    ds.push(&name)?
+    ds.push("`: neither `")?
+    ds.push(&beside)?
+    ds.push("` nor `")?
+    ds.push(&inside)?
+    ds.push("` holds it")?
+    let t = ds.since(m)
+    fail(
+        r,
+        ds,
+        "K0101",
+        t,
+        req.spec.span,
+        "not in this toolchain",
+        &[],
+        "reinstall charmi, or point the dependency at a checkout with `charmi dev NAME PATH`",
+    )?
+    Ok(false)
+}
+
+/// `<dir of std>/pkg`: where a source tree keeps the first-party packages, beside `stdlib`.
+fn pkg_root_beside(stdlib: []u8, out: &mut List(u8)) Abort!void {
+    let parent = dirname(stdlib)
+    join(out, if parent.len == 0 { "." } else { parent }, project.PKG_DIR)
+}
+
+/// The root package's `[patch]` entry for the dependency `name`, if any.
+pub fn patch_of(ds: &Diagnostics, sp: &SearchPath, r: &Resolver, name: Text) ?DepSpec {
+    let m = sp.manifests.get(r.manifest as usize) ?? return None
+    for p in m.patches.as_slice() {
+        if ds.text_eq(p.name, name) { return Some(p) }
+    }
+    None
+}
+
+/// The directory a `[patch]` entry gives the package `req` asks for, into `out`, with the note "web: using PATH" that
+/// every build prints: `None` when the package is not patched, `Some(false)` (K0101 at the entry) when the
+/// directory has no `charmi.toml`.
+pub fn patched_dir(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    out: &mut List(u8),
+) Abort!?bool {
+    let patch = patch_of(ds, sp, r, req.spec.name) ?? return Ok(None)
+    // Relative to the file the patch is in, not to the package that asks.
+    let preq = Request { spec: patch, requester: None, c0: req.c0, c1: req.c1 }
+    if not path_dir(ds, sp, r, &preq, out)? { return Ok(Some(false)) }
+    defer var manifest = out.init_like()
+    join(&mut manifest, &out, project.MANIFEST_NAME)?
+    if not inputs.exists(env, ds, &manifest) {
+        let m = ds.mark()
+        ds.push("the `[patch]` of `")?
+        ds.push_text(patch.name)?
+        ds.push("` in `")?
+        ds.push_text(patch.manifest)?
+        ds.push("` names `")?
+        ds.push(&out)?
+        ds.push("`, which has no `charmi.toml`")?
+        let t = ds.since(m)
+        fail(
+            r,
+            ds,
+            "K0101",
+            t,
+            patch.span,
+            "no package here",
+            &[],
+            "point the path at the package's directory (the one with its `charmi.toml`), or remove the entry",
+        )?
+        return Ok(Some(false))
+    }
+    let m = ds.mark()
+    ds.push_text(patch.name)?
+    ds.push(": using ")?
+    ds.push(&out)?
+    ds.push(" ([patch] in ")?
+    ds.push_text(patch.manifest)?
+    ds.push(")")?
+    let t = ds.since(m)
+    ds.note(t, None, None)?
+    Ok(Some(true))
 }
 
 // A path dependency of a workspace's package that points outside the workspace is allowed, with a note
@@ -1241,14 +1368,14 @@ pub fn relative_source(
     pkg_dir: []u8,
     out: &mut List(u8),
 ) Abort!void {
-    defer var base = out.new_like()
+    defer var base = out.init_like()
     realpath_into(ds, if root_dir.len == 0 { "." } else { root_dir }, &mut base)?
-    defer var abs = out.new_like()
-    defer var j = out.new_like()
+    defer var abs = out.init_like()
+    defer var j = out.init_like()
     if mem.starts_with(pkg_dir, "/") {
         put(&mut j, pkg_dir)?
     } else {
-        defer var cwd = out.new_like()
+        defer var cwd = out.init_like()
         let _ = inputs.realpath(ds, ".", &mut cwd)
         join(&mut j, &cwd, pkg_dir)?
     }
@@ -1356,18 +1483,18 @@ pub fn fetch_rest(
         defer var pkgs = List(u32).init(ds.alloc())
         pkgs.extend_from_slice(&g.packages)?
         for i in pkgs.as_slice() {
-            let (url, subdir, dir, hash, name, span) = match sp.packages.get(i as usize) {
+            // A git package's hash is its whole checkout's (`subdir` or not); a path dependency inside one has none.
+            let (git, dir, hash, name, span) = match sp.packages.get(i as usize) {
                 Some(p) => (
-                    p.url,
-                    p.subdir,
-                    p.dir,
+                    p.url.len != 0 and match p.spec { Some(s) => s.git.is_some(), None => false },
+                    p.checkout,
                     p.hash,
                     p.name,
                     match p.spec { Some(s) => s.span, None => None },
                 ),
                 None => continue,
             }
-            if url.len == 0 or subdir.len != 0 { continue }
+            if not git { continue }
             defer var h = List(u8).init(ds.alloc())
             defer var why = List(u8).init(ds.alloc())
             defer var dd = List(u8).init(ds.alloc())

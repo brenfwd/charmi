@@ -1,0 +1,78 @@
+// A lone `closed()` arm in a `select` (no receive or send arm on its channel) waits for the channel's end -- sealed
+// and empty, or its receiver closed -- and takes no value: a scope's `stop.closed() => break` beside the work's
+// channel needs no never-taken `let _ = stop.recv() => {}` arm.
+// expect-output:
+// pending: not ended
+// drained: ended
+// worker stopped, 3 jobs
+// 2 threads woke on cancel
+import std.io
+import std.sync.Atomic
+import std.sync.Cancel
+import std.sync.Channel
+import std.thread
+
+/// A sealed channel with a value left has not ended: the lone `closed()` arm leaves the value for a receiver.
+fn ends_when_drained(env: &Env, out: dyn io.Writer) !void {
+    defer var ch = Channel(u32).init(env.allocator(), 2)?
+    let (tx, rx) = ch.split()
+    var r = rx
+    defer r.close()
+    tx.send(7)?
+    tx.seal()
+    select {
+        r.closed() => out.println("pending: ended")?,
+        else => out.println("pending: not ended")?,
+    }
+    _ = r.try_recv()
+    select {
+        r.closed() => out.println("drained: ended")?,
+        else => out.println("drained: not ended")?,
+    }
+    Ok()
+}
+
+/// A worker beside a cancellation signal: it takes jobs until the signal fires, with no never-taken arm.
+fn work_until_cancelled(env: &Env, out: dyn io.Writer) !void {
+    defer var jobs = Channel(u32).init(env.allocator(), 4)?
+    var stop_ch = Channel(u8).unbounded(env.allocator())
+    defer stop_ch.deinit()
+    let stop = Cancel.of(&stop_ch)
+    for j in 0u32..3 { _ = jobs.sender().send(j) }
+    var work = jobs.consumer()
+    var done: u32 = 0
+    while true {
+        select biased {
+            let _ = work.recv() => {
+                done +%= 1
+                if done == 3 { stop.cancel() }
+            },
+            work.closed() => break,
+            stop.closed() => break,
+        }
+    }
+    out.println("worker stopped, {} jobs", done)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    ends_when_drained(&env, &mut out)?
+    work_until_cancelled(&env, &mut out)?
+    // A thread parked on a lone `closed()` arm wakes when the scope is cancelled.
+    let woke = Atomic(u32).init(0)
+    thread.scope(env.allocator(), fn |&woke| (g) {
+        let stop = g.cancel_signal()
+        for _ in 0..2 {
+            g.spawn(fn |stop, &woke| () {
+                select {
+                    stop.closed() => { _ = woke.fetch_add(1, .Relaxed) },
+                }
+            })
+        }
+        g.cancel()
+    })
+    out.println("{} threads woke on cancel", woke.into_inner())?
+    Ok()
+}

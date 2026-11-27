@@ -5,6 +5,8 @@ corpus and examples stages hung)."""
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -44,6 +46,17 @@ class LowTakeTests(unittest.TestCase):
             os.close(keep)
             os.unlink(fifo)
             os.rmdir(d)
+
+
+class ScriptTests(unittest.TestCase):
+    def test_runs_isolated_from_another_directory(self) -> None:
+        # ./ci.sh's charmc stage runs `python3 -I tests/jobserver.py N CMD`: -I leaves the script's directory off
+        # sys.path, so `import slots` failed and the stage's in-file tests never ran.
+        script = os.path.abspath(jobserver.__file__)
+        env = {k: v for k, v in os.environ.items() if k != "CHARMI_JOBSERVER"}
+        r = subprocess.run([sys.executable, "-I", script, "1", sys.executable, "-c", "print('ran')"],
+                           cwd=tempfile.gettempdir(), env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, "ran\n"), r.stderr)
 
 
 if __name__ == "__main__":

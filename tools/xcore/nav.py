@@ -53,14 +53,9 @@ def all_sources() -> str:
     return "every tracked " + " and ".join(lang.source_globs()) + " file"
 
 
-def word_ere(core: str) -> str:
-    """`\bCORE\b` as a POSIX extended regex for `git grep -E`: macOS's regex library has no `\b`, so there
-    `\b` matched nothing and every definition lookup came back empty."""
-    return rf"(^|[^[:alnum:]_]){core}([^[:alnum:]_]|$)"
-
-
 def definition_pattern(name: str) -> str:
-    return word_ere(rf"({lang.definition_keywords()}) +{re.escape(name)}")
+    # No `\b`: BSD regcomp (macOS) does not support `\b` in POSIX ERE; definition_hits passes `-w` instead.
+    return rf"({lang.definition_keywords()}) +{re.escape(name)}"
 
 
 def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str, int, str]]:
@@ -76,7 +71,7 @@ def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str,
                 missing_file(p)
             else:
                 specs.append(p)
-    res = subprocess.run(["git", "-C", top, "grep", "-nE", pattern, "--", *specs], capture_output=True, text=True,
+    res = subprocess.run(["git", "-C", top, "grep", "-nEw", pattern, "--", *specs], capture_output=True, text=True,
                          check=False)
     hits = []
     for row in res.stdout.splitlines():

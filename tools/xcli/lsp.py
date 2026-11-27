@@ -21,7 +21,7 @@ import time
 from xcli.charmi_lang import CHARMI_DECL
 from xcli.common import ROOT, Entry, dispatch, entries_of, git, per_name, pick_compiler, read_lines, resolve
 from xcore import text as xtext
-from xcore.nav import all_sources, definition_hits, definition_pattern, word_ere
+from xcore.nav import all_sources, definition_hits, definition_pattern
 
 REQUEST_SECONDS = 20
 DIAGNOSTICS_SECONDS = 90  # a check of a file that imports the compiler takes ~10 s idle and more than 20 s under load
@@ -434,7 +434,7 @@ def referenced_names(lines: list[str], own: str) -> list[str]:
 def callee_definitions(top: str, names: list[str], near: str) -> dict[str, tuple[str, int, str]]:
     """{name: (path, line, declaration text)} of the function or type each of `names` is declared as, one tracked
     `.charmi` definition each (the one in the file `near` when there is one)."""
-    pattern = word_ere(rf"(fn|macro|const) +({'|'.join(map(re.escape, names))})")
+    pattern = rf"(fn|macro|const) +({'|'.join(map(re.escape, names))})"
     found: dict[str, tuple[str, int, str]] = {}
     for path, line, text in definition_hits(top, pattern, []):
         m = CHARMI_DECL.match(text)

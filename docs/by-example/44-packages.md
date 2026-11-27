@@ -96,5 +96,10 @@ test result: ok. 2 passed; 0 failed; 0 filtered out
 - `main` is `src/main.charmi`. A library has `src/NAME.charmi` instead (`charmi new NAME --lib`), and a package
   adds others with `charmi add` ([Getting started](../getting-started.md)).
 - `test` blocks sit beside the code they test, and `charmi test` finds those in every module.
+- Other packages are dependencies: `charmi add web` (a first-party package: the toolchain ships it, and
+  `charmi.lock` records which toolchain), `charmi add ../util` (a directory), `charmi add github.com/a/b@v1.2.0`
+  (git), `charmi add URL --subdir pkg/z --tag v1` (a package inside a repository).  `charmi dev web ../charmi/pkg/web`
+  builds one from your checkout until `charmi dev web --off`.  An error in a dependency names its file by the
+  package, `web@toolchain/src/live.charmi:12`, and its types as you import them, `web.Live(u32)`.
 
 Previous: [Event loop](43-event-loop.md) | [Index](README.md) | Next: [Embedding files](45-embedding.md)

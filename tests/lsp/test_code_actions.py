@@ -42,6 +42,16 @@ const Guarded = linear struct {
     lock: Mutex(Buf),
 }
 
+const Pinned = linear struct {
+    n: u32,
+    pub const DISPOSABLE: bool = false
+    pub fn deinit(self: Self) void { let Pinned { n: _ } = self }
+}
+
+const Stuck = linear struct {
+    lock: Mutex(Pinned),
+}
+
 fn open(fd: i32) Conn { Conn { fd: fd } }
 
 fn use_conn(fd: i32) u32 {
@@ -191,8 +201,10 @@ class CodeActionTest(unittest.TestCase):
         self.assertIn("        items.drain_each(Buf.deinit).free_empty()\n", text)
 
     def test_an_action_that_would_not_compile_is_not_offered(self):
-        # `Mutex(Buf).deinit()` needs a disposable `Buf`: the check rejects the generated body.
-        self.assertEqual(self.actions_at("const Guarded", 6), [])
+        # `Mutex(Pinned).deinit()` needs a releasable `Pinned`, and `DISPOSABLE = false` says it is not: the check
+        # rejects the generated body.  `Mutex(Buf)` releases its `Buf` by `deinit`, so `Guarded` gets one.
+        self.assertEqual(self.actions_at("const Stuck", 6), [])
+        self.assertEqual(self.titles(self.actions_at("const Guarded", 6)), ["Generate `deinit` for `Guarded`"])
 
     def titles_at(self, src: str, needle: str) -> list:
         CodeActionTest.n += 1

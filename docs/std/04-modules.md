@@ -30,9 +30,15 @@ false at the end with nothing appended: one `var line` before the loop,
   `exit_code`, `name`), `listen(env.signals(), ...)`, `Listener`
   (linear: `stop`), `ListenError` -- see "Signals" below.
 * `std.time`: `Duration` (checked or saturating arithmetic; `Duration.parse("1h30m")`, and `{}` writes
-  `1h30m0s`, `1.5s`, `250ms`), `Instant`, `SystemTime`, `UNIX_EPOCH`, `Clock`;
-  `Backoff` (retry delays: exponential with full jitter, capped, `next()` None after the last attempt) and
-  `TokenBucket` (a rate limit, `try_take(clock)`), both repeatable under `manual_clock()`.
+  `1h30m0s`, `1.5s`, `250ms`), `Instant`, `SystemTime`, `UNIX_EPOCH`, `Clock` (`now`, `wall`, `now_in(tz)`,
+  `set_wall`); IANA time zones (`std.time.tz`): `TimeZone` (`UTC`, `load("America/Los_Angeles")`, `from_tzif`,
+  `fixed`, `offset_at`, `at`, `resolve`, `resolve_ambiguous`, `parse_local`, `parse_rfc3339`), `ZonedDateTime`
+  (RFC 9557 `{}` and `parse`, `rfc3339()`, `date()`, `in_zone`), `ZoneOffset`, `Date` (`parse`, `add_days`,
+  `days_since`, `at`, `midnight`, `{}` as `YYYY-MM-DD`), `DateTime` (`date()`, `add_days`, `with_time`),
+  `TimeOfDay` (`parse`, strict `parse_hm` for `"HH:MM"`, `hm()` adapter), `Weekday`, `Disambiguate`
+  (`Compatible`, `Earlier`, `Later`, `Reject`), `Ambiguous` (`Unique`, `Fold`, `Gap`); `Backoff` (retry delays:
+  exponential with full jitter, capped, `next()` None after the last attempt) and `TokenBucket` (a rate limit,
+  `try_take(clock)`), both repeatable under `manual_clock()` / `manual_clock_at(wall)`.
 * `std.meta`: `lit`, `ident`, `gensym` (code values for macros), `assert`;
   `std.meta.ast` builds `Ast(.Expr)` nodes.  A macro documents what it emits
   with the attribute `///` is sugar for: `let d = meta.lit(text)`, then
@@ -66,7 +72,7 @@ false at the end with nothing appended: one `var line` before the loop,
   and errors; see "Command lines" below.
 * `std.toml`: `toml.get(text, "table.key")`, the scalar values of a TOML text as views; used
   by `std.cli`'s config files.
-* `std.collections`: `List`, `Deque`, `Slab`, `Arena`, `PriorityQueue`,
+* `std.collections`: `List`, `Deque`, `Slab`, `TypedArena`, `PriorityQueue`,
   `Map`, `Set` (each linear, holding the allocator it was made with).
 
 ### Collections: `Arena(T, Id)` for tables that only grow
@@ -75,13 +81,13 @@ An arena is a `List(T)` whose positions are typed ids.  Declare one id type
 per arena, with a niche so that "no id" is `None` at no cost:
 
 ```charmi
-import std.collections.Arena
+import std.collections.TypedArena
 
 const NodeId = distinct(.niche = u32.MAX) u32
 const Node = struct { name: []u8, parent: ?NodeId }   // `?NodeId` is 4 bytes
 
 const Tree = linear struct {
-    nodes: Arena(Node, NodeId),
+    nodes: TypedArena(Node, NodeId),
 
     fn deinit(self: Self) void {
         let Tree { nodes } = self   // move the arena out of the owner, then free it
@@ -103,7 +109,7 @@ const Tree = linear struct {
 `Id` has no values left: `next_id()` is `None`); `get(id) ?&T` and
 `get_mut(id) ?&mut T` are `None` only for an id the arena never handed out;
 `len`, `is_empty`, `as_slice`, `ids()` (every id in order), `iter()` (`(Id,
-&T)` pairs), `with_capacity`, `deinit`.  An id of another arena is a type
+&T)` pairs), `init_capacity`, `deinit`.  An id of another arena is a type
 error.  Nothing is removed: use `Slab(T)`, whose keys carry a generation,
 when values come and go.
 
@@ -187,7 +193,7 @@ too (`String.init(alloc)`; `String.new` is the old name).
 * **`write_all(&mut self, bytes)`** on every writer, as `write`; `io.Stdout` / `io.Stderr` take `&self` so that
   `let out = env.stdout()` works.
 * **`Map.get(&k) ?&V` lends; `StaticMap.get(k) ?V` copies**: a `StaticMap` holds comptime data, nothing to borrow.
-* **Verbs:** `push` adds at an end (`List`, `PriorityQueue`, `Arena`, `Deque.push_back`/`push_front`), `insert`
+* **Verbs:** `push` adds at an end (`List`, `PriorityQueue`, `TypedArena`, `Deque.push_back`/`push_front`), `insert`
   places by index or key (`List.insert(i, x)`, `Map.insert(k, v)` returns the displaced value, `Slab.insert(x)` the
   new key).  The verbs follow what happens, so they stay (decision: keep): a rename would
   break every caller for little gain.

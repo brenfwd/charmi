@@ -19,7 +19,7 @@ from tests.lsp.lsp_client import Doc, LspClient, ResponseError, find, frame, pos
 # The reader's limits (charmc/src/lsp/jsonrpc.charmi).
 MAX_HEADER_LINES = 64
 MAX_HEADER_LINE = 8192
-FAULT_ENV = "CHARMI_LSP_INJECT_FAULT"
+FAULT_ENV = "CHARMI_TEST_HOOKS"
 
 INVALID_REQUEST = -32600
 INVALID_PARAMS = -32602
@@ -409,7 +409,7 @@ class DeepNestingTest(unittest.TestCase):
         """A RecursionError ~100000 frames deep is I0102 with a short note and
         a short log entry, quickly (formatting the whole traceback took
         ~12 s and 16 MB)."""
-        c = LspClient(env={FAULT_ENV: "resolve:recursion"})
+        c = LspClient(env={FAULT_ENV: "lsp-fault=resolve:recursion"})
         try:
             c.initialize()
             uri = uri_for("deep.charmi")
