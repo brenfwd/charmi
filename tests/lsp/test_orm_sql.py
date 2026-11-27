@@ -104,6 +104,93 @@ fn list(db: &mut Db) !void {
 }
 """
 
+WINDOWS_AND_OPS = """\
+import std.db.orm
+import std.db.sqlite
+import std.str.String
+
+const Order = struct {
+    @orm.primary_key pub id: i64,
+    pub customer: String,
+    pub day: i64,
+    pub qty: i64,
+    pub meta: String,
+}
+
+const Db = orm.Database(struct { pub orders: Order }, sqlite.Driver)
+
+const Row = struct {
+    pub id: i64,
+    pub prev_qty: ?i64,
+    pub running: i64,
+    pub root: ?f64,
+    pub tag: ?String,
+}
+
+fn analyze(db: &mut Db) !void {
+    defer let rows = db.query_as(Row, {
+        SELECT id,
+               lag(qty) OVER w AS prev_qty,
+               sum(qty) OVER (PARTITION BY customer ORDER BY day) AS running,
+               sqrt(qty) AS root,
+               meta ->> "$.tag" AS tag
+        FROM orders
+        WHERE customer LIKE "a%" AND qty BETWEEN 1 AND 100 AND id IS DISTINCT FROM 0
+        WINDOW w AS (ORDER BY day, id), w2 AS (PARTITION BY customer)
+        ORDER BY id
+    })?
+    _ = rows.len()
+    Ok()
+}
+"""
+
+CUSTOM_DIALECT = """\
+import std.collections.List
+import std.db.orm
+import std.db.sql
+import std.db.sqlite
+
+const LIBSQL = sqlite.Driver.DIALECT
+    .named("libSQL")
+    .with_functions(&[
+        sql.function("vector_distance_cos")
+            .arg(.Blob)
+            .arg(.Blob)
+            .returns(.Real)
+            .null_if_any_arg()
+            .with_doc("cosine distance between two embedding vectors"),
+    ])
+
+const LibSqlDriver = sqlite.Driver.with_dialect(LIBSQL)
+
+const DocRow = struct {
+    @orm.primary_key pub id: i64,
+    pub embedding: List(u8),
+}
+
+const LibDb = orm.Database(struct { pub docs: DocRow }, LibSqlDriver)
+
+const OLD_SQLITE = sqlite.Driver.DIALECT.at_version(3034000)
+const OldDriver = sqlite.Driver.with_dialect(OLD_SQLITE)
+const OldDb = orm.Database(struct { pub docs: DocRow }, OldDriver)
+
+const Hit = struct { pub id: i64, pub dist: ?f64 }
+
+fn search(db: &mut LibDb, q: []u8) !void {
+    defer let rows = db.query_as(Hit, {
+        SELECT id, vector_distance_cos(embedding, $q) AS dist FROM docs ORDER BY id
+    })?
+    _ = rows.len()
+    Ok()
+}
+
+fn old_query(db: &mut OldDb) !void {
+    defer let rows = db.query { SELECT id FROM docs }?
+    _ = rows.len()
+    Ok()
+}
+"""
+
 
 def labels(items: list) -> list[str]:
     return [i["label"] for i in items]
@@ -120,12 +207,16 @@ class OrmSqlTest(unittest.TestCase):
         cls.doc = Doc(cls.c, "orm_sql.charmi", PROGRAM)
         cls.bad = Doc(cls.c, "orm_sql_bad.charmi", BAD)
         cls.views = Doc(cls.c, "orm_sql_views.charmi", VIEWS)
+        cls.win = Doc(cls.c, "orm_sql_windows.charmi", WINDOWS_AND_OPS)
+        cls.custom = Doc(cls.c, "orm_sql_custom_dialect.charmi", CUSTOM_DIALECT)
 
     @classmethod
     def tearDownClass(cls):
         cls.doc.close()
         cls.bad.close()
         cls.views.close()
+        cls.win.close()
+        cls.custom.close()
 
     def complete(self, needle: str, delta: int = 0) -> list:
         return self.doc.completion(self.doc.at(needle, delta=delta))
@@ -224,6 +315,101 @@ class OrmSqlTest(unittest.TestCase):
         h = hover_text(v.hover(v.at("in_fridge > 0")))
         self.assertIn("product_view.in_fridge: i32", h)
         self.assertIn("How many of it are in the fridge.", h)
+
+    def test_dialect_functions_operators_keywords_completion(self):
+        self.assertEqual(self.win.codes(), [])
+        items = self.win.completion(self.win.at("lag(qty)"))
+        by_label = {i["label"]: i for i in items}
+        # Functions from SQLite dialect with signatures and nullability in docs.
+        for fn in ("coalesce", "sqrt", "json_extract", "string_agg", "row_number", "lag"):
+            self.assertIn(fn, by_label, fn)
+        self.assertIn("window:", by_label["lag"]["detail"])
+        self.assertIn("arg 1", by_label["lag"]["detail"])
+        self.assertIn("may be NULL", by_label["sqrt"]["documentation"]["value"])
+        # Operators from SQLite dialect (symbolic + multi-word).
+        for op in ("||", "->", "->>", "IS DISTINCT FROM", "BETWEEN", "LIKE"):
+            self.assertIn(op, by_label, op)
+            self.assertEqual(by_label[op]["kind"], 24, op)
+        # Keywords from SQLite dialect, without duplicating operators.
+        for kw in ("SELECT", "WHERE", "WINDOW", "MATERIALIZED", "RETURNING"):
+            self.assertIn(kw, by_label, kw)
+        got = labels(items)
+        self.assertEqual(len(got), len(set(got)), "completion must not emit duplicate labels")
+        # OVER (..) snippets in expression position.
+        over_snips = [i for i in items if i["label"].startswith("OVER (")]
+        self.assertTrue(over_snips)
+        self.assertEqual(over_snips[0]["insertTextFormat"], 2)
+        self.assertIn("${1:col}", over_snips[0]["insertText"])
+
+    def test_named_windows_and_over_completion(self):
+        # Right after `OVER `: named windows first, then `OVER (..)` spec snippets.
+        items = self.win.completion(self.win.at("OVER w AS", delta=5))
+        got = labels(items)
+        self.assertEqual(got[:2], ["w", "w2"])
+        self.assertIn("ORDER BY day, id", items[0]["detail"])
+        snips = [i for i in items if i.get("insertTextFormat") == 2]
+        self.assertTrue(snips)
+        self.assertIn("PARTITION BY", snips[0]["insertText"])
+        # Inside `OVER ( .. )`: window clause keywords, named windows, and in-scope columns.
+        inside = self.win.completion(self.win.at("PARTITION BY customer", delta=13))
+        inside_labels = labels(inside)
+        for kw in ("PARTITION BY", "ORDER BY", "ROWS", "RANGE", "GROUPS", "UNBOUNDED", "PRECEDING", "FOLLOWING", "EXCLUDE"):
+            self.assertIn(kw, inside_labels, kw)
+        self.assertIn("w", inside_labels)
+        self.assertIn("customer", inside_labels)
+        self.assertIn("qty", inside_labels)
+
+    def test_hover_function_operator_keyword_window(self):
+        w = self.win
+        # Function hover: signature, family, dialect, nullability rule, doc.
+        h = hover_text(w.hover(w.at("lag(qty)")))
+        self.assertIn("lag(", h)
+        self.assertIn("window function (SQLite)", h)
+        self.assertIn("NULL", h)
+        h = hover_text(w.hover(w.at("sqrt(qty)")))
+        self.assertIn("sqrt(REAL) -> REAL", h)
+        self.assertIn("may be NULL", h)
+        # Named window hover.
+        h = hover_text(w.hover(w.at("OVER w AS", delta=5)))
+        self.assertIn("WINDOW w AS (ORDER BY day, id)", h)
+        self.assertIn("named window", h)
+        # Symbolic operator hover (`->>`).
+        h = hover_text(w.hover(w.at('->> "$.tag"', delta=1)))
+        self.assertIn("->>", h)
+        self.assertIn("SQL operator (SQLite)", h)
+        self.assertIn("may be NULL", h)
+        # Multi-word keyword operator hover (`IS DISTINCT FROM`).
+        h = hover_text(w.hover(w.at("IS DISTINCT FROM", delta=3)))
+        self.assertIn("IS DISTINCT FROM", h)
+        self.assertIn("SQL operator (SQLite)", h)
+        self.assertIn("never NULL", h)
+        # Single-word operator hover (`BETWEEN`).
+        h = hover_text(w.hover(w.at("BETWEEN 1")))
+        self.assertIn("BETWEEN", h)
+        self.assertIn("SQL operator (SQLite)", h)
+        # Keyword hover (`WINDOW`).
+        h = hover_text(w.hover(w.at("WINDOW w AS")))
+        self.assertIn("WINDOW", h)
+        self.assertIn("SQL keyword (SQLite)", h)
+
+    def test_custom_and_versioned_dialect_completion_and_hover(self):
+        c = self.custom
+        self.assertEqual(c.codes(), [])
+        # Custom function added via `with_functions` completes and hovers with dialect name.
+        items = c.completion(c.at("vector_distance_cos(embedding"))
+        by_label = {i["label"]: i for i in items}
+        self.assertIn("vector_distance_cos", by_label)
+        self.assertIn("(BLOB, BLOB) -> REAL", by_label["vector_distance_cos"]["detail"])
+        h = hover_text(c.hover(c.at("vector_distance_cos(embedding")))
+        self.assertIn("vector_distance_cos(BLOB, BLOB) -> REAL", h)
+        self.assertIn("scalar function (libSQL)", h)
+        self.assertIn("NULL if any argument is NULL", h)
+        self.assertIn("cosine distance between two embedding vectors", h)
+        # Older pinned SQLite (3.34) hides 3.35+ `sqrt` and 3.38+ `->`.
+        old_items = labels(c.completion(c.at("SELECT id FROM docs")))
+        self.assertIn("coalesce", old_items)
+        self.assertNotIn("sqrt", old_items)
+        self.assertNotIn("->", old_items)
 
 
 if __name__ == "__main__":

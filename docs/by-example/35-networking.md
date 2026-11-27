@@ -45,5 +45,7 @@ client got: pong
 - `TcpStream.connect(net, addr)` connects; `read` returns 0 at the end of the stream.
 - `set_timeout(Some(d))` bounds reads and writes; `UdpSocket` has `send_to` and `recv_from`.
 - For many connections, use [fibers](28-fibers.md) or `std.event`.
+- `RfcommStream.connect(net, BtAddr.parse("3A:9F:3B:3D:C4:E5")?, 1)` opens a Bluetooth serial link (Linux), shaped
+  like `TcpStream`: [Bluetooth serial links](../std/33-bluetooth-serial.md).
 
 Previous: [Stream pipelines](34-stream-pipelines.md) | [Index](README.md) | Next: [Calling C](36-c-interop.md)
