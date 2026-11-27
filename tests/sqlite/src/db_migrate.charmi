@@ -246,6 +246,36 @@ test "rebuild keeps rows, foreign keys, indexes, triggers and views" {
     rebuilds(heap.page())?
 }
 
+fn rebuild_keys_on(alloc: Allocator) !void {
+    defer var conn = open(alloc)?
+    // a step that leaves the transaction and switches foreign keys on, then a rebuild
+    let plan = migrate.Plan {
+        steps: &[
+            Step.sql("tables", "CREATE TABLE t (id INTEGER PRIMARY KEY)"),
+            Step.sql("keys on", "COMMIT; PRAGMA foreign_keys = ON"),
+            Step.rebuild("t", "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)"),
+        ],
+        objects: "",
+    }
+    match plan.run(&mut conn) {
+        Err(e) => {
+            defer var said = fmt("{}", &e).to_string(alloc)?
+            testing.expect(
+                said.contains(
+                    "migration step 3 (rebuild) rebuilds a table, which needs foreign keys off",
+                ),
+            )?
+            testing.expect(said.contains("Plan.apply / check_upgrades"))?
+        },
+        Ok(_) => return Err(testing.fail("a rebuild with foreign keys on must fail")),
+    }
+    Ok()
+}
+
+test "a rebuild with foreign keys on says what to do" {
+    rebuild_keys_on(heap.page())?
+}
+
 fn rolls_back(alloc: Allocator) !void {
     defer var conn = open(alloc)?
     let _ = FRIDGIE.run(&mut conn)?
@@ -464,6 +494,60 @@ fn rebuilt_from_orm(alloc: Allocator) !void {
 
 test "Step.rebuild takes orm.table_ddl: the table's own indexes come with it" {
     rebuilt_from_orm(heap.page())?
+}
+
+// ---- fridgie: a rebuild that is not the last step, with foreign keys into the rebuilt table ----------------------
+
+const FK_TABLES =
+    "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT NOT NULL, stars INTEGER);\nCREATE TABLE shopping (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products (id));\nCREATE TABLE items (id INTEGER PRIMARY KEY, product_id INTEGER REFERENCES products (id));"
+
+const FK_FRESH =
+    "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nCREATE TABLE shopping (id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products (id), qty INTEGER);\nCREATE TABLE items (id INTEGER PRIMARY KEY, product_id INTEGER REFERENCES products (id), note TEXT);"
+
+const FK_PLAN = migrate.Plan {
+    steps: &[
+        Step.sql("tables", FK_TABLES),
+        Step.rebuild(
+            "products",
+            "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+        ),
+        Step.rebuild(
+            "items",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, product_id INTEGER REFERENCES products (id), note TEXT);",
+        ),
+        Step.add_column("shopping", "qty INTEGER"),
+    ],
+    objects: ""
+}
+
+fn fk_rebuilds(alloc: Allocator) !void {
+    let seeds: [_]migrate.Seed = [
+        migrate.Seed {
+            version: 1,
+            sql: "INSERT INTO products VALUES (1, 'Eggs', 3); INSERT INTO shopping VALUES (1, 1); INSERT INTO items VALUES (1, 1)",
+        }
+    ]
+    let invariants: [_][]u8 = []
+    explained(
+        alloc,
+        FK_PLAN.check_upgrades_with(
+            alloc,
+            &migrate.Upgrades { fresh: FK_FRESH, seeds: &seeds, invariants: &invariants },
+        ),
+    )?
+    // Plan.run restores foreign keys, and the references still name `products`
+    defer var conn = open(alloc)?
+    let _ = FK_PLAN.run(&mut conn)?
+    testing.expect(conn.scalar(i64, "PRAGMA foreign_keys", &[])? == 1)?
+    testing.expect(conn.exec("INSERT INTO shopping (product_id) VALUES (99)") is Err(_))?
+    testing.expect(
+        conn.scalar(i64, "SELECT count(*) FROM sqlite_master WHERE sql LIKE '%_old%'", &[])? == 0,
+    )?
+    Ok()
+}
+
+test "a rebuild that is not the last step keeps other tables' foreign keys (check_upgrades, run)" {
+    fk_rebuilds(heap.page())?
 }
 
 // ---- `{}` of every MigrateError, alone and in an inferred error set with other enums ----------------------------
