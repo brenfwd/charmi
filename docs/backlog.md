@@ -127,7 +127,13 @@ Platform and tooling
 ## Ergonomics review of magic-concurrency (2026-11-24)
 
 - **Closures without `()`.**  `fn |caps| { .. }` (backlog #15).  (`try_scope` landed in lane magic-try-scope; the
-  body-wide C0005 check is kept, for the reason in decision structured-concurrency.)
+  body-wide C0005 check became per capture in decision loan-field-paths.)
+- **A `Cancel` passed into a scope body from outside, taken by a thread, is C0005** (decision loan-field-paths):
+  its `&Channel` may hold a non-`Sync` allocator whose owner the body cannot see.  Fix: a summary bit per
+  environment capture that reaches a thread, checked where the body closure is made (the owner is visible there).
+  Workaround: `g.cancel_signal()`.
+- **Per-path closure captures.**  `fn |&mut s| () { s.x += 1 }` borrows all of `s`; Rust 2021 captures `s.x` only.
+  A capture-list path (`fn |&mut s.x|`) or by-use narrowing (decision loan-field-paths).
 
 ## Ergonomics review of m-coerce-slice (2026-11-22)
 
