@@ -25,7 +25,8 @@ def strip_comments(sql: str) -> str:
 
 
 def select_items(sql: str) -> tuple[int, int, list[str]] | None:
-    """The first SELECT's list: (start, end, items), the span of the text between SELECT [DISTINCT] and its end."""
+    """The statement's own SELECT list (the first SELECT outside parentheses, so after a WITH's CTEs): (start, end,
+    items), the span of the text between SELECT [DISTINCT] and its end."""
     depth, start, items, current = 0, None, [], []
     pos = 0
     for kind, text in pieces(sql):
@@ -33,6 +34,7 @@ def select_items(sql: str) -> tuple[int, int, list[str]] | None:
         if start is None:
             if kind == "word" and low == "select" and depth == 0:
                 start = pos + len(text)
+            depth += (text == "(") - (text == ")")
         else:
             if depth == 0 and kind == "punct" and text == ",":
                 items.append("".join(current)); current = []
@@ -53,7 +55,7 @@ def select_items(sql: str) -> tuple[int, int, list[str]] | None:
 
 
 def add_aliases(sql: str) -> str:
-    """Name every computed column of the first SELECT (`.. AS c1`); plain columns, aliased items and `*` stay."""
+    """Name every computed column of the statement's SELECT (`.. AS c1`); plain columns, aliased items and `*` stay."""
     found = select_items(sql)
     if not found:
         return sql
@@ -70,6 +72,20 @@ def add_aliases(sql: str) -> str:
         body = item.rstrip()
         named.append(item if keep else f"{body} AS c{i}{item[len(body):]}")
     return sql[:start] + head + ",".join(named) + sql[end:]
+
+
+def result_names(sql: str, columns: list[str]) -> list[str]:
+    """The names std.db.orm gives `columns` (SQLite's names of the statement's result columns): a plain `t.c` whose
+    name an earlier column has is `t_c` (`x.a, y.a` of a self-join are `a` and `y_a`)."""
+    found = select_items(sql)
+    if not found or len(found[2]) != len(columns):
+        return columns
+    out: list[str] = []
+    for item, name in zip(found[2], columns):
+        bare = item.strip()
+        qualified = PLAIN_COLUMN.fullmatch(bare) and "." in bare
+        out.append(bare.replace(".", "_") if qualified and name in out else name)
+    return out
 
 
 def charmi_literal(text: str) -> str:

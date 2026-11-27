@@ -31,6 +31,10 @@ class Case:
     def is_create_table(self) -> bool:
         return bool(re.match(r"\s*create\s+table\b", self.sql, re.I))
 
+    @property
+    def is_create_view(self) -> bool:
+        return bool(re.match(r"\s*create\s+(?:temp\s+|temporary\s+)?view\b", self.sql, re.I))
+
 
 class CorpusError(ValueError):
     pass

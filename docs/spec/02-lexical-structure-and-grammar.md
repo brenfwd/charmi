@@ -150,7 +150,16 @@ let Some(conn) = pool.take() else { return Err(.Busy) }
 let LoginIn.Start(start) = login_in(pid, buf)? else { return Err(.Proto(.OutOfRange)) }
 for o in xs { let (Some(a), Some(b)) = o else { continue } .. }
 let Opened.Ok(c) = open(path) else |other| { other.close()  return }
+var f = File.open(fs, p) else |e| { if e.is(.NotFound) { return Ok(None) }  return Err(e) }
 ```
+
+- **A result or an option, one name.**  When `P` is one name (`x`, or `_`) and `e` is an `E!T` or a `?T` value,
+  the `let` unwraps it: `let x = e else |err| { .. }` is `let Ok(x) = e else |other| { let .Err(err) = other  .. }`,
+  so `x` is the `T` and `err` the `E` (Zig's `catch |err|`); for an option it is `let Some(x) = e else { .. }`, and
+  `|err|` there is T0203 (`None` carries no error).  `return Err(err)` in the block lifts as `?` does (5.1).
+  `var x = e else ..` declares a mutable `x`; it is the `let` of the pattern `var x`.  Without `|err|` the error is
+  dropped, so a linear one is L0005.  The built-in lint `manual-let-else` (pedantic) rewrites the `match` this
+  replaces.  Through a reference (`let x = &opt else`) the one name still matches every value (T0203).
 
 - **Meaning.**  `let P = e else { X }` is `let (a, b) = match e { P => (a, b), _ => X }` for the names `a, b` that `P`
   binds (one name: no tuple; none: just the test), so patterns, ownership and borrows are the `match`'s: a pattern that
