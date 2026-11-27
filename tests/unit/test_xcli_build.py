@@ -253,6 +253,19 @@ class MixedTargetsTests(unittest.TestCase):
                          {"unittest": ["tests.unit.test_a", "-k", "unit_only_xyzzy", "-k", NO_CORPUS]})
         self.assertEqual(build.split_test_targets(["std.str", "-k", "foo"]), {"std": ["std.str"], "corpus": ["-k", "foo"]})
 
+    def test_dotted_unittest_names_route_to_unittest(self):
+        mod = "tests.unit.test_xcli_build"
+        for argv in (["tests.unit.test_queue_runner", "tests.unit.test_affected"], [mod], [f"{mod}.MixedTargetsTests.test_x"],
+                     ["tests.charmc.test_x"], ["-k", mod]):
+            self.assertEqual(list(build.split_test_targets(argv)), ["unittest"], argv)
+        self.assertEqual(build.split_test_targets(["-k", mod]), {"unittest": [mod]})
+        self.assertEqual(build.split_test_targets([mod, "-k", "route"]), {"unittest": [mod], "corpus": ["-k", "route"]})
+
+    def test_charmc_and_std_dotted_names_keep_their_runners(self):
+        self.assertEqual(build.split_test_targets(["tools.debpkg"]), {"charmc": ["charmc/src/tools/debpkg.charmi"]})
+        self.assertEqual(build.split_test_targets(["-k", "tools.debpkg"]), {"charmc": ["charmc/src/tools/debpkg.charmi"]})
+        self.assertEqual(build.split_test_targets(["std.db.sqlite"]), {"std": ["std.db.sqlite"]})
+
     def test_a_corpus_filter_does_not_narrow_a_named_module(self):
         # charmi-units-2c's GATE_TESTS: `units_convert` matches a corpus test AND a test of test_distinct; the module
         # must still run whole (it ran 1 of its 29 tests while the filter went to unittest too)
