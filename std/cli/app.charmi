@@ -312,7 +312,8 @@ pub(package) fn find(comptime T: type, env: &Env, given: ?[]u8, alloc: Allocator
     }
     let etc = comptime { text.concat(text.concat("/etc", dir_of(T)), file_of(T)) }
     if env.fs().exists(etc) { return Found { path: etc, text: read_or_exit(env, etc, alloc) } }
-    Found { path: "", text: "" }
+    let candidate = if xdg.len > 0 { xdg } else if beside.len > 0 { beside } else { etc }
+    Found { path: candidate, text: "" }
 }
 
 // `<dir of exe>/../etc/NAME/NAME.toml` in `alloc`, or "".
@@ -512,9 +513,11 @@ fn put_record(out: &mut List(u8), c: &Credential) mem.AllocError!void {
 }
 
 // The credential `dir/name` of the variable `var_name`, or None when there is no such file.
+// A file that is there but cannot be reached (EACCES) is `Unreadable`, not absent.
 fn read_credential(env: &Env, alloc: Allocator, dir: []u8, var_name: []u8, name: []u8) ?Credential {
     let path = joined(alloc, dir, "/", name)
-    if path.len == 0 or not env.fs().exists(path) { return None }
+    if path.len == 0 { return None }
+    if env.fs().stat(path) is Err(e) and e.is(.NotFound) { return None }
     let from = joined(alloc, CREDENTIAL_FROM, name, "")
     let (got, state) = match env.fs().read_file(alloc, path) {
         Ok(list) => {
@@ -707,12 +710,9 @@ pub(package) fn check_keys(comptime T: type, text_: []u8) Error!void {
     Ok()
 }
 
-// Checks the file and the environment before the values are read: an unknown
-// key is an error (status 78; a warning when `open`), an unknown `PREFIX_*`
-// variable a warning, both on stderr.
-pub(package) fn check_sources(comptime T: type, env: &Env, found: &Found) void {
-    var err = env.stderr()
-    let w = dyn io.Writer(&mut err)
+// Checks the file's keys without exiting: writes warnings when `open`, or
+// writes the error with `file:line:col` and returns `false` otherwise.
+pub(package) fn check_keys_to(comptime T: type, found: &Found, w: dyn io.Writer) bool {
     var it = toml.entries(found.text)
     loop {
         let e = it.next() ?? break
@@ -725,8 +725,24 @@ pub(package) fn check_sources(comptime T: type, env: &Env, found: &Found) void {
             let _ = err_.write_to(w)
         }
         let _ = at_line(w, found.path, e.line, e.key_column, e.line_text, e.key.len)
-        comptime if not app_spec(T).open { process.exit(CONFIG_EXIT) }
+        comptime if not app_spec(T).open { return false }
     }
+    true
+}
+
+// Writes a TOML syntax error with its ` --> path:line:col` snippet.
+pub(package) fn write_toml_error(se: &toml.SyntaxError, path: []u8, w: dyn io.Writer) IoError!void {
+    w.print("error: malformed TOML: {}\n", se.message)?
+    at_line(w, path, se.line, se.column, se.line_text, se.len)
+}
+
+// Checks the file and the environment before the values are read: an unknown
+// key is an error (status 78; a warning when `open`), an unknown `PREFIX_*`
+// variable a warning, both on stderr.
+pub(package) fn check_sources(comptime T: type, env: &Env, found: &Found) void {
+    var err = env.stderr()
+    let w = dyn io.Writer(&mut err)
+    if not check_keys_to(T, found, w) { process.exit(CONFIG_EXIT) }
     let read = comptime { vars_of(T, T, "") }
     let config_var = comptime { var_of(T, "config") }
     let start = comptime { text.concat(prefix_of(T), "_") }
@@ -763,7 +779,7 @@ pub(package) fn line_of(text_: []u8, key: []u8) usize {
 // -- errors at their source ---------------------------------------------------------------
 
 // The ` --> path:line:col` block with the line and a caret under `len` bytes.
-fn at_line(
+pub(package) fn at_line(
     w: dyn io.Writer,
     path: []u8,
     line: usize,
@@ -802,6 +818,15 @@ fn carets(w: dyn io.Writer, n: usize) IoError!void {
 // environment is shown at its line or variable.  Whether it came from one
 // of them (the program then exits 78, not 2).
 pub(package) fn write_error(e: &Error, found: &Found, env: &Env, w: dyn io.Writer) IoError!bool {
+    write_error_inner(e, found, Some(env), w)
+}
+
+// Like `write_error`, without an `Env` (for custom `Argv` live-watch reloads).
+pub(package) fn write_error_no_env(e: &Error, found: &Found, w: dyn io.Writer) IoError!bool {
+    write_error_inner(e, found, None, w)
+}
+
+fn write_error_inner(e: &Error, found: &Found, env: ?&Env, w: dyn io.Writer) IoError!bool {
     e.write_to(w)?
     if e.kind == Kind.UnknownKey { return Ok(true) }
     if e.kind != Kind.BadValue { return Ok(false) }
@@ -842,11 +867,13 @@ pub(package) fn write_error(e: &Error, found: &Found, env: &Env, w: dyn io.Write
         let name = tail(from, 4)
         w.print(" --> environment variable {}\n", name)?
         if not secret {
-            put(w, "  |\n")?
-            w.print("  | {}={}\n  | ", name, env.vars().get(name) ?? "")?
-            pad(w, name.len +% 1)?
-            carets(w, e.text.len)?
-            put(w, "\n")?
+            if env is Some(ev) {
+                put(w, "  |\n")?
+                w.print("  | {}={}\n  | ", name, ev.vars().get(name) ?? "")?
+                pad(w, name.len +% 1)?
+                carets(w, e.text.len)?
+                put(w, "\n")?
+            }
         }
         return Ok(true)
     }
