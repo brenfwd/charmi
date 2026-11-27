@@ -60,5 +60,9 @@ manual clock: 2250 ms later
   with a manual clock jumps to its next timer, so timeouts and ordering do not depend on how fast the machine is.
   That is how to test code that waits.
 - `SystemTime` is for dates: `since_epoch()` gives the time since `time.UNIX_EPOCH`. Use `Instant` to measure.
+- For wall-clock dates and times in an IANA time zone (embedded, no `/usr/share/zoneinfo` dependency), use
+  `time.TimeZone.load("America/Los_Angeles")?`, `clock.now_in(tz)` (with `.rfc3339()` for strict RFC 3339),
+  `time.DateTime`, `time.TimeOfDay.parse("08:30")?`, and `tz.resolve(dt, time.Disambiguate.Compatible)?`
+  (or `tz.resolve_ambiguous(dt)` to inspect `Unique`, `Fold`, and `Gap`).
 
 Previous: [Unsafe code and audit](37-unsafe.md) | [Index](README.md) | Next: [Hashing](39-hashing.md)
