@@ -118,7 +118,6 @@ class Lab:
         env["CHARMI_PHASE_TIMES"] = times
         env.pop("CHARMI_NO_CACHE", None)
         env.pop("CHARMI_CACHE_ONLY", None)
-        env.pop("CHARMI_DATAFLOW_CHECK", None)
         if not cache:
             env["CHARMI_NO_CACHE"] = "1"
         if extra:
@@ -1066,6 +1065,15 @@ class CheckCacheBuildTests(unittest.TestCase):
     def checked(self, r: Run) -> tuple[int, int]:
         return r.count("check_hits"), r.count("check_misses")
 
+    def always_checked(self) -> int:
+        """The `check` misses of an unchanged empty program's second compile: the functions of the std modules
+        every program loads (std.meta, for derived `deinit`s, and its imports) whose ranges check read a callee's
+        writes (`ranges_fn.finish_one`: never stored, since the key does not hold the callee's body)."""
+        lab = Lab(self, {"lone.charmi": "pub fn main() void {}\n"})
+        args = ["check", lab.path("lone.charmi")]
+        lab.charmi(args, cwd=lab.root, env=self.ONLY)
+        return lab.charmi(args, cwd=lab.root, env=self.ONLY).count("check_misses")
+
     def test_leaf_body_edit_reuses_every_other_function(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -1074,7 +1082,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         h, m = self.checked(warm)
         # `twice` (the two cached checkers: borrow_fn is not cached); its caller `main` keeps its key (a
         # callee's body is not part of it), and so do the others.
-        self.assertEqual(m, 2)
+        self.assertEqual(m, 2 + self.always_checked())
         self.assertGreaterEqual(h, 3)
         self.assertEqual(warm.program, "0\n63 7 104 11 42\n")
 
@@ -1088,7 +1096,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         lab.build(env=self.ONLY)
         lab.write({"pkg/src/util.charmi": orig})
         warm, _ = lab.same(self, env=self.ONLY)
-        self.assertEqual(self.checked(warm)[1], 0)
+        self.assertEqual(self.checked(warm)[1], self.always_checked())
         self.assertGreater(self.checked(warm)[0], 0)
         self.assertEqual(warm.program, "0\n" + EXPECT)
 
@@ -1101,8 +1109,9 @@ class CheckCacheBuildTests(unittest.TestCase):
         first = lab.charmi(["check", src], cwd=ROOT, env=env)
         second = lab.charmi(["check", src], cwd=ROOT, env=env)
         self.assertEqual(first.rc, 0)
-        self.assertEqual(second.count("check_misses"), 0)
-        self.assertEqual(second.count("check_hits"), first.count("check_misses"))
+        always = self.always_checked()
+        self.assertEqual(second.count("check_misses"), always)
+        self.assertEqual(second.count("check_hits"), first.count("check_misses") - always)
 
     def test_a_type_made_linear_in_another_module_misses_its_users(self) -> None:
         files = dict(FILES)

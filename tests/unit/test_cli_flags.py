@@ -41,6 +41,17 @@ class LongFlagsTests(unittest.TestCase):
         text = cli_text()
         self.assertEqual(sorted(long_flags(text) - parser_flags(text)), [])
 
+    def test_debug_flags_are_neither_suggested_nor_in_a_usage(self) -> None:
+        # The internal dumps are `charmi debug WHAT` (cli/debug.charmi); their flags stay for scripts and the seed.
+        text = cli_text()
+        start = text.index("const DEBUG_FLAGS: [_]Flag = [")
+        debug = set(re.findall(r'name: "(--[a-z0-9][a-z0-9-]*)', text[start:text.index("\n]\n", start)]))
+        self.assertIn("--emit-tokens", debug)
+        self.assertEqual(sorted(debug & long_flags(text)), [])
+        with open(os.path.join(ROOT, "charmc", "src", "usage.charmi"), encoding="utf-8") as f:
+            usage = f.read()
+        self.assertEqual([d for d in sorted(debug) if d in usage], [])
+
     def test_the_list_is_sorted(self) -> None:
         flags = cli_text()
         m = re.search(r'const LONG_FLAGS: \[\]u8 =\s*"([^"]*)"', flags)

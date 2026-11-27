@@ -12,7 +12,9 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   A group name works where a rule name does in `[fmt.rules]`; a rule's own setting wins.  Code outside a package is not
   linted, so a probe is never noisy.
 - **Every rule ships a fix** (`charmc fmt --fix`, the editor's quick fix) unless the fix needs a person's decision (a
-  name, a doc comment, a split, an owner); then `help` says what to write.  A rule matches only shapes whose fix keeps
+  name, a doc comment, a split, an owner); then `help` says what to write.  `too-long-fn` and `cognitive-complexity`
+  have none: a split is the author's design, and any mechanical one (an extracted block with its captures as
+  parameters) would be the unreadable helper the rule is against.  A rule matches only shapes whose fix keeps
   the meaning and is idempotent.  A fix whose replaced span holds a comment the replacement does not repeat is
   reported without the fix.
 - **Built-in rules read the syntax tree only**, so `fmt` and `check` agree and the rules run without sema.
@@ -28,14 +30,18 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   `.MethodOn` and `.MatchOn` where they speak; `charmc fmt` stays syntactic, since it must work on code that does
   not compile.
 - **Configuration** is `[fmt] plugins = [..]` and `[fmt.rules] NAME = "allow" | "lint" | "forbid"`, overriding the
-  rule's own action.  **Suppression** is `// fmt-allow: NAME` at the end of the line or alone above it (above an item,
+  rule's own action; `[fmt.limits] fn-lines = N, cognitive-complexity = N` set the ceilings of the two size rules
+  (60 and 25 by default).  A size rule's `// fmt-allow: RULE REASON` needs the reason: without one it
+  silences nothing.  **Suppression** is `// fmt-allow: NAME` at the end of the line or alone above it (above an item,
   for all of it); an unknown name is a warning.
 - Rewrites apply outermost first on the original text, then the formatter runs; a rewrite that does not parse is an
   error naming the rule.  `charmc fmt --rule FILE` and `./x fmt-try` run one file's rules one-shot.
 - **The std and charmc style rules** split by what a rule can see: rules a function's own declaration decides are
   plugin rules (`tools/lint-plugin/rules.charmi`); the rest are `tools/style_lint.py` on the formatted source.
   `./x style-lint` reports both.  Existing offenders are a temporary baseline; a fixed row fails until deleted, and
-  permanent exceptions are allow rows with reasons.
+  permanent exceptions are allow rows with reasons.  The two size rules (built-in, run by `./x style-lint` over std
+  and charmc/src) are a ratchet on the measure: a baseline row holds the function's lines or score, a function
+  that grows past its row is a new finding, and one that shrank must lower its row (`./x style-lint --update`).
 
 ## Why
 

@@ -31,6 +31,7 @@ import sema.core.ERR
 import sema.core.is_err
 import sema.ct.value
 import sema.distinct
+import sema.error_sets
 import sema.expr
 import sema.fnbody
 import sema.hir
@@ -54,6 +55,7 @@ import sema.state_say.say_sym
 import sema.state_say.say_text
 import sema.state_say.say_ty_plain
 import sema.state_say.say_u64
+import sema.state_say.say_variant_name
 import sema.state_say.take
 import sema.state_values.ConstValue
 import sema.state_values.CtVal
@@ -996,7 +998,18 @@ fn check_error_name_pat(
         }
         return ps.wild(&mut ck.hir, sp, ERR)
     }
-    check_variant_pat(ck, bc, sp, None, VariantHow.Dot, path.name, e.sub, ty, mode, path.name_span)
+    check_variant_pat(
+        ck,
+        bc,
+        sp,
+        None,
+        VariantHow.ErrorName,
+        path.name,
+        e.sub,
+        ty,
+        mode,
+        path.name_span,
+    )
 }
 
 /// `Some(x)`, `Color.Red`, `.Red`, `Shape.Circle(r)`.
@@ -1115,7 +1128,7 @@ pub fn check_enum_pat(
 }
 
 /// How a variant pattern names its variant (the bootstrap's `how`).
-pub const VariantHow = enum { Builtin, Dot, Path }
+pub const VariantHow = enum { Builtin, Dot, Path, ErrorName }
 
 // `variant_display` (the row) through the state.
 fn variant_display(ck: &mut Checker, et: TypeId, k: u32) Abort!void {
@@ -1205,6 +1218,11 @@ pub fn check_variant_pat(
                 return ps.wild(&mut ck.hir, sp, ERR)
             }
             k = variant_index_of(&ck.ts, ty, ck.ast.name(name))
+            if k.is_some() and is_error_set(&ck.ts, ty) {
+                // two errors of one name: the pattern's shape, else T0902 (decision errset-keyed-members)
+                let member = set_member(ck, bc, ty, name, sub, name_span)?
+                k = Some(member ?? return ps.wild(&mut ck.hir, sp, ERR))
+            }
             if k.is_some() {
                 let nb = copy_name(ck, name)?
                 let r = visibility.check_variant_visible(ck, ty, &nb, name_span)
@@ -1212,9 +1230,23 @@ pub fn check_variant_pat(
                 r?
             }
         },
+        VariantHow.ErrorName => {
+            // `error.Name`'s own member, before an enum's variant of that name
+            let nm = ck.ast.name(name)
+            k = ck.ts.member_index(ty, None, nm)
+            if k.is_none() { k = variant_index_of(&ck.ts, ty, nm) }
+        },
         VariantHow.Path => {
             let e = et?
-            if e != ty {
+            // `Utf8Error.TooLarge(n)` against an inferred set: the member that error became
+            let member = if is_error_set(&ck.ts, ty) and ck.ts.error_set_of(e).is_none() {
+                ck.ts.member_index(ty, Some(e), ck.ast.name(name))
+            } else {
+                None
+            }
+            if member is Some(_) {
+                k = member
+            } else if e != ty {
                 say(ck, "mismatched types: expected `")?
                 say_ty_plain(ck, ty)?
                 say(ck, "`, found a pattern of `")?
@@ -1222,14 +1254,23 @@ pub fn check_variant_pat(
                 say(ck, "`")?
                 let m = take(ck)?
                 let l = say_label_expected(ck, ty)?
-                let h = ck.ds.text(
-                    "name a variant of the matched type, or bind the value with a name",
-                )?
+                let h = match lifted_into(&ck.ts, ty, e) {
+                    Some(v) => lifted_pattern_help(ck, ty, v, e, name, sub.is_some())?,
+                    None => ck.ds.text(
+                        "name a variant of the matched type, or bind the value with a name",
+                    )?,
+                }
                 ps.error(ck, "T0001", m, sp, l, Some(h))?
                 bind_sub(ck, bc, sub)?
                 return ps.wild(&mut ck.hir, sp, ERR)
+            } else if is_error_set(&ck.ts, ty) and
+                variant_index_of(&ck.ts, ty, ck.ast.name(name)).is_some() {
+                // `f.Error.Name`: as `.Name`, the one member of that name (and shape), else T0902
+                let member = set_member(ck, bc, ty, name, sub, name_span)?
+                k = Some(member ?? return ps.wild(&mut ck.hir, sp, ERR))
+            } else {
+                k = variant_index_of(&ck.ts, e, ck.ast.name(name))
             }
-            k = variant_index_of(&ck.ts, e, ck.ast.name(name))
         },
     }
     let kk = k ?? {
@@ -1326,6 +1367,57 @@ pub fn check_variant_pat(
     }
     let kind = HPatKind.Variant(hir.HPatVariant { variant: kk as i64, sub: sub_h })
     ck.hir.add_pat(sp, ty, kind)
+}
+
+/// The member of the inferred set `ty` that the pattern `.name` (with `sub`) names (`error_sets.pattern_member`);
+/// None after T0902, with `sub`'s names bound.
+fn set_member(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    name: ast.Sym,
+    sub: ?NodeId,
+    name_span: Span,
+) Abort!?u32 {
+    let nb = copy_name(ck, name)?
+    let r = error_sets.pattern_member(ck, ty, &nb, sub.is_some(), name_span)
+    nb.deinit()
+    let k = r?
+    if k.is_none() { bind_sub(ck, bc, sub)? }
+    Ok(k)
+}
+
+/// The variant of the inferred set `s` that the enum `e` lifts into (`@from(e)`: an absorbed source): `e`'s errors
+/// are not members of `s` themselves.
+fn lifted_into(ts: &Types, s: TypeId, e: TypeId) ?u32 {
+    if not is_error_set(ts, s) { return None }
+    let l = ts.lift_of(s, Some(e)) ?? return None
+    if l.via.is_some() { return None }
+    Some(l.variant)
+}
+
+/// T0001's help for `E.name` matched against the set `s` that takes `E` through its variant `v`:
+/// "`E` errors enter this set through its `@from` variant `V`: match `.V(E.name(..))`".
+fn lifted_pattern_help(
+    ck: &mut Checker,
+    s: TypeId,
+    v: u32,
+    e: TypeId,
+    name: ast.Sym,
+    with_payload: bool,
+) Abort!Text {
+    say(ck, "`")?
+    say_ty_plain(ck, e)?
+    say(ck, "` errors enter this set through its `@from` variant `")?
+    say_variant_name(ck, s, v)?
+    say(ck, "`: match `.")?
+    say_variant_name(ck, s, v)?
+    say(ck, "(")?
+    say_ty_plain(ck, e)?
+    say(ck, ".")?
+    say_sym(ck, name)?
+    say(ck, if with_payload { "(..))`" } else { ")`" })?
+    take(ck)
 }
 
 pub fn check_struct_pattern(

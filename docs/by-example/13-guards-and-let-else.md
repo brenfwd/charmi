@@ -37,6 +37,11 @@ fn verb(line: Str) []u8 {
     "move"
 }
 
+fn as_text(bytes: []u8) Str {
+    let s = Str.from_utf8(bytes) else { return "<not UTF-8>" }  // one name over a result: `s` is the `Ok` value
+    s
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -45,6 +50,7 @@ pub fn main(env: Env) !void {
         out.println("{:?} -> distance {}, verb {}", l, distance(l), verb(l))?
         if parse(l) is Some(.Say(text)) { out.println("  says {:?}", text)? }
     }
+    out.println("{:?} {:?}", as_text("hi"), as_text(&[0xff]))?
     Ok()
 }
 ```
@@ -56,10 +62,14 @@ $ charmi run 13-guards-and-let-else.charmi
   says "hi there"
 "move x" -> distance -1, verb ?
 "quit" -> distance -1, verb quit
+"hi" "<not UTF-8>"
 ```
 
 - `let x = opt ?? return ..` for options.
 - `let v = r?` for errors.
+- `let x = r else |e| { .. }` for a result you handle in place: `x` is the value, `e` the error (Zig's
+  `catch |e|`), and `return Err(e)` lifts it as `?` would.  `var x = ..` makes `x` mutable; on an option it is
+  `let x = opt else { .. }`.
 - `let PATTERN = value else { .. }` for any other pattern. The `else` block must leave (`return`, `break`,
   `continue`); the names bound by the pattern are in scope after the statement.
 - `else |other| { .. }` names the value that did not match. It is never one the pattern matched, so a `match other`

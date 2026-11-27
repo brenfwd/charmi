@@ -3,7 +3,8 @@
 `import std.http` serves and fetches HTTP/1.1 (the design: docs/proposals/std-http.md).  Routes are a comptime
 tuple; the dispatcher is generated at compile time, and a malformed pattern or a handler of the wrong shape is a
 compile error naming the route.  A fetch of a URL someone else supplied goes under an address policy, and a
-self-signed device is trusted by a pin: see [URLs: `std.url`](32-urls.md) (`Fetch.allow`, `Fetch.redirects`, `Fetch.pin`).
+self-signed device is trusted by a pin; a fetch reaches public addresses only, reads 16 MiB and takes 60 s unless
+`allow`, `body_limit` and `deadline` say otherwise: see [URLs: `std.url`](32-urls.md) (`Fetch.allow`, `Fetch.redirects`, `Fetch.pin`).
 
 ```charmi
 fn hello(req: &http.Request, res: &mut http.Response) !void {
@@ -18,12 +19,20 @@ pub fn main(env: Env) !void {
 ```
 
 * Routes: `http.get` / `post` / `put` / `patch` / `delete` / `any(pattern, handler)`.  A pattern is literal
-  segments, `{name}` (`req.param("name")`) and a final `{*rest}`.
+  segments, `{name}` (`req.param("name")`, or `req.param_as(i64, "id")?` for a typed parse with 400 on
+  invalid/missing values) and a final `{*rest}`.
+* Responses: `res.json(&val)` infers the type (including `orm.Rows(T)` and `orm.OneRow(T)`, answering 404 when an
+  `OneRow` is empty); `res.json_or_404(&opt)` answers with JSON or 404 for `?T` and `orm.OneRow(T)`.
 * Handlers: `fn(req, res) E!void`, or with the server's state first, `fn(state: &S, req, res)`
   (`http.serve_with(&env, addr, &state, routes)`).  The error picks the status: `HttpError`, or any error type
   with `http_status()`; 500 otherwise.
 * One fiber per connection: a handler is plain blocking code, and a handler that waits parks only its connection.
-  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish.
+  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish, and notify systemd
+  (`std.service.ready` after binding, `std.service.stopping` on shutdown; a no-op outside systemd).
+* Every request passes the request guard before its handler: a Host the server does not answer to is 421, and a
+  write another site's page sent is 403 ("Host names and cross-origin writes" below).
+* Every answer carries `X-Content-Type-Options: nosniff` (once; a handler's own value for the field is kept), so a
+  browser never reinterprets a JSON or file answer as HTML.
 
 ### Live updates and shutdown
 
@@ -49,6 +58,27 @@ fn live(app: &App, req: &http.Request, res: &mut http.Response) !void {
 that is not a stream (a long poll) has the same signal as `req.stop()`, a `sync.Cancel` (`http.Stop`):
 `req.stop().wait_change(&mut sub)?` (`Cancelled` before the response started is 503), or the arms
 `let _ = stop.recv() => {}, stop.closed() => ..` in a `select` of its own.  A background task (`serve_with_task`) gets it as its `stop` parameter.
+
+A periodic job is `http.every(period, tick)` as that task: `tick(&state)` runs every `period` until the server
+stops, an `Err` from it is printed to stderr (the next tick still comes), and the server waits for a running tick
+before it returns.
+
+```charmi
+fn send_due(app: &App) !void { .. }                 // once a minute: whatever is due
+
+http.serve_with_task(&env, addr, &app, ROUTES, http.every(Duration.from_secs(60), send_due))?
+```
+
+Several tasks are one with `http.tasks((..))`: each runs on a fiber of its own, all see the same stop, and the
+server waits for every one.  A `web.Live` channel that follows the database is such a task
+([Web front ends](../../pkg/web/docs/front-ends.md)):
+
+```charmi
+http.serve_with_task(&env, addr, &app, ROUTES, http.tasks((
+    http.every(Duration.from_secs(60), send_due),
+    app.live.follow(&app.commits, board),
+)))?
+```
 
 A stream written with `res.stream(..)` and `res.write(..)` (NDJSON, a log tail) ends the same way: `write` fails
 with `IoError.BrokenPipe` once the server stops, even in a loop that never looks at `req.stop()`.
@@ -101,5 +131,57 @@ opts.max_connections = 20000            // with `ulimit -n 65536`
 opts.max_streams = 16000
 ```
 
+### Who is asking: Tailscale
+
+Behind `tailscale serve`, `web.tailscale_login(req)` (the package `web`, `charmi add web`) is the tailnet login of the person a request came from: the
+`Tailscale-User-Login` header `tailscale serve` sets, trusted only when the connection comes from a loopback
+address (where `tailscale serve` connects from), so a client that reaches the port over the network and sends the
+header itself gets None.  Trusting loopback trusts every process on the machine as much as `tailscale serve`:
+listen on 127.0.0.1, so the only way in from the network is through it.  `req.peer()` is the connection's address.
+
+```charmi
+fn who(req: &http.Request) ?[]u8 { web.tailscale_login(req) }   // None: 401 in web.Push(A).routes
+```
+
+### Host names and cross-origin writes
+
+Every server checks two things before any handler runs, so that no handler can forget them:
+
+* **The Host** (DNS rebinding: a page on the attacker's name, re-pointed at 127.0.0.1 or a LAN address, reaches
+  the server under that name).  IP literals, `localhost` and `*.localhost` pass; any other name is 421, and the
+  first refusal prints a line with the fix on stderr.  `Options.hosts` adds the app's names: exact ones and
+  `*.suffix` patterns, any port, case ignored.  A request without a Host (HTTP/1.0) passes: a browser always sends
+  one.
+* **Cross-origin writes** (CSRF).  A method other than GET, HEAD and OPTIONS is 403 when `Sec-Fetch-Site` is
+  `cross-site` or `same-site`; a browser too old to send it is held to its `Origin`, which must name the
+  request's Host.  A request with neither header is not a browser's cross-site request (curl, another server,
+  a CLI) and passes, as in Go's `http.CrossOriginProtection`.
+
+```charmi
+let opts = http.Options.default().host("*.ts.net").hosts(settings.hosts)   // each call adds names
+http.serve_with_options(&env, "0.0.0.0:8737", opts, &app, ROUTES, http.NoTask(App).run)?
+
+const ROUTES = (
+    http.post("/api/items", add_item),                    // a form of another site gets 403
+    http.post("/hooks/github", github_hook).cross_origin(),  // a webhook takes them; it checks its signature
+)
+```
+
+`Options.any_host()` and `Options.cross_origin()` turn either check off for the whole server.  Behind a reverse
+proxy, list the public names: the proxy passes the browser's Host on (Caddy and `tailscale serve` do; nginx needs
+`proxy_set_header Host $host`).  `X-Forwarded-Host` is never read: anyone can send it.
+
+Before, every app wrote this guard itself and every handler had to call it (fridgie's `check`, about 40 lines):
+
+```charmi
+pub fn lock(self: &Self, req: &http.Request) ApiError!MutexGuard(Db) {
+    check(self, req)?                  // forget it in one handler and that handler is open
+    Ok(fiber.lock(&self.db))
+}
+```
+
+After, the server does it once, and `lock` is only `fiber.lock(&self.db)`.
+
 `http.Server` (`bind`, `run`, `run_with_task`) is the same machinery on a scheduler and stop inbox of your own.
-tests/run/http_server.charmi and tests/run/http_live.charmi exercise all of it on loopback.
+tests/run/http_server.charmi, tests/run/http_live.charmi and tests/run/http_request_guard.charmi exercise all of it
+on loopback.

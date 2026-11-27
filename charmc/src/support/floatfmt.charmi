@@ -1,0 +1,194 @@
+// support.floatfmt: Python's float text: `repr(float)`
+// (shortest round-trip digits, positional for a decimal exponent in
+// [-4, 16), else `1e+16`), `format(v, ".Ne")`, and `float(text)`.  The
+// digits come from std.str.num (`fmt_f64_sci`: shortest; `fmt_f64_exp`:
+// correctly rounded, half to even on the exact value) and the parse from
+// std.str.parse `parse_f64`; only Python's layout is charmc's (no new std API was needed)
+// An f32 constant is its f64 value
+// (support.fbits), so `0.1f32` prints `0.10000000149011612` as in the bootstrap.
+
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.AllocError
+import std.str.num
+import std.str.parse
+import std.testing
+import support.bigint
+import support.bigint.Ints
+import support.golden
+
+// Digits and decimal exponent of a std scientific text `[-]d[.ddd]e[+-]x`.
+const Sci = struct {
+    neg: bool,
+    digits: [80]u8,
+    n: usize,
+    exp: i64,
+}
+
+fn split_sci(t: []u8) Sci {
+    var s = Sci { neg: false, digits: [0u8] ** 80, n: 0, exp: 0 }
+    var i: usize = 0
+    if i < t.len and t[i] == 45 {
+        s.neg = true
+        i +%= 1
+    }
+    while i < t.len {
+        let c = t[i]
+        if c == 101 or c == 69 { break }
+        if c >= 48 and c <= 57 and s.n < 80 {
+            s.digits[s.n] = c
+            s.n +%= 1
+        }
+        i +%= 1
+    }
+    i +%= 1
+    var eneg = false
+    if i < t.len and (t[i] == 45 or t[i] == 43) {
+        eneg = t[i] == 45
+        i +%= 1
+    }
+    var e: i64 = 0
+    while i < t.len {
+        let c = t[i]
+        if c >= 48 and c <= 57 and e < 100_000 { e = e *% 10 +% ((c - 48) as i64) }
+        i +%= 1
+    }
+    s.exp = if eneg { 0 -% e } else { e }
+    s
+}
+
+fn special(out: &mut List(u8), v: f64) AllocError!bool {
+    if v != v {
+        out.extend_from_slice("nan")?
+        return Ok(true)
+    }
+    if v - v != 0.0 {
+        out.extend_from_slice(if v > 0.0 { "inf" } else { "-inf" })?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+fn push_exp(out: &mut List(u8), e: i64) AllocError!void {
+    out.push(101)?
+    out.push(if e < 0 { 45 } else { 43 })?
+    let m = if e < 0 { 0 -% e } else { e }
+    if m < 10 { out.push(48)? }
+    var buf: [20]u8 = [0u8] ** 20
+    out.extend_from_slice(num.fmt_u64(&mut buf, u64.try_from(m) ?? 0))
+}
+
+/// `repr(v)` appended to `out`.
+pub fn repr(out: &mut List(u8), v: f64) AllocError!void {
+    if special(out, v)? { return Ok() }
+    var buf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
+    let s = split_sci(num.fmt_f64_sci(&mut buf, v))
+    if s.neg { out.push(45)? }
+    let d: []u8 = s.digits.slice(0, s.n) ?? ""
+    if s.n == 0 or (s.n == 1 and s.digits[0] == 48) {
+        return out.extend_from_slice("0.0")
+    }
+    let e = s.exp
+    if e >= -4 and e < 16 {
+        let decpt = e +% 1
+        if decpt <= 0 {
+            out.extend_from_slice("0.")?
+            var k = 0 -% decpt
+            while k > 0 {
+                out.push(48)?
+                k -%= 1
+            }
+            return out.extend_from_slice(d)
+        }
+        let dp = usize.try_from(decpt) ?? 0
+        if dp >= d.len {
+            out.extend_from_slice(d)?
+            for _ in d.len..dp { out.push(48)? }
+            return out.extend_from_slice(".0")
+        }
+        out.extend_from_slice(d.slice(0, dp) ?? "")?
+        out.push(46)?
+        return out.extend_from_slice(d.slice(dp, d.len) ?? "")
+    }
+    out.push(*(d.get(0) ?? &48u8))?
+    if d.len > 1 {
+        out.push(46)?
+        out.extend_from_slice(d.slice(1, d.len) ?? "")?
+    }
+    push_exp(out, e)
+}
+
+/// `format(v, ".Ne")` (n <= 64) appended to `out`.
+pub fn format_e(out: &mut List(u8), v: f64, n: u32) AllocError!void {
+    if special(out, v)? { return Ok() }
+    var buf: [num.F64_FIXED_BUF]u8 = [0u8] ** num.F64_FIXED_BUF
+    var m: u32 = 64
+    if n < 64 { m = n }
+    let s = split_sci(num.fmt_f64_exp(&mut buf, v, m))
+    if s.neg { out.push(45)? }
+    let d: []u8 = s.digits.slice(0, s.n) ?? ""
+    out.push(*(d.get(0) ?? &48u8))?
+    if n > 0 {
+        out.push(46)?
+        for i in 1..((n as usize) +% 1) { out.push(*(d.get(i) ?? &48u8))? }
+    }
+    var e = s.exp
+    if s.n > 0 and s.digits[0] == 48 { e = 0 }  // zero: e+00
+    push_exp(out, e)
+}
+
+/// `float(text)` for a literal's digits (`_` removed), correctly rounded;
+/// an overflow is an infinity as in Python.  None if not a float text.
+pub fn parse_float(text: []u8) ?f64 { parse.parse_f64(text) }
+
+const GOLDEN = @embed_file("../../testdata/support/floats.txt")
+
+test "float text matches charmi0's Python (golden)" {
+    var z = Ints.init(heap.page())
+    var buf = List(u8).init(heap.page())
+    let r = check_golden(&mut z, &mut buf)
+    buf.deinit()
+    z.deinit()
+    testing.expect((r?) == 0)?
+}
+
+fn fld(line: []u8, k: usize) []u8 { golden.field(line, k) ?? "?" }
+
+fn bits_of(z: &mut Ints, t: []u8) AllocError!?u64 {
+    let v = bigint.from_hex(z, t)? ?? return Ok(None)
+    Ok(z.to_u64(v))
+}
+
+fn check_golden(z: &mut Ints, buf: &mut List(u8)) AllocError!usize {
+    var lines = golden.Lines.of(GOLDEN)
+    var ln: usize = 1
+    loop {
+        let line = lines.next() ?? break
+        ln +%= 1
+        if not golden_line(z, buf, line)? { return Ok(ln) }
+    }
+    Ok(0)
+}
+
+fn golden_line(z: &mut Ints, buf: &mut List(u8), line: []u8) AllocError!bool {
+    let tag = *(fld(line, 0).get(0) ?? return Ok(false))
+    if tag == 114 {  // r BITS REPR N FORMAT_E
+        let b = bits_of(z, fld(line, 1))? ?? return Ok(false)
+        let v = b.bit_cast(f64)
+        buf.clear()
+        repr(buf, v)?
+        if buf.as_slice() != fld(line, 2) { return Ok(false) }
+        let n = u32.try_from(parse.parse_uint(fld(line, 3), 10) ?? return Ok(false))
+            ?? return Ok(false)
+        buf.clear()
+        format_e(buf, v, n)?
+        return Ok(buf.as_slice() == fld(line, 4))
+    }
+    if tag == 112 {  // p TEXT BITS
+        let b = bits_of(z, fld(line, 2))? ?? return Ok(false)
+        let v = parse_float(fld(line, 1)) ?? return Ok(false)
+        return Ok(v.bit_cast(u64) == b)
+    }
+    Ok(false)
+}

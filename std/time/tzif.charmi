@@ -1,0 +1,652 @@
+// std.time.tzif: pure-Charmi RFC 8536 TZif v1/v2/v3 parser and POSIX TZ rule evaluator.
+// Zero heap allocation; operates directly on a `[]u8` slice (either embedded or user-loaded).
+
+import std.time.civil
+import std.time.error.TzError
+import std.time.error.ZoneOffset
+
+const HEADER_LEN: usize = 44
+const SECS_PER_DAY: i64 = 86400
+
+const TzifBlock = struct {
+    time_size: usize,  // 4 for v1, 8 for v2/v3/v4
+    timecnt: usize,
+    typecnt: usize,
+    charcnt: usize,
+    times_off: usize,
+    types_off: usize,
+    ttinfo_off: usize,
+    chars_off: usize,
+    footer_off: usize,
+    footer_len: usize,
+}
+
+/// An interval `[start, end)` of UTC Unix seconds where `offset` is active.
+pub const Interval = struct {
+    pub offset: ZoneOffset,
+    pub has_start: bool,
+    pub start: i64,
+    pub has_end: bool,
+    pub end: i64,
+}
+
+/// Result of resolving a local civil timestamp (`local_secs`) in a zone.
+pub const LocalResolution = enum {
+    Unique(i64, ZoneOffset),
+    Fold(i64, ZoneOffset, i64, ZoneOffset),
+    Gap(i64, ZoneOffset, i64, ZoneOffset),
+}
+
+fn byte_at(@noescape data: []u8, off: usize) ?u8 {
+    let p = data.get(off)?
+    Some(*p)
+}
+
+fn byte_or_zero(@noescape data: []u8, off: usize) u8 {
+    byte_at(data, off) ?? 0
+}
+
+fn read_u32_be(@noescape data: []u8, off: usize) ?u32 {
+    let hi = byte_at(data, off)? as u32
+    let mid_hi = byte_at(data, off +% 1)? as u32
+    let mid_lo = byte_at(data, off +% 2)? as u32
+    let lo = byte_at(data, off +% 3)? as u32
+    Some((hi << 24) | (mid_hi << 16) | (mid_lo << 8) | lo)
+}
+
+fn read_i32_be(@noescape data: []u8, off: usize) ?i32 {
+    let u = read_u32_be(data, off)?
+    Some(u.truncate(i32))
+}
+
+fn read_i64_be(@noescape data: []u8, off: usize) ?i64 {
+    let hi = read_u32_be(data, off)? as u64
+    let lo = read_u32_be(data, off +% 4)? as u64
+    Some(((hi << 32) | lo).truncate(i64))
+}
+
+fn parse_header(@noescape data: []u8, off: usize) ?(u8, usize, usize, usize, usize, usize, usize) {
+    let end = off.checked_add(HEADER_LEN)?
+    if end > data.len { return None }
+    if byte_at(data, off)? != b'T' or
+        byte_at(data, off +% 1)? != b'Z' or
+        byte_at(data, off +% 2)? != b'i' or
+        byte_at(data, off +% 3)? != b'f' {
+        return None
+    }
+    let ver = byte_at(data, off +% 4)?
+    if ver != 0 and ver != b'2' and ver != b'3' and ver != b'4' { return None }
+    let isutcnt = read_u32_be(data, off +% 20)? as usize
+    let isstdcnt = read_u32_be(data, off +% 24)? as usize
+    let leapcnt = read_u32_be(data, off +% 28)? as usize
+    let timecnt = read_u32_be(data, off +% 32)? as usize
+    let typecnt = read_u32_be(data, off +% 36)? as usize
+    let charcnt = read_u32_be(data, off +% 40)? as usize
+    if typecnt == 0 or charcnt == 0 { return None }
+    Some((ver, isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt))
+}
+
+fn block_data_len(
+    time_size: usize,
+    isutcnt: usize,
+    isstdcnt: usize,
+    leapcnt: usize,
+    timecnt: usize,
+    typecnt: usize,
+    charcnt: usize,
+) ?usize {
+    let leap_size: usize = if time_size == 8 { 12 } else { 8 }
+    let a = timecnt.checked_mul(time_size)?
+    let b = a.checked_add(timecnt)?
+    let c = typecnt.checked_mul(6)?
+    let d = b.checked_add(c)?
+    let e = d.checked_add(charcnt)?
+    let f = leapcnt.checked_mul(leap_size)?
+    let g = e.checked_add(f)?
+    let h = g.checked_add(isstdcnt)?
+    h.checked_add(isutcnt)
+}
+
+fn parse_block(@noescape data: []u8) ?TzifBlock {
+    let (ver, isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt) = parse_header(data, 0)?
+    let v1_len = block_data_len(4, isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt)?
+    let v1_end = HEADER_LEN.checked_add(v1_len)?
+    if v1_end > data.len { return None }
+
+    if ver == 0 {
+        return Some(TzifBlock {
+            time_size: 4,
+            timecnt: timecnt,
+            typecnt: typecnt,
+            charcnt: charcnt,
+            times_off: HEADER_LEN,
+            types_off: HEADER_LEN +% timecnt *% 4,
+            ttinfo_off: HEADER_LEN +% timecnt *% 5,
+            chars_off: HEADER_LEN +% timecnt *% 5 +% typecnt *% 6,
+            footer_off: v1_end,
+            footer_len: 0,
+        })
+    }
+
+    let (_, u2, s2, l2, t2, ty2, ch2) = parse_header(data, v1_end)?
+    let v2_len = block_data_len(8, u2, s2, l2, t2, ty2, ch2)?
+    let v2_start = v1_end +% HEADER_LEN
+    let v2_end = v2_start.checked_add(v2_len)?
+    if v2_end > data.len { return None }
+
+    // RFC 8536 §3.3: v2+ footer starts and ends with '\n'.
+    var footer_off = v2_end
+    var footer_len: usize = 0
+    if v2_end < data.len {
+        if data.len -% v2_end < 2 or
+            byte_at(data, v2_end)? != b'\n' or
+            byte_at(data, data.len -% 1)? != b'\n' {
+            return None
+        }
+        footer_off = v2_end +% 1
+        footer_len = data.len -% v2_end -% 2
+    }
+
+    Some(TzifBlock {
+        time_size: 8,
+        timecnt: t2,
+        typecnt: ty2,
+        charcnt: ch2,
+        times_off: v2_start,
+        types_off: v2_start +% t2 *% 8,
+        ttinfo_off: v2_start +% t2 *% 9,
+        chars_off: v2_start +% t2 *% 9 +% ty2 *% 6,
+        footer_off: footer_off,
+        footer_len: footer_len,
+    })
+}
+
+/// Validate that `data` is a well-formed RFC 8536 TZif v1/v2/v3 file.
+pub fn validate(@noescape data: []u8) TzError!void {
+    let blk = parse_block(data) ?? return Err(TzError.InvalidTzif)
+    for i in 0usize..blk.timecnt {
+        let tidx = (byte_at(data, blk.types_off +% i) ?? return Err(TzError.InvalidTzif)) as usize
+        if tidx >= blk.typecnt { return Err(TzError.InvalidTzif) }
+    }
+    for i in 0usize..blk.typecnt {
+        let off = blk.ttinfo_off +% i *% 6
+        let cidx = (byte_at(data, off +% 5) ?? return Err(TzError.InvalidTzif)) as usize
+        if cidx >= blk.charcnt { return Err(TzError.InvalidTzif) }
+    }
+    if blk.footer_len > 0 {
+        let footer = data.slice(blk.footer_off, blk.footer_off +% blk.footer_len)
+            ?? return Err(TzError.InvalidTzif)
+        let _ = parse_posix_tz(footer) ?? return Err(TzError.InvalidTzif)
+    }
+    Ok()
+}
+
+fn read_transition(@noescape data: []u8, blk: &TzifBlock, i: usize) i64 {
+    if blk.time_size == 8 {
+        read_i64_be(data, blk.times_off +% i *% 8) ?? 0
+    } else {
+        (read_i32_be(data, blk.times_off +% i *% 4) ?? 0) as i64
+    }
+}
+
+fn read_ttinfo(@noescape data: []u8, blk: &TzifBlock, type_idx: usize) ZoneOffset {
+    let off = blk.ttinfo_off +% type_idx *% 6
+    let utoff = read_i32_be(data, off) ?? 0
+    let is_dst = byte_or_zero(data, off +% 4) != 0
+    let cidx = byte_or_zero(data, off +% 5) as usize
+    let start = blk.chars_off +% cidx
+    let limit = blk.chars_off +% blk.charcnt
+    var end = start
+    while end < limit and byte_or_zero(data, end) != 0 {
+        end +%= 1
+    }
+    let abbr = data.slice(start, end) ?? ""
+    ZoneOffset.from_parts(utoff, is_dst, abbr)
+}
+
+fn initial_ttinfo(@noescape data: []u8, blk: &TzifBlock) ZoneOffset {
+    // RFC 8536 §3.2: first standard-time local type, or type 0 if all are DST.
+    for i in 0usize..blk.typecnt {
+        let off = blk.ttinfo_off +% i *% 6
+        if byte_or_zero(data, off +% 4) == 0 {
+            return read_ttinfo(data, blk, i)
+        }
+    }
+    read_ttinfo(data, blk, 0)
+}
+
+/// The `ZoneOffset` active at UTC Unix timestamp `unix_secs`.
+pub fn offset_at(@noescape data: []u8, unix_secs: i64) ZoneOffset {
+    interval_at(data, unix_secs).offset
+}
+
+fn footer_interval(
+    @noescape data: []u8,
+    blk: &TzifBlock,
+    unix_secs: i64,
+    has_min_start: bool,
+    min_start: i64,
+) ?Interval {
+    if blk.footer_len == 0 { return None }
+    let footer = data.slice(blk.footer_off, blk.footer_off +% blk.footer_len) ?? return None
+    let rule = parse_posix_tz(footer)?
+    Some(posix_interval_at(&rule, unix_secs, has_min_start, min_start))
+}
+
+fn search_transition(@noescape data: []u8, blk: &TzifBlock, unix_secs: i64) Interval {
+    var lo: usize = 0
+    var hi: usize = blk.timecnt
+    while lo +% 1 < hi {
+        let mid = lo +% (hi -% lo) / 2
+        if read_transition(data, blk, mid) <= unix_secs {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let tidx = byte_or_zero(data, blk.types_off +% lo) as usize
+    Interval {
+        offset: read_ttinfo(data, blk, tidx),
+        has_start: true,
+        start: read_transition(data, blk, lo),
+        has_end: true,
+        end: read_transition(data, blk, lo +% 1),
+    }
+}
+
+/// The UTC interval `[start, end)` containing `unix_secs` and its active `ZoneOffset`.
+pub fn interval_at(@noescape data: []u8, unix_secs: i64) Interval {
+    let blk = parse_block(data)
+        ?? return Interval {
+            offset: ZoneOffset.UTC,
+            has_start: false,
+            start: 0,
+            has_end: false,
+            end: 0,
+        }
+
+    if blk.timecnt == 0 {
+        if footer_interval(data, &blk, unix_secs, false, 0) is Some(iv) { return iv }
+        return Interval {
+            offset: read_ttinfo(data, &blk, 0),
+            has_start: false,
+            start: 0,
+            has_end: false,
+            end: 0,
+        }
+    }
+
+    let first_t = read_transition(data, &blk, 0)
+    if unix_secs < first_t {
+        return Interval {
+            offset: initial_ttinfo(data, &blk),
+            has_start: false,
+            start: 0,
+            has_end: true,
+            end: first_t,
+        }
+    }
+
+    let last_idx = blk.timecnt -% 1
+    let last_t = read_transition(data, &blk, last_idx)
+    if unix_secs >= last_t {
+        if footer_interval(data, &blk, unix_secs, true, last_t) is Some(iv) { return iv }
+        let tidx = byte_or_zero(data, blk.types_off +% last_idx) as usize
+        return Interval {
+            offset: read_ttinfo(data, &blk, tidx),
+            has_start: true,
+            start: last_t,
+            has_end: false,
+            end: 0,
+        }
+    }
+
+    search_transition(data, &blk, unix_secs)
+}
+
+fn contains(iv: &Interval, t: i64) bool {
+    if iv.has_start and t < iv.start { return false }
+    if iv.has_end and t >= iv.end { return false }
+    true
+}
+
+fn resolve_pair(
+    @noescape data: []u8,
+    local_secs: i64,
+    before: &Interval,
+    after: &Interval,
+) LocalResolution {
+    let tb = local_secs -% before.offset.seconds as i64
+    let ta = local_secs -% after.offset.seconds as i64
+    let in_b = contains(before, tb)
+    let in_a = contains(after, ta)
+    if in_b and in_a { return LocalResolution.Fold(tb, before.offset, ta, after.offset) }
+    if in_b { return LocalResolution.Unique(tb, before.offset) }
+    if in_a { return LocalResolution.Unique(ta, after.offset) }
+    // Neither interval contains its candidate: spring-forward gap.
+    LocalResolution.Gap(ta, offset_at(data, ta), tb, offset_at(data, tb))
+}
+
+/// Resolve a local civil timestamp (`local_secs` = civil DateTime treated as UTC seconds) to UTC.
+pub fn resolve_local(@noescape data: []u8, local_secs: i64) LocalResolution {
+    let probe = interval_at(data, local_secs)
+    let guess = local_secs -% probe.offset.seconds as i64
+
+    if probe.has_start and guess < probe.start {
+        let before = interval_at(data, probe.start -% 1)
+        return resolve_pair(data, local_secs, &before, &probe)
+    }
+    if probe.has_end and guess >= probe.end {
+        let after = interval_at(data, probe.end)
+        return resolve_pair(data, local_secs, &probe, &after)
+    }
+
+    // `guess` is inside `probe`; check whether a neighboring interval ALSO maps to `local_secs` (a Fold).
+    if probe.has_start {
+        let prev = interval_at(data, probe.start -% 1)
+        let tp = local_secs -% prev.offset.seconds as i64
+        if contains(&prev, tp) {
+            return LocalResolution.Fold(tp, prev.offset, guess, probe.offset)
+        }
+    }
+    if probe.has_end {
+        let next = interval_at(data, probe.end)
+        let tn = local_secs -% next.offset.seconds as i64
+        if contains(&next, tn) {
+            return LocalResolution.Fold(guess, probe.offset, tn, next.offset)
+        }
+    }
+    LocalResolution.Unique(guess, probe.offset)
+}
+
+// -- POSIX TZ string parser and evaluator (RFC 8536 §3.3.1, TZif v3 extensions) --
+
+const RuleKind = enum {
+    MonthWeekDay,  // Mm.w.d
+    JulianNoLeap,  // Jn (1..=365, Feb 29 not counted)
+    JulianZero,   // n (0..=365, Feb 29 counted)
+}
+
+const DstRule = struct {
+    kind: RuleKind,
+    month: u8,
+    week: u8,
+    weekday: u8,
+    day: u16,
+    time_secs: i32,  // seconds from 00:00:00 (may be negative or > 86400 per TZif v3)
+}
+
+const PosixTz = struct {
+    std_offset: ZoneOffset,
+    has_dst: bool,
+    dst_offset: ZoneOffset,
+    start: DstRule,
+    end: DstRule,
+}
+
+fn is_ascii_alpha(c: u8) bool {
+    (c >= b'A' and c <= b'Z') or (c >= b'a' and c <= b'z')
+}
+
+fn is_ascii_digit(c: u8) bool {
+    c >= b'0' and c <= b'9'
+}
+
+fn parse_tz_name(s: []u8, pos: usize) ?([]u8, usize) {
+    if pos >= s.len { return None }
+    if s[pos] == b'<' {
+        var i = pos +% 1
+        while i < s.len and s[i] != b'>' {
+            i +%= 1
+        }
+        if i >= s.len or i == pos +% 1 { return None }
+        let name = s.slice(pos +% 1, i)?
+        return Some((name, i +% 1))
+    }
+    var i = pos
+    while i < s.len and is_ascii_alpha(s[i]) {
+        i +%= 1
+    }
+    if i -% pos < 3 { return None }
+    let name = s.slice(pos, i)?
+    Some((name, i))
+}
+
+fn parse_uint(@noescape s: []u8, pos: usize, max_digits: usize) ?(u32, usize) {
+    var i = pos
+    var v: u32 = 0
+    while i < s.len and i -% pos < max_digits and is_ascii_digit(s[i]) {
+        v = v *% 10 +% (s[i] -% b'0') as u32
+        i +%= 1
+    }
+    if i == pos { return None }
+    Some((v, i))
+}
+
+// Parse `[+|-]hh[:mm[:ss]]` into signed seconds (raw sign, before POSIX negation).
+fn parse_hms(@noescape s: []u8, pos: usize, allow_wide_hours: bool) ?(i32, usize) {
+    var i = pos
+    var neg = false
+    if i < s.len and (s[i] == b'+' or s[i] == b'-') {
+        neg = s[i] == b'-'
+        i +%= 1
+    }
+    let max_h_digits: usize = if allow_wide_hours { 3 } else { 2 }
+    let (h, p1) = parse_uint(s, i, max_h_digits)?
+    if not allow_wide_hours and h > 24 { return None }
+    if allow_wide_hours and h > 167 { return None }
+    i = p1
+    var m: u32 = 0
+    var sec: u32 = 0
+    if i < s.len and s[i] == b':' {
+        let (mv, p2) = parse_uint(s, i +% 1, 2)?
+        if mv > 59 { return None }
+        m = mv
+        i = p2
+        if i < s.len and s[i] == b':' {
+            let (sv, p3) = parse_uint(s, i +% 1, 2)?
+            if sv > 59 { return None }
+            sec = sv
+            i = p3
+        }
+    }
+    let total = (h *% 3600 +% m *% 60 +% sec).truncate(i32)
+    Some((if neg { 0 -% total } else { total }, i))
+}
+
+fn parse_dst_rule(@noescape s: []u8, pos: usize) ?(DstRule, usize) {
+    if pos >= s.len { return None }
+    var rule = DstRule {
+        kind: RuleKind.JulianZero,
+        month: 0,
+        week: 0,
+        weekday: 0,
+        day: 0,
+        time_secs: 7200,  // default 02:00:00
+    }
+    var i = pos
+    if s[i] == b'M' or s[i] == b'm' {
+        let (m, p1) = parse_uint(s, i +% 1, 2)?
+        if m < 1 or m > 12 or p1 >= s.len or s[p1] != b'.' { return None }
+        let (w, p2) = parse_uint(s, p1 +% 1, 1)?
+        if w < 1 or w > 5 or p2 >= s.len or s[p2] != b'.' { return None }
+        let (d, p3) = parse_uint(s, p2 +% 1, 1)?
+        if d > 6 { return None }
+        rule.kind = RuleKind.MonthWeekDay
+        rule.month = m.truncate(u8)
+        rule.week = w.truncate(u8)
+        rule.weekday = d.truncate(u8)
+        i = p3
+    } else if s[i] == b'J' or s[i] == b'j' {
+        let (day, p1) = parse_uint(s, i +% 1, 3)?
+        if day < 1 or day > 365 { return None }
+        rule.kind = RuleKind.JulianNoLeap
+        rule.day = day.truncate(u16)
+        i = p1
+    } else {
+        let (day, p1) = parse_uint(s, i, 3)?
+        if day > 365 { return None }
+        rule.kind = RuleKind.JulianZero
+        rule.day = day.truncate(u16)
+        i = p1
+    }
+    if i < s.len and s[i] == b'/' {
+        let (tsecs, p_end) = parse_hms(s, i +% 1, true)?
+        rule.time_secs = tsecs
+        i = p_end
+    }
+    Some((rule, i))
+}
+
+fn parse_posix_tz(@noescape s: []u8) ?PosixTz {
+    let (std_name, p1) = parse_tz_name(s, 0)?
+    let (std_posix_off, p2) = parse_hms(s, p1, false)?
+    // POSIX sign is west-positive; UTC offset is east-positive.
+    let std_utc_off = 0 -% std_posix_off
+    let std_off = ZoneOffset.from_parts(std_utc_off, false, std_name)
+    let empty_rule = DstRule {
+        kind: RuleKind.JulianZero,
+        month: 0,
+        week: 0,
+        weekday: 0,
+        day: 0,
+        time_secs: 0
+    }
+
+    if p2 == s.len {
+        return Some(PosixTz {
+            std_offset: std_off,
+            has_dst: false,
+            dst_offset: std_off,
+            start: empty_rule,
+            end: empty_rule,
+        })
+    }
+
+    let (dst_name, after_name) = parse_tz_name(s, p2)?
+    var dst_utc_off = std_utc_off +% 3600
+    var after_dst = after_name
+    if after_name < s.len and s[after_name] != b',' {
+        let (dst_posix_off, p_off_end) = parse_hms(s, after_name, false)?
+        dst_utc_off = 0 -% dst_posix_off
+        after_dst = p_off_end
+    }
+    let dst_off = ZoneOffset.from_parts(dst_utc_off, true, dst_name)
+
+    if after_dst >= s.len or s[after_dst] != b',' { return None }
+    let (start_rule, after_start) = parse_dst_rule(s, after_dst +% 1)?
+    if after_start >= s.len or s[after_start] != b',' { return None }
+    let (end_rule, after_end) = parse_dst_rule(s, after_start +% 1)?
+    if after_end != s.len { return None }
+
+    Some(PosixTz {
+        std_offset: std_off,
+        has_dst: true,
+        dst_offset: dst_off,
+        start: start_rule,
+        end: end_rule,
+    })
+}
+
+fn rule_local_secs(rule: &DstRule, year: i32) i64 {
+    var day_epoch: i64 = 0
+    match rule.kind {
+        RuleKind.MonthWeekDay => {
+            let first_day = civil.days_from_civil(year, rule.month, 1)
+            let first_wd = civil.weekday_from_days(first_day).days_since_sunday()
+            let diff: i64 = ((rule.weekday as i32 -% first_wd as i32 +% 7) % 7) as i64
+            var day_of_month = 1i64 +% diff +% (rule.week as i64 -% 1) *% 7
+            let dim = civil.days_in_month(year, rule.month) as i64
+            if day_of_month > dim {
+                day_of_month -%= 7
+            }
+            day_epoch = first_day +% day_of_month -% 1
+        },
+        RuleKind.JulianNoLeap => {
+            let jan1 = civil.days_from_civil(year, 1, 1)
+            let offset_days: i64 = if civil.is_leap(year) and rule.day >= 60 {
+                rule.day as i64
+            } else {
+                rule.day as i64 -% 1
+            }
+            day_epoch = jan1 +% offset_days
+        },
+        RuleKind.JulianZero => {
+            day_epoch = civil.days_from_civil(year, 1, 1) +% rule.day as i64
+        },
+    }
+    day_epoch *% SECS_PER_DAY +% rule.time_secs as i64
+}
+
+fn sort_six_transitions(times: &mut [6]i64, to_dst: &mut [6]bool) void {
+    // Insertion sort by (time asc, to_dst asc) so simultaneous end==start keeps DST active.
+    for i in 1usize..6 {
+        let kt = times[i]
+        let kd = to_dst[i]
+        var j = i
+        while j > 0 and
+            (times[j -% 1] > kt or (times[j -% 1] == kt and to_dst[j -% 1] and not kd)) {
+            times[j] = times[j -% 1]
+            to_dst[j] = to_dst[j -% 1]
+            j -%= 1
+        }
+        times[j] = kt
+        to_dst[j] = kd
+    }
+}
+
+fn posix_interval_at(rule: &PosixTz, unix_secs: i64, has_min_start: bool, min_start: i64) Interval {
+    if not rule.has_dst {
+        return Interval {
+            offset: rule.std_offset,
+            has_start: has_min_start,
+            start: min_start,
+            has_end: false,
+            end: 0,
+        }
+    }
+
+    let y = civil.DateTime.from_unix_secs_utc(unix_secs, 0).year
+    var times: [6]i64 = [
+        rule_local_secs(&rule.start, y -% 1) -% rule.std_offset.seconds as i64,
+        rule_local_secs(&rule.end, y -% 1) -% rule.dst_offset.seconds as i64,
+        rule_local_secs(&rule.start, y) -% rule.std_offset.seconds as i64,
+        rule_local_secs(&rule.end, y) -% rule.dst_offset.seconds as i64,
+        rule_local_secs(&rule.start, y +% 1) -% rule.std_offset.seconds as i64,
+        rule_local_secs(&rule.end, y +% 1) -% rule.dst_offset.seconds as i64,
+    ]
+    var to_dst: [6]bool = [true, false, true, false, true, false]
+    sort_six_transitions(&mut times, &mut to_dst)
+
+    var prev_time: i64 = 0
+    var prev_is_dst = not to_dst[0]
+    var has_prev = false
+    var next_time: i64 = 0
+    var has_next = false
+    for i in 0usize..6 {
+        if times[i] <= unix_secs {
+            prev_time = times[i]
+            prev_is_dst = to_dst[i]
+            has_prev = true
+        } else if not has_next {
+            next_time = times[i]
+            has_next = true
+        }
+    }
+
+    let off = if prev_is_dst { rule.dst_offset } else { rule.std_offset }
+    var start = prev_time
+    var has_start = has_prev
+    if has_min_start and (not has_start or start < min_start) {
+        start = min_start
+        has_start = true
+    }
+
+    Interval {
+        offset: off,
+        has_start: has_start,
+        start: start,
+        has_end: has_next,
+        end: next_time,
+    }
+}

@@ -9,6 +9,7 @@ read with `--config`.
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -34,7 +35,8 @@ class CliAppExample(unittest.TestCase):
             raise AssertionError(f"building examples/cli_app failed:\n{proc.stdout}{proc.stderr}")
         cls.home = os.path.join(cls.tmp.name, "home")
         os.mkdir(cls.home)
-        cls.env = {k: v for k, v in os.environ.items() if not k.startswith("DOORBELL_") and k != "XDG_CONFIG_HOME"}
+        cls.env = {k: v for k, v in os.environ.items()
+                   if not k.startswith("DOORBELL_") and k not in ("XDG_CONFIG_HOME", "CREDENTIALS_DIRECTORY", "NOTIFY_SOCKET")}
         cls.env["HOME"] = cls.home
 
     @classmethod
@@ -86,6 +88,62 @@ class CliAppExample(unittest.TestCase):
         missing = self.run_exe("--config", os.path.join(self.tmp.name, "nowhere.toml"))
         self.assertEqual(missing.returncode, 78)
         self.assertIn("error: cannot read the config file", missing.stderr)
+
+    def credentials(self, **files: str) -> str:
+        """A fresh credentials directory (as systemd makes it) holding `files`: name -> text."""
+        d = tempfile.mkdtemp(dir=self.tmp.name, prefix="creds-")
+        for name, text in files.items():
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        return d
+
+    def token_bytes(self, proc: subprocess.CompletedProcess[str]) -> str:
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.rsplit(", ", 1)[-1].strip()
+
+    def test_a_secret_is_read_from_a_credential_first(self) -> None:
+        # the variable in lower case wins over the variable; one trailing newline is not part of it
+        creds = self.credentials(doorbell_token="abc\n")
+        out = self.run_exe(CREDENTIALS_DIRECTORY=creds, DOORBELL_TOKEN="from-env")
+        self.assertEqual(self.token_bytes(out), "a token of 3 bytes")
+        # ImportCredential=doorbell.* keeps the program's name, without the variable's DOORBELL_ prefix
+        prefixed = self.credentials(**{"doorbell.token": "abcd"})
+        self.assertEqual(self.token_bytes(self.run_exe(CREDENTIALS_DIRECTORY=prefixed)), "a token of 4 bytes")
+        config = self.run_exe("--print-config", CREDENTIALS_DIRECTORY=prefixed, DOORBELL_TOKEN="x")
+        self.assertIn("token = [REDACTED]  (credential doorbell.token)", config.stdout)
+        # no credential: the variable, quietly
+        empty_dir = self.credentials()
+        out = self.run_exe(CREDENTIALS_DIRECTORY=empty_dir, DOORBELL_TOKEN="xy")
+        self.assertEqual(self.token_bytes(out), "a token of 2 bytes")
+        self.assertEqual(out.stderr, "")
+
+    def test_an_empty_or_unreadable_credential_is_an_error(self) -> None:
+        creds = self.credentials(**{"doorbell.token": "\n"})
+        out = self.run_exe(CREDENTIALS_DIRECTORY=creds, DOORBELL_TOKEN="xy")
+        self.assertEqual(out.returncode, 78, out.stdout)
+        self.assertIn("error: `doorbell.token [REDACTED]`: the systemd credential is empty", out.stderr)
+        self.assertNotIn("--token", out.stderr)
+        self.assertIn(" --> systemd credential doorbell.token", out.stderr)
+        self.assertNotIn("xy", out.stderr)
+        if os.geteuid() == 0:
+            return  # root reads a file of mode 0
+        unreadable = self.credentials(doorbell_token="secret")
+        os.chmod(os.path.join(unreadable, "doorbell_token"), 0)
+        out = self.run_exe(CREDENTIALS_DIRECTORY=unreadable)
+        self.assertEqual(out.returncode, 78, out.stdout)
+        self.assertIn("error: `doorbell_token [REDACTED]`: the systemd credential cannot be read", out.stderr)
+        self.assertNotIn("--token", out.stderr)
+
+    def test_ready_is_sent_to_the_notify_socket(self) -> None:
+        path = os.path.join(self.tmp.name, "notify.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.bind(path)
+            sock.settimeout(RUN_TIMEOUT)  # only stops a hung test
+            out = self.run_exe(NOTIFY_SOCKET=path)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(sock.recv(64), b"READY=1")
+        os.remove(path)
+        self.assertEqual(self.run_exe().returncode, 0)  # no socket: nothing to tell
 
 
 if __name__ == "__main__":

@@ -1,0 +1,403 @@
+// packagemeta: what `charmi package` reads from `charmi.toml` besides the hooks: the `[package]` fields the
+// formats describe the program with, and the formats asked for (`[package.dist] formats` and `--format`).
+// Every key is optional except `[package] name` and `version`; a missing one has a default that still makes a
+// valid package (docs/proposals/app-packager.md "charmi.toml keys").
+
+import build.manifest_edit
+import diagnostics.Abort
+import diagnostics.Pool
+import std.ascii
+import std.collections.List
+import std.mem
+import std.str
+import std.testing
+import support.toml
+
+const NUL: u8 = 0
+const MAX_IDENT_LEN: usize = 128
+/// Formats written today besides the tarball, which is always written.
+const KNOWN: [_][]u8 = ["tar.gz", "deb"]
+/// Formats the proposal specifies that a later unit of docs/checklists/app-packager.md writes.
+const PLANNED: [_][]u8 = ["rpm", "brew", "oci", "tar.zst", "zip"]
+const FORMATS_HELP: []u8 = "the formats are tar.gz (always written) and deb"
+
+/// Appends each string of the array at `path` of `manifest` to `out`, each followed by a NUL.  Nothing when the
+/// key is missing or not an array; non-string items are skipped.
+pub fn strings_at(manifest: []u8, path: [][]u8, out: &mut List(u8)) Abort!void {
+    defer var pool = Pool.init(out.alloc)
+    defer var doc = toml.Doc.init(out.alloc)
+    let n = node_at(&mut doc, &mut pool, manifest, path) ?? return Ok()
+    if (doc.node(n).kind as u8) != (toml.Kind.Array as u8) { return Ok() }
+    var e = doc.node(n).first
+    while true {
+        let x = doc.entry(e) ?? break
+        let v = doc.node(x.val)
+        if (v.kind as u8) == (toml.Kind.Str as u8) {
+            out.extend_from_slice(pool.get(v.text))?
+            out.push(NUL)?
+        }
+        e = x.next
+    }
+    Ok()
+}
+
+/// Appends each `key NUL value NUL` pair of the string-valued table at `path` of `manifest` to `out`.
+/// True: the key is missing or is a table of strings.  False: the key is not a table, or an entry's value is not a
+/// string.
+pub fn pairs_at(manifest: []u8, path: [][]u8, out: &mut List(u8)) Abort!bool {
+    defer var pool = Pool.init(out.alloc)
+    defer var doc = toml.Doc.init(out.alloc)
+    let n = node_at(&mut doc, &mut pool, manifest, path) ?? return Ok(true)
+    if (doc.node(n).kind as u8) != (toml.Kind.Table as u8) { return Ok(false) }
+    var e = doc.node(n).first
+    while true {
+        let x = doc.entry(e) ?? break
+        let v = doc.node(x.val)
+        if (v.kind as u8) != (toml.Kind.Str as u8) { return Ok(false) }
+        out.extend_from_slice(pool.get(x.key))?
+        out.push(NUL)?
+        out.extend_from_slice(pool.get(v.text))?
+        out.push(NUL)?
+        e = x.next
+    }
+    Ok(true)
+}
+
+// The node at `path` of `manifest`, parsed into `doc`; None when the text does not parse or has no such key.
+fn node_at(doc: &mut toml.Doc, pool: &mut Pool, manifest: []u8, path: [][]u8) ?u32 {
+    var n = match toml.loads(doc, pool, manifest) {
+        Ok(r) => r,
+        Err(_) => return None,
+    }
+    for k in path {
+        n = toml.lookup(doc, pool, n, k) ?? return None
+    }
+    Some(n)
+}
+
+/// The kind of the value at `path` of `manifest`; None when there is no such key.
+pub fn kind_at(alloc: mem.Allocator, manifest: []u8, path: [][]u8) ?toml.Kind {
+    defer var pool = Pool.init(alloc)
+    defer var doc = toml.Doc.init(alloc)
+    let n = node_at(&mut doc, &mut pool, manifest, path) ?? return None
+    Some(doc.node(n).kind)
+}
+
+/// The boolean at `path` of `manifest`; None when there is none (`kind_at` tells a missing key from another kind).
+pub fn bool_at(alloc: mem.Allocator, manifest: []u8, path: [][]u8) ?bool {
+    defer var pool = Pool.init(alloc)
+    defer var doc = toml.Doc.init(alloc)
+    let n = node_at(&mut doc, &mut pool, manifest, path) ?? return None
+    let v = doc.node(n)
+    if (v.kind as u8) == (toml.Kind.Bool as u8) { Some(v.b) } else { None }
+}
+
+/// The integer at `path` of `manifest`; None when there is none.
+pub fn int_at(alloc: mem.Allocator, manifest: []u8, path: [][]u8) ?i128 {
+    defer var pool = Pool.init(alloc)
+    defer var doc = toml.Doc.init(alloc)
+    let n = node_at(&mut doc, &mut pool, manifest, path) ?? return None
+    let v = doc.node(n)
+    if (v.kind as u8) == (toml.Kind.Int as u8) and not v.big { Some(v.int) } else { None }
+}
+
+/// Cuts NUL-terminated `text` into its parts.
+pub fn split_nul(text: []u8, out: &mut List([]u8)) Abort!void {
+    var start: usize = 0
+    for i in 0..text.len {
+        if text[i] != NUL { continue }
+        out.push(text.slice(start, i) ?? "")?
+        start = i +% 1
+    }
+    Ok()
+}
+
+// The strings of the array at `path`, joined by `sep`.
+fn joined_at(manifest: []u8, path: [][]u8, sep: []u8, out: &mut List(u8)) Abort!void {
+    defer var all = List(u8).init(out.alloc)
+    strings_at(manifest, path, &mut all)?
+    defer var parts = List([]u8).init(out.alloc)
+    split_nul(all.as_slice(), &mut parts)?
+    for p in parts.iter() {
+        if out.len() > 0 { out.extend_from_slice(sep)? }
+        out.extend_from_slice(*p)?
+    }
+    Ok()
+}
+
+/// The package's description of itself.  A field not in `charmi.toml` is "" (`given_*` say which were).
+pub const Meta = linear struct {
+    pub name: List(u8),
+    /// `[package.dist] name` (archive, `.deb` and `share/doc/` name); default: `[package] name`.
+    pub dist_name: List(u8),
+    pub version: List(u8),
+    /// `[package] description`; default: the name.
+    pub description: List(u8),
+    /// `[package] authors`' first entry (the .deb's Maintainer); default: "NAME maintainers".
+    pub maintainer: List(u8),
+    pub homepage: List(u8),
+    /// `[package.dist.deb] recommends` and `suggests`, joined by ", " (Debian's list form).
+    pub recommends: List(u8),
+    pub suggests: List(u8),
+    /// `[package] license` (SPDX expression) and every `authors` entry, NUL-separated.
+    pub license: List(u8),
+    pub authors: List(u8),
+    /// Whether `description` and `authors` were given (a .deb notes the defaults).
+    pub given_description: bool,
+    pub given_maintainer: bool,
+
+    pub fn init(alloc: mem.Allocator) Meta {
+        Meta {
+            name: List(u8).init(alloc),
+            dist_name: List(u8).init(alloc),
+            version: List(u8).init(alloc),
+            description: List(u8).init(alloc),
+            maintainer: List(u8).init(alloc),
+            homepage: List(u8).init(alloc),
+            recommends: List(u8).init(alloc),
+            suggests: List(u8).init(alloc),
+            license: List(u8).init(alloc),
+            authors: List(u8).init(alloc),
+            given_description: false,
+            given_maintainer: false
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Meta {
+            name,
+            dist_name,
+            version,
+            description,
+            maintainer,
+            homepage,
+            recommends,
+            suggests,
+            license,
+            authors,
+            ..
+        } = self
+        name.deinit()
+        dist_name.deinit()
+        version.deinit()
+        description.deinit()
+        maintainer.deinit()
+        homepage.deinit()
+        recommends.deinit()
+        suggests.deinit()
+        license.deinit()
+        authors.deinit()
+    }
+
+    /// Reads the fields from `manifest`.  False: `[package] name` or `version` is missing.
+    pub fn load(self: &mut Self, manifest: []u8) Abort!bool {
+        let name: [_][]u8 = ["package", "name"]
+        let version: [_][]u8 = ["package", "version"]
+        if not manifest_edit.lookup_str(manifest, &name, &mut self.name)? or
+            not manifest_edit.lookup_str(manifest, &version, &mut self.version)? {
+            return Ok(false)
+        }
+        let dist_name: [_][]u8 = ["package", "dist", "name"]
+        let _ = manifest_edit.lookup_str(manifest, &dist_name, &mut self.dist_name)?
+        if str.trim(self.dist_name.as_slice()).len == 0 {
+            self.dist_name.clear()
+            self.dist_name.extend_from_slice(self.name.as_slice())?
+        }
+        let description: [_][]u8 = ["package", "description"]
+        let _ = manifest_edit.lookup_str(manifest, &description, &mut self.description)?
+        // Debian requires a Description: a blank one takes the default too
+        self.given_description = str.trim(self.description.as_slice()).len > 0
+        if not self.given_description {
+            self.description.clear()
+            self.description.extend_from_slice(self.name.as_slice())?
+        }
+        let license: [_][]u8 = ["package", "license"]
+        let _ = manifest_edit.lookup_str(manifest, &license, &mut self.license)?
+        self.load_maintainer(manifest)?
+        let homepage: [_][]u8 = ["package", "homepage"]
+        let _ = manifest_edit.lookup_str(manifest, &homepage, &mut self.homepage)?
+        let recommends: [_][]u8 = ["package", "dist", "deb", "recommends"]
+        joined_at(manifest, &recommends, ", ", &mut self.recommends)?
+        let suggests: [_][]u8 = ["package", "dist", "deb", "suggests"]
+        joined_at(manifest, &suggests, ", ", &mut self.suggests)?
+        Ok(true)
+    }
+
+    fn load_maintainer(self: &mut Self, manifest: []u8) Abort!void {
+        let authors: [_][]u8 = ["package", "authors"]
+        defer var all = List(u8).init(self.maintainer.alloc)
+        strings_at(manifest, &authors, &mut all)?
+        self.authors.extend_from_slice(all.as_slice())?
+        let first = all.as_slice().slice(0, mem.index_of(u8, all.as_slice(), NUL) ?? 0) ?? ""
+        self.given_maintainer = first.len > 0
+        if self.given_maintainer { return Ok(self.maintainer.extend_from_slice(first)?) }
+        self.maintainer.extend_from_slice(self.name.as_slice())?
+        Ok(self.maintainer.extend_from_slice(" maintainers")?)
+    }
+}
+
+/// The formats to write besides the tarball.
+pub const Formats = struct {
+    pub deb: bool,
+}
+
+fn is_one_of(word: []u8, names: [][]u8) bool {
+    for n in names {
+        if mem.eql(word, n) { return true }
+    }
+    false
+}
+
+/// Adds `word` (one format name) to `f`.  False: not a format written today; `msg` and `help` say why.
+pub fn add_format(f: &mut Formats, word: []u8, msg: &mut List(u8), help: &mut List(u8)) Abort!bool {
+    if mem.eql(word, "deb") { f.deb = true }
+    if is_one_of(word, &KNOWN) { return Ok(true) }
+    if is_one_of(word, &PLANNED) {
+        for s in ["the package format `", word, "` is not written yet"] {
+            msg.extend_from_slice(s)?
+        }
+        for s in [FORMATS_HELP, "; ", word, " is a later unit of docs/checklists/app-packager.md"] {
+            help.extend_from_slice(s)?
+        }
+        return Ok(false)
+    }
+    for s in ["unknown package format `", word, "`"] { msg.extend_from_slice(s)? }
+    if suggestion(word) is Some(s) {
+        for p in ["did you mean `", s, "`? "] { help.extend_from_slice(p)? }
+    }
+    help.extend_from_slice(FORMATS_HELP)?
+    Ok(false)
+}
+
+// The format a misspelled `word` most likely means.
+fn suggestion(word: []u8) ?[]u8 {
+    if mem.starts_with(word, "deb") or mem.eql(word, "debian") or mem.eql(word, "dpkg") {
+        return Some("deb")
+    }
+    if is_one_of(word, &["tgz", "tar", "targz", "gz", "tar.gzip"]) { return Some("tar.gz") }
+    None
+}
+
+/// Whether `s` is a valid package or distribution name: 1..=128 bytes of `[A-Za-z0-9._-]`,
+/// starting with a letter or digit and containing no `..`.
+pub fn is_valid_package_name(s: []u8) bool {
+    if s.len == 0 or s.len > MAX_IDENT_LEN or not ascii.is_alnum(s[0]) { return false }
+    if mem.index_of_slice(u8, s, "..").is_some() { return false }
+    for b in s {
+        let ok = ascii.is_alnum(b) or b == b'.' or b == b'_' or b == b'-'
+        if not ok { return false }
+    }
+    true
+}
+
+/// Whether `s` is a valid package version: 1..=128 bytes of `[A-Za-z0-9.+~-]`,
+/// starting with a letter or digit and containing no `..`.
+pub fn is_valid_version(s: []u8) bool {
+    if s.len == 0 or s.len > MAX_IDENT_LEN or not ascii.is_alnum(s[0]) { return false }
+    if mem.index_of_slice(u8, s, "..").is_some() { return false }
+    for b in s {
+        let ok = ascii.is_alnum(b) or b == b'.' or b == b'+' or b == b'~' or b == b'-'
+        if not ok { return false }
+    }
+    true
+}
+
+/// Whether `s` is a valid target name or triple: 1..=128 bytes of `[A-Za-z0-9_-]`,
+/// starting with a letter or digit.
+pub fn is_valid_target(s: []u8) bool {
+    if s.len == 0 or s.len > MAX_IDENT_LEN or not ascii.is_alnum(s[0]) { return false }
+    for b in s {
+        let ok = ascii.is_alnum(b) or b == b'_' or b == b'-'
+        if not ok { return false }
+    }
+    true
+}
+
+test "formats: known, planned, misspelled" (alloc: mem.Allocator) {
+    var f = Formats { deb: false }
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    testing.expect(add_format(&mut f, "tar.gz", &mut msg, &mut help)? and not f.deb)?
+    testing.expect(add_format(&mut f, "deb", &mut msg, &mut help)? and f.deb)?
+    testing.expect(not add_format(&mut f, "rpm", &mut msg, &mut help)?)?
+    testing.expect_eq([]u8, "the package format `rpm` is not written yet", msg.as_slice())?
+    defer var msg2 = List(u8).init(alloc)
+    defer var help2 = List(u8).init(alloc)
+    testing.expect(not add_format(&mut f, "debian", &mut msg2, &mut help2)?)?
+    testing.expect_eq(
+        []u8,
+        "did you mean `deb`? the formats are tar.gz (always written) and deb",
+        help2.as_slice(),
+    )?
+}
+
+test "metadata defaults and lists" (alloc: mem.Allocator) {
+    let plain = "[package]\nname = \"greet\"\nversion = \"1.2.0\"\n"
+    defer var m = Meta.init(alloc)
+    testing.expect(m.load(plain)?)?
+    testing.expect_eq([]u8, "greet", m.description.as_slice())?
+    testing.expect_eq([]u8, "greet maintainers", m.maintainer.as_slice())?
+    testing.expect(not m.given_maintainer and not m.given_description)?
+    let full =
+        \\[package]
+        \\name = "greet"
+        \\version = "1.2.0"
+        \\description = "Say hello"
+        \\license = "MIT OR Apache-2.0"
+        \\authors = ["Ada <ada@example.com>", "Grace"]
+        \\[package.dist.deb]
+        \\recommends = ["cups", "avahi-daemon"]
+        \\
+    defer var g = Meta.init(alloc)
+    testing.expect(g.load(full)?)?
+    testing.expect_eq([]u8, "Ada <ada@example.com>", g.maintainer.as_slice())?
+    testing.expect_eq([]u8, "MIT OR Apache-2.0", g.license.as_slice())?
+    testing.expect(mem.index_of_slice(u8, g.authors.as_slice(), "Grace").is_some())?
+    testing.expect_eq(0 as usize, m.license.len())?
+    testing.expect_eq([]u8, "cups, avahi-daemon", g.recommends.as_slice())?
+    testing.expect(g.suggests.len() == 0)?
+    defer var blank = Meta.init(alloc)
+    testing.expect(
+        blank.load("[package]\nname = \"x\"\nversion = \"1.0.0\"\ndescription = \" \"\n")?,
+    )?
+    testing.expect_eq([]u8, "x", blank.description.as_slice())?
+    defer var none = Meta.init(alloc)
+    testing.expect(not none.load("[package]\nname = \"x\"\n")?)?
+}
+
+test "dist name and pairs_at" (alloc: mem.Allocator) {
+    let text =
+        \\[package]
+        \\name = "charmc"
+        \\version = "0.1.0"
+        \\[package.dist]
+        \\name = "charmi"
+        \\links = { "bin/charmi" = "charmc" }
+        \\
+    defer var m = Meta.init(alloc)
+    testing.expect(m.load(text)?)?
+    testing.expect_eq([]u8, "charmc", m.name.as_slice())?
+    testing.expect_eq([]u8, "charmi", m.dist_name.as_slice())?
+    let links_path: [_][]u8 = ["package", "dist", "links"]
+    defer var raw = List(u8).init(alloc)
+    testing.expect(pairs_at(text, &links_path, &mut raw)?)?
+    defer var parts = List([]u8).init(alloc)
+    split_nul(raw.as_slice(), &mut parts)?
+    testing.expect_eq(2 as usize, parts.len())?
+    testing.expect_eq([]u8, "bin/charmi", *(parts.get(0) ?? &""))?
+    testing.expect_eq([]u8, "charmc", *(parts.get(1) ?? &""))?
+    defer var bad = List(u8).init(alloc)
+    testing.expect(not pairs_at("[package.dist]\nlinks = [\"a\"]\n", &links_path, &mut bad)?)?
+    testing.expect(not pairs_at("[package.dist]\nlinks = { a = 1 }\n", &links_path, &mut bad)?)?
+}
+
+test "package name, version, and target validation" {
+    testing.expect(is_valid_package_name("charmc") and is_valid_package_name("my_app-1.0"))?
+    testing.expect(not is_valid_package_name("") and not is_valid_package_name("../evil"))?
+    testing.expect(not is_valid_package_name("a/b") and not is_valid_package_name("a<b"))?
+    testing.expect(is_valid_version("1.2.0") and is_valid_version("1.0.0-rc.1+build.7"))?
+    testing.expect(not is_valid_version("") and not is_valid_version("1.0/../x"))?
+    testing.expect(not is_valid_version("-1.0") and not is_valid_version("1.0;id"))?
+    testing.expect(is_valid_target("x86_64-linux") and is_valid_target("aarch64-apple-darwin"))?
+    testing.expect(not is_valid_target("../x86_64") and not is_valid_target("a/b"))?
+}

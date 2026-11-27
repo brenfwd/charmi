@@ -31,6 +31,8 @@ AUTO_THEIRS_GLOBS = (
     "editors/vscode/test/grammar/spec/",
 )
 APPEND_LOG_FILES = {"docs/decisions.md", "docs/backlog.md"}
+# Decision drafts awaiting a number: trunk deleted or renumbered them, so a clash takes the trunk's side.
+UNASSIGNED_PREFIX = "docs/decisions/unassigned/"
 # Files whose clash is merged by tools/coord/merge_drivers.py (the git driver does it when installed; this covers a
 # clone without it).
 DRIVEN_FILES = {path: kind for kind, (path, _what) in merge_drivers.FILES.items()}
@@ -56,6 +58,13 @@ def _resolve_merge_conflicts(root: str, base_sha: str) -> tuple[bool, list[str]]
         if _is_generated(path):
             has_ours = _git(root, "cat-file", "-e", f"HEAD:{path}", check=False).returncode == 0
             if has_ours:
+                _git(root, "checkout", "-q", "--ours", "--", path)
+                _git(root, "add", "--", path)
+            else:
+                _git(root, "rm", "-q", "-f", "--", path)
+            continue
+        if path.startswith(UNASSIGNED_PREFIX):
+            if _git(root, "cat-file", "-e", f"HEAD:{path}", check=False).returncode == 0:
                 _git(root, "checkout", "-q", "--ours", "--", path)
                 _git(root, "add", "--", path)
             else:
@@ -102,16 +111,28 @@ def _merge_with_driver(root: str, path: str, kind: str) -> bool:
 def _is_auto_resolved(path: str) -> bool:
     """A conflict the train settles itself (`_resolve_merge_conflicts`): generated files, the append-only logs and
     the ratchet and style baseline (merge_drivers)."""
-    return _is_generated(path) or path in APPEND_LOG_FILES or path == "docs/llm.md" or path in DRIVEN_FILES
+    return (_is_generated(path) or path in APPEND_LOG_FILES or path == "docs/llm.md" or path in DRIVEN_FILES
+            or path.startswith(UNASSIGNED_PREFIX))
 
 
-def conflicting_files(root: str, ours: str, theirs: str) -> list[str]:
-    """The files a merge of `theirs` into `ours` leaves conflicted for a human (`git merge-tree`: no worktree, no
-    index, nothing written but objects).  Empty when it merges, or when only auto-resolved files clash."""
+def _raw_conflicts(root: str, ours: str, theirs: str) -> list[str]:
+    """Every file a merge of `theirs` into `ours` leaves conflicted (`git merge-tree`: no worktree, no index,
+    nothing written but objects)."""
     done = _git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs, check=False)
     if done.returncode != 1:  # 0 is clean; anything else is an unusable ref, which the probe treats as no finding
         return []
-    return [p for p in done.stdout.splitlines()[1:] if p and not _is_auto_resolved(p)]
+    return [p for p in done.stdout.splitlines()[1:] if p]
+
+
+def conflicting_files(root: str, ours: str, theirs: str) -> list[str]:
+    """The files that merge leaves conflicted for a human: empty when it merges, or when only auto-resolved
+    files clash."""
+    return [p for p in _raw_conflicts(root, ours, theirs) if not _is_auto_resolved(p)]
+
+
+def auto_resolved_files(root: str, ours: str, theirs: str) -> list[str]:
+    """The clashing files of that merge the train settles itself."""
+    return [p for p in _raw_conflicts(root, ours, theirs) if _is_auto_resolved(p)]
 
 
 def probe_conflicts(root: str, lane_ref: str, base_ref: str, others: dict[str, str]) -> dict[str, list[str]]:
@@ -217,12 +238,12 @@ def isolate_culprit(root: str, base_ref: str, lanes: list[str], gate_cmd: str = 
     return lanes[lo - 1]
 
 
-QUEUE_COMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status")
+QUEUE_COMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
 
 
 def main(argv: list[str]) -> int:
     rest = [a for i, a in enumerate(argv) if not (a == "--root" or (i and argv[i - 1] == "--root"))]
-    if rest and rest[0] in QUEUE_COMMANDS:  # the continuous queue: ./x queue add | run | list | rm | edit | restart | status
+    if rest and rest[0] in QUEUE_COMMANDS:  # the continuous queue: ./x queue add | run | list | rm | edit | restart | status | stats
         sys.path.insert(0, COORD_DIR)
         import queue_runner
         return queue_runner.main(rest)

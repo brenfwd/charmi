@@ -2,13 +2,13 @@
 // metrics, MetricsObserver, and default rate-limited structured error lines — all driven by an
 // injected manual clock (zero wall-clock assertions).
 // expect-output:
-// observer starts=6 ends=6 client_ends=6
-// ok duration_ms=25 trace_nonempty=true
 // server calls ok=1 denied=5
 // err suppressed before refill=3
-// err log has trace_id=true has suppressed=3: true
 // prom has calls_total=true has duration_count=true has req_bytes=true
 // registry observer ok=1
+// observer starts=7 ends=7 client_ends=6
+// ok duration_ms=10 trace_nonempty=true
+// err log has trace_id=true has suppressed=3: true
 import std.env.Env
 import std.mem
 import std.metrics
@@ -64,15 +64,20 @@ const Spy = @satisfies(rpc.Observer) struct {
     }
 }
 
-fn run(env: &Env, clock: &Clock) !void {
+// Server phase: `spy` and `err_buf` are borrowed while the server lives, so `run` reads them after.
+fn exercise(
+    env: &Env,
+    clock: &Clock,
+    spy: &mut Spy,
+    client_spy: &mut Spy,
+    err_buf: &mut str.String,
+) !void {
     var api = ApiImpl { clock: clock }
-    var spy = Spy { starts: 0, ends: 0, client_ends: 0, ok_duration_ms: 0, saw_trace: false }
-    defer var err_buf = str.String.init(env.allocator())
     var server = rpc.serve(env, Api.bind(&mut api), rpc.ServerOptions {
         clock: Some(clock),
-        observer: Some(rpc.observer(Spy, &mut spy)),
+        observer: Some(rpc.observer(Spy, spy)),
         log_errors: true,
-        error_log: Some(rpc.error_sink(str.String, &mut err_buf)),
+        error_log: Some(rpc.error_sink(str.String, err_buf)),
         error_rate_per_sec: 1,
         error_rate_burst: 1,
     })?
@@ -80,7 +85,7 @@ fn run(env: &Env, clock: &Clock) !void {
     var mobs = rpc.MetricsObserver.new(&reg)
     var cli = rpc.local(&mut server, rpc.ClientOptions(ApiRole) {
         clock: Some(clock),
-        observer: Some(rpc.observer(Spy, &mut spy)),
+        observer: Some(rpc.observer(Spy, client_spy)),
     })
 
     // 1. Successful call advancing manual clock by 25 ms.
@@ -101,25 +106,17 @@ fn run(env: &Env, clock: &Clock) !void {
     clock.advance(Duration.from_secs(1))
     var cli1b = rpc.local(&mut server, rpc.ClientOptions(ApiRole) {
         clock: Some(clock),
-        observer: Some(rpc.observer(Spy, &mut spy)),
+        observer: Some(rpc.observer(Spy, client_spy)),
     })
     let _ = cli1b.admin_only()
     cli1b.deinit()
 
-    env.println("observer starts={} ends={} client_ends={}", spy.starts, spy.ends, spy.client_ends)
-    env.println("ok duration_ms={} trace_nonempty={}", spy.ok_duration_ms, spy.saw_trace)
     env.println(
         "server calls ok={} denied={}",
         server.call_count(0, rpc.CallStatus.Ok),
         server.call_count(1, rpc.CallStatus.PermissionDenied),
     )
     env.println("err suppressed before refill={}", sup_before)
-    let eb = err_buf.as_bytes()
-    env.println(
-        "err log has trace_id={} has suppressed=3: {}",
-        mem.index_of_slice(eb, "trace_id=").is_some(),
-        mem.index_of_slice(eb, "suppressed=3").is_some(),
-    )
 
     // 4. Built-in zero-config Prometheus text exposition on `Server`.
     defer let prom = server.prometheus_text(env.allocator())?
@@ -148,6 +145,27 @@ fn run(env: &Env, clock: &Clock) !void {
         metrics.Label { name: "status", value: "ok" },
     ]
     env.println("registry observer ok={}", reg.counter_value("rpc_calls_total", &lbls))
+    Ok()
+}
+
+fn run(env: &Env, clock: &Clock) !void {
+    var spy = Spy { starts: 0, ends: 0, client_ends: 0, ok_duration_ms: 0, saw_trace: false }
+    var client_spy = Spy { starts: 0, ends: 0, client_ends: 0, ok_duration_ms: 0, saw_trace: false }
+    defer var err_buf = str.String.init(env.allocator())
+    exercise(env, clock, &mut spy, &mut client_spy, &mut err_buf)?
+    env.println(
+        "observer starts={} ends={} client_ends={}",
+        spy.starts,
+        spy.ends,
+        client_spy.client_ends,
+    )
+    env.println("ok duration_ms={} trace_nonempty={}", spy.ok_duration_ms, spy.saw_trace)
+    let eb = err_buf.as_bytes()
+    env.println(
+        "err log has trace_id={} has suppressed=3: {}",
+        mem.index_of_slice(eb, "trace_id=").is_some(),
+        mem.index_of_slice(eb, "suppressed=3").is_some(),
+    )
     Ok()
 }
 

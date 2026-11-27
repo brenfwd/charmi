@@ -62,12 +62,24 @@ each address is checked, and the connection goes to an address that passed.  Eac
 default) is resolved and checked the same way, and a hop to another origin drops `Authorization`, `Cookie` and
 `Proxy-Authorization`.  An address no policy allows is `FetchError.Blocked(addr)`.
 
+A fetch is safe without any option: `allow` defaults to `Policy.public_only()` (a loopback or LAN target is `Blocked`:
+say `allow: http.Policy.loopback_only()`, `http.Policy.lan_only()` or `http.Policy.any()`), `body_limit` to 16 MiB (a
+larger body is `FetchError.TooLarge`: raise `body_limit`) and `deadline` to 60 s for the whole fetch (`None`: no limit).
+
 | Policy | Allows |
 |---|---|
 | `Policy.public_only()` | global unicast addresses: for user-supplied URLs |
 | `Policy.lan_only()` | private and link-local addresses: for devices on the LAN |
 | `Policy.loopback_only()` | `127/8`, `::1` |
-| `Policy.any()` | everything, unchecked (the default) |
+| `Policy.lan_or_loopback()` | private, link-local and loopback: for LAN devices and local services (CUPS, printers) |
+| `Policy.any()` | everything, unchecked |
+
+`Url.parse` also parses IPv4, IPv6 and ASCII domain hosts for non-special schemes such as `ipp://`, and
+`Url.is_loopback()` / `Host.is_loopback()` treat `localhost` and `*.localhost` (RFC 6761) as loopback alongside
+`127/8` and `::1`.  Compile-time validated address literals (`SocketAddr.lit("224.0.0.251:5353")`,
+`Ipv4Addr.lit("127.0.0.1")`, `Ipv6Addr.lit("::1")`) return non-optional addresses and fail at compile time on
+invalid input; `UdpSocket.recv_from_timeout(&mut buf, timeout)` waits up to `timeout` (parking the fiber when called
+on a fiber).
 
 `.allow_loopback()`, `.allow_lan()` and `.allow_public()` widen a policy; `.ports(&[631])` narrows it to some ports.
 Every policy but `any` refuses `0.0.0.0` / `::`, multicast and the metadata addresses (`169.254.169.254`,

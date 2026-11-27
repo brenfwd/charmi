@@ -202,6 +202,68 @@ class RefactorTest(unittest.TestCase):
         with open(os.path.join(self.tmp, rel), "w", encoding="utf-8") as f:
             f.write(textwrap.dedent(text))
 
+    def write_forwarded_deque(self) -> None:
+        # `seq.Deque(T)` is reached through a wrapper fn and a `pub const` re-export.
+        self.write("src/seq.charmi", """\
+            pub fn Deque(comptime T: type) type {
+                return struct {
+                    n: usize,
+
+                    pub fn with_capacity(n: usize) Self { Self { n } }
+
+                    pub fn len(self: &Self) usize { self.n }
+                }
+            }
+
+            pub const Ring = struct {
+                n: usize,
+
+                pub fn with_capacity(n: usize) Ring { Ring { n } }
+
+                pub fn len(self: &Ring) usize { self.n }
+            }
+            """)
+        self.write("src/coll.charmi", """\
+            import seq
+
+            pub fn Deque(comptime T: type) type { seq.Deque(T) }
+
+            pub const Ring = seq.Ring
+            """)
+        self.write("src/user.charmi", """\
+            import coll
+            import coll.Deque
+            import coll.Ring
+
+            pub fn run() usize {
+                let a = Deque(u8).init_capacity(4)
+                let b = Ring.init_capacity(2)
+                a.len() +% b.len() +% coll.Deque(u8).init_capacity(1).len()
+            }
+            """)
+
+    def test_a_method_of_a_forwarded_type_is_renamed_through_the_forwarders(self):
+        self.write_forwarded_deque()
+        self.write("renames.tsv", "seq\tDeque.with_capacity\tDeque.init_capacity\trename\nseq\tRing.with_capacity\tRing.init_capacity\trename\n")
+        r = self.run_charmc("rename", "--map", "renames.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        user = self.read("src/user.charmi")
+        self.assertIn("Deque(u8).init_capacity(4)", user)
+        self.assertIn("Ring.init_capacity(2)", user)
+        self.assertIn("coll.Deque(u8).init_capacity(1)", user)
+        self.assertNotIn("with_capacity", user)
+
+    def test_a_forwarder_is_renamed_with_its_uses(self):
+        self.write_forwarded_deque()
+        self.write("renames.tsv", "coll\tDeque\tDequeue\trename\ncoll\tRing\tLoop\trename\n")
+        r = self.run_charmc("rename", "--map", "renames.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        user = self.read("src/user.charmi")
+        self.assertIn("import coll.Dequeue", user)
+        self.assertIn("Dequeue(u8).init_capacity(4)", user)
+        self.assertIn("Loop.init_capacity(2)", user)
+        self.assertIn("coll.Dequeue(u8)", user)
+
     def test_members_of_a_constructed_type_are_renamed_by_name(self):
         # `Bag.make` names a member of the type `Bag(T)` makes; its references go through instances.
         self.write("src/bag.charmi", """\
@@ -581,7 +643,7 @@ class RefactorTest(unittest.TestCase):
             f.write("\npub const Point = 1\n")
         r = self.run_charmc("move", "util.Point", "src/shapes.charmi")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("the destination already declares `Point`: rename one first (`charmc rename util.Point NEW_NAME`)",
+        self.assertIn("the destination already declares `Point`: rename one first (`charmi rename util.Point NEW_NAME`)",
                       r.stderr)
 
     def test_editor_rename_edits_the_package(self):
