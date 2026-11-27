@@ -161,6 +161,84 @@ fn last_use_line(k: &Fc, c: &Cir, ds: &Diagnostics, holder: u32, after: ?Span) A
     Ok(Some(line))
 }
 
+/// "mutable borrow of `x` created here", the label of the earlier borrow.
+fn borrow_label(ds: &mut Diagnostics, name: Text, mut_: bool) Abort!Text {
+    let start = ds.mark()
+    if mut_ { ds.push("mutable borrow of `")? } else { ds.push("borrow of `")? }
+    ds.push_text(name)?
+    ds.push("` created here")?
+    Ok(ds.since(start))
+}
+
+/// The start of a conflict message ("cannot use `") and the label of the access's span.
+fn access_phrase(kind: u8) ([]u8, []u8) {
+    if kind == borrow.READ { return ("cannot use `", "use of borrowed value") }
+    if kind == borrow.BORROW_SHARED {
+        return ("cannot borrow `", "borrow of a mutably borrowed value")
+    }
+    if kind == borrow.BORROW_MUT {
+        return (
+            "cannot mutably borrow `",
+            "mutable borrow while the earlier borrow is still in use",
+        )
+    }
+    if kind == borrow.WRITE { return ("cannot assign to `", "assignment to borrowed value") }
+    ("cannot move `", "move out of borrowed value")
+}
+
+/// The message of a conflict diagnostic and the label of its primary span.
+fn conflict_headline(ds: &mut Diagnostics, code: []u8, kind: u8, pn: Text, state: []u8) Abort!(
+    Text,
+    []u8,
+) {
+    let start = ds.mark()
+    if code == "L0104" {
+        ds.push("linear value `")?
+        ds.push_text(pn)?
+        ds.push("` is consumed while borrowed")?
+        return Ok((ds.since(start), "consumed here while the borrow is still in use"))
+    }
+    let (verb, label) = access_phrase(kind)
+    ds.push(verb)?
+    ds.push_text(pn)?
+    ds.push("` while it is ")?
+    ds.push(state)?
+    Ok((ds.since(start), label))
+}
+
+/// The help of a conflict diagnostic: the first of the element-borrow, consumed-linear, scope-group, kept-in-a-local
+/// and generic fixes that applies.
+fn conflict_fix_help(
+    k: &mut Fc,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    code: []u8,
+    kind: u8,
+    l: Loan,
+    element: bool,
+    in_group: bool,
+    span: ?Span,
+) Abort!?Text {
+    if element {
+        return Ok(Some(ds.text("read what the arguments need into a `let` before the call")?))
+    }
+    if code == "L0104" {
+        return Ok(Some(ds.text("end every use of the borrow before consuming the value")?))
+    }
+    if in_group {
+        return Ok(
+            Some(
+                ds.text(
+                    "change it after the `scope` call, or give the thread its own copy (capture it by value: `fn |x| () { .. }`)",
+                )?,
+            ),
+        )
+    }
+    let kept = kept_help(k, c, ds, l.id)?
+    if kept.is_some() { return Ok(kept) }
+    Ok(Some(conflict_help_at(k, c, ds, kind, l, span)?))
+}
+
 pub fn report_conflict(
     k: &mut Fc,
     c: &Cir,
@@ -180,49 +258,10 @@ pub fn report_conflict(
     }
     let pn = pname(k, c, ts, ds, place)?
     let ln = pname(k, c, ts, ds, l.place)?
-    let m = ds.mark()
-    if l.mut_ { ds.push("mutable borrow of `")? } else { ds.push("borrow of `")? }
-    ds.push_text(ln)?
-    ds.push("` created here")?
-    let loan_label = ds.since(m)
+    let loan_label = borrow_label(ds, ln, l.mut_)?
     let state: []u8 = if l.mut_ { "mutably borrowed" } else { "borrowed" }
-    var help: ?Text = None
-    let m2 = ds.mark()
-    var label: []u8 = ""
-    if code == "L0104" {
-        ds.push("linear value `")?
-        ds.push_text(pn)?
-        ds.push("` is consumed while borrowed")?
-        label = "consumed here while the borrow is still in use"
-    } else {
-        if kind == borrow.READ {
-            ds.push("cannot use `")?
-            label = "use of borrowed value"
-        } else if kind == borrow.BORROW_SHARED {
-            ds.push("cannot borrow `")?
-            label = "borrow of a mutably borrowed value"
-        } else if kind == borrow.BORROW_MUT {
-            ds.push("cannot mutably borrow `")?
-            label = "mutable borrow while the earlier borrow is still in use"
-        } else if kind == borrow.WRITE {
-            ds.push("cannot assign to `")?
-            label = "assignment to borrowed value"
-        } else {
-            ds.push("cannot move `")?
-            label = "move out of borrowed value"
-        }
-        ds.push_text(pn)?
-        ds.push("` while it is ")?
-        ds.push(state)?
-    }
-    let msg = ds.since(m2)
-    if code == "L0104" {
-        help = Some(ds.text("end every use of the borrow before consuming the value")?)
-    }
+    let (msg, label) = conflict_headline(ds, code, kind, pn, state)?
     let element = implied_element_borrow(k, c, l)?
-    if element {
-        help = Some(ds.text("read what the arguments need into a `let` before the call")?)
-    }
     let lt = ds.text(label)?
     let in_group = shas_loan(&k.group_loans, l.id)
     let note = ds.text(
@@ -234,17 +273,7 @@ pub fn report_conflict(
             "the borrow is used later"
         },
     )?
-    if in_group and help.is_none() {
-        help = Some(
-            ds.text(
-                "change it after the `scope` call, or give the thread its own copy (capture it by value: `fn |x| () { .. }`)",
-            )?,
-        )
-    }
-    if help.is_none() { help = kept_help(k, c, ds, l.id)? }
-    if help.is_none() and not element and code != "L0104" {
-        help = Some(conflict_help_at(k, c, ds, kind, l, span)?)
-    }
+    let help = conflict_fix_help(k, c, ds, code, kind, l, element, in_group, span)?
     defer var notes = List(Text).init(k.alloc)
     notes.push(note)?
     if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) { notes.push(kn)? }
@@ -384,14 +413,14 @@ fn report_reborrow_again(
         let at = acquisition_span(k, c, ts, holder, l.id)?
         let what: []u8 = "the borrow"
         if at is Some(sp) {
-            let m3 = ds.mark()
+            let kept_start = ds.mark()
             ds.push(what)?
             ds.push(" of an earlier iteration is kept in `")?
             ds.push_text(hn)?
             ds.push("` here")?
-            secondary.push(Label { span: sp, message: ds.since(m3) })?
+            secondary.push(Label { span: sp, message: ds.since(kept_start) })?
         }
-        let m4 = ds.mark()
+        let used_start = ds.mark()
         ds.push("`")?
         ds.push_text(hn)?
         ds.push("` is used later, so ")?
@@ -399,7 +428,7 @@ fn report_reborrow_again(
         ds.push(" it holds is still in use when the loop borrows `")?
         ds.push_text(pn)?
         ds.push("` again")?
-        notes.push(ds.since(m4))?
+        notes.push(ds.since(used_start))?
     } else {
         notes.push(ds.text("the borrow from an earlier iteration is used later")?)?
     }
