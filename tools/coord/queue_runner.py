@@ -23,6 +23,7 @@ Gated path: batches of at most MAX_BATCH lanes, oldest first, skipping lanes tha
 batch (they wait for the next), merged naively (`--no-ff`) as branch `integ`, pushed to origin/integ, then:
 
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
+           ->  smoke (tools/coord/smoke.sh: std-link, wasm, static on the dev charmc)
            ->  bootstrap (gate.sh bootstrap)  ->  push to master (fast-forward)  ->  LANDED, next batch
 
 The batch gate is fast (the bootstrap fixpoint, no main test tier); master-ci runs the full tier on what lands.  A batch
@@ -878,6 +879,21 @@ class Steps:
             f.write(tree)
         return True, ""
 
+    def smoke(self, checks: list[str] | None = None) -> tuple[bool, str]:
+        """tools/coord/smoke.sh (std-link, wasm, static: what only master-ci caught) with this tree's dev charmc; `checks`
+        names the ones to run (a probe re-runs the failing ones).  Logs one `SMOKE` line with each check's seconds."""
+        ok, out = self.ensure_dev_charmc()
+        if not ok:
+            self.write_stage_log("smoke", ok, out)
+            return ok, out
+        ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
+                          os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
+                          env=self.dev_env(), timeout=600)
+        laps = SMOKE_LAP.findall(out)
+        if laps:
+            log("SMOKE " + ", ".join(f"{name} {secs} s" for name, secs in laps))
+        return ok, out
+
     def spot_rerun(self, runs: list[list[str]]) -> tuple[bool, str]:
         """The failing targets of a red spot stage (spot_failures) on this tree's dev charmc: one `./x test --local`
         per run, in the format of `spot` (so a red one is parsed again).  Targets the tree lacks are dropped (a lane
@@ -1144,6 +1160,15 @@ def spot_failures(out: str, worktree: str = "") -> list[list[str]]:
     return runs
 
 
+SMOKE_LAP = re.compile(r"^SMOKE (\S+) (?:PASS|FAIL) (\d+) s", re.MULTILINE)
+SMOKE_FAIL = re.compile(r"^FAIL     smoke/(\S+)$", re.MULTILINE)  # tools/coord/smoke.sh
+
+
+def smoke_failures(out: str) -> list[str]:
+    """The smoke checks a red smoke stage names, in order."""
+    return list(dict.fromkeys(SMOKE_FAIL.findall(out)))
+
+
 def spot_target_names(runs: list[list[str]]) -> list[str]:
     """The targets of `runs` for a log line: the arguments without the `-k`s."""
     return [w for run in runs for w in run if w != "-k"]
@@ -1398,15 +1423,16 @@ def needs_full_gate(worktree: str) -> bool:
 
 def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish: bool = True,
                resume_at: str = "") -> tuple[str, str]:
-    """preflight, regen, spot checks, then the bootstrap fixpoint (the fast batch gate) on HEAD (= origin/integ), or
+    """preflight, regen, spot checks, smoke (tools/coord/smoke.sh: ~100 s on the dev charmc), then the bootstrap fixpoint (the fast batch gate) on HEAD (= origin/integ), or
     the full gate when the batch touches FULL_GATE_PATHS (seed, toolchain); ("", "") when all are green, else the
     first red stage and its output.  master-ci runs the full tier on what lands.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts).
     A probe of the eviction bisect stops after stage `upto` and publishes nothing.  `resume_at` (after an
     eviction): the stages before it passed with the evicted lane in and are skipped, but regen, which commits the
     generated files of the merged tree, always runs."""
     full = needs_full_gate(worktree)
-    log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, bootstrap'})")
+    log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, smoke, bootstrap'})")
     stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))),
+              ("smoke", steps.smoke),
               ("full gate", steps.gate) if full else ("bootstrap", steps.bootstrap_gate))
     names = [name for name, _ in stages]
     first = names.index(resume_at) if resume_at in names else 0
@@ -1513,6 +1539,16 @@ def probe_spot(worktree: str, steps, lanes: list[Entry], runs: list[list[str]]) 
     merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
     with steps.probe_logs():
         ok, out = steps.spot_rerun(runs)
+    return not ok, out
+
+
+def probe_smoke(worktree: str, steps, lanes: list[Entry], checks: list[str]) -> tuple[bool, str]:
+    """Are the smoke `checks` red on origin/<trunk> plus `lanes` merged?  Seconds: no preflight, regen or spot checks."""
+    log(f"PROBE smoke on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.smoke(checks)
     return not ok, out
 
 
@@ -1734,10 +1770,15 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str
         f"each probe up to the {stage} (./x why {QUEUE_LANE})")
     old_integ = rev(worktree, f"origin/{INTEG}")
     spot_runs = spot_failures(out, worktree) if stage == "spot checks" else []
+    smoke_checks = smoke_failures(out) if stage == "smoke" else []
     found, how = None, ""
     if spot_runs:
         found = attribute_spot(worktree, steps, train, spot_runs)
         how = f"(re-run: {' '.join(spot_target_names(spot_runs))}) "
+    elif smoke_checks:
+        log(f"ATTRIBUTE smoke red: probing {' '.join(smoke_checks)} on the dev compiler")
+        found = find_culprit(worktree, steps, train, stage, lambda lanes: probe_smoke(worktree, steps, lanes, smoke_checks))
+        how = f"(smoke: {' '.join(smoke_checks)}) "
     else:
         found = attribute_with_dev(worktree, steps, train, stage, out)
         how = f"(dev re-run: {' '.join(bootstrap_failures(out))}) "
