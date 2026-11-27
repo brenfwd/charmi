@@ -188,8 +188,14 @@ pub const Plan = struct {
     /// The SQL `run` would execute on this database, one statement per line (nothing is written: it runs
     /// and rolls back, so it also checks that the plan applies).  For a `--print` flag; `deinit` it.
     pub fn preview(self: &Self, conn: &mut sqlite.Conn) MigrateError!String {
+        if not conn.autocommit() { return Err(MigrateError.InTransaction) }
+        defer var clone = sqlite.Conn.open(conn.alloc, ":memory:")?
+        conn.backup_to(&mut clone)?
+        if conn.scalar(i64, "PRAGMA foreign_keys", &[])? != 0 {
+            clone.exec("PRAGMA foreign_keys = ON")?
+        }
         var log = Log { text: String.init(conn.alloc), on: true }
-        let r = apply(self, conn, &mut log, false)
+        let r = apply(self, &mut clone, &mut log, false)
         let up_to_date = match r { Ok(done) => not done.changed(), Err(_) => false }
         if up_to_date { let _ = log.put("-- up to date\n") }
         let Log { text, on: _ } = log
@@ -638,8 +644,7 @@ fn put_byte(s: &mut String, b: u8) db.Error!void {
 /// each column default, the expressions normalised by `put_normal`.
 fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
     errdefer var out = text_of(conn, SCHEMA_SQL, &[])?
-    var tables = conn.statement(TABLES_SQL)?
-    defer tables.reset()
+    defer var tables = conn.statement(TABLES_SQL)?
     while tables.step()? {
         let name = tables.column_text(0)?
         let sql = tables.column_text(1)?
@@ -649,8 +654,7 @@ fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
             put_normal(&mut out, expr)?
         }
     }
-    var defaults = conn.statement(DEFAULTS_SQL)?
-    defer defaults.reset()
+    defer var defaults = conn.statement(DEFAULTS_SQL)?
     while defaults.step()? {
         put_line_start(&mut out, "default ", defaults.column_text(0)?, defaults.column_text(1)?)?
         put_normal(&mut out, defaults.column_text(2)?)?
@@ -838,8 +842,7 @@ fn text_of(
     @noescape params: []db.Value,
 ) db.Error!String {
     errdefer var out = String.init(conn.alloc)
-    var st = conn.statement(sql)?
-    defer st.reset()
+    defer var st = conn.statement(sql)?
     var i: i32 = 1
     for p in params {
         db.bind_value(sqlite.Stmt, &mut st, i, p)?
@@ -900,8 +903,24 @@ fn apply(plan: &Plan, conn: &mut sqlite.Conn, log: &mut Log, commit: bool) Migra
     if fk_on { conn.exec("PRAGMA foreign_keys = OFF")? }
     let r = apply_in_tx(plan, conn, log, commit, target)
     if fk_on {
-        let restored = conn.exec("PRAGMA foreign_keys = ON")
-        if r is Ok(_) { restored? }
+        // Ensure the connection is back in autocommit before restoring foreign_keys: SQLite
+        // silently ignores `PRAGMA foreign_keys = ON` inside an open transaction.
+        var attempts: u32 = 0
+        while not conn.autocommit() and attempts < 8 {
+            let _ = conn.exec("ROLLBACK")
+            attempts +%= 1
+        }
+        let restored = if conn.autocommit() {
+            conn.exec("PRAGMA foreign_keys = ON")
+        } else {
+            Err(db.Error.Busy)
+        }
+        if r is Ok(_) {
+            restored?
+            if conn.scalar(i64, "PRAGMA foreign_keys", &[])? == 0 {
+                return Err(MigrateError.Db(db.Error.Invalid))
+            }
+        }
     }
     r
 }
