@@ -1490,6 +1490,7 @@ class DispatcherTest(unittest.TestCase):
 
     def test_every_queue_runner_subcommand_is_routed(self):
         self.assertEqual(set(self.mq.QUEUE_COMMANDS), set(qr.SUBCOMMANDS))
+        self.assertLessEqual({"evict", "rm", "remove"}, set(self.mq.QUEUE_COMMANDS))
         for word in ("restart", "status", "edit"):
             fake = mock.Mock()
             fake.main.return_value = 7
@@ -1502,6 +1503,51 @@ class DispatcherTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(self.mq.main(["somelane", "restart"]), 2)
         self.assertIn("subcommand", err.getvalue())
+
+
+class CwdUntouchedTest(unittest.TestCase):
+    """`./x queue evict|rm|remove LANE` and the bare lane-merging CLI leave the cwd repo's HEAD and reflog alone (an
+    unrouted `evict` once reset the main checkout and merged the lane into it, 2026-11-27)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        for argv in (["init", "-q", "-b", "master"], ["config", "user.name", "t"], ["config", "user.email", "t@x"]):
+            git(self.repo, *argv)
+        for name in ("base", "lane"):
+            with open(os.path.join(self.repo, f"{name}.txt"), "w", encoding="utf-8") as f:
+                f.write(name)
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-qm", name)
+            if name == "base":
+                git(self.repo, "branch", "lane")
+        git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+
+    def state(self):
+        return (git(self.repo, "rev-parse", "HEAD"), git(self.repo, "reflog"), git(self.repo, "status", "--porcelain"))
+
+    def run_cli(self, *argv):
+        env = {**os.environ, "CHARMI_QUEUE_DIR": os.path.join(self.tmp, "queue")}
+        return subprocess.run([sys.executable, "-I", os.path.join(COORD, "merge_queue.py"), *argv], cwd=self.repo, env=env,
+                              capture_output=True, text=True, check=False, timeout=120)
+
+    def test_queue_subcommands_never_touch_the_cwd_repo(self):
+        before = self.state()
+        for argv in (["evict", "lane", "--reason", "x"], ["rm", "lane"], ["remove", "lane"]):
+            done = self.run_cli(*argv)
+            self.assertEqual(done.returncode, 1, done.stderr)  # the lane is not queued
+            self.assertNotIn("unrecognized", done.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_the_lane_merging_cli_refuses_without_a_root(self):
+        before = self.state()
+        done = self.run_cli("lane")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("--root", done.stderr)
+        self.assertEqual(self.state(), before)
 
 
 BOOTSTRAP_RED = """  FAIL     run/url_wpt.charmi
