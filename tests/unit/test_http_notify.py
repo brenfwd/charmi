@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from tests import compiler
+from tests.unit.socket_path import short_socket_path
 
 BUILD_TIMEOUT = 900
 RUN_TIMEOUT = 60
@@ -53,7 +54,7 @@ class HttpServiceNotifyTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_serve_sends_ready_and_stopping_to_notify_socket(self) -> None:
-        sock_path = os.path.join(self.tmp.name, "notify.sock")
+        sock_path = short_socket_path(self)
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
             sock.bind(sock_path)
             sock.settimeout(RUN_TIMEOUT)
