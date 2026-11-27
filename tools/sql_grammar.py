@@ -27,8 +27,11 @@ import deps  # noqa: E402
 OUT = os.path.join(ROOT, "std/db/sql/sqlite/grammar.charmi")
 FUNCTIONS = [os.path.join(ROOT, "std/db/sql/sqlite", f) for f in
              ("functions.charmi", "functions/math.charmi", "functions/json.charmi")]
+OPERATORS = os.path.join(ROOT, "std/db/sql/sqlite/operators.charmi")
 LSP = os.path.join(ROOT, "charmc/src/lsp/features_sql.charmi")
+LSP_KEYWORDS = "pub const SQL_KEYWORDS: [_][]u8 = ["
 LSP_LIST = "pub const SQL_FUNCTIONS: [_]([]u8, []u8) = ["
+LSP_OPERATORS = "pub const SQL_OPERATORS: [_]([]u8, []u8) = ["
 DEP = "sqlite-grammar"
 LIBRARY = "sqlite"
 
@@ -344,7 +347,7 @@ def render(keywords: list[Keyword], g: Grammar, version: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def generate(cache: str = "") -> str:
+def generate_parts(cache: str = "") -> tuple[list[Keyword], Grammar, str]:
     manifest = deps.manifest()
     tree = deps.fetch(DEP, manifest, cache)
     version = manifest[DEP]["version"]
@@ -355,15 +358,24 @@ def generate(cache: str = "") -> str:
         g = read_grammar(f.read(), defines)
     with open(os.path.join(tree, "tool/mkkeywordhash.c"), encoding="utf-8") as f:
         keywords = read_keywords(f.read(), defines)
+    return keywords, g, version
+
+
+def generate(cache: str = "") -> str:
+    keywords, g, version = generate_parts(cache)
     return render(keywords, g, version)
 
 
 # ---------------------------------------------------------------------------
-# The language server's function list
+# The language server's dialect fallback lists (keywords, functions, operators)
 
 STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 # A row of the table: a helper called with the function's name (a string) first; rows may span lines.
 ROW = re.compile(r'\b(scalar|aggregate|window|math1|rounding|json_pair)(?P<paren>\()\s*"')
+# A row of operators.charmi: a helper called with the operator's spelling (a string) first.
+OP_ROW = re.compile(
+    r'\b(op|binary|unary|compare|arithmetic|division|bitwise|json_arrow|distinct_from)(?P<paren>\()\s*"'
+)
 # The prefix each row helper of functions.charmi puts before its doc (json_pair: one row per form).
 DOC_PREFIX = {"scalar": "", "aggregate": "aggregate: ", "window": "window: ", "math1": "", "rounding": ""}
 JSON_FORMS = (("json", "TEXT (JSON)"), ("jsonb", "BLOB (JSONB)"))
@@ -399,12 +411,45 @@ def lsp_functions(src: str) -> list[tuple[str, str]]:
     return out
 
 
-def with_lsp_functions(lsp: str, rows: list[tuple[str, str]]) -> str:
-    """features_sql.charmi with its SQL_FUNCTIONS list replaced by `rows`."""
-    head, rest = lsp.split(LSP_LIST + "\n", 1)
+def lsp_operators(src: str) -> list[tuple[str, str]]:
+    """(spelling, doc) of every operator in std/db/sql/sqlite/operators.charmi, deduplicated by spelling."""
+    body = src.split("pub const OPERATORS = [", 1)[1]
+    out: list[tuple[str, str]] = []
+    seen: dict[str, int] = {}
+    for m in OP_ROW.finditer(body):
+        strings = STRING.findall(call_args(body, m.start("paren")))
+        spelling, doc = strings[0], strings[-1]
+        if spelling in seen:
+            idx = seen[spelling]
+            out[idx] = (spelling, out[idx][1] + "; unary: " + doc)
+        else:
+            seen[spelling] = len(out)
+            out.append((spelling, doc))
+    if not out:
+        raise ValueError("no operator rows found in std/db/sql/sqlite/operators.charmi")
+    return out
+
+
+def replace_lsp_list(lsp: str, header: str, body: str) -> str:
+    head, rest = lsp.split(header + "\n", 1)
     tail = rest.split("\n]\n", 1)[1]
-    body = "".join(f'    ("{name}", "{doc}"),\n' for name, doc in rows)
-    return head + LSP_LIST + "\n" + body + "]\n" + tail
+    return head + header + "\n" + body + "]\n" + tail
+
+
+def with_lsp_tables(
+    lsp: str,
+    keywords: list[Keyword],
+    funcs: list[tuple[str, str]],
+    ops: list[tuple[str, str]],
+) -> str:
+    """features_sql.charmi with SQL_KEYWORDS, SQL_FUNCTIONS, and SQL_OPERATORS replaced."""
+    kw_body = "".join(f'    "{k.word}",\n' for k in keywords)
+    fn_body = "".join(f'    ("{name}", "{doc}"),\n' for name, doc in funcs)
+    op_body = "".join(f'    ("{sp}", "{doc}"),\n' for sp, doc in ops)
+    lsp = replace_lsp_list(lsp, LSP_KEYWORDS, kw_body)
+    lsp = replace_lsp_list(lsp, LSP_LIST, fn_body)
+    lsp = replace_lsp_list(lsp, LSP_OPERATORS, op_body)
+    return lsp
 
 
 def read_functions() -> str:
@@ -416,12 +461,19 @@ def read_functions() -> str:
     return "\n".join(texts)
 
 
+def read_operators() -> str:
+    with open(OPERATORS, encoding="utf-8") as f:
+        return f.read()
+
+
 def outputs() -> dict[str, str]:
     """Each generated file and its text."""
+    keywords, g, version = generate_parts()
     rows = lsp_functions(read_functions())
+    ops = lsp_operators(read_operators())
     with open(LSP, encoding="utf-8") as f:
-        lsp = with_lsp_functions(f.read(), rows)
-    return {OUT: generate(), LSP: lsp}
+        lsp = with_lsp_tables(f.read(), keywords, rows, ops)
+    return {OUT: render(keywords, g, version), LSP: lsp}
 
 
 def main(argv: list[str]) -> int:

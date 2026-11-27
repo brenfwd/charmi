@@ -193,6 +193,16 @@ class StdModuleTestsTests(unittest.TestCase):
         for argv in ([], ["std"], ["test_xcli_build"], ["std.str", "-k"], ["charmc/src/frontend/lexer.charmi"]):
             self.assertFalse(build.is_std_module_tests(argv))
 
+    def test_pkg_targets_name_package_test_blocks_by_path_or_module(self):
+        self.assertEqual(self.dry_run("pkg/web/src/tailscale.charmi", "pkg.web.tailscale", "pkg/web/", "pkg.web"),
+                         "charmc test pkg/web/src/tailscale.charmi pkg/web/src/tailscale.charmi pkg/web pkg/web")
+        self.assertEqual(build.target_kind("pkg.web.tailscale"), build.KIND_PKG)
+        self.assertEqual(build.target_kind("pkg/web"), build.KIND_PKG)
+
+    def test_unknown_pkg_module_selects_no_test(self):
+        groups = build.split_test_targets(["pkg.web.nope", "pkg/web/src/tailscale.charmi"])
+        self.assertEqual(build.unmatched_targets(groups), ["pkg.web.nope"])
+
 
 class MixedTargetsTests(unittest.TestCase):
     """Any mix of target kinds in one `./x test`: grouped by kind, one runner each, one summary."""
