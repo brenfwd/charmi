@@ -19,12 +19,16 @@ pub fn main(env: Env) !void {
 ```
 
 * Routes: `http.get` / `post` / `put` / `patch` / `delete` / `any(pattern, handler)`.  A pattern is literal
-  segments, `{name}` (`req.param("name")`) and a final `{*rest}`.
+  segments, `{name}` (`req.param("name")`, or `req.param_as(i64, "id")?` for a typed parse with 400 on
+  invalid/missing values) and a final `{*rest}`.
+* Responses: `res.json(&val)` infers the type (including `orm.Rows(T)` and `orm.OneRow(T)`, answering 404 when an
+  `OneRow` is empty); `res.json_or_404(&opt)` answers with JSON or 404 for `?T` and `orm.OneRow(T)`.
 * Handlers: `fn(req, res) E!void`, or with the server's state first, `fn(state: &S, req, res)`
   (`http.serve_with(&env, addr, &state, routes)`).  The error picks the status: `HttpError`, or any error type
   with `http_status()`; 500 otherwise.
 * One fiber per connection: a handler is plain blocking code, and a handler that waits parks only its connection.
-  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish.
+  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish, and notify systemd
+  (`std.service.ready` after binding, `std.service.stopping` on shutdown; a no-op outside systemd).
 * Every request passes the request guard before its handler: a Host the server does not answer to is 421, and a
   write another site's page sent is 403 ("Host names and cross-origin writes" below).
 * Every answer carries `X-Content-Type-Options: nosniff` (once; a handler's own value for the field is kept), so a

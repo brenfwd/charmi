@@ -1,0 +1,133 @@
+// std.db.sql.typing: the typing walk over a SELECT's tree (docs/design/sql-compiler.md "Layers": resolve, type,
+// render).
+//
+// std.db.sql.parse has read the whole statement; this walk visits its tree once.  Each node is resolved (its
+// names bound through the FROM scopes, CTEs and named windows: std.db.sql.resolve), typed (a `Ty`: kind,
+// nullability, the column it is; parameters take the type of where they go) and rendered in canonical SQL
+// (quoted names, `?N` placeholders) into `p.sql`.  A node the walk has no precise rule for is typed `Kind.Any`
+// (checked at run time by the row decoder), never refused: only real mistakes fail the build, at their token.
+//
+// The areas are modules: typing/select (SELECT, compound, VALUES, the select list, GROUP BY, ORDER BY, LIMIT),
+// typing/expr (operators, CASE, CAST, subqueries, parameters), typing/call (functions, aggregates),
+// typing/window (OVER, WINDOW, frames), typing/write (INSERT, UPDATE, DELETE, upsert, RETURNING, PRAGMA) and
+// typing/rules (the kinds and unification every node shares); std.db.sql.resolve has FROM and the column
+// references, std.db.sql.scope the scopes they resolve through.  The state they share is std.db.orm.core's
+// `Parser` (scopes, result columns, parameters, named windows).
+
+import std.db.orm
+import std.db.orm.core
+import std.db.orm.core.Parser
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NodeKind
+import std.db.sql.lex.Tk
+import std.db.sql.lex.Tok
+import std.db.sql.lex.group_end
+import std.db.sql.typing.select
+import std.db.sql.typing.write
+import std.meta.text
+import std.testing
+
+/// Statement `t` into `p`: its verb, rendered SQL, result columns and parameters.
+pub fn statement(p: &mut Parser, t: Ast) {
+    if t.kind(t.root) == NodeKind.Select { return select_statement(p, t) }
+    write.statement(p, t)
+}
+
+/// The statement `t` (a SELECT, VALUES or WITH .. SELECT) into `p`: its rendered SQL, its result columns
+/// (`p.outs[p.result_first ..][.. p.result_count]`) and its parameters.
+pub fn select_statement(p: &mut Parser, t: Ast) {
+    let r = select.select(p, t, t.root)
+    p.result_first = r.0
+    p.result_count = r.1
+}
+
+/// Records why the select item being read may be NULL, unless an earlier rule gave a reason.
+pub fn why_null(p: &mut Parser, why: []u8) {
+    if p.why.len == 0 { p.why = why }
+}
+
+/// The first token of node `n`: where an error about the node points.
+pub fn first(t: Ast, n: usize) Tok { t.toks[t.at(n).tok] }
+
+/// The token `back` tokens before node `n`'s first: a keyword the parser keeps no node for (`FILTER`, `OVER`).
+pub fn tok_before(t: Ast, n: usize, back: usize) Tok { t.toks[t.at(n).tok - back] }
+
+/// Where node `n` starts.
+pub fn at(t: Ast, n: usize) Span { t.toks[t.at(n).tok].span }
+
+/// The name a `Name` node holds: an identifier, or a string written as one (`AS "total"`, SQLite reads a
+/// string there as a name).
+pub fn name_of(t: Ast, n: usize) []u8 {
+    let tk = first(t, n)
+    if tk.k != Tk.Str { return tk.text }
+    let lit = core.sql_string(tk)
+    unescape_quotes(lit[1..lit.len - 1])
+}
+
+/// SQL text's doubled `''` back to one `'`.
+fn unescape_quotes(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        var i: usize = 0
+        while i < s.len {
+            out = text.concat(out, s[i..i + 1])
+            i += if s[i] == b'\'' and i + 1 < s.len and s[i + 1] == b'\'' { 2 } else { 1 }
+        }
+        out
+    }
+}
+
+/// Node `n` is written in parentheses of its own (`(a + b)`): the parser keeps no node for them, so the
+/// tokens say it; a row value and a subquery print their own.
+pub fn parenthesized(t: Ast, n: usize) bool {
+    let node = t.at(n)
+    if t.toks[node.tok].k != Tk.Open { return false }
+    group_end(t.toks, node.tok) == node.end
+}
+
+/// The SQL rendered so far, set aside so a part can be rendered on its own (`resume` puts it back).
+pub fn set_aside(p: &mut Parser) []u8 {
+    let saved = p.sql
+    p.sql = ""
+    saved
+}
+
+/// The part rendered since `set_aside` returned `saved`; `p.sql` is `saved` again.
+pub fn resume(p: &mut Parser, saved: []u8) []u8 {
+    let part = p.sql
+    p.sql = saved
+    part
+}
+
+const TestUser = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    pub age: i64,
+    pub nickname: ?[]u8,
+}
+const TestTag = struct { @orm.primary_key pub id: i64, pub name: []u8 }
+const TestSchema = struct { pub users: TestUser, pub tags: TestTag }
+
+test "NATURAL merges a column, `&` and `->>` are typed by the dialect's table, `LIMIT a, b` is LIMIT .. OFFSET" {
+    let sql = orm.sql_text(
+        TestSchema,
+        { SELECT name, age & $mask AS low, nickname ->> "$.a" AS j FROM users NATURAL JOIN tags WHERE nickname NOTNULL LIMIT 1, 2 },
+    )
+    testing.expect_eq(
+        []u8,
+        "SELECT \"users\".\"name\", \"users\".\"age\" & ?1 AS \"low\", \"users\".\"nickname\" ->> '$.a' AS \"j\" FROM \"users\" NATURAL JOIN \"tags\" WHERE \"users\".\"nickname\" IS NOT NULL LIMIT 2 OFFSET 1",
+        sql,
+    )?
+}
+
+test "USING, a string alias and a CAST to any type name" {
+    let sql = orm.sql_text(
+        TestSchema,
+        { SELECT u.id, count(*) AS "n", CAST(u.age AS VARCHAR(10)) AS a FROM users AS u JOIN tags USING (id) GROUP BY u.id },
+    )
+    testing.expect_eq(
+        []u8,
+        "SELECT \"u\".\"id\", COUNT(*) AS \"n\", CAST(\"u\".\"age\" AS VARCHAR(10)) AS \"a\" FROM \"users\" AS \"u\" JOIN \"tags\" USING (\"id\") GROUP BY \"u\".\"id\"",
+        sql,
+    )?
+}

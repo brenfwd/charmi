@@ -238,46 +238,58 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p "dist/$PKG"
+          uv run python tools/third_party_licenses.py THIRD_PARTY_LICENSES.txt
+          echo "${{ needs.plan.outputs.sha }}" > COMMIT
+          mkdir -p dist/artifacts
           if [ "$TARGET" = wasm32-wasi ]; then
+            mkdir -p "dist/$PKG"
             gunzip -c bootstrap/charmc.wasm.gz > "dist/$PKG/charmc.wasm"
+            cp README.md LICENSE NOTICE THIRD_PARTY_LICENSES.txt COMMIT "dist/$PKG/"
+            tar -C dist -czf "dist/artifacts/$PKG.tar.gz" "$PKG"
+            (cd dist/artifacts && { shasum -a 256 "$PKG.tar.gz" 2>/dev/null || sha256sum "$PKG.tar.gz"; } > "$PKG.tar.gz.sha256")
+            cat "dist/artifacts/$PKG.tar.gz.sha256"
           else
-            mkdir -p "dist/$PKG/bin"
-            cp -L build/bin/charmc "dist/$PKG/bin/charmc"
-            ln -s charmc "dist/$PKG/bin/charmi"
+            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' charmc/charmi.toml | head -1)"
+            echo "PKG_TOP=charmi-${version}-${TARGET}" >> "$GITHUB_ENV"
+            (cd charmc && ../build/bin/charmc package --prebuilt ../build/bin/charmc --target "$TARGET" --format deb)
+            cp charmc/target/package/*.tar.gz charmc/target/package/*.tar.gz.sha256 dist/artifacts/
+            if ls charmc/target/package/*.deb >/dev/null 2>&1; then
+              cp charmc/target/package/*.deb charmc/target/package/*.deb.sha256 dist/artifacts/
+            fi
+            cat charmc/target/package/SHA256SUMS
           fi
-          cp README.md "dist/$PKG/"
-          cp LICENSE NOTICE "dist/$PKG/"
-          uv run python tools/third_party_licenses.py "dist/$PKG/THIRD_PARTY_LICENSES.txt"
-          echo "${{ needs.plan.outputs.sha }}" > "dist/$PKG/COMMIT"
-          tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
-          cd dist && { shasum -a 256 "$PKG.tar.gz" 2>/dev/null || sha256sum "$PKG.tar.gz"; } > "$PKG.tar.gz.sha256"
-          cat "$PKG.tar.gz.sha256"
 
       - name: Static check (no DT_NEEDED; macOS links only libSystem)
         if: matrix.kind == 'native'
-        run: uv run python tools/check_static.py "dist/$PKG/bin/charmc"
+        run: uv run python tools/check_static.py build/bin/charmc
 
       - name: Smoke test (native)
         if: matrix.kind == 'native'
         run: |
           root="$RUNNER_TEMP/smoke"
-          mkdir -p "$root" && tar -xzf "dist/$PKG.tar.gz" -C "$root"
-          bin="$root/$PKG/bin"
+          mkdir -p "$root" && tar -xzf "dist/artifacts/$PKG_TOP.tar.gz" -C "$root"
+          bin="$root/$PKG_TOP/bin"
           "$bin/charmc" --version
           "$bin/charmi" --version
-          test ! -e "$root/$PKG/std"  # std is embedded in the binary
+          test ! -e "$root/$PKG_TOP/std"  # std is embedded in the binary
           "$bin/charmc" --licenses | grep -q "Apache License"
           "$bin/charmc" --licenses | grep -q "Linux-syscall-note"
-          for f in LICENSE NOTICE THIRD_PARTY_LICENSES.txt; do
-            test -s "$root/$PKG/$f" || { echo "package is missing $f" >&2; exit 1; }
+          for f in README.md LICENSE NOTICE THIRD_PARTY_LICENSES.txt COMMIT; do
+            test -s "$root/$PKG_TOP/share/doc/charmi/$f" || { echo "package is missing share/doc/charmi/$f" >&2; exit 1; }
           done
+          if [ "$RUNNER_OS" != macOS ] && command -v dpkg-deb >/dev/null 2>&1; then
+            deb_arch="$([ "$TARGET" = aarch64-linux ] && echo arm64 || echo amd64)"
+            deb=(dist/artifacts/charmi_*_"$deb_arch".deb)
+            dpkg-deb --info "${deb[0]}"
+            dpkg-deb --contents "${deb[0]}" | grep -q "./usr/bin/charmi -> charmc"
+            dpkg-deb --contents "${deb[0]}" | grep -q "./usr/share/doc/charmi/LICENSE"
+          fi
           cd "$root" && "$bin/charmi" new hello && cd hello && "$bin/charmi" run
 
       - name: Smoke test (embedded vendored libraries, empty HOME and cache)
         if: matrix.kind == 'native'
         run: |
-          bin="$RUNNER_TEMP/smoke/$PKG/bin"
+          bin="$RUNNER_TEMP/smoke/$PKG_TOP/bin"
           home="$(mktemp -d)"
           printf 'import std.sqlite3\npub fn main() i32 { 0 }\n' > "$home/hello.charmi"
           # wasm32-wasi still links through the wasi-sdk (its clang): not part of this check.
@@ -303,9 +315,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PKG }}
-          path: |
-            dist/${{ env.PKG }}.tar.gz
-            dist/${{ env.PKG }}.tar.gz.sha256
+          path: dist/artifacts
           if-no-files-found: error
 
   release:
@@ -324,8 +334,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.plan.outputs.sha }}
         run: |
+          shopt -s nullglob
           tag="charmi-${SHA:0:12}"
           (cd dist && cat ./*.sha256 > SHA256SUMS)
-          gh release create "$tag" dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS \
+          files=(dist/*.tar.gz dist/*.deb dist/*.sha256 dist/SHA256SUMS)
+          gh release create "$tag" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" --draft --target "$SHA" \
             --title "Charmi ${SHA:0:12}" --notes "Release build of $SHA (manual run ${GITHUB_RUN_ID})."

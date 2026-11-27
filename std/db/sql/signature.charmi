@@ -1,0 +1,463 @@
+// std.db.sql.signature: how a dialect describes its functions, operators and types to the checker
+// (docs/design/sql-compiler.md "Dialects": the tables are the dialect's own).
+//
+// A signature says what a function or operator takes, what it gives, and when its result is NULL; the checker
+// (std.db.sql.typing.call) reads them and has no list of its own.  A
+// dialect's tables are data (SQLite's: std.db.sql.sqlite.functions, .operators, .types), so a package adds an
+// application-defined function by adding a row.
+
+import std.ascii
+import std.mem
+import std.meta.text
+import std.testing
+
+/// The SQL type of a value.  `Any` is a value whose type SQL decides at run time (`json_extract`, a
+/// `json_each` value): it compares with everything and must be `CAST` to be read.  `Null` is the literal.
+/// `Blob` is bytes (a `List(u8)` column).
+pub const Kind = enum { Int, Real, Text, Bool, Null, Any, Blob }
+
+/// How a function's result is typed.
+///
+/// - `Fixed`: `kind`.  `First`: the first argument's type (`abs`, `floor` keep an integer an integer).
+/// - `Unify`: the arguments' one type.  `Coalesce`: theirs, NULL only when the last may be.  `NullIf`: the
+///   first's, nullable.  `Iif`: the values' one type (`iif(c1, v1, c2, v2, .., else)`), NULL when there is no
+///   `else`.  `Sum`: an integer, or a real over reals.  `MinMax`: the arguments' type; with one argument an
+///   aggregate.  `Count`: a non-null integer.
+/// - Window functions, which need `OVER (..)`: `Rank` is typed as `Fixed`; `Lag` (lag, lead) is its first
+///   argument's type, NULL past the partition's edge unless the default is not; `Value` (first_value, ..) is its
+///   first argument's type.
+pub const Rule = enum {
+    Fixed,
+    First,
+    Unify,
+    Coalesce,
+    NullIf,
+    Sum,
+    MinMax,
+    Iif,
+    Count,
+    Rank,
+    Lag,
+    Value,
+}
+
+/// When a result is NULL: when an argument is, when the first is, always (it may be: a domain error, a missing
+/// JSON path, an empty group), or never.
+pub const Nulls = enum { Args, First, Always, Never }
+
+/// `max` of a function with no upper bound on its arguments.
+pub const MANY: usize = 64
+
+/// A function: its name (lower case, as the dialect's documentation spells it), how many arguments it takes,
+/// their kinds, its result, and from which engine version on it exists (`since`, 0: always).
+///
+/// `args` is a pattern, one letter per argument, the last repeated: `T` text, `I` integer, `R` number, `N` text
+/// or number (a date's time value), `B` condition, `L` blob, `A` anything.  `agg`: an aggregate (it also
+/// takes `OVER (..)`).  `doc`: what it gives, for the editor's completion and hover.
+pub const FnSig = struct {
+    pub name: []u8,
+    pub min: usize,
+    pub max: usize,
+    pub args: []u8,
+    pub rule: Rule,
+    pub kind: Kind,
+    pub nulls: Nulls,
+    pub agg: bool,
+    pub since: u32,
+    pub doc: []u8,
+
+    /// This function as it is from engine version `v` on (`3044000` is 3.44).
+    pub fn from(self: FnSig, v: u32) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: self.rule,
+            kind: self.kind,
+            nulls: self.nulls,
+            agg: self.agg,
+            since: v,
+            doc: self.doc
+        }
+    }
+
+    /// Appends a required argument of kind `k`.
+    pub fn arg(comptime self: FnSig, comptime k: Kind) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min +% 1,
+            max: if self.max == MANY { MANY } else { self.max +% 1 },
+            args: text.concat(self.args, kind_letter(k)),
+            rule: self.rule,
+            kind: self.kind,
+            nulls: self.nulls,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Appends an optional argument of kind `k`.
+    pub fn optional_arg(comptime self: FnSig, comptime k: Kind) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: if self.max == MANY { MANY } else { self.max +% 1 },
+            args: text.concat(self.args, kind_letter(k)),
+            rule: self.rule,
+            kind: self.kind,
+            nulls: self.nulls,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Allows zero or more trailing arguments of kind `k`.
+    pub fn variadic(comptime self: FnSig, comptime k: Kind) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: MANY,
+            args: text.concat(self.args, kind_letter(k)),
+            rule: self.rule,
+            kind: self.kind,
+            nulls: self.nulls,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Sets a fixed return kind `k`.
+    pub fn returns(self: FnSig, k: Kind) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: Rule.Fixed,
+            kind: k,
+            nulls: self.nulls,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Sets the result typing rule (`Rule.First`, `Rule.Unify`, `Rule.Coalesce`, ..).
+    pub fn with_rule(self: FnSig, r: Rule) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: r,
+            kind: self.kind,
+            nulls: self.nulls,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Result is NULL when any argument may be NULL.
+    pub fn null_if_any_arg(self: FnSig) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: self.rule,
+            kind: self.kind,
+            nulls: Nulls.Args,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Result is NULL when the first argument may be NULL.
+    pub fn null_if_first_arg(self: FnSig) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: self.rule,
+            kind: self.kind,
+            nulls: Nulls.First,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Result may always be NULL (domain error, missing key, empty group).
+    pub fn always_nullable(self: FnSig) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: self.rule,
+            kind: self.kind,
+            nulls: Nulls.Always,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Result is never NULL.
+    pub fn never_null(self: FnSig) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: self.rule,
+            kind: self.kind,
+            nulls: Nulls.Never,
+            agg: self.agg,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Marks this function as an aggregate (also usable with `OVER (..)`).
+    pub fn as_aggregate(self: FnSig) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: self.rule,
+            kind: self.kind,
+            nulls: self.nulls,
+            agg: true,
+            since: self.since,
+            doc: self.doc
+        }
+    }
+
+    /// Sets the short description shown in editor completion and hover.
+    pub fn with_doc(self: FnSig, desc: []u8) FnSig {
+        FnSig {
+            name: self.name,
+            min: self.min,
+            max: self.max,
+            args: self.args,
+            rule: self.rule,
+            kind: self.kind,
+            nulls: self.nulls,
+            agg: self.agg,
+            since: self.since,
+            doc: desc
+        }
+    }
+}
+
+/// The argument-pattern letter for kind `k` (see `FnSig`).
+pub fn kind_letter(k: Kind) []u8 {
+    match k {
+        .Text => "T",
+        .Int => "I",
+        .Real => "R",
+        .Bool => "B",
+        .Blob => "L",
+        _ => "A",
+    }
+}
+
+/// Starts a scalar function signature for `name`, to refine with `.arg(..)`, `.returns(..)`,
+/// `.null_if_any_arg()`, `.with_doc(..)`, `.from(..)`:
+///
+///     sql.function("slugify").arg(.Text).returns(.Text).null_if_any_arg()
+pub fn function(name: []u8) FnSig {
+    FnSig {
+        name: name,
+        min: 0,
+        max: 0,
+        args: "",
+        rule: Rule.Fixed,
+        kind: Kind.Any,
+        nulls: Nulls.Args,
+        agg: false,
+        since: 0,
+        doc: ""
+    }
+}
+
+/// The arguments a function takes: `min` to `max` (`MANY`: no limit), each of the kind its letter in `args`
+/// names (see `FnSig`).
+pub const Arity = struct { pub min: usize, pub max: usize, pub args: []u8 }
+
+/// `n` arguments of kinds `args`.
+pub fn exactly(n: usize, args: []u8) Arity { Arity { min: n, max: n, args: args } }
+
+/// `min` to `max` arguments of kinds `args`.
+pub fn between(min: usize, max: usize, args: []u8) Arity {
+    Arity { min: min, max: max, args: args }
+}
+
+/// `min` arguments or more, of kinds `args`.
+pub fn at_least(min: usize, args: []u8) Arity { Arity { min: min, max: MANY, args: args } }
+
+/// A function of family `agg` (an aggregate, or not).
+fn make_fn(name: []u8, a: Arity, rule: Rule, kind: Kind, nulls: Nulls, agg: bool, doc: []u8) FnSig {
+    FnSig {
+        name: name,
+        min: a.min,
+        max: a.max,
+        args: a.args,
+        rule: rule,
+        kind: kind,
+        nulls: nulls,
+        agg: agg,
+        since: 0,
+        doc: doc
+    }
+}
+
+/// A scalar function: one value per row.
+pub fn scalar(name: []u8, a: Arity, rule: Rule, kind: Kind, nulls: Nulls, doc: []u8) FnSig {
+    make_fn(name, a, rule, kind, nulls, false, doc)
+}
+
+/// An aggregate: one value per group (or per window frame, with `OVER (..)`).
+pub fn aggregate(name: []u8, a: Arity, rule: Rule, kind: Kind, nulls: Nulls, doc: []u8) FnSig {
+    make_fn(name, a, rule, kind, nulls, true, doc)
+}
+
+/// `f` reads its window's rows and has no meaning without `OVER (..)`.
+pub fn window_only(f: FnSig) bool {
+    f.rule == Rule.Rank or f.rule == Rule.Lag or f.rule == Rule.Value
+}
+
+/// The function `name` (any case) of `fns`.
+pub fn find(fns: []FnSig, name: []u8) ?FnSig {
+    for f in fns { if ascii.eq_ignore_case(f.name, name) { return Some(f) } }
+    None
+}
+
+/// An operator: its spelling (`||`, `->>`, `IS NOT`), the grammar token it is (whose precedence the grammar
+/// gives), its operands (1 or 2) and their kinds (a pattern as in `FnSig`), its result and when that is NULL.
+pub const OpSig = struct {
+    pub spelling: []u8,
+    pub token: []u8,
+    pub operands: usize,
+    pub args: []u8,
+    pub rule: Rule,
+    pub kind: Kind,
+    pub nulls: Nulls,
+    pub since: u32,
+    pub doc: []u8,
+
+    /// This operator as it is from engine version `v` on.
+    pub fn from(self: OpSig, v: u32) OpSig {
+        OpSig {
+            spelling: self.spelling,
+            token: self.token,
+            operands: self.operands,
+            args: self.args,
+            rule: self.rule,
+            kind: self.kind,
+            nulls: self.nulls,
+            since: v,
+            doc: self.doc
+        }
+    }
+}
+
+/// The operator spelt `spelling` (any case) with `operands` operands.
+pub fn find_operator(ops: []OpSig, spelling: []u8, operands: usize) ?OpSig {
+    for o in ops {
+        if o.operands == operands and ascii.eq_ignore_case(o.spelling, spelling) { return Some(o) }
+    }
+    None
+}
+
+/// How a column of a declared type stores values (SQLite's "type affinity"; another dialect's types map to
+/// the same five).
+pub const Affinity = enum { Integer, Real, Text, Blob, Numeric }
+
+/// A declared type whose name contains `part` (any case) has `affinity`; the rules are tried in order, and a
+/// name no rule matches has the dialect's default.
+pub const TypeRule = struct { pub part: []u8, pub affinity: Affinity }
+
+/// The affinity of declared type `name` under `rules`, `default` when none matches.
+pub fn affinity_of(rules: []TypeRule, default: Affinity, name: []u8) Affinity {
+    for r in rules { if contains_ignore_case(name, r.part) { return r.affinity } }
+    default
+}
+
+/// The kind a value of affinity `a` reads as (`Numeric` holds an integer or a real: decided at run time).
+pub fn kind_of(a: Affinity) Kind {
+    match a {
+        .Integer => Kind.Int,
+        .Real => Kind.Real,
+        .Text => Kind.Text,
+        .Blob => Kind.Blob,
+        .Numeric => Kind.Any,
+    }
+}
+
+fn contains_ignore_case(hay: []u8, part: []u8) bool {
+    for start in 0..hay.len {
+        let rest = hay[start..]
+        if rest.len >= part.len and ascii.eq_ignore_case(rest[0..part.len], part) { return true }
+    }
+    false
+}
+
+const TEST_FNS = [
+    scalar("lower", exactly(1, "T"), Rule.Fixed, Kind.Text, Nulls.Args, "TEXT"),
+    aggregate("sum", exactly(1, "R"), Rule.Sum, Kind.Int, Nulls.Always, "the sum").from(3000000),
+]
+
+test "functions are found in any case and keep their family" {
+    let f = find(&TEST_FNS, "SUM") ?? return Err(testing.fail("sum is in the table"))
+    testing.expect(f.agg and f.since == 3000000 and f.max == 1)?
+    testing.expect(find(&TEST_FNS, "upper") is None)?
+}
+
+test "affinity: the first rule whose part the name contains" {
+    let rules = [
+        TypeRule { part: "INT", affinity: Affinity.Integer },
+        TypeRule { part: "CHAR", affinity: Affinity.Text },
+    ]
+    testing.expect(affinity_of(&rules, Affinity.Numeric, "bigint") == Affinity.Integer)?
+    testing.expect(affinity_of(&rules, Affinity.Numeric, "VARCHAR(10)") == Affinity.Text)?
+    testing.expect(affinity_of(&rules, Affinity.Numeric, "DECIMAL") == Affinity.Numeric)?
+    testing.expect(mem.eql(TEST_FNS[0].name, "lower"))?
+}
+
+test "function builder sets arity, argument kinds, return kind and nullability" {
+    let slug = comptime {
+        function("slugify").arg(Kind.Text).returns(Kind.Text).null_if_any_arg().with_doc("URL slug")
+    }
+    testing.expect(
+        mem.eql(slug.name, "slugify") and
+            slug.min == 1 and
+            slug.max == 1 and
+            mem.eql(slug.args, "T"),
+    )?
+    testing.expect(
+        slug.rule == Rule.Fixed and
+            slug.kind == Kind.Text and
+            slug.nulls == Nulls.Args and
+            not slug.agg,
+    )?
+    let cos = comptime {
+        function("vector_distance_cos")
+            .arg(Kind.Blob)
+            .arg(Kind.Blob)
+            .optional_arg(Kind.Int)
+            .returns(Kind.Real)
+            .always_nullable()
+    }
+    testing.expect(cos.min == 2 and cos.max == 3 and mem.eql(cos.args, "LLI"))?
+    testing.expect(cos.kind == Kind.Real and cos.nulls == Nulls.Always)?
+}
