@@ -509,6 +509,7 @@ class PreflightSkipTests(unittest.TestCase):
     def run_preflight(self, **kw) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(preflight, "find_cached_compiler", return_value=("", False)), \
+                mock.patch("style_lint.build_dev", return_value=""), \
                 mock.patch.object(preflight, "find_stage1_compiler", return_value=""), \
                 mock.patch.object(preflight, "exact_wasm_head_cached", return_value=False), \
                 mock.patch.object(preflight, "check_scratch_tracked", return_value=[]), \
@@ -523,6 +524,17 @@ class PreflightSkipTests(unittest.TestCase):
         self.assertRegex(err, r"preflight: SKIP fmt")
         self.assertRegex(err, r"preflight: SKIP seed compatibility check")
         self.assertIn("2 check(s) skipped", out)
+
+    def test_a_stale_cached_compiler_is_never_used_for_fmt(self) -> None:
+        stale = "/stale/charmc"
+        with mock.patch.object(preflight, "find_cached_compiler", return_value=(stale, False)), \
+                mock.patch("style_lint.build_dev", return_value="/tree/build/dev/charmc") as build:
+            self.assertEqual(preflight.fmt_compiler(ROOT), ("/tree/build/dev/charmc", True))
+        build.assert_called_once()
+        with mock.patch.object(preflight, "find_cached_compiler", return_value=("/cur/charmc", True)), \
+                mock.patch("style_lint.build_dev") as build:
+            self.assertEqual(preflight.fmt_compiler(ROOT), ("/cur/charmc", True))
+        build.assert_not_called()
 
     def test_explicit_skips_are_not_reported(self) -> None:
         rc, out, err = self.run_preflight(skip_fmt=True, skip_seed=True)
