@@ -32,7 +32,8 @@ bootstrap or charmc-build failure reverts the culprit's merge (gated lanes recor
 
 A conflict outside the generated files (VS Code snapshots, which take a side and are regenerated) sends the lane to
 needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (`BISECT`, one `PROBE` per prefix:
-master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red:
+master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red (a bootstrap red that names failing corpus tests is first attributed with the dev
+charmc: `ATTRIBUTE`, `PROBE dev re-run`, ~2 min a probe; the bootstrap bisect is the fallback; the spot checks add up to SPOT_CORPUS_CAP import-closure tests):
 `EVICTED <lane> <stage> <evidence>`, the lane to needs-author, the rest merged again and re-run from the red stage
 (regen always runs again).  A red it cannot pin on a lane (the trunk itself red, a flake, a push or fetch stage)
 waits, with no deadline, for a fixer's push to origin/integ; the batch then starts again from preflight.  With
@@ -89,6 +90,8 @@ IDLE_SECONDS = 1800
 FULL_GATE_PATHS = ("tools/wasm_seed.py",)  # the seed-cut logic
 FULL_GATE_DEPS = ("seed", "llvm", "llvm-libc", "llvm-libc-macos", "libcxx", "llvm-static")  # third_party/deps.toml tables
 DEPS_TOML = "third_party/deps.toml"
+SPOT_CORPUS_CAP = 200  # import-closure corpus tests in the spot checks (distance-first: every direct importer of a typical lane)
+ATTRIBUTE_MAX = 12  # failing tests a dev re-run attributes a bootstrap red with; more only slow each probe
 MAX_BATCH = 4  # lanes in one gated batch; the oldest first, the rest wait for the next batch
 NEEDS_AUTHOR = "needs-author"  # state directory: lanes held until their branch moves
 PUSH_LOCK = "push.lock"  # under the queue directory: held for each push to the trunk (fast lanes, batch landings)
@@ -806,6 +809,32 @@ class Steps:
         self.write_stage_log("spot checks", ok, out)  # every run's output, once
         return ok, out
 
+    def dev_rerun(self, names: list[str]) -> tuple[bool, str]:
+        """The corpus tests `names` on this tree's dev charmc (the stage-1 compiler; ~2 min instead of a 20-minute
+        bootstrap).  The dev charmc is rebuilt when `HEAD:charmc` differs from the stamp of the last build (a mtime
+        check misses a deleted source file); std is read from the tree, not embedded, so it needs no stamp.  Names the
+        tree lacks are dropped: green when none is left.  `--local`: the bootstrap red is Linux's."""
+        words = drop_unmatched(self.worktree, [w for name in names for w in ("-k", name)], "dev re-run")
+        if not words:
+            ok, out = True, "no failing test is in this tree"
+            self.write_stage_log("dev re-run", ok, out)
+            return ok, out
+        dev = os.path.join(self.worktree, "build", "dev")
+        stamp = os.path.join(dev, DEV_STAMP)
+        tree = git(self.worktree, "rev-parse", "HEAD:charmc").stdout.strip()
+        if read_text(stamp) != tree:
+            ok, out = self.sh("dev build", "sh", os.path.join(self.worktree, "tools", "coord", "devbuild.sh"),
+                              timeout=3600, write_log=False)
+            if not ok:
+                out = f"dev build failed\n{out}"
+                self.write_stage_log("dev re-run", ok, out)
+                return ok, out
+            os.makedirs(dev, exist_ok=True)
+            with open(stamp, "w", encoding="utf-8") as f:
+                f.write(tree)
+        return self.sh("dev re-run", os.path.join(self.worktree, "x"), "test", "--local", *words,
+                       env={"CHARMC": os.path.join(dev, "charmc")}, timeout=1800)
+
     def quick(self) -> tuple[bool, str]:
         """An optimistic lane's last check: ci.sh's quick tier on the stages its change affects (`--affected`
         against origin/<trunk>), in its own memory-capped scope; no bootstrap, no -O2 build, no variant matrix.
@@ -960,8 +989,28 @@ def failure_lines(text: str, n: int = 6) -> str:
     return last_lines("\n".join([*note, *head, *tail]), n + len(head) + len(note))
 
 
+BOOTSTRAP_FAIL = re.compile(r"^\s*FAIL\s+((?:run|reject|test)/\S+)$", re.MULTILINE)
+
+
+def bootstrap_failures(out: str) -> list[str]:
+    """The corpus tests a red bootstrap names (`FAIL     run/x.charmi`, `FAIL     run/pkg/`), in order, deduped, at
+    most ATTRIBUTE_MAX; [] when it failed otherwise (build, stage2 != stage3)."""
+    return list(dict.fromkeys(BOOTSTRAP_FAIL.findall(out)))[:ATTRIBUTE_MAX]
+
+
 def short(worktree: str) -> str:
     return git(worktree, "rev-parse", "--short", "HEAD").stdout.strip()
+
+
+DEV_STAMP = "charmc.tree"  # build/dev/: the `HEAD:charmc` tree id of the dev charmc built there
+
+
+def read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 UNMATCHED_PROBE = """
@@ -980,17 +1029,23 @@ def matched_tests(worktree: str, entry: Entry) -> list[str]:
     if gone:  # a file the merge removed or renamed: K0301 "cannot read input file" evicted its lane (2026-11-25)
         log(f"WARN {entry.lane}: --tests file(s) not in the merged tree, not run: {', '.join(gone)}")
         words = [w for w in words if w not in gone]
+    return drop_unmatched(worktree, words, entry.lane)
+
+
+def drop_unmatched(worktree: str, words: list[str], who: str) -> list[str]:
+    """`words` (`./x test` arguments) without the targets that match no test in the tree; each dropped target is
+    logged as a NOTE for `who`."""
     if not words:
         return []
     done = subprocess.run([sys.executable, "-I", "-c", UNMATCHED_PROBE, *words], cwd=worktree, capture_output=True,
                           text=True, check=False, timeout=120)
     if done.returncode != 0:  # not silent: a broken probe would otherwise let every typo turn the train red
-        log(f"NOTE {entry.lane}: the unmatched-targets probe failed, all --tests run: {last_lines(done.stderr)}")
+        log(f"NOTE {who}: the unmatched-targets probe failed, all --tests run: {last_lines(done.stderr)}")
         return words
     unmatched = set(done.stdout.split("\n")) - {""}
     if not unmatched:
         return words
-    log(f"NOTE {entry.lane}: --tests target(s) matching no test, not run: {', '.join(sorted(unmatched))}")
+    log(f"NOTE {who}: --tests target(s) matching no test, not run: {', '.join(sorted(unmatched))}")
     kept, args = [], iter(words)
     for word in args:
         if word == "-k":
@@ -1008,14 +1063,17 @@ def import_closure_runs(worktree: str) -> list[list[str]]:
     script = os.path.join(worktree, "tools", "affected.py")
     if not os.path.isfile(script):
         return []
-    done = subprocess.run([sys.executable, "-I", script, "--corpus-tests", "--base", ORIGIN_TRUNK], cwd=worktree,
+    done = subprocess.run([sys.executable, "-I", script, "--corpus-tests", "--cap", str(SPOT_CORPUS_CAP), "--base", ORIGIN_TRUNK],
+                          cwd=worktree,
                           capture_output=True, text=True, check=False, timeout=120)
     if done.returncode != 0:
         log(f"NOTE import-closure selection failed, skipped: {last_lines(done.stderr)}")
         return []
     names = done.stdout.split()
     if names:
-        log(f"IMPORT CLOSURE {len(names)} corpus test(s) added to the spot checks")
+        total = re.search(r"closure: (\d+) corpus test", done.stderr)  # the uncapped count, when the tool says it
+        of = f" of {total.group(1)}" if total else ""
+        log(f"IMPORT CLOSURE {len(names)}{of} corpus test(s) added to the spot checks")
     return [[word for name in names for word in ("-k", name)]] if names else []
 
 
@@ -1276,6 +1334,17 @@ def probe_red(worktree: str, steps, lanes: list[Entry], stage: str) -> tuple[boo
     return bool(red), out
 
 
+def probe_dev(worktree: str, steps, lanes: list[Entry], names: list[str]) -> tuple[bool, str]:
+    """Is the dev re-run of the failing tests `names` red on origin/<trunk> plus `lanes` merged?  No preflight,
+    regen or spot checks: the corpus run needs none of them."""
+    log(f"PROBE dev re-run on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.dev_rerun(names)
+    return not ok, out
+
+
 def first_red_prefix(worktree: str, steps, train: list[Entry], stage: str, probe) -> tuple[int, str] | None:
     """The size of the shortest prefix of `train` that is red (binary search) and its output; None when even the
     whole train is not red.  `probe(lanes)` is the test; red is assumed of nothing."""
@@ -1295,13 +1364,14 @@ def first_red_prefix(worktree: str, steps, train: list[Entry], stage: str, probe
     return red, evidence
 
 
-def find_culprit(worktree: str, steps, train: list[Entry], stage: str) -> tuple[Entry, Entry | None, str] | None:
+def find_culprit(worktree: str, steps, train: list[Entry], stage: str,
+                 probe_lanes=None) -> tuple[Entry, Entry | None, str] | None:
     """The lane that turns the train red: the last lane of the shortest red prefix (in merge order).  Its partner:
     when it is green alone, the earlier lane it is red with (a failure of the pair only).  The evidence is the
     output of the red probe.  None when the failure is not a lane's: master itself red, or no red when probed
-    again (a flake)."""
+    again (a flake).  `probe_lanes(lanes)` -> (red, output) replaces the stage probe (the dev re-run)."""
     def probe(lanes):
-        return probe_red(worktree, steps, lanes, stage)
+        return (probe_lanes or (lambda lanes: probe_red(worktree, steps, lanes, stage)))(lanes)
 
     if probe([])[0]:
         return None
@@ -1345,6 +1415,27 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
     return True
 
 
+def attribute_with_dev(worktree: str, steps, train: list[Entry], stage: str, out: str):
+    """A red bootstrap that names failing corpus tests: re-run them with the dev compiler, on the train and then in
+    find_culprit's bisect.  The culprit (with its partner and evidence), or None (no named test, green on the train,
+    master red, a flake): the caller bisects with bootstrap probes.  HEAD is left on origin/integ."""
+    names = bootstrap_failures(out) if stage == "bootstrap" else []
+    if not names:
+        return None
+    log(f"ATTRIBUTE bootstrap red: re-running {len(names)} failing test(s) with the dev compiler on the train")
+    ok, _ = steps.dev_rerun(names)
+    found = None
+    if ok:
+        log("ATTRIBUTE dev compiler does not pin it (green on the train): bisecting with bootstrap probes")
+    else:
+        found = find_culprit(worktree, steps, train, stage, lambda lanes: probe_dev(worktree, steps, lanes, names))
+        if found is None:
+            log("ATTRIBUTE dev compiler does not pin it (master red or no repro): bisecting with bootstrap probes")
+    if found is None:
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+    return found
+
+
 def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
@@ -1356,14 +1447,18 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str
     log(f"BISECT {stage} red at {short(worktree)} ({failure_lines(out)}): probing {len(train)} lane(s), "
         f"each probe up to the {stage} (./x why {QUEUE_LANE})")
     old_integ = rev(worktree, f"origin/{INTEG}")
-    found = find_culprit(worktree, steps, train, stage)
+    found, how = attribute_with_dev(worktree, steps, train, stage, out), ""
+    if found:
+        how = f"(dev re-run: {' '.join(bootstrap_failures(out))}) "
+    else:
+        found = find_culprit(worktree, steps, train, stage)
     if found is None:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
         return False
     culprit, partner, evidence = found
     pair = f"(red only together with {partner.lane}) " if partner else ""
     logs = steps.archive_eviction(culprit.lane)
-    log(f"EVICTED {culprit.lane} {stage} {pair}{failure_lines(evidence)} (logs: ./x why {logs})")
+    log(f"EVICTED {culprit.lane} {stage} {how}{pair}{failure_lines(evidence)} (logs: ./x why {logs})")
     hold_for_author(culprit, "EVICTED", f"{stage} {pair}(logs: ./x why {logs})", worktree, evicted_stage=stage)
     train.remove(culprit)
     merge_train(worktree, train, keep_fixes_of=old_integ)
