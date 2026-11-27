@@ -18,8 +18,11 @@ the failure or needs a static proof; there is no unwinding, no `unwrap`, no `ass
   variant.  `for try x in it` is `?` per step.
 - **`@from` lifts.**  A marker before a variant says which source types become it: `@from Io(IoError)` (payload),
   `@from(AllocError) OutOfMemory` (payload-free: the free source is dropped).  Exactly one variant lifts a given
-  source (`T0904`).  Lifting acts only at `?` and at `Err(e)` under an expected `E!T` (and a whole `E2!T` result
+  source (`T0904`).  An inferred set lifts variant by variant: each of its errors is the target's own (same name and
+  payload) or a variant of a source enum one `@from` names.  Lifting acts only at `?` and at `Err(e)` under an expected `E!T` (and a whole `E2!T` result
   coerces to an expected `E!T`), never on a bare `E2` value, and is one step unless the outer enum names a nested lift.
+- **Boundaries.**  `let x = r else |e| { .. }` handles an error in place: `x` is the value, `e` the error, the block
+  leaves, and `return Err(e)` lifts as `?` does.
 - **Hand-back errors.**  An error that returns a value with it, `(E, T)!R`, propagates `E` through `?` when every
   handed-back part is free; a linear part makes `?` an error (`L0004`), so it must be taken back with `match`,
   `or_dispose()` or `or_else_back(f)`.

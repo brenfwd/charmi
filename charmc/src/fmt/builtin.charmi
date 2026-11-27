@@ -73,6 +73,7 @@ pub const Check = enum {
     UnwrapOr,
     SingleArmMatch,
     ManualTry,
+    ManualLetElse,
     RangeLoop,
     IfNotElse,
     MissingDocs,
@@ -282,6 +283,20 @@ pub const RULES = [
             (
                 "fn f(r: u32!u32) u32!u32 {\n    let a = match r {\n        Ok(v) => v,\n        Err(e) => return Err(e),\n    }\n    Ok(a)\n}\n\npub fn main() void {}\n",
                 "fn f(r: u32!u32) u32!u32 {\n    let a = r?\n    Ok(a)\n}\n\npub fn main() void {}\n"
+            ),
+        ],
+    },
+    Spec {
+        name: "manual-let-else",
+        group: Group.Pedantic,
+        check: Check.ManualLetElse,
+        fixes: true,
+        message: "a `match` that keeps the value and leaves on the error: `let .. else |e|` writes it",
+        help: "write `let x = e else |err| { .. }`: `x` is the value, `err` the error, and the block must leave",
+        examples: &[
+            (
+                "fn f(r: u32!u32) u32!u32 {\n    let a = match r {\n        Ok(v) => v,\n        Err(e) => {\n            if e == 0 { return Ok(0) }\n            return Err(e)\n        },\n    }\n    Ok(a)\n}\n\npub fn main() void {}\n",
+                "fn f(r: u32!u32) u32!u32 {\n    let a = r else |e| {\n        if e == 0 { return Ok(0) }\n        return Err(e)\n    }\n    Ok(a)\n}\n\npub fn main() void {}\n"
             ),
         ],
     },
@@ -586,6 +601,7 @@ pub fn find(cx: &Cx, check: Check, out: &mut Out) Abort!void {
             Check.UnwrapOr => unwrap_or(cx, id, k, out)?,
             Check.SingleArmMatch => single_arm_match(cx, id, k, out)?,
             Check.ManualTry => manual_try(cx, id, k, out)?,
+            Check.ManualLetElse => manual_let_else(cx, k, out)?,
             Check.RangeLoop => range_loop(cx, id, k, out)?,
             Check.IfNotElse => if_not_else(cx, id, k, out)?,
             Check.MissingDocs => missing_docs(cx, id, k, out)?,
@@ -1454,6 +1470,71 @@ fn manual_try(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     let sp = span(cx, id)
     if has_comment(cx, sp) { return Ok() }  // the arms' comments have no place in `x?`
     out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// Whether `body` (a `match` arm's) always leaves the scope: it is, or ends in, `return`, `break` or `continue`.
+fn leaves(cx: &Cx, body: NodeId) bool {
+    var last = body
+    if block(cx, body) is Some(b) {
+        last = b.tail ?? *(cx.a.list(b.stmts).get((b.stmts.len -% 1) as usize) ?? return false)
+        if kind(cx, last) is Some(Kind.ExprStmt(s)) { last = s.expr }
+    }
+    match kind(cx, last) {
+        Some(Kind.Return(_)) | Some(Kind.Break(_)) | Some(Kind.Continue) => true,
+        _ => false,
+    }
+}
+
+/// `let x = match r { Ok(v) => v, Err(e) => { ..; return .. } }`: `let x = r else |e| { ..; return .. }` (and
+/// `var x = ..`).  A plain `Err(e) => return Err(F(e))` is `manual-try`'s.
+fn manual_let_else(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let value = match k {
+        Kind.Let(l) => if l.else_.is_some() or
+            l.ty.is_some() or
+            not (kind(cx, l.pattern) is Some(Kind.BindPat(_))) {
+            return Ok()
+        } else {
+            l.value
+        },
+        Kind.Var(v) => if v.ty.is_some() { return Ok() } else { v.value },
+        _ => return Ok(),
+    }
+    let m = match kind(cx, value) {
+        Some(Kind.Match(m)) => m,
+        _ => return Ok(),
+    }
+    let ((pa, ba), (pb, bb)) = two_arms(cx, &m) ?? return Ok()
+    let ((ok_pat, ok_body), (err_pat, err_body)) = if path_is(cx, pa, "Ok") {
+        ((pa, ba), (pb, bb))
+    } else {
+        ((pb, bb), (pa, ba))
+    }
+    let v = binds(cx, ok_pat, "Ok") ?? return Ok()
+    if not is_name(cx, value_of(cx, ok_body) ?? return Ok(), v) { return Ok() }
+    if returned_err(cx, err_body).is_some() or not leaves(cx, err_body) { return Ok() }
+    let e = binds(cx, err_pat, "Err")
+    if e.is_none() and not names_variant(cx, err_pat, "Err") { return Ok() }
+    let sp = span(cx, value)
+    if comment_outside(cx, sp, span(cx, err_body)) { return Ok() }  // a comment beside the arms has no place
+    defer var rep = List(u8).init(out.fixes.alloc)
+    add_operand(cx, m.scrutinee, &mut rep)?
+    add(&mut rep, " else ")?
+    if e is Some(name) {
+        add(&mut rep, "|")?
+        add(&mut rep, name)?
+        add(&mut rep, "| ")?
+    }
+    if block(cx, err_body).is_some() {
+        // The block keeps its lines, one level less indented (it was inside the `match`).
+        let (inner, outer) = (indent_of(cx, span(cx, err_body).start), indent_of(cx, sp.start))
+        let by = if inner > outer { inner - outer } else { 0 }
+        add_dedented(&mut rep, src(cx, err_body), by)?
+    } else {
+        add(&mut rep, "{ ")?
+        add(&mut rep, src(cx, err_body))?
+        add(&mut rep, " }")?
+    }
+    out.fix(value, sp.start, sp.end, sp.start, rep.as_slice())
 }
 
 // Whether `stmt` is `i += 1`, `i +%= 1`, `i = i + 1` or `i = i +% 1`.

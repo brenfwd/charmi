@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .cases import TYPE_OF_LETTER, Case
 
@@ -14,6 +15,7 @@ class Answer:
     columns: list[str]
     rows: list[list]
     error: str = ""
+    view_columns: list[tuple[str, str]] = field(default_factory=list)
 
     def charmi_types(self, letters: str) -> list[str]:
         """A column's Charmi type: from the record's type letters, else from the first non-NULL value."""
@@ -32,7 +34,13 @@ def run_case(conn: sqlite3.Connection, case: Case) -> Answer:
         columns = [d[0] for d in cur.description or []]
         rows = [list(r) for r in cur.fetchall()]
         conn.commit()
-        return Answer(True, columns, rows)
+        view_columns: list[tuple[str, str]] = []
+        if case.is_create_view:
+            m = re.match(r"\s*create\s+(?:temp\s+|temporary\s+)?view\s+(?:if\s+not\s+exists\s+)?(\w+)\b", case.sql, re.I)
+            if m:
+                info = conn.execute(f'PRAGMA table_info("{m.group(1)}")').fetchall()
+                view_columns = [(r[1], r[2] or "") for r in info]
+        return Answer(True, columns, rows, view_columns=view_columns)
     except sqlite3.Error as e:
         return Answer(False, [], [], str(e))
 

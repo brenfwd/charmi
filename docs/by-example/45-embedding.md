@@ -75,5 +75,8 @@ missing: true
   path that is not there, or that leaves the directory (`..`, a leading `/`), is `None`.
 - `@embed_dir` takes `include`, `exclude` and `hidden` options; dot-files are left out by default
   ([`std.md`](../std/07-embedded-directories.md#embedded-directories-stdembed)).
+- A directory another tool makes says how: `@embed_dir("../web/dist", build = "bun run build")` runs the command
+  in `web/` before the compile, only when a file there changed (by content) or `dist` is missing. `inputs` and
+  `env` narrow or widen what counts (spec 7.6 "Build steps").
 
 Previous: [Packages and modules](44-packages.md) | [Index](README.md) | Next: [WebAssembly](46-webassembly.md)
