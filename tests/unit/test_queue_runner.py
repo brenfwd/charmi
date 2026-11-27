@@ -52,7 +52,9 @@ class StillWaiting(Exception):
 
 class FakeSteps:
     """Preflight is red while a file `lint-bad` is in the tree, the spot checks while `spot-bad` is, the gate while
-    `gate-bad` is; regen rewrites the goldens and commits them.  `fixes` are what the fixers do, one per wait."""
+    `gate-bad` is; regen rewrites the goldens and commits them.  Files `fmt-bad*` holding "unformatted" fail the fmt
+    check (`fmt` formats and commits them, unless `fmt_noop`), `fmt-syntax*` fail it as broken code, `style-bad`
+    fails the lint check while it holds "bad".  `fixes` are what the fixers do, one per wait."""
 
     def __init__(self, worktree, master_ci_dir=""):
         self.worktree = worktree
@@ -62,6 +64,7 @@ class FakeSteps:
         self.spot_tests = None
         self.dev_names, self.dev_always_red = None, False
         self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
+        self.fmt_noop = False  # fmt changes nothing (a formatter that disagrees with the check)
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
         self.master_ci_dir = master_ci_dir  # master-ci's verdicts (`latest`); none there unless a test writes one
 
@@ -71,9 +74,45 @@ class FakeSteps:
     def begin(self):
         self.calls.append("begin")
 
-    def preflight(self):
-        self.calls.append("preflight")
-        return not self.has("lint-bad"), "lint: duplicate code X0201"
+    def tree_files(self, prefix, holding=""):
+        return sorted(n for n in os.listdir(self.worktree) if n.startswith(prefix) and holding in self.text(n))
+
+    def text(self, name):
+        path = os.path.join(self.worktree, name)
+        if not os.path.isfile(path):
+            return ""
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def preflight(self, only=None, train_charmc=False):
+        self.calls.append("preflight" if only is None else f"preflight:{only}")
+        self.train_charmc_used = train_charmc
+        if only in (None, "lint"):
+            if self.has("lint-bad"):
+                return False, "lint: duplicate code X0201"
+            if self.has("lint-nofile"):  # the lint tests name no file
+                return False, "lint: FAIL docs: test_x (m.C); fix: x\npreflight: FAIL: lint (run `./x lint`)"
+            if "bad" in self.text("style-bad"):
+                return False, ("style-bad:3: style-lint[cognitive-complexity] f: too complex\n"
+                               "style-lint: FAIL: 1 new finding(s)\npreflight: FAIL: lint (run `./x lint`)")
+        if only in (None, "fmt"):
+            syntax = self.tree_files("fmt-syntax")
+            unformatted = self.tree_files("fmt-bad", "unformatted")
+            if syntax or unformatted:
+                lines = [f"Diff in {n}:\n--- {n}" for n in unformatted] + [
+                    f"error: {n} not formatted: it has syntax errors" for n in syntax]
+                return False, "\n".join(lines) + "\npreflight: FAIL: formatting check failed (fix with `./x fmt`)"
+        return True, "preflight: lint 1 s\npreflight: fmt 2 s"
+
+    def fmt(self, files):
+        self.calls.append("fmt")
+        if self.fmt_noop:
+            return False, "nothing changed"
+        for name in files:
+            with open(os.path.join(self.worktree, name), "w", encoding="utf-8") as f:
+                f.write("formatted\n")
+        git(self.worktree, "commit", "-q", "-am", "integ: charmi fmt")
+        return True, ""
 
     def regen(self):
         self.calls.append("regen")
@@ -2059,3 +2098,188 @@ class StatsTest(unittest.TestCase):
         history, _ = queue_stats.optimistic_history(lines)
         self.assertEqual(history["lsp"], [["l0", False]])  # the revert was of its fast landing
         self.assertEqual(queue_stats.collect(lines)["reverts_by_path"], {"fast": 1})
+
+
+# The real red outputs of 2026-11-27 (leftovers-tzif-2, app-packager-9), the diff body cut.
+FMT_RED = """preflight: no compiler proven to be this tree's; building one (./x dev)
+1 of 3448 files would be reformatted
+preflight: FAIL: formatting check failed (fix with `./x fmt`)
+Diff in std/time/tzif.charmi:
+--- std/time/tzif.charmi
++++ std/time/tzif.charmi (formatted)
+@@ -636,7 +636,13 @@
+     let y = civil.DateTime.from_unix_secs_utc(unix_secs, 0).year
+
+GATE FAILED preflight
+"""
+STYLE_LINT_RED = """style-lint: cached compiler disagrees with baseline; re-checking with ./x dev
+charmc/src/tools/readmetext.charmi:52: style-lint[cognitive-complexity] extract: this function is 26 in cognitive complexity (each branch costs 1 plus its nesting depth) (the limit is 25)
+style-lint: FAIL: 1 new finding(s); fix each as its line says (a permanent, reviewed exception goes in tools/style-lint-allow.tsv with its reason; the baseline never grows)
+preflight: FAIL: lint (run `./x lint`)
+GATE FAILED preflight
+"""
+
+
+class PreflightFailureTest(unittest.TestCase):
+    def test_the_real_fmt_red_names_its_file_and_is_autoformattable(self):
+        self.assertEqual(qr.preflight_failure(FMT_RED),
+                         qr.PreflightFailure("fmt", ["std/time/tzif.charmi"], [], True))
+
+    def test_the_real_style_lint_red_names_its_file(self):
+        self.assertEqual(qr.preflight_failure(STYLE_LINT_RED),
+                         qr.PreflightFailure("style-lint", ["charmc/src/tools/readmetext.charmi"], [], False))
+
+    def test_a_syntax_error_is_named_but_not_autoformattable(self):
+        out = "error: a/b.charmi not formatted: it has syntax errors\npreflight: FAIL: formatting check failed (x)\n"
+        self.assertEqual(qr.preflight_failure(out), qr.PreflightFailure("fmt", ["a/b.charmi"], [], False))
+
+    def test_style_lint_baseline_rows_name_their_file(self):
+        out = ("style-lint: tools/style-lint-baseline.tsv: `r\tcharmc/src/a.charmi\tx\t3` is stale\n"
+               "style-lint: FAIL: 1 new finding(s)\npreflight: FAIL: lint (run `./x lint`)\n")
+        self.assertEqual(qr.preflight_failure(out).files, ["charmc/src/a.charmi"])
+
+    def test_ratchet_names_the_decision_citation_file_and_new_offenders(self):
+        out = ("ratchet: decision citations: std/x.charmi rose 1 -> 2 (find them)\n"
+               "ratchet: files over 900 lines rose 3 -> 4: new charmc/src/big.charmi\n"
+               "ratchet: FAIL; lower the counts\npreflight: FAIL: lint (run `./x lint`)\n")
+        self.assertEqual(qr.preflight_failure(out),
+                         qr.PreflightFailure("ratchet", ["std/x.charmi", "charmc/src/big.charmi"], [], False))
+
+    def test_a_lint_test_failure_names_no_file(self):
+        out = "lint: FAIL docs: test_x (mod.Class); fix: do it\npreflight: FAIL: lint (run `./x lint`)\n"
+        self.assertEqual(qr.preflight_failure(out), qr.PreflightFailure("lint", [], [], False))
+
+    def test_defer_let_scratch_trailer_and_seed(self):
+        defer = "preflight: FAIL: unconverted `var x = ..; defer x.deinit()` in std/a.charmi, std/b.charmi\n  fix: x\n"
+        self.assertEqual(qr.preflight_failure(defer).files, ["std/a.charmi", "std/b.charmi"])
+        scratch = "preflight: FAIL: tracked files under scratch/ (remove with `git rm`):\n  scratch/a.md\n  scratch/b/c\n"
+        self.assertEqual(qr.preflight_failure(scratch), qr.PreflightFailure("scratch", ["scratch/a.md", "scratch/b/c"], [], False))
+        trailer = "preflight: FAIL: 2 commit(s) carry a Claude-Session trailer (abc1234 def56789): strip it\n"
+        self.assertEqual(qr.preflight_failure(trailer).commits, ["abc1234", "def56789"])
+        seed = ("error: x\n  --> std/net/q.charmi:12:3\npreflight: FAIL: charmc/ or std/ uses a construct newer than "
+                "the frozen Wasm seed\n")
+        self.assertEqual(qr.preflight_failure(seed).files, ["std/net/q.charmi"])
+
+    def test_anything_else_is_not_a_preflight_red(self):
+        self.assertEqual(qr.preflight_failure("VERIFY full=1\nFAIL: test_x"), qr.PreflightFailure("", [], [], False))
+
+    def test_the_formats_the_checks_print_are_still_parsed(self):
+        """A message change in style_lint, lint or session_trailer must break a test here, not silently attribution."""
+        import lint
+        import session_trailer
+        import style_lint
+        finding = style_lint.Finding("cognitive-complexity", "charmc/src/x.charmi", 7, "f")
+        out = style_lint.describe(finding) + "\nstyle-lint: FAIL: 1 new finding(s)\npreflight: FAIL: lint (run `./x lint`)"
+        self.assertEqual(qr.preflight_failure(out).files, ["charmc/src/x.charmi"])
+        check = lint.LINT_CHECKS[0]
+        failure = lint.failure_line(lint.LintResult(check, False, "test_x (m.C)", []))
+        self.assertEqual(qr.preflight_failure(failure + "\npreflight: FAIL: lint (run `./x lint`)").check, "lint")
+        trailer = f"preflight: FAIL: {session_trailer.refusal(['abc1234'])}"
+        self.assertEqual(qr.preflight_failure(trailer).commits, ["abc1234"])
+
+
+class PreflightAttributionTest(QueueRepo, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.set_evict(True)
+
+    def test_an_fmt_only_red_is_formatted_on_integ_and_the_train_goes_on(self):
+        for lane, name, text in (("a", "a.txt", "a"), ("b", "fmt-bad", "unformatted\n"), ("c", "c.txt", "c")):
+            self.commit(lane, name, text)
+            self.add(lane)
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
+        self.assertRegex(self.events(), r" AUTOFMT preflight: reformatted 1 file\(s\) on origin/integ at [0-9a-f]+: fmt-bad \(b\)")
+        for word in (" PROBE ", " BISECT ", " EVICTED "):
+            self.assertNotIn(word, self.events())
+        self.assertEqual(self.steps.calls.count("preflight"), 2)
+        self.assertEqual(self.master_text("fmt-bad"), "formatted")
+        self.assertIn("integ: charmi fmt", git(self.main, "log", "--format=%s", "origin/master"))
+        record = next(n for n in os.listdir(qr.state("landed")) if n.endswith("-b.json"))
+        with open(os.path.join(qr.state("landed"), record), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["autofmt"], ["fmt-bad"])
+
+    def test_autofmt_runs_once_per_tree_then_the_lane_is_evicted_by_file(self):
+        self.steps.fmt_noop = True
+        self.commit("b", "fmt-bad", "unformatted\n")
+        self.add("b")
+        self.run_queue(once=True)
+        self.assertIn(" AUTOFMT failed", self.events())
+        self.assertRegex(self.events(), r" EVICTED b preflight \(file: fmt-bad\) ")
+        self.assertEqual(self.lanes("needs-author"), ["b"])
+
+    def test_a_syntax_error_is_the_lanes_to_fix_not_autoformatted(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("b", "fmt-syntax", "x")
+        self.add("a")
+        self.add("b")
+        self.run_queue(once=True)
+        self.assertNotIn("AUTOFMT", self.events())
+        self.assertNotIn("fmt", self.steps.calls)
+        self.assertRegex(self.events(), r" EVICTED b preflight \(file: fmt-syntax\) ")
+        self.assertEqual((self.lanes("landed"), self.steps.probe_count), (["a"], 0))
+
+    def test_a_style_lint_red_in_one_lanes_file_evicts_it_without_probes(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("b", "style-bad", "bad\n")
+        self.add("a")
+        self.add("b")
+        self.run_queue(once=True)
+        self.assertRegex(self.events(), r" ATTRIBUTE preflight\[style-lint\] red: style-bad is touched only by b\n")
+        self.assertRegex(self.events(), r" EVICTED b preflight \(file: style-bad\) ")
+        self.assertEqual((self.steps.probe_count, self.lanes("landed")), (0, ["a"]))
+
+    def test_two_lanes_touching_the_file_make_it_ambiguous_and_the_probe_finds_the_culprit(self):
+        base = "l1\nl2\nl3\nl4\nl5\n"
+        self.commit("master", "style-bad", base, branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.commit("a", "style-bad", "bad\nl2\nl3\nl4\nl5\n")
+        self.commit("b", "style-bad", "l1\nl2\nl3\nl4\nl5x\n")
+        self.add("a")
+        self.add("b")
+        self.run_queue(once=True)
+        self.assertIn(" ATTRIBUTE preflight[style-lint] ambiguous: style-bad touched by a, b: bisecting\n", self.events())
+        self.assertIn(" PROBE preflight[lint] on master + a\n", self.events())
+        self.assertRegex(self.events(), r" EVICTED a preflight ")
+        self.assertEqual(self.lanes("landed"), ["b"])
+
+    def test_a_lane_changing_the_rules_makes_the_attribution_bisect(self):
+        self.commit("b", "style-bad", "bad\n")
+        self.commit("c", "charmc/src/fmt/x.charmi", "x")
+        self.add("b")
+        self.add("c")
+        self.run_queue(once=True)
+        self.assertIn(" ATTRIBUTE preflight[style-lint] lane c changes the rules: bisecting\n", self.events())
+        self.assertRegex(self.events(), r" EVICTED b preflight ")
+        self.assertNotRegex(self.events(), r" EVICTED b preflight \(file:")
+
+    def test_a_file_no_lane_touches_bisects_and_a_red_master_evicts_nobody(self):
+        self.commit("master", "style-bad", "bad\n", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.commit("a", "a.txt", "a")
+        self.add("a")
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertIn(" ATTRIBUTE preflight[style-lint] ambiguous: style-bad touched by no lane: bisecting\n", self.events())
+        self.assertNotIn(" EVICTED ", self.events())
+
+    def test_probes_after_a_fileless_lint_red_ask_only_the_lint_check(self):
+        self.commit("a", "a.txt", "a")
+        self.commit("b", "lint-nofile", "x")
+        self.add("a")
+        self.add("b")
+        self.run_queue(once=True)
+        self.assertIn(" ATTRIBUTE preflight[lint] red names no file: bisecting\n", self.events())
+        self.assertIn(" PROBE preflight[lint] on master + a\n", self.events())
+        self.assertGreaterEqual(self.steps.calls.count("preflight:lint"), 2)  # every probe asks --only lint
+        self.assertEqual(self.steps.calls.count("preflight"), 2)  # the train's run and its re-run after the eviction
+        self.assertEqual((self.lanes("needs-author"), self.lanes("landed")), (["b"], ["a"]))
+
+    def test_more_than_autofmt_max_files_are_the_lanes_to_fix(self):
+        self.commit("a", "a.txt", "a")
+        for i in range(qr.AUTOFMT_MAX + 1):
+            self.commit("a", f"fmt-bad{i}", "unformatted\n", branch_from="a" if i else "master")
+        self.add("a")
+        self.run_queue(once=True)
+        self.assertNotIn("AUTOFMT", self.events())
+        self.assertNotIn("fmt", self.steps.calls)
