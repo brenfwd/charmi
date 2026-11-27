@@ -1,7 +1,6 @@
 // sema/casts: `as`, `@bit_cast` and vector casts (
 // The bootstrap sema.py `check_cast` .. `check_scalar_cast`, `check_bit_cast`,
 // `vector_cast`; spec 5.2, 3.6).
-// Integer constants are temporary i128s (sema/temp8kb.charmi).
 
 import diagnostics
 import diagnostics.Abort
@@ -31,6 +30,7 @@ import sema.ct_for_support
 import sema.distinct
 import sema.expr
 import sema.fnbody
+import sema.fold
 import sema.hir
 import sema.hir.ExprId as HId
 import sema.hir.HExprKind
@@ -61,7 +61,6 @@ import sema.types_variants.variant_discr
 import sema.types_variants.variant_payload
 import sema.vecops
 import sema.vectors
-import support.fbits
 import support.ids
 import support.ids.TypeId
 
@@ -74,7 +73,7 @@ fn is_float(ck: &mut Checker, ty: TypeId) bool { core.is_float(&ck.ts, ty) }
 /// A float constant converted to `target` (the `float_lit_to`
 /// takes its TEMP `Body`; this rounds without its T0401).
 fn float_lit_to(ck: &mut Checker, v: f64, target: TypeId, sp: Span) Abort!HId {
-    let r = fold_float(&mut ck.ts, ast.Op.Add, v, 0.0, target)
+    let r = fold.round_float(v, float_bits(ck, target))
     mk_float(ck, target, sp, r)
 }
 
@@ -123,18 +122,17 @@ pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.
     let is_char = is_char_lit(ck, h)
     if is_comptime_int(src) or is_char {
         if (int_info(&mut ck.ts, target), int_lit(ck, h)) is (Some(_), Some(v)) {
-            if not int_fits(&mut ck.ts, target, v) {
+            if not int_val_fits(&mut ck.ts, target, v) {
                 if is_char {
                     say(ck, (if src == types.U8 { "byte" } else { "character" }))?
                     say(ck, " literal ")?
-                    let cv = u32.try_from(v) ?? 0
-                    core.char_text(cv, &mut ck.reports.buf)?
+                    core.char_text(char_code(v), &mut ck.reports.buf)?
                     say(ck, " (")?
-                    vecops.say_i128(ck, v)?
+                    say_int_val(ck, v)?
                     say(ck, ")")?
                 } else {
                     say(ck, "integer ")?
-                    vecops.say_i128(ck, v)?
+                    say_int_val(ck, v)?
                 }
                 say(ck, " does not fit in `")?
                 say_ty_plain(ck, target)?
@@ -151,13 +149,13 @@ pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.
                 )?
                 control.error(ck, "T0401", m, sp, l, help)?
             }
-            return mk_int(ck, target, sp, v)
+            return mk_int_val(ck, target, sp, v)
         }
         if is_float(ck, target) and int_lit(ck, h) is Some(v) {
-            let f = i2f(v)
+            let f = int_val_to_f64(v)
             if not int_exact_in_float(v, float_bits(ck, target)) {
                 say(ck, "integer ")?
-                vecops.say_i128(ck, v)?
+                say_int_val(ck, v)?
                 say(ck, " cannot be represented exactly in `")?
                 say_ty_plain(ck, target)?
                 say(ck, "`")?
@@ -227,7 +225,7 @@ fn mk_cast(ck: &mut Checker, target: TypeId, sp: Span, h: HId) Abort!HId {
 /// True when `h` is an integer literal below zero (`-1 as usize` is T0402).
 fn neg_lit(ck: &mut Checker, h: HId) bool {
     match int_lit(ck, h) {
-        Some(v) => v < 0,
+        Some(v) => v.neg and v.mag != 0,
         None => false,
     }
 }
@@ -291,7 +289,7 @@ pub fn check_scalar_cast(
             return expr.err_expr(&mut ck.hir, sp)
         }
         if int_lit(ck, h) is Some(v) {
-            return mk_int(ck, target, sp, v)
+            return mk_int_val(ck, target, sp, v)
         }
         if float_lit(ck, h) is Some(v) {
             return mk_float(ck, target, sp, v)
@@ -316,7 +314,7 @@ pub fn check_scalar_cast(
         if not wid and ss and not tsg and tb >= sb and not neg_lit(ck, h) {
             // A signed value into an unsigned type at least as wide is exact
             // when it is not negative: range analysis proves it (P0002).
-            if int_lit(ck, h) is Some(v) { return mk_int(ck, target, sp, v) }
+            if int_lit(ck, h) is Some(v) { return mk_int_val(ck, target, sp, v) }
             return coerce.mk_coerce(ck, target, sp, h, "nonneg", true)
         }
         if not wid {
@@ -340,7 +338,7 @@ pub fn check_scalar_cast(
             )
         }
         if int_lit(ck, h) is Some(v) {
-            return mk_int(ck, target, sp, v)
+            return mk_int_val(ck, target, sp, v)
         }
         return mk_cast(ck, target, sp, h)
     }
@@ -375,7 +373,7 @@ pub fn check_scalar_cast(
             )
         }
         if int_lit(ck, h) is Some(v) {
-            return mk_float(ck, target, sp, i2f(v))
+            return mk_float(ck, target, sp, int_val_to_f64(v))
         }
         return mk_cast(ck, target, sp, h)
     }
@@ -684,12 +682,12 @@ pub fn err(ck: &mut Checker, code: []u8, msg: Text, sp: Span, label: []u8, help:
     control.error(ck, code, msg, sp, l, help)
 }
 
-/// The value of an `HIntLit` (an `i128`, not a big integer).
-pub fn int_lit(ck: &mut Checker, h: HId) ?i128 {
+/// The signed-magnitude value of an `HIntLit` (not a big integer).
+pub fn int_lit(ck: &mut Checker, h: HId) ?IntVal {
     if ck.hir.big_lit(h).is_some() { return None }
     let x = ck.hir.expr(h) ?? return None
     match x.kind {
-        HExprKind.IntLit(l) => Some(iv(l.value)),
+        HExprKind.IntLit(l) => Some(l.value),
         _ => None,
     }
 }
@@ -718,8 +716,12 @@ pub fn bool_lit(ck: &mut Checker, h: HId) ?bool {
     }
 }
 
+pub fn mk_int_val(ck: &mut Checker, t: TypeId, sp: Span, v: IntVal) Abort!HId {
+    ck.hir.add_expr(t, sp, HExprKind.IntLit(hir.HIntLit { value: v, is_char: false }))
+}
+
 pub fn mk_int(ck: &mut Checker, t: TypeId, sp: Span, v: i128) Abort!HId {
-    ck.hir.add_expr(t, sp, HExprKind.IntLit(hir.HIntLit { value: vi(v), is_char: false }))
+    mk_int_val(ck, t, sp, vi(v))
 }
 
 pub fn mk_float(ck: &mut Checker, t: TypeId, sp: Span, v: f64) Abort!HId {
@@ -731,9 +733,47 @@ pub fn mk_coerce(ck: &mut Checker, t: TypeId, sp: Span, h: HId, kind: []u8) Abor
     ck.hir.add_expr(t, sp, HExprKind.Coerce(hir.HCoerce { expr: h, kind: k, checked: false }))
 }
 
+pub fn int_val_fits(ts: &mut Types, t: TypeId, v: IntVal) bool {
+    if not core.is_int(ts, t) { return true }
+    int_contains(ts, t, types.Bound { neg: v.neg, mag: v.mag })
+}
+
 pub fn int_fits(ts: &mut Types, t: TypeId, v: i128) bool {
     if not core.is_int(ts, t) { return true }
     int_contains(ts, t, bound(v))
+}
+
+/// Formats `v` into `ck.reports.buf` without narrowing through `i128`.
+pub fn say_int_val(ck: &mut Checker, v: IntVal) Abort!void {
+    put_bound(&mut ck.reports.buf, types.Bound { neg: v.neg, mag: v.mag })
+}
+
+/// True when `a > b` in signed-magnitude order.
+pub fn int_val_gt(a: IntVal, b: IntVal) bool {
+    let an = a.neg and a.mag != 0
+    let bn = b.neg and b.mag != 0
+    if an != bn { return not an }
+    if an { a.mag < b.mag } else { a.mag > b.mag }
+}
+
+/// True when `v >= n` as an unsigned length/bound (`v` non-negative).
+pub fn int_val_ge_u64(v: IntVal, n: u64) bool { not v.neg and v.mag >= (n as u128) }
+
+/// True when `h` is the integer literal `0`.
+pub fn is_zero_lit(ck: &mut Checker, h: HId) bool {
+    match int_lit(ck, h) {
+        Some(v) => not v.neg and v.mag == 0,
+        None => false,
+    }
+}
+
+/// True when slice bounds `a..b` are outside `0..=length`.
+pub fn slice_bounds_oob(a: IntVal, b: IntVal, length: u64) bool {
+    a.neg or int_val_gt(a, b) or (not b.neg and b.mag > (length as u128))
+}
+
+fn char_code(v: IntVal) u32 {
+    if not v.neg and v.mag <= (u32.MAX as u128) { v.mag.truncate(u32) } else { 0 }
 }
 
 /// `range_text(ty)`: `lo..=hi`.
@@ -759,43 +799,27 @@ pub fn is_enum(ck: &mut Checker, t: TypeId) bool {
 // `t.bits` of a float type.
 pub fn float_bits(ck: &mut Checker, t: TypeId) u32 { if is_f32(&ck.ts, t) { 32 } else { 64 } }
 
-// `round_float(fold_float(op, a, b), ty)`.
-pub fn fold_float(ts: &mut Types, op: ast.Op, a: f64, b: f64, t: TypeId) f64 {
-    let v = match op {
-        ast.Op.Add => a + b,
-        ast.Op.Sub => a - b,
-        ast.Op.Mul => a * b,
-        _ => a / b,
-    }
-    if is_f32(ts, t) { fbits.f32_round(v, fbits.NanPolicy.Quiet) } else { v }
-}
-
-/// `float(v)` (summed from 32-bit chunks; may round twice).
 /// The integer `v` is exactly representable in a float of `bits` bits:
 /// its odd part fits the significand (24 bits for `f32`, 53 for `f64`).
-pub fn int_exact_in_float(v: i128, bits: u32) bool {
-    var m: u128 = if v < 0 { (0 -% v).truncate(u128) } else { v.truncate(u128) }
+pub fn int_exact_in_float(v: IntVal, bits: u32) bool {
+    var m = v.mag
     if m == 0 { return true }
     while m & 1 == 0 { m = m >> 1 }
     let p: u32 = if bits == 32 { 24 } else { 53 }
     m < ((1 as u128) << p)
 }
 
-pub fn i2f(v: i128) f64 {
-    let neg = v < 0
-    let m: u128 = if neg { (0 -% v).truncate(u128) } else { v.truncate(u128) }
+/// `float(v)` (summed from 32-bit chunks; may round twice).
+pub fn int_val_to_f64(v: IntVal) f64 {
     var f: f64 = 0.0
     for k in 0u32..4 {
-        let part = (m >> ((3 -% k) *% 32)).truncate(u32)
+        let part = (v.mag >> ((3 -% k) *% 32)).truncate(u32)
         f = f * 4294967296.0 + (part as f64)
     }
-    if neg { -f } else { f }
+    if v.neg { -f } else { f }
 }
 
-pub fn iv(v: IntVal) i128 {
-    let m = v.mag.truncate(i128)
-    if v.neg { 0 -% m } else { m }
-}
+pub fn i2f(v: i128) f64 { int_val_to_f64(vi(v)) }
 
 pub fn vi(v: i128) IntVal {
     if v < 0 {

@@ -20,10 +20,10 @@ import std.fiber.Conn
 import std.fiber.InboxReceiver
 import std.fiber.JoinHandle
 import std.fiber.Listener
-import std.fs.path.extension
-import std.heap
+import std.http.cookie
+import std.http.cookie.Cookie
+import std.http.guard
 import std.http.options
-import std.http.options.BUSY_RESPONSE
 import std.http.options.BUSY_RETRY_AFTER
 import std.http.options.BUSY_SSE_BODY
 import std.http.options.Guard
@@ -32,13 +32,13 @@ import std.http.param
 import std.http.param.Params
 import std.http.parse
 import std.http.parse.BodyKind
-import std.http.parse.ChunkScan
-import std.http.parse.Chunked
 import std.http.parse.Head
 import std.http.parse.Limits
 import std.http.parse.Parsed
 import std.http.path_check
 import std.http.status
+import std.http.wire
+import std.http.wire.Got
 import std.io
 import std.io.IoError
 import std.json
@@ -128,6 +128,9 @@ pub const Request = struct {
 
     /// The value of the first header field called `name` (any case).
     pub fn header(self: &Self, name: []u8) ?[]u8 { self.head.header(name) }
+
+    /// The value of the first cookie called `name` across all `Cookie` header fields.
+    pub fn cookie(self: &Self, @noescape name: []u8) ?[]u8 { cookie.find(&self.head, name) }
 
     /// The address of the connection's other end (None if the socket could not say).  Behind a proxy on the same
     /// machine (`tailscale serve`, Caddy) it is the proxy's, a loopback address; see `web.tailscale_login`.
@@ -231,13 +234,49 @@ pub const Response = struct {
 
     /// Adds a header field.  `Content-Length`, `Transfer-Encoding` and `Connection` are the server's.
     pub fn header(self: &mut Self, name: []u8, value: []u8) &mut Self {
-        if not valid_field(name, value) or reserved_field(name) {
+        if not valid_field(name, value) or param.reserved_field(name) {
             self.broken = true
             return self
         }
         if parse.eq_ignore_case(name, "content-type") { self.typed = true }
         self.push_field(name, value)
         self
+    }
+
+    /// Adds a `Set-Cookie` header field (rejecting CR/LF/`;`/control injection in attributes).
+    pub fn set_cookie(self: &mut Self, c: Cookie) void {
+        defer var buf = List(u8).init(self.alloc)
+        if not cookie.format_set_cookie(&c, &mut buf) {
+            self.broken = true
+            return
+        }
+        self.push_field("Set-Cookie", buf.as_slice())
+    }
+
+    /// Clears cookie `name` (`Path=/; Max-Age=0; HttpOnly; SameSite=Lax`, plus `Secure` when `secure`).
+    pub fn clear_cookie(self: &mut Self, @noescape name: []u8, secure: bool) void {
+        self.set_cookie(Cookie { name: name, value: "", max_age: Some(0), secure: secure })
+    }
+
+    /// Redirects to `location` with 303 See Other (rejecting CR/LF/control injection).
+    pub fn redirect(self: &mut Self, @noescape location: []u8) void {
+        self.redirect_with(303, location)
+    }
+
+    /// Redirects to `location` with a 3xx `status` (rejecting non-3xx or CR/LF/control injection).
+    pub fn redirect_with(self: &mut Self, status: u16, @noescape location: []u8) void {
+        if status < 300 or status > 399 or not cookie.valid_redirect_location(location) {
+            self.broken = true
+            return
+        }
+        self.code = status
+        self.body.clear()
+        self.push_field("Location", location)
+    }
+
+    /// True when a guard or handler has already set a non-default status, body, stream, or error.
+    pub(package) fn answered(self: &Self) bool {
+        self.phase != Phase.Pending or self.code != 200 or self.body.len() > 0 or self.broken
     }
 
     /// `s` as `text/plain; charset=utf-8`.
@@ -303,7 +342,7 @@ pub const Response = struct {
         if req.header("if-none-match") is Some(want) and param.etag_listed(&e, want) {
             return self.not_modified()
         }
-        self.bytes(content_type_of(e.path), e.bytes)
+        self.bytes(param.content_type_of(e.path), e.bytes)
     }
 
     /// 304 Not Modified, with no body: the client's cached copy (its `If-None-Match` named this ETag) is current.
@@ -326,7 +365,7 @@ pub const Response = struct {
         self.streaming = true
         self.phase = Phase.Streaming
         self.body.clear()
-        let head = render_head(
+        let head = wire.render_head(
             self.alloc,
             self.code,
             self.fields.as_slice(),
@@ -394,6 +433,8 @@ pub const Response = struct {
     }
 
     // Answers a handler's error: its status and reason as text, unless the body was already under way.
+    // Preserves any `Set-Cookie` headers already added (e.g. a guard clearing an expired session cookie
+    // before returning `Err(Unauthorized)`).
     fn fail(self: &mut Self, code: u16) void {
         if self.phase == Phase.Streaming and stopped(&self.stop) {
             self.keep_alive = false  // a stream ended by the shutdown (`StreamError.Stopping`) ends cleanly
@@ -404,7 +445,12 @@ pub const Response = struct {
             self.phase = Phase.Ended  // a chunked body never ended: the client sees a truncated message
             return
         }
+        defer var cookies = List(u8).init(self.alloc)
+        wire.collect_set_cookies(self.fields.as_slice(), &mut cookies)
         self.reset(code)
+        if cookies.len() > 0 and self.fields.extend_from_slice(cookies.as_slice()).is_err() {
+            self.broken = true
+        }
     }
 
     fn reset(self: &mut Self, code: u16) void {
@@ -438,7 +484,7 @@ pub const Response = struct {
                 }
                 self.phase = Phase.Ended
                 let no_body = self.code < 200 or self.code == 204 or self.code == 304
-                var out = render_head(
+                var out = wire.render_head(
                     self.alloc,
                     self.code,
                     self.fields.as_slice(),
@@ -507,11 +553,11 @@ pub const Sse = struct {
     /// saw as `Last-Event-ID` when it reconnects.  An id or a name with a CR or LF (or an id with a NUL) is
     /// `Io(Os(EINVAL))` and sends nothing.
     pub fn send_with_id(self: &mut Self, id: []u8, event: []u8, data: []u8) StreamError!void {
-        if has_line_break(event) or has_line_break(id) or mem.index_of(id, 0).is_some() {
+        if wire.has_line_break(event) or wire.has_line_break(id) or mem.index_of(id, 0).is_some() {
             return Err(StreamError.Io(IoError.Os(EINVAL)))
         }
         defer var ev = List(u8).init(self.res.alloc)
-        if format_event(&mut ev, id, event, data).is_err() {
+        if wire.format_event(&mut ev, id, event, data).is_err() {
             return Err(StreamError.Io(IoError.Os(ENOMEM)))
         }
         self.put(ev.as_slice())
@@ -537,7 +583,9 @@ pub const Sse = struct {
     }
 
     /// A comment line (`: text`), which clients ignore: a keep-alive through proxies that close idle streams.
+    /// Text containing a CR or LF is `Io(Os(EINVAL))` and sends nothing.
     pub fn comment(self: &mut Self, text: []u8) StreamError!void {
+        if wire.has_line_break(text) { return Err(StreamError.Io(IoError.Os(EINVAL))) }
         defer var ev = List(u8).init(self.res.alloc)
         if ev.extend_from_slice(": ").is_err() or
             ev.extend_from_slice(text).is_err() or
@@ -607,43 +655,6 @@ pub const StreamError = enum {
     }
 }
 
-fn has_line_break(s: []u8) bool { line_break(s).is_some() }
-
-// `id: id\nevent: name\ndata: line\n...\n\n` (a CR in the data is a line end too, as an SSE parser reads it).
-fn format_event(out: &mut List(u8), id: []u8, event: []u8, data: []u8) mem.AllocError!void {
-    if id.len > 0 {
-        out.extend_from_slice("id: ")?
-        out.extend_from_slice(id)?
-        out.push(b'\n')?
-    }
-    if event.len > 0 {
-        out.extend_from_slice("event: ")?
-        out.extend_from_slice(event)?
-        out.push(b'\n')?
-    }
-    var rest = data
-    loop {
-        let end = line_break(rest) ?? rest.len
-        out.extend_from_slice("data: ")?
-        out.extend_from_slice(rest.slice(0, end) ?? "")?
-        out.push(b'\n')?
-        if end >= rest.len { break }
-        var next = end +% 1
-        if *(rest.get(end) ?? &0) == b'\r' and *(rest.get(next) ?? &0) == b'\n' { next +%= 1 }
-        rest = rest.slice(next, rest.len) ?? ""
-        if rest.len == 0 { break }
-    }
-    out.push(b'\n')
-}
-
-fn line_break(s: []u8) ?usize {
-    for k in 0..s.len {
-        let c = *(s.get(k) ?? return None)
-        if c == b'\n' or c == b'\r' { return Some(k) }
-    }
-    None
-}
-
 const EINVAL: i32 = 22
 
 // Device or resource busy (the same on Linux and macOS): a stream past `Options.max_streams`.
@@ -651,97 +662,6 @@ const EBUSY: i32 = 16
 const ENOMEM: i32 = 12
 
 fn valid_field(name: []u8, value: []u8) bool { parse.valid_field(name, value) }
-
-fn reserved_field(name: []u8) bool {
-    parse.eq_ignore_case(name, "content-length") or
-        parse.eq_ignore_case(name, "transfer-encoding") or
-        parse.eq_ignore_case(name, "connection")
-}
-
-// The status line, the fields and the framing; `length` None: chunked.
-fn render_head(
-    alloc: Allocator,
-    code: u16,
-    fields: []u8,
-    length: ?usize,
-    keep_alive: bool,
-) IoError!List(u8) {
-    var out = List(u8).init(alloc)
-    if render_into(&mut out, code, fields, length, keep_alive).is_err() {
-        out.deinit()
-        return Err(IoError.Os(ENOMEM))
-    }
-    Ok(out)
-}
-
-// Whether the rendered `Name: value\r\n` lines `fields` carry a field called `name` (lower case).
-fn has_field(fields: []u8, name: []u8) bool {
-    var rest = fields
-    loop {
-        if rest.len == 0 { return false }
-        let eol = mem.index_of_slice(u8, rest, "\r\n") ?? rest.len
-        let line = rest.slice(0, eol) ?? ""
-        let colon = mem.index_of(line, b':') ?? line.len
-        if parse.eq_ignore_case(line.slice(0, colon) ?? "", name) { return true }
-        rest = rest.slice(eol +% 2, rest.len) ?? ""
-    }
-}
-
-fn render_into(
-    out: &mut List(u8),
-    code: u16,
-    fields: []u8,
-    length: ?usize,
-    keep_alive: bool,
-) mem.AllocError!void {
-    out.extend_from_slice("HTTP/1.1 ")?
-    parse.push_decimal(out, code as usize)?
-    out.push(b' ')?
-    out.extend_from_slice(reason(code))?
-    out.extend_from_slice("\r\n")?
-    out.extend_from_slice(fields)?
-    // Every answer forbids type sniffing, unless the handler set the field itself.
-    if not has_field(fields, "x-content-type-options") {
-        out.extend_from_slice("X-Content-Type-Options: nosniff\r\n")?
-    }
-    let no_body = code < 200 or code == 204 or code == 304
-    if not no_body {
-        match length {
-            Some(n) => {
-                out.extend_from_slice("Content-Length: ")?
-                parse.push_decimal(out, n)?
-                out.extend_from_slice("\r\n")?
-            },
-            None => out.extend_from_slice("Transfer-Encoding: chunked\r\n")?,
-        }
-    }
-    if not keep_alive { out.extend_from_slice("Connection: close\r\n")? }
-    out.extend_from_slice("\r\n")
-}
-
-// Content types by extension, for embedded files.
-fn content_type_of(path: []u8) []u8 {
-    match extension(path) ?? "" {
-        "html" => "text/html; charset=utf-8",
-        "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
-        "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json",
-        "webmanifest" => "application/manifest+json",
-        "txt" => "text/plain; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" => "image/jpeg",
-        "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "ico" => "image/x-icon",
-        "wasm" => "application/wasm",
-        "woff2" => "font/woff2",
-        _ => "application/octet-stream",
-    }
-}
 
 // ---- routes --------------------------------------------------------------------------------------------------
 
@@ -864,14 +784,15 @@ fn is_routes(comptime T: type) bool { T.kind_of == .Tuple }
 
 // The largest body the server or any route takes: what a request head may announce.
 fn widest_body(comptime R: type, comptime routes: R, server_limit: usize) usize {
+    comptime if guard.is_guarded(R) {
+        return widest_body(@type_of(routes.routes), routes.routes, server_limit)
+    } else comptime if not is_routes(R) {
+        return if routes.body_limit is Some(n) and n > server_limit { n } else { server_limit }
+    }
     var most = server_limit
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            most = widest_body(@type_of(r), r, most)
-        } else {
-            if r.body_limit is Some(n) and n > most { most = n }
-        }
+        most = widest_body(@type_of(r), r, most)
     }
     most
 }
@@ -893,16 +814,25 @@ fn matched_limit(
     scratch: &mut Params,
     server_limit: usize,
 ) ?usize {
+    comptime if guard.is_guarded(R) {
+        return matched_limit(
+            @type_of(routes.routes),
+            routes.routes,
+            method,
+            path,
+            scratch,
+            server_limit,
+        )
+    } else comptime if not is_routes(R) {
+        if match_path(routes.pattern, path, scratch) and method_matches(routes.method, method) {
+            return Some(routes.body_limit ?? server_limit)
+        }
+        return None
+    }
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            if matched_limit(@type_of(r), r, method, path, scratch, server_limit) is Some(n) {
-                return Some(n)
-            }
-        } else {
-            if match_path(r.pattern, path, scratch) and method_matches(r.method, method) {
-                return Some(r.body_limit ?? server_limit)
-            }
+        if matched_limit(@type_of(r), r, method, path, scratch, server_limit) is Some(n) {
+            return Some(n)
         }
     }
     None
@@ -930,84 +860,116 @@ fn run_handler(
     }
 }
 
-// Runs the first route that matches; 405 (with `Allow`) when only the method is wrong, else 404.  The request
-// guard first (std.http.options): 421 for a Host the server does not answer to, 403 for a cross-origin write.
-fn dispatch(
-    comptime S: type,
-    state: &S,
-    comptime R: type,
-    comptime routes: R,
-    req: &mut Request,
-    res: &mut Response,
-    opts: &Options,
-    guard: &Guard,
-) void {
-    let host = req.head.header("host")
-    if not options.host_allowed(opts, host) {
-        guard.refused_host(host ?? "", opts.host_lists_full)
-        res.reset(421)
-        return
-    }
-    if takes(R, routes, Some(req.head.method), req.path) {
-        _ = run_first(S, state, R, routes, req, res, opts)
-    } else if takes(R, routes, None, req.path) {
-        defer var allow = List(u8).init(res.alloc)
-        allowed_methods(R, routes, req, &mut allow)
-        res.reset(405)
-        _ = res.header("Allow", allow.as_slice())
-    } else {
-        res.reset(404)
-    }
-}
-
 // Whether a route of `R` takes a request for `method` (None: any method) and `path`.
 fn takes(comptime R: type, comptime routes: R, method: ?[]u8, path: []u8) bool {
-    var scratch = Params.none()
+    comptime if guard.is_guarded(R) {
+        return takes(@type_of(routes.routes), routes.routes, method, path)
+    } else comptime if not is_routes(R) {
+        var scratch = Params.none()
+        let method_ok = match method {
+            Some(m) => method_matches(routes.method, m),
+            None => true,
+        }
+        return method_ok and match_path(routes.pattern, path, &mut scratch)
+    }
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            if takes(@type_of(r), r, method, path) { return true }
-        } else {
-            let method_ok = match method {
-                Some(m) => method_matches(r.method, m),
-                None => true,
-            }
-            if method_ok and match_path(r.pattern, path, &mut scratch) { return true }
+        if takes(@type_of(r), r, method, path) { return true }
+    }
+    false
+}
+
+// Whether the first matching route checks Origin for cross-origin writes.
+fn route_checks_origin(comptime R: type, comptime routes: R, method: []u8, path: []u8) bool {
+    comptime if guard.is_guarded(R) {
+        return route_checks_origin(@type_of(routes.routes), routes.routes, method, path)
+    } else comptime if not is_routes(R) {
+        var scratch = Params.none()
+        if match_path(routes.pattern, path, &mut scratch) and
+            method_matches(routes.method, method) {
+            return routes.checks_origin
+        }
+        return false
+    }
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        if takes(@type_of(r), r, Some(method), path) {
+            return route_checks_origin(@type_of(r), r, method, path)
         }
     }
     false
 }
 
-// Runs the first route of `R` that matches the path and the method; whether one ran.
-fn run_first(
+// Runs all enclosing `http.guard` checks for the first matching route before the body is read; returns true if
+// a guard rejected or answered the request.
+fn run_guards(
     comptime S: type,
     state: &S,
     comptime R: type,
     comptime routes: R,
     req: &mut Request,
     res: &mut Response,
-    opts: &Options,
 ) bool {
+    comptime if guard.is_guarded(R) {
+        if not takes(@type_of(routes.routes), routes.routes, Some(req.head.method), req.path) {
+            return false
+        }
+        let r = guard.run_check(
+            S,
+            state,
+            @type_of(routes.check),
+            routes.check,
+            Request,
+            req,
+            Response,
+            res,
+        )
+        if r is Err(e) {
+            res.fail(status_of(&e))
+            return true
+        }
+        if res.answered() { return true }
+        return run_guards(S, state, @type_of(routes.routes), routes.routes, req, res)
+    } else comptime if not is_routes(R) {
+        return false
+    }
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            // Into the nested tuple only when a route of it takes the request, and no further: the call lends
-            // `req` and `res`, which a state holding references would keep borrowed for the next iteration.
-            if takes(@type_of(r), r, Some(req.head.method), req.path) {
-                return run_first(S, state, @type_of(r), r, req, res, opts)
-            }
-        } else {
-            if match_path(r.pattern, req.path, &mut req.params) and
-                method_matches(r.method, req.head.method) {
-                if r.checks_origin and
-                    opts.check_origin and
-                    options.is_cross_origin_write(&req.head) {
-                    res.reset(403)
-                    return true
-                }
-                run_handler(S, state, @type_of(r.handler), r.handler, req, res)
-                return true
-            }
+        if takes(@type_of(r), r, Some(req.head.method), req.path) {
+            return run_guards(S, state, @type_of(r), r, req, res)
+        }
+    }
+    false
+}
+
+// Runs the first matching route's handler (Host, 404/405, CSRF, and guards already passed at header-complete).
+fn run_handler_first(
+    comptime S: type,
+    state: &S,
+    comptime R: type,
+    comptime routes: R,
+    req: &mut Request,
+    res: &mut Response,
+) bool {
+    comptime if guard.is_guarded(R) {
+        if not takes(@type_of(routes.routes), routes.routes, Some(req.head.method), req.path) {
+            return false
+        }
+        return run_handler_first(S, state, @type_of(routes.routes), routes.routes, req, res)
+    } else comptime if not is_routes(R) {
+        if match_path(routes.pattern, req.path, &mut req.params) and
+            method_matches(routes.method, req.head.method) {
+            run_handler(S, state, @type_of(routes.handler), routes.handler, req, res)
+            return true
+        }
+        return false
+    }
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        // Into a nested route group only when a route of it takes the request, and no further: the call lends
+        // `req` and `res`, which a state holding references would keep borrowed for the next iteration.
+        if takes(@type_of(r), r, Some(req.head.method), req.path) {
+            return run_handler_first(S, state, @type_of(r), r, req, res)
         }
     }
     false
@@ -1020,17 +982,20 @@ fn allowed_methods(
     req: &mut Request,
     allow: &mut List(u8),
 ) void {
+    comptime if guard.is_guarded(R) {
+        allowed_methods(@type_of(routes.routes), routes.routes, req, allow)
+        return
+    } else comptime if not is_routes(R) {
+        if match_path(routes.pattern, req.path, &mut req.params) {
+            if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
+            _ = allow.extend_from_slice(routes.method)
+            if routes.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
+        }
+        return
+    }
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        comptime if is_routes(@type_of(r)) {
-            allowed_methods(@type_of(r), r, req, allow)
-        } else {
-            if match_path(r.pattern, req.path, &mut req.params) {
-                if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
-                _ = allow.extend_from_slice(r.method)
-                if r.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
-            }
-        }
+        allowed_methods(@type_of(r), r, req, allow)
     }
 }
 
@@ -1095,9 +1060,9 @@ pub const Server = linear struct {
                         Ok(a) => a,
                         Err(_) => continue,
                     }
-                    reap(&mut conns)
+                    wire.reap(&mut conns)
                     if conns.len() >= opts.max_connections {
-                        turn_away(accepted)
+                        wire.turn_away(accepted)
                         continue
                     }
                     let serve = fn |state, accepted, stop, &opts, &streams, &guard, alloc| () {
@@ -1166,31 +1131,20 @@ pub fn NoTask(comptime S: type) type {
 // Whether the server's stop channel is sealed.
 fn stopped(stop: &Consumer(u8)) bool { stop.try_recv() is Err(RecvError.Closed) }
 
-// Joins the connections that have ended.
-fn reap(conns: &mut List(JoinHandle(void))) void {
-    var k: usize = 0
-    while k < conns.len() {
-        let done = match conns.get(k) {
-            Some(h) => h.is_finished(),
-            None => false,
-        }
-        if done {
-            if conns.swap_remove(k) is Some(h) { h.join() }
-        } else {
-            k +%= 1
-        }
-    }
+// What reading a request head came to.
+const HeadGot = enum {
+    // Head parsed: (head_len, body_kind, expect_100, body_max).
+    Done(usize, BodyKind, bool, usize),
+    Reject(u16),
+    Gone,
 }
 
-// What reading a request came to.
-const Got = enum {
-    // A whole request: the head is `buf[0..head_len]`, the message `buf[0..used]`; a chunked body was decoded
-    // into the connection's body list.
-    Request(usize, usize),
-    // A rule or a limit was broken: answer with this status and close.
-    Reject(u16),
-    // The client closed, timed out or failed: close quietly.
-    Gone,
+// Outcome of pre-body checks (Host, 404/405, CSRF, route guards).
+const Preflight = enum {
+    // Passed: read body and run handler.
+    ReadBody,
+    // Already answered (421/404/405/403/401/redirect): bool is whether the connection stays open.
+    Done(bool),
 }
 
 fn serve_conn(
@@ -1210,41 +1164,233 @@ fn serve_conn(
     let peer = conn.inner().peer_addr().ok()
     defer var buf = List(u8).init(alloc)
     defer var decoded = List(u8).init(alloc)
-    // A head may announce the largest body of any route; `read_request` holds each to its own route's limit.
+    // A head may announce the largest body of any route; `wire.read_body` holds each to its own route's limit.
     var wide = opts.limits
     wide.body = widest_body(R, routes, opts.limits.body)
     loop {
-        if buf.len() == 0 and not wait_request(&mut conn, stop, opts) { return }
-        let got = read_request(R, routes, &mut conn, &mut buf, &mut decoded, &wide, opts)
-        let (head_len, used) = match got {
-            Got.Request(h, u) => (h, u),
-            Got.Reject(code) => {
-                let _ = reject(&mut conn, code)
-                return
-            },
-            Got.Gone => return,
-        }
-        let keep = exchange(
+        if buf.len() == 0 and not wire.wait_request(&mut conn, stop, opts) { return }
+        if not serve_one(
             S,
             state,
             R,
             routes,
             &mut conn,
             peer,
-            &buf,
-            &decoded,
-            head_len,
-            used,
+            &mut buf,
+            &mut decoded,
             stop,
             &wide,
             opts,
             streams,
             guard,
             alloc,
-        )
-        if not keep { return }
-        parse.drop_front(&mut buf, used)
+        ) {
+            return
+        }
     }
+}
+
+// Handles one HTTP/1.1 request on `conn`; returns whether the connection stays open.
+fn serve_one(
+    comptime S: type,
+    state: &S,
+    comptime R: type,
+    comptime routes: R,
+    conn: &mut Conn,
+    peer: ?net.SocketAddr,
+    buf: &mut List(u8),
+    decoded: &mut List(u8),
+    stop: &Consumer(u8),
+    wide: &Limits,
+    opts: &Options,
+    streams: &StreamSlots,
+    guard: &Guard,
+    alloc: Allocator,
+) bool {
+    let (head_len, kind, expect, body_max) = match read_head(R, routes, conn, buf, wide, opts) {
+        HeadGot.Done(h, k, e, m) => (h, k, e, m),
+        HeadGot.Reject(code) => {
+            let _ = wire.reject(conn, code)
+            return false
+        },
+        HeadGot.Gone => return false,
+    }
+    // Run Host, route match, CSRF, and route guards on headers BEFORE sending `100 Continue` or reading body.
+    match preflight_head(
+        S,
+        state,
+        R,
+        routes,
+        conn,
+        peer,
+        buf,
+        kind,
+        stop,
+        wide,
+        opts,
+        streams,
+        guard,
+        alloc,
+    ) {
+        Preflight.Done(keep) => {
+            if keep { parse.drop_front(buf, head_len) }
+            return keep
+        },
+        Preflight.ReadBody => {},
+    }
+    let got = wire.read_body(conn, buf, decoded, head_len, kind, expect, body_max, wide, opts)
+    let (hlen, used) = match got {
+        Got.Request(h, u) => (h, u),
+        Got.Reject(code) => {
+            let _ = wire.reject(conn, code)
+            return false
+        },
+        Got.Gone => return false,
+    }
+    let keep = exchange(
+        S,
+        state,
+        R,
+        routes,
+        conn,
+        peer,
+        buf,
+        decoded,
+        hlen,
+        used,
+        stop,
+        wide,
+        streams,
+        alloc,
+    )
+    if keep { parse.drop_front(buf, used) }
+    keep
+}
+
+fn build_req(
+    head: Head,
+    body: []u8,
+    peer: ?net.SocketAddr,
+    stop: &Consumer(u8),
+    alloc: Allocator,
+) Request {
+    let target = head.target
+    let qmark = mem.index_of(target, b'?')
+    let path = target.slice(0, qmark ?? target.len) ?? ""
+    let query_text = match qmark {
+        Some(q) => target.slice(q +% 1, target.len) ?? "",
+        None => "",
+    }
+    Request {
+        head: head,
+        path: path,
+        query_text: query_text,
+        body: body,
+        params: Params.none(),
+        alloc: alloc,
+        stop: *stop,
+        peer_addr: peer,
+    }
+}
+
+fn build_res(
+    conn: &mut Conn,
+    head: &Head,
+    stop: &Consumer(u8),
+    streams: &StreamSlots,
+    alloc: Allocator,
+) Response {
+    Response {
+        conn: conn,
+        alloc: alloc,
+        code: 200,
+        fields: List(u8).init(alloc),
+        body: List(u8).init(alloc),
+        phase: Phase.Pending,
+        keep_alive: head.keep_alive and not stopped(stop),
+        head_only: head.method == "HEAD",
+        broken: false,
+        typed: false,
+        stop: *stop,
+        streams: streams,
+        streaming: false,
+    }
+}
+
+// Runs Host, 404/405, CSRF, and `http.guard` checks on the parsed request head before any `100 Continue` or body read.
+fn preflight_head(
+    comptime S: type,
+    state: &S,
+    comptime R: type,
+    comptime routes: R,
+    conn: &mut Conn,
+    peer: ?net.SocketAddr,
+    buf: &List(u8),
+    kind: BodyKind,
+    stop: &Consumer(u8),
+    lim: &Limits,
+    opts: &Options,
+    streams: &StreamSlots,
+    guard: &Guard,
+    alloc: Allocator,
+) Preflight {
+    let head = match parse.parse_head(buf.as_slice(), lim) {
+        Parsed.Done(h) => h,
+        _ => return Preflight.Done(false),
+    }
+    var req = build_req(head, "", peer, stop, alloc)
+    var res = build_res(conn, &head, stop, streams, alloc)
+    let answered = check_head(S, state, R, routes, &mut req, &mut res, opts, guard)
+    if not answered {
+        res.deinit()
+        return Preflight.ReadBody
+    }
+    let has_body = match kind {
+        BodyKind.Length(n) => n > 0,
+        BodyKind.Chunked => true,
+        _ => false,
+    }
+    if has_body { res.keep_alive = false }
+    let sent = res.finish().is_ok()
+    let keep = sent and res.keep_alive
+    res.deinit()
+    Preflight.Done(keep)
+}
+
+fn check_head(
+    comptime S: type,
+    state: &S,
+    comptime R: type,
+    comptime routes: R,
+    req: &mut Request,
+    res: &mut Response,
+    opts: &Options,
+    guard: &Guard,
+) bool {
+    let host = req.head.header("host")
+    if not options.host_allowed(opts, host) {
+        guard.refused_host(host ?? "", opts.host_lists_full)
+        res.reset(421)
+        return true
+    }
+    if not takes(R, routes, Some(req.head.method), req.path) {
+        if takes(R, routes, None, req.path) {
+            defer var allow = List(u8).init(res.alloc)
+            allowed_methods(R, routes, req, &mut allow)
+            res.reset(405)
+            _ = res.header("Allow", allow.as_slice())
+        } else {
+            res.reset(404)
+        }
+        return true
+    }
+    if route_checks_origin(R, routes, req.head.method, req.path) and
+        opts.check_origin and
+        options.is_cross_origin_write(&req.head) {
+        res.reset(403)
+        return true
+    }
+    run_guards(S, state, R, routes, req, res)
 }
 
 // One request and its response; whether the connection stays open.
@@ -1261,9 +1407,7 @@ fn exchange(
     used: usize,
     stop: &Consumer(u8),
     lim: &Limits,
-    opts: &Options,
     streams: &StreamSlots,
-    guard: &Guard,
     alloc: Allocator,
 ) bool {
     let bytes = buf.as_slice()
@@ -1276,216 +1420,65 @@ fn exchange(
         BodyKind.Chunked => decoded.as_slice(),
         _ => "",
     }
-    let target = head.target
-    let qmark = mem.index_of(target, b'?')
-    let path = target.slice(0, qmark ?? target.len) ?? ""
-    let query_text = match qmark {
-        Some(q) => target.slice(q +% 1, target.len) ?? "",
-        None => "",
-    }
-    let keep_alive = head.keep_alive and not stopped(stop)
-    let head_only = head.method == "HEAD"
-    var req = Request {
-        head: head,
-        path: path,
-        query_text: query_text,
-        body: body,
-        params: Params.none(),
-        alloc: alloc,
-        stop: *stop,
-        peer_addr: peer
-    }
-    var res = Response {
-        conn: conn,
-        alloc: alloc,
-        code: 200,
-        fields: List(u8).init(alloc),
-        body: List(u8).init(alloc),
-        phase: Phase.Pending,
-        keep_alive: keep_alive,
-        head_only: head_only,
-        broken: false,
-        typed: false,
-        stop: *stop,
-        streams: streams,
-        streaming: false
-    }
-    dispatch(S, state, R, routes, &mut req, &mut res, opts, guard)
+    var req = build_req(head, body, peer, stop, alloc)
+    var res = build_res(conn, &head, stop, streams, alloc)
+    _ = run_handler_first(S, state, R, routes, &mut req, &mut res)
     let sent = res.finish().is_ok()
     let keep = sent and res.keep_alive and used > 0
     res.deinit()
     keep
 }
 
-// Waits for the first byte of the next request: false when the connection should close instead (the idle
-// timeout, a shutdown, an error, the client closed).  The shutdown wakes it at once (the stop channel is sealed).
-fn wait_request(conn: &mut Conn, stop: &Consumer(u8), opts: &Options) bool {
-    match fiber.select_consumer(Conn, conn, u8, stop, Some(opts.idle_timeout)) {
-        Ok(.Readable) => true,
-        _ => false,  // `Closed`: a shutdown; `WouldBlock`: the idle timeout
-    }
-}
-
-// Reads one whole request into `buf` (which may already hold the start of it, pipelined), the head within
-// `opts.head_timeout`.  `lim.body` is the widest body of any route; the request's own route allows `body_limit_of`
-// (`opts.limits.body` when the route sets none).
-fn read_request(
+// Reads the request head into `buf` within `opts.head_timeout`.
+fn read_head(
     comptime R: type,
     comptime routes: R,
     conn: &mut Conn,
     buf: &mut List(u8),
-    decoded: &mut List(u8),
     lim: &Limits,
     opts: &Options,
-) Got {
-    // the head
+) HeadGot {
     let head_start = fiber.now()
     var fresh = true  // `buf` changed since the last parse: parse at once (pipelined bytes may hold a whole head)
     // The longest head under the limits: past it with no end in sight the parse is forced, and rejects.
     let head_max = lim.request_line +% lim.header_bytes +% 4
-    let (head_len, kind, expect, body_max) = loop {
+    loop {
         if fresh {
             match parse.parse_head(buf.as_slice(), lim) {
                 Parsed.Done(h) => {
-                    let Some(expect) = expectation(&h) else {
-                        return Got.Reject(STATUS_EXPECTATION_FAILED)
+                    let Some(expect) = wire.expectation(&h) else {
+                        return HeadGot.Reject(wire.STATUS_EXPECTATION_FAILED)
                     }
-                    break (h.len, h.body, expect, body_limit_of(R, routes, &h, opts.limits.body))
+                    return HeadGot.Done(
+                        h.len,
+                        h.body,
+                        expect,
+                        body_limit_of(R, routes, &h, opts.limits.body),
+                    )
                 },
-                Parsed.Reject(code) => return Got.Reject(code),
+                Parsed.Reject(code) => return HeadGot.Reject(code),
                 Parsed.Incomplete => {
-                    if buf.len() > head_max { return Got.Reject(parse.STATUS_HEADERS_TOO_LARGE) }
+                    if buf.len() > head_max {
+                        return HeadGot.Reject(parse.STATUS_HEADERS_TOO_LARGE)
+                    }
                 },
             }
         }
-        let Some(left) = head_time_left(head_start, opts) else {
-            return Got.Reject(STATUS_REQUEST_TIMEOUT)
+        let Some(left) = wire.head_time_left(head_start, opts) else {
+            return HeadGot.Reject(wire.STATUS_REQUEST_TIMEOUT)
         }
         // the head's deadline comes before the next byte's: a read that ends without bytes is a 408
         let by_deadline = left.lt(&opts.read_timeout)
         conn.set_timeout(Some(if by_deadline { left } else { opts.read_timeout }))
-        match read_more(conn, buf) {
+        match wire.read_more(conn, buf) {
             // a read with no line end cannot finish a head: parse again only once one comes, or past the limit
             Some(new_bytes) => { fresh = new_bytes or buf.len() > head_max },
-            None => return if by_deadline { Got.Reject(STATUS_REQUEST_TIMEOUT) } else { Got.Gone },
+            None => return if by_deadline {
+                HeadGot.Reject(wire.STATUS_REQUEST_TIMEOUT)
+            } else {
+                HeadGot.Gone
+            },
         }
-    }
-    conn.set_timeout(Some(opts.read_timeout))
-    // the body
-    match kind {
-        BodyKind.Length(n) => {
-            if n > body_max { return Got.Reject(parse.STATUS_BODY_TOO_LARGE) }
-            let want = head_len +% n
-            if buf.len() < want and expect and not send_continue(conn) { return Got.Gone }
-            while buf.len() < want {
-                if read_more(conn, buf) is None { return Got.Gone }
-            }
-            Got.Request(head_len, want)
-        },
-        BodyKind.Chunked => {
-            if expect and not send_continue(conn) { return Got.Gone }
-            var route_lim = *lim
-            route_lim.body = body_max
-            var scan = ChunkScan.init()
-            loop {
-                let body = buf.as_slice().slice(head_len, buf.len()) ?? ""
-                match scan.scan(body, &route_lim) {
-                    Chunked.Done(m) => {
-                        decoded.clear()
-                        var sink = parse.Collect { out: decoded, ok: true }
-                        parse.each_chunk(body, parse.Collect, &mut sink)
-                        if not sink.ok { return Got.Reject(parse.STATUS_INTERNAL) }
-                        return Got.Request(head_len, head_len +% m)
-                    },
-                    Chunked.Reject(code) => return Got.Reject(code),
-                    Chunked.Incomplete => {},
-                }
-                if read_more(conn, buf) is None { return Got.Gone }
-            }
-        },
-        _ => Got.Request(head_len, head_len),
-    }
-}
-
-// Whether the client waits for `100 Continue` before its body; None: an expectation the server cannot meet (417).
-// An HTTP/1.0 client's `Expect` is ignored (RFC 9110 10.1.1).
-fn expectation(h: &Head) ?bool {
-    if h.minor == 0 { return Some(false) }
-    let Some(v) = h.header("expect") else { return Some(false) }
-    if parse.eq_ignore_case(v, "100-continue") { Some(true) } else { None }
-}
-
-const STATUS_EXPECTATION_FAILED: u16 = 417
-
-const STATUS_REQUEST_TIMEOUT: u16 = 408
-
-// What is left of `opts.head_timeout` for a head begun at `start`; None once it is spent.  Off a scheduler (no
-// clock) the head has no deadline.
-fn head_time_left(start: ?Instant, opts: &Options) ?Duration {
-    let (Some(t0), Some(now)) = (start, fiber.now()) else { return Some(opts.head_timeout) }
-    let left = opts.head_timeout.checked_sub(now.saturating_since(t0)) ?? return None
-    if left.is_zero() { None } else { Some(left) }
-}
-
-// Answers a connection past `Options.max_connections` and closes it.  What the client already sent is read first
-// (without waiting), so the close does not reset the connection before the client reads the 503.
-fn turn_away(c: Conn) void {
-    var conn = c
-    conn.set_timeout(Some(Duration.ZERO))
-    var drain: [4096]u8 = [0u8] ** 4096
-    let _ = conn.read(&mut drain)
-    conn.set_timeout(Some(TURN_AWAY_WRITE_TIMEOUT))
-    let _ = conn.write_all(BUSY_RESPONSE)
-    conn.close()
-}
-
-// The longest a turned-away connection may take to accept its 503: the accept loop waits on it.
-const TURN_AWAY_WRITE_TIMEOUT: Duration = Duration.from_millis(100)
-
-fn send_continue(conn: &mut Conn) bool { conn.write_all("HTTP/1.1 100 Continue\r\n\r\n").is_ok() }
-
-// Reads what the socket has into `buf`: Some(whether a line feed came), None at the end of the stream, an error, a
-// timeout or a failed allocation.
-fn read_more(conn: &mut Conn, buf: &mut List(u8)) ?bool {
-    var chunk: [4096]u8 = [0u8] ** 4096
-    let n = conn.read(&mut chunk).ok() ?? return None
-    if n == 0 { return None }
-    let all: []u8 = &chunk
-    let got = all.slice(0, n) ?? return None
-    if buf.extend_from_slice(got).is_err() { return None }
-    Some(parse.has_line_end(got))
-}
-
-// Answers a rejected request and gives up on the connection.
-fn reject(conn: &mut Conn, code: u16) IoError!void {
-    conn.print(
-        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        code,
-        reason(code),
-    )
-}
-
-fn sse_lines_test(gpa: &heap.Gpa) !void {
-    defer var out = List(u8).init(gpa.allocator())
-    format_event(&mut out, "", "tick", "a\nb")?
-    testing.expect(out.as_slice() == "event: tick\ndata: a\ndata: b\n\n")?
-    out.clear()
-    format_event(&mut out, "", "", "")?
-    testing.expect(out.as_slice() == "data: \n\n")?
-    out.clear()
-    format_event(&mut out, "7", "", "x")?
-    testing.expect(out.as_slice() == "id: 7\ndata: x\n\n")?
-    Ok()
-}
-
-test "SSE events: a data line per line, a named event, a blank line after" {
-    var gpa = heap.Gpa.init(heap.page())?
-    match sse_lines_test(&gpa) {
-        Ok(_) => testing.expect_no_leaks(gpa),
-        Err(e) => {
-            let _ = gpa.deinit()
-            Err(e)
-        },
     }
 }
 

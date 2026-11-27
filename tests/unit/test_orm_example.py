@@ -248,7 +248,7 @@ pub fn main(env: Env) !void {
     for r in counts.as_slice() { out.println("counts {} {}", r.count_id, r.count_b_id)? }
     // a statement text that is not NUL-terminated
     var st = db.connection().statement("SELECT sqlite_version()")?
-    defer st.reset()
+    defer st.finish()
     if st.step()? { out.println("sqlite {}", st.column_text(0)?)? }
     // a query inside a transaction
     var tx = db.transaction()?

@@ -166,6 +166,9 @@ pub const Plan = struct {
     pub backup_before_upgrade: []u8 = "",
     /// How many backups of the database stay in that directory: the oldest are deleted (at least 1).
     pub keep_backups: usize = 5,
+    /// `preview` copies the database into memory: it refuses (`MigrateError.TooLarge`) one bigger than this
+    /// many bytes (default 256 MiB).  Raise it for a large database, or skip `preview` for it.
+    pub preview_max_bytes: usize = 256 * 1024 * 1024,
 
     const Self = @This()
 
@@ -188,8 +191,18 @@ pub const Plan = struct {
     /// The SQL `run` would execute on this database, one statement per line (nothing is written: it runs
     /// and rolls back, so it also checks that the plan applies).  For a `--print` flag; `deinit` it.
     pub fn preview(self: &Self, conn: &mut sqlite.Conn) MigrateError!String {
+        if not conn.autocommit() { return Err(MigrateError.InTransaction) }
+        let size = database_bytes(conn)?
+        if size > self.preview_max_bytes {
+            return Err(MigrateError.TooLarge(TooLarge { size: size, max: self.preview_max_bytes }))
+        }
+        defer var clone = sqlite.Conn.open(conn.alloc, ":memory:")?
+        conn.backup_to(&mut clone)?
+        if conn.scalar(i64, "PRAGMA foreign_keys", &[])? != 0 {
+            clone.exec("PRAGMA foreign_keys = ON")?
+        }
         var log = Log { text: String.init(conn.alloc), on: true }
-        let r = apply(self, conn, &mut log, false)
+        let r = apply(self, &mut clone, &mut log, false)
         let up_to_date = match r { Ok(done) => not done.changed(), Err(_) => false }
         if up_to_date { let _ = log.put("-- up to date\n") }
         let Log { text, on: _ } = log
@@ -491,6 +504,20 @@ pub const BrokenKey = @satisfies(Format) struct {
     }
 }
 
+/// A database too big for `Plan.preview`'s in-memory copy: its size and the cap, in bytes.
+pub const TooLarge = @satisfies(Format) struct {
+    pub size: usize,
+    pub max: usize,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print(
+            "the database is {} bytes, over `Plan.preview_max_bytes` ({}): preview copies it into memory. Raise the cap or do not preview this database",
+            self.size,
+            self.max,
+        )
+    }
+}
+
 /// An old database that does not migrate to what a fresh one is: the version it started at, and the first
 /// line of the schema (or the invariant) that differs.
 pub const Drift = @satisfies(Format) struct {
@@ -560,6 +587,8 @@ pub const MigrateError = @satisfies(Format) enum {
     Foreign(AppIds),
     /// `Plan.backup_before_upgrade`: the backup failed, so nothing was changed.
     Backup(BackupFailed),
+    /// `preview`: the database is over `Plan.preview_max_bytes`; nothing was copied.
+    TooLarge(TooLarge),
     /// Any other database failure.
     @from(db.Error) Db(db.Error),
 
@@ -575,6 +604,7 @@ pub const MigrateError = @satisfies(Format) enum {
             MigrateError.Drift(d) => d.format(w),
             MigrateError.Foreign(a) => a.format(w),
             MigrateError.Backup(b) => b.format(w),
+            MigrateError.TooLarge(t) => t.format(w),
             MigrateError.Db(e) => e.format(w),
         }
     }
@@ -638,8 +668,7 @@ fn put_byte(s: &mut String, b: u8) db.Error!void {
 /// each column default, the expressions normalised by `put_normal`.
 fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
     errdefer var out = text_of(conn, SCHEMA_SQL, &[])?
-    var tables = conn.statement(TABLES_SQL)?
-    defer tables.reset()
+    defer var tables = conn.statement(TABLES_SQL)?
     while tables.step()? {
         let name = tables.column_text(0)?
         let sql = tables.column_text(1)?
@@ -649,8 +678,7 @@ fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
             put_normal(&mut out, expr)?
         }
     }
-    var defaults = conn.statement(DEFAULTS_SQL)?
-    defer defaults.reset()
+    defer var defaults = conn.statement(DEFAULTS_SQL)?
     while defaults.step()? {
         put_line_start(&mut out, "default ", defaults.column_text(0)?, defaults.column_text(1)?)?
         put_normal(&mut out, defaults.column_text(2)?)?
@@ -838,8 +866,7 @@ fn text_of(
     @noescape params: []db.Value,
 ) db.Error!String {
     errdefer var out = String.init(conn.alloc)
-    var st = conn.statement(sql)?
-    defer st.reset()
+    defer var st = conn.statement(sql)?
     var i: i32 = 1
     for p in params {
         db.bind_value(sqlite.Stmt, &mut st, i, p)?
@@ -891,6 +918,23 @@ fn back_up_first(plan: &Plan, conn: &mut sqlite.Conn) MigrateError!void {
     Ok()
 }
 
+/// The database's size in bytes (`page_count * page_size`).
+fn database_bytes(conn: &mut sqlite.Conn) db.Error!usize {
+    let pages = conn.scalar(i64, "PRAGMA page_count", &[])?
+    let page = conn.scalar(i64, "PRAGMA page_size", &[])?
+    Ok(usize.try_from(pages.saturating_mul(page)) ?? usize.MAX)
+}
+
+/// Back in autocommit after `apply_in_tx`: one `ROLLBACK` if a transaction is still open; its error when
+/// the connection is still inside it (that connection cannot restore `foreign_keys`).
+fn leave_transaction(conn: &mut sqlite.Conn) db.Error!void {
+    if conn.autocommit() { return Ok() }
+    match conn.exec("ROLLBACK") {
+        Ok(_) => Ok(),
+        Err(e) => if conn.autocommit() { Ok() } else { Err(e) },
+    }
+}
+
 fn apply(plan: &Plan, conn: &mut sqlite.Conn, log: &mut Log, commit: bool) MigrateError!Report {
     if not conn.autocommit() { return Err(MigrateError.InTransaction) }
     let target = plan.version()
@@ -900,8 +944,18 @@ fn apply(plan: &Plan, conn: &mut sqlite.Conn, log: &mut Log, commit: bool) Migra
     if fk_on { conn.exec("PRAGMA foreign_keys = OFF")? }
     let r = apply_in_tx(plan, conn, log, commit, target)
     if fk_on {
-        let restored = conn.exec("PRAGMA foreign_keys = ON")
-        if r is Ok(_) { restored? }
+        // Ensure the connection is back in autocommit before restoring foreign_keys: SQLite
+        // silently ignores `PRAGMA foreign_keys = ON` inside an open transaction.
+        let restored = match leave_transaction(conn) {
+            Ok(_) => conn.exec("PRAGMA foreign_keys = ON"),
+            Err(e) => Err(e),
+        }
+        if r is Ok(_) {
+            restored?
+            if conn.scalar(i64, "PRAGMA foreign_keys", &[])? == 0 {
+                return Err(MigrateError.Db(db.Error.Invalid))
+            }
+        }
     }
     r
 }

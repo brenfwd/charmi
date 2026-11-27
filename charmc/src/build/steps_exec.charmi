@@ -38,17 +38,19 @@ pub const Ran = struct {
 
 pub fn ok(r: Ran) bool { r.started and not r.timed_out and r.status == 0 }
 
-/// Runs `argv` in `cwd` with no input, its standard output into `out` and its standard error into `err`, for at
-/// most `limit` s.
-pub fn run(
+/// Runs `argv` in `cwd` with optional explicit environment `envp` and no input, its standard output into `out`
+/// and its standard error into `err`, for at most `limit` s.
+pub fn run_env(
     env: &Env,
     argv: [][]u8,
+    envp: ?[][]u8,
     cwd: []u8,
     limit: u64,
     out: &mut List(u8),
     err: &mut List(u8),
 ) Ran {
     var c = Command.new(argv)
+    if envp is Some(ep) { c.env = Some(ep) }
     if cwd.len > 0 { c.cwd = Some(cwd) }
     c.stdin = Stdio.Null
     c.stdout = Stdio.Pipe
@@ -75,6 +77,19 @@ pub fn run(
         Err(_) => 1,
     }
     r
+}
+
+/// Runs `argv` in `cwd` with no input, its standard output into `out` and its standard error into `err`, for at
+/// most `limit` s.
+pub fn run(
+    env: &Env,
+    argv: [][]u8,
+    cwd: []u8,
+    limit: u64,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) Ran {
+    run_env(env, argv, None, cwd, limit, out, err)
 }
 
 /// Runs the shell command `cmd` in `cwd` (`sh -c`).
@@ -154,7 +169,30 @@ pub fn tool_of(cmd: []u8) []u8 {
     }
 }
 
-/// Whether `tool` can be started from `cwd`: a path holding `/` names a file, a bare name is looked up in PATH.
+/// Resolves a bare program name `tool` against absolute `PATH` entries only (skipping empty or relative
+/// segments so `.` / untrusted workspace directories are never searched), writing the path into `out`.
+pub fn find_on_path(env: &Env, tool: []u8, out: &mut List(u8)) Abort!bool {
+    if tool.len == 0 or mem.index_of(tool, 47).is_some() { return Ok(false) }
+    let path = env.vars().get("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    var a: usize = 0
+    while a <= path.len {
+        var b = a
+        while b < path.len and byte(path, b) != 58 { b +%= 1 }
+        let dir = path.slice(a, b) ?? ""
+        a = b +% 1
+        if dir.len == 0 or byte(dir, 0) != 47 { continue }
+        out.clear()
+        put(out, dir)?
+        if not mem.ends_with(dir, "/") { put(out, "/")? }
+        put(out, tool)?
+        if executable(env, out) { return Ok(true) }
+    }
+    out.clear()
+    Ok(false)
+}
+
+/// Whether `tool` can be started from `cwd`: a path holding `/` names a file, a bare name is looked up in
+/// absolute `PATH` entries only.
 pub fn tool_found(env: &Env, tool: []u8, cwd: []u8) Abort!bool {
     if tool.len == 0 { return Ok(true) }
     defer var p = List(u8).init(env.allocator())
@@ -166,20 +204,7 @@ pub fn tool_found(env: &Env, tool: []u8, cwd: []u8) Abort!bool {
         put(&mut p, tool)?
         return Ok(executable(env, &p))
     }
-    let path = env.vars().get("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
-    var a: usize = 0
-    while a <= path.len {
-        var b = a
-        while b < path.len and byte(path, b) != 58 { b +%= 1 }
-        let dir = path.slice(a, b) ?? ""
-        p.clear()
-        put(&mut p, if dir.len == 0 { "." } else { dir })?
-        put(&mut p, "/")?
-        put(&mut p, tool)?
-        if executable(env, &p) { return Ok(true) }
-        a = b +% 1
-    }
-    Ok(false)
+    find_on_path(env, tool, &mut p)
 }
 
 /// A regular file someone may run.
@@ -198,15 +223,16 @@ fn executable(env: &Env, path: []u8) bool {
 /// program named by its path (`./build.sh`) is not asked (a script would run its build): when it is below the
 /// step's directory its bytes are an input.
 pub fn tool_version(env: &Env, tool: []u8, cwd: []u8, out: &mut List(u8)) Abort!void {
-    if tool.len == 0 or mem.index_of(tool, 47).is_some() or not tool_found(env, tool, cwd)? {
-        return Ok()
-    }
+    let _ = cwd
+    if tool.len == 0 or mem.index_of(tool, 47).is_some() { return Ok() }
+    defer var resolved = List(u8).init(env.allocator())
+    if not find_on_path(env, tool, &mut resolved)? { return Ok() }
     defer var argv = List([]u8).init(env.allocator())
-    argv.push(tool)?
+    argv.push(&resolved)?
     argv.push("--version")?
     defer var so = List(u8).init(env.allocator())
     defer var se = List(u8).init(env.allocator())
-    let r = run(env, &argv, cwd, QUERY_LIMIT, &mut so, &mut se)
+    let r = run(env, &argv, "", QUERY_LIMIT, &mut so, &mut se)
     if not r.started or r.timed_out { return Ok() }
     let first = first_line(&so)
     put(out, if first.len > 0 { first } else { first_line(&se) })

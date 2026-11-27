@@ -569,8 +569,12 @@ in front of `check`, `test` and `smoke`; a stale `dist` was embedded silently.  
   every compile.
 - `charmi watch run` reruns the command when a file in the package changes; the step runs again only if its key
   changed.
-- A dependency's steps run in its own directory like the root's (as Cargo runs a dependency's `build.rs`).  A
-  generator's child compile (`[[build.generate]]`) runs no steps.
+- Root package and workspace-member steps run automatically.  External dependencies' build steps (both
+  `[[build.step]]` and `@embed_dir(..., build = ...)`) are refused by default with `K0206` unless explicitly
+  allowlisted in the root manifest's `[build] allow_dep_steps = ["dep_name"]` (or `[workspace.build]
+  allow_dep_steps = ["dep_name"]` in a workspace root).  All build-step output and input paths are confined to
+  the owning package directory (rejecting `..` escapes and external symlinks).  A generator's child compile
+  (`[[build.generate]]`) runs no steps.
 - Errors (`K0206`) point at the `@embed_dir` call: a failing command with the end of its error output, a
   program not on `PATH` with how to install it (`bun`: https://bun.sh), an output the command did not make.
 - The language server never runs a step; it shows a note at an embed whose step would run.

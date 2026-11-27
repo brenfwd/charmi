@@ -6,7 +6,23 @@
 import std.db
 import std.heap
 import std.sys
+import std.target
 import std.testing
+
+extern "c" {
+    @stack_hint(2048)
+    fn pthread_self() u64
+}
+
+fn current_tid() u64 {
+    comptime if target.os == .Wasi {
+        1
+    } else {
+        // SAFETY: `pthread_self` has no preconditions and returns the calling thread's ID.
+        let t = unsafe { pthread_self() }
+        if t == 0 { 1 } else { t }
+    }
+}
 
 @intrinsic("heap.process_state")
 fn process_state() *mut u8
@@ -37,6 +53,7 @@ pub(package) const HandleLive = struct {
 }
 
 pub(package) const ClosedChild = struct {
+    pub slot: u32,
     pub kind: u8,
     pub ptr: usize,
 }
@@ -48,7 +65,9 @@ const HandleSlot = struct {
     conn_gen: u64,
     gen: u64,
     active: u32,
+    owner_tid: u64,
     closing: bool,
+    deferred_close: bool,
     bound: bool,
 }
 
@@ -60,7 +79,9 @@ fn empty_slot() HandleSlot {
         conn_gen: 0,
         gen: 0,
         active: 0,
+        owner_tid: 0,
         closing: false,
+        deferred_close: false,
         bound: false,
     }
 }
@@ -109,13 +130,13 @@ unsafe fn grow_table(old_ptr: usize, old_cap: usize) usize {
         // SAFETY: `old_ptr` was allocated with `heap.process().alloc(HandleSlot, old_cap)`.
         unsafe { heap.process().free(HandleSlot, @bit_cast(*mut HandleSlot, old_ptr), old_cap) }
     }
-    // SAFETY: `handle_lock` is held; `mem_ptr` is the newly allocated backing array of `new_cap` slots.
-    let addr = unsafe { @bit_cast(usize, mem_ptr) }
+    // SAFETY: `handle_lock` is held and `mem_ptr` is the newly allocated `HandleSlot` table of size `new_cap`.
     unsafe {
+        let addr = @bit_cast(usize, mem_ptr)
         handle_word(HANDLE_PTR_AT).write(addr)
         handle_word(HANDLE_CAP_AT).write(new_cap)
+        addr
     }
-    addr
 }
 
 // Frees the backing slot array when no handles remain live.
@@ -174,7 +195,9 @@ pub(package) fn register(kind: u8, raw_ptr: usize, conn_h: usize, conn_gen: u64)
             conn_gen: owner_gen,
             gen: next_gen,
             active: 0,
+            owner_tid: 0,
             closing: false,
+            deferred_close: false,
             bound: false,
         })
         handle_word(HANDLE_LIVE_AT).write(handle_word(HANDLE_LIVE_AT).read() +% 1)
@@ -183,9 +206,30 @@ pub(package) fn register(kind: u8, raw_ptr: usize, conn_h: usize, conn_gen: u64)
     }
 }
 
+/// True when `h` is currently live of `kind` and not closing.
+pub(package) fn is_live(h: Handle, kind: u8) bool {
+    if h.gen == 0 { return false }
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        let ptr = handle_word(HANDLE_PTR_AT).read()
+        let cap = handle_word(HANDLE_CAP_AT).read()
+        let idx = h.slot as usize
+        let live = if ptr == 0 or idx >= cap {
+            false
+        } else {
+            let e = slot_at(ptr, idx)
+            (*e).kind == kind and (*e).gen == h.gen and not (*e).closing
+        }
+        sys.unlock_word(handle_lock())
+        live
+    }
+}
+
 /// Acquires a live handle of `kind` for the duration of one SQLite call; pair with `release`.
 pub(package) fn acquire(h: Handle, kind: u8) ?HandleLive {
     if h.gen == 0 { return None }
+    let tid = current_tid()
     // SAFETY: `handle_lock` serializes all access to the handle table.
     unsafe {
         sys.lock_word(handle_lock())
@@ -201,6 +245,11 @@ pub(package) fn acquire(h: Handle, kind: u8) ?HandleLive {
             sys.unlock_word(handle_lock())
             return None
         }
+        if (*e).active == 0 {
+            (*e).owner_tid = tid
+        } else if (*e).owner_tid != tid {
+            (*e).owner_tid = 0
+        }
         (*e).active +%= 1
         let out = HandleLive { ptr: (*e).ptr, h: (*e).conn_h }
         sys.unlock_word(handle_lock())
@@ -208,10 +257,11 @@ pub(package) fn acquire(h: Handle, kind: u8) ?HandleLive {
     }
 }
 
-/// Acquires a live statement only if `bound` is false; returns `None` if dead, or `(true, 0)` if bound,
+/// Acquires a live statement only if `bound` is false; returns `(false, 0)` if dead, `(true, 0)` if bound,
 /// or `(false, raw_ptr)` with `active` incremented (caller must call `release`).
 pub(package) fn check_bound_or_acquire(h: Handle) (bool, usize) {
     if h.gen == 0 { return (false, 0) }
+    let tid = current_tid()
     // SAFETY: `handle_lock` serializes all access to the handle table.
     unsafe {
         sys.lock_word(handle_lock())
@@ -231,6 +281,11 @@ pub(package) fn check_bound_or_acquire(h: Handle) (bool, usize) {
             sys.unlock_word(handle_lock())
             return (true, 0)
         }
+        if (*e).active == 0 {
+            (*e).owner_tid = tid
+        } else if (*e).owner_tid != tid {
+            (*e).owner_tid = 0
+        }
         (*e).active +%= 1
         let raw = (*e).ptr
         sys.unlock_word(handle_lock())
@@ -238,19 +293,30 @@ pub(package) fn check_bound_or_acquire(h: Handle) (bool, usize) {
     }
 }
 
-/// Releases a handle acquired by `acquire` or `check_bound_or_acquire`.
-pub(package) fn release(slot: u32) void {
+/// Releases a handle acquired by `acquire` or `check_bound_or_acquire`.  If a same-thread reentrant close
+/// deferred finalization while this handle was active, returns `Some(child)` once `active` drops to 0 so
+/// the caller can finalize the C handle and call `finish_close(child.slot)`.
+pub(package) fn release(slot: u32) ?ClosedChild {
     // SAFETY: `handle_lock` serializes all access to the handle table.
     unsafe {
         sys.lock_word(handle_lock())
         let ptr = handle_word(HANDLE_PTR_AT).read()
         let cap = handle_word(HANDLE_CAP_AT).read()
         let idx = slot as usize
+        var deferred: ?ClosedChild = None
         if ptr != 0 and idx < cap {
             let e = slot_at(ptr, idx)
             if (*e).active > 0 { (*e).active -%= 1 }
+            if (*e).active == 0 {
+                (*e).owner_tid = 0
+                if (*e).deferred_close {
+                    (*e).deferred_close = false
+                    deferred = Some(ClosedChild { slot: slot, kind: (*e).kind, ptr: (*e).ptr })
+                }
+            }
         }
         sys.unlock_word(handle_lock())
+        deferred
     }
 }
 
@@ -273,10 +339,12 @@ pub(package) fn set_bound(h: Handle, bound: bool) void {
     }
 }
 
-// Marks slot `idx` closing, waits until every in-flight call on it finishes (`active == 0`), clears the slot,
-// and returns its `(ptr, conn_h)`.  Unlocks `handle_lock` before returning.
+// Marks slot `idx` closing and waits until `active == 0`, keeping `closing = true` (slot not yet freed) so
+// `Conn.close` waits until the caller finishes finalizing the C handle and calls `finish_close`.  If the
+// calling thread itself holds `active > 0` (reentrant close), sets `deferred_close = true` and returns `None`
+// instead of spinning forever.  Unlocks `handle_lock` before returning.
 // SAFETY: `handle_lock` is held, `ptr != 0`, `idx < cap`, and slot `idx` is live and not yet closing.
-unsafe fn close_slot_locked(idx: usize) HandleLive {
+unsafe fn begin_close_slot_locked(idx: usize, tid: u64) ?HandleLive {
     unsafe {
         var ptr = handle_word(HANDLE_PTR_AT).read()
         var e = slot_at(ptr, idx)
@@ -284,6 +352,11 @@ unsafe fn close_slot_locked(idx: usize) HandleLive {
         (*e).gen = 0
         loop {
             if (*e).active == 0 { break }
+            if (*e).owner_tid == tid {
+                (*e).deferred_close = true
+                sys.unlock_word(handle_lock())
+                return None
+            }
             sys.unlock_word(handle_lock())
             sys.yield_now()
             sys.lock_word(handle_lock())
@@ -291,17 +364,38 @@ unsafe fn close_slot_locked(idx: usize) HandleLive {
             e = slot_at(ptr, idx)
         }
         let out = HandleLive { ptr: (*e).ptr, h: (*e).conn_h }
-        e.write(empty_slot())
-        handle_word(HANDLE_LIVE_AT).write(handle_word(HANDLE_LIVE_AT).read() -% 1)
-        maybe_free_table()
         sys.unlock_word(handle_lock())
-        out
+        Some(out)
     }
 }
 
-/// Invalidates `h` of `kind`, waits for any in-flight call to finish, and returns its `(ptr, conn_h)`.
-pub(package) fn close_handle(h: Handle, kind: u8) ?HandleLive {
+/// Completes a close started by `begin_close`, `close_next_child`, or a deferred `release`: clears the slot
+/// to `KIND_FREE` and frees the table when no live handles remain.
+pub(package) fn finish_close(slot: u32) void {
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        let ptr = handle_word(HANDLE_PTR_AT).read()
+        let cap = handle_word(HANDLE_CAP_AT).read()
+        let idx = slot as usize
+        if ptr != 0 and idx < cap {
+            let e = slot_at(ptr, idx)
+            if (*e).kind != KIND_FREE {
+                e.write(empty_slot())
+                handle_word(HANDLE_LIVE_AT).write(handle_word(HANDLE_LIVE_AT).read() -% 1)
+                maybe_free_table()
+            }
+        }
+        sys.unlock_word(handle_lock())
+    }
+}
+
+/// Invalidates `h` of `kind`, waits for any in-flight call on another thread to finish, and returns its
+/// `(ptr, conn_h)` while keeping the slot marked `closing` until `finish_close(h.slot)`.  Returns `None` if
+/// already closed or if called reentrantly on the same thread (in which case `release` will finalize it).
+pub(package) fn begin_close(h: Handle, kind: u8) ?HandleLive {
     if h.gen == 0 { return None }
+    let tid = current_tid()
     // SAFETY: `handle_lock` serializes all access to the handle table.
     unsafe {
         sys.lock_word(handle_lock())
@@ -317,31 +411,68 @@ pub(package) fn close_handle(h: Handle, kind: u8) ?HandleLive {
             sys.unlock_word(handle_lock())
             return None
         }
-        Some(close_slot_locked(idx))
+        begin_close_slot_locked(idx, tid)
     }
 }
 
-/// Claims and closes one remaining child slot (`KIND_STMT` or `KIND_BLOB`) owned by `conn_gen`, waiting for
-/// `active == 0`.  Returns `None` once no child slots remain.
-pub(package) fn close_next_child(conn_gen: u64) ?ClosedChild {
-    if conn_gen == 0 { return None }
-    // SAFETY: `handle_lock` serializes all access to the handle table.
+const ChildScan = enum {
+    Claim(usize, u8),
+    WaitClosing,
+    Done,
+}
+
+// Scans the table for a child slot of `conn_gen` to claim or wait on.
+// SAFETY: `handle_lock` is held.
+unsafe fn scan_child_locked(conn_gen: u64, tid: u64) ChildScan {
     unsafe {
-        sys.lock_word(handle_lock())
         let ptr = handle_word(HANDLE_PTR_AT).read()
         let cap = handle_word(HANDLE_CAP_AT).read()
+        var saw_closing = false
         var i: usize = 0
         while i < cap {
             let e = slot_at(ptr, i)
-            if (*e).kind != KIND_FREE and (*e).conn_gen == conn_gen and not (*e).closing {
-                let kind = (*e).kind
-                let live = close_slot_locked(i)
-                return Some(ClosedChild { kind: kind, ptr: live.ptr })
+            if (*e).kind != KIND_FREE and (*e).conn_gen == conn_gen {
+                if not (*e).closing { return ChildScan.Claim(i, (*e).kind) }
+                if not ((*e).deferred_close and (*e).owner_tid == tid) { saw_closing = true }
             }
             i += 1
         }
-        sys.unlock_word(handle_lock())
-        None
+        if saw_closing { ChildScan.WaitClosing } else { ChildScan.Done }
+    }
+}
+
+/// Claims one remaining child slot (`KIND_STMT` or `KIND_BLOB`) owned by `conn_gen`, waiting for `active == 0`
+/// (and waiting for any child already being finalized on another thread to call `finish_close`).  Caller must
+/// call `finish_close(child.slot)` after finalizing the C handle.  Returns `None` once no child slots remain.
+pub(package) fn close_next_child(conn_gen: u64) ?ClosedChild {
+    if conn_gen == 0 { return None }
+    let tid = current_tid()
+    // SAFETY: `handle_lock` serializes all access to the handle table.
+    unsafe {
+        sys.lock_word(handle_lock())
+        loop {
+            match scan_child_locked(conn_gen, tid) {
+                ChildScan.Claim(i, kind) => match begin_close_slot_locked(i, tid) {
+                    Some(live) => {
+                        return Some(ClosedChild {
+                            slot: i.truncate(u32),
+                            kind: kind,
+                            ptr: live.ptr,
+                        })
+                    },
+                    None => sys.lock_word(handle_lock()),
+                },
+                ChildScan.WaitClosing => {
+                    sys.unlock_word(handle_lock())
+                    sys.yield_now()
+                    sys.lock_word(handle_lock())
+                },
+                ChildScan.Done => {
+                    sys.unlock_word(handle_lock())
+                    return None
+                },
+            }
+        }
     }
 }
 
@@ -349,21 +480,40 @@ test "handle table registers, checks generation, tracks bound, and closes childr
     let c = register(KIND_CONN, 100, 100, 0)?
     let s = register(KIND_STMT, 200, 100, c.gen)?
     let b = register(KIND_BLOB, 300, 100, c.gen)?
+    testing.expect(is_live(s, KIND_STMT))?
     let live_s = acquire(s, KIND_STMT) ?? return Err(testing.fail("stmt must be live"))
     testing.expect(live_s.ptr == 200 and live_s.h == 100)?
-    release(s.slot)
+    testing.expect(release(s.slot) is None)?
     set_bound(s, true)
     let (bound, _) = check_bound_or_acquire(s)
     testing.expect(bound)?
     set_bound(s, false)
     let (bound2, raw) = check_bound_or_acquire(s)
     testing.expect(not bound2 and raw == 200)?
-    release(s.slot)
-    let _ = close_handle(c, KIND_CONN)
+    testing.expect(release(s.slot) is None)?
+    if begin_close(c, KIND_CONN) is Some(_) { finish_close(c.slot) }
     testing.expect(acquire(c, KIND_CONN) is None)?
     var closed: usize = 0
-    while close_next_child(c.gen) is Some(_) { closed +%= 1 }
+    while close_next_child(c.gen) is Some(child) {
+        finish_close(child.slot)
+        closed +%= 1
+    }
     testing.expect(closed == 2)?
     testing.expect(acquire(s, KIND_STMT) is None)?
     testing.expect(acquire(b, KIND_BLOB) is None)?
+}
+
+test "same-thread reentrant close defers finalization to outer release without spinning" {
+    let c = register(KIND_CONN, 100, 100, 0)?
+    let s = register(KIND_STMT, 200, 100, c.gen)?
+    let _ = acquire(s, KIND_STMT) ?? return Err(testing.fail("stmt must be live"))
+    // Closing while active on the same thread must not spin; it marks closing and defers.
+    testing.expect(begin_close(s, KIND_STMT) is None)?
+    testing.expect(not is_live(s, KIND_STMT))?
+    testing.expect(acquire(s, KIND_STMT) is None)?
+    // Releasing the outer acquire hands back the deferred child for finalization.
+    let deferred = release(s.slot) ?? return Err(testing.fail("release must return deferred child"))
+    testing.expect(deferred.slot == s.slot and deferred.kind == KIND_STMT and deferred.ptr == 200)?
+    finish_close(deferred.slot)
+    if begin_close(c, KIND_CONN) is Some(_) { finish_close(c.slot) }
 }

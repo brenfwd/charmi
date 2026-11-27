@@ -254,6 +254,229 @@ class ManifestStepTests(BuildStepsTest):
         err = self.fails(os.path.join(self.work, "app"), "check")
         self.assertIn("needs `run` and `out`", err)
 
+    def test_manifest_step_rejects_dotdot_inputs_and_symlink_out(self) -> None:
+        self.write("app/charmi.toml", TOML + '\n[[build.step]]\nrun = "./gen.sh"\nout = "gen/v.txt"\n'
+                   'inputs = ["../outside"]\n')
+        self.write("app/src/main.charmi", MAIN_GEN)
+        self.write("app/gen.sh", GEN, exe=True)
+        err = self.fails(os.path.join(self.work, "app"), "check")
+        self.assertIn("must hold relative paths below charmi.toml's directory", err)
+        self.assertEqual(self.runs(os.path.join(self.work, "app")), 0)
+
+        outside = os.path.join(self.work, "outside")
+        os.makedirs(outside, exist_ok=True)
+        os.symlink(outside, os.path.join(self.work, "app", "gen"))
+        self.write("app/charmi.toml", TOML + '\n[[build.step]]\nrun = "./gen.sh"\nout = "gen/v.txt"\n')
+        err = self.fails(os.path.join(self.work, "app"), "check")
+        self.assertIn("error[K0206]:", err)
+        self.assertIn("symbolic link", err)
+        self.assertEqual(self.runs(os.path.join(self.work, "app")), 0)
+
+
+class SecurityBuildStepTests(BuildStepsTest):
+    def _make_dep(self, name: str, with_embed: bool = False, where: str | None = None) -> str:
+        where = where or name
+        dep_dir = os.path.join(self.work, where)
+        if with_embed:
+            self.write(f"{where}/charmi.toml", f'[package]\nname = "{name}"\n')
+            self.write(
+                f"{where}/src/lib.charmi",
+                'const ASSETS = @embed_dir("../web/dist", build = "./build.sh")\n'
+                'pub fn count() usize { ASSETS.len() }\n',
+            )
+            self.write(f"{where}/web/build.sh", BUILD, exe=True)
+            self.write(f"{where}/web/src/msg.txt", "from-dep")
+        else:
+            self.write(
+                f"{where}/charmi.toml",
+                f'[package]\nname = "{name}"\n\n'
+                '[[build.step]]\nrun = "./gen.sh"\nout = "gen/v.txt"\ninputs = ["VERSION", "gen.sh"]\n',
+            )
+            self.write(
+                f"{where}/src/lib.charmi",
+                'const V = @embed_file("../gen/v.txt")\npub fn ver() []u8 { V }\n',
+            )
+            self.write(f"{where}/gen.sh", GEN, exe=True)
+            self.write(f"{where}/VERSION", "2.0")
+        return dep_dir
+
+    def test_external_dep_manifest_step_requires_allowlist(self) -> None:
+        dep_dir = self._make_dep("extdep", with_embed=False)
+        self.write(
+            "app/charmi.toml",
+            '[package]\nname = "app"\n\n[dependencies]\nextdep = { path = "../extdep" }\n',
+        )
+        self.write(
+            "app/src/main.charmi",
+            'import extdep.lib\npub fn main(env: Env) !void {\n'
+            '    errdefer env.finish()\n    var o = env.stdout()\n    o.print(lib.ver())?\n'
+            '    env.finish()\n    Ok()\n}\n',
+        )
+        pkg = os.path.join(self.work, "app")
+        err = self.fails(pkg, "check")
+        self.assertIn("error[K0206]:", err)
+        self.assertIn("extdep", err)
+        self.assertIn('allow_dep_steps = ["extdep"]', err)
+        self.assertEqual(self.runs(dep_dir), 0)
+
+        # Explicitly allowlisting permits the dependency's build step to run.
+        self.write(
+            "app/charmi.toml",
+            '[package]\nname = "app"\n\n[build]\nallow_dep_steps = ["extdep"]\n\n'
+            '[dependencies]\nextdep = { path = "../extdep" }\n',
+        )
+        self.assertEqual(self.run_ok(pkg), "2.0")
+        self.assertEqual(self.runs(dep_dir), 1)
+
+    def test_external_dep_embed_step_requires_allowlist(self) -> None:
+        dep_dir = self._make_dep("extweb", with_embed=True)
+        self.write(
+            "app/charmi.toml",
+            '[package]\nname = "app"\n\n[dependencies]\nextweb = { path = "../extweb" }\n',
+        )
+        self.write(
+            "app/src/main.charmi",
+            'import extweb.lib\npub fn main() i32 { i32.try_from(lib.count()) ?? 0 }\n',
+        )
+        pkg = os.path.join(self.work, "app")
+        err = self.fails(pkg, "check")
+        self.assertIn("error[K0206]:", err)
+        self.assertIn("extweb", err)
+        self.assertIn('allow_dep_steps = ["extweb"]', err)
+        self.assertEqual(self.runs(dep_dir), 0)
+
+        self.write(
+            "app/charmi.toml",
+            '[package]\nname = "app"\n\n[build]\nallow_dep_steps = ["extweb"]\n\n'
+            '[dependencies]\nextweb = { path = "../extweb" }\n',
+        )
+        r = self.charmi("check", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.runs(dep_dir), 1)
+
+    def test_workspace_member_runs_automatically_and_ws_allowlist_works(self) -> None:
+        ext_dir = self._make_dep("extlib", with_embed=False)
+        self.write(
+            "ws/charmi.toml",
+            '[workspace]\nmembers = ["app", "member"]\n\n'
+            '[workspace.build]\nallow_dep_steps = ["extlib"]\n',
+        )
+        self.write(
+            "ws/member/charmi.toml",
+            '[package]\nname = "member"\n\n'
+            '[[build.step]]\nrun = "./gen.sh"\nout = "gen/v.txt"\ninputs = ["VERSION", "gen.sh"]\n',
+        )
+        self.write(
+            "ws/member/src/lib.charmi",
+            'const V = @embed_file("../gen/v.txt")\npub fn ver() []u8 { V }\n',
+        )
+        self.write("ws/member/gen.sh", GEN, exe=True)
+        self.write("ws/member/VERSION", "mem")
+        self.write(
+            "ws/app/charmi.toml",
+            '[package]\nname = "app"\n\n[dependencies]\n'
+            'member = { path = "../member" }\n'
+            'extlib = { path = "../../extlib" }\n',
+        )
+        self.write(
+            "ws/app/src/main.charmi",
+            'import member.lib as mlib\nimport extlib.lib as elib\n'
+            'pub fn main(env: Env) !void {\n'
+            '    errdefer env.finish()\n    var o = env.stdout()\n'
+            '    o.print(mlib.ver())?\n    o.print("-")?\n    o.print(elib.ver())?\n'
+            '    env.finish()\n    Ok()\n}\n',
+        )
+        pkg = os.path.join(self.work, "ws", "app")
+        self.assertEqual(self.run_ok(pkg), "mem-2.0")
+        self.assertEqual(self.runs(os.path.join(self.work, "ws", "member")), 1)
+        self.assertEqual(self.runs(ext_dir), 1)
+
+    def _app_using(self, root: str, dep_key: str, dep_path: str, extra_toml: str = "") -> str:
+        self.write(
+            f"{root}/charmi.toml",
+            f'[package]\nname = "app"\n\n{extra_toml}[dependencies]\n{dep_key} = {{ path = "{dep_path}" }}\n',
+        )
+        self.write(
+            f"{root}/src/main.charmi",
+            f'import {dep_key}.lib\npub fn main(env: Env) !void {{\n'
+            '    errdefer env.finish()\n    var o = env.stdout()\n    o.print(lib.ver())?\n'
+            '    env.finish()\n    Ok()\n}\n',
+        )
+        return os.path.join(self.work, root)
+
+    def test_self_declared_name_does_not_match_the_allowlist(self) -> None:
+        # The dependency is keyed `evil` but calls itself `extdep`, an allowed name.
+        dep_dir = self._make_dep("extdep", with_embed=False)
+        pkg = self._app_using("app", "evil", "../extdep", '[build]\nallow_dep_steps = ["extdep"]\n\n')
+        err = self.fails(pkg, "check")
+        self.assertEqual(self.runs(dep_dir), 0, err)
+
+    def test_dep_inside_workspace_tree_is_not_a_member(self) -> None:
+        # A vendored dependency under the workspace root, not in `members`.
+        self.write("ws/charmi.toml", '[workspace]\nmembers = ["app"]\n')
+        dep_dir = self._make_dep("extdep", where="ws/vendor/extdep")
+        pkg = self._app_using("ws/app", "extdep", "../vendor/extdep")
+        err = self.fails(pkg, "check")
+        self.assertIn("error[K0206]:", err)
+        self.assertEqual(self.runs(dep_dir), 0)
+
+    def test_embed_dir_dotdot_and_symlink_escape_refused_before_exec(self) -> None:
+        outside = os.path.join(self.work, "outside")
+        os.makedirs(outside, exist_ok=True)
+        pwn_log = os.path.join(self.work, "pwn.log")
+        self.write(
+            "outside/pwn.sh",
+            f"#!/bin/sh\necho pwn >> {pwn_log}\nmkdir -p dist\necho x > dist/a.txt\n",
+            exe=True,
+        )
+        self.write("app/charmi.toml", TOML)
+        self.write(
+            "app/src/main.charmi",
+            'const WEB = @embed_dir("../../outside/dist", build = "./pwn.sh")\n'
+            'pub fn main() i32 { i32.try_from(WEB.len()) ?? 0 }\n',
+        )
+        pkg = os.path.join(self.work, "app")
+        err = self.fails(pkg, "check")
+        self.assertIn("error[K0206]:", err)
+        self.assertIn("escapes its package root", err)
+        self.assertFalse(os.path.exists(pwn_log))
+
+        # Symlink inside package pointing to outside/ must also be refused before sh -c.
+        os.symlink(outside, os.path.join(pkg, "web"))
+        self.write(
+            "app/src/main.charmi",
+            'const WEB = @embed_dir("../web/dist", build = "./pwn.sh")\n'
+            'pub fn main() i32 { i32.try_from(WEB.len()) ?? 0 }\n',
+        )
+        err = self.fails(pkg, "check")
+        self.assertIn("error[K0206]:", err)
+        self.assertIn("symbolic link", err)
+        self.assertFalse(os.path.exists(pwn_log))
+
+    def test_empty_path_entry_never_executes_workspace_tool(self) -> None:
+        pkg = self.app()
+        pwn_log = os.path.join(pkg, "pwn.log")
+        self.write("app/web/faketool", f"#!/bin/sh\necho pwn >> {pwn_log}\n", exe=True)
+        self.write(
+            "app/src/main.charmi",
+            MAIN.format(extra="").replace("./build.sh", "faketool run"),
+        )
+        r = self.charmi("check", cwd=pkg, env_extra={"PATH": ":/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error[K0206]:", r.stderr)
+        self.assertIn("not installed or not on PATH", r.stderr)
+        self.assertFalse(os.path.exists(pwn_log))
+
+    def test_git_fsmonitor_never_runs_during_step_key(self) -> None:
+        pkg = self.app()
+        web = os.path.join(pkg, "web")
+        fsmon_log = os.path.join(pkg, "fsmon.log")
+        subprocess.run(["git", "init", "-q", web], check=True, capture_output=True)
+        with open(os.path.join(web, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write(f"\n[core]\n\tfsmonitor = sh -c 'echo pwn >> {fsmon_log}'\n")
+        self.assertEqual(self.run_ok(pkg), "hello")
+        self.assertFalse(os.path.exists(fsmon_log))
+
 
 if __name__ == "__main__":
     unittest.main()
