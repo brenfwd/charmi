@@ -1752,6 +1752,32 @@ class DevRerunTest(unittest.TestCase):
                 steps.sh("spot re-run", "sh", "-c", "sleep 600 & wait", write_log=False)
 
 
+class SlowUnitModulesTest(unittest.TestCase):
+    """test_cross (~26 min) is dropped from the spot checks unless the train touches cross/target code."""
+
+    def drop(self, changed, words):
+        done = subprocess.CompletedProcess([], 0, stdout="\n".join(changed), stderr="")
+        with mock.patch.object(qr, "git", return_value=done), mock.patch.object(qr, "log"):
+            return qr.drop_slow_modules("/w", words)
+
+    def test_it_is_dropped_when_no_cross_path_changed(self):
+        self.assertEqual(self.drop(["tools/coord/x.py"], ["tests.unit.test_cross", "tests.unit.test_a"]),
+                         ["tests.unit.test_a"])
+
+    def test_it_stays_when_cross_or_darwin_code_changed(self):
+        words = ["tests.unit.test_cross"]
+        self.assertEqual(self.drop(["charmc/src/codegen/x.charmi"], words), words)
+        self.assertEqual(self.drop(["std/darwin_x.charmi"], words), words)
+
+    def test_a_k_filter_is_kept_as_named(self):
+        words = ["tests.unit.test_cross", "-k", "arm"]
+        self.assertEqual(self.drop(["tools/coord/x.py"], words), words)
+
+    def test_an_unreadable_diff_keeps_it(self):
+        with mock.patch.object(qr, "git", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="")):
+            self.assertEqual(qr.drop_slow_modules("/w", ["tests.unit.test_cross"]), ["tests.unit.test_cross"])
+
+
 class ImportClosureRunsTest(unittest.TestCase):
     """spot_tests adds one `-k` run of the corpus tests whose import closure reaches a changed std module."""
 
