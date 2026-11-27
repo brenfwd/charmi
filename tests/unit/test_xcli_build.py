@@ -176,8 +176,8 @@ class DottedTargetResolutionTests(unittest.TestCase):
             self.assertTrue(files and all(build.has_in_file_tests(f) for f in files))
 
     def test_a_std_module_without_tests_or_directory_stays_unmatched(self):
-        _, unmatched = self.resolve("std.time.civil", "std.time.tz")
-        self.assertEqual(unmatched, ["std.time.civil", "std.time.tz"])
+        _, unmatched = self.resolve("std.time.civil", "std.time.error")
+        self.assertEqual(unmatched, ["std.time.civil", "std.time.error"])
 
     def test_unknown_dotted_names_are_still_unmatched(self):
         _, unmatched = self.resolve("tools.nope_not_here")

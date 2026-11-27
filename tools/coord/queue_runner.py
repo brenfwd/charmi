@@ -1127,34 +1127,53 @@ def module_target(worktree: str, module: str) -> str | None:
     return path if os.path.exists(os.path.join(worktree, path)) else None
 
 
-def red_run_targets(worktree: str, text: str) -> list[str] | None:
-    """The arguments that re-run what one `./x test` run's output `text` failed: its corpus tests (`-k NAME`), test
-    modules and unittest modules (with `-k test_name`); None when it names nothing (then the caller keeps the run whole)."""
+def red_run_units(worktree: str, text: str) -> list[list[str]] | None:
+    """The arguments that re-run what one `./x test` run's output `text` failed, one unit per failing thing: a corpus
+    test (`-k NAME`), a test module, a unittest module with `-k test_name` for each failing test (the Class is not
+    needed: `-k` matches the name).  None when it names nothing (then the caller keeps the run whole)."""
     modules = [module_target(worktree, m) for m in dict.fromkeys(MODULE_TEST_FAIL.findall(text))]
     if None in modules:
         return None
     unit_tests: dict[str, list[str]] = {}
     for name, module in UNITTEST_FAIL_ID.findall(text):
         unit_tests.setdefault(module, []).append(name)
-    words = list(modules) + [w for m, names in unit_tests.items() for w in (m, *[x for n in dict.fromkeys(names) for x in ("-k", n)])]
-    words += [w for name in dict.fromkeys(BOOTSTRAP_FAIL.findall(text)) for w in ("-k", name)]
-    return words or None
+    units = [[m] for m in modules]
+    units += [[m, *[w for n in dict.fromkeys(names) for w in ("-k", n)]] for m, names in unit_tests.items()]
+    units += [["-k", name] for name in dict.fromkeys(BOOTSTRAP_FAIL.findall(text))]
+    return units or None
 
 
-def spot_failures(out: str, worktree: str = "") -> list[list[str]]:
+def unit_size(unit: list[str]) -> int:
+    return sum(w != "-k" for w in unit)
+
+
+class SpotRuns(list):
+    """spot_failures' runs; `capped` when failing targets beyond ATTRIBUTE_MAX were left out (a green re-run then
+    proves nothing about them)."""
+    capped = False
+
+
+def spot_failures(out: str, worktree: str = "") -> SpotRuns:
     """`./x test` argument lists that re-run what a red spot stage failed, one per red run: its failing corpus tests,
     test modules (std.X | pkg.P.X | charmc/src/<path>.charmi) and unittest modules with -k NAME; a red run that names
-    nothing (a build error, a kill) is kept whole.  Green runs are dropped; a run with more than ATTRIBUTE_MAX
-    targets is kept whole too (the re-run would be no cheaper).  [] when no run is red (the caller bisects as before)."""
+    nothing (a build error, a kill) is kept whole.  Green runs are dropped.  Only the first ATTRIBUTE_MAX failing
+    targets of a run are kept (the re-run of 200 tests cost 26 min, 2026-11-27); [] when no run is red (the caller
+    bisects as before)."""
     heads = list(SPOT_RUN.finditer(out))
-    runs = []
+    runs = SpotRuns()
     for head, nxt in zip(heads, heads[1:] + [None]):
         text = out[head.end():nxt.start() if nxt else len(out)]
-        targets = red_run_targets(worktree, text)
-        if targets is None and not RUN_FAILED.search(text):
+        units = red_run_units(worktree, text)
+        if units is None and not RUN_FAILED.search(text):
             continue  # green
-        whole = shlex.split(head.group(1))
-        run = targets if targets and sum(w != "-k" for w in targets) <= ATTRIBUTE_MAX else whole
+        kept, size = [], 0
+        for unit in units or []:
+            if kept and size + unit_size(unit) > ATTRIBUTE_MAX:
+                runs.capped = True
+                break
+            kept.append(unit)
+            size += unit_size(unit)
+        run = [w for unit in kept for w in unit] or shlex.split(head.group(1))
         if run not in runs:
             runs.append(run)
     return runs
@@ -1253,6 +1272,69 @@ def import_closure_runs(worktree: str) -> list[list[str]]:
     return [[word for name in names for word in ("-k", name)]] if names else []
 
 
+TOOLING_PREFIXES = ("tools/", "tests/unit/", ".xcli/")
+
+
+def tooling_unit_modules(worktree: str, files: set[str]) -> list[str]:
+    """The tests/unit modules to run for a lane that changed `files`: a changed test module itself, and every module
+    that names a changed tools/ file (its import path `tools.coord.x` / `x`, or its path) in its source.  The whole
+    suite is not run: test_cross alone takes 26 min.  Sorted; [] when the lane touches no tooling."""
+    touched = sorted(f for f in files if f.startswith(TOOLING_PREFIXES))
+    if not touched:
+        return []
+    names = {os.path.splitext(os.path.basename(f))[0] for f in touched if not f.startswith("tests/unit/")}
+    paths = [f for f in touched if not f.startswith("tests/unit/")]
+    unit_dir = os.path.join(worktree, "tests", "unit")
+    modules = []
+    for entry in sorted(os.listdir(unit_dir)) if os.path.isdir(unit_dir) else []:
+        if not (entry.startswith("test_") and entry.endswith(".py")):
+            continue
+        rel = f"tests/unit/{entry}"
+        text = read_text(os.path.join(unit_dir, entry))
+        imports = re.compile(r"^\s*(?:from|import)\b[^\n]*\b(?:%s)\b" % "|".join(map(re.escape, names)), re.MULTILINE) if names else None
+        if rel in touched or (imports and imports.search(text)) or any(p in text for p in paths):
+            modules.append("tests.unit." + entry[:-3])
+    return modules
+
+
+def tooling_unit_runs(worktree: str, train: list[Entry]) -> list[list[str]]:
+    """One `./x test` run of the tests/unit modules (tooling_unit_modules) the train's lanes can break, minus the ones
+    their --tests already name: a fast tooling lane broke unrelated unit tests that only master-ci saw (2026-11-27)."""
+    changed = set().union(*lane_files(worktree, train).values()) if train else set()
+    named = {w for e in train for w in e.tests.split()}
+    modules = [m for m in tooling_unit_modules(worktree, changed) if m not in named]
+    if modules:
+        log(f"TOOLING UNIT {len(modules)} unit module(s) added to the spot checks: {' '.join(modules)}")
+    return [modules] if modules else []
+
+
+# Unit modules too slow for the spot checks (measured: test_cross cross-compiles the corpus, ~26 min; master-ci's
+# full tier runs it on what lands).  A lane naming one gets it only when the train touches CROSS_PATHS or the lane
+# narrows it with `-k` (then it is a filtered run, kept as named).
+SLOW_UNIT_MODULES = ("tests.unit.test_cross",)
+CROSS_PATHS = ("tests/unit/test_cross.py", "tests/unit/test_wasm.py", "tools/cross", "tools/affected.py",
+               "charmc/src/codegen/", "charmc/src/target", "charmc/src/link", "charmc/src/driver", "std/sys/", "std/os/",
+               "std/platform", "third_party/", "bootstrap/", "tests/charmc/wasm_build.py", "tests/run_tests.py")
+
+
+def touches_cross(worktree: str) -> bool:
+    """Does the train change cross/darwin/target code (CROSS_PATHS)?  True when the diff cannot be read."""
+    done = git(worktree, "diff", "--name-only", f"{ORIGIN_TRUNK}...HEAD")
+    if done.returncode != 0:
+        return True
+    return any(path.startswith(CROSS_PATHS) or "darwin" in path or "macos" in path for path in done.stdout.split())
+
+
+def drop_slow_modules(worktree: str, words: list[str]) -> list[str]:
+    """`words` without the whole-module slow unit modules (SLOW_UNIT_MODULES), unless the train touches cross code
+    or the words carry `-k` filters (an explicit narrowing); each drop is logged."""
+    slow = [w for w in words if w in SLOW_UNIT_MODULES]
+    if not slow or "-k" in words or touches_cross(worktree):
+        return words
+    log(f"NOTE slow unit module(s) not run in the spot checks (no cross/target path changed; master-ci runs them): {', '.join(slow)}")
+    return [w for w in words if w not in slow]
+
+
 def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     """The `./x test` runs for the train's --tests: one run of every lane's plain targets together (their union, in
     order), one run per lane that names `-k` filters, of that lane's own targets and filters, and one run of the
@@ -1262,7 +1344,7 @@ def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     plain: list[str] = []
     filtered: list[list[str]] = []
     for e in train:
-        words = matched_tests(worktree, e)
+        words = drop_slow_modules(worktree, matched_tests(worktree, e))
         if "-k" in words:
             if words not in filtered:
                 filtered.append(words)
@@ -1532,6 +1614,23 @@ def probe_dev(worktree: str, steps, lanes: list[Entry], names: list[str]) -> tup
     return not ok, out
 
 
+RERUN_INCONCLUSIVE = ("no result in", "dev build failed")  # sh's timeout line; ensure_dev_charmc's failure
+
+
+def rerun_inconclusive(out: str) -> bool:
+    """A re-run that timed out or could not build its compiler says nothing about the tests: on master +
+    nothing it read as "master red" (2026-11-27: test_cross hit its 1800 s on a loaded machine)."""
+    return any(marker in out for marker in RERUN_INCONCLUSIVE)
+
+
+class StageFlake(Exception):
+    """The failing targets of a red stage pass on the train when run again: a flake, the stage counts as green."""
+
+
+class TrunkRed(Exception):
+    """The failing targets are red on origin/<trunk> alone: no lane of the train broke them."""
+
+
 def probe_spot(worktree: str, steps, lanes: list[Entry], runs: list[list[str]]) -> tuple[bool, str]:
     """Is the re-run of the failing spot targets `runs` red on origin/<trunk> plus `lanes` merged?"""
     log(f"PROBE spot re-run on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
@@ -1539,7 +1638,7 @@ def probe_spot(worktree: str, steps, lanes: list[Entry], runs: list[list[str]]) 
     merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
     with steps.probe_logs():
         ok, out = steps.spot_rerun(runs)
-    return not ok, out
+    return not ok and not rerun_inconclusive(out), out
 
 
 def probe_smoke(worktree: str, steps, lanes: list[Entry], checks: list[str]) -> tuple[bool, str]:
@@ -1572,15 +1671,19 @@ def first_red_prefix(worktree: str, steps, train: list[Entry], stage: str, probe
 
 
 def find_culprit(worktree: str, steps, train: list[Entry], stage: str,
-                 probe_lanes=None) -> tuple[Entry, Entry | None, str] | None:
+                 probe_lanes=None, on_trunk_red=None) -> tuple[Entry, Entry | None, str] | None:
     """The lane that turns the train red: the last lane of the shortest red prefix (in merge order).  Its partner:
     when it is green alone, the earlier lane it is red with (a failure of the pair only).  The evidence is the
     output of the red probe.  None when the failure is not a lane's: master itself red, or no red when probed
-    again (a flake).  `probe_lanes(lanes)` -> (red, output) replaces the stage probe (the dev re-run)."""
+    again (a flake).  `probe_lanes(lanes)` -> (red, output) replaces the stage probe (the dev re-run);
+    `on_trunk_red(output)` is called when master alone is red (it may raise)."""
     def probe(lanes):
         return (probe_lanes or (lambda lanes: probe_red(worktree, steps, lanes, stage)))(lanes)
 
-    if probe([])[0]:
+    trunk_red, trunk_out = probe([])
+    if trunk_red:
+        if on_trunk_red:
+            on_trunk_red(trunk_out)
         return None
     found = first_red_prefix(worktree, steps, train, stage, probe)
     if found is None:
@@ -1623,17 +1726,23 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
 
 
 def attribute_by_rerun(worktree: str, steps, train: list[Entry], stage: str, what: str, rerun, probe, unpinned: str,
-                       fallback: str, red: bool = False):
+                       fallback: str, red: bool = False, rerun_decides: bool = False):
     """A red stage whose failing tests are named: re-run just those (`rerun()` -> (ok, out)) on the train, then in
     find_culprit's bisect with `probe(lanes)`.  The culprit (with its partner and evidence), or None (green on the
     train, master red, a flake): the caller bisects with `fallback` probes.  `red`: the caller has just seen the
-    re-run red on the train.  HEAD is left on origin/integ."""
+    re-run red on the train.  `rerun_decides` (the spot checks): a re-run green on the train raises StageFlake, one red
+    on master alone raises TrunkRed, instead of bisecting with `fallback` probes.  HEAD is left on origin/integ."""
     log(f"ATTRIBUTE {stage} red: re-running {what} on the train")
     found = None
     if not red and rerun()[0]:
+        if rerun_decides:
+            raise StageFlake(what)
         log(f"ATTRIBUTE {unpinned} does not pin it (green on the train): bisecting with {fallback} probes")
     else:
-        found = find_culprit(worktree, steps, train, stage, probe)
+        def trunk_red(evidence):
+            if rerun_decides:
+                raise TrunkRed(failure_lines(evidence))
+        found = find_culprit(worktree, steps, train, stage, probe, on_trunk_red=trunk_red)
         if found is None:
             log(f"ATTRIBUTE {unpinned} does not pin it (master red or no repro): bisecting with {fallback} probes")
     if found is None:
@@ -1656,7 +1765,8 @@ def attribute_spot(worktree: str, steps, train: list[Entry], runs: list[list[str
     targets = spot_target_names(runs)
     return attribute_by_rerun(worktree, steps, train, "spot checks", f"{len(targets)} target(s): {' '.join(targets)}",
                               lambda: steps.spot_rerun(runs), lambda lanes: probe_spot(worktree, steps, lanes, runs),
-                              "spot re-run", "spot", red)
+                              "spot re-run", "spot", red,
+                              rerun_decides=not red and not getattr(runs, "capped", False))
 
 
 def lane_files(worktree: str, train: list[Entry]) -> dict[str, set[str]]:
@@ -1773,7 +1883,13 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str
     smoke_checks = smoke_failures(out) if stage == "smoke" else []
     found, how = None, ""
     if spot_runs:
-        found = attribute_spot(worktree, steps, train, spot_runs)
+        try:
+            found = attribute_spot(worktree, steps, train, spot_runs)
+        except TrunkRed as red:
+            git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+            log(f"MASTER RED {' '.join(spot_target_names(spot_runs))} fail on {ORIGIN_TRUNK} without the train"
+                f" ({red}): no bisect, waiting for a trunk fix")
+            return False
         how = f"(re-run: {' '.join(spot_target_names(spot_runs))}) "
     elif smoke_checks:
         log(f"ATTRIBUTE smoke red: probing {' '.join(smoke_checks)} on the dev compiler")
@@ -1859,6 +1975,11 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                     formatted[lane] = formatted.get(lane, []) + files
                 continue
             evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
+        except StageFlake as flake:  # the failing targets pass again: the spot stage counts as green
+            git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+            log(f"FLAKE {flake}: green on the train when run again; continuing at the smoke stage")
+            resume_at = "smoke"
+            continue
         except EvictionRequested:  # the stage (or a bisect probe) was killed: the loop's top evicts, merges, restarts
             log("ABANDONED the stage in flight: a lane is evicted by hand")
             resume_at = ""
@@ -2067,10 +2188,7 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
-SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
-
-
-def main(argv: list[str]) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="./x queue", description="The integration train (see the module's text).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add", help="a pushed lane branch is ready; ensures charmi-queue.service runs")
@@ -2115,10 +2233,23 @@ def main(argv: list[str]) -> int:
     ev.add_argument("lane")
     ev.add_argument("--reason", default="")
     ev.set_defaults(run=cmd_evict)
-    rm = sub.add_parser("rm", help="take a pending or needs-author lane out of the queue")
+    rm = sub.add_parser("rm", aliases=["remove"], help="take a pending or needs-author lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def subcommand_names(ap: argparse.ArgumentParser) -> tuple[str, ...]:
+    """Every subcommand word the parser accepts, aliases included (merge_queue.QUEUE_COMMANDS must route them all)."""
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    return tuple(sub.choices)
+
+
+SUBCOMMANDS = subcommand_names(build_parser())
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
     return args.run(args)
 
 
