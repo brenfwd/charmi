@@ -33,7 +33,7 @@ bootstrap or charmc-build failure reverts the culprit's merge (gated lanes recor
 A conflict outside the generated files (VS Code snapshots, which take a side and are regenerated) sends the lane to
 needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (`BISECT`, one `PROBE` per prefix:
 master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red (a bootstrap red that names failing corpus tests is first attributed with the dev
-charmc: `ATTRIBUTE`, `PROBE dev re-run`, ~2 min a probe; the bootstrap bisect is the fallback; the spot checks add up to SPOT_CORPUS_CAP import-closure tests):
+charmc: `ATTRIBUTE`, `PROBE dev re-run`, ~2 min a probe; the bootstrap bisect is the fallback; a spot-check red that names failing targets re-runs only those, `PROBE spot re-run`, and after an eviction re-runs them again before resuming, so several culprits go in one pass; the spot checks add up to SPOT_CORPUS_CAP import-closure tests):
 `EVICTED <lane> <stage> <evidence>`, the lane to needs-author, the rest merged again and re-run from the red stage
 (regen always runs again).  A red it cannot pin on a lane (the trunk itself red, a flake, a push or fetch stage)
 waits, with no deadline, for a fixer's push to origin/integ; the batch then starts again from preflight.  With
@@ -852,21 +852,49 @@ class Steps:
             ok, out = True, "no failing test is in this tree"
             self.write_stage_log("dev re-run", ok, out)
             return ok, out
+        ok, out = self.ensure_dev_charmc()
+        if not ok:
+            self.write_stage_log("dev re-run", ok, out)
+            return ok, out
+        return self.sh("dev re-run", os.path.join(self.worktree, "x"), "test", "--local", *words,
+                       env=self.dev_env(), timeout=1800)
+
+    def dev_env(self) -> dict[str, str]:
+        return {"CHARMC": os.path.join(self.worktree, "build", "dev", "charmc")}
+
+    def ensure_dev_charmc(self) -> tuple[bool, str]:
+        """build/dev/charmc for this tree, rebuilt when `HEAD:charmc` differs from the stamp of the last build."""
         dev = os.path.join(self.worktree, "build", "dev")
         stamp = os.path.join(dev, DEV_STAMP)
         tree = git(self.worktree, "rev-parse", "HEAD:charmc").stdout.strip()
-        if read_text(stamp) != tree:
-            ok, out = self.sh("dev build", "sh", os.path.join(self.worktree, "tools", "coord", "devbuild.sh"),
-                              timeout=3600, write_log=False)
-            if not ok:
-                out = f"dev build failed\n{out}"
-                self.write_stage_log("dev re-run", ok, out)
-                return ok, out
-            os.makedirs(dev, exist_ok=True)
-            with open(stamp, "w", encoding="utf-8") as f:
-                f.write(tree)
-        return self.sh("dev re-run", os.path.join(self.worktree, "x"), "test", "--local", *words,
-                       env={"CHARMC": os.path.join(dev, "charmc")}, timeout=1800)
+        if read_text(stamp) == tree:
+            return True, ""
+        ok, out = self.sh("dev build", "sh", os.path.join(self.worktree, "tools", "coord", "devbuild.sh"),
+                          timeout=3600, write_log=False)
+        if not ok:
+            return False, f"dev build failed\n{out}"
+        os.makedirs(dev, exist_ok=True)
+        with open(stamp, "w", encoding="utf-8") as f:
+            f.write(tree)
+        return True, ""
+
+    def spot_rerun(self, runs: list[list[str]]) -> tuple[bool, str]:
+        """The failing targets of a red spot stage (spot_failures) on this tree's dev charmc: one `./x test --local`
+        per run, in the format of `spot` (so a red one is parsed again).  Targets the tree lacks are dropped (a lane
+        added the test): green when none is left.  No preflight or regen: the targets need neither."""
+        kept = [words for words in (drop_unmatched(self.worktree, run, "spot re-run") for run in runs) if words]
+        if not kept:
+            ok, out = True, "no failing test is in this tree"
+            self.write_stage_log("spot re-run", ok, out)
+            return ok, out
+        ok, out = self.ensure_dev_charmc()
+        if ok:
+            results = [self.sh("spot re-run", os.path.join(self.worktree, "x"), "test", "--local", *words,
+                               env=self.dev_env(), timeout=1800, write_log=False) for words in kept]
+            out = "\n".join(f"$ ./x test {' '.join(words)}\n{text}" for words, (_, text) in zip(kept, results))
+            ok = all(passed for passed, _ in results)
+        self.write_stage_log("spot re-run", ok, out)
+        return ok, out
 
     def quick(self) -> tuple[bool, str]:
         """An optimistic lane's last check: ci.sh's quick tier on the stages its change affects (`--affected`
@@ -1066,6 +1094,59 @@ def bootstrap_failures(out: str) -> list[str]:
     """The corpus tests a red bootstrap names (`FAIL     run/x.charmi`, `FAIL     run/pkg/`), in order, deduped, at
     most ATTRIBUTE_MAX; [] when it failed otherwise (build, stage2 != stage3)."""
     return list(dict.fromkeys(BOOTSTRAP_FAIL.findall(out)))[:ATTRIBUTE_MAX]
+
+
+SPOT_RUN = re.compile(r"^\$ \./x test (.*)$", re.MULTILINE)  # Steps.spot's header of each run
+MODULE_TEST_FAIL = re.compile(r"^test (\S+): \".*\" \.\.\. FAILED$", re.MULTILINE)  # std/pkg/charmc test blocks
+UNITTEST_FAIL_ID = re.compile(r"^(?:FAIL|ERROR): (\w+) \((tests\.[\w.]+?)\.\w+\.\w+\)", re.MULTILINE)
+RUN_FAILED = re.compile(r"^x test: .*FAILED", re.MULTILINE)
+
+
+def module_target(worktree: str, module: str) -> str | None:
+    """The `./x test` argument that runs the test blocks of `module` (as `test MODULE: ...` names it): std.X and pkg.P.X
+    as they are, a charmc module (`frontend.parser`) as its file; None when that file is not in the tree."""
+    if module.startswith(("std.", "pkg.")):
+        return module
+    path = f"charmc/src/{module.replace('.', '/')}.charmi"
+    return path if os.path.exists(os.path.join(worktree, path)) else None
+
+
+def red_run_targets(worktree: str, text: str) -> list[str] | None:
+    """The arguments that re-run what one `./x test` run's output `text` failed: its corpus tests (`-k NAME`), test
+    modules and unittest modules (with `-k test_name`); None when it names nothing (then the caller keeps the run whole)."""
+    modules = [module_target(worktree, m) for m in dict.fromkeys(MODULE_TEST_FAIL.findall(text))]
+    if None in modules:
+        return None
+    unit_tests: dict[str, list[str]] = {}
+    for name, module in UNITTEST_FAIL_ID.findall(text):
+        unit_tests.setdefault(module, []).append(name)
+    words = list(modules) + [w for m, names in unit_tests.items() for w in (m, *[x for n in dict.fromkeys(names) for x in ("-k", n)])]
+    words += [w for name in dict.fromkeys(BOOTSTRAP_FAIL.findall(text)) for w in ("-k", name)]
+    return words or None
+
+
+def spot_failures(out: str, worktree: str = "") -> list[list[str]]:
+    """`./x test` argument lists that re-run what a red spot stage failed, one per red run: its failing corpus tests,
+    test modules (std.X | pkg.P.X | charmc/src/<path>.charmi) and unittest modules with -k NAME; a red run that names
+    nothing (a build error, a kill) is kept whole.  Green runs are dropped; a run with more than ATTRIBUTE_MAX
+    targets is kept whole too (the re-run would be no cheaper).  [] when no run is red (the caller bisects as before)."""
+    heads = list(SPOT_RUN.finditer(out))
+    runs = []
+    for head, nxt in zip(heads, heads[1:] + [None]):
+        text = out[head.end():nxt.start() if nxt else len(out)]
+        targets = red_run_targets(worktree, text)
+        if targets is None and not RUN_FAILED.search(text):
+            continue  # green
+        whole = shlex.split(head.group(1))
+        run = targets if targets and sum(w != "-k" for w in targets) <= ATTRIBUTE_MAX else whole
+        if run not in runs:
+            runs.append(run)
+    return runs
+
+
+def spot_target_names(runs: list[list[str]]) -> list[str]:
+    """The targets of `runs` for a log line: the arguments without the `-k`s."""
+    return [w for run in runs for w in run if w != "-k"]
 
 
 def short(worktree: str) -> str:
@@ -1425,6 +1506,16 @@ def probe_dev(worktree: str, steps, lanes: list[Entry], names: list[str]) -> tup
     return not ok, out
 
 
+def probe_spot(worktree: str, steps, lanes: list[Entry], runs: list[list[str]]) -> tuple[bool, str]:
+    """Is the re-run of the failing spot targets `runs` red on origin/<trunk> plus `lanes` merged?"""
+    log(f"PROBE spot re-run on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.spot_rerun(runs)
+    return not ok, out
+
+
 def first_red_prefix(worktree: str, steps, train: list[Entry], stage: str, probe) -> tuple[int, str] | None:
     """The size of the shortest prefix of `train` that is red (binary search) and its output; None when even the
     whole train is not red.  `probe(lanes)` is the test; red is assumed of nothing."""
@@ -1495,25 +1586,41 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
     return True
 
 
-def attribute_with_dev(worktree: str, steps, train: list[Entry], stage: str, out: str):
-    """A red bootstrap that names failing corpus tests: re-run them with the dev compiler, on the train and then in
-    find_culprit's bisect.  The culprit (with its partner and evidence), or None (no named test, green on the train,
-    master red, a flake): the caller bisects with bootstrap probes.  HEAD is left on origin/integ."""
-    names = bootstrap_failures(out) if stage == "bootstrap" else []
-    if not names:
-        return None
-    log(f"ATTRIBUTE bootstrap red: re-running {len(names)} failing test(s) with the dev compiler on the train")
-    ok, _ = steps.dev_rerun(names)
+def attribute_by_rerun(worktree: str, steps, train: list[Entry], stage: str, what: str, rerun, probe, unpinned: str,
+                       fallback: str, red: bool = False):
+    """A red stage whose failing tests are named: re-run just those (`rerun()` -> (ok, out)) on the train, then in
+    find_culprit's bisect with `probe(lanes)`.  The culprit (with its partner and evidence), or None (green on the
+    train, master red, a flake): the caller bisects with `fallback` probes.  `red`: the caller has just seen the
+    re-run red on the train.  HEAD is left on origin/integ."""
+    log(f"ATTRIBUTE {stage} red: re-running {what} on the train")
     found = None
-    if ok:
-        log("ATTRIBUTE dev compiler does not pin it (green on the train): bisecting with bootstrap probes")
+    if not red and rerun()[0]:
+        log(f"ATTRIBUTE {unpinned} does not pin it (green on the train): bisecting with {fallback} probes")
     else:
-        found = find_culprit(worktree, steps, train, stage, lambda lanes: probe_dev(worktree, steps, lanes, names))
+        found = find_culprit(worktree, steps, train, stage, probe)
         if found is None:
-            log("ATTRIBUTE dev compiler does not pin it (master red or no repro): bisecting with bootstrap probes")
+            log(f"ATTRIBUTE {unpinned} does not pin it (master red or no repro): bisecting with {fallback} probes")
     if found is None:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
     return found
+
+
+def attribute_with_dev(worktree: str, steps, train: list[Entry], stage: str, out: str):
+    """A red bootstrap that names failing corpus tests: attribute_by_rerun with the dev compiler's re-run."""
+    names = bootstrap_failures(out) if stage == "bootstrap" else []
+    if not names:
+        return None
+    return attribute_by_rerun(worktree, steps, train, stage, f"{len(names)} failing test(s) with the dev compiler",
+                              lambda: steps.dev_rerun(names), lambda lanes: probe_dev(worktree, steps, lanes, names),
+                              "dev compiler", "bootstrap")
+
+
+def attribute_spot(worktree: str, steps, train: list[Entry], runs: list[list[str]], red: bool = False):
+    """A red spot stage: attribute_by_rerun of the failing targets `runs` (spot_failures)."""
+    targets = spot_target_names(runs)
+    return attribute_by_rerun(worktree, steps, train, "spot checks", f"{len(targets)} target(s): {' '.join(targets)}",
+                              lambda: steps.spot_rerun(runs), lambda lanes: probe_spot(worktree, steps, lanes, runs),
+                              "spot re-run", "spot", red)
 
 
 def lane_files(worktree: str, train: list[Entry]) -> dict[str, set[str]]:
@@ -1584,6 +1691,37 @@ def autofmt(worktree: str, steps, train: list[Entry], out: str, tried: set[str])
     return by_lane
 
 
+def evict_lane(worktree: str, steps, train: list[Entry], stage: str, how: str, found, old_integ: str) -> None:
+    """Move the culprit `found` (find_culprit's answer) back to pending, held until its branch moves, and merge the
+    rest of the train again."""
+    culprit, partner, evidence = found
+    pair = f"(red only together with {partner.lane}) " if partner else ""
+    logs = steps.archive_eviction(culprit.lane)
+    log(f"EVICTED {culprit.lane} {stage} {how}{pair}{failure_lines(evidence)} (logs: ./x why {logs})")
+    hold_for_author(culprit, "EVICTED", f"{stage} {pair}(logs: ./x why {logs})", worktree, evicted_stage=stage)
+    train.remove(culprit)
+    merge_train(worktree, train, keep_fixes_of=old_integ)
+
+
+def evict_spot_culprits(worktree: str, steps, train: list[Entry], runs: list[list[str]], evicted: Entry,
+                        old_integ: str) -> None:
+    """After a spot culprit: several lanes can each fail a target of the same red stage (2026-11-27: two lanes, two
+    tests).  Re-run the targets on the new integ (~1 min, not a full spot stage): green -> the train resumes at the
+    spot checks; red -> attribute the targets that still fail and evict again, at most one round per lane."""
+    for _ in range(len(train)):
+        ok, out = steps.spot_rerun(runs)
+        if ok:
+            log(f"ATTRIBUTE green after evicting {evicted.lane}: resuming at the spot checks")
+            return
+        runs = spot_failures(out, worktree) or runs
+        log(f"ATTRIBUTE still red after evicting {evicted.lane}: {' '.join(spot_target_names(runs))}")
+        found = attribute_spot(worktree, steps, train, runs, red=True)
+        if found is None:
+            return
+        evicted = found[0]
+        evict_lane(worktree, steps, train, "spot checks", f"(re-run: {' '.join(spot_target_names(runs))}) ", found, old_integ)
+
+
 def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
@@ -1595,33 +1733,36 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str
     log(f"BISECT {stage} red at {short(worktree)} ({failure_lines(out)}): probing {len(train)} lane(s), "
         f"each probe up to the {stage} (./x why {QUEUE_LANE})")
     old_integ = rev(worktree, f"origin/{INTEG}")
-    found, how = attribute_with_dev(worktree, steps, train, stage, out), ""
-    failure = preflight_failure(out) if stage == "preflight" else None
-    if found:
-        how = f"(dev re-run: {' '.join(bootstrap_failures(out))}) "
-    elif failure and failure.check:
-        touched = lane_files(worktree, train)
-        found = attribute_by_file(worktree, train, out, touched)
-        if found:
-            how = f"(file: {' '.join(failure.files or failure.commits)}) "
-        else:  # one probed check instead of a full preflight; the train's compiler judges fmt unless a lane changes it
-            only = "lint" if failure.check in ("style-lint", "ratchet") else failure.check
-            reuse = failure.check == "fmt" and not touches(set().union(*touched.values()), FORMATTER_PATHS)
-            log(f"ATTRIBUTE preflight[{only}] bisecting with preflight --only {only}")
-            found = find_culprit(worktree, steps, train, stage,
-                                 lambda lanes: probe_preflight(worktree, steps, lanes, only, reuse))
+    spot_runs = spot_failures(out, worktree) if stage == "spot checks" else []
+    found, how = None, ""
+    if spot_runs:
+        found = attribute_spot(worktree, steps, train, spot_runs)
+        how = f"(re-run: {' '.join(spot_target_names(spot_runs))}) "
     else:
-        found = find_culprit(worktree, steps, train, stage)
+        found = attribute_with_dev(worktree, steps, train, stage, out)
+        how = f"(dev re-run: {' '.join(bootstrap_failures(out))}) "
+    failure = preflight_failure(out) if stage == "preflight" else None
+    if not found:
+        how = ""
+        if failure and failure.check:
+            touched = lane_files(worktree, train)
+            found = attribute_by_file(worktree, train, out, touched)
+            if found:
+                how = f"(file: {' '.join(failure.files or failure.commits)}) "
+            else:  # one probed check instead of a full preflight; the train's compiler judges fmt unless a lane changes it
+                only = "lint" if failure.check in ("style-lint", "ratchet") else failure.check
+                reuse = failure.check == "fmt" and not touches(set().union(*touched.values()), FORMATTER_PATHS)
+                log(f"ATTRIBUTE preflight[{only}] bisecting with preflight --only {only}")
+                found = find_culprit(worktree, steps, train, stage,
+                                     lambda lanes: probe_preflight(worktree, steps, lanes, only, reuse))
+        else:
+            found = find_culprit(worktree, steps, train, stage)
     if found is None:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
         return False
-    culprit, partner, evidence = found
-    pair = f"(red only together with {partner.lane}) " if partner else ""
-    logs = steps.archive_eviction(culprit.lane)
-    log(f"EVICTED {culprit.lane} {stage} {how}{pair}{failure_lines(evidence)} (logs: ./x why {logs})")
-    hold_for_author(culprit, "EVICTED", f"{stage} {pair}(logs: ./x why {logs})", worktree, evicted_stage=stage)
-    train.remove(culprit)
-    merge_train(worktree, train, keep_fixes_of=old_integ)
+    evict_lane(worktree, steps, train, stage, how, found, old_integ)
+    if spot_runs and how.startswith("(re-run"):
+        evict_spot_culprits(worktree, steps, train, spot_runs, found[0], old_integ)
     return True
 
 

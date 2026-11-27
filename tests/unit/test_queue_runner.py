@@ -63,6 +63,8 @@ class FakeSteps:
         self.kept, self.probe_count = [], 0
         self.spot_tests = None
         self.dev_names, self.dev_always_red = None, False
+        self.spot_names = []  # corpus tests a red `spot-bad` stage names
+        self.rerun_runs = None
         self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
         self.fmt_noop = False  # fmt changes nothing (a formatter that disagrees with the check)
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
@@ -127,7 +129,24 @@ class FakeSteps:
     def spot(self, tests):
         self.calls.append("spot")
         self.spot_tests = tests
-        return not self.has("spot-bad"), "FAIL: test_spot"
+        if self.has("spot-bad"):  # `spot_names`: the corpus tests it names, if any (its re-run is green: a flake)
+            return False, "".join(f"$ ./x test -k {n}\nFAIL     {n}\n" for n in self.spot_names) or "FAIL: test_spot"
+        red = self.spot_red_names()
+        return not red, "$ ./x test std.x\nx test: std passed\n" + self.spot_red_output(red)
+
+    def spot_red_names(self):
+        """The corpus tests a `spotr-NAME` file in the tree fails (the spot stage and its re-run name them)."""
+        return sorted(n[len("spotr-"):] for n in os.listdir(self.worktree) if n.startswith("spotr-"))
+
+    def spot_red_output(self, names):
+        return "".join(f"$ ./x test -k run/{n}.charmi\nFAIL     run/{n}.charmi\n" for n in names)
+
+    def spot_rerun(self, runs):
+        self.calls.append("spot-rerun")
+        self.rerun_runs = runs
+        asked = {w for run in runs for w in run}
+        red = [n for n in self.spot_red_names() if f"run/{n}.charmi" in asked]
+        return not red, self.spot_red_output(red)
 
     def quick(self):
         self.calls.append("quick")
@@ -550,6 +569,52 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertRegex(self.events(), r" EVICTED b bootstrap VERIFY ")
         self.assertNotIn("dev re-run: run", self.events())
         self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a"], ["b"]))
+
+    def test_a_spot_red_is_attributed_by_re_running_the_failing_targets_only(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "a.txt"), ("b", "spotr-A"), ("c", "c.txt"))
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "c"], ["b"]))
+        self.assertIn(" ATTRIBUTE spot checks red: re-running 1 target(s): run/A.charmi on the train\n", self.events())
+        self.assertIn(" PROBE spot re-run on master + a b\n", self.events())
+        self.assertRegex(self.events(), r" EVICTED b spot checks \(re-run: run/A.charmi\) ")
+        self.assertNotIn(" PROBE spot checks ", self.events())
+        calls = self.steps.calls
+        first = calls.index("spot")
+        resumed = calls.index("spot", first + 1)  # the train's own spot stage again, after the eviction
+        self.assertEqual({c for c in calls[first + 1:resumed] if c != "regen"}, {"spot-rerun"})
+
+    def test_two_lanes_failing_two_targets_are_evicted_without_a_full_spot_run_between(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "spotr-A"), ("m", "m.txt"), ("b", "spotr-B"))
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["m"], ["a", "b"]))
+        events = self.events()
+        evicted_a = events.index(" EVICTED a spot checks (re-run: run/A.charmi run/B.charmi)")
+        still = events.index(" ATTRIBUTE still red after evicting a: run/B.charmi")
+        evicted_b = events.index(" EVICTED b spot checks (re-run: run/B.charmi)")
+        self.assertLess(evicted_a, still)
+        self.assertLess(still, evicted_b)
+        self.assertEqual(self.steps.calls.count("spot"), 2)  # the red one, and the resumed one that is green
+        self.assertIn(" ATTRIBUTE green after evicting b: resuming at the spot checks", events)
+
+    def test_a_spot_red_its_re_run_does_not_show_is_bisected_with_the_spot_stage(self):
+        self.set_evict(True)
+        self.steps.spot_names = ["run/flaky.charmi"]
+        self.add_lanes(("a", "a.txt"), ("b", "spot-bad"))
+        self.run_queue(once=True)
+        self.assertIn("ATTRIBUTE spot re-run does not pin it (green on the train): bisecting with spot probes", self.events())
+        self.assertIn(" PROBE spot checks on master + a b\n", self.events())
+        self.assertRegex(self.events(), r" EVICTED b spot checks ")
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a"], ["b"]))
+
+    def test_a_spot_red_naming_nothing_is_bisected_as_before(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "a.txt"), ("b", "spot-bad"))  # "FAIL: test_spot": no target
+        self.run_queue(once=True)
+        self.assertNotIn("ATTRIBUTE", self.events())
+        self.assertNotIn("spot-rerun", self.steps.calls)
+        self.assertEqual(self.lanes("needs-author"), ["b"])
 
     def test_a_bootstrap_red_without_failing_tests_does_not_use_the_dev_compiler(self):
         self.set_evict(True)
@@ -1404,6 +1469,47 @@ class BootstrapFailuresTest(unittest.TestCase):
         self.assertEqual(len(qr.bootstrap_failures(out)), qr.ATTRIBUTE_MAX)
 
 
+class SpotFailuresTest(unittest.TestCase):
+    """spot_failures: the `./x test` arguments that re-run what a red spot stage failed."""
+
+    def run_out(self, header, body, summary="x test: unittest FAILED (exit 1)"):
+        return f"$ ./x test {header}\n{body}\n{summary}\n"
+
+    def test_the_real_red_log_of_app_packager_9_names_the_one_corpus_test(self):
+        with open(os.path.join(os.path.dirname(__file__), "data", "spot_red_app_packager_9.out"), encoding="utf-8") as f:
+            out = f.read()
+        self.assertEqual(qr.spot_failures(out), [["-k", "run/leak_check/cli_parse/"]])  # the green 298 s run is dropped
+
+    def test_each_kind_of_failure_gives_its_argument(self):
+        with tempfile.TemporaryDirectory() as tree:
+            os.makedirs(os.path.join(tree, "charmc", "src", "frontend"))
+            open(os.path.join(tree, "charmc", "src", "frontend", "parser.charmi"), "w", encoding="utf-8").close()
+            out = (self.run_out("std.http frontend.parser", 'test std.http: "x y" ... FAILED\n'
+                                'test std.http: "z" ... FAILED\ntest frontend.parser: "p" ... FAILED') +
+                   self.run_out("tests.unit.test_m", "FAIL: test_x (tests.unit.test_m.Class.test_x)\n"
+                                "ERROR: test_y (tests.unit.test_m.Class.test_y)") +
+                   self.run_out("-k run/a.charmi", "PASS     run/a.charmi", "x test: corpus passed"))
+            self.assertEqual(qr.spot_failures(out, tree), [
+                ["std.http", "charmc/src/frontend/parser.charmi"],
+                ["tests.unit.test_m", "-k", "test_x", "-k", "test_y"]])
+
+    def test_a_red_run_that_names_nothing_is_kept_whole_and_green_runs_are_dropped(self):
+        out = (self.run_out("-k run/a.charmi std.b", "compile failed") + self.run_out("std.c", "ok", "x test: std passed"))
+        self.assertEqual(qr.spot_failures(out), [["-k", "run/a.charmi", "std.b"]])
+        self.assertEqual(qr.spot_failures(self.run_out("std.c", "ok", "x test: std passed")), [])
+        self.assertEqual(qr.spot_failures("no headers, FAIL: x"), [])
+
+    def test_a_charmc_module_without_a_file_keeps_the_run_whole(self):
+        out = self.run_out("charmc/src/x.charmi std.y", 'test no.such.module: "t" ... FAILED')
+        self.assertEqual(qr.spot_failures(out, "/nonexistent"), [["charmc/src/x.charmi", "std.y"]])
+
+    def test_more_than_attribute_max_targets_keep_the_run_whole(self):
+        body = "\n".join(f"FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX + 1))
+        self.assertEqual(qr.spot_failures(self.run_out("-k run", body, "x test: corpus FAILED")), [["-k", "run"]])
+        body = "\n".join(f"FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX))
+        self.assertEqual(len(qr.spot_failures(self.run_out("-k run", body))[0]), 2 * qr.ATTRIBUTE_MAX)
+
+
 class DevRerunTest(unittest.TestCase):
     """Steps.dev_rerun with `sh` and git faked: a rebuild when HEAD:charmc changes, never for the same tree."""
 
@@ -1474,6 +1580,38 @@ class DevRerunTest(unittest.TestCase):
                 f.write("r\n")
             with self.assertRaises(qr.EvictionRequested):
                 steps.sh("dev re-run", "sh", "-c", "sleep 600 & wait", write_log=False)
+
+    def test_the_spot_re_run_shares_the_dev_build_with_dev_rerun(self):
+        self.steps.dev_rerun(["run/a.charmi"])
+        self.ran.clear()
+        ok, out = self.steps.spot_rerun([["-k", "run/a.charmi"], ["-k", "run/b.charmi"]])
+        self.assertEqual([s for s, _, _ in self.ran], ["spot re-run", "spot re-run"])  # no second build
+        self.assertEqual(self.ran[0][1][1:], ("test", "--local", "-k", "run/a.charmi"))
+        self.assertEqual(self.ran[0][2], {"CHARMC": os.path.join(self.worktree, "build", "dev", "charmc")})
+        self.assertIn("$ ./x test -k run/b.charmi\nok", out)
+        self.ran.clear()
+        self.tree = "tree2"
+        self.steps.spot_rerun([["-k", "run/a.charmi"]])
+        self.assertEqual([s for s, _, _ in self.ran], ["dev build", "spot re-run"])
+
+    def test_a_spot_re_run_of_targets_the_tree_lacks_is_green(self):
+        self.unmatched = ["run/new.charmi"]
+        ok, out = self.steps.spot_rerun([["-k", "run/new.charmi"]])
+        self.assertEqual((ok, self.ran), (True, []))
+
+    def test_a_failed_dev_build_makes_the_spot_re_run_red(self):
+        with mock.patch.object(self.steps, "sh", lambda stage, *argv, **kw: (stage != "dev build", "boom")):
+            ok, out = self.steps.spot_rerun([["-k", "run/a.charmi"]])
+        self.assertFalse(ok)
+        self.assertTrue(out.startswith("dev build failed"))
+
+    def test_a_manual_eviction_kills_a_spot_re_run_probe(self):
+        steps = qr.Steps(self.worktree, logs="spot-rerun-test")
+        with mock.patch.object(qr, "EVICT_POLL_SECONDS", 0.05):
+            with open(os.path.join(qr.evict_dir(), "x"), "w", encoding="utf-8") as f:
+                f.write("r\n")
+            with self.assertRaises(qr.EvictionRequested):
+                steps.sh("spot re-run", "sh", "-c", "sleep 600 & wait", write_log=False)
 
 
 class ImportClosureRunsTest(unittest.TestCase):
