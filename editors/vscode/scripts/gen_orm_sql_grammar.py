@@ -22,7 +22,7 @@ CONSTANTS = ["NULL", "TRUE", "FALSE"]
 def sql_lists(lsp: str) -> tuple[list[str], list[str]]:
     """(keywords, function names) of the language server's SQL_KEYWORDS and SQL_FUNCTIONS."""
     kws = re.findall(r'"([A-Z]+)"', lsp.split("pub const SQL_KEYWORDS")[1].split("= [")[1].split("]")[0])
-    funcs = re.findall(r'\("([a-z_]+)", ', lsp.split("pub const SQL_FUNCTIONS")[1].split("= [")[1].split("\n]")[0])
+    funcs = re.findall(r'\("([a-z0-9_]+)", ', lsp.split("pub const SQL_FUNCTIONS")[1].split("= [")[1].split("\n]")[0])
     assert kws and funcs, "SQL_KEYWORDS or SQL_FUNCTIONS not found in " + LSP_SOURCE
     return kws, funcs
 
@@ -67,7 +67,7 @@ def grammar() -> dict:
         {"name": "keyword.operator.logical.sql.charmi", "match": "(?i)\\b(" + alternation(LOGICAL) + ")\\b"},
         {"name": "keyword.other.sql.charmi", "match": "(?i)\\b(" + alternation(other) + ")\\b"},
         {"name": "support.function.sql.charmi", "match": "(?i)\\b(" + alternation(funcs) + ")\\b(?=\\s*\\()"},
-        {"name": "keyword.operator.sql.charmi", "match": "\\|\\||<=|>=|<>|!=|==|[-+*/%<>=]"},
+        {"name": "keyword.operator.sql.charmi", "match": "->>|->|\\|\\||<<|>>|<=|>=|<>|!=|==|[-+*/%<>=&|~]"},
         {"name": "punctuation.separator.comma.sql.charmi", "match": ","},
         {"name": "punctuation.accessor.dot.sql.charmi", "match": "\\."},
         {

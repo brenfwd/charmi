@@ -4,17 +4,49 @@
 
 import std.collections.List
 import std.db as sdb
+import std.db.orm
 import std.db.orm.core
+import std.io
 import std.json
+import std.json.write as jw
 import std.mem.Allocator
 import std.meta.text
 import std.str.String
 
 const DbError = sdb.Error
 
+/// `E` is a single-column row struct (`struct { pub id: i64 }`, as `INSERT .. RETURNING id` returns), so a
+/// `List(E)` or `RowList(E)` can be passed directly to `IN $rows` without copying into a `List(i64)`.
+fn is_single_col_row(comptime E: type) bool {
+    comptime if E.kind_of == .Struct and E != String and E != List(u8) {
+        E.fields.len == 1
+    } else {
+        false
+    }
+}
+
+/// `E` is a multi-column row struct (rejected by `IN $rows` with a dedicated error).
+fn is_multi_col_row(comptime E: type) bool {
+    comptime if E.kind_of == .Struct and E != String and E != List(u8) {
+        E.fields.len > 1
+    } else {
+        false
+    }
+}
+
+/// Whether scalar value type `V` fits the column's `Bound` type `B`.
+fn scalar_fits(comptime B: type, comptime V: type) bool {
+    comptime {
+        V == B or
+            (B.kind_of == .Int and V.kind_of == .Int) or
+            (B == []u8 and (V == String or orm.is_name_enum(V)))
+    }
+}
+
 /// The element type of the list argument `T` of an `IN $list` parameter whose values have the column type
-/// `B` (a `Bound` type): `T` is `[]E`, `[N]E`, `List(E)` or a reference to one, and `E` is `B`, an integer
-/// type for an integer column, or `String` for a text one.
+/// `B` (a `Bound` type): `T` is `[]E`, `[N]E`, `List(E)`, `RowList(E)` or a reference to one, where `E` is
+/// `B`, an integer type for an integer column, `String` or a plain enum for a text one, or a single-column
+/// row struct whose field fits `B`.
 pub fn ListElem(comptime B: type, comptime T: type) type {
     comptime {
         if not is_list_arg(Unref(T)) {
@@ -29,10 +61,37 @@ pub fn ListElem(comptime B: type, comptime T: type) type {
             )
         }
         let E = ElemOf(T)
-        let fits = E == B or
-            (B.kind_of == .Int and E.kind_of == .Int) or
-            (B == []u8 and E == String)
-        if not fits {
+        if is_single_col_row(E) {
+            let F = E.fields[0].ty
+            if not scalar_fits(B, F) {
+                @compile_error_at(
+                    @caller_span(),
+                    core.cat(
+                        core.cat(
+                            "`IN $list` compares with `",
+                            text.name(B),
+                            "` values, and the row's column is `",
+                        ),
+                        text.name(F),
+                        "`",
+                    ),
+                    core.cat("return a column of `", text.name(B), "`"),
+                )
+            }
+            return E
+        }
+        if is_multi_col_row(E) {
+            @compile_error_at(
+                @caller_span(),
+                core.cat(
+                    "`IN $list` takes single-column rows, and `",
+                    text.name(E),
+                    core.cat("` has ", text.fmt("{}", E.fields.len), " columns"),
+                ),
+                "return one column (`RETURNING id` or `SELECT id ..`)",
+            )
+        }
+        if not scalar_fits(B, E) {
             @compile_error_at(
                 @caller_span(),
                 core.cat(
@@ -101,25 +160,12 @@ pub fn bind_list(
     i: i32,
     v: []E,
 ) DbError!void {
+    comptime if is_single_col_row(E) {
+        return bind_row_list(St, E, alloc, st, i, v)
+    }
     // Integers go as JSON numbers, also bytes: `std.json` writes a `[]u8` as a string.
     comptime if E.kind_of == .Int and E != i64 {
-        var wide = List(i64).init(alloc)
-        for x in v {
-            let n = i64.try_from(x) ?? {
-                wide.deinit()
-                return Err(DbError.Mismatch)
-            }
-            match wide.push(n) {
-                Ok(_) => {},
-                Err(_) => {
-                    wide.deinit()
-                    return Err(DbError.OutOfMemory)
-                },
-            }
-        }
-        let r = bind_list(St, i64, alloc, st, i, wide.as_slice())
-        wide.deinit()
-        return r
+        return bind_int_list(St, E, alloc, st, i, v)
     }
     let array = match json.to_bytes([]E, alloc, &v) {
         Ok(a) => a,
@@ -129,4 +175,60 @@ pub fn bind_list(
     let r = st.bind_text(i, array.as_slice())
     array.deinit()
     r
+}
+
+/// Encodes a slice of non-`i64` integers as a JSON number array (range-checked to `i64`).
+fn bind_int_list(
+    comptime St: sdb.Stmt,
+    comptime E: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: []E,
+) DbError!void {
+    defer var lw = jw.ListWriter.init(alloc)
+    var w = json.Writer.init(dyn io.Writer(&mut lw), jw.Pretty { indent: 0 })
+    write_err(w.begin_array())?
+    for x in v {
+        let n = i64.try_from(x) ?? return Err(DbError.Mismatch)
+        write_err(json.encode(i64, &n, &mut w))?
+    }
+    write_err(w.end_array())?
+    write_err(w.finish())?
+    st.bind_text(i, lw.bytes())
+}
+
+/// Encodes a slice of single-column row structs as a JSON array of their column values.
+fn bind_row_list(
+    comptime St: sdb.Stmt,
+    comptime E: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: []E,
+) DbError!void {
+    const F = E.fields[0].ty
+    const name = E.fields[0].name
+    defer var lw = jw.ListWriter.init(alloc)
+    var w = json.Writer.init(dyn io.Writer(&mut lw), jw.Pretty { indent: 0 })
+    write_err(w.begin_array())?
+    for x in v {
+        comptime if F.kind_of == .Int and F != i64 {
+            let n = i64.try_from(@field(x, name)) ?? return Err(DbError.Mismatch)
+            write_err(json.encode(i64, &n, &mut w))?
+        } else {
+            write_err(json.encode(F, &@field(x, name), &mut w))?
+        }
+    }
+    write_err(w.end_array())?
+    write_err(w.finish())?
+    st.bind_text(i, lw.bytes())
+}
+
+fn write_err(r: json.WriteError!void) DbError!void {
+    match r {
+        Ok(_) => Ok(),
+        Err(.Io(_)) => Err(DbError.OutOfMemory),
+        Err(_) => Err(DbError.Mismatch),
+    }
 }

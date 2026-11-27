@@ -2,6 +2,9 @@
 // `FnSig`), aggregates (DISTINCT, ORDER BY inside, FILTER), window functions (`OVER`: type/window) and the
 // result's type and nullability (a module of std.db.sql.typing).
 
+import std.db.orm.core.JsonField
+import std.db.orm.core.JsonKind
+import std.db.orm.core.JsonShape
 import std.db.orm.core.Kind
 import std.db.orm.core.Parser
 import std.db.orm.core.Ty
@@ -11,24 +14,29 @@ import std.db.orm.core.emit
 import std.db.orm.core.fail
 import std.db.orm.core.kind_name
 import std.db.orm.core.nullable_of
+import std.db.orm.core.push_json_field
+import std.db.orm.core.push_json_shape
 import std.db.orm.core.scalar
+import std.db.orm.core.with_shape
 import std.db.sql.ast
 import std.db.sql.ast.Ast
 import std.db.sql.ast.NONE
 import std.db.sql.dialect
 import std.db.sql.lex
+import std.db.sql.lex.Tk
 import std.db.sql.lex.Tok
 import std.db.sql.lex.did_you_mean
 import std.db.sql.scope.min_len
+import std.db.sql.signature
 import std.db.sql.signature.FnSig
 import std.db.sql.signature.MANY
 import std.db.sql.signature.Nulls
 import std.db.sql.signature.Rule
 import std.db.sql.signature.window_only
-import std.db.sql.sqlite
 import std.db.sql.typing.at
 import std.db.sql.typing.expr
 import std.db.sql.typing.first
+import std.db.sql.typing.name_of
 import std.db.sql.typing.rules.boolish
 import std.db.sql.typing.rules.settle
 import std.db.sql.typing.rules.settle_kind
@@ -52,7 +60,7 @@ const OVER_BEFORE_DEF: usize = 2
 /// signature; the result's type.
 pub fn call(p: &mut Parser, t: Ast, n: usize) Ty {
     let name = first(t, t.kid(n, ast.KID))
-    let g = find_fn(name)
+    let g = find_fn(p, name)
     emit(p, cat(name.up, "(", ""))
     let distinct = t.has(n, ast.DISTINCT)
     if distinct { emit(p, "DISTINCT ") }
@@ -88,10 +96,109 @@ pub fn call(p: &mut Parser, t: Ast, n: usize) Ty {
         }
         filter_clause(p, t, filter)
     }
-    let ty = result_of(p, g, args.tys, args.ats, args.n, group_rows)
+    let ty = json_call_shape(
+        p,
+        t,
+        n,
+        name,
+        args,
+        result_of(p, g, args.tys, args.ats, args.n, group_rows),
+    )
     if ty.nullable { note_why(p, g, name, aggregate and over == NONE) }
     if over == NONE { return ty }
     windowed_type(p, t, over, ty, args, aggregate, filter != NONE, g)
+}
+
+/// Attaches a compile-time `JsonShape` to `json_object(..)` and `json_group_array(..)` calls.
+fn json_call_shape(p: &mut Parser, t: Ast, n: usize, name: Tok, args: Args, ty: Ty) Ty {
+    if lex.same_name(name.text, "json_object") {
+        return with_shape(ty, json_object_shape(p, t, n, name, args))
+    }
+    if lex.same_name(name.text, "json_group_array") and args.n == 1 {
+        let items = t.items(t.kid(n, ast.ARGS))
+        let bit = if items.len == 1 { is_bit_node(t, items[0]) } else { false }
+        let first_field = p.nshape_fields
+        let e = args.tys[0]
+        if not push_json_field(p, JsonField {
+            name: "",
+            kind: e.kind,
+            nullable: e.nullable,
+            bit: bit,
+            span: args.ats[0],
+            shape: e.shape
+        }) {
+            return ty
+        }
+        return with_shape(ty, push_json_shape(p, JsonShape {
+            kind: JsonKind.Array,
+            first: first_field,
+            count: 1,
+            span: name.span
+        }))
+    }
+    ty
+}
+
+/// Records the `JsonShape` of `json_object(k1, v1, ..)` when every key is a string literal.
+fn json_object_shape(p: &mut Parser, t: Ast, n: usize, name: Tok, args: Args) ?usize {
+    if args.n % 2 != 0 {
+        fail(
+            name.span,
+            "`json_object` takes key/value pairs (an even number of arguments)",
+            "add a value for the last key, or remove the extra argument",
+        )
+    }
+    let items = t.items(t.kid(n, ast.ARGS))
+    if items.len != args.n { return None }
+    let first_field = p.nshape_fields
+    var i: usize = 0
+    while i < args.n {
+        let kt = first(t, items[i])
+        if kt.k != Tk.Str {
+            p.nshape_fields = first_field
+            return None
+        }
+        let key = name_of(t, items[i])
+        check_dup_json_key(p, first_field, key, kt.span)
+        let vt = args.tys[i + 1]
+        let f = JsonField {
+            name: key,
+            kind: vt.kind,
+            nullable: vt.nullable,
+            bit: is_bit_node(t, items[i + 1]),
+            span: kt.span,
+            shape: vt.shape,
+        }
+        if not push_json_field(p, f) {
+            p.nshape_fields = first_field
+            return None
+        }
+        i += 2
+    }
+    push_json_shape(p, JsonShape {
+        kind: JsonKind.Object,
+        first: first_field,
+        count: args.n / 2,
+        span: name.span
+    })
+}
+
+fn check_dup_json_key(p: &Parser, first_field: usize, key: []u8, span: Span) {
+    for j in first_field..p.nshape_fields {
+        if lex.same_name(p.shape_fields[j].name, key) {
+            fail(
+                span,
+                cat("duplicate key `", key, "` in `json_object`"),
+                "remove or rename one of the keys",
+            )
+        }
+    }
+}
+
+fn is_bit_node(t: Ast, n: usize) bool {
+    if t.kind(n) != ast.NodeKind.Number { return false }
+    let tk = first(t, n)
+    tk.k == Tk.Int and (lex.same_name(tk.text, "0") or lex.same_name(tk.text, "1"))
 }
 
 /// Why a call to `g` (`name`) may be NULL, when the function's own rule makes it so (`grouping`: an aggregate
@@ -150,7 +257,8 @@ fn windowed_type(
             kind: ty.kind,
             nullable: any_nullable(args.tys, args.n),
             column: ty.column,
-            param: None
+            param: None,
+            shape: None,
         }
     }
     nullable_of(ty, none_read and g.nulls != Nulls.Never)
@@ -271,12 +379,31 @@ fn filter_clause(p: &mut Parser, t: Ast, cond: usize) {
 // ---------------------------------------------------------------------------
 // The dialect's signatures applied
 
-/// The function `name` calls, from the dialect's function table (SQLite's: std.db.sql.sqlite.functions).
-pub fn find_fn(name: Tok) FnSig {
-    let d = sqlite.DIALECT
+/// The function `name` calls, from the parser's dialect function table.
+pub fn find_fn(p: &Parser, name: Tok) FnSig {
+    let d = p.dialect
     if dialect.function(d, name.text) is Some(f) { return f }
+    if signature.find(d.functions, name.text) is Some(f) {
+        let msg = if f.since == dialect.NEVER {
+            cat("`", name.text, cat("` is not in ", d.name, ""))
+        } else {
+            text.fmt(
+                "`{}` needs {} {}, and this dialect is {} {}",
+                (
+                    name.text,
+                    d.name,
+                    dialect.version_text(f.since),
+                    d.name,
+                    dialect.version_text(d.version),
+                ),
+            )
+        }
+        fail(name.span, msg, "upgrade the dialect version or use a function this dialect supports")
+    }
     var names = list.List([]u8).init()
-    for f in d.functions { names.push(f.name) }
+    for f in d.functions {
+        if d.version >= f.since { names.push(f.name) }
+    }
     fail(
         name.span,
         cat("unknown SQL function `", name.text, "`"),
@@ -325,7 +452,13 @@ pub fn arg_expect(p: &Parser, g: FnSig, i: usize, outer: ?Ty) ?Ty {
     let nullable = match outer { Some(e) => e.nullable, None => false }
     match g.rule {
         .Coalesce => match outer {
-            Some(e) => Some(Ty { kind: e.kind, nullable: true, column: e.column, param: None }),
+            Some(e) => Some(Ty {
+                kind: e.kind,
+                nullable: true,
+                column: e.column,
+                param: None,
+                shape: None
+            }),
             None => None,
         },
         .Unify | .First | .Value => if i == 0 { outer } else { arg_kind_expect(p, g, i, nullable) },
@@ -333,7 +466,13 @@ pub fn arg_expect(p: &Parser, g: FnSig, i: usize, outer: ?Ty) ?Ty {
         .MinMax => if g.max > 1 { outer } else { None },
         .NullIf => if i == 0 {
             match outer {
-                Some(e) => Some(Ty { kind: e.kind, nullable: true, column: e.column, param: None }),
+                Some(e) => Some(Ty {
+                    kind: e.kind,
+                    nullable: true,
+                    column: e.column,
+                    param: None,
+                    shape: None
+                }),
                 None => None,
             }
         } else {
@@ -346,13 +485,14 @@ pub fn arg_expect(p: &Parser, g: FnSig, i: usize, outer: ?Ty) ?Ty {
 
 /// The kind argument `i`'s letter in `g.args` names, as an expectation (None for `A`).
 /// The kind a letter of a signature's argument pattern names (std.db.sql.signature `FnSig`): `T` and `N` text (a
-/// date's time value also takes a number), `I` integer, `R` number, `B` condition, `A` anything.
+/// date's time value also takes a number), `I` integer, `R` number, `B` condition, `L` blob, `A` anything.
 fn letter_kind(c: u8) Kind {
     match c {
         b'T' | b'N' => Kind.Text,
         b'I' => Kind.Int,
         b'R' => Kind.Real,
         b'B' => Kind.Bool,
+        b'L' => Kind.Blob,
         _ => Kind.Any,
     }
 }
@@ -364,7 +504,8 @@ pub fn arg_kind_expect(p: &Parser, g: FnSig, i: usize, nullable: bool) ?Ty {
         kind: k,
         nullable: nullable and g.nulls == Nulls.Args,
         column: None,
-        param: None
+        param: None,
+        shape: None,
     })
 }
 
@@ -377,7 +518,13 @@ pub fn check_arg(p: &mut Parser, g: FnSig, i: usize, ty: Ty, at: Span, name: Tok
     if c == b'N' and (ty.kind == Kind.Int or ty.kind == Kind.Real) { return }
     settle_kind(p, ty, k)
     let numeric = ty.kind == Kind.Int or ty.kind == Kind.Real or ty.kind == Kind.Bool
-    let wrong = if k == Kind.Text { numeric } else { ty.kind == Kind.Text }
+    let wrong = if k == Kind.Blob {
+        ty.kind != Kind.Blob and ty.kind != Kind.Any and ty.kind != Kind.Null
+    } else if k == Kind.Text {
+        numeric or ty.kind == Kind.Blob
+    } else {
+        ty.kind == Kind.Text or ty.kind == Kind.Blob
+    }
     if wrong {
         let want = if k == Kind.Real { "a number" } else { kind_name(k) }
         fail(
@@ -413,20 +560,28 @@ pub fn result_of(
         .Never => false,
     }
     match g.rule {
-        .Fixed | .Rank => Ty { kind: g.kind, nullable: nullable, column: None, param: None },
+        .Fixed | .Rank => Ty {
+            kind: g.kind,
+            nullable: nullable,
+            column: None,
+            param: None,
+            shape: None
+        },
         .Count => scalar(Kind.Int),
         .First | .Value => Ty {
             kind: tys[0].kind,
             nullable: nullable,
             column: tys[0].column,
-            param: None
+            param: None,
+            shape: None,
         },
         .Lag => lag_type(p, tys, ats, n),
         .Sum => Ty {
             kind: if tys[0].kind == Kind.Real { Kind.Real } else { Kind.Int },
             nullable: nullable,
             column: None,
-            param: None
+            param: None,
+            shape: None,
         },
         .MinMax => {
             if n == 1 {
@@ -434,7 +589,8 @@ pub fn result_of(
                     kind: tys[0].kind,
                     nullable: not group_rows or tys[0].nullable,
                     column: tys[0].column,
-                    param: None
+                    param: None,
+                    shape: None,
                 }
             }
             unify_args(p, tys, ats, 0, n, false)
@@ -445,7 +601,13 @@ pub fn result_of(
         .NullIf => {
             settle(p, tys[1], tys[0])
             settle(p, tys[0], tys[1])
-            Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None }
+            Ty {
+                kind: tys[0].kind,
+                nullable: true,
+                column: tys[0].column,
+                param: None,
+                shape: None
+            }
         },
     }
 }
@@ -456,14 +618,21 @@ const LAG_DEFAULT: usize = 2
 /// (when there is one) fills in.
 fn lag_type(p: &mut Parser, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize) Ty {
     if n <= LAG_DEFAULT {
-        return Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None }
+        return Ty {
+            kind: tys[0].kind,
+            nullable: true,
+            column: tys[0].column,
+            param: None,
+            shape: None
+        }
     }
     let t = unify_or(p, Some(tys[0]), tys[LAG_DEFAULT], ats[LAG_DEFAULT], false)
     Ty {
         kind: t.kind,
         nullable: t.nullable or tys[LAG_DEFAULT].kind == Kind.Null,
         column: t.column,
-        param: None
+        param: None,
+        shape: None,
     }
 }
 
@@ -482,7 +651,7 @@ fn iif_type(p: &mut Parser, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize) Ty
             if tys[i].nullable or tys[i].kind == Kind.Null { nullable = true }
         }
     }
-    Ty { kind: all.kind, nullable: nullable, column: all.column, param: None }
+    Ty { kind: all.kind, nullable: nullable, column: all.column, param: None, shape: None }
 }
 
 /// Argument `i` of an `iif` (`last`: its last) is a value (one after a condition, or the else), not a condition.
@@ -492,10 +661,20 @@ fn is_iif_value(i: usize, last: bool) bool { i % 2 == 1 or last }
 fn coalesce_type(p: &mut Parser, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize) Ty {
     let t = unify_args(p, tys, ats, 0, n, true)
     // Every argument but the last may be NULL: that is the point.
+    var sh: ?usize = None
+    for i in 0..n {
+        if sh is None and tys[i].shape is Some(s) { sh = Some(s) }
+    }
     for i in 0..n - 1 {
         if tys[i].param is Some(k) { p.params[k].ty.nullable = true }
     }
-    Ty { kind: t.kind, nullable: tys[n - 1].nullable and t.nullable, column: t.column, param: None }
+    Ty {
+        kind: t.kind,
+        nullable: tys[n - 1].nullable and t.nullable,
+        column: t.column,
+        param: None,
+        shape: sh
+    }
 }
 
 pub fn unify_args(
@@ -513,5 +692,5 @@ pub fn unify_args(
     for i in from..n { settle(p, tys[i], all) }
     var nullable = false
     for i in from..n { if tys[i].nullable or tys[i].kind == Kind.Null { nullable = true } }
-    Ty { kind: all.kind, nullable: nullable, column: all.column, param: None }
+    Ty { kind: all.kind, nullable: nullable, column: all.column, param: None, shape: None }
 }
