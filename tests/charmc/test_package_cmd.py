@@ -923,7 +923,7 @@ def description_of(deb: str) -> str:
 
 @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
 class LongDescriptionTest(PackageCase):
-    """The .deb's extended Description: `long-description`, else the program's `.about`, else the README."""
+    """The .deb's extended Description: `long-description`, else the program's `about.txt`, else the README."""
 
     README = "# greet\n\n[![CI](x.svg)](ci)\n\nGreets **people** with [style](https://e.org).\n\n## Install\n\nno\n"
 
@@ -938,15 +938,15 @@ class LongDescriptionTest(PackageCase):
 
     def test_long_description_from_cli_doc(self) -> None:
         root = self.project("about", DEB_MANIFEST)
-        self.write(root, "target/release/artifacts/share/doc/greet/.about", "Greets people.\nTwice.")
+        self.write(root, "target/release/artifacts/share/doc/greet/about.txt", "Greets people.\nTwice.")
         self.write(root, "README.md", self.README)
         r = self.package(root)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(description_of(self.deb(root)), "Say hello to people\n Greets people.\n Twice.\n")
         listing = subprocess.run(["dpkg-deb", "--contents", self.deb(root)], capture_output=True, text=True).stdout
-        self.assertNotIn(".about", listing)
+        self.assertNotIn("share/doc/greet/about.txt", listing)
         with tarfile.open(self.archive(root)) as t:
-            self.assertFalse([n for n in t.getnames() if n.endswith(".about")])
+            self.assertFalse([n for n in t.getnames() if n.endswith("/about.txt")])
 
     def test_long_description_from_readme(self) -> None:
         root = self.project("readme", DEB_MANIFEST)
