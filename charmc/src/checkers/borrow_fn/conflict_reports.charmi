@@ -1,0 +1,410 @@
+// borrow_fn.conflict_reports: the access-conflict reports (B0001, B0002, L0104) and their notes (split out of borrow_fn.threads; pure move).
+
+import checkers.borrow
+import checkers.borrow.Loan
+import checkers.borrow.LoanId
+import checkers.borrow_fn.Fc
+import checkers.borrow_fn.Holder
+import checkers.borrow_fn.Inflow
+import checkers.borrow_fn.NONE
+import checkers.borrow_fn.SINK_HOLDER
+import checkers.borrow_fn.block_of
+import checkers.borrow_fn.clear_local
+import checkers.borrow_fn.copy_state
+import checkers.borrow_fn.env_capture
+import checkers.borrow_fn.escape.holds_in
+import checkers.borrow_fn.held
+import checkers.borrow_fn.hholder
+import checkers.borrow_fn.hloan
+import checkers.borrow_fn.hlocal
+import checkers.borrow_fn.holder
+import checkers.borrow_fn.holds.rvalue_loans
+import checkers.borrow_fn.holds.transfer_holds
+import checkers.borrow_fn.holds_loan
+import checkers.borrow_fn.holds_outside
+import checkers.borrow_fn.is_ext
+import checkers.borrow_fn.is_outside
+import checkers.borrow_fn.liveness.error
+import checkers.borrow_fn.liveness.first_report
+import checkers.borrow_fn.liveness.inst_uses_defs
+import checkers.borrow_fn.liveness.local_name
+import checkers.borrow_fn.liveness.pname
+import checkers.borrow_fn.liveness.push_type
+import checkers.borrow_fn.liveness.quoted
+import checkers.borrow_fn.liveness.unrolled_notes
+import checkers.borrow_fn.loan
+import checkers.borrow_fn.loan_at
+import checkers.borrow_fn.local_of
+import checkers.borrow_fn.op_place
+import checkers.borrow_fn.operand_loans
+import checkers.borrow_fn.otype
+import checkers.borrow_fn.ptype
+import checkers.borrow_fn.reserves
+import checkers.borrow_fn.returns.check_escaping_temps
+import checkers.borrow_fn.returns.check_returned_borrows
+import checkers.borrow_fn.sadd
+import checkers.borrow_fn.sadd_loan
+import checkers.borrow_fn.sdel
+import checkers.borrow_fn.sdel_loan
+import checkers.borrow_fn.shas
+import checkers.borrow_fn.shas_loan
+import checkers.borrow_fn.summaries.kept_help
+import checkers.borrow_fn.summaries.kept_note
+import checkers.borrow_fn.threads.ELEMENT_BORROW_NOTE
+import checkers.borrow_fn.threads.acquisition_span
+import checkers.borrow_fn.threads.implied_element_borrow
+import checkers.borrow_fn.threads.loan_holder
+import checkers.borrow_fn.threads.passes_temp
+import checkers.linearity
+import checkers.linearity.paths
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import middle.cir
+import middle.cir.Callee
+import middle.cir.Cir
+import middle.cir.Inst
+import middle.cir.LocalKind
+import middle.cir.Operand
+import middle.cir.Place
+import middle.cir.Rvalue
+import middle.cir.Terminator
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import sema.types_kind.is_copyable
+import sema.types_kind.is_linear
+import sema.types_preds.closure_info
+import sema.types_sendsync.Query
+import sema.types_sendsync.send_sync_problem
+import std.collections.List
+import std.mem
+import support.ids.TypeId
+
+/// The generic fix for a conflict between an access of `kind` and the earlier
+/// borrow `l`: each says to finish with the earlier borrow first.
+fn conflict_help(kind: u8, loan_mut: bool) []u8 {
+    if kind == borrow.READ {
+        return "finish using the earlier mutable borrow before reading, or copy the value out first"
+    }
+    if kind == borrow.BORROW_MUT {
+        return "end the earlier borrow (its last use) before borrowing mutably again, or pass the same `&mut` along"
+    }
+    if kind == borrow.WRITE {
+        if loan_mut {
+            return "assign after the earlier borrow's last use, or write through that borrow"
+        }
+        return "assign after the earlier borrow's last use"
+    }
+    if kind == borrow.BORROW_SHARED {
+        return "finish using the earlier mutable borrow before borrowing again, or share one borrow"
+    }
+    "end the earlier borrow (its last use) before moving the value"
+}
+
+/// `conflict_help`, naming the line where the named local holding the earlier borrow `l` is last used after the
+/// conflict at `at` (the borrow ends there).
+fn conflict_help_at(
+    k: &mut Fc,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    kind: u8,
+    l: Loan,
+    at: ?Span,
+) Abort!Text {
+    let base = conflict_help(kind, l.mut_)
+    let holder = loan_holder(k, c, l.id)?
+    if holder == NONE { return ds.text(base) }
+    let line = last_use_line(k, c, ds, holder, at)? ?? return ds.text(base)
+    let hn = local_name(k, c, ds, cir.LocalId.try_from(holder)?, "None")?
+    let m = ds.mark()
+    ds.push(base)?
+    ds.push("; `")?
+    ds.push_text(hn)?
+    ds.push("`, which holds the borrow, is last used on line ")?
+    ds.push_u64(line as u64)?
+    Ok(ds.since(m))
+}
+
+/// The line of the last instruction after `after` (in the same file) that uses local `holder`.
+fn last_use_line(k: &Fc, c: &Cir, ds: &Diagnostics, holder: u32, after: ?Span) Abort!?u32 {
+    let from = after ?? return Ok(None)
+    var best: ?Span = None
+    var redefined: u32 = 0xffffffff
+    defer var cands = List(Span).init(k.alloc)
+    defer var uses = List(u32).init(k.alloc)
+    defer var defs = List(u32).init(k.alloc)
+    for bid in k.order.as_slice() {
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            let sp = paths.inst_span(&inst) ?? continue
+            if sp.file != from.file or sp.expansion != from.expansion or sp.start <= from.start {
+                continue
+            }
+            uses.clear()
+            defs.clear()
+            inst_uses_defs(c, &inst, &mut uses, &mut defs)?
+            if shas(&defs, holder) and sp.start < redefined { redefined = sp.start }
+            if shas(&uses, holder) { cands.push(sp)? }
+        }
+    }
+    // the holder reassigned after the conflict holds another borrow from there on
+    for sp in cands.as_slice() {
+        if sp.start >= redefined { continue }
+        if best is Some(b) and b.start >= sp.start { continue }
+        best = Some(sp)
+    }
+    let sp = best ?? return Ok(None)
+    let (line, _) = ds.line_col(sp.file, sp.start)
+    Ok(Some(line))
+}
+
+pub fn report_conflict(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    code: []u8,
+    kind: u8,
+    place: Place,
+    l: Loan,
+    span0: ?Span,
+) Abort!void {
+    let span = if span0.is_some() { span0 } else { paths.fallback_span(c, &k.f, None) }
+    // ("conflict", local, span): a code no diagnostic uses.
+    if not first_report(k, "~cfl", place.local as i64, span)? { return Ok() }
+    if kind == borrow.BORROW_MUT and k.cur_loan is Some(cl) and l.id == cl {
+        return report_reborrow_again(k, c, ts, ds, code, place, l, span)
+    }
+    let pn = pname(k, c, ts, ds, place)?
+    let ln = pname(k, c, ts, ds, l.place)?
+    let m = ds.mark()
+    if l.mut_ { ds.push("mutable borrow of `")? } else { ds.push("borrow of `")? }
+    ds.push_text(ln)?
+    ds.push("` created here")?
+    let loan_label = ds.since(m)
+    let state: []u8 = if l.mut_ { "mutably borrowed" } else { "borrowed" }
+    var help: ?Text = None
+    let m2 = ds.mark()
+    var label: []u8 = ""
+    if code == "L0104" {
+        ds.push("linear value `")?
+        ds.push_text(pn)?
+        ds.push("` is consumed while borrowed")?
+        label = "consumed here while the borrow is still in use"
+    } else {
+        if kind == borrow.READ {
+            ds.push("cannot use `")?
+            label = "use of borrowed value"
+        } else if kind == borrow.BORROW_SHARED {
+            ds.push("cannot borrow `")?
+            label = "borrow of a mutably borrowed value"
+        } else if kind == borrow.BORROW_MUT {
+            ds.push("cannot mutably borrow `")?
+            label = "mutable borrow while the earlier borrow is still in use"
+        } else if kind == borrow.WRITE {
+            ds.push("cannot assign to `")?
+            label = "assignment to borrowed value"
+        } else {
+            ds.push("cannot move `")?
+            label = "move out of borrowed value"
+        }
+        ds.push_text(pn)?
+        ds.push("` while it is ")?
+        ds.push(state)?
+    }
+    let msg = ds.since(m2)
+    if code == "L0104" {
+        help = Some(ds.text("end every use of the borrow before consuming the value")?)
+    }
+    let element = implied_element_borrow(k, c, l)?
+    if element {
+        help = Some(ds.text("read what the arguments need into a `let` before the call")?)
+    }
+    let lt = ds.text(label)?
+    let in_group = shas_loan(&k.group_loans, l.id)
+    let note = ds.text(
+        if element {
+            ELEMENT_BORROW_NOTE
+        } else if in_group {
+            "a thread of the enclosing `scope` holds the borrow until the `scope` call returns"
+        } else {
+            "the borrow is used later"
+        },
+    )?
+    if in_group and help.is_none() {
+        help = Some(
+            ds.text(
+                "change it after the `scope` call, or give the thread its own copy (capture it by value: `fn |x| () { .. }`)",
+            )?,
+        )
+    }
+    if help.is_none() { help = kept_help(k, c, ds, l.id)? }
+    if help.is_none() and not element and code != "L0104" {
+        help = Some(conflict_help_at(k, c, ds, kind, l, span)?)
+    }
+    defer var notes = List(Text).init(k.alloc)
+    notes.push(note)?
+    if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) { notes.push(kn)? }
+    if holder_field_note(k, c, ts, ds, l)? is Some(fnote) { notes.push(fnote)? }
+    error(
+        k,
+        c,
+        ds,
+        code,
+        place.local as i64,
+        span,
+        msg,
+        lt,
+        Some(l),
+        loan_label,
+        notes.as_slice(),
+        help,
+    )
+}
+
+/// The field through which the named local holding borrow `l` may hold it, when only the field's type says so: a
+/// reference or slice field whose type could point into the borrowed place, filled by a call that may keep its
+/// argument there (a summary names the arguments it may store behind,, and the type rule
+/// places it in each of their fields that could point into it).  The note names the field and the way out: an owned
+/// container or an index.
+fn holder_field_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    l: Loan,
+) Abort!?Text {
+    if not passed_to_call(k, c, l)? { return Ok(None) }
+    let holder = loan_holder(k, c, l.id)?
+    if holder == NONE { return Ok(None) }
+    let hl = cir.LocalId.try_from(holder)?
+    let hty = match c.local(&k.f, hl) {
+        Some(x) => x.ty,
+        None => return Ok(None),
+    }
+    let lty = ptype(k, c, ts, l.place)?
+    let sty = match ts.kind(hty) {
+        Ty.Ref(p) => p.to,
+        _ => hty,
+    }
+    // A reference straight into another borrowed value (`let r = &mut s.inner`) holds it as itself, not through a
+    // field; a borrow of what the holder itself points to (`f(&mut *c)`) can only be held inside it.
+    let into_other = l.place.local != hl and (sty == lty or borrow.has_component_of(ts, lty, sty)?)
+    if sty != hty and into_other { return Ok(None) }
+    let n = ts.field_count(sty)
+    for i in 0..n {
+        let fty = ts.field_ty(sty, i)
+        let by_ref = match ts.kind(fty) {
+            Ty.Slice(_) | Ty.Ref(_) => true,
+            _ => false,
+        }
+        if by_ref and borrow.can_point_into(ts, fty, lty, true, false)? {
+            return Ok(Some(field_note(k, c, ts, ds, hl, sty, i, l)?))
+        }
+    }
+    Ok(None)
+}
+
+/// The borrow `l` was made for an argument of a call (`f(&mut h)`), so a holder got it from the call's store rule,
+/// not from an assignment of its own (`c.pre = h.s`).
+fn passed_to_call(k: &Fc, c: &Cir, l: Loan) Abort!bool {
+    if l.origin == NONE { return Ok(false) }
+    for bid in k.order.as_slice() {
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            if inst is Inst.Call(call) and passes_temp(c, &call, l.origin) { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
+/// "`c` may hold the borrow through its field `pre`: a `[]u32` could point into `h` ...", for `holder_field_note`.
+fn field_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    hl: cir.LocalId,
+    sty: TypeId,
+    field: u32,
+    l: Loan,
+) Abort!Text {
+    let hn = local_name(k, c, ds, hl, "None")?
+    let ln = pname(k, c, ts, ds, l.place)?
+    let fty = ts.field_ty(sty, field)
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(hn)?
+    ds.push("` may hold the borrow through its field `")?
+    ds.push(ts.field_name(sty, field))?
+    ds.push("`: a `")?
+    push_type(ds, ts, fty)?
+    ds.push("` could point into `")?
+    ds.push_text(ln)?
+    ds.push("`, and the call may store its argument in memory `")?
+    ds.push_text(hn)?
+    ds.push("` reaches (decisions D-1720, D-3478); ")?
+    ds.push(
+        "if nothing is stored there, an owned field (a `List`) or an index instead of the reference ends the ",
+    )?
+    ds.push("borrow with the call")?
+    Ok(ds.since(m))
+}
+
+/// A loop comes back to the borrow that made `l` while the borrow from an
+/// earlier iteration is still in use.
+fn report_reborrow_again(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    code: []u8,
+    place: Place,
+    l: Loan,
+    span0: ?Span,
+) Abort!void {
+    let span = if span0.is_some() { span0 } else { paths.fallback_span(c, &k.f, None) }
+    if not first_report(k, code, place.local as i64, span)? { return Ok() }
+    // A `for x in &mut xs` loop's own borrow for each element is not one (next_element_borrow).
+    let pn = pname(k, c, ts, ds, place)?
+    let m = ds.mark()
+    ds.push("cannot mutably borrow `")?
+    ds.push_text(pn)?
+    ds.push("` again while the borrow from an earlier iteration is still in use")?
+    let msg = ds.since(m)
+    let label = ds.text("borrowed again here, in a later iteration")?
+    defer var secondary = List(Label).init(k.alloc)
+    defer var notes = List(Text).init(k.alloc)
+    let holder = loan_holder(k, c, l.id)?
+    if holder != NONE {
+        let hn = local_name(k, c, ds, cir.LocalId.try_from(holder)?, "None")?
+        let at = acquisition_span(k, c, ts, holder, l.id)?
+        let what: []u8 = "the borrow"
+        if at is Some(sp) {
+            let m3 = ds.mark()
+            ds.push(what)?
+            ds.push(" of an earlier iteration is kept in `")?
+            ds.push_text(hn)?
+            ds.push("` here")?
+            secondary.push(Label { span: sp, message: ds.since(m3) })?
+        }
+        let m4 = ds.mark()
+        ds.push("`")?
+        ds.push_text(hn)?
+        ds.push("` is used later, so ")?
+        ds.push(what)?
+        ds.push(" it holds is still in use when the loop borrows `")?
+        ds.push_text(pn)?
+        ds.push("` again")?
+        notes.push(ds.since(m4))?
+    } else {
+        notes.push(ds.text("the borrow from an earlier iteration is used later")?)?
+    }
+    if unrolled_notes(k, c, ds, code, span, msg, &mut notes)? {
+        let _ = ds.error_full(code, msg, span, label, &secondary, &notes, None)?
+    }
+    Ok()
+}
