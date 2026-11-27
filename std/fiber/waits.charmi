@@ -222,14 +222,13 @@ pub fn Stream(comptime S: Transport) type {
         stream: S,
         timeout: ?Duration,
         until: ?Until,
-        cancel: ?sync.Cancel,
 
         /// The connection of `stream`, switched to non-blocking mode; on
         /// failure the stream comes back.
         pub fn from(stream: S) (IoError, S)!Self {
             var s = stream
             match s.set_nonblocking(true) {
-                Ok(_) => Ok(Self { stream: s, timeout: None, until: None, cancel: None }),
+                Ok(_) => Ok(Self { stream: s, timeout: None, until: None }),
                 Err(e) => Err((e, s)),
             }
         }
@@ -250,10 +249,6 @@ pub fn Stream(comptime S: Transport) type {
             }
         }
 
-        /// A stop for every wait of `read` and `write` (None: none): once `c` is cancelled, a parked or
-        /// would-block call ends with `Err(IoError.Interrupted)`.  Fibers park on the socket and the cancel at once.
-        pub fn set_cancel(self: &mut Self, c: ?sync.Cancel) void { self.cancel = c }
-
         // The longest the next wait may take: the timeout, cut to what is left before the deadline
         // (`Err(WouldBlock)` once it has passed).
         fn wait_time(self: &Self) IoError!?Duration {
@@ -269,6 +264,16 @@ pub fn Stream(comptime S: Transport) type {
         /// Reads at most `buf.len` bytes, parking until some arrive; `Ok(0)` is
         /// the end of the stream.
         pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
+            self.read_until_cancel(buf, None)
+        }
+
+        /// As `read`; a parked or would-block call ends with `Err(IoError.Interrupted)` once `c` is cancelled.
+        /// Fibers park on the socket and the cancel at once.
+        pub fn read_or(self: &mut Self, c: sync.Cancel, buf: []mut u8) IoError!usize {
+            self.read_until_cancel(buf, Some(c))
+        }
+
+        fn read_until_cancel(self: &mut Self, buf: []mut u8, cancel: ?sync.Cancel) IoError!usize {
             let wait = self.wait_time()?
             let deadline = deadline_of(wait)
             let limit = limit_of(wait)
@@ -277,7 +282,7 @@ pub fn Stream(comptime S: Transport) type {
                     Err(IoError.WouldBlock) => wait_fd_cancel(
                         self.stream.raw_fd(),
                         Interest.READABLE,
-                        self.cancel,
+                        cancel,
                         deadline,
                         limit,
                     )?,
@@ -289,6 +294,15 @@ pub fn Stream(comptime S: Transport) type {
         /// Writes at least one byte of a non-empty `buf`, parking until the
         /// socket takes some.
         pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+            self.write_until_cancel(buf, None)
+        }
+
+        /// As `write`; a parked or would-block call ends with `Err(IoError.Interrupted)` once `c` is cancelled.
+        pub fn write_or(self: &mut Self, c: sync.Cancel, buf: []u8) IoError!usize {
+            self.write_until_cancel(buf, Some(c))
+        }
+
+        fn write_until_cancel(self: &mut Self, buf: []u8, cancel: ?sync.Cancel) IoError!usize {
             let wait = self.wait_time()?
             let deadline = deadline_of(wait)
             let limit = limit_of(wait)
@@ -297,7 +311,7 @@ pub fn Stream(comptime S: Transport) type {
                     Err(IoError.WouldBlock) => wait_fd_cancel(
                         self.stream.raw_fd(),
                         Interest.WRITABLE,
-                        self.cancel,
+                        cancel,
                         deadline,
                         limit,
                     )?,
@@ -309,9 +323,17 @@ pub fn Stream(comptime S: Transport) type {
         /// Writes all of `buf`: `WriteZero` if the stream accepts none of a non-empty rest, `Short` if it reports more
         /// than it was given (as `io.Writer.write_all`).
         pub fn write_all(self: &mut Self, buf: []u8) IoError!void {
+            self.write_all_until_cancel(buf, None)
+        }
+
+        pub(package) fn write_all_until_cancel(
+            self: &mut Self,
+            buf: []u8,
+            cancel: ?sync.Cancel,
+        ) IoError!void {
             var rest = buf
             while rest.len > 0 {
-                let n = self.write(rest)?
+                let n = self.write_until_cancel(rest, cancel)?
                 if n == 0 { return Err(IoError.WriteZero) }
                 rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)
             }
@@ -334,18 +356,51 @@ pub fn Stream(comptime S: Transport) type {
 
         /// The stream, back in blocking mode.
         pub fn into_inner(self: Self) S {
-            let Self { stream, timeout: _, until: _, cancel: _ } = self
+            let Self { stream, timeout: _, until: _ } = self
             var s = stream
             let _ = s.set_nonblocking(false)
             s
         }
 
+        /// This stream for generic io code (`io.BufReader`, `read_until`, `write_all`) with every wait ending
+        /// on `c`: `Err(IoError.Interrupted)` once it is cancelled.  The borrow lives in the adapter only.
+        pub fn with_cancel(self: &mut Self, c: sync.Cancel) Cancellable(S) {
+            Cancellable(S) { stream: self, cancel: c }
+        }
+
         /// Closes the connection.
         @release
         pub fn close(self: Self) void {
-            let Self { stream, timeout: _, until: _, cancel: _ } = self
+            let Self { stream, timeout: _, until: _ } = self
             stream.close()
         }
+    }
+}
+
+/// A `Stream(S)` whose every wait also ends when `cancel` fires (`Stream.with_cancel`); `io.Reader` and
+/// `io.Writer`.
+pub fn Cancellable(comptime S: Transport) type {
+    @satisfies(io.Reader, io.Writer) struct {
+        stream: &mut Stream(S),
+        cancel: sync.Cancel,
+
+        /// `Stream.read_or` with this adapter's cancel.
+        pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
+            self.stream.read_or(self.cancel, buf)
+        }
+
+        /// `Stream.write_or` with this adapter's cancel.
+        pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+            self.stream.write_or(self.cancel, buf)
+        }
+
+        /// As `Stream.write_all`, stopping on the cancel.
+        pub fn write_all(self: &mut Self, buf: []u8) IoError!void {
+            self.stream.write_all_until_cancel(buf, Some(self.cancel))
+        }
+
+        /// Nothing to do: a connection is unbuffered.
+        pub fn flush(self: &mut Self) IoError!void { Ok() }
     }
 }
 
@@ -362,7 +417,6 @@ pub const RfcommConn = Stream(net.RfcommStream)
 /// arrives.  Linear.
 pub const Listener = @satisfies(Source) linear struct {
     inner: net.TcpListener,
-    cancel: ?sync.Cancel,
 
     /// Binds `addr` ("127.0.0.1:8080", port 0 for any free one) and listens
     /// for fibers: `net.TcpListener.bind` and `from` in one call.
@@ -381,20 +435,28 @@ pub const Listener = @satisfies(Source) linear struct {
     pub fn from(l: net.TcpListener) (IoError, net.TcpListener)!Listener {
         var x = l
         match x.set_nonblocking(true) {
-            Ok(_) => Ok(Listener { inner: x, cancel: None }),
+            Ok(_) => Ok(Listener { inner: x }),
             Err(e) => Err((e, x)),
         }
     }
-
-    /// A stop for `accept` (None: none): once `c` is cancelled, a parked or would-block `accept` ends with
-    /// `Err(IoError.Interrupted)`.  Fibers park on the socket and the cancel at once.
-    pub fn set_cancel(self: &mut Self, c: ?sync.Cancel) void { self.cancel = c }
 
     /// Accepts a connection, parking until one is pending.  Running out of
     /// descriptors is `Err(Os(EMFILE))` (or ENFILE) at once: level-triggered
     /// readiness would report the pending connection again at once, so a
     /// caller that retries should `fiber.sleep` a little first.
-    pub fn accept(self: &mut Self) IoError!Conn {
+    pub fn accept(self: &mut Self) IoError!Conn { self.accept_until_cancel(None) }
+
+    /// As `accept`, `Ok(None)` once `c` is cancelled (a normal stop): `while l.accept_or(stop)? is Some(conn) { .. }`
+    /// is the whole server loop.  Fibers park on the socket and the cancel at once.
+    pub fn accept_or(self: &mut Self, c: sync.Cancel) IoError!?Conn {
+        match self.accept_until_cancel(Some(c)) {
+            Ok(conn) => Ok(Some(conn)),
+            Err(IoError.Interrupted) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn accept_until_cancel(self: &mut Self, cancel: ?sync.Cancel) IoError!Conn {
         loop {
             match self.inner.accept() {
                 Ok(s) => {
@@ -409,7 +471,7 @@ pub const Listener = @satisfies(Source) linear struct {
                 Err(IoError.WouldBlock) => wait_fd_cancel(
                     self.inner.raw_fd(),
                     Interest.READABLE,
-                    self.cancel,
+                    cancel,
                     None,
                     None,
                 )?,
@@ -426,7 +488,7 @@ pub const Listener = @satisfies(Source) linear struct {
 
     /// The listener, back in blocking mode.
     pub fn into_inner(self: Self) net.TcpListener {
-        let Listener { inner, cancel: _ } = self
+        let Listener { inner } = self
         var l = inner
         let _ = l.set_nonblocking(false)
         l
@@ -435,7 +497,7 @@ pub const Listener = @satisfies(Source) linear struct {
     /// Closes the listener.
     @release
     pub fn close(self: Self) void {
-        let Listener { inner, cancel: _ } = self
+        let Listener { inner } = self
         inner.close()
     }
 }
@@ -500,7 +562,7 @@ fn finish_connect(comptime S: Connecting, stream: S, t: ?Duration) IoError!Strea
             return Err(e)
         },
     }
-    Ok(Stream(S) { stream: s, timeout: None, until: None, cancel: None })
+    Ok(Stream(S) { stream: s, timeout: None, until: None })
 }
 
 /// A queue other threads and fibers send to and a fiber receives from: now
