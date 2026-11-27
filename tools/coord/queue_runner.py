@@ -1491,6 +1491,23 @@ def clashes_with(worktree: str):
     return clash
 
 
+def premerge_check(worktree: str, e: Entry) -> bool:
+    """Test-merge a pending lane with origin/<trunk> before it is picked (git merge-tree, no worktree).  A lane
+    that conflicts goes to needs-author now (False) so the batch fills with lanes that merge; clashes the train
+    settles itself (generated files, logs, decision drafts) are logged AUTO-RESOLVED."""
+    try:
+        files = merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, e.ref)
+        auto = merge_queue.auto_resolved_files(worktree, ORIGIN_TRUNK, e.ref)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if files:
+        hold_for_author(e, "CONFLICT", f"with {ORIGIN_TRUNK}: {', '.join(files)[:300]}", worktree)
+        return False
+    if auto:
+        log(f"AUTO-RESOLVED {e.lane} {', '.join(auto)[:300]}")
+    return True
+
+
 def next_train(worktree: str, steps) -> list[Entry]:
     """The batch to run: the one a stopped runner left (resumed on origin/integ), else a new one of the pending
     gated lanes that are not on master yet (pick_batch).  It can come back empty when every lane conflicted."""
@@ -1508,7 +1525,7 @@ def next_train(worktree: str, steps) -> list[Entry]:
         if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
             e.move("landed", commit="already on master")  # landed some other way since it was queued
             log(f"LANDED {e.lane} (already on master)")
-        elif not held(worktree, e):
+        elif not held(worktree, e) and (not CONFLICTS_TO_AUTHOR or premerge_check(worktree, e)):
             waiting.append(e)
     train += pick_batch(waiting, clashes_with(worktree))
     if train:
