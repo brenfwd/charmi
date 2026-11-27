@@ -171,7 +171,7 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
   landings log `DEMOTED <category>`: its lanes are gated from then on.  Look at why (`./x queue stats` per category),
   tighten the table in `lane_class.py` if a path was misfiled, then `./x queue promote <category>`.
 - **Gated path: batches of at most 4** (oldest first, `MAX_BATCH`), skipping lanes that clash with one already in the
-  batch (`CLASH-DEFERRED`).  Merge as `origin/integ` -> preflight -> regen -> spot checks -> full gate -> fast-forward
+  batch (`CLASH-DEFERRED`).  Merge as `origin/integ` -> preflight -> regen -> spot checks -> bootstrap (fast gate; full gate only for seed/toolchain pins; priority lanes batch together) -> fast-forward
   push.  A lane that conflicts with the trunk goes to needs-author; one that conflicts only with a batch-mate waits for
   the next batch.  A red stage bisects the batch and evicts the culprit (`EVICTED`, needs-author); the rest re-run
   only the red stage (and regen) and land.

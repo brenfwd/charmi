@@ -12,6 +12,8 @@
 //     listen = "127.0.0.1:8737"   # said after install and in the unit; the program's own default decides
 //     systemd = 252            # the oldest systemd it must run on (default 254: ImportCredential=)
 //     credentials = ["gemini_api_key"]   # systemd < 254: each is LoadCredential=NAME.ID
+//     network = ["unix", "inet", "inet6", "bluetooth"]   # RestrictAddressFamilies=AF_UNIX AF_INET ...; absent: no limit
+//                              # names: unix inet inet6 bluetooth netlink packet (any other name is refused)
 //
 // Secrets (`cli.Secret` settings) come from systemd credentials: `ImportCredential=NAME.*` imports every
 // `/etc/credstore{,.encrypted}/NAME.*`, and std.cli reads `$CREDENTIALS_DIRECTORY/NAME.ID` before the variable.
@@ -19,6 +21,8 @@
 
 import build.manifest_edit
 import diagnostics.Abort
+import diagnostics.Pool
+import std.ascii
 import std.collections.List
 import std.mem
 import std.testing
@@ -32,6 +36,18 @@ const KINDS_HELP: []u8 =
     "write `kind = \"simple\"`, `\"notify\"` (the program calls `service.ready(&env)`) or `\"oneshot\"`"
 const DYNAMIC: []u8 = "dynamic"
 const ROOT: []u8 = "root"
+/// `network` names and the `RestrictAddressFamilies=` values they stand for, index for index.
+const NETWORK_NAMES: [_][]u8 = ["unix", "inet", "inet6", "bluetooth", "netlink", "packet"]
+const NETWORK_FAMILIES: [_][]u8 = [
+    "AF_UNIX",
+    "AF_INET",
+    "AF_INET6",
+    "AF_BLUETOOTH",
+    "AF_NETLINK",
+    "AF_PACKET",
+]
+const NETWORK_HELP: []u8 =
+    "write `network = [\"unix\", \"inet\", \"inet6\", \"bluetooth\", \"netlink\", \"packet\"]` (any subset), or leave it out for no limit"
 
 /// The sandbox every unit gets.  `ProtectSystem=strict` leaves only the state directory writable.
 const HARDENING: []u8 =
@@ -64,6 +80,8 @@ pub const Service = linear struct {
     pub listen: List(u8),
     /// The credential IDs (without `NAME.`), each followed by a NUL.
     pub credentials: List(u8),
+    /// The `RestrictAddressFamilies=` values (`AF_UNIX`, ...), each followed by a NUL; empty: no directive.
+    pub network: List(u8),
 
     pub fn init(alloc: mem.Allocator) Service {
         Service {
@@ -73,16 +91,18 @@ pub const Service = linear struct {
             state: true,
             systemd: IMPORT_CREDENTIAL_SINCE,
             listen: List(u8).init(alloc),
-            credentials: List(u8).init(alloc)
+            credentials: List(u8).init(alloc),
+            network: List(u8).init(alloc)
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Service { kind, user, listen, credentials, .. } = self
+        let Service { kind, user, listen, credentials, network, .. } = self
         kind.deinit()
         user.deinit()
         listen.deinit()
         credentials.deinit()
+        network.deinit()
     }
 
     /// Reads `[package.service]` of `manifest`.  False: a value is wrong; `msg` and `help` say which and how.
@@ -121,12 +141,97 @@ pub const Service = linear struct {
             }
             self.systemd = v.truncate(u64)
         }
-        let credentials: [_][]u8 = ["package", "service", "credentials"]
-        packagemeta.strings_at(manifest, &credentials, &mut self.credentials)?
+        if not self.load_credentials(manifest, msg, help)? { return Ok(false) }
+        self.load_network(manifest, msg, help)
+    }
+
+    // `network`: each name becomes its `AF_*` family; an unknown name is refused with the valid ones.
+    fn load_network(
+        self: &mut Self,
+        manifest: []u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.network.alloc
+        defer var pool = Pool.init(alloc)
+        defer var doc = toml.Doc.init(alloc)
+        var n = match toml.loads(&mut doc, &mut pool, manifest) {
+            Ok(r) => r,
+            Err(_) => return Ok(true),
+        }
+        let path: [_][]u8 = ["package", "service", "network"]
+        for k in path {
+            n = toml.lookup(&doc, &pool, n, k) ?? return Ok(true)
+        }
+        if (doc.node(n).kind as u8) != (toml.Kind.Array as u8) {
+            return refuse(
+                msg,
+                help,
+                "`[package.service] network` is not a list of names",
+                NETWORK_HELP,
+            )
+        }
+        var e = doc.node(n).first
+        while true {
+            let x = doc.entry(e) ?? break
+            let v = doc.node(x.val)
+            let name = if (v.kind as u8) == (toml.Kind.Str as u8) { pool.get(v.text) } else { "" }
+            var i: usize = 0
+            while i < NETWORK_NAMES.len and not mem.eql(name, NETWORK_NAMES[i]) { i += 1 }
+            if i == NETWORK_NAMES.len {
+                msg.extend_from_slice("unknown `[package.service] network` name: ")?
+                msg.extend_from_slice(name)?
+                help.extend_from_slice(NETWORK_HELP)?
+                return Ok(false)
+            }
+            self.network.extend_from_slice(NETWORK_FAMILIES[i])?
+            self.network.push(0)?
+            e = x.next
+        }
         Ok(true)
     }
 
-    // `kind`, `user` and `listen`, with their defaults.
+    fn load_credentials(
+        self: &mut Self,
+        manifest: []u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.credentials.alloc
+        defer var pool = Pool.init(alloc)
+        defer var doc = toml.Doc.init(alloc)
+        var n = match toml.loads(&mut doc, &mut pool, manifest) {
+            Ok(r) => r,
+            Err(_) => return Ok(true),
+        }
+        let path: [_][]u8 = ["package", "service", "credentials"]
+        for k in path {
+            n = toml.lookup(&doc, &pool, n, k) ?? return Ok(true)
+        }
+        if (doc.node(n).kind as u8) != (toml.Kind.Array as u8) { return Ok(true) }
+        var e = doc.node(n).first
+        while true {
+            let x = doc.entry(e) ?? break
+            let v = doc.node(x.val)
+            if (v.kind as u8) == (toml.Kind.Str as u8) {
+                let id = pool.get(v.text)
+                if not is_valid_credential_id(id) {
+                    return refuse(
+                        msg,
+                        help,
+                        "`[package.service] credentials` contains an invalid credential ID",
+                        "credential IDs must match `[A-Za-z0-9_.-]+` with no `:`, `/`, `..`, leading `.`/`-`, or control characters",
+                    )
+                }
+                self.credentials.extend_from_slice(id)?
+                self.credentials.push(0)?
+            }
+            e = x.next
+        }
+        Ok(true)
+    }
+
+    // `kind`, `user`, `group`, `listen`, `after` and `[package] description` validation.
     fn load_strings(
         self: &mut Self,
         manifest: []u8,
@@ -157,11 +262,69 @@ pub const Service = linear struct {
         }
         let listen: [_][]u8 = ["package", "service", "listen"]
         let _ = manifest_edit.lookup_str(manifest, &listen, &mut self.listen)?
+        if not is_safe_unit_value(self.listen.as_slice()) {
+            return refuse(
+                msg,
+                help,
+                "`[package.service] listen` contains a control character or trailing backslash",
+                "write a single-line address such as `listen = \"127.0.0.1:8737\"`",
+            )
+        }
+        self.load_optional_strings(manifest, msg, help)
+    }
+
+    // `[package] description` and `[package.service] group` / `after`, when present, must be valid.
+    fn load_optional_strings(
+        self: &Self,
+        manifest: []u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.kind.alloc
+        let desc_key: [_][]u8 = ["package", "description"]
+        if present_but(alloc, manifest, &desc_key, false)? {
+            return refuse(
+                msg,
+                help,
+                "`[package] description` contains a control character or trailing backslash",
+                "write a single-line description without newlines, control characters, or a trailing `\\`",
+            )
+        }
+        let group_key: [_][]u8 = ["package", "service", "group"]
+        if present_but(alloc, manifest, &group_key, true)? {
+            return refuse(
+                msg,
+                help,
+                "`[package.service] group` is not a valid group name",
+                "use letters, digits, `_`, `-` and `.` without control characters",
+            )
+        }
+        let after_key: [_][]u8 = ["package", "service", "after"]
+        if present_but(alloc, manifest, &after_key, false)? {
+            return refuse(
+                msg,
+                help,
+                "`[package.service] after` contains a control character or trailing backslash",
+                "write a single-line unit list without newlines or control characters",
+            )
+        }
         Ok(true)
     }
 
     /// Whether the unit imports every `NAME.*` credential (systemd 254 and later).
     pub fn imports_credentials(self: &Self) bool { self.systemd >= IMPORT_CREDENTIAL_SINCE }
+}
+
+// Whether the string at `key` exists and is invalid: not a user name (`as_name`) or not a safe unit value.
+fn present_but(alloc: mem.Allocator, manifest: []u8, key: [][]u8, as_name: bool) Abort!bool {
+    defer var value = List(u8).init(alloc)
+    if not manifest_edit.lookup_str(manifest, key, &mut value)? { return Ok(false) }
+    let ok = if as_name {
+        is_user_name(value.as_slice())
+    } else {
+        is_safe_unit_value(value.as_slice())
+    }
+    Ok(not ok)
 }
 
 fn refuse(msg: &mut List(u8), help: &mut List(u8), m: []u8, h: []u8) Abort!bool {
@@ -177,19 +340,71 @@ fn is_one_of(word: []u8, names: [][]u8) bool {
     false
 }
 
-// A POSIX user name: letters, digits, `_`, `-` and `.`, not starting with `-`.
+// A POSIX user name: letters, digits, `_`, `-` and `.`, not starting with `-` and containing no `..`.
 fn is_user_name(s: []u8) bool {
     if s.len == 0 or s.len > 32 or mem.starts_with(s, "-") { return false }
+    if mem.index_of_slice(u8, s, "..").is_some() { return false }
     for c in s {
-        let ok = (c >= b'a' and c <= b'z') or
-            (c >= b'A' and c <= b'Z') or
-            (c >= b'0' and c <= b'9') or
-            c == b'_' or
-            c == b'-' or
-            c == b'.'
+        let ok = ascii.is_alnum(c) or c == b'_' or c == b'-' or c == b'.'
         if not ok { return false }
     }
     true
+}
+
+/// Whether `s` is safe for a single-line systemd unit directive: no `\r`, `\n`, NUL, other ASCII control
+/// characters, and no trailing `\` (systemd line continuation).
+pub fn is_safe_unit_value(s: []u8) bool {
+    for c in s {
+        if c < 32 or c == 127 { return false }
+    }
+    not mem.ends_with(s, "\\")
+}
+
+/// Whether `s` is a valid systemd credential ID (`[A-Za-z0-9_.-]+`, 1..=128 bytes, no `:`, `/`, `..`,
+/// leading `.` or `-`, or control characters).
+pub fn is_valid_credential_id(s: []u8) bool {
+    if s.len == 0 or s.len > 128 or s[0] == b'.' or s[0] == b'-' { return false }
+    if mem.index_of_slice(u8, s, "..").is_some() { return false }
+    for c in s {
+        let ok = ascii.is_alnum(c) or c == b'_' or c == b'.' or c == b'-'
+        if not ok { return false }
+    }
+    true
+}
+
+// Appends `s` sanitized for a single-line systemd value (control bytes folded/stripped, trailing `\` trimmed).
+fn put_unit_value(out: &mut List(u8), s: []u8) Abort!void {
+    var end = s.len
+    while end > 0 and *(s.get(end -% 1) ?? &0u8) == b'\\' { end -%= 1 }
+    let trimmed = s.slice(0, end) ?? ""
+    for c in trimmed {
+        if c == b'\n' or c == b'\r' {
+            out.push(b' ')?
+        } else if c >= 32 and c != 127 {
+            out.push(c)?
+        }
+    }
+    Ok()
+}
+
+// Appends `s` XML-escaped for a plist `<string>` element, stripping ASCII control characters.
+fn xml_escape(s: []u8, out: &mut List(u8)) Abort!void {
+    for c in s {
+        if c == b'&' {
+            out.extend_from_slice("&amp;")?
+        } else if c == b'<' {
+            out.extend_from_slice("&lt;")?
+        } else if c == b'>' {
+            out.extend_from_slice("&gt;")?
+        } else if c == b'"' {
+            out.extend_from_slice("&quot;")?
+        } else if c == b'\'' {
+            out.extend_from_slice("&apos;")?
+        } else if c >= 32 and c != 127 {
+            out.push(c)?
+        }
+    }
+    Ok()
 }
 
 fn put_all(out: &mut List(u8), parts: [][]u8) Abort!void {
@@ -219,18 +434,21 @@ pub fn unit_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8))
         name,
         "`; a new package version replaces this file.\n",
     ])?
-    if s.listen.len() > 0 { put_all(out, &["# Listens on ", s.listen.as_slice(), ".\n"])? }
-    put_all(out, &[
-        "[Unit]\nDescription=",
-        description,
-        "\nWants=network-online.target\nAfter=network-online.target\n\n",
-    ])?
+    if s.listen.len() > 0 {
+        out.extend_from_slice("# Listens on ")?
+        put_unit_value(out, s.listen.as_slice())?
+        out.extend_from_slice(".\n")?
+    }
+    out.extend_from_slice("[Unit]\nDescription=")?
+    put_unit_value(out, description)?
+    out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n\n")?
     put_all(out, &["[Service]\nType=", s.kind.as_slice(), "\nExecStart=/usr/bin/", name, "\n"])?
     if not mem.eql(s.kind.as_slice(), "oneshot") { out.extend_from_slice("Restart=on-failure\n")? }
     identity_lines(s, name, out)?
     put_all(out, &["EnvironmentFile=-/etc/", name, "/", name, ".env\n"])?
     credential_lines(s, name, out)?
     out.extend_from_slice(HARDENING)?
+    address_family_line(s, out)?
     Ok(out.extend_from_slice("\n[Install]\nWantedBy=multi-user.target\n")?)
 }
 
@@ -246,6 +464,21 @@ fn identity_lines(s: &Service, name: []u8, out: &mut List(u8)) Abort!void {
         put_all(out, &["StateDirectory=", name, "\nWorkingDirectory=/var/lib/", name, "\n"])?
     }
     Ok()
+}
+
+// `RestrictAddressFamilies=` when `network` is set.
+fn address_family_line(s: &Service, out: &mut List(u8)) Abort!void {
+    if s.network.len() == 0 { return Ok() }
+    defer var families = List([]u8).init(out.alloc)
+    packagemeta.split_nul(s.network.as_slice(), &mut families)?
+    out.extend_from_slice("RestrictAddressFamilies=")?
+    var first = true
+    for f in families.iter() {
+        if not first { out.push(b' ')? }
+        first = false
+        out.extend_from_slice(*f)?
+    }
+    Ok(out.push(b'\n')?)
 }
 
 // The credentials: every `NAME.*` of systemd's store, or before systemd 254 one `LoadCredential=` per ID.
@@ -276,10 +509,13 @@ pub fn plist_text(name: []u8, out: &mut List(u8)) Abort!void {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
         "<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>",
-        name,
-        "</string>\n",
-        "  <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/",
-        name,
+    ])?
+    xml_escape(name, out)?
+    out.extend_from_slice(
+        "</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/",
+    )?
+    xml_escape(name, out)?
+    put_all(out, &[
         "</string>\n  </array>\n",
         "  <key>RunAtLoad</key>\n  <true/>\n",
         "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n",
@@ -373,6 +609,43 @@ test "a bad kind, user or version is refused with help" (alloc: mem.Allocator) {
     testing.expect(mem.index_of_slice(u8, u.as_slice(), "Restart=").is_none())?
 }
 
+test "network maps to RestrictAddressFamilies, absent means none, unknown is refused" (
+    alloc: mem.Allocator,
+) {
+    defer let s = loaded(
+        alloc,
+        "[package.service]\nnetwork = [\"unix\", \"inet\", \"inet6\", \"bluetooth\"]\n",
+    )?
+    defer var u = List(u8).init(alloc)
+    unit_text(&s, "greet", "g", &mut u)?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                u.as_slice(),
+                "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_BLUETOOTH\n",
+            )
+            .is_some(),
+    )?
+    defer let none = loaded(alloc, "[package.service]\n")?
+    defer var v = List(u8).init(alloc)
+    unit_text(&none, "greet", "g", &mut v)?
+    testing.expect(mem.index_of_slice(u8, v.as_slice(), "RestrictAddressFamilies").is_none())?
+    for bad in [
+        "[package.service]\nnetwork = [\"AF_INET\"]\n",
+        "[package.service]\nnetwork = \"inet\"\n",
+    ] {
+        defer var b = Service.init(alloc)
+        defer var msg = List(u8).init(alloc)
+        defer var help = List(u8).init(alloc)
+        testing.expect(
+            not b.load(bad, &mut msg, &mut help)? and
+                msg.len() > 0 and
+                mem.index_of_slice(u8, help.as_slice(), "bluetooth").is_some(),
+        )?
+    }
+}
+
 test "paths and the plist" (alloc: mem.Allocator) {
     defer var p = List(u8).init(alloc)
     unit_path("greet", &mut p)?
@@ -387,5 +660,40 @@ test "paths and the plist" (alloc: mem.Allocator) {
     plist_text("greet", &mut x)?
     testing.expect(
         mem.index_of_slice(u8, x.as_slice(), "<string>/usr/local/bin/greet</string>").is_some(),
+    )?
+}
+
+test "rejects control chars, bad credential IDs, and XML-escapes plist" (alloc: mem.Allocator) {
+    testing.expect(is_valid_credential_id("api_key-1.pem"))?
+    testing.expect(not is_valid_credential_id(""))?
+    testing.expect(not is_valid_credential_id("k:/etc/shadow"))?
+    testing.expect(not is_valid_credential_id("../shadow"))?
+    testing.expect(not is_valid_credential_id("a/b"))?
+    testing.expect(not is_valid_credential_id(".hidden"))?
+    testing.expect(not is_valid_credential_id("-flag"))?
+    testing.expect(not is_valid_credential_id("a\nb"))?
+    for bad in [
+        "[package]\ndescription = \"ok\\n[Service]\\nProtectSystem=no\"\n[package.service]\n",
+        "[package]\ndescription = \"ok\\rbad\"\n[package.service]\n",
+        "[package]\ndescription = \"ok\\\\\"\n[package.service]\n",
+        "[package.service]\nlisten = \"127.0.0.1:80\\nExecStart=/bin/sh\"\n",
+        "[package.service]\nlisten = \"127.0.0.1:80\\u0000\"\n",
+        "[package.service]\ngroup = \"bad\\ngroup\"\n",
+        "[package.service]\nafter = \"net.target\\nExecStart=/bin/sh\"\n",
+        "[package.service]\nsystemd = 252\ncredentials = [\"k:/etc/shadow\"]\n",
+        "[package.service]\nsystemd = 252\ncredentials = [\"../shadow\"]\n",
+        "[package.service]\nsystemd = 252\ncredentials = [\"ok\\u0000bad\"]\n",
+    ] {
+        defer var s = Service.init(alloc)
+        defer var msg = List(u8).init(alloc)
+        defer var help = List(u8).init(alloc)
+        testing.expect(not s.load(bad, &mut msg, &mut help)? and msg.len() > 0)?
+    }
+    defer var plist = List(u8).init(alloc)
+    plist_text("a<b&c>\"d'e", &mut plist)?
+    testing.expect(
+        mem
+            .index_of_slice(u8, plist.as_slice(), "<string>a&lt;b&amp;c&gt;&quot;d&apos;e</string>")
+            .is_some(),
     )?
 }
