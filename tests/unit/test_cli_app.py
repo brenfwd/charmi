@@ -15,6 +15,7 @@ import tempfile
 import unittest
 
 from tests import compiler
+from tests.unit.socket_path import short_socket_path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXAMPLE = os.path.join(ROOT, "examples", "cli_app")
@@ -135,7 +136,7 @@ class CliAppExample(unittest.TestCase):
         self.assertNotIn("--token", out.stderr)
 
     def test_ready_is_sent_to_the_notify_socket(self) -> None:
-        path = os.path.join(self.tmp.name, "notify.sock")
+        path = short_socket_path(self)
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
             sock.bind(path)
             sock.settimeout(RUN_TIMEOUT)  # only stops a hung test
