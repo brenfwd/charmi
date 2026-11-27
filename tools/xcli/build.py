@@ -387,6 +387,8 @@ def split_test_targets(argv: list[str]) -> dict[str, list[str]]:
             following_k = True
             if (path := charmc_module_path(value)):
                 groups.setdefault(KIND_CHARMC, []).append(path)
+            elif names_a_test_module(value) and unittest_module_file(value):
+                groups.setdefault(KIND_UNITTEST, []).append(value)  # `-k tests.unit.test_x` names the module
             else:
                 patterns.append(value)
             continue
