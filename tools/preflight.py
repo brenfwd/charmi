@@ -32,6 +32,7 @@ import defer_let  # noqa: E402
 from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
+CHECKS = ("scratch", "trailer", "lint", "defer-let", "fmt", "seed")  # `--only` names, in run order
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
 
 
@@ -202,6 +203,19 @@ def without_skipped_lines(text: str) -> str:
     return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("skipped "))
 
 
+class Lap:
+    """Per-check timing: `preflight: NAME N s` on stderr after each check that ran (the queue logs them as PREFLIGHT)."""
+
+    def __init__(self, quiet: bool):
+        self.quiet, self.last = quiet, time.monotonic()
+
+    def done(self, name: str) -> None:
+        now = time.monotonic()
+        if not self.quiet:
+            print(f"preflight: {name} {round(now - self.last)} s", file=sys.stderr)
+        self.last = now
+
+
 def run_preflight(
     root: str = ROOT,
     base: str = "",
@@ -209,11 +223,19 @@ def run_preflight(
     skip_seed: bool = False,
     quiet: bool = False,
     fix: bool = False,
+    only: set[str] | None = None,
 ) -> int:
+    """`only`: run just these CHECKS (the eviction probes ask one question); None runs all."""
     t0 = time.monotonic()
+    lap = Lap(quiet)
+
+    def wanted(check: str) -> bool:
+        return only is None or check in only
 
     # 1. Fail immediately if scratch/* is tracked in git index.
-    tracked_scratch = check_scratch_tracked(root)
+    tracked_scratch = check_scratch_tracked(root) if wanted("scratch") else []
+    if wanted("scratch"):
+        lap.done("scratch")
     if tracked_scratch:
         print(
             "preflight: FAIL: tracked files under scratch/ (remove with `git rm --cached "
@@ -225,21 +247,27 @@ def run_preflight(
         return 1
 
     # 1a. No new commit carries a `Claude-Session:` trailer.
-    trailers = session_trailer.offending_commits(root, base or ORIGIN_TRUNK)
+    trailers = session_trailer.offending_commits(root, base or ORIGIN_TRUNK) if wanted("trailer") else []
+    if wanted("trailer"):
+        lap.done("trailer")
     if trailers:
         print(f"preflight: FAIL: {session_trailer.refusal(trailers)}", file=sys.stderr)
         return 1
 
     # 1b. The fast lint tests (./x lint): one FAIL line per failing check.
-    if lint.run_lint(root, quiet=True) != 0:
-        print("preflight: FAIL: lint (run `./x lint`)", file=sys.stderr)
-        return 1
+    if wanted("lint"):
+        if lint.run_lint(root, quiet=True) != 0:
+            print("preflight: FAIL: lint (run `./x lint`)", file=sys.stderr)
+            return 1
+        lap.done("lint")
 
     changed = changed_files(base, root)
     cc = ""
 
     # 1c. `var x = ..; defer x.deinit()` pairs the defer_let codemod would convert (a gate unit test fails on them).
-    unconverted = unconverted_defer_let(changed, root, fix=fix)
+    unconverted = unconverted_defer_let(changed, root, fix=fix) if wanted("defer-let") else []
+    if wanted("defer-let"):
+        lap.done("defer-let")
     if unconverted:
         print("preflight: FAIL: unconverted `var x = ..; defer x.deinit()` in " + ", ".join(unconverted)
               + f"\n  fix: python3 tools/codemods/defer_let.py {' '.join(unconverted)}   (or `./x preflight --fix`)",
@@ -249,11 +277,12 @@ def run_preflight(
     skipped: list[str] = []
 
     # 2. Fast formatting check using cached compiler (~6s across repo).
-    if not skip_fmt:
+    run_fmt = wanted("fmt") and not skip_fmt
+    if run_fmt:
         cc, _ = fmt_compiler(root)
-    if not skip_fmt and not cc:
+    if run_fmt and not cc:
         skipped.append("fmt (no compiler of this tree and `./x dev` failed)")
-    if not skip_fmt and cc:
+    if run_fmt and cc:
         existing_trees = [t for t in FMT_TREES if os.path.exists(os.path.join(root, t))]
         if existing_trees:
             r = subprocess.run([cc, "fmt", "--check", *existing_trees], cwd=root, capture_output=True, text=True)
@@ -262,11 +291,14 @@ def run_preflight(
             if r.returncode != 0:
                 print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
                 return 1
+    if run_fmt:
+        lap.done("fmt")
 
     # 3. Frozen Wasm seed compatibility check when charmc/ or std/ changed without refreshing the seed.
     charmc_or_std_changed = any(p.startswith(("charmc/", "std/")) for p in changed)
     seed_refreshed = "bootstrap/charmc.wasm.txt" in changed
-    if not skip_seed and charmc_or_std_changed and not seed_refreshed:
+    run_seed = wanted("seed") and not skip_seed and charmc_or_std_changed and not seed_refreshed
+    if run_seed:
         # Skip if exact wasm-head binary for this tree already exists in cache (already compiled by stage1!).
         exact_wasm_cached = exact_wasm_head_cached(root)
         stage1 = find_stage1_compiler(root)
@@ -289,6 +321,7 @@ def run_preflight(
                     file=sys.stderr,
                 )
                 return 1
+        lap.done("seed")
 
     for what in skipped:
         print(f"preflight: SKIP {what}", file=sys.stderr)
@@ -306,10 +339,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-seed", "--skip-stage1", dest="skip_seed", action="store_true",
                     help="skip wasm-stage1 seed compatibility check")
     ap.add_argument("--fix", action="store_true", help="apply autofixes (defer_let codemod) to changed files")
+    ap.add_argument("--only", action="append", choices=CHECKS, metavar="CHECK",
+                    help="run only this check (repeatable): " + ", ".join(CHECKS))
     ap.add_argument("-q", "--quiet", action="store_true", help="print only errors")
     a = ap.parse_args(argv)
     return run_preflight(a.root, base=a.base, skip_fmt=a.skip_fmt, skip_seed=a.skip_seed, quiet=a.quiet,
-                         fix=a.fix)
+                         fix=a.fix, only=set(a.only) if a.only else None)
 
 
 if __name__ == "__main__":
