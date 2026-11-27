@@ -5,6 +5,8 @@ import codes
 import diagnostics
 import diagnostics.Abort
 import std.collections.List
+import std.collections.StaticMap
+import std.embed
 import std.heap
 import std.mem
 import std.testing
@@ -14,6 +16,89 @@ pub const USAGE: []u8 =
     \\
     \\  what a diagnostic code means: `charmi explain T0001`, `charmi explain type-mismatch`
     \\
+
+/// What a code reports by default: the same code may be reported both ways, but WARNING_CODES are warnings.
+pub const Severity = enum { Error, Warning }
+
+/// One code of the registry: what `charmi explain` prints and `docs/errors.md` lists.
+pub const Record = struct {
+    /// `T0001`: the letter is the checker that reports it, then the block and the number in the block.
+    pub code: []u8,
+    /// `type-mismatch`: stable, for `charmi explain NAME` and documentation links.
+    pub name: []u8,
+    /// `types`: what the letter stands for.
+    pub category: []u8,
+    pub severity: Severity,
+    /// The one-line summary of ERROR_CODES.
+    pub summary: []u8,
+    /// The text of `charmc/explain/CODE.md` (format: charmc/explain/README.md), when one is written.
+    pub explain: ?[]u8,
+}
+
+/// The category of each letter (tools/codes/blocks.tsv names the blocks inside it).
+const CATEGORIES = StaticMap([]u8, []u8).init(&[
+    ("S", "syntax"),
+    ("N", "names and modules"),
+    ("T", "types"),
+    ("L", "linearity"),
+    ("B", "borrowing"),
+    ("P", "proofs"),
+    ("C", "comptime"),
+    ("M", "macros"),
+    ("F", "unsafe and FFI"),
+    ("K", "packages and build"),
+    ("X", "tools"),
+    ("I", "internal"),
+])
+
+/// The long explanations, one `CODE.md` per code (charmc/explain/README.md: the format and its test).  Embedded
+/// here, in the CLI's module, not in codes.charmi: the frontend is also compiled from outside the package
+/// (`-I charmc/src`), where this path does not resolve.
+const EXPLANATIONS: embed.Dir = @embed_dir("../explain", exclude = ["README.md"])
+
+/// The registry record of `code` (codes.charmi's tables joined), None for a code that is not registered.
+pub fn record(code: []u8) ?Record {
+    let (key, summary) = codes.ERROR_CODES.get_key_value(code)?
+    Some(Record {
+        code: key,
+        name: codes.CODE_NAMES.get(key) ?? "",
+        category: CATEGORIES.get(key.slice(0, 1) ?? "") ?? "",
+        severity: if codes.is_warning(key) { Severity.Warning } else { Severity.Error },
+        summary: summary,
+        explain: explanation(key),
+    })
+}
+
+const MD: []u8 = ".md"
+
+/// The text of `charmc/explain/CODE.md`, None until it is written.
+fn explanation(code: []u8) ?[]u8 {
+    for e in EXPLANATIONS.entries() {
+        if e.path.len == code.len + MD.len and
+            mem.starts_with(e.path, code) and
+            mem.ends_with(e.path, MD) {
+            return Some(e.bytes)
+        }
+    }
+    None
+}
+
+test "a record joins the tables and the explanation" {
+    testing.expect(record("T0001") is Some(_))?
+    if record("T0001") is Some(r) {
+        testing.expect(r.name == "type-mismatch")?
+        testing.expect(r.category == "types")?
+        testing.expect(r.severity == Severity.Error)?
+        testing.expect(r.explain is Some(_))?
+    }
+    testing.expect(record("Z9999").is_none())?
+    testing.expect(explanation("I0101").is_none())?
+}
+
+test "every explained code has its file, and only those" {
+    for code in codes.EXPLAINED { testing.expect(explanation(code) is Some(_))? }
+    testing.expect_eq(EXPLANATIONS.len(), codes.EXPLAINED.len)?
+}
 
 fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 
@@ -26,14 +111,30 @@ fn resolve(arg: []u8) ?[]u8 {
     None
 }
 
+/// `T0001 type-mismatch (error, types)`, the summary, then the explanation without its `# CODE: name` heading.
 fn explain_one(code: []u8, out: &mut List(u8)) Abort!void {
+    let r = record(code) ?? return Err(Abort.Internal)
     add(out, code)?
     add(out, " ")?
-    add(out, codes.CODE_NAMES.get(code) ?? "")?
-    add(out, if diagnostics.is_warning_code(code) { " (warning)\n  " } else { " (error)\n  " })?
-    add(out, codes.ERROR_CODES.get(code) ?? "")?
+    add(out, r.name)?
+    add(out, if r.severity == Severity.Warning { " (warning, " } else { " (error, " })?
+    add(out, r.category)?
+    add(out, ")\n  ")?
+    add(out, r.summary)?
     add(out, "\n")?
+    if r.explain is Some(text) {
+        add(out, "\n")?
+        add(out, without_heading(text))?
+    }
     Ok()
+}
+
+/// `text` after its first line when that line is the `# CODE: name` heading.
+fn without_heading(text: []u8) []u8 {
+    if not mem.starts_with(text, "# ") { return text }
+    let nl = mem.index_of_slice(text, "\n") ?? return ""
+    let rest = text.slice(nl +% 1, text.len) ?? ""
+    if mem.starts_with(rest, "\n") { rest.slice(1, rest.len) ?? "" } else { rest }
 }
 
 /// `charmi explain ARG...`: 0 when every argument names a code, 1 when one does not, 2 without arguments.
@@ -66,7 +167,11 @@ test "a code and its name explain the same code" {
     defer var err = List(u8).init(heap.page())
     let args: [_][]u8 = ["T0001", "type-mismatch"]
     testing.expect_eq(main(&args, &mut out, &mut err)?, 0)?
-    testing.expect(mem.index_of_slice(out.as_slice(), "T0001 type-mismatch (error)").is_some())?
+    testing.expect(
+        mem.index_of_slice(out.as_slice(), "T0001 type-mismatch (error, types)").is_some(),
+    )?
+    testing.expect(mem.index_of_slice(out.as_slice(), "## Example").is_some())?
+    testing.expect(mem.index_of_slice(out.as_slice(), "# T0001").is_none())?
     testing.expect_eq(err.len(), 0)?
 }
 

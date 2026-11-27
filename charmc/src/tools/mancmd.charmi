@@ -1,0 +1,199 @@
+// mancmd: `charmi man [CMD]` (docs/proposals/app-packager.md): builds the package with
+// `--emit-artifacts` and renders its generated man page with `man -l` (or writes the raw
+// roff text when `--raw` is passed or stdout is not a terminal).
+
+import build.manifest_edit
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.mem
+import std.process.Command
+import std.testing
+import support.sys
+import tools.packagemeta
+import tools.pkgcmd
+
+/// `charmi help man` / `charmi man --help`.
+pub const USAGE: []u8 =
+    \\usage: charmi man [CMD] [--raw]
+    \\
+    \\Builds the package with `--emit-artifacts` and renders its generated man page
+    \\in the terminal (`man -l`).  When stdout is not a terminal, or with `--raw`,
+    \\prints the roff source directly.
+    \\
+    \\Options:
+    \\  --raw          print the roff source to stdout instead of running `man -l`
+    \\  -h, --help     show this help
+    \\
+
+const ARTIFACTS_DIR: []u8 = "target/dev/artifacts"
+const MAN1_PREFIX: []u8 = "/share/man/man1/"
+
+const Options = struct {
+    cmd: ?[]u8,
+    raw: bool,
+}
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
+
+fn join3(out: &mut List(u8), a: []u8, b: []u8, c: []u8) Abort!void {
+    out.extend_from_slice(a)?
+    out.extend_from_slice(b)?
+    Ok(out.extend_from_slice(c)?)
+}
+
+fn fail(env: &Env, msg: []u8, a: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    join3(&mut m, msg, a, "")?
+    Ok(pkgcmd.refuse(env, m.as_slice(), ""))
+}
+
+fn usage_error(env: &Env, msg: []u8, a: []u8) u8 {
+    var err = env.stderr()
+    let _ = err.print("error: {}{}\n  = help: `charmi man --help` lists the options\n", msg, a)
+    2
+}
+
+fn parse_args(env: &Env, argv: [][]u8, opts: &mut Options) ?u8 {
+    for a in argv {
+        if eq(a, "-h") or eq(a, "--help") {
+            var out = env.stdout()
+            let _ = out.print("{}", USAGE)
+            return Some(0)
+        }
+        if eq(a, "--raw") {
+            opts.raw = true
+            continue
+        }
+        if mem.starts_with(a, "-") { return Some(usage_error(env, "unknown option `", a)) }
+        if opts.cmd.is_some() { return Some(usage_error(env, "unexpected argument `", a)) }
+        opts.cmd = Some(a)
+    }
+    None
+}
+
+// Appends `<art_dir>/share/man/man1/<stem>.1` to `out`.
+fn man_path_for(art_dir: []u8, pkg: []u8, cmd: ?[]u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    join3(out, art_dir, MAN1_PREFIX, pkg)?
+    if cmd is Some(c) {
+        out.extend_from_slice("-")?
+        out.extend_from_slice(c)?
+    }
+    Ok(out.extend_from_slice(".1")?)
+}
+
+// Builds the current package into `target/dev` with `--emit-artifacts=<art_dir>`.
+fn build_artifacts(env: &Env, art_dir: []u8) Abort!bool {
+    let exe = match env.current_exe(env.allocator()) {
+        Ok(e) => e,
+        Err(_) => {
+            let _ = fail(env, "cannot find the charmi executable", "")?
+            return Ok(false)
+        },
+    }
+    defer exe.deinit()
+    defer var emit = List(u8).init(env.allocator())
+    join3(&mut emit, "--emit-artifacts=", art_dir, "")?
+    let argv: [_][]u8 = [exe.as_slice(), "build", emit.as_slice()]
+    let ok = match env.spawner().status(env.allocator(), &Command.new(&argv)) {
+        Ok(s) => s.success(),
+        Err(_) => false,
+    }
+    if not ok { let _ = fail(env, "the build failed", "")? }
+    Ok(ok)
+}
+
+// Finds the generated `.1` file for `(pkg, cmd)` under `art_dir`, writing its path to `path`.
+fn locate_man_page(
+    env: &Env,
+    art_dir: []u8,
+    pkg: []u8,
+    cmd: ?[]u8,
+    path: &mut List(u8),
+) Abort!bool {
+    man_path_for(art_dir, pkg, cmd, path)?
+    if env.fs().stat(path.as_slice()).is_ok() { return Ok(true) }
+    if cmd is Some(c) {
+        // Also accept `<cmd>.1` when the subcommand page is named directly.
+        path.clear()
+        join3(path, art_dir, MAN1_PREFIX, c)?
+        path.extend_from_slice(".1")?
+        if env.fs().stat(path.as_slice()).is_ok() { return Ok(true) }
+    }
+    Ok(false)
+}
+
+fn show_man(env: &Env, path: []u8, raw: bool) Abort!u8 {
+    let alloc = env.allocator()
+    if not raw and sys.is_terminal(1) {
+        let argv: [_][]u8 = ["man", "-l", path]
+        if env.spawner().status(alloc, &Command.new(&argv)) is Ok(s) {
+            return Ok(if s.success() { 0 } else { 1 })
+        }
+    }
+    var bytes = match env.fs().read_file(alloc, path) {
+        Ok(b) => b,
+        Err(_) => return fail(env, "cannot read ", path),
+    }
+    defer bytes.deinit()
+    var out = env.stdout()
+    let _ = out.write_all(bytes.as_slice())
+    Ok(0)
+}
+
+/// `charmi man [CMD] [--raw]` (`argv` after the command): 0 ok, 1 failed, 2 usage.
+pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
+    let alloc = env.allocator()
+    var opts = Options { cmd: None, raw: false }
+    if parse_args(env, argv, &mut opts) is Some(status) { return Ok(status) }
+    var manifest = match env.fs().read_file(alloc, "charmi.toml") {
+        Ok(m) => m,
+        Err(_) => return fail(
+            env,
+            "no charmi.toml here: run `charmi man` at the package's root",
+            "",
+        ),
+    }
+    defer manifest.deinit()
+    defer var name = List(u8).init(alloc)
+    let name_path: [_][]u8 = ["package", "name"]
+    if not manifest_edit.lookup_str(manifest.as_slice(), &name_path, &mut name)? {
+        return fail(env, "charmi.toml needs [package] name", "")
+    }
+    if not packagemeta.is_valid_package_name(name.as_slice()) {
+        return fail(env, "invalid [package] name: ", name.as_slice())
+    }
+    if opts.cmd is Some(c) {
+        if not packagemeta.is_valid_package_name(c) {
+            return fail(env, "invalid command name: ", c)
+        }
+    }
+    if not build_artifacts(env, ARTIFACTS_DIR)? { return Ok(1) }
+    defer var path = List(u8).init(alloc)
+    if not locate_man_page(env, ARTIFACTS_DIR, name.as_slice(), opts.cmd, &mut path)? {
+        defer var m = List(u8).init(alloc)
+        if opts.cmd is Some(c) {
+            join3(&mut m, "no man page was emitted for `", name.as_slice(), "-")?
+            join3(&mut m, c, "`", "")?
+        } else {
+            join3(&mut m, "no man page was emitted for `", name.as_slice(), "`")?
+        }
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "call `std.cli.parse(Args, &env)` in `main` to emit a man page at compile time",
+            ),
+        )
+    }
+    show_man(env, path.as_slice(), opts.raw)
+}
+
+test "man page path for package and subcommand" (alloc: mem.Allocator) {
+    defer var p = List(u8).init(alloc)
+    man_path_for("target/dev/artifacts", "greet", None, &mut p)?
+    testing.expect_eq([]u8, "target/dev/artifacts/share/man/man1/greet.1", p.as_slice())?
+    man_path_for("target/dev/artifacts", "greet", Some("serve"), &mut p)?
+    testing.expect_eq([]u8, "target/dev/artifacts/share/man/man1/greet-serve.1", p.as_slice())?
+}

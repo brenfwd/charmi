@@ -1,0 +1,143 @@
+// std.db.sql.sqlite: the SQLite dialect, the reference implementation of std.db.sql's `Dialect`
+// (docs/design/sql-compiler.md).  Its version is the vendored library's (third_party/deps.toml `sqlite`); the
+// gates say from which SQLite release each newer construct exists, so a dialect value pinned to an older engine
+// refuses what that engine would.  Its keywords, precedences and productions are SQLite's own (sqlite/grammar,
+// generated from parse.y and mkkeywordhash.c), its functions and operators sqlite.org's lists (sqlite/functions,
+// sqlite/operators).
+
+import std.db.sql.dialect
+import std.db.sql.dialect.Dialect
+import std.db.sql.dialect.Feature
+import std.db.sql.dialect.Gate
+import std.db.sql.dialect.Placeholder
+import std.db.sql.dialect.Quoting
+import std.db.sql.dialect.Types
+import std.db.sql.grammar.Grammar
+import std.db.sql.signature.Affinity
+import std.db.sql.signature.Kind
+import std.db.sql.signature.Nulls
+import std.db.sql.signature.TypeRule
+import std.db.sql.sqlite.functions
+import std.db.sql.sqlite.grammar
+import std.db.sql.sqlite.operators
+import std.mem
+import std.testing
+
+/// The vendored SQLite's version (3.54.1).
+pub const VERSION: u32 = grammar.SOURCE.version
+
+const GATES = [
+    Gate { feature: Feature.Upsert, since: 3024000, what: "ON CONFLICT (upsert)" },
+    Gate { feature: Feature.Window, since: 3025000, what: "a window function's OVER" },
+    Gate {
+        feature: Feature.WindowExclude,
+        since: 3028000,
+        what: "EXCLUDE and GROUPS in a window frame"
+    },
+    Gate { feature: Feature.Filter, since: 3030000, what: "FILTER (WHERE ..)" },
+    Gate { feature: Feature.NullsOrder, since: 3030000, what: "NULLS FIRST / NULLS LAST" },
+    Gate { feature: Feature.UpdateFrom, since: 3033000, what: "UPDATE .. FROM" },
+    Gate { feature: Feature.Returning, since: 3035000, what: "RETURNING" },
+    Gate {
+        feature: Feature.UpsertClauses,
+        since: 3035000,
+        what: "more than one ON CONFLICT clause"
+    },
+    Gate { feature: Feature.Materialized, since: 3035000, what: "MATERIALIZED" },
+    Gate { feature: Feature.JsonArrows, since: 3038000, what: "the `->` and `->>` operators" },
+    Gate { feature: Feature.RightJoin, since: 3039000, what: "RIGHT JOIN" },
+    Gate { feature: Feature.FullJoin, since: 3039000, what: "FULL JOIN" },
+    Gate { feature: Feature.IsDistinct, since: 3039000, what: "IS [NOT] DISTINCT FROM" },
+    Gate {
+        feature: Feature.AggregateOrderBy,
+        since: 3044000,
+        what: "ORDER BY inside an aggregate's arguments"
+    },
+]
+
+/// SQLite's grammar, generated from its sources.
+pub const GRAMMAR = Grammar {
+    source: grammar.SOURCE,
+    keywords: &grammar.KEYWORDS,
+    precedence: &grammar.PRECEDENCE,
+    token_classes: &grammar.TOKEN_CLASSES,
+    productions: &grammar.PRODUCTIONS,
+}
+
+/// "Determination of column affinity" (sqlite.org/datatype3.html 3.1), in its order.
+const TYPE_RULES = [
+    TypeRule { part: "INT", affinity: Affinity.Integer },
+    TypeRule { part: "CHAR", affinity: Affinity.Text },
+    TypeRule { part: "CLOB", affinity: Affinity.Text },
+    TypeRule { part: "TEXT", affinity: Affinity.Text },
+    TypeRule { part: "BLOB", affinity: Affinity.Blob },
+    TypeRule { part: "REAL", affinity: Affinity.Real },
+    TypeRule { part: "FLOA", affinity: Affinity.Real },
+    TypeRule { part: "DOUB", affinity: Affinity.Real },
+]
+
+/// SQLite as std.db.sqlite vendors it.
+pub const DIALECT = at_version(VERSION)
+
+/// SQLite as release `version` (`3039000` is 3.39) accepts it.
+pub fn at_version(version: u32) Dialect {
+    Dialect {
+        name: "SQLite",
+        version: version,
+        gates: &GATES,
+        grammar: GRAMMAR,
+        functions: functions.ALL,
+        operators: &operators.OPERATORS,
+        types: Types { rules: &TYPE_RULES, default: Affinity.Numeric, untyped: Affinity.Blob },
+        quoting: Quoting { open: "\"", close: "\"" },
+        placeholder: Placeholder { prefix: "?", numbered: true },
+        hooks: &[],
+    }
+}
+
+test "SQLite's keywords: reserved unless parse.y lets them be names" {
+    testing.expect(dialect.is_reserved(DIALECT, "select") and dialect.is_reserved(DIALECT, "LEFT"))?
+    testing.expect(
+        not dialect.is_reserved(DIALECT, "key") and not dialect.is_reserved(DIALECT, "rows"),
+    )?
+    testing.expect(not dialect.is_reserved(DIALECT, "price"))?
+    let glob = dialect.keyword(DIALECT, "glob") ?? return Err(testing.fail("GLOB is a keyword"))
+    testing.expect(mem.eql(glob.token, "LIKE_KW"))?
+}
+
+test "SQLite's operators bind as parse.y says" {
+    let star = dialect.precedence(DIALECT, "STAR") ?? return Err(testing.fail("* has a precedence"))
+    let plus = dialect.precedence(DIALECT, "PLUS") ?? return Err(testing.fail("+ has a precedence"))
+    let and_ = dialect.precedence(DIALECT, "AND")
+        ?? return Err(testing.fail("AND has a precedence"))
+    testing.expect(star.level > plus.level and plus.level > and_.level)?
+    let arrow = dialect.operator(DIALECT, "->>", 2)
+        ?? return Err(testing.fail("->> is an operator"))
+    testing.expect(dialect.precedence(DIALECT, arrow.token) is Some(_))?
+    testing.expect(dialect.operator(at_version(3037000), "->>", 2) is None)?
+}
+
+test "functions: math is on, and a function newer than the dialect's version is absent" {
+    let sqrt = dialect.function(DIALECT, "SQRT") ?? return Err(testing.fail("sqrt is a function"))
+    testing.expect(sqrt.kind == Kind.Real and sqrt.nulls == Nulls.Always)?
+    testing.expect(dialect.function(DIALECT, "concat") is Some(_))?
+    testing.expect(dialect.function(at_version(3043000), "concat") is None)?
+    testing.expect(dialect.function(DIALECT, "no_such_function") is None)?
+}
+
+test "types, quoting, placeholders" {
+    testing.expect(dialect.affinity(DIALECT, "VARCHAR(10)") == Affinity.Text)?
+    testing.expect(dialect.affinity(DIALECT, "BIGINT") == Affinity.Integer)?
+    testing.expect(dialect.affinity(DIALECT, "DECIMAL(10,2)") == Affinity.Numeric)?
+    testing.expect(dialect.affinity(DIALECT, "") == Affinity.Blob)?
+    let quoted = comptime { dialect.quote_ident(DIALECT, "a\"b") }
+    testing.expect(mem.eql(quoted, "\"a\"\"b\""))?
+    let third = comptime { dialect.placeholder(DIALECT, 3) }
+    testing.expect(mem.eql(third, "?3"))?
+}
+
+test "a gate names the version that has the construct" {
+    let msg = comptime { dialect.missing(at_version(3038000), Feature.RightJoin) }
+    testing.expect(mem.eql(msg, "RIGHT JOIN needs SQLite 3.39, and this dialect is SQLite 3.38"))?
+    testing.expect(GRAMMAR.productions.len > 400 and GRAMMAR.keywords.len > 140)?
+}

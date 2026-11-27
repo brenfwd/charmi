@@ -227,6 +227,15 @@ class CorpusTestsTest(unittest.TestCase):
         self.assertEqual(self.select("std/base.charmi", cap=2), full[:2])
         self.assertEqual(self.select("std/base.charmi"), full)
 
+    def test_a_first_party_package_module_selects_the_tests_that_import_it(self) -> None:
+        self.write("pkg/web/src/web.charmi", "pub import std.other\n")
+        self.write("pkg/web/src/live.charmi", "pub fn l() {}\n")
+        self.write("tests/run/uses_web/src/main.charmi", "import web\n")
+        self.write("tests/run/uses_web/charmi.toml", "")
+        self.write("tests/run/uses_live.charmi", "import web.live\n")
+        self.assertEqual(self.select("pkg/web/src/live.charmi"), ["run/uses_live.charmi"])
+        self.assertEqual(self.select("pkg/web/src/web.charmi"), ["run/uses_web/"])
+
     def test_real_tree_is_capped(self) -> None:
         got = affected.corpus_tests_affected(["std/str.charmi"], cap=7)
         self.assertEqual(len(got), 7)

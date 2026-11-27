@@ -6,16 +6,24 @@
 // functions run while the program compiles.  An error is `fail(span, message, help)` at the SQL token that is
 // wrong, in the caller's file.
 
+import std.db.sql.dialect
+import std.db.sql.dialect.Dialect
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.Tok
+import std.db.sql.lex.describe_tok
+import std.db.sql.lex.is_punct
+import std.db.sql.lex.is_word
+import std.db.sql.signature
+import std.db.sql.sqlite
 import std.mem
 import std.meta.text
 
 // ---------------------------------------------------------------------------
 // The schema
 
-/// The SQL type of a value.  `Any` is a value whose type SQL decides at run time (`json_extract`, a
-/// `json_each` value): it compares with everything and must be `CAST` to be read.  `Null` is the literal.
-/// `Blob` is bytes (a `List(u8)` column).
-pub const Kind = enum { Int, Real, Text, Bool, Null, Any, Blob }
+/// The SQL type of a value (std.db.sql.signature: the dialect's function tables are written in it).
+pub const Kind = signature.Kind
 
 /// One column of a table or view.  `table` and `field` index the Charmi types
 /// (`S.fields[table].ty.fields[field]`), so generated code can name the column's own type.
@@ -51,35 +59,51 @@ pub const Schema = struct {
 // ---------------------------------------------------------------------------
 // Tokens and value types
 
-/// A token of the query, flattened: a `( .. )` group becomes `Open`, its tokens, `Close`.
-pub const Tk = enum { Word, Int, Real, Str, Punct, Open, Close, End }
-
-pub const Tok = struct {
-    pub k: Tk,
-    pub text: []u8,
-    /// `text` in upper case, for keywords (SQL keywords ignore case).
-    pub up: []u8,
-    pub span: Span,
-    /// The token as the caller wrote it, so a `$name` parameter can hand its code on.
-    pub tree: TokenTree,
-}
-
 /// The type of a value.  `column` is the schema column it is exactly (so its Charmi type is the column's
-/// own: a `u32` stays a `u32`); `param` the parameter it is, until its context gives it a type.
+/// own: a `u32` stays a `u32`); `param` the parameter it is, until its context gives it a type; `shape` the
+/// compile-time JSON shape when produced by `json_object(..)` or `json_group_array(..)`.
 pub const Ty = struct {
     pub kind: Kind,
     pub nullable: bool,
     pub column: ?usize,
     pub param: ?usize,
+    pub shape: ?usize,
 }
 
-pub const UNTYPED = Ty { kind: Kind.Any, nullable: false, column: None, param: None }
+pub const UNTYPED = Ty { kind: Kind.Any, nullable: false, column: None, param: None, shape: None }
 
-pub fn scalar(k: Kind) Ty { Ty { kind: k, nullable: false, column: None, param: None } }
+pub fn scalar(k: Kind) Ty {
+    Ty { kind: k, nullable: false, column: None, param: None, shape: None }
+}
 
 /// `t`, nullable also when `n` is.
 pub fn nullable_of(t: Ty, n: bool) Ty {
-    Ty { kind: t.kind, nullable: t.nullable or n, column: t.column, param: t.param }
+    Ty { kind: t.kind, nullable: t.nullable or n, column: t.column, param: t.param, shape: t.shape }
+}
+
+/// `t` with JSON shape `sh`.
+pub fn with_shape(t: Ty, sh: ?usize) Ty {
+    Ty { kind: t.kind, nullable: t.nullable, column: t.column, param: t.param, shape: sh }
+}
+
+/// The shape of a JSON value built by `json_object(..)` or `json_group_array(..)`.
+pub const JsonKind = enum { Object, Array }
+
+pub const JsonField = struct {
+    pub name: []u8,
+    pub kind: Kind,
+    pub nullable: bool,
+    pub bit: bool,
+    pub span: Span,
+    pub shape: ?usize,
+}
+
+pub const JsonShape = struct {
+    pub kind: JsonKind,
+    /// Object: `shape_fields[first .. first + count]`. Array: `shape_fields[first]` is the element.
+    pub first: usize,
+    pub count: usize,
+    pub span: Span,
 }
 
 // ---------------------------------------------------------------------------
@@ -96,7 +120,14 @@ pub const Rel = struct {
     pub pending: bool,
 }
 
-pub const RCol = struct { pub name: []u8, pub ty: Ty }
+pub const RCol = struct {
+    pub name: []u8,
+    pub ty: Ty,
+    /// The outer join (`Entry.join`) this column's NULL may come from, 0 when none: the column's WHERE-narrowing
+    /// then proves that join matched (std.db.sql.typing.narrow).  `base_null`: the column is NULL-able regardless.
+    pub outer: usize,
+    pub base_null: bool,
+}
 
 /// A FROM entry in scope: `alias` is how columns name it ("" for an unnamed subquery).  `level` is the
 /// nesting depth of the SELECT it belongs to; a subquery sees the entries of the levels around it.
@@ -106,6 +137,8 @@ pub const Entry = struct {
     /// How a column reference through this entry is written: `"alias".`, or "" (unqualified).
     pub prefix: []u8,
     pub nullable: bool,
+    /// A nullable entry's outer-join id (1, 2, ..; unique in the statement), else 0.
+    pub join: usize,
     pub level: usize,
     /// Only `alias.col` reaches it (`excluded` of an upsert).
     pub qualified_only: bool,
@@ -118,6 +151,13 @@ pub const Out = struct {
     pub ty: Ty,
     pub span: Span,
     pub bare: ?usize,
+    /// The item is the literal `0` or `1`: it fills a `bool` field as well as an integer one.
+    pub bit: bool,
+    /// Why the column may be NULL, for the error when the row's field is not optional ("" when not known).
+    pub why: []u8,
+    /// As `RCol.outer` and `base_null`, for a bare column item.
+    pub outer: usize,
+    pub base_null: bool,
 }
 
 /// A `$name`, `$a.b` or `$( expr )`: `code` is the caller's expression, bound to placeholder `slot`.
@@ -131,10 +171,30 @@ pub const Param = struct {
     pub slot: usize,
     pub patch: bool,
     pub list: bool,
+    /// An argument of `coalesce(..)` before the last: a value that is never NULL makes the rest dead.
+    pub coalesced: bool,
+    /// The column the parameter is written to as it is (`SET c = $x`, `VALUES ($x)`): an integer one must fit it.
+    pub stored: ?usize,
+    /// The source text of a `$name` or `$a.b` (else ""): the same text is the same value.
+    pub name: []u8,
+    /// Tested with `IS [NOT] NULL`: it, and every other `$` of the same name, accepts a `?T`.
+    pub null_tested: bool,
 }
 
 /// What a statement is: what the generated code does with it.
 pub const Verb = enum { Select, Insert, Update, Delete }
+
+/// A window a SELECT defines (`WINDOW name AS (..)`) or a call writes (`OVER (..)`): what its functions' types
+/// depend on.  `may_be_empty`: its frame can hold no row (`ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING`,
+/// `EXCLUDE CURRENT ROW`), so an aggregate or `first_value` over it may be NULL.
+pub const Win = struct {
+    pub name: []u8,
+    pub span: Span,
+    pub partitioned: bool,
+    pub ordered: bool,
+    pub framed: bool,
+    pub may_be_empty: bool,
+}
 
 pub const MAX_RELS: usize = 96
 /// Columns of the statement's own relations (CTEs, subqueries, table functions); a schema table's are read
@@ -144,10 +204,20 @@ pub const MAX_SCOPE: usize = 32
 pub const MAX_OUTS: usize = 128
 pub const MAX_PARAMS: usize = 48
 pub const MAX_REFS: usize = 64
+pub const MAX_WINS: usize = 16
+pub const MAX_SHAPES: usize = 32
+pub const MAX_SHAPE_FIELDS: usize = 128
+
+/// A column merged by USING or NATURAL under RIGHT/FULL JOIN: unqualified reads evaluate `COALESCE(left, right)`.
+pub const Merged = struct { pub key: usize, pub level: usize, pub ty: Ty }
+
+fn empty_merged() Merged { Merged { key: 0, level: 0, ty: UNTYPED } }
 
 /// The translator's state.
 pub const Parser = struct {
     pub schema: Schema,
+    /// The SQL dialect this statement is checked and rendered against.
+    pub dialect: Dialect,
     /// The statement's tokens, `End` last (at `n`): as many as the statement has.
     pub toks: []Tok,
     pub n: usize,
@@ -169,8 +239,18 @@ pub const Parser = struct {
     pub level: usize,
     /// The SELECT being read has an aggregate.
     pub aggregates: bool,
+    /// The SELECT being read has a GROUP BY.
+    pub grouped: bool,
     /// The clause being read when aggregates are refused in it (`WHERE`, `ON`, `GROUP BY`), else "".
     pub no_aggregates: []u8,
+    /// The clause being read when window functions are refused in it (`HAVING`, a window's own definition), else "".
+    pub no_windows: []u8,
+    /// The SELECT being read has `min(x)` or `max(x)` as an aggregate (for the bare-column help).
+    pub min_max: bool,
+    /// The named windows of the SELECTs being read: this SELECT's are `wins[win_first .. nwins]`.
+    pub wins: [MAX_WINS]Win,
+    pub nwins: usize,
+    pub win_first: usize,
     /// Result names usable as values here (HAVING, ORDER BY): `outs[alias_first .. alias_first + alias_count]`.
     pub alias_first: usize,
     pub alias_count: usize,
@@ -181,12 +261,24 @@ pub const Parser = struct {
     pub tracking: bool,
     pub refs: [MAX_REFS]usize,
     pub nrefs: usize,
+    /// The column keys (std.db.sql.scope `column_key`) a USING or NATURAL join merged into an earlier
+    /// item's column of the same name: an unqualified name and `*` do not see them.
+    pub hidden: [MAX_REFS]usize,
+    pub nhidden: usize,
+    /// Column keys the current core's WHERE proves non-NULL on every row it keeps (std.db.sql.typing.narrow).
+    pub narrowed: Narrowed,
+    /// Merged USING/NATURAL columns whose unqualified type is `COALESCE(left, right)` (under RIGHT/FULL JOIN).
+    pub merged: [MAX_REFS]Merged,
+    pub nmerged: usize,
     /// The result names a GROUP BY named (`GROUP BY cat`, an alias): indexes into `outs`.
     pub grouped_outs: [MAX_REFS]usize,
     pub ngrouped_outs: usize,
     /// A CTE being defined, and the level of its body: its columns come from the body's first SELECT.
     pub defining: ?usize,
     pub defining_level: usize,
+    /// Why the select item being read may be NULL: the first reason a rule of the walk met (std.db.sql.typing
+    /// `why_null`), "" when none.
+    pub why: []u8,
     /// The last SELECT read returns at most one row (an aggregate without GROUP BY).
     pub one_row: bool,
     pub verb: Verb,
@@ -202,6 +294,11 @@ pub const Parser = struct {
     pub expect_cols: [128]usize,
     pub nexpect: usize,
     pub expect_level: usize,
+    /// Compile-time JSON shapes of `json_object(..)` and `json_group_array(..)` calls.
+    pub shapes: [MAX_SHAPES]JsonShape,
+    pub nshapes: usize,
+    pub shape_fields: [MAX_SHAPE_FIELDS]JsonField,
+    pub nshape_fields: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -217,98 +314,7 @@ pub fn cat(comptime a: []u8, comptime b: []u8, comptime c: []u8) []u8 {
 }
 
 /// `"name"`: an identifier quoted for SQL (double quotes).
-pub fn quoted(comptime name: []u8) []u8 { cat("\"", name, "\"") }
-
-fn ascii_char(comptime c: u8) []u8 {
-    comptime {
-        let table =
-            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-        if c < 32 or c > 126 { "?" } else { table[(c - 32) as usize..(c - 31) as usize] }
-    }
-}
-
-fn upper_byte(b: u8) u8 { if b >= b'a' and b <= b'z' { b - 32 } else { b } }
-
-fn lower_byte(b: u8) u8 { if b >= b'A' and b <= b'Z' { b + 32 } else { b } }
-
-pub fn upper(comptime s: []u8) []u8 {
-    comptime {
-        var out: []u8 = ""
-        for b in s { out = text.concat(out, ascii_char(upper_byte(b))) }
-        out
-    }
-}
-
-pub fn lower(comptime s: []u8) []u8 {
-    comptime {
-        var out: []u8 = ""
-        for b in s { out = text.concat(out, ascii_char(lower_byte(b))) }
-        out
-    }
-}
-
-/// SQL names ignore case: `Users.Name` is `users.name`.
-pub fn same_name(comptime a: []u8, comptime b: []u8) bool {
-    comptime {
-        var same = a.len == b.len
-        var i: usize = 0
-        while same and i < a.len {
-            same = upper_byte(a[i]) == upper_byte(b[i])
-            i += 1
-        }
-        same
-    }
-}
-
-/// The edit distance of `a` and `b` (for did-you-mean), capped at 3.
-fn distance(comptime a: []u8, comptime b: []u8) usize {
-    comptime {
-        if a.len > 24 or b.len > 24 { return 3 }
-        var prev: [25]usize = [0usize] ** 25
-        var cur: [25]usize = [0usize] ** 25
-        for j in 0..b.len + 1 { prev[j] = j }
-        for i in 1..a.len + 1 {
-            cur[0] = i
-            for j in 1..b.len + 1 {
-                let same = upper_byte(a[i - 1]) == upper_byte(b[j - 1])
-                let sub = prev[j - 1] + (if same { 0usize } else { 1usize })
-                let del = prev[j] + 1
-                let ins = cur[j - 1] + 1
-                cur[j] = if sub <= del and sub <= ins {
-                    sub
-                } else if del <= ins {
-                    del
-                } else {
-                    ins
-                }
-            }
-            prev = cur
-        }
-        if prev[b.len] > 3 { 3 } else { prev[b.len] }
-    }
-}
-
-/// The help for an unknown name: `did you mean `x`?` for the closest of `names`, else the names.
-pub fn did_you_mean(comptime wrong: []u8, comptime names: [][]u8) []u8 {
-    comptime {
-        var best: []u8 = ""
-        var best_d: usize = 3
-        for n in names {
-            let d = distance(wrong, n)
-            if d < best_d {
-                best = n
-                best_d = d
-            }
-        }
-        if best.len > 0 { return cat("did you mean `", best, "`?") }
-        if names.len == 0 { return "nothing of that kind is in scope here" }
-        var all: []u8 = "the names here are "
-        for (i, n) in names.enumerate() {
-            if i < 12 { all = cat(all, if i == 0 { "`" } else { ", `" }, text.concat(n, "`")) }
-        }
-        all
-    }
-}
+pub fn quoted(comptime name: []u8) []u8 { dialect.quote_ident(sqlite.DIALECT, name) }
 
 pub fn kind_name(comptime k: Kind) []u8 {
     match k {
@@ -325,90 +331,153 @@ pub fn kind_name(comptime k: Kind) []u8 {
 // ---------------------------------------------------------------------------
 // Reading tokens
 
-/// A parser over the tokens of `q` (parentheses become `Open` / `Close`), with `End` last, and the
-/// schema's tables and views as its first relations (relation `t` is table `t`).
-pub fn parser(schema: Schema, q: Tokens) Parser {
+fn empty_rel() Rel {
+    Rel { name: "", first: 0, count: 0, table: None, pending: false }
+}
+
+fn empty_entry() Entry {
+    Entry {
+        rel: 0,
+        alias: "",
+        prefix: "",
+        nullable: false,
+        join: 0,
+        level: 0,
+        qualified_only: false
+    }
+}
+
+fn empty_out(span: Span) Out {
+    Out {
+        name: "",
+        ty: UNTYPED,
+        span: span,
+        bare: None,
+        bit: false,
+        why: "",
+        outer: 0,
+        base_null: false
+    }
+}
+
+fn empty_param(span: Span) Param {
+    Param {
+        code: quote {},
+        ty: UNTYPED,
+        span: span,
+        slot: 0,
+        patch: false,
+        list: false,
+        coalesced: false,
+        stored: None,
+        name: "",
+        null_tested: false,
+    }
+}
+
+fn empty_win(span: Span) Win {
+    Win {
+        name: "",
+        span: span,
+        partitioned: false,
+        ordered: false,
+        framed: false,
+        may_be_empty: false,
+    }
+}
+
+fn empty_json_field(span: Span) JsonField {
+    JsonField { name: "", kind: Kind.Any, nullable: false, bit: false, span: span, shape: None }
+}
+
+fn empty_json_shape(span: Span) JsonShape {
+    JsonShape { kind: JsonKind.Object, first: 0, count: 0, span: span }
+}
+
+/// Records a `JsonField` on `p`; returns false when the table is full (falls back to opaque TEXT).
+pub fn push_json_field(p: &mut Parser, f: JsonField) bool {
+    if p.nshape_fields >= MAX_SHAPE_FIELDS { return false }
+    p.shape_fields[p.nshape_fields] = f
+    p.nshape_fields += 1
+    true
+}
+
+/// Records a `JsonShape` on `p` and returns its index (or None when full).
+pub fn push_json_shape(p: &mut Parser, s: JsonShape) ?usize {
+    if p.nshapes >= MAX_SHAPES { return None }
+    let id = p.nshapes
+    p.shapes[id] = s
+    p.nshapes += 1
+    Some(id)
+}
+
+/// A parser at the start of `toks`, with nothing read or declared yet (`start`: its first token).
+fn fresh_parser(schema: Schema, d: Dialect, toks: []Tok, span: Span, start: Tok) Parser {
+    Parser {
+        schema: schema,
+        dialect: d,
+        toks: toks,
+        n: toks.len - 1,
+        pos: 0,
+        sql: "",
+        rels: [empty_rel()] ** MAX_RELS,
+        nrels: 0,
+        cols: [RCol { name: "", ty: UNTYPED, outer: 0, base_null: false }] ** MAX_RCOLS,
+        ncols: 0,
+        scope: [empty_entry()] ** MAX_SCOPE,
+        nscope: 0,
+        outs: [empty_out(span)] ** MAX_OUTS,
+        nouts: 0,
+        params: [empty_param(span)] ** MAX_PARAMS,
+        nparams: 0,
+        nslots: 0,
+        level: 0,
+        aggregates: false,
+        grouped: false,
+        no_aggregates: "",
+        no_windows: "",
+        min_max: false,
+        wins: [empty_win(span)] ** MAX_WINS,
+        nwins: 0,
+        win_first: 0,
+        alias_first: 0,
+        alias_count: 0,
+        alias_first_choice: false,
+        last_ref: None,
+        tracking: false,
+        refs: [0usize] ** MAX_REFS,
+        nrefs: 0,
+        hidden: [0usize] ** MAX_REFS,
+        nhidden: 0,
+        narrowed: Narrowed { keys: [0usize] ** MAX_REFS, n: 0, joins: 0 },
+        merged: [empty_merged()] ** MAX_REFS,
+        nmerged: 0,
+        grouped_outs: [0usize] ** MAX_REFS,
+        ngrouped_outs: 0,
+        defining: None,
+        defining_level: 0,
+        why: "",
+        one_row: false,
+        verb: Verb.Select,
+        result_first: 0,
+        result_count: 0,
+        start: start,
+        expect: None,
+        expect_cols: [0usize] ** 128,
+        nexpect: 0,
+        expect_level: 0,
+        shapes: [empty_json_shape(span)] ** MAX_SHAPES,
+        nshapes: 0,
+        shape_fields: [empty_json_field(span)] ** MAX_SHAPE_FIELDS,
+        nshape_fields: 0,
+    }
+}
+
+/// A parser over the tokens of `q` in dialect `d`, with the schema's tables and views as its first relations.
+pub fn parser_with(schema: Schema, d: Dialect, q: Tokens) Parser {
     {
-        let _ = q.get(0)
-            ?? fail(q.span(), "an empty query", "write the statement: `SELECT .. FROM ..`")
-        // Only a parameter's tokens are kept (`tree`); every other token holds this small one.
-        let blank = quote { _ }.get(0) ?? fail(q.span(), "an empty query", "")
-        let none = Tok { k: Tk.End, text: "", up: "", span: q.span(), tree: blank }
-        let n = count_tokens(q)
-        let cells = @comptime_alloc(Tok, n + 1)
-        let _ = write_tokens(cells, 0, q, blank)
-        // SAFETY: `write_tokens` wrote cells 0 .. n, this cell n.
-        unsafe {
-            *cells.add(n) = Tok {
-                k: Tk.End,
-                text: "",
-                up: "",
-                span: (*cells.add(n - 1)).span,
-                tree: blank
-            }
-        }
-        var p = Parser {
-            schema: schema,
-            toks: unsafe { @comptime_slice(cells, n + 1) },  // SAFETY: cells 0 ..= n are written
-            n: n,
-            pos: 0,
-            sql: "",
-            rels: [Rel { name: "", first: 0, count: 0, table: None, pending: false }] ** MAX_RELS,
-            nrels: 0,
-            cols: [RCol { name: "", ty: UNTYPED }] ** MAX_RCOLS,
-            ncols: 0,
-            scope: [
-                Entry {
-                    rel: 0,
-                    alias: "",
-                    prefix: "",
-                    nullable: false,
-                    level: 0,
-                    qualified_only: false
-                }
-            ] **
-                MAX_SCOPE,
-            nscope: 0,
-            outs: [Out { name: "", ty: UNTYPED, span: q.span(), bare: None }] ** MAX_OUTS,
-            nouts: 0,
-            params: [
-                Param {
-                    code: quote {},
-                    ty: UNTYPED,
-                    span: q.span(),
-                    slot: 0,
-                    patch: false,
-                    list: false
-                }
-            ] **
-                MAX_PARAMS,
-            nparams: 0,
-            nslots: 0,
-            level: 0,
-            aggregates: false,
-            no_aggregates: "",
-            alias_first: 0,
-            alias_count: 0,
-            alias_first_choice: false,
-            last_ref: None,
-            tracking: false,
-            refs: [0usize] ** MAX_REFS,
-            nrefs: 0,
-            grouped_outs: [0usize] ** MAX_REFS,
-            ngrouped_outs: 0,
-            defining: None,
-            defining_level: 0,
-            one_row: false,
-            verb: Verb.Select,
-            result_first: 0,
-            result_count: 0,
-            start: none,
-            expect: None,
-            expect_cols: [0usize] ** 128,
-            nexpect: 0,
-            expect_level: 0,
-        }
-        p.start = p.toks[0]
+        let toks = lex.tokens(q)
+        var p = fresh_parser(schema, d, toks, q.span(), toks[0])
         for (t, tb) in schema.tables.enumerate() {
             let r = add_rel(&mut p, tb.name, Some(t))
             p.rels[r].first = tb.first
@@ -420,76 +489,8 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
     }
 }
 
-/// The number of tokens `write_tokens` makes of `q`: a group is its tokens and two more.
-fn count_tokens(q: Tokens) usize {
-    var n: usize = 0
-    for t in q {
-        n += match t { .Token(_) => 1, .Group(g) => count_tokens(g.tokens) + 2 }
-    }
-    n
-}
-
-/// Writes the tokens of `q` from cell `k` of `cells` (`count_tokens(q)` of them); the next free cell.
-fn write_tokens(cells: *mut Tok, first: usize, q: Tokens, blank: TokenTree) usize {
-    var k = first
-    for t in q {
-        match t {
-            .Token(tok) => {
-                let kind = match tok.kind {
-                    .Ident | .Keyword => Tk.Word,
-                    .Int => Tk.Int,
-                    .Float => Tk.Real,
-                    .Str => Tk.Str,
-                    .Char => fail(
-                        tok.span,
-                        "SQL text is written in double quotes here",
-                        "write `\"text\"` (a Charmi string); it becomes SQL's 'text'",
-                    ),
-                    _ => Tk.Punct,
-                }
-                let up = if kind == Tk.Word { upper(tok.text) } else { tok.text }
-                // SAFETY: `k` < `count_tokens` of the whole query, the cells `parser` allocated.
-                unsafe {
-                    *cells.add(k) = Tok { k: kind, text: tok.text, up: up, span: tok.span, tree: t }
-                }
-                k += 1
-            },
-            .Group(g) => {
-                if not (g.delim is .Paren) {
-                    fail(g.span, "SQL groups use parentheses", "write `( .. )`")
-                }
-                // `$( expr )` hands the group on; any other group's tokens are read one by one.
-                // SAFETY: cell `k - 1` is written (this function writes cells in order).
-                let last = if k > 0 {
-                    unsafe { *cells.add(k - 1) }
-                } else {
-                    Tok { k: Tk.End, text: "", up: "", span: g.span, tree: blank }
-                }
-                let after_dollar = last.k == Tk.Punct and mem.eql(last.text, "$")
-                let open = Tok {
-                    k: Tk.Open,
-                    text: "(",
-                    up: "(",
-                    span: g.span,
-                    tree: if after_dollar { t } else { blank }
-                }
-                unsafe { *cells.add(k) = open }  // SAFETY: as above
-                k = write_tokens(cells, k + 1, g.tokens, blank)
-                unsafe {
-                    *cells.add(k) = Tok {
-                        k: Tk.Close,
-                        text: ")",
-                        up: ")",
-                        span: g.span,
-                        tree: blank
-                    }
-                }  // SAFETY: as above
-                k += 1
-            },
-        }
-    }
-    k
-}
+/// A parser over the tokens of `q` in the default SQLite dialect.
+pub fn parser(schema: Schema, q: Tokens) Parser { parser_with(schema, sqlite.DIALECT, q) }
 
 /// A new relation named `name`; its columns are added with `add_col`.
 pub fn add_rel(p: &mut Parser, name: []u8, table: ?usize) usize {
@@ -505,30 +506,69 @@ pub fn add_col(p: &mut Parser, r: usize, name: []u8, ty: Ty, at: Span) {
     if p.ncols - p.schema.columns.len >= MAX_RCOLS {
         fail(at, "too many columns in the relations of one statement", "split it in two")
     }
-    p.cols[p.ncols - p.schema.columns.len] = RCol { name: name, ty: ty }
+    p.cols[p.ncols - p.schema.columns.len] = RCol { name: name, ty: ty, outer: 0, base_null: false }
     p.ncols += 1
     p.rels[r].count += 1
 }
 
 /// Column `i` of the statement's relations: a schema column, or one of the statement's own (`add_col`).
+/// Adds a column named `name` with the type, and outer-join origin, of result column `o`.
+pub fn add_out_col(p: &mut Parser, r: usize, name: []u8, o: Out) {
+    add_col(p, r, name, o.ty, o.span)
+    let c = p.ncols - p.schema.columns.len - 1
+    p.cols[c].outer = o.outer
+    p.cols[c].base_null = o.base_null
+}
+
 pub fn col_at(p: &Parser, i: usize) RCol {
     if i < p.schema.columns.len {
         let col = p.schema.columns[i]
         return RCol {
             name: col.name,
-            ty: Ty { kind: col.kind, nullable: col.nullable, column: Some(i), param: None }
+            ty: Ty {
+                kind: col.kind,
+                nullable: col.nullable,
+                column: Some(i),
+                param: None,
+                shape: None
+            },
+            outer: 0,
+            base_null: col.nullable,
         }
     }
     p.cols[i - p.schema.columns.len]
 }
 
+/// Column key `key` was merged away by a USING or NATURAL join.
+pub fn is_hidden(p: &Parser, key: usize) bool {
+    for i in 0..p.nhidden { if p.hidden[i] == key { return true } }
+    false
+}
+
+/// `joins`: outer joins numbered so far (`Entry.join`), kept across cores.
+pub const Narrowed = struct { pub keys: [MAX_REFS]usize, pub n: usize, pub joins: usize }
+
+/// Keys at and above this are outer-join ids (`JOIN_KEY_BASE + Entry.join`), never column keys: a join in `narrowed`
+/// is proven matched.
+pub const JOIN_KEY_BASE: usize = 1 << 40
+
+pub fn join_matched(p: &Parser, join: usize) bool {
+    join != 0 and is_narrowed(p, JOIN_KEY_BASE + join)
+}
+
+pub fn is_narrowed(p: &Parser, key: usize) bool {
+    for i in 0..p.narrowed.n { if p.narrowed.keys[i] == key { return true } }
+    false
+}
+
+pub fn find_merged(p: &Parser, key: usize) ?usize {
+    for i in 0..p.nmerged { if p.merged[i].key == key { return Some(i) } }
+    None
+}
+
 pub fn tok(p: &Parser) Tok { p.toks[p.pos] }
 
 pub fn tok_at(p: &Parser, ahead: usize) Tok { p.toks[p.pos + ahead] }
-
-pub fn is_word(t: Tok, w: []u8) bool { t.k == Tk.Word and mem.eql(t.up, w) }
-
-pub fn is_punct(t: Tok, s: []u8) bool { t.k == Tk.Punct and mem.eql(t.text, s) }
 
 /// The current token is the keyword `w`.
 pub fn at_word(p: &Parser, w: []u8) bool { is_word(p.toks[p.pos], w) }
@@ -540,10 +580,6 @@ pub fn eat(p: &mut Parser, w: []u8) bool {
         return true
     }
     false
-}
-
-pub fn describe_tok(t: Tok) []u8 {
-    if t.k == Tk.End { "the end of the statement" } else { cat("`", t.text, "`") }
 }
 
 pub fn expect_word(p: &mut Parser, w: []u8) {
@@ -581,6 +617,8 @@ const CLAUSE_WORDS = [
     "JOIN",
     "INNER",
     "LEFT",
+    "RIGHT",
+    "FULL",
     "CROSS",
     "ON",
     "UNION",
@@ -607,6 +645,10 @@ const CLAUSE_WORDS = [
     "FILTER",
     "NULLS",
     "COLLATE",
+    "OVER",
+    "PARTITION",
+    "PRECEDING",
+    "FOLLOWING",
 ]
 
 pub fn is_clause(t: Tok) bool {
@@ -623,13 +665,14 @@ pub fn number_sql(t: Tok) []u8 {
     var out: []u8 = ""
     for b in s {
         if not hex and (b == b'i' or b == b'u' or b == b'f') { break }
-        if b != b'_' { out = text.concat(out, ascii_char(b)) }
+        if b != b'_' { out = text.concat(out, lex.ascii_char(b)) }
     }
     out
 }
 
-/// `"text"` (a Charmi string token) as an SQL literal `'text'`: its bytes, `'` doubled.  SQL text has no
-/// escapes, so a `\` escape is refused rather than guessed.
+/// `"text"` (a Charmi string token) as an SQL literal `'text'`: the string's bytes, `'` doubled.  The Charmi
+/// escapes `\\`, `\"`, `\'`, `\n`, `\t`, `\r` become their characters (`ESCAPE "\\"` is SQL's `ESCAPE '\'`); the
+/// others are refused rather than guessed.
 pub fn sql_string(lit: Tok) []u8 {
     let s = lit.text
     if s.len < 2 or s[0] != b'"' {
@@ -637,18 +680,37 @@ pub fn sql_string(lit: Tok) []u8 {
     }
     var out: []u8 = "'"
     var start: usize = 1
-    for i in 1..s.len - 1 {
-        if s[i] == b'\\' {
-            fail(
-                lit.span,
-                "SQL text has no escapes",
-                "write the character itself, or bind the value as a `$parameter`",
-            )
-        }
+    var i: usize = 1
+    while i < s.len - 1 {
         if s[i] == b'\'' {
             out = cat(out, s[start..i + 1], "'")
             start = i + 1
+        } else if s[i] == b'\\' {
+            let e = s[i + 1]
+            let ch = if e == b'\\' {
+                "\\"
+            } else if e == b'"' {
+                "\""
+            } else if e == b'\'' {
+                "''"
+            } else if e == b'n' {
+                "\n"
+            } else if e == b't' {
+                "\t"
+            } else if e == b'r' {
+                "\r"
+            } else {
+                fail(
+                    lit.span,
+                    "this escape has no SQL spelling here",
+                    "write the character itself, or bind the value as a `$parameter`",
+                )
+            }
+            out = cat(out, s[start..i], ch)
+            i += 1
+            start = i + 1
         }
+        i += 1
     }
     cat(out, s[start..s.len - 1], "'")
 }

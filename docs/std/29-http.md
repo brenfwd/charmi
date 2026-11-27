@@ -19,12 +19,16 @@ pub fn main(env: Env) !void {
 ```
 
 * Routes: `http.get` / `post` / `put` / `patch` / `delete` / `any(pattern, handler)`.  A pattern is literal
-  segments, `{name}` (`req.param("name")`) and a final `{*rest}`.
+  segments, `{name}` (`req.param("name")`, or `req.param_as(i64, "id")?` for a typed parse with 400 on
+  invalid/missing values) and a final `{*rest}`.
+* Responses: `res.json(&val)` infers the type (including `orm.Rows(T)` and `orm.OneRow(T)`, answering 404 when an
+  `OneRow` is empty); `res.json_or_404(&opt)` answers with JSON or 404 for `?T` and `orm.OneRow(T)`.
 * Handlers: `fn(req, res) E!void`, or with the server's state first, `fn(state: &S, req, res)`
   (`http.serve_with(&env, addr, &state, routes)`).  The error picks the status: `HttpError`, or any error type
   with `http_status()`; 500 otherwise.
 * One fiber per connection: a handler is plain blocking code, and a handler that waits parks only its connection.
-  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish.
+  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish, and notify systemd
+  (`std.service.ready` after binding, `std.service.stopping` on shutdown; a no-op outside systemd).
 * Every request passes the request guard before its handler: a Host the server does not answer to is 421, and a
   write another site's page sent is 403 ("Host names and cross-origin writes" below).
 * Every answer carries `X-Content-Type-Options: nosniff` (once; a handler's own value for the field is kept), so a
@@ -63,6 +67,17 @@ before it returns.
 fn send_due(app: &App) !void { .. }                 // once a minute: whatever is due
 
 http.serve_with_task(&env, addr, &app, ROUTES, http.every(Duration.from_secs(60), send_due))?
+```
+
+Several tasks are one with `http.tasks((..))`: each runs on a fiber of its own, all see the same stop, and the
+server waits for every one.  A `web.Live` channel that follows the database is such a task
+([Web front ends](../../pkg/web/docs/front-ends.md)):
+
+```charmi
+http.serve_with_task(&env, addr, &app, ROUTES, http.tasks((
+    http.every(Duration.from_secs(60), send_due),
+    app.live.follow(&app.commits, board),
+)))?
 ```
 
 A stream written with `res.stream(..)` and `res.write(..)` (NDJSON, a log tail) ends the same way: `write` fails
@@ -118,14 +133,14 @@ opts.max_streams = 16000
 
 ### Who is asking: Tailscale
 
-Behind `tailscale serve`, `http.tailscale_login(req)` is the tailnet login of the person a request came from: the
+Behind `tailscale serve`, `web.tailscale_login(req)` (the package `web`, `charmi add web`) is the tailnet login of the person a request came from: the
 `Tailscale-User-Login` header `tailscale serve` sets, trusted only when the connection comes from a loopback
 address (where `tailscale serve` connects from), so a client that reaches the port over the network and sends the
 header itself gets None.  Trusting loopback trusts every process on the machine as much as `tailscale serve`:
 listen on 127.0.0.1, so the only way in from the network is through it.  `req.peer()` is the connection's address.
 
 ```charmi
-fn who(req: &http.Request) ?[]u8 { http.tailscale_login(req) }   // None: 401 in web.Push(A).routes
+fn who(req: &http.Request) ?[]u8 { web.tailscale_login(req) }   // None: 401 in web.Push(A).routes
 ```
 
 ### Host names and cross-origin writes

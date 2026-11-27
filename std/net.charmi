@@ -29,6 +29,7 @@ import std.io.Op
 import std.math
 import std.mem
 import std.mem.Allocator
+pub import std.net.rfcomm
 import std.netcap
 import std.os
 import std.process
@@ -44,6 +45,13 @@ import std.time.Duration
 /// socket or resolving a name takes a `&Net`.  It is defined in the small
 /// module std.netcap, which std.env imports instead of this one.
 pub const Net = netcap.Net
+
+/// A Bluetooth device address (`std.net.rfcomm`).
+pub const BtAddr = rfcomm.BtAddr
+/// Why `BtAddr.parse` refused its text.
+pub const BtAddrError = rfcomm.BtAddrError
+/// A classic-Bluetooth serial link (RFCOMM; Linux), shaped like `TcpStream`.
+pub const RfcommStream = rfcomm.RfcommStream
 
 // -- addresses ------------------------------------------------------------------
 
@@ -67,6 +75,15 @@ pub const Ipv4Addr = @satisfies(Format) struct {
         let a = p.ipv4() ?? return None
         if p.at != s.len { return None }
         Some(a)
+    }
+
+    /// Parses an IPv4 literal at compile time (`Ipv4Addr.lit("127.0.0.1")`).
+    /// An invalid address is a compile error.
+    pub fn lit(comptime s: []u8) Ipv4Addr {
+        comptime {
+            Ipv4Addr.parse(s)
+                ?? @compile_error("Ipv4Addr.lit: invalid IPv4 address (expected `a.b.c.d`)")
+        }
     }
 
     /// True for `127.0.0.0/8`.
@@ -163,6 +180,14 @@ pub const Ipv6Addr = @satisfies(Format) struct {
         let a = p.ipv6() ?? return None
         if p.at != s.len { return None }
         Some(a)
+    }
+
+    /// Parses an IPv6 literal at compile time (`Ipv6Addr.lit("::1")`).
+    /// An invalid address is a compile error.
+    pub fn lit(comptime s: []u8) Ipv6Addr {
+        comptime {
+            Ipv6Addr.parse(s) ?? @compile_error("Ipv6Addr.lit: invalid IPv6 address")
+        }
     }
 
     // The classifications below look through an address that carries an IPv4 one (IPv4-mapped
@@ -275,6 +300,17 @@ pub const SocketAddr = @satisfies(Format) enum {
         let port = p.port() ?? return None
         if p.at != s.len { return None }
         Some(SocketAddr.new_v4(ip, port))
+    }
+
+    /// Parses a socket address literal at compile time (`SocketAddr.lit("224.0.0.251:5353")`,
+    /// `SocketAddr.lit("[::1]:8080")`).  An invalid address is a compile error.
+    pub fn lit(comptime s: []u8) SocketAddr {
+        comptime {
+            SocketAddr.parse(s)
+                ?? @compile_error(
+                    "SocketAddr.lit: invalid socket address (expected `a.b.c.d:port` or `[ipv6]:port`)",
+                )
+        }
     }
 
     /// The port.
@@ -609,7 +645,7 @@ const Cursor = struct {
     }
 }
 
-fn hex_val(c: u8) ?u8 {
+pub(package) fn hex_val(c: u8) ?u8 {
     if c >= b'0' and c <= b'9' { return Some(c -% b'0') }
     if c >= b'a' and c <= b'f' { return Some((c -% b'a') +% 10) }
     if c >= b'A' and c <= b'F' { return Some((c -% b'A') +% 10) }
@@ -809,12 +845,12 @@ fn send_flags() i32 { sys.send_flags() }
 
 // A new close-on-exec socket that never raises SIGPIPE.
 fn open_socket(family: i32, kind: i32, nonblocking: bool) IoError!i32 {
-    let fd = sys.socket_fd(family, kind, nonblocking)
+    let fd = sys.socket_fd(family, kind, 0, nonblocking)  // the family's default protocol
     if fd < 0 { return Err(os.last_err()) }
     Ok(fd)
 }
 
-fn close_raw(fd: i32) void {
+pub(package) fn close_raw(fd: i32) void {
     let _ = os.close_fd(fd)
 }
 
@@ -848,6 +884,12 @@ fn get_int_opt(fd: i32, level: i32, name: i32) IoError!i32 {
 // A zero duration would mean "no timeout" to the kernel, so it is
 // `Os(EINVAL)`, as is a duration beyond `time_t`.
 fn set_timeouts(fd: i32, t: ?Duration) IoError!void {
+    set_timeout_opt(fd, sys.SO_RCVTIMEO, t)?
+    set_timeout_opt(fd, sys.SO_SNDTIMEO, t)
+}
+
+// One of `SO_RCVTIMEO` / `SO_SNDTIMEO` (`name`), as `set_timeouts` describes.
+pub(package) fn set_timeout_opt(fd: i32, name: i32, t: ?Duration) IoError!void {
     var tv: [_]i64 = [0, 0]
     if t is Some(d) {
         if d.is_zero() { return Err(IoError.Os(sys.EINVAL)) }
@@ -855,16 +897,13 @@ fn set_timeouts(fd: i32, t: ?Duration) IoError!void {
         tv[1] = (d.subsec_nanos() / 1000) as i64
         if tv[0] == 0 and tv[1] == 0 { tv[1] = 1 }
     }
-    let names: [_]i32 = [sys.SO_RCVTIMEO, sys.SO_SNDTIMEO]
-    for n in &names {
-        // SAFETY: `tv` is a readable `struct timeval` of 16 bytes.
-        let r = unsafe { sys.setsockopt(fd, sys.SOL_SOCKET, n, @bit_cast(*u8, &tv as *[2]i64), 16) }
-        if r < 0 { return Err(os.last_err()) }
-    }
+    // SAFETY: `tv` is a readable `struct timeval` of 16 bytes.
+    let r = unsafe { sys.setsockopt(fd, sys.SOL_SOCKET, name, @bit_cast(*u8, &tv as *[2]i64), 16) }
+    if r < 0 { return Err(os.last_err()) }
     Ok()
 }
 
-fn set_nonblocking_fd(fd: i32, on: bool) IoError!void {
+pub(package) fn set_nonblocking_fd(fd: i32, on: bool) IoError!void {
     if sys.set_nonblocking(fd, on) { Ok() } else { Err(os.last_err()) }
 }
 
@@ -900,20 +939,29 @@ fn bind_fd(fd: i32, addr: &SocketAddr) IoError!void {
     Ok()
 }
 
-// `connect(2)`.  Interrupted by a signal, the connection goes on in the
-// background: wait for it with `poll` and read `SO_ERROR`.  With
-// `in_progress_ok`, `EINPROGRESS` (a non-blocking socket) is success.
 fn connect_fd(fd: i32, addr: &SocketAddr, in_progress_ok: bool) IoError!void {
     let (st, len) = to_c(addr)
     // SAFETY: `st` holds `len` bytes of a socket address.
-    let r = unsafe { sys.connect(fd, @bit_cast(*u8, &st as *SockaddrIn6), len) }
+    match unsafe { connect_c(fd, @bit_cast(*u8, &st as *SockaddrIn6), len, in_progress_ok) } {
+        Ok(_) => Ok(),
+        Err(e) => Err(addr_err(e, Op.Connect, addr)),
+    }
+}
+
+/// `connect(2)` of the `len`-byte C socket address at `sa`, any family; the error names no address.
+/// Interrupted by a signal, the connection goes on in the background: wait for it with `poll` and read
+/// `SO_ERROR`.  With `in_progress_ok`, `EINPROGRESS` (a non-blocking socket) is success.
+// SAFETY: `sa` points to `len` readable bytes of a socket address.
+pub(package) unsafe fn connect_c(fd: i32, sa: *u8, len: u32, in_progress_ok: bool) IoError!void {
+    // SAFETY: the caller's guarantee.
+    let r = unsafe { sys.connect(fd, sa, len) }
     if r == 0 { return Ok() }
     let e = sys.errno()
     if e == sys.EINPROGRESS and in_progress_ok { return Ok() }
-    if e != sys.EINTR { return Err(addr_err(os.err(e), Op.Connect, addr)) }
+    if e != sys.EINTR { return Err(os.err(e)) }
     wait_writable(fd)?
     let so = get_int_opt(fd, sys.SOL_SOCKET, sys.SO_ERROR)?
-    if so != 0 { return Err(addr_err(os.err(so), Op.Connect, addr)) }
+    if so != 0 { return Err(os.err(so)) }
     Ok()
 }
 
@@ -930,7 +978,7 @@ fn wait_writable(fd: i32) IoError!void {
     }
 }
 
-fn recv_fd(fd: i32, buf: []mut u8) IoError!usize {
+pub(package) fn recv_fd(fd: i32, buf: []mut u8) IoError!usize {
     if buf.len == 0 { return Ok(0) }
     loop {
         // SAFETY: `buf.ptr` points to `buf.len` writable bytes.
@@ -944,7 +992,7 @@ fn recv_fd(fd: i32, buf: []mut u8) IoError!usize {
     }
 }
 
-fn send_fd(fd: i32, buf: []u8) IoError!usize {
+pub(package) fn send_fd(fd: i32, buf: []u8) IoError!usize {
     if buf.len == 0 { return Ok(0) }
     loop {
         // SAFETY: `buf.ptr` points to `buf.len` readable bytes.
@@ -968,7 +1016,7 @@ fn clamp_count(n: isize, max: usize) usize {
 }
 
 // Writes as much of `buf` as the socket takes before it would block.
-fn write_some_fd(fd: i32, buf: []u8) IoError!usize {
+pub(package) fn write_some_fd(fd: i32, buf: []u8) IoError!usize {
     var done: usize = 0
     while done < buf.len {
         let rest = buf.slice(done, buf.len) ?? return Ok(done)
@@ -983,7 +1031,7 @@ fn write_some_fd(fd: i32, buf: []u8) IoError!usize {
     Ok(done)
 }
 
-fn write_all_fd(fd: i32, buf: []u8) IoError!void {
+pub(package) fn write_all_fd(fd: i32, buf: []u8) IoError!void {
     var rest = buf
     while rest.len > 0 {
         let n = send_fd(fd, rest)?
@@ -1110,7 +1158,7 @@ fn listen_on(fd: i32, addr: &SocketAddr) IoError!void {
     Ok()
 }
 
-fn take_error_fd(fd: i32) IoError!?IoError {
+pub(package) fn take_error_fd(fd: i32) IoError!?IoError {
     let e = get_int_opt(fd, sys.SOL_SOCKET, sys.SO_ERROR)?
     if e == 0 { return Ok(None) }
     Ok(Some(os.err(e)))
@@ -1123,7 +1171,7 @@ pub const TcpStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source) 
 ) linear struct {  // `&self` methods are thread-safe syscalls on `fd` (decisions sync-opt-out)
     fd: i32,
 
-    /// Connects to `addr`, waiting until the connection is made.
+    /// Connects to `addr`, waiting until the connection is made; blocks the thread, so on a fiber use `fiber.connect`.
     pub fn connect(net: &Net, addr: SocketAddr) IoError!TcpStream {
         let fd = open_socket(family_of(&addr), sys.SOCK_STREAM, false)?
         match connect_fd(fd, &addr, false) {
@@ -1253,7 +1301,7 @@ fn unix_addr(path: []u8) IoError!(SockaddrUn, u32) {
     Ok((st, len))
 }
 
-fn shutdown_fd(fd: i32, how: Shutdown) IoError!void {
+pub(package) fn shutdown_fd(fd: i32, how: Shutdown) IoError!void {
     let h = match how {
         Shutdown.Read => sys.SHUT_RD,
         Shutdown.Write => sys.SHUT_WR,
@@ -1380,6 +1428,41 @@ pub const UnixStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source)
     }
 }
 
+// -- Unix domain datagrams --------------------------------------------------------
+
+/// Sends the datagram `buf` to the Unix datagram socket `path` from a new
+/// unbound socket, closed again: one message to a daemon (systemd's
+/// `$NOTIFY_SOCKET`).  A path that starts with `@` is in Linux's abstract
+/// namespace (the `@` stands for the leading NUL).  Returns the length sent.
+pub fn send_unix_datagram(net: &Net, path: []u8, buf: []u8) IoError!usize {
+    let (st, len) = unix_datagram_addr(path)?
+    let fd = open_socket(sys.AF_UNIX, sys.SOCK_DGRAM, false)?
+    loop {
+        // SAFETY: `buf` is readable and `st` holds `len` address bytes.
+        let n = unsafe {
+            sys.sendto(fd, buf.ptr, buf.len, send_flags(), @bit_cast(*u8, &st as *SockaddrUn), len)
+        }
+        if n < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            close_raw(fd)
+            return Err(os.err(e).at(Op.Connect, path))
+        }
+        close_raw(fd)
+        return Ok(clamp_count(n, buf.len))
+    }
+}
+
+// The address of a datagram socket's `path`: a file, or with a leading `@`
+// an abstract name (a leading NUL and no trailing one).
+fn unix_datagram_addr(path: []u8) IoError!(SockaddrUn, u32) {
+    let file = unix_addr(path)?
+    if not mem.starts_with(path, "@") { return Ok(file) }
+    var st = file.0
+    st.path[0] = 0
+    Ok((st, file.1 -% 1))
+}
+
 // -- UDP ------------------------------------------------------------------------
 
 /// A UDP socket: a linear handle that owns its descriptor.
@@ -1448,6 +1531,17 @@ pub const UdpSocket = @satisfies(event.Source) @sync(true) linear struct {  // `
             let from = from_c(&st, len) ?? SocketAddr.new_v4(UNSPECIFIED_V4, 0)
             return Ok((clamp_count(n, buf.len), from))
         }
+    }
+
+    /// Waits up to `timeout` for a datagram, then receives it into `buf` (`Err(IoError.WouldBlock)`
+    /// when `timeout` elapses before one arrives).  On a fiber this parks the fiber instead of
+    /// blocking the thread.
+    pub fn recv_from_timeout(self: &mut Self, buf: []mut u8, timeout: Duration) IoError!(
+        usize,
+        SocketAddr,
+    ) {
+        event.wait_readable_timeout(self.fd, timeout)?
+        self.recv_from(buf)
     }
 
     /// Sets the default peer: `send` goes to it and `recv` takes only its

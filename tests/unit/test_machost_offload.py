@@ -3,6 +3,7 @@ remotely, and the fallback to a local run."""
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 import unittest
@@ -43,8 +44,8 @@ class GitSyncTests(unittest.TestCase):
     def test_push_sends_head_and_trunk_to_the_mirror(self):
         cmd = remote.mirror_push_cmd("p8")
         self.assertEqual(cmd[cmd.index("push") + 2], f"machost:{remote.MIRROR}")
-        self.assertIn("HEAD:refs/lanes/p8", cmd)
-        self.assertIn(f"refs/remotes/origin/{remote.TRUNK}:refs/lanes/trunk", cmd)
+        self.assertIn("+HEAD:refs/lanes/p8", cmd)
+        self.assertIn(f"+refs/remotes/origin/{remote.TRUNK}:refs/lanes/p8-trunk", cmd)
 
     def test_setup_script_checks_out_head_and_keeps_the_files(self):
         script = remote.git_setup_script("p8", "abc123")
@@ -53,6 +54,7 @@ class GitSyncTests(unittest.TestCase):
         self.assertIn("git reset -q", script)  # mixed: the rsynced working tree stays
         self.assertNotIn("--hard", script)
         self.assertIn(f"refs/remotes/origin/{remote.TRUNK}", script)  # ci.sh's merge-base against the trunk
+        self.assertIn("refs/lanes/p8-trunk", script)
 
     def test_setup_script_makes_a_real_work_tree(self):
         # run the script locally, the mirror standing in for machost's: ls-files, status and log work
@@ -66,7 +68,10 @@ class GitSyncTests(unittest.TestCase):
             sh("git init -q -b main . && git config user.email a@b && git config user.name n && echo 1 > f && "
                "git add f && git commit -qm c", os.path.join(home, "src"))
             src = os.path.join(home, "src")
-            sh(f"git push -q {home}/{remote.MIRROR} HEAD:refs/lanes/l HEAD:refs/lanes/trunk", src)
+            sh(f"git push -q {home}/{remote.MIRROR} +HEAD:refs/lanes/l +HEAD:refs/lanes/l-trunk", src)
+            # Rebase / amend (non-fast-forward) must still push cleanly with `+` refspecs
+            sh("echo 1b > f && git commit -qam c2 --amend", src)
+            sh(f"git push -q {home}/{remote.MIRROR} +HEAD:refs/lanes/l +HEAD:refs/lanes/l-trunk", src)
             head = sh("git rev-parse HEAD", src)
             lane = os.path.join(home, remote.remote_dir("l"))
             sh("echo 2 > f && echo new > g", lane)  # the rsynced working tree: one modified, one new file
@@ -74,7 +79,7 @@ class GitSyncTests(unittest.TestCase):
                            env={**os.environ, "HOME": home})
             self.assertEqual(sh("git ls-files", lane), "f")
             self.assertEqual(sh("git status --porcelain", lane), "M f\n?? g")
-            self.assertEqual(sh("git log --format=%s", lane), "c")
+            self.assertEqual(sh("git log --format=%s", lane), "c2")
 
     def test_sync_fails_when_the_push_fails(self):
         ok = mock.Mock(returncode=0)
@@ -172,6 +177,64 @@ class OffloadTests(unittest.TestCase):
     def test_a_test_failure_is_the_result(self):
         lines = ["offload: started", "FAIL: test_x (tests.unit.test_y.T.test_x)", "offload: exit 1"]
         self.assertEqual(self.remote_lines(lines), (True, 1))
+
+
+class TryStdinTests(unittest.TestCase):
+    def staged(self, command: list[str], source: str) -> tuple[list[str], str]:
+        """stage_try_stdin over a fake stdin: (the command, what the staged file holds)."""
+        with mock.patch.object(remote.sys, "stdin", io.StringIO(source)):
+            out, path = remote.stage_try_stdin(command)
+        self.assertIsNotNone(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                return out, f.read()
+        finally:
+            os.unlink(path)
+
+    def test_stdin_becomes_a_file_in_the_lane_dir(self):
+        for command, mode in ((["try", "test"], ["test"]), (["try"], []), (["try", "check", "-"], ["check"])):
+            out, body = self.staged(command, "test \"a\" { }\n")
+            self.assertEqual(out[:1 + len(mode)], ["try", *mode])
+            self.assertRegex(out[-1], r"^try-stdin-\d+\.charmi$")
+            self.assertEqual(body, "test \"a\" { }\n")
+
+    def test_flags_and_files_are_kept(self):
+        out, _ = self.staged(["try", "run", "-t", "5"], "x")
+        self.assertEqual(out[:2], ["try", "run"])
+        self.assertEqual(out[3:], ["-t", "5"])
+        self.assertEqual(remote.stage_try_stdin(["try", "test", "a.charmi"]), (["try", "test", "a.charmi"], None))
+        self.assertEqual(remote.stage_try_stdin(["q", "test", "m"]), (["q", "test", "m"], None))
+
+    def test_the_program_reaches_the_ssh_run(self):
+        # fake ssh: the remote command line names the staged file, which exists (synced) until main returns
+        seen = []
+
+        def fake_offload(command, timeout_s, health):
+            seen.append((command, os.path.exists(os.path.join(ROOT, command[-1]))))
+            return 0
+
+        with mock.patch.object(remote.sys, "stdin", io.StringIO("src")), mock.patch.object(remote, "offload", fake_offload), \
+                mock.patch.object(remote, "read_health", return_value=HEALTHY):
+            self.assertEqual(remote.main("remote", ["try", "test"]), 0)
+        self.assertEqual(seen[0][0][:2], ["try", "test"])
+        self.assertTrue(seen[0][1])
+        self.assertFalse(os.path.exists(os.path.join(ROOT, seen[0][0][-1])))
+
+
+class TryNoTestsTests(unittest.TestCase):
+    def run_try(self, mode: str, code: int, text: str) -> int:
+        from xcli import run
+        args = mock.Mock(file="p.charmi", mode=mode, t=5, flags=[])
+        done = mock.Mock(returncode=code, stdout=text, stderr="")
+        with mock.patch.object(run.subprocess, "run", return_value=done), \
+                mock.patch.object(run, "pick_compiler", return_value=("/c/charmc", False)), \
+                mock.patch.object(run.os, "makedirs"), mock.patch("builtins.print"):
+            return run.cmd_try(args)
+
+    def test_no_tests_is_an_error_for_try_test(self):
+        self.assertEqual(self.run_try("test", 0, "no tests found\n"), 1)
+        self.assertEqual(self.run_try("test", 0, "1 passed\n"), 0)
+        self.assertEqual(self.run_try("check", 0, "no tests found\n"), 0)
 
 
 class DefaultOffloadTests(unittest.TestCase):

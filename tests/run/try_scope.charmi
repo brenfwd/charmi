@@ -1,0 +1,76 @@
+// thread.try_scope (spec 7.4): threads that return `E!T`; the first `Err` cancels the scope and is its result, once
+// every thread has ended.  A fan-out that succeeds sums what its threads fetched; one that fails wakes a sibling
+// waiting on the scope's cancel signal; a body that uses `?` itself gives its own `E!T`.  A task with a `var`
+// capture (called through a `var`) spawns too, also where it runs inline.
+// expect-output:
+// all fetched: 100
+// failed fast: FetchError.NotFound, the waiting thread was cancelled
+// body result: 7
+// body error: FetchError.Timeout
+// stateful tasks: 2
+import std.io
+import std.sync.Atomic
+import std.thread
+
+const FetchError = enum { NotFound, Timeout }
+
+fn fetch(u: u32) FetchError!u64 {
+    if u == 13 { return Err(FetchError.NotFound) }
+    if u == 99 { return Err(FetchError.Timeout) }
+    Ok(u as u64 * 10)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let urls: [4]u32 = [1, 2, 3, 4]
+    let total = Atomic(u64).init(0)
+    let fetched = thread.try_scope(FetchError, env.allocator(), fn |&urls, &total| (g) {
+        for u in urls { g.spawn(fn |u, &total| () { _ = total.fetch_add(fetch(u)?, .Relaxed) }) }
+    })
+    let sum = total.into_inner()
+    fetched?
+    out.println("all fetched: {}", sum)?
+
+    // The waiter ends only when the scope is cancelled: by the failing thread's error.
+    let woke = Atomic(u32).init(0)
+    let failed = thread.try_scope(FetchError, env.allocator(), fn |&woke| (g) {
+        let stop = g.cancel_signal()
+        g.spawn(fn |stop, &woke| () {
+            stop.wait()
+            _ = woke.fetch_add(1, .Relaxed)
+        })
+        g.spawn(fn () { _ = fetch(13)? })
+    })
+    let cancelled = woke.into_inner() == 1
+    if failed is Err(e) and cancelled {
+        out.println("failed fast: {:?}, the waiting thread was cancelled", e)?
+    }
+
+    let r = thread.try_scope(FetchError, env.allocator(), fn (g) {
+        g.spawn(fn () { _ = fetch(2)? })
+        let n = fetch(7)?
+        n / 10
+    })
+    out.println("body result: {}", r?)?
+    let r2 = thread.try_scope(FetchError, env.allocator(), fn (g) {
+        g.spawn(fn () { _ = fetch(2)? })
+        fetch(99)
+    })
+    if r2 is Err(e) { out.println("body error: {:?}", e)? }
+
+    let runs = Atomic(u32).init(0)
+    let tries: u32 = 0
+    let r3 = thread.try_scope(FetchError, env.allocator(), fn |&runs, tries| (g) {
+        for _ in 0..2 {
+            g.spawn(fn |var tries, &runs| () {
+                tries +%= 1
+                _ = runs.fetch_add(tries, .Relaxed)
+            })
+        }
+    })
+    let stateful = runs.into_inner()
+    r3?
+    out.println("stateful tasks: {}", stateful)?
+    Ok()
+}
