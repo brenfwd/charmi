@@ -254,6 +254,11 @@ pub const Instant = struct {
         self.since(earlier) ?? Duration.ZERO
     }
 
+    /// The time from `self` to now on `clock`; zero if `self` is in the future.
+    pub fn elapsed(self: &Self, clock: &Clock) Duration {
+        clock.now().saturating_since(*self)
+    }
+
     pub fn checked_add(self: &Self, d: Duration) ?Instant {
         let total = (self.ns as u128).checked_add(d.as_nanos())?
         Some(Instant { ns: u64.try_from(total)? })
@@ -721,9 +726,19 @@ pub const Backoff = struct {
     tried: u32,
     state: u64,
 
+    /// `attempts` of a `forever` backoff: `next` never returns None.
+    pub const FOREVER: u32 = 4294967295
+
     /// Delays from `base`, doubling, capped at `max`, `attempts` of them.
     pub fn init(base: Duration, max: Duration, attempts: u32, seed: u64) Backoff {
         Backoff { base: base, max: max, attempts: attempts, tried: 0, state: seed }
+    }
+
+    /// Delays from `base`, doubling, capped at `max`, without end: retry until it works or `stop` is
+    /// cancelled (`while not stop.is_cancelled() { match connect() { Ok(l) => ..., Err(_) =>
+    /// if not stop.sleep(b.next() ?? max) { break } } }`).  `next` always returns Some.
+    pub fn forever(base: Duration, max: Duration, seed: u64) Backoff {
+        Backoff.init(base, max, Backoff.FOREVER, seed)
     }
 
     /// 100 ms doubling up to 10 s, 6 retries: a client's usual policy.
@@ -733,9 +748,9 @@ pub const Backoff = struct {
 
     /// The delay before the next retry, or None once `attempts` were given.
     pub fn next(self: &mut Self) ?Duration {
-        if self.tried >= self.attempts { return None }
+        if self.attempts != Backoff.FOREVER and self.tried >= self.attempts { return None }
         let ceiling = self.ceiling(self.tried).as_nanos()
-        self.tried +%= 1
+        self.tried = self.tried.saturating_add(1)
         if ceiling == 0 { return Some(Duration.ZERO) }
         let r = splitmix(&mut self.state) as u128
         Some(Duration.from_nanos((r % ceiling).truncate(u64)))
@@ -1023,6 +1038,33 @@ test "Backoff: jittered delays under a doubling ceiling, then None" {
     // A zero base retries at once.
     var z = Backoff.init(Duration.ZERO, Duration.ZERO, 1, 1)
     testing.expect(same(z.next(), Some(Duration.ZERO)) and z.next().is_none())?
+}
+
+test "Backoff.forever never ends, stays under max, saturates tried, resets" {
+    let max = Duration.from_millis(500)
+    var b = Backoff.forever(Duration.from_millis(100), max, 42)
+    var i: u32 = 0
+    while i < 100 {
+        let d = b.next() ?? return Err(testing.fail("forever ended"))
+        testing.expect(not max.lt(&d))?
+        i += 1
+    }
+    testing.expect_eq(u32, 100, b.tried())?
+    b.tried = Backoff.FOREVER
+    testing.expect(b.next().is_some())?
+    testing.expect_eq(u32, Backoff.FOREVER, b.tried())?
+    b.reset()
+    testing.expect_eq(u32, 0, b.tried())?
+}
+
+test "Instant.elapsed reads the clock; a future instant is zero" {
+    let c = manual_clock()
+    defer retire_manual_clock(c)
+    let t = c.now()
+    c.advance(Duration.from_secs(5))
+    testing.expect(t.elapsed(&c).as_secs() == 5)?
+    let later = Instant { ns: t.ns +% 9000000000 }
+    testing.expect(later.elapsed(&c).is_zero())?
 }
 
 fn same(a: ?Duration, b: ?Duration) bool {
