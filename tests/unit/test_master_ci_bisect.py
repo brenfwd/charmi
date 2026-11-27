@@ -105,8 +105,8 @@ class BisectStopTest(TmpCase):
                 f.write(f"{deferred}\n")
         script = (f'O="{self.verdicts}"\nnewest() {{ echo {next_sha or self.SHA}; }}\nrecord_if_gated() {{ :; }}\n'
                   f"fix_queued() {{ {fake_fix}; }}\n{source('bisect_stop')}\nbisect_stop {self.SHA}")
-        env = {"CHARMI_BISECT_DEFER_MAX": str(cap)} if cap else {}
-        out = sh("BISECT_DEFER_MAX=${CHARMI_BISECT_DEFER_MAX:-2}\n" + script, **env)
+        env = {"MASTER_CI_DEFER_MAX": str(cap)} if cap else {}
+        out = sh("BISECT_DEFER_MAX=${MASTER_CI_DEFER_MAX:-2}\n" + script, **env)
         return out.returncode == 0, out.stdout.strip()
 
     def deferred(self):

@@ -17,7 +17,7 @@
 # The other failing stages are confirmed once at the culprit's parent.  It is then fixed or reverted at once.
 # The bisect ends without a culprit (bisect_stop, checked at each step and every 60 s inside one) when a fix lane is
 # queued (`masterci-fix-<sha prefix>` or `queue add --fixes-master-ci SHA`), master is GREEN again, or a newer master
-# has no verdict yet (it runs first; at most CHARMI_BISECT_DEFER_MAX=2 times in a row).
+# has no verdict yet (it runs first; at most MASTER_CI_DEFER_MAX=2 times in a row).
 #
 # GREEN by gate (no redundant run): the integration train (./x queue) records, in $CHARMI_QUEUE_DIR/gated/<tree>, each
 # tree its full gate passed (the gated commit, then the gate's summary).  A new master whose tree is one of those is
@@ -194,9 +194,9 @@ fix_queued() {
 }
 # bisect_stop SHA: prints why the bisect of SHA should end and returns 0, or returns 1.  A fix is queued (the bisect
 # is useless: the fix lands first); master is GREEN again; a newer master without a verdict exists (it runs first and
-# its bisect covers the range), at most CHARMI_BISECT_DEFER_MAX times in a row (`deferred`) so a master that moves
+# its bisect covers the range), at most MASTER_CI_DEFER_MAX times in a row (`deferred`) so a master that moves
 # every hour cannot prevent every bisect.
-BISECT_DEFER_MAX=${CHARMI_BISECT_DEFER_MAX:-2}
+BISECT_DEFER_MAX=${MASTER_CI_DEFER_MAX:-2}
 bisect_stop() {
     if lane=$(fix_queued "$1"); then echo "stopped: fix queued ($lane)"; return 0; fi
     next=$(newest) && record_if_gated "$next" > /dev/null || return 1
