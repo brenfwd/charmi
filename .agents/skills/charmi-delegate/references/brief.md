@@ -15,7 +15,7 @@ record them.  A deferred item names its blocking slice or an L size; "needs a de
 Start at: <file:line or ./x find NAME -- only if you already know>.
 Known traps / ruled out: <...>.
 Budget: 2 h wall time, ~100 turns (XL lane: 4 h, ~200 turns), context ~700k (Sonnet) / ~600k (Opus).  At the budget finish started builds/tests, queue only if verified, else commit, push, scratch/STATE.md, report.
-Done: push, then `./x queue add <branch> --tests "<GATE_TESTS>"` (the integration train lands it).
+Done: push, then `./x queue add <branch> --tests "<GATE_TESTS>"` (the queue lands it: fast or gated).
 Report once, 25 lines at most: per-item status with evidence, branch+sha, GATE_TESTS, bugs fixed, what is left.
 ```
 

@@ -43,6 +43,10 @@ KEEP = ".keep"
 STD_SRC = os.path.join(ROOT, "std")
 STD_STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-std")  # `std.cvp.000`: charmc extracts it (vendored_embed.std_dir)
 STD_ENTRY = "std"
+# The first-party packages (`web = "toolchain"`), packed inside the std entry as `.pkg` (charmc's
+# project.EMBEDDED_PKG_DIR): a release finds `std-<digest>/.pkg/web` beside its std.
+PKG_SRC = os.path.join(ROOT, "pkg")
+EMBEDDED_PKG_DIR = ".pkg"
 # The targets charmc embeds, one `@embed_dir` each (charmc/src/build/vendored_embed.charmi PACKS).
 PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
 # The builders whose entries a program's link reads; charmc's own LLVM, the wasi-sdk and the seed are not embedded.
@@ -133,12 +137,16 @@ def pack(out: str, spec: str) -> int:
     return 0
 
 
-def pack_std(out: str, src: str = STD_SRC) -> None:
-    """The standard library tree ``src`` as the one entry ``std.cvp.NNN`` in ``out`` (``COMPLETE`` last)."""
+def pack_std(out: str, src: str = STD_SRC, pkg_src: str = PKG_SRC) -> None:
+    """The standard library tree ``src``, with the first-party packages ``pkg_src`` as its ``.pkg``, as the one
+    entry ``std.cvp.NNN`` in ``out`` (``COMPLETE`` last)."""
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         entry = os.path.join(tmp, STD_ENTRY)
-        shutil.copytree(src, entry, ignore=shutil.ignore_patterns("__pycache__", ".*"))
+        ignore = shutil.ignore_patterns("__pycache__", ".*", "target")
+        shutil.copytree(src, entry, ignore=ignore)
+        if os.path.isdir(pkg_src):
+            shutil.copytree(pkg_src, os.path.join(entry, EMBEDDED_PKG_DIR), ignore=ignore)
         open(os.path.join(entry, COMPLETE), "w").close()
         os.makedirs(out, exist_ok=True)
         write_entry(entry, out)

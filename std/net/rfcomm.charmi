@@ -1,0 +1,385 @@
+// std.net.rfcomm: classic-Bluetooth serial links (RFCOMM), re-exported as `net.BtAddr` and `net.RfcommStream`.
+//
+// An `RfcommStream` is a `TcpStream` whose address is a Bluetooth device and a channel: the same linear handle
+// over one descriptor, the same `read` / `write_all` / timeouts, and the same `io.Reader`, `io.Writer`,
+// `io.Stream` and `event.Source`, so a fiber can wait on it.  It talks to BlueZ's kernel sockets directly
+// (`AF_BLUETOOTH`, `BTPROTO_RFCOMM`): no libbluetooth, no D-Bus, a fully static binary.  Pairing is not done
+// here (`bluetoothctl pair` once, or a device such as a label printer that needs none).
+//
+// Only Linux has these sockets: elsewhere `connect` fails at run time with an error of kind `Unsupported`, so a
+// program that uses RFCOMM on Linux still builds for every target.
+//
+//     let addr = net.BtAddr.parse("3A:9F:3B:3D:C4:E5")?
+//     var link = net.RfcommStream.connect(&env.net(), addr, 1)?
+//     link.write_all(label)?
+//     link.close()
+
+import std.event
+import std.io
+import std.io.ErrorKind
+import std.io.IoError
+import std.io.Op
+import std.mem
+import std.net.Shutdown
+import std.net.close_raw
+import std.net.connect_c
+import std.net.hex_val
+import std.net.recv_fd
+import std.net.send_fd
+import std.net.set_nonblocking_fd
+import std.net.set_timeout_opt
+import std.net.shutdown_fd
+import std.net.take_error_fd
+import std.net.write_all_fd
+import std.net.write_some_fd
+import std.netcap.Net
+import std.os
+import std.str.Format
+import std.str.StrBuf
+import std.sys
+import std.sys.linux
+import std.target
+import std.testing
+import std.time.Duration
+
+// -- addresses ------------------------------------------------------------------
+
+/// A Bluetooth device address (`BD_ADDR`): six bytes, most significant first, as `bluetoothctl` prints them.
+pub const BtAddr = @satisfies(Format) struct {
+    octets: [6]u8,
+
+    /// The address of six bytes, most significant first (`[0x3A, 0x9F, ...]` is `3A:9F:...`).
+    pub fn from_octets(o: [6]u8) BtAddr { BtAddr { octets: o } }
+
+    /// The six bytes, most significant first.
+    pub fn octets(self: &Self) [6]u8 { self.octets }
+
+    /// `3A:9F:3B:3D:C4:E5`, or the same twelve hex digits without colons (`3A9F3B3DC4E5`); either case.
+    pub fn parse(s: []u8) BtAddrError!BtAddr {
+        let colons = s.len == BT_ADDR_TEXT_LEN
+        if not colons and s.len != 2 * BT_ADDR_LEN { return Err(BtAddrError.Length(s.len)) }
+        var acc: u64 = 0  // the digits so far, 4 bits each
+        for i in 0..s.len {
+            let c = s[i]
+            if colons and i % 3 == 2 {
+                if c != b':' { return Err(BtAddrError.Separator(i)) }
+                continue
+            }
+            let v = hex_val(c) ?? return Err(BtAddrError.Digit(i))
+            acc = acc *% 16 +% (v as u64)
+        }
+        var o = [0u8] ** BT_ADDR_LEN
+        for i in 0..BT_ADDR_LEN {
+            o[BT_ADDR_LEN - 1 - i] = acc.truncate(u8)
+            acc = acc >> 8
+        }
+        Ok(BtAddr { octets: o })
+    }
+
+    pub fn eq(self: &Self, other: &BtAddr) bool { &self.octets == &other.octets }
+
+    /// `3A:9F:3B:3D:C4:E5`: upper-case hex, colons between the bytes.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        var out = [b':'] ** BT_ADDR_TEXT_LEN
+        for i in 0..BT_ADDR_LEN {
+            let b = self.octets[i]
+            out[3 * i] = HEX_DIGITS[(b >> 4) as usize]
+            out[3 * i + 1] = HEX_DIGITS[(b & 15) as usize]
+        }
+        w.write_all(&out)
+    }
+}
+
+/// The bytes of a Bluetooth address.
+pub const BT_ADDR_LEN: usize = 6
+// `XX:XX:XX:XX:XX:XX`.
+const BT_ADDR_TEXT_LEN: usize = 17
+const HEX_DIGITS: []u8 = "0123456789ABCDEF"
+
+/// Why `BtAddr.parse` refused its text; `{}` prints the problem and how to write an address.
+pub const BtAddrError = @satisfies(Format) enum {
+    /// Neither 17 bytes (`XX:XX:XX:XX:XX:XX`) nor 12 (`XXXXXXXXXXXX`): the length found.
+    Length(usize),
+    /// Not a hex digit, at this byte index.
+    Digit(usize),
+    /// Not `:` between two bytes of the colon form, at this byte index.
+    Separator(usize),
+
+    /// How to write an address, for a message to the user.
+    pub fn help(self: &Self) []u8 {
+        "write six hex bytes, most significant first: `3A:9F:3B:3D:C4:E5` or `3A9F3B3DC4E5` (`bluetoothctl devices` lists them)"
+    }
+
+    /// `Bluetooth address: byte 4 is not a hex digit; help: write six hex bytes, ...`.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.write_all("Bluetooth address: ")?
+        match *self {
+            BtAddrError.Length(n) => w.print("{} bytes long, not 17 or 12", n)?,
+            BtAddrError.Digit(i) => w.print("byte {} is not a hex digit", i)?,
+            BtAddrError.Separator(i) => w.print("byte {} should be `:`", i)?,
+        }
+        w.write_all("; help: ")?
+        w.write_all(self.help())
+    }
+}
+
+// -- the OS layer -----------------------------------------------------------------
+
+// `struct sockaddr_rc` (<bluetooth/rfcomm.h>): `sa_family_t rc_family; bdaddr_t rc_bdaddr; uint8_t rc_channel;`.
+// `bdaddr_t` is a packed `uint8_t b[6]` holding the address least significant byte first, so `3A:...:E5` is
+// stored `E5 ... 3A`.  10 bytes: 2 + 6 + 1 and one byte of tail padding (alignment 2).
+const SockaddrRc = @repr(c) struct {
+    family: u16,
+    bdaddr: [6]u8,
+    channel: u8,
+}
+
+// The fields of `SockaddrRc`, by declaration order.
+const BDADDR_FIELD: usize = 1
+const CHANNEL_FIELD: usize = 2
+
+comptime {
+    comptime if SockaddrRc.size != 10 or SockaddrRc.align != 2 {
+        @compile_error("`struct sockaddr_rc` is 10 bytes, aligned to 2, in C")
+    }
+    comptime if SockaddrRc.fields[BDADDR_FIELD].offset != 2 or
+        SockaddrRc.fields[CHANNEL_FIELD].offset != 8 {
+        @compile_error("`struct sockaddr_rc` has `rc_bdaddr` at 2 and `rc_channel` at 8 in C")
+    }
+}
+
+const SOCKADDR_RC_SIZE: u32 = SockaddrRc.size.truncate(u32)
+
+// `addr` and `channel` as a C `sockaddr_rc`.
+fn sockaddr_rc(addr: &BtAddr, channel: u8) SockaddrRc {
+    var b = [0u8] ** BT_ADDR_LEN
+    for i in 0..BT_ADDR_LEN {
+        b[i] = addr.octets[BT_ADDR_LEN - 1 - i]
+    }
+    SockaddrRc { family: linux.AF_BLUETOOTH.truncate(u16), bdaddr: b, channel: channel }
+}
+
+// `e` naming the device and channel: `connect 3A:9F:3B:3D:C4:E5 channel 1: host is down (EHOSTDOWN)`.
+fn link_err(e: IoError, addr: &BtAddr, channel: u8) IoError {
+    var text = StrBuf(48).init()
+    let _ = text.print("{} channel {}", addr, channel)  // always fits
+    e.at(Op.Connect, text.as_str().as_bytes())
+}
+
+// A new RFCOMM socket connected to `addr`'s `channel`; with `nonblocking`, one still connecting.  Only Linux has
+// RFCOMM sockets: elsewhere nothing is called and the error is `ENOSYS` (kind `Unsupported`).
+fn open_link(addr: &BtAddr, channel: u8, nonblocking: bool) IoError!RfcommStream {
+    if target.os != .Linux { return Err(link_err(IoError.Os(sys.ENOSYS), addr, channel)) }
+    let fd = sys.socket_fd(linux.AF_BLUETOOTH, sys.SOCK_STREAM, linux.BTPROTO_RFCOMM, nonblocking)
+    if fd < 0 { return Err(link_err(os.last_err(), addr, channel)) }
+    let sa = sockaddr_rc(addr, channel)
+    // SAFETY: `sa` is a `sockaddr_rc` of `SOCKADDR_RC_SIZE` bytes.
+    match unsafe {
+        connect_c(fd, @bit_cast(*u8, &sa as *SockaddrRc), SOCKADDR_RC_SIZE, nonblocking)
+    } {
+        Ok(_) => Ok(RfcommStream { fd: fd }),
+        Err(e) => {
+            close_raw(fd)
+            Err(link_err(e, addr, channel))
+        },
+    }
+}
+
+// -- the stream ---------------------------------------------------------------------
+
+/// A connected RFCOMM channel (a Bluetooth serial port): a linear handle that owns its descriptor and
+/// satisfies `io.Reader`, `io.Writer`, `io.Stream` and `event.Source`, like `TcpStream`.
+pub const RfcommStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source) @sync(
+    true,
+) linear struct {  // `&self` methods are thread-safe syscalls on `fd`, as `TcpStream`'s
+    fd: i32,
+
+    /// Connects to `channel` (1-30) of the device `addr`, waiting until the link is up (a Bluetooth page takes
+    /// up to about 5 s); on a fiber use `fiber.connect_rfcomm`, which parks instead of blocking the thread.  A failure names the device: `connect 3A:9F:3B:3D:C4:E5 channel 1: host is down
+    /// (EHOSTDOWN)`; `should_retry` says whether trying again can help.
+    pub fn connect(net: &Net, addr: BtAddr, channel: u8) IoError!RfcommStream {
+        open_link(&addr, channel, false)
+    }
+
+    /// Starts connecting and returns at once with a non-blocking stream; once it is writable (`std.event`),
+    /// `take_error` says whether the link was made.
+    pub fn connect_nonblocking(net: &Net, addr: BtAddr, channel: u8) IoError!RfcommStream {
+        open_link(&addr, channel, true)
+    }
+
+    /// True for an error a reconnect loop should wait out and retry: the device off, asleep or out of range
+    /// (`HostDown`, `TimedOut`), the previous link still closing (`Busy`), the channel not listening yet
+    /// (`ConnectionRefused`), or a link that dropped (`ConnectionReset`, `BrokenPipe`, `NotConnected`).
+    /// False for the rest (`Unsupported` outside Linux, `PermissionDenied`, `InvalidInput`, ...).
+    pub fn should_retry(e: &IoError) bool {
+        match e.kind() {
+            ErrorKind.HostDown |
+                ErrorKind.TimedOut |
+                ErrorKind.Busy |
+                ErrorKind.ConnectionRefused |
+                ErrorKind.ConnectionReset |
+                ErrorKind.BrokenPipe |
+                ErrorKind.NotConnected => true,
+            _ => false,
+        }
+    }
+
+    /// Reads at most `buf.len` bytes; `Ok(0)` is the end of the stream (for a non-empty `buf`).
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize { recv_fd(self.fd, buf) }
+
+    /// Writes at least one byte of a non-empty `buf`.
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize { send_fd(self.fd, buf) }
+
+    /// Writes all of `buf` (a blocking stream; on a non-blocking one use `write_some`).
+    pub fn write_all(self: &mut Self, buf: []u8) IoError!void { write_all_fd(self.fd, buf) }
+
+    /// Writes as much of `buf` as the socket takes without blocking; `Err(WouldBlock)` only when it took none.
+    pub fn write_some(self: &mut Self, buf: []u8) IoError!usize { write_some_fd(self.fd, buf) }
+
+    /// Nothing to do: a stream is unbuffered.
+    pub fn flush(self: &mut Self) IoError!void { Ok() }
+
+    /// Shuts down reading, writing or both.
+    pub fn shutdown(self: &mut Self, how: Shutdown) IoError!void { shutdown_fd(self.fd, how) }
+
+    /// A time limit for each `read` and `write` (expiry is `WouldBlock`); None waits forever, a zero duration is
+    /// `Os(EINVAL)`.
+    pub fn set_timeout(self: &mut Self, t: ?Duration) IoError!void {
+        self.set_read_timeout(t)?
+        self.set_write_timeout(t)
+    }
+
+    /// A time limit for each `read` (`SO_RCVTIMEO`), as `set_timeout`.
+    pub fn set_read_timeout(self: &mut Self, t: ?Duration) IoError!void {
+        set_timeout_opt(self.fd, sys.SO_RCVTIMEO, t)
+    }
+
+    /// A time limit for each `write` (`SO_SNDTIMEO`), as `set_timeout`: a printer that stops taking bytes
+    /// is `WouldBlock` instead of a hang.
+    pub fn set_write_timeout(self: &mut Self, t: ?Duration) IoError!void {
+        set_timeout_opt(self.fd, sys.SO_SNDTIMEO, t)
+    }
+
+    /// Non-blocking mode on or off.
+    pub fn set_nonblocking(self: &mut Self, on: bool) IoError!void {
+        set_nonblocking_fd(self.fd, on)
+    }
+
+    /// The pending error of the socket (`SO_ERROR`), cleared by reading: after `connect_nonblocking`,
+    /// `Ok(None)` once writable means connected.
+    pub fn take_error(self: &mut Self) IoError!?IoError { take_error_fd(self.fd) }
+
+    /// The descriptor (`event.Source`; it stays owned by the handle).
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+
+    /// Gives up the descriptor without closing it (for C code).
+    pub fn into_raw_fd(self: Self) i32 {
+        let RfcommStream { fd } = self
+        fd
+    }
+
+    /// A stream of an open connected RFCOMM socket.
+    // SAFETY: the caller owns `fd`, a connected stream socket, and gives it up: nothing else may use or close it.
+    pub unsafe fn from_raw_fd(fd: i32) RfcommStream { RfcommStream { fd: fd } }
+
+    /// Closes the link.  The kernel takes a moment to tear the baseband link down: a `connect` right after
+    /// can be `Busy`, which `should_retry` accepts.
+    @release
+    pub fn close(self: Self) void {
+        let RfcommStream { fd } = self
+        close_raw(fd)
+    }
+}
+
+// -- tests --------------------------------------------------------------------------
+
+// `{}` of `v`, in `out`.
+fn text_of(comptime T: type, v: &T, out: &mut StrBuf(256)) []u8 {
+    *out = StrBuf(256).init()
+    let _ = out.print("{}", v)
+    out.as_str().as_bytes()
+}
+
+test "BtAddr parses both forms and prints the colon form" {
+    var sb = StrBuf(256).init()
+    let want: [_]u8 = [0x3A, 0x9F, 0x3B, 0x3D, 0xC4, 0xE5]
+    let a = BtAddr.parse("3A:9F:3B:3D:C4:E5")?
+    let b = BtAddr.parse("3a9f3b3dc4e5")?
+    testing.expect(&a.octets() == &want and a.eq(&b))?
+    testing.expect(text_of(BtAddr, &b, &mut sb) == "3A:9F:3B:3D:C4:E5")?
+    testing.expect(
+        text_of(BtAddr, &BtAddr.from_octets([0u8] ** 6), &mut sb) == "00:00:00:00:00:00",
+    )?
+}
+
+test "BtAddr refuses bad text, saying where and how to write it" {
+    let cases: [_]([]u8, []u8) = [
+        ("", "Bluetooth address: 0 bytes long, not 17 or 12; help: "),
+        ("3A:9F:3B:3D:C4", "Bluetooth address: 14 bytes long"),
+        ("3A:9F:3B:3D:C4:E5:", "Bluetooth address: 18 bytes long"),
+        ("3A-9F-3B-3D-C4-E5", "Bluetooth address: byte 2 should be `:`"),
+        ("3A:9F:3B:3D:C4:EG", "Bluetooth address: byte 16 is not a hex digit"),
+        ("3A9F3B3DC4E ", "Bluetooth address: byte 11 is not a hex digit"),
+        ("3A:9F:3B:3D:C4E5:", "Bluetooth address: byte 14 should be `:`"),
+    ]
+    var sb = StrBuf(256).init()
+    for c in &cases {
+        match BtAddr.parse(c.0) {
+            Ok(_) => return Err(testing.fail("parsed a bad Bluetooth address")),
+            Err(e) => testing.expect(mem.starts_with(u8, text_of(BtAddrError, &e, &mut sb), c.1))?,
+        }
+    }
+    let msg = text_of(BtAddrError, &BtAddrError.Digit(3), &mut sb)
+    testing.expect(
+        mem.starts_with(
+            u8,
+            msg,
+            "Bluetooth address: byte 3 is not a hex digit; help: write six hex bytes",
+        ),
+    )?
+}
+
+test "sockaddr_rc holds the address least significant byte first" {
+    let a = BtAddr.parse("3A:9F:3B:3D:C4:E5")?
+    let sa = sockaddr_rc(&a, 7)
+    // SAFETY: `sa` is 10 readable bytes; the last is padding and not read.
+    let bytes = unsafe { @bit_cast(*[10]u8, &sa as *SockaddrRc).read() }
+    let want: [_]u8 = [0xE5, 0xC4, 0x3D, 0x3B, 0x9F, 0x3A, 7]
+    testing.expect(sa.family == 31)?
+    for i in 0..want.len {
+        testing.expect(bytes[i + 2] == want[i])?
+    }
+}
+
+test "connect errors keep the distinctions a reconnect loop needs" {
+    let retried: [_](i32, ErrorKind) = [
+        (sys.EHOSTDOWN, ErrorKind.HostDown),
+        (sys.EBUSY, ErrorKind.Busy),
+        (sys.ECONNREFUSED, ErrorKind.ConnectionRefused),
+        (sys.ETIMEDOUT, ErrorKind.TimedOut),
+        (sys.ECONNRESET, ErrorKind.ConnectionReset),
+    ]
+    let a = BtAddr.parse("3A:9F:3B:3D:C4:E5")?
+    for c in &retried {
+        let e = link_err(os.err(c.0), &a, 1)
+        testing.expect(e.is(c.1) and RfcommStream.should_retry(&e))?
+    }
+    let refused = [
+        ENOSYS_ERR,
+        IoError.Os(sys.EAFNOSUPPORT),
+        IoError.Os(sys.EACCES),
+        IoError.Os(sys.EINVAL),
+    ]
+    for e in &refused {
+        testing.expect(not RfcommStream.should_retry(&e))?
+    }
+    testing.expect(ENOSYS_ERR.is(ErrorKind.Unsupported))?
+    var sb = StrBuf(256).init()
+    let down = link_err(IoError.Os(sys.EHOSTDOWN), &a, 1)
+    testing.expect(
+        text_of(IoError, &down, &mut sb) ==
+            "connect 3A:9F:3B:3D:C4:E5 channel 1: host is down (EHOSTDOWN)",
+    )?
+}
+
+const ENOSYS_ERR = IoError.Os(sys.ENOSYS)

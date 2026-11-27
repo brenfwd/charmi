@@ -1,0 +1,248 @@
+// Tests of `Plan.backup_before_upgrade` (std.db.migrate.backup): databases are real files in a scratch
+// directory under the working directory, removed at the end.
+
+import std.db
+import std.db.migrate
+import std.db.migrate.Step
+import std.db.sqlite
+import std.fs
+import std.fs.Dir
+import std.fs.Fs
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.process
+import std.str.String
+import std.str.fmt
+import std.testing
+
+const T1 = Step.sql("one", "CREATE TABLE one (id INTEGER PRIMARY KEY)")
+const T2 = Step.sql("two", "CREATE TABLE two (id INTEGER PRIMARY KEY)")
+const T3 = Step.sql("three", "CREATE TABLE three (id INTEGER PRIMARY KEY)")
+const T4 = Step.sql("four", "CREATE TABLE four (id INTEGER PRIMARY KEY)")
+const T5 = Step.sql("five", "CREATE TABLE five (id INTEGER PRIMARY KEY)")
+
+/// The plan at version 1 to 5, with its backups in `backups/`, the last `keep` kept.
+fn plan(steps: []Step, keep: usize) migrate.Plan {
+    migrate.Plan { steps: steps, objects: "", backup_before_upgrade: "backups", keep_backups: keep }
+}
+
+const V1: [_]Step = [T1]
+const V2: [_]Step = [T1, T2]
+const V3: [_]Step = [T1, T2, T3]
+const V4: [_]Step = [T1, T2, T3, T4]
+const V5: [_]Step = [T1, T2, T3, T4, T5]
+
+/// A scratch directory under the working directory, made fresh for one test and removed by `remove`.
+const Scratch = struct {
+    dir: []u8,
+    db: []u8,
+    backups: []u8,
+
+    fn make(files: &Fs, dir: []u8, db: []u8, backups: []u8) !Scratch {
+        empty(files, backups)
+        empty(files, dir)
+        files.create_dir_all(dir)?
+        Ok(Scratch { dir: dir, db: db, backups: backups })
+    }
+
+    /// Deletes every file the test made, then the directories.
+    fn remove(self: &Self, files: &Fs) void {
+        empty(files, self.backups)
+        let _ = files.remove_dir(self.backups)
+        empty(files, self.dir)
+        let _ = files.remove_dir(self.dir)
+    }
+}
+
+/// Removes the files of directory `path` (none if it is missing).
+fn empty(files: &Fs, path: []u8) void {
+    var d = match files.read_dir(path) {
+        Ok(d) => d,
+        Err(_) => return,
+    }
+    loop {
+        let entry = match d.next() {
+            Ok(Some(e)) => e,
+            _ => break,
+        }
+        var full = match fmt("{}/{}", path, entry.name()).to_string(heap.page()) {
+            Ok(s) => s,
+            Err(_) => break,
+        }
+        let _ = files.remove_file(full.as_bytes())
+        full.deinit()
+    }
+    let _ = d.close()
+}
+
+/// How many names in `path` start with `app.db-` and end with `suffix`.
+fn count(files: &Fs, path: []u8, suffix: []u8) !usize {
+    var d = files.read_dir(path)?
+    let r = count_in(&mut d, suffix)
+    let _ = d.close()
+    r
+}
+
+fn count_in(d: &mut Dir, suffix: []u8) !usize {
+    var n: usize = 0
+    loop {
+        let entry = d.next()? ?? return Ok(n)
+        let name = entry.name()
+        if mem.starts_with(name, "app.db-") and mem.ends_with(name, suffix) { n +%= 1 }
+    }
+}
+
+/// Opens the one backup of `version` in `backups`.
+fn open_backup(alloc: Allocator, files: &Fs, backups: []u8, version: i64) !sqlite.Conn {
+    defer var found = String.init(alloc)
+    var d = files.read_dir(backups)?
+    let r = find_backup(&mut d, alloc, backups, version, &mut found)
+    let _ = d.close()
+    r?
+    Ok(sqlite.Conn.open(alloc, found.as_bytes())?)
+}
+
+fn find_backup(
+    d: &mut Dir,
+    alloc: Allocator,
+    backups: []u8,
+    version: i64,
+    found: &mut String,
+) !void {
+    defer var want = fmt("-v{}.db", version).to_string(alloc)?
+    loop {
+        let entry = d.next()? ?? return Ok()
+        if mem.ends_with(entry.name(), want.as_bytes()) {
+            found.push_bytes(backups)?
+            found.push_bytes("/")?
+            found.push_bytes(entry.name())?
+        }
+    }
+}
+
+fn version(conn: &mut sqlite.Conn) db.Error!i64 { conn.scalar(i64, "PRAGMA user_version", &[]) }
+
+/// Migrates the file database `path` with `p`.
+fn migrate_file(
+    alloc: Allocator,
+    path: []u8,
+    p: &migrate.Plan,
+) migrate.MigrateError!migrate.Report {
+    defer var conn = sqlite.Conn.open(alloc, path)?
+    p.run(&mut conn)
+}
+
+fn upgrade_backs_up(alloc: Allocator, files: &Fs) !void {
+    let s = Scratch.make(files, "charmi-mb-up", "charmi-mb-up/app.db", "charmi-mb-up/backups")?
+    errdefer s.remove(files)
+    let first = plan(&V1, 5)
+    let second = plan(&V2, 5)
+    // a new database has nothing to back up
+    let _ = migrate_file(alloc, s.db, &first)?
+    testing.expect(files.stat(s.backups).is_err())?
+    let done = migrate_file(alloc, s.db, &second)?
+    testing.expect(done.from == 1 and done.to == 2)?
+    testing.expect(count(files, s.backups, "-v1.db")? == 1)?
+    testing.expect(count(files, s.backups, "")? == 1)?
+    defer var old = open_backup(alloc, files, s.backups, 1)?
+    testing.expect(version(&mut old)? == 1)?
+    testing.expect(
+        old.scalar(i64, "SELECT count(*) FROM sqlite_master WHERE name = 'two'", &[])? == 0,
+    )?
+    testing.expect(
+        old.scalar(i64, "SELECT count(*) FROM sqlite_master WHERE name = 'one'", &[])? == 1,
+    )?
+    s.remove(files)
+    Ok()
+}
+
+test "an upgrade with steps writes a backup that opens at the old version" (env: Env) {
+    let r = upgrade_backs_up(heap.page(), env.fs())
+    env.finish()
+    r?
+}
+
+fn no_steps_no_backup(alloc: Allocator, files: &Fs) !void {
+    let s = Scratch.make(
+        files,
+        "charmi-mb-none",
+        "charmi-mb-none/app.db",
+        "charmi-mb-none/backups",
+    )?
+    errdefer s.remove(files)
+    let p = plan(&V2, 5)
+    let _ = migrate_file(alloc, s.db, &p)?
+    let again = migrate_file(alloc, s.db, &p)?
+    testing.expect(not again.changed())?
+    // no backups directory at all: neither run had steps to apply to an existing database
+    testing.expect(files.stat(s.backups).is_err())?
+    // a preview of an upgrade writes none either
+    let longer = plan(&V3, 5)
+    defer var conn = sqlite.Conn.open(alloc, s.db)?
+    defer var text = longer.preview(&mut conn)?
+    testing.expect(files.stat(s.backups).is_err())?
+    s.remove(files)
+    Ok()
+}
+
+test "a run with no steps to apply writes no backup" (env: Env) {
+    let r = no_steps_no_backup(heap.page(), env.fs())
+    env.finish()
+    r?
+}
+
+fn retention(alloc: Allocator, files: &Fs) !void {
+    let s = Scratch.make(
+        files,
+        "charmi-mb-keep",
+        "charmi-mb-keep/app.db",
+        "charmi-mb-keep/backups",
+    )?
+    errdefer s.remove(files)
+    let plans = [plan(&V1, 2), plan(&V2, 2), plan(&V3, 2), plan(&V4, 2), plan(&V5, 2)]
+    for p in plans { let _ = migrate_file(alloc, s.db, &p)? }
+    // upgrades from 1, 2, 3, 4 made four backups; the two newest stay
+    testing.expect(count(files, s.backups, "")? == 2)?
+    testing.expect(count(files, s.backups, "-v3.db")? == 1)?
+    testing.expect(count(files, s.backups, "-v4.db")? == 1)?
+    s.remove(files)
+    Ok()
+}
+
+test "retention keeps the newest backups and prunes the older ones" (env: Env) {
+    let r = retention(heap.page(), env.fs())
+    env.finish()
+    r?
+}
+
+fn failed_backup_aborts(alloc: Allocator, files: &Fs) !void {
+    let s = Scratch.make(
+        files,
+        "charmi-mb-fail",
+        "charmi-mb-fail/app.db",
+        "charmi-mb-fail/backups",
+    )?
+    errdefer s.remove(files)
+    let _ = migrate_file(alloc, s.db, &plan(&V1, 5))?
+    // a file where the backup directory should be
+    files.write_file(s.backups, "in the way")?
+    match migrate_file(alloc, s.db, &plan(&V2, 5)) {
+        Ok(_) => return Err(testing.fail("a failed backup must abort the upgrade")),
+        Err(e) => {
+            defer var said = fmt("{}", &e).to_string(alloc)?
+            testing.expect(said.starts_with("could not back up the database into `backups`"))?
+            testing.expect(said.contains("nothing was changed"))?
+        },
+    }
+    defer var conn = sqlite.Conn.open(alloc, s.db)?
+    testing.expect(version(&mut conn)? == 1)?
+    s.remove(files)
+    Ok()
+}
+
+test "a failed backup aborts the upgrade with a clear error" (env: Env) {
+    let r = failed_backup_aborts(heap.page(), env.fs())
+    env.finish()
+    r?
+}

@@ -29,6 +29,7 @@ HEALTH = os.path.expanduser("~/.local/bin/machost-health")
 MIN_BATTERY = 20
 CAP_GB = 20
 DEFAULT_TIMEOUT_S = 3600
+TRY_MODES = ("run", "check", "test", "build")
 ALLOWED = (("q", "test"), ("test",), ("try",))  # command prefixes that may run remotely
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4"]
 RSYNC_FILTERS = ["--filter=:- .gitignore", "--exclude=.git", "--exclude=/build", "--exclude=/.venv", "--exclude=/scratch",
@@ -69,6 +70,24 @@ def remote_dir(lane: str) -> str:
 
 def is_allowed(command: list[str]) -> bool:
     return any(tuple(command[:len(prefix)]) == prefix for prefix in ALLOWED)
+
+
+def stage_try_stdin(command: list[str]) -> tuple[list[str], str | None]:
+    """`try [MODE] [-]` reads its program from stdin, which does not reach machost: write it to a file in the lane
+    directory (synced with it) and name that file. Returns (the command, the staged file or None)."""
+    if command[:1] != ["try"]:
+        return command, None
+    rest = command[1:]
+    at = 1 if rest[:1] and rest[0] in TRY_MODES else 0
+    positional = rest[at] if at < len(rest) and not (rest[at].startswith("-") and rest[at] != "-") else None
+    if positional not in (None, "-") or sys.stdin.isatty():
+        return command, None
+    path = os.path.join(ROOT, f"try-stdin-{os.getpid()}.charmi")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(sys.stdin.read())
+    name = os.path.basename(path)
+    tail = rest[at + 1:] if positional == "-" else rest[at:]
+    return ["try", *rest[:at], name, *tail], path
 
 
 def decide(health_line: str | None) -> tuple[bool, str]:
@@ -195,9 +214,10 @@ def git_out(root: str, *args: str) -> str:
 
 
 def mirror_push_cmd(lane: str) -> list[str]:
-    """`git push` of the lane's HEAD and the trunk to the bare mirror (only the objects it lacks cross the wire)."""
+    """`git push` of the lane's HEAD and the trunk to the bare mirror (only the objects it lacks cross the wire).
+    Forced (`+`) and per-lane trunk ref so rebases, stale local trunks and concurrent lanes never reject."""
     return ["git", "-c", "core.sshCommand=" + " ".join(SSH), "push", "-q", f"{HOST}:{MIRROR}",
-            f"HEAD:refs/lanes/{lane}", f"refs/remotes/origin/{TRUNK}:refs/lanes/trunk"]
+            f"+HEAD:refs/lanes/{lane}", f"+refs/remotes/origin/{TRUNK}:refs/lanes/{lane}-trunk"]
 
 
 def git_setup_script(lane: str, head: str) -> str:
@@ -210,7 +230,7 @@ def git_setup_script(lane: str, head: str) -> str:
         "[ -d .git ] || git init -q",
         f'echo "$HOME/{MIRROR}/objects" > .git/objects/info/alternates',
         f"git update-ref refs/heads/offload {head}",
-        f"git update-ref refs/remotes/origin/{TRUNK} $(git --git-dir=$HOME/{MIRROR} rev-parse refs/lanes/trunk)",
+        f"git update-ref refs/remotes/origin/{TRUNK} $(git --git-dir=$HOME/{MIRROR} rev-parse refs/lanes/{lane}-trunk)",
         "git symbolic-ref HEAD refs/heads/offload",
         "git reset -q",  # the index to HEAD, the working tree untouched
     ])
@@ -297,4 +317,9 @@ def main(cmd: str, argv: list[str]) -> int:
     if not argv:
         print("usage: ./x remote [-t SECONDS] [--] q test <targets...>", file=sys.stderr)
         return 2
-    return offload(argv, timeout_s, read_health() if is_allowed(argv) else None)
+    argv, staged = stage_try_stdin(argv) if is_allowed(argv) else (argv, None)
+    try:
+        return offload(argv, timeout_s, read_health() if is_allowed(argv) else None)
+    finally:
+        if staged:
+            os.unlink(staged)

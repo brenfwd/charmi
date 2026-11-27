@@ -1,0 +1,110 @@
+// std.db.sqlite.row: owned per-row byte snapshot for `Stmt` (`column_text`, `column_blob`, `column_value`).
+
+import std.collections.List
+import std.db
+import std.heap
+import std.mem
+import std.sqlite3 as c
+import std.testing
+
+pub(package) const TYPE_TEXT: i32 = 3
+pub(package) const TYPE_BLOB: i32 = 4
+
+/// Span of one buffered column value inside `Stmt.row_buf`.
+pub(package) const ColSpan = struct {
+    pub kind: i32,
+    pub start: usize,
+    pub len: usize,
+}
+
+fn stp(h: usize) *mut c.sqlite3_stmt {
+    // SAFETY: made from a live `sqlite3_stmt` pointer by `addr_stmt`.
+    unsafe { @bit_cast(*mut c.sqlite3_stmt, h) }
+}
+
+fn append_bytes(dst: &mut List(u8), @noescape src: []u8) db.Error!void {
+    for b in src {
+        if dst.push(b) is Err(_) { return Err(db.Error.OutOfMemory) }
+    }
+    Ok()
+}
+
+// Appends one column's bytes (if TEXT or BLOB) into `row_buf` and records its `ColSpan` in `cols`.
+// SAFETY: `raw` is an acquired `sqlite3_stmt` positioned on a row and `col` is in `0..ncols`.
+unsafe fn snapshot_col(
+    raw: usize,
+    col: i32,
+    row_buf: &mut List(u8),
+    cols: &mut List(ColSpan),
+) db.Error!void {
+    // SAFETY: `raw` is an acquired `sqlite3_stmt` positioned on a row and `col` is in `0..ncols`.
+    let t = unsafe { c.sqlite3_column_type(stp(raw), col) }
+    if t != TYPE_TEXT and t != TYPE_BLOB {
+        if cols.push(ColSpan { kind: t, start: 0, len: 0 }) is Err(_) {
+            return Err(db.Error.OutOfMemory)
+        }
+        return Ok()
+    }
+    let start = row_buf.len()
+    // SAFETY: `raw` is acquired on a row and `t` matches the column's actual storage class (no conversion).
+    let (p_opt, n) = unsafe {
+        let p = if t == TYPE_TEXT {
+            c.sqlite3_column_text(stp(raw), col)
+        } else {
+            c.sqlite3_column_blob(stp(raw), col)
+        }
+        let bytes = usize.try_from(c.sqlite3_column_bytes(stp(raw), col)) ?? 0
+        (p, bytes)
+    }
+    if n > 0 {
+        let p = p_opt ?? return Err(db.Error.OutOfMemory)
+        // SAFETY: `p` points to `n` bytes owned by SQLite for the current row.
+        append_bytes(row_buf, unsafe { mem.from_raw_parts(u8, p, n) })?
+    }
+    if cols.push(ColSpan { kind: t, start: start, len: n }) is Err(_) {
+        return Err(db.Error.OutOfMemory)
+    }
+    Ok()
+}
+
+/// Copies every TEXT and BLOB column of the current row into `row_buf` / `cols` so slices returned
+/// by `column_text` / `column_blob` / `column_value` borrow `Stmt`'s own buffer rather than SQLite's
+/// VDBE memory (immune to `Conn.clear_cache`, `Conn.close`, and in-place SQLite `Mem` conversions).
+// SAFETY: `raw` is an acquired `sqlite3_stmt` positioned on a row.
+pub(package) unsafe fn snapshot(
+    raw: usize,
+    row_buf: &mut List(u8),
+    cols: &mut List(ColSpan),
+) db.Error!void {
+    row_buf.clear()
+    cols.clear()
+    // SAFETY: `raw` is an acquired `sqlite3_stmt` positioned on a row.
+    let ncols_i = unsafe { c.sqlite3_column_count(stp(raw)) }
+    if ncols_i <= 0 { return Ok() }
+    var has_bytes = false
+    var i: i32 = 0
+    while i < ncols_i {
+        // SAFETY: `raw` is acquired and `i < ncols_i`.
+        let t = unsafe { c.sqlite3_column_type(stp(raw), i) }
+        if t == TYPE_TEXT or t == TYPE_BLOB {
+            has_bytes = true
+            break
+        }
+        i +%= 1
+    }
+    if not has_bytes { return Ok() }
+    var col: i32 = 0
+    while col < ncols_i {
+        // SAFETY: `raw` is acquired and `col < ncols_i`.
+        unsafe { snapshot_col(raw, col, row_buf, cols) }?
+        col +%= 1
+    }
+    Ok()
+}
+
+test "append_bytes copies slices into a byte buffer" {
+    defer var buf = List(u8).init(heap.page())
+    append_bytes(&mut buf, "hello")?
+    append_bytes(&mut buf, " world")?
+    testing.expect(buf.as_slice() == "hello world")?
+}
