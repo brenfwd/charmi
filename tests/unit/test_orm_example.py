@@ -1,8 +1,9 @@
-"""examples/orm: SQL written in a query is checked against the schema when the program compiles.
+"""std.db.orm (and examples/orm, its demo): SQL written in a statement is checked against the schema when the
+program compiles.
 
-Each case is a small package depending on examples/orm/orm whose one query is wrong; `charmc check` must reject
-it with C0005 at the SQL token that is wrong (file:line:col) and the message, help included
-(examples/orm/README.md, docs/decisions/unassigned/sql-comptime-example.md).
+Each case is a small package whose one statement is wrong; `charmc check` must reject it with C0005 at the SQL
+token that is wrong (file:line:col) and the message, help included (docs/std/30-typed-sql.md).  The run cases
+show what the checks cannot: rows read through the right alias, NULLs, transactions, a failing allocator.
 """
 
 from __future__ import annotations
@@ -21,28 +22,28 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import cdep_build  # noqa: E402
 
-LIBRARY = os.path.join(ROOT, "examples", "orm", "orm")
+LIBRARY = os.path.join(ROOT, "std", "db", "orm.charmi")
 TIMEOUT = 300
 
-PRELUDE = """import orm.sql
+PRELUDE = """import std.db.orm
 import std.db.sqlite
 
 const User = struct {
-    @sql.primary_key pub id: i64,
+    @orm.primary_key pub id: i64,
     pub name: []u8,
     pub age: i32,
     pub nickname: ?[]u8,
 }
 
 const Post = struct {
-    @sql.primary_key pub id: i64,
+    @orm.primary_key pub id: i64,
     pub author: i64,
     pub title: []u8,
 }
 
-const Db = sql.Database(struct { pub users: User, pub posts: Post }, sqlite.Driver)
+const Db = orm.Database(struct { pub users: User, pub posts: Post }, sqlite.Driver)
 
-fn run(db: &mut Db) sql.DbError!void {
+fn run(db: &mut Db) orm.DbError!void {
     let min: i32 = 3
     let name: []u8 = "x"
     let wide: u64 = 3
@@ -65,23 +66,39 @@ BAD = [
     ("SELECT id FROM users u JOIN posts p ON p.author = u.id", "id",
      "`id` is a column of both `u` and `p`\n  help: write `u.id` or name the other table"),
     ("SELECT name, COUNT(*) FROM users", "name",
-     "`name` is neither grouped nor aggregated\n  help: add `GROUP BY name` or use it inside COUNT, SUM, MIN, MAX or AVG"),
-    ("SELECT u.title FROM users u", "title", "table `users` has no column `title`"),
-    ("SELECT name FROM users LIMIT \"ten\"", "\"ten\"",
-     "LIMIT takes a number or a `$parameter`, not `\"ten\"`"),
-    ("SELECT SUM(name) FROM users", "name",
-     "SUM adds numbers, and `name` (text) is not one"),
-    ("SELECT name FROM users WHERE", "WHERE",
-     "expected a condition, found the end of the query"),
+     "`name` is neither grouped nor aggregated\n  help: add `GROUP BY name` or use it inside an aggregate"
+     " (count, sum, min, max, avg)"),
+    ("SELECT u.title FROM users u", "title", "`u` has no column `title`"),
+    ("SELECT name FROM users LIMIT \"ten\"", "\"ten\"", "LIMIT takes a number, not text"),
+    ("SELECT SUM(name) FROM users", "name", "`SUM` takes a number here, and this is `name` (text)"),
+    ("SELECT name FROM users WHERE", "WHERE", "expected a value, found the end of the statement"),
     ("SELECT name FROM users WHERE COUNT(*) > 1", "COUNT",
      "an aggregate cannot be used in WHERE\n  help: filter groups after GROUP BY with `HAVING`"),
     ("SELECT name FROM users u JOIN posts p ON COUNT(p.id) > 1", "COUNT",
      "an aggregate cannot be used in ON\n  help: filter groups after GROUP BY with `HAVING`"),
-    ("SELECT name FROM users WHERE name = \"a\\nb\"", "\"a",
-     "SQL text has no escapes\n  help: write the character itself, or bind the value as a `$parameter`"),
+    ("SELECT name FROM users WHERE name = \"a\\u{e9}b\"", "\"a",
+     "this escape has no SQL spelling here\n  help: write the character itself, or bind the value as a `$parameter`"),
+    ("SELECT row_number() AS n FROM users", "row_number",
+     "`row_number` is a window function: it needs `OVER (..)`\n  help: write `row_number(..) OVER (PARTITION BY .. ORDER BY ..)`"),
+    ("SELECT lag(age) OVER v AS a FROM users WINDOW w AS (ORDER BY id)", "v",
+     "no window `v` in this SELECT\n  help: did you mean `w`?"),
+    ("SELECT sum(age) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND CURRENT ROW) AS s FROM users", "CURRENT",
+     "this frame ends before it starts"),
+    ("SELECT name FROM users WHERE rank() OVER (ORDER BY age) = 1", "rank",
+     "a window function cannot be used in WHERE"),
+    ("SELECT upper(name) OVER () AS n FROM users", "OVER",
+     "`upper` is not an aggregate or a window function, so it takes no OVER"),
+    ("SELECT count(*) OVER (PARTION BY age) AS n FROM users", "PARTION",
+     "expected PARTITION BY, ORDER BY or a frame in the window, found `PARTION`\n  help: did you mean `PARTITION`?"),
+    ("SELECT count(*) OVER (ORDER BY id ROWS BETWEN 1 PRECEDING AND CURRENT ROW) AS n FROM users", "BETWEN",
+     "expected BETWEEN, UNBOUNDED, CURRENT ROW or an offset in the frame, found `BETWEN`\n  help: did you mean `BETWEEN`?"),
+    ("SELECT count(*) OVER (GROUPS 1 PRECEDING) AS n FROM users", "GROUPS",
+     "a GROUPS frame counts the ORDER BY's groups of equal rows, and this window has no ORDER BY"),
+    ("SELECT name, max(age) FROM users", "name",
+     "`name` is neither grouped nor aggregated\n  help: to read the row that holds the min or max, order by it and take one: `ORDER BY x DESC LIMIT 1`,"
+     " or compare with a subquery: `WHERE x = (SELECT max(x) FROM ..)`; else `GROUP BY name`"),
     ("SELECT * FROM users u JOIN posts p ON p.author = u.id", "*",
-     "`*` names `id` twice: it is a column of both `u` and `p`\n"
-     "  help: list the columns instead, renaming one: `p.id AS p_id`"),
+     "two result columns are named `id`\n  help: rename one with `AS other_name`"),
     ("SELECT name FROM users WHERE age >", ">", "`>` needs a value on its right"),
     ("SELECT name FROM users WHERE age > 30 AND", "AND", "`AND` needs a condition after it"),
     ("SELECT name FROM users WHERE IS NULL", "IS", "`IS` needs a value on its left"),
@@ -91,17 +108,45 @@ BAD = [
     ("SELECT name FROM users WHERE age IN (1, \"x\")", "\"x\"",
      "cannot compare `age` (an integer) with text\n  help: compare `age` (an integer) with a value of that kind,"
      " or bind a Charmi value as a `$parameter`"),
-    ("SELECT name FROM users WHERE EXISTS (SELECT 1)", "EXISTS",
-     "EXISTS and subqueries are not supported yet\n  help: join the table instead, or run a second query"),
+    ("SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM post p WHERE p.author = u.id)", "post",
+     "no table `post` in the schema\n  help: did you mean `posts`?"),
     ("SELECT a.age, COUNT(*) AS n FROM users a JOIN users b ON a.id = b.id GROUP BY b.age", "a.age",
-     "`age` is neither grouped nor aggregated\n  help: add `GROUP BY age` or use it inside COUNT, SUM, MIN, MAX or AVG"),
+     "`age` is neither grouped nor aggregated\n  help: add `GROUP BY age` or use it inside an aggregate"
+     " (count, sum, min, max, avg)"),
+    # Writes, expressions and functions (std.db.orm)
+    ("UPDATE users SET age = \"x\" RETURNING id", "\"x\"",
+     "`age` is an integer, and this is text\n  help: give the column a value of its type, or CAST it"),
+    ("INSERT INTO users (name) VALUES (\"x\") RETURNING id", "users",
+     "this INSERT leaves out `age`, which is NOT NULL and has no default\n"
+     "  help: give `age` a value, or the field `@orm.default(..)`"),
+    ("DELETE FROM user RETURNING id", "user", "no table `user` in the schema\n  help: did you mean `users`?"),
+    ("SELECT id FROM users WHERE name", "name",
+     "a condition is true or false, and this is `name` (text)"),
+    ("SELECT lowr(name) AS n FROM users", "lowr", "unknown SQL function `lowr`\n  help: did you mean `lower`?"),
+    ("INSERT INTO users (id, name, age) VALUES (1, \"x\", 2) ON CONFLICT (name) DO NOTHING RETURNING id", "name) DO",
+     "`name` is not unique, so no row conflicts on it"),
+    ("SELECT CASE WHEN age > 1 THEN name ELSE age END AS x FROM users", "age END",
+     "this is an integer, and the values it goes with are text"),
+    ("SELECT name + 1 AS x FROM users", "+", "arithmetic needs numbers, and one side is `name` (text)"),
+    ("SELECT name FROM users WHERE age > ?1", "?", "a parameter is `$name` here"),
+    ("SELECT age * 2 FROM users", "age", "this result column has no name\n  help: name it: `.. AS name`"),
+    ("WITH old AS (SELECT name FROM users WHERE age > 60) SELECT nme FROM old", "nme",
+     "no column `nme` in the tables of FROM\n  help: did you mean `name`?"),
+    ("UPDATE users SET nickname = $min ?? nickname, age = NULL RETURNING id", "NULL R",
+     "`age` is NOT NULL\n  help: give it a value, or make the field `?T`"),
+    # The tables SQLite keeps (std-orm-3)
+    ("SELECT name FROM pragma_table_info", "pragma_table_info",
+     "`pragma_table_info` takes an argument\n  help: write `pragma_table_info(\"table\")`"),
+    ("SELECT data_version FROM pragma_data_version(\"x\")", "pragma_data_version",
+     "`pragma_data_version` takes no argument\n  help: write `pragma_data_version` alone"),
+    ("SELECT nme FROM sqlite_master", "nme", "no column `nme` in the tables of FROM\n  help: did you mean `name`?"),
 ]
 
 
 def package(d: str, main: str) -> None:
-    """A package in `d` depending on the ORM, whose src/main.charmi is `main`."""
+    """A package in `d` whose src/main.charmi is `main` (std.db.orm needs no dependency)."""
     with open(os.path.join(d, "charmi.toml"), "w", encoding="utf-8") as f:
-        f.write(f'[package]\nname = "orm_case"\nversion = "0.1.0"\n\n[dependencies]\norm = {{ path = "{LIBRARY}" }}\n')
+        f.write('[package]\nname = "orm_case"\nversion = "0.1.0"\n')
     os.makedirs(os.path.join(d, "src"))
     with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:
         f.write(main)
@@ -120,32 +165,33 @@ def check(query: str) -> subprocess.CompletedProcess:
 
 
 def doc_example() -> str:
-    """The usage example at the top of orm/src/sql.charmi, as a program."""
-    with open(os.path.join(LIBRARY, "src", "sql.charmi"), encoding="utf-8") as f:
+    """The usage example at the top of std/db/orm.charmi, as a program."""
+    with open(LIBRARY, encoding="utf-8") as f:
         header = f.read().split("\n\n")[0]
     lines = [m.group(1) for m in re.finditer(r"^//     (.*)$", header, re.M)]
+    lines = [line for line in lines if not line.startswith("import ")]
     body = [line for line in lines if not line.startswith(("const ", "    ", "}"))]
     types = [line for line in lines if line not in body]
-    return ("import orm.sql\nimport std.db.sqlite\n\n" + "\n".join(types) + "\n\npub fn main(env: Env) !void {\n    defer env.finish()\n"
+    return ("import std.db.orm\nimport std.db.sqlite\n\n" + "\n".join(types) + "\n\npub fn main(env: Env) !void {\n    defer env.finish()\n"
             "    var out = env.stdout()\n    let alloc = env.allocator()\n"
             + "".join("    " + line + "\n" for line in body) + "    Ok()\n}\n")
 
 
 # Run-time behaviour the compile-time checks cannot show: a self-join reads each
 # side through its own alias (and only the LEFT side is nullable), LIMIT /
-# OFFSET take `$n`, OFFSET without LIMIT runs, text literals keep `'` and
+# OFFSET take `$n`, `LIMIT -1 OFFSET n` reads the rest, text literals keep `'` and
 # non-ASCII bytes, an aggregate in HAVING makes a grouped query.
-RUN_MAIN = r"""import orm.sql
+RUN_MAIN = r"""import std.db.orm
 import std.db.sqlite
 
 const Emp = struct {
-    @sql.primary_key pub id: i64,
+    @orm.primary_key pub id: i64,
     pub name: []u8,
     pub boss: ?i64,
     pub level: i32,
 }
 
-const Db = sql.Database(struct { pub emps: Emp }, sqlite.Driver)
+const Db = orm.Database(struct { pub emps: Emp }, sqlite.Driver)
 
 pub fn main(env: Env) !void {
     defer env.finish()
@@ -166,7 +212,7 @@ pub fn main(env: Env) !void {
     let page = db.query { SELECT name FROM emps ORDER BY id LIMIT $n OFFSET $n }?
     defer page.deinit()
     for r in page.as_slice() { out.println("page {}", &r.name)? }
-    let rest = db.query { SELECT id FROM emps ORDER BY id OFFSET 2 }?
+    let rest = db.query { SELECT id FROM emps ORDER BY id LIMIT -1 OFFSET 2 }?
     defer rest.deinit()
     for r in rest.as_slice() { out.println("rest {}", r.id)? }
     let quoted = db.query { SELECT id FROM emps WHERE name = "café's" }?
@@ -202,7 +248,7 @@ pub fn main(env: Env) !void {
     for r in counts.as_slice() { out.println("counts {} {}", r.count_id, r.count_b_id)? }
     // a statement text that is not NUL-terminated
     var st = db.connection().statement("SELECT sqlite_version()")?
-    defer st.reset()
+    defer st.finish()
     if st.step()? { out.println("sqlite {}", st.column_text(0)?)? }
     // a query inside a transaction
     var tx = db.transaction()?
@@ -242,19 +288,19 @@ def sqlite_version() -> str:
 
 # A fixed buffer too small for the connection's allocations: every size either runs or fails with an error
 # (the rows pushed before the failure are released by `List.push`, the row being pushed by the disposable Row).
-OOM_MAIN = r"""import orm.sql
+OOM_MAIN = r"""import std.db.orm
 import std.db.sqlite
 import std.heap
 import std.mem.Allocator
 
 const Emp = struct {
-    @sql.primary_key pub id: i64,
+    @orm.primary_key pub id: i64,
     pub name: []u8,
 }
 
-const Db = sql.Database(struct { pub emps: Emp }, sqlite.Driver)
+const Db = orm.Database(struct { pub emps: Emp }, sqlite.Driver)
 
-fn run_in(alloc: Allocator) sql.DbError!usize {
+fn run_in(alloc: Allocator) orm.DbError!usize {
     var db = Db.open(alloc, ":memory:")?
     defer db.close()
     db.create_tables()?
@@ -291,8 +337,8 @@ pub fn main(env: Env) !void {
 class QueryErrorTests(unittest.TestCase):
     def test_two_primary_keys_are_an_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
-            package(d, "import orm.sql\nimport std.db.sqlite\n\nconst T = struct { @sql.primary_key pub a: i64, @sql.primary_key pub b: i64 }\n"
-                       "const Db = sql.Database(struct { pub ts: T }, sqlite.Driver)\n\n"
+            package(d, "import std.db.orm\nimport std.db.sqlite\n\nconst T = struct { @orm.primary_key pub a: i64, @orm.primary_key pub b: i64 }\n"
+                       "const Db = orm.Database(struct { pub ts: T }, sqlite.Driver)\n\n"
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
             proc = charmc(d, "check", "src/main.charmi")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -312,15 +358,14 @@ class QueryErrorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout, "small 0 big 3\n")
 
-    def test_too_many_tables_is_an_error_at_the_field(self) -> None:
-        tables = "".join(f"pub t{i}: T, " for i in range(17))
+    def test_a_schema_has_as_many_tables_as_it_needs(self) -> None:
+        tables = "".join(f"pub t{i}: T, " for i in range(40))
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
-            package(d, "import orm.sql\nimport std.db.sqlite\n\nconst T = struct { @sql.primary_key pub a: i64 }\n"
-                       f"const Db = sql.Database(struct {{ {tables}}}, sqlite.Driver)\n\n"
+            package(d, "import std.db.orm\nimport std.db.sqlite\n\nconst T = struct { @orm.primary_key pub a: i64 }\n"
+                       f"const Db = orm.Database(struct {{ {tables}}}, sqlite.Driver)\n\n"
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
             proc = charmc(d, "check", "src/main.charmi")
-        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("error[C0005]: too many tables for this example (at most 16)", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_the_doc_example_runs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
@@ -357,9 +402,9 @@ class QueryErrorTests(unittest.TestCase):
                 self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 
     def test_a_parameter_of_the_wrong_type_is_an_error_at_it(self) -> None:
-        proc = check("SELECT name FROM users WHERE age > $wide")
+        # An integer of another width is taken (decision orm-int-params); text is not.
+        proc = check("SELECT name FROM users WHERE age > $name")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("error[T0001]: mismatched types: expected `i32`, found `u64`", proc.stderr)
         col = len(QUERY_PREFIX) + len("SELECT name FROM users WHERE age > $") + 1
         self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 

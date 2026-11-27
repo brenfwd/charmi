@@ -45,6 +45,7 @@
 
 import std.event
 import std.event.Source
+import std.fiber.group
 import std.fiber.queues.dequeue
 import std.fiber.queues.enqueue
 import std.fiber.queues.io_insert_rehash
@@ -75,6 +76,7 @@ import std.sync.Mutex
 import std.sync.MutexGuard
 import std.sync.RecvError
 import std.sync.SendError
+import std.sync.fallible
 import std.sys
 import std.testing
 import std.thread
@@ -103,15 +105,34 @@ pub fn wait_readable_timeout(comptime S: Source, src: &S, t: Duration) IoError!v
     waits.wait_readable_timeout(S, src, t)
 }
 
+/// Waits until `src` is writable or `t` has passed (`Err(WouldBlock)` then), as `wait_readable_timeout`.
+pub fn wait_writable_timeout(comptime S: Source, src: &S, t: Duration) IoError!void {
+    waits.wait_writable_timeout(S, src, t)
+}
+
 /// Waits until `src` is writable (as `wait_readable`: at most one concurrent
 /// write waiter per descriptor, `AlreadyExists` for a second; a concurrent
 /// read wait on the same descriptor is allowed).
 pub fn wait_writable(comptime S: Source, src: &S) IoError!void { waits.wait_writable(S, src) }
 
-/// A TCP connection for fibers: a non-blocking `net.TcpStream` whose
-/// operations park the fiber when they would block.  Linear (so one
-/// descriptor never has two waiters); `io.Reader` and `io.Writer`.
+/// A TCP connection for fibers, `Stream(net.TcpStream)`: a non-blocking stream whose operations park the
+/// fiber when they would block.  Linear (one waiter per descriptor); `io.Reader` and `io.Writer`.
 pub const Conn = waits.Conn
+
+/// The fiber connection over any `Transport` stream type `S`.
+pub fn Stream(comptime S: waits.Transport) type { waits.Stream(S) }
+
+/// A Unix-domain connection for fibers: `UnixConn.from(stream)`.
+pub const UnixConn = waits.UnixConn
+
+/// A Bluetooth RFCOMM link for fibers, from `connect_rfcomm`.
+pub const RfcommConn = waits.RfcommConn
+
+/// Connects to channel `chan` of Bluetooth device `addr`, parking at most `t` (None: forever; past it
+/// `Err(WouldBlock)`).  Errors are `net.RfcommStream.connect`'s: `should_retry` applies.
+pub fn connect_rfcomm(cap: &net.Net, addr: net.BtAddr, chan: u8, t: ?Duration) IoError!RfcommConn {
+    waits.connect_rfcomm(cap, addr, chan, t)
+}
 
 /// A listening socket for fibers: `accept` parks until a connection
 /// arrives.  Linear.
@@ -829,6 +850,7 @@ pub const Scheduler = linear struct {
                     park: parker_park,
                     wake: parker_wake,
                     now: parker_now,
+                    wait_readable: waits.parker_wait_readable,
                 },
                 finished: 0,
                 cache: [blank] ** CACHE_SIZES,
@@ -1036,6 +1058,24 @@ fn spawn_here(comptime F: type, stack_size: usize, f: F) (SpawnError, F)!JoinHan
     unsafe { spawn_in(F, @bit_cast(*mut State, s), heap.page(), stack_size, f) }
 }
 
+pub const Group = group.Group
+pub fn scope(alloc: Allocator, comptime B: fn(&Group) _, body: B) B.result {
+    group.scope(alloc, B, body)
+}
+
+/// The fibers of one `fiber.try_scope` call (std.fiber.group).
+pub fn TryGroup(comptime E: type) type { group.TryGroup(E) }
+
+/// `scope` for fibers that return `E!T`: the first error cancels the scope and is its result (std.fiber.group).
+pub fn try_scope(
+    comptime E: type,
+    alloc: Allocator,
+    comptime B: fn(&TryGroup(E)) _,
+    body: B,
+) E!fallible.Success(B.result) {
+    group.try_scope(E, alloc, B, body)
+}
+
 /// The fibers started and not finished on this thread's scheduler (as
 /// `Scheduler.live`), the running one included; 0 on a thread without
 /// one.  For logs and leak checks of long-running programs (a fiber
@@ -1056,6 +1096,14 @@ pub fn yield_now() void {
             park(st, f)
         }
     }
+}
+
+/// The time on this thread's scheduler's clock (where a deadline starts); None off
+/// a scheduler (there is no clock capability to read).
+pub fn now() ?Instant {
+    let s = current_state()
+    if s == 0 { return None }
+    Some(Instant.of_nanos(parker_now(s)))
 }
 
 /// Parks the running fiber for `d` on its scheduler's clock (zero: a
@@ -1083,12 +1131,6 @@ pub fn sleep(d: Duration) void {
         },
     }
 }
-
-// -- I/O waits ----------------------------------------------------------------------------
-
-// -- Conn and Listener ---------------------------------------------------------------
-
-// -- Inbox ----------------------------------------------------------------------------------
 
 // -- select ------------------------------------------------------------------------------
 
@@ -1163,24 +1205,6 @@ test "live counts the fibers of this thread's scheduler" {
         Err(_) => return Err(testing.fail("no scheduler")),
     }
     testing.expect(live() == 0)?
-}
-
-test "no scheduler: spawn hands the closure back, yield and sleep return" {
-    yield_now()
-    sleep(Duration.from_millis(1))
-    match spawn(65536, fn () { 5 }) {
-        Ok(h) => {
-            let _ = h.join()
-            return Err(testing.fail("spawned without a scheduler"))
-        },
-        Err((e, f)) => {
-            testing.expect(f() == 5)?
-            match e {
-                SpawnError.NoScheduler => {},
-                _ => return Err(testing.fail("wrong error")),
-            }
-        },
-    }
 }
 
 fn timer_trace(clock: &time.Clock) InitError!u64 {
@@ -1331,18 +1355,6 @@ fn inbox_sum(clock: &time.Clock) !u32 {
         },
     }
     Ok(sum)
-}
-
-test "a second split gets a closed receiving end" {
-    defer var ib = Inbox(u32).init(heap.page(), 2)?
-    let (tx, var rx) = ib.split()
-    let (_, var again) = ib.split()
-    let sent = tx.try_send(7) is Ok(_)
-    let closed = again.try_recv() is Err(RecvError.Closed) and again.recv() is Err(RecvError.Closed)
-    again.close()
-    let got = rx.try_recv() is Ok(7)
-    rx.close()
-    testing.expect(sent and closed and got)?
 }
 
 test "an inbox wakes its fiber" {

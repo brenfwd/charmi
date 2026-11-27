@@ -28,7 +28,7 @@ import std.process.Stdio
 import std.process.pump
 import std.process.pump.Watch
 import std.str
-import support.pyfmt
+import support.numfmt
 import support.sys
 import support.toml
 
@@ -122,9 +122,9 @@ pub fn wget(xs: &List([]u8), i: usize) []u8 {
 pub fn package_cache_dir(env: &Env, explicit: []u8, out: &mut List(u8)) Abort!void {
     if explicit.len != 0 {
         if not mem.starts_with(explicit, "/") {
-            defer var cwd = out.new_like()
+            defer var cwd = out.init_like()
             let _ = inputs.realpath_now(".", &mut cwd)
-            defer var j = out.new_like()
+            defer var j = out.init_like()
             join(&mut j, &cwd, explicit)?
             root_search.normpath(&j, out)?
             return Ok()
@@ -250,13 +250,80 @@ pub fn parse_secs(t: []u8) ?u64 {
 }
 
 pub fn put_decimal(out: &mut List(u8), x: u64) Abort!void {
-    pyfmt.fmt_i64(out, i64.try_from(x) ?? 0, 10, false, 0, false)
+    numfmt.fmt_i64(out, i64.try_from(x) ?? 0, 10, false, 0, false)
 }
 
 pub fn on_terminal() bool { sys.is_terminal(0) or sys.is_terminal(1) or sys.is_terminal(2) }
 
 /// The default size limit of one repository's mirror, in MiB (`CHARMI_FETCH_MAX=MIB`, 0 for none).
 pub const FETCH_MAX_DEFAULT_MIB: u64 = 500
+pub const MIB_BYTES: u64 = 1048576
+
+pub fn mib_to_bytes(mib: u64) u64 {
+    if mib > u64.MAX / MIB_BYTES { u64.MAX } else { mib *% MIB_BYTES }
+}
+
+pub fn is_hex_byte(b: u8) bool {
+    (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') or (b >= b'A' and b <= b'F')
+}
+
+/// True when `s` is a full 40-character hexadecimal git object hash.
+pub fn is_valid_commit_sha(s: []u8) bool {
+    if s.len != 40 { return false }
+    for b in s {
+        if not is_hex_byte(b) { return false }
+    }
+    true
+}
+
+/// True when `s` is a valid hexadecimal commit hash prefix (4..=40 hex digits).
+pub fn is_valid_rev_prefix(s: []u8) bool {
+    if s.len < 4 or s.len > 40 { return false }
+    for b in s {
+        if not is_hex_byte(b) { return false }
+    }
+    true
+}
+
+/// True when `s` is a safe git branch or tag name (git-check-ref-format rules, no leading `-`).
+pub fn is_valid_ref_name(s: []u8) bool {
+    if s.len == 0 { return false }
+    let first = byte(s, 0)
+    let last = byte(s, s.len -% 1)
+    if first == b'-' or first == b'/' or first == b'.' or last == b'/' or last == b'.' {
+        return false
+    }
+    var prev: u8 = 0
+    for c in s {
+        if c <= 0x20 or c == 0x7f { return false }
+        if c == b'~' or
+            c == b'^' or
+            c == b':' or
+            c == b'?' or
+            c == b'*' or
+            c == b'[' or
+            c == b'\\' {
+            return false
+        }
+        if (prev == b'.' and c == b'.') or
+            (prev == b'/' and c == b'/') or
+            (prev == b'@' and c == b'{') {
+            return false
+        }
+        prev = c
+    }
+    for part in str.split(s, b'/') {
+        if part.len == 0 or byte(part, 0) == b'.' or mem.ends_with(part, ".lock") {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` can be passed as a repository URL argument to git (non-empty, no NUL, no leading `-`).
+pub fn is_valid_url_arg(s: []u8) bool {
+    s.len > 0 and byte(s, 0) != b'-' and mem.index_of(s, 0).is_none()
+}
 
 pub fn parse_workspace_fetch_limit(alloc: mem.Allocator, bytes: []u8) ?u64 {
     defer var pool = diagnostics.Pool.init(alloc)
@@ -301,16 +368,37 @@ pub fn workspace_fetch_limit(env: &Env) ?u64 {
 }
 
 /// `CHARMI_FETCH_MAX` in bytes or `[workspace] fetch-limit` in charmi.toml.
+/// Returns `None` and writes a diagnostic to `why` when `CHARMI_FETCH_MAX` is set but unparsable.
+pub fn parse_fetch_max(env: &Env, why: &mut List(u8)) Abort!?u64 {
+    let ev = env.vars().get("CHARMI_FETCH_MAX") ?? ""
+    if ev.len > 0 {
+        match parse_secs(ev) {
+            Some(mib) => return Ok(Some(mib_to_bytes(mib))),
+            None => {
+                put(why, "invalid `CHARMI_FETCH_MAX` value `")?
+                put(why, ev)?
+                put(why, "` (expected a non-negative integer in MiB, 0 for no limit)")?
+                return Ok(None)
+            },
+        }
+    }
+    if workspace_fetch_limit(env) is Some(mib) {
+        return Ok(Some(mib_to_bytes(mib)))
+    }
+    Ok(Some(mib_to_bytes(FETCH_MAX_DEFAULT_MIB)))
+}
+
+/// `CHARMI_FETCH_MAX` in bytes or `[workspace] fetch-limit` in charmi.toml.
 pub fn fetch_max(env: &Env) u64 {
     let ev = env.vars().get("CHARMI_FETCH_MAX") ?? ""
     if ev.len > 0 {
         let mib = parse_secs(ev) ?? FETCH_MAX_DEFAULT_MIB
-        return mib *% 1048576
+        return mib_to_bytes(mib)
     }
     if workspace_fetch_limit(env) is Some(mib) {
-        return mib *% 1048576
+        return mib_to_bytes(mib)
     }
-    FETCH_MAX_DEFAULT_MIB *% 1048576
+    mib_to_bytes(FETCH_MAX_DEFAULT_MIB)
 }
 
 /// The bytes of the regular files directly in `dir`.
@@ -347,44 +435,44 @@ pub fn objects_bytes(env: &Env, mirror: []u8) u64 {
     total
 }
 
-/// Runs `git ARGS` (NUL words) in `cwd` (empty: here); its standard output
+/// Runs `git ARGS` in `cwd` (empty: here); its standard output
 /// into `out`, or Git.Fail with the command's error text in `why`.
-pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!Git {
-    run_git_with(env, "", args, cwd, pump.NO_WATCH, out, why)
+pub fn run_git(
+    env: &Env,
+    args: [][]u8,
+    cwd: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    run_git_with(env, &[], args, cwd, pump.NO_WATCH, out, why)
 }
 
 /// Runs `git ARGS` on the bare repository `mirror` of the package cache: `--git-dir` names it, so a mirror that is
 /// not a repository fails instead of git finding a repository above it.
 pub fn run_git_in_mirror(
     env: &Env,
-    args: []u8,
+    args: [][]u8,
     mirror: []u8,
     out: &mut List(u8),
     why: &mut List(u8),
 ) Abort!Git {
-    defer var pre = out.new_like()
-    put(&mut pre, "--git-dir\x00")?
-    put(&mut pre, mirror)?
-    put(&mut pre, "\x00")?
+    let pre: [2][]u8 = ["--git-dir", mirror]
     run_git_with(env, &pre, args, "", pump.NO_WATCH, out, why)
 }
 
-/// `run_git_in_mirror` for a fetch: the call is stopped, and fails, when the mirror's objects pass the size limit
-/// The limit is checked while git runs (the pack directory) and once more when it has finished (the
-/// loose objects a small fetch unpacks into).
+/// `run_git_in_mirror` for a fetch: the call is stopped, and fails, when the mirror's objects pass the size limit.
+/// `transfer.unpackLimit=1` and `fetch.unpackLimit=1` force every fetch into `objects/pack/tmp_pack_*` so the
+/// in-flight watch always sees it; `objects_bytes` checks once more after exit.
 pub fn fetch_in_mirror(
     env: &Env,
-    args: []u8,
+    args: [][]u8,
     mirror: []u8,
     out: &mut List(u8),
     why: &mut List(u8),
 ) Abort!Git {
-    defer var pre = out.new_like()
-    put(&mut pre, "--git-dir\x00")?
-    put(&mut pre, mirror)?
-    put(&mut pre, "\x00")?
-    let cap = fetch_max(env)
-    defer var packs = out.new_like()
+    let cap = parse_fetch_max(env, why)? ?? return Ok(Git.Fail)
+    let pre: [2][]u8 = ["--git-dir", mirror]
+    defer var packs = out.init_like()
     join(&mut packs, mirror, "objects/pack")?
     let watch = Watch { dir: packs.as_slice(), cap: cap }
     var g = run_git_with(env, &pre, args, "", watch, out, why)?
@@ -418,29 +506,84 @@ pub fn drop_incoming(env: &Env, mirror: []u8) void {
     }
 }
 
+fn push_checked_args(dst: &mut List([]u8), src: [][]u8, why: &mut List(u8)) Abort!bool {
+    for arg in src {
+        if mem.index_of(arg, 0).is_some() {
+            put(why, "invalid git argument (contains NUL byte)")?
+            return Ok(false)
+        }
+        dst.push(arg)?
+    }
+    Ok(true)
+}
+
+fn build_git_argv(pre: [][]u8, args: [][]u8, argv: &mut List([]u8), why: &mut List(u8)) Abort!bool {
+    // Options before the command: objects are checked on fetch (a malformed one is refused),
+    // every fetch writes a watched packfile instead of loose objects, and a stalled http transfer ends after a minute.
+    let fixed: [15][]u8 = [
+        "git",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "transfer.fsckObjects=true",
+        "-c",
+        "transfer.unpackLimit=1",
+        "-c",
+        "fetch.unpackLimit=1",
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=60",
+    ]
+    for opt in fixed { argv.push(opt)? }
+    if not push_checked_args(argv, pre, why)? { return Ok(false) }
+    push_checked_args(argv, args, why)
+}
+
+fn put_git_stderr(why: &mut List(u8), text: []u8) Abort!void {
+    // The last six non-empty lines, stripped, joined with " / ".
+    defer var lines = List([]u8).init(why.alloc)
+    var i: usize = 0
+    while i <= text.len {
+        var j = i
+        while j < text.len and byte(text, j) != 10 { j +%= 1 }
+        lines.push(sub(text, i, j))?
+        i = j +% 1
+    }
+    // `.strip()` of the whole text drops leading/trailing blank lines.
+    var lo: usize = 0
+    var hi = lines.len()
+    while lo < hi and strip(wget(&lines, lo)).len == 0 { lo +%= 1 }
+    while hi > lo and strip(wget(&lines, hi -% 1)).len == 0 { hi -%= 1 }
+    if hi -% lo > 6 { lo = hi -% 6 }
+    var firstw = true
+    var k = lo
+    while k < hi {
+        let l = strip(wget(&lines, k))
+        k +%= 1
+        if l.len == 0 { continue }
+        if not firstw { put(why, " / ")? }
+        firstw = false
+        put_url(why, l)?
+    }
+    Ok()
+}
+
 pub fn run_git_with(
     env: &Env,
-    pre: []u8,
-    args: []u8,
+    pre: [][]u8,
+    args: [][]u8,
     cwd: []u8,
     watch: Watch,
     out: &mut List(u8),
     why: &mut List(u8),
 ) Abort!Git {
-    defer var cmdb = out.new_like()
-    // Options before the command: the objects of a repository are checked on fetch (a malformed one is refused),
-    // and a stalled http transfer ends after a minute.
-    put(&mut cmdb, "git\x00-c\x00gc.auto=0\x00-c\x00core.autocrlf=false\x00")?
-    put(
-        &mut cmdb,
-        "-c\x00transfer.fsckObjects=true\x00-c\x00http.lowSpeedLimit=1000\x00-c\x00http.lowSpeedTime=60\x00",
-    )?
-    put(&mut cmdb, pre)?
-    put(&mut cmdb, args)?
-    defer var envb = out.new_like()
-    git_env(env, &mut envb)?
     defer var argv = List([]u8).init(out.alloc)
-    words(&cmdb, &mut argv)?
+    if not build_git_argv(pre, args, &mut argv, why)? { return Ok(Git.Fail) }
+    defer var envb = out.init_like()
+    git_env(env, &mut envb)?
     defer var envv = List([]u8).init(out.alloc)
     words(&envb, &mut envv)?
     var c = Command.new(&argv)
@@ -453,8 +596,8 @@ pub fn run_git_with(
     // git-remote-https) with it.  On a terminal it stays in charmi's group: Ctrl-C then reaches git and its helpers
     // too (a git in its own group would outlive an interrupted charmi); a timeout there ends git itself.
     c.new_group = not on_terminal()
-    defer var err = out.new_like()
-    let first = sub(args, 0, mem.index_of(args, 0) ?? args.len)
+    defer var err = out.init_like()
+    let first = if args.len > 0 { args[0] } else { "" }
     var result = Git.Ok
     var too_big = false
     var timed_out = false
@@ -513,33 +656,7 @@ pub fn run_git_with(
                 put(why, "`git ")?
                 put(why, first)?
                 put(why, "` failed: ")?
-                // The last six non-empty lines, stripped, joined with " / ".
-                let text = err.as_slice()
-                errdefer var lines = List([]u8).init(out.alloc)
-                var i: usize = 0
-                while i <= text.len {
-                    var j = i
-                    while j < text.len and byte(text, j) != 10 { j +%= 1 }
-                    lines.push(sub(text, i, j))?
-                    i = j +% 1
-                }
-                // `.strip()` of the whole text drops leading/trailing blank lines.
-                var lo: usize = 0
-                var hi = lines.len()
-                while lo < hi and strip(wget(&lines, lo)).len == 0 { lo +%= 1 }
-                while hi > lo and strip(wget(&lines, hi -% 1)).len == 0 { hi -%= 1 }
-                if hi -% lo > 6 { lo = hi -% 6 }
-                var firstw = true
-                var k = lo
-                while k < hi {
-                    let l = strip(wget(&lines, k))
-                    k +%= 1
-                    if l.len == 0 { continue }
-                    if not firstw { put(why, " / ")? }
-                    firstw = false
-                    put_url(why, l)?
-                }
-                lines.deinit()
+                put_git_stderr(why, err.as_slice())?
                 result = Git.Fail
             }
         },
@@ -553,7 +670,7 @@ pub fn run_git_with(
 
 pub fn strip(s: []u8) []u8 { str.trim(s) }
 
-pub fn url_id(url: []u8, out: &mut List(u8)) Abort!void { Ok(pyfmt.sha256_hex(out, url, 16)?) }
+pub fn url_id(url: []u8, out: &mut List(u8)) Abort!void { Ok(numfmt.sha256_hex(out, url, 16)?) }
 
 pub fn mirror_path(cache: []u8, url: []u8, out: &mut List(u8)) Abort!void {
     join(out, cache, "git/db/")?
@@ -572,7 +689,7 @@ pub fn src_path(cache: []u8, name: []u8, commit: []u8, out: &mut List(u8)) Abort
 // at a mirror's `git init` and fetch (the bootstrap's MirrorLock).  The
 // lock goes with the file's `close`.
 pub fn lock_mirror(env: &Env, mirror: []u8, cache: []u8, why: &mut List(u8)) Abort!?fs.File {
-    errdefer var lp = why.new_like()
+    errdefer var lp = why.init_like()
     put(&mut lp, mirror)?
     put(&mut lp, ".lock")?
     var o = fs.OpenOptions.new()
@@ -662,30 +779,38 @@ pub fn update_mirror(
         return Ok(Git.Cache)
     }
     errdefer let lock = lock_mirror(env, &mirror, cache, why)? ?? return Ok(Git.Cache)
-    errdefer var head = mirror.new_like()
+    errdefer var head = mirror.init_like()
     join(&mut head, &mirror, "HEAD")?
     var created = false
-    errdefer var out = mirror.new_like()
-    errdefer var args = mirror.new_like()
+    errdefer var out = mirror.init_like()
     var g = Git.Ok
     if not inputs.isfile_now(env, &head) {
         created = true
-        put(&mut args, "init\x00--bare\x00--quiet\x00")?
-        put(&mut args, &mirror)?
-        put(&mut args, "\x00")?
-        g = run_git(env, &args, "", &mut out, why)?
+        let init_args: [5][]u8 = ["init", "--bare", "--quiet", "--", mirror.as_slice()]
+        g = run_git(env, &init_args, "", &mut out, why)?
     }
     if is_ok(g) {
-        defer var fetch_url = mirror.new_like()
+        defer var fetch_url = mirror.init_like()
         rewrite_git_protocol(env, url, &mut fetch_url)?
-        args.clear()
-        put(&mut args, "fetch\x00--quiet\x00--force\x00--prune\x00--no-tags\x00--\x00")?
-        put(&mut args, &fetch_url)?
-        put(&mut args, "\x00+refs/heads/*:refs/heads/*\x00+refs/tags/*:refs/tags/*\x00")?
-        g = fetch_in_mirror(env, &args, &mirror, &mut out, why)?
+        if not is_valid_url_arg(&fetch_url) {
+            put(why, "invalid repository URL")?
+            g = Git.Fail
+        } else {
+            let fetch_args: [9][]u8 = [
+                "fetch",
+                "--quiet",
+                "--force",
+                "--prune",
+                "--no-tags",
+                "--",
+                fetch_url.as_slice(),
+                "+refs/heads/*:refs/heads/*",
+                "+refs/tags/*:refs/tags/*",
+            ]
+            g = fetch_in_mirror(env, &fetch_args, &mirror, &mut out, why)?
+        }
         if not is_ok(g) and created { remove_tree(env, &mirror)? }
     }
-    args.deinit()
     out.deinit()
     head.deinit()
     let _ = lock.close()
@@ -701,7 +826,7 @@ pub fn existing_mirror(
 ) Abort!Git {
     mirror.clear()
     mirror_path(cache, url, mirror)?
-    errdefer var head = mirror.new_like()
+    errdefer var head = mirror.init_like()
     join(&mut head, &mirror, "HEAD")?
     let ok = inputs.isfile_now(env, &head)
     head.deinit()
@@ -716,18 +841,19 @@ pub fn existing_mirror(
     Ok(Git.Ok)
 }
 
-pub fn git1(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8)) Abort!bool {
-    defer var why = out.new_like()
+pub fn git1(env: &Env, args: [][]u8, cwd: []u8, out: &mut List(u8)) Abort!bool {
+    defer var why = out.init_like()
     let g = run_git_in_mirror(env, args, cwd, out, &mut why)?
     Ok(is_ok(g))
 }
 
 pub fn has_commit(env: &Env, mirror: []u8, commit: []u8) Abort!bool {
-    defer var a = List(u8).init(env.allocator())
+    if not is_valid_commit_sha(commit) { return Ok(false) }
+    defer var spec = List(u8).init(env.allocator())
     defer var o = List(u8).init(env.allocator())
-    put(&mut a, "cat-file\x00-e\x00")?
-    put(&mut a, commit)?
-    put(&mut a, "^{commit}\x00")?
+    put(&mut spec, commit)?
+    put(&mut spec, "^{commit}")?
+    let a: [3][]u8 = ["cat-file", "-e", spec.as_slice()]
     let ok = git1(env, &a, mirror, &mut o)?
     Ok(ok)
 }
@@ -745,25 +871,28 @@ pub fn commit_with_prefix(
     commit: &mut List(u8),
     why: &mut List(u8),
 ) Abort!Git {
-    errdefer var prefix = commit.new_like()
+    if not is_valid_rev_prefix(rev) {
+        commit.clear()
+        return no_commit(why, RefKind.Rev, rev)
+    }
+    errdefer var prefix = commit.init_like()
     lower(rev, &mut prefix)?
-    errdefer var a = commit.new_like()
-    put(&mut a, "rev-parse\x00--disambiguate=")?
-    put(&mut a, &prefix)?
-    put(&mut a, "\x00")?
-    errdefer var out = commit.new_like()
-    if not git1(env, &a, mirror, &mut out)? { out.clear() }
+    errdefer var flag = commit.init_like()
+    put(&mut flag, "--disambiguate=")?
+    put(&mut flag, &prefix)?
+    errdefer var out = commit.init_like()
+    let rev_args: [2][]u8 = ["rev-parse", flag.as_slice()]
+    if not git1(env, &rev_args, mirror, &mut out)? { out.clear() }
     var found: u32 = 0
-    errdefer var o2 = commit.new_like()
+    errdefer var o2 = commit.init_like()
     for line in str.split(&out, b'\n') {
         let cand = str.trim(line)
-        if cand.len != 40 or not mem.starts_with(cand, prefix.as_slice()) { continue }
-        a.clear()
-        put(&mut a, "cat-file\x00-t\x00")?
-        put(&mut a, cand)?
-        put(&mut a, "\x00")?
+        if not is_valid_commit_sha(cand) or not mem.starts_with(cand, prefix.as_slice()) {
+            continue
+        }
+        let cat_args: [3][]u8 = ["cat-file", "-t", cand]
         o2.clear()
-        if not git1(env, &a, mirror, &mut o2)? { continue }
+        if not git1(env, &cat_args, mirror, &mut o2)? { continue }
         if strip(&o2) == "commit" {
             found +%= 1
             if found == 1 { put(commit, cand)? }
@@ -771,7 +900,7 @@ pub fn commit_with_prefix(
     }
     o2.deinit()
     out.deinit()
-    a.deinit()
+    flag.deinit()
     prefix.deinit()
     if found == 0 {
         put(why, "the rev `")?
@@ -784,7 +913,7 @@ pub fn commit_with_prefix(
         put(why, "the rev `")?
         put(why, rev)?
         put(why, "` is ambiguous: ")?
-        pyfmt.fmt_i64(why, found as i64, 10, false, 0, false)?
+        numfmt.fmt_i64(why, found as i64, 10, false, 0, false)?
         put(why, " commits start with it (write more digits)")?
         commit.clear()
         return Ok(Git.Fail)
@@ -822,33 +951,41 @@ pub fn resolve_ref(
     why: &mut List(u8),
 ) Abort!Git {
     commit.clear()
-    defer var a = commit.new_like()
-    defer var o = commit.new_like()
+    defer var spec = commit.init_like()
+    defer var o = commit.init_like()
     if is_rev(kind) {
         let g = commit_with_prefix(env, mirror, value, commit, why)?
         if not is_ok(g) {
             return Ok(g)
         }
     } else {
-        put(&mut a, "rev-parse\x00--verify\x00--quiet\x00")?
-        put(&mut a, match kind { RefKind.Tag => "refs/tags/", _ => "refs/heads/" })?
-        put(&mut a, value)?
-        put(&mut a, "^{commit}\x00")?
-        if not git1(env, &a, mirror, &mut o)? {
+        if not is_valid_ref_name(value) {
+            return no_commit(why, kind, value)
+        }
+        put(&mut spec, match kind { RefKind.Tag => "refs/tags/", _ => "refs/heads/" })?
+        put(&mut spec, value)?
+        put(&mut spec, "^{commit}")?
+        let rev_args: [4][]u8 = ["rev-parse", "--verify", "--quiet", spec.as_slice()]
+        if not git1(env, &rev_args, mirror, &mut o)? {
             return no_commit(why, kind, value)
         }
         put(commit, strip(&o))?
     }
-    if commit.len() != 40 {
+    if not is_valid_commit_sha(&commit) {
         return no_commit(why, kind, value)
     }
     if is_rev(kind) {
-        a.clear()
         o.clear()
-        put(&mut a, "for-each-ref\x00--count=1\x00--format=%(refname)\x00--contains\x00")?
-        put(&mut a, &commit)?
-        put(&mut a, "\x00refs/heads\x00refs/tags\x00")?
-        let g = run_git_in_mirror(env, &a, mirror, &mut o, why)?
+        let fer_args: [7][]u8 = [
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            commit.as_slice(),
+            "refs/heads",
+            "refs/tags",
+        ]
+        let g = run_git_in_mirror(env, &fer_args, mirror, &mut o, why)?
         if not is_ok(g) {
             return Ok(g)
         }

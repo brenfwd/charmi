@@ -20,12 +20,41 @@
   `Task` (not a future).  Use `spawn` where a failed spawn must be seen, or
   where the closure must not wait for `join()`: tasks that wait on each
   other, or on a later spawn, would run one after the other, or block.
-* `thread.Scope.init(alloc)` makes a linear scope; `s.spawn(stack_size,
+* `thread.scope(alloc, fn |&data, &total| (g) { .. })` runs the body, then
+  waits for every thread it started with `g.spawn(fn |part, &total| () {
+  .. })`: the common way to run threads that borrow.  `spawn` cannot fail
+  (a thread that cannot start runs on the caller), the stack is
+  `thread.GROUP_STACK` (1 MiB; `g.spawn_sized(stack_size, f)` for another),
+  and the body's result is the call's.  What a thread borrows stays
+  borrowed until the scope ends (B0002), and a thread cannot borrow a local
+  of the body (B0101).  `g.cancel()` sets the scope's `sync.Cancel` signal,
+  which the threads watch through `let stop = g.cancel_signal()`
+  (`stop.is_cancelled()`, `stop.wait()`, `while stop.sleep(d) { .. }`, a
+  `select` arm); the scope still waits for them.  A scope's thread may
+  capture `g` and start more threads in it.  A scope's thread returns
+  `void`: collect results in an `Atomic`, a `Mutex` or a channel (or use
+  `Scope.spawn`, whose handle's `join()` gives the result).  The body
+  should capture only what its threads borrow: a thread that borrows
+  through the body's captures is checked against all of them, so a
+  captured `env.allocator()` view (not `Sync`) is refused (C0005; pass the
+  allocator as `scope`'s argument instead; decision structured-concurrency
+  says why the check is body-wide).
+* `thread.try_scope(E, alloc, fn |paths, &total| (g) { .. })` is `scope` for
+  threads that can fail: `g.spawn(fn |p, &total| () { use(fetch(p)?) })`
+  takes a closure returning `E!T` (its `?` errors convert to `E`) or `void`.
+  The first error cancels the scope (`g.cancel_signal()` fires) and is the
+  call's result once every thread has ended; else the body's result as an
+  `E!T` (a body using `?` gives its own).  `E` is free: later errors are
+  dropped (docs/by-example/61-fallible-scopes).
+* `thread.Scope.init(alloc)` makes a linear scope (the lower level); `s.spawn(stack_size,
   closure)` starts a scoped thread whose closure may borrow from the
   enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
   `ScopedHandle(R)` keeps those borrows alive until `join`.  Join every
   handle, then `s.close()`.
 * `thread.available_parallelism()` and `thread.yield_now()`.
+* `Mutex(T)` and `RwLock(T)` are disposable when `T` is (`DISPOSABLE = true`) or has a `deinit(self: Self) void`
+  and no `DISPOSABLE`: `deinit` releases the value, so a struct holding one gets the derived `deinit` (spec 4.9).
+  An explicit `DISPOSABLE = false` in `T` still refuses; take the value with `into_inner()`.
 
 `Send` and `Sync` are not written on a type: the compiler computes them
 from its fields (raw pointers and `dyn` views are neither, a linear type is
@@ -107,11 +136,44 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   }
   msg.deinit()
   ```
+* `Watch(T)`: the latest value of a copyable `T` that any number of fibers
+  and threads wait on for a change (Go's `sync.Cond` with the value, Tokio's
+  `watch`).  `Watch(T).init(x)`; `w.set(x)`, `w.update(f)` (in place, under
+  its lock), `w.touch()` (a change with no new value) wake every waiter;
+  `w.get()`, `w.version()`, `w.seal()` (the end, as a channel's).  A waiter is a copyable view,
+  `var sub = w.subscribe()`: `sub.recv()` waits for a change made since it
+  last looked and gives the newest value, so changes made while it was busy
+  wake it once (it never queues); `try_recv`, `recv_timeout`, `recv_until`,
+  `sub.get()` (a look that does not count as seen), `sub.has_changed()`,
+  `for v in &mut sub` until `seal`.  A view is a `select` arm:
+  `let v = sub.recv() => ..`, `sub.closed() => ..`.  `Notify` is the same
+  with no value: `n.notify()` wakes every `n.subscribe()` view (a database
+  commit: `sqlite.Conn.commits()`).
+
+  ```charmi
+  var count = Watch(u64).init(0)
+  defer count.deinit()
+  var sub = count.subscribe()
+  count.set(1)                       // any fiber or thread
+  count.update(fn (n: &mut u64) { *n +%= 1 })
+  let now = sub.recv()?              // 2: both changes, one wake-up
+  ```
+
+  A server's SSE stream waits on one with `sse.wait(&mut sub)`, which also
+  ends at once on shutdown ([HTTP](29-http.md)).
+* `Cancel`: a free, copyable "stop now" signal for any number of fibers and
+  threads, a view of a `Channel(u8)` that is only sealed: `Cancel.of(&ch)`,
+  `c.cancel()`, `c.is_cancelled()`, `c.wait()`, `while c.sleep(d) { .. }`
+  (false at once on cancel), `c.closed() => ..` as a `select` arm (T0807
+  wants its receive arm beside it: `let _ = c.recv() => {}`, never chosen), and
+  `c.wait_change(&mut sub)` (a watch's next value, or `WaitError.Cancelled`).
+  std.http's shutdown signal (`req.stop()`, `http.Stop`) is one.
 
 The locks sleep through std.sys's `futex_wait` / `futex_wake`: on Linux a
 parking lot of POSIX mutexes and condition variables (no raw system call), on macOS its address waits;
 the process allocator behind `env.allocator()` is thread-safe (the
 platform's `malloc`, or under `--leak-check` a Gpa with one heap and lock
 per thread, up to 16), so every thread may allocate from it.  See examples/37_threads.charmi and
-examples/38_sync_channel.charmi.
+examples/38_sync_channel.charmi; `Watch` with many waiters and in a `select`:
+tests/run/sync_watch.charmi.
 

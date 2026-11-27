@@ -219,8 +219,61 @@ def std_module_files(argv: list[str]) -> list[str]:
         if name not in known:
             close = difflib.get_close_matches(name, known, n=STD_MODULE_SUGGESTIONS, cutoff=0.5)
             raise TestModuleError(f"x test: no std module {name}" + (f"; closest: {' '.join(close)}" if close else ""))
-        files.append("std/" + name.removeprefix("std.").replace(".", "/") + ".charmi")
+        files += std_test_files(name)
     return files
+
+
+def has_in_file_tests(path: str) -> bool:
+    try:
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return IN_FILE_TEST.search(f.read()) is not None
+    except OSError:
+        return True  # charmc reports the missing file
+
+
+def std_test_files(name: str) -> list[str]:
+    """The files `charmc test` takes for std module `name`: its own file, plus the files of its sibling directory
+    when the module is a facade (std/db/sqlite.charmi over std/db/sqlite/*.charmi) with no test blocks of its own."""
+    stem = "std/" + name.removeprefix("std.").replace(".", "/")
+    own = stem + ".charmi"
+    if has_in_file_tests(own) or not os.path.isdir(os.path.join(ROOT, stem)):
+        return [own]
+    nested = glob.glob(os.path.join(ROOT, stem, "**", "*.charmi"), recursive=True)
+    return sorted(f for f in (os.path.relpath(n, ROOT) for n in nested) if has_in_file_tests(f)) or [own]
+
+
+def charmc_module_path(name: str) -> str | None:
+    """`tools.debpkg` -> `charmc/src/tools/debpkg.charmi` when that file exists, else None."""
+    if not BARE_NAME.match(name) or name.startswith(("std.", "pkg.", "tests.")):
+        return None
+    path = "charmc/src/" + name.replace(".", "/") + ".charmi"
+    return path if os.path.isfile(os.path.join(ROOT, path)) else None
+
+
+PKG_DIR = "pkg"
+
+
+def is_pkg_target(arg: str) -> bool:
+    """Whether `arg` names a first-party package (pkg/): `pkg/web`, `pkg/web/src/oidc.charmi`, `pkg.web`, `pkg.web.oidc`."""
+    if arg.startswith(PKG_DIR + "/"):
+        return arg.rstrip("/").endswith(".charmi") or "." not in arg
+    return arg.startswith(PKG_DIR + ".") and bool(BARE_NAME.match(arg))
+
+
+def pkg_target_path(arg: str) -> str:
+    """The path `charmc test` takes for a pkg target: a package directory or one of its source files.  `pkg.P.M` is
+    `pkg/P/src/M.charmi` (nested `pkg.P.a.b` is `pkg/P/src/a/b.charmi`); TestModuleError when nothing exists there."""
+    if "/" in arg:
+        candidates = [arg.rstrip("/")]
+    else:
+        package, *rest = arg.split(".")[1:]
+        base = f"{PKG_DIR}/{package}"
+        module = "/".join(rest)
+        candidates = [f"{base}/src/{module}.charmi", f"{base}/{module}.charmi"] if rest else [base]
+    for candidate in candidates:
+        if os.path.exists(os.path.join(ROOT, candidate)):
+            return candidate
+    raise TestModuleError(f"x test: no package module {arg} (looked for {', '.join(candidates)})")
 
 
 def llvm_link_words() -> list[str]:
@@ -231,7 +284,7 @@ def llvm_link_words() -> list[str]:
     return out.stdout.split()
 
 
-KIND_CHARMC, KIND_STD, KIND_UNITTEST, KIND_CORPUS = "charmc", "std", "unittest", "corpus"
+KIND_CHARMC, KIND_STD, KIND_PKG, KIND_UNITTEST, KIND_CORPUS = "charmc", "std", "pkg", "unittest", "corpus"
 CORPUS_VALUE_FLAGS = ("-j", "--jobs", "--compiler", "--timeout", "--compile-timeout", "--variants", "--also-variants",
                       "--cache-twice-remote")  # run_tests.py flags whose value is the next argument
 CORPUS_MANIFEST = "charmi.toml"  # a directory holding one is one package test (run_tests.py's discover)
@@ -307,6 +360,8 @@ def target_kind(arg: str) -> str:
         return KIND_CHARMC
     if std_module_name(arg):
         return KIND_STD
+    if is_pkg_target(arg):
+        return KIND_PKG
     if names_a_test_module(arg) or arg in UNITTEST_FLAGS:
         return KIND_UNITTEST
     return KIND_CORPUS  # a corpus name, path or run_tests.py flag
@@ -329,8 +384,16 @@ def split_test_targets(argv: list[str]) -> dict[str, list[str]]:
             value = next(args, None)
             if value is None:
                 raise TestModuleError("x test: -k needs a pattern")
-            patterns.append(value)
             following_k = True
+            if (path := charmc_module_path(value)):
+                groups.setdefault(KIND_CHARMC, []).append(path)
+            elif names_a_test_module(value) and unittest_module_file(value):
+                groups.setdefault(KIND_UNITTEST, []).append(value)  # `-k tests.unit.test_x` names the module
+            else:
+                patterns.append(value)
+            continue
+        if (path := charmc_module_path(arg)) and not names_a_test_module(arg):
+            groups.setdefault(KIND_CHARMC, []).append(path)  # `tools.debpkg`, `-k tools.debpkg` too
             continue
         kind = target_kind(arg)
         if following_k and kind == KIND_CORPUS and not arg.startswith("-"):
@@ -365,22 +428,25 @@ def unmatched_targets(groups: dict[str, list[str]]) -> list[str]:
         value = next(corpus, None) if flag == "-k" or flag in CORPUS_VALUE_FLAGS else None
         if flag == "-k" and value is not None and not matches_a_corpus_test(value):
             unmatched.append(f"-k {value}")
-    for kind in (KIND_STD, KIND_CHARMC):
+    for kind in (KIND_STD, KIND_PKG, KIND_CHARMC):
         for arg in groups.get(kind, []):
-            if kind == KIND_STD:
+            if kind == KIND_PKG:
                 try:
-                    [path] = std_module_files([arg])
+                    path = pkg_target_path(arg)
+                except TestModuleError:
+                    unmatched.append(arg)
+                    continue
+                if os.path.isdir(os.path.join(ROOT, path)):
+                    continue  # a package directory: charmc test finds its blocks
+            elif kind == KIND_STD:
+                try:
+                    path = std_module_files([arg])[0]
                 except TestModuleError:
                     unmatched.append(arg)  # no such std module: it selects no test
                     continue
             else:
                 path = arg
-            try:
-                with open(os.path.join(ROOT, path), encoding="utf-8") as f:
-                    has_tests = IN_FILE_TEST.search(f.read()) is not None
-            except OSError:
-                has_tests = True  # charmc reports the missing file
-            if not has_tests:
+            if not has_in_file_tests(path):
                 unmatched.append(arg)
     return unmatched
 
@@ -392,6 +458,9 @@ def test_group_plan(kind: str, argv: list[str]) -> tuple[str, list[str]]:
     if kind == KIND_STD:
         files = std_module_files(argv)
         return "charmc test " + " ".join(files), [os.environ.get("CHARMC", "charmc"), "test", *files]
+    if kind == KIND_PKG:
+        paths = [pkg_target_path(a) for a in argv]
+        return "charmc test " + " ".join(paths), [os.environ.get("CHARMC", "charmc"), "test", *paths]
     if kind == KIND_UNITTEST:
         arguments = unittest_arguments(argv)
         if arguments is None:
@@ -425,8 +494,17 @@ def run_test_groups(plans: list[tuple[str, list[str]]], targets: dict[str, list[
     return max((code for _, code in results), default=0)
 
 
+def offload_test(argv: list[str], groups: dict[str, list[str]]) -> int | None:
+    """The exit code of `./x test ARGV` run on machost (tools/xcli/remote.py), None to run it here."""
+    from xcli import remote
+
+    return remote.maybe_offload(argv, groups)
+
+
 def cmd_test(argv: list[str]) -> int:
     os.chdir(ROOT)
+    raw_argv = argv
+    argv = [a for a in argv if a not in ("--local", "--remote")]
     os.environ.setdefault("CHARMI_TIMEOUT_SCALE", GATE_TIMEOUT_SCALE)  # the gate's timeout margins (tools/coord/gate.sh)
     if not argv:
         return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
@@ -444,8 +522,11 @@ def cmd_test(argv: list[str]) -> int:
         for _, (line, _command) in plans:
             print(line)
         return 0
+    offloaded = offload_test(raw_argv, groups)
+    if offloaded is not None:
+        return offloaded
     ensure_test_charmc()  # sets CHARMC, which the commands above read at run time
-    commands = [(kind, [os.environ["CHARMC"], *command[1:]] if kind in (KIND_CHARMC, KIND_STD) else command)
+    commands = [(kind, [os.environ["CHARMC"], *command[1:]] if kind in (KIND_CHARMC, KIND_STD, KIND_PKG) else command)
                 for kind, (_line, command) in plans]
     if len(commands) == 1 and commands[0][0] != KIND_UNITTEST:  # one runner: it takes over this process
         kind, command = commands[0]

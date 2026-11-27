@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from tests import compiler
-from tests.procs import performance
+from tests.procs import instructions_of, performance
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -93,7 +93,7 @@ class StringMatchPerf(unittest.TestCase):
     def test_keyword_match_is_not_slower_than_eql_chain(self) -> None:
         tmp = tempfile.mkdtemp(prefix="charmi-matchstr-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        times = {}
+        times: dict[str, int] = {}  # user-mode instructions per mode
         for mode in ("kw_match", "kw_eql"):
             src = os.path.join(tmp, mode + ".charmi")
             with open(src, "w", encoding="utf-8") as fh:
@@ -102,17 +102,10 @@ class StringMatchPerf(unittest.TestCase):
             r = subprocess.run([*compiler.command(), "build", src, "-O2", "-o", exe], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stderr)
-            best = None
-            for _ in range(3):
-                before = os.times()
-                r = subprocess.run([exe], capture_output=True, text=True, timeout=120)
-                after = os.times()
-                self.assertEqual(r.returncode, 0, r.stderr)
-                t = (after.children_user - before.children_user) + (after.children_system - before.children_system)
-                best = t if best is None else min(best, t)
-            times[mode] = best
+            r, times[mode] = instructions_of([exe], capture_output=True, text=True, timeout=1200)
+            self.assertEqual(r.returncode, 0, r.stderr)
         # the same comparisons in the same order: allow timer noise only
-        self.assertLessEqual(times["kw_match"], times["kw_eql"] * 1.1 + 0.05, times)
+        self.assertLessEqual(times["kw_match"], times["kw_eql"] * 1.1, times)
 
 
 if __name__ == "__main__":

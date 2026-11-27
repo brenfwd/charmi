@@ -1,0 +1,302 @@
+// std.http.options: what a server allows its clients (`http.Options`), how it turns them away past a limit, and
+// the request guard every request passes before its handler (docs/decisions/unassigned/http-request-guard.md):
+//
+// - Host: a browser sends the name it looked up, so a DNS-rebinding page (the attacker's name, re-pointed at
+//   127.0.0.1 or a LAN address) arrives with the attacker's name.  Only IP literals, `localhost` and `*.localhost`
+//   pass by default; `Options.hosts` adds the app's own names.  421 otherwise.
+// - Cross-origin writes: a method other than GET, HEAD or OPTIONS from another site's page (CSRF) is 403:
+//   `Sec-Fetch-Site` must be `same-origin` or `none`; without it, an `Origin` must name the request's own Host;
+//   with neither (curl, a server) it passes, as in Go's `http.CrossOriginProtection`.
+
+import std.ascii
+import std.http.parse.Head
+import std.http.parse.Limits
+import std.mem
+import std.net.Ipv4Addr
+import std.net.Ipv6Addr
+import std.os
+import std.sync.Atomic
+import std.testing
+import std.time.Duration
+
+/// How many `Options.host` / `Options.hosts` calls add names (each adds one list, kept without allocating).
+pub const MAX_HOST_LISTS: usize = 8
+
+/// How a server treats its clients.
+pub const Options = struct {
+    /// Request size limits (`Limits.standard()`: 8 KiB request line, 64 fields, 16 KiB of fields, 1 MiB body).
+    pub limits: Limits,
+    /// The longest wait for the next bytes of a request, or for the socket to take a response's: a client slower
+    /// than this between two bytes is cut off.
+    pub read_timeout: Duration,
+    /// The longest a kept-alive connection waits for its next request.
+    pub idle_timeout: Duration,
+    /// The longest a whole request head may take, from its first byte: a client that trickles one (slowloris)
+    /// gets 408 and is closed, however fast each byte comes.
+    pub head_timeout: Duration,
+    /// The most connections open at once.  One more is answered 503 with `Retry-After` and closed at once.  Keep it
+    /// under the process's file limit (`ulimit -n`, often 1024).
+    pub max_connections: usize,
+    /// The most streamed responses (`res.stream`, `res.sse`, a `web.Live` or `/_web/reload` stream) open at once.
+    /// One more is turned away when it starts: an SSE stream gets 200 with `retry:` and no event (a browser's
+    /// `EventSource` reconnects later; it gives up for good on a 503), any other stream 503 with `Retry-After`.
+    /// Keep it under `max_connections`, so that ordinary requests still get in while the streams are full.
+    pub max_streams: usize,
+    /// The lists of host names the server answers to besides IP literals, `localhost` and `*.localhost`: exact
+    /// names (`fridge.example`) and `*.suffix` patterns (`*.ts.net`: any name under it, not `ts.net` itself).  Add
+    /// to them with `host(..)` and `hosts(..)`; the first `host_list_count` are used.
+    pub host_lists: [MAX_HOST_LISTS][][]u8,
+    /// How many of `host_lists` are filled.
+    pub host_list_count: usize,
+    /// Whether a `host` or `hosts` call came after `MAX_HOST_LISTS` (its names were not added).
+    pub host_lists_full: bool,
+    /// Whether the Host header is checked at all (`any_host()` turns it off).
+    pub check_host: bool,
+    /// Whether cross-origin writes are refused for every route (`cross_origin()` turns it off; a route of its own:
+    /// `http.post(..).cross_origin()`).
+    pub check_origin: bool,
+
+    /// The standard limits; 30 s between bytes, 60 s idle, 20 s for a head; 512 connections, 256 of them streams;
+    /// only IP literals and localhost names as Host; cross-origin writes refused.
+    pub fn default() Options {
+        Options {
+            limits: Limits.standard(),
+            read_timeout: Duration.from_secs(30),
+            idle_timeout: Duration.from_secs(60),
+            head_timeout: Duration.from_secs(20),
+            max_connections: 512,
+            max_streams: 256,
+            host_lists: [&[]] ** MAX_HOST_LISTS,
+            host_list_count: 0,
+            host_lists_full: false,
+            check_host: true,
+            check_origin: true
+        }
+    }
+
+    /// These options answering to `names` too, besides IP literals, localhost and the names added before: exact
+    /// names and `*.suffix` patterns, ASCII case ignored, any port.  Each call adds to the list, so a fixed name and
+    /// a setting combine with no list of your own: `http.Options.default().host("*.ts.net").hosts(settings.hosts)`.
+    /// Behind a reverse proxy, these are the public names: the proxy passes the browser's Host on (Caddy does;
+    /// nginx needs `proxy_set_header Host $host`).  `X-Forwarded-Host` is never read.  Up to `MAX_HOST_LISTS`
+    /// calls of `host` and `hosts` add names; later ones add none (those names get 421, and the refusal says why).
+    pub fn hosts(self: Self, names: [][]u8) Options {
+        var o = self
+        let k = o.host_list_count
+        if k < MAX_HOST_LISTS {
+            o.host_lists[k] = names
+            o.host_list_count = k + 1
+        } else {
+            o.host_lists_full = true
+        }
+        o
+    }
+
+    /// These options answering to `name` too (an exact name or a `*.suffix` pattern), besides the names added
+    /// before: `http.Options.default().host("*.ts.net").host("fridge.example")`.
+    pub fn host(self: Self, comptime name: []u8) Options {
+        const ONE: [][]u8 = &[name]
+        self.hosts(ONE)
+    }
+
+    /// These options answering to any Host: for a server that is reached only through a proxy that checks it, or
+    /// one whose every route is public and stateless.  It turns off the DNS-rebinding defense.
+    pub fn any_host(self: Self) Options {
+        var o = self
+        o.check_host = false
+        o
+    }
+
+    /// These options letting other sites' pages send writes to every route (a public cross-origin API, with its
+    /// own authentication).  One route of its own: `http.post("/hook", hook).cross_origin()`.
+    pub fn cross_origin(self: Self) Options {
+        var o = self
+        o.check_origin = false
+        o
+    }
+}
+
+// ---- the request guard ---------------------------------------------------------------------------------------
+
+/// The host name of a Host header or an Origin's authority: without the port and one trailing dot; an IPv6
+/// literal keeps its brackets.
+pub(package) fn host_name(authority: []u8) []u8 {
+    var name = authority
+    if mem.last_index_of(u8, authority, b':') is Some(colon) {
+        let in_brackets = match mem.last_index_of(u8, authority, b']') {
+            Some(close) => close > colon,
+            None => false,
+        }
+        if not in_brackets { name = authority.slice(0, colon) ?? authority }
+    }
+    if mem.ends_with(u8, name, ".") { name = name.slice(0, name.len -% 1) ?? name }
+    name
+}
+
+/// An IP literal: no DNS answer can rebind it.
+fn is_ip_literal(name: []u8) bool {
+    if mem.starts_with(u8, name, "[") and mem.ends_with(u8, name, "]") {
+        return Ipv6Addr.parse(name.slice(1, name.len -% 1) ?? "").is_some()
+    }
+    Ipv4Addr.parse(name).is_some()
+}
+
+/// Whether `name` is `pattern`, or under it for a `*.suffix` pattern, ASCII case ignored.
+fn host_matches(pattern: []u8, name: []u8) bool {
+    if mem.starts_with(u8, pattern, "*.") {
+        let suffix = pattern.slice(1, pattern.len) ?? return false  // ".ts.net"
+        if name.len <= suffix.len { return false }
+        let tail = name.slice(name.len -% suffix.len, name.len) ?? return false
+        return ascii.eq_ignore_case(tail, suffix)
+    }
+    ascii.eq_ignore_case(pattern, name)
+}
+
+/// Whether a request with this Host header is for this server.  A request without one (HTTP/1.0, a raw tool) is:
+/// a browser always sends it.
+pub(package) fn host_allowed(opts: &Options, host: ?[]u8) bool {
+    if not opts.check_host { return true }
+    let name = host_name(host ?? return true)
+    if is_ip_literal(name) or host_matches("localhost", name) or host_matches("*.localhost", name) {
+        return true
+    }
+    for names in opts.host_lists.slice(0, opts.host_list_count) ?? &[] {
+        for pattern in names {
+            if host_matches(pattern, name) { return true }
+        }
+    }
+    false
+}
+
+/// A method that changes nothing (RFC 9110 9.2.1): never refused as cross-origin.
+fn is_safe_method(method: []u8) bool { method == "GET" or method == "HEAD" or method == "OPTIONS" }
+
+/// Whether a request is a write sent by another site's page: `Sec-Fetch-Site` other than `same-origin` or `none`
+/// (typed, bookmarked); a browser without it, an `Origin` whose authority is not the Host.  Neither header: not a
+/// browser's cross-origin request (curl, another server), so it passes.
+pub(package) fn is_cross_origin_write(head: &Head) bool {
+    if is_safe_method(head.method) { return false }
+    if head.header("sec-fetch-site") is Some(site) {
+        return site != "same-origin" and site != "none"
+    }
+    let origin = head.header("origin") ?? return false
+    let start = mem.index_of_slice(origin, "://") ?? return true  // `null` (a sandboxed or file page) and junk
+    let authority = origin.slice(start +% 3, origin.len) ?? return true
+    not ascii.eq_ignore_case(authority, head.header("host") ?? "")
+}
+
+/// The server-wide part of the guard its connections share: whether the hint for a refused Host was printed
+/// (once per server, on fd 2, as `pipe.TapStderr` does: a diagnostic, not the program's output).
+pub(package) const Guard = struct {
+    warned: Atomic(bool),
+
+    pub fn init() Guard { Guard { warned: Atomic(bool).init(false) } }
+
+    /// Prints, the first time only, why a Host was refused and how to allow it.
+    pub fn refused_host(self: &Self, host: []u8, lists_full: bool) void {
+        if self.warned.swap(true, .AcqRel) { return }
+        let name = host_name(host)
+        let parts = [
+            "std.http: refused Host `",
+            host,
+            "` (421): only IP addresses and localhost by default (DNS rebinding).  help: answer to it with `http.Options.default().hosts(&[\"",
+            name,
+            "\"])`\n",
+        ]
+        for part in parts { let _ = os.write_fd(2, part) }
+        if lists_full {
+            let _ = os.write_fd(
+                2,
+                "std.http: more than 8 `Options.host`/`hosts` calls: the later ones added no names; pass one list to `hosts(..)`\n",
+            )
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Guard { warned } = self
+        warned.deinit()
+    }
+}
+
+/// The Host check alone, for a test: the default options, with `names` allowed.
+fn allows(names: [][]u8, host: []u8) bool {
+    let opts = Options.default().hosts(names)
+    host_allowed(&opts, Some(host))
+}
+
+test "Host: IP literals and localhost pass by default; another name only when listed" {
+    testing.expect(allows(&[], "127.0.0.1:8080"))?
+    testing.expect(allows(&[], "[::1]:8080"))?
+    testing.expect(allows(&[], "[::1]"))?
+    testing.expect(allows(&[], "192.168.1.20"))?
+    testing.expect(allows(&[], "localhost:3000"))?
+    testing.expect(allows(&[], "LocalHost."))?
+    testing.expect(allows(&[], "app.localhost:3000"))?
+    testing.expect(not allows(&[], "evil.example"))?
+    testing.expect(not allows(&[], "localhost.evil.example"))?
+    testing.expect(not allows(&[], "127.0.0.1.evil.example"))?
+    testing.expect(not allows(&[], "fridge.ts.net"))?
+    let mine: [2][]u8 = ["fridge.example", "*.ts.net"]
+    testing.expect(allows(&mine, "Fridge.Example:443"))?
+    testing.expect(allows(&mine, "box.tail1234.ts.net"))?
+    testing.expect(not allows(&mine, "ts.net"))?
+    testing.expect(not allows(&mine, "evilts.net"))?
+    testing.expect(not allows(&mine, "fridge.example.evil"))?
+    let anything = Options.default().any_host()
+    testing.expect(host_allowed(&anything, Some("evil.example")))?
+    testing.expect(host_allowed(&Options.default(), None))?
+}
+
+test "Host: host and hosts add to the names, so a fixed name and a setting combine" {
+    let setting: [2][]u8 = ["fridge.example", "pantry.example"]
+    let opts = Options.default().host("*.ts.net").hosts(&setting).host("cellar.example")
+    testing.expect(host_allowed(&opts, Some("box.tail1234.ts.net")))?
+    testing.expect(host_allowed(&opts, Some("fridge.example")))?
+    testing.expect(host_allowed(&opts, Some("pantry.example:8080")))?
+    testing.expect(host_allowed(&opts, Some("cellar.example")))?
+    testing.expect(not host_allowed(&opts, Some("evil.example")))?
+    testing.expect(not opts.host_lists_full)?
+    // past MAX_HOST_LISTS a call adds nothing (fail closed) and is remembered for the refusal's hint
+    var many = Options.default()
+    for _ in 0..MAX_HOST_LISTS { many = many.host("a.example") }
+    let full = many.host("late.example")
+    testing.expect(host_allowed(&full, Some("a.example")))?
+    testing.expect(not host_allowed(&full, Some("late.example")))?
+    testing.expect(full.host_lists_full)?
+}
+
+/// How long a client turned away (`Options.max_connections`, `Options.max_streams`) is asked to wait: the
+/// `Retry-After` of a 503, the `retry:` of an SSE stream.
+pub const BUSY_RETRY_MS: u32 = 5000
+
+// A connection past `Options.max_connections`, answered before its request is read.
+pub(package) const BUSY_RESPONSE: []u8 =
+    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+// The body of an SSE stream past `Options.max_streams`: reconnect after `BUSY_RETRY_MS`.
+pub(package) const BUSY_SSE_BODY: []u8 = "retry: 5000\n\n"
+
+// The `Retry-After` of a stream past `Options.max_streams`, in seconds.
+pub(package) const BUSY_RETRY_AFTER: []u8 = "5"
+
+// The streams a server has open, under `Options.max_streams`.
+pub(package) const StreamSlots = struct {
+    open: Atomic(usize),
+    max: usize,
+
+    pub fn init(max: usize) StreamSlots { StreamSlots { open: Atomic(usize).init(0), max: max } }
+
+    // Takes a slot: false when all are taken.
+    pub fn take(self: &Self) bool {
+        if self.open.fetch_add(1, .AcqRel) < self.max { return true }
+        _ = self.open.fetch_sub(1, .AcqRel)
+        false
+    }
+
+    pub fn give_back(self: &Self) void { _ = self.open.fetch_sub(1, .AcqRel) }
+
+    pub fn deinit(self: Self) void {
+        let StreamSlots { open, max } = self
+        open.deinit()
+    }
+}

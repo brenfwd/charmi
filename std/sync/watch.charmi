@@ -1,0 +1,337 @@
+// std.sync.watch: `Watch(T)`, the latest value of a `T` and a change counter, broadcast to every fiber or thread
+// that waits on it (`Watcher`); `Notify`, a broadcast with no value.
+//
+// A waiter is a `Watcher` view that remembers the version it saw last.  `set` stores a value, counts a change and
+// wakes every listed waiter at once; a waiter that wakes takes the newest value and version, so changes made while it
+// was busy coalesce into one wake-up (a waiter never queues).  Waiting is the channels' own machinery (`Waiter`,
+// `WaitList`, the `select` runtime): a fiber parks, a thread blocks, and a `Watcher` is a `select` arm.
+
+import std.sync.Waiter
+import std.sync.channels.RecvError
+import std.sync.channels.Select
+import std.sync.wait.NEVER
+import std.sync.wait.NOW
+import std.sync.wait.WaitList
+import std.sync.wait.after
+import std.sync.wait.deadline_at
+import std.sys
+import std.time.Duration
+import std.time.Instant
+
+/// The latest value of a `T` (a copyable value: a count, a small struct, an id) that any number of fibers and
+/// threads wait on for a change:
+///
+///     var count = Watch(u64).init(0)
+///     defer count.deinit()
+///     var sub = count.subscribe()            // a view: what it has seen
+///     count.set(1)                           // any fiber or thread
+///     let now = sub.recv()?                  // 1: waits for a change, then takes the newest value
+///
+/// Every waiter wakes on a change, and changes made while a waiter was busy reach it as one (it sees the newest
+/// value, never a queue).  `seal()` ends it: waiters get the changes they missed, then `Closed`.  Shared by
+/// borrowing, as a `Mutex` (a `thread.Scope`, or a server's state).
+pub fn Watch(comptime T: type) type {
+    comptime if not T.copyable {
+        @compile_error("Watch(T) hands out copies of its value; T must be copyable (T.copyable)")
+    }
+    linear struct {
+        lock: u32,
+        value: T,
+        version: u64,
+        closed: bool,
+        waiters: WaitList,
+
+        const Self = @This()
+
+        /// A watch holding `x` (version 0).
+        pub fn init(x: T) Self {
+            Self { lock: 0, value: x, version: 0, closed: false, waiters: WaitList.empty() }
+        }
+
+        /// The current value.
+        pub fn get(self: &Self) T {
+            self.enter()
+            // SAFETY: under the lock.
+            let v = unsafe { self.state() }.value
+            self.leave()
+            v
+        }
+
+        /// How many changes it has had (`set`, `update`, `touch`).
+        pub fn version(self: &Self) u64 {
+            self.enter()
+            // SAFETY: under the lock.
+            let n = unsafe { self.state() }.version
+            self.leave()
+            n
+        }
+
+        /// Stores `x` and wakes every waiter.
+        pub fn set(self: &Self, x: T) void {
+            self.enter()
+            // SAFETY: under the lock.
+            unsafe { self.state() }.value = x
+            self.changed_locked()
+            self.leave()
+        }
+
+        /// Changes the value in place with `f` (under the watch's lock: keep it short), then wakes every waiter:
+        /// `count.update(fn (n: &mut u64) { *n += 1 })`.  Returns what `f` returns.
+        pub fn update(self: &Self, comptime F: fn(&mut T) _, f: F) F.result {
+            self.enter()
+            // SAFETY: under the lock.
+            let r = f(&mut unsafe { self.state() }.value)
+            self.changed_locked()
+            self.leave()
+            r
+        }
+
+        /// Counts a change without a new value (the watched thing changed elsewhere): every waiter wakes.
+        pub fn touch(self: &Self) void {
+            self.enter()
+            self.changed_locked()
+            self.leave()
+        }
+
+        /// Ends it: every waiter wakes, and once it has seen the last change, its waits are `Closed`.
+        pub fn seal(self: &Self) void {
+            self.enter()
+            // SAFETY: under the lock.
+            let st = unsafe { self.state() }
+            st.closed = true
+            // SAFETY: under the lock.
+            unsafe { st.waiters.wake_all() }
+            self.leave()
+        }
+
+        /// A waiting view that has seen the current version: its first `recv` waits for the next change.
+        pub fn subscribe(self: &Self) Watcher(T) {
+            Watcher(T) { w: self, seen: self.version() }
+        }
+
+        pub fn deinit(self: Self) void {
+            let Self { lock: _, value: _, version: _, closed: _, waiters: _ } = self
+        }
+
+        // -- the waiting side (`Watcher`, `WatchArm`) --
+
+        // The newest value and its version if `seen` is old; `Closed` once closed with nothing new; `Empty` else.
+        // Under the lock.
+        fn look_locked(self: &Self, seen: u64) RecvError!(T, u64) {
+            // SAFETY: the caller holds the lock.
+            let st = unsafe { self.state() }
+            if st.version != seen { return Ok((st.value, st.version)) }
+            if st.closed { return Err(RecvError.Closed) }
+            Err(RecvError.Empty)
+        }
+
+        fn changed_locked(self: &Self) void {
+            // SAFETY: the caller holds the lock.
+            unsafe {
+                let st = self.state()
+                st.version +%= 1
+                st.waiters.wake_all()
+            }
+        }
+
+        // The mutable state; only under the lock.
+        // SAFETY: the caller holds the lock (or owns the watch)
+        unsafe fn state(self: &Self) &mut Self {
+            // SAFETY: the caller's guarantee: no other thread touches the fields until it unlocks.
+            unsafe { &mut *@bit_cast(*mut Self, self as *Self) }
+        }
+
+        fn word_lock(self: &Self) *mut u32 {
+            // SAFETY: the lock word, used only atomically.
+            unsafe { @bit_cast(*mut u32, &self.lock as *u32) }
+        }
+
+        fn enter(self: &Self) void {
+            // SAFETY: the watch's lock word.
+            unsafe { sys.lock_word(self.word_lock()) }
+        }
+
+        fn leave(self: &Self) void {
+            // SAFETY: the calling thread holds the lock.
+            unsafe { sys.unlock_word(self.word_lock()) }
+        }
+    }
+}
+
+// Waits until the version is not `seen` (or it is closed) or `deadline` passes.
+fn wait_by(comptime T: type, watch: &Watch(T), seen: u64, deadline: u64) RecvError!(T, u64) {
+    watch.enter()
+    loop {
+        let r = watch.look_locked(seen)
+        if not (r is Err(RecvError.Empty)) or deadline == NOW {
+            watch.leave()
+            return r
+        }
+        var w = Waiter.here()
+        if deadline != NEVER and w.now() >= deadline {
+            watch.leave()
+            return Err(RecvError.Timeout)
+        }
+        let p = &mut w as *mut Waiter
+        // SAFETY: under the lock; `w` is taken out below, under the lock, before its frame ends.
+        unsafe { watch.state().waiters.push(p) }
+        watch.leave()
+        w.block(deadline)
+        watch.enter()
+        // SAFETY: under the lock.
+        unsafe { watch.state().waiters.remove(p) }
+    }
+}
+
+// A select arm: true if it can go now; else `w` is listed until its select takes it out.
+fn select_enlist(comptime T: type, watch: &Watch(T), seen: u64, w: &mut Waiter) bool {
+    watch.enter()
+    let ready = not (watch.look_locked(seen) is Err(RecvError.Empty))
+    if not ready {
+        // SAFETY: under the lock; the select takes `w` out (`Select.delist_all`, through `lock_at` and
+        // `list_at`) before it goes away.
+        unsafe {
+            let st = watch.state()
+            let p = w as *mut Waiter
+            (*p).lock_at = @bit_cast(usize, watch.word_lock())
+            (*p).list_at = @bit_cast(usize, &mut st.waiters as *mut WaitList)
+            st.waiters.push(p)
+        }
+    }
+    watch.leave()
+    ready
+}
+
+/// A view of a `Watch(T)` that waits for its changes (`watch.subscribe()`): free and copyable, one per waiter.
+/// `recv` waits until the watch changed since this view last looked and takes the newest value; `for v in &mut sub`
+/// runs once per wake-up until the watch is closed; in a `select`, `let v = sub.recv() => ..`.
+pub fn Watcher(comptime T: type) type {
+    struct {
+        pub(package) w: &Watch(T),
+        // The version this view saw last.
+        pub(package) seen: u64,
+
+        const Self = @This()
+
+        /// The current value (it does not count as seen: `recv` still returns a change made before it).
+        pub fn get(self: &Self) T { self.w.get() }
+
+        /// Whether the watch changed since this view last took a value (or was subscribed).
+        pub fn has_changed(self: &Self) bool { self.w.version() != self.seen }
+
+        /// Waits for a change (a fiber parks, a thread blocks), then takes the newest value; at once if it changed
+        /// already.  `Closed` once the watch is closed and this view has seen its last change.
+        pub fn recv(self: &mut Self) RecvError!T { self.take(wait_by(T, self.w, self.seen, NEVER)) }
+
+        /// The newest value if it changed, else `Empty` (`Closed` as `recv`).
+        pub fn try_recv(self: &mut Self) RecvError!T {
+            self.take(wait_by(T, self.w, self.seen, NOW))
+        }
+
+        /// As `recv`, waiting at most `d` (`Timeout` then).
+        pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T {
+            self.take(wait_by(T, self.w, self.seen, after(d)))
+        }
+
+        /// As `recv`, waiting until `at` (`Timeout` then).
+        pub fn recv_until(self: &mut Self, at: Instant) RecvError!T {
+            self.take(wait_by(T, self.w, self.seen, deadline_at(at)))
+        }
+
+        /// The next change for a `for` loop (`for v in &mut sub`); None once the watch is closed.
+        pub fn next(self: &mut Self) ?T { self.recv().ok() }
+
+        /// A `select`'s arm on this view (the compiler writes the call).
+        pub(package) fn select_arm(self: &mut Self) WatchArm(T) {
+            // SAFETY: addresses only: the view outlives the select it is an arm of.
+            let seen_at = unsafe { @bit_cast(usize, &mut self.seen as *mut u64) }
+            WatchArm(T) { watch: self.w, seen_at: seen_at, w: Waiter.here() }
+        }
+
+        fn take(self: &mut Self, r: RecvError!(T, u64)) RecvError!T {
+            let (v, n) = r?
+            self.seen = n
+            Ok(v)
+        }
+    }
+}
+
+/// One watch arm of a running `select` (`sub.select_arm()`; the compiler writes these calls), as `SelectArm` is
+/// for a channel.
+pub(package) fn WatchArm(comptime T: type) type {
+    struct {
+        watch: &Watch(T),
+        // The address of its `Watcher`'s `seen`, which a taken change updates.
+        seen_at: usize,
+        w: Waiter,
+
+        const Self = @This()
+
+        fn seen(self: &Self) *mut u64 {
+            // SAFETY: the view's `seen`, live while its select runs.
+            unsafe { @bit_cast(*mut u64, self.seen_at) }
+        }
+
+        /// The select's state, made from its first arm.
+        pub(package) fn select(self: &Self, arms: u32, biased: bool) Select {
+            Select.init(arms, biased, self.watch.version())
+        }
+
+        /// Mixes this arm into its select's random order.
+        pub(package) fn mix_into(self: &Self, sel: &mut Select) void {
+            sel.mix(self.watch.version())
+        }
+
+        /// The receive arm's attempt: the newest value, `Closed`, or `Empty`.
+        pub(package) fn recv(self: &mut Self, sel: &mut Select) RecvError!T {
+            // SAFETY: as in `seen`.
+            let seen = unsafe { self.seen().read() }
+            if sel.enlisting() {
+                // SAFETY: addresses only: the select and its arms stay in place while it runs.
+                self.w.group = unsafe { @bit_cast(usize, &mut sel.leader as *mut Waiter) }
+                self.w.arm = sel.current
+                if select_enlist(T, self.watch, seen, &mut self.w) {
+                    sel.choose_now()
+                } else {
+                    self.w.link = sel.leader.link
+                    // SAFETY: as for `group`.
+                    sel.leader.link = unsafe { @bit_cast(usize, &mut self.w as *mut Waiter) }
+                }
+                return Err(RecvError.Empty)
+            }
+            let (v, n) = wait_by(T, self.watch, seen, NOW)?
+            // SAFETY: as in `seen`.
+            unsafe { self.seen().write(n) }
+            Ok(v)
+        }
+    }
+}
+
+/// A broadcast with no value: `notify()` wakes every waiter (`n.subscribe()`, a `Watcher(u64)` of the number of
+/// notifications), and notifications that come while a waiter is busy wake it once.  "Something changed, look
+/// again": a database commit (`sqlite.Conn.notify_commits`), a cache flush, a config reload.
+pub const Notify = linear struct {
+    count: Watch(u64),
+
+    /// `deinit` disposes of it (`sync.Shared(Notify)`, a `List` of them).
+    pub const DISPOSABLE: bool = true
+
+    pub fn init() Notify { Notify { count: Watch(u64).init(0) } }
+
+    /// Wakes every waiter.
+    pub fn notify(self: &Self) void { self.count.update(fn (n: &mut u64) { *n +%= 1 }) }
+
+    /// How many notifications there have been.
+    pub fn notifications(self: &Self) u64 { self.count.get() }
+
+    /// A waiting view: `sub.recv()` waits for the next notification.
+    pub fn subscribe(self: &Self) Watcher(u64) { self.count.subscribe() }
+
+    /// Ends it: waiters get `Closed` (as `Watch.seal`).
+    pub fn seal(self: &Self) void { self.count.seal() }
+
+    pub fn deinit(self: Self) void {
+        let Notify { count } = self
+        count.deinit()
+    }
+}

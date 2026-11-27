@@ -1,3 +1,4 @@
+import build.buildcache
 import build.deps
 import build.deps.fetch
 import build.deps.lockfile
@@ -16,7 +17,7 @@ import diagnostics.Diagnostics
 import std.collections.List
 import std.env.Env
 import std.mem
-import support.pyfmt
+import support.numfmt
 import tools.audit
 import tools.pkgcmd.ADD_OPTIONS
 import tools.pkgcmd.byte
@@ -86,7 +87,7 @@ pub fn write_back(env: &Env, path: []u8, text: []u8) bool {
 
 pub fn table_of(dev: bool) []u8 { if dev { "dev-dependencies" } else { "dependencies" } }
 
-pub const Source = enum { Path, Git }
+pub const Source = enum { Path, Git, Toolchain }
 
 // What `charmi add` was asked.
 pub const AddReq = struct {
@@ -95,9 +96,11 @@ pub const AddReq = struct {
     tag: []u8,
     branch: []u8,
     rev: []u8,
+    /// `--subdir DIR`: the package is that directory of the git repository.
+    subdir: []u8,
     cache: []u8,
     dev: bool,
-    /// `--optional` and `--features a,b` (D-2042): the entry's `optional` and `features`.
+    /// `--optional` and `--features a,b`: the entry's `optional` and `features`.
     optional: bool,
     features: []u8,
 }
@@ -135,6 +138,7 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         tag: "",
         branch: "",
         rev: "",
+        subdir: "",
         cache: "",
         dev: false,
         optional: false,
@@ -179,6 +183,7 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
                 if eq(opt, "--tag") { req.tag = v }
                 if eq(opt, "--branch") { req.branch = v }
                 if eq(opt, "--rev") { req.rev = v }
+                if eq(opt, "--subdir") { req.subdir = v }
                 if eq(opt, "--package-cache") { req.cache = v }
                 i = next
                 took = true
@@ -246,6 +251,8 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             )
         }
     }
+    let subdir_why = if req.subdir.len > 0 { sections.subdir_problem(req.subdir) } else { "" }
+    if subdir_why.len > 0 { return Ok(usage(env, "add", "`--subdir` ", subdir_why, "")) }
     defer var h = init_here(env.allocator())
     if not here(env, ds, "add", &mut h)? { return Ok(1) }
     defer var name = List(u8).init(env.allocator())
@@ -253,6 +260,17 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     defer var shown = List(u8).init(env.allocator())
     defer var source = List(u8).init(env.allocator())
     let kind = source_kind(&req)
+    if req.subdir.len > 0 and (kind as u8) != (Source.Git as u8) {
+        return Ok(
+            usage(
+                env,
+                "add",
+                "`--subdir` picks a directory of a git repository, and `",
+                req.spec,
+                "` is not one",
+            ),
+        )
+    }
     if refs > 0 and (kind as u8) == (Source.Path as u8) {
         return Ok(
             usage(
@@ -275,6 +293,14 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             &mut shown,
         )?,
         Source.Git => git_entry(env, req, &mut name, &mut source, &mut value, &mut shown)?,
+        Source.Toolchain => toolchain_entry(
+            env,
+            &req,
+            &mut name,
+            &mut source,
+            &mut value,
+            &mut shown,
+        )?,
     }
     if st != 0 { return Ok(st) }
     add_entry_keys(&req, &mut value)?
@@ -290,9 +316,15 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         let key: []u8 = match kind {
             Source.Path => "path",
             Source.Git => "git",
+            Source.Toolchain => "",
         }
         let path: [_][]u8 = [table, &name, key]
-        var found = manifest_edit.lookup_str(&h.text, &path, &mut old)?
+        let whole: [_][]u8 = [table, &name]
+        var found = manifest_edit.lookup_str(
+            &h.text,
+            if key.len == 0 { &whole } else { &path },
+            &mut old,
+        )?
         if not found and key == "git" {
             found = string_form_url(&h.text, table, &name, &mut old)?
         }
@@ -316,6 +348,7 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             // A re-add of the same URL with no ref flag keeps the entry as written (its tag, `optional`,
             // `features`); a ref flag replaces the entry.
             Source.Git => refs == 0 and not req.optional and req.features.len == 0,
+            Source.Toolchain => true,
         }
         if not keep { old_entry_text(&h.text, table, &name, &mut replaced)? }
     }
@@ -360,6 +393,7 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     } else {
         status(env, if same { "Unchanged" } else { "Adding" }, &line)
     }
+    if kind is Source.Toolchain and not same { toolchain_note(env, &name)? }
     let st = lock_or_restore(env, ds, &h, req.cache, "add")?
     if st != 0 { return Ok(st) }
     if not same {
@@ -370,7 +404,7 @@ pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
 
 // `optional = true` and `features = [..]` at the end of the inline table
 // `value` (`{ path = "../util" }`), as `charmi add --optional --features a,b`
-// asks (D-2042).
+// asks.
 pub fn add_entry_keys(req: &AddReq, value: &mut List(u8)) Abort!void {
     if not req.optional and req.features.len == 0 { return Ok() }
     value.truncate(value.len() -% 2)
@@ -454,6 +488,8 @@ pub fn run_add_audit(
     source: []u8,
     kind: Source,
 ) Abort!void {
+    // The toolchain's own packages are audited with the toolchain.
+    if (kind as u8) == (Source.Toolchain as u8) { return Ok() }
     defer var pkg_dir = List(u8).init(env.allocator())
     if (kind as u8) == (Source.Path as u8) {
         put(&mut pkg_dir, source)?
@@ -481,17 +517,17 @@ pub fn run_add_audit(
     put(&mut a_line, name)?
     if mods_count > 0 and ext_count > 0 {
         put(&mut a_line, " uses unsafe in ")?
-        pyfmt.fmt_i64(&mut a_line, i64.try_from(mods_count) ?? 0, 10, false, 0, false)?
+        numfmt.fmt_i64(&mut a_line, i64.try_from(mods_count) ?? 0, 10, false, 0, false)?
         put(&mut a_line, if mods_count == 1 { " module, " } else { " modules, " })?
-        pyfmt.fmt_i64(&mut a_line, i64.try_from(ext_count) ?? 0, 10, false, 0, false)?
+        numfmt.fmt_i64(&mut a_line, i64.try_from(ext_count) ?? 0, 10, false, 0, false)?
         put(&mut a_line, if ext_count == 1 { " extern\n" } else { " externs\n" })?
     } else if mods_count > 0 {
         put(&mut a_line, " uses unsafe in ")?
-        pyfmt.fmt_i64(&mut a_line, i64.try_from(mods_count) ?? 0, 10, false, 0, false)?
+        numfmt.fmt_i64(&mut a_line, i64.try_from(mods_count) ?? 0, 10, false, 0, false)?
         put(&mut a_line, if mods_count == 1 { " module\n" } else { " modules\n" })?
     } else {
         put(&mut a_line, " uses ")?
-        pyfmt.fmt_i64(&mut a_line, i64.try_from(ext_count) ?? 0, 10, false, 0, false)?
+        numfmt.fmt_i64(&mut a_line, i64.try_from(ext_count) ?? 0, 10, false, 0, false)?
         put(&mut a_line, if ext_count == 1 { " extern\n" } else { " externs\n" })?
     }
     var out = env.stdout()
@@ -537,7 +573,7 @@ pub fn strip_slash(s: []u8) []u8 {
     sub(s, 0, n)
 }
 
-// The URL of an entry written as `name = "host/user/repo@v1.4"` (D-2051) into `url`.
+// The URL of an entry written as `name = "host/user/repo@v1.4"` into `url`.
 pub fn string_form_url(manifest: []u8, table: []u8, name: []u8, url: &mut List(u8)) Abort!bool {
     defer var text = List(u8).init(url.alloc)
     let path: [_][]u8 = [table, name]
@@ -551,6 +587,7 @@ pub fn same_source(kind: Source, old: []u8, new: []u8) bool {
     match kind {
         Source.Path => eq(strip_slash(old), strip_slash(new)),
         Source.Git => eq(strip_git(old), strip_git(new)),
+        Source.Toolchain => eq(old, new),
     }
 }
 
@@ -567,7 +604,55 @@ pub fn source_kind(req: &AddReq) Source {
     if mem.starts_with(s, ".") or mem.starts_with(s, "/") { return Source.Path }
     if req.tag.len > 0 or req.branch.len > 0 or req.rev.len > 0 { return Source.Git }
     if is_git_spec(s) { return Source.Git }
+    if project.is_first_party(s) { return Source.Toolchain }
     Source.Path
+}
+
+/// `charmi add web`: the entry `web = "toolchain"` for a first-party package (the toolchain's own `pkg/web`).
+pub fn toolchain_entry(
+    env: &Env,
+    req: &AddReq,
+    name: &mut List(u8),
+    source: &mut List(u8),
+    value: &mut List(u8),
+    shown: &mut List(u8),
+) Abort!u8 {
+    if req.optional or req.features.len > 0 {
+        return Ok(
+            usage(
+                env,
+                "add",
+                "`--optional` and `--features` are for path and git dependencies; `",
+                req.spec,
+                "` comes with the toolchain",
+            ),
+        )
+    }
+    put(name, req.spec)?
+    put(source, sections.TOOLCHAIN_SOURCE)?
+    put(value, "\"")?
+    put(value, sections.TOOLCHAIN_SOURCE)?
+    put(value, "\"")?
+    put(shown, sections.TOOLCHAIN_SOURCE)?
+    Ok(0)
+}
+
+// "web: the package shipped with your toolchain (charmc 088fc005b2e4); use it with `import web`".
+fn toolchain_note(env: &Env, name: &List(u8)) Abort!void {
+    defer var line = List(u8).init(env.allocator())
+    put(&mut line, name)?
+    put(&mut line, ": the package shipped with your toolchain")?
+    defer var id = List(u8).init(env.allocator())
+    if buildcache.compiler_id(env, &mut id) and id.len() >= 12 {
+        put(&mut line, " (charmc ")?
+        put(&mut line, id.as_slice().slice(0, 12) ?? "")?
+        put(&mut line, ")")?
+    }
+    put(&mut line, "; use it with `import ")?
+    import_name(name.as_slice(), &mut line)?
+    put(&mut line, "`")?
+    status(env, "Note", &line)
+    Ok()
 }
 
 // `scheme://...`, `git@host:...` or `host.tld/owner/...`.
@@ -613,6 +698,13 @@ pub fn path_entry(
         put(&mut m, dir)?
         put(&mut m, "` is not a package: it has no charmi.toml")?
         defer var hp = List(u8).init(env.allocator())
+        if req.path.len == 0 and first_party_near(env, dir)? is Some(near) {
+            put(&mut hp, "did you mean `")?
+            put(&mut hp, near)?
+            put(&mut hp, "`? It comes with the toolchain: `charmi add ")?
+            put(&mut hp, near)?
+            put(&mut hp, "`; ")?
+        }
         if req.path.len == 0 and not mem.starts_with(dir, ".") and not mem.starts_with(dir, "/") {
             put(
                 &mut hp,
@@ -676,6 +768,20 @@ pub fn path_entry(
     Ok(0)
 }
 
+/// The first-party package (`project.FIRST_PARTY`) whose name is a typo away from `want` (`wbe` -> `web`), if any.
+fn first_party_near(env: &Env, want: []u8) Abort!?[]u8 {
+    defer var names = List(u8).init(env.allocator())
+    for n in &project.FIRST_PARTY {
+        if names.len() > 0 { put(&mut names, ",")? }
+        put(&mut names, n)?
+    }
+    let near = features.closest(env.allocator(), &names, want)? ?? return Ok(None)
+    for n in &project.FIRST_PARTY {
+        if n == near { return Ok(Some(n)) }
+    }
+    Ok(None)
+}
+
 pub fn git_entry(
     env: &Env,
     req0: AddReq,
@@ -736,7 +842,26 @@ pub fn git_entry(
     }
     // The name: the package's own (its charmi.toml at that ref), else the repository's.
     defer var pname = List(u8).init(env.allocator())
-    package_name_at(env, &mirror, k, v, &mut pname)?
+    package_name_at(env, &mirror, k, v, req.subdir, &mut pname)?
+    if pname.len() == 0 and req.subdir.len > 0 {
+        defer var m = List(u8).init(env.allocator())
+        put(&mut m, "`")?
+        put(&mut m, req.subdir)?
+        put(&mut m, "` of ")?
+        put(&mut m, &source)?
+        put(&mut m, " at ")?
+        put(&mut m, k)?
+        put(&mut m, " ")?
+        put(&mut m, v)?
+        put(&mut m, " has no charmi.toml with a `[package] name`")?
+        return Ok(
+            refuse(
+                env,
+                &m,
+                "`--subdir` names the package's directory in the repository, the one with its charmi.toml",
+            ),
+        )
+    }
     if pname.len() > 0 {
         import_name(&pname, name)?
     } else {
@@ -745,9 +870,12 @@ pub fn git_entry(
     }
     put(shown, "git ")?
     put(shown, &source)?
-    // A version tag found or named after `@` is written as a requirement, `"github.com/foo/http@v1.4.2"` (D-2051);
+    // A version tag found or named after `@` is written as a requirement, `"github.com/foo/http@v1.4.2"`;
     // `--tag`, `--branch` and `--rev` keep the table form (a pin).
-    if k == "tag" and (tag_buf.len() > 0 or from_at) and mvs.parse_tag(v).is_some() {
+    if k == "tag" and
+        (tag_buf.len() > 0 or from_at) and
+        mvs.parse_tag(v).is_some() and
+        req.subdir.len == 0 {
         defer var entry = List(u8).init(env.allocator())
         let https = "https://"
         let src = source.as_slice()
@@ -764,6 +892,12 @@ pub fn git_entry(
     }
     put(value, "{ git = ")?
     lockfile.toml_string(&source, value)?
+    if req.subdir.len > 0 {
+        put(value, ", subdir = ")?
+        lockfile.toml_string(req.subdir, value)?
+        put(shown, ", subdir ")?
+        put(shown, req.subdir)?
+    }
     put(value, ", ")?
     put(value, k)?
     put(value, " = ")?
@@ -817,6 +951,7 @@ pub fn package_name_at(
     mirror: []u8,
     kind: []u8,
     value: []u8,
+    subdir: []u8,
     out: &mut List(u8),
 ) Abort!void {
     let rk = if eq(kind, "tag") {
@@ -832,12 +967,17 @@ pub fn package_name_at(
         fetch.Git.Ok => {},
         _ => return Ok(),
     }
-    defer var args = List(u8).init(env.allocator())
-    put(&mut args, "show\x00")?
-    put(&mut args, &commit)?
-    put(&mut args, ":charmi.toml\x00")?
+    defer var spec = List(u8).init(env.allocator())
+    put(&mut spec, &commit)?
+    put(&mut spec, ":")?
+    if subdir.len > 0 {
+        put(&mut spec, subdir)?
+        put(&mut spec, "/")?
+    }
+    put(&mut spec, "charmi.toml")?
+    let show_args: [2][]u8 = ["show", spec.as_slice()]
     defer var text = List(u8).init(env.allocator())
-    match fetch.run_git_in_mirror(env, &args, mirror, &mut text, &mut why)? {
+    match fetch.run_git_in_mirror(env, &show_args, mirror, &mut text, &mut why)? {
         fetch.Git.Ok => {},
         _ => return Ok(),
     }
@@ -849,10 +989,7 @@ pub fn package_name_at(
 // The repository's highest version tag (`v1.2.3` / `1.2.3`, no pre-release)
 // from `git ls-remote --tags`, into `out`; the exit status.
 pub fn highest_tag(env: &Env, mirror: []u8, url: []u8, out: &mut List(u8)) Abort!u8 {
-    defer var args = List(u8).init(env.allocator())
-    put(&mut args, "ls-remote\x00--tags\x00--refs\x00--\x00")?
-    put(&mut args, mirror)?
-    put(&mut args, "\x00")?
+    let args: [5][]u8 = ["ls-remote", "--tags", "--refs", "--", mirror]
     defer var got = List(u8).init(env.allocator())
     defer var why = List(u8).init(env.allocator())
     match fetch.run_git(env, &args, "", &mut got, &mut why)? {

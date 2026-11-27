@@ -3,6 +3,7 @@ remotely, and the fallback to a local run."""
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 import unittest
@@ -33,9 +34,71 @@ class SyncTests(unittest.TestCase):
     @unittest.skipUnless(os.path.exists(os.path.join(ROOT, ".git")), "needs a git checkout (an offload copy has none)")
     def test_tracked_files_the_gitignore_matches_are_synced(self):
         # charmc embeds charmc/testdata/irwriter/*.ll, which .gitignore's `*.ll` matches: without them the remote
-        # build of charmc fails (cannot embed)
+        # build of charmc fails (C0201)
         extra = remote.tracked_but_ignored(ROOT).split(b"\0")
         self.assertIn(b"charmc/testdata/irwriter/basic.ll", extra)
+
+
+class GitSyncTests(unittest.TestCase):
+    """The remote copy is a git work tree at the lane's HEAD (git ls-files/diff/log work there)."""
+
+    def test_push_sends_head_and_trunk_to_the_mirror(self):
+        cmd = remote.mirror_push_cmd("p8")
+        self.assertEqual(cmd[cmd.index("push") + 2], f"machost:{remote.MIRROR}")
+        self.assertIn("+HEAD:refs/lanes/p8", cmd)
+        self.assertIn(f"+refs/remotes/origin/{remote.TRUNK}:refs/lanes/p8-trunk", cmd)
+
+    def test_setup_script_checks_out_head_and_keeps_the_files(self):
+        script = remote.git_setup_script("p8", "abc123")
+        self.assertIn("cd ~/charmi-ci/offload/p8", script)
+        self.assertIn("git update-ref refs/heads/offload abc123", script)
+        self.assertIn("git reset -q", script)  # mixed: the rsynced working tree stays
+        self.assertNotIn("--hard", script)
+        self.assertIn(f"refs/remotes/origin/{remote.TRUNK}", script)  # ci.sh's merge-base against the trunk
+        self.assertIn("refs/lanes/p8-trunk", script)
+
+    def test_setup_script_makes_a_real_work_tree(self):
+        # run the script locally, the mirror standing in for machost's: ls-files, status and log work
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            def sh(cmd, cwd=home):
+                return subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, check=True,
+                                      env={**os.environ, "HOME": home}).stdout.strip()
+            sh(f"git init -q --bare {remote.MIRROR}")
+            sh("mkdir -p src " + remote.remote_dir("l"))
+            sh("git init -q -b main . && git config user.email a@b && git config user.name n && echo 1 > f && "
+               "git add f && git commit -qm c", os.path.join(home, "src"))
+            src = os.path.join(home, "src")
+            sh(f"git push -q {home}/{remote.MIRROR} +HEAD:refs/lanes/l +HEAD:refs/lanes/l-trunk", src)
+            # Rebase / amend (non-fast-forward) must still push cleanly with `+` refspecs
+            sh("echo 1b > f && git commit -qam c2 --amend", src)
+            sh(f"git push -q {home}/{remote.MIRROR} +HEAD:refs/lanes/l +HEAD:refs/lanes/l-trunk", src)
+            head = sh("git rev-parse HEAD", src)
+            lane = os.path.join(home, remote.remote_dir("l"))
+            sh("echo 2 > f && echo new > g", lane)  # the rsynced working tree: one modified, one new file
+            subprocess.run(["bash", "-s"], input=remote.git_setup_script("l", head), text=True, check=True,
+                           env={**os.environ, "HOME": home})
+            self.assertEqual(sh("git ls-files", lane), "f")
+            self.assertEqual(sh("git status --porcelain", lane), "M f\n?? g")
+            self.assertEqual(sh("git log --format=%s", lane), "c2")
+
+    def test_sync_fails_when_the_push_fails(self):
+        ok = mock.Mock(returncode=0)
+        bad = mock.Mock(returncode=1)
+        with mock.patch.object(remote.subprocess, "run", side_effect=[ok, bad]) as run, \
+                mock.patch.object(remote, "git_out", return_value="abc123"):
+            self.assertFalse(remote.sync_git("p8"))
+        self.assertEqual(run.call_count, 2)  # mirror init, push: no setup after a failed push
+
+    def test_sync_runs_mirror_init_push_and_setup(self):
+        ok = mock.Mock(returncode=0)
+        with mock.patch.object(remote.subprocess, "run", return_value=ok) as run, \
+                mock.patch.object(remote, "git_out", return_value="abc123"):
+            self.assertTrue(remote.sync_git("p8"))
+        self.assertEqual(run.call_count, 3)
+        self.assertIn("git init -q --bare", run.call_args_list[0].args[0][-1])
+        self.assertEqual(run.call_args_list[1].args[0][0], "git")
+        self.assertIn(b"git reset -q", run.call_args_list[2].kwargs["input"])
 
 
 class DecideTests(unittest.TestCase):
@@ -115,6 +178,175 @@ class OffloadTests(unittest.TestCase):
     def test_a_test_failure_is_the_result(self):
         lines = ["offload: started", "FAIL: test_x (tests.unit.test_y.T.test_x)", "offload: exit 1"]
         self.assertEqual(self.remote_lines(lines), (True, 1))
+
+
+class TryStdinTests(unittest.TestCase):
+    def staged(self, command: list[str], source: str) -> tuple[list[str], str]:
+        """stage_try_stdin over a fake stdin: (the command, what the staged file holds)."""
+        with mock.patch.object(remote.sys, "stdin", io.StringIO(source)):
+            out, path = remote.stage_try_stdin(command)
+        self.assertIsNotNone(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                return out, f.read()
+        finally:
+            os.unlink(path)
+
+    def test_stdin_becomes_a_file_in_the_lane_dir(self):
+        for command, mode in ((["try", "test"], ["test"]), (["try"], []), (["try", "check", "-"], ["check"])):
+            out, body = self.staged(command, "test \"a\" { }\n")
+            self.assertEqual(out[:1 + len(mode)], ["try", *mode])
+            self.assertRegex(out[-1], r"^try-stdin-\d+\.charmi$")
+            self.assertEqual(body, "test \"a\" { }\n")
+
+    def test_flags_and_files_are_kept(self):
+        out, _ = self.staged(["try", "run", "-t", "5"], "x")
+        self.assertEqual(out[:2], ["try", "run"])
+        self.assertEqual(out[3:], ["-t", "5"])
+        self.assertEqual(remote.stage_try_stdin(["try", "test", "a.charmi"]), (["try", "test", "a.charmi"], None))
+        self.assertEqual(remote.stage_try_stdin(["q", "test", "m"]), (["q", "test", "m"], None))
+
+    def test_the_program_reaches_the_ssh_run(self):
+        # fake ssh: the remote command line names the staged file, which exists (synced) until main returns
+        seen = []
+
+        def fake_offload(command, timeout_s, health):
+            seen.append((command, os.path.exists(os.path.join(ROOT, command[-1]))))
+            return 0
+
+        with mock.patch.object(remote.sys, "stdin", io.StringIO("src")), mock.patch.object(remote, "offload", fake_offload), \
+                mock.patch.object(remote, "read_health", return_value=HEALTHY):
+            self.assertEqual(remote.main("remote", ["try", "test"]), 0)
+        self.assertEqual(seen[0][0][:2], ["try", "test"])
+        self.assertTrue(seen[0][1])
+        self.assertFalse(os.path.exists(os.path.join(ROOT, seen[0][0][-1])))
+
+
+class TryNoTestsTests(unittest.TestCase):
+    def run_try(self, mode: str, code: int, text: str) -> int:
+        from xcli import run
+        args = mock.Mock(file="p.charmi", mode=mode, t=5, flags=[])
+        done = mock.Mock(returncode=code, stdout=text, stderr="")
+        with mock.patch.object(run.subprocess, "run", return_value=done), \
+                mock.patch.object(run, "pick_compiler", return_value=("/c/charmc", False)), \
+                mock.patch.object(run.os, "makedirs"), mock.patch("builtins.print"):
+            return run.cmd_try(args)
+
+    def test_no_tests_is_an_error_for_try_test(self):
+        self.assertEqual(self.run_try("test", 0, "no tests found\n"), 1)
+        self.assertEqual(self.run_try("test", 0, "1 passed\n"), 0)
+        self.assertEqual(self.run_try("check", 0, "no tests found\n"), 0)
+
+
+class DefaultOffloadTests(unittest.TestCase):
+    """`./x test` offloads on its own (maybe_offload) and falls back quietly; ssh is faked."""
+
+    LINE = "machost: batt 87% load {load} cores 14"
+    GROUPS = {"std": ["std.mem"]}
+
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patches = [mock.patch.object(remote, "PROBE_CACHE", os.path.join(tmp.name, "probe.json")),
+                   mock.patch.dict(os.environ, {}, clear=False),
+                   mock.patch.object(remote, "local_load_per_core", return_value=0.1)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ.pop(remote.OFFLOAD_ENV, None)
+
+    def fake_ssh(self, stdout="", returncode=0, raises=None):
+        done = mock.Mock(stdout=stdout, returncode=returncode)
+        return mock.patch.object(remote.subprocess, "run", side_effect=raises, return_value=done)
+
+    def run_offload(self, line, argv=("std.mem",), groups=None, ran=(True, 0), sync=True):
+        groups = self.GROUPS if groups is None else groups
+        with mock.patch.object(remote, "probe", return_value=line), \
+                mock.patch.object(remote, "sync", return_value=sync), \
+                mock.patch.object(remote, "run_remote", return_value=ran) as run, \
+                mock.patch("builtins.print") as out:
+            code = remote.maybe_offload(list(argv), groups)
+        return code, run, out
+
+    def test_reachable_runs_remotely_with_the_exit_code(self):
+        code, run, _ = self.run_offload(self.LINE.format(load=1.0), ran=(True, 3))
+        self.assertEqual(code, 3)
+        self.assertEqual(run.call_args.args[1], ["test", "std.mem"])
+
+    def test_unreachable_is_one_quiet_line_and_local(self):
+        code, run, out = self.run_offload(None)
+        self.assertIsNone(code)
+        run.assert_not_called()
+        self.assertEqual(out.call_count, 1)
+        self.assertIn("machost unavailable, running locally", out.call_args.args[0])
+
+    def test_probe_of_an_unreachable_host_returns_none_and_is_cached(self):
+        with self.fake_ssh(returncode=255) as run:
+            self.assertIsNone(remote.probe(now=100.0))
+            self.assertIsNone(remote.probe(now=130.0))
+        self.assertEqual(run.call_count, 1)
+        self.assertIn(f"ConnectTimeout={remote.PROBE_CONNECT_S}", run.call_args.args[0])
+        with self.fake_ssh(stdout=self.LINE.format(load=1.0)) as run:
+            self.assertIn("batt 87%", remote.probe(now=200.0))  # the cache expired
+
+    def test_probe_timeout_is_unreachable(self):
+        with self.fake_ssh(raises=remote.subprocess.TimeoutExpired("ssh", 1)):
+            self.assertIsNone(remote.probe(now=1.0))
+
+    def test_on_battery_below_20_percent_stays_local(self):
+        code, run, _ = self.run_offload(self.LINE.format(load=1.0).replace("87%", "15%"))
+        self.assertIsNone(code)
+        run.assert_not_called()
+
+    def test_overloaded_machost_stays_local(self):
+        code, run, _ = self.run_offload(self.LINE.format(load=28.0))  # 2.0 per core
+        self.assertIsNone(code)
+        run.assert_not_called()
+
+    def test_idle_devhost_and_busy_machost_stays_local_silently(self):
+        code, run, out = self.run_offload(self.LINE.format(load=10.0))  # 0.71 per core vs 0.1
+        self.assertIsNone(code)
+        out.assert_not_called()
+
+    def test_both_busy_picks_the_less_loaded(self):
+        self.assertTrue(remote.choose(self.LINE.format(load=7.0), 3.0)[0])  # 0.5 vs 3.0
+        self.assertFalse(remote.choose(self.LINE.format(load=11.0), 0.2)[0])  # 0.79 vs 0.2
+
+    def test_a_dropped_connection_reruns_locally_and_says_so(self):
+        code, _, out = self.run_offload(self.LINE.format(load=1.0), ran=(False, 1))
+        self.assertIsNone(code)
+        self.assertEqual(os.environ[remote.OFFLOAD_ENV], "0")
+        self.assertIn("running locally", out.call_args.args[0])
+
+    def test_a_dropped_stream_is_not_a_result(self):
+        proc = mock.MagicMock()
+        proc.stdout = iter(["offload: started\n", "partial\n"])
+        with mock.patch.object(remote.subprocess, "Popen", return_value=proc), mock.patch("builtins.print"):
+            self.assertFalse(remote.run_remote("lane", ["test", "m"], 60)[0])
+
+    def test_opt_outs(self):
+        line = self.LINE.format(load=1.0)
+        code, run, _ = self.run_offload(line, argv=("--local", "std.mem"))
+        self.assertIsNone(code)
+        os.environ[remote.OFFLOAD_ENV] = "0"
+        self.assertIsNone(self.run_offload(line)[0])
+        os.environ.pop(remote.OFFLOAD_ENV)
+        run.assert_not_called()
+
+    def test_remote_flag_errors_when_unavailable(self):
+        code, run, _ = self.run_offload(None, argv=("--remote", "std.mem"))
+        self.assertEqual(code, 2)
+        code, run, _ = self.run_offload(self.LINE.format(load=28.0), argv=("--remote", "std.mem"))
+        self.assertEqual(code, 0)  # forced: an overloaded but usable machost still runs it
+
+    def test_local_only_targets(self):
+        for groups in ({}, {"charmc": ["charmc/src/x.charmi"]}, {"unittest": ["tests.lsp.test_x"]},
+                       {"unittest": ["tests.unit.test_llvm_libc_bump"]}, {"unittest": ["tests.unit.test_gate"]}):
+            self.assertTrue(remote.local_only(groups), groups)
+            code, run, _ = self.run_offload(self.LINE.format(load=1.0), groups=groups)
+            self.assertIsNone(code)
+        self.assertFalse(remote.local_only({"std": ["std.mem"], "corpus": ["run/x.charmi"]}))
 
 
 class HostEvictionTests(unittest.TestCase):

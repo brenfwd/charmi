@@ -20,7 +20,13 @@
 //
 // `Options` sets `TTL`, `Urgency` and `Topic`; `request` builds the encrypted body and headers without sending them
 // (another HTTP client, a queue); `encrypt` is the RFC 8291 body alone.  The private key is linear and never
-// printed: it leaves `VapidKeys` only as `SecretBytes`.
+// printed: it leaves `VapidKeys` only as `SecretBytes`; `{:?}` of a subscription hides its endpoint and `auth`.
+//
+// A subscription is what a page POSTed, so its endpoint is attacker-supplied: a push goes only to an `https`
+// endpoint on the public internet (`Options.allow`), the address checked being the one connected to (no DNS
+// rebinding), within `Options.timeout` in all, and a refused endpoint is `PushError.InvalidEndpoint`, never an
+// `Outcome`.  `Subscription.from_json` refuses such an endpoint when the page sends it.  A dropped `Outcome` is a
+// compile error (T0908): `Gone` means delete the subscription.
 
 import std.base64
 import std.collections.List
@@ -43,11 +49,14 @@ import std.json
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
+import std.net
 import std.str.Str
 import std.str.String
 import std.str.fmt
 import std.testing
 import std.time.Duration
+import std.url
+import std.web.push_reason
 
 /// Bytes of an uncompressed P-256 point (SEC1: 0x04 || x || y): a subscription's `p256dh`, a VAPID public key.
 pub const POINT_LEN: usize = 65
@@ -82,6 +91,9 @@ const LAST_RECORD: u8 = 2
 const JWT_HEADER: []u8 = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9"
 
 const Aes = aead.Algo.Aes128Gcm
+// The most of a push service's answer read: its status is all a push needs, and an endpoint that is not one must
+// not make the server read a large body.
+const RESPONSE_LIMIT: usize = 16384
 // Room for the longest key `decode_exact` reads (a point; base64 decodes into a little more) and the buffer header.
 const DECODE_BUF: usize = 256
 
@@ -97,11 +109,14 @@ pub const PushError = enum {
     PayloadTooLarge,
     /// The subscription's `p256dh` or `auth` is not unpadded base64url of 65 / 16 bytes.
     InvalidSubscriptionKey,
-    /// The endpoint is not an absolute `https://host/...` (or `http://`) URL.
+    /// The endpoint is not an `https://host/...` URL on an address `Options.allow` allows (by default the public
+    /// internet: no loopback, private, link-local or metadata address, also after DNS resolution), or has user info.
     InvalidEndpoint,
+    /// A notification's `url` is not a path on the app's own origin (`/inbox?id=7`).
+    InvalidUrl,
     /// The VAPID private key is not base64url of a P-256 scalar, or the PEM holds no P-256 key.
     InvalidVapidKey,
-    /// The VAPID subject is neither a `mailto:` nor an `https:` URL (push services refuse it).
+    /// The VAPID subject is not `mailto:name@example.com` or `https://example.com`: its domain needs a dot and must not be localhost or .local (Apple's push service answers 403 BadJwtToken)
     InvalidSubject,
     /// The topic is longer than 32 characters or not in the base64url alphabet (RFC 8030 section 5.4).
     InvalidTopic,
@@ -216,6 +231,34 @@ pub const SubscriptionKeys = struct {
     pub const DISPOSABLE: bool = true
     /// Every field is public, so std.json may build it (std types are opaque to it otherwise).
     pub const JSON_FIELDS_PUBLIC: bool = true
+    /// `{:?}` hides the secret: with it and the endpoint anyone can push to the browser.
+    pub const REDACTED: [][]u8 = &["auth"]
+
+    /// The keys from their base64url texts (a row of your own table): `InvalidSubscriptionKey` unless both are
+    /// base64url of a P-256 point and a 16-byte secret.
+    pub fn init(alloc: Allocator, p256dh: []u8, auth: []u8) PushError!SubscriptionKeys {
+        let point = String.from(
+            alloc,
+            Str.from_ascii(p256dh) ?? return Err(PushError.InvalidSubscriptionKey),
+        )?
+        errdefer point.deinit()
+        let secret = String.from(
+            alloc,
+            Str.from_ascii(auth) ?? return Err(PushError.InvalidSubscriptionKey),
+        )?
+        let keys = SubscriptionKeys { p256dh: point, auth: secret }
+        if keys.check() is Err(e) {
+            keys.deinit()
+            return Err(e)
+        }
+        Ok(keys)
+    }
+
+    /// `InvalidSubscriptionKey` unless `p256dh` is base64url of a P-256 point and `auth` of 16 bytes.
+    pub fn check(self: &Self) PushError!void {
+        _ = ClientKeys.of(self)?
+        Ok()
+    }
 
     pub fn deinit(self: Self) void {
         let SubscriptionKeys { p256dh, auth } = self
@@ -234,10 +277,18 @@ pub const Subscription = struct {
     pub const DISPOSABLE: bool = true
     /// Every field is public, so std.json may build it (std types are opaque to it otherwise).
     pub const JSON_FIELDS_PUBLIC: bool = true
+    /// `{:?}` hides the endpoint: it is a capability URL.
+    pub const REDACTED: [][]u8 = &["endpoint"]
 
-    /// The subscription in the JSON text the page sent.
+    /// The subscription in the JSON text the page sent; `PushError.InvalidEndpoint` when its endpoint is one no
+    /// push may go to (`check_endpoint` with `Policy.public_only()`).
     pub fn from_json(alloc: Allocator, text: []u8) !Subscription {
-        json.decode_text(Subscription, alloc, text)
+        let sub = json.decode_text(Subscription, alloc, text)?
+        if check_endpoint(alloc, sub.endpoint.as_bytes(), &http.Policy.public_only()) is Err(e) {
+            sub.deinit()
+            return Err(e)
+        }
+        Ok(sub)
     }
 
     pub fn deinit(self: Self) void {
@@ -252,14 +303,21 @@ pub const Subscription = struct {
 pub const Notification = struct {
     pub title: ?[]u8 = None,
     pub body: ?[]u8 = None,
-    /// The page to open on a tap.
+    /// The page to open on a tap: a path on the app's origin (`/inbox?id=7`); another origin is
+    /// `PushError.InvalidUrl` (a notification must not open a page it seems not to come from).
     pub url: ?[]u8 = None,
     /// A later notification with the same tag replaces this one on the device.
     pub tag: ?[]u8 = None,
     pub icon: ?[]u8 = None,
+    /// The small monochrome icon of the status bar (Android).
+    pub badge: ?[]u8 = None,
 
-    /// The JSON payload: `{"title":..,"body":..,"url":..,"tag":..,"icon":..}` with the fields that are set.
+    /// The JSON payload: `{"title":..,"body":..,"url":..,"tag":..,"icon":..,"badge":..}` with the fields that are
+    /// set.
     pub fn to_json(self: &Self, alloc: Allocator) PushError!List(u8) {
+        if self.url is Some(u) {
+            if not is_own_path(u) { return Err(PushError.InvalidUrl) }
+        }
         errdefer var out = List(u8).init(alloc)
         out.push(b'{')?
         for (name, value) in [
@@ -268,6 +326,7 @@ pub const Notification = struct {
             ("url", self.url),
             ("tag", self.tag),
             ("icon", self.icon),
+            ("badge", self.badge),
         ] {
             let v = value ?? continue
             if out.len() > 1 { out.push(b',')? }
@@ -307,11 +366,14 @@ pub const Options = struct {
     pub urgency: Urgency = .Normal,
     /// A later message with the same topic replaces an undelivered one (`Topic`; at most 32 base64url characters).
     pub topic: ?[]u8 = None,
-    /// The longest wait for the push service.
+    /// The longest the whole send may take (connecting, TLS, the push service's answer).
     pub timeout: Duration = Duration.from_secs(30),
+    /// The addresses the push service may be at: the public internet.  A test against a push service on this
+    /// machine widens it (`http.Policy.public_only().allow_loopback()`).
+    pub allow: http.Policy = http.Policy.public_only(),
 }
 
-/// What the push service answered.
+/// What the push service answered.  Dropping one is a compile error (T0908): `match` it, or `_ = ` on purpose.
 pub const Outcome = enum {
     /// 2xx: the service took the message (201 Created, usually).
     Delivered(u16),
@@ -319,6 +381,10 @@ pub const Outcome = enum {
     Gone(u16),
     /// Any other status (400 / 403 a bad VAPID token, 413 too large, 429 too many requests, 5xx).
     Rejected(u16),
+
+    /// Why an `Outcome` must be used (T0908's help).
+    pub const MUST_USE: []u8 =
+        "`Gone` means delete the subscription, `Rejected` a bad VAPID key, a too large payload or too many requests"
 
     /// The HTTP status.
     pub fn status(self: &Self) u16 {
@@ -335,6 +401,12 @@ pub const Outcome = enum {
         if status == 404 or status == 410 { return Outcome.Gone(status) }
         Outcome.Rejected(status)
     }
+}
+
+/// What a push service answered: the `Outcome`, and why it refused when it did (`reason`, from its JSON body).
+pub const Answer = struct {
+    pub outcome: Outcome,
+    pub reason: push_reason.FailureReason,
 }
 
 /// One encrypted, signed push message, ready to POST to `Subscription.endpoint` with any HTTP client: the body
@@ -366,13 +438,24 @@ pub const Request = linear struct {
         None
     }
 
-    /// POSTs the message to `endpoint` with `client`.
+    /// POSTs the message to `endpoint` with `client`, under `opts.allow` and within `opts.timeout`.
     pub fn send(
         self: &Self,
         client: &http.Client,
         endpoint: []u8,
-        timeout: Duration,
+        opts: Options = Options {},
     ) PushError!Outcome {
+        Ok(self.send_answer(client, endpoint, opts)?.outcome)
+    }
+
+    /// `send`, with the push service's reason for a refusal (`web.Sent` counts them).
+    pub fn send_answer(
+        self: &Self,
+        client: &http.Client,
+        endpoint: []u8,
+        opts: Options = Options {},
+    ) PushError!Answer {
+        check_endpoint(self.body.alloc, endpoint, &opts.allow)?
         defer var fields = List(([]u8, []u8)).init(self.body.alloc)
         for name in [
             "Authorization",
@@ -388,10 +471,18 @@ pub const Request = linear struct {
             method: "POST",
             headers: fields.as_slice(),
             body: self.body.as_slice(),
-            timeout: timeout
+            timeout: opts.timeout,
+            deadline: Some(opts.timeout),
+            body_limit: RESPONSE_LIMIT,
+            allow: opts.allow
         }
-        defer let response = client.fetch(endpoint, fetch)?
-        Ok(Outcome.of_status(response.status))
+        defer let response = client.fetch(endpoint, fetch).map_err(fetch_error)?
+        let outcome = Outcome.of_status(response.status)
+        let reason = match outcome {
+            .Rejected(status) => push_reason.reason_of(status, response.body()),
+            _ => push_reason.FailureReason.Rejected,
+        }
+        Ok(Answer { outcome: outcome, reason: reason })
     }
 
     pub fn deinit(self: Self) void {
@@ -417,6 +508,8 @@ pub fn request(
     payload: []u8,
     opts: Options = Options {},
 ) PushError!Request {
+    check_subject(subject)?
+    check_endpoint(alloc, endpoint, &opts.allow)?
     if opts.topic is Some(t) {
         if not valid_topic(t) { return Err(PushError.InvalidTopic) }
     }
@@ -453,8 +546,13 @@ pub const Sender = linear struct {
     subject: []u8,
     client: http.Client,
 
-    /// A sender with system TLS roots; `subject` is a `mailto:` or `https:` contact for the push services.
+    /// A sender with system TLS roots; `subject` is a contact for the push services, `mailto:push@example.com` or
+    /// `https://example.com` (`PushError.InvalidSubject` for one Apple's push service refuses, see `check_subject`).
     pub fn init(env: &Env, vapid: VapidKeys, subject: []u8) PushError!Sender {
+        if check_subject(subject) is Err(e) {
+            vapid.deinit()
+            return Err(e)
+        }
         match http.Client.init(env) {
             Ok(client) => Ok(Sender { env: env, vapid: vapid, subject: subject, client: client }),
             Err(e) => {
@@ -501,6 +599,17 @@ pub const Sender = linear struct {
         payload: []u8,
         opts: Options = Options {},
     ) PushError!Outcome {
+        Ok(self.send_to_answer(endpoint, keys, payload, opts)?.outcome)
+    }
+
+    /// `send_to`, with the push service's reason for a refusal.
+    pub fn send_to_answer(
+        self: &Self,
+        endpoint: []u8,
+        keys: &SubscriptionKeys,
+        payload: []u8,
+        opts: Options = Options {},
+    ) PushError!Answer {
         let alloc = self.env.allocator()
         let now = match self.env.clock().wall().since_epoch() {
             Some(d) => d.as_secs(),
@@ -517,7 +626,7 @@ pub const Sender = linear struct {
             payload,
             opts,
         )?
-        req.send(&self.client, endpoint, opts.timeout)
+        req.send_answer(&self.client, endpoint, opts)
     }
 
     pub fn deinit(self: Self) void {
@@ -627,6 +736,89 @@ fn seal(
     body.extend_from_slice(sender)?
     body.extend_from_slice(record.as_slice())?
     Ok(body)
+}
+
+/// The browser's side of RFC 8291: the payload of the aes128gcm `body` for the subscription whose private key is
+/// `ua` and whose secret is `auth` (a test push service reads what a server sent; `PushTestService`).  A body that
+/// is not one record for this key is `PushError.Crypto`.
+pub fn open_message(
+    alloc: Allocator,
+    ua: &EcdhP256.StaticSecret,
+    auth: &[AUTH_LEN]u8,
+    body: []u8,
+) PushError!List(u8) {
+    let salt = body.slice(0, SALT_LEN) ?? return Err(PushError.Crypto(CryptoError.InvalidLength))
+    let sender_bytes = body.slice(SALT_LEN + 5, HEADER_LEN)
+        ?? return Err(PushError.Crypto(CryptoError.InvalidLength))
+    var sender: [POINT_LEN]u8 = [0u8] ** POINT_LEN
+    var salt_arr: [SALT_LEN]u8 = [0u8] ** SALT_LEN
+    for i in 0..POINT_LEN { sender[i] = sender_bytes[i] }
+    for i in 0..SALT_LEN { salt_arr[i] = salt[i] }
+    let ua_point = ua.public().to_sec1()
+    defer let shared = ua.diffie_hellman(&EcdhP256.Public.from_sec1(&sender)?)?
+    let (key, nonce) = content_keys(alloc, &shared, &ua_point, &sender, &salt_arr, auth)?
+    defer key.deinit()
+    defer nonce.deinit()
+    errdefer var record = List(u8).init(alloc)
+    record.extend_from_slice(body.slice(HEADER_LEN, body.len) ?? "")?
+    key.open(*nonce.expose(), "", &mut record)?
+    if record.pop() != Some(LAST_RECORD) { return Err(PushError.Crypto(CryptoError.BadEncoding)) }
+    Ok(record)
+}
+
+/// Refuses an endpoint a push could be steered with (`PushError.InvalidEndpoint`): not `https`, with user info, or
+/// at a host `allow` refuses (an IP address outside it, `localhost` unless it allows loopback).  A host name is
+/// checked again when the push is sent, on every address it resolves to, and the connection is made to an address
+/// that passed.
+pub fn check_endpoint(alloc: Allocator, endpoint: []u8, allow: &http.Policy) PushError!void {
+    defer let u = url.Url.parse(alloc, endpoint).map_err(invalid_endpoint)?
+    if u.scheme() != "https" or u.has_credentials() { return Err(PushError.InvalidEndpoint) }
+    let allowed = match u.host() {
+        Some(url.Host.Domain(name)) => not is_localhost(name) or allow.allows_v4(&net.LOCALHOST_V4),
+        Some(url.Host.Ipv4(ip)) => allow.allows_v4(&ip),
+        Some(url.Host.Ipv6(ip)) => allow.allows_v6(&ip),
+        _ => false,
+    }
+    if not allowed { return Err(PushError.InvalidEndpoint) }
+    Ok()
+}
+
+fn invalid_endpoint(_: url.UrlError) PushError { PushError.InvalidEndpoint }
+
+// An address the policy refused is the endpoint's fault, not the network's: no `Outcome`, and no address in it.
+fn fetch_error(e: http.FetchError) PushError {
+    match e {
+        http.FetchError.Blocked(_) => PushError.InvalidEndpoint,
+        other => PushError.Fetch(other),
+    }
+}
+
+// `localhost` and its subdomains (RFC 6761), which resolve to loopback.
+fn is_localhost(name: []u8) bool {
+    let host = if mem.ends_with(u8, name, ".") {
+        name.slice(0, name.len.saturating_sub(1)) ?? name
+    } else {
+        name
+    }
+    host == "localhost" or mem.ends_with(u8, host, ".localhost")
+}
+
+/// `PushError.InvalidSubject` unless `subject` is `mailto:name@example.com` or `https://example.com` (a domain with a dot,
+/// not localhost or .local): Apple's push service answers 403 BadJwtToken to any other.
+pub fn check_subject(subject: []u8) PushError!void {
+    if push_reason.subject_problem(subject) is Some(_) { return Err(PushError.InvalidSubject) }
+    Ok()
+}
+
+/// A path on the app's own origin (a notification's `url`): `/` then not a second `/` or `\` (`//evil.example` is another origin), and no
+// control byte (a URL parser drops tabs and newlines, so `/\t/evil.example` is `//evil.example`).
+pub fn is_own_path(u: []u8) bool {
+    if u.len == 0 or u[0] != b'/' { return false }
+    if u.len > 1 and (u[1] == b'/' or u[1] == b'\\') { return false }
+    for c in u {
+        if c < 0x20 or c == 0x7f { return false }
+    }
+    true
 }
 
 /// `scheme://host[:port]` of an absolute http(s) URL (a VAPID token's audience), or None.
@@ -752,30 +944,13 @@ fn refused(comptime T: type, comptime E: type, r: E!T) testing.TestError!E {
     }
 }
 
-// The browser's side of RFC 8291: decrypts `body` with the subscription's private scalar `ua_secret` and `auth`.
+// The browser's side of RFC 8291 for a test: decrypts `body` with the subscription's private scalar `ua_secret`.
 fn decrypt(alloc: Allocator, ua_secret: &Secret(SCALAR_LEN), auth: &[AUTH_LEN]u8, body: []u8) !List(
     u8,
 ) {
-    let header_len = HEADER_LEN
-    let salt = body.slice(0, SALT_LEN) ?? return Err(testing.fail("short body"))
     testing.expect_eq([]u8, x"0000100041", body.slice(SALT_LEN, SALT_LEN + 5) ?? "")?
-    let sender_bytes = body.slice(SALT_LEN + 5, header_len)
-        ?? return Err(testing.fail("short body"))
-    var sender: [POINT_LEN]u8 = [0u8] ** POINT_LEN
-    var salt_arr: [SALT_LEN]u8 = [0u8] ** SALT_LEN
-    for i in 0..POINT_LEN { sender[i] = sender_bytes[i] }
-    for i in 0..SALT_LEN { salt_arr[i] = salt[i] }
     defer let mine = EcdhP256.StaticSecret.from(ua_secret)?
-    let ua = mine.public().to_sec1()
-    defer let shared = mine.diffie_hellman(&EcdhP256.Public.from_sec1(&sender)?)?
-    let (key, nonce) = content_keys(alloc, &shared, &ua, &sender, &salt_arr, auth)?
-    defer key.deinit()
-    defer nonce.deinit()
-    errdefer var record = List(u8).init(alloc)
-    record.extend_from_slice(body.slice(header_len, body.len) ?? "")?
-    key.open(*nonce.expose(), "", &mut record)?
-    testing.expect(record.pop() == Some(LAST_RECORD))?
-    Ok(record)
+    Ok(open_message(alloc, &mine, auth, body)?)
 }
 
 test "RFC 8291 appendix A: the example encrypts to the example body and decrypts back" (
@@ -1004,6 +1179,71 @@ test "a notification's JSON has the fields that are set, escaped" (alloc: Alloca
     testing.expect_eq([]u8, "{\"body\":\"hi\"}", some.as_slice())?
     defer let none = (Notification {}).to_json(alloc)?
     testing.expect_eq([]u8, "{}", none.as_slice())?
+}
+
+test "an endpoint must be https on an address the policy allows" (alloc: Allocator) {
+    let public = http.Policy.public_only()
+    for e in [
+        FCM,
+        "https://updates.push.services.mozilla.com/wpush/v2/x",
+        "https://x/",
+        "https://8.8.8.8/x",
+    ] {
+        testing.expect(check_endpoint(alloc, e, &public).is_ok())?
+    }
+    for e in [
+        "http://fcm.googleapis.com/fcm/send/x",
+        "https://localhost/x",
+        "https://api.LOCALHOST./x",
+        "https://127.0.0.1/x",
+        "https://0x7f.1/x",
+        "https://[::ffff:127.0.0.1]/x",
+        "https://169.254.169.254/x",
+        "https://10.1.2.3/x",
+        "https://user:pw@fcm.googleapis.com/x",
+        "not a url",
+    ] {
+        testing.expect(check_endpoint(alloc, e, &public) is Err(PushError.InvalidEndpoint))?
+    }
+    let local = public.allow_loopback()
+    testing.expect(check_endpoint(alloc, "https://127.0.0.1:8443/x", &local).is_ok())?
+    testing.expect(check_endpoint(alloc, "https://localhost/x", &local).is_ok())?
+}
+
+test "a subscription with an endpoint no push may go to is refused when it is decoded" (
+    alloc: Allocator,
+) {
+    let body = "{\"endpoint\":\"https://192.168.1.1/x\",\"keys\":{\"p256dh\":\"P\",\"auth\":\"A\"}}"
+    let refused_endpoint = match Subscription.from_json(alloc, body) {
+        Ok(sub) => {
+            sub.deinit()
+            false
+        },
+        Err(e) => e is .InvalidEndpoint,
+    }
+    testing.expect(refused_endpoint)?
+}
+
+test "a notification opens only a path of the app's origin" (alloc: Allocator) {
+    for u in ["/", "/inbox?id=7", "/a//b"] {
+        defer let ok = Notification { url: Some(u) }.to_json(alloc)?
+    }
+    for u in [
+        "https://evil.example/",
+        "//evil.example/",
+        "/\\evil.example",
+        "/\t/evil.example",
+        "javascript:x",
+        "",
+    ] {
+        testing.expect(
+            refused(
+                List(u8),
+                PushError,
+                Notification { url: Some(u) }.to_json(alloc),
+            )? is .InvalidUrl,
+        )?
+    }
 }
 
 test "origin" {

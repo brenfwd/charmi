@@ -3,15 +3,19 @@ import build.deps.MARKER_NAME
 import build.deps.MAX_NAME_BYTES
 import build.deps.MAX_PATH_BYTES
 import build.deps.fetch.Git
+import build.deps.fetch.MIB_BYTES
 import build.deps.fetch.byte
 import build.deps.fetch.chmod_path
 import build.deps.fetch.dirname
 import build.deps.fetch.git1
 import build.deps.fetch.is_dir
 import build.deps.fetch.is_ok
+import build.deps.fetch.is_valid_commit_sha
 import build.deps.fetch.join
 import build.deps.fetch.makedirs
+import build.deps.fetch.parse_fetch_max
 import build.deps.fetch.put
+import build.deps.fetch.put_decimal
 import build.deps.fetch.realpath_into
 import build.deps.fetch.run_git_in_mirror
 import build.deps.fetch.src_path
@@ -28,7 +32,8 @@ import std.fs
 import std.mem
 import std.process
 import std.str
-import support.pyfmt
+import std.testing
+import support.numfmt
 
 /// A file entry to hash: the path and data are ranges of `Entries.buf`.
 pub const Ent = struct {
@@ -86,7 +91,7 @@ pub fn add_entry(h: &mut List(u8), path: []u8, exec: bool, data: []u8) Abort!voi
 /// `sha256:` over the sorted entries, into `out`.
 pub fn hash_entries(es: &mut Entries, out: &mut List(u8)) Abort!void {
     es.items.sort_by_ctx(&es.buf, ent_less)?
-    defer var h = out.new_like()
+    defer var h = out.init_like()
     for e in es.items.as_slice() {
         add_entry(
             &mut h,
@@ -96,7 +101,7 @@ pub fn hash_entries(es: &mut Entries, out: &mut List(u8)) Abort!void {
         )?
     }
     put(out, "sha256:")?
-    pyfmt.sha256_hex(out, &h, 64)?
+    numfmt.sha256_hex(out, &h, 64)?
     Ok()
 }
 
@@ -132,13 +137,13 @@ pub fn walk_files(
     why: &mut List(u8),
 ) Abort!Git {
     // Work list: (full, rel) pairs of directories, as NUL word pairs.
-    defer var work = why.new_like()
+    defer var work = why.init_like()
     defer var starts = List(u32).init(why.alloc)
     defer var names = List(Text).init(why.alloc)
-    defer var full = why.new_like()
-    defer var r = why.new_like()
-    defer var cur = why.new_like()
-    defer var crel = why.new_like()
+    defer var full = why.init_like()
+    defer var r = why.init_like()
+    defer var cur = why.init_like()
+    defer var crel = why.init_like()
     // Sorted order matters only for the hash, which sorts; a stack is fine.
     starts.push(0)?
     put(&mut work, d)?
@@ -295,9 +300,331 @@ pub fn utf8_ok(s: []u8) bool {
     true
 }
 
+/// Maximum number of files extracted from a single dependency tree.
+pub const MAX_TREE_FILES: usize = 65_536
+
+/// Multiplier on `fetch_max` for the unpacked tree size limit (default 500 MiB -> 2000 MiB).
+pub const EXTRACT_MAX_RATIO: u64 = 4
+
+const MODE_FILE: u32 = 0o644
+const MODE_EXEC: u32 = 0o755
+
+pub fn extract_max_bytes(fetch_cap: u64) u64 {
+    if fetch_cap == 0 { return 0 }
+    if fetch_cap > u64.MAX / EXTRACT_MAX_RATIO { u64.MAX } else { fetch_cap *% EXTRACT_MAX_RATIO }
+}
+
+fn parse_blob_size(raw: []u8) ?u64 {
+    let s = str.trim(raw)
+    if s.len == 0 or s == "-" { return None }
+    var v: u64 = 0
+    for c in s {
+        if c < b'0' or c > b'9' { return None }
+        let d = (c -% b'0') as u64
+        if v > (u64.MAX -% d) / 10 { return None }
+        v = v *% 10 +% d
+    }
+    Some(v)
+}
+
+fn sat_add(a: u64, b: u64) u64 {
+    if b > u64.MAX -% a { u64.MAX } else { a +% b }
+}
+
+fn put_extract_too_large(out: &mut List(u8), cap: u64) Abort!void {
+    put(out, "unpacks to more than ")?
+    put_decimal(out, cap / MIB_BYTES)?
+    put(
+        out,
+        " MiB (`CHARMI_FETCH_MAX=MIB` or `[workspace] fetch-limit` changes the limit, 0 removes it)",
+    )
+}
+
+// Lowercases ASCII and decomposes Latin-1 Supplement (U+00C0..U+00FF) to lowercase ASCII + NFD
+// combining mark so `README`/`readme` and NFC/NFD Latin-1 twins fold to identical bytes.
+fn fold_latin1(trail: u8, out: &mut List(u8)) Abort!void {
+    let lo = if trail >= 0x80 and trail <= 0x9e and trail != 0x97 { trail +% 0x20 } else { trail }
+    // Combining grave (0300), acute (0301), circumflex (0302), tilde (0303),
+    // diaeresis (0308), ring above (030a), cedilla (0327).
+    match lo {
+        0xa0 => { put(out, "a\u{300}")? },
+        0xa1 => { put(out, "a\u{301}")? },
+        0xa2 => { put(out, "a\u{302}")? },
+        0xa3 => { put(out, "a\u{303}")? },
+        0xa4 => { put(out, "a\u{308}")? },
+        0xa5 => { put(out, "a\u{30a}")? },
+        0xa7 => { put(out, "c\u{327}")? },
+        0xa8 => { put(out, "e\u{300}")? },
+        0xa9 => { put(out, "e\u{301}")? },
+        0xaa => { put(out, "e\u{302}")? },
+        0xab => { put(out, "e\u{308}")? },
+        0xac => { put(out, "i\u{300}")? },
+        0xad => { put(out, "i\u{301}")? },
+        0xae => { put(out, "i\u{302}")? },
+        0xaf => { put(out, "i\u{308}")? },
+        0xb1 => { put(out, "n\u{303}")? },
+        0xb2 => { put(out, "o\u{300}")? },
+        0xb3 => { put(out, "o\u{301}")? },
+        0xb4 => { put(out, "o\u{302}")? },
+        0xb5 => { put(out, "o\u{303}")? },
+        0xb6 => { put(out, "o\u{308}")? },
+        0xb9 => { put(out, "u\u{300}")? },
+        0xba => { put(out, "u\u{301}")? },
+        0xbb => { put(out, "u\u{302}")? },
+        0xbc => { put(out, "u\u{308}")? },
+        0xbd => { put(out, "y\u{301}")? },
+        0xbf => { put(out, "y\u{308}")? },
+        _ => {
+            out.push(0xc3)?
+            out.push(lo)?
+        },
+    }
+    Ok()
+}
+
+pub fn fold_path(path: []u8, out: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i < path.len {
+        let c = byte(path, i)
+        if c >= b'A' and c <= b'Z' {
+            out.push(c +% 32)?
+            i +%= 1
+        } else if c == 0xc3 and i +% 1 < path.len {
+            let trail = byte(path, i +% 1)
+            if trail >= 0x80 and trail <= 0xbf {
+                fold_latin1(trail, out)?
+                i +%= 2
+            } else {
+                out.push(c)?
+                i +%= 1
+            }
+        } else {
+            out.push(c)?
+            i +%= 1
+        }
+    }
+    Ok()
+}
+
+const FoldEnt = struct {
+    f0: u32,
+    f1: u32,
+    idx: u32,
+}
+
+fn fold_less(buf: &List(u8), a: &FoldEnt, b: &FoldEnt) bool {
+    let sa = sub(buf, a.f0 as usize, a.f1 as usize)
+    let sb = sub(buf, b.f0 as usize, b.f1 as usize)
+    mem.compare(sa, sb) == .Less
+}
+
+fn prefix_slashes(path: []u8, count: usize) []u8 {
+    var seen: usize = 0
+    for (i, c) in path.enumerate() {
+        if c == b'/' {
+            seen +%= 1
+            if seen == count { return sub(path, 0, i +% 1) }
+        }
+    }
+    path
+}
+
+fn shared_dir_slashes(a: []u8, b: []u8) usize {
+    let n = if a.len < b.len { a.len } else { b.len }
+    var slashes: usize = 0
+    var i: usize = 0
+    while i < n and byte(a, i) == byte(b, i) {
+        if byte(a, i) == b'/' { slashes +%= 1 }
+        i +%= 1
+    }
+    slashes
+}
+
+fn put_collision(problem: &mut List(u8), a: []u8, b: []u8) Abort!void {
+    put(problem, "`")?
+    put(problem, a)?
+    put(problem, "` and `")?
+    put(problem, b)?
+    put(problem, "` collide on case-insensitive or normalizing file systems")
+}
+
+/// Refuses trees containing two paths that collide after case-folding / normalization
+/// (same file, file vs directory, or directory-segment casing mismatch).
+pub fn check_path_collisions(es: &Entries, problem: &mut List(u8)) Abort!void {
+    let n = es.items.len()
+    if n < 2 { return Ok() }
+    defer var fbuf = List(u8).init(es.buf.alloc)
+    defer var fitems = List(FoldEnt).init(es.buf.alloc)
+    for (i, e) in es.items.as_slice().enumerate() {
+        let p = ent_path(&es.buf, &e)
+        let start = u32.try_from(fbuf.len()) ?? 0
+        fold_path(p, &mut fbuf)?
+        let end = u32.try_from(fbuf.len()) ?? 0
+        fitems.push(FoldEnt { f0: start, f1: end, idx: u32.try_from(i) ?? 0 })?
+    }
+    fitems.sort_by_ctx(&fbuf, fold_less)?
+    let slice = fitems.as_slice()
+    var i: usize = 1
+    while i < slice.len {
+        let prev = slice[i -% 1]
+        let cur = slice[i]
+        let pf = sub(&fbuf, prev.f0 as usize, prev.f1 as usize)
+        let cf = sub(&fbuf, cur.f0 as usize, cur.f1 as usize)
+        let prev_ent = es.items.as_slice().get(prev.idx as usize) ?? {
+            i +%= 1
+            continue
+        }
+        let cur_ent = es.items.as_slice().get(cur.idx as usize) ?? {
+            i +%= 1
+            continue
+        }
+        let pr = ent_path(&es.buf, prev_ent)
+        let cr = ent_path(&es.buf, cur_ent)
+        if pf == cf {
+            return put_collision(problem, pr, cr)
+        }
+        if cf.len > pf.len and mem.starts_with(cf, pf) and byte(cf, pf.len) == b'/' {
+            return put_collision(problem, pr, cr)
+        }
+        let dir_slashes = shared_dir_slashes(pf, cf)
+        if dir_slashes > 0 and prefix_slashes(pr, dir_slashes) != prefix_slashes(cr, dir_slashes) {
+            return put_collision(problem, pr, cr)
+        }
+        i +%= 1
+    }
+    Ok()
+}
+
+fn check_entry_mode(mode: []u8, path: []u8, problem: &mut List(u8)) Abort!bool {
+    if mode == "100644" or mode == "100755" { return Ok(true) }
+    put(problem, "`")?
+    put(problem, path)?
+    if mode == "120000" {
+        put(problem, "` is a symbolic link")?
+    } else if mode == "160000" {
+        put(problem, "` is a submodule (gitlink)")?
+    } else {
+        put(problem, "` has the unsupported mode ")?
+        put(problem, mode)?
+    }
+    Ok(false)
+}
+
+fn check_entry_path(alloc: mem.Allocator, path: []u8, problem: &mut List(u8)) Abort!bool {
+    defer var reason = List(u8).init(alloc)
+    unsafe_tree_path(path, &mut reason)?
+    if reason.len() == 0 { return Ok(true) }
+    put(problem, "`")?
+    if cp_len(path) <= 80 {
+        put(problem, path)?
+    } else {
+        put(problem, cp_prefix(path, 60))?
+        put(problem, "…")?
+    }
+    put(problem, "` ")?
+    put(problem, &reason)?
+    Ok(false)
+}
+
+fn parse_tree_record(
+    rec: []u8,
+    extract_cap: u64,
+    total_size: &mut u64,
+    es: &mut Entries,
+    problem: &mut List(u8),
+) Abort!bool {
+    let tab = mem.index_of(rec, 9) ?? {
+        put(problem, "unreadable tree listing")?
+        return Ok(false)
+    }
+    let head = sub(rec, 0, tab)
+    let path = sub(rec, tab +% 1, rec.len)
+    if not utf8_ok(path) {
+        put(problem, "a file name that is not UTF-8")?
+        return Ok(false)
+    }
+    let sp_mode = mem.index_of(head, 32) ?? head.len
+    let after_mode = sub(head, sp_mode +% 1, head.len)
+    let sp_type = mem.index_of(after_mode, 32) ?? after_mode.len
+    let after_type = sub(after_mode, sp_type +% 1, after_mode.len)
+    let sp_sha = mem.index_of(after_type, 32) ?? after_type.len
+    if sp_mode >= head.len or sp_type >= after_mode.len or sp_sha >= after_type.len {
+        put(problem, "unreadable tree listing")?
+        return Ok(false)
+    }
+    let mode = sub(head, 0, sp_mode)
+    let sha = sub(after_type, 0, sp_sha)
+    let size_str = sub(after_type, sp_sha +% 1, after_type.len)
+    if not check_entry_mode(mode, path, problem)? { return Ok(false) }
+    let blob_size = if is_valid_commit_sha(sha) { parse_blob_size(size_str) } else { None }
+    let sz = blob_size ?? {
+        put(problem, "unreadable tree listing")?
+        return Ok(false)
+    }
+    if es.items.len() >= MAX_TREE_FILES {
+        put(problem, "has more than ")?
+        put_decimal(problem, MAX_TREE_FILES as u64)?
+        put(problem, " files")?
+        return Ok(false)
+    }
+    *total_size = sat_add(*total_size, sz)
+    if extract_cap != 0 and *total_size > extract_cap {
+        put_extract_too_large(problem, extract_cap)?
+        return Ok(false)
+    }
+    if not check_entry_path(es.buf.alloc, path, problem)? { return Ok(false) }
+    let path_start = u32.try_from(es.buf.len()) ?? 0
+    put(&mut es.buf, path)?
+    let path_end = u32.try_from(es.buf.len()) ?? 0
+    put(&mut es.buf, sha)?
+    let sha_end = u32.try_from(es.buf.len()) ?? 0
+    es.items.push(Ent {
+        p0: path_start,
+        p1: path_end,
+        exec: (mode == "100755"),
+        d0: path_end,
+        d1: sha_end
+    })?
+    Ok(true)
+}
+
+/// Parses `git ls-tree -r -l -z --full-tree` output into `es`, validating modes, paths,
+/// file count, and unpacked total size before any file is written.
+fn parse_tree_entries(
+    raw: []u8,
+    extract_cap: u64,
+    es: &mut Entries,
+    problem: &mut List(u8),
+) Abort!void {
+    var total_size: u64 = 0
+    for rec in str.split_terminator(raw, 0) {
+        if rec.len == 0 { continue }
+        if not parse_tree_record(rec, extract_cap, &mut total_size, es, problem)? { break }
+    }
+    Ok()
+}
+
 /// Writes the tree of `commit` below the new directory `dest`; its hash
 /// into `hash`, or the refused entry into `problem` (Git.Ok both ways), or
 /// Git.Fail / Git.Cache.
+/// Writes `data` to a file that must not exist yet (`O_EXCL`: a path collision or a planted
+/// symlink fails instead of overwriting), with permission bits `mode` regardless of the umask.
+pub fn write_new_file(env: &Env, path: []u8, data: []u8, mode: u32) bool {
+    var o = fs.OpenOptions.new()
+    o.write = true
+    o.create_new = true
+    o.mode = mode
+    let f = fs.File.open_with(env.fs(), path, o)
+    match f {
+        Ok(file) => {
+            var out = file
+            let written = out.write_all(data).is_ok()
+            out.close().is_ok() and written and chmod_path(path, mode)
+        },
+        Err(_) => false,
+    }
+}
+
 pub fn make_tree(
     env: &Env,
     mirror: []u8,
@@ -307,95 +634,37 @@ pub fn make_tree(
     problem: &mut List(u8),
     why: &mut List(u8),
 ) Abort!Git {
-    defer var a = hash.new_like()
-    defer var raw = hash.new_like()
-    put(&mut a, "ls-tree\x00-r\x00-z\x00--full-tree\x00")?
-    put(&mut a, commit)?
-    put(&mut a, "\x00")?
-    let g = run_git_in_mirror(env, &a, mirror, &mut raw, why)?
+    if not is_valid_commit_sha(commit) {
+        put(why, "invalid commit hash")?
+        return Ok(Git.Fail)
+    }
+    let fetch_cap = parse_fetch_max(env, why)? ?? return Ok(Git.Fail)
+    let extract_cap = extract_max_bytes(fetch_cap)
+    defer var raw = hash.init_like()
+    let ls_args: [6][]u8 = ["ls-tree", "-r", "-l", "-z", "--full-tree", commit]
+    let g = run_git_in_mirror(env, &ls_args, mirror, &mut raw, why)?
     if not is_ok(g) {
         return Ok(g)
     }
     // (path, exec, sha) into an Entries whose data range holds the sha.
     defer var es = Entries.init(env.allocator())
-    for rec in str.split_terminator(&raw, 0) {
-        if rec.len == 0 { continue }
-        let tab = mem.index_of(rec, 9) ?? {
-            put(problem, "unreadable tree listing")?
-            break
-        }
-        let head = sub(rec, 0, tab)
-        let path = sub(rec, tab +% 1, rec.len)
-        if not utf8_ok(path) {
-            put(problem, "a file name that is not UTF-8")?
-            break
-        }
-        let s1 = mem.index_of(head, 32) ?? head.len
-        let rest = sub(head, s1 +% 1, head.len)
-        let s2 = mem.index_of(rest, 32) ?? rest.len
-        let mode = sub(head, 0, s1)
-        let sha = sub(rest, s2 +% 1, rest.len)
-        if s1 >= head.len or s2 >= rest.len or mem.index_of(sha, 32).is_some() {
-            put(problem, "unreadable tree listing")?
-            break
-        }
-        if mode == "120000" {
-            put(problem, "`")?
-            put(problem, path)?
-            put(problem, "` is a symbolic link")?
-            break
-        }
-        if mode == "160000" {
-            put(problem, "`")?
-            put(problem, path)?
-            put(problem, "` is a submodule (gitlink)")?
-            break
-        }
-        if mode != "100644" and mode != "100755" {
-            put(problem, "`")?
-            put(problem, path)?
-            put(problem, "` has the unsupported mode ")?
-            put(problem, mode)?
-            break
-        }
-        defer var w = hash.new_like()
-        unsafe_tree_path(path, &mut w)?
-        if w.len() != 0 {
-            put(problem, "`")?
-            // shown = path if len(path) <= 80 else path[:60] + "…" (code points)
-            if cp_len(path) <= 80 {
-                put(problem, path)?
-            } else {
-                put(problem, cp_prefix(path, 60))?
-                put(problem, "…")?
-            }
-            put(problem, "` ")?
-            put(problem, &w)?
-            break
-        }
-        w.deinit()
-        let p0 = u32.try_from(es.buf.len()) ?? 0
-        put(&mut es.buf, path)?
-        let p1 = u32.try_from(es.buf.len()) ?? 0
-        put(&mut es.buf, sha)?
-        let d1 = u32.try_from(es.buf.len()) ?? 0
-        es.items.push(Ent { p0: p0, p1: p1, exec: (mode == "100755"), d0: p1, d1: d1 })?
+    parse_tree_entries(&raw, extract_cap, &mut es, problem)?
+    if problem.len() == 0 {
+        check_path_collisions(&es, problem)?
     }
     var result = Git.Ok
     if problem.len() == 0 {
         es.items.sort_by_ctx(&es.buf, ent_less)?
-        defer var h = hash.new_like()
-        defer var data = hash.new_like()
-        defer var full = hash.new_like()
+        defer var h = hash.init_like()
+        defer var data = hash.init_like()
+        defer var full = hash.init_like()
+        var written: u64 = 0
         for e in es.items.as_slice() {
             let path = ent_path(&es.buf, &e)
             let sha = sub(&es.buf, e.d0 as usize, e.d1 as usize)
-            a.clear()
-            put(&mut a, "cat-file\x00blob\x00")?
-            put(&mut a, sha)?
-            put(&mut a, "\x00")?
+            let cat_args: [3][]u8 = ["cat-file", "blob", sha]
             data.clear()
-            if not git1(env, &a, mirror, &mut data)? {
+            if not git1(env, &cat_args, mirror, &mut data)? {
                 put(why, "cannot read the object `")?
                 put(why, sha)?
                 put(why, "` of `")?
@@ -404,12 +673,16 @@ pub fn make_tree(
                 result = Git.Fail
                 break
             }
+            written = sat_add(written, data.len() as u64)
+            if extract_cap != 0 and written > extract_cap {
+                put_extract_too_large(problem, extract_cap)?
+                break
+            }
             add_entry(&mut h, path, e.exec, &data)?
             full.clear()
             join(&mut full, dest, path)?
             let ok = makedirs(env, dirname(&full)) and
-                env.fs().write_file(&full, &data).is_ok() and
-                chmod_path(&full, if e.exec { 493 } else { 420 })
+                write_new_file(env, &full, &data, if e.exec { MODE_EXEC } else { MODE_FILE })
             if not ok {
                 put(why, "cannot write the package into `")?
                 put(why, dirname(dest))?
@@ -418,9 +691,9 @@ pub fn make_tree(
                 break
             }
         }
-        if is_ok(result) {
+        if is_ok(result) and problem.len() == 0 {
             put(hash, "sha256:")?
-            pyfmt.sha256_hex(hash, &h, 64)?
+            numfmt.sha256_hex(hash, &h, 64)?
         }
     }
     Ok(result)
@@ -455,11 +728,11 @@ pub fn tree_paths(
     files: &mut List(u8),
     dirs: &mut List(u8),
 ) Abort!void {
-    defer var stack = files.new_like()
+    defer var stack = files.init_like()
     defer var starts = List(u32).init(files.alloc)
     defer var names = List(Text).init(files.alloc)
-    defer var cur = files.new_like()
-    defer var full = files.new_like()
+    defer var cur = files.init_like()
+    defer var full = files.init_like()
     starts.push(0)?
     put(&mut stack, d)?
     while starts.len() > 0 {
@@ -559,12 +832,11 @@ pub fn copy_tree(env: &Env, ds: &mut Diagnostics, src: []u8, dst: []u8) Abort!bo
         if not makedirs(env, parent) { return Ok(false) }
         defer var content = List(u8).init(ds.alloc())
         if env.fs().read_into(f, &mut content) is Err(_) { return Ok(false) }
-        if env.fs().write_file(&target_f, &content) is Err(_) {
-            return Ok(false)
-        }
         let mode = match env.fs().stat(f) { Ok(m) => m.mode(), Err(_) => 0 }
         let exec = (mode & 73) != 0
-        let _ = chmod_path(&target_f, if exec { 493 } else { 420 })
+        if not write_new_file(env, &target_f, &content, if exec { 493 } else { 420 }) {
+            return Ok(false)
+        }
     }
     Ok(true)
 }
@@ -654,6 +926,44 @@ pub fn marker_is(ds: &Diagnostics, m: ?Marker, commit: []u8, url: []u8) bool {
     }
 }
 
+fn install_extracted_tree(
+    env: &Env,
+    ds: &mut Diagnostics,
+    url: []u8,
+    commit: []u8,
+    tree_hash: []u8,
+    tmp: []u8,
+    final: []u8,
+    hash: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    defer var mk = List(u8).init(env.allocator())
+    marker_text(url, commit, tree_hash, &mut mk)?
+    defer var mp = List(u8).init(env.allocator())
+    join(&mut mp, tmp, MARKER_NAME)?
+    if env.fs().write_file(&mp, &mk).is_err() {
+        put(why, "cannot write the package marker into `")?
+        put(why, dirname(tmp))?
+        put(why, "`")?
+        return Ok(Git.Cache)
+    }
+    make_read_only(env, ds, tmp)?
+    if env.fs().rename(tmp, final).is_ok() {
+        put(hash, tree_hash)?
+        return Ok(Git.Ok)
+    }
+    let existing = read_marker(env, ds, final)?
+    if marker_is(ds, existing, commit, url) {
+        remove_tree(env, tmp)?
+        put(hash, ds.get_text(match existing { Some(m) => m.hash, None => diagnostics.EMPTY }))?
+        return Ok(Git.Ok)
+    }
+    put(why, "cannot move the package into `")?
+    put(why, final)?
+    put(why, "`")?
+    Ok(Git.Fail)
+}
+
 /// Extracts `commit` to `git/src/<name>-<commit[:12]>` unless it is there
 /// already; the directory and hash into `dir` / `hash`.
 pub fn extract(
@@ -675,7 +985,7 @@ pub fn extract(
     if marker_is(ds, marker, commit, url) {
         let mh = match marker { Some(m) => m.hash, None => diagnostics.EMPTY }
         let mhs = ds.get_text(mh)
-        defer var copy = dir.new_like()
+        defer var copy = dir.init_like()
         put(&mut copy, mhs)?
         if content_matches(env, ds, final, &copy)? {
             put(hash, &copy)?
@@ -694,7 +1004,7 @@ pub fn extract(
         return Ok(Git.Fail)
     }
     let parent = dirname(final)
-    defer var tmp = dir.new_like()
+    defer var tmp = dir.init_like()
     var made = makedirs(env, parent)
     if made {
         made = false
@@ -703,9 +1013,9 @@ pub fn extract(
             join(&mut tmp, parent, ".tmp-")?
             put(&mut tmp, name)?
             put(&mut tmp, "-")?
-            pyfmt.fmt_i64(&mut tmp, process.id() as i64, 10, false, 0, false)?
+            numfmt.fmt_i64(&mut tmp, process.id() as i64, 10, false, 0, false)?
             put(&mut tmp, "-")?
-            pyfmt.fmt_i64(&mut tmp, i64.try_from(n) ?? 0, 10, false, 0, false)?
+            numfmt.fmt_i64(&mut tmp, i64.try_from(n) ?? 0, 10, false, 0, false)?
             if env.fs().create_dir(&tmp).is_ok() {
                 made = true
                 break
@@ -718,8 +1028,8 @@ pub fn extract(
         put(why, "`: Permission denied")?
         return Ok(Git.Cache)
     }
-    defer var problem = dir.new_like()
-    defer var h = dir.new_like()
+    defer var problem = dir.init_like()
+    defer var h = dir.init_like()
     var g = make_tree(env, mirror, commit, &tmp, &mut h, &mut problem, why)?
     if is_ok(g) and problem.len() != 0 {
         put(why, "the package `")?
@@ -731,29 +1041,22 @@ pub fn extract(
         g = Git.Refused
     }
     if is_ok(g) {
-        errdefer var mk = dir.new_like()
-        marker_text(url, commit, &h, &mut mk)?
-        errdefer var mp = dir.new_like()
-        join(&mut mp, &tmp, MARKER_NAME)?
-        let _ = env.fs().write_file(&mp, &mk)
-        mp.deinit()
-        mk.deinit()
-        make_read_only(env, ds, &tmp)?
-        if env.fs().rename(&tmp, final).is_ok() {
-            put(hash, &h)?
-        } else {
-            let m2 = read_marker(env, ds, final)?
-            if marker_is(ds, m2, commit, url) {
-                remove_tree(env, &tmp)?
-                put(hash, ds.get_text(match m2 { Some(m) => m.hash, None => diagnostics.EMPTY }))?
-            } else {
-                put(why, "cannot move the package into `")?
-                put(why, final)?
-                put(why, "`")?
-                g = Git.Fail
-            }
-        }
+        g = install_extracted_tree(env, ds, url, commit, &h, &tmp, final, hash, why)?
     }
     if not is_ok(g) { remove_tree(env, &tmp)? }
     Ok(g)
+}
+
+test "write_new_file refuses an existing file" (env: Env) {
+    defer env.finish()
+    let path = "charmi-trees-excl-test"
+    let _ = env.fs().remove_file(path)
+    let first = write_new_file(&env, path, "one", 420)
+    let second = write_new_file(&env, path, "two", 420)
+    var back = List(u8).init(env.allocator())
+    let read_ok = env.fs().read_into(path, &mut back) is Ok(_)
+    let intact = read_ok and back.as_slice() == "one"
+    back.deinit()
+    let _ = env.fs().remove_file(path)
+    testing.expect(first and not second and intact)?
 }

@@ -53,6 +53,7 @@ import middle.lower.deep_eq.lower_return
 import middle.lower.deep_eq.lower_short_circuit
 import middle.lower.deep_eq.lower_while
 import middle.lower.deep_eq.tuple_compare
+import middle.lower.error_sets.name_bad_widen
 import middle.lower.error_sets.widen_all
 import middle.lower.error_sets.widen_body
 import middle.lower.loops.lower_for
@@ -147,6 +148,9 @@ pub const Ctx = linear struct {
     /// The text (diagnostics pool) of each source file, by file id: what
     /// `span_text` quotes in a P0001 / P0002 message.
     pub mut file_texts: List(Text),
+    /// The `HErrWiden` whose lowering failed because `widen_all` made no `match` for it (its error set does not
+    /// widen into the target): named in the I0001 instead of a bare `Abort.Internal`.
+    pub mut bad_widen: ?hir.ExprId,
 
     /// A context with no entries.
     pub fn empty(alloc: mem.Allocator) Ctx {
@@ -161,6 +165,7 @@ pub const Ctx = linear struct {
             referents: List((cir.FnId, u32, Place)).init(alloc),
             widened: Map(hir.ExprId, ?hir.ExprId).init(alloc),
             file_texts: List(Text).init(alloc),
+            bad_widen: None,
         }
     }
 
@@ -176,6 +181,7 @@ pub const Ctx = linear struct {
             referents: List((cir.FnId, u32, Place)).init(h.alloc),
             widened: Map(hir.ExprId, ?hir.ExprId).init(h.alloc),
             file_texts: List(Text).init(h.alloc),
+            bad_widen: None,
         }
         errdefer c.deinit()
         fill_none(cir.FnId, &mut c.functions, h.fns.len())?
@@ -196,6 +202,7 @@ pub const Ctx = linear struct {
             referents,
             widened,
             file_texts,
+            bad_widen: _,
         } = self
         file_texts.deinit()
         referents.deinit()
@@ -409,9 +416,13 @@ pub fn lower_program(
         // A body with a sema error (FF3: the others are lowered for the range checks).
         if ctx.errors_reported and h.func(hf)?.body_errors { continue }
         let f = need_fn(&ctx, hf)?
-        lower_function(&mut ctx, h, &ds.pool, ts, c, hf, f, false)?
+        working_on(ds, h, hf)?
+        let lowered = lower_function(&mut ctx, h, &ds.pool, ts, c, hf, f, false)
+        if lowered.is_err() { name_bad_widen(ctx.bad_widen, h, ts, ds)? }
+        lowered?
         functions.push(f)?
     }
+    done_working(ds)
     fix_referents(&ctx, ts, c, ds)?
     check_link_names(c, &functions, ds)?
     defer var pub_const_fns = List(cir.FnId).init(hm.alloc)
@@ -484,9 +495,30 @@ pub fn lower_for_checks(
     }
     let slot = ctx.functions.get_mut(hf as usize)?
     *slot = Some(f)
-    lower_function(&mut ctx, h, &ds.pool, ts, c, hf, f, frozen_result)?
+    working_on(ds, h, hf)?
+    let lowered = lower_function(&mut ctx, h, &ds.pool, ts, c, hf, f, frozen_result)
+    if lowered.is_err() { name_bad_widen(ctx.bad_widen, h, ts, ds)? }
+    lowered?
+    done_working(ds)
     fix_referents(&ctx, ts, c, ds)?
     Ok(f)
+}
+
+/// Names `hf` (its instance text, or its name) as what lowering is working on, for an I0001 from `Abort.Internal`.
+fn working_on(ds: &mut Diagnostics, h: &Hir, hf: hir.FnId) Abort!void {
+    let fd = h.func(hf)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(if fd.instance_text.len != 0 { fd.instance_text } else { fd.name })?
+    ds.push("`")?
+    ds.working_on = ds.since(m)
+    ds.working_span = Some(fd.span)
+    Ok()
+}
+
+fn done_working(ds: &mut Diagnostics) void {
+    ds.working_on = diagnostics.EMPTY
+    ds.working_span = None
 }
 
 /// Sets the `referent` of the hidden loop references `name_referent`
@@ -639,7 +671,9 @@ fn lower_function(
     let mine = mem.replace(ctx, Ctx.empty(h.alloc))
     errdefer var fl = Fl.init(h.alloc, mine, hf, f, x.ret)?
     fl.frozen_result = frozen
-    lower(&mut fl, h, hp, ts, c)?
+    let lowered = lower(&mut fl, h, hp, ts, c)
+    if lowered.is_err() { ctx.bad_widen = fl.ctx.bad_widen }
+    lowered?
     let back = fl.finish(c)?
     let old = mem.replace(ctx, back)
     old.deinit()
@@ -1278,7 +1312,8 @@ pub fn lower_recursion_prologue(
 /// The index of variant `name` of the (resolved) error set `ty`.
 pub fn set_variant(fl: &Fl, ts: &Types, ty: TypeId, name: []u8) Abort!u32 {
     if ts.enum_of(ty).is_none() { return Err(LOWER_ERROR) }
-    match ts.variant_index(ty, name) {
+    // `error.Name` and `StackExhausted` are payload-free names of the set itself (decision errset-keyed-members)
+    match ts.member_index(ty, None, name) ?? ts.variant_index(ty, name) {
         Some(k) => Ok(k),
         None => if fl.ctx.check_only { Ok(0) } else { Err(LOWER_ERROR) },
     }
