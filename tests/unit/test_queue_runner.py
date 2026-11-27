@@ -60,6 +60,7 @@ class FakeSteps:
         self.fixes = []
         self.kept, self.probe_count = [], 0
         self.spot_tests = None
+        self.dev_names, self.dev_always_red = None, False
         self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
         self.master_ci_dir = master_ci_dir  # master-ci's verdicts (`latest`); none there unless a test writes one
@@ -98,7 +99,18 @@ class FakeSteps:
         if self.on_gate:
             self.on_gate()
         together = self.has("pair-a") and self.has("pair-b")  # red only when both lanes are in
-        return not (self.has("gate-bad") or together), "VERIFY full=1 bootstrap=0\nFAIL: test_x"
+        # `dev-bad` and `stage2-bad` also name a failing corpus test, as the real bootstrap does
+        names = "\n  FAIL     run/x.charmi" if self.has("dev-bad") or self.has("stage2-bad") or self.dev_pair_red() else ""
+        red = self.has("gate-bad") or self.has("dev-bad") or self.has("stage2-bad") or together or self.dev_pair_red()
+        return not red, "VERIFY full=1 bootstrap=0\nFAIL: test_x" + names
+
+    def dev_pair_red(self):
+        return self.has("dev-pair-a") and self.has("dev-pair-b")
+
+    def dev_rerun(self, names):  # the dev compiler: red for `dev-bad` and the pair, green for `stage2-bad`
+        self.calls.append("dev")
+        self.dev_names = names
+        return not (self.has("dev-bad") or self.dev_pair_red() or self.dev_always_red), "FAIL     run/x.charmi"
 
     def bootstrap_gate(self):  # the batch gate: the same markers, recorded as "bootstrap"
         return self.gate("bootstrap")
@@ -447,6 +459,66 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual([c for c in after if c in ("preflight", "regen", "spot", "bootstrap")][-2:], ["regen", "bootstrap"])
         self.assertNotIn("wait", self.steps.calls)
         self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
+
+    def add_lanes(self, *lanes):
+        for lane, name in lanes:
+            self.commit(lane, name, "x")
+            self.add(lane)
+
+    def between(self, first, last):
+        """The recorded calls between the first `first` and the next `last`."""
+        calls = self.steps.calls
+        start = calls.index(first)
+        return calls[start:calls.index(last, start + 1) + 1] if last in calls[start + 1:] else calls[start:]
+
+    def test_a_dev_reproducible_bootstrap_red_is_attributed_with_dev_probes_only(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "a.txt"), ("b", "dev-bad"), ("c", "c.txt"))
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "c"], ["b"]))
+        self.assertRegex(self.events(), r" ATTRIBUTE bootstrap red: re-running 1 failing test\(s\) with the dev compiler")
+        self.assertIn(" PROBE dev re-run on master + nothing\n", self.events())
+        self.assertIn(" PROBE dev re-run on master + a b\n", self.events())
+        self.assertRegex(self.events(), r" EVICTED b bootstrap \(dev re-run: run/x.charmi\) ")
+        self.assertNotIn(" PROBE bootstrap ", self.events())
+        self.assertEqual(self.steps.dev_names, ["run/x.charmi"])
+        after = self.steps.calls[self.steps.calls.index("dev"):]
+        self.assertEqual(after.count("bootstrap"), 1)  # only the rest's re-run, after the eviction
+
+    def test_a_bootstrap_red_the_dev_compiler_does_not_show_is_bisected_with_the_bootstrap(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "a.txt"), ("b", "stage2-bad"), ("c", "c.txt"))
+        self.run_queue(once=True)
+        self.assertIn("ATTRIBUTE dev compiler does not pin it (green on the train)", self.events())
+        self.assertIn(" PROBE bootstrap on master + a b\n", self.events())
+        self.assertRegex(self.events(), r" EVICTED b bootstrap VERIFY ")
+        self.assertEqual(self.lanes("needs-author"), ["b"])
+        self.assertEqual(self.steps.calls.count("dev"), 1)
+
+    def test_a_pair_that_is_red_only_together_under_the_dev_compiler_is_named(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "dev-pair-a"), ("m", "m.txt"), ("b", "dev-pair-b"))
+        self.run_queue(once=True)
+        self.assertRegex(self.events(), r" EVICTED b bootstrap \(dev re-run: run/x.charmi\) \(red only together with a\) ")
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "m"], ["b"]))
+
+    def test_a_master_that_is_red_under_the_dev_compiler_falls_back_to_the_bootstrap_bisect(self):
+        self.set_evict(True)
+        self.steps.dev_always_red = True
+        self.add_lanes(("a", "a.txt"), ("b", "stage2-bad"))
+        self.run_queue(once=True)
+        self.assertIn("ATTRIBUTE dev compiler does not pin it (master red or no repro)", self.events())
+        self.assertRegex(self.events(), r" EVICTED b bootstrap VERIFY ")
+        self.assertNotIn("dev re-run: run", self.events())
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a"], ["b"]))
+
+    def test_a_bootstrap_red_without_failing_tests_does_not_use_the_dev_compiler(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "a.txt"), ("b", "gate-bad"))
+        self.run_queue(once=True)
+        self.assertNotIn("dev", self.steps.calls)
+        self.assertNotIn("ATTRIBUTE", self.events())
+        self.assertRegex(self.events(), r" EVICTED b bootstrap ")
 
     def test_two_lanes_that_fail_only_together_are_named_as_a_pair(self):
         self.set_evict(True)
@@ -1271,6 +1343,100 @@ class DispatcherTest(unittest.TestCase):
         self.assertIn("subcommand", err.getvalue())
 
 
+BOOTSTRAP_RED = """  FAIL     run/url_wpt.charmi
+  FAIL     run/web_push_hub/
+  FAIL     run/url_wpt.charmi
+  FAIL     test/error_format.charmi
+  TEST BUG reject/x
+bootstrap_corpus: 2173 passed, 3 failed (of 2176 tests)
+"""
+
+
+class BootstrapFailuresTest(unittest.TestCase):
+    def test_the_named_tests_in_order_without_duplicates(self):
+        self.assertEqual(qr.bootstrap_failures(BOOTSTRAP_RED),
+                         ["run/url_wpt.charmi", "run/web_push_hub/", "test/error_format.charmi"])
+
+    def test_other_reds_name_none(self):
+        self.assertEqual(qr.bootstrap_failures("bootstrap: stage2 != stage3\nFAIL: x"), [])
+
+    def test_at_most_attribute_max(self):
+        out = "\n".join(f"  FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX + 5))
+        self.assertEqual(len(qr.bootstrap_failures(out)), qr.ATTRIBUTE_MAX)
+
+
+class DevRerunTest(unittest.TestCase):
+    """Steps.dev_rerun with `sh` and git faked: a rebuild when HEAD:charmc changes, never for the same tree."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.worktree = tmp.name
+        env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(tmp.name, "queue")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.steps = qr.Steps(self.worktree, logs="dev-rerun-test")
+        self.steps.log_dir = os.path.join(tmp.name, "logs")
+        self.tree = "tree1"
+        self.ran = []
+        self.unmatched = []
+        for name, fake in (("git", self.fake_git), ("drop_unmatched", self.fake_drop)):
+            patch = mock.patch.object(qr, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(self.steps, "sh", self.fake_sh)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fake_git(self, worktree, *args):
+        return subprocess.CompletedProcess([], 0, stdout=self.tree + "\n", stderr="")
+
+    def fake_drop(self, worktree, words, who):
+        pairs = zip(words[::2], words[1::2])  # ("-k", name) pairs
+        return [w for pair in pairs if pair[1] not in self.unmatched for w in pair]
+
+    def fake_sh(self, stage, *argv, env=None, **kw):
+        self.ran.append((stage, argv, env))
+        return True, "ok"
+
+    def test_rebuilds_only_when_the_charmc_tree_changed_including_a_deletion(self):
+        self.steps.dev_rerun(["run/a.charmi"])
+        self.assertEqual([s for s, _, _ in self.ran], ["dev build", "dev re-run"])
+        argv, env = self.ran[1][1], self.ran[1][2]
+        self.assertEqual(argv[1:], ("test", "--local", "-k", "run/a.charmi"))
+        self.assertEqual(env, {"CHARMC": os.path.join(self.worktree, "build", "dev", "charmc")})
+        self.ran.clear()
+        self.steps.dev_rerun(["run/a.charmi"])
+        self.assertEqual([s for s, _, _ in self.ran], ["dev re-run"])
+        self.ran.clear()
+        self.tree = "tree2"  # a lane deleted a charmc/src file: no mtime changes, the tree id does
+        self.steps.dev_rerun(["run/a.charmi"])
+        self.assertEqual([s for s, _, _ in self.ran], ["dev build", "dev re-run"])
+
+    def test_names_absent_from_the_tree_are_dropped_and_none_left_is_green(self):
+        self.unmatched = ["run/new.charmi"]
+        self.steps.dev_rerun(["run/new.charmi", "run/a.charmi"])
+        self.assertEqual(self.ran[-1][1][1:], ("test", "--local", "-k", "run/a.charmi"))
+        self.ran.clear()
+        ok, out = self.steps.dev_rerun(["run/new.charmi"])
+        self.assertEqual((ok, self.ran), (True, []))
+
+    def test_a_failed_dev_build_is_red_and_says_so(self):
+        self.fake_sh = lambda stage, *argv, **kw: (stage != "dev build", "boom")
+        with mock.patch.object(self.steps, "sh", self.fake_sh):
+            ok, out = self.steps.dev_rerun(["run/a.charmi"])
+        self.assertFalse(ok)
+        self.assertTrue(out.startswith("dev build failed"))
+
+    def test_a_manual_eviction_kills_a_dev_probe_like_any_stage(self):
+        steps = qr.Steps(self.worktree, logs="dev-rerun-test2")
+        with mock.patch.object(qr, "EVICT_POLL_SECONDS", 0.05):
+            with open(os.path.join(qr.evict_dir(), "x"), "w", encoding="utf-8") as f:
+                f.write("r\n")
+            with self.assertRaises(qr.EvictionRequested):
+                steps.sh("dev re-run", "sh", "-c", "sleep 600 & wait", write_log=False)
+
+
 class ImportClosureRunsTest(unittest.TestCase):
     """spot_tests adds one `-k` run of the corpus tests whose import closure reaches a changed std module."""
 
@@ -1290,8 +1456,10 @@ class ImportClosureRunsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "tools"))
             open(os.path.join(tmp, "tools", "affected.py"), "w").close()
-            with mock.patch.object(qr.subprocess, "run", return_value=done):
+            with mock.patch.object(qr.subprocess, "run", return_value=done) as run:
                 self.assertEqual(qr.import_closure_runs(tmp), [["-k", "run/a.charmi", "-k", "reject/pkg/"]])
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[argv.index("--cap") + 1], "200")
             failed = subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
             with mock.patch.object(qr.subprocess, "run", return_value=failed):
                 self.assertEqual(qr.import_closure_runs(tmp), [])
