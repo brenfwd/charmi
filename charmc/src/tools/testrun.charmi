@@ -30,6 +30,7 @@ import std.fs
 import std.heap
 import std.io.IoError
 import std.mem
+import std.mem.Allocator
 import std.process
 import std.process.Command
 import std.process.ExitStatus
@@ -753,6 +754,70 @@ pub fn list_selected(
 }
 
 // The loop of `run_built`: every selected test in its own process.
+// The seeds a run prints first, so a failure can be repeated (stderr under --json: stdout is events).
+fn say_run_seeds(
+    env: &Env,
+    args: &TestArgs,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!void {
+    if args.shuffle is Some(seed) {
+        if args.json { say_seed(args, seed, stderr)? } else { say_seed(args, seed, stdout)? }
+        flush_live(env, args, stdout, stderr)
+    }
+    if args.sim is Some(seed) {
+        if args.json { say_sim_seed(seed, stderr)? } else { say_sim_seed(seed, stdout)? }
+        flush_live(env, args, stdout, stderr)
+    }
+    Ok()
+}
+
+// Runs test `index`, then compares the snapshots it sent (decision snapshots): a mismatch fails
+// it and appends the difference to its verdict text.
+fn run_test_checked(
+    env: &Env,
+    args: &TestArgs,
+    exe: []u8,
+    index: u64,
+    tmp: []u8,
+    alloc: Allocator,
+    text: &mut List(u8),
+    stdout: &mut List(u8),
+) Abort!TestResult {
+    defer var fuzz_env = List(u8).init(alloc)
+    defer var snapshots = List(u8).init(alloc)
+    // Under --sim a fuzz block draws from the sim seed too, so the replay line repeats its inputs
+    let fuzz_seed: ?u64 = if args.fuzz_seed is None { args.sim } else { None }
+    build_fuzz_env_words(args, fuzz_seed, false, &mut fuzz_env)?
+    if args.sim is Some(seed) { push_kv_hex(&mut fuzz_env, sim.SEED_VAR, seed)? }
+    var r = run_one_in(
+        env,
+        exe,
+        index,
+        args.timeout ?? DEFAULT_TIMEOUT,
+        tmp,
+        None,
+        fuzz_env.as_slice(),
+        args.runner,
+        text,
+        &mut snapshots,
+    )?
+    defer var snap_msg = text.init_like()
+    if not testrun_snapshots.compare(
+        env,
+        snapshots.as_slice(),
+        args.update_snapshots,
+        &mut snap_msg,
+        stdout,
+    )? {
+        if r.passed { r.v_from = text.len() } else { add(text, "\n")? }
+        add(text, snap_msg.as_slice())?
+        r.v_to = text.len()
+        r.passed = false
+    }
+    Ok(r)
+}
+
 pub fn run_selected(
     env: &Env,
     args: &TestArgs,
@@ -768,15 +833,7 @@ pub fn run_selected(
     var ran: usize = 0
     var filtered: u64 = 0
     defer var order = run_order(tests.len(), args.shuffle, ds.alloc())?
-    if args.shuffle is Some(seed) {
-        // The seed is printed first, so a failure can be repeated (stderr under --json: stdout is events).
-        if args.json { say_seed(args, seed, stderr)? } else { say_seed(args, seed, stdout)? }
-        flush_live(env, args, stdout, stderr)
-    }
-    if args.sim is Some(seed) {
-        if args.json { say_sim_seed(seed, stderr)? } else { say_sim_seed(seed, stdout)? }
-        flush_live(env, args, stdout, stderr)
-    }
+    say_run_seeds(env, args, stdout, stderr)?
     var p: usize = 0
     while p < order.len() {
         if args.fail_fast and failures.len() > 0 { break }
@@ -793,38 +850,7 @@ pub fn run_selected(
         add_label(text, module, name)?
         let l_to = text.len()
         let t0 = env.clock().now()
-        defer var fuzz_env = List(u8).init(ds.alloc())
-        defer var none_samples = List(u8).init(ds.alloc())
-        // Under --sim a fuzz block draws from the sim seed too, so the replay line repeats its inputs
-        let fuzz_seed: ?u64 = if args.fuzz_seed is None { args.sim } else { None }
-        build_fuzz_env_words(args, fuzz_seed, false, &mut fuzz_env)?
-        if args.sim is Some(seed) { push_kv_hex(&mut fuzz_env, sim.SEED_VAR, seed)? }
-        var r = run_one_in(
-            env,
-            exe,
-            k as u64,
-            args.timeout ?? DEFAULT_TIMEOUT,
-            tmp,
-            None,
-            fuzz_env.as_slice(),
-            args.runner,
-            text,
-            &mut none_samples,
-        )?
-        // The snapshots it sent (decision snapshots).
-        defer var snap_msg = text.init_like()
-        if not testrun_snapshots.compare(
-            env,
-            none_samples.as_slice(),
-            args.update_snapshots,
-            &mut snap_msg,
-            stdout,
-        )? {
-            if r.passed { r.v_from = text.len() } else { add(text, "\n")? }
-            add(text, snap_msg.as_slice())?
-            r.v_to = text.len()
-            r.passed = false
-        }
+        let r = run_test_checked(env, args, exe, k as u64, tmp, ds.alloc(), text, stdout)?
         ran +%= 1
         if args.json {
             let ns = env.clock().now().saturating_since(t0).as_nanos()
