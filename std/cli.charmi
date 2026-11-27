@@ -33,7 +33,9 @@
 //   positional argument), `short = 'p'`, `long = "name"`, `env = "VAR"`,
 //   `default = "text"` (parsed like a command-line value),
 //   `value_name = "N"`, `positional`, `flatten` (a library's option group,
-//   with an optional `prefix`) and `subcommand`.  On the struct type itself
+//   with an optional `prefix`), `subcommand`, `non_empty`, etc.  Boolean
+//   modifiers can be written bare before keyword arguments or named
+//   (`non_empty = true`) in any position.  On the struct type itself
 //   `@cli.arg("..")` is the program's (or the subcommand's) description.
 // * Layering: the command line, then `env`, then `default`, then `None` /
 //   `false`; a field with none of them is required.
@@ -77,8 +79,10 @@ import std.cli.parse.find_long
 import std.cli.parse.find_short
 import std.cli.parse.takes_next
 import std.cli.parse.write_config_of
+import std.cli.watch as live_watch
 import std.collections.List
 import std.env.Env
+import std.fs
 import std.heap
 import std.heap.Arena
 import std.io
@@ -94,6 +98,7 @@ import std.meta.text
 import std.process
 import std.str.fmt
 import std.str.parse as text_parse
+import std.sync.Cancel
 import std.testing
 import std.time
 import std.time.Duration
@@ -174,7 +179,7 @@ pub fn completions_text(comptime T: type, comptime prog: []u8, comptime shell: S
 
 // Emits the package's man page and shell completions at compile time when
 // built inside a package (`charmi build --emit-artifacts` / `charmi package`).
-fn emit_cli_artifacts(comptime T: type) void {
+pub(package) fn emit_cli_artifacts(comptime T: type) void {
     comptime {
         let prog = build_info.program_name()
         if prog.len > 0 {
@@ -444,7 +449,11 @@ pub const Error = struct {
                 w.print("error: `{}` is required", self.name)?
                 if self.hint is Some(h) { w.print(": {}", h)? }
             },
-            .BadValue => w.print("error: `{} {}`: {}", self.name, self.text, self.why)?,
+            .BadValue => if self.text.len == 0 {
+                w.print("error: `{}`: {}", self.name, self.why)?
+            } else {
+                w.print("error: `{} {}`: {}", self.name, self.text, self.why)?
+            },
             .UnknownCommand => {
                 w.print("error: unknown command `{}`", self.name)?
                 if self.hint is Some(h) { w.print(" (did you mean `{}`?)", h)? }
@@ -618,7 +627,7 @@ pub fn parse_all(comptime T: type, env: &Env) Parsed(T) {
 ///
 ///     let flags = cli.parse(Flags, &env).into_plain()   // no list, no `--config`
 pub fn Parsed(comptime T: type) type {
-    linear struct {
+    @send(T.send and T.sync) @sync(T.send and T.sync) linear struct {
         // in the arena, behind a pointer: the borrow checker ties what
         // `get` returns, and the views read from it, to the `Parsed`
         value: *mut T,
@@ -626,8 +635,14 @@ pub fn Parsed(comptime T: type) type {
         // address while the `Parsed` moves
         arena: *mut Arena,
         backing: Allocator,
+        // resolved TOML config file path (in the arena or static), stored as
+        // raw parts so `Parsed(T)` owns its data with no external borrow
+        cfg_path_ptr: *u8,
+        cfg_path_len: usize,
 
         const Self = @This()
+        const OWNS_POINTEE: bool = true
+        pub const DISPOSABLE: bool = true
 
         /// The options, borrowed from `self`: valid until `deinit`.
         pub fn get(self: &Self) &T {
@@ -636,13 +651,37 @@ pub fn Parsed(comptime T: type) type {
             unsafe { &*self.value }
         }
 
+        /// The resolved TOML config file path (or the candidate default path
+        /// for `@cli.app` when no file existed at startup, so a watcher can
+        /// pick it up if created later).  `None` when no config file applies.
+        pub fn config_path(self: &Self) ?[]u8 {
+            if self.cfg_path_len == 0 {
+                None
+            } else {
+                // SAFETY: `cfg_path_ptr..cfg_path_len` lives in the arena or
+                // static storage for the lifetime of `self`.
+                Some(unsafe { mem.from_raw_parts(u8, self.cfg_path_ptr, self.cfg_path_len) })
+            }
+        }
+
         /// Frees the memory of the options' lists and of the `--config` text.
         pub fn deinit(self: Self) void {
             comptime if T.linear {
                 comptime @compile_error_at(T, "`cli.Parsed(T)`: `T` must not be linear")
             } else {
-                let Self { value: _, arena, backing } = self
+                let Self { value: _, arena, backing, cfg_path_ptr: _, cfg_path_len: _ } = self
                 close(arena, backing)
+            }
+        }
+
+        // Transfers ownership of the heap arena and value pointer to `std.cli.watch`.
+        pub(package) fn into_raw(self: Self) (*mut u8, *mut Arena, Allocator, *u8, usize) {
+            comptime if T.linear {
+                comptime @compile_error_at(T, "`cli.Parsed(T)`: `T` must not be linear")
+            } else {
+                let Self { value, arena, backing, cfg_path_ptr, cfg_path_len } = self
+                // SAFETY: `value` is a valid heap pointer into `arena` transferred to `SnapshotCell`.
+                (unsafe { @bit_cast(*mut u8, value) }, arena, backing, cfg_path_ptr, cfg_path_len)
             }
         }
 
@@ -659,7 +698,7 @@ pub fn Parsed(comptime T: type) type {
                     ),
                 )
             } else {
-                let Self { value, arena, backing } = self
+                let Self { value, arena, backing, cfg_path_ptr: _, cfg_path_len: _ } = self
                 // SAFETY: `value` was written by `keep` and the arena that
                 // holds it is freed only below.
                 let v = unsafe { value.read() }
@@ -670,14 +709,95 @@ pub fn Parsed(comptime T: type) type {
     }
 }
 
-// `v` in `arena` as the `Parsed` that owns both; the arena is closed if it
-// has no room for `v`.
-fn keep(comptime T: type, arena: *mut Arena, backing: Allocator, v: T) Error!Parsed(T) {
-    match arena_alloc(arena).alloc_one(T) {
+/// Live-reloading `@cli.app` configuration backed by `std.fs` file watching.
+pub fn Live(comptime T: type) type { live_watch.Live(T) }
+
+/// Borrowed snapshot guard returned by `Live(T).read()`.
+pub fn Guard(comptime T: type) type { live_watch.Guard(T) }
+
+/// Failure returned by `try_watch` and `try_watch_validated`.
+pub const WatchError = live_watch.WatchError
+
+/// Parses `T` from the process's argv, credentials, env and config file, and
+/// returns a `Live(T)` ready for live reloading.
+pub fn watch(comptime T: type, env: &Env, alloc: Allocator) Live(T) {
+    live_watch.watch(T, env, alloc)
+}
+
+/// Like `watch`, running `validate(&cfg)` on startup and on every reload.
+pub fn watch_validated(comptime T: type, env: &Env, alloc: Allocator, validate: fn(&T) ?[]u8) Live(
+    T,
+) {
+    live_watch.watch_validated(T, env, alloc, validate)
+}
+
+/// Fallible live-config constructor for custom `argv` and explicit `config_path`.
+pub fn try_watch(
+    comptime T: type,
+    fs_cap: &fs.Fs,
+    alloc: Allocator,
+    argv: Argv,
+    config_path: []u8,
+) WatchError!Live(T) {
+    live_watch.try_watch(T, fs_cap, alloc, argv, config_path)
+}
+
+/// Fallible live-config constructor with a `validate` callback.
+pub fn try_watch_validated(
+    comptime T: type,
+    fs_cap: &fs.Fs,
+    alloc: Allocator,
+    argv: Argv,
+    config_path: []u8,
+    validate: fn(&T) ?[]u8,
+) WatchError!Live(T) {
+    live_watch.try_watch_validated(T, fs_cap, alloc, argv, config_path, validate)
+}
+
+/// Convenience server task for `http.tasks((..., cli.follow(App, &app.cfg, &env)))`.
+pub fn follow(comptime S: type, comptime L: type, live: &L, env: &Env) impl fn(&S, Cancel) void {
+    live_watch.follow(S, L, live, env)
+}
+
+// `v` in `arena` as the `Parsed` that owns both; `cfg_path` is copied into
+// `arena` so `Parsed.config_path()` never dangles if the caller's path was
+// temporary.  The arena is closed if it has no room.
+pub(package) fn keep(
+    comptime T: type,
+    arena: *mut Arena,
+    backing: Allocator,
+    v: T,
+    cfg_path: []u8,
+) Error!Parsed(T) {
+    comptime assert_free(T)
+    let a = arena_alloc(arena)
+    let (path_ptr, path_len) = if cfg_path.len == 0 {
+        (cfg_path.ptr, 0usize)
+    } else {
+        match a.alloc(u8, cfg_path.len) {
+            Ok(dst_ptr) => {
+                // SAFETY: `dst_ptr` holds `cfg_path.len` writable bytes in `arena`.
+                let dst = unsafe { mem.from_raw_parts_mut(u8, dst_ptr, cfg_path.len) }
+                let _ = mem.copy(u8, dst, cfg_path)
+                (dst_ptr as *u8, cfg_path.len)
+            },
+            Err(_) => {
+                close(arena, backing)
+                return Err(out_of_memory())
+            },
+        }
+    }
+    match a.alloc_one(T) {
         Ok(p) => {
             // SAFETY: `p` is a fresh block for one `T`, freed with the arena.
             unsafe { p.write(v) }
-            Ok(Parsed(T) { value: p, arena: arena, backing: backing })
+            Ok(Parsed(T) {
+                value: p,
+                arena: arena,
+                backing: backing,
+                cfg_path_ptr: path_ptr,
+                cfg_path_len: path_len,
+            })
         },
         Err(_) => {
             close(arena, backing)
@@ -716,7 +836,7 @@ fn fields_hold_arena(comptime T: type) bool {
 
 // A source of words and the allocator a list's slice is taken from: what
 // `run` reads.  Lives in the arena of the `Parsed` it helps make.
-fn Held(comptime S: type) type {
+pub(package) fn Held(comptime S: type) type {
     struct {
         pub mut inner: S,
         pub mut alloc: Allocator,
@@ -745,7 +865,7 @@ fn out_of_memory() Error {
 
 // An empty arena over `backing`, on the heap: its allocator keeps its
 // address while the `Parsed` that owns it moves.
-fn open(backing: Allocator) Error!*mut Arena {
+pub(package) fn open(backing: Allocator) Error!*mut Arena {
     let arena = match Arena.init(backing) {
         Ok(a) => a,
         Err(_) => return Err(out_of_memory()),
@@ -763,18 +883,19 @@ fn open(backing: Allocator) Error!*mut Arena {
     }
 }
 
-// Frees the arena `open` made over `backing`, and all it holds.
-fn close(arena: *mut Arena, backing: Allocator) void {
+// Wipes and frees the arena `open` made over `backing`, and all it holds
+// (including any `cli.Secret` values and raw config/credential bytes).
+pub(package) fn close(arena: *mut Arena, backing: Allocator) void {
     // SAFETY: `arena` came from `open(backing)` and is not used again.
     unsafe {
         let a = arena.read()
         backing.destroy(Arena, arena)
-        a.deinit()
+        a.wipe_and_deinit()
     }
 }
 
 // The allocator of the arena `open` made.
-fn arena_alloc(arena: *mut Arena) Allocator {
+pub(package) fn arena_alloc(arena: *mut Arena) Allocator {
     // SAFETY: the arena lives until `close`; the allocator is not used after it.
     unsafe { (&*arena).allocator() }
 }
@@ -783,7 +904,8 @@ fn arena_alloc(arena: *mut Arena) Allocator {
 // A list's values are stored through a pointer (`fill_list`), so the borrow
 // checker ties the parsed value to the source itself, not only to the words
 // it views: the source must outlive the call, and it lives as long as the arena.
-fn hold(comptime S: type, arena: *mut Arena, inner: S) Error!&Held(S) {
+pub(package) fn hold(comptime S: type, arena: *mut Arena, inner: S) Error!&Held(S) {
+    comptime assert_free(S)
     let alloc = arena_alloc(arena)
     let p = match alloc.alloc_one(Held(S)) {
         Ok(p) => p,
@@ -829,7 +951,7 @@ pub fn parse(comptime T: type, env: &Env) Parsed(T) {
         Err(_) => die(env),
     }
     match run(T, Held(OsArgv), src) {
-        Ok(v) => match keep(T, arena, backing, v) {
+        Ok(v) => match keep(T, arena, backing, v, found.path) {
             Ok(parsed) => parsed,
             Err(_) => die(env),
         },
@@ -862,7 +984,7 @@ pub fn parse(comptime T: type, env: &Env) Parsed(T) {
 }
 
 // The command line's memory could not be had: status 2.
-fn die(env: &Env) never {
+pub(package) fn die(env: &Env) never {
     var err = env.stderr()
     let _ = fmt("error: out of memory reading the command line\n").write_to(&mut err)
     process.exit(2)
@@ -897,7 +1019,7 @@ pub fn fail(comptime T: type, env: &Env, why: []u8) never {
 // an empty text; a file named but unreadable ends the program (status 2, 78
 // for an `@cli.app`).  The text is taken from `alloc` (the arena of the
 // `Parsed`), which frees it: the parsed value may hold views of it, as of argv.
-fn read_config(comptime T: type, env: &Env, alloc: Allocator) settings.Found {
+pub(package) fn read_config(comptime T: type, env: &Env, alloc: Allocator) settings.Found {
     let src = OsArgv {
         args: env.args(),
         vars: env.vars(),
@@ -940,7 +1062,7 @@ pub(package) fn configured(comptime T: type) bool {
 
 // The help (`full`) or the usage line of the command the words from `at`
 // name: `T`, or the subcommand they pick (`sub`: its word).
-fn help_of(
+pub(package) fn help_of(
     comptime T: type,
     comptime S: type,
     src: &S,
@@ -1069,7 +1191,7 @@ fn parse_from(comptime T: type, comptime S: type, inner: S, alloc: Allocator) Er
         },
     }
     match run(T, Held(S), src) {
-        Ok(v) => keep(T, arena, alloc, v),
+        Ok(v) => keep(T, arena, alloc, v, ""),
         Err(e) => {
             close(arena, alloc)
             Err(e)
@@ -1083,7 +1205,7 @@ pub fn write_config(comptime T: type, argv: &ConfigArgv, w: dyn io.Writer) IoErr
     write_config_of(T, ConfigArgv, argv, w)
 }
 
-fn run(comptime T: type, comptime S: type, src: &S) Error!T {
+pub(package) fn run(comptime T: type, comptime S: type, src: &S) Error!T {
     comptime if settings.is_app(T) { settings.check_keys(T, src.config_text())? }
     comptime if T.kind_of == .Enum {
         commands(T, S, src, 1)
@@ -1698,4 +1820,84 @@ test "an option with `missing` takes a bare form (argparse nargs=?)" {
     let none = Argv { words: &["prog", "f"], env: &[] }
     defer let e = testing.expect_ok(Parsed(Wait), Error, try_parse(Wait, &none, heap.page()))?
     testing.expect(e.get().next.is_none())?
+}
+
+const TestBuf = @satisfies(io.Writer) struct {
+    buf: [256]u8,
+    len: usize,
+
+    pub fn write(self: &mut Self, data: []u8) IoError!usize {
+        for b in data {
+            if self.len < 256 {
+                self.buf[self.len] = b
+                self.len +%= 1
+            }
+        }
+        Ok(data.len)
+    }
+
+    pub fn flush(self: &mut Self) IoError!void {
+        let _ = self
+        Ok()
+    }
+
+    pub fn text(self: &Self) []u8 { self.buf.slice(0, self.len) ?? "" }
+}
+
+const NamedBoolOpts = struct {
+    @arg("Listen address", default = "127.0.0.1:8080", non_empty = true) pub listen: []u8,
+    @arg("Verbosity", short = 'v', count = true) pub verbose: u32,
+    @arg("Input file", value_name = "FILE", positional = true) pub file: ?[]u8,
+    @arg("Flag only", default = "a", no_file = true, no_env = true) pub flag_only: []u8,
+}
+
+test "BadValue omits trailing space when text is empty" {
+    var empty_buf = TestBuf { buf: [0u8] ** 256, len: 0 }
+    let empty_err = Error {
+        kind: Kind.BadValue,
+        name: "--listen",
+        text: "",
+        why: "must not be empty",
+        hint: None,
+    }
+    let _ = empty_err.write_to(dyn io.Writer(&mut empty_buf))
+    testing.expect(empty_buf.text() == "error: `--listen`: must not be empty\n")?
+
+    var non_empty_buf = TestBuf { buf: [0u8] ** 256, len: 0 }
+    let bad_err = Error {
+        kind: Kind.BadValue,
+        name: "--port",
+        text: "abc",
+        why: "must be an integer",
+        hint: None,
+    }
+    let _ = bad_err.write_to(dyn io.Writer(&mut non_empty_buf))
+    testing.expect(non_empty_buf.text() == "error: `--port abc`: must be an integer\n")?
+}
+
+test "@cli.arg named boolean modifiers work after keyword arguments" {
+    let empty_argv = Argv { words: &["prog", "--listen", ""], env: &[] }
+    let err = match try_parse(NamedBoolOpts, &empty_argv, heap.page()) {
+        Err(e) => e,
+        Ok(p) => {
+            p.deinit()
+            testing.expect(false)?
+            return Ok()
+        },
+    }
+    testing.expect(err.kind == Kind.BadValue)?
+    var out = TestBuf { buf: [0u8] ** 256, len: 0 }
+    let _ = err.write_to(dyn io.Writer(&mut out))
+    testing.expect(out.text() == "error: `--listen`: must not be empty\n")?
+
+    let ok_argv = Argv { words: &["prog", "-vvv", "in.txt"], env: &[] }
+    defer let parsed = testing.expect_ok(
+        Parsed(NamedBoolOpts),
+        Error,
+        try_parse(NamedBoolOpts, &ok_argv, heap.page()),
+    )?
+    testing.expect(parsed.get().listen == "127.0.0.1:8080")?
+    testing.expect_eq(3u32, parsed.get().verbose)?
+    testing.expect(parsed.get().file == Some("in.txt"))?
+    testing.expect(parsed.get().flag_only == "a")?
 }

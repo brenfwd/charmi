@@ -1634,3 +1634,120 @@ class Phase12gFeatureTests(MvsCase):
                 )
             ra_ok = self.charmi("audit", "--deny-unsafe", cwd=app)
             self.assertEqual(ra_ok.returncode, 0, f"{allow_entry}: {ra_ok.stderr}")
+
+
+@unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
+class DepsSecurityTests(MvsCase):
+    """Security and DoS hardening in deps fetch and tree extraction:
+    unpacked size cap, bad CHARMI_FETCH_MAX rejection, case/NFC path collisions, and ref/argv validation."""
+
+    def _commit_raw_tree(self, name: str, entries: list[tuple[str, bytes]], tag: str = "v1.0.0") -> gitrepo.Repo:
+        """Create a repo whose tree contains `entries` (path, bytes) directly via git plumbing,
+        so colliding names work identically on case-sensitive and case-insensitive host filesystems."""
+        repo = gitrepo.Repo(self.repos, name)
+        def git_in(data: bytes, *args: str) -> str:
+            r = subprocess.run(
+                ["git", *args],
+                cwd=repo.bare,
+                input=data,
+                env=gitrepo.clean_env(),
+                check=True,
+                capture_output=True,
+            )
+            return r.stdout.decode("ascii").strip()
+
+        # Build nested trees from flat slash-separated paths.
+        def build_tree(items: list[tuple[str, bytes]]) -> str:
+            files: list[tuple[str, bytes]] = []
+            dirs: dict[str, list[tuple[str, bytes]]] = {}
+            for p, data in items:
+                if "/" in p:
+                    head, rest = p.split("/", 1)
+                    dirs.setdefault(head, []).append((rest, data))
+                else:
+                    files.append((p, data))
+            lines: list[bytes] = []
+            for fname, data in files:
+                sha = git_in(data, "hash-object", "-w", "--stdin")
+                lines.append(f"100644 blob {sha}\t".encode("utf-8") + fname.encode("utf-8"))
+            for dname, subitems in dirs.items():
+                subsha = build_tree(subitems)
+                lines.append(f"040000 tree {subsha}\t".encode("utf-8") + dname.encode("utf-8"))
+            return git_in(b"\x00".join(lines) + b"\x00", "mktree", "-z")
+
+        tree_sha = build_tree(entries)
+        commit_sha = gitrepo.git(repo.bare, "commit-tree", tree_sha, "-m", "raw tree").strip()
+        gitrepo.git(repo.bare, "update-ref", f"refs/tags/{tag}", commit_sha)
+        gitrepo.git(repo.bare, "update-ref", "refs/heads/main", commit_sha)
+        return repo
+
+    def test_compressible_bomb_exceeds_extract_cap(self) -> None:
+        # 5 MiB of zeros compresses to ~10 KiB in git's pack (well under CHARMI_FETCH_MAX=1 MiB),
+        # but unpacks past the 4x (4 MiB) extraction cap.
+        repo = self.package("bomb", {"v1.0.0": {}})
+        repo.commit({"bomb.txt": "0" * (5 * 1024 * 1024)}, "bomb", "v1.0.1")
+        repo.push()
+        app = self.app({"bomb": self.req("bomb", "v1.0.1")})
+        r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_FETCH_MAX": "1"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("unpacks to more than 4 MiB", r.stderr)
+        # With CHARMI_FETCH_MAX=2 (8 MiB unpacked cap) it succeeds.
+        r_ok = self.charmi("fetch", cwd=app, extra_env={"CHARMI_FETCH_MAX": "2"})
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+    def test_invalid_fetch_max_env_is_diagnosed(self) -> None:
+        repo = self.package("tiny", {"v1.0.0": {}})
+        repo.push()
+        app = self.app({"tiny": self.req("tiny", "v1.0.0")})
+        r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_FETCH_MAX": "notanumber"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("invalid `CHARMI_FETCH_MAX`", r.stderr)
+
+    def test_case_and_nfc_path_collisions_are_refused(self) -> None:
+        manifest = b'[package]\nname = "col"\nversion = "1.0.0"\n'
+        src = b"pub fn x() i32 { 0 }\n"
+        cases = [
+            ("case_file", [("charmi.toml", manifest), ("src/col.charmi", src), ("README.txt", b"a"), ("readme.txt", b"b")]),
+            ("case_dir", [("charmi.toml", manifest), ("src/col.charmi", src), ("Dir/a.txt", b"a"), ("dir/b.txt", b"b")]),
+            ("nfc_nfd", [("charmi.toml", manifest), ("src/col.charmi", src), ("caf\u00e9.txt", b"a"), ("cafe\u0301.txt", b"b")]),
+        ]
+        for label, entries in cases:
+            repo = self._commit_raw_tree(f"col_{label}", entries)
+            app = os.path.join(self.work, f"app_{label}")
+            os.makedirs(os.path.join(app, "src"), exist_ok=True)
+            with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(
+                    f'[package]\nname = "app_{label}"\n\n[dependencies]\n'
+                    f'col = {{ git = "{repo.url}", tag = "v1.0.0" }}\n'
+                )
+            with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn main() i32 { 0 }\n")
+            r = self.charmi("fetch", cwd=app)
+            self.assertEqual(r.returncode, 1, f"{label}: {r.stderr}")
+            self.assertIn("collide on case-insensitive or normalizing file systems", r.stderr, label)
+
+    def test_ref_rev_syntax_and_option_injection_are_refused(self) -> None:
+        repo = self.package("reftest", {"v1.0.0": {}})
+        repo.commit({"src/reftest.charmi": "pub fn x() i32 { 1 }\n"}, "second", "v1.0.1")
+        repo.push()
+        bad_refs = [
+            ('tag = "v1.0.1~1"', "tilde rev syntax"),
+            ('tag = "v1.0.1^{commit}"', "brace rev syntax"),
+            ('tag = "-v1.0.0"', "leading dash tag"),
+            ('branch = "main~0"', "tilde branch"),
+            ('rev = "-x"', "leading dash rev"),
+        ]
+        for idx, (ref_spec, label) in enumerate(bad_refs):
+            app = os.path.join(self.work, f"app_ref_{idx}")
+            os.makedirs(os.path.join(app, "src"), exist_ok=True)
+            with open(os.path.join(app, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(
+                    f'[package]\nname = "app_ref_{idx}"\n\n[dependencies]\n'
+                    f'reftest = {{ git = "{repo.url}", {ref_spec} }}\n'
+                )
+            with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn main() i32 { 0 }\n")
+            r = self.charmi("fetch", cwd=app)
+            self.assertEqual(r.returncode, 1, f"{label}: expected failure, got {r.stderr}")
+            self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")), label)
+
