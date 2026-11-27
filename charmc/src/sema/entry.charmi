@@ -274,6 +274,47 @@ fn report_main(ds: &mut Diagnostics, sp: Span, problems: []Text) Abort!void {
     Ok()
 }
 
+/// The problem with the return type of a parameterless `main`, if any.
+fn main_return_problem(ck: &mut Checker, ret: TypeId, problems: &mut List(Text)) Abort!void {
+    let ret_ok = ret == types.I32 or ret == types.VOID or core.is_err(ret)
+    if not ret_ok {
+        let mk = ck.ds.mark()
+        ck.ds.push("`main` without parameters must return `i32` or `void`, not `")?
+        push_ty(ck, ret)?
+        ck.ds.push("` (take `env: Env` to return `!void`)")?
+        problems.push(ck.ds.since(mk))?
+    }
+    Ok()
+}
+
+/// The problem with the type `p0` of `main`'s parameter, which is not std.env's `Env`.
+fn env_param_problem(
+    ck: &mut Checker,
+    param_ty: TypeId,
+    env_ty: ?TypeId,
+    problems: &mut List(Text),
+) Abort!void {
+    let mk = ck.ds.mark()
+    ck.ds.push("`main`'s parameter must be std.env's `Env`, not `")?
+    push_ty(ck, param_ty)?
+    ck.ds.push("`")?
+    let is_env_ref = match ck.ts.kind(param_ty) {
+        Ty.Ref(r) => same(Some(r.to), env_ty) and env_ty.is_some(),
+        _ => false,
+    }
+    let own_env = match ck.ts.struct_of(param_ty) {
+        Some(st) => mem.ends_with(ck.ts.text(st.name), "Env"),
+        None => false,
+    }
+    if is_env_ref {
+        ck.ds.push(" (take `env: &Env` to borrow it, or `env: Env` to own it)")?
+    } else if own_env {
+        ck.ds.push(" (a type of the program's own)")?
+    }
+    problems.push(ck.ds.since(mk))?
+    Ok()
+}
+
 fn main_problems(
     ck: &mut Checker,
     d: &ast.FnDecl,
@@ -296,14 +337,7 @@ fn main_problems(
             },
             None => return Err(Abort.Internal),
         }
-        let ret_ok = ret == types.I32 or ret == types.VOID or core.is_err(ret)
-        if not ret_ok {
-            let mk = ck.ds.mark()
-            ck.ds.push("`main` without parameters must return `i32` or `void`, not `")?
-            push_ty(ck, ret)?
-            ck.ds.push("` (take `env: Env` to return `!void`)")?
-            problems.push(ck.ds.since(mk))?
-        }
+        main_return_problem(ck, ret, problems)?
         return Ok()
     }
     let env_ty = env_type(ck, None)?
@@ -317,24 +351,7 @@ fn main_problems(
     } else if core.is_err(p0) {} else if env_ty.is_none() or
         core.is_err(env_ty ?? core.ERR) or
         not (same(Some(p0), env_ty) or is_env_ref(ck, p0)?) {
-        let mk = ck.ds.mark()
-        ck.ds.push("`main`'s parameter must be std.env's `Env`, not `")?
-        push_ty(ck, p0)?
-        ck.ds.push("`")?
-        let is_env_ref = match ck.ts.kind(p0) {
-            Ty.Ref(r) => same(Some(r.to), env_ty) and env_ty.is_some(),
-            _ => false,
-        }
-        let own_env = match ck.ts.struct_of(p0) {
-            Some(st) => mem.ends_with(ck.ts.text(st.name), "Env"),
-            None => false,
-        }
-        if is_env_ref {
-            ck.ds.push(" (take `env: &Env` to borrow it, or `env: Env` to own it)")?
-        } else if own_env {
-            ck.ds.push(" (a type of the program's own)")?
-        }
-        problems.push(ck.ds.since(mk))?
+        env_param_problem(ck, p0, env_ty, problems)?
     } else if ret == types.I32 {
         problems.push(
             ck.ds.text(
@@ -625,6 +642,55 @@ fn call(ck: &mut Checker, ty: TypeId, span: Span, f: FnId, args: []ExprId) Abort
     ck.hir.add_expr(ty, span, HExprKind.Call(hir.HCall { func: Callee.Fn(f), args: run }))
 }
 
+/// The error set of `main`'s result `res` for the start-up (None for a `void` main); `proceed` is false when the
+/// start-up is not built (`main`'s result is no error result, or a linear payload was reported).
+fn start_error_set(ck: &mut Checker, res: TypeId, span: Span) Abort!(bool, ?TypeId) {
+    var es: ?TypeId = None
+    if res != types.VOID {
+        if not is_result(&ck.ts, res) { return Ok((false, None)) }
+        let e = err_arg(&ck.ts, res)
+        let n = match ck.ts.enum_of(e) {
+            Some(info) => info.variants.len(),
+            None => return Ok((false, None)),
+        }
+        if ck.ts.error_set_of(e) is Some(info) and info.has_error { return Ok((false, None)) }
+        es = Some(e)
+        var vi: usize = 0
+        while vi < n {
+            let v = match ck.ts.enum_of(e) {
+                Some(info) => *info.variants.get(vi)?,
+                None => return Err(Abort.Internal),
+            }
+            vi += 1
+            let p = v.payload ?? continue
+            if not is_linear(&mut ck.ts, p)? { continue }
+            var shape = List(u8).init(ck.alloc)
+            let r = intrinsics.variant_shape(&ck.ts, ck.ts.text(v.name), Some(p), &mut shape)
+            let payload_err = match r {
+                Ok(_) => linear_payload_error(ck, &shape, e, span),
+                Err(x) => Err(x),
+            }
+            shape.deinit()
+            payload_err?
+            return Ok((false, None))
+        }
+    }
+    Ok((true, es))
+}
+
+/// The call that ends the start-up on success: `start_ok` with the leak check on, or `--leak-check=all`'s function.
+fn start_ok_call(ck: &mut Checker, ems: ModId, start_ok: FnId, span: Span) Abort!?ExprId {
+    let leak_on = ck.v.leak_check == 1
+    let lc = ck.hir.add_expr(types.BOOL, span, HExprKind.BoolLit(hir.HBoolLit { value: leak_on }))?
+    var ok_call = call(ck, types.I32, span, start_ok, &[lc])?
+    if ck.v.leak_check == 2 {
+        // `--leak-check=all`: the C allocator's blocks too.
+        let all_fn = env_start_all(ck, ems, span)? ?? return Ok(None)
+        ok_call = call(ck, types.I32, span, all_fn, &[])?
+    }
+    Ok(Some(ok_call))
+}
+
 /// The start-up of a `main(env: Env)` program: HIR of
 /// `main(argc: i32, argv: usize, envp: usize) i32` that builds the `Env`
 /// with std.env's `from_os` and calls the user's `main`; `Ok` gives
@@ -638,35 +704,8 @@ pub fn build_env_start(ck: &mut Checker) Abort!void {
         None => return Err(Abort.Internal),
     }
     let fns = env_start_fns(ck, ems, span)? ?? return Ok()
-    var es: ?TypeId = None
-    if res != types.VOID {
-        if not is_result(&ck.ts, res) { return Ok() }
-        let e = err_arg(&ck.ts, res)
-        let n = match ck.ts.enum_of(e) {
-            Some(info) => info.variants.len(),
-            None => return Ok(),
-        }
-        if ck.ts.error_set_of(e) is Some(info) and info.has_error { return Ok() }
-        es = Some(e)
-        var vi: usize = 0
-        while vi < n {
-            let v = match ck.ts.enum_of(e) {
-                Some(info) => *info.variants.get(vi)?,
-                None => return Err(Abort.Internal),
-            }
-            vi += 1
-            let p = v.payload ?? continue
-            if not is_linear(&mut ck.ts, p)? { continue }
-            var shape = List(u8).init(ck.alloc)
-            let r = intrinsics.variant_shape(&ck.ts, ck.ts.text(v.name), Some(p), &mut shape)
-            let r2 = match r {
-                Ok(_) => linear_payload_error(ck, &shape, e, span),
-                Err(x) => Err(x),
-            }
-            shape.deinit()
-            return r2
-        }
-    }
+    let (proceed, es) = start_error_set(ck, res, span)?
+    if not proceed { return Ok() }
     let argc = new_param(ck, "argc", types.I32, span, ARGC_ID)?
     let argv = new_param(ck, "argv", types.USIZE, span, ARGC_ID + 1)?
     let envp = new_param(ck, "envp", types.USIZE, span, ARGC_ID + 2)?
@@ -713,14 +752,7 @@ pub fn build_env_start(ck: &mut Checker) Abort!void {
         user_call = finish_lent(ck, le, user_call, res, rid, span, &mut pre, &mut locals)?
             ?? return Ok()
     }
-    let leak_on = ck.v.leak_check == 1
-    let lc = ck.hir.add_expr(types.BOOL, span, HExprKind.BoolLit(hir.HBoolLit { value: leak_on }))?
-    var ok_call = call(ck, types.I32, span, fns.start_ok, &[lc])?
-    if ck.v.leak_check == 2 {
-        // `--leak-check=all`: the C allocator's blocks too.
-        let all_fn = env_start_all(ck, ems, span)? ?? return Ok()
-        ok_call = call(ck, types.I32, span, all_fn, &[])?
-    }
+    var ok_call = start_ok_call(ck, ems, fns.start_ok, span)? ?? return Ok()
     let body = match es {
         None => {
             let st = ck.hir.add_stmt(span, HStmtKind.ExprStmt(hir.HExprStmt { expr: user_call }))?

@@ -1,0 +1,642 @@
+// sema.test_runner: the `charmi:test_main` runner of `charmc test` (spec 7.5): its per-test cases, arguments
+// (`runner_call`, `test_args`) and the match over the test index.  `sema.tests` collects and checks the blocks.
+
+import build.project
+import build.project.search
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import diagnostics.render
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.resolve
+import frontend.resolve.Resolve
+import frontend.resolve.SymKind
+import sema.core
+import sema.embed_tests
+import sema.entry
+import sema.escape_attrs
+import sema.expr
+import sema.hir
+import sema.hir.Callee
+import sema.hir.ExprId
+import sema.hir.FnId
+import sema.hir.HExprKind
+import sema.hir.HPatKind
+import sema.hir.HStmtKind
+import sema.intrinsics
+import sema.state
+import sema.state.Checker
+import sema.state_report.error_full
+import sema.state_say.span_of
+import sema.state_say.ttext_to_ds
+import sema.stmts
+import sema.tests.ParamKind
+import sema.tests.RUNNER_NAMES
+import sema.tests.TEST_MAIN_SYMBOL
+import sema.tests.call
+import sema.tests.failure_type
+import sema.tests.hfn_of
+import sema.tests.int_lit
+import sema.tests.is_some_eq
+import sema.tests.local_ref
+import sema.tests.lookup_in
+import sema.tests.module_label
+import sema.tests.n0201
+import sema.tests.param_types
+import sema.tests.std_scope
+import sema.tests.test_param_kinds
+import sema.tests.testing_module
+import sema.type_eval
+import sema.type_eval_lookup.const_type_value
+import sema.types
+import sema.types_kind.is_linear
+import sema.types_names.write_type
+import sema.types_preds.is_result
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import support.ids
+import support.ids.ModId
+import support.ids.NodeId
+import support.ids.SymId
+import support.ids.TypeId
+
+/// `{ fn(args); status }`.
+pub fn runner_call(
+    ck: &mut Checker,
+    f: FnId,
+    args: []ExprId,
+    status: u64,
+    span: Span,
+) Abort!ExprId {
+    let ret = match ck.hir.func(f) {
+        Some(h) => h.ret,
+        None => return Err(Abort.Internal),
+    }
+    let c = call(ck, ret, span, f, args)?
+    let st = ck.hir.add_stmt(span, HStmtKind.ExprStmt(hir.HExprStmt { expr: c }))?
+    let stmts = ck.hir.typed_run(hir.StmtId, &[st])?
+    let tail = int_lit(ck, types.I32, span, status)?
+    ck.hir.add_expr(types.I32, span, HExprKind.Block(hir.HBlock {
+        stmts: stmts,
+        tail: Some(tail),
+        end_span: span,
+        is_unsafe: false,
+        macro_origin: None,
+    }))
+}
+
+/// The runner's arguments for test `f`: a fresh `Env` from std.env's
+/// `from_os` over the runner's argc / argv / envp (lent through `lent` for
+/// `env: &Env`), and std.heap's `process()`; appended to `out`, false when
+/// one is missing.
+pub fn test_args(
+    ck: &mut Checker,
+    main_params: [3]hir.LocalId,
+    main_locals: &mut List(hir.LocalId),
+    f: FnId,
+    span: Span,
+    out: &mut List(ExprId),
+    lent: &mut ?entry.LentEnv,
+) Abort!bool {
+    var kinds = List(ParamKind).init(ck.alloc)
+    let r = test_param_kinds(ck, f, &mut kinds)
+    let r2 = match r {
+        Ok(true) => args_in(ck, main_params, main_locals, kinds.as_slice(), span, out, lent),
+        Ok(false) => Ok(false),
+        Err(e) => Err(e),
+    }
+    kinds.deinit()
+    r2
+}
+
+fn args_in(
+    ck: &mut Checker,
+    main_params: [3]hir.LocalId,
+    main_locals: &mut List(hir.LocalId),
+    kinds: []ParamKind,
+    span: Span,
+    out: &mut List(ExprId),
+    lent: &mut ?entry.LentEnv,
+) Abort!bool {
+    for k in kinds {
+        match k {
+            ParamKind.Env | ParamKind.EnvRef => {
+                let ems = entry.env_module(ck) ?? return Ok(false)
+                let fns = entry.env_start_fns(ck, ems, span)? ?? return Ok(false)
+                let ret = match ck.hir.func(fns.from_os) {
+                    Some(h) => h.ret,
+                    None => return Err(Abort.Internal),
+                }
+                let a0 = local_ref(ck, types.I32, span, main_params[0])?
+                let a1 = local_ref(ck, types.USIZE, span, main_params[1])?
+                let a2 = local_ref(ck, types.USIZE, span, main_params[2])?
+                let env_val = call(ck, ret, span, fns.from_os, &[a0, a1, a2])?
+                if k == ParamKind.EnvRef {
+                    let id = main_locals.len().truncate(i64)
+                    let le = entry.lend_env(ck, env_val, ret, id, span, main_locals)?
+                    out.push(le.arg)?
+                    *lent = Some(le)
+                } else {
+                    out.push(env_val)?
+                }
+            },
+            ParamKind.Alloc => {
+                var pf: ?FnId = None
+                if std_scope(ck, "heap") is Some(hms) and
+                    lookup_in(ck, hms, "process")? is Some(ps) and
+                    hfn_of(&ck.res, ps) is Some(f) and
+                    ck.hir.func(f) is Some(h) {
+                    if ck.hir.ids_of(h.params).len == 0 { pf = Some(f) }
+                }
+                let f = pf ?? {
+                    let msg = ck.ds.text(
+                        "`std.heap` has no `fn process() Allocator` for a test's `alloc`",
+                    )?
+                    let label = ck.ds.text("cannot run this test")?
+                    let help = ck.ds.text(
+                        "the standard library's heap.charmi is incomplete (decisions D-262)",
+                    )?
+                    error_full(ck, "N0201", msg, Some(span), label, &[], &[], Some(help))?
+                    return Ok(false)
+                }
+                let ret = match ck.hir.func(f) {
+                    Some(h) => h.ret,
+                    None => return Err(Abort.Internal),
+                }
+                out.push(call(ck, ret, span, f, &[])?)?
+            },
+        }
+    }
+    Ok(true)
+}
+
+/// A test of the runner: its display name, function and span.
+const RunTest = struct {
+    name: Text,
+    func: FnId,
+    span: Span,
+}
+
+/// The runner's arm for test `t`: a by-value `match` of its result
+/// (`build_test_runner`); None when its signature or set failed.
+fn test_case(
+    ck: &mut Checker,
+    main_params: [3]hir.LocalId,
+    main_locals: &mut List(hir.LocalId),
+    t: RunTest,
+    runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
+    failure: ?TypeId,
+) Abort!?ExprId {
+    let res = match ck.hir.func(t.func) {
+        Some(h) => h.ret,
+        None => return Err(Abort.Internal),
+    }
+    if ck.ts.enum_of(res).is_none() or not is_result(&ck.ts, res) { return Ok(None) }
+    let es = match ck.ts.enum_of(res) {
+        Some(e) => ck.ts.elem(e.args, 1),
+        None => return Ok(None),
+    }
+    if ck.ts.enum_of(es).is_none() { return Ok(None) }
+    let span = t.span
+    var args = List(ExprId).init(ck.alloc)
+    var lent: ?entry.LentEnv = None
+    let ok = test_args(ck, main_params, main_locals, t.func, span, &mut args, &mut lent)
+    let r = match ok {
+        Ok(true) => case_in(
+            ck,
+            main_locals,
+            t,
+            runners,
+            err_fmt_fns,
+            failure,
+            res,
+            es,
+            args.as_slice(),
+            lent,
+        ),
+        Ok(false) => Ok(None),
+        Err(e) => Err(e),
+    }
+    args.deinit()
+    r
+}
+
+fn case_in(
+    ck: &mut Checker,
+    main_locals: &mut List(hir.LocalId),
+    t: RunTest,
+    runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
+    failure: ?TypeId,
+    res: TypeId,
+    es: TypeId,
+    args: []ExprId,
+    lent: ?entry.LentEnv,
+) Abort!?ExprId {
+    let span = t.span
+    var c = call(ck, res, span, t.func, args)?
+    // `env: &Env`: the runner's `Env` is finished before the result is matched.
+    defer var pre = List(hir.StmtId).init(ck.alloc)
+    if lent is Some(le) {
+        pre.push(le.stmt)?
+        let id = main_locals.len().truncate(i64)
+        c = entry.finish_lent(ck, le, c, res, id, span, &mut pre, main_locals)? ?? return Ok(None)
+    }
+    var arms = List(u32).init(ck.alloc)
+    let r = case_arms(ck, main_locals, t, runners, err_fmt_fns, failure, res, es, &mut arms)
+    let out: Abort!?ExprId = match r {
+        Ok(true) => match ck.hir.run(arms.as_slice()) {
+            Ok(run) => match ck.hir.add_expr(types.I32, span, HExprKind.Match(hir.HMatch {
+                scrutinee: c,
+                arms: run,
+                match_span: span,
+                ref_mode: EMPTY,
+            })) {
+                Ok(m) => if pre.len() == 0 {
+                    Ok(Some(m))
+                } else {
+                    match entry.i32_block(&mut ck.hir, span, pre.as_slice(), m) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) => Err(e),
+                    }
+                },
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        Ok(false) => Ok(None),
+        Err(e) => Err(e),
+    }
+    arms.deinit()
+    out
+}
+
+fn error_variant_arm(
+    ck: &mut Checker,
+    main_locals: &mut List(hir.LocalId),
+    t: RunTest,
+    tn: usize,
+    err_runner: FnId,
+    err_fmt_fns: ?(FnId, FnId),
+    v: types.EnumVariant,
+) Abort!?(?hir.PatId, ExprId) {
+    let span = t.span
+    if v.payload is Some(p) and is_linear(&mut ck.ts, p)? { return Ok(None) }  // X0003 (reported)
+    if entry.formatted_test_error_arm(ck, main_locals, v, err_fmt_fns, span)? is Some(pair) {
+        return Ok(Some(pair))
+    }
+    let sub: ?hir.PatId = match v.payload {
+        Some(p) => Some(ck.hir.add_pat(span, p, HPatKind.Wild)?),
+        None => None,
+    }
+    let nm = entry.byte_slice_of(ck, t.name, tn, span)?
+    let vlen = ck.ts.text(v.name).len
+    let vname = ttext_to_ds(ck, v.name)?
+    let vn = entry.byte_slice_of(ck, vname, vlen, span)?
+    let body = runner_call(ck, err_runner, &[nm, vn], 1, span)?
+    Ok(Some((sub, body)))
+}
+
+fn case_arms(
+    ck: &mut Checker,
+    main_locals: &mut List(hir.LocalId),
+    t: RunTest,
+    runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
+    failure: ?TypeId,
+    res: TypeId,
+    es: TypeId,
+    arms: &mut List(u32),
+) Abort!bool {
+    let span = t.span
+    let wild = ck.hir.add_pat(span, types.VOID, HPatKind.Wild)?
+    let ok_pat = ck.hir.add_pat(span, res, HPatKind.Variant(hir.HPatVariant {
+        variant: types.OK_VARIANT as i64,
+        sub: Some(wild),
+    }))?
+    let ok_body = runner_call(ck, runners[0], &[], 0, span)?
+    let pats = ck.hir.typed_run(hir.PatId, &[ok_pat])?
+    arms.push(ck.hir.add_arm(hir.HMatchArm { pats: pats, body: ok_body, span: span })?)?
+    let tn = ck.ds.get_text(t.name).len
+    let n = match ck.ts.enum_of(es) {
+        Some(e) => e.variants.len(),
+        None => return Err(Abort.Internal),
+    }
+    for vi in 0..n {
+        let v = match ck.ts.enum_of(es) {
+            Some(e) => *e.variants.get(vi)?,
+            None => return Err(Abort.Internal),
+        }
+        var sub: ?hir.PatId = None
+        var body: ExprId = 0
+        let is_failure = match v.payload {
+            Some(p) => is_some_eq(failure, p) and ck.ts.text(v.name) == "TestFailed",
+            None => false,
+        }
+        if is_failure {
+            let p = v.payload?
+            let fname = ck.ds.text("$failure")?
+            var l = hir.new_local(fname, p, false, span)
+            l.id = main_locals.len().truncate(i64)
+            let fl = ck.hir.add_local(l)?
+            main_locals.push(fl)?
+            sub = Some(ck.hir.add_pat(span, p, HPatKind.Bind(hir.HPatBind { local: fl }))?)
+            let nm = entry.byte_slice_of(ck, t.name, tn, span)?
+            let fr = local_ref(ck, p, span, fl)?
+            body = runner_call(ck, runners[1], &[nm, fr], 1, span)?
+        } else {
+            let (s, b) = error_variant_arm(ck, main_locals, t, tn, runners[2], err_fmt_fns, v)?
+                ?? return Ok(false)
+            sub = s
+            body = b
+        }
+        let inner = ck.hir.add_pat(span, es, HPatKind.Variant(hir.HPatVariant {
+            variant: vi.truncate(i64),
+            sub: sub
+        }))?
+        let outer = ck.hir.add_pat(span, res, HPatKind.Variant(hir.HPatVariant {
+            variant: types.ERR_VARIANT as i64,
+            sub: Some(inner),
+        }))?
+        let ps = ck.hir.typed_run(hir.PatId, &[outer])?
+        arms.push(ck.hir.add_arm(hir.HMatchArm { pats: ps, body: body, span: span })?)?
+    }
+    Ok(true)
+}
+
+/// `charmc test`: `charmi:test_main(index: u32) i32`, HIR that
+/// calls the index-th test and matches its result by value: `Ok` calls
+/// std.testing's `runner_pass()` (status 0), `Err(.TestFailed(f))`
+/// `runner_fail(name, f)` (status 1), any other variant
+/// `runner_error(name, "V")` (status 1); an index past the tests gives 2.
+pub fn build_test_runner(ck: &mut Checker) Abort!void {
+    if not ck.v.tests_on or not ck.v.test_runner { return Ok() }
+    var tests = List(RunTest).init(ck.alloc)
+    var locals = List(hir.LocalId).init(ck.alloc)
+    let r = runner_in(ck, &mut tests, &mut locals)
+    tests.deinit()
+    locals.deinit()
+    r
+}
+
+fn runner_in(
+    ck: &mut Checker,
+    tests: &mut List(RunTest),
+    locals: &mut List(hir.LocalId),
+) Abort!void {
+    defer var buf = List(u8).init(ck.alloc)
+    var si: usize = 0
+    while si < ck.tests.test_syms.len() {
+        let sym = ck.tests.test_syms[si]
+        let item = *(ck.tests.test_items.get(si) ?? break)
+        si += 1
+        let td = match ck.ast.get(ast.NodeId { i: item }) {
+            Some(n) => match n.kind {
+                Kind.TestDecl(t) => (t, n.span),
+                _ => continue,
+            },
+            None => continue,
+        }
+        let span = td.0.name_span ?? td.1
+        let f = hfn_of(&ck.res, sym) ?? continue
+        let m = match ck.res.sym(sym) {
+            Some(x) => x.module,
+            None => None,
+        }
+        buf.clear()
+        if m is Some(mm) and module_label(ck, mm, &mut buf) is Err(e) {
+            return Err(e)
+        }
+        let mt = ck.ds.text(buf.as_slice())
+        buf.clear()
+        let nb = buf.extend_from_slice(ck.ast.text.get(td.0.name))
+        let nt = ck.ds.text(buf.as_slice())
+        let (Ok(mt), Ok(nt)) = (mt, nt) else {
+            return Err(Abort.Internal)
+        }
+        let _ = nb
+        match ck.hir.add_test(hir.HTest {
+            name: nt,
+            module: mt,
+            function: f,
+            span: span,
+            is_bench: td.0.is_bench,
+            is_fuzz: td.0.is_fuzz,
+        }) {
+            Ok(_) => {},
+            Err(e) => {
+                return Err(e)
+            },
+        }
+        match tests.push(RunTest { name: nt, func: f, span: span }) {
+            Ok(_) => {},
+            Err(_) => {
+                return Err(Abort.Internal)
+            },
+        }
+    }
+    buf.deinit()
+    let tms = testing_module(ck)
+    var first = match ck.res.mods.get(ck.v.entry) {
+        Some(ms) => ck.ast.span(ms.module)
+            ?? Span { file: 0, start: 0, end: 0, expansion: ids.NONE },
+        None => Span { file: 0, start: 0, end: 0, expansion: ids.NONE },
+    }
+    let have = ck.tests.test_syms.len() > 0
+    if have and ck.tests.test_syms.get(0) is Some(s) and ck.res.sym(*s) is Some(x) {
+        first = x.name_span
+    }
+    let tm = tms ?? {
+        if have {
+            let msg = ck.ds.text("cannot find `std.testing`, which runs the tests")?
+            // the stdlib directory of the search path (`graph.stdlib`).
+            let help = ck.ds.text(
+                "`charmi test` loads `std.testing` from the standard library (`std`); pass `--stdlib DIR` naming one that has `testing.charmi` (decisions D-215)",
+            )?
+            n0201(ck, first, msg, "tests need std.testing", help)?
+        }
+        return Ok()
+    }
+    var runners: [_]FnId = [0, 0, 0]
+    var ri: usize = 0
+    while ri < 3 {
+        let rname = RUNNER_NAMES[ri]
+        let rf = match lookup_in(ck, tm, rname)? {
+            Some(s) => hfn_of(&ck.res, s),
+            None => None,
+        }
+        match rf {
+            Some(f) => { runners[ri] = f },
+            None => {
+                if have {
+                    let mk = ck.ds.mark()
+                    ck.ds.push("`std.testing` has no runner function `")?
+                    ck.ds.push(rname)?
+                    ck.ds.push("`")?
+                    let msg = ck.ds.since(mk)
+                    let help = ck.ds.text(
+                        "the standard library's testing.charmi is incomplete (decisions D-215)",
+                    )?
+                    n0201(ck, first, msg, "cannot run the tests", help)?
+                }
+                return Ok()
+            },
+        }
+        ri += 1
+    }
+    let failure = failure_type(ck)?
+    // The runners' signatures are checked too, so a damaged standard
+    // library is N0201, not a bad call.
+    let bytes_ty = ck.ts.slice(types.U8, false)?
+    let sigs: [_][]u8 = [
+        "fn runner_pass() void",
+        "fn runner_fail(name: []u8, f: Failure) void",
+        "fn runner_error(name: []u8, variant: []u8) void",
+    ]
+    ri = 0
+    while ri < 3 {
+        var want: [_]?TypeId = [None, None]
+        var nwant: usize = 0
+        if ri == 1 {
+            want = [Some(bytes_ty), failure]
+            nwant = 2
+        } else if ri == 2 {
+            want = [Some(bytes_ty), Some(bytes_ty)]
+            nwant = 2
+        }
+        var ptys = List(TypeId).init(ck.alloc)
+        let pr = param_types(ck, runners[ri], &mut ptys)
+        let rret = match ck.hir.func(runners[ri]) {
+            Some(h) => h.ret,
+            None => types.VOID,
+        }
+        var good = pr.is_ok() and core.is_void(rret) and ptys.len() == nwant
+        var pi: usize = 0
+        while good and pi < nwant and pi < 2 {
+            let got = *(ptys.get(pi) ?? &core.ERR)
+            match want[pi] {
+                Some(w) => { if got != w { good = false } },
+                None => { good = false },
+            }
+            pi += 1
+        }
+        ptys.deinit()
+        if not good {
+            if have {
+                let mk = ck.ds.mark()
+                ck.ds.push("`std.testing`'s runner function `")?
+                ck.ds.push(RUNNER_NAMES[ri])?
+                ck.ds.push("` has the wrong signature")?
+                let msg = ck.ds.since(mk)
+                let hk = ck.ds.mark()
+                ck.ds.push("the standard library's testing.charmi must declare `")?
+                ck.ds.push(sigs[ri])?
+                ck.ds.push("` (decisions D-215)")?
+                let help = ck.ds.since(hk)
+                n0201(ck, first, msg, "cannot run the tests", help)?
+            }
+            return Ok()
+        }
+        ri += 1
+    }
+    let names: [_][]u8 = ["index", "argc", "argv", "envp"]
+    let tys: [_]TypeId = [types.U32, types.I32, types.USIZE, types.USIZE]
+    var pids: [_]hir.LocalId = [0, 0, 0, 0]
+    for k in 0usize..4 {
+        let n = ck.ds.text(names[k])?
+        var l = hir.new_local(n, tys[k], false, first)
+        l.is_param = true
+        l.id = k.truncate(i64)
+        pids[k] = ck.hir.add_local(l)?
+        locals.push(pids[k])?
+    }
+    let params = ck.hir.typed_run(hir.LocalId, &pids)?
+    let main_params: [_]hir.LocalId = [pids[1], pids[2], pids[3]]
+    var arms = List(u32).init(ck.alloc)
+    let r = runner_arms(
+        ck,
+        main_params,
+        locals,
+        tests.as_slice(),
+        runners,
+        failure,
+        first,
+        &mut arms,
+    )
+    let body = match r {
+        Ok(true) => runner_body(ck, pids[0], first, arms.as_slice()),
+        Ok(false) => Ok(None),
+        Err(e) => Err(e),
+    }
+    arms.deinit()
+    let b = body? ?? return Ok()
+    let nm = ck.ds.text(TEST_MAIN_SYMBOL)?
+    var main = hir.new_function(nm, nm, params, types.I32, first)
+    main.name_span = Some(first)
+    main.locals = ck.hir.typed_run(hir.LocalId, locals.as_slice())?
+    main.body = Some(b)
+    let id = ck.hir.add_fn(main)?
+    ck.v.test_main = Some(id)
+    Ok()
+}
+
+fn runner_arms(
+    ck: &mut Checker,
+    main_params: [3]hir.LocalId,
+    locals: &mut List(hir.LocalId),
+    tests: []RunTest,
+    runners: [3]FnId,
+    failure: ?TypeId,
+    first: Span,
+    arms: &mut List(u32),
+) Abort!bool {
+    let err_fmt_fns = match testing_module(ck) {
+        Some(tm) => entry.test_err_fmt_fns(ck, tm)?,
+        None => None,
+    }
+    var k: u64 = 0
+    for t in tests {
+        let case = test_case(ck, main_params, locals, t, runners, err_fmt_fns, failure)?
+            ?? return Ok(false)
+        let lit = ck.hir.add_pat(t.span, types.U32, HPatKind.Lit(hir.HPatLit {
+            value: hir.IntVal { neg: false, mag: k as u128 }
+        }))?
+        let ps = ck.hir.typed_run(hir.PatId, &[lit])?
+        arms.push(ck.hir.add_arm(hir.HMatchArm { pats: ps, body: case, span: t.span })?)?
+        k +%= 1
+    }
+    let w = ck.hir.add_pat(first, types.U32, HPatKind.Wild)?
+    let two = int_lit(ck, types.I32, first, 2)?
+    let ps = ck.hir.typed_run(hir.PatId, &[w])?
+    arms.push(ck.hir.add_arm(hir.HMatchArm { pats: ps, body: two, span: first })?)?
+    Ok(true)
+}
+
+fn runner_body(ck: &mut Checker, index: hir.LocalId, first: Span, arms: []u32) Abort!?ExprId {
+    let scrut = local_ref(ck, types.U32, first, index)?
+    let run = ck.hir.run(arms)?
+    let m = ck.hir.add_expr(types.I32, first, HExprKind.Match(hir.HMatch {
+        scrutinee: scrut,
+        arms: run,
+        match_span: first,
+        ref_mode: EMPTY,
+    }))?
+    let empty = ck.hir.run(&[])?
+    let b = ck.hir.add_expr(types.I32, first, HExprKind.Block(hir.HBlock {
+        stmts: empty,
+        tail: Some(m),
+        end_span: first,
+        is_unsafe: false,
+        macro_origin: None,
+    }))?
+    Ok(Some(b))
+}
