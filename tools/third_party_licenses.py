@@ -105,7 +105,7 @@ if __name__ == "__main__":
 # SPDX ids compatible with Apache-2.0 WITH LLVM-exception (permissive only; no copyleft or non-commercial terms).
 ALLOWED_LICENSES = frozenset({
     "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Zlib",
-    "BSL-1.0", "0BSD", "Unlicense", "CC0-1.0", "blessing", "OpenSSL", "SSLeay",
+    "BSL-1.0", "0BSD", "Unlicense", "CC0-1.0", "blessing", "OpenSSL", "SSLeay", "LicenseRef-Public-Domain",
 })
 
 

@@ -1,0 +1,175 @@
+// std.url against the web-platform-tests' url/resources/urltestdata.json (url_wpt_data: the subset without IDNA
+// cases, written by tools/url_wpt_subset.py; WPT's LICENSE.md beside it): every case parses (or fails) as browsers
+// do, each WHATWG URL API getter compared.  A case that does not hold is printed.
+// expect-output:
+// all cases hold
+import std.collections.List
+import std.heap
+import std.io
+import std.io.Stdout
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.StrBuf
+import std.url
+import std.url.Url
+import std.url.percent_decode
+
+fn push_port(out: &mut List(u8), n: u16) AllocError!void {
+    var text = StrBuf(8).init()
+    _ = io.print(&mut text, "{}", n)
+    out.extend_from_slice(text.as_str().as_bytes())
+}
+
+const WPT_CASES = @embed_file("url_wpt_data/urltestdata.tsv")
+
+// `field` with the subset file's escapes (`\t`, `\n`, `\r`, `\\`, `\xHH`) undone.
+fn unescape(out: &mut List(u8), field: []u8) AllocError!void {
+    var i: usize = 0
+    while i < field.len {
+        let c = *(field.get(i) ?? break)
+        let next = field.get(i +% 1)
+        if c != b'\\' or next is None {
+            out.push(c)?
+            i +%= 1
+            continue
+        }
+        let e = *(next ?? break)
+        if e == b'x' {
+            var hex = List(u8).init(out.alloc)
+            defer hex.deinit()
+            hex.push(b'%')?
+            hex.extend_from_slice(field.slice(i +% 2, i +% 4) ?? "")?
+            percent_decode(out, hex.as_slice())?
+            i +%= 4
+            continue
+        }
+        out.push(
+            if e == b't' {
+                b'\t'
+            } else if e == b'n' {
+                b'\n'
+            } else if e == b'r' {
+                b'\r'
+            } else {
+                e
+            },
+        )?
+        i +%= 2
+    }
+    Ok()
+}
+
+// The WHATWG URL API getter `name` of `u` (`protocol`, `host`, `search`, ...).
+fn getter(u: &Url, name: usize, out: &mut List(u8)) AllocError!void {
+    match name {
+        0 => out.extend_from_slice(u.as_str()),
+        1 => {
+            out.extend_from_slice(u.scheme())?
+            out.push(b':')
+        },
+        2 => out.extend_from_slice(u.username()),
+        3 => out.extend_from_slice(u.password()),
+        4 => out.extend_from_slice(u.authority()),
+        5 => out.extend_from_slice(u.host_str()),
+        6 => if u.port() is Some(n) { push_port(out, n) } else { Ok() },
+        7 => out.extend_from_slice(u.path()),
+        8 => prefixed(out, b'?', u.query()),
+        _ => prefixed(out, b'#', u.fragment()),
+    }
+}
+
+// `?query` / `#fragment`, or nothing when the part is absent or empty.
+fn prefixed(out: &mut List(u8), mark: u8, part: ?[]u8) AllocError!void {
+    let text = part ?? return Ok()
+    if text.len == 0 { return Ok() }
+    out.push(mark)?
+    out.extend_from_slice(text)
+}
+
+// The fields of one tab-separated line, unescaped.
+fn split_fields(alloc: Allocator, line: []u8) AllocError!List(List(u8)) {
+    var fields = List(List(u8)).init(alloc)
+    var start: usize = 0
+    for i in 0..line.len +% 1 {
+        if i < line.len and *(line.get(i) ?? break) != b'\t' { continue }
+        var f = List(u8).init(alloc)
+        let r = unescape(&mut f, line.slice(start, i) ?? "")
+        let pushed = fields.try_push(f)
+        let failed = r.is_err() or pushed.is_err()
+        if pushed is Err((_, back)) { back.deinit() }
+        if failed {
+            fields.deinit()
+            return Err(AllocError.OutOfMemory)
+        }
+        start = i +% 1
+    }
+    Ok(fields)
+}
+
+// Whether `line`'s expectations hold: the parse fails for `FAIL`, else every getter matches.
+fn wpt_case_holds(alloc: Allocator, line: []u8) AllocError!bool {
+    let fields = split_fields(alloc, line)?
+    defer fields.deinit()
+    let f = fields.as_slice()
+    let input = (f.get(0) ?? return Ok(false)).as_slice()
+    let base_text = (f.get(1) ?? return Ok(false)).as_slice()
+    let expect_fail = (f.get(2) ?? return Ok(false)).as_slice() == "FAIL"
+    let parsed = if base_text.len == 0 {
+        Url.parse(alloc, input)
+    } else {
+        match Url.parse(alloc, base_text) {
+            Ok(base) => {
+                let r = base.join(alloc, input)
+                base.deinit()
+                r
+            },
+            Err(_) => return Ok(expect_fail),
+        }
+    }
+    let u = match parsed {
+        Ok(u) => u,
+        Err(_) => return Ok(expect_fail),
+    }
+    defer u.deinit()
+    if expect_fail { return Ok(false) }
+    var got = List(u8).init(alloc)
+    defer got.deinit()
+    for name in 0usize..10 {
+        got.clear()
+        getter(&u, name, &mut got)?
+        let want = f.get(name +% 2) ?? return Ok(false)
+        if got.as_slice() != want.as_slice() { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn run(w: Stdout) !void {
+    let alloc = heap.page()
+    let all: []u8 = WPT_CASES
+    var start: usize = 0
+    var checked: usize = 0
+    var failed: usize = 0
+    for i in 0..all.len {
+        if *(all.get(i) ?? break) != b'\n' { continue }
+        let line = all.slice(start, i) ?? ""
+        start = i +% 1
+        if line.len == 0 or line.slice(0, 1) == Some("#") { continue }
+        checked +%= 1
+        if not wpt_case_holds(alloc, line)? {
+            failed +%= 1
+            w.print("does not hold: {}\n", line)?
+        }
+    }
+    if failed == 0 and checked > 800 {
+        w.print("all cases hold\n")?
+    } else {
+        w.print("{} of {} do not hold\n", failed, checked)?
+    }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    let r = run(env.stdout())
+    env.finish()
+    r
+}

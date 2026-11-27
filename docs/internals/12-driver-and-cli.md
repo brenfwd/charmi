@@ -3,7 +3,8 @@
 ```
 charmc build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]... [--no-cache]   # --no-cache: build/run/check/test
 charmc run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
-charmc check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
+charmc check [FILE...] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
+charmc debug WHAT [FILE...] [check flags]   # tokens|ast|modules|test-modules|hir|cir|cir-lowered|llvm-raw PATH: the dumps (cli/debug.charmi)
 charmc test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]
 charmc fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # see "Formatter"
 charmc audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # see "Audit"

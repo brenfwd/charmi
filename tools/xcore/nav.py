@@ -54,7 +54,8 @@ def all_sources() -> str:
 
 
 def definition_pattern(name: str) -> str:
-    return rf"\b({lang.definition_keywords()}) +{re.escape(name)}\b"
+    # No `\b`: BSD regcomp (macOS) does not support `\b` in POSIX ERE; definition_hits passes `-w` instead.
+    return rf"({lang.definition_keywords()}) +{re.escape(name)}"
 
 
 def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str, int, str]]:
@@ -70,7 +71,7 @@ def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str,
                 missing_file(p)
             else:
                 specs.append(p)
-    res = subprocess.run(["git", "-C", top, "grep", "-nE", pattern, "--", *specs], capture_output=True, text=True,
+    res = subprocess.run(["git", "-C", top, "grep", "-nEw", pattern, "--", *specs], capture_output=True, text=True,
                          check=False)
     hits = []
     for row in res.stdout.splitlines():

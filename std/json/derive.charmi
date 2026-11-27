@@ -169,7 +169,18 @@ fn encode_user(
         check_keys(T)
         w.begin_object()?
         comptime for f in T.fields {
-            comptime if not skipped(T, f.name) {
+            comptime if skipped(T, f.name) {} else if is_patch(f.ty) {
+                if @field(*x, f.name).is_some() {
+                    w.key(key_of(T, f.name))?
+                    encode_at(
+                        f.ty,
+                        &@field(*x, f.name),
+                        w,
+                        text.fmt("{}.{}", (path, f.name)),
+                        seen,
+                    )?
+                }
+            } else {
                 w.key(key_of(T, f.name))?
                 encode_at(f.ty, &@field(*x, f.name), w, text.fmt("{}.{}", (path, f.name)), seen)?
             }
@@ -278,6 +289,8 @@ pub const DecodeError = enum {
     OutOfRange(json.NodeId),
     /// a value is of the wrong JSON kind for the field's type
     WrongKind(json.NodeId),
+    /// an object has a key its type has no field for (strict decoding: `json.decode_strict`)
+    UnknownField(json.NodeId),
     /// out of memory
     OutOfMemory,
 
@@ -288,6 +301,7 @@ pub const DecodeError = enum {
             .DuplicateField(n) => Some(*n),
             .OutOfRange(n) => Some(*n),
             .WrongKind(n) => Some(*n),
+            .UnknownField(n) => Some(*n),
             .OutOfMemory => None,
         }
     }
@@ -336,10 +350,12 @@ pub fn erase(v: json.JsonRef) Root {
     Root { addr: a, id: v.node_id() }
 }
 
-/// The allocator a decoded value is made from and the value to decode.
+/// The allocator a decoded value is made from, the value to decode, and whether decoding is strict (an
+/// unknown key is `UnknownField`, a `?T` field's key must be present).
 pub const Dec = struct {
     pub alloc: mem.Allocator,
     pub root: Root,
+    pub strict: bool,
 
     fn ref(self: &Self, id: json.NodeId) json.JsonRef {
         // SAFETY: `run` (unsafe) requires the document of `root` to be alive
@@ -394,7 +410,11 @@ pub const Dec = struct {
         }
         match found {
             Some(fid) => self.at(F, fid, path, seen, true),
-            None => missing(F, obj),
+            None => if self.strict and not is_patch(F) {
+                Err(DecodeError.MissingField(obj))
+            } else {
+                missing(F, obj)
+            },
         }
     }
 
@@ -509,7 +529,14 @@ pub const Dec = struct {
         comptime seen: meta.TypeSet,
     ) DecodeError!T {
         let r = self.ref(id)
-        if r.is_null() { return Ok(None) }
+        if r.is_null() {
+            // A `??P` field is a patch: its key absent is `None` (`missing`), `null` is `Some(None)`.
+            comptime if is_option(T.variants[0].payload) {
+                return Ok(Some(None))
+            } else {
+                return Ok(None)
+            }
+        }
         let x = self.at(T.variants[0].payload, id, path, seen, false)?
         Ok(Some(x))
     }
@@ -601,6 +628,13 @@ pub fn drop(comptime T: type, x: T) void {
 fn disposable(comptime T: type) bool {
     comptime if is_option(T) { return disposable(T.variants[0].payload) }
     mem.disposable(T)
+}
+
+/// `??P`: a field of a JSON merge patch (RFC 7396), whose key absent (`None`), `null` (`Some(None)`) and a
+/// value (`Some(Some(v))`) are three different things.  It is written only when it is not `None`.
+pub fn is_patch(comptime T: type) bool {
+    comptime if is_option(T) { return is_option(T.variants[0].payload) }
+    false
 }
 
 // What `at` does for a value that is not there: `None` for `?P`.
@@ -755,6 +789,8 @@ fn gen_fields(comptime T: type, comptime is_struct: bool) Tokens {
     let NEWSEEN = quote { ($SEEN).with($TT) }
     var lets = quote {}
     var inits = quote {}
+    // `strict`: every key of the object is one of these.
+    var known = quote { false }
     var k: usize = 0
     comptime for f in T.fields {
         let g = meta.gensym("g")
@@ -774,6 +810,9 @@ fn gen_fields(comptime T: type, comptime is_struct: bool) Tokens {
                 })
             }
             inits = inits.concat(quote { $fname: $g, })
+            comptime if not skipped(T, f.name) {
+                known = known.concat(quote { or json_key == $key })
+            }
         } else {
             lets = lets.concat(quote {
                 let $g = ($SELF).at(($TT).fields[$ki].ty, ($SELF).nth($ID, $ki)?, text.fmt("{}.{}", ($PATH, $name)), $NEWSEEN, true)?
@@ -789,6 +828,13 @@ fn gen_fields(comptime T: type, comptime is_struct: bool) Tokens {
                 match ($SELF).ref($ID).kind() {
                     .Object => {},
                     _ => return Err(DecodeError.WrongKind($ID)),
+                }
+                if ($SELF).strict {
+                    var keys = ($SELF).ref($ID).entries()
+                    loop {
+                        let (json_key, json_value) = keys.next_bytes() ?? break
+                        if not ($known) { return Err(DecodeError.UnknownField(json_value.node_id())) }
+                    }
                 }
                 $lets
                 Ok($TT { $inits })
@@ -930,8 +976,8 @@ fn text_of(comptime T: type, alloc: mem.Allocator, x: &T) List(u8) {
     lw.into_list()
 }
 
-// Decodes `src` as a `T`, encodes it again: that text, or the error name.
-fn again(comptime T: type, alloc: mem.Allocator, src: []u8) List(u8) {
+// Decodes `src` as a `T` (`strict`ly or not), encodes it again: that text, or the error name.
+fn again(comptime T: type, alloc: mem.Allocator, src: []u8, strict: bool) List(u8) {
     var lw = write.ListWriter.init(alloc)
     match json.parse(alloc, src) {
         Err(_) => {
@@ -939,7 +985,7 @@ fn again(comptime T: type, alloc: mem.Allocator, src: []u8) List(u8) {
         },
         Ok(doc) => {
             // SAFETY: `doc` is alive until the `deinit` below.
-            match unsafe { run(T, Dec { alloc: alloc, root: erase(doc.root()) }) } {
+            match unsafe { run(T, Dec { alloc: alloc, root: erase(doc.root()), strict: strict }) } {
                 Ok(x) => {
                     let _ = encode_lw(T, &x, &mut lw)
                     mem.dispose(x)
@@ -958,6 +1004,7 @@ fn error_name(e: DecodeError) []u8 {
     let s: []u8 = match e {
         .MissingField(_) => "MissingField",
         .DuplicateField(_) => "DuplicateField",
+        .UnknownField(_) => "UnknownField",
         .OutOfRange(_) => "OutOfRange",
         .WrongKind(_) => "WrongKind",
         .OutOfMemory => "OutOfMemory",
@@ -966,7 +1013,15 @@ fn error_name(e: DecodeError) []u8 {
 }
 
 fn gives(alloc: mem.Allocator, comptime T: type, src: []u8, want: []u8) bool {
-    let out = again(T, alloc, src)
+    gives_with(alloc, T, src, want, false)
+}
+
+fn gives_strictly(alloc: mem.Allocator, comptime T: type, src: []u8, want: []u8) bool {
+    gives_with(alloc, T, src, want, true)
+}
+
+fn gives_with(alloc: mem.Allocator, comptime T: type, src: []u8, want: []u8, strict: bool) bool {
+    let out = again(T, alloc, src, strict)
     let ok = out.as_slice() == want
     out.deinit()
     ok
@@ -1032,6 +1087,52 @@ test "a variant renamed with @json.field(name = ..) is written and read under it
     t1.deinit()
     t2.deinit()
     testing.expect(ok)?
+}
+
+const TestPatch = struct { pub qty: ?i32, pub note: ??u8, @json.field(name = "when") pub at: ??i64 }
+
+test "a `??T` field is a merge patch: absent, null and a value are three states" (
+    alloc: mem.Allocator,
+) {
+    var ok = gives(alloc, TestPatch, "{}", "{\"qty\":null}")
+    ok = ok and gives(alloc, TestPatch, "{\"note\":null}", "{\"qty\":null,\"note\":null}")
+    ok = ok and
+        gives(
+            alloc,
+            TestPatch,
+            "{\"note\":3,\"when\":null}",
+            "{\"qty\":null,\"note\":3,\"when\":null}",
+        )
+    ok = ok and gives(alloc, TestPatch, "{\"qty\":null,\"when\":9}", "{\"qty\":null,\"when\":9}")
+    ok = ok and gives(alloc, TestPatch, "{\"note\":\"x\"}", "WrongKind")
+    testing.expect(ok)?
+    let p = json.decode_text(TestPatch, alloc, "{\"note\":null,\"when\":5}")?
+    testing.expect(p.qty.is_none() and p.note is Some(None) and p.at is Some(Some(5)))?
+}
+
+test "strict decoding refuses unknown keys and needs every `?T` key" (alloc: mem.Allocator) {
+    var ok = gives_strictly(alloc, TestInner, "{\"a\":1,\"b\":null}", "{\"a\":1,\"b\":null}")
+    ok = ok and gives_strictly(alloc, TestInner, "{\"a\":1,\"b\":2,\"zzz\":0}", "UnknownField")
+    ok = ok and gives_strictly(alloc, TestInner, "{\"a\":1}", "MissingField")
+    ok = ok and gives(alloc, TestInner, "{\"a\":1}", "{\"a\":1,\"b\":null}")
+    // A `??T` key may be absent even when strict; a renamed field is known by its JSON key.
+    ok = ok and gives_strictly(alloc, TestPatch, "{\"qty\":1}", "{\"qty\":1}")
+    ok = ok and gives_strictly(alloc, TestPatch, "{\"qty\":1,\"at\":2}", "UnknownField")
+    ok = ok and gives_strictly(alloc, TestPatch, "{\"note\":1}", "MissingField")
+    testing.expect(ok)?
+    defer let doc = json.parse(alloc, "{\"a\":1,\"b\":2,\"c\":3}")?
+    match json.decode_strict(TestInner, alloc, doc.root()) {
+        Ok(_) => testing.expect(false)?,
+        Err(e) => {
+            defer var lw = write.ListWriter.init(alloc)
+            e.explain(&doc, dyn io.Writer(&mut lw))?
+            testing.expect_eq(
+                []u8,
+                ".c: an object has a key its type has no field for (strict decoding: `json.decode_strict`)",
+                lw.bytes(),
+            )?
+        },
+    }
 }
 
 test "a failed decode releases what it made" (alloc: mem.Allocator) {

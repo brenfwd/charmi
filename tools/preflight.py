@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """10-second fail-fast preflight check for `./x preflight`, `ci.sh`, and `tools/coord/gate.sh`.
 
-Catches the three high-frequency invariant slips BEFORE spending 3–10 minutes on `-O2` compiler builds and 12-way CI:
+Catches the four high-frequency invariant slips BEFORE spending 3–10 minutes on `-O2` compiler builds and 12-way CI:
   1. Tracked files under `scratch/` (`git add -f scratch/...` leaks).
   2. Formatting violations (`charmc fmt --check`) using an already-cached `charmc` binary (~6 s).
   3. Frozen Wasm seed compatibility (`$STAGE1 check charmc/src/main.charmi --stdlib std`) whenever `charmc/`
      or `std/` changed without refreshing `bootstrap/charmc.wasm.gz` and the current tree does not yet have a cached
      `wasm-head` build (~35 s instead of failing mid-gate).
+
+  4. Unconverted `var x = ..; defer x.deinit()` pairs in changed charmc/std files (`--fix` rewrites them).
 
 Stdlib only (`python3 -I tools/preflight.py`).
 """
@@ -25,11 +27,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
 import session_trailer  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "codemods"))
+import defer_let  # noqa: E402
 from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
-SYNTAX_SENSITIVE_PREFIXES = ("charmc/src/frontend/lexer", "charmc/src/frontend/parser", "charmc/src/frontend/ast", "charmc/src/fmt")
 
 
 def _git(*args: str, root: str = ROOT) -> subprocess.CompletedProcess[str]:
@@ -101,6 +104,20 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
     return "", False
 
 
+def fmt_compiler(root: str) -> tuple[str, bool]:
+    """`(charmc, current)` for the fmt check: a compiler proven to be this tree's, else this tree's dev build.
+
+    A cached compiler of another tree may predate syntax the tree uses (`let x = r else |e|`) and reject correct
+    files, so it is never used: `./x dev` builds one (incremental) and the lane's fmt is judged by it.  "" when
+    that build fails too."""
+    cc, current = find_cached_compiler(root)
+    if cc and current:
+        return cc, True
+    import style_lint  # noqa: E402  (style_lint imports this module)
+    print("preflight: no compiler proven to be this tree's; building one (./x dev)", file=sys.stderr)
+    return style_lint.build_dev(root), True
+
+
 def find_stage1_compiler(root: str = ROOT) -> str:
     """The stage-1 charmc of THIS tree's seed (bootstrap/charmc.wasm.txt), or "" when it is not cached yet.
 
@@ -155,6 +172,30 @@ def changed_files(base: str, root: str = ROOT) -> list[str]:
     return sorted(paths)
 
 
+DEFER_LET_TREES = ("charmc/src/", "std/")
+
+
+def unconverted_defer_let(changed: list[str], root: str = ROOT, fix: bool = False) -> list[str]:
+    """Changed charmc/std files that still hold a `var x = ..; defer x.deinit()` pair (tests/unit/test_codemod_defer_let.py
+    fails on them in the gate); with `fix`, rewrites them in place and returns []."""
+    left = []
+    for rel in changed:
+        path = os.path.join(root, rel)
+        if not (rel.endswith(".charmi") and rel.startswith(DEFER_LET_TREES) and os.path.isfile(path)):
+            continue
+        with open(path) as f:
+            new, n = defer_let.convert(f.read())
+        if not n:
+            continue
+        if fix:
+            with open(path, "w") as f:
+                f.write(new)
+            print(f"preflight: defer_let fixed {rel} ({n})")
+        else:
+            left.append(rel)
+    return left
+
+
 def without_skipped_lines(text: str) -> str:
     """fmt --check's output without its `skipped FILE` lines (one per `// fmt: ignore-file` test, ~150): they buried
     the real failure at the top of the queue's RED summary and `./x why` (2026-11-15)."""
@@ -167,6 +208,7 @@ def run_preflight(
     skip_fmt: bool = False,
     skip_seed: bool = False,
     quiet: bool = False,
+    fix: bool = False,
 ) -> int:
     t0 = time.monotonic()
 
@@ -194,22 +236,26 @@ def run_preflight(
         return 1
 
     changed = changed_files(base, root)
-    cc, cc_is_current = find_cached_compiler(root)
+    cc = ""
+
+    # 1c. `var x = ..; defer x.deinit()` pairs the defer_let codemod would convert (a gate unit test fails on them).
+    unconverted = unconverted_defer_let(changed, root, fix=fix)
+    if unconverted:
+        print("preflight: FAIL: unconverted `var x = ..; defer x.deinit()` in " + ", ".join(unconverted)
+              + f"\n  fix: python3 tools/codemods/defer_let.py {' '.join(unconverted)}   (or `./x preflight --fix`)",
+              file=sys.stderr)
+        return 1
 
     skipped: list[str] = []
 
     # 2. Fast formatting check using cached compiler (~6s across repo).
+    if not skip_fmt:
+        cc, _ = fmt_compiler(root)
     if not skip_fmt and not cc:
-        skipped.append("fmt (no cached compiler: build one with ./x dev)")
+        skipped.append("fmt (no compiler of this tree and `./x dev` failed)")
     if not skip_fmt and cc:
-        syntax_changed = any(p.startswith(SYNTAX_SENSITIVE_PREFIXES) for p in changed)
-        # If the parser, lexer or formatter changed and no compiler of this tree is built, an older formatter's
-        # verdict means nothing: say so instead of passing (the gate builds this tree and would bounce the lane).
         existing_trees = [t for t in FMT_TREES if os.path.exists(os.path.join(root, t))]
-        if syntax_changed and not cc_is_current:
-            skipped.append("fmt (the parser or formatter changed and no compiler of this tree is built: "
-                           "`./x dev`, then `./x fmt` and `./x preflight`)")
-        elif existing_trees:
+        if existing_trees:
             r = subprocess.run([cc, "fmt", "--check", *existing_trees], cwd=root, capture_output=True, text=True)
             sys.stdout.write(r.stdout)
             sys.stderr.write(without_skipped_lines(r.stderr))
@@ -259,9 +305,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-fmt", action="store_true", help="skip fast fmt --check")
     ap.add_argument("--skip-seed", "--skip-stage1", dest="skip_seed", action="store_true",
                     help="skip wasm-stage1 seed compatibility check")
+    ap.add_argument("--fix", action="store_true", help="apply autofixes (defer_let codemod) to changed files")
     ap.add_argument("-q", "--quiet", action="store_true", help="print only errors")
     a = ap.parse_args(argv)
-    return run_preflight(a.root, base=a.base, skip_fmt=a.skip_fmt, skip_seed=a.skip_seed, quiet=a.quiet)
+    return run_preflight(a.root, base=a.base, skip_fmt=a.skip_fmt, skip_seed=a.skip_seed, quiet=a.quiet,
+                         fix=a.fix)
 
 
 if __name__ == "__main__":

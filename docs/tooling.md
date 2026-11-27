@@ -367,6 +367,7 @@ plugin rule with a built-in rule's name takes its place.
 | Rule | Group | Finds | Fix |
 |---|---|---|---|
 | `self-assign` | correctness | `x = x` | removes it |
+| `option-release` | correctness | `errdefer if x is Some(v) { v.deinit() }` (also `defer`; rejected, T0806) | `errdefer x.deinit()` (D-option-release) |
 | `compound-assign` | style | `x = x + y` (also `-`, `*`, `&`, `\|`, `^`, `+%`, `-%`, `*%`) | `x += y` |
 | `bool-compare` | style | `c == true`, `c != false`, `c == false` | `c`, `not c` |
 | `needless-return` | style | `return v` (or a bare `return`) ending a function | `v` |
@@ -379,16 +380,36 @@ plugin rule with a built-in rule's name takes its place.
 | `manual-unwrap-or` | complexity | `match x { Some(v) => v, None => d }`, `if x is Some(v) { v } else { d }` | `x ?? d` |
 | `single-arm-match` | complexity | `match x { Some(v) => body, None => {} }` (`_`, `Err(_)` too) | `if x is Some(v) { body }` |
 | `manual-try` | complexity | `match e { Ok(v) => v, Err(err) => return Err(F(err)) }` | `e.map_err(F)?` (`e?`) |
+| `too-long-fn` | complexity | a function body over 60 lines, blank and comment-only lines not counted, a dispatch `match` (6+ arms, each simple) counted as 3 (`[fmt.limits] fn-lines`) | - |
+| `cognitive-complexity` | complexity | a function scoring over 25: +1 per `if`, `else`, loop, `match` and `and`/`or` run, +1 more per level of nesting (`[fmt.limits] cognitive-complexity`) | - |
 | `manual-range-loop` | complexity | `var i = 0` + `while i < n { ..; i += 1 }`, `i` unused after | `for i in 0..n { .. }` |
+| `manual-let-else` | pedantic | `let x = match e { Ok(v) => v, Err(err) => { ..; return .. } }` | `let x = e else \|err\| { ..; return .. }` |
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
 | `missing-docs` | pedantic | a `pub` function or constant without `///` | - |
-| `long-function` | pedantic | a function body over 100 lines | - |
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
 | `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
 | `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
 | `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |
 | `undocumented-unsafe-deref` | restriction | a safe `pub fn` dereferencing in `unsafe { }` without a `// SAFETY:` comment (on the line above or inside; spec 7.1) | a `// SAFETY: TODO(owner): ..` line to fill in |
+
+`too-long-fn` and `cognitive-complexity` measure a function: the finding sits on its name and says the measure and
+the limit ("this function is 87 lines long (the limit is 60)").  They have no fix, since a split is a design
+choice.  The limits are per package:
+
+```toml
+[fmt.limits]
+fn-lines = 80
+cognitive-complexity = 30
+```
+
+A dispatch `match` is exempt by itself: for `too-long-fn`, a `match` of at least 6 arms that are all simple (no
+`if`, loop, closure or nested `match`, and one expression or at most 3 statements) counts 3 lines, however long;
+one heavy arm makes it count in full.  `cognitive-complexity` scores any `match` +1 in all, as Sonar scores a
+`switch`; branching inside an arm counts with its nesting.  A genuine exception (a generated table) takes `// fmt-allow: too-long-fn REASON` above the
+function; without the reason the comment silences nothing.  In std and charmc/src the rules are a ratchet
+(`./x style-lint`, tools/style-lint-baseline.tsv): each existing offender has a row with its measure, and CI
+fails on a new offender or one that grew; a function that shrank must lower its row with `./x style-lint --update`.
 
 A rule matches only the shapes its fix keeps the meaning of: `compound-assign` and `self-assign` only places
 without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` only a loop whose bound cannot change inside (a literal,
@@ -435,8 +456,8 @@ charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preservi
   texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
   refuses the rename and names the first new error, exit 1, nothing written.  A declaration move is verified the
   same way; a module move is checked after writing and undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
-- **Members of a constructed type** are found by the constructor's name (`std.collections.List.new_like`,
-  `mem.Box.try_new`) and linked through every instance (`List(u8).init(..)`, `xs.new_like()`, `mem.Box(T).new`).
+- **Members of a constructed type** are found by the constructor's name (`std.collections.List.init_like`,
+  `mem.Box.try_new`) and linked through every instance (`List(u8).init(..)`, `xs.init_like()`, `mem.Box(T).new`).
   A variant written `.Name` or through an inferred error set (`Fs.read_file.Error.Short`, the source type's
   variant) is linked too; a type's `Self` and a file naming it only through its module (`sdb.Error`, beside its
   own `DbError`) do not refuse the rename.
@@ -481,6 +502,16 @@ charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preservi
   finds its own above the working directory; `CHARMI_STDLIB` still wins.  So a rename in a worktree edits that
   worktree's `std`, whichever charmc runs it.
 
+## Typed SQL in the editor
+
+Inside std.db.orm's statement macros (`db.query { SELECT .. }` and the others) the language server completes and
+explains SQL from the schema the macros check against: tables after `FROM` / `JOIN` / `INTO` / `UPDATE`, a table's
+columns after `t.`, `$` parameters from the locals in scope, the functions the translator accepts and the keywords;
+hover on a column, a table or a `$x`.  VS Code highlights the SQL with an injection grammar
+(`editors/vscode/syntaxes/charmi-orm-sql.tmLanguage.json`, generated by `editors/vscode/scripts/gen_orm_sql_grammar.py`
+from the server's lists; `tests/unit/test_orm_sql_lists.py` keeps both in step with the translator).  Details:
+docs/std/30-typed-sql.md "Editor support".
+
 ## Fuzzing the front end
 
 `tools/fuzz/front.py` is a mutation fuzzer for charmc's lexer, parser, checker, formatter and language server.  It
@@ -513,6 +544,59 @@ child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), 
 `tests/unit/test_fuzz_front.py` runs a fixed-seed campaign of 100 inputs; a regression it finds replays with
 `--seed 20261116 --print INDEX`.
 
+## Build steps: making what the program embeds
+
+A program that embeds a directory another tool makes (a Vite or esbuild front end, generated assets) says how it
+is made at the embed, and every command that compiles (`charmi check`, `build`, `run`, `test`, `package`) makes it
+first, only when needed:
+
+```
+const WEB = @embed_dir("../web/dist", build = "bun run build")
+```
+
+Before (fridgie's Makefile): `make web` then `charmi build`, with `test -d web/dist || (cd web && bun run build)`
+in front of `check`, `test` and `smoke`; a stale `dist` was embedded silently.  After: `charmi build`.
+
+- The command runs with `sh -c` in the directory's parent (`web/`), with the compiler's environment, and prints
+  `Building web/dist (bun run build)` on standard error when it runs.
+- It runs when its inputs changed or its output is missing or empty.  Inputs default to the files git tracks or
+  would track in `web/` (so `.gitignore`d files never count; without git, every file but `.git`); the output,
+  `node_modules` and a top-level `target/` never count.  `inputs = ["src", "index.html", "*.config.ts"]` names
+  them instead (paths and globs below `web/`; a git-ignored file named there counts).  `env = ["VITE_API"]`
+  adds variables whose values the output depends on.  The program's `--version` and the command itself are part
+  of the key too.  Contents are hashed; modification times are never read.
+- The key it last ran with is kept in the build cache (namespace `step`); `CHARMI_NO_CACHE=1` runs every step on
+  every compile.
+- `charmi watch run` reruns the command when a file in the package changes; the step runs again only if its key
+  changed.
+- Root package and workspace-member steps run automatically.  External dependencies' build steps (both
+  `[[build.step]]` and `@embed_dir(..., build = ...)`) are refused by default with `K0206` unless explicitly
+  allowlisted in the root manifest's `[build] allow_dep_steps = ["dep_name"]` (or `[workspace.build]
+  allow_dep_steps = ["dep_name"]` in a workspace root).  All build-step output and input paths are confined to
+  the owning package directory (rejecting `..` escapes and external symlinks).  A generator's child compile
+  (`[[build.generate]]`) runs no steps.
+- Errors (`K0206`) point at the `@embed_dir` call: a failing command with the end of its error output, a
+  program not on `PATH` with how to install it (`bun`: https://bun.sh), an output the command did not make.
+- The language server never runs a step; it shows a note at an embed whose step would run.
+- A step no embed consumes goes in charmi.toml, on the same engine:
+
+  Its default inputs are the package's files (git's view), so name `inputs` to keep a `.charmi` edit from
+  running it again.
+
+  ```toml
+  [[build.step]]
+  run = "./scripts/version.sh"   # run in the package's directory
+  out = "gen/version.txt"        # relative to charmi.toml
+  inputs = ["scripts", "VERSION"]
+  env = ["GIT_SHA"]
+  ```
+
+**Cached, not sandboxed.**  A step can read and write anything and use the network; only its declared inputs and
+variables decide whether it runs again.  Undeclared dependencies (a global tool upgrade other than the program's
+`--version`, a program under `node_modules`, a file outside its directory) are not seen: name them in `inputs` or
+`env`.  A step is stopped after
+30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
+
 ## charmi explain
 
 `charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
@@ -524,7 +608,18 @@ naming the new code; that table is `charmc/src/legacy_codes.charmi` and goes aft
 
 ## Offloading tests to machost
 
-When devhost (Linux) is overloaded, a lane's local test run can use machost (M4 Pro, macOS arm64) as extra CPU:
+`./x test` and `./x q test` use machost (M4 Pro, macOS arm64) as extra CPU on their own (`remote.maybe_offload`):
+
+- Std, unittest and corpus targets are offloaded when a probe (`ssh`, 2 s connect timeout, cached 60 s in
+  `~/.cache/charmi-tmp/machost-probe.json`) shows machost reachable, battery at least 20%, load per core at most 0.8, and
+  load per core not more than 0.5 above devhost's.  Otherwise the run is local with at most one dim line; a connection that
+  drops mid-run reruns locally with one line.  Logs and `./x q --last` are local; the exit code is the remote one.
+- `--local` or `CHARMI_OFFLOAD=0` force local; `--remote` forces machost (exit 2 when unreachable); `CHARMI_OFFLOAD_HOST`
+  names another host.  Always local: no targets (quick tier), charmc in-file tests, targets naming libc, libcxx, lsp,
+  vscode, queue, train, gate, preflight, seed or systemd (`LOCAL_ONLY_MARKERS`), and everything under `ci.sh` (it sets
+  `CHARMI_OFFLOAD=0`: the gate and the train stay on devhost).
+
+The explicit form, with the same fallback and no load check:
 
 ```
 ./x remote [-t SECONDS] q test std.json tests.unit.test_x -k name
@@ -544,3 +639,19 @@ When devhost (Linux) is overloaded, a lane's local test run can use machost (M4 
   tests skip themselves on darwin and prove nothing about Linux.  Needs `make vendored` done once on machost (the
   shared `~/.cache/charmc`); with it missing the run fails fast with that message.
 - No `.git` there: a test that needs git history fails remotely; run it locally.
+
+## Machine-wide job budget (load governor)
+
+Every worktree's parallel test/compile jobs share one budget, so devhost's load stays near its core count however many
+lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
+
+- `tests/slots.py`: `flock` slots in `~/.cache/charmi-tmp/slots` (next to `charmc-slot`'s).  A job (`tests/jobserver.py`
+  `acquire`/`token`, a test shard) holds one; `CHARMC_JOB_SLOTS=N` sets the total (default nproc, `0` = off).  Waiters queue
+  FIFO per class, so nobody starves; a killed job frees its slot.  A shard holds one slot for its children
+  (`CHARMC_JOB_SLOTS=0`).
+- The train's gate (`CHARMC_JOB_SLOTS=N,gate`, set by `tools/coord/gate.sh`) owns the first half of the
+  slots while it runs; lanes use them when no gate does.
+- `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
+  `-j` and `CHARMI_TEST_JOBS` still win.
+- `./x queue add`'s smoke runs the lane's `--tests` through `./x remote q test` (machost, local fallback) when machost
+  is usable, then `./ci.sh --smoke --affected` locally (fmt, goldens, Linux-only stages) with no `GATE_TESTS`.

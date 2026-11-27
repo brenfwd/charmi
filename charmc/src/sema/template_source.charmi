@@ -216,9 +216,13 @@ pub fn made_by_template(ck: &Checker, t: TypeId, want: ids.SymId) ?ids.SymId {
     if state.fn_sema(ck, first).template == Some(want) { Some(first) } else { None }
 }
 
+/// The most forwarders `applied_type` follows from a parameter's constructor to the one that made the argument.
+const MAX_FORWARDS: usize = 8
+
 /// The type argument number `ap.arg` of the constructor call that made `t`, when that constructor is the one the
-/// call `ap.call` in `sym`'s parameter list names (`xs: &mut List(T)` given a `List(u32)`: `u32`).  The call is read
-/// in the module that declares `sym`: the caller may not even import the constructor.
+/// call `ap.call` in `sym`'s parameter list names (`xs: &mut List(T)` given a `List(u32)`: `u32`), or one that
+/// constructor forwards to (`collections.Deque(T)` is `seq.Deque(T)`: `forwarded`).  The call is read in the module
+/// that declares `sym`: the caller may not even import the constructor.
 pub fn applied_type(
     ck: &mut Checker,
     sym: ids.SymId,
@@ -234,26 +238,25 @@ pub fn applied_type(
     let env = state.fn_sema(ck, sym).env
     let ctor = type_eval.ctor_symbol(ck, ap.call, None, env)
     leave(ck, prev)
-    let want = ctor? ?? return Ok(None)
-    let inst = made_by_template(ck, t, want) ?? return Ok(None)
-    // The binds are the constructor's comptime parameters only: `ap.arg` counts every parameter.
-    let decl = match ck.res.sym(want) {
-        Some(x) => x.decl,
-        None => return Ok(None),
+    var want = ctor? ?? return Ok(None)
+    var arg = ap.arg
+    var hops: usize = 0
+    let inst = loop {
+        if made_by_template(ck, t, want) is Some(i) { break i }
+        if hops == MAX_FORWARDS { return Ok(None) }
+        let (next, next_arg) = forwarded(ck, want, arg)? ?? return Ok(None)
+        want = next
+        arg = next_arg
+        hops +%= 1
     }
-    let d = match ck.ast.get(decl) {
-        Some(n) => match n.kind {
-            Kind.FnDecl(fd) => fd,
-            _ => return Ok(None),
-        },
-        None => return Ok(None),
-    }
+    // The binds are the constructor's comptime parameters only: `arg` counts every parameter.
+    let d = ctor_decl(ck, want) ?? return Ok(None)
     var ordinal: usize = 0
     var at: usize = 0
     var found = false
     for pn in ck.ast.list(d.params) {
         let cp = param_at(ck, pn) ?? return Ok(None)
-        if at == ap.arg {
+        if at == arg {
             if not cp.is_comptime { return Ok(None) }
             found = true
             break
@@ -278,6 +281,47 @@ pub fn applied_type(
         bi = inst_bind_next(ck, bi)
     }
     Ok(None)
+}
+
+/// The declaration of the type constructor `ctor`.
+fn ctor_decl(ck: &Checker, ctor: ids.SymId) ?ast.FnDecl {
+    let decl = ck.res.sym(ctor)?.decl
+    match ck.ast.get(decl)?.kind {
+        Kind.FnDecl(fd) => Some(fd),
+        _ => None,
+    }
+}
+
+/// When the type constructor `ctor` is a forwarder whose whole body is a call of another constructor that passes it
+/// the parameter number `arg` as is (`pub fn Deque(comptime T: type) type { seq.Deque(T) }`, the std re-exports):
+/// that constructor and the argument number the parameter has in the call.  The call is read in `ctor`'s module.
+fn forwarded(ck: &mut Checker, ctor: ids.SymId, arg: usize) Abort!?(ids.SymId, usize) {
+    let d = ctor_decl(ck, ctor) ?? return Ok(None)
+    let pn = *(ck.ast.list(d.params).get(arg) ?? return Ok(None))
+    let p = param_at(ck, pn) ?? return Ok(None)
+    if not p.is_comptime { return Ok(None) }
+    let body = match ck.ast.get(d.body ?? return Ok(None)) {
+        Some(n) => match n.kind {
+            Kind.Block(b) => b,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    if body.stmts.len != 0 { return Ok(None) }
+    let call = body.tail ?? return Ok(None)
+    let passed = ct_for_infer.applied_arg(ck, call, p.name) ?? return Ok(None)
+    let module = match ck.res.sym(ctor) {
+        Some(x) => x.module,
+        None => return Err(Abort.Internal),
+    }
+    let prev = enter(ck, module)
+    let env = state.fn_sema(ck, ctor).env
+    let inner = type_eval.ctor_symbol(ck, passed.call, None, env)
+    leave(ck, prev)
+    match inner? {
+        Some(s) => Ok(Some((s, passed.arg))),
+        None => Ok(None),
+    }
 }
 
 /// `T` from an argument of type `t` for a parameter whose type names `T` in `shape`, None when `t` has not that shape.
@@ -456,7 +500,7 @@ pub fn report_not_shape(
     if src.applied.is_some() {
         say(
             ck,
-            "; `T` is read from a type the named type constructor made itself, not one it returns from another constructor",
+            "; `T` is read from a type the named type constructor made itself, or forwards to as its whole body (`{ Inner(T) }`), not one other code returns",
         )?
     }
     let hp = take(ck)?

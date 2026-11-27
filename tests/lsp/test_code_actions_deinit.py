@@ -312,9 +312,9 @@ class ReviewFindingsTest(unittest.TestCase):
             "import std.collections.List\n"
             "import std.meta\n\n"
             "const Pair = linear struct {\n"
-            "    first: List(u8),\n"
-            "    second: List(u8),\n"
-            "    tag: u32,\n"
+            "    pub first: List(u8),\n"
+            "    pub second: List(u8),\n"
+            "    pub tag: u32,\n"
             "}\n\n"
             "pub fn main() void {}\n"
         )

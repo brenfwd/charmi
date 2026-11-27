@@ -20,7 +20,7 @@ import std.testing.fuzz_gen.fz
 
 extern "c" {
     @stack_hint(16384)
-    fn write(fd: i32, buf: *u8, n: usize) isize
+    fn write(fd: i32, @noescape buf: *u8, n: usize) isize
 }
 
 // The capacities of a failure's texts: a message is cut at 128
@@ -134,17 +134,50 @@ pub const Failure = linear struct {
     pub(package) expected: Text,
     pub(package) actual: Text,
     pub(package) desc: Text,
+    /// The whole description when the fixed-capacity one was cut: a long
+    /// `failf` message, or `expect_eq` of long texts.
+    pub(package) long: ?Whole,
 
     /// The failure's description, as `charmc test` prints it (for tests of
     /// std.testing itself).
     pub fn text(self: &Failure) []u8 {
-        self.desc.view()
+        match &self.long {
+            Some(w) => w.view(),
+            None => self.desc.view(),
+        }
     }
 
     /// Consumes the failure without reporting it (for tests of std.testing
     /// itself: inspect it with `text`, then dismiss it).
     pub fn dismiss(self: Failure) void {
-        let Failure { kind: _, message: _, expected: _, actual: _, desc: _ } = self
+        let Failure { kind: _, message: _, expected: _, actual: _, desc: _, long } = self
+        if long is Some(w) { w.free() }
+    }
+}
+
+// A whole failure description, copied to a block of `heap.page()` (raw, so a
+// `Failure` still borrows nothing); made only on the failure path.
+pub(package) const Whole = linear struct {
+    ptr: *mut u8,
+    len: usize,
+
+    fn copy_of(bytes: []u8) ?Whole {
+        let p = heap.page().alloc(u8, bytes.len).ok() ?? return None
+        // SAFETY: `p` is a fresh block of `bytes.len` bytes, written once here.
+        let dst = unsafe { mem.from_raw_parts_mut(u8, p, bytes.len) }
+        let _ = mem.copy(u8, dst, bytes)  // `dst` is exactly as long
+        Some(Whole { ptr: p, len: bytes.len })
+    }
+
+    fn view(self: &Whole) []u8 {
+        // SAFETY: `ptr` holds `len` initialized bytes until `free`, which consumes `self`.
+        unsafe { mem.from_raw_parts(u8, self.ptr, self.len) }
+    }
+
+    fn free(self: Whole) void {
+        let Whole { ptr, len } = self
+        // SAFETY: `ptr` came from `heap.page().alloc(u8, len)` and is not used again.
+        unsafe { heap.page().free(u8, ptr, len) }
     }
 }
 
@@ -423,11 +456,51 @@ pub fn expect_eq(comptime T: type, expected: T, actual: T) TestError!void {
     }
     var e = Text.new(VALUE_CAP)
     render(T, &expected, &mut e)
-    e.finish()
     var a = Text.new(VALUE_CAP)
     render(T, &actual, &mut a)
+    let cut = e.cut or a.cut
+    e.finish()
     a.finish()
-    Err(TestError.TestFailed(failure(KIND_EQ, note.view(), &e, &a)))
+    let short: TestError!void = Err(TestError.TestFailed(failure(KIND_EQ, note.view(), &e, &a)))
+    comptime if is_byte_seq(T) {
+        if cut { return Err(whole_texts(short, expected, actual)?) }
+    }
+    short
+}
+
+// A slice of bytes: `expect_eq` shows long ones whole.
+fn is_byte_seq(comptime T: type) bool {
+    comptime if T.kind_of == .Slice { is_byte(T.child) } else { false }
+}
+
+// `short` (an `expect_eq` failure of byte texts cut at `VALUE_CAP`), with
+// its whole description: where the texts first differ, then both whole.
+fn whole_texts(short: TestError!void, expected: []u8, actual: []u8) TestError!TestError {
+    let Err(f) = short else { return Ok(fail("expect_eq failed")) }
+    var at: usize = 0
+    while at < expected.len and at < actual.len and expected[at] == actual[at] { at +%= 1 }
+    var line: usize = 1
+    var line_start: usize = 0
+    for (i, b) in (expected.slice(0, at) ?? "").enumerate() {
+        if b == 10 {
+            line +%= 1
+            line_start = i +% 1
+        }
+    }
+    var long = List(u8).init(heap.page())
+    var head_text = Text.new(MESSAGE_CAP)
+    head_text.push_all("expect_eq failed (first difference at byte ")
+    push_u128(&mut head_text, at as u128)
+    head_text.push_all(", line ")
+    push_u128(&mut head_text, line as u128)
+    head_text.push_all(" column ")
+    push_u128(&mut head_text, (at -% line_start +% 1) as u128)
+    head_text.push_all("): expected ")
+    var made = long.extend_from_slice(head_text.view()).is_ok()
+    made = made and quote_into(&mut long, expected)
+    made = made and long.extend_from_slice(", actual ").is_ok()
+    made = made and quote_into(&mut long, actual)
+    Ok(with_long(f, long, made))
 }
 
 /// The payload of `x`, or a failure (`expect_some failed: the value is
@@ -499,6 +572,61 @@ pub fn fail(msg: []u8) TestError {
     TestError.TestFailed(failure(KIND_FAIL, msg, &none, &none))
 }
 
+/// A failure with a formatted message, as `fmt` formats it (the format
+/// checked at compile time): `x ?? return Err(testing.failf("no row {}",
+/// id))`.  A message longer than `fail`'s 128 bytes is kept whole.
+pub fn failf(comptime f: []u8, comptime args: ..Ast(.Expr)) Tokens {
+    let spec = meta.lit(f)
+    quote { fail_formatted(str.fmt($spec, $( $args, )*)) }
+}
+
+/// The expansion of `failf` (public because its code names it): the
+/// formatted message as a `fail`.
+pub fn fail_formatted(comptime F: type, message: F) TestError {
+    let whole = match message.to_string(heap.page()) {
+        Ok(s) => s,
+        Err(_) => return fail("(the failf message could not be formatted: out of memory)"),
+    }
+    let short = fail(whole.as_bytes())
+    if whole.as_bytes().len <= MESSAGE_CAP {
+        whole.deinit()
+        return short
+    }
+    var long = List(u8).init(heap.page())
+    let made = long.extend_from_slice("fail: ").is_ok() and
+        long.extend_from_slice(whole.as_bytes()).is_ok()
+    whole.deinit()
+    with_long(short, long, made)
+}
+
+// `f` with its whole description `long` (when `made`, else the cut one).
+fn with_long(f: TestError, long: List(u8), made: bool) TestError {
+    if not made {
+        long.deinit()
+        return f
+    }
+    match f {
+        .TestFailed(failed) => {
+            let copied = Whole.copy_of(long.as_slice())
+            long.deinit()
+            let whole = match copied {
+                Some(w) => w,
+                None => return TestError.TestFailed(failed),
+            }
+            let Failure { kind, message, expected, actual, desc, long: before } = failed
+            if before is Some(b) { b.free() }
+            TestError.TestFailed(Failure {
+                kind: kind,
+                message: message,
+                expected: expected,
+                actual: actual,
+                desc: desc,
+                long: Some(whole)
+            })
+        },
+    }
+}
+
 /// Consumes `gpa` (`deinit`) and passes when it had no live allocations;
 /// otherwise fails with `fail: the Gpa leaked allocations`
 /// .
@@ -564,7 +692,14 @@ fn failure_at(kind: u8, msg: []u8, expected: &Text, actual: &Text, line: u32) Fa
         push_u128(&mut desc, line as u128)
     }
     desc.finish()
-    Failure { kind: kind, message: message, expected: *expected, actual: *actual, desc: desc }
+    Failure {
+        kind: kind,
+        message: message,
+        expected: *expected,
+        actual: *actual,
+        desc: desc,
+        long: None
+    }
 }
 
 // -- comparison ----------------------------------------------------------
@@ -871,25 +1006,35 @@ fn render_slice(comptime U: type, xs: []U, out: &mut Text) void {
 fn push_quoted(out: &mut Text, s: []u8) void {
     out.push(34)
     for b in s {
-        if b == 34 or b == 92 {
-            out.push(92)
-            out.push(b)
-        } else if b == 10 {
-            out.push_all("\\n")
-        } else if b == 9 {
-            out.push_all("\\t")
-        } else if b == 13 {
-            out.push_all("\\r")
-        } else if b == 0 {
-            out.push_all("\\0")
-        } else if b < 32 or b == 127 {
-            out.push_all("\\x")
-            push_hex(out, b as u128, 2)
-        } else {
-            out.push(b)
-        }
+        let (buf, n) = escaped(b)
+        out.push_all(buf.slice(0, n) ?? "")
     }
     out.push(34)
+}
+
+// `s` as `push_quoted` writes it, appended to `out`; whether it all fit.
+fn quote_into(out: &mut List(u8), s: []u8) bool {
+    if out.push(34).is_err() { return false }
+    for b in s {
+        let (buf, n) = escaped(b)
+        if out.extend_from_slice(buf.slice(0, n) ?? "").is_err() { return false }
+    }
+    out.push(34).is_ok()
+}
+
+// The byte `b` as it appears inside a quoted text: up to 4 bytes, and how many.
+fn escaped(b: u8) ([4]u8, usize) {
+    let hex = "0123456789ABCDEF"
+    let backslash: u8 = 92
+    if b == 34 or b == 92 { return ([backslash, b, 0, 0], 2) }
+    if b == 10 { return ([backslash, b'n', 0, 0], 2) }
+    if b == 9 { return ([backslash, b't', 0, 0], 2) }
+    if b == 13 { return ([backslash, b'r', 0, 0], 2) }
+    if b == 0 { return ([backslash, b'0', 0, 0], 2) }
+    if b < 32 or b == 127 {
+        return ([backslash, b'x', hex[(b / 16) as usize], hex[(b % 16) as usize]], 4)
+    }
+    ([b, 0, 0, 0], 1)
 }
 
 pub(package) fn push_u128(out: &mut Text, v: u128) void {
@@ -1006,7 +1151,27 @@ fn runner_error(name: []u8, variant: []u8) void {
     emit("\n")
 }
 
-pub(package) fn emit(s: []u8) void {
+// The writer a test's `Format` error is formatted to: the runner's verdict pipe (`emit`).
+const RunnerErrOut = @satisfies(io.Writer) struct {
+    fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        emit(buf)
+        Ok(buf.len)
+    }
+
+    fn flush(self: &mut Self) io.IoError!void { Ok() }
+}
+
+fn runner_error_out() RunnerErrOut {
+    emit("error ")
+    RunnerErrOut {}
+}
+
+fn runner_error_done(r: io.IoError!void) void {
+    let _ = r
+    emit("\n")
+}
+
+pub(package) fn emit(@noescape s: []u8) void {
     // A WASI module has no inherited descriptor 3: `charmc test --target wasm32-wasi` names the
     // verdict file in `CHARMI_VERDICT_FILE` and preopens its directory.
     comptime if target.is_wasi() { return emit_to_file(s) }
@@ -1025,7 +1190,7 @@ pub(package) fn emit(s: []u8) void {
 }
 
 // Appends `s` to the verdict file (WASI); a failure is ignored, as a failed write to fd 3 is.
-fn emit_to_file(s: []u8) void {
+fn emit_to_file(@noescape s: []u8) void {
     // SAFETY: getenv returns a NUL-terminated string or null; fopen/fwrite/fclose get a valid path,
     // mode and buffer, and the stream is closed before returning.
     unsafe {
@@ -1037,6 +1202,20 @@ fn emit_to_file(s: []u8) void {
 }
 
 // -- tests of std.testing itself -------------------------------
+
+// The fixed-capacity description of `r`'s failure (what `text` shows
+// when the failure has no whole one), "" when it passed.
+fn described_short(r: TestError!void) Text {
+    var t = Text.new(DESC_CAP)
+    match r {
+        Ok(_) => {},
+        Err(.TestFailed(f)) => {
+            t.push_all(f.desc.view())
+            f.dismiss()
+        },
+    }
+    t
+}
 
 // The description of `r`'s failure ("" when it passed); a failure is
 // consumed, an `Ok` value dropped (`T` is free).
@@ -1198,9 +1377,9 @@ test "expect_eq on slices and arrays" {
     )?
 }
 
-test "expect_eq cuts long values" {
+test "expect_eq cuts long values in the short description" {
     let long = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
-    let a = described(void, expect_eq([]u8, long, "z"))
+    let a = described_short(expect_eq([]u8, long, "z"))
     expect_eq(
         []u8,
         "expect_eq failed (lengths differ): expected \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk..., actual \"z\"",
@@ -1208,11 +1387,49 @@ test "expect_eq cuts long values" {
     )?
 }
 
+test "expect_eq shows long texts whole, with where they first differ" {
+    let want =
+        "<ul>\n  <li>Milk</li>\n  <li>Eggs ×2</li>\n  <li>Yogurt, Ham, Cheese, Butter, Rice and the rest</li>\n</ul>"
+    let got =
+        "<ul>\n  <li>Milk</li>\n  <li>Eggs x2</li>\n  <li>Yogurt, Ham, Cheese, Butter, Rice and the rest</li>\n</ul>"
+    match expect_eq([]u8, want, got) {
+        Ok(_) => return Err(fail("the texts differ")),
+        Err(.TestFailed(f)) => {
+            defer f.dismiss()
+            let head =
+                "expect_eq failed (first difference at byte 32, line 3 column 12): expected \"<ul>\\n  <li>Milk</li>\\n  <li>Eggs ×2</li>"
+            expect(mem.starts_with(u8, f.text(), head))?
+            expect(mem.ends_with(u8, f.text(), "the rest</li>\\n</ul>\""))?
+            expect(f.text().len > 2 * want.len)?
+        },
+    }
+}
+
+test "failf formats its message; a long one is kept whole" {
+    let a = described(void, Err(failf("no row with id {} in {}", 42, "items")))
+    expect_eq([]u8, "fail: no row with id 42 in items", a.view())?
+    let long = "0123456789012345678901234567890123456789012345678901234567890123456789"
+    let r: TestError!void = Err(failf("{} and {}", long, long))
+    match r {
+        Ok(_) => return Err(fail("failf is a failure")),
+        Err(.TestFailed(f)) => {
+            defer f.dismiss()
+            expect_eq(usize, 6 + 2 * long.len + 5, f.text().len)?
+            expect(
+                mem.ends_with(
+                    u8,
+                    f.text(),
+                    "6789 and 0123456789012345678901234567890123456789012345678901234567890123456789",
+                ),
+            )?
+        },
+    }
+}
+
 test "expect_eq cuts at a UTF-8 boundary" {
     // The value's 64 bytes end inside `é` / `€`: the partial character is
     // dropped before `...`; a whole one that fits is kept.
-    let two = described(
-        void,
+    let two = described_short(
         expect_eq([]u8, "01234567890123456789012345678901234567890123456789012345678901é", "x"),
     )
     expect_eq(
@@ -1220,8 +1437,7 @@ test "expect_eq cuts at a UTF-8 boundary" {
         "expect_eq failed (lengths differ): expected \"01234567890123456789012345678901234567890123456789012345678901..., actual \"x\"",
         two.view(),
     )?
-    let three = described(
-        void,
+    let three = described_short(
         expect_eq([]u8, "0123456789012345678901234567890123456789012345678901234567890€", "x"),
     )
     expect_eq(
@@ -1229,8 +1445,7 @@ test "expect_eq cuts at a UTF-8 boundary" {
         "expect_eq failed (lengths differ): expected \"0123456789012345678901234567890123456789012345678901234567890..., actual \"x\"",
         three.view(),
     )?
-    let whole = described(
-        void,
+    let whole = described_short(
         expect_eq([]u8, "0123456789012345678901234567890123456789012345678901234567890é", "x"),
     )
     expect_eq(
@@ -1304,13 +1519,16 @@ test "fail" {
 }
 
 // For `expect_no_leaks` (last, so the lines above keep their numbers).
+import std.collections.List
 import std.heap
+import std.io
 import std.mem
 import std.meta
 import std.meta.build.build
 import std.meta.text
 import std.rand
 // Float rendering; it allocates nothing.
+import std.str
 import std.str.num
 import std.target
 import std.testing.fuzz_gen
@@ -1347,7 +1565,7 @@ extern "c" {
     pub fn getenv(name: *u8) ?*u8
     pub fn fopen(path: *u8, mode: *u8) ?*mut u8
     pub fn fread(ptr: *mut u8, size: usize, nmemb: usize, stream: *mut u8) usize
-    pub fn fwrite(ptr: *u8, size: usize, nmemb: usize, stream: *mut u8) usize
+    pub fn fwrite(@noescape ptr: *u8, size: usize, nmemb: usize, stream: *mut u8) usize
     pub fn fclose(stream: *mut u8) i32
     pub fn mkdir(path: *u8, mode: u32) i32
     pub fn opendir(path: *u8) ?*mut u8

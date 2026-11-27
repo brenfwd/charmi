@@ -161,6 +161,19 @@ class CtxTest(unittest.TestCase):
         _, out = self.run_ctx("map", "src")
         self.assertIn("src/demo.charmi\tdemo: a file for the outline test.", out)
 
+    def test_why_finds_the_fast_lane_logs(self):
+        base = os.path.join(self.root, "logs")
+        fast = os.path.join(base, "queue-fast")
+        os.makedirs(os.path.join(base, "queue"))
+        os.makedirs(fast)
+        self.write("logs/queue-fast/train-quick-tier.out", "FAIL: test_x (m.C.test_x)\nGATE FAILED quick tier\n")
+        with unittest.mock.patch.dict(os.environ, {"CHARMI_GATE_LOG_DIR": base}):
+            _, queue = self.run_ctx("why", "queue")
+            _, lane = self.run_ctx("why", "nolane")
+        for out in (queue, lane):
+            self.assertIn("-- queue-fast/train-quick-tier.out", out)
+            self.assertIn("GATE FAILED quick tier", out)
+
     def test_why_shows_only_the_failed_log(self):
         logs = os.path.join(self.root, "lane")
         os.makedirs(logs)
@@ -1147,6 +1160,18 @@ class UniquePathTest(unittest.TestCase):
             second = xrun.unique_path(folder, "t061500", ".charmi")
             self.assertEqual([os.path.basename(p) for p in (first, second)], ["t061500.charmi", "t061500-2.charmi"])
             self.assertTrue(os.path.exists(first) and os.path.exists(second))
+
+
+class PortableDefinitionGrepTest(unittest.TestCase):
+    def test_definition_pattern_avoids_gnu_only_word_boundary(self):
+        # BSD regcomp (macOS git grep -E) treats `\b` as literal `b`; word boundaries come from `git grep -w`.
+        pat = nav.definition_pattern("helper")
+        self.assertNotIn(r"\b", pat)
+        with unittest.mock.patch.object(nav.subprocess, "run",
+                                        return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            nav.definition_hits(ROOT, pat, [])
+        argv = run.call_args.args[0]
+        self.assertIn("-nEw", argv)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 program compiles.
 
 Each case is a small package whose one statement is wrong; `charmc check` must reject it with C0005 at the SQL
-token that is wrong (file:line:col) and the message, help included (docs/std/27-typed-sql.md).  The run cases
+token that is wrong (file:line:col) and the message, help included (docs/std/30-typed-sql.md).  The run cases
 show what the checks cannot: rows read through the right alias, NULLs, transactions, a failing allocator.
 """
 
@@ -76,8 +76,27 @@ BAD = [
      "an aggregate cannot be used in WHERE\n  help: filter groups after GROUP BY with `HAVING`"),
     ("SELECT name FROM users u JOIN posts p ON COUNT(p.id) > 1", "COUNT",
      "an aggregate cannot be used in ON\n  help: filter groups after GROUP BY with `HAVING`"),
-    ("SELECT name FROM users WHERE name = \"a\\nb\"", "\"a",
-     "SQL text has no escapes\n  help: write the character itself, or bind the value as a `$parameter`"),
+    ("SELECT name FROM users WHERE name = \"a\\u{e9}b\"", "\"a",
+     "this escape has no SQL spelling here\n  help: write the character itself, or bind the value as a `$parameter`"),
+    ("SELECT row_number() AS n FROM users", "row_number",
+     "`row_number` is a window function: it needs `OVER (..)`\n  help: write `row_number(..) OVER (PARTITION BY .. ORDER BY ..)`"),
+    ("SELECT lag(age) OVER v AS a FROM users WINDOW w AS (ORDER BY id)", "v",
+     "no window `v` in this SELECT\n  help: did you mean `w`?"),
+    ("SELECT sum(age) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND CURRENT ROW) AS s FROM users", "CURRENT",
+     "this frame ends before it starts"),
+    ("SELECT name FROM users WHERE rank() OVER (ORDER BY age) = 1", "rank",
+     "a window function cannot be used in WHERE"),
+    ("SELECT upper(name) OVER () AS n FROM users", "OVER",
+     "`upper` is not an aggregate or a window function, so it takes no OVER"),
+    ("SELECT count(*) OVER (PARTION BY age) AS n FROM users", "PARTION",
+     "expected PARTITION BY, ORDER BY or a frame in the window, found `PARTION`\n  help: did you mean `PARTITION`?"),
+    ("SELECT count(*) OVER (ORDER BY id ROWS BETWEN 1 PRECEDING AND CURRENT ROW) AS n FROM users", "BETWEN",
+     "expected BETWEEN, UNBOUNDED, CURRENT ROW or an offset in the frame, found `BETWEN`\n  help: did you mean `BETWEEN`?"),
+    ("SELECT count(*) OVER (GROUPS 1 PRECEDING) AS n FROM users", "GROUPS",
+     "a GROUPS frame counts the ORDER BY's groups of equal rows, and this window has no ORDER BY"),
+    ("SELECT name, max(age) FROM users", "name",
+     "`name` is neither grouped nor aggregated\n  help: to read the row that holds the min or max, order by it and take one: `ORDER BY x DESC LIMIT 1`,"
+     " or compare with a subquery: `WHERE x = (SELECT max(x) FROM ..)`; else `GROUP BY name`"),
     ("SELECT * FROM users u JOIN posts p ON p.author = u.id", "*",
      "two result columns are named `id`\n  help: rename one with `AS other_name`"),
     ("SELECT name FROM users WHERE age >", ">", "`>` needs a value on its right"),
@@ -115,6 +134,12 @@ BAD = [
      "no column `nme` in the tables of FROM\n  help: did you mean `name`?"),
     ("UPDATE users SET nickname = $min ?? nickname, age = NULL RETURNING id", "NULL R",
      "`age` is NOT NULL\n  help: give it a value, or make the field `?T`"),
+    # The tables SQLite keeps (std-orm-3)
+    ("SELECT name FROM pragma_table_info", "pragma_table_info",
+     "`pragma_table_info` takes an argument\n  help: write `pragma_table_info(\"table\")`"),
+    ("SELECT data_version FROM pragma_data_version(\"x\")", "pragma_data_version",
+     "`pragma_data_version` takes no argument\n  help: write `pragma_data_version` alone"),
+    ("SELECT nme FROM sqlite_master", "nme", "no column `nme` in the tables of FROM\n  help: did you mean `name`?"),
 ]
 
 
@@ -154,7 +179,7 @@ def doc_example() -> str:
 
 # Run-time behaviour the compile-time checks cannot show: a self-join reads each
 # side through its own alias (and only the LEFT side is nullable), LIMIT /
-# OFFSET take `$n`, OFFSET without LIMIT runs, text literals keep `'` and
+# OFFSET take `$n`, `LIMIT -1 OFFSET n` reads the rest, text literals keep `'` and
 # non-ASCII bytes, an aggregate in HAVING makes a grouped query.
 RUN_MAIN = r"""import std.db.orm
 import std.db.sqlite
@@ -187,7 +212,7 @@ pub fn main(env: Env) !void {
     let page = db.query { SELECT name FROM emps ORDER BY id LIMIT $n OFFSET $n }?
     defer page.deinit()
     for r in page.as_slice() { out.println("page {}", &r.name)? }
-    let rest = db.query { SELECT id FROM emps ORDER BY id OFFSET 2 }?
+    let rest = db.query { SELECT id FROM emps ORDER BY id LIMIT -1 OFFSET 2 }?
     defer rest.deinit()
     for r in rest.as_slice() { out.println("rest {}", r.id)? }
     let quoted = db.query { SELECT id FROM emps WHERE name = "café's" }?
@@ -223,7 +248,7 @@ pub fn main(env: Env) !void {
     for r in counts.as_slice() { out.println("counts {} {}", r.count_id, r.count_b_id)? }
     // a statement text that is not NUL-terminated
     var st = db.connection().statement("SELECT sqlite_version()")?
-    defer st.reset()
+    defer st.finish()
     if st.step()? { out.println("sqlite {}", st.column_text(0)?)? }
     // a query inside a transaction
     var tx = db.transaction()?
@@ -333,15 +358,14 @@ class QueryErrorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout, "small 0 big 3\n")
 
-    def test_too_many_tables_is_an_error_at_the_field(self) -> None:
-        tables = "".join(f"pub t{i}: T, " for i in range(33))
+    def test_a_schema_has_as_many_tables_as_it_needs(self) -> None:
+        tables = "".join(f"pub t{i}: T, " for i in range(40))
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
             package(d, "import std.db.orm\nimport std.db.sqlite\n\nconst T = struct { @orm.primary_key pub a: i64 }\n"
                        f"const Db = orm.Database(struct {{ {tables}}}, sqlite.Driver)\n\n"
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
             proc = charmc(d, "check", "src/main.charmi")
-        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("error[C0005]: too many tables and views (at most 32)", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_the_doc_example_runs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
@@ -378,9 +402,9 @@ class QueryErrorTests(unittest.TestCase):
                 self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 
     def test_a_parameter_of_the_wrong_type_is_an_error_at_it(self) -> None:
-        proc = check("SELECT name FROM users WHERE age > $wide")
+        # An integer of another width is taken (decision orm-int-params); text is not.
+        proc = check("SELECT name FROM users WHERE age > $name")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("error[T0001]: mismatched types: expected `i32`, found `u64`", proc.stderr)
         col = len(QUERY_PREFIX) + len("SELECT name FROM users WHERE age > $") + 1
         self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 

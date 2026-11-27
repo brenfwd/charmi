@@ -28,11 +28,18 @@ description: >-
    fixes most); a fixed row of `tools/style-lint-baseline.tsv` is deleted with `./x style-lint --update`.
 6. Commit without a `Claude-Session:` trailer (`./x queue add` and preflight refuse it; `Co-Authored-By` is fine) (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
 7. `git push -u origin <branch>` (retry with backoff on network errors).
-8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"`.  The next integration train merges it with every
-   other queued lane into `origin/integ`, runs preflight, regen, the lanes' tests and the full gate, and lands the
-   train; a red train is fixed there by the coordinator's fixer, never bounced back to you.  You do not gate it
-   yourself, wait for it, or merge anything.  Never run `./ci.sh --quick` first, and never amend or edit a branch
-   that is in the queue: a follow-up is a new commit, queued again (it rides the next train).  (In an Antigravity swarm: post
+8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"` (it prints the lane's path).  A **fast** lane (nothing
+   charmc compiles: not charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml or a std module charmc imports) is
+   merged onto the trunk with its fmt/regen drift, runs preflight and GATE_TESTS, and lands alone in minutes;
+   master-ci then runs on the trunk and reverts it if it turns RED.  An **optimistic** lane (its charmc change is
+   confined to the table in `tools/coord/lane_class.py`: diagnostics, lsp, fmt, tools, CLI, tests, or a small sema
+   change outside the type-system core) lands the same way after `./ci.sh --quick --affected` too; the class comes
+   from the diff alone.  A **gated** lane enters the queue at
+   once (`add` runs no smoke; `--smoke` opts in) and lands in a batch of up to 4 after the fast gate (bootstrap; master-ci runs the full tier).  A
+   conflict, a red check, an eviction or a revert logs `NEEDS-AUTHOR <lane> ...` and holds the lane: you (or a fresh
+   agent) fix it, rebase, push, and the queue retries it.  You do not gate it yourself, wait for it, or merge
+   anything.  Never run `./ci.sh --quick` first, and never amend or edit a branch that is in the queue: a follow-up
+   is a new commit, queued again.  A lane the user needs now: `--priority`.  (In an Antigravity swarm: post
    `DONE <branch> <sha> GATE_TESTS="..."`; the shepherd adds it.)
 9. Write `scratch/STATE.md` (below), stop your monitors, report once, end.  **Hand back only after your last
    background job has finished and you have read its result**: no "INCOMPLETE, job still running", and never the
