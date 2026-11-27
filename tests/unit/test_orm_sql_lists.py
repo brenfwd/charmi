@@ -1,13 +1,11 @@
-"""The editor's view of std.db.orm's SQL stays the translator's: the language server's function list
-(charmc/src/lsp/features_sql.charmi `SQL_FUNCTIONS`) names exactly the functions of
-std/db/orm/parse/funcs.charmi `FUNCS`, and the VS Code injection grammar generated from the server's lists
-(editors/vscode/syntaxes/charmi-orm-sql.tmLanguage.json) is current."""
+"""The editor's view of std.db.orm's SQL stays the translator's: the VS Code injection grammar generated from
+the language server's lists (editors/vscode/syntaxes/charmi-orm-sql.tmLanguage.json) is current.  The server's
+function list is generated from the dialect's table (tests/unit/test_sql_grammar.py checks it)."""
 
 from __future__ import annotations
 
 import importlib.util
 import os
-import re
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -27,14 +25,11 @@ def read(rel: str) -> str:
 
 
 class OrmSqlListsTest(unittest.TestCase):
-    def test_functions_match_the_translator(self):
+    def test_functions_are_listed_once(self):
         gen = load_generator()
         _, lsp_funcs = gen.sql_lists(read("charmc/src/lsp/features_sql.charmi"))
-        std = read("std/db/orm/parse/funcs.charmi").split("pub const FUNCS = [")[1].split("\n]")[0]
-        std_funcs = {n.lower() for n in re.findall(r'func\("([A-Z_]+)"', std)}
-        self.assertTrue(std_funcs)
+        self.assertTrue(lsp_funcs)
         self.assertEqual(len(lsp_funcs), len(set(lsp_funcs)), "a function is listed twice")
-        self.assertEqual(set(lsp_funcs), std_funcs)
 
     def test_grammar_is_generated(self):
         gen = load_generator()

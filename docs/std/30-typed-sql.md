@@ -29,10 +29,10 @@ defer db.close()
 db.create_tables()?                                  // CREATE TABLE / INDEX IF NOT EXISTS, views
 ```
 
-A column is an integer type, `bool`, `f64`, `[]u8` or `String` (TEXT), `List(u8)` (a BLOB), or `?` of one, and
-`NOT NULL` unless it is `?T`, except an `INTEGER PRIMARY KEY`: that is SQLite's rowid, never NULL, and the DDL
-writes it as SQLite's own idiom does (`"id" INTEGER PRIMARY KEY`), so `pragma_table_info` reads the same for an ORM
-table and a hand-written one.  `@orm.index` names its index `"table.column"`; `name =` names it, and `collate =`
+A column is an integer type, `bool`, `f64`, `[]u8` or `String` (TEXT), a plain `enum` without payloads (TEXT, with an
+auto-generated `CHECK ("col" IN ('v1', 'v2', ...))`), `List(u8)` (a BLOB), or `?` of one, and `NOT NULL` unless it is
+`?T`, except an `INTEGER PRIMARY KEY`: that is SQLite's rowid, never NULL, and the DDL writes it as SQLite's own idiom
+does (`"id" INTEGER PRIMARY KEY`), so `pragma_table_info` reads the same for an ORM table and a hand-written one.  `@orm.index` names its index `"table.column"`; `name =` names it, and `collate =`
 (`.Binary`, `.Nocase`, `.Rtrim`) makes it compare by that collation: the `brand` above is
 `CREATE INDEX "products_name" ON "products" ("brand" COLLATE NOCASE)`.
 
@@ -69,6 +69,7 @@ let rev = db.first { SELECT total_changes() + (SELECT data_version FROM pragma_d
 | `db.query { SELECT .. }` | every row: a `List` of a struct with one field per result column |
 | `db.query_as(Row, { .. })` | every row, as your struct `Row` |
 | `db.first { .. }` / `db.first_as(Row, { .. })` | the first row, or None |
+| `db.scalar(T, { .. })` | one column of the first row as `orm.First(T)` (no `AS` alias or wrapper struct needed) |
 | `db.exec { INSERT / UPDATE / DELETE .. }` | the number of rows changed (`u64`) |
 | `Db.sql { .. }` | the SQL the macros prepare, as a string |
 
@@ -87,6 +88,11 @@ Text comes back as `String` (the row owns it; `defer let rows = ..` releases the
 is kept: a `u32` column reads as `u32`.  A value that may be NULL is `?T`: a nullable column, the right side of a
 LEFT JOIN (the left side of a RIGHT JOIN, both of a FULL JOIN), an aggregate outside a GROUP BY (inside one, an
 aggregate of values that are not NULL is not NULL), a scalar subquery.
+
+A result column is named by its alias, its column (`name`), or its call (`count` for `count(*)`, `max_age` for
+`max(age)`).  A name an earlier column has takes its table's: `SELECT x.a, y.a` of a self-join gives `a` and `y_a`,
+`count(a.id), count(b.id)` gives `count_id` and `count_b_id`; any other unnamed column needs `AS name`.  An alias
+may be a string, as in SQLite: `AS "total"`.
 
 **Parameters** are `$name`, `$a.b.c` or `$(expression)`.  A parameter takes the type of where its value goes:
 `age > $min` binds the type of `age`; `SET notes = $notes` binds `?[]u8` when `notes` is nullable, so `None`
@@ -123,9 +129,10 @@ more, so its SQL always pastes into sqlite3), `RIGHT` and `FULL [OUTER] JOIN`, `
 `json_each(..)` as a table; `INSERT .. VALUES | SELECT | DEFAULT VALUES`, `INSERT OR ..`,
 `ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. [FROM ..]
 WHERE` (SQLite 3.33: the FROM's tables and subqueries are in scope in the SET and WHERE, so a value worked out per
-row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: the aggregates, coalesce / ifnull / nullif / iif, scalar min / max, the text
-functions (trim, lower, upper, substr, instr, replace, printf, length, hex, ..), the date functions (date, time,
-datetime, julianday, strftime, unixepoch), the JSON functions, round and abs.  SQL text is written in double
+row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: every function of SQLite as std.db.sqlite builds it (the core, date and time, math, JSON, aggregate and
+window functions of sqlite.org's lists), each with its argument kinds, result type and nullability, from the
+dialect's table (`std.db.sql.sqlite.functions`; a math function with a domain, `sqrt`, `ln`, `pow`, is nullable;
+`floor`, `ceil`, `trunc` keep an integer an integer; `iif(c, v)` without an else is nullable).  SQL text is written in double
 quotes, `"Fridge"` (the macro renders `'Fridge'`).  A `""` inside the text is an escaped quote (`"say ""hi"""` is `say "hi"`).  SQL's `-- comment` is not supported (it is an error at the `--`): comments in a statement are Charmi's `//`.  A date function takes a number
 (Julian day, Unix time) as its time value as well as text.  A parameter tested with `IS NULL` (`($cat IS NULL OR category_id = $cat)`) binds a `?T`, in every place the same `$cat` is written.  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
 also fills a `bool` field, and a truth value meeting a number (`coalesce(done, 0)`, a CASE with a `1` branch) stays
@@ -135,8 +142,19 @@ integer `$param` binds as its own width: compared, it takes any integer type (an
 view's `i32` column alike); written to a column, any type the column holds every value of (`i32` into an `i64`
 column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?)`).
 
-Not covered yet: JOIN USING / NATURAL, row values, `->` / `->>`, the math
-and bitwise operators, `AS MATERIALIZED` (the full SQL compiler's units, docs/design/sql-compiler.md); triggers and
+Every statement is first read by `std.db.sql`'s parser, which knows SQLite's whole grammar: a syntax error is
+reported at its token (a misspelt keyword read as an alias, `SELECT a FORM t`, is named as such), and a construct
+newer than the dialect's SQLite says which version brought it.  A SELECT is then resolved and typed on that tree:
+JOIN USING / NATURAL merge their columns (`*` and an unqualified name see one), a JOIN without ON is a cross
+join, the bitwise operators, `->` / `->>`, REGEXP and MATCH are typed by the dialect's operator table, a CAST to
+any type name takes the dialect's affinity, `LIMIT n, m` renders as `LIMIT m OFFSET n`, and an alias may be a
+string (`AS "total"`).  A part with no precise rule (a row value) is of the type checked at run time.  A write
+that uses a construct its checker does not type yet (`SET (a, b) = ..`, an alias on the written table, a USING in
+its subquery) and `PRAGMA name` still compile: tables checked, SQL from its own text, result columns checked at
+run time (docs/design/sql-compiler.md, unit 4 types them).  When a column may be NULL and the row's field is not
+optional, the error says why: the optional side of an outer join, an aggregate of no rows, a window frame that can
+be empty, `lag` past the partition's edge, a CASE without ELSE, a subquery that finds no row.  OFFSET needs a
+LIMIT, as in SQLite: `LIMIT -1 OFFSET n`.  Triggers and
 `ALTER TABLE` are raw steps.  SQL text takes the Charmi escapes `\\ \" \' \n \t \r` as their characters:
 `name LIKE "%\\_%" ESCAPE "\\"` is SQL's `ESCAPE '\'`.
 
@@ -219,10 +237,20 @@ An enum without payloads is a parameter too, mirroring the read: `$source` binds
 `?Source` binds NULL for None, and a `??Source` patch field works (`source = $body.source ?? source`).  An enum
 with payloads is an error at the parameter, with help.
 
+Any JSON-encodable value — a struct, `List(T)` (`T != u8`), tuple, slice or array — binds directly to a `TEXT`
+parameter (`INSERT`, `coalesce($b.lines, "[]")`, `$p.lines ?? lines`) as JSON text without a manual `json.to_bytes`
+step.  Nullability is checked against the column: `?List(T)` is rejected for a `NOT NULL` column.
+
+A single-column row list (such as `INSERT .. RETURNING id` or `SELECT id ..`) can be passed directly to `IN $made`
+without copying its column into a `List(i64)` or `List(String)`.
+
 A text column also fills a field that is an enum (by variant name: `'active'` is `Status.active`) or anything
 `std.json` decodes (a struct, `List(T)`, `Map(String, V)`, a tuple), from the JSON the column holds: what
-`json_object(..)`, `json_group_array(..)` or a JSON column give.  So the API's wire type can be the row type,
-nested parts and all, and `Rows(Row)` encodes as a JSON array:
+`json_object(..)`, `json_group_array(..)` or a JSON column give.  When a column is produced by `json_object(..)`
+or `json_group_array(..)` (including inside scalar subqueries and `coalesce`), its keys, element types and
+nullability are checked at compile time against the target struct or `List(E)` (decoding into `String` still reads
+raw JSON text).  So the API's wire type can be the row type, nested parts and all, and `Rows(Row)` encodes as a
+JSON array:
 
 ```charmi
 const Stock = struct { pub left: f64, pub unit: String }
@@ -240,12 +268,13 @@ Text that is not a variant's name or JSON that is not the field's type is `DbErr
 ## Partial updates: `$patch.field ?? column`
 
 A PATCH body sets the fields it names and keeps the others.  Write the body as a struct of `?` fields, one `?`
-more than the column: `None` keeps the column, `Some(x)` sets it, and for a nullable column `Some(None)` sets NULL.
+more than the column, or, on a nullable column, the same `?` count: `None` keeps the column and `Some(x)`
+sets it.  Only `??T` can also clear: `Some(None)` sets NULL.
 `std.json` decodes a JSON merge patch into exactly that (a `??T` field: absent is `None`, `null` is
 `Some(None)`), so `let patch = req.json(ItemPatch)?` and the one UPDATE below are the whole handler.
 
 ```charmi
-const ItemPatch = struct { pub name: ?[]u8, pub brand: ??[]u8, pub quantity: ?f64 }
+const ItemPatch = struct { pub name: ?[]u8, pub brand: ??[]u8, pub quantity: ?f64 }  // `quantity` is nullable: None keeps, Some(x) sets
 
 let changed = db.exec {
     UPDATE items SET
@@ -256,8 +285,8 @@ let changed = db.exec {
 }?
 ```
 
-A patch value with the column's own type is a compile error (`lines = $text ?? lines` with `text: ?[]u8` on a nullable
-column would write NULL for None and never keep `lines`): write `??[]u8`.  Likewise `coalesce($x, col)` needs `$x` to be
+A patch value with the column's own type is a compile error (it never keeps the column): write `?[]u8` to keep or set,
+`??[]u8` to also clear.  Likewise `coalesce($x, col)` needs `$x` to be
 a `?T`.
 
 `$p ?? e` renders `CASE WHEN ?1 THEN ?2 ELSE e END`: one statement for every combination of fields.
@@ -303,9 +332,66 @@ defer let made = tx.query { INSERT INTO shopping (name) VALUES ("Tea"), ("Coffee
 tx.commit()?
 ```
 
+## Extending the dialect
+
+A driver carries its SQL dialect in `pub const DIALECT: std.db.sql.Dialect` (`sqlite.Driver.DIALECT` is SQLite
+as `std.db.sqlite` vendors it).  `orm.Database(S, D)` reads `D.DIALECT`, so you can derive a dialect variant
+(libSQL, an older SQLite release, or application-defined functions) without forking `std`:
+
+```charmi
+import std.db.orm
+import std.db.sql
+import std.db.sqlite
+
+// Derive a dialect variant: add functions, switch features, rename for diagnostics.
+pub const LIBSQL = sqlite.Driver.DIALECT
+    .named("libSQL")
+    .with_functions(&[
+        sql.function("vector_distance_cos")
+            .arg(.Blob)
+            .arg(.Blob)
+            .returns(.Real)
+            .null_if_any_arg()
+            .with_doc("cosine distance between two vector blobs"),
+    ])
+    .with_features(&[(sql.Feature.RightJoin, true), (sql.Feature.JsonArrows, false)])
+
+pub const Driver = sqlite.Driver.with_dialect(LIBSQL)
+```
+
+Register the runtime implementation on the SQLite connection with `conn.create_function(name, nargs, callback)`:
+
+```charmi
+fn slugify(args: &sqlite.FnArgs, out: &mut sqlite.FnResult) void {
+    if args.is_null(0) { out.set_null(); return }
+    // transform args.text(0) and write out.text(..)
+}
+
+const APP = LIBSQL.with_functions(&[
+    sql.function("slugify").arg(.Text).returns(.Text).null_if_any_arg(),
+])
+const Db = orm.Database(Schema, sqlite.Driver.with_dialect(APP))
+
+var db = Db.open(alloc, ":memory:")?
+defer db.close()
+db.connection().create_function("slugify", 1, slugify)?
+```
+
+`Dialect` methods are pure compile-time transformations:
+- `.named("libSQL")`: sets the dialect name shown in errors (`"RIGHT JOIN is not in libSQL"`).
+- `.at_version(3038000)`: pins the engine version (`major * 1_000_000 + minor * 1_000 + patch`); newer
+  constructs and functions fail at their token naming both versions.
+- `.with_functions(&[..])`: adds or overrides function signatures built with `sql.function(name)` (`.arg(k)`,
+  `.optional_arg(k)`, `.variadic(k)`, `.returns(k)`, `.with_rule(r)`, `.null_if_any_arg()`,
+  `.null_if_first_arg()`, `.always_nullable()`, `.never_null()`, `.as_aggregate()`, `.from(v)`, `.with_doc(..)`).
+- `.with_features(&[(Feature.X, bool)])`: turns grammar features on or off; `.with_gates(&[..])` sets
+  version-specific gates; `.with_operators(&[..])` adds or overrides operators.
+- `sqlite.Driver.with_dialect(D)`: wraps the SQLite driver so `orm.Database(S, Driver)` checks queries, views and
+  transactions against `D`.
+
 ## Editor support
 
-The language server reads the schema the macros check against (the database type's `Tables`, the schema struct),
+The language server reads the schema (`Tables`) and the live SQL dialect (`DIALECT`) that the macros check against,
 so inside `db.query { .. }`, `db.query_as(Row, { .. })`, `first`, `first_as`, `exec`, `Db.sql { .. }`, a
 transaction's statements, `orm.view(Row, { .. })` and a view's `VIEW: Tokens = quote { .. }`:
 
@@ -315,16 +401,20 @@ transaction's statements, `orm.view(Row, { .. })` and a view's `VIEW: Tokens = q
 | after `p.` (a table or its alias), `excluded.` | that table's columns: `products.upc: ?[]u8, TEXT NULL`, with the field's declaration (`@orm.unique pub upc: ?[]u8`) and `///` doc |
 | after `AS` in `orm.view(Row, { .. })` | `Row`'s fields: the names the view's columns take, with their types and docs |
 | after `$` | the locals that bind: a column type or `?` of one (`$min: i64 (binds as INTEGER)`), then the structs whose fields do (`$body.name`); `$body.` completes the struct's fields as Charmi does |
-| anywhere else | the columns of the tables the statement names (all tables before it names one), the tables, the functions the translator accepts, the keywords |
+| after `OVER ` | the statement's named windows (`WINDOW w AS (..)`), then `OVER (..)` snippets |
+| inside `OVER (..)` or `WINDOW w AS (..)` | window clauses (`PARTITION BY`, `ORDER BY`, `ROWS`, `RANGE`, `GROUPS`, `UNBOUNDED`, `PRECEDING`, `FOLLOWING`, `EXCLUDE`), named windows, in-scope columns, and dialect functions |
+| anywhere else | the columns of the tables the statement names (all tables before it names one), the tables, every function and operator of the database's `DIALECT` (including custom `with_functions` and version-filtered by `at_version`), `OVER (..)` snippets, and the dialect's keywords |
 
 Hover shows a column's Charmi type, SQL type and nullability, declaration and doc; a table's columns; a `$x`'s
-Charmi type and the SQL type it binds as; a function's result.  The translator's errors are diagnostics at the SQL
-token (`SELECT nmae ..` underlines `nmae`, with the did-you-mean as help).  In VS Code the SQL is highlighted as SQL
-(keywords, functions, strings, numbers) and `$x` / `$(expr)` as parameters (`syntaxes/charmi-orm-sql.tmLanguage.json`,
-an injection into Charmi).  The cursor's statement is found from the text (a brace group after `.query` and the
-others): a statement whose database type the server cannot tell (a receiver it did not type) gets the ordinary
-completion.  `const V = orm.view(Row, { .. })` uses the database type whose schema has `V` (a view's quote, the
-program's first); a view's columns are its `Row`'s fields.
+Charmi type and the SQL type it binds as; a named window's `WINDOW w AS (..)` definition; a function's signature,
+family, dialect, nullability rule and doc; an operator's signature and nullability rule (both symbolic operators like
+`->>` / `||` and keyword operators like `IS DISTINCT FROM` / `BETWEEN`); and SQL keywords.  The translator's errors
+are diagnostics at the SQL token (`SELECT nmae ..` underlines `nmae`, with the did-you-mean as help).  In VS Code
+the SQL is highlighted as SQL (keywords, functions, operators, strings, numbers) and `$x` / `$(expr)` as parameters
+(`syntaxes/charmi-orm-sql.tmLanguage.json`, an injection into Charmi).  The cursor's statement is found from the text
+(a brace group after `.query` and the others): a statement whose database type the server cannot tell (a receiver it
+did not type) gets the ordinary completion.  `const V = orm.view(Row, { .. })` uses the database type whose schema has
+`V` (a view's quote, the program's first); a view's columns are its `Row`'s fields.
 
 ## Conformance
 
@@ -340,18 +430,18 @@ generated by `uv run python tools/sql_conformance.py docs`.
 <!-- sql-conformance:begin -->
 | Construct | Cases | Pass | Rejected as invalid | Not yet supported | Fail |
 |---|---:|---:|---:|---:|---:|
-| SELECT list and expressions | 108 | 87 | 12 | 8 | 1 |
-| WHERE | 71 | 62 | 5 | 4 | 0 |
+| SELECT list and expressions | 108 | 94 | 13 | 1 | 0 |
+| WHERE | 71 | 66 | 5 | 0 | 0 |
 | DISTINCT | 9 | 8 | 1 | 0 | 0 |
-| Aggregate functions | 27 | 25 | 1 | 1 | 0 |
-| GROUP BY / HAVING | 10 | 9 | 0 | 0 | 1 |
-| ORDER BY / LIMIT / OFFSET | 82 | 72 | 4 | 6 | 0 |
-| Inner / cross JOIN | 20 | 16 | 2 | 2 | 0 |
+| Aggregate functions | 27 | 26 | 1 | 0 | 0 |
+| GROUP BY / HAVING | 10 | 9 | 1 | 0 | 0 |
+| ORDER BY / LIMIT / OFFSET | 82 | 78 | 4 | 0 | 0 |
+| Inner / cross JOIN | 20 | 18 | 2 | 0 | 0 |
 | LEFT / RIGHT / FULL JOIN | 6 | 6 | 0 | 0 | 0 |
-| USING / NATURAL | 2 | 0 | 0 | 2 | 0 |
-| Compound (UNION, INTERSECT, EXCEPT) | 10 | 9 | 0 | 1 | 0 |
-| WITH / recursive CTE | 7 | 5 | 0 | 2 | 0 |
-| Subquery (scalar, IN, EXISTS) | 27 | 23 | 0 | 4 | 0 |
+| USING / NATURAL | 2 | 2 | 0 | 0 | 0 |
+| Compound (UNION, INTERSECT, EXCEPT) | 10 | 10 | 0 | 0 | 0 |
+| WITH / recursive CTE | 7 | 7 | 0 | 0 | 0 |
+| Subquery (scalar, IN, EXISTS) | 27 | 27 | 0 | 0 | 0 |
 | CASE | 6 | 5 | 1 | 0 | 0 |
 | CAST | 2 | 2 | 0 | 0 | 0 |
 | LIKE / GLOB / BETWEEN / IN | 18 | 16 | 2 | 0 | 0 |

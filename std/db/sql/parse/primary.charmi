@@ -1,0 +1,368 @@
+// std.db.sql.parse.primary: the primaries of an expression (a phase of std.db.sql.parse, below parse/expr's
+// operator levels): literals, parameters, columns, calls (parse/window reads OVER), CASE, CAST, EXISTS,
+// subqueries, parenthesized expressions and row values.
+
+import std.db.sql
+import std.db.sql.ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.dialect.Feature
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.describe_tok
+import std.db.sql.lex.is_punct
+import std.db.sql.lex.is_word
+import std.db.sql.parse.Parser
+import std.db.sql.parse.at
+import std.db.sql.parse.at_name
+import std.db.sql.parse.close
+import std.db.sql.parse.eat
+import std.db.sql.parse.eat_punct
+import std.db.sql.parse.expect
+import std.db.sql.parse.expect_close
+import std.db.sql.parse.expect_open
+import std.db.sql.parse.expr.expr
+import std.db.sql.parse.expr.expr_list
+import std.db.sql.parse.expr.starts_select
+import std.db.sql.parse.fail
+import std.db.sql.parse.fail_at
+import std.db.sql.parse.is_name
+import std.db.sql.parse.leaf
+import std.db.sql.parse.name
+import std.db.sql.parse.need
+import std.db.sql.parse.open
+import std.db.sql.parse.open_at
+import std.db.sql.parse.select.order_terms
+import std.db.sql.parse.select.select_stmt
+import std.db.sql.parse.tok
+import std.db.sql.parse.tok_at
+import std.db.sql.parse.window.over_clause
+import std.meta.text
+import std.testing
+
+/// A literal, parameter, column, call, CASE, CAST, EXISTS, subquery, parenthesized expression or row value.
+pub fn primary(p: &mut Parser) usize {
+    let t = tok(p)
+    if t.k == Tk.Open { return parenthesized(p) }
+    if is_punct(t, "$") { return parameter(p) }
+    if t.k == Tk.Int or t.k == Tk.Real { return leaf(p, NodeKind.Number) }
+    if t.k == Tk.Str { return string(p) }
+    if t.k == Tk.Word { return word_primary(p) }
+    if is_punct(t, "?") or is_punct(t, ":") or is_punct(t, "@") {
+        fail(
+            p,
+            "a parameter is `$name` here",
+            "write `$name` (a Charmi variable) or `$(expression)`: the macro numbers the placeholders",
+        )
+    }
+    missing_value(p)
+}
+
+/// A primary that starts with a word: a keyword form, a call or a column.
+fn word_primary(p: &mut Parser) usize {
+    let t = tok(p)
+    if is_word(t, "NULL") { return leaf(p, NodeKind.Null) }
+    if is_word(t, "TRUE") or is_word(t, "FALSE") { return leaf(p, NodeKind.Bool) }
+    if is_word(t, "CURRENT_TIME") or is_word(t, "CURRENT_DATE") or is_word(t, "CURRENT_TIMESTAMP") {
+        return leaf(p, NodeKind.CurrentTime)
+    }
+    if is_word(t, "CASE") { return case_expr(p) }
+    if is_word(t, "CAST") and tok_at(p, 1).k == Tk.Open { return cast_expr(p) }
+    if is_word(t, "EXISTS") { return exists(p) }
+    if is_word(t, "RAISE") {
+        fail(
+            p,
+            "RAISE(..) belongs in a trigger's body",
+            "return an error from the Charmi code instead",
+        )
+    }
+    if not is_name(p, t) { missing_value(p) }
+    if tok_at(p, 1).k == Tk.Open { return call(p) }
+    column(p)
+}
+
+/// The operators that take a value on each side.
+const BINARY_PUNCT = [
+    "=",
+    "==",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "&",
+    "|",
+    "||",
+    "<<",
+    ">>",
+    "->",
+]
+
+/// The words that test a value written before them.
+const POSTFIX_WORDS = [
+    "IS",
+    "LIKE",
+    "GLOB",
+    "REGEXP",
+    "MATCH",
+    "IN",
+    "BETWEEN",
+    "ISNULL",
+    "NOTNULL",
+]
+
+/// The error for a token where a value goes: at the operator that wants one (`>` needs a value on its right,
+/// `AND` a condition after it), at a test with nothing before it (`WHERE IS NULL`), else at the token.
+fn missing_value(p: &Parser) never {
+    let t = tok(p)
+    if p.pos > 0 {
+        let before = p.toks[p.pos - 1]
+        if is_word(before, "AND") or is_word(before, "OR") or is_word(before, "NOT") {
+            fail_at(
+                before,
+                text.concat("`", text.concat(before.up, "` needs a condition after it")),
+                "write the condition, or remove it",
+            )
+        }
+        for op in BINARY_PUNCT {
+            if is_punct(before, op) {
+                fail_at(
+                    before,
+                    text.concat("`", text.concat(op, "` needs a value on its right")),
+                    "write the value, or remove the operator",
+                )
+            }
+        }
+    }
+    for w in POSTFIX_WORDS {
+        if is_word(t, w) {
+            fail(
+                p,
+                text.concat("`", text.concat(t.up, "` needs a value on its left")),
+                "write the value it tests first: `x IS NULL`, `x IN (1, 2)`",
+            )
+        }
+    }
+    fail(
+        p,
+        text.concat("expected a value, found ", describe_tok(t)),
+        "write a column, a literal or a `$parameter`",
+    )
+}
+
+/// `"text"`, and the adjacent literals of `"say ""hi"""` (SQL's doubled quote): one `String` node.
+fn string(p: &mut Parser) usize {
+    let n = open(p, NodeKind.String)
+    p.pos += 1
+    while tok(p).k == Tk.Str and lex.adjacent(p.toks[p.pos - 1], tok(p)) { p.pos += 1 }
+    close(p, n)
+}
+
+/// `( expr )`, `( a, b, .. )` (a row value) or `( SELECT .. )`.
+fn parenthesized(p: &mut Parser) usize {
+    if starts_select(tok_at(p, 1)) {
+        let n = open(p, NodeKind.Subquery)
+        p.pos += 1
+        p.ast.set_kid(n, ast.KID, select_stmt(p))
+        expect_close(p)
+        return close(p, n)
+    }
+    let start = p.pos
+    p.pos += 1
+    let first = expr_list(p)
+    expect_close(p)
+    if p.ast.at(first).next == NONE {
+        p.ast.span(first, start, p.pos)  // the expression's tokens include its parentheses
+        return first
+    }
+    // Added only now: a parenthesized expression leaves no node of its own behind.
+    let n = p.ast.push(NodeKind.RowValue, start)
+    p.ast.set_kid(n, ast.KID, first)
+    close(p, n)
+}
+
+/// `$name`, `$a.b` or `$( expr )`.
+pub fn parameter(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Param)
+    p.pos = param_end(p)
+    if is_punct(tok(p), "??") {
+        fail(
+            p,
+            "`$p ?? e` is a partial update: it is the whole value of a SET",
+            "write `SET col = $p.col ?? col`",
+        )
+    }
+    close(p, n)
+}
+
+/// The index past the parameter whose `$` is the current token.
+pub fn param_end(p: &Parser) usize {
+    let t = tok_at(p, 1)
+    if t.k == Tk.Open { return lex.group_end(p.toks, p.pos + 1) }
+    if t.k != Tk.Word {
+        fail(
+            p,
+            "a parameter is `$name` or `$(expression)`",
+            "bind a Charmi value: `$min_age`, `$user.id`, `$(n as i64)`",
+        )
+    }
+    var end = p.pos + 2
+    while is_punct(p.toks[end], ".") and p.toks[end + 1].k == Tk.Word { end += 2 }
+    end
+}
+
+/// `$p ?? e` in a SET (a partial update: None keeps `e`), at the `$`.
+pub fn patch(p: &mut Parser) usize {
+    let param = open(p, NodeKind.Param)
+    p.pos = param_end(p)
+    let n = open_at(p, NodeKind.Patch, close(p, param))
+    p.pos += 1
+    p.ast.set_kid(n, ast.KID, param)
+    p.ast.set_kid(n, ast.VALUE, expr(p))
+    close(p, n)
+}
+
+/// A column: `name`, `table.name` or `schema.table.name`.
+fn column(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Column)
+    var parts: [3]usize = [NONE] ** 3
+    var count: usize = 0
+    loop {
+        parts[count] = name(p, "a column")
+        count += 1
+        if count == 3 or not (is_punct(tok(p), ".") and is_name(p, tok_at(p, 1))) { break }
+        p.pos += 1
+    }
+    // The last part is the column, the one before it the table, the first of three the schema.
+    p.ast.set_kid(n, ast.KID, parts[count - 1])
+    if count > 1 { p.ast.set_kid(n, ast.TABLE, parts[count - 2]) }
+    if count > 2 { p.ast.set_kid(n, ast.COL_SCHEMA, parts[0]) }
+    close(p, n)
+}
+
+/// `name( [DISTINCT] args [ORDER BY ..] | * ) [FILTER (WHERE ..)] [OVER ..]`.
+fn call(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Call)
+    p.ast.set_kid(n, ast.KID, name(p, "a function"))
+    p.pos += 1
+    if eat_punct(p, "*") {
+        p.ast.set_flag(n, ast.STAR)
+    } else if tok(p).k != Tk.Close {
+        call_args(p, n)
+    }
+    expect_close(p)
+    if at(p, "FILTER") and tok_at(p, 1).k == Tk.Open { filter(p, n) }
+    if at(p, "OVER") { p.ast.set_kid(n, ast.CALL_OVER, over_clause(p)) }
+    close(p, n)
+}
+
+/// A call's `[DISTINCT | ALL] args [ORDER BY terms]`.
+fn call_args(p: &mut Parser, n: usize) {
+    if eat(p, "DISTINCT") {
+        p.ast.set_flag(n, ast.DISTINCT)
+    } else if eat(p, "ALL") {
+        p.ast.set_flag(n, ast.ALL)
+    }
+    p.ast.set_kid(n, ast.ARGS, expr_list(p))
+    if at(p, "ORDER") {
+        need(p, Feature.AggregateOrderBy)
+        p.pos += 1
+        expect(p, "BY", "write `ORDER BY x` inside the call")
+        p.ast.set_kid(n, ast.CALL_ORDER, order_terms(p))
+    }
+}
+
+/// `FILTER (WHERE cond)` after a call.
+fn filter(p: &mut Parser, n: usize) {
+    need(p, Feature.Filter)
+    p.pos += 2
+    expect(p, "WHERE", "write `FILTER (WHERE condition)`")
+    p.ast.set_kid(n, ast.CALL_FILTER, expr(p))
+    expect_close(p)
+}
+
+/// `CASE [operand] WHEN c THEN r .. [ELSE e] END`.
+fn case_expr(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Case)
+    p.pos += 1
+    if not at(p, "WHEN") { p.ast.set_kid(n, ast.CASE_OPERAND, expr(p)) }
+    var whens = ast.Chain.init()
+    loop {
+        let w = open(p, NodeKind.When)
+        expect(p, "WHEN", "write `CASE WHEN condition THEN value .. END`")
+        p.ast.set_kid(w, ast.KID, expr(p))
+        expect(p, "THEN", "write `WHEN condition THEN value`")
+        p.ast.set_kid(w, ast.VALUE, expr(p))
+        whens.push(&mut p.ast, close(p, w))
+        if not at(p, "WHEN") { break }
+    }
+    p.ast.set_kid(n, ast.CASE_WHENS, whens.head)
+    if eat(p, "ELSE") { p.ast.set_kid(n, ast.CASE_ELSE, expr(p)) }
+    expect(p, "END", "close the CASE with `END`")
+    close(p, n)
+}
+
+/// `CAST(expr AS type)`; the type is a sequence of names with an optional `(n)` or `(n, m)`.
+fn cast_expr(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Cast)
+    p.pos += 2
+    p.ast.set_kid(n, ast.KID, expr(p))
+    expect(p, "AS", "write `CAST(value AS type)`")
+    let ty = open(p, NodeKind.TypeName)
+    if not at_name(p) { let _ = name(p, "a type (INTEGER, REAL, TEXT, BLOB, NUMERIC)") }
+    while at_name(p) { p.pos += 1 }
+    if tok(p).k == Tk.Open { type_size(p) }
+    p.ast.set_kid(n, ast.VALUE, close(p, ty))
+    expect_close(p)
+    close(p, n)
+}
+
+/// A type's `(n)` or `(n, m)`; each a number, signed or not.
+fn type_size(p: &mut Parser) {
+    p.pos += 1
+    loop {
+        let _ = eat_punct(p, "-") or eat_punct(p, "+")
+        if tok(p).k != Tk.Int and tok(p).k != Tk.Real {
+            fail(
+                p,
+                text.concat("expected a number in the type's size, found ", describe_tok(tok(p))),
+                "write `VARCHAR(20)` or `DECIMAL(10, 2)`",
+            )
+        }
+        p.pos += 1
+        if not eat_punct(p, ",") { break }
+    }
+    expect_close(p)
+}
+
+/// `EXISTS (SELECT ..)`.
+fn exists(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Exists)
+    p.pos += 1
+    if tok(p).k != Tk.Open or not starts_select(tok_at(p, 1)) {
+        fail(p, "EXISTS takes a subquery", "write `EXISTS (SELECT ..)`")
+    }
+    p.pos += 1
+    p.ast.set_kid(n, ast.KID, select_stmt(p))
+    expect_close(p)
+    close(p, n)
+}
+
+test "CASE, CAST, a call with DISTINCT, EXISTS and a row value" {
+    let d = comptime {
+        sql.dump_sqlite(
+            quote { SELECT CASE x WHEN 1 THEN "a" END, CAST(y AS VARCHAR(10)), count(DISTINCT z), EXISTS (SELECT 1), (a, b) = (1, 2), t.c },
+        )
+    }
+    testing.expect_eq(
+        []u8,
+        "(Select _ (Core [(ResultCol (Case (Column (Name x)) (When (Number 1) (String \"a\")))) (ResultCol (Cast (Column (Name y)) (TypeName VARCHAR ( 10 )))) (ResultCol (Call #1 (Name count) _ _ (Column (Name z)))) (ResultCol (Exists (Select _ (Core (ResultCol (Number 1)))))) (ResultCol (Binary Eq (RowValue [(Column (Name a)) (Column (Name b))]) (RowValue [(Number 1) (Number 2)]))) (ResultCol (Column (Name c) (Name t)))]))",
+        d,
+    )?
+}

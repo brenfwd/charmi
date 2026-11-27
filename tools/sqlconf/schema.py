@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .sqltext import pieces, strip_comments
+from .sqltext import pieces, strip_comments, to_charmi_tokens
 
 SQL_TO_CHARMI = {"int": "i64", "integer": "i64", "bigint": "i64", "text": "[]u8", "varchar": "[]u8", "char": "[]u8",
                "clob": "[]u8", "real": "f64", "float": "f64", "double": "f64", "numeric": "f64"}
@@ -89,8 +89,45 @@ def parse_create_table(sql: str) -> Table | None:
     return table
 
 
-def schema_source(tables: list[Table]) -> str:
-    """The Charmi declarations: a struct per table, `Schema`, and `Db`."""
-    fields = "".join(f"    pub {t.name}: {t.struct},\n" for t in tables)
-    return ("".join(t.declaration() for t in tables) + f"pub const Schema = struct {{\n{fields}}}\n"
-            "pub const Db = orm.Database(Schema, sqlite.Driver)\n")
+@dataclass
+class View:
+    name: str
+    columns: list[Column] = field(default_factory=list)
+    select_sql: str = ""
+
+    @property
+    def row_struct(self) -> str:
+        return "Row_" + self.name
+
+    @property
+    def view_type(self) -> str:
+        return "View_" + self.name
+
+    def declaration(self) -> str:
+        body = "".join(f"    {c.field()},\n" for c in self.columns)
+        sql = to_charmi_tokens(self.select_sql)
+        return (f"pub const {self.row_struct} = struct {{\n{body}}}\n"
+                f"pub const {self.view_type} = orm.view({self.row_struct}, {{\n{sql}\n}})\n")
+
+
+def parse_create_view(sql: str, cols: list[tuple[str, str]]) -> View | None:
+    m = re.match(
+        r"\s*create\s+(?:temp\s+|temporary\s+)?view\s+(?:if\s+not\s+exists\s+)?(\w+)\s+as\s+(.*?)\s*;?\s*$",
+        strip_comments(sql), re.I | re.S)
+    if not m or not cols:
+        return None
+    columns = [
+        Column(name, SQL_TO_CHARMI.get(re.sub(r"\(.*", "", ctype).lower(), "[]u8"), nullable=True)
+        for name, ctype in cols
+    ]
+    return View(m.group(1), columns, m.group(2))
+
+
+def schema_source(tables: list[Table], views: list[View] = ()) -> str:
+    """The Charmi declarations: a struct per table, `orm.view` per view, `Schema`, and `Db`."""
+    fields = ("".join(f"    pub {t.name}: {t.struct},\n" for t in tables)
+              + "".join(f"    pub {v.name}: {v.view_type},\n" for v in views))
+    return ("".join(t.declaration() for t in tables)
+            + "".join(v.declaration() for v in views)
+            + f"pub const Schema = struct {{\n{fields}}}\n"
+            + "pub const Db = orm.Database(Schema, sqlite.Driver)\n")

@@ -383,6 +383,7 @@ plugin rule with a built-in rule's name takes its place.
 | `too-long-fn` | complexity | a function body over 60 lines, blank and comment-only lines not counted, a dispatch `match` (6+ arms, each simple) counted as 3 (`[fmt.limits] fn-lines`) | - |
 | `cognitive-complexity` | complexity | a function scoring over 25: +1 per `if`, `else`, loop, `match` and `and`/`or` run, +1 more per level of nesting (`[fmt.limits] cognitive-complexity`) | - |
 | `manual-range-loop` | complexity | `var i = 0` + `while i < n { ..; i += 1 }`, `i` unused after | `for i in 0..n { .. }` |
+| `manual-let-else` | pedantic | `let x = match e { Ok(v) => v, Err(err) => { ..; return .. } }` | `let x = e else \|err\| { ..; return .. }` |
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
 | `missing-docs` | pedantic | a `pub` function or constant without `///` | - |
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
@@ -542,6 +543,59 @@ child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), 
 
 `tests/unit/test_fuzz_front.py` runs a fixed-seed campaign of 100 inputs; a regression it finds replays with
 `--seed 20261116 --print INDEX`.
+
+## Build steps: making what the program embeds
+
+A program that embeds a directory another tool makes (a Vite or esbuild front end, generated assets) says how it
+is made at the embed, and every command that compiles (`charmi check`, `build`, `run`, `test`, `package`) makes it
+first, only when needed:
+
+```
+const WEB = @embed_dir("../web/dist", build = "bun run build")
+```
+
+Before (fridgie's Makefile): `make web` then `charmi build`, with `test -d web/dist || (cd web && bun run build)`
+in front of `check`, `test` and `smoke`; a stale `dist` was embedded silently.  After: `charmi build`.
+
+- The command runs with `sh -c` in the directory's parent (`web/`), with the compiler's environment, and prints
+  `Building web/dist (bun run build)` on standard error when it runs.
+- It runs when its inputs changed or its output is missing or empty.  Inputs default to the files git tracks or
+  would track in `web/` (so `.gitignore`d files never count; without git, every file but `.git`); the output,
+  `node_modules` and a top-level `target/` never count.  `inputs = ["src", "index.html", "*.config.ts"]` names
+  them instead (paths and globs below `web/`; a git-ignored file named there counts).  `env = ["VITE_API"]`
+  adds variables whose values the output depends on.  The program's `--version` and the command itself are part
+  of the key too.  Contents are hashed; modification times are never read.
+- The key it last ran with is kept in the build cache (namespace `step`); `CHARMI_NO_CACHE=1` runs every step on
+  every compile.
+- `charmi watch run` reruns the command when a file in the package changes; the step runs again only if its key
+  changed.
+- Root package and workspace-member steps run automatically.  External dependencies' build steps (both
+  `[[build.step]]` and `@embed_dir(..., build = ...)`) are refused by default with `K0206` unless explicitly
+  allowlisted in the root manifest's `[build] allow_dep_steps = ["dep_name"]` (or `[workspace.build]
+  allow_dep_steps = ["dep_name"]` in a workspace root).  All build-step output and input paths are confined to
+  the owning package directory (rejecting `..` escapes and external symlinks).  A generator's child compile
+  (`[[build.generate]]`) runs no steps.
+- Errors (`K0206`) point at the `@embed_dir` call: a failing command with the end of its error output, a
+  program not on `PATH` with how to install it (`bun`: https://bun.sh), an output the command did not make.
+- The language server never runs a step; it shows a note at an embed whose step would run.
+- A step no embed consumes goes in charmi.toml, on the same engine:
+
+  Its default inputs are the package's files (git's view), so name `inputs` to keep a `.charmi` edit from
+  running it again.
+
+  ```toml
+  [[build.step]]
+  run = "./scripts/version.sh"   # run in the package's directory
+  out = "gen/version.txt"        # relative to charmi.toml
+  inputs = ["scripts", "VERSION"]
+  env = ["GIT_SHA"]
+  ```
+
+**Cached, not sandboxed.**  A step can read and write anything and use the network; only its declared inputs and
+variables decide whether it runs again.  Undeclared dependencies (a global tool upgrade other than the program's
+`--version`, a program under `node_modules`, a file outside its directory) are not seen: name them in `inputs` or
+`env`.  A step is stopped after
+30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
 
 ## charmi explain
 
