@@ -257,32 +257,56 @@ fn test_duplex(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
     Ok({})
 }
 
+// The descriptor of a stream another fiber borrows mutably, so a second fiber
+// can wait on it.
+const RawFd = struct {
+    fd: i32,
+
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+}
+
 fn test_duplex_rev(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
     let (var client, var server) = make_pair(env.net())?
     errdefer client.close()
     errdefer server.close()
+    let client_fd = RawFd { fd: client.raw_fd() }
+    // Bytes written to `client` and not yet read by `server`.
     let filled = fill_send_buffer(&mut client)?
+    defer let sent = Atomic(usize).init(filled)
     defer let step = Atomic(u32).init(0)
     let (woke_tx, var woke_rx) = sync.channel(u32, env.allocator(), 1)?
     defer woke_rx.deinit()
 
-    let reader = s.spawn_or_defer(65536, fn |&client, &step, woke_tx| () bool {
-        let ok = fiber.wait_readable(TcpStream, &client) is Ok(_)
+    let reader = s.spawn_or_defer(65536, fn |&client_fd, &step, woke_tx| () bool {
+        let ok = fiber.wait_readable(RawFd, &client_fd) is Ok(_)
         step.store(1, .Relaxed)
         let _ = woke_tx.send(1)
         woke_tx.deinit()
         ok
     })
-    let writer = s.spawn_or_defer(65536, fn |&client, &step| () bool {
-        if fiber.wait_writable(TcpStream, &client) is Err(_) { return false }
-        step.load(.Relaxed) == 1
+    // macOS loopback TCP frees send-buffer space after `WouldBlock` (ACKs are
+    // delivered asynchronously and the buffer autosizes), so the writer may
+    // wake before the reader: that is real readiness, so it refills and waits
+    // again.  Fibers of one scheduler do not interleave inside a refill.
+    let writer = s.spawn_or_defer(65536, fn |&mut client, &step, &sent| () bool {
+        while true {
+            if fiber.wait_writable(TcpStream, &client) is Err(_) { return false }
+            if step.load(.Relaxed) == 1 { return true }
+            match fill_send_buffer(&mut client) {
+                Ok(more) => sent.store(sent.load(.Relaxed) +% more, .Relaxed),
+                Err(_) => return false,
+            }
+        }
+        false
     })
-    let peer = s.spawn_or_defer(65536, fn |&mut server, filled, &mut woke_rx| () bool {
+    let peer = s.spawn_or_defer(65536, fn |&mut server, &sent, &mut woke_rx| () bool {
         let wrote = server.write_all("yo") is Ok(_)
-        // Wait until reader woke and unregistered (keeping writer registered) before draining.
+        // Wait until reader woke and unregistered (keeping writer registered) before
+        // draining; the writer no longer refills after that.
         let reader_done = woke_rx.recv() is Ok(_)
-        let drained = match drain_conn(&mut server, filled) {
-            Ok(got) => got == filled,
+        let want = sent.load(.Relaxed)
+        let drained = match drain_conn(&mut server, want) {
+            Ok(got) => got == want,
             Err(_) => false,
         }
         wrote and reader_done and drained

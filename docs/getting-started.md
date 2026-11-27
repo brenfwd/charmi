@@ -322,10 +322,10 @@ compile-time safety proofs instead of panics or lifetime parameters.
 | `Drop` (implicit) | `defer x.deinit()` (explicit, linear-checked) | Runs on every exit unless consumed/returned; use `errdefer` only for rollbacks |
 | `==` / `matches!(e, P)` | `==` / `e is P` | `==` works on payload-free enums, `?T`, slices, `Str`, `String`, and arrays |
 | `struct Id(u32);` (newtype) | `const Id = distinct u32` | `distinct(.niche = u32.MAX) u32` packs `?Id` into 4 bytes; `.additive` / `.all` opt into arithmetic |
-| `IndexVec<Id, T>` | `std.collections.Arena(T, Id)` | `arena.push(x)?` mints `Id`; `arena.get(id)?` borrows `&T` |
+| `IndexVec<Id, T>` | `std.collections.TypedArena(T, Id)` | `arena.push(x)?` mints `Id`; `arena.get(id)?` borrows `&T` |
 | `&str` / `String` / `&[u8]` | `Str` / `String` / `[]u8` | String literals coerce to `Str` (UTF-8 checked at compile time) or `[]u8` |
 | `println!("x = {}", x)` | `env.stdout().println("x = {}", x)?` | `io.println(&mut w, ..)` prints to any writer; also `fmt(..).write_to(&mut out)?` |
-| `Vec<T>`, `HashMap<K, V>`, `Arc<T>` | `List(T)`, `Map(K, V)`, `Shared(T)` | Constructed with an explicit `Allocator` (`List(T).init(alloc)` or `xs.new_like()`); `&xs` passes a `List(T)` as `[]T` (and a `String` as `[]u8`), as `&v` derefs to `&[T]` |
+| `Vec<T>`, `HashMap<K, V>`, `Arc<T>` | `List(T)`, `Map(K, V)`, `Shared(T)` | Constructed with an explicit `Allocator` (`List(T).init(alloc)` or `xs.init_like()`); `&xs` passes a `List(T)` as `[]T` (and a `String` as `[]u8`), as `&v` derefs to `&[T]` |
 | `#[derive(..)]` / traits | `std.meta` + interfaces (`dyn I`, `@satisfies(I)`) | Comptime reflection and inferred escape analysis; no lifetime annotations |
 | `f(&mut w)` for `w: &mut dyn Write` | `f(&mut w)` for `w: dyn io.Writer` | A call makes the view `dyn io.Writer(&mut w)`; elsewhere write it out |
 | `panic!` / bounds panic | No panics; compile-time proofs | Bounds and overflow proved via `for i in 0..xs.len`, `if i < xs.len`, `Range`, `xs.get(i)`, `+%` |
@@ -336,7 +336,7 @@ Std already provides `std.str.trim` / `Str.trim()`, `std.mem.eql` (prefer `==` o
 `std.math.to_be_bytes`, byte literals (`b'x'`, `u8`) and Unicode scalar literals (`'x'`, `u32`).
 
 ```charmi
-import std.collections.Arena
+import std.collections.TypedArena
 import std.io
 import std.mem.AllocError
 import std.mem.Allocator
@@ -365,7 +365,7 @@ fn parse_line(line: Str) ParseError!(Str, u32) {
 }
 
 fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
-    var items = Arena(Entry, ItemId).init(alloc)
+    var items = TypedArena(Entry, ItemId).init(alloc)
     defer items.deinit()
 
     let (name, count) = parse_line("apples = 3")?
@@ -387,7 +387,7 @@ pub fn main(env: &Env) !void {
 }
 
 test "rust mapping demo" (alloc: Allocator) {
-    var items = Arena(Entry, ItemId).init(alloc)
+    var items = TypedArena(Entry, ItemId).init(alloc)
     defer items.deinit()
     let (name, count) = parse_line("widgets = 7")?
     let id = items.push(Entry { name, count })?

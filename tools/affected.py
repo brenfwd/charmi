@@ -30,7 +30,7 @@ from trunk import ORIGIN_TRUNK  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CI_STAGES = (
-    "corpus", "cache_twice", "cross", "static", "std", "std_opt", "examples",
+    "corpus", "cache_twice", "cross", "static", "std", "std_opt", "pkg", "examples",
     "minecraft", "minecraft_load", "fmt", "llvm", "lsp", "vscode", "charmc", "performance",
 )
 BOOTSTRAP_STAGES = ("bootstrap", "bootstrap_full")
@@ -85,6 +85,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # IR-hash oracle, tools/irhash.py).
     (("charmc/*",), EVERY_CI + ("bootstrap",), "the compiler"),
     (("std/*",), EVERY_CI, "the standard library (not the bootstrap: charmc/ and the seed decide it)"),
+    (("pkg/*",), ("pkg", "corpus", "examples", "fmt", "lsp"), "a first-party package: its tests, its users"),
     # The charmc stage's own scripts and goldens (tools/ci_charmc.sh; build.py is above).
     (("tests/charmc/bootstrap_corpus.py", "tests/known_failures.txt"), ("bootstrap_full",), "the stage-2 corpus"),
     (("tests/charmc/*",), ("charmc",), "the charmc stage's goldens and tools tests"),

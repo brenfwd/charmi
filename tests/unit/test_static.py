@@ -779,6 +779,8 @@ class StartupTests(unittest.TestCase):
         self.assertNotIn("__errno_location", static)
         for d, _, files in os.walk(os.path.join(REPO, "std")):
             for f in files:
+                if not f.endswith(".charmi"):  # std also holds binary data (tzdata.bin)
+                    continue
                 with open(os.path.join(d, f), encoding="utf-8") as fh:
                     text = "\n".join(ln.split("//")[0] for ln in fh)  # code, not comments
                 for name in ("__errno_location", "__llvm_libc_errno", "fn __error"):

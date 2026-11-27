@@ -141,12 +141,125 @@ pub fn run(
     add(messages, &applied)?
     add(
         messages,
-        " give code that does not parse; the file is left unchanged\n  help: fix the `rewrite` template (`charmc fmt --rule FILE --check` shows each result)\n",
+        " give code that does not parse; the file is left unchanged\n  help: fix the `rewrite` template (`charmi fmt --rule FILE --check` shows each result)\n",
     )?
     out.clear()
     res.rewrote = false
     res.failed = true
     Ok(res)
+}
+
+/// Reports `f` as offered, not applied (`fixes` holds its fix and detail texts).
+fn report_offered(
+    notes: &mut Notes,
+    set: &Set,
+    t: &Tree,
+    path: []u8,
+    r: &Rule,
+    f: &Hit,
+    fixes: []u8,
+) Abort!void {
+    let fix = if f.fixed {
+        fixes.slice(f.fix_start as usize, f.fix_end as usize)
+    } else {
+        None
+    }
+    report(
+        notes,
+        set,
+        t,
+        path,
+        r,
+        shown_level(r, f),
+        f.at,
+        Rewritten.Offered(fix),
+        fixes.slice(f.detail_start as usize, f.detail_end as usize) ?? "",
+        "",
+    )
+}
+
+/// Reports a rewrite not done: its template uses `missing` (`$recv` or an argument) the call lacks.
+fn report_missing(
+    alloc: mem.Allocator,
+    notes: &mut Notes,
+    set: &Set,
+    t: &Tree,
+    path: []u8,
+    r: &Rule,
+    at: u32,
+    missing: []u8,
+) Abort!void {
+    defer var note = List(u8).init(alloc)
+    add(&mut note, " (not rewritten: its `rewrite` uses `")?
+    add(&mut note, missing)?
+    add(
+        &mut note,
+        if missing == "$recv" {
+            "`, and this call has no receiver)"
+        } else {
+            "`, and this call has fewer arguments)"
+        },
+    )?
+    report(notes, set, t, path, r, r.level, at, Rewritten.Offered(None), "", note.as_slice())
+}
+
+/// Why the rewrite of `f` (text `rep`) is refused, or "" when it applies (`last`: the end of the previous one).
+fn refusal(t: &Tree, text: []u8, f: &Hit, rep: &List(u8), last: u32) []u8 {
+    if f.start < last {
+        " (not rewritten: inside another rewrite; run again)"
+    } else if drops_comment(t, text, f.start, f.end, rep) {
+        " (not rewritten: the rewrite would drop a comment inside the match)"
+    } else {
+        ""
+    }
+}
+
+/// Whether rule `r` rewrites hit `f` in this run (a plugin's fix only when it is a rewrite or `--fix-all`).
+fn rewrite_applies(set: &Set, r: &Rule, f: &Hit) bool {
+    if r.group.is_some() {
+        f.fixed and (r.level == Level.Rewrite or set.fix_all)
+    } else {
+        r.level == Level.Rewrite
+    }
+}
+
+/// Puts the replacement text of hit `f` into `rep`; false (and the reason reported) when its template
+/// uses something the call lacks.
+fn fill_rep(
+    alloc: mem.Allocator,
+    notes: &mut Notes,
+    set: &Set,
+    t: &Tree,
+    path: []u8,
+    text: []u8,
+    r: &Rule,
+    f: &Hit,
+    fixes: &List(u8),
+    binds: &List(Bound),
+    rep: &mut List(u8),
+) Abort!bool {
+    rep.clear()
+    if f.fixed {
+        add(rep, fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize) ?? "")?
+    } else if render(&t.a, text, set.text(r.rewrite), f, binds, rep)? is Some(missing) {
+        report_missing(alloc, notes, set, t, path, r, f.at, missing)?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+/// Adds the edit that replaces hit `f` by `rep`.
+fn push_edit(edits: &mut Edits, f: &Hit, rep: &List(u8)) Abort!void {
+    let repl_start = u32_of(edits.texts.len())?
+    add(&mut edits.texts, rep)?
+    edits.list.push(Edit {
+        rule: f.rule,
+        start: f.start,
+        end: f.end,
+        at: f.at,
+        repl_start: repl_start,
+        repl_end: u32_of(edits.texts.len())?,
+    })
 }
 
 /// Matches `set`'s rules over `text` (the file `path`): the findings into
@@ -193,82 +306,46 @@ pub fn collect_edits(
     for f in found {
         if f.dropped { continue }
         let r = set.rules.get(f.rule as usize) ?? continue
-        let applies = if r.group.is_some() {
-            f.fixed and (r.level == Level.Rewrite or set.fix_all)
-        } else {
-            r.level == Level.Rewrite
-        }
-        if not applies {
+        if not rewrite_applies(set, r, &f) {
             if r.level == Level.Forbid { res.failed = true }
-            let fix = if f.fixed {
-                fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize)
-            } else {
-                None
-            }
-            report(
-                &mut notes,
-                set,
-                &t,
-                path,
-                r,
-                shown_level(r, &f),
-                f.at,
-                Rewritten.Offered(fix),
-                "",
-            )?
+            report_offered(&mut notes, set, &t, path, r, &f, fixes.as_slice())?
             continue
         }
-        rep.clear()
-        if f.fixed {
-            add(&mut rep, fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize) ?? "")?
-        } else if render(&t.a, text, set.text(r.rewrite), &f, &binds, &mut rep)? is Some(missing) {
-            defer var note = List(u8).init(alloc)
-            add(&mut note, " (not rewritten: its `rewrite` uses `")?
-            add(&mut note, missing)?
-            add(
-                &mut note,
-                if missing == "$recv" {
-                    "`, and this call has no receiver)"
-                } else {
-                    "`, and this call has fewer arguments)"
-                },
-            )?
-            report(
-                &mut notes,
-                set,
-                &t,
-                path,
-                r,
-                r.level,
-                f.at,
-                Rewritten.Offered(None),
-                note.as_slice(),
-            )?
+        let filled = fill_rep(
+            alloc,
+            &mut notes,
+            set,
+            &t,
+            path,
+            text,
+            r,
+            &f,
+            &fixes,
+            &binds,
+            &mut rep,
+        )?
+        if not filled {
             res.failed = true
             continue
         }
-        let why: []u8 = if f.start < last {
-            " (not rewritten: inside another rewrite; run again)"
-        } else if drops_comment(&t, text, f.start, f.end, &rep) {
-            " (not rewritten: the rewrite would drop a comment inside the match)"
-        } else {
-            ""
-        }
+        let why = refusal(&t, text, &f, &rep, last)
         if why.len > 0 {
-            report(&mut notes, set, &t, path, r, Level.Rewrite, f.at, Rewritten.Offered(None), why)?
+            report(
+                &mut notes,
+                set,
+                &t,
+                path,
+                r,
+                Level.Rewrite,
+                f.at,
+                Rewritten.Offered(None),
+                "",
+                why,
+            )?
             continue
         }
-        report(&mut notes, set, &t, path, r, Level.Rewrite, f.at, Rewritten.Applied(&rep), "")?
-        let repl_start = u32_of(edits.texts.len())?
-        add(&mut edits.texts, &rep)?
-        edits.list.push(Edit {
-            rule: f.rule,
-            start: f.start,
-            end: f.end,
-            at: f.at,
-            repl_start: repl_start,
-            repl_end: u32_of(edits.texts.len())?,
-        })?
+        report(&mut notes, set, &t, path, r, Level.Rewrite, f.at, Rewritten.Applied(&rep), "", "")?
+        push_edit(edits, &f, &rep)?
         last = f.end
         res.rewrote = true
     }

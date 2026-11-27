@@ -36,9 +36,12 @@ def read_known_failures(path: str = KNOWN_FAILURES) -> dict[str, str]:
     return out
 
 
-def apply_known(r: "Result", known: dict[str, str]) -> "Result":
-    """A listed case's failure is XFAIL; a listed case that passes fails."""
+def apply_known(r: "Result", known: dict[str, str], lint_only: bool = False) -> "Result":
+    """A listed case's failure is XFAIL; a listed case that passes fails, except under `--lint`, where a case
+    whose failure is at run time passes its lint and stays listed."""
     if r.case.name not in known:
+        return r
+    if lint_only and r.status == PASS:
         return r
     if r.status == FAIL:
         return Result(r.case, XFAIL, f"known failure ({known[r.case.name]})\n{r.detail}")

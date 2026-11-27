@@ -740,17 +740,17 @@ pub fn build_env_start(ck: &mut Checker) Abort!void {
     Ok()
 }
 
-/// What the start-up needs to print `main`'s error `e` with its `{}`
-/// method: `E.format`, std.env's `start_err_out` / `start_err_done`,
-/// the `dyn io.Writer` type `format` takes, and the start-up's locals `e`
-/// and `out` (std.env's `ErrOut`).
-const ErrFormat = struct {
-    format: FnId,
-    out_fn: FnId,
-    done_fn: FnId,
-    writer: TypeId,
-    err: hir.LocalId,
-    out: hir.LocalId,
+/// What the start-up (or test runner) needs to print an error `e` with its `{}`
+/// method: `E.format`, the out/done helper functions (`start_err_out`/`start_err_done`
+/// or `runner_error_out`/`runner_error_done`), the `dyn io.Writer` type `format` takes,
+/// and the locals `e` and `out`.
+pub const ErrFormat = struct {
+    pub format: FnId,
+    pub out_fn: FnId,
+    pub done_fn: FnId,
+    pub writer: TypeId,
+    pub err: hir.LocalId,
+    pub out: hir.LocalId,
 }
 
 /// The local ids of the start-up's `e` and `out` (after argc, argv, envp); a variant `V(p)` whose payload is
@@ -789,11 +789,24 @@ pub fn i32_block(h: &mut Hir, span: Span, stmts: []hir.StmtId, tail: ExprId) Abo
 /// name too.  `es` may also be a variant's payload type (an inferred set's `Op(OpError)`); its locals get the ids
 /// `err_id` and `err_id + 1`.
 fn err_format(ck: &mut Checker, ems: ModId, es: TypeId, span: Span, err_id: i64) Abort!?ErrFormat {
+    let out_fn = env_fn(ck, ems, "start_err_out")? ?? return Ok(None)
+    let done_fn = env_fn(ck, ems, "start_err_done")? ?? return Ok(None)
+    err_format_with(ck, out_fn, done_fn, es, span, err_id)
+}
+
+/// `ErrFormat` when `es` has `fn format(self: &Self, w: dyn io.Writer) io.IoError!void` compatible
+/// with `out_fn` / `done_fn`; None otherwise.  Used by both `main` start-up and `charmi test`.
+pub fn err_format_with(
+    ck: &mut Checker,
+    out_fn: FnId,
+    done_fn: FnId,
+    es: TypeId,
+    span: Span,
+    err_id: i64,
+) Abort!?ErrFormat {
     let sym = macro_check.assoc_lookup(&ck.ts, es, "format") ?? return Ok(None)
     if not signatures.ensure_declared(ck, sym, Some(span))? { return Ok(None) }
     let format = sym_hfn(ck, sym) ?? return Ok(None)
-    let out_fn = env_fn(ck, ems, "start_err_out")? ?? return Ok(None)
-    let done_fn = env_fn(ck, ems, "start_err_done")? ?? return Ok(None)
     let ims = tests.std_scope(ck, "io") ?? return Ok(None)
     let writer_iface = tests.const_type(ck, ims, "Writer")? ?? return Ok(None)
     defer var ps = List(TypeId).init(ck.alloc)
@@ -837,28 +850,17 @@ fn sym_hfn(ck: &Checker, sym: SymId) ?FnId {
     f.hfn
 }
 
-/// `Err(e) => { var out = start_err_out(); start_err_done(e.format(&mut out)) }`, or with `variant`
-/// `Err(V(e)) => ..` for the variant's payload `e` of type `ety`.
-fn format_arm(
+/// `{ prelude..; var out = out_fn(); done_fn(e.format(&mut out)); [tail_expr] }` of type `i32`.
+/// When `tail_expr` is None, `done_fn` itself returns `i32`; otherwise `done_fn` is a statement
+/// and `tail_expr` supplies the block's `i32` result.
+pub fn format_call_block(
     ck: &mut Checker,
-    sc: StartCtx,
+    span: Span,
     ety: TypeId,
-    variant: ?usize,
     ef: ErrFormat,
-) Abort!u32 {
-    let span = sc.span
-    let bind = ck.hir.add_pat(span, ety, HPatKind.Bind(hir.HPatBind { local: ef.err }))?
-    let inner = match variant {
-        Some(vi) => ck.hir.add_pat(span, sc.es, HPatKind.Variant(hir.HPatVariant {
-            variant: vi.truncate(i64),
-            sub: Some(bind)
-        }))?,
-        None => bind,
-    }
-    let outer = ck.hir.add_pat(span, sc.res, HPatKind.Variant(hir.HPatVariant {
-        variant: types.ERR_VARIANT as i64,
-        sub: Some(inner)
-    }))?
+    prelude: []hir.StmtId,
+    tail_expr: ?ExprId,
+) Abort!ExprId {
     let out_ty = ck.hir.func(ef.out_fn)?.ret
     let out_init = call(ck, out_ty, span, ef.out_fn, &[])?
     let out_pat = ck.hir.add_pat(span, out_ty, HPatKind.Bind(hir.HPatBind { local: ef.out }))?
@@ -886,8 +888,125 @@ fn format_arm(
     let view = views.mk_make_view(&mut ck.hir, ef.writer, span, o_addr, table)?
     let ret = ck.hir.func(ef.format)?.ret
     let formatted = call(ck, ret, span, ef.format, &[e_addr, view])?
-    let done = call(ck, types.I32, span, ef.done_fn, &[formatted])?
-    let body = i32_block(&mut ck.hir, span, &[let_out], done)?
+    let done_ret = ck.hir.func(ef.done_fn)?.ret
+    let done = call(ck, done_ret, span, ef.done_fn, &[formatted])?
+    defer var stmts = List(hir.StmtId).init(ck.alloc)
+    for st in prelude { stmts.push(st)? }
+    stmts.push(let_out)?
+    match tail_expr {
+        Some(t) => {
+            let done_st = ck.hir.add_stmt(span, HStmtKind.ExprStmt(hir.HExprStmt { expr: done }))?
+            stmts.push(done_st)?
+            i32_block(&mut ck.hir, span, stmts.as_slice(), t)
+        },
+        None => i32_block(&mut ck.hir, span, stmts.as_slice(), done),
+    }
+}
+
+/// Optional `(runner_error_out, runner_error_done)` pair from `std.testing`, when present.
+pub fn test_err_fmt_fns(ck: &Checker, tm: ModId) Abort!?(FnId, FnId) {
+    let out_fn = env_fn(ck, tm, "runner_error_out")? ?? return Ok(None)
+    let done_fn = env_fn(ck, tm, "runner_error_done")? ?? return Ok(None)
+    Ok(Some((out_fn, done_fn)))
+}
+
+/// Variant index of `v` in its origin enum `orig`, when `orig` is not linear and has the same
+/// variant name and payload type.
+fn origin_variant(ck: &mut Checker, orig: TypeId, v: types.EnumVariant) Abort!?i64 {
+    if is_linear(&mut ck.ts, orig)? { return Ok(None) }
+    let e = ck.ts.enum_of(orig) ?? return Ok(None)
+    let name = ck.ts.text(v.name)
+    for i in 0..e.variants.len() {
+        let ov = *e.variants.get(i)?
+        if ck.ts.text(ov.name) == name {
+            let same_payload = match (ov.payload, v.payload) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            }
+            if same_payload { return Ok(Some(i.truncate(i64))) }
+            return Ok(None)
+        }
+    }
+    Ok(None)
+}
+
+/// When `v`'s origin enum or payload implements `Format`, builds `(sub_pat, body)` that formats
+/// the error to `std.testing`'s verdict pipe via `runner_error_out` / `runner_error_done`.
+pub fn formatted_test_error_arm(
+    ck: &mut Checker,
+    main_locals: &mut List(hir.LocalId),
+    v: types.EnumVariant,
+    err_fmt_fns: ?(FnId, FnId),
+    span: Span,
+) Abort!?(?hir.PatId, ExprId) {
+    let (out_fn, done_fn) = err_fmt_fns ?? return Ok(None)
+    let one = ck.hir.add_expr(types.I32, span, HExprKind.IntLit(hir.HIntLit {
+        value: hir.IntVal { neg: false, mag: 1 },
+        is_char: false,
+    }))?
+    if v.origin is Some(orig) and origin_variant(ck, orig, v)? is Some(orig_vi) {
+        let next_id = main_locals.len().truncate(i64)
+        if err_format_with(ck, out_fn, done_fn, orig, span, next_id)? is Some(ef) {
+            main_locals.push(ef.err)?
+            main_locals.push(ef.out)?
+            var sub: ?hir.PatId = None
+            var payload_expr: ?ExprId = None
+            if v.payload is Some(p) {
+                let pname = ck.ds.text("$payload")?
+                var pl = hir.new_local(pname, p, false, span)
+                pl.id = main_locals.len().truncate(i64)
+                let pid = ck.hir.add_local(pl)?
+                main_locals.push(pid)?
+                sub = Some(ck.hir.add_pat(span, p, HPatKind.Bind(hir.HPatBind { local: pid }))?)
+                payload_expr = Some(local_ref(ck, p, span, pid)?)
+            }
+            let mk = ck.hir.add_expr(orig, span, HExprKind.MakeEnum(hir.HMakeEnum {
+                variant: orig_vi,
+                payload: payload_expr,
+            }))?
+            let e_pat = ck.hir.add_pat(span, orig, HPatKind.Bind(hir.HPatBind { local: ef.err }))?
+            let let_e = ck.hir.add_stmt(span, HStmtKind.Let(hir.HLet { pattern: e_pat, init: mk }))?
+            let body = format_call_block(ck, span, orig, ef, &[let_e], Some(one))?
+            return Ok(Some((sub, body)))
+        }
+    }
+    if v.payload is Some(p) {
+        let next_id = main_locals.len().truncate(i64)
+        if err_format_with(ck, out_fn, done_fn, p, span, next_id)? is Some(pf) {
+            main_locals.push(pf.err)?
+            main_locals.push(pf.out)?
+            let sub = Some(ck.hir.add_pat(span, p, HPatKind.Bind(hir.HPatBind { local: pf.err }))?)
+            let body = format_call_block(ck, span, p, pf, &[], Some(one))?
+            return Ok(Some((sub, body)))
+        }
+    }
+    Ok(None)
+}
+
+/// `Err(e) => { var out = start_err_out(); start_err_done(e.format(&mut out)) }`, or with `variant`
+/// `Err(V(e)) => ..` for the variant's payload `e` of type `ety`.
+fn format_arm(
+    ck: &mut Checker,
+    sc: StartCtx,
+    ety: TypeId,
+    variant: ?usize,
+    ef: ErrFormat,
+) Abort!u32 {
+    let span = sc.span
+    let bind = ck.hir.add_pat(span, ety, HPatKind.Bind(hir.HPatBind { local: ef.err }))?
+    let inner = match variant {
+        Some(vi) => ck.hir.add_pat(span, sc.es, HPatKind.Variant(hir.HPatVariant {
+            variant: vi.truncate(i64),
+            sub: Some(bind)
+        }))?,
+        None => bind,
+    }
+    let outer = ck.hir.add_pat(span, sc.res, HPatKind.Variant(hir.HPatVariant {
+        variant: types.ERR_VARIANT as i64,
+        sub: Some(inner)
+    }))?
+    let body = format_call_block(ck, span, ety, ef, &[], None)?
     let ps = ck.hir.typed_run(hir.PatId, &[outer])?
     ck.hir.add_arm(hir.HMatchArm { pats: ps, body: body, span: span })
 }

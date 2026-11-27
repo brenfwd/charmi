@@ -122,11 +122,33 @@ fn load(a: Allocator, fs: &Fs, path: []u8) !usize {
 }
 ```
 
+An optional linear value is released the same way: for a linear `T`, each release method of `T` (a `fn m(self: Self) void`, or its `@release` method) is also a method of `?T`, `opt.m()`, which is `match opt { Some(v) => v.m(), None => {} }` and consumes `opt`.  So `errdefer key.deinit()` releases a `key: ?Key` at the error exits, `defer let key: ?Key = load()` at every exit, and either is disarmed where `key` was consumed (`if key is Some(k) { k.keep() }`, handed on, released by hand).  `errdefer if key is Some(k) { k.deinit() }` is `T0806` (a block-form operand); its help, and the built-in fmt rule `option-release`, write `errdefer key.deinit()` (decisions D-option-release):
+
+```
+fn configure(fs: &Fs, a: Allocator) !Config {
+    let key: ?SecretBytes = read_key(fs, a)
+    errdefer key.deinit()                // `None`: nothing to release
+    let port = parse_port(fs)?           // releases `key` here
+    Ok(Config { key: key, port: port })  // handed on: disarmed
+}
+```
+
 `defer { ... }` runs its block at every exit the same way. A block may only mention free values (`L0201`): a block can do anything with a linear value, so no per-exit rule fits it. Use it for code on free values, such as logging or unlocking through a raw handle.
 
 `errdefer <call>` (one call, not a block) runs its call only at the **error exits** of its scope that come after it: a `?` or `try` that propagates, a `return Err(..)` (also `x ?? return Err(e)`), and `return None` in a `?T` function. The normal end of the scope, `break`, `continue`, and a `return` of any other value skip it; it is allowed only in a function returning `E!T`, `!T` or `?T`. It names values and is disarmed exactly as a `defer <call>` is. Since a `defer <call>` is disarmed where its value is handed on, `errdefer` is needed only for cleanup that must not run on success (rolling back a partial write, say).
 
 Defers (both forms) and errdefers run together, innermost scope first and in reverse order of declaration.
+
+A struct, tuple or array literal (and the fields of `std.meta.build`), and a call's arguments, release the linear operands already evaluated when a later operand leaves early: a `?` that propagates, a `return`, or a `break` / `continue` out of the literal. They are released in reverse order with their type's release method (the `@release` method, else `deinit`, written or derived, else a `fn name(self: Self) void` method), exactly as if each were bound with `let` and followed by `defer x.m()`; the path that builds the literal releases nothing. A linear operand whose type has no such method is `L0001` at that operand, labelling the later exit (decisions operand-release):
+
+```
+fn export(d: &Db, a: Allocator) !Export {
+    Ok(Export { items: d.query_as(Item, a, ITEMS)?, products: d.query_as(Product, a, PRODUCTS)? })
+    // the second `?` releases `items`
+}
+```
+
+A call's arguments are operands in the same sense, in evaluation order: a method call's receiver first, then its arguments; an indirect, closure or `dyn` view call's callee or view first. In `send(open(1)?, open(2)?)` a failing `open(2)?` releases the first connection; with no release method the error reads "linear argument of type `T` leaks if a later one leaves early".
 
 ### 4.7 Linearity and errors
 
@@ -143,5 +165,52 @@ fn send_all(sock: Socket, data: []u8) (IoError, Socket)!Socket {
 
 ### 4.8 Leaks
 
-Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. Shared ownership of an immutable value is `std.sync.Shared(T)` (counted handles, each linear and released by its own `deinit()`; the last one destroys the value); otherwise it uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A cycle of counted handles through interior mutability (a `Shared(Mutex(T))` whose value holds a handle to itself, an `Rx` sent into its own channel) is the one way safe code loses a value, which `--leak-check` reports; so a counted handle (`Shared`, `Tx`, `Rx`) cannot hold a value whose loss is unsound, a scoped thread's handle (C0005 at the type, and erasing one into a `linear dyn` is C0005 too). A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.
+Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. Shared ownership of an immutable value is `std.sync.Shared(T)` (counted handles, each linear and released by its own `deinit()`; the last one destroys the value); otherwise it uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A cycle of counted handles through interior mutability (a `Shared(Mutex(T))` whose value holds a handle to itself, an `Rx` sent into its own channel) is the one way safe code loses a value, which `--leak-check` reports; so a counted handle (`Shared`, `Tx`, `Rx`) cannot hold a value whose loss is unsound, a scoped thread's handle (C0005 at the type, and erasing one into a `linear dyn` is C0005 too). A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.  A data struct's `deinit` can be derived (4.9).
 
+### 4.9 Derived release: owned data structs
+
+A struct that owns resources but makes no decision in releasing them gets its destructor written by the compiler.
+A struct **derives** `deinit` when
+
+1. it declares no release of its own: no `deinit`, no `DISPOSABLE`, and no other method `fn name(self: Self)` that
+   returns `void` or `E!T` or is marked `@release` (a `close` that can fail keeps the type's own rule);
+2. it has at least one linear field (a `linear struct` of free fields is a token, consumed by destructuring);
+3. every linear field releases without a decision: its type has `deinit(self: Self) void`, or is `?P` or `[N]P` of
+   such a type, or is a generic parameter (checked again for each instance); and
+4. it is not marked `@linear(manual)`.
+
+It then has, as if written in its body,
+
+```charmi
+pub const DISPOSABLE: bool = true
+pub fn deinit(self: Self) void {
+    let Self { a, b: _, c } = self      // every field, `_` for a free one
+    std.meta.release_value(@type_of(c), c)    // each linear field, last to first
+    std.meta.release_value(@type_of(a), a)
+}
+```
+
+which releases the linear fields in **reverse declaration order** (array elements last to first, a `?P` field only
+when `Some`); free fields are skipped.  The destructure is in the struct's own module, so private fields are
+released too.  (The hand-written `std.meta.release_fields(self)` reflects from std, which sees only `pub` fields:
+it rejects a struct with a private field at compile time rather than leak it.)  Reordering fields therefore reorders their `deinit` calls, which is
+observable only through side effects in those `deinit`s.  The struct stays linear: every value is still consumed
+explicitly (`defer m.deinit()`, a container that disposes it), never by compiler-inserted destruction; only the
+body is generated.  `T.has("deinit")`, `T.satisfies(std.mem.Deinit)`, `std.mem.disposable(T)` and the language
+server see the derived members like written ones.  A hand-written `deinit` always wins.
+
+```charmi
+pub const Message = struct {
+    pub thread: String,
+    pub sender: String,
+    pub text: String,
+}
+
+let m = Message { thread: t, sender: s, text: x }
+defer m.deinit()   // derived: text, sender, thread
+```
+
+When a struct derives none, `x.deinit()` is N0004 and its help names the reason: the field whose type has no
+infallible `deinit` (write the struct's `deinit` by hand, destructuring it and releasing that field), the token, or
+`@linear(manual)`.  `@linear(manual)` takes exactly the argument `manual` and goes before a `struct` type
+expression or the `const` that binds it (I0002 otherwise).

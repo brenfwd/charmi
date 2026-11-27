@@ -1,0 +1,773 @@
+// debpkg: the Debian package (`.deb`) of `charmi package`, written natively (deb(5)): an `ar` archive of
+// `debian-binary`, `control.tar.gz` and `data.tar.gz`, the tars from packager's reproducible writer.  No dpkg is
+// needed, so a .deb cross-builds on any host.
+//
+// The package's sysroot (the tarball's tree) installs under `/usr`: `bin/` -> `/usr/bin/`, `share/` ->
+// `/usr/share/`, `lib/` -> `/usr/lib/`; `etc/` stays at `/etc` and every file there is a conffile (dpkg keeps the
+// administrator's edits on upgrade).  Every Charmi binary is fully static, so the control file has no `Depends:`.
+// A systemd unit (`lib/systemd/system/`) adds a `postinst` and `postrm` that reload systemd.  Pure functions over
+// byte lists, so every rule has a test here; packagecmd does the I/O.
+
+import diagnostics.Abort
+import std.ascii
+import std.collections.List
+import std.compress.gzip
+import std.mem
+import std.str
+import std.str.fmt_u64
+import std.testing
+import tools.packager
+
+/// The version of the deb format, the first member of every .deb.
+const FORMAT_VERSION: []u8 = "2.0\n"
+const AR_MAGIC: []u8 = "!<arch>\n"
+const AR_FILE_MODE: []u8 = "100644"
+const AR_HEADER_END: []u8 = "`\n"
+// ar member header field widths (name, mtime, uid, gid, mode, size), in order
+const AR_W_NAME: usize = 16
+const AR_W_MTIME: usize = 12
+const AR_W_OWNER: usize = 6
+const AR_W_MODE: usize = 8
+const AR_W_SIZE: usize = 10
+const KIB: u64 = 1024
+/// The tars of a .deb hold paths below `./`.
+const TAR_TOP: []u8 = "."
+const CONF_DIR: []u8 = "etc/"
+const UNIT_DIR: []u8 = "lib/systemd/system/"
+const UNIT_SUFFIXES: [_][]u8 = [".service", ".socket", ".timer", ".path", ".target"]
+const MAN_DIR: []u8 = "usr/share/man/"
+const GZ_EXT: []u8 = ".gz"
+/// Debian Policy 12.1: manual pages must be compressed with `gzip -9`.
+const MAN_GZIP_LEVEL: u8 = 9
+const USR: []u8 = "usr/"
+/// The sysroot's directories that install below `/usr`.
+const USR_DIRS: [_][]u8 = ["bin/", "sbin/", "lib/", "libexec/", "share/", "include/"]
+
+/// Run after removal when the package has a systemd unit: systemd rereads its units.
+const SYSTEMD_RELOAD: []u8 =
+    \\#!/bin/sh
+    \\set -e
+    \\if [ -d /run/systemd/system ]; then
+    \\    systemctl daemon-reload >/dev/null || true
+    \\fi
+    \\
+/// `postinst`, with `{UNITS}` the staged units: systemd rereads its units, then the first install enables and starts
+/// them (a unit that does not start says where to look, and the install still succeeds); an upgrade restarts them.
+const POSTINST: []u8 =
+    \\#!/bin/sh
+    \\set -e
+    \\if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    \\    systemctl daemon-reload >/dev/null || true
+    \\    if [ -z "$2" ]; then
+    \\        systemctl enable --now {UNITS} || echo "{UNITS} did not start: journalctl -u {UNITS}" >&2
+    \\    else
+    \\        systemctl try-restart {UNITS} || true
+    \\    fi
+    \\fi
+    \\
+/// `prerm`, with `{UNITS}` the staged units: removing the package stops and disables them (an upgrade does not).
+const PRERM: []u8 =
+    \\#!/bin/sh
+    \\set -e
+    \\if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    \\    systemctl disable --now {UNITS} >/dev/null || true
+    \\fi
+    \\
+const UNITS_KEY: [_][]u8 = ["UNITS"]
+const ZSH_SITE: []u8 = "share/zsh/site-functions/"
+const ZSH_VENDOR: []u8 = "share/zsh/vendor-completions/"
+
+/// The fields of the control file, from `charmi.toml`'s `[package]` and `[package.dist.deb]`.  A field that
+/// was not given is "".  `recommends` and `suggests` are Debian's comma-separated lists: optional companions (a
+/// printer daemon), never libraries, so a static binary still installs alone.
+pub const Control = struct {
+    pub name: []u8,
+    pub version: []u8,
+    pub arch: []u8,
+    pub maintainer: []u8,
+    pub description: []u8,
+    pub homepage: []u8,
+    pub recommends: []u8,
+    pub suggests: []u8,
+    /// `[package] license` (an SPDX expression) and `authors`, NUL-separated: the `copyright` file's.
+    pub license: []u8,
+    pub authors: []u8,
+}
+
+/// Debian's architecture name of a target (short `x86_64-linux` or a triple); None: not a Linux target.
+pub fn arch_of(target: []u8) ?[]u8 {
+    if mem.index_of_slice(u8, target, "linux").is_none() { return None }
+    if mem.starts_with(target, "x86_64") { return Some("amd64") }
+    if mem.starts_with(target, "aarch64") { return Some("arm64") }
+    None
+}
+
+/// The Debian package name of a Charmi package name: lower case, `_` as `-`.  False: it is not one Debian
+/// accepts (two or more of `a-z 0-9 + . -`, starting with a letter or digit).
+pub fn name_of(name: []u8, out: &mut List(u8)) Abort!bool {
+    for b in name {
+        let d = if b == b'_' { b'-' } else { ascii.to_lower(b) }
+        let allowed = ascii.is_lower(d) or ascii.is_digit(d) or d == b'+' or d == b'.' or d == b'-'
+        if not allowed { return Ok(false) }
+        out.push(d)?
+    }
+    Ok(name.len >= 2 and ascii.is_alnum(name[0]))
+}
+
+/// The Debian version of a semantic version: before the build metadata every `-` becomes `~` (`1.2.0-rc.1` ->
+/// `1.2.0~rc.1`, which dpkg sorts before `1.2.0` as SemVer does), after it `.`; the result never holds a `-`, so
+/// dpkg reads no Debian revision into it.  False: `semver` does not start with a digit or holds a byte other than
+/// letters, digits, `.`, `+`, `-` and `~`.
+pub fn version_of(semver: []u8, out: &mut List(u8)) Abort!bool {
+    if semver.len == 0 or not ascii.is_digit(semver[0]) { return Ok(false) }
+    var in_build = false
+    for b in semver {
+        if b == b'+' { in_build = true }
+        let allowed = ascii.is_alnum(b) or b == b'.' or b == b'+' or b == b'-' or b == b'~'
+        if not allowed { return Ok(false) }
+        if b != b'-' {
+            out.push(b)?
+        } else {
+            out.push(if in_build { b'.' } else { b'~' })?
+        }
+    }
+    Ok(true)
+}
+
+/// `NAME_VERSION_ARCH.deb`, Debian's file name.
+pub fn file_name(c: &Control, out: &mut List(u8)) Abort!void {
+    for part in [c.name, "_", c.version, "_", c.arch, ".deb"] {
+        out.extend_from_slice(part)?
+    }
+    Ok()
+}
+
+/// Where a sysroot path installs, without the leading `/`: `etc/` stays, the `USR_DIRS` go below `usr/`.
+fn installed_path(path: []u8, out: &mut List(u8)) Abort!void {
+    if not mem.starts_with(path, CONF_DIR) { out.extend_from_slice(USR)? }
+    // zsh reads `site-functions` only below /usr/local; Debian's packages use `vendor-completions`
+    if mem.starts_with(path, ZSH_SITE) {
+        out.extend_from_slice(ZSH_VENDOR)?
+        return Ok(out.extend_from_slice(path.slice(ZSH_SITE.len, path.len) ?? "")?)
+    }
+    Ok(out.extend_from_slice(path)?)
+}
+
+/// The first staged path that has no place in a .deb (its top directory is neither `etc/` nor one of `USR_DIRS`).
+pub fn misplaced(files: &packager.Staging) ?[]u8 {
+    for it in files.items.iter() {
+        let path = files.path_of(it)
+        var placed = mem.starts_with(path, CONF_DIR)
+        for d in USR_DIRS {
+            if mem.starts_with(path, d) { placed = true }
+        }
+        if not placed { return Some(path) }
+    }
+    None
+}
+
+// Appends `Key: value` and a newline; nothing for an empty value.  A value's line breaks become spaces (every
+// field this writer uses is one line) and NUL bytes are stripped.
+fn put_field(out: &mut List(u8), key: []u8, value: []u8) Abort!void {
+    if value.len == 0 { return Ok() }
+    out.extend_from_slice(key)?
+    out.extend_from_slice(": ")?
+    for b in value {
+        if b == 0 { continue }
+        out.push(if b == b'\n' or b == b'\r' { b' ' } else { b })?
+    }
+    Ok(out.push(b'\n')?)
+}
+
+fn put_decimal(out: &mut List(u8), value: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    Ok(out.extend_from_slice(fmt_u64(&mut buf, value))?)
+}
+
+/// The `control` file.  `installed_kib`: the unpacked size in KiB, rounded up.
+pub fn control_text(c: &Control, installed_kib: u64, out: &mut List(u8)) Abort!void {
+    defer var size = List(u8).init(out.alloc)
+    put_decimal(&mut size, installed_kib)?
+    put_field(out, "Package", c.name)?
+    put_field(out, "Version", c.version)?
+    put_field(out, "Architecture", c.arch)?
+    put_field(out, "Maintainer", c.maintainer)?
+    put_field(out, "Installed-Size", size.as_slice())?
+    put_field(out, "Section", "misc")?
+    put_field(out, "Priority", "optional")?
+    put_field(out, "Recommends", c.recommends)?
+    put_field(out, "Suggests", c.suggests)?
+    put_field(out, "Homepage", c.homepage)?
+    put_field(out, "Description", c.description)
+}
+
+fn bytes_less(a: []u8, b: []u8) bool {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let ca = a.get(i) ?? &0u8
+        let cb = b.get(i) ?? &0u8
+        if *ca != *cb { return *ca < *cb }
+    }
+    a.len < b.len
+}
+
+fn unit_suffix_len(name: []u8) usize {
+    for suf in UNIT_SUFFIXES {
+        if mem.ends_with(name, suf) { return suf.len }
+    }
+    0
+}
+
+fn is_unit_stem_byte(b: u8) bool {
+    ascii.is_alnum(b) or b == b'_' or b == b'.' or b == b'@' or b == b'-'
+}
+
+// Whether `name` matches `[A-Za-z0-9_.@-]+\.(service|socket|timer|path|target)` without leading `-`/`.` or `..`.
+fn is_unit_file_syntax(name: []u8) bool {
+    let slen = unit_suffix_len(name)
+    if slen == 0 or name.len <= slen { return false }
+    let stem = name.slice(0, name.len -% slen) ?? ""
+    if stem.len == 0 or stem[0] == b'-' or stem[0] == b'.' { return false }
+    if mem.index_of_slice(u8, stem, "..").is_some() { return false }
+    for b in stem {
+        if not is_unit_stem_byte(b) { return false }
+    }
+    true
+}
+
+// Whether `name` is a template unit (`foo@.service`) that cannot be enabled without an instance.
+fn is_template_unit(name: []u8) bool {
+    let slen = unit_suffix_len(name)
+    if slen == 0 or name.len <= slen { return false }
+    let idx = name.len -% slen -% 1
+    is_unit_file_syntax(name) and *(name.get(idx) ?? &0u8) == b'@'
+}
+
+/// Whether `name` is an enableable systemd unit file name under `lib/systemd/system/`.
+pub fn is_valid_unit_name(name: []u8) bool {
+    is_unit_file_syntax(name) and not is_template_unit(name)
+}
+
+// Whether `rel` (below `lib/systemd/system/`) is inside a `.d/` drop-in directory.
+fn is_dropin_path(rel: []u8) bool {
+    let slash = mem.index_of(u8, rel, b'/') ?? return false
+    let dir = rel.slice(0, slash) ?? ""
+    mem.ends_with(dir, ".d")
+}
+
+/// The first staged file under `lib/systemd/system/` whose name is neither a valid unit (or template) nor a
+/// `.d/` drop-in file.
+pub fn invalid_unit(files: &packager.Staging) ?[]u8 {
+    for it in files.items.iter() {
+        if it.is_symlink { continue }
+        let path = files.path_of(it)
+        if not mem.starts_with(path, UNIT_DIR) { continue }
+        let rel = path.slice(UNIT_DIR.len, path.len) ?? ""
+        if not is_dropin_path(rel) and not is_unit_file_syntax(rel) { return Some(path) }
+    }
+    None
+}
+
+// The control archive's files: `control`, `conffiles` for `etc/`, and for systemd units the scripts that
+// start, restart and stop them.
+/// Debian ships the text of these licenses in /usr/share/common-licenses/NAME; "" for any other id.
+fn common_license(id: []u8) []u8 {
+    if mem.eql(id, "Apache-2.0") { return "Apache-2.0" }
+    if mem.starts_with(id, "GPL-2.0") { return "GPL-2" }
+    if mem.starts_with(id, "GPL-3.0") { return "GPL-3" }
+    ""
+}
+
+/// The UTC calendar year of Unix time `epoch` (civil-from-days, proleptic Gregorian).
+pub fn year_of(epoch: u64) u64 {
+    let z = epoch / 86400 +% 719468
+    let era = z / 146097
+    let doe = z -% era *% 146097
+    let yoe = (doe -% doe / 1460 +% doe / 36524 -% doe / 146096) / 365
+    let doy = doe -% (365 *% yoe +% yoe / 4 -% yoe / 100)
+    let month_from_march = (5 *% doy +% 2) / 153
+    let year = yoe +% era *% 400
+    if month_from_march >= 10 { year +% 1 } else { year }
+}
+
+/// A multi-line DEP-5 value: a continuation line starts with a space, a blank one is ` .`.
+fn put_continuation(out: &mut List(u8), text: []u8) Abort!void {
+    var rest = str.trim_end(text)
+    while true {
+        let at = mem.index_of(u8, rest, b'\n')
+        let line = str.trim_end(rest.slice(0, at ?? rest.len) ?? "")
+        out.extend_from_slice(if line.len == 0 { " ." } else { " " })?
+        for b in line {
+            if b != 0 { out.push(b)? }
+        }
+        out.push(b'\n')?
+        if at is Some(i) { rest = rest.slice(i +% 1, rest.len) ?? "" } else { break }
+    }
+    Ok()
+}
+
+/// `usr/share/doc/NAME/copyright`, in Debian's machine-readable form (DEP-5).  `license_text`: the package's
+/// LICENSE file, else "" (a well-known id then needs no body); `year`: the UTC year of the archive epoch;
+/// `extra_stanzas`: complete stanzas appended as they are (the third-party licenses).
+pub fn copyright_text(
+    c: &Control,
+    license_text: []u8,
+    year: u64,
+    extra_stanzas: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    defer var yr = List(u8).init(out.alloc)
+    put_decimal(&mut yr, year)?
+    out.extend_from_slice(
+        "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n",
+    )?
+    put_field(out, "Upstream-Name", c.name)?
+    put_field(out, "Source", c.homepage)?
+    out.extend_from_slice("\nFiles: *\nCopyright:")?
+    var rest = c.authors
+    var first = true
+    while rest.len > 0 {
+        let at = mem.index_of(u8, rest, 0) ?? rest.len
+        let author = rest.slice(0, at) ?? ""
+        rest = rest.slice(at +% 1, rest.len) ?? ""
+        if author.len == 0 { continue }
+        out.extend_from_slice(if first { " " } else { "\n " })?
+        out.extend_from_slice(yr.as_slice())?
+        out.push(b' ')?
+        out.extend_from_slice(author)?
+        first = false
+    }
+    if first {  // no authors: the package itself
+        out.push(b' ')?
+        out.extend_from_slice(yr.as_slice())?
+        out.push(b' ')?
+        out.extend_from_slice(c.name)?
+    }
+    out.extend_from_slice("\nLicense: ")?
+    out.extend_from_slice(c.license)?
+    out.push(b'\n')?
+    if license_text.len > 0 {
+        put_continuation(out, license_text)?
+    } else if common_license(c.license).len > 0 {
+        out.extend_from_slice(
+            " On Debian systems, the full text is in /usr/share/common-licenses/",
+        )?
+        out.extend_from_slice(common_license(c.license))?
+        out.push(b'\n')?
+    }
+    if extra_stanzas.len > 0 {
+        out.push(b'\n')?
+        out.extend_from_slice(extra_stanzas)?
+    }
+    Ok()
+}
+
+fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.Staging) Abort!void {
+    let alloc = control.names.alloc
+    var bytes: u64 = 0
+    defer var unit_list = List([]u8).init(alloc)
+    defer var conf_list = List([]u8).init(alloc)
+    for it in files.items.iter() {
+        if it.is_symlink { continue }
+        let path = files.path_of(it)
+        bytes +%= it.data_len as u64
+        if mem.starts_with(path, UNIT_DIR) {
+            let rel = path.slice(UNIT_DIR.len, path.len) ?? ""
+            if is_valid_unit_name(rel) { unit_list.push(rel)? }
+        }
+        if mem.starts_with(path, CONF_DIR) { conf_list.push(path)? }
+    }
+    unit_list.sort_by(fn (a, b) { bytes_less(*a, *b) })?
+    conf_list.sort_by(fn (a, b) { bytes_less(*a, *b) })?
+    defer var units = List(u8).init(alloc)
+    for u in unit_list.iter() {
+        if units.len() > 0 { units.push(b' ')? }
+        units.push(b'\'')?
+        units.extend_from_slice(*u)?
+        units.push(b'\'')?
+    }
+    defer var conffiles = List(u8).init(alloc)
+    for p in conf_list.iter() {
+        conffiles.push(b'/')?
+        conffiles.extend_from_slice(*p)?
+        conffiles.push(b'\n')?
+    }
+    defer var text = List(u8).init(alloc)
+    control_text(c, (bytes +% KIB -% 1) / KIB, &mut text)?
+    let _ = control.put("control", text.as_slice(), false)?
+    if conffiles.len() > 0 { let _ = control.put("conffiles", conffiles.as_slice(), false)? }
+    if units.len() > 0 { stage_unit_scripts(units.as_slice(), control)? }
+    Ok()
+}
+
+// `postinst`, `prerm` and `postrm` for the space-separated `units`.
+fn stage_unit_scripts(units: []u8, control: &mut packager.Staging) Abort!void {
+    let vals: [_][]u8 = [units]
+    defer var postinst = List(u8).init(control.names.alloc)
+    packager.expand(POSTINST, &UNITS_KEY, &vals, &mut postinst)?
+    defer var prerm = List(u8).init(control.names.alloc)
+    packager.expand(PRERM, &UNITS_KEY, &vals, &mut prerm)?
+    let _ = control.put("postinst", postinst.as_slice(), true)?
+    let _ = control.put("prerm", prerm.as_slice(), true)?
+    let _ = control.put("postrm", SYSTEMD_RELOAD, true)?
+    Ok()
+}
+
+// `text` left-justified in `width` bytes, space-padded (ar's header fields).  False: `text` overflows `width`.
+fn ar_field(out: &mut List(u8), text: []u8, width: usize) Abort!bool {
+    if text.len > width { return Ok(false) }
+    out.extend_from_slice(text)?
+    out.push_n(width -% text.len, b' ')?
+    Ok(true)
+}
+
+fn ar_number(out: &mut List(u8), value: u64, width: usize) Abort!bool {
+    defer var digits = List(u8).init(out.alloc)
+    put_decimal(&mut digits, value)?
+    ar_field(out, digits.as_slice(), width)
+}
+
+/// Appends one `ar` member: the 60-byte header (owner 0, mode 0644, `mtime`), the bytes, and a `\n` to an even size.
+/// False (nothing appended): a header field overflows its fixed ar width.
+pub fn ar_member(out: &mut List(u8), name: []u8, data: []u8, mtime: u64) Abort!bool {
+    defer var hdr = List(u8).init(out.alloc)
+    let ok = ar_field(&mut hdr, name, AR_W_NAME)? and
+        ar_number(&mut hdr, mtime, AR_W_MTIME)? and
+        ar_number(&mut hdr, 0, AR_W_OWNER)? and
+        ar_number(&mut hdr, 0, AR_W_OWNER)? and
+        ar_field(&mut hdr, AR_FILE_MODE, AR_W_MODE)? and
+        ar_number(&mut hdr, data.len as u64, AR_W_SIZE)?
+    if not ok { return Ok(false) }
+    hdr.extend_from_slice(AR_HEADER_END)?
+    out.extend_from_slice(hdr.as_slice())?
+    out.extend_from_slice(data)?
+    if data.len % 2 == 1 { out.push(b'\n')? }
+    Ok(true)
+}
+
+fn needs_man_gzip(path: []u8) bool {
+    mem.starts_with(path, MAN_DIR) and not mem.ends_with(path, GZ_EXT)
+}
+
+// Stages one sysroot file into the `.deb` data archive, gzip-compressing
+// manual pages under `usr/share/man/` per Debian Policy 12.1.
+fn stage_data_file(
+    alloc: mem.Allocator,
+    data: &mut packager.Staging,
+    rel: []u8,
+    body: []u8,
+    mode: u64,
+) Abort!bool {
+    defer var path = List(u8).init(alloc)
+    installed_path(rel, &mut path)?
+    if needs_man_gzip(path.as_slice()) {
+        defer var gz = List(u8).init(alloc)
+        if gzip.compress(alloc, body, MAN_GZIP_LEVEL, &mut gz).is_err() {
+            return Err(Abort.OutOfMemory)
+        }
+        path.extend_from_slice(GZ_EXT)?
+        return data.put_mode(path.as_slice(), gz.as_slice(), mode)
+    }
+    data.put_mode(path.as_slice(), body, mode)
+}
+
+/// Appends the `.deb` of `files` (the sysroot, as the tarball stages it) to `out`, every entry at `mtime`.
+/// False: an installed path is too long for a tar header, or a member is too large for an ar header.
+pub fn write_deb(
+    alloc: mem.Allocator,
+    c: &Control,
+    files: &packager.Staging,
+    mtime: u64,
+    copyright: []u8,
+    out: &mut List(u8),
+) Abort!bool {
+    if invalid_unit(files).is_some() { return Ok(false) }
+    defer var data = packager.Staging.init(alloc)
+    for it in files.items.iter() {
+        if it.is_symlink {
+            defer var path = List(u8).init(alloc)
+            installed_path(files.path_of(it), &mut path)?
+            if not data.put_symlink(path.as_slice(), files.data_of(it))? { return Ok(false) }
+        } else if not stage_data_file(
+            alloc,
+            &mut data,
+            files.path_of(it),
+            files.data_of(it),
+            it.mode,
+        )? {
+            return Ok(false)
+        }
+    }
+    defer var doc = List(u8).init(alloc)
+    doc.extend_from_slice("usr/share/doc/")?
+    doc.extend_from_slice(c.name)?
+    doc.extend_from_slice("/copyright")?
+    if not data.put_mode(doc.as_slice(), copyright, packager.MODE_PLAIN)? { return Ok(false) }
+    defer var control = packager.Staging.init(alloc)
+    stage_control(c, files, &mut control)?
+    defer var control_tgz = List(u8).init(alloc)
+    defer var data_tgz = List(u8).init(alloc)
+    let written = packager.write_tar_gz(alloc, TAR_TOP, &control, mtime, &mut control_tgz)? and
+        packager.write_tar_gz(alloc, TAR_TOP, &data, mtime, &mut data_tgz)?
+    if not written { return Ok(false) }
+    out.extend_from_slice(AR_MAGIC)?
+    let ok = ar_member(out, "debian-binary", FORMAT_VERSION, mtime)? and
+        ar_member(out, "control.tar.gz", control_tgz.as_slice(), mtime)? and
+        ar_member(out, "data.tar.gz", data_tgz.as_slice(), mtime)?
+    Ok(ok)
+}
+
+fn sample() Control {
+    Control {
+        name: "greet",
+        version: "1.2.0",
+        arch: "amd64",
+        maintainer: "Ada <ada@example.com>",
+        description: "Say hello\nto people",
+        homepage: "",
+        recommends: "cups",
+        suggests: "",
+        license: "MIT",
+        authors: "Ada <ada@example.com>\0Bo",
+    }
+}
+
+test "architectures, names and versions" (alloc: mem.Allocator) {
+    testing.expect(
+        arch_of("x86_64-linux") is Some("amd64") and
+            arch_of("aarch64-unknown-linux-gnu") is Some("arm64"),
+    )?
+    testing.expect(arch_of("aarch64-macos").is_none() and arch_of("wasm32-wasi").is_none())?
+    defer var n = List(u8).init(alloc)
+    testing.expect(name_of("My_Tool", &mut n)?)?
+    testing.expect_eq([]u8, "my-tool", n.as_slice())?
+    defer var refused = List(u8).init(alloc)
+    testing.expect(not name_of("x", &mut refused)? and not name_of("caf\u{e9}", &mut refused)?)?
+    defer var v = List(u8).init(alloc)
+    testing.expect(version_of("1.0.0-rc-1+build-7", &mut v)?)?
+    testing.expect_eq([]u8, "1.0.0~rc~1+build.7", v.as_slice())?
+    defer var file = List(u8).init(alloc)
+    file_name(&sample(), &mut file)?
+    testing.expect_eq([]u8, "greet_1.2.0_amd64.deb", file.as_slice())?
+    defer var bad = List(u8).init(alloc)
+    testing.expect(not version_of("v1.0", &mut bad)? and not version_of("1.0 beta", &mut bad)?)?
+    testing.expect(not version_of("", &mut bad)?)?
+}
+
+test "the control file: fields in order, one-line description, no Depends" (alloc: mem.Allocator) {
+    defer var t = List(u8).init(alloc)
+    control_text(&sample(), 3, &mut t)?
+    let want: []u8 =
+        \\Package: greet
+        \\Version: 1.2.0
+        \\Architecture: amd64
+        \\Maintainer: Ada <ada@example.com>
+        \\Installed-Size: 3
+        \\Section: misc
+        \\Priority: optional
+        \\Recommends: cups
+        \\Description: Say hello to people
+        \\
+    testing.expect_eq([]u8, want, t.as_slice())?
+}
+
+test "an ar member pads to an even size" (alloc: mem.Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(ar_member(&mut out, "debian-binary", FORMAT_VERSION, 7)?)?
+    testing.expect_eq(
+        []u8,
+        "debian-binary   7           0     0     100644  4         `\n2.0\n",
+        out.as_slice(),
+    )?
+    defer var odd = List(u8).init(alloc)
+    testing.expect(ar_member(&mut odd, "x", "abc", 0)?)?
+    testing.expect(odd.len() == 60 +% 4)?
+}
+
+test "conffiles for etc/, reload scripts for a unit" (alloc: mem.Allocator) {
+    defer var files = packager.Staging.init(alloc)
+    let _ = files.put("bin/greet", "elf", true)?
+    let _ = files.put("etc/greet/greet.toml", "a = 1\n", false)?
+    let _ = files.put("lib/systemd/system/greet.service", "[Unit]\n", false)?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    testing.expect(control.items.len() == 5)?  // control, conffiles, postinst, prerm, postrm
+    let conf = testing.expect_some(&packager.Item, control.items.get(1))?
+    testing.expect_eq([]u8, "conffiles", control.path_of(conf))?
+    testing.expect_eq([]u8, "/etc/greet/greet.toml\n", control.data_of(conf))?
+    let post = testing.expect_some(&packager.Item, control.items.get(2))?
+    testing.expect(post.mode == packager.MODE_EXEC)?
+}
+
+test "the same files make the same .deb; paths install below /usr and /etc" (alloc: mem.Allocator) {
+    defer var files = packager.Staging.init(alloc)
+    let _ = files.put("bin/greet", "elf", true)?
+    defer var a = List(u8).init(alloc)
+    defer var b = List(u8).init(alloc)
+    testing.expect(
+        write_deb(alloc, &sample(), &files, 9, "", &mut a)? and
+            write_deb(alloc, &sample(), &files, 9, "", &mut b)?,
+    )?
+    testing.expect(mem.eql(a.as_slice(), b.as_slice()) and mem.starts_with(a.as_slice(), AR_MAGIC))?
+    defer var conf = List(u8).init(alloc)
+    installed_path("etc/greet/greet.toml", &mut conf)?
+    testing.expect_eq([]u8, "etc/greet/greet.toml", conf.as_slice())?
+    defer var man = List(u8).init(alloc)
+    installed_path("share/man/man1/greet.1", &mut man)?
+    testing.expect_eq([]u8, "usr/share/man/man1/greet.1", man.as_slice())?
+}
+
+test "only bin, sbin, lib, libexec, share, include and etc have a place" (alloc: mem.Allocator) {
+    defer var files = packager.Staging.init(alloc)
+    let _ = files.put("bin/greet", "elf", true)?
+    let _ = files.put("etc/greet/greet.toml", "", false)?
+    testing.expect(misplaced(&files).is_none())?
+    let _ = files.put("var/lib/greet/db", "", false)?
+    testing.expect(misplaced(&files) is Some("var/lib/greet/db"))?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    testing.expect(control.items.len() == 2)?  // control and conffiles; no unit, no scripts
+}
+
+test "man pages are gzip-compressed in data staging" (alloc: mem.Allocator) {
+    defer var data = packager.Staging.init(alloc)
+    testing.expect(
+        stage_data_file(
+            alloc,
+            &mut data,
+            "share/man/man1/greet.1",
+            ".TH GREET 1\n",
+            packager.MODE_PLAIN,
+        )?,
+    )?
+    testing.expect(
+        stage_data_file(
+            alloc,
+            &mut data,
+            "share/man/man1/old.1.gz",
+            "raw-gz",
+            packager.MODE_PLAIN,
+        )?,
+    )?
+    testing.expect(stage_data_file(alloc, &mut data, "bin/greet", "elf", packager.MODE_EXEC)?)?
+    testing.expect_eq(3 as usize, data.items.len())?
+    let man = data.items.get(0) ?? return Err(testing.fail("missing man item"))
+    testing.expect_eq([]u8, "usr/share/man/man1/greet.1.gz", data.path_of(man))?
+    let gz = data.data_of(man)
+    testing.expect(gz.len >= 10 and gz[0] == 0x1f and gz[1] == 0x8b)?
+    let old = data.items.get(1) ?? return Err(testing.fail("missing old item"))
+    testing.expect_eq([]u8, "usr/share/man/man1/old.1.gz", data.path_of(old))?
+    testing.expect_eq([]u8, "raw-gz", data.data_of(old))?
+}
+
+test "symlinks install under usr/ in the deb without inflating Installed-Size" (
+    alloc: mem.Allocator,
+) {
+    defer var files = packager.Staging.init(alloc)
+    testing.expect(files.put("bin/charmc", "elf", true)?)?
+    testing.expect(files.put_symlink("bin/charmi", "charmc")?)?
+    testing.expect(misplaced(&files).is_none())?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    let ctl = control.items.get(0) ?? return Err(testing.fail("missing control"))
+    testing.expect(mem.index_of_slice(u8, control.data_of(ctl), "Installed-Size: 1\n").is_some())?
+    defer var deb = List(u8).init(alloc)
+    testing.expect(write_deb(alloc, &sample(), &files, 7, "", &mut deb)?)?
+    testing.expect(mem.starts_with(deb.as_slice(), AR_MAGIC))?
+}
+
+test "unit names are validated, drop-ins and templates skipped, and scripts shell-quoted" (
+    alloc: mem.Allocator,
+) {
+    testing.expect(is_valid_unit_name("greet.service") and is_valid_unit_name("app@1.service"))?
+    testing.expect(is_valid_unit_name("app.socket") and is_valid_unit_name("app.timer"))?
+    testing.expect(not is_valid_unit_name("app@.service"))?
+    testing.expect(not is_valid_unit_name("app.service.d/override.conf"))?
+    testing.expect(not is_valid_unit_name("-bad.service"))?
+    testing.expect(not is_valid_unit_name("evil;id.service"))?
+    testing.expect(not is_valid_unit_name("evil$(id).service"))?
+    testing.expect(not is_valid_unit_name("app.txt"))?
+    defer var files = packager.Staging.init(alloc)
+    testing.expect(files.put("lib/systemd/system/greet.service", "[Unit]\n", false)?)?
+    testing.expect(files.put("lib/systemd/system/worker@.service", "[Unit]\n", false)?)?
+    testing.expect(
+        files.put("lib/systemd/system/greet.service.d/override.conf", "[Service]\n", false)?,
+    )?
+    testing.expect(invalid_unit(&files).is_none())?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    let post = control.items.get(1) ?? return Err(testing.fail("missing postinst"))
+    let prerm = control.items.get(2) ?? return Err(testing.fail("missing prerm"))
+    testing.expect(
+        mem
+            .index_of_slice(u8, control.data_of(post), "systemctl enable --now 'greet.service'")
+            .is_some(),
+    )?
+    testing.expect(
+        mem
+            .index_of_slice(u8, control.data_of(prerm), "systemctl disable --now 'greet.service'")
+            .is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, control.data_of(post), "worker@").is_none())?
+    testing.expect(mem.index_of_slice(u8, control.data_of(post), "override.conf").is_none())?
+    defer var bad = packager.Staging.init(alloc)
+    testing.expect(bad.put("lib/systemd/system/evil;id.service", "[Unit]\n", false)?)?
+    testing.expect(invalid_unit(&bad).is_some())?
+    defer var deb = List(u8).init(alloc)
+    testing.expect(not write_deb(alloc, &sample(), &bad, 7, "", &mut deb)?)?
+}
+
+test "ar_member rejects overflowing fields and put_field strips CR and NUL" (alloc: mem.Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(not ar_member(&mut out, "name-that-is-way-too-long", "x", 0)?)?
+    testing.expect_eq(0 as usize, out.len())?
+    testing.expect(not ar_member(&mut out, "ok", "x", 1000000000000)?)?
+    testing.expect_eq(0 as usize, out.len())?
+    defer var fld = List(u8).init(alloc)
+    put_field(&mut fld, "Description", "a\r\nb\x00c")?
+    testing.expect_eq([]u8, "Description: a  bc\n", fld.as_slice())?
+}
+
+test "copyright: authors, a license body with blank lines, a pointer for Apache-2.0, year from the epoch" (
+    alloc: mem.Allocator,
+) {
+    defer var out = List(u8).init(alloc)
+    copyright_text(&sample(), "Line one\n\nLine two\n", 2026, "", &mut out)?
+    testing.expect(
+        mem.starts_with(
+            out.as_slice(),
+            "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: greet\n",
+        ),
+    )?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                out.as_slice(),
+                "\nCopyright: 2026 Ada <ada@example.com>\n 2026 Bo\n",
+            )
+            .is_some(),
+    )?
+    testing.expect(mem.ends_with(out.as_slice(), "License: MIT\n Line one\n .\n Line two\n"))?
+    var c = sample()
+    c.license = "Apache-2.0"
+    c.authors = ""
+    defer var apache = List(u8).init(alloc)
+    copyright_text(&c, "", 2027, "\nLicense: X\n", &mut apache)?
+    testing.expect(mem.index_of_slice(u8, apache.as_slice(), "Copyright: 2027 greet\n").is_some())?
+    testing.expect(
+        mem
+            .index_of_slice(u8, apache.as_slice(), " /usr/share/common-licenses/Apache-2.0\n")
+            .is_some(),
+    )?
+    testing.expect(mem.ends_with(apache.as_slice(), "\n\nLicense: X\n"))?
+    testing.expect_eq(1970 as u64, year_of(0))?
+    testing.expect_eq(2026 as u64, year_of(1767225600))?  // 2026-01-01
+    testing.expect_eq(2025 as u64, year_of(1767225599))?
+}
+
+test "zsh completions install in vendor-completions" (alloc: mem.Allocator) {
+    defer var out = List(u8).init(alloc)
+    installed_path("share/zsh/site-functions/_greet", &mut out)?
+    testing.expect_eq([]u8, "usr/share/zsh/vendor-completions/_greet", out.as_slice())?
+}

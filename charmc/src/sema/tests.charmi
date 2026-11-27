@@ -1025,6 +1025,7 @@ fn test_case(
     main_locals: &mut List(hir.LocalId),
     t: RunTest,
     runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
     failure: ?TypeId,
 ) Abort!?ExprId {
     let res = match ck.hir.func(t.func) {
@@ -1042,7 +1043,18 @@ fn test_case(
     var lent: ?entry.LentEnv = None
     let ok = test_args(ck, main_params, main_locals, t.func, span, &mut args, &mut lent)
     let r = match ok {
-        Ok(true) => case_in(ck, main_locals, t, runners, failure, res, es, args.as_slice(), lent),
+        Ok(true) => case_in(
+            ck,
+            main_locals,
+            t,
+            runners,
+            err_fmt_fns,
+            failure,
+            res,
+            es,
+            args.as_slice(),
+            lent,
+        ),
         Ok(false) => Ok(None),
         Err(e) => Err(e),
     }
@@ -1055,6 +1067,7 @@ fn case_in(
     main_locals: &mut List(hir.LocalId),
     t: RunTest,
     runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
     failure: ?TypeId,
     res: TypeId,
     es: TypeId,
@@ -1071,7 +1084,7 @@ fn case_in(
         c = entry.finish_lent(ck, le, c, res, id, span, &mut pre, main_locals)? ?? return Ok(None)
     }
     var arms = List(u32).init(ck.alloc)
-    let r = case_arms(ck, main_locals, t, runners, failure, res, es, &mut arms)
+    let r = case_arms(ck, main_locals, t, runners, err_fmt_fns, failure, res, es, &mut arms)
     let out: Abort!?ExprId = match r {
         Ok(true) => match ck.hir.run(arms.as_slice()) {
             Ok(run) => match ck.hir.add_expr(types.I32, span, HExprKind.Match(hir.HMatch {
@@ -1099,11 +1112,38 @@ fn case_in(
     out
 }
 
+fn error_variant_arm(
+    ck: &mut Checker,
+    main_locals: &mut List(hir.LocalId),
+    t: RunTest,
+    tn: usize,
+    err_runner: FnId,
+    err_fmt_fns: ?(FnId, FnId),
+    v: types.EnumVariant,
+) Abort!?(?hir.PatId, ExprId) {
+    let span = t.span
+    if v.payload is Some(p) and is_linear(&mut ck.ts, p)? { return Ok(None) }  // X0003 (reported)
+    if entry.formatted_test_error_arm(ck, main_locals, v, err_fmt_fns, span)? is Some(pair) {
+        return Ok(Some(pair))
+    }
+    let sub: ?hir.PatId = match v.payload {
+        Some(p) => Some(ck.hir.add_pat(span, p, HPatKind.Wild)?),
+        None => None,
+    }
+    let nm = entry.byte_slice_of(ck, t.name, tn, span)?
+    let vlen = ck.ts.text(v.name).len
+    let vname = ttext_to_ds(ck, v.name)?
+    let vn = entry.byte_slice_of(ck, vname, vlen, span)?
+    let body = runner_call(ck, err_runner, &[nm, vn], 1, span)?
+    Ok(Some((sub, body)))
+}
+
 fn case_arms(
     ck: &mut Checker,
     main_locals: &mut List(hir.LocalId),
     t: RunTest,
     runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
     failure: ?TypeId,
     res: TypeId,
     es: TypeId,
@@ -1118,7 +1158,6 @@ fn case_arms(
     let ok_body = runner_call(ck, runners[0], &[], 0, span)?
     let pats = ck.hir.typed_run(hir.PatId, &[ok_pat])?
     arms.push(ck.hir.add_arm(hir.HMatchArm { pats: pats, body: ok_body, span: span })?)?
-    // name = test_display(t.name)
     let tn = ck.ds.get_text(t.name).len
     let n = match ck.ts.enum_of(es) {
         Some(e) => e.variants.len(),
@@ -1147,15 +1186,10 @@ fn case_arms(
             let fr = local_ref(ck, p, span, fl)?
             body = runner_call(ck, runners[1], &[nm, fr], 1, span)?
         } else {
-            if v.payload is Some(p) {
-                if is_linear(&mut ck.ts, p)? { return Ok(false) }  // X0003 (reported)
-                sub = Some(ck.hir.add_pat(span, p, HPatKind.Wild)?)
-            }
-            let nm = entry.byte_slice_of(ck, t.name, tn, span)?
-            let vlen = ck.ts.text(v.name).len
-            let vname = ttext_to_ds(ck, v.name)?
-            let vn = entry.byte_slice_of(ck, vname, vlen, span)?
-            body = runner_call(ck, runners[2], &[nm, vn], 1, span)?
+            let (s, b) = error_variant_arm(ck, main_locals, t, tn, runners[2], err_fmt_fns, v)?
+                ?? return Ok(false)
+            sub = s
+            body = b
         }
         let inner = ck.hir.add_pat(span, es, HPatKind.Variant(hir.HPatVariant {
             variant: vi.truncate(i64),
@@ -1402,9 +1436,14 @@ fn runner_arms(
     first: Span,
     arms: &mut List(u32),
 ) Abort!bool {
+    let err_fmt_fns = match testing_module(ck) {
+        Some(tm) => entry.test_err_fmt_fns(ck, tm)?,
+        None => None,
+    }
     var k: u64 = 0
     for t in tests {
-        let case = test_case(ck, main_params, locals, t, runners, failure)? ?? return Ok(false)
+        let case = test_case(ck, main_params, locals, t, runners, err_fmt_fns, failure)?
+            ?? return Ok(false)
         let lit = ck.hir.add_pat(t.span, types.U32, HPatKind.Lit(hir.HPatLit {
             value: hir.IntVal { neg: false, mag: k as u128 }
         }))?

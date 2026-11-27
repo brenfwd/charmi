@@ -29,6 +29,7 @@ import std.io.Op
 import std.math
 import std.mem
 import std.mem.Allocator
+pub import std.net.rfcomm
 import std.netcap
 import std.os
 import std.process
@@ -44,6 +45,13 @@ import std.time.Duration
 /// socket or resolving a name takes a `&Net`.  It is defined in the small
 /// module std.netcap, which std.env imports instead of this one.
 pub const Net = netcap.Net
+
+/// A Bluetooth device address (`std.net.rfcomm`).
+pub const BtAddr = rfcomm.BtAddr
+/// Why `BtAddr.parse` refused its text.
+pub const BtAddrError = rfcomm.BtAddrError
+/// A classic-Bluetooth serial link (RFCOMM; Linux), shaped like `TcpStream`.
+pub const RfcommStream = rfcomm.RfcommStream
 
 // -- addresses ------------------------------------------------------------------
 
@@ -69,12 +77,56 @@ pub const Ipv4Addr = @satisfies(Format) struct {
         Some(a)
     }
 
+    /// Parses an IPv4 literal at compile time (`Ipv4Addr.lit("127.0.0.1")`).
+    /// An invalid address is a compile error.
+    pub fn lit(comptime s: []u8) Ipv4Addr {
+        comptime {
+            Ipv4Addr.parse(s)
+                ?? @compile_error("Ipv4Addr.lit: invalid IPv4 address (expected `a.b.c.d`)")
+        }
+    }
+
     /// True for `127.0.0.0/8`.
     pub fn is_loopback(self: &Self) bool { self.octets[0] == 127 }
 
     /// True for `0.0.0.0`.
     pub fn is_unspecified(self: &Self) bool {
         self.octets[0] == 0 and self.octets[1] == 0 and self.octets[2] == 0 and self.octets[3] == 0
+    }
+
+    /// True for the private ranges of RFC 1918: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`.
+    pub fn is_private(self: &Self) bool {
+        in_v4(self, [10, 0, 0, 0], 8) or
+            in_v4(self, [172, 16, 0, 0], 12) or
+            in_v4(self, [192, 168, 0, 0], 16)
+    }
+
+    /// True for the carrier-grade NAT range `100.64.0.0/10` (RFC 6598): neither private nor global.
+    pub fn is_shared(self: &Self) bool { in_v4(self, [100, 64, 0, 0], 10) }
+
+    /// True for `169.254.0.0/16` (RFC 3927), which holds the cloud metadata address `169.254.169.254`.
+    pub fn is_link_local(self: &Self) bool { in_v4(self, [169, 254, 0, 0], 16) }
+
+    /// True for `224.0.0.0/4`.
+    pub fn is_multicast(self: &Self) bool { in_v4(self, [224, 0, 0, 0], 4) }
+
+    /// True for a unicast address the public internet routes: none of the IANA special-purpose ranges
+    /// (`0/8`, private, shared, loopback, link-local, `192.0.0/24`, the documentation and benchmarking
+    /// ranges, `240/4` and broadcast) and not multicast.
+    pub fn is_global(self: &Self) bool {
+        let special: [_]([4]u8, u32) = [
+            ([0, 0, 0, 0], 8),
+            ([192, 0, 0, 0], 24),
+            ([192, 0, 2, 0], 24),
+            ([198, 18, 0, 0], 15),
+            ([198, 51, 100, 0], 24),
+            ([203, 0, 113, 0], 24),
+            ([224, 0, 0, 0], 3),  // multicast, reserved and broadcast
+        ]
+        for (prefix, bits) in special {
+            if in_v4(self, prefix, bits) { return false }
+        }
+        not (self.is_private() or self.is_shared() or self.is_loopback() or self.is_link_local())
     }
 
     pub fn eq(self: &Self, other: &Ipv4Addr) bool { &self.octets == &other.octets }
@@ -130,20 +182,65 @@ pub const Ipv6Addr = @satisfies(Format) struct {
         Some(a)
     }
 
-    /// True for `::1`.
+    /// Parses an IPv6 literal at compile time (`Ipv6Addr.lit("::1")`).
+    /// An invalid address is a compile error.
+    pub fn lit(comptime s: []u8) Ipv6Addr {
+        comptime {
+            Ipv6Addr.parse(s) ?? @compile_error("Ipv6Addr.lit: invalid IPv6 address")
+        }
+    }
+
+    // The classifications below look through an address that carries an IPv4 one (IPv4-mapped
+    // `::ffff:a.b.c.d`, NAT64 `64:ff9b::a.b.c.d`): a connection to it reaches the IPv4 address, so
+    // `::ffff:127.0.0.1` is loopback and `::ffff:10.0.0.1` private.
+
+    /// True for `::1`, or an address carrying an IPv4 loopback one.
     pub fn is_loopback(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_loopback() }
         for i in 0usize..15 {
             if self.octets[i] != 0 { return false }
         }
         self.octets[15] == 1
     }
 
-    /// True for `::`.
+    /// True for `::`, or `::ffff:0.0.0.0`.
     pub fn is_unspecified(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_unspecified() }
         for b in &self.octets {
             if b != 0 { return false }
         }
         true
+    }
+
+    /// True for the unique local range `fc00::/7` (RFC 4193), or an address carrying an RFC 1918 one.
+    pub fn is_private(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_private() }
+        in_v6(self, 0xfc00, 7)
+    }
+
+    /// True for `fe80::/10`, or an address carrying an IPv4 link-local one.
+    pub fn is_link_local(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_link_local() }
+        in_v6(self, 0xfe80, 10)
+    }
+
+    /// True for `ff00::/8`, or an address carrying an IPv4 multicast one.
+    pub fn is_multicast(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_multicast() }
+        self.octets[0] == 0xff
+    }
+
+    /// True for a unicast address the public internet routes: in `2000::/3` and not in
+    /// `2001::/23` (IETF protocols) or `2001:db8::/32` (documentation); a 6to4 address
+    /// (`2002::/16`) or one carrying an IPv4 address is global when that IPv4 address is.
+    pub fn is_global(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_global() }
+        if in_v6(self, 0x2002, 16) {
+            return v4_at(&self.octets, SIX_TO_FOUR_V4_AT).is_global()
+        }
+        let ietf = self.group(0) == 0x2001 and self.group(1) < 0x0200  // 2001::/23
+        let documentation = self.group(0) == 0x2001 and self.group(1) == 0x0db8  // 2001:db8::/32
+        in_v6(self, 0x2000, 3) and not ietf and not documentation
     }
 
     /// The IPv4 address of an IPv4-mapped address (`::ffff:a.b.c.d`).
@@ -203,6 +300,17 @@ pub const SocketAddr = @satisfies(Format) enum {
         let port = p.port() ?? return None
         if p.at != s.len { return None }
         Some(SocketAddr.new_v4(ip, port))
+    }
+
+    /// Parses a socket address literal at compile time (`SocketAddr.lit("224.0.0.251:5353")`,
+    /// `SocketAddr.lit("[::1]:8080")`).  An invalid address is a compile error.
+    pub fn lit(comptime s: []u8) SocketAddr {
+        comptime {
+            SocketAddr.parse(s)
+                ?? @compile_error(
+                    "SocketAddr.lit: invalid socket address (expected `a.b.c.d:port` or `[ipv6]:port`)",
+                )
+        }
     }
 
     /// The port.
@@ -312,6 +420,53 @@ fn is_mapped(o: &[16]u8) bool {
         if o[i] != 0 { return false }
     }
     o[10] == 255 and o[11] == 255
+}
+
+// The first twelve bytes of a NAT64 address: the well-known prefix `64:ff9b::/96` (RFC 6052).
+const NAT64_PREFIX: [12]u8 = [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+// Where the IPv4 address sits in an IPv4-mapped or NAT64 address (its last four bytes).
+const EMBEDDED_V4_AT: usize = 12
+// Where the IPv4 address sits in a 6to4 address (`2002:a.b.c.d::/48`).
+const SIX_TO_FOUR_V4_AT: usize = 2
+
+fn is_nat64(o: &[16]u8) bool {
+    for (i, b) in NAT64_PREFIX.enumerate() {
+        if o[i] != b { return false }
+    }
+    true
+}
+
+// The four bytes of `o` from `start`, as an IPv4 address.
+fn v4_at(o: &[16]u8, start: usize) Ipv4Addr {
+    var b: [4]u8 = [0u8] ** 4
+    for i in 0usize..4 {
+        b[i] = *(o.get(start +% i) ?? return Ipv4Addr.from_octets(b))
+    }
+    Ipv4Addr.from_octets(b)
+}
+
+// The IPv4 address a connection to `a` reaches: its last four bytes when IPv4-mapped or NAT64.
+fn embedded_v4(a: &Ipv6Addr) ?Ipv4Addr {
+    if not is_mapped(&a.octets) and not is_nat64(&a.octets) { return None }
+    Some(v4_at(&a.octets, EMBEDDED_V4_AT))
+}
+
+// The mask of the first `bits` bits of a `T` of `width` bits (all of them when `bits` is the width or more).
+fn prefix_mask(comptime T: type, width: u32, bits: u32) T {
+    if bits >= width { return ~(0 as T) }
+    math.checked_shl(T, ~(0 as T), width - bits) ?? 0
+}
+
+// True when the first `bits` bits of `a` are those of `prefix`.
+fn in_v4(a: &Ipv4Addr, prefix: [4]u8, bits: u32) bool {
+    let mask = prefix_mask(u32, 32, bits)
+    (math.from_be_bytes(u32, a.octets) & mask) == (math.from_be_bytes(u32, prefix) & mask)
+}
+
+// True when the first `bits` (at most 16) bits of `a` are those of the 16-bit group `prefix`.
+fn in_v6(a: &Ipv6Addr, prefix: u16, bits: u32) bool {
+    let mask = prefix_mask(u16, 16, bits)
+    (a.group(0) & mask) == (prefix & mask)
 }
 
 // The text parser shared by the three `parse`s: a position in `s`.
@@ -490,7 +645,7 @@ const Cursor = struct {
     }
 }
 
-fn hex_val(c: u8) ?u8 {
+pub(package) fn hex_val(c: u8) ?u8 {
     if c >= b'0' and c <= b'9' { return Some(c -% b'0') }
     if c >= b'a' and c <= b'f' { return Some((c -% b'a') +% 10) }
     if c >= b'A' and c <= b'F' { return Some((c -% b'A') +% 10) }
@@ -690,12 +845,12 @@ fn send_flags() i32 { sys.send_flags() }
 
 // A new close-on-exec socket that never raises SIGPIPE.
 fn open_socket(family: i32, kind: i32, nonblocking: bool) IoError!i32 {
-    let fd = sys.socket_fd(family, kind, nonblocking)
+    let fd = sys.socket_fd(family, kind, 0, nonblocking)  // the family's default protocol
     if fd < 0 { return Err(os.last_err()) }
     Ok(fd)
 }
 
-fn close_raw(fd: i32) void {
+pub(package) fn close_raw(fd: i32) void {
     let _ = os.close_fd(fd)
 }
 
@@ -729,6 +884,12 @@ fn get_int_opt(fd: i32, level: i32, name: i32) IoError!i32 {
 // A zero duration would mean "no timeout" to the kernel, so it is
 // `Os(EINVAL)`, as is a duration beyond `time_t`.
 fn set_timeouts(fd: i32, t: ?Duration) IoError!void {
+    set_timeout_opt(fd, sys.SO_RCVTIMEO, t)?
+    set_timeout_opt(fd, sys.SO_SNDTIMEO, t)
+}
+
+// One of `SO_RCVTIMEO` / `SO_SNDTIMEO` (`name`), as `set_timeouts` describes.
+pub(package) fn set_timeout_opt(fd: i32, name: i32, t: ?Duration) IoError!void {
     var tv: [_]i64 = [0, 0]
     if t is Some(d) {
         if d.is_zero() { return Err(IoError.Os(sys.EINVAL)) }
@@ -736,16 +897,13 @@ fn set_timeouts(fd: i32, t: ?Duration) IoError!void {
         tv[1] = (d.subsec_nanos() / 1000) as i64
         if tv[0] == 0 and tv[1] == 0 { tv[1] = 1 }
     }
-    let names: [_]i32 = [sys.SO_RCVTIMEO, sys.SO_SNDTIMEO]
-    for n in &names {
-        // SAFETY: `tv` is a readable `struct timeval` of 16 bytes.
-        let r = unsafe { sys.setsockopt(fd, sys.SOL_SOCKET, n, @bit_cast(*u8, &tv as *[2]i64), 16) }
-        if r < 0 { return Err(os.last_err()) }
-    }
+    // SAFETY: `tv` is a readable `struct timeval` of 16 bytes.
+    let r = unsafe { sys.setsockopt(fd, sys.SOL_SOCKET, name, @bit_cast(*u8, &tv as *[2]i64), 16) }
+    if r < 0 { return Err(os.last_err()) }
     Ok()
 }
 
-fn set_nonblocking_fd(fd: i32, on: bool) IoError!void {
+pub(package) fn set_nonblocking_fd(fd: i32, on: bool) IoError!void {
     if sys.set_nonblocking(fd, on) { Ok() } else { Err(os.last_err()) }
 }
 
@@ -769,7 +927,7 @@ fn sock_name(fd: i32, peer: bool) IoError!SocketAddr {
 
 /// `e` naming `addr` (`IoError.at`): `connect 127.0.0.1:9: connection refused (ECONNREFUSED)`.
 fn addr_err(e: IoError, op: Op, addr: &SocketAddr) IoError {
-    var text = StrBuf(64).new()
+    var text = StrBuf(64).init()
     let _ = text.print("{}", addr)  // an address always fits; a cut one still names it
     e.at(op, text.as_str().as_bytes())
 }
@@ -781,20 +939,29 @@ fn bind_fd(fd: i32, addr: &SocketAddr) IoError!void {
     Ok()
 }
 
-// `connect(2)`.  Interrupted by a signal, the connection goes on in the
-// background: wait for it with `poll` and read `SO_ERROR`.  With
-// `in_progress_ok`, `EINPROGRESS` (a non-blocking socket) is success.
 fn connect_fd(fd: i32, addr: &SocketAddr, in_progress_ok: bool) IoError!void {
     let (st, len) = to_c(addr)
     // SAFETY: `st` holds `len` bytes of a socket address.
-    let r = unsafe { sys.connect(fd, @bit_cast(*u8, &st as *SockaddrIn6), len) }
+    match unsafe { connect_c(fd, @bit_cast(*u8, &st as *SockaddrIn6), len, in_progress_ok) } {
+        Ok(_) => Ok(),
+        Err(e) => Err(addr_err(e, Op.Connect, addr)),
+    }
+}
+
+/// `connect(2)` of the `len`-byte C socket address at `sa`, any family; the error names no address.
+/// Interrupted by a signal, the connection goes on in the background: wait for it with `poll` and read
+/// `SO_ERROR`.  With `in_progress_ok`, `EINPROGRESS` (a non-blocking socket) is success.
+// SAFETY: `sa` points to `len` readable bytes of a socket address.
+pub(package) unsafe fn connect_c(fd: i32, sa: *u8, len: u32, in_progress_ok: bool) IoError!void {
+    // SAFETY: the caller's guarantee.
+    let r = unsafe { sys.connect(fd, sa, len) }
     if r == 0 { return Ok() }
     let e = sys.errno()
     if e == sys.EINPROGRESS and in_progress_ok { return Ok() }
-    if e != sys.EINTR { return Err(addr_err(os.err(e), Op.Connect, addr)) }
+    if e != sys.EINTR { return Err(os.err(e)) }
     wait_writable(fd)?
     let so = get_int_opt(fd, sys.SOL_SOCKET, sys.SO_ERROR)?
-    if so != 0 { return Err(addr_err(os.err(so), Op.Connect, addr)) }
+    if so != 0 { return Err(os.err(so)) }
     Ok()
 }
 
@@ -811,7 +978,7 @@ fn wait_writable(fd: i32) IoError!void {
     }
 }
 
-fn recv_fd(fd: i32, buf: []mut u8) IoError!usize {
+pub(package) fn recv_fd(fd: i32, buf: []mut u8) IoError!usize {
     if buf.len == 0 { return Ok(0) }
     loop {
         // SAFETY: `buf.ptr` points to `buf.len` writable bytes.
@@ -825,7 +992,7 @@ fn recv_fd(fd: i32, buf: []mut u8) IoError!usize {
     }
 }
 
-fn send_fd(fd: i32, buf: []u8) IoError!usize {
+pub(package) fn send_fd(fd: i32, buf: []u8) IoError!usize {
     if buf.len == 0 { return Ok(0) }
     loop {
         // SAFETY: `buf.ptr` points to `buf.len` readable bytes.
@@ -849,7 +1016,7 @@ fn clamp_count(n: isize, max: usize) usize {
 }
 
 // Writes as much of `buf` as the socket takes before it would block.
-fn write_some_fd(fd: i32, buf: []u8) IoError!usize {
+pub(package) fn write_some_fd(fd: i32, buf: []u8) IoError!usize {
     var done: usize = 0
     while done < buf.len {
         let rest = buf.slice(done, buf.len) ?? return Ok(done)
@@ -864,7 +1031,7 @@ fn write_some_fd(fd: i32, buf: []u8) IoError!usize {
     Ok(done)
 }
 
-fn write_all_fd(fd: i32, buf: []u8) IoError!void {
+pub(package) fn write_all_fd(fd: i32, buf: []u8) IoError!void {
     var rest = buf
     while rest.len > 0 {
         let n = send_fd(fd, rest)?
@@ -991,7 +1158,7 @@ fn listen_on(fd: i32, addr: &SocketAddr) IoError!void {
     Ok()
 }
 
-fn take_error_fd(fd: i32) IoError!?IoError {
+pub(package) fn take_error_fd(fd: i32) IoError!?IoError {
     let e = get_int_opt(fd, sys.SOL_SOCKET, sys.SO_ERROR)?
     if e == 0 { return Ok(None) }
     Ok(Some(os.err(e)))
@@ -1004,7 +1171,7 @@ pub const TcpStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source) 
 ) linear struct {  // `&self` methods are thread-safe syscalls on `fd` (decisions sync-opt-out)
     fd: i32,
 
-    /// Connects to `addr`, waiting until the connection is made.
+    /// Connects to `addr`, waiting until the connection is made; blocks the thread, so on a fiber use `fiber.connect`.
     pub fn connect(net: &Net, addr: SocketAddr) IoError!TcpStream {
         let fd = open_socket(family_of(&addr), sys.SOCK_STREAM, false)?
         match connect_fd(fd, &addr, false) {
@@ -1134,7 +1301,7 @@ fn unix_addr(path: []u8) IoError!(SockaddrUn, u32) {
     Ok((st, len))
 }
 
-fn shutdown_fd(fd: i32, how: Shutdown) IoError!void {
+pub(package) fn shutdown_fd(fd: i32, how: Shutdown) IoError!void {
     let h = match how {
         Shutdown.Read => sys.SHUT_RD,
         Shutdown.Write => sys.SHUT_WR,
@@ -1261,6 +1428,41 @@ pub const UnixStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source)
     }
 }
 
+// -- Unix domain datagrams --------------------------------------------------------
+
+/// Sends the datagram `buf` to the Unix datagram socket `path` from a new
+/// unbound socket, closed again: one message to a daemon (systemd's
+/// `$NOTIFY_SOCKET`).  A path that starts with `@` is in Linux's abstract
+/// namespace (the `@` stands for the leading NUL).  Returns the length sent.
+pub fn send_unix_datagram(net: &Net, path: []u8, buf: []u8) IoError!usize {
+    let (st, len) = unix_datagram_addr(path)?
+    let fd = open_socket(sys.AF_UNIX, sys.SOCK_DGRAM, false)?
+    loop {
+        // SAFETY: `buf` is readable and `st` holds `len` address bytes.
+        let n = unsafe {
+            sys.sendto(fd, buf.ptr, buf.len, send_flags(), @bit_cast(*u8, &st as *SockaddrUn), len)
+        }
+        if n < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            close_raw(fd)
+            return Err(os.err(e).at(Op.Connect, path))
+        }
+        close_raw(fd)
+        return Ok(clamp_count(n, buf.len))
+    }
+}
+
+// The address of a datagram socket's `path`: a file, or with a leading `@`
+// an abstract name (a leading NUL and no trailing one).
+fn unix_datagram_addr(path: []u8) IoError!(SockaddrUn, u32) {
+    let file = unix_addr(path)?
+    if not mem.starts_with(path, "@") { return Ok(file) }
+    var st = file.0
+    st.path[0] = 0
+    Ok((st, file.1 -% 1))
+}
+
 // -- UDP ------------------------------------------------------------------------
 
 /// A UDP socket: a linear handle that owns its descriptor.
@@ -1329,6 +1531,17 @@ pub const UdpSocket = @satisfies(event.Source) @sync(true) linear struct {  // `
             let from = from_c(&st, len) ?? SocketAddr.new_v4(UNSPECIFIED_V4, 0)
             return Ok((clamp_count(n, buf.len), from))
         }
+    }
+
+    /// Waits up to `timeout` for a datagram, then receives it into `buf` (`Err(IoError.WouldBlock)`
+    /// when `timeout` elapses before one arrives).  On a fiber this parks the fiber instead of
+    /// blocking the thread.
+    pub fn recv_from_timeout(self: &mut Self, buf: []mut u8, timeout: Duration) IoError!(
+        usize,
+        SocketAddr,
+    ) {
+        event.wait_readable_timeout(self.fd, timeout)?
+        self.recv_from(buf)
     }
 
     /// Sets the default peer: `send` goes to it and `recv` takes only its
@@ -1567,7 +1780,7 @@ test "IPv4 parsing is strict" {
 }
 
 test "IPv6 parsing and RFC 5952 output" {
-    var sb = StrBuf(64).new()
+    var sb = StrBuf(64).init()
     let cases: [_][2][]u8 = [
         ["::1", "::1"],
         ["::", "::"],
@@ -1596,8 +1809,119 @@ test "IPv6 parsing and RFC 5952 output" {
     }
 }
 
+// One address's classification: loopback, private, link-local, multicast, unspecified, global.
+const Classes = struct {
+    loopback: bool,
+    private: bool,
+    link_local: bool,
+    multicast: bool,
+    unspecified: bool,
+    global: bool,
+}
+
+// The classification of `a`, an `Ipv4Addr` or an `Ipv6Addr`.
+fn classes(comptime A: type, a: &A) Classes {
+    Classes {
+        loopback: a.is_loopback(),
+        private: a.is_private(),
+        link_local: a.is_link_local(),
+        multicast: a.is_multicast(),
+        unspecified: a.is_unspecified(),
+        global: a.is_global(),
+    }
+}
+
+// The single class `name` names ("" for none).
+fn only(name: []u8) Classes {
+    Classes {
+        loopback: name == "loopback",
+        private: name == "private",
+        link_local: name == "link_local",
+        multicast: name == "multicast",
+        unspecified: name == "unspecified",
+        global: name == "global",
+    }
+}
+
+fn same_classes(a: &Classes, b: &Classes) bool {
+    a.loopback == b.loopback and
+        a.private == b.private and
+        a.link_local == b.link_local and
+        a.multicast == b.multicast and
+        a.unspecified == b.unspecified and
+        a.global == b.global
+}
+
+test "IPv4 classification at the edges of each range" {
+    let cases: [_]([]u8, []u8) = [
+        ("127.0.0.1", "loopback"),
+        ("127.255.255.255", "loopback"),
+        ("10.0.0.0", "private"),
+        ("10.255.255.255", "private"),
+        ("172.16.0.1", "private"),
+        ("172.31.255.255", "private"),
+        ("172.32.0.0", "global"),
+        ("172.15.255.255", "global"),
+        ("192.168.1.20", "private"),
+        ("100.64.0.0", ""),  // CGNAT: shared, neither private nor global
+        ("100.127.255.255", ""),
+        ("100.63.255.255", "global"),
+        ("100.128.0.0", "global"),
+        ("169.254.169.254", "link_local"),  // cloud metadata
+        ("169.254.0.1", "link_local"),
+        ("224.0.0.1", "multicast"),
+        ("239.255.255.255", "multicast"),
+        ("0.0.0.0", "unspecified"),
+        ("0.1.2.3", ""),
+        ("192.0.2.1", ""),
+        ("198.18.0.1", ""),
+        ("240.0.0.1", ""),
+        ("255.255.255.255", ""),
+        ("8.8.8.8", "global"),
+        ("1.1.1.1", "global"),
+    ]
+    for (text, class) in cases {
+        let a = Ipv4Addr.parse(text) ?? return Err(testing.fail(text))
+        if not same_classes(&classes(Ipv4Addr, &a), &only(class)) { return Err(testing.fail(text)) }
+    }
+    testing.expect(
+        Ipv4Addr.new(100, 64, 0, 1).is_shared() and not Ipv4Addr.new(100, 128, 0, 1).is_shared(),
+    )?
+}
+
+test "IPv6 classification, looking through IPv4-mapped and NAT64 addresses" {
+    let cases: [_]([]u8, []u8) = [
+        ("::1", "loopback"),
+        ("::", "unspecified"),
+        ("fc00::1", "private"),
+        ("fdff:ffff::1", "private"),
+        ("fe00::1", ""),
+        ("fe80::1", "link_local"),
+        ("febf::1", "link_local"),
+        ("fec0::1", ""),
+        ("ff02::1", "multicast"),
+        ("2606:4700::1111", "global"),
+        ("2001:db8::1", ""),
+        ("2001:0:1::1", ""),
+        ("2002:0808:0808::1", "global"),  // 6to4 of 8.8.8.8
+        ("2002:0a00:0001::1", ""),  // 6to4 of 10.0.0.1
+        ("::ffff:127.0.0.1", "loopback"),
+        ("::ffff:10.1.2.3", "private"),
+        ("::ffff:169.254.169.254", "link_local"),
+        ("::ffff:8.8.8.8", "global"),
+        ("::ffff:0.0.0.0", "unspecified"),
+        ("64:ff9b::7f00:1", "loopback"),
+        ("64:ff9b::808:808", "global"),
+        ("::2", ""),
+    ]
+    for (text, class) in cases {
+        let a = Ipv6Addr.parse(text) ?? return Err(testing.fail(text))
+        if not same_classes(&classes(Ipv6Addr, &a), &only(class)) { return Err(testing.fail(text)) }
+    }
+}
+
 test "socket addresses" {
-    var sb = StrBuf(64).new()
+    var sb = StrBuf(64).init()
     let a = SocketAddr.parse("127.0.0.1:8080") ?? return Err(testing.fail("v4"))
     testing.expect(a.port() == 8080 and a.is_ipv4() and a.is_loopback())?
     testing.expect(text_of(SocketAddr, &a, &mut sb) == "127.0.0.1:8080")?
@@ -1745,7 +2069,7 @@ test "long and odd inputs do not parse" {
 test "loopback Unix stream" {
     let n = netcap.make_net()
     errdefer netcap.retire_net(n)
-    var pb = StrBuf(80).new()
+    var pb = StrBuf(80).init()
     let _ = pb.print("charmi-net-unix-test-{}.sock", process.id())
     let sock = pb.as_str().as_bytes()
     errdefer var l = UnixListener.bind(&n, sock)?

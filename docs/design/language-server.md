@@ -98,7 +98,7 @@ vscode.dev / github.dev entry.
 - Every user-facing language feature, diagnostic or std API must say what the server does with it (completion,
   hover, fix), and the VS Code grammar and formatter move with the syntax (`charmi-language-feature`).
 - The server's analysis code is part of charmc, so it stays in the language the wasm seed accepts.
-- Test hooks (`CHARMI_LSP_PAUSE_BEFORE`, `CHARMI_LSP_SERVER`, the analysis trace line) keep tests event-ordered,
+- Test hooks (`CHARMI_TEST_HOOKS=lsp-pause=...`, `CHARMI_LSP_SERVER`, the analysis trace line) keep tests event-ordered,
   not timed.
 
 ## What would change the answer
