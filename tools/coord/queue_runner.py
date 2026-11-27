@@ -96,7 +96,8 @@ ATTRIBUTE_MAX = 12  # failing tests a dev re-run attributes a bootstrap red with
 AUTOFMT_MAX = 20  # files an fmt-only red may have reformatted on integ; more is a lane's mess
 FORMATTER_PATHS = ("charmc/src/fmt/", "charmc/src/frontend/")  # a change here reformats files nobody wrote
 # A lane touching one of these changes what the checks accept: a red file it did not touch may be its doing.
-RULE_PATHS = (*FORMATTER_PATHS, "tools/style_lint.py", "tools/style-lint-", "tools/ratchet", "tools/lint.py",
+# (The style-lint allow/baseline tsv files are per-file data: another lane lowering its rows cannot redden mine.)
+RULE_PATHS = (*FORMATTER_PATHS, "tools/style_lint.py", "tools/ratchet.py", "tools/lint.py",
               "tools/preflight.py", "tools/codemods/defer_let.py", "bootstrap/")
 TRAIN_CHARMC = "train-charmc"  # under the log directory: the compiler the red preflight built, for fmt probes
 MAX_BATCH = 4  # lanes in one gated batch; the oldest first, the rest wait for the next batch
