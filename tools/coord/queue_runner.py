@@ -519,7 +519,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         write_entry(os.path.join(state("pending"), name),
                     {"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip,
                      "clashes": clashes, "smoke": bool(smoke), "quiet": bool(args.quiet), "path": lane_path,
-                     "priority": bool(args.priority), "revert": held[0].revert if held else ""})
+                     "priority": bool(args.priority), "revert": held[0].revert if held else "",
+                     "fixes": args.fixes_master_ci or ""})
         for e in held:  # the author's new add supersedes the hold; a reverted lane keeps its revert to reapply
             with contextlib.suppress(FileNotFoundError):
                 os.remove(e.path)
@@ -1904,6 +1905,8 @@ def main(argv: list[str]) -> int:
                         "pending gated lanes that do not clash and the rest wait for the next one")
     a.add_argument("--priority", action="store_true",
                    help="first on its path (fast, optimistic or gated), alone: replaces landing by hand")
+    a.add_argument("--fixes-master-ci", metavar="SHA", default="",
+                   help="the lane fixes this red master-ci commit: its bisect stops while the lane is queued")
     a.set_defaults(run=cmd_add)
     r = sub.add_parser("run", help="run trains of all pending lanes (the service runs this with --forever)")
     r.add_argument("--once", action="store_true", help="one train, then exit")
