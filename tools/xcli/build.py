@@ -219,8 +219,35 @@ def std_module_files(argv: list[str]) -> list[str]:
         if name not in known:
             close = difflib.get_close_matches(name, known, n=STD_MODULE_SUGGESTIONS, cutoff=0.5)
             raise TestModuleError(f"x test: no std module {name}" + (f"; closest: {' '.join(close)}" if close else ""))
-        files.append("std/" + name.removeprefix("std.").replace(".", "/") + ".charmi")
+        files += std_test_files(name)
     return files
+
+
+def has_in_file_tests(path: str) -> bool:
+    try:
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return IN_FILE_TEST.search(f.read()) is not None
+    except OSError:
+        return True  # charmc reports the missing file
+
+
+def std_test_files(name: str) -> list[str]:
+    """The files `charmc test` takes for std module `name`: its own file, plus the files of its sibling directory
+    when the module is a facade (std/db/sqlite.charmi over std/db/sqlite/*.charmi) with no test blocks of its own."""
+    stem = "std/" + name.removeprefix("std.").replace(".", "/")
+    own = stem + ".charmi"
+    if has_in_file_tests(own) or not os.path.isdir(os.path.join(ROOT, stem)):
+        return [own]
+    nested = glob.glob(os.path.join(ROOT, stem, "**", "*.charmi"), recursive=True)
+    return sorted(f for f in (os.path.relpath(n, ROOT) for n in nested) if has_in_file_tests(f)) or [own]
+
+
+def charmc_module_path(name: str) -> str | None:
+    """`tools.debpkg` -> `charmc/src/tools/debpkg.charmi` when that file exists, else None."""
+    if not BARE_NAME.match(name) or name.startswith(("std.", "pkg.", "tests.")):
+        return None
+    path = "charmc/src/" + name.replace(".", "/") + ".charmi"
+    return path if os.path.isfile(os.path.join(ROOT, path)) else None
 
 
 PKG_DIR = "pkg"
@@ -357,8 +384,14 @@ def split_test_targets(argv: list[str]) -> dict[str, list[str]]:
             value = next(args, None)
             if value is None:
                 raise TestModuleError("x test: -k needs a pattern")
-            patterns.append(value)
             following_k = True
+            if (path := charmc_module_path(value)):
+                groups.setdefault(KIND_CHARMC, []).append(path)
+            else:
+                patterns.append(value)
+            continue
+        if (path := charmc_module_path(arg)) and not names_a_test_module(arg):
+            groups.setdefault(KIND_CHARMC, []).append(path)  # `tools.debpkg`, `-k tools.debpkg` too
             continue
         kind = target_kind(arg)
         if following_k and kind == KIND_CORPUS and not arg.startswith("-"):
@@ -405,18 +438,13 @@ def unmatched_targets(groups: dict[str, list[str]]) -> list[str]:
                     continue  # a package directory: charmc test finds its blocks
             elif kind == KIND_STD:
                 try:
-                    [path] = std_module_files([arg])
+                    path = std_module_files([arg])[0]
                 except TestModuleError:
                     unmatched.append(arg)  # no such std module: it selects no test
                     continue
             else:
                 path = arg
-            try:
-                with open(os.path.join(ROOT, path), encoding="utf-8") as f:
-                    has_tests = IN_FILE_TEST.search(f.read()) is not None
-            except OSError:
-                has_tests = True  # charmc reports the missing file
-            if not has_tests:
+            if not has_in_file_tests(path):
                 unmatched.append(arg)
     return unmatched
 
