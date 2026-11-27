@@ -1,0 +1,179 @@
+// std.http.param: route path parameter storage, typed parsing (`Request.param_as`), and
+// structural detection of single-row containers (`OneRow`, `?T`) for `Response.json`.
+
+import std.collections.List
+import std.embed
+import std.fs.path.extension
+import std.http.parse
+import std.http.status
+import std.mem
+import std.meta.text
+import std.str
+
+/// The most `{name}` segments a route can have.
+pub const MAX_PARAMS: usize = 8
+
+/// One path parameter: the route's `{name}` and the request path's segment (raw, not percent-decoded).
+pub const Param = struct {
+    pub name: []u8,
+    pub value: []u8,
+}
+
+/// The path parameters a route matched.
+pub(package) const Params = struct {
+    list: [8]Param,
+    pub(package) mut len: usize,
+
+    pub(package) fn none() Params { Params { list: [Param { name: "", value: "" }] ** 8, len: 0 } }
+
+    pub(package) fn push(self: &mut Self, name: []u8, value: []u8) bool {
+        if self.len >= MAX_PARAMS { return false }
+        self.list[self.len] = Param { name: name, value: value }
+        self.len +%= 1
+        true
+    }
+
+    pub(package) fn get(self: &Self, name: []u8) ?[]u8 {
+        for k in 0..self.len {
+            let p = self.list.get(k) ?? return None
+            if p.name == name { return Some(p.value) }
+        }
+        None
+    }
+}
+
+/// Parses a raw path parameter `raw` into `T`; returns `None` when `raw` is not a valid `T`.
+pub(package) fn parse_as(comptime T: type, raw: []u8) ?T {
+    comptime if T == []u8 {
+        Some(raw)
+    } else if T == bool {
+        str.parse_bool(raw)
+    } else if T.kind_of == .Int {
+        str.parse_t(T, raw, 10)
+    } else if T == f64 {
+        str.parse_f64(raw)
+    } else if T == f32 {
+        str.parse_f32(raw)
+    } else if T.has("parse") {
+        T.parse(raw)
+    } else {
+        @compile_error(
+            "Request.param_as: unsupported type (expected integer, float, bool, []u8, or a type with `parse([]u8) ?Self`)",
+        )
+    }
+}
+
+/// True when `T` is `std.db.orm.OneRow(R)` (or a compatible single-row container declaring
+/// `pub const ORM_ONE_ROW = true` alongside `get`, `is_some`, `is_none`, `take`).  Checked by
+/// marker so `std.http` does not import `std.db` and adding a field to `OneRow` cannot break it.
+pub(package) fn is_one_row(comptime T: type) bool {
+    comptime if T.kind_of == .Struct {
+        T.linear and
+            not T.has("to_json") and
+            T.has("ORM_ONE_ROW") and
+            T.has("get") and
+            T.has("is_some") and
+            T.has("is_none") and
+            T.has("take")
+    } else {
+        false
+    }
+}
+
+/// True when `T` is an optional type `?U`.
+pub(package) fn is_option(comptime T: type) bool {
+    comptime if T.kind_of == .Enum {
+        let n = text.name(T)
+        return n.len > 0 and n[0] == b'?'
+    }
+    false
+}
+
+/// True when `e`'s ETag appears in an `If-None-Match` header list (or `*`).
+pub(package) fn etag_listed(e: &embed.Entry, list: []u8) bool {
+    var rest = list
+    loop {
+        let comma = mem.index_of(rest, b',')
+        let tag = parse.trim_ows(rest.slice(0, comma ?? rest.len) ?? "")
+        if tag == "*" or e.etag_matches(tag) { return true }
+        let Some(c) = comma else { return false }
+        rest = rest.slice(c +% 1, rest.len) ?? ""
+    }
+}
+
+/// Content types by extension, for embedded files.
+pub(package) fn content_type_of(path: []u8) []u8 {
+    match extension(path) ?? "" {
+        "html" => "text/html; charset=utf-8",
+        "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "txt" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Whether `name` is a framing header managed by the HTTP server (`Content-Length`,
+/// `Transfer-Encoding`, `Connection`).
+pub(package) fn reserved_field(name: []u8) bool {
+    parse.eq_ignore_case(name, "content-length") or
+        parse.eq_ignore_case(name, "transfer-encoding") or
+        parse.eq_ignore_case(name, "connection")
+}
+
+/// Whether the rendered `Name: value\r\n` lines `fields` carry a field called `name` (case-insensitive).
+pub(package) fn has_field(fields: []u8, name: []u8) bool {
+    var rest = fields
+    loop {
+        if rest.len == 0 { return false }
+        let eol = mem.index_of_slice(u8, rest, "\r\n") ?? rest.len
+        let line = rest.slice(0, eol) ?? ""
+        let colon = mem.index_of(line, b':') ?? line.len
+        if parse.eq_ignore_case(line.slice(0, colon) ?? "", name) { return true }
+        rest = rest.slice(eol +% 2, rest.len) ?? ""
+    }
+}
+
+/// Renders an HTTP/1.1 response head (status line, headers, nosniff default, framing) into `out`.
+pub(package) fn render_head_into(
+    out: &mut List(u8),
+    code: u16,
+    fields: []u8,
+    length: ?usize,
+    keep_alive: bool,
+) mem.AllocError!void {
+    out.extend_from_slice("HTTP/1.1 ")?
+    parse.push_decimal(out, code as usize)?
+    out.push(b' ')?
+    out.extend_from_slice(status.reason(code))?
+    out.extend_from_slice("\r\n")?
+    out.extend_from_slice(fields)?
+    if not has_field(fields, "x-content-type-options") {
+        out.extend_from_slice("X-Content-Type-Options: nosniff\r\n")?
+    }
+    let no_body = code < 200 or code == 204 or code == 304
+    if not no_body {
+        match length {
+            Some(n) => {
+                out.extend_from_slice("Content-Length: ")?
+                parse.push_decimal(out, n)?
+                out.extend_from_slice("\r\n")?
+            },
+            None => out.extend_from_slice("Transfer-Encoding: chunked\r\n")?,
+        }
+    }
+    if not keep_alive { out.extend_from_slice("Connection: close\r\n")? }
+    out.extend_from_slice("\r\n")
+}

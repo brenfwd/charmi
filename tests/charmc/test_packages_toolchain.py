@@ -337,6 +337,41 @@ class LockAndDisplayTests(ToolchainCase):
         self.assertEqual(self.lock_toolchain(app), now)
         self.assertNotIn("toolchain moved", self.charmi("check", cwd=app).stderr)
 
+    def package(self, app: str) -> subprocess.CompletedProcess:
+        return self.charmi("package", "--target", "x86_64-linux", cwd=app)
+
+    def versioned_app(self) -> str:
+        app = self.app('web = "toolchain"\n')
+        manifest = os.path.join(app, "charmi.toml")
+        self.write(manifest, self.read(manifest).replace('name = "app"', 'name = "app"\nversion = "1.0.0"'))
+        self.write(os.path.join(app, "LICENSE"), "MIT\n")
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        return app
+
+    def test_package_refuses_a_lock_from_another_toolchain_and_build_only_notes_it(self) -> None:
+        app = self.versioned_app()
+        now = self.lock_toolchain(app)
+        lock = os.path.join(app, "charmi.lock")
+        self.write(lock, self.read(lock).replace(now, "000000000000"))
+        r = self.package(app)
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn("charmi.lock records `web` from toolchain 000000000000", r.stderr)
+        self.assertIn(f"but this charmc is {now}", r.stderr)
+        self.assertIn("`charmi update web` records this toolchain in charmi.lock", r.stderr)
+        self.assertIn("or package with charmc 000000000000", r.stderr)
+        self.assertEqual(self.charmi("build", cwd=app).returncode, 0)
+        self.write(lock, self.read(lock).replace("000000000000", now))
+        ok = self.package(app)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_package_refuses_a_legacy_path_lock_entry(self) -> None:
+        app = self.versioned_app()
+        lock = os.path.join(app, "charmi.lock")
+        self.write(lock, self.read(lock).replace('source = "toolchain"', 'source = "path+../pkg/web"'))
+        r = self.package(app)
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn("`charmi update web` records this toolchain in charmi.lock", r.stderr)
+
     def test_an_old_path_lock_entry_and_a_stale_id_are_noted_and_a_current_lock_is_quiet(self) -> None:
         app = self.app('web = "toolchain"\n')
         self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)

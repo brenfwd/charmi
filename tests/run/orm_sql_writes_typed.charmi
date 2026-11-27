@@ -1,0 +1,117 @@
+// std.db.orm's writes on the tree (docs/design/sql-compiler.md, unit 4): INSERT, UPDATE, DELETE, upsert and
+// RETURNING are resolved and typed like a SELECT, so the constructs the degraded path only rendered (a target's
+// alias, `SET (a, b) = ..`, several ON CONFLICT clauses) may also hold the forms that need types (`$p ?? e`,
+// `IN $list`).  The first statement is fridgie's due_now (UPDATE .. FROM a subquery, RETURNING the target's
+// column by its table's name).  The expected rows are Python sqlite3's run of the same SQL.
+// expect-output:
+// due [{"login":"ada"}]
+// patched 1
+// forecasts [{"login":"ada","enabled":true,"at_time":"07:30","days":2,"utc_offset":60,"last_sent_on":"2026-11-26"},{"login":"bob","enabled":true,"at_time":"08:00","days":5,"utc_offset":0,"last_sent_on":null}]
+// upsert 1
+// row 0
+// copied [{"login":"cy","days":4}]
+// off 2
+// gone [{"login":"cy","enabled":false,"at_time":"09:15","days":4,"utc_offset":0,"last_sent_on":null}]
+import std.db.orm
+import std.db.sqlite
+import std.env.Env
+import std.json
+import std.str.String
+
+pub const Forecast = struct {
+    @orm.primary_key pub login: []u8,
+    @orm.default("1") pub enabled: bool,
+    @orm.default("'08:00'") pub at_time: []u8,
+    @orm.default("2") pub days: i64,
+    @orm.default("0") pub utc_offset: i64,
+    pub last_sent_on: ?[]u8,
+}
+pub const Schema = struct { pub forecasts: Forecast }
+pub const Db = orm.Database(Schema, sqlite.Driver)
+pub const SEED =
+    \\INSERT INTO forecasts (login, at_time, utc_offset) VALUES ('ada', '07:30', 60), ('bob', '23:00', 0);
+
+const LATE_MINUTES: i64 = 30
+
+const Due = struct { pub login: String }
+const Row = struct {
+    pub login: String,
+    pub enabled: bool,
+    pub at_time: String,
+    pub days: i64,
+    pub utc_offset: i64,
+    pub last_sent_on: ?String,
+}
+const Copied = struct { pub login: String, pub days: i64 }
+const Patch = struct { pub days: ?i64, pub at: ?[]u8 }
+
+fn show(comptime R: type, env: &Env, name: []u8, rows: &orm.Rows(R)) !void {
+    defer let text = json.to_bytes(orm.Rows(R), env.allocator(), rows)?
+    env.println("{} {}", name, text.as_slice())
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var d = Db.open(env.allocator(), ":memory:")?
+    defer d.close()
+    d.create_tables()?
+    d.exec_sql(SEED)?
+    let now: []u8 = "2026-11-26 06:45:00"
+    {
+        defer let rows = d.query_as(Due, {
+            UPDATE forecasts SET last_sent_on = date(s.slot)
+            FROM (
+                SELECT login, local_now,
+                       CASE WHEN time(local_now) >= at_time || ":00" THEN date(local_now) ELSE date(local_now, "-1 day") END
+                       || " " || at_time AS slot
+                FROM (SELECT login, at_time, datetime($now, printf("%+d minutes", utc_offset)) AS local_now FROM forecasts)
+            ) AS s
+            WHERE s.login = forecasts.login AND enabled
+              AND CAST((julianday(s.local_now) - julianday(s.slot)) * 1440 AS INTEGER) <= $LATE_MINUTES
+              AND (last_sent_on IS NULL OR last_sent_on < date(s.slot))
+            RETURNING forecasts.login AS login
+        })?
+        show(Due, &env, "due", &rows)?
+    }
+    {
+        // A target's alias with a partial update: `$patch.days` is a `?i64`, None keeps the column.
+        let patch = Patch { days: Some(5), at: None }
+        let n = d.exec {
+            UPDATE forecasts AS f SET days = $patch.days ?? f.days, at_time = $patch.at ?? at_time
+            WHERE f.login = $("bob")
+        }?
+        env.println("patched {}", n)
+        d.exec { UPDATE forecasts SET (at_time, enabled) = ("08:00", TRUE) WHERE login = "bob" }?
+        defer let rows = d.query_as(Row, { SELECT * FROM forecasts ORDER BY login })?
+        show(Row, &env, "forecasts", &rows)?
+    }
+    {
+        // Two ON CONFLICT clauses; `excluded` is the refused row.
+        let n = d.exec {
+            INSERT INTO forecasts AS f (login, at_time) VALUES ("ada", "06:00"), ("cy", "09:15")
+            ON CONFLICT (login) DO UPDATE SET at_time = excluded.at_time WHERE f.enabled AND f.login = "nobody"
+            ON CONFLICT DO NOTHING
+        }?
+        env.println("upsert {}", n)
+        let row = d.exec { INSERT OR IGNORE INTO forecasts (login) SELECT $("dee") WHERE FALSE }?
+        env.println("row {}", row)
+    }
+    {
+        let days: i64 = 4
+        d.exec { WITH c AS (SELECT $days AS d) UPDATE forecasts SET days = coalesce((SELECT d FROM c), days) WHERE login = "cy" }?
+        defer let rows = d.query_as(
+            Copied,
+            { SELECT login, days FROM forecasts WHERE login = "cy" },
+        )?
+        show(Copied, &env, "copied", &rows)?
+    }
+    {
+        let logins: [][]u8 = &["ada", "bob"]
+        let n = d.exec { DELETE FROM forecasts AS f WHERE f.login IN $logins }?
+        env.println("off {}", n)
+        defer let rows = d.query_as(Row, { UPDATE forecasts SET enabled = FALSE RETURNING * })?
+        show(Row, &env, "gone", &rows)?
+    }
+    Ok()
+}

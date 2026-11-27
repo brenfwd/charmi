@@ -1,0 +1,281 @@
+// std.db.sql.lex: a statement macro's Charmi tokens as SQL tokens (std.db.sql, docs/design/sql-compiler.md).
+//
+// The statement is written in Charmi's token syntax (`db.query { SELECT .. }`): Charmi's lexer has already split
+// it, and parentheses arrive as groups.  `tokens` flattens them into one array the SQL parser walks, `End` last.
+// Charmi spellings stay as the lexer made them: `->>` is `->` then `>`, `||` two `|`, `<>` a `<` then `>`; the
+// parser joins adjacent ones.  Everything here runs at compile time.
+
+import std.mem
+import std.meta.text
+
+/// A token of the query, flattened: a `( .. )` group becomes `Open`, its tokens, `Close`.
+pub const Tk = enum { Word, Int, Real, Str, Punct, Open, Close, End }
+
+pub const Tok = struct {
+    pub k: Tk,
+    pub text: []u8,
+    /// `text` in upper case, for keywords (SQL keywords ignore case).
+    pub up: []u8,
+    pub span: Span,
+    /// The token as the caller wrote it, so a `$name` parameter can hand its code on.
+    pub tree: TokenTree,
+}
+
+/// The tokens of `q` (parentheses become `Open` / `Close`), `End` last: `count + 1` of them.  An empty
+/// statement, a character literal, a non-parenthesis group and an SQL `--` comment are errors at their token.
+pub fn tokens(q: Tokens) []Tok {
+    {
+        let _ = q.get(0)
+            ?? fail_at(q.span(), "an empty query", "write the statement: `SELECT .. FROM ..`")
+        // Only a parameter's tokens are kept (`tree`); every other token holds this small one.
+        let blank = quote { _ }.get(0) ?? fail_at(q.span(), "an empty query", "")
+        let n = count_tokens(q)
+        let cells = @comptime_alloc(Tok, n + 1)
+        let _ = write_tokens(cells, 0, q, blank)
+        // SAFETY: `write_tokens` wrote cells 0 .. n, this cell n.
+        unsafe {
+            *cells.add(n) = Tok {
+                k: Tk.End,
+                text: "",
+                up: "",
+                span: (*cells.add(n - 1)).span,
+                tree: blank
+            }
+        }
+        let toks = unsafe { @comptime_slice(cells, n + 1) }  // SAFETY: cells 0 ..= n are written
+        reject_line_comments(toks)
+        toks
+    }
+}
+
+fn fail_at(at: Span, msg: []u8, help: []u8) never { @compile_error_at(at, msg, help) }
+
+/// The number of tokens `write_tokens` makes of `q`: a group is its tokens and two more.
+fn count_tokens(q: Tokens) usize {
+    var n: usize = 0
+    for t in q {
+        n += match t { .Token(_) => 1, .Group(g) => count_tokens(g.tokens) + 2 }
+    }
+    n
+}
+
+/// The SQL token kind of a Charmi token; a character literal is refused (SQL text is a Charmi string).
+fn token_kind(tok: Token) Tk {
+    match tok.kind {
+        .Ident | .Keyword => Tk.Word,
+        .Int => Tk.Int,
+        .Float => Tk.Real,
+        .Str => Tk.Str,
+        .Char => fail_at(
+            tok.span,
+            "SQL text is written in double quotes here",
+            "write `\"text\"` (a Charmi string); it becomes SQL's 'text'",
+        ),
+        _ => Tk.Punct,
+    }
+}
+
+/// Writes the tokens of `q` from cell `first` of `cells` (`count_tokens(q)` of them); the next free cell.
+fn write_tokens(cells: *mut Tok, first: usize, q: Tokens, blank: TokenTree) usize {
+    var k = first
+    for t in q {
+        match t {
+            .Token(tok) => {
+                let kind = token_kind(tok)
+                let up = if kind == Tk.Word { upper(tok.text) } else { tok.text }
+                // SAFETY: `k` < `count_tokens` of the whole query, the cells `tokens` allocated.
+                unsafe {
+                    *cells.add(k) = Tok { k: kind, text: tok.text, up: up, span: tok.span, tree: t }
+                }
+                k += 1
+            },
+            .Group(g) => {
+                if not (g.delim is .Paren) {
+                    fail_at(g.span, "SQL groups use parentheses", "write `( .. )`")
+                }
+                // `$( expr )` hands the group on; any other group's tokens are read one by one.
+                // SAFETY: cell `k - 1` is written (this function writes cells in order).
+                let after_dollar = k > 0 and is_punct(unsafe { *cells.add(k - 1) }, "$")
+                let open = Tok {
+                    k: Tk.Open,
+                    text: "(",
+                    up: "(",
+                    span: g.span,
+                    tree: if after_dollar { t } else { blank }
+                }
+                unsafe { *cells.add(k) = open }  // SAFETY: as above
+                k = write_tokens(cells, k + 1, g.tokens, blank)
+                // SAFETY: as above
+                unsafe {
+                    *cells.add(k) = Tok {
+                        k: Tk.Close,
+                        text: ")",
+                        up: ")",
+                        span: g.span,
+                        tree: blank
+                    }
+                }
+                k += 1
+            },
+        }
+    }
+    k
+}
+
+/// `b` follows `a` with nothing between: the same line, at the column `a` ends.
+pub fn adjacent(a: Tok, b: Tok) bool {
+    a.span.line == b.span.line and b.span.col as usize == a.span.col as usize + a.text.len
+}
+
+/// SQL's `-- comment` is not supported: Charmi's lexer already reads `//` comments, so one spelling is enough, and
+/// `a--b` would otherwise silently drop the rest of the line in SQL but mean `a - -b` here.
+fn reject_line_comments(toks: []Tok) {
+    for i in 0..toks.len - 1 {
+        let a = toks[i]
+        let double = is_punct(a, "--") or
+            is_punct(a, "-") and is_punct(toks[i + 1], "-") and adjacent(a, toks[i + 1])
+        if double {
+            fail_at(
+                a.span,
+                "SQL `--` comments are not supported",
+                "write the comment with `//`, or put a space between the minus signs: `a - -b`",
+            )
+        }
+    }
+}
+
+/// The SQL operator Charmi's lexer splits in two at `toks[i]`: `<>` (`<` `>`), `||` (`|` `|`) or `->>` (`->`
+/// `>`), when the second token follows with nothing between; else "".
+pub fn split_op(toks: []Tok, i: usize) []u8 {
+    if i + 1 >= toks.len or not adjacent(toks[i], toks[i + 1]) { return "" }
+    let a = toks[i]
+    let b = toks[i + 1]
+    if is_punct(a, "<") and is_punct(b, ">") { return "<>" }
+    if is_punct(a, "|") and is_punct(b, "|") { return "||" }
+    if is_punct(a, "->") and is_punct(b, ">") { return "->>" }
+    ""
+}
+
+/// The index past the `( .. )` group that opens at `toks[open]`, nested groups included.
+pub fn group_end(toks: []Tok, open: usize) usize {
+    var depth: usize = 0
+    var i = open
+    loop {
+        if toks[i].k == Tk.Open { depth += 1 }
+        if toks[i].k == Tk.Close { depth -= 1 }
+        i += 1
+        if depth == 0 { return i }
+    }
+}
+
+pub fn is_word(t: Tok, w: []u8) bool { t.k == Tk.Word and mem.eql(t.up, w) }
+
+pub fn is_punct(t: Tok, s: []u8) bool { t.k == Tk.Punct and mem.eql(t.text, s) }
+
+/// The token for a message: `` `text` ``, or "the end of the statement".
+pub fn describe_tok(t: Tok) []u8 {
+    if t.k == Tk.End {
+        "the end of the statement"
+    } else {
+        text.concat("`", text.concat(t.text, "`"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names: case, comparison, did-you-mean
+
+pub fn ascii_char(comptime c: u8) []u8 {
+    comptime {
+        let table =
+            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        if c < 32 or c > 126 { "?" } else { table[(c - 32) as usize..(c - 31) as usize] }
+    }
+}
+
+fn upper_byte(b: u8) u8 { if b >= b'a' and b <= b'z' { b - 32 } else { b } }
+
+fn lower_byte(b: u8) u8 { if b >= b'A' and b <= b'Z' { b + 32 } else { b } }
+
+pub fn upper(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for b in s { out = text.concat(out, ascii_char(upper_byte(b))) }
+        out
+    }
+}
+
+pub fn lower(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for b in s { out = text.concat(out, ascii_char(lower_byte(b))) }
+        out
+    }
+}
+
+/// SQL names ignore case: `Users.Name` is `users.name`.
+pub fn same_name(comptime a: []u8, comptime b: []u8) bool {
+    comptime {
+        var same = a.len == b.len
+        var i: usize = 0
+        while same and i < a.len {
+            same = upper_byte(a[i]) == upper_byte(b[i])
+            i += 1
+        }
+        same
+    }
+}
+
+/// The edit distance of `a` and `b` (for did-you-mean), capped at 3.
+pub fn distance(comptime a: []u8, comptime b: []u8) usize {
+    comptime {
+        if a.len > 24 or b.len > 24 { return 3 }
+        var prev: [25]usize = [0usize] ** 25
+        var cur: [25]usize = [0usize] ** 25
+        for j in 0..b.len + 1 { prev[j] = j }
+        for i in 1..a.len + 1 {
+            cur[0] = i
+            for j in 1..b.len + 1 {
+                let same = upper_byte(a[i - 1]) == upper_byte(b[j - 1])
+                let sub = prev[j - 1] + (if same { 0usize } else { 1usize })
+                let del = prev[j] + 1
+                let ins = cur[j - 1] + 1
+                cur[j] = if sub <= del and sub <= ins {
+                    sub
+                } else if del <= ins {
+                    del
+                } else {
+                    ins
+                }
+            }
+            prev = cur
+        }
+        if prev[b.len] > 3 { 3 } else { prev[b.len] }
+    }
+}
+
+/// The help for an unknown name: `did you mean `x`?` for the closest of `names`, else the names.
+pub fn did_you_mean(comptime wrong: []u8, comptime names: [][]u8) []u8 {
+    comptime {
+        var best: []u8 = ""
+        var best_d: usize = 3
+        for n in names {
+            let d = distance(wrong, n)
+            if d < best_d {
+                best = n
+                best_d = d
+            }
+        }
+        if best.len > 0 { return text.concat("did you mean `", text.concat(best, "`?")) }
+        if names.len == 0 { return "nothing of that kind is in scope here" }
+        var all: []u8 = "the names here are "
+        for (i, n) in names.enumerate() {
+            if i < 12 {
+                all = text.concat(
+                    all,
+                    text.concat(if i == 0 { "`" } else { ", `" }, text.concat(n, "`")),
+                )
+            }
+        }
+        all
+    }
+}
