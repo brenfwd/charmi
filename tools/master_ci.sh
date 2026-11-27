@@ -153,9 +153,16 @@ queue_waiting() {
 # machine with the queue's gates at low priority (MASTER_CI_CPU_WEIGHT, fewer jobs, fewer charmc-slot slots; below).
 # 2026-11-27: holding gate.lock for the 50-70 min full tier made a fast gate wait 45+ min.  It is the safety net for
 # fast-path landings, so it still must not starve (2026-11-25: 4 h waiting): it never waits for anything.
+# (no command substitution: the flocks must stay in this shell) With SHA (the red master a bisect is for) the wait ends,
+# returning 1 with SLOT_NOTE set, once SHA is superseded (superseded: a fix is queued, a newer master waits for its
+# run, master is GREEN) or after MASTER_CI_SLOT_WAIT_MAX seconds (2026-11-27: 3.5 h waiting for an idle queue while
+# the fixed masters were never run).  The caller then skips the bisect; the newest master runs next (`exec "$0"`).
+SLOT_WAIT_MAX=${MASTER_CI_SLOT_WAIT_MAX:-1800}
+SLOT_NOTE=""
 take_slots() {
     [ "$1" = run ] && return 0
     exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
+    waited=0
     while :; do
         if [ -z "$(blocking "$1")" ] && ! queue_waiting && flock -n 9; then
             if flock -n 6; then
@@ -166,6 +173,11 @@ take_slots() {
             flock -u 9
         fi
         sleep 30
+        waited=$((waited + 30))
+        [ -n "$2" ] || continue
+        SLOT_NOTE=$(superseded "$2"); [ $? -eq 1 ] || return 1
+        SLOT_NOTE=""
+        [ "$waited" -lt "$SLOT_WAIT_MAX" ] || { SLOT_NOTE="no idle queue after $waited s"; return 1; }
     done
 }
 release_slots() { flock -u 6 2>/dev/null; flock -u 9 2>/dev/null; return 0; }
@@ -192,21 +204,31 @@ fix_queued() {
     done
     return 1
 }
-# bisect_stop SHA: prints why the bisect of SHA should end and returns 0, or returns 1.  A fix is queued (the bisect
-# is useless: the fix lands first); master is GREEN again; a newer master without a verdict exists (it runs first and
-# its bisect covers the range), at most MASTER_CI_DEFER_MAX times in a row (`deferred`) so a master that moves
-# every hour cannot prevent every bisect.
-BISECT_DEFER_MAX=${MASTER_CI_DEFER_MAX:-2}
-bisect_stop() {
-    if lane=$(fix_queued "$1"); then echo "stopped: fix queued ($lane)"; return 0; fi
+# superseded SHA: why a bisect of SHA is useless, printed.  Returns 0 for a fix queued (it lands first) or master GREEN
+# again, 2 for a newer master without a verdict (it runs first and its bisect covers the range), 1 for nothing.
+superseded() {
+    if lane=$(fix_queued "$1"); then echo "fix queued ($lane)"; return 0; fi
     next=$(newest) && record_if_gated "$next" > /dev/null || return 1
     [ "$next" != "$1" ] || return 1
-    if grep -q " GREEN$" "$O/$next.out" 2>/dev/null; then echo "stopped: master is GREEN again at $next"; return 0; fi
+    if grep -q " GREEN$" "$O/$next.out" 2>/dev/null; then echo "master is GREEN again at $next"; return 0; fi
     [ ! -e "$O/$next.out" ] || return 1
-    n=$(cat "$O/deferred" 2>/dev/null || echo 0)
-    [ "$n" -lt "$BISECT_DEFER_MAX" ] || return 1
-    echo $((n + 1)) > "$O/deferred"
-    echo "stopped: newer master $(echo "$next" | cut -c1-9): running it first"
+    echo "newer master $(echo "$next" | cut -c1-9): running it first"
+    return 2
+}
+# bisect_stop SHA: prints why the bisect of SHA should end and returns 0, or returns 1: superseded, but a newer master
+# defers it at most MASTER_CI_DEFER_MAX times in a row (`deferred`) so a master that moves every hour cannot prevent
+# every bisect.
+BISECT_DEFER_MAX=${MASTER_CI_DEFER_MAX:-2}
+bisect_stop() {
+    reason=$(superseded "$1"); rc=$?
+    case $rc in
+        0) echo "stopped: $reason"; return 0 ;;
+        2) n=$(cat "$O/deferred" 2>/dev/null || echo 0)
+           [ "$n" -lt "$BISECT_DEFER_MAX" ] || return 1
+           echo $((n + 1)) > "$O/deferred"
+           echo "stopped: $reason"; return 0 ;;
+    esac
+    return 1
 }
 
 trap 'rm -f "$O/running" "$O/waiting"' EXIT
@@ -462,7 +484,10 @@ else
         bisect_note="${ci_note:-only the HEAD build or the interpreter audit failed}: no bisect"
     else
         [ -z "$ci_note" ] || bisect_note="$ci_note; the bisect covers the other failures only"
-        take_slots bisect
+        if ! take_slots bisect "$sha"; then
+            bisect_note="no bisect: $SLOT_NOTE; the newest master runs next"
+            echo "master-ci: $bisect_note"
+        else
         echo "$sha bisect $(date -u +%FT%TZ)" > "$O/running"
         steps=0
         stopped=""
@@ -511,6 +536,7 @@ else
             [ -n "$who" ] || who=$(git -C "$R" log -1 --format=%an "$culprit" | tr ' ' '-')
             stage=$(echo "$fail" | awk '{print $1}')
             echo "$culprit $who $stage $(first_test "$cl")" > "$O/culprit"
+        fi
         fi
     fi
     line="$sha RED $fail${culprit:+ culprit $culprit}"
