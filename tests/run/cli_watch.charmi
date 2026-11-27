@@ -7,6 +7,7 @@
 // parsed_config_path=ok
 // owned_argv_and_guard=ok
 // concurrent_non_sync_alloc=ok
+// reload_while_guard_held=ok
 // secret_reload=ok
 // all=ok
 
@@ -656,6 +657,69 @@ fn test_concurrent_non_sync_alloc(env: &Env, alloc: Allocator, root: []u8) !void
     Ok()
 }
 
+// 8b. A guard held across concurrent reloads keeps its snapshot (shared allocator, reload
+//     frees nothing the guard uses); a read after the reloads sees the last file.
+fn test_reload_while_guard_held(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    var cfg_path = path_in(alloc, root, "guard_held.toml")?
+    defer cfg_path.deinit()
+    fs_cap.write_file(cfg_path.as_bytes(), "port = 8200\nmax_req = 10\n")?
+
+    var backing_buf: [524288]u8 = [0u8] ** 524288
+    let fb = heap.FixedBuffer.init(&mut backing_buf)
+    let words: [1][]u8 = ["app"]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+    let live = match cli.try_watch(Config, fs_cap, fb.allocator(), argv, cfg_path.as_bytes()) {
+        Ok(l) => l,
+        Err(_) => fail_e(env, "guard_held live init failed"),
+    }
+    defer live.deinit()
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let live_ref = &live
+    let path = cfg_path.as_bytes()
+    let h1 = match sched.spawn(65536, fn |live_ref, env| () {
+        let g = live_ref.read()
+        let seen = g.get().port
+        var i: usize = 0
+        while i < 8 {
+            fiber.yield_now()
+            if g.get().port != seen { fail_e(env, "held guard changed under reload") }
+            i +%= 1
+        }
+        g.deinit()
+    }) {
+        Ok(h) => h,
+        Err(_) => fail_e(env, "spawn holder fiber failed"),
+    }
+    let h2 = match sched.spawn(65536, fn |live_ref, env, path| () {
+        var i: u16 = 0
+        while i < 8 {
+            let _ = env.fs().write_file(path, "port = 8201\nmax_req = 10\n")
+            let _ = live_ref.reload(env)
+            fiber.yield_now()
+            i +%= 1
+        }
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            h1.join()
+            sched.close()
+            fail_e(env, "spawn reloader fiber failed")
+        },
+    }
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+    let g = live.read()
+    if g.get().port != 8201 { fail_e(env, "read after reloads missed the last file") }
+    g.deinit()
+    let _ = fs_cap.remove_file(cfg_path.as_bytes())
+    Ok()
+}
+
 // 9. M-1 regression: reloading a config with `cli.Secret` rotates cleanly and
 //    wipes the old snapshot arena on release.
 fn test_secret_reload(env: &Env, alloc: Allocator, root: []u8) !void {
@@ -721,6 +785,9 @@ pub fn main(env: Env) !void {
 
     test_concurrent_non_sync_alloc(&env, alloc, root.as_bytes())?
     let _ = io.println(&mut env.stdout(), "concurrent_non_sync_alloc=ok")
+
+    test_reload_while_guard_held(&env, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "reload_while_guard_held=ok")
 
     test_secret_reload(&env, alloc, root.as_bytes())?
     let _ = io.println(&mut env.stdout(), "secret_reload=ok")
