@@ -13,6 +13,10 @@ import checkers.borrow_fn.clear_local
 import checkers.borrow_fn.copy_state
 import checkers.borrow_fn.escape.holds_in
 import checkers.borrow_fn.held
+import checkers.borrow_fn.help.conflict_help
+import checkers.borrow_fn.help.group_outlive_help
+import checkers.borrow_fn.help.outlive_help
+import checkers.borrow_fn.help.stored_help
 import checkers.borrow_fn.hholder
 import checkers.borrow_fn.hloan
 import checkers.borrow_fn.hlocal
@@ -507,6 +511,26 @@ fn conflict_code(k: &Fc, c: &Cir, ts: &mut Types, kind: u8, place: Place, l: Loa
     Ok(code)
 }
 
+/// Some live loan other than `skip` borrows (or may borrow) the pointee of the pointer `place`.
+fn has_other_loan_behind(
+    k: &Fc,
+    c: &Cir,
+    place: Place,
+    live_loans: []LoanId,
+    skip: LoanId,
+) Abort!bool {
+    for lid in live_loans {
+        if lid == skip { continue }
+        let l = loan(k, lid)?
+        // A parameter's pseudo-loan stands for the memory behind the parameter, which
+        // the pointer may alias.
+        let through_pointer = l.place.local == place.local and
+            borrow.behind_deref(c, place, l.place)
+        if through_pointer or l.param != NONE { return Ok(true) }
+    }
+    Ok(false)
+}
+
 fn check_access(
     k: &mut Fc,
     c: &Cir,
@@ -517,6 +541,24 @@ fn check_access(
     live_loans: []LoanId,
     span: ?Span,
     reserved: []LoanId,
+) Abort!void {
+    check_access_witnessed(k, c, ts, ds, place, kind0, live_loans, span, reserved, &[])
+}
+
+/// `check_access`; `witnesses` are the live loans held by a local other than the
+/// one being written, which decide whether overwriting a pointer behind a
+/// reserved borrow loses a conflict (`has_other_loan_behind`).
+fn check_access_witnessed(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    place: Place,
+    kind0: u8,
+    live_loans: []LoanId,
+    span: ?Span,
+    reserved: []LoanId,
+    witnesses: []LoanId,
 ) Abort!void {
     if live_loans.len == 0 { return Ok() }
     var kind = kind0
@@ -534,8 +576,11 @@ fn check_access(
         }
         if kind == borrow.WRITE and
             shas_loan(reserved, lid) and
-            borrow.behind_deref(c, place, l.place) {
-            // Overwriting the pointer erases the evidence the activation check needs.
+            borrow.behind_deref(c, place, l.place) and
+            has_other_loan_behind(k, c, place, witnesses, lid)? {
+            // Overwriting the pointer erases the evidence the activation check needs
+            // when another loan of the same pointee is live; with none, the reserved
+            // borrow keeps naming the old referent and the write is fine.
             return report_conflict(k, c, ts, ds, "B0001", kind, place, l, span)
         }
         if shas_loan(reserved, lid) and kind != borrow.MOVE { continue }
@@ -596,27 +641,6 @@ fn passes_temp(c: &Cir, call: &cir.Call, t: u32) bool {
         if a is Operand.Move(p) and p.proj.len == 0 and p.local.raw() == t { return true }
     }
     false
-}
-
-/// The generic fix for a conflict between an access of `kind` and the earlier
-/// borrow `l`: each says to finish with the earlier borrow first.
-fn conflict_help(kind: u8, loan_mut: bool) []u8 {
-    if kind == borrow.READ {
-        return "finish using the earlier mutable borrow before reading, or copy the value out first"
-    }
-    if kind == borrow.BORROW_MUT {
-        return "end the earlier borrow (its last use) before borrowing mutably again, or pass the same `&mut` along"
-    }
-    if kind == borrow.WRITE {
-        if loan_mut {
-            return "assign after the earlier borrow's last use, or write through that borrow"
-        }
-        return "assign after the earlier borrow's last use"
-    }
-    if kind == borrow.BORROW_SHARED {
-        return "finish using the earlier mutable borrow before borrowing again, or share one borrow"
-    }
-    "end the earlier borrow (its last use) before moving the value"
 }
 
 /// `conflict_help`, naming the line where the named local holding the earlier borrow `l` is last used after the
@@ -1239,6 +1263,14 @@ pub fn check_inst(
     Ok()
 }
 
+/// `holder` is the temporary of one of the reserved loans `ro`.
+fn holds_reservation(k: &Fc, ro: []LoanId, holder: Holder) Abort!bool {
+    for lid in ro {
+        if (loan(k, lid)?).origin == holder.raw() { return Ok(true) }
+    }
+    Ok(false)
+}
+
 fn check_dest(
     k: &mut Fc,
     c: &Cir,
@@ -1256,7 +1288,14 @@ fn check_dest(
     ro.clear()
     loans_of(h, after, skip, lo)?
     reserved_loans(k, h, after, skip, &lo, ro)?
-    check_access(k, c, ts, ds, dest, borrow.WRITE, &lo, span, &ro)
+    defer var witnesses = List(LoanId).init(k.alloc)
+    for x in h {
+        let holder = hholder(x)
+        if is_outside(holder) or holder.raw() == skip or not shas(after, holder.raw()) { continue }
+        if holds_reservation(k, ro.as_slice(), holder)? { continue }
+        sadd_loan(&mut witnesses, hloan(x))?
+    }
+    check_access_witnessed(k, c, ts, ds, dest, borrow.WRITE, &lo, span, &ro, witnesses.as_slice())
 }
 
 fn check_inst_in(
@@ -1396,43 +1435,6 @@ fn check_inst_in(
         },
         _ => Ok(),
     }
-}
-
-/// B0101's help when the borrow was stored in memory that outlives the
-/// function: the dying local cannot outlive memory it does not know,
-/// so the stored value must own it instead (decisions stored-borrow-help:
-/// examples/minecraft's doorbell).
-fn stored_help(ds: &mut Diagnostics, name: Text) Abort!Text {
-    let m = ds.mark()
-    ds.push("store an owner instead of a borrow: put ")?
-    ds.push_text(name)?
-    ds.push(
-        " in a `std.sync.Shared` and store a `clone()` of the handle (the last handle frees it), or declare it where it outlives that memory",
-    )?
-    Ok(ds.since(m))
-}
-
-/// B0101's help: move the dying local out, so it outlives every value that
-/// may still hold its borrow.
-fn outlive_help(ds: &mut Diagnostics, name: Text) Abort!Text {
-    let m = ds.mark()
-    ds.push("declare ")?
-    ds.push_text(name)?
-    ds.push(
-        " in an outer scope, so that it lives as long as every value that may still hold this borrow",
-    )?
-    Ok(ds.since(m))
-}
-
-/// B0101's help for a borrow a scope's thread holds (`thread.scope`, `fiber.scope`): the local must outlive the scope.
-fn group_outlive_help(ds: &mut Diagnostics, name: Text) Abort!Text {
-    let m = ds.mark()
-    ds.push("declare ")?
-    ds.push_text(name)?
-    ds.push(
-        " before the `scope` call and capture it in the body (`fn |&x| (g) { .. }`), or move it into the thread (`fn |x| () { .. }`)",
-    )?
-    Ok(ds.since(m))
 }
 
 pub fn check_term(
