@@ -1,0 +1,204 @@
+// std.db.orm.json_param: binding a Charmi struct, List(T), tuple, slice or array as JSON text to a TEXT
+// parameter of a std.db.orm statement macro (`$b.lines`, `$p.lines ?? lines`, `coalesce($b.lines, "[]")`).
+// Also builds the auto-generated `CHECK ("col" IN (...))` clause for enum table columns.
+
+import std.collections.List
+import std.db as sdb
+import std.db.orm
+import std.db.orm.args
+import std.db.orm.core
+import std.json
+import std.mem.Allocator
+import std.meta.text
+import std.str.String
+
+const DbError = sdb.Error
+
+/// `T` stripped of `&` and `?` wrappers.
+fn base_type(comptime T: type) type {
+    comptime if T.kind_of == .Ref {
+        base_type(T.child)
+    } else if orm.is_option(T) {
+        base_type(T.variants[0].payload)
+    } else {
+        T
+    }
+}
+
+/// How many `?` wrap `T` (through references).
+fn opt_depth(comptime T: type) usize {
+    comptime if T.kind_of == .Ref {
+        opt_depth(T.child)
+    } else if orm.is_option(T) {
+        1 +% opt_depth(T.variants[0].payload)
+    } else {
+        0
+    }
+}
+
+/// `T` is a Charmi value serialized as JSON text when bound to a TEXT parameter: a struct, `List(E)` (`E != u8`),
+/// tuple, slice (`E != u8`) or array (`E != u8`), or a reference / `?` of one.
+pub fn is_json_value(comptime T: type) bool {
+    comptime {
+        let B = base_type(T)
+        if B == []u8 or B == String or B == List(u8) or orm.is_byte_array(B) or B.kind_of == .Enum {
+            return false
+        }
+        B.kind_of == .Struct or B.kind_of == .Tuple or B.kind_of == .Slice or B.kind_of == .Array
+    }
+}
+
+/// The parameter type of `$Query.run` for a TEXT parameter expecting `Expected` (`[]u8`, `?[]u8`, `??[]u8`)
+/// when the caller passes `Actual`: `&Actual` for JSON values (borrows linear `List(T)` without moving), else
+/// `Expected`.
+pub fn TextParam(comptime Expected: type, comptime Actual: type) type {
+    comptime if is_json_value(Actual) { &Actual } else { Expected }
+}
+
+/// The return type of `text_arg`: `&Actual` for JSON values, else `orm.Arg(Actual, false)` so non-JSON type
+/// mismatches keep their exact call-site diagnostic.
+pub fn TextArg(comptime Actual: type) type {
+    comptime if is_json_value(Actual) { &Actual } else { orm.Arg(Actual, false) }
+}
+
+/// The parameter type of a TEXT patch over a column of type `Expected`: as `TextParam`, a non-JSON value
+/// takes `orm.PatchArg`.
+pub fn TextPatchParam(comptime Expected: type, comptime Actual: type) type {
+    comptime if is_json_value(Actual) { &Actual } else { args.PatchArg(Expected, Actual) }
+}
+
+/// Checks that a JSON parameter's `?` depth does not exceed what the SQL site accepts (`Expected`).
+fn check_json_depth(comptime Expected: type, comptime Actual: type) void {
+    comptime {
+        let need = opt_depth(Expected)
+        let have = opt_depth(Actual)
+        if have > need {
+            @compile_error_at(
+                @caller_span(),
+                core.cat("this `", text.name(Actual), "` may be None, and NULL cannot go here"),
+                "unwrap it first, or make the column optional (`?T`)",
+            )
+        }
+    }
+}
+
+/// Passes `v` to a TEXT parameter: borrows `&Actual` for JSON values (checking nullability against `Expected`),
+/// or converts text / enum values with `orm.bytes_arg`.
+pub fn text_arg(comptime Expected: type, comptime Actual: type, v: &Actual) TextArg(Actual) {
+    comptime if is_json_value(Actual) {
+        check_json_depth(Expected, Actual)
+        v
+    } else {
+        orm.bytes_arg(Actual, false, v)
+    }
+}
+
+/// Binds a TEXT parameter (`Actual`): JSON-encodes structs/lists/tuples/slices/arrays via `alloc`, else binds
+/// the converted `Expected` text value.
+pub fn bind_text(
+    comptime St: sdb.Stmt,
+    comptime Expected: type,
+    comptime Actual: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: TextParam(Expected, Actual),
+) DbError!void {
+    comptime if is_json_value(Actual) {
+        bind_json_value(St, Actual, alloc, st, i, v)
+    } else {
+        orm.bind(St, Expected, st, i, v)
+    }
+}
+
+/// Binds a TEXT patch parameter (`$p.x ?? col`): JSON-encodes when `Actual` is a JSON value, else `bind_patch`.
+pub fn bind_text_patch(
+    comptime St: sdb.Stmt,
+    comptime Expected: type,
+    comptime Actual: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: TextPatchParam(Expected, Actual),
+) DbError!void {
+    comptime if is_json_value(Actual) {
+        bind_json_patch(St, Actual, alloc, st, i, v)
+    } else {
+        args.bind_patch_arg(St, Expected, Actual, st, i, v)
+    }
+}
+
+/// Encodes `v` (unwrapping `&` and `?`) as JSON text in `alloc` and binds it to parameter `i`.
+fn bind_json_value(
+    comptime St: sdb.Stmt,
+    comptime T: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: &T,
+) DbError!void {
+    comptime if T.kind_of == .Ref {
+        bind_json_value(St, T.child, alloc, st, i, &**v)
+    } else if orm.is_option(T) {
+        match v {
+            Some(x) => bind_json_value(St, T.variants[0].payload, alloc, st, i, x),
+            None => st.bind_null(i),
+        }
+    } else {
+        let buf = match json.to_bytes(T, alloc, v) {
+            Ok(b) => b,
+            Err(.Io(_)) => return Err(DbError.OutOfMemory),
+            Err(_) => return Err(DbError.Mismatch),
+        }
+        let r = st.bind_text(i, buf.as_slice())
+        buf.deinit()
+        r
+    }
+}
+
+/// Binds a JSON patch value `v: &?Inner` to parameters `i` (given: 1/0) and `i + 1` (JSON text or NULL).
+fn bind_json_patch(
+    comptime St: sdb.Stmt,
+    comptime T: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: &T,
+) DbError!void {
+    comptime if T.kind_of == .Ref {
+        bind_json_patch(St, T.child, alloc, st, i, &**v)
+    } else {
+        match v {
+            Some(x) => {
+                bind_json_value(St, T.variants[0].payload, alloc, &mut *st, i +% 1, x)?
+                st.bind_int(i, 1)
+            },
+            None => {
+                st.bind_int(i, 0)?
+                st.bind_null(i +% 1)
+            },
+        }
+    }
+}
+
+/// Auto-generated ` CHECK ("col" IN ('a', 'b'))` constraint for a table column of plain enum type `E` ("" when
+/// `E` is not a plain enum).
+pub fn enum_check_sql(comptime T: type, comptime column: []u8) []u8 {
+    comptime {
+        for f in T.fields {
+            if f.name == column {
+                let B = orm.Base(f.ty)
+                if not orm.is_name_enum(B) { return "" }
+                var vals: []u8 = ""
+                var first = true
+                for v in B.variants {
+                    if not first { vals = text.concat(vals, ", ") }
+                    vals = core.cat(vals, "'", text.concat(v.name, "'"))
+                    first = false
+                }
+                return core.cat(" CHECK (", core.quoted(column), core.cat(" IN (", vals, "))"))
+            }
+        }
+        ""
+    }
+}

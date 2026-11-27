@@ -6,10 +6,12 @@
 // with a valid clock id and an in-range `timespec`, `clock_gettime` and
 // `clock_nanosleep` fail only with EINTR, which is retried.
 
+import std.heap
 import std.io
 import std.math
 import std.mem.Allocator
 import std.str.fmt
+import std.sync
 import std.sys
 import std.testing
 import std.time.core
@@ -72,6 +74,11 @@ pub const Instant = struct {
         self.since(earlier) ?? Duration.ZERO
     }
 
+    /// The time from `self` to now on `clock`; zero if `self` is in the future.
+    pub fn elapsed(self: &Self, clock: &Clock) Duration {
+        clock.now().saturating_since(*self)
+    }
+
     pub fn checked_add(self: &Self, d: Duration) ?Instant {
         let total = (self.ns as u128).checked_add(d.as_nanos())?
         Some(Instant { ns: u64.try_from(total)? })
@@ -100,22 +107,156 @@ fn nanos_of(ns: i64) Nanos {
     0
 }
 
+// A manual clock's reading, on the process heap so that scopes may share it: `refs` counts the `Clock` and
+// every `ClockRef`; the last release frees it.  Held as an address (`NO_CELL`: a real clock), so that a
+// `Clock` stays free of raw pointers for the borrow checker; the counts make the address safe to read.
+const ManualCell = struct {
+    refs: usize,
+    ns: u64,
+    wall_base_secs: i64,
+    wall_base_nanos: u64,
+}
+
+const NO_CELL: usize = 0
+
+// SAFETY: `addr` is a live cell's address (its holder owns a reference).
+unsafe fn cell_at(addr: usize) *mut ManualCell { @bit_cast(*mut ManualCell, addr) }
+
+// The manual clock's reading (`Acquire`: `cell_advance_to` stores with `Release`).
+fn cell_ns(addr: usize) u64 {
+    // SAFETY: a holder's cell is live and `ns` is reached only atomically.
+    unsafe { sys.atomic_load(u64, &mut (*cell_at(addr)).ns as *mut u64, 1) }
+}
+
+fn cell_wall_base_secs(addr: usize) i64 {
+    // SAFETY: as in `cell_ns`.
+    unsafe {
+        @bit_cast(
+            i64,
+            sys.atomic_load(
+                u64,
+                @bit_cast(*mut u64, &mut (*cell_at(addr)).wall_base_secs as *mut i64),
+                1,
+            ),
+        )
+    }
+}
+
+fn cell_wall_base_nanos(addr: usize) u64 {
+    // SAFETY: as in `cell_ns`.
+    unsafe { sys.atomic_load(u64, &mut (*cell_at(addr)).wall_base_nanos as *mut u64, 1) }
+}
+
+// Moves the cell's wall base so that wall time reads `wall` at the current monotonic reading.
+fn cell_set_wall(addr: usize, wall: SystemTime) void {
+    let ns = cell_ns(addr)
+    let ns_secs = i64.try_from(ns / NANOS_PER_SEC) ?? i64.MAX
+    let ns_rem = ns % NANOS_PER_SEC
+    let wall_nanos = wall.nanos as u64
+    let (base_secs, base_nanos) = if wall_nanos >= ns_rem {
+        (wall.secs -% ns_secs, wall_nanos -% ns_rem)
+    } else {
+        (wall.secs -% ns_secs -% 1, wall_nanos +% NANOS_PER_SEC -% ns_rem)
+    }
+    // SAFETY: as in `cell_ns`.
+    unsafe {
+        sys.atomic_store(
+            u64,
+            @bit_cast(*mut u64, &mut (*cell_at(addr)).wall_base_secs as *mut i64),
+            @bit_cast(u64, base_secs),
+            2,
+        )
+        sys.atomic_store(u64, &mut (*cell_at(addr)).wall_base_nanos as *mut u64, base_nanos, 2)
+    }
+}
+
+fn cell_advance_to(addr: usize, t: Instant) void {
+    if t.ns > cell_ns(addr) {
+        // SAFETY: as in `cell_ns`.
+        unsafe { sys.atomic_store(u64, &mut (*cell_at(addr)).ns as *mut u64, t.ns, 2) }
+    }
+}
+
+fn cell_advance(addr: usize, d: Duration) void {
+    let now = Instant { ns: cell_ns(addr) }
+    match now.checked_add(d) {
+        Some(at) => cell_advance_to(addr, at),
+        None => cell_advance_to(addr, Instant { ns: 18446744073709551615 }),
+    }
+}
+
+fn new_cell() usize {
+    match heap.process().create(ManualCell) {
+        Ok(p) => {
+            // SAFETY: `p` is a fresh `ManualCell` block.
+            unsafe { p.write(ManualCell { refs: 1, ns: 0, wall_base_secs: 0, wall_base_nanos: 0 }) }
+            // SAFETY: only the address is kept; the refcount owns the block.
+            unsafe { @bit_cast(usize, p) }
+        },
+        // OOM on a block of two words: unrecoverable.
+        Err(_) => sys.exit_now(1),
+    }
+}
+
+fn retain_cell(addr: usize) void {
+    // SAFETY: the cell is live; `refs` is its atomic refcount.
+    unsafe {
+        sync.refcount_guard(
+            sys.atomic_add(usize, &mut (*cell_at(addr)).refs as *mut usize, 1, sys.RELAXED),
+        )
+    }
+}
+
+fn release_cell(addr: usize) void {
+    // SAFETY: the caller owns one reference; Release publishes its accesses, and the Acquire fence on the
+    // last one orders every thread's before the free.
+    unsafe {
+        let cell = cell_at(addr)
+        let prev = sys.atomic_add(usize, &mut (*cell).refs as *mut usize, 0 -% 1, sys.RELEASE)
+        if prev != 1 { return }
+        sys.atomic_fence(sys.ACQUIRE)
+        heap.process().destroy(ManualCell, cell)
+    }
+}
+
+// Sleeps `d` on the clock with this cell: a manual one advances by it instead of waiting.
+fn sleep_on(cell: usize, d: Duration) void {
+    if cell != NO_CELL { return cell_advance(cell, d) }
+    real_sleep(d)
+}
+
+// Sleeps `d` on a real clock (at once for zero; a duration beyond `time_t` saturates; resumes with the remaining
+// time after a signal).
+fn real_sleep(d: Duration) void {
+    if d.is_zero() { return }
+    var req: [_]i64 = [i64.try_from(d.as_secs()) ?? i64.MAX, d.subsec_nanos() as i64]
+    var rem: [_]i64 = [0, 0]
+    loop {
+        // SAFETY: `req` and `rem` are `struct timespec`s; `req` is in
+        // range (nanoseconds below 10^9, seconds non-negative).
+        let r = unsafe {
+            sys.sleep_rel(
+                @bit_cast(*i64, &req as *[2]i64),
+                @bit_cast(*mut i64, &mut rem as *mut [2]i64),
+            )
+        }
+        if r != sys.EINTR { return }
+        req = rem
+    }
+}
+
 /// The clock capability (spec 7.3): lent by `env.clock()`.
 // `Sync`: every method takes `&Self` and only reads the
 // OS clocks, so a scoped thread may borrow it -- a fiber scheduler made in
 // another thread reads its timers through such a `&Clock`.
 pub const Clock = @sync(true) pub(package) destructure linear struct {
-    // A manual clock reads `ns` (monotonic) and adds `wall_base_{secs,nanos}` for wall time.
-    // Only `advance`, `advance_to`, `sleep`, `set_wall`, and the fiber scheduler's idle jump move
-    // a manual clock; a real clock ignores all four fields.
-    manual: bool,
-    ns: u64,
-    wall_base_secs: i64,
-    wall_base_nanos: u64,
+    // A manual clock reads its heap cell (monotonic, and wall time as `wall_base` plus the reading), which only
+    // `advance`, `advance_to`, `sleep`, `set_wall` and the fiber scheduler's idle jump move; the real one has none.
+    cell: usize,
 
     /// Now, on the monotonic clock.
     pub fn now(self: &Self) Instant {
-        if self.manual { return Instant { ns: self.virtual_ns() } }
+        if self.cell != NO_CELL { return Instant { ns: cell_ns(self.cell) } }
         monotonic_now()
     }
 
@@ -123,10 +264,10 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
     /// (or at the `SystemTime` given to `manual_clock_at` / `set_wall`) and moves forward
     /// with `advance` and `sleep`, so tests can stamp records at known times.
     pub fn wall(self: &Self) SystemTime {
-        if self.manual {
-            let ns = self.virtual_ns()
-            let base_secs = self.virtual_wall_base_secs()
-            let base_nanos = self.virtual_wall_base_nanos() % NANOS_PER_SEC
+        if self.cell != NO_CELL {
+            let ns = cell_ns(self.cell)
+            let base_secs = cell_wall_base_secs(self.cell)
+            let base_nanos = cell_wall_base_nanos(self.cell) % NANOS_PER_SEC
             let ns_secs = i64.try_from(ns / NANOS_PER_SEC) ?? i64.MAX
             let ns_rem = ns % NANOS_PER_SEC
             let sum_nanos = base_nanos +% ns_rem
@@ -148,114 +289,96 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
         tz.at(self.wall())
     }
 
-    // The manual clock's reading (`Acquire`: `advance_to` stores with `Release`).
-    fn virtual_ns(self: &Self) u64 {
-        // SAFETY: `ns` is this clock's own `u64`, which every thread reaches
-        // only through atomic operations once the clock is shared.
-        unsafe { sys.atomic_load(u64, @bit_cast(*mut u64, &self.ns as *u64), 1) }
-    }
-
-    fn virtual_wall_base_secs(self: &Self) i64 {
-        // SAFETY: as in `virtual_ns`.
-        unsafe {
-            @bit_cast(
-                i64,
-                sys.atomic_load(u64, @bit_cast(*mut u64, &self.wall_base_secs as *i64), 1),
-            )
-        }
-    }
-
-    fn virtual_wall_base_nanos(self: &Self) u64 {
-        // SAFETY: as in `virtual_ns`.
-        unsafe { sys.atomic_load(u64, @bit_cast(*mut u64, &self.wall_base_nanos as *u64), 1) }
-    }
-
     /// Sets a manual clock's wall time to `wall` without disturbing its monotonic `now()`
     /// (a real clock is unaffected).  Subsequent `advance` calls move wall time forward from `wall`.
     pub fn set_wall(self: &Self, wall: SystemTime) void {
-        if not self.manual { return }
-        let ns = self.virtual_ns()
-        let ns_secs = i64.try_from(ns / NANOS_PER_SEC) ?? i64.MAX
-        let ns_rem = ns % NANOS_PER_SEC
-        let wall_nanos = wall.nanos as u64
-        let (base_secs, base_nanos) = if wall_nanos >= ns_rem {
-            (wall.secs -% ns_secs, wall_nanos -% ns_rem)
-        } else {
-            (wall.secs -% ns_secs -% 1, wall_nanos +% NANOS_PER_SEC -% ns_rem)
-        }
-        // SAFETY: as in `virtual_ns`.
-        unsafe {
-            sys.atomic_store(
-                u64,
-                @bit_cast(*mut u64, &self.wall_base_secs as *i64),
-                @bit_cast(u64, base_secs),
-                2,
-            )
-            sys.atomic_store(u64, @bit_cast(*mut u64, &self.wall_base_nanos as *u64), base_nanos, 2)
-        }
+        if self.cell != NO_CELL { cell_set_wall(self.cell, wall) }
     }
 
     /// Moves a manual clock forward by `d` (a real clock is not moved).
     pub fn advance(self: &Self, d: Duration) void {
-        let now = Instant { ns: self.virtual_ns() }
-        match now.checked_add(d) {
-            Some(at) => self.advance_to(at),
-            None => self.advance_to(Instant { ns: 18446744073709551615 }),
-        }
+        if self.cell != NO_CELL { cell_advance(self.cell, d) }
     }
 
     /// Moves a manual clock to `t` if that is later than now (never back).
     pub fn advance_to(self: &Self, t: Instant) void {
-        if not self.manual { return }
-        if t.ns > self.virtual_ns() {
-            // SAFETY: as in `virtual_ns`.
-            unsafe { sys.atomic_store(u64, @bit_cast(*mut u64, &self.ns as *u64), t.ns, 2) }
-        }
+        if self.cell != NO_CELL { cell_advance_to(self.cell, t) }
     }
 
     /// True for a clock made by `manual_clock`.
-    pub fn is_manual(self: &Self) bool { self.manual }
+    pub fn is_manual(self: &Self) bool { self.cell != NO_CELL }
 
     /// Sleeps for `d` (at once for zero; a duration beyond `time_t`
     /// saturates; resumes with the remaining time after a signal).
-    pub fn sleep(self: &Self, d: Duration) void {
-        if d.is_zero() { return }
-        if self.manual { return self.advance(d) }
-        var req: [_]i64 = [i64.try_from(d.as_secs()) ?? i64.MAX, d.subsec_nanos() as i64]
-        var rem: [_]i64 = [0, 0]
-        loop {
-            // SAFETY: `req` and `rem` are `struct timespec`s; `req` is in
-            // range (nanoseconds below 10^9, seconds non-negative).
-            let r = unsafe {
-                sys.sleep_rel(
-                    @bit_cast(*i64, &req as *[2]i64),
-                    @bit_cast(*mut i64, &mut rem as *mut [2]i64),
-                )
-            }
-            if r != sys.EINTR { return }
-            req = rem
-        }
-    }
+    pub fn sleep(self: &Self, d: Duration) void { sleep_on(self.cell, d) }
 
     /// Sleeps until the monotonic clock reaches `t` (at once if it has;
     /// a signal does not end it early: Linux sleeps to the absolute
     /// deadline, macOS recomputes what is left after each wake-up).
     pub fn sleep_until(self: &Self, t: Instant) void {
-        if self.manual { return self.advance_to(t) }
+        if self.cell != NO_CELL { return cell_advance_to(self.cell, t) }
         let su = t.ns / NANOS_PER_SEC
         let nu = t.ns % NANOS_PER_SEC
         sys.sleep_until(i64.try_from(su) ?? i64.MAX, i64.try_from(nu) ?? 0)
     }
+
+    /// An owned handle on this clock's reading that outlives the borrow (a scope keeps one).
+    pub(package) fn share(self: &Self) ClockRef {
+        if self.cell != NO_CELL { retain_cell(self.cell) }
+        ClockRef { cell: self.cell }
+    }
+}
+
+/// A counted handle on a `Clock`'s reading, for what must outlive the `&Clock` it was made from: a manual
+/// clock's reading lives until the clock and every handle are gone, so `advance` stays visible to the handle.
+/// `deinit` it once.
+pub(package) const ClockRef = @sync(true) @send(true) struct {
+    cell: usize,
+
+    /// A second handle.
+    pub fn retain(self: &Self) ClockRef {
+        if self.cell != NO_CELL { retain_cell(self.cell) }
+        ClockRef { cell: self.cell }
+    }
+
+    /// Ends this handle.
+    pub fn deinit(self: Self) void {
+        if self.cell != NO_CELL { release_cell(self.cell) }
+    }
+
+    /// Now, as `Clock.now`.
+    pub fn now(self: &Self) Instant {
+        if self.cell != NO_CELL { return Instant { ns: cell_ns(self.cell) } }
+        monotonic_now()
+    }
+
+    /// Sleeps for `d`: a manual clock advances by it instead of waiting.
+    pub fn sleep(self: &Self, d: Duration) void {
+        sleep_on(self.cell, d)
+    }
+}
+
+/// A handle on `clock`'s reading, if there is a clock.
+pub(package) fn share_clock(clock: ?&Clock) ?ClockRef {
+    match clock {
+        Some(c) => Some(c.share()),
+        None => None,
+    }
+}
+
+/// Ends `clock`'s handle, if any.
+pub(package) fn release_clock(clock: ?ClockRef) void {
+    if clock is Some(c) { c.deinit() }
 }
 
 /// The one clock token (std.env's `from_os` makes it).
-pub(package) fn make_clock() Clock {
-    Clock { manual: false, ns: 0, wall_base_secs: 0, wall_base_nanos: 0 }
-}
+pub(package) fn make_clock() Clock { Clock { cell: NO_CELL } }
 
-/// Consumes the clock token (`env.finish()`).
+/// Consumes the clock token (`env.finish()`), or a manual clock (`retire_manual_clock`): frees a manual
+/// clock's reading unless a `ClockRef` still holds it.
 pub(package) fn retire_clock(c: Clock) void {
-    let Clock { manual: _, ns: _, wall_base_secs: _, wall_base_nanos: _ } = c
+    let Clock { cell: cell } = c
+    if cell != NO_CELL { release_cell(cell) }
 }
 
 /// A clock a test drives: `now` stays where it is until `advance`,
@@ -264,9 +387,7 @@ pub(package) fn retire_clock(c: Clock) void {
 /// timer's deadline) moves it, so a timer's order and expiry do not depend
 /// on how fast the machine runs.  `fiber.Scheduler.init` takes it as it
 /// takes `env.clock()`.
-pub fn manual_clock() Clock {
-    Clock { manual: true, ns: 0, wall_base_secs: 0, wall_base_nanos: 0 }
-}
+pub fn manual_clock() Clock { Clock { cell: new_cell() } }
 
 /// A manual clock whose wall time starts at `wall` (monotonic `now()` still starts at 0
 /// and moves together with wall time on `advance` / `sleep`).
@@ -275,12 +396,9 @@ pub fn manual_clock() Clock {
 ///     let clock = time.manual_clock_at(t)
 ///     defer time.retire_manual_clock(clock)
 pub fn manual_clock_at(wall: SystemTime) Clock {
-    Clock {
-        manual: true,
-        ns: 0,
-        wall_base_secs: wall.secs,
-        wall_base_nanos: wall.nanos as u64,
-    }
+    let c = manual_clock()
+    c.set_wall(wall)
+    c
 }
 
 /// Consumes a clock made by `manual_clock`.
@@ -309,9 +427,19 @@ pub const Backoff = struct {
     tried: u32,
     state: u64,
 
+    /// `attempts` of a `forever` backoff: `next` never returns None.
+    pub const FOREVER: u32 = 4294967295
+
     /// Delays from `base`, doubling, capped at `max`, `attempts` of them.
     pub fn init(base: Duration, max: Duration, attempts: u32, seed: u64) Backoff {
         Backoff { base: base, max: max, attempts: attempts, tried: 0, state: seed }
+    }
+
+    /// Delays from `base`, doubling, capped at `max`, without end: retry until it works or `stop` is
+    /// cancelled (`while not stop.is_cancelled() { match connect() { Ok(l) => ..., Err(_) =>
+    /// if not stop.sleep(b.next() ?? max) { break } } }`).  `next` always returns Some.
+    pub fn forever(base: Duration, max: Duration, seed: u64) Backoff {
+        Backoff.init(base, max, Backoff.FOREVER, seed)
     }
 
     /// 100 ms doubling up to 10 s, 6 retries: a client's usual policy.
@@ -321,9 +449,9 @@ pub const Backoff = struct {
 
     /// The delay before the next retry, or None once `attempts` were given.
     pub fn next(self: &mut Self) ?Duration {
-        if self.tried >= self.attempts { return None }
+        if self.attempts != Backoff.FOREVER and self.tried >= self.attempts { return None }
         let ceiling = self.ceiling(self.tried).as_nanos()
-        self.tried +%= 1
+        self.tried = self.tried.saturating_add(1)
         if ceiling == 0 { return Some(Duration.ZERO) }
         let r = splitmix(&mut self.state) as u128
         Some(Duration.from_nanos((r % ceiling).truncate(u64)))
@@ -636,6 +764,33 @@ test "Backoff: jittered delays under a doubling ceiling, then None" {
     // A zero base retries at once.
     var z = Backoff.init(Duration.ZERO, Duration.ZERO, 1, 1)
     testing.expect(same(z.next(), Some(Duration.ZERO)) and z.next().is_none())?
+}
+
+test "Backoff.forever never ends, stays under max, saturates tried, resets" {
+    let max = Duration.from_millis(500)
+    var b = Backoff.forever(Duration.from_millis(100), max, 42)
+    var i: u32 = 0
+    while i < 100 {
+        let d = b.next() ?? return Err(testing.fail("forever ended"))
+        testing.expect(not max.lt(&d))?
+        i += 1
+    }
+    testing.expect_eq(u32, 100, b.tried())?
+    b.tried = Backoff.FOREVER
+    testing.expect(b.next().is_some())?
+    testing.expect_eq(u32, Backoff.FOREVER, b.tried())?
+    b.reset()
+    testing.expect_eq(u32, 0, b.tried())?
+}
+
+test "Instant.elapsed reads the clock; a future instant is zero" {
+    let c = manual_clock()
+    defer retire_manual_clock(c)
+    let t = c.now()
+    c.advance(Duration.from_secs(5))
+    testing.expect(t.elapsed(&c).as_secs() == 5)?
+    let later = Instant { ns: t.ns +% 9000000000 }
+    testing.expect(later.elapsed(&c).is_zero())?
 }
 
 fn same(a: ?Duration, b: ?Duration) bool {
