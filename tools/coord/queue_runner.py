@@ -2188,10 +2188,7 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
-SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
-
-
-def main(argv: list[str]) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="./x queue", description="The integration train (see the module's text).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add", help="a pushed lane branch is ready; ensures charmi-queue.service runs")
@@ -2236,10 +2233,23 @@ def main(argv: list[str]) -> int:
     ev.add_argument("lane")
     ev.add_argument("--reason", default="")
     ev.set_defaults(run=cmd_evict)
-    rm = sub.add_parser("rm", help="take a pending or needs-author lane out of the queue")
+    rm = sub.add_parser("rm", aliases=["remove"], help="take a pending or needs-author lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def subcommand_names(ap: argparse.ArgumentParser) -> tuple[str, ...]:
+    """Every subcommand word the parser accepts, aliases included (merge_queue.QUEUE_COMMANDS must route them all)."""
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    return tuple(sub.choices)
+
+
+SUBCOMMANDS = subcommand_names(build_parser())
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
     return args.run(args)
 
 
