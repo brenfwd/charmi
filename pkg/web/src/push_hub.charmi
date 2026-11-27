@@ -40,6 +40,8 @@ import std.mem.AllocError
 import std.mem.Allocator
 import std.meta
 import std.meta.text
+import std.net.Ipv4Addr
+import std.net.Ipv6Addr
 import std.str.Str
 import std.str.String
 import std.str.fmt
@@ -94,6 +96,8 @@ const OPTIONS_ARG: usize = 3
 pub const SUBSCRIBE_BODY_LIMIT: usize = 4096
 /// The largest unsubscribe or status body (`{"endpoint": ".."}`).
 pub const ENDPOINT_BODY_LIMIT: usize = 2048
+/// Default per-audience device cap; subscribing past it evicts the oldest device for that audience.
+pub const DEFAULT_MAX_DEVICES_PER_AUDIENCE: usize = 32
 
 /// How a hub sends; `PushOptions {}` is the common case.
 pub const PushOptions = struct {
@@ -101,6 +105,8 @@ pub const PushOptions = struct {
     pub send: push.Options = push.Options { timeout: Duration.from_secs(15) },
     /// How many devices are sent to at once (each on a fiber of its own).
     pub concurrency: usize = 8,
+    /// Maximum stored subscriptions per audience (0 uses `DEFAULT_MAX_DEVICES_PER_AUDIENCE`); oldest evicted.
+    pub max_devices_per_audience: usize = DEFAULT_MAX_DEVICES_PER_AUDIENCE,
     /// The VAPID private key (base64url scalar or PEM) from the program's settings instead of the database.
     pub vapid_key: ?cli.Secret = None,
     /// Make the tables when they are missing: for an app without a std.db.migrate plan (else append
@@ -514,17 +520,31 @@ const Hub = linear struct {
         )?
         sub.keys.check()?
         defer var g = fiber.lock(sqlite.Conn, &self.conn)
-        var st = g
-            .get_mut()
-            .statement(
+        let conn = g.get_mut()
+        {
+            var st = conn.statement(
                 "INSERT INTO _web_push_subscriptions (audience, endpoint, p256dh, auth) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (endpoint) DO UPDATE SET audience = excluded.audience, p256dh = excluded.p256dh, auth = excluded.auth",
             )?
-        defer st.finish()
-        key.bind(&mut st, 1)?
-        st.bind_text(2, sub.endpoint.as_bytes())?
-        st.bind_text(3, sub.keys.p256dh.as_bytes())?
-        st.bind_text(4, sub.keys.auth.as_bytes())?
-        while st.step()? {}
+            defer st.finish()
+            key.bind(&mut st, 1)?
+            st.bind_text(2, sub.endpoint.as_bytes())?
+            st.bind_text(3, sub.keys.p256dh.as_bytes())?
+            st.bind_text(4, sub.keys.auth.as_bytes())?
+            while st.step()? {}
+        }
+        let cap = if self.options.max_devices_per_audience > 0 {
+            self.options.max_devices_per_audience
+        } else {
+            DEFAULT_MAX_DEVICES_PER_AUDIENCE
+        }
+        let limit = i64.try_from(cap) ?? i64.MAX
+        var evict = conn.statement(
+            "DELETE FROM _web_push_subscriptions WHERE audience = ?1 AND id NOT IN (SELECT id FROM _web_push_subscriptions WHERE audience = ?1 ORDER BY id DESC LIMIT ?2)",
+        )?
+        defer evict.finish()
+        key.bind(&mut evict, 1)?
+        evict.bind_int(2, limit)?
+        while evict.step()? {}
         Ok()
     }
 
@@ -767,10 +787,10 @@ fn Handler(
                 audience_of(state, req)
             }
             let who = asked ?? return Err(http.HttpError.Unauthorized)
+            defer mem.dispose(A, who)
             comptime if verb == Verb.Key {
-                let key = hub.public_key(req.allocator()).map_err(internal)?
-                res.json(KeyReply, &KeyReply { key: key.as_bytes() })
-                key.deinit()
+                defer let key = hub.public_key(req.allocator()).map_err(internal)?
+                res.json(KeyReply, &KeyReply { key: key.as_bytes() })?
             } else if verb == Verb.Subscribe {
                 defer let sub = req.json(push.Subscription)?
                 hub.subscribe(&who, &sub).map_err(refused)?
@@ -782,7 +802,7 @@ fn Handler(
             } else {
                 defer let body = req.json(Unsubscribe)?
                 let on = hub.is_subscribed(&who, body.endpoint.as_bytes()).map_err(refused)?
-                res.json(StatusReply, &StatusReply { subscribed: on })
+                res.json(StatusReply, &StatusReply { subscribed: on })?
             }
             Ok()
         }
@@ -848,21 +868,44 @@ fn takes_request(comptime A: type, comptime F: type) bool {
     comptime { F.params.fields[n - 1].ty == &http.Request and F.result == ?A }
 }
 
-// Whether a request comes from a page of the app's own origin: `Sec-Fetch-Site` (every current browser sends it)
-// says `same-origin` or `none` (typed, a bookmark); without it, an `Origin` (when sent) names the request's `Host`.
-// A client that is not a browser sends neither and passes.
+// Whether a request comes from a page of the app's own origin: duplicate `Sec-Fetch-Site` or `Origin`
+// headers are refused; `Sec-Fetch-Site` must be `same-origin` or `none`; without it, an `Origin` must
+// match `Host` and use `https://` (or `http://` only for loopback/IP literal hosts).
 fn same_origin(req: &http.Request) bool {
+    if req.head.header_count("sec-fetch-site") > 1 or req.head.header_count("origin") > 1 {
+        return false
+    }
     if req.header("sec-fetch-site") is Some(site) { return site == "same-origin" or site == "none" }
     let origin = req.header("origin") ?? return true
     let host = req.header("host") ?? return false
-    let rest = if mem.starts_with(u8, origin, "https://") {
-        origin.slice(8, origin.len) ?? ""
+    let (insecure, rest) = if mem.starts_with(u8, origin, "https://") {
+        (false, origin.slice(8, origin.len) ?? "")
     } else if mem.starts_with(u8, origin, "http://") {
-        origin.slice(7, origin.len) ?? ""
+        (true, origin.slice(7, origin.len) ?? "")
     } else {
         return false
     }
+    if insecure and not is_local_authority(rest) { return false }
     http.parse.eq_ignore_case(rest, host)
+}
+
+fn is_local_authority(authority: []u8) bool {
+    if authority.len == 0 { return false }
+    let name = if *(authority.get(0) ?? &0) == b'[' {
+        let close = mem.index_of(authority, b']') ?? return false
+        authority.slice(1, close) ?? ""
+    } else {
+        let colon = mem.index_of(authority, b':') ?? authority.len
+        authority.slice(0, colon) ?? ""
+    }
+    if Ipv4Addr.parse(name).is_some() or Ipv6Addr.parse(name).is_some() { return true }
+    if http.parse.eq_ignore_case(name, "localhost") { return true }
+    const SUFFIX: []u8 = ".localhost"
+    if name.len > SUFFIX.len {
+        let tail = name.slice(name.len -% SUFFIX.len, name.len) ?? ""
+        return http.parse.eq_ignore_case(tail, SUFFIX)
+    }
+    false
 }
 
 // Appends `head` then the ids of the results with `verdict`, then `);`; nothing when there are none.
@@ -1110,11 +1153,48 @@ fn request_only(req: &http.Request) ?[]u8 { req.header("x-login") }
 
 fn with_state(state: &RouteState, req: &http.Request) ?[]u8 { req.header("x-login") }
 
+const OwnedRouteState = struct { pub push: Push(String) }
+
+fn owned_audience(req: &http.Request) ?String {
+    let login = req.header("x-login") ?? return None
+    fmt("{}", login).to_string(req.allocator()).ok()
+}
+
 test "the routes compile in a const route tuple with either form of audience_of" {
     const ONLY_REQUEST = (Push([]u8).routes("/api/push", request_only),)
     const STATE_FIRST = (Push([]u8).routes("/api/push", with_state),)
+    const OWNED_AUDIENCE = (Push(String).routes("/api/push", owned_audience),)
     let _ = ONLY_REQUEST
     let _ = STATE_FIRST
+    let _ = OWNED_AUDIENCE
+}
+
+test "subscribe requires https and enforces max_devices_per_audience by evicting oldest" (
+    env: Env,
+) {
+    defer env.finish()
+    let alloc = env.allocator()
+    defer let hub = Push(i64).open(&env, ":memory:", TEST_SUBJECT, PushOptions {
+        create_tables: true,
+        max_devices_per_audience: 2,
+    })?
+    defer let d1 = test_subscription(alloc, 1)?
+    defer let d2 = test_subscription(alloc, 2)?
+    defer let d3 = test_subscription(alloc, 3)?
+    hub.subscribe(&1, &d1)?
+    hub.subscribe(&1, &d2)?
+    hub.subscribe(&1, &d3)?
+    testing.expect_eq(usize, 2, hub.devices(&1)?)?
+    testing.expect(not hub.is_subscribed(&1, d1.endpoint.as_bytes())?)?
+    testing.expect(hub.is_subscribed(&1, d2.endpoint.as_bytes())?)?
+    testing.expect(hub.is_subscribed(&1, d3.endpoint.as_bytes())?)?
+
+    // Plaintext http:// push endpoint is rejected.
+    defer let bad = decode_subscription(
+        alloc,
+        "{\"endpoint\":\"http://push.example/device/4\",\"keys\":{\"p256dh\":\"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4\",\"auth\":\"BTBZMqHH6r4Tts7J_aSIgg\"}}",
+    )?
+    testing.expect(hub.subscribe(&1, &bad) is Err(HubError.Push(push.PushError.InvalidEndpoint)))?
 }
 
 test "a hub error composes with std.http's in one inferred error set" (env: Env) {

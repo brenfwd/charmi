@@ -356,6 +356,21 @@ class CliTests(unittest.TestCase):
         self.assertIn('define internal i32 @"charmi:test_main"', texts[0])
         self.assertIn("define i32 @main(i32", texts[0])
 
+    def test_runner_frame_does_not_grow_with_the_tests(self):
+        """Each test's case is its own `charmi:test_case.K` function, so `charmi:test_main`'s frame (reported by
+        P0202 under a tiny `--main-stack`) is the same for 1 and for 100 tests."""
+        def main_frame(count: int) -> int:
+            body = "".join(f'test "t{i}" {{\n    try testing.expect({i} > 0)\n}}\n\n' for i in range(1, count + 1))
+            path = self.write(f"frame{count}.charmi", "import std.testing\n\n" + body)
+            proc = run_cli(["test", path, "--main-stack", "4096"])
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("error[P0202]", proc.stderr)
+            frame = re.search(r"`charmi:test_main` \([^)]*\): a frame of (\d+) bytes", proc.stderr)
+            self.assertIsNotNone(frame, proc.stderr)
+            self.assertIn("`charmi:test_case.0`", proc.stderr)
+            return int(frame.group(1))
+        self.assertEqual(main_frame(1), main_frame(100))
+
     def test_debug_info_names_tests(self):
         """With -g a test's DISubprogram is named `test "name"`."""
         path = self.write("dbg.charmi", PROTOCOL)

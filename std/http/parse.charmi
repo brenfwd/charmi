@@ -308,12 +308,77 @@ const Framing = struct {
     bad_te: bool,
 }
 
+const FieldSeen = struct {
+    hosts: usize,
+    origin: ?[]u8,
+    fetch_site: ?[]u8,
+}
+
+fn check_single_field(name: []u8, value: []u8, seen: &mut FieldSeen) u16!void {
+    if eq_ignore_case(name, "host") {
+        seen.hosts +%= 1
+        if seen.hosts > 1 { return Err(STATUS_BAD_REQUEST) }  // RFC 9112 3.2: one Host only
+    } else if eq_ignore_case(name, "origin") {
+        if seen.origin is Some(prev) and prev != value { return Err(STATUS_BAD_REQUEST) }
+        seen.origin = Some(value)
+    } else if eq_ignore_case(name, "sec-fetch-site") {
+        if seen.fetch_site is Some(prev) and prev != value { return Err(STATUS_BAD_REQUEST) }
+        seen.fetch_site = Some(value)
+    }
+    Ok()
+}
+
+fn record_framing_field(name: []u8, value: []u8, head: &mut Head, f: &mut Framing) u16!void {
+    if eq_ignore_case(name, "content-length") {
+        let n = parse_decimal(value) ?? return Err(STATUS_BAD_REQUEST)
+        if f.length is Some(prev) and prev != n { return Err(STATUS_BAD_REQUEST) }
+        f.length = Some(n)
+        return Ok()
+    }
+    if eq_ignore_case(name, "transfer-encoding") {
+        // RFC 9112 6.1: HTTP/1.0 has no transfer codings, so a message that carries one is malformed
+        if head.minor == 0 { return Err(STATUS_BAD_REQUEST) }
+        // a repeated Transfer-Encoding is ambiguous to a proxy in front of us: refuse it
+        if f.chunked or f.bad_te { return Err(STATUS_BAD_REQUEST) }
+        if eq_ignore_case(value, "chunked") { f.chunked = true } else { f.bad_te = true }
+        return Ok()
+    }
+    if eq_ignore_case(name, "connection") {
+        if has_token(value, "close") { head.keep_alive = false }
+        if has_token(value, "keep-alive") and head.minor == 0 { head.keep_alive = true }
+    }
+    Ok()
+}
+
+fn parse_one_field(
+    field: []u8,
+    lim: &Limits,
+    head: &mut Head,
+    f: &mut Framing,
+    seen: &mut FieldSeen,
+) u16!void {
+    let first = *(field.get(0) ?? return Err(STATUS_BAD_REQUEST))
+    if is_ows(first) { return Err(STATUS_BAD_REQUEST) }  // an obsolete line fold
+    let colon = index_of(field, b':') ?? return Err(STATUS_BAD_REQUEST)
+    let name = field.slice(0, colon) ?? ""
+    let value = trim_ows(field.slice(colon +% 1, field.len) ?? "")
+    if not all_tchar(name) { return Err(STATUS_BAD_REQUEST) }  // also: no space before the colon
+    for c in value { if not is_value_char(c) { return Err(STATUS_BAD_REQUEST) } }
+    if head.count >= lim.headers or head.count >= MAX_HEADERS {
+        return Err(STATUS_HEADERS_TOO_LARGE)
+    }
+    head.fields[head.count] = Header { name: name, value: value }
+    head.count +%= 1
+    check_single_field(name, value, seen)?
+    record_framing_field(name, value, head, f)
+}
+
 // The field lines from `at` up to and including the empty line, into `head` (`head.len` is set past it).
 fn parse_fields(buf: []u8, from: usize, lim: &Limits, head: &mut Head) u16!?Framing {
     var at = from
     let section_start = at
     var f = Framing { length: None, chunked: false, bad_te: false }
-    var hosts: usize = 0
+    var seen = FieldSeen { hosts: 0, origin: None, fetch_site: None }
     loop {
         // the section so far is over the limit: the field line may not be finished, so look at most `left` bytes
         let used = at -% section_start
@@ -332,36 +397,7 @@ fn parse_fields(buf: []u8, from: usize, lim: &Limits, head: &mut Head) u16!?Fram
         }
         if end -% section_start +% 2 > lim.header_bytes { return Err(STATUS_HEADERS_TOO_LARGE) }
         let field = buf.slice(at, end) ?? return Err(STATUS_BAD_REQUEST)
-        let first = *(field.get(0) ?? return Err(STATUS_BAD_REQUEST))
-        if is_ows(first) { return Err(STATUS_BAD_REQUEST) }  // an obsolete line fold
-        let colon = index_of(field, b':') ?? return Err(STATUS_BAD_REQUEST)
-        let name = field.slice(0, colon) ?? ""
-        let value = trim_ows(field.slice(colon +% 1, field.len) ?? "")
-        if not all_tchar(name) { return Err(STATUS_BAD_REQUEST) }  // also: no space before the colon
-        for c in value { if not is_value_char(c) { return Err(STATUS_BAD_REQUEST) } }
-        if head.count >= lim.headers or head.count >= MAX_HEADERS {
-            return Err(STATUS_HEADERS_TOO_LARGE)
-        }
-        head.fields[head.count] = Header { name: name, value: value }
-        head.count +%= 1
-        if eq_ignore_case(name, "host") {
-            hosts +%= 1
-            if hosts > 1 { return Err(STATUS_BAD_REQUEST) }  // RFC 9112 3.2: one Host only
-        }
-        if eq_ignore_case(name, "content-length") {
-            let n = parse_decimal(value) ?? return Err(STATUS_BAD_REQUEST)
-            if f.length is Some(prev) and prev != n { return Err(STATUS_BAD_REQUEST) }
-            f.length = Some(n)
-        } else if eq_ignore_case(name, "transfer-encoding") {
-            // RFC 9112 6.1: HTTP/1.0 has no transfer codings, so a message that carries one is malformed
-            if head.minor == 0 { return Err(STATUS_BAD_REQUEST) }
-            // a repeated Transfer-Encoding is ambiguous to a proxy in front of us: refuse it
-            if f.chunked or f.bad_te { return Err(STATUS_BAD_REQUEST) }
-            if eq_ignore_case(value, "chunked") { f.chunked = true } else { f.bad_te = true }
-        } else if eq_ignore_case(name, "connection") {
-            if has_token(value, "close") { head.keep_alive = false }
-            if has_token(value, "keep-alive") and head.minor == 0 { head.keep_alive = true }
-        }
+        parse_one_field(field, lim, head, &mut f, &mut seen)?
         at = end +% 2
     }
     head.len = at
