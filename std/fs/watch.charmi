@@ -12,6 +12,7 @@
 import std.collections.List
 import std.event
 import std.fiber
+import std.fs.Fs
 import std.fs.path as fs_path
 import std.heap
 import std.io.ErrorKind
@@ -89,6 +90,80 @@ pub const WatchEvent = struct {
     pub kind: WatchKind,
 }
 
+// Constructors: the `Fs` capability is the proof of authority to touch the filesystem.  They live here, not on `Fs`:
+// `std.fs` is in every program's import graph and must not load std.fiber and std.event (a wasm32-wasi program or a
+// plain `Env` program never watches).
+
+/// An empty watcher; add paths with `add` and `add_recursive`.
+pub fn empty(fs: &Fs, alloc: Allocator) !Watcher {
+    let _ = fs
+    Watcher.init_unchecked(alloc)
+}
+
+/// Watches a file or directory (inotify on Linux, kqueue on macOS).
+/// Watching a file watches its parent directory under the hood, so atomic temp+rename saves,
+/// delete+recreate and files created after the watch starts all work automatically.
+pub fn open(fs: &Fs, alloc: Allocator, path: []u8) !Watcher {
+    let _ = fs
+    Watcher.open_unchecked(alloc, path)
+}
+
+/// Watches a directory and all its subdirectories recursively, automatically adding newly
+/// created or moved-in subdirectories.
+pub fn open_recursive(fs: &Fs, alloc: Allocator, path: []u8) !Watcher {
+    let _ = fs
+    Watcher.open_recursive_unchecked(alloc, path)
+}
+
+/// Watches `path` (file or directory), coalescing bursts within `quiet`, and calls
+/// `on_change(ev)` on each change until `stop` is cancelled.
+pub fn follow(
+    fs: &Fs,
+    alloc: Allocator,
+    path: []u8,
+    stop: Cancel,
+    quiet: Duration,
+    comptime F: fn(WatchEvent) void,
+    on_change: F,
+) !void {
+    defer var w = open(fs, alloc, path)?
+    loop {
+        let Some(ev) = w.next_debounced(stop, quiet)? else { return Ok() }
+        on_change(ev)
+    }
+}
+
+/// Watches a directory tree recursively, coalescing bursts within `quiet`, and calls
+/// `on_change(ev)` on each change until `stop` is cancelled.
+pub fn follow_recursive(
+    fs: &Fs,
+    alloc: Allocator,
+    path: []u8,
+    stop: Cancel,
+    quiet: Duration,
+    comptime F: fn(WatchEvent) void,
+    on_change: F,
+) !void {
+    defer var w = open_recursive(fs, alloc, path)?
+    loop {
+        let Some(ev) = w.next_debounced(stop, quiet)? else { return Ok() }
+        on_change(ev)
+    }
+}
+
+/// Watches `path` (file or directory) and signals `notify` on each coalesced change until
+/// `stop` is cancelled.
+pub fn follow_notify(
+    fs: &Fs,
+    alloc: Allocator,
+    path: []u8,
+    notify: &sync.Notify,
+    stop: Cancel,
+    quiet: Duration,
+) !void {
+    defer var w = open(fs, alloc, path)?
+    w.pump_notify(notify, stop, quiet)
+}
 // Adapter exposing a raw fd as an `event.Source` for `fiber.wait_readable` / `select_consumer`.
 const RawSource = @satisfies(event.Source) struct {
     fd: i32,
@@ -151,7 +226,7 @@ const QueuedEvent = linear struct {
 
 /// A fiber-aware, zero-polling filesystem watcher.
 ///
-/// Create with `fs.watch(alloc, path)`, `fs.watch_recursive(alloc, path)` or `fs.watcher(alloc)`,
+/// Create with `watch.open(fs, alloc, path)`, `watch.open_recursive(fs, alloc, path)` or `watch.empty(fs, alloc)`,
 /// receive events with `next`, `next_timeout`, `next_until` or `next_debounced`, and release with
 /// `close()`.  Satisfies `event.Source` for direct use with `std.event.Poller` or `fiber.select`.
 pub const Watcher = @satisfies(event.Source) linear struct {
@@ -161,7 +236,7 @@ pub const Watcher = @satisfies(event.Source) linear struct {
     queue: List(QueuedEvent),
     cur_path: List(u8),
 
-    /// An empty watcher (created through `fs.watcher(alloc)`).
+    /// An empty watcher (created through `watch.empty(fs, alloc)`).
     pub(package) fn init_unchecked(alloc: Allocator) !Watcher {
         let fd = backend_init()?
         Ok(Watcher {
@@ -173,14 +248,14 @@ pub const Watcher = @satisfies(event.Source) linear struct {
         })
     }
 
-    /// Watches a single file or directory (created through `fs.watch(alloc, path)`).
+    /// Watches a single file or directory (created through `watch.open(fs, alloc, path)`).
     pub(package) fn open_unchecked(alloc: Allocator, path: []u8) !Watcher {
         errdefer var w = Watcher.init_unchecked(alloc)?
         w.add(path)?
         Ok(w)
     }
 
-    /// Watches a directory tree recursively (created through `fs.watch_recursive(alloc, path)`).
+    /// Watches a directory tree recursively (created through `watch.open_recursive(fs, alloc, path)`).
     pub(package) fn open_recursive_unchecked(alloc: Allocator, path: []u8) !Watcher {
         errdefer var w = Watcher.init_unchecked(alloc)?
         w.add_recursive(path)?
