@@ -58,6 +58,11 @@ import support.ids.SymId
 import support.ids.TypeId
 
 pub const TEST_MAIN_SYMBOL: []u8 = "charmi:test_main"
+/// Test `k`'s case function is `charmi:test_case.k` (`test_case_fn`).
+const TEST_CASE_SYMBOL: []u8 = "charmi:test_case."
+/// The case functions' parameters: test_main's own after `index`.
+const CASE_PARAM_NAMES: [_][]u8 = ["argc", "argv", "envp"]
+const CASE_PARAM_TYPES: [_]TypeId = [types.I32, types.USIZE, types.USIZE]
 const RUNNER_NAMES: [_][]u8 = ["runner_pass", "runner_fail", "runner_error"]
 
 /// The symbol `name` (hygiene 0) of module `m`.
@@ -1175,11 +1180,13 @@ fn n0201(ck: &mut Checker, first: Span, msg: Text, label: []u8, help: Text) Abor
     error_full(ck, "N0201", msg, Some(first), l, &[], &[], Some(help))
 }
 
-/// `charmc test`: `charmi:test_main(index: u32) i32`, HIR that
-/// calls the index-th test and matches its result by value: `Ok` calls
-/// std.testing's `runner_pass()` (status 0), `Err(.TestFailed(f))`
-/// `runner_fail(name, f)` (status 1), any other variant
-/// `runner_error(name, "V")` (status 1); an index past the tests gives 2.
+/// `charmc test`: `charmi:test_main(index: u32) i32`, HIR that calls
+/// the index-th test's case function (`test_case_fn`), which calls the test
+/// and matches its result by value: `Ok` calls std.testing's
+/// `runner_pass()` (status 0), `Err(.TestFailed(f))` `runner_fail(name, f)`
+/// (status 1), any other variant `runner_error(name, "V")` (status 1); an
+/// index past the tests gives 2.  Each case is its own function so that
+/// test_main's frame does not grow with the number of tests.
 pub fn build_test_runner(ck: &mut Checker) Abort!void {
     if not ck.v.tests_on or not ck.v.test_runner { return Ok() }
     var tests = List(RunTest).init(ck.alloc)
@@ -1364,16 +1371,7 @@ fn runner_in(
     let params = ck.hir.typed_run(hir.LocalId, &pids)?
     let main_params: [_]hir.LocalId = [pids[1], pids[2], pids[3]]
     var arms = List(u32).init(ck.alloc)
-    let r = runner_arms(
-        ck,
-        main_params,
-        locals,
-        tests.as_slice(),
-        runners,
-        failure,
-        first,
-        &mut arms,
-    )
+    let r = runner_arms(ck, main_params, tests.as_slice(), runners, failure, first, &mut arms)
     let body = match r {
         Ok(true) => runner_body(ck, pids[0], first, arms.as_slice()),
         Ok(false) => Ok(None),
@@ -1394,7 +1392,6 @@ fn runner_in(
 fn runner_arms(
     ck: &mut Checker,
     main_params: [3]hir.LocalId,
-    locals: &mut List(hir.LocalId),
     tests: []RunTest,
     runners: [3]FnId,
     failure: ?TypeId,
@@ -1405,10 +1402,100 @@ fn runner_arms(
         Some(tm) => entry.test_err_fmt_fns(ck, tm)?,
         None => None,
     }
+    var cases = List(FnId).init(ck.alloc)
+    let r = case_fn_arms(
+        ck,
+        main_params,
+        tests,
+        runners,
+        err_fmt_fns,
+        failure,
+        first,
+        &mut cases,
+        arms,
+    )
+    let run = ck.hir.typed_run(FnId, cases.as_slice())
+    cases.deinit()
+    ck.v.test_cases = run?
+    r
+}
+
+/// Test `k`'s case function `charmi:test_case.k(argc, argv, envp) i32`:
+/// the runner's arm for it (`test_case`), with its own locals and frame;
+/// None when its signature or set failed.
+fn test_case_fn(
+    ck: &mut Checker,
+    k: u64,
+    t: RunTest,
+    runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
+    failure: ?TypeId,
+) Abort!?FnId {
+    var locals = List(hir.LocalId).init(ck.alloc)
+    let r = case_fn_in(ck, k, t, runners, err_fmt_fns, failure, &mut locals)
+    locals.deinit()
+    r
+}
+
+fn case_fn_in(
+    ck: &mut Checker,
+    k: u64,
+    t: RunTest,
+    runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
+    failure: ?TypeId,
+    locals: &mut List(hir.LocalId),
+) Abort!?FnId {
+    var pids: [_]hir.LocalId = [0, 0, 0]
+    for i in 0usize..3 {
+        let n = ck.ds.text(CASE_PARAM_NAMES[i])?
+        var l = hir.new_local(n, CASE_PARAM_TYPES[i], false, t.span)
+        l.is_param = true
+        l.id = i.truncate(i64)
+        pids[i] = ck.hir.add_local(l)?
+        locals.push(pids[i])?
+    }
+    let case = test_case(ck, pids, locals, t, runners, err_fmt_fns, failure)? ?? return Ok(None)
+    let empty = ck.hir.run(&[])?
+    let body = ck.hir.add_expr(types.I32, t.span, HExprKind.Block(hir.HBlock {
+        stmts: empty,
+        tail: Some(case),
+        end_span: t.span,
+        is_unsafe: false,
+        macro_origin: None,
+    }))?
+    let mk = ck.ds.mark()
+    ck.ds.push(TEST_CASE_SYMBOL)?
+    ck.ds.push_u64(k)?
+    let nm = ck.ds.since(mk)
+    let params = ck.hir.typed_run(hir.LocalId, &pids)?
+    var f = hir.new_function(nm, nm, params, types.I32, t.span)
+    f.name_span = Some(t.span)
+    f.locals = ck.hir.typed_run(hir.LocalId, locals.as_slice())?
+    f.body = Some(body)
+    // Kept out of test_main, whose frame would otherwise hold every case's.
+    f.no_inline = true
+    Ok(Some(ck.hir.add_fn(f)?))
+}
+
+fn case_fn_arms(
+    ck: &mut Checker,
+    main_params: [3]hir.LocalId,
+    tests: []RunTest,
+    runners: [3]FnId,
+    err_fmt_fns: ?(FnId, FnId),
+    failure: ?TypeId,
+    first: Span,
+    cases: &mut List(FnId),
+    arms: &mut List(u32),
+) Abort!bool {
     var k: u64 = 0
     for t in tests {
-        let case = test_case(ck, main_params, locals, t, runners, err_fmt_fns, failure)?
-            ?? return Ok(false)
+        let cf = test_case_fn(ck, k, t, runners, err_fmt_fns, failure)? ?? return Ok(false)
+        cases.push(cf)?
+        var args: [_]ExprId = [0, 0, 0]
+        for i in 0usize..3 { args[i] = local_ref(ck, CASE_PARAM_TYPES[i], t.span, main_params[i])? }
+        let case = call(ck, types.I32, t.span, cf, &args)?
         let lit = ck.hir.add_pat(t.span, types.U32, HPatKind.Lit(hir.HPatLit {
             value: hir.IntVal { neg: false, mag: k as u128 }
         }))?
