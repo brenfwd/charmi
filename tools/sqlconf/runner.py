@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from . import build, gen, oracle
 from .cases import Case, parse_test
 from .compare import rows_match
-from .schema import Table, parse_create_table
+from .schema import Table, View, parse_create_table, parse_create_view
 from .sqltext import add_aliases, result_names
 from .status import FAIL, PASS, REJECTED, UNSUPPORTED, Result
 
@@ -28,6 +28,7 @@ class FileRun:
     cases: list[Case]
     answers: dict[str, oracle.Answer]
     tables: list[Table]
+    views: list[View]
     modes: dict[str, str]
     results: dict[str, Result]
 
@@ -41,15 +42,19 @@ class FileRun:
 
 def start(text: str, name: str) -> FileRun:
     cases = prepare(parse_test(text, name))
-    run = FileRun(cases, oracle.run_file(cases), [], {}, {})
+    run = FileRun(cases, oracle.run_file(cases), [], [], {}, {})
     for case in cases:
         answer = run.answers[case.id]
         answer.columns = result_names(case.sql, answer.columns)
         table = parse_create_table(case.sql) if case.is_create_table else None
+        view = parse_create_view(case.sql, answer.view_columns) if case.is_create_view and answer.ok else None
         if table:
             run.tables.append(table)
             run.modes[case.id] = gen.SKIPPED
-        elif run.answers[case.id].ok and (case.is_create_table or (case.kind == "statement" and not case.returns_rows and not case.is_dml)):
+        elif view:
+            run.views.append(view)
+            run.modes[case.id] = gen.SKIPPED
+        elif answer.ok and (case.is_create_table or case.is_create_view or (case.kind == "statement" and not case.returns_rows and not case.is_dml)):
             run.modes[case.id] = gen.FALLBACK
     return run
 
@@ -58,7 +63,7 @@ def compile_and_run(run: FileRun, charmc: list[str]) -> build.Outcome:
     """Build until the checker refuses nothing more, settling each refused record."""
     outcome = None
     for _ in range(MAX_ROUNDS):
-        program = gen.generate(run.cases, run.answers, run.tables, run.modes)
+        program = gen.generate(run.cases, run.answers, run.tables, run.modes, run.views)
         with tempfile.TemporaryDirectory(prefix="sqlconf-") as work:
             outcome = build.build_and_run(charmc, work, program.source)
         if not outcome.errors:
