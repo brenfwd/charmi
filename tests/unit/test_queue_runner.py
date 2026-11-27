@@ -1769,6 +1769,33 @@ class GatedBatchTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.lanes("needs-author"), ["b"])
         self.assertNotIn("wait", self.steps.calls)  # no fixer in the normal path
 
+    def test_a_lane_that_conflicts_with_master_is_set_aside_before_the_batch_is_picked(self):
+        for lane in "abcd":
+            self.commit(lane, f"{lane}.txt", lane)
+        self.commit("x", "base.txt", "x's version\n")
+        self.commit("master", "base.txt", "master moved\n", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        for lane in "xabcd":  # x is the oldest: without the probe it would take a slot of the batch
+            self.add(lane)
+        self.run_queue(once=True)
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR x CONFLICT with origin/master: base.txt ")
+        self.assertIn(" TRAIN 4 lane(s): a b c d\n", self.events())
+        self.assertEqual(self.lanes("needs-author"), ["x"])
+
+    def test_decision_drafts_deleted_on_master_are_resolved_not_conflicts(self):
+        draft = "docs/decisions/unassigned/draft.md"
+        self.commit("master", draft, "draft\n", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.commit("e", draft, "e's edit\n")
+        git(self.main, "rm", "-q", draft)
+        git(self.main, "commit", "-q", "-m", "master: renumbered")
+        git(self.main, "push", "-q", "origin", "master")
+        self.add("e")
+        self.run_queue(once=True)
+        self.assertIn(" AUTO-RESOLVED e docs/decisions/unassigned/draft.md", self.events())
+        self.assertEqual(self.lanes("landed"), ["e"])
+        self.assertNotIn(draft, self.master_files())
+
     def test_priority_lanes_ride_first_together(self):
         for lane in "abpq":
             self.commit(lane, f"{lane}.txt", lane)
