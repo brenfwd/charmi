@@ -1,0 +1,209 @@
+// std.db.sqlite.udf: application-defined scalar SQL functions (`FnArgs`, `FnResult`, `FnOpts`, `ScalarFn`).
+
+import std.mem
+import std.sqlite3 as c
+import std.testing
+
+const TYPE_TEXT: i32 = 3
+const TYPE_BLOB: i32 = 4
+const TYPE_NULL: i32 = 5
+
+const Destructor = ?extern "c" fn(?*mut u8)
+
+fn transient() Destructor {
+    comptime if Destructor.size == 4 {
+        // SAFETY: SQLITE_TRANSIENT is the sentinel address -1 (32-bit all-ones pointer), never called, only compared.
+        unsafe { @bit_cast(Destructor, u32.MAX) }
+    } else {
+        // SAFETY: SQLITE_TRANSIENT is the sentinel address -1 (64-bit all-ones pointer), never called, only compared.
+        unsafe { @bit_cast(Destructor, u64.MAX) }
+    }
+}
+
+extern "c" {
+    // Leaf SQLite callback accessors/setters called inside `extern "c" fn invoke_scalar_fn`.
+    @stack_hint(4096)
+    fn sqlite3_user_data(ctx: *mut c.sqlite3_context) ?*mut u8
+    @stack_hint(4096)
+    fn sqlite3_value_type(val: *mut c.sqlite3_value) i32
+    @stack_hint(4096)
+    fn sqlite3_value_int64(val: *mut c.sqlite3_value) i64
+    @stack_hint(4096)
+    fn sqlite3_value_double(val: *mut c.sqlite3_value) f64
+    @stack_hint(4096)
+    fn sqlite3_value_text(val: *mut c.sqlite3_value) ?*u8
+    @stack_hint(4096)
+    fn sqlite3_value_blob(val: *mut c.sqlite3_value) ?*u8
+    @stack_hint(4096)
+    fn sqlite3_value_bytes(val: *mut c.sqlite3_value) i32
+    @stack_hint(4096)
+    fn sqlite3_result_int64(ctx: *mut c.sqlite3_context, v: i64) void
+    @stack_hint(4096)
+    fn sqlite3_result_double(ctx: *mut c.sqlite3_context, v: f64) void
+    @stack_hint(4096)
+    fn sqlite3_result_null(ctx: *mut c.sqlite3_context) void
+    @stack_hint(4096)
+    fn sqlite3_result_error_toobig(ctx: *mut c.sqlite3_context) void
+    @stack_hint(4096)
+    fn sqlite3_result_text(
+        ctx: *mut c.sqlite3_context,
+        @noescape text: *i8,
+        n: i32,
+        dtor: Destructor,
+    ) void
+    @stack_hint(4096)
+    fn sqlite3_result_blob(
+        ctx: *mut c.sqlite3_context,
+        @noescape data: *u8,
+        n: i32,
+        dtor: Destructor,
+    ) void
+    @stack_hint(4096)
+    fn sqlite3_result_error(ctx: *mut c.sqlite3_context, @noescape msg: *i8, n: i32) void
+}
+
+/// The arguments passed to an application-defined SQL scalar function (`Conn.create_function`).
+pub const FnArgs = struct {
+    vals: []?*mut c.sqlite3_value,
+
+    pub fn len(self: &Self) usize { self.vals.len }
+
+    pub fn is_empty(self: &Self) bool { self.len() == 0 }
+
+    fn val_at(self: &Self, i: usize) ?*mut c.sqlite3_value {
+        if i >= self.vals.len { return None }
+        self.vals[i]
+    }
+
+    pub fn is_null(self: &Self, i: usize) bool {
+        let Some(v) = self.val_at(i) else { return true }
+        // SAFETY: `v` is a live `sqlite3_value` for the duration of the callback.
+        unsafe { sqlite3_value_type(v) == TYPE_NULL }
+    }
+
+    pub fn int(self: &Self, i: usize) i64 {
+        let Some(v) = self.val_at(i) else { return 0 }
+        // SAFETY: `v` is a live `sqlite3_value` for the duration of the callback.
+        unsafe { sqlite3_value_int64(v) }
+    }
+
+    pub fn real(self: &Self, i: usize) f64 {
+        let Some(v) = self.val_at(i) else { return 0.0 }
+        // SAFETY: `v` is a live `sqlite3_value` for the duration of the callback.
+        unsafe { sqlite3_value_double(v) }
+    }
+
+    pub fn text(self: &Self, i: usize) []u8 {
+        let Some(v) = self.val_at(i) else { return "" }
+        // SAFETY: `v` is a live `sqlite3_value`; only read without conversion when its storage class is
+        // already `TEXT` so calling `text()`/`blob()` through `&FnArgs` never reallocates `v` in place.
+        unsafe {
+            if sqlite3_value_type(v) != TYPE_TEXT { return "" }
+            let Some(p) = sqlite3_value_text(v) else { return "" }
+            let n = sqlite3_value_bytes(v)
+            mem.from_raw_parts(u8, p, usize.try_from(n) ?? 0)
+        }
+    }
+
+    pub fn blob(self: &Self, i: usize) []u8 {
+        let Some(v) = self.val_at(i) else { return "" }
+        // SAFETY: `v` is a live `sqlite3_value`; only read without conversion when its storage class is
+        // already `BLOB` so calling `text()`/`blob()` through `&FnArgs` never reallocates `v` in place.
+        unsafe {
+            if sqlite3_value_type(v) != TYPE_BLOB { return "" }
+            let Some(p) = sqlite3_value_blob(v) else { return "" }
+            let n = sqlite3_value_bytes(v)
+            mem.from_raw_parts(u8, p, usize.try_from(n) ?? 0)
+        }
+    }
+}
+
+/// The return slot of an application-defined SQL scalar function (`Conn.create_function`).
+pub const FnResult = struct {
+    ctx: *mut c.sqlite3_context,
+
+    pub fn int(self: &mut Self, v: i64) void {
+        // SAFETY: `self.ctx` is live for the duration of the callback.
+        unsafe { sqlite3_result_int64(self.ctx, v) }
+    }
+
+    pub fn real(self: &mut Self, v: f64) void {
+        // SAFETY: `self.ctx` is live for the duration of the callback.
+        unsafe { sqlite3_result_double(self.ctx, v) }
+    }
+
+    pub fn text(self: &mut Self, @noescape v: []u8) void {
+        let n = i32.try_from(v.len) ?? {
+            // SAFETY: `self.ctx` is live for the duration of the callback.
+            unsafe { sqlite3_result_error_toobig(self.ctx) }
+            return
+        }
+        // SAFETY: `transient()` copies `v` before returning.
+        unsafe { sqlite3_result_text(self.ctx, @bit_cast(*i8, v.ptr), n, transient()) }
+    }
+
+    pub fn blob(self: &mut Self, @noescape v: []u8) void {
+        let n = i32.try_from(v.len) ?? {
+            // SAFETY: `self.ctx` is live for the duration of the callback.
+            unsafe { sqlite3_result_error_toobig(self.ctx) }
+            return
+        }
+        // SAFETY: `transient()` copies `v` before returning.
+        unsafe { sqlite3_result_blob(self.ctx, v.ptr, n, transient()) }
+    }
+
+    pub fn set_null(self: &mut Self) void {
+        // SAFETY: `self.ctx` is live for the duration of the callback.
+        unsafe { sqlite3_result_null(self.ctx) }
+    }
+
+    pub fn fail(self: &mut Self, @noescape msg: []u8) void {
+        let n = i32.try_from(msg.len) ?? {
+            // SAFETY: `self.ctx` is live for the duration of the callback.
+            unsafe { sqlite3_result_error_toobig(self.ctx) }
+            return
+        }
+        // SAFETY: SQLite copies `msg` of length `n`.
+        unsafe { sqlite3_result_error(self.ctx, @bit_cast(*i8, msg.ptr), n) }
+    }
+}
+
+/// Options for `Conn.create_function_opts`.
+pub const FnOpts = struct {
+    /// Set `SQLITE_DETERMINISTIC`: promise SQLite the function always returns the same output for
+    /// the same inputs (enabling constant folding and use in generated columns / indexes).
+    pub deterministic: bool = false,
+    /// Omit `SQLITE_DIRECTONLY`: allow views, triggers, CHECK constraints and generated columns
+    /// in the database schema to invoke this function.  Only enable on trusted database schemas.
+    pub allow_in_schema: bool = false,
+}
+
+/// A scalar SQL function callback registered with `Conn.create_function`.
+pub const ScalarFn = fn(&FnArgs, &mut FnResult) void
+
+pub(package) extern "c" fn invoke_scalar_fn(
+    ctx: ?*mut c.sqlite3_context,
+    argc: i32,
+    argv: ?*mut ?*mut c.sqlite3_value,
+) void {
+    let Some(cctx) = ctx else { return }
+    // SAFETY: `sqlite3_user_data` holds the `Shared(ScalarFn)` pointer kept alive by `Conn.funcs`
+    // until `Conn.close` closes the SQLite handle.
+    unsafe {
+        let Some(raw) = sqlite3_user_data(cctx) else { return }
+        let func = *@bit_cast(*ScalarFn, raw)
+        let n = usize.try_from(argc) ?? 0
+        let vals = match argv {
+            Some(p) => mem.from_raw_parts(?*mut c.sqlite3_value, p as *?*mut c.sqlite3_value, n),
+            None => &[],
+        }
+        let args = FnArgs { vals: vals }
+        var res = FnResult { ctx: cctx }
+        func(&args, &mut res)
+    }
+}
+
+test "FnOpts default to the strict, direct-only registration" {
+    let o = FnOpts {}
+    testing.expect(not o.deterministic and not o.allow_in_schema)?
+}
