@@ -1308,6 +1308,33 @@ def tooling_unit_runs(worktree: str, train: list[Entry]) -> list[list[str]]:
     return [modules] if modules else []
 
 
+# Unit modules too slow for the spot checks (measured: test_cross cross-compiles the corpus, ~26 min; master-ci's
+# full tier runs it on what lands).  A lane naming one gets it only when the train touches CROSS_PATHS or the lane
+# narrows it with `-k` (then it is a filtered run, kept as named).
+SLOW_UNIT_MODULES = ("tests.unit.test_cross",)
+CROSS_PATHS = ("tests/unit/test_cross.py", "tests/unit/test_wasm.py", "tools/cross", "tools/affected.py",
+               "charmc/src/codegen/", "charmc/src/target", "charmc/src/link", "charmc/src/driver", "std/sys/", "std/os/",
+               "std/platform", "third_party/", "bootstrap/", "tests/charmc/wasm_build.py", "tests/run_tests.py")
+
+
+def touches_cross(worktree: str) -> bool:
+    """Does the train change cross/darwin/target code (CROSS_PATHS)?  True when the diff cannot be read."""
+    done = git(worktree, "diff", "--name-only", f"{ORIGIN_TRUNK}...HEAD")
+    if done.returncode != 0:
+        return True
+    return any(path.startswith(CROSS_PATHS) or "darwin" in path or "macos" in path for path in done.stdout.split())
+
+
+def drop_slow_modules(worktree: str, words: list[str]) -> list[str]:
+    """`words` without the whole-module slow unit modules (SLOW_UNIT_MODULES), unless the train touches cross code
+    or the words carry `-k` filters (an explicit narrowing); each drop is logged."""
+    slow = [w for w in words if w in SLOW_UNIT_MODULES]
+    if not slow or "-k" in words or touches_cross(worktree):
+        return words
+    log(f"NOTE slow unit module(s) not run in the spot checks (no cross/target path changed; master-ci runs them): {', '.join(slow)}")
+    return [w for w in words if w not in slow]
+
+
 def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     """The `./x test` runs for the train's --tests: one run of every lane's plain targets together (their union, in
     order), one run per lane that names `-k` filters, of that lane's own targets and filters, and one run of the
@@ -1317,7 +1344,7 @@ def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     plain: list[str] = []
     filtered: list[list[str]] = []
     for e in train:
-        words = matched_tests(worktree, e)
+        words = drop_slow_modules(worktree, matched_tests(worktree, e))
         if "-k" in words:
             if words not in filtered:
                 filtered.append(words)
