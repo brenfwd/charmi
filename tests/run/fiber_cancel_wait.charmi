@@ -1,13 +1,14 @@
-// `Stream.set_cancel`, `Listener.set_cancel`, `fiber.wait_readable_or` / `wait_writable_or`: a fiber parked on
+// `Stream.read_or` / `with_cancel`, `Listener.accept_or`, `fiber.wait_readable_or` / `wait_writable_or`: a fiber parked on
 // a never-ready socket also parks on a `Cancel`; another fiber cancels it and the wait ends (`Cancelled`, or
-// `Err(Cancelled)` for read/accept), freeing the descriptor's waiter slot (a later wait is not
+// `Err(Cancelled)` for read, `Ok(None)` for accept), freeing the descriptor's waiter slot (a later wait is not
 // `AlreadyExists`).  No sleeps: the canceller yields, and the outcome is the same if it runs before the park.
 // expect-output:
 // ready: Ready
 // cancelled wait: Cancelled, slot free
 // parked read: Cancelled
-// parked accept: Cancelled
-// read_until on a cancelled stream: Cancelled
+// parked accept: None
+// with_cancel read_until: Cancelled
+// server shape: stopped on cancel
 // writable_or on a free socket: Ready
 import std.collections.List
 import std.fiber
@@ -92,10 +93,9 @@ fn test_parked_read(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
     errdefer peer.close()
     errdefer server.close()
     let c = Cancel.of(&ch)
-    server.set_cancel(Some(c))
-    let reader = s.spawn_or_defer(65536, fn |&mut server| () bool {
+    let reader = s.spawn_or_defer(65536, fn |&mut server, c| () bool {
         var buf: [4]u8 = [0u8] ** 4
-        server.read(&mut buf) is Err(IoError.Cancelled)
+        server.read_or(c, &mut buf) is Err(IoError.Cancelled)
     })
     let canceller = s.spawn_or_defer(65536, fn |c| () bool {
         yield_a_few()
@@ -115,14 +115,14 @@ fn test_parked_accept(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
     var l = Listener.bind(env.net(), "127.0.0.1:0")?
     errdefer l.close()
     let c = Cancel.of(&ch)
-    l.set_cancel(Some(c))
-    let acceptor = s.spawn_or_defer(65536, fn |&mut l| () bool {
-        match l.accept() {
-            Ok(conn) => {
+    let acceptor = s.spawn_or_defer(65536, fn |&mut l, c| () bool {
+        match l.accept_or(c) {
+            Ok(Some(conn)) => {
                 conn.close()
                 false
             },
-            Err(e) => e is IoError.Cancelled,
+            Ok(None) => true,
+            Err(_) => false,
         }
     })
     let canceller = s.spawn_or_defer(65536, fn |c| () bool {
@@ -132,21 +132,20 @@ fn test_parked_accept(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
     })
     let ok = acceptor.join()
     let _ = canceller.join()
-    w.print("parked accept: {}\n", if ok { "Cancelled" } else { "FAIL" })?
+    w.print("parked accept: {}\n", if ok { "None" } else { "FAIL" })?
     l.close()
     Ok({})
 }
 
-// `Cancelled` is not retryable: `read_until` returns it instead of looping as it does on `Interrupted`.
-fn test_read_until_cancelled(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+fn test_with_cancel(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
     defer var ch = Channel(u8).unbounded(env.allocator())
     let (peer, var server) = pair(env.net())?
     errdefer peer.close()
     errdefer server.close()
     let c = Cancel.of(&ch)
-    server.set_cancel(Some(c))
-    let reader = s.spawn_or_defer(65536, fn |&mut server, env| () bool {
-        var br = io.BufReader(Conn, 16).init(&mut server)
+    let reader = s.spawn_or_defer(65536, fn |&mut server, c, env| () bool {
+        var cs = server.with_cancel(c)
+        var br = io.BufReader(fiber.Cancellable(net.TcpStream), 16).init(&mut cs)
         var line = List(u8).init(env.allocator())
         let r = br.read_until(10, &mut line)
         line.deinit()
@@ -159,9 +158,46 @@ fn test_read_until_cancelled(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
     })
     let ok = reader.join()
     let _ = canceller.join()
-    w.print("read_until on a cancelled stream: {}\n", if ok { "Cancelled" } else { "FAIL" })?
+    w.print("with_cancel read_until: {}\n", if ok { "Cancelled" } else { "FAIL" })?
     peer.close()
     server.close()
+    Ok({})
+}
+
+// A server value holding a borrow (`env`) served on a listener it does not own, from a closure capturing both:
+// the shape that failed to compile while `Listener` held a cancel view.
+const Svc = struct {
+    env: &Env,
+    stop: Channel(u8),
+
+    // True when the cancel ended the loop.
+    fn serve(self: &Self, l: &mut Listener) bool {
+        loop {
+            match l.accept_or(Cancel.of(&self.stop)) {
+                Ok(Some(conn)) => conn.close(),
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+fn test_server_shape(env: &Env, s: &Scheduler, w: dyn io.Writer) !void {
+    defer var listener = Listener.bind(env.net(), "127.0.0.1:0")?
+    let svc = Svc { env: env, stop: Channel(u8).unbounded(env.allocator()) }
+    let server = s.spawn_or_defer(65536, fn |&svc, &mut listener| () bool {
+        svc.serve(&mut listener)
+    })
+    let canceller = s.spawn_or_defer(65536, fn |&svc| () bool {
+        yield_a_few()
+        Cancel.of(&svc.stop).cancel()
+        true
+    })
+    let served = server.join()
+    let _ = canceller.join()
+    let Svc { env: _, stop } = svc
+    stop.deinit()
+    w.print("server shape: {}\n", if served { "stopped on cancel" } else { "FAIL" })?
     Ok({})
 }
 
@@ -184,7 +220,8 @@ fn run(env: &Env, w: dyn io.Writer) !void {
     test_ready_and_cancelled(env, &s, w)?
     test_parked_read(env, &s, w)?
     test_parked_accept(env, &s, w)?
-    test_read_until_cancelled(env, &s, w)?
+    test_with_cancel(env, &s, w)?
+    test_server_shape(env, &s, w)?
     test_writable_ready(env, &s, w)?
     s.close()
     Ok({})
