@@ -14,6 +14,7 @@ import std.fiber.queues.waiters_add
 import std.fiber.queues.waiters_remove
 import std.fiber.stacks.park
 import std.fiber.yield_now
+import std.heap
 import std.io
 import std.io.IoError
 import std.net
@@ -24,6 +25,7 @@ import std.sync.MutexGuard
 import std.sync.RecvError
 import std.sync.SendError
 import std.sys
+import std.testing
 // std.fiber.wait
 import std.time
 import std.time.Duration
@@ -171,6 +173,23 @@ pub(package) fn wait_readable_timeout(comptime S: Source, src: &S, t: Duration) 
     wait_fd(src.raw_fd(), Interest.READABLE, deadline_of(Some(t)), limit_of(Some(t)))
 }
 
+/// Waits until `src` is writable or `t` has passed (`Err(WouldBlock)` then), as `wait_readable_timeout`.
+pub(package) fn wait_writable_timeout(comptime S: Source, src: &S, t: Duration) IoError!void {
+    wait_fd(src.raw_fd(), Interest.WRITABLE, deadline_of(Some(t)), limit_of(Some(t)))
+}
+
+// `sync.Parker.wait_readable`: parks the running fiber until `fd` is readable or `timeout_ns`
+// passes (0 = ready, -1 = WouldBlock, >0 = errno).
+pub(package) fn parker_wait_readable(_s: usize, fd: i32, timeout_ns: u64) i32 {
+    let t = Duration.from_nanos(timeout_ns)
+    match wait_fd(fd, Interest.READABLE, deadline_of(Some(t)), limit_of(Some(t))) {
+        Ok(_) => 0,
+        Err(IoError.WouldBlock) => 0 - 1,
+        Err(IoError.Os(e)) => e,
+        Err(_) => sys.EIO,
+    }
+}
+
 /// Waits until `src` is writable (as `wait_readable`: at most one concurrent
 /// write waiter per descriptor, `AlreadyExists` for a second; a concurrent
 /// read wait on the same descriptor is allowed).
@@ -178,129 +197,159 @@ pub(package) fn wait_writable(comptime S: Source, src: &S) IoError!void {
     wait_fd(src.raw_fd(), Interest.WRITABLE, None, None)
 }
 
-/// A TCP connection for fibers: a non-blocking `net.TcpStream` whose
-/// operations park the fiber when they would block.  Linear (so one
-/// descriptor never has two waiters); `io.Reader` and `io.Writer`.
-pub const Conn = @satisfies(io.Reader, io.Writer, Source) linear struct {
-    stream: net.TcpStream,
-    timeout: ?Duration,
-    until: ?Until,
+/// What a fiber connection needs of its stream: `io.Stream` and a descriptor, switched to non-blocking mode,
+/// shut down and closed.  `net.TcpStream`, `net.UnixStream` and `net.RfcommStream` qualify.
+pub const Transport = interface {
+    io.Reader
+    io.Writer
+    Source
+    fn set_nonblocking(self: &mut Self, on: bool) IoError!void
+    fn shutdown(self: &mut Self, how: net.Shutdown) IoError!void
+    fn close(self: Self) void
+}
 
-    /// The connection of `stream`, switched to non-blocking mode; on
-    /// failure the stream comes back.
-    pub fn from(stream: net.TcpStream) (IoError, net.TcpStream)!Conn {
-        var s = stream
-        match s.set_nonblocking(true) {
-            Ok(_) => Ok(Conn { stream: s, timeout: None, until: None }),
-            Err(e) => Err((e, s)),
-        }
-    }
+/// A `Transport` that connects without blocking and reports the outcome (`take_error`).
+pub const Connecting = interface {
+    Transport
+    fn take_error(self: &mut Self) IoError!?IoError
+}
 
-    /// A time limit for each wait of `read` and `write` (None: forever),
-    /// on the scheduler's clock; expiry is `Err(IoError.WouldBlock)`.  With
-    /// no scheduler on the thread there is no clock to read: each `poll(2)`
-    /// then waits at most `t` on the kernel's timer.
-    pub fn set_timeout(self: &mut Self, t: ?Duration) void { self.timeout = t }
+/// A connection for fibers over the stream type `S` (`net.TcpStream`, `net.UnixStream`,
+/// `net.RfcommStream`): a non-blocking `S` whose operations park the fiber when they would block.
+/// Linear (so one descriptor never has two waiters); `io.Reader` and `io.Writer`.
+pub fn Stream(comptime S: Transport) type {
+    @satisfies(io.Reader, io.Writer, Source) linear struct {
+        stream: S,
+        timeout: ?Duration,
+        until: ?Until,
 
-    /// A limit for the whole connection (None: none): once `clock` reads `at`, every `read` and `write` is
-    /// `Err(IoError.WouldBlock)`, however steadily the other end sends.  `set_timeout` limits one wait only, so a
-    /// peer sending a byte just inside it each time holds the connection forever without this.
-    pub fn set_deadline(self: &mut Self, clock: &time.Clock, at: ?time.Instant) void {
-        self.until = match at {
-            Some(i) => Some(Until { clock: clock, at: i }),
-            None => None,
-        }
-    }
-
-    // The longest the next wait may take: the timeout, cut to what is left before the deadline
-    // (`Err(WouldBlock)` once it has passed).
-    fn wait_time(self: &Self) IoError!?Duration {
-        let u = self.until ?? return Ok(self.timeout)
-        let left = u.at.since(u.clock.now()) ?? return Err(IoError.WouldBlock)
-        if left.is_zero() { return Err(IoError.WouldBlock) }
-        match self.timeout {
-            Some(t) => Ok(Some(if t.as_nanos() < left.as_nanos() { t } else { left })),
-            None => Ok(Some(left)),
-        }
-    }
-
-    /// Reads at most `buf.len` bytes, parking until some arrive; `Ok(0)` is
-    /// the end of the stream.
-    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
-        let wait = self.wait_time()?
-        let deadline = deadline_of(wait)
-        let limit = limit_of(wait)
-        loop {
-            match self.stream.read(buf) {
-                Err(IoError.WouldBlock) => wait_fd(
-                    self.stream.raw_fd(),
-                    Interest.READABLE,
-                    deadline,
-                    limit,
-                )?,
-                r => return r,
+        /// The connection of `stream`, switched to non-blocking mode; on
+        /// failure the stream comes back.
+        pub fn from(stream: S) (IoError, S)!Self {
+            var s = stream
+            match s.set_nonblocking(true) {
+                Ok(_) => Ok(Self { stream: s, timeout: None, until: None }),
+                Err(e) => Err((e, s)),
             }
         }
-    }
 
-    /// Writes at least one byte of a non-empty `buf`, parking until the
-    /// socket takes some.
-    pub fn write(self: &mut Self, buf: []u8) IoError!usize {
-        let wait = self.wait_time()?
-        let deadline = deadline_of(wait)
-        let limit = limit_of(wait)
-        loop {
-            match self.stream.write(buf) {
-                Err(IoError.WouldBlock) => wait_fd(
-                    self.stream.raw_fd(),
-                    Interest.WRITABLE,
-                    deadline,
-                    limit,
-                )?,
-                r => return r,
+        /// A time limit for each wait of `read` and `write` (None: forever),
+        /// on the scheduler's clock; expiry is `Err(IoError.WouldBlock)`.  With
+        /// no scheduler on the thread there is no clock to read: each `poll(2)`
+        /// then waits at most `t` on the kernel's timer.
+        pub fn set_timeout(self: &mut Self, t: ?Duration) void { self.timeout = t }
+
+        /// A limit for the whole connection (None: none): once `clock` reads `at`, every `read` and `write` is
+        /// `Err(IoError.WouldBlock)`, however steadily the other end sends.  `set_timeout` limits one wait only, so a
+        /// peer sending a byte just inside it each time holds the connection forever without this.
+        pub fn set_deadline(self: &mut Self, clock: &time.Clock, at: ?time.Instant) void {
+            self.until = match at {
+                Some(i) => Some(Until { clock: clock, at: i }),
+                None => None,
             }
         }
-    }
 
-    /// Writes all of `buf`: `WriteZero` if the stream accepts none of a non-empty rest, `Short` if it reports more
-    /// than it was given (as `io.Writer.write_all`).
-    pub fn write_all(self: &mut Self, buf: []u8) IoError!void {
-        var rest = buf
-        while rest.len > 0 {
-            let n = self.write(rest)?
-            if n == 0 { return Err(IoError.WriteZero) }
-            rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)
+        // The longest the next wait may take: the timeout, cut to what is left before the deadline
+        // (`Err(WouldBlock)` once it has passed).
+        fn wait_time(self: &Self) IoError!?Duration {
+            let u = self.until ?? return Ok(self.timeout)
+            let left = u.at.since(u.clock.now()) ?? return Err(IoError.WouldBlock)
+            if left.is_zero() { return Err(IoError.WouldBlock) }
+            match self.timeout {
+                Some(t) => Ok(Some(if t.as_nanos() < left.as_nanos() { t } else { left })),
+                None => Ok(Some(left)),
+            }
         }
-        Ok()
-    }
 
-    /// Nothing to do: a connection is unbuffered.
-    pub fn flush(self: &mut Self) IoError!void { Ok() }
+        /// Reads at most `buf.len` bytes, parking until some arrive; `Ok(0)` is
+        /// the end of the stream.
+        pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
+            let wait = self.wait_time()?
+            let deadline = deadline_of(wait)
+            let limit = limit_of(wait)
+            loop {
+                match self.stream.read(buf) {
+                    Err(IoError.WouldBlock) => wait_fd(
+                        self.stream.raw_fd(),
+                        Interest.READABLE,
+                        deadline,
+                        limit,
+                    )?,
+                    r => return r,
+                }
+            }
+        }
 
-    /// The descriptor (`event.Source`).
-    pub fn raw_fd(self: &Self) i32 { self.stream.raw_fd() }
+        /// Writes at least one byte of a non-empty `buf`, parking until the
+        /// socket takes some.
+        pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+            let wait = self.wait_time()?
+            let deadline = deadline_of(wait)
+            let limit = limit_of(wait)
+            loop {
+                match self.stream.write(buf) {
+                    Err(IoError.WouldBlock) => wait_fd(
+                        self.stream.raw_fd(),
+                        Interest.WRITABLE,
+                        deadline,
+                        limit,
+                    )?,
+                    r => return r,
+                }
+            }
+        }
 
-    /// The address of the other end.
-    pub fn peer_addr(self: &Self) IoError!net.SocketAddr { self.stream.peer_addr() }
+        /// Writes all of `buf`: `WriteZero` if the stream accepts none of a non-empty rest, `Short` if it reports more
+        /// than it was given (as `io.Writer.write_all`).
+        pub fn write_all(self: &mut Self, buf: []u8) IoError!void {
+            var rest = buf
+            while rest.len > 0 {
+                let n = self.write(rest)?
+                if n == 0 { return Err(IoError.WriteZero) }
+                rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)
+            }
+            Ok()
+        }
 
-    /// Shuts down reading, writing or both.
-    pub fn shutdown(self: &mut Self, how: net.Shutdown) IoError!void { self.stream.shutdown(how) }
+        /// Nothing to do: a connection is unbuffered.
+        pub fn flush(self: &mut Self) IoError!void { Ok() }
 
-    /// The stream, back in blocking mode.
-    pub fn into_inner(self: Self) net.TcpStream {
-        let Conn { stream, timeout: _, until: _ } = self
-        var s = stream
-        let _ = s.set_nonblocking(false)
-        s
-    }
+        /// The descriptor (`event.Source`).
+        pub fn raw_fd(self: &Self) i32 { self.stream.raw_fd() }
 
-    /// Closes the connection.
-    @release
-    pub fn close(self: Self) void {
-        let Conn { stream, timeout: _, until: _ } = self
-        stream.close()
+        /// The stream itself (for what `S` has beyond a `Transport`: `peer_addr`, ...).
+        pub fn inner(self: &Self) &S { &self.stream }
+
+        /// Shuts down reading, writing or both.
+        pub fn shutdown(self: &mut Self, how: net.Shutdown) IoError!void {
+            self.stream.shutdown(how)
+        }
+
+        /// The stream, back in blocking mode.
+        pub fn into_inner(self: Self) S {
+            let Self { stream, timeout: _, until: _ } = self
+            var s = stream
+            let _ = s.set_nonblocking(false)
+            s
+        }
+
+        /// Closes the connection.
+        @release
+        pub fn close(self: Self) void {
+            let Self { stream, timeout: _, until: _ } = self
+            stream.close()
+        }
     }
 }
+
+/// A TCP connection for fibers.
+pub const Conn = Stream(net.TcpStream)
+
+/// A Unix-domain connection for fibers (`UnixConn.from` a connected or accepted `net.UnixStream`).
+pub const UnixConn = Stream(net.UnixStream)
+
+/// A Bluetooth RFCOMM link for fibers (`connect_rfcomm`).
+pub const RfcommConn = Stream(net.RfcommStream)
 
 /// A listening socket for fibers: `accept` parks until a connection
 /// arrives.  Linear.
@@ -400,7 +449,29 @@ pub(package) fn connect_timeout(
 }
 
 fn connect_within(net_cap: &net.Net, addr_to: net.SocketAddr, t: ?Duration) IoError!Conn {
-    var s = net.TcpStream.connect_nonblocking(net_cap, addr_to)?
+    finish_connect(net.TcpStream, net.TcpStream.connect_nonblocking(net_cap, addr_to)?, t)
+}
+
+/// Connects to channel `channel` of the Bluetooth device `addr`, parking at most `t` (None: until the
+/// link is up or fails; a page takes up to about 5 s), as `connect_timeout`.  An error comes unchanged,
+/// so `net.RfcommStream.should_retry` applies.
+pub(package) fn connect_rfcomm(
+    net_cap: &net.Net,
+    addr: net.BtAddr,
+    channel: u8,
+    t: ?Duration,
+) IoError!RfcommConn {
+    finish_connect(
+        net.RfcommStream,
+        net.RfcommStream.connect_nonblocking(net_cap, addr, channel)?,
+        t,
+    )
+}
+
+// Waits until the connecting stream `s` is writable (or `t` passes), then reports its connect error;
+// the stream is closed on any failure.
+fn finish_connect(comptime S: Connecting, stream: S, t: ?Duration) IoError!Stream(S) {
+    var s = stream
     if wait_fd(s.raw_fd(), Interest.WRITABLE, deadline_of(t), limit_of(t)) is Err(e) {
         s.close()
         return Err(e)
@@ -416,7 +487,7 @@ fn connect_within(net_cap: &net.Net, addr_to: net.SocketAddr, t: ?Duration) IoEr
             return Err(e)
         },
     }
-    Ok(Conn { stream: s, timeout: None, until: None })
+    Ok(Stream(S) { stream: s, timeout: None, until: None })
 }
 
 /// A queue other threads and fibers send to and a fiber receives from: now

@@ -32,10 +32,12 @@ standard library's I/O modules fit together.
 - [Static builds](24-static-builds.md)
 - [Collections and formatting conveniences](25-collections-and-formatting-conveniences.md)
 - [Everyday helpers](26-everyday-helpers.md)
-- [Web front ends: `std.web`](27-web-front-ends.md)
-- [Web Push: `web.Push` and `std.web.push`](28-web-push.md)
+- Web front ends and the Web Push hub (`web.spa`, `web.Live`, `web.Push`, `web.pwa`) are the first-party package
+  `web` (`charmi add web`): [front ends](../../pkg/web/docs/front-ends.md), [Web Push](../../pkg/web/docs/push.md).
+  std keeps the protocol layer: `std.web.push` (RFC 8030/8291/8292, VAPID) and `std.web.ts` (TypeScript declarations).
 - [HTTP: `std.http`](29-http.md)
 - [Typed SQL: `std.db.orm`](30-typed-sql.md)
 - [Database migrations: `std.db.migrate`](31-database-migrations.md)
 - [URLs: `std.url`](32-urls.md)
+- [Bluetooth serial links: `net.RfcommStream`](33-bluetooth-serial.md)
 <!-- /split-docs:toc -->

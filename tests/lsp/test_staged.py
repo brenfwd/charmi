@@ -5,7 +5,7 @@ back (lowering and the CIR checkers) completes the diagnostics later, from the s
 analysis stops for a newer edit of its document or for the cancellation of its request, and a background analysis
 is put aside after its front while messages wait.  The tests count stages through the server's
 ``analysis: URI: STAGES -> OUTCOME`` trace lines, and make a message arrive while an analysis runs with the
-``CHARMI_LSP_PAUSE_BEFORE`` hook (the server logs that it paused and waits for input): event order, never time.
+``lsp-pause`` test hook (the server logs that it paused and waits for input): event order, never time.
 
     uv run python -m unittest tests.lsp.test_staged
 """
@@ -38,7 +38,7 @@ REQUEST_CANCELLED = -32800
 
 class StagedAnalysisTest(unittest.TestCase):
     def start(self, delay_ms: int, pause: str | None = None) -> None:
-        env = {"CHARMI_LSP_PAUSE_BEFORE": pause} if pause else None
+        env = {"CHARMI_TEST_HOOKS": "lsp-pause=" + pause} if pause else None
         self.c = LspClient(env=env)
         self.c.request("initialize", {
             "processId": os.getpid(), "rootUri": "file://" + ROOT, "capabilities": {},

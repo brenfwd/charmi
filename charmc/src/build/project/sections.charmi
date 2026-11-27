@@ -10,6 +10,7 @@ import build.project.ProfileSpec
 import build.project.audit_pattern_problem
 import build.project.builtin_profile
 import build.project.find_profile
+import build.project.is_first_party
 import build.project.is_hex
 import build.project.is_identifier
 import build.project.manifest_read.Ctx
@@ -684,6 +685,8 @@ pub fn dep_spec(name: Text, dev: bool, manifest: Text, span: ?Span) DepSpec {
         branch: None,
         version: None,
         req: None,
+        toolchain: false,
+        subdir: None,
         optional: false,
         default_features: true,
         features: diagnostics.EMPTY,
@@ -798,6 +801,9 @@ pub fn read_string_dependency(
     span: ?Span,
     spec: &mut DepSpec,
 ) Abort!bool {
+    if ds.get_text(value) == TOOLCHAIN_SOURCE {
+        return read_toolchain_dependency(ds, cx, sub, span, spec)
+    }
     defer var vb = List(u8).init(ds.alloc())
     put(&mut vb, ds.get_text(value))?
     defer var url = List(u8).init(ds.alloc())
@@ -818,6 +824,41 @@ pub fn read_string_dependency(
     }
     spec.git = Some(ds.text(&url)?)
     spec.req = Some(ds.text(&req)?)
+    Ok(true)
+}
+
+/// The string `web = "toolchain"`: the toolchain's own copy of a first-party package.
+pub const TOOLCHAIN_SOURCE: []u8 = "toolchain"
+
+/// `name = "toolchain"`: K0001 at the entry when `name` is no first-party package; true when `spec` is filled.
+fn read_toolchain_dependency(
+    ds: &mut Diagnostics,
+    cx: Ctx,
+    sub: []u8,
+    span: ?Span,
+    spec: &mut DepSpec,
+) Abort!bool {
+    if not is_first_party(ds.get_text(spec.name)) {
+        let ps: [_]Part = [
+            Part.L("the dependency `"),
+            Part.L(sub),
+            Part.L("` in `"),
+            Part.T(cx.path),
+            Part.L("` asks the toolchain for `"),
+            Part.T(spec.name),
+            Part.L("`, which is not a first-party package"),
+        ]
+        let msg = cat(ds, &ps)?
+        err(
+            ds,
+            msg,
+            span,
+            "not a first-party package",
+            "the toolchain ships the packages `web`; another package is a path or a git URL: `charmi add ../dir` or `charmi add host/user/repo`",
+        )?
+        return Ok(false)
+    }
+    spec.toolchain = true
     Ok(true)
 }
 
@@ -925,9 +966,7 @@ pub fn dep_entries_in(
         var spec = dep_spec(name_t, dev, cx.path, span)
         if kind_is(x.kind, Kind.Str) {
             if read_string_dependency(ds, cx, &sub, x.text, span, &mut spec)? {
-                if manifest_mut(sp, idx) is Some(m) {
-                    if dev { m.dev_dependencies.push(spec) } else { m.dependencies.push(spec) }?
-                }
+                push_dep(ds, sp, idx, tbl, spec)?
             }
             continue
         }
@@ -940,7 +979,7 @@ pub fn dep_entries_in(
             put(kb, ds.get_text(kn.key))?
             let key = kb.as_slice()
             let kspan = key_span(ds, cx.file, &sub, key) ?? span
-            let known = (key is "path" | "git" | "rev" | "tag" | "branch" | "version") or
+            let known = (key is "path" | "git" | "subdir" | "rev" | "tag" | "branch" | "version") or
                 features.is_dep_feature_key(key)
             if not known {
                 let ps: [_]Part = [
@@ -958,7 +997,7 @@ pub fn dep_entries_in(
                     m1,
                     kspan,
                     "unknown dependency key",
-                    "a dependency takes `path`, `git` with one of `rev` / `tag` / `branch`, `version`, `optional`, `features` and `default-features`",
+                    "a dependency takes `path`, `git` with one of `rev` / `tag` / `branch` and an optional `subdir`, `version`, `optional`, `features` and `default-features`",
                 )?
                 ok = false
                 continue
@@ -1029,6 +1068,32 @@ pub fn dep_entries_in(
                         "write e.g. `https://host/user/repo.git` or `file:///dir/repo.git`",
                     )?
                     ok = false
+                }
+            } else if key == "subdir" {
+                let why2 = subdir_problem(vs)
+                if why2.len > 0 {
+                    let ps: [_]Part = [
+                        Part.L("`"),
+                        Part.L(&sub),
+                        Part.L(".subdir` in `"),
+                        Part.T(cx.path),
+                        Part.L("` "),
+                        Part.L(why2),
+                        Part.L(": `"),
+                        Part.T(vt),
+                        Part.L("`"),
+                    ]
+                    let message = cat(ds, &ps)?
+                    err(
+                        ds,
+                        message,
+                        kspan,
+                        "not a directory of the repository",
+                        "write the package's directory relative to the repository's root, such as `subdir = \"pkg/z\"`",
+                    )?
+                    ok = false
+                } else {
+                    spec.subdir = Some(vt)
                 }
             } else if key == "rev" {
                 if vs.len < 7 or vs.len > 40 or not is_hex(vs) {
@@ -1128,6 +1193,19 @@ pub fn dep_entries_in(
             err(ds, m1, span, "no source", &hb)?
             continue
         }
+        if spec.subdir.is_some() and spec.git.is_none() {
+            let entry = cat(ds, &head)?
+            let ps: [_]Part = [Part.T(entry), Part.L("has `subdir` without `git`")]
+            let message = cat(ds, &ps)?
+            err(
+                ds,
+                message,
+                span,
+                "`subdir` of no repository",
+                "`subdir` picks a directory of a `git` repository; for a local package, put the directory in `path`",
+            )?
+            continue
+        }
         if spec.path.is_some() and refs > 0 {
             let m0 = cat(ds, &head)?
             let ps: [_]Part = [
@@ -1174,9 +1252,73 @@ pub fn dep_entries_in(
             )?
             continue
         }
-        if manifest_mut(sp, idx) is Some(m) {
-            if dev { m.dev_dependencies.push(spec) } else { m.dependencies.push(spec) }?
-        }
+        push_dep(ds, sp, idx, tbl, spec)?
     }
     Ok()
+}
+
+/// Why `s` is not a `subdir` (a relative path inside the repository, `/`-separated); "" when it is one.
+pub fn subdir_problem(s: []u8) []u8 {
+    if s.get(0) is Some(c) and *c == b'/' { return "must be relative to the repository's root" }
+    var start: usize = 0
+    for i in 0..s.len + 1 {
+        let c = match s.get(i) {
+            Some(c) => *c,
+            None => b'/',
+        }
+        if c == b'\\' { return "must use `/` between directories" }
+        if c != b'/' { continue }
+        let seg = s.slice(start, i) ?? ""
+        if seg == ".." { return "must stay inside the repository (no `..`)" }
+        if seg.len == 0 or seg == "." { return "must name directories (no empty or `.` parts)" }
+        start = i + 1
+    }
+    ""
+}
+
+/// The table of local replacements: `[patch]` `web = { path = "../charmi/pkg/web" }`.
+pub const PATCH_TABLE: []u8 = "patch"
+
+/// Files `spec` under the table `tbl` it was read from (`[dependencies]`, `[dev-dependencies]`, `[patch]`); K0001
+/// for a `[patch]` entry that is not a local directory.
+fn push_dep(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    tbl: []u8,
+    spec: DepSpec,
+) Abort!void {
+    let patch = tbl == PATCH_TABLE
+    if patch and spec.path.is_none() {
+        let ps: [_]Part = [
+            Part.L("the `[patch]` entry `"),
+            Part.T(spec.name),
+            Part.L("` in `"),
+            Part.T(spec.manifest),
+            Part.L("` is not a local directory"),
+        ]
+        let msg = cat(ds, &ps)?
+        patch_not_a_path(ds, spec, msg)?
+        return Ok()
+    }
+    let m = manifest_mut(sp, idx) ?? return Ok()
+    if patch {
+        m.patches.push(spec)?
+    } else if spec.dev {
+        m.dev_dependencies.push(spec)?
+    } else {
+        m.dependencies.push(spec)?
+    }
+    Ok()
+}
+
+/// K0001 `msg` at a `[patch]` entry, with the form it takes as help.
+fn patch_not_a_path(ds: &mut Diagnostics, spec: DepSpec, msg: Text) Abort!void {
+    defer var help = List(u8).init(ds.alloc())
+    put(&mut help, "a patch replaces a dependency by a checkout: `")?
+    put(&mut help, ds.get_text(spec.name))?
+    put(&mut help, " = { path = \"../")?
+    put(&mut help, ds.get_text(spec.name))?
+    put(&mut help, "\" }` (`charmi dev NAME PATH` writes it)")?
+    err(ds, msg, spec.span, "not a path", &help)
 }

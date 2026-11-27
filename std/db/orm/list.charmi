@@ -1,0 +1,234 @@
+// std.db.orm.list: `IN $list` parameters of std.db.orm's statement macros: the element type a list argument
+// holds (checked against the column), the argument as a slice, and its binding as one JSON array that the
+// rendered `IN (SELECT value FROM json_each(?N))` reads.
+
+import std.collections.List
+import std.db as sdb
+import std.db.orm
+import std.db.orm.core
+import std.io
+import std.json
+import std.json.write as jw
+import std.mem.Allocator
+import std.meta.text
+import std.str.String
+
+const DbError = sdb.Error
+
+/// `E` is a single-column row struct (`struct { pub id: i64 }`, as `INSERT .. RETURNING id` returns), so a
+/// `List(E)` or `RowList(E)` can be passed directly to `IN $rows` without copying into a `List(i64)`.
+fn is_single_col_row(comptime E: type) bool {
+    comptime if E.kind_of == .Struct and E != String and E != List(u8) {
+        E.fields.len == 1
+    } else {
+        false
+    }
+}
+
+/// `E` is a multi-column row struct (rejected by `IN $rows` with a dedicated error).
+fn is_multi_col_row(comptime E: type) bool {
+    comptime if E.kind_of == .Struct and E != String and E != List(u8) {
+        E.fields.len > 1
+    } else {
+        false
+    }
+}
+
+/// Whether scalar value type `V` fits the column's `Bound` type `B`.
+fn scalar_fits(comptime B: type, comptime V: type) bool {
+    comptime {
+        V == B or
+            (B.kind_of == .Int and V.kind_of == .Int) or
+            (B == []u8 and (V == String or orm.is_name_enum(V)))
+    }
+}
+
+/// The element type of the list argument `T` of an `IN $list` parameter whose values have the column type
+/// `B` (a `Bound` type): `T` is `[]E`, `[N]E`, `List(E)`, `RowList(E)` or a reference to one, where `E` is
+/// `B`, an integer type for an integer column, `String` or a plain enum for a text one, or a single-column
+/// row struct whose field fits `B`.
+pub fn ListElem(comptime B: type, comptime T: type) type {
+    comptime {
+        if not is_list_arg(Unref(T)) {
+            @compile_error_at(
+                @caller_span(),
+                core.cat(
+                    "`IN $list` takes a slice, array or `List` of values, not `",
+                    text.name(T),
+                    "`",
+                ),
+                "bind the values as a `[]T` or `List(T)`",
+            )
+        }
+        let E = ElemOf(T)
+        if is_single_col_row(E) {
+            let F = E.fields[0].ty
+            if not scalar_fits(B, F) {
+                @compile_error_at(
+                    @caller_span(),
+                    core.cat(
+                        core.cat(
+                            "`IN $list` compares with `",
+                            text.name(B),
+                            "` values, and the row's column is `",
+                        ),
+                        text.name(F),
+                        "`",
+                    ),
+                    core.cat("return a column of `", text.name(B), "`"),
+                )
+            }
+            return E
+        }
+        if is_multi_col_row(E) {
+            @compile_error_at(
+                @caller_span(),
+                core.cat(
+                    "`IN $list` takes single-column rows, and `",
+                    text.name(E),
+                    core.cat("` has ", text.fmt("{}", E.fields.len), " columns"),
+                ),
+                "return one column (`RETURNING id` or `SELECT id ..`)",
+            )
+        }
+        if not scalar_fits(B, E) {
+            @compile_error_at(
+                @caller_span(),
+                core.cat(
+                    core.cat(
+                        "`IN $list` compares with `",
+                        text.name(B),
+                        "` values, and the list holds `",
+                    ),
+                    text.name(E),
+                    "`",
+                ),
+                core.cat("bind a list of `", text.name(B), "`"),
+            )
+        }
+        E
+    }
+}
+
+/// The element type of a list argument `T`: `[]E`, `[N]E`, `List(E)` or a reference to one (`T` itself
+/// when it is none of them).
+pub fn ElemOf(comptime T: type) type {
+    comptime if T.kind_of == .Ref {
+        ElemOf(T.child)
+    } else if is_list_arg(T) and T.kind_of != .Struct {
+        T.child
+    } else if is_list_arg(T) {
+        @type_of(T.as_slice).result.child
+    } else {
+        T
+    }
+}
+
+/// `T` without its `&`.
+fn Unref(comptime T: type) type {
+    comptime if T.kind_of == .Ref { T.child } else { T }
+}
+
+/// `T` is a slice, an array or a `List` (anything else with `as_slice` but `String`).
+fn is_list_arg(comptime T: type) bool {
+    comptime if T.kind_of == .Slice or T.kind_of == .Array { return true }
+    comptime if T.kind_of == .Struct { return T.has("as_slice") and T != String }
+    false
+}
+
+/// The list argument `*v` of an `IN $list` parameter as a slice.
+pub fn list_arg(comptime T: type, v: &T) []ElemOf(T) {
+    comptime if T.kind_of == .Ref {
+        list_arg(T.child, &**v)
+    } else if T.kind_of == .Slice or T.kind_of == .Array {
+        v[0..v.len]
+    } else if T.kind_of == .Struct {
+        v.as_slice()
+    } else {
+        let none: []T = &[]  // not a list: `ListElem` reports it
+        none
+    }
+}
+
+/// Binds the values `v` of an `IN $list` parameter to parameter `i` as one JSON array (text `json_each`
+/// reads), made in `alloc` and freed once SQLite has its copy.
+pub fn bind_list(
+    comptime St: sdb.Stmt,
+    comptime E: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: []E,
+) DbError!void {
+    comptime if is_single_col_row(E) {
+        return bind_row_list(St, E, alloc, st, i, v)
+    }
+    // Integers go as JSON numbers, also bytes: `std.json` writes a `[]u8` as a string.
+    comptime if E.kind_of == .Int and E != i64 {
+        return bind_int_list(St, E, alloc, st, i, v)
+    }
+    let array = match json.to_bytes([]E, alloc, &v) {
+        Ok(a) => a,
+        Err(.Io(_)) => return Err(DbError.OutOfMemory),
+        Err(_) => return Err(DbError.Mismatch),
+    }
+    let r = st.bind_text(i, array.as_slice())
+    array.deinit()
+    r
+}
+
+/// Encodes a slice of non-`i64` integers as a JSON number array (range-checked to `i64`).
+fn bind_int_list(
+    comptime St: sdb.Stmt,
+    comptime E: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: []E,
+) DbError!void {
+    defer var lw = jw.ListWriter.init(alloc)
+    var w = json.Writer.init(dyn io.Writer(&mut lw), jw.Pretty { indent: 0 })
+    write_err(w.begin_array())?
+    for x in v {
+        let n = i64.try_from(x) ?? return Err(DbError.Mismatch)
+        write_err(json.encode(i64, &n, &mut w))?
+    }
+    write_err(w.end_array())?
+    write_err(w.finish())?
+    st.bind_text(i, lw.bytes())
+}
+
+/// Encodes a slice of single-column row structs as a JSON array of their column values.
+fn bind_row_list(
+    comptime St: sdb.Stmt,
+    comptime E: type,
+    alloc: Allocator,
+    st: &mut St,
+    i: i32,
+    v: []E,
+) DbError!void {
+    const F = E.fields[0].ty
+    const name = E.fields[0].name
+    defer var lw = jw.ListWriter.init(alloc)
+    var w = json.Writer.init(dyn io.Writer(&mut lw), jw.Pretty { indent: 0 })
+    write_err(w.begin_array())?
+    for x in v {
+        comptime if F.kind_of == .Int and F != i64 {
+            let n = i64.try_from(@field(x, name)) ?? return Err(DbError.Mismatch)
+            write_err(json.encode(i64, &n, &mut w))?
+        } else {
+            write_err(json.encode(F, &@field(x, name), &mut w))?
+        }
+    }
+    write_err(w.end_array())?
+    write_err(w.finish())?
+    st.bind_text(i, lw.bytes())
+}
+
+fn write_err(r: json.WriteError!void) DbError!void {
+    match r {
+        Ok(_) => Ok(),
+        Err(.Io(_)) => Err(DbError.OutOfMemory),
+        Err(_) => Err(DbError.Mismatch),
+    }
+}

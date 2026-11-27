@@ -17,33 +17,60 @@ import std.env.Env
 import std.fs
 import std.mem
 import std.process.Command
+import std.str
 import std.target
 import std.testing
-import std.toml
+import tools.debpkg
+import tools.packagemeta
 import tools.packager
+import tools.packagesign
 import tools.pkgcmd
+import tools.sdunit
 
 pub const USAGE: []u8 =
-    \\usage: charmi package [--target T]... [--all-targets] [--prebuilt FILE]
+    \\usage: charmi package [--target T]... [--all-targets] [--format F,..] [--prebuilt FILE]
+    \\                      [--sign KEYFILE] [--passphrase-file FILE]
+    \\       charmi package keygen [--out PATH] [--pub PATH] [--passphrase-file FILE | --no-passphrase]
+    \\       charmi package verify FILE [--pub FILE | --public-key BASE64] [--sig FILE]
     \\
     \\  Builds the package in release mode for each target (default: this host) and writes
     \\  target/package/NAME-VERSION-TARGET.tar.gz, NAME-VERSION-TARGET.tar.gz.sha256 and SHA256SUMS.
     \\  Run it at the package's root.  The archive is reproducible: entries sorted, mtime
     \\  SOURCE_DATE_EPOCH (else the HEAD commit's time, else 0), owner root, gzip without a name or time.
     \\
-    \\  --target T       x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos or a triple (repeatable)
-    \\  --all-targets    the targets of `[package.dist] targets`
-    \\  --prebuilt FILE  package this executable for the one target instead of building it
+    \\  --target T              x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos or a triple (repeatable)
+    \\  --all-targets           the targets of `[package.dist] targets`
+    \\  --format F,..           also write these formats (repeatable; adds to `[package.dist] formats`):
+    \\                          deb  NAME_VERSION_ARCH.deb for each Linux target, installing to /usr (etc/ to /etc,
+    \\                               as conffiles); no dpkg needed.  Fields from [package] name, version,
+    \\                               description, authors (the first is the Maintainer), homepage, and
+    \\                               `[package.dist.deb] recommends` / `suggests`; no Depends (binaries are static)
+    \\  --prebuilt FILE         package this executable for the one target instead of building it
+    \\  --sign KEYFILE          sign each archive and SHA256SUMS with a minisign Ed25519 key (writes .minisig);
+    \\                          overrides `[package.dist] sign-key`
+    \\  --passphrase-file FILE  read the signing key passphrase from FILE (overrides `sign-passphrase-file`)
+    \\  -h, --help              print this help and exit
     \\
-    \\  Inside the archive (top directory NAME-VERSION-TARGET/): bin/NAME; the files under
-    \\  target/release/artifacts/ (share/man/..., etc/NAME/...); LICENSE* and `[package.dist] include`
-    \\  files in share/doc/NAME/.  An executable with a dynamic loader or shared library is refused.
+    \\  Inside the archive (top directory NAME-VERSION-TARGET/, or `[package.dist] name`): bin/NAME
+    \\  (stripped on Linux unless `[package.dist] strip = false`); symlinks from `[package.dist] links`
+    \\  (`links = { "bin/alias" = "NAME" }`); the files under target/release/artifacts/ (share/man/...,
+    \\  etc/NAME/...); LICENSE* and `[package.dist] include` files (including `../` workspace paths) in
+    \\  share/doc/NAME/.  An executable with a dynamic loader or shared library is refused.
     \\
     \\  Hooks (charmi.toml): `[package.dist.hooks]` or `[package.dist.hooks."TARGET"]` with
     \\    post-link     = "CMD"   run on each linked binary ({binary}, {target}, {name}); may rewrite it
     \\    post-archive  = "CMD"   run on each archive ({archive}, {target}, {name})
     \\    pass-env      = ["VAR"] variables passed to hooks besides PATH and HOME
-    \\  Checksums are computed after the hooks.
+    \\  Signing (after checksums): `[package.dist] sign-key = "KEYFILE"` (minisign Ed25519; optional
+    \\  `sign-passphrase-file`) or `[package.dist] sign = "CMD {file}"` (external signer hook).
+    \\
+    \\  Services (charmi.toml `[package.service]`, every key optional): a Linux target gets
+    \\  lib/systemd/system/NAME.service (DynamicUser, StateDirectory and working directory
+    \\  /var/lib/NAME, Restart=on-failure, hardened, secrets from systemd credentials NAME.*)
+    \\  and an empty etc/NAME/NAME.env (0600); a .deb enables and starts it.  A macOS target
+    \\  gets share/NAME/NAME.plist (launchd).
+    \\    kind = "simple" | "notify" | "oneshot"    user = "dynamic" | "root" | NAME
+    \\    state = true    listen = "ADDR"    systemd = 252 + credentials = ["ID"] (before 254)
     \\
 
 const OUT_DIR: []u8 = "target/package"
@@ -51,15 +78,38 @@ const ARTIFACTS_DIR: []u8 = "target/release/artifacts"
 /// `build --emit-artifacts` keeps its bookkeeping file in the artifacts directory; it is not shipped.
 const ARTIFACTS_MANIFEST: []u8 = ".manifest"
 const LICENSE_PREFIXES: [_][]u8 = ["LICENSE", "COPYING", "NOTICE"]
+const DOC_PREFIX: []u8 = "share/doc/"
 const HOOK_PATH: [_][]u8 = ["package", "dist", "hooks"]
+const COMPLETIONS_PATH: [_][]u8 = ["package", "dist", "completions"]
+const STRIP_PATH: [_][]u8 = ["package", "dist", "strip"]
+const LINKS_PATH: [_][]u8 = ["package", "dist", "links"]
+const COMPLETION_DIRS: [_][]u8 = ["share/bash-completion/", "share/zsh/", "share/fish/"]
 
 // What every target of one run shares.
 const Run = struct {
     manifest: []u8,
+    meta: &packagemeta.Meta,
     name: []u8,
+    /// `[package.dist] name` (archive, `.deb` and `share/doc/` name); default: `name`.
+    dist_name: []u8,
     version: []u8,
     epoch: u64,
     prebuilt: ?[]u8,
+    formats: packagemeta.Formats,
+    /// `[package.dist] completions` (default true; false omits shell completions).
+    completions: bool,
+    /// `[package.dist] strip` (default true; strips symbol tables on Linux ELF targets).
+    strip: bool,
+    /// `[package.service]` (`present` false: no service files).
+    service: &sdunit.Service,
+}
+
+// The command line, after the command.
+const Options = struct {
+    all_targets: bool,
+    prebuilt: ?[]u8,
+    sign_key: ?[]u8,
+    passphrase_file: ?[]u8,
 }
 
 fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
@@ -112,44 +162,6 @@ fn host_short() []u8 {
     if target.is_aarch64() { "aarch64-linux" } else { "x86_64-linux" }
 }
 
-/// The `NUL`-terminated strings of the array at `path` in `manifest`, appended to `out` (none when absent).
-fn strings_at(manifest: []u8, path: [][]u8, out: &mut List(u8)) Abort!void {
-    defer var pool = toml.Strings.init(out.alloc)
-    defer var doc = toml.Doc.init(out.alloc)
-    let root = match toml.loads(&mut doc, &mut pool, manifest) {
-        Ok(r) => r,
-        Err(_) => return Ok(),
-    }
-    var n = root
-    for k in path {
-        n = toml.lookup(&doc, &pool, n, k) ?? return Ok()
-    }
-    if (doc.node(n).kind as u8) != (toml.Kind.Array as u8) { return Ok() }
-    var e = doc.node(n).first
-    while true {
-        let x = doc.entry(e) ?? break
-        let v = doc.node(x.val)
-        if (v.kind as u8) == (toml.Kind.Str as u8) {
-            out.extend_from_slice(toml.bytes_of(&pool, v.text))?
-            out.push(0)?
-        }
-        e = x.next
-    }
-    Ok()
-}
-
-/// The slices of NUL-terminated strings `text`, into `out`.
-fn split_nul(text: []u8, out: &mut List([]u8)) Abort!void {
-    var start: usize = 0
-    for i in 0..text.len {
-        if text[i] == 0 {
-            out.push(text.slice(start, i) ?? "")?
-            start = i +% 1
-        }
-    }
-    Ok()
-}
-
 fn parse_u64(s: []u8) ?u64 {
     if s.len == 0 { return None }
     var v: u64 = 0
@@ -184,9 +196,22 @@ fn read_bytes(env: &Env, path: []u8) ?List(u8) {
     }
 }
 
+fn is_completion_path(rel: []u8) bool {
+    for dir in COMPLETION_DIRS {
+        if mem.starts_with(rel, dir) { return true }
+    }
+    false
+}
+
 /// Stages every file under `dir` at its relative path below `prefix`.  False: a path is too long for ustar.
 /// Iterative: `todo` holds `DIR NUL PREFIX NUL` records of the directories still to read.
-fn stage_tree(env: &Env, st: &mut packager.Staging, dir: []u8, prefix: []u8) Abort!bool {
+fn stage_tree(
+    env: &Env,
+    st: &mut packager.Staging,
+    dir: []u8,
+    prefix: []u8,
+    skip_completions: bool,
+) Abort!bool {
     defer var todo = List(u8).init(env.allocator())
     join(&mut todo, dir, "\x00", prefix)?
     todo.push(0)?
@@ -195,11 +220,11 @@ fn stage_tree(env: &Env, st: &mut packager.Staging, dir: []u8, prefix: []u8) Abo
         defer var record = List(u8).init(env.allocator())
         record.extend_from_slice(todo.as_slice().slice(cursor, todo.len()) ?? "")?
         defer var parts = List([]u8).init(env.allocator())
-        split_nul(record.as_slice(), &mut parts)?
+        packagemeta.split_nul(record.as_slice(), &mut parts)?
         let here = *(parts.get(0) ?? break)
         let rel = *(parts.get(1) ?? break)
         cursor +%= here.len +% rel.len +% 2
-        if not stage_dir(env, st, here, rel, &mut todo)? { return Ok(false) }
+        if not stage_dir(env, st, here, rel, skip_completions, &mut todo)? { return Ok(false) }
     }
     Ok(true)
 }
@@ -210,12 +235,13 @@ fn stage_dir(
     st: &mut packager.Staging,
     dir: []u8,
     prefix: []u8,
+    skip_completions: bool,
     todo: &mut List(u8),
 ) Abort!bool {
     defer var names = List(u8).init(env.allocator())
     if not inputs.names_now(env, dir, &mut names) { return Ok(true) }
     defer var items = List([]u8).init(env.allocator())
-    split_nul(names.as_slice(), &mut items)?
+    packagemeta.split_nul(names.as_slice(), &mut items)?
     for n in items.iter() {
         if eq(*n, ".") or eq(*n, "..") or eq(*n, "") or eq(*n, ARTIFACTS_MANIFEST) { continue }
         defer var full = List(u8).init(env.allocator())
@@ -228,12 +254,19 @@ fn stage_dir(
             todo.push(0)?
             continue
         }
+        if skip_completions and is_completion_path(rel.as_slice()) { continue }
         defer let data = read_bytes(env, full.as_slice()) ?? continue
-        let exec = match env.fs().stat(full.as_slice()) {
-            Ok(m) => (m.mode() & 73) != 0,
-            Err(_) => false,
+        let mode = match env.fs().stat(full.as_slice()) {
+            Ok(m) => if (m.mode() & 73) != 0 {
+                packager.MODE_EXEC
+            } else if (m.mode() & 63) == 0 {
+                packager.MODE_PRIVATE
+            } else {
+                packager.MODE_PLAIN
+            },
+            Err(_) => packager.MODE_PLAIN,
         }
-        if not st.put(rel.as_slice(), data.as_slice(), exec)? { return Ok(false) }
+        if not st.put_mode(rel.as_slice(), data.as_slice(), mode)? { return Ok(false) }
     }
     Ok(true)
 }
@@ -245,31 +278,322 @@ fn is_license_name(name: []u8) bool {
     false
 }
 
-/// `share/doc/NAME/` + the root's license files and `[package.dist] include` files.
-fn stage_docs(env: &Env, run: &Run, st: &mut packager.Staging) Abort!bool {
-    defer var root = List(u8).init(env.allocator())
-    if not inputs.names_now(env, ".", &mut root) { return Ok(true) }
-    defer var wanted = List(u8).init(env.allocator())
-    defer var names = List([]u8).init(env.allocator())
-    split_nul(root.as_slice(), &mut names)?
-    for n in names.iter() {
-        if is_license_name(*n) and not inputs.isdir_now(env, *n) {
-            wanted.extend_from_slice(*n)?
-            wanted.push(0)?
+// The number of leading `../` segments in `path` (ignoring leading `./`).
+fn leading_parent_count(path: []u8) usize {
+    var rest = path
+    var count: usize = 0
+    while true {
+        if mem.starts_with(rest, "../") {
+            count +%= 1
+            rest = rest.slice(3, rest.len) ?? ""
+        } else if mem.starts_with(rest, "./") {
+            rest = rest.slice(2, rest.len) ?? ""
+        } else {
+            break
         }
     }
-    let path: [_][]u8 = ["package", "dist", "include"]
-    strings_at(run.manifest, &path, &mut wanted)?
-    defer var files = List([]u8).init(env.allocator())
-    split_nul(wanted.as_slice(), &mut files)?
-    for f in files.iter() {
-        defer let data = read_bytes(env, *f) ?? continue
-        defer var rel = List(u8).init(env.allocator())
-        join(&mut rel, "share/doc/", run.name, "/")?
-        rel.extend_from_slice(*f)?
-        if not st.put(rel.as_slice(), data.as_slice(), false)? { return Ok(false) }
+    count
+}
+
+fn slash_count(path: []u8) usize {
+    var n: usize = 0
+    for b in path {
+        if b == 47 { n +%= 1 }
     }
-    Ok(true)
+    n
+}
+
+fn parent_dir(path: []u8) ?[]u8 {
+    if path.len <= 1 { return None }
+    var i = path.len -% 1
+    while i > 0 {
+        if *(path.get(i) ?? &0u8) == 47 { return Some(path.slice(0, i) ?? "/") }
+        i -%= 1
+    }
+    None
+}
+
+fn is_within_root(path: []u8, root: []u8) bool {
+    if eq(path, root) { return true }
+    if eq(root, "/") { return mem.starts_with(path, "/") }
+    mem.starts_with(path, root) and *(path.get(root.len) ?? &0u8) == 47
+}
+
+fn is_workspace_or_repo_root(env: &Env, dir: []u8) Abort!bool {
+    let alloc = env.allocator()
+    defer var git_path = List(u8).init(alloc)
+    join(&mut git_path, dir, "/.git", "")?
+    if env.fs().stat(git_path.as_slice()).is_ok() { return Ok(true) }
+    defer var toml_path = List(u8).init(alloc)
+    join(&mut toml_path, dir, "/charmi.toml", "")?
+    if read_bytes(env, toml_path.as_slice()) is Some(text) {
+        defer text.deinit()
+        let ws_key: [_][]u8 = ["workspace"]
+        if packagemeta.kind_at(alloc, text.as_slice(), &ws_key) is Some(.Table) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Finds the confinement root for `[package.dist] include`: the nearest ancestor with `[workspace]` or `.git`,
+// else `pkg_root` itself.
+fn find_confine_root(env: &Env, pkg_root: []u8, out: &mut List(u8)) Abort!void {
+    var cur = pkg_root
+    for _ in 0..32 {
+        if is_workspace_or_repo_root(env, cur)? {
+            out.extend_from_slice(cur)?
+            return Ok()
+        }
+        cur = parent_dir(cur) ?? break
+    }
+    out.extend_from_slice(pkg_root)?
+    Ok()
+}
+
+// The destination path below `share/doc/NAME/` for a `[package.dist] include` entry: leading `./` and `../`
+// segments (for files at the workspace root, like `../LICENSE`) are stripped; the remaining path must be a clean
+// relative path.
+fn doc_rel_path(path: []u8) ?[]u8 {
+    var rest = path
+    while true {
+        if mem.starts_with(rest, "../") {
+            rest = rest.slice(3, rest.len) ?? ""
+        } else if mem.starts_with(rest, "./") {
+            rest = rest.slice(2, rest.len) ?? ""
+        } else {
+            break
+        }
+    }
+    if packager.is_clean_path(rest) { Some(rest) } else { None }
+}
+
+// Whether `file` climbs above the confinement root (`max_up` `../` segments allowed) or resolves outside it.
+fn include_escapes(alloc: mem.Allocator, file: []u8, max_up: usize, root: []u8) bool {
+    if leading_parent_count(file) > max_up { return true }
+    defer var resolved = List(u8).init(alloc)
+    inputs.realpath_now(file, &mut resolved) and not is_within_root(resolved.as_slice(), root)
+}
+
+fn refuse_include_path(env: &Env, file: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    join(&mut m, "`[package.dist] include` path `", file, "` is not a relative file path")?
+    Ok(
+        pkgcmd.refuse(
+            env,
+            m.as_slice(),
+            "write a relative path like `README.md` or `../LICENSE`, without leading `/` or inner `..`",
+        ),
+    )
+}
+
+fn refuse_include(env: &Env, file: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    join(
+        &mut m,
+        "`[package.dist] include` path `",
+        file,
+        "` escapes the package or workspace root",
+    )?
+    Ok(
+        pkgcmd.refuse(
+            env,
+            m.as_slice(),
+            "only files inside the package or workspace root may be included",
+        ),
+    )
+}
+
+/// `share/doc/NAME/` + the root's license files and `[package.dist] include` files (confined to the package or
+/// workspace root).  Exit status: 0 staged, 1 refused or path too long (reported).
+fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!u8 {
+    let alloc = env.allocator()
+    defer var pkg_root = List(u8).init(alloc)
+    if not inputs.realpath_now(".", &mut pkg_root) {
+        return fail(env, "cannot resolve the package root directory", "")
+    }
+    defer var confine_root = List(u8).init(alloc)
+    find_confine_root(env, pkg_root.as_slice(), &mut confine_root)?
+    let max_up = if slash_count(pkg_root.as_slice()) >= slash_count(confine_root.as_slice()) {
+        slash_count(pkg_root.as_slice()) -% slash_count(confine_root.as_slice())
+    } else {
+        0
+    }
+    defer var root = List(u8).init(alloc)
+    if inputs.names_now(env, ".", &mut root) {
+        defer var names = List([]u8).init(alloc)
+        packagemeta.split_nul(root.as_slice(), &mut names)?
+        for n in names.iter() {
+            if not is_license_name(*n) or inputs.isdir_now(env, *n) { continue }
+            if include_escapes(alloc, *n, max_up, confine_root.as_slice()) {
+                return refuse_include(env, *n)
+            }
+            defer let data = read_bytes(env, *n) ?? continue
+            defer var rel = List(u8).init(alloc)
+            join(&mut rel, "share/doc/", run.dist_name, "/")?
+            rel.extend_from_slice(*n)?
+            if not is_staged(st, rel.as_slice()) and
+                not st.put(rel.as_slice(), data.as_slice(), false)? {
+                return fail(env, "a file path is too long for a tar header in ", tgt)
+            }
+        }
+    }
+    defer var included = List(u8).init(alloc)
+    let path: [_][]u8 = ["package", "dist", "include"]
+    packagemeta.strings_at(run.manifest, &path, &mut included)?
+    defer var files = List([]u8).init(alloc)
+    packagemeta.split_nul(included.as_slice(), &mut files)?
+    for f in files.iter() {
+        let dest = doc_rel_path(*f) ?? return refuse_include_path(env, *f)
+        if include_escapes(alloc, *f, max_up, confine_root.as_slice()) {
+            return refuse_include(env, *f)
+        }
+        defer let data = read_bytes(env, *f) ?? continue
+        defer var rel = List(u8).init(alloc)
+        join(&mut rel, "share/doc/", run.dist_name, "/")?
+        rel.extend_from_slice(dest)?
+        if not is_staged(st, rel.as_slice()) and
+            not st.put(rel.as_slice(), data.as_slice(), false)? {
+            return fail(env, "a file path is too long for a tar header in ", tgt)
+        }
+    }
+    Ok(0)
+}
+
+/// Symbolic links from `[package.dist] links` (`{ "bin/charmi" = "charmc" }`).  Exit status: 0 staged, 1 refused.
+fn stage_links(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!u8 {
+    let alloc = env.allocator()
+    defer var raw = List(u8).init(alloc)
+    if not packagemeta.pairs_at(run.manifest, &LINKS_PATH, &mut raw)? {
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                "`[package.dist] links` must be a table of string targets",
+                "write `links = { \"bin/alias\" = \"binary\" }` under `[package.dist]`",
+            ),
+        )
+    }
+    defer var parts = List([]u8).init(alloc)
+    packagemeta.split_nul(raw.as_slice(), &mut parts)?
+    var i: usize = 0
+    while i +% 1 < parts.len() {
+        let link_path = *(parts.get(i) ?? break)
+        let link_target = *(parts.get(i +% 1) ?? break)
+        i +%= 2
+        if not packager.is_clean_path(link_path) {
+            defer var m = List(u8).init(alloc)
+            join(
+                &mut m,
+                "`[package.dist] links` path `",
+                link_path,
+                "` is not a clean archive path",
+            )?
+            return Ok(
+                pkgcmd.refuse(
+                    env,
+                    m.as_slice(),
+                    "write a relative archive path like `bin/charmi`, without leading `/`, trailing `/` or `..`",
+                ),
+            )
+        }
+        if link_target.len == 0 or link_target.len > 100 {
+            defer var m = List(u8).init(alloc)
+            join(
+                &mut m,
+                "`[package.dist] links` target for `",
+                link_path,
+                "` must be 1..100 bytes",
+            )?
+            return Ok(pkgcmd.refuse(env, m.as_slice(), "ustar symlink targets are 1 to 100 bytes"))
+        }
+        let link_bad = check_link(env, st, link_path, link_target)?
+        if link_bad != 0 { return Ok(link_bad) }
+        if not st.put_symlink(link_path, link_target)? {
+            return fail(env, "a symlink path is too long for a tar header in ", tgt)
+        }
+    }
+    Ok(0)
+}
+
+// Refuses a link whose target escapes the archive root or whose path collides with a staged entry.
+// Exit status: 0 fine, 1 refused.
+fn check_link(env: &Env, st: &packager.Staging, link_path: []u8, link_target: []u8) Abort!u8 {
+    let alloc = env.allocator()
+    defer var m = List(u8).init(alloc)
+    if not packager.is_safe_symlink(link_path, link_target) {
+        join(
+            &mut m,
+            "`[package.dist] links` target `",
+            link_target,
+            "` escapes the package prefix",
+        )?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "write a relative symlink target that stays inside the archive root",
+            ),
+        )
+    }
+    if st.has_symlink_conflict(link_path, true) {
+        join(
+            &mut m,
+            "`[package.dist] links` path `",
+            link_path,
+            "` collides with a staged file or directory",
+        )?
+        return Ok(
+            pkgcmd.refuse(env, m.as_slice(), "a symlink may not overwrite or shadow a staged path"),
+        )
+    }
+    Ok(0)
+}
+
+/// The service of `[package.service]` for `tgt`: on Linux the systemd unit and the empty secrets file
+/// `etc/NAME/NAME.env` (0600), on macOS the launchd plist.  A unit the build emitted itself is kept.
+fn stage_service(run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!bool {
+    if not run.service.present { return Ok(true) }
+    let alloc = st.names.alloc
+    defer var path = List(u8).init(alloc)
+    defer var text = List(u8).init(alloc)
+    if is_macos(tgt) {
+        sdunit.plist_path(run.name, &mut path)?
+        sdunit.plist_text(run.name, &mut text)?
+        return st.put(path.as_slice(), text.as_slice(), false)
+    }
+    if debpkg.arch_of(tgt).is_none() { return Ok(true) }
+    sdunit.unit_path(run.name, &mut path)?
+    if not is_staged(st, path.as_slice()) {
+        sdunit.unit_text(run.service, run.name, run.meta.description.as_slice(), &mut text)?
+        if not st.put(path.as_slice(), text.as_slice(), false)? { return Ok(false) }
+    }
+    path.clear()
+    sdunit.env_file_path(run.name, &mut path)?
+    if st.set_mode(path.as_slice(), packager.MODE_PRIVATE) { return Ok(true) }
+    st.put_mode(path.as_slice(), "", packager.MODE_PRIVATE)
+}
+
+fn is_macos(tgt: []u8) bool {
+    mem.index_of_slice(u8, tgt, "macos").is_some() or
+        mem.index_of_slice(u8, tgt, "darwin").is_some()
+}
+
+fn is_linux(tgt: []u8) bool { mem.ends_with(short_of(tgt), "-linux") }
+
+fn is_package_artifact(name: []u8) bool {
+    mem.ends_with(name, ".tar.gz") or
+        mem.ends_with(name, ".deb") or
+        mem.ends_with(name, ".zip") or
+        mem.ends_with(name, ".rpm") or
+        mem.ends_with(name, ".tar.zst")
+}
+
+// Whether a file is staged at `path`.
+fn is_staged(st: &packager.Staging, path: []u8) bool {
+    for it in st.items.iter() {
+        if eq(st.path_of(it), path) { return true }
+    }
+    false
 }
 
 // --- hooks ---
@@ -312,9 +636,9 @@ fn run_hook(
         pass.push(0)?
     }
     let pass_path: [_][]u8 = ["package", "dist", "hooks", "pass-env"]
-    strings_at(run.manifest, &pass_path, &mut pass)?
+    packagemeta.strings_at(run.manifest, &pass_path, &mut pass)?
     defer var names = List([]u8).init(env.allocator())
-    split_nul(pass.as_slice(), &mut names)?
+    packagemeta.split_nul(pass.as_slice(), &mut names)?
     for n in names.iter() {
         if env.vars().get(*n) is Some(v) {
             join(&mut arena, *n, "=", v)?
@@ -322,7 +646,7 @@ fn run_hook(
         }
     }
     defer var vars = List([]u8).init(env.allocator())
-    split_nul(arena.as_slice(), &mut vars)?
+    packagemeta.split_nul(arena.as_slice(), &mut vars)?
     let argv: [_][]u8 = ["sh", "-c", line.as_slice()]
     var c = Command.new(&argv)
     c.env = Some(vars.as_slice())
@@ -339,8 +663,23 @@ fn run_hook(
 
 // --- one target ---
 
-/// Builds (or copies `--prebuilt`) the binary of `tgt` to `path`.  False: it failed (reported).
-fn make_binary(env: &Env, run: &Run, tgt: []u8, path: []u8) Abort!bool {
+/// Builds (or copies `--prebuilt`) the binary of `tgt` to `path`, and the build's artifacts (man pages, completions:
+/// what `std.build.emit` recorded) below `art`.  False: it failed (reported).
+/// Our environment as `KEY=VALUE` entries (`ends`: where each stops in `vars`) plus `CHARMI_LOCKED_TOOLCHAIN=1`.
+fn collect_env(env: &Env, vars: &mut List(u8), ends: &mut List(usize)) Abort!void {
+    var it = env.vars()
+    loop {
+        let (k, v) = it.next() ?? break
+        if k == "CHARMI_LOCKED_TOOLCHAIN" { continue }
+        join(vars, k, "=", v)?
+        ends.push(vars.len)?
+    }
+    vars.extend_from_slice("CHARMI_LOCKED_TOOLCHAIN=1")?
+    ends.push(vars.len)?
+    Ok()
+}
+
+fn make_binary(env: &Env, run: &Run, tgt: []u8, path: []u8, art: []u8) Abort!bool {
     if run.prebuilt is Some(p) {
         let data = read_bytes(env, p) ?? {
             let _ = fail(env, "cannot read ", p)?
@@ -357,16 +696,36 @@ fn make_binary(env: &Env, run: &Run, tgt: []u8, path: []u8) Abort!bool {
         },
     }
     defer exe.deinit()
-    let argv: [_][]u8 = [
+    defer var emit = List(u8).init(env.allocator())
+    join(&mut emit, "--emit-artifacts=", art, "")?
+    defer var argv = List([]u8).init(env.allocator())
+    for arg in [
         exe.as_slice(),
         "build",
         "--release",
         "--target",
-        triple_of(tgt),
+        tgt,
+        emit.as_slice(),
         "-o",
         path,
-    ]
-    let ok = match env.spawner().status(env.allocator(), &Command.new(&argv)) {
+    ] { argv.push(arg)? }
+    if run.strip and is_linux(tgt) {
+        argv.push("--link-arg")?
+        argv.push("-Wl,--strip-all")?
+    }
+    // The lock must name this toolchain (CHARMI_LOCKED_TOOLCHAIN): the child's environment is ours plus that.
+    defer var vars = List(u8).init(env.allocator())
+    defer var ends = List(usize).init(env.allocator())
+    defer var entries = List([]u8).init(env.allocator())
+    collect_env(env, &mut vars, &mut ends)?
+    var from: usize = 0
+    for end in ends.iter() {
+        entries.push(vars.as_slice().slice(from, *end) ?? "")?
+        from = *end
+    }
+    var cmd = Command.new(argv.as_slice())
+    cmd.env = Some(entries.as_slice())
+    let ok = match env.spawner().status(env.allocator(), &cmd) {
         Ok(s) => s.success(),
         Err(_) => false,
     }
@@ -375,17 +734,25 @@ fn make_binary(env: &Env, run: &Run, tgt: []u8, path: []u8) Abort!bool {
 }
 
 /// Packages `tgt`; the archive's path goes to `archive`.  The exit status: 0 done, 1 failed.
-fn package_target(env: &Env, run: &Run, tgt: []u8, archive: &mut List(u8)) Abort!u8 {
+/// Builds `tgt` and stages its files into `st`: the binary (after the post-link hook and the static check), the
+/// artifacts and the docs.  The exit status: 0 staged, else refused or failed (reported).
+fn stage_target(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!u8 {
     let alloc = env.allocator()
     defer var work = List(u8).init(alloc)
     join(&mut work, OUT_DIR, "/work/", tgt)?
     if env.fs().create_dir_all(work.as_slice()).is_err() {
         return fail(env, "cannot create ", work.as_slice())
     }
+    defer var art_dir = List(u8).init(alloc)
+    if run.prebuilt.is_some() {
+        artifacts_dir(env, triple_of(tgt), &mut art_dir)?
+    } else {
+        join(&mut art_dir, work.as_slice(), "/artifacts", "")?
+    }
     work.extend_from_slice("/")?
     work.extend_from_slice(run.name)?
     pkgcmd.status(env, "Building", tgt)
-    if not make_binary(env, run, tgt, work.as_slice())? { return Ok(1) }
+    if not make_binary(env, run, tgt, work.as_slice(), art_dir.as_slice())? { return Ok(1) }
     let hooked = run_hook(env, run, tgt, "post-link", "binary", work.as_slice())?
     if hooked != 0 { return Ok(hooked) }
     defer let bin = read_bytes(env, work.as_slice())
@@ -403,36 +770,195 @@ fn package_target(env: &Env, run: &Run, tgt: []u8, archive: &mut List(u8)) Abort
             ),
         )
     }
-    defer var st = packager.Staging.init(alloc)
     defer var bin_path = List(u8).init(alloc)
     join(&mut bin_path, "bin/", run.name, "")?
-    defer var art_dir = List(u8).init(alloc)
-    artifacts_dir(env, triple_of(tgt), &mut art_dir)?
     let staged = st.put(bin_path.as_slice(), bin.as_slice(), true)? and
-        stage_tree(env, &mut st, art_dir.as_slice(), "")? and
-        stage_docs(env, run, &mut st)?
+        stage_tree(env, st, art_dir.as_slice(), "", not run.completions)? and
+        stage_service(run, tgt, st)?
     if not staged { return fail(env, "a file path is too long for a tar header in ", tgt) }
+    let docs_st = stage_docs(env, run, tgt, st)?
+    if docs_st != 0 { return Ok(docs_st) }
+    let links_st = stage_links(env, run, tgt, st)?
+    if links_st != 0 { return Ok(links_st) }
     for it in st.items.iter() {
-        let p = st.names.as_slice().slice(it.path_at, it.path_at +% it.path_len) ?? ""
+        let p = st.path_of(it)
         if packager.is_shared_library_name(p) {
             return fail(env, "a shared library may not be packaged: ", p)
         }
     }
-    defer var top = List(u8).init(alloc)
-    join(&mut top, run.name, "-", run.version)?
-    join(&mut top, "-", tgt, "")?
-    defer var tgz = List(u8).init(alloc)
-    packager.write_tar_gz(alloc, top.as_slice(), &st, run.epoch, &mut tgz)?
-    join(archive, OUT_DIR, "/", top.as_slice())?
-    archive.extend_from_slice(".tar.gz")?
-    if env.fs().write_file(archive.as_slice(), tgz.as_slice()).is_err() {
-        return fail(env, "cannot write ", archive.as_slice())
-    }
-    run_hook(env, run, tgt, "post-archive", "archive", archive.as_slice())
+    Ok(0)
 }
 
-/// Appends the `.sha256` file of the archive at `path` and its line of `sums`.
-fn checksum_archive(env: &Env, path: []u8, sums: &mut List(u8)) Abort!bool {
+/// Writes one artifact `OUT_DIR/file` of `tgt`, runs the post-archive hook on it, and appends its path and a NUL
+/// to `archives` (the checksums cover them later).
+fn write_artifact(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    file: []u8,
+    bytes: []u8,
+    archives: &mut List(u8),
+) Abort!u8 {
+    defer var path = List(u8).init(env.allocator())
+    join(&mut path, OUT_DIR, "/", file)?
+    if env.fs().write_file(path.as_slice(), bytes).is_err() {
+        return fail(env, "cannot write ", path.as_slice())
+    }
+    archives.extend_from_slice(path.as_slice())?
+    archives.push(0)?
+    run_hook(env, run, tgt, "post-archive", "archive", path.as_slice())
+}
+
+/// `NAME-VERSION-TARGET.tar.gz`: the sysroot below one top directory.
+fn write_tarball(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    st: &packager.Staging,
+    archives: &mut List(u8),
+) Abort!u8 {
+    let alloc = env.allocator()
+    defer var top = List(u8).init(alloc)
+    join(&mut top, run.dist_name, "-", run.version)?
+    join(&mut top, "-", tgt, "")?
+    defer var tgz = List(u8).init(alloc)
+    if not packager.write_tar_gz(alloc, top.as_slice(), st, run.epoch, &mut tgz)? {
+        return fail(env, "a file path is too long for a tar header below ", top.as_slice())
+    }
+    top.extend_from_slice(".tar.gz")?
+    write_artifact(env, run, tgt, top.as_slice(), tgz.as_slice(), archives)
+}
+
+/// The Debian package name and version of the package, into `name` and `version`.  The exit status: 0, else
+/// refused (reported).
+fn deb_control(env: &Env, run: &Run, name: &mut List(u8), version: &mut List(u8)) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    if not debpkg.name_of(run.dist_name, name)? {
+        join(&mut m, "the package name `", run.dist_name, "` cannot be a Debian package name")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "a .deb name is two or more of a-z, 0-9, `+`, `.`, `-` and `_`",
+            ),
+        )
+    }
+    if debpkg.version_of(run.version, version)? { return Ok(0) }
+    join(&mut m, "the version `", run.version, "` cannot be a Debian package version")?
+    Ok(
+        pkgcmd.refuse(
+            env,
+            m.as_slice(),
+            "write `[package] version` as SemVer, e.g. `1.2.0` or `1.2.0-rc.1`: a digit first, then only letters, digits, `.`, `+`, `-` and `~`",
+        ),
+    )
+}
+
+fn control_of(run: &Run, name: []u8, version: []u8, arch: []u8) debpkg.Control {
+    let meta = run.meta
+    debpkg.Control {
+        name: name,
+        version: version,
+        arch: arch,
+        maintainer: meta.maintainer.as_slice(),
+        description: meta.description.as_slice(),
+        homepage: meta.homepage.as_slice(),
+        recommends: meta.recommends.as_slice(),
+        suggests: meta.suggests.as_slice(),
+        license: str.trim(meta.license.as_slice()),
+        authors: meta.authors.as_slice(),
+    }
+}
+
+/// The text of the package's root license file as staged (`share/doc/NAME/LICENSE*`, `COPYING*`), "" if none.
+fn license_text_of(run: &Run, st: &packager.Staging) []u8 {
+    for it in st.items.iter() {
+        let path = st.path_of(it)
+        let rest = path.slice(DOC_PREFIX.len, path.len) ?? continue
+        if not mem.starts_with(path, DOC_PREFIX) { continue }
+        let file = rest.slice(run.dist_name.len +% 1, rest.len) ?? continue
+        if mem.starts_with(rest, run.dist_name) and is_license_name(file) and not it.is_symlink {
+            return st.data_of(it)
+        }
+    }
+    ""
+}
+
+/// `NAME_VERSION_ARCH.deb` for a Linux target; a note and nothing for another.
+fn write_deb(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    st: &packager.Staging,
+    archives: &mut List(u8),
+) Abort!u8 {
+    let arch = debpkg.arch_of(tgt) ?? {
+        defer var m = List(u8).init(env.allocator())
+        join(&mut m, "the .deb of ", tgt, " (a .deb is for Linux targets)")?
+        pkgcmd.status(env, "Skipping", m.as_slice())
+        return Ok(0)
+    }
+    let alloc = env.allocator()
+    defer var name = List(u8).init(alloc)
+    defer var version = List(u8).init(alloc)
+    let refused = deb_control(env, run, &mut name, &mut version)?
+    if refused != 0 { return Ok(refused) }
+    if debpkg.misplaced(st) is Some(path) {
+        defer var m = List(u8).init(alloc)
+        join(&mut m, "`", path, "` has no place in a .deb")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "put a package's files in bin/, lib/, share/ (they install below /usr) or etc/ (installs at /etc)",
+            ),
+        )
+    }
+    if debpkg.invalid_unit(st) is Some(path) {
+        defer var m = List(u8).init(alloc)
+        join(&mut m, "invalid systemd unit path in .deb: `", path, "`")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "unit names under lib/systemd/system/ must match `[A-Za-z0-9_.@-]+.(service|socket|timer|path|target)` or live in a `.d/` drop-in directory",
+            ),
+        )
+    }
+    let control = control_of(run, name.as_slice(), version.as_slice(), arch)
+    defer var copyright = List(u8).init(alloc)
+    debpkg.copyright_text(
+        &control,
+        license_text_of(run, st),
+        debpkg.year_of(run.epoch),
+        "",
+        &mut copyright,
+    )?
+    defer var deb = List(u8).init(alloc)
+    if not debpkg.write_deb(alloc, &control, st, run.epoch, copyright.as_slice(), &mut deb)? {
+        return fail(
+            env,
+            "a path is too long for a tar header, or a member too large for ar, in the .deb of ",
+            tgt,
+        )
+    }
+    defer var file = List(u8).init(alloc)
+    debpkg.file_name(&control, &mut file)?
+    write_artifact(env, run, tgt, file.as_slice(), deb.as_slice(), archives)
+}
+
+/// Packages one target in every asked format; appends each artifact's path and a NUL to `archives`.
+fn package_target(env: &Env, run: &Run, tgt: []u8, archives: &mut List(u8)) Abort!u8 {
+    defer var st = packager.Staging.init(env.allocator())
+    let staged = stage_target(env, run, tgt, &mut st)?
+    if staged != 0 { return Ok(staged) }
+    let tarball = write_tarball(env, run, tgt, &st, archives)?
+    if tarball != 0 or not run.formats.deb { return Ok(tarball) }
+    write_deb(env, run, tgt, &st, archives)
+}
+
+/// Writes the `.sha256` sidecar for the archive at `path`.
+fn write_sidecar(env: &Env, path: []u8) Abort!bool {
     defer let data = read_bytes(env, path) ?? return Ok(false)
     var slash: usize = 0
     for i in 0..path.len {
@@ -443,42 +969,273 @@ fn checksum_archive(env: &Env, path: []u8, sums: &mut List(u8)) Abort!bool {
     packager.checksum_line(data.as_slice(), file, &mut line)?
     defer var side = List(u8).init(env.allocator())
     join(&mut side, path, ".sha256", "")?
-    sums.extend_from_slice(line.as_slice())?
     Ok(env.fs().write_file(side.as_slice(), line.as_slice()).is_ok())
+}
+
+/// Prints `error: MSG` and the usage; the exit status 2.
+fn usage_error(env: &Env, msg: []u8, a: []u8, rest: []u8) u8 {
+    var e = env.stderr()
+    for s in ["error: ", msg, a, rest, "\n\n", USAGE] { let _ = e.write_all(s) }
+    2
+}
+
+/// Reads the command line into `opts`, the targets into `wanted` and the `--format` words into `formats`.
+/// Some(status): help (0) or a usage error (2), already printed.
+fn parse_args(
+    env: &Env,
+    argv: [][]u8,
+    opts: &mut Options,
+    wanted: &mut List([]u8),
+    formats: &mut List(u8),
+) Abort!?u8 {
+    var i: usize = 0
+    while i < argv.len {
+        let word = *(argv.get(i) ?? break)
+        i +%= 1
+        if eq(word, "-h") or eq(word, "--help") {
+            let _ = env.stdout().write_all(USAGE)
+            return Ok(Some(0))
+        }
+        if eq(word, "--all-targets") {
+            opts.all_targets = true
+            continue
+        }
+        // `--opt value` or `--opt=value`
+        let eq_at = mem.index_of(u8, word, 61)
+        let a = word.slice(0, eq_at ?? word.len) ?? word
+        if not (eq(a, "--target") or
+            eq(a, "--prebuilt") or
+            eq(a, "--format") or
+            eq(a, "--sign") or
+            eq(a, "--passphrase-file")) {
+            return Ok(Some(usage_error(env, "unknown option `", a, "`")))
+        }
+        var v = word.slice((eq_at ?? 0) +% 1, word.len) ?? ""
+        if eq_at.is_none() {
+            v = *(argv.get(i) ?? return Ok(Some(usage_error(env, "", a, " needs a value"))))
+            i +%= 1
+        }
+        if eq(a, "--target") {
+            wanted.push(v)?
+        } else if eq(a, "--prebuilt") {
+            opts.prebuilt = Some(v)
+        } else if eq(a, "--sign") {
+            opts.sign_key = Some(v)
+        } else if eq(a, "--passphrase-file") {
+            opts.passphrase_file = Some(v)
+        } else {
+            add_words(v, formats)?
+        }
+    }
+    Ok(None)
+}
+
+/// The comma-separated words of `list`, each followed by a NUL, appended to `out`.
+fn add_words(list: []u8, out: &mut List(u8)) Abort!void {
+    for b in list {
+        out.push(if b == 44 { 0 } else { b })?
+    }
+    Ok(out.push(0)?)
+}
+
+/// The formats of `words` (NUL-terminated; `[package.dist] formats` and `--format`).  None: one is not
+/// written today (reported, with help).
+fn formats_of(env: &Env, words: []u8) Abort!?packagemeta.Formats {
+    var f = packagemeta.Formats { deb: false }
+    defer var parts = List([]u8).init(env.allocator())
+    packagemeta.split_nul(words, &mut parts)?
+    for w in parts.iter() {
+        if w.len == 0 { continue }
+        defer var msg = List(u8).init(env.allocator())
+        defer var help = List(u8).init(env.allocator())
+        if not packagemeta.add_format(&mut f, *w, &mut msg, &mut help)? {
+            let _ = pkgcmd.refuse(env, msg.as_slice(), help.as_slice())
+            return Ok(None)
+        }
+    }
+    Ok(Some(f))
+}
+
+/// The checksums of every artifact (`FILE.sha256` for this run's outputs, and `SHA256SUMS` across all
+/// package artifacts in `target/package/`), after every hook has run.
+fn write_checksums(env: &Env, archives: []u8) Abort!u8 {
+    let alloc = env.allocator()
+    defer var paths = List([]u8).init(alloc)
+    packagemeta.split_nul(archives, &mut paths)?
+    for p in paths.iter() {
+        if not write_sidecar(env, *p)? { return fail(env, "cannot checksum ", *p) }
+        pkgcmd.status(env, "Packaged", *p)
+    }
+    defer var names = List(u8).init(alloc)
+    if not inputs.names_now(env, OUT_DIR, &mut names) {
+        return fail(env, "cannot list ", OUT_DIR)
+    }
+    defer var items = List([]u8).init(alloc)
+    packagemeta.split_nul(names.as_slice(), &mut items)?
+    items.sort()?
+    defer var sums = List(u8).init(alloc)
+    for n in items.iter() {
+        if not is_package_artifact(*n) { continue }
+        defer var full = List(u8).init(alloc)
+        join(&mut full, OUT_DIR, "/", *n)?
+        if inputs.isdir_now(env, full.as_slice()) { continue }
+        defer let data = read_bytes(env, full.as_slice())
+            ?? return fail(env, "cannot checksum ", full.as_slice())
+        packager.checksum_line(data.as_slice(), *n, &mut sums)?
+    }
+    defer var sums_path = List(u8).init(alloc)
+    join(&mut sums_path, OUT_DIR, "/SHA256SUMS", "")?
+    if env.fs().write_file(sums_path.as_slice(), sums.as_slice()).is_err() {
+        return fail(env, "cannot write ", sums_path.as_slice())
+    }
+    Ok(0)
+}
+
+/// Notes once when a .deb will be written whose Maintainer has no `<email>` (the default, or a bare name).
+fn note_deb_defaults(env: &Env, meta: &packagemeta.Meta, targets: [][]u8) void {
+    let maintainer = meta.maintainer.as_slice()
+    if mem.index_of(u8, maintainer, 60).is_some() { return }  // has `<email>`
+    var linux = false
+    for t in targets {
+        if debpkg.arch_of(short_of(t)).is_some() { linux = true }
+    }
+    if not linux { return }
+    var e = env.stderr()
+    for s in [
+        "note: the .deb's Maintainer is `",
+        maintainer,
+        "`; set `authors = [\"Name <email>\"]` in [package]\n",
+    ] {
+        let _ = e.write_all(s)
+    }
+}
+
+/// Reads `[package.service]` into `service`.  False: a value is wrong (reported).
+fn load_service(env: &Env, manifest: []u8, service: &mut sdunit.Service) Abort!bool {
+    defer var msg = List(u8).init(env.allocator())
+    defer var help = List(u8).init(env.allocator())
+    if service.load(manifest, &mut msg, &mut help)? { return Ok(true) }
+    let _ = pkgcmd.refuse(env, msg.as_slice(), help.as_slice())
+    Ok(false)
+}
+
+/// The targets to package, by short name, sorted, each once: `wanted` from `--target`, else `[package.dist] targets`
+/// with `--all-targets` (its strings kept in `listed`), else the host.
+fn resolve_targets(
+    manifest: []u8,
+    all_targets: bool,
+    listed: &mut List(u8),
+    wanted: &mut List([]u8),
+) Abort!void {
+    if all_targets {
+        let path: [_][]u8 = ["package", "dist", "targets"]
+        packagemeta.strings_at(manifest, &path, listed)?
+        packagemeta.split_nul(listed.as_slice(), wanted)?
+    }
+    if wanted.len() == 0 { wanted.push(host_short())? }
+    for k in 0..wanted.len() {  // `x86_64-unknown-linux-gnu` and `x86_64-linux` are one target
+        if wanted.get_mut(k) is Some(t) { *t = short_of(*t) }
+    }
+    wanted.sort()?
+    Ok(wanted.dedup())
+}
+fn finish_outputs(env: &Env, run: &Run, opts: &Options, archives: []u8) Abort!u8 {
+    let chk_status = write_checksums(env, archives)?  // covers what the hooks left
+    if chk_status != 0 { return Ok(chk_status) }
+    let alloc = env.allocator()
+    defer var sums_path = List(u8).init(alloc)  // outlives `to_sign`, which borrows it
+    join(&mut sums_path, OUT_DIR, "/SHA256SUMS", "")?
+    defer var to_sign = List([]u8).init(alloc)
+    packagemeta.split_nul(archives, &mut to_sign)?
+    to_sign.push(sums_path.as_slice())?
+    packagesign.sign_artifacts(
+        env,
+        run.manifest,
+        run.name,
+        run.epoch,
+        opts.sign_key,
+        opts.passphrase_file,
+        to_sign.as_slice(),
+    )
+}
+
+/// A .deb needs `[package] license` (its `copyright` file) and, for a `LicenseRef-` id, a license file to name.
+/// Exit status: 0 fine, 1 refused.
+fn check_deb_license(env: &Env, meta: &packagemeta.Meta) Abort!u8 {
+    let license = str.trim(meta.license.as_slice())
+    if license.len == 0 {
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                "a .deb needs `[package] license`",
+                "add an SPDX expression: `license = \"MIT\"`, `license = \"Apache-2.0 OR MIT\"`; for closed source `license = \"LicenseRef-Proprietary\"` with the terms in a LICENSE file",
+            ),
+        )
+    }
+    if not mem.starts_with(license, "LicenseRef-") { return Ok(0) }
+    defer var root = List(u8).init(env.allocator())
+    defer var names = List([]u8).init(env.allocator())
+    if inputs.names_now(env, ".", &mut root) { packagemeta.split_nul(root.as_slice(), &mut names)? }
+    for n in names.iter() {
+        if is_license_name(*n) and not inputs.isdir_now(env, *n) { return Ok(0) }
+    }
+    defer var msg = List(u8).init(env.allocator())
+    join(&mut msg, "`license = \"", license, "\"` names no license text")?
+    Ok(pkgcmd.refuse(env, msg.as_slice(), "add a LICENSE file at the package root"))
+}
+
+// When a .deb is asked for: refuses a missing license, notes the defaults.  Exit status: 0 fine, 1 refused.
+fn check_deb(
+    env: &Env,
+    meta: &packagemeta.Meta,
+    formats: packagemeta.Formats,
+    targets: [][]u8,
+) Abort!u8 {
+    if not formats.deb { return Ok(0) }
+    let bad = check_deb_license(env, meta)?
+    if bad == 0 { note_deb_defaults(env, meta, targets) }
+    Ok(bad)
+}
+
+// Refuses a name, dist name or version that is not a plain identifier.  Exit status: 0 fine, 1 refused.
+fn check_meta(env: &Env, meta: &packagemeta.Meta) Abort!u8 {
+    if not packagemeta.is_valid_package_name(meta.name.as_slice()) {
+        return fail(env, "invalid [package] name: ", meta.name.as_slice())
+    }
+    if not packagemeta.is_valid_package_name(meta.dist_name.as_slice()) {
+        return fail(env, "invalid [package.dist] name: ", meta.dist_name.as_slice())
+    }
+    if not packagemeta.is_valid_version(meta.version.as_slice()) {
+        return fail(env, "invalid [package] version: ", meta.version.as_slice())
+    }
+    Ok(0)
+}
+
+// 0 when every wanted target name is valid and `--prebuilt` has exactly one target, else the refusal's status.
+fn check_targets(env: &Env, opts: &Options, wanted: [][]u8) Abort!u8 {
+    for t in wanted {
+        if not packagemeta.is_valid_target(t) { return fail(env, "invalid target name: ", t) }
+    }
+    if opts.prebuilt.is_some() and wanted.len != 1 {
+        return fail(env, "--prebuilt names one executable: give it one target", "")
+    }
+    Ok(0)
 }
 
 /// `charmi package` (`argv` after the command): 0 done, 1 refused or failed, 2 usage.
 pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
+    if argv.get(0) is Some(sub) {
+        let rest = argv.slice(1, argv.len) ?? argv.slice(0, 0) ?? argv
+        if eq(*sub, "keygen") { return packagesign.keygen_main(env, rest) }
+        if eq(*sub, "verify") { return packagesign.verify_main(env, rest) }
+    }
     let alloc = env.allocator()
     defer var listed = List(u8).init(alloc)  // before `wanted`, which holds slices of it
+    defer var words = List(u8).init(alloc)
     defer var wanted = List([]u8).init(alloc)
-    var all_targets = false
-    var prebuilt: ?[]u8 = None
-    var i: usize = 0
-    while i < argv.len {
-        let a = *(argv.get(i) ?? break)
-        i +%= 1
-        if eq(a, "--all-targets") {
-            all_targets = true
-        } else if eq(a, "--target") or eq(a, "--prebuilt") {
-            let v = argv.get(i) ?? {
-                var e = env.stderr()
-                let _ = e.write_all("error: ")
-                let _ = e.write_all(a)
-                let _ = e.write_all(" needs a value\n\n")
-                let _ = e.write_all(USAGE)
-                return Ok(2)
-            }
-            i +%= 1
-            if eq(a, "--target") { wanted.push(*v)? } else { prebuilt = Some(*v) }
-        } else {
-            var e = env.stderr()
-            let _ = e.write_all("error: unknown option `")
-            let _ = e.write_all(a)
-            let _ = e.write_all("`\n\n")
-            let _ = e.write_all(USAGE)
-            return Ok(2)
-        }
+    var opts = Options { all_targets: false, prebuilt: None, sign_key: None, passphrase_file: None }
+    if parse_args(env, argv, &mut opts, &mut wanted, &mut words)? is Some(status) {
+        return Ok(status)
     }
     var manifest = match env.fs().read_file(alloc, "charmi.toml") {
         Ok(m) => m,
@@ -489,58 +1246,66 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
         ),
     }
     defer manifest.deinit()
-    defer var name = List(u8).init(alloc)
-    defer var version = List(u8).init(alloc)
-    let name_path: [_][]u8 = ["package", "name"]
-    let version_path: [_][]u8 = ["package", "version"]
-    if not manifest_edit.lookup_str(manifest.as_slice(), &name_path, &mut name)? or
-        not manifest_edit.lookup_str(manifest.as_slice(), &version_path, &mut version)? {
+    defer var meta = packagemeta.Meta.init(alloc)
+    if not meta.load(manifest.as_slice())? {
         return fail(env, "charmi.toml needs [package] name and version to package", "")
     }
-    if all_targets {
-        let path: [_][]u8 = ["package", "dist", "targets"]
-        strings_at(manifest.as_slice(), &path, &mut listed)?
-        split_nul(listed.as_slice(), &mut wanted)?
-    }
-    if wanted.len() == 0 { wanted.push(host_short())? }
-    if prebuilt.is_some() and wanted.len() != 1 {
-        return fail(env, "--prebuilt names one executable: give it one target", "")
-    }
-    wanted.sort()?
-    let epoch = archive_epoch(env)?
+    let meta_bad = check_meta(env, &meta)?
+    if meta_bad != 0 { return Ok(meta_bad) }
+    let formats_path: [_][]u8 = ["package", "dist", "formats"]
+    packagemeta.strings_at(manifest.as_slice(), &formats_path, &mut words)?
+    let formats = formats_of(env, words.as_slice())? ?? return Ok(1)
+    resolve_targets(manifest.as_slice(), opts.all_targets, &mut listed, &mut wanted)?
+    let targets_bad = check_targets(env, &opts, wanted.as_slice())?
+    if targets_bad != 0 { return Ok(targets_bad) }
+    let deb_bad = check_deb(env, &meta, formats, wanted.as_slice())?
+    if deb_bad != 0 { return Ok(deb_bad) }
+    defer var service = sdunit.Service.init(alloc)
+    if not load_service(env, manifest.as_slice(), &mut service)? { return Ok(1) }
     let run = Run {
         manifest: manifest.as_slice(),
-        name: name.as_slice(),
-        version: version.as_slice(),
-        epoch: epoch,
-        prebuilt: prebuilt,
+        meta: &meta,
+        name: meta.name.as_slice(),
+        dist_name: meta.dist_name.as_slice(),
+        version: meta.version.as_slice(),
+        epoch: archive_epoch(env)?,
+        prebuilt: opts.prebuilt,
+        formats: formats,
+        completions: packagemeta.bool_at(alloc, manifest.as_slice(), &COMPLETIONS_PATH) ?? true,
+        strip: packagemeta.bool_at(alloc, manifest.as_slice(), &STRIP_PATH) ?? true,
+        service: &service,
     }
     defer var archives = List(u8).init(alloc)
     for t in wanted.iter() {
-        defer var archive = List(u8).init(alloc)
-        let st = package_target(env, &run, short_of(*t), &mut archive)?
+        let st = package_target(env, &run, *t, &mut archives)?
         if st != 0 { return Ok(st) }
-        archives.extend_from_slice(archive.as_slice())?
-        archives.push(0)?
     }
-    // checksums last: they cover what the hooks left
-    defer var paths = List([]u8).init(alloc)
-    split_nul(archives.as_slice(), &mut paths)?
-    defer var sums = List(u8).init(alloc)
-    for p in paths.iter() {
-        if not checksum_archive(env, *p, &mut sums)? { return fail(env, "cannot checksum ", *p) }
-        pkgcmd.status(env, "Packaged", *p)
-    }
-    defer var sums_path = List(u8).init(alloc)
-    join(&mut sums_path, OUT_DIR, "/SHA256SUMS", "")?
-    if env.fs().write_file(sums_path.as_slice(), sums.as_slice()).is_err() {
-        return fail(env, "cannot write ", sums_path.as_slice())
-    }
-    Ok(0)
+    finish_outputs(env, &run, &opts, archives.as_slice())
 }
 
 test "target names" {
     testing.expect_eq([]u8, "aarch64-macos", short_of(triple_of("aarch64-macos")))?
     testing.expect_eq([]u8, "wasm32-wasi", short_of("wasm32-wasi"))?
     testing.expect(parse_u64("1700000000") is Some(1700000000) and parse_u64("1x").is_none())?
+    testing.expect(is_linux("x86_64-linux") and is_linux("aarch64-unknown-linux-gnu"))?
+    testing.expect(not is_linux("aarch64-macos") and not is_linux("wasm32-wasi"))?
+    testing.expect(is_package_artifact("app-1.0-x86_64-linux.tar.gz"))?
+    testing.expect(is_package_artifact("app_1.0_amd64.deb"))?
+    testing.expect(not is_package_artifact("SHA256SUMS"))?
+    testing.expect(not is_package_artifact("app_1.0_amd64.deb.sha256"))?
+}
+
+test "archive and include path normalization" {
+    testing.expect(packager.is_clean_path("bin/charmi"))?
+    testing.expect(not packager.is_clean_path(""))?
+    testing.expect(not packager.is_clean_path("/bin/charmi"))?
+    testing.expect(not packager.is_clean_path("bin/charmi/"))?
+    testing.expect(not packager.is_clean_path("bin/../charmi"))?
+    testing.expect(not packager.is_clean_path("bin//charmi"))?
+    testing.expect(doc_rel_path("../LICENSE") is Some("LICENSE"))?
+    testing.expect(doc_rel_path("../../docs/README.md") is Some("docs/README.md"))?
+    testing.expect(doc_rel_path("./NOTICE") is Some("NOTICE"))?
+    testing.expect(doc_rel_path("/etc/passwd").is_none())?
+    testing.expect(doc_rel_path("a/../b").is_none())?
+    testing.expect(doc_rel_path("..").is_none())?
 }

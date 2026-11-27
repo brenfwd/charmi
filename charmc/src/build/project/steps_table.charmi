@@ -1,0 +1,289 @@
+// steps_table: `[[build.step]]` of charmi.toml (build.steps), a command that makes a file or directory the
+// compile reads but no `@embed_dir` names:
+//
+//     [[build.step]]
+//     run = "./gen-version.sh"          # a shell command, run in the package's directory
+//     out = "gen/version.txt"           # what it makes (a file or a directory), relative to charmi.toml
+//     inputs = ["scripts", "VERSION"]   # optional: paths and globs (default: the package's files)
+//     env = ["GIT_SHA"]                 # optional: variables whose values it depends on
+//
+// K0001 for anything else, with a help.
+
+import build.project.BuildStep
+import build.project.manifest_read.Ctx
+import build.project.manifest_read.err
+import build.project.manifest_read.key_span
+import build.project.search.SearchPath
+import build.project.tables.NONE_ID
+import build.project.tables.key_msg
+import build.project.tables.kind_is
+import build.project.tables.manifest_mut
+import build.project.tables.str_of
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import std.collections.List
+import std.mem
+import std.toml.Doc
+import std.toml.Kind
+
+const TABLE: []u8 = "build.step"
+const HELP: []u8 =
+    "write `[[build.step]]` with `run = \"./gen.sh\"` and `out = \"gen/out.txt\"` below it (optional: `inputs = [\"scripts\"]`, `env = [\"NAME\"]`)"
+
+/// Reads `[build] step` (`n`, an array of tables) into the manifest `idx`.
+pub fn read_build_steps(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    n: u32,
+) Abort!void {
+    let s = key_span(ds, cx.file, "build", "step")
+    let top = doc.node(n)
+    if not kind_is(top.kind, Kind.Array) {
+        let m = key_msg(ds, cx, "build", ds.text("step")?, "` must be an array of tables")?
+        return err(ds, m, s, "not `[[build.step]]`", HELP)
+    }
+    var e = top.first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let step = read_one(ds, doc, cx, en.val, s)? ?? continue
+        if manifest_mut(sp, idx) is Some(m) { m.build_steps.push(step)? }
+    }
+    Ok()
+}
+
+/// One entry; None after reporting.
+fn read_one(ds: &mut Diagnostics, doc: &Doc, cx: Ctx, n: u32, s: ?Span) Abort!?BuildStep {
+    let t = doc.node(n)
+    if not kind_is(t.kind, Kind.Table) {
+        let m = key_msg(ds, cx, "build", ds.text("step")?, "` must hold tables")?
+        err(ds, m, s, "not a table", HELP)?
+        return Ok(None)
+    }
+    var b = BuildStep {
+        run: diagnostics.EMPTY,
+        out: diagnostics.EMPTY,
+        inputs: diagnostics.EMPTY,
+        env: diagnostics.EMPTY,
+        span: s
+    }
+    var ok = true
+    var k = t.first
+    while k != NONE_ID {
+        let ke = doc.entry(k) ?? break
+        k = ke.next
+        if not read_key(ds, doc, cx, ke.key, ke.val, &mut b)? { ok = false }
+    }
+    if ok and (ds.get_text(b.run).len == 0 or ds.get_text(b.out).len == 0) {
+        let m = key_msg(ds, cx, "build", ds.text("step")?, "` needs `run` and `out`")?
+        err(ds, m, s, "an incomplete build step", HELP)?
+        ok = false
+    }
+    Ok(if ok { Some(b) } else { None })
+}
+
+/// One key of an entry into `b`; false after reporting.
+fn read_key(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    key: Text,
+    val: u32,
+    b: &mut BuildStep,
+) Abort!bool {
+    defer var name = List(u8).init(ds.alloc())
+    name.extend_from_slice(ds.get_text(key))?
+    let at = key_span(ds, cx.file, TABLE, &name)
+    match name.as_slice() {
+        "run" | "out" => {
+            let v = str_of(doc, val) ?? diagnostics.EMPTY
+            if not one_line(ds.get_text(v)) {
+                let m = key_msg(ds, cx, TABLE, key, "` must be a non-empty string on one line")?
+                err(ds, m, at, "not a string", HELP)?
+                return Ok(false)
+            }
+            if name.as_slice() == "out" and not relative_inside(ds.get_text(v)) {
+                let m = key_msg(
+                    ds,
+                    cx,
+                    TABLE,
+                    key,
+                    "` must be a path below charmi.toml's directory",
+                )?
+                err(
+                    ds,
+                    m,
+                    at,
+                    "not a relative path inside the package",
+                    "write e.g. `out = \"gen/version.txt\"`",
+                )?
+                return Ok(false)
+            }
+            if name.as_slice() == "run" {
+                b.run = v
+                b.span = at
+            } else {
+                b.out = v
+            }
+        },
+        "inputs" | "env" => return read_list_key(
+            ds,
+            doc,
+            cx,
+            key,
+            at,
+            val,
+            name.as_slice() == "inputs",
+            b,
+        ),
+        _ => {
+            let m = key_msg(ds, cx, TABLE, key, "` is not a key of a build step")?
+            err(ds, m, at, "unknown key", "a build step takes `run`, `out`, `inputs` and `env`")?
+            return Ok(false)
+        },
+    }
+    Ok(true)
+}
+
+/// Reads `inputs` or `env` of one `[[build.step]]` entry into `b`; false after reporting.
+fn read_list_key(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    key: Text,
+    at: ?Span,
+    val: u32,
+    is_inputs: bool,
+    b: &mut BuildStep,
+) Abort!bool {
+    let v = joined(ds, doc, val)? ?? {
+        let m = key_msg(ds, cx, TABLE, key, "` must be a list of non-empty strings")?
+        err(ds, m, at, "not a list of strings", HELP)?
+        return Ok(false)
+    }
+    if is_inputs {
+        if not all_relative_inside(ds.get_text(v)) {
+            let m = key_msg(
+                ds,
+                cx,
+                TABLE,
+                key,
+                "` must hold relative paths below charmi.toml's directory",
+            )?
+            err(
+                ds,
+                m,
+                at,
+                "path escapes the package",
+                "write paths relative to charmi.toml without `..` or a leading `/`",
+            )?
+            return Ok(false)
+        }
+        b.inputs = v
+    } else {
+        b.env = v
+    }
+    Ok(true)
+}
+
+/// A non-empty relative path with no `..` component and no backslash.
+pub fn relative_inside(p: []u8) bool {
+    if p.len == 0 or
+        mem.starts_with(p, "/") or
+        mem.index_of(p, 92).is_some() or
+        p == ".." or
+        mem.starts_with(p, "../") or
+        mem.ends_with(p, "/..") {
+        return false
+    }
+    mem.index_of_slice(p, "/../").is_none()
+}
+
+/// Every `\n`-separated entry of `text` is a relative path inside the package.
+fn all_relative_inside(text: []u8) bool {
+    var a: usize = 0
+    while a < text.len {
+        var b = a
+        while b < text.len and *(text.get(b) ?? &0) != 10 { b +%= 1 }
+        if b > a and not relative_inside(text.slice(a, b) ?? "") { return false }
+        a = b +% 1
+    }
+    true
+}
+
+/// Reads `allow_dep_steps = ["dep", ...]` from `[build]` or `[workspace.build]` into manifest `idx`.
+pub fn read_allow_dep_steps(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    val: u32,
+) Abort!void {
+    let at = key_span(ds, cx.file, table, "allow_dep_steps")
+    let top = doc.node(val)
+    if not kind_is(top.kind, Kind.Array) {
+        let m = key_msg(ds, cx, table, key, "` must be a list of dependency names")?
+        return err(
+            ds,
+            m,
+            at,
+            "not a list of strings",
+            "write e.g. `allow_dep_steps = [\"my_dep\"]`",
+        )
+    }
+    defer var items = List(Text).init(ds.alloc())
+    var e = top.first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let x = str_of(doc, en.val) ?? {
+            let m = key_msg(ds, cx, table, key, "` must be a list of non-empty dependency names")?
+            return err(ds, m, at, "not a string", "write e.g. `allow_dep_steps = [\"my_dep\"]`")
+        }
+        if not one_line(ds.get_text(x)) {
+            let m = key_msg(ds, cx, table, key, "` must hold non-empty dependency names")?
+            return err(
+                ds,
+                m,
+                at,
+                "empty or multiline dependency name",
+                "write e.g. `allow_dep_steps = [\"my_dep\"]`",
+            )
+        }
+        items.push(x)?
+    }
+    if manifest_mut(sp, idx) is Some(m) {
+        for item in items.as_slice() { m.allow_dep_steps.push(item)? }
+    }
+    Ok()
+}
+
+fn one_line(s: []u8) bool {
+    s.len > 0 and mem.index_of(s, 10).is_none() and mem.index_of(s, 0).is_none()
+}
+
+/// The strings of array `val` `\n`-joined (None: not an array of non-empty one-line strings).
+fn joined(ds: &mut Diagnostics, doc: &Doc, val: u32) Abort!?Text {
+    let v = doc.node(val)
+    if not kind_is(v.kind, Kind.Array) { return Ok(None) }
+    defer var out = List(u8).init(ds.alloc())
+    var a = v.first
+    while a != NONE_ID {
+        let ae = doc.entry(a) ?? break
+        a = ae.next
+        let x = str_of(doc, ae.val) ?? return Ok(None)
+        if not one_line(ds.get_text(x)) { return Ok(None) }
+        if out.len() > 0 { out.push(10)? }
+        out.extend_from_slice(ds.get_text(x))?
+    }
+    Ok(Some(ds.text(&out)?))
+}
