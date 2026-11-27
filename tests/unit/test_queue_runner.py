@@ -63,6 +63,7 @@ class FakeSteps:
         self.kept, self.probe_count = [], 0
         self.spot_tests = None
         self.dev_names, self.dev_always_red = None, False
+        self.smoke_probes = []  # the `checks` of each smoke probe
         self.spot_names = []  # corpus tests a red `spot-bad` stage names
         self.rerun_runs = None
         self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
@@ -133,6 +134,14 @@ class FakeSteps:
             return False, "".join(f"$ ./x test -k {n}\nFAIL     {n}\n" for n in self.spot_names) or "FAIL: test_spot"
         red = self.spot_red_names()
         return not red, "$ ./x test std.x\nx test: std passed\n" + self.spot_red_output(red)
+
+    def smoke(self, checks=None):  # red while a file `smoke-bad` is in the tree, naming the check it breaks
+        self.calls.append("smoke" if checks is None else "smoke-probe")
+        if checks is not None:
+            self.smoke_probes.append(checks)
+        if self.has("smoke-bad"):
+            return False, "SMOKE std-link FAIL 3 s\nFAIL     smoke/std-link\nerror[P0202]: frame too big"
+        return True, "SMOKE std-link PASS 3 s"
 
     def spot_red_names(self):
         """The corpus tests a `spotr-NAME` file in the tree fails (the spot stage and its re-run name them)."""
@@ -394,7 +403,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         for lane in "de":
             self.add(lane)
         self.assertEqual(self.run_queue(once=True), 0)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         # a's plain target runs whole; each lane's -k filters apply only to its own targets (one run for all applied
         # b's `-k x` to a's test_a too).
         self.assertEqual(self.steps.spot_tests, [["tests.unit.test_a"], ["tests.unit.test_b", "-k", "x"],
@@ -434,7 +443,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.calls, self.steps.fixes = [], [self.fixer(merge="b")]
         self.run_queue(once=True)  # a new runner resumes the train on origin/integ and goes on waiting
         self.assertIn(" RESUMED train a b c ", self.events())
-        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
@@ -447,7 +456,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.fixes = [self.fixer(touch="other.txt"), self.fixer(merge="b")]
         self.run_queue(once=True)
         self.assertIn(" CONFLICT b: not merged into origin/integ (a fixer merges origin/b into origin/integ", self.events())
-        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
@@ -489,8 +498,8 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.add("b")
         self.steps.fixes = [self.fixer("gate-bad")]
         self.run_queue(once=True)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "bootstrap", "wait",
-                                            "preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "wait",
+                                            "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         self.assertRegex(self.events(), r" RED bootstrap at [0-9a-f]{7,} \(\./x why queue\): VERIFY full=1 bootstrap=0"
                                         r" \| FAIL: test_x; a fixer pushes the fix to origin/integ")
         self.assertIn(" PUSHED origin/integ ", self.events())
@@ -514,7 +523,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertIn(" PROBE bootstrap on master + a b\n", self.events())
         # the rest re-run only the red stage (and regen, which commits the merged tree's generated files)
         after = self.steps.calls[self.steps.calls.index("bootstrap") + 1:]
-        self.assertEqual([c for c in after if c in ("preflight", "regen", "spot", "bootstrap")][-2:], ["regen", "bootstrap"])
+        self.assertEqual([c for c in after if c in ("preflight", "regen", "spot", "smoke", "bootstrap")][-2:], ["regen", "bootstrap"])
         self.assertNotIn("wait", self.steps.calls)
         self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
 
@@ -607,6 +616,26 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertIn(" PROBE spot checks on master + a b\n", self.events())
         self.assertRegex(self.events(), r" EVICTED b spot checks ")
         self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a"], ["b"]))
+
+    def test_a_smoke_red_is_attributed_with_smoke_probes_of_the_failing_check_only(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "a.txt"), ("b", "smoke-bad"), ("c", "c.txt"))
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "c"], ["b"]))
+        self.assertIn(" ATTRIBUTE smoke red: probing std-link on the dev compiler\n", self.events())
+        self.assertIn(" PROBE smoke on master + a b\n", self.events())
+        self.assertRegex(self.events(), r" EVICTED b smoke \(smoke: std-link\) ")
+        self.assertTrue(self.steps.smoke_probes and all(checks == ["std-link"] for checks in self.steps.smoke_probes))
+        calls = self.steps.calls
+        between = calls[calls.index("smoke") + 1:]
+        self.assertEqual(between.count("preflight"), 0)  # the probes ran smoke only
+        self.assertEqual(between.count("spot"), 0)  # and the train resumed at smoke, not at the spot checks
+
+    def test_a_green_train_runs_the_smoke_stage_once_between_the_spot_checks_and_the_bootstrap(self):
+        self.add_lanes(("a", "a.txt"))
+        self.run_queue(once=True)
+        stages = [c for c in self.steps.calls if c in ("preflight", "regen", "spot", "smoke", "bootstrap")]
+        self.assertEqual(stages, ["preflight", "regen", "spot", "smoke", "bootstrap"])
 
     def test_a_spot_red_naming_nothing_is_bisected_as_before(self):
         self.set_evict(True)
@@ -764,7 +793,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
             return gate()
         self.steps.bootstrap_gate = gate_then_master_moves
         self.run_queue(once=True)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "bootstrap", "spot", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "spot", "publish", "candidate_seed"])
         self.assertIn(" MASTER moved: merging origin/master into integ", self.events())
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
@@ -826,7 +855,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.calls, self.steps.bootstrap_gate = [], gate_merging_master
         self.run_queue(once=True)
         self.assertIn(" RESUMED train a ", self.events())
-        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         self.assertEqual(self.events().count(" PUSHED origin/integ "), 0)
         self.assertEqual(self.lanes("landed"), ["a"])
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
@@ -1593,6 +1622,24 @@ class DevRerunTest(unittest.TestCase):
         self.tree = "tree2"
         self.steps.spot_rerun([["-k", "run/a.charmi"]])
         self.assertEqual([s for s, _, _ in self.ran], ["dev build", "spot re-run"])
+
+    def test_smoke_runs_the_script_with_the_dev_charmc_and_logs_the_seconds_per_check(self):
+        report = "SMOKE std-link PASS 41 s\nSMOKE wasm SKIP 0 s (no WASI SDK)\nSMOKE static PASS 9 s\n"
+
+        def fake_sh(stage, *argv, env=None, **kw):
+            self.ran.append((stage, argv, env))
+            return True, report if stage == "smoke" else "ok"
+
+        with mock.patch.object(self.steps, "sh", fake_sh), mock.patch.object(qr, "log") as logged:
+            ok, out = self.steps.smoke(["std-link", "static"])
+        self.assertTrue(ok)
+        self.assertEqual([s for s, _, _ in self.ran], ["dev build", "smoke"])
+        stage, argv, env = self.ran[1]
+        self.assertEqual(argv[1:3], ("run", "--"))
+        self.assertEqual(argv[-2:], ("std-link", "static"))
+        self.assertTrue(argv[4].endswith(os.path.join("tools", "coord", "smoke.sh")))
+        self.assertEqual(env, {"CHARMC": os.path.join(self.worktree, "build", "dev", "charmc")})
+        logged.assert_called_with("SMOKE std-link 41 s, static 9 s")  # a skipped check has no seconds worth naming
 
     def test_a_spot_re_run_of_targets_the_tree_lacks_is_green(self):
         self.unmatched = ["run/new.charmi"]
