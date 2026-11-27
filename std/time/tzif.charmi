@@ -77,7 +77,7 @@ fn parse_header(@noescape data: []u8, off: usize) ?(u8, usize, usize, usize, usi
         return None
     }
     let ver = byte_at(data, off +% 4)?
-    if ver != 0 and ver != b'2' and ver != b'3' and ver != b'4' { return None }
+    if ver != 0 and (ver < b'2' or ver > b'4') { return None }
     let isutcnt = read_u32_be(data, off +% 20)? as usize
     let isstdcnt = read_u32_be(data, off +% 24)? as usize
     let leapcnt = read_u32_be(data, off +% 28)? as usize
@@ -130,7 +130,9 @@ fn parse_block(@noescape data: []u8) ?TzifBlock {
         })
     }
 
-    let (_, u2, s2, l2, t2, ty2, ch2) = parse_header(data, v1_end)?
+    let (ver2, u2, s2, l2, t2, ty2, ch2) = parse_header(data, v1_end)?
+    // RFC 8536 §3.1: the v2+ header repeats the version, never 0.
+    if ver2 != ver { return None }
     let v2_len = block_data_len(8, u2, s2, l2, t2, ty2, ch2)?
     let v2_start = v1_end +% HEADER_LEN
     let v2_end = v2_start.checked_add(v2_len)?
@@ -454,7 +456,8 @@ fn parse_hms(@noescape s: []u8, pos: usize, allow_wide_hours: bool) ?(i32, usize
     }
     let max_h_digits: usize = if allow_wide_hours { 3 } else { 2 }
     let (h, p1) = parse_uint(s, i, max_h_digits)?
-    if not allow_wide_hours and h > 24 { return None }
+    // A zone offset is below 24 hours (as `TimeZone.fixed`); only rule times reach 167.
+    if not allow_wide_hours and h > 23 { return None }
     if allow_wide_hours and h > 167 { return None }
     i = p1
     var m: u32 = 0
@@ -616,6 +619,9 @@ fn sort_six_transitions(times: &mut [6]i64, to_dst: &mut [6]bool) void {
     }
 }
 
+const YEAR_GUARD_MIN: i32 = -2147483000
+const YEAR_GUARD_MAX: i32 = 2147483000
+
 fn posix_interval_at(rule: &PosixTz, unix_secs: i64, has_min_start: bool, min_start: i64) Interval {
     if not rule.has_dst {
         return Interval {
@@ -628,6 +634,16 @@ fn posix_interval_at(rule: &PosixTz, unix_secs: i64, has_min_start: bool, min_st
     }
 
     let y = civil.DateTime.from_unix_secs_utc(unix_secs, 0).year
+    // Years at the i32 edge would wrap in the y -/+ 1 rule evaluation: stay on standard time.
+    if y < YEAR_GUARD_MIN or y > YEAR_GUARD_MAX {
+        return Interval {
+            offset: rule.std_offset,
+            has_start: false,
+            start: 0,
+            has_end: false,
+            end: 0
+        }
+    }
     var times: [6]i64 = [
         rule_local_secs(&rule.start, y -% 1) -% rule.std_offset.seconds as i64,
         rule_local_secs(&rule.end, y -% 1) -% rule.dst_offset.seconds as i64,
@@ -735,4 +751,31 @@ test "validate rejects an unterminated abbreviation table" {
 test "POSIX <abbr> takes only alphanumerics, + and -" {
     testing.expect(parse_posix_tz("<+03>-3") is Some(_))?
     testing.expect(parse_posix_tz("<A\nB>-3") is None)?
+}
+
+test "validate rejects a v2 header whose version differs from v1" {
+    var d = sample_tzif(0, 0, 10, 20)
+    d[4] = b'2'
+    testing.expect(validate(&d) is Err(_))?
+}
+
+test "validate rejects an unknown version byte" {
+    var d = sample_tzif(0, 0, 10, 20)
+    d[4] = b'1'
+    testing.expect(validate(&d) is Err(_))?
+}
+
+test "POSIX offsets of 24 hours or more are rejected" {
+    testing.expect(parse_posix_tz("UTC24") is None)?
+    testing.expect(parse_posix_tz("UTC23:59:59") is Some(_))?
+    testing.expect(parse_posix_tz("AAA3BBB24,M3.2.0,M11.1.0") is None)?
+    testing.expect(parse_posix_tz("AAA3BBB,M3.2.0/167,M11.1.0") is Some(_))?
+}
+
+test "POSIX interval at the far i32 year edge does not wrap" {
+    let rule = parse_posix_tz("AAA3BBB,M3.2.0,M11.1.0") ?? return Ok()
+    let iv = posix_interval_at(&rule, 9223372036854775807, false, 0)
+    testing.expect(not iv.offset.is_dst)?
+    let lo = posix_interval_at(&rule, -9223372036854775807, false, 0)
+    testing.expect(not lo.offset.is_dst)?
 }
