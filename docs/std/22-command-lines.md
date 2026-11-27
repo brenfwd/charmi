@@ -228,13 +228,20 @@ pub fn main(env: Env) !void {
   into `/opt`.  None is fine; a file named by `--config` or `$NAME_CONFIG` that cannot be read is an error.
 * **Per field**: `no_file` (a flag and variable, never a key: `--check`), `no_flag` (the file and the environment
   only: a long policy), `no_env` (no variable), `secret`, `non_empty` (rejects `""` with "must not be empty").
+  Write boolean modifiers bare before keyword arguments (`@cli.arg("..", non_empty, default = "x")`) or named
+  (`@cli.arg("..", default = "x", non_empty = true)`) in any order.
 * **Secrets.**  `@cli.arg(secret)`, or a field whose type is itself secret (`cli.Secret`, a `distinct(.secret)`
   integer: any type with `NO_FORMAT`), is read from the file and the environment only: as a flag it is an error (`ps` would show it).
   `--print-config` and errors show `[REDACTED]`, and the error at a secret's line leaves the line out.  `cli.Secret`
   holds the text: `s.to_secret_bytes(alloc)` (or `cli.Secret.into_bytes(alloc, opts.key)` for `?cli.Secret`) copies it
   directly into a `SecretBytes` wiped on release without calling `expose()`; `s.expose()` borrows the bytes directly
-  and `s.len()` gives the length.  Production secrets go in the environment (systemd's `EnvironmentFile=`) or a
-  0600 file, never in a `.env` the program reads.
+  and `s.len()` gives the length.  A secret with a variable is read from a **systemd credential** first
+  (flag > credential > variable > file > default): `$CREDENTIALS_DIRECTORY/NAME`, NAME the variable in lower case
+  (`env = "GEMINI_API_KEY"` is `gemini_api_key`), else `APP.NAME` with the variable's `PREFIX_` left out
+  (`FRIDGIE_TOKEN` is `fridgie.token`; `ImportCredential=fridgie.*` keeps the prefix).  One trailing newline is not
+  part of it.  A credential that is not there falls through to the variable quietly; an empty or unreadable one is
+  an error naming it (status 78).  `--print-config` says `credential fridgie.gemini_api_key`.  Never a `.env` the
+  program reads.
 * **Unknown names.**  A key no field reads is an error at its line with the nearest known key; `@cli.app(open)` makes
   it a warning (a file shared with a newer version).  A key of a `no_file` field says so.  An unknown `NAME_*`
   variable is a warning with the nearest known one (the environment is shared with other programs).
@@ -266,6 +273,112 @@ merge; Go's cobra+viper binds each flag to a key by hand (`viper.BindPFlag`) and
 program ships; Swift's ArgumentParser has no file or variables at all.  Here the struct is the schema of all three,
 generated at compile time, with one precedence and errors at the token.
 
+`cli.write_man` of an `@cli.app` struct has ENVIRONMENT (each variable, a secret's two credential names beside it)
+and FILES (the config search order, `$CREDENTIALS_DIRECTORY/`).  `Parsed(T).config_path()` returns the resolved
+config file path (`?[]u8`) — or the default candidate path when no file existed at startup, so a watcher can pick up a
+file created later.
+
+### Live configuration reload: `cli.Live(T)` and `cli.watch`
+
+For long-running services, replace `cli.parse` with `cli.watch` (or `cli.watch_validated`) to get a fiber-safe,
+thread-safe `cli.Live(T)` handle backed by `std.fs` file watching:
+
+```charmi
+@cli.app("My service")
+const Config = struct {
+    @cli.arg("Port", default = "8080") pub port: u16,
+    @cli.arg("Allowed emails") pub allow_emails: [][]u8,
+}
+
+const App = struct {
+    pub cfg: cli.Live(Config),
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let app = App { cfg: cli.watch(Config, &env, env.allocator()) }
+    defer app.cfg.deinit()
+
+    let addr = {
+        let g = app.cfg.read()
+        defer g.deinit()
+        g.get().port
+    }
+    http.serve_with_task(&env, addr, &app, ROUTES, app.cfg.follow(App, &env))?
+}
+```
+
+* **Zero-copy reads**: `cfg.read()` returns a linear `cli.Guard(T)` (`defer g.deinit(); g.get()`) backed by an atomic
+  refcounted snapshot arena (`sync.Shared(Parsed(T))`).  Readers never copy `T`, never allocate, and never block a
+  reload; old snapshot arenas are freed automatically once every active `Guard(T)` drops.
+* **Full precedence preserved**: every reload re-runs the full `@cli.app` merge (`flag > credential > env > TOML >
+  default`) and optional `validate: fn(&T) ?[]u8`.  CLI flags remain pinned across file edits.
+* **Safe on bad edits**: malformed TOML (syntax errors with `file:line:col`), unknown keys, bad field types, unreadable
+  files, or a `validate` failure are logged to stderr and **keep the last known-good snapshot active**.
+* **Atomic saves & late creation**: built on `std.fs`'s parent-directory watcher, so `vim`/`sed -i` temp+`rename()`
+  saves and config files created *after* startup are picked up automatically.
+* **Notifications & server tasks**: `cfg.changes()` returns `&sync.Notify` (bumped on every valid reload).  Run the
+  watcher directly with `cfg.run(&env, stop)` (or `cfg.run_debounced(&env, stop, quiet)`), or plug it into
+  `http.tasks((http.every(..), app.cfg.follow(App, &env)))` (or `cli.follow(App, &app.cfg, &env)`).  Call
+  `cfg.reload(&env)` to trigger a one-shot reload manually (e.g. on `SIGHUP`).
+* **Tests**: `cli.try_watch(T, env.fs(), alloc, argv, config_path)` and `cli.try_watch_validated(...)` return
+  `cli.WatchError!cli.Live(T)` without exiting the process.
+
+### Running as a service: `std.service` and `[package.service]`
+
+`charmi package` turns a program into a systemd service with one table in `charmi.toml`; every key is optional:
+
+```toml
+[package.service]
+kind = "notify"            # simple (default) | notify (the program calls service.ready) | oneshot
+listen = "127.0.0.1:8737"  # said in the unit; the program's own default decides
+```
+
+```charmi
+let server = try http.listen(app.get().listen)
+try store.migrate(&db)
+service.ready(&env)        // std.service: sd_notify READY=1; a no-op outside systemd
+```
+
+`http.serve` (and `serve_with`, `serve_with_task`, `serve_with_options`) call `service.ready(&env)` after binding and
+`service.stopping(&env)` on shutdown automatically, so an HTTP server needs no `std.service` calls for
+`kind = "notify"`.
+
+A Linux target gets `lib/systemd/system/NAME.service` and an empty `etc/NAME/NAME.env` (0600, a conffile); the .deb
+enables and starts the unit on the first install, restarts it on an upgrade and stops it on removal.  The unit:
+`ExecStart=/usr/bin/NAME`, `Type=` from `kind`, `Restart=on-failure`, `After=`/`Wants=network-online.target`,
+`DynamicUser=yes` (`user = "root"` or a user's name instead), `StateDirectory=NAME` and `WorkingDirectory=/var/lib/NAME`
+(`state = false` drops both: a relative default such as `--db fridgie.db` lands in `/var/lib/NAME`),
+`EnvironmentFile=-/etc/NAME/NAME.env`, `ImportCredential=NAME.*`, and a sandbox (`ProtectSystem=strict`,
+`ProtectHome`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`, ..).  The config file is `/etc/NAME/NAME.toml`,
+where `@cli.app` already looks.  A macOS target gets the launchd agent `share/NAME/NAME.plist` instead.
+
+**Secrets** go into systemd's credential store, encrypted at rest; one line per secret, then a restart:
+
+```
+echo -n "$KEY" | sudo systemd-creds encrypt --name=fridgie.gemini_api_key - /etc/credstore.encrypted/fridgie.gemini_api_key
+```
+
+(or a plain 0600 file `/etc/credstore/fridgie.gemini_api_key`; or `GEMINI_API_KEY=..` in `/etc/fridgie/fridgie.env`).
+The package creates nothing in `/etc/credstore`.  `ImportCredential=` needs systemd 254 (Debian 13, Ubuntu 24.04);
+for Debian 12 write `systemd = 252` and `credentials = ["gemini_api_key"]`: each becomes
+`LoadCredential=fridgie.gemini_api_key:/etc/credstore/fridgie.gemini_api_key`, which systemd requires to exist (keep
+optional secrets in the `.env` file there).
+
+**Moving from a `systemd --user` install** (fridgie's before its .deb), once:
+
+```
+systemctl --user disable --now fridgie                    # the old unit
+sudo apt install ./fridgie_*.deb                          # starts fridgie.service with an empty /var/lib/fridgie
+sudo systemctl stop fridgie
+sudo cp ~/fridgie.db /var/lib/fridgie/fridgie.db           # wherever --db pointed (`fridgie --print-config`)
+sudo chown -R --reference=/var/lib/private/fridgie /var/lib/private/fridgie   # the service's dynamic user
+sudo mv ~/.config/fridgie/fridgie.toml /etc/fridgie/fridgie.toml   # drop a `db =` key: the default is right now
+sudo systemctl start fridgie
+```
+
+With `DynamicUser=yes`, `/var/lib/fridgie` is a link into `/var/lib/private/`, owned by the service's user.  Secrets that were in the user unit's environment move to the credential store as above.
+
 Not yet (later slices of docs/proposals/app-packager.md): the generated defaults file `etc/NAME/NAME.toml`, the
-`NAME.toml(5)` page and ENVIRONMENT / FILES sections, completions of the file's keys, a cross-field `check` method,
+`NAME.toml(5)` page, completions of the file's keys, a cross-field `check` method,
 `cli.reload`, `charmi run --env-file`; arrays of tables (`[]Rule`); per-option `[file: key]` notes in `--help`.

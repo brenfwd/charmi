@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import glob
 import hashlib
 import os
 import re
@@ -186,13 +187,22 @@ IMPORT_LINE = re.compile(r"^\s*(?:pub\s+)?import\s+([A-Za-z_][\w.]*)", re.MULTIL
 
 
 def std_module_files(root: str) -> dict[str, str]:
-    """`std.a.b` -> `std/a/b.charmi` for every std module file."""
+    """`std.a.b` -> `std/a/b.charmi` for every std module file, and `NAME.a` (`NAME` for NAME.charmi) -> `pkg/NAME/src/a.charmi` for every
+    first-party package module (`web@toolchain` imports; the corpus units that use a package)."""
     modules = {}
     for dirpath, _, filenames in os.walk(os.path.join(root, "std")):
         for fn in filenames:
             if fn.endswith(".charmi"):
                 rel = os.path.relpath(os.path.join(dirpath, fn), root).replace(os.sep, "/")
                 modules["std." + rel[len("std/"):-len(".charmi")].replace("/", ".")] = rel
+    for src in glob.glob(os.path.join(root, "pkg", "*", "src")):
+        package = os.path.basename(os.path.dirname(src))
+        for dirpath, _, filenames in os.walk(src):
+            for fn in filenames:
+                if fn.endswith(".charmi"):
+                    rel = os.path.relpath(os.path.join(dirpath, fn), src).replace(os.sep, "/")
+                    stem = rel[:-len(".charmi")].replace("/", ".")
+                    modules[package if stem == package else f"{package}.{stem}"] = f"pkg/{package}/src/{rel}"
     return modules
 
 
@@ -202,7 +212,7 @@ def imported_std_modules(text: str, modules: dict[str, str]) -> set[str]:
     found = set()
     for path in IMPORT_LINE.findall(text):
         parts = path.split(".")
-        for n in range(len(parts), 1, -1):
+        for n in range(len(parts), 0, -1):
             if ".".join(parts[:n]) in modules:
                 found.add(".".join(parts[:n]))
                 break
@@ -266,6 +276,8 @@ def corpus_tests_affected(paths: list[str], root: str = ROOT, cap: int = DEFAULT
         reach = [distance[m] for m in used if m in distance]
         if reach:
             ranked.append((min(reach), hashlib.sha1(name.encode()).hexdigest(), name))
+    if len(ranked) > cap:  # the uncapped count, for the queue's log line
+        print(f"closure: {len(ranked)} corpus test(s), capped to {cap}", file=sys.stderr)
     return [name for _, _, name in sorted(ranked)[:cap]]
 
 

@@ -27,7 +27,8 @@ pub fn main(env: Env) !void {
   (`http.serve_with(&env, addr, &state, routes)`).  The error picks the status: `HttpError`, or any error type
   with `http_status()`; 500 otherwise.
 * One fiber per connection: a handler is plain blocking code, and a handler that waits parks only its connection.
-  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish.
+  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish, and notify systemd
+  (`std.service.ready` after binding, `std.service.stopping` on shutdown; a no-op outside systemd).
 * Every request passes the request guard before its handler: a Host the server does not answer to is 421, and a
   write another site's page sent is 403 ("Host names and cross-origin writes" below).
 * Every answer carries `X-Content-Type-Options: nosniff` (once; a handler's own value for the field is kept), so a
