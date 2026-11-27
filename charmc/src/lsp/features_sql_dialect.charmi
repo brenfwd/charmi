@@ -354,14 +354,15 @@ fn push_seen(seen: &mut List(u8), name: []u8) Abort!void {
     seen.push(0)
 }
 
-/// Completes every operator in the live dialect (or static SQLite fallback), recording spellings in `seen_ops`.
-fn enum_field(ts: &types.Types, vs: &Values, ov: Value, name: []u8) []u8 {
+/// Name of the enum variant held by field `name` of `ov`, or "" when the field is absent.
+fn enum_field_name(ts: &types.Types, vs: &Values, ov: Value, name: []u8) []u8 {
     match field_val(ts, vs, ov, name) {
         Some(v) => enum_name(ts, vs, v),
         None => "",
     }
 }
 
+/// Completes every operator in the live dialect (or static SQLite fallback), recording spellings in `seen_ops`.
 pub fn dialect_operator_items(
     an: &Analysis,
     dialect: ?Value,
@@ -394,9 +395,9 @@ pub fn dialect_operator_items(
         defer var doc = out.init_like()
         if field_val(ts, vs, ov, "doc") is Some(dv) { let _ = read_bytes(vs, dv, &mut doc)? }
         let operands = field_u64(ts, vs, ov, "operands", 2)
-        let rule = enum_field(ts, vs, ov, "rule")
-        let kind = enum_field(ts, vs, ov, "kind")
-        let nulls = enum_field(ts, vs, ov, "nulls")
+        let rule = enum_field_name(ts, vs, ov, "rule")
+        let kind = enum_field_name(ts, vs, ov, "kind")
+        let nulls = enum_field_name(ts, vs, ov, "nulls")
         defer var detail = out.init_like()
         add(&mut detail, "operator: ")?
         write_op_sig(operands, args.as_slice(), rule, kind, &mut detail)?
@@ -639,15 +640,20 @@ pub fn dialect_operator_hover(
     Ok(false)
 }
 
-/// Hover markdown for SQL keyword `w` from the live dialect's grammar (or static fallback).
-fn dialect_keyword_hover_live(
-    ts: &types.Types,
-    vs: &Values,
+/// Hover for `w` from the live dialect's keyword table; `None` when there is no table.
+fn dialect_table_keyword_hover(
+    an: &Analysis,
     dialect: ?Value,
-    sa: SliceAgg,
     w: []u8,
     md: &mut List(u8),
-) Abort!bool {
+) Abort!?bool {
+    let p = &an.res.sema ?? return Ok(None)
+    let d = dialect ?? return Ok(None)
+    let ts = &p.ts
+    let vs = &p.vals
+    let gv = field_val(ts, vs, d, "grammar") ?? return Ok(None)
+    let kwv = field_val(ts, vs, gv, "keywords") ?? return Ok(None)
+    let sa = slice_agg(vs, kwv) ?? return Ok(None)
     var k = sa.start
     while k < sa.stop {
         let row = vs.elem(sa.agg, k)
@@ -656,34 +662,28 @@ fn dialect_keyword_hover_live(
         let wv = field_val(ts, vs, row, "word") ?? continue
         if not read_bytes(vs, wv, &mut word)? { continue }
         if not word_is(w, word.as_slice()) { continue }
-        let fb = field_bool(ts, vs, row, "fallback")
         add(md, "```sql\n")?
         add(md, word.as_slice())?
         add(md, "\n```\n\nSQL keyword (")?
         write_dialect_name(ts, vs, dialect, md)?
-        if fb { add(md, ", non-reserved)")? } else { add(md, ")")? }
-        return Ok(true)
+        if field_bool(ts, vs, row, "fallback") {
+            add(md, ", non-reserved)")?
+        } else {
+            add(md, ")")?
+        }
+        return Ok(Some(true))
     }
-    Ok(false)
+    Ok(Some(false))
 }
 
+/// Hover markdown for SQL keyword `w` from the live dialect's grammar (or static fallback).
 pub fn dialect_keyword_hover(
     an: &Analysis,
     dialect: ?Value,
     w: []u8,
     md: &mut List(u8),
 ) Abort!bool {
-    if &an.res.sema is Some(p) and dialect is Some(d) {
-        let ts = &p.ts
-        let vs = &p.vals
-        if field_val(ts, vs, d, "grammar") is Some(gv) {
-            if field_val(ts, vs, gv, "keywords") is Some(kwv) {
-                if slice_agg(vs, kwv) is Some(sa) {
-                    return dialect_keyword_hover_live(ts, vs, dialect, sa, w, md)
-                }
-            }
-        }
-    }
+    if dialect_table_keyword_hover(an, dialect, w, md)? is Some(found) { return Ok(found) }
     for kw in &SQL_KEYWORDS {
         if word_is(w, kw) {
             add(md, "```sql\n")?
@@ -765,30 +765,20 @@ fn match_paren(text: []u8, open_p: usize, end: usize) usize {
     end
 }
 
-fn prev_ident(text: []u8, floor: usize, pos: usize) (usize, usize) {
-    var e = pos
+/// The identifier word ending at or before `end` (trailing spaces skipped), as `(start, end)`; not before `floor`.
+fn word_before(text: []u8, end: usize, floor: usize) (usize, usize) {
+    var e = end
     while e > floor and is_space(byte(text, e -% 1)) { e -%= 1 }
     var s = e
     while s > floor and index_walk.is_ident(byte(text, s -% 1)) { s -%= 1 }
     (s, e)
 }
 
-fn next_ident(text: []u8, close: usize, pos: usize) (usize, usize) {
-    var s = pos
-    while s < close and is_space(byte(text, s)) { s +%= 1 }
-    var e = s
-    while e < close and index_walk.is_ident(byte(text, e)) { e +%= 1 }
-    (s, e)
-}
-
-fn is_window_open_paren(text: []u8, floor: usize, lparen: usize) bool {
-    let (s, e) = prev_ident(text, floor, lparen)
-    let w = text.slice(s, e) ?? ""
-    if word_is(w, "OVER") { return true }
-    if not word_is(w, "AS") { return false }
-    let (ns, _) = prev_ident(text, floor, s)
-    let (ws, we) = prev_ident(text, floor, ns)
-    word_is(text.slice(ws, we) ?? "", "WINDOW")
+/// True when the `AS` at `as_start` is preceded by `WINDOW name`.
+fn names_window_def(text: []u8, as_start: usize, floor: usize) bool {
+    let (name_s, _) = word_before(text, as_start, floor)
+    let (kw_s, kw_e) = word_before(text, name_s, floor)
+    word_is(text.slice(kw_s, kw_e) ?? "", "WINDOW")
 }
 
 /// True when `at` is inside an `OVER ( ... )` or `WINDOW name AS ( ... )` parenthesis group.
@@ -806,7 +796,10 @@ pub fn in_over_parens(text: []u8, open: usize, at: usize) bool {
                 depth -%= 1
                 continue
             }
-            return is_window_open_paren(text, floor, i)
+            let (s, e) = word_before(text, i, floor)
+            let w = text.slice(s, e) ?? ""
+            if word_is(w, "OVER") { return true }
+            return word_is(w, "AS") and names_window_def(text, s, floor)
         }
     }
     false
@@ -875,54 +868,42 @@ pub fn window_clause_items(first0: bool, out: &mut List(u8)) Abort!bool {
     Ok(first)
 }
 
+/// `(label, insert text, doc)` of the snippets after `OVER `.
+const OVER_ARG_SNIPPETS: [_]([]u8, []u8, []u8) = [
+    (
+        "(PARTITION BY .. ORDER BY ..)",
+        "(PARTITION BY ${1:col} ORDER BY ${2:col})",
+        "window specification",
+    ),
+    ("(ORDER BY ..)", "(ORDER BY ${1:col})", "window specification"),
+    (
+        "(ORDER BY .. ROWS BETWEEN ..)",
+        "(ORDER BY ${1:col} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+        "running window frame",
+    ),
+]
+
+/// `(label, insert text, doc)` of the snippets that include the `OVER ` prefix.
+const OVER_FULL_SNIPPETS: [_]([]u8, []u8, []u8) = [
+    (
+        "OVER (PARTITION BY .. ORDER BY ..)",
+        "OVER (PARTITION BY ${1:col} ORDER BY ${2:col})",
+        "window clause snippet",
+    ),
+    ("OVER (ORDER BY ..)", "OVER (ORDER BY ${1:col})", "window clause snippet"),
+    (
+        "OVER (ORDER BY .. ROWS BETWEEN ..)",
+        "OVER (ORDER BY ${1:col} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+        "running window frame snippet",
+    ),
+]
+
 /// Completes `OVER (..)` snippets (`after_over`: cursor is right after `OVER `, so omit `OVER ` prefix).
-const OverSnip = struct {
-    label: []u8,
-    insert: []u8,
-    detail: []u8,
-}
-
-const AFTER_OVER_SNIPS: [_]OverSnip = [
-    OverSnip {
-        label: "(PARTITION BY .. ORDER BY ..)",
-        insert: "(PARTITION BY ${1:col} ORDER BY ${2:col})",
-        detail: "window specification",
-    },
-    OverSnip {
-        label: "(ORDER BY ..)",
-        insert: "(ORDER BY ${1:col})",
-        detail: "window specification",
-    },
-    OverSnip {
-        label: "(ORDER BY .. ROWS BETWEEN ..)",
-        insert: "(ORDER BY ${1:col} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
-        detail: "running window frame",
-    },
-]
-
-const OVER_CLAUSE_SNIPS: [_]OverSnip = [
-    OverSnip {
-        label: "OVER (PARTITION BY .. ORDER BY ..)",
-        insert: "OVER (PARTITION BY ${1:col} ORDER BY ${2:col})",
-        detail: "window clause snippet",
-    },
-    OverSnip {
-        label: "OVER (ORDER BY ..)",
-        insert: "OVER (ORDER BY ${1:col})",
-        detail: "window clause snippet",
-    },
-    OverSnip {
-        label: "OVER (ORDER BY .. ROWS BETWEEN ..)",
-        insert: "OVER (ORDER BY ${1:col} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
-        detail: "running window frame snippet",
-    },
-]
-
 pub fn over_snippets(after_over: bool, sort: []u8, first0: bool, out: &mut List(u8)) Abort!bool {
     var first = first0
-    let snips: []OverSnip = if after_over { &AFTER_OVER_SNIPS } else { &OVER_CLAUSE_SNIPS }
-    for sn in snips {
-        put_snippet(sn.label, sn.insert, CK_SNIPPET, sn.detail, sort, first, out)?
+    let table = if after_over { &OVER_ARG_SNIPPETS } else { &OVER_FULL_SNIPPETS }
+    for (label, insert, doc) in table {
+        put_snippet(label, insert, CK_SNIPPET, doc, sort, first, out)?
         first = false
     }
     Ok(first)
@@ -976,50 +957,21 @@ const MULTI_WORD_OPS: [_][]u8 = [
     "NOT NULL",
 ]
 
-/// Matches a multi-word keyword operator containing the identifier at `[s, e)` inside `(open, close)`.
-/// Returns `(start, end, canonical_spelling)` when found.
-fn find_multi_word_op(text: []u8, ws: &[7]usize, we: &[7]usize, me: usize, count: usize) ?(
-    usize,
-    usize,
-    usize,
-) {
-    var oi: usize = 0
-    for op in &MULTI_WORD_OPS {
-        for a in 0..(me +% 1) {
-            for b in (me +% 1)..(count +% 1) {
-                if match_words_as_op(text, ws, we, a, b, op) {
-                    let start = *(ws.get(a) ?? continue)
-                    let end = *(we.get(b -% 1) ?? continue)
-                    return Some((start, end, oi))
-                }
-            }
-        }
-        oi +%= 1
-    }
-    None
-}
-
-pub fn multi_word_op_at(text: []u8, open: usize, close: usize, s: usize, e: usize) ?(
-    usize,
-    usize,
-    []u8,
-) {
-    let floor = open +% 1
-    var ws: [_]usize = [0, 0, 0, 0, 0, 0, 0]
-    var we: [_]usize = [0, 0, 0, 0, 0, 0, 0]
-    var count: usize = 0
-    var prev_s: [_]usize = [0, 0, 0]
-    var prev_e: [_]usize = [0, 0, 0]
+/// Stores up to 3 identifier words preceding `s` (in text order) into `ws`/`we`; returns how many.
+fn words_before(text: []u8, floor: usize, s: usize, ws: &mut [7]usize, we: &mut [7]usize) usize {
+    var prev_s: [3]usize = [0, 0, 0]
+    var prev_e: [3]usize = [0, 0, 0]
     var np: usize = 0
     var cur = s
     while np < 3 and cur > floor {
-        let (ps, pe) = prev_ident(text, floor, cur)
+        let (ps, pe) = word_before(text, cur, floor)
         if ps >= pe { break }
         prev_s[np] = ps
         prev_e[np] = pe
         np +%= 1
         cur = ps
     }
+    var count: usize = 0
     var pi = np
     while pi > 0 and count < 7 {
         pi -%= 1
@@ -1027,23 +979,61 @@ pub fn multi_word_op_at(text: []u8, open: usize, close: usize, s: usize, e: usiz
         we[count] = prev_e[pi]
         count +%= 1
     }
-    if count >= 7 { return None }
-    let me = count
-    ws[count] = s
-    we[count] = e
-    count +%= 1
+    count
+}
+
+/// Appends identifier words following `e` (before `close`) to `ws`/`we` from index `count`; returns the new count.
+fn words_after(
+    text: []u8,
+    close: usize,
+    e: usize,
+    ws: &mut [7]usize,
+    we: &mut [7]usize,
+    count0: usize,
+) usize {
+    var count = count0
     var fwd = e
     while count < 7 and fwd < close {
-        let (ns, ne) = next_ident(text, close, fwd)
+        var ns = fwd
+        while ns < close and is_space(byte(text, ns)) { ns +%= 1 }
+        var ne = ns
+        while ne < close and index_walk.is_ident(byte(text, ne)) { ne +%= 1 }
         if ns >= ne { break }
         ws[count] = ns
         we[count] = ne
         count +%= 1
         fwd = ne
     }
-    let (start, end, oi) = find_multi_word_op(text, &ws, &we, me, count) ?? return None
-    let op = *(MULTI_WORD_OPS.get(oi) ?? return None)
-    Some((start, end, op))
+    count
+}
+
+/// Matches a multi-word keyword operator containing the identifier at `[s, e)` inside `(open, close)`.
+/// Returns `(start, end, canonical_spelling)` when found.
+pub fn multi_word_op_at(text: []u8, open: usize, close: usize, s: usize, e: usize) ?(
+    usize,
+    usize,
+    []u8,
+) {
+    let floor = open +% 1
+    var ws: [7]usize = [0, 0, 0, 0, 0, 0, 0]
+    var we: [7]usize = [0, 0, 0, 0, 0, 0, 0]
+    let me = words_before(text, floor, s, &mut ws, &mut we)
+    if me >= 7 { return None }
+    ws[me] = s
+    we[me] = e
+    let count = words_after(text, close, e, &mut ws, &mut we, me +% 1)
+    for op in &MULTI_WORD_OPS {
+        for a in 0..(me +% 1) {
+            for b in (me +% 1)..(count +% 1) {
+                if match_words_as_op(text, &ws, &we, a, b, op) {
+                    let start = *(ws.get(a) ?? continue)
+                    let end = *(we.get(b -% 1) ?? continue)
+                    return Some((start, end, op))
+                }
+            }
+        }
+    }
+    None
 }
 
 fn match_words_as_op(text: []u8, ws: &[7]usize, we: &[7]usize, a: usize, b: usize, op: []u8) bool {

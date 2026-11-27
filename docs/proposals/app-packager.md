@@ -1,6 +1,6 @@
 # App packager: `charmi package` (proposal, build tool)
 
-Status: proposal, revised with the user's answers (2026-11-22; section 11 "Decided").  Nothing here is implemented.  Slice id proposed: **12o**,
+Status: approved (2026-11-22; section 11 "Decided"); being built in the units of docs/checklists/app-packager.md.  Slice id proposed: **12o**,
 after 12n in `docs/spec/index.md` the build tool chapter.
 
 The user's request: `charmi package` turns a package into a tarball that is a sysroot (`bin/`, `lib/` if any,
