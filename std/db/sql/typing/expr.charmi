@@ -8,18 +8,11 @@ import std.db.orm.core.Parser
 import std.db.orm.core.Ty
 import std.db.orm.core.UNTYPED
 import std.db.orm.core.cat
+import std.db.orm.core.col_at
 import std.db.orm.core.emit
 import std.db.orm.core.fail
 import std.db.orm.core.nullable_of
 import std.db.orm.core.scalar
-import std.db.orm.parse.expr.arith
-import std.db.orm.parse.expr.expected_nullable
-import std.db.orm.parse.types.bool_of
-import std.db.orm.parse.types.boolish
-import std.db.orm.parse.types.compare
-import std.db.orm.parse.types.compared_with
-import std.db.orm.parse.types.settle_kind
-import std.db.orm.parse.types.unify
 import std.db.sql.ast
 import std.db.sql.ast.Ast
 import std.db.sql.ast.NONE
@@ -30,13 +23,23 @@ import std.db.sql.lex.Tok
 import std.db.sql.lex.is_punct
 import std.db.sql.render
 import std.db.sql.resolve
+import std.db.sql.signature.Nulls
 import std.db.sql.typing.at
 import std.db.sql.typing.call
 import std.db.sql.typing.first
 import std.db.sql.typing.parenthesized
+import std.db.sql.typing.rules.arith
+import std.db.sql.typing.rules.bool_of
+import std.db.sql.typing.rules.boolish
+import std.db.sql.typing.rules.compare
+import std.db.sql.typing.rules.compared_with
+import std.db.sql.typing.rules.expected_nullable
+import std.db.sql.typing.rules.settle_kind
+import std.db.sql.typing.rules.unify
 import std.db.sql.typing.select
 import std.db.sql.typing.tok_before
 import std.db.sql.typing.why_null
+import std.meta.text
 
 /// Expression `n`, rendered; its type.
 pub fn expr(p: &mut Parser, t: Ast, n: usize) Ty {
@@ -98,7 +101,7 @@ fn literal(p: &mut Parser, t: Ast, n: usize) Ty {
         },
         .Null => {
             emit(p, "NULL")
-            Ty { kind: Kind.Null, nullable: true, column: None, param: None }
+            Ty { kind: Kind.Null, nullable: true, column: None, param: None, shape: None }
         },
         .Bool => {
             emit(p, tk.up)
@@ -156,9 +159,11 @@ fn comparison_sql(t: Ast, n: usize) []u8 {
 
 /// `l op r` for `=`, `<>`, `<`, ..: values that compare; a parameter takes the other side's type.
 fn comparison(p: &mut Parser, t: Ast, n: usize) Ty {
-    let l = expr(p, t, t.kid(n, ast.KID))
-    emit(p, cat(" ", comparison_sql(t, n), " "))
+    let left = t.kid(n, ast.KID)
     let right = t.kid(n, ast.VALUE)
+    if is_row(t, left) or is_row(t, right) { return row_comparison(p, t, n) }
+    let l = expr(p, t, left)
+    emit(p, cat(" ", comparison_sql(t, n), " "))
     let r = expect_expr(p, t, right, compared_with(l))
     compare(p, l, r, op_tok(t, n), at(t, right))
     bool_of(l, r)
@@ -166,16 +171,21 @@ fn comparison(p: &mut Parser, t: Ast, n: usize) Ty {
 
 /// `l IS [NOT] [DISTINCT FROM] r`: never NULL; `$x IS NULL` lets `$x` be NULL.
 fn is_test(p: &mut Parser, t: Ast, n: usize) Ty {
-    let l = expr(p, t, t.kid(n, ast.KID))
-    let op = t.at(n).op
-    emit(p, " IS ")
-    if op == Op.IsNot or op == Op.IsNotDistinct { emit(p, "NOT ") }
-    if op == Op.IsDistinct or op == Op.IsNotDistinct { emit(p, "DISTINCT FROM ") }
+    let left = t.kid(n, ast.KID)
     let right = t.kid(n, ast.VALUE)
+    if is_row(t, left) or is_row(t, right) { return row_is_test(p, t, n) }
+    let l = expr(p, t, left)
+    emit_is_op(p, t.at(n).op)
     let r = expect_expr(p, t, right, compared_with(l))
     compare(p, l, r, op_tok(t, n), at(t, right))
     if r.kind == Kind.Null and l.param is Some(k) { p.params[k].null_tested = true }
     scalar(Kind.Bool)
+}
+
+fn emit_is_op(p: &mut Parser, op: Op) {
+    emit(p, " IS ")
+    if op == Op.IsNot or op == Op.IsNotDistinct { emit(p, "NOT ") }
+    if op == Op.IsDistinct or op == Op.IsNotDistinct { emit(p, "DISTINCT FROM ") }
 }
 
 /// `l [NOT] LIKE r [ESCAPE e]` (and GLOB): text.
@@ -198,7 +208,13 @@ fn like(p: &mut Parser, t: Ast, n: usize) Ty {
 /// The type the right operand of `l + ..` goes into: `l`'s, NULL where the whole may be.
 fn operand_expect(p: &Parser, l: Ty) ?Ty {
     let e = compared_with(l) ?? return p.expect
-    Some(Ty { kind: e.kind, nullable: expected_nullable(p), column: e.column, param: None })
+    Some(Ty {
+        kind: e.kind,
+        nullable: expected_nullable(p),
+        column: e.column,
+        param: None,
+        shape: None
+    })
 }
 
 /// `+ - * / %`: numbers.
@@ -218,25 +234,42 @@ fn concat(p: &mut Parser, t: Ast, n: usize) Ty {
         kind: Kind.Text,
         nullable: expected_nullable(p),
         column: None,
-        param: None
+        param: None,
+        shape: None,
     }
     let r = expect_expr(p, t, t.kid(n, ast.VALUE), Some(text_expect))
     settle_kind(p, l, Kind.Text)
     settle_kind(p, r, Kind.Text)
-    Ty { kind: Kind.Text, nullable: l.nullable or r.nullable, column: None, param: None }
+    Ty {
+        kind: Kind.Text,
+        nullable: l.nullable or r.nullable,
+        column: None,
+        param: None,
+        shape: None
+    }
 }
 
 /// An operator typed by the dialect's table: `&`, `|`, `<<`, `>>`, `->`, `->>`, REGEXP, MATCH, ..
 fn table_operator(p: &mut Parser, t: Ast, n: usize) Ty {
     let spelling = render.op_sql(t.at(n).op)
-    let sig = render.operator(spelling, 2, op_tok(t, n))
+    let sig = render.operator(p, spelling, 2, op_tok(t, n))
     let l = expect_expr(p, t, t.kid(n, ast.KID), render.operand_expect(sig, 0))
     if t.has(n, ast.NOT) { emit(p, " NOT") }
     emit(p, cat(" ", spelling, " "))
     let r = expect_expr(p, t, t.kid(n, ast.VALUE), render.operand_expect(sig, 1))
     render.settle_operand(p, sig, 0, l)
     render.settle_operand(p, sig, 1, r)
-    render.operator_type(sig, l.nullable or r.nullable, l.nullable)
+    let ty = render.operator_type(sig, l.nullable or r.nullable, l.nullable)
+    if sig.nulls == Nulls.Always {
+        let op = t.at(n).op
+        let reason = if op == Op.Arrow or op == Op.Arrow2 {
+            cat("`", spelling, "` returns NULL when the path is missing")
+        } else {
+            cat("`", spelling, "` may return NULL")
+        }
+        why_null(p, reason)
+    }
+    ty
 }
 
 fn unary(p: &mut Parser, t: Ast, n: usize) Ty {
@@ -247,11 +280,11 @@ fn unary(p: &mut Parser, t: Ast, n: usize) Ty {
             let kid = t.kid(n, ast.KID)
             let v = expr(p, t, kid)
             boolish(p, v, at(t, kid))
-            Ty { kind: Kind.Bool, nullable: v.nullable, column: None, param: None }
+            Ty { kind: Kind.Bool, nullable: v.nullable, column: None, param: None, shape: None }
         },
         .IsNull | .IsNotNull => null_test(p, t, n),
         _ => {
-            let sig = render.operator("~", 1, first(t, n))
+            let sig = render.operator(p, "~", 1, first(t, n))
             emit(p, "~")
             let v = expect_expr(p, t, t.kid(n, ast.KID), render.operand_expect(sig, 0))
             render.settle_operand(p, sig, 0, v)
@@ -269,7 +302,7 @@ fn sign(p: &mut Parser, t: Ast, n: usize) Ty {
     if v.kind == Kind.Text {
         fail(op.span, "a sign needs a number, and this is text", "remove the sign")
     }
-    Ty { kind: v.kind, nullable: v.nullable, column: None, param: None }
+    Ty { kind: v.kind, nullable: v.nullable, column: None, param: None, shape: None }
 }
 
 /// `x IS NULL` written `x ISNULL`, `x NOTNULL` or `x NOT NULL`: rendered as IS [NOT] NULL.
@@ -282,14 +315,16 @@ fn null_test(p: &mut Parser, t: Ast, n: usize) Ty {
 
 /// `x [NOT] BETWEEN low AND high`.
 fn between(p: &mut Parser, t: Ast, n: usize) Ty {
-    let l = expr(p, t, t.kid(n, ast.KID))
+    let left = t.kid(n, ast.KID)
+    if is_row(t, left) { return row_between(p, t, n) }
+    let l = expr(p, t, left)
     let op = op_tok(t, n)
     if t.has(n, ast.NOT) { emit(p, " NOT") }
     emit(p, " BETWEEN ")
     bound_operand(p, t, t.kid(n, ast.LOW), l, op)
     emit(p, " AND ")
     bound_operand(p, t, t.kid(n, ast.HIGH), l, op)
-    Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None }
+    Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None, shape: None }
 }
 
 fn bound_operand(p: &mut Parser, t: Ast, b: usize, l: Ty, op: Tok) {
@@ -299,7 +334,9 @@ fn bound_operand(p: &mut Parser, t: Ast, b: usize, l: Ty, op: Tok) {
 
 /// `x [NOT] IN (..)`, `IN (SELECT ..)`, `IN $list` or `IN table`.
 fn in_test(p: &mut Parser, t: Ast, n: usize) Ty {
-    let l = expr(p, t, t.kid(n, ast.KID))
+    let left = t.kid(n, ast.KID)
+    if is_row(t, left) { return row_in_test(p, t, n) }
+    let l = expr(p, t, left)
     if t.has(n, ast.NOT) { emit(p, " NOT") }
     let op = op_tok(t, n)
     let values = t.kid(n, ast.VALUE)
@@ -307,12 +344,24 @@ fn in_test(p: &mut Parser, t: Ast, n: usize) Ty {
         .Param => list_parameter(p, t, values, l, op),
         .Select => in_select(p, t, values, l, op),
         .Row => in_values(p, t, values, l, op),
-        _ => {
-            emit(p, " IN ")
-            resolve.in_table(p, t, values)
-        },
+        _ => in_table_scalar(p, t, values, l, op),
     }
-    Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None }
+    Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None, shape: None }
+}
+
+/// `x IN [schema.]table`: table/view/CTE must have 1 column, compared with `left`.
+fn in_table_scalar(p: &mut Parser, t: Ast, n: usize, left: Ty, op: Tok) {
+    emit(p, " IN ")
+    let Some(rel) = resolve.in_table(p, t, n) else { return }
+    let r = p.rels[rel]
+    if r.count != 1 {
+        fail(
+            at(t, n),
+            text.fmt("`{}` has {} columns, and IN expects 1", (r.name, r.count)),
+            cat("write `IN (SELECT column FROM ", r.name, ")`"),
+        )
+    }
+    compare(p, left, col_at(p, r.first).ty, op, at(t, n))
 }
 
 /// `IN $ids`: a slice, array or `List` of values of the left side's type, bound as one JSON array and read
@@ -408,9 +457,9 @@ fn cast_expr(p: &mut Parser, t: Ast, n: usize) Ty {
     let v = expect_expr(p, t, t.kid(n, ast.KID), None)
     let ty = t.kid(n, ast.VALUE)
     emit(p, cat(" AS ", render.type_name(t, ty), ")"))
-    let kind = render.cast_kind(t, ty)
+    let kind = render.cast_kind(p, t, ty)
     settle_kind(p, v, kind)
-    Ty { kind: kind, nullable: v.nullable, column: None, param: None }
+    Ty { kind: kind, nullable: v.nullable, column: None, param: None, shape: None }
 }
 
 /// `EXISTS (SELECT ..)`.
@@ -438,17 +487,192 @@ fn scalar_subquery(p: &mut Parser, t: Ast, n: usize) Ty {
     let ty = p.outs[r.0].ty
     p.nouts = r.0
     if not p.one_row { why_null(p, "the subquery may find no row") }
-    Ty { kind: ty.kind, nullable: ty.nullable or not p.one_row, column: ty.column, param: None }
+    Ty {
+        kind: ty.kind,
+        nullable: ty.nullable or not p.one_row,
+        column: ty.column,
+        param: None,
+        shape: ty.shape
+    }
 }
 
-/// `(a, b, ..)`: a row value, compared as a whole; typed `Any` (each part is checked where it is read).
+const MAX_ROW_WIDTH: usize = 32
+
+/// The typed elements of a row value `(a, b, ..)` or multi-column subquery.
+const RowTys = struct { tys: [MAX_ROW_WIDTH]Ty, len: usize, nullable: bool }
+
+fn is_row(t: Ast, n: usize) bool { t.kind(n) == NodeKind.RowValue }
+
+/// `(a, b, ..)` as a standalone expression.
 fn row_value(p: &mut Parser, t: Ast, n: usize) Ty {
+    let r = row_expr(p, t, n, None)
+    Ty { kind: Kind.Any, nullable: r.nullable, column: None, param: None, shape: None }
+}
+
+/// A row value `(a, b, ..)` or row subquery `(SELECT a, b ..)`, checked against `expected`'s width and element
+/// expectations when given.
+fn row_expr(p: &mut Parser, t: Ast, n: usize, expected: ?RowTys) RowTys {
+    if t.kind(n) == NodeKind.Subquery { return row_subquery(p, t, n, expected) }
+    if t.kind(n) != NodeKind.RowValue {
+        let want = match expected { Some(e) => e.len, None => 2 }
+        fail(
+            at(t, n),
+            text.fmt("expected a row value of {} values here", want),
+            "write a row value `(a, b)` or a subquery returning that many columns",
+        )
+    }
+    let items = t.items(t.kid(n, ast.KID))
+    if items.len > MAX_ROW_WIDTH { fail(at(t, n), "too many values in row value", "") }
+    if expected is Some(exp) { check_row_width(at(t, n), items.len, exp.len) }
     emit(p, "(")
+    var tys: [MAX_ROW_WIDTH]Ty = [UNTYPED] ** MAX_ROW_WIDTH
     var nullable = false
-    for (i, v) in t.items(t.kid(n, ast.KID)).enumerate() {
+    for (i, v) in items.enumerate() {
         if i > 0 { emit(p, ", ") }
-        if expr(p, t, v).nullable { nullable = true }
+        let exp_ty = match expected { Some(exp) => compared_with(exp.tys[i]), None => None }
+        let ty = expect_expr(p, t, v, exp_ty)
+        tys[i] = ty
+        if ty.nullable { nullable = true }
     }
     emit(p, ")")
-    Ty { kind: Kind.Any, nullable: nullable, column: None, param: None }
+    RowTys { tys: tys, len: items.len, nullable: nullable }
+}
+
+fn row_subquery(p: &mut Parser, t: Ast, n: usize, expected: ?RowTys) RowTys {
+    emit(p, "(")
+    let r = select.nested(p, t, t.kid(n, ast.KID))
+    emit(p, ")")
+    if r.1 > MAX_ROW_WIDTH { fail(at(t, n), "too many columns in row subquery", "") }
+    if expected is Some(exp) { check_row_width(at(t, n), r.1, exp.len) }
+    var tys: [MAX_ROW_WIDTH]Ty = [UNTYPED] ** MAX_ROW_WIDTH
+    var nullable = not p.one_row
+    for i in 0..r.1 {
+        let ty = p.outs[r.0 + i].ty
+        tys[i] = Ty {
+            kind: ty.kind,
+            nullable: ty.nullable or not p.one_row,
+            column: ty.column,
+            param: None,
+            shape: ty.shape,
+        }
+        if ty.nullable { nullable = true }
+    }
+    p.nouts = r.0
+    RowTys { tys: tys, len: r.1, nullable: nullable }
+}
+
+fn check_row_width(span: Span, got: usize, want: usize) {
+    if got != want {
+        fail(
+            span,
+            text.fmt("this row value has {} values, the other side has {}", (got, want)),
+            "give both sides the same number of values",
+        )
+    }
+}
+
+fn compare_rows(p: &mut Parser, l: RowTys, r: RowTys, op: Tok, span: Span) {
+    for i in 0..l.len { compare(p, l.tys[i], r.tys[i], op, span) }
+}
+
+fn row_comparison(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = row_expr(p, t, t.kid(n, ast.KID), None)
+    emit(p, cat(" ", comparison_sql(t, n), " "))
+    let right = t.kid(n, ast.VALUE)
+    let r = row_expr(p, t, right, Some(l))
+    compare_rows(p, l, r, op_tok(t, n), at(t, right))
+    Ty {
+        kind: Kind.Bool,
+        nullable: l.nullable or r.nullable,
+        column: None,
+        param: None,
+        shape: None
+    }
+}
+
+fn row_is_test(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = row_expr(p, t, t.kid(n, ast.KID), None)
+    emit_is_op(p, t.at(n).op)
+    let right = t.kid(n, ast.VALUE)
+    let r = row_expr(p, t, right, Some(l))
+    compare_rows(p, l, r, op_tok(t, n), at(t, right))
+    scalar(Kind.Bool)
+}
+
+fn row_between(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = row_expr(p, t, t.kid(n, ast.KID), None)
+    let op = op_tok(t, n)
+    if t.has(n, ast.NOT) { emit(p, " NOT") }
+    emit(p, " BETWEEN ")
+    let low = t.kid(n, ast.LOW)
+    let lo = row_expr(p, t, low, Some(l))
+    compare_rows(p, l, lo, op, at(t, low))
+    emit(p, " AND ")
+    let high = t.kid(n, ast.HIGH)
+    let hi = row_expr(p, t, high, Some(l))
+    compare_rows(p, l, hi, op, at(t, high))
+    Ty {
+        kind: Kind.Bool,
+        nullable: l.nullable or lo.nullable or hi.nullable,
+        column: None,
+        param: None,
+        shape: None,
+    }
+}
+
+fn row_in_test(p: &mut Parser, t: Ast, n: usize) Ty {
+    let l = row_expr(p, t, t.kid(n, ast.KID), None)
+    if t.has(n, ast.NOT) { emit(p, " NOT") }
+    let op = op_tok(t, n)
+    let values = t.kid(n, ast.VALUE)
+    match t.kind(values) {
+        .Select => row_in_select(p, t, values, l, op),
+        .Row => row_in_values(p, t, values, l, op),
+        .TableRef | .TableFn => row_in_table(p, t, values, l, op),
+        _ => fail(
+            at(t, values),
+            "a row value after IN needs a subquery, VALUES, or row values",
+            "write `(a, b) IN (SELECT ..)` or `(a, b) IN (VALUES (..), (..))`",
+        ),
+    }
+    Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None, shape: None }
+}
+
+fn row_in_select(p: &mut Parser, t: Ast, n: usize, left: RowTys, op: Tok) {
+    emit(p, " IN (")
+    let r = select.nested(p, t, n)
+    if r.1 != left.len {
+        fail(
+            tok_before(t, n, 1).span,
+            text.fmt("this subquery returns {} columns, and the row value has {}", (r.1, left.len)),
+            text.fmt("select {} columns to match the row value", left.len),
+        )
+    }
+    for i in 0..left.len { compare(p, left.tys[i], p.outs[r.0 + i].ty, op, p.outs[r.0 + i].span) }
+    p.nouts = r.0
+    emit(p, ")")
+}
+
+fn row_in_values(p: &mut Parser, t: Ast, n: usize, left: RowTys, op: Tok) {
+    emit(p, " IN (")
+    for (i, v) in t.items(t.kid(n, ast.KID)).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        let r = row_expr(p, t, v, Some(left))
+        compare_rows(p, left, r, op, at(t, v))
+    }
+    emit(p, ")")
+}
+
+fn row_in_table(p: &mut Parser, t: Ast, n: usize, left: RowTys, op: Tok) {
+    emit(p, " IN ")
+    let Some(rel) = resolve.in_table(p, t, n) else { return }
+    let r = p.rels[rel]
+    if r.count != left.len {
+        fail(
+            at(t, n),
+            text.fmt("`{}` has {} columns, and the row value has {}", (r.name, r.count, left.len)),
+            text.fmt("write `IN (SELECT .. FROM {})` returning {} columns", (r.name, left.len)),
+        )
+    }
+    for i in 0..left.len { compare(p, left.tys[i], col_at(p, r.first + i).ty, op, at(t, n)) }
 }

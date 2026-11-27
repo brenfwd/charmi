@@ -1,0 +1,190 @@
+// std.db.orm ergonomics (orm-friction-2):
+// 1. Struct / List(T) parameters bind directly as JSON text (INSERT, coalesce, patch `?? col`).
+// 2. Plain enum fields in table structs generate `CHECK ("col" IN (...))` and bind/decode directly.
+// 3. `d.scalar(T, { .. })` / `tx.scalar(T, { .. })` read one column with no alias or wrapper struct.
+// 4. `json_object(..)` / `json_group_array(..)` are shape-checked at compile time against the target struct/List.
+// 5. Single-column `RETURNING` / `SELECT` rows feed `IN $rows` directly without copying into `List(T)`.
+// expect-output:
+// check_ok true
+// bad_enum true
+// inserted 2
+// fetched 2 milk active
+// patched_keep 1
+// patched_clear true
+// patched_set 2
+// scalar 2 milk true 7.5
+// report 2 7.5 2 milk:active eggs:consumed
+// raw_json {"k":1}
+// in_names 1
+import std.collections.List
+import std.db.orm
+import std.db.sqlite
+import std.env.Env
+import std.mem
+import std.str.String
+
+const Status = enum { active, consumed, discarded }
+const Line = struct { pub name: String, pub qty: i64 }
+
+const Receipt = struct {
+    @orm.primary_key pub id: i64,
+    pub label: []u8,
+    pub price: ?f64,
+    pub lines: ?[]u8,
+    @orm.default("'active'") pub status: Status,
+}
+const Schema = struct { pub receipts: Receipt }
+const Db = orm.Database(Schema, sqlite.Driver)
+
+const ReceiptView = struct {
+    pub id: i64,
+    pub label: String,
+    pub lines: ?List(Line),
+    pub status: Status,
+}
+const Totals = struct { pub count: i64, pub spent: f64 }
+const Entry = struct { pub label: String, pub status: Status }
+const Report = struct {
+    pub totals: Totals,
+    pub entries: List(Entry),
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let alloc = env.allocator()
+    env.println(
+        "check_ok {}",
+        mem
+            .index_of_slice(Db.CREATE, "CHECK (\"status\" IN ('active', 'consumed', 'discarded'))")
+            .is_some(),
+    )
+
+    var d = Db.open(alloc, ":memory:")?
+    defer d.close()
+    d.create_tables()?
+
+    // 2. Auto CHECK constraint rejects invalid enum text
+    let bad = d.exec_sql("INSERT INTO receipts (label, status) VALUES ('x', 'bogus')")
+    env.println("bad_enum {}", bad.is_err())
+
+    // 1 + 5. Bind List(Line) directly on write, RETURNING id -> IN $made directly
+    var lines = List(Line).init(alloc)
+    defer lines.deinit()
+    lines.push(Line { name: String.from(alloc, "milk")?, qty: 2 })?
+    let st_active = Status.active
+    let st_consumed = Status.consumed
+    defer let made = d.query {
+        INSERT INTO receipts (label, price, lines, status)
+        VALUES ("milk", 3.5, $lines, $st_active), ("eggs", 4.0, NULL, $st_consumed)
+        RETURNING id
+    }?
+    env.println("inserted {}", made.len())
+
+    defer let rows = d.query_as(ReceiptView, {
+        SELECT id, label, lines, status FROM receipts WHERE id IN $made ORDER BY id
+    })?
+    var first_label: []u8 = ""
+    var first_status = Status.discarded
+    for (idx, r) in rows.as_slice().enumerate() {
+        if idx == 0 {
+            first_label = r.label.as_bytes()
+            first_status = r.status
+        }
+    }
+    env.println(
+        "fetched {} {} {}",
+        rows.len(),
+        first_label,
+        match first_status {
+            .active => "active",
+            .consumed => "consumed",
+            .discarded => "discarded",
+        },
+    )
+
+    // 1. Patch ??List(Line): None keeps, Some(None) clears, Some(Some(xs)) replaces
+    let keep: ??List(Line) = None
+    defer orm.dispose_value(??List(Line), keep)
+    let _ = d.exec { UPDATE receipts SET lines = $keep ?? lines WHERE label = "milk" }?
+    defer let kept = d.scalar(?List(Line), { SELECT lines FROM receipts WHERE label = "milk" })?
+    let kept_len: usize = match kept.get() {
+        Some(opt) => match opt { Some(ls) => ls.len(), None => 0 },
+        None => 0,
+    }
+    env.println("patched_keep {}", kept_len)
+
+    let clear: ??List(Line) = Some(None)
+    defer orm.dispose_value(??List(Line), clear)
+    let _ = d.exec { UPDATE receipts SET lines = $clear ?? lines WHERE label = "milk" }?
+    defer let cleared = d.scalar(?List(Line), { SELECT lines FROM receipts WHERE label = "milk" })?
+    let is_null = match cleared.get() {
+        Some(opt) => opt.is_none(),
+        None => false,
+    }
+    env.println("patched_clear {}", is_null)
+
+    var two = List(Line).init(alloc)
+    errdefer two.deinit()
+    two.push(Line { name: String.from(alloc, "oat")?, qty: 1 })?
+    two.push(Line { name: String.from(alloc, "tea")?, qty: 3 })?
+    let replace: ??List(Line) = Some(Some(two))
+    defer orm.dispose_value(??List(Line), replace)
+    let _ = d.exec { UPDATE receipts SET lines = $replace ?? lines WHERE label = "milk" }?
+    defer let replaced = d.scalar(?List(Line), { SELECT lines FROM receipts WHERE label = "milk" })?
+    let rep_len: usize = match replaced.get() {
+        Some(opt) => match opt { Some(ls) => ls.len(), None => 0 },
+        None => 0,
+    }
+    env.println("patched_set {}", rep_len)
+
+    // 3. Checked scalar queries (copyable, linear, empty, inside transaction)
+    let count = d.scalar(i64, { SELECT count(*) FROM receipts })? ?? 0
+    defer let first_lbl = d.scalar(String, { SELECT label FROM receipts ORDER BY id LIMIT 1 })?
+    let missing = d.scalar(i64, { SELECT id FROM receipts WHERE label = "nope" })?
+    var tx = d.transaction()?
+    errdefer tx.rollback()
+    let sum_p = tx.scalar(?f64, { SELECT sum(price) FROM receipts })? ?? None
+    tx.commit()?
+    env.println(
+        "scalar {} {} {} {:.1}",
+        count,
+        match first_lbl.get() { Some(s) => s.as_str(), None => "" },
+        missing.is_none(),
+        sum_p ?? 0.0,
+    )
+
+    // 4. Typed nested json_object + json_group_array + raw String
+    defer let rep = d.first_as(Report, {
+        SELECT
+            (SELECT json_object("count", count(*), "spent", coalesce(sum(price), 0.0)) FROM receipts) AS totals,
+            (SELECT json_group_array(json_object("label", label, "status", status) ORDER BY id) FROM receipts) AS entries
+    })?
+    if rep.get() is Some(r) {
+        var e0: []u8 = ""
+        var e1: []u8 = ""
+        for (idx, e) in r.entries.as_slice().enumerate() {
+            if idx == 0 { e0 = e.label.as_bytes() } else { e1 = e.label.as_bytes() }
+        }
+        env.println(
+            "report {} {:.1} {} {}:active {}:consumed",
+            r.totals.count,
+            r.totals.spent,
+            r.entries.len(),
+            e0,
+            e1,
+        )
+    }
+    defer let raw = d.scalar(String, { SELECT json_object("k", 1) })?
+    env.println("raw_json {}", match raw.get() { Some(s) => s.as_str(), None => "" })
+
+    // 5. Single-column RETURNING String rows (`RowList`) fed directly into IN $names + enum slice IN $statuses
+    defer let names = d.query { UPDATE receipts SET price = 4.5 WHERE label = "eggs" RETURNING label }?
+    let statuses: [1]Status = [Status.consumed]
+    let matched = d.scalar(
+        i64,
+        { SELECT count(*) FROM receipts WHERE label IN $names AND status IN $statuses },
+    )?
+        ?? 0
+    env.println("in_names {}", matched)
+    Ok()
+}

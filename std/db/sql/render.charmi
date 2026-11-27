@@ -12,7 +12,6 @@ import std.db.orm.core.UNTYPED
 import std.db.orm.core.cat
 import std.db.orm.core.emit
 import std.db.orm.core.fail
-import std.db.orm.parse.types.settle_kind
 import std.db.sql.ast.Ast
 import std.db.sql.ast.Op
 import std.db.sql.dialect
@@ -21,10 +20,9 @@ import std.db.sql.lex.Tk
 import std.db.sql.lex.Tok
 import std.db.sql.lex.is_word
 import std.db.sql.signature
-import std.db.sql.signature.Nulls
 import std.db.sql.signature.OpSig
 import std.db.sql.signature.Rule
-import std.db.sql.sqlite
+import std.db.sql.typing.rules.settle_kind
 import std.meta.text
 
 /// A number token as SQL: Charmi's `_` separators and type suffix (`5i64`, `1_000`) are dropped.
@@ -48,6 +46,14 @@ pub fn string(t: Ast, n: usize) []u8 {
 /// `$name`, `$a.b` or `$( expr )` (node `n`, at its `$`): a placeholder bound to the caller's value, typed by
 /// where it goes (`p.expect`) or later by what it meets.
 pub fn param(p: &mut Parser, t: Ast, n: usize) Ty {
+    let i = read_param(p, t, n, expected_type(p))
+    emit(p, dialect.placeholder(p.dialect, p.params[i].slot + 1))
+    Ty { kind: Kind.Any, nullable: false, column: None, param: Some(i), shape: None }
+}
+
+/// Parameter node `n` recorded as one of type `ty`, not rendered (a patch value renders its two placeholders
+/// itself): its index in `p.params`.
+pub fn read_param(p: &mut Parser, t: Ast, n: usize, ty: Ty) usize {
     let node = t.at(n)
     let code_at = t.toks[node.tok + 1]
     var code = quote {}
@@ -60,16 +66,14 @@ pub fn param(p: &mut Parser, t: Ast, n: usize) Ty {
             name = text.concat(name, t.toks[i].text)
         }
     }
-    let i = add_param(p, code, name, code_at.span, expected_type(p))
-    emit(p, dialect.placeholder(sqlite.DIALECT, p.params[i].slot + 1))
-    Ty { kind: Kind.Any, nullable: false, column: None, param: Some(i) }
+    add_param(p, code, name, code_at.span, ty)
 }
 
 /// The type a parameter read here takes: where it goes, when that is a type.
 fn expected_type(p: &Parser) Ty {
     let e = p.expect ?? return UNTYPED
     if e.kind == Kind.Any or e.kind == Kind.Null { return UNTYPED }
-    Ty { kind: e.kind, nullable: e.nullable, column: e.column, param: None }
+    Ty { kind: e.kind, nullable: e.nullable, column: e.column, param: None, shape: None }
 }
 
 /// Records a parameter of type `ty`, bound to one placeholder; its index.
@@ -117,14 +121,31 @@ pub fn op_sql(op: Op) []u8 {
 }
 
 /// The dialect's operator spelt `spelling` with `operands` operands (written at `at`).
-pub fn operator(spelling: []u8, operands: usize, at: Tok) OpSig {
-    let d = sqlite.DIALECT
-    dialect.operator(d, spelling, operands)
-        ?? fail(
-            at.span,
-            cat("`", spelling, cat("` is not an operator of ", d.name, "")),
-            "write it with the dialect's functions",
-        )
+pub fn operator(p: &Parser, spelling: []u8, operands: usize, at: Tok) OpSig {
+    let d = p.dialect
+    if dialect.operator(d, spelling, operands) is Some(o) { return o }
+    if signature.find_operator(d.operators, spelling, operands) is Some(o) {
+        let msg = if o.since == dialect.NEVER {
+            cat("`", spelling, cat("` is not an operator of ", d.name, ""))
+        } else {
+            text.fmt(
+                "`{}` needs {} {}, and this dialect is {} {}",
+                (
+                    spelling,
+                    d.name,
+                    dialect.version_text(o.since),
+                    d.name,
+                    dialect.version_text(d.version),
+                ),
+            )
+        }
+        fail(at.span, msg, "upgrade the dialect version or write it with the dialect's functions")
+    }
+    fail(
+        at.span,
+        cat("`", spelling, cat("` is not an operator of ", d.name, "")),
+        "write it with the dialect's functions",
+    )
 }
 
 /// The kind operand `i` of `sig` takes (its pattern letter), as an expectation for a parameter there.
@@ -159,7 +180,7 @@ pub fn operator_type(sig: OpSig, any: bool, first: bool) Ty {
         .Never => false,
     }
     let kind = if sig.rule == Rule.Fixed { sig.kind } else { Kind.Any }
-    Ty { kind: kind, nullable: nullable, column: None, param: None }
+    Ty { kind: kind, nullable: nullable, column: None, param: None, shape: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +211,7 @@ pub fn type_name(t: Ast, n: usize) []u8 {
 
 /// The kind a CAST to type node `n` gives: INTEGER, REAL, NUMERIC (read as a real, as the checker always has)
 /// and TEXT by name, any other by the dialect's affinity rules (NUMERIC affinity: decided at run time).
-pub fn cast_kind(t: Ast, n: usize) Kind {
+pub fn cast_kind(p: &Parser, t: Ast, n: usize) Kind {
     let node = t.at(n)
     let w = t.toks[node.tok]
     if node.end == node.tok + 1 {
@@ -203,5 +224,5 @@ pub fn cast_kind(t: Ast, n: usize) Kind {
         }
         if is_word(w, "TEXT") { return Kind.Text }
     }
-    signature.kind_of(dialect.affinity(sqlite.DIALECT, w.up))
+    signature.kind_of(dialect.affinity(p.dialect, w.up))
 }

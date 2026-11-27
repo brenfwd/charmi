@@ -50,6 +50,16 @@ class SqlGrammarTest(unittest.TestCase):
         for name in ("sqrt", "jsonb_set", "string_agg", "row_number", "unixepoch", "iif"):
             self.assertIn(name, names)
 
+    def test_every_operator_and_keyword_reaches_the_language_server(self) -> None:
+        ops = sql_grammar.lsp_operators(sql_grammar.read_operators())
+        spellings = [s for s, _ in ops]
+        self.assertEqual(len(spellings), len(set(spellings)), "an operator is listed twice")
+        for op in ("||", "->", "->>", "IS DISTINCT FROM", "BETWEEN", "LIKE"):
+            self.assertIn(op, spellings)
+        lsp_text = sql_grammar.outputs()[sql_grammar.LSP]
+        for kw in ('"WINDOW"', '"OVER"', '"PARTITION"', '"RETURNING"', '"MATERIALIZED"'):
+            self.assertIn(kw, lsp_text)
+
 
 if __name__ == "__main__":
     unittest.main()
