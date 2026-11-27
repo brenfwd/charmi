@@ -1,8 +1,10 @@
 // web.tailscale: who a request came from when `tailscale serve` proxied it (`web.tailscale_user`, `web.tailscale_login`).
 
+import std.heap
 import std.http
 import std.net
 import std.testing
+import std.url
 
 /// The Tailscale identity of a proxied request (`Tailscale-User-Login`, `Tailscale-User-Name`,
 /// `Tailscale-User-Profile-Pic`), trusted only when the peer is loopback.
@@ -21,8 +23,13 @@ pub const TailscaleUser = struct {
 /// the client sent), so a request it forwards names its sender truthfully.  Any other client can send
 /// the headers too: a request straight to the server's port over the network gets `None`, whatever it
 /// claims.  Listen on 127.0.0.1 so the only way in from the network is through `tailscale serve`.
+///
+/// A loopback peer is not proof enough: another reverse proxy on the same machine would let any client
+/// forge the headers.  `tailscale serve` always forwards the `<name>.ts.net` Host it was reached by, so
+/// a request with any other (or no) `Host` gets `None`.
 pub fn user(req: &http.Request) ?TailscaleUser {
     let peer = req.peer() ?? return None
+    if not is_ts_net_host(req.header("host")) { return None }
     user_from(
         &peer,
         req.header("tailscale-user-login"),
@@ -45,22 +52,37 @@ fn non_empty(v: ?[]u8) ?[]u8 {
     if s.len == 0 { None } else { Some(s) }
 }
 
-// Allows only `https://` or `http://` avatar URLs with no ASCII control characters; drops
-// `javascript:`, `data:`, and other schemes to `None`.
+// The avatar URL when `url.is_safe_image_url` accepts it (https, or http to loopback), else `None`.
 fn safe_pic_url(v: ?[]u8) ?[]u8 {
     let s = non_empty(v) ?? return None
-    let after = if s.len > 8 and http.parse.eq_ignore_case(s.slice(0, 8) ?? "", "https://") {
-        8usize
-    } else if s.len > 7 and http.parse.eq_ignore_case(s.slice(0, 7) ?? "", "http://") {
-        7usize
-    } else {
-        return None
+    if url.is_safe_image_url(heap.page(), s) { Some(s) } else { None }
+}
+
+// A `Host` value `<name>.ts.net` (port ignored, ASCII case-insensitive, non-empty `<name>`).
+fn is_ts_net_host(host: ?[]u8) bool {
+    var h = host ?? return false
+    var colon: usize = 0
+    while colon < h.len and h[colon] != b':' { colon +%= 1 }
+    h = h.slice(0, colon) ?? return false
+    let suffix = ".ts.net"
+    if h.len <= suffix.len { return false }
+    let tail = h.slice(h.len -% suffix.len, h.len) ?? return false
+    for i in 0usize..suffix.len {
+        let c = *(tail.get(i) ?? return false)
+        let lower = if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
+        if lower != suffix[i] { return false }
     }
-    if after >= s.len { return None }
-    for b in s {
-        if b < 0x20 or b == 0x7f { return None }
-    }
-    Some(s)
+    true
+}
+
+test "is_ts_net_host accepts only <name>.ts.net" {
+    testing.expect(is_ts_net_host(Some("x.tail1.ts.net")))?
+    testing.expect(is_ts_net_host(Some("X.Tail1.TS.NET:443")))?
+    testing.expect(not is_ts_net_host(Some("example.com")))?
+    testing.expect(not is_ts_net_host(Some("evilts.net")))?
+    testing.expect(not is_ts_net_host(Some(".ts.net")))?
+    testing.expect(not is_ts_net_host(Some("x.ts.net.evil.com")))?
+    testing.expect(not is_ts_net_host(None))?
 }
 
 // `user`'s rule: headers from a loopback peer only, with a non-empty login.
@@ -132,5 +154,16 @@ test "user trusts Tailscale identity headers only from a loopback peer" {
     testing.expect_eq(?[]u8, None, ctl_pic.pic)?
     let http_pic = user_from(&local, Some("ada@example.com"), None, Some("http://a.example/p.png"))
         ?? return Err(testing.fail("expected user"))
-    testing.expect_eq(?[]u8, Some("http://a.example/p.png"), http_pic.pic)?
+    testing.expect_eq(?[]u8, None, http_pic.pic)?
+    let https_pic = user_from(
+        &local,
+        Some("ada@example.com"),
+        None,
+        Some("https://a.example/p.png"),
+    )
+        ?? return Err(testing.fail("expected user"))
+    testing.expect_eq(?[]u8, Some("https://a.example/p.png"), https_pic.pic)?
+    let loop_pic = user_from(&local, Some("ada@example.com"), None, Some("http://127.0.0.1/p.png"))
+        ?? return Err(testing.fail("expected user"))
+    testing.expect_eq(?[]u8, Some("http://127.0.0.1/p.png"), loop_pic.pic)?
 }

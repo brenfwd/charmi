@@ -269,7 +269,8 @@ pub const Oidc = linear struct {
         defer let nonce = random_token(env, alloc)?
         defer let verifier = random_token(env, alloc)?
         defer let challenge = pkce_s256(alloc, verifier.as_bytes())?
-        let safe_next = safe_return_to(return_to)
+        defer var decoded = List(u8).init(alloc)
+        let safe_next = safe_return_to_decoding(return_to, &mut decoded)?
 
         let exp = env.clock().wall().unix_secs().checked_add(self.flow_ttl_secs) ?? i64.MAX
         defer let cookie_val = self.encode_flow(alloc, FlowPayload {
@@ -563,6 +564,16 @@ pub const Oidc = linear struct {
     }
 }
 
+/// `safe_return_to` of a `return_to` that may be percent-encoded as a whole (`%2Fi%2Fx`).  A value that
+/// already starts with `/` is taken as is (never decoded twice: `?q=a%26b` stays); any other is decoded
+/// once into `decoded` and then checked, so `%2F%2Fevil.com` and `%2F%0d%0a` fall back to `"/"`.
+pub fn safe_return_to_decoding(raw: ?[]u8, decoded: &mut List(u8)) OidcError![]u8 {
+    let s = raw ?? return Ok("/")
+    if s.len == 0 or s[0] == b'/' { return Ok(safe_return_to(raw)) }
+    if url.percent_decode(decoded, s).is_err() { return Err(OidcError.OutOfMemory) }
+    Ok(safe_return_to(Some(decoded.as_slice())))
+}
+
 /// Sanitizes a post-login `return_to` path: allows only relative paths starting with `/` (never `//`,
 /// `/\`, or control characters); everything else falls back to `"/"`.
 pub fn safe_return_to(raw: ?[]u8) []u8 {
@@ -642,6 +653,9 @@ fn jwt_segments(jwt: []u8) ?([]u8, []u8) {
     Some((header, payload))
 }
 
+// Asymmetric algorithms only: no `none`, and no HS* (an HMAC keyed by the client secret is not what an IdP
+// signs with).  The signature is not verified here: trust in the token comes from the TLS connection to
+// `token_url` it was received over (OIDC Core 1.0 3.1.3.7 rule 6), so this only rejects malformed headers.
 fn is_supported_jws_alg(alg: []u8) bool {
     alg == "RS256" or
         alg == "RS384" or
@@ -652,10 +666,7 @@ fn is_supported_jws_alg(alg: []u8) bool {
         alg == "PS256" or
         alg == "PS384" or
         alg == "PS512" or
-        alg == "EdDSA" or
-        alg == "HS256" or
-        alg == "HS384" or
-        alg == "HS512"
+        alg == "EdDSA"
 }
 
 fn verify_jwt_header(alloc: Allocator, header_b64: []u8) OidcError!void {
@@ -701,22 +712,10 @@ fn azp_valid(aud_node: ?json.JsonRef, azp_node: ?json.JsonRef, client_id: []u8) 
     }
 }
 
-// Allows `https://` (or `http://` on loopback) picture URLs without ASCII controls; drops other
-// schemes (`javascript:`, `data:`, cleartext remote `http://`) to `None`.
+// The `picture` claim when `url.is_safe_image_url` accepts it, else `None`.
 fn safe_picture_claim(alloc: Allocator, node: ?json.JsonRef) OidcError!?String {
     let raw = (node ?? return Ok(None)).as_bytes() ?? return Ok(None)
-    if raw.len == 0 { return Ok(None) }
-    for b in raw {
-        if b < 0x20 or b == 0x7f { return Ok(None) }
-    }
-    let parsed = match url.Url.parse(alloc, raw) {
-        Ok(u) => u,
-        Err(url.UrlError.OutOfMemory) => return Err(OidcError.OutOfMemory),
-        Err(_) => return Ok(None),
-    }
-    defer parsed.deinit()
-    let allowed = parsed.scheme() == "https" or (parsed.scheme() == "http" and parsed.is_loopback())
-    if not allowed { return Ok(None) }
+    if not url.is_safe_image_url(alloc, raw) { return Ok(None) }
     Ok(Some(copy_utf8(alloc, raw)?))
 }
 
@@ -761,6 +760,21 @@ test "safe_return_to allows relative paths and rejects open redirects and CRLF" 
     testing.expect_eq([]u8, "/", safe_return_to(Some("//evil.com/path")))?
     testing.expect_eq([]u8, "/", safe_return_to(Some("/\\evil.com")))?
     testing.expect_eq([]u8, "/", safe_return_to(Some("/ok\r\nEvil: 1")))?
+}
+
+test "safe_return_to_decoding decodes a fully encoded path once" (alloc: Allocator) {
+    var d = List(u8).init(alloc)
+    defer d.deinit()
+    testing.expect_eq([]u8, "/i/x", safe_return_to_decoding(Some("%2Fi%2Fx"), &mut d)?)?
+    var e = List(u8).init(alloc)
+    defer e.deinit()
+    testing.expect_eq([]u8, "/", safe_return_to_decoding(Some("%2F%2Fevil.com"), &mut e)?)?
+    var f = List(u8).init(alloc)
+    defer f.deinit()
+    testing.expect_eq([]u8, "/", safe_return_to_decoding(Some("%2F%0d%0a"), &mut f)?)?
+    var g = List(u8).init(alloc)
+    defer g.deinit()
+    testing.expect_eq([]u8, "/a?q=a%26b", safe_return_to_decoding(Some("/a?q=a%26b"), &mut g)?)?
 }
 
 test "pkce_s256 matches RFC 7636 Appendix B test vector" (alloc: Allocator) {
@@ -1048,7 +1062,6 @@ fn mock_token_handler(idp: &MockIdp, req: &http.Request, res: &mut http.Response
 
     let resp = MockTokenResp { id_token: jwt.as_slice() }
     res.json(&resp)
-    Ok()
 }
 
 const E2eApp = linear struct {
