@@ -268,6 +268,8 @@ pub const Lexer = linear struct {
     last: u32,
     relexing: bool,
     relex_failed: bool,
+    // 1 + the offset of the last SQL-style `--` comment reported (0: none), so it is reported once.
+    dash_reported: u32,
     buf: List(u8),
     /// Trivia mode (`lex_trivia`): the comments and newline counts.
     trivia: bool,
@@ -303,6 +305,7 @@ pub const Lexer = linear struct {
             last: NONE,
             relexing: false,
             relex_failed: false,
+            dash_reported: 0,
             buf: List(u8).init(alloc),
             trivia: false,
             nl_count: 0,
@@ -778,14 +781,7 @@ pub const Lexer = linear struct {
         }
         let cend = self.next_char(start)
         if self.gframes.len() > 0 {
-            // Rule 6: a one-character punct a DSL may use.
-            let m = ds.mark()
-            ds.push("invalid character `")?
-            ds.push(self.bytes(start, cend))?
-            ds.push("` in source")?
-            let msg = ds.since(m)
-            let _ = self.invalid_punct(ds, tk, start, cend, msg)?
-            return Ok()
+            return self.group_invalid_char(ds, tk, start, cend)
         }
         // Invalid character(s): one error per run, skipped.
         var j = cend
@@ -931,16 +927,89 @@ pub const Lexer = linear struct {
         end: u32,
         message: Text,
     ) Abort!u32 {
+        self.keep_s0006(start, end, message, EMPTY)?
+        self.invalid_punct_quiet(ds, tk, start, end)
+    }
+
+    // Keeps an S0006 at [start, end) for the next token.
+    fn keep_s0006(self: &mut Self, start: u32, end: u32, message: Text, help: Text) Abort!void {
         let le = LexError {
             code: diagnostics.code_of("S0006"),
             message: message,
             span: self.span(start, end),
             label: EMPTY,
-            help: EMPTY,
+            help: help,
         }
         if self.pending.push(le) is Err(_) {
             return Err(Abort.OutOfMemory)
         }
+        Ok()
+    }
+
+    // The offset of a `--` on the line of `start` that follows a blank or the line start (an SQL-style
+    // comment in a query block), if any.
+    fn dash_comment_before(self: &Self, start: u32) ?u32 {
+        var k = start
+        while k > 0 and self.at(k -% 1) != 10 { k -= 1 }
+        while k +% 1 < start {
+            let blank_before = k == 0 or
+                self.at(k -% 1) == 32 or
+                self.at(k -% 1) == 9 or
+                self.at(k -% 1) == 10
+            if self.at(k) == 45 and self.at(k +% 1) == 45 and blank_before { return Some(k) }
+            k +%= 1
+        }
+        None
+    }
+
+    // An invalid character inside an SQL-style `--` comment: one error at the `--` (the first time), none
+    // per character, so a query block reports the comment, not its contents.
+    fn dash_comment_punct(
+        self: &mut Self,
+        ds: &mut Diagnostics,
+        tk: &mut TokenArena,
+        dash: u32,
+        start: u32,
+        end: u32,
+    ) Abort!u32 {
+        if self.dash_reported != dash +% 1 {
+            self.dash_reported = dash +% 1
+            let m = ds.text("SQL `--` comments are not supported in a query block")?
+            let h = ds.text("write the comment with `//` instead of `--`")?
+            self.keep_s0006(dash, dash +% 2, m, h)?
+        }
+        self.invalid_punct_quiet(ds, tk, start, end)
+    }
+
+    // Rule 6: a one-character punct a DSL may use; its S0006 is kept (one per `--` comment, see above).
+    fn group_invalid_char(
+        self: &mut Self,
+        ds: &mut Diagnostics,
+        tk: &mut TokenArena,
+        start: u32,
+        end: u32,
+    ) Abort!void {
+        if self.dash_comment_before(start) is Some(dash) {
+            let _ = self.dash_comment_punct(ds, tk, dash, start, end)?
+            return Ok()
+        }
+        let m = ds.mark()
+        ds.push("invalid character `")?
+        ds.push(self.bytes(start, end))?
+        ds.push("` in source")?
+        let msg = ds.since(m)
+        let _ = self.invalid_punct(ds, tk, start, end, msg)?
+        Ok()
+    }
+
+    // The invalid one-character punct token at [start, end), with no error of its own.
+    fn invalid_punct_quiet(
+        self: &mut Self,
+        ds: &mut Diagnostics,
+        tk: &mut TokenArena,
+        start: u32,
+        end: u32,
+    ) Abort!u32 {
         self.i = end
         let t = self.push(ds, tk, Kind.Punct, start, end, Value.None)?
         if tk.get_mut(t) is Some(tt) {

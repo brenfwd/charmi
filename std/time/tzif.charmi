@@ -1,6 +1,8 @@
 // std.time.tzif: pure-Charmi RFC 8536 TZif v1/v2/v3 parser and POSIX TZ rule evaluator.
 // Zero heap allocation; operates directly on a `[]u8` slice (either embedded or user-loaded).
 
+import std.math
+import std.testing
 import std.time.civil
 import std.time.error.TzError
 import std.time.error.ZoneOffset
@@ -75,7 +77,7 @@ fn parse_header(@noescape data: []u8, off: usize) ?(u8, usize, usize, usize, usi
         return None
     }
     let ver = byte_at(data, off +% 4)?
-    if ver != 0 and ver != b'2' and ver != b'3' and ver != b'4' { return None }
+    if ver != 0 and (ver < b'2' or ver > b'4') { return None }
     let isutcnt = read_u32_be(data, off +% 20)? as usize
     let isstdcnt = read_u32_be(data, off +% 24)? as usize
     let leapcnt = read_u32_be(data, off +% 28)? as usize
@@ -128,7 +130,9 @@ fn parse_block(@noescape data: []u8) ?TzifBlock {
         })
     }
 
-    let (_, u2, s2, l2, t2, ty2, ch2) = parse_header(data, v1_end)?
+    let (ver2, u2, s2, l2, t2, ty2, ch2) = parse_header(data, v1_end)?
+    // RFC 8536 §3.1: the v2+ header repeats the version, never 0.
+    if ver2 != ver { return None }
     let v2_len = block_data_len(8, u2, s2, l2, t2, ty2, ch2)?
     let v2_start = v1_end +% HEADER_LEN
     let v2_end = v2_start.checked_add(v2_len)?
@@ -170,8 +174,22 @@ pub fn validate(@noescape data: []u8) TzError!void {
     }
     for i in 0usize..blk.typecnt {
         let off = blk.ttinfo_off +% i *% 6
+        let utoff = read_i32_be(data, off) ?? return Err(TzError.InvalidTzif)
+        // RFC 8536 §3.2: utoff is in -89999..=93599 and is_dst is 0 or 1.
+        if utoff < -89999 or utoff > 93599 { return Err(TzError.InvalidTzif) }
+        if byte_or_zero(data, off +% 4) > 1 { return Err(TzError.InvalidTzif) }
         let cidx = (byte_at(data, off +% 5) ?? return Err(TzError.InvalidTzif)) as usize
         if cidx >= blk.charcnt { return Err(TzError.InvalidTzif) }
+    }
+    // RFC 8536 §3.2: transition times are strictly increasing.
+    for i in 1usize..blk.timecnt {
+        if read_transition(data, &blk, i) <= read_transition(data, &blk, i -% 1) {
+            return Err(TzError.InvalidTzif)
+        }
+    }
+    // The abbreviation table ends in NUL, so no abbreviation runs off its end.
+    if byte_or_zero(data, blk.chars_off +% blk.charcnt -% 1) != 0 {
+        return Err(TzError.InvalidTzif)
     }
     if blk.footer_len > 0 {
         let footer = data.slice(blk.footer_off, blk.footer_off +% blk.footer_len)
@@ -399,8 +417,13 @@ fn parse_tz_name(s: []u8, pos: usize) ?([]u8, usize) {
         while i < s.len and s[i] != b'>' {
             i +%= 1
         }
-        if i >= s.len or i == pos +% 1 { return None }
+        if i >= s.len or i -% pos < 4 { return None }
         let name = s.slice(pos +% 1, i)?
+        for c in name {
+            if not (is_ascii_alpha(c) or is_ascii_digit(c) or c == b'+' or c == b'-') {
+                return None
+            }
+        }
         return Some((name, i +% 1))
     }
     var i = pos
@@ -433,7 +456,8 @@ fn parse_hms(@noescape s: []u8, pos: usize, allow_wide_hours: bool) ?(i32, usize
     }
     let max_h_digits: usize = if allow_wide_hours { 3 } else { 2 }
     let (h, p1) = parse_uint(s, i, max_h_digits)?
-    if not allow_wide_hours and h > 24 { return None }
+    // A zone offset is below 24 hours (as `TimeZone.fixed`); only rule times reach 167.
+    if not allow_wide_hours and h > 23 { return None }
     if allow_wide_hours and h > 167 { return None }
     i = p1
     var m: u32 = 0
@@ -595,6 +619,9 @@ fn sort_six_transitions(times: &mut [6]i64, to_dst: &mut [6]bool) void {
     }
 }
 
+const YEAR_GUARD_MIN: i32 = -2147483000
+const YEAR_GUARD_MAX: i32 = 2147483000
+
 fn posix_interval_at(rule: &PosixTz, unix_secs: i64, has_min_start: bool, min_start: i64) Interval {
     if not rule.has_dst {
         return Interval {
@@ -607,6 +634,16 @@ fn posix_interval_at(rule: &PosixTz, unix_secs: i64, has_min_start: bool, min_st
     }
 
     let y = civil.DateTime.from_unix_secs_utc(unix_secs, 0).year
+    // Years at the i32 edge would wrap in the y -/+ 1 rule evaluation: stay on standard time.
+    if y < YEAR_GUARD_MIN or y > YEAR_GUARD_MAX {
+        return Interval {
+            offset: rule.std_offset,
+            has_start: false,
+            start: 0,
+            has_end: false,
+            end: 0
+        }
+    }
     var times: [6]i64 = [
         rule_local_secs(&rule.start, y -% 1) -% rule.std_offset.seconds as i64,
         rule_local_secs(&rule.end, y -% 1) -% rule.dst_offset.seconds as i64,
@@ -649,4 +686,96 @@ fn posix_interval_at(rule: &PosixTz, unix_secs: i64, has_min_start: bool, min_st
         has_end: has_next,
         end: next_time,
     }
+}
+
+const SAMPLE_LEN: usize = 64
+const SAMPLE_TIMES: usize = 44
+const SAMPLE_TTINFO: usize = 54
+const SAMPLE_IS_DST: usize = 58
+const SAMPLE_CHARS: usize = 60
+
+fn put_be32(d: &mut [SAMPLE_LEN]u8, at: usize, v: i32) void {
+    let bytes = math.to_be_bytes(i32, v)
+    for i in 0usize..SAMPLE_LEN {
+        if i >= at and i < at +% 4 {
+            d[i] = bytes[(i -% at) % 4]
+        }
+    }
+}
+
+/// A v1 TZif file: two transitions at `t0`, `t1`, one type (`utoff`, `is_dst`), abbreviation "UTC".
+fn sample_tzif(utoff: i32, is_dst: u8, first: i32, second: i32) [SAMPLE_LEN]u8 {
+    var d: [SAMPLE_LEN]u8 = [0u8] ** SAMPLE_LEN
+    let magic = "TZif"
+    for k in 0usize..4 {
+        d[k] = magic[k]
+    }
+    // Header counts: timecnt, typecnt, charcnt.
+    put_be32(&mut d, 32, 2)
+    put_be32(&mut d, 36, 1)
+    put_be32(&mut d, 40, 4)
+    put_be32(&mut d, SAMPLE_TIMES, first)
+    put_be32(&mut d, SAMPLE_TIMES +% 4, second)
+    put_be32(&mut d, SAMPLE_TTINFO, utoff)
+    d[SAMPLE_IS_DST] = is_dst
+    let abbr = "UTC"
+    for k in 0usize..3 {
+        d[SAMPLE_CHARS +% k] = abbr[k]
+    }
+    d
+}
+
+test "validate accepts a well-formed TZif" {
+    let d = sample_tzif(3600, 1, 10, 20)
+    let ok = validate(&d) is Ok(_)
+    testing.expect(ok)?
+}
+
+test "validate rejects out-of-range utoff, is_dst and unsorted transitions" {
+    let big = sample_tzif(360000, 0, 10, 20)
+    let dst2 = sample_tzif(0, 2, 10, 20)
+    let unsorted = sample_tzif(0, 0, 20, 10)
+    let equal = sample_tzif(0, 0, 10, 10)
+    testing.expect(validate(&big) is Err(_))?
+    testing.expect(validate(&dst2) is Err(_))?
+    testing.expect(validate(&unsorted) is Err(_))?
+    testing.expect(validate(&equal) is Err(_))?
+}
+
+test "validate rejects an unterminated abbreviation table" {
+    var d = sample_tzif(0, 0, 10, 20)
+    d[SAMPLE_LEN -% 1] = b'X'
+    testing.expect(validate(&d) is Err(_))?
+}
+
+test "POSIX <abbr> takes only alphanumerics, + and -" {
+    testing.expect(parse_posix_tz("<+03>-3") is Some(_))?
+    testing.expect(parse_posix_tz("<A\nB>-3") is None)?
+}
+
+test "validate rejects a v2 header whose version differs from v1" {
+    var d = sample_tzif(0, 0, 10, 20)
+    d[4] = b'2'
+    testing.expect(validate(&d) is Err(_))?
+}
+
+test "validate rejects an unknown version byte" {
+    var d = sample_tzif(0, 0, 10, 20)
+    d[4] = b'1'
+    testing.expect(validate(&d) is Err(_))?
+}
+
+test "POSIX offsets of 24 hours or more are rejected" {
+    testing.expect(parse_posix_tz("UTC24") is None)?
+    testing.expect(parse_posix_tz("UTC23:59:59") is Some(_))?
+    testing.expect(parse_posix_tz("AAA3BBB24,M3.2.0,M11.1.0") is None)?
+    testing.expect(parse_posix_tz("AAA3BBB,M3.2.0/167,M11.1.0") is Some(_))?
+}
+
+test "POSIX interval at the far i32 year edge does not wrap" {
+    let rule = parse_posix_tz("AAA3BBB,M3.2.0,M11.1.0") ?? return Ok()
+    let iv = posix_interval_at(&rule, 9223372036854775807, false, 0)
+    testing.expect(not iv.offset.is_dst)?
+    let lo = posix_interval_at(&rule, -9223372036854775807, false, 0)
+    testing.expect(not lo.offset.is_dst)?
 }

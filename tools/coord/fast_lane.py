@@ -144,7 +144,7 @@ def check(steps, worktree: str, entry, full: bool, optimistic: bool = False) -> 
     when one is red."""
     stages = [("preflight", steps.preflight)]
     if full:
-        stages.append(("spot checks", lambda: steps.spot(qr.spot_tests(worktree, [entry]))))
+        stages.append(("spot checks", lambda: steps.spot(qr.spot_tests(worktree, [entry]) + qr.tooling_unit_runs(worktree, [entry]))))
         if optimistic:
             stages.append(("quick tier", steps.quick))
     for stage, run in stages:
