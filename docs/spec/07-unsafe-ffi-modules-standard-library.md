@@ -166,12 +166,20 @@ A package sees its own source roots unprefixed, its direct dependencies by name,
 
 **Packaging.** `charmi package` (docs/proposals/app-packager.md, units in docs/checklists/app-packager.md) release-builds
 the package for each `--target` (default: the host) and writes `target/package/NAME-VERSION-TARGET.tar.gz` (one top
-directory, an FHS tree: `bin/NAME`, the build artifacts, `LICENSE*` in `share/doc/NAME/`; reproducible), a `.sha256`
-per file and `SHA256SUMS`.  A binary that is not fully static is refused.  `[package.dist] formats = ["deb"]` (or
-`--format deb`) also writes `NAME_VERSION_ARCH.deb` for each Linux target, natively (no dpkg): it installs below `/usr`,
-`etc/` stays at `/etc` as conffiles, there is no `Depends`.  Its control fields come from `[package]` `description`,
-`authors` (the first is the Maintainer), `homepage`, and `[package.dist.deb] recommends` / `suggests`; every key is
-optional, and a default is named in a note.  A format not written yet (rpm, brew, oci) is an error with help.
+directory, an FHS tree: `bin/NAME`, symlinks from `[package.dist] links = { "bin/alias" = "NAME" }`, the build
+artifacts, `LICENSE*` and `[package.dist] include` files—including `../` workspace-root paths—in `share/doc/NAME/`;
+reproducible), a `.sha256` per file and `SHA256SUMS`.  An optional `[package.dist] name` overrides the archive, `.deb`
+and `share/doc/` name while keeping the binary at `bin/<package.name>`.  A binary that is not fully static is refused.
+`[package.dist] formats = ["deb"]` (or `--format deb`) also writes `NAME_VERSION_ARCH.deb` for each Linux target,
+natively (no dpkg): it installs below `/usr`, `etc/` stays at `/etc` as conffiles, there is no `Depends`.  Its control
+fields come from `[package]` `description`, `authors` (the first is the Maintainer), `homepage`, and `[package.dist.deb]
+recommends` / `suggests`; every key is optional, and a default is named in a note.  A format not written yet (rpm, brew,
+oci) is an error with help.  Signing runs after checksums: `--sign KEYFILE` (or `[package.dist] sign-key`, with optional
+`--passphrase-file FILE` / `sign-passphrase-file`, else a stdin prompt) signs each archive and `SHA256SUMS` with
+minisign-format Ed25519 (`.minisig`, prehashed with BLAKE2b-512; every primitive from `std.crypto`); `charmi package
+keygen` creates a 0600 scrypt-encrypted (or `--no-passphrase`) key pair and `charmi package verify FILE` verifies a
+`.minisig` against `--pub FILE` or `--public-key BASE64`.  Alternatively `[package.dist] sign = "CMD {file}"` invokes an
+external signer hook for each artifact and `SHA256SUMS`.
 
 **Lock and cache.** `charmi fetch` resolves every git dependency to a commit, fills the package cache (`--package-cache DIR`, default `$XDG_CACHE_HOME/charmi/pkg`; it is not the compiler cache, is never evicted and `CHARMI_NO_CACHE` does not disable it) with a read-only copy of the commit's files (symbolic links, submodules, unsafe or over-long file names and a top-level `.charmi-pkg`, the cache's marker, are refused), and writes `charmi.lock` (`version = 2`, reserving optional `id` and `key_fingerprint` fields; `charmi fetch` upgrades `version = 1` locks with a note on stderr) beside the root manifest: every package, the commit and a `sha256:` hash of the files for git ones, sorted. `fetch` keeps the locked commit of an entry whose URL and ref are unchanged; `charmi update [NAME...]` re-resolves `tag` and `branch` entries first (and `update NAME@TAG` moves to an explicit tag); a `rev` names a commit by its hash prefix, never a branch or tag spelled like it; `--offline` uses only mirrors already cached and `--verify` rehashes the cache. `charmi vendor [DIR]` copies resolved git dependencies into `DIR` (default `vendor/` beside the workspace root's `charmi.lock`, omitting `.charmi-pkg`) plus `vendor/charmi-vendor.txt`; re-running is idempotent and removes the directories of packages the previous `charmi-vendor.txt` listed and the lock no longer has, never another entry, and a non-empty `DIR` without `charmi-vendor.txt` is refused.  A lock `name` that is not a package name (one plain file name) is `K0201`. `build`, `run`, `check`, `test` and the language server never use the network and never write the lock: when `vendor/charmi-vendor.txt` matches the locked package's URL, commit and hash, builds read `vendor/<name>` without touching the package cache (re-hashing its files against `K0201`); otherwise a git dependency that is not in the lock, whose lock entry is stale, or that is not cached is `K0201` ("run `charmi fetch`"); `--locked` on `build`, `run`, `check`, `test` and `tree` fails with `K0202` if `charmi.lock` is missing or out of date; path dependencies are read live. `charmi test` runs the root package's tests only.
 

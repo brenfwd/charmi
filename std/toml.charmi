@@ -196,6 +196,324 @@ fn value(v: []u8) []u8 {
 
 fn is_space(c: u8) bool { c == b' ' or c == b'\t' or c == b'\r' }
 
+fn byte_at(s: []u8, i: usize) u8 { if i < s.len { s[i] } else { 0 } }
+
+/// A syntax error found by `check` in a TOML document.
+pub const SyntaxError = struct {
+    /// 1-based line number where the syntax error starts.
+    pub line: usize,
+    /// 1-based column of the offending token.
+    pub column: usize,
+    /// The text of that line (without its trailing newline).
+    pub line_text: []u8,
+    /// Number of bytes to underline.
+    pub len: usize,
+    /// Human-readable description of the syntax error.
+    pub message: []u8,
+}
+
+/// Validates TOML structure (`[table]`, `key = value`, quoted strings, arrays,
+/// inline tables) and returns the first `SyntaxError`, or `None` when well-formed.
+pub fn check(text: []u8) ?SyntaxError {
+    var pos: usize = 0
+    var line_no: usize = 1
+    while pos < text.len {
+        let end = line_end_at(text, pos)
+        let raw = text.slice(pos, end) ?? ""
+        let trimmed = trim(raw)
+        let next_pos = end +% 1
+        let cur_line = line_no
+        pos = next_pos
+        line_no +%= 1
+        if trimmed.len == 0 or trimmed[0] == b'#' { continue }
+        if trimmed[0] == b'[' {
+            if check_table_header(trimmed, raw, cur_line) is Some(err) { return Some(err) }
+            continue
+        }
+        match check_entry_line(text, raw, trimmed, end, cur_line) {
+            Ok(ve) => {
+                line_no +%= count_newlines(text, next_pos, ve)
+                if ve +% 1 > pos { pos = ve +% 1 }
+            },
+            Err(se) => return Some(se),
+        }
+    }
+    None
+}
+
+fn line_end_at(text: []u8, start: usize) usize {
+    var end = start
+    while end < text.len and text[end] != b'\n' { end += 1 }
+    end
+}
+
+fn count_newlines(text: []u8, from: usize, to: usize) usize {
+    var n: usize = 0
+    for i in from..to +% 1 {
+        if i < text.len and text[i] == b'\n' { n +%= 1 }
+    }
+    n
+}
+
+fn check_entry_line(
+    text: []u8,
+    raw: []u8,
+    trimmed: []u8,
+    end: usize,
+    cur_line: usize,
+) SyntaxError!usize {
+    let eq_rel = eq_in(raw)
+    if eq_rel >= raw.len {
+        return Err(SyntaxError {
+            line: cur_line,
+            column: leading_spaces(raw) +% 1,
+            line_text: raw,
+            len: trimmed.len,
+            message: "expected `key = value`",
+        })
+    }
+    if trim(raw.slice(0, eq_rel) ?? "").len == 0 {
+        return Err(SyntaxError {
+            line: cur_line,
+            column: eq_rel +% 1,
+            line_text: raw,
+            len: 1,
+            message: "missing key before `=`",
+        })
+    }
+    let line_start = end -% raw.len
+    var vs = line_start +% eq_rel +% 1
+    while vs < end and vs < text.len and is_space(text[vs]) { vs += 1 }
+    if vs >= end or vs >= text.len or text[vs] == b'#' {
+        return Err(SyntaxError {
+            line: cur_line,
+            column: eq_rel +% 1,
+            line_text: raw,
+            len: 1,
+            message: "missing value after `=`",
+        })
+    }
+    check_value(text, vs, end, cur_line, vs -% line_start +% 1, raw)
+}
+
+fn leading_spaces(s: []u8) usize {
+    var i: usize = 0
+    while i < s.len and is_space(s[i]) { i += 1 }
+    i
+}
+
+fn check_table_header(trimmed: []u8, raw: []u8, line_no: usize) ?SyntaxError {
+    let lead = leading_spaces(raw)
+    let is_array = trimmed.len > 1 and trimmed[1] == b'['
+    let open_len: usize = if is_array { 2 } else { 1 }
+    var close = open_len
+    while close < trimmed.len and trimmed[close] != b']' { close += 1 }
+    let ok_close = if is_array {
+        close +% 1 < trimmed.len and
+            byte_at(trimmed, close) == b']' and
+            byte_at(trimmed, close +% 1) == b']'
+    } else {
+        close < trimmed.len and byte_at(trimmed, close) == b']'
+    }
+    if not ok_close {
+        return Some(SyntaxError {
+            line: line_no,
+            column: lead +% 1,
+            line_text: raw,
+            len: trimmed.len,
+            message: "unclosed table header",
+        })
+    }
+    let name = trim(trimmed.slice(open_len, close) ?? "")
+    if name.len == 0 {
+        return Some(SyntaxError {
+            line: line_no,
+            column: lead +% 1,
+            line_text: raw,
+            len: close +% open_len,
+            message: "empty table name",
+        })
+    }
+    let after = trim(trimmed.slice(close +% open_len, trimmed.len) ?? "")
+    if after.len > 0 and after[0] != b'#' {
+        return Some(SyntaxError {
+            line: line_no,
+            column: lead +% close +% open_len +% 1,
+            line_text: raw,
+            len: after.len,
+            message: "unexpected characters after table header",
+        })
+    }
+    None
+}
+
+fn check_value(
+    text: []u8,
+    vs: usize,
+    line_end: usize,
+    line_no: usize,
+    col: usize,
+    raw: []u8,
+) SyntaxError!usize {
+    if vs >= text.len { return Ok(line_end) }
+    let c = text[vs]
+    let triple = vs +% 3 <= text.len and
+        (text.slice(vs, vs +% 3) ?? "") == (if c == b'"' { "\"\"\"" } else { "'''" })
+    if (c == b'"' or c == b'\'') and triple {
+        return check_multiline_string(text, vs, line_no, col, raw)
+    }
+    if c == b'"' or c == b'\'' {
+        return check_single_string(text, vs, line_end, line_no, col, raw)
+    }
+    if c == b'[' or c == b'{' {
+        return check_container(text, vs, line_no, col, raw)
+    }
+    Ok(line_end)
+}
+
+fn check_multiline_string(
+    text: []u8,
+    vs: usize,
+    line_no: usize,
+    col: usize,
+    raw: []u8,
+) SyntaxError!usize {
+    if vs >= text.len { return Ok(text.len) }
+    let is_double = text[vs] == b'"'
+    let delim = text.slice(vs, vs +% 3) ?? ""
+    var i = vs +% 3
+    while i +% 3 <= text.len {
+        if is_double and byte_at(text, i) == b'\\' {
+            i +%= 2
+            continue
+        }
+        if (text.slice(i, i +% 3) ?? "") == delim {
+            var end = i +% 3
+            while end < text.len and text[end] != b'\n' { end += 1 }
+            return Ok(end)
+        }
+        i +%= 1
+    }
+    Err(SyntaxError {
+        line: line_no,
+        column: col,
+        line_text: raw,
+        len: if raw.len >= col { raw.len -% col +% 1 } else { 1 },
+        message: "unclosed multiline string",
+    })
+}
+
+fn check_single_string(
+    text: []u8,
+    vs: usize,
+    line_end: usize,
+    line_no: usize,
+    col: usize,
+    raw: []u8,
+) SyntaxError!usize {
+    if vs >= text.len { return Ok(line_end) }
+    let q = text[vs]
+    let limit = if line_end <= text.len { line_end } else { text.len }
+    var i = vs +% 1
+    while i < limit {
+        if q == b'"' and text[i] == b'\\' {
+            i +%= 2
+            continue
+        }
+        if text[i] == q { return Ok(line_end) }
+        i +%= 1
+    }
+    Err(SyntaxError {
+        line: line_no,
+        column: col,
+        line_text: raw,
+        len: if raw.len >= col { raw.len -% col +% 1 } else { 1 },
+        message: "unclosed string",
+    })
+}
+
+fn skip_container_string(text: []u8, start: usize, delim: u8) ?usize {
+    var i = start +% 1
+    while i < text.len {
+        if delim == b'"' and text[i] == b'\\' {
+            i +%= 2
+            continue
+        }
+        if text[i] == delim { return Some(i +% 1) }
+        i +%= 1
+    }
+    None
+}
+
+fn check_container(text: []u8, vs: usize, line_no: usize, col: usize, raw: []u8) SyntaxError!usize {
+    var i = vs
+    var depth: usize = 0
+    let span_len = if raw.len >= col { raw.len -% col +% 1 } else { 1 }
+    while i < text.len {
+        let d = text[i]
+        if d == b'"' or d == b'\'' {
+            let Some(next_i) = skip_container_string(text, i, d) else {
+                return Err(SyntaxError {
+                    line: line_no,
+                    column: col,
+                    line_text: raw,
+                    len: span_len,
+                    message: "unclosed string in array or inline table",
+                })
+            }
+            i = next_i
+            continue
+        }
+        if d == b'#' {
+            i = line_end_at(text, i)
+            continue
+        }
+        if d == b'[' or d == b'{' {
+            depth +%= 1
+        } else if d == b']' or d == b'}' {
+            if depth == 0 {
+                return Err(SyntaxError {
+                    line: line_no,
+                    column: col,
+                    line_text: raw,
+                    len: 1,
+                    message: "unmatched closing delimiter",
+                })
+            }
+            depth -%= 1
+            if depth == 0 { return Ok(line_end_at(text, i +% 1)) }
+        }
+        i +%= 1
+    }
+    Err(SyntaxError {
+        line: line_no,
+        column: col,
+        line_text: raw,
+        len: span_len,
+        message: "unclosed array or inline table",
+    })
+}
+
+test "check accepts valid toml and rejects syntax errors with line and column" {
+    let valid = "# ok\nport = 8080\n[tls]\ncert = \"a\"\nallow = [\n  \"x@y.com\",\n]\n"
+    testing.expect(check(valid).is_none())?
+
+    let bad_line = check("port = 8080\nnot valid toml\n") ?? return testing.expect(false)
+    testing.expect(bad_line.line == 2 and bad_line.column == 1)?
+
+    let bad_arr = check("allow = [\n  \"a@b.com\"\n") ?? return testing.expect(false)
+    testing.expect(bad_arr.line == 1 and bad_arr.column == 9)?
+
+    let bad_str = check("name = \"unclosed\n") ?? return testing.expect(false)
+    testing.expect(bad_str.line == 1 and bad_str.column == 8)?
+
+    let bad_tbl = check("[broken\nport = 1\n") ?? return testing.expect(false)
+    testing.expect(bad_tbl.line == 1 and bad_tbl.column == 1)?
+
+    let bad_empty = check("port =\n") ?? return testing.expect(false)
+    testing.expect(bad_empty.line == 1 and bad_empty.column == 6)?
+}
+
 test "get reads top-level keys, tables, dotted keys, strings and comments" {
     let text =
         "# a config\nport = 8080  # the port\nname = \"a b\"\nlevel = 'warn'\n\n[log]\nverbose = true\nfile = \"x # y\"\n[net]\nport = 1\n"
