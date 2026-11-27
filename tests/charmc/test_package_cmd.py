@@ -17,6 +17,7 @@ system binary for the refusal), so no build runs:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import os
@@ -38,7 +39,7 @@ TIMEOUT = 300.0
 EPOCH = "1700000000"
 TARGET = "x86_64-linux"
 TOP = f"greet-1.2.0-{TARGET}"
-MANIFEST = '[package]\nname = "greet"\nversion = "1.2.0"\n'
+MANIFEST = '[package]\nname = "greet"\nversion = "1.2.0"\nlicense = "MIT"\n'
 
 
 def slurp(path: str, mode: str = "r"):
@@ -52,6 +53,21 @@ def static_elf() -> bytes:
     header += struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 64, 0, 0)
     phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, 0, 0, 4096)
     return header + phdr + b"code"
+
+
+def elf_has_symtab(data: bytes) -> bool:
+    """Whether a 64-bit little-endian ELF carries an SHT_SYMTAB (type 2) section."""
+    if data[:5] != b"\x7fELF\x02":
+        return False
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    if e_shoff == 0 or e_shentsize < 8:
+        return False
+    for i in range(e_shnum):
+        sh_type = struct.unpack_from("<I", data, e_shoff + i * e_shentsize + 4)[0]
+        if sh_type == 2:  # SHT_SYMTAB
+            return True
+    return False
 
 
 class PackageCase(unittest.TestCase):
@@ -242,9 +258,12 @@ class DebTest(PackageCase):
             for m in t.getmembers():
                 self.assertEqual((m.uid, m.gid, m.mtime), (0, 0, int(EPOCH)), m.name)
             self.assertEqual(t.extractfile("./usr/bin/greet").read(), static_elf())
-        for want in ("./usr/bin/greet", "./etc/greet/greet.toml", "./usr/share/man/man1/greet.1",
+            man_gz = t.extractfile("./usr/share/man/man1/greet.1.gz").read()
+            self.assertEqual(gzip.decompress(man_gz), b".TH GREET 1\n")
+        for want in ("./usr/bin/greet", "./etc/greet/greet.toml", "./usr/share/man/man1/greet.1.gz",
                      "./usr/share/doc/greet/LICENSE"):
             self.assertIn(want, names)
+        self.assertNotIn("./usr/share/man/man1/greet.1", names)
         sums = slurp(os.path.join(root, "target/package/SHA256SUMS"))
         self.assertIn(f"{hashlib.sha256(data).hexdigest()}  {DEB}\n", sums)
         self.assertEqual(slurp(self.deb(root) + ".sha256"), f"{hashlib.sha256(data).hexdigest()}  {DEB}\n")
@@ -271,6 +290,34 @@ class DebTest(PackageCase):
         self.assertEqual(self.package(b, umask=0o077).returncode, 0)
         self.assertEqual(slurp(self.deb(a), "rb"), slurp(self.deb(b), "rb"))
 
+    def test_copyright(self) -> None:
+        manifest = DEB_MANIFEST.replace('authors = ["Ada <ada@example.com>"]', 'authors = ["Ada <ada@example.com>", "Bo"]')
+        root = self.project("copyright", manifest)
+        with open(os.path.join(root, "LICENSE"), "w") as f:
+            f.write("MIT License\n\nPermission is granted.\n")
+        self.assertEqual(self.package(root).returncode, 0)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            text = t.extractfile("./usr/share/doc/greet/copyright").read().decode()
+        self.assertEqual(text, (
+            "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
+            "Upstream-Name: greet\nSource: https://example.com/greet\n\n"
+            "Files: *\nCopyright: 2023 Ada <ada@example.com>\n 2023 Bo\n"
+            "License: MIT\n MIT License\n .\n Permission is granted.\n"))
+
+    def test_deb_needs_license(self) -> None:
+        bare = DEB_MANIFEST.replace('license = "MIT"\n', "")
+        root = self.project("nolic", bare)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("a .deb needs `[package] license`", r.stderr)
+        self.assertIn('license = "LicenseRef-Proprietary"', r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(root, "target/package")))
+        ref = self.project("noref", DEB_MANIFEST.replace('"MIT"', '"LicenseRef-Proprietary"'))
+        os.remove(os.path.join(ref, "LICENSE"))
+        r = self.package(ref)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("names no license text\n  = help: add a LICENSE file at the package root", r.stderr)
+
     def test_format_flag_and_defaults_note(self) -> None:
         root = self.project("flag")
         r = self.package(root, "--format=tar.gz,deb")
@@ -293,6 +340,7 @@ class DebTest(PackageCase):
             for script in ("./postinst", "./postrm"):
                 self.assertEqual(t.getmember(script).mode, 0o755)
                 self.assertIn(b"systemctl daemon-reload", t.extractfile(script).read())
+            self.assertIn(b"systemctl enable --now 'greet.service'", t.extractfile("./postinst").read())
         with tar_of(members[2][1]) as t:
             self.assertIn("./usr/lib/systemd/system/greet.service", t.getnames())
 
@@ -341,6 +389,7 @@ class DebTest(PackageCase):
         self.assertNotIn("is ignored", r.stderr)
         with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
             binary = t.extractfile("./usr/bin/greet").read()
+        self.assertFalse(elf_has_symtab(binary), "packaged Linux ELF should be stripped by default")
         exe = os.path.join(self.tmp, "greet")
         with open(exe, "wb") as f:
             f.write(binary)
@@ -349,11 +398,521 @@ class DebTest(PackageCase):
             out = subprocess.run([exe], capture_output=True, text=True, timeout=TIMEOUT)
             self.assertEqual(out.stdout, "hello from the deb\n")
 
+    def test_strip_false_keeps_symtab(self) -> None:
+        manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\nstrip = false\n')
+        root = self.project("unstripped", manifest)
+        os.makedirs(os.path.join(root, "src"))
+        with open(os.path.join(root, "src/main.charmi"), "w") as f:
+            f.write('import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n'
+                    '    io.println(&mut env.stdout(), "ok")\n}\n')
+        env = {**os.environ, "HOME": os.environ.get("HOME", self.tmp), "SOURCE_DATE_EPOCH": EPOCH}
+        r = subprocess.run([*_compiler.command(), "package", "--target", TARGET], cwd=root, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            binary = t.extractfile("./usr/bin/greet").read()
+        self.assertTrue(elf_has_symtab(binary), "strip = false should preserve SHT_SYMTAB")
+
+    def test_help_flag_prints_usage_and_exits_zero(self) -> None:
+        for flag in ("--help", "-h"):
+            r = subprocess.run([*_compiler.command(), "package", flag], cwd=self.tmp,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stderr, "")
+            self.assertIn("usage: charmi package", r.stdout)
+
+    def test_sha256sums_includes_existing_artifacts_across_runs(self) -> None:
+        root = self.project("multi", DEB_MANIFEST)
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        r1 = subprocess.run([*_compiler.command(), "package", "--target", "x86_64-linux", "--prebuilt", self.elf],
+                            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=TIMEOUT)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = subprocess.run([*_compiler.command(), "package", "--target", "aarch64-linux", "--prebuilt", self.elf],
+                            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=TIMEOUT)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        sums_text = slurp(os.path.join(root, "target/package/SHA256SUMS"))
+        lines = [line for line in sums_text.splitlines() if line]
+        expected_files = sorted([
+            "greet-1.2.0-x86_64-linux.tar.gz",
+            "greet_1.2.0_amd64.deb",
+            "greet-1.2.0-aarch64-linux.tar.gz",
+            "greet_1.2.0_arm64.deb",
+        ])
+        self.assertEqual([line.split("  ", 1)[1] for line in lines], expected_files)
+        for line in lines:
+            digest, name = line.split("  ", 1)
+            actual = hashlib.sha256(slurp(os.path.join(root, "target/package", name), "rb")).hexdigest()
+            self.assertEqual(digest, actual, name)
+
     def test_a_version_debian_refuses(self) -> None:
         root = self.project("ver", MANIFEST.replace("1.2.0", "v1") + '[package.dist]\nformats = ["deb"]\n')
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
         self.assertIn("cannot be a Debian package version", r.stderr)
+
+    def test_completions_false_omits_shell_completions(self) -> None:
+        manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\ncompletions = false\n')
+        root = self.project("nocomp", manifest)
+        art = os.path.join(root, "target/release/artifacts")
+        for rel, body in (
+            ("share/bash-completion/completions/greet", "_greet() { :; }\n"),
+            ("share/zsh/site-functions/_greet", "#compdef greet\n"),
+            ("share/fish/vendor_completions.d/greet.fish", "complete -c greet\n"),
+        ):
+            p = os.path.join(art, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(body)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root), "r:gz") as t:
+            names = t.getnames()
+        self.assertIn(TOP + "/share/man/man1/greet.1", names)
+        for omit in ("bash-completion", "zsh", "fish"):
+            self.assertFalse(any(omit in n for n in names), f"unexpected {omit} in {names}")
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            deb_names = t.getnames()
+        self.assertIn("./usr/share/man/man1/greet.1.gz", deb_names)
+        for omit in ("bash-completion", "zsh", "fish"):
+            self.assertFalse(any(omit in n for n in deb_names), f"unexpected {omit} in {deb_names}")
+
+
+SERVICE_MANIFEST = DEB_MANIFEST + '[package.service]\nkind = "notify"\nlisten = "127.0.0.1:8737"\n'
+UNIT = "lib/systemd/system/greet.service"
+
+
+class ServiceTest(PackageCase):
+    """`[package.service]`: the systemd unit, the 0600 secrets file, the .deb's start/stop scripts, the plist."""
+
+    def deb_members(self, root: str) -> list[tuple[str, bytes]]:
+        return ar_members(slurp(os.path.join(root, "target/package", DEB), "rb"))
+
+    def unit_of(self, manifest: str, name: str = "unit") -> str:
+        root = self.project(name, manifest)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            return t.extractfile(f"{TOP}/{UNIT}").read().decode()
+
+    def test_the_unit_the_secrets_file_and_the_scripts(self) -> None:
+        root = self.project("svc", SERVICE_MANIFEST)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            unit = t.extractfile(f"{TOP}/{UNIT}").read().decode()
+            env_file = t.getmember(f"{TOP}/etc/greet/greet.env")
+            self.assertEqual((env_file.mode, env_file.size), (0o600, 0))
+        for line in ("Description=Say hello to people", "After=network-online.target", "Wants=network-online.target",
+                     "Type=notify", "ExecStart=/usr/bin/greet", "Restart=on-failure", "DynamicUser=yes",
+                     "StateDirectory=greet", "WorkingDirectory=/var/lib/greet", "EnvironmentFile=-/etc/greet/greet.env",
+                     "ImportCredential=greet.*", "ProtectSystem=strict", "WantedBy=multi-user.target",
+                     "# Listens on 127.0.0.1:8737."):
+            self.assertIn(line + "\n", unit)
+        self.assertNotIn("LoadCredential", unit)
+        control, data = self.deb_members(root)[1][1], self.deb_members(root)[2][1]
+        with tar_of(control) as t:
+            self.assertEqual(t.extractfile("./conffiles").read(), b"/etc/greet/greet.env\n/etc/greet/greet.toml\n")
+            postinst = t.extractfile("./postinst").read().decode()
+            prerm = t.extractfile("./prerm").read().decode()
+            self.assertIn(b"daemon-reload", t.extractfile("./postrm").read())
+        self.assertIn("systemctl enable --now 'greet.service'", postinst)
+        self.assertIn("systemctl try-restart 'greet.service'", postinst)
+        self.assertIn('[ "$1" = remove ]', prerm)
+        self.assertIn("systemctl disable --now 'greet.service'", prerm)
+        with tar_of(data) as t:
+            self.assertEqual(t.extractfile("./usr/" + UNIT).read().decode(), unit)
+            self.assertEqual(t.getmember("./etc/greet/greet.env").mode, 0o600)
+
+    def test_before_systemd_254_credentials_are_loaded_by_name(self) -> None:
+        unit = self.unit_of(SERVICE_MANIFEST + 'systemd = 252\ncredentials = ["gemini_api_key"]\n')
+        self.assertIn("LoadCredential=greet.gemini_api_key:/etc/credstore/greet.gemini_api_key\n", unit)
+        self.assertNotIn("ImportCredential", unit)
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is not installed")
+    def test_systemd_analyze_verifies_both_units(self) -> None:
+        for i, extra in enumerate(("", 'systemd = 252\ncredentials = ["gemini_api_key"]\nuser = "root"\nkind = "oneshot"\n')):
+            # verify checks that ExecStart exists: point it at a binary this host has
+            unit = self.unit_of(SERVICE_MANIFEST.replace('kind = "notify"\n', "") + extra, f"unit-{i}")
+            unit = unit.replace("ExecStart=/usr/bin/greet", f"ExecStart={shutil.which('true')}")
+            path = os.path.join(self.tmp, "greet.service")
+            with open(path, "w") as f:
+                f.write(unit)
+            r = subprocess.run(["systemd-analyze", "verify", path], capture_output=True, text=True, timeout=TIMEOUT)
+            problems = [line for line in r.stderr.splitlines() if "greet.service" in line]
+            self.assertEqual((r.returncode, problems), (0, []), r.stderr)
+
+    def test_a_bad_service_key_is_refused_with_help(self) -> None:
+        root = self.project("bad", MANIFEST + '[package.service]\nkind = "forking"\n')
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unknown `[package.service] kind`: forking", r.stderr)
+        self.assertIn("help: write `kind = \"simple\"`", r.stderr)
+
+    def test_a_macos_target_gets_a_launchd_plist(self) -> None:
+        root = self.project("mac", MANIFEST + "[package.service]\n")
+        r = subprocess.run([*_compiler.command(), "package", "--target", "aarch64-macos", "--prebuilt", self.elf],
+                           cwd=root, env={**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH},
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(os.path.join(root, "target/package/greet-1.2.0-aarch64-macos.tar.gz")) as t:
+            names = t.getnames()
+            plist = t.extractfile("greet-1.2.0-aarch64-macos/share/greet/greet.plist").read().decode()
+        self.assertIn("<string>/usr/local/bin/greet</string>", plist)
+        self.assertFalse([n for n in names if "systemd" in n or n.endswith(".env")], names)
+
+
+class ReleaseLayoutTest(PackageCase):
+    """Symlinks (`[package.dist] links`), workspace-relative `include` (`../LICENSE`), `[package.dist] name`,
+    and Charmi's own `charmc/charmi.toml` release layout."""
+
+    def test_links_in_tarball_and_deb(self) -> None:
+        manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\nlinks = { "bin/hi" = "greet" }\n')
+        root = self.project("links", manifest)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            m = t.getmember(TOP + "/bin/hi")
+            self.assertTrue(m.issym())
+            self.assertEqual(m.linkname, "greet")
+            self.assertEqual((m.mode, m.size, m.uid, m.gid, m.mtime), (0o777, 0, 0, 0, int(EPOCH)))
+        deb_path = os.path.join(root, "target/package", DEB)
+        with tar_of(ar_members(slurp(deb_path, "rb"))[2][1]) as t:
+            m = t.getmember("./usr/bin/hi")
+            self.assertTrue(m.issym())
+            self.assertEqual(m.linkname, "greet")
+            self.assertEqual((m.mode, m.size, m.mtime), (0o777, 0, int(EPOCH)))
+        if shutil.which("dpkg-deb"):
+            listing = subprocess.run(["dpkg-deb", "--contents", deb_path], capture_output=True, text=True,
+                                     timeout=TIMEOUT)
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertIn("./usr/bin/hi -> greet", listing.stdout)
+            out = os.path.join(self.tmp, "unpacked-links")
+            self.assertEqual(subprocess.run(["dpkg-deb", "-x", deb_path, out], timeout=TIMEOUT).returncode, 0)
+            self.assertEqual(os.readlink(os.path.join(out, "usr/bin/hi")), "greet")
+
+    def test_bad_links_and_include_paths_are_refused(self) -> None:
+        cases = (
+            ('[package.dist]\nlinks = ["bin/hi"]\n', "must be a table of string targets"),
+            ('[package.dist]\nlinks = { "/bin/hi" = "greet" }\n', "not a clean archive path"),
+            ('[package.dist]\nlinks = { "bin/../hi" = "greet" }\n', "not a clean archive path"),
+            ('[package.dist]\nlinks = { "bin/hi" = "" }\n', "must be 1..100 bytes"),
+            ('[package.dist]\ninclude = ["/etc/passwd"]\n', "not a relative file path"),
+            ('[package.dist]\ninclude = ["a/../b"]\n', "not a relative file path"),
+        )
+        for i, (extra, want) in enumerate(cases):
+            root = self.project(f"bad-{i}", MANIFEST + extra)
+            r = self.package(root)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn(want, r.stderr, extra)
+
+    def test_charmc_manifest_produces_charmi_tarball_and_debs(self) -> None:
+        ws = os.path.join(self.tmp, "ws")
+        pkg = os.path.join(ws, "charmc")
+        os.makedirs(pkg)
+        with open(os.path.join(ws, "charmi.toml"), "w") as f:
+            f.write('[workspace]\nmembers = ["charmc"]\n')
+        shutil.copy2(os.path.join(ROOT, "charmc/charmi.toml"), os.path.join(pkg, "charmi.toml"))
+        for fname, body in (
+            ("README.md", "# Charmi\n"),
+            ("LICENSE", "Apache-2.0\n"),
+            ("NOTICE", "Notice\n"),
+            ("THIRD_PARTY_LICENSES.txt", "LLVM\n"),
+            ("COMMIT", "deadbeef\n"),
+        ):
+            with open(os.path.join(ws, fname), "w") as f:
+                f.write(body)
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        for tgt, deb_arch in (("x86_64-linux", "amd64"), ("aarch64-linux", "arm64")):
+            r = subprocess.run([*_compiler.command(), "package", "--prebuilt", self.elf,
+                                "--target", tgt, "--format", "deb"], cwd=pkg, env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            top = f"charmi-0.1.0-{tgt}"
+            tgz = os.path.join(pkg, "target/package", f"{top}.tar.gz")
+            deb = os.path.join(pkg, "target/package", f"charmi_0.1.0_{deb_arch}.deb")
+            self.assertTrue(os.path.isfile(tgz), tgz)
+            self.assertTrue(os.path.isfile(deb), deb)
+            with tarfile.open(tgz) as t:
+                names = t.getnames()
+                self.assertIn(f"{top}/bin/charmc", names)
+                sym = t.getmember(f"{top}/bin/charmi")
+                self.assertTrue(sym.issym())
+                self.assertEqual(sym.linkname, "charmc")
+                for doc in ("README.md", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt", "COMMIT"):
+                    self.assertIn(f"{top}/share/doc/charmi/{doc}", names)
+            with tar_of(ar_members(slurp(deb, "rb"))[1][1]) as t:
+                ctl = t.extractfile("./control").read().decode()
+            self.assertIn(f"Package: charmi\nVersion: 0.1.0\nArchitecture: {deb_arch}\n", ctl)
+            with tar_of(ar_members(slurp(deb, "rb"))[2][1]) as t:
+                dnames = t.getnames()
+                self.assertIn("./usr/bin/charmc", dnames)
+                sym = t.getmember("./usr/bin/charmi")
+                self.assertTrue(sym.issym())
+                self.assertEqual(sym.linkname, "charmc")
+                for doc in ("README.md", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt", "COMMIT"):
+                    self.assertIn(f"./usr/share/doc/charmi/{doc}", dnames)
+
+
+class SigningTest(PackageCase):
+    def _run_pkg(self, root: str, *args: str, stdin_text: str | None = None,
+                 extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [*_compiler.command(), "package", *args],
+            cwd=root,
+            env=env,
+            input=stdin_text,
+            stdin=subprocess.DEVNULL if stdin_text is None else None,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+        )
+
+    def test_keygen_sign_verify_reproducible_and_tamper(self) -> None:
+        root = self.project("signed")
+        pw_file = os.path.join(root, "pw.txt")
+        with open(pw_file, "w") as f:
+            f.write("s3cr3t-pass\n")
+
+        # keygen with passphrase file, 0600 permissions, refuse overwrite without --force.
+        r = self._run_pkg(root, "keygen", "--out", "release", "--passphrase-file", pw_file)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key_path = os.path.join(root, "release.key")
+        pub_path = os.path.join(root, "release.pub")
+        self.assertTrue(os.path.isfile(key_path))
+        self.assertTrue(os.path.isfile(pub_path))
+        self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+        pub_b64 = ""
+        for line in r.stdout.splitlines():
+            if line.startswith("public key: "):
+                pub_b64 = line.split("public key: ", 1)[1].strip()
+        self.assertTrue(pub_b64.startswith("RW"), r.stdout)
+
+        r_dup = self._run_pkg(root, "keygen", "--out", "release", "--passphrase-file", pw_file)
+        self.assertEqual(r_dup.returncode, 1)
+        self.assertIn("already exists", r_dup.stderr)
+
+        # --force over a pre-existing world-readable key still ends 0600.
+        os.chmod(key_path, 0o644)
+        r_force = self._run_pkg(root, "keygen", "--out", "release", "--passphrase-file", pw_file, "--force")
+        self.assertEqual(r_force.returncode, 0, r_force.stderr)
+        self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+        pub_b64 = ""
+        for line in r_force.stdout.splitlines():
+            if line.startswith("public key: "):
+                pub_b64 = line.split("public key: ", 1)[1].strip()
+
+        # Sign tarball, deb and SHA256SUMS.
+        r_pkg = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux", "--format", "deb",
+            "--sign", key_path, "--passphrase-file", pw_file,
+        )
+        self.assertEqual(r_pkg.returncode, 0, r_pkg.stderr)
+        tgz = self.archive(root)
+        deb = os.path.join(root, "target/package/greet_1.2.0_amd64.deb")
+        sums = os.path.join(root, "target/package/SHA256SUMS")
+        for f in (tgz, deb, sums):
+            self.assertTrue(os.path.isfile(f + ".minisig"), f + ".minisig")
+
+        # Verify with --pub and with raw --public-key.
+        rv1 = self._run_pkg(root, "verify", tgz, "--pub", pub_path)
+        self.assertEqual(rv1.returncode, 0, rv1.stderr)
+        self.assertIn(f"timestamp:{EPOCH}\tfile:{TOP}.tar.gz", rv1.stdout)
+        rv2 = self._run_pkg(root, "verify", deb, "--public-key", pub_b64)
+        self.assertEqual(rv2.returncode, 0, rv2.stderr)
+        rv3 = self._run_pkg(root, "verify", sums, "--pub", pub_path)
+        self.assertEqual(rv3.returncode, 0, rv3.stderr)
+
+        # Deterministic signatures with SOURCE_DATE_EPOCH.
+        first_sig = slurp(tgz + ".minisig", "rb")
+        r_pkg2 = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux", "--format", "deb",
+            "--sign", key_path, "--passphrase-file", pw_file,
+        )
+        self.assertEqual(r_pkg2.returncode, 0, r_pkg2.stderr)
+        self.assertEqual(first_sig, slurp(tgz + ".minisig", "rb"))
+
+        # Wrong passphrase is rejected.
+        bad_pw = os.path.join(root, "bad.txt")
+        with open(bad_pw, "w") as f:
+            f.write("wrong\n")
+        r_bad_pw = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux",
+            "--sign", key_path, "--passphrase-file", bad_pw,
+        )
+        self.assertEqual(r_bad_pw.returncode, 1)
+        self.assertIn("wrong passphrase", r_bad_pw.stderr)
+
+        # Passphrase via stdin prompt works.
+        r_stdin = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux",
+            "--sign", key_path, stdin_text="s3cr3t-pass\n",
+        )
+        self.assertEqual(r_stdin.returncode, 0, r_stdin.stderr)
+
+        # Tampered artifact fails verify.
+        data = bytearray(slurp(tgz, "rb"))
+        data[-1] ^= 0xFF
+        with open(tgz, "wb") as f:
+            f.write(data)
+        rv_bad = self._run_pkg(root, "verify", tgz, "--pub", pub_path)
+        self.assertEqual(rv_bad.returncode, 1)
+        self.assertIn("does not match", rv_bad.stderr)
+
+    def test_manifest_sign_key_unencrypted(self) -> None:
+        root = self.project("autosign", MANIFEST + '[package.dist]\nsign-key = "ci.key"\n')
+        r_kg = self._run_pkg(root, "keygen", "--out", "ci.key", "--no-passphrase")
+        self.assertEqual(r_kg.returncode, 0, r_kg.stderr)
+        r_pkg = self._run_pkg(root, "--prebuilt", self.elf, "--target", "x86_64-linux")
+        self.assertEqual(r_pkg.returncode, 0, r_pkg.stderr)
+        tgz = self.archive(root)
+        self.assertTrue(os.path.isfile(tgz + ".minisig"))
+        rv = self._run_pkg(root, "verify", tgz, "--pub", os.path.join(root, "ci.pub"))
+        self.assertEqual(rv.returncode, 0, rv.stderr)
+
+    def test_external_sign_hook_and_conflict(self) -> None:
+        manifest = (
+            MANIFEST
+            + '[package.dist]\nsign = "printf \'%s:%s\' \\"$SIGN_TOKEN\\" \\"{file}\\" > \\"{file}.extsig\\""\n'
+            + '[package.dist.hooks]\npass-env = ["SIGN_TOKEN"]\n'
+        )
+        root = self.project("hooked", manifest)
+        r = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux",
+            extra_env={"SIGN_TOKEN": "tok42"},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tgz = self.archive(root)
+        sums = os.path.join(root, "target/package/SHA256SUMS")
+        self.assertEqual(slurp(tgz + ".extsig"), f"tok42:target/package/{TOP}.tar.gz")
+        self.assertEqual(slurp(sums + ".extsig"), "tok42:target/package/SHA256SUMS")
+
+        # Conflict between external hook and --sign is refused.
+        r_conflict = self._run_pkg(
+            root, "--prebuilt", self.elf, "--target", "x86_64-linux", "--sign", "some.key",
+        )
+        self.assertEqual(r_conflict.returncode, 1)
+        self.assertIn("cannot use both", r_conflict.stderr)
+
+    @unittest.skipUnless(shutil.which("minisign"), "minisign not installed")
+    def test_minisign_cli_interop(self) -> None:
+        root = self.project("interop")
+        r_kg = self._run_pkg(root, "keygen", "--out", "rel", "--no-passphrase")
+        self.assertEqual(r_kg.returncode, 0, r_kg.stderr)
+        r_pkg = self._run_pkg(root, "--prebuilt", self.elf, "--target", "x86_64-linux", "--sign", "rel.key")
+        self.assertEqual(r_pkg.returncode, 0, r_pkg.stderr)
+        tgz = self.archive(root)
+        ms = subprocess.run(["minisign", "-V", "-p", "rel.pub", "-m", tgz], cwd=root,
+                            capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(ms.returncode, 0, ms.stderr)
+
+
+class SecurityHardeningTest(PackageCase):
+    """Regression tests for App Packager security findings C-3, H-3, H-4, and M-3."""
+
+    def test_c3_unit_validation_and_shell_quoting(self) -> None:
+        root = self.project("c3-bad", DEB_MANIFEST)
+        unit_dir = os.path.join(root, "target/release/artifacts/lib/systemd/system")
+        os.makedirs(unit_dir, exist_ok=True)
+        with open(os.path.join(unit_dir, "evil;id.service"), "w") as f:
+            f.write("[Unit]\n")
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("invalid systemd unit path", r.stderr)
+
+        # Valid unit + .d drop-in + @.service template: only the valid unit is enabled, shell-quoted.
+        root2 = self.project("c3-ok", DEB_MANIFEST)
+        u2 = os.path.join(root2, "target/release/artifacts/lib/systemd/system")
+        os.makedirs(os.path.join(u2, "greet.service.d"), exist_ok=True)
+        with open(os.path.join(u2, "greet.service"), "w") as f:
+            f.write("[Unit]\n")
+        with open(os.path.join(u2, "worker@.service"), "w") as f:
+            f.write("[Unit]\n")
+        with open(os.path.join(u2, "greet.service.d/override.conf"), "w") as f:
+            f.write("[Service]\n")
+        r2 = self.package(root2)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        with tar_of(ar_members(slurp(os.path.join(root2, "target/package", DEB), "rb"))[1][1]) as t:
+            postinst = t.extractfile("./postinst").read().decode()
+            prerm = t.extractfile("./prerm").read().decode()
+        self.assertIn("systemctl enable --now 'greet.service'", postinst)
+        self.assertIn("systemctl disable --now 'greet.service'", prerm)
+        self.assertNotIn("worker@", postinst)
+        self.assertNotIn("override.conf", postinst)
+
+    def test_h3_include_confinement_links_and_metadata(self) -> None:
+        cases = (
+            (MANIFEST + '[package.dist]\ninclude = ["../../../../../../etc/passwd"]\n',
+             "escapes the package or workspace root"),
+            (MANIFEST + '[package.dist]\nlinks = { "share/out" = "../../../../tmp" }\n',
+             "escapes the package prefix"),
+            (MANIFEST + '[package.dist]\nlinks = { "bin/abs" = "/etc/passwd" }\n',
+             "escapes the package prefix"),
+            ('[package]\nname = "../evil"\nversion = "1.0.0"\n', "invalid [package] name"),
+            (MANIFEST + '[package.dist]\nname = "../../../cron.d"\n', "invalid [package.dist] name"),
+            ('[package]\nname = "greet"\nversion = "1.0/../x"\n', "invalid [package] version"),
+        )
+        for i, (manifest, want) in enumerate(cases):
+            root = self.project(f"h3-{i}", manifest)
+            r = self.package(root)
+            self.assertEqual(r.returncode, 1, manifest)
+            self.assertIn(want, r.stderr, manifest)
+
+        # Invalid --target rejected.
+        root_t = self.project("h3-tgt", MANIFEST)
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH}
+        rt = subprocess.run([*_compiler.command(), "package", "--prebuilt", self.elf,
+                             "--target", "../bad"], cwd=root_t, env=env,
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(rt.returncode, 1)
+        self.assertIn("invalid target name", rt.stderr)
+
+        # Symlink-parent Tar-Slip collision refused.
+        root_s = self.project("h3-slip", MANIFEST + '[package.dist]\nlinks = { "share/esc" = "../bin" }\n')
+        os.makedirs(os.path.join(root_s, "target/release/artifacts/share/esc"), exist_ok=True)
+        with open(os.path.join(root_s, "target/release/artifacts/share/esc/job"), "w") as f:
+            f.write("x\n")
+        rs = self.package(root_s)
+        self.assertEqual(rs.returncode, 1)
+        self.assertIn("collides with a staged file or directory", rs.stderr)
+
+    def test_h4_sdunit_injection_and_credentials_refused(self) -> None:
+        cases = (
+            ('[package]\nname = "greet"\nversion = "1.2.0"\ndescription = "hi\\n[Service]\\nProtectSystem=no"\n'
+             '[package.service]\n', "control character"),
+            (MANIFEST + '[package.service]\nlisten = "127.0.0.1:80\\nExecStart=/bin/sh"\n',
+             "control character"),
+            (MANIFEST + '[package.service]\nsystemd = 252\ncredentials = ["k:/etc/shadow"]\n',
+             "invalid credential ID"),
+            (MANIFEST + '[package.service]\nsystemd = 252\ncredentials = ["../shadow"]\n',
+             "invalid credential ID"),
+        )
+        for i, (manifest, want) in enumerate(cases):
+            root = self.project(f"h4-{i}", manifest)
+            r = self.package(root)
+            self.assertEqual(r.returncode, 1, manifest)
+            self.assertIn(want, r.stderr, manifest)
+
+    def test_m3_prestaged_env_keeps_0600_mode(self) -> None:
+        root = self.project("m3-env", DEB_MANIFEST + "[package.service]\n")
+        env_dir = os.path.join(root, "target/release/artifacts/etc/greet")
+        os.makedirs(env_dir, exist_ok=True)
+        env_file = os.path.join(env_dir, "greet.env")
+        with open(env_file, "w") as f:
+            f.write("# template\n")
+        os.chmod(env_file, 0o644)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            m = t.getmember(f"{TOP}/etc/greet/greet.env")
+            self.assertEqual(m.mode, 0o600)
+        with tar_of(ar_members(slurp(os.path.join(root, "target/package", DEB), "rb"))[2][1]) as t:
+            m = t.getmember("./etc/greet/greet.env")
+            self.assertEqual(m.mode, 0o600)
 
 
 if __name__ == "__main__":

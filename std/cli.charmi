@@ -50,6 +50,7 @@
 // file's text) is allocated.  `parse` and `try_parse` return a `Parsed(T)`,
 // linear, whose `deinit` frees it: `defer opts.deinit()`, then `opts.get()`.
 
+import std.build as build_info
 import std.cli.app as settings
 import std.cli.completions
 import std.cli.completions.is_plain_word
@@ -88,6 +89,7 @@ import std.meta
 import std.meta.annotation
 import std.meta.build.build
 import std.meta.build.build_variant
+import std.meta.list
 import std.meta.text
 import std.process
 import std.str.fmt
@@ -122,12 +124,34 @@ pub(package) fn check_all(comptime T: type, comptime prefix: []u8) void {
     parsing.check_all(T, prefix)
 }
 
+/// Runtime writer sink shared by `write_man` and `write_completions`.
+pub(package) const RtSink = struct {
+    pub w: dyn io.Writer,
+
+    pub fn write(self: &mut Self, s: []u8) IoError!void { put(self.w, s) }
+}
+
+/// Comptime byte sink shared by `man_text` and `completions_text`.
+pub(package) const CtSink = struct {
+    pub buf: list.List(u8),
+
+    pub fn init() Self { Self { buf: list.List(u8).init() } }
+
+    pub fn write(self: &mut Self, s: []u8) IoError!void {
+        self.buf.extend(s)
+        Ok()
+    }
+}
+
 /// A man page (troff, section 1) for `prog` from `T`: NAME,
 /// SYNOPSIS, OPTIONS (each group under its heading) and COMMANDS.
 /// `prog --help-man | man -l -` shows it.
 pub fn write_man(comptime T: type, prog: []u8, w: dyn io.Writer) IoError!void {
     man.write_man(T, prog, w)
 }
+
+/// The man page of `T` for `prog` computed at compile time.
+pub fn man_text(comptime T: type, comptime prog: []u8) []u8 { man.man_text(T, prog) }
 
 /// The shells `write_completions` writes for.
 pub const Shell = completions.Shell
@@ -142,6 +166,34 @@ pub fn write_completions(
     shell: Shell,
     w: dyn io.Writer,
 ) IoError!void { completions.write_completions(T, prog, shell, w) }
+
+/// A completion script for `prog` and `shell` computed at compile time.
+pub fn completions_text(comptime T: type, comptime prog: []u8, comptime shell: Shell) []u8 {
+    completions.completions_text(T, prog, shell)
+}
+
+// Emits the package's man page and shell completions at compile time when
+// built inside a package (`charmi build --emit-artifacts` / `charmi package`).
+fn emit_cli_artifacts(comptime T: type) void {
+    comptime {
+        let prog = build_info.program_name()
+        if prog.len > 0 {
+            build_info.emit(text.fmt("share/man/man1/{}.1", prog), man.man_text(T, prog))
+            build_info.emit(
+                text.fmt("share/bash-completion/completions/{}", prog),
+                completions.completions_text(T, prog, Shell.Bash),
+            )
+            build_info.emit(
+                text.fmt("share/zsh/site-functions/_{}", prog),
+                completions.completions_text(T, prog, Shell.Zsh),
+            )
+            build_info.emit(
+                text.fmt("share/fish/vendor_completions.d/{}.fish", prog),
+                completions.completions_text(T, prog, Shell.Fish),
+            )
+        }
+    }
+}
 
 /// The help of `T` (`prog` is the program's name, `path` the subcommand
 /// words that lead to `T`).
@@ -457,6 +509,8 @@ pub const Argv = struct {
     pub(package) fn config_text(self: &Self) []u8 { "" }
 
     pub(package) fn config_path(self: &Self) []u8 { "" }
+
+    pub(package) fn credential(self: &Self, var_name: []u8) ?settings.Credential { None }
 }
 
 /// `Argv` and the text of a TOML config file (`--config FILE`, read by the
@@ -477,6 +531,8 @@ pub const ConfigArgv = struct {
     pub(package) fn config_text(self: &Self) []u8 { self.config }
 
     pub(package) fn config_path(self: &Self) []u8 { "config" }
+
+    pub(package) fn credential(self: &Self, var_name: []u8) ?settings.Credential { None }
 }
 
 // The process's own arguments and environment, and the config file's text.
@@ -485,6 +541,8 @@ pub const OsArgv = struct {
     pub(package) vars: process.Vars,
     pub config: []u8,
     pub(package) config_path: []u8,
+    /// The systemd credentials of the secrets: `settings.read_credentials`' records.
+    pub(package) credentials: []u8,
 
     pub(package) fn count(self: &Self) usize { self.args.len() }
 
@@ -497,6 +555,10 @@ pub const OsArgv = struct {
     pub(package) fn config_text(self: &Self) []u8 { self.config }
 
     pub(package) fn config_path(self: &Self) []u8 { self.config_path }
+
+    pub(package) fn credential(self: &Self, var_name: []u8) ?settings.Credential {
+        settings.credential_for(self.credentials, var_name)
+    }
 }
 
 // The value of `key` (`log-level`) in the config text, or of its underscore spelling
@@ -670,6 +732,10 @@ fn Held(comptime S: type) type {
         pub(package) fn config_text(self: &Self) []u8 { self.inner.config_text() }
 
         pub(package) fn config_path(self: &Self) []u8 { self.inner.config_path() }
+
+        pub(package) fn credential(self: &Self, var_name: []u8) ?settings.Credential {
+            self.inner.credential(var_name)
+        }
     }
 }
 
@@ -739,6 +805,7 @@ fn hold(comptime S: type, arena: *mut Arena, inner: S) Error!&Held(S) {
 ///     let opts = cli.parse(Options, &env)
 ///     defer opts.deinit()
 pub fn parse(comptime T: type, env: &Env) Parsed(T) {
+    comptime { emit_cli_artifacts(T) }
     let backing = env.allocator()
     let arena = match open(backing) {
         Ok(a) => a,
@@ -754,7 +821,8 @@ pub fn parse(comptime T: type, env: &Env) Parsed(T) {
         args: env.args(),
         vars: env.vars(),
         config: found.text,
-        config_path: found.path
+        config_path: found.path,
+        credentials: settings.read_credentials(T, env, arena_alloc(arena)),
     }
     let src = match hold(OsArgv, arena, inner) {
         Ok(s) => s,
@@ -809,7 +877,13 @@ fn die(env: &Env) never {
 ///     defer cfg.deinit()
 ///     if cfg.get().world.len == 0 { cli.fail(Config, &env, "`--world` is empty") }
 pub fn fail(comptime T: type, env: &Env, why: []u8) never {
-    let src = OsArgv { args: env.args(), vars: env.vars(), config: "", config_path: "" }
+    let src = OsArgv {
+        args: env.args(),
+        vars: env.vars(),
+        config: "",
+        config_path: "",
+        credentials: "",
+    }
     var err = env.stderr()
     let w = dyn io.Writer(&mut err)
     let _ = w.print("error: {}\n", why)
@@ -824,7 +898,13 @@ pub fn fail(comptime T: type, env: &Env, why: []u8) never {
 // for an `@cli.app`).  The text is taken from `alloc` (the arena of the
 // `Parsed`), which frees it: the parsed value may hold views of it, as of argv.
 fn read_config(comptime T: type, env: &Env, alloc: Allocator) settings.Found {
-    let src = OsArgv { args: env.args(), vars: env.vars(), config: "", config_path: "" }
+    let src = OsArgv {
+        args: env.args(),
+        vars: env.vars(),
+        config: "",
+        config_path: "",
+        credentials: "",
+    }
     var cur = Cursor.over(1, src.count())
     var path: ?[]u8 = None
     var words: usize = 0

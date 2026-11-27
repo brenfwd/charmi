@@ -1,9 +1,12 @@
 import std.cli.Error
 import std.cli.Kind
 import std.cli.Near
+import std.cli.app.CREDENTIAL_FROM
+import std.cli.app.Credential
 import std.cli.app.REDACTED
 import std.cli.app.file_key
 import std.cli.app.is_app
+import std.cli.app.is_flag
 import std.cli.app.is_secret
 import std.cli.app.line_of
 import std.cli.app.places
@@ -1088,7 +1091,7 @@ fn plain_name(comptime name: []u8) bool {
 }
 
 // Where a field's value came from.
-const Source = enum { Flag, Env, Config, Default, Nothing }
+const Source = enum { Flag, Credential, Env, Config, Default, Nothing }
 
 // The text a field takes, where it came from, and what is wrong with a
 // bad value (saying where it came from).
@@ -1096,13 +1099,20 @@ const Picked = struct {
     text: ?[]u8,
     source: Source,
     why: []u8,
-    /// Where a value that is not a flag came from: `env NAME`, `file KEY`, `default`.
+    /// Where a value that is not a flag came from: `credential NAME`, `env NAME`, `file KEY`, `default`.
     from: ?[]u8,
+    /// The value is a systemd credential that is empty or cannot be read (`why` says which).
+    refused: bool,
 }
 
 // The text of a field from the words `first..end` (`id`: the option's id, or
-// the positional field's index), else `env`, the config file's `key` (an
-// option only), else `default`; flag > env > config > default.
+// the positional field's index), else a secret's systemd credential, else
+// `env`, the config file's `key` (an option only), else `default`;
+// flag > credential > env > config > default.
+fn picked_val(text: ?[]u8, source: Source, why: []u8, from: ?[]u8) Picked {
+    Picked { text: text, source: source, why: why, from: from, refused: false }
+}
+
 fn pick(
     comptime F: type,
     comptime a: arg,
@@ -1114,50 +1124,59 @@ fn pick(
     first: usize,
     end: usize,
 ) Error!Picked {
-    var t = comptime if a.positional {
+    let flag = comptime if a.positional {
         positional_word(T, S, src, first, end, id)?
     } else {
         last_value(T, S, src, first, end, id)?
     }
-    var source = if t.is_some() { Source.Flag } else { Source.Nothing }
-    var why = expected(value_type(F))
-    var from: ?[]u8 = None
+    if flag.is_some() { return Ok(picked_val(flag, Source.Flag, expected(value_type(F)), None)) }
+    comptime if is_secret(F, a) and a.env is Some(_) {
+        if src.credential(comptime { a.env ?? "" }) is Some(c) { return Ok(from_credential(&c)) }
+    }
     comptime if a.env is Some(_) {
-        if t.is_none() {
-            t = src.var_of(comptime { a.env ?? "" })
-            if t.is_some() {
-                source = Source.Env
-                from = Some(comptime { text.concat("env ", a.env ?? "") })
-            }
-            why = comptime {
+        if src.var_of(comptime { a.env ?? "" }) is Some(v) {
+            let why = comptime {
                 text.fmt(
                     "{} (from the environment variable `{}`)",
                     (expected(value_type(F)), a.env ?? ""),
                 )
             }
+            let from = Some(comptime { text.concat("env ", a.env ?? "") })
+            return Ok(picked_val(Some(v), Source.Env, why, from))
         }
     }
     comptime if key.len > 0 {
-        if t.is_none() {
-            t = src.config_value(key)
-            if t.is_some() {
-                source = Source.Config
-                from = Some(comptime { text.concat("file ", key) })
-            }
-            why = comptime {
+        if src.config_value(key) is Some(v) {
+            let why = comptime {
                 text.fmt("{} (from the config file, key `{}`)", (expected(value_type(F)), key))
             }
+            let from = Some(comptime { text.concat("file ", key) })
+            return Ok(picked_val(Some(v), Source.Config, why, from))
         }
     }
     comptime if a.default is Some(_) {
-        if t.is_none() {
-            t = Some(comptime { a.default ?? "" })
-            source = Source.Default
-            from = Some("default")
-            why = comptime { text.concat(expected(value_type(F)), " (the field's `default`)") }
-        }
+        let why = comptime { text.concat(expected(value_type(F)), " (the field's `default`)") }
+        return Ok(
+            picked_val(Some(comptime { a.default ?? "" }), Source.Default, why, Some("default")),
+        )
     }
-    Ok(Picked { text: t, source: source, why: why, from: from })
+    Ok(picked_val(None, Source.Nothing, expected(value_type(F)), None))
+}
+
+// The value of a secret's systemd credential; an empty or unreadable one is refused.
+fn from_credential(c: &Credential) Picked {
+    let (refused, why): (bool, []u8) = match c.state {
+        .Read => (false, ""),
+        .Empty => (true, "the systemd credential is empty"),
+        .Unreadable => (true, "the systemd credential cannot be read"),
+    }
+    Picked {
+        text: if refused { None } else { Some(c.text) },
+        source: Source.Credential,
+        why: why,
+        from: Some(c.from),
+        refused: refused,
+    }
 }
 
 // A setting the command line must not give (`no_flag`, `secret`): its error.
@@ -1184,6 +1203,38 @@ fn refuse_flag(
     }
     Ok()
 }
+// How a setting is named in errors other than `InvalidFlag`: a CLI flag uses `--name`, while a
+// non-flag or secret setting uses its systemd credential, environment variable, or config key.
+fn setting_name(
+    comptime F: type,
+    comptime name: []u8,
+    comptime a: arg,
+    comptime key: []u8,
+    p: &Picked,
+) []u8 {
+    comptime if is_flag(F, a) { return name }
+    if p.source == Source.Credential {
+        if p.from is Some(from) {
+            if head(from, CREDENTIAL_FROM.len) == CREDENTIAL_FROM {
+                return tail(from, CREDENTIAL_FROM.len)
+            }
+        }
+    }
+    if p.source == Source.Env {
+        comptime if a.env is Some(_) { return comptime { a.env ?? "" } }
+    }
+    if p.source == Source.Config and key.len > 0 { return key }
+    comptime {
+        if key.len > 0 {
+            key
+        } else if a.env is Some(v) {
+            v
+        } else {
+            name
+        }
+    }
+}
+
 // The value of a field (`name`: as shown in errors); else None or false;
 // else the field is required.
 fn field_value(
@@ -1200,6 +1251,16 @@ fn field_value(
 ) Error!F {
     let p = pick(F, a, key, id, T, S, src, first, end)?
     if p.source == Source.Flag { refuse_flag(F, a, name, key)? }
+    let shown_name = setting_name(F, name, a, key, &p)
+    if p.refused {
+        return Err(Error {
+            kind: Kind.BadValue,
+            name: shown_name,
+            text: REDACTED,
+            why: p.why,
+            hint: p.from
+        })
+    }
     match p.text {
         Some(s) => {
             if a.non_empty and s.len == 0 {
@@ -1213,7 +1274,7 @@ fn field_value(
             }
             let v = convert(value_type(F), s) ?? return Err(Error {
                     kind: Kind.BadValue,
-                    name: name,
+                    name: shown_name,
                     text: if is_secret(F, a) { REDACTED } else { s },
                     why: bad_value_why(value_type(F), s, p.why),
                     hint: p.from,
@@ -1228,7 +1289,7 @@ fn field_value(
             } else {
                 Err(Error {
                     kind: Kind.Required,
-                    name: name,
+                    name: shown_name,
                     text: "",
                     why: expected(F),
                     hint: comptime { if is_app(T) { Some(places(F, a, name, key)) } else { None } }
@@ -1350,10 +1411,11 @@ fn fill_list(
     if len == 0 {
         let picked = pick(F, a, key, id, T, S, src, first, end)?
         let t = picked.text ?? return Ok(0)
+        let shown_name = setting_name(F, name, a, key, &picked)
         var at: usize = 0
         loop {
             let item = next_item(t, &mut at, split(picked, is_app(T))) ?? break
-            let v = list_item(value_type(F), name, item, picked.why)?
+            let v = list_item(value_type(F), shown_name, item, picked.why)?
             // SAFETY: `list_value` made room for every item `items_in` counts.
             unsafe { *p.add(len) = v }
             len +%= 1
@@ -1618,54 +1680,82 @@ fn config_group(
                 w,
             )?
         } else if not (spec(G, f.name).positional or spec(G, f.name).subcommand) {
-            let picked = pick(
+            config_scalar(
                 f.ty,
-                setting(T, prefix, G, f.name),
-                file_key(prefix, G, f.name),
+                G,
+                f.name,
+                prefix,
                 option_id(base, step, field_index(G, f.name)),
                 T,
                 S,
                 src,
                 first,
                 end,
-            )
-            if picked is Ok(p) {
-                w.print("{} = ", config_key(prefix, G, f.name))?
-                match p.text {
-                    Some(t) => put(w, if is_secret(f.ty, spec(G, f.name)) { REDACTED } else { t })?,
-                    None => put(
-                        w,
-                        comptime if f.ty == bool {
-                            "false"
-                        } else if F_unset(f.ty) {
-                            "unset"
-                        } else {
-                            "(required)"
-                        },
-                    )?,
-                }
-                put(w, "  (")?
-                match p.source {
-                    .Flag => put(w, "flag")?,
-                    .Env => w.print("env {}", comptime {
-                        setting(T, prefix, G, f.name).env ?? ""
-                    })?,
-                    .Config => put_file(T, S, src, file_key(prefix, G, f.name), w)?,
-                    .Default => put(w, "default")?,
-                    .Nothing => put(w, "not set")?,
-                }
-                put(w, ")")?
-                // a value that does not read: say so, with what it should be
-                if p.text is Some(t) {
-                    if convert(value_type(f.ty), t).is_none() {
-                        w.print("  [invalid: {}]", p.why)?
-                    }
-                }
-                put(w, "\n")?
-            }
+                w,
+            )?
         }
     }
     Ok()
+}
+
+// `--print-config`'s line for one scalar option.
+fn config_scalar(
+    comptime F: type,
+    comptime G: type,
+    comptime fname: []u8,
+    comptime prefix: []u8,
+    comptime id: u64,
+    comptime T: type,
+    comptime S: type,
+    src: &S,
+    first: usize,
+    end: usize,
+    w: dyn io.Writer,
+) IoError!void {
+    let picked = pick(
+        F,
+        setting(T, prefix, G, fname),
+        file_key(prefix, G, fname),
+        id,
+        T,
+        S,
+        src,
+        first,
+        end,
+    )
+    let p = match picked {
+        Ok(v) => v,
+        Err(_) => return Ok(),
+    }
+    w.print("{} = ", config_key(prefix, G, fname))?
+    match p.text {
+        Some(t) => put(w, if is_secret(F, spec(G, fname)) { REDACTED } else { t })?,
+        None => put(
+            w,
+            comptime if F == bool {
+                "false"
+            } else if F_unset(F) {
+                "unset"
+            } else {
+                "(required)"
+            },
+        )?,
+    }
+    put(w, "  (")?
+    match p.source {
+        .Flag => put(w, "flag")?,
+        .Credential => put(w, p.from ?? "credential")?,
+        .Env => w.print("env {}", comptime { setting(T, prefix, G, fname).env ?? "" })?,
+        .Config => put_file(T, S, src, file_key(prefix, G, fname), w)?,
+        .Default => put(w, "default")?,
+        .Nothing => put(w, "not set")?,
+    }
+    put(w, ")")?
+    if p.text is Some(t) and convert(value_type(F), t).is_none() {
+        w.print("  [invalid: {}]", p.why)?
+    }
+    if p.refused { w.print("  [invalid: {}]", p.why)? }
+    put(w, "\n")
 }
 
 // `--print-config`'s line of the list option `id`: `key = [a, b]  (flag)`,
