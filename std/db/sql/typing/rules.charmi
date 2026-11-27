@@ -1,0 +1,218 @@
+// std.db.sql.typing.rules: the typing rules every node shares (a module of std.db.sql.typing): which kinds
+// compare, how two types unify, how a parameter settles on the kind it is used as, arithmetic's result, and
+// how a type is named in a message.
+
+import std.db.orm.core.Kind
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.cat
+import std.db.orm.core.fail
+import std.db.orm.core.kind_name
+import std.db.orm.core.nullable_of
+import std.db.orm.core.scalar
+import std.db.sql.lex.Tok
+import std.db.sql.lex.is_word
+import std.meta.text
+
+pub fn compatible(a: Kind, b: Kind) bool {
+    let num_a = a == Kind.Int or a == Kind.Real or a == Kind.Bool
+    let num_b = b == Kind.Int or b == Kind.Real or b == Kind.Bool
+    a == Kind.Any or
+        b == Kind.Any or
+        a == Kind.Null or
+        b == Kind.Null or
+        (num_a and num_b) or
+        a == b
+}
+
+pub fn same_column(a: ?usize, b: ?usize) bool {
+    match a {
+        Some(x) => match b { Some(y) => x == y, None => false },
+        None => b.is_none(),
+    }
+}
+
+/// A parameter whose type is not known yet takes the type of the value it meets.
+pub fn settle(p: &mut Parser, a: Ty, b: Ty) {
+    if a.param is Some(i) {
+        if p.params[i].ty.kind == Kind.Any and b.kind != Kind.Null and b.param.is_none() {
+            p.params[i].ty = Ty {
+                kind: b.kind,
+                nullable: false,
+                column: b.column,
+                param: None,
+                shape: None
+            }
+        }
+    }
+}
+
+/// A parameter in a position that takes kind `k` has that type.
+pub fn settle_kind(p: &mut Parser, a: Ty, k: Kind) {
+    if a.param is Some(i) {
+        if p.params[i].ty.kind == Kind.Any { p.params[i].ty = scalar(k) }
+    }
+}
+
+pub fn type_text(p: &Parser, ty: Ty) []u8 {
+    match ty.column {
+        Some(c) => cat("`", p.schema.columns[c].name, cat("` (", kind_name(ty.kind), ")")),
+        None => kind_name(ty.kind),
+    }
+}
+
+/// The one type of two values that meet (CASE branches, coalesce's arguments, a UNION's columns).
+pub fn unify(p: &mut Parser, acc: ?Ty, t: Ty, at: Span) Ty { unify_or(p, acc, t, at, false) }
+
+/// `unify`; when `lenient`, values that do not share a type make a value of any type (coalesce's
+/// `coalesce(id, name)` is a grouping key, never read as one type).
+pub fn unify_or(p: &mut Parser, acc: ?Ty, t: Ty, at: Span, lenient: bool) Ty {
+    let a = acc ?? return t
+    settle(p, a, t)
+    settle(p, t, a)
+    let nullable = a.nullable or t.nullable
+    if a.kind == Kind.Null {
+        return nullable_of(
+            Ty { kind: t.kind, nullable: true, column: t.column, param: None, shape: None },
+            true,
+        )
+    }
+    if t.kind == Kind.Null {
+        return Ty { kind: a.kind, nullable: true, column: a.column, param: None, shape: None }
+    }
+    if a.kind == Kind.Any {
+        return Ty { kind: t.kind, nullable: nullable, column: t.column, param: None, shape: None }
+    }
+    if t.kind == Kind.Any {
+        return Ty { kind: a.kind, nullable: nullable, column: a.column, param: None, shape: None }
+    }
+    let column = if same_column(a.column, t.column) { a.column } else { None }
+    if a.kind == t.kind {
+        return Ty { kind: a.kind, nullable: nullable, column: column, param: None, shape: None }
+    }
+    if a.kind == Kind.Real and t.kind == Kind.Int or a.kind == Kind.Int and t.kind == Kind.Real {
+        return Ty { kind: Kind.Real, nullable: nullable, column: None, param: None, shape: None }
+    }
+    // A truth value meeting a number stays one (`coalesce(done, 0)`, `CASE .. THEN flag ELSE 1 END`): SQLite reads
+    // any number as true or false.
+    let bool_meets_int = a.kind == Kind.Bool and t.kind == Kind.Int or
+        a.kind == Kind.Int and t.kind == Kind.Bool
+    if bool_meets_int {
+        return Ty { kind: Kind.Bool, nullable: nullable, column: None, param: None, shape: None }
+    }
+    if compatible(a.kind, t.kind) {
+        return Ty { kind: Kind.Int, nullable: nullable, column: None, param: None, shape: None }
+    }
+    if lenient {
+        return Ty { kind: Kind.Any, nullable: nullable, column: None, param: None, shape: None }
+    }
+    fail(
+        at,
+        cat(
+            "this is ",
+            kind_name(t.kind),
+            cat(", and the values it goes with are ", kind_name(a.kind), ""),
+        ),
+        "give every value one type, with CAST(.. AS ..) where needed",
+    )
+}
+
+/// A condition (WHERE, ON, HAVING, WHEN, FILTER): true or false.  SQLite takes a number as one.
+pub fn boolish(p: &mut Parser, ty: Ty, at: Span) {
+    settle_kind(p, ty, Kind.Bool)
+    if ty.kind == Kind.Text {
+        fail(
+            at,
+            text.concat("a condition is true or false, and this is ", type_text(p, ty)),
+            "compare it: `x = ..`, `x IS NOT NULL`, `x LIKE ..`",
+        )
+    }
+}
+
+/// The type a column takes: a parameter there may be NULL where the column may.
+pub fn column_expect(p: &Parser, c: usize) ?Ty {
+    let col = p.schema.columns[c]
+    Some(Ty { kind: col.kind, nullable: col.nullable, column: Some(c), param: None, shape: None })
+}
+
+/// The other side of a comparison is a value of `l`'s type, not NULL (that is `IS NULL`).
+pub fn compared_with(l: Ty) ?Ty {
+    if l.kind == Kind.Any or l.kind == Kind.Null { return None }
+    Some(Ty { kind: l.kind, nullable: false, column: l.column, param: None, shape: None })
+}
+
+pub fn bool_of(a: Ty, b: Ty) Ty {
+    Ty {
+        kind: Kind.Bool,
+        nullable: a.nullable or b.nullable,
+        column: None,
+        param: None,
+        shape: None
+    }
+}
+
+/// Checks `l op r`: kinds that compare, no `= NULL`; an untyped parameter takes the other side's type.
+pub fn compare(p: &mut Parser, l: Ty, r: Ty, op: Tok, at: Span) {
+    if (l.kind == Kind.Null or r.kind == Kind.Null) and not is_word(op, "IS") {
+        fail(op.span, "a comparison with NULL is never true", "write `IS NULL` or `IS NOT NULL`")
+    }
+    settle(p, l, r)
+    settle(p, r, l)
+    let lk = if l.param.is_some() { r.kind } else { l.kind }
+    let rk = if r.param.is_some() { l.kind } else { r.kind }
+    if is_word(op, "LIKE") or is_word(op, "GLOB") {
+        settle_kind(p, l, Kind.Text)
+        settle_kind(p, r, Kind.Text)
+        if lk != Kind.Text and lk != Kind.Any or rk != Kind.Text and rk != Kind.Any {
+            fail(
+                at,
+                text.concat(
+                    "LIKE matches text, not ",
+                    type_text(p, if lk != Kind.Text { l } else { r }),
+                ),
+                "compare numbers with `=`, `<` or BETWEEN",
+            )
+        }
+    }
+    if not compatible(lk, rk) {
+        let col = if l.column.is_some() { l } else { r }
+        fail(
+            at,
+            cat("cannot compare ", type_text(p, l), text.concat(" with ", type_text(p, r))),
+            cat(
+                "compare ",
+                type_text(p, col),
+                " with a value of that kind, or bind a Charmi value as a `$parameter`",
+            ),
+        )
+    }
+}
+
+/// The value being read may be NULL where it goes.
+pub fn expected_nullable(p: &Parser) bool {
+    match p.expect { Some(e) => e.nullable, None => false }
+}
+
+/// `l op r` for `+ - * / %`: numbers; a parameter takes the other side's type.
+pub fn arith(p: &mut Parser, l: Ty, r: Ty, op: Tok) Ty {
+    settle(p, l, r)
+    settle(p, r, l)
+    if l.kind == Kind.Text or r.kind == Kind.Text {
+        fail(
+            op.span,
+            text.concat(
+                "arithmetic needs numbers, and one side is ",
+                type_text(p, if l.kind == Kind.Text { l } else { r }),
+            ),
+            "join text with `||`",
+        )
+    }
+    let kind = if l.kind == Kind.Real or r.kind == Kind.Real {
+        Kind.Real
+    } else if l.kind == Kind.Any and l.param.is_none() or r.kind == Kind.Any and r.param.is_none() {
+        Kind.Any
+    } else {
+        Kind.Int
+    }
+    Ty { kind: kind, nullable: l.nullable or r.nullable, column: None, param: None, shape: None }
+}

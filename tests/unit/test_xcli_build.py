@@ -193,6 +193,16 @@ class StdModuleTestsTests(unittest.TestCase):
         for argv in ([], ["std"], ["test_xcli_build"], ["std.str", "-k"], ["charmc/src/frontend/lexer.charmi"]):
             self.assertFalse(build.is_std_module_tests(argv))
 
+    def test_pkg_targets_name_package_test_blocks_by_path_or_module(self):
+        self.assertEqual(self.dry_run("pkg/web/src/tailscale.charmi", "pkg.web.tailscale", "pkg/web/", "pkg.web"),
+                         "charmc test pkg/web/src/tailscale.charmi pkg/web/src/tailscale.charmi pkg/web pkg/web")
+        self.assertEqual(build.target_kind("pkg.web.tailscale"), build.KIND_PKG)
+        self.assertEqual(build.target_kind("pkg/web"), build.KIND_PKG)
+
+    def test_unknown_pkg_module_selects_no_test(self):
+        groups = build.split_test_targets(["pkg.web.nope", "pkg/web/src/tailscale.charmi"])
+        self.assertEqual(build.unmatched_targets(groups), ["pkg.web.nope"])
+
 
 class MixedTargetsTests(unittest.TestCase):
     """Any mix of target kinds in one `./x test`: grouped by kind, one runner each, one summary."""
@@ -205,8 +215,9 @@ class MixedTargetsTests(unittest.TestCase):
                           "charmc": ["charmc/src/x.charmi"], "corpus": ["-k", "alias_before_struct"]})
 
     def test_k_goes_to_unittest_with_modules_and_to_the_corpus_without(self):
-        self.assertEqual(build.split_test_targets(["tests.unit.test_a", "-k", "foo", NO_CORPUS]),
-                         {"unittest": ["tests.unit.test_a", "-k", "foo", "-k", NO_CORPUS]})
+        # `foo` would match `web_redteam_http_footguns`: the unittest-side pattern must match no corpus name
+        self.assertEqual(build.split_test_targets(["tests.unit.test_a", "-k", "unit_only_xyzzy", NO_CORPUS]),
+                         {"unittest": ["tests.unit.test_a", "-k", "unit_only_xyzzy", "-k", NO_CORPUS]})
         self.assertEqual(build.split_test_targets(["std.str", "-k", "foo"]), {"std": ["std.str"], "corpus": ["-k", "foo"]})
 
     def test_a_corpus_filter_does_not_narrow_a_named_module(self):

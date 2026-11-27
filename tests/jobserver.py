@@ -37,6 +37,12 @@ import threading
 import time
 from collections.abc import Iterator
 
+if __package__:  # imported as tests.jobserver
+    from tests import slots
+else:  # a script (ci.sh runs `python3 -I tests/jobserver.py`: -I leaves the script's directory off sys.path)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import slots
+
 _FD: int | None = None
 _NB_FD: int | None = None  # the same pipe, non-blocking: low-priority takes
 _LOCK = threading.Lock()
@@ -72,6 +78,11 @@ def acquire(low: bool = False) -> None:
     free for ``POLL_SECONDS`` -- a job waiting in the pipe (a test shard,
     a corpus-wide item: the long chains of the run) gets every token that
     is given back first."""
+    _take_token(low)
+    slots.acquire()  # the machine-wide budget (tests/slots.py), also without ./ci.sh's job server
+
+
+def _take_token(low: bool) -> None:
     if not active():
         return
     if low:
@@ -108,10 +119,10 @@ def _free(fd: int) -> int:
 
 
 def release() -> None:
-    """Give a token back."""
-    if not active():
-        return
-    os.write(_fd(), b"+")
+    """Give a token (and the machine slot, tests/slots.py) back."""
+    slots.release()
+    if active():
+        os.write(_fd(), b"+")
 
 
 @contextlib.contextmanager

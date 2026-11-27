@@ -157,7 +157,7 @@ charmc/src/lsp/   (one .charmi module of each name; `charmc lsp` starts the serv
   its document waits, and after its front it is put aside for any waiting message (it continues later; no
   step is run twice).  A references search analyzes the other package files' fronts only.  With tracing on,
   each run logs `analysis: URI: STAGES -> OUTCOME` (`front`, `published`, `yielded`, `stopped: newer
-  edit`, `stopped: request cancelled`); `CHARMI_LSP_PAUSE_BEFORE=STAGE` (`STAGE@request`) pauses the first
+  edit`, `stopped: request cancelled`); `CHARMI_TEST_HOOKS=lsp-pause=STAGE` (`STAGE@request`) pauses the first
   such analysis before STAGE until input arrives, so tests/lsp/test_staged.py orders events, not time.
 * **Threads.** A reader thread decodes frames from stdin into a queue (and
   records `$/cancelRequest` ids at once); the main thread handles messages in
@@ -381,7 +381,7 @@ uv run python -m unittest discover -s tests/lsp -t .   # the same tests in one p
   hover, definition, references, highlights, rename (applied and re-checked),
   symbols (hierarchical and flat, every item kind), completion (scope and after
   `.`), semantic tokens, partially broken files, a typing simulation, and an
-  injected compiler crash (`CHARMI_LSP_INJECT_FAULT=<stage>`) that must yield
+  injected compiler crash (`CHARMI_TEST_HOOKS=lsp-fault=<stage>`) that must yield
   `I0001` while definition/hover/completion keep answering from the AST.
 * `tests/lsp/test_packages.py` — a package on disk (`charmi.toml` + `src/`):
   definition, hover and references across modules (also into a module the
@@ -525,7 +525,7 @@ uv run python -m unittest discover -s tests/lsp -t .   # the same tests in one p
   re-analyzes, a 134 KB one-line program (symbols, semantic tokens,
   highlights, references and rename in well under a second each), rename
   with 12000 occurrences, a 2000-term operator chain in the index, I0102 from a
-  real 100000-frame `RecursionError` (`CHARMI_LSP_INJECT_FAULT=<stage>:recursion`)
+  real 100000-frame `RecursionError` (`CHARMI_TEST_HOOKS=lsp-fault=<stage>:recursion`)
   with short notes and logs, rename conflicts and meaning-preserving renames,
   and the refusal to rename extern functions and `main`; `@embed_file` of a
   FIFO, a directory, an unreadable file and a 16 MiB + 1 byte file

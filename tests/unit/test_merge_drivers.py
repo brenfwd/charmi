@@ -124,6 +124,13 @@ class GitMergeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.read("ratchet.json"))["counts"], {"a": 4, "b": 3})
         self.assertEqual(self.read("style-lint-baseline.tsv"), baseline("r b.charmi B"))
 
+    def test_install_writes_the_given_clones_config(self) -> None:
+        # It wrote the config of the clone holding merge_drivers.py instead, so tests touched the real one.
+        self.assertTrue(md.install(self.top))
+        self.assertFalse(md.install(self.top))
+        self.assertIn("merge_drivers.py ratchet", self.git("config", "--get", "merge.ratchet.driver").stdout)
+        self.assertEqual(self.git("merge", "-q", "one", "--no-edit").returncode, 0)
+
     def test_the_train_settles_a_clash_without_the_driver(self) -> None:
         self.assertNotEqual(self.git("merge", "--no-edit", "--no-commit", "one").returncode, 0)
         self.assertEqual(merge_queue.conflicting_files(self.top, "HEAD", "one"), [])
