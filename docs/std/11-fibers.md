@@ -35,8 +35,10 @@ async and no coloured functions.
   with a message or an `Atomic(bool)` flag, and bound I/O with timeouts.
 * `fiber.Conn.from(stream)` makes a non-blocking `net.TcpStream` that parks
   instead of blocking: `read`, `write`, `write_all`, `flush` (an
-  `io.Reader` / `io.Writer`), `set_timeout(Some(d))` (`WouldBlock` once it
-  passes), `shutdown`, `close`.  `fiber.Listener.bind(env.net(), "127.0.0.1:8080")?`
+  `io.Reader` / `io.Writer`), `set_timeout(Some(d))` (`TimedOut` once one wait
+  passes: a stalled peer), `set_deadline(clock, Some(t))` (`DeadlineExceeded` once the whole
+  operation is past `t`; neither is `WouldBlock`, which keeps meaning "try again"), `readable_now()`
+  (has anything arrived? never waits; also `fiber.readable_now(S, &src)`), `shutdown`, `close`.  `fiber.Listener.bind(env.net(), "127.0.0.1:8080")?`
   (or `fiber.Listener.from(listener)`) and `l.accept()?` give `Conn`s;
   `fiber.connect(env.net(), addr)?` connects, and `fiber.connect_timeout(net, addr, d)?`
   gives up after `d` (`WouldBlock`) instead of the kernel's minutes of SYN retries.

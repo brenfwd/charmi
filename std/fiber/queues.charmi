@@ -19,6 +19,7 @@ import std.fiber.waits.Fd
 import std.io.IoError
 import std.mem.AllocError
 import std.sys
+import std.testing
 
 // Appends `f` to the run queue (its slot was reserved at its spawn).
 // SAFETY: `st` is live, `f` one of its fibers not queued now
@@ -455,5 +456,59 @@ pub(package) unsafe fn reserve(st: *mut State) AllocError!void {
         (*st).head = 0
         (*st).cap = ncap
         Ok()
+    }
+}
+
+test "io waiter table handles collisions, backward-shift delete, and rehash" {
+    let empty = IoEntry { reader: 0, writer: 0, fd: NO_FD }
+    var small: [8]IoEntry = [empty] ** 8
+    var big: [16]IoEntry = [empty] ** 16
+    // Insert 4 fds (50% load) that collide or wrap around in an 8-slot table.
+    let fds: [_]i32 = [3, 11, 19, 27]
+    // SAFETY: `small` has 8 slots (mask 7) and `big` has 16 slots (mask 15);
+    // at most 4 entries are live, so at least half the slots are always empty.
+    unsafe {
+        let sa = addr(@bit_cast(*mut u8, &mut small as *mut [8]IoEntry))
+        let ba = addr(@bit_cast(*mut u8, &mut big as *mut [16]IoEntry))
+        var i: usize = 0
+        while i < 4 {
+            let fd = fds[i]
+            io_insert_rehash(sa, 7, IoEntry {
+                reader: (i +% 1) *% 16,
+                writer: (i +% 1) *% 32,
+                fd: fd
+            })
+            i +%= 1
+        }
+        // Delete the middle entries and verify the remaining entries stay reachable.
+        let (s1, f1) = io_table_find(sa, 7, 11)
+        testing.expect(f1)?
+        io_table_remove(sa, 7, s1)
+        let (_, f1_gone) = io_table_find(sa, 7, 11)
+        testing.expect(not f1_gone)?
+        let (s0, f0) = io_table_find(sa, 7, 3)
+        let (s2, f2) = io_table_find(sa, 7, 19)
+        let (s3, f3) = io_table_find(sa, 7, 27)
+        testing.expect(f0 and f2 and f3)?
+        testing.expect_eq(16usize, (*io_slot(sa, s0)).reader)?
+        testing.expect_eq(48usize, (*io_slot(sa, s2)).reader)?
+        testing.expect_eq(64usize, (*io_slot(sa, s3)).reader)?
+        // Rehash into the larger table and verify all surviving entries survive.
+        i = 0
+        while i < 8 {
+            let e = io_slot(sa, i)
+            if (*e).reader != 0 or (*e).writer != 0 {
+                io_insert_rehash(ba, 15, *e)
+            }
+            i +%= 1
+        }
+        let (b0, bf0) = io_table_find(ba, 15, 3)
+        let (_, bf1) = io_table_find(ba, 15, 11)
+        let (b2, bf2) = io_table_find(ba, 15, 19)
+        let (b3, bf3) = io_table_find(ba, 15, 27)
+        testing.expect(bf0 and not bf1 and bf2 and bf3)?
+        testing.expect_eq(32usize, (*io_slot(ba, b0)).writer)?
+        testing.expect_eq(96usize, (*io_slot(ba, b2)).writer)?
+        testing.expect_eq(128usize, (*io_slot(ba, b3)).writer)?
     }
 }
