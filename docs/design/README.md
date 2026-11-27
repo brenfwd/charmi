@@ -29,5 +29,6 @@ in place when a rule changes; it is not appended to.
 | 22 | Lints and fmt plugins | `lints.md` |
 | 23 | Fixes and `charmi fix` | `fixes.md` |
 | 24 | Diagnostics | `diagnostics.md` |
+| 25 | The SQL compiler of std.db.orm (dialects, conformance, units) | `sql-compiler.md` |
 
 Each lane adds its own files; the index lists them all.

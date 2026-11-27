@@ -70,6 +70,9 @@ class QueueWaitingTest(unittest.TestCase):
             f.write('{\n "lane": "fast",\n "path": "fast"\n}')  # json.dump(indent=1), as queue_runner writes it
         self.verdict(600)
         self.assertFalse(self.waiting())  # its checks take no gate slot; master-ci is its gate
+        with open(os.path.join(self.queue, "pending", "0002-optimistic.json"), "w", encoding="utf-8") as f:
+            f.write('{\n "lane": "o",\n "path": "optimistic"\n}')
+        self.assertFalse(self.waiting())  # nor does an optimistic one: its quick tier runs in its own scope
         self.add_lane()
         self.assertTrue(self.waiting())
 
@@ -170,10 +173,94 @@ class NoStarveTest(unittest.TestCase):
         self.assertEqual(out.stdout.split(), ["taken"], out.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.verdicts, "waiting")))
 
-    def test_gate_sh_defers_to_a_fresh_waiting_flag(self):
-        with open(os.path.join(ROOT, "tools", "coord", "gate.sh"), encoding="utf-8") as f:
-            text = f.read()
-        self.assertRegex(text, r'master-ci/waiting"\n\s+if \[ -e "\$w" \] && \[ -n "\$\(find "\$w" -mmin')
+    def test_a_run_does_not_wait_for_a_gate_that_holds_the_gate_lock(self):
+        import fcntl
+        with open(os.path.join(self.tmp, "gate.lock"), "w", encoding="utf-8") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)  # a queue gate is running
+            out = self.take("run")
+        self.assertEqual(out.stdout.split(), ["taken"], out.stderr)
+
+    def test_a_bisect_still_takes_the_gate_lock(self):
+        with open(os.path.join(ROOT, "tools", "master_ci.sh"), encoding="utf-8") as f:
+            body = re.search(r"^take_slots\(\) \{.*?^\}", f.read(), re.M | re.S).group(0)
+        self.assertIn('flock -n 9', body)
+        self.assertIn('gate.lock', body)
+
+
+class LowPriorityTest(unittest.TestCase):
+    """A full run is the long pole and must not slow a queue gate: lower weights, fewer jobs, reserved slots."""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "tools", "master_ci.sh"), encoding="utf-8") as f:
+            self.text = f.read()
+
+    def test_the_scope_weight_is_below_a_gates(self):
+        self.assertRegex(self.text, r"MASTER_CI_CPU_WEIGHT=\$\{MASTER_CI_CPU_WEIGHT:-(\d+)\}")
+        weight = int(re.search(r"MASTER_CI_CPU_WEIGHT:-(\d+)", self.text).group(1))
+        self.assertLess(weight, 100)  # gates' scopes: tools/coord/lib.sh default 100
+        self.assertIn("-p CPUWeight=$MASTER_CI_CPU_WEIGHT -p IOWeight=$MASTER_CI_CPU_WEIGHT", self.text)
+        self.assertNotIn("CPUWeight=100", self.text)
+
+    def test_fewer_jobs_than_a_gate_and_reserved_build_slots(self):
+        jobs = int(re.search(r"CHARMI_CI_JOBS=\$\{CHARMI_CI_JOBS:-(\d+)\}", self.text).group(1))
+        self.assertLessEqual(jobs, 6)  # gate.sh: 8
+        self.assertRegex(self.text, r"export CHARMC_SLOT_RESERVE=\$\{CHARMC_SLOT_RESERVE:-[1-9]")
+
+
+class SlotReserveTest(unittest.TestCase):
+    """charmc-slot with CHARMC_SLOT_RESERVE uses only the first N-R slots, so a gate's build always finds one free."""
+
+    def run_slot(self, reserve, hold_first):
+        import fcntl
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = {**os.environ, "CHARMC_SLOTS": "3", "CHARMC_SLOT_DIR": tmp.name, "CHARMC_SLOT_RESERVE": str(reserve)}
+        which = ["sh", "-c", "readlink /proc/self/fd/9"]  # the slot file the command holds
+        with open(os.path.join(tmp.name, "slot1"), "w", encoding="utf-8") as held:
+            if hold_first:
+                fcntl.flock(held, fcntl.LOCK_EX)
+            proc = subprocess.Popen([os.path.join(ROOT, "tools", "coord", "charmc-slot")] + which, env=env,
+                                    stdout=subprocess.PIPE, text=True)
+            self.addCleanup(proc.wait)
+            if reserve:
+                fcntl.flock(held, fcntl.LOCK_UN)  # reserved: the only slot is the busy one, so it queues for it
+            out = proc.communicate(timeout=60)[0]
+        return os.path.basename(out.strip())
+
+    def test_without_a_reserve_a_busy_first_slot_falls_through(self):
+        self.assertEqual(self.run_slot(0, True), "slot2")
+
+    def test_a_reserve_keeps_the_last_slots_free(self):
+        self.assertEqual(self.run_slot(2, True), "slot1")
+
+
+class SlotScopeTest(unittest.TestCase):
+    """A full run holds the gate slots only around the heavy stages: checkout, HEAD build, vendored libraries and
+    preflight run unslotted (2026-11-25: a run held both slots 100+ minutes, 50 of them in preflight)."""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "tools", "master_ci.sh"), encoding="utf-8") as f:
+            self.main = f.read().split("trap 'rm -f", 1)[1]  # the main flow, after the function definitions
+
+    def at(self, needle):
+        self.assertIn(needle, self.main)
+        return self.main.index(needle)
+
+    def test_the_slots_are_taken_after_the_build_and_before_the_heavy_stages(self):
+        slots = self.at("take_slots run")
+        self.assertLess(self.at('if ! checkout "$sha"'), slots)
+        self.assertLess(self.at("tools/vendored.py"), slots)
+        self.assertLess(slots, self.at("./ci.sh --no-preflight --bootstrap"))
+        self.assertLess(slots, self.at('./ci.sh --no-preflight > "$O/$sha.main.log"'))
+
+    def test_no_slot_is_held_while_deciding_to_skip_a_sha(self):
+        self.assertLess(self.at("skip_run"), self.at("take_slots run"))
+        self.assertNotIn("release_slots; exit", self.main[:self.at("take_slots run")])
+
+    def test_the_unslotted_build_is_niced(self):
+        self.assertRegex(self.main.split("take_slots run")[0] + self.main, r"nice -n 10 \$SCOPE timeout 7200 uv run")
+        with open(os.path.join(ROOT, "tools", "master_ci.sh"), encoding="utf-8") as f:
+            self.assertIn('nice -n 10 "$HOME/.local/bin/charmc-slot"', f.read())
 
 
 if __name__ == "__main__":

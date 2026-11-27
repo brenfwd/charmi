@@ -1,0 +1,349 @@
+// steps_key: what a build step (build.steps) is and when it must run again: its spelled form (`Spec`, the
+// argument of its input-log record) and its key, a content hash of its inputs, its command, its tool's version
+// and the environment variables it declares.  No modification times: a step whose inputs hash the same does not
+// run.
+//
+// The inputs are the files below the step's directory: the declared `inputs` (paths and globs, matched against a
+// walk of the directory, so a git-ignored file can be one), or by default every file git tracks or would track
+// there (`git ls-files --cached --others --exclude-standard`; without git, the walk).  The walk skips `.git`; the
+// output, `node_modules` and a top-level `target/` are never inputs.
+
+import build.buildcache
+import build.deps.fetch
+import build.embed_dir
+import build.inputs
+import build.project.steps_table
+import build.steps_exec
+import diagnostics.Abort
+import std.collections.List
+import std.crypto.hash
+import std.env.Env
+import std.fs.Dir
+import std.fs.FileKind
+import std.heap
+import std.mem
+import std.testing
+
+/// The format of a key (bumped when what it covers changes).
+const KEY_FORMAT: []u8 = "charmi-step 1"
+/// The tags of `list_dir`'s entries.
+const KIND_DIR: u8 = 100  // `d`
+const KIND_FILE: u8 = 102  // `f`
+/// The most files the walk without git lists.
+const WALK_FILES: usize = 200000
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(s: []u8, i: usize) u8 { *(s.get(i) ?? &0) }
+
+/// A step as its key, its stamp and its input-log record spell it: five NUL-separated fields.
+pub const Spec = struct {
+    /// The absolute directory the command runs in and the inputs are relative to.
+    pub dir: []u8,
+    /// The output (a directory or a file), relative to `dir`.
+    pub out: []u8,
+    pub cmd: []u8,
+    /// The declared inputs, `\n`-separated (empty: the default inputs).
+    pub inputs: []u8,
+    /// The declared environment variables' names, `\n`-separated.
+    pub env: []u8,
+}
+
+/// The spelled form of `s` into `out` (the inverse of `parse`).
+pub fn spell(s: Spec, out: &mut List(u8)) Abort!void {
+    for f in &[s.dir, s.out, s.cmd, s.inputs, s.env] {
+        put(out, f)?
+        out.push(0)?
+    }
+    Ok()
+}
+
+/// The step `text` spells (None: not a spelled step).
+pub fn parse(text: []u8) ?Spec {
+    var rest = text
+    let dir = next_field(&mut rest) ?? return None
+    let out = next_field(&mut rest) ?? return None
+    let cmd = next_field(&mut rest) ?? return None
+    let ins = next_field(&mut rest) ?? return None
+    let env = next_field(&mut rest) ?? return None
+    Some(Spec { dir: dir, out: out, cmd: cmd, inputs: ins, env: env })
+}
+
+/// The field `rest` starts with (up to its NUL), and `rest` past it.
+fn next_field(rest: &mut []u8) ?[]u8 {
+    let s = *rest
+    let n = mem.index_of(s, 0) ?? return None
+    *rest = s.slice(n +% 1, s.len) ?? ""
+    s.slice(0, n)
+}
+
+/// The absolute path of the output of `s` into `out`.
+pub fn out_path(s: Spec, out: &mut List(u8)) Abort!void {
+    put(out, s.dir)?
+    if not mem.ends_with(s.dir, "/") { put(out, "/")? }
+    put(out, s.out)
+}
+
+/// The key of `s` now (a sha256 in hex) into `out`.
+pub fn key(env: &Env, s: Spec, out: &mut List(u8)) Abort!void {
+    defer var text = List(u8).init(env.allocator())
+    put(&mut text, KEY_FORMAT)?
+    text.push(0)?
+    put(&mut text, s.cmd)?
+    text.push(0)?
+    steps_exec.tool_version(env, steps_exec.tool_of(s.cmd), s.dir, &mut text)?
+    text.push(0)?
+    defer var names = List([]u8).init(env.allocator())
+    lines(s.env, &mut names)?
+    for name in names.as_slice() {
+        put(&mut text, name)?
+        match env.vars().get(name) {
+            Some(v) => {
+                put(&mut text, "=")?
+                put(&mut text, v)?
+            },
+            None => put(&mut text, " unset")?,
+        }
+        text.push(10)?
+    }
+    hash_inputs(env, s, &mut text)?
+    inputs.hex(hash.sha256(&text).as_bytes(), out)
+}
+
+/// The non-empty lines of `text` into `out`.
+pub fn lines(text: []u8, out: &mut List([]u8)) Abort!void {
+    var a: usize = 0
+    while a < text.len {
+        var b = a
+        while b < text.len and byte(text, b) != 10 { b +%= 1 }
+        if b > a { out.push(text.slice(a, b) ?? "")? }
+        a = b +% 1
+    }
+    Ok()
+}
+
+/// Each input's path and the hash of its bytes ("-" when it cannot be read), in path order, onto `text`.
+fn hash_inputs(env: &Env, s: Spec, text: &mut List(u8)) Abort!void {
+    defer var names = List(u8).init(env.allocator())
+    list_inputs(env, s, &mut names)?
+    defer var sorted = List([]u8).init(env.allocator())
+    var a: usize = 0
+    let all = names.as_slice()
+    while a < all.len {
+        let n = mem.index_of(all.slice(a, all.len) ?? "", 0) ?? break
+        sorted.push(all.slice(a, a +% n) ?? "")?
+        a = a +% n +% 1
+    }
+    sorted.sort_by(fn (x, y) { mem.compare(*x, *y) == .Less })?
+    defer var path = List(u8).init(env.allocator())
+    defer var h = List(u8).init(env.allocator())
+    for rel in sorted.as_slice() {
+        path.clear()
+        put(&mut path, s.dir)?
+        put(&mut path, "/")?
+        put(&mut path, rel)?
+        h.clear()
+        if not buildcache.hash_file(env, &path, &mut h) { put(&mut h, "-")? }
+        put(text, rel)?
+        text.push(0)?
+        put(text, &h)?
+        text.push(10)?
+    }
+    Ok()
+}
+
+/// The inputs of `s`, NUL-terminated paths relative to its directory, into `out`.
+pub fn list_inputs(env: &Env, s: Spec, out: &mut List(u8)) Abort!void {
+    // Declared inputs are looked for among every file (a generated or ignored file can be one); the default
+    // inputs are git's view, else every file.
+    defer var all = List(u8).init(env.allocator())
+    if s.inputs.len > 0 or not git_files(env, s.dir, &mut all)? {
+        all.clear()
+        walk(env, s.dir, &mut all)?
+    }
+    defer var pats = List([]u8).init(env.allocator())
+    lines(s.inputs, &mut pats)?
+    let names = all.as_slice()
+    var a: usize = 0
+    while a < names.len {
+        let n = mem.index_of(names.slice(a, names.len) ?? "", 0) ?? break
+        let rel = names.slice(a, a +% n) ?? ""
+        a = a +% n +% 1
+        if rel.len == 0 or not steps_table.relative_inside(rel) or never_input(rel, s.out) {
+            continue
+        }
+        if pats.len() > 0 and not selected(rel, pats.as_slice())? { continue }
+        put(out, rel)?
+        out.push(0)?
+    }
+    Ok()
+}
+
+/// The files git tracks or would track below `dir` (false: not a git work tree, or no git).
+/// Runs git with sanitized environment, `--no-optional-locks`, `core.fsmonitor=false` and `core.hooksPath=/dev/null`
+/// so repository config cannot execute hooks or fsmonitor helpers.
+fn git_files(env: &Env, dir: []u8, out: &mut List(u8)) Abort!bool {
+    defer var git_bin = List(u8).init(env.allocator())
+    if not steps_exec.find_on_path(env, "git", &mut git_bin)? { return Ok(false) }
+    defer var argv = List([]u8).init(env.allocator())
+    argv.push(&git_bin)?
+    for w in &[
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+    ] {
+        argv.push(w)?
+    }
+    defer var envb = List(u8).init(env.allocator())
+    fetch.git_env(env, &mut envb)?
+    defer var envv = List([]u8).init(env.allocator())
+    fetch.words(&envb, &mut envv)?
+    defer var err = List(u8).init(env.allocator())
+    let r = steps_exec.run_env(
+        env,
+        &argv,
+        Some(envv.as_slice()),
+        dir,
+        steps_exec.QUERY_LIMIT,
+        out,
+        &mut err,
+    )
+    Ok(steps_exec.ok(r))
+}
+
+/// The files below `dir` (relative paths, NUL-terminated), skipping `.git`, `node_modules` and a top-level `target`.
+/// Breadth first: `pending` holds the directories still to list (relative, NUL-terminated).
+fn walk(env: &Env, dir: []u8, out: &mut List(u8)) Abort!void {
+    defer var pending = List(u8).init(env.allocator())
+    pending.push(0)?
+    var next: usize = 0
+    var files: usize = 0
+    defer var rel = List(u8).init(env.allocator())
+    defer var path = List(u8).init(env.allocator())
+    defer var entries = List(u8).init(env.allocator())
+    while next < pending.len() and files < WALK_FILES {
+        let n = mem.index_of(pending.as_slice().slice(next, pending.len()) ?? "", 0) ?? break
+        rel.clear()
+        put(&mut rel, pending.as_slice().slice(next, next +% n) ?? "")?
+        next = next +% n +% 1
+        path.clear()
+        put(&mut path, dir)?
+        if rel.len() > 0 {
+            put(&mut path, "/")?
+            put(&mut path, &rel)?
+            rel.push(47)?
+        }
+        entries.clear()
+        if not list_dir(env, &path, &mut entries) { continue }
+        files +%= sort_entries(&entries, &rel, &mut pending, out)?
+    }
+    Ok()
+}
+
+/// The directories of `entries` (list_dir's) onto `dirs`, its files onto `files`, each as `rel` + name + NUL,
+/// skipping `.git`, `node_modules` and a top-level `target`; how many files.
+fn sort_entries(entries: []u8, rel: []u8, dirs: &mut List(u8), files: &mut List(u8)) Abort!usize {
+    var count: usize = 0
+    var a: usize = 0
+    while a < entries.len {
+        let k = mem.index_of(entries.slice(a, entries.len) ?? "", 0) ?? break
+        let is_dir = byte(entries, a) == KIND_DIR
+        let name = entries.slice(a +% 1, a +% k) ?? ""
+        a = a +% k +% 1
+        if mem.eql(name, ".git") or
+            mem.eql(name, "node_modules") or
+            (rel.len == 0 and mem.eql(name, "target")) {
+            continue
+        }
+        if is_dir {
+            put(dirs, rel)?
+            put(dirs, name)?
+            dirs.push(0)?
+        } else {
+            put(files, rel)?
+            put(files, name)?
+            files.push(0)?
+            count +%= 1
+        }
+    }
+    Ok(count)
+}
+
+/// The entries of `path` (`d` or `f`, the name, NUL) into `out`; false when it cannot be listed.
+fn list_dir(env: &Env, path: []u8, out: &mut List(u8)) bool {
+    var d = match Dir.open(env.fs(), path) {
+        Ok(d) => d,
+        Err(_) => return false,
+    }
+    loop {
+        let e = match d.next() {
+            Ok(Some(e)) => e,
+            _ => break,
+        }
+        let kind: u8 = match e.kind() {
+            FileKind.Dir => KIND_DIR,
+            _ => KIND_FILE,
+        }
+        if out.push(kind).is_err() or
+            out.extend_from_slice(e.name()).is_err() or
+            out.push(0).is_err() {
+            break
+        }
+    }
+    let _ = d.close()
+    true
+}
+
+/// Whether `rel` is under `prefix` (the path itself or a path below it).
+fn under(rel: []u8, prefix: []u8) bool {
+    mem.starts_with(rel, prefix) and (rel.len == prefix.len or byte(rel, prefix.len) == 47)
+}
+
+/// The output, anything in a `node_modules` and a top-level `target/` are never inputs.
+fn never_input(rel: []u8, out: []u8) bool {
+    if under(rel, out) or under(rel, "target") or under(rel, "node_modules") { return true }
+    mem.index_of_slice(rel, "/node_modules/").is_some()
+}
+
+/// Whether one of the declared patterns names `rel`: the path itself, a directory above it, or a glob.
+fn selected(rel: []u8, pats: [][]u8) Abort!bool {
+    for pattern in pats {
+        var p = pattern
+        if mem.starts_with(p, "./") { p = p.slice(2, p.len) ?? p }
+        while p.len > 1 and mem.ends_with(p, "/") { p = p.slice(0, p.len -% 1) ?? p }
+        if under(rel, p) or embed_dir.glob_match(heap.page(), p, rel)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+test "a spec spells and parses back" {
+    defer var t = List(u8).init(heap.page())
+    spell(
+        Spec { dir: "/w", out: "dist", cmd: "bun run build", inputs: "src\n*.json", env: "MODE" },
+        &mut t,
+    )?
+    testing.expect(parse(&t).is_some())?
+    let s = parse(&t) ?? return Ok()
+    testing.expect(s.dir == "/w" and s.out == "dist" and s.cmd == "bun run build")?
+    testing.expect(s.inputs == "src\n*.json" and s.env == "MODE")?
+    testing.expect(parse("a\x00b").is_none())?
+}
+
+test "what is never an input, and what a pattern selects" {
+    testing.expect(never_input("dist/index.html", "dist"))?
+    testing.expect(never_input("node_modules/x/y.js", "dist"))?
+    testing.expect(never_input("a/node_modules/y.js", "dist"))?
+    testing.expect(not never_input("distro/a.txt", "dist"))?
+    testing.expect(selected("src/app.ts", &["src"])?)?
+    testing.expect(selected("index.html", &["*.html"])?)?
+    testing.expect(selected("src/a/b.ts", &["./src/"])?)?
+    testing.expect(not selected("public/a.png", &["src", "*.html"])?)?
+}

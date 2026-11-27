@@ -1,0 +1,151 @@
+// `http.every(period, tick)` runs a tick on the server's task until the server stops (a failing tick is reported
+// and the next one still comes); `web.tailscale_login(req)` reads `Tailscale-User-Login` from a loopback peer
+// (what `tailscale serve` is), and `http.Options.default().host(..).hosts(..)` adds to the allowed names.
+import std.collections.List
+import std.fiber
+import std.fiber.Scheduler
+import std.http
+import std.io.Stdout
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.sync.Atomic
+import std.sync.Channel
+import std.time.Duration
+import web
+
+const STACK: usize = 262144
+
+const App = struct {
+    pub ticks: Atomic(u32),
+
+    pub fn deinit(self: Self) void {
+        let App { ticks } = self
+        ticks.deinit()
+    }
+}
+
+const TickError = enum { Second }
+
+// Every tick counts; the second fails (printed to stderr), and the ticks go on.
+fn tick(app: &App) TickError!void {
+    if app.ticks.fetch_add(1, .AcqRel) == 1 { return Err(TickError.Second) }
+    Ok()
+}
+
+fn ticks(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    res.text(if app.ticks.load(.Acquire) >= 3 { "3+" } else { "fewer" })
+    Ok()
+}
+
+fn who(req: &http.Request, res: &mut http.Response) !void {
+    res.text(web.tailscale_login(req) ?? "nobody")
+    Ok()
+}
+
+const ROUTES = (http.get("/ticks", ticks), http.get("/who", who))
+
+// GETs `path` with `extra` header lines and Host `host`; the body of the answer (or its status line when not 200).
+fn get(env: &Env, addr: SocketAddr, path: []u8, host: []u8, extra: []u8, out: &mut List(u8)) !void {
+    var conn = fiber.connect(env.net(), addr)?
+    defer conn.close()
+    var req = List(u8).init(env.allocator())
+    defer req.deinit()
+    for part in [
+        "GET ",
+        path,
+        " HTTP/1.1\r\nHost: ",
+        host,
+        "\r\n",
+        extra,
+        "Connection: close\r\n\r\n",
+    ] {
+        req.extend_from_slice(part)?
+    }
+    conn.write_all(req.as_slice())?
+    var got = List(u8).init(env.allocator())
+    defer got.deinit()
+    var buf: [512]u8 = [0u8] ** 512
+    loop {
+        let n = conn.read(&mut buf).ok() ?? break
+        if n == 0 { break }
+        let all: []u8 = &buf
+        got.extend_from_slice(all.slice(0, n) ?? "")?
+    }
+    let text = got.as_slice()
+    out.clear()
+    if not mem.starts_with(u8, text, "HTTP/1.1 200") {
+        out.extend_from_slice(text.slice(0, 12) ?? text)?
+        return Ok()
+    }
+    let body_at = (mem.index_of_slice(u8, text, "\r\n\r\n") ?? text.len) +% 4
+    out.extend_from_slice(text.slice(body_at, text.len) ?? "")?
+    Ok()
+}
+
+fn steps(env: &Env, addr: SocketAddr, w: Stdout) !void {
+    var body = List(u8).init(env.allocator())
+    defer body.deinit()
+    // the ticks run on their own: wait (by count, not time) until three have come, one of them failing
+    var polls: u32 = 0
+    loop {
+        get(env, addr, "/ticks", "localhost", "", &mut body)?
+        if body.as_slice() == "3+" or polls == 100000 { break }
+        polls +%= 1
+    }
+    w.print("ticks: {}\n", body.as_slice())?
+    get(env, addr, "/who", "localhost", "Tailscale-User-Login: ada@example.com\r\n", &mut body)?
+    w.print("who (loopback): {}\n", body.as_slice())?
+    get(env, addr, "/who", "localhost", "", &mut body)?
+    w.print("who (no header): {}\n", body.as_slice())?
+    get(env, addr, "/who", "fridge.tail1234.ts.net", "", &mut body)?
+    w.print("host *.ts.net: {}\n", body.as_slice())?
+    get(env, addr, "/who", "pantry.example", "", &mut body)?
+    w.print("host from the setting: {}\n", body.as_slice())?
+    get(env, addr, "/who", "evil.example", "", &mut body)?
+    w.print("host evil.example: {}\n", body.as_slice())?
+    Ok()
+}
+
+fn run(env: &Env, w: Stdout) !void {
+    var stops = Channel(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    let setting: [1][]u8 = ["pantry.example"]
+    let opts = http.Options.default().host("*.ts.net").hosts(&setting)
+    var srv = http.Server.bind(env, "127.0.0.1:0", opts)?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    defer let app = App { ticks: Atomic(u32).init(0) }
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &app, &mut rx| () {
+        srv.run_with_task(&app, ROUTES, &mut rx, http.every(Duration.from_millis(1), tick))
+    })
+    let client = sched.spawn_or_defer(STACK, fn |env, addr, w, stop| () {
+        if steps(env, addr, w).is_err() { _ = w.print("steps failed\n") }
+        _ = stop.try_send(Signal.Terminate)
+    })
+    client.join()
+    server.join()
+    w.print("stopped\n")?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, out)
+    env.finish()
+    r
+}
+
+// expect-output:
+// ticks: 3+
+// who (loopback): ada@example.com
+// who (no header): nobody
+// host *.ts.net: nobody
+// host from the setting: nobody
+// host evil.example: HTTP/1.1 421
+// stopped

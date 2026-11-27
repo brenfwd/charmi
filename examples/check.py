@@ -437,7 +437,7 @@ APPLICATIONS = [
     # the bots: no bot, so no server is needed
     ("minecraft/bot", ["--bots", "0"], "bots: 0 ran",
      "bots: 0 ran, 0 failed; moves 0, chats sent 0 seen 0, blocks placed 0 broken 0, keep-alives 0"),
-    # std.web (docs/std/27-web-front-ends.md): serves on a free port, asks itself a few pages, stops
+    # web (pkg/web/docs/front-ends.md): serves on a free port, asks itself a few pages, stops
     ("web_spa", ["--check"], "web_spa: serving on 127.0.0.1:", "web_spa: check ok"),
 ]
 
