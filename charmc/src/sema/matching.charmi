@@ -61,6 +61,7 @@ import sema.state_say.say_u64
 import sema.state_say.say_variant_name
 import sema.state_say.take
 import sema.stmts
+import sema.stmts_let
 import sema.stmts_let.report_unused_result
 import sema.strs
 import sema.trycoalesce
@@ -724,7 +725,8 @@ fn let_else_value(
         if r.len > 0 and
             pat_irrefutable(ck, p) and
             (is_option(&ck.ts, mty) or is_result(&ck.ts, mty)) {
-            // `let x = opt else { .. }` is T0203 (its help names `let Some(x) = ..`); the names are then errors,
+            // `let x = opt else { .. }` through a reference (`unwrap_let_else` takes only a value) is T0203 (its help
+            // names `let Some(x) = ..`); the names are then errors,
             // not the option, so later uses of `x` are not T001s too.  The names are kept: the
             // `else` block's N0001 for one still says why.
             keep_names(&bc.pats, first, ls)?
@@ -791,7 +793,7 @@ fn let_else_block(
     let msg = take(ck)?
     let l = ck.ds.text("this block can finish")?
     let h = ck.ds.text(
-        "end it with `return ..`, `break` or `continue`; to go on with a fallback value instead, use a `match` (or `opt ?? default` for an option)",
+        "end it with `return ..`, `break` or `continue`; to go on with a fallback value instead, use `match r { Ok(v) => v, Err(_) => default }` (or `opt ?? default` for an option)",
     )?
     ps.error(ck, "T0205", msg, bsp, l, Some(h))?
     expr.err_expr(&mut ck.hir, bsp)
@@ -852,27 +854,12 @@ pub fn else_narrowing(
 }
 
 @recursive(max_depth = 1024)
-fn check_match_in(
+fn prepare_match_scrut(
     ck: &mut Checker,
     bc: &mut BodyChecker,
-    e: NodeId,
-    expected: ?TypeId,
-    alt_opt: ?TypeId,
-    test_result: ?TypeId,
+    m: ast.Match,
     ls: &mut MatchLists,
 ) Abort!ExprId {
-    enter_nesting(ck, expr.node_span(ck, e))?
-    defer leave_nesting(ck)
-    let espan = ck.ast.span(e)?
-    let m = match ck.ast.get(e) {
-        Some(n) => match n.kind {
-            Kind.Match(m) => m,
-            _ => return Err(Abort.Internal),
-        },
-        None => return Err(Abort.Internal),
-    }
-    let match_span = kw_span(espan, 5)
-    ls.origin = m.origin
     var scrut = match (ls.let_scrut, ls.let_ann) {
         (Some(s), _) => s,  // `let S { a, b } = r`
         (None, Some(a)) => rc.expr_to(ck, bc, m.scrutinee.i, a)?,  // `let P: T = e else`
@@ -906,7 +893,76 @@ fn check_match_in(
     if not is_err(ps.ety(ck, scrut)) and arms_have_str_pat(ck, m.arms)? {
         scrut = strs.owned_view(ck, bc, scrut)?  // `match owned { "GET" => .. }` matches `owned.as_str()`
     }
+    Ok(scrut)
+}
+
+fn check_error_match_arms(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    arms: ast.Range,
+    expected: ?TypeId,
+    espan: Span,
+    scrut: ExprId,
+    sty: TypeId,
+) Abort!ExprId {
+    var k: u32 = 0
+    while k < arms.len {
+        let arm = *ck.ast.list(arms).get(k as usize)?
+        k +%= 1
+        let (pat, body) = arm_parts(&ck.ast, arm)?
+        let saved = ps.push_scope(ck, bc)?
+        pattern.bind_error_names(ck, bc, pat)?
+        // Against the expected type: `Ok(v)` arms report no T0002.
+        let _ = check_arm_body(ck, bc, body, expected, None)?
+        ps.pop_scope(&mut bc.scopes, saved)
+    }
+    if is_never(sty) { return Ok(scrut) }  // the scrutinee diverges, so does the match
+    expr.err_expr(&mut ck.hir, espan)
+}
+
+fn deref_match_scrut(ck: &mut Checker, scrut: ExprId, sty: TypeId) Abort!(ExprId, TypeId, Mode) {
+    if not (ck.ts.kind(sty) is Ty.Ref(_)) { return Ok((scrut, sty, Mode.Value)) }
+    // Matching through a reference binds references.
+    var mut_ = true
+    var cur = scrut
+    loop {
+        let Ty.Ref(p) = ck.ts.kind(ps.ety(ck, cur)) else { break }
+        if not p.mut_ { mut_ = false }
+        let csp = ps.espan(ck, cur)
+        cur = ck.hir.add_expr(p.to, csp, hir.HExprKind.Deref(hir.HDeref {
+            base: cur,
+            raw_owned: false
+        }))?
+    }
+    // T0602 "cannot match mutably through" needs the `unique_reason`.
+    let mode = if mut_ { Mode.Mut } else { Mode.Ref }
+    Ok((cur, ps.ety(ck, cur), mode))
+}
+
+fn check_match_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+    ls: &mut MatchLists,
+) Abort!ExprId {
+    enter_nesting(ck, expr.node_span(ck, e))?
+    defer leave_nesting(ck)
+    let espan = ck.ast.span(e)?
+    let m = match ck.ast.get(e) {
+        Some(n) => match n.kind {
+            Kind.Match(m) => m,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let match_span = kw_span(espan, 5)
+    ls.origin = m.origin
+    let scrut = prepare_match_scrut(ck, bc, m, ls)?
     let sty = ps.ety(ck, scrut)
+    if m.origin == 3 { stmts_let.unwrap_let_else(ck, m.arms, sty)? }  // `let x = r else |e| { .. }`
     if is_err(sty) and get_prechecking(ck) > 0 and m.arms.len > 0 {
         return unknown_match(ck, bc, m.arms, scrut, expected, espan, ERR)
     }
@@ -917,41 +973,9 @@ fn check_match_in(
         return unknown_match(ck, bc, m.arms, scrut, expected, espan, part)
     }
     if is_err(sty) or is_never(sty) {
-        var k: u32 = 0
-        while k < m.arms.len {
-            let arm = *ck.ast.list(m.arms).get(k as usize)?
-            k +%= 1
-            let (pat, body) = arm_parts(&ck.ast, arm)?
-            let saved = ps.push_scope(ck, bc)?
-            pattern.bind_error_names(ck, bc, pat)?
-            // Against the expected type: `Ok(v)` arms report no T0002.
-            let _ = check_arm_body(ck, bc, body, expected, None)?
-            ps.pop_scope(&mut bc.scopes, saved)
-        }
-        if is_never(sty) { return Ok(scrut) }  // the scrutinee diverges, so does the match
-        return expr.err_expr(&mut ck.hir, espan)
+        return check_error_match_arms(ck, bc, m.arms, expected, espan, scrut, sty)
     }
-    var mode = Mode.Value
-    var matched = scrut
-    var mty = sty
-    if ck.ts.kind(mty) is Ty.Ref(_) {
-        // Matching through a reference binds references.
-        var mut_ = true
-        var cur = scrut
-        loop {
-            let Ty.Ref(p) = ck.ts.kind(ps.ety(ck, cur)) else { break }
-            if not p.mut_ { mut_ = false }
-            let csp = ps.espan(ck, cur)
-            cur = ck.hir.add_expr(p.to, csp, hir.HExprKind.Deref(hir.HDeref {
-                base: cur,
-                raw_owned: false
-            }))?
-        }
-        // T0602 "cannot match mutably through" needs the `unique_reason`.
-        matched = cur
-        mty = ps.ety(ck, cur)
-        mode = if mut_ { Mode.Mut } else { Mode.Ref }
-    }
+    let (matched, mty, mode) = deref_match_scrut(ck, scrut, sty)?
     let target_k = target_enum_value(ck, scrut)
     var arm_ids = List(NodeId).init(ck.alloc)
     let copied = oom(arm_ids.extend_from_slice(ck.ast.list(m.arms)))

@@ -35,7 +35,7 @@ description: >-
    confined to the table in `tools/coord/lane_class.py`: diagnostics, lsp, fmt, tools, CLI, tests, or a small sema
    change outside the type-system core) lands the same way after `./ci.sh --quick --affected` too; the class comes
    from the diff alone.  A **gated** lane enters the queue at
-   once (`add` runs no smoke; `--smoke` opts in) and lands in a batch of up to 4 after the full gate.  A
+   once (`add` runs no smoke; `--smoke` opts in) and lands in a batch of up to 4 after the fast gate (bootstrap; master-ci runs the full tier).  A
    conflict, a red check, an eviction or a revert logs `NEEDS-AUTHOR <lane> ...` and holds the lane: you (or a fresh
    agent) fix it, rebase, push, and the queue retries it.  You do not gate it yourself, wait for it, or merge
    anything.  Never run `./ci.sh --quick` first, and never amend or edit a branch that is in the queue: a follow-up
