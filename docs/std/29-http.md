@@ -19,7 +19,10 @@ pub fn main(env: Env) !void {
 ```
 
 * Routes: `http.get` / `post` / `put` / `patch` / `delete` / `any(pattern, handler)`.  A pattern is literal
-  segments, `{name}` (`req.param("name")`) and a final `{*rest}`.
+  segments, `{name}` (`req.param("name")`, or `req.param_as(i64, "id")?` for a typed parse with 400 on
+  invalid/missing values) and a final `{*rest}`.
+* Responses: `res.json(&val)` infers the type (including `orm.Rows(T)` and `orm.OneRow(T)`, answering 404 when an
+  `OneRow` is empty); `res.json_or_404(&opt)` answers with JSON or 404 for `?T` and `orm.OneRow(T)`.
 * Handlers: `fn(req, res) E!void`, or with the server's state first, `fn(state: &S, req, res)`
   (`http.serve_with(&env, addr, &state, routes)`).  The error picks the status: `HttpError`, or any error type
   with `http_status()`; 500 otherwise.
