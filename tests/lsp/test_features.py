@@ -2929,7 +2929,7 @@ class FiberFeatureTest(unittest.TestCase):
         labels = self.complete("        fiber.yield_now()\n", "        fiber.\n        fiber.yield_now()\n",
                                "        fiber.", 10)
         for name in ("Scheduler", "JoinHandle", "Conn", "Listener", "Inbox", "InboxSender", "InboxReceiver",
-                     "SpawnError", "InitError", "spawn", "yield_now", "sleep", "wait_readable", "wait_writable",
+                     "SpawnError", "InitError", "spawn", "yield_now", "sleep", "wait_readable", "wait_writable", "wait_writable_timeout", "Stream", "connect_rfcomm",
                      "connect", "send", "lock", "select", "Selected"):
             self.assertIn(name, labels)
         for hidden in ("switch", "tls_slot", "Context", "State", "drive", "park"):
