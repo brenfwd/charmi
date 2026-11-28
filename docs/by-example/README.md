@@ -21,7 +21,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 
 ## Options and errors
 
-10. [Options](10-options.md)
+10. [Options](10-options.md) (`?`, `??`, `ok_or`)
 11. [Errors](11-errors.md)
 12. [Error sets and lifting](12-error-sets-and-lifting.md)
 13. [Guards and let-else](13-guards-and-let-else.md)
