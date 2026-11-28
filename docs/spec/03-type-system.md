@@ -9,12 +9,14 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
 | `bool` | `true`, `false` |
 | `i8 i16 i32 i64 i128`, `u8 ... u128` | two's complement |
 | `isize`, `usize` | 64 bits on every target, wasm32 included (at least the pointer width) |
-| `f32`, `f64` | IEEE 754 |
+| `f32`, `f64` | strict IEEE 754 (see below) |
 | `void` | zero-sized unit, value `{}` |
 | `never` | type of `return`, `break`, `abort()`; coerces to anything |
 | `type` | comptime-only; values are types |
 | `comptime_int`, `comptime_float` | arbitrary precision, comptime-only |
 | `Range(T, lo, hi)` | integer `T` statically known to lie in `[lo, hi)`; see section 5 |
+
+**Strict floats.** `f32` and `f64` arithmetic (`+ - * /`, `%`, comparisons, conversions, and the vector forms) is IEEE 754 binary32/binary64 on every target (x86-64, aarch64, wasm32), rounded to nearest-even, and the result is the same bits on all of them. charmc never fuses, reassociates or widens: `x * y + z` is a multiply and an add, each rounded, never an FMA, whatever the optimization level or CPU features (no `fmuladd`, no `contract` or other fast-math flag in the IR; x86-64 uses SSE2 and never x87). The one way to fuse is the explicit `std.math.float.fma(x, y, z)` / `fma_f32` and the vector method `v.fma(b, c)`, which round once. A port that must match another program bit for bit (a game's world generator) can rely on this.
 
 ### Compound types
 
