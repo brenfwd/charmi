@@ -89,7 +89,7 @@ class CodeTableTests(unittest.TestCase):
 class CodeMappingTests(unittest.TestCase):
     """tools/codes/mapping.tsv (docs/proposals/w23-error-codes.md): columns old, new, name, block, severity, kind,
     summary.  `move` and `merge` rows rename an existing code (several `merge` rows share their new code);
-    `split` rows are codes a later lane carves out of their `old` code."""
+    `split` rows are codes a later lane carves out of their `old` code; `new` rows (old `-`) are codes born after the table was made."""
 
     def test_rows_are_well_formed(self) -> None:
         blocks = {b for b, _ in read_tsv(BLOCKS)}
@@ -101,7 +101,7 @@ class CodeMappingTests(unittest.TestCase):
             self.assertEqual(new[:3], block, row)
             self.assertIn(block, blocks, row)
             self.assertIn(severity, ("error", "warning"), row)
-            self.assertIn(kind, ("move", "merge", "split"), row)
+            self.assertIn(kind, ("move", "merge", "split", "new"), row)
             self.assertTrue(summary.strip(), row)
 
     def test_registry_is_the_mapping(self) -> None:
