@@ -14,6 +14,7 @@ import checkers.borrow_fn.clear_local
 import checkers.borrow_fn.contents_loan
 import checkers.borrow_fn.escape.call_fabricates
 import checkers.borrow_fn.escape.callee_summary
+import checkers.borrow_fn.escape.closure_env_mask
 import checkers.borrow_fn.escape.escape_behind
 import checkers.borrow_fn.escape.escape_loans
 import checkers.borrow_fn.escape.escape_untracked
@@ -22,6 +23,7 @@ import checkers.borrow_fn.escape.hands_off
 import checkers.borrow_fn.escape.is_param_loan
 import checkers.borrow_fn.escape.note_call_laundering
 import checkers.borrow_fn.escape.note_moving_cast
+import checkers.borrow_fn.escape.note_stored_except
 import checkers.borrow_fn.escape.note_stored_into
 import checkers.borrow_fn.escape.outside_holders
 import checkers.borrow_fn.escape.reads_into_byte_ptr
@@ -73,6 +75,7 @@ import sema.types.Ty
 import sema.types.Types
 import sema.types_kind.contains_mut_ref
 import sema.types_kind.contains_ref
+import sema.types_preds.closure_info
 import std.collections.List
 import std.collections.Set
 import std.mem.Allocator
@@ -619,14 +622,38 @@ fn kill_deref_loans(k: &Fc, h: &mut List(u64), local: cir.LocalId) void {
     h.truncate(w)
 }
 
-/// `rv` reads a value through the address of a module-level `const`
-/// (`Fc.const_ptrs`): everything reachable from a `const` is static.
-fn reads_const(k: &Fc, c: &Cir, rv: &Rvalue) bool {
-    let p = match *rv {
-        Rvalue.Use(u) => op_place(u.operand) ?? return false,
-        _ => return false,
+/// `op` is a constant static/bytes address or a local holding only one (`Fc.const_ptrs`).
+fn is_const_ptr_op(k: &Fc, c: &Cir, op: Operand) bool {
+    match op {
+        Operand.Const(cid) => match c.konst(cid) {
+            Some(kc) => match kc.value {
+                cir.ConstValue.Bytes(_) => true,
+                cir.ConstValue.Static(_) => true,
+                _ => false,
+            },
+            None => false,
+        },
+        _ => match op_place(op) {
+            Some(p) => p.proj.len == 0 and shas(&k.const_ptrs, p.local.raw()),
+            None => false,
+        },
     }
-    c.has_deref(p) and shas(&k.const_ptrs, p.local.raw())
+}
+
+/// `rv` reads a value through the address of a module-level `const`
+/// (`Fc.const_ptrs`), or builds a slice or element reference from a `const`
+/// address (`make_slice const b'...'`, `index_ref const ...`): everything
+/// reachable from a `const` is static.
+fn reads_const(k: &Fc, c: &Cir, rv: &Rvalue) bool {
+    match *rv {
+        Rvalue.Use(u) => match op_place(u.operand) {
+            Some(p) => c.has_deref(p) and shas(&k.const_ptrs, p.local.raw()),
+            None => false,
+        },
+        Rvalue.MakeSlice(m) => is_const_ptr_op(k, c, m.ptr),
+        Rvalue.IndexRef(x) => is_const_ptr_op(k, c, x.ptr),
+        _ => false,
+    }
 }
 
 pub fn transfer_holds(
@@ -752,6 +779,7 @@ pub fn transfer_holds(
             // Before `call_stores`: the arguments' targets as the caller passed them.
             if sum is Some(sm) { exchange_moved(k, c, ts, h, &call, sm.moves)? }
             call_stores(k, c, ts, h, &call, sum, &arg_loans)?
+            group_keeps_loans(k, c, ts, h, &call)?
             if call.dest is Some(d) {
                 write_holds(k, c, ts, h, d, &new)?
                 if d.proj.len == 0 { kill_deref_loans(k, h, d.local) }
@@ -1198,6 +1226,50 @@ fn call_stores(
     Ok()
 }
 
+/// True for a scoped thread or fiber spawn that hands back no handle (`thread.Group.spawn`, `fiber.Group.spawn`):
+/// the receiver keeps the thread.
+fn spawns_into_receiver(c: &Cir, call: &cir.Call) bool {
+    match call.callee {
+        Callee.Fn(fid) => match c.func(fid) {
+            Some(g) => (c.eq(g.thread_spawn, "scoped") or c.eq(g.thread_spawn, "fiber")) and
+                g.ret == types.VOID,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// A scoped spawn into its receiver (`g.spawn(f)` on a `thread.Group`) keeps the closure's loans in the receiver's
+/// targets, as a store into `*g` would: what the thread borrows stays borrowed until the group is consumed
+/// (`join`), and a group reached through a parameter carries them outside, where a loan of this frame may not go.
+fn group_keeps_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    call: &cir.Call,
+) Abort!void {
+    if not spawns_into_receiver(c, call) { return Ok() }
+    let args = c.op_list(call.args)
+    let receiver = op_place(*(args.get(0) ?? return Ok())) ?? return Ok()
+    defer var kept = List(LoanId).init(k.alloc)
+    for a in args {
+        if op_place(a).is_none() { continue }
+        let aty = otype(k, c, ts, a)?
+        if closure_info(ts, aty).is_none() { continue }
+        operand_loans(k, c, ts, &h, a, &mut kept)?
+    }
+    if kept.len() == 0 { return Ok() }
+    if not k.summarizing {
+        for sl in kept.as_slice() { sadd_loan(&mut k.group_loans, sl)? }
+    }
+    defer var targets = List(LoanId).init(k.alloc)
+    defer var outside = List(Holder).init(k.alloc)
+    let skip = if k.summarizing { closure_env_mask(k, c, ts)? } else { 0 }
+    // A group reached through a parameter: the summary says which parameters' loans the thread keeps behind it.
+    keep_behind(k, c, ts, h, receiver, &kept, skip, &mut targets, &mut outside)
+}
+
 fn sl_place(k: &Fc, sl: LoanId) Abort!Place { Ok(loan(k, sl)?.place) }
 
 fn is_dyn(ts: &Types, t: TypeId) bool {
@@ -1329,11 +1401,21 @@ fn call_stores_in(
         while ti < s.tmp.len() {
             let tl = s.tmp[ti]
             ti +%= 1
+            if not arg_reaches_target(k, c, ts, aty, tl)? { continue }
             store_into(k, c, ts, h, call, s, aty, dyn_arg, tl)?
         }
         for sl in s.stored.as_slice() { add_hold(h, holder(ap.local), sl)? }
     }
     Ok()
+}
+
+// `tl`, a loan the argument holds, is memory the callee can write through it: one its type `aty` can point into.
+// A loan the argument only views through (`name: []u8` of a struct borrowing a parsed command line) is not a
+// target: the callee cannot store a reference there.
+fn arg_reaches_target(k: &mut Fc, c: &Cir, ts: &mut Types, aty: TypeId, tl: LoanId) Abort!bool {
+    if is_ext(k, tl) { return Ok(true) }
+    let tty = ptype(k, c, ts, loan(k, tl)?.place)?
+    point_into(k, ts, aty, tty, true, true)
 }
 
 /// `out`: the kept loans of `arg_loans` the callee may store in memory argument
@@ -1382,6 +1464,8 @@ fn store_summarized(
     sm: &Summary,
     s: &mut Stores,
 ) Abort!void {
+    // A group spawn keeps its closure's loans itself (`group_keeps_loans`): its summary would only repeat them.
+    if spawns_into_receiver(c, call) { return Ok() }
     let sources = stored_into(sm, here)
     if sources == 0 { return Ok() }
     s.forced.clear()
@@ -1396,26 +1480,44 @@ fn store_summarized(
         sunion_loan(&mut s.forced, &s.hidden)?
     }
     if s.forced.len() == 0 { return Ok() }
-    s.targets.clear()
-    held(&h, holder(ap.local), &mut s.targets)?
-    if k.summarizing and s.targets.len() == 0 { escape_loans(k, h, &s.forced)? }
-    for tl in s.targets.as_slice() {
+    keep_behind(k, c, ts, h, ap, &s.forced, 0, &mut s.targets, &mut s.outside)?
+    for sl in s.forced.as_slice() { add_hold(h, holder(ap.local), sl)? }
+    Ok()
+}
+
+/// The memory `ap` points at now holds `kept` (a store through `ap`, or a thread spawned into the group `ap` names).
+/// A target outside this frame carries them out, and a summary records which parameters (but those in `skip`)
+/// they came from, so a caller replays the store into its own argument.  `targets`, `outside`: scratch lists.
+fn keep_behind(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    ap: Place,
+    kept: []LoanId,
+    skip: u64,
+    targets: &mut List(LoanId),
+    outside: &mut List(Holder),
+) Abort!void {
+    targets.clear()
+    held(&h, holder(ap.local), targets)?
+    if k.summarizing and targets.len() == 0 { escape_loans(k, h, kept)? }
+    for tl in targets.as_slice() {
         let tloan = loan(k, tl)?
         if tloan.external() {
-            outside_holders(k, c, ts, &h, &[tl], &mut s.outside)?
-            for sl in s.forced.as_slice() { hold_in(h, &s.outside, sl)? }
-            note_stored_into(k, c, ts, &h, &[tl], &s.forced)?
+            outside_holders(k, c, ts, &h, &[tl], outside)?
+            for sl in kept { hold_in(h, &outside, sl)? }
+            note_stored_except(k, c, ts, &h, &[tl], kept, skip)?
             continue
         }
         if k.summarizing and stores_outside(k, c, &h, &[tl])? {
-            escape_behind(k, c, ts, h, &[tl], &s.forced)?
-            note_stored_into(k, c, ts, &h, &[tl], &s.forced)?
+            escape_behind(k, c, ts, h, &[tl], kept)?
+            note_stored_except(k, c, ts, &h, &[tl], kept, skip)?
         }
-        for sl in s.forced.as_slice() {
+        for sl in kept {
             if sl != tl { hold_stored(k, c, ts, h, tloan.place, sl)? }
         }
     }
-    for sl in s.forced.as_slice() { add_hold(h, holder(ap.local), sl)? }
     Ok()
 }
 

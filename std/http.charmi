@@ -22,7 +22,8 @@
 // Concurrency: one fiber per connection (std.fiber), so a handler is plain blocking code and a handler that waits
 // (a long poll, a Server-Sent Events stream) parks only its own connection.  State shared by handlers is `&S`:
 // mutate it through `fiber.lock` / atomics.  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live
-// requests finish; `Server` is the same machinery on a scheduler and stop inbox of your own.
+// requests finish, and notify systemd (`service.ready` after binding, `service.stopping` on shutdown; a no-op
+// outside systemd); `Server` is the same machinery on a scheduler and stop inbox of your own.
 //
 // The client: `http.fetch(&env, "https://host/path", http.Fetch { method: "POST", headers: ..., body: ... })`
 // over TCP or TLS (system roots), parking on a fiber or blocking off one.  A URL someone else supplied goes under
@@ -30,6 +31,7 @@
 // a self-signed device is trusted by its certificate's SHA-256: `http.Fetch { pin: Some(http.Pin.cert_sha256(...)?) }`.
 
 pub import std.http.client
+pub import std.http.cookie
 pub import std.http.parse
 pub import std.http.server
 pub import std.http.status
@@ -40,15 +42,19 @@ import std.env.Env
 import std.fiber
 import std.fiber.Inbox
 import std.fiber.Scheduler
+import std.http.guard as route_guard
 import std.net
 import std.net.policy
 import std.os.signal
 import std.os.signal.Signal
+import std.service
 import std.testing
 import std.time.Duration
 
 pub const Request = server.Request
 pub const Response = server.Response
+pub const Cookie = cookie.Cookie
+pub const SameSite = cookie.SameSite
 pub const Sse = server.Sse
 pub const Stop = server.Stop
 pub const StreamError = server.StreamError
@@ -83,26 +89,6 @@ pub fn tasks(comptime Ts: type, ts: Ts) impl fn(task.TasksState(Ts), Stop) void 
     fn |ts| (state, stop) { task.run_from(Ts, &ts, 0, task.TasksState(Ts), state, stop) }
 }
 
-/// The Tailscale login (`ada@example.com`) of the person a request came from, when `tailscale serve` proxied it:
-/// its `Tailscale-User-Login` header, trusted only when the connection comes from this machine (a loopback peer,
-/// where `tailscale serve` connects from).  Otherwise None, and also for an empty header.
-///
-/// The threat model: `tailscale serve` sets the header from the tailnet's identity (and drops one the client
-/// sent), so a request it forwards names its sender truthfully.  Any other client can send the header too: a
-/// request straight to the server's port over the network gets None, whatever it claims.  Trusting loopback means
-/// trusting every process on this machine (another local proxy, a local user's curl) as much as `tailscale
-/// serve`; listen on 127.0.0.1 so the only way in from the network is through it.
-pub fn tailscale_login(req: &Request) ?[]u8 {
-    let peer = req.peer() ?? return None
-    login_from(&peer, req.header("tailscale-user-login"))
-}
-
-// `tailscale_login`'s rule: the header, if any and not empty, from a loopback peer only.
-fn login_from(peer: &net.SocketAddr, header: ?[]u8) ?[]u8 {
-    if not peer.is_loopback() { return None }
-    let login = header ?? return None
-    if login.len == 0 { None } else { Some(login) }
-}
 pub const HttpError = server.HttpError
 pub const Limits = parse.Limits
 pub const Fetch = client.Fetch
@@ -147,6 +133,16 @@ pub fn delete(comptime H: type, comptime pattern: []u8, comptime handler: H) ser
 /// A route for every method.
 pub fn any(comptime H: type, comptime pattern: []u8, comptime handler: H) server.Route(H) {
     server.route("*", pattern, handler)
+}
+
+/// Wraps a route or arbitrarily nested tuple of routes with a comptime guard function `check`.
+pub fn guard(
+    comptime C: type,
+    comptime R: type,
+    comptime check: C,
+    comptime routes: R,
+) route_guard.Guarded(C, R) {
+    route_guard.guard(check, routes)
 }
 
 /// Serves `routes` on `addr` until SIGINT or SIGTERM (handlers take no state).
@@ -208,6 +204,8 @@ pub fn serve_with_options(
     let (_, rx) = signals.split()  // the signal listener sends; this end only receives
     defer var stops = rx
     defer let sched = Scheduler.init(env.allocator(), env.clock())?
+    service.ready(env)
+    defer service.stopping(env)
     // the accept loop serves a connection itself when no fiber is free, so it gets a connection's stack
     let h = sched.spawn_or_defer(server.CONN_STACK, fn |&mut srv, &mut stops, state, task| () {
         srv.run_with_task(state, routes, &mut stops, task)
@@ -250,16 +248,4 @@ test "a handler's inferred error set keeps the HttpError statuses; other errors 
     testing.expect(status.status_of(@type_of(t), &t) == 500)?
     let h = HttpError.TooManyRequests
     testing.expect(status.status_of(HttpError, &h) == 429)?
-}
-
-test "tailscale_login trusts the header only from a loopback peer" {
-    let local = net.SocketAddr.parse("127.0.0.1:50123") ?? return Err(testing.fail("no address"))
-    let local6 = net.SocketAddr.parse("[::1]:50123") ?? return Err(testing.fail("no address"))
-    let remote = net.SocketAddr.parse("100.101.102.103:50123")
-        ?? return Err(testing.fail("no address"))
-    testing.expect_eq(?[]u8, Some("ada@example.com"), login_from(&local, Some("ada@example.com")))?
-    testing.expect_eq(?[]u8, Some("ada@example.com"), login_from(&local6, Some("ada@example.com")))?
-    testing.expect_eq(?[]u8, None, login_from(&remote, Some("ada@example.com")))?
-    testing.expect_eq(?[]u8, None, login_from(&local, None))?
-    testing.expect_eq(?[]u8, None, login_from(&local, Some("")))?
 }

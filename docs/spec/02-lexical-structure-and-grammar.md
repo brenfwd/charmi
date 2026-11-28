@@ -4,7 +4,7 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
 
 ### Tokens
 
-- **Comments:** `//` to end of line; `///` doc comments attach to the next item (Markdown; a ```` ``` ```` or ```` ```charmi ```` block in one is an example that `charmi test` runs as a test of the module; `charmi doc` renders them). No block comments.
+- **Comments:** `//` to end of line; `///` doc comments attach to the next item (Markdown; a ```` ``` ```` or ```` ```charmi ```` block in one is an example that `charmi test` runs as a test of the module; `charmi doc` renders them). No block comments. Inside a macro brace group (6.4), a `//` right after a non-space byte is text, not a comment: `https://x.org`.
 - **`@doc("text")`**: `///` lines are sugar for this attribute. It documents the declaration after it (an item, a field, an enum variant or an interface member) exactly as a `///` comment does; a declaration's doc is all its `///` runs and `@doc` arguments joined with a newline in source order, and hover, `charmi doc`, doc tests and `f.doc` read that one text. The argument is one string literal (`S0001` otherwise; a `@doc` with no declaration after it is `S0001`, one before a type expression `T0701`). A macro emits docs with it, splicing a computed text as a literal: `let d = meta.lit(text)` then `quote { @doc($d) pub const $n = struct { .. } }`. The formatter keeps whichever form was written.
 
   ```
@@ -150,7 +150,16 @@ let Some(conn) = pool.take() else { return Err(.Busy) }
 let LoginIn.Start(start) = login_in(pid, buf)? else { return Err(.Proto(.OutOfRange)) }
 for o in xs { let (Some(a), Some(b)) = o else { continue } .. }
 let Opened.Ok(c) = open(path) else |other| { other.close()  return }
+var f = File.open(fs, p) else |e| { if e.is(.NotFound) { return Ok(None) }  return Err(e) }
 ```
+
+- **A result or an option, one name.**  When `P` is one name (`x`, or `_`) and `e` is an `E!T` or a `?T` value,
+  the `let` unwraps it: `let x = e else |err| { .. }` is `let Ok(x) = e else |other| { let .Err(err) = other  .. }`,
+  so `x` is the `T` and `err` the `E` (Zig's `catch |err|`); for an option it is `let Some(x) = e else { .. }`, and
+  `|err|` there is T0203 (`None` carries no error).  `return Err(err)` in the block lifts as `?` does (5.1).
+  `var x = e else ..` declares a mutable `x`; it is the `let` of the pattern `var x`.  Without `|err|` the error is
+  dropped, so a linear one is L0005.  The built-in lint `manual-let-else` (pedantic) rewrites the `match` this
+  replaces.  Through a reference (`let x = &opt else`) the one name still matches every value (T0203).
 
 - **Meaning.**  `let P = e else { X }` is `let (a, b) = match e { P => (a, b), _ => X }` for the names `a, b` that `P`
   binds (one name: no tuple; none: just the test), so patterns, ownership and borrows are the `match`'s: a pattern that

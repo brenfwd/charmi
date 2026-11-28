@@ -499,7 +499,7 @@ scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 
 
 # fmt_check: `charmc fmt --check` over the formatted trees (phase 5.2,
 # D-311; charmc's formatter since D-1418, the charmc-only files included).
-FMT_TREES="std examples tests/run tests/reject tests/test tests/fmt charmc docs/by-example"
+FMT_TREES="std pkg examples tests/run tests/reject tests/test tests/fmt charmc docs/by-example"
 fmt_check() {
     # charmc's formatter (D-1418): HEAD's charmc, the wasm route's ($CHARMC) or, in the
     # charmc-only tier, the charmc-build stage's once it has finished.
@@ -722,6 +722,8 @@ if [ -n "$charmc_only" ]; then
 elif [ -n "$quick" ]; then
     maybe_start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
     maybe_start std "std -O0" "$CHARMC" test std
+    # The first-party packages' own `test` blocks (pkg/, D-XXXX packages).
+    maybe_start pkg "pkg -O0" "$CHARMC" test pkg/web
     # Phase 8a (D-479): only whether the pinned LLVM is there (a skip passes).
     maybe_start llvm "llvm --check" sh tools/ci_llvm.sh --quick
     if [ -n "$smoke" ]; then
@@ -771,6 +773,7 @@ else
     maybe_start static "static (LLVM-libc)" static_stage
     maybe_start std "std -O0" "$CHARMC" test std
     maybe_start std_opt "std -O2 -g" "$CHARMC" test std -O2 -g
+    maybe_start pkg "pkg -O0" "$CHARMC" test pkg/web
     maybe_start examples "examples" uv run python examples/check.py
     # Phase 6.1 (decisions D-409, D-422): examples/minecraft driven by its
     # independent Python client and fuzzer (tests/minecraft); the server is

@@ -1,0 +1,274 @@
+// std.db.orm.json_check: compile-time verification of SQLite `json_object(..)` and `json_group_array(..)`
+// result columns against the target Charmi struct or `List(T)` (std.db.orm).
+
+import std.collections.List
+import std.db.orm
+import std.db.orm.core
+import std.db.orm.core.JsonKind
+import std.db.orm.core.Kind
+import std.db.orm.fields
+import std.meta
+import std.meta.text
+import std.str.String
+
+/// `B` decodes JSON as raw text (`String` or `[]u8`), so any JSON shape fits.
+fn is_raw_text(comptime B: type) bool { comptime { B == String or B == []u8 } }
+
+/// `B` is a `List(E)` (`E != u8`) that decodes a JSON array.
+fn is_json_list(comptime B: type) bool {
+    comptime { B.kind_of == .Struct and B != String and B != List(u8) and B.has("as_slice") }
+}
+
+/// `name` is one of `names` (each delimited by spaces).
+fn listed(comptime names: []u8, comptime name: []u8) bool {
+    comptime {
+        let w = core.cat(" ", name, " ")
+        if w.len > names.len { return false }
+        var i: usize = 0
+        while i + w.len <= names.len {
+            var ok = true
+            var j: usize = 0
+            while j < w.len {
+                if names[i + j] != w[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok { return true }
+            i += 1
+        }
+        false
+    }
+}
+
+/// The type of field `key` on `Base(T)` when it is a struct (else `String`, skipped by raw-text checks).
+pub fn JsonFieldType(comptime T: type, comptime key: []u8) type {
+    comptime {
+        let B = orm.Base(T)
+        if B.kind_of == .Struct and not is_raw_text(B) and not is_json_list(B) and B != List(u8) {
+            for f in B.fields { if f.name == key { return f.ty } }
+        }
+        String
+    }
+}
+
+/// The element type of a `List(E)` (`B` is a comptime type parameter so `B.as_slice` resolves).
+fn list_elem(comptime B: type) type {
+    comptime if is_json_list(B) { @type_of(B.as_slice).result.child } else { String }
+}
+
+/// The element type of `Base(T)` when it is a `List(E)` (else `String`, skipped by raw-text checks).
+pub fn JsonElemType(comptime T: type) type { comptime list_elem(orm.Base(T)) }
+
+/// Checks that target type `T` can decode a `json_object(..)` with space-delimited `keys`.
+pub fn expect_json_object(comptime T: type, comptime col: []u8, comptime keys: []u8) void {
+    comptime {
+        let B = orm.Base(T)
+        if is_raw_text(B) { return }
+        if B.kind_of != .Struct or is_json_list(B) or B == List(u8) {
+            @compile_error_at(
+                @caller_span(),
+                core.cat(
+                    "`",
+                    col,
+                    core.cat("` is a `json_object(..)`, and `", text.name(T), "` is not a struct"),
+                ),
+                "decode it into a struct with matching fields, or `String` for raw JSON",
+            )
+        }
+        for f in B.fields {
+            if not orm.is_option(f.ty) and not listed(keys, f.name) {
+                @compile_error_at(
+                    f,
+                    core.cat(
+                        core.cat(
+                            "`",
+                            text.name(B),
+                            core.cat(".", f.name, "` is required, and `json_object(..)` for `"),
+                        ),
+                        col,
+                        core.cat("` has no key `", f.name, "`"),
+                    ),
+                    core.cat(
+                        "add `\"",
+                        f.name,
+                        "\", expr` to `json_object(..)`, or make the field `?T`",
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// Checks that `json_object(..)` key `key` (of SQL `kind`, `nullable`) matches field `key` on `Base(T)`.
+pub fn expect_json_field(
+    comptime T: type,
+    comptime col: []u8,
+    comptime key: []u8,
+    comptime kind: []u8,
+    comptime nullable: bool,
+) void {
+    comptime {
+        let B = orm.Base(T)
+        if is_raw_text(B) or B.kind_of != .Struct or is_json_list(B) or B == List(u8) { return }
+        for f in B.fields {
+            if f.name == key {
+                let FB = orm.Base(f.ty)
+                if not fields.fits_kind(FB, kind) {
+                    let (what, want) = fields.kind_hint(kind)
+                    @compile_error_at(
+                        f,
+                        core.cat(
+                            core.cat("`", text.name(B), core.cat(".", key, "` is `")),
+                            text.name(f.ty),
+                            core.cat("`, and `json_object`'s `", key, core.cat("` is ", what, "")),
+                        ),
+                        core.cat(
+                            "make the field `",
+                            want,
+                            if nullable { "` (or `?` of it)" } else { "`" },
+                        ),
+                    )
+                }
+                if nullable and not orm.is_option(f.ty) {
+                    @compile_error_at(
+                        f,
+                        core.cat(
+                            core.cat("`json_object`'s `", key, "` may be NULL, and `"),
+                            text.name(B),
+                            core.cat(".", key, "` is not optional"),
+                        ),
+                        core.cat("make it `?", text.name(f.ty), "`"),
+                    )
+                }
+                return
+            }
+        }
+        @compile_error_at(
+            @caller_span(),
+            core.cat(
+                core.cat("`json_object(..)` for `", col, core.cat("` has key `", key, "`, and `")),
+                text.name(B),
+                core.cat("` has no field `", key, "`"),
+            ),
+            core.cat("add `pub ", key, ": T` to the struct, or fix the key name"),
+        )
+    }
+}
+
+/// Checks that target type `T` can decode a `json_group_array(..)`.
+pub fn expect_json_array(comptime T: type, comptime col: []u8) void {
+    comptime {
+        let B = orm.Base(T)
+        if is_raw_text(B) { return }
+        if not is_json_list(B) {
+            @compile_error_at(
+                @caller_span(),
+                core.cat(
+                    "`",
+                    col,
+                    core.cat(
+                        "` is a `json_group_array(..)`, and `",
+                        text.name(T),
+                        "` is not a `List`",
+                    ),
+                ),
+                "decode it into `List(E)`, or `String` for raw JSON",
+            )
+        }
+    }
+}
+
+/// Checks that the element type of `List(E)` fits the `json_group_array(..)` element (`kind`, `nullable`).
+pub fn expect_json_elem(
+    comptime T: type,
+    comptime col: []u8,
+    comptime kind: []u8,
+    comptime nullable: bool,
+) void {
+    comptime {
+        let B = orm.Base(T)
+        if is_raw_text(B) or not is_json_list(B) { return }
+        let E = list_elem(B)
+        let EB = orm.Base(E)
+        if not fields.fits_kind(EB, kind) {
+            let (what, want) = fields.kind_hint(kind)
+            @compile_error_at(
+                @caller_span(),
+                core.cat(
+                    core.cat("`", col, "` is `json_group_array(..)` of "),
+                    what,
+                    core.cat(", and the list holds `", text.name(E), "`"),
+                ),
+                core.cat("use `List(", want, if nullable { ")` (or `?` of it)" } else { ")`" }),
+            )
+        }
+        if nullable and not orm.is_option(E) {
+            @compile_error_at(
+                @caller_span(),
+                core.cat(
+                    core.cat(
+                        "`",
+                        col,
+                        "` is `json_group_array(..)` whose elements may be NULL, and `",
+                    ),
+                    text.name(E),
+                    "` is not optional",
+                ),
+                core.cat("use `List(?", text.name(E), ")`"),
+            )
+        }
+    }
+}
+
+fn json_kind_text(k: Kind, bit: bool) []u8 {
+    if bit { return "Bit" }
+    match k {
+        .Int => "Int",
+        .Real => "Real",
+        .Text => "Text",
+        .Bool => "Bool",
+        .Blob => "Blob",
+        .Null | .Any => "Any",
+    }
+}
+
+/// Emits compile-time shape checks for `p.shapes[shape_id]` against `target` (a Charmi type expression).
+/// Names resolve in `std.db.orm` (where `json_check` is imported).
+pub fn shape_checks(p: &core.Parser, shape_id: usize, target: Tokens, col: []u8) Tokens {
+    let sh = p.shapes[shape_id]
+    let col_lit = meta.lit(col)
+    if sh.kind == JsonKind.Array {
+        let e = p.shape_fields[sh.first]
+        let k = meta.lit(json_kind_text(e.kind, e.bit))
+        let nl = meta.lit(e.nullable)
+        var out = quote {
+            comptime { json_check.expect_json_array($target, $col_lit) }
+            comptime { json_check.expect_json_elem($target, $col_lit, $k, $nl) }
+        }
+        if e.shape is Some(sub) {
+            out = out.concat(shape_checks(p, sub, quote { json_check.JsonElemType($target) }, col))
+        }
+        return out
+    }
+    var keys: []u8 = " "
+    for i in sh.first..sh.first + sh.count { keys = core.cat(keys, p.shape_fields[i].name, " ") }
+    let keys_lit = meta.lit(keys)
+    var out = quote { comptime { json_check.expect_json_object($target, $col_lit, $keys_lit) } }
+    for i in sh.first..sh.first + sh.count {
+        let f = p.shape_fields[i]
+        let key_lit = meta.lit(f.name)
+        let k = meta.lit(json_kind_text(f.kind, f.bit))
+        let nl = meta.lit(f.nullable)
+        out = out.concat(
+            quote { comptime { json_check.expect_json_field($target, $col_lit, $key_lit, $k, $nl) } },
+        )
+        if f.shape is Some(sub) {
+            out = out.concat(
+                shape_checks(p, sub, quote { json_check.JsonFieldType($target, $key_lit) }, f.name),
+            )
+        }
+    }
+    out
+}

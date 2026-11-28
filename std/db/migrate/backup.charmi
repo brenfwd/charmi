@@ -1,0 +1,192 @@
+// std.db.migrate.backup: the online backup `Plan.run` takes before it applies migration steps
+// (`Plan.backup_before_upgrade`).  It uses SQLite's backup API, so the copy is a consistent snapshot even
+// while another connection writes, and it is written under a `.partial` name and renamed, so a backup file is
+// always whole.  Files are named `<database>-<UTC time>-v<version before>.db`; the oldest beyond `keep` go.
+//
+//     fridge.db  ->  backups/fridge.db-20261125T101500Z-v7.db
+
+import std.collections.List
+import std.db
+import std.db.sqlite
+import std.fs
+import std.fs.Dir
+import std.fs.Fs
+import std.fs.path
+import std.io
+import std.io.IoError
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.mem.Order
+import std.str.Format
+import std.str.FormatError
+import std.str.String
+import std.str.TextError
+import std.str.fmt
+import std.testing
+
+/// Why a backup failed; `{}` is the reason alone (`MigrateError.Backup` adds what to do).
+pub const BackupError = @satisfies(Format) enum {
+    /// SQLite could not copy the database.
+    @from(db.Error) Db(db.Error),
+    /// A directory or file could not be made, renamed or listed.
+    @from(IoError) Io(IoError),
+    /// A path could not be built: not valid UTF-8 text, or out of memory.
+    Path,
+    /// A name could not be built: out of memory, or the database's file name is not UTF-8 text.
+    @from(TextError) Name(TextError),
+    /// A name could not be formatted: out of memory, or a bug in a formatter.
+    @from(FormatError) Format(FormatError),
+    /// Out of memory building a name.
+    @from(AllocError) OutOfMemory(AllocError),
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        match self {
+            BackupError.Db(e) => e.format(w),
+            BackupError.Io(e) => e.format(w),
+            BackupError.Path => w.print("a path is not valid UTF-8 text, or is too long"),
+            BackupError.Format(_) => w.print("the backup's file name could not be built"),
+            BackupError.Name(_) => w.print("the backup's file name could not be built"),
+            BackupError.OutOfMemory(_) => w.print("out of memory"),
+        }
+    }
+}
+
+/// `strftime` text of the backup's time: sorts like the time does.
+const STAMP_SQL = "SELECT strftime('%Y%m%dT%H%M%SZ', 'now')"
+
+/// Bytes of "YYYYMMDDTHHMMSSZ".
+const STAMP_LEN: usize = 16
+
+const SUFFIX = ".db"
+const PARTIAL = ".partial"
+
+/// Backs up `conn`'s database (at version `from`) into `dir`, a path relative to the database file's
+/// directory (or absolute), made if need be; then deletes all but the newest `keep` (at least 1) backups of
+/// this database.  An in-memory or temporary database has no file and is skipped.
+pub fn before_upgrade(conn: &mut sqlite.Conn, dir: []u8, keep: usize, from: i64) BackupError!void {
+    // A copy: `path` borrows the connection, which the backup needs mutably (for the time).
+    defer var db_file = String.init(conn.alloc)
+    db_file.push_bytes(conn.path())?
+    if db_file.as_bytes().len == 0 { return Ok() }
+    let files = fs.make_fs()
+    let r = take(&files, conn, db_file.as_bytes(), dir, keep, from)
+    fs.retire_fs(files)
+    r
+}
+
+fn take(
+    files: &Fs,
+    conn: &mut sqlite.Conn,
+    db_file: []u8,
+    dir_arg: []u8,
+    keep: usize,
+    from: i64,
+) BackupError!void {
+    let alloc = conn.alloc
+    defer var dir = joined(alloc, path.dirname(db_file) ?? "", dir_arg)?
+    files.create_dir_all(dir.as_bytes())?
+    let base = path.basename(db_file)
+    defer var stamp = timestamp(conn)?
+    defer var name = fmt("{}-{}-v{}{}", base, stamp.as_bytes(), from, SUFFIX).to_string(alloc)?
+    defer var target = joined(alloc, dir.as_bytes(), name.as_bytes())?
+    defer var partial = fmt("{}{}", target.as_bytes(), PARTIAL).to_string(alloc)?
+    if conn.backup_to_file(partial.as_bytes()) is Err(e) {
+        let _ = files.remove_file(partial.as_bytes())
+        return Err(BackupError.Db(e))
+    }
+    files.rename(partial.as_bytes(), target.as_bytes())?
+    // A backup that cannot be pruned is still a backup: the upgrade goes on.
+    let _ = prune(files, alloc, dir.as_bytes(), base, keep)
+    Ok()
+}
+
+fn joined(alloc: Allocator, dir: []u8, name: []u8) BackupError!String {
+    match path.join(alloc, dir, name) {
+        Ok(p) => Ok(p),
+        Err(_) => Err(BackupError.Path),
+    }
+}
+
+fn timestamp(conn: &mut sqlite.Conn) BackupError!String {
+    errdefer var out = String.init(conn.alloc)
+    defer var st = conn.statement(STAMP_SQL)?
+    if st.step()? { out.push_bytes(st.column_text(0)?)? }
+    Ok(out)
+}
+
+/// Deletes the oldest backups of `base` in `dir` until `keep` (at least 1) are left.
+fn prune(files: &Fs, alloc: Allocator, dir: []u8, base: []u8, keep: usize) BackupError!void {
+    let most = if keep == 0 { 1 } else { keep }
+    loop {
+        defer var oldest = String.init(alloc)
+        let n = scan(files, dir, base, &mut oldest)?
+        if n <= most { return Ok() }
+        defer var victim = joined(alloc, dir, oldest.as_bytes())?
+        files.remove_file(victim.as_bytes())?
+    }
+}
+
+/// How many backups of `base` `dir` holds; the name of the oldest goes to `oldest`.
+fn scan(files: &Fs, dir: []u8, base: []u8, oldest: &mut String) BackupError!usize {
+    var d = files.read_dir(dir)?
+    let r = count_backups(&mut d, base, oldest)
+    let _ = d.close()
+    r
+}
+
+fn count_backups(d: &mut Dir, base: []u8, oldest: &mut String) BackupError!usize {
+    var n: usize = 0
+    loop {
+        let entry = match d.next()? {
+            Some(e) => e,
+            None => return Ok(n),
+        }
+        let name = entry.name()
+        if not is_backup_of(name, base) { continue }
+        if n == 0 or mem.compare(u8, name, oldest.as_bytes()) is Order.Less {
+            oldest.clear()
+            oldest.push_bytes(name)?
+        }
+        n +%= 1
+    }
+}
+
+/// Whether `name` is `<base>-<STAMP_LEN bytes>-v<digits>.db`: a file this module made.
+fn is_backup_of(name: []u8, base: []u8) bool {
+    let tail = strip_prefix(name, base) ?? return false
+    let rest = strip_prefix(tail, "-") ?? return false
+    let after_stamp = rest.slice(STAMP_LEN, rest.len) ?? return false
+    let stem = strip_suffix(after_stamp, SUFFIX) ?? return false
+    let digits = strip_prefix(stem, "-v") ?? return false
+    if digits.len == 0 { return false }
+    for b in digits {
+        if b < b'0' or b > b'9' { return false }
+    }
+    true
+}
+
+fn strip_prefix(s: []u8, prefix: []u8) ?[]u8 {
+    if not mem.starts_with(s, prefix) { return None }
+    s.slice(prefix.len, s.len)
+}
+
+fn strip_suffix(s: []u8, suffix: []u8) ?[]u8 {
+    if not mem.ends_with(s, suffix) { return None }
+    s.slice(0, s.len -% suffix.len)
+}
+
+test "is_backup_of accepts only this module's file names for that database" {
+    testing.expect(is_backup_of("app.db-20261125T101500Z-v7.db", "app.db"))?
+    testing.expect(is_backup_of("app.db-20261125T101500Z-v12.db", "app.db"))?
+    testing.expect(not is_backup_of("app.db-20261125T101500Z-v7.db.partial", "app.db"))?
+    testing.expect(not is_backup_of("app.db-20261125T101500Z-v.db", "app.db"))?
+    testing.expect(not is_backup_of("other.db-20261125T101500Z-v7.db", "app.db"))?
+    testing.expect(not is_backup_of("app.db", "app.db"))?
+}
+
+test "strip_prefix and strip_suffix" {
+    testing.expect_eq([]u8, "b", strip_prefix("ab", "a") ?? "")?
+    testing.expect_eq([]u8, "a", strip_suffix("ab", "b") ?? "")?
+    testing.expect(strip_prefix("ab", "b").is_none() and strip_suffix("ab", "a").is_none())?
+}

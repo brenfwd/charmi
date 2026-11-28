@@ -256,6 +256,14 @@ class CliTests(Tmp):
         self.assertIn("--allow REGEX", run_cli(["bindgen", "--help"]).stdout)
         self.assertIn("bindgen HEADER", run_cli(["--help"]).stdout)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS keeps /usr/include's headers in the SDK")
+    def test_usr_include_header_is_the_sdks_on_macos(self):
+        # `/usr/include/zlib.h` does not exist on macOS: the SDK's copy is bound (as `// c-bindgen:` headers are)
+        self.assertFalse(os.path.exists("/usr/include/zlib.h"))
+        p = run_cli(["bindgen", "/usr/include/zlib.h", "--allow", "^zlibVersion$"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("fn zlibVersion(", p.stdout)
+
     def test_system_headers_resolve(self):
         h = self.header("sys.h", "#include <stddef.h>\n#include <stdint.h>\nsize_t f(uint8_t x, int64_t y);\n")
         text, err = gen(h, [])

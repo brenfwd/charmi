@@ -73,16 +73,20 @@ pub const Check = enum {
     UnwrapOr,
     SingleArmMatch,
     ManualTry,
+    ManualLetElse,
     RangeLoop,
     IfNotElse,
     MissingDocs,
-    LongFunction,
+    TooLongFn,
+    CognitiveComplexity,
     ThrowawayName,
     AllocatorFirst,
     HeapPage,
     TodoOwner,
     ProcessInLibrary,
     UnsafeDeref,
+    NeedlessOk,
+    LentEnv,
     OptionRelease,
 }
 
@@ -285,6 +289,20 @@ pub const RULES = [
         ],
     },
     Spec {
+        name: "manual-let-else",
+        group: Group.Pedantic,
+        check: Check.ManualLetElse,
+        fixes: true,
+        message: "a `match` that keeps the value and leaves on the error: `let .. else |e|` writes it",
+        help: "write `let x = e else |err| { .. }`: `x` is the value, `err` the error, and the block must leave",
+        examples: &[
+            (
+                "fn f(r: u32!u32) u32!u32 {\n    let a = match r {\n        Ok(v) => v,\n        Err(e) => {\n            if e == 0 { return Ok(0) }\n            return Err(e)\n        },\n    }\n    Ok(a)\n}\n\npub fn main() void {}\n",
+                "fn f(r: u32!u32) u32!u32 {\n    let a = r else |e| {\n        if e == 0 { return Ok(0) }\n        return Err(e)\n    }\n    Ok(a)\n}\n\npub fn main() void {}\n"
+            ),
+        ],
+    },
+    Spec {
         name: "manual-range-loop",
         group: Group.Complexity,
         check: Check.RangeLoop,
@@ -321,12 +339,20 @@ pub const RULES = [
         help: "add a `///` comment above it saying what it is for (hover and `charmi doc` show it)",
     },
     Spec {
-        name: "long-function",
-        group: Group.Pedantic,
-        check: Check.LongFunction,
+        name: "too-long-fn",
+        group: Group.Complexity,
+        check: Check.TooLongFn,
         fixes: false,
-        message: "a function body over 100 lines",
-        help: "move its steps into named helper functions",
+        message: "a function body over the line limit",
+        help: "move steps into named helper functions (a blank or comment-only line is not counted); a table or a dispatch `match` that cannot shrink takes `// fmt-allow: too-long-fn REASON`; the limit is `[fmt.limits] fn-lines`",
+    },
+    Spec {
+        name: "cognitive-complexity",
+        group: Group.Complexity,
+        check: Check.CognitiveComplexity,
+        fixes: false,
+        message: "a function over the cognitive-complexity limit",
+        help: "flatten it: early `return`/`continue`, `??`, and helper functions for nested branches; a dispatch that cannot shrink takes `// fmt-allow: cognitive-complexity REASON`; the limit is `[fmt.limits] cognitive-complexity`",
     },
     Spec {
         name: "throwaway-name",
@@ -343,6 +369,34 @@ pub const RULES = [
         fixes: false,
         message: "an `Allocator` parameter after other parameters",
         help: "make the allocator the first parameter (after `self`), as std does, and update the calls",
+    },
+    Spec {
+        name: "needless-ok",
+        group: Group.Pedantic,
+        check: Check.NeedlessOk,
+        fixes: true,
+        message: "`Ok()` ending an `E!void` function or a test",
+        help: "leave it out: a body that ends in a statement returns `Ok()` (magic plan §3)",
+        examples: &[
+            (
+                "fn f(xs: &mut List(u32)) !void {\n    xs.push(1)?\n    Ok()\n}\n\npub fn main() void {}\n",
+                "fn f(xs: &mut List(u32)) !void {\n    xs.push(1)?\n}\n\npub fn main() void {}\n"
+            ),
+        ],
+    },
+    Spec {
+        name: "lent-env",
+        group: Group.Pedantic,
+        check: Check.LentEnv,
+        fixes: true,
+        message: "`env: Env` only to `defer env.finish()`",
+        help: "take `env: &Env`: the runtime owns the `Env` and finishes it after `main` or the test (magic plan §3)",
+        examples: &[
+            (
+                "pub fn main(env: Env) !void {\n    defer env.finish()\n    env.stdout().println(\"hi\")?\n}\n",
+                "pub fn main(env: &Env) !void {\n    env.stdout().println(\"hi\")?\n}\n"
+            ),
+        ],
     },
     Spec {
         name: "heap-page",
@@ -398,8 +452,24 @@ pub const RULES = [
     },
 ]
 
-/// The longest function body `long-function` accepts, in lines.
-pub const LONG_FUNCTION_LINES: u32 = 100
+/// The limits of `too-long-fn` and `cognitive-complexity` (`[fmt.limits]`, each a ceiling: a value above it is
+/// reported).  The defaults sit at the 90th percentile of std and charmc/src.
+pub const Limits = struct {
+    /// Lines of a function body, blank and comment-only lines not counted.
+    pub fn_lines: u32,
+    /// Cognitive complexity of a function (`cognitive_score`).
+    pub complexity: u32,
+}
+
+pub const DEFAULT_FN_LINES: u32 = 60
+pub const DEFAULT_COMPLEXITY: u32 = 25
+
+pub fn default_limits() Limits {
+    Limits { fn_lines: DEFAULT_FN_LINES, complexity: DEFAULT_COMPLEXITY }
+}
+
+/// The rules whose `// fmt-allow:` must end with a reason (the text after the names).
+pub fn needs_reason(name: []u8) bool { name == "too-long-fn" or name == "cognitive-complexity" }
 
 /// What a rule sees of a file: its tree, text, nesting (`parents`, by node
 /// index; `NO_NODE` for none), `//` comments (not doc comments), items and
@@ -411,6 +481,7 @@ pub const Cx = struct {
     pub comments: []Span,
     pub items: []NodeId,
     pub imps: []u8,
+    pub limits: Limits,
 
     /// The number of the file's nodes (`parents` has one entry each): the
     /// arena may hold more after them, the patterns of `.Code` rules.
@@ -430,6 +501,10 @@ pub const Hit = struct {
     pub fixed: bool,
     pub fix_start: u32,
     pub fix_end: u32,
+    /// `Out.details[detail_start..detail_end]`: the message of a finding that measures something ("" for the
+    /// rule's own message).
+    pub detail_start: u32,
+    pub detail_end: u32,
 }
 
 /// The matches of the rules run over one file, and the spans of the nodes
@@ -437,6 +512,7 @@ pub const Hit = struct {
 pub const Out = linear struct {
     pub hits: List(Hit),
     pub fixes: List(u8),
+    pub details: List(u8),
     owners: List(Owner),
     owners_known: bool,
 
@@ -444,21 +520,29 @@ pub const Out = linear struct {
         Out {
             hits: List(Hit).init(alloc),
             fixes: List(u8).init(alloc),
+            details: List(u8).init(alloc),
             owners: List(Owner).init(alloc),
             owners_known: false,
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Out { hits, fixes, owners, owners_known: _ } = self
+        let Out { hits, fixes, details, owners, owners_known: _ } = self
         hits.deinit()
         fixes.deinit()
+        details.deinit()
         owners.deinit()
     }
 
     pub fn clear(self: &mut Self) void {
         self.hits.clear()
         self.fixes.clear()
+        self.details.clear()
+    }
+
+    /// The message of `h` ("" when it has none of its own).
+    pub fn detail_of(self: &Self, h: &Hit) []u8 {
+        self.details.as_slice().slice(h.detail_start as usize, h.detail_end as usize) ?? ""
     }
 
     /// The replacement text of `h` ("" when not `fixed`).
@@ -476,13 +560,45 @@ pub const Out = linear struct {
                 fixed: false,
                 fix_start: 0,
                 fix_end: 0,
+                detail_start: 0,
+                detail_end: 0,
+            })?)
+    }
+
+    // A match without a fix and with a message of its own (`detail`), `start..end` shown.
+    fn flag_detail(self: &mut Self, id: NodeId, start: u32, end: u32, detail: []u8) Abort!void {
+        let from = u32.try_from(self.details.len()) ?? return Err(Abort.Internal)
+        self.details.extend_from_slice(detail)?
+        let to = u32.try_from(self.details.len()) ?? return Err(Abort.Internal)
+        Ok(self.hits.push(Hit {
+                node: id,
+                start: start,
+                end: end,
+                at: start,
+                fixed: false,
+                fix_start: 0,
+                fix_end: 0,
+                detail_start: from,
+                detail_end: to,
             })?)
     }
 
     // A match whose fix replaces `start..end` with `rep`, reported at `at`.
     fn fix(self: &mut Self, id: NodeId, start: u32, end: u32, at: u32, rep: []u8) Abort!void {
+        self.fix_parts(id, start, end, at, &[rep])
+    }
+
+    // `fix` with the replacement written in parts.
+    fn fix_parts(
+        self: &mut Self,
+        id: NodeId,
+        start: u32,
+        end: u32,
+        at: u32,
+        parts: [][]u8,
+    ) Abort!void {
         let from = u32.try_from(self.fixes.len()) ?? return Err(Abort.Internal)
-        self.fixes.extend_from_slice(rep)?
+        for part in parts { self.fixes.extend_from_slice(part)? }
         let to = u32.try_from(self.fixes.len()) ?? return Err(Abort.Internal)
         Ok(self.hits.push(Hit {
                 node: id,
@@ -492,6 +608,8 @@ pub const Out = linear struct {
                 fixed: true,
                 fix_start: from,
                 fix_end: to,
+                detail_start: 0,
+                detail_end: 0,
             })?)
     }
 }
@@ -525,16 +643,20 @@ pub fn find(cx: &Cx, check: Check, out: &mut Out) Abort!void {
             Check.UnwrapOr => unwrap_or(cx, id, k, out)?,
             Check.SingleArmMatch => single_arm_match(cx, id, k, out)?,
             Check.ManualTry => manual_try(cx, id, k, out)?,
+            Check.ManualLetElse => manual_let_else(cx, k, out)?,
             Check.RangeLoop => range_loop(cx, id, k, out)?,
             Check.IfNotElse => if_not_else(cx, id, k, out)?,
             Check.MissingDocs => missing_docs(cx, id, k, out)?,
-            Check.LongFunction => long_function(cx, id, k, out)?,
+            Check.TooLongFn => too_long_fn(cx, id, k, out)?,
+            Check.CognitiveComplexity => cognitive_complexity(cx, id, k, out)?,
             Check.ThrowawayName => throwaway_name(cx, id, k, out)?,
             Check.AllocatorFirst => allocator_first(cx, k, out)?,
             Check.HeapPage => heap_page(cx, id, k, out)?,
             Check.TodoOwner => {},
             Check.ProcessInLibrary => process_in_library(cx, id, k, out)?,
             Check.UnsafeDeref => unsafe_deref(cx, id, k, out)?,
+            Check.NeedlessOk => needless_ok(cx, k, out)?,
+            Check.LentEnv => lent_env(cx, k, out)?,
             Check.OptionRelease => option_release(cx, id, k, out)?,
         }
         keep_comments(cx, out, first)
@@ -960,6 +1082,152 @@ fn bool_compare(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     add_truth(cx, other, lit == (b.op == Op.Eq), &mut rep)?
     let sp = span(cx, id)
     out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// `needless-ok`: `Ok()` (or `Ok({})`) as the tail of a test or of a function written `-> E!void` / `!void`:
+// such a body may end in a statement (magic plan §3).  Kept when the statement before it is an expression whose
+// value is not known to be `void` (a call): without `Ok()` it would become the tail.
+fn needless_ok(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let body = match k {
+        Kind.FnDecl(f) => {
+            let r = f.ret ?? return Ok()
+            match kind(cx, r) {
+                Some(Kind.ErrorUnionType(u)) => if not is_name(cx, u.ok, "void") { return Ok() },
+                _ => return Ok(),
+            }
+            f.body ?? return Ok()
+        },
+        Kind.TestDecl(t) => if t.is_fuzz or t.is_bench { return Ok() } else { t.body },
+        _ => return Ok(),
+    }
+    let b = block(cx, body) ?? return Ok()
+    let last = b.tail ?? return Ok()
+    if not is_ok_void(cx, last) { return Ok() }
+    let stmts = cx.a.list(b.stmts)
+    if stmts.get(stmts.len -% 1) is Some(prev) and not ends_as_statement(cx, *prev) { return Ok() }
+    let sp = span(cx, last)
+    let (a, e) = whole_lines(cx, sp.start, sp.end)
+    if a == sp.start {
+        // `{ Ok() }` on one line: the empty block.
+        if stmts.len != 0 { return Ok() }
+        let whole = span(cx, body)
+        return out.fix(last, whole.start, whole.end, sp.start, "{}")
+    }
+    out.fix(last, a, e, sp.start, "")
+}
+
+// `Ok()` or `Ok({})`.
+fn is_ok_void(cx: &Cx, id: NodeId) bool {
+    let c = match kind(cx, id) {
+        Some(Kind.Call(c)) => c,
+        _ => return false,
+    }
+    if not is_name(cx, c.callee, "Ok") { return false }
+    let args = cx.a.list(c.args)
+    args.len == 0 or (args.len == 1 and src(cx, args[0]) == "{}")
+}
+
+// Whether a statement leaves no value behind when it becomes a body's tail: a `let`, `defer`, assignment, loop,
+// `if` without `else`, or an expression ending in `?` (its `void` once the error is taken out).
+fn ends_as_statement(cx: &Cx, s: NodeId) bool {
+    let e = match kind(cx, s) {
+        Some(Kind.ExprStmt(x)) => x.expr,
+        _ => s,
+    }
+    match kind(cx, e) {
+        Some(Kind.Call(_)) => false,
+        Some(Kind.Field(_)) => false,
+        Some(Kind.Name(_)) => false,
+        Some(Kind.Match(_)) => false,
+        Some(Kind.Block(_)) => false,
+        Some(Kind.If(i)) => i.else_.is_none(),
+        Some(Kind.Try(_)) => true,
+        Some(Kind.Binary(_)) => false,
+        Some(Kind.Unary(_)) => false,
+        Some(Kind.Paren(_)) => false,
+        _ => true,
+    }
+}
+
+// `lent-env`: `main(env: Env)` or `test ".." (env: Env)` whose `Env` is only used through `env.x` and released by
+// `defer env.finish()`: take `env: &Env` and drop the `defer` (magic plan §3).  One fix from the parameter's type
+// to the end of the `defer` line, the text between kept.
+fn lent_env(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let (params, body) = match k {
+        Kind.FnDecl(f) => if cx.a.name(f.name) == "main" {
+            (f.params, f.body ?? return Ok())
+        } else {
+            return Ok()
+        },
+        Kind.TestDecl(t) => if t.is_fuzz { return Ok() } else { (t.params, t.body) },
+        _ => return Ok(),
+    }
+    var env_ty: ?NodeId = None
+    for p in cx.a.list(params) {
+        if kind(cx, p) is Some(Kind.Param(x)) and
+            cx.a.name(x.name) == "env" and
+            src(cx, x.ty) == "Env" {
+            env_ty = Some(x.ty)
+        }
+    }
+    let ty = env_ty ?? return Ok()
+    let b = block(cx, body) ?? return Ok()
+    var release: ?NodeId = None
+    for s in cx.a.list(b.stmts) {
+        if is_defer_finish(cx, s) {
+            if release.is_some() { return Ok() }
+            release = Some(s)
+        }
+    }
+    let rel = release ?? return Ok()
+    if not env_only_borrowed(cx, span(cx, body), span(cx, rel)) { return Ok() }
+    let rs = span(cx, rel)
+    let (a, e) = whole_lines(cx, rs.start, rs.end)
+    if a == rs.start { return Ok() }
+    let ts = span(cx, ty)
+    out.fix_parts(ty, ts.start, e, ts.start, &["&", text_of(cx, ts.start, a)])
+}
+
+// `defer env.finish()`.
+fn is_defer_finish(cx: &Cx, s: NodeId) bool {
+    let d = match kind(cx, s) {
+        Some(Kind.Defer(d)) => d,
+        Some(Kind.ExprStmt(x)) => match kind(cx, x.expr) {
+            Some(Kind.Defer(d)) => d,
+            _ => return false,
+        },
+        _ => return false,
+    }
+    let c = match kind(cx, d.body) {
+        Some(Kind.Call(c)) => c,
+        _ => return false,
+    }
+    if c.args.len != 0 { return false }
+    match kind(cx, c.callee) {
+        Some(Kind.Field(f)) => is_name(cx, f.base, "env") and cx.a.name(f.name) == "finish",
+        _ => false,
+    }
+}
+
+// Whether every `env` inside `body` outside `release` is the base of a `env.x` other than `env.finish`.
+fn env_only_borrowed(cx: &Cx, body: Span, release: Span) bool {
+    var i: u32 = 0
+    while i < cx.node_count() {
+        let id = node_at(i) ?? break
+        i +%= 1
+        let sp = span(cx, id)
+        if sp.start < body.start or sp.end > body.end { continue }
+        if sp.start >= release.start and sp.end <= release.end { continue }
+        if not is_name(cx, id, "env") { continue }
+        let up = parent(cx, id) ?? return false
+        match kind(cx, up) {
+            Some(Kind.Field(f)) => if f.base.i != id.i or cx.a.name(f.name) == "finish" {
+                return false
+            },
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn needless_return(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
@@ -1394,6 +1662,71 @@ fn manual_try(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
 }
 
+// Whether `body` (a `match` arm's) always leaves the scope: it is, or ends in, `return`, `break` or `continue`.
+fn leaves(cx: &Cx, body: NodeId) bool {
+    var last = body
+    if block(cx, body) is Some(b) {
+        last = b.tail ?? *(cx.a.list(b.stmts).get((b.stmts.len -% 1) as usize) ?? return false)
+        if kind(cx, last) is Some(Kind.ExprStmt(s)) { last = s.expr }
+    }
+    match kind(cx, last) {
+        Some(Kind.Return(_)) | Some(Kind.Break(_)) | Some(Kind.Continue) => true,
+        _ => false,
+    }
+}
+
+/// `let x = match r { Ok(v) => v, Err(e) => { ..; return .. } }`: `let x = r else |e| { ..; return .. }` (and
+/// `var x = ..`).  A plain `Err(e) => return Err(F(e))` is `manual-try`'s.
+fn manual_let_else(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let value = match k {
+        Kind.Let(l) => if l.else_.is_some() or
+            l.ty.is_some() or
+            not (kind(cx, l.pattern) is Some(Kind.BindPat(_))) {
+            return Ok()
+        } else {
+            l.value
+        },
+        Kind.Var(v) => if v.ty.is_some() { return Ok() } else { v.value },
+        _ => return Ok(),
+    }
+    let m = match kind(cx, value) {
+        Some(Kind.Match(m)) => m,
+        _ => return Ok(),
+    }
+    let ((pa, ba), (pb, bb)) = two_arms(cx, &m) ?? return Ok()
+    let ((ok_pat, ok_body), (err_pat, err_body)) = if path_is(cx, pa, "Ok") {
+        ((pa, ba), (pb, bb))
+    } else {
+        ((pb, bb), (pa, ba))
+    }
+    let v = binds(cx, ok_pat, "Ok") ?? return Ok()
+    if not is_name(cx, value_of(cx, ok_body) ?? return Ok(), v) { return Ok() }
+    if returned_err(cx, err_body).is_some() or not leaves(cx, err_body) { return Ok() }
+    let e = binds(cx, err_pat, "Err")
+    if e.is_none() and not names_variant(cx, err_pat, "Err") { return Ok() }
+    let sp = span(cx, value)
+    if comment_outside(cx, sp, span(cx, err_body)) { return Ok() }  // a comment beside the arms has no place
+    defer var rep = List(u8).init(out.fixes.alloc)
+    add_operand(cx, m.scrutinee, &mut rep)?
+    add(&mut rep, " else ")?
+    if e is Some(name) {
+        add(&mut rep, "|")?
+        add(&mut rep, name)?
+        add(&mut rep, "| ")?
+    }
+    if block(cx, err_body).is_some() {
+        // The block keeps its lines, one level less indented (it was inside the `match`).
+        let (inner, outer) = (indent_of(cx, span(cx, err_body).start), indent_of(cx, sp.start))
+        let by = if inner > outer { inner - outer } else { 0 }
+        add_dedented(&mut rep, src(cx, err_body), by)?
+    } else {
+        add(&mut rep, "{ ")?
+        add(&mut rep, src(cx, err_body))?
+        add(&mut rep, " }")?
+    }
+    out.fix(value, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
 // Whether `stmt` is `i += 1`, `i +%= 1`, `i = i + 1` or `i = i +% 1`.
 fn is_step(cx: &Cx, stmt: NodeId, i: []u8) bool {
     let s = match kind(cx, stmt) {
@@ -1665,17 +1998,275 @@ fn missing_docs(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     out.flag(id, at.start, at.end)
 }
 
-fn long_function(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+// The lines of `s` that hold code: not blank, not only a `//` comment.
+fn code_lines(s: []u8) u32 {
+    var n: u32 = 0
+    var from: usize = 0
+    while from < s.len {
+        var to = from
+        while to < s.len and s[to] != b'\n' { to +%= 1 }
+        if is_code_line(s.slice(from, to) ?? "") { n +%= 1 }
+        from = to +% 1
+    }
+    n
+}
+
+fn is_code_line(line: []u8) bool {
+    var k: usize = 0
+    while k < line.len and (line[k] == b' ' or line[k] == b'\t' or line[k] == b'\r') { k +%= 1 }
+    k < line.len and not (line[k] == b'/' and byte_at(line, k +% 1) == b'/')
+}
+
+// `n` in decimal.
+fn put_number(out: &mut List(u8), n: u32) Abort!void {
+    var unit: u32 = 1
+    while n / unit >= 10 and unit <= 100_000_000 { unit *%= 10 }
+    while unit > 0 {
+        let digit = ((n / unit) % 10) as usize
+        add(out, "0123456789".slice(digit, digit +% 1) ?? "")?
+        unit = unit / 10
+    }
+    Ok()
+}
+
+// "`NAME`: MEASURED WHAT, over the limit of LIMIT" as the message of a finding.
+fn over_limit(
+    out: &mut Out,
+    id: NodeId,
+    name_span: Span,
+    what: []u8,
+    measured: u32,
+    limit: u32,
+) Abort!void {
+    defer var text = List(u8).init(out.fixes.alloc)
+    add(&mut text, "this function is ")?
+    put_number(&mut text, measured)?
+    add(&mut text, what)?
+    add(&mut text, " (the limit is ")?
+    put_number(&mut text, limit)?
+    add(&mut text, ")")?
+    out.flag_detail(id, name_span.start, name_span.end, text.as_slice())
+}
+
+fn too_long_fn(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     let f = match k {
         Kind.FnDecl(f) => f,
         _ => return Ok(),
     }
-    var lines: u32 = 0
-    for b in src(cx, f.body ?? return Ok()) {
-        if b == 10 { lines +%= 1 }
+    // A generic type's body holds its methods, each measured by itself.
+    if f.ret is Some(r) and src(cx, r) == "type" { return Ok() }
+    let all = code_lines(src(cx, f.body ?? return Ok()))
+    if all <= cx.limits.fn_lines { return Ok() }
+    let lines = all -% dispatch_savings(cx, out, id)
+    if lines <= cx.limits.fn_lines { return Ok() }
+    over_limit(
+        out,
+        id,
+        f.name_span,
+        " lines long (blank and comment lines not counted; a dispatch `match` counts 3)",
+        lines,
+        cx.limits.fn_lines,
+    )
+}
+
+/// A `match` of at least this many arms, each simple, is a dispatch table: `too-long-fn` counts it as
+/// `DISPATCH_LINES` lines.
+pub const DISPATCH_MIN_ARMS: u32 = 6
+pub const DISPATCH_LINES: u32 = 3
+/// A simple arm's body: no branching, no closure, and at most this many statement lines (one expression or
+/// call, or a block of up to three statements).
+pub const SIMPLE_ARM_LINES: u32 = 3
+
+// The lines function `fn_id` does not count for its dispatch `match`es (those of its own body, not of a nested
+// function).
+fn dispatch_savings(cx: &Cx, out: &Out, fn_id: NodeId) u32 {
+    var saved: u32 = 0
+    let (lo, hi) = subtree(cx, fn_id)
+    var j = lo
+    while j < hi {
+        let id = node_at(j) ?? break
+        j +%= 1
+        if not is_dispatch(cx, out, fn_id, id) { continue }
+        let lines = code_lines(src(cx, id))
+        if lines > DISPATCH_LINES { saved +%= lines -% DISPATCH_LINES }
     }
-    if lines <= LONG_FUNCTION_LINES { return Ok() }
-    out.flag(id, f.name_span.start, f.name_span.end)
+    saved
+}
+
+fn is_dispatch(cx: &Cx, out: &Out, fn_id: NodeId, id: NodeId) bool {
+    let m = match kind(cx, id) {
+        Some(Kind.Match(m)) => m,
+        _ => return false,
+    }
+    if m.origin != 0 or m.arms.len < DISPATCH_MIN_ARMS or synthetic(cx, out, id) { return false }
+    if nesting(cx, fn_id, id).is_none() { return false }
+    for arm in cx.a.list(m.arms) {
+        if not simple_arm(cx, arm) { return false }
+    }
+    true
+}
+
+fn simple_arm(cx: &Cx, arm: NodeId) bool {
+    let body = match kind(cx, arm) {
+        Some(Kind.MatchArm(a)) => a.body,
+        _ => return false,
+    }
+    let (lo, hi) = subtree(cx, body)
+    var j = lo
+    while j < hi {
+        let id = node_at(j) ?? return false
+        j +%= 1
+        match kind(cx, id) {
+            Some(Kind.If(_)) => return false,
+            Some(Kind.While(_)) => return false,
+            Some(Kind.For(_)) => return false,
+            Some(Kind.Loop(_)) => return false,
+            Some(Kind.Closure(_)) => return false,
+            Some(Kind.Match(m)) => {
+                if m.origin == 0 { return false }
+            },
+            _ => {},
+        }
+    }
+    let lines = code_lines(src(cx, body))
+    let statements = if block(cx, body).is_some() and lines > 2 { lines -% 2 } else { lines }
+    statements <= SIMPLE_ARM_LINES
+}
+
+// The arena indices `lo..hi` of node `root` and everything inside it: a node's children sit next to it, before
+// it (the parser makes a node after its children) or after.
+fn subtree(cx: &Cx, root: NodeId) (u32, u32) {
+    let start = span(cx, root).start
+    let end = span(cx, root).end
+    let at = root.i as u32
+    var lo = at
+    while lo > 0 {
+        let id = node_at(lo -% 1) ?? break
+        if span(cx, id).start < start { break }
+        lo -%= 1
+    }
+    var hi = at +% 1
+    while hi < cx.node_count() {
+        let id = node_at(hi) ?? break
+        let at_start = span(cx, id).start
+        if at_start < start or at_start >= end { break }
+        hi +%= 1
+    }
+    (lo, hi)
+}
+
+fn cognitive_complexity(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let f = match k {
+        Kind.FnDecl(f) => f,
+        _ => return Ok(),
+    }
+    let body = f.body ?? return Ok()
+    let score = cognitive_score(cx, out, id, span(cx, body))
+    if score <= cx.limits.complexity { return Ok() }
+    over_limit(
+        out,
+        id,
+        f.name_span,
+        " in cognitive complexity (each branch costs 1 plus its nesting depth)",
+        score,
+        cx.limits.complexity,
+    )
+}
+
+// The cognitive complexity of function `fn_id` whose body spans `body` (SonarSource's measure): +1 for each
+// `if`, `else`, loop, `match` and run of `and`/`or`, and for the branching that sits inside others, +1 per
+// level of nesting.  The function's nodes sit next to it in the arena, before it (the parser makes a node
+// after its children) or after it.
+fn cognitive_score(cx: &Cx, out: &Out, fn_id: NodeId, body: Span) u32 {
+    var total: u32 = 0
+    let at = fn_id.i as u32
+    var j = at
+    while j > 0 {
+        j -%= 1
+        let id = node_at(j) ?? break
+        let sp = span(cx, id)
+        if sp.start < body.start { break }
+        total +%= node_cost(cx, out, fn_id, id)
+    }
+    j = at +% 1
+    while j < cx.node_count() {
+        let id = node_at(j) ?? break
+        let sp = span(cx, id)
+        if sp.start < body.start or sp.start >= body.end { break }
+        total +%= node_cost(cx, out, fn_id, id)
+        j +%= 1
+    }
+    total
+}
+
+// What node `id` of function `fn_id` adds to its cognitive complexity.
+fn node_cost(cx: &Cx, out: &Out, fn_id: NodeId, id: NodeId) u32 {
+    let k = kind(cx, id) ?? return 0
+    var nests = true
+    var extra: u32 = 0
+    match k {
+        Kind.If(x) => {
+            nests = not is_else_if(cx, id)
+            if x.else_ is Some(e) and block(cx, e).is_some() { extra = 1 }
+        },
+        Kind.While(_) => {},
+        Kind.For(_) => {},
+        Kind.Loop(_) => {},
+        Kind.Match(m) => {
+            if m.origin != 0 { return 0 }
+        },
+        Kind.Binary(b) => {
+            let logical = b.op == Op.And or b.op == Op.Or
+            return if logical and not continues_run(cx, id, b.op) { 1 } else { 0 }
+        },
+        _ => return 0,
+    }
+    if synthetic(cx, out, id) { return 0 }
+    let depth = nesting(cx, fn_id, id) ?? return 0
+    if nests { 1 +% depth +% extra } else { 1 +% extra }
+}
+
+// An `if` that is the `else` of another.
+fn is_else_if(cx: &Cx, id: NodeId) bool {
+    let p = parent(cx, id) ?? return false
+    if kind(cx, p) is Some(Kind.If(x)) and x.else_ is Some(e) { e.eq(id) } else { false }
+}
+
+// `and`/`or` that goes on the run its parent `and`/`or` began (`a and b and c` is one).
+fn continues_run(cx: &Cx, id: NodeId, op: Op) bool {
+    let p = parent(cx, id) ?? return false
+    match kind(cx, p) {
+        Some(Kind.Binary(b)) => b.op == op,
+        _ => false,
+    }
+}
+
+// How many branches and closures around `id` inside function `fn_id` (an `else if` is not one deeper than its
+// `if`); None when a function nested in `fn_id` holds it (that function is measured by itself).
+fn nesting(cx: &Cx, fn_id: NodeId, id: NodeId) ?u32 {
+    var depth: u32 = 0
+    var up = parent(cx, id)
+    while up is Some(a) {
+        match kind(cx, a) {
+            Some(Kind.FnDecl(_)) => {
+                if a.eq(fn_id) { return Some(depth) }
+                return None
+            },
+            Some(Kind.If(_)) => {
+                if not is_else_if(cx, a) { depth +%= 1 }
+            },
+            Some(Kind.While(_)) => { depth +%= 1 },
+            Some(Kind.For(_)) => { depth +%= 1 },
+            Some(Kind.Loop(_)) => { depth +%= 1 },
+            Some(Kind.Closure(_)) => { depth +%= 1 },
+            Some(Kind.Match(m)) => {
+                if m.origin == 0 { depth +%= 1 }
+            },
+            _ => {},
+        }
+        up = parent(cx, a)
+    }
+    Some(depth)
 }
 
 // `s3`, `z5`, `h8_20`: one or two letters, digits, and `_digits` groups;

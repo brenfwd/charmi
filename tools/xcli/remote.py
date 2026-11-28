@@ -214,9 +214,10 @@ def git_out(root: str, *args: str) -> str:
 
 
 def mirror_push_cmd(lane: str) -> list[str]:
-    """`git push` of the lane's HEAD and the trunk to the bare mirror (only the objects it lacks cross the wire)."""
+    """`git push` of the lane's HEAD and the trunk to the bare mirror (only the objects it lacks cross the wire).
+    Forced (`+`) and per-lane trunk ref so rebases, stale local trunks and concurrent lanes never reject."""
     return ["git", "-c", "core.sshCommand=" + " ".join(SSH), "push", "-q", f"{HOST}:{MIRROR}",
-            f"HEAD:refs/lanes/{lane}", f"refs/remotes/origin/{TRUNK}:refs/lanes/trunk"]
+            f"+HEAD:refs/lanes/{lane}", f"+refs/remotes/origin/{TRUNK}:refs/lanes/{lane}-trunk"]
 
 
 def git_setup_script(lane: str, head: str) -> str:
@@ -229,7 +230,7 @@ def git_setup_script(lane: str, head: str) -> str:
         "[ -d .git ] || git init -q",
         f'echo "$HOME/{MIRROR}/objects" > .git/objects/info/alternates',
         f"git update-ref refs/heads/offload {head}",
-        f"git update-ref refs/remotes/origin/{TRUNK} $(git --git-dir=$HOME/{MIRROR} rev-parse refs/lanes/trunk)",
+        f"git update-ref refs/remotes/origin/{TRUNK} $(git --git-dir=$HOME/{MIRROR} rev-parse refs/lanes/{lane}-trunk)",
         "git symbolic-ref HEAD refs/heads/offload",
         "git reset -q",  # the index to HEAD, the working tree untouched
     ])

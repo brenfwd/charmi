@@ -40,7 +40,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 | a pattern; a lane's changes; a file at a revision | `./x grep REGEX [paths] [--at] [--rev REF]`, `-e A -e B`; `./x changed [BASE] [paths] [--diff [-k PAT]]` |
 | docs, decisions, lists | `./x doc NAME [heading]`, `--items`; `./x d D-NNNN`, `./x d -k PAT` |
 | build, test, long output | `./x q check\|dev\|test <mods>`, `./x q -- <cmd>`, `./x q --last`; `./x check FILE` (1 s, that file only) |
-| one file's test blocks | `./x q test std.NAME` or `charmc/src/DIR/NAME.charmi` |
+| one file's test blocks | `./x q test std.NAME`, `charmc/src/DIR/NAME.charmi` or `pkg/P/src/NAME.charmi` (`pkg.P.NAME`) |
 | a probe program | `./x try [run\|check\|test] <<'EOF' ... EOF` |
 | an edit | `./x sub FILE OLD NEW` (checked); several, a rename, edit-then-check: `./x py -c <<'EOF'`; a larger block: the edit tool |
 | a gate log | `./x why <lane>` |
@@ -102,6 +102,9 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   extension, a lane you merged).  "Recorded in the backlog", "pre-existing" and "another lane's" are not outcomes.
   Only a pervasive bug needing a large change goes to `tests/backlog/` (minimal repro) and `docs/backlog.md`.  A
   limitation a planned slice owns is not a bug, but name the slice.
+- **Verify "can't" claims.**  "The language has no Y", "X isn't possible": probe it with `./x try` or cite
+  `docs/spec` / `./x d D-NNNN` before the claim shapes an API or a report.  A failing probe is evidence, a guess is
+  not (e.g. a leading `comptime T: type` is inferred from a later param typed `T`: 06-comptime.md:56, D-1833).
 - **Readable code.**  Extract the shared part instead of copying a function; name magic indices and slots; no
   throwaway names (`s3`, `z5`); a repeated two-line pattern gets a helper.  Reviewers report an unreadable function.
 - **No wall-clock tests.**  No assertions on measured durations, no `sleep` to wait for another process, no

@@ -31,6 +31,7 @@ class LaneTests(unittest.TestCase):
 
 
 class SyncTests(unittest.TestCase):
+    @unittest.skipUnless(os.path.exists(os.path.join(ROOT, ".git")), "needs a git checkout (an offload copy has none)")
     def test_tracked_files_the_gitignore_matches_are_synced(self):
         # charmc embeds charmc/testdata/irwriter/*.ll, which .gitignore's `*.ll` matches: without them the remote
         # build of charmc fails (C0201)
@@ -44,8 +45,8 @@ class GitSyncTests(unittest.TestCase):
     def test_push_sends_head_and_trunk_to_the_mirror(self):
         cmd = remote.mirror_push_cmd("p8")
         self.assertEqual(cmd[cmd.index("push") + 2], f"machost:{remote.MIRROR}")
-        self.assertIn("HEAD:refs/lanes/p8", cmd)
-        self.assertIn(f"refs/remotes/origin/{remote.TRUNK}:refs/lanes/trunk", cmd)
+        self.assertIn("+HEAD:refs/lanes/p8", cmd)
+        self.assertIn(f"+refs/remotes/origin/{remote.TRUNK}:refs/lanes/p8-trunk", cmd)
 
     def test_setup_script_checks_out_head_and_keeps_the_files(self):
         script = remote.git_setup_script("p8", "abc123")
@@ -54,6 +55,7 @@ class GitSyncTests(unittest.TestCase):
         self.assertIn("git reset -q", script)  # mixed: the rsynced working tree stays
         self.assertNotIn("--hard", script)
         self.assertIn(f"refs/remotes/origin/{remote.TRUNK}", script)  # ci.sh's merge-base against the trunk
+        self.assertIn("refs/lanes/p8-trunk", script)
 
     def test_setup_script_makes_a_real_work_tree(self):
         # run the script locally, the mirror standing in for machost's: ls-files, status and log work
@@ -67,7 +69,10 @@ class GitSyncTests(unittest.TestCase):
             sh("git init -q -b main . && git config user.email a@b && git config user.name n && echo 1 > f && "
                "git add f && git commit -qm c", os.path.join(home, "src"))
             src = os.path.join(home, "src")
-            sh(f"git push -q {home}/{remote.MIRROR} HEAD:refs/lanes/l HEAD:refs/lanes/trunk", src)
+            sh(f"git push -q {home}/{remote.MIRROR} +HEAD:refs/lanes/l +HEAD:refs/lanes/l-trunk", src)
+            # Rebase / amend (non-fast-forward) must still push cleanly with `+` refspecs
+            sh("echo 1b > f && git commit -qam c2 --amend", src)
+            sh(f"git push -q {home}/{remote.MIRROR} +HEAD:refs/lanes/l +HEAD:refs/lanes/l-trunk", src)
             head = sh("git rev-parse HEAD", src)
             lane = os.path.join(home, remote.remote_dir("l"))
             sh("echo 2 > f && echo new > g", lane)  # the rsynced working tree: one modified, one new file
@@ -75,7 +80,7 @@ class GitSyncTests(unittest.TestCase):
                            env={**os.environ, "HOME": home})
             self.assertEqual(sh("git ls-files", lane), "f")
             self.assertEqual(sh("git status --porcelain", lane), "M f\n?? g")
-            self.assertEqual(sh("git log --format=%s", lane), "c")
+            self.assertEqual(sh("git log --format=%s", lane), "c2")
 
     def test_sync_fails_when_the_push_fails(self):
         ok = mock.Mock(returncode=0)

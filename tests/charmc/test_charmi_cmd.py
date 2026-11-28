@@ -75,7 +75,7 @@ class NewTests(CharmiTest):
                                    "        Next: cd hello && charmi run\n")
         self.assertEqual(self.read("hello", "charmi.toml"), '[package]\nname = "hello"\n')
         self.assertEqual(self.read("hello", ".gitignore"), "/target/\n")
-        self.assertIn("pub fn main(env: Env) !void", self.read("hello", "src", "main.charmi"))
+        self.assertIn("pub fn main(env: &Env) !void", self.read("hello", "src", "main.charmi"))
         if shutil.which("git"):
             self.assertTrue(os.path.isdir(os.path.join(self.work, "hello", ".git")))
         pkg = os.path.join(self.work, "hello")
@@ -305,7 +305,7 @@ class StatusAndJsonTests(CharmiTest):
         v = json.loads(r.stdout)
         self.assertEqual((v["type"], v["edition"]), ("version", "2026"))
         self.assertRegex(v["compiler"], r"^[0-9a-f]{12}$")
-        r = self.charmi("check", "--json", "--dump-hir", cwd=pkg)
+        r = self.charmi("debug", "hir", "--json", cwd=pkg)
         self.assertEqual(r.returncode, 2)
         self.assertIn("`--json` cannot be combined with a dump", r.stderr)
 

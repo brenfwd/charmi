@@ -361,7 +361,9 @@ class ValgrindTests(unittest.TestCase):
         _, r = self.build(CLEAN, ["--target", "wasm32-wasi"])
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0104]: `--valgrind` needs a Linux x86_64 or aarch64 target", r.stderr)
-        _, r = self.build(CLEAN, ["--c-malloc=scudo"])
+        # a Linux target: on a macOS host the default target would fail the target check first
+        linux = ["--target", "aarch64-unknown-linux-llvm"] if sys.platform == "darwin" else []
+        _, r = self.build(CLEAN, ["--c-malloc=scudo"] + linux)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0104]: `--valgrind` cannot run Scudo (`--c-malloc=scudo`)", r.stderr)
 

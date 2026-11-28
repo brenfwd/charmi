@@ -44,6 +44,7 @@ import cli.cmds.remote_settings
 import cli.cmds.run_file
 import cli.cmds.target_path
 import cli.cmds.words_of
+import cli.debug
 import cli.flags.Hit
 import cli.flags.find_flag
 import cli.members.run_members
@@ -73,8 +74,10 @@ import std.testing
 import support.sys
 import tools.audit
 import tools.bindgen
+import tools.debugger
 import tools.docgen
 import tools.licenses
+import tools.mancmd
 import tools.packagecmd
 import tools.pkgcmd
 import tools.query
@@ -425,7 +428,7 @@ pub fn usage3(ds: &mut Diagnostics, pre: []u8, x: []u8, post: []u8) Abort!Parsed
 /// The long flags the command parser takes (what `unknown_option` suggests
 /// from), `,`-joined.
 const LONG_FLAGS: []u8 =
-    "--affected,--all-features,--c-malloc,--cases,--compare,--cpu,--debug-prefix-map,--dump-cir,--dump-hir,--dump-modules,--emit-artifacts,--emit-ast,--emit-deps,--emit-llvm,--emit-llvm-raw,--emit-obj,--emit-tokens,--error-format,--exact,--exclude,--explain-cache,--fail-fast,--features,--filter,--fuzz-cases,--fuzz-time,--help,--jobs,--json,--keep-going,--leak-check,--link-arg,--list,--llvm-libc,--locked,--locked-toolchain,--main-stack,--no-cache,--no-default-features,--no-pie,--no-remote-cache,--no-run,--no-static,--option,--package,--package-cache,--path,--pie,--profile,--quiet,--release,--remote-cache-write,--samples,--sanitize,--save,--seal-report,--seed,--shuffle,--sim,--static,--stdlib,--stop-after,--target,--target-features,--threads,--time,--timeout,--valgrind,--variants,--verbose,--workspace"
+    "--affected,--all-features,--c-malloc,--cases,--compare,--cpu,--debug-prefix-map,--emit-artifacts,--emit-deps,--emit-llvm,--emit-obj,--error-format,--exact,--exclude,--explain-cache,--fail-fast,--features,--filter,--fuzz-cases,--fuzz-time,--help,--jobs,--json,--keep-going,--leak-check,--link-arg,--list,--llvm-libc,--locked,--locked-toolchain,--main-stack,--no-cache,--no-default-features,--no-pie,--no-remote-cache,--no-run,--no-static,--option,--package,--package-cache,--path,--pie,--profile,--quiet,--release,--remote-cache-write,--samples,--sanitize,--save,--seal-report,--seed,--shuffle,--sim,--static,--stdlib,--stop-after,--target,--target-features,--threads,--time,--timeout,--valgrind,--variants,--verbose,--workspace"
 
 // `unknown option `X``, with the nearest flag when X (a `--` flag, up to a
 // `=`) is a typo of one (`--feature` for `--features`).
@@ -759,6 +762,22 @@ pub const Extra = struct {
 /// No extra commands: the wasm seed's entry point.
 pub const NO_EXTRA: Extra = Extra { watch: None, workers: None }
 
+/// `watch`: the extra's entry point, or a notice where the build has none.
+fn run_watch(
+    env: &Env,
+    argv: &List([]u8),
+    ds: &mut Diagnostics,
+    out: &mut Out,
+    extra: Extra,
+) Abort!u8 {
+    let all = argv.as_slice()
+    let watch_main = extra.watch ?? {
+        render.add(&mut out.stderr, WATCH_UNAVAILABLE)?
+        return Ok(2)
+    }
+    watch_main(env, ds, all.slice(1, all.len) ?? all)
+}
+
 /// The command `argv` (without the program name): its exit status, its
 /// output appended to `out`.
 pub fn run(
@@ -807,28 +826,17 @@ pub fn run(
             let all = argv.as_slice()
             return targetcmd.main(env, ds, all.slice(1, all.len) ?? all)
         },
+        "debug" => {
+            return run_debug(env, argv, ds, out, extra.workers)
+        },
+        "gdb" | "lldb" => {
+            let all = argv.as_slice()
+            return Ok(debugger.main(env, first, all.slice(1, all.len) ?? all))
+        },
         _ => {},
     }
-    if first == "query" {
-        let all = argv.as_slice()
-        return query.main(env, ds, all.slice(1, all.len) ?? all)
-    }
-    if first == "package" {
-        let all = argv.as_slice()
-        return packagecmd.main(env, all.slice(1, all.len) ?? all)
-    }
-    if pkgcmd.is_command(first) {
-        let all = argv.as_slice()
-        return pkgcmd.main(env, ds, first, all.slice(1, all.len) ?? all)
-    }
-    if first == "watch" {
-        let all = argv.as_slice()
-        let watch_main = extra.watch ?? {
-            render.add(&mut out.stderr, WATCH_UNAVAILABLE)?
-            return Ok(2)
-        }
-        return watch_main(env, ds, all.slice(1, all.len) ?? all)
-    }
+    if run_tool(env, ds, first, argv.as_slice())? is Some(status) { return Ok(status) }
+    if first == "watch" { return run_watch(env, argv, ds, out, extra) }
     if not is_command(first) and
         first != "lsp" and
         first != "explain" and
@@ -841,6 +849,38 @@ pub fn run(
     run_cmd(env, argv, ds, out, extra.workers)
 }
 
+// `charmi debug WHAT ...`: the command and hidden flag WHAT stands for.
+fn run_debug(
+    env: &Env,
+    argv: &List([]u8),
+    ds: &mut Diagnostics,
+    out: &mut Out,
+    workers: ?backend.Workers,
+) Abort!u8 {
+    let all = argv.as_slice()
+    defer var flag_text = List(u8).init(ds.alloc())
+    defer var again = List([]u8).init(ds.alloc())
+    match debug.expand(all.slice(1, all.len) ?? all, &mut again, &mut flag_text)? {
+        debug.Expanded.Done => run_cmd(env, &again, ds, out, workers),
+        debug.Expanded.Help => {
+            render.add(&mut out.stdout, debug.USAGE)?
+            Ok(0)
+        },
+        debug.Expanded.Unknown => {
+            render.add(&mut out.stderr, "error: unknown debug view `")?
+            render.add(&mut out.stderr, arg(argv, 1))?
+            render.add(&mut out.stderr, "`\n  = help: `charmi help debug` lists them\n")?
+            Ok(2)
+        },
+        debug.Expanded.MissingPath => {
+            render.add(
+                &mut out.stderr,
+                "error: `debug llvm-raw` needs the output path: `charmi debug llvm-raw OUT.ll [FILE]`\n",
+            )?
+            Ok(2)
+        },
+    }
+}
 // The compiler's commands (everything but the tool's own, which `run` handles).
 fn run_cmd(
     env: &Env,
@@ -940,6 +980,16 @@ fn toolchain_gate(env: &Env, argv: &List([]u8), a: &CliArgs, out: &mut Out) Abor
     )
 }
 
+// Tool subcommands that take `argv[1..]` directly.
+fn run_tool(env: &Env, ds: &mut Diagnostics, first: []u8, all: [][]u8) Abort!?u8 {
+    let rest = all.slice(1, all.len) ?? all
+    if first == "query" { return Ok(Some(query.main(env, ds, rest)?)) }
+    if first == "package" { return Ok(Some(packagecmd.main(env, rest)?)) }
+    if first == "man" { return Ok(Some(mancmd.main(env, rest)?)) }
+    if pkgcmd.is_command(first) { return Ok(Some(pkgcmd.main(env, ds, first, rest)?)) }
+    Ok(None)
+}
+
 // `charmi help CMD`: the command's own usage text.
 fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
     let c = arg(argv, 1)
@@ -960,15 +1010,23 @@ fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) A
             render.add(&mut out.stdout, targetcmd.USAGE)?
             return Ok(0)
         },
+        "gdb" | "lldb" => {
+            render.add(&mut out.stdout, debugger.USAGE)?
+            return Ok(0)
+        },
+        "query" => {
+            render.add(&mut out.stdout, query.USAGE)?
+            return Ok(0)
+        },
+        "package" => {
+            render.add(&mut out.stdout, packagecmd.USAGE)?
+            return Ok(0)
+        },
+        "man" => {
+            render.add(&mut out.stdout, mancmd.USAGE)?
+            return Ok(0)
+        },
         _ => {},
-    }
-    if c == "query" {
-        render.add(&mut out.stdout, query.USAGE)?
-        return Ok(0)
-    }
-    if c == "package" {
-        render.add(&mut out.stdout, packagecmd.USAGE)?
-        return Ok(0)
     }
     if pkgcmd.is_command(c) {
         render.add(&mut out.stdout, pkgcmd.usage_of(c))?
@@ -985,6 +1043,10 @@ fn help_for(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) A
         },
         "explain" => {
             render.add(&mut out.stdout, explain.USAGE)?
+            return Ok(0)
+        },
+        "debug" => {
+            render.add(&mut out.stdout, debug.USAGE)?
             return Ok(0)
         },
         "lsp" => {

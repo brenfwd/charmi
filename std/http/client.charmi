@@ -228,9 +228,16 @@ fn fetch_on(env: &Env, tls: &ClientConfig, text: []u8, req: Fetch) FetchError!Cl
             location.deinit()
             return Err(FetchError.TooManyRedirects)
         }
+        // Never follow an automatic downgrade from TLS (`https`/`ipps`) to plaintext (`http`/`ipp`).
+        if is_tls_scheme(&at) and not is_tls_scheme(&location) {
+            at.deinit()
+            location.deinit()
+            return Err(FetchError.InvalidResponse)
+        }
         hops +%= 1
-        hop = after_redirect(&hop, status)
-        credentials = credentials and same_origin(&at, &location)
+        let cross_origin = not same_origin(&at, &location)
+        hop = after_redirect(&hop, status, cross_origin)
+        credentials = credentials and not cross_origin
         at.deinit()
         at = location
     }
@@ -292,16 +299,22 @@ fn redirect_target(res: &ClientResponse, at: &url.Url, alloc: Allocator) ?url.Ur
 }
 
 // The request for the hop after a `status` redirect: a 303 (and a 301 or 302 after a POST) turns into a body-less
-// GET, as browsers do; 307 and 308 repeat the request.
-fn after_redirect(req: &Fetch, status: u16) Fetch {
+// GET, as browsers do; 307 and 308 repeat the request on the same origin, but strip the body across origins.
+fn after_redirect(req: &Fetch, status: u16, cross_origin: bool) Fetch {
     var next = *req
     let to_get = (status == 303 and req.method != "HEAD") or
         ((status == 301 or status == 302) and req.method == "POST")
     if to_get {
         next.method = "GET"
         next.body = ""
+    } else if cross_origin {
+        next.body = ""
     }
     next
+}
+
+fn is_tls_scheme(u: &url.Url) bool {
+    u.scheme() == "https" or u.scheme() == "ipps"
 }
 
 fn same_origin(a: &url.Url, b: &url.Url) bool {
@@ -552,10 +565,11 @@ fn read_body(
     match kind {
         BodyKind.None => Ok(),
         BodyKind.Length(n) => {
-            while buf.len() < head_len +% n {
+            let want = head_len.checked_add(n) ?? return Err(FetchError.TooLarge)
+            while buf.len() < want {
                 if not read_into(T, t, buf)? { return Err(FetchError.InvalidResponse) }
             }
-            push_all(data, buf.as_slice().slice(head_len, head_len +% n) ?? "")
+            push_all(data, buf.as_slice().slice(head_len, want) ?? "")
         },
         BodyKind.Close => {
             while read_into(T, t, buf)? {
@@ -639,14 +653,17 @@ test "a default Fetch is safe: public addresses, 16 MiB, 60 s" {
     testing.expect(not allowed(&req, "169.254.169.254:80") and allowed(&req, "8.8.8.8:443"))?
 }
 
-test "a redirect turns a POST into a GET only where browsers do" {
+test "a redirect turns a POST into a GET only where browsers do and strips cross-origin bodies" {
     let post = Fetch { method: "POST", body: "x" }
-    let see_other = after_redirect(&post, 303)
+    let see_other = after_redirect(&post, 303, false)
     testing.expect(see_other.method == "GET" and see_other.body.len == 0)?
-    let temporary = after_redirect(&post, 307)
+    let temporary = after_redirect(&post, 307, false)
     testing.expect(temporary.method == "POST" and temporary.body == "x")?
+    let cross_temp = after_redirect(&post, 307, true)
+    testing.expect(cross_temp.method == "POST" and cross_temp.body.len == 0)?
     let put = Fetch { method: "PUT", body: "y" }
-    testing.expect(after_redirect(&put, 302).method == "PUT")?
+    testing.expect(after_redirect(&put, 302, false).method == "PUT")?
+    testing.expect(after_redirect(&put, 308, true).body.len == 0)?
     testing.expect(
         credential("Authorization") and credential("COOKIE") and not credential("Accept"),
     )?
