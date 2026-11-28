@@ -73,6 +73,12 @@ pub(package) fn is_bytes(comptime T: type) bool {
     false
 }
 
+// `[]u8` and `Str`: decoded as views of the document, not copies.
+fn is_view(comptime T: type) bool {
+    comptime if T == Str { return true }
+    is_bytes(T)
+}
+
 pub(package) fn is_option(comptime T: type) bool {
     comptime if T.kind_of == .Enum { return prefixed(T.name, "?") }
     false
@@ -166,10 +172,13 @@ fn encode_user(
     comptime seen: meta.TypeSet,
 ) WriteError!void {
     comptime if T.kind_of == .Struct {
+        comptime if T.fields.len == 0 {
+            comptime @compile_error_at(T, no_pub_fields_encode(T, path))
+        }
         check_keys(T)
         w.begin_object()?
         comptime for f in T.fields {
-            comptime if skipped(T, f.name) {} else if is_patch(f.ty) {
+            comptime if skipped(T, f.name) {} else if is_patch(f.ty) or omits_none(T, f.name, f.ty) {
                 if @field(*x, f.name).is_some() {
                     w.key(key_of(T, f.name))?
                     encode_at(
@@ -442,6 +451,12 @@ pub const Dec = struct {
         }
     }
 
+    // A `[]u8` / `Str` field: a view of the document's text (escapes already decoded), valid while it lives.
+    fn view(self: &Self, comptime T: type, id: json.NodeId) DecodeError!T {
+        let s = self.ref(id).as_str() ?? return Err(DecodeError.WrongKind(id))
+        comptime if T == Str { Ok(s) } else { Ok(s.as_bytes()) }
+    }
+
     fn string(self: &Self, id: json.NodeId) DecodeError!String {
         let r = self.ref(id)
         let s = r.as_str() ?? return Err(DecodeError.WrongKind(id))
@@ -554,6 +569,8 @@ pub const Dec = struct {
     ) DecodeError!T {
         comptime if owned and not disposable(T) {
             comptime @compile_error_at(T, not_disposable(T, path))
+        } else if is_view(T) {
+            self.view(T, id)
         } else if T.kind_of == .Bool {
             match self.ref(id).as_bool() {
                 Some(b) => Ok(b),
@@ -615,6 +632,9 @@ pub fn drop(comptime T: type, x: T) void {
         if x is Some(p) {
             drop(T.variants[0].payload, p)
         }
+    } else if is_view(T) {
+        // Borrowed from the document: nothing to release.
+        unsafe { mem.leak(T, x) }  // SAFETY: a view owns nothing
     } else if disposable(T) {
         mem.dispose(x)
     } else {
@@ -627,6 +647,7 @@ pub fn drop(comptime T: type, x: T) void {
 // `mem.disposable`, and an option of a disposable type.
 fn disposable(comptime T: type) bool {
     comptime if is_option(T) { return disposable(T.variants[0].payload) }
+    comptime if is_view(T) { return true }
     mem.disposable(T)
 }
 
@@ -658,6 +679,17 @@ pub(package) fn skipped(comptime T: type, comptime name: []u8) bool {
     comptime {
         match annotation.of_field(T, name, json.field) {
             Some(a) => a.skip,
+            None => false,
+        }
+    }
+}
+
+// The field `name` (type `F`) is an option marked `@json.field(omit_none = true)`.
+fn omits_none(comptime T: type, comptime name: []u8, comptime F: type) bool {
+    comptime if not is_option(F) { return false }
+    comptime {
+        match annotation.of_field(T, name, json.field) {
+            Some(a) => a.omit_none,
             None => false,
         }
     }
@@ -763,6 +795,13 @@ fn not_disposable(comptime T: type, comptime path: []u8) []u8 {
 }
 
 // A struct decodes its `pub` fields: one with none (often one whose fields were not marked `pub`) has no decoder.
+fn no_pub_fields_encode(comptime T: type, comptime path: []u8) []u8 {
+    text.fmt(
+        "json.encode: cannot encode `{}` at `{}`: it has no `pub` fields (help: mark the fields JSON writes `pub`)",
+        (T, path),
+    )
+}
+
 fn no_pub_fields(comptime T: type, comptime path: []u8) []u8 {
     text.fmt(
         "json.decode: cannot decode `{}` at `{}`: it has no `pub` fields (help: mark the fields JSON reads `pub`)",
@@ -1086,6 +1125,27 @@ test "a variant renamed with @json.field(name = ..) is written and read under it
         gives(alloc, TestSpeed, "\"Slow\"", "\"Slow\"")
     t1.deinit()
     t2.deinit()
+    testing.expect(ok)?
+}
+
+const TestOmit = struct { pub a: u8, @json.field(omit_none = true) pub b: ?u8, pub c: ?u8 }
+
+test "omit_none leaves a None field out; other options still write null" (alloc: mem.Allocator) {
+    var ok = gives(alloc, TestOmit, "{\"a\":1}", "{\"a\":1,\"c\":null}")
+    ok = ok and gives(alloc, TestOmit, "{\"a\":1,\"b\":2,\"c\":3}", "{\"a\":1,\"b\":2,\"c\":3}")
+    testing.expect(ok)?
+}
+
+const TestView = struct { pub name: []u8, pub tag: Str, pub opt: ?[]u8 }
+
+test "[]u8 and Str fields view the document" (alloc: mem.Allocator) {
+    let doc = json.parse(alloc, "{\"name\":\"a\\nb\",\"tag\":\"t\"}")?
+    let r = json.decode(TestView, alloc, doc.root())
+    let ok = match r {
+        Ok(v) => v.name == "a\nb" and v.tag.as_bytes() == "t" and v.opt.is_none(),
+        Err(_) => false,
+    }
+    doc.deinit()
     testing.expect(ok)?
 }
 
