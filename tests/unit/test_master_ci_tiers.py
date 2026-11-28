@@ -179,6 +179,11 @@ class ScriptTest(unittest.TestCase):
         self.assertLess(text.index('echo "$line" > "$O/latest"'), text.index('t2_run "$CHARMI_CI_JOBS"'))
         self.assertIn('echo "$line2" > "$O/latest-t2"', text)
 
+    def test_the_tiers_are_read_from_the_tree_after_its_checkout(self):  # f3a710ab5: read from the previous master
+        with open(SCRIPT, encoding="utf-8") as f:
+            text = f.read()
+        self.assertLess(text.index('again_if_late "HEAD build"'), text.index("T1_STAGES=$($VERDICT tiers"))
+
 
 if __name__ == "__main__":
     unittest.main()

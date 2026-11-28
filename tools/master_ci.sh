@@ -459,14 +459,15 @@ perf_retry() {
 }
 
 t0=$(date +%s)
-T1_STAGES=$($VERDICT tiers | sed -n 's/^t1 //p')
-T2_STAGES=$($VERDICT tiers | sed -n 's/^t2 //p')
 checkout "$sha"
 c=$?
 # a HEAD build out of time is load, not code (9f9c5ec0c, 2026-11-28: 3983 s at load 65, then it succeeded): once more
 # (tests/charmc/wasm_build.py caches by tree hash host-wide, so the queue's and agents' builds of this tree are shared)
 checkout_again() { checkout "$sha"; }
 again_if_late "HEAD build" "$c" checkout_again; c=$?
+# the tiers as this tree defines them (after the checkout: the worktree held the previous master until now)
+T1_STAGES=$($VERDICT tiers | sed -n 's/^t1 //p')
+T2_STAGES=$($VERDICT tiers | sed -n 's/^t2 //p')
 if [ "$c" -ne 0 ]; then
     line=$($VERDICT judge "$sha" --record "build:$c:$O/$sha.build.log")
 else
