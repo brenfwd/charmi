@@ -15,7 +15,6 @@ class NeverWaits(base.QueueRepo):
     def setUp(self):
         super().setUp()
         self.set_evict(True)
-        qr.BASE_VERDICTS.clear()
 
     def drain(self):
         """Run the queue until it has nothing to do; no stage may have waited for a fixer."""

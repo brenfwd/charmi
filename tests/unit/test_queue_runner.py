@@ -264,7 +264,8 @@ class QueueRepo:
         self.commit("master", GOLDENS, "base goldens\n", branch_from=None)
         git(self.main, "push", "-q", "origin", "master")
         env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue"),
-                                           "CHARMI_SOURCE_ROOT": self.top})
+                                           "CHARMI_SOURCE_ROOT": self.top,
+                                           "CHARMI_BASE_RESULTS": os.path.join(self.top, "base-results")})
         env.start()
         self.addCleanup(env.stop)
         for name, value in (("ROOT", self.main), ("after_landing", lambda main: None)):
@@ -2280,12 +2281,47 @@ class FastPathTest(QueueRepo, unittest.TestCase):
         self.run_queue(once=True)
         merge = git(self.main, "rev-parse", "origin/master")
         with open(os.path.join(self.master_ci, "culprit"), "w", encoding="utf-8") as f:
-            f.write(f"{merge} alice corpus test_foo\n")
-        self.verdict(f"{merge} RED corpus culprit {merge}")
+            f.write(f"{merge} alice lsp test_foo\n")
+        self.verdict(f"{merge} RED lsp culprit {merge}")
         self.run_queue(once=True)
-        self.assertIn(f" TRUNK RED {merge[:9]} corpus culprit {merge[:9]} alice first test_foo (fixer)\n", self.events())
+        self.assertIn(f" TRUNK RED {merge[:9]} lsp culprit {merge[:9]} alice first test_foo (fixer)\n", self.events())
         self.assertNotIn(" REVERTED ", self.events())
         self.assertEqual(self.lanes("landed"), ["f"])
+
+    def test_an_infra_verdict_is_logged_and_neither_reverts_nor_clears_the_trunk_red(self):
+        self.commit("f", "docs.txt", "docs\n")
+        self.add("f")
+        self.run_queue(once=True)
+        merge = git(self.main, "rev-parse", "origin/master")
+        qr.write_entry(os.path.join(qr.queue_dir(), qr.TRUNK_RED_FILE), {"trunk": merge, "stages": {"bootstrap": ["*"]}})
+        self.verdict(f"{merge} INFRA bootstrap corpus")
+        self.run_queue(once=True)
+        self.assertIn(f" TRUNK INFRA {merge[:9]} bootstrap corpus (master-ci ran out of time", self.events())
+        self.assertNotIn(" REVERTED ", self.events())
+        self.assertNotIn(" TRUNK GREEN ", self.events())
+        self.assertEqual(qr.trunk_red()["stages"], {"bootstrap": ["*"]})
+        self.assertEqual(self.lanes("landed"), ["f"])
+
+    def test_a_t2_red_is_logged_only(self):
+        self.commit("f", "docs.txt", "docs\n")
+        self.add("f")
+        self.run_queue(once=True)
+        merge = git(self.main, "rev-parse", "origin/master")
+        with open(os.path.join(self.master_ci, "latest-t2"), "w", encoding="utf-8") as f:
+            f.write(f"{merge} RED lsp\n")
+        self.run_queue(once=True)
+        self.run_queue(once=True)  # acted on once
+        self.assertEqual(self.events().count(f" TRUNK T2 RED {merge[:9]} lsp\n"), 1)
+        self.assertNotIn(" REVERTED ", self.events())
+
+    def test_a_t1_corpus_red_reverts_the_culprit(self):
+        self.commit("f", "docs.txt", "docs\n")
+        self.add("f")
+        self.run_queue(once=True)
+        merge = git(self.main, "rev-parse", "origin/master")
+        self.verdict(f"{merge} RED corpus culprit {merge}")
+        self.run_queue(once=True)
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR f REVERTED master-ci RED corpus ")
 
     def test_a_bootstrap_red_reverts_a_gated_batch_lane_by_its_recorded_merge(self):
         self.commit("g", "gated.txt", "g\n")

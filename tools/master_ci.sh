@@ -8,7 +8,7 @@
 # scopes side by side, CHARMI_CI_JOBS=8), and publishes the IR keys of that commit with its cross and static
 # results (~/.cache/charmi-ci/irhash/<sha>.json), which later --affected runs compare against.
 #
-# GREEN: the tag `green` moves to the commit (pushed to origin, `git push -f origin green`); checkpoint-N tags and
+# GREEN (both tiers): the tag `green` moves to the commit (pushed to origin, `git push -f origin green`); checkpoint-N tags and
 # wasm seed refreshes (docs/bootstrap.md) are cut only from green commits.
 # RED: `latest` says `<sha> RED <stages>` at once, then the run bisects between `green` and the red commit, newest
 # first along the first parents, with only the cheapest failing stage (`./ci.sh --only=...`; the bootstrap only when it
@@ -43,7 +43,10 @@
 #                     bundled VS Code extension artifact (when GREEN);
 #                     <sha>.bisect-<sha2>.log each bisect step
 #     charmi-latest.vsix  the newest GREEN commit's prebuilt VS Code extension (bundled wasm server)
-#     latest          `<sha> GREEN|RED <failing stages> [culprit <sha>]` of the newest finished run
+#     latest          T1's `<sha> GREEN|RED <failing stages> [culprit <sha>]|INFRA <stages out of time>` of the
+#                     newest finished run (tiers: below, before the main flow); latest-t2 T2's `<sha> GREEN|RED|INFRA ...`
+#     t1-green        the newest T1 GREEN commit: where a T1 bisect starts
+#     <sha>.t2.log    T2's ./ci.sh output
 #     culprit         `<sha> <lane-or-author> <stage> <first failing test>` of the newest red run's bisect
 #     running         `<sha> <start time>` while a run is in progress
 #     interp-audit.day the UTC day of the last interpreter audit
@@ -301,13 +304,6 @@ publish_vsix() {
 # stage_of LABEL: the ci.sh stage a row of its table belongs to (tools/affected.py --stage-of).
 stage_of() { python3 -I tools/affected.py --stage-of "$1" | sed 's/^charmc_build$/charmc/'; }
 
-# failing LOG: the failing rows of ci.sh's table in LOG, as its stage names.
-failing() {
-    sed -n '/^ci.sh stage/,$p' "$1" | grep ' FAIL ' | sed 's/^  //; s/ *FAIL .*//' | while read -r label; do
-        stage_of "$label"
-    done | sort -u | tr '\n' ' '
-}
-
 # stage_costs LOG: `<stage> <seconds>` per failing row of ci.sh's table in LOG, cheapest first.
 stage_costs() {
     sed -n '/^ci.sh stage/,$p' "$1" | grep ' FAIL ' | sed 's/^  //' | while read -r row; do
@@ -357,11 +353,18 @@ step_run() {
 }
 
 # bisect_check COMMIT STAGES BS LOG: the failing ci STAGES (and the bootstrap when BS) at COMMIT.  0 passes, 1 fails
-# (or the HEAD build did), 2 stopped.
+# (or the HEAD build did), 2 stopped.  A corpus failure that named its tests (bisect_items, from base-results) re-runs
+# only those tests, as the queue's probes do, not the whole stage.
 bisect_check() {
     if ! checkout "$1"; then echo "the HEAD build failed" > "$4"; return 1; fi
     : > "$4"
-    if [ -n "$2" ]; then
+    if [ "$2" = corpus ] && [ -n "$bisect_items" ]; then
+        # shellcheck disable=SC2046,SC2086
+        step_run env $BISECT_ENV $BISECT_SCOPE timeout 3600 ./x test --local $(for t in $bisect_items; do echo "-k $t"; done) >> "$4" 2>&1
+        rc=$?
+        [ "$rc" -ne 125 ] || return 2
+        [ "$rc" -eq 0 ] || return 1
+    elif [ -n "$2" ]; then
         # shellcheck disable=SC2086
         step_run env $BISECT_ENV $BISECT_SCOPE timeout $MASTER_CI_CI_TIMEOUT ./ci.sh "--only=$(echo $2 | tr ' ' ',')" >> "$4" 2>&1
         rc=$?
@@ -397,68 +400,101 @@ bisect_walk() {
     done
 }
 
+# The tiers (scratch plan queue-v2, stage 2: a verdict in < 30 min, not every 2 h).  T1 -- the HEAD build, the
+# bootstrap fixpoint and the corpus (master_ci_verdict.T1_CI_STAGES) -- is the verdict in `latest`: a T1 RED is
+# bisected and reverts its culprit (fast_lane.REVERT_STAGES).  T2 -- every other ci.sh stage -- runs after a T1 GREEN,
+# writes `latest-t2` and is only logged.  A part that runs out of time (exit 124) is run once more, alone and at half
+# the jobs; out of time again, the verdict is `INFRA <stages>` (the machine, not the code: never RED, never bisected).
+# Every finished stage's items go to the base-results cache the queue reads (tools/coord/base_results.py).
+MASTER_CI_T1_TIMEOUT=${MASTER_CI_T1_TIMEOUT:-5400}
+MASTER_CI_T2_MAX_AGE=${MASTER_CI_T2_MAX_AGE:-10800}
+VERDICT="python3 -I tools/coord/master_ci_verdict.py"
+HALF_JOBS=$(( (CHARMI_CI_JOBS + 1) / 2 ))
+
+# bootstrap_run JOBS: T1's `ci.sh --bootstrap`.
+bootstrap_run() {
+    # shellcheck disable=SC2086
+    CHARMI_CI_JOBS=$1 CHARMI_TEST_JOBS=$1 $SCOPE timeout $MASTER_CI_T1_TIMEOUT ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1
+}
+# t1_run JOBS: T1's ci.sh stages.
+t1_run() {
+    # shellcheck disable=SC2086
+    CHARMI_CI_JOBS=$1 $SCOPE timeout $MASTER_CI_T1_TIMEOUT ./ci.sh --no-preflight --only=$T1_STAGES > "$O/$sha.main.log" 2>&1
+}
+# t2_run JOBS: T2, which also publishes the IR keys (cross, static) for later --affected runs.
+t2_run() {
+    # shellcheck disable=SC2086
+    CHARMI_CI_JOBS=$1 CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout $MASTER_CI_CI_TIMEOUT ./ci.sh --no-preflight --cache-rotate --only=$T2_STAGES > "$O/$sha.t2.log" 2>&1
+}
+# again_if_late NAME RC FN: RC, or FN's status when RC is a timeout: FN once more at HALF_JOBS (alone on the run).
+again_if_late() {
+    [ "$2" -eq 124 ] || return "$2"
+    echo "master-ci: $sha $1 ran out of time at load $(cut -d' ' -f1 /proc/loadavg); once more at $HALF_JOBS jobs"
+    "$3" "$HALF_JOBS"
+}
+# t2_due: T2 runs on this master unless a newer one waits for its T1 and the last T2 verdict is recent (coalescing:
+# the newest trunk is tested first, but T2 is never starved for more than MASTER_CI_T2_MAX_AGE seconds).
+t2_due() {
+    next=$(newest) || return 0
+    [ "$next" != "$sha" ] && [ ! -e "$O/$next.out" ] || return 0
+    [ -f "$O/latest-t2" ] || return 0
+    [ $(( $(date +%s) - $(stat -c %Y "$O/latest-t2") )) -ge "$MASTER_CI_T2_MAX_AGE" ]
+}
+# perf_retry: a performance budget that fails alone in T2 is re-run (twice at most) alone on the machine, as gate.sh
+# does; 0 when a re-run passes.
+perf_retry() {
+    table=$(sed -n '/^ci.sh stage/,$p' "$O/$sha.t2.log")
+    [ -n "$table" ] && [ "$(echo "$table" | grep ' FAIL ' | grep -vc 'performance (serial)')" -eq 0 ] \
+        && echo "$table" | grep -q 'performance (serial) *FAIL' || return 1
+    for try in 1 2; do
+        # CLAUDE.md: a budget failure is checked on an idle machine; wait (up to 30 min) for the 1-min load to
+        # drop below 6, as gate.sh does (not when the stage runs on the remote: ./ci.sh --only below sends it there)
+        w=0; while [ -z "$CHARMI_CI_REMOTE" ] && [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
+        echo "PERF RETRY $try at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s" >> "$O/$sha.t2.log"
+        # shellcheck disable=SC2086
+        ( flock 7; $SCOPE timeout 1800 ./ci.sh --only=performance ) 7>"$T/perf.lock" \
+            > "$O/$sha.perf$try.log" 2>&1 && { echo "PERF RETRY $try PASS" >> "$O/$sha.t2.log"; return 0; }
+    done
+    return 1
+}
+
 t0=$(date +%s)
-fail=""
-ci_note=""
-if ! checkout "$sha"; then
-    fail="charmc-build"
+T1_STAGES=$($VERDICT tiers | sed -n 's/^t1 //p')
+T2_STAGES=$($VERDICT tiers | sed -n 's/^t2 //p')
+checkout "$sha"
+c=$?
+if [ "$c" -ne 0 ]; then
+    line=$($VERDICT judge "$sha" --record "build:$c:$O/$sha.build.log")
 else
     # The vendored libraries first (ci.sh does it too; here once, before its two concurrent runs).
     # shellcheck disable=SC2086
     for vt in host wasm32-wasi; do
         nice -n 10 $SCOPE timeout 7200 uv run --group libcbuild python tools/vendored.py --targets "$vt" >> "$O/$sha.vendored.log" 2>&1 || true
     done
-    # The heavy stages: both slots, from here to release_slots.  The tree passed preflight at its gate or fast-lane
-    # landing, so ci.sh skips it (--no-preflight; it took 3086 s under load on c36d12068 and finds nothing on master).
+    # The heavy stages.  The tree passed preflight at its gate or fast-lane landing, so ci.sh skips it
+    # (--no-preflight; it took 3086 s under load on c36d12068 and finds nothing on master).
     t_wait=$(date +%s)
     take_slots run
     rm -f "$O/wanted"
     echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
-    # shellcheck disable=SC2086
-    CHARMI_TEST_JOBS=4 $SCOPE timeout $MASTER_CI_CI_TIMEOUT ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1 &
+    bootstrap_run "$CHARMI_CI_JOBS" &
     bpid=$!
-    # shellcheck disable=SC2086
-    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout $MASTER_CI_CI_TIMEOUT ./ci.sh --no-preflight --cache-rotate > "$O/$sha.main.log" 2>&1
+    t1_run "$CHARMI_CI_JOBS"
     a=$?
     wait $bpid
     b=$?
-    table=$(sed -n '/^ci.sh stage/,$p' "$O/$sha.main.log")
-    # A performance budget that fails alone is re-run (twice at most) alone on the machine, as gate.sh does.
-    if [ "$a" -ne 0 ] && [ -n "$table" ] && [ "$(echo "$table" | grep ' FAIL ' | grep -vc 'performance (serial)')" -eq 0 ] \
-            && echo "$table" | grep -q 'performance (serial) *FAIL'; then
-        for try in 1 2; do
-            # CLAUDE.md: a budget failure is checked on an idle machine; wait (up to 30 min) for the 1-min load to
-            # drop below 6, as gate.sh does (not when the stage runs on the remote: ./ci.sh --only below sends it there)
-            w=0; while [ -z "$CHARMI_CI_REMOTE" ] && [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
-            echo "PERF RETRY $try at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s" >> "$O/$sha.main.log"
-            # shellcheck disable=SC2086
-            ( flock 7; $SCOPE timeout 1800 ./ci.sh --only=performance ) 7>"$T/perf.lock" \
-                > "$O/$sha.perf$try.log" 2>&1 && { a=0; echo "PERF RETRY $try PASS" >> "$O/$sha.main.log"; break; }
-        done
-    fi
-    if [ "$a" -ne 0 ]; then
-        stages=$(failing "$O/$sha.main.log")
-        if [ -z "$stages" ]; then
-            # ci.sh died before its table: killed (exit 137 or 143, e.g. its scope's MemoryMax: systemd stops a scope
-            # after an oom-kill in it, which ends ci.sh with SIGTERM) or failed before any stage ran.  No stage to
-            # bisect with --only, so no bisect (an --only of no real stage passes on every commit).
-            fail="ci.sh(exit-$a,no-table)"
-            case $a in
-                137|143) ci_note="ci.sh was killed (exit $a) before its table (an oom-kill in charmi.slice in"
-                    ci_note="$ci_note journalctl --user, or ~/.local/state/charmi-rss-guard.log?)" ;;
-                124) ci_note="ci.sh ran past its ${MASTER_CI_CI_TIMEOUT} s cap before its table (load"
-                    ci_note="$ci_note $(cut -d' ' -f1 /proc/loadavg); a hang if a stage log stopped, else load)" ;;
-                *) ci_note="ci.sh exited $a before its table (see $sha.main.log)" ;;
-            esac
-        else
-            fail=$stages
-        fi
-    fi
-    [ "$b" -eq 0 ] || fail="$fail bootstrap"
-    interp_audit "$sha" || fail="$fail interp-audit"
+    again_if_late bootstrap "$b" bootstrap_run; b=$?
+    again_if_late "T1 ci.sh" "$a" t1_run; a=$?
+    audit=0
+    interp_audit "$sha" || audit=1
+    line=$($VERDICT judge "$sha" --record "bootstrap:$b:$O/$sha.bs.log" "ci:$a:$O/$sha.main.log:$T1_STAGES" \
+        "audit:$audit:$O/$sha.audit.log")
 fi
+[ -n "$line" ] || line="$sha RED master-ci-verdict"  # the judge itself failed: say so, never GREEN
 release_slots
-fail=$(echo $fail)
+verdict=$(echo "$line" | cut -d' ' -f2)
+fail=""
+[ "$verdict" != RED ] || fail=$(echo "$line" | cut -d' ' -f3-)
 date -u +%F > "$O/full.day"
 # A RED verdict is `latest` at once, not after the bisect (hours): queue_waiting's age and `./x st` see it.  Not
 # <sha>.out: skip_run keys on that, and a bisect that is killed must run again.
@@ -467,19 +503,19 @@ date -u +%F > "$O/full.day"
 bisect_note=""
 vsix_note=""
 culprit=""
-if [ -z "$fail" ]; then
-    line="$sha GREEN"
-    git -C "$R" tag -f green "$sha" > /dev/null && git -C "$R" push -q -f origin refs/tags/green \
-        || bisect_note="WARN: the green tag was not pushed"
-    if publish_vsix "$sha"; then
-        [ -f "$O/$sha.vsix" ] && vsix_note="vsix: $O/$sha.vsix ($O/charmi-latest.vsix)"
-    else
-        bisect_note="${bisect_note:+$bisect_note; }WARN: vsix packaging failed (see $sha.vsix.log)"
-    fi
+ci_note=""
+if [ "$verdict" = INFRA ]; then
+    bisect_note="out of time twice (load $(cut -d' ' -f1 /proc/loadavg)): the machine, not the code; no bisect"
+elif [ "$verdict" = GREEN ]; then
+    echo "$sha" > "$O/t1-green"
 else
-    # The bisect: the commits after `green` on master's first-parent line, newest first.
+    # The bisect: the commits after the last T1 GREEN (else the `green` tag) on master's first-parent line, newest
+    # first.  The failing corpus tests are read now, while the worktree is at $sha.
+    bisect_items=$($VERDICT items "$sha" corpus | tr '\n' ' ')
     git -C "$R" fetch -q -f origin "refs/tags/green:refs/tags/green" 2>/dev/null
-    good=$(git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
+    good=$(git -C "$R" rev-parse -q --verify "$(cat "$O/t1-green" 2>/dev/null)^{commit}" \
+        || git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
+    case " $fail " in *" ci.sh("*) ci_note="ci.sh died before its table (see $sha.main.log)" ;; esac
     ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g; s/ interp-audit / /g; s/ ci\.sh([^ ]*) / /g' \
         | xargs)
     case " $fail " in *" bootstrap "*) bs=1 ;; *) bs="" ;; esac
@@ -559,6 +595,38 @@ fi
 } > "$O/$sha.out"
 echo "$line" > "$O/latest"
 echo "$line"
+
+# T2, after a T1 GREEN.  `green` (checkpoint tags, seed refreshes) and the VS Code artifact need both tiers GREEN.
+if [ "$verdict" = GREEN ] && t2_due; then
+    echo "$sha T2 $(date -u +%FT%TZ)" > "$O/running"
+    t2_run "$CHARMI_CI_JOBS"
+    a2=$?
+    again_if_late T2 "$a2" t2_run; a2=$?
+    [ "$a2" -eq 0 ] || ! perf_retry || a2=0
+    line2=$($VERDICT judge "$sha" --record "ci:$a2:$O/$sha.t2.log:$T2_STAGES")
+    [ -n "$line2" ] || line2="$sha RED master-ci-verdict"
+    t2_note=""
+    if [ "$(echo "$line2" | cut -d' ' -f2)" = GREEN ]; then
+        git -C "$R" tag -f green "$sha" > /dev/null && git -C "$R" push -q -f origin refs/tags/green \
+            || t2_note="WARN: the green tag was not pushed"
+        if publish_vsix "$sha"; then
+            [ -f "$O/$sha.vsix" ] && t2_note="${t2_note:+$t2_note; }vsix: $O/$sha.vsix ($O/charmi-latest.vsix)"
+        else
+            t2_note="${t2_note:+$t2_note; }WARN: vsix packaging failed (see $sha.vsix.log)"
+        fi
+    fi
+    {
+        echo "T2 $sha, finished $(date -u +%FT%TZ)"
+        sed -n '/^ci.sh stage/,$p' "$O/$sha.t2.log" 2>/dev/null
+        grep -E '^irhash|IR keys' "$O/$sha.t2.log" 2>/dev/null | tail -2
+        [ -z "$t2_note" ] || echo "note: $t2_note"
+        echo "T2 $line2"
+    } >> "$O/$sha.out"
+    echo "$line2" > "$O/latest-t2"
+    echo "T2 $line2"
+elif [ "$verdict" = GREEN ]; then
+    echo "T2 skipped: a newer master waits for its T1" >> "$O/$sha.out"
+fi
 # a master that landed during this run (the push's `systemctl start` was a no-op while it ran) gets its run now
 release_slots
 newest_now=$(newest) && [ "$newest_now" != "$sha" ] && exec "$0"

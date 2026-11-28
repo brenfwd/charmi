@@ -1,0 +1,170 @@
+"""master-ci's verdicts (tools/master_ci.sh), decided from the parts of a tier's run: what failed is RED, what ran out
+of time is INFRA (the machine, not the code: 2026-11-28, master-ci's last three REDs were its own 4 h timeouts at
+load 50-90), the rest GREEN.  Each finished stage's items go to the shared base-results cache (base_results.py),
+which the landing queue reads instead of probing the trunk.
+
+    master_ci_verdict.py judge SHA [--record] KIND:RC:LOG[:STAGE,...] ...   prints `<sha> GREEN|RED <stages>|INFRA <stages>`
+    master_ci_verdict.py items SHA STAGE                                    the failing items base-results names
+
+KIND is `build` (the HEAD build: charmc-build), `bootstrap` (`ci.sh --bootstrap`), `ci` (`ci.sh --only=STAGES`; its
+table names the failing stages, its UNFINISHED banners the ones a timeout stopped) or `audit` (interp-audit).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from typing import NamedTuple
+
+COORD_DIR = os.path.dirname(os.path.abspath(__file__))
+TOOLS_DIR = os.path.dirname(COORD_DIR)
+ROOT = os.path.dirname(TOOLS_DIR)
+sys.path.insert(0, COORD_DIR)
+sys.path.insert(0, TOOLS_DIR)
+import affected  # noqa: E402
+import base_results  # noqa: E402
+from queue_runner import bootstrap_failures  # noqa: E402
+
+TIMEOUT = 124  # timeout(1)'s exit status: the run ran out of time
+KILLED = (137, 143)  # SIGKILL (a memory kill), SIGTERM (systemd stopping the scope after one)
+# Tier 1 reverts its culprit (fast_lane.REVERT_STAGES); tier 2 is logged.  T1 is what a broken trunk shows first:
+# the HEAD build, the bootstrap fixpoint, the corpus.  T2 is everything else ci.sh runs.
+T1_CI_STAGES = ("corpus",)
+T2_CI_STAGES = tuple(s for s in affected.CI_STAGES if s not in T1_CI_STAGES)
+TABLE_HEAD = "ci.sh stage"
+UNFINISHED = re.compile(r"^==== ci\.sh: UNFINISHED (.+?) \(stopped", re.MULTILINE)
+
+
+class Part(NamedTuple):
+    kind: str  # build | bootstrap | ci | audit
+    rc: int
+    log: str  # the part's output
+    stages: tuple[str, ...] = ()  # a ci part's --only stages
+
+
+class Judgement(NamedTuple):
+    red: tuple[str, ...]
+    infra: tuple[str, ...]
+    finished: dict  # stage -> its failing items ([] green, [WHOLE] failed naming none), for base-results
+
+    def line(self, sha: str) -> str:
+        if self.red:
+            return f"{sha} RED {' '.join(self.red)}"
+        if self.infra:
+            return f"{sha} INFRA {' '.join(self.infra)}"
+        return f"{sha} GREEN"
+
+
+def stage_labels() -> dict:
+    with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+        return affected.stage_labels(f.read())
+
+
+def stage_of(label: str, labels: dict) -> str:
+    """The ci.sh stage of a table row's or a banner's label (as `affected.py --stage-of`)."""
+    label = label.strip()
+    stage = labels.get(label, label.replace(" ", "_"))
+    return "charmc" if stage == "charmc_build" else stage
+
+
+def table_rows(log: str) -> list[tuple[str, str]]:
+    """(label, PASS|FAIL|...) of each row of ci.sh's table in `log`."""
+    if TABLE_HEAD not in log:
+        return []
+    rows = []
+    for line in log.split(TABLE_HEAD, 1)[1].splitlines()[1:]:
+        m = re.match(r"^  (.+?) +(PASS|FAIL|SKIP)\b", line)
+        if m:
+            rows.append((m.group(1), m.group(2)))
+    return rows
+
+
+def judge_ci(part: Part, labels: dict) -> tuple[list[str], list[str], dict]:
+    """(red, infra, finished) of one `ci.sh --only=STAGES` run."""
+    rows = table_rows(part.log)
+    failing = sorted({stage_of(label, labels) for label, result in rows if result == "FAIL"})
+    stopped = sorted({stage_of(label, labels) for label in UNFINISHED.findall(part.log)} - set(failing))
+    finished = {}
+    for label, result in rows:
+        stage = stage_of(label, labels)
+        if stage not in stopped:
+            finished[stage] = (bootstrap_failures(part.log) or [base_results.WHOLE]) if result == "FAIL" else []
+    if part.rc == 0:
+        return [], [], finished
+    if part.rc == TIMEOUT:
+        return failing, stopped or list(part.stages) or ["ci.sh"], finished
+    if not rows:
+        return [f"ci.sh(exit-{part.rc},no-table)"], [], {}
+    return failing or [f"ci.sh(exit-{part.rc})"], stopped, finished
+
+
+def judge(parts: list[Part]) -> Judgement:
+    """The tier's verdict: RED names what failed; INFRA (only when nothing failed) what ran out of time."""
+    labels = stage_labels()
+    red: list[str] = []
+    infra: list[str] = []
+    finished: dict = {}
+    for part in parts:
+        if part.kind == "ci":
+            r, i, f = judge_ci(part, labels)
+            red += r
+            infra += i
+            finished.update(f)
+            continue
+        stage = {"build": "charmc-build", "bootstrap": "bootstrap", "audit": "interp-audit"}[part.kind]
+        if part.rc == TIMEOUT:
+            infra.append(stage)
+        elif part.rc != 0:
+            red.append(stage)
+            finished[stage] = (bootstrap_failures(part.log) if part.kind == "bootstrap" else []) or [base_results.WHOLE]
+        else:
+            finished[stage] = []
+    return Judgement(tuple(dict.fromkeys(red)), tuple(dict.fromkeys(infra)), finished)
+
+
+def record(sha: str, judgement: Judgement, directory: str | None = None) -> None:
+    for stage, failing in judgement.finished.items():
+        base_results.record(sha, stage, failing, whole=True, directory=directory)
+
+
+def parse_part(spec: str) -> Part:
+    kind, rc, log, *rest = spec.split(":", 3)
+    try:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    return Part(kind, int(rc), text, tuple(s for s in (rest[0] if rest else "").split(",") if s))
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    j = sub.add_parser("judge")
+    j.add_argument("sha")
+    j.add_argument("--record", action="store_true", help="write the finished stages to base-results")
+    j.add_argument("parts", nargs="+", metavar="KIND:RC:LOG[:STAGES]")
+    it = sub.add_parser("items")
+    it.add_argument("sha")
+    it.add_argument("stage")
+    sub.add_parser("tiers", help="print `t1 STAGES` and `t2 STAGES`: the ci.sh stages of each tier")
+    a = ap.parse_args(argv)
+    if a.cmd == "tiers":
+        print("t1 " + ",".join(T1_CI_STAGES))
+        print("t2 " + ",".join(T2_CI_STAGES))
+        return 0
+    if a.cmd == "items":
+        entry = base_results.load(a.sha).get(a.stage, {})
+        print("\n".join(i for i in entry.get("failing", []) if i != base_results.WHOLE))
+        return 0
+    judgement = judge([parse_part(p) for p in a.parts])
+    if a.record:
+        record(a.sha, judgement)
+    print(judgement.line(a.sha))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
