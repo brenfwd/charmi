@@ -1108,7 +1108,7 @@ def last_lines(text: str, n: int = 6) -> str:
 
 
 # The lines of a red stage's output that say what failed: the gate's verdict, ci.sh's failed stage rows, test failures.
-FAILURE_LINE = re.compile(r"^(VERIFY |GATE |FAIL|ERROR|.*\b(FAIL|FAILED|Error|error)\b)")
+FAILURE_LINE = re.compile(r"^(VERIFY |GATE |FAIL|ERROR|.*\b(FAIL|FAILED|Error|error)\b|.*: no result in \d+ s$)")  # the last: sh's timeout
 GIT_WARNING = re.compile(r"^(warning|hint): ")
 
 
