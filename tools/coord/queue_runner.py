@@ -686,7 +686,22 @@ def ensure_service() -> None:
     print(f"queue: {SERVICE} running (systemctl --user status {SERVICE}; events: {os.path.join(queue_dir(), 'log')})")
 
 
+def update_checkout(main: str) -> None:
+    """Bring the checkout the unit runs the runner from up to origin/<trunk> (fast-forward only), so that a restart
+    runs the code just landed: 2026-11-28 a restart after a runner fix ran the code of before it, because a push
+    from a worktree leaves this checkout behind.  A checkout off the trunk or with local commits is left alone."""
+    if not fetch_or_log(main, TRUNK):
+        return
+    branch = git(main, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if branch != TRUNK:
+        print(f"queue: {main} is on {branch}, not {TRUNK}: the runner runs its code", file=sys.stderr)
+        return
+    if git(main, "merge", "-q", "--ff-only", ORIGIN_TRUNK).returncode != 0:
+        print(f"queue: {main} cannot fast-forward to {ORIGIN_TRUNK}: the runner runs its code", file=sys.stderr)
+
+
 def cmd_restart(args: argparse.Namespace) -> int:
+    update_checkout(main_checkout())
     install_unit()
     return systemctl("restart", SERVICE).returncode
 
@@ -945,15 +960,18 @@ class Steps:
         after landing)."""
         return self.gate("bootstrap", "bootstrap")
 
-    def wait_for_push(self, tip: str) -> str:
-        """Wait, with no deadline, until origin/integ is not `tip` (a fixer pushed); its new tip.  (A remote branch
-        has nothing to watch, so this daemon looks every PUSH_POLL seconds; agents use `./x wait` on the log.)"""
+    def wait_for_push(self, tip: str, other_fix=lambda: False) -> str:
+        """Wait, with no deadline, until origin/integ is not `tip` (a fixer pushed; its new tip is returned) or
+        `other_fix()` is true ("" is returned).  (A remote branch has nothing to watch, so this daemon looks every
+        PUSH_POLL seconds; agents use `./x wait` on the log.)"""
         while True:
             time.sleep(PUSH_POLL)
             fetch_or_log(self.worktree, INTEG, delays=())
             new = rev(self.worktree, f"origin/{INTEG}")
             if new and new != tip:
                 return new
+            if other_fix():
+                return ""
 
     def publish(self) -> None:
         """After a landing: build the -O2 compiler of the new master for the agents, in the background, so the next
@@ -1468,24 +1486,47 @@ def start_train(worktree: str, train: list[Entry], steps) -> None:
     log(f"TRAIN {len(train)} lane(s): {' '.join(e.lane for e in train)}")
     steps.begin()
     if merge_train(worktree, train):
-        await_fix(worktree, steps)
+        await_fix(worktree, steps, train)
 
 
 def waiting_path() -> str:
     return os.path.join(queue_dir(), "waiting")
 
 
-def await_fix(worktree: str, steps) -> None:
-    """Wait for a new commit on origin/integ and check it out: the train starts again from preflight.  The tip
-    waited on is kept in `waiting`, so that a runner started again goes on waiting instead of gating it."""
+def await_fix(worktree: str, steps, train: list[Entry] | None = None) -> None:
+    """Wait for a fix and take it: a new commit on origin/integ is checked out; with the train given, a moved
+    origin/<trunk> (a fix landed there directly) merges the train again on it, and a pending priority lane (the
+    trunk fix) joins it.  Each starts the train again from preflight.  (2026-11-28: the train waited on integ alone
+    while the fix sat in pending and then landed on master.)  The tip waited on is kept in `waiting`, so that a
+    runner started again goes on waiting instead of gating it."""
     tip = rev(worktree, "HEAD")
+    trunk = rev(worktree, ORIGIN_TRUNK)
     with open(waiting_path(), "w", encoding="utf-8") as f:
         f.write(tip + "\n")
-    new = steps.wait_for_push(tip)
+    reason = ""
+
+    def other_fix() -> bool:
+        nonlocal reason
+        if train is None:
+            return False
+        if EVICT and pending_priority(worktree):
+            reason = "priority"
+        elif fetch_or_log(worktree, TRUNK, delays=()) and rev(worktree, ORIGIN_TRUNK) != trunk:
+            reason = "trunk"
+        return bool(reason)
+
+    new = steps.wait_for_push(tip, other_fix)
     os.remove(waiting_path())
     fetch_or_log(worktree)
+    if reason == "priority" and join_priority(worktree, train):
+        return
+    if reason == "trunk":
+        log(f"TRUNK MOVED {ORIGIN_TRUNK} {trunk[:9]} -> {rev(worktree, ORIGIN_TRUNK)[:9]}: the train is merged "
+            "again on it and starts again from preflight")
+        merge_train(worktree, train, keep_fixes_of=rev(worktree, f"origin/{INTEG}"))
+        return
     git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
-    log(f"PUSHED origin/{INTEG} {tip[:9]} -> {new[:9]}: the train starts again from preflight")
+    log(f"PUSHED origin/{INTEG} {tip[:9]} -> {short(worktree)}: the train starts again from preflight")
 
 
 def gated_dir() -> str:
@@ -2006,11 +2047,16 @@ class PriorityJoined(Exception):
     """A red trunk held the train and pending priority lanes (the trunk fix) were merged into it: start again."""
 
 
+def pending_priority(worktree: str) -> list[Entry]:
+    """The pending gated priority lanes that are not held: the likely fix of a red trunk."""
+    return [e for e in pending() if e.priority and e.lane_path not in LANDS_ALONE and not held(worktree, e)]
+
+
 def join_priority(worktree: str, train: list[Entry]) -> bool:
     """The train is red because the trunk is: merge the pending gated priority lanes (the trunk fix, 2026-11-28:
     masterci-fix-e5d2 sat in pending behind the train it would have turned green) into the train and publish it.
     False when no such lane is pending: the train waits for a fixer as before."""
-    joining = [e for e in pending() if e.priority and e.lane_path not in LANDS_ALONE]
+    joining = pending_priority(worktree)
     if not joining:
         return False
     for e in joining:
@@ -2117,7 +2163,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         if missing:
             log(f"CONFLICT {' '.join(missing)}: not merged into origin/{INTEG} (a fixer merges "
                 f"{' '.join('origin/' + lane for lane in missing)} into origin/{INTEG} and pushes)")
-            await_fix(worktree, steps)
+            await_fix(worktree, steps, train)
             continue
         try:
             stage, out = run_stages(worktree, steps, train, resume_at=resume_at)
@@ -2168,7 +2214,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                 continue
         if evict_requests():  # do not wait for a fixer: the loop's top evicts first
             continue
-        await_fix(worktree, steps)
+        await_fix(worktree, steps, train)
     head = short(worktree)
     for e in train:
         extra = {"autofmt": formatted[e.lane]} if e.lane in formatted else {}  # shown by `./x queue list`
@@ -2252,7 +2298,7 @@ def next_train(worktree: str, steps) -> list[Entry]:
         log(f"RESUMED train {' '.join(e.lane for e in train)} at {short(worktree)}")
         with contextlib.suppress(FileNotFoundError), open(waiting_path(), encoding="utf-8") as f:
             if f.read().strip() == integ:
-                await_fix(worktree, steps)
+                await_fix(worktree, steps, train)
         return train
     waiting = []
     for e in pending():
@@ -2311,7 +2357,8 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     steps = steps or Steps(worktree)
     fast_steps = fast_steps or Steps(fast_worktree, fast_lane.FAST_LANE)
     pause = wait or wait_for_work
-    log(f"RUNNER started pid={os.getpid()} worktree={worktree}")
+    code = git(main, "rev-parse", "--short=9", "HEAD").stdout.strip()  # the commit its code is (update_checkout)
+    log(f"RUNNER started pid={os.getpid()} worktree={worktree} code={code}")
     if fetch_or_log(worktree):
         migrate(worktree)
     if args.forever:

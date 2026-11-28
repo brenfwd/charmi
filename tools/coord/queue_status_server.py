@@ -227,7 +227,7 @@ def serve(port: int) -> int:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Read-only HTTP status page for the landing queue.")
-    ap.add_argument("--port", type=int, default=int(os.environ.get("CHARMI_QUEUE_STATUS_PORT", DEFAULT_PORT)))
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     return serve(ap.parse_args(argv).port)
 
 
