@@ -502,9 +502,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"queue: --tests names files that do not exist on {lane} ({tip[:8]}): {' '.join(gone)}", file=sys.stderr)
         return 2
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
-    if trailers:
-        print(f"queue: {lane}: {session_trailer.refusal(trailers)}", file=sys.stderr)
-        return 2
+    if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
+        print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
     # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
@@ -812,6 +811,14 @@ class Steps:
             log("PREFLIGHT " + ", ".join(laps))
         return ok, out
 
+    def style_update(self) -> tuple[bool, str]:
+        """Delete or lower the style-lint baseline rows (`./x style-lint --update`); the caller checks and commits."""
+        return self.sh("style", os.path.join(self.worktree, "x"), "style-lint", "--update")
+
+    def ratchet_update(self) -> tuple[bool, str]:
+        """Lower tools/ratchet.json to the current counts (`./x ratchet --update`); the caller checks and commits."""
+        return self.sh("ratchet", os.path.join(self.worktree, "x"), "ratchet", "--update")
+
     def fmt(self, files: list[str]) -> tuple[bool, str]:
         """Format `files` with this tree's dev compiler (the red preflight just built it) and commit them."""
         ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *files)
@@ -1008,14 +1015,25 @@ def is_publish_process(pid: int) -> bool:
 
 
 def is_process_of(pid: int, script: str) -> bool:
-    """Whether `pid` runs `script` (its command line says so); true where /proc cannot tell."""
+    """Whether `pid` runs `script` (its command line says so); true where nothing can tell."""
+    if not os.path.isdir("/proc"):
+        return ps_command_has(pid, script)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return script.encode() in f.read()
     except FileNotFoundError:
-        return not os.path.isdir("/proc/self")  # no such process, or no /proc at all
+        return False  # no such process
     except OSError:
         return True
+
+
+def ps_command_has(pid: int, script: str) -> bool:
+    """`is_process_of` without /proc (macOS): the command line from `ps`."""
+    try:
+        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return script in p.stdout
 
 
 def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
@@ -1071,6 +1089,8 @@ class PreflightFailure(NamedTuple):
     files: list[str]  # repo paths the output names; [] = cannot attribute
     commits: list[str]  # trailer only
     autofmt: bool  # fmt, and every file from a `Diff in` line (not a syntax error: that is broken code)
+    autoratchet: bool = False  # ratchet, and it asks to lower the counts (`./x ratchet --update` may fix it)
+    autostyle: bool = False  # style-lint baseline rows to delete or lower and no new finding (`./x style-lint --update`)
 
 
 PREFLIGHT_FAIL = re.compile(r"^preflight: FAIL: (.*)$", re.MULTILINE)
@@ -1081,6 +1101,11 @@ PREFLIGHT_FILE_LINES = {  # check -> the output lines that name its files (group
     "seed": [r"^\s*--> (\S+?):\d+:\d+"],
     "fmt": [r"^Diff in (\S+):$", r"^error: (\S+) not formatted"],
 }
+RATCHET_LOWER = "lower the counts"  # ratchet's FAIL line when tools/ratchet.json can be lowered
+RATCHET_BASELINE = "tools/ratchet.json"
+STYLE_BASELINE = "tools/style-lint-baseline.tsv"
+STYLE_STALE = re.compile(r"^style-lint: \S+: `.*` (?:no longer offends: delete the row|shrank to \d+: lower the row)",
+                         re.MULTILINE)
 FMT_SYNTAX = re.compile(r"^error: (\S+) not formatted", re.MULTILINE)
 FAIL_CHECKS = (("tracked files under scratch/", "scratch"), ("Claude-Session trailer", "trailer"),
                ("unconverted", "defer-let"), ("formatting check failed", "fmt"), ("uses a construct newer", "seed"))
@@ -1100,7 +1125,9 @@ def preflight_failure(out: str) -> PreflightFailure:
     if check == "defer-let":
         files = [f.strip() for f in fail.split(" in ", 1)[-1].split("\n")[0].split(",") if f.strip()]
     autofmt = check == "fmt" and bool(files) and not FMT_SYNTAX.search(out)
-    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt)
+    autoratchet = check == "ratchet" and RATCHET_LOWER in out
+    autostyle = check in ("lint", "style-lint") and bool(STYLE_STALE.search(out)) and "new finding(s)" not in out
+    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt, autoratchet, autostyle)
 
 
 BOOTSTRAP_FAIL = re.compile(r"^\s*FAIL\s+((?:run|reject|test)/\S+)$", re.MULTILINE)
@@ -1837,6 +1864,106 @@ def autofmt(worktree: str, steps, train: list[Entry], out: str, tried: set[str])
     return by_lane
 
 
+def only_decreases(old, new) -> bool:
+    """`new` is `old` with numbers lowered and list entries or keys dropped: nothing rose, nothing was added."""
+    if isinstance(old, dict):
+        return isinstance(new, dict) and set(new) <= set(old) and all(only_decreases(old[k], v) for k, v in new.items())
+    if isinstance(old, list):
+        return isinstance(new, list) and set(new) <= set(old)
+    return isinstance(new, (int, float)) and not isinstance(new, bool) and new <= old
+
+
+def ratchet_lowered(worktree: str) -> bool:
+    """The worktree's tools/ratchet.json differs from HEAD's and only decreases."""
+    old = git(worktree, "show", f"HEAD:{RATCHET_BASELINE}").stdout
+    try:
+        with open(os.path.join(worktree, RATCHET_BASELINE), encoding="utf-8") as f:
+            new = json.load(f)
+        return new != json.loads(old) and only_decreases(json.loads(old), new)
+    except (OSError, ValueError):
+        return False
+
+
+def style_rows(text: str) -> tuple[list[str], dict[tuple[str, ...], list[int]]]:
+    """The style-lint baseline's non-row lines (header) and its rows: (rule, path, item) -> measures, largest first."""
+    header, rows = [], {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            header.append(line)
+            continue
+        cols = line.split("\t")
+        measure = int(cols[3]) if len(cols) > 3 and cols[3].isdigit() else 0
+        rows.setdefault(tuple(cols[:3]), []).append(measure)
+    return header, {k: sorted(v, reverse=True) for k, v in rows.items()}
+
+
+def style_lowered(worktree: str) -> bool:
+    """The worktree's style-lint baseline differs from HEAD's, keeps its header, and only deletes rows or lowers measures."""
+    old = git(worktree, "show", f"HEAD:{STYLE_BASELINE}").stdout
+    try:
+        with open(os.path.join(worktree, STYLE_BASELINE), encoding="utf-8") as f:
+            new = f.read()
+    except OSError:
+        return False
+    (old_head, old_rows), (new_head, new_rows) = style_rows(old), style_rows(new)
+    if new == old or new_head != old_head:
+        return False
+    return all(key in old_rows and len(vals) <= len(old_rows[key]) and all(v <= o for v, o in zip(vals, old_rows[key]))
+               for key, vals in new_rows.items())
+
+
+def autostyle(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
+    """A preflight red that is only style-lint baseline rows that no longer offend or shrank: `./x style-lint
+    --update` on integ, like autoratchet.  Refused (False) when the update fails or its diff adds a row, raises a
+    measure or changes the header.  Once per tree (`tried`)."""
+    head = rev(worktree, "HEAD")
+    if not preflight_failure(out).autostyle or head in tried:
+        return False
+    tried.add(head)
+    ok, update_out = steps.style_update()
+    if not ok or not style_lowered(worktree):
+        why = failure_lines(update_out) if not ok else f"{STYLE_BASELINE} is unchanged or would grow"
+        log(f"AUTOSTYLE refused: {why}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    lanes = " ".join(e.lane for e in train)
+    git(worktree, "add", "--", STYLE_BASELINE)
+    if git(worktree, "commit", "-q", "-m", f"integ: style-lint baseline lowered ({lanes})").returncode != 0:
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    log(f"AUTOSTYLE preflight: baseline lowered on origin/{INTEG} at {short(worktree)} ({lanes})")
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return True
+
+
+def autoratchet(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
+    """A preflight red that is only ratchet counts that fell: record them on integ (`./x ratchet --update`) and go
+    on, like autofmt.  Refused (False, the caller attributes the red) when the update fails, changes nothing, or
+    would raise or add any count.  Once per tree (`tried`)."""
+    head = rev(worktree, "HEAD")
+    if not preflight_failure(out).autoratchet or head in tried:
+        return False
+    tried.add(head)
+    ok, update_out = steps.ratchet_update()
+    if not ok or not ratchet_lowered(worktree):
+        why = failure_lines(update_out) if not ok else f"{RATCHET_BASELINE} is unchanged or would rise"
+        log(f"AUTORATCHET refused: {why}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    lanes = " ".join(e.lane for e in train)
+    git(worktree, "add", "--", RATCHET_BASELINE)
+    if git(worktree, "commit", "-q", "-m", f"integ: ratchet counts lowered ({lanes})").returncode != 0:
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    log(f"AUTORATCHET preflight: counts lowered on origin/{INTEG} at {short(worktree)} ({lanes})")
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return True
+
+
 def evict_lane(worktree: str, steps, train: list[Entry], stage: str, how: str, found, old_integ: str) -> None:
     """Move the culprit `found` (find_culprit's answer) back to pending, held until its branch moves, and merge the
     rest of the train again."""
@@ -1950,6 +2077,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
     formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on integ
     fmt_tried: set[str] = set()  # trees autofmt has run on: once each
+    ratchet_tried: set[str] = set()  # ... and autoratchet
+    style_tried: set[str] = set()  # ... and autostyle
     while True:
         if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
             if not train:
@@ -1973,6 +2102,10 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
             if done:
                 for lane, files in done.items():
                     formatted[lane] = formatted.get(lane, []) + files
+                continue
+            if stage == "preflight" and EVICT and autoratchet(worktree, steps, train, out, ratchet_tried):
+                continue
+            if stage == "preflight" and EVICT and autostyle(worktree, steps, train, out, style_tried):
                 continue
             evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
         except StageFlake as flake:  # the failing targets pass again: the spot stage counts as green

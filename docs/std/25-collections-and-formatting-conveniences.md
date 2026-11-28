@@ -31,6 +31,8 @@ fmt("{:<col$}|{:>8}\n", name, total).append_to_bytes(&mut out)?   // `col: usize
 let shown = meta.tag_name(Shape, &shape)                           // "Circle"
 ```
 
-`fmt(..).append_to_bytes(&mut list)` appends to a `List(u8)` (one growth; unchanged on `Err`); a width `name$` is a
+`fmt(..).append_to_bytes(&mut list)` appends to a `List(u8)` (one growth; unchanged on `Err`).  It, `to_string` and
+`append_to` return `FormatError`: `OutOfMemory`, or `InvalidData` when an argument's `format` method writes bytes
+that are not UTF-8 (a bug in that method).  A width `name$` is a
 run-time `usize` variable of the caller (`{:0w$x}`, `{:^w$}`), a non-`usize` one is C0005 with the fix.
 

@@ -4,7 +4,7 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
 
 ### Tokens
 
-- **Comments:** `//` to end of line; `///` doc comments attach to the next item (Markdown; a ```` ``` ```` or ```` ```charmi ```` block in one is an example that `charmi test` runs as a test of the module; `charmi doc` renders them). No block comments.
+- **Comments:** `//` to end of line; `///` doc comments attach to the next item (Markdown; a ```` ``` ```` or ```` ```charmi ```` block in one is an example that `charmi test` runs as a test of the module; `charmi doc` renders them). No block comments. Inside a macro brace group (6.4), a `//` right after a non-space byte is text, not a comment: `https://x.org`.
 - **`@doc("text")`**: `///` lines are sugar for this attribute. It documents the declaration after it (an item, a field, an enum variant or an interface member) exactly as a `///` comment does; a declaration's doc is all its `///` runs and `@doc` arguments joined with a newline in source order, and hover, `charmi doc`, doc tests and `f.doc` read that one text. The argument is one string literal (`S0001` otherwise; a `@doc` with no declaration after it is `S0001`, one before a type expression `T0701`). A macro emits docs with it, splicing a computed text as a literal: `let d = meta.lit(text)` then `quote { @doc($d) pub const $n = struct { .. } }`. The formatter keeps whichever form was written.
 
   ```
