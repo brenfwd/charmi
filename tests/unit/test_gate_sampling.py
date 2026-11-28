@@ -61,7 +61,7 @@ class SampleTests(unittest.TestCase):
 
     def test_master_ci_rotates_the_cache_stage(self) -> None:
         with open(os.path.join(ROOT, "tools/master_ci.sh"), encoding="utf-8") as f:
-            self.assertIn("./ci.sh --cache-rotate", f.read())  # the all-variants run stays; only --cache-twice rotates
+            self.assertIn("./ci.sh --no-preflight --cache-rotate", f.read())  # the all-variants run stays; only --cache-twice rotates
 
     def test_ci_sh_and_gate_wiring(self) -> None:
         def read(p: str) -> str:
