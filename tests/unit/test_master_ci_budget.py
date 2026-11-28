@@ -38,7 +38,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(mcv.budget(self.path, "ci", DEFAULT), 3 * DEFAULT)
 
     def test_parts_are_independent(self):
-        self.record("ci", 3000, 3000, 3000)
+        self.record("ci", 2000, 2000, 2000)
         self.record("bootstrap", 100)
         self.assertEqual(mcv.budget(self.path, "ci", DEFAULT), DEFAULT)
         self.assertEqual(mcv.budget(self.path, "bootstrap", DEFAULT), DEFAULT)
