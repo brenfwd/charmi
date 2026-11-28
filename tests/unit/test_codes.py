@@ -136,7 +136,7 @@ class CodeMappingTests(unittest.TestCase):
 
     def test_legacy_table_is_the_renames(self) -> None:
         pairs = {m.group(1): m.group(2) for m in re.finditer(r'\("([A-Z]\d{3})", "([A-Z]\d{4})"\)', read(LEGACY))}
-        renames = {r[0]: r[1] for r in read_tsv(MAPPING) if r[5] != "split"}
+        renames = {r[0]: r[1] for r in read_tsv(MAPPING) if r[5] not in ("split", "new")}
         self.assertEqual(pairs, renames)
 
 
