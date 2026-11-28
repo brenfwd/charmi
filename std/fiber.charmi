@@ -468,6 +468,8 @@ pub(package) const State = linear struct {
     // The fibers parked on a channel: a wake-up of the waker enqueues them
     // all, and each looks at its channel again.
     pub(package) mut inbox_waiters: usize,
+    // Wake-ups sent through the waker (an eventfd write); same-thread wakes send none.
+    pub(package) mut waker_writes: u64,
     // How std.sync parks and wakes this scheduler's fibers; the thread's
     // scheduler word holds its address.
     pub(package) mut parker: sync.Parker,
@@ -536,11 +538,41 @@ fn parker_park(s: usize, deadline: u64) void {
     }
 }
 
-// Wakes the scheduler `s` from any thread.
+// Wakes the scheduler `s` from any thread.  On `s`'s own thread the parked
+// fibers go straight to the run queue (no eventfd write, no poll round-trip).
 fn parker_wake(s: usize) void {
     // SAFETY: a parked waiter keeps its scheduler alive while it is listed,
     // and std.sync wakes only listed waiters (under the channel's lock).
-    unsafe { let _ = (*@bit_cast(*mut State, s)).waker.wake() }
+    unsafe {
+        let st = @bit_cast(*mut State, s)
+        if current_state() == s {
+            enqueue_inbox_waiters(st)
+            return
+        }
+        (*st).waker_writes +%= 1
+        let _ = (*st).waker.wake()
+    }
+}
+
+// Enqueues every fiber parked on a channel or select; each looks again.
+// SAFETY: `st` is this thread's live scheduler
+unsafe fn enqueue_inbox_waiters(st: *mut State) void {
+    // SAFETY: the caller's guarantee; listed fibers are live.
+    unsafe {
+        var w = (*st).inbox_waiters
+        (*st).inbox_waiters = 0
+        while w != 0 {
+            let wf = @bit_cast(*mut Fiber, w)
+            w = (*wf).next
+            (*wf).next = 0
+            (*wf).prev = 0
+            (*wf).listed = false
+            if (*wf).wait == WAIT_CHANNEL or (*wf).wait == WAIT_SELECT {
+                timer_remove(st, wf)
+                enqueue(st, wf)
+            }
+        }
+    }
 }
 
 // Now on the clock of `s`, in nanoseconds.
@@ -739,22 +771,7 @@ unsafe fn drive(st: *mut State, until: usize) void {
                 got_event = true
                 if ev.token == WAKE_TOKEN {
                     let _ = (*st).waker.reset()
-                    var w = (*st).inbox_waiters
-                    (*st).inbox_waiters = 0
-                    while w != 0 {
-                        let wf = @bit_cast(*mut Fiber, w)
-                        w = (*wf).next
-                        (*wf).next = 0
-                        (*wf).prev = 0
-                        (*wf).listed = false
-                        if (*wf).wait == WAIT_CHANNEL {
-                            timer_remove(st, wf)
-                            enqueue(st, wf)
-                        } else if (*wf).wait == WAIT_SELECT {
-                            timer_remove(st, wf)
-                            enqueue(st, wf)
-                        }
-                    }
+                    enqueue_inbox_waiters(st)
                 } else {
                     io_wake(st, ev)
                 }
@@ -830,6 +847,7 @@ pub const Scheduler = linear struct {
                 clock: clock as *time.Clock,
                 poller: poller,
                 waker: waker,
+                waker_writes: 0,
                 main: blank_context(),
                 current: 0,
                 live: 0,
@@ -1495,4 +1513,46 @@ test "io waiter table handles collisions, backward-shift delete, and rehash" {
         testing.expect_eq(96usize, (*io_slot(ba, b2)).writer)?
         testing.expect_eq(128usize, (*io_slot(ba, b3)).writer)?
     }
+}
+
+// Two fibers of one scheduler ping-pong over channels: every wake is
+// same-thread, so none writes the eventfd.
+fn wake_trace(clock: &time.Clock) !u64 {
+    defer var ch1 = sync.Channel(u32).init(heap.page(), 1)?
+    defer var ch2 = sync.Channel(u32).init(heap.page(), 1)?
+    let (tx1, var rx1) = ch1.split()
+    let (tx2, var rx2) = ch2.split()
+    defer rx1.close()
+    defer rx2.close()
+    defer let s = Scheduler.init(heap.page(), clock)?
+    let a = s.spawn_or_defer(65536, fn |&tx1, &mut rx2| () u32 {
+        var sum: u32 = 0
+        for i in 1u32..101 {
+            let _ = send(u32, &tx1, i)
+            if rx2.recv() is Ok(v) { sum +%= v }
+        }
+        sum
+    })
+    let b = s.spawn_or_defer(65536, fn |&tx2, &mut rx1| () u32 {
+        var n: u32 = 0
+        for _ in 1u32..101 {
+            if rx1.recv() is Ok(v) {
+                n +%= 1
+                let _ = send(u32, &tx2, v)
+            }
+        }
+        n
+    })
+    let sum = a.join()
+    let n = b.join()
+    // SAFETY: the scheduler is this thread's, live until the defer.
+    let writes = unsafe { (*@bit_cast(*mut State, current_state())).waker_writes }
+    Ok((sum as u64) *% 1000000 +% (n as u64) *% 1000 +% writes)
+}
+
+test "same-scheduler channel wakes write no eventfd" {
+    let clock = time.manual_clock()
+    let r = wake_trace(&clock)
+    time.retire_manual_clock(clock)
+    testing.expect_eq(5050100000, r?)?
 }
