@@ -139,6 +139,37 @@ def parse_part(spec: str) -> Part:
     return Part(kind, int(rc), text, tuple(s for s in (rest[0] if rest else "").split(",") if s))
 
 
+TIMES_KEEP = 5  # the last passing runs a budget is sized from
+BUDGET_FACTOR = 2  # a part may take this many times its median
+BUDGET_CAP_FACTOR = 3  # but never more than this many times the default
+
+
+def append_time(path: str, part: str, seconds: int) -> None:
+    """Record a passing part's duration (`PART SECONDS` lines) for later budgets."""
+    with open(path, "a") as f:
+        f.write(f"{part} {seconds}\n")
+
+
+def budget(path: str, part: str, default: int) -> int:
+    """The part's timeout: BUDGET_FACTOR x the median of its last TIMES_KEEP passing runs, within [default, cap]
+    (a short history never shrinks the budget below the default); the default with no history."""
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return default
+    times = [int(w[1]) for w in (ln.split() for ln in lines) if len(w) == 2 and w[0] == part and w[1].isdigit()]
+    times = sorted(times[-TIMES_KEEP:])
+    if not times:
+        return default
+    median = times[len(times) // 2]
+    return max(default, min(BUDGET_FACTOR * median, BUDGET_CAP_FACTOR * default))
+
+
+def run_serially(load: float, jobs: int) -> bool:
+    """Bootstrap and the corpus run one after the other when the host is already busier than `jobs` workers."""
+    return load > jobs
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -150,7 +181,26 @@ def main(argv: list[str]) -> int:
     it.add_argument("sha")
     it.add_argument("stage")
     sub.add_parser("tiers", help="print `t1 STAGES` and `t2 STAGES`: the ci.sh stages of each tier")
+    bd = sub.add_parser("budget", help="print the timeout in seconds for PART from the recorded times")
+    bd.add_argument("times_file")
+    bd.add_argument("part")
+    bd.add_argument("default", type=int)
+    tm = sub.add_parser("time", help="record a passing PART's SECONDS")
+    tm.add_argument("times_file")
+    tm.add_argument("part")
+    tm.add_argument("seconds", type=int)
+    sr = sub.add_parser("serial", help="exit 0 when LOAD is above JOBS (run the T1 parts one after the other)")
+    sr.add_argument("load", type=float)
+    sr.add_argument("jobs", type=int)
     a = ap.parse_args(argv)
+    if a.cmd == "budget":
+        print(budget(a.times_file, a.part, a.default))
+        return 0
+    if a.cmd == "time":
+        append_time(a.times_file, a.part, a.seconds)
+        return 0
+    if a.cmd == "serial":
+        return 0 if run_serially(a.load, a.jobs) else 1
     if a.cmd == "tiers":
         print("t1 " + ",".join(T1_CI_STAGES))
         print("t2 " + ",".join(T2_CI_STAGES))
