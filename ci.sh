@@ -128,7 +128,7 @@ export CHARMI_OFFLOAD=0  # the gate runs its tests here (tools/xcli/remote.py ma
 # position; every other argument passes through, in order, to tests/run_tests.py
 # (or, under --bootstrap, to bootstrap/verify.sh).
 quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; smoke=""; only=""
-no_preflight=""; cache_smoke=""; sample_seed=""
+no_preflight=""; cache_smoke=""; sample_seed=""; cache_rotate=""
 remote=${CHARMI_CI_REMOTE:-}
 n=$#
 while [ "$n" -gt 0 ]; do
@@ -142,6 +142,7 @@ while [ "$n" -gt 0 ]; do
         --bootstrap) bootstrap=1 ;;
         --no-preflight) no_preflight=1 ;;
         --cache-smoke) cache_smoke=1 ;;
+        --cache-rotate) cache_rotate=1 ;;
         --sample) sample_seed=$(git rev-parse 'HEAD^{tree}') ;;
         --sample=*) sample_seed=${a#--sample=} ;;
         --affected=*) affected=1; affected_base=${a#--affected=} ;;
@@ -764,7 +765,18 @@ else
             [ "$(python3 -I tools/affected.py --cache-mode --base "$affected_base" 2>/dev/null)" = "smoke" ]; then
         cache_flag=--cache-smoke
     fi
-    maybe_start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py "$cache_flag" $sample_args -j "$jobs"
+    # --cache-rotate (master-ci's default; CHARMI_CACHE_FULL=1 overrides): one case in 4, picked by
+    # the HEAD tree hash, plus the cases the HEAD commit (its first parent's diff) touched; the rest rotate in
+    # on later commits.  Costs a quarter of the full run, which dominated master-ci's wall time.
+    cache_args=$sample_args
+    if [ "$cache_flag" = --cache-twice ] && [ -n "$cache_rotate" ] && [ "${CHARMI_CACHE_FULL:-}" != "1" ]; then
+        cache_args="$cache_args --sample-seed=$(git rev-parse 'HEAD^{tree}') --cache-sample-every=4"
+        cache_args="$cache_args --touched-since=$(git rev-parse -q --verify 'HEAD^1' || echo HEAD)"
+        echo "ci.sh: cache-twice ROTATES (1 case in 4 plus the HEAD commit's cases; CHARMI_CACHE_FULL=1 runs all)"
+    elif [ "$cache_flag" = --cache-smoke ] && [ -n "$affected_base" ]; then
+        cache_args="$cache_args --touched-since=$affected_base"
+    fi
+    maybe_start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py "$cache_flag" $cache_args -j "$jobs"
     # (The cross stage started first, above.)
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     # Phase 7d (decisions D-453): static executables against LLVM-libc; skips,
