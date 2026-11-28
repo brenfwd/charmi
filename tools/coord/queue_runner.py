@@ -697,6 +697,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_status_page(args: argparse.Namespace) -> int:
+    import queue_status_server
+    return queue_status_server.serve(args.port)
+
+
 EVICT_POLL_SECONDS = 3.0  # how often a running stage looks for a manual eviction request
 
 
@@ -2382,6 +2387,9 @@ def build_parser() -> argparse.ArgumentParser:
     ed.set_defaults(run=cmd_edit)
     sub.add_parser("restart", help="install the unit if needed and restart charmi-queue.service").set_defaults(run=cmd_restart)
     sub.add_parser("status", help="systemctl --user status of charmi-queue.service").set_defaults(run=cmd_status)
+    sp = sub.add_parser("status-page", help="serve the read-only HTML/JSON queue status page on 127.0.0.1")
+    sp.add_argument("--port", type=int, default=8890)
+    sp.set_defaults(run=cmd_status_page)
     ls = sub.add_parser("list", help="the runner's state, the train, the pending lanes and the last events")
     ls.add_argument("-n", type=int, default=12)
     ls.set_defaults(run=cmd_list)
