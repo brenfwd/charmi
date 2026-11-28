@@ -1,0 +1,573 @@
+// std.syntax.language: the API of a DSL's editor support (decision dsl-tooling, slice 4).
+//
+// A language is a struct with a `name`, an `Input` (`Tokens` or `[]u8` text) and any of these members:
+//
+//     pub fn format(src: &Source, out: &mut Layout) ?void           // layout of the block; null = leave it
+//     pub fn tokens(site: &Site, out: &mut List(SemanticToken)) void
+//     pub fn hover(site: &Site, at: u32, out: &mut List(u8)) bool   // markdown into `out`; false = nothing
+//     pub fn complete(site: &Site, at: u32, out: &mut List(Completion)) void
+//     pub fn folding(src: &Source, out: &mut List(Range)) void
+//
+//     pub const Kv = struct {
+//         pub const name: []u8 = "kv"
+//         pub const Input = Tokens
+//         pub fn format(src: &Source, out: &mut Layout) ?void { out.text(src.text); Ok() }
+//     }
+//     pub fn config(comptime src: Dsl(Kv)) Tokens { .. }       // `Dsl(L)` checks `L`'s members at the use
+//
+// charmc builds the languages into one program whose `main` calls `serve_languages`, and asks it over a pipe (the
+// wire below).  Formatting may change whitespace only; the host checks that before it splices the answer.
+
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.meta.text
+import std.testing
+
+/// A byte range of a block's text.
+pub const Range = struct { start: u32, end: u32 }
+
+/// The block a hook looks at: its file and its text (dedented by the closing brace's margin).
+pub const Source = struct { path: []u8, text: []u8 }
+
+/// A `Source` plus what sema computed for it at comptime (`L.context(Recv)`): the schema, the receiver's fields.
+pub const Site = struct { src: Source, context: []u8 }
+
+/// What a highlighted range is.
+pub const TokenKind = enum {
+    Keyword,
+    Property,
+    Type,
+    Function,
+    Variable,
+    Number,
+    String,
+    Comment,
+    Operator,
+}
+
+/// One highlighted range of the block's text.
+pub const SemanticToken = struct { start: u32, len: u32, kind: TokenKind }
+
+pub const CompletionKind = enum { Keyword, Field, Type, Function, Value }
+
+pub const Completion = struct { label: []u8, kind: CompletionKind = .Keyword, detail: []u8 = "" }
+
+// -- layout ------------------------------------------------------------------------------------------------
+
+/// The operations of a layout (Wadler's core), as the byte that starts each on the wire.  `Text` is followed by its
+/// length (u32, little endian) and bytes.  Comments stay text: a layout has nothing for them.
+pub const OP_TEXT: u8 = 0
+pub const OP_LINE: u8 = 1
+pub const OP_SOFT_LINE: u8 = 2
+pub const OP_GROUP: u8 = 3
+pub const OP_END_GROUP: u8 = 4
+pub const OP_INDENT: u8 = 5
+pub const OP_DEDENT: u8 = 6
+
+/// What `format` writes: text, line breaks, groups that break together, and indentation.  `line` is a space when
+/// its group fits the width and a newline otherwise; `soft_line` is nothing then.
+pub const Layout = linear struct {
+    buf: List(u8),
+    failed: bool = false,
+
+    pub fn init(alloc: heap.Allocator) Self { Layout { buf: List(u8).init(alloc) } }
+
+    pub fn deinit(self: Self) void {
+        let Layout { buf, failed: _ } = self
+        buf.deinit()
+    }
+
+    pub fn text(self: &mut Self, s: []u8) void {
+        self.op(OP_TEXT)
+        self.put_u32(u32.try_from(s.len) ?? 0)
+        if self.buf.extend_from_slice(s).is_err() { self.failed = true }
+    }
+
+    pub fn line(self: &mut Self) void { self.op(OP_LINE) }
+
+    pub fn soft_line(self: &mut Self) void { self.op(OP_SOFT_LINE) }
+
+    pub fn indent(self: &mut Self) void { self.op(OP_INDENT) }
+
+    pub fn dedent(self: &mut Self) void { self.op(OP_DEDENT) }
+
+    /// Starts a group; `end_group` closes it.
+    pub fn group(self: &mut Self) void { self.op(OP_GROUP) }
+
+    pub fn end_group(self: &mut Self) void { self.op(OP_END_GROUP) }
+
+    /// The encoded operations.
+    pub fn as_slice(self: &Self) []u8 { self.buf.as_slice() }
+
+    fn op(self: &mut Self, code: u8) void {
+        if self.buf.push(code).is_err() { self.failed = true }
+    }
+
+    fn put_u32(self: &mut Self, v: u32) void {
+        var b: [4]u8 = [0u8] ** 4
+        put_le(&mut b, v)
+        let s: []u8 = &b
+        if self.buf.extend_from_slice(s).is_err() { self.failed = true }
+    }
+}
+
+fn put_le(b: &mut [4]u8, v: u32) void {
+    b[0] = (v & 255).truncate(u8)
+    b[1] = ((v >> 8) & 255).truncate(u8)
+    b[2] = ((v >> 16) & 255).truncate(u8)
+    b[3] = (v >> 24).truncate(u8)
+}
+
+// -- the language's declaration, checked ---------------------------------------------------------------------
+
+fn has_decl(comptime L: type, comptime name: []u8) bool {
+    comptime for d in L.decls {
+        comptime if d.name == name { return true }
+    }
+    false
+}
+
+fn decl_ty(comptime L: type, comptime name: []u8) type {
+    comptime for d in L.decls {
+        comptime if d.name == name { return d.ty }
+    }
+    void
+}
+
+fn check_member(
+    comptime L: type,
+    comptime name: []u8,
+    comptime Want: type,
+    comptime shape: []u8,
+) void {
+    comptime if has_decl(L, name) {
+        comptime if decl_ty(L, name) != Want {
+            @compile_error(
+                text.fmt(
+                    "std.syntax.Dsl: `{}.{}` has the wrong signature.  help: write `{}`",
+                    (L, name, shape),
+                ),
+            )
+        }
+    }
+}
+
+const FORMAT_FN = fn(&Source, &mut Layout) ?void
+const TOKENS_FN = fn(&Site, &mut List(SemanticToken)) void
+const HOVER_FN = fn(&Site, u32, &mut List(u8)) bool
+const COMPLETE_FN = fn(&Site, u32, &mut List(Completion)) void
+const FOLDING_FN = fn(&Source, &mut List(Range)) void
+
+/// `L`'s members, checked: a missing `name` or `Input`, or a hook of the wrong signature, is a compile error at
+/// the `Dsl(L)`.
+pub fn check_language(comptime L: type) void {
+    comptime if not has_decl(L, "name") {
+        @compile_error(
+            text.fmt(
+                "std.syntax.Dsl: `{}` has no `name`.  help: add `pub const name: []u8 = \"...\"`",
+                L,
+            ),
+        )
+    }
+    comptime if not has_decl(L, "Input") {
+        @compile_error(
+            text.fmt(
+                "std.syntax.Dsl: `{}` has no `Input`.  help: add `pub const Input = Tokens`",
+                L,
+            ),
+        )
+    }
+    check_member(L, "format", FORMAT_FN, "pub fn format(src: &Source, out: &mut Layout) ?void")
+    check_member(
+        L,
+        "tokens",
+        TOKENS_FN,
+        "pub fn tokens(site: &Site, out: &mut List(SemanticToken)) void",
+    )
+    check_member(
+        L,
+        "hover",
+        HOVER_FN,
+        "pub fn hover(site: &Site, at: u32, out: &mut List(u8)) bool",
+    )
+    check_member(
+        L,
+        "complete",
+        COMPLETE_FN,
+        "pub fn complete(site: &Site, at: u32, out: &mut List(Completion)) void",
+    )
+    check_member(
+        L,
+        "folding",
+        FOLDING_FN,
+        "pub fn folding(src: &Source, out: &mut List(Range)) void",
+    )
+}
+
+/// The type of a macro parameter written in language `L` (`comptime src: Dsl(Kv)`): `L.Input`, after the check.
+pub fn Dsl(comptime L: type) type {
+    check_language(L)
+    L.Input
+}
+
+// -- the program: languages behind the wire ------------------------------------------------------------------
+
+/// A language's hooks as functions the wire code can call; `lang(L)` makes it, a missing hook is null.
+pub const Lang = struct {
+    name: []u8,
+    format: ?fn(&Source, &mut Layout) ?void = None,
+    tokens: ?fn(&Site, &mut List(SemanticToken)) void = None,
+    hover: ?fn(&Site, u32, &mut List(u8)) bool = None,
+    complete: ?fn(&Site, u32, &mut List(Completion)) void = None,
+    folding: ?fn(&Source, &mut List(Range)) void = None,
+}
+
+/// `L` as a `Lang`, after `check_language`.
+pub fn lang(comptime L: type) Lang {
+    check_language(L)
+    var l = Lang { name: L.name }
+    comptime if has_decl(L, "format") { l.format = L.format }
+    comptime if has_decl(L, "tokens") { l.tokens = L.tokens }
+    comptime if has_decl(L, "hover") { l.hover = L.hover }
+    comptime if has_decl(L, "complete") { l.complete = L.complete }
+    comptime if has_decl(L, "folding") { l.folding = L.folding }
+    l
+}
+
+/// The wire version of the language program (the fmt-plugin program has its own, in std.syntax).
+pub const LANG_WIRE_VERSION: u8 = 1
+
+/// The first byte of a request.
+pub const REQ_FORMAT: u8 = 1
+pub const REQ_TOKENS: u8 = 2
+pub const REQ_HOVER: u8 = 3
+pub const REQ_COMPLETE: u8 = 4
+pub const REQ_FOLD: u8 = 5
+
+/// The first byte of an answer: the request was answered, the language has no such hook, or the hook gave nothing.
+pub const ANS_OK: u8 = 0
+pub const ANS_NO_HOOK: u8 = 1
+pub const ANS_NOTHING: u8 = 2
+
+/// Why `serve_languages` stopped.
+pub const LangWireError = enum { OutOfMemory, BadRequest, Truncated }
+
+// A request is: op u8, language index u32, path (u32 length, bytes), text, context, at u32.  Lengths and `at` are
+// little endian.  An answer is its length (u32), then the status byte and the body: FORMAT, the layout's bytes;
+// TOKENS, a count then (start, len, kind) u32 triples; HOVER, the markdown (u32 length, bytes); COMPLETE, a count
+// then (label, kind, detail) per item; FOLD, a count then (start, end) pairs.
+
+const Reader = struct {
+    data: []u8,
+    at: usize,
+    bad: bool,
+
+    fn u8(self: &mut Self) u8 {
+        match self.data.get(self.at) {
+            Some(b) => {
+                self.at +%= 1
+                *b
+            },
+            None => {
+                self.bad = true
+                0
+            },
+        }
+    }
+
+    fn u32(self: &mut Self) u32 {
+        var v: u32 = 0
+        for k in 0u32..4 {
+            v |= (self.u8() as u32) << (8 *% k)
+        }
+        v
+    }
+
+    fn bytes(self: &mut Self) []u8 {
+        let n = self.u32() as usize
+        match self.data.slice(self.at, self.at +% n) {
+            Some(s) => {
+                self.at +%= n
+                s
+            },
+            None => {
+                self.bad = true
+                ""
+            },
+        }
+    }
+}
+
+/// An answer body being built.
+const Body = linear struct {
+    buf: List(u8),
+    failed: bool = false,
+
+    fn deinit(self: Self) void {
+        let Body { buf, failed: _ } = self
+        buf.deinit()
+    }
+
+    fn u8(self: &mut Self, v: u8) void {
+        if self.buf.push(v).is_err() { self.failed = true }
+    }
+
+    fn u32(self: &mut Self, v: u32) void {
+        var b: [4]u8 = [0u8] ** 4
+        put_le(&mut b, v)
+        let s: []u8 = &b
+        self.raw(s)
+    }
+
+    fn raw(self: &mut Self, s: []u8) void {
+        if self.buf.extend_from_slice(s).is_err() { self.failed = true }
+    }
+
+    fn bytes(self: &mut Self, s: []u8) void {
+        self.u32(u32.try_from(s.len) ?? 0)
+        self.raw(s)
+    }
+}
+
+fn index_u32(n: usize) u32 { u32.try_from(n) ?? 0 }
+
+fn put_tokens(body: &mut Body, items: &List(SemanticToken)) void {
+    body.u32(index_u32(items.len()))
+    for t in items.as_slice() {
+        body.u32(t.start)
+        body.u32(t.len)
+        body.u32(t.kind as u32)
+    }
+}
+
+fn put_completions(body: &mut Body, items: &List(Completion)) void {
+    body.u32(index_u32(items.len()))
+    for c in items.as_slice() {
+        body.bytes(c.label)
+        body.u32(c.kind as u32)
+        body.bytes(c.detail)
+    }
+}
+
+fn put_ranges(body: &mut Body, items: &List(Range)) void {
+    body.u32(index_u32(items.len()))
+    for r in items.as_slice() {
+        body.u32(r.start)
+        body.u32(r.end)
+    }
+}
+
+/// The answer to one request (`data`, without its length) into `out`, after its length.
+pub fn answer_language(langs: []Lang, data: []u8, out: &mut List(u8)) LangWireError!void {
+    var rd = Reader { data: data, at: 0, bad: false }
+    let op = rd.u8()
+    let li = rd.u32()
+    let src = Source { path: rd.bytes(), text: rd.bytes() }
+    let site = Site { src: src, context: rd.bytes() }
+    let at = rd.u32()
+    if rd.bad { return Err(LangWireError.BadRequest) }
+    let l = langs.get(li as usize) ?? return Err(LangWireError.BadRequest)
+    let alloc = out.alloc
+    var body = Body { buf: List(u8).init(alloc) }
+    var status = ANS_OK
+    if op == REQ_FORMAT {
+        if l.format is Some(f) {
+            var lay = Layout.init(alloc)
+            if f(&site.src, &mut lay) is Some(_) {
+                body.raw(lay.as_slice())
+            } else {
+                status = ANS_NOTHING
+            }
+            if lay.failed { body.failed = true }
+            lay.deinit()
+        } else {
+            status = ANS_NO_HOOK
+        }
+    } else if op == REQ_TOKENS {
+        if l.tokens is Some(f) {
+            var items = List(SemanticToken).init(alloc)
+            f(&site, &mut items)
+            put_tokens(&mut body, &items)
+            items.deinit()
+        } else {
+            status = ANS_NO_HOOK
+        }
+    } else if op == REQ_HOVER {
+        if l.hover is Some(f) {
+            var md = List(u8).init(alloc)
+            if f(&site, at, &mut md) { body.bytes(md.as_slice()) } else { status = ANS_NOTHING }
+            md.deinit()
+        } else {
+            status = ANS_NO_HOOK
+        }
+    } else if op == REQ_COMPLETE {
+        if l.complete is Some(f) {
+            var items = List(Completion).init(alloc)
+            f(&site, at, &mut items)
+            put_completions(&mut body, &items)
+            items.deinit()
+        } else {
+            status = ANS_NO_HOOK
+        }
+    } else if op == REQ_FOLD {
+        if l.folding is Some(f) {
+            var items = List(Range).init(alloc)
+            f(&site.src, &mut items)
+            put_ranges(&mut body, &items)
+            items.deinit()
+        } else {
+            status = ANS_NO_HOOK
+        }
+    } else {
+        body.deinit()
+        return Err(LangWireError.BadRequest)
+    }
+    var head = Body { buf: List(u8).init(alloc) }
+    head.u32(index_u32(body.buf.len() +% 1))
+    head.u8(status)
+    var res: LangWireError!void = Ok()
+    if body.failed or
+        head.failed or
+        out.extend_from_slice(head.buf.as_slice()).is_err() or
+        out.extend_from_slice(body.buf.as_slice()).is_err() {
+        res = Err(LangWireError.OutOfMemory)
+    }
+    head.deinit()
+    body.deinit()
+    res
+}
+
+fn read_exact(inp: &mut io.Stdin, buf: []mut u8) bool {
+    var got: usize = 0
+    while got < buf.len {
+        let part = buf.slice_mut(got, buf.len) ?? return false
+        let n = match inp.read(part) { Ok(n) => n, Err(_) => return false }
+        if n == 0 { return false }
+        got +%= n
+    }
+    true
+}
+
+/// Answers the editor's questions about `langs`, on standard input and output, until the input ends.  The program
+/// charmc builds from a package's languages is `main` calling this: `serve_languages(env, &[lang(Kv), lang(Sql)])`.
+pub fn serve_languages(env: &Env, langs: []Lang) !void {
+    let stdout = env.stdout()
+    var inp = env.stdin()
+    defer var out = List(u8).init(env.allocator())
+    defer var data = List(u8).init(env.allocator())
+    var len_buf: [4]u8 = [0u8] ** 4
+    while read_exact(&mut inp, &mut len_buf) {
+        var rd = Reader { data: &len_buf, at: 0, bad: false }
+        let n = rd.u32() as usize
+        data.clear()
+        data.resize(n, 0)?
+        if not read_exact(&mut inp, data.as_mut_slice()) { return Err(LangWireError.Truncated) }
+        out.clear()
+        answer_language(langs, &data, &mut out)?
+        stdout.write_all(&out)?
+    }
+    Ok()
+}
+
+// -- tests -----------------------------------------------------------------------------------------------------
+
+const Kv = struct {
+    pub const name: []u8 = "kv"
+    pub const Input = []u8
+
+    pub fn format(src: &Source, out: &mut Layout) ?void {
+        if src.text.len == 0 { return None }
+        out.group()
+        out.text("a")
+        out.line()
+        out.text("=")
+        out.end_group()
+        Some()
+    }
+
+    pub fn tokens(site: &Site, out: &mut List(SemanticToken)) void {
+        let _ = out.push(SemanticToken {
+            start: 0,
+            len: index_u32(site.src.text.len),
+            kind: .Property
+        })
+    }
+
+    pub fn hover(site: &Site, at: u32, out: &mut List(u8)) bool {
+        if at == 0 { return false }
+        let _ = out.extend_from_slice(site.context)
+        true
+    }
+}
+
+fn ask(op: u8, text: []u8, context: []u8, at: u32, out: &mut List(u8)) LangWireError!void {
+    var req = Body { buf: List(u8).init(out.alloc) }
+    req.u8(op)
+    req.u32(0)
+    req.bytes("k.charmi")
+    req.bytes(text)
+    req.bytes(context)
+    req.u32(at)
+    let langs = [lang(Kv)]
+    let res = answer_language(&langs, req.buf.as_slice(), out)
+    req.deinit()
+    res
+}
+
+test "format answers the layout's operations" {
+    defer var out = List(u8).init(heap.page())
+    ask(REQ_FORMAT, "x", "", 0, &mut out)?
+    // length, status, group, text "a", line, text "=", end group
+    testing.expect(
+        out.as_slice() ==
+            "\x10\x00\x00\x00\x00\x03\x00\x01\x00\x00\x00a\x01\x00\x01\x00\x00\x00=\x04",
+    )?
+    out.clear()
+    ask(REQ_FORMAT, "", "", 0, &mut out)?
+    testing.expect(out.as_slice() == "\x01\x00\x00\x00\x02")?
+}
+
+test "tokens and hover answer; a missing hook says so" {
+    defer var out = List(u8).init(heap.page())
+    ask(REQ_TOKENS, "abc", "", 0, &mut out)?
+    testing.expect(
+        out.as_slice() ==
+            "\x11\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00",
+    )?
+    out.clear()
+    ask(REQ_HOVER, "abc", "int", 2, &mut out)?
+    testing.expect(out.as_slice() == "\x08\x00\x00\x00\x00\x03\x00\x00\x00int")?
+    out.clear()
+    ask(REQ_HOVER, "abc", "int", 0, &mut out)?
+    testing.expect(out.as_slice() == "\x01\x00\x00\x00\x02")?
+    out.clear()
+    ask(REQ_COMPLETE, "abc", "", 0, &mut out)?
+    testing.expect(out.as_slice() == "\x01\x00\x00\x00\x01")?
+    out.clear()
+    ask(REQ_FOLD, "abc", "", 0, &mut out)?
+    testing.expect(out.as_slice() == "\x01\x00\x00\x00\x01")?
+}
+
+test "a truncated request and an unknown language are bad requests" {
+    defer var out = List(u8).init(heap.page())
+    let langs = [lang(Kv)]
+    testing.expect(answer_language(&langs, "\x01\x00", &mut out).is_err())?
+    defer var req = Body { buf: List(u8).init(heap.page()) }
+    req.u8(REQ_FORMAT)
+    req.u32(7)
+    req.bytes("")
+    req.bytes("")
+    req.bytes("")
+    req.u32(0)
+    testing.expect(answer_language(&langs, req.buf.as_slice(), &mut out).is_err())?
+}
+
+test "Dsl is the language's input" {
+    let t: Dsl(Kv) = "x"
+    testing.expect(t.len == 1)?
+    testing.expect(
+        lang(Kv).name == "kv" and lang(Kv).complete.is_none() and lang(Kv).format.is_some(),
+    )?
+}
