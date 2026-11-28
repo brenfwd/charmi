@@ -144,7 +144,7 @@ def check(steps, worktree: str, entry, full: bool, optimistic: bool = False) -> 
     when one is red."""
     stages = [("preflight", steps.preflight)]
     if full:
-        stages.append(("spot checks", lambda: steps.spot(qr.spot_tests(worktree, [entry]))))
+        stages.append(("spot checks", lambda: steps.spot(qr.spot_tests(worktree, [entry]) + qr.tooling_unit_runs(worktree, [entry]))))
         if optimistic:
             stages.append(("quick tier", steps.quick))
     for stage, run in stages:
@@ -195,7 +195,8 @@ def check_master_ci(worktree: str, steps) -> None:
 
 
 def act_on_verdict(worktree: str, steps, words: list[str]) -> bool:
-    """Log one verdict (`<sha> GREEN|RED <stages> [culprit <sha>]`) and revert a fast culprit; False when the
+    """Log one verdict (`<sha> GREEN|RED <stages> [culprit <sha>]`).  A RED is a fixer's to fix, except a bootstrap or
+    charmc-build failure (REVERT_STAGES) naming a landed lane's merge: that merge is reverted.  False when the
     revert could not be pushed (the next pass tries again)."""
     sha, verdict = words[0], words[1]
     if verdict != "RED":
@@ -203,12 +204,29 @@ def act_on_verdict(worktree: str, steps, words: list[str]) -> bool:
         return True
     culprit = words[words.index("culprit") + 1] if "culprit" in words[:-1] else ""
     stages = " ".join(words[2:words.index("culprit")] if culprit else words[2:])
-    qr.log(f"TRUNK RED {sha[:9]} {stages}" + (f" culprit {culprit[:9]}" if culprit else ""))
-    return not culprit or revert_culprit(worktree, steps, culprit, f"master-ci RED {stages} at {sha[:9]}")
+    who = culprit_detail(steps, culprit)
+    qr.log(f"TRUNK RED {sha[:9]} {stages} " + (f"culprit {culprit[:9]} {who or 'unknown'} (fixer)" if culprit else "no culprit (fixer)"))
+    if not culprit or not set(stages.split()) & set(REVERT_STAGES):
+        return True
+    return revert_culprit(worktree, steps, culprit, f"master-ci RED {stages} at {sha[:9]}")
+
+
+def culprit_detail(steps, culprit: str) -> str:
+    """`<lane-or-author> first <test>` from master-ci's `culprit` file when it names `culprit`, else ""."""
+    with contextlib.suppress(OSError), open(os.path.join(steps.master_ci_dir, "culprit"), encoding="utf-8") as f:
+        sha, _, rest = f.read().strip().partition(" ")
+        if sha == culprit and rest:
+            who, _, tail = rest.partition(" ")
+            stage, _, test = tail.partition(" ")
+            return f"{who} first {test or stage}"
+    return ""
+
+
+REVERT_STAGES = ("bootstrap", "charmc-build")  # master-ci stages whose failure reverts the culprit's merge
 
 
 def landed_by_merge(worktree: str, merge: str):
-    """The landed fast lane whose merge commit is `merge` (a full or abbreviated sha), else None."""
+    """The landed lane (fast, or a batch's: the runner records its merge) whose merge commit is `merge` (a full or abbreviated sha), else None."""
     full = qr.rev(worktree, merge)
     for entry in qr.entries("landed"):
         with contextlib.suppress(OSError, ValueError), open(entry.path, encoding="utf-8") as f:
@@ -218,12 +236,12 @@ def landed_by_merge(worktree: str, merge: str):
 
 
 def revert_culprit(worktree: str, steps, culprit: str, why: str) -> bool:
-    """Revert the fast lane whose merge master-ci named, on the trunk; the lane to needs-author.  A culprit that is
-    not a fast lane's (a batch, a direct push) is the trunk's to fix: logged, nothing reverted.  False only when
+    """Revert the landed lane whose merge master-ci named, on the trunk; the lane to needs-author.  A culprit that is
+    not a lane's (a direct push, a merge not recorded) is the trunk's to fix: logged, nothing reverted.  False only when
     the revert could not be pushed."""
     entry = landed_by_merge(worktree, culprit)
     if entry is None:
-        qr.log(f"NOTE master-ci culprit {culprit[:9]} is not a fast lane's merge: a fixer fixes {qr.ORIGIN_TRUNK}")
+        qr.log(f"NOTE master-ci culprit {culprit[:9]} is not a landed lane's merge: a fixer fixes {qr.ORIGIN_TRUNK}")
         return True
     if not is_ancestor(worktree, culprit, qr.ORIGIN_TRUNK):
         return True

@@ -73,6 +73,7 @@ pub const Check = enum {
     UnwrapOr,
     SingleArmMatch,
     ManualTry,
+    ManualLetElse,
     RangeLoop,
     IfNotElse,
     MissingDocs,
@@ -84,6 +85,8 @@ pub const Check = enum {
     TodoOwner,
     ProcessInLibrary,
     UnsafeDeref,
+    NeedlessOk,
+    LentEnv,
     OptionRelease,
 }
 
@@ -286,6 +289,20 @@ pub const RULES = [
         ],
     },
     Spec {
+        name: "manual-let-else",
+        group: Group.Pedantic,
+        check: Check.ManualLetElse,
+        fixes: true,
+        message: "a `match` that keeps the value and leaves on the error: `let .. else |e|` writes it",
+        help: "write `let x = e else |err| { .. }`: `x` is the value, `err` the error, and the block must leave",
+        examples: &[
+            (
+                "fn f(r: u32!u32) u32!u32 {\n    let a = match r {\n        Ok(v) => v,\n        Err(e) => {\n            if e == 0 { return Ok(0) }\n            return Err(e)\n        },\n    }\n    Ok(a)\n}\n\npub fn main() void {}\n",
+                "fn f(r: u32!u32) u32!u32 {\n    let a = r else |e| {\n        if e == 0 { return Ok(0) }\n        return Err(e)\n    }\n    Ok(a)\n}\n\npub fn main() void {}\n"
+            ),
+        ],
+    },
+    Spec {
         name: "manual-range-loop",
         group: Group.Complexity,
         check: Check.RangeLoop,
@@ -352,6 +369,34 @@ pub const RULES = [
         fixes: false,
         message: "an `Allocator` parameter after other parameters",
         help: "make the allocator the first parameter (after `self`), as std does, and update the calls",
+    },
+    Spec {
+        name: "needless-ok",
+        group: Group.Pedantic,
+        check: Check.NeedlessOk,
+        fixes: true,
+        message: "`Ok()` ending an `E!void` function or a test",
+        help: "leave it out: a body that ends in a statement returns `Ok()` (magic plan §3)",
+        examples: &[
+            (
+                "fn f(xs: &mut List(u32)) !void {\n    xs.push(1)?\n    Ok()\n}\n\npub fn main() void {}\n",
+                "fn f(xs: &mut List(u32)) !void {\n    xs.push(1)?\n}\n\npub fn main() void {}\n"
+            ),
+        ],
+    },
+    Spec {
+        name: "lent-env",
+        group: Group.Pedantic,
+        check: Check.LentEnv,
+        fixes: true,
+        message: "`env: Env` only to `defer env.finish()`",
+        help: "take `env: &Env`: the runtime owns the `Env` and finishes it after `main` or the test (magic plan §3)",
+        examples: &[
+            (
+                "pub fn main(env: Env) !void {\n    defer env.finish()\n    env.stdout().println(\"hi\")?\n}\n",
+                "pub fn main(env: &Env) !void {\n    env.stdout().println(\"hi\")?\n}\n"
+            ),
+        ],
     },
     Spec {
         name: "heap-page",
@@ -540,8 +585,20 @@ pub const Out = linear struct {
 
     // A match whose fix replaces `start..end` with `rep`, reported at `at`.
     fn fix(self: &mut Self, id: NodeId, start: u32, end: u32, at: u32, rep: []u8) Abort!void {
+        self.fix_parts(id, start, end, at, &[rep])
+    }
+
+    // `fix` with the replacement written in parts.
+    fn fix_parts(
+        self: &mut Self,
+        id: NodeId,
+        start: u32,
+        end: u32,
+        at: u32,
+        parts: [][]u8,
+    ) Abort!void {
         let from = u32.try_from(self.fixes.len()) ?? return Err(Abort.Internal)
-        self.fixes.extend_from_slice(rep)?
+        for part in parts { self.fixes.extend_from_slice(part)? }
         let to = u32.try_from(self.fixes.len()) ?? return Err(Abort.Internal)
         Ok(self.hits.push(Hit {
                 node: id,
@@ -586,6 +643,7 @@ pub fn find(cx: &Cx, check: Check, out: &mut Out) Abort!void {
             Check.UnwrapOr => unwrap_or(cx, id, k, out)?,
             Check.SingleArmMatch => single_arm_match(cx, id, k, out)?,
             Check.ManualTry => manual_try(cx, id, k, out)?,
+            Check.ManualLetElse => manual_let_else(cx, k, out)?,
             Check.RangeLoop => range_loop(cx, id, k, out)?,
             Check.IfNotElse => if_not_else(cx, id, k, out)?,
             Check.MissingDocs => missing_docs(cx, id, k, out)?,
@@ -597,6 +655,8 @@ pub fn find(cx: &Cx, check: Check, out: &mut Out) Abort!void {
             Check.TodoOwner => {},
             Check.ProcessInLibrary => process_in_library(cx, id, k, out)?,
             Check.UnsafeDeref => unsafe_deref(cx, id, k, out)?,
+            Check.NeedlessOk => needless_ok(cx, k, out)?,
+            Check.LentEnv => lent_env(cx, k, out)?,
             Check.OptionRelease => option_release(cx, id, k, out)?,
         }
         keep_comments(cx, out, first)
@@ -1022,6 +1082,152 @@ fn bool_compare(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     add_truth(cx, other, lit == (b.op == Op.Eq), &mut rep)?
     let sp = span(cx, id)
     out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// `needless-ok`: `Ok()` (or `Ok({})`) as the tail of a test or of a function written `-> E!void` / `!void`:
+// such a body may end in a statement (magic plan §3).  Kept when the statement before it is an expression whose
+// value is not known to be `void` (a call): without `Ok()` it would become the tail.
+fn needless_ok(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let body = match k {
+        Kind.FnDecl(f) => {
+            let r = f.ret ?? return Ok()
+            match kind(cx, r) {
+                Some(Kind.ErrorUnionType(u)) => if not is_name(cx, u.ok, "void") { return Ok() },
+                _ => return Ok(),
+            }
+            f.body ?? return Ok()
+        },
+        Kind.TestDecl(t) => if t.is_fuzz or t.is_bench { return Ok() } else { t.body },
+        _ => return Ok(),
+    }
+    let b = block(cx, body) ?? return Ok()
+    let last = b.tail ?? return Ok()
+    if not is_ok_void(cx, last) { return Ok() }
+    let stmts = cx.a.list(b.stmts)
+    if stmts.get(stmts.len -% 1) is Some(prev) and not ends_as_statement(cx, *prev) { return Ok() }
+    let sp = span(cx, last)
+    let (a, e) = whole_lines(cx, sp.start, sp.end)
+    if a == sp.start {
+        // `{ Ok() }` on one line: the empty block.
+        if stmts.len != 0 { return Ok() }
+        let whole = span(cx, body)
+        return out.fix(last, whole.start, whole.end, sp.start, "{}")
+    }
+    out.fix(last, a, e, sp.start, "")
+}
+
+// `Ok()` or `Ok({})`.
+fn is_ok_void(cx: &Cx, id: NodeId) bool {
+    let c = match kind(cx, id) {
+        Some(Kind.Call(c)) => c,
+        _ => return false,
+    }
+    if not is_name(cx, c.callee, "Ok") { return false }
+    let args = cx.a.list(c.args)
+    args.len == 0 or (args.len == 1 and src(cx, args[0]) == "{}")
+}
+
+// Whether a statement leaves no value behind when it becomes a body's tail: a `let`, `defer`, assignment, loop,
+// `if` without `else`, or an expression ending in `?` (its `void` once the error is taken out).
+fn ends_as_statement(cx: &Cx, s: NodeId) bool {
+    let e = match kind(cx, s) {
+        Some(Kind.ExprStmt(x)) => x.expr,
+        _ => s,
+    }
+    match kind(cx, e) {
+        Some(Kind.Call(_)) => false,
+        Some(Kind.Field(_)) => false,
+        Some(Kind.Name(_)) => false,
+        Some(Kind.Match(_)) => false,
+        Some(Kind.Block(_)) => false,
+        Some(Kind.If(i)) => i.else_.is_none(),
+        Some(Kind.Try(_)) => true,
+        Some(Kind.Binary(_)) => false,
+        Some(Kind.Unary(_)) => false,
+        Some(Kind.Paren(_)) => false,
+        _ => true,
+    }
+}
+
+// `lent-env`: `main(env: Env)` or `test ".." (env: Env)` whose `Env` is only used through `env.x` and released by
+// `defer env.finish()`: take `env: &Env` and drop the `defer` (magic plan §3).  One fix from the parameter's type
+// to the end of the `defer` line, the text between kept.
+fn lent_env(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let (params, body) = match k {
+        Kind.FnDecl(f) => if cx.a.name(f.name) == "main" {
+            (f.params, f.body ?? return Ok())
+        } else {
+            return Ok()
+        },
+        Kind.TestDecl(t) => if t.is_fuzz { return Ok() } else { (t.params, t.body) },
+        _ => return Ok(),
+    }
+    var env_ty: ?NodeId = None
+    for p in cx.a.list(params) {
+        if kind(cx, p) is Some(Kind.Param(x)) and
+            cx.a.name(x.name) == "env" and
+            src(cx, x.ty) == "Env" {
+            env_ty = Some(x.ty)
+        }
+    }
+    let ty = env_ty ?? return Ok()
+    let b = block(cx, body) ?? return Ok()
+    var release: ?NodeId = None
+    for s in cx.a.list(b.stmts) {
+        if is_defer_finish(cx, s) {
+            if release.is_some() { return Ok() }
+            release = Some(s)
+        }
+    }
+    let rel = release ?? return Ok()
+    if not env_only_borrowed(cx, span(cx, body), span(cx, rel)) { return Ok() }
+    let rs = span(cx, rel)
+    let (a, e) = whole_lines(cx, rs.start, rs.end)
+    if a == rs.start { return Ok() }
+    let ts = span(cx, ty)
+    out.fix_parts(ty, ts.start, e, ts.start, &["&", text_of(cx, ts.start, a)])
+}
+
+// `defer env.finish()`.
+fn is_defer_finish(cx: &Cx, s: NodeId) bool {
+    let d = match kind(cx, s) {
+        Some(Kind.Defer(d)) => d,
+        Some(Kind.ExprStmt(x)) => match kind(cx, x.expr) {
+            Some(Kind.Defer(d)) => d,
+            _ => return false,
+        },
+        _ => return false,
+    }
+    let c = match kind(cx, d.body) {
+        Some(Kind.Call(c)) => c,
+        _ => return false,
+    }
+    if c.args.len != 0 { return false }
+    match kind(cx, c.callee) {
+        Some(Kind.Field(f)) => is_name(cx, f.base, "env") and cx.a.name(f.name) == "finish",
+        _ => false,
+    }
+}
+
+// Whether every `env` inside `body` outside `release` is the base of a `env.x` other than `env.finish`.
+fn env_only_borrowed(cx: &Cx, body: Span, release: Span) bool {
+    var i: u32 = 0
+    while i < cx.node_count() {
+        let id = node_at(i) ?? break
+        i +%= 1
+        let sp = span(cx, id)
+        if sp.start < body.start or sp.end > body.end { continue }
+        if sp.start >= release.start and sp.end <= release.end { continue }
+        if not is_name(cx, id, "env") { continue }
+        let up = parent(cx, id) ?? return false
+        match kind(cx, up) {
+            Some(Kind.Field(f)) => if f.base.i != id.i or cx.a.name(f.name) == "finish" {
+                return false
+            },
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn needless_return(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
@@ -1454,6 +1660,71 @@ fn manual_try(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     let sp = span(cx, id)
     if has_comment(cx, sp) { return Ok() }  // the arms' comments have no place in `x?`
     out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// Whether `body` (a `match` arm's) always leaves the scope: it is, or ends in, `return`, `break` or `continue`.
+fn leaves(cx: &Cx, body: NodeId) bool {
+    var last = body
+    if block(cx, body) is Some(b) {
+        last = b.tail ?? *(cx.a.list(b.stmts).get((b.stmts.len -% 1) as usize) ?? return false)
+        if kind(cx, last) is Some(Kind.ExprStmt(s)) { last = s.expr }
+    }
+    match kind(cx, last) {
+        Some(Kind.Return(_)) | Some(Kind.Break(_)) | Some(Kind.Continue) => true,
+        _ => false,
+    }
+}
+
+/// `let x = match r { Ok(v) => v, Err(e) => { ..; return .. } }`: `let x = r else |e| { ..; return .. }` (and
+/// `var x = ..`).  A plain `Err(e) => return Err(F(e))` is `manual-try`'s.
+fn manual_let_else(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let value = match k {
+        Kind.Let(l) => if l.else_.is_some() or
+            l.ty.is_some() or
+            not (kind(cx, l.pattern) is Some(Kind.BindPat(_))) {
+            return Ok()
+        } else {
+            l.value
+        },
+        Kind.Var(v) => if v.ty.is_some() { return Ok() } else { v.value },
+        _ => return Ok(),
+    }
+    let m = match kind(cx, value) {
+        Some(Kind.Match(m)) => m,
+        _ => return Ok(),
+    }
+    let ((pa, ba), (pb, bb)) = two_arms(cx, &m) ?? return Ok()
+    let ((ok_pat, ok_body), (err_pat, err_body)) = if path_is(cx, pa, "Ok") {
+        ((pa, ba), (pb, bb))
+    } else {
+        ((pb, bb), (pa, ba))
+    }
+    let v = binds(cx, ok_pat, "Ok") ?? return Ok()
+    if not is_name(cx, value_of(cx, ok_body) ?? return Ok(), v) { return Ok() }
+    if returned_err(cx, err_body).is_some() or not leaves(cx, err_body) { return Ok() }
+    let e = binds(cx, err_pat, "Err")
+    if e.is_none() and not names_variant(cx, err_pat, "Err") { return Ok() }
+    let sp = span(cx, value)
+    if comment_outside(cx, sp, span(cx, err_body)) { return Ok() }  // a comment beside the arms has no place
+    defer var rep = List(u8).init(out.fixes.alloc)
+    add_operand(cx, m.scrutinee, &mut rep)?
+    add(&mut rep, " else ")?
+    if e is Some(name) {
+        add(&mut rep, "|")?
+        add(&mut rep, name)?
+        add(&mut rep, "| ")?
+    }
+    if block(cx, err_body).is_some() {
+        // The block keeps its lines, one level less indented (it was inside the `match`).
+        let (inner, outer) = (indent_of(cx, span(cx, err_body).start), indent_of(cx, sp.start))
+        let by = if inner > outer { inner - outer } else { 0 }
+        add_dedented(&mut rep, src(cx, err_body), by)?
+    } else {
+        add(&mut rep, "{ ")?
+        add(&mut rep, src(cx, err_body))?
+        add(&mut rep, " }")?
+    }
+    out.fix(value, sp.start, sp.end, sp.start, rep.as_slice())
 }
 
 // Whether `stmt` is `i += 1`, `i +%= 1`, `i = i + 1` or `i = i +% 1`.

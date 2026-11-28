@@ -40,6 +40,9 @@ import std.crypto.tls.error.HandshakeKind
 import std.crypto.x509
 import std.crypto.x509.Roots
 import std.env.Env
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
 import std.fs.Fs
 import std.heap
 import std.io
@@ -70,7 +73,6 @@ import std.rpc.server.fault_of
 import std.rpc.transport
 import std.rpc.transport.Accepted
 import std.rpc.transport.Conn
-import std.rpc.transport.POLL_FOREVER
 import std.rpc.transport.PRE_AUTH_EXCEEDED
 import std.rpc.transport.Stream
 import std.rpc.transport.Wire
@@ -1434,18 +1436,17 @@ fn pipe_addr(lis: &Listener) str.String {
     buf
 }
 
+fn pipe_server_opts() ServerOptions {
+    ServerOptions { listen: "127.0.0.1:0", security: Some(insecure_plaintext()), log_errors: false }
+}
+
 test "the connection watcher reads every pipelined frame while a handler runs, and surfaces a read error" {
     let n = netcap.make_net()
     defer netcap.retire_net(n)
-    let opts = ServerOptions {
-        listen: "127.0.0.1:0",
-        security: Some(insecure_plaintext()),
-        log_errors: false
-    }
-    defer var lis = listen_with(&n, opts)?
+    defer var lis = listen_with(&n, pipe_server_opts())?
     defer let addr = pipe_addr(&lis)
     var worker = PipeWorker {}
-    var server = serve_in(heap.page(), PipeSvc.bind(&mut worker), opts)?
+    var server = serve_in(heap.page(), PipeSvc.bind(&mut worker), pipe_server_opts())?
     defer var tasks = thread.Scope.init(heap.page())
     // The first connection ends cleanly; the second fails while a handler runs.
     let srv = match tasks.spawn(PIPE_STACK, fn |&mut server, &mut lis| () (bool, bool) {
@@ -1502,13 +1503,16 @@ fn read_error_mid_call(link: &mut Link(PeerRole)) !void {
 }
 
 fn drive_pipe_clients(n: &net.Net, addr: []u8) !void {
-    let copts = ClientOptions(PeerRole) { security: Some(insecure_plaintext()) }
     {
-        defer var calm = dial_with(n, heap.page(), PipeSvc, addr, copts)?
+        defer var calm = dial_with(n, heap.page(), PipeSvc, addr, plain_client_opts())?
         pipelined_cancels(&mut calm.link)?
     }
-    defer var broken = dial_with(n, heap.page(), PipeSvc, addr, copts)?
+    defer var broken = dial_with(n, heap.page(), PipeSvc, addr, plain_client_opts())?
     read_error_mid_call(&mut broken.link)
+}
+
+fn plain_client_opts() ClientOptions(PeerRole) {
+    ClientOptions(PeerRole) { security: Some(insecure_plaintext()) }
 }
 
 // -- frames held above the socket (rpc-net-cancel-hang) ------------------------------------------------
@@ -1516,7 +1520,7 @@ fn drive_pipe_clients(n: &net.Net, addr: []u8) !void {
 // A path under this process's dev CA directory, `charmi-rpc-held-frames-ca-<pid><leaf>`.  Per process because
 // `std -O0` and `std -O2 -g` run this test at the same time in one working directory, and one run's cleanup
 // removed the CA the other was handshaking with (DevCa).
-fn held_ca_path(comptime leaf: []u8) mem.AllocError!str.String {
+fn held_ca_path(comptime leaf: []u8) str.FormatError!str.String {
     str
         .fmt("charmi-rpc-held-frames-ca-{}{}", process.id(), str.Str.lit(leaf))
         .to_string(heap.page())
@@ -1538,20 +1542,34 @@ fn accept_and_send_two(lis: &mut Listener) Error!void {
     c.write_frame("two")
 }
 
-// `poll(2)` events: the peer shut its side down (`POLLRDHUP`, Linux), and the bits that always report.
-const POLL_PEER_SHUTDOWN: i32 = 0x2000
-const POLL_HUP_OR_ERROR: i32 = 0x18
+// A bare descriptor the poller may watch.
+const FdSource = struct {
+    fd: i32,
 
-// Blocks until the peer's FIN has reached `fd`.  TCP delivers in order, so every byte the peer sent before
-// closing is then in the socket's receive queue; nothing is read.
+    fn raw_fd(self: &Self) i32 { self.fd }
+}
+
+// Blocks until the peer's FIN has reached `fd` (the poller reports it as `hup` on Linux and macOS).  TCP
+// delivers in order, so every byte the peer sent before closing is then in the socket's receive queue;
+// nothing is read.
 fn wait_peer_shutdown(fd: i32) void {
-    var pfd: [_]i32 = [fd, POLL_PEER_SHUTDOWN]
+    var poller = match Poller.init() {
+        Ok(p) => p,
+        Err(_) => return,
+    }
+    defer poller.close()
+    let src = FdSource { fd: fd }
+    if poller.register(FdSource, &src, 0, Interest.READABLE) is Err(_) { return }
+    var events = Events(4).new()
     loop {
-        // SAFETY: `pfd` is one writable `struct pollfd { int fd; short events; short revents; }`.
-        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfd as *mut [2]i32), 1, POLL_FOREVER) }
-        let revents = pfd[1] >> 16
-        if r > 0 and revents & (POLL_PEER_SHUTDOWN | POLL_HUP_OR_ERROR) != 0 { return }
-        if r < 0 and sys.errno() != sys.EINTR { return }
+        let n = match poller.poll(4, &mut events, None) {
+            Ok(n) => n,
+            Err(_) => return,
+        }
+        if n == 0 { continue }
+        for e in events.iter() {
+            if e.hup or e.error { return }
+        }
     }
 }
 

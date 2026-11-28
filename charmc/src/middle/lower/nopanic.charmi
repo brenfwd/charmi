@@ -35,6 +35,7 @@ import middle.lower.scopes.finish_pending
 import middle.lower.set_merge
 import middle.lower.slice_base_tys
 import middle.lower.stabilize
+import middle.lower.to_temp
 import middle.lower.use_of
 import sema.hir
 import sema.hir.HExprKind
@@ -304,11 +305,58 @@ pub fn lower_slice_get(
     option_end(fl, x.ty, st, v, sp)
 }
 
+/// Whether an instruction from link `from` on (this block) may write `local`:
+/// `s[{ s = &mut other; 0 }]` reassigns `s` after `%base = &mut *s`.
+fn written_after(fl: &Fl, from: u32, local: cir.LocalId) bool {
+    var i = from
+    while i != NONE {
+        let link = fl.b.link(i) ?? return false
+        match link.inst {
+            cir.Inst.Assign(a) => {
+                if a.dest.local == local { return true }
+                match a.value {
+                    Rvalue.Ref(r) => if r.mut_ and r.place.local == local { return true },
+                    Rvalue.RawAddr(r) => if r.place.local == local { return true },
+                    _ => {},
+                }
+            },
+            cir.Inst.Call(k) => {
+                let d = k.dest ?? return false
+                if d.local == local { return true }
+            },
+            _ => {},
+        }
+        i = link.next
+    }
+    false
+}
+
+/// The length of slice `rp`.  When `rp` is the base temp itself (a user slice is copied, not moved), `%base.len` is read now,
+/// before the `make_slice` that follows moves `%base`.
+fn slice_len(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    rp: Place,
+    bp: Place,
+    sp: Span,
+) Abort!Operand {
+    let ln = c.add_text("len")?
+    let len = Operand.Copy(c.field(rp, 1, ln)?)
+    if rp.local == bp.local and
+        fl.b.local(rp.local) is Some(loc) and
+        loc.kind is cir.LocalKind.Temp {
+        return to_temp(fl, c, ts, len, Some(sp))
+    }
+    Ok(len)
+}
+
 /// The slice a `[]mut` base temp reborrows (just emitted in this block),
 /// else `p`.
 pub fn reborrowed_slice(fl: &Fl, c: &mut Cir, ts: &mut Types, p: Place) Abort!Place {
     if p.proj.len != 0 { return Ok(p) }
     var found: ?Rvalue = None
+    var found_next = NONE
     var dest_whole = false
     let cur = fl.b.block(fl.b.current) ?? return Ok(p)
     var i = cur.first
@@ -316,6 +364,7 @@ pub fn reborrowed_slice(fl: &Fl, c: &mut Cir, ts: &mut Types, p: Place) Abort!Pl
         let link = fl.b.link(i) ?? break
         if link.inst is cir.Inst.Assign(a) and a.dest.local == p.local {
             found = Some(a.value)
+            found_next = link.next
             dest_whole = a.dest.proj.len == 0
         }
         i = link.next
@@ -335,7 +384,11 @@ pub fn reborrowed_slice(fl: &Fl, c: &mut Cir, ts: &mut Types, p: Place) Abort!Pl
                     }
                     let st = place_ty(fl, c, ts, src)?
                     match ts.kind(st) {
-                        Ty.Slice(_) => Ok(src),
+                        Ty.Slice(_) => if written_after(fl, found_next, src.local) {
+                            Ok(p)
+                        } else {
+                            Ok(src)
+                        },
                         _ => Ok(p),
                     }
                 },
@@ -411,8 +464,7 @@ pub fn lower_subslice(
     if is_slice {
         let bp = op_place(base)?
         let rp = reborrowed_slice(fl, c, ts, bp)?
-        let ln = c.add_text("len")?
-        length = Operand.Copy(c.field(rp, 1, ln)?)
+        length = slice_len(fl, c, ts, rp, bp, x.span)?
     } else {
         let (l, _) = base_length(fl, c, ts, base, false)?
         length = l
@@ -666,7 +718,7 @@ pub fn lower_num_convert(
         let hi_c = fconst(c, float_bound(ts, if signed { bits -% 1 } else { bits }, src), src)?
         let ge = bin_temp(fl, c, ts, "ge", v, lo_c, src, types.BOOL, sp)?
         let lt = bin_temp(fl, c, ts, "lt", v, hi_c, src, types.BOOL, sp)?
-        let in_range = bin_temp(fl, c, ts, "and", ge, lt, types.BOOL, types.BOOL, sp)?
+        let in_range = float_in_range(fl, c, ts, x.ty, v, ge, lt, sp)?
         return convert_tail(fl, c, ts, x.ty, in_range, v, v, src, dst, sp, true)
     }
     let sint = int_base(ts, src)?
@@ -680,6 +732,26 @@ pub fn lower_num_convert(
     let hi_c = fconst(c, float_bound(ts, top, dst), dst)?
     let in_range = bin_temp(fl, c, ts, "lt", f, hi_c, dst, types.BOOL, sp)?
     convert_tail(fl, c, ts, x.ty, in_range, f, v, src, dst, sp, false)
+}
+
+/// `ge and lt` and `v` is not the niche of the `distinct(.niche = N)` type `opt` is `?` of
+/// (`Id.try_from(0.0)`: `N` is `None`).
+fn float_in_range(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    opt: TypeId,
+    v: Operand,
+    ge: Operand,
+    lt: Operand,
+    sp: ?Span,
+) Abort!Operand {
+    let both = bin_temp(fl, c, ts, "and", ge, lt, types.BOOL, types.BOOL, sp)?
+    let Some(n) = int_niche(ts, opt) else { return Ok(both) }
+    let src = op_ty(fl, c, ts, v)?
+    let k = fconst(c, f64.round_from(bound_i128(n)), src)?
+    let not_niche = bin_temp(fl, c, ts, "ne", v, k, src, types.BOOL, sp)?
+    bin_temp(fl, c, ts, "and", both, not_niche, types.BOOL, types.BOOL, sp)
 }
 
 @recursive(max_depth = 1024)

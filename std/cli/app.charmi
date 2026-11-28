@@ -30,16 +30,19 @@ import std.cli.group_prefix
 import std.cli.head
 import std.cli.is_list
 import std.cli.kebab_variant
+import std.cli.mid
 import std.cli.name_eq
 import std.cli.put
 import std.cli.spec
 import std.cli.tail
 import std.cli.value_type
 import std.collections.List
+import std.crypto.secret.SecretBytes
 import std.env.Env
 import std.io
 import std.io.IoError
 import std.mem
+import std.mem.AllocError
 import std.mem.Allocator
 import std.meta.annotation
 import std.meta.text
@@ -51,7 +54,7 @@ import std.toml
 /// part may be left out: `@cli.app`.
 ///
 ///     @cli.app("A doorbell")                     // doorbell.toml, DOORBELL_*, --config, --print-config
-///     @cli.app(file = "rules", open)             // rules.toml; unknown keys warn instead of failing
+///     @cli.app(file = "rules", open = true)      // rules.toml; unknown keys warn instead of failing
 ///     @cli.app(name = "bell", env_prefix = "DB") // bell.toml, DB_* variables
 @annotation
 pub const app = struct {
@@ -73,8 +76,9 @@ pub const app = struct {
 /// A secret setting (an API key, a password, a token): read from the
 /// environment or the config file, never from the command line (`ps` shows
 /// it), and never printed: `--print-config` and errors show `[REDACTED]`, and
-/// `fmt` refuses it.  `expose()` gives the bytes; to keep a copy that is wiped
-/// on release, `crypto.SecretBytes.copy_of(alloc, s.expose())`.
+/// `fmt` refuses it.  `to_secret_bytes(alloc)` (or `Secret.into_bytes(alloc, opt)`
+/// for `?cli.Secret`) copies it into a `SecretBytes` that is wiped on release;
+/// `expose()` borrows the bytes directly.
 pub const Secret = struct {
     bytes: []u8,
 
@@ -86,6 +90,26 @@ pub const Secret = struct {
 
     pub fn cli_parse(text: []u8) ?Secret {
         if text.len == 0 { None } else { Some(Secret { bytes: text }) }
+    }
+
+    /// Copies the secret into a heap-owned `SecretBytes` that is wiped on release.
+    pub fn to_secret_bytes(self: &Self, alloc: Allocator) AllocError!SecretBytes {
+        SecretBytes.copy_of(alloc, self.bytes)
+    }
+
+    /// Copies a non-empty secret into a `SecretBytes`, returning `None` when empty.
+    pub fn to_non_empty(self: &Self, alloc: Allocator) AllocError!?SecretBytes {
+        if self.bytes.len == 0 { return Ok(None) }
+        Ok(Some(SecretBytes.copy_of(alloc, self.bytes)?))
+    }
+
+    /// Copies an optional secret (`?cli.Secret`) into a wiped `SecretBytes`, returning
+    /// `None` when absent or empty.
+    pub fn into_bytes(alloc: Allocator, opt: ?Secret) AllocError!?SecretBytes {
+        match opt {
+            Some(s) => s.to_non_empty(alloc),
+            None => Ok(None),
+        }
     }
 
     /// The bytes, for the call that needs them.  Do not log or print them.
@@ -234,6 +258,9 @@ pub(package) fn places(
             text.fmt("give `{}`, or set", shown)
         }
         if a.env is Some(v) { s = text.fmt("{} the environment variable `{}`", (s, v)) }
+        if is_secret(F, a) and a.env is Some(v) {
+            s = text.fmt("{} (or the systemd credential `{}`)", (s, credential_of(v)))
+        }
         if key.len > 0 {
             s = text.fmt(
                 "{}{} `{}` in the config file",
@@ -285,7 +312,8 @@ pub(package) fn find(comptime T: type, env: &Env, given: ?[]u8, alloc: Allocator
     }
     let etc = comptime { text.concat(text.concat("/etc", dir_of(T)), file_of(T)) }
     if env.fs().exists(etc) { return Found { path: etc, text: read_or_exit(env, etc, alloc) } }
-    Found { path: "", text: "" }
+    let candidate = if xdg.len > 0 { xdg } else if beside.len > 0 { beside } else { etc }
+    Found { path: candidate, text: "" }
 }
 
 // `<dir of exe>/../etc/NAME/NAME.toml` in `alloc`, or "".
@@ -339,6 +367,213 @@ pub(package) fn read_or_exit(env: &Env, path: []u8, alloc: Allocator) []u8 {
             let _ = err.print("error: cannot read the config file `{}`\n", path)
             process.exit(CONFIG_EXIT)
         },
+    }
+}
+
+// -- systemd credentials ------------------------------------------------------------------
+//
+// A secret setting is also read from a systemd credential, before its
+// variable: `$CREDENTIALS_DIRECTORY/NAME`, NAME the variable in lower case
+// (`GEMINI_API_KEY` is `gemini_api_key`), else `APP.NAME` with the variable's
+// `PREFIX_` left out (`fridgie.gemini_api_key`: `ImportCredential=fridgie.*`
+// keeps the prefix).  A credential that is not there falls through to the
+// variable; an empty or unreadable one is an error naming it.
+
+/// The variable systemd sets to the directory of a service's credentials.
+const CREDENTIALS_DIRECTORY: []u8 = "CREDENTIALS_DIRECTORY"
+/// How a value from a credential says where it came from: `credential NAME`.
+pub(package) const CREDENTIAL_FROM: []u8 = "credential "
+const CREDENTIAL_HELP: []u8 =
+    "  = help: systemd passes it from /etc/credstore or /etc/credstore.encrypted: fill the file, or remove it to use the variable\n"
+
+/// What reading a secret's credential found.
+pub(package) const CredentialState = enum { Read, Empty, Unreadable }
+
+// A record's state byte, in the order of `CredentialState`.
+const STATE_BYTES: []u8 = "reu"
+// The width of a record's decimal length.
+const LEN_DIGITS: usize = 10
+
+/// A secret's systemd credential, read before the values are (a view of the
+/// records `read_credentials` keeps in the arena).
+pub(package) const Credential = struct {
+    /// The variable the secret is also read from (`GEMINI_API_KEY`): what `pick` looks it up by.
+    pub(package) var_name: []u8,
+    /// `credential NAME`: where the value came from, for `--print-config` and errors.
+    pub(package) from: []u8,
+    /// The file's bytes without one trailing newline (`echo KEY | systemd-creds ..` writes one).
+    pub(package) text: []u8,
+    pub(package) state: CredentialState,
+}
+
+const LOWER = "abcdefghijklmnopqrstuvwxyz"
+
+// `GEMINI_API_KEY` as `gemini_api_key`, at compile time.
+fn lower(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for i in 0..s.len {
+            let c = s[i]
+            out = if c >= b'A' and c <= b'Z' {
+                text.concat(out, LOWER[(c -% b'A') as usize..(c -% b'A') as usize +% 1])
+            } else {
+                text.concat(out, s[i..i +% 1])
+            }
+        }
+        out
+    }
+}
+
+/// The credential a secret read from the variable `v` is given as: `v` in lower case.
+pub(package) fn credential_of(comptime v: []u8) []u8 { comptime { lower(v) } }
+
+// The credential of the variable `v` under the program's name: `APP.NAME`,
+// the variable's `PREFIX_` left out (`FRIDGIE_TOKEN` is `fridgie.token`).
+pub(package) fn app_credential_of(comptime T: type, comptime v: []u8) []u8 {
+    comptime {
+        let start = text.concat(prefix_of(T), "_")
+        let rest = if v.len > start.len and v[0..start.len] == start {
+            v[start.len..v.len]
+        } else {
+            v
+        }
+        text.concat(text.concat(name_of(T), "."), lower(rest))
+    }
+}
+
+// Each secret of `G` (in the program `R`) that has a variable, a line
+// `VAR\tNAME\tAPP.NAME\n`: the variable and the two credentials it may be.
+pub(package) fn credential_table(comptime R: type, comptime G: type, comptime prefix: []u8) []u8 {
+    comptime {
+        var s: []u8 = ""
+        comptime for f in G.fields {
+            comptime if spec(G, f.name).flatten {
+                s = text.concat(s, credential_table(R, f.ty, group_prefix(prefix, G, f.name)))
+            } else if is_secret(f.ty, spec(G, f.name)) and
+                setting(R, prefix, G, f.name).env.is_some() {
+                let v = setting(R, prefix, G, f.name).env ?? ""
+                s = text.fmt("{}{}\t{}\t{}\n", (s, v, credential_of(v), app_credential_of(R, v)))
+            }
+        }
+        s
+    }
+}
+
+/// The credentials of `T`'s secrets that are in `$CREDENTIALS_DIRECTORY`, in
+/// `alloc` (the arena), as records `credential_for` reads; none without the
+/// variable.  A record is `VAR\tSTATE\tcredential NAME\tLEN\n` and LEN bytes.
+pub(package) fn read_credentials(comptime T: type, env: &Env, alloc: Allocator) []u8 {
+    var found = List(u8).init(alloc)
+    let table = comptime if T.kind_of == .Struct { credential_table(T, T, "") } else { "" }
+    let dir = env.vars().get(CREDENTIALS_DIRECTORY) ?? ""
+    var rest = if dir.len > 0 { table } else { "" }
+    loop {
+        let end = mem.index_of(u8, rest, b'\n') ?? break
+        let line = head(rest, end)
+        rest = tail(rest, end +% 1)
+        let tab = mem.index_of(u8, line, b'\t') ?? continue
+        let names = tail(line, tab +% 1)
+        let second = mem.index_of(u8, names, b'\t') ?? continue
+        for name in [head(names, second), tail(names, second +% 1)] {
+            if read_credential(env, alloc, dir, head(line, tab), name) is Some(c) {
+                // out of memory: the secret falls through to its variable
+                let _ = put_record(&mut found, &c)
+                break
+            }
+        }
+    }
+    kept(found)
+}
+
+// Appends the record of `c` to `out`.
+fn put_record(out: &mut List(u8), c: &Credential) mem.AllocError!void {
+    var digits: [10]u8 = [b'0'] ** 10
+    var n = c.text.len
+    var i = LEN_DIGITS
+    while i > 0 and n > 0 {
+        i -%= 1
+        digits[i] = b'0' +% (n % 10).truncate(u8)
+        n = n / 10
+    }
+    let state = mid(STATE_BYTES, c.state as usize, c.state as usize +% 1)
+    for part in [
+        c.var_name,
+        "\t",
+        state,
+        "\t",
+        c.from,
+        "\t",
+        digits.slice(0, LEN_DIGITS) ?? "",
+        "\n",
+        c.text,
+    ] {
+        out.extend_from_slice(part)?
+    }
+    Ok()
+}
+
+// The credential `dir/name` of the variable `var_name`, or None when there is no such file.
+// A file that is there but cannot be reached (EACCES) is `Unreadable`, not absent.
+fn read_credential(env: &Env, alloc: Allocator, dir: []u8, var_name: []u8, name: []u8) ?Credential {
+    let path = joined(alloc, dir, "/", name)
+    if path.len == 0 { return None }
+    if env.fs().stat(path) is Err(e) and e.is(.NotFound) { return None }
+    let from = joined(alloc, CREDENTIAL_FROM, name, "")
+    let (got, state) = match env.fs().read_file(alloc, path) {
+        Ok(list) => {
+            let t = without_newline(kept(list))
+            (t, if t.len == 0 { CredentialState.Empty } else { CredentialState.Read })
+        },
+        Err(_) => ("", CredentialState.Unreadable),
+    }
+    Some(Credential { var_name: var_name, from: from, text: got, state: state })
+}
+
+// `t` without one trailing `\n` (or `\r\n`).
+fn without_newline(t: []u8) []u8 {
+    var n = t.len
+    if n > 0 and byte(t, n -% 1) == b'\n' { n -%= 1 }
+    if n > 0 and byte(t, n -% 1) == b'\r' { n -%= 1 }
+    head(t, n)
+}
+
+const CRED_VAR: usize = 0
+const CRED_STATE: usize = 1
+const CRED_FROM: usize = 2
+const CRED_LEN: usize = 3
+
+/// The credential read for the variable `var_name`, if any, from the records
+/// of `read_credentials`.
+pub(package) fn credential_for(records: []u8, var_name: []u8) ?Credential {
+    var rest = records
+    loop {
+        let end = mem.index_of(u8, rest, b'\n') ?? return None
+        var fields: [4][]u8 = [""] ** 4
+        var from: usize = 0
+        var k: usize = 0
+        for i in 0..end +% 1 {
+            if i == end or byte(rest, i) == b'\t' {
+                if k < 4 { fields[k] = mid(rest, from, i) }
+                k +%= 1
+                from = i +% 1
+            }
+        }
+        var len: usize = 0
+        for d in fields[CRED_LEN] { len = len *% 10 +% (d -% b'0') as usize }
+        let text_ = mid(rest, end +% 1, end +% 1 +% len)
+        rest = tail(rest, end +% 1 +% len)
+        if fields[CRED_VAR] != var_name { continue }
+        let state = match byte(fields[CRED_STATE], 0) {
+            b'r' => CredentialState.Read,
+            b'e' => CredentialState.Empty,
+            _ => CredentialState.Unreadable,
+        }
+        return Some(Credential {
+            var_name: fields[CRED_VAR],
+            from: fields[CRED_FROM],
+            text: text_,
+            state: state,
+        })
     }
 }
 
@@ -475,12 +710,9 @@ pub(package) fn check_keys(comptime T: type, text_: []u8) Error!void {
     Ok()
 }
 
-// Checks the file and the environment before the values are read: an unknown
-// key is an error (status 78; a warning when `open`), an unknown `PREFIX_*`
-// variable a warning, both on stderr.
-pub(package) fn check_sources(comptime T: type, env: &Env, found: &Found) void {
-    var err = env.stderr()
-    let w = dyn io.Writer(&mut err)
+// Checks the file's keys without exiting: writes warnings when `open`, or
+// writes the error with `file:line:col` and returns `false` otherwise.
+pub(package) fn check_keys_to(comptime T: type, found: &Found, w: dyn io.Writer) bool {
     var it = toml.entries(found.text)
     loop {
         let e = it.next() ?? break
@@ -493,8 +725,24 @@ pub(package) fn check_sources(comptime T: type, env: &Env, found: &Found) void {
             let _ = err_.write_to(w)
         }
         let _ = at_line(w, found.path, e.line, e.key_column, e.line_text, e.key.len)
-        comptime if not app_spec(T).open { process.exit(CONFIG_EXIT) }
+        comptime if not app_spec(T).open { return false }
     }
+    true
+}
+
+// Writes a TOML syntax error with its ` --> path:line:col` snippet.
+pub(package) fn write_toml_error(se: &toml.SyntaxError, path: []u8, w: dyn io.Writer) IoError!void {
+    w.print("error: malformed TOML: {}\n", se.message)?
+    at_line(w, path, se.line, se.column, se.line_text, se.len)
+}
+
+// Checks the file and the environment before the values are read: an unknown
+// key is an error (status 78; a warning when `open`), an unknown `PREFIX_*`
+// variable a warning, both on stderr.
+pub(package) fn check_sources(comptime T: type, env: &Env, found: &Found) void {
+    var err = env.stderr()
+    let w = dyn io.Writer(&mut err)
+    if not check_keys_to(T, found, w) { process.exit(CONFIG_EXIT) }
     let read = comptime { vars_of(T, T, "") }
     let config_var = comptime { var_of(T, "config") }
     let start = comptime { text.concat(prefix_of(T), "_") }
@@ -531,7 +779,7 @@ pub(package) fn line_of(text_: []u8, key: []u8) usize {
 // -- errors at their source ---------------------------------------------------------------
 
 // The ` --> path:line:col` block with the line and a caret under `len` bytes.
-fn at_line(
+pub(package) fn at_line(
     w: dyn io.Writer,
     path: []u8,
     line: usize,
@@ -570,6 +818,15 @@ fn carets(w: dyn io.Writer, n: usize) IoError!void {
 // environment is shown at its line or variable.  Whether it came from one
 // of them (the program then exits 78, not 2).
 pub(package) fn write_error(e: &Error, found: &Found, env: &Env, w: dyn io.Writer) IoError!bool {
+    write_error_inner(e, found, Some(env), w)
+}
+
+// Like `write_error`, without an `Env` (for custom `Argv` live-watch reloads).
+pub(package) fn write_error_no_env(e: &Error, found: &Found, w: dyn io.Writer) IoError!bool {
+    write_error_inner(e, found, None, w)
+}
+
+fn write_error_inner(e: &Error, found: &Found, env: ?&Env, w: dyn io.Writer) IoError!bool {
     e.write_to(w)?
     if e.kind == Kind.UnknownKey { return Ok(true) }
     if e.kind != Kind.BadValue { return Ok(false) }
@@ -600,15 +857,23 @@ pub(package) fn write_error(e: &Error, found: &Found, env: &Env, w: dyn io.Write
         }
         return Ok(true)
     }
+    if head(from, CREDENTIAL_FROM.len) == CREDENTIAL_FROM {
+        let name = tail(from, CREDENTIAL_FROM.len)
+        w.print(" --> systemd credential {}\n", name)?
+        put(w, CREDENTIAL_HELP)?
+        return Ok(true)
+    }
     if head(from, 4) == "env " {
         let name = tail(from, 4)
         w.print(" --> environment variable {}\n", name)?
         if not secret {
-            put(w, "  |\n")?
-            w.print("  | {}={}\n  | ", name, env.vars().get(name) ?? "")?
-            pad(w, name.len +% 1)?
-            carets(w, e.text.len)?
-            put(w, "\n")?
+            if env is Some(ev) {
+                put(w, "  |\n")?
+                w.print("  | {}={}\n  | ", name, ev.vars().get(name) ?? "")?
+                pad(w, name.len +% 1)?
+                carets(w, e.text.len)?
+                put(w, "\n")?
+            }
         }
         return Ok(true)
     }

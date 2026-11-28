@@ -64,6 +64,11 @@ class SqlText(unittest.TestCase):
         out = sqltext.add_aliases("SELECT coalesce(a, 1), (SELECT max(b) FROM u) FROM t")
         self.assertEqual(out.count(" AS "), 2)
 
+    def test_aliases_the_select_after_with(self):
+        self.assertEqual(sqltext.add_aliases("WITH s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s) SELECT n, n*n FROM s"),
+                         "WITH s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s) SELECT n, n*n AS c2 FROM s")
+    def test_a_repeated_qualified_column_is_named_by_its_table(self):
+        self.assertEqual(sqltext.result_names("SELECT x.a, y.a FROM t AS x, t AS y", ["a", "a"]), ["a", "y_a"])
     def test_star_stays(self):
         self.assertEqual(sqltext.add_aliases("SELECT * FROM t"), "SELECT * FROM t")
 
@@ -95,6 +100,15 @@ class Schema(unittest.TestCase):
 
     def test_not_a_table(self):
         self.assertIsNone(schema.parse_create_table("CREATE INDEX i ON t(a)"))
+
+    def test_create_view(self):
+        t = schema.parse_create_table("CREATE TABLE t3(a INTEGER, b TEXT)")
+        v = schema.parse_create_view("CREATE VIEW v3 AS SELECT a FROM t3", [("a", "INTEGER")])
+        self.assertIsNotNone(v)
+        src = schema.schema_source([t], [v])
+        self.assertIn("pub const Row_v3 = struct {", src)
+        self.assertIn("pub const View_v3 = orm.view(Row_v3, {", src)
+        self.assertIn("pub v3: View_v3,", src)
 
 
 class Oracle(unittest.TestCase):

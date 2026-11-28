@@ -7,7 +7,7 @@ The short, harness-neutral template is `../../charmi-delegate/references/brief.m
 - Worktree `/home/user/source/charmi-<lane>`, branch `<lane>`, base origin/<trunk> `<sha>`; push after each green step.
 - Read `CLAUDE.md` first (use `./x` for memory caps on every compile/run, `tools/coord/charmc-slot`, no shell wait
   loops, kill only your PIDs, no `git stash`, bugs fixed immediately with a regression test, no wall-clock tests,
-  readable code).
+  readable code; "Charmi can't X" claims need a `./x try` probe or spec cite).
 - Reserved: decisions `D-<a>..D-<a+9>`; error codes `<codes>` if needed (grep trunk + live branches before adding more).
 - Tools (the "Instead of / Run" table in CLAUDE.md): first call `./x st; ./x todo <checklist>`; find with
   `./x sym|uses|outline|map|doc|d`, then read a line range (no `grep -rn`, `cat`, or `sed -n` paging); build, test
@@ -19,4 +19,4 @@ The short, harness-neutral template is `../../charmi-delegate/references/brief.m
 - Ergonomics lanes: before/after on real code, diagnostics with `help`, comparison with Rust/Swift/Zig, docs + LSP +
   formatter in the same slice.
 - Keep `docs/llm.md` deleted.
-- Report once: `@verifier-<a|b> DONE <lane> <sha> GATE_TESTS="..."` with per-item status and evidence.
+- Report once: `@verifier-<a|b> DONE <lane> <sha> GATE_TESTS="..."` with per-item status and evidence; limitation claims cite their probe.

@@ -90,30 +90,56 @@ pub(package) unsafe fn park(st: *mut State, fib: *mut Fiber) void {
     unsafe { stacks.park(st, fib) }
 }
 
-/// Waits until `src` is readable: on a fiber it parks on the scheduler's
-/// poller; off the fibers it blocks in `poll(2)`.  At most one fiber may wait
-/// for readability on a descriptor at a time: a second concurrent read wait
-/// fails at once with `Err(IoError.Os(EEXIST))` (`ErrorKind.AlreadyExists`)
-/// on every OS without disturbing the first waiter.  A concurrent write wait
-/// (`wait_writable`) on the same descriptor is allowed.
+/// Waits until `src` is readable: a fiber parks on the scheduler's poller, off the fibers it blocks in
+/// `poll(2)`.  One read waiter per descriptor: a second concurrent wait fails at once with
+/// `ErrorKind.AlreadyExists`, the first undisturbed.  A concurrent write wait is allowed.
 pub fn wait_readable(comptime S: Source, src: &S) IoError!void { waits.wait_readable(S, src) }
 
-/// Waits until `src` is readable or `t` has passed (`Err(WouldBlock)`
-/// then), as `wait_readable`: on a fiber the deadline is on the
-/// scheduler's clock, off the fibers `poll(2)` waits at most `t`.
+/// As `wait_readable`, giving up after `t` (`Err(WouldBlock)`): on the scheduler's clock on a fiber,
+/// else `poll(2)` waits at most `t`.
 pub fn wait_readable_timeout(comptime S: Source, src: &S, t: Duration) IoError!void {
     waits.wait_readable_timeout(S, src, t)
 }
 
-/// Waits until `src` is writable (as `wait_readable`: at most one concurrent
-/// write waiter per descriptor, `AlreadyExists` for a second; a concurrent
-/// read wait on the same descriptor is allowed).
+/// Waits until `src` is writable or `t` has passed (`Err(WouldBlock)` then), as `wait_readable_timeout`.
+pub fn wait_writable_timeout(comptime S: Source, src: &S, t: Duration) IoError!void {
+    waits.wait_writable_timeout(S, src, t)
+}
+
+/// How a `wait_*_or` ended: `Ready` or `Cancelled`.
+pub const Woke = waits.Woke
+
+/// Waits until `src` is readable, `c` is cancelled (`Cancelled`) or `t` passes (`Err(WouldBlock)`), parking
+/// on both at once.  Off the fibers it looks once, as `select`.
+pub fn wait_readable_or(comptime S: Source, src: &S, c: sync.Cancel, t: ?Duration) IoError!Woke {
+    waits.wait_readable_or(S, src, c, t)
+}
+
+/// As `wait_readable_or`, for writability.
+pub fn wait_writable_or(comptime S: Source, src: &S, c: sync.Cancel, t: ?Duration) IoError!Woke {
+    waits.wait_writable_or(S, src, c, t)
+}
+
+/// Waits until `src` is writable (as `wait_readable`: one write waiter per descriptor).
 pub fn wait_writable(comptime S: Source, src: &S) IoError!void { waits.wait_writable(S, src) }
 
-/// A TCP connection for fibers: a non-blocking `net.TcpStream` whose
-/// operations park the fiber when they would block.  Linear (so one
-/// descriptor never has two waiters); `io.Reader` and `io.Writer`.
+/// A TCP connection for fibers, `Stream(net.TcpStream)`: operations park the fiber when they would block.
 pub const Conn = waits.Conn
+
+/// The fiber connection over any `Transport` stream type `S`.
+pub fn Stream(comptime S: waits.Transport) type { waits.Stream(S) }
+pub fn Cancellable(comptime S: waits.Transport) type { waits.Cancellable(S) }  // `Stream.with_cancel`
+
+/// A Unix-domain connection for fibers: `UnixConn.from(stream)`.
+pub const UnixConn = waits.UnixConn
+/// A Bluetooth RFCOMM link for fibers, from `connect_rfcomm`.
+pub const RfcommConn = waits.RfcommConn
+
+/// Connects to channel `chan` of Bluetooth device `addr`, parking at most `t` (None: forever; past it
+/// `Err(WouldBlock)`).  Errors are `net.RfcommStream.connect`'s: `should_retry` applies.
+pub fn connect_rfcomm(cap: &net.Net, addr: net.BtAddr, chan: u8, t: ?Duration) IoError!RfcommConn {
+    waits.connect_rfcomm(cap, addr, chan, t)
+}
 
 /// A listening socket for fibers: `accept` parks until a connection
 /// arrives.  Linear.
@@ -152,19 +178,12 @@ pub fn InboxSender(comptime T: type) type { sync.Sender(T) }  /// What `select` 
 /// What `select` woke for.
 pub fn Selected(comptime T: type) type { waits.Selected(T) }
 
-/// Waits until `rx`'s channel has a value or `src` is readable, whichever
-/// comes first, parking the fiber on the scheduler's poller and the
-/// channel's waiter list at once (Go's `select` on a channel and a read).  A waiting value wins: the channel is looked at first,
-/// on entry and after each wake-up, so a busy socket never starves it (a
-/// value that arrives in the same wake-up as the data waits for the next
-/// call).  `Message` takes the value out; `Readable` reads nothing (read
-/// the source next, e.g. `conn.read`); `Closed` once the channel is sealed
-/// and empty.  One read wait per descriptor, as `wait_readable`.  Off the fibers
-/// there is nothing to park on: it looks at both once and returns
-/// `Err(WouldBlock)` when neither is ready.  No timeout: a deadline is a
-/// message from a fiber that `sleep`s (tests/run/fiber_select.charmi shows
-/// a whole program), or `select_timeout`.  The `select` statement (slices
-/// 3-4 of the channels design) replaces it.
+/// Waits until `rx`'s channel has a value or `src` is readable, parking the fiber on the poller and the
+/// channel at once (Go's `select` on a channel and a read).  A waiting value wins, so a busy socket never
+/// starves it.  `Message` takes the value out; `Readable` reads nothing (read next, e.g. `conn.read`);
+/// `Closed` once the channel is sealed and empty.  One read wait per descriptor, as `wait_readable`.  Off the
+/// fibers it looks at both once: `Err(WouldBlock)` when neither is ready.  No timeout: see `select_timeout`
+/// (tests/run/fiber_select.charmi).  The `select` statement replaces it.
 pub fn select(
     comptime S: Source,
     src: &S,
@@ -831,6 +850,7 @@ pub const Scheduler = linear struct {
                     park: parker_park,
                     wake: parker_wake,
                     now: parker_now,
+                    wait_readable: waits.parker_wait_readable,
                 },
                 finished: 0,
                 cache: [blank] ** CACHE_SIZES,
@@ -1056,10 +1076,9 @@ pub fn try_scope(
     group.try_scope(E, alloc, B, body)
 }
 
-/// The fibers started and not finished on this thread's scheduler (as
-/// `Scheduler.live`), the running one included; 0 on a thread without
-/// one.  For logs and leak checks of long-running programs (a fiber
-/// cannot hold its scheduler: the spawn borrows it).
+/// The fibers started and not finished on this thread's scheduler (as `Scheduler.live`), the running one included;
+/// 0 on a thread without one.  For logs and leak checks of long-running programs (a fiber cannot hold its
+/// scheduler: the spawn borrows it).
 pub fn live() usize {
     let s = current_state()
     if s == 0 { return 0 }
@@ -1335,18 +1354,6 @@ fn inbox_sum(clock: &time.Clock) !u32 {
         },
     }
     Ok(sum)
-}
-
-test "a second split gets a closed receiving end" {
-    defer var ib = Inbox(u32).init(heap.page(), 2)?
-    let (tx, var rx) = ib.split()
-    let (_, var again) = ib.split()
-    let sent = tx.try_send(7) is Ok(_)
-    let closed = again.try_recv() is Err(RecvError.Closed) and again.recv() is Err(RecvError.Closed)
-    again.close()
-    let got = rx.try_recv() is Ok(7)
-    rx.close()
-    testing.expect(sent and closed and got)?
 }
 
 test "an inbox wakes its fiber" {

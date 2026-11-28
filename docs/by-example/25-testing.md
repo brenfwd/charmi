@@ -61,7 +61,8 @@ test result: ok. 5 passed; 0 failed; 0 filtered out
 - `std.testing` has `expect`, `expect_eq(T, expected, actual)`, `expect_some`, `expect_ok`, `expect_err` and
   more. Each returns an error to `?`.  `expect_eq` of two long texts shows both whole and where they first differ.
 - `testing.fail("why")` and `testing.failf("format {}", x)` are failures of your own: `return Err(..)` them.
-- A test may take `(alloc: Allocator)` and/or `(env: Env)`. Leaks of the allocator fail the test.
+- A test may take `(alloc: Allocator)` and/or `(env: &Env)` (the runner finishes the `Env`; `(env: Env)` hands it
+  to the test, which finishes it). Leaks of the allocator fail the test.
 - `charmi test --filter digit` runs the tests whose name contains `digit`; `--list` lists them.
 
 Previous: [Macros](24-macros.md) | [Index](README.md) | Next: [Benchmarks](26-benchmarks.md)

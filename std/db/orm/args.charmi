@@ -1,6 +1,7 @@
 // std.db.orm.args: the error for a text or blob parameter of a type it cannot take (std.db.orm's `bytes_arg`), and
 // the parameters bound by their Charmi value's type (`SELECT $n AS days`).
 
+import std.db as sdb
 import std.db.orm
 import std.db.orm.core
 import std.db.orm.core.Kind
@@ -33,7 +34,7 @@ pub fn bytes_arg_error(comptime T: type, comptime blob: bool) orm.Arg(T, blob) {
 }
 
 /// How many `?` wrap `T` (through references): `[]u8` 0, `?[]u8` 1, `??[]u8` 2.
-fn option_depth(comptime T: type) usize {
+pub(package) fn option_depth(comptime T: type) usize {
     comptime if T.kind_of == .Ref {
         option_depth(T.child)
     } else if orm.is_option(T) {
@@ -43,8 +44,64 @@ fn option_depth(comptime T: type) usize {
     }
 }
 
-/// The check of a patch value `$p ?? col` (`at`: the `$p` tokens): `T` is `$p`'s type and must have one `?` more
-/// than the column's (`nullable`).  With fewer, `?? col` never applies (and None writes NULL).
+/// Whether a patch value `Actual` over a nullable column `ty` is `?T` (keep or set) rather than `??T`.
+fn keeps_or_sets(comptime ty: type, comptime Actual: type) bool {
+    comptime { option_depth(ty) > 0 and option_depth(Actual) == option_depth(ty) }
+}
+
+/// The type a patch parameter takes over a column of type `ty`: a value with as many `?` as the column keeps
+/// or sets it (`?T` on a nullable column: None keeps, Some(x) sets), one with a `?` more also clears it
+/// (`??T`: `Some(None)` writes NULL).  Anything else is `?ty`.
+pub fn PatchArg(comptime ty: type, comptime Actual: type) type {
+    comptime if keeps_or_sets(ty, Actual) { Actual } else { ?ty }
+}
+
+/// Binds a patch parameter (`PatchArg(ty, Actual)`) over a column of type `ty`.
+pub fn bind_patch_arg(
+    comptime St: sdb.Stmt,
+    comptime ty: type,
+    comptime Actual: type,
+    st: &mut St,
+    i: i32,
+    v: PatchArg(ty, Actual),
+) sdb.Error!void {
+    comptime if keeps_or_sets(ty, Actual) {
+        orm.bind_patch(St, ty.variants[0].payload, st, i, v)
+    } else {
+        orm.bind_patch(St, ty, st, i, v)
+    }
+}
+
+/// Whether a patch parameter's value is passed as written (not a blob, int or `Any` parameter).
+pub fn is_plain_patch(prm: core.Param) bool {
+    prm.patch and prm.ty.kind != Kind.Any and not is_int_param(prm) and prm.ty.kind != Kind.Blob
+}
+
+/// Code for a scalar, blob or `Any` parameter `prm` (`arg`: its name, `ty`: the column type, `St`, `n`: the
+/// statement type and slot): `(elems, param, bind)`.  A patch passed as written takes `PatchArg`.
+pub fn plain_param_code(prm: core.Param, arg: Token, ty: Tokens, St: Tokens, n: Tokens) (
+    Tokens,
+    Tokens,
+    Tokens,
+) {
+    let none = quote {}
+    if is_plain_patch(prm) {
+        let V = meta.gensym("PatchVal")
+        let code = prm.code
+        return (
+            quote { const $V = @type_of($code) },
+            quote { $arg: args.PatchArg($ty, $V), },
+            quote { args.bind_patch_arg($St, $ty, $V, &mut st, $n, $arg)?  },
+        )
+    }
+    if prm.patch {
+        return (none, quote { $arg: ?$ty, }, quote { bind_patch($St, $ty, &mut st, $n, $arg)?  })
+    }
+    (none, quote { $arg: $ty, }, quote { bind($St, $ty, &mut st, $n, $arg)?  })
+}
+
+/// The check of a patch value `$p ?? col` (`at`: the `$p` tokens): `T` is `$p`'s type.  On a nullable column
+/// `?T` keeps (None) or sets and `??T` also clears; a NOT NULL column takes `?T`.  A plain `T` never applies.
 fn patch_check(
     comptime at: Tokens,
     comptime T: type,
@@ -54,13 +111,9 @@ fn patch_check(
     comptime {
         let depth = option_depth(T)
         let own: usize = if nullable { 1 } else { 0 }
-        if depth > own { return }
-        let want = text.concat(if own == 1 and depth == 0 { "??" } else { "?" }, text.name(T))
-        let never = if nullable and depth == 1 {
-            "`): `?? col` never applies, and None writes NULL"
-        } else {
-            "`): `?? col` never applies"
-        }
+        if depth > 0 { return }
+        let want = text.concat("?", text.name(T))
+        let never = "`): `?? col` never applies"
         @compile_error_at(
             at.span(),
             core.cat(
@@ -68,7 +121,11 @@ fn patch_check(
                 column,
                 core.cat("` has the column's own type (`", text.name(T), never),
             ),
-            core.cat("to keep the column when the value is absent, make it `", want, "`"),
+            core.cat(
+                "to keep the column when the value is absent, make it `",
+                want,
+                if nullable { "` (keep or set), or `??` of it (keep, set or clear)" } else { "`" },
+            ),
         )
     }
 }
@@ -94,25 +151,49 @@ fn coalesce_check(comptime at: Tokens, comptime T: type) {
 pub fn param_check_code(s: &core.Schema, prm: core.Param, check: Tokens) Tokens {
     let code = prm.code
     if prm.coalesced {
-        return quote { comptime { $check({ $code }, @type_of($code), true, false, "") } }
+        return quote { comptime { $check({ $code }, @type_of($code), .Coalesce, false, "") } }
+    }
+    if prm.given {
+        return quote { comptime { $check({ $code }, @type_of($code), .Given, false, "") } }
     }
     if not prm.patch { return quote {} }
     let col = s.columns[prm.ty.column ?? 0]
     let nullable = meta.lit(col.nullable)
     let name = meta.lit(col.name)
-    quote { comptime { $check({ $code }, @type_of($code), false, $nullable, $name) } }
+    quote { comptime { $check({ $code }, @type_of($code), .Patch, $nullable, $name) } }
 }
 
-/// `coalesce_check` for a coalesce argument, else `patch_check`.
+/// What a parameter of a statement is checked as.
+pub const ParamUse = enum { Patch, Coalesce, Given }
+
+/// The check of a `given($x)` argument: only an option field can be absent.
+fn given_check(comptime at: Tokens, comptime T: type) {
+    comptime {
+        if option_depth(T) > 0 { return }
+        @compile_error_at(
+            at.span(),
+            core.cat("`", text.name(T), "` is always given (it is not an option)"),
+            "drop `given`, or make the field `?T`",
+        )
+    }
+}
+
+/// `coalesce_check` for a coalesce argument, `given_check` for a `given`, else `patch_check`.
 pub fn param_check(
     comptime at: Tokens,
     comptime T: type,
-    comptime coalesced: bool,
+    comptime use: ParamUse,
     comptime nullable: bool,
     comptime column: []u8,
 ) {
     comptime {
-        if coalesced { coalesce_check(at, T) } else { patch_check(at, T, nullable, column) }
+        if use == .Coalesce {
+            coalesce_check(at, T)
+        } else if use == .Given {
+            given_check(at, T)
+        } else {
+            patch_check(at, T, nullable, column)
+        }
     }
 }
 

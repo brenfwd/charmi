@@ -100,6 +100,11 @@ Platform and tooling
 39. **`std.cli` rest positionals** (M, Opus; found converting examples/raft_kv, `client PORTS OP...`): a trailing positional that takes every remaining word (`[][]u8`-like, no allocation: a view of argv for `OsArgv` and `Argv`) with help, usage (`OP...`), completions and `--` handling; today a variable-length operand list is a quoted single string.
 40. **`std.cli` optional subcommand** (M, Opus; same lane): `@cli.arg(subcommand) cmd: ?Command` so "no command" is a value (examples/raft_kv: no words runs the simulation); needs `commands`, help, usage, completions, man and config to treat `?E`.  Today it is C0005 at the field (this lane; N0004 follow-ups from std.cli instances trail it, so no reject test: fix with this item) and a program adds an explicit `Idle` variant.
 41. **`std.cli` repeated options** (M, Opus): `List(T)` / linear field for `--tag a --tag b`, and bundled short switches (`-abc`).
+42. **Variant-by-variant `@from` of a payload-free set** (M, Opus; lane tostring-utf8-error): `@from(FormatError)` on
+    a named enum lifts each source variant into the same-named payload-free variant (`OutOfMemory`, `InvalidData`),
+    as an inferred set already merges them; then `charmc`'s `Abort.of_format` and similar `.map_err(E.of_format)`
+    helpers go away.  Decision tostring-utf8-error.
+- **Build steps follow-ups** (S, Sonnet; review of lane build-steps, decision build-steps): the language server's stale-embed note recomputes the step key (git ls-files, `--version`, input hashes) on every analysis of the file: cache it by the step and its directory's listing, or run it on open/save only; the `Building ...` progress line goes to stderr even under `--json` (route it through the events sink); an `inputs` pattern that matches nothing, or names a path outside the step's directory, is silently ignored (K0206 at the call would be better).
 
 ## Review of c9bde6cc0..cdfc12ccc (review-std, 2026-11-21)
 
@@ -115,16 +120,39 @@ Platform and tooling
 - **`for x in seq` over a type with `iter()`.**  `rpc.Seq(T)` / `wire.Seq` need `.iter()`; `for` accepts arrays,
   slices, `List` and iterators only (T0001).
 
+## Ergonomics review of magic-error-boundaries (2026-11-24)
+
+- **T0001 for `?` names the set twice** ("propagates the error `f.Error {..}` of `f.Error {..}!u32`").  Low; the
+  message is shared by every `?` mismatch (`trycoalesce.check_try`), so a rewording touches many reject goldens.
+- **A missing `@from` import cascades.**  An N0001 inside `@from(AllocError)` leaves the enum without that lift, so
+  later `return Err(e)` lines also report T0001.  Low; suppressing needs a "lifts refused" mark on the enum
+  (`nominal.lift_source`).
+- **No unused warning for a never-used `else |e|` name.**  Low; unused-binding warnings are a separate lint family.
 ## Ergonomics review of magic-concurrency (2026-11-24)
 
 - **Closures without `()`.**  `fn |caps| { .. }` (backlog #15).  (`try_scope` landed in lane magic-try-scope; the
-  body-wide C0005 check is kept, for the reason in decision structured-concurrency.)
+  body-wide C0005 check became per capture in decision loan-field-paths.)
+- **A `Cancel` passed into a scope body from outside, taken by a thread, is C0005** (decision loan-field-paths):
+  its `&Channel` may hold a non-`Sync` allocator whose owner the body cannot see.  Fix: a summary bit per
+  environment capture that reaches a thread, checked where the body closure is made (the owner is visible there).
+  Workaround: `g.cancel_signal()`.
+- **Per-path closure captures.**  `fn |&mut s| () { s.x += 1 }` borrows all of `s`; Rust 2021 captures `s.x` only.
+  A capture-list path (`fn |&mut s.x|`) or by-use narrowing (decision loan-field-paths).
 
 ## Ergonomics review of m-coerce-slice (2026-11-22)
 
 - **Slices have no `first()` / `last()`.**  A reviewer passing `&xs` to a `[]T` parameter reached for `w.first()`
   (as on `List`) and got N0004 with no suggestion.  Small: slice built-in methods in `sema/methods` (`check_get`'s
   family) plus an N0004 help naming `xs.get(0)`; not this lane's coercion.
+## Ergonomics review of magic-program-frame (2026-11-24)
+
+- **`env.finish()` on `env: &Env` is a bare L0106.**  "cannot move linear value `*env` out from behind a
+  reference" points at `env` but does not say the runtime finishes a borrowed `Env`.  A help special-casing a
+  `finish` release through a reference to `Env` ("delete this call, or take `env: Env`") in
+  checkers/linearity's move-out-of-borrow report; not this lane's sema.
+- **An invalid `main` signature cascades.**  `main(env: &mut Env) void { env.println(..) }` adds a T0001 on the
+  body after the T0501; the body should be checked as if `env: &Env`, or skipped (sema/entry).
+
 ## Compatibility locks after rung 1 (lane idea-compat, 2026-11-22; decision compat-locks)
 
 - **A compat error's label and notes.**  The caret label is `@compile_error_at`'s generic "the library rejects this
