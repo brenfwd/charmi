@@ -16,6 +16,8 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
 | `comptime_int`, `comptime_float` | arbitrary precision, comptime-only |
 | `Range(T, lo, hi)` | integer `T` statically known to lie in `[lo, hi)`; see section 5 |
 
+**Deterministic transcendentals.** `std.math.float`'s `exp exp2 expm1 ln ln1p log2 log10 cbrt sin cos tan asin acos atan sinh cosh tanh pow hypot atan2` (and their `_f32` twins) are musl 1.2.5's C, vendored and linked statically on every target, built with no fused multiply-add: the same bits on x86-64, aarch64 and wasm32, equal to musl's and the Rust `libm` crate's. They are not correctly rounded, and they are not evaluated at comptime (C0001). A NaN result is a NaN, but its sign bit is the CPU's. D-3574.
+
 ### Compound types
 
 - **Structs:** `struct { x: i32, y: i32 }`. Nominal: each `struct` expression creates a distinct type. Named by binding: `const Point = struct { ... }`.
