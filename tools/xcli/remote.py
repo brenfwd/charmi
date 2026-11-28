@@ -11,6 +11,7 @@ commands are allowed: the gate, queue and landing stay on Linux.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -38,13 +39,14 @@ MIRROR = "charmi-ci/offload-mirror.git"  # bare repo on machost: every lane's co
 HOST_SCRIPT = os.path.join(ROOT, "tools", "machost_offload_host.sh")
 # A line of the remote command's output saying charmc itself could not be built there (tests/charmc/wasm_build.py,
 # bootstrap/wasm_bootstrap.sh, ci.sh): the run says nothing about the lane, so it runs here instead.
-BUILD_FAILED = re.compile(r"^(charmc-build: FAIL|wasm_bootstrap: .*failed|ci\.sh: FAIL: the wasm route)")
+BUILD_FAILED = re.compile(r"^(offload: REFUSED the charmc build failed|charmc-build: FAIL|wasm_bootstrap: .*failed|ci\.sh: FAIL: the wasm route)")
 
 
 # Default offload (`./x test`, `./x q test`): used when machost answers a short probe, is charged and not busy.
 PROBE_CONNECT_S = 2
 PROBE_TTL_S = 60
 PROBE_CACHE = os.path.expanduser("~/.cache/charmi-tmp/machost-probe.json")
+BUILD_FAIL_CACHE = os.path.expanduser("~/.cache/charmi-tmp/machost-build-failed.json")
 MAX_REMOTE_LOAD = 0.8  # machost load per core above which it is overloaded
 REMOTE_BIAS = 0.5  # machost is preferred unless devhost's load per core is this much lower
 OFFLOAD_ENV = "CHARMI_OFFLOAD"  # `0` forces local; the gate (ci.sh) and machost's own host script set it
@@ -129,6 +131,35 @@ def probe(now: float | None = None) -> str | None:
     return line or None
 
 
+def build_key() -> str:
+    """Identifies what machost's charmc build fetches (the pinned seed): a changed pin is worth a new attempt."""
+    try:
+        with open(os.path.join(ROOT, "third_party", "deps.toml"), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def build_known_broken(path: str = BUILD_FAIL_CACHE) -> bool:
+    """Whether machost's charmc build already failed for this deps pin (e.g. the seed 404s there for lack of a token):
+    skip the slow remote build and run locally at once."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            cached = json.load(f)
+        return cached["host"] == HOST and cached["key"] == build_key()
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def remember_build_broken(path: str = BUILD_FAIL_CACHE) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"host": HOST, "key": build_key()}, f)
+    except OSError:
+        pass
+
+
 def load_per_core(line: str) -> float | None:
     found = re.search(r"load ([\d.]+) .*cores (\d+)", line)
     return float(found.group(1)) / int(found.group(2)) if found else None
@@ -166,6 +197,9 @@ def maybe_offload(argv: list[str], kind_targets: dict[str, list[str]]) -> int | 
     CHARMI_OFFLOAD=0 never offloads; `--remote` offloads or fails (exit 2).  A dropped connection reruns locally."""
     forced = "--remote" in argv
     if "--local" in argv or os.environ.get(OFFLOAD_ENV) == "0" or (local_only(kind_targets) and not forced):
+        return None
+    if not forced and build_known_broken():
+        say_local("machost's charmc build failed before")
         return None
     line = probe()
     if forced:
@@ -282,6 +316,8 @@ def run_remote(lane: str, command: list[str], timeout_s: int) -> tuple[bool, int
             line = f"offload: exit {code} {TAG}\n"
         print(line, end="", flush=True)
     proc.wait()
+    if build_failed:
+        remember_build_broken()
     return started and exited and not build_failed, code  # no exit line: the connection dropped
 
 

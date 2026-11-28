@@ -382,3 +382,29 @@ class HostEvictionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BuildBrokenTests(unittest.TestCase):
+    def test_refused_build_line_counts_as_build_failure(self):
+        line = "offload: REFUSED the charmc build failed on machost: 404 seed-00dc28a9d1aa/charmc.wasm.gz"
+        self.assertTrue(remote.BUILD_FAILED.match(line))
+
+    def test_failed_build_is_remembered_and_skips_remote(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = os.path.join(tmp, "failed.json")
+            self.assertFalse(remote.build_known_broken(cache))
+            remote.remember_build_broken(cache)
+            self.assertTrue(remote.build_known_broken(cache))
+            with mock.patch.object(remote, "build_key", return_value="other-pin"):
+                self.assertFalse(remote.build_known_broken(cache))
+
+    def test_maybe_offload_runs_locally_at_once_when_build_known_broken(self):
+        with mock.patch.object(remote, "build_known_broken", return_value=True), \
+                mock.patch.object(remote, "probe") as probe, mock.patch.object(remote, "sync") as sync, \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(remote.OFFLOAD_ENV, None)
+            self.assertIsNone(remote.maybe_offload(["std.json"], {"std": ["std.json"]}))
+        probe.assert_not_called()
+        sync.assert_not_called()
