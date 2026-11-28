@@ -1,4 +1,4 @@
-// std.syntax.language: the API of a DSL's editor support (decision dsl-tooling, slice 4).
+// std.syntax.language: the API of a DSL's editor support (decision dsl-tooling, part 4).
 //
 // A language is a struct with a `name`, an `Input` (`Tokens` or `[]u8` text) and any of these members:
 //
@@ -114,10 +114,9 @@ pub const Layout = linear struct {
 }
 
 fn put_le(b: &mut [4]u8, v: u32) void {
-    b[0] = (v & 255).truncate(u8)
-    b[1] = ((v >> 8) & 255).truncate(u8)
-    b[2] = ((v >> 16) & 255).truncate(u8)
-    b[3] = (v >> 24).truncate(u8)
+    for k in 0usize..4 {
+        b[k] = ((v >> (8 *% k as u32)) & 255).truncate(u8)
+    }
 }
 
 // -- the language's declaration, checked ---------------------------------------------------------------------
@@ -252,7 +251,7 @@ pub const ANS_NO_HOOK: u8 = 1
 pub const ANS_NOTHING: u8 = 2
 
 /// Why `serve_languages` stopped.
-pub const LangWireError = enum { OutOfMemory, BadRequest, Truncated }
+pub const LangWireError = enum { OutOfMemory, InvalidRequest, EndOfInput }
 
 // A request is: op u8, language index u32, path (u32 length, bytes), text, context, at u32.  Lengths and `at` are
 // little endian.  An answer is its length (u32), then the status byte and the body: FORMAT, the layout's bytes;
@@ -359,6 +358,59 @@ fn put_ranges(body: &mut Body, items: &List(Range)) void {
     }
 }
 
+fn format_body(l: &Lang, src: &Source, body: &mut Body) u8 {
+    let f = l.format ?? return ANS_NO_HOOK
+    defer var lay = Layout.init(body.buf.alloc)
+    if f(src, &mut lay) is None { return ANS_NOTHING }
+    if lay.failed { body.failed = true }
+    body.raw(lay.as_slice())
+    ANS_OK
+}
+
+fn tokens_body(l: &Lang, site: &Site, body: &mut Body) u8 {
+    let f = l.tokens ?? return ANS_NO_HOOK
+    defer var items = List(SemanticToken).init(body.buf.alloc)
+    f(site, &mut items)
+    put_tokens(body, &items)
+    ANS_OK
+}
+
+fn hover_body(l: &Lang, site: &Site, at: u32, body: &mut Body) u8 {
+    let f = l.hover ?? return ANS_NO_HOOK
+    defer var md = List(u8).init(body.buf.alloc)
+    if not f(site, at, &mut md) { return ANS_NOTHING }
+    body.bytes(md.as_slice())
+    ANS_OK
+}
+
+fn complete_body(l: &Lang, site: &Site, at: u32, body: &mut Body) u8 {
+    let f = l.complete ?? return ANS_NO_HOOK
+    defer var items = List(Completion).init(body.buf.alloc)
+    f(site, at, &mut items)
+    put_completions(body, &items)
+    ANS_OK
+}
+
+fn folding_body(l: &Lang, src: &Source, body: &mut Body) u8 {
+    let f = l.folding ?? return ANS_NO_HOOK
+    defer var items = List(Range).init(body.buf.alloc)
+    f(src, &mut items)
+    put_ranges(body, &items)
+    ANS_OK
+}
+
+/// The status of request `op` and its answer's body.
+fn answer_body(l: &Lang, op: u8, site: &Site, at: u32, body: &mut Body) LangWireError!u8 {
+    match op {
+        REQ_FORMAT => Ok(format_body(l, &site.src, body)),
+        REQ_TOKENS => Ok(tokens_body(l, site, body)),
+        REQ_HOVER => Ok(hover_body(l, site, at, body)),
+        REQ_COMPLETE => Ok(complete_body(l, site, at, body)),
+        REQ_FOLD => Ok(folding_body(l, &site.src, body)),
+        _ => Err(LangWireError.InvalidRequest),
+    }
+}
+
 /// The answer to one request (`data`, without its length) into `out`, after its length.
 pub fn answer_language(langs: []Lang, data: []u8, out: &mut List(u8)) LangWireError!void {
     var rd = Reader { data: data, at: 0, bad: false }
@@ -367,76 +419,20 @@ pub fn answer_language(langs: []Lang, data: []u8, out: &mut List(u8)) LangWireEr
     let src = Source { path: rd.bytes(), text: rd.bytes() }
     let site = Site { src: src, context: rd.bytes() }
     let at = rd.u32()
-    if rd.bad { return Err(LangWireError.BadRequest) }
-    let l = langs.get(li as usize) ?? return Err(LangWireError.BadRequest)
-    let alloc = out.alloc
-    var body = Body { buf: List(u8).init(alloc) }
-    var status = ANS_OK
-    if op == REQ_FORMAT {
-        if l.format is Some(f) {
-            var lay = Layout.init(alloc)
-            if f(&site.src, &mut lay) is Some(_) {
-                body.raw(lay.as_slice())
-            } else {
-                status = ANS_NOTHING
-            }
-            if lay.failed { body.failed = true }
-            lay.deinit()
-        } else {
-            status = ANS_NO_HOOK
-        }
-    } else if op == REQ_TOKENS {
-        if l.tokens is Some(f) {
-            var items = List(SemanticToken).init(alloc)
-            f(&site, &mut items)
-            put_tokens(&mut body, &items)
-            items.deinit()
-        } else {
-            status = ANS_NO_HOOK
-        }
-    } else if op == REQ_HOVER {
-        if l.hover is Some(f) {
-            var md = List(u8).init(alloc)
-            if f(&site, at, &mut md) { body.bytes(md.as_slice()) } else { status = ANS_NOTHING }
-            md.deinit()
-        } else {
-            status = ANS_NO_HOOK
-        }
-    } else if op == REQ_COMPLETE {
-        if l.complete is Some(f) {
-            var items = List(Completion).init(alloc)
-            f(&site, at, &mut items)
-            put_completions(&mut body, &items)
-            items.deinit()
-        } else {
-            status = ANS_NO_HOOK
-        }
-    } else if op == REQ_FOLD {
-        if l.folding is Some(f) {
-            var items = List(Range).init(alloc)
-            f(&site.src, &mut items)
-            put_ranges(&mut body, &items)
-            items.deinit()
-        } else {
-            status = ANS_NO_HOOK
-        }
-    } else {
-        body.deinit()
-        return Err(LangWireError.BadRequest)
-    }
-    var head = Body { buf: List(u8).init(alloc) }
+    if rd.bad { return Err(LangWireError.InvalidRequest) }
+    let l = langs.get(li as usize) ?? return Err(LangWireError.InvalidRequest)
+    defer var body = Body { buf: List(u8).init(out.alloc) }
+    let status = answer_body(l, op, &site, at, &mut body)?
+    defer var head = Body { buf: List(u8).init(out.alloc) }
     head.u32(index_u32(body.buf.len() +% 1))
     head.u8(status)
-    var res: LangWireError!void = Ok()
     if body.failed or
         head.failed or
         out.extend_from_slice(head.buf.as_slice()).is_err() or
         out.extend_from_slice(body.buf.as_slice()).is_err() {
-        res = Err(LangWireError.OutOfMemory)
+        return Err(LangWireError.OutOfMemory)
     }
-    head.deinit()
-    body.deinit()
-    res
+    Ok()
 }
 
 fn read_exact(inp: &mut io.Stdin, buf: []mut u8) bool {
@@ -463,7 +459,7 @@ pub fn serve_languages(env: &Env, langs: []Lang) !void {
         let n = rd.u32() as usize
         data.clear()
         data.resize(n, 0)?
-        if not read_exact(&mut inp, data.as_mut_slice()) { return Err(LangWireError.Truncated) }
+        if not read_exact(&mut inp, data.as_mut_slice()) { return Err(LangWireError.EndOfInput) }
         out.clear()
         answer_language(langs, &data, &mut out)?
         stdout.write_all(&out)?
