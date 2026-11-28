@@ -17,6 +17,13 @@ fn first_two(xs: []u32) ?u32 {
     Some(*a +% *b)
 }
 
+const LookupError = enum { Missing }
+
+fn index_of(xs: []u32, want: u32) LookupError!usize {
+    let i = find(xs, want).ok_or(.Missing)?  // `None` becomes the error `.Missing`
+    Ok(i)
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -35,6 +42,7 @@ pub fn main(env: Env) !void {
         none ?? find(&xs, 4).map(fn (k: usize) u32 { u32.try_from(k) ?? 0 }) ?? 7,
     )?
     out.println("equal: {}", find(&xs, 4) == Some(0))?
+    out.println("ok_or: {}, missing is err: {}", index_of(&xs, 15).ok() ?? 0, index_of(&xs, 42).is_err())?
     Ok()
 }
 ```
@@ -48,6 +56,7 @@ first two: 12
 first two of []: 0
 chained: 0
 equal: true
+ok_or: 2, missing is err: true
 ```
 
 - `opt ?? alt` gives a fallback. `alt` can be another option, `return ..`, or `break`. It is checked
@@ -55,6 +64,9 @@ equal: true
 - Through a reference, `??` gives a reference: with `r: &?T`, `r ?? alt` is a `&T` and moves nothing
   (`let name = &user.name ?? return`); `*r ?? 0` copies the value out instead.
 - `?` on an option returns `None` from a function that returns an option.
+- `opt.ok_or(.Missing)?` turns `None` into an error, for a function that returns `E!T` where an absent value is
+  the error (`.Missing` is a variant of that function's error enum). `ok_or_else(fn () { .. })` builds the error
+  only for `None`. `?` on an option in an `E!T` function without it is T0001, and its help suggests this.
 - `if o is Some(x) { .. }` runs only when there is a value.
 - `xs.get(i)` returns `?&T`, a reference into the slice; `*a` reads it.
 - `map` is generic over the closure's result, so the closure here spells out its types. Where a `fn(A) R` type is
