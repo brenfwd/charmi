@@ -1,0 +1,690 @@
+// steps_find: the build steps of a compile (build.steps): every `@embed_dir("path", build = "...")` call of
+// the parsed program and every `[[build.step]]` of the build's manifests.  `run_stage` is the driver's `steps`
+// stage; `stale_hints` is what the language server shows instead of running them.
+//
+// An embed's step runs in the output's parent directory (`@embed_dir("../web/dist", build = "bun run build")`
+// in src/main.charmi runs `bun run build` in web/), whose files are its default inputs.  A manifest step runs in
+// the package's directory.  External dependencies' build steps are refused unless allowlisted in the root
+// manifest's `[build] allow_dep_steps` (or `[workspace.build] allow_dep_steps`).  All embed and step paths are
+// confined to the owning package root (rejecting `..` escapes and symlinks).
+
+import build.driver.path_ops
+import build.embed
+import build.generate
+import build.inputs
+import build.project
+import build.project.manifest_read
+import build.project.search.PackageInfo
+import build.project.search.PackageKind
+import build.project.search.SearchPath
+import build.project.steps_table
+import build.steps
+import build.steps.Step
+import build.steps_key
+import build.steps_key.Spec
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import std.collections.List
+import std.env.Env
+import std.mem
+import support.ids
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// The driver's `steps` stage: runs the steps that are out of date; false after a diagnostic.  A generator's
+/// own compile (build.generate) runs none: its parent's compile does.
+pub fn run_stage(env: &Env, ds: &mut Diagnostics, a: &Ast, sp: ?&SearchPath) Abort!bool {
+    if env.vars().get(generate.ENV_NAME).is_some() { return Ok(true) }
+    defer var allowed = List(Text).init(ds.alloc())
+    if sp is Some(s) { collect_allowed(env, ds, s, &mut allowed)? }
+    defer var found = List(Step).init(ds.alloc())
+    if sp is Some(s) {
+        if not manifest_steps(env, ds, s, &allowed, &mut found)? { return Ok(false) }
+    }
+    if not embed_steps(env, ds, a, sp, &allowed, None, true, &mut found)? { return Ok(false) }
+    steps.run_all(env, ds, &found)
+}
+
+/// A note at each `@embed_dir` of `file` whose step would run (its output is missing or it has no stamp):
+/// the language server's hint, which never runs a step or any subprocess.
+pub fn stale_hints(
+    env: &Env,
+    ds: &mut Diagnostics,
+    a: &Ast,
+    sp: ?&SearchPath,
+    file: u32,
+) Abort!void {
+    defer var allowed = List(Text).init(ds.alloc())
+    if sp is Some(s) { collect_allowed(env, ds, s, &mut allowed)? }
+    defer var found = List(Step).init(ds.alloc())
+    let _ = embed_steps(env, ds, a, sp, &allowed, Some(file), false, &mut found)?
+    defer var text = List(u8).init(ds.alloc())
+    defer var msg = List(u8).init(ds.alloc())
+    for st in found.as_slice() {
+        text.clear()
+        put(&mut text, ds.get_text(st.spec))?
+        let s = steps_key.parse(&text) ?? continue
+        if not steps.stale_no_exec(env, s)? { continue }
+        msg.clear()
+        put(&mut msg, "the directory of ")?
+        put(&mut msg, ds.get_text(st.what))?
+        put(&mut msg, " is out of date: its build step `")?
+        put(&mut msg, s.cmd)?
+        put(&mut msg, "` runs on the next `charmi build`, `run` or `test`")?
+        let m = ds.text(&msg)?
+        let h = ds.text(
+            "the language server never runs build steps; run `charmi build` to bring it up to date",
+        )?
+        let _ = ds.note(m, st.span, Some(h))?
+    }
+    Ok()
+}
+
+// -- dependency allowlist & confinement --------------------------------------------------------------------
+
+fn collect_allowed(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    out: &mut List(Text),
+) Abort!void {
+    let m = sp.the_manifest() ?? return Ok()
+    for t in m.allow_dep_steps.as_slice() { out.push(t)? }
+    if m.workspace is Some(ws) and not m.is_workspace {
+        manifest_read.workspace_allow_dep_steps(env, ds, ws, out)?
+    }
+    Ok()
+}
+
+fn is_workspace_member(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, dep_dir: Text) Abort!bool {
+    let root_m = sp.the_manifest() ?? return Ok(false)
+    let root_ws = root_m.workspace ?? return Ok(false)
+    let dep_ws = manifest_read.find_workspace(env, ds, dep_dir)? ?? return Ok(false)
+    defer var r_real = List(u8).init(ds.alloc())
+    defer var d_real = List(u8).init(ds.alloc())
+    let rw = ds.get_text(root_ws)
+    let dw = ds.get_text(dep_ws)
+    if not inputs.realpath_now(if rw.len == 0 { "." } else { rw }, &mut r_real) { return Ok(false) }
+    if not inputs.realpath_now(if dw.len == 0 { "." } else { dw }, &mut d_real) { return Ok(false) }
+    Ok(mem.eql(r_real.as_slice(), d_real.as_slice()))
+}
+
+fn in_list(ds: &Diagnostics, name: []u8, allowed: []Text) bool {
+    if name.len == 0 { return false }
+    for t in allowed {
+        if mem.eql(ds.get_text(t), name) { return true }
+    }
+    false
+}
+
+/// The allowlist names what the build resolved, never what a package says of itself: the dependency key
+/// (which must equal the package's name) or, for a fetched package, the repository id derived from its URL.
+/// A `[package] id` or `name` a dependency declares is not consulted.
+fn name_allowed(ds: &Diagnostics, info: &PackageInfo, allowed: []Text) bool {
+    if in_list(ds, ds.get_text(info.name), allowed) { return true }
+    info.url.len != 0 and in_list(ds, ds.get_text(info.id), allowed)
+}
+
+fn dep_allowed(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    info: &PackageInfo,
+    allowed: []Text,
+) Abort!bool {
+    match info.kind {
+        PackageKind.Root => return Ok(true),
+        PackageKind.Std => return Ok(false),
+        PackageKind.Dep => {},
+    }
+    // Members are the path packages the root manifest's `[workspace] members` lists; a fetched package
+    // never is, wherever its files sit.
+    if info.url.len == 0 and is_workspace_member(env, ds, sp, info.dir)? { return Ok(true) }
+    Ok(name_allowed(ds, info, allowed))
+}
+
+fn refuse_dep_step(
+    ds: &mut Diagnostics,
+    dep_name: Text,
+    what: []u8,
+    cmd: []u8,
+    span: ?Span,
+) Abort!bool {
+    defer var dname = List(u8).init(ds.alloc())
+    put(&mut dname, ds.get_text(dep_name))?
+    defer var msg = List(u8).init(ds.alloc())
+    put(&mut msg, "the build step of ")?
+    put(&mut msg, what)?
+    put(&mut msg, " belongs to dependency `")?
+    put(&mut msg, &dname)?
+    put(&mut msg, "`, which is not allowed to run build steps")?
+    defer var help = List(u8).init(ds.alloc())
+    put(&mut help, "if you trust `")?
+    put(&mut help, &dname)?
+    put(&mut help, "`, add `allow_dep_steps = [\"")?
+    put(&mut help, &dname)?
+    put(
+        &mut help,
+        "\"]` under `[build]` in charmi.toml (or `[workspace.build]` in the workspace root)",
+    )?
+    defer var note = List(u8).init(ds.alloc())
+    put(&mut note, "the step's command is `")?
+    put(&mut note, cmd)?
+    put(&mut note, "`")?
+    let id = ds.error(steps.CODE, ds.text(&msg)?, span, ds.text("dependency build step refused")?)?
+    ds.set_help(id, ds.text(&help)?)
+    ds.add_note(id, ds.text(&note)?)?
+    Ok(false)
+}
+
+fn refuse_escape(ds: &mut Diagnostics, what: []u8, raw: []u8, why: []u8, span: ?Span) Abort!bool {
+    defer var msg = List(u8).init(ds.alloc())
+    put(&mut msg, "the build step of ")?
+    put(&mut msg, what)?
+    put(&mut msg, " has path `")?
+    put(&mut msg, raw)?
+    put(&mut msg, "` that ")?
+    put(&mut msg, why)?
+    let id = ds.error(steps.CODE, ds.text(&msg)?, span, ds.text("path escapes its package root")?)?
+    ds.set_help(
+        id,
+        ds.text(
+            "keep build-step paths inside the package directory without `..` escapes or external symlinks",
+        )?,
+    )
+    Ok(false)
+}
+
+/// Realpath of `raw` (treating `""` as `"."`), falling back to `abspath` if realpath fails.
+fn resolve_real(raw: []u8, out: &mut List(u8)) bool {
+    let p = if raw.len == 0 { "." } else { raw }
+    if inputs.realpath_now(p, out) { return true }
+    out.clear()
+    path_ops.abspath(p, out)
+}
+
+fn longest_root(ds: &Diagnostics, s: &SearchPath, file_real: []u8) ?usize {
+    var best_len: usize = 0
+    var best_root: ?usize = None
+    var idx: usize = 0
+    for r in s.roots.as_slice() {
+        let rr = ds.get_text(r.real)
+        if rr.len > best_len and embed.inside(file_real, rr) {
+            best_len = rr.len
+            best_root = Some(idx)
+        }
+        idx +%= 1
+    }
+    best_root
+}
+
+/// Owning package id (if any) and real boundary root directory for `file_path`.
+fn file_owner(
+    ds: &Diagnostics,
+    sp: ?&SearchPath,
+    file_path: []u8,
+    boundary: &mut List(u8),
+) Abort!?u32 {
+    defer var f_real = List(u8).init(ds.alloc())
+    if not resolve_real(file_path, &mut f_real) { return Ok(None) }
+    if sp is Some(s) {
+        if longest_root(ds, s, &f_real) is Some(ri) and s.roots.get(ri) is Some(r) {
+            if r.pkg is Some(pid) and s.pkg_info(pid) is Some(info) {
+                let pr = ds.get_text(info.real)
+                put(
+                    boundary,
+                    if info.manifest.is_some() and pr.len > 0 { pr } else { ds.get_text(r.real) },
+                )?
+                return Ok(Some(pid))
+            }
+            put(boundary, ds.get_text(r.real))?
+            return Ok(None)
+        }
+        if s.the_manifest() is Some(m) {
+            defer var m_real = List(u8).init(ds.alloc())
+            if resolve_real(ds.get_text(m.dir), &mut m_real) and embed.inside(&f_real, &m_real) {
+                put(boundary, &m_real)?
+                return Ok(Some(s.root_pkg))
+            }
+        }
+    }
+    put(boundary, &f_real)?
+    path_ops.dirname(boundary)
+    Ok(None)
+}
+
+/// Non-glob prefix of `pat` (segments before the first segment containing `*`, `?`, or `[`).
+fn non_glob_prefix(pat: []u8) []u8 {
+    var i: usize = 0
+    var last_slash_pos: usize = 0
+    var saw_slash = false
+    while i < pat.len {
+        let c = *(pat.get(i) ?? &0)
+        if c == 42 or c == 63 or c == 91 {
+            return if saw_slash { pat.slice(0, last_slash_pos) ?? "" } else { "" }
+        }
+        if c == 47 {
+            last_slash_pos = i
+            saw_slash = true
+        }
+        i +%= 1
+    }
+    pat
+}
+
+/// Verifies every `\n`-separated entry in `inputs_text` stays inside `boundary` (no `..`, no `/`, no escaping symlink).
+fn check_inputs_confined(
+    ds: &mut Diagnostics,
+    base_dir: []u8,
+    boundary: []u8,
+    inputs_text: []u8,
+    span: ?Span,
+    what: []u8,
+    report: bool,
+) Abort!bool {
+    var a: usize = 0
+    defer var joined = List(u8).init(ds.alloc())
+    defer var real = List(u8).init(ds.alloc())
+    while a < inputs_text.len {
+        var b = a
+        while b < inputs_text.len and *(inputs_text.get(b) ?? &0) != 10 { b +%= 1 }
+        let pat = inputs_text.slice(a, b) ?? ""
+        a = b +% 1
+        if pat.len == 0 { continue }
+        if not steps_table.relative_inside(pat) {
+            if report { return refuse_escape(ds, what, pat, "escapes its package root", span) }
+            return Ok(false)
+        }
+        let pref = non_glob_prefix(pat)
+        if pref.len == 0 { continue }
+        joined.clear()
+        put(&mut joined, base_dir)?
+        put(&mut joined, "/")?
+        put(&mut joined, pref)?
+        real.clear()
+        if not resolve_real(&joined, &mut real) or not embed.inside(&real, boundary) {
+            if report {
+                return refuse_escape(
+                    ds,
+                    what,
+                    pat,
+                    "escapes its package root through a symbolic link",
+                    span,
+                )
+            }
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// -- `@embed_dir` calls ------------------------------------------------------------------------------------
+
+/// The steps of the `@embed_dir` calls (of `file` only, when given) that name a `build` command.
+fn embed_steps(
+    env: &Env,
+    ds: &mut Diagnostics,
+    a: &Ast,
+    sp: ?&SearchPath,
+    allowed: []Text,
+    file: ?u32,
+    report: bool,
+    out: &mut List(Step),
+) Abort!bool {
+    var i: u32 = 0
+    while i < a.len() {
+        let id = ast.NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i +%= 1
+        let node = *(a.get(id) ?? continue)
+        let call = match node.kind {
+            Kind.BuiltinCall(c) => c,
+            _ => continue,
+        }
+        if a.name(call.name) != "embed_dir" or call.args.len != 1 { continue }
+        if file is Some(f) and node.span.file != f { continue }
+        if not embed_step(env, ds, a, sp, allowed, call, node.span, report, out)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// The written options of one call: `build`, and `inputs` and `env` `\n`-joined.
+const Written = linear struct {
+    build: List(u8),
+    inputs: List(u8),
+    env: List(u8),
+
+    fn init(ds: &Diagnostics) Written {
+        Written {
+            build: List(u8).init(ds.alloc()),
+            inputs: List(u8).init(ds.alloc()),
+            env: List(u8).init(ds.alloc())
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Written { build, inputs, env } = self
+        build.deinit()
+        inputs.deinit()
+        env.deinit()
+    }
+}
+
+fn bad_embed_rel(rel: []u8) bool {
+    if mem.starts_with(rel, "/") or
+        mem.index_of(rel, 0).is_some() or
+        mem.index_of(rel, 92).is_some() {
+        return true
+    }
+    rel == ".." or mem.ends_with(rel, "/..") or mem.ends_with(rel, "/.")
+}
+
+/// Resolves `rel` from `file_path` inside `boundary`, writing the real output path into `real_out`.
+/// Returns Ok(false) on a reported error; `real_out` is empty when skipped (LSP or unresolvable).
+fn resolve_embed_out(
+    ds: &mut Diagnostics,
+    rel: []u8,
+    boundary: []u8,
+    what: []u8,
+    span: Span,
+    report: bool,
+    real_out: &mut List(u8),
+) Abort!bool {
+    defer var fpath = List(u8).init(ds.alloc())
+    put(&mut fpath, ds.file_path(span.file))?
+    defer var file_real = List(u8).init(ds.alloc())
+    if not resolve_real(&fpath, &mut file_real) { return Ok(true) }
+    path_ops.dirname(&mut file_real)
+    if not embed.inside(&file_real, boundary) {
+        if report {
+            return refuse_escape(
+                ds,
+                what,
+                rel,
+                "lies outside its package root through a symbolic link",
+                Some(span),
+            )
+        }
+        return Ok(true)
+    }
+    defer var joined = List(u8).init(ds.alloc())
+    put(&mut joined, &file_real)?
+    put(&mut joined, "/")?
+    put(&mut joined, rel)?
+    defer var lex = List(u8).init(ds.alloc())
+    embed.normpath_any(&joined, &mut lex)?
+    let lex_cut = last_slash(&lex) ?? return Ok(true)
+    let lex_dir = if lex_cut == 0 { "/" } else { lex.as_slice().slice(0, lex_cut) ?? "" }
+    if not embed.inside(&lex, boundary) or not embed.inside(lex_dir, boundary) {
+        if report { return refuse_escape(ds, what, rel, "escapes its package root", Some(span)) }
+        return Ok(true)
+    }
+    if not resolve_real(&lex, real_out) {
+        real_out.clear()
+        return Ok(true)
+    }
+    let full = real_out.as_slice()
+    let cut = last_slash(full) ?? {
+        real_out.clear()
+        return Ok(true)
+    }
+    let dir = if cut == 0 { "/" } else { full.slice(0, cut) ?? "" }
+    if not embed.inside(full, boundary) or not embed.inside(dir, boundary) {
+        real_out.clear()
+        if report {
+            return refuse_escape(
+                ds,
+                what,
+                rel,
+                "escapes its package root through a symbolic link",
+                Some(span),
+            )
+        }
+    }
+    Ok(true)
+}
+
+fn embed_step(
+    env: &Env,
+    ds: &mut Diagnostics,
+    a: &Ast,
+    sp: ?&SearchPath,
+    allowed: []Text,
+    call: ast.BuiltinCall,
+    span: Span,
+    report: bool,
+    out: &mut List(Step),
+) Abort!bool {
+    let rel = trim_slashes(
+        str_lit(a, *(a.list(call.args).get(0) ?? return Ok(true))) ?? return Ok(true),
+    )
+    if rel.len == 0 or rel == "." { return Ok(true) }  // the calling file's own directory: sema refuses it
+    var w = Written.init(ds)
+    let r = read_written(a, call, &mut w)
+    defer w.deinit()
+    if not r? or w.build.len() == 0 { return Ok(true) }
+    defer var what = List(u8).init(ds.alloc())
+    put(&mut what, "`@embed_dir(\"")?
+    put(&mut what, rel)?
+    put(&mut what, "\")`")?
+    if bad_embed_rel(rel) {
+        if report { return refuse_escape(ds, &what, rel, "escapes its package root", Some(span)) }
+        return Ok(true)
+    }
+    defer var boundary = List(u8).init(ds.alloc())
+    let pid = file_owner(ds, sp, ds.file_path(span.file), &mut boundary)?
+    if pid is Some(pkg_id) and sp is Some(s) and s.pkg_info(pkg_id) is Some(info) {
+        if not dep_allowed(env, ds, s, info, allowed)? {
+            if report {
+                return refuse_dep_step(ds, info.name, &what, &w.build, Some(span))
+            }
+            return Ok(true)
+        }
+    }
+    defer var real_out = List(u8).init(ds.alloc())
+    if not resolve_embed_out(ds, rel, &boundary, &what, span, report, &mut real_out)? {
+        return Ok(false)
+    }
+    if real_out.len() == 0 { return Ok(true) }
+    let full = real_out.as_slice()
+    let cut = last_slash(full) ?? return Ok(true)
+    let dir = if cut == 0 { "/" } else { full.slice(0, cut) ?? "" }
+    if not check_inputs_confined(ds, dir, &boundary, &w.inputs, Some(span), &what, report)? {
+        return Ok(not report)
+    }
+    let spec = Spec {
+        dir: dir,
+        out: full.slice(cut +% 1, full.len) ?? "",
+        cmd: &w.build,
+        inputs: &w.inputs,
+        env: &w.env
+    }
+    defer var t = List(u8).init(ds.alloc())
+    steps_key.spell(spec, &mut t)?
+    add(ds, &t, span, &what, out)?
+    Ok(true)
+}
+
+/// `"web/dist/"` names `web/dist`.
+fn trim_slashes(s: []u8) []u8 {
+    var n = s.len
+    while n > 1 and *(s.get(n -% 1) ?? &0) == 47 { n -%= 1 }
+    s.slice(0, n) ?? s
+}
+
+fn last_slash(s: []u8) ?usize {
+    var k = s.len
+    while k > 0 {
+        k -%= 1
+        if *(s.get(k) ?? &0) == 47 { return Some(k) }
+    }
+    None
+}
+
+/// `build`, `inputs` and `env` into `w`; false when one is not written as a literal.
+fn read_written(a: &Ast, call: ast.BuiltinCall, w: &mut Written) Abort!bool {
+    for kn in a.list(call.kwargs) {
+        let kw = match (a.get(kn) ?? continue).kind {
+            Kind.KwArg(k) => k,
+            _ => continue,
+        }
+        let ok = match a.name(kw.name) {
+            "build" => match str_lit(a, kw.value) {
+                Some(s) => put(&mut w.build, s).is_ok(),
+                None => false,
+            },
+            "inputs" => str_list(a, kw.value, &mut w.inputs)?,
+            "env" => str_list(a, kw.value, &mut w.env)?,
+            _ => true,
+        }
+        if not ok { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn unparen(a: &Ast, e: ast.NodeId) ast.NodeId {
+    var cur = e
+    for n in 0u32..4096 {
+        match (a.get(cur) ?? return cur).kind {
+            Kind.Paren(p) => { cur = p.inner },
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+fn str_lit(a: &Ast, e: ast.NodeId) ?[]u8 {
+    match (a.get(unparen(a, e)) ?? return None).kind {
+        Kind.StrLit(s) => Some(a.text.get(s.value)),
+        _ => None,
+    }
+}
+
+/// A list of string literals (or one) `\n`-joined onto `out`; false when it is not one.
+fn str_list(a: &Ast, e: ast.NodeId, out: &mut List(u8)) Abort!bool {
+    let v = unparen(a, e)
+    let elems = match (a.get(v) ?? return Ok(false)).kind {
+        Kind.ArrayLit(al) => a.list(al.elems),
+        Kind.StrLit(_) => return Ok(push_line(out, str_lit(a, v) ?? "")?),
+        _ => return Ok(false),
+    }
+    for x in elems {
+        let s = str_lit(a, x) ?? return Ok(false)
+        if not push_line(out, s)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn push_line(out: &mut List(u8), s: []u8) Abort!bool {
+    if s.len == 0 or mem.index_of(s, 10).is_some() or mem.index_of(s, 0).is_some() {
+        return Ok(false)
+    }
+    if out.len() > 0 { out.push(10)? }
+    put(out, s)?
+    Ok(true)
+}
+
+/// Adds the step spelled `t` (steps_key.spell) unless the same step is already there (two calls embedding one
+/// directory).
+fn add(ds: &mut Diagnostics, t: []u8, span: ?Span, what: []u8, out: &mut List(Step)) Abort!void {
+    for st in out.as_slice() {
+        if mem.eql(ds.get_text(st.spec), t) { return Ok() }
+    }
+    let s = ds.text(t)?
+    let wt = ds.text(what)?
+    out.push(Step { spec: s, span: span, what: wt })?
+    Ok()
+}
+
+// -- `[[build.step]]` --------------------------------------------------------------------------------------
+
+/// The `[[build.step]]`s of the build's packages: each allowed dependency's, then the root package's.
+fn manifest_steps(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    allowed: []Text,
+    out: &mut List(Step),
+) Abort!bool {
+    for d in sp.deps.as_slice() {
+        let info = sp.pkg_info(d) ?? continue
+        let mi = info.manifest ?? continue
+        let m = sp.manifests.get(mi as usize) ?? continue
+        if m.build_steps.len() == 0 { continue }
+        if not dep_allowed(env, ds, sp, info, allowed)? {
+            let first = m.build_steps.get(0) ?? continue
+            defer var what = List(u8).init(ds.alloc())
+            put(&mut what, "`[[build.step]]` `out = \"")?
+            put(&mut what, ds.get_text(first.out))?
+            put(&mut what, "\"`")?
+            defer var cmd = List(u8).init(ds.alloc())
+            put(&mut cmd, ds.get_text(first.run))?
+            return refuse_dep_step(ds, info.name, &what, &cmd, first.span)
+        }
+        if not package_steps(ds, m, out)? { return Ok(false) }
+    }
+    if sp.manifest is Some(mi) and sp.manifests.get(mi as usize) is Some(m) {
+        if not package_steps(ds, m, out)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn package_steps(ds: &mut Diagnostics, m: &project.Manifest, out: &mut List(Step)) Abort!bool {
+    defer var dir = List(u8).init(ds.alloc())
+    defer var what = List(u8).init(ds.alloc())
+    defer var t = List(u8).init(ds.alloc())
+    defer var out_buf = List(u8).init(ds.alloc())
+    defer var ins_buf = List(u8).init(ds.alloc())
+    defer var joined = List(u8).init(ds.alloc())
+    defer var real_out = List(u8).init(ds.alloc())
+    if not resolve_real(ds.get_text(m.dir), &mut dir) { return Ok(true) }
+    for bs in m.build_steps.as_slice() {
+        t.clear()
+        what.clear()
+        out_buf.clear()
+        ins_buf.clear()
+        put(&mut out_buf, ds.get_text(bs.out))?
+        put(&mut ins_buf, ds.get_text(bs.inputs))?
+        let o = out_buf.as_slice()
+        put(&mut what, "`[[build.step]]` `out = \"")?
+        put(&mut what, o)?
+        put(&mut what, "\"`")?
+        let out_rel = o.slice(if mem.starts_with(o, "./") { 2 } else { 0 }, o.len) ?? o
+        if not steps_table.relative_inside(out_rel) {
+            return refuse_escape(ds, &what, o, "escapes its package root", bs.span)
+        }
+        joined.clear()
+        put(&mut joined, &dir)?
+        put(&mut joined, "/")?
+        put(&mut joined, out_rel)?
+        real_out.clear()
+        if not resolve_real(&joined, &mut real_out) or not embed.inside(&real_out, &dir) {
+            return refuse_escape(
+                ds,
+                &what,
+                o,
+                "escapes its package root through a symbolic link",
+                bs.span,
+            )
+        }
+        if not check_inputs_confined(ds, &dir, &dir, &ins_buf, bs.span, &what, true)? {
+            return Ok(false)
+        }
+        let spec = Spec {
+            dir: &dir,
+            out: out_rel,
+            cmd: ds.get_text(bs.run),
+            inputs: &ins_buf,
+            env: ds.get_text(bs.env)
+        }
+        steps_key.spell(spec, &mut t)?
+        add(ds, &t, bs.span, &what, out)?
+    }
+    Ok(true)
+}

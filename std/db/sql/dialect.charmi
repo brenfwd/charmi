@@ -1,0 +1,383 @@
+// std.db.sql.dialect: what an SQL dialect is to the compiler (docs/design/sql-compiler.md "Dialects").
+//
+// A dialect is a compile-time value, not a closed enum: the parser asks it whether a construct exists
+// (`has(d, Feature.RightJoin)`), which words are keywords and how tightly its operators bind (its grammar,
+// generated from the engine's own grammar source); the typer reads its functions, operators and types; the
+// renderer its quoting and placeholders.  SQLite is the reference (std.db.sql.sqlite); a package derives a
+// variant by changing the value.
+
+import std.ascii
+import std.db.sql.grammar
+import std.db.sql.grammar.Grammar
+import std.db.sql.grammar.Keyword
+import std.db.sql.grammar.Prec
+import std.db.sql.signature
+import std.db.sql.signature.Affinity
+import std.db.sql.signature.FnSig
+import std.db.sql.signature.OpSig
+import std.db.sql.signature.TypeRule
+import std.mem
+import std.meta.list
+import std.meta.text
+import std.testing
+
+/// A construct the grammar has only in some dialects or versions.
+pub const Feature = enum {
+    RightJoin,
+    FullJoin,
+    Returning,
+    Upsert,
+    UpsertClauses,  // more than one ON CONFLICT clause
+    UpdateFrom,
+    Window,
+    WindowExclude,  // EXCLUDE and GROUPS frames
+    Filter,
+    NullsOrder,  // NULLS FIRST / NULLS LAST
+    IsDistinct,
+    JsonArrows,  // `->`, `->>`
+    Materialized,
+    AggregateOrderBy,  // f(x ORDER BY y)
+}
+
+/// Feature `feature` exists from version `since` on (`NEVER`: not in the dialect at all).
+pub const Gate = struct { pub feature: Feature, pub since: u32, pub what: []u8 }
+
+pub const NEVER: u32 = 4294967295
+
+/// How declared column types map to storage (SQLite's affinity rules): the first rule whose part the type's
+/// name contains; `default` when none does, `untyped` for a column declared without a type.
+pub const Types = struct { pub rules: []TypeRule, pub default: Affinity, pub untyped: Affinity }
+
+/// How an identifier is quoted: `"name"` (`open`, `close`; a `close` inside is doubled).
+pub const Quoting = struct { pub open: []u8, pub close: []u8 }
+
+/// How the rendered SQL spells parameter `n` (from 1): `prefix` then, when `numbered`, the number (`?1`, `$1`),
+/// else nothing (`?`, bound in order).
+pub const Placeholder = struct { pub prefix: []u8, pub numbered: bool }
+
+/// Where a dialect's grammar extension may start.
+pub const Site = enum { Primary, FromItem, Clause, Statement }
+
+/// A construct a dialect adds to the shared parser's grammar: it starts with the word `lead` at `site`, and its
+/// syntax is the nonterminal `rule` of the dialect's grammar productions.  The engine's own grammar needs none
+/// (SQLite's is the shared parser's); a dialect whose engine has a form the parser lacks lists it here.
+pub const Hook = struct { pub site: Site, pub lead: []u8, pub rule: []u8 }
+
+pub const Dialect = struct {
+    /// The dialect's name for messages: "SQLite".
+    pub name: []u8,
+    /// The engine's version as `major * 1000000 + minor * 1000 + patch` (3054001 is 3.54.1).
+    pub version: u32,
+    /// The constructs that need a version (or are absent); a feature with no gate is always there.
+    pub gates: []Gate,
+    /// Keywords, operator precedences and productions, generated from the engine's grammar source.
+    pub grammar: Grammar,
+    /// Every function, with its arguments, result and nullability.
+    pub functions: []FnSig,
+    /// Every operator, by spelling.
+    pub operators: []OpSig,
+    /// Declared types to storage kinds.
+    pub types: Types,
+    /// Identifier quotes.
+    pub quoting: Quoting,
+    /// Parameter placeholders.
+    pub placeholder: Placeholder,
+    /// Grammar beyond the shared parser's.
+    pub hooks: []Hook,
+
+    /// This dialect under a different name for diagnostics (e.g. `"libSQL"`).
+    pub fn named(self: Dialect, name: []u8) Dialect {
+        Dialect {
+            name: name,
+            version: self.version,
+            gates: self.gates,
+            grammar: self.grammar,
+            functions: self.functions,
+            operators: self.operators,
+            types: self.types,
+            quoting: self.quoting,
+            placeholder: self.placeholder,
+            hooks: self.hooks
+        }
+    }
+
+    /// This dialect at engine version `v` (`3039000` is 3.39).
+    pub fn at_version(self: Dialect, v: u32) Dialect {
+        Dialect {
+            name: self.name,
+            version: v,
+            gates: self.gates,
+            grammar: self.grammar,
+            functions: self.functions,
+            operators: self.operators,
+            types: self.types,
+            quoting: self.quoting,
+            placeholder: self.placeholder,
+            hooks: self.hooks
+        }
+    }
+
+    /// This dialect with `extra` functions added (replacing any existing function of the same name).
+    pub fn with_functions(comptime self: Dialect, comptime extra: []FnSig) Dialect {
+        comptime {
+            var out = list.List(FnSig).init()
+            for f in self.functions {
+                if signature.find(extra, f.name) is Some(rep) {
+                    out.push(rep)
+                } else {
+                    out.push(f)
+                }
+            }
+            for f in extra {
+                if signature.find(self.functions, f.name) is None { out.push(f) }
+            }
+            Dialect {
+                name: self.name,
+                version: self.version,
+                gates: self.gates,
+                grammar: self.grammar,
+                functions: out.as_slice(),
+                operators: self.operators,
+                types: self.types,
+                quoting: self.quoting,
+                placeholder: self.placeholder,
+                hooks: self.hooks
+            }
+        }
+    }
+
+    /// This dialect with `switches` applied: `(Feature.X, true)` enables `X` unconditionally,
+    /// `(Feature.X, false)` disables it (`"X is not in <dialect>"`).
+    pub fn with_features(comptime self: Dialect, comptime switches: [](Feature, bool)) Dialect {
+        comptime {
+            var extra = list.List(Gate).init()
+            for s in switches {
+                let what = match gate(self, s.0) {
+                    Some(g) => g.what,
+                    None => feature_what(s.0),
+                }
+                extra.push(Gate { feature: s.0, since: if s.1 { 0 } else { NEVER }, what: what })
+            }
+            var out = list.List(Gate).init()
+            merge_gates(self.gates, extra.as_slice(), &mut out)
+            with_gate_slice(self, out.as_slice())
+        }
+    }
+
+    /// This dialect with `extra` feature gates added or replaced by `Feature`.
+    pub fn with_gates(comptime self: Dialect, comptime extra: []Gate) Dialect {
+        comptime {
+            var out = list.List(Gate).init()
+            merge_gates(self.gates, extra, &mut out)
+            with_gate_slice(self, out.as_slice())
+        }
+    }
+
+    /// This dialect with `extra` operators added (replacing any matching spelling + arity).
+    pub fn with_operators(comptime self: Dialect, comptime extra: []OpSig) Dialect {
+        comptime {
+            var out = list.List(OpSig).init()
+            for o in self.operators {
+                if signature.find_operator(extra, o.spelling, o.operands) is Some(rep) {
+                    out.push(rep)
+                } else {
+                    out.push(o)
+                }
+            }
+            for o in extra {
+                if signature.find_operator(self.operators, o.spelling, o.operands) is None {
+                    out.push(o)
+                }
+            }
+            Dialect {
+                name: self.name,
+                version: self.version,
+                gates: self.gates,
+                grammar: self.grammar,
+                functions: self.functions,
+                operators: out.as_slice(),
+                types: self.types,
+                quoting: self.quoting,
+                placeholder: self.placeholder,
+                hooks: self.hooks
+            }
+        }
+    }
+}
+
+fn find_gate(gates: []Gate, f: Feature) ?Gate {
+    for g in gates { if g.feature == f { return Some(g) } }
+    None
+}
+
+fn merge_gates(base: []Gate, extra: []Gate, out: &mut list.List(Gate)) void {
+    for g in base {
+        if find_gate(extra, g.feature) is Some(rep) {
+            out.push(rep)
+        } else {
+            out.push(g)
+        }
+    }
+    for g in extra {
+        if find_gate(base, g.feature) is None { out.push(g) }
+    }
+}
+
+fn with_gate_slice(base: Dialect, gates: []Gate) Dialect {
+    Dialect {
+        name: base.name,
+        version: base.version,
+        gates: gates,
+        grammar: base.grammar,
+        functions: base.functions,
+        operators: base.operators,
+        types: base.types,
+        quoting: base.quoting,
+        placeholder: base.placeholder,
+        hooks: base.hooks
+    }
+}
+
+/// Human-readable name of `f` for diagnostics when no base gate supplies one.
+pub fn feature_what(f: Feature) []u8 {
+    match f {
+        .RightJoin => "RIGHT JOIN",
+        .FullJoin => "FULL JOIN",
+        .Returning => "RETURNING",
+        .Upsert => "ON CONFLICT (upsert)",
+        .UpsertClauses => "multiple ON CONFLICT clauses",
+        .UpdateFrom => "UPDATE .. FROM",
+        .Window => "window functions (OVER)",
+        .WindowExclude => "GROUPS frames and EXCLUDE",
+        .Filter => "FILTER (WHERE ..)",
+        .NullsOrder => "NULLS FIRST / NULLS LAST",
+        .IsDistinct => "IS [NOT] DISTINCT FROM",
+        .JsonArrows => "the `->` and `->>` operators",
+        .Materialized => "MATERIALIZED / NOT MATERIALIZED",
+        .AggregateOrderBy => "ORDER BY inside an aggregate's arguments",
+    }
+}
+
+/// The gate of `f` in `d`, if it has one.
+pub fn gate(d: Dialect, f: Feature) ?Gate {
+    for g in d.gates { if g.feature == f { return Some(g) } }
+    None
+}
+
+/// `d` has the construct `f`.
+pub fn has(d: Dialect, f: Feature) bool {
+    match gate(d, f) {
+        Some(g) => d.version >= g.since,
+        None => true,
+    }
+}
+
+/// `w` (any case) is a reserved word of `d`: a keyword that never names a table, column or function unquoted.
+pub fn is_reserved(d: Dialect, w: []u8) bool { grammar.is_reserved(d.grammar, w) }
+
+/// The keyword `w` (any case) is in `d`.
+pub fn keyword(d: Dialect, w: []u8) ?Keyword { grammar.keyword(d.grammar, w) }
+
+/// How tightly operator token `token` binds in `d`.
+pub fn precedence(d: Dialect, token: []u8) ?Prec { grammar.precedence_of(d.grammar, token) }
+
+/// The function `name` (any case) of `d`, if `d`'s version has it.
+pub fn function(d: Dialect, name: []u8) ?FnSig {
+    let f = signature.find(d.functions, name) ?? return None
+    if d.version >= f.since { Some(f) } else { None }
+}
+
+/// The operator spelt `spelling` with `operands` operands in `d`, if `d`'s version has it.
+pub fn operator(d: Dialect, spelling: []u8, operands: usize) ?OpSig {
+    let o = signature.find_operator(d.operators, spelling, operands) ?? return None
+    if d.version >= o.since { Some(o) } else { None }
+}
+
+/// The storage affinity of a column declared with type `name` (empty: no type).
+pub fn affinity(d: Dialect, name: []u8) Affinity {
+    if name.len == 0 { return d.types.untyped }
+    signature.affinity_of(d.types.rules, d.types.default, name)
+}
+
+/// `name` as a quoted identifier of `d`: `"order"`, `"a""b"`.
+pub fn quote_ident(comptime d: Dialect, comptime name: []u8) []u8 {
+    comptime {
+        var out = d.quoting.open
+        for (i, _) in name.enumerate() {
+            let c = name[i..i + 1]
+            out = text.concat(out, if mem.eql(c, d.quoting.close) { text.concat(c, c) } else { c })
+        }
+        text.concat(out, d.quoting.close)
+    }
+}
+
+/// The placeholder of parameter `n` (from 1) in `d`'s SQL text: `?1`.
+pub fn placeholder(comptime d: Dialect, comptime n: usize) []u8 {
+    if d.placeholder.numbered {
+        text.fmt("{}{}", (d.placeholder.prefix, n))
+    } else {
+        d.placeholder.prefix
+    }
+}
+
+/// "3.39" for 3039000: the major and minor version.
+pub fn version_text(comptime v: u32) []u8 { text.fmt("{}.{}", (v / 1000000, v / 1000 % 1000)) }
+
+/// The message for `f` used in `d`, which lacks it: "RIGHT JOIN needs SQLite 3.39, and this dialect is SQLite
+/// 3.38", or "RIGHT JOIN is not in MySQL".
+pub fn missing(comptime d: Dialect, comptime f: Feature) []u8 {
+    comptime {
+        let Some(g) = gate(d, f) else { return text.concat(d.name, " lacks this construct") }
+        if g.since == NEVER { return text.fmt("{} is not in {}", (g.what, d.name)) }
+        text.fmt(
+            "{} needs {} {}, and this dialect is {} {}",
+            (g.what, d.name, version_text(g.since), d.name, version_text(d.version)),
+        )
+    }
+}
+
+test "a version reads as major.minor" {
+    let v = comptime { version_text(3039002) }
+    testing.expect(mem.eql(v, "3.39"))?
+}
+
+const TEST_BASE = Dialect {
+    name: "Base",
+    version: 3038000,
+    gates: &[Gate { feature: Feature.RightJoin, since: 3039000, what: "RIGHT JOIN" }],
+    grammar: Grammar {
+        source: grammar.Source { engine: "Base", version: 3038000, files: "", wildcard: "" },
+        keywords: &[],
+        precedence: &[],
+        token_classes: &[],
+        productions: &[],
+    },
+    functions: &[signature.function("foo").arg(.Text).returns(.Text).null_if_any_arg()],
+    operators: &[],
+    types: Types { rules: &[], default: Affinity.Numeric, untyped: Affinity.Blob },
+    quoting: Quoting { open: "\"", close: "\"" },
+    placeholder: Placeholder { prefix: "?", numbered: true },
+    hooks: &[],
+}
+
+const TEST_DERIVED = TEST_BASE
+    .named("libSQL")
+    .with_functions(&[
+        signature.function("foo").arg(.Int).returns(.Int).never_null(),
+        signature.function("vector_distance_cos").arg(.Blob).arg(.Blob).returns(.Real),
+    ])
+    .with_features(&[(Feature.RightJoin, true), (Feature.JsonArrows, false)])
+
+test "derived dialects inherit, add and override functions and features" {
+    testing.expect(mem.eql(TEST_DERIVED.name, "libSQL"))?
+    testing.expect(
+        has(TEST_DERIVED, Feature.RightJoin) and not has(TEST_DERIVED, Feature.JsonArrows),
+    )?
+    let msg = comptime { missing(TEST_DERIVED, Feature.JsonArrows) }
+    testing.expect(mem.eql(msg, "the `->` and `->>` operators is not in libSQL"))?
+    let foo = function(TEST_DERIVED, "FOO") ?? return Err(testing.fail("foo overridden"))
+    testing.expect(foo.kind == signature.Kind.Int and foo.nulls == signature.Nulls.Never)?
+    let cos = function(TEST_DERIVED, "vector_distance_cos") ?? return Err(testing.fail("cos added"))
+    testing.expect(cos.kind == signature.Kind.Real and cos.min == 2 and mem.eql(cos.args, "LL"))?
+    testing.expect(ascii.eq_ignore_case("libSQL", "LIBSQL"))?
+}

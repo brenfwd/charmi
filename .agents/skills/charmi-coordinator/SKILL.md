@@ -156,7 +156,9 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
 - **A lane that is DONE is queued at once:** `./x queue add <branch> --tests "<GATE_TESTS>"` (the lane does it; add
   it yourself if it did not).  `add` classifies it: **gated** when `git diff origin/<trunk>...<tip>` touches charmc/,
   bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or a std module charmc imports (computed from charmc's
-  imports, cached), else **fast**.  `add` enqueues at once for every class: no smoke
+  imports, cached), else **fast**; **optimistic** when every such path is in `lane_class.OPTIMISTIC_PATHS`
+  (diagnostics, lsp, fmt, tools, cli, tests) or is a small (<= 3 files, 60 lines) sema/checkers/resolve change
+  outside `CORE_PATHS`, and its category is not demoted.  `add` enqueues at once for every class: no smoke
   (it needs the gate slots a batch holds; the batch's own stages are the check); `--smoke` opts in.
   `./x queue list` shows each pending lane's class.
 - **Fast path** (a thread of the runner, worktree `charmi-queue-fast`, never behind a batch): merge onto the trunk,
@@ -164,8 +166,12 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
   first-parent merge per lane) under a short push lock; master-ci starts at once.  A master-ci RED whose bisect names
   a fast lane's merge is reverted on the trunk by the runner (`REVERTED <lane> ...`), and the lane goes to needs-author;
   its next landing reapplies the reverted work.
+- **Optimistic lanes** take the fast path after the fast lanes, with `./ci.sh --quick --affected` before the push
+  (`LANDED <lane> ... (optimistic, N s) categories=...`).  More than 2 reverts in a category's last 10 optimistic
+  landings log `DEMOTED <category>`: its lanes are gated from then on.  Look at why (`./x queue stats` per category),
+  tighten the table in `lane_class.py` if a path was misfiled, then `./x queue promote <category>`.
 - **Gated path: batches of at most 4** (oldest first, `MAX_BATCH`), skipping lanes that clash with one already in the
-  batch (`CLASH-DEFERRED`).  Merge as `origin/integ` -> preflight -> regen -> spot checks -> full gate -> fast-forward
+  batch (`CLASH-DEFERRED`).  Merge as `origin/integ` -> preflight -> regen -> spot checks -> bootstrap (fast gate; full gate only for seed/toolchain pins; priority lanes batch together) -> fast-forward
   push.  A lane that conflicts with the trunk goes to needs-author; one that conflicts only with a batch-mate waits for
   the next batch.  A red stage bisects the batch and evicts the culprit (`EVICTED`, needs-author); the rest re-run
   only the red stage (and regen) and land.
@@ -173,7 +179,7 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
   `NEEDS-AUTHOR <lane> <CONFLICT|EVICTED|REVERTED|FAST-RED> <details>`: **relay it to the lane's agent** (or spawn a
   short fixer lane on that branch if the author is gone).  The author fixes, rebases, pushes; no re-add needed.
 - **Fixers only when the trunk itself is red:** a batch red that no lane caused (`RED <stage> ... a fixer pushes the
-  fix to origin/integ`), a `TRUNK RED` whose culprit is not a fast lane, or a revert that did not apply.  Then ONE fixer
+  fix to origin/integ`), a `TRUNK RED` whose culprit is not a fast or optimistic lane, or a revert that did not apply.  Then ONE fixer
   (Opus) with the log line and `./x why queue`, on a branch from `origin/integ` (or the trunk for a TRUNK RED), pushing
   fast-forward only.
 - **`--priority`** puts a lane first on its path, alone (a batch of one when gated): this replaces "ungated per user"
@@ -181,13 +187,14 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
 - **You watch one file:** `./x wait ~/.local/share/charmi-coord/queue/log -k 'LANDED|RED|CONFLICT|NEEDS-AUTHOR|REVERTED'
   --since <timestamp of the last event handled>` in the background, re-armed after each event with its timestamp.
   `./x queue list` shows the runner, the batch, the pending lanes with their class, the needs-author lanes and the
-  last events; `./x queue stats` gives queue-to-land (median, p90) per path, trunk red hours, reverts and evictions per day.
+  last events; `./x queue stats` gives queue-to-land (median, p90) and reverts per path, optimistic landings, reverts
+  and demotions per category, trunk red hours, reverts and evictions per day.
 - **Decision numbers are the queue's:** lanes leave notes in `docs/decisions/unassigned/`; `regen.sh --train` (both
   paths) numbers them.
 - **Only the queue pushes the trunk.**  No hand merges or pushes; a lane that must land now is `--priority`.
 - **The runner** is the user service `charmi-queue.service` (`./x queue status|restart`; restart after its code changes;
   kill no stray runner by hand).  `./x queue edit LANE --tests "..."` fixes a queued lane's tests live.  master-ci is
-  `~/.local/bin/charmi-master-ci` (install from `tools/master_ci.sh`); a fast lane does not make it yield.
+  `~/.local/bin/charmi-master-ci` (install from `tools/master_ci.sh`); a fast or optimistic lane does not make it yield.
 - **Keep lanes small and rebased:** `./x rebase` and `./x preflight` before `add`.
 
 The "Wave lifecycle" below still describes planning, briefs, worktrees, cleanup and the seed; its integration

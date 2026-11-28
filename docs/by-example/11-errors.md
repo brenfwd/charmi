@@ -42,8 +42,7 @@ fn describe(r: ParseError!u32) []u8 {
     }
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     match sum("12", "30") {
         Ok(v) => out.println("sum = {}", v)?,
@@ -57,7 +56,6 @@ pub fn main(env: Env) !void {
     }
     let v = parse("5")?  // in `main`, an error ends the program with `error: Variant`, exit 1
     out.println("v = {}", v)?
-    Ok()
 }
 ```
 

@@ -91,6 +91,9 @@ pub fn Channel(comptime T: type) type {
         taken: u64,
         receivers: WaitList,
         senders: WaitList,
+        // A lone `closed()` select arm's waiters: woken only when the channel ends (`has_ended`), never by a
+        // value, so they take no wake-up a receiver needs.
+        enders: WaitList,
         q: Deque(T),
         pub alloc: Allocator,
 
@@ -139,6 +142,7 @@ pub fn Channel(comptime T: type) type {
                 taken: 0,
                 receivers: WaitList.empty(),
                 senders: WaitList.empty(),
+                enders: WaitList.empty(),
                 q: q,
                 alloc: alloc
             }
@@ -200,6 +204,7 @@ pub fn Channel(comptime T: type) type {
                 st.sealed = true
                 st.receivers.wake_all()
                 st.senders.wake_all()
+                if st.q.is_empty() { st.enders.wake_all() }
             }
             self.leave()
         }
@@ -245,6 +250,7 @@ pub fn Channel(comptime T: type) type {
                 taken: _,
                 receivers: _,
                 senders: _,
+                enders: _,
                 q,
                 alloc: _,
             } = self
@@ -394,6 +400,8 @@ pub fn Channel(comptime T: type) type {
         fn take_locked(self: &Self) RecvError!T {
             // SAFETY: the caller holds the lock.
             let st = unsafe { self.state() }
+            // Taking the last value of a sealed channel ends it (read first: the value taken may borrow the queue).
+            let ended = st.sealed and st.q.len() == 1
             if st.q.pop_front() is Some(x) {
                 st.taken +%= 1
                 // SAFETY: under the lock.
@@ -403,6 +411,7 @@ pub fn Channel(comptime T: type) type {
                     } else {
                         let _ = st.senders.wake_one()
                     }
+                    if ended { st.enders.wake_all() }
                 }
                 return Ok(x)
             }
@@ -492,6 +501,36 @@ pub fn Channel(comptime T: type) type {
         // A select arm (`SelectArm`): true if its send (or receive) can go
         // now, a value or the end included; else `w` is listed until its
         // select takes it out (`Select.delist_all`).
+        /// True once the channel has ended: sealed and empty, or its receiving side closed.
+        pub fn has_ended(self: &Self) bool {
+            self.enter()
+            // SAFETY: under the lock.
+            let st = unsafe { self.state() }
+            let ended = st.closed or (st.sealed and st.q.is_empty())
+            self.leave()
+            ended
+        }
+
+        // A lone `closed()` select arm: true if the channel has ended; else `w` is listed among the enders until
+        // its select takes it out.
+        fn select_enlist_end(self: &Self, w: &mut Waiter) bool {
+            self.enter()
+            // SAFETY: under the lock.
+            let st = unsafe { self.state() }
+            let ended = st.closed or (st.sealed and st.q.is_empty())
+            if not ended {
+                // SAFETY: under the lock; the select takes `w` out before it goes away.
+                unsafe {
+                    let wp = w as *mut Waiter
+                    (*wp).lock_at = @bit_cast(usize, self.word_lock())
+                    st.enders.push(wp)
+                    (*wp).list_at = @bit_cast(usize, &mut st.enders as *mut WaitList)
+                }
+            }
+            self.leave()
+            ended
+        }
+
         fn select_enlist(self: &Self, as_sender: bool, w: &mut Waiter) bool {
             self.enter()
             // SAFETY: under the lock.
@@ -528,6 +567,7 @@ pub fn Channel(comptime T: type) type {
                 st.closed = true
                 st.senders.wake_all()
                 st.receivers.wake_all()
+                st.enders.wake_all()
             }
             self.leave()
         }
@@ -546,6 +586,7 @@ pub fn Channel(comptime T: type) type {
             unsafe {
                 st.senders.wake_all()
                 st.receivers.wake_all()
+                st.enders.wake_all()
             }
             let fresh = Deque(T).init(st.alloc)
             let left = mem.replace(Deque(T), &mut st.q, fresh)
@@ -576,7 +617,7 @@ const SEL_MASK_ARMS: u32 = 64
 /// which arm to try next; the arms' own count means "none: the `else` or
 /// timer arm now".  Timers run on the clock the code waits by (a fiber's
 /// scheduler clock, a test's manual clock included).
-pub const Select = struct {
+pub(package) const Select = struct {
     // The waiter that waits; the arm waiters point to it.
     pub(package) leader: Waiter,
     arms: u32,
@@ -611,16 +652,16 @@ pub const Select = struct {
     }
 
     /// `after(d)`: the timer arm is due `d` from now.
-    pub fn timer_after(self: &mut Self, d: Duration) void { self.deadline = after(d) }
+    pub(package) fn timer_after(self: &mut Self, d: Duration) void { self.deadline = after(d) }
 
     // Mixes `x` (an arm's traffic) into the random order.
     pub(package) fn mix(self: &mut Self, x: u64) void { self.rng = splitmix(self.rng ^ x) | 1 }
 
     /// `at(t)`: the timer arm is due at `t`.
-    pub fn timer_at(self: &mut Self, t: Instant) void { self.deadline = deadline_at(t) }
+    pub(package) fn timer_at(self: &mut Self, t: Instant) void { self.deadline = deadline_at(t) }
 
     /// True once the timer arm is due.
-    pub fn timed_out(self: &Self) bool {
+    pub(package) fn timed_out(self: &Self) bool {
         self.deadline != NEVER and self.leader.now() >= self.deadline
     }
 
@@ -628,7 +669,7 @@ pub const Select = struct {
     /// can go (run the `else` arm, or the timer arm if it is due).  Waits
     /// (a fiber parks, a thread blocks) when every arm is listed and none
     /// was chosen.
-    pub fn turn(self: &mut Self) u32 {
+    pub(package) fn turn(self: &mut Self) u32 {
         loop {
             if self.phase == SEL_TRYING {
                 if self.step < self.arms { return self.next_arm() }
@@ -765,7 +806,12 @@ fn pick_bit(mask: u64, n: u64) u32 {
 /// writes these calls): the channel, evaluated once, and the waiter its
 /// select lists on it.  It holds the channel by address, so the arms'
 /// bodies may use (or close) the handle it came from.
-pub fn SelectArm(comptime T: type) type {
+// Which of its channel's wait lists a select arm joins.
+const ENLIST_RECV: u8 = 0
+const ENLIST_SEND: u8 = 1
+const ENLIST_END: u8 = 2
+
+pub(package) fn SelectArm(comptime T: type) type {
     struct {
         // The channel (0: a closed receiving view).
         ch: usize,
@@ -801,21 +847,21 @@ pub fn SelectArm(comptime T: type) type {
 
         /// The select's state, made from its first arm: `arms` channel arms,
         /// in written order if `biased`.
-        pub fn select(self: &Self, arms: u32, biased: bool) Select {
+        pub(package) fn select(self: &Self, arms: u32, biased: bool) Select {
             Select.init(arms, biased, self.traffic)
         }
 
         /// Mixes this arm's channel traffic into its select's random order
         /// (every arm but the first; the compiler writes the call).
-        pub fn mix_into(self: &Self, sel: &mut Select) void {
+        pub(package) fn mix_into(self: &Self, sel: &mut Select) void {
             sel.mix(self.traffic)
         }
 
         /// The receive arm's attempt: a value, `Closed`, or `Empty` (not now;
         /// while the select lists its waiters, always).
-        pub fn recv(self: &mut Self, sel: &mut Select) RecvError!T {
+        pub(package) fn recv(self: &mut Self, sel: &mut Select) RecvError!T {
             if sel.enlisting() {
-                self.enlist(sel, false)
+                self.enlist(sel, ENLIST_RECV)
                 return Err(RecvError.Empty)
             }
             match self.chan() {
@@ -824,11 +870,24 @@ pub fn SelectArm(comptime T: type) type {
             }
         }
 
+        /// A lone `closed()` arm's attempt (no receive or send arm on its channel): true once the channel has
+        /// ended (`Channel.has_ended`); false while the select lists its waiters.  It takes no value.
+        pub(package) fn closed(self: &mut Self, sel: &mut Select) bool {
+            if sel.enlisting() {
+                self.enlist(sel, ENLIST_END)
+                return false
+            }
+            match self.chan() {
+                Some(c) => c.has_ended(),
+                None => true,
+            }
+        }
+
         /// The send arm's attempt: sent, or `x` back (`Closed`; `Full`: not
         /// now, and always while the select lists its waiters).
-        pub fn send(self: &mut Self, x: T, sel: &mut Select) (SendError, T)!void {
+        pub(package) fn send(self: &mut Self, x: T, sel: &mut Select) (SendError, T)!void {
             if sel.enlisting() {
-                self.enlist(sel, true)
+                self.enlist(sel, ENLIST_SEND)
                 return Err((SendError.Full, x))
             }
             match self.chan() {
@@ -838,7 +897,7 @@ pub fn SelectArm(comptime T: type) type {
         }
 
         // Lists this arm's waiter on its channel, or chooses the arm now.
-        fn enlist(self: &mut Self, sel: &mut Select, as_sender: bool) void {
+        fn enlist(self: &mut Self, sel: &mut Select, list: u8) void {
             let Some(c) = Self.chan_at(self.ch) else {
                 sel.choose_now()
                 return
@@ -846,7 +905,12 @@ pub fn SelectArm(comptime T: type) type {
             // SAFETY: addresses only: the select and its arms stay in place while it runs.
             self.w.group = unsafe { @bit_cast(usize, &mut sel.leader as *mut Waiter) }
             self.w.arm = sel.current
-            if c.select_enlist(as_sender, &mut self.w) {
+            let ready = if list == ENLIST_END {
+                c.select_enlist_end(&mut self.w)
+            } else {
+                c.select_enlist(list == ENLIST_SEND, &mut self.w)
+            }
+            if ready {
                 sel.choose_now()
                 return
             }

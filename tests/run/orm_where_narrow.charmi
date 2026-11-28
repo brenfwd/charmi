@@ -1,0 +1,133 @@
+// A column an AND-conjunct at the top of WHERE proves non-NULL (IS NOT NULL, a comparison, BETWEEN, IN, LIKE, a
+// bare column) is typed non-null for the core, through FROM subqueries and CTEs, and in compound cores; fridgie's
+// report_of / restock_of shapes fill non-optional fields; narrowing a LEFT JOIN column also clears the other
+// NOT NULL columns of that join (`ls`, through a CTE).
+// expect-output:
+// forms [{"a":1,"b":"x"},{"a":3,"b":"z"}]
+// between [{"a":1}]
+// in-like [{"a":3,"b":"z"}]
+// flag [{"a":1}]
+// left [{"name":"Milk","fin":"2026-01-02"}]
+// cte [{"a":1},{"a":3}]
+// from [{"a":1},{"a":3}]
+// compound [{"a":1},{"a":3},{"a":2}]
+// month [{"months":[{"month":"2026-01","n":2}]}]
+// restock [{"restock":[{"name":"Milk","last_finished":"2026-01-02","last_status":"consumed","waste_rate":0.5}]}]
+import std.collections.List
+import std.db.orm
+import std.db.sqlite
+import std.env.Env
+import std.json
+import std.str.String
+
+pub const T = struct {
+    @orm.primary_key pub id: i64,
+    pub a: ?i64,
+    pub b: ?[]u8,
+    pub flag: ?i64,
+}
+pub const Product = struct { @orm.primary_key pub id: i64, pub name: []u8 }
+pub const Item = struct {
+    @orm.primary_key pub id: i64,
+    pub product_id: ?i64,
+    pub status: []u8,
+    pub finished_at: ?[]u8,
+    pub waste: ?f64,
+}
+pub const Schema = struct { pub ts: T, pub products: Product, pub items: Item }
+pub const Db = orm.Database(Schema, sqlite.Driver)
+pub const SEED =
+    \\INSERT INTO ts VALUES (1,1,'x',1),(2,NULL,'y',NULL),(3,3,'z',0),(4,NULL,NULL,1);
+    \\INSERT INTO products VALUES (1,'Milk'),(2,'Brie');
+    \\INSERT INTO items VALUES (1,1,'consumed','2026-01-02',0.5),(2,1,'consumed','2026-01-05',0.1),
+    \\ (3,2,'active',NULL,NULL),(4,1,'active',NULL,NULL);
+
+fn show(comptime R: type, env: &Env, name: []u8, rows: &orm.Rows(R)) !void {
+    defer let text = json.to_bytes(orm.Rows(R), env.allocator(), rows)?
+    env.println("{} {}", name, text.as_slice())
+    Ok()
+}
+
+const AB = struct { pub a: i64, pub b: String }
+const A = struct { pub a: i64 }
+const Left = struct { pub name: String, pub fin: String }
+const Months = struct { pub months: List(MonthRow) }
+const MonthRow = struct { pub month: String, pub n: i64 }
+const Restock = struct { pub restock: List(RestockRow) }
+const RestockRow = struct {
+    pub name: String,
+    pub last_finished: String,
+    pub last_status: String,
+    pub waste_rate: f64,
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var d = Db.open(env.allocator(), ":memory:")?
+    defer d.close()
+    d.create_tables()?
+    d.exec_sql(SEED)?
+    {
+        defer let rows = d.query_as(
+            AB,
+            { SELECT a, b FROM ts WHERE a IS NOT NULL AND b < "zz" AND id > 0 ORDER BY id },
+        )?
+        show(AB, &env, "forms", &rows)?
+    }
+    {
+        defer let rows = d.query_as(A, { SELECT a FROM ts WHERE a BETWEEN 0 AND 2 })?
+        show(A, &env, "between", &rows)?
+    }
+    {
+        defer let rows = d.query_as(AB, { SELECT a, b FROM ts WHERE a IN (3, 4) AND b LIKE "z%" })?
+        show(AB, &env, "in-like", &rows)?
+    }
+    {
+        defer let rows = d.query_as(A, { SELECT a FROM ts WHERE a AND flag })?
+        show(A, &env, "flag", &rows)?
+    }
+    {
+        defer let rows = d.query_as(Left, {
+            SELECT pr.name AS name, i.finished_at AS fin FROM products pr
+            LEFT JOIN items i ON i.product_id = pr.id AND i.id = 1 WHERE i.finished_at >= "2026"
+        })?
+        show(Left, &env, "left", &rows)?
+    }
+    {
+        defer let rows = d.query_as(A, {
+            WITH w AS (SELECT a FROM ts WHERE a IS NOT NULL) SELECT a FROM w WHERE a < 5 ORDER BY a
+        })?
+        show(A, &env, "cte", &rows)?
+    }
+    {
+        defer let rows = d.query_as(A, { SELECT a FROM (SELECT a FROM ts WHERE a > 0) ORDER BY a })?
+        show(A, &env, "from", &rows)?
+    }
+    {
+        defer let rows = d.query_as(A, {
+            SELECT a FROM ts WHERE a = 1 UNION ALL SELECT a FROM ts WHERE a = 3 UNION ALL SELECT id AS a FROM ts WHERE id = 2
+        })?
+        show(A, &env, "compound", &rows)?
+    }
+    {
+        // report_of: `month` is substr of a column the WHERE narrows.
+        defer let rows = d.query_as(Months, {
+            WITH f AS (SELECT substr(i.finished_at, 1, 7) AS month, i.status AS status FROM items i
+                       WHERE i.status <> "active" AND i.finished_at >= "2026-01-01")
+            SELECT (SELECT json_group_array(json_object("month", month, "n", n) ORDER BY month)
+                    FROM (SELECT month, count(*) AS n FROM f GROUP BY month)) AS months
+        })?
+        show(Months, &env, "month", &rows)?
+    }
+    {
+        // restock_of: `lf` narrowed through a CTE with a LEFT JOIN; `wr` by a comparison.
+        defer let rows = d.query_as(Restock, {
+            WITH last AS (SELECT product_id, finished_at AS lf, waste AS wr, status AS st FROM items WHERE status <> "active"),
+            s AS (SELECT pr.id, pr.name, l.lf, l.wr, l.st AS ls FROM products pr LEFT JOIN last l ON l.product_id = pr.id)
+            SELECT (SELECT json_group_array(json_object("name", name, "last_finished", lf, "last_status", ls, "waste_rate", wr))
+                    FROM (SELECT * FROM s WHERE lf IS NOT NULL AND wr >= 0.3 ORDER BY lf LIMIT 30)) AS restock
+        })?
+        show(Restock, &env, "restock", &rows)?
+    }
+    Ok()
+}

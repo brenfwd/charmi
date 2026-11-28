@@ -3,6 +3,16 @@
 `import std.fiber` runs many blocking-style tasks on one OS thread, with no
 async and no coloured functions.
 
+* `fiber.scope(alloc, fn |&cfg| (g) { .. })`, on a fiber, runs the body and
+  parks until every fiber it started with `g.spawn(fn |conn, &cfg| () { ..
+  })` has ended: a server's accept loop is `for conn in listener { g.spawn(..) }`
+  (finished fibers are joined as new ones start).
+  As `thread.scope`: `spawn` cannot fail (off the fibers, or with no room, the
+  fiber runs inline), the stack is `fiber.group.GROUP_STACK` (256 KiB), and
+  `g.cancel()` / `g.cancel_signal()` is the scope's `sync.Cancel`, whose
+  `select_arm()` sits beside a socket's.  `fiber.try_scope(E, alloc, body)`
+  is the fallible form, as `thread.try_scope`: fibers return `E!T`, and the
+  first error cancels the rest and is the result.
 * `fiber.Scheduler.init(alloc, env.clock())?` makes a linear scheduler (one
   per thread at a time: a second is `InitError.Nested`).
   `s.spawn(stack_size, fn |..| () R { .. })` starts a fiber on its own
@@ -63,3 +73,35 @@ fibers for many connections; the two mix through `Inbox` and `Channel`
 (the Minecraft server: a tick thread and a scheduler thread under a
 `thread.Scope`).  See examples/44_fibers.charmi.
 
+
+### A service with its own state: `sync.Actor(S)`
+
+When a value has its own loop and lifetime (a printer queue, a rate limiter, a cache warmer) and other fibers need
+it, give it to an actor.  One fiber of the scope owns the value and runs the closures sent to it one at a time, in
+mailbox order, so the value needs no lock and none of its methods overlap.  Shared data that many fibers touch
+briefly is still a `Mutex`; an actor is for a service.
+
+Before: a `Channel` of job enums, a loop fiber with a `match`, a reply channel per question, and a cancel channel.
+
+After:
+
+```
+var printer = sync.Actor(Printer).start(alloc, g, Printer.init(cfg))?   // g: the fiber.scope's group
+printer.send("a", fn (p, label) { p.enqueue(label) })                    // returns at once; a plain fn, data moved in
+let queued = printer.call(fn |label| (p) { p.enqueue(label); p.pending() })   // parks for the result
+let h = printer.handle()                                                // copyable, for other fibers
+fiber.scope(alloc, fn |h| (clients) { clients.spawn(fn |h| () { h.call(fn (p) { p.flush() }) }) })
+let printer_state: Printer = printer.stop()                             // queued requests run, then the state is back
+```
+
+* `start(alloc, g, state)` (or `start_with(.., cap)`, default `sync.actor.MAILBOX` = 64) gives `(AllocError, S)!Actor(S)`;
+  a failure hands the state back.  A full mailbox makes `send` and `call` wait for room.
+* `call(f)` runs `f(&mut state)` on the actor's fiber and returns its result.  `f` may borrow the caller's frame (the
+  caller cannot run before the reply).  The result may not hold a reference into the state (a compile error: return
+  an owned copy).  A `call` from the actor's own closures deadlocks: call `S`'s methods directly there.
+* `send(arg, f)` returns at once and runs `f(&mut state, arg)` later: `f` is a plain `fn` (no captures, which could
+  outlive the caller's frame) and `arg`, moved in, may not hold a reference (compile error; a tuple carries several
+  values).  With no memory for its box it waits for its turn as `call` does.
+* The actor is linear: `stop()` is how it ends (it is the only way, so a scope never waits on an idle actor).  A
+  `handle()` borrows the actor, so `stop` waits for the scope of the borrowers to end first (use a nested
+  `fiber.scope` for clients, as above).  Fiber-local: callers are fibers of the actor's thread; nothing needs `Send`.

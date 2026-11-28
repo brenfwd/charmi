@@ -1,0 +1,73 @@
+// fiber.scope (spec 7.4) on a seeded scheduler with a manual clock: no wall time, the same order every run.  Three
+// fibers sleep 30, 20 and 10 ms and finish in that order's reverse; the scope returns once all are joined.  Then a
+// ticker fiber sleeps on the scope's `Cancel` signal in 10 ms steps until the body cancels at 55 ms.  Then a scope
+// off the fibers, whose fibers run inline.
+// expect-output:
+// finish order 321
+// ticker: 5 ticks, then cancelled at 55 ms
+// off the fibers: 3 ran inline
+import std.fiber
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.sync.Atomic
+import std.time
+import std.time.Duration
+
+const STACK: usize = 512 * 1024
+
+fn ms(n: u64) Duration { Duration.from_millis(n) }
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let order = Atomic(u64).init(0)
+    let ticks = Atomic(u32).init(0)
+    let stopped_at = Atomic(u64).init(0)
+    match Scheduler.init_seeded(heap.page(), &clock, 7) {
+        Ok(s) => {
+            let t = s.spawn_or_defer(STACK, fn |&clock, &order, &ticks, &stopped_at| () {
+                let start = clock.now()
+                fiber.scope(heap.page(), fn |&order| (g) {
+                    for id in 1u64..4 {
+                        g.spawn(fn |id, &order| () {
+                            fiber.sleep(ms(40 - 10 * id))
+                            order.store(order.load(.Relaxed) *% 10 +% id, .Relaxed)
+                        })
+                    }
+                })
+                fiber.scope(heap.page(), fn |&clock, &ticks, &stopped_at, start| (g) {
+                    let stop = g.cancel_signal()
+                    g.spawn(fn |stop, &ticks, &clock, &stopped_at, start| () {
+                        while stop.sleep(ms(10)) { _ = ticks.fetch_add(1, .Relaxed) }
+                        stopped_at.store(
+                            (clock.now().since(start) ?? Duration.ZERO).as_millis() -% 30,
+                            .Relaxed,
+                        )
+                    })
+                    fiber.sleep(ms(55))
+                    g.cancel()
+                })
+            })
+            t.join()
+            s.close()
+        },
+        Err(_) => {},
+    }
+    let inline = Atomic(u32).init(0)
+    fiber.scope(heap.page(), fn |&inline| (g) {
+        for _ in 0..3 { g.spawn(fn |&inline| () { _ = inline.fetch_add(1, .Relaxed) }) }
+    })
+    let (finished, ticked, at, ran) = (
+        order.into_inner(),
+        ticks.into_inner(),
+        stopped_at.into_inner(),
+        inline.into_inner(),
+    )
+    out.println("finish order {}", finished)?
+    out.println("ticker: {} ticks, then cancelled at {} ms", ticked, at)?
+    out.println("off the fibers: {} ran inline", ran)?
+    Ok()
+}

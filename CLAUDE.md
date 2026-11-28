@@ -40,7 +40,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 | a pattern; a lane's changes; a file at a revision | `./x grep REGEX [paths] [--at] [--rev REF]`, `-e A -e B`; `./x changed [BASE] [paths] [--diff [-k PAT]]` |
 | docs, decisions, lists | `./x doc NAME [heading]`, `--items`; `./x d D-NNNN`, `./x d -k PAT` |
 | build, test, long output | `./x q check\|dev\|test <mods>`, `./x q -- <cmd>`, `./x q --last`; `./x check FILE` (1 s, that file only) |
-| one file's test blocks | `./x q test std.NAME` or `charmc/src/DIR/NAME.charmi` |
+| one file's test blocks | `./x q test std.NAME`, `charmc/src/DIR/NAME.charmi` or `pkg/P/src/NAME.charmi` (`pkg.P.NAME`) |
 | a probe program | `./x try [run\|check\|test] <<'EOF' ... EOF` |
 | an edit | `./x sub FILE OLD NEW` (checked); several, a rename, edit-then-check: `./x py -c <<'EOF'`; a larger block: the edit tool |
 | a gate log | `./x why <lane>` |
@@ -91,7 +91,9 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 - **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`.  A lane that touches
   nothing charmc compiles (charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml, charmc's std modules) is `fast`: it
   is merged onto the trunk, runs preflight and its tests, and lands alone; master-ci reverts it if it breaks the
-  trunk.  Others are `gated`: batches of up to 4 run the full gate.  A conflict, a red check or a revert puts the
+  trunk.  One whose charmc change is confined to diagnostics, lsp, fmt, tools, CLI or tests code (or is a small
+  sema change; the table is in `tools/coord/lane_class.py`, decided from the diff) is `optimistic`: the same, plus
+  `./ci.sh --quick --affected`.  Others are `gated`: batches of up to 4 run the full gate.  A conflict, a red check or a revert puts the
   lane in `needs-author` (`./x queue list`, `./x why queue`): fix, rebase, push, and it is retried.  Never amend or
   edit a branch that is in the queue; a follow-up is a new `./x queue add`.
 - **Kill only processes you started.**  Never `pkill -f`; never a gate you do not own.
@@ -100,6 +102,9 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   extension, a lane you merged).  "Recorded in the backlog", "pre-existing" and "another lane's" are not outcomes.
   Only a pervasive bug needing a large change goes to `tests/backlog/` (minimal repro) and `docs/backlog.md`.  A
   limitation a planned slice owns is not a bug, but name the slice.
+- **Verify "can't" claims.**  "The language has no Y", "X isn't possible": probe it with `./x try` or cite
+  `docs/spec` / `./x d D-NNNN` before the claim shapes an API or a report.  A failing probe is evidence, a guess is
+  not (e.g. a leading `comptime T: type` is inferred from a later param typed `T`: 06-comptime.md:56, D-1833).
 - **Readable code.**  Extract the shared part instead of copying a function; name magic indices and slots; no
   throwaway names (`s3`, `z5`); a repeated two-line pattern gets a helper.  Reviewers report an unreadable function.
 - **No wall-clock tests.**  No assertions on measured durations, no `sleep` to wait for another process, no

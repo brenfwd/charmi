@@ -10,10 +10,14 @@
 #
 # GREEN: the tag `green` moves to the commit (pushed to origin, `git push -f origin green`); checkpoint-N tags and
 # wasm seed refreshes (docs/bootstrap.md) are cut only from green commits.
-# RED: the run bisects between `green` and the red commit, newest first along the first parents, running only the
-# failing stages (`./ci.sh --only=...`, `./ci.sh --bootstrap`), at most CHARMI_BISECT_STEPS (8) commits; the first
-# commit after the newest passing one is the culprit, written to ~/.cache/charmi-tmp/master-ci/culprit as
-# `<sha> <lane-or-author> <stage> <first failing test>`.  It is then fixed or reverted at once.
+# RED: `latest` says `<sha> RED <stages>` at once, then the run bisects between `green` and the red commit, newest
+# first along the first parents, with only the cheapest failing stage (`./ci.sh --only=...`; the bootstrap only when it
+# is the only failure), at most CHARMI_BISECT_STEPS (8) commits; the first commit after the newest passing one is the
+# culprit, written to ~/.cache/charmi-tmp/master-ci/culprit as `<sha> <lane-or-author> <stage> <first failing test>`.
+# The other failing stages are confirmed once at the culprit's parent.  It is then fixed or reverted at once.
+# The bisect ends without a culprit (bisect_stop, checked at each step and every 60 s inside one) when a fix lane is
+# queued (`masterci-fix-<sha prefix>` or `queue add --fixes-master-ci SHA`), master is GREEN again, or a newer master
+# has no verdict yet (it runs first; at most MASTER_CI_DEFER_MAX=2 times in a row).
 #
 # GREEN by gate (no redundant run): the integration train (./x queue) records, in $CHARMI_QUEUE_DIR/gated/<tree>, each
 # tree its full gate passed (the gated commit, then the gate's summary).  A new master whose tree is one of those is
@@ -50,9 +54,11 @@
 # audit chain it replaced was retired with the chain itself: the wasm seed is the only seed, docs/bootstrap.md.)
 #
 # The gate slots (gate.lock; gate-smoke.lock, which only smoke gates take besides gate.lock; a full gate holds both):
-# a run yields to the lanes -- it takes both slots only when no gate.sh is running or waiting and the merge queue
-# is empty (queue_waiting) -- and a bisect yields, at each step boundary,
-# only to full gates and the queue (it goes ahead of waiting smoke gates; one run at a time, run.lock).
+# a full run takes neither: it shares the machine with the gates at low priority (CPU/IO weight 20, CHARMI_CI_JOBS=4,
+# CHARMC_SLOT_RESERVE=2 charmc-slot slots left free) and is serialized by run.lock alone (one run at a time).  A
+# bisect takes both slots, only when no gate.sh is running or waiting and the merge queue is empty (queue_waiting),
+# and yields at each step boundary only to full gates and the queue (it goes ahead of waiting smoke gates).  Its
+# steps run at CPU/IO weight 1 with 2 jobs, each in a scope unit of its own (stopped as a whole by a mid-step stop).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
 # Environment: CHARMI_CI_REMOTE (default empty: every stage runs here), CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
@@ -136,24 +142,30 @@ MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-21600}
 queue_waiting() {
     [ -e "$O/wanted" ] && return 1
     q=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
-    # a fast lane (`"path": "fast"`) takes no gate slot: its checks are preflight and its tests (fast_lane.py)
-    [ -n "$(grep -L '"path": "fast"' "$q"/pending/*.json "$q"/train/*.json 2>/dev/null)" ] || return 1
+    # a fast or optimistic lane (`"path": "fast"|"optimistic"`) takes no gate slot: master-ci is its gate (fast_lane.py)
+    [ -n "$(grep -L -e '"path": "fast"' -e '"path": "optimistic"' "$q"/pending/*.json "$q"/train/*.json 2>/dev/null)" ] || return 1
     [ -f "$O/latest" ] || return 0
     age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || stat -f %m "$O/latest" 2>/dev/null || echo 0) ))  # GNU, then BSD stat
     [ "$age" -lt "$MASTER_CI_MAX_YIELD" ]
 }
-# take_slots MODE: both gate slots.  A full run (MODE run) is the safety net for fast-path landings, so it must not
-# starve (2026-11-25: 4 h waiting, no verdict for 8+ masters).  It touches "$O/waiting" while it waits, and gate.sh
-# starts no gate while that is fresh (tools/coord/gate.sh): the gates under way finish, the next one holds off, and
-# the run takes the slots.  It ignores queue_waiting and gate.sh processes still waiting for their own lock
-# (blocking): only the locks held count.  A bisect step keeps yielding to both.
+# take_slots MODE: a bisect takes both gate slots (it runs ci.sh --only on a worktree, one stage set at a time) and
+# yields to the lanes as above.  A full run (MODE run) takes none: it is serialized by run.lock only and shares the
+# machine with the queue's gates at low priority (MASTER_CI_CPU_WEIGHT, fewer jobs, fewer charmc-slot slots; below).
+# 2026-11-27: holding gate.lock for the 50-70 min full tier made a fast gate wait 45+ min.  It is the safety net for
+# fast-path landings, so it still must not starve (2026-11-25: 4 h waiting): it never waits for anything.
+# (no command substitution: the flocks must stay in this shell) With SHA (the red master a bisect is for) the wait ends,
+# returning 1 with SLOT_NOTE set, once SHA is superseded (superseded: a fix is queued, a newer master waits for its
+# run, master is GREEN) or after MASTER_CI_SLOT_WAIT_MAX seconds (2026-11-27: 3.5 h waiting for an idle queue while
+# the fixed masters were never run).  The caller then skips the bisect; the newest master runs next (`exec "$0"`).
+SLOT_WAIT_MAX=${MASTER_CI_SLOT_WAIT_MAX:-1800}
+SLOT_NOTE=""
 take_slots() {
+    [ "$1" = run ] && return 0
     exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
+    waited=0
     while :; do
-        [ "$1" = run ] && touch "$O/waiting"
-        if { [ "$1" = run ] || { [ -z "$(blocking "$1")" ] && ! queue_waiting; }; } && flock -n 9; then
+        if [ -z "$(blocking "$1")" ] && ! queue_waiting && flock -n 9; then
             if flock -n 6; then
-                if [ "$1" = run ]; then rm -f "$O/waiting"; return 0; fi
                 # a bisect: a lane that started waiting just now goes first
                 [ -z "$(blocking "$1")" ] && return 0
                 flock -u 6
@@ -161,11 +173,14 @@ take_slots() {
             flock -u 9
         fi
         sleep 30
-        # masters that land meanwhile get their by-gate verdicts while this run waits
-        [ "$1" = run ] && { next=$(newest) && record_if_gated "$next"; }
+        waited=$((waited + 30))
+        [ -n "$2" ] || continue
+        SLOT_NOTE=$(superseded "$2"); [ $? -eq 1 ] || return 1
+        SLOT_NOTE=""
+        [ "$waited" -lt "$SLOT_WAIT_MAX" ] || { SLOT_NOTE="no idle queue after $waited s"; return 1; }
     done
 }
-release_slots() { flock -u 6; flock -u 9; }
+release_slots() { flock -u 6 2>/dev/null; flock -u 9 2>/dev/null; return 0; }
 # yield_between_steps: at a bisect step boundary, hand the slots to a waiting full gate (a lane's or the train's) or a
 # busy queue and take them back once it is done (2026-11-24: one bisect held them 2 h 50 m against the train's gate).
 yield_between_steps() {
@@ -175,16 +190,56 @@ yield_between_steps() {
     fi
 }
 
+# fix_queued SHA: a lane that fixes SHA is queued (pending, train or gating): `masterci-fix-HEX[-...]` by name (HEX a
+# prefix of SHA, 4+ hex digits) or `add --fixes-master-ci SHA` (the entry's "fixes").  Prints the lane.
+fix_queued() {
+    for f in "$QUEUE"/pending/*.json "$QUEUE"/train/*.json "$QUEUE"/gating/*.json; do
+        [ -f "$f" ] || continue
+        lane=$(sed -n 's/^ *"lane": "\([^"]*\)".*/\1/p' "$f" | head -1)
+        by_name=$(echo "$lane" | sed -n 's/^masterci-fix-\([0-9a-f]\{4,\}\)\($\|-.*\)/\1/p')
+        by_field=$(sed -n 's/^ *"fixes": "\([0-9a-f]\{4,\}\)".*/\1/p' "$f" | head -1)
+        for hex in $by_name $by_field; do
+            case "$1" in "$hex"*) echo "$lane"; return 0 ;; esac
+        done
+    done
+    return 1
+}
+# superseded SHA: why a bisect of SHA is useless, printed.  Returns 0 for a fix queued (it lands first) or master GREEN
+# again, 2 for a newer master without a verdict (it runs first and its bisect covers the range), 1 for nothing.
+superseded() {
+    if lane=$(fix_queued "$1"); then echo "fix queued ($lane)"; return 0; fi
+    next=$(newest) && record_if_gated "$next" > /dev/null || return 1
+    [ "$next" != "$1" ] || return 1
+    if grep -q " GREEN$" "$O/$next.out" 2>/dev/null; then echo "master is GREEN again at $next"; return 0; fi
+    [ ! -e "$O/$next.out" ] || return 1
+    echo "newer master $(echo "$next" | cut -c1-9): running it first"
+    return 2
+}
+# bisect_stop SHA: prints why the bisect of SHA should end and returns 0, or returns 1: superseded, but a newer master
+# defers it at most MASTER_CI_DEFER_MAX times in a row (`deferred`) so a master that moves every hour cannot prevent
+# every bisect.
+BISECT_DEFER_MAX=${MASTER_CI_DEFER_MAX:-2}
+bisect_stop() {
+    reason=$(superseded "$1"); rc=$?
+    case $rc in
+        0) echo "stopped: $reason"; return 0 ;;
+        2) n=$(cat "$O/deferred" 2>/dev/null || echo 0)
+           [ "$n" -lt "$BISECT_DEFER_MAX" ] || return 1
+           echo $((n + 1)) > "$O/deferred"
+           echo "stopped: $reason"; return 0 ;;
+    esac
+    return 1
+}
+
 trap 'rm -f "$O/running" "$O/waiting"' EXIT
-t_wait=$(date +%s)
-take_slots run
-rm -f "$O/wanted"
-# Pushes that landed while this run waited coalesce into it.
+# The slots are taken only around the heavy stages (2026-11-25: one run held both for 100+ minutes while the gated
+# queue waited, 50 of them in preflight): the checkout, the HEAD build and the vendored libraries run first,
+# unslotted and niced, and cost the lanes only their CPU share.
 sha=$(newest) || { echo "master-ci: git fetch failed"; exit 1; }
 record_if_gated "$sha"
-skip_run "$sha" && { release_slots; exit 0; }
+skip_run "$sha" && exit 0
 echo "$sha $(date -u +%FT%TZ)" > "$O/running"
-echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
+echo "master-ci: $sha"
 
 if [ ! -d "$W/.git" ] && [ ! -f "$W/.git" ]; then
     git -C "$R" worktree add -q --detach "$W" "$sha" || exit 1
@@ -193,7 +248,13 @@ cd "$W" || exit 1
 
 # 6, below the gates' 8: master-ci runs every stage (the gates only the affected ones), and its 8G main scope
 # OOM-killed charmc at 12 jobs (2026-11-15) and again at 8 (b2228a79b, 2026-11-16: a false RED in corpus and lsp).
-export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-6}
+export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-4}
+# Low priority: the run shares the machine with the queue's gates (weights 100 and up, tools/coord/lib.sh), gives them
+# the CPU and disk under contention, and leaves them charmc build slots (tools/coord/charmc-slot) and job slots
+# (tests/slots.py: no `gate` class here).  ci.sh's own scope reuse inherits these weights.
+MASTER_CI_CPU_WEIGHT=${MASTER_CI_CPU_WEIGHT:-20}
+export CHARMI_CPU_WEIGHT=$MASTER_CI_CPU_WEIGHT CHARMI_IO_WEIGHT=$MASTER_CI_CPU_WEIGHT
+export CHARMC_SLOT_RESERVE=${CHARMC_SLOT_RESERVE:-2}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 # ci.sh's work files go to disk, not the /tmp tmpfs (per-user quota; EDQUOT on 080eb0a0b): as in gate.sh.
 export TMPDIR=${CHARMI_CI_TMPDIR:-$HOME/.cache/charmi-tmp/ci}
@@ -201,14 +262,14 @@ mkdir -p "$TMPDIR"
 # Every stage runs here by default (no Mac offload); CHARMI_CI_REMOTE=HOST:STAGE,... opts back in.
 # The performance stage waits for load < 6 below instead.
 export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
-SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=100 -p IOWeight=100 --"
+SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=$MASTER_CI_CPU_WEIGHT -p IOWeight=$MASTER_CI_CPU_WEIGHT --"
 
 # checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
 checkout() {
     git reset -q --hard "$1" && git clean -q -fd || return 1
     uv sync -q > /dev/null 2>&1 || return 1
     # shellcheck disable=SC2086
-    "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
+    nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
 }
 
 # interp_audit SHA: once a UTC day, stage 0 through the C wasm interpreter (above).
@@ -234,17 +295,103 @@ publish_vsix() {
     cp -f "$vsix" "$O/$1.vsix" && cp -f "$vsix" "$O/charmi-latest.vsix.tmp" && mv -f "$O/charmi-latest.vsix.tmp" "$O/charmi-latest.vsix"
 }
 
+# stage_of LABEL: the ci.sh stage a row of its table belongs to (tools/affected.py --stage-of).
+stage_of() { python3 -I tools/affected.py --stage-of "$1" | sed 's/^charmc_build$/charmc/'; }
+
 # failing LOG: the failing rows of ci.sh's table in LOG, as its stage names.
 failing() {
-    # (the labels' stage names come from ci.sh itself: tools/affected.py --stage-of)
     sed -n '/^ci.sh stage/,$p' "$1" | grep ' FAIL ' | sed 's/^  //; s/ *FAIL .*//' | while read -r label; do
-        python3 -I tools/affected.py --stage-of "$label"
-    done | sed 's/^charmc_build$/charmc/' | sort -u | tr '\n' ' '
+        stage_of "$label"
+    done | sort -u | tr '\n' ' '
+}
+
+# stage_costs LOG: `<stage> <seconds>` per failing row of ci.sh's table in LOG, cheapest first.
+stage_costs() {
+    sed -n '/^ci.sh stage/,$p' "$1" | grep ' FAIL ' | sed 's/^  //' | while read -r row; do
+        echo "$(stage_of "$(echo "$row" | sed 's/ *FAIL .*//')") $(echo "$row" | awk '{print $NF}')"
+    done | sort -k2 -n
+}
+
+# cheapest_stage COSTS STAGES: the cheapest of STAGES (words) that COSTS (stage_costs' output) names ("" when none).
+cheapest_stage() {
+    echo "$1" | while read -r stage _; do
+        case " $2 " in *" $stage "*) echo "$stage"; break ;; esac
+    done
 }
 
 # first_test LOG: the first failing test or case a log names.
 first_test() {
     grep -m1 -E '^(FAIL|ERROR)(:| )' "$1" 2>/dev/null | sed -E 's/^(FAIL|ERROR):? +//' | awk '{print $1}'
+}
+
+# The bisect's steps run at the lowest weights and 2 jobs (a step is a build and a test run beside the train's gates),
+# each in a scope unit of its own so that step_run can stop it whole (killing systemd-run alone leaves ci.sh's jobs).
+BISECT_WEIGHT=${MASTER_CI_BISECT_WEIGHT:-1}
+BISECT_UNIT=charmi-masterci-step-$$
+BISECT_SCOPE="systemd-run --user --scope -q --unit=$BISECT_UNIT --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=$BISECT_WEIGHT -p IOWeight=$BISECT_WEIGHT --"
+BISECT_ENV="CHARMI_CI_JOBS=2 CHARMI_TEST_JOBS=2 CHARMI_CPU_WEIGHT=$BISECT_WEIGHT CHARMI_IO_WEIGHT=$BISECT_WEIGHT"
+
+# step_run CMD...: CMD in the background; every 60 s bisect_stop decides whether it is still worth finishing.  Returns
+# CMD's status, or 125 (stopped: bisect_note set, the scope stopped) when it is not.
+step_run() {
+    "$@" &
+    spid=$!
+    waited=0
+    while kill -0 "$spid" 2>/dev/null; do
+        sleep 5
+        waited=$((waited + 5))
+        [ "$waited" -ge 60 ] || continue
+        waited=0
+        if reason=$(bisect_stop "$sha"); then
+            bisect_note=$reason
+            echo "bisect: stopped mid-step at $c: $reason"
+            systemctl --user stop "$BISECT_UNIT.scope" 2>/dev/null
+            wait "$spid" 2>/dev/null
+            return 125
+        fi
+    done
+    wait "$spid"
+}
+
+# bisect_check COMMIT STAGES BS LOG: the failing ci STAGES (and the bootstrap when BS) at COMMIT.  0 passes, 1 fails
+# (or the HEAD build did), 2 stopped.
+bisect_check() {
+    if ! checkout "$1"; then echo "the HEAD build failed" > "$4"; return 1; fi
+    : > "$4"
+    if [ -n "$2" ]; then
+        # shellcheck disable=SC2086
+        step_run env $BISECT_ENV $BISECT_SCOPE timeout 7200 ./ci.sh "--only=$(echo $2 | tr ' ' ',')" >> "$4" 2>&1
+        rc=$?
+        [ "$rc" -ne 125 ] || return 2
+        [ "$rc" -eq 0 ] || return 1
+    fi
+    if [ -n "$3" ]; then
+        # shellcheck disable=SC2086
+        step_run env $BISECT_ENV $BISECT_SCOPE timeout 7200 ./ci.sh --bootstrap >> "$4" 2>&1
+        rc=$?
+        [ "$rc" -ne 125 ] || return 2
+        [ "$rc" -eq 0 ] || return 1
+    fi
+    return 0
+}
+
+# bisect_walk TOP STAGES BS: TOP is known to fail; walks the first-parent commits between `green` (GOOD) and TOP,
+# newest first, to the first failing one after a passing one: culprit.  steps and the cap are shared; `stopped`
+# is set when bisect_stop ended the walk.
+bisect_walk() {
+    culprit=$1
+    for c in $(git -C "$R" rev-list --first-parent "$good..$1" | tail -n +2); do
+        [ "$steps" -ge "$STEPS" ] && { bisect_note="stopped after $STEPS steps"; break; }
+        [ "$steps" -eq 0 ] || yield_between_steps
+        if reason=$(bisect_stop "$sha"); then bisect_note=$reason; stopped=1; break; fi
+        steps=$((steps + 1))
+        bisect_check "$c" "$2" "$3" "$O/$sha.bisect-$c.log"
+        rc=$?
+        echo "bisect: $c $([ $rc = 0 ] && echo passes || echo fails)"
+        [ "$rc" -ne 2 ] || { stopped=1; break; }
+        [ "$rc" -eq 0 ] && break
+        culprit=$c
+    done
 }
 
 t0=$(date +%s)
@@ -256,13 +403,19 @@ else
     # The vendored libraries first (ci.sh does it too; here once, before its two concurrent runs).
     # shellcheck disable=SC2086
     for vt in host wasm32-wasi; do
-        $SCOPE timeout 7200 uv run --group libcbuild python tools/vendored.py --targets "$vt" >> "$O/$sha.vendored.log" 2>&1 || true
+        nice -n 10 $SCOPE timeout 7200 uv run --group libcbuild python tools/vendored.py --targets "$vt" >> "$O/$sha.vendored.log" 2>&1 || true
     done
+    # The heavy stages: both slots, from here to release_slots.  The tree passed preflight at its gate or fast-lane
+    # landing, so ci.sh skips it (--no-preflight; it took 3086 s under load on c36d12068 and finds nothing on master).
+    t_wait=$(date +%s)
+    take_slots run
+    rm -f "$O/wanted"
+    echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
     # shellcheck disable=SC2086
-    CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --bootstrap > "$O/$sha.bs.log" 2>&1 &
+    CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1 &
     bpid=$!
     # shellcheck disable=SC2086
-    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout 7200 ./ci.sh > "$O/$sha.main.log" 2>&1
+    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout 7200 ./ci.sh --no-preflight > "$O/$sha.main.log" 2>&1
     a=$?
     wait $bpid
     b=$?
@@ -302,6 +455,9 @@ fi
 release_slots
 fail=$(echo $fail)
 date -u +%F > "$O/full.day"
+# A RED verdict is `latest` at once, not after the bisect (hours): queue_waiting's age and `./x st` see it.  Not
+# <sha>.out: skip_run keys on that, and a bisect that is killed must run again.
+[ -z "$fail" ] || { echo "$sha RED $fail" > "$O/latest"; echo "master-ci: $sha RED $fail: verdict written"; }
 
 bisect_note=""
 vsix_note=""
@@ -328,45 +484,60 @@ else
         bisect_note="${ci_note:-only the HEAD build or the interpreter audit failed}: no bisect"
     else
         [ -z "$ci_note" ] || bisect_note="$ci_note; the bisect covers the other failures only"
-        take_slots bisect
+        if ! take_slots bisect "$sha"; then
+            bisect_note="no bisect: $SLOT_NOTE; the newest master runs next"
+            echo "master-ci: $bisect_note"
+        else
         echo "$sha bisect $(date -u +%FT%TZ)" > "$O/running"
-        culprit=$sha
         steps=0
-        for c in $(git -C "$R" rev-list --first-parent "$good..$sha" | tail -n +2); do
-            [ "$steps" -ge "$STEPS" ] && { bisect_note="stopped after $STEPS steps"; break; }
-            [ "$steps" -eq 0 ] || yield_between_steps
-            # master moved on to a GREEN commit meanwhile: the culprit is fixed, more steps only hold the slots
-            if next=$(newest) && record_if_gated "$next" > /dev/null && [ "$next" != "$sha" ] \
-                    && grep -q " GREEN$" "$O/$next.out" 2>/dev/null; then
-                bisect_note="stopped: master is GREEN again at $next"; break
-            fi
+        stopped=""
+        # Only the cheapest failing ci stage bisects (2676fa4b4: `std` 28 s, not seven stages and the bootstrap, ~50 min
+        # a step); the other failures are confirmed once at the culprit's parent, and the walk goes on from there when
+        # they still fail.  The bootstrap bisects alone only when it is the only failure.
+        costs=$(stage_costs "$O/$sha.main.log")  # now: stage_of needs this tree's tools/, the walk checks out older ones
+        by=$(cheapest_stage "$costs" "$ci_stages")
+        if [ -n "$by" ]; then
+            rest=$(echo " $ci_stages " | sed "s/ $by / /" | xargs)
+            rest_bs=$bs
+            walk_bs=""
+            echo "bisect: by $by ($(echo "$costs" | awk -v s="$by" '$1 == s {print $2; exit}') s); others: ${rest:-none}${rest_bs:+ bootstrap}"
+        else
+            by=$ci_stages; rest=""; rest_bs=""; walk_bs=$bs
+        fi
+        top=$sha
+        while :; do
+            bisect_walk "$top" "$by" "$walk_bs"
+            [ -z "$stopped" ] && [ -n "$rest$rest_bs" ] && [ "$steps" -lt "$STEPS" ] || break
+            parent=$(git -C "$R" rev-parse -q --verify "$culprit^") && [ "$parent" != "$good" ] || break
             steps=$((steps + 1))
-            log=$O/$sha.bisect-$c.log
-            ok=1
-            if ! checkout "$c"; then
-                ok=0; echo "the HEAD build failed" > "$log"
-            else
-                if [ -n "$ci_stages" ]; then
-                    # shellcheck disable=SC2086
-                    $SCOPE timeout 7200 ./ci.sh "--only=$(echo $ci_stages | tr ' ' ',')" > "$log" 2>&1 || ok=0
-                fi
-                if [ -n "$bs" ]; then
-                    # shellcheck disable=SC2086
-                    CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --bootstrap >> "$log" 2>&1 || ok=0
-                fi
+            c=$parent
+            bisect_check "$parent" "$rest" "$rest_bs" "$O/$sha.bisect-$parent.log"
+            rc=$?
+            echo "bisect: confirm ${rest}${rest_bs:+ bootstrap} at $(echo "$parent" | cut -c1-9): $([ $rc = 0 ] && echo passes || echo fails)"
+            [ "$rc" -ne 2 ] || { stopped=1; break; }
+            if [ "$rc" -eq 0 ]; then
+                bisect_note="${bisect_note:+$bisect_note; }other stages pass at $(echo "$parent" | cut -c1-9): same culprit assumed"
+                break
             fi
-            echo "bisect: $c $([ $ok = 1 ] && echo passes || echo fails)"
-            [ "$ok" = 1 ] && break
-            culprit=$c
+            top=$parent
+            by=$(cheapest_stage "$costs" "$rest")
+            if [ -n "$by" ]; then rest=$(echo " $rest " | sed "s/ $by / /" | xargs); walk_bs=""
+            else by=$rest; rest=""; walk_bs=$rest_bs; rest_bs=""; fi
         done
+        # a stopped bisect names no culprit: the range is not narrowed (a revert needs one)
+        [ -z "$stopped" ] || culprit=""
+        [ -n "$stopped" ] || rm -f "$O/deferred"
         release_slots
         cl=$O/$sha.main.log
         [ "$culprit" = "$sha" ] || cl=$O/$sha.bisect-$culprit.log
-        subject=$(git -C "$R" log -1 --format=%s "$culprit")
-        who=$(echo "$subject" | sed -n 's/^\([A-Za-z0-9 ._-]\{1,24\}\):.*/\1/p' | tr ' ' '-')
-        [ -n "$who" ] || who=$(git -C "$R" log -1 --format=%an "$culprit" | tr ' ' '-')
-        stage=$(echo "$fail" | awk '{print $1}')
-        echo "$culprit $who $stage $(first_test "$cl")" > "$O/culprit"
+        if [ -n "$culprit" ]; then
+            subject=$(git -C "$R" log -1 --format=%s "$culprit")
+            who=$(echo "$subject" | sed -n 's/^\([A-Za-z0-9 ._-]\{1,24\}\):.*/\1/p' | tr ' ' '-')
+            [ -n "$who" ] || who=$(git -C "$R" log -1 --format=%an "$culprit" | tr ' ' '-')
+            stage=$(echo "$fail" | awk '{print $1}')
+            echo "$culprit $who $stage $(first_test "$cl")" > "$O/culprit"
+        fi
+        fi
     fi
     line="$sha RED $fail${culprit:+ culprit $culprit}"
 fi

@@ -77,6 +77,7 @@ Run on the mid-level IR (section 8), after monomorphization. For each function, 
       stage.clear()          // fine: `put` promises not to keep `bytes`
   }
   ```
+- **Borrows are of place paths** (decision loan-field-paths).  A borrow is of a place: a variable, or a path into it (`p.hits`, `o.p.hits`, `(*s).x`, `xs[i]`).  Two borrows conflict only when one path is a prefix of the other, so `&mut p.hits` and `&mut p.misses` are live at once (also through a reference parameter, and in two threads of one scope), while `&mut p` or a second `&mut p.hits` beside `&mut p.hits` is `B0001`.  `for x in &mut xs` over an array borrows, each iteration, only that iteration's element: element references of different iterations may be in use at once, so a scope may give each element to its own thread (`for x in &mut xs { g.spawn(fn |x| () { *x *%= 2 }) }`); the loop run again (an outer loop), or a use of `xs` while a thread holds an element, is `B0001`.  Inside a closure's body, what it reads from one capture holds that capture's loan, not the whole environment's (Rust 2021's per-field closure captures): a scope's thread is checked by the captures it takes (7.4).
 - **Constant borrows are static** (decision const-ref-promotion): a shared borrow of a constant expression -- a literal, a constant, or a tuple, array, struct literal or enum case of those -- is the address of one read-only static that lives as long as the program, so it may be returned or stored: `fn name(k: usize) &[]u8 { TAB.get(k) ?? &"" }`, `fn five() &i64 { &5 }`.  `&mut 5`, a computed value (`&(n + 1)`, `&f()`), a linear type and a type with interior mutability stay temporaries (`B0102` when returned).  A constant of a type updated through shared references (`metrics.Counter`, a struct, array or option holding one) is `T0507` (decision const-interior-mut): every use borrows its one read-only static, so make the value at run time and pass `&g`.
 - Error codes `B0001` (use while mutably borrowed), `B0002` (move while borrowed), `B0101` (borrow outlives value), `B0102` (returned reference not derived from parameter), `B0103` (a body breaks a `@noescape` promise), `T0706` (a misplaced `@noescape` / `@escapes`).
 
@@ -138,6 +139,17 @@ fn configure(fs: &Fs, a: Allocator) !Config {
 `errdefer <call>` (one call, not a block) runs its call only at the **error exits** of its scope that come after it: a `?` or `try` that propagates, a `return Err(..)` (also `x ?? return Err(e)`), and `return None` in a `?T` function. The normal end of the scope, `break`, `continue`, and a `return` of any other value skip it; it is allowed only in a function returning `E!T`, `!T` or `?T`. It names values and is disarmed exactly as a `defer <call>` is. Since a `defer <call>` is disarmed where its value is handed on, `errdefer` is needed only for cleanup that must not run on success (rolling back a partial write, say).
 
 Defers (both forms) and errdefers run together, innermost scope first and in reverse order of declaration.
+
+A struct, tuple or array literal (and the fields of `std.meta.build`), and a call's arguments, release the linear operands already evaluated when a later operand leaves early: a `?` that propagates, a `return`, or a `break` / `continue` out of the literal. They are released in reverse order with their type's release method (the `@release` method, else `deinit`, written or derived, else a `fn name(self: Self) void` method), exactly as if each were bound with `let` and followed by `defer x.m()`; the path that builds the literal releases nothing. A linear operand whose type has no such method is `L0001` at that operand, labelling the later exit (decisions operand-release):
+
+```
+fn export(d: &Db, a: Allocator) !Export {
+    Ok(Export { items: d.query_as(Item, a, ITEMS)?, products: d.query_as(Product, a, PRODUCTS)? })
+    // the second `?` releases `items`
+}
+```
+
+A call's arguments are operands in the same sense, in evaluation order: a method call's receiver first, then its arguments; an indirect, closure or `dyn` view call's callee or view first. In `send(open(1)?, open(2)?)` a failing `open(2)?` releases the first connection; with no release method the error reads "linear argument of type `T` leaks if a later one leaves early".
 
 ### 4.7 Linearity and errors
 

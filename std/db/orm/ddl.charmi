@@ -1,0 +1,170 @@
+// std.db.orm.ddl: DDL generation from schema structs (`tables_sql`, `table_ddl`, `views_sql`, `create_sql`).
+
+import std.db.orm
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Schema
+import std.db.orm.json_param
+import std.db.orm.parse
+import std.db.sql.dialect.Dialect
+import std.db.sql.lex
+import std.db.sql.sqlite
+import std.meta.annotation
+import std.meta.list
+import std.meta.text
+
+fn sql_type(comptime k: Kind) []u8 {
+    match k {
+        .Int | .Bool => "INTEGER",
+        .Real => "REAL",
+        .Blob => "BLOB",
+        _ => "TEXT",
+    }
+}
+
+fn collation_sql(comptime c: orm.Collation) []u8 {
+    match c {
+        .Binary => "BINARY",
+        .Nocase => "NOCASE",
+        .Rtrim => "RTRIM",
+    }
+}
+
+/// An `INTEGER PRIMARY KEY` is SQLite's rowid, which is never NULL: written without `NOT NULL` so
+/// `pragma_table_info` matches hand-written DDL.
+fn is_rowid(comptime col: core.Column) bool { col.primary and sql_type(col.kind) == "INTEGER" }
+
+/// A column's definition, from the annotations of the field `col.name` of the row struct `T`.
+pub fn column_sql(comptime T: type, comptime col: core.Column) []u8 {
+    comptime {
+        var out = core.cat(core.quoted(col.name), " ", sql_type(col.kind))
+        if col.primary { out = text.concat(out, " PRIMARY KEY") }
+        if not col.nullable and not is_rowid(col) { out = text.concat(out, " NOT NULL") }
+        if col.unique { out = text.concat(out, " UNIQUE") }
+        if annotation.of_field(T, col.name, orm.default) is Some(d) {
+            out = core.cat(out, " DEFAULT (", text.concat(d.sql, ")"))
+        }
+        if annotation.of_field(T, col.name, orm.check) is Some(k) {
+            out = core.cat(out, " CHECK (", text.concat(k.sql, ")"))
+        }
+        out = text.concat(out, json_param.enum_check_sql(T, col.name))
+        if annotation.of_field(T, col.name, orm.references) is Some(r) {
+            out = core.cat(out, " REFERENCES ", core.quoted(r.table))
+            if r.column is Some(rc) { out = core.cat(out, " (", text.concat(core.quoted(rc), ")")) }
+            if r.on_delete is Some(od) { out = core.cat(out, " ON DELETE ", od) }
+        }
+        out
+    }
+}
+
+/// The `CREATE INDEX` an `@orm.index` field of `T` asks for on table `table` ("" for none).
+pub fn index_sql(comptime table: []u8, comptime T: type, comptime column: []u8) []u8 {
+    comptime {
+        if annotation.of_field(T, column, orm.index) is Some(ix) {
+            var key = core.quoted(column)
+            if ix.collate is Some(c) { key = core.cat(key, " COLLATE ", collation_sql(c)) }
+            core.cat(
+                core.cat(
+                    "CREATE INDEX IF NOT EXISTS ",
+                    core.quoted(ix.name ?? core.cat(table, ".", column)),
+                    " ON ",
+                ),
+                core.quoted(table),
+                core.cat(" (", key, ");"),
+            )
+        } else {
+            ""
+        }
+    }
+}
+
+/// `CREATE TABLE IF NOT EXISTS name (..)` and its indexes, for rows `T` whose columns are `cols`.
+pub fn row_table_sql(comptime name: []u8, comptime T: type, comptime cols: []core.Column) []u8 {
+    comptime {
+        var out = core.cat("CREATE TABLE IF NOT EXISTS ", core.quoted(name), " (")
+        var indexes: []u8 = ""
+        for (i, col) in cols.enumerate() {
+            if i > 0 { out = text.concat(out, ", ") }
+            out = text.concat(out, column_sql(T, col))
+            indexes = text.concat(indexes, index_sql(name, T, col.name))
+        }
+        core.cat(out, ");", indexes)
+    }
+}
+
+/// `CREATE TABLE IF NOT EXISTS` for table `t` of `S`, and its indexes.
+pub fn table_sql(comptime S: type, comptime s: Schema, comptime t: usize) []u8 {
+    comptime {
+        let tb = s.tables[t]
+        row_table_sql(tb.name, S.fields[t].ty, s.columns[tb.first..tb.first + tb.count])
+    }
+}
+
+/// `DROP VIEW` and `CREATE VIEW` for view `t`, checked in dialect `d`.
+pub fn view_sql_with(comptime s: Schema, comptime d: Dialect, comptime t: usize) []u8 {
+    comptime {
+        let name = core.quoted(s.tables[t].name)
+        core.cat(
+            core.cat("DROP VIEW IF EXISTS ", name, "; CREATE VIEW "),
+            name,
+            core.cat(" AS ", parse.view_sql_with(s, d, t), ";"),
+        )
+    }
+}
+
+/// `DROP VIEW` and `CREATE VIEW` for view `t`.
+pub fn view_sql(comptime s: Schema, comptime t: usize) []u8 {
+    view_sql_with(s, sqlite.DIALECT, t)
+}
+
+/// The DDL of the schema's tables or of its views, one statement group per line, in declared order.
+pub fn ddl_of(comptime S: type, comptime views: bool) []u8 {
+    comptime {
+        let s = orm.describe(S)
+        var out: []u8 = ""
+        for t in 0..s.tables.len {
+            if s.tables[t].view == views {
+                let one = if views { view_sql(s, t) } else { table_sql(S, s, t) }
+                out = core.cat(out, one, "\n")
+            }
+        }
+        out
+    }
+}
+
+/// The table `name` of `S` with its indexes, by name.
+pub fn table_ddl(comptime S: type, comptime name: []u8) []u8 {
+    comptime {
+        let s = orm.describe(S)
+        var tables = list.List([]u8).init()
+        for t in 0..s.tables.len {
+            if not s.tables[t].view {
+                if s.tables[t].name == name { return table_sql(S, s, t) }
+                tables.push(s.tables[t].name)
+            }
+        }
+        @compile_error_at(
+            @caller_span(),
+            core.cat("`", text.name(S), text.concat("` has no table `", text.concat(name, "`"))),
+            lex.did_you_mean(name, tables.as_slice()),
+        )
+    }
+}
+
+/// The DDL of the whole schema in dialect `d`, tables and views in declared order, NUL-terminated.
+pub fn create_sql_with(comptime S: type, comptime d: Dialect) []u8 {
+    comptime {
+        let s = orm.describe(S)
+        var out: []u8 = ""
+        for t in 0..s.tables.len {
+            out = text.concat(
+                out,
+                if s.tables[t].view { view_sql_with(s, d, t) } else { table_sql(S, s, t) },
+            )
+        }
+        out
+    }
+}
+
+/// The DDL of the whole schema, tables and views in declared order, NUL-terminated.
+pub fn create_sql(comptime S: type) []u8 { create_sql_with(S, sqlite.DIALECT) }
