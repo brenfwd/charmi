@@ -1,0 +1,142 @@
+// Comptime std calls over static bytes run natively in charmc
+// (sema/ct/native.charmi); the same calls over a local array run in the
+// interpreter.  Each registered function is compared both ways on a small
+// corpus at compile time, and a 1.2 MB embed shows the native path runs:
+// interpreted, crc32 and find_bytes over it would overrun the default quota
+// of 1,000,000 steps.
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+import std.collections.List
+import std.compress.inflate
+import std.hash.crc32
+import std.heap
+import std.mem
+
+const ZEROS = @embed_file("ct_native_data/zeros.bin")      // 1,199,995 zeros, "NEEDL"
+const BIN = @embed_file("embed_data/binary.bin")
+
+/// `s` copied into a local array: not static data, so calls over it run in
+/// the interpreter.
+fn local_copy(comptime N: usize, s: []u8) [N]u8 {
+    var buf: [N]u8 = [0u8] ** N
+    for i in 0..s.len { if i < N { buf[i] = s[i] } }
+    buf
+}
+
+fn crc_both(comptime N: usize, s: []u8) bool {
+    let buf = local_copy(N, s)
+    crc32.crc32(s) == crc32.crc32(&buf) and crc32.crc32_update(7, s) == crc32.crc32_update(7, &buf)
+}
+
+fn find_both(comptime N: usize, s: []u8, needle: []u8) bool {
+    let buf = local_copy(N, s)
+    mem.find_bytes(s, needle) == mem.find_bytes(&buf, needle)
+}
+
+const TAIL: []u8 = ZEROS[1199000..1200000]
+const ZEROS_DEFLATED = @embed_file("ct_native_data/zeros.deflate")   // zeros.bin, raw deflate
+const TEXT_DEFLATED = @embed_file("ct_alloc_data/text.deflate")
+
+/// A decode as one number: the bytes used, or -1 - the error.
+fn code(r: inflate.InflateError!usize) i64 {
+    match r {
+        Ok(n) => i64.try_from(n) ?? 0,
+        Err(e) => -1 - (e as i64),
+    }
+}
+
+/// `s` decoded with `limit` three ways, which must agree: native
+/// `decompress` (static bytes), interpreted `decompress` (a local copy), and
+/// native `Inflater.decompress`.
+fn inflate_both(comptime N: usize, s: []u8, limit: usize) bool {
+    let buf = local_copy(N, s)
+    var a = List(u8).init(heap.page())
+    var b = List(u8).init(heap.page())
+    var c = List(u8).init(heap.page())
+    let ra = code(inflate.decompress(s, &mut a, limit))
+    let rb = code(inflate.decompress(&buf, &mut b, limit))
+    var rc: i64 = -100
+    var rd: i64 = -200
+    var state_same = false
+    if inflate.Inflater.init(heap.page()) is Ok(d0) {
+        var d = d0
+        rc = code(d.decompress(s, &mut c, limit))  // static: native
+        var cl = List(u8).init(heap.page())
+        if inflate.Inflater.init(heap.page()) is Ok(e0) {
+            var e = e0
+            rd = code(e.decompress(&buf, &mut cl, limit))  // local: interpreted
+            // every pub getter of the decoder agrees
+            state_same = d.total_out() == e.total_out() and d.format() == e.format()
+            e.deinit()
+        }
+        cl.deinit()
+        d.deinit()
+    }
+    let same = ra == rb and
+        ra == rc and
+        ra == rd and
+        state_same and
+        a.as_slice() == b.as_slice() and
+        a.as_slice() == c.as_slice()
+    a.deinit()
+    b.deinit()
+    c.deinit()
+    same
+}
+
+/// The length and CRC-32 of the stream `s` decoded natively.
+fn inflated_crc(s: []u8) u64 {
+    var out = List(u8).init(heap.page())
+    let n = code(inflate.decompress(s, &mut out, 1 << 24))
+    let r = (out.len() as u64) << 32 | crc32.crc32(out.as_slice()) as u64
+    out.deinit()
+    if n < 0 { return 0 }
+    r
+}
+
+comptime {
+    // Differential: native (static bytes) vs interpreted (a local copy).
+    if not crc_both(0, "") { @compile_error("crc32 differs on the empty input") }
+    if not crc_both(9, "123456789") { @compile_error("crc32 differs on 123456789") }
+    if not crc_both(6, BIN) { @compile_error("crc32 differs on binary.bin") }
+    if not crc_both(1000, TAIL) { @compile_error("crc32 differs on a slice of an embed") }
+    if not find_both(9, "123456789", "456") { @compile_error("find_bytes differs (middle)") }
+    if not find_both(9, "123456789", "") { @compile_error("find_bytes differs (empty needle)") }
+    if not find_both(9, "123456789", "x") { @compile_error("find_bytes differs (absent)") }
+    if not find_both(2, "12", "123") { @compile_error("find_bytes differs (needle longer)") }
+    if not find_both(6, BIN, "\x7f\x00") { @compile_error("find_bytes differs (binary)") }
+    if not find_both(1000, TAIL, "NEEDL") { @compile_error("find_bytes differs (embed slice)") }
+    // Inflate: native vs interpreted, on streams, errors and limits.
+    if not inflate_both(50, TEXT_DEFLATED, 1 << 20) {
+        @compile_error("inflate differs on text.deflate")
+    }
+    if not inflate_both(50, TEXT_DEFLATED, 5) { @compile_error("inflate differs on a limit hit") }
+    if not inflate_both(20, TEXT_DEFLATED[0..20], 1 << 20) {
+        @compile_error("inflate differs when truncated")
+    }
+    if not inflate_both(1, "\x07", 100) { @compile_error("inflate differs on a bad block type") }
+    if not inflate_both(0, "", 100) { @compile_error("inflate differs on empty input") }
+    // Known answers (zlib.crc32).
+    if crc32.crc32("123456789") != 0xCBF43926 { @compile_error("crc32 known answer") }
+    // 1.2 MB: native within the default quota.
+    if crc32.crc32(ZEROS) != 0xec013fa3 { @compile_error("crc32 of zeros.bin") }
+    if mem.find_bytes(ZEROS, "NEEDL") != Some(1199995) { @compile_error("find in zeros.bin") }
+    // 1.2 MB inflated natively: interpreted it would overrun the quota.
+    if inflated_crc(ZEROS_DEFLATED) != (1200000 as u64) << 32 | 0xec013fa3 {
+        @compile_error("inflate of zeros.deflate")
+    }
+}
+
+const CRC: u32 = crc32.crc32(ZEROS)
+
+pub fn main() i32 {
+    // The same functions at run time agree with their comptime results.
+    let same = crc32.crc32(ZEROS) == CRC and mem.find_bytes(ZEROS, "NEEDL") == Some(1199995)
+    unsafe { printf("crc %08x same %d\n".ptr, CRC, if same { 1 } else { 0 }) }
+    0
+}
+
+// expect-output:
+// crc ec013fa3 same 1
