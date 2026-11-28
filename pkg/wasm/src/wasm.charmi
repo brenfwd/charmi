@@ -1,0 +1,204 @@
+// The `wasm` package: runs WebAssembly core modules over WAMR (std.wamr_raw, the interpreter and AOT, linked
+// statically against LLVM-libc).  This first slice holds the raw runtime's smoke tests; the typed Engine / Store /
+// Instance API is the next slice.
+
+import std.mem
+import std.testing
+import std.wamr_raw as c
+
+/// WAMR's stack for one exec env, and the error buffer of a load or an instantiate.
+const STACK_BYTES: u32 = 64 * 1024
+const ERROR_BYTES: u32 = 128
+
+extern "c" {
+    fn strlen(s: *u8) usize
+}
+
+/// The bytes of the NUL-terminated C string at `p` (without the NUL).
+fn bytes_of(p: *i8) []u8 {
+    // SAFETY: `p` is a NUL-terminated string WAMR owns; the slice ends before the NUL.
+    unsafe {
+        let b = @bit_cast(*u8, p)
+        mem.from_raw_parts(u8, b, strlen(b))
+    }
+}
+
+// (module
+//   (memory 1)
+//   (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+//   (func (export "load") (param i32) (result i32) local.get 0 i32.load))
+const ADD_AND_LOAD: [_]u8 = [
+    0x00,
+    0x61,
+    0x73,
+    0x6d,
+    0x01,
+    0x00,
+    0x00,
+    0x00,                                                                    // magic, version 1
+    0x01,
+    0x0c,
+    0x02,
+    0x60,
+    0x02,
+    0x7f,
+    0x7f,
+    0x01,
+    0x7f,
+    0x60,
+    0x01,
+    0x7f,
+    0x01,
+    0x7f,                                                                                // types
+    0x03,
+    0x03,
+    0x02,
+    0x00,
+    0x01,  // functions: type 0, type 1
+    0x05,
+    0x03,
+    0x01,
+    0x00,
+    0x01,                                                                    // memory: min 1 page
+    0x07,
+    0x0e,
+    0x02,
+    0x03,
+    0x61,
+    0x64,
+    0x64,
+    0x00,
+    0x00,  // export "add" = func 0
+    0x04,
+    0x6c,
+    0x6f,
+    0x61,
+    0x64,
+    0x00,
+    0x01,  // export "load" = func 1
+    0x0a,
+    0x11,
+    0x02,                                                                    // code: 2 bodies
+    0x07,
+    0x00,
+    0x20,
+    0x00,
+    0x20,
+    0x01,
+    0x6a,
+    0x0b,                                                                    // add
+    0x07,
+    0x00,
+    0x20,
+    0x00,
+    0x28,
+    0x02,
+    0x00,
+    0x0b,  // load (align 4, offset 0)
+]
+
+/// A loaded and instantiated module with one exec env: the raw handles the smoke tests drive.
+const Raw = struct {
+    module: *mut c.WASMModuleCommon,
+    inst: *mut c.WASMModuleInstanceCommon,
+    env: *mut c.WASMExecEnv,
+}
+
+/// The C string of a literal that ends in a NUL.
+fn cstr(s: []u8) *i8 {
+    // SAFETY: `char` and `unsigned char` pointers differ only in type.
+    unsafe { @bit_cast(*i8, s.ptr) }
+}
+
+/// Loads and instantiates `bytes` (WAMR keeps the buffer while the module lives: the caller's) with at most
+/// `max_pages` pages of linear memory.
+fn instantiate(bytes: []mut u8, max_pages: u32) ?Raw {
+    var err: [ERROR_BYTES as usize]u8 = [0u8] ** (ERROR_BYTES as usize)
+    // SAFETY: `bytes` outlives the module (the caller drops it after `drop`); `err` has ERROR_BYTES bytes.
+    let size = u32.try_from(bytes.len)?
+    unsafe {
+        let ep = @bit_cast(*mut i8, &mut err as *mut [ERROR_BYTES as usize]u8)
+        let module = c.wasm_runtime_load(bytes.ptr, size, ep, ERROR_BYTES)?
+        let args = c.InstantiationArgs {
+            default_stack_size: STACK_BYTES,
+            host_managed_heap_size: 0,
+            max_memory_pages: max_pages
+        }
+        let inst = match c.wasm_runtime_instantiate_ex(
+            module,
+            &args as *c.InstantiationArgs,
+            ep,
+            ERROR_BYTES,
+        ) {
+            Some(i) => i,
+            None => {
+                c.wasm_runtime_unload(module)
+                return None
+            },
+        }
+        let env = match c.wasm_runtime_create_exec_env(inst, STACK_BYTES) {
+            Some(e) => e,
+            None => {
+                c.wasm_runtime_deinstantiate(inst)
+                c.wasm_runtime_unload(module)
+                return None
+            },
+        }
+        Some(Raw { module: module, inst: inst, env: env })
+    }
+}
+
+fn drop(r: Raw) {
+    // SAFETY: each handle is live and dropped once, innermost first.
+    unsafe {
+        c.wasm_runtime_destroy_exec_env(r.env)
+        c.wasm_runtime_deinstantiate(r.inst)
+        c.wasm_runtime_unload(r.module)
+    }
+}
+
+/// Calls the export `name` (NUL-terminated) with `argv`, whose first word receives the result; false on a trap.
+fn call(r: &Raw, name: []u8, argv: []mut u32) bool {
+    // SAFETY: `r` holds a live instance and exec env; `argv` has room for the result.
+    unsafe {
+        match c.wasm_runtime_lookup_function(r.inst, cstr(name)) {
+            Some(f) => c.wasm_runtime_call_wasm(r.env, f, argv.len.truncate(u32), argv.ptr),
+            None => false,
+        }
+    }
+}
+
+/// The instance's pending exception ("Exception: out of bounds memory access"), or "" when there is none.
+fn exception(r: &Raw) []u8 {
+    // SAFETY: `r.inst` is live; WAMR owns the message until the next call.
+    match unsafe { c.wasm_runtime_get_exception(r.inst) } {
+        Some(p) => bytes_of(p),
+        None => "",
+    }
+}
+
+test "a hand-written module's add export adds" {
+    testing.expect(unsafe { c.wasm_runtime_init() })?
+    var bytes = ADD_AND_LOAD
+    let r = testing.expect_some(Raw, instantiate(&mut bytes, 1))?
+    var argv: [2]u32 = [40, 2]
+    testing.expect(call(&r, "add\x00", &mut argv))?
+    testing.expect_eq(u32, 42, argv[0])?
+    testing.expect_eq([]u8, "", exception(&r))?
+    drop(r)
+}
+
+test "an out-of-bounds load traps with a message and does not crash" {
+    testing.expect(unsafe { c.wasm_runtime_init() })?
+    var bytes = ADD_AND_LOAD
+    let r = testing.expect_some(Raw, instantiate(&mut bytes, 1))?
+    var argv: [1]u32 = [70000]   // past the one 64 KiB page
+    testing.expect(not call(&r, "load\x00", &mut argv))?
+    testing.expect_eq([]u8, "Exception: out of bounds memory access", exception(&r))?
+    // SAFETY: `r.inst` is live.
+    unsafe { c.wasm_runtime_clear_exception(r.inst) }
+    var inside: [1]u32 = [16]    // the instance stays usable after the trap
+    testing.expect(call(&r, "load\x00", &mut inside))?
+    testing.expect_eq(u32, 0, inside[0])?
+    drop(r)
+}
