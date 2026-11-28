@@ -163,6 +163,33 @@ fn encode_at(
     }
 }
 
+// A struct's visible fields as an object.
+fn write_struct(
+    comptime T: type,
+    x: &T,
+    w: &mut Writer,
+    comptime path: []u8,
+    comptime seen: meta.TypeSet,
+) WriteError!void {
+    comptime if T.fields.len == 0 {
+        comptime @compile_error_at(T, no_pub_fields_encode(T, path))
+    }
+    check_keys(T)
+    w.begin_object()?
+    comptime for f in T.fields {
+        comptime if skipped(T, f.name) {} else if is_patch(f.ty) or omits_none(T, f.name, f.ty) {
+            if @field(*x, f.name).is_some() {
+                w.key(key_of(T, f.name))?
+                encode_at(f.ty, &@field(*x, f.name), w, text.fmt("{}.{}", (path, f.name)), seen)?
+            }
+        } else {
+            w.key(key_of(T, f.name))?
+            encode_at(f.ty, &@field(*x, f.name), w, text.fmt("{}.{}", (path, f.name)), seen)?
+        }
+    }
+    w.end_object()
+}
+
 // A struct, an option or an enum (no override).
 fn encode_user(
     comptime T: type,
@@ -172,29 +199,7 @@ fn encode_user(
     comptime seen: meta.TypeSet,
 ) WriteError!void {
     comptime if T.kind_of == .Struct {
-        comptime if T.fields.len == 0 {
-            comptime @compile_error_at(T, no_pub_fields_encode(T, path))
-        }
-        check_keys(T)
-        w.begin_object()?
-        comptime for f in T.fields {
-            comptime if skipped(T, f.name) {} else if is_patch(f.ty) or omits_none(T, f.name, f.ty) {
-                if @field(*x, f.name).is_some() {
-                    w.key(key_of(T, f.name))?
-                    encode_at(
-                        f.ty,
-                        &@field(*x, f.name),
-                        w,
-                        text.fmt("{}.{}", (path, f.name)),
-                        seen,
-                    )?
-                }
-            } else {
-                w.key(key_of(T, f.name))?
-                encode_at(f.ty, &@field(*x, f.name), w, text.fmt("{}.{}", (path, f.name)), seen)?
-            }
-        }
-        w.end_object()
+        write_struct(T, x, w, path, seen)
     } else if is_option(T) {
         let p = @payload_of(x, 0) ?? return w.null_value()
         encode_at(T.variants[0].payload, p, w, path, seen)
@@ -451,6 +456,10 @@ pub const Dec = struct {
         }
     }
 
+    fn text(self: &Self, comptime T: type, id: json.NodeId) DecodeError!T {
+        comptime if T == String { self.string(id) } else { self.view(T, id) }
+    }
+
     // A `[]u8` / `Str` field: a view of the document's text (escapes already decoded), valid while it lives.
     fn view(self: &Self, comptime T: type, id: json.NodeId) DecodeError!T {
         let s = self.ref(id).as_str() ?? return Err(DecodeError.WrongKind(id))
@@ -556,6 +565,34 @@ pub const Dec = struct {
         Ok(Some(x))
     }
 
+    // A struct, an option or an enum.
+    fn at_user(
+        self: &Self,
+        comptime T: type,
+        id: json.NodeId,
+        comptime path: []u8,
+        comptime seen: meta.TypeSet,
+    ) DecodeError!T {
+        comptime if seen.has(T) {
+            comptime @compile_error_at(T, recursive(T, path))
+        } else if is_option(T) {
+            self.option(T, id, path, seen.with(T))
+        } else if T.kind_of == .Struct {
+            comptime if T.fields.len == 0 {
+                comptime @compile_error_at(T, no_pub_fields(T, path))
+            } else if no_decoder(T) {
+                comptime @compile_error_at(T, cannot_decode(T, path))
+            } else {
+                check_keys(T)
+                gen_struct(T)
+            }
+        } else if has_part(T.name, "!") {
+            comptime @compile_error_at(T, cannot_decode(T, path))
+        } else {
+            gen_enum(T)
+        }
+    }
+
     // Decodes the node `id` as a `T`.  `owned`: the value is a component
     // of one being built, so it must be disposable (an error later
     // releases it).
@@ -569,8 +606,6 @@ pub const Dec = struct {
     ) DecodeError!T {
         comptime if owned and not disposable(T) {
             comptime @compile_error_at(T, not_disposable(T, path))
-        } else if is_view(T) {
-            self.view(T, id)
         } else if T.kind_of == .Bool {
             match self.ref(id).as_bool() {
                 Some(b) => Ok(b),
@@ -580,8 +615,8 @@ pub const Dec = struct {
             self.int(T, id)
         } else if T.kind_of == .Float {
             self.float(T, id)
-        } else if T == String {
-            self.string(id)
+        } else if T == String or is_view(T) {
+            self.text(T, id)
         } else if is_list(T) {
             self.list(T, comptime { @type_of(T.as_slice).result.child }, id, path, seen)
         } else if is_string_map(T) {
@@ -595,24 +630,7 @@ pub const Dec = struct {
         } else if T.kind_of == .Tuple {
             gen_tuple(T)
         } else if T.kind_of == .Struct or T.kind_of == .Enum {
-            comptime if seen.has(T) {
-                comptime @compile_error_at(T, recursive(T, path))
-            } else if is_option(T) {
-                self.option(T, id, path, seen.with(T))
-            } else if T.kind_of == .Struct {
-                comptime if T.fields.len == 0 {
-                    comptime @compile_error_at(T, no_pub_fields(T, path))
-                } else if no_decoder(T) {
-                    comptime @compile_error_at(T, cannot_decode(T, path))
-                } else {
-                    check_keys(T)
-                    gen_struct(T)
-                }
-            } else if has_part(T.name, "!") {
-                comptime @compile_error_at(T, cannot_decode(T, path))
-            } else {
-                gen_enum(T)
-            }
+            self.at_user(T, id, path, seen)
         } else {
             comptime @compile_error_at(T, cannot_decode(T, path))
         }
