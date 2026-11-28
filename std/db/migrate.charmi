@@ -35,6 +35,7 @@ import std.meta.annotation
 import std.meta.text
 import std.str
 import std.str.Format
+import std.str.FormatError
 import std.str.String
 import std.str.fmt
 
@@ -166,6 +167,9 @@ pub const Plan = struct {
     pub backup_before_upgrade: []u8 = "",
     /// How many backups of the database stay in that directory: the oldest are deleted (at least 1).
     pub keep_backups: usize = 5,
+    /// `preview` copies the database into memory: it refuses (`MigrateError.TooLarge`) one bigger than this
+    /// many bytes (default 256 MiB).  Raise it for a large database, or skip `preview` for it.
+    pub preview_max_bytes: usize = 256 * 1024 * 1024,
 
     const Self = @This()
 
@@ -189,6 +193,10 @@ pub const Plan = struct {
     /// and rolls back, so it also checks that the plan applies).  For a `--print` flag; `deinit` it.
     pub fn preview(self: &Self, conn: &mut sqlite.Conn) MigrateError!String {
         if not conn.autocommit() { return Err(MigrateError.InTransaction) }
+        let size = database_bytes(conn)?
+        if size > self.preview_max_bytes {
+            return Err(MigrateError.TooLarge(TooLarge { size: size, max: self.preview_max_bytes }))
+        }
         defer var clone = sqlite.Conn.open(conn.alloc, ":memory:")?
         conn.backup_to(&mut clone)?
         if conn.scalar(i64, "PRAGMA foreign_keys", &[])? != 0 {
@@ -296,9 +304,39 @@ fn build_old(
     check: &Upgrades,
     from: i64,
 ) MigrateError!void {
+    // As `apply` runs steps: foreign keys off, or a rebuild would rewrite other tables' references.
+    let fk_on = foreign_keys_off(conn)?
+    let r = build_old_steps(plan, conn, log, check, from)
+    if r is Ok(_) {
+        restore_foreign_keys(conn, fk_on)?
+    } else {
+        let _ = restore_foreign_keys(conn, fk_on)
+    }
+    r
+}
+
+/// Before a rebuild step: foreign keys must be off (`apply` and `build_old` turn them off; a step may not turn them on).
+fn require_keys_off(conn: &mut sqlite.Conn, version: i64, step: &Step) MigrateError!void {
+    if step.action is Action.Rebuild(_) and conn.scalar(i64, "PRAGMA foreign_keys", &[])? != 0 {
+        return Err(MigrateError.RebuildForeignKeys(StepRef {
+            version: version,
+            name: Detail.init(step.name)
+        }))
+    }
+    Ok()
+}
+
+fn build_old_steps(
+    plan: &Plan,
+    conn: &mut sqlite.Conn,
+    log: &mut Log,
+    check: &Upgrades,
+    from: i64,
+) MigrateError!void {
     for (i, step) in plan.steps.enumerate() {
         let version = i64.try_from(i +% 1) ?? i64.MAX
         if version > from { break }
+        require_keys_off(conn, version, &step)?
         if run_step(conn, log, &step) is Err(e) {
             return Err(MigrateError.Step(StepFailed {
                 version: version,
@@ -309,6 +347,10 @@ fn build_old(
         for seed in check.seeds {
             if seed.version == version { conn.exec(seed.sql)? }
         }
+    }
+    defer var broken = text_of(conn, "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1", &[])?
+    if broken.as_bytes().len > 0 {
+        return Err(MigrateError.ForeignKey(BrokenKey { table: Detail.init(broken.as_bytes()) }))
     }
     pragma_set(conn, log, "user_version", from)?
     Ok()
@@ -485,6 +527,20 @@ pub const StepFailed = @satisfies(Format) struct {
     }
 }
 
+/// A rebuild step that found foreign keys on: renaming its table would rewrite other tables' `REFERENCES`.
+pub const StepRef = @satisfies(Format) struct {
+    pub version: i64,
+    pub name: Detail,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print(
+            "migration step {} ({}) rebuilds a table, which needs foreign keys off: a step switched them on. Run migrations through Plan.apply / check_upgrades, which turn them off, and leave `PRAGMA foreign_keys` alone in steps",
+            self.version,
+            &self.name,
+        )
+    }
+}
+
 /// A foreign key left pointing at no row, in the table named.
 pub const BrokenKey = @satisfies(Format) struct {
     pub table: Detail,
@@ -493,6 +549,20 @@ pub const BrokenKey = @satisfies(Format) struct {
         w.print(
             "migration left a foreign key in table `{}` pointing at no row: nothing was changed",
             &self.table,
+        )
+    }
+}
+
+/// A database too big for `Plan.preview`'s in-memory copy: its size and the cap, in bytes.
+pub const TooLarge = @satisfies(Format) struct {
+    pub size: usize,
+    pub max: usize,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print(
+            "the database is {} bytes, over `Plan.preview_max_bytes` ({}): preview copies it into memory. Raise the cap or do not preview this database",
+            self.size,
+            self.max,
         )
     }
 }
@@ -558,6 +628,8 @@ pub const MigrateError = @satisfies(Format) enum {
     Step(StepFailed),
     /// After the steps a foreign key points nowhere (in the named table); nothing was written.
     ForeignKey(BrokenKey),
+    /// A rebuild step ran with foreign keys on (a step switched them on mid-run); nothing was written.
+    RebuildForeignKeys(StepRef),
     /// `run` was called inside a transaction: migrations run in their own, so call it outside one.
     InTransaction,
     /// `check_upgrades`: an old database migrated differs from a fresh one.
@@ -566,6 +638,8 @@ pub const MigrateError = @satisfies(Format) enum {
     Foreign(AppIds),
     /// `Plan.backup_before_upgrade`: the backup failed, so nothing was changed.
     Backup(BackupFailed),
+    /// `preview`: the database is over `Plan.preview_max_bytes`; nothing was copied.
+    TooLarge(TooLarge),
     /// Any other database failure.
     @from(db.Error) Db(db.Error),
 
@@ -578,9 +652,11 @@ pub const MigrateError = @satisfies(Format) enum {
             MigrateError.InTransaction => w.print(
                 "`run` was called inside a transaction: migrations run in their own, so call it outside one.",
             ),
+            MigrateError.RebuildForeignKeys(r) => r.format(w),
             MigrateError.Drift(d) => d.format(w),
             MigrateError.Foreign(a) => a.format(w),
             MigrateError.Backup(b) => b.format(w),
+            MigrateError.TooLarge(t) => t.format(w),
             MigrateError.Db(e) => e.format(w),
         }
     }
@@ -865,7 +941,7 @@ const DROP_OBJECTS_SQL =
     \\FROM sqlite_master WHERE type IN ('view', 'trigger')
 
 /// A formatted message as a `Detail`, freeing it.
-fn detail_of(said: AllocError!String) Detail {
+fn detail_of(said: FormatError!String) Detail {
     match said {
         Ok(text) => {
             var s = text
@@ -894,35 +970,54 @@ fn back_up_first(plan: &Plan, conn: &mut sqlite.Conn) MigrateError!void {
     Ok()
 }
 
+/// The database's size in bytes (`page_count * page_size`).
+fn database_bytes(conn: &mut sqlite.Conn) db.Error!usize {
+    let pages = conn.scalar(i64, "PRAGMA page_count", &[])?
+    let page = conn.scalar(i64, "PRAGMA page_size", &[])?
+    Ok(usize.try_from(pages.saturating_mul(page)) ?? usize.MAX)
+}
+
+/// Back in autocommit after `apply_in_tx`: one `ROLLBACK` if a transaction is still open; its error when
+/// the connection is still inside it (that connection cannot restore `foreign_keys`).
+fn leave_transaction(conn: &mut sqlite.Conn) db.Error!void {
+    if conn.autocommit() { return Ok() }
+    match conn.exec("ROLLBACK") {
+        Ok(_) => Ok(),
+        Err(e) => if conn.autocommit() { Ok() } else { Err(e) },
+    }
+}
+
 fn apply(plan: &Plan, conn: &mut sqlite.Conn, log: &mut Log, commit: bool) MigrateError!Report {
     if not conn.autocommit() { return Err(MigrateError.InTransaction) }
     let target = plan.version()
     // Foreign keys cannot be switched inside a transaction, and must be off while a table is rebuilt (or
     // dropping it would delete or refuse the rows that point at it).  They are checked before the commit.
-    let fk_on = conn.scalar(i64, "PRAGMA foreign_keys", &[])? != 0
-    if fk_on { conn.exec("PRAGMA foreign_keys = OFF")? }
+    let fk_on = foreign_keys_off(conn)?
     let r = apply_in_tx(plan, conn, log, commit, target)
-    if fk_on {
-        // Ensure the connection is back in autocommit before restoring foreign_keys: SQLite
-        // silently ignores `PRAGMA foreign_keys = ON` inside an open transaction.
-        var attempts: u32 = 0
-        while not conn.autocommit() and attempts < 8 {
-            let _ = conn.exec("ROLLBACK")
-            attempts +%= 1
-        }
-        let restored = if conn.autocommit() {
-            conn.exec("PRAGMA foreign_keys = ON")
-        } else {
-            Err(db.Error.Busy)
-        }
-        if r is Ok(_) {
-            restored?
-            if conn.scalar(i64, "PRAGMA foreign_keys", &[])? == 0 {
-                return Err(MigrateError.Db(db.Error.Invalid))
-            }
-        }
+    if r is Ok(_) {
+        restore_foreign_keys(conn, fk_on)?
+    } else {
+        let _ = restore_foreign_keys(conn, fk_on)
     }
     r
+}
+
+/// Switches `foreign_keys` OFF (outside any transaction, where the PRAGMA works); true when they were on.
+/// Pair it with `restore_foreign_keys`.
+fn foreign_keys_off(conn: &mut sqlite.Conn) db.Error!bool {
+    let was_on = conn.scalar(i64, "PRAGMA foreign_keys", &[])? != 0
+    if was_on { conn.exec("PRAGMA foreign_keys = OFF")? }
+    Ok(was_on)
+}
+
+/// Back to autocommit, then `foreign_keys` ON again if `was_on` (SQLite silently ignores the PRAGMA inside an
+/// open transaction, so this checks that it took).
+fn restore_foreign_keys(conn: &mut sqlite.Conn, was_on: bool) db.Error!void {
+    if not was_on { return Ok() }
+    leave_transaction(conn)?
+    conn.exec("PRAGMA foreign_keys = ON")?
+    if conn.scalar(i64, "PRAGMA foreign_keys", &[])? == 0 { return Err(db.Error.Invalid) }
+    Ok()
 }
 
 fn apply_in_tx(
@@ -971,6 +1066,7 @@ fn steps_in_tx(
     for (i, step) in plan.steps.enumerate() {
         let version = i64.try_from(i +% 1) ?? i64.MAX
         if version <= from { continue }
+        require_keys_off(conn, version, &step)?
         if log.on { log_step(log, version, &step)? }
         if run_step(conn, log, &step) is Err(e) {
             return Err(MigrateError.Step(StepFailed {
@@ -1115,6 +1211,7 @@ const COMMON_COLUMNS_SQL =
 /// (legacy rename: other tables' foreign keys keep naming `table`), create the new one, copy the rows, drop the
 /// old, re-create what was saved.  The caller checks foreign keys before committing.
 fn rebuild(conn: &mut sqlite.Conn, log: &mut Log, r: Rebuild) db.Error!void {
+    // Foreign keys are off (`require_keys_off`): else the rename would rewrite other tables' references to `table`.
     let table = db.Value.Text(r.table)
     defer var saved = text_of(conn, SAVED_SQL, &[table])?
     defer var drops = text_of(conn, DROP_SAVED_SQL, &[table])?

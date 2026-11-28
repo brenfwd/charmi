@@ -123,7 +123,7 @@ class BuildTests(unittest.TestCase):
         lib = os.path.join(cdep_build.host_lib_dir("blake2"), "libblake2.a")
         out = subprocess.run(["nm", "-g", "--defined-only", lib], capture_output=True, text=True, check=True).stdout
         for fn in ("blake2b_init_param", "blake2b_update", "blake2b_final", "blake2s_init_param", "blake2s_final"):
-            self.assertRegex(out, r"\b[TW] _?" + fn + r"\b")  # Mach-O names start with `_`
+            self.assertRegex(out, r"\b[TW] _?" + fn + r"\b")
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(lib), "libblake2.so")))
 
 

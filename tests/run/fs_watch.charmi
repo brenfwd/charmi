@@ -1,0 +1,607 @@
+// expect-output:
+// single_file=ok
+// multi_path=ok
+// recursive=ok
+// fiber_cancel=ok
+// notify_bridge=ok
+// follow=ok
+// recursive_symlinks=ok
+// sibling_noise_deadline=ok
+// all=ok
+
+import std.collections.List
+import std.fiber
+import std.fs
+import std.fs.path as fs_path
+import std.fs.watch
+import std.fs.watch.WatchEvent
+import std.fs.watch.WatchKind
+import std.heap
+import std.io
+import std.mem.Allocator
+import std.process
+import std.str.String
+import std.sync
+import std.sync.Cancel
+import std.sync.Channel
+import std.sync.Notify
+import std.testing
+import std.time.Duration
+
+fn fail(msg: []u8) never {
+    let _ = msg
+    process.exit(1)
+}
+
+fn make_tmp_root(fs_cap: &fs.Fs, alloc: Allocator) !String {
+    errdefer var root = String.init(alloc)
+    let pid = process.id()
+    io.print(&mut root, "fs_watch_test_{}", pid)?
+    let _ = fs_cap.create_dir_all(root.as_bytes())
+    Ok(root)
+}
+
+fn path_in(alloc: Allocator, dir: []u8, name: []u8) !String {
+    fs_path.join(alloc, dir, name)
+}
+
+// 1. Single-file watching:
+//    - absent at start -> created
+//    - unrelated sibling ignored
+//    - in-place write
+//    - atomic temp + rename() overwrite (vim / sed -i pattern)
+//    - delete + recreate
+fn test_single_file(fs_cap: &fs.Fs, alloc: Allocator, root: []u8) !void {
+    errdefer var target = path_in(alloc, root, "config.toml")?
+    errdefer var tmp_file = path_in(alloc, root, "config.toml.tmp")?
+    errdefer var sibling = path_in(alloc, root, "unrelated.txt")?
+
+    let _ = fs_cap.remove_file(target.as_bytes())
+    let _ = fs_cap.remove_file(tmp_file.as_bytes())
+    let _ = fs_cap.remove_file(sibling.as_bytes())
+
+    // Watch BEFORE the file exists.
+    var w = watch.open(fs_cap, alloc, target.as_bytes())?
+    defer w.close()
+
+    // Unrelated sibling file in the same directory must NOT trigger an event.
+    fs_cap.write_file(sibling.as_bytes(), "noise")?
+    let ignored = w.try_next()?
+    if ignored.is_some() {
+        fail("unrelated sibling file triggered target file watch")
+    }
+
+    // Create the absent target file.
+    fs_cap.write_file(target.as_bytes(), "v1")?
+    let ev_create = w.next()?
+    if ev_create.path != target.as_bytes() {
+        fail("create event path mismatch")
+    }
+    // Drain any trailing CLOSE_WRITE from initial creation.
+    while w.try_next()?.is_some() {}
+
+    // In-place write.
+    fs_cap.write_file(target.as_bytes(), "v2")?
+    let ev_mod = w.next()?
+    if ev_mod.path != target.as_bytes() {
+        fail("modify event path mismatch")
+    }
+    while w.try_next()?.is_some() {}
+
+    // Atomic temp-write + rename() overwrite (vim / sed -i pattern).
+    fs_cap.write_file(tmp_file.as_bytes(), "v3-atomic")?
+    fs_cap.rename(tmp_file.as_bytes(), target.as_bytes())?
+    let ev_rename = w.next()?
+    if ev_rename.path != target.as_bytes() {
+        fail("atomic rename event path mismatch")
+    }
+    while w.try_next()?.is_some() {}
+
+    // Delete + recreate: watcher must NOT lose track of the file!
+    fs_cap.remove_file(target.as_bytes())?
+    let ev_del = w.next()?
+    if ev_del.path != target.as_bytes() {
+        fail("delete event path mismatch")
+    }
+    while w.try_next()?.is_some() {}
+
+    fs_cap.write_file(target.as_bytes(), "v4-recreated")?
+    let ev_recreate = w.next()?
+    if ev_recreate.path != target.as_bytes() {
+        fail("recreate event path mismatch")
+    }
+
+    let _ = fs_cap.remove_file(target.as_bytes())
+    let _ = fs_cap.remove_file(sibling.as_bytes())
+    target.deinit()
+    tmp_file.deinit()
+    sibling.deinit()
+    Ok()
+}
+
+// 2. Multi-path watching: directory + separate file, then remove file watch.
+fn test_multi_path(fs_cap: &fs.Fs, alloc: Allocator, root: []u8) !void {
+    errdefer var dir_a = path_in(alloc, root, "dir_a")?
+    errdefer var dir_b = path_in(alloc, root, "dir_b")?
+    fs_cap.create_dir_all(dir_a.as_bytes())?
+    fs_cap.create_dir_all(dir_b.as_bytes())?
+
+    errdefer var file_a = path_in(alloc, dir_a.as_bytes(), "one.txt")?
+    errdefer var file_b = path_in(alloc, dir_b.as_bytes(), "two.txt")?
+    let _ = fs_cap.remove_file(file_a.as_bytes())
+    let _ = fs_cap.remove_file(file_b.as_bytes())
+
+    var w = watch.empty(fs_cap, alloc)?
+    defer w.close()
+    w.add(dir_a.as_bytes())?
+    w.add(file_b.as_bytes())?
+
+    fs_cap.write_file(file_a.as_bytes(), "a")?
+    let ev_a = w.next()?
+    if ev_a.path != file_a.as_bytes() {
+        fail("dir_a event path mismatch")
+    }
+    while w.try_next()?.is_some() {}
+
+    fs_cap.write_file(file_b.as_bytes(), "b")?
+    let ev_b = w.next()?
+    if ev_b.path != file_b.as_bytes() {
+        fail("file_b event path mismatch")
+    }
+    while w.try_next()?.is_some() {}
+
+    // Remove file_b; further writes to file_b must be ignored, while dir_a still fires.
+    w.remove(file_b.as_bytes())
+    fs_cap.write_file(file_b.as_bytes(), "b2")?
+    if w.try_next()?.is_some() {
+        fail("removed watch still delivered event")
+    }
+    fs_cap.write_file(file_a.as_bytes(), "a2")?
+    let ev_a2 = w.next()?
+    if ev_a2.path != file_a.as_bytes() {
+        fail("dir_a event after remove mismatch")
+    }
+
+    let _ = fs_cap.remove_file(file_a.as_bytes())
+    let _ = fs_cap.remove_file(file_b.as_bytes())
+    let _ = fs_cap.remove_dir(dir_a.as_bytes())
+    let _ = fs_cap.remove_dir(dir_b.as_bytes())
+    file_a.deinit()
+    file_b.deinit()
+    dir_a.deinit()
+    dir_b.deinit()
+    Ok()
+}
+
+// 3. Recursive directory tree watching: pre-existing subdir AND newly created nested subdir.
+fn test_recursive(fs_cap: &fs.Fs, alloc: Allocator, root: []u8) !void {
+    errdefer var tree = path_in(alloc, root, "tree")?
+    errdefer var pre_sub = path_in(alloc, tree.as_bytes(), "existing")?
+    fs_cap.create_dir_all(pre_sub.as_bytes())?
+
+    errdefer var pre_file = path_in(alloc, pre_sub.as_bytes(), "a.txt")?
+    errdefer var new_sub = path_in(alloc, tree.as_bytes(), "dynamic")?
+    errdefer var new_file = path_in(alloc, new_sub.as_bytes(), "b.txt")?
+    let _ = fs_cap.remove_file(pre_file.as_bytes())
+    let _ = fs_cap.remove_file(new_file.as_bytes())
+    let _ = fs_cap.remove_dir(new_sub.as_bytes())
+
+    var w = watch.open_recursive(fs_cap, alloc, tree.as_bytes())?
+    defer w.close()
+
+    // Write inside pre-existing nested subdir.
+    fs_cap.write_file(pre_file.as_bytes(), "hello")?
+    let ev1 = w.next()?
+    if ev1.path != pre_file.as_bytes() {
+        fail("recursive pre-existing subdir event mismatch")
+    }
+    while w.try_next()?.is_some() {}
+
+    // Create a brand-new subdirectory, let watcher auto-register it, then write a file inside it.
+    fs_cap.create_dir(new_sub.as_bytes())?
+    let ev_dir = w.next()?
+    if ev_dir.path != new_sub.as_bytes() {
+        fail("recursive new subdir creation event mismatch")
+    }
+    while w.try_next()?.is_some() {}
+
+    fs_cap.write_file(new_file.as_bytes(), "nested")?
+    let ev2 = w.next()?
+    if ev2.path != new_file.as_bytes() {
+        fail("recursive dynamically-added subdir write event mismatch")
+    }
+
+    let _ = fs_cap.remove_file(new_file.as_bytes())
+    let _ = fs_cap.remove_dir(new_sub.as_bytes())
+    let _ = fs_cap.remove_file(pre_file.as_bytes())
+    let _ = fs_cap.remove_dir(pre_sub.as_bytes())
+    let _ = fs_cap.remove_dir(tree.as_bytes())
+    new_file.deinit()
+    new_sub.deinit()
+    pre_file.deinit()
+    pre_sub.deinit()
+    tree.deinit()
+    Ok()
+}
+
+// 4. Fiber-aware parking + immediate cancellation via `Cancel` (`http.Stop`).
+fn test_fiber_cancel(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    errdefer var target = path_in(alloc, root, "live.txt")?
+    let _ = fs_cap.remove_file(target.as_bytes())
+
+    errdefer var stop_ch = Channel(u8).unbounded(alloc)
+    let stop = Cancel.of(&stop_ch)
+    errdefer var ready_ch = Channel(u8).unbounded(alloc)
+    errdefer var got_ch = Channel(u8).unbounded(alloc)
+    let ready_tx = ready_ch.sender()
+    let ready_rx = ready_ch.consumer()
+    let got_tx = got_ch.sender()
+    let got_rx = got_ch.consumer()
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let target_slice = target.as_bytes()
+    let h1 = match sched.spawn(65536, fn |fs_cap, alloc, target_slice, stop, ready_tx, got_tx| () {
+        let Ok(w_init) = watch.open(fs_cap, alloc, target_slice) else {
+            fail("fiber watch open failed")
+        }
+        var w = w_init
+        defer w.close()
+        let _ = ready_tx.send(1)
+        // Park waiting for first write.
+        let Ok(first) = w.next_until(stop) else {
+            fail("fiber next_until failed")
+        }
+        if first.is_none() {
+            fail("fiber next_until returned None before write")
+        }
+        let _ = got_tx.send(1)
+        // Drain any trailing event from the first write, then park until cancelled.
+        loop {
+            let Ok(ev) = w.next_until(stop) else {
+                fail("fiber next_until cancel failed")
+            }
+            if ev.is_none() { break }
+        }
+        let _ = got_tx.send(2)
+    }) {
+        Ok(h) => h,
+        Err(_) => fail("spawn watcher fiber failed"),
+    }
+
+    let h2 = match sched.spawn(65536, fn |fs_cap, target_slice, stop, ready_rx, got_rx| () {
+        let _ = ready_rx.recv()
+        if fs_cap.write_file(target_slice, "wake-fiber").is_err() {
+            fail("writer fiber write failed")
+        }
+        let _ = got_rx.recv()
+        // Now cancel while the watcher fiber is parked in `next_until(stop)`.
+        stop.cancel()
+        let done = got_rx.recv()
+        if done is Ok(v) {
+            if v != 2 { fail("expected cancel ack 2") }
+        } else {
+            fail("cancel ack channel failed")
+        }
+    }) {
+        Ok(h) => h,
+        Err(_) => fail("spawn writer fiber failed"),
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+    got_ch.deinit()
+    ready_ch.deinit()
+    stop_ch.deinit()
+    let _ = fs_cap.remove_file(target.as_bytes())
+    target.deinit()
+    Ok()
+}
+
+// 5. `watch_into_notify` + `sync.Notify`: event-driven bridge on fibers.
+fn test_notify_bridge(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    errdefer var target = path_in(alloc, root, "notify.txt")?
+    let _ = fs_cap.remove_file(target.as_bytes())
+
+    errdefer var stop_ch = Channel(u8).unbounded(alloc)
+    let stop = Cancel.of(&stop_ch)
+    errdefer var ready_ch = Channel(u8).unbounded(alloc)
+    let ready_tx = ready_ch.sender()
+    let ready_rx = ready_ch.consumer()
+    errdefer var notify = Notify.init()
+    let nref = &notify
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let target_slice = target.as_bytes()
+    let h1 = match sched.spawn(65536, fn |fs_cap, alloc, target_slice, nref, stop, ready_tx| () {
+        let Ok(w_init) = watch.open(fs_cap, alloc, target_slice) else {
+            fail("notify watch open failed")
+        }
+        var w = w_init
+        defer w.close()
+        let _ = ready_tx.send(1)
+        let _ = w.pump_notify(nref, stop, Duration.ZERO)
+    }) {
+        Ok(h) => h,
+        Err(_) => fail("spawn notify watcher failed"),
+    }
+
+    let h2 = match sched.spawn(65536, fn |fs_cap, target_slice, nref, stop, ready_rx| () {
+        var sub = nref.subscribe()
+        let _ = ready_rx.recv()
+        if fs_cap.write_file(target_slice, "ping").is_err() {
+            fail("notify writer failed")
+        }
+        if stop.wait_change(u64, &mut sub).is_err() {
+            fail("wait_change failed")
+        }
+        stop.cancel()
+    }) {
+        Ok(h) => h,
+        Err(_) => fail("spawn notify writer failed"),
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+    notify.deinit()
+    ready_ch.deinit()
+    stop_ch.deinit()
+    let _ = fs_cap.remove_file(target.as_bytes())
+    target.deinit()
+    Ok()
+}
+
+// 6. `fs.follow` helper with `Duration.ZERO` coalescing and clean `Cancel` exit.
+fn test_follow(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    errdefer var target = path_in(alloc, root, "follow.txt")?
+    let _ = fs_cap.remove_file(target.as_bytes())
+
+    errdefer var stop_ch = Channel(u8).unbounded(alloc)
+    let stop = Cancel.of(&stop_ch)
+    errdefer var seen_ch = Channel(u8).unbounded(alloc)
+    let seen_tx = seen_ch.sender()
+    let seen_rx = seen_ch.consumer()
+    errdefer var ready_ch = Channel(u8).unbounded(alloc)
+    let ready_tx = ready_ch.sender()
+    let ready_rx = ready_ch.consumer()
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let target_slice = target.as_bytes()
+    let h1 = match sched.spawn(65536, fn |fs_cap, alloc, target_slice, stop, seen_tx, ready_tx| () {
+        let _ = ready_tx.send(1)
+        let _ = watch.follow(fs_cap, alloc, target_slice, stop, Duration.ZERO, fn |seen_tx| (
+            ev: WatchEvent,
+        ) {
+            let _ = ev.kind
+            let _ = seen_tx.send(1)
+        })
+    }) {
+        Ok(h) => h,
+        Err(_) => fail("spawn follow fiber failed"),
+    }
+
+    let h2 = match sched.spawn(65536, fn |fs_cap, target_slice, stop, ready_rx, seen_rx| () {
+        let _ = ready_rx.recv()
+        // Yield once so follow opens its watcher before the write.
+        fiber.yield_now()
+        if fs_cap.write_file(target_slice, "followed").is_err() {
+            fail("follow writer failed")
+        }
+        let _ = seen_rx.recv()
+        stop.cancel()
+    }) {
+        Ok(h) => h,
+        Err(_) => fail("spawn follow writer failed"),
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+    ready_ch.deinit()
+    seen_ch.deinit()
+    stop_ch.deinit()
+    let _ = fs_cap.remove_file(target.as_bytes())
+    target.deinit()
+    Ok()
+}
+
+extern "c" {
+    fn symlink(target: *u8, linkpath: *u8) i32
+}
+
+fn make_symlink(alloc: Allocator, target: []u8, linkpath: []u8) !void {
+    var tbuf = List(u8).from_slice(alloc, target)?
+    defer tbuf.deinit()
+    tbuf.push(0)?
+    var lbuf = List(u8).from_slice(alloc, linkpath)?
+    defer lbuf.deinit()
+    lbuf.push(0)?
+    // SAFETY: `tbuf` and `lbuf` are NUL-terminated.
+    let rc = unsafe { symlink(tbuf.as_slice().ptr, lbuf.as_slice().ptr) }
+    if rc != 0 { fail("symlink creation failed") }
+    Ok()
+}
+
+// 7. H-1 regression: `watch_recursive` never follows symlinks to outside
+//    directories or symlink loops (`..`).
+fn test_recursive_symlinks(fs_cap: &fs.Fs, alloc: Allocator, root: []u8) !void {
+    errdefer var tree = path_in(alloc, root, "sym_tree")?
+    errdefer var real_sub = path_in(alloc, tree.as_bytes(), "real_sub")?
+    errdefer var outside = path_in(alloc, root, "sym_outside")?
+    errdefer var link_out = path_in(alloc, tree.as_bytes(), "link_out")?
+    errdefer var link_loop = path_in(alloc, tree.as_bytes(), "link_loop")?
+    errdefer var out_file = path_in(alloc, outside.as_bytes(), "secret.txt")?
+    errdefer var real_file = path_in(alloc, real_sub.as_bytes(), "ok.txt")?
+
+    fs_cap.create_dir_all(real_sub.as_bytes())?
+    fs_cap.create_dir_all(outside.as_bytes())?
+    let _ = fs_cap.remove_file(link_out.as_bytes())
+    let _ = fs_cap.remove_file(link_loop.as_bytes())
+    make_symlink(alloc, outside.as_bytes(), link_out.as_bytes())?
+    make_symlink(alloc, "..", link_loop.as_bytes())?
+
+    // Must NOT hang on `link_loop` and must NOT watch `outside`.
+    var w = watch.open_recursive(fs_cap, alloc, tree.as_bytes())?
+    defer w.close()
+
+    fs_cap.write_file(out_file.as_bytes(), "outside-write")?
+    if w.try_next()?.is_some() {
+        fail("watch_recursive followed symlink into outside directory")
+    }
+
+    fs_cap.write_file(real_file.as_bytes(), "inside-write")?
+    let ev = w.next()?
+    if ev.path != real_file.as_bytes() {
+        fail("watch_recursive missed real_sub write")
+    }
+
+    let _ = fs_cap.remove_file(out_file.as_bytes())
+    let _ = fs_cap.remove_file(real_file.as_bytes())
+    let _ = fs_cap.remove_file(link_out.as_bytes())
+    let _ = fs_cap.remove_file(link_loop.as_bytes())
+    let _ = fs_cap.remove_dir(real_sub.as_bytes())
+    let _ = fs_cap.remove_dir(outside.as_bytes())
+    let _ = fs_cap.remove_dir(tree.as_bytes())
+    real_file.deinit()
+    out_file.deinit()
+    link_loop.deinit()
+    link_out.deinit()
+    outside.deinit()
+    real_sub.deinit()
+    tree.deinit()
+    Ok()
+}
+
+// 8. M-3 regression: continuous writes to an unrelated sibling file in the
+//    watched file's parent directory must NOT starve `next_debounced` or
+//    `next_timeout`.
+fn test_sibling_noise_deadline(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    errdefer var target = path_in(alloc, root, "debounced_cfg.toml")?
+    errdefer var sibling = path_in(alloc, root, "noisy_sibling.wal")?
+    let _ = fs_cap.remove_file(target.as_bytes())
+    let _ = fs_cap.remove_file(sibling.as_bytes())
+
+    errdefer var stop_ch = Channel(u8).unbounded(alloc)
+    let stop = Cancel.of(&stop_ch)
+    errdefer var ready_ch = Channel(u8).unbounded(alloc)
+    errdefer var done_ch = Channel(u8).unbounded(alloc)
+    let ready_tx = ready_ch.sender()
+    let ready_rx = ready_ch.consumer()
+    let done_tx = done_ch.sender()
+    let done_rx = done_ch.consumer()
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let target_slice = target.as_bytes()
+    let sibling_slice = sibling.as_bytes()
+
+    let h1 = match sched.spawn(65536, fn |fs_cap, alloc, target_slice, stop, ready_tx, done_tx| () {
+        let Ok(w_init) = watch.open(fs_cap, alloc, target_slice) else {
+            fail("noise watch open failed")
+        }
+        var w = w_init
+        defer w.close()
+        let _ = ready_tx.send(1)
+        let Ok(ev) = w.next_debounced(stop, Duration.from_millis(2)) else {
+            fail("noise next_debounced failed")
+        }
+        if ev.is_none() { fail("noise next_debounced returned None") }
+        let _ = done_tx.send(1)
+    }) {
+        Ok(h) => h,
+        Err(_) => fail("spawn noise watcher failed"),
+    }
+
+    let h2 = match sched.spawn(65536, fn |
+        fs_cap,
+        target_slice,
+        sibling_slice,
+        stop,
+        ready_rx,
+        done_rx,
+    | () {
+        let _ = ready_rx.recv()
+        if fs_cap.write_file(target_slice, "v1").is_err() {
+            stop.cancel()
+            fail("noise target write failed")
+        }
+        var n: usize = 0
+        while done_rx.try_recv().is_err() {
+            if n >= 20000 {
+                stop.cancel()
+                fail("sibling noise starved next_debounced")
+            }
+            let _ = fs_cap.write_file(sibling_slice, "wal-frame")
+            fiber.yield_now()
+            n +%= 1
+        }
+        stop.cancel()
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            h1.join()
+            sched.close()
+            fail("spawn noise writer failed")
+        },
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+    done_ch.deinit()
+    ready_ch.deinit()
+    stop_ch.deinit()
+    let _ = fs_cap.remove_file(target.as_bytes())
+    let _ = fs_cap.remove_file(sibling.as_bytes())
+    sibling.deinit()
+    target.deinit()
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    errdefer let gpa = heap.Gpa.init(heap.page())?
+    let alloc = gpa.allocator()
+    let fs_cap = env.fs()
+    errdefer var root = make_tmp_root(fs_cap, alloc)?
+
+    test_single_file(fs_cap, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "single_file=ok")?
+
+    test_multi_path(fs_cap, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "multi_path=ok")?
+
+    test_recursive(fs_cap, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "recursive=ok")?
+
+    test_fiber_cancel(&env, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "fiber_cancel=ok")?
+
+    test_notify_bridge(&env, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "notify_bridge=ok")?
+
+    test_follow(&env, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "follow=ok")?
+
+    test_recursive_symlinks(fs_cap, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "recursive_symlinks=ok")?
+
+    test_sibling_noise_deadline(&env, alloc, root.as_bytes())?
+    io.println(&mut env.stdout(), "sibling_noise_deadline=ok")?
+
+    let _ = fs_cap.remove_dir(root.as_bytes())
+    root.deinit()
+    if gpa.deinit().is_err() {
+        fail("memory leak detected in fs_watch test")
+    }
+    io.println(&mut env.stdout(), "all=ok")?
+    Ok()
+}

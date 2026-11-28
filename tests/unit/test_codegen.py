@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -167,7 +168,8 @@ class SmokeTests(CodegenTestCase):
         # links, or it fails cleanly with F0201.
         if proc.returncode != 0:
             self.assertEqual(proc.returncode, 1)
-            self.assertIn("error[F0201]", proc.stderr)
+            # a macOS host cannot build the Linux target's LLVM-libc runtime: F0203, still a clean failure
+            self.assertRegex(proc.stderr, r"error\[F0203\]" if sys.platform == "darwin" else r"error\[F0201\]")
         with open(ll, encoding="utf-8") as f:
             self.assertIn('target triple = "aarch64-unknown-linux-llvm"', f.read())
 

@@ -182,6 +182,8 @@ class SwitchTests(unittest.TestCase):
             for triple, size, section in (("aarch64-unknown-linux-llvm", 140, '".text"'),
                                           ("aarch64-apple-darwin", 140, '"__TEXT,__text,regular,pure_instructions"')):
                 with self.subTest(triple=triple):
+                    if sys.platform == "darwin" and "linux" in triple:
+                        continue  # a Linux target's LLVM-libc runtime is built on a Linux host only (F0203 here)
                     ll = os.path.join(d, triple + ".ll")
                     r = charmc(["build", src, "--target", triple, "--emit-obj", os.path.join(d, triple + ".o"),
                                  "--emit-llvm=" + ll])

@@ -5,8 +5,9 @@
 // (dot-files and editor backups such as `site/.draft` and `site/index.html~`
 // are left out by default).  An HTTP/1.1 server on 127.0.0.1 answers `GET`
 // with the file, `Content-Type` from a `StaticMap` of extensions here (the
-// language has none) and `ETag`; `If-None-Match` gets a 304.  Its client is a fiber on
-// the same thread, so the program is its own test.
+// language has none) and `ETag`; `If-None-Match` gets a 304.  Its clients are fibers on
+// the same thread, one per request, fanned out with `fiber.try_scope`: each writes its own
+// element of `requests` (`for r in &mut requests`), so the program is its own test.
 import std.ascii
 import std.collections.StaticMap
 import std.embed
@@ -15,6 +16,7 @@ import std.fiber.Conn
 import std.fiber.Listener
 import std.fiber.Scheduler
 import std.fs.path.extension
+import std.heap
 import std.io
 import std.io.IoError
 import std.mem
@@ -169,6 +171,15 @@ fn get(
     )
 }
 
+// One request of the browser: what it asks for and what it got.
+const Request = struct {
+    path: []u8,
+    tag: []u8,
+    out: StrBuf(512),
+
+    fn new(path: []u8, tag: []u8) Request { Request { path, tag, out: StrBuf(512).init() } }
+}
+
 fn run(env: &Env, w: dyn io.Writer) !void {
     // `SITE.entry` has the same sha256 the server tags `/` with; the second
     // request sends it back.
@@ -187,31 +198,30 @@ fn run(env: &Env, w: dyn io.Writer) !void {
     }
     errdefer l.close()
     let addr = l.local_addr()?
-    let server = s.spawn_or_defer(64 * 1024, fn |&mut l| () { serve(&mut l, 5) })
-    var o: [_]StrBuf(512) = [
-        StrBuf(512).init(),
-        StrBuf(512).init(),
-        StrBuf(512).init(),
-        StrBuf(512).init(),
-        StrBuf(512).init(),
+    var requests = [
+        Request.new("/", ""),
+        Request.new("/", etag),
+        Request.new("/css/site.css", ""),
+        Request.new("/img/missing.png", ""),
+        Request.new("/../secret", ""),
     ]
     let n = env.net()
-    let browser = s.spawn_or_defer(128 * 1024, fn |n, addr, &mut o, etag| () {
-        get(n, addr, "/", "", &mut o[0])?
-        get(n, addr, "/", etag, &mut o[1])?
-        get(n, addr, "/css/site.css", "", &mut o[2])?
-        get(n, addr, "/img/missing.png", "", &mut o[3])?
-        get(n, addr, "/../secret", "", &mut o[4])
+    // The server and every request at once; the first error cancels the rest and is the result.
+    let site = s.spawn_or_defer(64 * 1024, fn |&mut l, &mut requests, n, addr| () {
+        fiber.try_scope(IoError, heap.page(), fn |&mut l, &mut requests, n, addr| (g) {
+            g.spawn(fn |&mut l| () { serve(&mut l, 5) })
+            for r in &mut requests {
+                g.spawn(fn |n, addr, r| () { get(n, addr, r.path, r.tag, &mut r.out) })
+            }
+        })
     })
     s.run()
-    let r1 = server.join()
-    let r2 = browser.join()
+    let r = site.join()
     s.close()
     l.close()
-    r1?
-    r2?
+    r?
     w.print("{} files embedded, {} bytes\n", SITE.len(), total(SITE))?
-    for i in 0..o.len { w.print("{}\n", o[i])? }
+    for r in &requests { w.print("{}\n", r.out)? }
     Ok()
 }
 

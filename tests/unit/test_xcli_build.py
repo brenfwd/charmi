@@ -151,6 +151,39 @@ class TestRoutingTests(unittest.TestCase):
         self.assertEqual(build.resolve_test_module("test_xcli_build"), "tests.unit.test_xcli_build")
 
 
+class DottedTargetResolutionTests(unittest.TestCase):
+    """Names CLAUDE.md tells agents to pass resolve to the tests they select (queue spot checks logged them as unmatched)."""
+
+    def resolve(self, *argv):
+        groups = build.split_test_targets(list(argv))
+        return groups, build.unmatched_targets(groups)
+
+    def test_charmc_dotted_modules_are_charmc_files_with_or_without_k(self):
+        for argv in (["tools.debpkg"], ["-k", "tools.debpkg"]):
+            groups, unmatched = self.resolve(*argv)
+            self.assertEqual(groups, {"charmc": ["charmc/src/tools/debpkg.charmi"]})
+            self.assertEqual(unmatched, [])
+        groups, unmatched = self.resolve("-k", "tools.mancmd", "tools.minisign", "tools.packagecmd")
+        self.assertEqual(groups["charmc"], [f"charmc/src/tools/{n}.charmi" for n in ("mancmd", "minisign", "packagecmd")])
+        self.assertEqual(unmatched, [])
+
+    def test_a_std_facade_runs_the_tests_of_its_directory(self):
+        for name in ("std.db.sqlite", "std.db.migrate"):
+            groups, unmatched = self.resolve(name)
+            self.assertEqual(unmatched, [], name)
+            files = build.std_module_files([name])
+            self.assertTrue(all(f.startswith(name.replace(".", "/") + "/") for f in files), files)
+            self.assertTrue(files and all(build.has_in_file_tests(f) for f in files))
+
+    def test_a_std_module_without_tests_or_directory_stays_unmatched(self):
+        _, unmatched = self.resolve("std.time.civil", "std.time.error")
+        self.assertEqual(unmatched, ["std.time.civil", "std.time.error"])
+
+    def test_unknown_dotted_names_are_still_unmatched(self):
+        _, unmatched = self.resolve("tools.nope_not_here")
+        self.assertEqual(unmatched, ["-k tools.nope_not_here"])
+
+
 class CharmcModuleTestsTests(unittest.TestCase):
     def test_charmc_source_files_run_their_in_file_tests_with_the_llvm_words(self):
         self.assertTrue(build.is_charmc_module_tests(["charmc/src/frontend/lexer.charmi", "charmc/src/frontend/parser.charmi"]))
@@ -219,6 +252,19 @@ class MixedTargetsTests(unittest.TestCase):
         self.assertEqual(build.split_test_targets(["tests.unit.test_a", "-k", "unit_only_xyzzy", NO_CORPUS]),
                          {"unittest": ["tests.unit.test_a", "-k", "unit_only_xyzzy", "-k", NO_CORPUS]})
         self.assertEqual(build.split_test_targets(["std.str", "-k", "foo"]), {"std": ["std.str"], "corpus": ["-k", "foo"]})
+
+    def test_dotted_unittest_names_route_to_unittest(self):
+        mod = "tests.unit.test_xcli_build"
+        for argv in (["tests.unit.test_queue_runner", "tests.unit.test_affected"], [mod], [f"{mod}.MixedTargetsTests.test_x"],
+                     ["tests.charmc.test_x"], ["-k", mod]):
+            self.assertEqual(list(build.split_test_targets(argv)), ["unittest"], argv)
+        self.assertEqual(build.split_test_targets(["-k", mod]), {"unittest": [mod]})
+        self.assertEqual(build.split_test_targets([mod, "-k", "route"]), {"unittest": [mod], "corpus": ["-k", "route"]})
+
+    def test_charmc_and_std_dotted_names_keep_their_runners(self):
+        self.assertEqual(build.split_test_targets(["tools.debpkg"]), {"charmc": ["charmc/src/tools/debpkg.charmi"]})
+        self.assertEqual(build.split_test_targets(["-k", "tools.debpkg"]), {"charmc": ["charmc/src/tools/debpkg.charmi"]})
+        self.assertEqual(build.split_test_targets(["std.db.sqlite"]), {"std": ["std.db.sqlite"]})
 
     def test_a_corpus_filter_does_not_narrow_a_named_module(self):
         # charmi-units-2c's GATE_TESTS: `units_convert` matches a corpus test AND a test of test_distinct; the module

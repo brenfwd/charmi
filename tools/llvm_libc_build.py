@@ -175,32 +175,25 @@ def zig_lib_dir() -> tuple[str, str]:
     if zig is None:
         sys.exit("llvm_libc_build: zig not found; the build takes the Linux kernel headers from zig's lib directory")
     out = subprocess.run([zig, "env"], capture_output=True, text=True, check=True).stdout
-    return zig_env_field(out, "lib_dir"), zig_env_field(out, "version")
-
-
-def zig_env_field(out: str, key: str) -> str:
-    """Field ``key`` of `zig env`'s output: JSON up to zig 0.14, a ZON struct (`.lib_dir = "..."`) since."""
-    if out.lstrip().startswith("{"):
-        return str(json.loads(out)[key])
-    m = re.search(r'^\s*\.' + re.escape(key) + r'\s*=\s*"((?:[^"\\]|\\.)*)"', out, re.MULTILINE)
-    if m is None:
-        sys.exit(f"llvm_libc_build: `zig env` printed no `{key}`")
-    return json.loads('"' + m.group(1) + '"')  # a ZON string escapes as JSON's does
+    if out.lstrip().startswith("{"):  # zig before 0.15 prints JSON
+        env = json.loads(out)
+        return str(env["lib_dir"]), str(env["version"])
+    # later zig prints ZON: `.lib_dir = "...",`
+    fields = dict(re.findall(r'^\s*\.(lib_dir|version) = "([^"]*)",', out, re.M))
+    if len(fields) != 2:
+        sys.exit("llvm_libc_build: cannot read lib_dir and version from `zig env`")
+    return fields["lib_dir"], fields["version"]
 
 
 def kernel_headers(arch: str, dest: str) -> None:
     """Copies the kernel UAPI headers for ``arch`` into ``dest``."""
     lib, _ = zig_lib_dir()
     base = os.path.join(lib, "libc", "include")
-
-    # Contents only, not modes: a packaged zig's headers are read-only (Homebrew: 0444), and the arch's `asm/`
-    # overwrites the generic one's files.
-    def copy(src: str, dst: str) -> None:
-        shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=shutil.copyfile)
-
+    # copyfile: not the source's mode (Homebrew's zig files are read-only, so the asm overlay could not overwrite)
+    copy = dict(dirs_exist_ok=True, copy_function=shutil.copyfile)
     for d in KERNEL_DIRS:
-        copy(os.path.join(base, "any-linux-any", d), os.path.join(dest, d))
-    copy(os.path.join(base, ZIG_ASM_DIR[arch], "asm"), os.path.join(dest, "asm"))
+        shutil.copytree(os.path.join(base, "any-linux-any", d), os.path.join(dest, d), **copy)
+    shutil.copytree(os.path.join(base, ZIG_ASM_DIR[arch], "asm"), os.path.join(dest, "asm"), **copy)
 
 
 def elf_archiver_flags() -> list[str]:
