@@ -28,6 +28,7 @@ sys.modules["queue_runner"] = qr  # fast_lane imports it by name: the same modul
 spec.loader.exec_module(qr)
 import fast_lane  # noqa: E402
 import lane_class  # noqa: E402
+classify_real = lane_class.classify
 import queue_stats  # noqa: E402
 
 REAL_CLASSIFY = lane_class.classify  # QueueRepo replaces it for the batch tests
@@ -285,6 +286,7 @@ class QueueRepo:
         self.set_evict(False)  # the fixer path; the eviction tests turn it on
         # Every lane of these tests would be fast (none touches charmc): the batch tests take them all as gated,
         # the fast-path tests (FastPathTest) classify them for real.
+        # lanes are gated here; a master move is classified for real (classify_real) where a test says so
         self.patch(qr.lane_class, "classify", lambda *args: (lane_class.GATED, ["(test)"]))
 
     def patch(self, target, name, value):
@@ -847,20 +849,39 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.steps.calls.count("publish"), 2)
         self.assertFalse(qr.runner_alive())
 
+    def master_moves_during_the_gate(self, path: str) -> None:
+        gate = self.steps.bootstrap_gate
+
+        def gate_then_master_moves():
+            self.commit("master", path, "m", branch_from=None)
+            git(self.main, "push", "-q", "origin", "master")
+            return gate()
+        self.steps.bootstrap_gate = gate_then_master_moves
+
+    def test_a_master_move_charmc_does_not_compile_lands_without_a_spot_re_run(self):
+        self.commit("a", "a.txt", "a")
+        self.add("a", "tests.unit.test_a")
+        self.master_moves_during_the_gate("tools/m.py")
+        self.patch(qr.lane_class, "classify", classify_real)  # the master move is classified for real: FAST
+        self.run_queue(once=True)
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
+        self.assertIn("changes nothing charmc compiles", self.events())
+        self.assertEqual(self.lanes("landed"), ["a"])
+
     def test_when_master_moves_it_is_merged_in_and_only_the_spot_checks_run_again(self):
         self.commit("a", "a.txt", "a")
         self.add("a", "tests.unit.test_a")
         gate = self.steps.bootstrap_gate
 
         def gate_then_master_moves():
-            self.commit("master", "m.txt", "m", branch_from=None)
+            self.commit("master", "charmc/m.txt", "m", branch_from=None)
             git(self.main, "push", "-q", "origin", "master")
             return gate()
         self.steps.bootstrap_gate = gate_then_master_moves
         self.run_queue(once=True)
         self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "spot", "publish", "candidate_seed"])
         self.assertIn(" MASTER moved: merging origin/master into integ", self.events())
-        self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
+        self.assertTrue({"a.txt", "charmc/m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
 
     def gated_records(self):
@@ -1257,6 +1278,14 @@ class EditAndServiceTest(unittest.TestCase):
             with open(os.path.join(home, "systemd", "user", qr.SERVICE), encoding="utf-8") as f:
                 self.assertEqual(f.read(), qr.unit_text("/m"))
             ctl.assert_called_once_with("daemon-reload")
+
+
+class ChunkRunTest(unittest.TestCase):
+    def test_plain_and_filter_runs_are_split_and_a_mixed_run_is_kept(self):
+        self.assertEqual(qr.chunk_run(["a", "b", "c"], size=2), [["a", "b"], ["c"]])
+        self.assertEqual(qr.chunk_run(["-k", "x", "-k", "y", "-k", "z"], size=2), [["-k", "x", "-k", "y"], ["-k", "z"]])
+        self.assertEqual(qr.chunk_run(["m", "-k", "x", "n"], size=1), [["m", "-k", "x", "n"]])
+        self.assertEqual(qr.chunk_run([], size=2), [])
 
 
 class SpotRunsTest(unittest.TestCase):

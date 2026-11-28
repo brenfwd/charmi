@@ -108,6 +108,9 @@ IDLE_SECONDS = 1800
 FULL_GATE_PATHS = ("tools/wasm_seed.py",)  # the seed-cut logic
 FULL_GATE_DEPS = ("seed", "llvm", "llvm-libc", "llvm-libc-macos", "libcxx", "llvm-static")  # third_party/deps.toml tables
 DEPS_TOML = "third_party/deps.toml"
+# At most this many targets per `./x test` of the spot checks: one call of 31 modules ran past its 3600 s at load 55
+# (2026-11-28), a timeout that says nothing about the tests.  A `-k` filter counts as one target.
+SPOT_CHUNK = 8
 SPOT_CORPUS_CAP = 200  # import-closure corpus tests in the spot checks (distance-first: every direct importer of a typical lane)
 ATTRIBUTE_MAX = 12  # failing tests a dev re-run attributes a bootstrap red with; more only slow each probe
 AUTOFMT_MAX = 20  # files an fmt-only red may have reformatted on integ; more is a lane's mess
@@ -1431,7 +1434,18 @@ def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
                 filtered.append(words)
         else:
             plain += [w for w in words if w not in plain]
-    return ([plain] if plain else []) + filtered + import_closure_runs(worktree)
+    return [chunk for run in ([plain] if plain else []) + filtered + import_closure_runs(worktree)
+            for chunk in chunk_run(run)]
+
+
+def chunk_run(words: list[str], size: int = SPOT_CHUNK) -> list[list[str]]:
+    """`words` as runs of at most `size` targets: a run of plain targets or one of `-k` filters only is split; a run
+    mixing modules and filters is kept whole (its filters apply to its modules)."""
+    filters = words[0::2] == ["-k"] * (len(words) // 2) and len(words) % 2 == 0
+    if not filters and "-k" in words:
+        return [words]
+    step = 2 * size if filters else size
+    return [words[i:i + step] for i in range(0, len(words), step)]
 
 
 def push_integ(worktree: str, force: bool = False) -> bool:
@@ -1673,6 +1687,7 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
             return "push", f"pushing to master was refused: {pushed.stderr.strip()[-500:]}"
         log(f"MASTER moved: merging {ORIGIN_TRUNK} into {INTEG}")
         base = rev(worktree, "HEAD")
+        old_trunk = git(worktree, "merge-base", base, ORIGIN_TRUNK).stdout.strip()
         if git(worktree, "merge", "-q", "--no-ff", "--no-edit", ORIGIN_TRUNK).returncode != 0:
             resolved, bad = merge_queue._resolve_merge_conflicts(worktree, base)
             if not resolved:
@@ -1685,10 +1700,29 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
                 return "regen", out
         if not push_integ(worktree, force=EVICT) and not EVICT:
             continue  # someone pushed to integ meanwhile: the next look sees it
+        if trunk_move_is_fast(worktree, old_trunk):
+            log(f"PASS spot checks at {short(worktree)} (the new master changes nothing charmc compiles)")
+            continue
         ok, out = steps.spot(spot_tests(worktree, train))
         if not ok:
             return "spot checks", out
         log(f"PASS spot checks at {short(worktree)} (on the new master)")
+
+
+def trunk_move_is_fast(worktree: str, old_trunk: str) -> bool:
+    """Whether origin/<trunk> moved from `old_trunk` only in what charmc does not compile (lane_class FAST: tools,
+    docs, an infra push): the green stages still hold and the spot checks need no new run.  An hour of spot checks
+    after each infra push kept a green batch from landing (2026-11-28)."""
+    if not old_trunk:
+        return False
+    try:
+        path, why = lane_class.classify(worktree, old_trunk, ORIGIN_TRUNK, queue_dir())
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
+        log(f"NOTE classifying the master move failed: {err!r}")
+        return False
+    if path != lane_class.FAST:
+        log(f"NOTE the new master is {path} ({" ".join(why)[:200]}): the spot checks run again")
+    return path == lane_class.FAST
 
 
 # Stages whose red says nothing about one lane: bisecting them would blame the wrong one.
