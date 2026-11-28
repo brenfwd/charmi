@@ -67,6 +67,9 @@ pub const MAX_ENUMERATED_BITS: u32 = 8
 // `Lit` holds the integer once it lands.
 pub const Key = enum {
     Lit(Bound),
+    /// The values `lo ..= last`: a range pattern, or an interval of a column split by its range patterns
+    /// (`split_column`).
+    Span(Bound, Bound),
     /// A string pattern's interned bytes (`HPatStr.key`): strings
     /// are an open set, like wide integers.
     Str(u32),
@@ -78,6 +81,7 @@ pub const Key = enum {
 fn key_eq(a: Key, b: Key) bool {
     match (a, b) {
         (Key.Lit(x), Key.Lit(y)) => bound_eq(x, y),
+        (Key.Span(x, xl), Key.Span(y, yl)) => bound_eq(x, y) and bound_eq(xl, yl),
         (Key.Str(x), Key.Str(y)) => x == y,
         (Key.Variant(x), Key.Variant(y)) => x == y,
         (Key.Tuple, Key.Tuple) => true,
@@ -119,12 +123,45 @@ pub fn head_ctor(ps: &Pats, p: ?PatId) Abort!Key {
     let id = p?
     match pat_kind(ps, id) {
         Some(HPatKind.Lit(v)) => Ok(Key.Lit(lit_bound(v.value))),
+        Some(HPatKind.Range(v)) => Ok(Key.Span(lit_bound(v.lo), lit_bound(v.last))),
         Some(HPatKind.Str(v)) => Ok(Key.Str(v.key)),
         Some(HPatKind.Variant(v)) => Ok(Key.Variant(u32.try_from(v.variant)?)),
         Some(HPatKind.Tuple(_)) => Ok(Key.Tuple),
         Some(HPatKind.Struct(_)) => Ok(Key.Struct),
         _ => Err(Abort.Internal),
     }
+}
+
+/// The values `lo ..= last` a literal or range head matches.
+fn head_interval(ps: &Pats, p: ?PatId) ?(Bound, Bound) {
+    match pat_kind(ps, p?) {
+        Some(HPatKind.Lit(v)) => Some((lit_bound(v.value), lit_bound(v.value))),
+        Some(HPatKind.Range(v)) => Some((lit_bound(v.lo), lit_bound(v.last))),
+        _ => None,
+    }
+}
+
+/// The non-wildcard head `h` matches every value of the constructor `key`.
+fn head_covers(ps: &Pats, h: ?PatId, key: Key) Abort!bool {
+    if key is Key.Span(lo, last) {
+        let (a, b) = head_interval(ps, h) ?? return Ok(false)
+        return Ok(bound_le(a, lo) and bound_le(last, b))
+    }
+    Ok(key_eq(head_ctor(ps, h)?, key))
+}
+
+/// Adds the constructors the non-wildcard head `h` covers to `out`: its own key, or in a split column
+/// every interval it spans.
+fn push_head_keys(ps: &Pats, h: ?PatId, ctors: &Ctors, out: &mut List(Key)) Abort!void {
+    if not is_split(ctors) {
+        let c = head_ctor(ps, h)?
+        if not key_in(c, out.as_slice()) { out.push(c)? }
+        return Ok()
+    }
+    for c in ctors.list.as_slice() {
+        if head_covers(ps, h, c.key)? and not key_in(c.key, out.as_slice()) { out.push(c.key)? }
+    }
+    Ok()
 }
 
 fn sub_patterns(ps: &Pats, p: ?PatId, arity: u32, out: &mut List(?PatId)) Abort!void {
@@ -182,6 +219,109 @@ pub const Ctors = linear struct {
 }
 
 fn arity(c: Ctor) u32 { c.len }
+
+/// The constructors are the intervals of a column split by `split_column`.
+fn is_split(c: &Ctors) bool {
+    match c.list.as_slice().get(0) {
+        Some(x) => x.key is Key.Span(_, _),
+        None => false,
+    }
+}
+
+fn prev_bound(b: Bound) Bound {
+    if b.neg { return Bound { neg: true, mag: b.mag +% 1 } }
+    if b.mag == 0 { return Bound { neg: true, mag: 1 } }
+    Bound { neg: false, mag: b.mag -% 1 }
+}
+
+/// The values of a bounded integer column type, `lo ..= last`.
+fn int_domain(ts: &Types, ty: TypeId) ?(Bound, Bound) {
+    match ts.kind(ty) {
+        Ty.Int(_) => if int_info(ts, ty).is_some() {
+            Some((int_min(ts, ty), int_max(ts, ty)))
+        } else {
+            None
+        },
+        Ty.Range(r) => Some((r.lo, r.last)),
+        _ => None,
+    }
+}
+
+/// Inserts `v` into the ascending, duplicate-free `cuts`.
+fn insert_cut(cuts: &mut List(Bound), v: Bound) Abort!void {
+    var i: usize = 0
+    while i < cuts.len() {
+        let x = *cuts.get(i)?
+        if bound_eq(x, v) { return Ok() }
+        if bound_le(v, x) { break }
+        i +%= 1
+    }
+    if cuts.insert(i, v).is_err() { return Err(Abort.Internal) }
+    Ok()
+}
+
+/// A column of a bounded integer type with a range pattern among its first `rows` heads gets, instead of
+/// its type's constructors, the intervals between every literal and range bound: each head covers an
+/// interval entirely or not at all, so specializing by an interval is exact (constructor splitting).
+fn split_column(
+    ts: &Types,
+    ps: &Pats,
+    cells: []?PatId,
+    w: usize,
+    rows: usize,
+    ty: TypeId,
+    c: &mut Ctors,
+    alloc: Allocator,
+) Abort!void {
+    let (min, max) = int_domain(ts, ty) ?? return Ok()
+    var ranged = false
+    for j in 0..rows {
+        if pat_kind_of(ps, *cells.get(j *% w)?) is Some(HPatKind.Range(_)) { ranged = true }
+    }
+    if not ranged { return Ok() }
+    var cuts = List(Bound).init(alloc)
+    let r = split_cuts(ps, cells, w, rows, min, max, &mut cuts)
+    let done = if r.is_ok() { span_ctors(cuts.as_slice(), max, c) } else { r }
+    cuts.deinit()
+    done
+}
+
+/// Replaces `c`'s constructors with the intervals from each of the ascending `cuts` to the next (the last to `max`).
+fn span_ctors(cuts: []Bound, max: Bound, c: &mut Ctors) Abort!void {
+    c.list.clear()
+    c.tys.clear()
+    c.known = true
+    for i in 0..cuts.len {
+        let last = match cuts.get(i +% 1) {
+            Some(next) => prev_bound(*next),
+            None => max,
+        }
+        push_ctor(c, Key.Span(cuts[i], last), &[])?
+    }
+    Ok()
+}
+
+fn split_cuts(
+    ps: &Pats,
+    cells: []?PatId,
+    w: usize,
+    rows: usize,
+    min: Bound,
+    max: Bound,
+    cuts: &mut List(Bound),
+) Abort!void {
+    cuts.push(min)?
+    for j in 0..rows {
+        let (lo, last) = head_interval(ps, *cells.get(j *% w)?) ?? continue
+        if bound_le(min, lo) and bound_le(lo, max) { insert_cut(cuts, lo)? }
+        if bound_le(min, last) and bound_le(last, max) and not bound_eq(last, max) {
+            insert_cut(cuts, next_bound(last))?
+        }
+    }
+    Ok()
+}
+
+fn pat_kind_of(ps: &Pats, p: ?PatId) ?HPatKind { pat_kind(ps, p?) }
 
 fn next_bound(b: Bound) Bound {
     if b.neg and b.mag > 1 { return Bound { neg: true, mag: b.mag -% 1 } }
@@ -272,14 +412,17 @@ pub fn fill_ctors(ts: &mut Types, ty: TypeId, c: &mut Ctors) Abort!void {
 }
 
 /// Distinct constructors at the head of the rows, in order.
-fn column_ctors(ps: &Pats, cells: []?PatId, w: usize, out: &mut List(Key)) Abort!void {
+fn column_ctors(
+    ps: &Pats,
+    cells: []?PatId,
+    w: usize,
+    ctors: &Ctors,
+    out: &mut List(Key),
+) Abort!void {
     var i: usize = 0
     while i < cells.len {
         let h = *cells.get(i)?
-        if not is_wild(ps, h) {
-            let c = head_ctor(ps, h)?
-            if not key_in(c, &out) { out.push(c)? }
-        }
+        if not is_wild(ps, h) { push_head_keys(ps, h, ctors, out)? }
         i +%= w
     }
     Ok()
@@ -305,7 +448,7 @@ fn specialize(
             wild_row(ar, out)?
             out.extend_from_slice(rest)?
             n +%= 1
-        } else if key_eq(head_ctor(ps, h)?, key) {
+        } else if head_covers(ps, h, key)? {
             sub_patterns(ps, h, ar, out)?
             out.extend_from_slice(rest)?
             n +%= 1
@@ -531,7 +674,8 @@ pub fn seq_useful(
     let ty = *tys.get(0)?
     let rest_tys = tys.slice(1, w)?
     var ctors = new_ctors(alloc)
-    let r0 = useful_ctors(ts, ty, &mut ctors)
+    var r0 = useful_ctors(ts, ty, &mut ctors)
+    if r0.is_ok() { r0 = split_column(ts, ps, cells, w, cut, ty, &mut ctors, alloc) }
     if r0.is_err() {
         ctors.deinit()
         return r0
@@ -586,10 +730,7 @@ fn seq_useful_in(
     while j < cut {
         complete.push(is_complete(&present, ctors))?
         let h = *cells.get(j *% w)?
-        if not is_wild(ps, h) {
-            let c = head_ctor(ps, h)?
-            if not key_in(c, &present) { present.push(c)? }
-        }
+        if not is_wild(ps, h) { push_head_keys(ps, h, ctors, present)? }
         j +%= 1
     }
     let comp = complete.as_slice()
@@ -603,8 +744,7 @@ fn seq_useful_in(
             if is_wild(ps, h) {
                 if flag(comp, j) { wild_complete_query = true } else { wild_open_query = true }
             } else {
-                let c = head_ctor(ps, h)?
-                if not key_in(c, &keys) { keys.push(c)? }
+                push_head_keys(ps, h, ctors, keys)?
             }
         }
         j +%= 1
@@ -705,7 +845,7 @@ fn specialize_items(
             sub.cells.extend_from_slice(tail)?
             sub.query.push(flag(query, j) and flag(comp, j))?
             origin.push(j)?
-        } else if key_eq(head_ctor(ps, h)?, key) {
+        } else if head_covers(ps, h, key)? {
             sub_patterns(ps, h, ar, &mut sub.cells)?
             sub.cells.extend_from_slice(tail)?
             sub.query.push(flag(query, j))?
@@ -866,7 +1006,9 @@ pub fn witness(
     if not inhabited(ts, ty, alloc)? { return Ok(false) }
     var present = List(Key).init(alloc)
     var c = new_ctors(alloc)
-    match fill_ctors(ts, ty, &mut c) {
+    var filled = fill_ctors(ts, ty, &mut c)
+    if filled.is_ok() { filled = split_column(ts, ps, cells, w, cells.len / w, ty, &mut c, alloc) }
+    match filled {
         Ok(_) => {
             var tmp = List(?PatId).init(alloc)
             var sub = List(Piece).init(alloc)
@@ -917,7 +1059,7 @@ fn witness_in(
     let w = tys.len
     let ty = *tys.get(0)?
     let rest_tys = tys.slice(1, w)?
-    column_ctors(ps, cells, w, present)?
+    column_ctors(ps, cells, w, ctors, present)?
     if covers_inhabited(ts, &present, ctors, alloc)? {
         for c in ctors.list.as_slice() {
             if not ctor_inhabited(ts, ctors, c, alloc)? { continue }
@@ -1147,6 +1289,12 @@ fn ctor_text_in(
                 return Ok(t.extend_from_slice("false")?)
             }
             put_bound(t, v)
+        },
+        Key.Span(lo, last) => {
+            put_bound(t, lo)?
+            if bound_eq(lo, last) { return Ok() }
+            t.extend_from_slice("..=")?
+            put_bound(t, last)
         },
     }
 }
