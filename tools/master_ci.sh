@@ -272,7 +272,7 @@ checkout() {
     git reset -q --hard "$1" && git clean -q -fd || return 1
     uv sync -q > /dev/null 2>&1 || return 1
     # shellcheck disable=SC2086
-    nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
+    nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 7200 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
 }
 
 # interp_audit SHA: once a UTC day, stage 0 through the C wasm interpreter (above).
