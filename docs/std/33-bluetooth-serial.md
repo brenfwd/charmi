@@ -107,7 +107,7 @@ replies with `std.event` (`register(RfcommStream, &link, ...)`), as it would on 
 ### In a fiber service: stop, stalls and deadlines
 
 `fiber.connect_rfcomm(net, addr, chan, t)` parks a fiber for a page, and `fiber.connect_rfcomm_or(stop, net, addr, chan, t)`
-also ends with `Err(IoError.Cancelled)` the moment `stop` (a `sync.Cancel`) fires, instead of waiting out the page.
+also ends with `Err(IoError.Cancelled)` the moment `stop` (a `sync.Cancel`) fires, instead of waiting out the page; both run out `t` with `Err(IoError.TimedOut)`, as `connect_timeout` does.
 The link is a `fiber.RfcommConn`: `read_or` / `write_or` / `with_cancel(stop)` take the same cancel.  Its errors tell a
 retry loop what happened: `set_timeout` (one wait went too long: a stalled peer) ends with `TimedOut`, `set_deadline`
 (the whole job is past its end) with `DeadlineExceeded`, neither is `WouldBlock`.  `link.readable_now()` asks, without
@@ -137,7 +137,7 @@ fn print_job(net: &Net, stop: Cancel, addr: BtAddr, job: []u8) IoError!u8 {
 ### In a fiber service: stop, stalls and deadlines
 
 `fiber.connect_rfcomm(net, addr, chan, t)` parks a fiber for a page, and `fiber.connect_rfcomm_or(stop, net, addr, chan, t)`
-also ends with `Err(IoError.Cancelled)` the moment `stop` (a `sync.Cancel`) fires, instead of waiting out the page.
+also ends with `Err(IoError.Cancelled)` the moment `stop` (a `sync.Cancel`) fires, instead of waiting out the page; both run out `t` with `Err(IoError.TimedOut)`, as `connect_timeout` does.
 The link is a `fiber.RfcommConn`: `read_or` / `write_or` / `with_cancel(stop)` take the same cancel.  Its errors tell a
 retry loop what happened: `set_timeout` (one wait went too long: a stalled peer) ends with `TimedOut`, `set_deadline`
 (the whole job is past its end) with `DeadlineExceeded`, neither is `WouldBlock`.  `link.readable_now()` asks, without

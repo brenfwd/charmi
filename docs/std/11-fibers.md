@@ -41,7 +41,7 @@ async and no coloured functions.
   (has anything arrived? never waits; also `fiber.readable_now(S, &src)`), `shutdown`, `close`.  `fiber.Listener.bind(env.net(), "127.0.0.1:8080")?`
   (or `fiber.Listener.from(listener)`) and `l.accept()?` give `Conn`s;
   `fiber.connect(env.net(), addr)?` connects, and `fiber.connect_timeout(net, addr, d)?`
-  gives up after `d` (`WouldBlock`) instead of the kernel's minutes of SYN retries.
+  gives up after `d` (`TimedOut`) instead of the kernel's minutes of SYN retries.
   `fiber.wait_readable(S, &src)` / `wait_writable` wait on any
   `event.Source` -- one waiting fiber per descriptor at a time.  With no
   scheduler on the thread a `Conn`'s timeout limits each `poll(2)` (no
