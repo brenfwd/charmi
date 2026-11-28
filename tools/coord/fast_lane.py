@@ -35,6 +35,7 @@ from lane_class import GATED, LANDS_ALONE, OPTIMISTIC
 
 FAST_LANE = "queue-fast"  # the worktree charmi-queue-fast and the log directory ~/.cache/charmi-tmp/queue-fast
 PUSH_ATTEMPTS = 3  # merges onto a trunk that moved under the checks before the lane waits for the next pass
+SEEN_T2_VERDICT = "master-ci-t2.seen"  # the same for T2 (`latest-t2`)
 SEEN_VERDICT = "master-ci.seen"  # under the queue directory: the last master-ci verdict line acted on
 INFRA = "INFRA"  # check's answer for a red that is the machine's (queue_policy.REQUEUE): the lane is tried again later
 BUSY = threading.Lock()  # held while a pass runs: the runner starts itself again on new code only between passes
@@ -242,28 +243,39 @@ def reapplied(worktree: str, entry, tip: str) -> str:
 
 
 def check_master_ci(worktree: str, steps) -> None:
-    """Log master-ci's newest verdict once (`TRUNK GREEN|RED <sha> ...`); a RED that names a fast lane's merge as
-    its culprit reverts that merge."""
-    try:
-        with open(os.path.join(steps.master_ci_dir, "latest"), encoding="utf-8") as f:
-            line = f.read().strip()
-    except OSError:
-        return
-    seen = os.path.join(qr.queue_dir(), SEEN_VERDICT)
-    with contextlib.suppress(OSError), open(seen, encoding="utf-8") as f:
-        if f.read().strip() == line:
-            return
-    words = line.split()
-    if len(words) >= 2 and act_on_verdict(worktree, steps, words):
-        with open(seen, "w", encoding="utf-8") as f:
-            f.write(line + "\n")
+    """Log master-ci's newest verdict of each tier once (`TRUNK GREEN|RED|INFRA <sha> ...`, `TRUNK T2 ...`); a T1 RED
+    that names a fast lane's merge as its culprit reverts that merge.  T2 is only logged."""
+    for name, seen_file, act in (("latest", SEEN_VERDICT, act_on_verdict), ("latest-t2", SEEN_T2_VERDICT, log_t2_verdict)):
+        try:
+            with open(os.path.join(steps.master_ci_dir, name), encoding="utf-8") as f:
+                line = f.read().strip()
+        except OSError:
+            continue
+        seen = os.path.join(qr.queue_dir(), seen_file)
+        with contextlib.suppress(OSError), open(seen, encoding="utf-8") as f:
+            if f.read().strip() == line:
+                continue
+        words = line.split()
+        if len(words) >= 2 and act(worktree, steps, words):
+            with open(seen, "w", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+
+def log_t2_verdict(worktree: str, steps, words: list[str]) -> bool:
+    """T2's verdict (`<sha> GREEN|RED|INFRA <stages>`) is logged only: no revert, no trunk-red change."""
+    qr.log(f"TRUNK T2 {words[1]} {words[0][:9]} {' '.join(words[2:])}".rstrip())
+    return True
 
 
 def act_on_verdict(worktree: str, steps, words: list[str]) -> bool:
-    """Log one verdict (`<sha> GREEN|RED <stages> [culprit <sha>]`).  A RED is a fixer's to fix, except a bootstrap or
-    charmc-build failure (REVERT_STAGES) naming a landed lane's merge: that merge is reverted.  False when the
-    revert could not be pushed (the next pass tries again)."""
+    """Log one T1 verdict (`<sha> GREEN|RED <stages> [culprit <sha>]|INFRA <stages>`).  INFRA (a tier out of time
+    twice) says nothing about the code: logged, nothing cleared or reverted.  A RED is a fixer's to fix, except a T1
+    failure (REVERT_STAGES) naming a landed lane's merge: that merge is reverted.  False when the revert could not be
+    pushed (the next pass tries again)."""
     sha, verdict = words[0], words[1]
+    if verdict == "INFRA":
+        qr.log(f"TRUNK INFRA {sha[:9]} {' '.join(words[2:])} (master-ci ran out of time: the machine, not the code)")
+        return True
     if verdict != "RED":
         qr.log(f"TRUNK GREEN {sha[:9]}")
         qr.clear_trunk_red()
@@ -288,7 +300,7 @@ def culprit_detail(steps, culprit: str) -> str:
     return ""
 
 
-REVERT_STAGES = ("bootstrap", "charmc-build")  # master-ci stages whose failure reverts the culprit's merge
+REVERT_STAGES = ("bootstrap", "charmc-build", "corpus")  # master-ci T1 (master_ci_verdict.py): a failure reverts the culprit's merge
 
 
 def landed_by_merge(worktree: str, merge: str):

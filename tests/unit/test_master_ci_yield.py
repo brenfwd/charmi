@@ -262,10 +262,10 @@ class SlotScopeTest(unittest.TestCase):
 
     def test_the_slots_are_taken_after_the_build_and_before_the_heavy_stages(self):
         slots = self.at("take_slots run")
-        self.assertLess(self.at('if ! checkout "$sha"'), slots)
+        self.assertLess(self.at('checkout "$sha"\nc=$?'), slots)
         self.assertLess(self.at("tools/vendored.py"), slots)
-        self.assertLess(slots, self.at("./ci.sh --no-preflight --bootstrap"))
-        self.assertLess(slots, self.at('./ci.sh --no-preflight --cache-rotate > "$O/$sha.main.log"'))
+        self.assertLess(slots, self.at('bootstrap_run "$CHARMI_CI_JOBS" &'))
+        self.assertLess(slots, self.at('t1_run "$CHARMI_CI_JOBS"\n'))
 
     def test_no_slot_is_held_while_deciding_to_skip_a_sha(self):
         self.assertLess(self.at("skip_run"), self.at("take_slots run"))

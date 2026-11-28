@@ -95,6 +95,7 @@ from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import lane_class
 import merge_drivers
 import merge_queue
+import base_results
 import queue_policy as policy
 import seed_step
 import session_trailer
@@ -2109,7 +2110,6 @@ LAND = "land"  # run_stages' resume point after the last stage: nothing left but
 BISECT_BUDGET = 2700  # seconds of probes one red stage may cost the batch before it is split instead
 LAND_RETRY_SECONDS = 60  # between tries of a landing the network or the remote refused
 TRUNK_RED_FILE = "trunk-red.json"  # under the queue directory: the stages waived because the trunk is red, for list and the status page
-BASE_VERDICTS: dict[tuple, tuple[bool, str]] = {}  # (trunk sha, stage, failing items) -> the items' probe on the trunk alone
 
 
 class BisectBudget(Exception):
@@ -2164,16 +2164,21 @@ def red_kit(worktree: str, steps, train: list[Entry], stage: str, out: str, whol
     return stage_kit(worktree, steps, train, stage, whole)
 
 
-def base_verdict(worktree: str, stage: str, kit: RedKit) -> tuple[bool, str]:
-    """The kit's items on origin/<trunk> alone: (red, output), remembered per trunk commit (a red trunk is asked
-    once per stage, not once per batch); an infrastructure failure is not remembered."""
-    key = (rev(worktree, ORIGIN_TRUNK), stage, kit.items)
-    if key not in BASE_VERDICTS:
-        verdict = kit.probe([])
-        if policy.is_infra(verdict[1]):
-            return verdict
-        BASE_VERDICTS[key] = verdict
-    return BASE_VERDICTS[key]
+def base_verdict(worktree: str, stage: str, kit: RedKit) -> tuple[bool, str, frozenset | None]:
+    """The kit's items on origin/<trunk> alone: (red, output, the failing items when known without parsing the
+    output).  Read from the base-results cache shared with master-ci (base_results.py) when it knows them all, else
+    probed and recorded there; an infrastructure failure is not recorded."""
+    trunk = rev(worktree, ORIGIN_TRUNK)
+    known = base_results.lookup(base_results.load(trunk), stage, kit.items)
+    if known is not None:
+        red, failing = known
+        log(f"BASE {stage} on {trunk[:9]}: {'red' if red else 'green'} in base-results (no probe)")
+        return red, f"base-results {trunk[:9]}: {' '.join(sorted(failing)) or 'green'}", failing
+    red, text = kit.probe([])
+    if not policy.is_infra(text):
+        failing = (kit.items_of(text) or kit.items) if red else frozenset()
+        base_results.record(trunk, stage, sorted(failing), checked=sorted(kit.items | failing))
+    return red, text, None
 
 
 def bisect(worktree: str, steps, train: list[Entry], stage: str, out: str, kit: RedKit, base_items: frozenset):
@@ -2231,11 +2236,12 @@ def settle_red(worktree: str, steps, train: list[Entry], stage: str, out: str, r
                 return red._replace(items=kit.items, can_rerun=False)
             return red._replace(rerun_red=not ok)
         if action == Action.PROBE_BASE:
-            base_red, text = base_verdict(worktree, stage, kit)
+            base_red, text, failing = base_verdict(worktree, stage, kit)
             git(worktree, "reset", "-q", "--hard", head)
             # a base that is red without naming anything (it does not build) fails everything the candidate fails
-            return red._replace(base_red=base_red, base_infra=policy.is_infra(text),
-                                base_items=(kit.items_of(text) or kit.items) if base_red else frozenset())
+            if failing is None:
+                failing = (kit.items_of(text) or kit.items) if base_red else frozenset()
+            return red._replace(base_red=base_red, base_infra=policy.is_infra(text), base_items=failing)
         found, how = bisect(worktree, steps, train, stage, out, kit, red.base_items)
         kit = kit._replace(how=how)
         git(worktree, "reset", "-q", "--hard", head)
