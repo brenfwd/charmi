@@ -62,19 +62,13 @@ vscode: ## Build the VS Code extension (.vsix); needs bun
 
 install: vendored install-compiler ## Build the vendored libraries, install charmi/charmc on PATH (run `make install-vscode` for the VS Code extension)
 
-install-compiler: compiler ## Link charmi/charmc into $(PREFIX)/bin (std is found through the checkout)
+install-compiler: compiler ## Install charmi/charmc plus a std snapshot into $(PREFIX)/share/charmi/<sha>, linked from $(PREFIX)/bin
 	@$(MAKE) --no-print-directory link-compiler
 
 # The links alone (no build).  A file there that is not a link is the user's: never replaced.
 link-compiler:
-	mkdir -p "$(PREFIX)/bin"
-	@for n in $(LINKED); do \
-		if [ -e "$(PREFIX)/bin/$$n" ] && [ ! -L "$(PREFIX)/bin/$$n" ]; then \
-			echo "error: $(PREFIX)/bin/$$n is a file, not a link: not replacing it (move it away, or set PREFIX)"; exit 1; \
-		fi; \
-	done
-	@for n in $(LINKED); do ln -sfn "$(BIN)/$$n" "$(PREFIX)/bin/$$n"; done
-	@echo "installed: $(PREFIX)/bin/charmi -> $$(readlink "$(BIN)/charmi")"
+	@# a versioned copy of the binaries and std under $(PREFIX)/share/charmi/<sha> (tools/install.py keeps 3)
+	@uv run python tools/install.py --prefix "$(PREFIX)"
 	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "note: add $(PREFIX)/bin to your PATH";; esac
 
 install-vscode: vscode ## Install the .vsix into VS Code (skips with a note if `code` is not on PATH)
@@ -86,7 +80,7 @@ install-vscode: vscode ## Install the .vsix into VS Code (skips with a note if `
 
 uninstall: ## Remove the links from $(PREFIX)/bin (only links into this checkout)
 	@for n in $(LINKED); do \
-		if [ -L "$(PREFIX)/bin/$$n" ] && [ "$$(readlink "$(PREFIX)/bin/$$n")" = "$(BIN)/$$n" ]; then \
+		if [ -L "$(PREFIX)/bin/$$n" ] && case "$$(readlink "$(PREFIX)/bin/$$n")" in "$(BIN)/$$n"|"$(PREFIX)/share/charmi/"*) true;; *) false;; esac; then \
 			rm -f "$(PREFIX)/bin/$$n" && echo "removed $(PREFIX)/bin/$$n"; \
 		elif [ -e "$(PREFIX)/bin/$$n" ] || [ -L "$(PREFIX)/bin/$$n" ]; then \
 			echo "kept $(PREFIX)/bin/$$n: not a link into this checkout"; \

@@ -6,14 +6,14 @@ use a tuple).  Floats are not keys; the C0005 names the part that is not (`eleme
 says how to fix that part.  Enums with payloads and structs with private fields implement
 `collections.Hashable`.
 
-`List` sorts: `sort()` (integers, `bool`, `Range`, `[]u8` bytewise, tuples part by part, `Ordered`), `sort_by(fn (a,
-b) { .. })`, `sort_by_key(fn (x) { key })` (stable), and `sort_by_ctx(&ctx, fn (c, a, b) { .. })` when the
-comparison reads other state; the `unstable` forms allocate nothing.  `sort_by` and `sort_by_key` take closures that may
-capture; `sort_by_ctx` passes shared state as the context.
+`List` sorts: `sort()` (integers, `bool`, `Range`, `[]u8` bytewise, tuples part by part, `Ordered`), `sort_with(fn (a,
+b) { .. })`, `sort_by_key(fn (x) { key })` (stable), and `sort_with_ctx(&ctx, fn (c, a, b) { .. })` when the
+comparison reads other state; the `unstable` forms allocate nothing.  `sort_with` and `sort_by_key` take closures that may
+capture; `sort_with_ctx` passes shared state as the context.
 
-A key path, `.field`, names a field of the element type where a closure would only read it: `sort_on(.f)` (stable),
+A key path, `.field`, names a field of the element type where a closure would only read it: `sort_by(.f)` (stable),
 `min_by(.f)` / `max_by(.f)` (`?&T`), `index_by(.f)` (`Map(F, &T)`, last of equal keys wins) and `group_by(.f)`
-(`Map(F, List(&T))`).  `F` must be ordered (`sort_on`, `min_by`, `max_by`) or hashable (`index_by`, `group_by`) and
+(`Map(F, List(&T))`).  `F` must be ordered (`sort_by`, `min_by`, `max_by`) or hashable (`index_by`, `group_by`) and
 copyable, and `pub` (the library reads it from another module); an unknown field or another type is C0005 at the `.f` token, with the fields listed.  `std.meta.KeyPath`
 is the parameter type for your own APIs (`comptime k: KeyPath`, `ValueAt(T, k)` for the field's type).  One field
 only for now: `.address.city` is a later change.  The results borrow the list; the closure forms stay for
@@ -21,11 +21,11 @@ computed keys.
 
 ```charmi
 recs.sort_by_key(fn (r) { r.id })?       // before
-recs.sort_on(.id)?                        // after
+recs.sort_by(.id)?                        // after
 let by_id = recs.index_by(.id)?           // Map(u32, &Rec)
 let by_city = recs.group_by(.city)?       // Map([]u8, List(&Rec))
 let oldest = recs.max_by(.age)            // ?&Rec
-ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?
+ids.sort_with_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?
 var out = List(u8).init(a)
 fmt("{:<col$}|{:>8}\n", name, total).append_to_bytes(&mut out)?   // `col: usize` in scope
 let shown = meta.tag_name(Shape, &shape)                           // "Circle"

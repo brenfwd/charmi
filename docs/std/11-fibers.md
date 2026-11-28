@@ -35,11 +35,13 @@ async and no coloured functions.
   with a message or an `Atomic(bool)` flag, and bound I/O with timeouts.
 * `fiber.Conn.from(stream)` makes a non-blocking `net.TcpStream` that parks
   instead of blocking: `read`, `write`, `write_all`, `flush` (an
-  `io.Reader` / `io.Writer`), `set_timeout(Some(d))` (`WouldBlock` once it
-  passes), `shutdown`, `close`.  `fiber.Listener.bind(env.net(), "127.0.0.1:8080")?`
+  `io.Reader` / `io.Writer`), `set_timeout(Some(d))` (`TimedOut` once one wait
+  passes: a stalled peer), `set_deadline(clock, Some(t))` (`DeadlineExceeded` once the whole
+  operation is past `t`; neither is `WouldBlock`, which keeps meaning "try again"), `readable_now()`
+  (has anything arrived? never waits; also `fiber.readable_now(S, &src)`), `shutdown`, `close`.  `fiber.Listener.bind(env.net(), "127.0.0.1:8080")?`
   (or `fiber.Listener.from(listener)`) and `l.accept()?` give `Conn`s;
   `fiber.connect(env.net(), addr)?` connects, and `fiber.connect_timeout(net, addr, d)?`
-  gives up after `d` (`WouldBlock`) instead of the kernel's minutes of SYN retries.
+  gives up after `d` (`TimedOut`) instead of the kernel's minutes of SYN retries.
   `fiber.wait_readable(S, &src)` / `wait_writable` wait on any
   `event.Source` -- one waiting fiber per descriptor at a time.  With no
   scheduler on the thread a `Conn`'s timeout limits each `poll(2)` (no
@@ -74,7 +76,7 @@ fibers for many connections; the two mix through `Inbox` and `Channel`
 `thread.Scope`).  See examples/44_fibers.charmi.
 
 
-### A service with its own state: `sync.Actor(S)`
+### A service with its own state: `actor.Actor(S)`
 
 When a value has its own loop and lifetime (a printer queue, a rate limiter, a cache warmer) and other fibers need
 it, give it to an actor.  One fiber of the scope owns the value and runs the closures sent to it one at a time, in
@@ -86,7 +88,7 @@ Before: a `Channel` of job enums, a loop fiber with a `match`, a reply channel p
 After:
 
 ```
-var printer = sync.Actor(Printer).start(alloc, g, Printer.init(cfg))?   // g: the fiber.scope's group
+var printer = actor.Actor(Printer).start(alloc, g, Printer.init(cfg))?   // g: the fiber.scope's group
 printer.send("a", fn (p, label) { p.enqueue(label) })                    // returns at once; a plain fn, data moved in
 let queued = printer.call(fn |label| (p) { p.enqueue(label); p.pending() })   // parks for the result
 let h = printer.handle()                                                // copyable, for other fibers
