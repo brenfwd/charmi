@@ -811,6 +811,10 @@ class Steps:
             log("PREFLIGHT " + ", ".join(laps))
         return ok, out
 
+    def style_update(self) -> tuple[bool, str]:
+        """Delete or lower the style-lint baseline rows (`./x style-lint --update`); the caller checks and commits."""
+        return self.sh("style", os.path.join(self.worktree, "x"), "style-lint", "--update")
+
     def ratchet_update(self) -> tuple[bool, str]:
         """Lower tools/ratchet.json to the current counts (`./x ratchet --update`); the caller checks and commits."""
         return self.sh("ratchet", os.path.join(self.worktree, "x"), "ratchet", "--update")
@@ -1086,6 +1090,7 @@ class PreflightFailure(NamedTuple):
     commits: list[str]  # trailer only
     autofmt: bool  # fmt, and every file from a `Diff in` line (not a syntax error: that is broken code)
     autoratchet: bool = False  # ratchet, and it asks to lower the counts (`./x ratchet --update` may fix it)
+    autostyle: bool = False  # style-lint baseline rows to delete or lower and no new finding (`./x style-lint --update`)
 
 
 PREFLIGHT_FAIL = re.compile(r"^preflight: FAIL: (.*)$", re.MULTILINE)
@@ -1098,6 +1103,9 @@ PREFLIGHT_FILE_LINES = {  # check -> the output lines that name its files (group
 }
 RATCHET_LOWER = "lower the counts"  # ratchet's FAIL line when tools/ratchet.json can be lowered
 RATCHET_BASELINE = "tools/ratchet.json"
+STYLE_BASELINE = "tools/style-lint-baseline.tsv"
+STYLE_STALE = re.compile(r"^style-lint: \S+: `.*` (?:no longer offends: delete the row|shrank to \d+: lower the row)",
+                         re.MULTILINE)
 FMT_SYNTAX = re.compile(r"^error: (\S+) not formatted", re.MULTILINE)
 FAIL_CHECKS = (("tracked files under scratch/", "scratch"), ("Claude-Session trailer", "trailer"),
                ("unconverted", "defer-let"), ("formatting check failed", "fmt"), ("uses a construct newer", "seed"))
@@ -1118,7 +1126,8 @@ def preflight_failure(out: str) -> PreflightFailure:
         files = [f.strip() for f in fail.split(" in ", 1)[-1].split("\n")[0].split(",") if f.strip()]
     autofmt = check == "fmt" and bool(files) and not FMT_SYNTAX.search(out)
     autoratchet = check == "ratchet" and RATCHET_LOWER in out
-    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt, autoratchet)
+    autostyle = check in ("lint", "style-lint") and bool(STYLE_STALE.search(out)) and "new finding(s)" not in out
+    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt, autoratchet, autostyle)
 
 
 BOOTSTRAP_FAIL = re.compile(r"^\s*FAIL\s+((?:run|reject|test)/\S+)$", re.MULTILINE)
@@ -1875,6 +1884,60 @@ def ratchet_lowered(worktree: str) -> bool:
         return False
 
 
+def style_rows(text: str) -> tuple[list[str], dict[tuple[str, ...], list[int]]]:
+    """The style-lint baseline's non-row lines (header) and its rows: (rule, path, item) -> measures, largest first."""
+    header, rows = [], {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            header.append(line)
+            continue
+        cols = line.split("\t")
+        measure = int(cols[3]) if len(cols) > 3 and cols[3].isdigit() else 0
+        rows.setdefault(tuple(cols[:3]), []).append(measure)
+    return header, {k: sorted(v, reverse=True) for k, v in rows.items()}
+
+
+def style_lowered(worktree: str) -> bool:
+    """The worktree's style-lint baseline differs from HEAD's, keeps its header, and only deletes rows or lowers measures."""
+    old = git(worktree, "show", f"HEAD:{STYLE_BASELINE}").stdout
+    try:
+        with open(os.path.join(worktree, STYLE_BASELINE), encoding="utf-8") as f:
+            new = f.read()
+    except OSError:
+        return False
+    (old_head, old_rows), (new_head, new_rows) = style_rows(old), style_rows(new)
+    if new == old or new_head != old_head:
+        return False
+    return all(key in old_rows and len(vals) <= len(old_rows[key]) and all(v <= o for v, o in zip(vals, old_rows[key]))
+               for key, vals in new_rows.items())
+
+
+def autostyle(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
+    """A preflight red that is only style-lint baseline rows that no longer offend or shrank: `./x style-lint
+    --update` on integ, like autoratchet.  Refused (False) when the update fails or its diff adds a row, raises a
+    measure or changes the header.  Once per tree (`tried`)."""
+    head = rev(worktree, "HEAD")
+    if not preflight_failure(out).autostyle or head in tried:
+        return False
+    tried.add(head)
+    ok, update_out = steps.style_update()
+    if not ok or not style_lowered(worktree):
+        why = failure_lines(update_out) if not ok else f"{STYLE_BASELINE} is unchanged or would grow"
+        log(f"AUTOSTYLE refused: {why}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    lanes = " ".join(e.lane for e in train)
+    git(worktree, "add", "--", STYLE_BASELINE)
+    if git(worktree, "commit", "-q", "-m", f"integ: style-lint baseline lowered ({lanes})").returncode != 0:
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    log(f"AUTOSTYLE preflight: baseline lowered on origin/{INTEG} at {short(worktree)} ({lanes})")
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return True
+
+
 def autoratchet(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
     """A preflight red that is only ratchet counts that fell: record them on integ (`./x ratchet --update`) and go
     on, like autofmt.  Refused (False, the caller attributes the red) when the update fails, changes nothing, or
@@ -2015,6 +2078,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on integ
     fmt_tried: set[str] = set()  # trees autofmt has run on: once each
     ratchet_tried: set[str] = set()  # ... and autoratchet
+    style_tried: set[str] = set()  # ... and autostyle
     while True:
         if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
             if not train:
@@ -2040,6 +2104,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                     formatted[lane] = formatted.get(lane, []) + files
                 continue
             if stage == "preflight" and EVICT and autoratchet(worktree, steps, train, out, ratchet_tried):
+                continue
+            if stage == "preflight" and EVICT and autostyle(worktree, steps, train, out, style_tried):
                 continue
             evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
         except StageFlake as flake:  # the failing targets pass again: the spot stage counts as green
