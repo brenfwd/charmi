@@ -1490,6 +1490,7 @@ class DispatcherTest(unittest.TestCase):
 
     def test_every_queue_runner_subcommand_is_routed(self):
         self.assertEqual(set(self.mq.QUEUE_COMMANDS), set(qr.SUBCOMMANDS))
+        self.assertLessEqual({"evict", "rm", "remove"}, set(self.mq.QUEUE_COMMANDS))
         for word in ("restart", "status", "edit"):
             fake = mock.Mock()
             fake.main.return_value = 7
@@ -1502,6 +1503,51 @@ class DispatcherTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(self.mq.main(["somelane", "restart"]), 2)
         self.assertIn("subcommand", err.getvalue())
+
+
+class CwdUntouchedTest(unittest.TestCase):
+    """`./x queue evict|rm|remove LANE` and the bare lane-merging CLI leave the cwd repo's HEAD and reflog alone (an
+    unrouted `evict` once reset the main checkout and merged the lane into it, 2026-11-27)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        for argv in (["init", "-q", "-b", "master"], ["config", "user.name", "t"], ["config", "user.email", "t@x"]):
+            git(self.repo, *argv)
+        for name in ("base", "lane"):
+            with open(os.path.join(self.repo, f"{name}.txt"), "w", encoding="utf-8") as f:
+                f.write(name)
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-qm", name)
+            if name == "base":
+                git(self.repo, "branch", "lane")
+        git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+
+    def state(self):
+        return (git(self.repo, "rev-parse", "HEAD"), git(self.repo, "reflog"), git(self.repo, "status", "--porcelain"))
+
+    def run_cli(self, *argv):
+        env = {**os.environ, "CHARMI_QUEUE_DIR": os.path.join(self.tmp, "queue")}
+        return subprocess.run([sys.executable, "-I", os.path.join(COORD, "merge_queue.py"), *argv], cwd=self.repo, env=env,
+                              capture_output=True, text=True, check=False, timeout=120)
+
+    def test_queue_subcommands_never_touch_the_cwd_repo(self):
+        before = self.state()
+        for argv in (["evict", "lane", "--reason", "x"], ["rm", "lane"], ["remove", "lane"]):
+            done = self.run_cli(*argv)
+            self.assertEqual(done.returncode, 1, done.stderr)  # the lane is not queued
+            self.assertNotIn("unrecognized", done.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_the_lane_merging_cli_refuses_without_a_root(self):
+        before = self.state()
+        done = self.run_cli("lane")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("--root", done.stderr)
+        self.assertEqual(self.state(), before)
 
 
 BOOTSTRAP_RED = """  FAIL     run/url_wpt.charmi
@@ -1750,6 +1796,32 @@ class DevRerunTest(unittest.TestCase):
                 f.write("r\n")
             with self.assertRaises(qr.EvictionRequested):
                 steps.sh("spot re-run", "sh", "-c", "sleep 600 & wait", write_log=False)
+
+
+class SlowUnitModulesTest(unittest.TestCase):
+    """test_cross (~26 min) is dropped from the spot checks unless the train touches cross/target code."""
+
+    def drop(self, changed, words):
+        done = subprocess.CompletedProcess([], 0, stdout="\n".join(changed), stderr="")
+        with mock.patch.object(qr, "git", return_value=done), mock.patch.object(qr, "log"):
+            return qr.drop_slow_modules("/w", words)
+
+    def test_it_is_dropped_when_no_cross_path_changed(self):
+        self.assertEqual(self.drop(["tools/coord/x.py"], ["tests.unit.test_cross", "tests.unit.test_a"]),
+                         ["tests.unit.test_a"])
+
+    def test_it_stays_when_cross_or_darwin_code_changed(self):
+        words = ["tests.unit.test_cross"]
+        self.assertEqual(self.drop(["charmc/src/codegen/x.charmi"], words), words)
+        self.assertEqual(self.drop(["std/darwin_x.charmi"], words), words)
+
+    def test_a_k_filter_is_kept_as_named(self):
+        words = ["tests.unit.test_cross", "-k", "arm"]
+        self.assertEqual(self.drop(["tools/coord/x.py"], words), words)
+
+    def test_an_unreadable_diff_keeps_it(self):
+        with mock.patch.object(qr, "git", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="")):
+            self.assertEqual(qr.drop_slow_modules("/w", ["tests.unit.test_cross"]), ["tests.unit.test_cross"])
 
 
 class ImportClosureRunsTest(unittest.TestCase):
