@@ -18,6 +18,7 @@ import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
 import sema.coerce_borrow
+import sema.ct_cache
 import sema.hir
 import sema.state_say.say_ty
 import sema.state_say.say_ts_text
@@ -130,16 +131,11 @@ pub fn store(ck: &mut Checker, v: ConstValue) Abort!u32 {
 @recursive(max_depth = 1024)
 pub fn eval_const(ck: &mut Checker, sym: SymId, use_span: Span) Abort!ConstValue {
     let c = const_sym(&ck.res, sym) ?? return Ok(CONST_ERROR)
+    ct_cache.note_const(ck, sym)?
     if c.state == resolve.CONST_DONE and c.value != ids.NONE {
         return Ok(const_value_of(ck, c.value))
     }
-    if ck.v.defn_checks > 0 {
-        let saved = ck.v.defn_checks
-        ck.v.defn_checks = 0  // a real constant, evaluated for real
-        let v = eval_const(ck, sym, use_span)
-        ck.v.defn_checks = saved
-        return v
-    }
+    if ck.v.defn_checks > 0 { return eval_for_real(ck, sym, use_span) }
     if c.state == resolve.CONST_EVALUATING {
         if c.value != ids.NONE { return Ok(const_value_of(ck, c.value)) }
         if alias_under_construction(ck, sym)? is Some(v) {
@@ -182,7 +178,7 @@ pub fn eval_const(ck: &mut Checker, sym: SymId, use_span: Span) Abort!ConstValue
     ck.v.const_inits +%= 1
     let saved_spans_on = ck.v.sig_spans_on
     ck.v.sig_spans_on = false  // not inside a signature being declared
-    let v = compute_const(ck, sym)
+    let v = compute_recorded(ck, sym)
     ck.v.sig_spans_on = saved_spans_on
     ck.v.const_inits -%= 1
     leave(ck, prev)
@@ -190,6 +186,24 @@ pub fn eval_const(ck: &mut Checker, sym: SymId, use_span: Span) Abort!ConstValue
     let id = store(ck, val)?
     set_const(&mut ck.res, sym, resolve.CONST_DONE, id)?
     Ok(val)
+}
+
+/// `eval_const` inside a generic definition's check: a real constant, evaluated for real.
+fn eval_for_real(ck: &mut Checker, sym: SymId, use_span: Span) Abort!ConstValue {
+    let saved = ck.v.defn_checks
+    ck.v.defn_checks = 0
+    let v = eval_const(ck, sym, use_span)
+    ck.v.defn_checks = saved
+    v
+}
+
+/// `compute_const` with what it reaches recorded for the `ct` cache (sema.ct_cache).
+fn compute_recorded(ck: &mut Checker, sym: SymId) Abort!ConstValue {
+    let recording = ct_cache.open_const(&mut ck.ds)?
+    let diags_before = ck.ds.len()
+    let v = compute_const(ck, sym)
+    if recording { ct_cache.close_const(&mut ck.ds, sym, ck.ds.len() != diags_before)? }
+    v
 }
 
 /// `const A = B` while `B` (a struct or enum) is under construction: its
@@ -393,7 +407,7 @@ fn compute_const_in(ck: &mut Checker, sym: SymId) Abort!ConstValue {
         return Ok(ConstValue { kind: CV_TYPE, ty: types.TYPE, value: CtVal.Type(t) })
     }
     var bc = body.new_stand_in(ck.alloc, c.owner)?
-    let r = const_value_in(ck, bc.get_mut(), d, c.qual_name, env)
+    let r = const_value_in(ck, bc.get_mut(), d, c.qual_name, env, c.owner.is_none())
     body.free_stand_in(bc)
     let cv = r?
     if cv.kind == CV_TYPE and cv.value is CtVal.Type(t) {
@@ -808,11 +822,13 @@ fn const_value_in(
     d: ast.ConstDecl,
     name: Text,
     env: ?ScopeId,
+    top_level: bool,
 ) Abort!ConstValue {
     let sc = expr.new_scope(ck, bc, env)?
     bc.scopes.current = sc
     bc.ct.floor = sc
-    const_value(ck, bc, d, name)
+    // A constant of a constructed type or a constructor's binding depends on more than its text: not cached.
+    const_value_as(ck, bc, d, name, top_level and env.is_none())
 }
 
 /// The value of a const initializer: one top-level comptime evaluation
@@ -821,6 +837,17 @@ pub fn const_value(
     bc: &mut BodyChecker,
     d: ast.ConstDecl,
     name: Text,
+) Abort!ConstValue {
+    const_value_as(ck, bc, d, name, false)
+}
+
+/// `const_value`; `cacheable`: a top-level constant, whose result the `ct` cache may keep (sema.ct_cache).
+fn const_value_as(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    d: ast.ConstDecl,
+    name: Text,
+    cacheable: bool,
 ) Abort!ConstValue {
     let saved = expr.enter_ct_region(ck, bc)?
     let first = ck.ds.len()
@@ -843,7 +870,7 @@ pub fn const_value(
     say_text(ck, name)?
     say(ck, "`")?
     let label = take(ck)?
-    finish_value(ck, h, first, errors_before, value, label)
+    finish_value(ck, h, first, errors_before, value, label, cacheable)
 }
 
 /// Runs the checked initializer `h` of `value` at compile time: the errors
@@ -884,9 +911,14 @@ fn finish_value(
     errors_before: u32,
     value: ast.NodeId,
     label: Text,
+    cacheable: bool,
 ) Abort!ConstValue {
     let vspan = expr.node_span(ck, value)
-    let res = helpers.finish_comptime(ck, h, first, errors_before, vspan, label)?
+    let res = if cacheable {
+        ct_cache.finish(ck, h, first, errors_before, vspan, label)?
+    } else {
+        helpers.finish_comptime(ck, h, first, errors_before, vspan, label)?
+    }
     Ok(helpers.result_const(&ck.ts, res))
 }
 
@@ -1044,7 +1076,7 @@ fn default_value_in(
     say(ck, "evaluating the default of ")?
     say_text(ck, what)?
     let label = take(ck)?
-    finish_value(ck, h, first, errors_before, value, label)
+    finish_value(ck, h, first, errors_before, value, label, false)
 }
 
 /// The constant default of parameter `i` of function `sym` (`name: T =

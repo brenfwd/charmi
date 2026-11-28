@@ -55,6 +55,8 @@ class ComptimeStringObjectsTest(CharmiTest):
         env["HOME"] = self.home
         env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
         env["CHARMI_PHASE_TIMES"] = phase
+        # Both counts are of whole evaluations: no `ct` cache hit may stand in for one.
+        env["CHARMI_NO_CACHE"] = "1"
         r = subprocess.run([*_compiler.command(), "check", src], cwd=self.work, env=env,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
