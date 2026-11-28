@@ -64,11 +64,11 @@ pub const Limits = struct {
 /// Why an archive or an entry was refused.  A payload is the index of the entry in `Archive.entries()`.
 pub const ZipError = enum {
     /// No end of central directory record: not a zip archive (or junk after it).
-    NotZip,
+    NoEndRecord,
     /// A record runs past the end of the archive.
-    Truncated,
+    EndOfInput,
     /// A record has a bad signature, an inconsistent length or a missing ZIP64 field.
-    Malformed,
+    Invalid,
     /// The archive spans several disks.
     MultiDisk,
     /// More entries than `max_entries`.
@@ -101,7 +101,7 @@ pub const ZipError = enum {
     /// This entry's data does not match its CRC-32.
     CrcMismatch(usize),
     /// This entry's deflate data is corrupt.
-    BadData(usize),
+    InvalidData(usize),
     /// The archive file is larger than `max_archive_size`.
     ArchiveTooLarge,
     /// Reading the archive file failed.
@@ -191,12 +191,12 @@ fn u64_at(b: []u8, at: usize) ?u64 {
 
 // `len` bytes of `b` from `at`, or `Truncated`.
 fn span(b: []u8, at: usize, len: usize) ZipError![]u8 {
-    let end = at.checked_add(len) ?? return Err(ZipError.Truncated)
-    if b.slice(at, end) is Some(x) { Ok(x) } else { Err(ZipError.Truncated) }
+    let end = at.checked_add(len) ?? return Err(ZipError.EndOfInput)
+    if b.slice(at, end) is Some(x) { Ok(x) } else { Err(ZipError.EndOfInput) }
 }
 
 fn to_usize(x: u64) ZipError!usize {
-    if usize.try_from(x) is Some(n) { Ok(n) } else { Err(ZipError.Truncated) }
+    if usize.try_from(x) is Some(n) { Ok(n) } else { Err(ZipError.EndOfInput) }
 }
 
 fn byte_at(b: []u8, i: usize) ?u8 {
@@ -212,66 +212,73 @@ const End = struct {
     dir_end: usize,
 }
 
-fn find_end(data: []u8) ZipError!End {
-    if data.len < END_LEN { return Err(ZipError.NotZip) }
-    // The end record is the last 22 bytes plus its comment: scan back for a signature whose comment length
-    // reaches exactly to the end, so a signature inside the comment is not taken.
+// Where the end of central directory record starts.  It is the last 22 bytes plus its comment: scan back for a
+// signature whose comment length reaches exactly to the end, so a signature inside the comment is not taken.
+fn locate_end(data: []u8) ZipError!usize {
+    if data.len < END_LEN { return Err(ZipError.NoEndRecord) }
     let last = data.len -% END_LEN
     let first = if last > MAX_COMMENT { last -% MAX_COMMENT } else { 0 }
     var at = last
     loop {
-        if u32_at(data, at) == Some(END_SIG) and
-            u16_at(data, at +% 20) is Some(n) and
-            at +% END_LEN +% n as usize == data.len {
-            break
-        }
-        if at == first { return Err(ZipError.NotZip) }
+        let n = (u16_at(data, at +% 20) ?? 0) as usize
+        if u32_at(data, at) == Some(END_SIG) and at +% END_LEN +% n == data.len { return Ok(at) }
+        if at == first { return Err(ZipError.NoEndRecord) }
         at -%= 1  // at > first >= 0
     }
+}
+
+// The directory as an end record states it: entry count, length, start, and where the end records begin.
+const Stated = struct {
+    entries: u64,
+    len: u64,
+    start: u64,
+    records: usize,
+}
+
+// The ZIP64 end record the locator before the classic end record at `at` points to.
+fn zip64_end(data: []u8, at: usize) ZipError!Stated {
+    let loc_at = at -% ZIP64_LOCATOR_LEN  // the caller checked at >= ZIP64_LOCATOR_LEN
+    let loc = span(data, loc_at, ZIP64_LOCATOR_LEN)?
+    if u32_at(loc, 4) != Some(0) or (u32_at(loc, 16) ?? 0) > 1 { return Err(ZipError.MultiDisk) }
+    let z_at = to_usize(u64_at(loc, 8) ?? 0)?
+    let z_end = z_at.checked_add(ZIP64_END_LEN) ?? return Err(ZipError.Invalid)
+    if z_end > loc_at { return Err(ZipError.Invalid) }
+    let z = span(data, z_at, ZIP64_END_LEN)?
+    if u32_at(z, 0) != Some(ZIP64_END_SIG) { return Err(ZipError.Invalid) }
+    let total = u64_at(z, 32) ?? 0
+    if u32_at(z, 16) != Some(0) or u32_at(z, 20) != Some(0) or u64_at(z, 24) != Some(total) {
+        return Err(ZipError.MultiDisk)
+    }
+    Ok(Stated { entries: total, len: u64_at(z, 40) ?? 0, start: u64_at(z, 48) ?? 0, records: z_at })
+}
+
+fn find_end(data: []u8) ZipError!End {
+    let at = locate_end(data)?
     let rec = span(data, at, END_LEN)?
-    let disk = u16_at(rec, 4) ?? 0
-    let dir_disk = u16_at(rec, 6) ?? 0
-    let on_disk = u16_at(rec, 8) ?? 0
     let total = u16_at(rec, 10) ?? 0
-    if disk != 0 or dir_disk != 0 or on_disk != total { return Err(ZipError.MultiDisk) }
-    var entries = total as u64
-    var dir_len = (u32_at(rec, 12) ?? 0) as u64
-    var dir_start = (u32_at(rec, 16) ?? 0) as u64
-    var records = at
-    let saturated = entries == U16_SAT or dir_len == U32_SAT or dir_start == U32_SAT
+    if u16_at(rec, 4) != Some(0) or u16_at(rec, 6) != Some(0) or u16_at(rec, 8) != Some(total) {
+        return Err(ZipError.MultiDisk)
+    }
+    var st = Stated {
+        entries: total as u64,
+        len: (u32_at(rec, 12) ?? 0) as u64,
+        start: (u32_at(rec, 16) ?? 0) as u64,
+        records: at,
+    }
+    let saturated = st.entries == U16_SAT or st.len == U32_SAT or st.start == U32_SAT
     let has_locator = at >= ZIP64_LOCATOR_LEN and
         u32_at(data, at -% ZIP64_LOCATOR_LEN) == Some(ZIP64_LOCATOR_SIG)
     if has_locator {
-        let loc_at = at -% ZIP64_LOCATOR_LEN
-        let loc = span(data, loc_at, ZIP64_LOCATOR_LEN)?
-        if u32_at(loc, 4) != Some(0) or (u32_at(loc, 16) ?? 0) > 1 {
-            return Err(ZipError.MultiDisk)
-        }
-        let z_at = to_usize(u64_at(loc, 8) ?? 0)?
-        let z_end = z_at.checked_add(ZIP64_END_LEN) ?? return Err(ZipError.Malformed)
-        if z_end > loc_at {
-            return Err(ZipError.Malformed)
-        }
-        let z = span(data, z_at, ZIP64_END_LEN)?
-        if u32_at(z, 0) != Some(ZIP64_END_SIG) { return Err(ZipError.Malformed) }
-        let z_on_disk = u64_at(z, 24) ?? 0
-        let z_total = u64_at(z, 32) ?? 0
-        if u32_at(z, 16) != Some(0) or u32_at(z, 20) != Some(0) or z_on_disk != z_total {
-            return Err(ZipError.MultiDisk)
-        }
-        entries = z_total
-        dir_len = u64_at(z, 40) ?? 0
-        dir_start = u64_at(z, 48) ?? 0
-        records = z_at
+        st = zip64_end(data, at)?
     } else if saturated {
-        return Err(ZipError.Malformed)
+        return Err(ZipError.Invalid)
     }
-    let start = to_usize(dir_start)?
-    let end = start.checked_add(to_usize(dir_len)?) ?? return Err(ZipError.Malformed)
-    if end > records { return Err(ZipError.Malformed) }
+    let start = to_usize(st.start)?
+    let end = start.checked_add(to_usize(st.len)?) ?? return Err(ZipError.Invalid)
+    if end > st.records { return Err(ZipError.Invalid) }
     // every record is at least 46 bytes: a count the directory cannot hold is a lie
-    if entries > (dir_len / CENTRAL_LEN as u64) { return Err(ZipError.Truncated) }
-    Ok(End { entries: entries, dir_start: start, dir_end: end })
+    if st.entries > st.len / CENTRAL_LEN as u64 { return Err(ZipError.EndOfInput) }
+    Ok(End { entries: st.entries, dir_start: start, dir_end: end })
 }
 
 // The sizes and offset of a central record, completed from its ZIP64 extra field: each saturated field is
@@ -288,25 +295,25 @@ fn apply_zip64(extra: []u8, s: Sizes) ZipError!Sizes {
     while at +% 4 <= extra.len {
         let id = u16_at(extra, at) ?? 0
         let len = (u16_at(extra, at +% 2) ?? 0) as usize
-        let body = extra.slice(at +% 4, at +% 4 +% len) ?? return Err(ZipError.Malformed)
+        let body = extra.slice(at +% 4, at +% 4 +% len) ?? return Err(ZipError.Invalid)
         at = at +% 4 +% len  // both bounded by extra.len <= 65535
         if id != ZIP64_EXTRA_ID { continue }
         var k: usize = 0
         if out.size == U32_SAT {
-            out.size = u64_at(body, k) ?? return Err(ZipError.Malformed)
+            out.size = u64_at(body, k) ?? return Err(ZipError.Invalid)
             k +%= 8
         }
         if out.compressed == U32_SAT {
-            out.compressed = u64_at(body, k) ?? return Err(ZipError.Malformed)
+            out.compressed = u64_at(body, k) ?? return Err(ZipError.Invalid)
             k +%= 8
         }
         if out.local == U32_SAT {
-            out.local = u64_at(body, k) ?? return Err(ZipError.Malformed)
+            out.local = u64_at(body, k) ?? return Err(ZipError.Invalid)
         }
         return Ok(out)
     }
     if out.size == U32_SAT or out.compressed == U32_SAT or out.local == U32_SAT {
-        return Err(ZipError.Malformed)
+        return Err(ZipError.Invalid)
     }
     Ok(out)
 }
@@ -443,81 +450,14 @@ fn check_local(
 fn parse(data: []u8, limits: Limits, list: &mut List(Entry)) ZipError!u64 {
     let end = find_end(data)?
     if end.entries > limits.max_entries as u64 { return Err(ZipError.TooManyEntries) }
-    let dir = data.slice(end.dir_start, end.dir_end) ?? return Err(ZipError.Truncated)
+    let dir = data.slice(end.dir_start, end.dir_end) ?? return Err(ZipError.EndOfInput)
     var at: usize = 0
     var total: u64 = 0
     var i: usize = 0
     while (i as u64) < end.entries {
-        let h = span(dir, at, CENTRAL_LEN)?
-        if u32_at(h, 0) != Some(CENTRAL_SIG) { return Err(ZipError.Malformed) }
-        let made_by_host = (u16_at(h, 4) ?? 0) >> 8
-        let flags = u16_at(h, 8) ?? 0
-        let method = u16_at(h, 10) ?? 0
-        let dos_time = u32_at(h, 12) ?? 0
-        let crc = u32_at(h, 16) ?? 0
-        let name_len = (u16_at(h, 28) ?? 0) as usize
-        let extra_len = (u16_at(h, 30) ?? 0) as usize
-        let comment_len = (u16_at(h, 32) ?? 0) as usize
-        let disk = u16_at(h, 34) ?? 0
-        let external = u32_at(h, 38) ?? 0
-        let name = span(dir, at +% CENTRAL_LEN, name_len)?
-        let extra = span(dir, at +% CENTRAL_LEN +% name_len, extra_len)?
-        let record_len = CENTRAL_LEN +% name_len +% extra_len +% comment_len  // three u16s
-        span(dir, at, record_len)?
-        at +%= record_len  // inside dir
-        let sizes = apply_zip64(extra, Sizes {
-            size: (u32_at(h, 24) ?? 0) as u64,
-            compressed: (u32_at(h, 20) ?? 0) as u64,
-            local: (u32_at(h, 42) ?? 0) as u64,
-        })?
-        if disk != 0 and disk != 0xFFFF { return Err(ZipError.MultiDisk) }
-        if name.len > limits.max_name_len or not is_safe_name(name) {
-            return Err(ZipError.UnsafePath(i))
-        }
-        if flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION) != 0 {
-            return Err(ZipError.Encrypted(i))
-        }
-        let m = if method == METHOD_STORED {
-            Method.Stored
-        } else if method == METHOD_DEFLATE {
-            Method.Deflate
-        } else {
-            return Err(ZipError.UnsupportedMethod(i))
-        }
-        let unix_type = (external >> 16) & UNIX_TYPE_MASK
-        if made_by_host == HOST_UNIX and
-            unix_type != 0 and
-            unix_type != UNIX_FILE and
-            unix_type != UNIX_DIR {
-            return Err(ZipError.SpecialFile(i))
-        }
-        if m is .Stored and sizes.compressed != sizes.size {
-            return Err(ZipError.HeaderMismatch(i))
-        }
-        if sizes.size > limits.max_entry_size { return Err(ZipError.EntryTooLarge(i)) }
-        total = total.saturating_add(sizes.size)
+        let e = read_record(data, dir, &mut at, i, limits, end.dir_start)?
+        total = total.saturating_add(e.size)
         if total > limits.max_total_size { return Err(ZipError.TotalTooLarge(i)) }
-        if sizes.size > limits.max_ratio and
-            sizes.size / limits.max_ratio.max(1) > sizes.compressed {
-            return Err(ZipError.RatioTooHigh(i))
-        }
-        let local = to_usize(sizes.local)?
-        let data_start = check_local(data, local, name, flags, method, sizes, crc, i)?
-        let data_end = data_start.checked_add(to_usize(sizes.compressed)?)
-            ?? return Err(ZipError.Truncated)
-        if data_end > end.dir_start { return Err(ZipError.Overlap(i)) }
-        let e = Entry {
-            name: name,
-            size: sizes.size,
-            compressed_size: sizes.compressed,
-            crc32: crc,
-            method: m,
-            dos_time: dos_time,
-            index: i,
-            offset: local,
-            data_start: data_start,
-        }
-        if e.is_dir() and e.size != 0 { return Err(ZipError.SpecialFile(i)) }
         list.push(e)?
         i +%= 1  // i < entries <= max_entries
     }
@@ -526,14 +466,104 @@ fn parse(data: []u8, limits: Limits, list: &mut List(Entry)) ZipError!u64 {
     Ok(total)
 }
 
+// The fields of a central record `check_record` judges.
+const Record = struct {
+    name: []u8,
+    made_by_host: u16,
+    flags: u16,
+    method: u16,
+    external: u32,
+    sizes: Sizes,
+}
+
+// Refuses entry `i` for its name, encryption, method, file type or `limits`; returns its method.
+fn check_record(r: &Record, i: usize, limits: &Limits) ZipError!Method {
+    if r.name.len > limits.max_name_len or not is_safe_name(r.name) {
+        return Err(ZipError.UnsafePath(i))
+    }
+    if r.flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION) != 0 {
+        return Err(ZipError.Encrypted(i))
+    }
+    let m = if r.method == METHOD_STORED {
+        Method.Stored
+    } else if r.method == METHOD_DEFLATE {
+        Method.Deflate
+    } else {
+        return Err(ZipError.UnsupportedMethod(i))
+    }
+    let unix_type = (r.external >> 16) & UNIX_TYPE_MASK
+    let plain = unix_type == 0 or unix_type == UNIX_FILE or unix_type == UNIX_DIR
+    if r.made_by_host == HOST_UNIX and not plain { return Err(ZipError.SpecialFile(i)) }
+    let s = r.sizes
+    if m is .Stored and s.compressed != s.size { return Err(ZipError.HeaderMismatch(i)) }
+    if s.size > limits.max_entry_size { return Err(ZipError.EntryTooLarge(i)) }
+    if s.size > limits.max_ratio and s.size / limits.max_ratio.max(1) > s.compressed {
+        return Err(ZipError.RatioTooHigh(i))
+    }
+    if ends_with_slash(r.name) and s.size != 0 { return Err(ZipError.SpecialFile(i)) }
+    Ok(m)
+}
+
+// Reads and checks central record `i` at `*at` of `dir` (advancing `*at` past it) and its local header.
+fn read_record(
+    data: []u8,
+    dir: []u8,
+    at: &mut usize,
+    i: usize,
+    limits: Limits,
+    dir_start: usize,
+) ZipError!Entry {
+    let h = span(dir, *at, CENTRAL_LEN)?
+    if u32_at(h, 0) != Some(CENTRAL_SIG) { return Err(ZipError.Invalid) }
+    let name_len = (u16_at(h, 28) ?? 0) as usize
+    let extra_len = (u16_at(h, 30) ?? 0) as usize
+    let comment_len = (u16_at(h, 32) ?? 0) as usize
+    let name = span(dir, *at +% CENTRAL_LEN, name_len)?
+    let extra = span(dir, *at +% CENTRAL_LEN +% name_len, extra_len)?
+    let record_len = CENTRAL_LEN +% name_len +% extra_len +% comment_len  // three u16s
+    span(dir, *at, record_len)?
+    *at +%= record_len  // inside dir
+    let disk = u16_at(h, 34) ?? 0
+    if disk != 0 and disk != 0xFFFF { return Err(ZipError.MultiDisk) }
+    let crc = u32_at(h, 16) ?? 0
+    let r = Record {
+        name: name,
+        made_by_host: (u16_at(h, 4) ?? 0) >> 8,
+        flags: u16_at(h, 8) ?? 0,
+        method: u16_at(h, 10) ?? 0,
+        external: u32_at(h, 38) ?? 0,
+        sizes: apply_zip64(extra, Sizes {
+            size: (u32_at(h, 24) ?? 0) as u64,
+            compressed: (u32_at(h, 20) ?? 0) as u64,
+            local: (u32_at(h, 42) ?? 0) as u64,
+        })?,
+    }
+    let m = check_record(&r, i, &limits)?
+    let local = to_usize(r.sizes.local)?
+    let data_start = check_local(data, local, name, r.flags, r.method, r.sizes, crc, i)?
+    let data_end = data_start.checked_add(to_usize(r.sizes.compressed)?)
+        ?? return Err(ZipError.EndOfInput)
+    if data_end > dir_start { return Err(ZipError.Overlap(i)) }
+    Ok(Entry {
+        name: name,
+        size: r.sizes.size,
+        compressed_size: r.sizes.compressed,
+        crc32: crc,
+        method: m,
+        dos_time: u32_at(h, 12) ?? 0,
+        index: i,
+        offset: local,
+        data_start: data_start,
+    })
+}
+
 // Sorts the entries by local header offset and refuses any two whose [local header, data end) spans overlap:
 // overlapping-entry bombs share data, quoted-overlap bombs hide a header inside another entry's data.
 fn check_layout(list: &List(Entry)) ZipError!void {
-    var order = List(Span).init(list.alloc)
-    defer order.deinit()
+    defer var order = List(Span).init(list.alloc)
     for e in list.as_slice() {
         let start = e.offset
-        let len = usize.try_from(e.compressed_size) ?? return Err(ZipError.Truncated)
+        let len = usize.try_from(e.compressed_size) ?? return Err(ZipError.EndOfInput)
         order.push(Span { start: start, end: e.data_start +% len, index: e.index })?  // checked in parse
     }
     order.sort_unstable_by(fn (a, b) { a.start < b.start })
@@ -591,8 +621,7 @@ fn is_under(a: []u8, b: []u8) bool {
 // Refuses duplicate names (case folded, a directory `a/` colliding with a file `a`) and a file used as a
 // directory by another entry's path.
 fn check_names(list: &List(Entry)) ZipError!void {
-    var order = List(Entry).init(list.alloc)
-    defer order.deinit()
+    defer var order = List(Entry).init(list.alloc)
     order.extend_from_slice(list.as_slice())?
     order.sort_unstable_by(fn (a, b) { name_less(body_of(a.name), body_of(b.name)) })
     var prev: ?Entry = None
@@ -630,7 +659,7 @@ fn inflate_error(e: InflateError, index: usize) ZipError {
     match e {
         InflateError.LimitExceeded => ZipError.SizeMismatch(index),
         InflateError.OutOfMemory => ZipError.OutOfMemory,
-        _ => ZipError.BadData(index),
+        _ => ZipError.InvalidData(index),
     }
 }
 
@@ -845,8 +874,7 @@ const Fixture = linear struct {
         external: u32,
         size_lie: u32,
     ) AllocError!void {
-        var body = List(u8).init(self.out.alloc)
-        defer body.deinit()
+        defer var body = List(u8).init(self.out.alloc)
         if method == 8 {
             deflate.compress(self.out.alloc, data, 6, &mut body)?
         } else {
@@ -990,10 +1018,10 @@ test "stored, deflate and empty archives read back" (alloc: Allocator) {
     defer var a = Archive.open(alloc, bytes.as_slice(), Limits {})?
     testing.expect(a.entries().len == 3 and a.entries()[0].is_dir())?
     defer var out = List(u8).init(alloc)
-    a.read(a.find("dir/a.txt") ?? return Err(ZipError.NotZip), &mut out)?
+    a.read(a.find("dir/a.txt") ?? return Err(ZipError.NoEndRecord), &mut out)?
     testing.expect(out.as_slice() == "hello, zip")?
     out.clear()
-    let b = a.find("dir/b.txt") ?? return Err(ZipError.NotZip)
+    let b = a.find("dir/b.txt") ?? return Err(ZipError.NoEndRecord)
     testing.expect(b.method is .Deflate and b.compressed_size < b.size)?
     a.read(b, &mut out)?
     testing.expect(out.as_slice() == "abcabcabcabcabcabcabcabcabcabc")?
@@ -1011,19 +1039,18 @@ test "zip64 records and extra fields" (alloc: Allocator) {
     defer var bytes = f.finish()
     defer var a = Archive.open(alloc, bytes.as_slice(), Limits {})?
     defer var out = List(u8).init(alloc)
-    a.read(a.find("big.bin") ?? return Err(ZipError.NotZip), &mut out)?
+    a.read(a.find("big.bin") ?? return Err(ZipError.NoEndRecord), &mut out)?
     testing.expect(a.entries().len == 2 and out.as_slice() == "zip64 body")?
 }
 
 test "the streaming reader checks size and CRC" (alloc: Allocator) {
-    var text = List(u8).init(alloc)
-    defer text.deinit()
+    defer var text = List(u8).init(alloc)
     for i in 0usize..20000 { text.push(b'a' +% (i % 7).truncate(u8))? }
     var f = Fixture.init(alloc)
     f.add("d.bin", text.as_slice(), 8)
     f.add("s.bin", text.as_slice(), 0)
     defer var bytes = f.finish()
-    defer var a = Archive.open(alloc, bytes.as_slice(), Limits {})?
+    defer var a = Archive.open(alloc, bytes.as_slice(), Limits { max_ratio: 10000 })?
     for e in a.entries() {
         var r = a.reader(&e)?
         var got = List(u8).init(alloc)
@@ -1035,13 +1062,12 @@ test "the streaming reader checks size and CRC" (alloc: Allocator) {
         testing.expect(same)?
     }
     // a flipped data byte: the stored entry's CRC no longer matches, streamed or not
-    var bad = List(u8).init(alloc)
-    defer bad.deinit()
+    defer var bad = List(u8).init(alloc)
     bad.extend_from_slice(bytes.as_slice())?
-    let s = a.find("s.bin") ?? return Err(ZipError.NotZip)
+    let s = a.find("s.bin") ?? return Err(ZipError.NoEndRecord)
     poke(&mut bad, s.data_start +% 5, b'Z')
-    defer var b = Archive.open(alloc, bad.as_slice(), Limits {})?
-    let sb = b.find("s.bin") ?? return Err(ZipError.NotZip)
+    defer var b = Archive.open(alloc, bad.as_slice(), Limits { max_ratio: 10000 })?
+    let sb = b.find("s.bin") ?? return Err(ZipError.NoEndRecord)
     var r = b.reader(sb)?
     var sink = List(u8).init(alloc)
     let res = r.read_to_end(&mut sink)
@@ -1115,8 +1141,7 @@ test "limits cap count, sizes and ratio" (alloc: Allocator) {
             ZipError.TotalTooLarge(1)
         ),
     )?
-    var zeros = List(u8).init(alloc)
-    defer zeros.deinit()
+    defer var zeros = List(u8).init(alloc)
     for _ in 0usize..100000 { zeros.push(0)? }
     var f = Fixture.init(alloc)
     f.add("bomb", zeros.as_slice(), 8)
@@ -1126,13 +1151,14 @@ test "limits cap count, sizes and ratio" (alloc: Allocator) {
 }
 
 test "lying sizes, headers and layouts are refused" (alloc: Allocator) {
-    // the central size claims more than the data inflates to: never allocated, found when read
+    // the central size claims more than the data inflates to (a data-descriptor entry, so the local header has
+    // no sizes to compare): never allocated, found when read
     var f = Fixture.init(alloc)
-    f.add_with("liar", "abcabcabc", 8, 0, 0, 1000)
+    f.add_with("liar", "abcabcabc", 8, FLAG_DESCRIPTOR, 0, 1000)  // sizes in the central record only
     defer var liar = f.finish()
     defer var a = Archive.open(alloc, liar.as_slice(), Limits { max_ratio: 10000 })?
     defer var out = List(u8).init(alloc)
-    let l = a.find("liar") ?? return Err(ZipError.NotZip)
+    let l = a.find("liar") ?? return Err(ZipError.NoEndRecord)
     testing.expect(a.read(l, &mut out) is Err(ZipError.SizeMismatch(0)))?
     // a stored entry whose central size differs from its local one
     var g = Fixture.init(alloc)
@@ -1145,7 +1171,7 @@ test "lying sizes, headers and layouts are refused" (alloc: Allocator) {
     defer var two = two_entries(alloc, "a", "b", 0)?
     defer var over = List(u8).init(alloc)
     over.extend_from_slice(two.as_slice())?
-    let second = a_second_record(over.as_slice()) ?? return Err(ZipError.NotZip)
+    let second = a_second_record(over.as_slice()) ?? return Err(ZipError.NoEndRecord)
     // point the second record at the first local header, with the first's name
     poke(&mut over, second +% 42, 0)
     poke(&mut over, second +% 46, b'a')
@@ -1154,7 +1180,7 @@ test "lying sizes, headers and layouts are refused" (alloc: Allocator) {
     )?
     // every prefix of a valid archive is refused, never read past
     for n in 0..two.len() {
-        let cut = two.as_slice().slice(0, n) ?? return Err(ZipError.NotZip)
+        let cut = two.as_slice().slice(0, n) ?? return Err(ZipError.NoEndRecord)
         testing.expect(open_result(alloc, cut, Limits {}).is_err())?
     }
 }
@@ -1186,17 +1212,21 @@ test "a zip nested in a zip opens with a shared budget" (alloc: Allocator) {
     let limits = Limits { max_total_size: inner_bytes.len() as u64 +% 20 }
     defer var a = Archive.open(alloc, outer_bytes.as_slice(), limits)?
     defer var jar = List(u8).init(alloc)
-    a.read(a.find("META-INF/versions/server.jar") ?? return Err(ZipError.NotZip), &mut jar)?
+    a.read(a.find("META-INF/versions/server.jar") ?? return Err(ZipError.NoEndRecord), &mut jar)?
     defer var b = Archive.open(alloc, jar.as_slice(), a.nested_limits(Limits {}))?
     defer var out = List(u8).init(alloc)
-    b.read(b.find("pack.mcmeta") ?? return Err(ZipError.NotZip), &mut out)?
+    b.read(b.find("pack.mcmeta") ?? return Err(ZipError.NoEndRecord), &mut out)?
     testing.expect(out.as_slice() == "{\"pack\":{}}")?
     // the chain of member names and offsets
     defer var path = List(u8).init(alloc)
-    member_path(&mut path, "server.jar", a.find("META-INF/versions/server.jar") ?? return Err(ZipError.NotZip))?
+    member_path(
+        &mut path,
+        "server.jar",
+        a.find("META-INF/versions/server.jar") ?? return Err(ZipError.NoEndRecord),
+    )?
     let inner_path = path.as_slice()
     defer var full = List(u8).init(alloc)
-    let pm = b.find("pack.mcmeta") ?? return Err(ZipError.NotZip)
+    let pm = b.find("pack.mcmeta") ?? return Err(ZipError.NoEndRecord)
     member_path(&mut full, inner_path, pm)?
     testing.expect(full.as_slice() == "server.jar!/META-INF/versions/server.jar!/pack.mcmeta")?
     testing.expect(pm.offset == 0 and pm.data_start == 30 +% 11)?
