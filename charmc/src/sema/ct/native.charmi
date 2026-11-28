@@ -18,21 +18,28 @@
 //   cells) is not native-ready: the interpreter runs the body, so a test
 //   compares both paths on the same function (tests/run/ct_native.charmi).
 //
-// Next entries: `std.compress.inflate.decompress` and the zip core
-// (`std.compress.zip` Archive.open / read) once compile-time code can make an
-// `Allocator` (today `heap.page()` is C0003, a `dyn` view): add a `NATIVE_*`
-// id, its name in `native_id` and a `call_*`; a byte output becomes one
-// static byte object (one copy), reserved as cells.
+// A byte output (inflate) is appended to the caller's comptime `List(u8)`
+// when its allocator is the comptime byte heap (`ct.byte_heap`): the block
+// grows as `List` would grow it and the bytes are written in place.  Any other
+// list or allocator is interpreted.  Add an entry: a `NATIVE_*` id, its name
+// in `native_id` and a `call_*`.
 
 import diagnostics.Abort
 import diagnostics.Span
+import sema.ct.byte_heap
 import sema.ct.eval.Cx
 import sema.ct.eval.WORK_CELLS
 import sema.ct.eval.abort
 import sema.ct.eval.charge
+import sema.ct.eval_mem
+import sema.ct.value.ObjId
+import sema.ct.value.Path
+import sema.ct.value.VRef
 import sema.ct.value.Value
 import sema.hir
 import sema.types
+import std.collections.List
+import std.compress.inflate
 import std.hash.crc32
 import std.mem
 import support.ids.TypeId
@@ -44,12 +51,20 @@ const NATIVE_NONE: u8 = 0
 const NATIVE_CRC32: u8 = 1
 const NATIVE_CRC32_UPDATE: u8 = 2
 const NATIVE_FIND: u8 = 3
+const NATIVE_INFLATE: u8 = 4
+const NATIVE_INFLATER_DECOMPRESS: u8 = 5
+
+/// The most output decoded natively; a stream that needs more is interpreted
+/// (and meets the memory bound there).
+const MAX_NATIVE_OUT: usize = 1 << 28
 
 /// The registry: a std function's qualified name -> its native id.
 fn native_id(name: []u8) u8 {
     if name == "std.hash.crc32.crc32" { return NATIVE_CRC32 }
     if name == "std.hash.crc32.crc32_update" { return NATIVE_CRC32_UPDATE }
     if name == "std.mem.find_bytes" { return NATIVE_FIND }
+    if name == "std.compress.inflate.decompress" { return NATIVE_INFLATE }
+    if name == "std.compress.inflate.Inflater.decompress" { return NATIVE_INFLATER_DECOMPRESS }
     NATIVE_NONE
 }
 
@@ -63,6 +78,9 @@ pub fn call(cx: &mut Cx, fun: &hir.HFunction, args: []Value, span: Span) Abort!?
         let Some(crc) = int_arg(cx, arg(args, 0)) else { return Ok(None) }
         return call_crc32(cx, u32.try_from(crc) ?? return Ok(None), arg(args, 1), span)
     }
+    if id == NATIVE_INFLATE { return call_inflate(cx, fun.ret, args, 0, span) }
+    // `Inflater.decompress(self, ...)`: `self` is reset first, so one-shot.
+    if id == NATIVE_INFLATER_DECOMPRESS { return call_inflate(cx, fun.ret, args, 1, span) }
     call_find(cx, fun.ret, args, span)
 }
 
@@ -115,5 +133,152 @@ fn call_find(cx: &mut Cx, ret: TypeId, args: []Value, span: Span) Abort!?Value {
             Ok(Some(cx.ev.vals.enum_(ret, types.SOME_VARIANT as i64, iv)?))
         },
         None => Ok(Some(cx.ev.vals.enum_(ret, types.NONE_VARIANT as i64, Value.Uninit)?)),
+    }
+}
+
+// -- inflate -------------------------------------------------------------------
+
+// The steps to the fields of a `List(u8)`: `buf.ptr`, `buf.cap`, `len`, `alloc`.
+const LIST_BUF: i64 = 0
+const BUF_PTR: i64 = 0
+const BUF_CAP: i64 = 1
+const LIST_LEN: i64 = 1
+const LIST_ALLOC: i64 = 2
+const NO_STEP: i64 = -2
+
+/// A comptime `List(u8)` over the byte heap: its place, its byte block (None
+/// while it holds no block), its length and capacity.
+const ByteList = struct {
+    place: VRef,
+    block: ?ObjId,
+    len: usize,
+    cap: usize,
+}
+
+fn field_path(cx: &mut Cx, r: VRef, outer: i64, inner: i64) Abort!Path {
+    let p = cx.ev.vals.path_add(r.path, outer)?
+    if inner == NO_STEP { return Ok(p) }
+    cx.ev.vals.path_add(p, inner)
+}
+
+fn list_field(cx: &mut Cx, r: VRef, outer: i64, inner: i64) Abort!Value {
+    let p = field_path(cx, r, outer, inner)?
+    eval_mem.peek(cx, r.obj, p, None)
+}
+
+fn list_usize(cx: &mut Cx, r: VRef, outer: i64, inner: i64) Abort!?usize {
+    let v = list_field(cx, r, outer, inner)?
+    let Some(n) = int_arg(cx, v) else { return Ok(None) }
+    Ok(usize.try_from(n))
+}
+
+/// `r` as a byte-heap `List(u8)`; None when it is not one (another allocator,
+/// a block retyped to cells), which the interpreter handles.
+fn open_list(cx: &mut Cx, r: VRef) Abort!?ByteList {
+    let alloc = list_field(cx, r, LIST_ALLOC, NO_STEP)?
+    if not byte_heap.is_heap_view(cx, alloc) { return Ok(None) }
+    let Some(len) = list_usize(cx, r, LIST_LEN, NO_STEP)? else { return Ok(None) }
+    let Some(cap) = list_usize(cx, r, LIST_BUF, BUF_CAP)? else { return Ok(None) }
+    var block: ?ObjId = None
+    if cap != 0 {
+        let Value.Ptr(p) = list_field(cx, r, LIST_BUF, BUF_PTR)? else { return Ok(None) }
+        let Some(o) = byte_heap.block_of(cx, p) else { return Ok(None) }
+        if not cx.ev.vals.obj(o).has_data { return Ok(None) }
+        block = Some(o)
+    }
+    Ok(Some(ByteList { place: r, block: block, len: len, cap: cap }))
+}
+
+/// The capacity `List` grows to for `need` slots: 4, then doubling.
+fn grown(cap: usize, need: usize) usize {
+    var c = if cap < 4 { 4 } else { cap }
+    while c < need { c *%= 2 }
+    c
+}
+
+fn write_int(cx: &mut Cx, r: VRef, outer: i64, inner: i64, n: usize) Abort!void {
+    let p = field_path(cx, r, outer, inner)?
+    let v = cx.ev.vals.int(n as i128)?
+    eval_mem.write(cx, r.obj, p, v, None)
+}
+
+/// Appends `bytes` to `l` as `List.extend_from_slice` would; false after an
+/// error (the memory bound).
+fn append(cx: &mut Cx, l: ByteList, bytes: []u8, span: Span) Abort!bool {
+    if bytes.len == 0 { return Ok(true) }
+    let need = l.len +% bytes.len
+    var block = l.block
+    if need > l.cap {
+        let cap = grown(l.cap, need)
+        let size = i64.try_from(cap) ?? return Ok(false)
+        let moved = match l.block {
+            Some(o) => byte_heap.remap(cx, o, size, span)?,
+            None => byte_heap.init_block(cx, size, span)?,
+        }
+        let Some(b) = moved else { return Ok(false) }
+        block = Some(b)
+        let ptr = Value.Ptr(byte_heap.start_of(b))
+        let ptr_path = field_path(cx, l.place, LIST_BUF, BUF_PTR)?
+        eval_mem.write(cx, l.place.obj, ptr_path, ptr, None)?
+        write_int(cx, l.place, LIST_BUF, BUF_CAP, cap)?
+    }
+    let Some(b) = block else { return Err(Abort.Internal) }
+    let o = cx.ev.vals.obj(b)
+    for i in 0..bytes.len {
+        let at = i64.try_from(l.len +% i) ?? return Ok(false)
+        _ = cx.ev.vals.set_data_byte(&o, at, *(bytes.get(i) ?? return Ok(false)))
+    }
+    write_int(cx, l.place, LIST_LEN, NO_STEP, need)?
+    Ok(true)
+}
+
+/// `std.compress.inflate.decompress(data, out, limit)`, and the one-shot
+/// `Inflater.decompress` (`first` = 1 skips its `self`): the stream decodes
+/// natively and its bytes are appended to the comptime list `out`.
+fn call_inflate(cx: &mut Cx, ret: TypeId, args: []Value, first: usize, span: Span) Abort!?Value {
+    let Value.Ref(r) = arg(args, first +% 1) else { return Ok(None) }
+    let Some(limit) = int_arg(cx, arg(args, first +% 2)) else { return Ok(None) }
+    let Some(l) = open_list(cx, r)? else { return Ok(None) }
+    let Some(data) = static_bytes(cx, arg(args, first)) else { return Ok(None) }
+    let clamped = limit > MAX_NATIVE_OUT as u64
+    var tmp = List(u8).init(cx.ts.alloc)
+    let res = inflate.decompress(
+        data,
+        &mut tmp,
+        if clamped { MAX_NATIVE_OUT } else { limit as usize },
+    )
+    let read = data.len +% tmp.len()
+    let result = inflate_result(cx, ret, l, res, tmp.as_slice(), clamped, span)
+    tmp.deinit()
+    let value = result?
+    if value is Some(_) and not charge_bytes(cx, read, span)? { return Ok(Some(abort(cx))) }
+    Ok(value)
+}
+
+fn inflate_result(
+    cx: &mut Cx,
+    ret: TypeId,
+    l: ByteList,
+    res: inflate.InflateError!usize,
+    out: []u8,
+    clamped: bool,
+    span: Span,
+) Abort!?Value {
+    match res {
+        Ok(used) => {
+            if not append(cx, l, out, span)? { return Ok(Some(abort(cx))) }
+            let n = cx.ev.vals.int(used as i128)?
+            Ok(Some(cx.ev.vals.enum_(ret, types.OK_VARIANT as i64, n)?))
+        },
+        Err(e) => {
+            // The cap or the native heap ran out: the interpreter decides.
+            if e == inflate.InflateError.OutOfMemory or
+                (clamped and e == inflate.InflateError.LimitExceeded) {
+                return Ok(None)
+            }
+            let et = cx.ts.enum_payload(ret, types.ERR_VARIANT as u32) ?? return Ok(None)
+            let ev = cx.ev.vals.enum_(et, e as i64, Value.Uninit)?
+            Ok(Some(cx.ev.vals.enum_(ret, types.ERR_VARIANT as i64, ev)?))
+        },
     }
 }
