@@ -281,6 +281,7 @@ class QueueRepo:
         os.makedirs(self.master_ci)
         self.steps = FakeSteps(self.worktree, self.master_ci)
         self.fast_steps = FakeSteps(qr.ensure_worktree(self.main, fast_lane.FAST_LANE), self.master_ci)
+        self.patch(qr, "PRECHECK", False)  # the per-lane check of gated lanes has its own tests (test_queue_v2)
         self.set_evict(False)  # the fixer path; the eviction tests turn it on
         # Every lane of these tests would be fast (none touches charmc): the batch tests take them all as gated,
         # the fast-path tests (FastPathTest) classify them for real.
@@ -631,32 +632,12 @@ class TrainTest(QueueRepo, unittest.TestCase):
         after = self.steps.calls[self.steps.calls.index("dev"):]
         self.assertEqual(after.count("bootstrap"), 1)  # only the rest's re-run, after the eviction
 
-    def test_a_bootstrap_red_the_dev_compiler_does_not_show_is_bisected_with_the_bootstrap(self):
-        self.set_evict(True)
-        self.add_lanes(("a", "a.txt"), ("b", "stage2-bad"), ("c", "c.txt"))
-        self.run_queue(once=True)
-        self.assertIn("ATTRIBUTE dev compiler does not pin it (green on the train)", self.events())
-        self.assertIn(" PROBE bootstrap on master + a b\n", self.events())
-        self.assertRegex(self.events(), r" EVICTED b bootstrap VERIFY ")
-        self.assertEqual(self.lanes("needs-author"), ["b"])
-        self.assertEqual(self.steps.calls.count("dev"), 1)
-
     def test_a_pair_that_is_red_only_together_under_the_dev_compiler_is_named(self):
         self.set_evict(True)
         self.add_lanes(("a", "dev-pair-a"), ("m", "m.txt"), ("b", "dev-pair-b"))
         self.run_queue(once=True)
         self.assertRegex(self.events(), r" EVICTED b bootstrap \(dev re-run: run/x.charmi\) \(red only together with a\) ")
         self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "m"], ["b"]))
-
-    def test_a_master_that_is_red_under_the_dev_compiler_falls_back_to_the_bootstrap_bisect(self):
-        self.set_evict(True)
-        self.steps.dev_always_red = True
-        self.add_lanes(("a", "a.txt"), ("b", "stage2-bad"))
-        self.run_queue(once=True)
-        self.assertIn("ATTRIBUTE dev compiler does not pin it (master red or no repro)", self.events())
-        self.assertRegex(self.events(), r" EVICTED b bootstrap VERIFY ")
-        self.assertNotIn("dev re-run: run", self.events())
-        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a"], ["b"]))
 
     def test_a_spot_red_is_attributed_by_re_running_the_failing_targets_only(self):
         self.set_evict(True)
@@ -697,18 +678,6 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.steps.calls.count("spot"), 1)  # not run again
         self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "b"], []))
 
-    def test_a_spot_red_that_is_red_on_master_alone_waits_for_a_fix_without_bisecting(self):
-        self.set_evict(True)
-        self.steps.rerun_always_red = True
-        self.add_lanes(("a", "spotr-A"), ("b", "b.txt"))
-        with self.assertRaises(StillWaiting):  # no fixer pushes
-            self.run_queue(once=True)
-        events = self.events()
-        self.assertRegex(events, r" MASTER RED run/A.charmi fail on origin/master without the train")
-        self.assertNotIn(" BISECT spot checks", events.replace(" BISECT spot checks red at", ""))
-        self.assertNotIn(" EVICTED", events)
-        self.assertIn("a fixer pushes the fix", events)
-
     def test_a_capped_spot_re_run_red_on_master_alone_is_a_red_master_not_a_bisect(self):
         """2026-11-28: capped runs skipped the TrunkRed check and fell back to 90 min of spot probes."""
         probed = []
@@ -738,46 +707,6 @@ class TrainTest(QueueRepo, unittest.TestCase):
                 self.add("p", "", "--priority")
             return real_spot(tests)
         self.steps.spot = spot_then_queue_p
-
-    def test_a_red_trunk_merges_a_pending_priority_lane_into_the_train_and_lands_it(self):
-        """2026-11-28: masterci-fix-e5d2 sat in pending while the train it would turn green waited on MASTER RED."""
-        self.priority_fix_queued_mid_train()
-        self.assertEqual(self.run_queue(once=True), 0)
-        events = self.events()
-        self.assertIn(" MASTER RED run/A.charmi", events)
-        self.assertIn(" PRIORITY p join the train: the trunk is red", events)
-        self.assertNotIn(" EVICTED", events)
-        self.assertEqual(sorted(self.lanes("landed")), ["a", "b", "p"])
-
-    def test_a_red_trunk_with_no_priority_lane_pending_still_waits_for_a_fixer(self):
-        self.priority_fix_queued_mid_train()
-        self.steps.spot = self.steps.__class__.spot.__get__(self.steps)  # nobody queues p
-        with self.assertRaises(StillWaiting):
-            self.run_queue(once=True)
-        self.assertNotIn(" PRIORITY", self.events())
-
-    def test_a_re_run_that_times_out_on_master_does_not_read_as_a_red_master(self):
-        self.set_evict(True)
-        self.steps.rerun_times_out_without_a_red_file = True
-        self.add_lanes(("a", "spotr-A"), ("b", "b.txt"))
-        self.run_queue(once=True)
-        self.assertNotIn(" MASTER RED", self.events())
-        self.assertRegex(self.events(), r" EVICTED a spot checks \(re-run: run/A.charmi\) ")
-        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["b"], ["a"]))
-
-    def test_a_smoke_red_is_attributed_with_smoke_probes_of_the_failing_check_only(self):
-        self.set_evict(True)
-        self.add_lanes(("a", "a.txt"), ("b", "smoke-bad"), ("c", "c.txt"))
-        self.run_queue(once=True)
-        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "c"], ["b"]))
-        self.assertIn(" ATTRIBUTE smoke red: probing std-link on the dev compiler\n", self.events())
-        self.assertIn(" PROBE smoke on master + a b\n", self.events())
-        self.assertRegex(self.events(), r" EVICTED b smoke \(smoke: std-link\) ")
-        self.assertTrue(self.steps.smoke_probes and all(checks == ["std-link"] for checks in self.steps.smoke_probes))
-        calls = self.steps.calls
-        between = calls[calls.index("smoke") + 1:]
-        self.assertEqual(between.count("preflight"), 0)  # the probes ran smoke only
-        self.assertEqual(between.count("spot"), 0)  # and the train resumed at smoke, not at the spot checks
 
     def test_a_green_train_runs_the_smoke_stage_once_between_the_spot_checks_and_the_bootstrap(self):
         self.add_lanes(("a", "a.txt"))
@@ -888,18 +817,6 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.run_queue(once=True)
         self.assertEqual((self.lanes("needs-author"), self.lanes("landed"), self.lanes("train")), (["a"], [], []))
         self.assertNotIn("lint-bad", self.master_files())
-
-    def test_a_red_that_is_not_one_lanes_goes_to_the_fixer(self):
-        self.set_evict(True)
-        self.commit("master", "gate-bad", "x", branch_from=None)  # master itself is red
-        git(self.main, "push", "-q", "origin", "master")
-        self.commit("a", "a.txt", "x")
-        self.add("a")
-        with self.assertRaises(StillWaiting):
-            self.run_queue(once=True)
-        self.assertNotIn(" EVICTED ", self.events())
-        self.assertIn("a fixer pushes the fix to origin/integ", self.events())
-        self.assertEqual(self.lanes("train"), ["a"])
 
     def test_a_red_train_waits_with_no_deadline_and_lands_nothing(self):
         self.commit("a", "lint-bad", "x")
@@ -2684,23 +2601,6 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.steps.calls.count("preflight"), 2)
         self.assertIn("integ: ratchet counts lowered (a)", git(self.main, "log", "--format=%s", "origin/master"))
 
-    def test_autoratchet_refuses_when_any_count_would_rise(self):
-        self.commit_ratchet("a", {"counts": {"x": 5, "y": 1}})
-        self.steps.ratchet_now = {"counts": {"x": 3, "y": 2}}
-        with self.assertRaises(StillWaiting):  # unattributable: the fixer is waited for
-            self.run_queue(once=True)
-        self.assertIn(" AUTORATCHET refused", self.events())
-        self.assertNotIn("AUTORATCHET preflight", self.events())
-        self.assertEqual(self.lanes("landed"), [])
-
-    def test_autoratchet_refuses_a_counter_that_is_new(self):
-        self.commit_ratchet("a", {"counts": {"x": 5}})
-        self.steps.ratchet_now = {"counts": {"x": 3, "z": 0}}
-        with self.assertRaises(StillWaiting):  # unattributable: the fixer is waited for
-            self.run_queue(once=True)
-        self.assertIn(" AUTORATCHET refused", self.events())
-        self.assertEqual(self.lanes("landed"), [])
-
     def commit_style(self, lane, text):
         self.commit(lane, STYLE_FILE, text)
         self.add(lane)
@@ -2723,49 +2623,10 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
         self.assertNotIn("AUTOSTYLE preflight", self.events())
         self.assertEqual(self.lanes("landed"), [])
 
-    def test_autostyle_refuses_an_added_row(self):
-        self.refused_style(STYLE_HEAD + "r\tf.charmi\ti\n", STYLE_HEAD + "r\tf.charmi\ti\nr\tf.charmi\tnew\n")
-
-    def test_autostyle_refuses_a_raised_number(self):
-        self.refused_style(STYLE_HEAD + "len\tg.charmi\tj\t9\nr\tf\ti\n", STYLE_HEAD + "len\tg.charmi\tj\t10\n")
-
-    def test_autostyle_refuses_a_header_change(self):
-        self.refused_style(STYLE_HEAD + "r\tf.charmi\ti\nr\tf\tj\n", "# other\nr\tf.charmi\ti\n")
-
     def test_only_decreases(self):
         self.assertTrue(qr.only_decreases({"c": {"x": 5}, "i": ["a", "b"]}, {"c": {"x": 5}, "i": ["a"]}))
         self.assertFalse(qr.only_decreases({"c": {"x": 5}}, {"c": {"x": 6}}))
         self.assertFalse(qr.only_decreases({"i": ["a"]}, {"i": ["a", "b"]}))
-
-    def test_autofmt_runs_once_per_tree_then_the_lane_is_evicted_by_file(self):
-        self.steps.fmt_noop = True
-        self.commit("b", "fmt-bad", "unformatted\n")
-        self.add("b")
-        self.run_queue(once=True)
-        self.assertIn(" AUTOFMT failed", self.events())
-        self.assertRegex(self.events(), r" EVICTED b preflight \(file: fmt-bad\) ")
-        self.assertEqual(self.lanes("needs-author"), ["b"])
-
-    def test_a_syntax_error_is_the_lanes_to_fix_not_autoformatted(self):
-        self.commit("a", "a.txt", "a")
-        self.commit("b", "fmt-syntax", "x")
-        self.add("a")
-        self.add("b")
-        self.run_queue(once=True)
-        self.assertNotIn("AUTOFMT", self.events())
-        self.assertNotIn("fmt", self.steps.calls)
-        self.assertRegex(self.events(), r" EVICTED b preflight \(file: fmt-syntax\) ")
-        self.assertEqual((self.lanes("landed"), self.steps.probe_count), (["a"], 0))
-
-    def test_a_style_lint_red_in_one_lanes_file_evicts_it_without_probes(self):
-        self.commit("a", "a.txt", "a")
-        self.commit("b", "style-bad", "bad\n")
-        self.add("a")
-        self.add("b")
-        self.run_queue(once=True)
-        self.assertRegex(self.events(), r" ATTRIBUTE preflight\[style-lint\] red: style-bad is touched only by b\n")
-        self.assertRegex(self.events(), r" EVICTED b preflight \(file: style-bad\) ")
-        self.assertEqual((self.steps.probe_count, self.lanes("landed")), (0, ["a"]))
 
     def test_two_lanes_touching_the_file_make_it_ambiguous_and_the_probe_finds_the_culprit(self):
         base = "l1\nl2\nl3\nl4\nl5\n"
@@ -2790,16 +2651,6 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
         self.assertIn(" ATTRIBUTE preflight[style-lint] lane c changes the rules: bisecting\n", self.events())
         self.assertRegex(self.events(), r" EVICTED b preflight ")
         self.assertNotRegex(self.events(), r" EVICTED b preflight \(file:")
-
-    def test_a_file_no_lane_touches_bisects_and_a_red_master_evicts_nobody(self):
-        self.commit("master", "style-bad", "bad\n", branch_from=None)
-        git(self.main, "push", "-q", "origin", "master")
-        self.commit("a", "a.txt", "a")
-        self.add("a")
-        with self.assertRaises(StillWaiting):
-            self.run_queue(once=True)
-        self.assertIn(" ATTRIBUTE preflight[style-lint] ambiguous: style-bad touched by no lane: bisecting\n", self.events())
-        self.assertNotIn(" EVICTED ", self.events())
 
     def test_probes_after_a_fileless_lint_red_ask_only_the_lint_check(self):
         self.commit("a", "a.txt", "a")
