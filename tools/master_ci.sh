@@ -415,7 +415,7 @@ else
     CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1 &
     bpid=$!
     # shellcheck disable=SC2086
-    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout 7200 ./ci.sh --no-preflight > "$O/$sha.main.log" 2>&1
+    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout 7200 ./ci.sh --no-preflight --cache-rotate > "$O/$sha.main.log" 2>&1
     a=$?
     wait $bpid
     b=$?
