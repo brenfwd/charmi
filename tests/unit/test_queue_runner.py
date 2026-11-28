@@ -1191,6 +1191,14 @@ class EvictionLogsTest(unittest.TestCase):
         self.assertEqual(qr.failure_lines(out), "charmc  FAIL | VERIFY full=1 bootstrap=0 1200 s")
         self.assertEqual(qr.failure_lines("warning: x\nlast line\nwarning: y\n"), "last line")
 
+    def test_a_timed_out_target_is_the_evidence_not_the_corpus_summary(self):
+        """Spot checks of train c9be805a8 (2026-11-28): the lane tests hit sh's 3600 s timeout, the corpus passed,
+        and the INFRA line read `200 passed, 0 failed`, as if a pass were re-run."""
+        out = ("$ ./x test std.fiber std.io\n/q/x test std.fiber: no result in 3600 s\n$ ./x test -k run/a.charmi\n"
+               "PASS     run/a.charmi\n\n200 passed, 0 failed, 0 test bugs (of 200 tests)\n")
+        self.assertEqual(qr.failure_lines(out, 2), "/q/x test std.fiber: no result in 3600 s")
+        self.assertTrue(qr.policy.is_infra(out))
+
     def test_failure_lines_lead_with_the_first_failing_test_and_name_a_kill(self):
         noise = "".join(f"FAIL     t{i}\n" for i in range(8))
         out = ("    FAIL: test_x (m.C.test_x)\n    Traceback (most recent call last):\n    AssertionError: -9 != 0 : \n"
