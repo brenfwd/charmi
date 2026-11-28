@@ -1753,12 +1753,14 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
 
 
 def attribute_by_rerun(worktree: str, steps, train: list[Entry], stage: str, what: str, rerun, probe, unpinned: str,
-                       fallback: str, red: bool = False, rerun_decides: bool = False):
+                       fallback: str, red: bool = False, rerun_decides: bool = False, trunk_decides: bool = False):
     """A red stage whose failing tests are named: re-run just those (`rerun()` -> (ok, out)) on the train, then in
     find_culprit's bisect with `probe(lanes)`.  The culprit (with its partner and evidence), or None (green on the
     train, master red, a flake): the caller bisects with `fallback` probes.  `red`: the caller has just seen the
     re-run red on the train.  `rerun_decides` (the spot checks): a re-run green on the train raises StageFlake, one red
-    on master alone raises TrunkRed, instead of bisecting with `fallback` probes.  HEAD is left on origin/integ."""
+    on master alone raises TrunkRed, instead of bisecting with `fallback` probes.  `trunk_decides`: TrunkRed even when
+    the re-run is capped: the fallback bisect then blames whichever lane lists the master-red test (2026-11-28: 90 min
+    of spot probes pinned test_overview, red on master, on masterci-fix-dd36).  HEAD is left on origin/integ."""
     log(f"ATTRIBUTE {stage} red: re-running {what} on the train")
     found = None
     if not red and rerun()[0]:
@@ -1767,7 +1769,7 @@ def attribute_by_rerun(worktree: str, steps, train: list[Entry], stage: str, wha
         log(f"ATTRIBUTE {unpinned} does not pin it (green on the train): bisecting with {fallback} probes")
     else:
         def trunk_red(evidence):
-            if rerun_decides:
+            if rerun_decides or trunk_decides:
                 raise TrunkRed(failure_lines(evidence))
         found = find_culprit(worktree, steps, train, stage, probe, on_trunk_red=trunk_red)
         if found is None:
@@ -1793,7 +1795,7 @@ def attribute_spot(worktree: str, steps, train: list[Entry], runs: list[list[str
     return attribute_by_rerun(worktree, steps, train, "spot checks", f"{len(targets)} target(s): {' '.join(targets)}",
                               lambda: steps.spot_rerun(runs), lambda lanes: probe_spot(worktree, steps, lanes, runs),
                               "spot re-run", "spot", red,
-                              rerun_decides=not red and not getattr(runs, "capped", False))
+                              rerun_decides=not red and not getattr(runs, "capped", False), trunk_decides=not red)
 
 
 def lane_files(worktree: str, train: list[Entry]) -> dict[str, set[str]]:
