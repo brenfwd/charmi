@@ -1997,6 +1997,25 @@ def evict_spot_culprits(worktree: str, steps, train: list[Entry], runs: list[lis
         evict_lane(worktree, steps, train, "spot checks", f"(re-run: {' '.join(spot_target_names(runs))}) ", found, old_integ)
 
 
+class PriorityJoined(Exception):
+    """A red trunk held the train and pending priority lanes (the trunk fix) were merged into it: start again."""
+
+
+def join_priority(worktree: str, train: list[Entry]) -> bool:
+    """The train is red because the trunk is: merge the pending gated priority lanes (the trunk fix, 2026-11-28:
+    masterci-fix-e5d2 sat in pending behind the train it would have turned green) into the train and publish it.
+    False when no such lane is pending: the train waits for a fixer as before."""
+    joining = [e for e in pending() if e.priority and e.lane_path not in LANDS_ALONE]
+    if not joining:
+        return False
+    for e in joining:
+        e.move("train")
+    train.extend(joining)
+    log(f"PRIORITY {' '.join(e.lane for e in joining)} join the train: the trunk is red and they may fix it")
+    merge_train(worktree, train, keep_fixes_of=rev(worktree, f"origin/{INTEG}"))
+    return True
+
+
 def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
@@ -2018,6 +2037,8 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str
             git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
             log(f"MASTER RED {' '.join(spot_target_names(spot_runs))} fail on {ORIGIN_TRUNK} without the train"
                 f" ({red}): no bisect, waiting for a trunk fix")
+            if join_priority(worktree, train):
+                raise PriorityJoined()
             return False
         how = f"(re-run: {' '.join(spot_target_names(spot_runs))}) "
     elif smoke_checks:
@@ -2115,6 +2136,9 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
             log(f"FLAKE {flake}: green on the train when run again; continuing at the smoke stage")
             resume_at = "smoke"
             continue
+        except PriorityJoined:  # the train holds the trunk fix now: every stage again, from preflight
+            resume_at = ""
+            continue
         except EvictionRequested:  # the stage (or a bisect probe) was killed: the loop's top evicts, merges, restarts
             log("ABANDONED the stage in flight: a lane is evicted by hand")
             resume_at = ""
@@ -2133,6 +2157,10 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         else:
             log(f"RED {stage} at {short(worktree)} (./x why {QUEUE_LANE}): {failure_lines(out)}; "
                 f"a fixer pushes the fix to origin/{INTEG}")
+            # Not pinned on a lane (a red trunk, master-ci RED): a pending priority lane is likely the fix.
+            if EVICT and join_priority(worktree, train):
+                resume_at = ""
+                continue
         if evict_requests():  # do not wait for a fixer: the loop's top evicts first
             continue
         await_fix(worktree, steps)

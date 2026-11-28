@@ -670,6 +670,41 @@ class TrainTest(QueueRepo, unittest.TestCase):
                                       probe, "spot re-run", "spot", rerun_decides=False, trunk_decides=True)
         self.assertEqual(probed, [[]])
 
+    def priority_fix_queued_mid_train(self):
+        """master is red on run/A (a `spotr-A` file); lane `p`, queued --priority while the train runs, removes it."""
+        self.set_evict(True)
+        self.commit("master", "spotr-A", "x")
+        git(self.main, "push", "-q", "origin", "master")
+        git(self.main, "checkout", "-q", "-B", "p", "master")
+        git(self.main, "rm", "-q", "spotr-A")
+        git(self.main, "commit", "-q", "-m", "p: fix the trunk")
+        git(self.main, "push", "-q", "-f", "origin", "p")
+        git(self.main, "checkout", "-q", "master")
+        self.add_lanes(("a", "a.txt"), ("b", "b.txt"))
+        real_spot = self.steps.spot
+        def spot_then_queue_p(tests):
+            if not self.lanes("pending") and "p" not in self.lanes("train"):
+                self.add("p", "", "--priority")
+            return real_spot(tests)
+        self.steps.spot = spot_then_queue_p
+
+    def test_a_red_trunk_merges_a_pending_priority_lane_into_the_train_and_lands_it(self):
+        """2026-11-28: masterci-fix-e5d2 sat in pending while the train it would turn green waited on MASTER RED."""
+        self.priority_fix_queued_mid_train()
+        self.assertEqual(self.run_queue(once=True), 0)
+        events = self.events()
+        self.assertIn(" MASTER RED run/A.charmi", events)
+        self.assertIn(" PRIORITY p join the train: the trunk is red", events)
+        self.assertNotIn(" EVICTED", events)
+        self.assertEqual(sorted(self.lanes("landed")), ["a", "b", "p"])
+
+    def test_a_red_trunk_with_no_priority_lane_pending_still_waits_for_a_fixer(self):
+        self.priority_fix_queued_mid_train()
+        self.steps.spot = self.steps.__class__.spot.__get__(self.steps)  # nobody queues p
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertNotIn(" PRIORITY", self.events())
+
     def test_a_re_run_that_times_out_on_master_does_not_read_as_a_red_master(self):
         self.set_evict(True)
         self.steps.rerun_times_out_without_a_red_file = True
