@@ -109,8 +109,7 @@ name = "hello"
 
 import std.testing
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     env.stdout().print(greeting())
 }
 
@@ -121,10 +120,10 @@ test "greeting" {
 }
 ```
 
-`main` takes `env: Env`, the handle for all I/O. `!void` means it returns nothing or an error; the last
+`main` takes `env: &Env`, the handle for all I/O. `!void` means it returns nothing or an error; the last
 expression is the result, so `main` returns what `print` returns (`IoError!void`, which fits `!void`); in the
-middle of a body, `?` passes an error up. `Env` must be finished on every path: `defer env.finish()` runs at every exit, error or not (see
-[Charmi by Example](by-example/01-hello-world.md)).
+middle of a body, `?` passes an error up, and a `!void` body that ends in a statement returns `Ok()`. The runtime owns
+the `Env` and finishes it after `main` returns (see [Charmi by Example](by-example/01-hello-world.md)).
 
 Every file under `src/` is a module named by its path: `src/geo/point.charmi` is imported as
 `import geo.point`, and can start with `package geo` (its directory). Items are private to their module unless
@@ -149,6 +148,7 @@ Run these inside the package (any directory below its `charmi.toml`).
 | `charmi fmt` | Formats the package. There is one style and no options. `--check` only reports. |
 | `charmi doc` | Writes HTML docs for the package and std into `target/doc/` (`--open` opens them). |
 | `charmi watch [CMD]` | Runs `check` (or CMD: `test`, `run`, `build`, ...) again on every save. |
+| `charmi lldb target/dev/hello` | Debugs it with Charmi's printers loaded (`charmi gdb` too; [Debugging](debugging.md)). |
 | `charmi clean` | Removes `target/`. |
 | `charmi help CMD` | Shows one command's options. |
 
@@ -201,8 +201,7 @@ import std.io
 import std.testing
 import textutil
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let sum = textutil.add(2, 3) ?? 0
     env.stdout().println("Hello, world! 2 + 3 = {}", sum)
 }
@@ -383,8 +382,7 @@ fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
     Ok()
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     run_demo(env.allocator(), &mut out)
 }
@@ -405,6 +403,7 @@ test "rust mapping demo" (alloc: Allocator) {
 - [Charmi by Example](by-example/README.md): one short, runnable program per feature, from values to
   networking, and on to time, hashing, crypto, compression, SIMD, line and datagram framing, protocol upgrades,
   `@audited`, property tests, build options, workspaces, embedded files and WebAssembly.
+- [docs/debugging.md](debugging.md): lldb and gdb on a Charmi program: printers, what to type.
 - [docs/idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.
 - [docs/spec/index.md](spec/index.md): the language specification, the source of truth.
 - [docs/std/index.md](std/index.md): the standard library, module by module.

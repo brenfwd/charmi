@@ -23,6 +23,7 @@ Gated path: batches of at most MAX_BATCH lanes, oldest first, skipping lanes tha
 batch (they wait for the next), merged naively (`--no-ff`) as branch `integ`, pushed to origin/integ, then:
 
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
+           ->  smoke (tools/coord/smoke.sh: std-link, wasm, static on the dev charmc)
            ->  bootstrap (gate.sh bootstrap)  ->  push to master (fast-forward)  ->  LANDED, next batch
 
 The batch gate is fast (the bootstrap fixpoint, no main test tier); master-ci runs the full tier on what lands.  A batch
@@ -501,9 +502,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"queue: --tests names files that do not exist on {lane} ({tip[:8]}): {' '.join(gone)}", file=sys.stderr)
         return 2
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
-    if trailers:
-        print(f"queue: {lane}: {session_trailer.refusal(trailers)}", file=sys.stderr)
-        return 2
+    if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
+        print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
     # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
@@ -811,6 +811,14 @@ class Steps:
             log("PREFLIGHT " + ", ".join(laps))
         return ok, out
 
+    def style_update(self) -> tuple[bool, str]:
+        """Delete or lower the style-lint baseline rows (`./x style-lint --update`); the caller checks and commits."""
+        return self.sh("style", os.path.join(self.worktree, "x"), "style-lint", "--update")
+
+    def ratchet_update(self) -> tuple[bool, str]:
+        """Lower tools/ratchet.json to the current counts (`./x ratchet --update`); the caller checks and commits."""
+        return self.sh("ratchet", os.path.join(self.worktree, "x"), "ratchet", "--update")
+
     def fmt(self, files: list[str]) -> tuple[bool, str]:
         """Format `files` with this tree's dev compiler (the red preflight just built it) and commit them."""
         ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *files)
@@ -877,6 +885,21 @@ class Steps:
         with open(stamp, "w", encoding="utf-8") as f:
             f.write(tree)
         return True, ""
+
+    def smoke(self, checks: list[str] | None = None) -> tuple[bool, str]:
+        """tools/coord/smoke.sh (std-link, wasm, static: what only master-ci caught) with this tree's dev charmc; `checks`
+        names the ones to run (a probe re-runs the failing ones).  Logs one `SMOKE` line with each check's seconds."""
+        ok, out = self.ensure_dev_charmc()
+        if not ok:
+            self.write_stage_log("smoke", ok, out)
+            return ok, out
+        ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
+                          os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
+                          env=self.dev_env(), timeout=600)
+        laps = SMOKE_LAP.findall(out)
+        if laps:
+            log("SMOKE " + ", ".join(f"{name} {secs} s" for name, secs in laps))
+        return ok, out
 
     def spot_rerun(self, runs: list[list[str]]) -> tuple[bool, str]:
         """The failing targets of a red spot stage (spot_failures) on this tree's dev charmc: one `./x test --local`
@@ -992,14 +1015,25 @@ def is_publish_process(pid: int) -> bool:
 
 
 def is_process_of(pid: int, script: str) -> bool:
-    """Whether `pid` runs `script` (its command line says so); true where /proc cannot tell."""
+    """Whether `pid` runs `script` (its command line says so); true where nothing can tell."""
+    if not os.path.isdir("/proc"):
+        return ps_command_has(pid, script)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return script.encode() in f.read()
     except FileNotFoundError:
-        return not os.path.isdir("/proc/self")  # no such process, or no /proc at all
+        return False  # no such process
     except OSError:
         return True
+
+
+def ps_command_has(pid: int, script: str) -> bool:
+    """`is_process_of` without /proc (macOS): the command line from `ps`."""
+    try:
+        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return script in p.stdout
 
 
 def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
@@ -1055,6 +1089,8 @@ class PreflightFailure(NamedTuple):
     files: list[str]  # repo paths the output names; [] = cannot attribute
     commits: list[str]  # trailer only
     autofmt: bool  # fmt, and every file from a `Diff in` line (not a syntax error: that is broken code)
+    autoratchet: bool = False  # ratchet, and it asks to lower the counts (`./x ratchet --update` may fix it)
+    autostyle: bool = False  # style-lint baseline rows to delete or lower and no new finding (`./x style-lint --update`)
 
 
 PREFLIGHT_FAIL = re.compile(r"^preflight: FAIL: (.*)$", re.MULTILINE)
@@ -1065,6 +1101,11 @@ PREFLIGHT_FILE_LINES = {  # check -> the output lines that name its files (group
     "seed": [r"^\s*--> (\S+?):\d+:\d+"],
     "fmt": [r"^Diff in (\S+):$", r"^error: (\S+) not formatted"],
 }
+RATCHET_LOWER = "lower the counts"  # ratchet's FAIL line when tools/ratchet.json can be lowered
+RATCHET_BASELINE = "tools/ratchet.json"
+STYLE_BASELINE = "tools/style-lint-baseline.tsv"
+STYLE_STALE = re.compile(r"^style-lint: \S+: `.*` (?:no longer offends: delete the row|shrank to \d+: lower the row)",
+                         re.MULTILINE)
 FMT_SYNTAX = re.compile(r"^error: (\S+) not formatted", re.MULTILINE)
 FAIL_CHECKS = (("tracked files under scratch/", "scratch"), ("Claude-Session trailer", "trailer"),
                ("unconverted", "defer-let"), ("formatting check failed", "fmt"), ("uses a construct newer", "seed"))
@@ -1084,7 +1125,9 @@ def preflight_failure(out: str) -> PreflightFailure:
     if check == "defer-let":
         files = [f.strip() for f in fail.split(" in ", 1)[-1].split("\n")[0].split(",") if f.strip()]
     autofmt = check == "fmt" and bool(files) and not FMT_SYNTAX.search(out)
-    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt)
+    autoratchet = check == "ratchet" and RATCHET_LOWER in out
+    autostyle = check in ("lint", "style-lint") and bool(STYLE_STALE.search(out)) and "new finding(s)" not in out
+    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt, autoratchet, autostyle)
 
 
 BOOTSTRAP_FAIL = re.compile(r"^\s*FAIL\s+((?:run|reject|test)/\S+)$", re.MULTILINE)
@@ -1111,37 +1154,65 @@ def module_target(worktree: str, module: str) -> str | None:
     return path if os.path.exists(os.path.join(worktree, path)) else None
 
 
-def red_run_targets(worktree: str, text: str) -> list[str] | None:
-    """The arguments that re-run what one `./x test` run's output `text` failed: its corpus tests (`-k NAME`), test
-    modules and unittest modules (with `-k test_name`); None when it names nothing (then the caller keeps the run whole)."""
+def red_run_units(worktree: str, text: str) -> list[list[str]] | None:
+    """The arguments that re-run what one `./x test` run's output `text` failed, one unit per failing thing: a corpus
+    test (`-k NAME`), a test module, a unittest module with `-k test_name` for each failing test (the Class is not
+    needed: `-k` matches the name).  None when it names nothing (then the caller keeps the run whole)."""
     modules = [module_target(worktree, m) for m in dict.fromkeys(MODULE_TEST_FAIL.findall(text))]
     if None in modules:
         return None
     unit_tests: dict[str, list[str]] = {}
     for name, module in UNITTEST_FAIL_ID.findall(text):
         unit_tests.setdefault(module, []).append(name)
-    words = list(modules) + [w for m, names in unit_tests.items() for w in (m, *[x for n in dict.fromkeys(names) for x in ("-k", n)])]
-    words += [w for name in dict.fromkeys(BOOTSTRAP_FAIL.findall(text)) for w in ("-k", name)]
-    return words or None
+    units = [[m] for m in modules]
+    units += [[m, *[w for n in dict.fromkeys(names) for w in ("-k", n)]] for m, names in unit_tests.items()]
+    units += [["-k", name] for name in dict.fromkeys(BOOTSTRAP_FAIL.findall(text))]
+    return units or None
 
 
-def spot_failures(out: str, worktree: str = "") -> list[list[str]]:
+def unit_size(unit: list[str]) -> int:
+    return sum(w != "-k" for w in unit)
+
+
+class SpotRuns(list):
+    """spot_failures' runs; `capped` when failing targets beyond ATTRIBUTE_MAX were left out (a green re-run then
+    proves nothing about them)."""
+    capped = False
+
+
+def spot_failures(out: str, worktree: str = "") -> SpotRuns:
     """`./x test` argument lists that re-run what a red spot stage failed, one per red run: its failing corpus tests,
     test modules (std.X | pkg.P.X | charmc/src/<path>.charmi) and unittest modules with -k NAME; a red run that names
-    nothing (a build error, a kill) is kept whole.  Green runs are dropped; a run with more than ATTRIBUTE_MAX
-    targets is kept whole too (the re-run would be no cheaper).  [] when no run is red (the caller bisects as before)."""
+    nothing (a build error, a kill) is kept whole.  Green runs are dropped.  Only the first ATTRIBUTE_MAX failing
+    targets of a run are kept (the re-run of 200 tests cost 26 min, 2026-11-27); [] when no run is red (the caller
+    bisects as before)."""
     heads = list(SPOT_RUN.finditer(out))
-    runs = []
+    runs = SpotRuns()
     for head, nxt in zip(heads, heads[1:] + [None]):
         text = out[head.end():nxt.start() if nxt else len(out)]
-        targets = red_run_targets(worktree, text)
-        if targets is None and not RUN_FAILED.search(text):
+        units = red_run_units(worktree, text)
+        if units is None and not RUN_FAILED.search(text):
             continue  # green
-        whole = shlex.split(head.group(1))
-        run = targets if targets and sum(w != "-k" for w in targets) <= ATTRIBUTE_MAX else whole
+        kept, size = [], 0
+        for unit in units or []:
+            if kept and size + unit_size(unit) > ATTRIBUTE_MAX:
+                runs.capped = True
+                break
+            kept.append(unit)
+            size += unit_size(unit)
+        run = [w for unit in kept for w in unit] or shlex.split(head.group(1))
         if run not in runs:
             runs.append(run)
     return runs
+
+
+SMOKE_LAP = re.compile(r"^SMOKE (\S+) (?:PASS|FAIL) (\d+) s", re.MULTILINE)
+SMOKE_FAIL = re.compile(r"^FAIL     smoke/(\S+)$", re.MULTILINE)  # tools/coord/smoke.sh
+
+
+def smoke_failures(out: str) -> list[str]:
+    """The smoke checks a red smoke stage names, in order."""
+    return list(dict.fromkeys(SMOKE_FAIL.findall(out)))
 
 
 def spot_target_names(runs: list[list[str]]) -> list[str]:
@@ -1228,6 +1299,69 @@ def import_closure_runs(worktree: str) -> list[list[str]]:
     return [[word for name in names for word in ("-k", name)]] if names else []
 
 
+TOOLING_PREFIXES = ("tools/", "tests/unit/", ".xcli/")
+
+
+def tooling_unit_modules(worktree: str, files: set[str]) -> list[str]:
+    """The tests/unit modules to run for a lane that changed `files`: a changed test module itself, and every module
+    that names a changed tools/ file (its import path `tools.coord.x` / `x`, or its path) in its source.  The whole
+    suite is not run: test_cross alone takes 26 min.  Sorted; [] when the lane touches no tooling."""
+    touched = sorted(f for f in files if f.startswith(TOOLING_PREFIXES))
+    if not touched:
+        return []
+    names = {os.path.splitext(os.path.basename(f))[0] for f in touched if not f.startswith("tests/unit/")}
+    paths = [f for f in touched if not f.startswith("tests/unit/")]
+    unit_dir = os.path.join(worktree, "tests", "unit")
+    modules = []
+    for entry in sorted(os.listdir(unit_dir)) if os.path.isdir(unit_dir) else []:
+        if not (entry.startswith("test_") and entry.endswith(".py")):
+            continue
+        rel = f"tests/unit/{entry}"
+        text = read_text(os.path.join(unit_dir, entry))
+        imports = re.compile(r"^\s*(?:from|import)\b[^\n]*\b(?:%s)\b" % "|".join(map(re.escape, names)), re.MULTILINE) if names else None
+        if rel in touched or (imports and imports.search(text)) or any(p in text for p in paths):
+            modules.append("tests.unit." + entry[:-3])
+    return modules
+
+
+def tooling_unit_runs(worktree: str, train: list[Entry]) -> list[list[str]]:
+    """One `./x test` run of the tests/unit modules (tooling_unit_modules) the train's lanes can break, minus the ones
+    their --tests already name: a fast tooling lane broke unrelated unit tests that only master-ci saw (2026-11-27)."""
+    changed = set().union(*lane_files(worktree, train).values()) if train else set()
+    named = {w for e in train for w in e.tests.split()}
+    modules = [m for m in tooling_unit_modules(worktree, changed) if m not in named]
+    if modules:
+        log(f"TOOLING UNIT {len(modules)} unit module(s) added to the spot checks: {' '.join(modules)}")
+    return [modules] if modules else []
+
+
+# Unit modules too slow for the spot checks (measured: test_cross cross-compiles the corpus, ~26 min; master-ci's
+# full tier runs it on what lands).  A lane naming one gets it only when the train touches CROSS_PATHS or the lane
+# narrows it with `-k` (then it is a filtered run, kept as named).
+SLOW_UNIT_MODULES = ("tests.unit.test_cross",)
+CROSS_PATHS = ("tests/unit/test_cross.py", "tests/unit/test_wasm.py", "tools/cross", "tools/affected.py",
+               "charmc/src/codegen/", "charmc/src/target", "charmc/src/link", "charmc/src/driver", "std/sys/", "std/os/",
+               "std/platform", "third_party/", "bootstrap/", "tests/charmc/wasm_build.py", "tests/run_tests.py")
+
+
+def touches_cross(worktree: str) -> bool:
+    """Does the train change cross/darwin/target code (CROSS_PATHS)?  True when the diff cannot be read."""
+    done = git(worktree, "diff", "--name-only", f"{ORIGIN_TRUNK}...HEAD")
+    if done.returncode != 0:
+        return True
+    return any(path.startswith(CROSS_PATHS) or "darwin" in path or "macos" in path for path in done.stdout.split())
+
+
+def drop_slow_modules(worktree: str, words: list[str]) -> list[str]:
+    """`words` without the whole-module slow unit modules (SLOW_UNIT_MODULES), unless the train touches cross code
+    or the words carry `-k` filters (an explicit narrowing); each drop is logged."""
+    slow = [w for w in words if w in SLOW_UNIT_MODULES]
+    if not slow or "-k" in words or touches_cross(worktree):
+        return words
+    log(f"NOTE slow unit module(s) not run in the spot checks (no cross/target path changed; master-ci runs them): {', '.join(slow)}")
+    return [w for w in words if w not in slow]
+
+
 def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     """The `./x test` runs for the train's --tests: one run of every lane's plain targets together (their union, in
     order), one run per lane that names `-k` filters, of that lane's own targets and filters, and one run of the
@@ -1237,7 +1371,7 @@ def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     plain: list[str] = []
     filtered: list[list[str]] = []
     for e in train:
-        words = matched_tests(worktree, e)
+        words = drop_slow_modules(worktree, matched_tests(worktree, e))
         if "-k" in words:
             if words not in filtered:
                 filtered.append(words)
@@ -1398,15 +1532,16 @@ def needs_full_gate(worktree: str) -> bool:
 
 def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish: bool = True,
                resume_at: str = "") -> tuple[str, str]:
-    """preflight, regen, spot checks, then the bootstrap fixpoint (the fast batch gate) on HEAD (= origin/integ), or
+    """preflight, regen, spot checks, smoke (tools/coord/smoke.sh: ~100 s on the dev charmc), then the bootstrap fixpoint (the fast batch gate) on HEAD (= origin/integ), or
     the full gate when the batch touches FULL_GATE_PATHS (seed, toolchain); ("", "") when all are green, else the
     first red stage and its output.  master-ci runs the full tier on what lands.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts).
     A probe of the eviction bisect stops after stage `upto` and publishes nothing.  `resume_at` (after an
     eviction): the stages before it passed with the evicted lane in and are skipped, but regen, which commits the
     generated files of the merged tree, always runs."""
     full = needs_full_gate(worktree)
-    log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, bootstrap'})")
+    log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, smoke, bootstrap'})")
     stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))),
+              ("smoke", steps.smoke),
               ("full gate", steps.gate) if full else ("bootstrap", steps.bootstrap_gate))
     names = [name for name, _ in stages]
     first = names.index(resume_at) if resume_at in names else 0
@@ -1506,6 +1641,23 @@ def probe_dev(worktree: str, steps, lanes: list[Entry], names: list[str]) -> tup
     return not ok, out
 
 
+RERUN_INCONCLUSIVE = ("no result in", "dev build failed")  # sh's timeout line; ensure_dev_charmc's failure
+
+
+def rerun_inconclusive(out: str) -> bool:
+    """A re-run that timed out or could not build its compiler says nothing about the tests: on master +
+    nothing it read as "master red" (2026-11-27: test_cross hit its 1800 s on a loaded machine)."""
+    return any(marker in out for marker in RERUN_INCONCLUSIVE)
+
+
+class StageFlake(Exception):
+    """The failing targets of a red stage pass on the train when run again: a flake, the stage counts as green."""
+
+
+class TrunkRed(Exception):
+    """The failing targets are red on origin/<trunk> alone: no lane of the train broke them."""
+
+
 def probe_spot(worktree: str, steps, lanes: list[Entry], runs: list[list[str]]) -> tuple[bool, str]:
     """Is the re-run of the failing spot targets `runs` red on origin/<trunk> plus `lanes` merged?"""
     log(f"PROBE spot re-run on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
@@ -1513,6 +1665,16 @@ def probe_spot(worktree: str, steps, lanes: list[Entry], runs: list[list[str]]) 
     merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
     with steps.probe_logs():
         ok, out = steps.spot_rerun(runs)
+    return not ok and not rerun_inconclusive(out), out
+
+
+def probe_smoke(worktree: str, steps, lanes: list[Entry], checks: list[str]) -> tuple[bool, str]:
+    """Are the smoke `checks` red on origin/<trunk> plus `lanes` merged?  Seconds: no preflight, regen or spot checks."""
+    log(f"PROBE smoke on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.smoke(checks)
     return not ok, out
 
 
@@ -1536,15 +1698,19 @@ def first_red_prefix(worktree: str, steps, train: list[Entry], stage: str, probe
 
 
 def find_culprit(worktree: str, steps, train: list[Entry], stage: str,
-                 probe_lanes=None) -> tuple[Entry, Entry | None, str] | None:
+                 probe_lanes=None, on_trunk_red=None) -> tuple[Entry, Entry | None, str] | None:
     """The lane that turns the train red: the last lane of the shortest red prefix (in merge order).  Its partner:
     when it is green alone, the earlier lane it is red with (a failure of the pair only).  The evidence is the
     output of the red probe.  None when the failure is not a lane's: master itself red, or no red when probed
-    again (a flake).  `probe_lanes(lanes)` -> (red, output) replaces the stage probe (the dev re-run)."""
+    again (a flake).  `probe_lanes(lanes)` -> (red, output) replaces the stage probe (the dev re-run);
+    `on_trunk_red(output)` is called when master alone is red (it may raise)."""
     def probe(lanes):
         return (probe_lanes or (lambda lanes: probe_red(worktree, steps, lanes, stage)))(lanes)
 
-    if probe([])[0]:
+    trunk_red, trunk_out = probe([])
+    if trunk_red:
+        if on_trunk_red:
+            on_trunk_red(trunk_out)
         return None
     found = first_red_prefix(worktree, steps, train, stage, probe)
     if found is None:
@@ -1587,17 +1753,23 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
 
 
 def attribute_by_rerun(worktree: str, steps, train: list[Entry], stage: str, what: str, rerun, probe, unpinned: str,
-                       fallback: str, red: bool = False):
+                       fallback: str, red: bool = False, rerun_decides: bool = False):
     """A red stage whose failing tests are named: re-run just those (`rerun()` -> (ok, out)) on the train, then in
     find_culprit's bisect with `probe(lanes)`.  The culprit (with its partner and evidence), or None (green on the
     train, master red, a flake): the caller bisects with `fallback` probes.  `red`: the caller has just seen the
-    re-run red on the train.  HEAD is left on origin/integ."""
+    re-run red on the train.  `rerun_decides` (the spot checks): a re-run green on the train raises StageFlake, one red
+    on master alone raises TrunkRed, instead of bisecting with `fallback` probes.  HEAD is left on origin/integ."""
     log(f"ATTRIBUTE {stage} red: re-running {what} on the train")
     found = None
     if not red and rerun()[0]:
+        if rerun_decides:
+            raise StageFlake(what)
         log(f"ATTRIBUTE {unpinned} does not pin it (green on the train): bisecting with {fallback} probes")
     else:
-        found = find_culprit(worktree, steps, train, stage, probe)
+        def trunk_red(evidence):
+            if rerun_decides:
+                raise TrunkRed(failure_lines(evidence))
+        found = find_culprit(worktree, steps, train, stage, probe, on_trunk_red=trunk_red)
         if found is None:
             log(f"ATTRIBUTE {unpinned} does not pin it (master red or no repro): bisecting with {fallback} probes")
     if found is None:
@@ -1620,7 +1792,8 @@ def attribute_spot(worktree: str, steps, train: list[Entry], runs: list[list[str
     targets = spot_target_names(runs)
     return attribute_by_rerun(worktree, steps, train, "spot checks", f"{len(targets)} target(s): {' '.join(targets)}",
                               lambda: steps.spot_rerun(runs), lambda lanes: probe_spot(worktree, steps, lanes, runs),
-                              "spot re-run", "spot", red)
+                              "spot re-run", "spot", red,
+                              rerun_decides=not red and not getattr(runs, "capped", False))
 
 
 def lane_files(worktree: str, train: list[Entry]) -> dict[str, set[str]]:
@@ -1691,6 +1864,106 @@ def autofmt(worktree: str, steps, train: list[Entry], out: str, tried: set[str])
     return by_lane
 
 
+def only_decreases(old, new) -> bool:
+    """`new` is `old` with numbers lowered and list entries or keys dropped: nothing rose, nothing was added."""
+    if isinstance(old, dict):
+        return isinstance(new, dict) and set(new) <= set(old) and all(only_decreases(old[k], v) for k, v in new.items())
+    if isinstance(old, list):
+        return isinstance(new, list) and set(new) <= set(old)
+    return isinstance(new, (int, float)) and not isinstance(new, bool) and new <= old
+
+
+def ratchet_lowered(worktree: str) -> bool:
+    """The worktree's tools/ratchet.json differs from HEAD's and only decreases."""
+    old = git(worktree, "show", f"HEAD:{RATCHET_BASELINE}").stdout
+    try:
+        with open(os.path.join(worktree, RATCHET_BASELINE), encoding="utf-8") as f:
+            new = json.load(f)
+        return new != json.loads(old) and only_decreases(json.loads(old), new)
+    except (OSError, ValueError):
+        return False
+
+
+def style_rows(text: str) -> tuple[list[str], dict[tuple[str, ...], list[int]]]:
+    """The style-lint baseline's non-row lines (header) and its rows: (rule, path, item) -> measures, largest first."""
+    header, rows = [], {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            header.append(line)
+            continue
+        cols = line.split("\t")
+        measure = int(cols[3]) if len(cols) > 3 and cols[3].isdigit() else 0
+        rows.setdefault(tuple(cols[:3]), []).append(measure)
+    return header, {k: sorted(v, reverse=True) for k, v in rows.items()}
+
+
+def style_lowered(worktree: str) -> bool:
+    """The worktree's style-lint baseline differs from HEAD's, keeps its header, and only deletes rows or lowers measures."""
+    old = git(worktree, "show", f"HEAD:{STYLE_BASELINE}").stdout
+    try:
+        with open(os.path.join(worktree, STYLE_BASELINE), encoding="utf-8") as f:
+            new = f.read()
+    except OSError:
+        return False
+    (old_head, old_rows), (new_head, new_rows) = style_rows(old), style_rows(new)
+    if new == old or new_head != old_head:
+        return False
+    return all(key in old_rows and len(vals) <= len(old_rows[key]) and all(v <= o for v, o in zip(vals, old_rows[key]))
+               for key, vals in new_rows.items())
+
+
+def autostyle(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
+    """A preflight red that is only style-lint baseline rows that no longer offend or shrank: `./x style-lint
+    --update` on integ, like autoratchet.  Refused (False) when the update fails or its diff adds a row, raises a
+    measure or changes the header.  Once per tree (`tried`)."""
+    head = rev(worktree, "HEAD")
+    if not preflight_failure(out).autostyle or head in tried:
+        return False
+    tried.add(head)
+    ok, update_out = steps.style_update()
+    if not ok or not style_lowered(worktree):
+        why = failure_lines(update_out) if not ok else f"{STYLE_BASELINE} is unchanged or would grow"
+        log(f"AUTOSTYLE refused: {why}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    lanes = " ".join(e.lane for e in train)
+    git(worktree, "add", "--", STYLE_BASELINE)
+    if git(worktree, "commit", "-q", "-m", f"integ: style-lint baseline lowered ({lanes})").returncode != 0:
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    log(f"AUTOSTYLE preflight: baseline lowered on origin/{INTEG} at {short(worktree)} ({lanes})")
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return True
+
+
+def autoratchet(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
+    """A preflight red that is only ratchet counts that fell: record them on integ (`./x ratchet --update`) and go
+    on, like autofmt.  Refused (False, the caller attributes the red) when the update fails, changes nothing, or
+    would raise or add any count.  Once per tree (`tried`)."""
+    head = rev(worktree, "HEAD")
+    if not preflight_failure(out).autoratchet or head in tried:
+        return False
+    tried.add(head)
+    ok, update_out = steps.ratchet_update()
+    if not ok or not ratchet_lowered(worktree):
+        why = failure_lines(update_out) if not ok else f"{RATCHET_BASELINE} is unchanged or would rise"
+        log(f"AUTORATCHET refused: {why}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    lanes = " ".join(e.lane for e in train)
+    git(worktree, "add", "--", RATCHET_BASELINE)
+    if git(worktree, "commit", "-q", "-m", f"integ: ratchet counts lowered ({lanes})").returncode != 0:
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    log(f"AUTORATCHET preflight: counts lowered on origin/{INTEG} at {short(worktree)} ({lanes})")
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return True
+
+
 def evict_lane(worktree: str, steps, train: list[Entry], stage: str, how: str, found, old_integ: str) -> None:
     """Move the culprit `found` (find_culprit's answer) back to pending, held until its branch moves, and merge the
     rest of the train again."""
@@ -1734,10 +2007,21 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str
         f"each probe up to the {stage} (./x why {QUEUE_LANE})")
     old_integ = rev(worktree, f"origin/{INTEG}")
     spot_runs = spot_failures(out, worktree) if stage == "spot checks" else []
+    smoke_checks = smoke_failures(out) if stage == "smoke" else []
     found, how = None, ""
     if spot_runs:
-        found = attribute_spot(worktree, steps, train, spot_runs)
+        try:
+            found = attribute_spot(worktree, steps, train, spot_runs)
+        except TrunkRed as red:
+            git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+            log(f"MASTER RED {' '.join(spot_target_names(spot_runs))} fail on {ORIGIN_TRUNK} without the train"
+                f" ({red}): no bisect, waiting for a trunk fix")
+            return False
         how = f"(re-run: {' '.join(spot_target_names(spot_runs))}) "
+    elif smoke_checks:
+        log(f"ATTRIBUTE smoke red: probing {' '.join(smoke_checks)} on the dev compiler")
+        found = find_culprit(worktree, steps, train, stage, lambda lanes: probe_smoke(worktree, steps, lanes, smoke_checks))
+        how = f"(smoke: {' '.join(smoke_checks)}) "
     else:
         found = attribute_with_dev(worktree, steps, train, stage, out)
         how = f"(dev re-run: {' '.join(bootstrap_failures(out))}) "
@@ -1793,6 +2077,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
     formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on integ
     fmt_tried: set[str] = set()  # trees autofmt has run on: once each
+    ratchet_tried: set[str] = set()  # ... and autoratchet
+    style_tried: set[str] = set()  # ... and autostyle
     while True:
         if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
             if not train:
@@ -1817,7 +2103,16 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                 for lane, files in done.items():
                     formatted[lane] = formatted.get(lane, []) + files
                 continue
+            if stage == "preflight" and EVICT and autoratchet(worktree, steps, train, out, ratchet_tried):
+                continue
+            if stage == "preflight" and EVICT and autostyle(worktree, steps, train, out, style_tried):
+                continue
             evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
+        except StageFlake as flake:  # the failing targets pass again: the spot stage counts as green
+            git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+            log(f"FLAKE {flake}: green on the train when run again; continuing at the smoke stage")
+            resume_at = "smoke"
+            continue
         except EvictionRequested:  # the stage (or a bisect probe) was killed: the loop's top evicts, merges, restarts
             log("ABANDONED the stage in flight: a lane is evicted by hand")
             resume_at = ""
@@ -2026,10 +2321,7 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
-SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
-
-
-def main(argv: list[str]) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="./x queue", description="The integration train (see the module's text).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add", help="a pushed lane branch is ready; ensures charmi-queue.service runs")
@@ -2074,10 +2366,23 @@ def main(argv: list[str]) -> int:
     ev.add_argument("lane")
     ev.add_argument("--reason", default="")
     ev.set_defaults(run=cmd_evict)
-    rm = sub.add_parser("rm", help="take a pending or needs-author lane out of the queue")
+    rm = sub.add_parser("rm", aliases=["remove"], help="take a pending or needs-author lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def subcommand_names(ap: argparse.ArgumentParser) -> tuple[str, ...]:
+    """Every subcommand word the parser accepts, aliases included (merge_queue.QUEUE_COMMANDS must route them all)."""
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    return tuple(sub.choices)
+
+
+SUBCOMMANDS = subcommand_names(build_parser())
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
     return args.run(args)
 
 

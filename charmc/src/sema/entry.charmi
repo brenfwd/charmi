@@ -24,6 +24,7 @@ import sema.state
 import sema.state.Checker
 import sema.state_say.push_type
 import sema.state_say.ttext_to_ds
+import sema.std_types
 import sema.type_eval_lookup.const_type_value
 import sema.types
 import sema.types.Ty
@@ -52,7 +53,7 @@ pub const ENV_TYPE_NAME: []u8 = "Env"
 pub const ENV_START_NAME: []u8 = "charmi:env_start"
 
 const FORMS_HELP: []u8 =
-    "use `pub fn main() i32`, `pub fn main() void` or `pub fn main(env: Env) !void` (also `void` or `E!void` with an `Env`) (decisions D-016, D-255)"
+    "use `pub fn main() i32`, `pub fn main() void` or `pub fn main(env: &Env) !void` (also `void` or `E!void`; `env: Env` to own the `Env`) (decisions D-016, D-255)"
 
 fn push_ty(ck: &mut Checker, t: TypeId) Abort!void { push_type(ck, t) }
 
@@ -70,7 +71,7 @@ fn lookup_in(ck: &Checker, m: ModId, name: []u8) Abort!?SymId {
 
 /// std.env -- the standard library's `env.charmi` -- when the program has
 /// it.
-pub fn env_module(ck: &Checker) ?ModId { tests.std_scope(ck, "env") }
+pub fn env_module(ck: &Checker) ?ModId { std_types.std_scope(ck, "env") }
 
 /// The soft built-in `Env`: std.env's `Env`; N0201 at `span` (ERR)
 /// when the standard library has none.
@@ -274,6 +275,47 @@ fn report_main(ds: &mut Diagnostics, sp: Span, problems: []Text) Abort!void {
     Ok()
 }
 
+/// The problem with the return type of a parameterless `main`, if any.
+fn main_return_problem(ck: &mut Checker, ret: TypeId, problems: &mut List(Text)) Abort!void {
+    let ret_ok = ret == types.I32 or ret == types.VOID or core.is_err(ret)
+    if not ret_ok {
+        let mk = ck.ds.mark()
+        ck.ds.push("`main` without parameters must return `i32` or `void`, not `")?
+        push_ty(ck, ret)?
+        ck.ds.push("` (take `env: Env` to return `!void`)")?
+        problems.push(ck.ds.since(mk))?
+    }
+    Ok()
+}
+
+/// The problem with the type `p0` of `main`'s parameter, which is not std.env's `Env`.
+fn env_param_problem(
+    ck: &mut Checker,
+    param_ty: TypeId,
+    env_ty: ?TypeId,
+    problems: &mut List(Text),
+) Abort!void {
+    let mk = ck.ds.mark()
+    ck.ds.push("`main`'s parameter must be std.env's `Env`, not `")?
+    push_ty(ck, param_ty)?
+    ck.ds.push("`")?
+    let is_env_ref = match ck.ts.kind(param_ty) {
+        Ty.Ref(r) => same(Some(r.to), env_ty) and env_ty.is_some(),
+        _ => false,
+    }
+    let own_env = match ck.ts.struct_of(param_ty) {
+        Some(st) => mem.ends_with(ck.ts.text(st.name), "Env"),
+        None => false,
+    }
+    if is_env_ref {
+        ck.ds.push(" (take `env: &Env` to borrow it, or `env: Env` to own it)")?
+    } else if own_env {
+        ck.ds.push(" (a type of the program's own)")?
+    }
+    problems.push(ck.ds.since(mk))?
+    Ok()
+}
+
 fn main_problems(
     ck: &mut Checker,
     d: &ast.FnDecl,
@@ -296,14 +338,7 @@ fn main_problems(
             },
             None => return Err(Abort.Internal),
         }
-        let ret_ok = ret == types.I32 or ret == types.VOID or core.is_err(ret)
-        if not ret_ok {
-            let mk = ck.ds.mark()
-            ck.ds.push("`main` without parameters must return `i32` or `void`, not `")?
-            push_ty(ck, ret)?
-            ck.ds.push("` (take `env: Env` to return `!void`)")?
-            problems.push(ck.ds.since(mk))?
-        }
+        main_return_problem(ck, ret, problems)?
         return Ok()
     }
     let env_ty = env_type(ck, None)?
@@ -316,25 +351,8 @@ fn main_problems(
         problems.push(ck.ds.since(mk))?
     } else if core.is_err(p0) {} else if env_ty.is_none() or
         core.is_err(env_ty ?? core.ERR) or
-        not same(Some(p0), env_ty) {
-        let mk = ck.ds.mark()
-        ck.ds.push("`main`'s parameter must be std.env's `Env`, not `")?
-        push_ty(ck, p0)?
-        ck.ds.push("`")?
-        let is_env_ref = match ck.ts.kind(p0) {
-            Ty.Ref(r) => same(Some(r.to), env_ty) and env_ty.is_some(),
-            _ => false,
-        }
-        let own_env = match ck.ts.struct_of(p0) {
-            Some(st) => mem.ends_with(ck.ts.text(st.name), "Env"),
-            None => false,
-        }
-        if is_env_ref {
-            ck.ds.push(" (a borrow: `main` owns the process's `Env`)")?
-        } else if own_env {
-            ck.ds.push(" (a type of the program's own)")?
-        }
-        problems.push(ck.ds.since(mk))?
+        not (same(Some(p0), env_ty) or is_env_ref(ck, p0)?) {
+        env_param_problem(ck, p0, env_ty, problems)?
     } else if ret == types.I32 {
         problems.push(
             ck.ds.text(
@@ -481,7 +499,6 @@ import sema.fnbody
 import sema.macro_check
 import sema.signatures
 import sema.spawn_dyn
-import sema.tests
 import sema.type_eval
 import sema.types.Types
 import sema.views
@@ -498,9 +515,180 @@ fn local_ref(ck: &mut Checker, ty: TypeId, span: Span, l: hir.LocalId) Abort!Exp
     ck.hir.add_expr(ty, span, HExprKind.LocalRef(hir.HLocalRef { local: l }))
 }
 
+/// Whether `t` is `&Env` (std.env's), the parameter of a `main` or test the
+/// runtime lends its `Env` to (magic plan §3).
+pub fn is_env_ref(ck: &mut Checker, t: TypeId) Abort!bool {
+    let env_ty = env_type(ck, None)? ?? return Ok(false)
+    Ok(
+        match ck.ts.kind(t) {
+            Ty.Ref(r) => r.to == env_ty and not r.mut_,
+            _ => false,
+        },
+    )
+}
+
+/// Whether the user's `main` takes `env: &Env`.
+fn main_borrows_env(ck: &mut Checker, um: FnId) Abort!bool {
+    defer var ps = List(TypeId).init(ck.alloc)
+    param_types(ck, um, &mut ps)?
+    if ps.len() != 1 { return Ok(false) }
+    is_env_ref(ck, ps[0])
+}
+
+/// The number of variants of `main`'s error type (0 without one).
+fn variant_count(ck: &Checker, es: ?TypeId) usize {
+    let e = es ?? return 0
+    match ck.ts.enum_of(e) {
+        Some(info) => info.variants.len(),
+        None => 0,
+    }
+}
+
+/// An `Env` the start-up or test runner owns and lends: `stmt` is
+/// `let env = from_os(..)`, `arg` is `&env`.
+pub const LentEnv = struct {
+    pub env: hir.LocalId,
+    pub env_ty: TypeId,
+    pub stmt: hir.StmtId,
+    pub arg: ExprId,
+}
+
+/// Binds `env_val` (an `Env`) to a local `env` with local id `id` and
+/// borrows it.
+pub fn lend_env(
+    ck: &mut Checker,
+    env_val: ExprId,
+    env_ty: TypeId,
+    id: i64,
+    span: Span,
+    locals: &mut List(hir.LocalId),
+) Abort!LentEnv {
+    let l = new_bound_local(ck, "env", env_ty, id, span, locals)?
+    let pat = ck.hir.add_pat(span, env_ty, HPatKind.Bind(hir.HPatBind { local: l }))?
+    let stmt = ck.hir.add_stmt(span, HStmtKind.Let(hir.HLet { pattern: pat, init: env_val }))?
+    let place = local_ref(ck, env_ty, span, l)?
+    let ref_ty = ck.ts.ref_to(env_ty, false)?
+    let arg = ck.hir.add_expr(ref_ty, span, HExprKind.AddrOf(hir.HAddrOf {
+        place: place,
+        mut_: false
+    }))?
+    Ok(LentEnv { env: l, env_ty: env_ty, stmt: stmt, arg: arg })
+}
+
+/// After `user_call` (of type `res`) borrowed `lent`'s `Env`: appends
+/// `let r = user_call` and `env.finish()` to `stmts` and returns `r` (local
+/// id `id`).  None when std.env has no `finish` (N0201 reported).
+pub fn finish_lent(
+    ck: &mut Checker,
+    lent: LentEnv,
+    user_call: ExprId,
+    res: TypeId,
+    id: i64,
+    span: Span,
+    stmts: &mut List(hir.StmtId),
+    locals: &mut List(hir.LocalId),
+) Abort!?ExprId {
+    let finish = env_finish_fn(ck, lent.env_ty, span)? ?? return Ok(None)
+    let r = new_bound_local(ck, "r", res, id, span, locals)?
+    let pat = ck.hir.add_pat(span, res, HPatKind.Bind(hir.HPatBind { local: r }))?
+    stmts.push(ck.hir.add_stmt(span, HStmtKind.Let(hir.HLet { pattern: pat, init: user_call }))?)?
+    let env = local_ref(ck, lent.env_ty, span, lent.env)?
+    let done = call(ck, types.VOID, span, finish, &[env])?
+    stmts.push(ck.hir.add_stmt(span, HStmtKind.ExprStmt(hir.HExprStmt { expr: done }))?)?
+    Ok(Some(local_ref(ck, res, span, r)?))
+}
+
+/// A start-up local `name: ty` with local id `id`, appended to `locals`.
+fn new_bound_local(
+    ck: &mut Checker,
+    name: []u8,
+    ty: TypeId,
+    id: i64,
+    span: Span,
+    locals: &mut List(hir.LocalId),
+) Abort!hir.LocalId {
+    var l = hir.new_local(ck.ds.text(name)?, ty, false, span)
+    l.id = id
+    let lid = ck.hir.add_local(l)?
+    locals.push(lid)?
+    Ok(lid)
+}
+
+/// std.env's `Env.finish`; N0201 at `span` when it is missing.
+fn env_finish_fn(ck: &mut Checker, env_ty: TypeId, span: Span) Abort!?FnId {
+    if macro_check.assoc_lookup(&ck.ts, env_ty, "finish") is Some(sym) and
+        signatures.ensure_declared(ck, sym, Some(span))? and
+        sym_hfn(ck, sym) is Some(f) {
+        fnbody.check_fn_body(ck, sym, None, None)?  // a no-op when already checked
+        return Ok(Some(f))
+    }
+    let msg = ck.ds.text("`std.env` has no `fn finish(self: Env) void`")?
+    let label = ck.ds.text("cannot lend the `Env` to `env: &Env`")?
+    let help = ck.ds.text("the standard library's env.charmi is incomplete")?
+    let _ = ck.ds.error_full(
+        "N0201",
+        msg,
+        Some(span),
+        label,
+        NO_LABELS[..],
+        NO_NOTES[..],
+        Some(help),
+    )?
+    Ok(None)
+}
+
 fn call(ck: &mut Checker, ty: TypeId, span: Span, f: FnId, args: []ExprId) Abort!ExprId {
     let run = ck.hir.expr_run(args)?
     ck.hir.add_expr(ty, span, HExprKind.Call(hir.HCall { func: Callee.Fn(f), args: run }))
+}
+
+/// The error set of `main`'s result `res` for the start-up (None for a `void` main); `proceed` is false when the
+/// start-up is not built (`main`'s result is no error result, or a linear payload was reported).
+fn start_error_set(ck: &mut Checker, res: TypeId, span: Span) Abort!(bool, ?TypeId) {
+    var es: ?TypeId = None
+    if res != types.VOID {
+        if not is_result(&ck.ts, res) { return Ok((false, None)) }
+        let e = err_arg(&ck.ts, res)
+        let n = match ck.ts.enum_of(e) {
+            Some(info) => info.variants.len(),
+            None => return Ok((false, None)),
+        }
+        if ck.ts.error_set_of(e) is Some(info) and info.has_error { return Ok((false, None)) }
+        es = Some(e)
+        var vi: usize = 0
+        while vi < n {
+            let v = match ck.ts.enum_of(e) {
+                Some(info) => *info.variants.get(vi)?,
+                None => return Err(Abort.Internal),
+            }
+            vi += 1
+            let p = v.payload ?? continue
+            if not is_linear(&mut ck.ts, p)? { continue }
+            var shape = List(u8).init(ck.alloc)
+            let r = intrinsics.variant_shape(&ck.ts, ck.ts.text(v.name), Some(p), &mut shape)
+            let payload_err = match r {
+                Ok(_) => linear_payload_error(ck, &shape, e, span),
+                Err(x) => Err(x),
+            }
+            shape.deinit()
+            payload_err?
+            return Ok((false, None))
+        }
+    }
+    Ok((true, es))
+}
+
+/// The call that ends the start-up on success: `start_ok` with the leak check on, or `--leak-check=all`'s function.
+fn start_ok_call(ck: &mut Checker, ems: ModId, start_ok: FnId, span: Span) Abort!?ExprId {
+    let leak_on = ck.v.leak_check == 1
+    let lc = ck.hir.add_expr(types.BOOL, span, HExprKind.BoolLit(hir.HBoolLit { value: leak_on }))?
+    var ok_call = call(ck, types.I32, span, start_ok, &[lc])?
+    if ck.v.leak_check == 2 {
+        // `--leak-check=all`: the C allocator's blocks too.
+        let all_fn = env_start_all(ck, ems, span)? ?? return Ok(None)
+        ok_call = call(ck, types.I32, span, all_fn, &[])?
+    }
+    Ok(Some(ok_call))
 }
 
 /// The start-up of a `main(env: Env)` program: HIR of
@@ -516,35 +704,8 @@ pub fn build_env_start(ck: &mut Checker) Abort!void {
         None => return Err(Abort.Internal),
     }
     let fns = env_start_fns(ck, ems, span)? ?? return Ok()
-    var es: ?TypeId = None
-    if res != types.VOID {
-        if not is_result(&ck.ts, res) { return Ok() }
-        let e = err_arg(&ck.ts, res)
-        let n = match ck.ts.enum_of(e) {
-            Some(info) => info.variants.len(),
-            None => return Ok(),
-        }
-        if ck.ts.error_set_of(e) is Some(info) and info.has_error { return Ok() }
-        es = Some(e)
-        var vi: usize = 0
-        while vi < n {
-            let v = match ck.ts.enum_of(e) {
-                Some(info) => *info.variants.get(vi)?,
-                None => return Err(Abort.Internal),
-            }
-            vi += 1
-            let p = v.payload ?? continue
-            if not is_linear(&mut ck.ts, p)? { continue }
-            var shape = List(u8).init(ck.alloc)
-            let r = intrinsics.variant_shape(&ck.ts, ck.ts.text(v.name), Some(p), &mut shape)
-            let r2 = match r {
-                Ok(_) => linear_payload_error(ck, &shape, e, span),
-                Err(x) => Err(x),
-            }
-            shape.deinit()
-            return r2
-        }
-    }
+    let (proceed, es) = start_error_set(ck, res, span)?
+    if not proceed { return Ok() }
     let argc = new_param(ck, "argc", types.I32, span, ARGC_ID)?
     let argv = new_param(ck, "argv", types.USIZE, span, ARGC_ID + 1)?
     let envp = new_param(ck, "envp", types.USIZE, span, ARGC_ID + 2)?
@@ -572,23 +733,36 @@ pub fn build_env_start(ck: &mut Checker) Abort!void {
     let a1 = local_ref(ck, types.USIZE, span, argv)?
     let a2 = local_ref(ck, types.USIZE, span, envp)?
     let env_val = call(ck, from_ret, span, fns.from_os, &[a0, a1, a2])?
-    let user_call = call(ck, res, span, um, &[env_val])?
-    let leak_on = ck.v.leak_check == 1
-    let lc = ck.hir.add_expr(types.BOOL, span, HExprKind.BoolLit(hir.HBoolLit { value: leak_on }))?
-    var ok_call = call(ck, types.I32, span, fns.start_ok, &[lc])?
-    if ck.v.leak_check == 2 {
-        // `--leak-check=all`: the C allocator's blocks too.
-        let all_fn = env_start_all(ck, ems, span)? ?? return Ok()
-        ok_call = call(ck, types.I32, span, all_fn, &[])?
+    // `main(env: &Env)`: the start-up owns the `Env` and finishes it after `main`.
+    defer var pre = List(hir.StmtId).init(ck.alloc)
+    var lent: ?LentEnv = None
+    if main_borrows_env(ck, um)? {
+        let free_id = variant_local_id(variant_count(ck, es))
+        let le = lend_env(ck, env_val, from_ret, free_id, span, &mut locals)?
+        pre.push(le.stmt)?
+        lent = Some(le)
     }
+    let main_arg = match lent {
+        Some(le) => le.arg,
+        None => env_val,
+    }
+    var user_call = call(ck, res, span, um, &[main_arg])?
+    if lent is Some(le) {
+        let rid = variant_local_id(variant_count(ck, es)) +% 1
+        user_call = finish_lent(ck, le, user_call, res, rid, span, &mut pre, &mut locals)?
+            ?? return Ok()
+    }
+    var ok_call = start_ok_call(ck, ems, fns.start_ok, span)? ?? return Ok()
     let body = match es {
         None => {
             let st = ck.hir.add_stmt(span, HStmtKind.ExprStmt(hir.HExprStmt { expr: user_call }))?
-            i32_block(&mut ck.hir, span, &[st], ok_call)?
+            pre.push(st)?
+            i32_block(&mut ck.hir, span, pre.as_slice(), ok_call)?
         },
         Some(e) => {
             let ctx = StartCtx { ems: ems, res: res, es: e, span: span }
-            start_match(ck, ctx, user_call, ok_call, fns.start_err, fmt, &mut locals)?
+            let m = start_match(ck, ctx, user_call, ok_call, fns.start_err, fmt, &mut locals)?
+            if pre.len() == 0 { m } else { i32_block(&mut ck.hir, span, pre.as_slice(), m)? }
         },
     }
     start.locals = ck.hir.typed_run(hir.LocalId, &locals)?
@@ -629,7 +803,7 @@ const StartCtx = struct {
 }
 
 /// The block `{ stmts; tail }` of type `i32` (a start-up arm or body).
-fn i32_block(h: &mut Hir, span: Span, stmts: []hir.StmtId, tail: ExprId) Abort!ExprId {
+pub fn i32_block(h: &mut Hir, span: Span, stmts: []hir.StmtId, tail: ExprId) Abort!ExprId {
     let run = h.typed_run(hir.StmtId, stmts)?
     h.add_expr(types.I32, span, HExprKind.Block(hir.HBlock {
         stmts: run,
@@ -665,8 +839,8 @@ pub fn err_format_with(
     let sym = macro_check.assoc_lookup(&ck.ts, es, "format") ?? return Ok(None)
     if not signatures.ensure_declared(ck, sym, Some(span))? { return Ok(None) }
     let format = sym_hfn(ck, sym) ?? return Ok(None)
-    let ims = tests.std_scope(ck, "io") ?? return Ok(None)
-    let writer_iface = tests.const_type(ck, ims, "Writer")? ?? return Ok(None)
+    let ims = std_types.std_scope(ck, "io") ?? return Ok(None)
+    let writer_iface = std_types.const_type(ck, ims, "Writer")? ?? return Ok(None)
     defer var ps = List(TypeId).init(ck.alloc)
     param_types(ck, format, &mut ps)?
     if ps.len() != 2 or ps[0] != ck.ts.ref_to(es, false)? { return Ok(None) }

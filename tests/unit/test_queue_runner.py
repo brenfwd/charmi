@@ -63,10 +63,15 @@ class FakeSteps:
         self.kept, self.probe_count = [], 0
         self.spot_tests = None
         self.dev_names, self.dev_always_red = None, False
+        self.smoke_probes = []  # the `checks` of each smoke probe
         self.spot_names = []  # corpus tests a red `spot-bad` stage names
         self.rerun_runs = None
+        self.rerun_always_red = False  # the spot re-run is red on every tree: master itself
+        self.rerun_times_out_without_a_red_file = False  # ... or hits its timeout where no `spotr-` file is
         self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
         self.fmt_noop = False  # fmt changes nothing (a formatter that disagrees with the check)
+        self.ratchet_now = None  # the counts tools/ratchet.json must hold (a dict) for the ratchet check to be green
+        self.style_now = None  # the text tools/style-lint-baseline.tsv must hold for the style-lint check to be green
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
         self.master_ci_dir = master_ci_dir  # master-ci's verdicts (`latest`); none there unless a test writes one
 
@@ -97,6 +102,14 @@ class FakeSteps:
             if "bad" in self.text("style-bad"):
                 return False, ("style-bad:3: style-lint[cognitive-complexity] f: too complex\n"
                                "style-lint: FAIL: 1 new finding(s)\npreflight: FAIL: lint (run `./x lint`)")
+        if only in (None, "lint") and self.ratchet_now is not None:
+            held = json.loads(self.text("tools/ratchet.json") or "{}")
+            if held != self.ratchet_now:
+                return False, ("ratchet: x rose 3 -> 4\nratchet: FAIL; lower the counts (tools/ratchet.json only goes "
+                               "down; `./x ratchet --update`)\npreflight: FAIL: lint (run `./x lint`)")
+        if only in (None, "lint") and self.style_now is not None and self.text(STYLE_FILE) != self.style_now:
+            return False, ("style-lint: tools/style-lint-baseline.tsv: `r\tf.charmi\ti` no longer offends: delete the row "
+                           "(`./x style-lint --update`)\npreflight: FAIL: lint (run `./x lint`)")
         if only in (None, "fmt"):
             syntax = self.tree_files("fmt-syntax")
             unformatted = self.tree_files("fmt-bad", "unformatted")
@@ -105,6 +118,18 @@ class FakeSteps:
                     f"error: {n} not formatted: it has syntax errors" for n in syntax]
                 return False, "\n".join(lines) + "\npreflight: FAIL: formatting check failed (fix with `./x fmt`)"
         return True, "preflight: lint 1 s\npreflight: fmt 2 s"
+
+    def style_update(self):
+        self.calls.append("style")
+        with open(os.path.join(self.worktree, STYLE_FILE), "w", encoding="utf-8") as f:
+            f.write(self.style_now)
+        return True, ""
+
+    def ratchet_update(self):
+        self.calls.append("ratchet")
+        with open(os.path.join(self.worktree, "tools", "ratchet.json"), "w", encoding="utf-8") as f:
+            json.dump(self.ratchet_now, f)
+        return True, ""
 
     def fmt(self, files):
         self.calls.append("fmt")
@@ -134,6 +159,14 @@ class FakeSteps:
         red = self.spot_red_names()
         return not red, "$ ./x test std.x\nx test: std passed\n" + self.spot_red_output(red)
 
+    def smoke(self, checks=None):  # red while a file `smoke-bad` is in the tree, naming the check it breaks
+        self.calls.append("smoke" if checks is None else "smoke-probe")
+        if checks is not None:
+            self.smoke_probes.append(checks)
+        if self.has("smoke-bad"):
+            return False, "SMOKE std-link FAIL 3 s\nFAIL     smoke/std-link\nerror[P0202]: frame too big"
+        return True, "SMOKE std-link PASS 3 s"
+
     def spot_red_names(self):
         """The corpus tests a `spotr-NAME` file in the tree fails (the spot stage and its re-run name them)."""
         return sorted(n[len("spotr-"):] for n in os.listdir(self.worktree) if n.startswith("spotr-"))
@@ -146,6 +179,10 @@ class FakeSteps:
         self.rerun_runs = runs
         asked = {w for run in runs for w in run}
         red = [n for n in self.spot_red_names() if f"run/{n}.charmi" in asked]
+        if self.rerun_always_red:
+            return False, self.spot_red_output(["master"])
+        if self.rerun_times_out_without_a_red_file and not red:
+            return False, "x test --local: no result in 1800 s"
         return not red, self.spot_red_output(red)
 
     def quick(self):
@@ -338,16 +375,16 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.run_queue(once=True), 0)
         self.assertEqual(runs, [[["tests.unit.test_a"]], [["tests.unit.test_b"]]])
 
-    def test_add_refuses_a_lane_with_a_claude_session_trailer(self):
+    def test_add_warns_on_a_claude_session_trailer_and_queues_the_lane(self):
         self.commit("a", "a.txt", "a\n")
         git(self.main, "checkout", "-q", "a")
         git(self.main, "commit", "-q", "--allow-empty", "-m", "x\n\nClaude-Session: https://claude.ai/code/s1")
         git(self.main, "push", "-q", "-f", "origin", "a")
         git(self.main, "checkout", "-q", "master")
         code, out = self.add("a")
-        self.assertEqual(code, 2)
-        self.assertIn("Claude-Session trailer", out)
-        self.assertEqual(self.lanes("pending"), [])
+        self.assertEqual(code, 0)
+        self.assertIn("warning: 1 commit(s) carry a Claude-Session trailer", out)
+        self.assertEqual(self.lanes("pending"), ["a"])
 
     def test_the_runners_own_commits_carry_no_session_trailer(self):
         self.commit("a", "a.txt", "a\n")
@@ -394,7 +431,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         for lane in "de":
             self.add(lane)
         self.assertEqual(self.run_queue(once=True), 0)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         # a's plain target runs whole; each lane's -k filters apply only to its own targets (one run for all applied
         # b's `-k x` to a's test_a too).
         self.assertEqual(self.steps.spot_tests, [["tests.unit.test_a"], ["tests.unit.test_b", "-k", "x"],
@@ -434,7 +471,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.calls, self.steps.fixes = [], [self.fixer(merge="b")]
         self.run_queue(once=True)  # a new runner resumes the train on origin/integ and goes on waiting
         self.assertIn(" RESUMED train a b c ", self.events())
-        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
@@ -447,7 +484,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.fixes = [self.fixer(touch="other.txt"), self.fixer(merge="b")]
         self.run_queue(once=True)
         self.assertIn(" CONFLICT b: not merged into origin/integ (a fixer merges origin/b into origin/integ", self.events())
-        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
@@ -489,8 +526,8 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.add("b")
         self.steps.fixes = [self.fixer("gate-bad")]
         self.run_queue(once=True)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "bootstrap", "wait",
-                                            "preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "wait",
+                                            "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         self.assertRegex(self.events(), r" RED bootstrap at [0-9a-f]{7,} \(\./x why queue\): VERIFY full=1 bootstrap=0"
                                         r" \| FAIL: test_x; a fixer pushes the fix to origin/integ")
         self.assertIn(" PUSHED origin/integ ", self.events())
@@ -514,7 +551,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertIn(" PROBE bootstrap on master + a b\n", self.events())
         # the rest re-run only the red stage (and regen, which commits the merged tree's generated files)
         after = self.steps.calls[self.steps.calls.index("bootstrap") + 1:]
-        self.assertEqual([c for c in after if c in ("preflight", "regen", "spot", "bootstrap")][-2:], ["regen", "bootstrap"])
+        self.assertEqual([c for c in after if c in ("preflight", "regen", "spot", "smoke", "bootstrap")][-2:], ["regen", "bootstrap"])
         self.assertNotIn("wait", self.steps.calls)
         self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
 
@@ -598,15 +635,57 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.steps.calls.count("spot"), 2)  # the red one, and the resumed one that is green
         self.assertIn(" ATTRIBUTE green after evicting b: resuming at the spot checks", events)
 
-    def test_a_spot_red_its_re_run_does_not_show_is_bisected_with_the_spot_stage(self):
+    def test_a_spot_red_whose_re_run_is_green_on_the_train_is_a_flake_and_the_train_continues(self):
         self.set_evict(True)
         self.steps.spot_names = ["run/flaky.charmi"]
         self.add_lanes(("a", "a.txt"), ("b", "spot-bad"))
         self.run_queue(once=True)
-        self.assertIn("ATTRIBUTE spot re-run does not pin it (green on the train): bisecting with spot probes", self.events())
-        self.assertIn(" PROBE spot checks on master + a b\n", self.events())
-        self.assertRegex(self.events(), r" EVICTED b spot checks ")
-        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a"], ["b"]))
+        events = self.events()
+        self.assertIn(" FLAKE 1 target(s): run/flaky.charmi: green on the train when run again; continuing at the smoke stage", events)
+        self.assertNotIn(" PROBE spot", events)
+        self.assertEqual(self.steps.calls.count("spot"), 1)  # not run again
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "b"], []))
+
+    def test_a_spot_red_that_is_red_on_master_alone_waits_for_a_fix_without_bisecting(self):
+        self.set_evict(True)
+        self.steps.rerun_always_red = True
+        self.add_lanes(("a", "spotr-A"), ("b", "b.txt"))
+        with self.assertRaises(StillWaiting):  # no fixer pushes
+            self.run_queue(once=True)
+        events = self.events()
+        self.assertRegex(events, r" MASTER RED run/A.charmi fail on origin/master without the train")
+        self.assertNotIn(" BISECT spot checks", events.replace(" BISECT spot checks red at", ""))
+        self.assertNotIn(" EVICTED", events)
+        self.assertIn("a fixer pushes the fix", events)
+
+    def test_a_re_run_that_times_out_on_master_does_not_read_as_a_red_master(self):
+        self.set_evict(True)
+        self.steps.rerun_times_out_without_a_red_file = True
+        self.add_lanes(("a", "spotr-A"), ("b", "b.txt"))
+        self.run_queue(once=True)
+        self.assertNotIn(" MASTER RED", self.events())
+        self.assertRegex(self.events(), r" EVICTED a spot checks \(re-run: run/A.charmi\) ")
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["b"], ["a"]))
+
+    def test_a_smoke_red_is_attributed_with_smoke_probes_of_the_failing_check_only(self):
+        self.set_evict(True)
+        self.add_lanes(("a", "a.txt"), ("b", "smoke-bad"), ("c", "c.txt"))
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "c"], ["b"]))
+        self.assertIn(" ATTRIBUTE smoke red: probing std-link on the dev compiler\n", self.events())
+        self.assertIn(" PROBE smoke on master + a b\n", self.events())
+        self.assertRegex(self.events(), r" EVICTED b smoke \(smoke: std-link\) ")
+        self.assertTrue(self.steps.smoke_probes and all(checks == ["std-link"] for checks in self.steps.smoke_probes))
+        calls = self.steps.calls
+        between = calls[calls.index("smoke") + 1:]
+        self.assertEqual(between.count("preflight"), 0)  # the probes ran smoke only
+        self.assertEqual(between.count("spot"), 0)  # and the train resumed at smoke, not at the spot checks
+
+    def test_a_green_train_runs_the_smoke_stage_once_between_the_spot_checks_and_the_bootstrap(self):
+        self.add_lanes(("a", "a.txt"))
+        self.run_queue(once=True)
+        stages = [c for c in self.steps.calls if c in ("preflight", "regen", "spot", "smoke", "bootstrap")]
+        self.assertEqual(stages, ["preflight", "regen", "spot", "smoke", "bootstrap"])
 
     def test_a_spot_red_naming_nothing_is_bisected_as_before(self):
         self.set_evict(True)
@@ -764,7 +843,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
             return gate()
         self.steps.bootstrap_gate = gate_then_master_moves
         self.run_queue(once=True)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "bootstrap", "spot", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "spot", "publish", "candidate_seed"])
         self.assertIn(" MASTER moved: merging origin/master into integ", self.events())
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
@@ -826,7 +905,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.calls, self.steps.bootstrap_gate = [], gate_merging_master
         self.run_queue(once=True)
         self.assertIn(" RESUMED train a ", self.events())
-        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
         self.assertEqual(self.events().count(" PUSHED origin/integ "), 0)
         self.assertEqual(self.lanes("landed"), ["a"])
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
@@ -1433,6 +1512,7 @@ class DispatcherTest(unittest.TestCase):
 
     def test_every_queue_runner_subcommand_is_routed(self):
         self.assertEqual(set(self.mq.QUEUE_COMMANDS), set(qr.SUBCOMMANDS))
+        self.assertLessEqual({"evict", "rm", "remove"}, set(self.mq.QUEUE_COMMANDS))
         for word in ("restart", "status", "edit"):
             fake = mock.Mock()
             fake.main.return_value = 7
@@ -1445,6 +1525,51 @@ class DispatcherTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(self.mq.main(["somelane", "restart"]), 2)
         self.assertIn("subcommand", err.getvalue())
+
+
+class CwdUntouchedTest(unittest.TestCase):
+    """`./x queue evict|rm|remove LANE` and the bare lane-merging CLI leave the cwd repo's HEAD and reflog alone (an
+    unrouted `evict` once reset the main checkout and merged the lane into it, 2026-11-27)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        for argv in (["init", "-q", "-b", "master"], ["config", "user.name", "t"], ["config", "user.email", "t@x"]):
+            git(self.repo, *argv)
+        for name in ("base", "lane"):
+            with open(os.path.join(self.repo, f"{name}.txt"), "w", encoding="utf-8") as f:
+                f.write(name)
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-qm", name)
+            if name == "base":
+                git(self.repo, "branch", "lane")
+        git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+
+    def state(self):
+        return (git(self.repo, "rev-parse", "HEAD"), git(self.repo, "reflog"), git(self.repo, "status", "--porcelain"))
+
+    def run_cli(self, *argv):
+        env = {**os.environ, "CHARMI_QUEUE_DIR": os.path.join(self.tmp, "queue")}
+        return subprocess.run([sys.executable, "-I", os.path.join(COORD, "merge_queue.py"), *argv], cwd=self.repo, env=env,
+                              capture_output=True, text=True, check=False, timeout=120)
+
+    def test_queue_subcommands_never_touch_the_cwd_repo(self):
+        before = self.state()
+        for argv in (["evict", "lane", "--reason", "x"], ["rm", "lane"], ["remove", "lane"]):
+            done = self.run_cli(*argv)
+            self.assertEqual(done.returncode, 1, done.stderr)  # the lane is not queued
+            self.assertNotIn("unrecognized", done.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_the_lane_merging_cli_refuses_without_a_root(self):
+        before = self.state()
+        done = self.run_cli("lane")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("--root", done.stderr)
+        self.assertEqual(self.state(), before)
 
 
 BOOTSTRAP_RED = """  FAIL     run/url_wpt.charmi
@@ -1503,11 +1628,74 @@ class SpotFailuresTest(unittest.TestCase):
         out = self.run_out("charmc/src/x.charmi std.y", 'test no.such.module: "t" ... FAILED')
         self.assertEqual(qr.spot_failures(out, "/nonexistent"), [["charmc/src/x.charmi", "std.y"]])
 
-    def test_more_than_attribute_max_targets_keep_the_run_whole(self):
-        body = "\n".join(f"FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX + 1))
-        self.assertEqual(qr.spot_failures(self.run_out("-k run", body, "x test: corpus FAILED")), [["-k", "run"]])
+    def test_more_than_attribute_max_targets_keep_the_first_attribute_max(self):
+        body = "\n".join(f"FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX + 5))
+        runs = qr.spot_failures(self.run_out("-k run", body, "x test: corpus FAILED"))
+        self.assertEqual(runs, [[w for i in range(qr.ATTRIBUTE_MAX) for w in ("-k", f"run/t{i}.charmi")]])
+        self.assertTrue(runs.capped)
         body = "\n".join(f"FAIL     run/t{i}.charmi" for i in range(qr.ATTRIBUTE_MAX))
-        self.assertEqual(len(qr.spot_failures(self.run_out("-k run", body))[0]), 2 * qr.ATTRIBUTE_MAX)
+        runs = qr.spot_failures(self.run_out("-k run", body))
+        self.assertEqual((len(runs[0]), runs.capped), (2 * qr.ATTRIBUTE_MAX, False))
+
+    def test_a_unittest_module_is_narrowed_to_its_failing_tests_once_each(self):
+        out = self.run_out("tests.unit.test_big", "FAIL: test_a (tests.unit.test_big.C.test_a) (program='x')\n"
+                           "FAIL: test_a (tests.unit.test_big.C.test_a) (program='y')\nFAIL: test_b (tests.unit.test_big.D.test_b)")
+        self.assertEqual(qr.spot_failures(out), [["tests.unit.test_big", "-k", "test_a", "-k", "test_b"]])
+
+    def test_the_real_red_log_of_4c833eec1_yields_only_its_failing_targets_not_the_200_it_listed(self):
+        """Its 4 runs listed 209 targets (a 200-test corpus run kept whole: 26 min); 3 are red, each now capped."""
+        with open(os.path.join(os.path.dirname(__file__), "data", "spot_red_4c833eec1.out"), encoding="utf-8") as f:
+            out = f.read()
+        runs = qr.spot_failures(out)
+        self.assertEqual(len(runs), 3)  # the green run 2 is dropped
+        self.assertEqual(runs[0], ["tests.unit.test_std", "-k", "test_safety_comments", "tests.unit.test_cross", "-k",
+                                   "test_corpus_links_and_runs", "-k", "test_std_tests_build_for_aarch64_linux", "-k",
+                                   "test_std_tests_build_for_macos", "-k", "test_std_tests_run_on_aarch64_linux_static"])
+        self.assertEqual(len(runs[1]), 4)  # the 2 failed of 153
+        self.assertEqual(len(runs[2]), 2 * qr.ATTRIBUTE_MAX)  # 17 failed, the first 12 are kept
+        self.assertTrue(runs.capped)
+        self.assertLess(len(qr.spot_target_names(runs)), 30)
+
+
+class RerunInconclusiveTest(unittest.TestCase):
+    def test_a_timeout_and_a_failed_dev_build_say_nothing_about_the_tests(self):
+        self.assertTrue(qr.rerun_inconclusive("x test --local: no result in 1800 s"))
+        self.assertTrue(qr.rerun_inconclusive("dev build failed\nerror"))
+        self.assertFalse(qr.rerun_inconclusive("FAIL     run/x.charmi"))
+
+
+class ToolingUnitModulesTest(unittest.TestCase):
+    """tooling_unit_modules: the tests/unit modules a fast lane touching tools/ or tests/unit must also run."""
+
+    def setUp(self):
+        self.tree = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tree.cleanup)
+        unit = os.path.join(self.tree.name, "tests", "unit")
+        os.makedirs(unit)
+        for name, text in {"test_a.py": "from tools.coord import queue_runner as qr\n", "test_b.py": "import os\n",
+                           "test_c.py": "PATH = 'tools/coord/smoke.sh'\n", "test_d.py": "import queue_runner_other\n",
+                           "helper.py": "import queue_runner\n"}.items():
+            with open(os.path.join(unit, name), "w", encoding="utf-8") as f:
+                f.write(text)
+
+    def modules(self, *files):
+        return qr.tooling_unit_modules(self.tree.name, set(files))
+
+    def test_the_modules_that_import_or_name_a_changed_tools_file(self):
+        self.assertEqual(self.modules("tools/coord/queue_runner.py"), ["tests.unit.test_a"])
+        self.assertEqual(self.modules("tools/coord/smoke.sh", "tools/coord/queue_runner.py"), ["tests.unit.test_a", "tests.unit.test_c"])
+
+    def test_a_changed_test_module_runs_itself(self):
+        self.assertEqual(self.modules("tests/unit/test_b.py"), ["tests.unit.test_b"])
+
+    def test_a_lane_outside_tooling_runs_none(self):
+        self.assertEqual(self.modules("std/str.charmi", "docs/x.md"), [])
+
+    def test_tooling_unit_runs_skips_modules_the_lane_names_itself(self):
+        entry = types.SimpleNamespace(lane="t", tests="tests.unit.test_a")
+        with mock.patch.object(qr, "lane_files", return_value={"t": {"tools/coord/queue_runner.py", "tools/coord/smoke.sh"}}), \
+                mock.patch.object(qr, "log"):
+            self.assertEqual(qr.tooling_unit_runs(self.tree.name, [entry]), [["tests.unit.test_c"]])
 
 
 class DevRerunTest(unittest.TestCase):
@@ -1594,6 +1782,24 @@ class DevRerunTest(unittest.TestCase):
         self.steps.spot_rerun([["-k", "run/a.charmi"]])
         self.assertEqual([s for s, _, _ in self.ran], ["dev build", "spot re-run"])
 
+    def test_smoke_runs_the_script_with_the_dev_charmc_and_logs_the_seconds_per_check(self):
+        report = "SMOKE std-link PASS 41 s\nSMOKE wasm SKIP 0 s (no WASI SDK)\nSMOKE static PASS 9 s\n"
+
+        def fake_sh(stage, *argv, env=None, **kw):
+            self.ran.append((stage, argv, env))
+            return True, report if stage == "smoke" else "ok"
+
+        with mock.patch.object(self.steps, "sh", fake_sh), mock.patch.object(qr, "log") as logged:
+            ok, out = self.steps.smoke(["std-link", "static"])
+        self.assertTrue(ok)
+        self.assertEqual([s for s, _, _ in self.ran], ["dev build", "smoke"])
+        stage, argv, env = self.ran[1]
+        self.assertEqual(argv[1:3], ("run", "--"))
+        self.assertEqual(argv[-2:], ("std-link", "static"))
+        self.assertTrue(argv[4].endswith(os.path.join("tools", "coord", "smoke.sh")))
+        self.assertEqual(env, {"CHARMC": os.path.join(self.worktree, "build", "dev", "charmc")})
+        logged.assert_called_with("SMOKE std-link 41 s, static 9 s")  # a skipped check has no seconds worth naming
+
     def test_a_spot_re_run_of_targets_the_tree_lacks_is_green(self):
         self.unmatched = ["run/new.charmi"]
         ok, out = self.steps.spot_rerun([["-k", "run/new.charmi"]])
@@ -1612,6 +1818,32 @@ class DevRerunTest(unittest.TestCase):
                 f.write("r\n")
             with self.assertRaises(qr.EvictionRequested):
                 steps.sh("spot re-run", "sh", "-c", "sleep 600 & wait", write_log=False)
+
+
+class SlowUnitModulesTest(unittest.TestCase):
+    """test_cross (~26 min) is dropped from the spot checks unless the train touches cross/target code."""
+
+    def drop(self, changed, words):
+        done = subprocess.CompletedProcess([], 0, stdout="\n".join(changed), stderr="")
+        with mock.patch.object(qr, "git", return_value=done), mock.patch.object(qr, "log"):
+            return qr.drop_slow_modules("/w", words)
+
+    def test_it_is_dropped_when_no_cross_path_changed(self):
+        self.assertEqual(self.drop(["tools/coord/x.py"], ["tests.unit.test_cross", "tests.unit.test_a"]),
+                         ["tests.unit.test_a"])
+
+    def test_it_stays_when_cross_or_darwin_code_changed(self):
+        words = ["tests.unit.test_cross"]
+        self.assertEqual(self.drop(["charmc/src/codegen/x.charmi"], words), words)
+        self.assertEqual(self.drop(["std/darwin_x.charmi"], words), words)
+
+    def test_a_k_filter_is_kept_as_named(self):
+        words = ["tests.unit.test_cross", "-k", "arm"]
+        self.assertEqual(self.drop(["tools/coord/x.py"], words), words)
+
+    def test_an_unreadable_diff_keeps_it(self):
+        with mock.patch.object(qr, "git", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="")):
+            self.assertEqual(qr.drop_slow_modules("/w", ["tests.unit.test_cross"]), ["tests.unit.test_cross"])
 
 
 class ImportClosureRunsTest(unittest.TestCase):
@@ -2281,7 +2513,7 @@ class PreflightFailureTest(unittest.TestCase):
                "ratchet: files over 900 lines rose 3 -> 4: new charmc/src/big.charmi\n"
                "ratchet: FAIL; lower the counts\npreflight: FAIL: lint (run `./x lint`)\n")
         self.assertEqual(qr.preflight_failure(out),
-                         qr.PreflightFailure("ratchet", ["std/x.charmi", "charmc/src/big.charmi"], [], False))
+                         qr.PreflightFailure("ratchet", ["std/x.charmi", "charmc/src/big.charmi"], [], False, True))
 
     def test_a_lint_test_failure_names_no_file(self):
         out = "lint: FAIL docs: test_x (mod.Class); fix: do it\npreflight: FAIL: lint (run `./x lint`)\n"
@@ -2316,6 +2548,10 @@ class PreflightFailureTest(unittest.TestCase):
         self.assertEqual(qr.preflight_failure(trailer).commits, ["abc1234"])
 
 
+STYLE_FILE = "tools/style-lint-baseline.tsv"
+STYLE_HEAD = "# header\n"
+
+
 class PreflightAttributionTest(QueueRepo, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -2336,6 +2572,72 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
         record = next(n for n in os.listdir(qr.state("landed")) if n.endswith("-b.json"))
         with open(os.path.join(qr.state("landed"), record), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["autofmt"], ["fmt-bad"])
+
+    def commit_ratchet(self, lane, counts):
+        self.commit(lane, "tools/ratchet.json", json.dumps(counts))
+        self.add(lane)
+
+    def test_a_ratchet_only_red_with_lower_counts_is_recorded_on_integ_and_the_train_goes_on(self):
+        self.commit_ratchet("a", {"counts": {"x": 5}, "items": {"k": ["p", "q"]}})
+        self.steps.ratchet_now = {"counts": {"x": 3}, "items": {"k": ["p"]}}
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertRegex(self.events(), r" AUTORATCHET preflight: counts lowered on origin/integ at [0-9a-f]+ \(a\)")
+        self.assertEqual(self.steps.calls.count("preflight"), 2)
+        self.assertIn("integ: ratchet counts lowered (a)", git(self.main, "log", "--format=%s", "origin/master"))
+
+    def test_autoratchet_refuses_when_any_count_would_rise(self):
+        self.commit_ratchet("a", {"counts": {"x": 5, "y": 1}})
+        self.steps.ratchet_now = {"counts": {"x": 3, "y": 2}}
+        with self.assertRaises(StillWaiting):  # unattributable: the fixer is waited for
+            self.run_queue(once=True)
+        self.assertIn(" AUTORATCHET refused", self.events())
+        self.assertNotIn("AUTORATCHET preflight", self.events())
+        self.assertEqual(self.lanes("landed"), [])
+
+    def test_autoratchet_refuses_a_counter_that_is_new(self):
+        self.commit_ratchet("a", {"counts": {"x": 5}})
+        self.steps.ratchet_now = {"counts": {"x": 3, "z": 0}}
+        with self.assertRaises(StillWaiting):  # unattributable: the fixer is waited for
+            self.run_queue(once=True)
+        self.assertIn(" AUTORATCHET refused", self.events())
+        self.assertEqual(self.lanes("landed"), [])
+
+    def commit_style(self, lane, text):
+        self.commit(lane, STYLE_FILE, text)
+        self.add(lane)
+
+    def test_a_style_baseline_only_red_is_lowered_on_integ_and_the_train_goes_on(self):
+        self.commit_style("a", STYLE_HEAD + "r\tf.charmi\ti\nlen\tg.charmi\tj\t9\n")
+        self.steps.style_now = STYLE_HEAD + "len\tg.charmi\tj\t7\n"
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertRegex(self.events(), r" AUTOSTYLE preflight: baseline lowered on origin/integ at [0-9a-f]+ \(a\)")
+        self.assertEqual(self.steps.calls.count("preflight"), 2)
+        self.assertIn("integ: style-lint baseline lowered (a)", git(self.main, "log", "--format=%s", "origin/master"))
+
+    def refused_style(self, old, new):
+        self.commit_style("a", old)
+        self.steps.style_now = new
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertIn(" AUTOSTYLE refused", self.events())
+        self.assertNotIn("AUTOSTYLE preflight", self.events())
+        self.assertEqual(self.lanes("landed"), [])
+
+    def test_autostyle_refuses_an_added_row(self):
+        self.refused_style(STYLE_HEAD + "r\tf.charmi\ti\n", STYLE_HEAD + "r\tf.charmi\ti\nr\tf.charmi\tnew\n")
+
+    def test_autostyle_refuses_a_raised_number(self):
+        self.refused_style(STYLE_HEAD + "len\tg.charmi\tj\t9\nr\tf\ti\n", STYLE_HEAD + "len\tg.charmi\tj\t10\n")
+
+    def test_autostyle_refuses_a_header_change(self):
+        self.refused_style(STYLE_HEAD + "r\tf.charmi\ti\nr\tf\tj\n", "# other\nr\tf.charmi\ti\n")
+
+    def test_only_decreases(self):
+        self.assertTrue(qr.only_decreases({"c": {"x": 5}, "i": ["a", "b"]}, {"c": {"x": 5}, "i": ["a"]}))
+        self.assertFalse(qr.only_decreases({"c": {"x": 5}}, {"c": {"x": 6}}))
+        self.assertFalse(qr.only_decreases({"i": ["a"]}, {"i": ["a", "b"]}))
 
     def test_autofmt_runs_once_per_tree_then_the_lane_is_evicted_by_file(self):
         self.steps.fmt_noop = True
