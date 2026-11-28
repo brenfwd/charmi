@@ -9,9 +9,9 @@ settings. The formatter is syntax only (lexer and parser): it never changes
 what a program means, keeps every comment, and refuses a file that does not
 parse.
 
-The examples below are checked by `tests/unit/test_fmt.py`: each block marked
-"before" formats to the block that follows it, and every other block is
-already formatted.
+The examples below are `charmc fmt` output (re-checked 2026-11-28; no test reads this file):
+each block marked "before" formats to the block that follows it, and every
+other block is already formatted.
 
 ## Running it
 
@@ -338,19 +338,19 @@ import std.io
 
 ## Attributes and items
 
-Item attributes go one per line above their item (`@recursive(max_depth =
+Item attributes go one per line above their item (`@audited("why")`, `@recursive(max_depth =
 16)`); attributes of a type expression stay inline (`@repr(c) struct {`).
 `package a.b` is the first line.
 
 ```charmi before
-@inline @recursive(max_depth=16) fn walk(n: u32) u32 { n }
+@audited("depth is bounded") @recursive(max_depth=16) fn walk(n: u32) !u32 { Ok(n) }
 const U = @repr(c) union { a: u32, b: f32 }
 ```
 
 ```charmi
-@inline
+@audited("depth is bounded")
 @recursive(max_depth = 16)
-fn walk(n: u32) u32 { n }
+fn walk(n: u32) !u32 { Ok(n) }
 const U = @repr(c) union { a: u32, b: f32 }
 ```
 
@@ -383,7 +383,7 @@ the style lint (`./x style-lint`: tools/lint-plugin/rules.charmi and tools/style
 
 | Rule | Spelling | Example |
 |---|---|---|
-| D1 | `deinit(self) void` frees memory and cannot fail (`mem.Deinit`); `mem.dispose(T, x)` is the generic form | `list.deinit()` |
+| D1 | `deinit(self) void` frees memory and cannot fail (`mem.Deinit`); `mem.dispose(T, x)` is the generic form; a linear value is never released implicitly: write `defer var x = T.init(a)` (it calls `@release`, else `deinit`) | `list.deinit()` |
 | D2 | `close(self) E!void` releases a resource whose release can report failure (a descriptor, a connection, a stream whose last write can fail, a SQL statement's `finalize`) and returns that error (`io.Closer`) | `file.close()?`, `sock.close()?` |
 
 A channel end's `close` is the one `void` close: it ends no OS resource.

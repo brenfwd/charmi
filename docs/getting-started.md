@@ -312,6 +312,8 @@ records which compiler build a workspace expects ([spec.md](spec/07-unsafe-ffi-m
 
 ## 10. Charmi for Rust developers
 
+`main(env: &Env)` (used below) is since 2026-11-24; the installed e02de03 wants `env: Env` (then `env.finish()`).
+
 Charmi has Rust-like ownership (no GC, explicit errors, exhaustive `match`) with Zig-like explicit allocation and
 compile-time safety proofs instead of panics or lifetime parameters.
 
@@ -320,7 +322,7 @@ compile-time safety proofs instead of panics or lifetime parameters.
 | `if let Some(x) = e` / `while let` | `if e is Some(x)` / `while it.next() is Some(x)` | `is` binds in `if` / `while` and `and` chains (`if a is Some(x) and x > 0`); `e is P` is also a boolean test |
 | `let P(x) = e else { return .. }` | `let P(x) = e else { return .. }` | Linear non-matching value: `else \|other\| { other.deinit()  return .. }` |
 | `?` with `impl From<E1> for E2` | `@from` on enum variant, or `.map_err(E.V)?` | `@from(AllocError, None) Internal` also lifts `?T` (`None` -> `Internal`); `opt.ok_or(e)?` for explicit errors |
-| `Drop` (implicit) | `defer x.deinit()` (explicit, linear-checked) | Runs on every exit unless consumed/returned; use `errdefer` only for rollbacks |
+| `Drop` (implicit) | `defer var x = T.init(a)` (explicit, linear-checked; `errdefer var` for rollbacks) | Linear values are never released implicitly: an unreleased one is `L0001`.  The deferred release runs on every exit unless `x` was consumed/returned; `defer x.deinit()` after a plain binding is the same |
 | `==` / `matches!(e, P)` | `==` / `e is P` | `==` works on payload-free enums, `?T`, slices, `Str`, `String`, and arrays |
 | `struct Id(u32);` (newtype) | `const Id = distinct u32` | `distinct(.niche = u32.MAX) u32` packs `?Id` into 4 bytes; `.additive` / `.all` opt into arithmetic |
 | `IndexVec<Id, T>` | `std.collections.TypedArena(T, Id)` | `arena.push(x)?` mints `Id`; `arena.get(id)?` borrows `&T` |
@@ -366,8 +368,7 @@ fn parse_line(line: Str) ParseError!(Str, u32) {
 }
 
 fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
-    var items = TypedArena(Entry, ItemId).init(alloc)
-    defer items.deinit()
+    defer var items = TypedArena(Entry, ItemId).init(alloc)
 
     let (name, count) = parse_line("apples = 3")?
     let id = items.push(Entry { name, count })?
@@ -376,8 +377,7 @@ fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
         out.println("item: {} ({})", entry.name, entry.count)?
     }
 
-    var hits = Atomic(u32).init(0)
-    defer hits.deinit()
+    defer var hits = Atomic(u32).init(0)
     hits.fetch_add(1, .Relaxed) // plain u32 result: no T0905, no `let _ =`
     Ok()
 }
@@ -388,8 +388,7 @@ pub fn main(env: &Env) !void {
 }
 
 test "rust mapping demo" (alloc: Allocator) {
-    var items = TypedArena(Entry, ItemId).init(alloc)
-    defer items.deinit()
+    defer var items = TypedArena(Entry, ItemId).init(alloc)
     let (name, count) = parse_line("widgets = 7")?
     let id = items.push(Entry { name, count })?
     let got = testing.expect_some(&Entry, items.get(id))?

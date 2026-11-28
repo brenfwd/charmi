@@ -216,7 +216,7 @@ class SlotReserveTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         env = {**os.environ, "CHARMC_SLOTS": "3", "CHARMC_SLOT_DIR": tmp.name, "CHARMC_SLOT_RESERVE": str(reserve)}
         which = ["sh", "-c", "readlink /proc/self/fd/9"]  # the slot file the command holds
-        with open(os.path.join(tmp.name, "slot1"), "w", encoding="utf-8") as held:
+        with open(os.path.join(tmp.name, "build1"), "w", encoding="utf-8") as held:
             if hold_first:
                 fcntl.flock(held, fcntl.LOCK_EX)
             proc = subprocess.Popen([os.path.join(ROOT, "tools", "coord", "charmc-slot")] + which, env=env,
@@ -228,10 +228,24 @@ class SlotReserveTest(unittest.TestCase):
         return os.path.basename(out.strip())
 
     def test_without_a_reserve_a_busy_first_slot_falls_through(self):
-        self.assertEqual(self.run_slot(0, True), "slot2")
+        self.assertEqual(self.run_slot(0, True), "build2")
 
     def test_a_reserve_keeps_the_last_slots_free(self):
-        self.assertEqual(self.run_slot(2, True), "slot1")
+        self.assertEqual(self.run_slot(2, True), "build1")
+
+    def test_the_job_budget_slots_do_not_take_the_build_slots(self):
+        # tests/slots.py's `slotK` files share the directory: test jobs holding them must not block a build
+        import fcntl
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = {**os.environ, "CHARMC_SLOTS": "3", "CHARMC_SLOT_DIR": tmp.name, "CHARMC_SLOT_RESERVE": "0"}
+        jobs = [open(os.path.join(tmp.name, f"slot{k}"), "w", encoding="utf-8") for k in range(4)]
+        for job in jobs:
+            self.addCleanup(job.close)
+            fcntl.flock(job, fcntl.LOCK_EX)
+        out = subprocess.run([os.path.join(ROOT, "tools", "coord", "charmc-slot"), "sh", "-c", "readlink /proc/self/fd/9"],
+                             env=env, capture_output=True, text=True, timeout=60).stdout
+        self.assertEqual(os.path.basename(out.strip()), "build1")
 
 
 class SlotScopeTest(unittest.TestCase):
@@ -248,10 +262,10 @@ class SlotScopeTest(unittest.TestCase):
 
     def test_the_slots_are_taken_after_the_build_and_before_the_heavy_stages(self):
         slots = self.at("take_slots run")
-        self.assertLess(self.at('if ! checkout "$sha"'), slots)
+        self.assertLess(self.at('checkout "$sha"\nc=$?'), slots)
         self.assertLess(self.at("tools/vendored.py"), slots)
-        self.assertLess(slots, self.at("./ci.sh --no-preflight --bootstrap"))
-        self.assertLess(slots, self.at('./ci.sh --no-preflight > "$O/$sha.main.log"'))
+        self.assertLess(slots, self.at('bootstrap_run "$CHARMI_CI_JOBS" &'))
+        self.assertLess(slots, self.at('t1_run "$CHARMI_CI_JOBS"\n'))
 
     def test_no_slot_is_held_while_deciding_to_skip_a_sha(self):
         self.assertLess(self.at("skip_run"), self.at("take_slots run"))
