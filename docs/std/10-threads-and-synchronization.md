@@ -33,12 +33,12 @@
   `select` arm); the scope still waits for them.  A scope's thread may
   capture `g` and start more threads in it.  A scope's thread returns
   `void`: collect results in an `Atomic`, a `Mutex` or a channel (or use
-  `Scope.spawn`, whose handle's `join()` gives the result).  The body
-  should capture only what its threads borrow: a thread that borrows
-  through the body's captures is checked against all of them, so a
-  captured `env.allocator()` view (not `Sync`) is refused (C0005; pass the
-  allocator as `scope`'s argument instead; decision structured-concurrency
-  says why the check is body-wide).
+  `Scope.spawn`, whose handle's `join()` gives the result).  A thread is
+  checked by the captures it takes: the body may capture an allocator for
+  its own use, but a thread that captures one (it may view a non-`Sync`
+  `Arena`) is refused (C0005: allocate in the thread from `heap.page()`).
+  `for x in &mut xs { g.spawn(fn |x| () { .. }) }` gives each thread its
+  own element (decision loan-field-paths).
 * `thread.try_scope(E, alloc, fn |paths, &total| (g) { .. })` is `scope` for
   threads that can fail: `g.spawn(fn |p, &total| () { use(fetch(p)?) })`
   takes a closure returning `E!T` (its `?` errors convert to `E`) or `void`.

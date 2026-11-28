@@ -291,6 +291,20 @@ a `?T`.
 
 `$p ?? e` renders `CASE WHEN ?1 THEN ?2 ELSE e END`: one statement for every combination of fields.
 
+`given($p.field)` is true when the patch field was supplied, an explicit clear (`Some(None)`) included, which
+`$p.field IS NOT NULL` cannot tell from absent.  Use it for what a patch should record about itself:
+
+```charmi
+UPDATE products SET
+    open_days_room   = $p.room ?? open_days_room,
+    open_days_fridge = $p.fridge ?? open_days_fridge,
+    open_days_source = CASE WHEN given($p.room) OR given($p.fridge) THEN "user" ELSE open_days_source END
+WHERE id = $id
+```
+
+The field must be a `?T` or `??T`: `given($id)` on an `i64` is a compile error (it is always given).  Each `given`
+binds its own placeholder.
+
 ## Views
 
 `orm.view(Row, { SELECT .. })` is a view whose rows are `Row`, usually the type the API sends, so its columns are
@@ -364,7 +378,8 @@ Register the runtime implementation on the SQLite connection with `conn.create_f
 ```charmi
 fn slugify(args: &sqlite.FnArgs, out: &mut sqlite.FnResult) void {
     if args.is_null(0) { out.set_null(); return }
-    // transform args.text(0) and write out.text(..)
+    let text = args.text(0) ?? return  // ?[]u8: None for a NULL (or a value that is not text)
+    // transform `text` and write out.text(..)
 }
 
 const APP = LIBSQL.with_functions(&[

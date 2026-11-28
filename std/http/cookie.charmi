@@ -1,0 +1,245 @@
+// std.http.cookie: HTTP cookies (`Cookie`, `SameSite`), multi-header `Cookie` parsing,
+// injection-safe `Set-Cookie` formatting, and redirect location validation.
+
+import std.collections.List
+import std.http.parse
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+/// How a browser sends a cookie on cross-site requests (`Set-Cookie` `SameSite` attribute).
+pub const SameSite = enum {
+    Strict,
+    Lax,
+    None,
+}
+
+/// A cookie set on an HTTP response (`res.set_cookie(Cookie { name: "sid", value: tok })`).
+/// Defaults to secure, `HttpOnly`, `Path=/`, `SameSite=Lax`.
+pub const Cookie = struct {
+    pub name: []u8,
+    pub value: []u8,
+    pub path: []u8 = "/",
+    pub domain: ?[]u8 = None,
+    pub max_age: ?i64 = None,
+    pub secure: bool = true,
+    pub http_only: bool = true,
+    pub same_site: SameSite = .Lax,
+}
+
+/// Scans every `Cookie` header field of `head` (supporting both `;`-separated HTTP/1 lists and
+/// multiple HTTP/2 `cookie` headers) and returns the value of the first cookie named `name`.
+pub(package) fn find(head: &parse.Head, @noescape name: []u8) ?[]u8 {
+    if name.len == 0 { return None }
+    for k in 0..head.count {
+        let h = head.fields.get(k) ?? return None
+        if parse.eq_ignore_case(h.name, "cookie") {
+            if find_in_header(h.value, name) is Some(val) { return Some(val) }
+        }
+    }
+    None
+}
+
+// Scans one `;`-separated `Cookie` header value for `name`.
+fn find_in_header(header_val: []u8, @noescape name: []u8) ?[]u8 {
+    var rest = header_val
+    while rest.len > 0 {
+        let end = mem.index_of(rest, b';') ?? rest.len
+        let pair = parse.trim_ows(rest.slice(0, end) ?? "")
+        rest = if end < rest.len { rest.slice(end +% 1, rest.len) ?? "" } else { "" }
+        if pair.len == 0 { continue }
+        let eq = mem.index_of(pair, b'=') ?? continue
+        let key = parse.trim_ows(pair.slice(0, eq) ?? "")
+        if key == name {
+            return Some(parse.trim_ows(pair.slice(eq +% 1, pair.len) ?? ""))
+        }
+    }
+    None
+}
+
+fn push_attr(out: &mut List(u8), prefix: []u8, val: []u8) bool {
+    out.extend_from_slice(prefix).is_ok() and out.extend_from_slice(val).is_ok()
+}
+
+/// Formats `c` as a `Set-Cookie` header value into `out`.
+/// Returns `false` if any attribute contains CR/LF/NUL/`;`/control characters or invalid bytes.
+pub(package) fn format_set_cookie(c: &Cookie, out: &mut List(u8)) bool {
+    if not valid_cookie_name(c.name) or not valid_cookie_value(c.value) { return false }
+    if not valid_attr_value(c.path) { return false }
+    if c.domain is Some(d) and (d.len == 0 or not valid_domain_value(d)) { return false }
+    if not push_attr(out, c.name, "=") or out.extend_from_slice(c.value).is_err() { return false }
+    if c.path.len > 0 and not push_attr(out, "; Path=", c.path) { return false }
+    if c.domain is Some(d) and not push_attr(out, "; Domain=", d) { return false }
+    if c.max_age is Some(age) {
+        if out.extend_from_slice("; Max-Age=").is_err() or not push_i64(out, age) { return false }
+    }
+    if c.secure and out.extend_from_slice("; Secure").is_err() { return false }
+    if c.http_only and out.extend_from_slice("; HttpOnly").is_err() { return false }
+    let ss = match c.same_site {
+        SameSite.Strict => "; SameSite=Strict",
+        SameSite.Lax => "; SameSite=Lax",
+        SameSite.None => "; SameSite=None",
+    }
+    out.extend_from_slice(ss).is_ok()
+}
+
+/// True when `loc` is a non-empty redirect target without CR, LF, NUL, or control characters.
+pub(package) fn valid_redirect_location(@noescape loc: []u8) bool {
+    if loc.len == 0 { return false }
+    for b in loc {
+        if b < 0x20 or b == 0x7f { return false }
+    }
+    true
+}
+
+// RFC 6265 cookie-name is an HTTP token (no CTLs, spaces, or separators).
+fn valid_cookie_name(s: []u8) bool {
+    if s.len == 0 { return false }
+    for b in s {
+        if b <= 0x20 or b >= 0x7f { return false }
+        if is_separator(b) { return false }
+    }
+    true
+}
+
+fn is_separator(b: u8) bool {
+    b == b'(' or
+        b == b')' or
+        b == b'<' or
+        b == b'>' or
+        b == b'@' or
+        b == b',' or
+        b == b';' or
+        b == b':' or
+        b == b'\\' or
+        b == b'"' or
+        b == b'/' or
+        b == b'[' or
+        b == b']' or
+        b == b'?' or
+        b == b'=' or
+        b == b'{' or
+        b == b'}'
+}
+
+// RFC 6265 cookie-octet: 0x21, 0x23-0x2B, 0x2D-0x3A, 0x3C-0x5B, 0x5D-0x7E.
+fn valid_cookie_value(s: []u8) bool {
+    for b in s {
+        if b <= 0x20 or b >= 0x7f { return false }
+        if b == b'"' or b == b',' or b == b';' or b == b'\\' { return false }
+    }
+    true
+}
+
+// Cookie attribute value (Path): no CTLs, CR, LF, or `;`.
+fn valid_attr_value(s: []u8) bool {
+    for b in s {
+        if b < 0x20 or b == 0x7f or b == b';' { return false }
+    }
+    true
+}
+
+// Cookie Domain attribute: no CTLs, spaces, CR, LF, or `;`.
+fn valid_domain_value(s: []u8) bool {
+    for b in s {
+        if b <= 0x20 or b == 0x7f or b == b';' { return false }
+    }
+    true
+}
+
+fn push_i64(out: &mut List(u8), v: i64) bool {
+    if v == i64.MIN { return out.extend_from_slice("-9223372036854775808").is_ok() }
+    var n: usize = 0
+    if v < 0 {
+        if out.push(b'-').is_err() { return false }
+        n = usize.try_from(0 - v) ?? return false
+    } else {
+        n = usize.try_from(v) ?? return false
+    }
+    parse.push_decimal(out, n).is_ok()
+}
+
+// ---- tests ---------------------------------------------------------------------------------------------------
+
+test "find scans both semicolon-separated and repeated Cookie headers" {
+    let raw = "GET / HTTP/1.1\r\nHost: x\r\nCookie: a=1; b=two\r\ncookie: c=3; d=four\r\n\r\n"
+    let head = match parse.parse_head(raw, &parse.Limits.standard()) {
+        parse.Parsed.Done(h) => h,
+        _ => return Err(testing.fail("parse failed")),
+    }
+    testing.expect_eq(?[]u8, Some("1"), find(&head, "a"))?
+    testing.expect_eq(?[]u8, Some("two"), find(&head, "b"))?
+    testing.expect_eq(?[]u8, Some("3"), find(&head, "c"))?
+    testing.expect_eq(?[]u8, Some("four"), find(&head, "d"))?
+    testing.expect_eq(?[]u8, None, find(&head, "missing"))?
+    testing.expect_eq(?[]u8, None, find(&head, "A"))?
+}
+
+test "format_set_cookie formats defaults and custom attributes" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    let def = Cookie { name: "sid", value: "abc-123_XYZ" }
+    testing.expect(format_set_cookie(&def, &mut out))?
+    testing.expect_eq(
+        []u8,
+        "sid=abc-123_XYZ; Path=/; Secure; HttpOnly; SameSite=Lax",
+        out.as_slice(),
+    )?
+
+    out.clear()
+    let custom = Cookie {
+        name: "tok",
+        value: "v1.sig",
+        path: "/api",
+        domain: Some("example.com"),
+        max_age: Some(3600),
+        secure: false,
+        http_only: false,
+        same_site: .Strict,
+    }
+    testing.expect(format_set_cookie(&custom, &mut out))?
+    testing.expect_eq(
+        []u8,
+        "tok=v1.sig; Path=/api; Domain=example.com; Max-Age=3600; SameSite=Strict",
+        out.as_slice(),
+    )?
+
+    out.clear()
+    let cleared = Cookie { name: "sid", value: "", max_age: Some(0), same_site: .None }
+    testing.expect(format_set_cookie(&cleared, &mut out))?
+    testing.expect_eq(
+        []u8,
+        "sid=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=None",
+        out.as_slice(),
+    )?
+}
+
+test "format_set_cookie rejects CR/LF and semicolon injection in all attributes" (
+    alloc: Allocator,
+) {
+    defer var out = List(u8).init(alloc)
+    let bad_name = Cookie { name: "a;b", value: "x" }
+    let empty_name = Cookie { name: "", value: "x" }
+    let bad_val_semi = Cookie { name: "a", value: "x; Secure" }
+    let bad_val_crlf = Cookie { name: "a", value: "x\r\nEvil: 1" }
+    let bad_path = Cookie { name: "a", value: "x", path: "/; Domain=evil.com" }
+    let bad_path_lf = Cookie { name: "a", value: "x", path: "/\nEvil: 1" }
+    let bad_domain = Cookie { name: "a", value: "x", domain: Some("a.com; Path=/") }
+    let bad_domain_cr = Cookie { name: "a", value: "x", domain: Some("a.com\r\n") }
+
+    testing.expect(not format_set_cookie(&bad_name, &mut out))?
+    testing.expect(not format_set_cookie(&empty_name, &mut out))?
+    testing.expect(not format_set_cookie(&bad_val_semi, &mut out))?
+    testing.expect(not format_set_cookie(&bad_val_crlf, &mut out))?
+    testing.expect(not format_set_cookie(&bad_path, &mut out))?
+    testing.expect(not format_set_cookie(&bad_path_lf, &mut out))?
+    testing.expect(not format_set_cookie(&bad_domain, &mut out))?
+    testing.expect(not format_set_cookie(&bad_domain_cr, &mut out))?
+}
+
+test "valid_redirect_location rejects empty and CR/LF injection" {
+    testing.expect(valid_redirect_location("/login?next=%2Fapp"))?
+    testing.expect(valid_redirect_location("https://accounts.google.com/o/oauth2/v2/auth"))?
+    testing.expect(not valid_redirect_location(""))?
+    testing.expect(not valid_redirect_location("/ok\r\nSet-Cookie: evil=1"))?
+    testing.expect(not valid_redirect_location("/ok\nEvil: 1"))?
+}

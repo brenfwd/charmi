@@ -38,6 +38,7 @@ import sema.types_preds.is_enum_like
 import sema.types_variants.variant_count
 import sema.types_variants.variant_payload_mk
 import std.collections.List
+import support.ids.TypeId
 
 /// An enum is destructured only as a variant whose payload is copyable or
 /// absent; else I0001.
@@ -353,23 +354,87 @@ pub fn discarded_msg(ds: &mut Diagnostics, names: &List(Text)) Abort!void {
     ds.push(" discarded by `_` in a destructuring pattern")
 }
 
-pub fn report_unconsumed(
-    k: &mut Checker,
-    c: &Cir,
-    ts: &mut Types,
-    ds: &mut Diagnostics,
-    tr: &Tracked,
-    live: []u32,
-    span: ?Span,
-    where_: []u8,
-    error_exit: bool,
-) Abort!void {
-    if not k.report { return Ok() }
-    let n0 = k.node(tr, 0)?
-    let disp = k.names.get(n0.display)
-    var help: ?Text = None
-    var notes: ?Text = None
-    let release: ?Text = if tr.named { release_method(ts, n0.ty) } else { None }
+/// Whether `ty` is a struct named `Env` released by `finish` (std.env's).
+fn is_env_finish(ts: &Types, ty: TypeId, release: ?Text) bool {
+    let rm = release ?? return false
+    if ts.text(rm) != "finish" { return false }
+    match ts.struct_of(ty) {
+        Some(st) => ts.text(st.name) == "Env",
+        None => false,
+    }
+}
+
+/// The `defer` the help of an unconsumed value suggests (`; or write ...`), and the `env: &Env` alternative.
+fn defer_advice(k: &Checker, ts: &mut Types, ds: &mut Diagnostics, tr: &Tracked) Abort!void {
+    let root = k.node(tr, 0)?
+    let disp = k.names.get(root.display)
+    let release: ?Text = release_method(ts, root.ty)
+    ds.push("; or write ")?
+    let fallible = if release is Some(rm) {
+        release_returns_result(ts, root.ty, rm)
+    } else {
+        false
+    }
+    if release is Some(rm) {
+        ds.push(if fallible { "`errdefer " } else { "`defer " })?
+        ds.push(disp)?
+        ds.push(".")?
+        ds.push(ts.text(rm))?
+        ds.push("()`")?
+    } else {
+        ds.push("`defer <a call consuming ")?
+        ds.push(disp)?
+        ds.push(">`")?
+    }
+    ds.push(
+        if tr.local.kind is cir.LocalKind.Param {
+            " at the top of the body"
+        } else {
+            " right after it is created"
+        },
+    )?
+    if release is Some(rm) and fallible {
+        // A `defer` of `close(self: Self) E!void` would drop its error (L0206).
+        ds.push(" and `")?
+        ds.push(disp)?
+        ds.push(".")?
+        ds.push(ts.text(rm))?
+        ds.push(
+            "()?` on the success path: the `errdefer` covers the error exits (decisions D-1620)",
+        )?
+    } else {
+        ds.push(": it runs at every exit where the value is still live (decisions D-1620)")?
+    }
+    if tr.local.kind is cir.LocalKind.Param and is_env_finish(ts, root.ty, release) {
+        ds.push(
+            "; or, in `main` or a test, take `env: &Env`: the runtime finishes it (magic plan §3)",
+        )?
+    }
+    Ok()
+}
+
+/// The help when the value was already moved into an operand still being built (L0001, decisions D-290).
+fn held_help(ds: &mut Diagnostics, disp: []u8) Abort!Text {
+    let held_mark = ds.mark()
+    ds.push("`")?
+    ds.push(disp)?
+    ds.push(
+        "` was already moved into an operand of a call or literal that is still being built when this exit leaves, so a `defer` or `errdefer` naming `",
+    )?
+    ds.push(disp)?
+    ds.push(
+        "` does not release it; evaluate the operand that can fail first (`let v = <operand>?`), then pass `",
+    )?
+    ds.push(disp)?
+    ds.push("` (decisions D-290)")?
+    Ok(ds.since(held_mark))
+}
+
+/// The help of an unconsumed value: consume it (by its release method when it has one), or `defer` its release.
+fn consume_help(k: &Checker, ts: &mut Types, ds: &mut Diagnostics, tr: &Tracked) Abort!Text {
+    let root = k.node(tr, 0)?
+    let disp = k.names.get(root.display)
+    let release: ?Text = if tr.named { release_method(ts, root.ty) } else { None }
     let m = ds.mark()
     if release is Some(rm) {
         ds.push("release ")?
@@ -386,71 +451,36 @@ pub fn report_unconsumed(
         name_of(k, ds, tr, 0)?
         ds.push(" (pass it by value, return it, or destructure it) before this point")?
     }
-    if tr.named and not n0.in_closure and not tr.local.topic {
-        ds.push("; or write ")?
-        let fallible = if release is Some(rm) {
-            release_returns_result(ts, n0.ty, rm)
-        } else {
-            false
-        }
-        if release is Some(rm) {
-            ds.push(if fallible { "`errdefer " } else { "`defer " })?
-            ds.push(disp)?
-            ds.push(".")?
-            ds.push(ts.text(rm))?
-            ds.push("()`")?
-        } else {
-            ds.push("`defer <a call consuming ")?
-            ds.push(disp)?
-            ds.push(">`")?
-        }
-        ds.push(
-            if tr.local.kind is cir.LocalKind.Param {
-                " at the top of the body"
-            } else {
-                " right after it is created"
-            },
-        )?
-        if release is Some(rm) and fallible {
-            // A `defer` of `close(self: Self) E!void` would drop its error (L0206).
-            ds.push(" and `")?
-            ds.push(disp)?
-            ds.push(".")?
-            ds.push(ts.text(rm))?
-            ds.push(
-                "()?` on the success path: the `errdefer` covers the error exits (decisions D-1620)",
-            )?
-        } else {
-            ds.push(": it runs at every exit where the value is still live (decisions D-1620)")?
-        }
+    if tr.named and not root.in_closure and not tr.local.topic {
+        defer_advice(k, ts, ds, tr)?
         if tr.local.held {
             let _ = ds.since(m)
-            let m2 = ds.mark()
-            ds.push("`")?
-            ds.push(disp)?
-            ds.push(
-                "` was already moved into an operand of a call or literal that is still being built when this exit leaves, so a `defer` or `errdefer` naming `",
-            )?
-            ds.push(disp)?
-            ds.push(
-                "` does not release it; evaluate the operand that can fail first (`let v = <operand>?`), then pass `",
-            )?
-            ds.push(disp)?
-            ds.push("` (decisions D-290)")?
-            help = Some(ds.since(m2))
+            return held_help(ds, disp)
         }
     }
-    if help.is_none() { help = Some(ds.since(m)) }
-    if n0.in_closure {
-        let m3 = ds.mark()
+    Ok(ds.since(m))
+}
+
+/// The help for an unconsumed linear closure or a `|>` topic; `help` otherwise.
+fn pipe_or_closure_help(
+    k: &Checker,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    span: ?Span,
+    help: ?Text,
+) Abort!?Text {
+    let root = k.node(tr, 0)?
+    var help = help
+    if root.in_closure {
+        let closure_mark = ds.mark()
         ds.push("call ")?
         name_of(k, ds, tr, 0)?
         ds.push(" before this point: a linear closure is consumed by its call (decisions D-092)")?
-        help = Some(ds.since(m3))
+        help = Some(ds.since(closure_mark))
     } else if tr.local.topic and span_text(ds, span) == "|>" {
         let lhs = span_text_of(ds, tr.local.span)?
         if is_simple_path(ds.get_text(lhs)) {
-            let m4 = ds.mark()
+            let pipe_mark = ds.mark()
             ds.push(
                 "the right-hand side of this `|>` must consume `_`: pass it by value (`f(_)`), return it, or destructure it; `",
             )?
@@ -458,7 +488,7 @@ pub fn report_unconsumed(
             ds.push("` was moved into `_`, so to only borrow it pipe a borrow, `&")?
             ds.push_text(lhs)?
             ds.push(" |> ...` (decisions D-133, D-134)")?
-            help = Some(ds.since(m4))
+            help = Some(ds.since(pipe_mark))
         } else {
             help = Some(
                 ds.text(
@@ -467,16 +497,29 @@ pub fn report_unconsumed(
             )
         }
     }
+    Ok(help)
+}
+
+/// The message of L0001 for an unconsumed value, what it is still holding, and whether only its root is live.
+fn unconsumed_texts(
+    k: &Checker,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+) Abort!(Text, Text, bool) {
+    let root = k.node(tr, 0)?
     // The distinct names of the live nodes.
     errdefer var names = List(Text).init(k.alloc)
-    let r = unconsumed_names(k, ds, tr, live, &mut names)
+    let names_ok = unconsumed_names(k, ds, tr, live, &mut names)
     let nnames = names.len()
     let root_live = match live.get(0) {
-        Some(l) => nnames == 1 and k.names.get(k.node(tr, *l)?.display) == k.names.get(n0.display),
+        Some(l) => nnames == 1 and
+            k.names.get(k.node(tr, *l)?.display) == k.names.get(root.display),
         None => false,
     }
     let mm = ds.mark()
-    let r2 = match r {
+    let message_ok = match names_ok {
         Ok(_) => {
             match tr.local.note {
                 Some(_) => {
@@ -496,7 +539,7 @@ pub fn report_unconsumed(
     }
     let msg = ds.since(mm)
     let mn = ds.mark()
-    let r3 = match r2 {
+    let holding_ok = match message_ok {
         Ok(_) => if tr.local.note.is_none() and not root_live {
             ds.push("still holding: ")?
             var first = true
@@ -514,8 +557,27 @@ pub fn report_unconsumed(
         Err(e) => Err(e),
     }
     names.deinit()
-    r3?
+    holding_ok?
     let holding = ds.since(mn)
+    Ok((msg, holding, root_live))
+}
+
+pub fn report_unconsumed(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    span: ?Span,
+    where_: []u8,
+    error_exit: bool,
+) Abort!void {
+    if not k.report { return Ok() }
+    var notes: ?Text = None
+    var help: ?Text = Some(consume_help(k, ts, ds, tr)?)
+    help = pipe_or_closure_help(k, ds, tr, span, help)?
+    let (msg, holding, root_live) = unconsumed_texts(k, ts, ds, tr, live)?
     match tr.local.note {
         Some(nt) => {
             notes = Some(ds.text(c.bytes(nt))?)

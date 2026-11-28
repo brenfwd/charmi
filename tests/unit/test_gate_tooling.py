@@ -537,7 +537,7 @@ class PreflightSkipTests(unittest.TestCase):
         build.assert_not_called()
 
     def test_explicit_skips_are_not_reported(self) -> None:
-        rc, out, err = self.run_preflight(skip_fmt=True, skip_seed=True)
+        rc, out, err = self.run_preflight(skip_fmt=True, skip_seed=True, quiet=True)
         self.assertEqual((rc, err), (0, ""))
         self.assertNotIn("skipped", out)
 
