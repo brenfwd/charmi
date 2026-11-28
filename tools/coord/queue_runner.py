@@ -812,6 +812,10 @@ class Steps:
             log("PREFLIGHT " + ", ".join(laps))
         return ok, out
 
+    def ratchet_update(self) -> tuple[bool, str]:
+        """Lower tools/ratchet.json to the current counts (`./x ratchet --update`); the caller checks and commits."""
+        return self.sh("ratchet", os.path.join(self.worktree, "x"), "ratchet", "--update")
+
     def fmt(self, files: list[str]) -> tuple[bool, str]:
         """Format `files` with this tree's dev compiler (the red preflight just built it) and commit them."""
         ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *files)
@@ -1082,6 +1086,7 @@ class PreflightFailure(NamedTuple):
     files: list[str]  # repo paths the output names; [] = cannot attribute
     commits: list[str]  # trailer only
     autofmt: bool  # fmt, and every file from a `Diff in` line (not a syntax error: that is broken code)
+    autoratchet: bool = False  # ratchet, and it asks to lower the counts (`./x ratchet --update` may fix it)
 
 
 PREFLIGHT_FAIL = re.compile(r"^preflight: FAIL: (.*)$", re.MULTILINE)
@@ -1092,6 +1097,8 @@ PREFLIGHT_FILE_LINES = {  # check -> the output lines that name its files (group
     "seed": [r"^\s*--> (\S+?):\d+:\d+"],
     "fmt": [r"^Diff in (\S+):$", r"^error: (\S+) not formatted"],
 }
+RATCHET_LOWER = "lower the counts"  # ratchet's FAIL line when tools/ratchet.json can be lowered
+RATCHET_BASELINE = "tools/ratchet.json"
 FMT_SYNTAX = re.compile(r"^error: (\S+) not formatted", re.MULTILINE)
 FAIL_CHECKS = (("tracked files under scratch/", "scratch"), ("Claude-Session trailer", "trailer"),
                ("unconverted", "defer-let"), ("formatting check failed", "fmt"), ("uses a construct newer", "seed"))
@@ -1111,7 +1118,8 @@ def preflight_failure(out: str) -> PreflightFailure:
     if check == "defer-let":
         files = [f.strip() for f in fail.split(" in ", 1)[-1].split("\n")[0].split(",") if f.strip()]
     autofmt = check == "fmt" and bool(files) and not FMT_SYNTAX.search(out)
-    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt)
+    autoratchet = check == "ratchet" and RATCHET_LOWER in out
+    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt, autoratchet)
 
 
 BOOTSTRAP_FAIL = re.compile(r"^\s*FAIL\s+((?:run|reject|test)/\S+)$", re.MULTILINE)
@@ -1848,6 +1856,52 @@ def autofmt(worktree: str, steps, train: list[Entry], out: str, tried: set[str])
     return by_lane
 
 
+def only_decreases(old, new) -> bool:
+    """`new` is `old` with numbers lowered and list entries or keys dropped: nothing rose, nothing was added."""
+    if isinstance(old, dict):
+        return isinstance(new, dict) and set(new) <= set(old) and all(only_decreases(old[k], v) for k, v in new.items())
+    if isinstance(old, list):
+        return isinstance(new, list) and set(new) <= set(old)
+    return isinstance(new, (int, float)) and not isinstance(new, bool) and new <= old
+
+
+def ratchet_lowered(worktree: str) -> bool:
+    """The worktree's tools/ratchet.json differs from HEAD's and only decreases."""
+    old = git(worktree, "show", f"HEAD:{RATCHET_BASELINE}").stdout
+    try:
+        with open(os.path.join(worktree, RATCHET_BASELINE), encoding="utf-8") as f:
+            new = json.load(f)
+        return new != json.loads(old) and only_decreases(json.loads(old), new)
+    except (OSError, ValueError):
+        return False
+
+
+def autoratchet(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
+    """A preflight red that is only ratchet counts that fell: record them on integ (`./x ratchet --update`) and go
+    on, like autofmt.  Refused (False, the caller attributes the red) when the update fails, changes nothing, or
+    would raise or add any count.  Once per tree (`tried`)."""
+    head = rev(worktree, "HEAD")
+    if not preflight_failure(out).autoratchet or head in tried:
+        return False
+    tried.add(head)
+    ok, update_out = steps.ratchet_update()
+    if not ok or not ratchet_lowered(worktree):
+        why = failure_lines(update_out) if not ok else f"{RATCHET_BASELINE} is unchanged or would rise"
+        log(f"AUTORATCHET refused: {why}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    lanes = " ".join(e.lane for e in train)
+    git(worktree, "add", "--", RATCHET_BASELINE)
+    if git(worktree, "commit", "-q", "-m", f"integ: ratchet counts lowered ({lanes})").returncode != 0:
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    log(f"AUTORATCHET preflight: counts lowered on origin/{INTEG} at {short(worktree)} ({lanes})")
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return True
+
+
 def evict_lane(worktree: str, steps, train: list[Entry], stage: str, how: str, found, old_integ: str) -> None:
     """Move the culprit `found` (find_culprit's answer) back to pending, held until its branch moves, and merge the
     rest of the train again."""
@@ -1961,6 +2015,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
     formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on integ
     fmt_tried: set[str] = set()  # trees autofmt has run on: once each
+    ratchet_tried: set[str] = set()  # ... and autoratchet
     while True:
         if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
             if not train:
@@ -1984,6 +2039,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
             if done:
                 for lane, files in done.items():
                     formatted[lane] = formatted.get(lane, []) + files
+                continue
+            if stage == "preflight" and EVICT and autoratchet(worktree, steps, train, out, ratchet_tried):
                 continue
             evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
         except StageFlake as flake:  # the failing targets pass again: the spot stage counts as green
