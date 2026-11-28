@@ -93,7 +93,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   is merged onto the trunk, runs preflight and its tests, and lands alone; master-ci reverts it if it breaks the
   trunk.  One whose charmc change is confined to diagnostics, lsp, fmt, tools, CLI or tests code (or is a small
   sema change; the table is in `tools/coord/lane_class.py`, decided from the diff) is `optimistic`: the same, plus
-  `./ci.sh --quick --affected`.  Others are `gated`: batches of up to 4 run the full gate.  A conflict, a red check or a revert puts the
+  `./ci.sh --quick --affected`.  Others are `gated`: batches of up to 4 run the fast gate.  A red trunk blocks no lane (what is red
+  on the trunk alone is waived; its fix is a `--priority` lane, never a hand push).  A conflict, a check red by the lane's doing or a revert puts the
   lane in `needs-author` (`./x queue list`, `./x why queue`): fix, rebase, push, and it is retried.  Never amend or
   edit a branch that is in the queue; a follow-up is a new `./x queue add`.
 - **Kill only processes you started.**  Never `pkill -f`; never a gate you do not own.

@@ -32,14 +32,27 @@ master-ci.  Priority lanes batch together, ahead of the others.  master-ci's RED
 bootstrap or charmc-build failure reverts the culprit's merge (gated lanes record theirs).
 
 A conflict outside the generated files (VS Code snapshots, which take a side and are regenerated) sends the lane to
-needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (`BISECT`, one `PROBE` per prefix:
-master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red (a bootstrap red that names failing corpus tests is first attributed with the dev
-charmc: `ATTRIBUTE`, `PROBE dev re-run`, ~2 min a probe; the bootstrap bisect is the fallback; a spot-check red that names failing targets re-runs only those, `PROBE spot re-run`, and after an eviction re-runs them again before resuming, so several culprits go in one pass; the spot checks add up to SPOT_CORPUS_CAP import-closure tests):
-`EVICTED <lane> <stage> <evidence>`, the lane to needs-author, the rest merged again and re-run from the red stage
-(regen always runs again).  A red it cannot pin on a lane (the trunk itself red, a flake, a push or fetch stage)
-waits, with no deadline, for a fixer's push to origin/integ; the batch then starts again from preflight.  With
-EVICT off every red and conflict waits for a fixer.  If master moved during the batch, origin/<trunk> is merged into
-integ and only the spot checks run again before the push.
+needs-author when it conflicts with origin/<trunk>, else back to pending.
+
+A red stage never waits for a person (queue_policy.py holds the decisions as pure functions; run_batch and
+fast_lane.check act on them).  The failing items (spot targets, smoke checks, corpus tests on the dev compiler, a
+preflight check's files, else the stage) are run again on the candidate (`FLAKE` when green), then on origin/<trunk>
+alone, once per trunk commit:
+  - red there the same way: `WAIVED <stage>: ... (TRUNK RED ...)`, the stage counts as green.  A red trunk holds up
+    neither its fix nor other lanes; the fix is a lane (`add --priority`), `./x queue list` shows `trunk red since`.
+  - an infrastructure failure (a timeout, a kill: queue_policy.is_infra) is run again, and when the trunk alone fails
+    the same way the lanes go back to pending for REQUEUE_SECONDS (`INFRA ...`): never a lane's failure.
+  - a failure the trunk does not have: one lane is held (`EVICTED <lane> <stage> (alone on ...)`); several are
+    bisected (`BISECT`, `PROBE` per prefix, at most BISECT_BUDGET seconds) and the culprit evicted, the rest going
+    on from the red stage; with no lane named the batch is split (`SPLIT`: each lane rides alone, where one look
+    at the trunk decides).
+A priority lane added while a batch runs its cheap stages joins it (`PRIORITY ... join the train`); after the gate
+stage has started it rides the next batch.  If the trunk moved during the batch, origin/<trunk> is merged into integ
+and only the spot checks run again before the push; a conflict there merges the batch again.  origin/integ is the
+runner's alone (pushed for `./x why queue`; nobody else pushes it).  While it has nothing to land, the fast path's
+worker checks gated lanes one by one alone on the trunk (PRECHECK: `CHECKED <lane>`, or needs-author with no
+bisect); batches take checked lanes first and never wait for the check.  After a landing fast-forwards the main
+checkout onto new runner code the runner starts itself again between batches (`RUNNER code changed`).
 
 needs-author: the lane is held (needs-author/) until its branch moves, then it is pending again (`RETRY`).  Every
 hold logs `NEEDS-AUTHOR <lane> <CONFLICT|EVICTED|REVERTED|FAST-RED> <details>`, for the coordinator to relay.
@@ -82,9 +95,11 @@ from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import lane_class
 import merge_drivers
 import merge_queue
+import queue_policy as policy
 import seed_step
 import session_trailer
 from lane_class import GATED, LANDS_ALONE
+from queue_policy import Action
 
 IDLE_SECONDS = 1800
 # A batch changing the seed or toolchain pins keeps the full gate; every other batch gets the fast gate (bootstrap
@@ -121,6 +136,10 @@ GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
 
 # A red train bisects its lanes and evicts the culprit; False: every red waits for a fixer.
 EVICT = True
+# The fast path's worker checks each gated lane alone (merge, preflight, its tests) while it has nothing to land: a
+# lane that is red alone is held then, with no bisect, instead of costing a batch its stage (2026-11-26..28: 38
+# evictions and 127 probes for 80 gated lanes).  A batch never waits for it: unchecked lanes ride as before.
+PRECHECK = True
 # A lane that does not merge leaves the batch (set_aside_conflict); False: the batch waits for a fixer's merge.
 CONFLICTS_TO_AUTHOR = True
 
@@ -217,6 +236,8 @@ class Entry:
         self.lane_path: str = data.get("path", "")  # FAST, OPTIMISTIC or GATED; "" for an entry of before the hybrid model
         self.priority: bool = bool(data.get("priority", False))  # `add --priority`: first on its path, alone
         self.held_at: str = data.get("held_at", "")  # needs-author: the lane tip it is held at
+        self.not_before: float = float(data.get("not_before", 0))  # a requeued lane (infrastructure) is not tried before this time
+        self.checked_at: str = data.get("checked_at", "")  # the lane tip that passed the per-lane check (fast_lane.precheck)
         self.revert: str = data.get("revert", "")  # the trunk commit that reverted the lane's last fast landing
         self.ref = f"origin/{self.lane}"
 
@@ -233,6 +254,9 @@ class Entry:
 
     def move(self, kind: str, **extra) -> None:
         target = os.path.join(state(kind), os.path.basename(self.path))
+        old = os.path.basename(os.path.dirname(self.path))
+        if not policy.legal(old, kind):  # never fatal: the runner outlives a bug in its own bookkeeping
+            log(f"NOTE {self.lane}: {old} -> {kind} is not a move of the lane state machine (queue_policy.TRANSITIONS)")
         with entry_lock():
             try:
                 with open(self.path, encoding="utf-8") as f:
@@ -579,6 +603,10 @@ def cmd_list(args: argparse.Namespace) -> int:
             with open(e.path, encoding="utf-8") as f:
                 reason = json.load(f).get("reason", "")
             print(f"needs-author: {e.lane} {reason} (held at {e.held_at[:9]}; pending again once origin/{e.lane} moves)")
+    red = trunk_red()
+    if red:
+        print(f"trunk red since {red['since']}, last at {red['trunk'][:9]} (waived, not blocking; the fix is a --priority lane): "
+              + "; ".join(f"{stage}: {' '.join(items)[:120]}" for stage, items in red["stages"].items()))
     path = os.path.join(queue_dir(), "log")
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
@@ -589,7 +617,9 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def listed(entry: Entry) -> str:
     """A pending lane as `./x queue list` shows it: `lane(fast)`, `lane(gated,priority)`, `lane(?)` unclassified."""
-    return f"{entry.lane}({entry.lane_path or '?'}{',priority' if entry.priority else ''})"
+    marks = "".join(f",{word}" for word, on in (("priority", entry.priority), ("checked", entry.checked_at), ("alone", entry.quiet),
+                                                 ("backed-off", backed_off(entry))) if on)
+    return f"{entry.lane}({entry.lane_path or '?'}{marks})"
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
@@ -686,7 +716,22 @@ def ensure_service() -> None:
     print(f"queue: {SERVICE} running (systemctl --user status {SERVICE}; events: {os.path.join(queue_dir(), 'log')})")
 
 
+def update_checkout(main: str) -> None:
+    """Bring the checkout the unit runs the runner from up to origin/<trunk> (fast-forward only), so that a restart
+    runs the code just landed: 2026-11-28 a restart after a runner fix ran the code of before it, because a push
+    from a worktree leaves this checkout behind.  A checkout off the trunk or with local commits is left alone."""
+    if not fetch_or_log(main, TRUNK):
+        return
+    branch = git(main, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if branch != TRUNK:
+        print(f"queue: {main} is on {branch}, not {TRUNK}: the runner runs its code", file=sys.stderr)
+        return
+    if git(main, "merge", "-q", "--ff-only", ORIGIN_TRUNK).returncode != 0:
+        print(f"queue: {main} cannot fast-forward to {ORIGIN_TRUNK}: the runner runs its code", file=sys.stderr)
+
+
 def cmd_restart(args: argparse.Namespace) -> int:
+    update_checkout(main_checkout())
     install_unit()
     return systemctl("restart", SERVICE).returncode
 
@@ -695,6 +740,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     done = systemctl("status", "--no-pager", "-n", "5", SERVICE)
     print(done.stdout.strip() or done.stderr.strip())
     return 0
+
+
+def cmd_status_page(args: argparse.Namespace) -> int:
+    import queue_status_server
+    return queue_status_server.serve(args.port)
 
 
 EVICT_POLL_SECONDS = 3.0  # how often a running stage looks for a manual eviction request
@@ -940,15 +990,18 @@ class Steps:
         after landing)."""
         return self.gate("bootstrap", "bootstrap")
 
-    def wait_for_push(self, tip: str) -> str:
-        """Wait, with no deadline, until origin/integ is not `tip` (a fixer pushed); its new tip.  (A remote branch
-        has nothing to watch, so this daemon looks every PUSH_POLL seconds; agents use `./x wait` on the log.)"""
+    def wait_for_push(self, tip: str, other_fix=lambda: False) -> str:
+        """Wait, with no deadline, until origin/integ is not `tip` (a fixer pushed; its new tip is returned) or
+        `other_fix()` is true ("" is returned).  (A remote branch has nothing to watch, so this daemon looks every
+        PUSH_POLL seconds; agents use `./x wait` on the log.)"""
         while True:
             time.sleep(PUSH_POLL)
             fetch_or_log(self.worktree, INTEG, delays=())
             new = rev(self.worktree, f"origin/{INTEG}")
             if new and new != tip:
                 return new
+            if other_fix():
+                return ""
 
     def publish(self) -> None:
         """After a landing: build the -O2 compiler of the new master for the agents, in the background, so the next
@@ -1463,24 +1516,47 @@ def start_train(worktree: str, train: list[Entry], steps) -> None:
     log(f"TRAIN {len(train)} lane(s): {' '.join(e.lane for e in train)}")
     steps.begin()
     if merge_train(worktree, train):
-        await_fix(worktree, steps)
+        await_fix(worktree, steps, train)
 
 
 def waiting_path() -> str:
     return os.path.join(queue_dir(), "waiting")
 
 
-def await_fix(worktree: str, steps) -> None:
-    """Wait for a new commit on origin/integ and check it out: the train starts again from preflight.  The tip
-    waited on is kept in `waiting`, so that a runner started again goes on waiting instead of gating it."""
+def await_fix(worktree: str, steps, train: list[Entry] | None = None) -> None:
+    """Wait for a fix and take it: a new commit on origin/integ is checked out; with the train given, a moved
+    origin/<trunk> (a fix landed there directly) merges the train again on it, and a pending priority lane (the
+    trunk fix) joins it.  Each starts the train again from preflight.  (2026-11-28: the train waited on integ alone
+    while the fix sat in pending and then landed on master.)  The tip waited on is kept in `waiting`, so that a
+    runner started again goes on waiting instead of gating it."""
     tip = rev(worktree, "HEAD")
+    trunk = rev(worktree, ORIGIN_TRUNK)
     with open(waiting_path(), "w", encoding="utf-8") as f:
         f.write(tip + "\n")
-    new = steps.wait_for_push(tip)
+    reason = ""
+
+    def other_fix() -> bool:
+        nonlocal reason
+        if train is None:
+            return False
+        if EVICT and pending_priority(worktree):
+            reason = "priority"
+        elif fetch_or_log(worktree, TRUNK, delays=()) and rev(worktree, ORIGIN_TRUNK) != trunk:
+            reason = "trunk"
+        return bool(reason)
+
+    new = steps.wait_for_push(tip, other_fix)
     os.remove(waiting_path())
     fetch_or_log(worktree)
+    if reason == "priority" and join_priority(worktree, train):
+        return
+    if reason == "trunk":
+        log(f"TRUNK MOVED {ORIGIN_TRUNK} {trunk[:9]} -> {rev(worktree, ORIGIN_TRUNK)[:9]}: the train is merged "
+            "again on it and starts again from preflight")
+        merge_train(worktree, train, keep_fixes_of=rev(worktree, f"origin/{INTEG}"))
+        return
     git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
-    log(f"PUSHED origin/{INTEG} {tip[:9]} -> {new[:9]}: the train starts again from preflight")
+    log(f"PUSHED origin/{INTEG} {tip[:9]} -> {short(worktree)}: the train starts again from preflight")
 
 
 def gated_dir() -> str:
@@ -1538,16 +1614,23 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
     A probe of the eviction bisect stops after stage `upto` and publishes nothing.  `resume_at` (after an
     eviction): the stages before it passed with the evicted lane in and are skipped, but regen, which commits the
     generated files of the merged tree, always runs."""
+    if resume_at == LAND:
+        return "", ""
     full = needs_full_gate(worktree)
     log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, smoke, bootstrap'})")
     stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))),
               ("smoke", steps.smoke),
               ("full gate", steps.gate) if full else ("bootstrap", steps.bootstrap_gate))
     names = [name for name, _ in stages]
+    resume_at = names[-1] if resume_at == GATE_STAGE else resume_at
     first = names.index(resume_at) if resume_at in names else 0
     for index, (name, run) in enumerate(stages):
         if index < first and name != "regen":
             continue
+        # A priority lane (a trunk fix, a landing the user wants now) joins the batch while its cheap stages run;
+        # once the gate stage has started it rides the next batch.
+        if publish and EVICT and 0 < index < len(stages) - 1 and not train[0].quiet and join_priority(worktree, train):
+            raise PriorityJoined()
         ok, out = run()
         if not ok:
             return name, out
@@ -1559,11 +1642,12 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
         # the generated files, and the full gate merges a moved origin/<trunk> into HEAD (gate.sh, rebase_auto.sh).
         # Unpublished, that merge made land() take integ for moved by a fixer and start the train again, forever
         # (2026-11-18, 5 green gates of bugs-b after a master push).  A failed push means a fixer did push.
-        if rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree):
+        if rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree, force=EVICT):
             return "push", f"pushing the {name} commit to origin/{INTEG} failed: someone pushed meanwhile"
         if name == "full gate":  # only a full gate: master-ci skips the run of a by-gate tree, a fast-gated one needs its run
             record_gated(worktree, out)
         log(f"PASS {name} at {short(worktree)}")
+        clear_trunk_red(name)
     return "", ""
 
 
@@ -1573,7 +1657,7 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
     while True:
         if not fetch_or_log(worktree):
             return "fetch", "git fetch origin failed: cannot tell whether master or integ moved"
-        if rev(worktree, f"origin/{INTEG}") != rev(worktree, "HEAD"):
+        if not EVICT and rev(worktree, f"origin/{INTEG}") != rev(worktree, "HEAD"):
             return "moved", f"origin/{INTEG} moved during the train"
         with push_lock():
             pushed = git(worktree, "push", "-q", "origin", f"HEAD:{TRUNK}")
@@ -1598,7 +1682,7 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
             ok, out = steps.regen()  # the generated files took one side
             if not ok:
                 return "regen", out
-        if not push_integ(worktree):
+        if not push_integ(worktree, force=EVICT) and not EVICT:
             continue  # someone pushed to integ meanwhile: the next look sees it
         ok, out = steps.spot(spot_tests(worktree, train))
         if not ok:
@@ -1753,12 +1837,14 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
 
 
 def attribute_by_rerun(worktree: str, steps, train: list[Entry], stage: str, what: str, rerun, probe, unpinned: str,
-                       fallback: str, red: bool = False, rerun_decides: bool = False):
+                       fallback: str, red: bool = False, rerun_decides: bool = False, trunk_decides: bool = False):
     """A red stage whose failing tests are named: re-run just those (`rerun()` -> (ok, out)) on the train, then in
     find_culprit's bisect with `probe(lanes)`.  The culprit (with its partner and evidence), or None (green on the
     train, master red, a flake): the caller bisects with `fallback` probes.  `red`: the caller has just seen the
     re-run red on the train.  `rerun_decides` (the spot checks): a re-run green on the train raises StageFlake, one red
-    on master alone raises TrunkRed, instead of bisecting with `fallback` probes.  HEAD is left on origin/integ."""
+    on master alone raises TrunkRed, instead of bisecting with `fallback` probes.  `trunk_decides`: TrunkRed even when
+    the re-run is capped: the fallback bisect then blames whichever lane lists the master-red test (2026-11-28: 90 min
+    of spot probes pinned test_overview, red on master, on masterci-fix-dd36).  HEAD is left on origin/integ."""
     log(f"ATTRIBUTE {stage} red: re-running {what} on the train")
     found = None
     if not red and rerun()[0]:
@@ -1767,7 +1853,7 @@ def attribute_by_rerun(worktree: str, steps, train: list[Entry], stage: str, wha
         log(f"ATTRIBUTE {unpinned} does not pin it (green on the train): bisecting with {fallback} probes")
     else:
         def trunk_red(evidence):
-            if rerun_decides:
+            if rerun_decides or trunk_decides:
                 raise TrunkRed(failure_lines(evidence))
         found = find_culprit(worktree, steps, train, stage, probe, on_trunk_red=trunk_red)
         if found is None:
@@ -1793,7 +1879,7 @@ def attribute_spot(worktree: str, steps, train: list[Entry], runs: list[list[str
     return attribute_by_rerun(worktree, steps, train, "spot checks", f"{len(targets)} target(s): {' '.join(targets)}",
                               lambda: steps.spot_rerun(runs), lambda lanes: probe_spot(worktree, steps, lanes, runs),
                               "spot re-run", "spot", red,
-                              rerun_decides=not red and not getattr(runs, "capped", False))
+                              rerun_decides=not red and not getattr(runs, "capped", False), trunk_decides=not red)
 
 
 def lane_files(worktree: str, train: list[Entry]) -> dict[str, set[str]]:
@@ -1995,59 +2081,312 @@ def evict_spot_culprits(worktree: str, steps, train: list[Entry], runs: list[lis
         evict_lane(worktree, steps, train, "spot checks", f"(re-run: {' '.join(spot_target_names(runs))}) ", found, old_integ)
 
 
-def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str) -> bool:
-    """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
-    rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
-    if stage in UNPINNABLE_STAGES:
+class PriorityJoined(Exception):
+    """A red trunk held the train and pending priority lanes (the trunk fix) were merged into it: start again."""
+
+
+def pending_priority(worktree: str) -> list[Entry]:
+    """The pending gated priority lanes that are not held: the likely fix of a red trunk."""
+    return [e for e in pending() if e.priority and e.lane_path not in LANDS_ALONE and not held(worktree, e)]
+
+
+def join_priority(worktree: str, train: list[Entry]) -> bool:
+    """The train is red because the trunk is: merge the pending gated priority lanes (the trunk fix, 2026-11-28:
+    masterci-fix-e5d2 sat in pending behind the train it would have turned green) into the train and publish it.
+    False when no such lane is pending: the train waits for a fixer as before."""
+    joining = pending_priority(worktree)
+    if not joining:
         return False
-    steps.keep_red_logs(short(worktree))
-    # Each probe runs the stages up to the red one (a full gate each for a red gate): say so, or the batch looks
-    # stuck, its gate restarting for no reason, for hours (2026-11-25).
-    log(f"BISECT {stage} red at {short(worktree)} ({failure_lines(out)}): probing {len(train)} lane(s), "
-        f"each probe up to the {stage} (./x why {QUEUE_LANE})")
-    old_integ = rev(worktree, f"origin/{INTEG}")
-    spot_runs = spot_failures(out, worktree) if stage == "spot checks" else []
-    smoke_checks = smoke_failures(out) if stage == "smoke" else []
-    found, how = None, ""
-    if spot_runs:
-        try:
-            found = attribute_spot(worktree, steps, train, spot_runs)
-        except TrunkRed as red:
-            git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
-            log(f"MASTER RED {' '.join(spot_target_names(spot_runs))} fail on {ORIGIN_TRUNK} without the train"
-                f" ({red}): no bisect, waiting for a trunk fix")
-            return False
-        how = f"(re-run: {' '.join(spot_target_names(spot_runs))}) "
-    elif smoke_checks:
-        log(f"ATTRIBUTE smoke red: probing {' '.join(smoke_checks)} on the dev compiler")
-        found = find_culprit(worktree, steps, train, stage, lambda lanes: probe_smoke(worktree, steps, lanes, smoke_checks))
-        how = f"(smoke: {' '.join(smoke_checks)}) "
-    else:
-        found = attribute_with_dev(worktree, steps, train, stage, out)
-        how = f"(dev re-run: {' '.join(bootstrap_failures(out))}) "
-    failure = preflight_failure(out) if stage == "preflight" else None
-    if not found:
-        how = ""
-        if failure and failure.check:
-            touched = lane_files(worktree, train)
-            found = attribute_by_file(worktree, train, out, touched)
-            if found:
-                how = f"(file: {' '.join(failure.files or failure.commits)}) "
-            else:  # one probed check instead of a full preflight; the train's compiler judges fmt unless a lane changes it
-                only = "lint" if failure.check in ("style-lint", "ratchet") else failure.check
-                reuse = failure.check == "fmt" and not touches(set().union(*touched.values()), FORMATTER_PATHS)
-                log(f"ATTRIBUTE preflight[{only}] bisecting with preflight --only {only}")
-                found = find_culprit(worktree, steps, train, stage,
-                                     lambda lanes: probe_preflight(worktree, steps, lanes, only, reuse))
-        else:
-            found = find_culprit(worktree, steps, train, stage)
-    if found is None:
-        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
-        return False
-    evict_lane(worktree, steps, train, stage, how, found, old_integ)
-    if spot_runs and how.startswith("(re-run"):
-        evict_spot_culprits(worktree, steps, train, spot_runs, found[0], old_integ)
+    for e in joining:
+        e.move("train")
+    train.extend(joining)
+    log(f"PRIORITY {' '.join(e.lane for e in joining)} join the train: the trunk is red and they may fix it")
+    merge_train(worktree, train, keep_fixes_of=rev(worktree, f"origin/{INTEG}"))
     return True
+
+
+LAND = "land"  # run_stages' resume point after the last stage: nothing left but the push
+BISECT_BUDGET = 2700  # seconds of probes one red stage may cost the batch before it is split instead
+LAND_RETRY_SECONDS = 60  # between tries of a landing the network or the remote refused
+TRUNK_RED_FILE = "trunk-red.json"  # under the queue directory: the stages waived because the trunk is red, for list and the status page
+BASE_VERDICTS: dict[tuple, tuple[bool, str]] = {}  # (trunk sha, stage, failing items) -> the items' probe on the trunk alone
+
+
+class BisectBudget(Exception):
+    """The probes of one red stage have cost BISECT_BUDGET: the batch is split instead."""
+
+
+class RedKit(NamedTuple):
+    """How one red stage is examined: what failed, and how to ask again."""
+    items: frozenset  # the failing targets, checks or files; {stage} when the output names none
+    rerun: object  # () -> (ok, out): the items again on HEAD; None when only the stage itself can tell
+    probe: object  # (lanes) -> (red, out): the items on origin/<trunk> plus `lanes`
+    items_of: object  # (a probe's output) -> the items it names as failing
+    how: str  # for the EVICTED line
+    what: str = ""  # the items as the ATTRIBUTE and FLAKE lines name them
+
+
+def stage_kit(worktree: str, steps, train: list[Entry], stage: str, whole=None) -> RedKit:
+    """The kit of a red stage that names nothing: the stage itself is the probe (`whole(lanes)`, else the batch's
+    stages up to it)."""
+    return RedKit(frozenset([stage]), None, whole or (lambda lanes: probe_red(worktree, steps, lanes, stage)),
+                  lambda text: frozenset([stage]), "")
+
+
+def red_kit(worktree: str, steps, train: list[Entry], stage: str, out: str, whole=None) -> RedKit:
+    """The cheapest exact way to ask about the red `stage` again: its failing spot targets, smoke checks, corpus
+    tests (on the dev compiler) or preflight check; else the stage itself."""
+    runs = spot_failures(out, worktree) if stage == "spot checks" else []
+    if runs:
+        names = spot_target_names(runs)
+        return RedKit(frozenset(names), lambda: steps.spot_rerun(runs), lambda lanes: probe_spot(worktree, steps, lanes, runs),
+                      lambda text: frozenset(spot_target_names(spot_failures(text, worktree))), f"(re-run: {' '.join(names)}) ",
+                      f"{len(names)} target(s): {' '.join(names)}")
+    checks = smoke_failures(out) if stage == "smoke" else []
+    if checks:
+        return RedKit(frozenset(checks), None, lambda lanes: probe_smoke(worktree, steps, lanes, checks),
+                      lambda text: frozenset(smoke_failures(text)), f"(smoke: {' '.join(checks)}) ")
+    names = bootstrap_failures(out) if stage == "bootstrap" else []
+    if names:
+        return RedKit(frozenset(names), lambda: steps.dev_rerun(names), lambda lanes: probe_dev(worktree, steps, lanes, names),
+                      lambda text: frozenset(bootstrap_failures(text)), f"(dev re-run: {' '.join(names)}) ",
+                      f"{len(names)} failing test(s) with the dev compiler")
+    failure = preflight_failure(out) if stage == "preflight" else None
+    if failure and failure.check:
+        only = "lint" if failure.check in ("style-lint", "ratchet") else failure.check
+        touched = set().union(*lane_files(worktree, train).values())
+        reuse = failure.check == "fmt" and not touches(touched, FORMATTER_PATHS)  # the batch's compiler judges fmt
+        def named(text: str) -> frozenset:
+            found = preflight_failure(text)
+            return frozenset(found.files or found.commits) or frozenset([failure.check])
+        return RedKit(named(out), None, lambda lanes: probe_preflight(worktree, steps, lanes, only, reuse), named,
+                      f"(preflight[{only}]) ")
+    return stage_kit(worktree, steps, train, stage, whole)
+
+
+def base_verdict(worktree: str, stage: str, kit: RedKit) -> tuple[bool, str]:
+    """The kit's items on origin/<trunk> alone: (red, output), remembered per trunk commit (a red trunk is asked
+    once per stage, not once per batch); an infrastructure failure is not remembered."""
+    key = (rev(worktree, ORIGIN_TRUNK), stage, kit.items)
+    if key not in BASE_VERDICTS:
+        verdict = kit.probe([])
+        if policy.is_infra(verdict[1]):
+            return verdict
+        BASE_VERDICTS[key] = verdict
+    return BASE_VERDICTS[key]
+
+
+def bisect(worktree: str, steps, train: list[Entry], stage: str, out: str, kit: RedKit, base_items: frozenset):
+    """find_culprit's answer for a failure the trunk alone does not have (the caller has probed it): by the file a
+    preflight check names when one lane touched it, else by probing prefixes of the batch, red meaning "fails
+    something the trunk does not".  (answer, how it was found for the EVICTED line); the answer is None when no lane
+    is named or the probes cost more than BISECT_BUDGET."""
+    log(f"BISECT {stage} red at {short(worktree)} ({failure_lines(out)}): probing {len(train)} lane(s) "
+        f"(./x why {QUEUE_LANE})")
+    if kit.how.startswith("(preflight"):
+        found = attribute_by_file(worktree, train, out, lane_files(worktree, train))
+        if found:
+            failure = preflight_failure(out)
+            return found, f"(file: {' '.join(failure.files or failure.commits)}) "
+    deadline = time.monotonic() + BISECT_BUDGET
+
+    def probe(lanes):
+        if not lanes:
+            return False, ""  # the trunk alone was asked first (queue_policy invariant 2)
+        if time.monotonic() > deadline:
+            raise BisectBudget()
+        red, text = kit.probe(lanes)
+        return red and (not base_items or bool(kit.items_of(text) - base_items)), text
+
+    try:
+        return find_culprit(worktree, steps, train, stage, probe), kit.how
+    except BisectBudget:
+        log(f"BISECT of {stage} stopped after {BISECT_BUDGET} s of probes")
+        return None, ""
+
+
+def settle_red(worktree: str, steps, train: list[Entry], stage: str, out: str, rerun_stage, whole=None):
+    """Take a red stage of the candidate on HEAD to queue_policy's verdict: (action, the Red it rests on, the
+    bisect's answer or None, the kit, with `how` saying how the culprit was found).  HEAD is back on the candidate afterwards.  `rerun_stage()` -> (ok, out)
+    runs the whole stage again (an infrastructure failure); `whole(lanes)` -> (red, out) probes a stage that names
+    nothing (the fast path's stages; default: the batch's)."""
+    head = rev(worktree, "HEAD")
+    kit = red_kit(worktree, steps, train, stage, out, whole)
+    found = None
+
+    def do(action: str, red: policy.Red) -> policy.Red:
+        nonlocal kit, found
+        if action == Action.RETRY:
+            log(f"INFRA {stage} at {short(worktree)}: {failure_lines(out, 2)}; not a lane's failure, running it again")
+            ok, text = rerun_stage()
+            if ok:
+                return red._replace(infra=False, rerun_red=False, tries=red.tries + 1)
+            kit = red_kit(worktree, steps, train, stage, text, whole)
+            return red._replace(items=kit.items, infra=policy.is_infra(text), tries=red.tries + 1, can_rerun=kit.rerun is not None)
+        if action == Action.RERUN:
+            log(f"ATTRIBUTE {stage} red: re-running {kit.what[:300]} on the train")
+            ok, text = kit.rerun()
+            if ok and stage == "bootstrap":  # the dev compiler does not show it: only the stage itself can tell
+                kit = stage_kit(worktree, steps, train, stage, whole)
+                return red._replace(items=kit.items, can_rerun=False)
+            return red._replace(rerun_red=not ok)
+        if action == Action.PROBE_BASE:
+            base_red, text = base_verdict(worktree, stage, kit)
+            git(worktree, "reset", "-q", "--hard", head)
+            # a base that is red without naming anything (it does not build) fails everything the candidate fails
+            return red._replace(base_red=base_red, base_infra=policy.is_infra(text),
+                                base_items=(kit.items_of(text) or kit.items) if base_red else frozenset())
+        found, how = bisect(worktree, steps, train, stage, out, kit, red.base_items)
+        kit = kit._replace(how=how)
+        git(worktree, "reset", "-q", "--hard", head)
+        return red._replace(culprit=found is not None)
+
+    first = policy.Red(len(train), kit.items, infra=policy.is_infra(out), can_rerun=kit.rerun is not None)
+    action, red = policy.settle(first, do)
+    git(worktree, "reset", "-q", "--hard", head)
+    return action, red, found, kit
+
+
+def note_trunk_red(worktree: str, stage: str, red: policy.Red) -> None:
+    """Log a waived stage and record it for `./x queue list` and the status page: the trunk needs a fix lane
+    (`./x queue add <fix> --priority`), which this queue lands like any other."""
+    trunk = rev(worktree, ORIGIN_TRUNK)
+    items = " ".join(sorted(red.base_items))[:300]
+    log(f"WAIVED {stage}: {items} red on {ORIGIN_TRUNK} {trunk[:9]} without the candidate (TRUNK RED: its fix is a "
+        "lane, ./x queue add <branch> --priority)")
+    path = os.path.join(queue_dir(), TRUNK_RED_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    known = {"trunk": trunk, "since": known.get("since") or now(), "stages": {**known.get("stages", {}), stage: sorted(red.base_items)}}
+    write_entry(path, known)
+
+
+def trunk_red() -> dict:
+    """The stages waived because the trunk is red, {} when none: {"trunk" (the last commit seen red), "since",
+    "stages": {stage: items}}.  A stage leaves when a batch passes it unwaived, all of them on master-ci's GREEN."""
+    try:
+        with open(os.path.join(queue_dir(), TRUNK_RED_FILE), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def clear_trunk_red(stage: str = "") -> None:
+    """`stage` (default: every stage) is green on the trunk again."""
+    known = trunk_red()
+    stages = {name: items for name, items in known.get("stages", {}).items() if stage and name != stage}
+    if stages:
+        write_entry(os.path.join(queue_dir(), TRUNK_RED_FILE), {**known, "stages": stages})
+    elif known:
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(queue_dir(), TRUNK_RED_FILE))
+
+
+def stage_after(stage: str) -> str:
+    """Where a batch goes on when `stage` counts as green."""
+    order = ("preflight", "regen", "spot checks", "smoke", GATE_STAGE)
+    return order[order.index(stage) + 1] if stage in order[:-1] else LAND
+
+
+GATE_STAGE = "gate"  # run_stages' resume point for the batch's last stage, bootstrap or the full gate
+
+
+def back_to_pending(train: list[Entry], **changes) -> None:
+    for e in train:
+        e.move("pending", **changes)
+    del train[:]
+
+
+def run_batch(worktree: str, train: list[Entry], steps, pause=time.sleep) -> None:
+    """Take the batch on HEAD through its stages until every lane of it has landed or left it.  Nothing here waits
+    for a person: a red stage is settled by queue_policy (flake, waived for a red trunk, culprit evicted, batch
+    split, lane held), a conflict with a moved trunk merges the batch again, a refused push is tried again."""
+    started = time.time()
+    resume_at = ""
+    formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on the candidate
+    tried: dict[str, set[str]] = {"fmt": set(), "ratchet": set(), "style": set()}  # trees each auto-fix has run on
+    while train:
+        if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
+            resume_at = ""
+            continue
+        if unmerged(worktree, train):  # the candidate lost a lane (a foreign push to integ): build it again
+            merge_train(worktree, train)
+            resume_at = ""
+            continue
+        def rerun_stage() -> tuple[bool, str]:
+            red_stage, text = run_stages(worktree, steps, train, upto=stage, publish=False, resume_at=stage)
+            return not red_stage, text
+
+        try:
+            stage, out = run_stages(worktree, steps, train, resume_at=resume_at)
+            landing = not stage  # every stage is green: what is red from here on is the landing's
+            if landing:
+                stage, out = land(worktree, steps, train)
+                if not stage:
+                    break
+            if stage in ("fetch", "push"):
+                log(f"NOTE landing: {last_lines(out, 2)}; trying again in {LAND_RETRY_SECONDS} s")
+                pause(LAND_RETRY_SECONDS)
+                resume_at = LAND
+                continue
+            if stage == "conflict":  # the trunk moved and no longer merges with the batch: the lanes that conflict leave
+                log(f"{out}: the batch is merged again on {ORIGIN_TRUNK}")
+                merge_train(worktree, train)
+                resume_at = ""
+                continue
+            if stage == "preflight":
+                done = autofmt(worktree, steps, train, out, tried["fmt"])
+                for lane, files in done.items():
+                    formatted[lane] = formatted.get(lane, []) + files
+                if done or autoratchet(worktree, steps, train, out, tried["ratchet"]) or autostyle(worktree, steps, train, out, tried["style"]):
+                    resume_at = ""
+                    continue
+            steps.keep_red_logs(short(worktree))
+            old_integ = rev(worktree, "HEAD")
+            action, red, found, kit = settle_red(worktree, steps, train, stage, out, rerun_stage)
+        except PriorityJoined:  # the batch holds a priority lane now: every stage again
+            resume_at = ""
+            continue
+        except EvictionRequested:
+            log("ABANDONED the stage in flight: a lane is evicted by hand")
+            resume_at = ""
+            continue
+        if action == Action.FLAKE:
+            resume_at = LAND if landing else stage_after(stage)
+            log(f"FLAKE {kit.what or stage}: green on the train when run again; continuing at the "
+                f"{'landing' if resume_at == LAND else 'smoke stage' if resume_at == 'smoke' else resume_at}")
+        elif action == Action.WAIVE:
+            note_trunk_red(worktree, stage, red)
+            resume_at = LAND if landing else stage_after(stage)
+        elif action == Action.REQUEUE:
+            log(f"INFRA {stage} fails on {ORIGIN_TRUNK} alone for infrastructure too ({failure_lines(out, 2)}): "
+                f"{' '.join(e.lane for e in train)} pending again, tried in {policy.REQUEUE_SECONDS} s")
+            back_to_pending(train, not_before=time.time() + policy.REQUEUE_SECONDS)
+        elif action == Action.EVICT:
+            evict_lane(worktree, steps, train, stage, kit.how, found, old_integ)
+            if stage == "spot checks" and kit.rerun is not None and train:
+                evict_spot_culprits(worktree, steps, train, spot_failures(out, worktree), found[0], old_integ)
+            resume_at = stage
+        elif action == Action.SPLIT:
+            log(f"SPLIT {' '.join(e.lane for e in train)}: {stage} red ({failure_lines(out)}), green on "
+                f"{ORIGIN_TRUNK} alone and no lane named; each rides alone")
+            back_to_pending(train, quiet=True)
+        else:  # Action.HOLD: one lane, a failure the trunk alone does not have
+            lane = train.pop()
+            logs = steps.archive_eviction(lane.lane)
+            new = " ".join(sorted(red.new_items))[:300]
+            log(f"EVICTED {lane.lane} {stage} {kit.how}(alone on {ORIGIN_TRUNK}; fails {new}) {failure_lines(out)} (logs: ./x why {logs})")
+            hold_for_author(lane, "EVICTED", f"{stage} (logs: ./x why {logs})", worktree, evicted_stage=stage)
+    if not train:
+        return
+    head = short(worktree)
+    for e in train:
+        extra = {"autofmt": formatted[e.lane]} if e.lane in formatted else {}  # shown by `./x queue list`
+        e.move("landed", commit=head, merge=merge_of(worktree, e), **extra)
+    log(f"LANDED {' '.join(e.lane for e in train)} at {head} ({int(time.time() - started)} s)")
 
 
 def held(worktree: str, entry: Entry) -> bool:
@@ -2071,8 +2410,10 @@ def unmerged(worktree: str, train: list[Entry]) -> list[str]:
 
 
 def run_train(worktree: str, train: list[Entry], steps) -> None:
-    """Take the train on origin/integ through its stages, waiting for a fixer after each red one, until it lands.
-    Every pass first checks that integ holds every lane of the train: no stage runs, and nothing lands, without one."""
+    """The batch through its stages (run_batch).  With EVICT off (the integration train of before the hybrid model,
+    kept for its tests): every red waits for a fixer's push to origin/integ."""
+    if EVICT:
+        return run_batch(worktree, train, steps)
     started = time.time()
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
     formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on integ
@@ -2089,7 +2430,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         if missing:
             log(f"CONFLICT {' '.join(missing)}: not merged into origin/{INTEG} (a fixer merges "
                 f"{' '.join('origin/' + lane for lane in missing)} into origin/{INTEG} and pushes)")
-            await_fix(worktree, steps)
+            await_fix(worktree, steps, train)
             continue
         try:
             stage, out = run_stages(worktree, steps, train, resume_at=resume_at)
@@ -2107,11 +2448,14 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                 continue
             if stage == "preflight" and EVICT and autostyle(worktree, steps, train, out, style_tried):
                 continue
-            evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
+            evicted = False
         except StageFlake as flake:  # the failing targets pass again: the spot stage counts as green
             git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
             log(f"FLAKE {flake}: green on the train when run again; continuing at the smoke stage")
             resume_at = "smoke"
+            continue
+        except PriorityJoined:  # the train holds the trunk fix now: every stage again, from preflight
+            resume_at = ""
             continue
         except EvictionRequested:  # the stage (or a bisect probe) was killed: the loop's top evicts, merges, restarts
             log("ABANDONED the stage in flight: a lane is evicted by hand")
@@ -2131,9 +2475,13 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         else:
             log(f"RED {stage} at {short(worktree)} (./x why {QUEUE_LANE}): {failure_lines(out)}; "
                 f"a fixer pushes the fix to origin/{INTEG}")
+            # Not pinned on a lane (a red trunk, master-ci RED): a pending priority lane is likely the fix.
+            if EVICT and join_priority(worktree, train):
+                resume_at = ""
+                continue
         if evict_requests():  # do not wait for a fixer: the loop's top evicts first
             continue
-        await_fix(worktree, steps)
+        await_fix(worktree, steps, train)
     head = short(worktree)
     for e in train:
         extra = {"autofmt": formatted[e.lane]} if e.lane in formatted else {}  # shown by `./x queue list`
@@ -2190,6 +2538,11 @@ def clashes_with(worktree: str):
     return clash
 
 
+def backed_off(e: Entry) -> bool:
+    """A lane requeued after an infrastructure failure, before its time."""
+    return e.not_before > time.time()
+
+
 def premerge_check(worktree: str, e: Entry) -> bool:
     """Test-merge a pending lane with origin/<trunk> before it is picked (git merge-tree, no worktree).  A lane
     that conflicts goes to needs-author now (False) so the batch fills with lanes that merge; clashes the train
@@ -2215,17 +2568,24 @@ def next_train(worktree: str, steps) -> list[Entry]:
     if train and integ and git(worktree, "merge-base", "--is-ancestor", integ, ORIGIN_TRUNK).returncode != 0:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
         log(f"RESUMED train {' '.join(e.lane for e in train)} at {short(worktree)}")
+        if EVICT:  # nothing waits for a fixer: a `waiting` mark of an older runner is dropped, the batch runs again
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(waiting_path())
+            return train
         with contextlib.suppress(FileNotFoundError), open(waiting_path(), encoding="utf-8") as f:
             if f.read().strip() == integ:
-                await_fix(worktree, steps)
+                await_fix(worktree, steps, train)
         return train
     waiting = []
     for e in pending():
         if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
             e.move("landed", commit="already on master")  # landed some other way since it was queued
             log(f"LANDED {e.lane} (already on master)")
+        elif backed_off(e):
+            continue
         elif not held(worktree, e) and (not CONFLICTS_TO_AUTHOR or premerge_check(worktree, e)):
             waiting.append(e)
+    waiting.sort(key=lambda e: e.checked_at != rev(worktree, e.ref))  # stable: the lanes whose own check passed first
     train += pick_batch(waiting, clashes_with(worktree))
     if train:
         start_train(worktree, train, steps)
@@ -2276,7 +2636,9 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     steps = steps or Steps(worktree)
     fast_steps = fast_steps or Steps(fast_worktree, fast_lane.FAST_LANE)
     pause = wait or wait_for_work
-    log(f"RUNNER started pid={os.getpid()} worktree={worktree}")
+    code = git(main, "rev-parse", "--short=9", "HEAD").stdout.strip()  # the commit its code is (update_checkout)
+    stamp = code_stamp(main)
+    log(f"RUNNER started pid={os.getpid()} worktree={worktree} code={code}")
     if fetch_or_log(worktree):
         migrate(worktree)
     if args.forever:
@@ -2291,6 +2653,11 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
             continue
         if not args.forever and fast_lane.run_pass(fast_worktree, fast_steps, main):
             idle_since = time.time()
+        if args.forever and code_stamp(main) != stamp and fast_lane.BUSY.acquire(blocking=False):
+            # after_landing fast-forwarded the checkout onto new runner code: run it, between batches, without
+            # anyone restarting the service (2026-11-28: fixes sat unused behind a runner of the old code)
+            log(f"RUNNER code changed ({stamp[:9]} -> {code_stamp(main)[:9]}): starting again on it")
+            os.execvp(sys.orig_argv[0], sys.orig_argv)
         train = next_train(worktree, steps)
         if train:
             run_train(worktree, train, steps)
@@ -2306,6 +2673,11 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
         pause(min(60.0, args.idle) if args.idle else 60.0)
     log("RUNNER idle, exiting")
     return 0
+
+
+def code_stamp(main: str) -> str:
+    """The tree of the runner's code in the main checkout: when it changes, the runner starts itself again."""
+    return git(main, "rev-parse", "HEAD:tools/coord").stdout.strip()
 
 
 def wait_for_work(seconds: float) -> None:
@@ -2352,6 +2724,9 @@ def build_parser() -> argparse.ArgumentParser:
     ed.set_defaults(run=cmd_edit)
     sub.add_parser("restart", help="install the unit if needed and restart charmi-queue.service").set_defaults(run=cmd_restart)
     sub.add_parser("status", help="systemctl --user status of charmi-queue.service").set_defaults(run=cmd_status)
+    sp = sub.add_parser("status-page", help="serve the read-only HTML/JSON queue status page on 127.0.0.1")
+    sp.add_argument("--port", type=int, default=8890)
+    sp.set_defaults(run=cmd_status_page)
     ls = sub.add_parser("list", help="the runner's state, the train, the pending lanes and the last events")
     ls.add_argument("-n", type=int, default=12)
     ls.set_defaults(run=cmd_list)

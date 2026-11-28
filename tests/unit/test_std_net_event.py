@@ -110,6 +110,17 @@ class CompileTests(unittest.TestCase):
         r = charmc(["check", net, "--stdlib", lib])
         self.assertNotEqual(r.returncode, 0)
 
+    def test_sync_program_does_not_load_fiber(self):
+        # std.sync must not import std.fiber (the actor lives in std.sync.actor, imported by its users).
+        lib = os.path.join(self.tmp.name, "std")
+        shutil.copytree(os.path.join(REPO, "std"), lib)
+        for name in ("fiber.charmi", "sync/actor.charmi"):
+            with open(os.path.join(lib, name), "w", encoding="utf-8") as f:
+                f.write("this does not parse (\n")
+        src = self.write("usesync.charmi", "import std.sync.Mutex\npub fn main(env: Env) void { env.finish() }\n")
+        r = charmc(["check", src, "--stdlib", lib])
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_os_facts_behind_the_seam(self):
         # 6h swaps the backend without touching a `pub` signature.
         def functions_using(path: str, pattern: str) -> set[str]:

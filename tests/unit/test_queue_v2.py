@@ -1,0 +1,180 @@
+"""The landing queue end to end on real git repositories (test_queue_runner's QueueRepo and stand-in stages): the
+runner acting on queue_policy.  Each test is a way the queue stopped on 2026-11-28; none of them may wait."""
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+# by its package name: a second copy of the module would load a second queue_runner, and patches would miss one
+import tests.unit.test_queue_runner as base  # noqa: E402
+from tests.unit.test_queue_runner import fast_lane, git, lane_class, qr  # noqa: E402
+
+
+class NeverWaits(base.QueueRepo):
+    def setUp(self):
+        super().setUp()
+        self.set_evict(True)
+        qr.BASE_VERDICTS.clear()
+
+    def drain(self):
+        """Run the queue until it has nothing to do; no stage may have waited for a fixer."""
+        self.assertEqual(self.run_queue(), 0)
+        self.assertNotIn("wait", self.steps.calls + self.fast_steps.calls)
+
+    def red_master(self, name="spotr-T"):
+        self.commit("master", name, "x", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+
+
+class RedTrunkTest(NeverWaits, unittest.TestCase):
+    def test_lanes_land_on_a_red_trunk_and_nobody_is_blamed_for_its_test(self):
+        self.red_master()
+        self.commit("a", "a.txt", "a\n")
+        self.commit("b", "b.txt", "b\n")
+        self.add("a")
+        self.add("b")
+        self.drain()
+        self.assertEqual((self.lanes("landed"), self.lanes(qr.NEEDS_AUTHOR)), (["a", "b"], []))
+        self.assertRegex(self.events(), r" WAIVED spot checks: run/T.charmi red on origin/master \w+ without the candidate")
+        self.assertNotIn(" EVICTED ", self.events())
+        self.assertEqual(self.events().count(" PROBE spot re-run on master + nothing"), 1)  # asked once, no bisect
+        with base.contextlib.redirect_stdout(base.io.StringIO()) as out:
+            qr.main(["list"])
+        self.assertIn("trunk red since", out.getvalue())
+
+    def test_the_fix_of_a_red_trunk_is_a_lane_and_lands_like_one(self):
+        self.red_master()
+        git(self.main, "checkout", "-q", "-B", "fix", "master")
+        git(self.main, "rm", "-q", "spotr-T")
+        git(self.main, "commit", "-q", "-m", "fix: T")
+        git(self.main, "push", "-q", "-f", "origin", "fix")
+        git(self.main, "checkout", "-q", "master")
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        self.add("fix", "", "--priority")
+        self.drain()
+        self.assertEqual(self.lanes("landed"), ["a", "fix"])
+        self.assertNotIn("spotr-T", self.master_files())
+        self.assertLess(self.events().index(" LANDED fix"), self.events().index(" LANDED a"))  # the priority lane first
+
+    def test_a_lane_that_adds_a_failure_to_a_red_trunk_is_evicted_and_the_rest_land(self):
+        self.red_master()
+        self.commit("a", "a.txt", "a\n")
+        self.commit("c", "spotr-C", "x")
+        self.add("a")
+        self.add("c")
+        self.drain()
+        self.assertEqual((self.lanes("landed"), self.lanes(qr.NEEDS_AUTHOR)), (["a"], ["c"]))
+        self.assertRegex(self.events(), r" EVICTED c spot checks ")
+
+    def test_a_fast_lane_lands_on_a_trunk_whose_preflight_is_red(self):
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
+        self.red_master("lint-bad")
+        self.commit("docs", "docs.txt", "d\n")
+        self.add("docs")
+        self.drain()
+        self.assertEqual((self.lanes("landed"), self.lanes(qr.NEEDS_AUTHOR)), (["docs"], []))
+        self.assertIn(" WAIVED preflight: ", self.events())
+        self.assertIn("preflight", qr.trunk_red()["stages"])
+        qr.clear_trunk_red("preflight")  # a batch passed it unwaived, or master-ci turned GREEN
+        self.assertEqual(qr.trunk_red(), {})
+
+
+class InfrastructureTest(NeverWaits, unittest.TestCase):
+    def test_a_preflight_timeout_under_load_leaves_the_fast_lane_pending(self):
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
+        self.fast_steps.preflight = lambda only=None, train_charmc=False: (False, "x preflight: no result in 900 s")
+        self.commit("docs", "docs.txt", "d\n")
+        self.add("docs")
+        self.assertEqual(self.run_queue(once=True), 0)
+        self.assertEqual((self.lanes("pending"), self.lanes(qr.NEEDS_AUTHOR)), (["docs"], []))
+        self.assertRegex(self.events(), r" INFRA docs preflight: .*not the lane's failure")
+        self.assertTrue(qr.backed_off(qr.pending()[0]))
+
+    def test_a_batch_whose_stage_times_out_on_the_trunk_too_goes_back_to_pending(self):
+        self.steps.gate = lambda call="gate": (False, "gate.sh bootstrap: no result in 7200 s")
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        self.assertEqual(self.run_queue(once=True), 0)
+        self.assertEqual((self.lanes("pending"), self.lanes(qr.NEEDS_AUTHOR), self.lanes("train")), (["a"], [], []))
+        self.assertIn(" INFRA bootstrap fails on origin/master alone for infrastructure too", self.events())
+
+
+class BatchTest(NeverWaits, unittest.TestCase):
+    def test_a_red_no_probe_reproduces_splits_the_batch_and_each_lane_lands_alone(self):
+        reds = iter([True])
+        real = self.steps.gate
+        self.steps.gate = lambda call="gate": (False, "stage2 != stage3") if next(reds, False) else real(call)
+        self.commit("a", "a.txt", "a\n")
+        self.commit("b", "b.txt", "b\n")
+        self.add("a")
+        self.add("b")
+        self.drain()
+        self.assertIn(" SPLIT a b: bootstrap red", self.events())
+        self.assertEqual(self.lanes("landed"), ["a", "b"])
+        self.assertEqual(self.events().count(" TRAIN 1 lane(s)"), 2)
+
+    def test_one_lane_red_alone_is_held_after_one_look_at_the_trunk(self):
+        self.commit("a", "gate-bad", "x")
+        self.add("a")
+        self.drain()
+        self.assertEqual(self.lanes(qr.NEEDS_AUTHOR), ["a"])
+        self.assertRegex(self.events(), r" EVICTED a bootstrap \(alone on origin/master; fails bootstrap\)")
+        self.assertEqual(self.steps.probe_count, 1)
+
+    def test_a_priority_lane_joins_the_batch_before_its_gate_stage(self):
+        self.commit("a", "a.txt", "a\n")
+        self.commit("p", "p.txt", "p\n")
+        self.add("a")
+        real = self.steps.spot
+
+        def spot(tests):
+            if not self.lanes("landed") and "p" not in self.lanes("train"):
+                self.add("p", "", "--priority")
+            return real(tests)
+
+        self.steps.spot = spot
+        self.drain()
+        self.assertIn(" PRIORITY p join the train", self.events())
+        self.assertEqual(self.events().count(" LANDED a p at "), 1)
+
+    def test_an_illegal_move_is_logged_not_fatal(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        entry = qr.pending()[0]
+        entry.move(qr.NEEDS_AUTHOR, reason="EVICTED", held_at="x")
+        entry.move("landed")
+        self.assertIn("NOTE a: needs-author -> landed is not a move of the lane state machine", self.events())
+
+
+class PrecheckTest(NeverWaits, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.patch(qr, "PRECHECK", True)
+
+    def test_a_gated_lane_red_alone_is_held_by_its_own_check_before_any_batch(self):
+        self.commit("bad", "lint-bad", "x")
+        self.commit("good", "good.txt", "g\n")
+        self.add("bad")
+        self.add("good")
+        worktree = self.fast_steps.worktree
+        self.assertEqual(fast_lane.run_pass(worktree, self.fast_steps, self.main), 1)
+        self.assertEqual(fast_lane.run_pass(worktree, self.fast_steps, self.main), 1)
+        self.assertEqual((self.lanes("pending"), self.lanes(qr.NEEDS_AUTHOR)), (["good"], ["bad"]))
+        self.assertRegex(self.events(), r" CHECKED good tip=\w+ \(gated, \d+ s\)")
+        self.assertNotIn(" TRAIN ", self.events())
+        self.drain()
+        self.assertEqual(self.lanes("landed"), ["good"])
+        self.assertNotIn(" BISECT ", self.events())
+
+    def test_a_batch_never_waits_for_the_check(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        self.patch(fast_lane, "precheck_one", lambda worktree, steps: 0)  # the fast worker is busy elsewhere
+        self.drain()
+        self.assertEqual(self.lanes("landed"), ["a"])
+
+
+if __name__ == "__main__":
+    unittest.main()

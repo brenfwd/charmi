@@ -88,6 +88,22 @@ def pin_tool_caches() -> None:
             os.environ[var] = os.path.join(xdg, "charmc", sub)
 
 
+def share_c_facts(xdg: str) -> None:
+    """Point a private ``XDG_CACHE_HOME``'s C-facts cache (``charmi/cheaders``: what charmc's clang probes of
+    errno, `struct stat` and the like found) at one directory kept below the real home, so a cold build cache
+    in a test does not run clang about ten times again.  Safe to share: every entry's key names the compiler,
+    its stamp and the include directories it read.  A no-op where that directory cannot be made."""
+    shared = os.path.join(os.path.expanduser("~"), ".cache", "charmi-ci", "cheaders")
+    link = os.path.join(xdg, "charmi", "cheaders")
+    try:
+        os.makedirs(shared, exist_ok=True)
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        if not os.path.lexists(link):
+            os.symlink(shared, link)
+    except OSError:
+        pass
+
+
 def pid_alive(pid: int) -> bool:
     """Whether process ``pid`` exists (signal 0: no /proc on macOS, where every pid would read as dead)."""
     try:

@@ -74,7 +74,7 @@ fibers for many connections; the two mix through `Inbox` and `Channel`
 `thread.Scope`).  See examples/44_fibers.charmi.
 
 
-### A service with its own state: `sync.Actor(S)`
+### A service with its own state: `actor.Actor(S)`
 
 When a value has its own loop and lifetime (a printer queue, a rate limiter, a cache warmer) and other fibers need
 it, give it to an actor.  One fiber of the scope owns the value and runs the closures sent to it one at a time, in
@@ -86,7 +86,7 @@ Before: a `Channel` of job enums, a loop fiber with a `match`, a reply channel p
 After:
 
 ```
-var printer = sync.Actor(Printer).start(alloc, g, Printer.init(cfg))?   // g: the fiber.scope's group
+var printer = actor.Actor(Printer).start(alloc, g, Printer.init(cfg))?   // g: the fiber.scope's group
 printer.send("a", fn (p, label) { p.enqueue(label) })                    // returns at once; a plain fn, data moved in
 let queued = printer.call(fn |label| (p) { p.enqueue(label); p.pending() })   // parks for the result
 let h = printer.handle()                                                // copyable, for other fibers
