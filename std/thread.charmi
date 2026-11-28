@@ -29,6 +29,8 @@ import std.collections.List
 import std.heap
 import std.mem
 import std.mem.Allocator
+import std.mem.AllocError
+import std.sync.Atomic
 import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Mutex
@@ -697,6 +699,279 @@ pub fn try_scope(
     }
 }
 
+// -- parallel loops: the work-stealing pool -----------------------------------------
+
+/// The most threads one parallel call uses (`Pool.with_threads` clamps to it).
+pub const MAX_POOL_THREADS: usize = 256
+
+// Each thread starts with an equal share of the work, cut into `UNITS_PER_THREAD` units per thread so a thread that
+// runs out can steal half of another's remaining units (rayon's adaptive splitting, without its join tree).
+const UNITS_PER_THREAD: usize = 16
+// A worker's units, `[lo, hi)`, packed into one atomic word: `lo` in the high half, `hi` in the low half.
+const HALF_BITS: u64 = 32
+const HALF_MASK: u64 = 0xffff_ffff
+
+fn pack(lo: usize, hi: usize) u64 { ((lo as u64) << HALF_BITS) | (hi as u64) }
+fn unpack_lo(v: u64) usize { (v >> HALF_BITS) as usize }
+fn unpack_hi(v: u64) usize { (v & HALF_MASK) as usize }
+
+/// How a parallel loop runs: on up to `threads` threads (the calling thread is one of them), with thread packets
+/// from `alloc`.  `Pool.init(alloc)` uses every core (`available_parallelism()`).  A pool is a plain value: copy it,
+/// keep one in a struct, or call `thread.parallel_for(alloc, ..)` and friends, which make one.
+///
+///     let pool = thread.Pool.init(alloc)
+///     pool.for_each_mut(chunks.as_mut_slice(), fn (c) { c.tick() })
+///     let lights = pool.map(chunks.as_slice(), fn (c) { c.light_level() })?
+///
+/// The work is cut into units, a few per thread; a thread that finishes its own units steals half of what another
+/// has left, so uneven items (one chunk full of redstone) do not leave cores idle.  Each call starts its threads and
+/// joins them before it returns (a `thread.scope`), so the closure may borrow from the caller's stack: what it
+/// borrows must be `Sync` (`&x`) or `Send` (`&mut x`), as for `Group.spawn` (C0005 at the capture otherwise).
+pub const Pool = struct {
+    pub alloc: Allocator,
+    pub threads: usize,
+
+    const Self = @This()
+
+    /// A pool using every core: `available_parallelism()` threads.
+    pub fn init(alloc: Allocator) Pool { Pool.with_threads(alloc, available_parallelism()) }
+
+    /// A pool using `n` threads, at least 1 and at most `MAX_POOL_THREADS` (1: every call runs on the caller).
+    pub fn with_threads(alloc: Allocator, n: usize) Pool {
+        let t = if n < 1 { 1 } else if n > MAX_POOL_THREADS { MAX_POOL_THREADS } else { n }
+        Pool { alloc: alloc, threads: t }
+    }
+
+    /// Calls `f(i)` once for each `i` in `0..n`, in parallel, in no particular order.
+    pub fn parallel_for(self: &Self, n: usize, comptime F: fn(usize) void, f: F) void {
+        comptime if F.linear {
+            @compile_error("Pool.parallel_for: every thread calls the closure, so it cannot own a linear value (help: capture it by reference, `fn |&x| (..)`)")
+        }
+        self.ranges(n, fn |f| (lo, hi) {
+            for i in lo..hi { f(i) }
+        })
+    }
+
+    /// Calls `f(&x)` once for each element of `xs`, in parallel.
+    pub fn for_each(self: &Self, comptime T: type, xs: []T, comptime F: fn(&T) void, f: F) void {
+        comptime if F.linear {
+            @compile_error("Pool.for_each: every thread calls the closure, so it cannot own a linear value (help: capture it by reference, `fn |&x| (..)`)")
+        }
+        let base = address_of(T, xs)
+        self.ranges(xs.len, fn |base, f| (lo, hi) {
+            // SAFETY: `[lo, hi)` is in `xs`, which this call borrows.
+            let part = unsafe { slice_at(T, base, lo, hi) }
+            for i in 0..part.len { f(&part[i]) }
+        })
+    }
+
+    /// Calls `f(&mut x)` once for each element of `xs`, in parallel: each element is changed by one thread only.
+    pub fn for_each_mut(self: &Self, comptime T: type, xs: []mut T, comptime F: fn(&mut T) void, f: F) void {
+        comptime if F.linear {
+            @compile_error("Pool.for_each_mut: every thread calls the closure, so it cannot own a linear value (help: capture it by reference, `fn |&x| (..)`)")
+        }
+        comptime if not T.send {
+            @compile_error("Pool.for_each_mut: the elements must be Send: another thread changes them")
+        }
+        // SAFETY: an address is any pointer's bits.
+        let base = unsafe { @bit_cast(usize, xs.ptr) }
+        self.ranges(xs.len, fn |base, f| (lo, hi) {
+            // SAFETY: `[lo, hi)` is in `xs`, which this call borrows mutably, and no other thread is given it.
+            let part = unsafe { mem.from_raw_parts_mut(T, @bit_cast(*mut T, base).add(lo), hi.saturating_sub(lo)) }
+            for i in 0..part.len { f(&mut part[i]) }
+        })
+    }
+
+    /// Calls `f(chunk)` for each `size`-element chunk of `xs` (the last may be shorter), in parallel; `size` 0 is 1.
+    pub fn chunks(self: &Self, comptime T: type, xs: []T, size: usize, comptime F: fn([]T) void, f: F) void {
+        comptime if F.linear {
+            @compile_error("Pool.chunks: every thread calls the closure, so it cannot own a linear value (help: capture it by reference, `fn |&x| (..)`)")
+        }
+        let step = if size < 1 { 1 } else { size }
+        let len = xs.len
+        let count = ceil_div(len, step)
+        let base = address_of(T, xs)
+        self.ranges(count, fn |base, f, step, len| (lo, hi) {
+            for c in lo..hi {
+                let start = c.saturating_mul(step)
+                let end = start.saturating_add(step).min(len)
+                // SAFETY: `[start, end)` is in `xs`, which this call borrows.
+                f(unsafe { slice_at(T, base, start, end) })
+            }
+        })
+    }
+
+    /// `f(&x)` for each element of `xs`, computed in parallel, in `xs`'s order.
+    pub fn map(self: &Self, comptime T: type, xs: []T, comptime F: fn(&T) _, f: F) AllocError!List(F.result) {
+        comptime if F.linear {
+            @compile_error("Pool.map: every thread calls the closure, so it cannot own a linear value (help: capture it by reference, `fn |&x| (..)`)")
+        }
+        comptime if not F.result.send {
+            @compile_error("Pool.map: the result must be Send: another thread makes it")
+        }
+        var out = List(F.result).init_capacity(self.alloc, xs.len)?
+        // SAFETY: room for `xs.len` results, each slot written once below before `set_len`.
+        let dst = unsafe { @bit_cast(usize, out.spare_ptr()) }
+        let base = address_of(T, xs)
+        self.ranges(xs.len, fn |base, dst, f| (lo, hi) {
+            // SAFETY: `[lo, hi)` is in `xs`, which this call borrows.
+            let part = unsafe { slice_at(T, base, lo, hi) }
+            for i in 0..part.len {
+                // SAFETY: slot `lo + i < xs.len` is in the reserved room, and no other thread writes it.
+                unsafe { @bit_cast(*mut F.result, dst).add(lo.saturating_add(i)).write(f(&part[i])) }
+            }
+        })
+        // SAFETY: every slot in `0..xs.len` was written.
+        unsafe { out.set_len(xs.len) }
+        Ok(out)
+    }
+
+    // Calls `body(lo, hi)` for disjoint index ranges that cover `0..n` once, on up to `self.threads` threads that
+    // steal units from each other.
+    fn ranges(self: &Self, n: usize, comptime B: fn(usize, usize) void, body: B) void {
+        let threads = Pool.with_threads(self.alloc, self.threads).threads
+        let units = n.min(threads.saturating_mul(UNITS_PER_THREAD))
+        let workers = threads.min(units)
+        if workers <= 1 {
+            if n > 0 { body(0, n) }
+            return
+        }
+        let grain = ceil_div(n, units)
+        let units = ceil_div(n, grain)
+        // Thread `w` starts with units `[units * w / workers, units * (w + 1) / workers)`.
+        let Ok(slots) = List(Atomic(u64)).init_capacity(self.alloc, workers) else {
+            body(0, n)  // no memory for the plan: run here
+            return
+        }
+        var slots = slots
+        for w in 0..workers {
+            let lo = units.saturating_mul(w) / workers
+            let hi = units.saturating_mul(w.saturating_add(1)) / workers
+            if slots.try_push(Atomic(u64).init(pack(lo, hi))) is Err((_, a)) { a.deinit() }  // room was reserved
+        }
+        let plan = Plan { n: n, grain: grain }
+        let own = slots.as_slice()
+        scope(self.alloc, fn |own, &body, plan, workers| (g) {
+            for w in 1..workers {
+                g.spawn(fn |own, &body, plan, w| () { work(own, w, plan, &body) })
+            }
+            work(own, 0, plan, &body)
+        })
+        let rest = for s in slots.drain() { s.deinit() }
+        rest.free_empty()
+    }
+}
+
+// How unit `u` of `Pool.ranges` maps to indices: `[u * grain, (u + 1) * grain)`, cut at `n`.
+const Plan = struct {
+    n: usize,
+    grain: usize,
+
+    fn run(self: Plan, comptime B: fn(usize, usize) void, body: &B, u: usize) void {
+        let lo = u.saturating_mul(self.grain)
+        if lo < self.n { body(lo, lo.saturating_add(self.grain).min(self.n)) }
+    }
+}
+
+// `a / b` rounded up; 0 when `b` is 0.
+fn ceil_div(a: usize, b: usize) usize {
+    if b == 0 { return 0 }
+    let q = a / b
+    if a % b == 0 { q } else { q.saturating_add(1) }
+}
+
+// A slice's address, for a closure that each thread calls: the closure stays free (a captured slice would make it
+// linear, called once), and the `Pool` method that takes the slice keeps it borrowed for the whole call.
+fn address_of(comptime T: type, xs: []T) usize {
+    // SAFETY: an address is any pointer's bits.
+    unsafe { @bit_cast(usize, xs.ptr) }
+}
+
+// The elements `[lo, hi)` of the slice at `base` (`address_of`).  The caller keeps the slice borrowed and `lo <= hi`
+// lie in it.
+unsafe fn slice_at(comptime T: type, base: usize, lo: usize, hi: usize) []T {
+    // SAFETY: the caller's.
+    unsafe { mem.from_raw_parts(T, @bit_cast(*mut T, base).add(lo) as *T, hi.saturating_sub(lo)) }
+}
+
+// One worker of `Pool.ranges`: runs its own units front to back, then steals half of another worker's until none is
+// left anywhere.  A unit is taken by one compare-and-swap, so each runs exactly once.
+fn work(comptime B: fn(usize, usize) void, slots: []Atomic(u64), me: usize, plan: Plan, body: &B) void {
+    let Some(mine) = slots.get(me) else { return }
+    while true {
+        while take_front(mine) is Some(u) { plan.run(body, u) }
+        if not steal(slots, me, mine) { return }
+    }
+}
+
+// The first unit of `slot`'s range, if it has one.
+fn take_front(slot: &Atomic(u64)) ?usize {
+    var cur = slot.load(.Acquire)
+    while true {
+        let lo = unpack_lo(cur)
+        let hi = unpack_hi(cur)
+        if lo >= hi { return None }
+        match slot.compare_exchange(cur, pack(lo + 1, hi), .AcqRel) {
+            Ok(_) => return Some(lo),
+            Err(now) => { cur = now },
+        }
+    }
+    None
+}
+
+// Moves the back half of some other worker's units into `mine`, `slots[me]` (empty: its owner is out of work).  False
+// when every other worker's range is empty.
+fn steal(slots: []Atomic(u64), me: usize, mine: &Atomic(u64)) bool {
+    for k in 1..slots.len {
+        // `me + k < 2 * MAX_POOL_THREADS`: no wrap.
+        let Some(victim) = slots.get((me +% k) % slots.len) else { continue }
+        var cur = victim.load(.Acquire)
+        while true {
+            let lo = unpack_lo(cur)
+            let hi = unpack_hi(cur)
+            if lo >= hi { break }
+            let mid = lo +% (hi - lo) / 2  // at most `hi`: no wrap
+            match victim.compare_exchange(cur, pack(lo, mid), .AcqRel) {
+                Ok(_) => {
+                    mine.store(pack(mid, hi), .Release)
+                    return true
+                },
+                Err(now) => { cur = now },
+            }
+        }
+    }
+    false
+}
+
+/// `Pool.init(alloc).parallel_for(n, f)`: `f(i)` for each `i` in `0..n`, on every core.
+///
+///     thread.parallel_for(alloc, rows, fn |&image| (y) { shade_row(&image, y) })
+pub fn parallel_for(alloc: Allocator, n: usize, comptime F: fn(usize) void, f: F) void {
+    Pool.init(alloc).parallel_for(n, f)
+}
+
+/// `Pool.init(alloc).for_each(xs, f)`: `f(&x)` for each element, on every core.
+pub fn par_for_each(comptime T: type, alloc: Allocator, xs: []T, comptime F: fn(&T) void, f: F) void {
+    Pool.init(alloc).for_each(xs, f)
+}
+
+/// `Pool.init(alloc).for_each_mut(xs, f)`: `f(&mut x)` for each element, on every core.
+pub fn par_for_each_mut(comptime T: type, alloc: Allocator, xs: []mut T, comptime F: fn(&mut T) void, f: F) void {
+    Pool.init(alloc).for_each_mut(xs, f)
+}
+
+/// `Pool.init(alloc).chunks(xs, size, f)`: `f(chunk)` for each `size`-element chunk, on every core.
+pub fn par_chunks(comptime T: type, alloc: Allocator, xs: []T, size: usize, comptime F: fn([]T) void, f: F) void {
+    Pool.init(alloc).chunks(xs, size, f)
+}
+
+/// `Pool.init(alloc).map(xs, f)`: the list of `f(&x)` for each element, in order, computed on every core.
+///
+///     let heights = thread.par_map(alloc, columns.as_slice(), fn (c) { c.height() })?
+pub fn par_map(comptime T: type, alloc: Allocator, xs: []T, comptime F: fn(&T) _, f: F) AllocError!List(F.result) {
+    Pool.init(alloc).map(xs, f)
+}
+
 // -- tests -------------------------------------------------------------------------
 
 test "spawn and join" {
@@ -724,4 +999,81 @@ test "spawn_or_defer: a thread, a scoped thread and a deferred closure" {
     // What a failed spawn keeps runs at `join()`, once.
     let d = Task(JoinHandle(u32), fn() u32).Deferred(fn () { 7 })
     testing.expect(d.join() == 7)?
+}
+
+test "Pool.parallel_for: each index once, on several threads" {
+    let n: usize = 1000
+    var seen = List(Atomic(u32)).init(heap.page())
+    for _ in 0..n {
+        if seen.push(Atomic(u32).init(0)) is Err(_) { break }
+    }
+    let counts = seen.as_slice()
+    Pool.with_threads(heap.page(), 4).parallel_for(n, fn |&counts| (i) {
+        if counts.get(i) is Some(c) { _ = c.fetch_add(1, .Relaxed) }
+    })
+    var once: usize = 0
+    let rest = for c in seen.drain() { if c.into_inner() == 1 { once +%= 1 } }
+    rest.free_empty()
+    testing.expect(once == n)?
+}
+
+test "Pool: for_each, for_each_mut, chunks and map" {
+    let pool = Pool.with_threads(heap.page(), 3)
+    var xs = List(u64).init(heap.page())
+    defer xs.deinit()
+    for i in 0u64..100 { xs.push(i + 1)? }
+    let total = Atomic(u64).init(0)
+    defer total.deinit()
+    pool.for_each(xs.as_slice(), fn |&total| (x) { _ = total.fetch_add(*x, .Relaxed) })
+    testing.expect(total.load(.Relaxed) == 5050)?
+    pool.for_each_mut(xs.as_mut_slice(), fn (x) { *x = *x *% 2 })
+    let chunk_sum = Atomic(u64).init(0)
+    defer chunk_sum.deinit()
+    let chunk_count = Atomic(u64).init(0)
+    defer chunk_count.deinit()
+    pool.chunks(xs.as_slice(), 7, fn |&chunk_sum, &chunk_count| (c) {
+        _ = chunk_count.fetch_add(1, .Relaxed)
+        for x in c { _ = chunk_sum.fetch_add(x, .Relaxed) }
+    })
+    testing.expect(chunk_sum.load(.Relaxed) == 10100 and chunk_count.load(.Relaxed) == 15)?
+    let squares = pool.map(xs.as_slice(), fn (x) { *x *% *x })?
+    defer squares.deinit()
+    var in_order = squares.len() == 100
+    for i in 0..squares.len() {
+        let k = 2 *% (i as u64 +% 1)
+        if squares.get(i) is Some(s) { in_order = in_order and *s == k *% k }
+    }
+    testing.expect(in_order)?
+}
+
+test "Pool: an idle thread steals the units of a blocked one" {
+    // Two threads, 32 units: thread 0 starts with units 0..16.  Unit 0 waits until every other unit has run, so the
+    // run ends only if the other thread steals units 1..16 from thread 0.
+    let n: usize = 32
+    let others: usize = 31
+    let done = Atomic(usize).init(0)
+    Pool.with_threads(heap.page(), 2).parallel_for(n, fn |&done, others| (i) {
+        if i == 0 {
+            while done.load(.Acquire) < others { yield_now() }
+        } else {
+            _ = done.fetch_add(1, .AcqRel)
+        }
+    })
+    testing.expect(done.into_inner() == others)?
+}
+
+test "Pool: one thread, empty input, clamped size" {
+    testing.expect(Pool.with_threads(heap.page(), 0).threads == 1)?
+    testing.expect(Pool.with_threads(heap.page(), 100000).threads == MAX_POOL_THREADS)?
+    testing.expect(Pool.init(heap.page()).threads == available_parallelism())?
+    var calls: u32 = 0
+    let count = Atomic(u32).init(0)
+    Pool.with_threads(heap.page(), 1).parallel_for(5, fn |&count| (i) { _ = count.fetch_add(1, .Relaxed) })
+    parallel_for(heap.page(), 0, fn |&count| (i) { _ = count.fetch_add(100, .Relaxed) })
+    testing.expect(count.into_inner() == 5 and calls == 0)?
+    let none = List(u8).init(heap.page())
+    defer none.deinit()
+    let empty = par_map(heap.page(), none.as_slice(), fn (x) { *x })?
+    defer empty.deinit()
+    testing.expect(empty.len() == 0)?
 }
