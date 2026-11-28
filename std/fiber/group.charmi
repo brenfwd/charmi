@@ -25,6 +25,9 @@ pub const Group = linear struct {
     // from `&Group` (its signal) borrows neither the group nor the channel.
     running: *mut List(JoinHandle(void)),
     stop: *sync.Channel(u8),
+    // Handle count at which `spawn` next joins finished fibers: twice what survived the last pass, so a scope of
+    // n fibers scans O(n) in all, not O(n) per spawn.
+    scan_at: *mut usize,
 
     const Self = @This()
 
@@ -38,7 +41,12 @@ pub const Group = linear struct {
         // SAFETY: `running` is the `scope` call's list, which outlives every `&Group`; a `Group` is not `Send`,
         // so only fibers of the scope's thread push, and they do not interleave here (no park).
         let running = unsafe { &mut *self.running }
-        join_finished(running)
+        // SAFETY: as `running`: a local of the `scope` call.
+        let scan_at = unsafe { &mut *self.scan_at }
+        if running.len() >= *scan_at {
+            join_finished(running)
+            *scan_at = running.len().saturating_mul(2).max(JOIN_SCAN_MIN)
+        }
         match fiber.spawn(F, stack_size, f) {
             Ok(h) => {
                 if running.try_push(h) is Err((_, h)) { h.join() }
@@ -63,6 +71,9 @@ pub const Group = linear struct {
     /// Whether the scope was cancelled.
     pub fn is_cancelled(self: &Self) bool { self.cancel_signal().is_cancelled() }
 }
+
+// The fewest handles a scope holds before `spawn` looks for finished fibers.
+const JOIN_SCAN_MIN: usize = 16
 
 // Joins the fibers of `running` that have finished (at once: they do not park).
 fn join_finished(running: &mut List(JoinHandle(void))) void {
@@ -90,13 +101,15 @@ fn join_finished(running: &mut List(JoinHandle(void))) void {
 pub fn scope(alloc: Allocator, comptime B: fn(&Group) _, body: B) B.result {
     var running = List(JoinHandle(void)).init(alloc)
     let stop = sync.Channel(u8).unbounded(alloc)
+    var scan_at = JOIN_SCAN_MIN
     let g = Group {
         running: &mut running as *mut List(JoinHandle(void)),
-        stop: &stop as *sync.Channel(u8)
+        stop: &stop as *sync.Channel(u8),
+        scan_at: &mut scan_at as *mut usize
     }
     var run = body
     let r = run(&g)
-    let Group { running: _, stop: _ } = g
+    let Group { running: _, stop: _, scan_at: _ } = g
     let rest = for h in running.drain() { h.join() }
     rest.free_empty()
     stop.deinit()

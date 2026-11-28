@@ -1,10 +1,13 @@
 // Same-scheduler wakes go straight to the run queue (no eventfd write).
+import std.collections.List
+import std.fiber
 import std.fiber.Scheduler
 import std.fiber.State
 import std.fiber.current_state
 import std.fiber.send
 import std.heap
 import std.sync
+import std.sync.actor.Actor
 import std.testing
 import std.time
 
@@ -48,4 +51,35 @@ test "same-scheduler channel wakes write no eventfd" {
     let r = wake_trace(&clock)
     time.retire_manual_clock(clock)
     testing.expect_eq(5050100000, r?)?
+}
+
+const Idle = struct { n: u32 }
+
+// Starts `n` idle actors on one scheduler, stops them all, and returns the fiber resumes it took.
+fn shutdown_resumes(clock: &time.Clock, n: u32) !u64 {
+    defer let s = Scheduler.init(heap.page(), clock)?
+    let root = s.spawn_or_defer(262144, fn |n| () {
+        fiber.scope(heap.page(), fn |n| (g) {
+            var all = List(Actor(Idle)).init(heap.page())
+            for i in 0..n {
+                let Ok(a) = Actor(Idle).start_with(heap.page(), g, Idle { n: i }, 1) else { break }
+                if all.try_push(a) is Err((_, back)) { let _ = back.stop() }
+            }
+            let e = for a in all.drain() { let _ = a.stop() }
+            e.free_empty()
+        })
+    })
+    root.join()
+    // SAFETY: the scheduler is this thread's, live until the defer.
+    Ok(unsafe { (*@bit_cast(*mut State, current_state())).resumes })
+}
+
+test "shutting down N idle actors takes O(N) fiber resumes" {
+    let clock = time.manual_clock()
+    let n = 10000u32
+    let r = shutdown_resumes(&clock, n)
+    time.retire_manual_clock(clock)
+    let r = r?
+    // Each actor: start, first run, stop-wake, finish, plus the stopper's own parks; never a herd.
+    testing.expect(r <= (n as u64) * 8)?
 }
