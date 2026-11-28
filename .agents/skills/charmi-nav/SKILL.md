@@ -56,7 +56,7 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
   `borrow`, `ranges`, `callgraph`, `stack`), `backend/` (`codegen`, `llvmir`, `llvm`, `staticlink`), `build/`
   (`driver`, `project`, `deps`, the build cache), `tools/` (`audit`, `bindgen/`, `docgen`, `fix/`, `testrun`, package
   commands); `fmt/` the formatter, `lsp/` the language server, `support/`; `main`, `cli`, `diagnostics`, `codes` at the
-  root.  Moves: `tools/codemods/layout_moves.tsv`.
+  root.
 - `std/`: the standard library.  `examples/minecraft`: the largest real program.
 - `tests/run`, `tests/reject`, `tests/test`: the corpus (runs, is rejected, test blocks); `tests/unit`: Python
   unittest modules; `tests/charmc`: goldens and bootstrap builds; `tests/lsp`.

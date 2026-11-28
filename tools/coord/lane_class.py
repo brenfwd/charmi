@@ -39,7 +39,7 @@ QUEUE_LOG = "log"  # under the queue directory (cache_dir): the runner's events,
 OPTIMISTIC_PATHS = (
     # what charmc says, not what it accepts or emits: rendering, codes, `charmc explain`, help notes
     ("diagnostics", ("charmc/src/diagnostics.charmi", "charmc/src/diagnostics/*", "charmc/src/codes.charmi",
-                     "charmc/src/legacy_codes.charmi", "charmc/src/explain.charmi", "charmc/src/sema/*_diag.charmi",
+                     "charmc/src/explain.charmi", "charmc/src/sema/*_diag.charmi",
                      "charmc/src/sema/*report*.charmi", "charmc/src/sema/state_say.charmi",
                      "charmc/src/sema/coerce_help.charmi", "charmc/src/sema/templates_notes.charmi",
                      "charmc/src/frontend/resolve/import_help.charmi")),

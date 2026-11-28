@@ -2,7 +2,7 @@
 tools/codes/mapping.tsv is the table it was renumbered from, so its shape is checked here without the compiler:
 codes `L` + four digits grouped by letter, numbers rising inside a group, no duplicates, a kebab-case name and a
 summary for every code, WARNING_CODES a subset, every code the corpus expects registered, and the registry
-agreeing with the mapping table and with legacy_codes.charmi (the pre-w23 codes `charmi explain` still answers)."""
+agreeing with the mapping table."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CODES = os.path.join(ROOT, "charmc", "src", "codes.charmi")
-LEGACY = os.path.join(ROOT, "charmc", "src", "legacy_codes.charmi")
 MAPPING = os.path.join(ROOT, "tools", "codes", "mapping.tsv")
 BLOCKS = os.path.join(ROOT, "tools", "codes", "blocks.tsv")
 
@@ -133,11 +132,6 @@ class CodeMappingTests(unittest.TestCase):
             self.assertEqual(kinds, expected, f"{new}: only `merge` rows share a new code")
             if len(kinds) == 1:
                 self.assertNotEqual(kinds[0], "merge", f"{new}: a `merge` row needs another row with its code")
-
-    def test_legacy_table_is_the_renames(self) -> None:
-        pairs = {m.group(1): m.group(2) for m in re.finditer(r'\("([A-Z]\d{3})", "([A-Z]\d{4})"\)', read(LEGACY))}
-        renames = {r[0]: r[1] for r in read_tsv(MAPPING) if r[5] != "split"}
-        self.assertEqual(pairs, renames)
 
 
 if __name__ == "__main__":
