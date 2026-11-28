@@ -64,6 +64,13 @@ class OnlyTest(unittest.TestCase):
         for check in ("scratch", "trailer", "lint", "defer-let"):
             self.assertIn(f"preflight: {check} ", err)
 
+    def test_a_session_trailer_warns_and_does_not_fail(self):
+        self.patch("session_trailer", mock.Mock(offending_commits=mock.Mock(return_value=["abc1234"]),
+                                                refusal=mock.Mock(return_value="1 commit(s) carry a trailer")))
+        code, err = self.run_only()
+        self.assertEqual(code, 0)
+        self.assertIn("preflight: WARNING: 1 commit(s) carry a trailer", err)
+
     def test_quiet_prints_no_times(self):
         self.assertNotIn("preflight: lint ", self.run_only(quiet=True)[1])
 

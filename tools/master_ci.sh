@@ -262,6 +262,9 @@ mkdir -p "$TMPDIR"
 # Every stage runs here by default (no Mac offload); CHARMI_CI_REMOTE=HOST:STAGE,... opts back in.
 # The performance stage waits for load < 6 below instead.
 export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
+# ci.sh's wall-clock cap (a hang stopper, not a budget): the full ci.sh plus a parallel --bootstrap took 7206 s at
+# load ~90 on d182ff04a with every stage still passing, so 2 h was too tight under load.
+MASTER_CI_CI_TIMEOUT=${MASTER_CI_CI_TIMEOUT:-14400}
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=$MASTER_CI_CPU_WEIGHT -p IOWeight=$MASTER_CI_CPU_WEIGHT --"
 
 # checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
@@ -360,14 +363,14 @@ bisect_check() {
     : > "$4"
     if [ -n "$2" ]; then
         # shellcheck disable=SC2086
-        step_run env $BISECT_ENV $BISECT_SCOPE timeout 7200 ./ci.sh "--only=$(echo $2 | tr ' ' ',')" >> "$4" 2>&1
+        step_run env $BISECT_ENV $BISECT_SCOPE timeout $MASTER_CI_CI_TIMEOUT ./ci.sh "--only=$(echo $2 | tr ' ' ',')" >> "$4" 2>&1
         rc=$?
         [ "$rc" -ne 125 ] || return 2
         [ "$rc" -eq 0 ] || return 1
     fi
     if [ -n "$3" ]; then
         # shellcheck disable=SC2086
-        step_run env $BISECT_ENV $BISECT_SCOPE timeout 7200 ./ci.sh --bootstrap >> "$4" 2>&1
+        step_run env $BISECT_ENV $BISECT_SCOPE timeout $MASTER_CI_CI_TIMEOUT ./ci.sh --bootstrap >> "$4" 2>&1
         rc=$?
         [ "$rc" -ne 125 ] || return 2
         [ "$rc" -eq 0 ] || return 1
@@ -412,10 +415,10 @@ else
     rm -f "$O/wanted"
     echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
     # shellcheck disable=SC2086
-    CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1 &
+    CHARMI_TEST_JOBS=4 $SCOPE timeout $MASTER_CI_CI_TIMEOUT ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1 &
     bpid=$!
     # shellcheck disable=SC2086
-    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout 7200 ./ci.sh --no-preflight > "$O/$sha.main.log" 2>&1
+    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout $MASTER_CI_CI_TIMEOUT ./ci.sh --no-preflight --cache-rotate > "$O/$sha.main.log" 2>&1
     a=$?
     wait $bpid
     b=$?
@@ -443,6 +446,8 @@ else
             case $a in
                 137|143) ci_note="ci.sh was killed (exit $a) before its table (an oom-kill in charmi.slice in"
                     ci_note="$ci_note journalctl --user, or ~/.local/state/charmi-rss-guard.log?)" ;;
+                124) ci_note="ci.sh ran past its ${MASTER_CI_CI_TIMEOUT} s cap before its table (load"
+                    ci_note="$ci_note $(cut -d' ' -f1 /proc/loadavg); a hang if a stage log stopped, else load)" ;;
                 *) ci_note="ci.sh exited $a before its table (see $sha.main.log)" ;;
             esac
         else
