@@ -317,6 +317,28 @@ class ErrorTests(GenerateTest):
         pkg2 = self.app(generator=GENERATOR.replace('"tables.charmi"', '"main.charmi"'))
         self.assertIn("which clashes with `src/main.charmi`", self.check_fails(pkg2))
 
+    def test_two_thousand_long_path_inputs_all_reach_the_generator(self) -> None:
+        # The list was one environment string capped at 128 KiB; 2,000 paths of ~110 bytes overflow it.
+        count = 2000
+        for i in range(count):
+            self.write(f"app/data/{'d' * 80}/f{i:04}.dat", "x")
+        gen_src = (
+            "import std.build.gen\n"
+            "pub fn generate(comptime input: gen.GenInput) void {\n"
+            "    comptime {\n"
+            "        var n = input.files.len\n"
+            '        var digits: []u8 = ""\n'
+            "        while n > 0 {\n"
+            '            digits = text.concat("x", digits)\n'
+            "            n -= 1\n"
+            "        }\n"
+            '        gen.write("tables.charmi", text.concat("pub const NAMES: []u8 = \\"", text.concat(digits, "\\"\\n")))\n'
+            "    }\n"
+            "}\n"
+        ).replace("import std.build.gen\n", "import std.build.gen\nimport std.meta.text\n")
+        pkg = self.app(TOML.replace("data/*.csv", "data/*/*.dat"), generator=gen_src)
+        self.assertEqual(self.run_ok(pkg), "x" * count + "\n")  # one "x" per input seen
+
     def test_an_input_pattern_that_matches_nothing(self) -> None:
         pkg = self.app(TOML.replace("data/*.csv", "data/*.tsv"))
         err = self.check_fails(pkg)
