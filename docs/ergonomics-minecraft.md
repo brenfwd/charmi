@@ -68,10 +68,16 @@ proposal 6).
 
 Each subsection: the pattern, citations, numbers, then the proposal (before/after, guarantees, cost, priority).
 
+**Status, audited 2026-11-28.**  The patterns and counts are the 2026-11-07 snapshot of the corpus; each subsection ends
+with a *Status* line saying what the language has since done.  Proposals 1-4 and 8 landed (2026-11-10..22) in the
+installed charmc e02de03 too; 5 and 6 are partly done, 7 was rejected.  Diagnostic codes were renumbered since the
+study (a `defer` whose values are consumed on only some paths is now L0002, not L0202).  Linear values are never
+released implicitly: every release is written, now once, by `defer var`.
+
 ### 3.1 Release ceremony for linear values
 
-**Pattern.**  Every linear local is released explicitly on every path.  `defer` is forbidden for linear values (L0201),
-so the only tool is `errdefer` (error exits) plus a hand-written release on the success path, and manual repetition
+**Pattern (at the study).**  Every linear local is released explicitly on every path.  `defer` was forbidden for linear
+values (L0201), so the only tool was `errdefer` (error exits) plus a hand-written release on the success path, and manual repetition
 on early `return`s that are not errors.
 
 * 299 bare release statements (`x.deinit()`, `.close()`, `.join()`, `.unlock()`, `.free_empty()`), 143 `errdefer`s.
@@ -101,7 +107,7 @@ on early `return`s that are not errors.
 **Proposal 1: `defer <call>` accepts linear values, with `errdefer`'s rule.**  Allow the call form `defer x.deinit()`
 (one call, like `errdefer`).  It names the linear values its call moves.  At *every* scope exit (normal end, `return`,
 `break`, `continue`, `?`), if all named values are live it runs; if all were consumed it is disarmed; a mix is
-L0202.  This is exactly the machinery decisions.md:9993-10020 already implements for `errdefer`, minus the
+L0202 (now L0002).  This is exactly the machinery decisions.md:9993-10020 already implements for `errdefer`, minus the
 "error exits only" filter.
 
 ```
@@ -155,6 +161,13 @@ can keep L0201).  Priority: **highest**: affects nearly every function that owns
 
 Open design point: should the plain `defer` call form run before or interleaved with errdefers?  Zig's order
 (reverse declaration) is already used; keep it.
+
+**Status: landed** (spec 4.6; `defer <call>` 2026-11-10).  `defer x.deinit()` takes linear values and disarms where
+`x` was consumed.  Since 2026-11-22 the pair `let x = T.init(a)` + `defer x.deinit()` is one line,
+`defer var x = T.init(a)` (`defer let`, `errdefer var` too; the release is the type's `@release` method, else
+`deinit`).  The "after" blocks above are today's code with that spelling (`defer var buf = List(u8).init(alloc)`);
+`defer { .. }` block form and a hand-written release next to a `defer` (legal, disarms it; L0203/L0204 warn when dead)
+follow spec 4.6.  Still no implicit drop.
 
 ### 3.2 Error re-wrapping
 
@@ -210,6 +223,9 @@ such a variant, so this rule is already the documented convention).  Optionally 
 (`Io(IoError) @from`), which keeps the rule local and readable; I recommend the opt-in form to avoid surprising
 lifts when two variants could match.
 
+**Status: landed** as opt-in `@from` on the variant (`@from Io(IoError)`, `@from(AllocError) OutOfMemory`,
+`@from(AllocError, None) Internal`; 2026-11-10/11), the form recommended below; `.map_err(E.V)?` covers the rest.
+
 Guarantees: none weakened.  Errors are still values, still visible in the signature; no information is dropped
 (the source error is the payload).  Hand-back errors `(E, T)!R` must *not* lift silently (the linear `T` would be
 lost); they keep needing a match or `errdefer` disarm, which the checker already enforces (L0004).  Cost: low (one
@@ -217,6 +233,11 @@ rule in `?` typing, one in `return Err` coercion; the inferred-set widening alre
 `!T`).  Priority: **very high**.
 
 ### 3.3 Matching to unwrap: no pattern-test syntax
+
+**Status: landed** (2026-11-10), spelled `let PAT = e else { .. }` and `if e is PAT { .. }` / `while e is PAT`
+(`is` binds in `if` / `while` and `and` chains; `if let` / `while let` stay absent).  A linear non-matching variant is
+named: `else |other| { other.deinit()  return .. }`, `other` narrowed to the non-matching variants.  The snippets
+below are the before-forms and the proposal's spelling.
 
 **Pattern.**  Every Option/Result test is a full two-armed `match`, frequently with an empty arm, frequently
 nested.
@@ -273,6 +294,9 @@ Rust/Swift users (llm.md lists `if let` among things LLMs get wrong).
 
 ### 3.4 No equality on enums and slices; magic numbers
 
+**Status: landed** (2026-11-10): `==` / `!=` work on payload-free enums, `?T`, `[]T`, `Str`, `String` and arrays; use
+`enum(u8)` with discriminants (`as u8`, `try_from`) for wire codes (idioms D2) and `b'x'` for byte constants.
+
 * `(self.state as usize) == (ProtoState.Handshake as usize)` conn.charmi:303; `(v.payload.STATE as usize) !=
   (E.STATE as usize)` codec.charmi:472; `(T.kind_of as usize) == (k as usize)` codec.charmi:37 and
   std/json/derive.charmi:51.
@@ -289,6 +313,11 @@ kinds).  Plus a **lint** (W-code) for comparing a `u8` with an integer literal i
 `b'x'` would do, or simply a formatter/LSP quick fix.
 
 ### 3.5 Metaprogramming scaffolding that every derive re-writes
+
+**Status: partly landed.**  `meta.tag_name`, `std.meta.text.fmt` (types shown by name), `A == B` / `T.kind_of == .K`
+in `comptime if`, and `@compile_error` typed `never` replace the private `cat` / `same` / `is` / `drop` helpers
+(idioms M3, G5).  Still open: a reflective struct constructor (5c), user field annotations (5d), comptime type
+construction (docs/backlog.md "Language ergonomics").
 
 The *design* of the codec is excellent: packets are plain structs and encode/decode/dispatch are generated
 (login.charmi is 104 lines of pure declarations).  But the generator itself fights the comptime environment:
@@ -340,6 +369,10 @@ the view/owned twins as recurring.  Expensive; listed as an open question.
 
 ### 3.6 Proof-obligation noise
 
+**Status: partly landed** (idioms N1, N2).  After `x >= 0`, `x as usize` is accepted; `i < xs.len()` proves `xs[i]`
+on a `List`, `Deque`, `Str` and `String`; `for (i, x) in xs.enumerate()` and `i += 1` under `i < n` need no fallback.
+Range facts through `try_from` / `truncate` and loop-invariant / multi-index list facts remain open (backlog #6).
+
 Quantified by the write-up's appendix: 236 `??`/`.get(`/`checked_` sites, of which 47 are fallbacks the compiler
 cannot prove untaken.  Typical shapes:
 
@@ -369,6 +402,9 @@ noise that makes Charmi code look unlike any other language.
 
 ### 3.7 Borrow workarounds: index-and-relookup
 
+**Status: proposal 7 rejected** (disjoint-field receivers `self: &mut Self.{a, b}` were measured and dropped).  The
+"cheaper interim" below is the rule: the sub-struct pattern, idioms L4.
+
 `Game` (tick.charmi) keeps players in `List(Player)` and every handler takes `i: usize`, because holding `&mut
 Player` blocks calling any other `&mut self` method (`emit`, `push`, `to_viewers`):
 
@@ -396,6 +432,9 @@ but there is a library/structural workaround.
 
 ### 3.8 Hand-backs and discarded results
 
+**Status:** no `or_dispose` / `or_else_back` in std today; a hand-back `(E, T)!R` is still matched, or disarmed with
+`errdefer`, and `let _ =` on a plain integer result is not needed (no `T0905`, getting-started 10).
+
 * 43 `Err((_, back)) => back.deinit()` / `.join()` / `m.deinit()` arms (server.charmi:465-468, 571-574, 594-596;
   tick.charmi:364-368; main.charmi:205-209 ...).
 * 109 `let _ = ...` (mostly `let _ = self.kicks.push(..)`, `let _ = counter.fetch_add(..)`), and
@@ -409,6 +448,9 @@ hand-back with its `deinit`), `r.or_else_back(|back| back.join())`; allow callin
 not `E!T`: so the `let _ =` there is self-imposed style; worth a style-guide line).
 
 ### 3.9 Small sugar
+
+**Status:** `Ok()` for `Ok({})` landed (2026-11-10), as did `for (i, x) in xs.enumerate()`; `[N]T` with a `const N`
+works (probed 2026-11-28); `@noescape` is the answer to the long parameter lists (idioms L5).
 
 * `Ok({})`: 67 sites.  Accept `Ok()` for `E!void`.  Parser-only.
 * `[[0u8] ** 16] ** 12` and parallel arrays in `Roster` (server.charmi:139-178) where `[12]Entry` with a

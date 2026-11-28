@@ -13,7 +13,7 @@ allocator):
 | `*m.entry(w).or_insert(0) += 1` | `let n = m.entry_str(w, 0)?` then `*n = (*n).saturating_add(1)` |
 | `v.sort_unstable()` | `v.sort_unstable()` |
 | `v.sort_by_key(\|r\| r.id)` | `v.sort_by_key(fn (r) { r.id })?` |
-| `ids.sort_by(\|a, b\| s[*a].cmp(&s[*b]))` (captures `s`) | `ids.sort_by_ctx(&s, fn (s, a, b) { .. })?` (the state is the context) |
+| `ids.sort_with(\|a, b\| s[*a].cmp(&s[*b]))` (captures `s`) | `ids.sort_with_ctx(&s, fn (s, a, b) { .. })?` (the state is the context) |
 | `HashMap<(u32, u32), V>` / `#[derive(Hash, Eq)] struct K` | `Map((u32, u32), V)` / `struct { pub a: u32, pub b: u32 }`, no derive |
 | `write!(buf, "{}:{}", h, p)?` (`buf: Vec<u8>`) | `fmt("{}:{}", h, p).append_to_bytes(&mut buf)?` |
 | `format!("{:>w$}", x)` | `fmt("{:>w$}", x)` (`w: usize` in scope) |

@@ -40,6 +40,29 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(len(names("tree1")), len(names("")))
         self.assertEqual(run_tests.sample_hash("", "x"), run_tests.zlib.crc32(b"x"))  # unseeded picks are unchanged
 
+    def test_cache_rotation_is_deterministic_and_keeps_touched_cases(self) -> None:
+        tests_dir = os.path.join(ROOT, "tests")
+        cases = [run_tests.TestCase("run", os.path.join(tests_dir, f"{n}.charmi"), tests_dir) for n in NAMES]
+        touched = run_tests.touched_cases(cases, {"tests/run/case_007.charmi", "tests/run/unrelated.charmi"})
+        self.assertEqual([c.name for c in touched], ["run/case_007.charmi"])
+        pick = lambda seed: [c.name for c in run_tests.select_rotation(cases, seed, 4, touched)]  # noqa: E731
+        self.assertEqual(pick("tree1"), pick("tree1"))
+        self.assertNotEqual(pick("tree1"), pick("tree2"))
+        self.assertIn("run/case_007.charmi", pick("tree1"))
+        self.assertLess(len(pick("tree1")), len(NAMES) // 2)
+        self.assertGreater(len(pick("tree1")), len(NAMES) // 8)
+
+    def test_cache_smoke_keeps_touched_cases(self) -> None:
+        tests_dir = os.path.join(ROOT, "tests")
+        cases = [run_tests.TestCase("run", os.path.join(tests_dir, f"{n}.charmi"), tests_dir) for n in NAMES]
+        touched = [cases[-1]]
+        names = [c.name for c in run_tests.select_cache_smoke(cases, "s", touched)]
+        self.assertIn(cases[-1].name, names)
+
+    def test_master_ci_rotates_the_cache_stage(self) -> None:
+        with open(os.path.join(ROOT, "tools/master_ci.sh"), encoding="utf-8") as f:
+            self.assertIn("./ci.sh --no-preflight --cache-rotate", f.read())  # the all-variants run stays; only --cache-twice rotates
+
     def test_ci_sh_and_gate_wiring(self) -> None:
         def read(p: str) -> str:
             with open(os.path.join(ROOT, p), encoding="utf-8") as f:

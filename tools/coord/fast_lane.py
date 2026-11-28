@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import threading
 import time
 
 import queue_runner as qr
@@ -34,7 +35,10 @@ from lane_class import GATED, LANDS_ALONE, OPTIMISTIC
 
 FAST_LANE = "queue-fast"  # the worktree charmi-queue-fast and the log directory ~/.cache/charmi-tmp/queue-fast
 PUSH_ATTEMPTS = 3  # merges onto a trunk that moved under the checks before the lane waits for the next pass
+SEEN_T2_VERDICT = "master-ci-t2.seen"  # the same for T2 (`latest-t2`)
 SEEN_VERDICT = "master-ci.seen"  # under the queue directory: the last master-ci verdict line acted on
+INFRA = "INFRA"  # check's answer for a red that is the machine's (queue_policy.REQUEUE): the lane is tried again later
+BUSY = threading.Lock()  # held while a pass runs: the runner starts itself again on new code only between passes
 
 
 def git(worktree: str, *argv: str):
@@ -52,24 +56,66 @@ def run_pass(worktree: str, steps, main: str) -> int:
         return 0
     check_master_ci(worktree, steps)
     qr.release_moved(worktree)
-    lanes = [e for e in qr.pending() if e.lane_path in LANDS_ALONE and not qr.held(worktree, e)]
+    lanes = [e for e in qr.pending() if e.lane_path in LANDS_ALONE and not qr.held(worktree, e) and not qr.backed_off(e)]
     # stable: priority lanes first, then the fast ones (seconds) before the optimistic ones (a quick tier), each oldest first
     lanes.sort(key=lambda e: (not e.priority, e.lane_path == OPTIMISTIC))
     landed = 0
     for entry in lanes:
         qr.fetch_or_log(worktree)
         landed += land(worktree, steps, entry, main)
-    return landed
+    return landed + (qr.PRECHECK and precheck_one(worktree, steps))
+
+
+def precheck_one(worktree: str, steps) -> int:
+    """With nothing left to land: the per-lane check of the oldest gated lane that has none at its tip (one a pass,
+    so a new fast lane never waits behind several).  1 when a lane was checked."""
+    for entry in qr.pending():
+        tip = qr.rev(worktree, entry.ref)
+        if (entry.lane_path == GATED and not entry.priority and tip and entry.checked_at != tip
+                and not qr.backed_off(entry) and not is_ancestor(worktree, tip, qr.ORIGIN_TRUNK)):
+            precheck(worktree, steps, entry, tip)
+            return 1
+    return 0
+
+
+def precheck(worktree: str, steps, entry, tip: str) -> None:
+    """A gated lane alone on the trunk: merge, drift, preflight, its tests.  Red -> needs-author now (one lane and
+    the trunk: no bisect); green -> `checked_at`, and batches take checked lanes first.  Nothing is pushed."""
+    started = time.time()
+    held = prepare(worktree, steps, entry, tip, GATED) or check(steps, worktree, entry, full=True)
+    if not os.path.exists(entry.path):  # a batch took it meanwhile: the batch decides
+        return
+    if held:
+        hold(worktree, entry, held)
+        return
+    with contextlib.suppress(FileNotFoundError):
+        qr.update_entry(entry.path, checked_at=tip)
+        qr.log(f"CHECKED {entry.lane} tip={tip[:8]} (gated, {int(time.time() - started)} s): green alone on {qr.ORIGIN_TRUNK}")
+
+
+def hold(worktree: str, entry, held: tuple[str, str]) -> None:
+    """Act on prepare's or check's answer: an infrastructure failure backs the lane off (it stays pending), anything
+    else holds it for its author."""
+    kind, details = held
+    if kind != INFRA:
+        qr.hold_for_author(entry, kind, details, worktree)
+        return
+    with contextlib.suppress(FileNotFoundError):
+        qr.update_entry(entry.path, not_before=time.time() + qr.policy.REQUEUE_SECONDS)
+    qr.log(f"INFRA {entry.lane} {details}: not the lane's failure; pending, tried again in {qr.policy.REQUEUE_SECONDS} s")
 
 
 def loop(worktree: str, steps, main: str, pause) -> None:
     """The runner's fast-path thread: a pass, then `pause` (woken by a new pending entry), for ever."""
     while True:
+        worked = 0
         try:
-            run_pass(worktree, steps, main)
+            with BUSY:
+                worked = run_pass(worktree, steps, main)
         except Exception as err:  # the thread must outlive one bad pass; the next pass tries again
             qr.log(f"NOTE fast-lane pass failed: {err!r}")
-        pause(60.0)
+        if not worked:
+            pause(60.0)
 
 
 def land(worktree: str, steps, entry, main: str) -> bool:
@@ -92,7 +138,7 @@ def land(worktree: str, steps, entry, main: str) -> bool:
         held = (prepare(worktree, steps, entry, tip, lane_path)
                 or check(steps, worktree, entry, full=attempt == 0, optimistic=lane_path == OPTIMISTIC))
         if held:
-            qr.hold_for_author(entry, *held, worktree)
+            hold(worktree, entry, held)
             return False
         with qr.push_lock():
             pushed = git(worktree, "push", "-q", "origin", f"HEAD:{qr.TRUNK}")
@@ -141,7 +187,9 @@ def prepare(worktree: str, steps, entry, tip: str, lane_path: str) -> tuple[str,
 
 def check(steps, worktree: str, entry, full: bool, optimistic: bool = False) -> tuple[str, str] | None:
     """preflight, and (`full`) the lane's tests and (`optimistic`) the affected quick tier; (kind, details) of a hold
-    when one is red."""
+    when one is red by the lane's doing.  A red stage is settled by queue_policy like a batch of one: green when run
+    again (FLAKE) or red on the trunk alone the same way (WAIVED) counts as green, so a red trunk holds no lane and
+    never its own fix; an infrastructure failure the trunk shows too is (INFRA, details), never the lane's."""
     stages = [("preflight", steps.preflight)]
     if full:
         stages.append(("spot checks", lambda: steps.spot(qr.spot_tests(worktree, [entry]) + qr.tooling_unit_runs(worktree, [entry]))))
@@ -149,8 +197,26 @@ def check(steps, worktree: str, entry, full: bool, optimistic: bool = False) -> 
             stages.append(("quick tier", steps.quick))
     for stage, run in stages:
         ok, out = run()
-        if not ok:
-            return "FAST-RED", f"{stage}: {qr.failure_lines(out)}"
+        if ok:
+            continue
+
+        def on_trunk(lanes, stage=stage, run=run):  # the whole stage on the trunk alone (a lane alone is never bisected)
+            qr.log(f"PROBE {stage} on {qr.TRUNK} + nothing")
+            git(worktree, "reset", "-q", "--hard", qr.ORIGIN_TRUNK)
+            with steps.probe_logs():
+                green, text = run()
+            return not green, text
+
+        action, red, _, _ = qr.settle_red(worktree, steps, [entry], stage, out, run, whole=on_trunk)
+        if action == qr.Action.FLAKE:
+            qr.log(f"FLAKE {entry.lane} {stage}: green when run again; continuing")
+        elif action == qr.Action.WAIVE:
+            qr.note_trunk_red(worktree, stage, red)
+        elif action == qr.Action.REQUEUE:
+            return INFRA, f"{stage}: {qr.failure_lines(out, 2)}"
+        else:
+            new = " ".join(sorted(red.new_items))[:200]
+            return "FAST-RED", f"{stage}: {qr.failure_lines(out)} (green on {qr.ORIGIN_TRUNK} alone; the lane fails {new})"
     return None
 
 
@@ -177,30 +243,42 @@ def reapplied(worktree: str, entry, tip: str) -> str:
 
 
 def check_master_ci(worktree: str, steps) -> None:
-    """Log master-ci's newest verdict once (`TRUNK GREEN|RED <sha> ...`); a RED that names a fast lane's merge as
-    its culprit reverts that merge."""
-    try:
-        with open(os.path.join(steps.master_ci_dir, "latest"), encoding="utf-8") as f:
-            line = f.read().strip()
-    except OSError:
-        return
-    seen = os.path.join(qr.queue_dir(), SEEN_VERDICT)
-    with contextlib.suppress(OSError), open(seen, encoding="utf-8") as f:
-        if f.read().strip() == line:
-            return
-    words = line.split()
-    if len(words) >= 2 and act_on_verdict(worktree, steps, words):
-        with open(seen, "w", encoding="utf-8") as f:
-            f.write(line + "\n")
+    """Log master-ci's newest verdict of each tier once (`TRUNK GREEN|RED|INFRA <sha> ...`, `TRUNK T2 ...`); a T1 RED
+    that names a fast lane's merge as its culprit reverts that merge.  T2 is only logged."""
+    for name, seen_file, act in (("latest", SEEN_VERDICT, act_on_verdict), ("latest-t2", SEEN_T2_VERDICT, log_t2_verdict)):
+        try:
+            with open(os.path.join(steps.master_ci_dir, name), encoding="utf-8") as f:
+                line = f.read().strip()
+        except OSError:
+            continue
+        seen = os.path.join(qr.queue_dir(), seen_file)
+        with contextlib.suppress(OSError), open(seen, encoding="utf-8") as f:
+            if f.read().strip() == line:
+                continue
+        words = line.split()
+        if len(words) >= 2 and act(worktree, steps, words):
+            with open(seen, "w", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+
+def log_t2_verdict(worktree: str, steps, words: list[str]) -> bool:
+    """T2's verdict (`<sha> GREEN|RED|INFRA <stages>`) is logged only: no revert, no trunk-red change."""
+    qr.log(f"TRUNK T2 {words[1]} {words[0][:9]} {' '.join(words[2:])}".rstrip())
+    return True
 
 
 def act_on_verdict(worktree: str, steps, words: list[str]) -> bool:
-    """Log one verdict (`<sha> GREEN|RED <stages> [culprit <sha>]`).  A RED is a fixer's to fix, except a bootstrap or
-    charmc-build failure (REVERT_STAGES) naming a landed lane's merge: that merge is reverted.  False when the
-    revert could not be pushed (the next pass tries again)."""
+    """Log one T1 verdict (`<sha> GREEN|RED <stages> [culprit <sha>]|INFRA <stages>`).  INFRA (a tier out of time
+    twice) says nothing about the code: logged, nothing cleared or reverted.  A RED is a fixer's to fix, except a T1
+    failure (REVERT_STAGES) naming a landed lane's merge: that merge is reverted.  False when the revert could not be
+    pushed (the next pass tries again)."""
     sha, verdict = words[0], words[1]
+    if verdict == "INFRA":
+        qr.log(f"TRUNK INFRA {sha[:9]} {' '.join(words[2:])} (master-ci ran out of time: the machine, not the code)")
+        return True
     if verdict != "RED":
         qr.log(f"TRUNK GREEN {sha[:9]}")
+        qr.clear_trunk_red()
         return True
     culprit = words[words.index("culprit") + 1] if "culprit" in words[:-1] else ""
     stages = " ".join(words[2:words.index("culprit")] if culprit else words[2:])
@@ -222,7 +300,7 @@ def culprit_detail(steps, culprit: str) -> str:
     return ""
 
 
-REVERT_STAGES = ("bootstrap", "charmc-build")  # master-ci stages whose failure reverts the culprit's merge
+REVERT_STAGES = ("bootstrap", "charmc-build", "corpus")  # master-ci T1 (master_ci_verdict.py): a failure reverts the culprit's merge
 
 
 def landed_by_merge(worktree: str, merge: str):

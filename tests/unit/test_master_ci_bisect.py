@@ -262,7 +262,7 @@ class ScriptShapeTest(unittest.TestCase):
         self.assertIn("CHARMI_CI_JOBS=2", self.text)
         self.assertIn("--unit=$BISECT_UNIT", self.text)
         steps = [line for line in self.text.splitlines() if "step_run env" in line]
-        self.assertEqual(len(steps), 2)
+        self.assertEqual(len(steps), 3)  # the stages, the failing corpus tests alone, the bootstrap
         for line in steps:
             self.assertIn("$BISECT_SCOPE", line)
             self.assertNotIn("$SCOPE ", line)
