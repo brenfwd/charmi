@@ -178,11 +178,11 @@ So `f({ a + b })` with a normal parameter is still an ordinary block argument; o
 **Brace matching and escaping (lexer rules):**
 
 1. The lexer tracks a depth counter starting at 1 after the opening `{`. Each unescaped `{` increments, each unescaped `}` decrements; the group ends when depth returns to 0. Nested balanced pairs `{ { } }` therefore need no escaping.
-2. Braces inside string literals, char literals, and comments are not counted, because the lexer tokenizes them normally first (a raw group is still a sequence of real tokens; it is just not parsed).
+2. Braces inside string literals, char literals, and comments are not counted, because the lexer tokenizes them normally first (a raw group is still a sequence of real tokens; it is just not parsed). Comments start at `//`, except that inside a group a `//` right after a non-space byte (`https://x.org`) is text, so a DSL's URLs do not hide the rest of the line (decision raw-group-text-lex).
 3. An unbalanced literal brace is written `\{` or `\}`. These lex as ordinary `{`/`}` punctuation tokens marked `escaped: true`, and do not change the depth. The macro sees them as plain brace tokens (it can check `tok.escaped`).
 4. `\\` inside a raw group is a literal backslash token. A backslash before anything else is an ordinary token.
 5. Unterminated group: error `M0002` pointing at the opening brace, with a note at end of file.
-6. Tokens that are not valid Charmi tokens (e.g. `<div>` is fine, but a stray `@#` is not) are lexed as `Token.Punct` single characters so DSLs can use them. Only unterminated strings/chars are lexer errors inside raw groups.
+6. Tokens that are not valid Charmi tokens (e.g. `<div>` is fine, but a stray `@#` is not) are lexed as `Token.Punct` single characters so DSLs can use them. An unterminated string or char (`Don't`, a lone `"`) is one `Punct` token of one byte (two for `b'`) plus an `S0003` that is kept like the other errors in a group: it is reported only when the group is read as code, so a DSL's apostrophes and quotes never end or break the group.
 
 **Getting code out: splicing.** A call to a comptime function returning `Tokens` or `Ast(K)` in a position that expects code is expanded in place:
 
