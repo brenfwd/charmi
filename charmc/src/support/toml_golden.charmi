@@ -1,0 +1,178 @@
+// support.toml_golden: the tomllib differential test of std.toml: each case
+// of testdata/toml/cases.txt is parsed and dumped as Python's repr of the
+// `tomllib.loads` result, or `error: MSG`, and compared.
+
+import diagnostics.Abort
+import std.collections.List
+import std.heap
+import std.mem
+import std.testing
+import std.toml
+import std.toml.Doc
+import std.toml.Kind
+import std.toml.Strings
+import std.toml.TomlError
+
+const NONE: u32 = 4294967295
+
+/// Appends the canonical dump of node `n` (the goldens hold the same from Python's tomllib
+/// result): `{k: v, ...}`, `[v, ...]`,
+/// strings as Python reprs, `int(N)`, `float(TEXT)`, `true` / `false`,
+/// `date(TEXT)` / `datetime(TEXT)` / `time(TEXT)`.
+@recursive(max_depth = 4000)
+pub fn dump(doc: &Doc, strings: &Strings, n: u32, out: &mut List(u8)) !void {
+    let x = doc.node(n)
+    match x.kind {
+        Kind.Str => toml.py_repr(out, toml.bytes_of(strings, x.text)),
+        Kind.Int => {
+            out.extend_from_slice("int(")?
+            if x.big {
+                out.extend_from_slice("big")?
+            } else {
+                if x.int < 0 { out.push(45)? }
+                let mag: u128 = if x.int < 0 {
+                    (0 -% x.int).truncate(u128)
+                } else {
+                    x.int.truncate(u128)
+                }
+                var buf: [40]u8 = [0u8] ** 40
+                var i: usize = 40
+                var v = mag
+                loop {
+                    if i == 0 { break }
+                    i -%= 1
+                    buf[i] = 48 +% (v % 10).truncate(u8)
+                    v = v / 10
+                    if v == 0 { break }
+                }
+                let all: []u8 = &buf
+                out.extend_from_slice(all.slice(i, 40) ?? "")?
+            }
+            out.push(41)?
+        },
+        Kind.Float => wrap(out, "float(", toml.bytes_of(strings, x.text))?,
+        Kind.Bool => out.extend_from_slice(if x.b { "true" } else { "false" })?,
+        Kind.Datetime => wrap(out, "datetime(", toml.bytes_of(strings, x.text))?,
+        Kind.Date => wrap(out, "date(", toml.bytes_of(strings, x.text))?,
+        Kind.Time => wrap(out, "time(", toml.bytes_of(strings, x.text))?,
+        Kind.Array => {
+            out.push(91)?
+            var e = x.first
+            var first = true
+            while e != NONE {
+                let en = doc.entry(e) ?? break
+                if not first { out.extend_from_slice(", ")? }
+                dump(doc, strings, en.val, out)?
+                first = false
+                e = en.next
+            }
+            out.push(93)?
+        },
+        Kind.Table => {
+            out.push(123)?
+            var e = x.first
+            var first = true
+            while e != NONE {
+                let en = doc.entry(e) ?? break
+                if not first { out.extend_from_slice(", ")? }
+                toml.py_repr(out, toml.bytes_of(strings, en.key))
+                out.extend_from_slice(": ")?
+                dump(doc, strings, en.val, out)?
+                first = false
+                e = en.next
+            }
+            out.push(125)?
+        },
+    }
+    Ok()
+}
+
+fn wrap(out: &mut List(u8), pre: []u8, t: []u8) mem.AllocError!void {
+    out.extend_from_slice(pre)?
+    out.extend_from_slice(t)?
+    out.push(41)
+}
+
+/// Parses `text` and appends either the canonical dump or `error: MSG`.
+pub fn dump_text(strings: &mut Strings, text: []u8, out: &mut List(u8)) Abort!void {
+    var doc = Doc.init(strings.alloc)
+    let r = toml.loads(&mut doc, strings, text)
+    let w: Abort!void = match r {
+        Ok(root) => match dump(&doc, strings, root, out) {
+            Ok(_) => Ok(),
+            Err(_) => Err(Abort.Internal),
+        },
+        Err(TomlError.Decode) => {
+            let a = out.extend_from_slice("error: ")
+            let b = out.extend_from_slice(&doc.err)
+            if a.is_err() or b.is_err() { Err(Abort.Internal) } else { Ok() }
+        },
+        Err(TomlError.OutOfMemory) => Err(Abort.Internal),
+        Err(TomlError.StackExhausted) => Err(Abort.StackExhausted),
+    }
+    doc.deinit()
+    w
+}
+
+const CASES: []u8 = @embed_file("../../testdata/toml/cases.txt")
+
+// The cases file: blocks `=== input` (the TOML text, escaped: `\n` is a
+// newline, `\\` a backslash, `\r` a CR) then `--- expect` (the dump).
+test "tomllib differential cases" {
+    var strings = Strings.init(heap.page())
+    var out = List(u8).init(strings.alloc)
+    var inp = List(u8).init(strings.alloc)
+    var failed: u32 = 0
+    var total: u32 = 0
+    var first_bad = List(u8).init(strings.alloc)
+    var i: usize = 0
+    let src = CASES
+    while i < src.len {
+        // One line: `IN<TAB>EXPECT`.
+        var j = i
+        while j < src.len and src[j] as u32 != 10 { j +%= 1 }
+        let line = src.slice(i, j) ?? ""
+        i = j +% 1
+        let tab = mem.index_of(line, 9) ?? continue
+        inp.clear()
+        unescape(line[0..tab], &mut inp)
+        out.clear()
+        if dump_text(&mut strings, &inp, &mut out) is Err(_) {
+            failed +%= 1
+        }
+        var want = List(u8).init(strings.alloc)
+        unescape(line[tab + 1..line.len], &mut want)
+        if want.as_slice() != out.as_slice() {
+            failed +%= 1
+            if first_bad.len() == 0 {
+                let _ = first_bad.extend_from_slice(line)
+                let _ = first_bad.extend_from_slice(" => ")
+                let _ = first_bad.extend_from_slice(&out)
+            }
+        }
+        want.deinit()
+        total +%= 1
+    }
+    inp.deinit()
+    out.deinit()
+    strings.deinit()
+    let r = testing.expect_msg(failed == 0 and total > 100, &first_bad)
+    first_bad.deinit()
+    r?
+}
+
+fn unescape(s: []u8, out: &mut List(u8)) void {
+    var i: usize = 0
+    while i < s.len {
+        let c = s[i]
+        if c == 92 and i +% 1 < s.len {
+            let n = *(s.get(i +% 1) ?? &0u8)
+            let r: u8 = if n == 110 { 10 } else if n == 114 { 13 } else if n == 116 { 9 } else { n }
+            let _ = out.push(r)
+            i +%= 2
+            continue
+        }
+        let _ = out.push(c)
+        i +%= 1
+    }
+}

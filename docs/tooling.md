@@ -368,6 +368,7 @@ plugin rule with a built-in rule's name takes its place.
 |---|---|---|---|
 | `self-assign` | correctness | `x = x` | removes it |
 | `option-release` | correctness | `errdefer if x is Some(v) { v.deinit() }` (also `defer`; rejected, T0806) | `errdefer x.deinit()` (D-option-release) |
+| `sort-with` | correctness | `xs.sort_by(less)` (also `sort_by_ctx`, `sort_unstable_by`, `sort_unstable_by_ctx`): renamed `sort_with*`; `sort_by(.field)` is the key-path sort | the method renamed |
 | `compound-assign` | style | `x = x + y` (also `-`, `*`, `&`, `\|`, `^`, `+%`, `-%`, `*%`) | `x += y` |
 | `bool-compare` | style | `c == true`, `c != false`, `c == false` | `c`, `not c` |
 | `needless-return` | style | `return v` (or a bare `return`) ending a function | `v` |

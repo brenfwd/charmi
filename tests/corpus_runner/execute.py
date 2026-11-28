@@ -10,8 +10,10 @@ import time
 import zlib
 
 try:
+    import compiler as charmc_compiler
     import jobserver
 except ImportError:  # imported as tests.run_tests
+    from tests import compiler as charmc_compiler
     from tests import jobserver
 
 from .spec import CaseSpec, load_case
@@ -82,6 +84,7 @@ def remote_leg(case: TestCase, opts: Options, first: Result, first_more: Result 
             leg = copy.copy(opts)
             leg.compiler_env = dict(opts.compiler_env)
             leg.compiler_env["XDG_CACHE_HOME"] = os.path.join(d, "xdg-" + who)
+            charmc_compiler.share_c_facts(leg.compiler_env["XDG_CACHE_HOME"])
             leg.compiler_env["CHARMI_REMOTE_CACHE"] = "file://" + remote
             leg.compiler_env["CHARMI_REMOTE_CACHE_WRITE"] = "1" if write else "0"
             leg.compiler_env.pop("CHARMI_CACHE_ONLY", None)

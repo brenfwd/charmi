@@ -1,6 +1,6 @@
 # Effective Charmi: idioms
 
-Date: 2026-11-08.  The definition of idiomatic Charmi: numbered, checkable rules that reviews and rewrites cite
+Date: 2026-11-08; audited against origin/master 2026-11-28.  The definition of idiomatic Charmi: numbered, checkable rules that reviews and rewrites cite
 ("idioms E2").  `docs/spec/index.md` defines the language and `docs/getting-started.md` the tour (with a Rust mapping); `docs/style.md`
 covers layout (the formatter's job) and is not repeated here.  This guide covers what to write: which construct,
 which data shape, which std API.
@@ -12,9 +12,10 @@ constructors, dict-of-ints side tables).  File:line references are to commit 054
 code, so search for the quoted text if a line has moved.  Counts are over `charmc/src` (200,835 lines, 8,031
 functions), with std (35,222 lines) or the Minecraft example (13,285 lines) in brackets where it helps.
 
-**Verified.**  Every "after" sample was compiled and run, inside a small probe program, with the charmc built from
-0540d44 (`build/charmc/3f54...`), and the rule's claim checked (a probe that should fail was checked to fail with
-the code given).  Fragments elide the surrounding declarations.
+**Verified.**  Every "after" sample was compiled in a small probe program and the rule's claim checked (a probe that
+should fail was checked to fail with the code given); the 2026-11-28 audit re-checked the samples and the diagnostic
+codes against origin/master.  Fragments elide the surrounding declarations.  Forms marked "(since DATE)" need a charmc
+newer than that date (the installed e02de03 rejects them).
 
 **Awkward today.**  Some rules state the best form the language allows now, and that form still has friction.
 Those rules say so and name the backlog item (`docs/backlog.md`, "Language ergonomics", and the charmc study
@@ -168,14 +169,16 @@ Keep the plain `?T` accessor (`get`): callers whose absence is a normal outcome 
 *Why:* the decision "missing id means internal error" is made in one place, the error type's declaration; call
 sites read as the data access they are.
 
-### E5. `defer x.deinit()` right after acquiring; `errdefer` only when success must not release
+### E5. `defer var x = ..` where `x` is made; `errdefer var` only when success must not release
 
 *Look for:* the same `x.deinit()` written before several `return`s or `continue`s (265 charmc functions released a
 value on two or more exits before `errdefer`); cleanup cascades where each early return repeats the previous one's
 releases plus one; an `errdefer x.deinit()` paired with a tail `x.deinit()`; a function split into an owner and a
 worker only so that the worker can return early.
 
-*Write:* `defer x.deinit()` on the line after `x` is made.  It runs at every exit below it (the end, `return`,
+*Write:* `defer var x = T.init(a)` (`defer let` for a value never mutated; the release is `x`'s `@release` method, else
+`deinit`), or `defer x.deinit()` on the line after `x` is made when the binding needs another form.  Nothing releases a
+linear value for you: an unreleased one is L0001, so the release is written once, here.  It runs at every exit below it (the end, `return`,
 `break`, `continue`, `?`) where `x` is still live, and is skipped where `x` was handed on (`Ok(x)`, moved into a
 struct, consumed by `x.close()?`), so it is also right for a value the function returns.  In a loop body it runs
 at each iteration's end.  A deferred call's result is dropped, so where a `close()` error matters, close explicitly
@@ -202,8 +205,7 @@ for cleanup that must not run on success (a rollback):
 
 // after: one release, written where the value is made
 fn first_dup(alloc: Allocator, xs: []u32) AllocError!?u32 {
-    var seen = Set(u32).init(alloc)
-    defer seen.deinit()
+    defer var seen = Set(u32).init(alloc)
     for x in xs {
         if not seen.insert(x)? { return Ok(Some(x)) }
     }
@@ -212,8 +214,7 @@ fn first_dup(alloc: Allocator, xs: []u32) AllocError!?u32 {
 
 // a value the function returns: freed on the error paths, handed over by `Ok(out)`
 fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
-    var out = List(u32).init(xs.alloc)
-    defer out.deinit()
+    errdefer var out = List(u32).init(xs.alloc)
     out.extend_from_slice(xs.as_slice())?
     out.push(x)?
     Ok(out)
@@ -223,7 +224,7 @@ fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
 The model: examples/minecraft/bot/src/bot/client.charmi (`status_ping`: one `defer` per value, every step `?`).
 
 *Why:* each release written once, next to the acquisition, is a release that cannot be forgotten on a path added
-later; the checker proves the rest (L0001, L0202: a `defer` whose values are consumed on some paths to an exit and
+later; the checker proves the rest (L0001, L0002: a `defer` whose values are consumed on some paths to an exit and
 not on others is an error, not a silent double release).
 
 ### E6. Never drop an error silently
@@ -318,7 +319,7 @@ let LoginIn.Start(start) = login_in(pid, buf)? else { return Err(ConnError.Proto
 
 The `else` block must leave (`return`, `break`, `continue`; T0205).  On a linear enum whose other variant carries a
 linear payload, name it and consume it: `let .Ok(c) = r else |other| { other.close()  return }` (L0005 otherwise);
-`other` is the whole value, so this reads best when the enum has a consuming method (`close`, `deinit`).
+`other` is narrowed to the non-matching variants (a `match` on it needs no arm for the matched one), so a consuming method (`close`, `deinit`) is optional.
 
 *Why:* the main path stays unindented; the exit is visible at the end of the line.
 
@@ -597,8 +598,7 @@ var name = out.init_like()
 ```charmi
 /// Copies of `xs` ending in `x`, in a list over the same allocator.
 fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
-    var out = xs.init_like()
-    errdefer out.deinit()
+    errdefer var out = xs.init_like()
     out.extend_from_slice(xs.as_slice())?
     out.push(x)?
     Ok(out)
@@ -858,14 +858,14 @@ depend on hashing (`Map` iteration order is unspecified): sort, or use an insert
 or a record type made only so that `sort()` finds a `less`.
 
 *Write:* `sort_by_key` when the order is a key's order (integers, `bool`, `[]u8` bytewise, tuples part by part, or an
-`Ordered` type), `sort_by_ctx` when the comparison reads other state (a table the elements index into), and
-`sort_by` for a plain comparison.  The closures' parameter types are inferred:
+`Ordered` type), `sort_with_ctx` when the comparison reads other state (a table the elements index into), and
+`sort_with` for a plain comparison.  The closures' parameter types are inferred:
 
 ```charmi
 recs.sort_by_key(fn (r) { r.id })?                // stable
 names.sort_by_key(fn (n) { (n.len, *n) })?        // by length, then bytes
-ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?        // highest score first
-ids.sort_unstable_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })  // no allocation
+ids.sort_with_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?        // highest score first
+ids.sort_unstable_with_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })  // no allocation
 ```
 
 Before (charmc build/project.charmi `sort_texts`, an insertion sort written out because the comparison needs `ds`):
@@ -885,10 +885,10 @@ while i < xs.len() {
 }
 ```
 
-After: `xs.sort_unstable_by_ctx(ds, fn (d, a, b) { mem.compare(u8, d.get_text(*a), d.get_text(*b)) == .Less })`.
+After: `xs.sort_unstable_with_ctx(ds, fn (d, a, b) { mem.compare(u8, d.get_text(*a), d.get_text(*b)) == .Less })`.
 
-A closure passed to `sort_by` or `sort_by_key` may capture (`xs.sort_by(fn |by| (a, b) { a.size > by })?`); when the
-comparison reads a table of other state, `sort_by_ctx` with a context type and an infallible accessor (`scores.of(i)`)
+A closure passed to `sort_with` or `sort_by_key` may capture (`xs.sort_with(fn |by| (a, b) { a.size > by })?`); when the
+comparison reads a table of other state, `sort_with_ctx` with a context type and an infallible accessor (`scores.of(i)`)
 keeps the closure one comparison.
 
 ### I6. Composite keys: a tuple, a small struct or an enum
@@ -1107,7 +1107,7 @@ does the work; `std.str.fmt` (std/str.charmi:48) expands to a tuple, one `compti
 ### M3. Report misuse in the user's terms, at the user's span
 
 *Write:* `@compile_error_at(tok.span, "identifiers only")` pointing at the offending argument, with a message that
-names what was written and what is expected (CLAUDE.md, "Diagnostics are part of the feature").  Build the message
+names what was written and what is expected (skill `charmi-language-feature`: diagnostics are part of the feature).  Build the message
 with `std.meta.text.fmt`, which shows types by name:
 
 ```charmi
@@ -1167,9 +1167,9 @@ is none) or for `heap.page()` (L6).
 
 ### A2. `Env` stays at the top; workers get capabilities
 
-*Write:* `main(env: Env)` (or one owner function) takes what is needed from `env` (`env.allocator()`,
+*Write:* `main(env: &Env)` (since 2026-11-24; `env: Env` to own it and call `env.finish()` yourself) takes what is needed from `env` (`env.allocator()`,
 `env.stdout()`, `env.fs()`) and passes those to workers as parameters (`alloc: Allocator`, `w: dyn io.Writer`,
-`fs: &Fs`).  Call `env.finish()` after their last use (L0104 otherwise).
+`fs: &Fs`).  With `env: Env`, call `env.finish()` after their last use (L0104 otherwise).
 
 *Why:* a function's parameters say what it can do (files? output? memory?), and tests can pass their own.
 
@@ -1379,11 +1379,11 @@ only for loop indexes and the parameters of tiny closures.
 | E2 | `@from` on the variant, then `?`; `.map_err(E.V)?` for the rest | |
 | E3 | `?`, not `Err(e) => return Err(e)` | |
 | E4 | `@from(None) Internal`; callers `?` on the `?T` lookup | |
-| E5 | `defer x.deinit()` after acquiring; `errdefer` only for rollbacks | |
+| E5 | `defer var x = ..` where made; `errdefer var` for values handed on; no implicit release | |
 | E6 | never drop an error silently | |
 | E7 | `?T` for absence, `E!T` for failure | |
 | O1 | `opt ?? default` | |
-| O2 | `?? return / break / continue`; `let P = e else { return }` for other patterns | `let .. else \|other\|` lacks variant narrowing (11e reviews) |
+| O2 | `?? return / break / continue`; `let P = e else { return }` for other patterns | |
 | O3 | nested patterns, tuple scrutinees, or-patterns | |
 | O4 | match the real enum; no shadow tag enums, no tag casts; `==` on payload-free enums; `e is PAT` for a yes/no test | |
 | O5 | `if e is PAT { .. }`, not an empty arm | |
@@ -1405,7 +1405,7 @@ only for loop indexes and the parameters of tiny closures.
 | I2 | `for i in a..b` | |
 | I3 | `loop { let x = w.pop() ?? break }` | |
 | I4 | std bulk operations; deterministic order | |
-| I5 | `sort_by_key`, `sort_by_ctx` | |
+| I5 | `sort_by_key`, `sort_with_ctx` | |
 | I6 | tuple / struct / enum keys | |
 | S1 | `fmt` + `format` views, not append chains | `io.println` format-arg `C0005` span; `out.println` method |
 | S2 | `b'x'` / `'x'`, never numeric codes | |

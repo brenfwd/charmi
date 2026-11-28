@@ -170,21 +170,29 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
   (`LANDED <lane> ... (optimistic, N s) categories=...`).  More than 2 reverts in a category's last 10 optimistic
   landings log `DEMOTED <category>`: its lanes are gated from then on.  Look at why (`./x queue stats` per category),
   tighten the table in `lane_class.py` if a path was misfiled, then `./x queue promote <category>`.
-- **Gated path: batches of at most 4** (oldest first, `MAX_BATCH`), skipping lanes that clash with one already in the
-  batch (`CLASH-DEFERRED`).  Merge as `origin/integ` -> preflight -> regen -> spot checks -> bootstrap (fast gate; full gate only for seed/toolchain pins; priority lanes batch together) -> fast-forward
-  push.  A lane that conflicts with the trunk goes to needs-author; one that conflicts only with a batch-mate waits for
-  the next batch.  A red stage bisects the batch and evicts the culprit (`EVICTED`, needs-author); the rest re-run
-  only the red stage (and regen) and land.
+- **Gated path: batches of at most 4** (oldest first, lanes whose own check passed first, `MAX_BATCH`), skipping lanes
+  that clash with one already in the batch (`CLASH-DEFERRED`).  Merge as `origin/integ` (the runner's alone) -> preflight
+  -> regen -> spot checks -> smoke -> bootstrap (fast gate; full gate only for seed/toolchain pins) -> fast-forward push.  A lane
+  that conflicts with the trunk goes to needs-author; one that conflicts only with a batch-mate waits for the next batch.
+- **Per-lane check** (`CHECKED <lane>`): while it has nothing to land, the fast worker runs each gated lane alone on the
+  trunk (merge, preflight, its tests).  Red alone -> needs-author at once, no bisect.  A batch never waits for it.
+- **A red stage never waits for a person** (`tools/coord/queue_policy.py`, the decisions as pure functions).  The failing
+  items are run again on the candidate (`FLAKE`), then on the trunk alone:
+  red there too -> `WAIVED <stage> ... (TRUNK RED ...)`, the stage counts as green and the lanes land; a timeout or kill
+  -> run again, then `INFRA ...` and the lanes are pending again for 10 min (never a lane's failure); a failure the
+  trunk does not have -> the one lane is held, or the batch is bisected (45 min of probes at most) and the culprit
+  `EVICTED`, or with no lane named `SPLIT` (each lane rides alone).
 - **needs-author** = held until the lane's branch moves (`RETRY` when it does).  Every hold is one log line,
   `NEEDS-AUTHOR <lane> <CONFLICT|EVICTED|REVERTED|FAST-RED> <details>`: **relay it to the lane's agent** (or spawn a
   short fixer lane on that branch if the author is gone).  The author fixes, rebases, pushes; no re-add needed.
-- **Fixers only when the trunk itself is red:** a batch red that no lane caused (`RED <stage> ... a fixer pushes the
-  fix to origin/integ`), a `TRUNK RED` whose culprit is not a fast or optimistic lane, or a revert that did not apply.  Then ONE fixer
-  (Opus) with the log line and `./x why queue`, on a branch from `origin/integ` (or the trunk for a TRUNK RED), pushing
-  fast-forward only.
+- **A red trunk is fixed by a lane**, never by a push: `WAIVED ...` / `TRUNK RED ...` in the log and `trunk red since`
+  in `./x queue list` name what is red; ONE fixer (Opus) branches from `origin/<trunk>`, fixes, and runs
+  `./x queue add <branch> --priority`.  The queue lands it on the red trunk like any lane (a priority lane joins the
+  running batch while its cheap stages run).  Nobody pushes `origin/integ` or the trunk by hand, and nothing waits
+  for it meanwhile.
 - **`--priority`** puts a lane first on its path, alone (a batch of one when gated): this replaces "ungated per user"
   landings.  `--quiet` still makes a gated lane ride alone in its turn.
-- **You watch one file:** `./x wait ~/.local/share/charmi-coord/queue/log -k 'LANDED|RED|CONFLICT|NEEDS-AUTHOR|REVERTED'
+- **You watch one file:** `./x wait ~/.local/share/charmi-coord/queue/log -k 'LANDED|WAIVED|TRUNK RED|NEEDS-AUTHOR|REVERTED|SPLIT|INFRA'
   --since <timestamp of the last event handled>` in the background, re-armed after each event with its timestamp.
   `./x queue list` shows the runner, the batch, the pending lanes with their class, the needs-author lanes and the
   last events; `./x queue stats` gives queue-to-land (median, p90) and reverts per path, optimistic landings, reverts
@@ -192,8 +200,8 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
 - **Decision numbers are the queue's:** lanes leave notes in `docs/decisions/unassigned/`; `regen.sh --train` (both
   paths) numbers them.
 - **Only the queue pushes the trunk.**  No hand merges or pushes; a lane that must land now is `--priority`.
-- **The runner** is the user service `charmi-queue.service` (`./x queue status|restart`; restart after its code changes;
-  kill no stray runner by hand).  `./x queue edit LANE --tests "..."` fixes a queued lane's tests live.  master-ci is
+- **The runner** is the user service `charmi-queue.service` (`./x queue status|restart`; it starts itself again
+  when a landing changes `tools/coord`; kill no stray runner by hand).  `./x queue edit LANE --tests "..."` fixes a queued lane's tests live.  master-ci is
   `~/.local/bin/charmi-master-ci` (install from `tools/master_ci.sh`); a fast or optimistic lane does not make it yield.
 - **Keep lanes small and rebased:** `./x rebase` and `./x preflight` before `add`.
 

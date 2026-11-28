@@ -190,6 +190,15 @@ pub(package) fn parker_wait_readable(_s: usize, fd: i32, timeout_ns: u64) i32 {
     }
 }
 
+/// Whether `src` has anything to read right now (data, end of stream or an error a read would report): a
+/// single non-blocking look, on a fiber or off, that never parks or registers a waiter.
+pub(package) fn readable_now(comptime S: Source, src: &S) bool {
+    match wait_off_fiber(src.raw_fd(), Interest.READABLE, None, Some(Duration.ZERO)) {
+        Err(IoError.WouldBlock) => false,
+        _ => true,
+    }
+}
+
 /// Waits until `src` is writable (as `wait_readable`: at most one concurrent
 /// write waiter per descriptor, `AlreadyExists` for a second; a concurrent
 /// read wait on the same descriptor is allowed).
@@ -234,14 +243,14 @@ pub fn Stream(comptime S: Transport) type {
         }
 
         /// A time limit for each wait of `read` and `write` (None: forever),
-        /// on the scheduler's clock; expiry is `Err(IoError.WouldBlock)`.  With
+        /// on the scheduler's clock; expiry is `Err(IoError.TimedOut)` (a stalled peer).  With
         /// no scheduler on the thread there is no clock to read: each `poll(2)`
         /// then waits at most `t` on the kernel's timer.
         pub fn set_timeout(self: &mut Self, t: ?Duration) void { self.timeout = t }
 
         /// A limit for the whole connection (None: none): once `clock` reads `at`, every `read` and `write` is
-        /// `Err(IoError.WouldBlock)`, however steadily the other end sends.  `set_timeout` limits one wait only, so a
-        /// peer sending a byte just inside it each time holds the connection forever without this.
+        /// `Err(IoError.DeadlineExceeded)`, however steadily the other end sends.  `set_timeout` limits one wait only, so
+        /// a peer sending a byte just inside it each time holds the connection forever without this.
         pub fn set_deadline(self: &mut Self, clock: &time.Clock, at: ?time.Instant) void {
             self.until = match at {
                 Some(i) => Some(Until { clock: clock, at: i }),
@@ -249,15 +258,22 @@ pub fn Stream(comptime S: Transport) type {
             }
         }
 
-        // The longest the next wait may take: the timeout, cut to what is left before the deadline
-        // (`Err(WouldBlock)` once it has passed).
-        fn wait_time(self: &Self) IoError!?Duration {
-            let u = self.until ?? return Ok(self.timeout)
-            let left = u.at.since(u.clock.now()) ?? return Err(IoError.WouldBlock)
-            if left.is_zero() { return Err(IoError.WouldBlock) }
+        /// Whether a `read` would find something now (bytes, end of stream or an error): never waits.
+        pub fn readable_now(self: &Self) bool { readable_now(Fd, &Fd { fd: self.stream.raw_fd() }) }
+
+        // How long the next wait may take: the timeout, cut to what is left before the deadline
+        // (`Err(DeadlineExceeded)` once it has passed), and the error its expiry is.
+        fn wait_time(self: &Self) IoError!Wait {
+            let u = self.until ?? return Ok(Wait.within(self.timeout, IoError.TimedOut))
+            let left = u.at.since(u.clock.now()) ?? return Err(IoError.DeadlineExceeded)
+            if left.is_zero() { return Err(IoError.DeadlineExceeded) }
             match self.timeout {
-                Some(t) => Ok(Some(if t.as_nanos() < left.as_nanos() { t } else { left })),
-                None => Ok(Some(left)),
+                Some(t) => if t.as_nanos() < left.as_nanos() {
+                    Ok(Wait.within(Some(t), IoError.TimedOut))
+                } else {
+                    Ok(Wait.within(Some(left), IoError.DeadlineExceeded))
+                },
+                None => Ok(Wait.within(Some(left), IoError.DeadlineExceeded)),
             }
         }
 
@@ -274,7 +290,7 @@ pub fn Stream(comptime S: Transport) type {
         }
 
         fn read_until_cancel(self: &mut Self, buf: []mut u8, cancel: ?sync.Cancel) IoError!usize {
-            let w = Wait.of(self.wait_time()?, cancel)
+            let w = self.wait_time()?.cancelled_by(cancel)
             loop {
                 match self.stream.read(buf) {
                     Err(IoError.WouldBlock) => wait_fd_cancel(
@@ -299,7 +315,7 @@ pub fn Stream(comptime S: Transport) type {
         }
 
         fn write_until_cancel(self: &mut Self, buf: []u8, cancel: ?sync.Cancel) IoError!usize {
-            let w = Wait.of(self.wait_time()?, cancel)
+            let w = self.wait_time()?.cancelled_by(cancel)
             loop {
                 match self.stream.write(buf) {
                     Err(IoError.WouldBlock) => wait_fd_cancel(
@@ -462,7 +478,7 @@ pub const Listener = @satisfies(Source) linear struct {
                 Err(IoError.WouldBlock) => wait_fd_cancel(
                     self.inner.raw_fd(),
                     Interest.READABLE,
-                    Wait.of(None, cancel),
+                    Wait.within(None, IoError.WouldBlock).cancelled_by(cancel),
                 )?,
                 Err(e) => return Err(e),
             }
@@ -501,8 +517,8 @@ pub(package) fn connect(net_cap: &net.Net, addr_to: net.SocketAddr) IoError!Conn
 /// so under a `manual_clock` the connect must complete or fail by itself;
 /// on a thread without one, `poll(2)` waits at most `t`; a zero `t`
 /// gives up at once unless the connection is already made): past
-/// it the attempt is abandoned with `Err(IoError.WouldBlock)`, as a `Conn`
-/// read timeout is, instead of the kernel's minutes-long SYN retries.  The
+/// it the attempt is abandoned with `Err(IoError.TimedOut)`, as a `Conn`
+/// `set_timeout` is, instead of the kernel's minutes-long SYN retries.  The
 /// `Conn` has no read or write timeout yet (`set_timeout`).
 pub(package) fn connect_timeout(
     net_cap: &net.Net,
@@ -532,11 +548,32 @@ pub(package) fn connect_rfcomm(
     )
 }
 
-// Waits until the connecting stream `s` is writable (or `t` passes), then reports its connect error;
-// the stream is closed on any failure.
+/// As `connect_rfcomm`, ending with `Err(IoError.Cancelled)` as soon as `c` is cancelled (a service stop during
+/// a page need not wait out `t`); the half-made link is closed.
+pub(package) fn connect_rfcomm_or(
+    c: sync.Cancel,
+    net_cap: &net.Net,
+    addr: net.BtAddr,
+    channel: u8,
+    t: ?Duration,
+) IoError!RfcommConn {
+    if c.is_cancelled() { return Err(IoError.Cancelled) }
+    finish_connect_until_cancel(
+        net.RfcommStream,
+        net.RfcommStream.connect_nonblocking(net_cap, addr, channel)?,
+        Wait.within(t, IoError.TimedOut).cancelled_by(Some(c)),
+    )
+}
+
 fn finish_connect(comptime S: Connecting, stream: S, t: ?Duration) IoError!Stream(S) {
+    finish_connect_until_cancel(S, stream, Wait.within(t, IoError.TimedOut))
+}
+
+// Waits until the connecting stream `s` is writable (or `w` runs out), then reports its connect error;
+// the stream is closed on any failure.
+fn finish_connect_until_cancel(comptime S: Connecting, stream: S, w: Wait) IoError!Stream(S) {
     var s = stream
-    if wait_fd(s.raw_fd(), Interest.WRITABLE, deadline_of(t), limit_of(t)) is Err(e) {
+    if wait_fd_cancel(s.raw_fd(), Interest.WRITABLE, w) is Err(e) {
         s.close()
         return Err(e)
     }
@@ -754,22 +791,34 @@ pub(package) fn wait_writable_or(
     wait_or(S, src, Interest.WRITABLE, c, deadline_of(t))
 }
 
-// How one blocking call waits: for at most `t` (the scheduler's clock, or the kernel's off the fibers), and
-// until `cancel` (if any) fires.
+// How one blocking call waits: for at most `t` (the scheduler's clock, or the kernel's off the fibers; `expiry` is
+// the error that running out is), and until `cancel` (if any) fires.
 const Wait = struct {
     cancel: ?sync.Cancel,
     deadline: ?u64,
     limit: ?Duration,
+    expiry: IoError,
 
-    fn of(t: ?Duration, cancel: ?sync.Cancel) Wait {
-        Wait { cancel: cancel, deadline: deadline_of(t), limit: limit_of(t) }
+    fn within(t: ?Duration, expiry: IoError) Wait {
+        Wait { cancel: None, deadline: deadline_of(t), limit: limit_of(t), expiry: expiry }
+    }
+
+    fn cancelled_by(self: Wait, cancel: ?sync.Cancel) Wait {
+        Wait { cancel: cancel, deadline: self.deadline, limit: self.limit, expiry: self.expiry }
     }
 }
 
 // `wait_fd`, also ending when `cancel` (if any) fires: `Err(Cancelled)` then.  Off the fibers the
-// cancel is only looked at before the wait.
+// cancel is only looked at before the wait.  The time running out is `Err(w.expiry)`.
 fn wait_fd_cancel(fd: i32, interest: Interest, w: Wait) IoError!void {
-    let Wait { cancel, deadline, limit } = w
+    match wait_fd_until_cancel(fd, interest, w) {
+        Err(IoError.WouldBlock) => Err(w.expiry),
+        r => r,
+    }
+}
+
+fn wait_fd_until_cancel(fd: i32, interest: Interest, w: Wait) IoError!void {
+    let Wait { cancel, deadline, limit, expiry: _ } = w
     let c = cancel ?? return wait_fd(fd, interest, deadline, limit)
     if c.is_cancelled() { return Err(IoError.Cancelled) }
     if current_fiber() is None { return wait_fd(fd, interest, deadline, limit) }
