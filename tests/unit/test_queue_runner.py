@@ -658,6 +658,18 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertNotIn(" EVICTED", events)
         self.assertIn("a fixer pushes the fix", events)
 
+    def test_a_capped_spot_re_run_red_on_master_alone_is_a_red_master_not_a_bisect(self):
+        """2026-11-28: capped runs skipped the TrunkRed check and fell back to 90 min of spot probes."""
+        probed = []
+        def probe(lanes):
+            probed.append(lanes)
+            return True, "FAIL: test_overview (tests.charmc.test_charmi_cmd.HelpTests.test_overview)"
+        with mock.patch.object(qr, "git"), mock.patch.object(qr, "log"):
+            with self.assertRaises(qr.TrunkRed):
+                qr.attribute_by_rerun(".", None, ["a", "b"], "spot checks", "1 target(s)", lambda: (False, "red"),
+                                      probe, "spot re-run", "spot", rerun_decides=False, trunk_decides=True)
+        self.assertEqual(probed, [[]])
+
     def test_a_re_run_that_times_out_on_master_does_not_read_as_a_red_master(self):
         self.set_evict(True)
         self.steps.rerun_times_out_without_a_red_file = True
