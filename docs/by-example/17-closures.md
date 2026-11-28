@@ -64,7 +64,7 @@ pub fn main(env: Env) !void {
 
     defer var xs = List(u32).init(env.allocator())
     for x in [5u32, 3, 9, 1] { xs.push(x)? }
-    xs.sort_by(fn (a, b) { *a > *b })?  // descending (a stable sort may allocate)
+    xs.sort_with(fn (a, b) { *a > *b })?  // descending (a stable sort may allocate)
     let limit: u32 = 4
     let big = xs.find(fn |limit| (x: &u32) bool { *x > limit })  // the first element over 4
     out.println("sorted first {}, found {}", *(xs.first() ?? &0), *(big ?? &0))?
@@ -109,7 +109,7 @@ first: 14, big: true
 - A generic function taking a closure that may capture declares its type with a bound, `comptime F: fn(&u32)
   bool, pred: F`; the call leaves `F` out and the closure's types come from the bound.
 - A closure with a `&mut` capture must be a `var`, because calling it changes it.
-- `sort_by` takes `fn (a, b) bool` that returns true when `a` comes first; `a` and `b` are references.
+- `sort_with` takes `fn (a, b) bool` that returns true when `a` comes first; `a` and `b` are references.
 - A closure without captures is an ordinary `fn` value and can be stored or returned.
 - A function returns a capturing closure with the result type `impl fn(i32) i32`: the caller gets the closure's own
   type, callable as `fn(i32) i32` (linear if it captured a linear value), and the closure leaves its types out.
@@ -128,6 +128,6 @@ first: 14, big: true
   its closure returns.  A body that uses `?` on an error union gets an error-union result `S!T`, its own error set
   `S` and the type `T` its tail gives (decision closure-try-infer).  A body that cannot give a type (`None`,
   `Ok(x)`, a `?` on an optional) writes the result: `fn (x) ?u32 { .. }`.
-- `sort_by` takes a comparison, `find` and `position` take a predicate.
+- `sort_with` takes a comparison, `find` and `position` take a predicate.
 
 Previous: [Generics and comptime](16-generics-and-comptime.md) | [Index](README.md) | Next: [Linear types and defer](18-linear-types-and-defer.md)

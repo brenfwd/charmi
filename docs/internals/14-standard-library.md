@@ -114,7 +114,7 @@ examples and std's tests for whoever has one.
   deinit); other linear elements leave through `drain()` -> `Drain.next` ->
   `Step.Item` / `Step.Done(Empty)` -> `Empty.free_empty()` (made by the
   private `DrainOf` / `StepOf` / `EmptyOf`; each container has a private
-  `drain_take(at)` and `release()`).  Sorting (`sort`, `sort_by`: merge
+  `drain_take(at)` and `release()`).  Sorting (`sort`, `sort_with`: merge
   sort with scratch from `alloc`; `sort_unstable[_by]`: heapsort) and
   PriorityQueue order by `Ordered.less` or `<` (`orderable`,
   `less_than`); Map / Set hash with `hash_key` / `keys_equal` (`Hashable`

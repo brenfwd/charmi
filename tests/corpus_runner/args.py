@@ -124,6 +124,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cache-smoke", action="store_true",
                     help="fast pre-merge subset of --cache-twice (~32 representative run/reject/test/package cases, "
                          "including -g and file:// remote cache legs; D-2485)")
+    ap.add_argument("--cache-sample-every", type=int, default=0, metavar="N",
+                    help="with --cache-twice: judge one case in N (chosen by --sample-seed, so the picks rotate) "
+                         "plus every case --touched-since names, not all of them; 0: all (the default)")
+    ap.add_argument("--touched-since", default="", metavar="REF",
+                    help="the cases whose files differ from REF (git diff) are always in --cache-smoke's and "
+                         "--cache-sample-every's selection")
     ap.add_argument("--sample-seed", default="", metavar="SEED",
                     help="sample the gate's work, deterministically from SEED (./ci.sh --sample: HEAD's tree hash): "
                          "each case is built with one of the --also-variants flag sets, every "

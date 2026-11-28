@@ -33,7 +33,7 @@ def master_ci_sha(text: str | None) -> str:
 
 class MasterCi(core.Extension):
     """`--master-ci [SHA]`: the verdict file's line starts with the full commit id:
-    `<sha> GREEN|RED <stages> [culprit <sha>]`."""
+    `<sha> GREEN|RED <stages> [culprit <sha>]|INFRA <stages>` (T1, tools/master_ci.sh)."""
     usage = "--master-ci [SHA]"
 
     def __init__(self):
@@ -41,7 +41,7 @@ class MasterCi(core.Extension):
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--master-ci", nargs="?", const="", metavar="SHA",
-                            help=f"wait for master-ci's verdict on SHA (default: {ORIGIN_TRUNK}); exit 0 GREEN, 1 RED")
+                            help=f"wait for master-ci's verdict on SHA (default: {ORIGIN_TRUNK}); exit 0 GREEN, 1 RED, 2 INFRA (out of time)")
 
     def conditions(self, args: argparse.Namespace) -> list:
         if args.master_ci is None:
@@ -55,7 +55,8 @@ class MasterCi(core.Extension):
     def exit_code(self, args: argparse.Namespace, met: list) -> int | None:
         if self.verdict is None:
             return None
-        return 0 if " GREEN" in self.verdict.found else 1
+        found = self.verdict.found
+        return 0 if " GREEN" in found else 2 if " INFRA" in found else 1
 
 
 def add_wait(sub) -> None:

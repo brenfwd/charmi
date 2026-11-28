@@ -149,6 +149,9 @@ class WaitTest(unittest.TestCase):
             code, out = self.run_cmd("--master-ci", "64d46d1b", "-t", "5")
             self.assertEqual(code, 1)
             self.assertIn("RED minecraft_load", out)
+            os.remove(verdict)
+            self.append("64d46d1ba0c1 INFRA bootstrap\n", verdict)
+            self.assertEqual(self.run_cmd("--master-ci", "64d46d1b", "-t", "5")[0], 2)  # out of time: not RED
 
     def test_a_timeout_says_it_is_not_a_result(self):
         self.append("f6bcd24b GREEN\n")

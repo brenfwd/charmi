@@ -1,0 +1,1253 @@
+// std.compress.zip: a safe-by-default reader of zip archives (PKWARE APPNOTE 6.3), for untrusted input
+// .
+//
+//     import std.compress.zip
+//
+//     var archive = zip.Archive.open(alloc, bytes, zip.Limits {})?    // safe defaults; any field overridable
+//     defer archive.deinit()
+//     for e in archive.entries() {
+//         if e.is_dir() { continue }
+//         var data = List(u8).init(alloc)
+//         archive.read(e, &mut data)?                                 // inflated, size and CRC-32 checked
+//     }
+//     var r = archive.reader(archive.find("pack.mcmeta") ?? return Err(..))?   // streaming, bounded memory
+//
+// `open` parses the end record (ZIP64 included) and the whole central directory, reads every entry's local header
+// and refuses, with a `ZipError` naming the entry's index, anything a careless extractor would get wrong:
+// names that are not plain relative UTF-8 paths (`..`, `.`, empty components, a leading `/`, `\`, `:` drive
+// letters, control characters), duplicate names (ASCII case folded, so `A` and `a` collide on any file system),
+// a name that is both a file and a directory, symbolic links and other special files, encrypted entries, methods
+// other than stored (0) and deflate (8), a local header that disagrees with the central one, entries whose bytes
+// overlap one another or the directory (overlapping-entry and quoted-overlap zip bombs), and every `Limits` cap:
+// entry count, each entry's and the total uncompressed size, and the compression ratio.  Nothing is allocated
+// from a declared size: the entry list grows as real directory records are read, and an entry inflates into the
+// caller's list, capped at its declared size (std.compress.inflate's `limit`), so a lying header costs no more
+// than the cap.  Reading checks the produced size and CRC-32 (std.hash.crc32) against the directory.
+//
+// The core works over `[]u8` and does no I/O, so it runs at comptime and in `[[build.generate]]` generators;
+// `read_file` loads an archive from a `std.fs.File` (bounded by `Limits.max_archive_size`).  Writing archives is
+// a later lane.  Pure safe Charmi.
+
+import std.collections.List
+import std.compress.deflate
+import std.compress.inflate
+import std.fs
+import std.hash.crc32
+import std.heap
+import std.io
+import std.mem
+import std.str
+import std.testing
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+const InflateError = inflate.InflateError
+
+/// The caps `Archive.open` enforces.  `Limits {}` is safe for an upload; set a field to loosen or tighten one cap
+/// (`Limits { max_total_size: 4 << 30 }`).
+pub const Limits = struct {
+    /// Most entries the central directory may list.
+    pub max_entries: usize = 65536,
+    /// Largest uncompressed size of one entry.
+    pub max_entry_size: u64 = 256 << 20,
+    /// Largest sum of every entry's uncompressed size.
+    pub max_total_size: u64 = 1 << 30,
+    /// Largest uncompressed-to-compressed ratio of one entry (deflate tops out near 1032:1; real data stays
+    /// far below 100:1).  An entry of at most `max_ratio` bytes always passes.
+    pub max_ratio: u64 = 200,
+    /// Longest entry name in bytes.
+    pub max_name_len: usize = 1024,
+    /// Largest archive `read_file` loads.
+    pub max_archive_size: u64 = 1 << 30,
+}
+
+/// Why an archive or an entry was refused.  A payload is the index of the entry in `Archive.entries()`.
+pub const ZipError = enum {
+    /// No end of central directory record: not a zip archive (or junk after it).
+    NoEndRecord,
+    /// A record runs past the end of the archive.
+    EndOfInput,
+    /// A record has a bad signature, an inconsistent length or a missing ZIP64 field.
+    Invalid,
+    /// The archive spans several disks.
+    MultiDisk,
+    /// More entries than `max_entries`.
+    TooManyEntries,
+    /// This entry's name is empty, too long, not UTF-8, absolute, or has `..`, `.`, an empty component, `\`,
+    /// `:` or a control character.
+    UnsafePath(usize),
+    /// This entry's name repeats an earlier one (ignoring ASCII case).
+    DuplicateName(usize),
+    /// This entry is a file whose name another entry uses as a directory.
+    FileAndDirectory(usize),
+    /// This entry is encrypted.
+    Encrypted(usize),
+    /// This entry uses a compression method other than stored or deflate.
+    UnsupportedMethod(usize),
+    /// This entry is a symbolic link or another special file, or a directory with contents.
+    SpecialFile(usize),
+    /// This entry is larger than `max_entry_size`.
+    EntryTooLarge(usize),
+    /// The entries add up to more than `max_total_size` (this one crossed it).
+    TotalTooLarge(usize),
+    /// This entry compresses more than `max_ratio` to one.
+    RatioTooHigh(usize),
+    /// This entry's bytes overlap another entry or the central directory.
+    Overlap(usize),
+    /// This entry's local header disagrees with its central directory record.
+    HeaderMismatch(usize),
+    /// This entry's data does not decode to its declared size.
+    SizeMismatch(usize),
+    /// This entry's data does not match its CRC-32.
+    CrcMismatch(usize),
+    /// This entry's deflate data is corrupt.
+    InvalidData(usize),
+    /// The archive file is larger than `max_archive_size`.
+    ArchiveTooLarge,
+    /// Reading the archive file failed.
+    Io,
+    @from(AllocError) OutOfMemory,
+}
+
+/// How an entry's data is stored.
+pub const Method = enum {
+    /// As is (method 0).
+    Stored,
+    /// DEFLATE (method 8).
+    Deflate,
+}
+
+/// One entry of the central directory, checked by `Archive.open`.
+pub const Entry = struct {
+    /// The path, a plain relative UTF-8 path with `/` separators; a directory's ends in `/`.
+    pub name: []u8,
+    /// Uncompressed size.
+    pub size: u64,
+    /// Size of the stored data.
+    pub compressed_size: u64,
+    /// CRC-32 of the uncompressed data.
+    pub crc32: u32,
+    /// Stored or deflate.
+    pub method: Method,
+    /// MS-DOS modification time and date (`time | date << 16`), as stored.
+    pub dos_time: u32,
+    /// Index in `Archive.entries()`.
+    pub index: usize,
+    /// Byte offset of the entry's local header in the archive bytes `open` was given.
+    pub offset: usize,
+    /// Byte offset of the entry's (compressed) data in those bytes.
+    pub data_start: usize,
+
+    /// True for a directory entry (its name ends in `/`).
+    pub fn is_dir(self: &Self) bool {
+        ends_with_slash(self.name)
+    }
+}
+
+const LOCAL_SIG: u32 = 0x04034b50
+const CENTRAL_SIG: u32 = 0x02014b50
+const END_SIG: u32 = 0x06054b50
+const ZIP64_END_SIG: u32 = 0x06064b50
+const ZIP64_LOCATOR_SIG: u32 = 0x07064b50
+const LOCAL_LEN: usize = 30
+const CENTRAL_LEN: usize = 46
+const END_LEN: usize = 22
+const ZIP64_END_LEN: usize = 56
+const ZIP64_LOCATOR_LEN: usize = 20
+const ZIP64_EXTRA_ID: u16 = 0x0001
+const MAX_COMMENT: usize = 65535
+const U16_SAT: u64 = 0xFFFF
+const U32_SAT: u64 = 0xFFFFFFFF
+// general purpose flags
+const FLAG_ENCRYPTED: u16 = 0x0001
+const FLAG_DESCRIPTOR: u16 = 0x0008
+const FLAG_STRONG_ENCRYPTION: u16 = 0x0040
+const METHOD_STORED: u16 = 0
+const METHOD_DEFLATE: u16 = 8
+// "version made by" host 3 is Unix: the external attributes' high half is `st_mode`
+const HOST_UNIX: u16 = 3
+const UNIX_TYPE_MASK: u32 = 0o170000
+const UNIX_FILE: u32 = 0o100000
+const UNIX_DIR: u32 = 0o040000
+
+fn u16_at(b: []u8, at: usize) ?u16 {
+    let s = b.slice(at, at.checked_add(2) ?? return None) ?? return None
+    let lo = *(s.get(0) ?? return None) as u16
+    let hi = *(s.get(1) ?? return None) as u16
+    Some(lo | hi << 8)
+}
+
+fn u32_at(b: []u8, at: usize) ?u32 {
+    let lo = u16_at(b, at)? as u32
+    let hi = u16_at(b, at.checked_add(2) ?? return None)? as u32
+    Some(lo | hi << 16)
+}
+
+fn u64_at(b: []u8, at: usize) ?u64 {
+    let lo = u32_at(b, at)? as u64
+    let hi = u32_at(b, at.checked_add(4) ?? return None)? as u64
+    Some(lo | hi << 32)
+}
+
+// `len` bytes of `b` from `at`, or `Truncated`.
+fn span(b: []u8, at: usize, len: usize) ZipError![]u8 {
+    let end = at.checked_add(len) ?? return Err(ZipError.EndOfInput)
+    if b.slice(at, end) is Some(x) { Ok(x) } else { Err(ZipError.EndOfInput) }
+}
+
+fn to_usize(x: u64) ZipError!usize {
+    if usize.try_from(x) is Some(n) { Ok(n) } else { Err(ZipError.EndOfInput) }
+}
+
+fn byte_at(b: []u8, i: usize) ?u8 {
+    if b.get(i) is Some(c) { Some(*c) } else { None }
+}
+
+fn ends_with_slash(b: []u8) bool { b.len > 0 and byte_at(b, b.len -% 1) == Some(b'/') }
+
+// Where the central directory is, from the end records.
+const End = struct {
+    entries: u64,
+    dir_start: usize,
+    dir_end: usize,
+}
+
+// Where the end of central directory record starts.  It is the last 22 bytes plus its comment: scan back for a
+// signature whose comment length reaches exactly to the end, so a signature inside the comment is not taken.
+fn locate_end(data: []u8) ZipError!usize {
+    if data.len < END_LEN { return Err(ZipError.NoEndRecord) }
+    let last = data.len -% END_LEN
+    let first = if last > MAX_COMMENT { last -% MAX_COMMENT } else { 0 }
+    var at = last
+    loop {
+        let n = (u16_at(data, at +% 20) ?? 0) as usize
+        if u32_at(data, at) == Some(END_SIG) and at +% END_LEN +% n == data.len { return Ok(at) }
+        if at == first { return Err(ZipError.NoEndRecord) }
+        at -%= 1  // at > first >= 0
+    }
+}
+
+// The directory as an end record states it: entry count, length, start, and where the end records begin.
+const Stated = struct {
+    entries: u64,
+    len: u64,
+    start: u64,
+    records: usize,
+}
+
+// The ZIP64 end record the locator before the classic end record at `at` points to.
+fn zip64_end(data: []u8, at: usize) ZipError!Stated {
+    let loc_at = at -% ZIP64_LOCATOR_LEN  // the caller checked at >= ZIP64_LOCATOR_LEN
+    let loc = span(data, loc_at, ZIP64_LOCATOR_LEN)?
+    if u32_at(loc, 4) != Some(0) or (u32_at(loc, 16) ?? 0) > 1 { return Err(ZipError.MultiDisk) }
+    let z_at = to_usize(u64_at(loc, 8) ?? 0)?
+    let z_end = z_at.checked_add(ZIP64_END_LEN) ?? return Err(ZipError.Invalid)
+    if z_end > loc_at { return Err(ZipError.Invalid) }
+    let z = span(data, z_at, ZIP64_END_LEN)?
+    if u32_at(z, 0) != Some(ZIP64_END_SIG) { return Err(ZipError.Invalid) }
+    let total = u64_at(z, 32) ?? 0
+    if u32_at(z, 16) != Some(0) or u32_at(z, 20) != Some(0) or u64_at(z, 24) != Some(total) {
+        return Err(ZipError.MultiDisk)
+    }
+    Ok(Stated { entries: total, len: u64_at(z, 40) ?? 0, start: u64_at(z, 48) ?? 0, records: z_at })
+}
+
+fn find_end(data: []u8) ZipError!End {
+    let at = locate_end(data)?
+    let rec = span(data, at, END_LEN)?
+    let total = u16_at(rec, 10) ?? 0
+    if u16_at(rec, 4) != Some(0) or u16_at(rec, 6) != Some(0) or u16_at(rec, 8) != Some(total) {
+        return Err(ZipError.MultiDisk)
+    }
+    var st = Stated {
+        entries: total as u64,
+        len: (u32_at(rec, 12) ?? 0) as u64,
+        start: (u32_at(rec, 16) ?? 0) as u64,
+        records: at,
+    }
+    let saturated = st.entries == U16_SAT or st.len == U32_SAT or st.start == U32_SAT
+    let has_locator = at >= ZIP64_LOCATOR_LEN and
+        u32_at(data, at -% ZIP64_LOCATOR_LEN) == Some(ZIP64_LOCATOR_SIG)
+    if has_locator {
+        st = zip64_end(data, at)?
+    } else if saturated {
+        return Err(ZipError.Invalid)
+    }
+    let start = to_usize(st.start)?
+    let end = start.checked_add(to_usize(st.len)?) ?? return Err(ZipError.Invalid)
+    if end > st.records { return Err(ZipError.Invalid) }
+    // every record is at least 46 bytes: a count the directory cannot hold is a lie
+    if st.entries > st.len / CENTRAL_LEN as u64 { return Err(ZipError.EndOfInput) }
+    Ok(End { entries: st.entries, dir_start: start, dir_end: end })
+}
+
+// The sizes and offset of a central record, completed from its ZIP64 extra field: each saturated field is
+// replaced by the next 8 bytes, in APPNOTE order (size, compressed size, local header offset).
+const Sizes = struct {
+    size: u64,
+    compressed: u64,
+    local: u64,
+}
+
+fn apply_zip64(extra: []u8, s: Sizes) ZipError!Sizes {
+    var out = s
+    var at: usize = 0
+    while at +% 4 <= extra.len {
+        let id = u16_at(extra, at) ?? 0
+        let len = (u16_at(extra, at +% 2) ?? 0) as usize
+        let body = extra.slice(at +% 4, at +% 4 +% len) ?? return Err(ZipError.Invalid)
+        at = at +% 4 +% len  // both bounded by extra.len <= 65535
+        if id != ZIP64_EXTRA_ID { continue }
+        var k: usize = 0
+        if out.size == U32_SAT {
+            out.size = u64_at(body, k) ?? return Err(ZipError.Invalid)
+            k +%= 8
+        }
+        if out.compressed == U32_SAT {
+            out.compressed = u64_at(body, k) ?? return Err(ZipError.Invalid)
+            k +%= 8
+        }
+        if out.local == U32_SAT {
+            out.local = u64_at(body, k) ?? return Err(ZipError.Invalid)
+        }
+        return Ok(out)
+    }
+    if out.size == U32_SAT or out.compressed == U32_SAT or out.local == U32_SAT {
+        return Err(ZipError.Invalid)
+    }
+    Ok(out)
+}
+
+/// True when `name` is a plain relative path an extractor can join to a directory safely: not empty, valid UTF-8,
+/// no leading `/`, no `\`, `:` or control character, and no empty, `.` or `..` component (a directory's trailing
+/// `/` aside).
+pub fn is_safe_name(name: []u8) bool {
+    if name.len == 0 { return false }
+    if str.Str.from_utf8(name) is Err(_) { return false }
+    let body = body_of(name)
+    var part_start: usize = 0
+    for (i, c) in body.enumerate() {
+        if c == b'\\' or c == b':' or c < 0x20 or c == 0x7f { return false }
+        if c == b'/' {
+            if not good_part(body, part_start, i) { return false }
+            part_start = i +% 1
+        }
+    }
+    good_part(body, part_start, body.len)
+}
+
+fn good_part(body: []u8, start: usize, end: usize) bool {
+    let p = body.slice(start, end) ?? return false
+    p.len > 0 and p != "." and p != ".."
+}
+
+/// A parsed, checked archive: a view of the bytes `open` was given and the list of its entries.
+pub const Archive = linear struct {
+    data: []u8,
+    list: List(Entry),
+    // what is left of `max_total_size` after this archive's entries, for archives nested in it
+    budget: u64,
+    /// The allocator the entry list came from.
+    pub alloc: Allocator,
+
+    /// Parses and checks `data` against `limits` (see the module comment for what is refused).
+    pub fn open(alloc: Allocator, data: []u8, limits: Limits) ZipError!Archive {
+        var list = List(Entry).init(alloc)
+        match parse(data, limits, &mut list) {
+            Ok(total) => Ok(Archive {
+                data: data,
+                list: list,
+                budget: limits.max_total_size.saturating_sub(total),
+                alloc: alloc,
+            }),
+            Err(e) => {
+                list.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Every entry, directories included, in central directory order.
+    pub fn entries(self: &Self) []Entry { self.list.as_slice() }
+
+    /// The entry called `name` (exactly; names are unique once `open` succeeds).
+    pub fn find(self: &Self, name: []u8) ?&Entry {
+        for i in 0..self.list.len() {
+            if self.list[i].name == name { return self.list.get(i) }
+        }
+        None
+    }
+
+    /// Appends the uncompressed data of `e` to `out`, checking its size and CRC-32.  On `Err` `out` is as it
+    /// was.
+    pub fn read(self: &Self, e: &Entry, out: &mut List(u8)) ZipError!void {
+        let start = out.len()
+        let r = read_into(self.data, e, out)
+        if r is Err(_) { out.truncate(start) }
+        r
+    }
+
+    /// A streaming reader of `e`'s data: memory stays bounded whatever its size.
+    pub fn reader(self: &Self, e: &Entry) ZipError!EntryReader {
+        EntryReader.init(self.alloc, self.data, e)
+    }
+
+    /// `limits` for an archive nested in one of this one's entries (a jar in a jar): every cap applies per level
+    /// as given, and `max_total_size` shrinks to what this archive (and those it is nested in) left unused, so
+    /// all levels together stay within the outermost budget.
+    ///
+    ///     var inner_bytes = List(u8).init(alloc)
+    ///     outer.read(e, &mut inner_bytes)?
+    ///     var inner = zip.Archive.open(alloc, inner_bytes.as_slice(), outer.nested_limits(zip.Limits {}))?
+    pub fn nested_limits(self: &Self, limits: Limits) Limits {
+        var l = limits
+        l.max_total_size = l.max_total_size.min(self.budget)
+        l
+    }
+
+    /// Releases the entry list.
+    pub fn deinit(self: Self) void {
+        let Archive { data: _, list: list, budget: _, alloc: _ } = self
+        list.deinit()
+    }
+}
+
+// The local header of `e` at `local`: checks it agrees with the central record and returns where the data
+// starts.
+fn check_local(
+    data: []u8,
+    local: usize,
+    name: []u8,
+    flags: u16,
+    method: u16,
+    s: Sizes,
+    crc: u32,
+    index: usize,
+) ZipError!usize {
+    let mismatch = ZipError.HeaderMismatch(index)
+    let h = span(data, local, LOCAL_LEN)?
+    if u32_at(h, 0) != Some(LOCAL_SIG) { return Err(mismatch) }
+    if u16_at(h, 6) != Some(flags) or u16_at(h, 8) != Some(method) { return Err(mismatch) }
+    let name_len = (u16_at(h, 26) ?? 0) as usize
+    let extra_len = (u16_at(h, 28) ?? 0) as usize
+    let local_name = span(data, local +% LOCAL_LEN, name_len)?  // local <= data.len - 30
+    if local_name != name { return Err(mismatch) }
+    let extra = span(data, local +% LOCAL_LEN +% name_len, extra_len)?
+    if flags & FLAG_DESCRIPTOR == 0 {
+        // sizes and CRC are in the local header too (ZIP64: saturated, in its own extra field)
+        let lsize = (u32_at(h, 22) ?? 0) as u64
+        let lcomp = (u32_at(h, 18) ?? 0) as u64
+        let ls = apply_zip64(extra, Sizes { size: lsize, compressed: lcomp, local: 0 }).ok()
+            ?? return Err(mismatch)
+        if u32_at(h, 14) != Some(crc) or ls.size != s.size or ls.compressed != s.compressed {
+            return Err(mismatch)
+        }
+    }
+    Ok(local +% LOCAL_LEN +% name_len +% extra_len)  // all three inside data
+}
+
+// Fills `list`; returns the entries' total uncompressed size.
+fn parse(data: []u8, limits: Limits, list: &mut List(Entry)) ZipError!u64 {
+    let end = find_end(data)?
+    if end.entries > limits.max_entries as u64 { return Err(ZipError.TooManyEntries) }
+    let dir = data.slice(end.dir_start, end.dir_end) ?? return Err(ZipError.EndOfInput)
+    var at: usize = 0
+    var total: u64 = 0
+    var i: usize = 0
+    while (i as u64) < end.entries {
+        let e = read_record(data, dir, &mut at, i, limits, end.dir_start)?
+        total = total.saturating_add(e.size)
+        if total > limits.max_total_size { return Err(ZipError.TotalTooLarge(i)) }
+        list.push(e)?
+        i +%= 1  // i < entries <= max_entries
+    }
+    check_layout(list)?
+    check_names(list)?
+    Ok(total)
+}
+
+// The fields of a central record `check_record` judges.
+const Record = struct {
+    name: []u8,
+    made_by_host: u16,
+    flags: u16,
+    method: u16,
+    external: u32,
+    sizes: Sizes,
+}
+
+// Refuses entry `i` for its name, encryption, method, file type or `limits`; returns its method.
+fn check_record(r: &Record, i: usize, limits: &Limits) ZipError!Method {
+    if r.name.len > limits.max_name_len or not is_safe_name(r.name) {
+        return Err(ZipError.UnsafePath(i))
+    }
+    if r.flags & (FLAG_ENCRYPTED | FLAG_STRONG_ENCRYPTION) != 0 {
+        return Err(ZipError.Encrypted(i))
+    }
+    let m = if r.method == METHOD_STORED {
+        Method.Stored
+    } else if r.method == METHOD_DEFLATE {
+        Method.Deflate
+    } else {
+        return Err(ZipError.UnsupportedMethod(i))
+    }
+    let unix_type = (r.external >> 16) & UNIX_TYPE_MASK
+    let plain = unix_type == 0 or unix_type == UNIX_FILE or unix_type == UNIX_DIR
+    if r.made_by_host == HOST_UNIX and not plain { return Err(ZipError.SpecialFile(i)) }
+    let s = r.sizes
+    if m is .Stored and s.compressed != s.size { return Err(ZipError.HeaderMismatch(i)) }
+    if s.size > limits.max_entry_size { return Err(ZipError.EntryTooLarge(i)) }
+    if s.size > limits.max_ratio and s.size / limits.max_ratio.max(1) > s.compressed {
+        return Err(ZipError.RatioTooHigh(i))
+    }
+    if ends_with_slash(r.name) and s.size != 0 { return Err(ZipError.SpecialFile(i)) }
+    Ok(m)
+}
+
+// Reads and checks central record `i` at `*at` of `dir` (advancing `*at` past it) and its local header.
+fn read_record(
+    data: []u8,
+    dir: []u8,
+    at: &mut usize,
+    i: usize,
+    limits: Limits,
+    dir_start: usize,
+) ZipError!Entry {
+    let h = span(dir, *at, CENTRAL_LEN)?
+    if u32_at(h, 0) != Some(CENTRAL_SIG) { return Err(ZipError.Invalid) }
+    let name_len = (u16_at(h, 28) ?? 0) as usize
+    let extra_len = (u16_at(h, 30) ?? 0) as usize
+    let comment_len = (u16_at(h, 32) ?? 0) as usize
+    let name = span(dir, *at +% CENTRAL_LEN, name_len)?
+    let extra = span(dir, *at +% CENTRAL_LEN +% name_len, extra_len)?
+    let record_len = CENTRAL_LEN +% name_len +% extra_len +% comment_len  // three u16s
+    span(dir, *at, record_len)?
+    *at +%= record_len  // inside dir
+    let disk = u16_at(h, 34) ?? 0
+    if disk != 0 and disk != 0xFFFF { return Err(ZipError.MultiDisk) }
+    let crc = u32_at(h, 16) ?? 0
+    let r = Record {
+        name: name,
+        made_by_host: (u16_at(h, 4) ?? 0) >> 8,
+        flags: u16_at(h, 8) ?? 0,
+        method: u16_at(h, 10) ?? 0,
+        external: u32_at(h, 38) ?? 0,
+        sizes: apply_zip64(extra, Sizes {
+            size: (u32_at(h, 24) ?? 0) as u64,
+            compressed: (u32_at(h, 20) ?? 0) as u64,
+            local: (u32_at(h, 42) ?? 0) as u64,
+        })?,
+    }
+    let m = check_record(&r, i, &limits)?
+    let local = to_usize(r.sizes.local)?
+    let data_start = check_local(data, local, name, r.flags, r.method, r.sizes, crc, i)?
+    let data_end = data_start.checked_add(to_usize(r.sizes.compressed)?)
+        ?? return Err(ZipError.EndOfInput)
+    if data_end > dir_start { return Err(ZipError.Overlap(i)) }
+    Ok(Entry {
+        name: name,
+        size: r.sizes.size,
+        compressed_size: r.sizes.compressed,
+        crc32: crc,
+        method: m,
+        dos_time: u32_at(h, 12) ?? 0,
+        index: i,
+        offset: local,
+        data_start: data_start,
+    })
+}
+
+// Sorts the entries by local header offset and refuses any two whose [local header, data end) spans overlap:
+// overlapping-entry bombs share data, quoted-overlap bombs hide a header inside another entry's data.
+fn check_layout(list: &List(Entry)) ZipError!void {
+    defer var order = List(Span).init(list.alloc)
+    for e in list.as_slice() {
+        let start = e.offset
+        let len = usize.try_from(e.compressed_size) ?? return Err(ZipError.EndOfInput)
+        order.push(Span { start: start, end: e.data_start +% len, index: e.index })?  // checked in parse
+    }
+    order.sort_unstable_with(fn (a, b) { a.start < b.start })
+    var prev_end: usize = 0
+    for s in order.as_slice() {
+        if s.start < prev_end { return Err(ZipError.Overlap(s.index)) }
+        prev_end = s.end
+    }
+    Ok()
+}
+
+const Span = struct {
+    start: usize,
+    end: usize,
+    index: usize,
+}
+
+// ASCII lower case of `c`.
+fn fold(c: u8) u8 { if c >= b'A' and c <= b'Z' { c +% 32 } else { c } }
+
+// `name` without a directory's trailing `/`.
+fn body_of(name: []u8) []u8 {
+    if ends_with_slash(name) { name.slice(0, name.len -% 1) ?? name } else { name }
+}
+
+// The order `check_names` sorts in: case folded, with `/` before every other byte, so every name under a
+// directory `d/` sorts right after `d` itself.
+fn name_key(c: u8) u8 { if c == b'/' { 0 } else { fold(c) } }
+
+fn name_less(a: []u8, b: []u8) bool {
+    let n = a.len.min(b.len)
+    for i in 0..n {
+        let x = name_key(*(a.get(i) ?? return false))
+        let y = name_key(*(b.get(i) ?? return false))
+        if x != y { return x < y }
+    }
+    a.len < b.len
+}
+
+fn same_folded(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if fold(*(a.get(i) ?? return false)) != fold(*(b.get(i) ?? return false)) { return false }
+    }
+    true
+}
+
+// True when `b` is `a/...` (case folded).
+fn is_under(a: []u8, b: []u8) bool {
+    if b.len <= a.len { return false }
+    let head = b.slice(0, a.len) ?? return false
+    same_folded(a, head) and byte_at(b, a.len) == Some(b'/')
+}
+
+// Refuses duplicate names (case folded, a directory `a/` colliding with a file `a`) and a file used as a
+// directory by another entry's path.
+fn check_names(list: &List(Entry)) ZipError!void {
+    defer var order = List(Entry).init(list.alloc)
+    order.extend_from_slice(list.as_slice())?
+    order.sort_unstable_with(fn (a, b) { name_less(body_of(a.name), body_of(b.name)) })
+    var prev: ?Entry = None
+    for e in order.as_slice() {
+        if prev is Some(p) {
+            let pb = body_of(p.name)
+            let eb = body_of(e.name)
+            if same_folded(pb, eb) { return Err(ZipError.DuplicateName(p.index.max(e.index))) }
+            if not p.is_dir() and is_under(pb, eb) {
+                return Err(ZipError.FileAndDirectory(p.index))
+            }
+        }
+        prev = Some(e)
+    }
+    Ok()
+}
+
+/// Appends `e`'s name as a member of the archive at `archive_path` to `out`: `archive_path!/name`, or the bare
+/// name when `archive_path` is empty.  Chained for nested archives (`server.jar!/inner.jar!/data/x.json`): the
+/// path of an archive opened from entry `e` is `member_path` of its parent's path and `e`.
+pub fn member_path(out: &mut List(u8), archive_path: []u8, e: &Entry) AllocError!void {
+    if archive_path.len > 0 {
+        out.extend_from_slice(archive_path)?
+        out.extend_from_slice("!/")?
+    }
+    out.extend_from_slice(e.name)
+}
+
+// The compressed bytes of `e`.
+fn raw_of(data: []u8, e: &Entry) ZipError![]u8 {
+    span(data, e.data_start, to_usize(e.compressed_size)?)
+}
+
+fn inflate_error(e: InflateError, index: usize) ZipError {
+    match e {
+        InflateError.LimitExceeded => ZipError.SizeMismatch(index),
+        InflateError.OutOfMemory => ZipError.OutOfMemory,
+        _ => ZipError.InvalidData(index),
+    }
+}
+
+// Checks what was produced for `e` against its directory record.
+fn verify(e: &Entry, produced: u64, crc: u32) ZipError!void {
+    if produced != e.size { return Err(ZipError.SizeMismatch(e.index)) }
+    if crc != e.crc32 { return Err(ZipError.CrcMismatch(e.index)) }
+    Ok()
+}
+
+fn read_into(data: []u8, e: &Entry, out: &mut List(u8)) ZipError!void {
+    let raw = raw_of(data, e)?
+    let start = out.len()
+    match e.method {
+        Method.Stored => out.extend_from_slice(raw)?,
+        Method.Deflate => {
+            let limit = to_usize(e.size)?
+            var d = inflate.Inflater.init(out.alloc)?
+            let r = d.decompress(raw, out, limit)
+            d.deinit()
+            if r is Err(x) { return Err(inflate_error(x, e.index)) }
+        },
+    }
+    let got = out.as_slice().slice(start, out.len()) ?? return Err(ZipError.SizeMismatch(e.index))
+    verify(e, got.len as u64, crc32.crc32(got))
+}
+
+// Compressed bytes fed to the decoder per step, and the most output decoded ahead of the caller.
+const CHUNK: usize = 4096
+
+/// Streams one entry's data (`Archive.reader`): memory stays at about `CHUNK` bytes beyond the decoder's
+/// window whatever the entry's size.  The size and CRC-32 are checked when the data ends: the `read` that
+/// would return 0 returns `SizeMismatch` or `CrcMismatch` instead, so a caller that reads to the end has
+/// checked data.  An error is final.
+pub const EntryReader = linear struct {
+    entry: Entry,
+    raw: []u8,
+    pos: usize,
+    inf: inflate.Inflater,
+    pending: List(u8),
+    out_pos: usize,
+    produced: u64,
+    crc: u32,
+    // the deflate stream (or the stored data) is complete
+    done: bool,
+    failed: ZipError!void,
+    /// The allocator the reader's memory came from.
+    pub alloc: Allocator,
+
+    fn init(alloc: Allocator, data: []u8, e: &Entry) ZipError!EntryReader {
+        let raw = raw_of(data, e)?
+        let inf = inflate.Inflater.init(alloc)?
+        Ok(EntryReader {
+            entry: *e,
+            raw: raw,
+            pos: 0,
+            inf: inf,
+            pending: List(u8).init(alloc),
+            out_pos: 0,
+            produced: 0,
+            crc: 0,
+            done: false,
+            failed: Ok(),
+            alloc: alloc,
+        })
+    }
+
+    fn fail(self: &mut Self, e: ZipError) ZipError!usize {
+        self.pending.clear()
+        self.out_pos = 0
+        self.failed = Err(e)
+        Err(e)
+    }
+
+    // Decodes the next step of the entry into `pending`.
+    fn step(self: &mut Self) ZipError!void {
+        let rest = self.raw.slice(self.pos, self.raw.len)
+            ?? return Err(ZipError.SizeMismatch(self.entry.index))
+        if self.entry.method is .Stored {
+            let part = rest.slice(0, rest.len.min(CHUNK)) ?? rest
+            self.pending.extend_from_slice(part)?
+            self.pos +%= part.len  // pos + part.len <= raw.len
+            self.done = self.pos >= self.raw.len
+        } else {
+            let limit = to_usize(self.entry.size)?
+            let input = rest.slice(0, rest.len.min(CHUNK)) ?? rest
+            let stop = self.inf.total_out().saturating_add(CHUNK)
+            let p = match self.inf.feed_until(input, &mut self.pending, limit, stop) {
+                Ok(p) => p,
+                Err(x) => return Err(inflate_error(x, self.entry.index)),
+            }
+            self.pos +%= p.consumed  // consumed <= input.len
+            self.done = p.is_done()
+            if not self.done and p.consumed == 0 and self.pending.len() == 0 {
+                // no input left and no progress: the stream ends early
+                return Err(ZipError.SizeMismatch(self.entry.index))
+            }
+        }
+        let got = self.pending.as_slice()
+        self.crc = crc32.crc32_update(self.crc, got)
+        self.produced = self.produced.saturating_add(got.len as u64)
+        Ok()
+    }
+
+    /// Reads decoded bytes into `buf`; `Ok(0)` once the whole entry was read and checked.
+    pub fn read(self: &mut Self, buf: []mut u8) ZipError!usize {
+        self.failed?
+        if buf.len == 0 { return Ok(0) }
+        loop {
+            if self.out_pos < self.pending.len() {
+                let src = self.pending.as_slice().slice(self.out_pos, self.pending.len())
+                    ?? return Ok(0)
+                let n = src.len.min(buf.len)
+                let part = src.slice(0, n) ?? return Ok(0)
+                let dst = buf.slice_mut(0, n) ?? return Ok(0)
+                if mem.copy(dst, part) is Err(_) { return Ok(0) }
+                self.out_pos +%= n  // out_pos + n <= pending.len
+                return Ok(n)
+            }
+            self.pending.clear()
+            self.out_pos = 0
+            if self.done {
+                if verify(&self.entry, self.produced, self.crc) is Err(x) { return self.fail(x) }
+                return Ok(0)
+            }
+            if self.step() is Err(x) { return self.fail(x) }
+        }
+    }
+
+    /// Appends the rest of the entry to `out`.
+    pub fn read_to_end(self: &mut Self, out: &mut List(u8)) ZipError!void {
+        var buf: [4096]u8 = [0u8] ** 4096
+        loop {
+            let n = self.read(&mut buf)?
+            if n == 0 { return Ok() }
+            out.extend_from_slice(buf.slice(0, n) ?? return Ok())?
+        }
+    }
+
+    /// Releases the decoder and buffer.
+    pub fn deinit(self: Self) void {
+        let EntryReader {
+            entry: _,
+            raw: _,
+            pos: _,
+            inf: inf,
+            pending: pending,
+            out_pos: _,
+            produced: _,
+            crc: _,
+            done: _,
+            failed: _,
+            alloc: _,
+        } = self
+        inf.deinit()
+        pending.deinit()
+    }
+}
+
+/// Appends the whole of `file` to `out` for `Archive.open`, refusing a file larger than
+/// `limits.max_archive_size` before reading it.  On `Err` `out` is as it was.
+pub fn read_file(file: &mut fs.File, out: &mut List(u8), limits: Limits) ZipError!void {
+    let meta = file.stat().ok() ?? return Err(ZipError.Io)
+    if meta.size() > limits.max_archive_size { return Err(ZipError.ArchiveTooLarge) }
+    let start = out.len()
+    if file.read_to_end(out) is Err(_) {
+        out.truncate(start)
+        return Err(ZipError.Io)
+    }
+    if (out.len() -% start) as u64 > limits.max_archive_size {
+        out.truncate(start)
+        return Err(ZipError.ArchiveTooLarge)
+    }
+    Ok()
+}
+
+// -- tests ----------------------------------------------------------------------
+
+// Builds small archives for the tests, honest or with one field forged.
+const Fixture = linear struct {
+    out: List(u8),
+    dir: List(u8),
+    count: u16,
+    // write ZIP64 extra fields and end records with saturated classic fields
+    zip64: bool,
+
+    fn init(alloc: Allocator) Fixture {
+        Fixture { out: List(u8).init(alloc), dir: List(u8).init(alloc), count: 0, zip64: false }
+    }
+
+    // Appends an entry; `stored` bytes are written as given (`method` 0) or deflated (8).  `flags` and
+    // `external` go to both headers / the central one; `size_lie` is added to the central size.
+    // (Test-only: out of memory leaves a short fixture, which the test then fails on.)
+    fn add_with(
+        self: &mut Self,
+        name: []u8,
+        data: []u8,
+        method: u16,
+        flags: u16,
+        external: u32,
+        size_lie: u32,
+    ) {
+        let _ = self.try_add(name, data, method, flags, external, size_lie)
+    }
+
+    fn try_add(
+        self: &mut Self,
+        name: []u8,
+        data: []u8,
+        method: u16,
+        flags: u16,
+        external: u32,
+        size_lie: u32,
+    ) AllocError!void {
+        defer var body = List(u8).init(self.out.alloc)
+        if method == 8 {
+            deflate.compress(self.out.alloc, data, 6, &mut body)?
+        } else {
+            body.extend_from_slice(data)?
+        }
+        let local = self.out.len().truncate(u32)
+        let crc = crc32.crc32(data)
+        let size = data.len.truncate(u32)
+        let comp = body.len().truncate(u32)
+        let sat: u32 = if self.zip64 { 0xFFFFFFFF } else { 0 }
+        let extra_len: u16 = if self.zip64 { 20 } else { 0 }
+        put32(&mut self.out, LOCAL_SIG)?
+        put16(&mut self.out, 45)?
+        put16(&mut self.out, flags)?
+        put16(&mut self.out, method)?
+        put32(&mut self.out, 0)?
+        put32(&mut self.out, crc)?
+        put32(&mut self.out, comp | sat)?
+        put32(&mut self.out, size | sat)?
+        put16(&mut self.out, name.len.truncate(u16))?
+        put16(&mut self.out, extra_len)?
+        self.out.extend_from_slice(name)?
+        if self.zip64 {
+            put16(&mut self.out, 1)?
+            put16(&mut self.out, 16)?
+            put64(&mut self.out, size as u64)?
+            put64(&mut self.out, comp as u64)?
+        }
+        self.out.extend_from_slice(body.as_slice())?
+        let cextra: u16 = if self.zip64 { 28 } else { 0 }
+        put32(&mut self.dir, CENTRAL_SIG)?
+        put16(&mut self.dir, 0x032d)?  // made by Unix, version 4.5
+        put16(&mut self.dir, 45)?
+        put16(&mut self.dir, flags)?
+        put16(&mut self.dir, method)?
+        put32(&mut self.dir, 0)?
+        put32(&mut self.dir, crc)?
+        put32(&mut self.dir, comp | sat)?
+        put32(&mut self.dir, (size +% size_lie) | sat)?
+        put16(&mut self.dir, name.len.truncate(u16))?
+        put16(&mut self.dir, cextra)?
+        put16(&mut self.dir, 0)?
+        put16(&mut self.dir, 0)?
+        put16(&mut self.dir, 0)?
+        put32(&mut self.dir, external)?
+        put32(&mut self.dir, local | sat)?
+        self.dir.extend_from_slice(name)?
+        if self.zip64 {
+            put16(&mut self.dir, 1)?
+            put16(&mut self.dir, 24)?
+            put64(&mut self.dir, (size +% size_lie) as u64)?
+            put64(&mut self.dir, comp as u64)?
+            put64(&mut self.dir, local as u64)?
+        }
+        self.count +%= 1
+        Ok()
+    }
+
+    fn add(self: &mut Self, name: []u8, data: []u8, method: u16) {
+        self.add_with(name, data, method, 0, 0o100644 << 16, 0)
+    }
+
+    // The finished archive (the fixture is consumed).
+    fn finish(self: Self) List(u8) {
+        let Fixture { out: out, dir: dir, count: count, zip64: zip64 } = self
+        var a = out
+        let _ = end_records(&mut a, dir.as_slice(), count, zip64)
+        dir.deinit()
+        a
+    }
+}
+
+fn end_records(a: &mut List(u8), dir: []u8, count: u16, zip64: bool) AllocError!void {
+    let dir_start = a.len() as u64
+    a.extend_from_slice(dir)?
+    let dir_len = dir.len as u64
+    if zip64 {
+        let z_at = a.len() as u64
+        put32(a, ZIP64_END_SIG)?
+        put64(a, 44)?
+        put16(a, 45)?
+        put16(a, 45)?
+        put32(a, 0)?
+        put32(a, 0)?
+        put64(a, count as u64)?
+        put64(a, count as u64)?
+        put64(a, dir_len)?
+        put64(a, dir_start)?
+        put32(a, ZIP64_LOCATOR_SIG)?
+        put32(a, 0)?
+        put64(a, z_at)?
+        put32(a, 1)?
+    }
+    let n: u16 = if zip64 { 0xFFFF } else { count }
+    put32(a, END_SIG)?
+    put16(a, 0)?
+    put16(a, 0)?
+    put16(a, n)?
+    put16(a, n)?
+    put32(a, if zip64 { 0xFFFFFFFF } else { dir_len.truncate(u32) })?
+    put32(a, if zip64 { 0xFFFFFFFF } else { dir_start.truncate(u32) })?
+    put16(a, 0)
+}
+
+fn put16(out: &mut List(u8), x: u16) AllocError!void {
+    out.push(x.truncate(u8))?
+    out.push((x >> 8).truncate(u8))
+}
+
+fn put32(out: &mut List(u8), x: u32) AllocError!void {
+    put16(out, x.truncate(u16))?
+    put16(out, (x >> 16).truncate(u16))
+}
+
+fn put64(out: &mut List(u8), x: u64) AllocError!void {
+    put32(out, x.truncate(u32))?
+    put32(out, (x >> 32).truncate(u32))
+}
+
+// What `Archive.open` says about `data` with `limits`: `Ok` as an empty error.
+fn open_result(alloc: Allocator, data: []u8, limits: Limits) ZipError!void {
+    let a = Archive.open(alloc, data, limits)?
+    a.deinit()
+    Ok()
+}
+
+// An archive of the given entries, all stored or deflated.
+fn two_entries(alloc: Allocator, first: []u8, second: []u8, method: u16) AllocError!List(u8) {
+    var f = Fixture.init(alloc)
+    f.add(first, "one", method)
+    f.add(second, "two", method)
+    Ok(f.finish())
+}
+
+test "stored, deflate and empty archives read back" (alloc: Allocator) {
+    var f = Fixture.init(alloc)
+    f.add("dir/", "", 0)
+    f.add("dir/a.txt", "hello, zip", 0)
+    f.add("dir/b.txt", "abcabcabcabcabcabcabcabcabcabc", 8)
+    defer var bytes = f.finish()
+    defer var a = Archive.open(alloc, bytes.as_slice(), Limits {})?
+    testing.expect(a.entries().len == 3 and a.entries()[0].is_dir())?
+    defer var out = List(u8).init(alloc)
+    a.read(a.find("dir/a.txt") ?? return Err(ZipError.NoEndRecord), &mut out)?
+    testing.expect(out.as_slice() == "hello, zip")?
+    out.clear()
+    let b = a.find("dir/b.txt") ?? return Err(ZipError.NoEndRecord)
+    testing.expect(b.method is .Deflate and b.compressed_size < b.size)?
+    a.read(b, &mut out)?
+    testing.expect(out.as_slice() == "abcabcabcabcabcabcabcabcabcabc")?
+    testing.expect(a.find("missing").is_none())?
+    defer var empty = Fixture.init(alloc).finish()
+    defer var e = Archive.open(alloc, empty.as_slice(), Limits {})?
+    testing.expect(e.entries().len == 0)?
+}
+
+test "zip64 records and extra fields" (alloc: Allocator) {
+    var f = Fixture.init(alloc)
+    f.zip64 = true
+    f.add("big.bin", "zip64 body", 8)
+    f.add("small.txt", "s", 0)
+    defer var bytes = f.finish()
+    defer var a = Archive.open(alloc, bytes.as_slice(), Limits {})?
+    defer var out = List(u8).init(alloc)
+    a.read(a.find("big.bin") ?? return Err(ZipError.NoEndRecord), &mut out)?
+    testing.expect(a.entries().len == 2 and out.as_slice() == "zip64 body")?
+}
+
+test "the streaming reader checks size and CRC" (alloc: Allocator) {
+    defer var text = List(u8).init(alloc)
+    for i in 0usize..20000 { text.push(b'a' +% (i % 7).truncate(u8))? }
+    var f = Fixture.init(alloc)
+    f.add("d.bin", text.as_slice(), 8)
+    f.add("s.bin", text.as_slice(), 0)
+    defer var bytes = f.finish()
+    defer var a = Archive.open(alloc, bytes.as_slice(), Limits { max_ratio: 10000 })?
+    for e in a.entries() {
+        var r = a.reader(&e)?
+        var got = List(u8).init(alloc)
+        let ok = r.read_to_end(&mut got)
+        r.deinit()
+        let same = got.as_slice() == text.as_slice()
+        got.deinit()
+        ok?
+        testing.expect(same)?
+    }
+    // a flipped data byte: the stored entry's CRC no longer matches, streamed or not
+    defer var bad = List(u8).init(alloc)
+    bad.extend_from_slice(bytes.as_slice())?
+    let s = a.find("s.bin") ?? return Err(ZipError.NoEndRecord)
+    poke(&mut bad, s.data_start +% 5, b'Z')
+    defer var b = Archive.open(alloc, bad.as_slice(), Limits { max_ratio: 10000 })?
+    let sb = b.find("s.bin") ?? return Err(ZipError.NoEndRecord)
+    var r = b.reader(sb)?
+    var sink = List(u8).init(alloc)
+    let res = r.read_to_end(&mut sink)
+    r.deinit()
+    sink.deinit()
+    testing.expect(res is Err(ZipError.CrcMismatch(1)))?
+    defer var out = List(u8).init(alloc)
+    testing.expect(b.read(sb, &mut out) is Err(ZipError.CrcMismatch(1)) and out.len() == 0)?
+}
+
+test "unsafe and duplicate names are refused" (alloc: Allocator) {
+    let bad_names: [_][]u8 = [
+        "../evil",
+        "a/../../b",
+        "/etc/passwd",
+        "a\\b",
+        "C:/x",
+        "a//b",
+        "./a",
+        "",
+        "a\x01",
+    ]
+    for n in bad_names {
+        defer var bytes = two_entries(alloc, "ok", n, 0)?
+        testing.expect(
+            open_result(alloc, bytes.as_slice(), Limits {}) is Err(ZipError.UnsafePath(1)),
+        )?
+    }
+    defer var dup = two_entries(alloc, "Readme", "README", 0)?
+    testing.expect(open_result(alloc, dup.as_slice(), Limits {}) is Err(ZipError.DuplicateName(1)))?
+    defer var both = two_entries(alloc, "a", "a/b", 0)?
+    testing.expect(
+        open_result(alloc, both.as_slice(), Limits {}) is Err(ZipError.FileAndDirectory(0)),
+    )?
+    testing.expect(
+        is_safe_name("data/pack.mcmeta") and is_safe_name("dir/") and is_safe_name("a-b/c"),
+    )?
+}
+
+test "encrypted, special and unknown entries are refused" (alloc: Allocator) {
+    var f = Fixture.init(alloc)
+    f.add_with("secret", "x", 0, FLAG_ENCRYPTED, 0, 0)
+    defer var enc = f.finish()
+    testing.expect(open_result(alloc, enc.as_slice(), Limits {}) is Err(ZipError.Encrypted(0)))?
+    var g = Fixture.init(alloc)
+    g.add_with("link", "/etc/passwd", 0, 0, 0o120777 << 16, 0)
+    defer var link = g.finish()
+    testing.expect(open_result(alloc, link.as_slice(), Limits {}) is Err(ZipError.SpecialFile(0)))?
+    var h = Fixture.init(alloc)
+    h.add_with("bz", "x", 12, 0, 0, 0)
+    defer var bz = h.finish()
+    testing.expect(
+        open_result(alloc, bz.as_slice(), Limits {}) is Err(ZipError.UnsupportedMethod(0)),
+    )?
+}
+
+test "limits cap count, sizes and ratio" (alloc: Allocator) {
+    defer var two = two_entries(alloc, "a", "b", 0)?
+    testing.expect(
+        open_result(alloc, two.as_slice(), Limits { max_entries: 1 }) is Err(
+            ZipError.TooManyEntries
+        ),
+    )?
+    testing.expect(
+        open_result(alloc, two.as_slice(), Limits { max_entry_size: 2 }) is Err(
+            ZipError.EntryTooLarge(0)
+        ),
+    )?
+    testing.expect(
+        open_result(alloc, two.as_slice(), Limits { max_total_size: 5 }) is Err(
+            ZipError.TotalTooLarge(1)
+        ),
+    )?
+    defer var zeros = List(u8).init(alloc)
+    for _ in 0usize..100000 { zeros.push(0)? }
+    var f = Fixture.init(alloc)
+    f.add("bomb", zeros.as_slice(), 8)
+    defer var bomb = f.finish()
+    testing.expect(open_result(alloc, bomb.as_slice(), Limits {}) is Err(ZipError.RatioTooHigh(0)))?
+    testing.expect(open_result(alloc, bomb.as_slice(), Limits { max_ratio: 2000 }).is_ok())?
+}
+
+test "lying sizes, headers and layouts are refused" (alloc: Allocator) {
+    // the central size claims more than the data inflates to (a data-descriptor entry, so the local header has
+    // no sizes to compare): never allocated, found when read
+    var f = Fixture.init(alloc)
+    f.add_with("liar", "abcabcabc", 8, FLAG_DESCRIPTOR, 0, 1000)  // sizes in the central record only
+    defer var liar = f.finish()
+    defer var a = Archive.open(alloc, liar.as_slice(), Limits { max_ratio: 10000 })?
+    defer var out = List(u8).init(alloc)
+    let l = a.find("liar") ?? return Err(ZipError.NoEndRecord)
+    testing.expect(a.read(l, &mut out) is Err(ZipError.SizeMismatch(0)))?
+    // a stored entry whose central size differs from its local one
+    var g = Fixture.init(alloc)
+    g.add_with("s", "abc", 0, 0, 0, 1)
+    defer var mism = g.finish()
+    testing.expect(
+        open_result(alloc, mism.as_slice(), Limits {}) is Err(ZipError.HeaderMismatch(0)),
+    )?
+    // two central records naming one local header (an overlapping-entry bomb)
+    defer var two = two_entries(alloc, "a", "b", 0)?
+    defer var over = List(u8).init(alloc)
+    over.extend_from_slice(two.as_slice())?
+    let second = a_second_record(over.as_slice()) ?? return Err(ZipError.NoEndRecord)
+    // point the second record at the first local header, with the first's name
+    poke(&mut over, second +% 42, 0)
+    poke(&mut over, second +% 46, b'a')
+    testing.expect(
+        open_result(alloc, over.as_slice(), Limits {}) is Err(ZipError.HeaderMismatch(1)),
+    )?
+    // every prefix of a valid archive is refused, never read past
+    for n in 0..two.len() {
+        let cut = two.as_slice().slice(0, n) ?? return Err(ZipError.NoEndRecord)
+        testing.expect(open_result(alloc, cut, Limits {}).is_err())?
+    }
+}
+
+// Sets byte `i` of `xs` (a forged field).
+fn poke(xs: &mut List(u8), i: usize, v: u8) {
+    if xs.get_mut(i) is Some(b) { *b = v }
+}
+
+// The offset of the second central record of a two-entry archive.
+fn a_second_record(data: []u8) ?usize {
+    var hits: usize = 0
+    for i in 0..data.len {
+        if u32_at(data, i) == Some(CENTRAL_SIG) {
+            hits +%= 1
+            if hits == 2 { return Some(i) }
+        }
+    }
+    None
+}
+
+test "a zip nested in a zip opens with a shared budget" (alloc: Allocator) {
+    var inner = Fixture.init(alloc)
+    inner.add("pack.mcmeta", "{\"pack\":{}}", 8)
+    defer var inner_bytes = inner.finish()
+    var outer = Fixture.init(alloc)
+    outer.add("META-INF/versions/server.jar", inner_bytes.as_slice(), 8)
+    defer var outer_bytes = outer.finish()
+    let limits = Limits { max_total_size: inner_bytes.len() as u64 +% 20 }
+    defer var a = Archive.open(alloc, outer_bytes.as_slice(), limits)?
+    defer var jar = List(u8).init(alloc)
+    a.read(a.find("META-INF/versions/server.jar") ?? return Err(ZipError.NoEndRecord), &mut jar)?
+    defer var b = Archive.open(alloc, jar.as_slice(), a.nested_limits(Limits {}))?
+    defer var out = List(u8).init(alloc)
+    b.read(b.find("pack.mcmeta") ?? return Err(ZipError.NoEndRecord), &mut out)?
+    testing.expect(out.as_slice() == "{\"pack\":{}}")?
+    // the chain of member names and offsets
+    defer var path = List(u8).init(alloc)
+    member_path(
+        &mut path,
+        "server.jar",
+        a.find("META-INF/versions/server.jar") ?? return Err(ZipError.NoEndRecord),
+    )?
+    let inner_path = path.as_slice()
+    defer var full = List(u8).init(alloc)
+    let pm = b.find("pack.mcmeta") ?? return Err(ZipError.NoEndRecord)
+    member_path(&mut full, inner_path, pm)?
+    testing.expect(full.as_slice() == "server.jar!/META-INF/versions/server.jar!/pack.mcmeta")?
+    testing.expect(pm.offset == 0 and pm.data_start == 30 +% 11)?
+    // the inner archive's 11 bytes exceed what the outer one left of a tighter budget
+    let tight = Limits { max_total_size: inner_bytes.len() as u64 +% 5 }
+    defer var c = Archive.open(alloc, outer_bytes.as_slice(), tight)?
+    testing.expect(
+        open_result(alloc, jar.as_slice(), c.nested_limits(Limits {})) is Err(
+            ZipError.TotalTooLarge(0)
+        ),
+    )?
+}
+
+fuzz "open and read never misbehave on arbitrary bytes" (raw: []u8) {
+    let alloc = heap.page()
+    if Archive.open(alloc, raw, Limits {}) is Ok(a) {
+        for e in a.entries() {
+            var out = List(u8).init(alloc)
+            let _ = a.read(&e, &mut out)
+            out.deinit()
+        }
+        a.deinit()
+    }
+}

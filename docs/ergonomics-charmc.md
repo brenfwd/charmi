@@ -39,7 +39,7 @@ item (docs/backlog.md "Language ergonomics") each maps to.
 
 Next in line: composite map keys (std #9; 87 `(a << 32) | b` packed keys), `&[]` inferred from the parameter (#14;
 159 `const NO_X: [0]T = []` and 44 copies of `no_labels()`), allocation plumbing (#8e; 759 scratch containers on
-`heap.page()`), `sort_by` with a capturing closure (std #10; 11 hand-written sorts), flow facts through `List.len()`
+`heap.page()`), `sort_with` with a capturing closure (std #10; 11 hand-written sorts), flow facts through `List.len()`
 (#6b; 402 `?? &0`), the variant-name helper (std #11; 260 `.X => "X"` arms) and a small batch (#15).
 
 What did **not** show up as language friction in charmc, despite large counts: wrapping counters (1,967 `+% 1`:
@@ -67,8 +67,8 @@ the parameter (T0002, p3); a tuple or struct as a `Map` key (C0005, p7); `List` 
 
 Discoverability findings (std has it, charmc re-implemented it): `std.mem.compare` vs `less_bytes` (build/project.charmi:1610,
 frontend/resolve.charmi); `std.str.fmt_u64` / `fmt_int` vs about 30 hand-written decimal formatters (`put_u32`,
-`push_u64`, `push_i128` x2, `put_int` ...; e.g. sema/methods.charmi:85-96); `List.sort_unstable_by` is used 1 time,
-`support/sort.charmi` and three `sort_texts` copies exist because `sort_by` cannot take a context (section 3.10).
+`push_u64`, `push_i128` x2, `put_int` ...; e.g. sema/methods.charmi:85-96); `List.sort_unstable_with` is used 1 time,
+`support/sort.charmi` and three `sort_texts` copies exist because `sort_with` cannot take a context (section 3.10).
 
 ---
 
@@ -440,11 +440,11 @@ as every other literal already does.  Rust infers `&[]` the same way; Swift `[]`
   std's `key_kind` already derives hashing for ints, bools, byte slices and arrays by reflection; extend it to tuples,
   plain-data structs and payload-free enums whose parts are keys, and fix the message for types that cannot declare
   methods.  Rust `#[derive(Hash, Eq)]`, Swift synthesized `Hashable`, Zig `AutoHashMap` (structural).
-* **std #10 sorting with context.**  `List.sort_by(less: fn(&T, &T) bool)` takes a plain function, so a comparison that
+* **std #10 sorting with context.**  `List.sort_with(less: fn(&T, &T) bool)` takes a plain function, so a comparison that
   needs a context (keys in a text pool) cannot use it.  charmc wrote support/sort.charmi `sort_ctx(T, C, xs, ctx,
   less)` plus three copies of an insertion sort `sort_texts` (build/project.charmi:1594, frontend/resolve.charmi:2339,
   build/deps.charmi:748) and a byte compare `less_bytes` that duplicates `std.mem.compare`.  std already takes capturing
-  closures elsewhere with an inferred `comptime F: type` (`thread.spawn`, `Scope.spawn`); give `sort_by` and a new
+  closures elsewhere with an inferred `comptime F: type` (`thread.spawn`, `Scope.spawn`); give `sort_with` and a new
   `sort_by_key` the same signature.  Rust `sort_by_key(|x| ..)`, Swift `sort(by:)`, Zig `std.sort.block(T, xs, ctx,
   lessThan)`.
 * **std #11 variant names.**  260 match arms map a variant to its own name (`Ty.Bool => "Bool",`, sema/reflect.charmi:426
@@ -514,7 +514,7 @@ Fresh code by a Charmi expert would not do these; docs/idioms.md gives the repla
 | stringly-typed kinds and ops (charmi0's class names and op strings) | 281 `kind_name(` / `op` compares | enums (`Ty` tag) and `match` |
 | `oom` adapter per module, `match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }` | 43 copies, 143 `Err(e) => Err(e)` | one shared `fn oom(_: AllocError) Abort` + `.map_err(oom)?` |
 | `.get(i) ?? return Err(Abort.Internal)` repeated per call site of an arena | 733 | one `Abort!&T` accessor per arena (`ast.node(id)?`) |
-| hand-written sorts and byte compares | 11 sort fns, `less_bytes` | `sort_unstable_by` where no context is needed; `mem.compare` |
+| hand-written sorts and byte compares | 11 sort fns, `less_bytes` | `sort_unstable_with` where no context is needed; `mem.compare` |
 | hand-written decimal formatting | ~30 fns | `std.str.fmt_u64` / `fmt_int` |
 | move-in / move-out `mem.replace` dances around the parser (build/driver.charmi:357-365, sema/macros.charmi:3261-3269) | 55 | a parser view struct holding `&mut Ast`, `&mut Diagnostics` (probe p8) |
 | scratch containers on `heap.page()` | 759 | the context's allocator |
@@ -650,7 +650,7 @@ Between `11a` and `11v`, Phases 11 (`11b`..`11ab`) and 12 (`12a`..`12n`, LSP, bu
 2. **Allocator-less helper functions (`heap.page()`):** `11t` migrated ~870 sites where an allocator was in reach, leaving `731` `heap.page()` calls in functions without an allocator parameter (`docs/backlog.md` `#8e` / `D-1793`).
 3. **Integer constants in new code (`tag-const` `251 -> 797`, `+% 1` `1,967 -> 3,483`):** Phase 12 codegen/wire/ELF/Mach-O modules added protocol and binary encoding constants (genuine byte/opcode values rather than shadow tag enums) and wrapping counters (`N1`; no `+%=`).
 4. **Remaining language & std ergonomics (re-ranked in `docs/backlog.md`, corroborated by the 405-line `tests/run/ergo_log_query.charmi` review, `D-1815`):**
-   - Capturing closures in `sort_by` / `sort_by_key` (generic `comptime F: type` lacks an expected `fn` shape for `T0003`, `D-1782`) and `closure-typed-params` (`11x` reviews).
+   - Capturing closures in `sort_with` / `sort_by_key` (generic `comptime F: type` lacks an expected `fn` shape for `T0003`, `D-1782`) and `closure-typed-params` (`11x` reviews).
    - `Str` / `[]u8` ordering (`<` / `.cmp()`; `sa.name < sb.name` currently prints `T0006: == does not compare structs`) and `map.get(&"lit")` requiring `let k: Str = "lit"` before `&k` (`&"lit"` hits `T0001`).
    - `for x in list` direct iteration (currently requires `.as_slice()` / `.iter()`), `min(a.len, b.len)` loop-bound flow facts, `let .. else |other|` variant narrowing (`11e` reviews), per-field binding modes in `match &mut` (`11j` reviews), and `+%=` wrapping assignment.
    - Manual `deinit(self: Self)` `L0106` on `self.field.deinit()` (requires destructuring `self`, mitigated by `11aa`'s generated `deinit` / `std.meta.release_fields`).

@@ -104,6 +104,66 @@ pub fn main(env: Env) !void {
 A fiber that must not block its scheduler waits with `fiber.sleep` instead of `clock.sleep`, and can wait for
 replies with `std.event` (`register(RfcommStream, &link, ...)`), as it would on a `TcpStream`.
 
+### In a fiber service: stop, stalls and deadlines
+
+`fiber.connect_rfcomm(net, addr, chan, t)` parks a fiber for a page, and `fiber.connect_rfcomm_or(stop, net, addr, chan, t)`
+also ends with `Err(IoError.Cancelled)` the moment `stop` (a `sync.Cancel`) fires, instead of waiting out the page; both run out `t` with `Err(IoError.TimedOut)`, as `connect_timeout` does.
+The link is a `fiber.RfcommConn`: `read_or` / `write_or` / `with_cancel(stop)` take the same cancel.  Its errors tell a
+retry loop what happened: `set_timeout` (one wait went too long: a stalled peer) ends with `TimedOut`, `set_deadline`
+(the whole job is past its end) with `DeadlineExceeded`, neither is `WouldBlock`.  `link.readable_now()` asks, without
+waiting, whether a reply has arrived.
+
+```charmi
+import std.fiber
+import std.io.IoError
+import std.net.BtAddr
+import std.net.Net
+import std.sync.Cancel
+import std.time.Duration
+
+/// One print job: connect (a service stop abandons the page), send, and wait for the printer's status byte.
+fn print_job(net: &Net, stop: Cancel, addr: BtAddr, job: []u8) IoError!u8 {
+    var link = fiber.connect_rfcomm_or(stop, net, addr, 1, Some(Duration.from_secs(8)))?
+    defer link.close()
+    link.set_timeout(Some(Duration.from_secs(5)))   // a stalled printer is TimedOut
+    link.write_all(job)?
+    var status = [0u8] ** 1
+    let n = link.read_or(stop, &mut status)?
+    if n == 0 { return Err(IoError.EndOfStream) }
+    Ok(status[0])
+}
+```
+
+### In a fiber service: stop, stalls and deadlines
+
+`fiber.connect_rfcomm(net, addr, chan, t)` parks a fiber for a page, and `fiber.connect_rfcomm_or(stop, net, addr, chan, t)`
+also ends with `Err(IoError.Cancelled)` the moment `stop` (a `sync.Cancel`) fires, instead of waiting out the page; both run out `t` with `Err(IoError.TimedOut)`, as `connect_timeout` does.
+The link is a `fiber.RfcommConn`: `read_or` / `write_or` / `with_cancel(stop)` take the same cancel.  Its errors tell a
+retry loop what happened: `set_timeout` (one wait went too long: a stalled peer) ends with `TimedOut`, `set_deadline`
+(the whole job is past its end) with `DeadlineExceeded`, neither is `WouldBlock`.  `link.readable_now()` asks, without
+waiting, whether a reply has arrived.
+
+```charmi
+import std.fiber
+import std.io.IoError
+import std.net.BtAddr
+import std.net.Net
+import std.sync.Cancel
+import std.time.Duration
+
+/// One print job: connect (a service stop abandons the page), send, and wait for the printer's status byte.
+fn print_job(net: &Net, stop: Cancel, addr: BtAddr, job: []u8) IoError!u8 {
+    var link = fiber.connect_rfcomm_or(stop, net, addr, 1, Some(Duration.from_secs(8)))?
+    defer link.close()
+    link.set_timeout(Some(Duration.from_secs(5)))   // a stalled printer is TimedOut
+    link.write_all(job)?
+    var status = [0u8] ** 1
+    let n = link.read_or(stop, &mut status)?
+    if n == 0 { return Err(IoError.EndOfStream) }
+    Ok(status[0])
+}
+```
+
 Testing against a real device: `CHARMI_TEST_RFCOMM_ADDR=3A:9F:3B:3D:C4:E5/1 ./x q test tests.unit.test_net_rfcomm`
 (the channel after `/`, 1 if left out) connects, writes `ESC @` (the ESC/POS "initialize printer" command, which
 prints nothing), closes, and reconnects at once through the `Busy` window; without the variable the test is skipped.
