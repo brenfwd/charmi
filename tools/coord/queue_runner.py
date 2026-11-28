@@ -502,9 +502,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"queue: --tests names files that do not exist on {lane} ({tip[:8]}): {' '.join(gone)}", file=sys.stderr)
         return 2
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
-    if trailers:
-        print(f"queue: {lane}: {session_trailer.refusal(trailers)}", file=sys.stderr)
-        return 2
+    if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
+        print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
     # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
@@ -812,6 +811,10 @@ class Steps:
             log("PREFLIGHT " + ", ".join(laps))
         return ok, out
 
+    def ratchet_update(self) -> tuple[bool, str]:
+        """Lower tools/ratchet.json to the current counts (`./x ratchet --update`); the caller checks and commits."""
+        return self.sh("ratchet", os.path.join(self.worktree, "x"), "ratchet", "--update")
+
     def fmt(self, files: list[str]) -> tuple[bool, str]:
         """Format `files` with this tree's dev compiler (the red preflight just built it) and commit them."""
         ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *files)
@@ -1008,14 +1011,25 @@ def is_publish_process(pid: int) -> bool:
 
 
 def is_process_of(pid: int, script: str) -> bool:
-    """Whether `pid` runs `script` (its command line says so); true where /proc cannot tell."""
+    """Whether `pid` runs `script` (its command line says so); true where nothing can tell."""
+    if not os.path.isdir("/proc"):
+        return ps_command_has(pid, script)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return script.encode() in f.read()
     except FileNotFoundError:
-        return not os.path.isdir("/proc/self")  # no such process, or no /proc at all
+        return False  # no such process
     except OSError:
         return True
+
+
+def ps_command_has(pid: int, script: str) -> bool:
+    """`is_process_of` without /proc (macOS): the command line from `ps`."""
+    try:
+        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return script in p.stdout
 
 
 def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
@@ -1071,6 +1085,7 @@ class PreflightFailure(NamedTuple):
     files: list[str]  # repo paths the output names; [] = cannot attribute
     commits: list[str]  # trailer only
     autofmt: bool  # fmt, and every file from a `Diff in` line (not a syntax error: that is broken code)
+    autoratchet: bool = False  # ratchet, and it asks to lower the counts (`./x ratchet --update` may fix it)
 
 
 PREFLIGHT_FAIL = re.compile(r"^preflight: FAIL: (.*)$", re.MULTILINE)
@@ -1081,6 +1096,8 @@ PREFLIGHT_FILE_LINES = {  # check -> the output lines that name its files (group
     "seed": [r"^\s*--> (\S+?):\d+:\d+"],
     "fmt": [r"^Diff in (\S+):$", r"^error: (\S+) not formatted"],
 }
+RATCHET_LOWER = "lower the counts"  # ratchet's FAIL line when tools/ratchet.json can be lowered
+RATCHET_BASELINE = "tools/ratchet.json"
 FMT_SYNTAX = re.compile(r"^error: (\S+) not formatted", re.MULTILINE)
 FAIL_CHECKS = (("tracked files under scratch/", "scratch"), ("Claude-Session trailer", "trailer"),
                ("unconverted", "defer-let"), ("formatting check failed", "fmt"), ("uses a construct newer", "seed"))
@@ -1100,7 +1117,8 @@ def preflight_failure(out: str) -> PreflightFailure:
     if check == "defer-let":
         files = [f.strip() for f in fail.split(" in ", 1)[-1].split("\n")[0].split(",") if f.strip()]
     autofmt = check == "fmt" and bool(files) and not FMT_SYNTAX.search(out)
-    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt)
+    autoratchet = check == "ratchet" and RATCHET_LOWER in out
+    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt, autoratchet)
 
 
 BOOTSTRAP_FAIL = re.compile(r"^\s*FAIL\s+((?:run|reject|test)/\S+)$", re.MULTILINE)
@@ -1308,6 +1326,33 @@ def tooling_unit_runs(worktree: str, train: list[Entry]) -> list[list[str]]:
     return [modules] if modules else []
 
 
+# Unit modules too slow for the spot checks (measured: test_cross cross-compiles the corpus, ~26 min; master-ci's
+# full tier runs it on what lands).  A lane naming one gets it only when the train touches CROSS_PATHS or the lane
+# narrows it with `-k` (then it is a filtered run, kept as named).
+SLOW_UNIT_MODULES = ("tests.unit.test_cross",)
+CROSS_PATHS = ("tests/unit/test_cross.py", "tests/unit/test_wasm.py", "tools/cross", "tools/affected.py",
+               "charmc/src/codegen/", "charmc/src/target", "charmc/src/link", "charmc/src/driver", "std/sys/", "std/os/",
+               "std/platform", "third_party/", "bootstrap/", "tests/charmc/wasm_build.py", "tests/run_tests.py")
+
+
+def touches_cross(worktree: str) -> bool:
+    """Does the train change cross/darwin/target code (CROSS_PATHS)?  True when the diff cannot be read."""
+    done = git(worktree, "diff", "--name-only", f"{ORIGIN_TRUNK}...HEAD")
+    if done.returncode != 0:
+        return True
+    return any(path.startswith(CROSS_PATHS) or "darwin" in path or "macos" in path for path in done.stdout.split())
+
+
+def drop_slow_modules(worktree: str, words: list[str]) -> list[str]:
+    """`words` without the whole-module slow unit modules (SLOW_UNIT_MODULES), unless the train touches cross code
+    or the words carry `-k` filters (an explicit narrowing); each drop is logged."""
+    slow = [w for w in words if w in SLOW_UNIT_MODULES]
+    if not slow or "-k" in words or touches_cross(worktree):
+        return words
+    log(f"NOTE slow unit module(s) not run in the spot checks (no cross/target path changed; master-ci runs them): {', '.join(slow)}")
+    return [w for w in words if w not in slow]
+
+
 def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     """The `./x test` runs for the train's --tests: one run of every lane's plain targets together (their union, in
     order), one run per lane that names `-k` filters, of that lane's own targets and filters, and one run of the
@@ -1317,7 +1362,7 @@ def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     plain: list[str] = []
     filtered: list[list[str]] = []
     for e in train:
-        words = matched_tests(worktree, e)
+        words = drop_slow_modules(worktree, matched_tests(worktree, e))
         if "-k" in words:
             if words not in filtered:
                 filtered.append(words)
@@ -1810,6 +1855,52 @@ def autofmt(worktree: str, steps, train: list[Entry], out: str, tried: set[str])
     return by_lane
 
 
+def only_decreases(old, new) -> bool:
+    """`new` is `old` with numbers lowered and list entries or keys dropped: nothing rose, nothing was added."""
+    if isinstance(old, dict):
+        return isinstance(new, dict) and set(new) <= set(old) and all(only_decreases(old[k], v) for k, v in new.items())
+    if isinstance(old, list):
+        return isinstance(new, list) and set(new) <= set(old)
+    return isinstance(new, (int, float)) and not isinstance(new, bool) and new <= old
+
+
+def ratchet_lowered(worktree: str) -> bool:
+    """The worktree's tools/ratchet.json differs from HEAD's and only decreases."""
+    old = git(worktree, "show", f"HEAD:{RATCHET_BASELINE}").stdout
+    try:
+        with open(os.path.join(worktree, RATCHET_BASELINE), encoding="utf-8") as f:
+            new = json.load(f)
+        return new != json.loads(old) and only_decreases(json.loads(old), new)
+    except (OSError, ValueError):
+        return False
+
+
+def autoratchet(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
+    """A preflight red that is only ratchet counts that fell: record them on integ (`./x ratchet --update`) and go
+    on, like autofmt.  Refused (False, the caller attributes the red) when the update fails, changes nothing, or
+    would raise or add any count.  Once per tree (`tried`)."""
+    head = rev(worktree, "HEAD")
+    if not preflight_failure(out).autoratchet or head in tried:
+        return False
+    tried.add(head)
+    ok, update_out = steps.ratchet_update()
+    if not ok or not ratchet_lowered(worktree):
+        why = failure_lines(update_out) if not ok else f"{RATCHET_BASELINE} is unchanged or would rise"
+        log(f"AUTORATCHET refused: {why}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    lanes = " ".join(e.lane for e in train)
+    git(worktree, "add", "--", RATCHET_BASELINE)
+    if git(worktree, "commit", "-q", "-m", f"integ: ratchet counts lowered ({lanes})").returncode != 0:
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    log(f"AUTORATCHET preflight: counts lowered on origin/{INTEG} at {short(worktree)} ({lanes})")
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return True
+
+
 def evict_lane(worktree: str, steps, train: list[Entry], stage: str, how: str, found, old_integ: str) -> None:
     """Move the culprit `found` (find_culprit's answer) back to pending, held until its branch moves, and merge the
     rest of the train again."""
@@ -1923,6 +2014,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
     formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on integ
     fmt_tried: set[str] = set()  # trees autofmt has run on: once each
+    ratchet_tried: set[str] = set()  # ... and autoratchet
     while True:
         if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
             if not train:
@@ -1946,6 +2038,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
             if done:
                 for lane, files in done.items():
                     formatted[lane] = formatted.get(lane, []) + files
+                continue
+            if stage == "preflight" and EVICT and autoratchet(worktree, steps, train, out, ratchet_tried):
                 continue
             evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
         except StageFlake as flake:  # the failing targets pass again: the spot stage counts as green
@@ -2161,10 +2255,7 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
-SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
-
-
-def main(argv: list[str]) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="./x queue", description="The integration train (see the module's text).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add", help="a pushed lane branch is ready; ensures charmi-queue.service runs")
@@ -2209,10 +2300,23 @@ def main(argv: list[str]) -> int:
     ev.add_argument("lane")
     ev.add_argument("--reason", default="")
     ev.set_defaults(run=cmd_evict)
-    rm = sub.add_parser("rm", help="take a pending or needs-author lane out of the queue")
+    rm = sub.add_parser("rm", aliases=["remove"], help="take a pending or needs-author lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def subcommand_names(ap: argparse.ArgumentParser) -> tuple[str, ...]:
+    """Every subcommand word the parser accepts, aliases included (merge_queue.QUEUE_COMMANDS must route them all)."""
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    return tuple(sub.choices)
+
+
+SUBCOMMANDS = subcommand_names(build_parser())
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
     return args.run(args)
 
 

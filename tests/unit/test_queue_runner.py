@@ -70,6 +70,7 @@ class FakeSteps:
         self.rerun_times_out_without_a_red_file = False  # ... or hits its timeout where no `spotr-` file is
         self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
         self.fmt_noop = False  # fmt changes nothing (a formatter that disagrees with the check)
+        self.ratchet_now = None  # the counts tools/ratchet.json must hold (a dict) for the ratchet check to be green
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
         self.master_ci_dir = master_ci_dir  # master-ci's verdicts (`latest`); none there unless a test writes one
 
@@ -100,6 +101,11 @@ class FakeSteps:
             if "bad" in self.text("style-bad"):
                 return False, ("style-bad:3: style-lint[cognitive-complexity] f: too complex\n"
                                "style-lint: FAIL: 1 new finding(s)\npreflight: FAIL: lint (run `./x lint`)")
+        if only in (None, "lint") and self.ratchet_now is not None:
+            held = json.loads(self.text("tools/ratchet.json") or "{}")
+            if held != self.ratchet_now:
+                return False, ("ratchet: x rose 3 -> 4\nratchet: FAIL; lower the counts (tools/ratchet.json only goes "
+                               "down; `./x ratchet --update`)\npreflight: FAIL: lint (run `./x lint`)")
         if only in (None, "fmt"):
             syntax = self.tree_files("fmt-syntax")
             unformatted = self.tree_files("fmt-bad", "unformatted")
@@ -108,6 +114,12 @@ class FakeSteps:
                     f"error: {n} not formatted: it has syntax errors" for n in syntax]
                 return False, "\n".join(lines) + "\npreflight: FAIL: formatting check failed (fix with `./x fmt`)"
         return True, "preflight: lint 1 s\npreflight: fmt 2 s"
+
+    def ratchet_update(self):
+        self.calls.append("ratchet")
+        with open(os.path.join(self.worktree, "tools", "ratchet.json"), "w", encoding="utf-8") as f:
+            json.dump(self.ratchet_now, f)
+        return True, ""
 
     def fmt(self, files):
         self.calls.append("fmt")
@@ -353,16 +365,16 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.run_queue(once=True), 0)
         self.assertEqual(runs, [[["tests.unit.test_a"]], [["tests.unit.test_b"]]])
 
-    def test_add_refuses_a_lane_with_a_claude_session_trailer(self):
+    def test_add_warns_on_a_claude_session_trailer_and_queues_the_lane(self):
         self.commit("a", "a.txt", "a\n")
         git(self.main, "checkout", "-q", "a")
         git(self.main, "commit", "-q", "--allow-empty", "-m", "x\n\nClaude-Session: https://claude.ai/code/s1")
         git(self.main, "push", "-q", "-f", "origin", "a")
         git(self.main, "checkout", "-q", "master")
         code, out = self.add("a")
-        self.assertEqual(code, 2)
-        self.assertIn("Claude-Session trailer", out)
-        self.assertEqual(self.lanes("pending"), [])
+        self.assertEqual(code, 0)
+        self.assertIn("warning: 1 commit(s) carry a Claude-Session trailer", out)
+        self.assertEqual(self.lanes("pending"), ["a"])
 
     def test_the_runners_own_commits_carry_no_session_trailer(self):
         self.commit("a", "a.txt", "a\n")
@@ -1490,6 +1502,7 @@ class DispatcherTest(unittest.TestCase):
 
     def test_every_queue_runner_subcommand_is_routed(self):
         self.assertEqual(set(self.mq.QUEUE_COMMANDS), set(qr.SUBCOMMANDS))
+        self.assertLessEqual({"evict", "rm", "remove"}, set(self.mq.QUEUE_COMMANDS))
         for word in ("restart", "status", "edit"):
             fake = mock.Mock()
             fake.main.return_value = 7
@@ -1502,6 +1515,51 @@ class DispatcherTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(self.mq.main(["somelane", "restart"]), 2)
         self.assertIn("subcommand", err.getvalue())
+
+
+class CwdUntouchedTest(unittest.TestCase):
+    """`./x queue evict|rm|remove LANE` and the bare lane-merging CLI leave the cwd repo's HEAD and reflog alone (an
+    unrouted `evict` once reset the main checkout and merged the lane into it, 2026-11-27)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        for argv in (["init", "-q", "-b", "master"], ["config", "user.name", "t"], ["config", "user.email", "t@x"]):
+            git(self.repo, *argv)
+        for name in ("base", "lane"):
+            with open(os.path.join(self.repo, f"{name}.txt"), "w", encoding="utf-8") as f:
+                f.write(name)
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-qm", name)
+            if name == "base":
+                git(self.repo, "branch", "lane")
+        git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+
+    def state(self):
+        return (git(self.repo, "rev-parse", "HEAD"), git(self.repo, "reflog"), git(self.repo, "status", "--porcelain"))
+
+    def run_cli(self, *argv):
+        env = {**os.environ, "CHARMI_QUEUE_DIR": os.path.join(self.tmp, "queue")}
+        return subprocess.run([sys.executable, "-I", os.path.join(COORD, "merge_queue.py"), *argv], cwd=self.repo, env=env,
+                              capture_output=True, text=True, check=False, timeout=120)
+
+    def test_queue_subcommands_never_touch_the_cwd_repo(self):
+        before = self.state()
+        for argv in (["evict", "lane", "--reason", "x"], ["rm", "lane"], ["remove", "lane"]):
+            done = self.run_cli(*argv)
+            self.assertEqual(done.returncode, 1, done.stderr)  # the lane is not queued
+            self.assertNotIn("unrecognized", done.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_the_lane_merging_cli_refuses_without_a_root(self):
+        before = self.state()
+        done = self.run_cli("lane")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("--root", done.stderr)
+        self.assertEqual(self.state(), before)
 
 
 BOOTSTRAP_RED = """  FAIL     run/url_wpt.charmi
@@ -1750,6 +1808,32 @@ class DevRerunTest(unittest.TestCase):
                 f.write("r\n")
             with self.assertRaises(qr.EvictionRequested):
                 steps.sh("spot re-run", "sh", "-c", "sleep 600 & wait", write_log=False)
+
+
+class SlowUnitModulesTest(unittest.TestCase):
+    """test_cross (~26 min) is dropped from the spot checks unless the train touches cross/target code."""
+
+    def drop(self, changed, words):
+        done = subprocess.CompletedProcess([], 0, stdout="\n".join(changed), stderr="")
+        with mock.patch.object(qr, "git", return_value=done), mock.patch.object(qr, "log"):
+            return qr.drop_slow_modules("/w", words)
+
+    def test_it_is_dropped_when_no_cross_path_changed(self):
+        self.assertEqual(self.drop(["tools/coord/x.py"], ["tests.unit.test_cross", "tests.unit.test_a"]),
+                         ["tests.unit.test_a"])
+
+    def test_it_stays_when_cross_or_darwin_code_changed(self):
+        words = ["tests.unit.test_cross"]
+        self.assertEqual(self.drop(["charmc/src/codegen/x.charmi"], words), words)
+        self.assertEqual(self.drop(["std/darwin_x.charmi"], words), words)
+
+    def test_a_k_filter_is_kept_as_named(self):
+        words = ["tests.unit.test_cross", "-k", "arm"]
+        self.assertEqual(self.drop(["tools/coord/x.py"], words), words)
+
+    def test_an_unreadable_diff_keeps_it(self):
+        with mock.patch.object(qr, "git", return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="")):
+            self.assertEqual(qr.drop_slow_modules("/w", ["tests.unit.test_cross"]), ["tests.unit.test_cross"])
 
 
 class ImportClosureRunsTest(unittest.TestCase):
@@ -2419,7 +2503,7 @@ class PreflightFailureTest(unittest.TestCase):
                "ratchet: files over 900 lines rose 3 -> 4: new charmc/src/big.charmi\n"
                "ratchet: FAIL; lower the counts\npreflight: FAIL: lint (run `./x lint`)\n")
         self.assertEqual(qr.preflight_failure(out),
-                         qr.PreflightFailure("ratchet", ["std/x.charmi", "charmc/src/big.charmi"], [], False))
+                         qr.PreflightFailure("ratchet", ["std/x.charmi", "charmc/src/big.charmi"], [], False, True))
 
     def test_a_lint_test_failure_names_no_file(self):
         out = "lint: FAIL docs: test_x (mod.Class); fix: do it\npreflight: FAIL: lint (run `./x lint`)\n"
@@ -2474,6 +2558,41 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
         record = next(n for n in os.listdir(qr.state("landed")) if n.endswith("-b.json"))
         with open(os.path.join(qr.state("landed"), record), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["autofmt"], ["fmt-bad"])
+
+    def commit_ratchet(self, lane, counts):
+        self.commit(lane, "tools/ratchet.json", json.dumps(counts))
+        self.add(lane)
+
+    def test_a_ratchet_only_red_with_lower_counts_is_recorded_on_integ_and_the_train_goes_on(self):
+        self.commit_ratchet("a", {"counts": {"x": 5}, "items": {"k": ["p", "q"]}})
+        self.steps.ratchet_now = {"counts": {"x": 3}, "items": {"k": ["p"]}}
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertRegex(self.events(), r" AUTORATCHET preflight: counts lowered on origin/integ at [0-9a-f]+ \(a\)")
+        self.assertEqual(self.steps.calls.count("preflight"), 2)
+        self.assertIn("integ: ratchet counts lowered (a)", git(self.main, "log", "--format=%s", "origin/master"))
+
+    def test_autoratchet_refuses_when_any_count_would_rise(self):
+        self.commit_ratchet("a", {"counts": {"x": 5, "y": 1}})
+        self.steps.ratchet_now = {"counts": {"x": 3, "y": 2}}
+        with self.assertRaises(StillWaiting):  # unattributable: the fixer is waited for
+            self.run_queue(once=True)
+        self.assertIn(" AUTORATCHET refused", self.events())
+        self.assertNotIn("AUTORATCHET preflight", self.events())
+        self.assertEqual(self.lanes("landed"), [])
+
+    def test_autoratchet_refuses_a_counter_that_is_new(self):
+        self.commit_ratchet("a", {"counts": {"x": 5}})
+        self.steps.ratchet_now = {"counts": {"x": 3, "z": 0}}
+        with self.assertRaises(StillWaiting):  # unattributable: the fixer is waited for
+            self.run_queue(once=True)
+        self.assertIn(" AUTORATCHET refused", self.events())
+        self.assertEqual(self.lanes("landed"), [])
+
+    def test_only_decreases(self):
+        self.assertTrue(qr.only_decreases({"c": {"x": 5}, "i": ["a", "b"]}, {"c": {"x": 5}, "i": ["a"]}))
+        self.assertFalse(qr.only_decreases({"c": {"x": 5}}, {"c": {"x": 6}}))
+        self.assertFalse(qr.only_decreases({"i": ["a"]}, {"i": ["a", "b"]}))
 
     def test_autofmt_runs_once_per_tree_then_the_lane_is_evicted_by_file(self):
         self.steps.fmt_noop = True

@@ -75,7 +75,7 @@ class NewTests(CharmiTest):
                                    "        Next: cd hello && charmi run\n")
         self.assertEqual(self.read("hello", "charmi.toml"), '[package]\nname = "hello"\n')
         self.assertEqual(self.read("hello", ".gitignore"), "/target/\n")
-        self.assertIn("pub fn main(env: Env) !void", self.read("hello", "src", "main.charmi"))
+        self.assertIn("pub fn main(env: &Env) !void", self.read("hello", "src", "main.charmi"))
         if shutil.which("git"):
             self.assertTrue(os.path.isdir(os.path.join(self.work, "hello", ".git")))
         pkg = os.path.join(self.work, "hello")
