@@ -11,14 +11,28 @@ b) { .. })`, `sort_by_key(fn (x) { key })` (stable), and `sort_by_ctx(&ctx, fn (
 comparison reads other state; the `unstable` forms allocate nothing.  `sort_by` and `sort_by_key` take closures that may
 capture; `sort_by_ctx` passes shared state as the context.
 
+A key path, `.field`, names a field of the element type where a closure would only read it: `sort_on(.f)` (stable),
+`min_by(.f)` / `max_by(.f)` (`?&T`), `index_by(.f)` (`Map(F, &T)`, last of equal keys wins) and `group_by(.f)`
+(`Map(F, List(&T))`).  `F` must be ordered (`sort_on`, `min_by`, `max_by`) or hashable (`index_by`, `group_by`) and
+copyable, and `pub` (the library reads it from another module); an unknown field or another type is C0005 at the `.f` token, with the fields listed.  `std.meta.KeyPath`
+is the parameter type for your own APIs (`comptime k: KeyPath`, `ValueAt(T, k)` for the field's type).  One field
+only for now: `.address.city` is a later change.  The results borrow the list; the closure forms stay for
+computed keys.
+
 ```charmi
-recs.sort_by_key(fn (r) { r.id })?
+recs.sort_by_key(fn (r) { r.id })?       // before
+recs.sort_on(.id)?                        // after
+let by_id = recs.index_by(.id)?           // Map(u32, &Rec)
+let by_city = recs.group_by(.city)?       // Map([]u8, List(&Rec))
+let oldest = recs.max_by(.age)            // ?&Rec
 ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?
 var out = List(u8).init(a)
 fmt("{:<col$}|{:>8}\n", name, total).append_to_bytes(&mut out)?   // `col: usize` in scope
 let shown = meta.tag_name(Shape, &shape)                           // "Circle"
 ```
 
-`fmt(..).append_to_bytes(&mut list)` appends to a `List(u8)` (one growth; unchanged on `Err`); a width `name$` is a
+`fmt(..).append_to_bytes(&mut list)` appends to a `List(u8)` (one growth; unchanged on `Err`).  It, `to_string` and
+`append_to` return `FormatError`: `OutOfMemory`, or `InvalidData` when an argument's `format` method writes bytes
+that are not UTF-8 (a bug in that method).  A width `name$` is a
 run-time `usize` variable of the caller (`{:0w$x}`, `{:^w$}`), a non-`usize` one is C0005 with the fix.
 

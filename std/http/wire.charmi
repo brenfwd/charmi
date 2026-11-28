@@ -1,0 +1,300 @@
+// std.http.wire: low-level HTTP/1.1 connection I/O helpers for `std.http.server`.
+
+import std.collections.List
+import std.fiber
+import std.fiber.Conn
+import std.fiber.JoinHandle
+import std.heap
+import std.http.options.BUSY_RESPONSE
+import std.http.options.Options
+import std.http.param
+import std.http.parse
+import std.http.parse.BodyKind
+import std.http.parse.ChunkScan
+import std.http.parse.Chunked
+import std.http.parse.Head
+import std.http.parse.Limits
+import std.http.status
+import std.io.IoError
+import std.mem
+import std.mem.Allocator
+import std.sync.Consumer
+import std.testing
+import std.time.Duration
+import std.time.Instant
+
+const ENOMEM: i32 = 12
+
+pub(package) const STATUS_EXPECTATION_FAILED: u16 = 417
+pub(package) const STATUS_REQUEST_TIMEOUT: u16 = 408
+
+// The longest a turned-away connection may take to accept its 503: the accept loop waits on it.
+const TURN_AWAY_WRITE_TIMEOUT: Duration = Duration.from_millis(100)
+
+// What reading a request body came to.
+pub(package) const Got = enum {
+    // A whole request: the head is `buf[0..head_len]`, the message `buf[0..used]`; a chunked body was decoded
+    // into the connection's body list.
+    Request(usize, usize),
+    // A rule or a limit was broken: answer with this status and close.
+    Reject(u16),
+    // The client closed, timed out or failed: close quietly.
+    Gone,
+}
+
+// Copies every `Set-Cookie: ...\r\n` header line from `fields` into `out` so `Response.fail`
+// preserves cookie-clearing headers (e.g. a guard clearing an expired session on 401/403).
+pub(package) fn collect_set_cookies(fields: []u8, out: &mut List(u8)) void {
+    var i: usize = 0
+    while i < fields.len {
+        let rest = fields.slice(i, fields.len) ?? break
+        let end = mem.index_of_slice(rest, "\r\n") ?? break
+        let line = rest.slice(0, end) ?? break
+        if line.len >= 11 and parse.eq_ignore_case(line.slice(0, 11) ?? "", "set-cookie:") {
+            if out.extend_from_slice(line).is_err() or out.extend_from_slice("\r\n").is_err() {
+                return
+            }
+        }
+        i = i +% end +% 2
+    }
+}
+
+// Reads the request body into `buf` (and decodes chunked into `decoded`), sending `100 Continue` only after
+// pre-body checks passed.
+pub(package) fn read_body(
+    conn: &mut Conn,
+    buf: &mut List(u8),
+    decoded: &mut List(u8),
+    head_len: usize,
+    kind: BodyKind,
+    expect: bool,
+    body_max: usize,
+    lim: &Limits,
+    opts: &Options,
+) Got {
+    conn.set_timeout(Some(opts.read_timeout))
+    match kind {
+        BodyKind.Length(n) => read_fixed_body(conn, buf, head_len, n, expect, body_max),
+        BodyKind.Chunked => read_chunked_body(conn, buf, decoded, head_len, expect, body_max, lim),
+        _ => Got.Request(head_len, head_len),
+    }
+}
+
+fn read_fixed_body(
+    conn: &mut Conn,
+    buf: &mut List(u8),
+    head_len: usize,
+    n: usize,
+    expect: bool,
+    body_max: usize,
+) Got {
+    if n > body_max { return Got.Reject(parse.STATUS_BODY_TOO_LARGE) }
+    let want = head_len.checked_add(n) ?? return Got.Reject(parse.STATUS_BODY_TOO_LARGE)
+    if buf.len() < want and expect and not send_continue(conn) { return Got.Gone }
+    while buf.len() < want {
+        if read_more(conn, buf) is None { return Got.Gone }
+    }
+    Got.Request(head_len, want)
+}
+
+fn read_chunked_body(
+    conn: &mut Conn,
+    buf: &mut List(u8),
+    decoded: &mut List(u8),
+    head_len: usize,
+    expect: bool,
+    body_max: usize,
+    lim: &Limits,
+) Got {
+    if expect and not send_continue(conn) { return Got.Gone }
+    var route_lim = *lim
+    route_lim.body = body_max
+    var scan = ChunkScan.init()
+    loop {
+        let body = buf.as_slice().slice(head_len, buf.len()) ?? ""
+        match scan.scan(body, &route_lim) {
+            Chunked.Done(m) => {
+                decoded.clear()
+                var sink = parse.Collect { out: decoded, ok: true }
+                parse.each_chunk(body, parse.Collect, &mut sink)
+                if not sink.ok { return Got.Reject(parse.STATUS_INTERNAL) }
+                return Got.Request(head_len, head_len +% m)
+            },
+            Chunked.Reject(code) => return Got.Reject(code),
+            Chunked.Incomplete => {},
+        }
+        if read_more(conn, buf) is None { return Got.Gone }
+    }
+}
+
+// Whether the client waits for `100 Continue` before its body; None: an expectation the server cannot meet (417).
+// An HTTP/1.0 client's `Expect` is ignored (RFC 9110 10.1.1).
+pub(package) fn expectation(h: &Head) ?bool {
+    if h.minor == 0 { return Some(false) }
+    let Some(v) = h.header("expect") else { return Some(false) }
+    if parse.eq_ignore_case(v, "100-continue") { Some(true) } else { None }
+}
+
+// What is left of `opts.head_timeout` for a head begun at `start`; None once it is spent.  Off a scheduler (no
+// clock) the head has no deadline.
+pub(package) fn head_time_left(start: ?Instant, opts: &Options) ?Duration {
+    let (Some(t0), Some(now)) = (start, fiber.now()) else { return Some(opts.head_timeout) }
+    let left = opts.head_timeout.checked_sub(now.saturating_since(t0)) ?? return None
+    if left.is_zero() { None } else { Some(left) }
+}
+
+// Answers a connection past `Options.max_connections` and closes it.  What the client already sent is read first
+// (without waiting), so the close does not reset the connection before the client reads the 503.
+pub(package) fn turn_away(c: Conn) void {
+    var conn = c
+    conn.set_timeout(Some(Duration.ZERO))
+    var drain: [4096]u8 = [0u8] ** 4096
+    let _ = conn.read(&mut drain)
+    conn.set_timeout(Some(TURN_AWAY_WRITE_TIMEOUT))
+    let _ = conn.write_all(BUSY_RESPONSE)
+    conn.close()
+}
+
+pub(package) fn send_continue(conn: &mut Conn) bool {
+    conn.write_all("HTTP/1.1 100 Continue\r\n\r\n").is_ok()
+}
+
+// Reads what the socket has into `buf`: Some(whether a line feed came), None at the end of the stream, an error, a
+// timeout or a failed allocation.
+pub(package) fn read_more(conn: &mut Conn, buf: &mut List(u8)) ?bool {
+    var chunk: [4096]u8 = [0u8] ** 4096
+    let n = conn.read(&mut chunk).ok() ?? return None
+    if n == 0 { return None }
+    let all: []u8 = &chunk
+    let got = all.slice(0, n) ?? return None
+    if buf.extend_from_slice(got).is_err() { return None }
+    Some(parse.has_line_end(got))
+}
+
+// Waits for the first byte of the next request: false when the connection should close instead (the idle
+// timeout, a shutdown, an error, the client closed).  The shutdown wakes it at once (the stop channel is sealed).
+pub(package) fn wait_request(conn: &mut Conn, stop: &Consumer(u8), opts: &Options) bool {
+    match fiber.select_consumer(Conn, conn, u8, stop, Some(opts.idle_timeout)) {
+        Ok(.Readable) => true,
+        _ => false,  // `Closed`: a shutdown; `WouldBlock`: the idle timeout
+    }
+}
+
+// Answers a rejected request and gives up on the connection.
+pub(package) fn reject(conn: &mut Conn, code: u16) IoError!void {
+    conn.print(
+        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        code,
+        status.reason(code),
+    )
+}
+
+// The status line, the fields and the framing; `length` None: chunked.
+pub(package) fn render_head(
+    alloc: Allocator,
+    code: u16,
+    fields: []u8,
+    length: ?usize,
+    keep_alive: bool,
+) IoError!List(u8) {
+    var out = List(u8).init(alloc)
+    if param.render_head_into(&mut out, code, fields, length, keep_alive).is_err() {
+        out.deinit()
+        return Err(IoError.Os(ENOMEM))
+    }
+    Ok(out)
+}
+
+pub(package) fn has_line_break(s: []u8) bool { line_break(s).is_some() }
+
+// `id: id\nevent: name\ndata: line\n...\n\n` (a CR in the data is a line end too, as an SSE parser reads it).
+pub(package) fn format_event(
+    out: &mut List(u8),
+    id: []u8,
+    event: []u8,
+    data: []u8,
+) mem.AllocError!void {
+    if id.len > 0 {
+        out.extend_from_slice("id: ")?
+        out.extend_from_slice(id)?
+        out.push(b'\n')?
+    }
+    if event.len > 0 {
+        out.extend_from_slice("event: ")?
+        out.extend_from_slice(event)?
+        out.push(b'\n')?
+    }
+    var rest = data
+    loop {
+        let end = line_break(rest) ?? rest.len
+        out.extend_from_slice("data: ")?
+        out.extend_from_slice(rest.slice(0, end) ?? "")?
+        out.push(b'\n')?
+        if end >= rest.len { break }
+        var next = end +% 1
+        if *(rest.get(end) ?? &0) == b'\r' and *(rest.get(next) ?? &0) == b'\n' { next +%= 1 }
+        rest = rest.slice(next, rest.len) ?? ""
+        if rest.len == 0 { break }
+    }
+    out.push(b'\n')
+}
+
+fn line_break(s: []u8) ?usize {
+    for k in 0..s.len {
+        let c = *(s.get(k) ?? return None)
+        if c == b'\n' or c == b'\r' { return Some(k) }
+    }
+    None
+}
+
+// Joins the connections that have ended.
+pub(package) fn reap(conns: &mut List(JoinHandle(void))) void {
+    var k: usize = 0
+    while k < conns.len() {
+        let done = match conns.get(k) {
+            Some(h) => h.is_finished(),
+            None => false,
+        }
+        if done {
+            if conns.swap_remove(k) is Some(h) { h.join() }
+        } else {
+            k +%= 1
+        }
+    }
+}
+
+fn sse_lines_test(gpa: &heap.Gpa) !void {
+    defer var out = List(u8).init(gpa.allocator())
+    format_event(&mut out, "", "tick", "a\nb")?
+    testing.expect(out.as_slice() == "event: tick\ndata: a\ndata: b\n\n")?
+    out.clear()
+    format_event(&mut out, "", "", "")?
+    testing.expect(out.as_slice() == "data: \n\n")?
+    out.clear()
+    format_event(&mut out, "7", "", "x")?
+    testing.expect(out.as_slice() == "id: 7\ndata: x\n\n")?
+    Ok()
+}
+
+test "SSE events: a data line per line, a named event, a blank line after" {
+    var gpa = heap.Gpa.init(heap.page())?
+    match sse_lines_test(&gpa) {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+test "collect_set_cookies keeps Set-Cookie headers and drops content headers" (alloc: Allocator) {
+    defer var kept = List(u8).init(alloc)
+    let raw =
+        "Content-Type: text/html\r\nSet-Cookie: session=; Max-Age=0\r\nX-Other: 1\r\nset-cookie: a=b\r\n"
+    collect_set_cookies(raw, &mut kept)
+    testing.expect_eq(
+        []u8,
+        "Set-Cookie: session=; Max-Age=0\r\nset-cookie: a=b\r\n",
+        kept.as_slice(),
+    )?
+}
