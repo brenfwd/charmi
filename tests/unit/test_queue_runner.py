@@ -71,6 +71,7 @@ class FakeSteps:
         self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
         self.fmt_noop = False  # fmt changes nothing (a formatter that disagrees with the check)
         self.ratchet_now = None  # the counts tools/ratchet.json must hold (a dict) for the ratchet check to be green
+        self.style_now = None  # the text tools/style-lint-baseline.tsv must hold for the style-lint check to be green
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
         self.master_ci_dir = master_ci_dir  # master-ci's verdicts (`latest`); none there unless a test writes one
 
@@ -106,6 +107,9 @@ class FakeSteps:
             if held != self.ratchet_now:
                 return False, ("ratchet: x rose 3 -> 4\nratchet: FAIL; lower the counts (tools/ratchet.json only goes "
                                "down; `./x ratchet --update`)\npreflight: FAIL: lint (run `./x lint`)")
+        if only in (None, "lint") and self.style_now is not None and self.text(STYLE_FILE) != self.style_now:
+            return False, ("style-lint: tools/style-lint-baseline.tsv: `r\tf.charmi\ti` no longer offends: delete the row "
+                           "(`./x style-lint --update`)\npreflight: FAIL: lint (run `./x lint`)")
         if only in (None, "fmt"):
             syntax = self.tree_files("fmt-syntax")
             unformatted = self.tree_files("fmt-bad", "unformatted")
@@ -114,6 +118,12 @@ class FakeSteps:
                     f"error: {n} not formatted: it has syntax errors" for n in syntax]
                 return False, "\n".join(lines) + "\npreflight: FAIL: formatting check failed (fix with `./x fmt`)"
         return True, "preflight: lint 1 s\npreflight: fmt 2 s"
+
+    def style_update(self):
+        self.calls.append("style")
+        with open(os.path.join(self.worktree, STYLE_FILE), "w", encoding="utf-8") as f:
+            f.write(self.style_now)
+        return True, ""
 
     def ratchet_update(self):
         self.calls.append("ratchet")
@@ -2538,6 +2548,10 @@ class PreflightFailureTest(unittest.TestCase):
         self.assertEqual(qr.preflight_failure(trailer).commits, ["abc1234"])
 
 
+STYLE_FILE = "tools/style-lint-baseline.tsv"
+STYLE_HEAD = "# header\n"
+
+
 class PreflightAttributionTest(QueueRepo, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -2588,6 +2602,37 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
             self.run_queue(once=True)
         self.assertIn(" AUTORATCHET refused", self.events())
         self.assertEqual(self.lanes("landed"), [])
+
+    def commit_style(self, lane, text):
+        self.commit(lane, STYLE_FILE, text)
+        self.add(lane)
+
+    def test_a_style_baseline_only_red_is_lowered_on_integ_and_the_train_goes_on(self):
+        self.commit_style("a", STYLE_HEAD + "r\tf.charmi\ti\nlen\tg.charmi\tj\t9\n")
+        self.steps.style_now = STYLE_HEAD + "len\tg.charmi\tj\t7\n"
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertRegex(self.events(), r" AUTOSTYLE preflight: baseline lowered on origin/integ at [0-9a-f]+ \(a\)")
+        self.assertEqual(self.steps.calls.count("preflight"), 2)
+        self.assertIn("integ: style-lint baseline lowered (a)", git(self.main, "log", "--format=%s", "origin/master"))
+
+    def refused_style(self, old, new):
+        self.commit_style("a", old)
+        self.steps.style_now = new
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertIn(" AUTOSTYLE refused", self.events())
+        self.assertNotIn("AUTOSTYLE preflight", self.events())
+        self.assertEqual(self.lanes("landed"), [])
+
+    def test_autostyle_refuses_an_added_row(self):
+        self.refused_style(STYLE_HEAD + "r\tf.charmi\ti\n", STYLE_HEAD + "r\tf.charmi\ti\nr\tf.charmi\tnew\n")
+
+    def test_autostyle_refuses_a_raised_number(self):
+        self.refused_style(STYLE_HEAD + "len\tg.charmi\tj\t9\nr\tf\ti\n", STYLE_HEAD + "len\tg.charmi\tj\t10\n")
+
+    def test_autostyle_refuses_a_header_change(self):
+        self.refused_style(STYLE_HEAD + "r\tf.charmi\ti\nr\tf\tj\n", "# other\nr\tf.charmi\ti\n")
 
     def test_only_decreases(self):
         self.assertTrue(qr.only_decreases({"c": {"x": 5}, "i": ["a", "b"]}, {"c": {"x": 5}, "i": ["a"]}))
