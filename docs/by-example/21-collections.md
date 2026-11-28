@@ -71,7 +71,7 @@ pub fn main(env: Env) !void {
     defer var people = List(Person).init(alloc)
     people.push(Person { name: "bob", age: 30 })?
     people.push(Person { name: "amy", age: 25 })?
-    people.sort_on(.age)?
+    people.sort_by(.age)?
     if people.max_by(.age) is Some(old) and people.first() is Some(young) {
         out.println("oldest {}, first {}", old.name, young.name)?
     }
@@ -110,7 +110,7 @@ wait at amber: 3 s
   not keys.
 - Iterate with `for x in xs` (a `Map`, `Set` or `Deque` calls its `iter()` for you; `for x in &mut xs` calls
   `iter_mut()`), or call `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()` yourself.
-- `sort_on(.age)`, `min_by(.age)`, `max_by(.age)`, `index_by(.id)` and `group_by(.city)` take a field name where
+- `sort_by(.age)`, `min_by(.age)`, `max_by(.age)`, `index_by(.id)` and `group_by(.city)` take a field name where
   you would write a closure `fn (p) { p.age }`; the field must be `pub`, and an unknown or unorderable one is an
   error at the `.age` token.
 - `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error at
