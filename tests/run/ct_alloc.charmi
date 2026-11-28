@@ -1,0 +1,166 @@
+// Comptime code allocates through an ordinary `Allocator`: `heap.page()` is
+// the comptime byte heap at compile time (sema/ct/byte_heap.charmi), so
+// `List`, `std.compress` inflate, and `zip.Archive.open`
+// run unchanged in a constant's initializer.  Each comptime result is frozen
+// into static data and compared with the same call at run time.
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+import std.collections.List
+import std.compress.inflate
+import std.compress.zip
+import std.heap
+
+const DEFLATED = @embed_file("ct_alloc_data/text.deflate")
+const SMALL_ZIP = @embed_file("ct_alloc_data/small.zip")
+const NESTED_ZIP = @embed_file("ct_alloc_data/nested.zip")
+
+/// The first `N` bytes of `xs` (zeros past its end), `xs` freed: the
+/// array is the result, frozen into static data at compile time.
+fn first(comptime N: usize, xs: List(u8)) [N]u8 {
+    var out: [N]u8 = [0u8] ** N
+    for i in 0..N {
+        if xs.get(i) is Some(b) { out[i] = *b }
+    }
+    xs.deinit()
+    out
+}
+
+/// 1 KiB of bytes pushed one at a time, then extended by a slice.
+fn pushed() ![1004]u8 {
+    errdefer var xs = List(u8).init(heap.page())
+    for i in 0..1000 { xs.push((i % 251).truncate(u8))? }
+    xs.extend_from_slice("tail")?
+    Ok(first(1004, xs))
+}
+
+/// A `List` of a struct type: the block is typed by `Allocator.alloc(T, n)`.
+const Pair = struct { a: u32, b: u8 }
+
+fn pairs_sum() !u64 {
+    errdefer var ps = List(Pair).init(heap.page())
+    for i in 0..300 { ps.push(Pair { a: u32.try_from(i) ?? 0, b: 1 })? }
+    var sum: u64 = 0
+    for p in ps.as_slice() { sum +%= p.a as u64 +% p.b as u64 }
+    ps.deinit()
+    Ok(sum)
+}
+
+fn inflated() ![1024]u8 {
+    errdefer var out = List(u8).init(heap.page())
+    _ = inflate.decompress(DEFLATED, &mut out, 1 << 20)?
+    Ok(first(1024, out))
+}
+
+/// The data of entry `name` of the zip `data`.
+fn zip_entry(data: []u8, name: []u8) zip.ZipError![1024]u8 {
+    errdefer var ar = zip.Archive.open(heap.page(), data, zip.Limits {})?
+    let e = ar.find(name) ?? return Err(zip.ZipError.Invalid)
+    errdefer var out = List(u8).init(heap.page())
+    ar.read(e, &mut out)?
+    ar.deinit()
+    Ok(first(1024, out))
+}
+
+fn nested_entry() zip.ZipError![1024]u8 {
+    errdefer var ar = zip.Archive.open(heap.page(), NESTED_ZIP, zip.Limits {})?
+    let e = ar.find("inner.zip") ?? return Err(zip.ZipError.Invalid)
+    errdefer var inner = List(u8).init(heap.page())
+    ar.read(e, &mut inner)?
+    ar.deinit()
+    let r = zip_entry(inner.as_slice(), "a.txt")
+    inner.deinit()
+    r
+}
+
+// Linear values made and consumed inside comptime code (once C0001).
+const Ticket = linear struct {
+    id: u32,
+
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+const Holder = linear enum { Has(Ticket), Empty }
+
+fn literal() u32 {
+    let t = Ticket { id: 1 }
+    t.redeem()
+}
+const LITERAL = literal()
+
+fn call_result() u32 {
+    Ticket.new(2).redeem()
+}
+const CALL = call_result()
+
+fn payload() u32 {
+    let h = Holder.Empty
+    match h {
+        Holder.Has(t) => t.redeem(),
+        Holder.Empty => 0,
+    }
+}
+const PAYLOAD = payload()
+
+fn capture() u32 {
+    let t = Ticket.new(3)
+    let c = fn |t| () u32 { t.redeem() }
+    c()
+}
+const CAPTURE = capture()
+
+comptime {
+    if LITERAL != 1 or CALL != 2 or PAYLOAD != 0 or CAPTURE != 3 {
+        @compile_error("linear values at comptime")
+    }
+}
+
+const PUSHED: [1004]u8 = match pushed() {
+    Ok(v) => v,
+    Err(_) => @compile_error("failed at compile time"),
+}
+const PAIRS: u64 = match pairs_sum() {
+    Ok(v) => v,
+    Err(_) => @compile_error("failed at compile time"),
+}
+const INFLATED: [1024]u8 = match inflated() {
+    Ok(v) => v,
+    Err(_) => @compile_error("failed at compile time"),
+}
+const ENTRY: [1024]u8 = match zip_entry(SMALL_ZIP, "a.txt") {
+    Ok(v) => v,
+    Err(_) => @compile_error("failed at compile time"),
+}
+const NESTED: [1024]u8 = match nested_entry() {
+    Ok(v) => v,
+    Err(_) => @compile_error("failed at compile time"),
+}
+
+pub fn main() i32 {
+    // Each comptime result equals the same call at run time.
+    var same = ENTRY == INFLATED
+    if pushed() is Ok(r) { same = same and r == PUSHED } else { same = false }
+    if pairs_sum() is Ok(r) { same = same and r == PAIRS } else { same = false }
+    if inflated() is Ok(r) { same = same and r == INFLATED } else { same = false }
+    if zip_entry(SMALL_ZIP, "a.txt") is Ok(r) { same = same and r == ENTRY } else { same = false }
+    if nested_entry() is Ok(r) { same = same and r == NESTED } else { same = false }
+    unsafe {
+        printf(
+            "pushed %d pairs %d inflated %d nested %d same %d\n".ptr,
+            PUSHED.len,
+            PAIRS,
+            INFLATED.len,
+            NESTED.len,
+            if same { 1 } else { 0 },
+        )
+    }
+    0
+}
+
+// expect-output:
+// pushed 1004 pairs 45150 inflated 1024 nested 1024 same 1

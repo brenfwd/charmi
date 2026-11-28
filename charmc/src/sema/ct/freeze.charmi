@@ -22,6 +22,7 @@ import sema.ct.value
 import sema.ct.value.ObjId
 import sema.ct.value.Path
 import sema.ct.value.ROOT
+import sema.ct.value.VPtr
 import sema.ct.value.VRef
 import sema.ct.value.VSlice
 import sema.ct.value.Value
@@ -34,6 +35,7 @@ import sema.hir.Opaque
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind
 import support.bigint.Int
 import support.ids.NONE
 import support.ids.TypeId
@@ -89,7 +91,22 @@ const MAX_FREEZE_DEPTH: u32 = match target.arch {
     _ => 100000,
 }
 
-pub fn run(fz: &mut Freezer, v: Value, ty: TypeId) Abort!Value { freeze(fz, v, ty) }
+pub fn run(fz: &mut Freezer, v: Value, ty: TypeId) Abort!Value {
+    // Comptime code may make and consume linear values (a `List`, an
+    // `Archive`); one cannot be its result, which run time would own twice.
+    if types_kind.is_linear(fz.ts, ty)? {
+        let m = fz.ds.text("a linear value cannot be the result of compile-time code")?
+        let h = fz.ds.text(
+            "comptime memory is gone at run time; keep the data the value holds, e.g. a `[]u8` from `list.as_slice()`, and make the linear value at run time (spec 6.1, decision ct-alloc)",
+        )?
+        fz.failed = true
+        let id = fz.ds.open_error("C0001", m, Some(fz.site), fz.site_label)?
+        fz.ds.set_help(id, h)
+        fz.ds.close(id)?
+        return Ok(Value.Void)
+    }
+    freeze(fz, v, ty)
+}
 
 fn elem_ty(fz: &Freezer, ty: TypeId, i: u32) TypeId { memory.elem_type(fz.ts, ty, i) }
 
@@ -162,25 +179,36 @@ pub fn freeze(fz: &mut Freezer, v: Value, ty: TypeId) Abort!Value {
             if mut_slice_reported(fz, ty, s)? { return Ok(Value.Void) }
             freeze_slice(fz, s, slice_elem(fz, ty))
         },
-        Value.Ptr(p) => {
-            let Some(o) = p.obj else { return Ok(v) }
-            if fz.vs.obj(o).has_data {
-                error_s(
-                    fz,
-                    "a raw pointer computed at compile time cannot be used at run time, even one into a string literal",
-                    "only `null` raw pointers leave a compile-time evaluation; keep the string itself (`const S: []u8 = \"...\"`) and take `S.ptr` at run time (decisions D-140)",
-                )?
-                return Ok(Value.Void)
-            }
+        Value.Ptr(p) => freeze_ptr(fz, v, p),
+        Value.View(_) => {
             error_s(
                 fz,
-                "a raw pointer into compile-time memory cannot be used at run time",
-                "comptime memory is gone at run time; a raw pointer cannot point into it (decisions D-140); a `std.meta.list.List` is no result either: keep `xs.as_slice()`, a `[]T` that becomes static data",
+                "a `dyn` view made at compile time cannot be used at run time",
+                "a view (an `Allocator` too) names compile-time memory and a function table; keep the data it produced, e.g. a `[]u8` from `list.as_slice()`, and make the view at run time (decision ct-alloc)",
             )?
             Ok(Value.Void)
         },
         _ => Ok(v),
     }
+}
+
+/// A raw pointer never leaves an evaluation, except `null` (`v`).
+fn freeze_ptr(fz: &mut Freezer, v: Value, p: VPtr) Abort!Value {
+    let Some(o) = p.obj else { return Ok(v) }
+    if fz.vs.obj(o).has_data {
+        error_s(
+            fz,
+            "a raw pointer computed at compile time cannot be used at run time, even one into a string literal",
+            "only `null` raw pointers leave a compile-time evaluation; keep the string itself (`const S: []u8 = \"...\"`) and take `S.ptr` at run time (decisions D-140)",
+        )?
+        return Ok(Value.Void)
+    }
+    error_s(
+        fz,
+        "a raw pointer into compile-time memory cannot be used at run time",
+        "comptime memory is gone at run time; a raw pointer cannot point into it (decisions D-140); a `std.meta.list.List` is no result either: keep `xs.as_slice()`, a `[]T` that becomes static data",
+    )?
+    Ok(Value.Void)
 }
 
 fn check_obj(fz: &mut Freezer, o: ObjId) Abort!bool {
