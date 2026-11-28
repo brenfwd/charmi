@@ -131,13 +131,44 @@ opts.max_connections = 20000            // with `ulimit -n 65536`
 opts.max_streams = 16000
 ```
 
+### Cookies, redirects and route-group guards
+
+* **Cookies.** `req.cookie("sid")` scans every `Cookie` header field (both `;`-separated HTTP/1 lists and repeated
+  HTTP/2 `cookie` headers) and returns `?[]u8`.  `res.set_cookie(http.Cookie { name: "sid", value: tok })` defaults
+  to `Path=/; Secure; HttpOnly; SameSite=Lax` (with `SameSite.Strict`, `.Lax`, `.None`, optional `domain` and
+  `max_age`), and rejects CR/LF/NUL/`;`/control injection in any attribute (answering 500 rather than emitting a
+  corrupt header).  `res.clear_cookie("sid", secure)` sets `Max-Age=0`.
+* **Redirects.** `res.redirect("/app")` answers `303 See Other`; `res.redirect_with(302, loc)` accepts any 3xx
+  status.  Both reject empty locations and CR/LF/control injection.
+* **Route-group guards.** `http.guard(check, routes)` wraps a single `Route` or an arbitrarily nested tuple of
+  routes (including nested guards and struct-dispatched routes such as `web.Live.stream`) at compile time without
+  middleware trait boilerplate:
+
+```charmi
+fn require_user(app: &App, req: &http.Request) HttpError!void {
+    _ = app.user(req) ?? return Err(HttpError.Unauthorized)
+    Ok()
+}
+
+const ROUTES = (
+    http.get("/login", login),
+    http.guard(require_user, API_ROUTES),
+)
+```
+
+`check` may take `(req)`, `(state, req)`, `(req, res)`, or `(state, req, res)`.  Returning `Err(e)` stops dispatch
+with `status_of(&e)`; writing a response (such as `res.redirect("/login")`) and returning `Ok()` also stops
+dispatch.
+
 ### Who is asking: Tailscale
 
-Behind `tailscale serve`, `web.tailscale_login(req)` (the package `web`, `charmi add web`) is the tailnet login of the person a request came from: the
-`Tailscale-User-Login` header `tailscale serve` sets, trusted only when the connection comes from a loopback
-address (where `tailscale serve` connects from), so a client that reaches the port over the network and sends the
-header itself gets None.  Trusting loopback trusts every process on the machine as much as `tailscale serve`:
-listen on 127.0.0.1, so the only way in from the network is through it.  `req.peer()` is the connection's address.
+Behind `tailscale serve`, `web.tailscale_user(req)` (the package `web`, `charmi add web`) returns
+`?web.TailscaleUser { login, name, pic }` from `Tailscale-User-Login`, `Tailscale-User-Name`, and
+`Tailscale-User-Profile-Pic` (`web.tailscale_login(req)` returns just the login).  Headers are trusted only when
+the connection comes from a loopback address (where `tailscale serve` connects from), so a client that reaches the
+port over the network and sends the headers itself gets `None`.  Trusting loopback trusts every process on the
+machine as much as `tailscale serve`: listen on 127.0.0.1, so the only way in from the network is through it.
+`req.peer()` is the connection's address.
 
 ```charmi
 fn who(req: &http.Request) ?[]u8 { web.tailscale_login(req) }   // None: 401 in web.Push(A).routes

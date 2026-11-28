@@ -274,29 +274,30 @@ class ManifestStepTests(BuildStepsTest):
 
 
 class SecurityBuildStepTests(BuildStepsTest):
-    def _make_dep(self, name: str, with_embed: bool = False) -> str:
-        dep_dir = os.path.join(self.work, name)
+    def _make_dep(self, name: str, with_embed: bool = False, where: str | None = None) -> str:
+        where = where or name
+        dep_dir = os.path.join(self.work, where)
         if with_embed:
-            self.write(f"{name}/charmi.toml", f'[package]\nname = "{name}"\n')
+            self.write(f"{where}/charmi.toml", f'[package]\nname = "{name}"\n')
             self.write(
-                f"{name}/src/lib.charmi",
+                f"{where}/src/lib.charmi",
                 'const ASSETS = @embed_dir("../web/dist", build = "./build.sh")\n'
                 'pub fn count() usize { ASSETS.len() }\n',
             )
-            self.write(f"{name}/web/build.sh", BUILD, exe=True)
-            self.write(f"{name}/web/src/msg.txt", "from-dep")
+            self.write(f"{where}/web/build.sh", BUILD, exe=True)
+            self.write(f"{where}/web/src/msg.txt", "from-dep")
         else:
             self.write(
-                f"{name}/charmi.toml",
+                f"{where}/charmi.toml",
                 f'[package]\nname = "{name}"\n\n'
                 '[[build.step]]\nrun = "./gen.sh"\nout = "gen/v.txt"\ninputs = ["VERSION", "gen.sh"]\n',
             )
             self.write(
-                f"{name}/src/lib.charmi",
+                f"{where}/src/lib.charmi",
                 'const V = @embed_file("../gen/v.txt")\npub fn ver() []u8 { V }\n',
             )
-            self.write(f"{name}/gen.sh", GEN, exe=True)
-            self.write(f"{name}/VERSION", "2.0")
+            self.write(f"{where}/gen.sh", GEN, exe=True)
+            self.write(f"{where}/VERSION", "2.0")
         return dep_dir
 
     def test_external_dep_manifest_step_requires_allowlist(self) -> None:
@@ -389,6 +390,35 @@ class SecurityBuildStepTests(BuildStepsTest):
         self.assertEqual(self.run_ok(pkg), "mem-2.0")
         self.assertEqual(self.runs(os.path.join(self.work, "ws", "member")), 1)
         self.assertEqual(self.runs(ext_dir), 1)
+
+    def _app_using(self, root: str, dep_key: str, dep_path: str, extra_toml: str = "") -> str:
+        self.write(
+            f"{root}/charmi.toml",
+            f'[package]\nname = "app"\n\n{extra_toml}[dependencies]\n{dep_key} = {{ path = "{dep_path}" }}\n',
+        )
+        self.write(
+            f"{root}/src/main.charmi",
+            f'import {dep_key}.lib\npub fn main(env: Env) !void {{\n'
+            '    errdefer env.finish()\n    var o = env.stdout()\n    o.print(lib.ver())?\n'
+            '    env.finish()\n    Ok()\n}\n',
+        )
+        return os.path.join(self.work, root)
+
+    def test_self_declared_name_does_not_match_the_allowlist(self) -> None:
+        # The dependency is keyed `evil` but calls itself `extdep`, an allowed name.
+        dep_dir = self._make_dep("extdep", with_embed=False)
+        pkg = self._app_using("app", "evil", "../extdep", '[build]\nallow_dep_steps = ["extdep"]\n\n')
+        err = self.fails(pkg, "check")
+        self.assertEqual(self.runs(dep_dir), 0, err)
+
+    def test_dep_inside_workspace_tree_is_not_a_member(self) -> None:
+        # A vendored dependency under the workspace root, not in `members`.
+        self.write("ws/charmi.toml", '[workspace]\nmembers = ["app"]\n')
+        dep_dir = self._make_dep("extdep", where="ws/vendor/extdep")
+        pkg = self._app_using("ws/app", "extdep", "../vendor/extdep")
+        err = self.fails(pkg, "check")
+        self.assertIn("error[K0206]:", err)
+        self.assertEqual(self.runs(dep_dir), 0)
 
     def test_embed_dir_dotdot_and_symlink_escape_refused_before_exec(self) -> None:
         outside = os.path.join(self.work, "outside")

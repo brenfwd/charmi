@@ -49,6 +49,10 @@ from tests import compiler as _compiler  # noqa: E402
 _compiler.pin_tool_caches()
 
 TIMEOUT = 300.0
+# On aarch64 macOS charmc runs no C compiler for a Charmi-only program: it links with the in-process ld64.lld and
+# libSystem's C facts are fixed (driver/static_checks.c_facts_of), so `$CC` and its headers cannot change a build.
+NO_CC_RUN = sys.platform == "darwin"
+NO_CC_RUN_WHY = "macOS builds run no C compiler (in-process ld64.lld, fixed libSystem facts)"
 # The namespaces whose entries the tests look at (12a implements these two).
 NAMESPACES = ("obj", "build", "gen")
 # Environment variables of the cache that the caller's environment must not
@@ -337,6 +341,17 @@ class HitTests(CacheCase):
         self.assertTrue(entries(self.xdg, ("obj",)), "no obj entry after a build")
         self.assertEqual(self.run_prog(), EXPECTED)
 
+    def test_outputs_in_missing_directories(self) -> None:
+        # Every output's parent directories are created: on a miss and on a hit.
+        o = lambda name: os.path.join(self.out, "new", "deep", name)  # noqa: E731
+        args = ["build", "src/main.charmi", "-o", o("prog"), "--emit-llvm=" + o("prog.ll"),
+                "--emit-obj", o("prog.o")]
+        outs = (o("prog"), o("prog.ll"), o("prog.o"))
+        r = self.check_hit_twice(args, outs)
+        self.assertEqual(r.status, 0, r.show())
+        for p in outs:
+            self.assertTrue(os.path.isfile(p), p)
+
     def test_package_build_hit(self) -> None:
         # No FILE: the package around the working directory.
         prog = os.path.join(self.out, "prog")
@@ -415,6 +430,19 @@ class MissTests(CacheCase):
     def test_debug_info(self) -> None:
         self.flags_case(["-g"])
 
+    @unittest.skipUnless(NO_CC_RUN, "Linux links through $CC (test_cc_changed)")
+    def test_macos_build_runs_no_cc(self) -> None:
+        log = os.path.join(self.tmp, "cc.log")
+        os.mkdir(os.path.join(self.tmp, "wrap"))
+        wrapper = os.path.join(self.tmp, "wrap", "clang")
+        write(wrapper, f'#!/bin/sh\necho "$@" >> {log}\nexit 1\n')
+        os.chmod(wrapper, 0o755)
+        args, outs = self.build_args()
+        r, _ = self.compile(args, outs, {"CC": wrapper})
+        self.assertEqual(r.status, 0, r.show())
+        self.assertFalse(os.path.exists(log), "a macOS build ran $CC")
+
+    @unittest.skipIf(NO_CC_RUN, NO_CC_RUN_WHY)
     def test_cc_changed(self) -> None:
         log = os.path.join(self.tmp, "cc.log")
         os.mkdir(os.path.join(self.tmp, "wrap"))
@@ -680,6 +708,7 @@ class ReviewTests(CacheCase):
         self.assertOutcome(o2, "hit", "the second build with --emit-llvm", r2)
         self.assertSameResult(r1, r2, "--emit-llvm and its hit")
 
+    @unittest.skipIf(NO_CC_RUN, NO_CC_RUN_WHY)
     def test_header_created_in_an_include_directory_of_cc(self) -> None:
         # The C header facts (the `errno` function) come from the headers $CC finds: a header created in
         # one of its -I directories changes them.
@@ -863,6 +892,7 @@ class RelocationTests(CacheCase):
         self.assertOutcome(o2, "hit", "another PATH and HOME", r2)
         self.assertSameResult(r1, r2, "another PATH and HOME")
 
+    @unittest.skipIf(NO_CC_RUN, NO_CC_RUN_WHY)
     def test_c_compiler_found_elsewhere_on_path_misses(self) -> None:
         # The C compiler is keyed by what PATH finds: a wrapper named clang first on PATH is another one.
         real = shutil.which("clang") or shutil.which("cc")

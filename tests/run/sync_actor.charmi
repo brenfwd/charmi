@@ -1,0 +1,100 @@
+// sync.Actor (fiber-local): a Tally owned by one fiber, reached by `call` (parks for the result), `send` (returns
+// at once) and `handle()` views in other fibers.  Mailbox order is observable: sends then a call see each other.
+// Seeded scheduler, manual clock: no wall time.
+// expect-output:
+// call: 15
+// sent in order: 123
+// total after 3 client fibers: 21
+// stop hands back: 8 requests
+import std.fiber
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.sync.Actor
+import std.sync.Atomic
+import std.time
+
+const STACK: usize = 512 * 1024
+
+const Tally = struct {
+    total: u64,
+    digits: u64,
+    requests: u32,
+
+    pub fn add(self: &mut Self, n: u64) void {
+        self.total = self.total +% n
+        self.requests = self.requests +% 1
+    }
+
+    pub fn push_digit(self: &mut Self, d: u64) void {
+        self.digits = self.digits *% 10 +% d
+        self.requests = self.requests +% 1
+    }
+}
+
+// What the scenario saw, read once the scheduler is closed.
+const Seen = struct {
+    call: Atomic(u64),
+    digits: Atomic(u64),
+    total: Atomic(u64),
+    requests: Atomic(u64),
+}
+
+fn scenario(seen: &Seen) !void {
+    fiber.scope(heap.page(), fn |seen| (g) !void {
+        var tally = Actor(Tally).start(heap.page(), g, Tally { total: 0, digits: 0, requests: 0 })?
+        let sum = tally.call(fn (t) {
+            t.add(5)
+            t.add(10)
+            t.total
+        })
+        seen.call.store(sum, .Relaxed)
+        tally.send(1u64, fn (t, d) { t.push_digit(d) })
+        tally.send(2u64, fn (t, d) { t.push_digit(d) })
+        tally.send(3u64, fn (t, d) { t.push_digit(d) })
+        tally.call(fn |seen| (t) { seen.digits.store(t.digits, .Relaxed) })  // borrows the caller's frame
+        let h = tally.handle()
+        fiber.scope(heap.page(), fn |h| (clients) {
+            for id in 1u64..4 {
+                clients.spawn(fn |id, h| () { h.call(fn |id| (t) { t.add(id) }) })
+            }
+        })
+        seen.total.store(tally.call(fn (t) { t.total }), .Relaxed)
+        let st = tally.stop()
+        seen.requests.store(st.requests as u64, .Relaxed)
+        Ok()
+    })
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var o = env.stdout()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let seen = Seen {
+        call: Atomic(u64).init(0),
+        digits: Atomic(u64).init(0),
+        total: Atomic(u64).init(0),
+        requests: Atomic(u64).init(0),
+    }
+    match Scheduler.init_seeded(heap.page(), &clock, 7) {
+        Ok(s) => {
+            let t = s.spawn_or_defer(STACK, fn |&seen| () { _ = scenario(&seen) })
+            t.join()
+            s.close()
+        },
+        Err(_) => {},
+    }
+    let Seen { call, digits, total, requests } = seen
+    let (c, d, t, r) = (
+        call.into_inner(),
+        digits.into_inner(),
+        total.into_inner(),
+        requests.into_inner(),
+    )
+    o.println("call: {}", c)?
+    o.println("sent in order: {}", d)?
+    o.println("total after 3 client fibers: {}", t)?
+    o.println("stop hands back: {} requests", r)?
+    Ok()
+}
