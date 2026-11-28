@@ -140,18 +140,19 @@ def build_key() -> str:
         return ""
 
 
-def build_known_broken(path: str = BUILD_FAIL_CACHE) -> bool:
+def build_known_broken(path: str = "") -> bool:
     """Whether machost's charmc build already failed for this deps pin (e.g. the seed 404s there for lack of a token):
     skip the slow remote build and run locally at once."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path or BUILD_FAIL_CACHE, encoding="utf-8") as f:
             cached = json.load(f)
         return cached["host"] == HOST and cached["key"] == build_key()
     except (OSError, ValueError, KeyError):
         return False
 
 
-def remember_build_broken(path: str = BUILD_FAIL_CACHE) -> None:
+def remember_build_broken(path: str = "") -> None:
+    path = path or BUILD_FAIL_CACHE
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:

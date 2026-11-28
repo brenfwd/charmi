@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -13,6 +14,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 from xcli import remote  # noqa: E402
+
+_TMP = tempfile.TemporaryDirectory()
+remote.BUILD_FAIL_CACHE = os.path.join(_TMP.name, "build-failed.json")  # tests never touch the real cache
 
 HEALTHY = "machost: batt 87% discharging -9.0 W (Battery Power) load 1.2 mem free 60% disk 90% charmi procs 0"
 
@@ -390,8 +394,6 @@ class BuildBrokenTests(unittest.TestCase):
         self.assertTrue(remote.BUILD_FAILED.match(line))
 
     def test_failed_build_is_remembered_and_skips_remote(self):
-        import tempfile
-
         with tempfile.TemporaryDirectory() as tmp:
             cache = os.path.join(tmp, "failed.json")
             self.assertFalse(remote.build_known_broken(cache))
