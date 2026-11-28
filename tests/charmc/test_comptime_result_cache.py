@@ -1,0 +1,139 @@
+"""The build cache's `ct` namespace (sema.ct_cache): a constant's comptime result is evaluated once per input it
+depends on.  The tests count evaluations (``ct_hits`` / ``ct_evals`` in the ``CHARMI_PHASE_TIMES`` lines), never
+time: a second check of the same module evaluates nothing, an edit of a function the evaluation never entered keeps
+the hit, an edit of one it entered (or of the file it embedded) evaluates again, and a cached C0005 is reported again
+at the same span.
+
+    uv run python -m unittest tests.charmc.test_comptime_result_cache   (CHARMC=path overrides the binary)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, ROOT)
+from tests import compiler as _compiler  # noqa: E402
+from tests.charmc.test_charmi_cmd import CharmiTest, TIMEOUT  # noqa: E402
+
+# `TABLE` is reached through `fill` and `step`; `DATA_SUM` reads data.txt; `unrelated` is never evaluated.  Both
+# helpers sit above the constants, `unrelated` below them, so editing it moves no span the records name.
+PROGRAM = """const DATA = @embed_file("data.txt")
+
+fn step(i: usize) u8 { u8.try_from((i *% 7 +% STEP_K) % 251) ?? 0 }
+
+fn fill() [64]u8 {
+    var t = [0u8] ** 64
+    for i in 0..64 { t[i] = step(i) }
+    t
+}
+
+fn sum() u32 {
+    var s: u32 = 0
+    for b in DATA { s +%= b as u32 }
+    s
+}
+
+const TABLE: [64]u8 = fill()
+const DATA_SUM: u32 = sum()
+
+fn unrelated() u32 { UNRELATED_K }
+
+pub fn main() void {
+    let _ = TABLE[3]
+    let _ = DATA_SUM
+    let _ = unrelated()
+}
+"""
+
+# The C0005 comes from the evaluation of `N`'s initializer (a function body's `@compile_error` is reported when
+# the body is checked instead, whatever evaluates it).
+ERROR_PROGRAM = """const LIMIT: u32 = 7
+
+const N: u32 = if LIMIT > 3 { @compile_error("the table is too large") } else { LIMIT }
+
+pub fn main() void { let _ = N }
+"""
+
+
+class ComptimeResultCacheTest(CharmiTest):
+    def write(self, text: str, data: str = "abc") -> str:
+        with open(os.path.join(self.work, "data.txt"), "w", encoding="utf-8") as f:
+            f.write(data)
+        src = os.path.join(self.work, "main.charmi")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(text)
+        return src
+
+    def check(self, src: str, ok: bool = True) -> tuple[dict[str, int], str]:
+        """The `ct` counters of `charmi check src` and its output.  Only the `ct` namespace is on, so every check
+        runs the front end (a `build` hit would skip it)."""
+        phase = os.path.join(self.tmp, "phase.jsonl")
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        env["CHARMI_PHASE_TIMES"] = phase
+        env["CHARMI_CACHE_ONLY"] = "ct"
+        r = subprocess.run([*_compiler.command(), "check", src], cwd=self.work, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
+        counts = {"ct_hits": 0, "ct_evals": 0}
+        with open(phase) as f:
+            for line in f.read().splitlines():
+                got = json.loads(line).get("counters", {})
+                for k in counts:
+                    counts[k] += got.get(k, 0)
+        os.remove(phase)
+        return counts, r.stdout + r.stderr
+
+    def program(self, step_k: int = 1, unrelated_k: int = 1) -> str:
+        return PROGRAM.replace("STEP_K", str(step_k)).replace("UNRELATED_K", str(unrelated_k))
+
+    def test_second_check_evaluates_nothing(self) -> None:
+        src = self.write(self.program())
+        cold, _ = self.check(src)
+        self.assertGreaterEqual(cold["ct_evals"], 2, cold)
+        warm, _ = self.check(src)
+        self.assertEqual(warm["ct_evals"], 0, warm)
+        self.assertGreaterEqual(warm["ct_hits"], 2, warm)
+
+    def test_unrelated_edit_hits_reached_edit_misses(self) -> None:
+        src = self.write(self.program())
+        self.check(src)
+        self.write(self.program(unrelated_k=2))
+        warm, _ = self.check(src)
+        self.assertEqual(warm["ct_evals"], 0, warm)
+        # `step` is entered by TABLE's evaluation only: TABLE misses, DATA_SUM still hits.
+        self.write(self.program(step_k=2))
+        edited, _ = self.check(src)
+        self.assertEqual(edited["ct_evals"], 1, edited)
+        self.assertGreaterEqual(edited["ct_hits"], 1, edited)
+
+    def test_embed_edit_misses(self) -> None:
+        src = self.write(self.program())
+        self.check(src)
+        self.write(self.program(), data="abcd")
+        edited, _ = self.check(src)
+        # `DATA` (the embed itself) and `DATA_SUM` evaluate again; `TABLE` still hits.
+        self.assertEqual(edited["ct_evals"], 2, edited)
+        self.assertGreaterEqual(edited["ct_hits"], 1, edited)
+
+    def test_cached_error_replays_at_the_same_span(self) -> None:
+        src = self.write(ERROR_PROGRAM)
+        cold, cold_out = self.check(src, ok=False)
+        self.assertIn("C0005", cold_out)
+        self.assertGreaterEqual(cold["ct_evals"], 1, cold)
+        warm, warm_out = self.check(src, ok=False)
+        self.assertEqual(warm["ct_evals"], 0, warm)
+        self.assertGreaterEqual(warm["ct_hits"], 1, warm)
+        self.maxDiff = None
+        self.assertEqual(warm_out, cold_out)
+
+
+if __name__ == "__main__":
+    unittest.main()
