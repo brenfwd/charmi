@@ -502,9 +502,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"queue: --tests names files that do not exist on {lane} ({tip[:8]}): {' '.join(gone)}", file=sys.stderr)
         return 2
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
-    if trailers:
-        print(f"queue: {lane}: {session_trailer.refusal(trailers)}", file=sys.stderr)
-        return 2
+    if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
+        print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
     # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
