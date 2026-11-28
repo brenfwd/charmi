@@ -1,0 +1,397 @@
+// sema.ct.byte_heap: the comptime byte heap, what an `Allocator` is at
+// compile time (decision "Comptime code allocates through an ordinary
+// `Allocator`", docs/decisions/unassigned/ct-alloc.md).
+//
+// `std.heap.page()` evaluates at compile time to a `dyn RawAllocator` view of
+// this heap (`ct.views`): the view of `std.heap.PageAllocator` is replaced by
+// a `VView` whose `table` is NONE, so std's code and the seed need nothing
+// new.  Its calls run here:
+// - `alloc_bytes(size, align)` makes a heap object of `size` zero bytes, a
+//   run of `Values.bytes` (`has_data`): a `[]u8` over it is read and written
+//   in place, never as one boxed cell per byte;
+// - `@bit_cast(*mut T, p)` of a pointer to the start of such a block (what
+//   `Allocator.alloc(T, n)` does) retypes it to `n` uninitialized cells of
+//   `T`, as `@comptime_alloc(T, n)` makes (`retype`); a block is untyped
+//   until then;
+// - `free_bytes` releases it; `resize_bytes` grows a block in place when it is
+//   the last one made (the arenas only grow), shrinks always; `remap_bytes`
+//   moves it (one copy).
+// Everything lives in the evaluation's `Values`, so it is released when the
+// evaluation ends; what the final value refers to is frozen into static data
+// (`freeze`), the bytes of a byte block as one `.rodata` string.
+
+import diagnostics.Abort
+import diagnostics.Span
+import sema.ct.eval.Cx
+import sema.ct.eval.flowing
+import sema.ct.eval.not_evaluable
+import sema.ct.eval.release
+import sema.ct.eval.safety
+import sema.ct.eval_mem.reserve
+import sema.ct.memory
+import sema.ct.value
+import sema.ct.value.AggId
+import sema.ct.value.MemObject
+import sema.ct.value.ObjId
+import sema.ct.value.ROOT
+import sema.ct.value.VPtr
+import sema.ct.value.Value
+import sema.hir
+import sema.types
+import sema.types_layout.size_of
+import std.collections.List
+import support.ids.TypeId
+
+/// The concrete allocator whose view is the comptime byte heap.
+const PAGE_ALLOCATOR: []u8 = "std.heap.PageAllocator"
+
+/// Bytes counted as one cell of the evaluation's memory bound.
+const BYTES_PER_CELL: i64 = 8
+
+/// The largest block (`MemObject.data_len` is a u32).
+const MAX_BLOCK: i64 = 4294967295
+
+/// Whether `table` is the function table of `std.heap.PageAllocator`, whose
+/// view is the comptime byte heap at compile time.
+pub fn is_page_table(cx: &Cx, table: hir.VTableId) bool {
+    let Some(vt) = cx.h.vtable(table) else { return false }
+    cx.ts.nominal_name(vt.concrete) == PAGE_ALLOCATOR
+}
+
+/// The byte heap's `RawAllocator` methods.
+pub const Method = enum { AllocBytes, FreeBytes, ResizeBytes, RemapBytes, Other }
+
+/// The method called `name`.
+pub fn method(name: []u8) Method {
+    if name == "alloc_bytes" { return Method.AllocBytes }
+    if name == "free_bytes" { return Method.FreeBytes }
+    if name == "resize_bytes" { return Method.ResizeBytes }
+    if name == "remap_bytes" { return Method.RemapBytes }
+    Method.Other
+}
+
+/// A call of the byte heap's method `m` with `args` (after the receiver),
+/// of result type `ret`.
+pub fn call(cx: &mut Cx, m: Method, args: []Value, ret: TypeId, span: Span) Abort!Value {
+    if m is Method.AllocBytes {
+        let size = int_arg(cx, args, 0)
+        let Some(o) = init_block(cx, size, span)? else { return Ok(Value.Void) }
+        let p = block_ptr(o)
+        return cx.ev.vals.enum_(ret, types.OK_VARIANT as i64, p)
+    }
+    if m is Method.FreeBytes {
+        let Some(o) = block_arg(cx, args, span)? else { return Ok(Value.Void) }
+        release(cx, o)
+        if cx.ev.vals.obj_mut(o) is Some(r) { r.freed = true }
+        return Ok(Value.Void)
+    }
+    if m is Method.ResizeBytes {
+        let Some(o) = block_arg(cx, args, span)? else { return Ok(Value.Void) }
+        return Ok(Value.Bool(resize(cx, o, int_arg(cx, args, 2), span)?))
+    }
+    if m is Method.RemapBytes {
+        let Some(o) = block_arg(cx, args, span)? else { return Ok(Value.Void) }
+        let Some(q) = remap(cx, o, int_arg(cx, args, 2), span)? else { return Ok(Value.Void) }
+        return cx.ev.vals.enum_(ret, types.SOME_VARIANT as i64, block_ptr(q))
+    }
+    Err(Abort.Internal)
+}
+
+pub fn start_of(o: ObjId) VPtr { VPtr { obj: o, path: ROOT, index: 0, single: false } }
+
+fn block_ptr(o: ObjId) Value { Value.Ptr(start_of(o)) }
+
+fn arg(args: []Value, i: usize) Value { *(args.get(i) ?? return Value.Void) }
+
+fn int_arg(cx: &Cx, args: []Value, i: usize) i64 {
+    let Value.Int(n) = arg(args, i) else { return -1 }
+    let Some(u) = cx.ev.vals.ints.to_u64(n) else { return -1 }
+    i64.try_from(u) ?? -1
+}
+
+/// The live block the pointer argument 0 points to the start of (C0004
+/// otherwise: the caller broke `RawAllocator`'s contract).
+fn block_arg(cx: &mut Cx, args: []Value, span: Span) Abort!?ObjId {
+    if arg(args, 0) is Value.Ptr(p) and block_of(cx, p) is Some(o) { return Ok(Some(o)) }
+    let m = cx.ds.text("this pointer is not the start of a live block of the comptime allocator")?
+    _ = safety(cx, m, Some(span), "not an allocation", None)?
+    Ok(None)
+}
+
+/// Whether `v` (an `Allocator` value) is the comptime byte heap's view.
+pub fn is_heap_view(cx: &Cx, v: Value) bool {
+    match v {
+        Value.View(w) => w.table is None,
+        Value.Agg(a) => view_in(cx, a) or nested_view_in(cx, a),
+        _ => false,
+    }
+}
+
+/// Whether a field of `a` is the byte heap's view.
+fn view_in(cx: &Cx, a: AggId) bool {
+    for i in 0..cx.ev.vals.agg_of(a).len {
+        if cx.ev.vals.elem(a, i as i64) is Value.View(w) and w.table is None { return true }
+    }
+    false
+}
+
+/// Whether a field of `a` is an aggregate with the view (`Allocator` wraps it).
+fn nested_view_in(cx: &Cx, a: AggId) bool {
+    for i in 0..cx.ev.vals.agg_of(a).len {
+        if cx.ev.vals.elem(a, i as i64) is Value.Agg(b) and view_in(cx, b) { return true }
+    }
+    false
+}
+
+/// The live heap object `p` points to the start of.
+pub fn block_of(cx: &Cx, p: VPtr) ?ObjId {
+    let o = p.obj?
+    let r = cx.ev.vals.obj(o)
+    if r.kind != value.KIND_HEAP or not r.alive or p.path.len != 0 or p.index != 0 { return None }
+    Some(o)
+}
+
+/// Counts `size` bytes against the evaluation's memory bound; false (after
+/// its C0002 or C0004) when they do not fit.
+fn reserve_bytes(cx: &mut Cx, size: i64, span: Span) Abort!bool {
+    if size < 0 or size > MAX_BLOCK {
+        let m = cx.ds.text("a comptime allocation of more than 4 GiB")?
+        _ = safety(cx, m, Some(span), "invalid size", None)?
+        return Ok(false)
+    }
+    reserve(cx, cells_for(size), Some(span))
+}
+
+fn cells_for(size: i64) i64 { (size +% BYTES_PER_CELL -% 1) / BYTES_PER_CELL }
+
+/// A new byte block of `size` zero bytes; None after an error.
+pub fn init_block(cx: &mut Cx, size: i64, span: Span) Abort!?ObjId {
+    if not reserve_bytes(cx, size, span)? { return Ok(None) }
+    let start = u32.try_from(cx.ev.vals.bytes.len()) ?? return Err(Abort.Internal)
+    let n = u32.try_from(size) ?? return Err(Abort.Internal)
+    for _ in 0..n { cx.ev.vals.push_byte(0)? }
+    let ty = cx.ts.array(types.U8, n as u64)?
+    let name = cx.ds.text("a block of the comptime allocator")?
+    let cells = cells_for(size)
+    let o = cx.ev.vals.add_object(MemObject {
+        kind: value.KIND_HEAP,
+        ty: ty,
+        value: Value.Uninit,
+        has_data: true,
+        data_start: start,
+        data_len: n,
+        alive: true,
+        freed: false,
+        name: name,
+        cells: cells,
+    })?
+    cx.ev.memory.cells +%= cells
+    Ok(Some(o))
+}
+
+/// Whether `p` points to the start of a block of the comptime allocator:
+/// `@bit_cast` between raw pointer types keeps it (the block takes the form
+/// of the type it is used as, `as_elem`).
+pub fn is_block_start(cx: &Cx, p: VPtr) bool { block_of(cx, p) is Some(_) }
+
+/// Puts the block `p` points into in the form its use as `elem`s needs:
+/// bytes for `u8`, cells of `elem` otherwise (`Allocator.alloc(T, n)` makes
+/// bytes; the first `*p`, `from_raw_parts` or `copy_raw` as `T` decodes
+/// them).  Not a block, or already in that form: nothing to do.  False
+/// after an error.
+pub fn as_elem(cx: &mut Cx, p: VPtr, elem: TypeId, span: ?Span) Abort!bool {
+    let Some(o) = p.obj else { return Ok(true) }
+    let r = cx.ev.vals.obj(o)
+    if r.kind != value.KIND_HEAP or not r.alive { return Ok(true) }
+    if elem == types.U8 {
+        if r.has_data or memory_elem(cx, r.ty) == types.U8 { return Ok(true) }
+        return to_bytes(cx, o, span)
+    }
+    if not r.has_data { return Ok(true) }
+    to_cells(cx, o, elem)
+}
+
+/// The byte block `o` becomes `len / elem.size` cells of `elem`, each decoded
+/// from its bytes (a run of zero bytes of a type holding pointers is
+/// uninitialized: a fresh block).
+fn to_cells(cx: &mut Cx, o: ObjId, elem: TypeId) Abort!bool {
+    let r = cx.ev.vals.obj(o)
+    let size = i64.try_from(size_of(cx.ts, elem)?) ?? 0
+    if size <= 0 { return Ok(true) }
+    let n = u32.try_from(r.data_len as i64 / size) ?? return Err(Abort.Internal)
+    let ty = cx.ts.array(elem, n as u64)?
+    let out = cx.ev.vals.agg_fill(ty, n, Value.Uninit)?
+    let Value.Agg(a) = out else { return Err(Abort.Internal) }
+    let has_ptr = memory.contains_ptr(cx.ts, elem)?
+    defer var chunk = List(u8).init(cx.ds.alloc())
+    for i in 0..n {
+        chunk.clear()
+        let at = r.data_start as usize +% (i as usize) *% (size as usize)
+        var zero = true
+        for k in 0..size as usize {
+            let b = *(cx.ev.vals.bytes.get(at +% k) ?? return Err(Abort.Internal))
+            if b != 0 { zero = false }
+            chunk.push(b)?
+        }
+        if has_ptr and zero { continue }
+        let v = memory.bytes_value(&mut cx.ev.vals, cx.ts, chunk.as_slice(), 0, elem)?
+        // A type with no byte form here (an enum): a fresh, unwritten cell.
+        if not (v is Value.Void) { cx.ev.vals.set_elem(a, i as i64, v) }
+    }
+    let Some(x) = cx.ev.vals.obj_mut(o) else { return Err(Abort.Internal) }
+    x.ty = ty
+    x.value = out
+    x.has_data = false
+    x.data_len = 0
+    Ok(true)
+}
+
+/// The cell block `o` becomes the bytes of its cells (an uninitialized cell:
+/// zeros); C0003 when its type holds pointers, which have no bytes.
+fn to_bytes(cx: &mut Cx, o: ObjId, span: ?Span) Abort!bool {
+    let r = cx.ev.vals.obj(o)
+    let elem = memory_elem(cx, r.ty)
+    if memory.contains_ptr(cx.ts, elem)? {
+        _ = not_evaluable(
+            cx,
+            "the bytes of comptime memory that holds pointers cannot be read or written at compile time",
+            span,
+            "a pointer has no bytes at compile time",
+        )?
+        return Ok(false)
+    }
+    let Value.Agg(a) = r.value else { return Ok(true) }
+    let size = i64.try_from(size_of(cx.ts, elem)?) ?? 0
+    let n = cx.ev.vals.agg_of(a).len
+    let start = u32.try_from(cx.ev.vals.bytes.len()) ?? return Err(Abort.Internal)
+    defer var chunk = List(u8).init(cx.ds.alloc())
+    for i in 0..n {
+        chunk.clear()
+        let v = cx.ev.vals.elem(a, i as i64)
+        if v is Value.Uninit {
+            for _ in 0..size { chunk.push(0)? }
+        } else {
+            memory.value_bytes(&mut cx.ev.vals, cx.ts, v, elem, &mut chunk)?
+        }
+        for b in chunk.as_slice() { cx.ev.vals.push_byte(b)? }
+    }
+    let len = u32.try_from(cx.ev.vals.bytes.len()) ?? return Err(Abort.Internal)
+    let ty = cx.ts.array(types.U8, (len -% start) as u64)?
+    let Some(x) = cx.ev.vals.obj_mut(o) else { return Err(Abort.Internal) }
+    x.ty = ty
+    x.value = Value.Uninit
+    x.has_data = true
+    x.data_start = start
+    x.data_len = len -% start
+    Ok(true)
+}
+
+/// The number of elements of block `o` (bytes or cells).
+fn block_len(cx: &Cx, r: &MemObject) i64 {
+    if r.has_data { return r.data_len as i64 }
+    match r.value {
+        Value.Agg(a) => cx.ev.vals.agg_of(a).len as i64,
+        _ => 0,
+    }
+}
+
+/// The size in bytes of one element of block `o`.
+fn elem_size(cx: &mut Cx, r: &MemObject) Abort!i64 {
+    if r.has_data { return Ok(1) }
+    let elem = memory_elem(cx, r.ty)
+    let s = size_of(cx.ts, elem)?
+    Ok(i64.try_from(s) ?? 1)
+}
+
+fn memory_elem(cx: &Cx, ty: TypeId) TypeId {
+    match cx.ts.kind(ty) {
+        types.Ty.Array(a) => a.elem,
+        _ => ty,
+    }
+}
+
+/// `resize_bytes`: shrinking always succeeds (the block keeps its storage);
+/// growing succeeds when the block's storage is the last of its arena.
+fn resize(cx: &mut Cx, o: ObjId, new_size: i64, span: Span) Abort!bool {
+    let r = cx.ev.vals.obj(o)
+    let es = elem_size(cx, &r)?
+    let old_n = block_len(cx, &r)
+    if es <= 0 { return Ok(false) }
+    let new_n = new_size / es
+    if new_n <= old_n { return Ok(true) }
+    if r.has_data {
+        if r.data_start as usize +% r.data_len as usize != cx.ev.vals.bytes.len() {
+            return Ok(false)
+        }
+        if not reserve_bytes(cx, new_size -% old_n, span)? { return Ok(false) }
+        let grow = u32.try_from(new_n -% old_n) ?? return Ok(false)
+        for _ in 0..grow { cx.ev.vals.push_byte(0)? }
+        let ty = cx.ts.array(types.U8, u64.try_from(new_n) ?? return Ok(false))?
+        let Some(x) = cx.ev.vals.obj_mut(o) else { return Err(Abort.Internal) }
+        x.data_len +%= grow
+        x.ty = ty
+        x.cells +%= cells_for(new_size -% old_n)
+        return Ok(true)
+    }
+    let Value.Agg(a) = r.value else { return Ok(false) }
+    let grow = u32.try_from(new_n -% old_n) ?? return Ok(false)
+    if not reserve(cx, grow as i64, Some(span))? { return Ok(false) }
+    if not cx.ev.vals.grow_last_agg(a, grow)? { return Ok(false) }
+    let ty = cx.ts.array(memory_elem(cx, r.ty), u64.try_from(new_n) ?? return Ok(false))?
+    cx.ev.vals.set_agg_type(a, ty)
+    let Some(x) = cx.ev.vals.obj_mut(o) else { return Err(Abort.Internal) }
+    x.ty = ty
+    x.cells +%= grow as i64
+    cx.ev.memory.cells +%= grow as i64
+    Ok(true)
+}
+
+/// `remap_bytes`: a new block of `new_size` bytes with block `o`'s first
+/// elements, `o` released; None after an error.
+pub fn remap(cx: &mut Cx, o: ObjId, new_size: i64, span: Span) Abort!?ObjId {
+    let r = cx.ev.vals.obj(o)
+    let Some(q) = init_block(cx, new_size, span)? else { return Ok(None) }
+    if r.has_data {
+        let keep = if new_size < r.data_len as i64 { new_size } else { r.data_len as i64 }
+        let q_start = cx.ev.vals.obj(q).data_start
+        cx.ev.vals.copy_bytes(r.data_start, q_start, u32.try_from(keep) ?? 0)
+    } else {
+        let elem = memory_elem(cx, r.ty)
+        if not to_cells(cx, q, elem)? { return Ok(None) }
+        let Value.Agg(from) = r.value else { return Err(Abort.Internal) }
+        let Value.Agg(to) = cx.ev.vals.obj(q).value else { return Err(Abort.Internal) }
+        let n_from = cx.ev.vals.agg_of(from).len
+        let n_to = cx.ev.vals.agg_of(to).len
+        let keep = if n_to < n_from { n_to } else { n_from }
+        for i in 0..keep {
+            let v = cx.ev.vals.elem(from, i as i64)
+            cx.ev.vals.set_elem(to, i as i64, v)
+        }
+    }
+    if flowing(cx) { return Ok(None) }
+    release(cx, o)
+    if cx.ev.vals.obj_mut(o) is Some(x) { x.freed = true }
+    Ok(Some(q))
+}
+
+/// An address cast to a raw pointer (`mem.dangling(T)`): a pointer to a
+/// static block of no bytes, which no read or write reaches, and a slice of
+/// zero elements over it is empty static data.
+pub fn dangling(cx: &mut Cx) Abort!Value {
+    let start = u32.try_from(cx.ev.vals.bytes.len()) ?? return Err(Abort.Internal)
+    let ty = cx.ts.array(types.U8, 0)?
+    let name = cx.ds.text("a dangling pointer")?
+    let o = cx.ev.vals.add_object(MemObject {
+        kind: value.KIND_STATIC,
+        ty: ty,
+        value: Value.Uninit,
+        has_data: true,
+        data_start: start,
+        data_len: 0,
+        alive: true,
+        freed: false,
+        name: name,
+        cells: 0,
+    })?
+    Ok(block_ptr(o))
+}
