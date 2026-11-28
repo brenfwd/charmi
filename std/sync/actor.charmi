@@ -33,24 +33,27 @@ fn Core(comptime S: type) type {
     }
 }
 
-// A `call` request, in the caller's frame: the caller parks until `reply` is sealed, so the frame outlives it.
+// A `call` request: pointers into the caller's frame, which parks until `reply` is sealed and so outlives them.
 fn CallSlot(comptime S: type, comptime F: type) type {
     struct {
-        f: F,
-        out: ?F.result,
+        // taken by the thunk: a closure that moves what it captures runs once
+        f: *mut ?F,
+        out: *mut ?F.result,
         reply: *Channel(u8),
 
         const Self = @This()
 
         // The thunk: runs the closure on the state, keeps its result and wakes the caller.
         fn run(raw: *mut u8, state: *mut S, alloc: Allocator) void {
-            // SAFETY: `raw` is the slot of a caller parked until `reply` is sealed; `state` is the core's state,
-            // reached by the actor fiber only.
+            // SAFETY: `raw` is the slot of a caller parked until `reply` is sealed, whose `f` and `out` it points
+            // to; `state` is the core's state, reached by the actor fiber only.
             unsafe {
-                let slot = @bit_cast(*mut Self, raw)
-                let reply = (*slot).reply
-                (*slot).out = Some(((*slot).f)(&mut *state))
-                (*reply).seal()
+                let slot = @bit_cast(*Self, raw)
+                // `f` is `Some` and `out` is `None` until here: both written in place, nothing to release
+                let f = (*slot).f.read()
+                (*slot).f.write(None)
+                if f is Some(g) { (*slot).out.write(Some(g(&mut *state))) }
+                (*(*slot).reply).seal()
             }
         }
     }
@@ -107,6 +110,49 @@ fn post(comptime S: type, comptime A: type, core: &Core(S), arg: A, f: fn(&mut S
     let _ = core.mail.sender().send(req)
 }
 
+// `Ref.call` over the core itself: `Actor.call` reaches it without a temporary view, so a result that is a view
+// of owned memory (a `List`, a `String`) borrows nothing it would outlive.
+fn call_on(comptime S: type, comptime F: fn(&mut S) _, core: &Core(S), f: F) F.result {
+    comptime if sync.hides_fields(F.result) and sync.holds_borrow(F.result) {
+        @compile_error(
+            "Actor(S).call: std.sync cannot read the result's private fields to check it owns what it points to; make them `pub`",
+        )
+    } else if sync.holds_borrow(F.result) {
+        @compile_error(
+            "Actor(S).call: a result holding a reference would outlive the actor's turn; return an owned copy",
+        )
+    }
+    var reply = Channel(u8).unbounded(core.alloc)
+    var cell: ?F = Some(f)
+    var out: ?F.result = None
+    const Slot = CallSlot(S, F)
+    var slot = Slot {
+        f: &mut cell as *mut ?F,
+        out: &mut out as *mut ?F.result,
+        reply: &reply as *Channel(u8)
+    }
+    // SAFETY: the slot is read through this pointer only until `reply` is sealed, while `slot` is alive.
+    let raw = unsafe { @bit_cast(*mut u8, &mut slot as *mut Slot) }
+    let req = Request(S) { run: CallSlot(S, F).run, slot: raw }
+    let _ = core.mail.sender().send(req)
+    // sealed, never sent on: the actor seals it once the closure has run
+    let _ = reply.consumer().recv()
+    reply.deinit()
+    // the thunk took `f` and filled `out`: the other arms cannot happen
+    match cell {
+        None => {},
+        Some(g) => {
+            // SAFETY: unreachable: the thunk always takes `f` before sealing `reply`.
+            unsafe { mem.leak(F, g) }
+            loop {}
+        },
+    }
+    match out {
+        Some(r) => r,
+        None => loop {},
+    }
+}
+
 /// A copyable view of an actor for any number of fibers (`Actor.handle()`): `call` and `send` as the actor's own.
 /// It borrows the actor, so `stop` cannot run while one is alive.
 pub fn Ref(comptime S: type) type {
@@ -117,36 +163,21 @@ pub fn Ref(comptime S: type) type {
 
         /// Runs `f` on the actor's state, on the actor's fiber after the requests ahead of it; the caller parks until
         /// then and gets `f`'s result: `let n = printer.call(fn |label| (p) { p.print(label) })`.  The closure may
-        /// borrow the caller's frame: the caller cannot run before the reply.  The result may not hold a reference
-        /// into the state.  From the actor's own closures it deadlocks: use `S`'s methods there.
+        /// borrow the caller's frame: the caller cannot run before the reply.  The result may be owned or linear (a
+        /// `List`, a `String`, a value taken out of the state, `mem.borrows`), never a reference into it.  From the actor's own closures it deadlocks: use `S`'s methods there.
         pub fn call(self: &Self, comptime F: fn(&mut S) _, f: F) F.result {
-            comptime if sync.holds_ref(F.result) {
-                @compile_error(
-                    "Actor(S).call: a result holding a reference would outlive the actor's turn; return an owned copy",
-                )
-            }
-            var reply = Channel(u8).unbounded(self.core.alloc)
-            const Slot = CallSlot(S, F)
-            var slot = Slot { f: f, out: None, reply: &reply as *Channel(u8) }
-            // SAFETY: the slot is read through this pointer only until `reply` is sealed, while `slot` is alive.
-            let raw = unsafe { @bit_cast(*mut u8, &mut slot as *mut Slot) }
-            let req = Request(S) { run: CallSlot(S, F).run, slot: raw }
-            let _ = self.core.mail.sender().send(req)
-            // sealed, never sent on: the actor seals it once the closure has run
-            let _ = reply.consumer().recv()
-            reply.deinit()
-            let Slot { f: _, out, reply: _ } = slot
-            match out {
-                Some(r) => r,
-                None => loop {},
-            }
+            call_on(S, F, self.core, f)
         }
 
         /// Queues `f(&mut state, arg)` to run on the actor's fiber and returns at once (a full mailbox makes it wait
         /// for room): `printer.send(label, fn (p, l) { p.enqueue(l) })`.  `f` runs later, so it captures nothing (a
         /// plain `fn`) and the data it needs is `arg`, moved in, which may not hold a reference (a tuple for several).
         pub fn send(self: &Self, comptime A: type, arg: A, f: fn(&mut S, A) void) void {
-            comptime if sync.holds_ref(A) {
+            comptime if sync.hides_fields(A) and sync.holds_borrow(A) {
+                @compile_error(
+                    "Actor(S).send: std.sync cannot read the argument's private fields to check it owns what it points to; make them `pub`",
+                )
+            } else if sync.holds_borrow(A) {
                 @compile_error(
                     "Actor(S).send: the argument would outlive the caller's frame; pass an owned value",
                 )
@@ -200,7 +231,8 @@ pub fn Actor(comptime S: type) type {
 
         /// See `Ref.call`.
         pub fn call(self: &Self, comptime F: fn(&mut S) _, f: F) F.result {
-            self.handle().call(F, f)
+            // SAFETY: as `handle`.
+            call_on(S, F, unsafe { &*self.core }, f)
         }
 
         /// See `Ref.send`.
