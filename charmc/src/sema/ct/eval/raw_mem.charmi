@@ -1,0 +1,134 @@
+// sema.ct.eval.raw_mem: std.mem's raw-memory intrinsics at compile time
+// (`from_raw_parts`, `copy_raw`, `set_raw`, `uninit`, `leak`), which
+// `List`, `Box` and the allocators are built on (decision ct-alloc).  Each
+// works on comptime objects: a slice over a block's elements, element-wise
+// copies (bytes in place for byte blocks).
+
+import diagnostics.Abort
+import diagnostics.Span
+import sema.ct.byte_heap
+import sema.ct.eval.Cx
+import sema.ct.eval.expr
+import sema.ct.eval.flowing
+import sema.ct.eval.not_evaluable
+import sema.ct.eval.run_expr
+import sema.ct.eval.safety
+import sema.ct.eval_mem.read
+import sema.ct.eval_mem.write
+import sema.ct.eval_place.ptr_place
+import sema.ct.value.Path
+import sema.ct.value.VPtr
+import sema.ct.value.VSlice
+import sema.ct.value.Value
+import sema.hir
+import sema.hir.HExpr
+import sema.types
+import sema.types.Ty
+import std.collections.List
+import support.ids.TypeId
+
+/// Whether `name` is one of the intrinsics evaluated here.
+pub fn handles(name: []u8) bool {
+    name == "mem.from_raw_parts" or
+        name == "mem.from_raw_parts_mut" or
+        name == "mem.copy" or
+        name == "mem.set" or
+        name == "mem.uninit" or
+        name == "mem.leak"
+}
+
+/// The intrinsic call `c`, named `name`, with its evaluated run-time
+/// arguments `args` (a leading `comptime T: type`, when the call has one, is
+/// skipped: `T` is read from the argument and result types).
+pub fn call(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall, name: []u8, all: []Value) Abort!Value {
+    let skip: u32 = if all.len > 0 and all[0] is Value.Type(_) { 1 } else { 0 }
+    let args = all.slice(skip as usize, all.len) ?? return bad(cx, x)
+    if name == "mem.uninit" { return Ok(Value.Uninit) }
+    if name == "mem.leak" { return Ok(Value.Void) }
+    if name == "mem.set" {
+        let Value.Ptr(p) = arg(args, 0) else { return bad(cx, x) }
+        return set(cx, p, int_of(cx, arg(args, 1)), int_of(cx, arg(args, 2)), x.span)
+    }
+    if name == "mem.copy" {
+        let (Value.Ptr(dst), Value.Ptr(src)) = (arg(args, 0), arg(args, 1)) else {
+            return bad(cx, x)
+        }
+        let dty = expr(cx, run_expr(cx, c.args, skip)?)?.ty
+        let Ty.RawPtr(rp) = cx.ts.kind(dty) else { return bad(cx, x) }
+        return copy(cx, rp.pointee, dst, src, int_of(cx, arg(args, 2)), x.span)
+    }
+    let Value.Ptr(p) = arg(args, 0) else { return bad(cx, x) }
+    let Ty.Slice(sl) = cx.ts.kind(x.ty) else { return bad(cx, x) }
+    from_raw_parts(cx, sl.to, p, int_of(cx, arg(args, 1)), x.span)
+}
+
+fn arg(args: []Value, i: usize) Value { *(args.get(i) ?? return Value.Void) }
+
+fn int_of(cx: &Cx, v: Value) i64 {
+    let Value.Int(n) = v else { return -1 }
+    i64.try_from(cx.ev.vals.ints.to_u64(n) ?? return -1) ?? -1
+}
+
+fn bad(cx: &mut Cx, x: &HExpr) Abort!Value {
+    not_evaluable(
+        cx,
+        "this raw memory operation cannot be evaluated at compile time",
+        Some(x.span),
+        "not evaluable at compile time",
+    )
+}
+
+/// `n` elements at `p` as a slice; C0004 when they leave its object.
+fn from_raw_parts(cx: &mut Cx, elem: TypeId, p: VPtr, n: i64, span: Span) Abort!Value {
+    if n == 0 or p.obj is None {
+        return Ok(Value.Slice(VSlice { obj: p.obj, path: p.path, start: p.index, length: 0 }))
+    }
+    if not byte_heap.as_elem(cx, p, elem, Some(span))? { return Ok(Value.Void) }
+    if p.single {
+        if n != 1 or p.path.len == 0 { return out_of_object(cx, span) }
+        let parent = Path { start: p.path.start, len: p.path.len -% 1 }
+        let last = cx.ev.vals.step(p.path, p.path.len -% 1)
+        return Ok(Value.Slice(VSlice { obj: p.obj, path: parent, start: last, length: 1 }))
+    }
+    // The last element must be in the object (ptr_place checks it).
+    let end = VPtr { obj: p.obj, path: p.path, index: p.index +% n -% 1, single: false }
+    if ptr_place(cx, end, Some(span))? is None { return Ok(Value.Void) }
+    Ok(Value.Slice(VSlice { obj: p.obj, path: p.path, start: p.index, length: n }))
+}
+
+fn out_of_object(cx: &mut Cx, span: Span) Abort!Value {
+    let m = cx.ds.text("this slice of raw memory leaves its object")?
+    safety(cx, m, Some(span), "out of its object", None)
+}
+
+/// `copy_raw(T, dst, src, n)`: element by element (the runs never overlap).
+fn copy(cx: &mut Cx, elem: TypeId, dst: VPtr, src: VPtr, n: i64, span: Span) Abort!Value {
+    if n <= 0 { return Ok(Value.Void) }
+    if not byte_heap.as_elem(cx, dst, elem, Some(span))? { return Ok(Value.Void) }
+    if not byte_heap.as_elem(cx, src, elem, Some(span))? { return Ok(Value.Void) }
+    for k in 0..n {
+        let s = VPtr { obj: src.obj, path: src.path, index: src.index +% k, single: src.single }
+        let d = VPtr { obj: dst.obj, path: dst.path, index: dst.index +% k, single: dst.single }
+        let (so, sp) = ptr_place(cx, s, Some(span))? ?? return Ok(Value.Void)
+        let (dob, dp) = ptr_place(cx, d, Some(span))? ?? return Ok(Value.Void)
+        let v = read(cx, so, sp, Some(span))?
+        if flowing(cx) { return Ok(Value.Void) }
+        write(cx, dob, dp, v, Some(span))?
+        if flowing(cx) { return Ok(Value.Void) }
+    }
+    Ok(Value.Void)
+}
+
+/// `set_raw(dst, v, n)`: `n` bytes at `dst` set to `v`.
+fn set(cx: &mut Cx, dst: VPtr, v: i64, n: i64, span: Span) Abort!Value {
+    if n <= 0 { return Ok(Value.Void) }
+    if not byte_heap.as_elem(cx, dst, types.U8, Some(span))? { return Ok(Value.Void) }
+    let b = cx.ev.vals.int(v as i128)?
+    for k in 0..n {
+        let d = VPtr { obj: dst.obj, path: dst.path, index: dst.index +% k, single: dst.single }
+        let (o, p) = ptr_place(cx, d, Some(span))? ?? return Ok(Value.Void)
+        write(cx, o, p, b, Some(span))?
+        if flowing(cx) { return Ok(Value.Void) }
+    }
+    Ok(Value.Void)
+}
