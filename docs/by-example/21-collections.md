@@ -119,5 +119,10 @@ wait at amber: 3 s
   suffixed (`80u16`); `static_map([]u8, u16, &[("http", 80)])` names them. Once one entry names an enum key
   (`Light.Red`), the others write `.Amber`.
   It takes keys by value (`PORTS.get("https")`), since its entries are static data.
+- `Interner(T)` stores each distinct value once and returns a Copy, Send `Key`: `let k = names.intern(s)?`, then
+  `names.get(k)`. A `Key` fits in a Copy struct or a scoped-thread capture; `retain(keep)` drops the values whose
+  key `keep` rejects, and their keys go stale (`get` gives `None`). Interning a linear value that is already stored
+  releases it with its `deinit()` (the Interner says so, `T` must be disposable); `intern_ref(&x)` borrows and
+  copies only when new.
 
 Previous: [Allocators, Box and Shared](20-allocators.md) | [Index](README.md) | Next: [Interfaces and dyn](22-interfaces-and-dyn.md)

@@ -1,0 +1,220 @@
+// std.collections.interner: `Interner(T)`, a deduplicating table that hands
+// out small Copy keys (spec 7.5, next to Slab).
+
+import std.collections.List
+import std.collections.base.AllocError
+import std.collections.base.Allocator
+import std.collections.base.elem_message
+import std.collections.base.hash_key
+import std.collections.base.hashable
+import std.collections.base.keys_equal
+import std.collections.base.reject_key
+import std.collections.base.run_time_elem
+import std.collections.map.Map
+import std.collections.seq.Slab
+import std.collections.seq.SlabKey
+import std.mem
+
+// No next entry in a chain: an index no slot can have.
+const NO_SLOT: u32 = u32.MAX
+
+// Per-slot bookkeeping: the value's hash and the next key with the same hash.
+fn Link(comptime T: type) type {
+    return struct { hash: u64, next: SlabKey(T) }
+}
+
+fn none_key(comptime T: type) SlabKey(T) { SlabKey(T) { index: NO_SLOT, gen: 0 } }
+
+/// Each distinct value once, named by a Copy key.  `intern(x)` stores `x` (or
+/// finds the equal value already stored) and returns its `Key`; equal values
+/// give the same key while stored.  `Key` is plain data: Copy, Send, safe to
+/// keep in any Copy struct or to capture in a scoped thread.  The table owns
+/// the values; `get(k)` borrows one.
+///
+/// A key outlives its value only as a stale key: after `retain` drops the
+/// value, `get` answers `None` (the slot is reused with a new generation).
+///
+/// `T` needs `hash()` / `eql()` or a built-in key type, as a `Map` key does.
+/// A linear `T` is never released implicitly: `intern(x)` of a value that is
+/// already stored calls `x.deinit()` (so `T` must be disposable), and
+/// `intern_ref` never consumes its argument.
+pub fn Interner(comptime T: type) type {
+    comptime if not hashable(T) { reject_key(T) }
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    return @send(T.send) @sync(T.sync) linear struct {
+        vals: Slab(T),
+        links: List(Link(T)),
+        heads: Map(u64, SlabKey(T)),
+
+        const Self = @This()
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Key = SlabKey(T)
+
+        /// An empty table over `alloc`; allocates nothing.
+        pub fn init(alloc: Allocator) Self {
+            Self {
+                vals: Slab(T).init(alloc),
+                links: List(Link(T)).init(alloc),
+                heads: Map(u64, SlabKey(T)).init(alloc),
+            }
+        }
+
+        /// How many distinct values are stored.
+        pub fn len(self: &Self) usize { self.vals.len() }
+
+        pub fn is_empty(self: &Self) bool { self.vals.is_empty() }
+
+        /// The value under `k`; `None` for a key whose value was dropped.
+        pub fn get(self: &Self, k: SlabKey(T)) ?&T { self.vals.get(k) }
+
+        /// The key of the stored value equal to `x`, if any.
+        pub fn find(self: &Self, x: &T) ?SlabKey(T) { self.find_hashed(x, hash_key(T, x)) }
+
+        /// Stores `x`, or finds the equal value already stored, and returns its
+        /// key.  When an equal value exists, `x` is released here with
+        /// `x.deinit()` (so `T` must be disposable, as for `Slab.insert`); on
+        /// failure `x` is released too.
+        pub fn intern(self: &mut Self, x: T) AllocError!SlabKey(T) {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Interner.intern() would discard a linear duplicate; give T deinit(self: Self) void and DISPOSABLE = true, or use find() and intern_ref()",
+                )
+            }
+            let h = hash_key(T, &x)
+            if self.find_hashed(&x, h) is Some(k) {
+                mem.dispose(x)
+                return Ok(k)
+            }
+            match self.try_add(x, h) {
+                Ok(k) => Ok(k),
+                Err((e, back)) => {
+                    mem.dispose(back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// Like `intern`, but borrows `x` and copies it (`x.clone()` for a
+        /// `T` with `clone(&self) AllocError!T`, else `*x`) only when it is
+        /// new.  Nothing is ever released: the caller keeps `x`.
+        pub fn intern_ref(self: &mut Self, x: &T) AllocError!SlabKey(T) {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Interner.intern_ref() needs a disposable T to clean up a failed copy",
+                )
+            }
+            let h = hash_key(T, x)
+            if self.find_hashed(x, h) is Some(k) { return Ok(k) }
+            let c = comptime if T.copyable { *x } else { x.clone()? }
+            match self.try_add(c, h) {
+                Ok(k) => Ok(k),
+                Err((e, back)) => {
+                    mem.dispose(back)
+                    Err(e)
+                },
+            }
+        }
+
+        // Stores `x` (known to be new, hash `h`), handing it back on failure.
+        // Everything that can fail is reserved first, so the steps after the
+        // insert cannot.
+        fn try_add(self: &mut Self, x: T, h: u64) (AllocError, T)!SlabKey(T) {
+            if self.reserve_one() is Err(e) { return Err((e, x)) }
+            let k = self.vals.try_insert(x)?
+            let slot = k.index as usize
+            if self.links.len() <= slot {  // a fresh slot is always the next one
+                match self.links.push(Link(T) { hash: h, next: none_key(T) }) {
+                    Ok(_) => {},
+                    Err(_) => {},  // reserved
+                }
+            }
+            let head = self.heads.get(&h)
+            if self.links.get_mut(slot) is Some(l) {
+                *l = Link(T) { hash: h, next: if head is Some(p) { *p } else { none_key(T) } }
+            }
+            match self.heads.insert(h, k) {
+                Ok(_) => {},
+                Err(_) => {},  // reserved
+            }
+            Ok(k)
+        }
+
+        fn reserve_one(self: &mut Self) AllocError!void {
+            self.vals.reserve(1)?
+            self.links.reserve(1)?
+            self.heads.reserve(1)
+        }
+
+        // The chain entry of the stored value `k` (a chain end if out of range).
+        fn link_of(self: &Self, k: SlabKey(T)) Link(T) {
+            if self.links.get(k.index as usize) is Some(l) {
+                *l
+            } else {
+                Link(T) { hash: 0, next: none_key(T) }
+            }
+        }
+
+        fn find_hashed(self: &Self, x: &T, h: u64) ?SlabKey(T) {
+            var k = *(self.heads.get(&h) ?? return None)
+            while k.index != NO_SLOT {
+                if self.vals.get(k) is Some(v) and keys_equal(T, v, x) { return Some(k) }
+                k = self.link_of(k).next
+            }
+            None
+        }
+
+        /// Drops every value whose key `keep` rejects (releasing it with
+        /// `deinit()`, so `T` must be disposable); their keys go stale.  The
+        /// owner calls it after scanning what is still referenced.
+        pub fn retain(self: &mut Self, keep: fn(SlabKey(T)) bool) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Interner.retain() would discard linear values; give T deinit(self: Self) void and DISPOSABLE = true",
+                )
+            }
+            var dead = List(SlabKey(T)).init(self.vals.alloc)
+            for (k, _) in self.vals.iter() {
+                if not keep(k) { _ = dead.push(k) }
+            }
+            for k in dead.iter() {
+                self.unlink(*k)
+                if self.vals.remove(*k) is Some(v) { mem.dispose(v) }
+            }
+            dead.deinit()
+        }
+
+        // Takes `k` out of its hash chain.
+        fn unlink(self: &mut Self, k: SlabKey(T)) void {
+            let link = self.link_of(k)
+            let h = link.hash
+            let next = link.next
+            var cur = *(self.heads.get(&h) ?? return)
+            if cur.index == k.index {
+                if next.index == NO_SLOT {
+                    _ = self.heads.take(&h)
+                } else {
+                    _ = self.heads.insert(h, next)
+                }
+                return
+            }
+            while self.link_of(cur).next.index != k.index {
+                cur = self.link_of(cur).next
+            }
+            if self.links.get_mut(cur.index as usize) is Some(l) { l.next = next }
+        }
+
+        /// Frees the table, releasing every value.
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Interner.deinit() would discard linear values; give T deinit(self: Self) void and DISPOSABLE = true",
+                )
+            }
+            let Self { vals, links, heads } = self
+            vals.deinit()
+            links.deinit()
+            heads.deinit()
+        }
+    }
+}
