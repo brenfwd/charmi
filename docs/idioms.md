@@ -858,14 +858,14 @@ depend on hashing (`Map` iteration order is unspecified): sort, or use an insert
 or a record type made only so that `sort()` finds a `less`.
 
 *Write:* `sort_by_key` when the order is a key's order (integers, `bool`, `[]u8` bytewise, tuples part by part, or an
-`Ordered` type), `sort_by_ctx` when the comparison reads other state (a table the elements index into), and
-`sort_by` for a plain comparison.  The closures' parameter types are inferred:
+`Ordered` type), `sort_with_ctx` when the comparison reads other state (a table the elements index into), and
+`sort_with` for a plain comparison.  The closures' parameter types are inferred:
 
 ```charmi
 recs.sort_by_key(fn (r) { r.id })?                // stable
 names.sort_by_key(fn (n) { (n.len, *n) })?        // by length, then bytes
-ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?        // highest score first
-ids.sort_unstable_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })  // no allocation
+ids.sort_with_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?        // highest score first
+ids.sort_unstable_with_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })  // no allocation
 ```
 
 Before (charmc build/project.charmi `sort_texts`, an insertion sort written out because the comparison needs `ds`):
@@ -885,10 +885,10 @@ while i < xs.len() {
 }
 ```
 
-After: `xs.sort_unstable_by_ctx(ds, fn (d, a, b) { mem.compare(u8, d.get_text(*a), d.get_text(*b)) == .Less })`.
+After: `xs.sort_unstable_with_ctx(ds, fn (d, a, b) { mem.compare(u8, d.get_text(*a), d.get_text(*b)) == .Less })`.
 
-A closure passed to `sort_by` or `sort_by_key` may capture (`xs.sort_by(fn |by| (a, b) { a.size > by })?`); when the
-comparison reads a table of other state, `sort_by_ctx` with a context type and an infallible accessor (`scores.of(i)`)
+A closure passed to `sort_with` or `sort_by_key` may capture (`xs.sort_with(fn |by| (a, b) { a.size > by })?`); when the
+comparison reads a table of other state, `sort_with_ctx` with a context type and an infallible accessor (`scores.of(i)`)
 keeps the closure one comparison.
 
 ### I6. Composite keys: a tuple, a small struct or an enum
@@ -1405,7 +1405,7 @@ only for loop indexes and the parameters of tiny closures.
 | I2 | `for i in a..b` | |
 | I3 | `loop { let x = w.pop() ?? break }` | |
 | I4 | std bulk operations; deterministic order | |
-| I5 | `sort_by_key`, `sort_by_ctx` | |
+| I5 | `sort_by_key`, `sort_with_ctx` | |
 | I6 | tuple / struct / enum keys | |
 | S1 | `fmt` + `format` views, not append chains | `io.println` format-arg `C0005` span; `out.println` method |
 | S2 | `b'x'` / `'x'`, never numeric codes | |

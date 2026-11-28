@@ -184,8 +184,8 @@ fn run(a: mem.Allocator) mem.AllocError!void {
         i = i +% 1
     }
     xs.sort()?
-    ys.sort_unstable_by(less)
-    ps.sort_by(by_key)?
+    ys.sort_unstable_with(less)
+    ps.sort_with(by_key)?
     var h1: u64 = 14695981039346656037
     for x in xs.iter() { h1 = fold(h1, *x) }
     var h2: u64 = 14695981039346656037
@@ -222,7 +222,7 @@ class SortTests(Tmp):
         for x in sorted(xs):
             h1 = fnv_fold(h1, x)
         h3 = 14695981039346656037
-        for k, t in sorted(ps, key=lambda p: p[0]):  # stable, like sort_by
+        for k, t in sorted(ps, key=lambda p: p[0]):  # stable, like sort_with
             h3 = fnv_fold(fnv_fold(h3, k), t)
         out = self.run_program(SORT_PROGRAM, "-O2")
         self.assertEqual(out, f"{h1} {h1} {h3}\n")
