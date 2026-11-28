@@ -40,6 +40,10 @@ import sema.state.Checker
 import sema.state_report.error_full
 import sema.state_say.span_of
 import sema.state_say.ttext_to_ds
+import sema.std_types.allocator_type
+import sema.std_types.const_type
+import sema.std_types.failure_type
+import sema.std_types.std_scope
 import sema.stmts
 import sema.test_cases
 import sema.test_cases.CASE_PARAM_TYPES
@@ -66,7 +70,7 @@ pub const TEST_MAIN_SYMBOL: []u8 = "charmi:test_main"
 const RUNNER_NAMES: [_][]u8 = ["runner_pass", "runner_fail", "runner_error"]
 
 /// The symbol `name` (hygiene 0) of module `m`.
-fn lookup_in(ck: &Checker, m: ModId, name: []u8) Abort!?SymId {
+pub fn lookup_in(ck: &Checker, m: ModId, name: []u8) Abort!?SymId {
     var key = List(u8).init(ck.alloc)
     let r = resolve.hkey(name, 0, &mut key)
     let out: Abort!?SymId = match r {
@@ -87,7 +91,7 @@ fn hfn_of(res: &Resolve, sym: SymId) ?FnId {
     }
 }
 
-fn is_const(ck: &Checker, sym: SymId) bool {
+pub fn is_const(ck: &Checker, sym: SymId) bool {
     match ck.res.sym(sym) {
         Some(x) => match &x.kind {
             SymKind.Const(_) => true,
@@ -493,40 +497,6 @@ fn fuzz_body(ck: &mut Checker, td: &ast.TestDecl, sp: Span) Abort!ast.NodeId {
     }))
 }
 
-/// The loaded top-level std module `std.<name>`.
-pub fn std_scope(ck: &Checker, name: []u8) ?ModId {
-    for ms in ck.res.mods.as_slice() {
-        let mp = ck.ds.get_text(ms.module_path)
-        // A std root's, or the library file reached through another root
-        // (the bootstrap's by_real_path fallback: an entry file in std/).
-        if ms.under_std and
-            mp.len == name.len + 4 and
-            mem.starts_with(mp, "std.") and
-            mem.ends_with(mp, name) {
-            return Some(ms.index)
-        }
-    }
-    // graph.by_real_path[realpath(stdlib/<name>.charmi)]: the library's
-    // file loaded under another module path (an entry file in std/).
-    for r in ck.emb.embed_roots.as_slice() {
-        if r.kind is search.RootKind.Std {
-            let top = ck.ds.get_text(r.real)
-            for ms in ck.res.mods.as_slice() {
-                let real = ck.ds.get_text(ms.real_path)
-                // top + "/" + name + ".charmi"
-                let rest = real.slice(top.len, real.len) ?? continue
-                if mem.starts_with(real, top) and
-                    mem.starts_with(rest, "/") and
-                    mem.ends_with(rest, ".charmi") and
-                    (rest.slice(1, rest.len -% 7) ?? "") == name {
-                    return Some(ms.index)
-                }
-            }
-        }
-    }
-    None
-}
-
 /// std.testing when the program has it.
 pub fn testing_module(ck: &Checker) ?ModId { std_scope(ck, "testing") }
 
@@ -551,32 +521,6 @@ pub fn measure_next_call(ck: &mut Checker, span: Span) Abort!ExprId {
             expr.err_expr(&mut ck.hir, span)
         },
     }
-}
-
-/// The type a constant symbol `name` of module `m` names, if any.
-pub fn const_type(ck: &mut Checker, m: ModId, name: []u8) Abort!?TypeId {
-    let sym = lookup_in(ck, m, name)? ?? return Ok(None)
-    if not is_const(ck, sym) { return Ok(None) }
-    let span = match ck.res.sym(sym) {
-        Some(x) => Some(x.name_span),
-        None => None,
-    }
-    let t = const_type_value(ck, sym, span)? ?? return Ok(None)
-    if core.is_err(t) { return Ok(None) }
-    Ok(Some(t))
-}
-
-/// std.testing's `Failure`, the one linear payload a test's error set may
-/// hold (as `TestFailed(Failure)`).
-pub fn failure_type(ck: &mut Checker) Abort!?TypeId {
-    let tms = testing_module(ck) ?? return Ok(None)
-    const_type(ck, tms, "Failure")
-}
-
-/// std.mem's `Allocator` when the program has std.mem.
-pub fn allocator_type(ck: &mut Checker) Abort!?TypeId {
-    let ms = std_scope(ck, "mem") ?? return Ok(None)
-    const_type(ck, ms, "Allocator")
 }
 
 /// Where the inferred set `es` first got its variant `name`: the span of
@@ -787,7 +731,7 @@ fn test_set_error_report(
 }
 
 /// A test parameter's kind (`test_param_kinds`).
-pub const ParamKind = enum { Env, Alloc }
+pub const ParamKind = enum { Env, EnvRef, Alloc }
 
 fn param_types(ck: &Checker, f: FnId, out: &mut List(TypeId)) Abort!void {
     let h = ck.hir.func(f)?
@@ -824,6 +768,9 @@ fn kinds_in(ck: &mut Checker, ptys: []TypeId, out: &mut List(ParamKind)) Abort!b
         if is_some_eq(env_ty, t) and not has_env {
             has_env = true
             out.push(ParamKind.Env)?
+        } else if not has_env and entry.is_env_ref(ck, t)? {
+            has_env = true
+            out.push(ParamKind.EnvRef)?  // the runner owns the `Env` and finishes it
         } else if is_some_eq(alloc_ty, t) and not has_alloc {
             has_alloc = true
             out.push(ParamKind.Alloc)?
@@ -967,19 +914,22 @@ pub fn runner_call(
 }
 
 /// The runner's arguments for test `f`: a fresh `Env` from std.env's
-/// `from_os` over the runner's argc / argv / envp, and std.heap's
-/// `process()`; appended to `out`, false when one is missing.
+/// `from_os` over the runner's argc / argv / envp (lent through `lent` for
+/// `env: &Env`), and std.heap's `process()`; appended to `out`, false when
+/// one is missing.
 pub fn test_args(
     ck: &mut Checker,
     main_params: [3]hir.LocalId,
+    main_locals: &mut List(hir.LocalId),
     f: FnId,
     span: Span,
     out: &mut List(ExprId),
+    lent: &mut ?entry.LentEnv,
 ) Abort!bool {
     var kinds = List(ParamKind).init(ck.alloc)
     let r = test_param_kinds(ck, f, &mut kinds)
     let r2 = match r {
-        Ok(true) => args_in(ck, main_params, kinds.as_slice(), span, out),
+        Ok(true) => args_in(ck, main_params, main_locals, kinds.as_slice(), span, out, lent),
         Ok(false) => Ok(false),
         Err(e) => Err(e),
     }
@@ -990,13 +940,15 @@ pub fn test_args(
 fn args_in(
     ck: &mut Checker,
     main_params: [3]hir.LocalId,
+    main_locals: &mut List(hir.LocalId),
     kinds: []ParamKind,
     span: Span,
     out: &mut List(ExprId),
+    lent: &mut ?entry.LentEnv,
 ) Abort!bool {
     for k in kinds {
         match k {
-            ParamKind.Env => {
+            ParamKind.Env | ParamKind.EnvRef => {
                 let ems = entry.env_module(ck) ?? return Ok(false)
                 let fns = entry.env_start_fns(ck, ems, span)? ?? return Ok(false)
                 let ret = match ck.hir.func(fns.from_os) {
@@ -1006,7 +958,15 @@ fn args_in(
                 let a0 = local_ref(ck, types.I32, span, main_params[0])?
                 let a1 = local_ref(ck, types.USIZE, span, main_params[1])?
                 let a2 = local_ref(ck, types.USIZE, span, main_params[2])?
-                out.push(call(ck, ret, span, fns.from_os, &[a0, a1, a2])?)?
+                let env_val = call(ck, ret, span, fns.from_os, &[a0, a1, a2])?
+                if k == ParamKind.EnvRef {
+                    let id = main_locals.len().truncate(i64)
+                    let le = entry.lend_env(ck, env_val, ret, id, span, main_locals)?
+                    out.push(le.arg)?
+                    *lent = Some(le)
+                } else {
+                    out.push(env_val)?
+                }
             },
             ParamKind.Alloc => {
                 var pf: ?FnId = None

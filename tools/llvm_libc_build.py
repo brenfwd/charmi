@@ -49,6 +49,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -173,17 +174,25 @@ def zig_lib_dir() -> tuple[str, str]:
     if zig is None:
         sys.exit("llvm_libc_build: zig not found; the build takes the Linux kernel headers from zig's lib directory")
     out = subprocess.run([zig, "env"], capture_output=True, text=True, check=True).stdout
-    env = json.loads(out)
-    return str(env["lib_dir"]), str(env["version"])
+    if out.lstrip().startswith("{"):  # zig before 0.15 prints JSON
+        env = json.loads(out)
+        return str(env["lib_dir"]), str(env["version"])
+    # later zig prints ZON: `.lib_dir = "...",`
+    fields = dict(re.findall(r'^\s*\.(lib_dir|version) = "([^"]*)",', out, re.M))
+    if len(fields) != 2:
+        sys.exit("llvm_libc_build: cannot read lib_dir and version from `zig env`")
+    return fields["lib_dir"], fields["version"]
 
 
 def kernel_headers(arch: str, dest: str) -> None:
     """Copies the kernel UAPI headers for ``arch`` into ``dest``."""
     lib, _ = zig_lib_dir()
     base = os.path.join(lib, "libc", "include")
+    # copyfile: not the source's mode (Homebrew's zig files are read-only, so the asm overlay could not overwrite)
+    copy = dict(dirs_exist_ok=True, copy_function=shutil.copyfile)
     for d in KERNEL_DIRS:
-        shutil.copytree(os.path.join(base, "any-linux-any", d), os.path.join(dest, d), dirs_exist_ok=True)
-    shutil.copytree(os.path.join(base, ZIG_ASM_DIR[arch], "asm"), os.path.join(dest, "asm"), dirs_exist_ok=True)
+        shutil.copytree(os.path.join(base, "any-linux-any", d), os.path.join(dest, d), **copy)
+    shutil.copytree(os.path.join(base, ZIG_ASM_DIR[arch], "asm"), os.path.join(dest, "asm"), **copy)
 
 
 def entry_patches(entry: str) -> list[str]:

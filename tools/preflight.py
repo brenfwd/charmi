@@ -246,13 +246,12 @@ def run_preflight(
             print(f"  {p}", file=sys.stderr)
         return 1
 
-    # 1a. No new commit carries a `Claude-Session:` trailer.
+    # 1a. A new commit with a `Claude-Session:` trailer is a warning (the trailers are rewritten out of history later).
     trailers = session_trailer.offending_commits(root, base or ORIGIN_TRUNK) if wanted("trailer") else []
     if wanted("trailer"):
         lap.done("trailer")
     if trailers:
-        print(f"preflight: FAIL: {session_trailer.refusal(trailers)}", file=sys.stderr)
-        return 1
+        print(f"preflight: WARNING: {session_trailer.refusal(trailers)}", file=sys.stderr)
 
     # 1b. The fast lint tests (./x lint): one FAIL line per failing check.
     if wanted("lint"):

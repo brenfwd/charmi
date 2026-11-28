@@ -85,6 +85,8 @@ pub const Check = enum {
     TodoOwner,
     ProcessInLibrary,
     UnsafeDeref,
+    NeedlessOk,
+    LentEnv,
     OptionRelease,
 }
 
@@ -369,6 +371,34 @@ pub const RULES = [
         help: "make the allocator the first parameter (after `self`), as std does, and update the calls",
     },
     Spec {
+        name: "needless-ok",
+        group: Group.Pedantic,
+        check: Check.NeedlessOk,
+        fixes: true,
+        message: "`Ok()` ending an `E!void` function or a test",
+        help: "leave it out: a body that ends in a statement returns `Ok()` (magic plan §3)",
+        examples: &[
+            (
+                "fn f(xs: &mut List(u32)) !void {\n    xs.push(1)?\n    Ok()\n}\n\npub fn main() void {}\n",
+                "fn f(xs: &mut List(u32)) !void {\n    xs.push(1)?\n}\n\npub fn main() void {}\n"
+            ),
+        ],
+    },
+    Spec {
+        name: "lent-env",
+        group: Group.Pedantic,
+        check: Check.LentEnv,
+        fixes: true,
+        message: "`env: Env` only to `defer env.finish()`",
+        help: "take `env: &Env`: the runtime owns the `Env` and finishes it after `main` or the test (magic plan §3)",
+        examples: &[
+            (
+                "pub fn main(env: Env) !void {\n    defer env.finish()\n    env.stdout().println(\"hi\")?\n}\n",
+                "pub fn main(env: &Env) !void {\n    env.stdout().println(\"hi\")?\n}\n"
+            ),
+        ],
+    },
+    Spec {
         name: "heap-page",
         group: Group.Restriction,
         check: Check.HeapPage,
@@ -555,8 +585,20 @@ pub const Out = linear struct {
 
     // A match whose fix replaces `start..end` with `rep`, reported at `at`.
     fn fix(self: &mut Self, id: NodeId, start: u32, end: u32, at: u32, rep: []u8) Abort!void {
+        self.fix_parts(id, start, end, at, &[rep])
+    }
+
+    // `fix` with the replacement written in parts.
+    fn fix_parts(
+        self: &mut Self,
+        id: NodeId,
+        start: u32,
+        end: u32,
+        at: u32,
+        parts: [][]u8,
+    ) Abort!void {
         let from = u32.try_from(self.fixes.len()) ?? return Err(Abort.Internal)
-        self.fixes.extend_from_slice(rep)?
+        for part in parts { self.fixes.extend_from_slice(part)? }
         let to = u32.try_from(self.fixes.len()) ?? return Err(Abort.Internal)
         Ok(self.hits.push(Hit {
                 node: id,
@@ -613,6 +655,8 @@ pub fn find(cx: &Cx, check: Check, out: &mut Out) Abort!void {
             Check.TodoOwner => {},
             Check.ProcessInLibrary => process_in_library(cx, id, k, out)?,
             Check.UnsafeDeref => unsafe_deref(cx, id, k, out)?,
+            Check.NeedlessOk => needless_ok(cx, k, out)?,
+            Check.LentEnv => lent_env(cx, k, out)?,
             Check.OptionRelease => option_release(cx, id, k, out)?,
         }
         keep_comments(cx, out, first)
@@ -1038,6 +1082,152 @@ fn bool_compare(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     add_truth(cx, other, lit == (b.op == Op.Eq), &mut rep)?
     let sp = span(cx, id)
     out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// `needless-ok`: `Ok()` (or `Ok({})`) as the tail of a test or of a function written `-> E!void` / `!void`:
+// such a body may end in a statement (magic plan §3).  Kept when the statement before it is an expression whose
+// value is not known to be `void` (a call): without `Ok()` it would become the tail.
+fn needless_ok(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let body = match k {
+        Kind.FnDecl(f) => {
+            let r = f.ret ?? return Ok()
+            match kind(cx, r) {
+                Some(Kind.ErrorUnionType(u)) => if not is_name(cx, u.ok, "void") { return Ok() },
+                _ => return Ok(),
+            }
+            f.body ?? return Ok()
+        },
+        Kind.TestDecl(t) => if t.is_fuzz or t.is_bench { return Ok() } else { t.body },
+        _ => return Ok(),
+    }
+    let b = block(cx, body) ?? return Ok()
+    let last = b.tail ?? return Ok()
+    if not is_ok_void(cx, last) { return Ok() }
+    let stmts = cx.a.list(b.stmts)
+    if stmts.get(stmts.len -% 1) is Some(prev) and not ends_as_statement(cx, *prev) { return Ok() }
+    let sp = span(cx, last)
+    let (a, e) = whole_lines(cx, sp.start, sp.end)
+    if a == sp.start {
+        // `{ Ok() }` on one line: the empty block.
+        if stmts.len != 0 { return Ok() }
+        let whole = span(cx, body)
+        return out.fix(last, whole.start, whole.end, sp.start, "{}")
+    }
+    out.fix(last, a, e, sp.start, "")
+}
+
+// `Ok()` or `Ok({})`.
+fn is_ok_void(cx: &Cx, id: NodeId) bool {
+    let c = match kind(cx, id) {
+        Some(Kind.Call(c)) => c,
+        _ => return false,
+    }
+    if not is_name(cx, c.callee, "Ok") { return false }
+    let args = cx.a.list(c.args)
+    args.len == 0 or (args.len == 1 and src(cx, args[0]) == "{}")
+}
+
+// Whether a statement leaves no value behind when it becomes a body's tail: a `let`, `defer`, assignment, loop,
+// `if` without `else`, or an expression ending in `?` (its `void` once the error is taken out).
+fn ends_as_statement(cx: &Cx, s: NodeId) bool {
+    let e = match kind(cx, s) {
+        Some(Kind.ExprStmt(x)) => x.expr,
+        _ => s,
+    }
+    match kind(cx, e) {
+        Some(Kind.Call(_)) => false,
+        Some(Kind.Field(_)) => false,
+        Some(Kind.Name(_)) => false,
+        Some(Kind.Match(_)) => false,
+        Some(Kind.Block(_)) => false,
+        Some(Kind.If(i)) => i.else_.is_none(),
+        Some(Kind.Try(_)) => true,
+        Some(Kind.Binary(_)) => false,
+        Some(Kind.Unary(_)) => false,
+        Some(Kind.Paren(_)) => false,
+        _ => true,
+    }
+}
+
+// `lent-env`: `main(env: Env)` or `test ".." (env: Env)` whose `Env` is only used through `env.x` and released by
+// `defer env.finish()`: take `env: &Env` and drop the `defer` (magic plan §3).  One fix from the parameter's type
+// to the end of the `defer` line, the text between kept.
+fn lent_env(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let (params, body) = match k {
+        Kind.FnDecl(f) => if cx.a.name(f.name) == "main" {
+            (f.params, f.body ?? return Ok())
+        } else {
+            return Ok()
+        },
+        Kind.TestDecl(t) => if t.is_fuzz { return Ok() } else { (t.params, t.body) },
+        _ => return Ok(),
+    }
+    var env_ty: ?NodeId = None
+    for p in cx.a.list(params) {
+        if kind(cx, p) is Some(Kind.Param(x)) and
+            cx.a.name(x.name) == "env" and
+            src(cx, x.ty) == "Env" {
+            env_ty = Some(x.ty)
+        }
+    }
+    let ty = env_ty ?? return Ok()
+    let b = block(cx, body) ?? return Ok()
+    var release: ?NodeId = None
+    for s in cx.a.list(b.stmts) {
+        if is_defer_finish(cx, s) {
+            if release.is_some() { return Ok() }
+            release = Some(s)
+        }
+    }
+    let rel = release ?? return Ok()
+    if not env_only_borrowed(cx, span(cx, body), span(cx, rel)) { return Ok() }
+    let rs = span(cx, rel)
+    let (a, e) = whole_lines(cx, rs.start, rs.end)
+    if a == rs.start { return Ok() }
+    let ts = span(cx, ty)
+    out.fix_parts(ty, ts.start, e, ts.start, &["&", text_of(cx, ts.start, a)])
+}
+
+// `defer env.finish()`.
+fn is_defer_finish(cx: &Cx, s: NodeId) bool {
+    let d = match kind(cx, s) {
+        Some(Kind.Defer(d)) => d,
+        Some(Kind.ExprStmt(x)) => match kind(cx, x.expr) {
+            Some(Kind.Defer(d)) => d,
+            _ => return false,
+        },
+        _ => return false,
+    }
+    let c = match kind(cx, d.body) {
+        Some(Kind.Call(c)) => c,
+        _ => return false,
+    }
+    if c.args.len != 0 { return false }
+    match kind(cx, c.callee) {
+        Some(Kind.Field(f)) => is_name(cx, f.base, "env") and cx.a.name(f.name) == "finish",
+        _ => false,
+    }
+}
+
+// Whether every `env` inside `body` outside `release` is the base of a `env.x` other than `env.finish`.
+fn env_only_borrowed(cx: &Cx, body: Span, release: Span) bool {
+    var i: u32 = 0
+    while i < cx.node_count() {
+        let id = node_at(i) ?? break
+        i +%= 1
+        let sp = span(cx, id)
+        if sp.start < body.start or sp.end > body.end { continue }
+        if sp.start >= release.start and sp.end <= release.end { continue }
+        if not is_name(cx, id, "env") { continue }
+        let up = parent(cx, id) ?? return false
+        match kind(cx, up) {
+            Some(Kind.Field(f)) => if f.base.i != id.i or cx.a.name(f.name) == "finish" {
+                return false
+            },
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn needless_return(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {

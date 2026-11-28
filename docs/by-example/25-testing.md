@@ -70,7 +70,7 @@ test result: ok. 5 passed; 0 failed; 0 filtered out
 - `std.testing` has `expect`, `expect_eq(T, expected, actual)`, `expect_some`, `expect_ok`, `expect_err` and
   more. Each returns an error to `?`.  `expect_eq` of two long texts shows both whole and where they first differ.
 - `testing.fail("why")` and `testing.failf("format {}", x)` are failures of your own: `return Err(..)` them.
-- A test may take `(alloc: Allocator)` and/or `(env: Env)` (or `env: &Env`). Leaks of the allocator fail the test.
+- A test may take `(alloc: Allocator)` and/or `(env: Env)` (or `env: &Env`: the runner finishes it; with `env: Env` the test does). Leaks of the allocator fail the test.
 - Any other parameter is a fixture: `testing.Rng` (seeded from the test's name), `fs.TempDir` (removed
   afterwards), or your type with `pub fn test_fixture(t: &mut testing.Context) !Self` and, if linear, `deinit`.
 - `testing.expect_snapshot("home page", html)?` compares text with `snapshots/<file>/home page.snap` beside the

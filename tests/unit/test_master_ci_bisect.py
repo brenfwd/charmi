@@ -104,7 +104,7 @@ class BisectStopTest(TmpCase):
             with open(os.path.join(self.verdicts, "deferred"), "w", encoding="utf-8") as f:
                 f.write(f"{deferred}\n")
         script = (f'O="{self.verdicts}"\nnewest() {{ echo {next_sha or self.SHA}; }}\nrecord_if_gated() {{ :; }}\n'
-                  f"fix_queued() {{ {fake_fix}; }}\n{source('bisect_stop')}\nbisect_stop {self.SHA}")
+                  f"fix_queued() {{ {fake_fix}; }}\n{source('superseded', 'bisect_stop')}\nbisect_stop {self.SHA}")
         env = {"MASTER_CI_DEFER_MAX": str(cap)} if cap else {}
         out = sh("BISECT_DEFER_MAX=${MASTER_CI_DEFER_MAX:-2}\n" + script, **env)
         return out.returncode == 0, out.stdout.strip()
@@ -136,6 +136,44 @@ class BisectStopTest(TmpCase):
         self.assertEqual(self.stop(next_sha=self.NEXT, verdict="GREEN"),
                          (True, f"stopped: master is GREEN again at {self.NEXT}"))
         self.assertFalse(os.path.exists(os.path.join(self.verdicts, "deferred")))
+
+
+class SlotWaitTest(TmpCase):
+    """take_slots bisect SHA while the queue is never idle (blocking always answers): it must give up, not starve."""
+    SHA = "aaaaaaaaaaaa"
+    NEXT = "bbbbbbbbbbbb"
+
+    def wait(self, fix="return 1", next_sha=None, verdict=None, cap=None):
+        """Returns (rc, SLOT_NOTE, loops of `sleep`)."""
+        if verdict:
+            with open(os.path.join(self.verdicts, f"{self.NEXT}.out"), "w", encoding="utf-8") as f:
+                f.write(f"master-ci\n{self.NEXT} {verdict}\n")
+        script = (f'O="{self.verdicts}"\nT="{self.tmp}"\nSLOT_WAIT_MAX={cap or 1800}\nSLOT_NOTE=""\n'
+                  f'newest() {{ echo {next_sha or self.SHA}; }}\nrecord_if_gated() {{ :; }}\nfix_queued() {{ {fix}; }}\n'
+                  'blocking() { echo busy; }\nqueue_waiting() { return 0; }\nsleeps=0\nsleep() { sleeps=$((sleeps + 1)); }\n'
+                  f"{source('superseded', 'take_slots')}\ntake_slots bisect {self.SHA}\nrc=$?\n"
+                  'echo "$rc|$SLOT_NOTE|$sleeps"')
+        rc, note, sleeps = sh(script).stdout.strip().split("|")
+        return int(rc), note, int(sleeps)
+
+    def test_a_newer_master_without_a_verdict_ends_the_wait(self):
+        self.assertEqual(self.wait(next_sha=self.NEXT), (1, "newer master bbbbbbbbb: running it first", 1))
+
+    def test_a_queued_fix_ends_the_wait(self):
+        self.assertEqual(self.wait(fix="echo masterci-fix-aaaa"), (1, "fix queued (masterci-fix-aaaa)", 1))
+
+    def test_a_green_master_ends_the_wait(self):
+        self.assertEqual(self.wait(next_sha=self.NEXT, verdict="GREEN")[:2], (1, f"master is GREEN again at {self.NEXT}"))
+
+    def test_the_wait_is_capped(self):
+        self.assertEqual(self.wait(cap=90), (1, "no idle queue after 90 s", 3))
+
+    def test_a_newer_master_with_a_verdict_does_not_end_it(self):
+        self.assertEqual(self.wait(next_sha=self.NEXT, verdict="RED std", cap=60), (1, "no idle queue after 60 s", 2))
+
+    def test_the_run_mode_never_waits(self):
+        out = sh(f'T="{self.tmp}"\n{source("take_slots")}\ntake_slots run; echo $?')
+        self.assertEqual(out.stdout.strip(), "0")
 
 
 class StageChoiceTest(unittest.TestCase):
@@ -214,7 +252,7 @@ class ScriptShapeTest(unittest.TestCase):
 
     def test_a_red_verdict_is_written_to_latest_before_the_bisect_takes_the_slots(self):
         write = self.text.index('echo "$sha RED $fail" > "$O/latest"')
-        self.assertLess(write, self.text.index("take_slots bisect\n        echo"))
+        self.assertLess(write, self.text.index("take_slots bisect \"$sha\""))
         self.assertLess(self.text.index("date -u +%F > \"$O/full.day\""), write)
         self.assertNotIn('RED $fail" > "$O/$sha.out"', self.text)  # <sha>.out is the finished run: skip_run keys on it
 

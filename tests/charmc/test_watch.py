@@ -119,6 +119,25 @@ class Watcher:
                 self.proc.wait()
 
 
+def process_table() -> list[tuple[int, str, str]]:
+    """(pid, state letter, executable path) of every process: /proc on Linux, `ps` where there is none (macOS)."""
+    if not os.path.isdir("/proc"):
+        ps = subprocess.run(["ps", "-ww", "-A", "-o", "pid=,stat=,comm="], capture_output=True, text=True, check=True)
+        rows = (line.split(None, 2) for line in ps.stdout.splitlines())
+        return [(int(r[0]), r[1][:1], r[2]) for r in rows if len(r) == 3]
+    out = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            exe = os.readlink(f"/proc/{d}/exe")
+            with open(f"/proc/{d}/stat", encoding="utf-8") as f:
+                state = f.read().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            continue
+        out.append((int(d), state, exe))
+    return out
+
 class WatchTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="charmi-watch-")
@@ -268,7 +287,6 @@ class WatchTest(unittest.TestCase):
         self.assertTrue(w.seen[-3].endswith("/app` is gone"), w.seen)
         self.assertEqual(w.seen[-2], " = help: nothing is left to watch; start `charmi watch` again in the package")
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "the program's process is found through /proc")
     def test_change_cancels_run(self) -> None:
         pidfile = os.path.join(self.tmp, "pid")
         prog = ("import std.time.Duration\n\npub fn main(env: Env) !void {\n"
@@ -327,19 +345,8 @@ class WatchTest(unittest.TestCase):
     def programs(self) -> list[int]:
         """The pids of the running executables of this test's watch (`charmi run` starts a copy in a temporary
         directory of its own: /tmp/charmc-run-PID_N/watchapp), zombies left out."""
-        out = []
-        for d in os.listdir("/proc"):
-            if not d.isdigit():
-                continue
-            try:
-                exe = os.readlink(f"/proc/{d}/exe")
-                with open(f"/proc/{d}/stat", encoding="utf-8") as f:
-                    state = f.read().rsplit(")", 1)[1].split()[0]
-            except OSError:
-                continue
-            if exe.endswith("/watchapp") and self.in_test(int(d)) and state != "Z":
-                out.append(int(d))
-        return out
+        return [pid for pid, state, exe in process_table()
+                if exe.endswith("/watchapp") and self.in_test(pid) and state != "Z"]
 
     def in_test(self, pid: int) -> bool:
         """Whether process `pid` is in the session of one of this test's watchers (a program whose parent died
