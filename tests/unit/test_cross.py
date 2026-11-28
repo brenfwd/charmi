@@ -930,6 +930,15 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(self.errors(path, "aarch64-unknown-linux-llvm"), [("L0001", 23)])
         self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [("L0001", 34)])
 
+    def test_untaken_names_after_a_returning_branch(self):
+        # The code after a taken `comptime if` that returns is never evaluated but still name-resolved
+        # (spec 6.1): on macOS `target_os_untaken_name`'s first branch returns; on Linux the second file's does.
+        for name, line in (("target_os_untaken_name", 18), ("target_os_dead_tail_name", 17)):
+            path = os.path.join(REPO, "tests", "reject", name + ".charmi")
+            for triple in ("x86_64-unknown-linux-llvm", "aarch64-apple-darwin"):
+                with self.subTest(name=name, triple=triple):
+                    self.assertEqual(self.errors(path, triple), [("N0001", line)])
+
     def test_example_leak_only_on_linux(self):
         path = os.path.join(REPO, "examples", "rejected", "target_branch_leak.charmi")
         self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L0001", 19)])

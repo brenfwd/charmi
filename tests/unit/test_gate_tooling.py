@@ -537,7 +537,7 @@ class PreflightSkipTests(unittest.TestCase):
         build.assert_not_called()
 
     def test_explicit_skips_are_not_reported(self) -> None:
-        rc, out, err = self.run_preflight(skip_fmt=True, skip_seed=True)
+        rc, out, err = self.run_preflight(skip_fmt=True, skip_seed=True, quiet=True)
         self.assertEqual((rc, err), (0, ""))
         self.assertNotIn("skipped", out)
 
@@ -652,7 +652,8 @@ class DevbuildConcurrencyTests(unittest.TestCase):
         with open(cgroup, "w", encoding="utf-8") as f:
             f.write("0::/user.slice/charmi.slice/test.scope\n")  # already capped: charmi_scope adds no wrapper
         self.env = dict(os.environ, SYNC=self.sync, CHARMI_CGROUP_FILE=cgroup,
-                        CHARMC_SLOT_DIR=os.path.join(self.tmp, "slots"))
+                        CHARMC_SLOT_DIR=os.path.join(self.tmp, "slots"),
+                        CHARMC_SLOTS="3", CHARMC_SLOT_RESERVE="0")  # master-ci exports RESERVE=2: one slot, a deadlock
 
     def fake_charmc(self, name: str, extra: str) -> str:
         path = os.path.join(self.tmp, name)

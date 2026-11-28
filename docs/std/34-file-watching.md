@@ -1,20 +1,20 @@
 # File watching: `std.fs.watch`
 
-`std.fs` provides first-class, fiber-aware, zero-polling filesystem watching backed by `inotify` on Linux and `kqueue` (`EVFILT_VNODE`) on macOS (`aarch64-apple-darwin`).
+`std.fs.watch` provides first-class, fiber-aware, zero-polling filesystem watching backed by `inotify` on Linux and `kqueue` (`EVFILT_VNODE`) on macOS (`aarch64-apple-darwin`).
 
 ## Quick start
 
-Watch any file or directory through the `Fs` capability (`env.fs()`):
+Watch any file or directory with the `Fs` capability (`env.fs()`).  The constructors live in `std.fs.watch`, not on `Fs`, so a program that never watches does not load `std.fiber` and `std.event` (and `std.fs` stays usable on wasm32-wasi):
 
 ```charmi
-import std.fs
+import std.fs.watch
 import std.sync.Cancel
 
-var w = env.fs().watch(alloc, "config.toml")?
+var w = watch.open(env.fs(), alloc, "config.toml")?
 defer w.close()
 
 while w.next_until(stop)? is Some(ev) {
-    // ev.path is []u8, ev.kind is fs.WatchKind
+    // ev.path is []u8, ev.kind is watch.WatchKind
     reload(ev.path)
 }
 ```
@@ -23,8 +23,8 @@ When watching a file, `Watcher` automatically watches its parent directory under
 
 ## Multi-path and recursive trees
 
-- **Multiple paths:** `var w = env.fs().watcher(alloc)?`, then `w.add(path)?` for any mix of files and directories, and `w.remove(path)` to stop watching one.
-- **Recursive trees:** `var w = env.fs().watch_recursive(alloc, "assets")?` (or `w.add_recursive(dir)?`) walks existing subdirectories and automatically registers newly created or moved-in subdirectories as events arrive, so nested writes are never missed.
+- **Multiple paths:** `var w = watch.empty(env.fs(), alloc)?`, then `w.add(path)?` for any mix of files and directories, and `w.remove(path)` to stop watching one.
+- **Recursive trees:** `var w = watch.open_recursive(env.fs(), alloc, "assets")?` (or `w.add_recursive(dir)?`) walks existing subdirectories and automatically registers newly created or moved-in subdirectories as events arrive, so nested writes are never missed.
 
 ## Receiving events
 
@@ -43,8 +43,8 @@ When watching a file, `Watcher` automatically watches its parent directory under
 
 ## Composable helpers
 
-- **`fs.follow(alloc, path, stop, quiet, on_change)`** / **`fs.follow_recursive(...)`**: opens a watcher, coalesces bursts within `quiet`, calls `on_change(ev)` on each change, and closes cleanly when `stop` is cancelled.
-- **`fs.watch_into_notify(alloc, path, &notify, stop, quiet)`** / **`w.pump_notify(&notify, stop, quiet)`**: bridges any watcher into a `std.sync.Notify`, so any number of fibers or HTTP SSE streams can subscribe with `notify.subscribe()` and wait via `stop.wait_change(&mut sub)`.
+- **`watch.follow(fs, alloc, path, stop, quiet, on_change)`** / **`watch.follow_recursive(...)`**: opens a watcher, coalesces bursts within `quiet`, calls `on_change(ev)` on each change, and closes cleanly when `stop` is cancelled.
+- **`watch.follow_notify(fs, alloc, path, &notify, stop, quiet)`** / **`w.pump_notify(&notify, stop, quiet)`**: bridges any watcher into a `std.sync.Notify`, so any number of fibers or HTTP SSE streams can subscribe with `notify.subscribe()` and wait via `stop.wait_change(&mut sub)`.
 - **Live `@cli.app` config reload (`std.cli.watch`)**: for reloading a service's TOML config without writing a watch loop by hand, use `cli.watch(Config, &env, alloc)` / `cli.watch_validated(...)` and `app.cfg.follow(App, &env)` (see [Command lines](22-command-lines.md#live-configuration-reload-clilivet-and-cliwatch)).
 
 ## Portability
