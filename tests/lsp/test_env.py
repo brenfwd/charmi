@@ -38,7 +38,7 @@ test "reads" (env: Env) {
 }
 
 test "boxes" (alloc: Allocator) {
-    let b = Box(u32).new(alloc, 3)?
+    let b = Box(u32).init(alloc, 3)?
     let v = *b.get()
     b.deinit()
     testing.expect(v == 3)?

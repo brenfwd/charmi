@@ -1934,7 +1934,7 @@ import std.mem
 fn fill(s: []mut u8) void { if s.len > 0 { s[0] = 1 } }
 
 fn work(a: mem.Allocator) mem.AllocError!u32 {
-    let b = mem.Box(u32).new(a, 7)?
+    let b = mem.Box(u32).init(a, 7)?
     let v = *b.get()
     b.deinit()
     Ok(v)
@@ -2015,7 +2015,7 @@ class StdHeapTest(unittest.TestCase):
             self.c.change(self.uri, self.version_bump(), [{"text": HEAP}])
 
     def test_hover_std_targets(self):
-        self.assertIn("std.mem.AllocError!std.mem.Box(u32)", self.hover("new(a, 7)", 0))
+        self.assertIn("std.mem.AllocError!std.mem.Box(u32)", self.hover("init(a, 7)", 0))
         self.assertIn("Allocator", self.hover("mem.Allocator)", 4))
 
 
@@ -2147,7 +2147,7 @@ fn out(w: dyn io.Writer) io.IoError!void {
 }
 
 pub fn main() void {
-    match mem.Box(Job).new(heap.page(), Job { n: 1 }) {
+    match mem.Box(Job).init(heap.page(), Job { n: 1 }) {
         Ok(b) => { let _ = run(linear dyn Task(b)) },
         Err(_) => {},
     }

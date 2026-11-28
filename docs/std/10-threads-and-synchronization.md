@@ -105,10 +105,10 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   channel, so in v1 the threads that share one run in a `thread.Scope` (or
   the channel lives in a `Box` that outlives them).
 * `Shared(T)`: an immutable `T` shared by counted handles, on one thread
-  or many (Rust's `Arc`).  `Shared(T).new(alloc, x)?` makes the
-  first handle (`try_new` hands `x` back on failure), `h.get()` gives `&T`,
+  or many (Rust's `Arc`).  `Shared(T).init(alloc, x)?` makes the
+  first handle (`try_init` hands `x` back on failure), `h.get()` gives `&T`,
   `h.clone()` one more handle to the same value (no copy, cannot fail),
-  `h.count()` the number of handles.  Each handle is linear and released
+  `h.strong_count()` the number of handles.  Each handle is linear and released
   by `h.deinit()`; the last one destroys the value (`mem.dispose`) and frees
   the block, or `h.into_inner()` gives it back (`None` while other handles
   live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
@@ -123,7 +123,7 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   `Err((_, f)) => { let _ = f() }` runs the work inline, releasing it.
 
   ```charmi
-  let msg = Shared(List(u8)).new(heap.page(), encoded)?
+  let msg = Shared(List(u8)).init(heap.page(), encoded)?
   errdefer msg.deinit()
   let mine = msg.clone()
   match thread.spawn(heap.page(), 64 * 1024, fn |mine| () usize {

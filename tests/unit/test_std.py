@@ -34,7 +34,7 @@ HEAP_PROGRAM = """import std.heap
 import std.mem
 extern "c" { fn printf(fmt: *u8, ...) i32 }
 fn work(a: mem.Allocator) mem.AllocError!u32 {
-    let b = mem.Box(u32).new(a, 7)?
+    let b = mem.Box(u32).init(a, 7)?
     let v = *b.get()
     b.deinit()
     Ok(v)

@@ -11,7 +11,7 @@
 also reads a pipe or file stdin that epoll rejects; `\n` / `\r\n` dropped;
 false at the end with nothing appended: one `var line` before the loop,
 `line.clear()` in it, `if not r.read_line(&mut line)? { break }`), and `read_line_string(&mut s)` into a
-`String` (a line that is not UTF-8 is read past and is `Err(.NotUtf8)`, `s` unchanged); `io.copy`, `io.read_to_end`.
+`String` (a line that is not UTF-8 is read past and is `Err(.InvalidUtf8)`, `s` unchanged); `io.copy`, `io.read_to_end`.
 * `std.fs`: `File` (linear; `close(self) IoError!void`; advisory whole-file
   locks `lock`, `lock_shared`, `try_lock`, `try_lock_shared`, `unlock`, which
   `close` also releases), `OpenOptions`,

@@ -130,7 +130,7 @@ import std.mem.Box
 
 fn run(env: &Env) !void {
     env.stdout().print("leaking one box\\n")?
-    let b = Box(u32).new(env.allocator(), 7)?
+    let b = Box(u32).init(env.allocator(), 7)?
     // SAFETY: a deliberate leak, for the check to find.
     unsafe { mem.leak(Box(u32), b) }
     Ok({})
@@ -310,7 +310,7 @@ import std.mem.Box
 import std.process
 
 fn leak_one(env: &Env) !void {
-    let b = Box(u64).new(env.allocator(), 42)?
+    let b = Box(u64).init(env.allocator(), 42)?
     // SAFETY: the leak is the point of the test
     unsafe { mem.leak(Box(u64), b) }
     Ok({})

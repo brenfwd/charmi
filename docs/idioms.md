@@ -1100,7 +1100,7 @@ none.
 
 *Write:* the macro checks and arranges its input and expands to a call of a normal (often comptime) function that
 does the work; `std.str.fmt` (std/str.charmi:48) expands to a tuple, one `comptime if not format.check(..) {
-@compile_error(..) }` and `format.Formatted(..).new(args)`.
+@compile_error(..) }` and `format.Formatted(..).init(args)`.
 
 *Why:* the expansion stays small (it is re-checked at every call site), and the logic can be tested as a function.
 
@@ -1179,7 +1179,7 @@ is none) or for `heap.page()` (L6).
 |---|---|
 | make an empty owner / release it | `init(alloc)` / `deinit(self: Self)`; `init_capacity(alloc, n)` (`String.init` too; `new()` only for values without an allocator) |
 | make from a value, may fail | `from(alloc, x)`, `from_utf8(b)`, `T.try_from(x)` |
-| take ownership, hand it back on failure | `try_push`, `try_insert`, `Box.try_new` (`(E, T)!R`) |
+| take ownership, hand it back on failure | `try_push`, `try_insert`, `Box.try_init` (`(E, T)!R`) |
 | look up | `get(k) ?&V`, `get_mut(k) ?&mut V`, `first()`, `last()`, `find(pred) ?&T`, `position(pred) ?usize` |
 | convert an option / result | `ok_or(e)`, `ok_or_else(f)`, `ok()`, `err()`, `map(f)`, `map_err(f)` |
 | predicate | `is_empty()`, `is_some()`, `starts_with(p)`, `contains(&x)` |
