@@ -42,7 +42,11 @@ pub fn main(env: Env) !void {
         none ?? find(&xs, 4).map(fn (k: usize) u32 { u32.try_from(k) ?? 0 }) ?? 7,
     )?
     out.println("equal: {}", find(&xs, 4) == Some(0))?
-    out.println("ok_or: {}, missing is err: {}", index_of(&xs, 15).ok() ?? 0, index_of(&xs, 42).is_err())?
+    out.println(
+        "ok_or: {}, missing is err: {}",
+        index_of(&xs, 15).ok() ?? 0,
+        index_of(&xs, 42).is_err(),
+    )?
     Ok()
 }
 ```
