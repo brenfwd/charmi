@@ -59,7 +59,6 @@ test 25-testing: "digit rejects letters" ... ok
 test 25-testing: "a failure says what it saw" ... ok
 test 25-testing: "a test can take an allocator" ... ok
 test 25-testing: "fixtures are parameters" ... ok
-test 25-testing: "fixtures are parameters" ... ok
 
 test result: ok. 6 passed; 0 failed; 0 filtered out
 ```
