@@ -221,12 +221,15 @@ class FakeSteps:
         self.probe_count += 1
         yield
 
-    def wait_for_push(self, tip):
+    def wait_for_push(self, tip, other_fix=lambda: False):
+        """Runs the next fix, then answers as the real wait does: integ's new tip, or "" for another fix."""
         self.calls.append("wait")
         if not self.fixes:
             raise StillWaiting
         self.fixes.pop(0)()
-        return git(self.worktree, "rev-parse", "origin/integ")
+        git(self.worktree, "fetch", "-q", "origin")
+        new = git(self.worktree, "rev-parse", "origin/integ")
+        return "" if new == tip and other_fix() else new
 
     def publish(self):
         self.calls.append("publish")
@@ -534,6 +537,54 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertIn("a.txt", self.master_files())
         self.assertNotIn("gate-bad", self.master_files())
+
+    def master_fix(self, name):
+        """A fix landed on master directly (not pushed to integ): removes `name` there."""
+        def fix():
+            git(self.main, "rm", "-q", name)
+            git(self.main, "commit", "-q", "-m", f"fix: remove {name}")
+            git(self.main, "push", "-q", "origin", "master")
+        return fix
+
+    def test_a_train_waiting_for_a_trunk_fix_resumes_when_integ_moves(self):
+        self.commit("master", "gate-bad", "x", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.commit("a", "a.txt", "a")
+        self.add("a")
+        self.steps.fixes = [self.fixer("gate-bad")]
+        self.run_queue(once=True)
+        self.assertIn(" PUSHED origin/integ ", self.events())
+        self.assertEqual(self.lanes("landed"), ["a"])
+
+    def test_a_train_waiting_for_a_trunk_fix_resumes_when_master_moves(self):
+        # 2026-11-28: the fix landed on master directly while the train waited on integ alone
+        self.commit("master", "gate-bad", "x", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.commit("a", "a.txt", "a")
+        self.add("a")
+        self.steps.fixes = [self.master_fix("gate-bad")]
+        self.run_queue(once=True)
+        self.assertIn(" TRUNK MOVED origin/master ", self.events())
+        self.assertNotIn(" PUSHED origin/integ ", self.events())
+        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertIn("a.txt", self.master_files())
+        self.assertNotIn("gate-bad", self.master_files())
+
+    def test_a_train_waiting_for_a_trunk_fix_takes_in_a_priority_lane_queued_meanwhile(self):
+        # 2026-11-28: masterci-fix-e5d2 (--priority) sat in pending while the red train waited for it
+        self.set_evict(True)
+        self.commit("a", "a.txt", "a")
+        self.add("a")
+        train = qr.in_train() or qr.pending()
+        qr.start_train(self.worktree, train, self.steps)
+        self.commit("fix", "fix.txt", "fix")
+        self.add("fix", "", "--priority")
+        self.steps.fixes = [lambda: None]
+        qr.await_fix(self.worktree, self.steps, train)
+        self.assertEqual([e.lane for e in train], ["a", "fix"])
+        self.assertEqual(self.lanes("train"), ["a", "fix"])
+        self.assertIn(" PRIORITY fix join the train", self.events())
+        self.assertIn("fix.txt", git(self.worktree, "ls-tree", "--name-only", "origin/integ"))
 
     def test_a_red_train_evicts_the_lane_that_turns_it_red_and_lands_the_rest(self):
         self.set_evict(True)
