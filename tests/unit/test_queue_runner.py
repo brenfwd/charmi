@@ -264,8 +264,7 @@ class QueueRepo:
         self.commit("master", GOLDENS, "base goldens\n", branch_from=None)
         git(self.main, "push", "-q", "origin", "master")
         env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue"),
-                                           "CHARMI_SOURCE_ROOT": self.top,
-                                           "CHARMI_BASE_RESULTS": os.path.join(self.top, "base-results")})
+                                           "CHARMI_SOURCE_ROOT": self.top})
         env.start()
         self.addCleanup(env.stop)
         for name, value in (("ROOT", self.main), ("after_landing", lambda main: None)):

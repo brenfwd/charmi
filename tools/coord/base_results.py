@@ -16,12 +16,12 @@ import json
 import os
 
 WHOLE = "*"  # `failing` entry for a stage that failed without naming an item
-DEFAULT_DIR = "~/.cache/charmi-tmp/base-results"
+QUEUE_DIR = "~/.local/share/charmi-coord/queue"  # queue_runner.queue_dir(): base-results is a directory of it
 KEEP = 200  # files kept (newest first)
 
 
 def results_dir() -> str:
-    return os.path.expanduser(os.environ.get("CHARMI_BASE_RESULTS") or DEFAULT_DIR)
+    return os.path.join(os.path.expanduser(os.environ.get("CHARMI_QUEUE_DIR") or QUEUE_DIR), "base-results")
 
 
 def path_of(sha: str, directory: str | None = None) -> str:

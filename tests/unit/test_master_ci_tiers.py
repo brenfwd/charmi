@@ -46,6 +46,9 @@ class JudgeTest(unittest.TestCase):
         self.assertNotIn("corpus", j.finished)  # a timeout says nothing about the code: not recorded
         self.assertEqual(j.finished["bootstrap"], [])
 
+    def test_a_head_build_out_of_time_is_infra_not_red(self):  # 9f9c5ec0c: 3983 s at load 65
+        self.assertEqual(mcv.judge([part("build", 124)]).line(SHA), f"{SHA} INFRA charmc-build")
+
     def test_a_bootstrap_timeout_is_infra(self):
         self.assertEqual(mcv.judge([part("bootstrap", 124)]).line(SHA), f"{SHA} INFRA bootstrap")
 
@@ -79,31 +82,31 @@ class BaseResultsTest(unittest.TestCase):
         self.dir = tmp.name
 
     def stages(self):
-        return base_results.load(SHA, self.dir)
+        return base_results.load(SHA, os.path.join(self.dir, "base-results"))
 
     def test_a_whole_run_answers_every_item(self):
-        base_results.record(SHA, "bootstrap", ["run/a.charmi"], whole=True, directory=self.dir)
+        base_results.record(SHA, "bootstrap", ["run/a.charmi"], whole=True, directory=os.path.join(self.dir, "base-results"))
         self.assertEqual(base_results.lookup(self.stages(), "bootstrap", {"run/a.charmi", "run/b.charmi"}),
                          (True, frozenset({"run/a.charmi"})))
         self.assertEqual(base_results.lookup(self.stages(), "bootstrap", {"run/b.charmi"}), (False, frozenset()))
         self.assertIsNone(base_results.lookup(self.stages(), "smoke", {"x"}))
 
     def test_a_stage_failed_as_a_whole_fails_every_item(self):
-        base_results.record(SHA, "charmc-build", [base_results.WHOLE], whole=True, directory=self.dir)
+        base_results.record(SHA, "charmc-build", [base_results.WHOLE], whole=True, directory=os.path.join(self.dir, "base-results"))
         self.assertEqual(base_results.lookup(self.stages(), "charmc-build", {"q"}), (True, frozenset({"q"})))
 
     def test_a_partial_probe_knows_only_what_it_ran(self):
-        base_results.record(SHA, "spot", [], checked=["t1"], directory=self.dir)
+        base_results.record(SHA, "spot", [], checked=["t1"], directory=os.path.join(self.dir, "base-results"))
         self.assertEqual(base_results.lookup(self.stages(), "spot", {"t1"}), (False, frozenset()))
         self.assertIsNone(base_results.lookup(self.stages(), "spot", {"t1", "t2"}))
-        base_results.record(SHA, "spot", ["t2"], checked=["t2"], directory=self.dir)  # the second writer merges
+        base_results.record(SHA, "spot", ["t2"], checked=["t2"], directory=os.path.join(self.dir, "base-results"))  # the second writer merges
         self.assertEqual(base_results.lookup(self.stages(), "spot", {"t1", "t2"}), (True, frozenset({"t2"})))
 
     def test_the_cli_records_and_lists_the_failing_items(self):
         with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
             f.write(CORPUS_RED)
         self.addCleanup(os.remove, f.name)
-        env = {**os.environ, "CHARMI_BASE_RESULTS": self.dir}
+        env = {**os.environ, "CHARMI_QUEUE_DIR": self.dir}
         run = lambda *a: subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "coord", "master_ci_verdict.py"), *a],
                                         env=env, capture_output=True, text=True, timeout=60, check=True).stdout
         self.assertEqual(run("judge", SHA, "--record", f"ci:1:{f.name}:corpus").strip(), f"{SHA} RED corpus")
@@ -116,7 +119,7 @@ class QueueReadsTheCacheTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        for patch in (mock.patch.dict(os.environ, {"CHARMI_BASE_RESULTS": tmp.name}),
+        for patch in (mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": tmp.name}),
                       mock.patch.object(qr, "rev", lambda worktree, ref: SHA), mock.patch.object(qr, "log", lambda line: None)):
             patch.start()
             self.addCleanup(patch.stop)
