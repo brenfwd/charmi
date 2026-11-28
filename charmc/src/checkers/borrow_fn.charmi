@@ -72,11 +72,13 @@ import middle.cir.Proj
 import middle.cir.Range
 import middle.cir.Rvalue
 import sema.types
+import sema.types.StructField
 import sema.types.Ty
 import sema.types.Types
 import sema.types_kind.contains_ref
 import std.collections.List
 import std.collections.Map
+import std.collections.Set
 import std.collections.TypedArena
 import std.heap
 import std.mem
@@ -499,7 +501,7 @@ pub const Fc = linear struct {
     pub mut loans: TypedArena(Loan, LoanId),
     /// `(block, inst index)` -> loan id.
     pub mut loan_at: Map((cir.BlockId, u32), LoanId),
-    pub mut local_ref: Map(u32, u32),
+    pub mut local_ref: Set(u32),
     /// Sorted `(local << 32) | loan`: loans on places through `local`.
     pub mut deref_loans: List(u64),
     pub mut reported: List(ReportKey),
@@ -570,7 +572,7 @@ pub const Fc = linear struct {
             kept: List(Kept).init(alloc),
             loans: TypedArena(Loan, LoanId).init(alloc),
             loan_at: Map((cir.BlockId, u32), LoanId).init(alloc),
-            local_ref: Map(u32, u32).init(alloc),
+            local_ref: Set(u32).init(alloc),
             deref_loans: List(u64).init(alloc),
             reported: List(ReportKey).init(alloc),
             thread_refused: List(u32).init(alloc),
@@ -911,10 +913,7 @@ fn collect_local_refs_in(
         }
     }
     for loc in ok.as_slice() {
-        let di = *(run_of(&by_loc, deps_range(&dstart, loc)).get(0) ?? continue)
-        let d = *deps.get(di as usize)?
-        let first = if d.src < 0 { -1 - d.src } else { d.src }
-        if k.local_ref.insert(loc, first.truncate(u32)) is Err(_) {
+        if k.local_ref.insert(loc) is Err(_) {
             return Err(Abort.Internal)
         }
     }
@@ -1024,17 +1023,7 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
     collect_local_refs(k, c)?
     for pid in c.params(&k.f) {
         let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
-        if contains_ref(ts, pty)? {
-            let lid = k.loans.next_id()?
-            let p = Place { local: borrow.SINK_LOCAL, proj: cir.EMPTY }
-            k.loans.push(Loan.new(lid, p, true, None, false, NONE, pid))?
-            if k.ext_loan.insert(pid, lid) is Err(_) {
-                return Err(Abort.Internal)
-            }
-            // Its contents pseudo-loan, right after it (`contents_loan`).
-            let cid = k.loans.next_id()?
-            k.loans.push(Loan.contents_of(cid, pid))?
-        }
+        if contains_ref(ts, pty)? { push_param_loans(k, c, ts, pid)? }
     }
     var oi: usize = 0
     while oi < k.order.len() {
@@ -1043,29 +1032,121 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
         let b = block_of(k, c, bid)?
         var i: u32 = 0
         for inst in c.inst_list(&b) {
-            if inst is Inst.Assign(a) {
-                if a.value is Rvalue.Ref(r) {
-                    let two_phase = reserves(&a)
-                    let origin = if two_phase { a.dest.local.raw() } else { NONE }
-                    let lid = k.loans.next_id()?
-                    k.loans.push(Loan.new(lid, r.place, r.mut_, a.span, two_phase, origin, NONE))?
-                    let key = (bid, i)
-                    if k.loan_at.insert(key, lid) is Err(_) {
-                        return Err(Abort.Internal)
-                    }
-                    if c.has_deref(r.place) {
-                        let dk = hkey(holder(r.place.local), lid)
-                        let at = lower64(&k.deref_loans, dk)
-                        if k.deref_loans.insert(at, dk) is Err(_) {
-                            return Err(Abort.Internal)
-                        }
-                    }
-                }
+            if inst is Inst.Assign(a) and a.value is Rvalue.Ref(r) {
+                push_ref_loan(k, c, bid, i, &a, r)?
             }
             i +%= 1
         }
     }
     Ok()
+}
+
+/// The loans of a reference-carrying parameter: its EXTERNAL loan, then its contents pseudo-loan
+/// (`contents_loan`), then a loan per capture of a closure body's environment (`capture_loan`).
+fn push_param_loans(k: &mut Fc, c: &Cir, ts: &mut Types, pid: u32) Abort!void {
+    let lid = k.loans.next_id()?
+    let p = Place { local: borrow.SINK_LOCAL, proj: cir.EMPTY }
+    k.loans.push(Loan.new(lid, p, true, None, false, NONE, pid))?
+    if k.ext_loan.insert(pid, lid) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    let cid = k.loans.next_id()?
+    k.loans.push(Loan.contents_of(cid, pid))?
+    let captures = env_struct(k, c, ts, pid)? ?? return Ok()
+    let n = match ts.struct_of(captures) {
+        Some(st) => st.fields.len(),
+        None => 0,
+    }
+    for i in 0..n {
+        let fid = k.loans.next_id()?
+        k.loans.push(Loan.capture_of(fid, pid, i.truncate(u32)))?
+    }
+    Ok()
+}
+
+/// The loan of the borrow `r` made by instruction `i` of block `bid` (assignment `a`).
+fn push_ref_loan(
+    k: &mut Fc,
+    c: &Cir,
+    bid: cir.BlockId,
+    i: u32,
+    a: &cir.Assign,
+    r: cir.Ref,
+) Abort!void {
+    let two_phase = reserves(a)
+    let origin = if two_phase { a.dest.local.raw() } else { NONE }
+    let lid = k.loans.next_id()?
+    k.loans.push(Loan.new(lid, r.place, r.mut_, a.span, two_phase, origin, NONE))?
+    if k.loan_at.insert((bid, i), lid) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    if c.has_deref(r.place) {
+        let dk = hkey(holder(r.place.local), lid)
+        let at = lower64(&k.deref_loans, dk)
+        if k.deref_loans.insert(at, dk) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    Ok()
+}
+
+/// The closure struct of parameter `pid` when it is a closure body's environment (parameter 0: the closure, or a
+/// reference to it), else None.
+fn env_struct(k: &Fc, c: &Cir, ts: &mut Types, pid: u32) Abort!?TypeId {
+    if *(c.params(&k.f).get(0) ?? return Ok(None)) != pid { return Ok(None) }
+    let ty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
+    let t = match ts.kind(ty) {
+        Ty.Ref(r) => r.to,
+        _ => ty,
+    }
+    Ok(if is_closure(ts, t) { Some(t) } else { None })
+}
+
+/// Capture `field` of the environment parameter `pid` (`env_struct`): its name and type; None for
+/// `cir.NONE` (the whole environment).
+pub fn env_capture(
+    k: &Fc,
+    c: &Cir,
+    ts: &mut Types,
+    pid: cir.LocalId,
+    field: u32,
+) Abort!?StructField {
+    if field == NONE { return Ok(None) }
+    let t = env_struct(k, c, ts, pid.raw())? ?? return Ok(None)
+    let st = ts.struct_of(t) ?? return Ok(None)
+    Ok(
+        match st.fields.get(field as usize) {
+            Some(f) => Some(*f),
+            None => None,
+        },
+    )
+}
+
+/// The capture a read of `p` starts with when `p` is in a closure body's environment (`(*env).f..`, `env.f..`):
+/// its field index.
+fn env_field_of(k: &Fc, c: &Cir, ts: &mut Types, p: Place) Abort!?u32 {
+    if env_struct(k, c, ts, p.local.raw())?.is_none() { return Ok(None) }
+    let ps = c.proj_list(p)
+    var at: usize = 0
+    if ps.get(0) is Some(first) and *first is Proj.Deref { at = 1 }
+    let pr = *(ps.get(at) ?? return Ok(None))
+    Ok(
+        match pr {
+            Proj.Field(f) => Some(f.index),
+            _ => None,
+        },
+    )
+}
+
+/// The loan of capture `field` of the environment whose EXTERNAL pseudo-loan is `lid` (pushed after its contents
+/// loan by `collect_loans`), else None.
+fn capture_loan(k: &Fc, lid: LoanId, field: u32) Abort!?LoanId {
+    let l = loan(k, lid)?
+    if not l.external() or l.contents or l.param == NONE or l.field != NONE { return Ok(None) }
+    let at = LoanId.try_from(lid.raw() +% 2 +% field) ?? return Ok(None)
+    if (at.raw() as usize) >= k.loans.len() { return Ok(None) }
+    let cl = loan(k, at)?
+    Ok(if cl.param == l.param and cl.field == field { Some(at) } else { None })
 }
 
 // --- may-hold (forward) ----------------------------------------------------------
@@ -1108,6 +1189,13 @@ pub fn operand_loans(
     if not carries_loans(k, ts, ty)? { return Ok() }
     defer var hl = List(LoanId).init(k.alloc)
     held(h, holder(p.local), &mut hl)?
+    // A read of one capture of a closure body's environment holds that capture's loan, not the environment's.
+    if not k.summarizing and env_field_of(k, c, ts, p)? is Some(field) {
+        for i in 0..hl.len() {
+            let lid = *hl.get(i)?
+            if capture_loan(k, lid, field)? is Some(cl) { hl[i] = cl }
+        }
+    }
     if c.has_deref(p) and hl.len() > 0 and not reaches_raw(k, ts, ty)? {
         let res = pointees(k, ts, ty)?
         defer var seen = List(LoanId).init(k.alloc)

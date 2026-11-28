@@ -1,11 +1,15 @@
 // std.http.param: route path parameter storage, typed parsing (`Request.param_as`), and
 // structural detection of single-row containers (`OneRow`, `?T`) for `Response.json`.
 
+import std.collections.List
 import std.embed
+import std.fs.path.extension
 import std.http.parse
+import std.http.status
 import std.mem
 import std.meta.text
 import std.str
+import std.testing
 
 /// The most `{name}` segments a route can have.
 pub const MAX_PARAMS: usize = 8
@@ -60,18 +64,18 @@ pub(package) fn parse_as(comptime T: type, raw: []u8) ?T {
     }
 }
 
-/// True when `T` is a single-row container like `std.db.orm.OneRow(R)`: a linear struct holding one
-/// field with `get(&Self) ?&R`, `is_some`, `take` and no `to_json`.  Detected structurally so
-/// `std.http` does not import `std.db`.
+/// True when `T` is `std.db.orm.OneRow(R)` (or a compatible single-row container declaring
+/// `pub const ORM_ONE_ROW = true` alongside `get`, `is_some`, `is_none`, `take`).  Checked by
+/// marker so `std.http` does not import `std.db` and adding a field to `OneRow` cannot break it.
 pub(package) fn is_one_row(comptime T: type) bool {
     comptime if T.kind_of == .Struct {
         T.linear and
             not T.has("to_json") and
+            T.has("ORM_ONE_ROW") and
             T.has("get") and
             T.has("is_some") and
             T.has("is_none") and
-            T.has("take") and
-            T.fields.len == 0
+            T.has("take")
     } else {
         false
     }
@@ -86,14 +90,142 @@ pub(package) fn is_option(comptime T: type) bool {
     false
 }
 
-/// True when `e`'s ETag appears in an `If-None-Match` header list (or `*`).
-pub(package) fn etag_listed(e: &embed.Entry, list: []u8) bool {
+/// True when an `If-None-Match` header list names `etag` (quoted, as sent in `ETag`) or is `*`.
+/// Weak comparison: a `W/` prefix on a listed tag is ignored.
+pub fn tag_listed(list: []u8, etag: []u8) bool {
     var rest = list
     loop {
         let comma = mem.index_of(rest, b',')
-        let tag = parse.trim_ows(rest.slice(0, comma ?? rest.len) ?? "")
-        if tag == "*" or e.etag_matches(tag) { return true }
+        var t = parse.trim_ows(rest.slice(0, comma ?? rest.len) ?? "")
+        if mem.starts_with(u8, t, "W/") { t = t.slice(2, t.len) ?? "" }
+        if t == "*" or t == etag { return true }
         let Some(c) = comma else { return false }
         rest = rest.slice(c +% 1, rest.len) ?? ""
     }
+}
+
+/// True when `e`'s ETag appears in an `If-None-Match` header list (or `*`).
+pub(package) fn etag_listed(e: &embed.Entry, list: []u8) bool {
+    let quoted = e.etag()
+    tag_listed(list, &quoted)
+}
+
+/// Content types by extension, for embedded files.
+pub(package) fn content_type_of(path: []u8) []u8 {
+    match extension(path) ?? "" {
+        "html" => "text/html; charset=utf-8",
+        "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "txt" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Whether `name` is a framing header managed by the HTTP server (`Content-Length`,
+/// `Transfer-Encoding`, `Connection`).
+pub(package) fn reserved_field(name: []u8) bool {
+    parse.eq_ignore_case(name, "content-length") or
+        parse.eq_ignore_case(name, "transfer-encoding") or
+        parse.eq_ignore_case(name, "connection")
+}
+
+/// Whether the rendered `Name: value\r\n` lines `fields` carry a field called `name` (case-insensitive).
+pub(package) fn has_field(fields: []u8, name: []u8) bool {
+    var rest = fields
+    loop {
+        if rest.len == 0 { return false }
+        let eol = mem.index_of_slice(u8, rest, "\r\n") ?? rest.len
+        let line = rest.slice(0, eol) ?? ""
+        let colon = mem.index_of(line, b':') ?? line.len
+        if parse.eq_ignore_case(line.slice(0, colon) ?? "", name) { return true }
+        rest = rest.slice(eol +% 2, rest.len) ?? ""
+    }
+}
+
+/// Renders an HTTP/1.1 response head (status line, headers, nosniff default, framing) into `out`.
+pub(package) fn render_head_into(
+    out: &mut List(u8),
+    code: u16,
+    fields: []u8,
+    length: ?usize,
+    keep_alive: bool,
+) mem.AllocError!void {
+    out.extend_from_slice("HTTP/1.1 ")?
+    parse.push_decimal(out, code as usize)?
+    out.push(b' ')?
+    out.extend_from_slice(status.reason(code))?
+    out.extend_from_slice("\r\n")?
+    out.extend_from_slice(fields)?
+    if not has_field(fields, "x-content-type-options") {
+        out.extend_from_slice("X-Content-Type-Options: nosniff\r\n")?
+    }
+    let no_body = code < 200 or code == 204 or code == 304
+    if not no_body {
+        match length {
+            Some(n) => {
+                out.extend_from_slice("Content-Length: ")?
+                parse.push_decimal(out, n)?
+                out.extend_from_slice("\r\n")?
+            },
+            None => out.extend_from_slice("Transfer-Encoding: chunked\r\n")?,
+        }
+    }
+    if not keep_alive { out.extend_from_slice("Connection: close\r\n")? }
+    out.extend_from_slice("\r\n")
+}
+
+// Does `path` match `pattern`?  Fills `req`'s parameters on a match.
+pub(package) fn match_path(pattern: []u8, path: []u8, params: &mut Params) bool {
+    params.len = 0
+    var p = pattern
+    var s = path
+    loop {
+        if p.len == 0 { return s.len == 0 }
+        if s.len == 0 { return false }
+        // both start with '/'
+        if *(p.get(0) ?? &0) != b'/' or *(s.get(0) ?? &0) != b'/' { return false }
+        p = p.slice(1, p.len) ?? ""
+        s = s.slice(1, s.len) ?? ""
+        let pend = mem.index_of(p, b'/') ?? p.len
+        let seg = p.slice(0, pend) ?? ""
+        if seg.len >= 3 and *(seg.get(0) ?? &0) == b'{' and *(seg.get(1) ?? &0) == b'*' {
+            if not params.push(seg.slice(2, seg.len -% 1) ?? "", s) { return false }
+            return true
+        }
+        let send = mem.index_of(s, b'/') ?? s.len
+        let got = s.slice(0, send) ?? ""
+        if seg.len >= 2 and *(seg.get(0) ?? &0) == b'{' {
+            if got.len == 0 or not params.push(seg.slice(1, seg.len -% 1) ?? "", got) {
+                return false
+            }
+        } else if seg != got {
+            return false
+        }
+        p = p.slice(pend, p.len) ?? ""
+        s = s.slice(send, s.len) ?? ""
+    }
+}
+
+pub(package) fn method_matches(route_method: []u8, method: []u8) bool {
+    route_method == "*" or route_method == method or (route_method == "GET" and method == "HEAD")
+}
+
+test "tag_listed: lists, weak tags and star" {
+    testing.expect(tag_listed("\"a\", W/\"b\"", "\"b\""))?
+    testing.expect(tag_listed("*", "\"b\""))?
+    testing.expect(not tag_listed("\"a\"", "\"b\""))?
+    testing.expect(not tag_listed("", "\"b\""))?
 }

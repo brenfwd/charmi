@@ -240,7 +240,7 @@ class DebTest(PackageCase):
         root = self.project("deb", DEB_MANIFEST)
         r = self.package(root)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("note:", r.stderr, "every control field was given")
+        self.assertNotIn("Maintainer", r.stderr, "every control field was given")
         data = slurp(self.deb(root), "rb")
         members = ar_members(data)
         self.assertEqual([m[0] for m in members], ["debian-binary", "control.tar.gz", "data.tar.gz"])
@@ -913,6 +913,105 @@ class SecurityHardeningTest(PackageCase):
         with tar_of(ar_members(slurp(os.path.join(root, "target/package", DEB), "rb"))[2][1]) as t:
             m = t.getmember("./etc/greet/greet.env")
             self.assertEqual(m.mode, 0o600)
+
+
+def description_of(deb: str) -> str:
+    """The deb's `Description` field (synopsis and extended lines), by dpkg-deb's reading of it."""
+    out = subprocess.run(["dpkg-deb", "--field", deb, "Description"], capture_output=True, text=True, timeout=TIMEOUT)
+    return out.stdout
+
+
+@unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
+class LongDescriptionTest(PackageCase):
+    """The .deb's extended Description: `long-description`, else the program's `about.txt`, else the README."""
+
+    README = "# greet\n\n[![CI](x.svg)](ci)\n\nGreets **people** with [style](https://e.org).\n\n## Install\n\nno\n"
+
+    def deb(self, root: str) -> str:
+        return os.path.join(root, "target/package", DEB)
+
+    def test_long_description_from_the_manifest_override(self) -> None:
+        root = self.project("ovr", DEB_MANIFEST.replace("recommends", 'long-description = "Override.\\n\\nMore."\nrecommends'))
+        self.write(root, "README.md", self.README)
+        self.assertEqual(self.package(root).returncode, 0)
+        self.assertEqual(description_of(self.deb(root)), "Say hello to people\n Override.\n .\n More.\n")
+
+    def test_long_description_from_cli_doc(self) -> None:
+        root = self.project("about", DEB_MANIFEST)
+        self.write(root, "target/release/artifacts/share/doc/greet/about.txt", "Greets people.\nTwice.")
+        self.write(root, "README.md", self.README)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(description_of(self.deb(root)), "Say hello to people\n Greets people.\n Twice.\n")
+        listing = subprocess.run(["dpkg-deb", "--contents", self.deb(root)], capture_output=True, text=True).stdout
+        self.assertNotIn("share/doc/greet/about.txt", listing)
+        with tarfile.open(self.archive(root)) as t:
+            self.assertFalse([n for n in t.getnames() if n.endswith("/about.txt")])
+
+    def test_long_description_from_readme(self) -> None:
+        root = self.project("readme", DEB_MANIFEST)
+        self.write(root, "README.md", self.README)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(description_of(self.deb(root)), "Say hello to people\n Greets people with style.\n")
+        self.assertNotIn("extended description", r.stderr)
+
+    def test_long_description_none_notes(self) -> None:
+        root = self.project("none", DEB_MANIFEST)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("note: the .deb has no extended description: document the @cli.app struct or add a README",
+                      r.stderr)
+        self.assertEqual(description_of(self.deb(root)), "Say hello to people\n")
+
+    def test_a_long_synopsis_warns(self) -> None:
+        root = self.project("long", DEB_MANIFEST.replace("Say hello to people", "x" * 90))
+        r = self.package(root)
+        self.assertIn("`[package] description` is over 80 bytes", r.stderr)
+        self.assertIn("the long text comes from the @cli.app doc or README", r.stderr)
+
+    @staticmethod
+    def write(root: str, rel: str, text: str) -> None:
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+
+class ToolchainPinTest(PackageCase):
+    """A workspace `toolchain` pin that is not this charmi: an error for `package`, a warning for `build`."""
+
+    PIN = 'toolchain = "deadbeefcafe"\n'
+
+    def test_mismatch_fails_package_with_help(self) -> None:
+        root = self.project("pin", MANIFEST + self.PIN)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("error: this workspace pins toolchain deadbeefcafe but charmi is ", r.stderr)
+        self.assertIn("switch to that build", r.stderr)
+        self.assertIn("charmi toolchain pin", r.stderr)
+        self.assertIn("--allow-toolchain-mismatch", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(root, "target/package")))
+
+    def test_the_flag_allows_it(self) -> None:
+        root = self.project("pinok", MANIFEST + self.PIN)
+        r = self.package(root, "--allow-toolchain-mismatch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("note: this workspace pins toolchain deadbeefcafe", r.stderr)
+        self.assertTrue(os.path.exists(self.archive(root)))
+
+    def test_build_still_only_warns(self) -> None:
+        root = self.project("pinbuild", MANIFEST + self.PIN)
+        os.makedirs(os.path.join(root, "src"))
+        self.write_main(root)
+        r = subprocess.run([*_compiler.command(), "check"], cwd=root, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: this workspace pins toolchain deadbeefcafe", r.stderr)
+
+    @staticmethod
+    def write_main(root: str) -> None:
+        with open(os.path.join(root, "src", "main.charmi"), "w") as f:
+            f.write("pub fn main(env: Env) !void {\n    env.finish()\n    Ok()\n}\n")
 
 
 if __name__ == "__main__":
