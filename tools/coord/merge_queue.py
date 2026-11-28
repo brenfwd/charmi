@@ -238,7 +238,9 @@ def isolate_culprit(root: str, base_ref: str, lanes: list[str], gate_cmd: str = 
     return lanes[lo - 1]
 
 
-QUEUE_COMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
+# Every ./x queue subcommand word (tests/unit/test_queue_runner.py: equal to queue_runner.SUBCOMMANDS).  A word missing
+# here fell through to the lane-merging CLI below and merged the lane in the cwd (evict, 2026-11-27).
+QUEUE_COMMANDS = ("add", "run", "list", "rm", "remove", "edit", "restart", "status", "stats", "promote", "evict")
 
 
 def main(argv: list[str]) -> int:
@@ -262,9 +264,10 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
 
     root = args.root
-    if not root:
-        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-        root = p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else DEFAULT_ROOT
+    if not root:  # never the cwd's checkout: this resets it hard and merges into it
+        print("queue: the lane-merging CLI needs --root DIR, a clean integration worktree (did you mean `./x queue "
+              "add|rm|evict|list ...`?)", file=sys.stderr)
+        return 2
 
     dirty = _git(root, "status", "--porcelain", "--untracked-files=no").stdout.strip()
     if dirty:

@@ -19,6 +19,7 @@ const PORTS = StaticMap([]u8, u16).init(&[("http", 80), ("https", 443), ("ssh", 
 const MIME = static_map(&[("html", "text/html"), ("css", "text/css")])
 // Once one entry names the enum, the others write `.Green`.
 const Light = enum { Red, Amber, Green }
+const Person = struct { pub name: []u8, pub age: u32 }
 const WAIT_SECONDS = static_map(&[(Light.Red, 30), (.Amber, 3), (.Green, 0)])
 
 // Takes any run of `u32`s: an array, a slice of one, or a `List(u32)`.
@@ -66,6 +67,15 @@ pub fn main(env: Env) !void {
     q.push_front(0)?
     out.println("deque front {}", q.pop_front() ?? 99)?
 
+    // A field name (`.age`) instead of a closure; a typo is an error at the `.age` token.
+    defer var people = List(Person).init(alloc)
+    people.push(Person { name: "bob", age: 30 })?
+    people.push(Person { name: "amy", age: 25 })?
+    people.sort_on(.age)?
+    if people.max_by(.age) is Some(old) and people.first() is Some(young) {
+        out.println("oldest {}, first {}", old.name, young.name)?
+    }
+
     out.println(
         "static: https = {}, has ftp = {}, css is {}",
         PORTS.get("https") ?? 0,
@@ -86,6 +96,7 @@ map: 3 keys, a = 3
 after remove: has a = false
 set: 3 distinct, has 2 = true
 deque front 0
+oldest bob, first amy
 static: https = 443, has ftp = false, css is text/css
 wait at amber: 3 s
 ```
@@ -99,6 +110,9 @@ wait at amber: 3 s
   not keys.
 - Iterate with `for x in xs` (a `Map`, `Set` or `Deque` calls its `iter()` for you; `for x in &mut xs` calls
   `iter_mut()`), or call `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()` yourself.
+- `sort_on(.age)`, `min_by(.age)`, `max_by(.age)`, `index_by(.id)` and `group_by(.city)` take a field name where
+  you would write a closure `fn (p) { p.age }`; the field must be `pub`, and an unknown or unorderable one is an
+  error at the `.age` token.
 - `StaticMap(K, V).init(&[..])` builds a read-only table at compile time; a key given twice is a compile error at
   the second entry.
   `static_map(&[..])` takes `K` and `V` from the entries: a string literal is `[]u8`, an integer literal `i32` unless

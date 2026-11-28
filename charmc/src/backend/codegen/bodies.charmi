@@ -285,22 +285,90 @@ pub fn function_gen(
     r
 }
 
+/// Copies each parameter into its home; the copies carry no source location.
+fn copy_params_home(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    f: &cir.Function,
+) Abort!void {
+    // The parameters' copies into their homes carry no location, as clang's: the
+    // prologue ends after them, so a breakpoint on the function sees its arguments.
+    let entry_dbg = fg.b.dbg
+    fg.b.dbg = llvmir.NONE
+    var k: u32 = if fg.sret { 1 } else { 0 }
+    for lid in c.params(f) {
+        let loc = local_of(c, f, lid)?
+        if is_novalue(loc.ty) { continue }
+        let arg = g.m.arg(fg.llfn, k)?
+        let slot = *fg.allocas.get(lid as usize)?
+        // A parameter whose home is the caller's memory (`param_homes`) needs no copy.
+        if slot != arg {
+            if by_pointer(ts, loc.ty)? {
+                copy_memory(g, ts, fg, slot, arg, loc.ty, false)?
+            } else {
+                store(g, fg, arg, slot, None)?
+            }
+        }
+        k +%= 1
+    }
+    fg.b.dbg = entry_dbg
+    Ok()
+}
+
+/// Emits the instructions and terminator of every reachable block.
+fn emit_blocks(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    f: &cir.Function,
+    reach: &List(cir.BlockId),
+) Abort!void {
+    for bid in reach.as_slice() {
+        let bb = *c.block(f, bid)?
+        let blk = *fg.blocks.get(&bb.id)?
+        g.m.position_at_end(&mut fg.b, blk)?
+        insts(g, c, ts, fg, c.inst_list(&bb))?
+        if bb.term is Some(t) {
+            set_location(g, fg, term_span(&t))?
+        }
+        term(g, c, ts, fg, &bb)?
+    }
+    Ok()
+}
+
+/// One LLVM block, `bbN`, per reachable CIR block.
+fn create_blocks(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fg: &mut Fg,
+    f: &cir.Function,
+    reach: &List(cir.BlockId),
+) Abort!void {
+    defer var nm = List(u8).init(ts.alloc)
+    var buf: [20]u8 = [0u8] ** 20
+    for bid in reach.as_slice() {
+        nm.clear()
+        nm.extend_from_slice("bb")?
+        let bb = *c.block(f, bid)?
+        nm.extend_from_slice(fmt_u64(&mut buf, bb.id as u64))?
+        let blk = g.m.append_block(fg.llfn, &nm)?
+        fg.blocks.insert(bb.id, blk)?
+    }
+    Ok()
+}
+
 pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!void {
     let f = fg.f
     let entry = g.m.append_block(fg.llfn, "entry")?
     fg.entry = entry
     defer var reach = List(cir.BlockId).init(ts.alloc)
     c.reachable_blocks(&f, &mut reach)?
+    create_blocks(g, c, ts, fg, &f, &reach)?
     errdefer var nm = List(u8).init(ts.alloc)
-    var buf: [20]u8 = [0u8] ** 20
-    for bid in reach.as_slice() {
-        nm.clear()
-        nm.extend_from_slice("bb")?
-        let bb = *c.block(&f, bid)?
-        nm.extend_from_slice(fmt_u64(&mut buf, bb.id as u64))?
-        let blk = g.m.append_block(fg.llfn, &nm)?
-        fg.blocks.insert(bb.id, blk)?
-    }
     g.m.position_at_end(&mut fg.b, entry)?
     if g.has_dbg {
         let internal = is_internal(g, fg.llfn)?
@@ -343,35 +411,11 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
             fg.allocas.as_slice(),
         )?
     }
-    var k: u32 = if fg.sret { 1 } else { 0 }
-    for lid in c.params(&f) {
-        let loc = local_of(c, &f, lid)?
-        if is_novalue(loc.ty) { continue }
-        let arg = g.m.arg(fg.llfn, k)?
-        let slot = *fg.allocas.get(lid as usize)?
-        // A parameter whose home is the caller's memory (`param_homes`) needs no copy.
-        if slot != arg {
-            if by_pointer(ts, loc.ty)? {
-                copy_memory(g, ts, fg, slot, arg, loc.ty, false)?
-            } else {
-                store(g, fg, arg, slot, None)?
-            }
-        }
-        k +%= 1
-    }
+    copy_params_home(g, c, ts, fg, &f)?
     let eb = *c.entry(&f)?
     let target = *fg.blocks.get(&eb.id)?
     let _ = g.m.branch(&mut fg.b, target)?
-    for bid in reach.as_slice() {
-        let bb = *c.block(&f, bid)?
-        let blk = *fg.blocks.get(&bb.id)?
-        g.m.position_at_end(&mut fg.b, blk)?
-        insts(g, c, ts, fg, c.inst_list(&bb))?
-        if bb.term is Some(t) {
-            set_location(g, fg, term_span(&t))?
-        }
-        term(g, c, ts, fg, &bb)?
-    }
+    emit_blocks(g, c, ts, fg, &f, &reach)?
     Ok()
 }
 
