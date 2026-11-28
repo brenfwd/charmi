@@ -411,15 +411,31 @@ MASTER_CI_T2_MAX_AGE=${MASTER_CI_T2_MAX_AGE:-10800}
 VERDICT="python3 -I tools/coord/master_ci_verdict.py"
 HALF_JOBS=$(( (CHARMI_CI_JOBS + 1) / 2 ))
 
+# The timeout of a T1 part is twice the median of its last 5 passing runs (`$O/t1-times`; at least the constant above,
+# at most 3x it); the second try, at half the jobs, gets double.  Bootstrap and the corpus run one after the other when
+# the load is above the job count (two at once, each at full jobs, timed out twice at load ~50: 2026-11-28).
+T1_TIMES=$O/t1-times
+T1_SCALE=1
+# timed_part NAME SECONDS_DEFAULT CMD...: CMD under its budget; a pass is recorded in T1_TIMES.
+timed_part() {
+    local name=$1 default=$2 t0 rc budget
+    shift 2
+    budget=$(( $($VERDICT budget "$T1_TIMES" "$name" "$default") * T1_SCALE ))
+    t0=$(date +%s)
+    timeout "$budget" "$@"
+    rc=$?
+    [ $rc -ne 0 ] || $VERDICT time "$T1_TIMES" "$name" $(( $(date +%s) - t0 ))
+    return $rc
+}
 # bootstrap_run JOBS: T1's `ci.sh --bootstrap`.
 bootstrap_run() {
     # shellcheck disable=SC2086
-    CHARMI_CI_JOBS=$1 CHARMI_TEST_JOBS=$1 $SCOPE timeout $MASTER_CI_T1_TIMEOUT ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1
+    CHARMI_CI_JOBS=$1 CHARMI_TEST_JOBS=$1 timed_part bootstrap $MASTER_CI_T1_TIMEOUT $SCOPE ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1
 }
 # t1_run JOBS: T1's ci.sh stages.
 t1_run() {
     # shellcheck disable=SC2086
-    CHARMI_CI_JOBS=$1 $SCOPE timeout $MASTER_CI_T1_TIMEOUT ./ci.sh --no-preflight --only=$T1_STAGES > "$O/$sha.main.log" 2>&1
+    CHARMI_CI_JOBS=$1 timed_part ci $MASTER_CI_T1_TIMEOUT $SCOPE ./ci.sh --no-preflight --only=$T1_STAGES > "$O/$sha.main.log" 2>&1
 }
 # t2_run JOBS: T2, which also publishes the IR keys (cross, static) for later --affected runs.
 t2_run() {
@@ -430,7 +446,11 @@ t2_run() {
 again_if_late() {
     [ "$2" -eq 124 ] || return "$2"
     echo "master-ci: $sha $1 ran out of time at load $(cut -d' ' -f1 /proc/loadavg); once more at $HALF_JOBS jobs"
+    T1_SCALE=2
     "$3" "$HALF_JOBS"
+    local rc=$?
+    T1_SCALE=1
+    return $rc
 }
 # t2_due: T2 runs on this master unless a newer one waits for its T1 and the last T2 verdict is recent (coalescing:
 # the newest trunk is tested first, but T2 is never starved for more than MASTER_CI_T2_MAX_AGE seconds).
@@ -482,12 +502,20 @@ else
     take_slots run
     rm -f "$O/wanted"
     echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
-    bootstrap_run "$CHARMI_CI_JOBS" &
-    bpid=$!
-    t1_run "$CHARMI_CI_JOBS"
-    a=$?
-    wait $bpid
-    b=$?
+    if $VERDICT serial "$(cut -d' ' -f1 /proc/loadavg)" "$CHARMI_CI_JOBS"; then
+        echo "master-ci: $sha load above $CHARMI_CI_JOBS: bootstrap, then the corpus"
+        bootstrap_run "$CHARMI_CI_JOBS"
+        b=$?
+        t1_run "$CHARMI_CI_JOBS"
+        a=$?
+    else
+        bootstrap_run "$CHARMI_CI_JOBS" &
+        bpid=$!
+        t1_run "$CHARMI_CI_JOBS"
+        a=$?
+        wait $bpid
+        b=$?
+    fi
     again_if_late bootstrap "$b" bootstrap_run; b=$?
     again_if_late "T1 ci.sh" "$a" t1_run; a=$?
     audit=0
