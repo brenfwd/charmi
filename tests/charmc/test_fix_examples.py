@@ -12,7 +12,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from fix_harness import check_example, check_fixtures, expect_rewrite, list_examples  # noqa: E402
+from fix_harness import REJECTED_BEFORE, check_example, check_fixtures, expect_rewrite, list_examples  # noqa: E402
 from test_fmt_charmc import ROOT, Tmp  # noqa: E402
 
 PLUGIN_DIR = os.path.join(ROOT, "tests", "fix_harness")
@@ -38,7 +38,7 @@ class BuiltinExamples(Tmp):
     def test_examples(self) -> None:
         for e in list_examples([BUILTIN], self.dir):
             with self.subTest(rule=e.rule):
-                expect_rewrite(self, builtin_args(e.rule), e.before, e.after)
+                expect_rewrite(self, builtin_args(e.rule), e.before, e.after, REJECTED_BEFORE.get(e.rule))
 
 
 class PluginExamples(Tmp):
