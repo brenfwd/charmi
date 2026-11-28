@@ -1,0 +1,92 @@
+// Item 10: comptime validated `SocketAddr.lit` / `Ipv4Addr.lit` / `Ipv6Addr.lit`,
+// `UdpSocket.recv_from_timeout` (off-fiber and on-fiber), and `List(u8).push_be` + `math.load_be`.
+// expect-output:
+// ok
+import std.collections.List
+import std.env.Env
+import std.fiber
+import std.io.IoError
+import std.math
+import std.net.Ipv4Addr
+import std.net.Ipv6Addr
+import std.net.SocketAddr
+import std.net.UdpSocket
+import std.time.Duration
+
+const MDNS_GROUP: SocketAddr = SocketAddr.lit("224.0.0.251:5353")
+const LOOPBACK_V4: SocketAddr = SocketAddr.lit("127.0.0.1:0")
+const LOOPBACK_V6: SocketAddr = SocketAddr.lit("[::1]:5353")
+const IP4: Ipv4Addr = Ipv4Addr.lit("127.0.0.1")
+const IP6: Ipv6Addr = Ipv6Addr.lit("::1")
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    if MDNS_GROUP.port() != 5353 or not LOOPBACK_V4.is_loopback() or not LOOPBACK_V6.is_loopback() {
+        env.println("fail: lit")
+        return Ok()
+    }
+    if not IP4.is_loopback() or not IP6.is_loopback() {
+        env.println("fail: ip_lit")
+        return Ok()
+    }
+
+    // 1. Off-fiber: recv_from_timeout times out with Ok(None) when nothing arrives,
+    //    and receives a datagram when sent.
+    var rx = UdpSocket.bind(env.net(), LOOPBACK_V4)?
+    defer rx.close()
+    let rx_addr = rx.local_addr()?
+    var buf: [64]u8 = [0u8] ** 64
+
+    let timed_out = rx.recv_from_timeout(&mut buf, Duration.ZERO)?
+    if timed_out is Some(_) {
+        env.println("fail: timeout")
+        return Ok()
+    }
+
+    var tx = UdpSocket.bind(env.net(), LOOPBACK_V4)?
+    defer tx.close()
+    _ = tx.send_to("ping", rx_addr)?
+    let (n, from) = rx.recv_from_timeout(&mut buf, Duration.from_secs(5))? ?? {
+        env.println("fail: no datagram")
+        return Ok()
+    }
+    if n != 4 or buf.slice(0, n) != Some("ping") or not from.is_loopback() {
+        env.println("fail: off-fiber recv")
+        return Ok()
+    }
+
+    // 2. On-fiber: recv_from_timeout parks the fiber until another fiber sends a datagram.
+    let sched = fiber.Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    let h_recv = sched.spawn_or_defer(131072, fn |&mut rx| () bool {
+        var b: [64]u8 = [0u8] ** 64
+        match rx.recv_from_timeout(&mut b, Duration.from_secs(5)) {
+            Ok(Some((got, _))) => got == 5 and b.slice(0, got) == Some("fiber"),
+            _ => false,
+        }
+    })
+    let h_send = sched.spawn_or_defer(131072, fn |&mut tx, rx_addr| () bool {
+        fiber.yield_now()
+        tx.send_to("fiber", rx_addr).is_ok()
+    })
+    let ok_recv = h_recv.join()
+    let ok_send = h_send.join()
+    if not ok_recv or not ok_send {
+        env.println("fail: on-fiber recv")
+        return Ok()
+    }
+
+    // 3. Endian helpers: List.push_be / push_le and math.load_be / load_le
+    var framed = List(u8).init(env.allocator())
+    defer framed.deinit()
+    framed.push_be(u16, 0x1234)?
+    framed.push_le(u32, 0x01020304)?
+    if math.load_be(u16, framed.as_slice(), 0) != Some(0x1234) or
+        math.load_le(u32, framed.as_slice(), 2) != Some(0x01020304) {
+        env.println("fail: endian")
+        return Ok()
+    }
+
+    env.println("ok")
+    Ok()
+}

@@ -68,9 +68,10 @@ COMMANDS = (
     Command("gate", "gate [smoke|full|co]", "Run pre-merge gate (two 8G scopes: affected CI + bootstrap)", COORD, "coord"),
     Command("land", "land [auto|smoke|full]", f"Gate and push to {ORIGIN_TRUNK} with optimistic rebase retry", COORD,
             "coord"),
-    Command("queue", "queue add LANE [--tests T] [--priority] | list | stats | run | rm | edit LANE --tests T | restart | status",
+    Command("queue", "queue add LANE [--tests T] [--priority] | list | stats | promote CAT | run | rm|remove LANE | evict LANE [--reason R] | edit LANE --tests T | restart | status",
             "The landing queue: a done lane is added; a fast one (nothing charmc compiles) lands alone after preflight\n"
-            "and its tests, a gated one in a batch of up to 4 after the full gate; a red or conflict -> needs-author", COORD, "coord"),
+            "and its tests, an optimistic one (diagnostics/lsp/fmt/tools/cli charmc code) also after the affected quick\n"
+            "tier, a gated one in a batch of up to 4 after the full gate; a red or conflict -> needs-author", COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
     Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",

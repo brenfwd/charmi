@@ -19,8 +19,11 @@ import std.heap
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
+import std.process
+import std.sync.actor
 import std.sync.cancel
 import std.sync.channels
+import std.sync.channels.SelectArm
 import std.sync.channels.recv_on
 import std.sync.owned
 import std.sync.wait
@@ -34,6 +37,20 @@ import std.sys
 import std.testing
 import std.time.Duration
 import std.time.Instant
+
+/// The most handles a refcount may reach: half the range, so a leaked-handle loop is caught long before the count
+/// wraps to zero (as Rust's `Arc`).
+pub(package) const MAX_REFCOUNT: usize = (0usize -% 1) >> 1
+
+/// Whether a count that was `prev` before an increment is past `MAX_REFCOUNT`.
+pub(package) fn refcount_overflows(prev: usize) bool { prev > MAX_REFCOUNT }
+
+/// Checks the count an increment (`fetch_add(1, .Relaxed)`) returned: aborts the process when it is past
+/// `MAX_REFCOUNT`, since a wrapped count would free a block still in use.
+pub(package) fn refcount_guard(prev: usize) void {
+    // SAFETY: a wrapped count would free a block still in use, so skipping cleanup is the lesser harm.
+    if refcount_overflows(prev) { unsafe { process.abort() } }
+}
 
 /// A channel of room for `cap` values as an owned pair, the usual start:
 ///
@@ -123,22 +140,12 @@ pub const RecvError = channels.RecvError
 /// out.  `Send` / `Sync` iff `T` is `Send`.
 pub fn Channel(comptime T: type) type { channels.Channel(T) }
 
-/// One `select` statement while it runs (the compiler writes these calls;
-/// decision select-runtime).  Each round tries every arm once without
-/// waiting, in a random order (`select biased`: the written order); when
-/// none can go it lists a waiter on every arm's channel (`SelectArm`),
-/// waits until a waker chooses one arm or the timer is due, takes every
-/// waiter out again and runs the chosen arm's operation.  `turn()` says
-/// which arm to try next; the arms' own count means "none: the `else` or
-/// timer arm now".  Timers run on the clock the code waits by (a fiber's
-/// scheduler clock, a test's manual clock included).
-pub const Select = channels.Select
+/// One value `S` owned by a fiber of a `fiber.scope`, reached by sending it closures that run one at a time
+/// (`std.sync.actor`): `call` for a result, `send` fire-and-forget, `stop()` for the state back.
+pub fn Actor(comptime S: type) type { actor.Actor(S) }
 
-/// One channel arm of a running `select` (`rx.select_arm()`; the compiler
-/// writes these calls): the channel, evaluated once, and the waiter its
-/// select lists on it.  It holds the channel by address, so the arms'
-/// bodies may use (or close) the handle it came from.
-pub fn SelectArm(comptime T: type) type { channels.SelectArm(T) }
+/// A copyable view of an `Actor(S)` for other fibers (`Actor.handle()`).
+pub fn ActorRef(comptime S: type) type { actor.Ref(S) }
 
 /// The latest value of a copyable `T` that any number of fibers and threads wait on for a change
 /// (`std.sync.watch`): `set` wakes every waiter, and changes a busy waiter missed reach it as one.
@@ -146,9 +153,6 @@ pub fn Watch(comptime T: type) type { watch.Watch(T) }
 
 /// A waiting view of a `Watch(T)` (`w.subscribe()`): `recv`, `recv_timeout`, `for v in &mut sub`, a `select` arm.
 pub fn Watcher(comptime T: type) type { watch.Watcher(T) }
-
-/// One watch arm of a running `select` (the compiler writes the calls).
-pub fn WatchArm(comptime T: type) type { watch.WatchArm(T) }
 
 /// A broadcast with no value: `notify()` wakes every waiter (`subscribe()`).
 pub const Notify = watch.Notify
@@ -190,7 +194,7 @@ pub fn Sender(comptime T: type) type {
         pub fn seal(self: &Self) void { self.ch.seal() }
 
         /// A `select`'s arm on this sender (the compiler writes the call).
-        pub fn select_arm(self: &Self) SelectArm(T) { SelectArm(T).of(Some(self.ch)) }
+        pub(package) fn select_arm(self: &Self) SelectArm(T) { SelectArm(T).of(Some(self.ch)) }
     }
 }
 
@@ -231,7 +235,7 @@ pub fn Receiver(comptime T: type) type {
         pub fn seal(self: &Self) void { self.ch.seal() }
 
         /// A `select`'s arm on this receiver (the compiler writes the call).
-        pub fn select_arm(self: &mut Self) SelectArm(T) { SelectArm(T).of(self.source()) }
+        pub(package) fn select_arm(self: &mut Self) SelectArm(T) { SelectArm(T).of(self.source()) }
 
         /// The channel, while this receiver is live (std.fiber's `select`).
         pub(package) fn source(self: &Self) ?&Channel(T) {
@@ -290,7 +294,7 @@ pub fn Consumer(comptime T: type) type {
         }
 
         /// A `select`'s arm on this consumer (the compiler writes the call).
-        pub fn select_arm(self: &mut Self) SelectArm(T) { SelectArm(T).of(self.source()) }
+        pub(package) fn select_arm(self: &mut Self) SelectArm(T) { SelectArm(T).of(self.source()) }
     }
 }
 
@@ -308,7 +312,7 @@ pub(package) const Parker = wait.Parker
 /// after it wakes, before it looks at its deadline, so a wake-up is never
 /// lost to a timeout.
 ///
-/// A `select` statement lists one waiter per channel arm (`SelectArm`),
+/// A `select` statement lists one waiter per channel arm,
 /// each pointing at its `Select`'s leader waiter (`group`).  Waking an arm
 /// waiter first chooses its arm on the leader (`chosen`, one compare-and-
 /// swap): the first arm to fire wins, and a waker that finds another arm
@@ -963,7 +967,7 @@ pub fn Shared(comptime T: type) type {
             // Relaxed: `self` keeps the count above zero, so no thread can
             // free the block meanwhile, and the new handle reaches the value
             // through whatever made `self` reach it (as Rust's `Arc`).
-            let _ = self.handles().fetch_add(1, .Relaxed)
+            refcount_guard(self.handles().fetch_add(1, .Relaxed))
             Self { cell: self.cell, alloc: self.alloc }
         }
 
@@ -1241,4 +1245,10 @@ test "atomics at compile time" {
     const V = ct_atomics()
     // Old values 5, 8, 10, 1; then 1 - 2 wraps to 4294967295 (the sum wraps too).
     testing.expect(V == 5081009)?
+}
+
+test "refcount_overflows: past half the range only" {
+    testing.expect(not refcount_overflows(1))?
+    testing.expect(not refcount_overflows(MAX_REFCOUNT))?
+    testing.expect(refcount_overflows(MAX_REFCOUNT + 1))?
 }

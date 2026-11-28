@@ -36,7 +36,7 @@ def read_table() -> tuple[list[tuple[str, str]], dict[str, str], list[str]]:
     return (
         [(m.group(1), m.group(2)) for m in ROW.finditer(errors)],
         {m.group(1): m.group(2) for m in ROW.finditer(names)},
-        re.findall(r'"([A-Z]\d{4})"', warnings),
+        re.findall(r'"([A-Z]\d{4})"', warnings.partition("\n]")[0]),
     )
 
 

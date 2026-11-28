@@ -143,20 +143,30 @@ def print_stage_selection(lines: list[str], stages: list[Stage], args: argparse.
 def cmd_why(args: argparse.Namespace) -> int:
     """Why a gate failed: the verdict lines, the stages that did not pass, and the distinct failure lines."""
     lane = args.lane or re.sub(r"^charmi-", "", os.path.basename(os.getcwd()))
-    log_dir = lane if os.path.isdir(lane) else os.path.join(
-        os.environ.get("CHARMI_GATE_LOG_DIR") or os.path.expanduser("~/.cache/charmi-tmp"), lane)
-    if not os.path.isdir(log_dir):
-        sys.exit(f"x why: no gate logs in {log_dir} (pass a lane name or a log directory)")
+    base = os.environ.get("CHARMI_GATE_LOG_DIR") or os.path.expanduser("~/.cache/charmi-tmp")
+    own = lane if os.path.isdir(lane) else os.path.join(base, lane)
+    # The fast lane's logs (preflight, spot checks, quick tier of the lane checked last) are one shared directory
+    # `queue-fast`: `why queue` shows them with the batch's, a lane without gate logs of its own gets them.
+    fast = os.path.join(base, "queue-fast")
+    log_dirs = [d for d in (own, fast) if os.path.isdir(d) and (d == own or lane == "queue" or not os.path.isdir(own))]
+    if not log_dirs:
+        sys.exit(f"x why: no gate logs in {own} (pass a lane name or a log directory)")
     # The train runner keeps the logs of a red stage in red-SHA/ and those of each eviction probe in probe-N/: oldest
     # first, the original failure comes before the evidence of each eviction.
-    found = [n for n in os.listdir(log_dir) if n.endswith((".out", ".log"))]
-    for sub in (d for d in os.listdir(log_dir) if d.startswith(("red-", "probe-")) and os.path.isdir(os.path.join(log_dir, d))):
-        found += [os.path.join(sub, n) for n in os.listdir(os.path.join(log_dir, sub)) if n.endswith((".out", ".log"))]
-    names = sorted(found, key=lambda n: os.path.getmtime(os.path.join(log_dir, n)))
-    print(f"== {log_dir} ({len(names)} logs, oldest first; only logs with a failure are shown)")
+    found: list[tuple[str, str]] = []  # (shown name, path)
+    for log_dir in log_dirs:
+        shown = "queue-fast/" if log_dir == fast else ""
+        subs = [""] + [d for d in os.listdir(log_dir)
+                       if d.startswith(("red-", "probe-")) and os.path.isdir(os.path.join(log_dir, d))]
+        for sub in subs:
+            folder = os.path.join(log_dir, sub)
+            found += [(shown + os.path.join(sub, n), os.path.join(folder, n))
+                      for n in os.listdir(folder) if n.endswith((".out", ".log"))]
+    found.sort(key=lambda f: os.path.getmtime(f[1]))
+    log_dir = " + ".join(log_dirs)
+    print(f"== {log_dir} ({len(found)} logs, oldest first; only logs with a failure are shown)")
     last_verdict = ""
-    for name in names:
-        path = os.path.join(log_dir, name)
+    for name, path in found:
         lines = read_lines(path)
         verdict = [line for line in lines if GATE_VERDICT.match(line)]
         bad_rows = [line for line in lines if STAGE_ROW.match(line) and " PASS" not in line and " SKIP" not in line]

@@ -31,9 +31,11 @@ UPDATE = os.environ.get("CHARMI_UPDATE_GOLDENS") == "1"
 OPT_IN = {
     "if-not-else": "pedantic",
     "missing-docs": "pedantic",
-    "long-function": "pedantic",
     "throwaway-name": "pedantic",
     "allocator-first": "pedantic",
+    "needless-ok": "pedantic",
+    "lent-env": "pedantic",
+    "manual-let-else": "pedantic",
     "heap-page": "restriction",
     "todo-owner": "restriction",
     "process-in-library": "restriction",
@@ -70,7 +72,7 @@ class FixtureTests(Tmp):
         names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
         have = {rule_of(p) for p in glob.glob(os.path.join(FIXTURES, "*.charmi"))}
         self.assertEqual(sorted(set(names) - have), [])
-        self.assertEqual(len(names), 24)
+        self.assertEqual(len(names), 28)
 
     def test_fixtures(self) -> None:
         for fixture in sorted(glob.glob(os.path.join(FIXTURES, "*.charmi"))):
@@ -119,7 +121,7 @@ class SettingsTests(Tmp):
         self.assertEqual(finding_rules(r.stderr), ["compound-assign", "needless-return"])
         self.assertIn("src/main.charmi:3:5: warning[compound-assign]: `x = x OP y` is `x OP= y`\n"
                       "  help: write the compound assignment (`x += y`, `x +%= y`, ..)\n"
-                      "  fix: b +%= 1 (`charmc fmt --fix` applies it)\n", r.stderr)
+                      "  fix: b +%= 1 (`charmi fmt --fix` applies it)\n", r.stderr)
         self.write("lone/a.charmi", self.SRC)
         self.assertEqual(finding_rules(run(["--check", "a.charmi"], os.path.join(self.dir, "lone")).stderr), [])
 
@@ -153,12 +155,12 @@ class SettingsTests(Tmp):
         self.assertEqual(finding_rules(run(["--check", "src"], pkg).stderr), [])
 
     def test_mistakes(self) -> None:
-        pkg = self.package('[fmt]\ngroups = ["pedantc"]\n\n[fmt.rules]\nlong-function = "fix"\n')
+        pkg = self.package('[fmt]\ngroups = ["pedantc"]\n\n[fmt.rules]\ntoo-long-fn = "fix"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         self.assertIn("charmi.toml:5: error: `fmt.groups` names `pedantc`, which is no group of built-in rules\n"
                       "  help: did you mean `pedantic`?\n", r.stderr)
-        self.assertIn("charmi.toml:8: error: `long-function` has no fix for `\"fix\"` to apply\n", r.stderr)
+        self.assertIn("charmi.toml:8: error: `too-long-fn` has no fix for `\"fix\"` to apply\n", r.stderr)
         r = run(["--rule", "builtin:nope", "--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         self.assertIn("`nope` is no built-in rule or group", r.stderr)
@@ -179,6 +181,26 @@ class SettingsTests(Tmp):
         r = run(["--check", "src"], self.package("", src))
         self.assertEqual(finding_rules(r.stderr), ["needless-return"])
 
+    def test_limits_are_per_package_and_the_message_measures(self) -> None:
+        body = "    g()\n" * 6
+        src = "fn g() void {}\n\nfn long() void {\n" + body + "}\n\npub fn main() void {}\n"
+        self.assertEqual(finding_rules(run(["--check", "src"], self.package("", src)).stderr), [])
+        r = run(["--check", "src"], self.package("[fmt.limits]\nfn-lines = 5\n", src))
+        self.assertIn("src/main.charmi:3:4: warning[too-long-fn]: this function is 8 lines long (blank and comment "
+                      "lines not counted; a dispatch `match` counts 3) (the limit is 5)\n", r.stderr)
+        bad = run(["--check", "src"], self.package("[fmt.limits]\nfn-lines = 0\nnope = 3\n", src))
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("`fmt.limits.fn-lines` must be a whole number from 1", bad.stderr)
+        self.assertIn("`fmt.limits.nope` is not known", bad.stderr)
+
+    def test_a_size_allow_needs_a_reason(self) -> None:
+        src = "fn g() void {{}}\n\n{}fn long() void {{\n" + "    g()\n" * 6 + "}}\n\npub fn main() void {{}}\n"
+        limits = "[fmt.limits]\nfn-lines = 5\n"
+        bare = run(["--check", "src"], self.package(limits, src.format("// fmt-allow: too-long-fn\n")))
+        self.assertEqual(finding_rules(bare.stderr), ["too-long-fn"])
+        reasoned = run(["--check", "src"], self.package(limits, src.format("// fmt-allow: too-long-fn a table\n")))
+        self.assertEqual(finding_rules(reasoned.stderr), [])
+
     def test_a_plugin_rule_takes_a_builtin_name(self) -> None:
         pkg = self.package('[fmt]\nplugins = ["rules.charmi"]\n')
         self.write("pkg/rules.charmi", 'import std.syntax.Rule\n\npub const rules = [\n'
@@ -192,7 +214,7 @@ class SettingsTests(Tmp):
         p = subprocess.run([charmc(), "check", "src/main.charmi"], cwd=pkg, capture_output=True, text=True,
                            timeout=300)
         self.assertIn("warning[X0102]: `x = x OP y` is `x OP= y`\n --> src/main.charmi:3:5\n", p.stderr)
-        self.assertIn("= note: built-in rule `compound-assign` (style), fixed by `charmc fmt --fix` or the "
+        self.assertIn("= note: built-in rule `compound-assign` (style), fixed by `charmi fmt --fix` or the "
                       "editor's quick fix; `// fmt-allow: compound-assign` silences it here", p.stderr)
 
 

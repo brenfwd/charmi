@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -118,16 +119,47 @@ class BaselineTests(unittest.TestCase):
 
     def test_a_new_finding_fails_and_a_baselined_one_passes(self) -> None:
         found = [self.F("c1-new", "std/a.charmi", 3, "A.new"), self.F("c1-new", "std/a.charmi", 9, "B.new")]
-        new, stale = sl.compare(found, [sl.Row("c1-new", "std/a.charmi", "A.new")], {"c1-new"})
+        new, stale, _ = sl.compare(found, [sl.Row("c1-new", "std/a.charmi", "A.new")], {"c1-new"})
         self.assertEqual(([f.item for f in new], stale), (["B.new"], []))
 
     def test_a_fixed_row_is_stale_and_a_moved_item_keeps_its_row(self) -> None:
         rows = [sl.Row("c1-new", "std/a.charmi", "A.new"), sl.Row("c1-new", "std/a.charmi", "Gone.new")]
-        new, stale = sl.compare([self.F("c1-new", "std/b.charmi", 1, "A.new")], rows, {"c1-new"})
+        new, stale, _ = sl.compare([self.F("c1-new", "std/b.charmi", 1, "A.new")], rows, {"c1-new"})
         self.assertEqual((new, stale), ([], [rows[1]]))
 
+    def test_a_measured_row_allows_shrinking_only_to_a_lower_row(self) -> None:
+        row = sl.Row("too-long-fn", "std/a.charmi", "f", 70)
+        same = sl.Finding("too-long-fn", "std/a.charmi", 1, "f", "", "", 70)
+        grown = same._replace(value=71)
+        shrunk = same._replace(value=65)
+        ran = {"too-long-fn"}
+        self.assertEqual(sl.compare([same], [row], ran), ([], [], []))
+        self.assertEqual([f.value for f in sl.compare([grown], [row], ran)[0]], [71])
+        self.assertEqual(sl.compare([shrunk], [row], ran), ([], [], [sl.Row("too-long-fn", "std/a.charmi", "f", 65)]))
+
+    def test_a_fixed_functions_row_is_not_taken_by_a_same_named_new_offender(self) -> None:
+        row = sl.Row("too-long-fn", "std/a.charmi", "call", 100)
+        other = sl.Finding("too-long-fn", "std/b.charmi", 1, "call", "", "", 61)
+        ran = {"too-long-fn"}
+        new, stale, _ = sl.compare([other], [row], ran, defined=lambda r: r.path == "std/a.charmi")
+        self.assertEqual(([f.path for f in new], stale), (["std/b.charmi"], [row]))
+        new, stale, _ = sl.compare([other], [row], ran)  # a moved function keeps its row
+        self.assertEqual((new, stale), ([], []))
+
+    def test_update_drops_a_row_that_no_longer_offends(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "std"))
+            os.makedirs(os.path.join(d, "tools"))
+            with open(os.path.join(d, "std", "a.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn call() void {}\n")
+            with open(os.path.join(d, "tools", "style-lint-baseline.tsv"), "w", encoding="utf-8") as f:
+                f.write("too-long-fn\tstd/a.charmi\tcall\t100\n")
+            with mock.patch.object(sl, "collect", return_value=([], {"too-long-fn"}, "")):
+                self.assertEqual(sl.run(d, update=True, quiet=True, cc=""), 0)
+            self.assertFalse(os.path.exists(os.path.join(d, "tools", "style-lint-baseline.tsv")))
+
     def test_rows_of_rules_that_did_not_run_are_kept(self) -> None:
-        new, stale = sl.compare([], [sl.Row("c1-new", "std/a.charmi", "A.new")], set())
+        new, stale, _ = sl.compare([], [sl.Row("c1-new", "std/a.charmi", "A.new")], set())
         self.assertEqual((new, stale), ([], []))
 
     def test_an_allowed_finding_is_not_reported(self) -> None:
@@ -264,7 +296,19 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.findings(good), [])
 
     def test_every_plugin_rule_has_a_case(self) -> None:
-        self.assertEqual({r.name for r in sl.RULES.values() if not r.message}, set(PLUGIN_CASES))
+        self.assertEqual({r.name for r in sl.RULES.values() if not r.message} - set(sl.MEASURED), set(PLUGIN_CASES))
+
+    def test_a_size_finding_carries_its_measure(self) -> None:
+        src = "fn long() void {\n" + "    g()\n" * 70 + "}\n"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.charmi")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            got, why = sl.run_plugin(ROOT, [path], self.cc)
+        self.assertIsNotNone(got, why)
+        if why == sl.NO_MEASURES:
+            self.skipTest(why)
+        self.assertEqual([(f.rule, f.item, f.value) for f in got], [("too-long-fn", "long", 72)])
 
     def test_a_private_function_is_not_public_api(self) -> None:
         self.assertEqual(self.findings("fn new() P { P {} }\n"), [])
@@ -291,6 +335,51 @@ class CompilerPickTests(unittest.TestCase):
                 for k, v in saved.items():
                     if v is not None:
                         os.environ[k] = v
+
+
+class MatchingCompilerTests(unittest.TestCase):
+    """The measured rules are never skipped for want of a compiler that has them: one is built."""
+
+    def test_a_compiler_without_the_measured_rules_is_replaced(self) -> None:
+        with mock.patch.object(sl, "build_dev", return_value="/new/charmc") as build, \
+                mock.patch.object(sl, "rules_changed", return_value=False):
+            self.assertEqual(sl.matching_compiler("r", "/old", True, sl.NO_MEASURES), "/new/charmc")
+        build.assert_called_once_with("r")
+
+    def test_another_trees_compiler_is_replaced_only_when_the_lane_changes_the_rules(self) -> None:
+        with mock.patch.object(sl, "build_dev", return_value="/new/charmc") as build:
+            with mock.patch.object(sl, "rules_changed", return_value=False):
+                self.assertEqual(sl.matching_compiler("r", "/old", False, ""), "/old")
+            build.assert_not_called()
+            with mock.patch.object(sl, "rules_changed", return_value=True):
+                self.assertEqual(sl.matching_compiler("r", "/old", False, ""), "/new/charmc")
+            self.assertEqual(sl.matching_compiler("r", "/exact", True, ""), "/exact")
+
+    def test_a_failed_build_fails_the_run_loudly(self) -> None:
+        with mock.patch.object(sl, "find_compiler", return_value=("/old", False)), \
+                mock.patch.object(sl, "collect", return_value=([], set(), sl.NO_MEASURES)), \
+                mock.patch.object(sl, "build_dev", return_value=""):
+            self.assertEqual(sl.run(ROOT, quiet=True), 1)
+
+    def test_stale_compiler_plugin_discrepancy_rechecks_with_dev_build(self) -> None:
+        stale_finding = sl.Finding("too-long-fn", "charmc/src/a.charmi", 1, "foo", value=90)
+        all_rules = set(sl.RULES)
+        calls: list[str | None] = []
+
+        def fake_collect(_root: str, cc: str | None):
+            calls.append(cc)
+            if cc == "/old":
+                return ([stale_finding], all_rules, "")
+            return ([], all_rules, "")
+
+        with mock.patch.object(sl, "find_compiler", return_value=("/old", False)), \
+                mock.patch.object(sl, "rules_changed", return_value=False), \
+                mock.patch.object(sl, "read_tsv", return_value=[]), \
+                mock.patch.object(sl, "collect", side_effect=fake_collect), \
+                mock.patch.object(sl, "build_dev", return_value="/dev") as build:
+            self.assertEqual(sl.run(ROOT, quiet=True), 0)
+        build.assert_called_once_with(ROOT)
+        self.assertEqual(calls, ["/old", "/dev"])
 
 
 if __name__ == "__main__":

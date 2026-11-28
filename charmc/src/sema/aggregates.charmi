@@ -46,6 +46,7 @@ import sema.matching
 import sema.method_family
 import sema.methods
 import sema.methods_recv
+import sema.operand_release
 import sema.paths
 import sema.state
 import sema.state.Checker
@@ -142,7 +143,7 @@ pub fn check_tuple(
     if exp.is_none() and not layout_checks.check_type_size(ck, tt, Some(sp))? {
         return expr.err_expr(&mut ck.hir, sp)
     }
-    mk_tuple(&mut ck.hir, tt, sp, &elems)
+    released_lit(ck, bc, tt, sp, &mut elems, LitKind.Tuple)
 }
 
 /// `[a, b, ...]`.
@@ -185,8 +186,7 @@ pub fn check_array_lit(
             control.error(ck, "T0001", m, sp, l, help)?
             return expr.err_expr(&mut ck.hir, sp)
         }
-        let r = mk_array(&mut ck.hir, exp, sp, &out)
-        return r
+        return released_lit(ck, bc, exp, sp, &mut out, LitKind.Array)
     }
     if n == 0 {
         // The expected type was an error already reported (`let e: Nope = []`).
@@ -287,7 +287,28 @@ pub fn check_array_lit(
         return expr.err_expr(&mut ck.hir, sp)
     }
     let at = array_of(&mut ck.ts, et, n as u64)?
-    mk_array(&mut ck.hir, at, sp, &out)
+    released_lit(ck, bc, at, sp, &mut out, LitKind.Array)
+}
+
+const LitKind = enum { Tuple, Array }
+
+/// The tuple or array literal of type `t` with elements `elems`; the linear elements before one that can leave
+/// early (`?`, `return`) are released on that exit (`operand_release`).
+fn released_lit(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    elems: &mut List(HId),
+    kind: LitKind,
+) Abort!HId {
+    defer var hoisted = List(stmts.HStmtId).init(ck.ds.alloc())
+    operand_release.release_in_order(ck, bc, elems, operand_release.Owner.Elements, &mut hoisted)?
+    let lit = match kind {
+        LitKind.Tuple => mk_tuple(&mut ck.hir, t, sp, elems)?,
+        LitKind.Array => mk_array(&mut ck.hir, t, sp, elems)?,
+    }
+    operand_release.in_block(ck, t, sp, &hoisted, lit)
 }
 
 /// Each element of `al` checked against `elem`, into `out`; false when one of them is an error.
@@ -855,9 +876,9 @@ pub fn finish_index(
         let idx = idx0
             ?? coerce_borrow.index_operand(ck, bc, ix.index.i, expr.node_span(ck, ix.base))?
         if is_err(ty(ck, idx)) { return expr.err_expr(&mut ck.hir, sp) }
-        if casts.int_lit(ck, idx) is Some(v) and v >= (length as i128) {
+        if casts.int_lit(ck, idx) is Some(v) and casts.int_val_ge_u64(v, length) {
             say(ck, "index ")?
-            vecops.say_i128(ck, v)?
+            casts.say_int_val(ck, v)?
             say(ck, " is out of bounds for `")?
             say_ty(ck, bt)?
             say(ck, "`")?
@@ -974,7 +995,7 @@ pub fn check_slice(
         let sty = slice_of(&mut ck.ts, elem, m)?  // a subslice of a `[]mut T` is a `[]mut T`
         let lo0 = match lo {
             None => true,
-            Some(l) => (casts.int_lit(ck, l) ?? 1) == 0,
+            Some(l) => casts.is_zero_lit(ck, l),
         }
         if lo0 and hi.is_none() { return Ok(cur) }  // `s[..]` / `s[0..]` is `s`
         return mk_subslice(&mut ck.hir, sty, sp, cur, lo, hi)  // proven on CIR (P0001)
@@ -1005,29 +1026,29 @@ pub fn check_slice(
     }
     let lv = match lo {
         Some(l) => casts.int_lit(ck, l),
-        None => Some(0),
+        None => Some(hir.IntVal { neg: false, mag: 0 }),
     }
     let hv = match hi {
         Some(h) => casts.int_lit(ck, h),
-        None => Some(length as i128),
+        None => Some(hir.IntVal { neg: false, mag: length as u128 }),
     }
     let (a, b) = match (lv, hv) {
         (Some(a), Some(b)) => (a, b),
         _ => return mk_subslice(&mut ck.hir, sty, sp, r, lo, hi),  // proven on CIR (P0001)
     }
-    if a > b or b > (length as i128) {
+    if casts.slice_bounds_oob(a, b, length) {
         say(ck, "slice bounds ")?
-        vecops.say_i128(ck, a)?
+        casts.say_int_val(ck, a)?
         say(ck, "..")?
-        vecops.say_i128(ck, b)?
+        casts.say_int_val(ck, b)?
         say(ck, " are out of range for `")?
         say_ty(ck, bt)?
         say(ck, "`")?
         let m = take(ck)
         say(ck, "needs ")?
-        vecops.say_i128(ck, a)?
+        casts.say_int_val(ck, a)?
         say(ck, " <= ")?
-        vecops.say_i128(ck, b)?
+        casts.say_int_val(ck, b)?
         say(ck, " <= ")?
         vecops.say_i128(ck, length as i128)?
         let l = take(ck)
@@ -1037,8 +1058,8 @@ pub fn check_slice(
         control.error(ck, "P0001", m, sp, l, help)?
         return mk_make_slice(ck, sty, sp, r, 0, 0)
     }
-    let a64 = i64.try_from(a) ?? 0
-    let n64 = i64.try_from(b -% a) ?? 0
+    let a64 = i64.try_from(a.mag) ?? 0
+    let n64 = i64.try_from(b.mag -% a.mag) ?? 0
     mk_make_slice(ck, sty, sp, r, a64, n64)
 }
 
@@ -1087,7 +1108,14 @@ pub fn check_alt(
         Some(Kind.If(i)) => {
             // Only the taken branch of a `comptime if` exists.
             if i.is_comptime {
-                return control_support.check_comptime_if(ck, bc, inner, Some(payload), Some(opt))
+                return control_support.check_comptime_if(
+                    ck,
+                    bc,
+                    inner,
+                    Some(payload),
+                    Some(opt),
+                    None,
+                )
             }
             if i.else_.is_some() {
                 return stmts.check_if(ck, bc, inner, Some(payload), Some(opt), None)

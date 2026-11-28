@@ -20,6 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 BASELINE = "tools/ratchet.json"
 CITATION_AREAS = ("charmc/src", "std", "tests", "docs", "tools", "editors", "examples")
 CITATION_EXEMPT = ("docs/decisions.md", "docs/decisions/", "tests/unit/data/xcli_nav/")  # the last: copies of repo text
+# Records of the past and plans: a variable they name is not one the tools read.
+ENV_VAR_EXEMPT = ("docs/decisions.md", "docs/decisions/", "docs/checklists/", "docs/proposals/")
 SELF_FILES = (BASELINE, "tools/ratchet.py", "tests/unit/test_ratchet.py")  # name the patterns, so they are not counted
 DECISION = re.compile(r"D-[0-9]{3,4}\b")
 HISTORY_WORDING = {
@@ -83,7 +85,7 @@ def measure(root: str = ROOT) -> tuple[Counts, Items]:
         for name, (needle, pat) in HISTORY_WORDING.items():  # the literal needle skips the regex on most files
             n = matching_lines(pat, text) if needle in text else 0
             counts[f"history wording: {name}"] = counts.get(f"history wording: {name}", 0) + n
-        if "CHARMI_" in text:
+        if "CHARMI_" in text and not path.startswith(ENV_VAR_EXEMPT):
             env_vars.update(ENV_VAR.findall(text))
         if path.endswith(".charmi") and path.startswith(SOURCE_AREAS):
             lines = text.split("\n")
