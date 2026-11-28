@@ -500,6 +500,89 @@ pub fn c_malloc_missing(
     Ok()
 }
 
+/// The LLVM-libc members a program's own definition of a C library symbol
+/// (`@export("x", replace_libc)`) cannot keep out of the link: a member of
+/// `libc_dir`'s libc.a that defines a symbol `object_code` defines (not weakly,
+/// else ours wins anyway) and also other symbols the object does not define
+/// but the object or another member uses.  That use pulls the member in, and
+/// the replaced symbol is then defined twice.  (Each member also defines its
+/// function's C++ name, `__llvm_libc_<version>::name`, which only a use inside
+/// LLVM-libc would pull.)  Each such member adds three words to `out`: its
+/// name, the replaced symbol, and the others, quoted and joined by ", ".
+pub fn replaced_libc_members(
+    env: &Env,
+    object_code: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    defer var own = Syms.init(env.allocator())
+    defer var own_needs = Syms.init(env.allocator())
+    elf_symbols(object_code, &mut own, &mut own_needs)?
+    own.finish()?
+    defer var p = List(u8).init(env.allocator())
+    join_plain(&mut p, libc_dir, "lib/libc.a")?
+    defer var data = List(u8).init(env.allocator())
+    if env.fs().read_into(p.as_slice(), &mut data).is_err() { return Ok() }
+    let d = data.as_slice()
+    // The archive index first: most programs define no libc symbol at all.
+    defer var index = Syms.init(env.allocator())
+    armap_symbols(d, &mut index)?
+    index.finish()?
+    var any = false
+    for k in 0..own.len() {
+        any = any or index.contains(own.get(k))
+    }
+    if not any { return Ok() }
+    // Every symbol used: the object's and the archive's members' undefined ones.
+    defer var used = Syms.init(env.allocator())
+    used.add_all(&own_needs)?
+    defer var libc_defs = Syms.init(env.allocator())
+    archive_symbols(d, &mut libc_defs, &mut used)?
+    used.finish()?
+    defer var ms = ArMembers.init()
+    ar_members(d, &mut ms)?
+    for m in ms.items.as_slice() {
+        member_clash(env.allocator(), slice64(d, m.start, m.end), ms.name(&m), &own, &used, out)?
+    }
+    Ok()
+}
+
+/// `replaced_libc_members` for the one member `body` named `name`.
+fn member_clash(
+    alloc: mem.Allocator,
+    body: []u8,
+    name: []u8,
+    own: &Syms,
+    used: &Syms,
+    out: &mut List(u8),
+) AllocError!void {
+    defer var defs = Syms.init(alloc)
+    defer var needs = Syms.init(alloc)
+    elf_symbols(body, &mut defs, &mut needs)?
+    defer var weak = Syms.init(alloc)
+    weak_definitions(body, &mut weak)?
+    weak.finish()?
+    var replaced: ?[]u8 = None
+    defer var others = List(u8).init(alloc)
+    for k in 0..defs.len() {
+        let n = defs.get(k)
+        if not own.contains(n) {
+            if not used.contains(n) { continue }
+            if others.len() > 0 { others.extend_from_slice(", ")? }
+            others.push(b'`')?
+            others.extend_from_slice(n)?
+            others.push(b'`')?
+        } else if replaced.is_none() and not weak.contains(n) {
+            replaced = Some(n)
+        }
+    }
+    let r = replaced ?? return Ok()
+    if others.len() == 0 { return Ok() }
+    add_word(out, name)?
+    add_word(out, r)?
+    add_word(out, others.as_slice())
+}
+
 pub fn position_dependent(arch: []u8, t: u64) ?[]u8 {
     if arch == "x86_64" {
         return match t {
