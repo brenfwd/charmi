@@ -1,0 +1,154 @@
+// sema.pattern_range: integer and character range patterns, `lo..hi` (exclusive) and `lo..=hi` (inclusive).
+//
+// A range pattern becomes `HPatKind.Range` with the inclusive bounds `lo ..= last`; its ends are checked
+// as the literal patterns they are, except that an exclusive end may be one past the type's largest value
+// (`0..256` on a `u8`).  An empty (`5..5`) or reversed (`9..3`) range is T0201.
+
+import diagnostics.Abort
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import sema.body.BodyChecker
+import sema.core.ERR
+import sema.core.is_err
+import sema.hir
+import sema.hir.HPatKind
+import sema.hir.PatId
+import sema.pat_support as ps
+import sema.pattern.check_lit_pat
+import sema.pattern.parse_digits
+import sema.pattern.put_bound
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.say_ty_plain
+import sema.state_say.take
+import sema.types
+import sema.types.Bound
+import sema.types.Ty
+import sema.types_preds.bound_eq
+import sema.types_preds.bound_le
+import sema.types_preds.int_max
+import support.ids.TypeId
+
+/// Checks the range pattern `r` (span `sp`) against the scrutinee type `ty`.
+pub fn check_range_pat(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: ast.RangePat,
+    sp: Span,
+    ty: TypeId,
+) Abort!PatId {
+    if is_err(ty) { return ps.wild(&mut ck.hir, sp, ERR) }
+    if not range_matchable(ck, ty) {
+        say(ck, "a range pattern cannot match `")?
+        say_ty_plain(ck, ty)?
+        say(ck, "`")?
+        return range_error(
+            ck,
+            sp,
+            "matches integers and characters only",
+            "range patterns match integers and characters; compare other values in an `if` or a guard",
+        )
+    }
+    let lo_v = end_value(ck, r.lo) ?? return not_literal(ck, r.lo)
+    let hi_v = end_value(ck, r.hi) ?? return not_literal(ck, r.hi)
+    if not r.inclusive and bound_eq(lo_v, hi_v) {
+        say(ck, "empty range pattern: `")?
+        put_bound(ck, lo_v)?
+        say(ck, "..")?
+        put_bound(ck, hi_v)?
+        say(ck, "` matches no value")?
+        return range_error(
+            ck,
+            sp,
+            "this range is empty",
+            "`a..b` stops before `b`; write `a..=b` to include `b`, or the single value `a`",
+        )
+    }
+    let last = if r.inclusive { hi_v } else { prev_bound(hi_v) }
+    if not bound_le(lo_v, last) {
+        say(ck, "reversed range pattern: its start ")?
+        put_bound(ck, lo_v)?
+        say(ck, " is above its end ")?
+        put_bound(ck, hi_v)?
+        return range_error(ck, sp, "this range matches no value", "write the smaller bound first")
+    }
+    // Each end is checked as a literal pattern: its suffix, its type and that it fits.
+    let lo_p = check_lit_pat(ck, bc, lit_of(ck, r.lo)?, ck.ast.span(r.lo)?, ty)?
+    if not (ck.hir.pat(lo_p)?.kind is HPatKind.Lit(_)) { return ps.wild(&mut ck.hir, sp, ERR) }
+    if r.inclusive or not one_past_max(ck, ty, hi_v) {
+        let hi_p = check_lit_pat(ck, bc, lit_of(ck, r.hi)?, ck.ast.span(r.hi)?, ty)?
+        if not (ck.hir.pat(hi_p)?.kind is HPatKind.Lit(_)) { return ps.wild(&mut ck.hir, sp, ERR) }
+    }
+    ck.hir.add_pat(sp, ty, HPatKind.Range(hir.HPatRange {
+        lo: hir.IntVal { neg: lo_v.neg, mag: lo_v.mag },
+        last: hir.IntVal { neg: last.neg, mag: last.mag },
+    }))
+}
+
+/// Integers, `Range(T, lo, hi)` and comptime integers have an order a range pattern can test.
+fn range_matchable(ck: &Checker, ty: TypeId) bool {
+    if ty == types.COMPTIME_INT { return true }
+    match ck.ts.kind(ty) {
+        Ty.Int(_) => true,
+        Ty.Range(_) => true,
+        _ => false,
+    }
+}
+
+fn lit_of(ck: &Checker, n: NodeId) Abort!ast.LitPat {
+    let x = ck.ast.get(n) ?? return Err(Abort.Internal)
+    let Kind.LitPat(l) = x.kind else { return Err(Abort.Internal) }
+    Ok(l)
+}
+
+/// The value of an integer or character literal end (`None`: another literal, reported by the caller).
+fn end_value(ck: &Checker, n: NodeId) ?Bound {
+    let l = lit_of(ck, n).ok()?
+    let x = ck.ast.get(l.value)?
+    match x.kind {
+        Kind.IntLit(v) => parse_digits(ck.ast.bytes(v.value.digits)),
+        Kind.CharLit(c) => Some(Bound { neg: false, mag: c.value as u128 }),
+        _ => None,
+    }
+}
+
+fn not_literal(ck: &mut Checker, n: NodeId) Abort!PatId {
+    let sp = ck.ast.span(n)?
+    say(ck, "a range pattern's ends must be integer or character literals")?
+    range_error(
+        ck,
+        sp,
+        "not an integer or character",
+        "write the bounds as integers or characters, as in `0..10` or `'a'..='z'`",
+    )
+}
+
+/// Reports T0201 with the message in the buffer and returns the error pattern.
+fn range_error(ck: &mut Checker, sp: Span, label: []u8, help: []u8) Abort!PatId {
+    ps.simple(ck, "T0201", sp, label, help)?
+    ps.wild(&mut ck.hir, sp, ERR)
+}
+
+/// True if `v` is one more than the largest value of `ty`: the end of `0..256` on a `u8`.
+fn one_past_max(ck: &Checker, ty: TypeId, v: Bound) bool {
+    let mx = match ck.ts.kind(ty) {
+        Ty.Int(_) => int_max(&ck.ts, ty),
+        Ty.Range(r) => r.last,
+        _ => return false,
+    }
+    bound_eq(next_bound(mx), v)
+}
+
+fn next_bound(b: Bound) Bound {
+    if b.neg and b.mag > 1 { return Bound { neg: true, mag: b.mag -% 1 } }
+    if b.neg { return Bound { neg: false, mag: 0 } }
+    Bound { neg: false, mag: b.mag +% 1 }
+}
+
+fn prev_bound(b: Bound) Bound {
+    if b.neg { return Bound { neg: true, mag: b.mag +% 1 } }
+    if b.mag == 0 { return Bound { neg: true, mag: 1 } }
+    Bound { neg: false, mag: b.mag -% 1 }
+}

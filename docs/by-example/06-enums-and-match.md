@@ -23,6 +23,16 @@ fn area(s: Shape) u32 {
     }
 }
 
+fn utf8_len(lead: u8) u32 {
+    match lead {  // ranges: `a..b` stops before `b`, `a..=b` includes it
+        0x00..0x80 => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 0,
+    }
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
@@ -38,6 +48,7 @@ pub fn main(env: Env) !void {
     }
     let op = Op.try_from(2) ?? Op.Add
     out.println("op {} is Sub: {}", op as u8, op == Op.Sub)?
+    out.println("UTF-8 lengths: {} {} {}", utf8_len(b'a'), utf8_len(0xE2), utf8_len(0xFF))?
     Ok()
 }
 ```
@@ -50,6 +61,7 @@ Dot: 0
 a square of side 5
 twice as wide: 10
 op 2 is Sub: true
+UTF-8 lengths: 1 3 0
 ```
 
 - Inside `match`, `.Circle(r)` is short for `Shape.Circle(r)`.
@@ -57,6 +69,8 @@ op 2 is Sub: true
 - `var w` in a pattern binds a mutable local copy, as `var` declares one (`s` itself does not change); a plain name
   binds like `let`.  Matched through a reference, the names are references, so `var` there is an error: write
   through the `&mut` instead.
+- `0x00..0x80` matches `0x00` up to but not including `0x80`, like the range in `for i in 0..n`; `0xC2..=0xDF`
+  includes its end.  Ranges that cover a type need no `_`, and the compiler names a gap as a range.
 - `enum(u8) { Add = 1, Sub = 2 }` gives the variants numbers: `op as u8` reads one, `Op.try_from(n)` goes back.
 - Enums without payloads have `==`. `meta.tag_name` gives a variant's name.
 

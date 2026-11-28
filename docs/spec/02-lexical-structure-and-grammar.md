@@ -64,7 +64,7 @@ struct_type = [ "linear" ] "struct" "{" { field "," } { fn_decl } "}" ;
 field       = [ "pub" [ "(" "package" ")" ] [ "mut" ] ] IDENT ":" expr ;   (* `mut`: writable outside, 7.3 *)
 enum_type   = [ "linear" ] "enum" [ "(" expr ")" ] "{" { variant "," } { fn_decl } "}" ;
 variant     = [ "@from" [ "(" expr { "," expr } ")" ] ] IDENT [ "(" expr ")" ] [ "=" expr ] ;   (* error lifting, 5.1; discriminant, 3.x *)
-pattern     = "_" | IDENT | literal | path "(" pattern ")" | path "{" field_pats "}" | "(" pattern { "," pattern } ")" ;
+pattern     = "_" | IDENT | literal | literal ( ".." | "..=" ) literal | path "(" pattern ")" | path "{" field_pats "}" | "(" pattern { "," pattern } ")" ;
 ```
 
 ### Operator precedence (high to low)
@@ -206,6 +206,37 @@ if flag is "-v" | "--verbose" { verbose = true }
   against a literal one is T0006; write the test as a pattern, `pair is ("a", 1)`.
 - Any other scrutinee type is T0201.
 - Patterns work in comptime code like any other (`const P: u32 = prec("*")` with `prec` a `match` on its argument).
+
+### Range patterns
+
+An integer or character range is a pattern: `lo..hi` matches `lo <= x < hi`, as the range expression does, and
+`lo..=hi` matches `lo <= x <= hi`.  The ends are integer literals (a negative one too) or character literals:
+
+```
+fn utf8_len(lead: u8) u32 {
+    match lead {
+        0x00..0x80 => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 0,  // a continuation byte or an invalid lead
+    }
+}
+
+if c is 'a'..='z' | 'A'..='Z' { letters +%= 1 }
+```
+
+- The scrutinee is an integer type, a `Range(T, lo, hi)` or (in comptime code) a `comptime_int`; each end is checked
+  as a literal pattern of that type (T0401 if it does not fit), except that an exclusive end may be one past the
+  largest value: `192..256` on a `u8`.
+- A range that matches nothing is T0201: empty (`5..5`; help: write `5..=5`) or reversed (`9..3`).  Anything other
+  than a literal at either end is S0001, as is an open range (`5..`, `..5`): write both bounds.
+- Exhaustiveness splits the type's values at every bound of the column, so ranges that together cover a type need no
+  `_` (`0..64`, `64..128`, `128..192`, `192..256` on a `u8`; `-2147483648..0`, `0`, `1..=2147483647` on an `i32`), a
+  missing part is named as a range (T0202, "pattern `10..=19` is not covered"), and an arm whose values earlier arms
+  already match is T0203.  Ranges may overlap: the first matching arm wins.
+- Ranges combine with `|`, nest in tuples, structs and payloads, and work in `is` tests and comptime code.  Named
+  constants as bounds are not supported yet (decision "Integer and character range patterns in match").
 
 ### Binding modes and `var` bindings
 
