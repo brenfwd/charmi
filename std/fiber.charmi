@@ -48,6 +48,7 @@ import std.event.Source
 import std.fiber.group
 import std.fiber.queues.dequeue
 import std.fiber.queues.enqueue
+import std.fiber.queues.enqueue_inbox_waiters
 import std.fiber.queues.io_insert_rehash
 import std.fiber.queues.io_slot
 import std.fiber.queues.io_table_find
@@ -292,7 +293,7 @@ pub(package) const WAIT_IO: u8 = 2
 const WAIT_TIMER: u8 = 3
 const WAIT_JOIN: u8 = 4
 // Parked on a channel (std.sync's `Parker.park`), with or without a timer.
-const WAIT_CHANNEL: u8 = 5
+pub(package) const WAIT_CHANNEL: u8 = 5
 pub(package) const DONE: u8 = 6
 // Waiting in `select`: for its descriptor or its inbox, whichever is first.
 pub(package) const WAIT_SELECT: u8 = 7
@@ -551,27 +552,6 @@ fn parker_wake(s: usize) void {
         }
         (*st).waker_writes +%= 1
         let _ = (*st).waker.wake()
-    }
-}
-
-// Enqueues every fiber parked on a channel or select; each looks again.
-// SAFETY: `st` is this thread's live scheduler
-unsafe fn enqueue_inbox_waiters(st: *mut State) void {
-    // SAFETY: the caller's guarantee; listed fibers are live.
-    unsafe {
-        var w = (*st).inbox_waiters
-        (*st).inbox_waiters = 0
-        while w != 0 {
-            let wf = @bit_cast(*mut Fiber, w)
-            w = (*wf).next
-            (*wf).next = 0
-            (*wf).prev = 0
-            (*wf).listed = false
-            if (*wf).wait == WAIT_CHANNEL or (*wf).wait == WAIT_SELECT {
-                timer_remove(st, wf)
-                enqueue(st, wf)
-            }
-        }
     }
 }
 
@@ -1513,46 +1493,4 @@ test "io waiter table handles collisions, backward-shift delete, and rehash" {
         testing.expect_eq(96usize, (*io_slot(ba, b2)).writer)?
         testing.expect_eq(128usize, (*io_slot(ba, b3)).writer)?
     }
-}
-
-// Two fibers of one scheduler ping-pong over channels: every wake is
-// same-thread, so none writes the eventfd.
-fn wake_trace(clock: &time.Clock) !u64 {
-    defer var ch1 = sync.Channel(u32).init(heap.page(), 1)?
-    defer var ch2 = sync.Channel(u32).init(heap.page(), 1)?
-    let (tx1, var rx1) = ch1.split()
-    let (tx2, var rx2) = ch2.split()
-    defer rx1.close()
-    defer rx2.close()
-    defer let s = Scheduler.init(heap.page(), clock)?
-    let a = s.spawn_or_defer(65536, fn |&tx1, &mut rx2| () u32 {
-        var sum: u32 = 0
-        for i in 1u32..101 {
-            let _ = send(u32, &tx1, i)
-            if rx2.recv() is Ok(v) { sum +%= v }
-        }
-        sum
-    })
-    let b = s.spawn_or_defer(65536, fn |&tx2, &mut rx1| () u32 {
-        var n: u32 = 0
-        for _ in 1u32..101 {
-            if rx1.recv() is Ok(v) {
-                n +%= 1
-                let _ = send(u32, &tx2, v)
-            }
-        }
-        n
-    })
-    let sum = a.join()
-    let n = b.join()
-    // SAFETY: the scheduler is this thread's, live until the defer.
-    let writes = unsafe { (*@bit_cast(*mut State, current_state())).waker_writes }
-    Ok((sum as u64) *% 1000000 +% (n as u64) *% 1000 +% writes)
-}
-
-test "same-scheduler channel wakes write no eventfd" {
-    let clock = time.manual_clock()
-    let r = wake_trace(&clock)
-    time.retire_manual_clock(clock)
-    testing.expect_eq(5050100000, r?)?
 }
