@@ -234,7 +234,8 @@ if c is 'a'..='z' | 'A'..='Z' { letters +%= 1 }
 - Exhaustiveness splits the type's values at every bound of the column, so ranges that together cover a type need no
   `_` (`0..64`, `64..128`, `128..192`, `192..256` on a `u8`; `-2147483648..0`, `0`, `1..=2147483647` on an `i32`), a
   missing part is named as a range (T0202, "pattern `10..=19` is not covered"), and an arm whose values earlier arms
-  already match is T0203.  Ranges may overlap: the first matching arm wins.
+  already match is T0203.  Ranges may overlap: the first matching arm wins.  A `u128`, `i128` or `comptime_int` column
+  gets no overlap or exhaustiveness splitting: its ranges are tested in order and a `_` arm is required.
 - Ranges combine with `|`, nest in tuples, structs and payloads, and work in `is` tests and comptime code.  Named
   constants as bounds are not supported yet (decision "Integer and character range patterns in match").
 
