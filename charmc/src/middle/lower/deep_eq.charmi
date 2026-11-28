@@ -123,7 +123,7 @@ fn deep_eq_ty(ts: &mut Types, t: TypeId) Abort!bool {
         Ty.Slice(_) => Ok(true),
         Ty.Array(_) => Ok(true),
         Ty.Ref(r) => Ok(ts.kind(r.to) is Ty.Array(_)),
-        Ty.Struct(_) => Ok(is_text_view(ts, t)),
+        Ty.Struct(_) => Ok(true),  // std's `Str`, or a derived `==` (sema.core.eq_shape)
         Ty.Tuple(el) => {
             var i: u32 = 0
             while i < el.len {
@@ -317,26 +317,48 @@ pub fn eq_values(
         Ty.Enum(_) => return eq_enum(fl, c, ts, a, b, ta, fail, sp),
         Ty.Struct(_) => {
             if is_text_view(ts, ta) { return eq_text_view(fl, c, ts, a, b, fail, sp) }
+            return eq_parts(fl, c, ts, a, b, ta, ts.field_count(ta), fail, sp)
         },
-        Ty.Tuple(el) => {
-            let pa = eq_place(fl, c, ts, a, sp)?
-            let pb = eq_place(fl, c, ts, b, sp)?
-            var i: u32 = 0
-            while i < el.len {
-                let et = ts.elem(el, i)
-                var buf: [20]u8 = [0u8] ** 20
-                let nm = c.add_text(fmt_u64(&mut buf, i as u64))?
-                let fa = Operand.Copy(c.field(pa, i, nm)?)
-                let fb = Operand.Copy(c.field(pb, i, nm)?)
-                eq_values(fl, c, ts, fa, fb, et, et, fail, sp)?
-                i +%= 1
-            }
-            return Ok()
-        },
+        Ty.Tuple(el) => return eq_parts(fl, c, ts, a, b, ta, el.len, fail, sp),
         _ => {},
     }
     let eq = bin_temp(fl, c, ts, "eq", a, b, ta, types.BOOL, sp)?
     branch_on(fl, eq, fail, sp)
+}
+
+/// A tuple, or a struct with a derived `==`: its `n` parts, in order.
+@recursive(max_depth = 1024)
+fn eq_parts(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    a: Operand,
+    b: Operand,
+    ty: TypeId,
+    n: u32,
+    fail: cir.BlockId,
+    sp: ?Span,
+) Abort!void {
+    let pa = eq_place(fl, c, ts, a, sp)?
+    let pb = eq_place(fl, c, ts, b, sp)?
+    for i in 0..n {
+        let (pt, nm) = part_of(c, ts, ty, i)?
+        let fa = Operand.Copy(c.field(pa, i, nm)?)
+        let fb = Operand.Copy(c.field(pb, i, nm)?)
+        eq_values(fl, c, ts, fa, fb, pt, pt, fail, sp)?
+    }
+    Ok()
+}
+
+/// Part `i` of a tuple or struct: its type and its name (a tuple's is its index).
+fn part_of(c: &mut Cir, ts: &Types, ty: TypeId, i: u32) Abort!(TypeId, Text) {
+    match ts.kind(ty) {
+        Ty.Tuple(el) => {
+            var buf: [20]u8 = [0u8] ** 20
+            Ok((ts.elem(el, i), c.add_text(fmt_u64(&mut buf, i as u64))?))
+        },
+        _ => Ok((ts.field_ty(ty, i), c.add_text(ts.field_name(ty, i))?)),
+    }
 }
 
 /// std's `Str` inside a tuple, array or option: its bytes, field 0 (`b: []u8`), are equal.
@@ -358,7 +380,7 @@ fn eq_text_view(
     eq_seq(fl, c, ts, fa, fb, bytes, bytes, fail, sp)
 }
 
-/// An enum: the tags are equal and, for `?T`, so are the payloads.
+/// An enum: the tags are equal and so are the payloads of the variant they name.
 @recursive(max_depth = 1024)
 fn eq_enum(
     fl: &mut Fl,
@@ -393,19 +415,23 @@ fn eq_enum(
     )?
     let same = bin_temp(fl, c, ts, "eq", da, db, tag_ty, types.BOOL, sp)?
     branch_on(fl, same, fail, sp)?
-    if not is_option(ts, ty) { return Ok() }
-    let pt = variant_payload_mk(ts, ty, types.SOME_VARIANT)? ?? return Ok()
-    let some = c.int_op(types.SOME_VARIANT as i128, tag_ty)?
-    let is_some = bin_temp(fl, c, ts, "eq", da, some, tag_ty, types.BOOL, sp)?
-    let payload_bb = fl.b.new_block()?
     let done = fl.b.new_block()?
     set_merge(fl, done, sp)
-    branch(fl, is_some, payload_bb, done, sp)?
-    fl.b.switch_to(payload_bb)
-    let vn = variant_name_text(ts, c, ty, types.SOME_VARIANT)?
-    let qa = Operand.Copy(c.variant(pa, types.SOME_VARIANT, vn)?)
-    let qb = Operand.Copy(c.variant(pb, types.SOME_VARIANT, vn)?)
-    eq_values(fl, c, ts, qa, qb, pt, pt, fail, sp)?
+    for v in 0..nv {
+        let pt = variant_payload_mk(ts, ty, v)? ?? continue
+        let tag = c.int_op(v as i128, tag_ty)?
+        let is_v = bin_temp(fl, c, ts, "eq", da, tag, tag_ty, types.BOOL, sp)?
+        let payload_bb = fl.b.new_block()?
+        let next = fl.b.new_block()?
+        branch(fl, is_v, payload_bb, next, sp)?
+        fl.b.switch_to(payload_bb)
+        let vn = variant_name_text(ts, c, ty, v)?
+        let qa = Operand.Copy(c.variant(pa, v, vn)?)
+        let qb = Operand.Copy(c.variant(pb, v, vn)?)
+        eq_values(fl, c, ts, qa, qb, pt, pt, fail, sp)?
+        goto(fl, done, sp)?
+        fl.b.switch_to(next)
+    }
     goto(fl, done, sp)?
     fl.b.switch_to(done)
     Ok()

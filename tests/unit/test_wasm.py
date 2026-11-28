@@ -46,7 +46,7 @@ import staticlink
 import targets
 import wasm_seed
 from tests import compiler
-from tests.procs import corpus_slice, corpus_wide, scaled, workers
+from tests.procs import corpus_slice, corpus_wide, full_tier, scaled, workers
 from tests.run_tests import parse_expectations
 from tests.stdgraph import reaches
 
@@ -98,9 +98,14 @@ def runner(dirs: list[str]) -> list[str]:
     return out
 
 
+KILLED_STATUSES = (-9, 137)  # SIGKILL, as Popen and as a shell report it: the memory guard
+
+
 def charmc(args: list[str], cwd: str | None = None, env: dict[str, str] | None = None,
-           timeout: float = 600) -> subprocess.CompletedProcess:
-    return subprocess.run(compiler.command() + args, capture_output=True, text=True, cwd=cwd, env=env,
+           timeout: float = 600, slot: bool = False) -> subprocess.CompletedProcess:
+    """charmc with `args`; `slot`: behind tools/coord/charmc-slot, which bounds the concurrent -O2 builds."""
+    wrap = [os.path.join(REPO, "tools", "coord", "charmc-slot")] if slot else []
+    return subprocess.run(wrap + compiler.command() + args, capture_output=True, text=True, cwd=cwd, env=env,
                           timeout=scaled(timeout))
 
 
@@ -693,6 +698,12 @@ class SeedTests(unittest.TestCase):
             if archive.returncode != 0:
                 self.skipTest(f"no git history with the seed's commit {commit}")
             subprocess.run(["tar", "-x", "-C", tmp], input=archive.stdout, check=True, timeout=scaled(120))
+            # A wasm charmc cannot run fmt plugins (and the plugin lives outside charmc/): drop the line.
+            toml = os.path.join(tmp, "charmc", "charmi.toml")
+            with open(toml, encoding="utf-8") as f:
+                text = f.read()
+            with open(toml, "w", encoding="utf-8") as f:
+                f.write(re.sub(r"(?m)^plugins = .*\n", "", text))
             args = ["check", os.path.join(tmp, "charmc", "src", "main.charmi"), "--stdlib", os.path.join(tmp, "std"),
                     "--target", host_triple() or "x86_64-unknown-linux-llvm"]
             p = run_seed(seed, args, os.path.join(tmp, "charmc"), [tmp], 900)
@@ -755,9 +766,11 @@ class SeedStackTests(unittest.TestCase):
     """charmc's wasm entry point fits STACK_BUDGET."""
 
     @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
+    @full_tier("-O2 build")
     def test_wasm_entry_stack_fits_the_budget(self):
         # A count, not a time: P0202's bound of `charmi:env_start` against STACK_BUDGET.  The bound needs LLVM's frame
-        # sizes, so this is the seed's whole -O2 build (about 6 min, 3 GB): the cross stage, not the unit stage.
+        # sizes, so this is the seed's whole -O2 build (about 6 min, 3 GB): full tier only (the quick tier's lanes would be
+        # held red by a memory kill), and through charmc-slot like every direct -O2 HEAD build (CLAUDE.md).
         need_sdk(self)
         sys.path.insert(0, os.path.join(REPO, "tools"))
         import wasm_seed  # noqa: E402
@@ -766,7 +779,8 @@ class SeedStackTests(unittest.TestCase):
         env = dict(os.environ, CHARMI_NO_CACHE="1", CHARMI_STACK_REPORT="1")
         with tempfile.TemporaryDirectory() as tmp:
             r = charmc(flags + ["-o", os.path.join(tmp, "charmc.wasm")], cwd=os.path.join(REPO, "charmc"), env=env,
-                       timeout=1800)
+                       timeout=1800, slot=True)
+        self.assertNotIn(r.returncode, KILLED_STATUSES, "killed (memory), retry: the -O2 build was SIGKILLed")
         self.assertNotIn("P0202", r.stdout + r.stderr, r.stderr[-6000:])
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
         self.assertIn("stack report: `charmi:env_start` may need", r.stderr)

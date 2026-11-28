@@ -1,0 +1,232 @@
+// web: a web front end shipped inside one static Charmi binary (pkg/web/docs/front-ends.md; push: pkg/web/docs/push.md).
+// The first-party package `web` (`charmi add web`), the app layer over std.http, std.web.push and std.web.ts.
+//
+//     import std.http
+//     import web
+//
+//     const DIST = @embed_dir("../web/dist")          // the front end's build output, compiled in
+//
+//     const App = struct { live: web.Live(Board) }
+//
+//     fn events(app: &App, req: &http.Request, res: &mut http.Response) !void { app.live.stream(req, res) }
+//
+//     const ROUTES = (
+//         http.get("/api/board", board),
+//         http.get("/api/events", events),
+//         web.spa(DIST),                              // last: everything the API routes did not take
+//     )
+//
+// * `web.spa(DIST)` serves the single-page app: files with ETags and the right cache policy (fingerprinted assets
+//   immutable, everything else revalidated), `index.html` for the front end's own routes (never for `/api/*` or a
+//   missing asset), and the client snippet, injected into `index.html`, that reloads the page when a new build of
+//   the server comes up (web.site).
+// * `web.Live(T)` is a typed live channel: `app.live.publish(&board)?` sends JSON to every open page over
+//   Server-Sent Events, resumed with `Last-Event-ID` after a reconnect, safe from any fiber (web.live).
+// * `web.Push(Login)` is Web Push in one type: the key and the devices in the app's database, the routes the page
+//   subscribes through, `notify(login, note)` with gone devices pruned (web.push_hub; tests: web.PushTestService).
+// * `web.typescript(&[Board])` is the TypeScript declaration of the shared types, generated at compile time from
+//   the same reflection std.json encodes with: one source of truth for both sides (std.web.ts), after the
+//   declarations of the browser client (web.client); `web.write_types` writes both files.
+// * `web.tailscale_login(req)` is who a request came from when `tailscale serve` proxied it (web.tailscale).
+//
+// The name: web is the browser-facing side of a program (its pages, their reloads, their live data); std.cli
+// already uses "app" (`@cli.app`, the program's settings), and std.http stays the protocol.
+
+pub import live
+pub import oidc
+pub import push_hub
+pub import push_service
+pub import session
+pub import site
+pub import std.web.push
+pub import std.web.ts
+pub import tailscale
+
+import client
+import pwa as app_manifest
+import std.collections.List
+import std.embed
+import std.env.Env
+import std.http
+import std.io
+import std.mem
+import std.testing
+
+/// A typed live channel (web.live).
+pub fn Live(comptime T: type) type { live.Live(T) }
+
+pub const LiveOptions = live.LiveOptions
+pub const PublishError = live.PublishError
+/// The generated SPA handler (web.site).
+pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type { site.Spa(d, opts) }
+
+pub const SpaOptions = site.SpaOptions
+
+/// The route that serves `d` as a single-page app (web.site): put it last in the route tuple.
+pub fn spa(comptime d: embed.Dir) http.server.Route(@type_of(Spa(d, SpaOptions.default()).serve)) {
+    site.spa(d)
+}
+
+/// As `spa`, with options (`web.SpaOptions.default()` and the fields to change).
+pub fn spa_with(comptime d: embed.Dir, comptime opts: SpaOptions) http.server.Route(
+    @type_of(Spa(d, opts).serve),
+) {
+    site.spa_with(d, opts)
+}
+
+/// The text of a TypeScript file declaring the types a server and its front end share (std.web.ts), after the
+/// browser client's declarations (web.client): `const API_TS = web.typescript(&[Board, Message])`.
+pub fn typescript(comptime types: []type) []u8 { ts.typescript_with(client.CLIENT_DTS, types) }
+
+/// The ES module of the browser side of `push.routes` for apps without web.spa: `import { push } from "./lib/charmi"`
+/// (web.client).  Write it with `write_client`, and test that the file is current with `@embed_file`.
+pub const CLIENT_TS: []u8 = client.CLIENT_TS
+
+/// Writes `CLIENT_TS` to `path` (say `web/src/lib/charmi.ts`) unless the file already holds it; whether it wrote.
+pub fn write_client(env: &Env, path: []u8) io.IoError!bool {
+    ts.write_typescript(env, path, CLIENT_TS)
+}
+
+/// Writes a `typescript(..)` text to `path` unless the file already holds it; whether it wrote.
+pub fn write_typescript(env: &Env, path: []u8, text: []u8) io.IoError!bool {
+    ts.write_typescript(env, path, text)
+}
+
+/// Writes a `typescript(..)` text to `path` and the browser client (`CLIENT_TS`) to `charmi.ts` beside it, each
+/// only when it differs; whether either did: `web.write_types(&env, "web/src/lib/api.ts", API_TS)?`.
+pub fn write_types(env: &Env, path: []u8, text: []u8) !bool {
+    let wrote_types = ts.write_typescript(env, path, text)?
+    let dir_len = match mem.last_index_of(u8, path, b'/') {
+        Some(slash) => slash +% 1,
+        None => 0,
+    }
+    defer var client_path = List(u8).init(env.allocator())
+    client_path.extend_from_slice(path.slice(0, dir_len) ?? "")?
+    client_path.extend_from_slice(CLIENT_FILE)?
+    let wrote_client = ts.write_typescript(env, client_path.as_slice(), CLIENT_TS)?
+    Ok(wrote_types or wrote_client)
+}
+
+/// The name `write_types` gives the browser client, beside the types' file.
+pub const CLIENT_FILE: []u8 = "charmi.ts"
+
+/// The Tailscale identity (login, optional name and profile pic) of a proxied request (web.tailscale).
+pub const TailscaleUser = tailscale.TailscaleUser
+
+/// The Tailscale user of the person a request came from, when `tailscale serve` proxied it (web.tailscale).
+pub fn tailscale_user(req: &http.Request) ?TailscaleUser { tailscale.user(req) }
+
+/// The Tailscale login of the person a request came from, when `tailscale serve` proxied it (web.tailscale).
+pub fn tailscale_login(req: &http.Request) ?[]u8 { tailscale.login(req) }
+
+/// Borrowed authenticated user (`email`, optional `name` and avatar `pic`) for `SessionCookie` (web.session).
+pub const User = session.User
+
+/// Verified, owned session decoded from a `SessionCookie` (web.session).
+pub const Session = session.Session
+
+/// Stateless HMAC-SHA256 signed session cookie issuer and verifier (web.session).
+pub const SessionCookie = session.SessionCookie
+
+/// Configuration for `SessionCookie` (web.session).
+pub const SessionOptions = session.SessionOptions
+
+/// Why a `SessionCookie` operation failed (web.session).
+pub const SessionError = session.SessionError
+
+/// OpenID Connect Authorization Code + PKCE (`S256`) login flow (web.oidc).
+pub const Oidc = oidc.Oidc
+
+/// Configuration for `Oidc.google` (web.oidc).
+pub const GoogleOptions = oidc.GoogleOptions
+
+/// Configuration for `Oidc.custom` (web.oidc).
+pub const OidcConfig = oidc.OidcConfig
+
+/// Verified identity and safe `return_to` returned by `Oidc.finish_login` (web.oidc).
+pub const OidcLogin = oidc.OidcLogin
+
+/// Why an OIDC setup or login step failed (web.oidc).
+pub const OidcError = oidc.OidcError
+
+/// The web app manifest of `web.pwa` (web.pwa): `web.Manifest.named("notes").icon(web.Icon.png(..))`.
+pub const Manifest = app_manifest.Manifest
+
+/// A manifest icon (web.pwa).
+pub const Icon = app_manifest.Icon
+
+/// How an installed app is shown (web.pwa).
+pub const Display = app_manifest.Display
+
+/// `spa(d)` as an installable app (web.pwa): the manifest `m`, a generated service worker that precaches the
+/// tree under its build id, and the client snippet registering it.  Put it last.
+pub fn pwa(comptime d: embed.Dir, comptime m: Manifest) http.server.Route(
+    @type_of(Spa(d, SpaOptions.default().with_manifest(m)).serve),
+) {
+    site.spa_with(d, SpaOptions.default().with_manifest(m))
+}
+
+/// Web Push as one type (web.push_hub): the VAPID key and the devices of each audience `A` in the app's
+/// database, the routes the page subscribes through, and `notify(audience, note)`.
+pub fn Push(comptime A: type) type { push_hub.Push(A) }
+
+/// How a `web.Push` sends (web.push_hub).
+pub const PushOptions = push_hub.PushOptions
+
+/// What a notification did: `delivered`, `pruned`, `failed` (web.push_hub).
+pub const Sent = push_hub.Sent
+
+/// Why a `web.Push` call failed (web.push_hub).
+pub const PushError = push_hub.HubError
+
+/// A notification as web's service worker shows it (std.web.push).
+pub const Notification = push.Notification
+
+/// The one std.db.migrate step that makes `web.Push`'s tables, in the app's plan:
+/// `steps: &[Step.sql("tables", ..), web.PUSH_STEP]`.  It always makes the current `PUSH_SCHEMA`; the hub
+/// upgrades its own tables later, so the plan never needs another step for it (web.push_hub).
+pub const PUSH_STEP = push_hub.PUSH_STEP
+
+/// `web.Push`'s tables as this package declares them: the declared side of the app's schema-drift test.
+pub const PUSH_SCHEMA = push_hub.PUSH_SCHEMA
+
+/// `&[PUSH_STEP]`, the earlier form: list `web.PUSH_STEP` instead.
+pub const PUSH_STEPS = push_hub.PUSH_STEPS
+
+/// A push service on loopback for tests (web.push_service).
+pub const PushTestService = push_service.TestService
+
+/// The build id of an embedded tree (16 hex digits): what the page compares to reload on a new build.
+pub fn build_id(d: embed.Dir) [16]u8 { site.build_id(d) }
+
+test "the routes web makes compile in a route tuple" {
+    const ROUTES = (spa(TREE), pwa(TREE, Manifest.named("t")))
+    testing.expect(build_id(TREE).len == 16)?
+    testing.expect(typescript(&[LiveOptions]).len > 0)?
+    let _ = ROUTES
+}
+
+test "write_types writes the types and the client beside them, each only when it changed" (
+    env: Env,
+) {
+    defer env.finish()
+    let fs = env.fs()
+    let _ = fs.remove_file("charmi-web-types-test/api.ts")
+    let _ = fs.remove_file("charmi-web-types-test/charmi.ts")
+    let _ = fs.remove_dir("charmi-web-types-test")
+    fs.create_dir_all("charmi-web-types-test")?
+    const TS = typescript(&[LiveOptions])
+    let first = write_types(&env, "charmi-web-types-test/api.ts", TS)?
+    let again = write_types(&env, "charmi-web-types-test/api.ts", TS)?
+    defer let types = fs.read_file(env.allocator(), "charmi-web-types-test/api.ts")?
+    defer let client_ts = fs.read_file(env.allocator(), "charmi-web-types-test/charmi.ts")?
+    let same_types = types.as_slice() == TS
+    let same_client = client_ts.as_slice() == CLIENT_TS
+    fs.remove_file("charmi-web-types-test/api.ts")?
+    fs.remove_file("charmi-web-types-test/charmi.ts")?
+    fs.remove_dir("charmi-web-types-test")?
+    testing.expect(first and not again)?
+    testing.expect(same_types and same_client)?
+}
+
+const TREE: embed.Dir = @embed_dir("testdata/site")

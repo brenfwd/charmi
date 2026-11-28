@@ -13,7 +13,7 @@ refuses.  `add` never waits for a smoke (the batch's preflight, spot checks and 
 Fast path (tools/coord/fast_lane.py, a thread of the runner, never behind a batch): the lane is merged onto
 origin/<trunk> in the worktree charmi-queue-fast, fmt and regen drift is folded into the merge, `./x preflight` and the
 lane's --tests run, and the merge (`--no-ff`, one first-parent commit per lane) is pushed to the trunk under a short
-lock (push.lock).  master-ci is started at once.  A master-ci RED whose bisect names a fast lane's merge is reverted
+lock (push.lock).  master-ci is started at once.  A master-ci bootstrap/charmc-build RED whose bisect names a landed lane's merge is reverted
 on the trunk: `REVERTED <lane> ...`, the lane to needs-author.  Its next landing reapplies the reverted work.
 An optimistic lane takes the same path after fast lanes, with one more check before the push: `./ci.sh --quick
 --affected` (no bootstrap, no -O2 build or variant matrix).  More than 2 reverts in a category's last 10 optimistic
@@ -23,11 +23,18 @@ Gated path: batches of at most MAX_BATCH lanes, oldest first, skipping lanes tha
 batch (they wait for the next), merged naively (`--no-ff`) as branch `integ`, pushed to origin/integ, then:
 
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
-           ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next batch
+           ->  smoke (tools/coord/smoke.sh: std-link, wasm, static on the dev charmc)
+           ->  bootstrap (gate.sh bootstrap)  ->  push to master (fast-forward)  ->  LANDED, next batch
+
+The batch gate is fast (the bootstrap fixpoint, no main test tier); master-ci runs the full tier on what lands.  A batch
+that changes the seed or toolchain pins (FULL_GATE_*) keeps `gate.sh full`, and only that gate records the tree for
+master-ci.  Priority lanes batch together, ahead of the others.  master-ci's RED is logged `TRUNK RED ... (fixer)`; only a
+bootstrap or charmc-build failure reverts the culprit's merge (gated lanes record theirs).
 
 A conflict outside the generated files (VS Code snapshots, which take a side and are regenerated) sends the lane to
 needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (`BISECT`, one `PROBE` per prefix:
-master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red:
+master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red (a bootstrap red that names failing corpus tests is first attributed with the dev
+charmc: `ATTRIBUTE`, `PROBE dev re-run`, ~2 min a probe; the bootstrap bisect is the fallback; a spot-check red that names failing targets re-runs only those, `PROBE spot re-run`, and after an eviction re-runs them again before resuming, so several culprits go in one pass; the spot checks add up to SPOT_CORPUS_CAP import-closure tests):
 `EVICTED <lane> <stage> <evidence>`, the lane to needs-author, the rest merged again and re-run from the red stage
 (regen always runs again).  A red it cannot pin on a lane (the trunk itself red, a flake, a push or fetch stage)
 waits, with no deadline, for a fixer's push to origin/integ; the batch then starts again from preflight.  With
@@ -64,6 +71,8 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
+from typing import NamedTuple
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
@@ -78,6 +87,20 @@ import session_trailer
 from lane_class import GATED, LANDS_ALONE
 
 IDLE_SECONDS = 1800
+# A batch changing the seed or toolchain pins keeps the full gate; every other batch gets the fast gate (bootstrap
+# runs in it anyway and catches changes to bootstrap/, ci.sh, gate.sh and the other dependencies).
+FULL_GATE_PATHS = ("tools/wasm_seed.py",)  # the seed-cut logic
+FULL_GATE_DEPS = ("seed", "llvm", "llvm-libc", "llvm-libc-macos", "libcxx", "llvm-static")  # third_party/deps.toml tables
+DEPS_TOML = "third_party/deps.toml"
+SPOT_CORPUS_CAP = 200  # import-closure corpus tests in the spot checks (distance-first: every direct importer of a typical lane)
+ATTRIBUTE_MAX = 12  # failing tests a dev re-run attributes a bootstrap red with; more only slow each probe
+AUTOFMT_MAX = 20  # files an fmt-only red may have reformatted on integ; more is a lane's mess
+FORMATTER_PATHS = ("charmc/src/fmt/", "charmc/src/frontend/")  # a change here reformats files nobody wrote
+# A lane touching one of these changes what the checks accept: a red file it did not touch may be its doing.
+# (The style-lint allow/baseline tsv files are per-file data: another lane lowering its rows cannot redden mine.)
+RULE_PATHS = (*FORMATTER_PATHS, "tools/style_lint.py", "tools/ratchet.py", "tools/lint.py",
+              "tools/preflight.py", "tools/codemods/defer_let.py", "bootstrap/")
+TRAIN_CHARMC = "train-charmc"  # under the log directory: the compiler the red preflight built, for fmt probes
 MAX_BATCH = 4  # lanes in one gated batch; the oldest first, the rest wait for the next batch
 NEEDS_AUTHOR = "needs-author"  # state directory: lanes held until their branch moves
 PUSH_LOCK = "push.lock"  # under the queue directory: held for each push to the trunk (fast lanes, batch landings)
@@ -479,9 +502,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"queue: --tests names files that do not exist on {lane} ({tip[:8]}): {' '.join(gone)}", file=sys.stderr)
         return 2
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
-    if trailers:
-        print(f"queue: {lane}: {session_trailer.refusal(trailers)}", file=sys.stderr)
-        return 2
+    if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
+        print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
     # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
@@ -497,7 +519,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         write_entry(os.path.join(state("pending"), name),
                     {"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip,
                      "clashes": clashes, "smoke": bool(smoke), "quiet": bool(args.quiet), "path": lane_path,
-                     "priority": bool(args.priority), "revert": held[0].revert if held else ""})
+                     "priority": bool(args.priority), "revert": held[0].revert if held else "",
+                     "fixes": args.fixes_master_ci or ""})
         for e in held:  # the author's new add supersedes the hold; a reverted lane keeps its revert to reapply
             with contextlib.suppress(FileNotFoundError):
                 os.remove(e.path)
@@ -691,6 +714,7 @@ class Steps:
     def __init__(self, worktree: str, logs: str = QUEUE_LANE):
         self.worktree = worktree
         self.probes = 0
+        self.train_charmc = ""  # the compiler the red preflight built (saved by keep_red_logs), for fmt probes
         self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{logs}")
         self.master_ci_dir = os.path.expanduser(MASTER_CI_DIR)
         # Every lane waits on this one gate: its scopes get ten times a lane build's share of the CPUs (lib.sh).
@@ -731,6 +755,9 @@ class Steps:
     def begin(self) -> None:
         """A new train: the previous train's stage and gate logs go, so that `./x why queue` shows only this one's."""
         self.probes = 0
+        self.train_charmc = ""
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(self.log_dir, TRAIN_CHARMC))
         for path in glob.glob(os.path.join(self.log_dir, "*.out")) + glob.glob(os.path.join(self.log_dir, "*.log")):
             with contextlib.suppress(OSError):
                 os.remove(path)
@@ -742,7 +769,10 @@ class Steps:
 
     def keep_red_logs(self, sha: str) -> None:
         """The logs of the red stage move to log_dir/red-SHA before the eviction bisect probes (`./x why queue`
-        lists them first)."""
+        lists them first).  The dev compiler the red preflight built is kept too: fmt probes judge by it."""
+        built = os.path.join(self.worktree, "build", "dev", "charmc")
+        if os.path.isfile(built):
+            self.train_charmc = shutil.copy2(built, os.path.join(self.log_dir, TRAIN_CHARMC))
         keep = os.path.join(self.log_dir, f"red-{sha}")
         os.makedirs(keep, exist_ok=True)
         for path in glob.glob(os.path.join(self.log_dir, "*.out")) + glob.glob(os.path.join(self.log_dir, "*.log")):
@@ -770,9 +800,30 @@ class Steps:
         finally:
             self.log_dir = main
 
-    def preflight(self) -> tuple[bool, str]:
-        """Seconds: fmt --check, tracked scratch files, the seed check, the lint tests."""
-        return self.sh("preflight", os.path.join(self.worktree, "x"), "preflight", timeout=900)
+    def preflight(self, only: str | None = None, train_charmc: bool = False) -> tuple[bool, str]:
+        """Seconds: fmt --check, tracked scratch files, the seed check, the lint tests.  `only`: one check (a probe's
+        question); `train_charmc`: fmt by the compiler the red run built, not one built for this tree."""
+        argv = ["--only", only] if only else []
+        env = {"CHARMC": self.train_charmc} if train_charmc and self.train_charmc else None
+        ok, out = self.sh("preflight", os.path.join(self.worktree, "x"), "preflight", *argv, timeout=900, env=env)
+        laps = re.findall(r"^preflight: ([\w-]+ \d+ s)$", out, re.MULTILINE)
+        if laps:
+            log("PREFLIGHT " + ", ".join(laps))
+        return ok, out
+
+    def ratchet_update(self) -> tuple[bool, str]:
+        """Lower tools/ratchet.json to the current counts (`./x ratchet --update`); the caller checks and commits."""
+        return self.sh("ratchet", os.path.join(self.worktree, "x"), "ratchet", "--update")
+
+    def fmt(self, files: list[str]) -> tuple[bool, str]:
+        """Format `files` with this tree's dev compiler (the red preflight just built it) and commit them."""
+        ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *files)
+        if ok and git(self.worktree, "status", "--porcelain", "--", *files).stdout.strip():
+            git(self.worktree, "add", "--", *files)
+            ok = git(self.worktree, "commit", "-q", "-m", f"integ: charmi fmt ({' '.join(files)})").returncode == 0
+        else:
+            ok = False  # nothing changed: the formatter does not agree with the check
+        return ok, out
 
     def regen(self) -> tuple[bool, str]:
         """VS Code snapshots and decision numbers of the merged tree, committed (seconds; no charmc)."""
@@ -795,6 +846,75 @@ class Steps:
         self.write_stage_log("spot checks", ok, out)  # every run's output, once
         return ok, out
 
+    def dev_rerun(self, names: list[str]) -> tuple[bool, str]:
+        """The corpus tests `names` on this tree's dev charmc (the stage-1 compiler; ~2 min instead of a 20-minute
+        bootstrap).  The dev charmc is rebuilt when `HEAD:charmc` differs from the stamp of the last build (a mtime
+        check misses a deleted source file); std is read from the tree, not embedded, so it needs no stamp.  Names the
+        tree lacks are dropped: green when none is left.  `--local`: the bootstrap red is Linux's."""
+        words = drop_unmatched(self.worktree, [w for name in names for w in ("-k", name)], "dev re-run")
+        if not words:
+            ok, out = True, "no failing test is in this tree"
+            self.write_stage_log("dev re-run", ok, out)
+            return ok, out
+        ok, out = self.ensure_dev_charmc()
+        if not ok:
+            self.write_stage_log("dev re-run", ok, out)
+            return ok, out
+        return self.sh("dev re-run", os.path.join(self.worktree, "x"), "test", "--local", *words,
+                       env=self.dev_env(), timeout=1800)
+
+    def dev_env(self) -> dict[str, str]:
+        return {"CHARMC": os.path.join(self.worktree, "build", "dev", "charmc")}
+
+    def ensure_dev_charmc(self) -> tuple[bool, str]:
+        """build/dev/charmc for this tree, rebuilt when `HEAD:charmc` differs from the stamp of the last build."""
+        dev = os.path.join(self.worktree, "build", "dev")
+        stamp = os.path.join(dev, DEV_STAMP)
+        tree = git(self.worktree, "rev-parse", "HEAD:charmc").stdout.strip()
+        if read_text(stamp) == tree:
+            return True, ""
+        ok, out = self.sh("dev build", "sh", os.path.join(self.worktree, "tools", "coord", "devbuild.sh"),
+                          timeout=3600, write_log=False)
+        if not ok:
+            return False, f"dev build failed\n{out}"
+        os.makedirs(dev, exist_ok=True)
+        with open(stamp, "w", encoding="utf-8") as f:
+            f.write(tree)
+        return True, ""
+
+    def smoke(self, checks: list[str] | None = None) -> tuple[bool, str]:
+        """tools/coord/smoke.sh (std-link, wasm, static: what only master-ci caught) with this tree's dev charmc; `checks`
+        names the ones to run (a probe re-runs the failing ones).  Logs one `SMOKE` line with each check's seconds."""
+        ok, out = self.ensure_dev_charmc()
+        if not ok:
+            self.write_stage_log("smoke", ok, out)
+            return ok, out
+        ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
+                          os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
+                          env=self.dev_env(), timeout=600)
+        laps = SMOKE_LAP.findall(out)
+        if laps:
+            log("SMOKE " + ", ".join(f"{name} {secs} s" for name, secs in laps))
+        return ok, out
+
+    def spot_rerun(self, runs: list[list[str]]) -> tuple[bool, str]:
+        """The failing targets of a red spot stage (spot_failures) on this tree's dev charmc: one `./x test --local`
+        per run, in the format of `spot` (so a red one is parsed again).  Targets the tree lacks are dropped (a lane
+        added the test): green when none is left.  No preflight or regen: the targets need neither."""
+        kept = [words for words in (drop_unmatched(self.worktree, run, "spot re-run") for run in runs) if words]
+        if not kept:
+            ok, out = True, "no failing test is in this tree"
+            self.write_stage_log("spot re-run", ok, out)
+            return ok, out
+        ok, out = self.ensure_dev_charmc()
+        if ok:
+            results = [self.sh("spot re-run", os.path.join(self.worktree, "x"), "test", "--local", *words,
+                               env=self.dev_env(), timeout=1800, write_log=False) for words in kept]
+            out = "\n".join(f"$ ./x test {' '.join(words)}\n{text}" for words, (_, text) in zip(kept, results))
+            ok = all(passed for passed, _ in results)
+        self.write_stage_log("spot re-run", ok, out)
+        return ok, out
+
     def quick(self) -> tuple[bool, str]:
         """An optimistic lane's last check: ci.sh's quick tier on the stages its change affects (`--affected`
         against origin/<trunk>), in its own memory-capped scope; no bootstrap, no -O2 build, no variant matrix.
@@ -805,11 +925,16 @@ class Steps:
                        "--no-preflight", env={"CHARMI_CI_JOBS": os.environ.get("CHARMI_CI_JOBS", "8"), "TMPDIR": tmp},
                        timeout=3600)
 
-    def gate(self) -> tuple[bool, str]:
-        """The full gate, the same one a lane's `./x gate full` runs."""
-        ok, out = self.sh("full gate", "sh", os.path.join(self.worktree, "tools", "coord", "gate.sh"), "full",
+    def gate(self, mode: str = "full", stage: str = "full gate") -> tuple[bool, str]:
+        """A gate.sh run: the full gate (what a lane's `./x gate full` runs) or, for `bootstrap`, the batch gate."""
+        ok, out = self.sh(stage, "sh", os.path.join(self.worktree, "tools", "coord", "gate.sh"), mode,
                           env={"LANE": QUEUE_LANE, "CHARMI_GATE_LOG_DIR": self.log_dir}, timeout=14400)
         return ok and bool(GREEN_VERDICT.search(out)), out
+
+    def bootstrap_gate(self) -> tuple[bool, str]:
+        """The batch gate: the seed -> HEAD -> stage2 == stage3 fixpoint, no main test tier (master-ci runs that
+        after landing)."""
+        return self.gate("bootstrap", "bootstrap")
 
     def wait_for_push(self, tip: str) -> str:
         """Wait, with no deadline, until origin/integ is not `tip` (a fixer pushed); its new tip.  (A remote branch
@@ -886,14 +1011,25 @@ def is_publish_process(pid: int) -> bool:
 
 
 def is_process_of(pid: int, script: str) -> bool:
-    """Whether `pid` runs `script` (its command line says so); true where /proc cannot tell."""
+    """Whether `pid` runs `script` (its command line says so); true where nothing can tell."""
+    if not os.path.isdir("/proc"):
+        return ps_command_has(pid, script)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return script.encode() in f.read()
     except FileNotFoundError:
-        return not os.path.isdir("/proc/self")  # no such process, or no /proc at all
+        return False  # no such process
     except OSError:
         return True
+
+
+def ps_command_has(pid: int, script: str) -> bool:
+    """`is_process_of` without /proc (macOS): the command line from `ps`."""
+    try:
+        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return script in p.stdout
 
 
 def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
@@ -918,16 +1054,176 @@ FAILURE_LINE = re.compile(r"^(VERIFY |GATE |FAIL|ERROR|.*\b(FAIL|FAILED|Error|er
 GIT_WARNING = re.compile(r"^(warning|hint): ")
 
 
+UNITTEST_FAIL = re.compile(r"^(FAIL|ERROR): \S+")  # unittest's `FAIL: test_x (module.Class.test_x)`
+UNITTEST_ASSERT = re.compile(r"^\w*(Error|Exception)\b")  # the traceback's last line: `AssertionError: -9 != 0`
+KILLED = re.compile(r"\b(Killed|SIGKILL)\b|exit(?:ed)?(?: status| code)? (?:137|-9)\b|: -9 != 0\b")
+
+
+def first_unittest_failure(lines: list[str]) -> list[str]:
+    """The first failing test's name line and its assertion line (the next traceback end after it); [] if none."""
+    stripped = [line.strip() for line in lines]
+    for i, line in enumerate(stripped):
+        if UNITTEST_FAIL.match(line):
+            return [line, *[x for x in stripped[i + 1:] if UNITTEST_ASSERT.match(x)][:1]]
+    return []
+
+
 def failure_lines(text: str, n: int = 6) -> str:
-    """The evidence of a RED or EVICTED line: the output's failure lines (the last n), else its last lines; never
-    git's warnings (`warning: exhaustive rename detection was skipped`), which say nothing about the failure."""
+    """The evidence of a RED, EVICTED or FAST-RED line: the first failing test (name and assertion), then the
+    output's failure lines (the last n), else its last lines; never git's warnings (`warning: exhaustive rename
+    detection was skipped`), which say nothing about the failure.  A SIGKILLed child says so (memory: retry)."""
     lines = [line for line in text.strip().splitlines() if not GIT_WARNING.match(line.strip())]
     failing = [line for line in lines if FAILURE_LINE.match(line.strip())]
-    return last_lines("\n".join(failing or lines), n)
+    tail = (failing or lines)[-n:]
+    head = [line for line in first_unittest_failure(lines) if line not in [t.strip() for t in tail]]
+    note = ["killed (memory), retry"] if KILLED.search(text) else []
+    return last_lines("\n".join([*note, *head, *tail]), n + len(head) + len(note))
+
+
+class PreflightFailure(NamedTuple):
+    check: str  # scratch | trailer | lint | style-lint | ratchet | defer-let | fmt | seed | "" (not a preflight red)
+    files: list[str]  # repo paths the output names; [] = cannot attribute
+    commits: list[str]  # trailer only
+    autofmt: bool  # fmt, and every file from a `Diff in` line (not a syntax error: that is broken code)
+    autoratchet: bool = False  # ratchet, and it asks to lower the counts (`./x ratchet --update` may fix it)
+
+
+PREFLIGHT_FAIL = re.compile(r"^preflight: FAIL: (.*)$", re.MULTILINE)
+PREFLIGHT_FILE_LINES = {  # check -> the output lines that name its files (group 1 of each pattern)
+    "scratch": [r"^  (scratch/\S+)$"],
+    "style-lint": [r"^(\S+?):\d+: style-lint\[", r"^style-lint: tools/style-lint-baseline\.tsv: `[^\t`]+\t(\S+)\t"],
+    "ratchet": [r"^ratchet: decision citations: (\S+) rose", r"^ratchet: (?:files|functions) over .*: new ([\w./-]+\.\w+)"],
+    "seed": [r"^\s*--> (\S+?):\d+:\d+"],
+    "fmt": [r"^Diff in (\S+):$", r"^error: (\S+) not formatted"],
+}
+RATCHET_LOWER = "lower the counts"  # ratchet's FAIL line when tools/ratchet.json can be lowered
+RATCHET_BASELINE = "tools/ratchet.json"
+FMT_SYNTAX = re.compile(r"^error: (\S+) not formatted", re.MULTILINE)
+FAIL_CHECKS = (("tracked files under scratch/", "scratch"), ("Claude-Session trailer", "trailer"),
+               ("unconverted", "defer-let"), ("formatting check failed", "fmt"), ("uses a construct newer", "seed"))
+
+
+def preflight_failure(out: str) -> PreflightFailure:
+    """Which preflight check is red and the repo files its output names (the FAIL line decides the check)."""
+    fails = PREFLIGHT_FAIL.findall(out)
+    if not fails:
+        return PreflightFailure("", [], [], False)
+    fail = fails[-1]
+    check = next((name for text, name in FAIL_CHECKS if text in fail), "")
+    if not check and fail.startswith("lint"):  # style-lint and ratchet name files; the lint tests do not
+        check = next((c for c in ("style-lint", "ratchet") if re.search(rf"^{c}: FAIL", out, re.MULTILINE)), "lint")
+    commits = re.findall(r"\b[0-9a-f]{7,40}\b", fail.split(":")[0]) if check == "trailer" else []
+    files = [f for pattern in PREFLIGHT_FILE_LINES.get(check, []) for f in re.findall(pattern, out, re.MULTILINE)]
+    if check == "defer-let":
+        files = [f.strip() for f in fail.split(" in ", 1)[-1].split("\n")[0].split(",") if f.strip()]
+    autofmt = check == "fmt" and bool(files) and not FMT_SYNTAX.search(out)
+    autoratchet = check == "ratchet" and RATCHET_LOWER in out
+    return PreflightFailure(check, list(dict.fromkeys(files)), commits, autofmt, autoratchet)
+
+
+BOOTSTRAP_FAIL = re.compile(r"^\s*FAIL\s+((?:run|reject|test)/\S+)$", re.MULTILINE)
+
+
+def bootstrap_failures(out: str) -> list[str]:
+    """The corpus tests a red bootstrap names (`FAIL     run/x.charmi`, `FAIL     run/pkg/`), in order, deduped, at
+    most ATTRIBUTE_MAX; [] when it failed otherwise (build, stage2 != stage3)."""
+    return list(dict.fromkeys(BOOTSTRAP_FAIL.findall(out)))[:ATTRIBUTE_MAX]
+
+
+SPOT_RUN = re.compile(r"^\$ \./x test (.*)$", re.MULTILINE)  # Steps.spot's header of each run
+MODULE_TEST_FAIL = re.compile(r"^test (\S+): \".*\" \.\.\. FAILED$", re.MULTILINE)  # std/pkg/charmc test blocks
+UNITTEST_FAIL_ID = re.compile(r"^(?:FAIL|ERROR): (\w+) \((tests\.[\w.]+?)\.\w+\.\w+\)", re.MULTILINE)
+RUN_FAILED = re.compile(r"^x test: .*FAILED", re.MULTILINE)
+
+
+def module_target(worktree: str, module: str) -> str | None:
+    """The `./x test` argument that runs the test blocks of `module` (as `test MODULE: ...` names it): std.X and pkg.P.X
+    as they are, a charmc module (`frontend.parser`) as its file; None when that file is not in the tree."""
+    if module.startswith(("std.", "pkg.")):
+        return module
+    path = f"charmc/src/{module.replace('.', '/')}.charmi"
+    return path if os.path.exists(os.path.join(worktree, path)) else None
+
+
+def red_run_units(worktree: str, text: str) -> list[list[str]] | None:
+    """The arguments that re-run what one `./x test` run's output `text` failed, one unit per failing thing: a corpus
+    test (`-k NAME`), a test module, a unittest module with `-k test_name` for each failing test (the Class is not
+    needed: `-k` matches the name).  None when it names nothing (then the caller keeps the run whole)."""
+    modules = [module_target(worktree, m) for m in dict.fromkeys(MODULE_TEST_FAIL.findall(text))]
+    if None in modules:
+        return None
+    unit_tests: dict[str, list[str]] = {}
+    for name, module in UNITTEST_FAIL_ID.findall(text):
+        unit_tests.setdefault(module, []).append(name)
+    units = [[m] for m in modules]
+    units += [[m, *[w for n in dict.fromkeys(names) for w in ("-k", n)]] for m, names in unit_tests.items()]
+    units += [["-k", name] for name in dict.fromkeys(BOOTSTRAP_FAIL.findall(text))]
+    return units or None
+
+
+def unit_size(unit: list[str]) -> int:
+    return sum(w != "-k" for w in unit)
+
+
+class SpotRuns(list):
+    """spot_failures' runs; `capped` when failing targets beyond ATTRIBUTE_MAX were left out (a green re-run then
+    proves nothing about them)."""
+    capped = False
+
+
+def spot_failures(out: str, worktree: str = "") -> SpotRuns:
+    """`./x test` argument lists that re-run what a red spot stage failed, one per red run: its failing corpus tests,
+    test modules (std.X | pkg.P.X | charmc/src/<path>.charmi) and unittest modules with -k NAME; a red run that names
+    nothing (a build error, a kill) is kept whole.  Green runs are dropped.  Only the first ATTRIBUTE_MAX failing
+    targets of a run are kept (the re-run of 200 tests cost 26 min, 2026-11-27); [] when no run is red (the caller
+    bisects as before)."""
+    heads = list(SPOT_RUN.finditer(out))
+    runs = SpotRuns()
+    for head, nxt in zip(heads, heads[1:] + [None]):
+        text = out[head.end():nxt.start() if nxt else len(out)]
+        units = red_run_units(worktree, text)
+        if units is None and not RUN_FAILED.search(text):
+            continue  # green
+        kept, size = [], 0
+        for unit in units or []:
+            if kept and size + unit_size(unit) > ATTRIBUTE_MAX:
+                runs.capped = True
+                break
+            kept.append(unit)
+            size += unit_size(unit)
+        run = [w for unit in kept for w in unit] or shlex.split(head.group(1))
+        if run not in runs:
+            runs.append(run)
+    return runs
+
+
+SMOKE_LAP = re.compile(r"^SMOKE (\S+) (?:PASS|FAIL) (\d+) s", re.MULTILINE)
+SMOKE_FAIL = re.compile(r"^FAIL     smoke/(\S+)$", re.MULTILINE)  # tools/coord/smoke.sh
+
+
+def smoke_failures(out: str) -> list[str]:
+    """The smoke checks a red smoke stage names, in order."""
+    return list(dict.fromkeys(SMOKE_FAIL.findall(out)))
+
+
+def spot_target_names(runs: list[list[str]]) -> list[str]:
+    """The targets of `runs` for a log line: the arguments without the `-k`s."""
+    return [w for run in runs for w in run if w != "-k"]
 
 
 def short(worktree: str) -> str:
     return git(worktree, "rev-parse", "--short", "HEAD").stdout.strip()
+
+
+DEV_STAMP = "charmc.tree"  # build/dev/: the `HEAD:charmc` tree id of the dev charmc built there
+
+
+def read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 UNMATCHED_PROBE = """
@@ -946,17 +1242,23 @@ def matched_tests(worktree: str, entry: Entry) -> list[str]:
     if gone:  # a file the merge removed or renamed: K0301 "cannot read input file" evicted its lane (2026-11-25)
         log(f"WARN {entry.lane}: --tests file(s) not in the merged tree, not run: {', '.join(gone)}")
         words = [w for w in words if w not in gone]
+    return drop_unmatched(worktree, words, entry.lane)
+
+
+def drop_unmatched(worktree: str, words: list[str], who: str) -> list[str]:
+    """`words` (`./x test` arguments) without the targets that match no test in the tree; each dropped target is
+    logged as a NOTE for `who`."""
     if not words:
         return []
     done = subprocess.run([sys.executable, "-I", "-c", UNMATCHED_PROBE, *words], cwd=worktree, capture_output=True,
                           text=True, check=False, timeout=120)
     if done.returncode != 0:  # not silent: a broken probe would otherwise let every typo turn the train red
-        log(f"NOTE {entry.lane}: the unmatched-targets probe failed, all --tests run: {last_lines(done.stderr)}")
+        log(f"NOTE {who}: the unmatched-targets probe failed, all --tests run: {last_lines(done.stderr)}")
         return words
     unmatched = set(done.stdout.split("\n")) - {""}
     if not unmatched:
         return words
-    log(f"NOTE {entry.lane}: --tests target(s) matching no test, not run: {', '.join(sorted(unmatched))}")
+    log(f"NOTE {who}: --tests target(s) matching no test, not run: {', '.join(sorted(unmatched))}")
     kept, args = [], iter(words)
     for word in args:
         if word == "-k":
@@ -974,15 +1276,81 @@ def import_closure_runs(worktree: str) -> list[list[str]]:
     script = os.path.join(worktree, "tools", "affected.py")
     if not os.path.isfile(script):
         return []
-    done = subprocess.run([sys.executable, "-I", script, "--corpus-tests", "--base", ORIGIN_TRUNK], cwd=worktree,
+    done = subprocess.run([sys.executable, "-I", script, "--corpus-tests", "--cap", str(SPOT_CORPUS_CAP), "--base", ORIGIN_TRUNK],
+                          cwd=worktree,
                           capture_output=True, text=True, check=False, timeout=120)
     if done.returncode != 0:
         log(f"NOTE import-closure selection failed, skipped: {last_lines(done.stderr)}")
         return []
     names = done.stdout.split()
     if names:
-        log(f"IMPORT CLOSURE {len(names)} corpus test(s) added to the spot checks")
+        total = re.search(r"closure: (\d+) corpus test", done.stderr)  # the uncapped count, when the tool says it
+        of = f" of {total.group(1)}" if total else ""
+        log(f"IMPORT CLOSURE {len(names)}{of} corpus test(s) added to the spot checks")
     return [[word for name in names for word in ("-k", name)]] if names else []
+
+
+TOOLING_PREFIXES = ("tools/", "tests/unit/", ".xcli/")
+
+
+def tooling_unit_modules(worktree: str, files: set[str]) -> list[str]:
+    """The tests/unit modules to run for a lane that changed `files`: a changed test module itself, and every module
+    that names a changed tools/ file (its import path `tools.coord.x` / `x`, or its path) in its source.  The whole
+    suite is not run: test_cross alone takes 26 min.  Sorted; [] when the lane touches no tooling."""
+    touched = sorted(f for f in files if f.startswith(TOOLING_PREFIXES))
+    if not touched:
+        return []
+    names = {os.path.splitext(os.path.basename(f))[0] for f in touched if not f.startswith("tests/unit/")}
+    paths = [f for f in touched if not f.startswith("tests/unit/")]
+    unit_dir = os.path.join(worktree, "tests", "unit")
+    modules = []
+    for entry in sorted(os.listdir(unit_dir)) if os.path.isdir(unit_dir) else []:
+        if not (entry.startswith("test_") and entry.endswith(".py")):
+            continue
+        rel = f"tests/unit/{entry}"
+        text = read_text(os.path.join(unit_dir, entry))
+        imports = re.compile(r"^\s*(?:from|import)\b[^\n]*\b(?:%s)\b" % "|".join(map(re.escape, names)), re.MULTILINE) if names else None
+        if rel in touched or (imports and imports.search(text)) or any(p in text for p in paths):
+            modules.append("tests.unit." + entry[:-3])
+    return modules
+
+
+def tooling_unit_runs(worktree: str, train: list[Entry]) -> list[list[str]]:
+    """One `./x test` run of the tests/unit modules (tooling_unit_modules) the train's lanes can break, minus the ones
+    their --tests already name: a fast tooling lane broke unrelated unit tests that only master-ci saw (2026-11-27)."""
+    changed = set().union(*lane_files(worktree, train).values()) if train else set()
+    named = {w for e in train for w in e.tests.split()}
+    modules = [m for m in tooling_unit_modules(worktree, changed) if m not in named]
+    if modules:
+        log(f"TOOLING UNIT {len(modules)} unit module(s) added to the spot checks: {' '.join(modules)}")
+    return [modules] if modules else []
+
+
+# Unit modules too slow for the spot checks (measured: test_cross cross-compiles the corpus, ~26 min; master-ci's
+# full tier runs it on what lands).  A lane naming one gets it only when the train touches CROSS_PATHS or the lane
+# narrows it with `-k` (then it is a filtered run, kept as named).
+SLOW_UNIT_MODULES = ("tests.unit.test_cross",)
+CROSS_PATHS = ("tests/unit/test_cross.py", "tests/unit/test_wasm.py", "tools/cross", "tools/affected.py",
+               "charmc/src/codegen/", "charmc/src/target", "charmc/src/link", "charmc/src/driver", "std/sys/", "std/os/",
+               "std/platform", "third_party/", "bootstrap/", "tests/charmc/wasm_build.py", "tests/run_tests.py")
+
+
+def touches_cross(worktree: str) -> bool:
+    """Does the train change cross/darwin/target code (CROSS_PATHS)?  True when the diff cannot be read."""
+    done = git(worktree, "diff", "--name-only", f"{ORIGIN_TRUNK}...HEAD")
+    if done.returncode != 0:
+        return True
+    return any(path.startswith(CROSS_PATHS) or "darwin" in path or "macos" in path for path in done.stdout.split())
+
+
+def drop_slow_modules(worktree: str, words: list[str]) -> list[str]:
+    """`words` without the whole-module slow unit modules (SLOW_UNIT_MODULES), unless the train touches cross code
+    or the words carry `-k` filters (an explicit narrowing); each drop is logged."""
+    slow = [w for w in words if w in SLOW_UNIT_MODULES]
+    if not slow or "-k" in words or touches_cross(worktree):
+        return words
+    log(f"NOTE slow unit module(s) not run in the spot checks (no cross/target path changed; master-ci runs them): {', '.join(slow)}")
+    return [w for w in words if w not in slow]
 
 
 def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
@@ -994,7 +1362,7 @@ def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     plain: list[str] = []
     filtered: list[list[str]] = []
     for e in train:
-        words = matched_tests(worktree, e)
+        words = drop_slow_modules(worktree, matched_tests(worktree, e))
         if "-k" in words:
             if words not in filtered:
                 filtered.append(words)
@@ -1130,15 +1498,42 @@ def record_gated(worktree: str, gate_output: str) -> None:
             os.remove(old)
 
 
+def pins_changed(worktree: str) -> list[str]:
+    """The FULL_GATE_DEPS tables of third_party/deps.toml that HEAD changes against origin/<trunk>."""
+    def tables(ref: str) -> dict:
+        text = git(worktree, "show", f"{ref}:{DEPS_TOML}").stdout
+        try:
+            return tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return {"": text}  # unreadable: any difference counts
+    old, new = tables(ORIGIN_TRUNK), tables("HEAD")
+    if "" in old or "" in new:
+        return [DEPS_TOML] if old != new else []
+    return [t for t in FULL_GATE_DEPS if old.get(t) != new.get(t)]
+
+
+def needs_full_gate(worktree: str) -> bool:
+    """Whether the batch on HEAD changes the seed or the toolchain pins (FULL_GATE_DEPS tables of deps.toml,
+    FULL_GATE_PATHS): those keep the full gate."""
+    names = git(worktree, "diff", "--name-only", f"{ORIGIN_TRUNK}...HEAD").stdout.split()
+    if any(n in FULL_GATE_PATHS for n in names):
+        return True
+    return DEPS_TOML in names and bool(pins_changed(worktree))
+
+
 def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish: bool = True,
                resume_at: str = "") -> tuple[str, str]:
-    """preflight, regen, spot checks, full gate on HEAD (= origin/integ); ("", "") when all are green, else the
-    first red stage and its output.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts).
+    """preflight, regen, spot checks, smoke (tools/coord/smoke.sh: ~100 s on the dev charmc), then the bootstrap fixpoint (the fast batch gate) on HEAD (= origin/integ), or
+    the full gate when the batch touches FULL_GATE_PATHS (seed, toolchain); ("", "") when all are green, else the
+    first red stage and its output.  master-ci runs the full tier on what lands.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts).
     A probe of the eviction bisect stops after stage `upto` and publishes nothing.  `resume_at` (after an
     eviction): the stages before it passed with the evicted lane in and are skipped, but regen, which commits the
     generated files of the merged tree, always runs."""
+    full = needs_full_gate(worktree)
+    log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, smoke, bootstrap'})")
     stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))),
-              ("full gate", steps.gate))
+              ("smoke", steps.smoke),
+              ("full gate", steps.gate) if full else ("bootstrap", steps.bootstrap_gate))
     names = [name for name, _ in stages]
     first = names.index(resume_at) if resume_at in names else 0
     for index, (name, run) in enumerate(stages):
@@ -1157,7 +1552,7 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
         # (2026-11-18, 5 green gates of bugs-b after a master push).  A failed push means a fixer did push.
         if rev(worktree, "HEAD") != rev(worktree, f"origin/{INTEG}") and not push_integ(worktree):
             return "push", f"pushing the {name} commit to origin/{INTEG} failed: someone pushed meanwhile"
-        if name == "full gate":
+        if name == "full gate":  # only a full gate: master-ci skips the run of a by-gate tree, a fast-gated one needs its run
             record_gated(worktree, out)
         log(f"PASS {name} at {short(worktree)}")
     return "", ""
@@ -1216,6 +1611,64 @@ def probe_red(worktree: str, steps, lanes: list[Entry], stage: str) -> tuple[boo
     return bool(red), out
 
 
+def probe_preflight(worktree: str, steps, lanes: list[Entry], check: str, train_charmc: bool = False) -> tuple[bool, str]:
+    """Is the one preflight `check` red on origin/<trunk> plus `lanes` merged?  Seconds, not a full preflight."""
+    log(f"PROBE preflight[{check}] on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.preflight(only=check, train_charmc=train_charmc)
+    return not ok, out
+
+
+def probe_dev(worktree: str, steps, lanes: list[Entry], names: list[str]) -> tuple[bool, str]:
+    """Is the dev re-run of the failing tests `names` red on origin/<trunk> plus `lanes` merged?  No preflight,
+    regen or spot checks: the corpus run needs none of them."""
+    log(f"PROBE dev re-run on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.dev_rerun(names)
+    return not ok, out
+
+
+RERUN_INCONCLUSIVE = ("no result in", "dev build failed")  # sh's timeout line; ensure_dev_charmc's failure
+
+
+def rerun_inconclusive(out: str) -> bool:
+    """A re-run that timed out or could not build its compiler says nothing about the tests: on master +
+    nothing it read as "master red" (2026-11-27: test_cross hit its 1800 s on a loaded machine)."""
+    return any(marker in out for marker in RERUN_INCONCLUSIVE)
+
+
+class StageFlake(Exception):
+    """The failing targets of a red stage pass on the train when run again: a flake, the stage counts as green."""
+
+
+class TrunkRed(Exception):
+    """The failing targets are red on origin/<trunk> alone: no lane of the train broke them."""
+
+
+def probe_spot(worktree: str, steps, lanes: list[Entry], runs: list[list[str]]) -> tuple[bool, str]:
+    """Is the re-run of the failing spot targets `runs` red on origin/<trunk> plus `lanes` merged?"""
+    log(f"PROBE spot re-run on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.spot_rerun(runs)
+    return not ok and not rerun_inconclusive(out), out
+
+
+def probe_smoke(worktree: str, steps, lanes: list[Entry], checks: list[str]) -> tuple[bool, str]:
+    """Are the smoke `checks` red on origin/<trunk> plus `lanes` merged?  Seconds: no preflight, regen or spot checks."""
+    log(f"PROBE smoke on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
+    git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
+    merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
+    with steps.probe_logs():
+        ok, out = steps.smoke(checks)
+    return not ok, out
+
+
 def first_red_prefix(worktree: str, steps, train: list[Entry], stage: str, probe) -> tuple[int, str] | None:
     """The size of the shortest prefix of `train` that is red (binary search) and its output; None when even the
     whole train is not red.  `probe(lanes)` is the test; red is assumed of nothing."""
@@ -1235,15 +1688,20 @@ def first_red_prefix(worktree: str, steps, train: list[Entry], stage: str, probe
     return red, evidence
 
 
-def find_culprit(worktree: str, steps, train: list[Entry], stage: str) -> tuple[Entry, Entry | None, str] | None:
+def find_culprit(worktree: str, steps, train: list[Entry], stage: str,
+                 probe_lanes=None, on_trunk_red=None) -> tuple[Entry, Entry | None, str] | None:
     """The lane that turns the train red: the last lane of the shortest red prefix (in merge order).  Its partner:
     when it is green alone, the earlier lane it is red with (a failure of the pair only).  The evidence is the
     output of the red probe.  None when the failure is not a lane's: master itself red, or no red when probed
-    again (a flake)."""
+    again (a flake).  `probe_lanes(lanes)` -> (red, output) replaces the stage probe (the dev re-run);
+    `on_trunk_red(output)` is called when master alone is red (it may raise)."""
     def probe(lanes):
-        return probe_red(worktree, steps, lanes, stage)
+        return (probe_lanes or (lambda lanes: probe_red(worktree, steps, lanes, stage)))(lanes)
 
-    if probe([])[0]:
+    trunk_red, trunk_out = probe([])
+    if trunk_red:
+        if on_trunk_red:
+            on_trunk_red(trunk_out)
         return None
     found = first_red_prefix(worktree, steps, train, stage, probe)
     if found is None:
@@ -1285,6 +1743,195 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
     return True
 
 
+def attribute_by_rerun(worktree: str, steps, train: list[Entry], stage: str, what: str, rerun, probe, unpinned: str,
+                       fallback: str, red: bool = False, rerun_decides: bool = False):
+    """A red stage whose failing tests are named: re-run just those (`rerun()` -> (ok, out)) on the train, then in
+    find_culprit's bisect with `probe(lanes)`.  The culprit (with its partner and evidence), or None (green on the
+    train, master red, a flake): the caller bisects with `fallback` probes.  `red`: the caller has just seen the
+    re-run red on the train.  `rerun_decides` (the spot checks): a re-run green on the train raises StageFlake, one red
+    on master alone raises TrunkRed, instead of bisecting with `fallback` probes.  HEAD is left on origin/integ."""
+    log(f"ATTRIBUTE {stage} red: re-running {what} on the train")
+    found = None
+    if not red and rerun()[0]:
+        if rerun_decides:
+            raise StageFlake(what)
+        log(f"ATTRIBUTE {unpinned} does not pin it (green on the train): bisecting with {fallback} probes")
+    else:
+        def trunk_red(evidence):
+            if rerun_decides:
+                raise TrunkRed(failure_lines(evidence))
+        found = find_culprit(worktree, steps, train, stage, probe, on_trunk_red=trunk_red)
+        if found is None:
+            log(f"ATTRIBUTE {unpinned} does not pin it (master red or no repro): bisecting with {fallback} probes")
+    if found is None:
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+    return found
+
+
+def attribute_with_dev(worktree: str, steps, train: list[Entry], stage: str, out: str):
+    """A red bootstrap that names failing corpus tests: attribute_by_rerun with the dev compiler's re-run."""
+    names = bootstrap_failures(out) if stage == "bootstrap" else []
+    if not names:
+        return None
+    return attribute_by_rerun(worktree, steps, train, stage, f"{len(names)} failing test(s) with the dev compiler",
+                              lambda: steps.dev_rerun(names), lambda lanes: probe_dev(worktree, steps, lanes, names),
+                              "dev compiler", "bootstrap")
+
+
+def attribute_spot(worktree: str, steps, train: list[Entry], runs: list[list[str]], red: bool = False):
+    """A red spot stage: attribute_by_rerun of the failing targets `runs` (spot_failures)."""
+    targets = spot_target_names(runs)
+    return attribute_by_rerun(worktree, steps, train, "spot checks", f"{len(targets)} target(s): {' '.join(targets)}",
+                              lambda: steps.spot_rerun(runs), lambda lanes: probe_spot(worktree, steps, lanes, runs),
+                              "spot re-run", "spot", red,
+                              rerun_decides=not red and not getattr(runs, "capped", False))
+
+
+def lane_files(worktree: str, train: list[Entry]) -> dict[str, set[str]]:
+    """The repo files each lane changes against the trunk (its own changes: three dots)."""
+    return {e.lane: set(git(worktree, "diff", "--name-only", "--no-renames", f"{ORIGIN_TRUNK}...{e.ref}").stdout.split())
+            for e in train}
+
+
+def touches(paths: set[str], prefixes: tuple[str, ...]) -> bool:
+    return any(p.startswith(prefixes) for p in paths)
+
+
+def attribute_by_file(worktree: str, train: list[Entry], out: str, touched: dict[str, set[str]]):
+    """A red preflight that names its files (a style-lint finding, an fmt diff, ...): the train lane that changes
+    them is the culprit, with no probe.  (culprit, None, out), or None (names no file, no lane or several touch it,
+    another lane changes the rules): the caller bisects."""
+    f = preflight_failure(out)
+    if not f.check:
+        return None
+    if f.check == "trailer":
+        what = " ".join(f.commits)
+        owners = [e for e in train if any(git(worktree, "merge-base", "--is-ancestor", c, e.ref).returncode == 0
+                                          for c in f.commits)]
+    else:
+        what = ", ".join(f.files)
+        owners = [e for e in train if touched[e.lane] & set(f.files)]
+    if not what:
+        log(f"ATTRIBUTE preflight[{f.check}] red names no file: bisecting")
+        return None
+    if len(owners) != 1:
+        who = f"touched by {', '.join(e.lane for e in owners)}" if owners else "touched by no lane"
+        log(f"ATTRIBUTE preflight[{f.check}] ambiguous: {what} {who}: bisecting")
+        return None
+    culprit = owners[0]
+    for e in train:
+        if e is not culprit and touches(touched[e.lane], RULE_PATHS):
+            log(f"ATTRIBUTE preflight[{f.check}] lane {e.lane} changes the rules: bisecting")
+            return None
+    log(f"ATTRIBUTE preflight[{f.check}] red: {what} is touched only by {culprit.lane}")
+    return culprit, None, out
+
+
+def autofmt(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> dict[str, list[str]]:
+    """A preflight red that is only formatting of lane files: format them on integ (like regen) and go on; the
+    lane branches are never written.  {lane: files} formatted ({} when not applicable or it failed: the caller
+    attributes the red).  Once per tree (`tried`), at most AUTOFMT_MAX files, none of it a formatter change's doing."""
+    f = preflight_failure(out)
+    head = rev(worktree, "HEAD")
+    if not f.autofmt or len(f.files) > AUTOFMT_MAX or head in tried:
+        return {}
+    tried.add(head)
+    touched = lane_files(worktree, train)
+    train_touched = set().union(*touched.values())
+    if touches(train_touched, FORMATTER_PATHS) or not set(f.files) <= train_touched:
+        return {}
+    ok, fmt_out = steps.fmt(f.files)
+    if not ok:
+        log(f"AUTOFMT failed: {failure_lines(fmt_out)}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return {}
+    by_lane = {e.lane: [p for p in f.files if p in touched[e.lane]] for e in train}
+    by_lane = {lane: files for lane, files in by_lane.items() if files}
+    log(f"AUTOFMT preflight: reformatted {len(f.files)} file(s) on origin/{INTEG} at {short(worktree)}: "
+        + ", ".join(f"{p} ({lane})" for lane, files in by_lane.items() for p in files))
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return by_lane
+
+
+def only_decreases(old, new) -> bool:
+    """`new` is `old` with numbers lowered and list entries or keys dropped: nothing rose, nothing was added."""
+    if isinstance(old, dict):
+        return isinstance(new, dict) and set(new) <= set(old) and all(only_decreases(old[k], v) for k, v in new.items())
+    if isinstance(old, list):
+        return isinstance(new, list) and set(new) <= set(old)
+    return isinstance(new, (int, float)) and not isinstance(new, bool) and new <= old
+
+
+def ratchet_lowered(worktree: str) -> bool:
+    """The worktree's tools/ratchet.json differs from HEAD's and only decreases."""
+    old = git(worktree, "show", f"HEAD:{RATCHET_BASELINE}").stdout
+    try:
+        with open(os.path.join(worktree, RATCHET_BASELINE), encoding="utf-8") as f:
+            new = json.load(f)
+        return new != json.loads(old) and only_decreases(json.loads(old), new)
+    except (OSError, ValueError):
+        return False
+
+
+def autoratchet(worktree: str, steps, train: list[Entry], out: str, tried: set[str]) -> bool:
+    """A preflight red that is only ratchet counts that fell: record them on integ (`./x ratchet --update`) and go
+    on, like autofmt.  Refused (False, the caller attributes the red) when the update fails, changes nothing, or
+    would raise or add any count.  Once per tree (`tried`)."""
+    head = rev(worktree, "HEAD")
+    if not preflight_failure(out).autoratchet or head in tried:
+        return False
+    tried.add(head)
+    ok, update_out = steps.ratchet_update()
+    if not ok or not ratchet_lowered(worktree):
+        why = failure_lines(update_out) if not ok else f"{RATCHET_BASELINE} is unchanged or would rise"
+        log(f"AUTORATCHET refused: {why}")
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    lanes = " ".join(e.lane for e in train)
+    git(worktree, "add", "--", RATCHET_BASELINE)
+    if git(worktree, "commit", "-q", "-m", f"integ: ratchet counts lowered ({lanes})").returncode != 0:
+        git(worktree, "reset", "-q", "--hard", head)
+        return False
+    log(f"AUTORATCHET preflight: counts lowered on origin/{INTEG} at {short(worktree)} ({lanes})")
+    if not push_integ(worktree):
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
+    return True
+
+
+def evict_lane(worktree: str, steps, train: list[Entry], stage: str, how: str, found, old_integ: str) -> None:
+    """Move the culprit `found` (find_culprit's answer) back to pending, held until its branch moves, and merge the
+    rest of the train again."""
+    culprit, partner, evidence = found
+    pair = f"(red only together with {partner.lane}) " if partner else ""
+    logs = steps.archive_eviction(culprit.lane)
+    log(f"EVICTED {culprit.lane} {stage} {how}{pair}{failure_lines(evidence)} (logs: ./x why {logs})")
+    hold_for_author(culprit, "EVICTED", f"{stage} {pair}(logs: ./x why {logs})", worktree, evicted_stage=stage)
+    train.remove(culprit)
+    merge_train(worktree, train, keep_fixes_of=old_integ)
+
+
+def evict_spot_culprits(worktree: str, steps, train: list[Entry], runs: list[list[str]], evicted: Entry,
+                        old_integ: str) -> None:
+    """After a spot culprit: several lanes can each fail a target of the same red stage (2026-11-27: two lanes, two
+    tests).  Re-run the targets on the new integ (~1 min, not a full spot stage): green -> the train resumes at the
+    spot checks; red -> attribute the targets that still fail and evict again, at most one round per lane."""
+    for _ in range(len(train)):
+        ok, out = steps.spot_rerun(runs)
+        if ok:
+            log(f"ATTRIBUTE green after evicting {evicted.lane}: resuming at the spot checks")
+            return
+        runs = spot_failures(out, worktree) or runs
+        log(f"ATTRIBUTE still red after evicting {evicted.lane}: {' '.join(spot_target_names(runs))}")
+        found = attribute_spot(worktree, steps, train, runs, red=True)
+        if found is None:
+            return
+        evicted = found[0]
+        evict_lane(worktree, steps, train, "spot checks", f"(re-run: {' '.join(spot_target_names(runs))}) ", found, old_integ)
+
+
 def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
@@ -1296,23 +1943,62 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str
     log(f"BISECT {stage} red at {short(worktree)} ({failure_lines(out)}): probing {len(train)} lane(s), "
         f"each probe up to the {stage} (./x why {QUEUE_LANE})")
     old_integ = rev(worktree, f"origin/{INTEG}")
-    found = find_culprit(worktree, steps, train, stage)
+    spot_runs = spot_failures(out, worktree) if stage == "spot checks" else []
+    smoke_checks = smoke_failures(out) if stage == "smoke" else []
+    found, how = None, ""
+    if spot_runs:
+        try:
+            found = attribute_spot(worktree, steps, train, spot_runs)
+        except TrunkRed as red:
+            git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+            log(f"MASTER RED {' '.join(spot_target_names(spot_runs))} fail on {ORIGIN_TRUNK} without the train"
+                f" ({red}): no bisect, waiting for a trunk fix")
+            return False
+        how = f"(re-run: {' '.join(spot_target_names(spot_runs))}) "
+    elif smoke_checks:
+        log(f"ATTRIBUTE smoke red: probing {' '.join(smoke_checks)} on the dev compiler")
+        found = find_culprit(worktree, steps, train, stage, lambda lanes: probe_smoke(worktree, steps, lanes, smoke_checks))
+        how = f"(smoke: {' '.join(smoke_checks)}) "
+    else:
+        found = attribute_with_dev(worktree, steps, train, stage, out)
+        how = f"(dev re-run: {' '.join(bootstrap_failures(out))}) "
+    failure = preflight_failure(out) if stage == "preflight" else None
+    if not found:
+        how = ""
+        if failure and failure.check:
+            touched = lane_files(worktree, train)
+            found = attribute_by_file(worktree, train, out, touched)
+            if found:
+                how = f"(file: {' '.join(failure.files or failure.commits)}) "
+            else:  # one probed check instead of a full preflight; the train's compiler judges fmt unless a lane changes it
+                only = "lint" if failure.check in ("style-lint", "ratchet") else failure.check
+                reuse = failure.check == "fmt" and not touches(set().union(*touched.values()), FORMATTER_PATHS)
+                log(f"ATTRIBUTE preflight[{only}] bisecting with preflight --only {only}")
+                found = find_culprit(worktree, steps, train, stage,
+                                     lambda lanes: probe_preflight(worktree, steps, lanes, only, reuse))
+        else:
+            found = find_culprit(worktree, steps, train, stage)
     if found is None:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
         return False
-    culprit, partner, evidence = found
-    pair = f"(red only together with {partner.lane}) " if partner else ""
-    logs = steps.archive_eviction(culprit.lane)
-    log(f"EVICTED {culprit.lane} {stage} {pair}{failure_lines(evidence)} (logs: ./x why {logs})")
-    hold_for_author(culprit, "EVICTED", f"{stage} {pair}(logs: ./x why {logs})", worktree, evicted_stage=stage)
-    train.remove(culprit)
-    merge_train(worktree, train, keep_fixes_of=old_integ)
+    evict_lane(worktree, steps, train, stage, how, found, old_integ)
+    if spot_runs and how.startswith("(re-run"):
+        evict_spot_culprits(worktree, steps, train, spot_runs, found[0], old_integ)
     return True
 
 
 def held(worktree: str, entry: Entry) -> bool:
     """An evicted lane whose branch has not moved since: it would turn the next train red again."""
     return bool(entry.evicted_at) and entry.evicted_at == rev(worktree, entry.ref)
+
+
+def merge_of(worktree: str, entry: Entry) -> str:
+    """The merge commit on HEAD that brought in the lane's tip ("" if none): master-ci can name it as a culprit."""
+    tip = rev(worktree, entry.ref)
+    for merge in git(worktree, "rev-list", "--first-parent", "--merges", f"{ORIGIN_TRUNK}..HEAD").stdout.split():
+        if rev(worktree, f"{merge}^2") == tip:
+            return merge
+    return ""
 
 
 def unmerged(worktree: str, train: list[Entry]) -> list[str]:
@@ -1326,6 +2012,9 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     Every pass first checks that integ holds every lane of the train: no stage runs, and nothing lands, without one."""
     started = time.time()
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
+    formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on integ
+    fmt_tried: set[str] = set()  # trees autofmt has run on: once each
+    ratchet_tried: set[str] = set()  # ... and autoratchet
     while True:
         if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
             if not train:
@@ -1345,7 +2034,19 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                 stage, out = land(worktree, steps, train)
                 if not stage:
                     break
+            done = autofmt(worktree, steps, train, out, fmt_tried) if stage == "preflight" and EVICT else {}
+            if done:
+                for lane, files in done.items():
+                    formatted[lane] = formatted.get(lane, []) + files
+                continue
+            if stage == "preflight" and EVICT and autoratchet(worktree, steps, train, out, ratchet_tried):
+                continue
             evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
+        except StageFlake as flake:  # the failing targets pass again: the spot stage counts as green
+            git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+            log(f"FLAKE {flake}: green on the train when run again; continuing at the smoke stage")
+            resume_at = "smoke"
+            continue
         except EvictionRequested:  # the stage (or a bisect probe) was killed: the loop's top evicts, merges, restarts
             log("ABANDONED the stage in flight: a lane is evicted by hand")
             resume_at = ""
@@ -1369,7 +2070,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         await_fix(worktree, steps)
     head = short(worktree)
     for e in train:
-        e.move("landed", commit=head)
+        extra = {"autofmt": formatted[e.lane]} if e.lane in formatted else {}  # shown by `./x queue list`
+        e.move("landed", commit=head, merge=merge_of(worktree, e), **extra)
     log(f"LANDED {' '.join(e.lane for e in train)} at {head} ({int(time.time() - started)} s)")
 
 
@@ -1384,24 +2086,32 @@ def after_landing(main: str) -> None:
         git(main, "merge", "-q", "--ff-only", ORIGIN_TRUNK)
 
 
-def pick_batch(waiting: list[Entry], clash) -> list[Entry]:
-    """The next gated batch from the pending lanes (oldest first; fast and optimistic lanes are the fast path's): a priority lane
-    alone, else a quiet lane alone when it is the oldest, else the oldest MAX_BATCH lanes that are not quiet,
-    skipping each lane for which `clash(lane, chosen)` is true of a lane already chosen (it waits for the next)."""
-    gated = [e for e in waiting if e.lane_path not in LANDS_ALONE]
-    first = next((e for e in gated if e.priority), gated[0] if gated else None)
-    if first is None or first.priority or first.quiet:
-        return [first] if first else []
+def fill_batch(candidates: list[Entry], clash) -> list[Entry]:
+    """The oldest MAX_BATCH of the candidates, skipping each lane for which `clash(lane, chosen)` is true of a lane
+    already chosen (it waits for the next batch)."""
     batch: list[Entry] = []
-    for e in gated:
-        if e.quiet or len(batch) == MAX_BATCH:
-            continue
+    for e in candidates:
+        if len(batch) == MAX_BATCH:
+            break
         partner = next((b for b in batch if clash(e, b)), None)
         if partner:
             log(f"CLASH-DEFERRED {e.lane} (conflicts with {partner.lane} of this batch; it goes in the next one)")
         else:
             batch.append(e)
     return batch
+
+
+def pick_batch(waiting: list[Entry], clash) -> list[Entry]:
+    """The next gated batch from the pending lanes (oldest first; fast and optimistic lanes are the fast path's).
+    Priority lanes go first and batch among themselves (a quiet one alone, else up to MAX_BATCH that are not quiet,
+    clash-aware); non-priority lanes never join a priority batch.  With no priority lane: a quiet lane alone when
+    it is the oldest, else the oldest MAX_BATCH lanes that are not quiet."""
+    gated = [e for e in waiting if e.lane_path not in LANDS_ALONE]
+    prio = [e for e in gated if e.priority]
+    pool = prio or gated
+    if not pool or pool[0].quiet:
+        return pool[:1]
+    return fill_batch([e for e in pool if not e.quiet], clash)
 
 
 def clashes_with(worktree: str):
@@ -1412,6 +2122,23 @@ def clashes_with(worktree: str):
         except (OSError, subprocess.SubprocessError):
             return False
     return clash
+
+
+def premerge_check(worktree: str, e: Entry) -> bool:
+    """Test-merge a pending lane with origin/<trunk> before it is picked (git merge-tree, no worktree).  A lane
+    that conflicts goes to needs-author now (False) so the batch fills with lanes that merge; clashes the train
+    settles itself (generated files, logs, decision drafts) are logged AUTO-RESOLVED."""
+    try:
+        files = merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, e.ref)
+        auto = merge_queue.auto_resolved_files(worktree, ORIGIN_TRUNK, e.ref)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if files:
+        hold_for_author(e, "CONFLICT", f"with {ORIGIN_TRUNK}: {', '.join(files)[:300]}", worktree)
+        return False
+    if auto:
+        log(f"AUTO-RESOLVED {e.lane} {', '.join(auto)[:300]}")
+    return True
 
 
 def next_train(worktree: str, steps) -> list[Entry]:
@@ -1431,7 +2158,7 @@ def next_train(worktree: str, steps) -> list[Entry]:
         if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
             e.move("landed", commit="already on master")  # landed some other way since it was queued
             log(f"LANDED {e.lane} (already on master)")
-        elif not held(worktree, e):
+        elif not held(worktree, e) and (not CONFLICTS_TO_AUTHOR or premerge_check(worktree, e)):
             waiting.append(e)
     train += pick_batch(waiting, clashes_with(worktree))
     if train:
@@ -1528,10 +2255,7 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
-SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
-
-
-def main(argv: list[str]) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="./x queue", description="The integration train (see the module's text).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add", help="a pushed lane branch is ready; ensures charmi-queue.service runs")
@@ -1548,6 +2272,8 @@ def main(argv: list[str]) -> int:
                         "pending gated lanes that do not clash and the rest wait for the next one")
     a.add_argument("--priority", action="store_true",
                    help="first on its path (fast, optimistic or gated), alone: replaces landing by hand")
+    a.add_argument("--fixes-master-ci", metavar="SHA", default="",
+                   help="the lane fixes this red master-ci commit: its bisect stops while the lane is queued")
     a.set_defaults(run=cmd_add)
     r = sub.add_parser("run", help="run trains of all pending lanes (the service runs this with --forever)")
     r.add_argument("--once", action="store_true", help="one train, then exit")
@@ -1574,10 +2300,23 @@ def main(argv: list[str]) -> int:
     ev.add_argument("lane")
     ev.add_argument("--reason", default="")
     ev.set_defaults(run=cmd_evict)
-    rm = sub.add_parser("rm", help="take a pending or needs-author lane out of the queue")
+    rm = sub.add_parser("rm", aliases=["remove"], help="take a pending or needs-author lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def subcommand_names(ap: argparse.ArgumentParser) -> tuple[str, ...]:
+    """Every subcommand word the parser accepts, aliases included (merge_queue.QUEUE_COMMANDS must route them all)."""
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    return tuple(sub.choices)
+
+
+SUBCOMMANDS = subcommand_names(build_parser())
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
     return args.run(args)
 
 

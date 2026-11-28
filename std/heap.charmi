@@ -199,6 +199,10 @@ pub fn page() Allocator {
 
 // -- Arena ---------------------------------------------------
 
+// A volatile memset of `buf` to 0 (std-only; user code cannot declare it).
+@intrinsic("crypto.secure_zero")
+fn secure_zero(buf: []mut u8) void
+
 // Each chunk begins with a header of two `usize`s: the address of the
 // previous chunk (0: none) and the chunk's size.
 const CHUNK_HDR: usize = 16
@@ -297,6 +301,25 @@ pub const Arena = @satisfies(mem.RawAllocator) linear struct {
             while c != 0 {
                 let next = load(c)
                 backing.free_bytes(ptr_at(c), load(c +% 8), 16)
+                c = next
+            }
+            backing.destroy(ArenaState, state)
+        }
+    }
+
+    /// Overwrites every chunk with zeros (volatile, kept by the optimizer)
+    /// before returning them to the backing allocator.
+    pub(package) fn wipe_and_deinit(self: Arena) void {
+        let Arena { state, backing, depth: _ } = self
+        // SAFETY: as in `deinit`; every chunk is exclusively owned here and
+        // wiped before being returned to `backing`.
+        unsafe {
+            var c = (*state).chunks
+            while c != 0 {
+                let next = load(c)
+                let size = load(c +% 8)
+                secure_zero(mem.from_raw_parts_mut(u8, ptr_at(c), size))
+                backing.free_bytes(ptr_at(c), size, 16)
                 c = next
             }
             backing.destroy(ArenaState, state)
@@ -912,6 +935,22 @@ test "arena over a FixedBuffer runs out and stays usable" {
     }
     ar.deinit()
     testing.expect(failed)?
+}
+
+test "arena wipe_and_deinit zeroes chunk bytes" {
+    var buf: [8192]u8 = [0u8] ** 8192
+    let fb = FixedBuffer.init(&mut buf)
+    errdefer let ar = Arena.init(fb.allocator())?
+    let marker = "TOP_SECRET_MARKER_9876543210"
+    {
+        let p = ar.allocator().alloc(u8, marker.len)?
+        // SAFETY: `p` holds `marker.len` writable bytes in `ar`.
+        let dst = unsafe { mem.from_raw_parts_mut(u8, p, marker.len) }
+        let _ = mem.copy(u8, dst, marker)
+    }
+    ar.wipe_and_deinit()
+    let found = mem.index_of_slice(&buf, marker).is_some()
+    testing.expect(not found)?
 }
 
 test "fixed buffer: exact fit, padding, reset, too short" {

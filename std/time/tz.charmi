@@ -1,0 +1,454 @@
+// std.time.tz: IANA time zones, civil <-> instant conversion with explicit DST gap/overlap policies,
+// and RFC 9557 / RFC 3339 formatting and parsing.
+//
+//     let la = time.TimeZone.load("America/Los_Angeles")?
+//     let local = la.at(env.clock().wall())            // or env.clock().now_in(la)
+//     let dt = time.DateTime.init(2026, 3, 8, 2, 30, 0)?
+//     let resolved = la.resolve(dt, time.Disambiguate.Compatible)?
+
+import std.io
+import std.mem
+import std.testing
+import std.time.civil
+import std.time.core
+import std.time.error
+import std.time.tzdata
+import std.time.tzif
+
+pub const TzError = error.TzError
+pub const ZoneOffset = error.ZoneOffset
+pub const Date = civil.Date
+pub const DateTime = civil.DateTime
+pub const TimeOfDay = civil.TimeOfDay
+pub const TimeHm = civil.TimeHm
+pub const Weekday = civil.Weekday
+
+const MAX_FIXED_OFFSET_SECS: i32 = 86399  // 23:59:59
+
+/// Policy for resolving a local civil `DateTime` that falls in a DST spring-forward gap or fall-back overlap.
+pub const Disambiguate = enum {
+    /// Gap: shift forward across the transition (e.g. 02:30 -> 03:30 PDT).
+    /// Overlap: pick the earlier (first) occurrence.
+    /// Matches RFC 5545, TC39 Temporal `"compatible"`, and Rust `jiff`.
+    Compatible,
+    /// Gap: shift backward by the gap duration. Overlap: pick the earlier occurrence.
+    Earlier,
+    /// Gap: shift forward by the gap duration. Overlap: pick the later (second) occurrence.
+    Later,
+    /// Return `Err(TzError.NonExistent)` on a gap and `Err(TzError.Ambiguous)` on an overlap.
+    Reject,
+}
+
+/// Full resolution result for converting a local civil `DateTime` into a `ZonedDateTime`.
+pub const Ambiguous = enum {
+    /// Unambiguous local wall-clock time.
+    Unique(ZonedDateTime),
+    /// Fall-back overlap: `(earlier, later)` occurrences of the same wall-clock time.
+    Fold(ZonedDateTime, ZonedDateTime),
+    /// Spring-forward gap: `(before, after)` shifted instants on either side of the missing wall-clock time.
+    Gap(ZonedDateTime, ZonedDateTime),
+
+    /// Apply a `Disambiguate` policy to collapse this result into one `ZonedDateTime`.
+    pub fn resolve(self: &Self, policy: Disambiguate) TzError!ZonedDateTime {
+        match *self {
+            Ambiguous.Unique(z) => Ok(z),
+            Ambiguous.Fold(earlier, later) => match policy {
+                Disambiguate.Compatible | Disambiguate.Earlier => Ok(earlier),
+                Disambiguate.Later => Ok(later),
+                Disambiguate.Reject => Err(TzError.Ambiguous),
+            },
+            Ambiguous.Gap(before, after) => match policy {
+                Disambiguate.Compatible | Disambiguate.Later => Ok(after),
+                Disambiguate.Earlier => Ok(before),
+                Disambiguate.Reject => Err(TzError.NonExistent),
+            },
+        }
+    }
+}
+
+const ZoneKind = enum {
+    Fixed,
+    Tzif,
+}
+
+const MAX_ZONE_NAME_LEN: usize = 128
+
+/// A zone name is 1..=128 bytes with no control byte, backslash, leading `/`, `//` or `..` component.
+fn valid_zone_name(@noescape name: []u8) bool {
+    if name.len == 0 or name.len > MAX_ZONE_NAME_LEN or name[0] == b'/' { return false }
+    for i in 0usize..name.len {
+        let c = name[i]
+        if c < 0x20 or c == 0x7f or c == b'\\' { return false }
+        if i > 0 and c == b'/' and name[i -% 1] == b'/' { return false }
+        if i > 0 and c == b'.' and name[i -% 1] == b'.' { return false }
+    }
+    true
+}
+
+/// An IANA or fixed-offset time zone.
+/// Plain value (`Copy`, zero heap allocation): embedded IANA zones slice directly into the compiled-in
+/// `tzdata.bin` bundle; custom zones slice into caller-supplied RFC 8536 TZif bytes.
+pub const TimeZone = struct {
+    kind: ZoneKind,
+    zone_name: []u8,
+    fixed_offset: ZoneOffset,
+    tzif_bytes: []u8,
+
+    /// Coordinated Universal Time (`UTC`, `+00:00`).
+    pub const UTC: TimeZone = TimeZone {
+        kind: ZoneKind.Fixed,
+        zone_name: "UTC",
+        fixed_offset: ZoneOffset.UTC,
+        tzif_bytes: "",
+    }
+
+    /// Load an IANA time zone by name (e.g. `"America/Los_Angeles"`, `"Australia/Sydney"`, `"UTC"`).
+    /// Uses the embedded IANA tzdata bundle; returns `Err(TzError.UnknownZone)` if not found.
+    pub fn load(@noescape name: []u8) TzError!TimeZone {
+        if mem.eql(u8, name, "UTC") { return Ok(TimeZone.UTC) }
+        let (canonical, blob) = tzdata.lookup(name) ?? return Err(TzError.UnknownZone)
+        Ok(TimeZone {
+            kind: ZoneKind.Tzif,
+            zone_name: canonical,
+            fixed_offset: ZoneOffset.UTC,
+            tzif_bytes: blob,
+        })
+    }
+
+    /// Construct a `TimeZone` from raw RFC 8536 TZif v1/v2/v3 bytes (for example read from `/usr/share/zoneinfo`).
+    pub fn from_tzif(name: []u8, bytes: []u8) TzError!TimeZone {
+        if not valid_zone_name(name) { return Err(TzError.InvalidName) }
+        tzif.validate(bytes)?
+        Ok(TimeZone {
+            kind: ZoneKind.Tzif,
+            zone_name: name,
+            fixed_offset: ZoneOffset.UTC,
+            tzif_bytes: bytes,
+        })
+    }
+
+    /// A fixed-offset time zone (`offset_secs` east of UTC, in `-86399..=86399`).
+    pub fn fixed(offset_secs: i32) TzError!TimeZone {
+        if offset_secs < (0 - MAX_FIXED_OFFSET_SECS) or offset_secs > MAX_FIXED_OFFSET_SECS {
+            return Err(TzError.InvalidOffset)
+        }
+        if offset_secs == 0 { return Ok(TimeZone.UTC) }
+        Ok(TimeZone {
+            kind: ZoneKind.Fixed,
+            zone_name: "",
+            fixed_offset: ZoneOffset.from_parts(offset_secs, false, ""),
+            tzif_bytes: "",
+        })
+    }
+
+    /// A fixed-offset time zone given in minutes east of UTC (`-1439..=1439`).
+    pub fn fixed_minutes(offset_mins: i32) TzError!TimeZone {
+        if offset_mins < -1439 or offset_mins > 1439 {
+            return Err(TzError.InvalidOffset)
+        }
+        TimeZone.fixed(offset_mins *% 60)
+    }
+
+    /// The IANA tzdata release version embedded in this binary (e.g. `"2026f"`).
+    pub fn tzdata_version() []u8 { tzdata.version() }
+
+    /// Number of IANA zone names in the embedded tzdata bundle.
+    pub fn zone_count() usize { tzdata.zone_count() }
+
+    /// The `index`-th IANA zone name (sorted ASCII), or `None` if out of range.
+    pub fn zone_name_at(index: usize) ?[]u8 { tzdata.zone_name(index) }
+
+    /// The zone's IANA name (e.g. `"America/Los_Angeles"`, `"UTC"`), or `""` for an unnamed fixed offset.
+    pub fn name(self: &Self) []u8 { self.zone_name }
+
+    /// True if this zone is `UTC`.
+    pub fn is_utc(self: &Self) bool {
+        match self.kind {
+            ZoneKind.Fixed => self.fixed_offset.seconds == 0 and mem.eql(u8, self.zone_name, "UTC"),
+            ZoneKind.Tzif => false,
+        }
+    }
+
+    /// Offset, DST flag, and abbreviation active in this zone at `instant`.
+    pub fn offset_at(self: &Self, instant: core.SystemTime) ZoneOffset {
+        match self.kind {
+            ZoneKind.Fixed => self.fixed_offset,
+            ZoneKind.Tzif => tzif.offset_at(self.tzif_bytes, instant.unix_secs()),
+        }
+    }
+
+    /// Convert an unambiguous `SystemTime` instant to a `ZonedDateTime` in this zone.
+    pub fn at(self: &Self, instant: core.SystemTime) ZonedDateTime {
+        let off = self.offset_at(instant)
+        let local_secs = instant.unix_secs() +% off.seconds as i64
+        let dt = DateTime.from_unix_secs_utc(local_secs, instant.subsec_nanos())
+        ZonedDateTime { datetime: dt, offset: off, zone: *self }
+    }
+
+    /// Resolve a local civil `DateTime` in this zone, returning `Unique`, `Fold`, or `Gap`.
+    pub fn resolve_ambiguous(self: &Self, dt: DateTime) Ambiguous {
+        let local_secs = dt.unix_secs_utc()
+        match self.kind {
+            ZoneKind.Fixed => {
+                let z = ZonedDateTime { datetime: dt, offset: self.fixed_offset, zone: *self }
+                Ambiguous.Unique(z)
+            },
+            ZoneKind.Tzif => match tzif.resolve_local(self.tzif_bytes, local_secs) {
+                tzif.LocalResolution.Unique(_, off) => {
+                    Ambiguous.Unique(ZonedDateTime { datetime: dt, offset: off, zone: *self })
+                },
+                tzif.LocalResolution.Fold(_, off_a, _, off_b) => {
+                    let earlier = ZonedDateTime { datetime: dt, offset: off_a, zone: *self }
+                    let later = ZonedDateTime { datetime: dt, offset: off_b, zone: *self }
+                    Ambiguous.Fold(earlier, later)
+                },
+                tzif.LocalResolution.Gap(t_before, off_before, t_after, off_after) => {
+                    let dt_before = DateTime.from_unix_secs_utc(
+                        t_before +% off_before.seconds as i64,
+                        dt.nanos,
+                    )
+                    let dt_after = DateTime.from_unix_secs_utc(
+                        t_after +% off_after.seconds as i64,
+                        dt.nanos,
+                    )
+                    let z_before = ZonedDateTime {
+                        datetime: dt_before,
+                        offset: off_before,
+                        zone: *self
+                    }
+                    let z_after = ZonedDateTime {
+                        datetime: dt_after,
+                        offset: off_after,
+                        zone: *self
+                    }
+                    Ambiguous.Gap(z_before, z_after)
+                },
+            },
+        }
+    }
+
+    /// Resolve a local civil `DateTime` in this zone using `policy` for DST gaps and overlaps.
+    pub fn resolve(self: &Self, dt: DateTime, policy: Disambiguate) TzError!ZonedDateTime {
+        self.resolve_ambiguous(dt).resolve(policy)
+    }
+
+    /// Parse a civil timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]`) as local time in this zone using `policy`.
+    pub fn parse_local(
+        self: &Self,
+        @noescape text: []u8,
+        policy: Disambiguate,
+    ) TzError!ZonedDateTime {
+        let dt = DateTime.parse(text)?
+        self.resolve(dt, policy)
+    }
+
+    /// Parse an RFC 3339 timestamp with `Z` or `±HH:MM` and convert its instant into this zone.
+    pub fn parse_rfc3339(self: &Self, @noescape text: []u8) TzError!ZonedDateTime {
+        let instant = core.SystemTime.parse_rfc3339(text) ?? return Err(TzError.InvalidFormat)
+        Ok(self.at(instant))
+    }
+
+    pub fn eq(self: &Self, other: &TimeZone) bool {
+        match (self.kind, other.kind) {
+            (ZoneKind.Fixed, ZoneKind.Fixed) => {
+                self.fixed_offset.seconds == other.fixed_offset.seconds and
+                    mem.eql(u8, self.zone_name, other.zone_name)
+            },
+            (ZoneKind.Tzif, ZoneKind.Tzif) => {
+                mem.eql(u8, self.zone_name, other.zone_name) and
+                    mem.eql(u8, self.tzif_bytes, other.tzif_bytes)
+            },
+            _ => false,
+        }
+    }
+
+    /// Formats the zone's IANA name (e.g. `"America/Los_Angeles"`, `"UTC"`), or its numeric offset for unnamed fixed zones.
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        if self.zone_name.len > 0 {
+            w.print("{}", self.zone_name)
+        } else {
+            self.fixed_offset.format(w)
+        }
+    }
+}
+
+/// Formatter adapter that writes a `ZonedDateTime` as strict RFC 3339 / ISO-8601 (without `[Zone]`).
+///
+///     fmt("{}", &env.clock().now_in(tz).rfc3339())   // "2026-11-25T20:30:00-08:00"
+pub const Rfc3339 = struct {
+    zdt: ZonedDateTime,
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        self.zdt.format_rfc3339(w)
+    }
+}
+
+/// A civil `DateTime` paired with its resolved `ZoneOffset` and `TimeZone`.
+pub const ZonedDateTime = struct {
+    pub datetime: DateTime,
+    pub offset: ZoneOffset,
+    pub zone: TimeZone,
+
+    /// The unambiguous `SystemTime` instant represented by this `ZonedDateTime`.
+    pub fn instant(self: &Self) core.SystemTime {
+        let unix = self.datetime.unix_secs_utc() -% self.offset.seconds as i64
+        core.SystemTime.from_parts(unix, self.datetime.nanos) ?? core.UNIX_EPOCH
+    }
+
+    /// Whole seconds since `1970-01-01T00:00:00Z`.
+    pub fn unix_secs(self: &Self) i64 {
+        self.datetime.unix_secs_utc() -% self.offset.seconds as i64
+    }
+
+    /// The active zone abbreviation (e.g. `"PST"`, `"PDT"`, `"UTC"`).
+    pub fn abbr(self: &Self) []u8 { self.offset.abbr() }
+
+    /// Offset from UTC in seconds (east-positive).
+    pub fn offset_secs(self: &Self) i32 { self.offset.seconds }
+
+    /// True when DST is active at this instant in this zone.
+    pub fn is_dst(self: &Self) bool { self.offset.is_dst }
+
+    /// Local civil date (`YYYY-MM-DD` with `{}`).
+    pub fn date(self: &Self) Date { self.datetime.date() }
+
+    /// Day of the week of the local civil date.
+    pub fn weekday(self: &Self) Weekday { self.datetime.weekday() }
+
+    /// Local wall-clock time of day.
+    pub fn time_of_day(self: &Self) TimeOfDay { self.datetime.time_of_day() }
+
+    /// Convert the same instant to another `TimeZone`.
+    pub fn in_zone(self: &Self, tz: TimeZone) ZonedDateTime {
+        tz.at(self.instant())
+    }
+
+    /// Adapter whose `{}` writes strict RFC 3339 (`2026-11-25T20:30:00-08:00`, or `...Z` for UTC).
+    pub fn rfc3339(self: &Self) Rfc3339 {
+        Rfc3339 { zdt: *self }
+    }
+
+    /// Write strict RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`), without `[Zone]`.
+    pub fn format_rfc3339(self: &Self, w: dyn io.Writer) io.IoError!void {
+        self.datetime.format(w)?
+        if self.zone.is_utc() {
+            w.print("Z")
+        } else {
+            self.offset.format(w)
+        }
+    }
+
+    /// Formats as RFC 9557 (`2026-11-25T20:30:00-08:00[America/Los_Angeles]`), or plain RFC 3339
+    /// when the zone is an unnamed fixed offset.  `ZonedDateTime.parse` reads this form back losslessly.
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        self.format_rfc3339(w)?
+        if self.zone.name().len > 0 {
+            w.print("[{}]", self.zone.name())?
+        }
+        Ok()
+    }
+
+    /// Parse an RFC 9557 timestamp (`2026-11-25T20:30:00-08:00[America/Los_Angeles]` or `...Z[UTC]`)
+    /// or an RFC 3339 timestamp (`...Z` -> `TimeZone.UTC`, `...±HH:MM` -> fixed-offset `TimeZone`).
+    /// When a `[Zone]` suffix is present, the offset is verified against that zone at the parsed instant.
+    pub fn parse(@noescape text: []u8) TzError!ZonedDateTime {
+        var bracket_pos: usize = text.len
+        for i in 0usize..text.len {
+            if text[i] == b'[' {
+                bracket_pos = i
+                break
+            }
+        }
+        let rfc_part = text.slice(0, bracket_pos) ?? return Err(TzError.InvalidFormat)
+        let (instant, parsed_off, is_z) = parse_rfc3339_parts(rfc_part)?
+
+        if bracket_pos == text.len {
+            let tz = if is_z { TimeZone.UTC } else { TimeZone.fixed(parsed_off)? }
+            return Ok(tz.at(instant))
+        }
+
+        if text.len == 0 or
+            *(text.get(text.len -% 1) ?? &0u8) != b']' or
+            bracket_pos +% 2 >= text.len {
+            return Err(TzError.InvalidFormat)
+        }
+        let zname = text.slice(bracket_pos +% 1, text.len -% 1) ?? return Err(TzError.InvalidFormat)
+        let tz = TimeZone.load(zname)?
+        let resolved = tz.at(instant)
+        if resolved.offset.seconds != parsed_off {
+            return Err(TzError.InvalidFormat)
+        }
+        Ok(resolved)
+    }
+
+    pub fn eq(self: &Self, other: &ZonedDateTime) bool {
+        self.datetime.eq(&other.datetime) and
+            self.offset.eq(&other.offset) and
+            self.zone.eq(&other.zone)
+    }
+}
+
+const OFFSET_COLON1: usize = 3
+const OFFSET_COLON2: usize = 6
+
+fn parse_offset_suffix(@noescape zpart: []u8) TzError!(i32, bool) {
+    if zpart.len == 1 and (zpart[0] == b'Z' or zpart[0] == b'z') {
+        return Ok((0, true))
+    }
+    let valid_len = zpart.len == 6 or zpart.len == 9
+    if not valid_len or (zpart[0] != b'+' and zpart[0] != b'-') or zpart[OFFSET_COLON1] != b':' {
+        return Err(TzError.InvalidFormat)
+    }
+    let oh = civil.digits_at(zpart, 1, 2) ?? return Err(TzError.InvalidFormat)
+    let om = civil.digits_at(zpart, 4, 2) ?? return Err(TzError.InvalidFormat)
+    var os: u32 = 0
+    if zpart.len == 9 {
+        if zpart[OFFSET_COLON2] != b':' { return Err(TzError.InvalidFormat) }
+        os = civil.digits_at(zpart, 7, 2) ?? return Err(TzError.InvalidFormat)
+    }
+    if oh > 23 or om > 59 or os > 59 { return Err(TzError.InvalidOffset) }
+    var off_secs = (oh *% 3600 +% om *% 60 +% os).truncate(i32)
+    if zpart[0] == b'-' { off_secs = 0 -% off_secs }
+    Ok((off_secs, false))
+}
+
+fn parse_rfc3339_parts(@noescape text: []u8) TzError!(core.SystemTime, i32, bool) {
+    if text.len < 20 { return Err(TzError.InvalidFormat) }
+    var zstart: usize = 19
+    if text[zstart] == b'.' {
+        zstart +%= 1
+        let frac_start = zstart
+        while zstart < text.len and text[zstart] >= b'0' and text[zstart] <= b'9' {
+            zstart +%= 1
+        }
+        if zstart == frac_start { return Err(TzError.InvalidFormat) }
+    }
+    let dt_part = text.slice(0, zstart) ?? return Err(TzError.InvalidFormat)
+    let dt = DateTime.parse(dt_part)?
+    let zpart = text.slice(zstart, text.len) ?? return Err(TzError.InvalidFormat)
+    let (off_secs, is_z) = parse_offset_suffix(zpart)?
+    let unix = dt.unix_secs_utc() -% off_secs as i64
+    let instant = core.SystemTime.from_parts(unix, dt.nanos) ?? return Err(TzError.InvalidDateTime)
+    Ok((instant, off_secs, is_z))
+}
+
+test "from_tzif rejects hostile zone names" {
+    let (_, blob) = tzdata.lookup("America/Los_Angeles") ?? return Ok()
+    testing.expect(TimeZone.from_tzif("My/Zone", blob) is Ok(_))?
+    testing.expect(TimeZone.from_tzif("", blob) is Err(TzError.InvalidName))?
+    testing.expect(TimeZone.from_tzif("../etc/passwd", blob) is Err(TzError.InvalidName))?
+    testing.expect(TimeZone.from_tzif("/etc/passwd", blob) is Err(TzError.InvalidName))?
+    testing.expect(TimeZone.from_tzif("a//b", blob) is Err(TzError.InvalidName))?
+    testing.expect(TimeZone.from_tzif("a\\b", blob) is Err(TzError.InvalidName))?
+    testing.expect(TimeZone.from_tzif("a\nb", blob) is Err(TzError.InvalidName))?
+}
+
+test "TimeZone.eq compares TZif bytes as well as names" {
+    let (_, la) = tzdata.lookup("America/Los_Angeles") ?? return Ok()
+    let (_, ny) = tzdata.lookup("America/New_York") ?? return Ok()
+    let a = TimeZone.from_tzif("X", la)?
+    let b = TimeZone.from_tzif("X", la)?
+    let c = TimeZone.from_tzif("X", ny)?
+    testing.expect(a.eq(&b))?
+    testing.expect(not a.eq(&c))?
+}

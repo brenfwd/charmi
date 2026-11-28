@@ -1,7 +1,10 @@
-// std.db.orm.args: the error for a text or blob parameter of a type it cannot take (std.db.orm's `bytes_arg`).
+// std.db.orm.args: the error for a text or blob parameter of a type it cannot take (std.db.orm's `bytes_arg`), and
+// the parameters bound by their Charmi value's type (`SELECT $n AS days`).
 
+import std.db as sdb
 import std.db.orm
 import std.db.orm.core
+import std.db.orm.core.Kind
 import std.meta
 import std.meta.text
 
@@ -31,7 +34,7 @@ pub fn bytes_arg_error(comptime T: type, comptime blob: bool) orm.Arg(T, blob) {
 }
 
 /// How many `?` wrap `T` (through references): `[]u8` 0, `?[]u8` 1, `??[]u8` 2.
-fn option_depth(comptime T: type) usize {
+pub(package) fn option_depth(comptime T: type) usize {
     comptime if T.kind_of == .Ref {
         option_depth(T.child)
     } else if orm.is_option(T) {
@@ -41,8 +44,64 @@ fn option_depth(comptime T: type) usize {
     }
 }
 
-/// The check of a patch value `$p ?? col` (`at`: the `$p` tokens): `T` is `$p`'s type and must have one `?` more
-/// than the column's (`nullable`).  With fewer, `?? col` never applies (and None writes NULL).
+/// Whether a patch value `Actual` over a nullable column `ty` is `?T` (keep or set) rather than `??T`.
+fn keeps_or_sets(comptime ty: type, comptime Actual: type) bool {
+    comptime { option_depth(ty) > 0 and option_depth(Actual) == option_depth(ty) }
+}
+
+/// The type a patch parameter takes over a column of type `ty`: a value with as many `?` as the column keeps
+/// or sets it (`?T` on a nullable column: None keeps, Some(x) sets), one with a `?` more also clears it
+/// (`??T`: `Some(None)` writes NULL).  Anything else is `?ty`.
+pub fn PatchArg(comptime ty: type, comptime Actual: type) type {
+    comptime if keeps_or_sets(ty, Actual) { Actual } else { ?ty }
+}
+
+/// Binds a patch parameter (`PatchArg(ty, Actual)`) over a column of type `ty`.
+pub fn bind_patch_arg(
+    comptime St: sdb.Stmt,
+    comptime ty: type,
+    comptime Actual: type,
+    st: &mut St,
+    i: i32,
+    v: PatchArg(ty, Actual),
+) sdb.Error!void {
+    comptime if keeps_or_sets(ty, Actual) {
+        orm.bind_patch(St, ty.variants[0].payload, st, i, v)
+    } else {
+        orm.bind_patch(St, ty, st, i, v)
+    }
+}
+
+/// Whether a patch parameter's value is passed as written (not a blob, int or `Any` parameter).
+pub fn is_plain_patch(prm: core.Param) bool {
+    prm.patch and prm.ty.kind != Kind.Any and not is_int_param(prm) and prm.ty.kind != Kind.Blob
+}
+
+/// Code for a scalar, blob or `Any` parameter `prm` (`arg`: its name, `ty`: the column type, `St`, `n`: the
+/// statement type and slot): `(elems, param, bind)`.  A patch passed as written takes `PatchArg`.
+pub fn plain_param_code(prm: core.Param, arg: Token, ty: Tokens, St: Tokens, n: Tokens) (
+    Tokens,
+    Tokens,
+    Tokens,
+) {
+    let none = quote {}
+    if is_plain_patch(prm) {
+        let V = meta.gensym("PatchVal")
+        let code = prm.code
+        return (
+            quote { const $V = @type_of($code) },
+            quote { $arg: args.PatchArg($ty, $V), },
+            quote { args.bind_patch_arg($St, $ty, $V, &mut st, $n, $arg)?  },
+        )
+    }
+    if prm.patch {
+        return (none, quote { $arg: ?$ty, }, quote { bind_patch($St, $ty, &mut st, $n, $arg)?  })
+    }
+    (none, quote { $arg: $ty, }, quote { bind($St, $ty, &mut st, $n, $arg)?  })
+}
+
+/// The check of a patch value `$p ?? col` (`at`: the `$p` tokens): `T` is `$p`'s type.  On a nullable column
+/// `?T` keeps (None) or sets and `??T` also clears; a NOT NULL column takes `?T`.  A plain `T` never applies.
 fn patch_check(
     comptime at: Tokens,
     comptime T: type,
@@ -52,13 +111,9 @@ fn patch_check(
     comptime {
         let depth = option_depth(T)
         let own: usize = if nullable { 1 } else { 0 }
-        if depth > own { return }
-        let want = text.concat(if own == 1 and depth == 0 { "??" } else { "?" }, text.name(T))
-        let never = if nullable and depth == 1 {
-            "`): `?? col` never applies, and None writes NULL"
-        } else {
-            "`): `?? col` never applies"
-        }
+        if depth > 0 { return }
+        let want = text.concat("?", text.name(T))
+        let never = "`): `?? col` never applies"
         @compile_error_at(
             at.span(),
             core.cat(
@@ -66,7 +121,11 @@ fn patch_check(
                 column,
                 core.cat("` has the column's own type (`", text.name(T), never),
             ),
-            core.cat("to keep the column when the value is absent, make it `", want, "`"),
+            core.cat(
+                "to keep the column when the value is absent, make it `",
+                want,
+                if nullable { "` (keep or set), or `??` of it (keep, set or clear)" } else { "`" },
+            ),
         )
     }
 }
@@ -92,24 +151,175 @@ fn coalesce_check(comptime at: Tokens, comptime T: type) {
 pub fn param_check_code(s: &core.Schema, prm: core.Param, check: Tokens) Tokens {
     let code = prm.code
     if prm.coalesced {
-        return quote { comptime { $check({ $code }, @type_of($code), true, false, "") } }
+        return quote { comptime { $check({ $code }, @type_of($code), .Coalesce, false, "") } }
+    }
+    if prm.given {
+        return quote { comptime { $check({ $code }, @type_of($code), .Given, false, "") } }
     }
     if not prm.patch { return quote {} }
     let col = s.columns[prm.ty.column ?? 0]
     let nullable = meta.lit(col.nullable)
     let name = meta.lit(col.name)
-    quote { comptime { $check({ $code }, @type_of($code), false, $nullable, $name) } }
+    quote { comptime { $check({ $code }, @type_of($code), .Patch, $nullable, $name) } }
 }
 
-/// `coalesce_check` for a coalesce argument, else `patch_check`.
+/// What a parameter of a statement is checked as.
+pub const ParamUse = enum { Patch, Coalesce, Given }
+
+/// The check of a `given($x)` argument: only an option field can be absent.
+fn given_check(comptime at: Tokens, comptime T: type) {
+    comptime {
+        if option_depth(T) > 0 { return }
+        @compile_error_at(
+            at.span(),
+            core.cat("`", text.name(T), "` is always given (it is not an option)"),
+            "drop `given`, or make the field `?T`",
+        )
+    }
+}
+
+/// `coalesce_check` for a coalesce argument, `given_check` for a `given`, else `patch_check`.
 pub fn param_check(
     comptime at: Tokens,
     comptime T: type,
-    comptime coalesced: bool,
+    comptime use: ParamUse,
     comptime nullable: bool,
     comptime column: []u8,
 ) {
     comptime {
-        if coalesced { coalesce_check(at, T) } else { patch_check(at, T, nullable, column) }
+        if use == .Coalesce {
+            coalesce_check(at, T)
+        } else if use == .Given {
+            given_check(at, T)
+        } else {
+            patch_check(at, T, nullable, column)
+        }
+    }
+}
+
+/// The type a parameter nothing in the statement types binds (`SELECT $n AS days`): the constant
+/// `value_type_consts` names for it, its Charmi value's own type (a text one's bytes, `Arg`).
+pub fn value_param_type(p: core.Param) Tokens {
+    let name = meta.ident(text.fmt("OrmValueOfParam{}", p.slot + 1))
+    quote { $name }
+}
+
+/// `const OrmValueOfParamN = Arg(@type_of(code), false)` for each parameter bound by its value (an untyped or an
+/// integer one), so the row
+/// struct, the binder and the checks name its type (`@type_of` reads the caller's local where it is written).
+pub fn value_type_consts(p: &core.Parser) Tokens {
+    var consts = quote {}
+    for i in 0..p.nparams {
+        let prm = p.params[i]
+        if not (prm.ty.kind == Kind.Any or is_int_param(prm)) or prm.list { continue }
+        let name = value_param_type(prm)
+        let code = prm.code
+        consts = consts.concat(quote { const $name = Arg(@type_of($code), false) })
+    }
+    consts
+}
+
+/// The parameter result column `o` is exactly, when nothing in the statement typed it: its value gives the type.
+pub fn value_out(p: &core.Parser, o: core.Out) ?core.Param {
+    if o.ty.kind != Kind.Any { return None }
+    let i = o.ty.param ?? return None
+    if p.params[i].ty.kind == Kind.Any { Some(p.params[i]) } else { None }
+}
+
+/// An integer parameter (not a patch value or a list) binds as its Charmi value's own integer type: SQLite compares
+/// integers by value, so `WHERE id = $item` takes an `i32` or an `i64` whatever the column's width (decision
+/// orm-int-params).  One written to a column as it is must fit it (`int_param_check`).
+pub fn is_int_param(prm: core.Param) bool {
+    prm.ty.kind == Kind.Int and not prm.list and not prm.patch
+}
+
+/// The argument code of a parameter bound by its value: text by its bytes (`bytes_arg`), a reference's value, any
+/// other value as it is.  The code is spliced into std.db.orm's statement macros: its names resolve there.
+pub fn value_arg_code(prm: core.Param) Tokens {
+    let V = value_param_type(prm)
+    let code = prm.code
+    if is_int_param(prm) {
+        return quote { comptime if $V == @type_of($code) { $code } else { *$code }, }
+    }
+    quote { comptime if $V == @type_of($code) { $code } else { bytes_arg(@type_of($code), false, &$code) }, }
+}
+
+/// The compile-time check of integer parameter `prm` (`is_int_param`): `db` names the database type, whose
+/// `Param(t, c)` is a stored column's type.
+pub fn int_check_code(s: &core.Schema, prm: core.Param, db: Tokens) Tokens {
+    let V = value_param_type(prm)
+    let code = prm.code
+    let nullable = meta.lit(prm.ty.nullable)
+    match prm.stored {
+        Some(c) => {
+            let col = s.columns[c]
+            let t = meta.lit(col.table)
+            let f = meta.lit(col.field)
+            let name = meta.lit(core.cat(s.tables[col.table].name, ".", col.name))
+            let Col = db.concat(quote { .Param($t, $f) })
+            quote { comptime { int_param_check({ $code }, $V, $Col, true, $nullable, $name) } }
+        },
+        None => quote { comptime { int_param_check({ $code }, $V, i64, false, $nullable, "") } },
+    }
+}
+
+/// `$x` (`at`, of type `V`) where an integer goes: an integer of any width, `?` of one only where NULL is a value
+/// it may take; written to column `column` of type `Col` (`stored`), one whose every value `Col` holds.
+pub fn int_param_check(
+    comptime at: Tokens,
+    comptime V: type,
+    comptime Col: type,
+    comptime stored: bool,
+    comptime nullable: bool,
+    comptime column: []u8,
+) {
+    comptime {
+        let B = orm.Base(V)
+        if orm.is_option(V) and not nullable {
+            @compile_error_at(
+                at.span(),
+                core.cat("this `", text.name(V), "` may be None, and NULL cannot go here"),
+                if stored {
+                    core.cat("`", column, "` is NOT NULL: unwrap it first, or make the field `?T`")
+                } else {
+                    "unwrap it first (`$(x ?? 0)`), or compare with `IS` to match NULL"
+                },
+            )
+        }
+        if B.kind_of != .Int {
+            @compile_error_at(
+                at.span(),
+                core.cat("this `", text.name(V), "` is not an integer, and an integer goes here"),
+                "bind an integer (any width): `$id`, `$(n as i64)`",
+            )
+        }
+        if not stored { return }
+        let C = orm.Base(Col)
+        if not holds_every(C, B) {
+            @compile_error_at(
+                at.span(),
+                core.cat(
+                    core.cat("this `", text.name(B), "` goes into `"),
+                    column,
+                    core.cat("`, an `", text.name(C), "`: storing it could lose its value"),
+                ),
+                core.cat(
+                    "convert it where it fits: `$(",
+                    text.name(C),
+                    ".try_from(x)?)`, or widen the column",
+                ),
+            )
+        }
+    }
+}
+
+/// Integer type `C` holds every value of integer type `B`.
+fn holds_every(comptime C: type, comptime B: type) bool {
+    comptime if B.signed == C.signed {
+        C.BITS >= B.BITS
+    } else if C.signed {
+        C.BITS > B.BITS
+    } else {
+        false
     }
 }
