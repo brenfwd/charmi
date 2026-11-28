@@ -1,0 +1,120 @@
+// sema.ct.native: the comptime-native registry (plan B1, G58e).
+//
+// A call of a registered std function whose byte arguments are static data
+// (string literals, `@embed_file` bytes)
+// runs the same std source compiled into charmc instead of the tree-walking
+// interpreter.  The registry is keyed by the function's qualified name, so
+// std needs no attribute and the seed no new syntax.
+//
+// Rules for an entry (the Charmi body stays the reference):
+// - pure: no globals, I/O or clock; deterministic; never panics (bad input is
+//   an error value, which the caller's `?` turns into a compile error);
+// - quota: one step per STEP_BYTES bytes read (`charge`), so a native call
+//   still counts toward `@set_eval_quota`;
+// - zero-copy in: a static byte argument is a view into `Values.bytes`;
+// - invisible: results, errors and quota behaviour match the interpreted
+//   body; users never see or extend the registry;
+// - a byte argument that is not static data (a local array, comptime heap
+//   cells) is not native-ready: the interpreter runs the body, so a test
+//   compares both paths on the same function (tests/run/ct_native.charmi).
+//
+// Next entries: `std.compress.inflate.decompress` and the zip core
+// (`std.compress.zip` Archive.open / read) once compile-time code can make an
+// `Allocator` (today `heap.page()` is C0003, a `dyn` view): add a `NATIVE_*`
+// id, its name in `native_id` and a `call_*`; a byte output becomes one
+// static byte object (one copy), reserved as cells.
+
+import diagnostics.Abort
+import diagnostics.Span
+import sema.ct.eval.Cx
+import sema.ct.eval.WORK_CELLS
+import sema.ct.eval.abort
+import sema.ct.eval.charge
+import sema.ct.value.Value
+import sema.hir
+import sema.types
+import std.hash.crc32
+import std.mem
+import support.ids.TypeId
+
+/// Bytes read that cost one quota step.
+pub const STEP_BYTES: i64 = 64
+
+const NATIVE_NONE: u8 = 0
+const NATIVE_CRC32: u8 = 1
+const NATIVE_CRC32_UPDATE: u8 = 2
+const NATIVE_FIND: u8 = 3
+
+/// The registry: a std function's qualified name -> its native id.
+fn native_id(name: []u8) u8 {
+    if name == "std.hash.crc32.crc32" { return NATIVE_CRC32 }
+    if name == "std.hash.crc32.crc32_update" { return NATIVE_CRC32_UPDATE }
+    if name == "std.mem.find_bytes" { return NATIVE_FIND }
+    NATIVE_NONE
+}
+
+/// The result of `fun` called natively with `args`; None when `fun` is not
+/// registered or an argument is not native-ready (the caller interprets).
+pub fn call(cx: &mut Cx, fun: &hir.HFunction, args: []Value, span: Span) Abort!?Value {
+    let id = native_id(cx.ds.get_text(fun.name))
+    if id == NATIVE_NONE { return Ok(None) }
+    if id == NATIVE_CRC32 { return call_crc32(cx, 0, arg(args, 0), span) }
+    if id == NATIVE_CRC32_UPDATE {
+        let Some(crc) = int_arg(cx, arg(args, 0)) else { return Ok(None) }
+        return call_crc32(cx, u32.try_from(crc) ?? return Ok(None), arg(args, 1), span)
+    }
+    call_find(cx, fun.ret, args, span)
+}
+
+fn arg(args: []Value, i: usize) Value { *(args.get(i) ?? return Value.Void) }
+
+fn int_arg(cx: &Cx, v: Value) ?u64 {
+    let Value.Int(n) = v else { return None }
+    cx.ev.vals.ints.to_u64(n)
+}
+
+/// A view of a static `[]u8` argument's bytes (no copy); None when it is
+/// not static data.
+fn static_bytes(cx: &Cx, v: Value) ?[]u8 {
+    let Value.Slice(s) = v else { return None }
+    let o = cx.ev.vals.obj_at(s.obj)
+    if not o.has_data or s.path.len != 0 or s.start < 0 or s.length < 0 { return None }
+    let start = u64.try_from(s.start) ?? return None
+    let end = start +% (u64.try_from(s.length) ?? return None)
+    if end > o.data_len as u64 { return None }
+    let base = o.data_start as usize
+    let all = cx.ev.vals.bytes.as_slice()
+    all.slice(base +% (start as usize), base +% (end as usize))
+}
+
+/// Charges the quota for touching `n` bytes; false after C0002.
+fn charge_bytes(cx: &mut Cx, n: usize, span: Span) Abort!bool {
+    // `charge` counts cells: WORK_CELLS cells are one step.
+    let steps = i64.try_from(n) ?? i64.MAX
+    charge(cx, steps / STEP_BYTES * WORK_CELLS, Some(span))
+}
+
+
+fn call_crc32(cx: &mut Cx, crc: u32, data_v: Value, span: Span) Abort!?Value {
+    let Some(data) = static_bytes(cx, data_v) else { return Ok(None) }
+    let c = crc32.crc32_update(crc, data)
+    if not charge_bytes(cx, data.len, span)? { return Ok(Some(abort(cx))) }
+    Ok(Some(cx.ev.vals.int(c as i128)?))
+}
+
+/// `std.mem.find_bytes(haystack, needle) ?usize`.
+fn call_find(cx: &mut Cx, ret: TypeId, args: []Value, span: Span) Abort!?Value {
+    let Some(hay) = static_bytes(cx, arg(args, 0)) else { return Ok(None) }
+    let Some(needle) = static_bytes(cx, arg(args, 1)) else { return Ok(None) }
+    let found = mem.find_bytes(hay, needle)
+    // Charged as if the whole haystack was scanned: the cost does not depend
+    // on where the needle is, like the interpreter's worst case.
+    if not charge_bytes(cx, hay.len, span)? { return Ok(Some(abort(cx))) }
+    match found {
+        Some(i) => {
+            let iv = cx.ev.vals.int(i as i128)?
+            Ok(Some(cx.ev.vals.enum_(ret, types.SOME_VARIANT as i64, iv)?))
+        },
+        None => Ok(Some(cx.ev.vals.enum_(ret, types.NONE_VARIANT as i64, Value.Uninit)?)),
+    }
+}
