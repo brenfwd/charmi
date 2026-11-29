@@ -26,6 +26,7 @@ import frontend.ast.Kind
 import sema.body.BodyChecker
 import sema.coerce as rc
 import sema.core
+import sema.ct_cache
 import sema.embed_check
 import sema.embed_dir_step
 import sema.embed_tests
@@ -276,9 +277,13 @@ fn count0(buf: &List(u8)) usize {
 
 /// `@embed_dir(..)` (spec 6.1): a `std.embed.Dir` constant.
 pub fn check_embed_dir(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ExprId {
+    // A walk that succeeds is a `D` dependency of the open comptime results (`scan_and_build`); one that failed is
+    // not among what a cached result rechecks.
+    let errors_before = ck.ds.error_count()
     var tmp = Tmp.init(ck.alloc)
     var opts = Options.init(ck.alloc)
     let r = check_in(ck, bc, e, &mut tmp, &mut opts)
+    if ck.ds.error_count() != errors_before { ct_cache.taint(&mut ck.ds) }
     tmp.deinit()
     opts.deinit()
     r
@@ -830,6 +835,8 @@ fn scan_and_build(
     }
     // Read every file (once per real path: the session memoizes), note it as
     // a build input, and keep its bytes for the table.
+    defer var dep = List(u8).init(ck.alloc)
+    let recording = ct_cache.dir_record_start(&ck.ds, &mut dep, res.printed)?
     var fi: usize = 0
     while fi < sc.found.len() {
         let f = *sc.found.get(fi)?
@@ -857,19 +864,12 @@ fn scan_and_build(
         }
         let size = u64.try_from(ck.ds.get_text(rd.data).len) ?? 0
         embed_check.note_embedded(ck, one.printed, one.real, size)?
+        if recording {
+            ct_cache.dir_record_file(&ck.ds, &mut dep, str(&sc.arena, f.lexical), &one, rd.data)?
+        }
         sc.datas.push(rd.data)?
     }
-    // every directory is a build input too: a file added to or removed from
-    // it changes its modification time
-    var di: usize = 0
-    while di < sc.pending.len() {
-        let pd = *sc.pending.get(di)?
-        di +%= 1
-        if pd.parent == 0xffffffff { continue }
-        let pt = ck.ds.text(str(&sc.arena, pd.lexical))?
-        let rt = ck.ds.text(str(&sc.arena, pd.real))?
-        embed_check.note_embedded(ck, pt, rt, 0)?
-    }
+    note_dirs(ck, &res, sc, &mut dep, recording)?
     if not make_table(ck, sc, table)? { return Err(Abort.Internal) }
     let blob = ck.ds.text(&table)?
     let dir_ty = embed_dir_type(ck, span)?
@@ -895,6 +895,26 @@ fn scan_and_build(
 }
 
 /// The table of the files found, read into `table` (false: it does not fit in 32 bits).
+/// Every directory of the walk is a build input too (a file added to or removed from it changes its modification
+/// time), and, while a comptime result is recorded, an entry of its `D` record (`dep`, then noted).
+fn note_dirs(
+    ck: &mut Checker,
+    res: &embed.Resolved,
+    sc: &Scan,
+    dep: &mut List(u8),
+    recording: bool,
+) Abort!void {
+    for pd in sc.pending.as_slice() {
+        let rt = ck.ds.text(str(&sc.arena, pd.real))?
+        let root = pd.parent == 0xffffffff
+        let pt = if root { res.printed } else { ck.ds.text(str(&sc.arena, pd.lexical))? }
+        if recording { ct_cache.dir_record_dir(&mut ck.ds, dep, pt, rt)? }
+        if not root { embed_check.note_embedded(ck, pt, rt, 0)? }
+    }
+    if recording { ct_cache.note_dir_record(&mut ck.ds, dep.as_slice())? }
+    Ok()
+}
+
 fn make_table(ck: &Checker, sc: &Scan, table: &mut List(u8)) Abort!bool {
     var files = List(embed_dir.TableEntry).init(ck.alloc)
     let r = fill_table(&ck.ds, sc, &mut files, table)

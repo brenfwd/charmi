@@ -12,6 +12,7 @@ from tests.lsp.lsp_client import Doc, Shared
 PROGRAM = """\
 import std.db.orm
 import std.db.sqlite
+import std.str.String
 
 const Product = struct {
     @orm.primary_key pub id: i64,
@@ -47,6 +48,16 @@ fn add(db: &mut Db, body: NewProduct) !void {
     let n = tx.exec { INSERT INTO products (name, upc, times_bought) VALUES ($body.name, $body.upc, 0) }?
     tx.commit()?
     _ = n
+    Ok()
+}
+
+const ProductPatch = struct { pub name: ?String, pub upc: ??String }
+
+fn bulk(db: &mut Db, ids: []i64, patch: ProductPatch) !void {
+    defer patch.deinit()
+    defer let names = db.query { SELECT name FROM products WHERE id IN $ids }?
+    let n = db.exec { UPDATE products SET name = $patch.name ?? name, upc = $patch.upc ?? upc WHERE id = 1 }?
+    _ = (names.len(), n)
     Ok()
 }
 """
@@ -266,6 +277,16 @@ class OrmSqlTest(unittest.TestCase):
         self.assertIn("upc", got)
         body = [i for i in self.complete("$body.name", delta=1) if i["label"] == "body"]
         self.assertEqual(len(body), 1, "a struct whose fields bind is offered after `$`")
+
+    def test_list_and_merge_patch_params(self):
+        items = self.complete("$ids }", delta=1)
+        ids = [i for i in items if i["label"] == "ids"]
+        self.assertEqual(len(ids), 1, "a slice binds `IN $ids`")
+        self.assertIn("a list of INTEGER", ids[0]["detail"])
+        self.assertIn("patch", labels(items), "a struct of `String`s binds through its fields")
+        got = labels(self.complete("$patch.upc", delta=7))
+        self.assertIn("upc", got)
+        self.assertIn("name", got)
 
     def test_hover_column_table_param(self):
         h = hover_text(self.doc.hover(self.doc.at("upc = $label")))

@@ -11,7 +11,7 @@ Go's, built from linear values, no data races, error unions, `defer` and `?` wit
 - **One channel for threads and fibers.**  `sync.Channel(T)` keeps an intrusive FIFO of waiters under its lock; a
   waiter is a thread (parked on its own futex word) or a fiber (parked through its scheduler).  A push wakes one
   receiver, a pop one sender (every sender of a rendezvous), a seal or close everyone.  A woken waiter retries
-  before it looks at its deadline, so a wake is never lost to a timeout.  `fiber.Inbox(T)` remains as a one-line function returning `sync.Channel(T)`.
+  before it looks at its deadline, so a wake is never lost to a timeout.  The old `fiber.Inbox(T)` alias is gone: use `sync.Channel(T)`.
 - **Owned pairs.**  `sync.channel(T, alloc, cap)`, `sync.rendezvous(T, alloc)`, `sync.unbounded(T, alloc)` return
   linear `(Tx(T), Rx(T))` handles to one block.  `tx.clone()` adds a sender; dropping the last sender seals;
   dropping the `Rx` closes receiving and disposes the values left (`drain()` hands them out instead).  The block is

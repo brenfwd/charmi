@@ -19,7 +19,7 @@ There is **no async/await and no coloured function**.  Concurrency comes in two 
   has the shape of the thread spawn: linear `JoinHandle(R)`, failed spawn hands `f` back, `spawn_or_defer` cannot fail.
 
 Fibers are **cooperative**: a fiber switches only where it parks (an I/O wait, `yield_now`, `sleep`, `join`, an
-`Inbox` receive or `select`).  Nothing is preempted and nothing is cancelled implicitly; shut a fiber down with a
+`Channel` receive or `select`).  Nothing is preempted and nothing is cancelled implicitly; shut a fiber down with a
 message or an `Atomic(bool)` flag plus timeouts on its waits.  A fiber never migrates between threads.
 
 **Scheduling.**  One FIFO run queue (spawn and yield append); then a `poll` (timeout 0 if fibers are queued, else
@@ -84,8 +84,8 @@ clock lets time jump to the first timer, so interleavings replay by seed.  Witho
 ## Consequences
 
 - **A blocking call in a fiber blocks the whole thread**: `Mutex.lock`, a thread `join` or a plain
-  clock sleep stall every fiber on it.  The fiber-friendly forms are an `Inbox` receive
-  (`Inbox(T)` is `sync.Channel(T)`) and `fiber.sleep`, which park, and `fiber.lock(T, m)`, which does not park but
+  clock sleep stall every fiber on it.  The fiber-friendly forms are a `Channel` receive
+  (a `sync.Channel(T)`) and `fiber.sleep`, which park, and `fiber.lock(T, m)`, which does not park but
   spins on `try_lock` with `yield_now` (and is a plain `m.lock()` off a fiber).  A guard held
   across a park can deadlock fibers; there is no lint, because parking is a run-time property.
 - A fiber that never finishes keeps `run` and `close` from returning; if every fiber waits in `join` with no I/O,

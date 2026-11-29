@@ -157,6 +157,33 @@ fn encode_at(
     }
 }
 
+// A struct's visible fields as an object.
+fn write_struct(
+    comptime T: type,
+    x: &T,
+    w: &mut Writer,
+    comptime path: []u8,
+    comptime seen: meta.TypeSet,
+) WriteError!void {
+    comptime if T.fields.len == 0 {
+        comptime @compile_error_at(T, no_pub_fields_encode(T, path))
+    }
+    check_keys(T)
+    w.begin_object()?
+    comptime for f in T.fields {
+        comptime if skipped(T, f.name) {} else if is_patch(f.ty) or omits_none(T, f.name, f.ty) {
+            if @field(*x, f.name).is_some() {
+                w.key(key_of(T, f.name))?
+                encode_at(f.ty, &@field(*x, f.name), w, text.fmt("{}.{}", (path, f.name)), seen)?
+            }
+        } else {
+            w.key(key_of(T, f.name))?
+            encode_at(f.ty, &@field(*x, f.name), w, text.fmt("{}.{}", (path, f.name)), seen)?
+        }
+    }
+    w.end_object()
+}
+
 // A struct, an option or an enum (no override).
 fn encode_user(
     comptime T: type,
@@ -166,26 +193,7 @@ fn encode_user(
     comptime seen: meta.TypeSet,
 ) WriteError!void {
     comptime if T.kind_of == .Struct {
-        check_keys(T)
-        w.begin_object()?
-        comptime for f in T.fields {
-            comptime if skipped(T, f.name) {} else if is_patch(f.ty) {
-                if @field(*x, f.name).is_some() {
-                    w.key(key_of(T, f.name))?
-                    encode_at(
-                        f.ty,
-                        &@field(*x, f.name),
-                        w,
-                        text.fmt("{}.{}", (path, f.name)),
-                        seen,
-                    )?
-                }
-            } else {
-                w.key(key_of(T, f.name))?
-                encode_at(f.ty, &@field(*x, f.name), w, text.fmt("{}.{}", (path, f.name)), seen)?
-            }
-        }
-        w.end_object()
+        write_struct(T, x, w, path, seen)
     } else if is_option(T) {
         let p = @payload_of(x, 0) ?? return w.null_value()
         encode_at(T.variants[0].payload, p, w, path, seen)
@@ -332,22 +340,21 @@ pub const DecodeError = enum {
     }
 }
 
-/// A `JsonRef` reduced to plain data (the document's address and the node),
+/// A `JsonRef` reduced to plain data (a raw pointer to the document and the node),
 /// so that a decoded value, which owns copies of everything it holds, does
 /// not look like it borrows from the document (and the document's own
 /// borrows) at the call.  Made by `erase`, used only by
 /// `run`, which is `unsafe`.
 pub const Root = struct {
-    pub addr: usize,
+    pub doc: *json.Document,
     pub id: json.NodeId,
 }
 
 /// `v` as plain data; see `Root`.
 pub fn erase(v: json.JsonRef) Root {
-    let p = v.document() as *json.Document
-    // SAFETY: reading a pointer's bits is defined; `run` is the only reader.
-    let a = unsafe { @bit_cast(usize, p) }
-    Root { addr: a, id: v.node_id() }
+    // A raw pointer, not an address: comptime code (which has no
+    // addresses) decodes too.  `run` is the only reader.
+    Root { doc: v.document() as *json.Document, id: v.node_id() }
 }
 
 /// The allocator a decoded value is made from, the value to decode, and whether decoding is strict (an
@@ -361,7 +368,7 @@ pub const Dec = struct {
         // SAFETY: `run` (unsafe) requires the document of `root` to be alive
         // and unchanged for the whole call; this reference does not escape
         // it, and the decoded value copies what it keeps.
-        let doc = unsafe { &*(@bit_cast(*json.Document, self.root.addr)) }
+        let doc = unsafe { &*self.root.doc }
         doc.ref_at(id) ?? doc.root()
     }
 
@@ -541,6 +548,34 @@ pub const Dec = struct {
         Ok(Some(x))
     }
 
+    // A struct, an option or an enum.
+    fn at_user(
+        self: &Self,
+        comptime T: type,
+        id: json.NodeId,
+        comptime path: []u8,
+        comptime seen: meta.TypeSet,
+    ) DecodeError!T {
+        comptime if seen.has(T) {
+            comptime @compile_error_at(T, recursive(T, path))
+        } else if is_option(T) {
+            self.option(T, id, path, seen.with(T))
+        } else if T.kind_of == .Struct {
+            comptime if T.fields.len == 0 {
+                comptime @compile_error_at(T, no_pub_fields(T, path))
+            } else if no_decoder(T) {
+                comptime @compile_error_at(T, cannot_decode(T, path))
+            } else {
+                check_keys(T)
+                gen_struct(T)
+            }
+        } else if has_part(T.name, "!") {
+            comptime @compile_error_at(T, cannot_decode(T, path))
+        } else {
+            gen_enum(T)
+        }
+    }
+
     // Decodes the node `id` as a `T`.  `owned`: the value is a component
     // of one being built, so it must be disposable (an error later
     // releases it).
@@ -578,24 +613,7 @@ pub const Dec = struct {
         } else if T.kind_of == .Tuple {
             gen_tuple(T)
         } else if T.kind_of == .Struct or T.kind_of == .Enum {
-            comptime if seen.has(T) {
-                comptime @compile_error_at(T, recursive(T, path))
-            } else if is_option(T) {
-                self.option(T, id, path, seen.with(T))
-            } else if T.kind_of == .Struct {
-                comptime if T.fields.len == 0 {
-                    comptime @compile_error_at(T, no_pub_fields(T, path))
-                } else if no_decoder(T) {
-                    comptime @compile_error_at(T, cannot_decode(T, path))
-                } else {
-                    check_keys(T)
-                    gen_struct(T)
-                }
-            } else if has_part(T.name, "!") {
-                comptime @compile_error_at(T, cannot_decode(T, path))
-            } else {
-                gen_enum(T)
-            }
+            self.at_user(T, id, path, seen)
         } else {
             comptime @compile_error_at(T, cannot_decode(T, path))
         }
@@ -658,6 +676,17 @@ pub(package) fn skipped(comptime T: type, comptime name: []u8) bool {
     comptime {
         match annotation.of_field(T, name, json.field) {
             Some(a) => a.skip,
+            None => false,
+        }
+    }
+}
+
+// The field `name` (type `F`) is an option marked `@json.field(omit_none = true)`.
+fn omits_none(comptime T: type, comptime name: []u8, comptime F: type) bool {
+    comptime if not is_option(F) { return false }
+    comptime {
+        match annotation.of_field(T, name, json.field) {
+            Some(a) => a.omit_none,
             None => false,
         }
     }
@@ -763,6 +792,13 @@ fn not_disposable(comptime T: type, comptime path: []u8) []u8 {
 }
 
 // A struct decodes its `pub` fields: one with none (often one whose fields were not marked `pub`) has no decoder.
+fn no_pub_fields_encode(comptime T: type, comptime path: []u8) []u8 {
+    text.fmt(
+        "json.encode: cannot encode `{}` at `{}`: it has no `pub` fields (help: mark the fields JSON writes `pub`)",
+        (T, path),
+    )
+}
+
 fn no_pub_fields(comptime T: type, comptime path: []u8) []u8 {
     text.fmt(
         "json.decode: cannot decode `{}` at `{}`: it has no `pub` fields (help: mark the fields JSON reads `pub`)",
@@ -1086,6 +1122,14 @@ test "a variant renamed with @json.field(name = ..) is written and read under it
         gives(alloc, TestSpeed, "\"Slow\"", "\"Slow\"")
     t1.deinit()
     t2.deinit()
+    testing.expect(ok)?
+}
+
+const TestOmit = struct { pub a: u8, @json.field(omit_none = true) pub b: ?u8, pub c: ?u8 }
+
+test "omit_none leaves a None field out; other options still write null" (alloc: mem.Allocator) {
+    var ok = gives(alloc, TestOmit, "{\"a\":1}", "{\"a\":1,\"c\":null}")
+    ok = ok and gives(alloc, TestOmit, "{\"a\":1,\"b\":2,\"c\":3}", "{\"a\":1,\"b\":2,\"c\":3}")
     testing.expect(ok)?
 }
 

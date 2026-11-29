@@ -1,0 +1,112 @@
+// dl.mem: what the ELF and Mach-O loaders share -- the libc calls, the image
+// record a handle points to, raw reads of mapped images, and file mapping.
+
+import std.target
+
+// Small libc calls, hinted at a guessed 16 KiB each: an unhinted extern counts 64 KiB, more
+// than the C entries in scmjit.charmi (the dl* replacements) may use.
+pub extern "c" {
+    @stack_hint(16384)
+    fn malloc(n: usize) ?*mut u8
+    @stack_hint(16384)
+    fn mmap(addr: ?*mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) ?*mut u8
+    @stack_hint(16384)
+    fn munmap(addr: *mut u8, len: usize) i32
+    @stack_hint(16384)
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) i32
+    @stack_hint(16384)
+    fn open(path: *u8, flags: i32, ...) i32
+    @stack_hint(16384)
+    fn close(fd: i32) i32
+    @stack_hint(16384)
+    fn lseek(fd: i32, off: i64, whence: i32) i64
+    @stack_hint(16384)
+    fn memcpy(dst: *mut u8, src: *u8, n: usize) *mut u8
+    @stack_hint(16384)
+    fn strcmp(a: *u8, b: *u8) i32
+}
+
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const PROT_EXEC: i32 = 4
+pub const MAP_PRIVATE: i32 = 2
+
+pub fn map_anonymous() i32 {
+    comptime if target.is_macos() { return 0x1000 } else { return 0x20 }
+}
+
+/// The VM page size: 16 KiB on Apple silicon, 4 KiB on x86-64 Linux.
+pub fn page() u64 {
+    comptime if target.is_macos() { return 16384 } else { return 4096 }
+}
+
+pub fn page_down(x: u64) u64 { x & (0 -% page()) }
+pub fn page_up(x: u64) u64 { page_down(x +% page() -% 1) }
+
+/// A loaded image; `bias` is added to every link-time address.
+pub const Image = @repr(c) struct {
+    pub bias: u64,
+    pub symtab: u64,
+    pub nsyms: u64,
+    pub strtab: u64,
+    /// The image undefined symbols bind against (0: none).
+    pub parent: u64,
+}
+
+// Reads of loader memory: the addresses come from the structures the loaders
+// map and check; they are trusted (a hostile file is out of scope).
+pub fn r8(a: u64) u8 { unsafe { *@bit_cast(*u8, a) } }
+pub fn r16(a: u64) u16 { unsafe { *@bit_cast(*u16, a) } }
+pub fn r32(a: u64) u32 { unsafe { *@bit_cast(*u32, a) } }
+pub fn r64(a: u64) u64 { unsafe { *@bit_cast(*u64, a) } }
+pub fn w64(a: u64, v: u64) void { unsafe { *@bit_cast(*mut u64, a) = v } }
+pub fn addr(p: *mut u8) u64 { unsafe { @bit_cast(u64, p) } }
+pub fn ptr(a: u64) *mut u8 { unsafe { @bit_cast(*mut u8, a) } }
+pub fn cptr(a: u64) *u8 { unsafe { @bit_cast(*u8, a) } }
+pub fn copy(dst: u64, src: u64, n: u64) void { unsafe { let _ = memcpy(ptr(dst), cptr(src), n as usize) } }
+pub fn protect(start: u64, len: u64, prot: i32) void { let _ = unsafe { mprotect(ptr(start), len as usize, prot) } }
+pub fn unmap(a: u64, len: u64) void { let _ = unsafe { munmap(ptr(a), len as usize) } }
+pub fn same_name(a: u64, b: *u8) bool { unsafe { strcmp(cptr(a), b) == 0 } }
+
+/// `len` bytes of fresh read-write memory.
+pub fn map_rw(len: u64) ?u64 {
+    let m = unsafe { mmap(None, len as usize, PROT_READ | PROT_WRITE, MAP_PRIVATE | map_anonymous(), -1, 0) } ?? return None
+    if addr(m) == 0xffffffffffffffff { None } else { Some(addr(m)) }
+}
+
+/// The whole file at `path`, mapped read-only, as (address, length).
+pub fn map_file(path: *u8) ?(u64, u64) {
+    let fd = unsafe { open(path, 0) }
+    if fd < 0 { return None }
+    let size = unsafe { lseek(fd, 0, 2) }
+    if size <= 0 {
+        let _ = unsafe { close(fd) }
+        return None
+    }
+    let m = unsafe { mmap(None, size as usize, PROT_READ, MAP_PRIVATE, fd, 0) }
+    let _ = unsafe { close(fd) }
+    let p = m ?? return None
+    if addr(p) == 0xffffffffffffffff { return None }
+    Some((addr(p), size as u64))
+}
+
+/// The image record in C memory: the handle dlopen returns.
+pub fn new_image(img: Image) ?*mut u8 {
+    let p = unsafe { malloc(Image.size) } ?? return None
+    unsafe { *@bit_cast(*mut Image, p) = img }
+    Some(p)
+}
+
+pub fn image(h: *mut u8) Image { unsafe { *@bit_cast(*Image, h) } }
+
+/// Calls each initializer address of `fns` (an array of `n` addresses).
+pub fn run_initializers(fns: u64, n: u64) void {
+    var k: u64 = 0
+    while k < n {
+        let fp = r64(fns +% k *% 8)
+        if fp != 0 and fp != 0xffffffffffffffff {
+            unsafe { (@bit_cast(extern "c" fn() void, fp))() }
+        }
+        k +%= 1
+    }
+}

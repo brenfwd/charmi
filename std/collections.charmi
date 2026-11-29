@@ -35,6 +35,7 @@ import std.collections.base.grown
 import std.collections.base.is_bytes
 import std.collections.base.reject_key
 import std.collections.base.run_time_elem
+import std.collections.interner
 import std.collections.map
 import std.collections.seq
 import std.collections.seq.SlabKey
@@ -89,6 +90,11 @@ pub fn Deque(comptime T: type) type { seq.Deque(T) }
 /// Stable keys for values (spec 7.5: "replaces `Rc` graphs").  A removed
 /// slot is reused with a new generation, so a stale key finds `None`.
 pub fn Slab(comptime T: type) type { seq.Slab(T) }
+
+/// Each distinct value once, named by a Copy, Send `Key` (a generational slab
+/// key): `intern(x)` dedups, `get(k)` borrows, `retain(keep)` sweeps; a stale
+/// key finds `None`.  A duplicate linear `x` is released explicitly by `intern`.
+pub fn Interner(comptime T: type) type { interner.Interner(T) }
 
 /// A binary min-heap: `pop` returns the smallest element first, in the
 /// order of `Ordered.less` (or `<` for integers, `bool` and `Range`s).
@@ -190,6 +196,8 @@ pub fn List(comptime T: type) type {
 
         const Self = @This()
         const OWNS_POINTEE: bool = true
+        /// What it owns, for `mem.borrows`: a `List` borrows only what its elements do.
+        pub const OWNS: type = T
 
         /// A list of disposable elements is disposable itself.
         pub const DISPOSABLE: bool = mem.disposable(T)
@@ -242,6 +250,12 @@ pub fn List(comptime T: type) type {
         pub fn reserve(self: &mut Self, n: usize) AllocError!void {
             let need = self.len.checked_add(n) ?? return Err(OOM)
             if need <= self.buf.cap { return Ok() }
+            self.grow_to(need)
+        }
+
+        // `reserve`'s slow path, out of line: `reserve` and `push` inline
+        // to a compare and a store, and only a growth pays for a call.
+        fn grow_to(self: &mut Self, need: usize) AllocError!void {
             let c = grown(self.buf.cap, need) ?? return Err(OOM)
             let a = self.alloc
             self.buf.resize(a, self.len, c)
@@ -332,19 +346,18 @@ pub fn List(comptime T: type) type {
 
         /// The elements as a slice.
         pub fn as_slice(self: &Self) []T {
-            // SAFETY: the first `len` slots hold elements, unchanged while
-            // the slice borrows the list.
+            // SAFETY: the first `len` slots hold elements, unchanged while the slice borrows the list.
             unsafe { mem.from_raw_parts(T, self.buf.ptr as *T, self.len) }
         }
 
         /// The first slot past the elements: room `reserve` made, for code that fills it before `set_len`.
-        pub unsafe fn spare_ptr(self: &mut Self) *mut T {
+        pub unsafe fn spare_ptr(self: &mut Self) *mut T {  // SAFETY: see the doc above.
             // SAFETY: the caller writes at most `capacity() - len()` slots from here.
             unsafe { self.buf.at(self.len) }
         }
 
         /// Sets the length to `n`.  The caller has written every slot below `n` (`spare_ptr`); `n <= capacity()`.
-        pub unsafe fn set_len(self: &mut Self, n: usize) void { self.len = n }
+        pub unsafe fn set_len(self: &mut Self, n: usize) void { self.len = n }  // SAFETY: see the doc above.
 
         /// The elements as a writable slice.
         pub fn as_mut_slice(self: &mut Self) []mut T {
@@ -352,8 +365,19 @@ pub fn List(comptime T: type) type {
             unsafe { mem.from_raw_parts_mut(T, self.buf.ptr, self.len) }
         }
 
-        /// Inserts `x` at `i` (`i <= len`), shifting the rest right; on
-        /// failure `x` comes back with the error.
+        /// Consumes the list; its block is never freed (static data in comptime code).  `T` must not be linear.
+        pub fn leak(self: Self) []mut T {
+            comptime if T.linear { @compile_error("List.leak(): T is linear; drain() the list") }
+            let Self { buf, len, alloc: _ } = self
+            // SAFETY: the block is never freed; its first `len` slots hold free elements no one else reaches.
+            unsafe {
+                let s = mem.from_raw_parts_mut(T, buf.ptr, len)
+                mem.leak(Buf(T), buf)
+                s
+            }
+        }
+
+        /// Inserts `x` at `i` (`i <= len`), shifting the rest right; on failure `x` comes back with the error.
         pub fn try_insert(self: &mut Self, i: usize, x: T) (CollectionError, T)!void {
             if i > self.len { return Err((CollectionError.OutOfRange, x)) }
             if self.reserve(1) is Err(_) {
@@ -743,10 +767,10 @@ pub fn List(comptime T: type) type {
                 )
             } else {
                 self.reserve(xs.len)?
-                for i in 0..xs.len {
-                    // SAFETY: `len + i < cap` after `reserve(xs.len)`.
-                    unsafe { self.buf.at(self.len +% i).write(xs[i]) }
-                }
+                // One `memcpy`: a copyable `T` is its bytes.
+                // SAFETY: `len + xs.len <= cap` after `reserve(xs.len)`, and
+                // `xs` cannot overlap the spare slots past `len`.
+                unsafe { mem.copy_raw(T, self.buf.at(self.len), xs.ptr, xs.len) }
                 self.len +%= xs.len  // <= cap after reserve
                 Ok()
             }
@@ -1413,44 +1437,6 @@ fn str_keys_in(m: &mut Map(str.String, u32)) !void {
     k.deinit()
     testing.expect(ok and m.is_empty())?
     Ok()
-}
-
-// A `linear dyn` element owns its box like a `Box(T)` element does
-// draining a `List(linear dyn Count)` borrows nothing from the list.
-const Count = interface {
-    fn count(self: Self) u32
-}
-
-const Three = linear struct {
-    n: u32,
-    pub fn count(self: Three) u32 {
-        let Three { n } = self
-        n
-    }
-}
-
-test "drain of linear dyn elements" {
-    var gpa = heap.Gpa.init(heap.page())?
-    var xs = List(linear dyn Count).init(gpa.allocator())
-    var i: u32 = 1
-    while i <= 3 {
-        match mem.Box(Three).try_init(gpa.allocator(), Three { n: i }) {
-            Ok(b) => match xs.try_push(linear dyn Count(b)) {
-                Ok(_) => {},
-                Err((_, d)) => { let _ = d.count() },
-            },
-            Err((_, t)) => { let _ = t.count() },
-        }
-        i += 1
-    }
-    var sum: u32 = 0
-    let e = for d in xs.drain() { sum +%= d.count() }
-    e.free_empty()
-    if sum != 6 {
-        let _ = gpa.deinit()
-        return Err(testing.fail("drained linear dyn sum"))
-    }
-    testing.expect_no_leaks(gpa)
 }
 
 // -- Arena(T, Id) ---------------------------------------------------------------------

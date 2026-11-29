@@ -1,0 +1,492 @@
+// ctcache: the state of the build cache's `ct` namespace during one compile (spec 8.7): the pack of comptime
+// results read at the start and written at the end, and the dependencies the open evaluations have reached.
+//
+// The driver reads the pack before the front end (`start`) and writes `out` after it; sema looks records up and
+// adds them (sema.ct_cache).  A pack is `RECORD_MAGIC`, then per record its key (64 hex digits), the payload's
+// length (4 bytes, little-endian) and the payload, as the `check` namespace's packs (build.checkcache).
+//
+// A dependency is a byte record (sema.ct_cache says what it holds: a span of source text and its digest, an embedded
+// file and its digest), interned here so that each is made and verified once per compile.  An evaluation is a
+// *window*: every dependency noted while it is open is one of its own (each once), and stays one of the enclosing
+// window's when it closes, so a constant read inside another's initializer makes the outer depend on what the inner
+// reached.
+
+import std.collections.List
+import std.collections.Map
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+
+/// The first bytes of a pack's payload (bumped with the record layout).
+pub const RECORD_MAGIC: []u8 = "charmc ct pack 2\n"
+
+/// A record key's length (hex digits).
+pub const KEY_LEN: usize = 64
+
+const LEN_BYTES: usize = 4
+
+/// The key of the pack's record of `sums`: the next process hashes no file whose stat held.
+const SUMS_KEY: []u8 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+const EMPTY_IDS: []u32 = &[]
+
+/// The hex digits of a key that index `old` / `kept`.
+const INDEX_DIGITS: usize = 16
+
+/// Unused records are carried over while the pack stays under this many times the used ones, or `CARRY_FLOOR`.
+const CARRY_FACTOR: usize = 2
+
+const CARRY_FLOOR: usize = 4194304
+
+/// The largest payload stored (a larger result is evaluated on every compile).
+pub const MAX_PAYLOAD: usize = 67108864
+
+pub const CtCache = linear struct {
+    /// False: no `ct` cache in this compile (`--no-cache`, the namespace off, or a compile the driver does not
+    /// serve); nothing is looked up or recorded.
+    pub on: bool,
+    blob: List(u8),
+    old: Map(u64, u32),
+    out: List(u8),
+    kept: Map(u64, u32),
+    /// Dependency records: record `r` is `recs[rec_at[r] .. rec_at[r + 1]]`.
+    recs: List(u8),
+    rec_at: List(u32),
+    /// Records by the caller's id of what they describe (a function, a constant) and by content.
+    by_id: Map(u64, u32),
+    by_hash: Map(u64, u32),
+    /// Records checked against this compile's sources: true when they still hold.
+    verified: Map(u32, bool),
+    /// How far the text of each verified source-text record moved (sema.ct_cache: an edit above it shifts it).
+    shifts: Map(u32, i64),
+    /// The sha256 (hex) of each file's bytes hashed in this process, by its path and stat (`sum`, `add_sum`): a
+    /// file is hashed once however often it is embedded, verified or logged.  Kept across compiles.
+    sums: List(u8),
+    sum_at: Map(u64, u32),
+    /// The open windows: window `k` holds `items[marks[k] ..]`; `last[r]` the serial of the window `r` was last
+    /// added to.
+    items: List(u32),
+    marks: List(u32),
+    serials: List(u32),
+    /// `taint` when each window opened.
+    taints: List(u32),
+    last: Map(u32, u32),
+    next_serial: u32,
+    /// What each constant depended on (`save`), by the caller's id: a range of `saved_items`.
+    saved: Map(u64, (u32, u32)),
+    saved_items: List(u32),
+    /// Bumped by whatever a cached result could not replay (a build artifact, a `@embed_dir` with a build step):
+    /// an evaluation during which it changed is not stored.
+    pub taint: u32,
+    /// Constants evaluated inside another that reported diagnostics (sema.ct_cache.close_const).
+    pub inner_reports: u32,
+
+    pub fn init(alloc: Allocator) CtCache {
+        CtCache {
+            on: false,
+            blob: List(u8).init(alloc),
+            old: Map(u64, u32).init(alloc),
+            out: List(u8).init(alloc),
+            kept: Map(u64, u32).init(alloc),
+            recs: List(u8).init(alloc),
+            rec_at: List(u32).init(alloc),
+            by_id: Map(u64, u32).init(alloc),
+            by_hash: Map(u64, u32).init(alloc),
+            verified: Map(u32, bool).init(alloc),
+            shifts: Map(u32, i64).init(alloc),
+            sums: List(u8).init(alloc),
+            sum_at: Map(u64, u32).init(alloc),
+            items: List(u32).init(alloc),
+            marks: List(u32).init(alloc),
+            serials: List(u32).init(alloc),
+            taints: List(u32).init(alloc),
+            last: Map(u32, u32).init(alloc),
+            next_serial: 1,
+            saved: Map(u64, (u32, u32)).init(alloc),
+            saved_items: List(u32).init(alloc),
+            taint: 0,
+            inner_reports: 0,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let CtCache {
+            on: _,
+            blob,
+            old,
+            out,
+            kept,
+            recs,
+            rec_at,
+            by_id,
+            by_hash,
+            verified,
+            shifts,
+            sums,
+            sum_at,
+            items,
+            marks,
+            serials,
+            taints,
+            last,
+            next_serial: _,
+            saved,
+            saved_items,
+            taint: _,
+            inner_reports: _,
+        } = self
+        saved.deinit()
+        saved_items.deinit()
+        blob.deinit()
+        old.deinit()
+        out.deinit()
+        kept.deinit()
+        recs.deinit()
+        rec_at.deinit()
+        by_id.deinit()
+        by_hash.deinit()
+        verified.deinit()
+        shifts.deinit()
+        sums.deinit()
+        sum_at.deinit()
+        items.deinit()
+        marks.deinit()
+        serials.deinit()
+        taints.deinit()
+        last.deinit()
+    }
+
+    /// Turns the cache off and forgets everything (a `Diagnostics` may serve several compiles, whose file, function
+    /// and symbol ids differ).
+    pub fn reset(self: &mut Self) void {
+        self.on = false
+        self.blob.clear()
+        self.old.clear()
+        self.out.clear()
+        self.kept.clear()
+        self.recs.clear()
+        self.rec_at.clear()
+        self.by_id.clear()
+        self.by_hash.clear()
+        self.verified.clear()
+        self.shifts.clear()
+        self.items.clear()
+        self.marks.clear()
+        self.serials.clear()
+        self.taints.clear()
+        self.last.clear()
+        self.saved.clear()
+        self.saved_items.clear()
+        self.taint = 0
+    }
+
+    /// Turns the cache on with the pack `blob` read from the build cache (empty: none).
+    pub fn start(self: &mut Self, blob: []u8) AllocError!void {
+        self.reset()
+        self.on = true
+        self.out.extend_from_slice(RECORD_MAGIC)?
+        if not mem.starts_with(blob, RECORD_MAGIC) { return Ok() }
+        self.blob.extend_from_slice(blob)?
+        var at = RECORD_MAGIC.len
+        let b = self.blob.as_slice()
+        while at < b.len {
+            let len = record_len(b, at) ?? break
+            if key_index(b.slice(at, at +% KEY_LEN) ?? break) is Some(ix) {
+                let _ = self.old.insert(ix, u32.try_from(at) ?? break)?
+            }
+            at = at +% KEY_LEN +% LEN_BYTES +% len
+        }
+        self.load_sums()
+    }
+
+    /// Adds the digests the pack read carries (`SUMS_KEY`, `sums`' layout) to `sums`.
+    fn load_sums(self: &mut Self) AllocError!void {
+        let (start, end) = self.find_range(SUMS_KEY) ?? return Ok()
+        let base = self.sums.len()
+        self.sums.extend_from_slice(self.blob.as_slice().slice(start, end) ?? "")?
+        var at = base
+        while at < self.sums.len() {
+            let s = self.sums.as_slice()
+            let n = (u32_at(s, at) ?? break) as usize
+            let key = s.slice(at +% 4, at +% 4 +% n) ?? break
+            let _ = self.sum_at.insert(fnv(key), u32.try_from(at) ?? break)?
+            at = at +% 4 +% n +% KEY_LEN
+        }
+        Ok()
+    }
+
+    /// The payload of the record `key` of the pack read, if there is one.
+    pub fn find(self: &Self, key: []u8) ?[]u8 {
+        let (start, end) = self.find_range(key) ?? return None
+        self.blob.as_slice().slice(start, end)
+    }
+
+    /// Where in `blob` the payload of record `key` is.
+    fn find_range(self: &Self, key: []u8) ?(usize, usize) {
+        let ix = key_index(key) ?? return None
+        let at = (*(self.old.get(&ix) ?? return None)) as usize
+        let b = self.blob.as_slice()
+        if not mem.eql(b.slice(at, at +% KEY_LEN) ?? return None, key) { return None }
+        let len = record_len(b, at) ?? return None
+        let start = at +% KEY_LEN +% LEN_BYTES
+        if start +% len > b.len { return None }
+        Some((start, start +% len))
+    }
+
+    /// Adds record `key` to the pack written (a hit kept or a result made); the first one of a key stays.
+    pub fn put(self: &mut Self, key: []u8, payload: []u8) AllocError!void {
+        put_record(&mut self.out, &mut self.kept, key, payload)
+    }
+
+    /// Whether this compile made or kept any record (so the pack is worth writing).
+    pub fn used(self: &Self) bool { self.out.len() > RECORD_MAGIC.len }
+
+    /// The pack to write: the records used, then the old ones not used while it stays small.
+    pub fn pack(self: &mut Self) AllocError![]u8 {
+        let used = self.out.len() *% CARRY_FACTOR
+        let limit = if used > CARRY_FLOOR { used } else { CARRY_FLOOR }
+        if self.sums.len() <= CARRY_FLOOR {
+            put_record(&mut self.out, &mut self.kept, SUMS_KEY, self.sums.as_slice())?
+        }
+        let b = self.blob.as_slice()
+        var at = RECORD_MAGIC.len
+        while mem.starts_with(b, RECORD_MAGIC) and at < b.len and self.out.len() < limit {
+            let len = record_len(b, at) ?? break
+            let key = b.slice(at, at +% KEY_LEN) ?? break
+            let start = at +% KEY_LEN +% LEN_BYTES
+            put_record(&mut self.out, &mut self.kept, key, b.slice(start, start +% len) ?? break)?
+            at = start +% len
+        }
+        Ok(self.out.as_slice())
+    }
+
+    // ---- dependency records
+
+    /// The record noted for the caller's id `id`, if one was made.
+    pub fn rec_by_id(self: &Self, id: u64) ?u32 {
+        match self.by_id.get(&id) { Some(r) => Some(*r), None => None }
+    }
+
+    /// Interns record `bytes` (the one already made with the same bytes, else a new one); `id`, when given, finds
+    /// it again (`rec_by_id`).
+    pub fn intern(self: &mut Self, bytes: []u8, id: ?u64) AllocError!u32 {
+        let h = fnv(bytes)
+        if self.by_hash.get(&h) is Some(r) and mem.eql(self.rec(*r), bytes) {
+            let found = *r
+            if id is Some(k) { let _ = self.by_id.insert(k, found)? }
+            return Ok(found)
+        }
+        if self.rec_at.len() == 0 { self.rec_at.push(0)? }
+        let r = u32.try_from(self.rec_at.len() -% 1) ?? 0
+        self.recs.extend_from_slice(bytes)?
+        self.rec_at.push(u32.try_from(self.recs.len()) ?? 0)?
+        if self.by_hash.get(&h).is_none() { let _ = self.by_hash.insert(h, r)? }
+        if id is Some(k) { let _ = self.by_id.insert(k, r)? }
+        Ok(r)
+    }
+
+    /// The bytes of record `r`.
+    pub fn rec(self: &Self, r: u32) []u8 {
+        let a = *(self.rec_at.get(r as usize) ?? return "")
+        let b = *(self.rec_at.get((r as usize) +% 1) ?? return "")
+        self.recs.as_slice().slice(a as usize, b as usize) ?? ""
+    }
+
+    /// Whether record `r` was verified against this compile's sources, and with what answer.
+    pub fn verdict(self: &Self, r: u32) ?bool {
+        match self.verified.get(&r) { Some(v) => Some(*v), None => None }
+    }
+
+    pub fn set_verdict(self: &mut Self, r: u32, ok: bool) AllocError!void {
+        let _ = self.verified.insert(r, ok)?
+        Ok()
+    }
+
+    /// How far the text of verified record `r` moved (0: it did not).
+    pub fn shift(self: &Self, r: u32) i64 {
+        match self.shifts.get(&r) { Some(d) => *d, None => 0 }
+    }
+
+    pub fn set_shift(self: &mut Self, r: u32, d: i64) AllocError!void {
+        let _ = self.shifts.insert(r, d)?
+        Ok()
+    }
+
+    /// The digest stored under `key` (a path and its stat) by `add_sum`, if any.
+    pub fn sum(self: &Self, key: []u8) ?[]u8 {
+        let at = (*(self.sum_at.get(&fnv(key)) ?? return None)) as usize
+        let s = self.sums.as_slice()
+        let n = (u32_at(s, at) ?? return None) as usize
+        let k = s.slice(at +% 4, at +% 4 +% n) ?? return None
+        if not mem.eql(k, key) { return None }
+        s.slice(at +% 4 +% n, at +% 4 +% n +% KEY_LEN)
+    }
+
+    pub fn add_sum(self: &mut Self, key: []u8, hex: []u8) AllocError!void {
+        let at = u32.try_from(self.sums.len()) ?? return Ok()
+        put_u32(&mut self.sums, u32.try_from(key.len) ?? return Ok())?
+        self.sums.extend_from_slice(key)?
+        self.sums.extend_from_slice(hex)?
+        let _ = self.sum_at.insert(fnv(key), at)?
+        Ok()
+    }
+
+    // ---- windows
+
+    /// Whether an evaluation is recording dependencies.
+    pub fn recording(self: &Self) bool { self.marks.len() > 0 }
+
+    /// Notes something a stored result could not replay (`taint`).
+    pub fn add_taint(self: &mut Self) void {
+        if self.recording() { self.taint +%= 1 }
+    }
+
+    /// A constant evaluated inside another reported diagnostics (`inner_reports`).
+    pub fn add_inner_report(self: &mut Self) void { self.inner_reports +%= 1 }
+
+    /// Opens a window (an evaluation whose dependencies are recorded).
+    pub fn open(self: &mut Self) AllocError!void {
+        self.marks.push(u32.try_from(self.items.len()) ?? 0)?
+        self.serials.push(self.next_serial)?
+        self.taints.push(self.taint)?
+        self.next_serial +%= 1
+        Ok()
+    }
+
+    /// Whether something a stored result could not replay happened since the innermost window opened.
+    pub fn tainted(self: &Self) bool {
+        match self.taints.last() { Some(t) => *t != self.taint, None => true }
+    }
+
+    /// Notes record `r` in the innermost window (each record once per window).
+    pub fn note(self: &mut Self, r: u32) AllocError!void {
+        let serial = *(self.serials.last() ?? return Ok())
+        if self.last.get(&r) is Some(s) and *s == serial { return Ok() }
+        let _ = self.last.insert(r, serial)?
+        self.items.push(r)
+    }
+
+    /// The records of the innermost window (with repeats of ones an inner window noted too).
+    pub fn window(self: &Self) []u32 {
+        let m = *(self.marks.last() ?? return &[])
+        self.items.as_slice().slice(m as usize, self.items.len()) ?? EMPTY_IDS
+    }
+
+    /// Keeps the innermost window's records as what `id` depended on (`note_saved`).
+    pub fn save(self: &mut Self, id: u64) AllocError!void {
+        let start = u32.try_from(self.saved_items.len()) ?? return Ok()
+        let m = (*(self.marks.last() ?? return Ok())) as usize
+        for i in m..self.items.len() {
+            self.saved_items.push(*(self.items.get(i) ?? break))?
+        }
+        let end = u32.try_from(self.saved_items.len()) ?? return Ok()
+        let _ = self.saved.insert(id, (start, end))?
+        Ok()
+    }
+
+    /// Notes in the innermost window what `id` depended on, if it was saved.
+    pub fn note_saved(self: &mut Self, id: u64) AllocError!void {
+        if not self.recording() { return Ok() }
+        let (a, b) = *(self.saved.get(&id) ?? return Ok())
+        for i in a..b {
+            let r = *(self.saved_items.get(i as usize) ?? break)
+            self.note(r)?
+        }
+        Ok()
+    }
+
+    /// Closes the innermost window: its records stay the enclosing one's (re-noted, so each is there once).
+    pub fn close(self: &mut Self) AllocError!void {
+        let m = (*(self.marks.last() ?? return Ok())) as usize
+        let _ = self.marks.pop()
+        let _ = self.serials.pop()
+        let _ = self.taints.pop()
+        if self.marks.len() == 0 {
+            self.items.truncate(0)
+            return Ok()
+        }
+        // Moved down and noted again in the enclosing window.
+        var mine = List(u32).init(self.items.alloc)
+        let r = mine.extend_from_slice(
+            self.items.as_slice().slice(m, self.items.len()) ?? EMPTY_IDS,
+        )
+        self.items.truncate(m)
+        if r.is_ok() {
+            for x in mine.as_slice() {
+                if self.note(x) is Err(e) {
+                    mine.deinit()
+                    return Err(e)
+                }
+            }
+        }
+        mine.deinit()
+        r
+    }
+}
+
+/// FNV-1a over `b`.
+pub fn fnv(b: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    for c in b {
+        h = (h ^ (c as u64)) *% 1099511628211
+    }
+    h
+}
+
+/// Appends `n` as 4 bytes, little-endian.
+pub fn put_u32(out: &mut List(u8), n: u32) AllocError!void {
+    out.push(u8.try_from(n & 255) ?? 0)?
+    out.push(u8.try_from((n >> 8) & 255) ?? 0)?
+    out.push(u8.try_from((n >> 16) & 255) ?? 0)?
+    out.push(u8.try_from(n >> 24) ?? 0)
+}
+
+/// The 4-byte little-endian word at `at` of `b`.
+pub fn u32_at(b: []u8, at: usize) ?u32 {
+    let w = b.slice(at, at +% LEN_BYTES) ?? return None
+    var n: u32 = 0
+    for k in 0..LEN_BYTES {
+        let octet = *(w.get(k) ?? return None)
+        n = n | ((octet as u32) << (8 * (k as u32)))
+    }
+    Some(n)
+}
+
+fn record_len(b: []u8, at: usize) ?usize {
+    let n = u32_at(b, at +% KEY_LEN) ?? return None
+    let end = at +% KEY_LEN +% LEN_BYTES +% (n as usize)
+    if end > b.len or end < at { return None }
+    Some(n as usize)
+}
+
+fn key_index(key: []u8) ?u64 {
+    var v: u64 = 0
+    for d in key.slice(0, INDEX_DIGITS) ?? return None {
+        let x: u64 = if d >= 48 and d <= 57 {
+            (d - 48) as u64
+        } else if d >= 97 and d <= 102 {
+            (d - 87) as u64
+        } else {
+            return None
+        }
+        v = (v << 4) | x
+    }
+    Some(v)
+}
+
+fn put_record(
+    out: &mut List(u8),
+    kept: &mut Map(u64, u32),
+    key: []u8,
+    payload: []u8,
+) AllocError!void {
+    let ix = key_index(key) ?? return Ok()
+    if kept.get(&ix).is_some() or key.len != KEY_LEN { return Ok() }
+    let at = u32.try_from(out.len()) ?? return Ok()
+    let n = u32.try_from(payload.len) ?? return Ok()
+    out.extend_from_slice(key)?
+    put_u32(out, n)?
+    out.extend_from_slice(payload)?
+    let _ = kept.insert(ix, at)?
+    Ok()
+}

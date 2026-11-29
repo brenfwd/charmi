@@ -1,0 +1,1426 @@
+// sema.ct_cache: the comptime result cache, the build cache's `ct` namespace (spec 8.7, D-2266).
+//
+// A top-level constant's initializer is evaluated once per input it depends on, not once per compile: its frozen
+// value and the diagnostics the evaluation reported are stored, and a later compile that reaches the same
+// initializer with the same inputs replays them instead of evaluating it.  Nothing about it is visible: no attribute
+// or flag, the same value, the same diagnostics at the same spans.
+//
+// The record's key (`key_of`) is the initializer's text and file, its column and how many copies of the text come
+// before it there (not its offsets), its type, the import lines of its file and the step quota (the compiler, target and options key the pack, build/driver.charmi).  What the evaluation
+// reads beyond that is recorded while it runs (diagnostics.ctcache windows) and checked again on a hit:
+//
+// * `T` (path, start, end, column, first bytes, sha256): the source text of each function the evaluator entered (`note_fn`) and of each
+//   constant the initializer or an evaluation read (`note_const`; with what that constant depended on);
+// * `I` (path, sha256): the import lines of each of those files (a name can resolve elsewhere after an edit);
+// * `E` (path, printed path, sha256, stat): each file `@embed_file` read (`note_embed`); a hit reads and hashes it
+//   again only when its stat changed (or the build cache's input log needs its bytes), and lists it as embedded;
+// * `D` (printed path, entries): a `@embed_dir` walk: each directory's listing and each file's real path and sha256.
+//
+// Spans move: an edit that only adds or removes lines keeps a record.  A `T` record whose text is not at its offsets
+// any more holds when the text is once at its column elsewhere (`relocate`); a stored span (a diagnostic's, an array
+// element's) moves as much as the narrowest record span that holds it, or the initializer (`Anchor`), and a hit that
+// moved anything is stored again at the new offsets.
+//
+// Determinism: a stored value names no host address (objects are written in first-seen order, `Enc.objs`) and no
+// span but its arrays' element spans (`@compile_error_at(&xs[i])` reads them); one that holds a function, a type, a
+// raw pointer, a view or code is not stored, nor is an evaluation that left a build artifact, a
+// generator output or a failed `@embed_dir` (`CtCache.taint`), nor one whose diagnostics point into macro expansions.
+
+import build.embed
+import build.inputs
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostic
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Severity
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.counters
+import diagnostics.ctcache
+import diagnostics.ctcache.put_u32
+import diagnostics.ctcache.u32_at
+import diagnostics.oom
+import sema.ct.eval.DEFAULT_QUOTA
+import sema.ct.memory
+import sema.ct.value
+import sema.ct.value.ObjId
+import sema.ct.value.ROOT
+import sema.ct.value.VPtr
+import sema.ct.value.VRef
+import sema.ct.value.VSlice
+import sema.ct.value.Value
+import sema.embed_check
+import sema.helpers
+import sema.helpers.CtResult
+import sema.helpers.CtVal
+import sema.hir
+import sema.hir.FnId
+import sema.state
+import sema.state.Checker
+import sema.state_env.inst_bind_first
+import sema.state_env.inst_bind_next
+import sema.types
+import sema.types.Ty
+import sema.types_names.write_type
+import sema.types_variants.variant_payload
+import std.collections.List
+import std.mem
+import support.bigint.Int
+import support.fbits
+import support.ids
+import support.ids.SymId
+import support.ids.TypeId
+import support.numfmt
+
+/// Dependency record kinds.
+const DEP_TEXT: u8 = 84  // 'T'
+const DEP_IMPORTS: u8 = 73  // 'I'
+const DEP_EMBED: u8 = 69  // 'E'
+const DEP_DIR: u8 = 68  // 'D'
+
+/// Entries of a `DEP_DIR` record: a directory (printed, real path, listing sha256) or a file (lexical path, printed,
+/// real path, contents sha256).
+const DIR_ENTRY_DIR: u8 = 100  // 'd'
+const DIR_ENTRY_FILE: u8 = 102  // 'f'
+
+/// `CtCache.rec_by_id` ids: the kind in the high word.
+const ID_FN: u64 = 1
+const ID_CONST: u64 = 2
+const ID_IMPORTS: u64 = 3
+
+/// Value tags of a stored result.
+const V_UNINIT: u8 = 0
+const V_VOID: u8 = 1
+const V_INT: u8 = 2
+const V_BIG: u8 = 3
+const V_FLOAT: u8 = 4
+const V_BOOL: u8 = 5
+const V_AGG: u8 = 6
+const V_ENUM: u8 = 7
+const V_REF: u8 = 8
+const V_SLICE: u8 = 9
+const V_NULL: u8 = 10
+const V_EMPTY_SLICE: u8 = 11
+
+/// Object tags: a back reference to one written before, bytes, or a value.
+const O_BACK: u8 = 0
+const O_BYTES: u8 = 1
+const O_VALUE: u8 = 2
+
+/// The result kinds: a value, or a failed evaluation (its diagnostics only).
+const R_VALUE: u8 = 1
+const R_FAILED: u8 = 2
+
+const SHA_HEX: usize = 64
+
+/// The bytes of its text a `DEP_TEXT` record keeps, to find the text again when an edit above it moved it.
+const TEXT_PREFIX: usize = 48
+
+fn id_of(kind: u64, n: u32) u64 { (kind << 32) | (n as u64) }
+
+/// The id constant `sym`'s dependencies are saved under (`CtCache.save`).
+pub fn const_id(sym: SymId) u64 { id_of(ID_CONST, sym as u32) }
+
+/// Evaluates constant `sym` (`compute`, sema.consts) in a window of its own: what it reaches is recorded, saved
+/// for later readers of the constant, and noted in the enclosing evaluation.
+pub fn open_const(ds: &mut Diagnostics) Abort!bool {
+    if not ds.ct.on { return Ok(false) }
+    oom(ds.ct.open())?
+    Ok(true)
+}
+
+pub fn close_const(ds: &mut Diagnostics, sym: SymId, reported: bool) Abort!void {
+    // An enclosing result must not store this constant's diagnostics: it reports them itself.
+    if reported { ds.ct.add_inner_report() }
+    oom(ds.ct.save(const_id(sym)))?
+    oom(ds.ct.close())
+}
+
+// ---------------------------------------------------------------------------
+// Recording
+
+/// The evaluator entered function `f`: its source text is a dependency of the open evaluations.
+pub fn note_fn(ds: &mut Diagnostics, h: &hir.Hir, f: FnId) Abort!void {
+    if not ds.ct.recording() { return Ok() }
+    let id = id_of(ID_FN, f as u32)
+    if ds.ct.rec_by_id(id) is Some(r) { return oom(ds.ct.note(r)) }
+    let fun = h.func(f) ?? return Ok()
+    let sp = fun.span
+    note_span(ds, sp, Some(id))
+}
+
+/// Constant `sym` was read: its declaration and what its value depended on are dependencies of the open evaluations.
+pub fn note_const(ck: &mut Checker, sym: SymId) Abort!void {
+    if not ck.ds.ct.recording() { return Ok() }
+    let id = const_id(sym)
+    oom(ck.ds.ct.note_saved(id))?
+    if ck.ds.ct.rec_by_id(id) is Some(r) { return oom(ck.ds.ct.note(r)) }
+    let x = *(ck.res.sym(sym) ?? return Ok())
+    let sp = ck.ast.span(x.decl) ?? return Ok()
+    note_span(&mut ck.ds, sp, Some(id))
+}
+
+/// `@embed_file` read `data` from `real` (shown as `printed`).
+pub fn note_embed(ds: &mut Diagnostics, real: Text, printed: Text, data: Text) Abort!void {
+    if not ds.ct.recording() { return Ok() }
+    var b = List(u8).init(ds.alloc())
+    let r = embed_record(ds, &mut b, real, printed, data)
+    let rec = match r {
+        Ok(_) => ds.ct.intern(b.as_slice(), None),
+        Err(e) => {
+            b.deinit()
+            return Err(e)
+        },
+    }
+    b.deinit()
+    oom(ds.ct.note(rec?))
+}
+
+/// Something a stored result could not replay happened (`CtCache.taint`).
+pub fn taint(ds: &mut Diagnostics) void { ds.ct.add_taint() }
+
+/// A `@embed_dir` walk's record (`dir_record_*`, then `note_dir_record`): every directory's listing and every
+/// file's real path and contents, checked again on a hit.  Started only while recording.
+pub fn dir_record_start(ds: &Diagnostics, b: &mut List(u8), printed: Text) Abort!bool {
+    if not ds.ct.recording() { return Ok(false) }
+    oom(b.push(DEP_DIR))?
+    put_bytes(b, ds.get_text(printed))?
+    Ok(true)
+}
+
+/// Directory `real` (shown as `printed`) of the walk: its listing.
+pub fn dir_record_dir(
+    ds: &mut Diagnostics,
+    b: &mut List(u8),
+    printed: Text,
+    real: Text,
+) Abort!void {
+    oom(b.push(DIR_ENTRY_DIR))?
+    put_bytes(b, ds.get_text(printed))?
+    put_bytes(b, ds.get_text(real))?
+    defer var path = List(u8).init(ds.alloc())
+    oom(path.extend_from_slice(ds.get_text(real)))?
+    listing_digest(ds, path.as_slice(), b)
+}
+
+/// File `file` (reached as `lexical`) of the walk, holding `data`.
+pub fn dir_record_file(
+    ds: &Diagnostics,
+    b: &mut List(u8),
+    lexical: []u8,
+    file: &embed.Resolved,
+    data: Text,
+) Abort!void {
+    oom(b.push(DIR_ENTRY_FILE))?
+    put_bytes(b, lexical)?
+    put_bytes(b, ds.get_text(file.printed))?
+    put_bytes(b, ds.get_text(file.real))?
+    oom(numfmt.sha256_hex(b, ds.get_text(data), SHA_HEX))
+}
+
+pub fn note_dir_record(ds: &mut Diagnostics, b: []u8) Abort!void {
+    let r = ds.ct.intern(b, None)?
+    oom(ds.ct.note(r))
+}
+
+/// The sha256 (hex) of directory `real`'s listing; an unlistable directory digests its error code.
+fn listing_digest(ds: &mut Diagnostics, real: []u8, out: &mut List(u8)) Abort!void {
+    defer var names = List(u8).init(ds.alloc())
+    let ec = inputs.list_dir_sys(ds, real, &mut names)?
+    oom(put_u32(&mut names, u32.try_from(ec) ?? 0xffffffff))?
+    oom(numfmt.sha256_hex(out, names.as_slice(), SHA_HEX))
+}
+
+/// Whether the entries of a `DEP_DIR` record from `at` still hold; each is a build input again, as on a miss.
+fn verify_dir(ck: &mut Checker, rec: []u8, at: usize) Abort!bool {
+    var i = at
+    while i < rec.len {
+        let tag = byte(rec, i)
+        i +%= 1
+        if tag == DIR_ENTRY_DIR {
+            let printed = take_bytes(rec, &mut i) ?? return Ok(false)
+            let real = take_bytes(rec, &mut i) ?? return Ok(false)
+            let want = rec.slice(i, i +% SHA_HEX) ?? return Ok(false)
+            i +%= SHA_HEX
+            defer var got = List(u8).init(ck.ds.alloc())
+            listing_digest(&mut ck.ds, real, &mut got)?
+            if not mem.eql(got.as_slice(), want) { return Ok(false) }
+            let pt = ck.ds.text(printed)?
+            let rt = ck.ds.text(real)?
+            embed_check.note_embedded(ck, pt, rt, 0)?
+        } else if tag == DIR_ENTRY_FILE {
+            let lexical = take_bytes(rec, &mut i) ?? return Ok(false)
+            let printed = take_bytes(rec, &mut i) ?? return Ok(false)
+            let real = take_bytes(rec, &mut i) ?? return Ok(false)
+            let want = rec.slice(i, i +% SHA_HEX) ?? return Ok(false)
+            i +%= SHA_HEX
+            defer var now = List(u8).init(ck.ds.alloc())
+            if not inputs.realpath(&mut ck.ds, lexical, &mut now) or
+                not mem.eql(now.as_slice(), real) {
+                return Ok(false)
+            }
+            let pt = ck.ds.text(printed)?
+            let rt = ck.ds.text(real)?
+            let data = embed_check.read_again(ck, rt, pt)? ?? return Ok(false)
+            if not digest_is(&ck.ds, ck.ds.get_text(data), want)? { return Ok(false) }
+        } else {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// `E`, the real path, the printed path, the contents' sha256 (hex), the file's `inputs.stat_key` (empty: none): a
+/// hit whose file kept its stat reads and hashes nothing.
+fn embed_record(
+    ds: &mut Diagnostics,
+    b: &mut List(u8),
+    real: Text,
+    printed: Text,
+    data: Text,
+) Abort!void {
+    defer var path = List(u8).init(ds.alloc())
+    oom(path.extend_from_slice(ds.get_text(real)))?
+    defer var bytes = List(u8).init(ds.alloc())
+    oom(bytes.extend_from_slice(ds.get_text(data)))?
+    oom(b.push(DEP_EMBED))?
+    put_bytes(b, path.as_slice())?
+    put_bytes(b, ds.get_text(printed))?
+    inputs.content_sha(ds, path.as_slice(), bytes.as_slice(), b)?
+    defer var st = List(u8).init(ds.alloc())
+    if not inputs.stat_key(path.as_slice(), &mut st)? { st.clear() }
+    put_bytes(b, st.as_slice())?
+    oom(b.push(inputs.embed_pins(ds, bytes.as_slice())))
+}
+
+fn note_span(ds: &mut Diagnostics, sp: Span, id: ?u64) Abort!void {
+    if sp.file == ids.NONE or sp.end < sp.start { return Ok() }
+    let text = file_text(ds, sp.file)
+    let part = text.slice(sp.start as usize, sp.end as usize) ?? return Ok()
+    defer var b = List(u8).init(ds.alloc())
+    oom(b.push(DEP_TEXT))?
+    put_bytes(&mut b, ds.file_path(sp.file))?
+    oom(put_u32(&mut b, sp.start))?
+    oom(put_u32(&mut b, sp.end))?
+    oom(put_u32(&mut b, column(text, sp.start as usize)))?
+    put_bytes(
+        &mut b,
+        part.slice(0, if part.len < TEXT_PREFIX { part.len } else { TEXT_PREFIX }) ?? "",
+    )?
+    oom(numfmt.sha256_hex(&mut b, part, SHA_HEX))?
+    let r = ds.ct.intern(b.as_slice(), id)?
+    oom(ds.ct.note(r))?
+    note_imports(ds, sp.file)
+}
+
+fn note_imports(ds: &mut Diagnostics, file: u32) Abort!void {
+    let id = id_of(ID_IMPORTS, file)
+    if ds.ct.rec_by_id(id) is Some(r) { return oom(ds.ct.note(r)) }
+    defer var b = List(u8).init(ds.alloc())
+    imports_record(ds, file, &mut b)?
+    let r = ds.ct.intern(b.as_slice(), Some(id))?
+    oom(ds.ct.note(r))
+}
+
+fn imports_record(ds: &Diagnostics, file: u32, b: &mut List(u8)) Abort!void {
+    oom(b.push(DEP_IMPORTS))?
+    put_bytes(b, ds.file_path(file))?
+    imports_digest(ds.alloc(), file_text(ds, file), b)
+}
+
+/// The sha256 (hex) of the `import` lines of `text`, in order.
+fn imports_digest(alloc: std.mem.Allocator, text: []u8, out: &mut List(u8)) Abort!void {
+    defer var lines = List(u8).init(alloc)
+    var i: usize = 0
+    while i < text.len {
+        var j = i
+        while j < text.len and byte(text, j) != 10 { j +%= 1 }
+        let line = text.slice(i, j) ?? ""
+        if mem.starts_with(line, "import ") or mem.starts_with(line, "pub import ") {
+            oom(lines.extend_from_slice(line))?
+            oom(lines.push(10))?
+        }
+        i = j +% 1
+    }
+    oom(numfmt.sha256_hex(out, lines.as_slice(), SHA_HEX))
+}
+
+fn file_text(ds: &Diagnostics, file: u32) []u8 {
+    match ds.files.get(file as usize) {
+        Some(f) => ds.get_text(f.text),
+        None => "",
+    }
+}
+
+fn byte(s: []u8, i: usize) u8 { *(s.get(i) ?? &0u8) }
+
+/// The column (bytes from the line's start) of offset `at` of `text`.
+fn column(text: []u8, at: usize) u32 {
+    let line = match mem.last_index_of(u8, text.slice(0, at) ?? "", 10) {
+        Some(i) => i +% 1,
+        None => 0,
+    }
+    u32.try_from(at -% line) ?? 0
+}
+
+/// How many times the text `text[start..end]` occurs before `start` at the same column: with the column, where the
+/// text is among its copies, which an edit that only adds or removes lines elsewhere keeps.
+fn occurrence(text: []u8, start: usize, end: usize) u32 {
+    let part = text.slice(start, end) ?? return 0
+    if part.len == 0 { return 0 }
+    let col = column(text, start)
+    var n: u32 = 0
+    var from: usize = 0
+    while from < start {
+        let i = from +% (mem.find_bytes(text.slice(from, text.len) ?? "", part) ?? break)
+        if i >= start { break }
+        if column(text, i) == col { n +%= 1 }
+        from = i +% 1
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// The record of one constant's initializer
+
+/// Whether the initializer at `vspan` may use the cache: a plain top-level constant (or `comptime` block, `block`,
+/// whose `return` the caller allows) evaluated for real.
+fn eligible(ck: &Checker, vspan: Span, errors_before: u32, block: bool) bool {
+    ck.ds.ct.on and
+        ck.ds.ct.recording() and
+        vspan.expansion == ids.NONE and
+        vspan.file != ids.NONE and
+        ck.v.defn_checks == 0 and
+        ck.v.prechecking == 0 and
+        ck.v.quota_state == ids.NONE and
+        (block or ck.v.ct_return_ty.is_none()) and
+        ck.v.ct_runs == 0 and
+        ck.ds.artefact_depth == 0 and
+        ck.ds.precheck_depth == 0 and
+        ck.ds.trial_depth == 0 and
+        ck.ds.gen_quota == 0 and
+        ck.ds.error_count() == errors_before
+}
+
+/// The record key of the initializer at `vspan` of type `ty` (64 hex digits).
+fn key_of(ck: &Checker, vspan: Span, ty: TypeId, extra: []u8, out: &mut List(u8)) Abort!void {
+    defer var w = List(u8).init(ck.ds.alloc())
+    let text = file_text(&ck.ds, vspan.file)
+    word(&mut w, "const")?
+    word(&mut w, extra)?
+    word(&mut w, ck.ds.file_path(vspan.file))?
+    // Not the offsets: an edit that moves the initializer keeps its record (`Anchor`).
+    oom(put_u32(&mut w, column(text, vspan.start as usize)))?
+    oom(put_u32(&mut w, occurrence(text, vspan.start as usize, vspan.end as usize)))?
+    word(&mut w, text.slice(vspan.start as usize, vspan.end as usize) ?? "")?
+    write_type(&ck.ts, ty, &mut w)?
+    oom(w.push(0))?
+    imports_digest(ck.ds.alloc(), text, &mut w)?
+    put_u64(&mut w, DEFAULT_QUOTA as u64)?
+    oom(numfmt.sha256_hex(out, w.as_slice(), SHA_HEX))
+}
+
+fn word(w: &mut List(u8), s: []u8) Abort!void {
+    oom(w.extend_from_slice(s))?
+    oom(w.push(0))
+}
+
+/// `helpers.finish_comptime` of a constant's initializer `h` (at `vspan`) through the cache: a hit replays the
+/// stored result, a miss evaluates and stores it.
+pub fn finish(
+    ck: &mut Checker,
+    h: hir.ExprId,
+    first: u32,
+    errors_before: u32,
+    vspan: Span,
+    label: Text,
+) Abort!CtResult {
+    if not eligible(ck, vspan, errors_before, false) {
+        return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    }
+    finish_keyed(ck, h, first, errors_before, vspan, label, "")
+}
+
+/// Opens the window of a `comptime` block before its body is checked (the constants it names are read then);
+/// `close_block` ends it.  False: the cache is off.
+pub fn open_block(ds: &mut Diagnostics) Abort!bool { open_const(ds) }
+
+pub fn close_block(ds: &mut Diagnostics, opened: bool) Abort!void {
+    if opened { oom(ds.ct.close())? }
+    Ok()
+}
+
+/// `finish` of the `comptime` block `h` at `vspan` in the body of function (or instance) `sym`: the key adds the
+/// instance's comptime bindings, and the enclosing declaration's text is a dependency.  A block that `return`s is not
+/// stored.
+pub fn finish_block(
+    ck: &mut Checker,
+    sym: ?SymId,
+    h: hir.ExprId,
+    first: u32,
+    errors_before: u32,
+    vspan: Span,
+    label: Text,
+) Abort!CtResult {
+    let s = sym ?? return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    if not eligible(ck, vspan, errors_before, true) {
+        return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    }
+    defer var extra = List(u8).init(ck.ds.alloc())
+    if not binds_key(ck, s, &mut extra)? {
+        return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    }
+    let x = *(ck.res.sym(s)
+        ?? return helpers.finish_comptime(ck, h, first, errors_before, vspan, label))
+    let decl = ck.ast.span(x.decl)
+        ?? return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    note_span(&mut ck.ds, decl, None)?
+    finish_keyed(ck, h, first, errors_before, vspan, label, extra.as_slice())
+}
+
+/// Writes instance `sym`'s comptime bindings (name, then the type or the value); false when one cannot be written.
+fn binds_key(ck: &mut Checker, sym: SymId, out: &mut List(u8)) Abort!bool {
+    oom(out.extend_from_slice("block"))?
+    var i = inst_bind_first(ck, sym)
+    while i != ids.NONE {
+        let ib = *(ck.insts.inst_binds.get(i as usize) ?? return Ok(false))
+        i = inst_bind_next(ck, i)
+        oom(out.push(0))?
+        put_bytes(out, ck.ds.get_text(ib.name))?
+        write_type(&ck.ts, ib.cv.ty, out)?
+        oom(out.push(ib.cv.kind))?
+        match ib.cv.value {
+            CtVal.Type(t) => write_type(&ck.ts, t, out)?,
+            CtVal.V(v) => {
+                var objs = List(ObjId).init(ck.ds.alloc())
+                let r = encode_value(ck, &mut objs, v, ib.cv.ty, out)
+                objs.deinit()
+                if not r? { return Ok(false) }
+            },
+            CtVal.None => return Ok(false),
+        }
+    }
+    // A NUL inside the key's `extra` word would end it early: the bindings are hashed into it.
+    defer var hex = List(u8).init(ck.ds.alloc())
+    oom(numfmt.sha256_hex(&mut hex, out.as_slice(), SHA_HEX))?
+    out.clear()
+    oom(out.extend_from_slice(hex.as_slice()))?
+    Ok(true)
+}
+
+fn finish_keyed(
+    ck: &mut Checker,
+    h: hir.ExprId,
+    first: u32,
+    errors_before: u32,
+    vspan: Span,
+    label: Text,
+    extra: []u8,
+) Abort!CtResult {
+    let ty = match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => return helpers.finish_comptime(ck, h, first, errors_before, vspan, label),
+    }
+    defer var key = List(u8).init(ck.ds.alloc())
+    key_of(ck, vspan, ty, extra, &mut key)?
+    if hit(ck, key.as_slice(), ty, vspan)? is Some(res) { return Ok(res) }
+    let mark = ck.ds.len()
+    let inner0 = ck.ds.ct.inner_reports
+    let side0 = side_effects(ck)
+    let res = helpers.finish_comptime(ck, h, first, errors_before, vspan, label)?
+    defer var payload = List(u8).init(ck.ds.alloc())
+    defer var deps = List(u32).init(ck.ds.alloc())
+    oom(deps.extend_from_slice(ck.ds.ct.window()))?
+    let clean = not ck.ds.ct.tainted() and
+        side_effects(ck) == side0 and
+        ck.ds.ct.inner_reports == inner0 and
+        ck.v.ct_returned == state.CT_NOT_RETURNED
+    if clean and
+        encode_record(ck, deps.as_slice(), vspan, mark, &res, &mut payload)? and
+        payload.len() <= ctcache.MAX_PAYLOAD {
+        oom(ck.ds.ct.put(key.as_slice(), payload.as_slice()))?
+        ck.ds.count(counters.CT_EVALS)
+    } else {
+        ck.ds.count(counters.CT_UNCACHED)
+    }
+    Ok(res)
+}
+
+/// What an evaluation may leave besides its value and diagnostics: a stored result could not replay a change.
+/// Not `ctr.fn_unsafe` nor `ctr.reflect_uses`: the `unsafe` blocks of a function body the evaluation checked (a
+/// `for` loop's desugaring) and its reflection facts for hover are the body's, made again when a run-time use
+/// checks it; the language server, the one reader of those facts, compiles without the cache (ctpack.open).
+fn side_effects(ck: &Checker) (usize, usize, usize, usize) {
+    (
+        ck.ds.artifacts.len(),
+        ck.ds.gen_outputs.len(),
+        ck.ctr.const_unsafe.len(),
+        ck.ctr.annotations.len(),
+    )
+}
+
+// Record payload: u32 dependency count, each dependency (u32 length, bytes); the initializer's offsets (u32 start,
+// end: where the record's spans were); u32 diagnostic count, each diagnostic; the result kind; for a value, the value.
+
+/// Writes the payload of the evaluation at `vspan` that depended on `deps` and reported the diagnostics from `mark`.
+fn encode_record(
+    ck: &mut Checker,
+    deps: []u32,
+    vspan: Span,
+    mark: u32,
+    res: &CtResult,
+    out: &mut List(u8),
+) Abort!bool {
+    oom(put_u32(out, u32.try_from(deps.len) ?? return Ok(false)))?
+    for r in deps {
+        put_bytes(out, ck.ds.ct.rec(r))?
+    }
+    oom(put_u32(out, vspan.start))?
+    oom(put_u32(out, vspan.end))?
+    if not encode_diagnostics(&ck.ds, mark, out)? { return Ok(false) }
+    if not res.ok {
+        if res.placeholder { return Ok(false) }
+        oom(out.push(R_FAILED))?
+        return Ok(true)
+    }
+    if res.placeholder { return Ok(false) }
+    let CtVal.V(v) = res.value else { return Ok(false) }
+    oom(out.push(R_VALUE))?
+    // The objects written so far, in order: a second reference to one is `O_BACK` and its index.
+    var objs = List(ObjId).init(ck.ds.alloc())
+    let r = encode_value(ck, &mut objs, v, res.ty, out)
+    objs.deinit()
+    r
+}
+
+fn hit(ck: &mut Checker, key: []u8, ty: TypeId, vspan: Span) Abort!?CtResult {
+    // The payload is copied: replaying adds records to the pack and may grow the pool it lives beside.
+    defer var payload = List(u8).init(ck.ds.alloc())
+    oom(payload.extend_from_slice(ck.ds.ct.find(key) ?? return Ok(None)))?
+    let p = payload.as_slice()
+    var at: usize = 0
+    let n = u32_at(p, at) ?? return Ok(None)
+    at +%= 4
+    defer var recs = List(u32).init(ck.ds.alloc())
+    for _ in 0..n {
+        let d = take_bytes(p, &mut at) ?? return Ok(None)
+        let r = ck.ds.ct.intern(d, None)?
+        if not verify(ck, r)? { return Ok(None) }
+        oom(recs.push(r))?
+    }
+    let old_start = take_u32(p, &mut at) ?? return Ok(None)
+    let old_end = take_u32(p, &mut at) ?? return Ok(None)
+    if old_end -% old_start != vspan.end -% vspan.start { return Ok(None) }
+    defer var anchors = List(Anchor).init(ck.ds.alloc())
+    let moved = anchors_of(ck, recs.as_slice(), vspan, old_start, old_end, &mut anchors)?
+    let diags_at = at
+    if not diagnostics_at(ck, p, &mut at, false, anchors.as_slice())? { return Ok(None) }
+    let kind = byte(p, at)
+    at +%= 1
+    var res = helpers.CT_FAILED
+    if kind == R_VALUE {
+        var dec = Dec { objs: List(ObjId).init(ck.ds.alloc()), anchors: anchors.as_slice() }
+        let v = decode_value(ck, &mut dec, p, &mut at, ty)
+        let Dec { objs, anchors: _ } = dec
+        objs.deinit()
+        let got = v? ?? return Ok(None)
+        res = helpers.ct_result(true, ty, CtVal.V(got), false)
+    } else if kind != R_FAILED {
+        return Ok(None)
+    }
+    let mark = ck.ds.len()
+    var dat = diags_at
+    if not diagnostics_at(ck, p, &mut dat, true, anchors.as_slice())? { return Ok(None) }
+    if moved {
+        // The spans are this compile's now: the record is written again with them, so the next hit moves nothing.
+        move_records(ck, &mut recs)?
+        defer var again = List(u8).init(ck.ds.alloc())
+        if encode_record(ck, recs.as_slice(), vspan, mark, &res, &mut again)? {
+            oom(ck.ds.ct.put(key, again.as_slice()))?
+        }
+    } else {
+        oom(ck.ds.ct.put(key, p))?
+    }
+    for r in recs.as_slice() { oom(ck.ds.ct.note(r))? }
+    oom(ck.ctr.evaluations.push(vspan))?
+    ck.ds.count(counters.CT_HITS)
+    Ok(Some(res))
+}
+
+/// A span of a stored record (in this compile's file `file`) and how far its text moved since: a stored span inside
+/// it moves as much.
+const Anchor = struct {
+    file: u32,
+    start: u32,
+    end: u32,
+    shift: i64,
+}
+
+/// The anchors of a hit: the initializer (stored at `old_start..old_end`, now at `vspan`) and each text record of
+/// `recs`.  True when one moved.
+fn anchors_of(
+    ck: &Checker,
+    recs: []u32,
+    vspan: Span,
+    old_start: u32,
+    old_end: u32,
+    out: &mut List(Anchor),
+) Abort!bool {
+    let own = (vspan.start as i64) -% (old_start as i64)
+    oom(out.push(Anchor { file: vspan.file, start: old_start, end: old_end, shift: own }))?
+    var moved = own != 0
+    for r in recs {
+        let t = text_rec(ck.ds.ct.rec(r)) ?? continue
+        let file = file_of(&ck.ds, t.path) ?? continue
+        let shift = ck.ds.ct.shift(r)
+        if shift != 0 { moved = true }
+        oom(out.push(Anchor { file: file, start: t.start, end: t.end, shift: shift }))?
+    }
+    Ok(moved)
+}
+
+/// Stored span `sp` in this compile: moved as the narrowest anchor that holds it; unmoved in a file no anchor moved
+/// in; None (the record cannot be replayed) when it is in a file that moved but in no anchor.
+fn moved_span(anchors: []Anchor, sp: Span) ?Span {
+    var best: ?Anchor = None
+    var file_moved = false
+    for a in anchors {
+        if a.file != sp.file { continue }
+        if a.shift != 0 { file_moved = true }
+        if a.start > sp.start or sp.end > a.end { continue }
+        if best is Some(b) and b.end -% b.start <= a.end -% a.start { continue }
+        best = Some(a)
+    }
+    let a = best ?? return if file_moved { None } else { Some(sp) }
+    let start = u32.try_from((sp.start as i64) +% a.shift) ?? return None
+    let end = u32.try_from((sp.end as i64) +% a.shift) ?? return None
+    Some(diagnostics.span(sp.file, start, end))
+}
+
+/// Replaces each moved text record of `recs` with one at its new offsets (verified: its text is there).
+fn move_records(ck: &mut Checker, recs: &mut List(u32)) Abort!void {
+    for k in 0..recs.len() {
+        let r = *(recs.get(k) ?? continue)
+        let shift = ck.ds.ct.shift(r)
+        if shift == 0 { continue }
+        defer var old = List(u8).init(ck.ds.alloc())
+        oom(old.extend_from_slice(ck.ds.ct.rec(r)))?
+        let t = text_rec(old.as_slice()) ?? continue
+        defer var b = List(u8).init(ck.ds.alloc())
+        if not moved_text_record(&t, shift, &mut b)? { continue }
+        let m = ck.ds.ct.intern(b.as_slice(), None)?
+        oom(ck.ds.ct.set_verdict(m, true))?
+        if recs.get_mut(k) is Some(x) { *x = m }
+    }
+    Ok()
+}
+
+/// Whether dependency record `r` still holds in this compile (each record is checked once).
+fn verify(ck: &mut Checker, r: u32) Abort!bool {
+    if ck.ds.ct.verdict(r) is Some(v) { return Ok(v) }
+    defer var rec = List(u8).init(ck.ds.alloc())
+    oom(rec.extend_from_slice(ck.ds.ct.rec(r)))?
+    let ok = verify_record(ck, r, rec.as_slice())?
+    oom(ck.ds.ct.set_verdict(r, ok))?
+    Ok(ok)
+}
+
+/// A `DEP_TEXT` record read back: `T`, the path, the offsets, the column, the first bytes, the sha256 (hex).
+const TextRec = struct {
+    path: []u8,
+    start: u32,
+    end: u32,
+    col: u32,
+    prefix: []u8,
+    want: []u8,
+}
+
+fn text_rec(rec: []u8) ?TextRec {
+    if byte(rec, 0) != DEP_TEXT { return None }
+    var at: usize = 1
+    let path = take_bytes(rec, &mut at) ?? return None
+    let start = take_u32(rec, &mut at) ?? return None
+    let end = take_u32(rec, &mut at) ?? return None
+    let col = take_u32(rec, &mut at) ?? return None
+    let prefix = take_bytes(rec, &mut at) ?? return None
+    let want = rec.slice(at, rec.len) ?? return None
+    if end < start { return None }
+    Some(TextRec { path: path, start: start, end: end, col: col, prefix: prefix, want: want })
+}
+
+/// The `DEP_TEXT` record `t` moved by `shift`.
+fn moved_text_record(t: &TextRec, shift: i64, out: &mut List(u8)) Abort!bool {
+    let start = u32.try_from((t.start as i64) +% shift) ?? return Ok(false)
+    let end = u32.try_from((t.end as i64) +% shift) ?? return Ok(false)
+    oom(out.push(DEP_TEXT))?
+    put_bytes(out, t.path)?
+    oom(put_u32(out, start))?
+    oom(put_u32(out, end))?
+    oom(put_u32(out, t.col))?
+    put_bytes(out, t.prefix)?
+    oom(out.extend_from_slice(t.want))?
+    Ok(true)
+}
+
+/// Whether the text record `t` (record `r`) still holds: its text is at its offsets, or once elsewhere at its
+/// column (an edit added or removed lines above it), which `CtCache.shift` then says.
+fn verify_text(ck: &mut Checker, r: u32, t: &TextRec) Abort!bool {
+    let file = file_of(&ck.ds, t.path) ?? return Ok(false)
+    let text = file_text(&ck.ds, file)
+    if text.slice(t.start as usize, t.end as usize) is Some(part) and
+        digest_is(&ck.ds, part, t.want)? {
+        return Ok(true)
+    }
+    let at = relocate(&ck.ds, text, t)? ?? return Ok(false)
+    let moved_to = u32.try_from(at) ?? return Ok(false)
+    oom(ck.ds.ct.set_shift(r, (moved_to as i64) -% (t.start as i64)))?
+    Ok(true)
+}
+
+/// The one offset of `text` at `t`'s column where `t`'s text now is, if there is exactly one.
+fn relocate(ds: &Diagnostics, text: []u8, t: &TextRec) Abort!?usize {
+    if t.prefix.len == 0 { return Ok(None) }
+    let len = (t.end -% t.start) as usize
+    var found: ?usize = None
+    var from: usize = 0
+    while from < text.len {
+        let i = from +% (mem.find_bytes(text.slice(from, text.len) ?? "", t.prefix) ?? break)
+        from = i +% 1
+        if column(text, i) != t.col { continue }
+        let part = text.slice(i, i +% len) ?? continue
+        if digest_is(ds, part, t.want)? {
+            if found.is_some() { return Ok(None) }
+            found = Some(i)
+        }
+    }
+    Ok(found)
+}
+
+fn verify_record(ck: &mut Checker, r: u32, rec: []u8) Abort!bool {
+    var at: usize = 1
+    let path = take_bytes(rec, &mut at) ?? return Ok(false)
+    match byte(rec, 0) {
+        DEP_TEXT => {
+            let t = text_rec(rec) ?? return Ok(false)
+            verify_text(ck, r, &t)
+        },
+        DEP_IMPORTS => {
+            let file = file_of(&ck.ds, path) ?? return Ok(false)
+            defer var b = List(u8).init(ck.ds.alloc())
+            imports_record(&ck.ds, file, &mut b)?
+            Ok(mem.eql(b.as_slice(), rec))
+        },
+        DEP_EMBED => {
+            let printed = take_bytes(rec, &mut at) ?? return Ok(false)
+            let want = rec.slice(at, at +% SHA_HEX) ?? return Ok(false)
+            at +%= SHA_HEX
+            let stat = take_bytes(rec, &mut at) ?? return Ok(false)
+            verify_embed(ck, path, printed, want, stat, byte(rec, at))
+        },
+        DEP_DIR => verify_dir(ck, rec, at),
+        _ => Ok(false),
+    }
+}
+
+/// Whether the file `real` (shown as `printed`) still holds the bytes of digest `want`.  One whose stat is still
+/// `stat` is not read (unless the build cache's input log needs its bytes and `pins` does not say what they pin);
+/// one that is read is hashed once per process (`inputs.content_sha`).  Either way it is a build input again, as on
+/// a miss.
+fn verify_embed(
+    ck: &mut Checker,
+    real: []u8,
+    printed: []u8,
+    want: []u8,
+    stat: []u8,
+    pins: u8,
+) Abort!bool {
+    let real_t = ck.ds.text(real)?
+    let printed_t = ck.ds.text(printed)?
+    if stat.len != 0 and (pins != inputs.PINS_UNKNOWN or not ck.ds.logging()) {
+        defer var now = List(u8).init(ck.ds.alloc())
+        if inputs.stat_key(real, &mut now)? and mem.eql(now.as_slice(), stat) {
+            inputs.note_embed_known(&mut ck.ds, real, want, pins)?
+            embed_check.note_embedded(ck, printed_t, real_t, inputs.stat_key_size(stat))?
+            return Ok(true)
+        }
+    }
+    let data = embed_check.read_again(ck, real_t, printed_t)? ?? return Ok(false)
+    defer var bytes = List(u8).init(ck.ds.alloc())
+    oom(bytes.extend_from_slice(ck.ds.get_text(data)))?
+    defer var got = List(u8).init(ck.ds.alloc())
+    inputs.content_sha(&mut ck.ds, real, bytes.as_slice(), &mut got)?
+    Ok(mem.eql(got.as_slice(), want))
+}
+
+fn digest_is(ds: &Diagnostics, data: []u8, want: []u8) Abort!bool {
+    defer var got = List(u8).init(ds.alloc())
+    oom(numfmt.sha256_hex(&mut got, data, SHA_HEX))?
+    Ok(mem.eql(got.as_slice(), want))
+}
+
+/// The file of this compile read from `path` (the last one, as an editor buffer replaces a file).
+fn file_of(ds: &Diagnostics, path: []u8) ?u32 {
+    var i = ds.files.len()
+    while i > 0 {
+        i -%= 1
+        if ds.file_path(u32.try_from(i) ?? return None) == path { return u32.try_from(i) }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+
+// A diagnostic: code (5 bytes), severity, precheck, artefact, tag, the message, the span (`has`, path, start, end),
+// the label, the help (`has`, text), the secondary labels (count, each span and text), the notes (count, texts).
+
+fn encode_diagnostics(ds: &Diagnostics, mark: u32, out: &mut List(u8)) Abort!bool {
+    if ds.len() < mark { return Ok(false) }
+    oom(put_u32(out, ds.len() -% mark))?
+    defer var labels = List(Label).init(ds.alloc())
+    defer var notes = List(Text).init(ds.alloc())
+    for i in mark..ds.len() {
+        if not encode_diagnostic(ds, ds.item(i), &mut labels, &mut notes, out)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn encode_diagnostic(
+    ds: &Diagnostics,
+    id: u32,
+    labels: &mut List(Label),
+    notes: &mut List(Text),
+    out: &mut List(u8),
+) Abort!bool {
+    let d = *(ds.get(id) ?? return Ok(false))
+    if d.trial { return Ok(false) }
+    oom(out.extend_from_slice(&d.code))?
+    oom(
+        out.push(
+            match d.severity {
+                Severity.Error => 0,
+                Severity.Warning => 1,
+                Severity.Note => 2,
+            },
+        ),
+    )?
+    oom(out.push(if d.precheck { 1 } else { 0 }))?
+    oom(out.push(if d.artefact { 1 } else { 0 }))?
+    oom(out.push(d.tag))?
+    put_bytes(out, ds.get_text(d.message))?
+    oom(out.push(if d.has_span { 1 } else { 0 }))?
+    if d.has_span and not put_span(ds, d.span, out)? { return Ok(false) }
+    put_bytes(out, ds.get_text(d.label))?
+    oom(out.push(if d.has_help { 1 } else { 0 }))?
+    put_bytes(out, ds.get_text(d.help))?
+    labels.clear()
+    ds.labels_of(id, labels)?
+    oom(put_u32(out, u32.try_from(labels.len()) ?? 0))?
+    for l in labels.as_slice() {
+        if not put_span(ds, l.span, out)? { return Ok(false) }
+        put_bytes(out, ds.get_text(l.message))?
+    }
+    notes.clear()
+    ds.notes_of(id, notes)?
+    oom(put_u32(out, u32.try_from(notes.len()) ?? 0))?
+    for t in notes.as_slice() { put_bytes(out, ds.get_text(t))? }
+    Ok(true)
+}
+
+fn put_span(ds: &Diagnostics, sp: Span, out: &mut List(u8)) Abort!bool {
+    if sp.expansion != ids.NONE or sp.file == ids.NONE { return Ok(false) }
+    put_bytes(out, ds.file_path(sp.file))?
+    oom(put_u32(out, sp.start))?
+    oom(put_u32(out, sp.end))?
+    Ok(true)
+}
+
+/// A span `put_span` wrote, in this compile (`moved_span`).
+fn take_span(ds: &Diagnostics, anchors: []Anchor, p: []u8, at: &mut usize) ?Span {
+    let path = take_bytes(p, at) ?? return None
+    let start = u32_at(p, *at) ?? return None
+    let end = u32_at(p, *at +% 4) ?? return None
+    *at +%= 8
+    let file = file_of(ds, path) ?? return None
+    moved_span(anchors, diagnostics.span(file, start, end))
+}
+
+/// One stored diagnostic, read back (`read_diagnostic`): its spans resolved against this compile's files.
+const Stored = struct {
+    code: []u8,
+    severity: Severity,
+    precheck: bool,
+    artefact: bool,
+    tag: u8,
+    message: []u8,
+    span: ?Span,
+    label: []u8,
+    help: ?[]u8,
+}
+
+/// Reads the diagnostic at `at`, its labels into `labels` and notes into `notes`; None when the payload is short or
+/// a span's file is not one of this compile's.
+fn read_diagnostic(
+    ds: &Diagnostics,
+    p: []u8,
+    at: &mut usize,
+    labels: &mut List((Span, []u8)),
+    notes: &mut List([]u8),
+    anchors: []Anchor,
+) Abort!?Stored {
+    let code_b = p.slice(*at, *at +% 5) ?? return Ok(None)
+    var code_len: usize = 0
+    while code_len < 5 and byte(code_b, code_len) != 0 { code_len +%= 1 }
+    let severity = match byte(p, *at +% 5) {
+        0 => Severity.Error,
+        1 => Severity.Warning,
+        _ => Severity.Note,
+    }
+    let precheck = byte(p, *at +% 6) == 1
+    let artefact = byte(p, *at +% 7) == 1
+    let tag = byte(p, *at +% 8)
+    *at +%= 9
+    let message = take_bytes(p, at) ?? return Ok(None)
+    let has_span = byte(p, *at) == 1
+    *at +%= 1
+    let span = if has_span { Some(take_span(ds, anchors, p, at) ?? return Ok(None)) } else { None }
+    let label = take_bytes(p, at) ?? return Ok(None)
+    let has_help = byte(p, *at) == 1
+    *at +%= 1
+    let help = take_bytes(p, at) ?? return Ok(None)
+    labels.clear()
+    let nl = take_u32(p, at) ?? return Ok(None)
+    for _ in 0..nl {
+        let sp = take_span(ds, anchors, p, at) ?? return Ok(None)
+        labels.push((sp, take_bytes(p, at) ?? return Ok(None)))?
+    }
+    notes.clear()
+    let nn = take_u32(p, at) ?? return Ok(None)
+    for _ in 0..nn { notes.push(take_bytes(p, at) ?? return Ok(None))? }
+    Ok(Some(Stored {
+        code: code_b.slice(0, code_len) ?? "",
+        severity: severity,
+        precheck: precheck,
+        artefact: artefact,
+        tag: tag,
+        message: message,
+        span: span,
+        label: label,
+        help: if has_help { Some(help) } else { None },
+    }))
+}
+
+/// Reads (`report` false) or reports again (`report` true) the stored diagnostics at `at`; false when one cannot
+/// be read, so a first pass that reads them all keeps a broken record from reporting half of them.
+fn diagnostics_at(
+    ck: &mut Checker,
+    p: []u8,
+    at: &mut usize,
+    report: bool,
+    anchors: []Anchor,
+) Abort!bool {
+    defer var labels = List((Span, []u8)).init(ck.ds.alloc())
+    defer var notes = List([]u8).init(ck.ds.alloc())
+    let n = take_u32(p, at) ?? return Ok(false)
+    for _ in 0..n {
+        let d = read_diagnostic(&ck.ds, p, at, &mut labels, &mut notes, anchors)?
+            ?? return Ok(false)
+        if report { report_stored(ck, &d, labels.as_slice(), notes.as_slice())? }
+    }
+    Ok(true)
+}
+
+fn report_stored(ck: &mut Checker, d: &Stored, labels: [](Span, []u8), notes: [][]u8) Abort!void {
+    let message = ck.ds.text(d.message)?
+    let label = ck.ds.text(d.label)?
+    let help: ?Text = match d.help {
+        Some(h) => Some(ck.ds.text(h)?),
+        None => None,
+    }
+    let id = ck.ds.make(d.code, d.severity, message, d.span, label, help)?
+    ck.ds.set_precheck(id, d.precheck)
+    ck.ds.set_artefact(id, d.artefact)
+    ck.ds.set_tag(id, d.tag)
+    for (sp, t) in labels {
+        let lt = ck.ds.text(t)?
+        ck.ds.add_secondary(id, sp, lt)?
+    }
+    for t in notes {
+        let nt = ck.ds.text(t)?
+        ck.ds.add_note(id, nt)?
+    }
+    ck.ds.push_item(id)?
+    ck.ds.close(id)
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+/// Writes the frozen value `v` of type `ty`; false when it cannot be stored (see the module comment).  `enc`: the
+/// objects written so far, in order (a second reference to one is `O_BACK` and its index).
+@recursive(max_depth = 100000)
+fn encode_value(
+    ck: &mut Checker,
+    enc: &mut List(ObjId),
+    v: Value,
+    ty: TypeId,
+    out: &mut List(u8),
+) Abort!bool {
+    match v {
+        Value.Agg(a) => encode_agg(ck, enc, a, ty, out),
+        Value.Enum(e) => encode_enum(ck, enc, e, ty, out),
+        Value.Ref(r) => {
+            if r.mut_ or r.path.len != 0 { return Ok(false) }
+            let Ty.Ref(p) = ck.ts.kind(ty) else { return Ok(false) }
+            oom(out.push(V_REF))?
+            encode_obj(ck, enc, r.obj, p.to, out)
+        },
+        Value.Slice(s) => encode_slice(ck, enc, s, ty, out),
+        _ => encode_scalar(ck, v, out),
+    }
+}
+
+fn encode_scalar(ck: &mut Checker, v: Value, out: &mut List(u8)) Abort!bool {
+    match v {
+        Value.Uninit => oom(out.push(V_UNINIT))?,
+        Value.Void => oom(out.push(V_VOID))?,
+        Value.Bool(b) => {
+            oom(out.push(V_BOOL))?
+            oom(out.push(if b { 1 } else { 0 }))?
+        },
+        Value.Float(f) => {
+            oom(out.push(V_FLOAT))?
+            put_u64(out, fbits.f64_bits(f))?
+        },
+        Value.Int(i) => encode_int(ck, i, out)?,
+        Value.Ptr(p) => {
+            // Only `null` leaves an evaluation (freeze).
+            if p.obj.is_some() { return Ok(false) }
+            oom(out.push(V_NULL))?
+            oom(out.push(if p.single { 1 } else { 0 }))?
+        },
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn encode_int(ck: &mut Checker, i: Int, out: &mut List(u8)) Abort!void {
+    if i.to_i64() is Some(s) {
+        oom(out.push(V_INT))?
+        return put_u64(out, s.bit_cast(u64))
+    }
+    oom(out.push(V_BIG))?
+    defer var t = List(u8).init(ck.ds.alloc())
+    ck.ct.values.ints.write_dec(&mut t, i)?
+    put_bytes(out, t.as_slice())
+}
+
+fn encode_agg(
+    ck: &mut Checker,
+    enc: &mut List(ObjId),
+    a: value.AggId,
+    ty: TypeId,
+    out: &mut List(u8),
+) Abort!bool {
+    let r = ck.ct.values.agg_of(a)
+    if r.ty != ty { return Ok(false) }
+    oom(out.push(V_AGG))?
+    oom(put_u32(out, r.len))?
+    for i in 0..r.len {
+        let et = memory.elem_type(&ck.ts, ty, i)
+        let x = ck.ct.values.elem(a, i as i64)
+        if not encode_value(ck, enc, x, et, out)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn encode_enum(
+    ck: &mut Checker,
+    enc: &mut List(ObjId),
+    e: value.EnumId,
+    ty: TypeId,
+    out: &mut List(u8),
+) Abort!bool {
+    let r = ck.ct.values.enum_of(e)
+    if r.ty != ty { return Ok(false) }
+    oom(out.push(V_ENUM))?
+    put_u64(out, r.variant.bit_cast(u64))?
+    if r.payload is Value.Uninit {
+        oom(out.push(0))?
+        return Ok(true)
+    }
+    oom(out.push(1))?
+    let pt = variant_payload(&ck.ts, r.ty, u32.try_from(r.variant) ?? 0) ?? return Ok(false)
+    encode_value(ck, enc, r.payload, pt, out)
+}
+
+fn encode_slice(
+    ck: &mut Checker,
+    enc: &mut List(ObjId),
+    s: VSlice,
+    ty: TypeId,
+    out: &mut List(u8),
+) Abort!bool {
+    let Some(o) = s.obj else {
+        oom(out.push(V_EMPTY_SLICE))?
+        put_u64(out, s.length.bit_cast(u64))?
+        return Ok(true)
+    }
+    if s.path.len != 0 { return Ok(false) }
+    let Ty.Slice(p) = ck.ts.kind(ty) else { return Ok(false) }
+    // The object is an array of the elements (`[n]u8` for bytes).
+    let aty = ck.ct.values.obj(o).ty
+    let Ty.Array(a) = ck.ts.kind(aty) else { return Ok(false) }
+    if a.elem != p.to { return Ok(false) }
+    oom(out.push(V_SLICE))?
+    put_u64(out, s.start.bit_cast(u64))?
+    put_u64(out, s.length.bit_cast(u64))?
+    encode_obj(ck, enc, o, aty, out)
+}
+
+/// Writes static object `o` (of type `ty`): a back reference, its bytes and origins, or its value.
+fn encode_obj(
+    ck: &mut Checker,
+    enc: &mut List(ObjId),
+    o: ObjId,
+    ty: TypeId,
+    out: &mut List(u8),
+) Abort!bool {
+    var k: u32 = 0
+    for x in enc.as_slice() {
+        if x == o {
+            oom(out.push(O_BACK))?
+            oom(put_u32(out, k))?
+            return Ok(true)
+        }
+        k +%= 1
+    }
+    oom(enc.push(o))?
+    let rec = ck.ct.values.obj(o)
+    if rec.kind != value.KIND_STATIC or rec.ty != ty { return Ok(false) }
+    if rec.has_data { return encode_bytes(ck, o, out) }
+    oom(out.push(O_VALUE))?
+    if not encode_value(ck, enc, rec.value, ty, out)? { return Ok(false) }
+    encode_elem_spans(ck, o, rec.value, out)
+}
+
+/// The source spans of the elements of object `o` (`@compile_error_at(&xs[i], ..)` reports at them): a count, then
+/// each index and span.
+fn encode_elem_spans(ck: &Checker, o: ObjId, v: Value, out: &mut List(u8)) Abort!bool {
+    let n = if v is Value.Agg(a) { ck.ct.values.agg_of(a).len } else { 0 }
+    defer var spans = List(u8).init(ck.ds.alloc())
+    var count: u32 = 0
+    for i in 0..n {
+        let sp = ck.ct.values.elem_span(o, i as i64) ?? continue
+        oom(put_u32(&mut spans, i))?
+        if not put_span(&ck.ds, sp, &mut spans)? { return Ok(false) }
+        count +%= 1
+    }
+    oom(put_u32(out, count))?
+    oom(out.extend_from_slice(spans.as_slice()))?
+    Ok(true)
+}
+
+fn decode_elem_spans(ck: &mut Checker, dec: &Dec, o: ObjId, p: []u8, at: &mut usize) Abort!bool {
+    let n = take_u32(p, at) ?? return Ok(false)
+    for _ in 0..n {
+        let i = take_u32(p, at) ?? return Ok(false)
+        let sp = take_span(&ck.ds, dec.anchors, p, at) ?? return Ok(false)
+        ck.ct.values.set_elem_span(o, i as i64, sp)?
+    }
+    Ok(true)
+}
+
+fn encode_bytes(ck: &mut Checker, o: ObjId, out: &mut List(u8)) Abort!bool {
+    let rec = ck.ct.values.obj(o)
+    oom(out.push(O_BYTES))?
+    oom(put_u32(out, rec.data_len))?
+    for i in 0..rec.data_len {
+        oom(out.push(ck.ct.values.data_byte(&rec, i as i64) ?? return Ok(false)))?
+    }
+    // Where the bytes came from (messages name them: "the embedded file `x`").
+    defer var names = List(Text).init(ck.ds.alloc())
+    for r in ck.ct.origins.recs.as_slice() {
+        if r.obj == o { names.push(r.text)? }
+    }
+    oom(put_u32(out, u32.try_from(names.len()) ?? 0))?
+    for t in names.as_slice() { put_bytes(out, ck.ds.get_text(t))? }
+    Ok(true)
+}
+
+/// The state of reading a stored value: the objects read so far, in order (`O_BACK` indexes them), and the anchors
+/// its element spans move by.
+const Dec = struct {
+    objs: List(ObjId),
+    anchors: []Anchor,
+}
+
+/// Reads a value of type `ty` written by `encode_value` (None: the record does not fit this compile's types).
+@recursive(max_depth = 100000)
+fn decode_value(ck: &mut Checker, dec: &mut Dec, p: []u8, at: &mut usize, ty: TypeId) Abort!?Value {
+    let tag = byte(p, *at)
+    *at +%= 1
+    match tag {
+        V_AGG => decode_agg(ck, dec, p, at, ty),
+        V_ENUM => decode_enum(ck, dec, p, at, ty),
+        V_REF => {
+            let Ty.Ref(r) = ck.ts.kind(ty) else { return Ok(None) }
+            let o = decode_obj(ck, dec, p, at, r.to, false)? ?? return Ok(None)
+            Ok(Some(Value.Ref(VRef { obj: o, path: ROOT, mut_: false })))
+        },
+        V_SLICE => {
+            let start = (take_u64(p, at) ?? return Ok(None)).bit_cast(i64)
+            let length = (take_u64(p, at) ?? return Ok(None)).bit_cast(i64)
+            let Ty.Slice(s) = ck.ts.kind(ty) else { return Ok(None) }
+            let o = decode_obj(ck, dec, p, at, s.to, true)? ?? return Ok(None)
+            Ok(Some(Value.Slice(VSlice { obj: Some(o), path: ROOT, start: start, length: length })))
+        },
+        _ => decode_scalar(ck, tag, p, at),
+    }
+}
+
+fn decode_scalar(ck: &mut Checker, tag: u8, p: []u8, at: &mut usize) Abort!?Value {
+    match tag {
+        V_UNINIT => Ok(Some(Value.Uninit)),
+        V_VOID => Ok(Some(Value.Void)),
+        V_BOOL => {
+            let b = byte(p, *at) == 1
+            *at +%= 1
+            Ok(Some(Value.Bool(b)))
+        },
+        V_FLOAT => Ok(Some(Value.Float(fbits.f64_from_bits(take_u64(p, at) ?? return Ok(None))))),
+        V_INT => Ok(Some(Value.Int(Int.of((take_u64(p, at) ?? return Ok(None)).bit_cast(i64))))),
+        V_BIG => {
+            let t = take_bytes(p, at) ?? return Ok(None)
+            let parsed = ck.ct.values.ints.parse(t, 10)?
+            Ok(Some(Value.Int(parsed ?? return Ok(None))))
+        },
+        V_EMPTY_SLICE => {
+            let n = (take_u64(p, at) ?? return Ok(None)).bit_cast(i64)
+            Ok(Some(Value.Slice(VSlice { obj: None, path: ROOT, start: 0, length: n })))
+        },
+        V_NULL => {
+            let single = byte(p, *at) == 1
+            *at +%= 1
+            Ok(Some(Value.Ptr(VPtr { obj: None, path: ROOT, index: 0, single: single })))
+        },
+        _ => Ok(None),
+    }
+}
+
+fn decode_agg(ck: &mut Checker, dec: &mut Dec, p: []u8, at: &mut usize, ty: TypeId) Abort!?Value {
+    let n = take_u32(p, at) ?? return Ok(None)
+    if (n as usize) > p.len -% *at { return Ok(None) }
+    let out = ck.ct.values.agg_fill(ty, n, Value.Uninit)?
+    let Value.Agg(a) = out else { return Err(Abort.Internal) }
+    for i in 0..n {
+        let et = memory.elem_type(&ck.ts, ty, i)
+        let x = decode_value(ck, dec, p, at, et)? ?? return Ok(None)
+        ck.ct.values.set_elem(a, i as i64, x)
+    }
+    Ok(Some(out))
+}
+
+fn decode_enum(ck: &mut Checker, dec: &mut Dec, p: []u8, at: &mut usize, ty: TypeId) Abort!?Value {
+    let variant = (take_u64(p, at) ?? return Ok(None)).bit_cast(i64)
+    let has = byte(p, *at) == 1
+    *at +%= 1
+    var payload = Value.Uninit
+    if has {
+        let pt = variant_payload(&ck.ts, ty, u32.try_from(variant) ?? 0) ?? return Ok(None)
+        payload = decode_value(ck, dec, p, at, pt)? ?? return Ok(None)
+    }
+    Ok(Some(ck.ct.values.enum_(ty, variant, payload)?))
+}
+
+/// Reads a static object: `ty` is the referent's type for a reference, the element type for a slice (`of_slice`;
+/// the array's length is the stored aggregate's).
+fn decode_obj(
+    ck: &mut Checker,
+    dec: &mut Dec,
+    p: []u8,
+    at: &mut usize,
+    ty: TypeId,
+    of_slice: bool,
+) Abort!?ObjId {
+    let tag = byte(p, *at)
+    *at +%= 1
+    match tag {
+        O_BACK => {
+            let k = take_u32(p, at) ?? return Ok(None)
+            match dec.objs.get(k as usize) { Some(o) => Ok(Some(*o)), None => Ok(None) }
+        },
+        O_BYTES => decode_bytes(ck, dec, p, at),
+        O_VALUE => {
+            let oty = if of_slice {
+                if byte(p, *at) != V_AGG { return Ok(None) }
+                let n = u32_at(p, *at +% 1) ?? return Ok(None)
+                ck.ts.array(ty, n as u64)?
+            } else {
+                ty
+            }
+            // Numbered before its value, as the encoder did.
+            let o = memory.static_object(&mut ck.ds, &mut ck.ct.values, oty, Value.Uninit)?
+            dec.objs.push(o)?
+            let v = decode_value(ck, dec, p, at, oty)? ?? return Ok(None)
+            if ck.ct.values.obj_mut(o) is Some(r) { r.value = v }
+            if not decode_elem_spans(ck, dec, o, p, at)? { return Ok(None) }
+            Ok(Some(o))
+        },
+        _ => Ok(None),
+    }
+}
+
+fn decode_bytes(ck: &mut Checker, dec: &mut Dec, p: []u8, at: &mut usize) Abort!?ObjId {
+    let n = take_u32(p, at) ?? return Ok(None)
+    let data = p.slice(*at, *at +% (n as usize)) ?? return Ok(None)
+    *at +%= n as usize
+    let k = take_u32(p, at) ?? return Ok(None)
+    defer var names = List([]u8).init(ck.ds.alloc())
+    for _ in 0..k { names.push(take_bytes(p, at) ?? return Ok(None))? }
+    let origins: ?[][]u8 = if k == 0 { None } else { Some(names.as_slice()) }
+    let o = memory.string_object(
+        &mut ck.ds,
+        &mut ck.ct.values,
+        &mut ck.ct.origins,
+        &mut ck.ts,
+        data,
+        origins,
+    )?
+    dec.objs.push(o)?
+    Ok(Some(o))
+}
+
+fn take_u32(p: []u8, at: &mut usize) ?u32 {
+    let n = u32_at(p, *at) ?? return None
+    *at +%= 4
+    Some(n)
+}
+
+// ---------------------------------------------------------------------------
+// Bytes
+
+fn put_bytes(out: &mut List(u8), b: []u8) Abort!void {
+    oom(put_u32(out, u32.try_from(b.len) ?? return Err(Abort.Internal)))?
+    oom(out.extend_from_slice(b))
+}
+
+fn take_bytes(p: []u8, at: &mut usize) ?[]u8 {
+    let n = u32_at(p, *at) ?? return None
+    let s = p.slice(*at +% 4, *at +% 4 +% (n as usize)) ?? return None
+    *at +%= 4 +% (n as usize)
+    Some(s)
+}
+
+fn put_u64(out: &mut List(u8), n: u64) Abort!void {
+    oom(put_u32(out, u32.try_from(n & 0xffffffff) ?? 0))?
+    oom(put_u32(out, u32.try_from(n >> 32) ?? 0))
+}
+
+fn take_u64(p: []u8, at: &mut usize) ?u64 {
+    let lo = u32_at(p, *at) ?? return None
+    let hi = u32_at(p, *at +% 4) ?? return None
+    *at +%= 8
+    Some((lo as u64) | ((hi as u64) << 32))
+}

@@ -1,0 +1,128 @@
+// sync.Actor moves owned values across its boundary: a linear `Chunk` out of `call`, an owned `List(u8)` and a
+// `String` out of `call`, a `List(u8)` into `send` and into a `call` closure that captures it by move.  Every value
+// is consumed explicitly on the side that receives it.  Seeded scheduler, manual clock: no wall time.
+// expect-output:
+// chunk 7: 3 blocks
+// no chunk 7 left: true
+// taken list: 4
+// name: world
+// sent list: 2, moved list: 5
+import std.collections.List
+import std.fiber
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.mem
+import std.str.String
+import std.sync.Actor
+import std.time
+
+const STACK: usize = 512 * 1024
+
+/// A linear value the world owns until one caller takes it.
+pub const Chunk = linear struct {
+    pub pos: u32,
+    pub blocks: List(u8),
+
+    pub fn deinit(self: Self) void {
+        let Chunk { pos: _, blocks } = self
+        blocks.deinit()
+    }
+}
+
+const World = linear struct {
+    chunk: ?Chunk,
+    log: List(u8),
+    absorbed: usize,
+
+    fn take_chunk(self: &mut Self, pos: u32) ?Chunk {
+        let here = match &self.chunk {
+            Some(c) => c.pos == pos,
+            None => false,
+        }
+        if here { mem.take(Chunk, &mut self.chunk) } else { None }
+    }
+
+    // Takes the list: the world now owns it, and releases it.
+    fn absorb(self: &mut Self, xs: List(u8)) void {
+        self.absorbed = self.absorbed +% xs.len()
+        xs.deinit()
+    }
+
+    fn deinit(self: Self) void {
+        let World { chunk, log, absorbed: _ } = self
+        if chunk is Some(c) { c.deinit() }
+        log.deinit()
+    }
+}
+
+fn list_of(n: usize) List(u8) {
+    var xs = List(u8).init(heap.page())
+    for _ in 0..n { _ = xs.push(b'a') }
+    xs
+}
+
+fn scenario(o: &mut io.Stdout) !void {
+    fiber.scope(heap.page(), fn |o| (g) !void {
+        let world = World {
+            chunk: Some(Chunk { pos: 7, blocks: list_of(3) }),
+            log: list_of(4),
+            absorbed: 0
+        }
+        var actor = match Actor(World).start(heap.page(), g, world) {
+            Ok(a) => a,
+            Err((_, back)) => {
+                back.deinit()
+                return Ok()
+            },
+        }
+        let got = actor.call(fn (w) { w.take_chunk(7) })
+        if got is Some(c) {
+            let (pos, n) = (c.pos, c.blocks.len())
+            c.deinit()
+            _ = o.println("chunk {}: {} blocks", pos, n)
+        }
+        let again = actor.call(fn (w) { w.take_chunk(7) })
+        let none_left = again.is_none()
+        if again is Some(c) { c.deinit() }
+        _ = o.println("no chunk 7 left: {}", none_left)
+        let log = actor.call(fn (w) { mem.replace(&mut w.log, List(u8).init(heap.page())) })
+        let n = log.len()
+        log.deinit()
+        _ = o.println("taken list: {}", n)
+        let name = actor.call(fn (w) { String.from(heap.page(), "world") })
+        match name {
+            Ok(s) => {
+                _ = o.println("name: {}", s.as_str())
+                s.deinit()
+            },
+            Err(_) => {},
+        }
+        actor.send(List(u8), list_of(2), fn (w, xs) { w.absorb(xs) })
+        let sent = actor.call(fn (w) { w.absorbed })
+        let moved = list_of(3)
+        let total = actor.call(fn |moved| (w) {
+            w.absorb(moved)
+            w.absorbed
+        })
+        _ = o.println("sent list: {}, moved list: {}", sent, total)
+        actor.stop().deinit()
+        Ok()
+    })
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var o = env.stdout()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    match Scheduler.init_seeded(heap.page(), &clock, 7) {
+        Ok(s) => {
+            let t = s.spawn_or_defer(STACK, fn |&mut o| () { _ = scenario(&mut o) })
+            t.join()
+            s.close()
+        },
+        Err(_) => {},
+    }
+    Ok()
+}
