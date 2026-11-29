@@ -283,6 +283,43 @@ and FILES (the config search order, `$CREDENTIALS_DIRECTORY/`).  `Parsed(T).conf
 config file path (`?[]u8`) — or the default candidate path when no file existed at startup, so a watcher can pick up a
 file created later.
 
+#### Instances: `@cli.app(instances)`
+
+Many configured copies of one program on one host (two game worlds, a staging and a production API) are one word:
+
+```charmi
+@cli.app(instances)                     // --instance NAME|PATH, DOORBELL_INSTANCE; no --config
+pub const Doorbell = struct {
+    @cli.arg("Address to listen on", per_instance) pub listen: []u8,   // never in the shared doorbell.toml
+    @cli.arg("How long a ring is kept", default = "7d") pub keep: Duration,
+    pub token: ?cli.Secret,
+}
+
+let app = cli.parse(Doorbell, &env)     // unchanged call
+defer app.deinit()
+if app.instance() is Some(i) { env.println("{} from {}", i.name, i.file) }
+```
+
+* An instance is a file.  `--instance front` (or `DOORBELL_INSTANCE=front`) finds `front.toml` in the config search
+  path (the first directory that has it); `--instance ./front.toml` (a `/` or a `.toml` ending) is that file.  The
+  shared defaults are the `doorbell.toml` **in the instance file's own directory**, never another search directory's.
+  Without `--instance`, `doorbell.toml` is read alone, as in a plain `@cli.app`.
+* Precedence: flag > credential > variable > instance file > shared file > default.  A secret's credential
+  `doorbell.front.token` comes before `token` and `doorbell.token`.  The variables keep the one `DOORBELL_` prefix:
+  each instance is its own process with its own environment (systemd's `EnvironmentFile=-/etc/doorbell/%i.env`).
+* `--print-config` names the layer: `/etc/doorbell/front.toml:4` or `/etc/doorbell/doorbell.toml:2 (shared)`;
+  secrets stay `[REDACTED]` whatever layer they came from.  Unknown keys and CF013 are reported in both files.
+* Search path, by platform: `$XDG_CONFIG_HOME/NAME` when set, else `~/.config/NAME` (Linux),
+  `~/Library/Application Support/NAME` (macOS), `%APPDATA%\NAME` (Windows); then `<exe>/../etc/NAME`; then
+  `/etc/NAME` (`%ProgramData%\NAME` on Windows).  Nothing assumes systemd.
+* `app.instance()` is `?cli.Instance { name, file, shared: ?[]u8 }` (None on a plain run), `app.instance_name()`
+  the name.  `cli.parse_files(T, &env, &[instance, shared])` takes the layers from the caller (a fleet agent, a
+  test); `cli.ConfigArgv.shared` gives `try_with_config` a shared layer's text.
+* Errors (status 78): CF010 no such instance (the directories looked in), CF011 the program's own name (that file is
+  the shared defaults), CF012 a `per_instance` key in the shared file (at its line), CF014 a name outside
+  `[a-z0-9_-]+` (help: the name with dashes, `survival-eu`).  At compile time a field named `instance` is C0005, and
+  `per_instance` without `instances` is C0005.
+
 ### Live configuration reload: `cli.Live(T)` and `cli.watch`
 
 For long-running services, replace `cli.parse` with `cli.watch` (or `cli.watch_validated`) to get a fiber-safe,
