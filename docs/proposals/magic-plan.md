@@ -23,7 +23,7 @@ marked *(probed)*.
 | `docs/proposals/w22-magic-audit.md` | ten ceremony patterns; 2, 3, 4, 6 done or landing; **1, 5, 7, 8, 9, 10 still "needs lane"** | partly landed |
 | `docs/proposals/w22-ideas.md` | simulation, compat locks, sealed binaries, fault sweep, free laws, mutation testing, contracts, `std.durable` | decisions pending |
 | `docs/backlog.md` | `@compile_error` at the user's span (#6), method macros (#12), closure captures (#15), `@annotation` typos (#20), `std.cli` rest / optional subcommand / repeated options (#39 to #41) | open, unowned |
-| phase 11 and phase 12 checklists | `is`, `let`-`else`, `@from` lifting, `==` on enums, `defer <call>`, std.cli, std.pipe; the `charmi` command (new, run, test, bench, fuzz, watch, doc, add, workspaces, cache) | done |
+| the language and `charmi` command checklists | `is`, `let`-`else`, `@from` lifting, `==` on enums, `defer <call>`, std.cli, std.pipe; the `charmi` command (new, run, test, bench, fuzz, watch, doc, add, workspaces, cache) | done |
 
 So the language's small sugar and the build tool are largely there.  What remains is one level up: **the data a
 program owns, the frame every program repeats, the tests, and the std pieces a real app reached for and did not
@@ -276,7 +276,7 @@ Before (the help's advice): `if a.x == b.x and a.y == b.y { .. }`, or six lines 
 After: `if a == b { .. }`; `Map(Point, V)` and `Set(Point)` work with no `hash` function; `p.dup(alloc)?` copies a
 struct of disposable fields.
 
-Rule: `==` is defined for a struct or payload enum when it is defined for every field (phase 11h already did
+Rule: `==` is defined for a struct or payload enum when it is defined for every field (the enum `==` work already did
 enums, `?T` and slices; this is its last step).  A type opts out or customizes with its own `eql`.  Hashing and
 `dup` are derived the same way, by reflection in std (`std.meta`), not in the compiler.
 
@@ -530,7 +530,7 @@ The "A for autocompleted" of the bar, and the answer to "what did that annotatio
 - An annotation argument completes from the annotation type's fields (`@cli.arg(` lists `short`, `default`,
   `env`, ..), and an unknown one is an error at the token: that is backlog #20.
 
-Fits: phase 11aa language-server work and `charmi explain` (wave 3).  Risk: comptime output can be large; expand
+Fits: the language-server work and `charmi explain` (wave 3).  Risk: comptime output can be large; expand
 one declaration at a time.
 
 ## 2. Already planned: raise to the magical bar
@@ -592,7 +592,7 @@ gone.  Expected effect on that port, from the counts above: about 2,064 lines of
    `IoError`; `testing` in test blocks.  Nothing else without a count showing over 100 importing files.
 4. **`expect` as a keyword or `testing.expect!` as a macro?**  Default: **keyword in test and doc-example scope**
    (it reads best and cannot collide in normal code); the macro is the fallback if a reserved word is unwanted.
-5. **Structural `==`: on by default or opt-in?**  Default: **on** when every field has `==`, as phase 11h did for
+5. **Structural `==`: on by default or opt-in?**  Default: **on** when every field has `==`, as the enum `==` work did for
    enums; a float field allows `==` and refuses derived hashing.
 6. **Typed handlers: in `std.http`, or a layer (`std.http.api`)?**  Default: **in `std.http`**, same `ROUTES`
    tuple, raw and typed handlers mixed; a second module would be a second way.
