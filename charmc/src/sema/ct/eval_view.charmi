@@ -1,0 +1,70 @@
+// sema.ct.eval_view: `dyn` views at compile time (decision ct-alloc).
+//
+// A view is a `VView`: the reference it views and its function table.  A
+// call through it calls the table's function for the slot with the
+// reference as `self`, as the program does.  The view of
+// `std.heap.PageAllocator` is the comptime byte heap instead
+// (`ct.byte_heap`), so code that takes an `Allocator` runs unchanged.  A
+// view never leaves an evaluation (`freeze`): it names a function table.
+
+import diagnostics.Abort
+import sema.ct.byte_heap
+import sema.ct.eval.Cx
+import sema.ct.eval.eval
+import sema.ct.eval.eval_list
+import sema.ct.eval.flowing
+import sema.ct.eval.not_evaluable
+import sema.ct.eval_call.call_function
+import sema.ct.value.VRef
+import sema.ct.value.VView
+import sema.ct.value.Value
+import sema.hir
+import sema.hir.HExpr
+import std.collections.List
+
+/// `MakeView`: the view of the reference `m.ref_`.
+pub fn ev_make_view(cx: &mut Cx, x: &HExpr, m: hir.HMakeView) Abort!Value {
+    let v = eval(cx, m.ref_)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let Value.Ref(r) = v else { return unsupported(cx, x) }
+    let Some(t) = m.table else { return unsupported(cx, x) }
+    if not (m.view_kind is hir.ViewKind.View) { return unsupported(cx, x) }
+    let table: ?hir.VTableId = if byte_heap.is_page_table(cx, t) { None } else { Some(t) }
+    Ok(Value.View(VView { obj: r.obj, path: r.path, mut_: r.mut_, table: table }))
+}
+
+/// `CallView`: the table's function for slot `c.slot` called with the
+/// viewed reference and `c.args`.
+pub fn ev_call_view(cx: &mut Cx, x: &HExpr, c: hir.HCallView) Abort!Value {
+    let v = eval(cx, c.view)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let Value.View(w) = v else { return unsupported(cx, x) }
+    defer var args = List(Value).init(cx.ds.alloc())
+    let Some(table) = w.table else {
+        if not eval_list(cx, c.args, &mut args)? { return Ok(Value.Void) }
+        let m = byte_heap.method(cx.ds.get_text(c.name))
+        return byte_heap.call(cx, m, args.as_slice(), x.ty, x.span)
+    }
+    let Some(f) = slot_fn(cx, table, c.slot) else { return unsupported(cx, x) }
+    args.push(Value.Ref(VRef { obj: w.obj, path: w.path, mut_: w.mut_ }))?
+    if not eval_list(cx, c.args, &mut args)? { return Ok(Value.Void) }
+    call_function(cx, f, args.as_slice(), x.span)
+}
+
+/// The function of slot `slot` of the table `table`.
+fn slot_fn(cx: &Cx, table: hir.VTableId, slot: i64) ?hir.FnId {
+    let vt = cx.h.vtable(table)?
+    let k = u32.try_from(slot) ?? return None
+    if k >= vt.methods.len { return None }
+    let raw = *cx.h.ids.get((vt.methods.start +% k) as usize)?
+    hir.FnId.try_from(raw)
+}
+
+fn unsupported(cx: &mut Cx, x: &HExpr) Abort!Value {
+    not_evaluable(
+        cx,
+        "this use of a `dyn` view cannot be evaluated at compile time",
+        Some(x.span),
+        "not evaluable at compile time",
+    )
+}

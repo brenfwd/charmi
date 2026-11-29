@@ -24,6 +24,7 @@ import diagnostics.counters.CT_COPIES
 import diagnostics.oom
 import frontend.ast.Ast
 import frontend.lexer.token_list.TokenArena
+import sema.ct.byte_heap
 import sema.ct.eval.allocator.alloc
 import sema.ct.eval.allocator.arg
 import sema.ct.eval.allocator.ev_bit_cast
@@ -54,7 +55,6 @@ import sema.ct.eval_mem.cells_of
 import sema.ct.eval_mem.check_alive
 import sema.ct.eval_mem.hold
 import sema.ct.eval_mem.kill_objects
-import sema.ct.eval_mem.linear_value_s
 import sema.ct.eval_mem.lookup_local
 import sema.ct.eval_mem.new_object
 import sema.ct.eval_mem.read
@@ -78,6 +78,8 @@ import sema.ct.eval_types.ev_dyn_call
 import sema.ct.eval_types.ev_reflect
 import sema.ct.eval_types.ev_type_expr
 import sema.ct.eval_types.ev_type_op
+import sema.ct.eval_view.ev_call_view
+import sema.ct.eval_view.ev_make_view
 import sema.ct.keys
 import sema.ct.memory
 import sema.ct.value
@@ -803,6 +805,32 @@ pub fn wrap_int(cx: &mut Cx, v: Int, ty: TypeId) Abort!Int {
     fold.wrap_int(&mut cx.ev.vals.ints, v, bits, signed)
 }
 
+/// The place `*base` reaches (`x` the dereference): a reference's, or a raw
+/// pointer's (a comptime allocator block put in the form of `x.ty` first).
+fn deref_place(cx: &mut Cx, x: &HExpr, base: ExprId) Abort!?(ObjId, Path) {
+    let p = eval(cx, base)?
+    if flowing(cx) { return Ok(None) }
+    match p {
+        Value.Ref(r) => {
+            if not check_alive(cx, r.obj, Some(x.span))? { return Ok(None) }
+            Ok(Some((r.obj, r.path)))
+        },
+        Value.Ptr(q) => {
+            if not byte_heap.as_elem(cx, q, x.ty, Some(x.span))? { return Ok(None) }
+            ptr_place(cx, q, Some(x.span))
+        },
+        _ => {
+            _ = not_evaluable(
+                cx,
+                "this dereference cannot be evaluated at compile time",
+                Some(x.span),
+                "not evaluable",
+            )?
+            Ok(None)
+        },
+    }
+}
+
 /// The integer type of `ty` (a Range's base).
 pub fn int_base_of(cx: &Cx, ty: TypeId) TypeId { int_base(cx.ts, ty) ?? ty }
 
@@ -943,8 +971,8 @@ fn dispatch(cx: &mut Cx, e: ExprId, x: &HExpr) Abort!Value {
             Some(sp),
             "not known in the generic pre-check",
         ),
-        HExprKind.MakeView(_) => ev_view(cx, sp),
-        HExprKind.CallView(_) => ev_view(cx, sp),
+        HExprKind.MakeView(m) => ev_make_view(cx, x, m),
+        HExprKind.CallView(c) => ev_call_view(cx, x, c),
         HExprKind.ViewConst(_) => ev_view(cx, sp),
         HExprKind.Upcast(_) => ev_view(cx, sp),
         HExprKind.Reflect(r) => ev_reflect(cx, x, r),
@@ -1126,26 +1154,7 @@ pub fn place(cx: &mut Cx, e: ExprId) Abort!?(ObjId, Path) {
                 return Ok(Some((o, p2)))
             }
         },
-        HExprKind.Deref(d) => {
-            let p = eval(cx, d.base)?
-            if flowing(cx) { return Ok(None) }
-            match p {
-                Value.Ref(r) => {
-                    if not check_alive(cx, r.obj, Some(x.span))? { return Ok(None) }
-                    return Ok(Some((r.obj, r.path)))
-                },
-                Value.Ptr(q) => return ptr_place(cx, q, Some(x.span)),
-                _ => {
-                    _ = not_evaluable(
-                        cx,
-                        "this dereference cannot be evaluated at compile time",
-                        Some(x.span),
-                        "not evaluable",
-                    )?
-                    return Ok(None)
-                },
-            }
-        },
+        HExprKind.Deref(d) => return deref_place(cx, &x, d.base),
         _ => {},
     }
     let v = eval(cx, e)?
@@ -1259,7 +1268,6 @@ fn list_agg(cx: &mut Cx, ty: TypeId, exprs: hir.ExprRun) Abort!Value {
 }
 
 fn ev_lit_agg(cx: &mut Cx, x: &HExpr, elems: hir.ExprRun, what: []u8) Abort!Value {
-    if linear_value_s(cx, x.ty, Some(x.span), what)? { return Ok(Value.Void) }
     let c = cells_of(cx, x.ty)?
     if not reserve(cx, c, Some(x.span))? { return Ok(Value.Void) }
     list_agg(cx, x.ty, elems)
@@ -1310,21 +1318,12 @@ fn ev_struct_lit(cx: &mut Cx, x: &HExpr, s: hir.HStructLit) Abort!Value {
         Some(_) => true,
         None => false,
     }
-    let what: []u8 = if closure {
-        "a linear closure is created here"
-    } else {
-        "a linear struct is created here"
-    }
-    if linear_value_s(cx, x.ty, Some(x.span), what)? { return Ok(Value.Void) }
     let c = cells_of(cx, x.ty)?
     if not reserve(cx, c, Some(x.span))? { return Ok(Value.Void) }
     list_agg(cx, x.ty, s.fields)
 }
 
 fn ev_make_enum(cx: &mut Cx, x: &HExpr, m: hir.HMakeEnum) Abort!Value {
-    if linear_value_s(cx, x.ty, Some(x.span), "a linear enum value is created here")? {
-        return Ok(Value.Void)
-    }
     var payload = Value.Uninit
     if m.payload is Some(p) {
         payload = eval(cx, p)?
