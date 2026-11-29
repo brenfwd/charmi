@@ -25,7 +25,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
-from tests.charmc.test_package_cmd import MANIFEST, TIMEOUT, PackageCase, static_elf  # noqa: E402
+from tests.charmc.test_package_cmd import MANIFEST, TIMEOUT, PackageCase, slurp, static_elf  # noqa: E402
 
 OCI_MANIFEST = MANIFEST + (
     'description = "Say hello"\nhomepage = "https://example.com/greet"\n'
@@ -136,6 +136,9 @@ class OciTest(OciCase):
         with tarfile.open(fileobj=io.BytesIO(layer)) as t:
             self.assertEqual(t.extractfile("./etc/ssl/certs/ca-certificates.crt").read().decode()[:27],
                              "-----BEGIN CERTIFICATE-----")
+        labels = config["config"]["Labels"]
+        self.assertEqual(labels["io.charmi.ca-roots.source"], pem)
+        self.assertEqual(labels["io.charmi.ca-roots.sha256"], sha(slurp(pem, "rb")))
         off = self.project("off", OCI_MANIFEST.replace("[package.service]", "ca-roots = false\n[package.service]"))
         self.assertEqual(self.package(off, prebuilt=tls_elf).returncode, 0)
         self.assertNotIn("SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt", self.image(off)[1]["config"]["Env"])
@@ -144,6 +147,28 @@ class OciTest(OciCase):
         r = self.package(missing, prebuilt=tls_elf)
         self.assertEqual(r.returncode, 1)
         self.assertIn("no CA roots could be read", r.stderr)
+
+    def test_same_roots_file_same_digests(self) -> None:
+        """The image depends on the bundle's bytes (named in its labels), not on the host: one file, one image."""
+        tls_elf = os.path.join(self.tmp, "tls.elf")
+        with open(tls_elf, "wb") as f:
+            f.write(static_elf() + TLS_MARKER)
+        pem = os.path.join(self.tmp, "roots.pem")
+        with open(pem, "w") as f:
+            f.write("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
+        manifest = OCI_MANIFEST.replace("[package.service]", f'ca-roots = "{pem}"\n[package.service]')
+        a, b = self.project("a", manifest), self.project("b", manifest)
+        self.assertEqual(self.package(a, prebuilt=tls_elf).returncode, 0)
+        self.assertEqual(self.package(b, prebuilt=tls_elf, umask=0o077).returncode, 0)
+        self.assertEqual(slurp(os.path.join(self.layout(a), "index.json"), "rb"),
+                         slurp(os.path.join(self.layout(b), "index.json"), "rb"))
+        other = os.path.join(self.tmp, "other.pem")
+        with open(other, "w") as f:
+            f.write("-----BEGIN CERTIFICATE-----\nAB==\n-----END CERTIFICATE-----\n")
+        c = self.project("c", manifest.replace(pem, other))
+        self.assertEqual(self.package(c, prebuilt=tls_elf).returncode, 0)
+        self.assertNotEqual(slurp(os.path.join(self.layout(a), "index.json"), "rb"),
+                            slurp(os.path.join(self.layout(c), "index.json"), "rb"))
 
     def test_entrypoint_and_healthcheck(self) -> None:
         root = self.project("bad", OCI_MANIFEST.replace('formats = ["oci"]', 'formats = ["oci"]\nentrypoint = "nope"'))
