@@ -1,7 +1,7 @@
 # Multi-instance daemons: `@cli.app(instances)` (proposal, G63)
 
-Status: design, not implemented.  Decisions D-3578..D-3585 (reserved with `tools/coord/decisions.py next-id`; numbered
-when the slices land).  Checklist: docs/checklists/g63-multi-instance.md.  Builds on docs/std/22-command-lines.md
+Status: design, not implemented.  Decisions: the `g63-*` notes in docs/decisions/unassigned/ (numbered by
+`decisions.py assign` when they land).  Checklist: docs/checklists/g63-multi-instance.md.  Builds on docs/std/22-command-lines.md
 ("Settings: `@cli.app`", "Running as a service") and docs/proposals/app-packager.md sections 4 and 5.
 
 One binary, many configured copies of it on one host: two Minecraft worlds, a staging and a production API, one
@@ -33,8 +33,9 @@ Rules:
 
 * The instance name `NAME` (the program's own name, here `tuff`) is reserved: `tuff.toml` is the defaults, never an
   instance.
-* An instance name is `[A-Za-z0-9_-]+` with dots allowed after the first byte, so `%i` and `%I` are equal and the name
-  is a safe file name, unit instance and credential part.  Anything else is refused (section 5).
+* An instance name matches `[a-z0-9_-]+`, so `%i` and `%I` are equal and the name is a safe file name, unit instance
+  and credential part.  Anything else is refused with a suggestion that uses a dash (`survival-eu`), both for
+  `--instance NAME` and for a path whose file stem breaks the rule (section 5).
 * `--instance X` is a **path** when `X` has a `/` or ends in `.toml`, else a **name** looked up as `X.toml` in the
   config search path `@cli.app` already uses: `$XDG_CONFIG_HOME/NAME` (`~/.config/NAME`), `<exe>/../etc/NAME`,
   `/etc/NAME`; the first directory that has it wins.
@@ -77,7 +78,7 @@ unknown-variable warnings, unknown keys with "did you mean", errors with the fil
 | files read | the first `NAME.toml` found | the instance file over the `NAME.toml` beside it; without `--instance`, the first `NAME.toml` (a plain run) |
 | precedence | flag > credential > env > file > default | flag > credential > env > **instance file > shared file** > default |
 | credentials | `$CREDENTIALS_DIRECTORY/key`, `NAME.key` | `NAME.I.key` first, then the same two |
-| `--print-config` | `/etc/doorbell/doorbell.toml:4` | `/etc/doorbell/front.toml:4` or `/etc/doorbell/doorbell.toml:2 (shared)` |
+| `--print-config` | `/etc/doorbell/doorbell.toml:4` | `/etc/doorbell/front.toml:4` or `/etc/doorbell/doorbell.toml:2 (shared)`; secrets from `%i.env` or credentials stay `[REDACTED]` (tested) |
 
 `--config` goes away in an `instances` app because `--instance PATH` is the explicit-path form: one flag, one
 variable, one meaning.  A plain run (no `--instance`) of an `instances` app reads `NAME.toml` as a whole config, so a
@@ -142,7 +143,7 @@ in 22-command-lines.md.
 ```toml
 [package.service]
 kind = "notify"
-instances = true           # NAME@.service; no NAME.service
+instances = true           # NAME@.service and NAME.target; no NAME.service
 ```
 
 `lib/systemd/system/tuff@.service`:
@@ -152,7 +153,7 @@ instances = true           # NAME@.service; no NAME.service
 Description=A Minecraft server (Charmi port of Tuff), instance %i
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=|/etc/tuff/%i.toml
+PartOf=tuff.target
 
 [Service]
 Type=notify
@@ -168,15 +169,25 @@ Restart=on-failure
 # sandbox as for NAME.service
 
 [Install]
+WantedBy=tuff.target
+```
+
+`lib/systemd/system/tuff.target` groups the instances (`systemctl restart tuff.target` acts on all of them):
+
+```ini
+[Unit]
+Description=A Minecraft server (Charmi port of Tuff), all instances
+
+[Install]
 WantedBy=multi-user.target
 ```
 
-* **postinst** runs `daemon-reload` and never enables the bare template; it enables nothing.  On an upgrade it runs
-  `systemctl try-restart 'tuff@*.service'`, which restarts every running instance and starts none.
+* **postinst** runs `daemon-reload` and enables nothing: not the template, not `tuff.target`.  On an upgrade it runs
+  `systemctl try-restart tuff.target`, which restarts (through `PartOf=`) every running instance and starts none.
 * **prerm** on removal stops `'tuff@*.service'`; purge leaves `/etc/tuff/*.toml` (conffiles are only the packaged
   `tuff.toml` and `tuff.env`).
-* `ConditionPathExists` skips an instance whose file is gone instead of crash-looping; the program would also refuse
-  it (CF010).  (It is `|` so a fleet's `--instance PATH` drop-in can override `ExecStart` freely.)
+* No `ConditionPathExists`: the program's own CF010 reports a missing instance file (with the directories it
+  searched), which also covers an /opt install whose files are in `<exe>/../etc`.
 * `listen` and `ports` are refused with `instances = true` (one value cannot be every instance's): see section 5.
 * With systemd < 254 (`systemd = 252`), `credentials = ["token"]` becomes
   `LoadCredential=tuff.%i.token:/etc/credstore/tuff.%i.token`.
@@ -239,8 +250,9 @@ error[CF013]: line 5 is not `key = value`
 ```
 
 ```
-error[CF014]: `my world` is not an instance name
-  = help: use letters, digits, `-`, `_` and `.` (not first): `my-world`; or give a path ending in .toml
+error[CF014]: `Survival.EU` is not an instance name
+  = note: an instance name (or an instance file's stem) uses only a-z, 0-9, `-` and `_`
+  = help: use a dash: `survival-eu`
 ```
 
 Compile time (the struct's field, the `@cli.app` token):
@@ -335,26 +347,28 @@ S1 (fixes, small, `optimistic`): CONFIG_EXIT, T07NN + `config_flag`, `toml.entri
 man FILES.  S5: Tuff adopts (in the Tuff repo), by-example page, ergonomics review.  S6 (later): `cli.watch` follows
 both files of an instance.  Order S1 -> S2 -> S3 -> S4 -> S5; S3 and S4 may run in parallel after S2.
 
-## 10. Decisions (reserved D-3578..D-3585)
+## 10. Decisions (docs/decisions/unassigned/g63-*.md, numbered at landing)
 
-* D-3578 the wg-quick@ model: an instance is `/etc/NAME/I.toml`, no registry; `NAME` reserved; shared file from the
+* `g63-instance-model`: the wg-quick@ model: an instance is `/etc/NAME/I.toml`, no registry; `NAME` reserved; shared file from the
   instance file's own directory.
-* D-3579 `@cli.app(instances)` replaces `--config`/`$NAME_CONFIG` with `--instance NAME|PATH`/`$NAME_INSTANCE`.
-* D-3580 precedence flag > credential > env > instance file > shared file > default; lists replace.
-* D-3581 one `NAME_` env prefix for every instance; isolation by per-process `%i.env`.
-* D-3582 `@cli.arg(per_instance)`; CF010..CF014.
-* D-3583 `std.service.dirs` returns None where systemd and XDG say nothing; never creates.
-* D-3584 `[package.service] instances = true`: template only, never enabled, try-restart on upgrade, `listen`/`ports`
+* `g63-instance-flag`: `@cli.app(instances)` replaces `--config`/`$NAME_CONFIG` with `--instance NAME|PATH`/`$NAME_INSTANCE`.
+* `g63-instance-precedence`: precedence flag > credential > env > instance file > shared file > default; lists replace.
+* `g63-instance-env-prefix`: one `NAME_` env prefix for every instance; isolation by per-process `%i.env`.
+* `g63-per-instance`: `@cli.arg(per_instance)`; CF010..CF014.
+* `g63-service-dirs`: `std.service.dirs` returns None where systemd and XDG say nothing; never creates.
+* `g63-package-instances`: `[package.service] instances = true`: template and `NAME.target`, neither enabled, try-restart of the target on upgrade, `listen`/`ports`
   refused, credentials `NAME.I.key`.
-* D-3585 generated-flag clash is T07NN; `@cli.app(config_flag = "..")`; `toml.entries` reports malformed lines.
+* `g63-generated-flag-clash`: generated-flag clash is T07NN; `@cli.app(config_flag = "..")`; `toml.entries` reports malformed lines.
 
 ## 11. Open questions (with the default taken)
 
 1. Ship a plain `NAME.service` next to the template when `instances = true`?  Default: no; a single-instance user
    runs `NAME@main`.  (A `both` value can come later.)
-2. A `NAME.target` so `systemctl restart NAME.target` acts on all instances?  Default: no (try-restart glob covers
-   upgrades; `systemctl restart 'NAME@*'` covers operators).
+2. A `NAME.target` so `systemctl restart NAME.target` acts on all instances?  Answered (Tuff's user, 2026-11-29): yes;
+   each instance has `PartOf=` and `WantedBy=NAME.target`, the package never enables it, upgrades restart through it.
 3. Should `per_instance` imply required on an instance run?  Default: no; Tuff's port rule needs server.properties,
    and `?T` already says optional.  A `required_per_instance` modifier waits for a second adopter.
-4. Instance names with dots (`eu.prod`): allowed, since `%i` keeps them; credentials `NAME.eu.prod.key` then parse
-   ambiguously, so the lookup tries the full instance name only (it never splits on dots).
+4. Instance names with dots (`eu.prod`)?  Answered (Tuff's user, 2026-11-29): no; names match `[a-z0-9_-]+`, and the
+   error suggests a dash (`eu-prod`), for `--instance NAME` and for a path's file stem alike.
+
+Questions 1 and 3 keep their defaults (Tuff's user, 2026-11-29).
