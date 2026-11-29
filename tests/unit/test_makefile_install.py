@@ -30,11 +30,17 @@ class MakefileInstallTests(unittest.TestCase):
             f.write(text)
         return path
 
+    def assertInstalledLink(self, name: str) -> None:
+        """The link points at the versioned copy `<prefix>/share/charmi/<sha>/bin/<name>`."""
+        target = os.readlink(os.path.join(self.bin, name))
+        self.assertTrue(target.startswith(os.path.join(self.prefix, "share", "charmi") + os.sep), target)
+        self.assertTrue(target.endswith(os.sep + os.path.join("bin", name)), target)
+
     def test_install_links_and_uninstall_removes_the_links(self) -> None:
         r = self.make("link-compiler")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for n in ("charmi", "charmc"):
-            self.assertEqual(os.readlink(os.path.join(self.bin, n)), os.path.join(BIN, n))
+            self.assertInstalledLink(n)
         r = self.make("uninstall")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(os.listdir(self.bin), [])
@@ -54,7 +60,7 @@ class MakefileInstallTests(unittest.TestCase):
         os.symlink("/elsewhere/build/bin/charmi", os.path.join(self.bin, "charmi"))
         r = self.make("link-compiler")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(os.readlink(os.path.join(self.bin, "charmi")), os.path.join(BIN, "charmi"))
+        self.assertInstalledLink("charmi")
 
     def test_uninstall_keeps_files_and_foreign_links(self) -> None:
         mine = self.write("charmi", "my own charmi\n")

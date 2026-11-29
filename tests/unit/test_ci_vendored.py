@@ -21,7 +21,7 @@ class VendoredFirstTest(unittest.TestCase):
 
     def test_master_ci_runs_vendored_before_ci_sh(self):
         text = read("tools/master_ci.sh")
-        self.assertLess(text.index(VENDORED), text.index("./ci.sh --no-preflight --bootstrap >"))
+        self.assertLess(text.index(VENDORED), text.index(' bootstrap_run "'))
 
 
 if __name__ == "__main__":
