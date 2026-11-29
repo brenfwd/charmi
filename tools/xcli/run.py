@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import calendar
 import os
 import re
 import subprocess
@@ -147,6 +146,8 @@ HELD_EVENT = re.compile(r"^(\S+) (?:NEEDS-AUTHOR|RED|REVERTED) (\S+) ")
 
 def lane_event(lane: str) -> tuple[float, str] | None:
     """(UTC seconds, line) of the lane's latest NEEDS-AUTHOR/RED event in the queue log, or None."""
+    import calendar  # lazy: `./x st` loads this module and must not pull in datetime
+
     queue = os.environ.get("CHARMI_QUEUE_DIR") or os.path.expanduser("~/.local/share/charmi-coord/queue")
     log = os.path.join(queue, "log")
     found = None
