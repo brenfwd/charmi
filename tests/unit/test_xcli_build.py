@@ -75,6 +75,18 @@ class FmtRoutingTests(unittest.TestCase):
         with self.assertRaisesRegex(build.FmtPathError, r"^x fmt: not a Charmi file or directory: tools/x\.py \(Python is checked by ruff"):
             build.fmt_arguments(["std", "tools/x.py"])
 
+    def test_fmt_rebuilds_a_stale_dev_compiler_first(self):
+        dev = os.path.join(ROOT, "build", "dev", "charmc")
+        env = {k: v for k, v in os.environ.items() if k != "CHARMC"}
+        with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                unittest.mock.patch.object(build, "find_fast_charmc", return_value=dev), \
+                unittest.mock.patch.object(build, "stale_source", return_value=os.path.join(ROOT, "charmc", "src", "main.charmi")), \
+                unittest.mock.patch.object(build, "rebuild_stale_dev") as rebuild, \
+                unittest.mock.patch.object(build, "exec_or_report", return_value=0) as run:
+            build.cmd_fmt(["tests/fmt"])
+        rebuild.assert_called_once()
+        self.assertEqual(run.call_args[0][0][:2], [dev, "fmt"])
+
     def test_cmd_fmt_exits_2_without_running_the_compiler(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
