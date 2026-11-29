@@ -13,13 +13,16 @@
 //   constant the initializer or an evaluation read (`note_const`; with what that constant depended on);
 // * `I` (path, sha256): the import lines of each of those files (a name can resolve elsewhere after an edit);
 // * `E` (path, printed path, sha256): each file `@embed_file` read (`note_embed`); the hit reads it again, so the
-//   build cache's input log and the embedded-file list are what an evaluation makes.
+//   build cache's input log and the embedded-file list are what an evaluation makes;
+// * `D` (printed path, entries): a `@embed_dir` walk: each directory's listing and each file's real path and sha256.
 //
 // Determinism: a stored value names no host address (objects are written in first-seen order, `Enc.objs`) and no
 // span; one that holds a function, a type, a raw pointer, a view, code, or an array whose elements carry source spans
 // (`@compile_error_at(&xs[i])` reads them) is not stored, nor is an evaluation that left a build artifact, a
-// generator output or a `@embed_dir` read (`CtCache.taint`), nor one whose diagnostics point into macro expansions.
+// generator output or a failed `@embed_dir` (`CtCache.taint`), nor one whose diagnostics point into macro expansions.
 
+import build.embed
+import build.inputs
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostic
@@ -48,7 +51,10 @@ import sema.helpers.CtResult
 import sema.helpers.CtVal
 import sema.hir
 import sema.hir.FnId
+import sema.state
 import sema.state.Checker
+import sema.state_env.inst_bind_first
+import sema.state_env.inst_bind_next
 import sema.types
 import sema.types.Ty
 import sema.types_names.write_type
@@ -66,6 +72,12 @@ import support.numfmt
 const DEP_TEXT: u8 = 84  // 'T'
 const DEP_IMPORTS: u8 = 73  // 'I'
 const DEP_EMBED: u8 = 69  // 'E'
+const DEP_DIR: u8 = 68  // 'D'
+
+/// Entries of a `DEP_DIR` record: a directory (printed, real path, listing sha256) or a file (lexical path, printed,
+/// real path, contents sha256).
+const DIR_ENTRY_DIR: u8 = 100  // 'd'
+const DIR_ENTRY_FILE: u8 = 102  // 'f'
 
 /// `CtCache.rec_by_id` ids: the kind in the high word.
 const ID_FN: u64 = 1
@@ -160,6 +172,97 @@ pub fn note_embed(ds: &mut Diagnostics, real: Text, printed: Text, data: Text) A
 /// Something a stored result could not replay happened (`CtCache.taint`).
 pub fn taint(ds: &mut Diagnostics) void { ds.ct.add_taint() }
 
+/// A `@embed_dir` walk's record (`dir_record_*`, then `note_dir_record`): every directory's listing and every
+/// file's real path and contents, checked again on a hit.  Started only while recording.
+pub fn dir_record_start(ds: &Diagnostics, b: &mut List(u8), printed: Text) Abort!bool {
+    if not ds.ct.recording() { return Ok(false) }
+    oom(b.push(DEP_DIR))?
+    put_bytes(b, ds.get_text(printed))?
+    Ok(true)
+}
+
+/// Directory `real` (shown as `printed`) of the walk: its listing.
+pub fn dir_record_dir(
+    ds: &mut Diagnostics,
+    b: &mut List(u8),
+    printed: Text,
+    real: Text,
+) Abort!void {
+    oom(b.push(DIR_ENTRY_DIR))?
+    put_bytes(b, ds.get_text(printed))?
+    put_bytes(b, ds.get_text(real))?
+    defer var path = List(u8).init(ds.alloc())
+    oom(path.extend_from_slice(ds.get_text(real)))?
+    listing_digest(ds, path.as_slice(), b)
+}
+
+/// File `file` (reached as `lexical`) of the walk, holding `data`.
+pub fn dir_record_file(
+    ds: &Diagnostics,
+    b: &mut List(u8),
+    lexical: []u8,
+    file: &embed.Resolved,
+    data: Text,
+) Abort!void {
+    oom(b.push(DIR_ENTRY_FILE))?
+    put_bytes(b, lexical)?
+    put_bytes(b, ds.get_text(file.printed))?
+    put_bytes(b, ds.get_text(file.real))?
+    oom(numfmt.sha256_hex(b, ds.get_text(data), SHA_HEX))
+}
+
+pub fn note_dir_record(ds: &mut Diagnostics, b: []u8) Abort!void {
+    let r = ds.ct.intern(b, None)?
+    oom(ds.ct.note(r))
+}
+
+/// The sha256 (hex) of directory `real`'s listing; an unlistable directory digests its error code.
+fn listing_digest(ds: &mut Diagnostics, real: []u8, out: &mut List(u8)) Abort!void {
+    defer var names = List(u8).init(ds.alloc())
+    let ec = inputs.list_dir_sys(ds, real, &mut names)?
+    oom(put_u32(&mut names, u32.try_from(ec) ?? 0xffffffff))?
+    oom(numfmt.sha256_hex(out, names.as_slice(), SHA_HEX))
+}
+
+/// Whether the entries of a `DEP_DIR` record from `at` still hold; each is a build input again, as on a miss.
+fn verify_dir(ck: &mut Checker, rec: []u8, at: usize) Abort!bool {
+    var i = at
+    while i < rec.len {
+        let tag = byte(rec, i)
+        i +%= 1
+        if tag == DIR_ENTRY_DIR {
+            let printed = take_bytes(rec, &mut i) ?? return Ok(false)
+            let real = take_bytes(rec, &mut i) ?? return Ok(false)
+            let want = rec.slice(i, i +% SHA_HEX) ?? return Ok(false)
+            i +%= SHA_HEX
+            defer var got = List(u8).init(ck.ds.alloc())
+            listing_digest(&mut ck.ds, real, &mut got)?
+            if not mem.eql(got.as_slice(), want) { return Ok(false) }
+            let pt = ck.ds.text(printed)?
+            let rt = ck.ds.text(real)?
+            embed_check.note_embedded(ck, pt, rt, 0)?
+        } else if tag == DIR_ENTRY_FILE {
+            let lexical = take_bytes(rec, &mut i) ?? return Ok(false)
+            let printed = take_bytes(rec, &mut i) ?? return Ok(false)
+            let real = take_bytes(rec, &mut i) ?? return Ok(false)
+            let want = rec.slice(i, i +% SHA_HEX) ?? return Ok(false)
+            i +%= SHA_HEX
+            defer var now = List(u8).init(ck.ds.alloc())
+            if not inputs.realpath(&mut ck.ds, lexical, &mut now) or
+                not mem.eql(now.as_slice(), real) {
+                return Ok(false)
+            }
+            let pt = ck.ds.text(printed)?
+            let rt = ck.ds.text(real)?
+            let data = embed_check.read_again(ck, rt, pt)? ?? return Ok(false)
+            if not digest_is(&ck.ds, ck.ds.get_text(data), want)? { return Ok(false) }
+        } else {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
 fn embed_record(
     ds: &Diagnostics,
     b: &mut List(u8),
@@ -232,8 +335,9 @@ fn byte(s: []u8, i: usize) u8 { *(s.get(i) ?? &0u8) }
 // ---------------------------------------------------------------------------
 // The record of one constant's initializer
 
-/// Whether the initializer at `vspan` may use the cache: a plain top-level constant evaluated for real.
-fn eligible(ck: &Checker, vspan: Span, errors_before: u32) bool {
+/// Whether the initializer at `vspan` may use the cache: a plain top-level constant (or `comptime` block, `block`,
+/// whose `return` the caller allows) evaluated for real.
+fn eligible(ck: &Checker, vspan: Span, errors_before: u32, block: bool) bool {
     ck.ds.ct.on and
         ck.ds.ct.recording() and
         vspan.expansion == ids.NONE and
@@ -241,7 +345,8 @@ fn eligible(ck: &Checker, vspan: Span, errors_before: u32) bool {
         ck.v.defn_checks == 0 and
         ck.v.prechecking == 0 and
         ck.v.quota_state == ids.NONE and
-        ck.v.ct_return_ty.is_none() and
+        (block or ck.v.ct_return_ty.is_none()) and
+        ck.v.ct_runs == 0 and
         ck.ds.artefact_depth == 0 and
         ck.ds.precheck_depth == 0 and
         ck.ds.trial_depth == 0 and
@@ -250,10 +355,11 @@ fn eligible(ck: &Checker, vspan: Span, errors_before: u32) bool {
 }
 
 /// The record key of the initializer at `vspan` of type `ty` (64 hex digits).
-fn key_of(ck: &Checker, vspan: Span, ty: TypeId, out: &mut List(u8)) Abort!void {
+fn key_of(ck: &Checker, vspan: Span, ty: TypeId, extra: []u8, out: &mut List(u8)) Abort!void {
     defer var w = List(u8).init(ck.ds.alloc())
     let text = file_text(&ck.ds, vspan.file)
     word(&mut w, "const")?
+    word(&mut w, extra)?
     word(&mut w, ck.ds.file_path(vspan.file))?
     oom(put_u32(&mut w, vspan.start))?
     oom(put_u32(&mut w, vspan.end))?
@@ -280,15 +386,94 @@ pub fn finish(
     vspan: Span,
     label: Text,
 ) Abort!CtResult {
-    if not eligible(ck, vspan, errors_before) {
+    if not eligible(ck, vspan, errors_before, false) {
         return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
     }
+    finish_keyed(ck, h, first, errors_before, vspan, label, "")
+}
+
+/// Opens the window of a `comptime` block before its body is checked (the constants it names are read then);
+/// `close_block` ends it.  False: the cache is off.
+pub fn open_block(ds: &mut Diagnostics) Abort!bool { open_const(ds) }
+
+pub fn close_block(ds: &mut Diagnostics, opened: bool) Abort!void {
+    if opened { oom(ds.ct.close())? }
+    Ok()
+}
+
+/// `finish` of the `comptime` block `h` at `vspan` in the body of function (or instance) `sym`: the key adds the
+/// instance's comptime bindings, and the enclosing declaration's text is a dependency.  A block that `return`s is not
+/// stored.
+pub fn finish_block(
+    ck: &mut Checker,
+    sym: ?SymId,
+    h: hir.ExprId,
+    first: u32,
+    errors_before: u32,
+    vspan: Span,
+    label: Text,
+) Abort!CtResult {
+    let s = sym ?? return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    if not eligible(ck, vspan, errors_before, true) {
+        return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    }
+    defer var extra = List(u8).init(ck.ds.alloc())
+    if not binds_key(ck, s, &mut extra)? {
+        return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    }
+    let x = *(ck.res.sym(s)
+        ?? return helpers.finish_comptime(ck, h, first, errors_before, vspan, label))
+    let decl = ck.ast.span(x.decl)
+        ?? return helpers.finish_comptime(ck, h, first, errors_before, vspan, label)
+    note_span(&mut ck.ds, decl, None)?
+    finish_keyed(ck, h, first, errors_before, vspan, label, extra.as_slice())
+}
+
+/// Writes instance `sym`'s comptime bindings (name, then the type or the value); false when one cannot be written.
+fn binds_key(ck: &mut Checker, sym: SymId, out: &mut List(u8)) Abort!bool {
+    oom(out.extend_from_slice("block"))?
+    var i = inst_bind_first(ck, sym)
+    while i != ids.NONE {
+        let ib = *(ck.insts.inst_binds.get(i as usize) ?? return Ok(false))
+        i = inst_bind_next(ck, i)
+        oom(out.push(0))?
+        put_bytes(out, ck.ds.get_text(ib.name))?
+        write_type(&ck.ts, ib.cv.ty, out)?
+        oom(out.push(ib.cv.kind))?
+        match ib.cv.value {
+            CtVal.Type(t) => write_type(&ck.ts, t, out)?,
+            CtVal.V(v) => {
+                var objs = List(ObjId).init(ck.ds.alloc())
+                let r = encode_value(ck, &mut objs, v, ib.cv.ty, out)
+                objs.deinit()
+                if not r? { return Ok(false) }
+            },
+            CtVal.None => return Ok(false),
+        }
+    }
+    // A NUL inside the key's `extra` word would end it early: the bindings are hashed into it.
+    defer var hex = List(u8).init(ck.ds.alloc())
+    oom(numfmt.sha256_hex(&mut hex, out.as_slice(), SHA_HEX))?
+    out.clear()
+    oom(out.extend_from_slice(hex.as_slice()))?
+    Ok(true)
+}
+
+fn finish_keyed(
+    ck: &mut Checker,
+    h: hir.ExprId,
+    first: u32,
+    errors_before: u32,
+    vspan: Span,
+    label: Text,
+    extra: []u8,
+) Abort!CtResult {
     let ty = match ck.hir.expr(h) {
         Some(x) => x.ty,
         None => return helpers.finish_comptime(ck, h, first, errors_before, vspan, label),
     }
     defer var key = List(u8).init(ck.ds.alloc())
-    key_of(ck, vspan, ty, &mut key)?
+    key_of(ck, vspan, ty, extra, &mut key)?
     if hit(ck, key.as_slice(), ty, vspan)? is Some(res) { return Ok(res) }
     let mark = ck.ds.len()
     let inner0 = ck.ds.ct.inner_reports
@@ -297,7 +482,8 @@ pub fn finish(
     defer var payload = List(u8).init(ck.ds.alloc())
     let clean = not ck.ds.ct.tainted() and
         side_effects(ck) == side0 and
-        ck.ds.ct.inner_reports == inner0
+        ck.ds.ct.inner_reports == inner0 and
+        ck.v.ct_returned == state.CT_NOT_RETURNED
     if clean and
         encode_record(ck, mark, &res, &mut payload)? and
         payload.len() <= ctcache.MAX_PAYLOAD {
@@ -310,13 +496,14 @@ pub fn finish(
 }
 
 /// What an evaluation may leave besides its value and diagnostics: a stored result could not replay a change.
-fn side_effects(ck: &Checker) (usize, usize, usize, usize, usize, usize) {
+/// Not `ctr.fn_unsafe`: the `unsafe` blocks of a function body the evaluation checked (a `for` loop's desugaring)
+/// are the body's, made again when a run-time use checks it.
+fn side_effects(ck: &Checker) (usize, usize, usize, usize, usize) {
     (
         ck.ds.artifacts.len(),
         ck.ds.gen_outputs.len(),
         ck.ctr.reflect_uses.len(),
         ck.ctr.const_unsafe.len(),
-        ck.ctr.fn_unsafe.len(),
         ck.ctr.annotations.len(),
     )
 }
@@ -421,6 +608,7 @@ fn verify_record(ck: &mut Checker, rec: []u8) Abort!bool {
             let data = embed_check.read_again(ck, real_t, printed_t)? ?? return Ok(false)
             digest_is(&ck.ds, ck.ds.get_text(data), want)
         },
+        DEP_DIR => verify_dir(ck, rec, at),
         _ => Ok(false),
     }
 }

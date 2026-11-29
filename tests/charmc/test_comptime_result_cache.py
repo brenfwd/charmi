@@ -134,6 +134,78 @@ class ComptimeResultCacheTest(CharmiTest):
         self.maxDiff = None
         self.assertEqual(warm_out, cold_out)
 
+    def warm_std(self) -> None:
+        """Stores the standard library's constants, so the next check's `ct_evals` counts the program's only."""
+        self.check(self.write("pub fn main() void {}\n"))
+
+    def test_block_and_instances_evaluate_nothing_warm(self) -> None:
+        self.warm_std()
+        src = self.write(BLOCK_PROGRAM.replace("STEP_K", "1"))
+        cold, _ = self.check(src)
+        # main's block and the two instances' blocks of `scaled`.
+        self.assertEqual(cold["ct_evals"], 3, cold)
+        warm, _ = self.check(src)
+        self.assertEqual(warm["ct_evals"], 0, warm)
+        self.assertGreaterEqual(warm["ct_hits"], 3, warm)
+
+    def test_block_reaching_an_edited_fn_misses(self) -> None:
+        self.warm_std()
+        src = self.write(BLOCK_PROGRAM.replace("STEP_K", "1"))
+        self.check(src)
+        self.write(BLOCK_PROGRAM.replace("STEP_K", "2"))
+        edited, _ = self.check(src)
+        # Only main's block enters `step`.
+        self.assertEqual(edited["ct_evals"], 1, edited)
+        self.assertGreaterEqual(edited["ct_hits"], 2, edited)
+
+    def test_embed_dir_hits_until_a_file_changes(self) -> None:
+        assets = os.path.join(self.work, "assets")
+        os.makedirs(assets, exist_ok=True)
+        with open(os.path.join(assets, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("one")
+        self.warm_std()
+        src = self.write(EMBED_DIR_PROGRAM)
+        cold, _ = self.check(src)
+        # `ASSETS`, main's block and the constants of `std.embed`.
+        self.assertGreaterEqual(cold["ct_evals"], 2, cold)
+        warm, _ = self.check(src)
+        self.assertEqual(warm["ct_evals"], 0, warm)
+        self.assertGreaterEqual(warm["ct_hits"], 1, warm)
+        with open(os.path.join(assets, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("two!")
+        edited, _ = self.check(src)
+        self.assertEqual(edited["ct_evals"], 2, edited)
+        with open(os.path.join(assets, "b.txt"), "w", encoding="utf-8") as f:
+            f.write("added")
+        added, _ = self.check(src)
+        self.assertEqual(added["ct_evals"], 2, added)
+
+
+# `main`'s block enters `step`; `scaled`'s block is evaluated once per instance (its comptime binding in the key).
+BLOCK_PROGRAM = """fn step(i: u32) u32 { i *% 7 +% STEP_K }
+
+fn scaled(comptime n: u32) u32 { comptime { n * 3 } }
+
+pub fn main() void {
+    let t = comptime {
+        var s: u32 = 0
+        for i in 0..64 { s +%= step(i as u32) }
+        s
+    }
+    let _ = t
+    let _ = scaled(2)
+    let _ = scaled(5)
+}
+"""
+
+EMBED_DIR_PROGRAM = """const ASSETS = @embed_dir("assets")
+
+pub fn main() void {
+    let n = comptime { ASSETS.len() +% (ASSETS.get("a.txt") ?? "").len }
+    let _ = n
+}
+"""
+
 
 if __name__ == "__main__":
     unittest.main()
