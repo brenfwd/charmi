@@ -150,6 +150,7 @@ def lane_event(lane: str) -> tuple[float, str] | None:
 
     queue = os.environ.get("CHARMI_QUEUE_DIR") or os.path.expanduser("~/.local/share/charmi-coord/queue")
     log = os.path.join(queue, "log")
+    import calendar  # lazy: `./x st` must not import it (tests/unit/test_xcli_startup.py)
     found = None
     for line in read_lines(log) if os.path.isfile(log) else []:
         m = HELD_EVENT.match(line)
