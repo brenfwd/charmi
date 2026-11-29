@@ -147,7 +147,7 @@ class LimitTests(EmbedDirCase):
                 f.truncate(n * 1024 * 1024)
         proc = self.check(COUNT % "")
         self.assertIn("error[I0102]", proc.stderr)
-        self.assertIn("together, more than charmc can hold of embedded files in one compilation", proc.stderr)
+        self.assertIn("together, more than one compilation holds", proc.stderr)
         self.assertIn("`f1.bin` (3000 MiB)", proc.stderr)
 
     def test_one_file_past_the_text_pool_is_i0102(self):
