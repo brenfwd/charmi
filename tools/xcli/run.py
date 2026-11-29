@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import os
 import re
 import subprocess
@@ -140,6 +141,22 @@ def print_stage_selection(lines: list[str], stages: list[Stage], args: argparse.
             print(f"-- {s.name}: no failure block matches {args.k}")
 
 
+FAST_RUN_SECONDS = 1800  # a fast lane's run (preflight, spot checks) ends at its event; its logs are at most this old
+HELD_EVENT = re.compile(r"^(\S+) (?:NEEDS-AUTHOR|RED|REVERTED) (\S+) ")
+
+
+def lane_event(lane: str) -> tuple[float, str] | None:
+    """(UTC seconds, line) of the lane's latest NEEDS-AUTHOR/RED event in the queue log, or None."""
+    queue = os.environ.get("CHARMI_QUEUE_DIR") or os.path.expanduser("~/.local/share/charmi-coord/queue")
+    log = os.path.join(queue, "log")
+    found = None
+    for line in read_lines(log) if os.path.isfile(log) else []:
+        m = HELD_EVENT.match(line)
+        if m and m.group(2) == lane:
+            found = (calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%SZ")), line)
+    return found
+
+
 def cmd_why(args: argparse.Namespace) -> int:
     """Why a gate failed: the verdict lines, the stages that did not pass, and the distinct failure lines."""
     lane = args.lane or re.sub(r"^charmi-", "", os.path.basename(os.getcwd()))
@@ -148,7 +165,14 @@ def cmd_why(args: argparse.Namespace) -> int:
     # The fast lane's logs (preflight, spot checks, quick tier of the lane checked last) are one shared directory
     # `queue-fast`: `why queue` shows them with the batch's, a lane without gate logs of its own gets them.
     fast = os.path.join(base, "queue-fast")
-    log_dirs = [d for d in (own, fast) if os.path.isdir(d) and (d == own or lane == "queue" or not os.path.isdir(own))]
+    # The shared logs belong to whichever lane ran last: a lane gets only those written during its own run, which
+    # ended at its latest event (shown first); with no such logs the event line is the answer.
+    event = None if lane == "queue" else lane_event(lane)
+    if event:
+        print(f"event: {shorten(event[1])}")
+    log_dirs = [d for d in (own, fast) if os.path.isdir(d) and (d == own or lane == "queue" or event)]
+    if not log_dirs and event:
+        return 0
     if not log_dirs:
         sys.exit(f"x why: no gate logs in {own} (pass a lane name or a log directory)")
     # The train runner keeps the logs of a red stage in red-SHA/ and those of each eviction probe in probe-N/: oldest
@@ -162,6 +186,10 @@ def cmd_why(args: argparse.Namespace) -> int:
             folder = os.path.join(log_dir, sub)
             found += [(shown + os.path.join(sub, n), os.path.join(folder, n))
                       for n in os.listdir(folder) if n.endswith((".out", ".log"))]
+    if event and own != fast:
+        ends = event[0]
+        found = [f for f in found if not f[0].startswith("queue-fast/")
+                 or ends - FAST_RUN_SECONDS <= os.path.getmtime(f[1]) <= ends + 60]
     found.sort(key=lambda f: os.path.getmtime(f[1]))
     log_dir = " + ".join(log_dirs)
     print(f"== {log_dir} ({len(found)} logs, oldest first; only logs with a failure are shown)")
