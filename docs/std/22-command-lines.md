@@ -230,7 +230,7 @@ pub fn main(env: Env) !void {
   for a program with a setting called `config`.  A field whose flag is a generated one (`--config`, `--print-config`,
   `--help`) is a compile error at the field that says so.
 * **Malformed lines.**  A line of the file that is not `key = value` (`port 25566`, a `[table` without `]`) is
-  `error[CF013]` at its line with the fix (`write `port = 25566``), status 78, never skipped.
+  `error[CF013]` at its line with the fix as help (write `port = 25566`), status 78, never skipped.
 * **Per field**: `no_file` (a flag and variable, never a key: `--check`), `no_flag` (the file and the environment
   only: a long policy), `no_env` (no variable), `secret`, `non_empty` (rejects `""` with "must not be empty").
   Write boolean modifiers bare before keyword arguments (`@cli.arg("..", non_empty, default = "x")`) or named

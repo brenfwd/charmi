@@ -283,7 +283,7 @@ error[CF014]: `Survival.EU` is not an instance name
 Compile time (the struct's field, the `@cli.app` token):
 
 ```
-error[T07NN]: field `config` takes the flag `--config` that @cli.app adds to name the config file
+error[C0005]: field `config` takes the flag `--config` that @cli.app adds to name the config file
  --> src/main.charmi:12:9
    |
 12 |     pub config: ?[]u8,
@@ -292,7 +292,8 @@ error[T07NN]: field `config` takes the flag `--config` that @cli.app adds to nam
    = note: with `@cli.app(instances)` there is no --config; the file is `--instance PATH`
 ```
 
-The same check covers every generated name: `help`, `print-config`, `instance`, `config`, `version`.  The
+The same check covers every generated name: `help`, `print-config`, `config` (and `instance` from S2; std.cli
+generates no `--version`).  The
 `config_flag = ".."` option renames the flag and its variable (`NAME_CONFIG_FILE`).
 
 Packager (in the `charmi package` format, at the manifest key):
@@ -307,7 +308,7 @@ error: `listen` cannot be packaged with `instances = true`: each instance listen
 
 | Gap | Resolution | Slice |
 |---|---|---|
-| a field `config` is silently taken by `--config` | T07NN (the next free T07 code, assigned in S1) with help; `@cli.app(config_flag = "..")`; gone under `instances` | S1 |
+| a field `config` is silently taken by `--config` | C0005 at the field (std.cli's `@compile_error_at`, as every other `@cli` misuse) with help; `@cli.app(config_flag = "..")`; gone under `instances` | S1 |
 | `cli.CONFIG_EXIT` documented, not exported | `pub const CONFIG_EXIT: u8 = 78` in std.cli, used by app.charmi's exits | S1 |
 | `toml.entries` skips malformed lines | `Entries.next()` stops at a line it cannot read; `it.malformed() ?toml.Malformed` (line, column, text, reason) after the loop, as a scanner's `err()`; `@cli.app` reports it as CF013 | S1 |
 | a `cli.parse` entry for an instance or an explicit path keeping credentials, warnings, snippets | `@cli.app(instances)` in `cli.parse`; `cli.parse_files` for given layers | S2 |
@@ -367,7 +368,7 @@ file setting `port`, `state-dir` or `world` is now CF012 at its line instead of 
 
 ## 9. Slices
 
-S1 (fixes, small, `optimistic`): CONFIG_EXIT, T07NN + `config_flag`, `toml.entries` malformed lines.  S2 (gated): `@cli.app(instances)`, `per_instance`, `parse_files`, credentials, `--print-config`.  S3:
+S1 (fixes, small): CONFIG_EXIT, the C0005 clash + `config_flag`, `toml.entries` malformed lines.  S2 (gated): `@cli.app(instances)`, `per_instance`, `parse_files`, credentials, `--print-config`.  S3:
 `std.service.dirs`, `app.dirs()`.  S4 (charmc tools): `[package.service] instances = true`, postinst/prerm, OCI env,
 man FILES.  S5: Tuff adopts (in the Tuff repo), by-example page, ergonomics review.  S6 (later): `cli.watch` follows
 both files of an instance.  S7: launchd backend (plists, macOS roots, `NAME service` on macOS).  S8: Windows SCM
