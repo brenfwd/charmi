@@ -40,7 +40,8 @@ const W_PAD: usize = 12
 const OFF_CHECKSUM: usize = 148
 const OFF_TYPE: usize = 156
 const OFF_PREFIX: usize = 345
-const NO_ITEM: usize = 18446744073709551615
+pub const NO_ITEM: usize = 18446744073709551615
+const SUM_NAME_AT: usize = 66  // 64 hex digits and two spaces
 
 fn byte_at(s: []u8, i: usize) u8 {
     match s.get(i) {
@@ -314,7 +315,7 @@ fn bytes_less(a: []u8, b: []u8) bool {
 }
 
 // A tar entry: its path in the writer's arena, and the staged file (`NO_ITEM`: a directory).
-const Entry = struct { path_at: usize, path_len: usize, item: usize }
+pub const Entry = struct { pub path_at: usize, pub path_len: usize, pub item: usize }
 
 // Whether `entries` already holds the directory `dir`.
 fn has_dir(entries: &List(Entry), arena: []u8, dir: []u8) bool {
@@ -328,12 +329,18 @@ fn has_dir(entries: &List(Entry), arena: []u8, dir: []u8) bool {
 
 // Adds to `entries` each parent directory (ending in `/`) of the path at `at..at + len` of `arena` that it does
 // not hold yet.  False: a parent directory path cannot be written in a ustar header.
-fn add_parents(entries: &mut List(Entry), arena: &mut List(u8), at: usize, len: usize) Abort!bool {
+fn add_parents(
+    entries: &mut List(Entry),
+    arena: &mut List(u8),
+    at: usize,
+    len: usize,
+    ustar: bool,
+) Abort!bool {
     for i in 0..len {
         if byte_at(arena.as_slice(), at +% i) != SLASH { continue }
         defer var dir = List(u8).init(arena.alloc)
         dir.extend_from_slice(part(arena.as_slice(), at, at +% i +% 1))?
-        if not splits(dir.as_slice()) { return Ok(false) }
+        if ustar and not splits(dir.as_slice()) { return Ok(false) }
         if has_dir(entries, arena.as_slice(), dir.as_slice()) { continue }
         let start = arena.len()
         arena.extend_from_slice(dir.as_slice())?
@@ -353,31 +360,10 @@ pub fn write_tar(
     mtime: u64,
     out: &mut List(u8),
 ) Abort!bool {
-    let top_ok = mem.eql(top, ".") or
-        (is_clean_path(top) and mem.index_of(u8, top, SLASH).is_none())
-    if not top_ok { return Ok(false) }
     defer var entries = List(Entry).init(alloc)
     defer var arena = List(u8).init(alloc)
-    var idx: usize = 0
-    for it in files.items.iter() {
-        let start = arena.len()
-        arena.extend_from_slice(top)?
-        arena.push(SLASH)?
-        arena.extend_from_slice(files.path_of(it))?
-        let len = arena.len() -% start
-        // `put` checked the path alone; the top directory makes it longer
-        if not splits(part(arena.as_slice(), start, start +% len)) { return Ok(false) }
-        entries.push(Entry { path_at: start, path_len: len, item: idx })?
-        if not add_parents(&mut entries, &mut arena, start, len)? { return Ok(false) }
-        idx +%= 1
-    }
+    if not lay_out(top, files, true, &mut entries, &mut arena)? { return Ok(false) }
     let paths = arena.as_slice()
-    entries.sort_with(fn |paths| (a, b) {
-        bytes_less(
-            part(paths, a.path_at, a.path_at +% a.path_len),
-            part(paths, b.path_at, b.path_at +% b.path_len),
-        )
-    })?
     for e in entries.iter() {
         let path = part(paths, e.path_at, e.path_at +% e.path_len)
         match files.items.get(e.item) {
@@ -395,6 +381,46 @@ pub fn write_tar(
         }
     }
     out.push_n(2 * BLOCK, 0)?
+    Ok(true)
+}
+
+/// The entry path of `e` in the `arena` that `lay_out` filled.
+pub fn entry_path(arena: []u8, e: &Entry) []u8 { part(arena, e.path_at, e.path_at +% e.path_len) }
+
+/// Fills `entries` (sorted bytewise by path, a directory before its contents, every parent directory listed
+/// once, paths below `top`) and their paths in `arena`; an entry's `item` indexes `files.items` (`NO_ITEM`: a
+/// directory).  `ustar`: refuse paths a ustar header cannot hold.  False: `top` is not one clean name, or a
+/// path is refused.
+pub fn lay_out(
+    top: []u8,
+    files: &Staging,
+    ustar: bool,
+    entries: &mut List(Entry),
+    arena: &mut List(u8),
+) Abort!bool {
+    let top_ok = mem.eql(top, ".") or
+        (is_clean_path(top) and mem.index_of(u8, top, SLASH).is_none())
+    if not top_ok { return Ok(false) }
+    var idx: usize = 0
+    for it in files.items.iter() {
+        let start = arena.len()
+        arena.extend_from_slice(top)?
+        arena.push(SLASH)?
+        arena.extend_from_slice(files.path_of(it))?
+        let len = arena.len() -% start
+        // `put` checked the path alone; the top directory makes it longer
+        if ustar and not splits(part(arena.as_slice(), start, start +% len)) { return Ok(false) }
+        entries.push(Entry { path_at: start, path_len: len, item: idx })?
+        if not add_parents(entries, arena, start, len, ustar)? { return Ok(false) }
+        idx +%= 1
+    }
+    let paths = arena.as_slice()
+    entries.sort_with(fn |paths| (a, b) {
+        bytes_less(
+            part(paths, a.path_at, a.path_at +% a.path_len),
+            part(paths, b.path_at, b.path_at +% b.path_len),
+        )
+    })?
     Ok(true)
 }
 
@@ -611,6 +637,60 @@ pub fn checksum_line(data: []u8, name: []u8, out: &mut List(u8)) Abort!void {
 }
 
 // --- tests ---
+
+// The name of a `SHA256SUMS` line (`HEX  NAME`).
+fn sums_name(line: []u8) []u8 { part(line, SUM_NAME_AT, line.len) }
+
+fn sums_line_less(a: []u8, b: []u8) bool { bytes_less(sums_name(a), sums_name(b)) }
+
+// The `HEX  NAME` lines of `text`.
+fn sums_lines(text: []u8, out: &mut List([]u8)) Abort!void {
+    var start: usize = 0
+    for i in 0..text.len {
+        if byte_at(text, i) != 10 { continue }
+        let line = part(text, start, i)
+        start = i +% 1
+        if line.len > SUM_NAME_AT { out.push(line)? }
+    }
+    Ok()
+}
+
+/// The hex digest `text` (a `SHA256SUMS` file) lists for `name`.
+pub fn sums_digest_of(alloc: mem.Allocator, text: []u8, name: []u8) Abort!?[]u8 {
+    defer var lines = List([]u8).init(alloc)
+    sums_lines(text, &mut lines)?
+    for l in lines.iter() {
+        if mem.eql(sums_name(*l), name) { return Ok(Some(part(*l, 0, SUM_NAME_AT -% 2))) }
+    }
+    Ok(None)
+}
+
+/// The `SHA256SUMS` text of `existing` updated with `fresh`: a name in both takes `fresh`'s line, lines sorted
+/// by name, each ending in a newline.
+pub fn merge_sums(
+    alloc: mem.Allocator,
+    existing: []u8,
+    fresh: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    defer var lines = List([]u8).init(alloc)
+    defer var old = List([]u8).init(alloc)
+    sums_lines(fresh, &mut lines)?
+    sums_lines(existing, &mut old)?
+    for line in old.iter() {
+        var replaced = false
+        for l in lines.iter() {
+            if mem.eql(sums_name(*l), sums_name(*line)) { replaced = true }
+        }
+        if not replaced { lines.push(*line)? }
+    }
+    lines.sort_with(fn (a, b) { sums_line_less(*a, *b) })?
+    for line in lines.iter() {
+        out.extend_from_slice(*line)?
+        out.push(10)?
+    }
+    Ok()
+}
 
 fn staged(alloc: mem.Allocator) Abort!Staging {
     errdefer var s = Staging.init(alloc)
@@ -839,6 +919,23 @@ test "hook placeholders and shared-library names" (alloc: mem.Allocator) {
     testing.expect_eq([]u8, "sign bin/x for aarch64-macos {other} {", out.as_slice())?
     testing.expect(is_shared_library_name("libx.so") and is_shared_library_name("libx.so.1.2"))?
     testing.expect(is_shared_library_name("libx.dylib") and not is_shared_library_name("solo.txt"))?
+}
+
+test "merge_sums: fresh lines replace, the rest stay, sorted by name" (alloc: mem.Allocator) {
+    let h1 = "1111111111111111111111111111111111111111111111111111111111111111"
+    let h2 = "2222222222222222222222222222222222222222222222222222222222222222"
+    let h3 = "3333333333333333333333333333333333333333333333333333333333333333"
+    defer var old = List(u8).init(alloc)
+    for s in [h1, "  b.zip\n", h2, "  a.tar.gz\n"] { old.extend_from_slice(s)? }
+    defer var fresh = List(u8).init(alloc)
+    for s in [h3, "  b.zip\n", h3, "  c.zip\n"] { fresh.extend_from_slice(s)? }
+    defer var out = List(u8).init(alloc)
+    merge_sums(alloc, old.as_slice(), fresh.as_slice(), &mut out)?
+    defer var want = List(u8).init(alloc)
+    for s in [h2, "  a.tar.gz\n", h3, "  b.zip\n", h3, "  c.zip\n"] { want.extend_from_slice(s)? }
+    testing.expect_eq([]u8, want.as_slice(), out.as_slice())?
+    testing.expect_eq([]u8, h3, sums_digest_of(alloc, out.as_slice(), "c.zip")? ?? "")?
+    testing.expect(sums_digest_of(alloc, out.as_slice(), "d.zip")?.is_none())?
 }
 
 test "checksum line" (alloc: mem.Allocator) {

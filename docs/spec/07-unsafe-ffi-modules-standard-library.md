@@ -186,7 +186,7 @@ port of `[package.service] listen`, has a healthcheck when the man page lists `-
 `NAME.rb` for your tap: one `url` (`[package.dist] url`, with `{version}` and `{archive}`) and the sha256 of the tarball
 for each macOS and Linux target (aarch64, x86_64), `bin.install`, man pages and completions, and `service do` for
 `[package.service]`; with `instances = true` it has no `service do` and its caveats say to run
-`NAME service install --instance I`.  A format not written yet (rpm) is an error with help.  Signing runs after checksums: `--sign KEYFILE` (or `[package.dist] sign-key`, with optional
+`NAME service install --instance I`.  `--format zip` writes `NAME-VERSION-TARGET.zip` beside each tarball: the same tree, reproducible (fixed DOS time, deflate level 9, sorted entries, Unix modes in the attributes, UTF-8 names).  `SHA256SUMS.unsigned` lists the `.tar.gz` and `.zip` as they were before any hook touched them; `charmi package verify FILE --reproduce` rebuilds FILE from the source tree with no hook (`--unsigned`) and compares it byte for byte (a signed FILE by its digest in `SHA256SUMS.unsigned`).  A format not written yet (tar.zst) is an error with help.  Signing runs after checksums: `--sign KEYFILE` (or `[package.dist] sign-key`, with optional
 `--passphrase-file FILE` / `sign-passphrase-file`, else a stdin prompt) signs each archive and `SHA256SUMS` with
 minisign-format Ed25519 (`.minisig`, prehashed with BLAKE2b-512; every primitive from `std.crypto`); `charmi package
 keygen` creates a 0600 scrypt-encrypted (or `--no-passphrase`) key pair and `charmi package verify FILE` verifies a
