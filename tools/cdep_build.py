@@ -15,6 +15,7 @@ The compiler never runs this.  The entry's table says what to compile (paths rel
     sources   C files (globs); `local_sources`: files of this repository (a shim), compiled after them
     include   -I directories (default: the tree's root); `headers`: copied to the entry, and bindgen's input
     defines   -D words; `cflags`: other compile flags (`-O2 -fPIC` always come first)
+    prelude   a file of this repository included before every source (`-include`; part of the recipe hash)
     targets   which of `linux`, `macos`, `wasm32` it builds for (default: all three)
     std       the raw bindings module `std.<std>` (`bind`); `confine`: the only paths that may import it
     patches   patch directories applied to the fetched tree first (tools/dep_patches.py; part of the recipe hash)
@@ -92,6 +93,7 @@ class Lib:
         self.headers: list[str] = list(pin.get("headers", []))
         self.defines: list[str] = list(pin.get("defines", []))
         self.cflags: list[str] = list(pin.get("cflags", []))
+        self.prelude: str = pin.get("prelude", "")
         self.targets: list[str] = list(pin.get("targets", OS_TARGETS))
         self.std: str = pin.get("std", "")
         self.confine: list[str] = list(pin.get("confine", []))
@@ -104,7 +106,8 @@ class Lib:
 
     def flags(self) -> list[str]:
         """The compile options, in order (a recipe input)."""
-        return list(BASE_FLAGS) + ["-D" + d for d in self.defines] + self.cflags
+        prelude = ["-include", os.path.join(ROOT, self.prelude)] if self.prelude else []
+        return list(BASE_FLAGS) + ["-D" + d for d in self.defines] + prelude + self.cflags
 
     def builds_for(self, target: str) -> bool:
         """Whether ``target`` (an architecture, ``host`` or ``wasm32``) is one of the entry's ``targets``."""
@@ -141,7 +144,7 @@ def recipe_hash(lib: Lib, target: str, libc_recipe: str, clang_version: str) -> 
     text = lib.version + "\n" + lib.pin["sha256"] + "\n" + target + "\n" + "\n".join(lib.flags()) + "\n"
     text += " ".join(size_words(target)) + "\n"
     text += "\n".join(lib.sources + lib.include + lib.headers) + "\n"
-    text += "".join(p + " " + file_hash(os.path.join(ROOT, p)) + "\n" for p in lib.local_sources)
+    text += "".join(p + " " + file_hash(os.path.join(ROOT, p)) + "\n" for p in lib.local_sources + ([lib.prelude] if lib.prelude else []))
     text += clang_version + "\nlibc " + libc_recipe + "\n"
     patches = dep_patches.files(lib.pin)
     if patches:  # only then, so an entry without patches keeps its key
