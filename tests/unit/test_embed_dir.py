@@ -140,19 +140,20 @@ class OptionTests(EmbedDirCase):
 
 class LimitTests(EmbedDirCase):
     def test_the_total_limit_names_the_largest_files(self):
-        for i, n in enumerate((20, 30, 10, 16)):  # sparse: nothing is read before the size check
+        # Sparse files past the text pool's 4 GiB: no policy cap, only that real limit (nothing is read before it).
+        for i, n in enumerate((2000, 3000, 1000, 1600)):
             p = self.write(f"src/t/f{i}.bin", b"")
             with open(p, "r+b") as f:
                 f.truncate(n * 1024 * 1024)
         proc = self.check(COUNT % "")
         self.assertIn("error[I0102]", proc.stderr)
-        self.assertIn("together, more than charmc embeds in one directory, at most 64 MiB", proc.stderr)
-        self.assertIn("`f1.bin` (30 MiB)", proc.stderr)
+        self.assertIn("together, more than charmc can hold of embedded files in one compilation", proc.stderr)
+        self.assertIn("`f1.bin` (3000 MiB)", proc.stderr)
 
-    def test_one_file_over_16_mib_is_i0102(self):
+    def test_one_file_past_the_text_pool_is_i0102(self):
         self.write("src/t/big.bin", b"")
         with open(self.path("src/t/big.bin"), "r+b") as f:
-            f.truncate(17 * 1024 * 1024)
+            f.truncate(5 * 1024 * 1024 * 1024)  # sparse
         proc = self.check(COUNT % "")
         self.assertIn("error[I0102]", proc.stderr)
         self.assertIn("big.bin", proc.stderr)

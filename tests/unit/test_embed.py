@@ -284,6 +284,67 @@ class DepfileTests(EmbedCase):
 # Messages (review 4d)
 
 
+class MissingHintTests(EmbedCase):
+    """`@embed_file(.., missing = "...")`: the help a missing file's C0201 shows (an input staged by a tool)."""
+
+    def check(self, src: str) -> subprocess.CompletedProcess:
+        self.write("main.charmi", src)
+        return subprocess.run([*compiler.command(), "check", "main.charmi"], cwd=self.dir, env=cli_env(),
+                              capture_output=True, text=True, timeout=300)
+
+    def test_missing_file_shows_the_hint(self):
+        proc = self.check("""\
+            const JAR: []u8 = @embed_file("staged/server.jar", missing = "run tools/regen-vanilla.sh 26.3")
+            pub fn main() i32 { JAR.len.truncate(i32) }
+            """)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("error[C0201]: cannot embed `staged/server.jar`: no such file", proc.stderr)
+        self.assertIn("= help: run tools/regen-vanilla.sh 26.3", proc.stderr)
+
+    def test_present_file_ignores_the_hint(self):
+        self.write("staged/server.jar", b"jar")
+        proc = self.check("""\
+            const JAR: []u8 = @embed_file("staged/server.jar", missing = "run tools/stage.sh")
+            pub fn main() i32 { JAR.len.truncate(i32) }
+            """)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_unknown_option_is_t0101(self):
+        proc = self.check("""\
+            const JAR: []u8 = @embed_file("x.bin", max = 3)
+            pub fn main() i32 { JAR.len.truncate(i32) }
+            """)
+        self.assertIn("error[T0101]: `@embed_file` has no such option", proc.stderr)
+        self.assertIn("missing = ", proc.stderr)
+
+
+class SizeTests(EmbedCase):
+    """No size cap: a file over the former 16 MiB limit embeds, at comptime and in the binary (ct-jar)."""
+
+    def test_seventeen_megabytes_embed_and_run(self):
+        self.write("charmi.toml", "[package]\nname = \"p\"\n")
+        with open(self.write("src/big.bin", b""), "r+b") as f:
+            f.truncate(17_000_000)
+            f.seek(16_999_999)
+            f.write(b"\x07")
+        self.write("src/main.charmi", """\
+            extern "c" {
+                fn printf(fmt: *u8, ...) i32
+            }
+            const BIG: []u8 = @embed_file("big.bin")
+            const N: usize = comptime { BIG.len }
+            pub fn main() i32 {
+                unsafe { printf("%zu %u\\n".ptr, N, BIG[BIG.len - 1] as u32) }
+                0
+            }
+            """)
+        b = subprocess.run([*compiler.command(), "build", "-o", "app", "src/main.charmi"], cwd=self.dir,
+                           env=cli_env(), capture_output=True, text=True, timeout=600)
+        self.assertEqual(b.returncode, 0, b.stderr)
+        r = subprocess.run([self.path("app")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout, "17000000 7\n")
+
+
 # ---------------------------------------------------------------------------
 # Determinism and performance
 
