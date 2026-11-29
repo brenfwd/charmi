@@ -222,6 +222,9 @@ pub const app = settings.app
 /// A secret setting: environment or config file only, never printed.
 pub const Secret = settings.Secret
 
+/// The instance an `@cli.app(instances)` program runs as: `app.instance()`.
+pub const Instance = settings.Instance
+
 /// The exit status of a bad config file or environment variable (sysexits'
 /// `EX_CONFIG`): what `cli.parse` exits with, for a program's own config errors.
 pub const CONFIG_EXIT = settings.CONFIG_EXIT
@@ -278,6 +281,9 @@ pub const arg = struct {
     pub secret: bool,
     /// Reject an empty value (`""`) with a usage/config error ("must not be empty").
     pub non_empty: bool,
+    /// In an `@cli.app(instances)` struct: a setting every instance owns (a
+    /// port, a world); the shared `NAME.toml` setting it is CF012.
+    pub per_instance: bool,
 }
 
 const NO_ARG = arg {
@@ -300,6 +306,7 @@ const NO_ARG = arg {
     no_env: false,
     secret: false,
     non_empty: false,
+    per_instance: false,
 }
 
 /// A size in bytes, read from `512`, `64k`, `2MiB`, `10MB`: a
@@ -411,6 +418,9 @@ pub const Kind = enum {
     /// A config file key no field reads: `name` (under the table `text`);
     /// `hint` the nearest known key.
     UnknownKey,
+    /// A `per_instance` setting `name` (under the table `text`) in the
+    /// shared config file.
+    PerInstance,
 }
 
 /// A command-line error, in the user's terms.  `name` is the option as
@@ -486,6 +496,11 @@ pub const Error = struct {
                 put(w, "error: ")?
                 settings.write_key_problem(self, w)?
             },
+            .PerInstance => {
+                put(w, "error[CF012]: `")?
+                if self.text.len > 0 { w.print("{}.", self.text)? }
+                w.print("{}` cannot be shared: every instance would get the same one", self.name)?
+            },
         }
         w.print("\n")
     }
@@ -527,15 +542,23 @@ pub const Argv = struct {
 
     pub(package) fn config_path(self: &Self) []u8 { "" }
 
+    pub(package) fn shared_value(self: &Self, key: []u8) ?[]u8 { None }
+
+    pub(package) fn shared_text(self: &Self) []u8 { "" }
+
+    pub(package) fn shared_path(self: &Self) []u8 { "" }
+
     pub(package) fn credential(self: &Self, var_name: []u8) ?settings.Credential { None }
 }
 
 /// `Argv` and the text of a TOML config file (`--config FILE`, read by the
-/// caller): `try_with_config` and `write_config`.
+/// caller): `try_with_config` and `write_config`.  `shared` is the text of
+/// an `@cli.app(instances)` program's shared file, below `config`.
 pub const ConfigArgv = struct {
     pub words: [][]u8,
     pub env: [][]u8,
     pub config: []u8,
+    pub shared: []u8 = "",
 
     pub(package) fn count(self: &Self) usize { self.words.len }
 
@@ -549,6 +572,12 @@ pub const ConfigArgv = struct {
 
     pub(package) fn config_path(self: &Self) []u8 { "config" }
 
+    pub(package) fn shared_value(self: &Self, key: []u8) ?[]u8 { config_get(self.shared, key) }
+
+    pub(package) fn shared_text(self: &Self) []u8 { self.shared }
+
+    pub(package) fn shared_path(self: &Self) []u8 { "shared" }
+
     pub(package) fn credential(self: &Self, var_name: []u8) ?settings.Credential { None }
 }
 
@@ -558,6 +587,9 @@ pub const OsArgv = struct {
     pub(package) vars: process.Vars,
     pub config: []u8,
     pub(package) config_path: []u8,
+    /// An instance's shared file, below `config` ("" when none).
+    pub(package) shared: []u8 = "",
+    pub(package) shared_path: []u8 = "",
     /// The systemd credentials of the secrets: `settings.read_credentials`' records.
     pub(package) credentials: []u8,
 
@@ -572,6 +604,12 @@ pub const OsArgv = struct {
     pub(package) fn config_text(self: &Self) []u8 { self.config }
 
     pub(package) fn config_path(self: &Self) []u8 { self.config_path }
+
+    pub(package) fn shared_value(self: &Self, key: []u8) ?[]u8 { config_get(self.shared, key) }
+
+    pub(package) fn shared_text(self: &Self) []u8 { self.shared }
+
+    pub(package) fn shared_path(self: &Self) []u8 { self.shared_path }
 
     pub(package) fn credential(self: &Self, var_name: []u8) ?settings.Credential {
         settings.credential_for(self.credentials, var_name)
@@ -647,6 +685,10 @@ pub fn Parsed(comptime T: type) type {
         // raw parts so `Parsed(T)` owns its data with no external borrow
         cfg_path_ptr: *u8,
         cfg_path_len: usize,
+        // `@cli.app(instances)`: the instance's name and its shared file's
+        // path (both empty on a plain run), stored as `cfg_path` is
+        instance_name: Kept,
+        shared_path: Kept,
 
         const Self = @This()
         const OWNS_POINTEE: bool = true
@@ -672,12 +714,40 @@ pub fn Parsed(comptime T: type) type {
             }
         }
 
+        /// The instance an `@cli.app(instances)` program runs as (`--instance`,
+        /// `$NAME_INSTANCE`, `cli.parse_files`), borrowed from `self`; None
+        /// on a plain run.
+        pub fn instance(self: &Self) ?settings.Instance {
+            let name = self.instance_name.view()
+            if name.len == 0 { return None }
+            let shared = self.shared_path.view()
+            Some(settings.Instance {
+                name: name,
+                file: self.config_path() ?? "",
+                shared: if shared.len == 0 { None } else { Some(shared) },
+            })
+        }
+
+        /// The instance's name (`survival`), or None on a plain run.
+        pub fn instance_name(self: &Self) ?[]u8 {
+            let name = self.instance_name.view()
+            if name.len == 0 { None } else { Some(name) }
+        }
+
         /// Frees the memory of the options' lists and of the `--config` text.
         pub fn deinit(self: Self) void {
             comptime if T.linear {
                 comptime @compile_error_at(T, "`cli.Parsed(T)`: `T` must not be linear")
             } else {
-                let Self { value: _, arena, backing, cfg_path_ptr: _, cfg_path_len: _ } = self
+                let Self {
+                    value: _,
+                    arena,
+                    backing,
+                    cfg_path_ptr: _,
+                    cfg_path_len: _,
+                    instance_name: _,
+                    shared_path: _,
+                } = self
                 close(arena, backing)
             }
         }
@@ -687,7 +757,15 @@ pub fn Parsed(comptime T: type) type {
             comptime if T.linear {
                 comptime @compile_error_at(T, "`cli.Parsed(T)`: `T` must not be linear")
             } else {
-                let Self { value, arena, backing, cfg_path_ptr, cfg_path_len } = self
+                let Self {
+                    value,
+                    arena,
+                    backing,
+                    cfg_path_ptr,
+                    cfg_path_len,
+                    instance_name: _,
+                    shared_path: _,
+                } = self
                 // SAFETY: `value` is a valid heap pointer into `arena` transferred to `SnapshotCell`.
                 (unsafe { @bit_cast(*mut u8, value) }, arena, backing, cfg_path_ptr, cfg_path_len)
             }
@@ -706,7 +784,15 @@ pub fn Parsed(comptime T: type) type {
                     ),
                 )
             } else {
-                let Self { value, arena, backing, cfg_path_ptr: _, cfg_path_len: _ } = self
+                let Self {
+                    value,
+                    arena,
+                    backing,
+                    cfg_path_ptr: _,
+                    cfg_path_len: _,
+                    instance_name: _,
+                    shared_path: _,
+                } = self
                 // SAFETY: `value` was written by `keep` and the arena that
                 // holds it is freed only below.
                 let v = unsafe { value.read() }
@@ -767,6 +853,36 @@ pub fn follow(comptime S: type, comptime L: type, live: &L, env: &Env) impl fn(&
     live_watch.follow(S, L, live, env)
 }
 
+const KEPT_NONE: []u8 = ""
+
+// Text a `Parsed` keeps in its arena (or static), as raw parts so `Parsed(T)`
+// owns its data with no external borrow.
+pub(package) const Kept = struct {
+    ptr: *u8,
+    len: usize,
+
+    fn empty() Kept { Kept { ptr: KEPT_NONE.ptr, len: 0 } }
+
+    // `s` copied into `a`, or None without memory.
+    fn copy(a: Allocator, s: []u8) ?Kept {
+        if s.len == 0 { return Some(Kept.empty()) }
+        let dst_ptr = match a.alloc(u8, s.len) {
+            Ok(d) => d,
+            Err(_) => return None,
+        }
+        // SAFETY: `dst_ptr` holds `s.len` writable bytes in the arena.
+        let dst = unsafe { mem.from_raw_parts_mut(u8, dst_ptr, s.len) }
+        let _ = mem.copy(u8, dst, s)
+        Some(Kept { ptr: dst_ptr as *u8, len: s.len })
+    }
+
+    // The text, valid while the arena it was copied into lives.
+    fn view(self: &Self) []u8 {
+        // SAFETY: `ptr..len` lives in the `Parsed`'s arena or static storage.
+        unsafe { mem.from_raw_parts(u8, self.ptr, self.len) }
+    }
+}
+
 // `v` in `arena` as the `Parsed` that owns both; `cfg_path` is copied into
 // `arena` so `Parsed.config_path()` never dangles if the caller's path was
 // temporary.  The arena is closed if it has no room.
@@ -776,6 +892,19 @@ pub(package) fn keep(
     backing: Allocator,
     v: T,
     cfg_path: []u8,
+) Error!Parsed(T) {
+    keep_found(T, arena, backing, v, cfg_path, "", "")
+}
+
+// `keep`, with the instance's name and shared file (`Parsed.instance()`).
+pub(package) fn keep_found(
+    comptime T: type,
+    arena: *mut Arena,
+    backing: Allocator,
+    v: T,
+    cfg_path: []u8,
+    instance: []u8,
+    shared: []u8,
 ) Error!Parsed(T) {
     comptime assert_free(T)
     let a = arena_alloc(arena)
@@ -795,6 +924,20 @@ pub(package) fn keep(
             },
         }
     }
+    let instance_name = match Kept.copy(a, instance) {
+        Some(k) => k,
+        None => {
+            close(arena, backing)
+            return Err(out_of_memory())
+        },
+    }
+    let shared_path = match Kept.copy(a, shared) {
+        Some(k) => k,
+        None => {
+            close(arena, backing)
+            return Err(out_of_memory())
+        },
+    }
     match a.alloc_one(T) {
         Ok(p) => {
             // SAFETY: `p` is a fresh block for one `T`, freed with the arena.
@@ -805,6 +948,8 @@ pub(package) fn keep(
                 backing: backing,
                 cfg_path_ptr: path_ptr,
                 cfg_path_len: path_len,
+                instance_name: instance_name,
+                shared_path: shared_path,
             })
         },
         Err(_) => {
@@ -860,6 +1005,12 @@ pub(package) fn Held(comptime S: type) type {
         pub(package) fn config_text(self: &Self) []u8 { self.inner.config_text() }
 
         pub(package) fn config_path(self: &Self) []u8 { self.inner.config_path() }
+
+        pub(package) fn shared_value(self: &Self, key: []u8) ?[]u8 { self.inner.shared_value(key) }
+
+        pub(package) fn shared_text(self: &Self) []u8 { self.inner.shared_text() }
+
+        pub(package) fn shared_path(self: &Self) []u8 { self.inner.shared_path() }
 
         pub(package) fn credential(self: &Self, var_name: []u8) ?settings.Credential {
             self.inner.credential(var_name)
@@ -946,20 +1097,65 @@ pub fn parse(comptime T: type, env: &Env) Parsed(T) {
     } else {
         settings.Found { path: "", text: "" }
     }
+    parse_found(T, env, arena, found)
+}
+
+/// `parse` for an `@cli.app` program with its config files given, first wins:
+/// `layers[0]` is the instance's file, the last (when there are two) the
+/// shared one, which may not set a `per_instance` setting.  No `--instance`
+/// lookup; credentials, warnings and errors at the file's line are `parse`'s.
+/// For a program that finds its instances itself (a fleet agent, a test).
+///
+///     let app = cli.parse_files(Doorbell, &env, &["/run/doorbell/front.toml", "/etc/doorbell/doorbell.toml"])
+///     defer app.deinit()
+pub fn parse_files(comptime T: type, env: &Env, layers: [][]u8) Parsed(T) {
+    comptime if not settings.is_app(T) {
+        comptime @compile_error_at(
+            @caller_span(),
+            text.fmt(
+                "`cli.parse_files` reads the config files of an `@cli.app` struct: write `@cli.app` on `{}`",
+                T,
+            ),
+        )
+    }
+    comptime { emit_cli_artifacts(T) }
+    let backing = env.allocator()
+    let arena = match open(backing) {
+        Ok(a) => a,
+        Err(_) => die(env),
+    }
+    let found = settings.found_of_layers(T, env, layers, arena_alloc(arena))
+    parse_found(T, env, arena, found)
+}
+
+// `parse` with the config files read: checks them, reads the values, and
+// prints `--help`, `--print-config` or the error and exits.
+fn parse_found(comptime T: type, env: &Env, arena: *mut Arena, found: settings.Found) Parsed(T) {
+    let backing = env.allocator()
     comptime if settings.is_app(T) { settings.check_sources(T, env, &found) }
     let inner = OsArgv {
         args: env.args(),
         vars: env.vars(),
         config: found.text,
         config_path: found.path,
-        credentials: settings.read_credentials(T, env, arena_alloc(arena)),
+        shared: found.shared_text,
+        shared_path: found.shared_path,
+        credentials: settings.read_credentials(T, env, found.instance, arena_alloc(arena)),
     }
     let src = match hold(OsArgv, arena, inner) {
         Ok(s) => s,
         Err(_) => die(env),
     }
     match run(T, Held(OsArgv), src) {
-        Ok(v) => match keep(T, arena, backing, v, found.path) {
+        Ok(v) => match keep_found(
+            T,
+            arena,
+            backing,
+            v,
+            found.path,
+            found.instance,
+            found.shared_path,
+        ) {
             Ok(parsed) => parsed,
             Err(_) => die(env),
         },
@@ -1219,7 +1415,7 @@ pub fn write_config(comptime T: type, argv: &ConfigArgv, w: dyn io.Writer) IoErr
 }
 
 pub(package) fn run(comptime T: type, comptime S: type, src: &S) Error!T {
-    comptime if settings.is_app(T) { settings.check_keys(T, src.config_text())? }
+    comptime if settings.is_app(T) { settings.check_keys(T, src.config_text(), src.shared_text())? }
     comptime if T.kind_of == .Enum {
         commands(T, S, src, 1)
     } else if T.kind_of == .Struct {
@@ -1913,4 +2109,43 @@ test "@cli.arg named boolean modifiers work after keyword arguments" {
     testing.expect_eq(3u32, parsed.get().verbose)?
     testing.expect(parsed.get().file == Some("in.txt"))?
     testing.expect(parsed.get().flag_only == "a")?
+}
+
+@app(instances)
+const LayeredConfig = struct {
+    @arg("Port", per_instance, default = "1") pub port: u16,
+    @arg("Greeting", default = "hi") pub greeting: []u8,
+}
+
+test "an instance's file wins over the shared one; a per_instance key in the shared one is refused" {
+    let words: [_][]u8 = ["prog"]
+    let env: [_][]u8 = []
+    let argv = ConfigArgv {
+        words: &words,
+        env: &env,
+        config: "port = 9\n",
+        shared: "greeting = \"hey\"\nport = 9\n"
+    }
+    let refused = match try_with_config(LayeredConfig, &argv, heap.page()) {
+        Ok(p) => {
+            p.deinit()
+            false
+        },
+        Err(e) => e.kind == Kind.PerInstance,
+    }
+    testing.expect(refused)?
+    let layered = ConfigArgv {
+        words: &words,
+        env: &env,
+        config: "port = 9\n",
+        shared: "greeting = \"hey\"\n"
+    }
+    let c = testing.expect_ok(
+        Parsed(LayeredConfig),
+        Error,
+        try_with_config(LayeredConfig, &layered, heap.page()),
+    )?
+    defer c.deinit()
+    testing.expect_eq(9, c.get().port)?
+    testing.expect(c.get().greeting == "hey")?
 }
