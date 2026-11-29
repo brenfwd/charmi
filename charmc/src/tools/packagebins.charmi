@@ -1,0 +1,517 @@
+// packagebins: the programs of a package (docs/proposals/app-packager.md section 7).
+//
+// With no `[[bin]]` a package is one program named after it.  `[[bin]]` entries name more:
+//
+//     [[bin]]
+//     name = "tailscale"                  # the client: completions and a man page, no unit
+//
+//     [[bin]]
+//     name = "tailscaled"
+//     service = { kind = "notify", user = "root" }    # this program's unit, `tailscaled.service`
+//
+// `[package.service]` stays the shorthand of the program named like the package.  Every program is staged as
+// `bin/NAME`; man pages and completions come with the build's artifacts, one set per program; only a program that
+// declares a service gets a unit; the OCI entrypoint is the program with a service, or `[package.dist] entrypoint`.
+
+import diagnostics.Abort
+import std.collections.List
+import std.mem
+import std.testing
+import tools.packagemeta
+import tools.packager
+import tools.sdunit
+
+const BIN: []u8 = "bin"
+const ENTRY_HELP: []u8 =
+    "write `[[bin]]` once per program, each with a `name`, e.g. `[[bin]]` then `name = \"daemon\"`"
+
+pub const Bins = linear struct {
+    /// The program names, each followed by a NUL.
+    names: List(u8),
+    /// One byte per program: 1 when it declares a service.
+    services: List(u8),
+    /// Whether `[[bin]]` entries were given (else the one program is the package).
+    pub explicit: bool,
+    /// The program `[package.service]` belongs to; `NONE` when it is absent.
+    shorthand: usize,
+    /// The program named like the package (else the first).
+    pub primary: usize,
+    /// The OCI entrypoint's default: the first program with a service, else the primary.
+    pub entry: usize,
+
+    pub fn init(alloc: mem.Allocator) Bins {
+        Bins {
+            names: List(u8).init(alloc),
+            services: List(u8).init(alloc),
+            explicit: false,
+            shorthand: NONE,
+            primary: 0,
+            entry: 0
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Bins { names, services, .. } = self
+        names.deinit()
+        services.deinit()
+    }
+
+    /// Reads the programs of `manifest` (`pkg_name` is `[package] name`).  False: a value is wrong; `msg` and
+    /// `help` say which and how.
+    pub fn load(
+        self: &mut Self,
+        manifest: []u8,
+        pkg_name: []u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.names.alloc
+        let has_shorthand = packagemeta.kind_at(alloc, manifest, &sdunit.PACKAGE_SERVICE) is Some(
+            .Table
+        )
+        let table: [_][]u8 = [BIN]
+        match packagemeta.kind_at(alloc, manifest, &table) {
+            None => {
+                self.put(pkg_name, has_shorthand)?
+                self.shorthand = if has_shorthand { 0 } else { NONE }
+            },
+            Some(.Array) => {
+                self.explicit = true
+                if not self.load_entries(manifest, msg, help)? { return Ok(false) }
+                if not self.place_shorthand(pkg_name, has_shorthand, msg, help)? {
+                    return Ok(false)
+                }
+            },
+            Some(_) => return refuse(
+                msg,
+                help,
+                "`bin` in charmi.toml is not an array of tables",
+                ENTRY_HELP,
+            ),
+        }
+        self.choose_primary_and_entry(pkg_name)
+        Ok(true)
+    }
+
+    fn put(self: &mut Self, name: []u8, service: bool) Abort!void {
+        self.names.extend_from_slice(name)?
+        self.names.push(0)?
+        Ok(self.services.push(if service { 1 } else { 0 })?)
+    }
+
+    // Every `[[bin]]` entry: a valid, unique `name`, a string `main`, a `service` table.
+    fn load_entries(
+        self: &mut Self,
+        manifest: []u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.names.alloc
+        defer var mark = List(u8).init(alloc)
+        var i: usize = 0
+        while true {
+            mark.clear()
+            put_index(i, &mut mark)?
+            let entry: [_][]u8 = [BIN, mark.as_slice()]
+            if packagemeta.kind_at(alloc, manifest, &entry).is_none() { break }
+            if not self.load_entry(manifest, i, msg, help)? { return Ok(false) }
+            i +%= 1
+        }
+        if i == 0 { return refuse(msg, help, "`bin` in charmi.toml lists no program", ENTRY_HELP) }
+        Ok(true)
+    }
+
+    fn load_entry(
+        self: &mut Self,
+        manifest: []u8,
+        i: usize,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.names.alloc
+        defer var mark = List(u8).init(alloc)
+        put_index(i, &mut mark)?
+        defer var name = List(u8).init(alloc)
+        let name_key: [_][]u8 = [BIN, mark.as_slice(), "name"]
+        if not packagemeta.str_at(manifest, &name_key, &mut name)? {
+            return refuse(msg, help, "a `[[bin]]` entry has no `name`", ENTRY_HELP)
+        }
+        if not packagemeta.is_valid_package_name(name.as_slice()) {
+            msg.extend_from_slice("`[[bin]] name` `")?
+            msg.extend_from_slice(name.as_slice())?
+            msg.extend_from_slice("` is not a program name")?
+            return refuse(
+                msg,
+                help,
+                "",
+                "a name is letters, digits, `_`, `-` and `.`, like a package name",
+            )
+        }
+        if self.has_name(name.as_slice()) {
+            msg.extend_from_slice("two `[[bin]]` entries are named `")?
+            msg.extend_from_slice(name.as_slice())?
+            msg.extend_from_slice("`")?
+            return refuse(msg, help, "", "give each program its own name")
+        }
+        let main_key: [_][]u8 = [BIN, mark.as_slice(), "main"]
+        let main_kind = packagemeta.kind_at(alloc, manifest, &main_key)
+        if main_kind.is_some() and not (main_kind is Some(.Str)) {
+            return refuse(
+                msg,
+                help,
+                "`[[bin]] main` is not a string",
+                "write the entry module, e.g. `main = \"daemon.main\"`",
+            )
+        }
+        let service_key: [_][]u8 = [BIN, mark.as_slice(), "service"]
+        let kind = packagemeta.kind_at(alloc, manifest, &service_key)
+        if kind.is_some() and not (kind is Some(.Table)) {
+            return refuse(
+                msg,
+                help,
+                "`[[bin]] service` is not a table",
+                "write `service = { kind = \"notify\" }`, or `[bin.service]` below the entry",
+            )
+        }
+        Ok(self.put(name.as_slice(), kind.is_some()).is_ok())
+    }
+
+    // `[package.service]` belongs to the program named like the package, which must not declare its own.
+    fn place_shorthand(
+        self: &mut Self,
+        pkg_name: []u8,
+        has_shorthand: bool,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        if not has_shorthand { return Ok(true) }
+        let at = self.index_of(pkg_name) ?? {
+            return refuse(
+                msg,
+                help,
+                "`[package.service]` has no program: no `[[bin]]` is named like the package",
+                "put the service on its program: `service = { ... }` in the `[[bin]]` entry",
+            )
+        }
+        if self.has_service(at) {
+            return refuse(
+                msg,
+                help,
+                "the service of a program is given twice: `[package.service]` and its `[[bin]] service`",
+                "keep one of them",
+            )
+        }
+        if self.services.get_mut(at) is Some(flag) { *flag = 1 }
+        self.shorthand = at
+        Ok(true)
+    }
+
+    fn choose_primary_and_entry(self: &mut Self, pkg_name: []u8) void {
+        self.primary = self.index_of(pkg_name) ?? 0
+        self.entry = self.primary
+        for i in 0..self.count() {
+            if self.has_service(i) {
+                self.entry = i
+                return
+            }
+        }
+    }
+
+    pub fn count(self: &Self) usize { self.services.len() }
+
+    pub fn has_service(self: &Self, i: usize) bool { *(self.services.get(i) ?? &0) == 1 }
+
+    /// Whether some program declares a service.
+    pub fn any_service(self: &Self) bool {
+        for i in 0..self.count() {
+            if self.has_service(i) { return true }
+        }
+        false
+    }
+
+    /// The program names into `out` (slices of `self`).
+    pub fn list(self: &Self, out: &mut List([]u8)) Abort!void {
+        packagemeta.split_nul(self.names.as_slice(), out)
+    }
+
+    pub fn index_of(self: &Self, name: []u8) ?usize {
+        defer var all = List([]u8).init(self.names.alloc)
+        let _ = self.list(&mut all)
+        for i in 0..all.len() {
+            if mem.eql(*(all.get(i) ?? &""), name) { return Some(i) }
+        }
+        None
+    }
+
+    pub fn has_name(self: &Self, name: []u8) bool { self.index_of(name).is_some() }
+
+    /// The name of program `i`.
+    pub fn name_at(self: &Self, i: usize) []u8 {
+        defer var all = List([]u8).init(self.names.alloc)
+        let _ = self.list(&mut all)
+        *(all.get(i) ?? &"")
+    }
+
+    /// The `--prebuilt` file of `program`: the `NAME=FILE` form that names it, else a plain `FILE` (one binary for
+    /// every program, which a single-program package passes).
+    pub fn prebuilt_of(self: &Self, specs: [][]u8, program: []u8) ?[]u8 {
+        var plain: ?[]u8 = None
+        for s in specs {
+            let eq_at = match mem.index_of(u8, s, b'=') {
+                Some(at) => at,
+                None => {
+                    plain = Some(s)
+                    continue
+                },
+            }
+            let name = s.slice(0, eq_at) ?? ""
+            if not (self.explicit and self.has_name(name)) {
+                plain = Some(s)
+            } else if mem.eql(name, program) {
+                return s.slice(eq_at +% 1, s.len)
+            }
+        }
+        plain
+    }
+
+    /// Loads the service of program `i` into `svc` (absent: `svc.present` false).  False: a value is wrong.
+    pub fn load_service(
+        self: &Self,
+        manifest: []u8,
+        i: usize,
+        svc: &mut sdunit.Service,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        if not self.has_service(i) { return Ok(true) }
+        if i == self.shorthand { return svc.load(manifest, &sdunit.PACKAGE_SERVICE, msg, help) }
+        defer var mark = List(u8).init(self.names.alloc)
+        put_index(i, &mut mark)?
+        let base: [_][]u8 = [BIN, mark.as_slice(), "service"]
+        if svc.load(manifest, &base, msg, help)? { return Ok(true) }
+        let what = self.name_at(i)
+        msg.extend_from_slice(" (the service of the program `")?
+        msg.extend_from_slice(what)?
+        msg.extend_from_slice("`)")?
+        Ok(false)
+    }
+
+    /// Checks the service of every program that declares one.  False: a value is wrong (`msg`, `help`).
+    pub fn check_services(
+        self: &Self,
+        manifest: []u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        for i in 0..self.count() {
+            defer var svc = sdunit.Service.init(self.names.alloc)
+            if not self.load_service(manifest, i, &mut svc, msg, help)? { return Ok(false) }
+        }
+        Ok(true)
+    }
+
+    /// The service of the entrypoint program into `svc` (`check_services` has validated it).
+    pub fn load_entry_service(self: &Self, manifest: []u8, svc: &mut sdunit.Service) Abort!void {
+        self.load_checked_service(manifest, self.entry, svc)
+    }
+
+    /// Stages the service files of every program that declares one: a systemd unit and its secrets file on a
+    /// Linux target (`linux`), a launchd plist on macOS.  False: a path is too long.
+    pub fn stage_services(
+        self: &Self,
+        manifest: []u8,
+        description: []u8,
+        macos: bool,
+        linux: bool,
+        st: &mut packager.Staging,
+    ) Abort!bool {
+        let alloc = self.names.alloc
+        for i in 0..self.count() {
+            if not self.has_service(i) { continue }
+            defer var svc = sdunit.Service.init(alloc)
+            self.load_checked_service(manifest, i, &mut svc)?
+            let name = self.name_at(i)
+            let staged = if macos {
+                stage_plist(name, st)?
+            } else if linux {
+                stage_unit(&svc, name, description, st)?
+            } else {
+                true
+            }
+            if not staged { return Ok(false) }
+        }
+        Ok(true)
+    }
+
+    // The service of program `i`, already checked by `check_services`.
+    fn load_checked_service(
+        self: &Self,
+        manifest: []u8,
+        i: usize,
+        svc: &mut sdunit.Service,
+    ) Abort!void {
+        defer var msg = List(u8).init(self.names.alloc)
+        defer var help = List(u8).init(self.names.alloc)
+        let _ = self.load_service(manifest, i, svc, &mut msg, &mut help)?
+        Ok()
+    }
+}
+
+/// The launchd agent `share/NAME/NAME.plist`.
+fn stage_plist(name: []u8, st: &mut packager.Staging) Abort!bool {
+    defer var path = List(u8).init(st.names.alloc)
+    defer var text = List(u8).init(st.names.alloc)
+    sdunit.plist_path(name, &mut path)?
+    sdunit.plist_text(name, &mut text)?
+    st.put(path.as_slice(), text.as_slice(), false)
+}
+
+/// The unit `NAME.service` (a file of `include` at that path wins) and the empty 0600 secrets file it reads.
+fn stage_unit(
+    svc: &sdunit.Service,
+    name: []u8,
+    description: []u8,
+    st: &mut packager.Staging,
+) Abort!bool {
+    let alloc = st.names.alloc
+    defer var path = List(u8).init(alloc)
+    defer var text = List(u8).init(alloc)
+    sdunit.unit_path(name, &mut path)?
+    if not packager.is_staged(st, path.as_slice()) {
+        sdunit.unit_text(svc, name, description, &mut text)?
+        if not st.put(path.as_slice(), text.as_slice(), false)? { return Ok(false) }
+    }
+    path.clear()
+    sdunit.env_file_path(name, &mut path)?
+    if st.set_mode(path.as_slice(), packager.MODE_PRIVATE) { return Ok(true) }
+    st.put_mode(path.as_slice(), "", packager.MODE_PRIVATE)
+}
+
+const NONE: usize = 18446744073709551615
+
+/// `#I`: the path segment of the I-th element of an array.
+fn put_index(i: usize, out: &mut List(u8)) Abort!void {
+    out.push(b'#')?
+    var digits = List(u8).init(out.alloc)
+    defer digits.deinit()
+    var n = i
+    while true {
+        digits.push(b'0' +% (n % 10).truncate(u8))?
+        n = n / 10
+        if n == 0 { break }
+    }
+    var k = digits.len()
+    while k > 0 {
+        k -%= 1
+        out.push(*(digits.get(k) ?? break))?
+    }
+    Ok()
+}
+
+fn refuse(msg: &mut List(u8), help: &mut List(u8), m: []u8, h: []u8) Abort!bool {
+    msg.extend_from_slice(m)?
+    help.extend_from_slice(h)?
+    Ok(false)
+}
+
+fn loaded(alloc: mem.Allocator, manifest: []u8) Abort!Bins {
+    errdefer var b = Bins.init(alloc)
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    let _ = b.load(manifest, "tailscale", &mut msg, &mut help)?
+    Ok(b)
+}
+
+test "no [[bin]]: one program named like the package, its service the shorthand" (
+    alloc: mem.Allocator,
+) {
+    defer var a = loaded(alloc, "[package]\nname = \"tailscale\"\n")?
+    testing.expect_eq(1 as usize, a.count())?
+    testing.expect_eq([]u8, "tailscale", a.name_at(0))?
+    testing.expect(not a.explicit and not a.any_service())?
+    defer var b = loaded(
+        alloc,
+        "[package]\nname = \"tailscale\"\n[package.service]\nkind = \"notify\"\n",
+    )?
+    testing.expect(b.has_service(0) and b.any_service())?
+}
+
+test "two programs: only the daemon has a unit, and it is the entrypoint" (alloc: mem.Allocator) {
+    let text =
+        \\[package]
+        \\name = "tailscale"
+        \\[[bin]]
+        \\name = "tailscale"
+        \\[[bin]]
+        \\name = "tailscaled"
+        \\service = { kind = "notify", user = "root" }
+    defer var b = loaded(alloc, text)?
+    testing.expect_eq(2 as usize, b.count())?
+    testing.expect_eq([]u8, "tailscaled", b.name_at(1))?
+    testing.expect(not b.has_service(0) and b.has_service(1))?
+    testing.expect(b.explicit and b.primary == 0 and b.entry == 1)?
+    defer var svc = sdunit.Service.init(alloc)
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    testing.expect(b.load_service(text, 1, &mut svc, &mut msg, &mut help)?)?
+    testing.expect_eq([]u8, "notify", svc.kind.as_slice())?
+    testing.expect_eq([]u8, "root", svc.user.as_slice())?
+}
+
+test "a [bin.service] table and the shorthand" (alloc: mem.Allocator) {
+    let table =
+        \\[package]
+        \\name = "tailscale"
+        \\[[bin]]
+        \\name = "tailscale"
+        \\[[bin]]
+        \\name = "tailscaled"
+        \\[bin.service]
+        \\kind = "oneshot"
+    defer var a = loaded(alloc, table)?
+    testing.expect(a.has_service(1) and not a.has_service(0))?
+    let short =
+        \\[package]
+        \\name = "tailscale"
+        \\[[bin]]
+        \\name = "tailscale"
+        \\[[bin]]
+        \\name = "tailscaled"
+        \\[package.service]
+    defer var b = loaded(alloc, short)?
+    testing.expect(b.has_service(0) and not b.has_service(1) and b.entry == 0)?
+}
+
+test "wrong entries are refused with help" (alloc: mem.Allocator) {
+    let bad: [_][]u8 = [
+        "[package]\nname = \"t\"\n[[bin]]\nname = \"a\"\n[[bin]]\nname = \"a\"\n",
+        "[package]\nname = \"t\"\n[[bin]]\nname = \"../x\"\n",
+        "[package]\nname = \"t\"\n[[bin]]\nmain = \"x.main\"\n",
+        "[package]\nname = \"t\"\n[[bin]]\nname = \"a\"\n[package.service]\n",
+        "[package]\nname = \"a\"\n[[bin]]\nname = \"a\"\nservice = {}\n[package.service]\n",
+        "bin = 3\n[package]\nname = \"t\"\n",
+    ]
+    for text in bad {
+        var b = Bins.init(alloc)
+        defer b.deinit()
+        var m = List(u8).init(alloc)
+        defer m.deinit()
+        var h = List(u8).init(alloc)
+        defer h.deinit()
+        testing.expect(not b.load(text, "t", &mut m, &mut h)? and m.len() > 0 and h.len() > 0)?
+    }
+}
+
+test "prebuilt files: NAME=FILE names a program, a plain FILE serves every program" (
+    alloc: mem.Allocator,
+) {
+    defer var b = loaded(
+        alloc,
+        "[package]\nname = \"t\"\n[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\n",
+    )?
+    let specs: [_][]u8 = ["a=/x/a.elf", "b=/x/b.elf"]
+    testing.expect_eq([]u8, "/x/b.elf", b.prebuilt_of(&specs, "b") ?? "")?
+    let one: [_][]u8 = ["/x/any.elf"]
+    testing.expect_eq([]u8, "/x/any.elf", b.prebuilt_of(&one, "a") ?? "")?
+    testing.expect(b.prebuilt_of(&specs, "c").is_none())?
+}
