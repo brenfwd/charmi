@@ -37,6 +37,7 @@ import tools.packager
 import tools.packagesign
 import tools.pkgcmd
 import tools.readmetext
+import tools.rpmpkg
 import tools.sdunit
 
 pub const USAGE: []u8 =
@@ -57,6 +58,9 @@ pub const USAGE: []u8 =
     \\                               as conffiles); no dpkg needed.  Fields from [package] name, version,
     \\                               description, authors (the first is the Maintainer), homepage, and
     \\                               `[package.dist.deb] recommends` / `suggests`; no Depends (binaries are static)
+    \\                          rpm  NAME-VERSION-1.ARCH.rpm for each Linux target, installing like the .deb;
+    \\                               written natively (no rpmbuild), reproducible; `[package.service]` units
+    \\                               enable on install, restart on upgrade (instances: NAME.target only)
     \\                          oci  NAME-VERSION-oci/ (an OCI image layout, multi-arch for several Linux targets)
     \\                               and NAME-VERSION-oci.tar (`podman load` / `docker load`), from scratch,
     \\                               plus NAME-compose.yaml; `[package.dist] entrypoint`, `ca-roots`
@@ -767,7 +771,7 @@ fn stage_target(
     if files_st != 0 { return Ok(files_st) }
     let links_st = stage_links(env, run, tgt, st)?
     if links_st != 0 { return Ok(links_st) }
-    if run.formats.deb and debpkg.arch_of(tgt).is_some() {
+    if (run.formats.deb or run.formats.rpm) and debpkg.arch_of(tgt).is_some() {
         long_description(env, run, art_dir.as_slice(), long)?
     }
     for it in st.items.iter() {
@@ -824,17 +828,22 @@ fn write_tarball(
 fn deb_control(env: &Env, run: &Run, name: &mut List(u8), version: &mut List(u8)) Abort!u8 {
     defer var m = List(u8).init(env.allocator())
     if not debpkg.name_of(run.dist_name, name)? {
-        join(&mut m, "the package name `", run.dist_name, "` cannot be a Debian package name")?
+        join(
+            &mut m,
+            "the package name `",
+            run.dist_name,
+            "` cannot be a Debian or RPM package name",
+        )?
         return Ok(
             pkgcmd.refuse(
                 env,
                 m.as_slice(),
-                "a .deb name is two or more of a-z, 0-9, `+`, `.`, `-` and `_`",
+                "a .deb or .rpm name is two or more of a-z, 0-9, `+`, `.`, `-` and `_`",
             ),
         )
     }
     if debpkg.version_of(run.version, version)? { return Ok(0) }
-    join(&mut m, "the version `", run.version, "` cannot be a Debian package version")?
+    join(&mut m, "the version `", run.version, "` cannot be a Debian or RPM package version")?
     Ok(
         pkgcmd.refuse(
             env,
@@ -903,6 +912,71 @@ fn license_text_of(run: &Run, st: &packager.Staging) []u8 {
     ""
 }
 
+/// Refuses a sysroot a Linux package (`what`: ".deb" or ".rpm") cannot install: a file outside bin/, lib/, share/
+/// and etc/, or a systemd unit with an invalid name.  The exit status: 0, else refused (reported).
+fn check_installable(env: &Env, st: &packager.Staging, what: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    if debpkg.misplaced(st) is Some(path) {
+        join(&mut m, "`", path, "` has no place in a ")?
+        m.extend_from_slice(what)?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "put a package's files in bin/, lib/, share/ (they install below /usr) or etc/ (installs at /etc)",
+            ),
+        )
+    }
+    if debpkg.invalid_unit(st) is Some(path) {
+        join(&mut m, "invalid systemd unit path in ", what, ": `")?
+        join(&mut m, path, "`", "")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "unit names under lib/systemd/system/ must match `[A-Za-z0-9_.@-]+.(service|socket|timer|path|target)` or live in a `.d/` drop-in directory",
+            ),
+        )
+    }
+    Ok(0)
+}
+
+/// `NAME-VERSION-1.ARCH.rpm` for a Linux target; a note and nothing for another.  No rpmbuild is run.
+fn write_rpm(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    st: &packager.Staging,
+    long: []u8,
+    archives: &mut List(u8),
+) Abort!u8 {
+    let arch = rpmpkg.arch_of(tgt) ?? {
+        defer var m = List(u8).init(env.allocator())
+        join(&mut m, "the .rpm of ", tgt, " (an .rpm is for Linux targets)")?
+        pkgcmd.status(env, "Skipping", m.as_slice())
+        return Ok(0)
+    }
+    let alloc = env.allocator()
+    defer var name = List(u8).init(alloc)
+    defer var version = List(u8).init(alloc)
+    let refused = deb_control(env, run, &mut name, &mut version)?
+    if refused != 0 { return Ok(refused) }
+    let unplaced = check_installable(env, st, ".rpm")?
+    if unplaced != 0 { return Ok(unplaced) }
+    let control = control_of(run, name.as_slice(), version.as_slice(), arch, long)
+    defer var rpm = List(u8).init(alloc)
+    if not rpmpkg.write_rpm(alloc, &control, st, run.epoch, &mut rpm)? {
+        return fail(
+            env,
+            "a path is too long for a tar header, or a size does not fit an .rpm, in the .rpm of ",
+            tgt,
+        )
+    }
+    defer var file = List(u8).init(alloc)
+    rpmpkg.file_name(&control, &mut file)?
+    write_artifact(env, run, tgt, file.as_slice(), rpm.as_slice(), archives)
+}
+
 /// `NAME_VERSION_ARCH.deb` for a Linux target; a note and nothing for another.
 fn write_deb(
     env: &Env,
@@ -923,28 +997,8 @@ fn write_deb(
     defer var version = List(u8).init(alloc)
     let refused = deb_control(env, run, &mut name, &mut version)?
     if refused != 0 { return Ok(refused) }
-    if debpkg.misplaced(st) is Some(path) {
-        defer var m = List(u8).init(alloc)
-        join(&mut m, "`", path, "` has no place in a .deb")?
-        return Ok(
-            pkgcmd.refuse(
-                env,
-                m.as_slice(),
-                "put a package's files in bin/, lib/, share/ (they install below /usr) or etc/ (installs at /etc)",
-            ),
-        )
-    }
-    if debpkg.invalid_unit(st) is Some(path) {
-        defer var m = List(u8).init(alloc)
-        join(&mut m, "invalid systemd unit path in .deb: `", path, "`")?
-        return Ok(
-            pkgcmd.refuse(
-                env,
-                m.as_slice(),
-                "unit names under lib/systemd/system/ must match `[A-Za-z0-9_.@-]+.(service|socket|timer|path|target)` or live in a `.d/` drop-in directory",
-            ),
-        )
-    }
+    let unplaced = check_installable(env, st, ".deb")?
+    if unplaced != 0 { return Ok(unplaced) }
     let control = control_of(run, name.as_slice(), version.as_slice(), arch, long)
     defer var copyright = List(u8).init(alloc)
     debpkg.copyright_text(
@@ -1002,6 +1056,10 @@ fn package_target(
     if run.formats.deb {
         let deb = write_deb(env, run, tgt, &st, long.as_slice(), archives)?
         if deb != 0 { return Ok(deb) }
+    }
+    if run.formats.rpm {
+        let rpm = write_rpm(env, run, tgt, &st, long.as_slice(), archives)?
+        if rpm != 0 { return Ok(rpm) }
     }
     if not run.formats.oci { return Ok(0) }
     ocicmd.add_target(env, &mut image.layout, &image.config, image.settings, tgt, &st, run.epoch)
@@ -1115,7 +1173,7 @@ fn add_words(list: []u8, out: &mut List(u8)) Abort!void {
 /// The formats of `words` (NUL-terminated; `[package.dist] formats` and `--format`).  None: one is not
 /// written today (reported, with help).
 fn formats_of(env: &Env, words: []u8) Abort!?packagemeta.Formats {
-    var f = packagemeta.Formats { deb: false, oci: false, brew: false }
+    var f = packagemeta.Formats { deb: false, rpm: false, oci: false, brew: false }
     defer var parts = List([]u8).init(env.allocator())
     packagemeta.split_nul(words, &mut parts)?
     for w in parts.iter() {
