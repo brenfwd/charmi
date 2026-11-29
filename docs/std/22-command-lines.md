@@ -226,6 +226,11 @@ pub fn main(env: Env) !void {
   `~/.config/NAME/NAME.toml`), `<exe>/../etc/NAME/NAME.toml` and `/etc/NAME/NAME.toml` that exists.  The binary
   finds its file without knowing its install prefix: one build serves `/usr`, `/usr/local` and an archive unpacked
   into `/opt`.  None is fine; a file named by `--config` or `$NAME_CONFIG` that cannot be read is an error.
+  `@cli.app(config_flag = "config-file")` renames the flag and its variable (`--config-file`, `$NAME_CONFIG_FILE`),
+  for a program with a setting called `config`.  A field whose flag is a generated one (`--config`, `--print-config`,
+  `--help`) is a compile error at the field that says so.
+* **Malformed lines.**  A line of the file that is not `key = value` (`port 25566`, a `[table` without `]`) is
+  `error[CF013]` at its line with the fix as help (write `port = 25566`), status 78, never skipped.
 * **Per field**: `no_file` (a flag and variable, never a key: `--check`), `no_flag` (the file and the environment
   only: a long policy), `no_env` (no variable), `secret`, `non_empty` (rejects `""` with "must not be empty").
   Write boolean modifiers bare before keyword arguments (`@cli.arg("..", non_empty, default = "x")`) or named
