@@ -1,0 +1,193 @@
+// packagebrew: `charmi package --format brew` (docs/proposals/app-packager.md, "Homebrew"): reads back the tarballs
+// the run wrote (so the sha256 covers what the hooks left), expands `[package.dist] url` for each macOS and Linux
+// one, and writes `target/package/NAME.rb` for the user's tap.  brewformula builds the text.
+
+import build.manifest_edit
+import diagnostics.Abort
+import std.collections.List
+import std.crypto.hash
+import std.env.Env
+import std.mem
+import tools.brewformula
+import tools.packagemeta
+import tools.pkgcmd
+
+const OUT_DIR: []u8 = "target/package"
+const URL_PATH: [_][]u8 = ["package", "dist", "url"]
+const TARBALL_EXT: []u8 = ".tar.gz"
+const URL_HELP: []u8 =
+    "write `url = \"https://example.com/releases/v{version}/{archive}\"` in [package.dist]; {version} and {archive} (the .tar.gz's name) are replaced"
+/// Per slot: where its url and its sha256 sit in the text buffer, as (start, end) pairs.
+const SPAN_URL: usize = 0
+const SPAN_SHA: usize = 2
+const SPANS_PER_SLOT: usize = 4
+
+/// `template` with `{version}` and `{archive}` replaced.  False: another `{` is left (`msg` says which).
+fn expand_url(template: []u8, version: []u8, archive: []u8, out: &mut List(u8)) Abort!bool {
+    var i: usize = 0
+    while i < template.len {
+        let rest = template.slice(i, template.len) ?? ""
+        if mem.starts_with(rest, "{version}") {
+            out.extend_from_slice(version)?
+            i +%= 9
+        } else if mem.starts_with(rest, "{archive}") {
+            out.extend_from_slice(archive)?
+            i +%= 9
+        } else {
+            let c = *(rest.get(0) ?? &b'{')
+            if c == b'{' { return Ok(false) }
+            out.push(c)?
+            i +%= 1
+        }
+    }
+    Ok(true)
+}
+
+/// Refuses a brew run without a usable `[package.dist] url` or without a macOS or Linux target.
+pub fn check(env: &Env, manifest: []u8, targets: [][]u8) Abort!u8 {
+    defer var template = List(u8).init(env.allocator())
+    let _ = manifest_edit.lookup_str(manifest, &URL_PATH, &mut template)?
+    if not mem.starts_with(template.as_slice(), "https://") {
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                "the brew format needs `[package.dist] url`, an https URL",
+                URL_HELP,
+            ),
+        )
+    }
+    defer var probe = List(u8).init(env.allocator())
+    if not expand_url(template.as_slice(), "0", "x", &mut probe)? {
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                "`[package.dist] url` has a `{` that is not {version} or {archive}",
+                URL_HELP,
+            ),
+        )
+    }
+    for t in targets {
+        if brewformula.slot_of(t).is_some() { return Ok(0) }
+    }
+    Ok(
+        pkgcmd.refuse(
+            env,
+            "the brew format needs a macOS or Linux target (aarch64 or x86_64)",
+            "add `--target aarch64-macos` or list targets in [package.dist] targets",
+        ),
+    )
+}
+
+/// What `write` reads from the manifest and the run.
+pub const Input = struct {
+    pub meta: &packagemeta.Meta,
+    pub manifest: []u8,
+    /// The `.tar.gz` and other artifact paths of the run, each followed by a NUL.
+    pub archives: []u8,
+    pub extras: &brewformula.Extras,
+    /// `[package.service]` is present, and whether it has `instances = true`.
+    pub service: bool,
+    pub instances: bool,
+}
+
+fn read_all(env: &Env, path: []u8) ?List(u8) {
+    match env.fs().read_file(env.allocator(), path) {
+        Ok(l) => Some(l),
+        Err(_) => None,
+    }
+}
+
+fn note_span(
+    spans: &mut List(usize),
+    slot: usize,
+    field: usize,
+    start: usize,
+    end: usize,
+) Abort!void {
+    let at = slot *% SPANS_PER_SLOT +% field
+    if spans.get_mut(at) is Some(s) { *s = start }
+    if spans.get_mut(at +% 1) is Some(e) { *e = end }
+    Ok({})
+}
+
+/// Appends the url and the sha256 of every tarball to `text` and notes where in `spans`.  False: unreadable.
+fn collect(env: &Env, input: &Input, text: &mut List(u8), spans: &mut List(usize)) Abort!bool {
+    let alloc = env.allocator()
+    defer var template = List(u8).init(alloc)
+    let _ = manifest_edit.lookup_str(input.manifest, &URL_PATH, &mut template)?
+    defer var paths = List([]u8).init(alloc)
+    packagemeta.split_nul(input.archives, &mut paths)?
+    defer var prefix = List(u8).init(alloc)
+    for s in [input.meta.dist_name.as_slice(), "-", input.meta.version.as_slice(), "-"] {
+        prefix.extend_from_slice(s)?
+    }
+    for p in paths.iter() {
+        if not mem.ends_with(*p, TARBALL_EXT) { continue }
+        let slash = mem.last_index_of(u8, *p, b'/')
+        let file = (*p).slice((slash ?? 0) + 1, (*p).len) ?? ""
+        let tgt = file.slice(prefix.len(), file.len -% TARBALL_EXT.len) ?? ""
+        let slot = brewformula.slot_of(tgt) ?? continue
+        defer let data = read_all(env, *p) ?? return Ok(false)
+        let url_start = text.len()
+        if not expand_url(template.as_slice(), input.meta.version.as_slice(), file, text)? {
+            return Ok(false)
+        }
+        note_span(spans, slot, SPAN_URL, url_start, text.len())?
+        let sha_start = text.len()
+        text.extend_from_slice(&hash.sha256(data.as_slice()).hex())?
+        note_span(spans, slot, SPAN_SHA, sha_start, text.len())?
+    }
+    Ok(true)
+}
+
+fn span_text(text: []u8, spans: &List(usize), slot: usize, field: usize) []u8 {
+    let at = slot *% SPANS_PER_SLOT +% field
+    let start = *(spans.get(at) ?? &0)
+    let end = *(spans.get(at +% 1) ?? &0)
+    text.slice(start, end) ?? ""
+}
+
+/// Writes `target/package/NAME.rb`.  Exit status: 0 written, 1 refused.
+pub fn write(env: &Env, input: &Input) Abort!u8 {
+    let alloc = env.allocator()
+    defer var text = List(u8).init(alloc)
+    defer var spans = List(usize).init(alloc)
+    for _ in 0 as usize..brewformula.SLOTS * SPANS_PER_SLOT { spans.push(0)? }
+    if not collect(env, input, &mut text, &mut spans)? {
+        return Ok(pkgcmd.refuse(env, "cannot read the tarballs back for the brew formula", ""))
+    }
+    let meta = input.meta
+    let t = text.as_slice()
+    let spec = brewformula.Spec {
+        dist_name: meta.dist_name.as_slice(),
+        program: meta.name.as_slice(),
+        version: meta.version.as_slice(),
+        desc: if meta.given_description { meta.description.as_slice() } else { "" },
+        homepage: meta.homepage.as_slice(),
+        license: meta.license.as_slice(),
+        urls: [
+            span_text(t, &spans, 0, SPAN_URL),
+            span_text(t, &spans, 1, SPAN_URL),
+            span_text(t, &spans, 2, SPAN_URL),
+            span_text(t, &spans, 3, SPAN_URL),
+        ],
+        shas: [
+            span_text(t, &spans, 0, SPAN_SHA),
+            span_text(t, &spans, 1, SPAN_SHA),
+            span_text(t, &spans, 2, SPAN_SHA),
+            span_text(t, &spans, 3, SPAN_SHA),
+        ],
+        extras: input.extras,
+        service: input.service,
+        instances: input.instances,
+    }
+    defer var formula = List(u8).init(alloc)
+    brewformula.formula_text(&spec, &mut formula)?
+    defer var path = List(u8).init(alloc)
+    for s in [OUT_DIR, "/", meta.dist_name.as_slice(), ".rb"] { path.extend_from_slice(s)? }
+    if env.fs().write_file(path.as_slice(), formula.as_slice()).is_err() {
+        return Ok(pkgcmd.refuse(env, "cannot write the brew formula", path.as_slice()))
+    }
+    pkgcmd.status(env, "Packaged", path.as_slice())
+    Ok(0)
+}
