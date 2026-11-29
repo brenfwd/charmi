@@ -466,7 +466,11 @@ note of its deepest path, none left out (each recursion's pieces: `max_depth` ti
 recursion, per `@recursive` function), then the 60 largest frames.  The wasm seed's bound is held under tests/unit/test_wasm.py's `STACK_BUDGET`.
 
 **Memory**.  `CHARMI_MEM_STATS=1` prints `charmc mem: STAGE live N MiB, peak N MiB` on stderr after each
-stage (the process allocator's counters; the wasm seed prints them too).  A compile that goes past the checkers frees
+stage (the process allocator's counters; the wasm seed prints them too), and after each top-level comptime
+evaluation `charmc ct: objects N aggs N enums N steps N branches N` (the evaluator's counters so far,
+`fnbody.ct_stats_line`; tests/unit/test_comptime_iter_cost.py bounds objects per loop round with it).  A dead
+local's object that no place expression named is reused by the next `bind` (`Evaluator.free_objs`), so a comptime
+loop stays at flat memory.  A compile that goes past the checkers frees
 the front end once `lower` has made the CIR (`driver.release_front_end`: the syntax trees, the tokens and the HIR's
 bodies; not for check-only compiles, which the language server reads afterwards), then gives the CIR's instruction
 list exact room for the checkers' additions (`Cir.make_check_room`); `--emit-llvm-raw` with `--stop-after=irbuild`
