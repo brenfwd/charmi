@@ -6,8 +6,8 @@ The fixture package `greet` ships the client `greet` and the daemon `greetd`, wh
 * only `greetd` gets a unit (and its secrets file); the .deb and .rpm scriptlets enable that unit alone;
 * the brew formula installs both programs and runs the daemon as its service;
 * the OCI entrypoint is the program with a service, or `[package.dist] entrypoint`;
-* a `[package.service]` with no program named like the package, a missing `--prebuilt` and a real build of
-  several programs are refused with help.
+* a `[package.service]` with no program named like the package, and a missing `--prebuilt` are refused with help (a build
+  from source is tests/charmc/test_package_bins_build.py).
 
     uv run python -m unittest tests.charmc.test_package_bins   (CHARMC=path overrides the binary)
 """
@@ -200,9 +200,6 @@ class RefusalTest(BinsCase):
 
     def test_a_program_without_its_prebuilt_binary(self) -> None:
         self.refused(MANIFEST_BINS, prebuilt=[f"greet={self.elf}"], want="no --prebuilt for the program greetd")
-
-    def test_a_real_build_of_several_programs_is_not_written_yet(self) -> None:
-        self.refused(MANIFEST_BINS, prebuilt=[], want="building the programs of a `[[bin]]` package is not written yet")
 
     def test_two_programs_with_one_name(self) -> None:
         self.refused(MANIFEST_BINS.replace('name = "greetd"', 'name = "greet"'), want="two `[[bin]]` entries are named")
