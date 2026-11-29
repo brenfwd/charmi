@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -61,15 +62,24 @@ def place_local(charmc: str) -> str:
     d = os.path.dirname(local)
     top = os.path.dirname(d)
     os.makedirs(d, exist_ok=True)
-    for old in os.listdir(top):
-        if os.path.join(top, old) != d:
-            shutil.rmtree(os.path.join(top, old), ignore_errors=True)
-    tmp = os.path.join(d, f".charmc.{os.getpid()}")
-    try:
-        os.link(charmc, tmp)
-    except OSError:
-        shutil.copy2(charmc, tmp)
-    os.replace(tmp, local)
+    # One placement per checkout at a time: a racing run's removal of "older" keys must not take the key another
+    # run has just made current, and each run's temp file is its own (pid and thread).
+    with open(top + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        os.makedirs(d, exist_ok=True)
+        for old in os.listdir(top):
+            if os.path.join(top, old) != d:
+                shutil.rmtree(os.path.join(top, old), ignore_errors=True)
+        tmp = os.path.join(d, f".charmc.{os.getpid()}.{threading.get_ident()}")
+        try:
+            os.link(charmc, tmp)
+        except OSError:
+            shutil.copy2(charmc, tmp)
+        try:
+            os.replace(tmp, local)  # a no-op that keeps `tmp` when `local` is already a link to the same file
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
     return local
 
 
@@ -100,6 +110,9 @@ def build(out: str) -> int:
         return 1
     part = os.path.join(out, f"charmc.part.{os.getpid()}")
     shutil.copy2(head, part)
+    with open(part, "rb") as f:  # on disk, and executable, before the name exists
+        os.fsync(f.fileno())
+    os.chmod(part, 0o755)
     os.replace(part, os.path.join(out, "charmc"))
     try:  # the hash -> commit index (WK8): a build that cannot be recorded is still a build
         toolchain_index.record(os.path.join(out, "charmc"), toolchain_index.head_commit(), toolchain_index.index_path())

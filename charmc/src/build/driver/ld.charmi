@@ -5,6 +5,7 @@ import backend.staticlink
 import backend.staticlink.dirs
 import backend.staticlink.elf
 import build.cheaders
+import build.driver.codegen.push_errno
 import build.driver.codegen.write_object
 import build.driver.link.command_note
 import build.driver.link.contains
@@ -33,12 +34,17 @@ import sema.run
 // ld: running the linker: LTO, static link, diagnostics of a failed link.
 import std.collections.List
 import std.heap
+import std.io.ErrorKind
+import std.io.IoError
 import std.llvm.target
 import std.mem
+import std.mem.Allocator
 import std.process
+import std.process.Child
 import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
+import std.testing
 
 pub fn link_in(
     env: &Env,
@@ -202,6 +208,30 @@ pub fn run_tool(
     run_tool_split(env, cmd_words, what, out, None, ds)
 }
 
+/// How many more times `run_tool_split` starts a program whose start failed for a reason that may pass (a busy
+/// executable, no process or memory to spare under load).
+const SPAWN_RETRIES: u32 = 4
+
+/// Whether a failed start may succeed again at once: not a missing or forbidden program.
+pub fn spawn_error_is_transient(k: ErrorKind) bool {
+    k != ErrorKind.NotFound and k != ErrorKind.PermissionDenied and k != ErrorKind.InvalidInput
+}
+
+/// `spawn`, started again up to `SPAWN_RETRIES` times after a transient failure.
+fn spawn_retrying(env: &Env, alloc: Allocator, c: &Command) !Child {
+    var retries: u32 = 0
+    while retries < SPAWN_RETRIES {
+        match env.spawner().spawn(alloc, c) {
+            Ok(child) => return Ok(child),
+            Err(e) => {
+                if not spawn_error_is_transient(e.kind()) { return Err(e) }
+                retries += 1
+            },
+        }
+    }
+    env.spawner().spawn(alloc, c)
+}
+
 /// `run_tool` with stdout into `out` and, when `errs` is given, stderr into
 /// it (else into `out` after stdout).
 pub fn run_tool_split(
@@ -218,16 +248,16 @@ pub fn run_tool_split(
     var c = Command.new(&cmd)
     c.stdout = Stdio.Pipe
     c.stderr = Stdio.Pipe
-    var child = match env.spawner().spawn(ds.alloc(), &c) {
+    var child = match spawn_retrying(env, ds.alloc(), &c) {
         Ok(ch) => ch,
-        Err(_) => {
-            // Temporary: the spawn error's text (Python's `[Errno N] ...: 'cc'`).
+        Err(e) => {
             let m = ds.mark()
             ds.push("cannot run ")?
             ds.push(what)?
             ds.push(" `")?
             ds.push(cc0)?
-            ds.push("`")?
+            ds.push("`: ")?
+            push_errno(ds, if e is IoError.Os(n) { Some(n) } else { None })?
             let msg = ds.since(m)
             cmd.deinit()
             let id = ds.error("F0201", msg, None, diagnostics.EMPTY)?
@@ -698,4 +728,12 @@ pub fn basename(p: []u8) []u8 {
     var k = p.len
     while k > 0 and at(p, k - 1) != 47 { k -= 1 }
     p.slice(k, p.len) ?? p
+}
+
+test "a start that failed under load is retried, a missing program is not" {
+    testing.expect(spawn_error_is_transient(ErrorKind.WouldBlock))?
+    testing.expect(spawn_error_is_transient(ErrorKind.OutOfMemory))?
+    testing.expect(spawn_error_is_transient(ErrorKind.Busy))?
+    testing.expect(not spawn_error_is_transient(ErrorKind.NotFound))?
+    testing.expect(not spawn_error_is_transient(ErrorKind.PermissionDenied))?
 }
