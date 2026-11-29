@@ -61,7 +61,7 @@ pub fn main(env: Env) !void {
     defer env.finish()
     let app = cli.parse(Doorbell, &env)               // unchanged call; instance file + shared file + env + flags
     defer app.deinit()
-    let dirs = app.dirs()                             // this instance's state and logs directories
+    let dirs = app.dirs(&env)                             // this instance's state and logs directories
     ..
 }
 ```
@@ -98,7 +98,7 @@ app.instance()      // ?cli.Instance: None on a plain run
 //   .file          // "/etc/tuff/survival.toml"
 //   .shared        // ?[]u8: "/etc/tuff/tuff.toml" when it exists
 app.instance_name() // ?[]u8, the same name
-app.dirs()          // service.Dirs, below
+app.dirs(&env)          // service.Dirs, below
 app.config_path()   // existing; the instance file when there is one
 ```
 
@@ -106,7 +106,7 @@ app.config_path()   // existing; the instance file when there is one
 
 The table is Linux; macOS and Windows roots are in section 3a, behind the same fields.
 
-`std.service.dirs(&env, name, instance)` (and `app.dirs()`, which passes the program's name and instance) gives:
+`std.service.dirs(&env, arena, name, instance)` (and `app.dirs(&env)`, which passes the program's name and instance) gives:
 
 | field | first of |
 |---|---|
@@ -208,9 +208,9 @@ docker run -v /srv/tuff/etc:/etc/tuff:ro -v /srv/tuff/survival:/var/lib/tuff/sur
 ## 3a. Platforms and service backends
 
 The model is OS-neutral: an instance is a config file, selected by `--instance NAME|PATH`; `app.instance()` and
-`app.dirs()` are the same API on every platform, and no std API assumes systemd.  Only the roots differ:
+`app.dirs(&env)` are the same API on every platform, and no std API assumes systemd.  Only the roots differ:
 
-| | config search path | state, logs (`app.dirs()`) |
+| | config search path | state, logs (`app.dirs(&env)`) |
 |---|---|---|
 | Linux | `$XDG_CONFIG_HOME/NAME`, `<exe>/../etc/NAME`, `/etc/NAME` | systemd's `$STATE_DIRECTORY`/`$LOGS_DIRECTORY`; else `$XDG_STATE_HOME/NAME/I` |
 | macOS | `~/Library/Application Support/NAME`, `<exe>/../etc/NAME` (covers `$(brew --prefix)/etc/NAME`), `/etc/NAME` | user: `~/Library/Application Support/NAME/I`, `~/Library/Logs/NAME/I`; daemon (root): `/Library/Application Support/NAME/I`, `/Library/Logs/NAME/I` |
@@ -313,7 +313,7 @@ error: `listen` cannot be packaged with `instances = true`: each instance listen
 | `toml.entries` skips malformed lines | `Entries.next()` stops at a line it cannot read; `it.malformed() ?toml.Malformed` (line, column, text, reason) after the loop, as a scanner's `err()`; `@cli.app` reports it as CF013 | S1 |
 | a `cli.parse` entry for an instance or an explicit path keeping credentials, warnings, snippets | `@cli.app(instances)` in `cli.parse`; `cli.parse_files` for given layers | S2 |
 | env prefix per instance must not collide | one `NAME_` prefix; per-process environment (`%i.env`); section 2 | S2 |
-| state and log dir helpers | `std.service.dirs`, `app.dirs()` | S3 |
+| state and log dir helpers | `std.service.dirs`, `app.dirs(&env)` | S3 |
 
 ## 7. Before / after: Tuff (`tuff/charmi/src/tuff/config/app.charmi`, 443 lines)
 
@@ -340,7 +340,7 @@ pub const Options = struct {
 pub fn with(comptime B: fn(&Run) _, env: &Env, body: B) B.result {
     let app = cli.parse(Options, env)
     defer app.deinit()
-    let dirs = app.dirs()
+    let dirs = app.dirs(&env)
     let dir = app.get().state_dir ?? dirs.state ?? "."
     defer var under = fmt("{}/logs", dir).to_string(env.allocator()).ok() ?? cli.fail(Options, env, "out of memory")
     body(&Run { opts: app.get(), instance: app.instance_name(), dir: dir, logs: dirs.logs ?? under.as_bytes() })
@@ -369,7 +369,7 @@ file setting `port`, `state-dir` or `world` is now CF012 at its line instead of 
 ## 9. Slices
 
 S1 (fixes, small): CONFIG_EXIT, the C0005 clash + `config_flag`, `toml.entries` malformed lines.  S2 (gated): `@cli.app(instances)`, `per_instance`, `parse_files`, credentials, `--print-config`.  S3:
-`std.service.dirs`, `app.dirs()`.  S4 (charmc tools): `[package.service] instances = true`, postinst/prerm, OCI env,
+`std.service.dirs`, `app.dirs(&env)`.  S4 (charmc tools): `[package.service] instances = true`, postinst/prerm, OCI env,
 man FILES.  S5: Tuff adopts (in the Tuff repo), by-example page, ergonomics review.  S6 (later): `cli.watch` follows
 both files of an instance.  S7: launchd backend (plists, macOS roots, `NAME service` on macOS).  S8: Windows SCM
 backend (`NAME-I` services, `%ProgramData%` roots).  Order S1 -> S2 -> S3 -> S4 -> S5; S3 and S4 may run in parallel after S2.
