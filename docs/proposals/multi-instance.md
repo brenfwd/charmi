@@ -104,6 +104,8 @@ app.config_path()   // existing; the instance file when there is one
 
 ### State and log directories: `std.service.Dirs`
 
+The table is Linux; macOS and Windows roots are in section 3a, behind the same fields.
+
 `std.service.dirs(&env, name, instance)` (and `app.dirs()`, which passes the program's name and instance) gives:
 
 | field | first of |
@@ -202,6 +204,29 @@ docker run -v /srv/tuff/etc:/etc/tuff:ro -v /srv/tuff/survival:/var/lib/tuff/sur
 
 * **Man page**: FILES lists `/etc/NAME/I.toml`, `/etc/NAME/NAME.toml (shared)`, `/etc/NAME/I.env`, the state and log
   directories; `NAME.toml(5)` marks `per_instance` keys.
+
+## 3a. Platforms and service backends
+
+The model is OS-neutral: an instance is a config file, selected by `--instance NAME|PATH`; `app.instance()` and
+`app.dirs()` are the same API on every platform, and no std API assumes systemd.  Only the roots differ:
+
+| | config search path | state, logs (`app.dirs()`) |
+|---|---|---|
+| Linux | `$XDG_CONFIG_HOME/NAME`, `<exe>/../etc/NAME`, `/etc/NAME` | systemd's `$STATE_DIRECTORY`/`$LOGS_DIRECTORY`; else `$XDG_STATE_HOME/NAME/I` |
+| macOS | `~/Library/Application Support/NAME`, `<exe>/../etc/NAME` (covers `$(brew --prefix)/etc/NAME`), `/etc/NAME` | user: `~/Library/Application Support/NAME/I`, `~/Library/Logs/NAME/I`; daemon (root): `/Library/Application Support/NAME/I`, `/Library/Logs/NAME/I` |
+| Windows | `%APPDATA%\NAME`, `<exe>\..\etc\NAME`, `%ProgramData%\NAME` | `%ProgramData%\NAME\I` (state), `%ProgramData%\NAME\I\logs` |
+
+Service backends, one per platform, all generated from the same settings struct:
+
+* **systemd**: the `NAME@.service` template plus `NAME.target` (section 3), installed by the package.
+* **launchd**: one plist per instance, `Label` `<reverse-dns>.NAME.I`, `ProgramArguments` `[NAME, --instance, I]`,
+  `KeepAlive`, `StandardOutPath` and `StandardErrorPath` in the instance's log directory.
+* **Windows SCM**: one service per instance, named `NAME-I`.
+* **`NAME service install|uninstall|list --instance I`**: a subcommand std.service generates that writes (or removes,
+  or lists) the platform's unit for an instance.  The same command everywhere; it is how instances are added on macOS
+  and Windows, where a package cannot install a template.  On Linux it runs `systemctl enable --now NAME@I` (the template is packaged).
+* **brew services** supports one service per formula: the formula's `service do` covers the single default instance
+  (a plain run); instances go through `NAME service install`.
 
 ## 4. Scaling ladder
 
@@ -345,7 +370,8 @@ file setting `port`, `state-dir` or `world` is now CF012 at its line instead of 
 S1 (fixes, small, `optimistic`): CONFIG_EXIT, T07NN + `config_flag`, `toml.entries` malformed lines.  S2 (gated): `@cli.app(instances)`, `per_instance`, `parse_files`, credentials, `--print-config`.  S3:
 `std.service.dirs`, `app.dirs()`.  S4 (charmc tools): `[package.service] instances = true`, postinst/prerm, OCI env,
 man FILES.  S5: Tuff adopts (in the Tuff repo), by-example page, ergonomics review.  S6 (later): `cli.watch` follows
-both files of an instance.  Order S1 -> S2 -> S3 -> S4 -> S5; S3 and S4 may run in parallel after S2.
+both files of an instance.  S7: launchd backend (plists, macOS roots, `NAME service` on macOS).  S8: Windows SCM
+backend (`NAME-I` services, `%ProgramData%` roots).  Order S1 -> S2 -> S3 -> S4 -> S5; S3 and S4 may run in parallel after S2.
 
 ## 10. Decisions (docs/decisions/unassigned/g63-*.md, numbered at landing)
 
