@@ -1,0 +1,505 @@
+// std.json.ct: JSON decoded at compile time (spec 6.1), no allocator.
+//
+//     const BLOCKS: []Block = json.decode_const([]Block, @embed_file("blocks.json"))
+//
+// `json.decode_const(T, text)` parses `text` in the compiler into a
+// `T`: bool, integers, floats, strings, slices, `?T` (null or absent) and
+// structs (keys by field name or `@json.field(name = ..)`; unknown keys are
+// ignored).  Storage is the comptime arena (`@comptime_alloc`, discarded after
+// compilation; the result reaches run time as a constant), so `std.json`'s
+// allocator-based `Document` is not used.  A malformed document or a value of
+// the wrong shape is a compile error (C0005) naming the JSON line and column.
+
+import std.json
+import std.json.derive
+import std.meta
+import std.meta.list.List
+import std.meta.text
+import std.str.parse as sparse
+
+const K_NULL: u8 = 0
+const K_BOOL: u8 = 1
+const K_NUMBER: u8 = 2
+const K_STRING: u8 = 3
+const K_ARRAY: u8 = 4
+const K_OBJECT: u8 = 5
+const MAX_DIGITS: usize = 30
+const QUOTA_PER_BYTE: usize = 100
+const DEFAULT_QUOTA: usize = 1000000
+
+// One value, in preorder: `next` is the node after its subtree; an object's
+// members are a key string node followed by the value's subtree.  `[start,
+// end)` is the source text (a string's content, without quotes); `esc` marks
+// a string with a backslash.
+const Node = struct { kind: u8, start: usize, end: usize, next: usize, esc: bool, truth: bool }
+
+// Compile error "json: MSG at line L, col C" for byte offset `at` of `t`.
+fn fail(comptime t: []u8, comptime at: usize, comptime msg: []u8) never {
+    comptime {
+        var line: usize = 1
+        var col: usize = 1
+        var i: usize = 0
+        while i < at and i < t.len {
+            if t[i] == 10 {
+                line += 1
+                col = 1
+            } else {
+                col += 1
+            }
+            i += 1
+        }
+        @compile_error(text.fmt("json: {} at line {}, col {}", (msg, line, col)))
+    }
+}
+
+fn cat(comptime a: []u8, comptime b: []u8) []u8 { text.concat(a, b) }
+
+const Parser = struct {
+    t: []u8,
+    pos: usize,
+    nodes: List(Node),
+
+    fn peek(self: &Self) u8 { if self.pos < self.t.len { self.t[self.pos] } else { 0 } }
+
+    fn skip_ws(self: &mut Self) void {
+        while self.pos < self.t.len {
+            let c = self.t[self.pos]
+            if c == 32 or c == 9 or c == 10 or c == 13 { self.pos += 1 } else { break }
+        }
+    }
+
+    fn expect(self: &mut Self, c: u8, msg: []u8) void {
+        if self.pos >= self.t.len or self.t[self.pos] != c { fail(self.t, self.pos, msg) }
+        self.pos += 1
+    }
+
+    fn word(self: &mut Self, w: []u8, kind: u8, truth: bool) void {
+        let start = self.pos
+        for c in w {
+            if self.pos >= self.t.len or self.t[self.pos] != c {
+                fail(self.t, start, "invalid literal")
+            }
+            self.pos += 1
+        }
+        self.nodes.push(Node {
+            kind: kind,
+            start: start,
+            end: self.pos,
+            next: self.nodes.len() + 1,
+            esc: false,
+            truth: truth
+        })
+    }
+
+    fn number(self: &mut Self) void {
+        let start = self.pos
+        if self.peek() == 45 { self.pos += 1 }
+        let int_start = self.pos
+        while self.peek() >= 48 and self.peek() <= 57 { self.pos += 1 }
+        if self.pos == int_start { fail(self.t, self.pos, "invalid number") }
+        if self.peek() == 46 {
+            self.pos += 1
+            let f = self.pos
+            while self.peek() >= 48 and self.peek() <= 57 { self.pos += 1 }
+            if self.pos == f { fail(self.t, self.pos, "invalid number: digits expected after `.`") }
+        }
+        if self.peek() == 101 or self.peek() == 69 {
+            self.pos += 1
+            if self.peek() == 43 or self.peek() == 45 { self.pos += 1 }
+            let e = self.pos
+            while self.peek() >= 48 and self.peek() <= 57 { self.pos += 1 }
+            if self.pos == e {
+                fail(self.t, self.pos, "invalid number: digits expected in the exponent")
+            }
+        }
+        self.nodes.push(Node {
+            kind: K_NUMBER,
+            start: start,
+            end: self.pos,
+            next: self.nodes.len() + 1,
+            esc: false,
+            truth: false
+        })
+    }
+
+    fn string(self: &mut Self) void {
+        let open = self.pos
+        self.expect(34, "`\"` expected")
+        let start = self.pos
+        var esc = false
+        loop {
+            if self.pos >= self.t.len { fail(self.t, open, "unterminated string") }
+            let c = self.t[self.pos]
+            if c == 34 { break }
+            if c < 32 { fail(self.t, self.pos, "control character in string") }
+            if c == 92 {
+                esc = true
+                self.pos += 1
+            }
+            self.pos += 1
+        }
+        self.nodes.push(Node {
+            kind: K_STRING,
+            start: start,
+            end: self.pos,
+            next: self.nodes.len() + 1,
+            esc: esc,
+            truth: false
+        })
+        self.pos += 1
+    }
+
+    fn value(self: &mut Self, depth: usize) void {
+        if depth > 200 { fail(self.t, self.pos, "nested too deeply") }
+        self.skip_ws()
+        let c = self.peek()
+        if self.pos >= self.t.len { fail(self.t, self.pos, "unexpected end of input") }
+        if c == 123 {
+            self.container(depth, K_OBJECT, 125)
+        } else if c == 91 {
+            self.container(depth, K_ARRAY, 93)
+        } else if c == 34 {
+            self.string()
+        } else if c == 116 {
+            self.word("true", K_BOOL, true)
+        } else if c == 102 {
+            self.word("false", K_BOOL, false)
+        } else if c == 110 {
+            self.word("null", K_NULL, false)
+        } else if c == 45 or (c >= 48 and c <= 57) {
+            self.number()
+        } else {
+            fail(self.t, self.pos, "unexpected character")
+        }
+    }
+
+    fn container(self: &mut Self, depth: usize, kind: u8, close: u8) void {
+        let me = self.nodes.len()
+        let start = self.pos
+        self.pos += 1
+        self.nodes.push(Node {
+            kind: kind,
+            start: start,
+            end: start,
+            next: 0,
+            esc: false,
+            truth: false
+        })
+        self.skip_ws()
+        if self.peek() == close {
+            self.pos += 1
+        } else {
+            loop {
+                if kind == K_OBJECT {
+                    self.skip_ws()
+                    self.string()
+                    self.skip_ws()
+                    self.expect(58, "`:` expected")
+                }
+                self.value(depth + 1)
+                self.skip_ws()
+                if self.peek() == 44 {
+                    self.pos += 1
+                } else if self.peek() == close {
+                    self.pos += 1
+                    break
+                } else if kind == K_OBJECT {
+                    fail(self.t, self.pos, "`,` or `}` expected")
+                } else {
+                    fail(self.t, self.pos, "`,` or `]` expected")
+                }
+            }
+        }
+        if self.nodes.set(me, Node {
+            kind: kind,
+            start: start,
+            end: self.pos,
+            next: self.nodes.len(),
+            esc: false,
+            truth: false
+        }) {}
+    }
+}
+
+// The decoder: `at(T, id)` reads node `id` as a `T` (generated per type).
+const Dec = struct {
+    t: []u8,
+    nodes: []Node,
+    comptime_only: Tokens,  // keeps a run-time `Dec` (and its `List` locals) out, as in `List`
+
+    fn node(self: &Self, id: usize) Node { self.nodes[id] }
+
+    fn want(self: &Self, id: usize, kind: u8, what: []u8) void {
+        if self.nodes[id].kind != kind {
+            fail(self.t, self.nodes[id].start, cat("expected ", what))
+        }
+    }
+
+    fn text(self: &Self, id: usize) []u8 {
+        let n = self.nodes[id]
+        self.t.slice(n.start, n.end) ?? ""
+    }
+
+    fn boolean(self: &Self, id: usize) bool {
+        self.want(id, K_BOOL, "a boolean")
+        self.nodes[id].truth
+    }
+
+    fn int(self: &Self, comptime T: type, id: usize) T {
+        self.want(id, K_NUMBER, "an integer")
+        let s = self.text(id)
+        var neg = false
+        var i: usize = 0
+        if s[0] == 45 {
+            neg = true
+            i = 1
+        }
+        if s.len - i > MAX_DIGITS { fail(self.t, self.nodes[id].start, "integer out of range") }
+        var acc: i128 = 0
+        while i < s.len {
+            let c = s[i]
+            if c < 48 or c > 57 {
+                fail(
+                    self.t,
+                    self.nodes[id].start,
+                    "expected an integer, found a fraction or exponent",
+                )
+            }
+            acc = acc * 10 + (c - 48) as i128
+            i += 1
+        }
+        if neg { acc = 0 - acc }
+        T.try_from(acc) ?? fail(self.t, self.nodes[id].start, "integer out of range")
+    }
+
+    fn float(self: &Self, comptime T: type, id: usize) T {
+        self.want(id, K_NUMBER, "a number")
+        let s = self.text(id)
+        comptime if T.size == 4 {
+            sparse.parse_f32(s) ?? fail(self.t, self.nodes[id].start, "invalid number")
+        } else {
+            sparse.parse_f64(s) ?? fail(self.t, self.nodes[id].start, "invalid number")
+        }
+    }
+
+    fn string(self: &Self, id: usize) []u8 {
+        self.want(id, K_STRING, "a string")
+        let n = self.nodes[id]
+        let raw = self.text(id)
+        if not n.esc { return raw }
+        var out = List(u8).init()
+        var i: usize = 0
+        while i < raw.len {
+            let c = raw[i]
+            if c != 92 {
+                out.push(c)
+                i += 1
+            } else {
+                let e = raw[i + 1]
+                i += 2
+                if e == 110 {
+                    out.push(10)
+                } else if e == 116 {
+                    out.push(9)
+                } else if e == 114 {
+                    out.push(13)
+                } else if e == 98 {
+                    out.push(8)
+                } else if e == 102 {
+                    out.push(12)
+                } else if e == 34 or e == 92 or e == 47 {
+                    out.push(e)
+                } else if e == 117 {
+                    i = self.unicode(raw, i, n.start, &mut out)
+                } else {
+                    fail(self.t, n.start + i - 1, "invalid escape")
+                }
+            }
+        }
+        out.as_slice()
+    }
+
+    // `\uXXXX` (and a surrogate pair) at `raw[i..]`, as UTF-8 onto `out`.
+    fn unicode(self: &Self, raw: []u8, at: usize, base: usize, out: &mut List(u8)) usize {
+        var i = at
+        var cp = self.hex4(raw, i, base)
+        i += 4
+        if cp >= 0xD800 and cp < 0xDC00 {
+            if i + 6 > raw.len or raw[i] != 92 or raw[i + 1] != 117 {
+                fail(self.t, base + i, "lone surrogate")
+            }
+            let lo = self.hex4(raw, i + 2, base)
+            if lo < 0xDC00 or lo > 0xDFFF { fail(self.t, base + i, "lone surrogate") }
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+            i += 6
+        }
+        if cp < 0x80 {
+            out.push(cp.truncate(u8))
+        } else if cp < 0x800 {
+            out.push((0xC0 | (cp >> 6)).truncate(u8))
+            out.push((0x80 | (cp & 63)).truncate(u8))
+        } else if cp < 0x10000 {
+            out.push((0xE0 | (cp >> 12)).truncate(u8))
+            out.push((0x80 | ((cp >> 6) & 63)).truncate(u8))
+            out.push((0x80 | (cp & 63)).truncate(u8))
+        } else {
+            out.push((0xF0 | (cp >> 18)).truncate(u8))
+            out.push((0x80 | ((cp >> 12) & 63)).truncate(u8))
+            out.push((0x80 | ((cp >> 6) & 63)).truncate(u8))
+            out.push((0x80 | (cp & 63)).truncate(u8))
+        }
+        i
+    }
+
+    fn hex4(self: &Self, raw: []u8, at: usize, base: usize) u32 {
+        if at + 4 > raw.len { fail(self.t, base + at, "invalid \\u escape") }
+        var v: u32 = 0
+        var k: usize = 0
+        while k < 4 {
+            let c = raw[at + k]
+            var d: u32 = 0
+            if c >= 48 and c <= 57 {
+                d = (c - 48) as u32
+            } else if c >= 97 and c <= 102 {
+                d = (c - 87) as u32
+            } else if c >= 65 and c <= 70 {
+                d = (c - 55) as u32
+            } else {
+                fail(self.t, base + at + k, "invalid \\u escape")
+            }
+            v = v * 16 + d
+            k += 1
+        }
+        v
+    }
+
+    fn array(self: &Self, comptime E: type, id: usize) []E {
+        self.want(id, K_ARRAY, "an array")
+        var out = List(E).init()
+        let end = self.nodes[id].next
+        var c = id + 1
+        while c < end {
+            out.push(self.at(E, c))
+            c = self.nodes[c].next
+        }
+        out.as_slice()
+    }
+
+    // The value of member `key` of object `obj`: the last one wins; absent is
+    // `None` for `?P` and a compile error otherwise.
+    fn field(self: &Self, comptime F: type, obj: usize, comptime key: []u8) F {
+        self.want(obj, K_OBJECT, "an object")
+        let end = self.nodes[obj].next
+        var found = false
+        var at: usize = 0
+        var c = obj + 1
+        while c < end {
+            if self.text(c) == key {
+                found = true
+                at = c + 1
+            }
+            c = self.nodes[c + 1].next
+        }
+        if found { return self.at(F, at) }
+        comptime if derive.is_option(F) {
+            None
+        } else {
+            fail(self.t, self.nodes[obj].start, cat("missing key ", cat("\"", cat(key, "\""))))
+        }
+    }
+
+    // A struct: its cells are written field by field through `@field`.
+    fn object(self: &Self, comptime T: type, id: usize) T {
+        self.want(id, K_OBJECT, "an object")
+        let p = @comptime_alloc(T, 1)
+        // SAFETY: the cell is written whole first, then field by field (a partial write of
+        // an uninitialized cell is C0004).
+        unsafe {
+            *p = zero(T)
+            comptime for f in T.fields {
+                @field(*p, f.name) = self.field(f.ty, id, derive.key_of(T, f.name))
+            }
+            *p
+        }
+    }
+
+    fn option(self: &Self, comptime T: type, id: usize) T {
+        if self.nodes[id].kind == K_NULL { None } else { Some(self.at(T.variants[0].payload, id)) }
+    }
+
+    fn at(self: &Self, comptime T: type, id: usize) T {
+        comptime if T.kind_of == .Bool {
+            self.boolean(id)
+        } else if T.kind_of == .Int {
+            self.int(T, id)
+        } else if T.kind_of == .Float {
+            self.float(T, id)
+        } else if T == []u8 {
+            self.string(id)
+        } else if T.kind_of == .Slice {
+            self.array(T.child, id)
+        } else if derive.is_option(T) {
+            self.option(T, id)
+        } else if T.kind_of == .Struct {
+            self.object(T, id)
+        } else {
+            @compile_error_at(
+                T,
+                cat(
+                    "json.decode at compile time cannot decode `",
+                    cat(T.name, "`: use bool, integers, floats, []u8, slices, ?T and structs"),
+                ),
+            )
+        }
+    }
+}
+
+// A placeholder `T` for the cell `object` fills in.
+fn zero(comptime T: type) T {
+    comptime if T.kind_of == .Bool {
+        false
+    } else if T.kind_of == .Int {
+        0 as T
+    } else if T.kind_of == .Float {
+        comptime if T.size == 4 {
+            sparse.parse_f32("0") ?? 0.0
+        } else {
+            sparse.parse_f64("0") ?? 0.0
+        }
+    } else if T == []u8 {
+        ""
+    } else if T.kind_of == .Slice {
+        &[]
+    } else if derive.is_option(T) {
+        None
+    } else {
+        zero_struct(T)
+    }
+}
+
+fn zero_struct(comptime T: type) Tokens {
+    let TT = meta.ident("T")
+    var inits = quote {}
+    var k: usize = 0
+    comptime for f in T.fields {
+        let ki = meta.lit(k)
+        let fname = meta.ident(f.name)
+        inits = inits.concat(quote { $fname: zero(($TT).fields[$ki].ty), })
+        k += 1
+    }
+    quote { $TT { $inits } }
+}
+
+/// Decodes the JSON `text` as a `T` at compile time; see the module doc.
+/// Call it as `json.decode_const(T, text)`.
+pub fn decode_text(comptime T: type, comptime src: []u8) T {
+    comptime {
+        @set_eval_quota(src.len * QUOTA_PER_BYTE + DEFAULT_QUOTA)  // the default 1,000,000 is too small for a large file
+        var p = Parser { t: src, pos: 0, nodes: List(Node).init() }
+        p.value(0)
+        p.skip_ws()
+        if p.pos < src.len { fail(src, p.pos, "trailing characters after the value") }
+        let d = Dec { t: src, nodes: p.nodes.as_slice(), comptime_only: quote {} }
+        d.at(T, 0)
+    }
+}
