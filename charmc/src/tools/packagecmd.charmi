@@ -9,20 +9,28 @@
 // path (man pages, `etc/NAME/NAME.toml`, completions: what the build emitted); `LICENSE*`, `COPYING*`, `NOTICE*`
 // and `[package.dist] include` under `share/doc/NAME/`.  A binary that is not fully static is refused.
 
+import build.events
 import build.inputs
 import build.manifest_edit
 import build.toolchain
 import diagnostics.Abort
 import std.collections.List
+import std.crypto.hash
 import std.env.Env
 import std.fs
+import std.io
 import std.mem
 import std.process.Command
 import std.str
 import std.target
 import std.testing
 import tools.debpkg
+import tools.licenses
+import tools.ocicmd
+import tools.ocipkg
+import tools.packageinclude
 import tools.packagemeta
+import tools.packageplan
 import tools.packager
 import tools.packagesign
 import tools.pkgcmd
@@ -31,7 +39,7 @@ import tools.sdunit
 
 pub const USAGE: []u8 =
     \\usage: charmi package [--target T]... [--all-targets] [--format F,..] [--prebuilt FILE]
-    \\                      [--sign KEYFILE] [--passphrase-file FILE]
+    \\                      [--sign KEYFILE] [--passphrase-file FILE] [--dry-run | --json]
     \\       charmi package keygen [--out PATH] [--pub PATH] [--passphrase-file FILE | --no-passphrase]
     \\       charmi package verify FILE [--pub FILE | --public-key BASE64] [--sig FILE]
     \\
@@ -47,10 +55,18 @@ pub const USAGE: []u8 =
     \\                               as conffiles); no dpkg needed.  Fields from [package] name, version,
     \\                               description, authors (the first is the Maintainer), homepage, and
     \\                               `[package.dist.deb] recommends` / `suggests`; no Depends (binaries are static)
+    \\                          oci  NAME-VERSION-oci/ (an OCI image layout, multi-arch for several Linux targets)
+    \\                               and NAME-VERSION-oci.tar (`podman load` / `docker load`), from scratch,
+    \\                               plus NAME-compose.yaml; `[package.dist] entrypoint`, `ca-roots`
     \\  --prebuilt FILE         package this executable for the one target instead of building it
     \\  --sign KEYFILE          sign each archive and SHA256SUMS with a minisign Ed25519 key (writes .minisig);
     \\                          overrides `[package.dist] sign-key`
     \\  --passphrase-file FILE  read the signing key passphrase from FILE (overrides `sign-passphrase-file`)
+    \\  --dry-run              print each target's sysroot (size and origin of every file) and write nothing:
+    \\                          the binary is still built (the build cache reuses an unchanged one), no archive,
+    \\                          checksum or image is made and no post-archive hook runs
+    \\  --json                  NDJSON on stdout instead of the status lines: one `artifact` event per file
+    \\                          written (path, profile, size, sha256), then `finished` (docs/getting-started.md)
     \\  --allow-toolchain-mismatch
     \\                          package although the workspace `toolchain` pin is not this charmi (an error otherwise)
     \\  -h, --help              print this help and exit
@@ -59,7 +75,7 @@ pub const USAGE: []u8 =
     \\  (stripped on Linux unless `[package.dist] strip = false`); symlinks from `[package.dist] links`
     \\  (`links = { "bin/alias" = "NAME" }`); the files under target/release/artifacts/ (share/man/...,
     \\  etc/NAME/...); LICENSE* and `[package.dist] include` files (including `../` workspace paths) in
-    \\  share/doc/NAME/.  An executable with a dynamic loader or shared library is refused.
+    \\  share/doc/NAME/, with THIRD_PARTY.md (the licenses of the vendored dependencies every Charmi binary links).  An executable with a dynamic loader or shared library is refused.
     \\
     \\  Hooks (charmi.toml): `[package.dist.hooks]` or `[package.dist.hooks."TARGET"]` with
     \\    post-link     = "CMD"   run on each linked binary ({binary}, {target}, {name}); may rewrite it
@@ -109,6 +125,8 @@ const Run = struct {
     strip: bool,
     /// `[package.service]` (`present` false: no service files).
     service: &sdunit.Service,
+    /// `--dry-run`: stage and print, write nothing.
+    dry_run: bool,
 }
 
 // The command line, after the command.
@@ -118,6 +136,8 @@ const Options = struct {
     sign_key: ?[]u8,
     passphrase_file: ?[]u8,
     allow_toolchain_mismatch: bool,
+    dry_run: bool,
+    json: bool,
 }
 
 fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
@@ -292,103 +312,6 @@ fn is_license_name(name: []u8) bool {
     false
 }
 
-// The number of leading `../` segments in `path` (ignoring leading `./`).
-fn leading_parent_count(path: []u8) usize {
-    var rest = path
-    var count: usize = 0
-    while true {
-        if mem.starts_with(rest, "../") {
-            count +%= 1
-            rest = rest.slice(3, rest.len) ?? ""
-        } else if mem.starts_with(rest, "./") {
-            rest = rest.slice(2, rest.len) ?? ""
-        } else {
-            break
-        }
-    }
-    count
-}
-
-fn slash_count(path: []u8) usize {
-    var n: usize = 0
-    for b in path {
-        if b == 47 { n +%= 1 }
-    }
-    n
-}
-
-fn parent_dir(path: []u8) ?[]u8 {
-    if path.len <= 1 { return None }
-    var i = path.len -% 1
-    while i > 0 {
-        if *(path.get(i) ?? &0u8) == 47 { return Some(path.slice(0, i) ?? "/") }
-        i -%= 1
-    }
-    None
-}
-
-fn is_within_root(path: []u8, root: []u8) bool {
-    if eq(path, root) { return true }
-    if eq(root, "/") { return mem.starts_with(path, "/") }
-    mem.starts_with(path, root) and *(path.get(root.len) ?? &0u8) == 47
-}
-
-fn is_workspace_or_repo_root(env: &Env, dir: []u8) Abort!bool {
-    let alloc = env.allocator()
-    defer var git_path = List(u8).init(alloc)
-    join(&mut git_path, dir, "/.git", "")?
-    if env.fs().stat(git_path.as_slice()).is_ok() { return Ok(true) }
-    defer var toml_path = List(u8).init(alloc)
-    join(&mut toml_path, dir, "/charmi.toml", "")?
-    if read_bytes(env, toml_path.as_slice()) is Some(text) {
-        defer text.deinit()
-        let ws_key: [_][]u8 = ["workspace"]
-        if packagemeta.kind_at(alloc, text.as_slice(), &ws_key) is Some(.Table) {
-            return Ok(true)
-        }
-    }
-    Ok(false)
-}
-
-// Finds the confinement root for `[package.dist] include`: the nearest ancestor with `[workspace]` or `.git`,
-// else `pkg_root` itself.
-fn find_confine_root(env: &Env, pkg_root: []u8, out: &mut List(u8)) Abort!void {
-    var cur = pkg_root
-    for _ in 0..32 {
-        if is_workspace_or_repo_root(env, cur)? {
-            out.extend_from_slice(cur)?
-            return Ok()
-        }
-        cur = parent_dir(cur) ?? break
-    }
-    out.extend_from_slice(pkg_root)?
-    Ok()
-}
-
-// The destination path below `share/doc/NAME/` for a `[package.dist] include` entry: leading `./` and `../`
-// segments (for files at the workspace root, like `../LICENSE`) are stripped; the remaining path must be a clean
-// relative path.
-fn doc_rel_path(path: []u8) ?[]u8 {
-    var rest = path
-    while true {
-        if mem.starts_with(rest, "../") {
-            rest = rest.slice(3, rest.len) ?? ""
-        } else if mem.starts_with(rest, "./") {
-            rest = rest.slice(2, rest.len) ?? ""
-        } else {
-            break
-        }
-    }
-    if packager.is_clean_path(rest) { Some(rest) } else { None }
-}
-
-// Whether `file` climbs above the confinement root (`max_up` `../` segments allowed) or resolves outside it.
-fn include_escapes(alloc: mem.Allocator, file: []u8, max_up: usize, root: []u8) bool {
-    if leading_parent_count(file) > max_up { return true }
-    defer var resolved = List(u8).init(alloc)
-    inputs.realpath_now(file, &mut resolved) and not is_within_root(resolved.as_slice(), root)
-}
-
 fn refuse_include_path(env: &Env, file: []u8) Abort!u8 {
     defer var m = List(u8).init(env.allocator())
     join(&mut m, "`[package.dist] include` path `", file, "` is not a relative file path")?
@@ -427,9 +350,11 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
         return fail(env, "cannot resolve the package root directory", "")
     }
     defer var confine_root = List(u8).init(alloc)
-    find_confine_root(env, pkg_root.as_slice(), &mut confine_root)?
-    let max_up = if slash_count(pkg_root.as_slice()) >= slash_count(confine_root.as_slice()) {
-        slash_count(pkg_root.as_slice()) -% slash_count(confine_root.as_slice())
+    packageinclude.find_confine_root(env, pkg_root.as_slice(), &mut confine_root)?
+    let max_up = if packageinclude.slash_count(pkg_root.as_slice()) >=
+        packageinclude.slash_count(confine_root.as_slice()) {
+        packageinclude.slash_count(pkg_root.as_slice()) -%
+            packageinclude.slash_count(confine_root.as_slice())
     } else {
         0
     }
@@ -439,7 +364,7 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
         packagemeta.split_nul(root.as_slice(), &mut names)?
         for n in names.iter() {
             if not is_license_name(*n) or inputs.isdir_now(env, *n) { continue }
-            if include_escapes(alloc, *n, max_up, confine_root.as_slice()) {
+            if packageinclude.include_escapes(alloc, *n, max_up, confine_root.as_slice()) {
                 return refuse_include(env, *n)
             }
             defer let data = read_bytes(env, *n) ?? continue
@@ -458,8 +383,8 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
     defer var files = List([]u8).init(alloc)
     packagemeta.split_nul(included.as_slice(), &mut files)?
     for f in files.iter() {
-        let dest = doc_rel_path(*f) ?? return refuse_include_path(env, *f)
-        if include_escapes(alloc, *f, max_up, confine_root.as_slice()) {
+        let dest = packageinclude.doc_rel_path(*f) ?? return refuse_include_path(env, *f)
+        if packageinclude.include_escapes(alloc, *f, max_up, confine_root.as_slice()) {
             return refuse_include(env, *f)
         }
         defer let data = read_bytes(env, *f) ?? continue
@@ -472,6 +397,47 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
         }
     }
     Ok(0)
+}
+
+/// Stages the binary, the build's artifacts, the service files, the docs and THIRD_PARTY.md (the first five
+/// `ORIGINS`), recording in `ends` the item count after each.  Exit status: 0 staged, else the refusal's.
+fn stage_files(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    st: &mut packager.Staging,
+    bin: []u8,
+    art_dir: []u8,
+    ends: &mut List(usize),
+) Abort!u8 {
+    defer var bin_path = List(u8).init(env.allocator())
+    join(&mut bin_path, "bin/", run.name, "")?
+    var staged = st.put(bin_path.as_slice(), bin, true)?
+    ends.push(st.items.len())?
+    staged = staged and stage_tree(env, st, art_dir, "", not run.completions)?
+    ends.push(st.items.len())?
+    staged = staged and stage_service(run, tgt, st)?
+    ends.push(st.items.len())?
+    if not staged { return fail(env, "a file path is too long for a tar header in ", tgt) }
+    let docs_st = stage_docs(env, run, tgt, st)?
+    if docs_st != 0 { return Ok(docs_st) }
+    ends.push(st.items.len())?
+    if not stage_third_party(run, st)? {
+        return fail(env, "a file path is too long for a tar header in ", tgt)
+    }
+    ends.push(st.items.len())?
+    Ok(0)
+}
+
+/// `share/doc/NAME/THIRD_PARTY.md`, from the licenses the release charmc embeds (a file of `include` wins).
+fn stage_third_party(run: &Run, st: &mut packager.Staging) Abort!bool {
+    let alloc = st.names.alloc
+    defer var rel = List(u8).init(alloc)
+    join(&mut rel, DOC_PREFIX, run.dist_name, "/THIRD_PARTY.md")?
+    if is_staged(st, rel.as_slice()) { return Ok(true) }
+    defer var text = List(u8).init(alloc)
+    licenses.third_party_md(&mut text)?
+    st.put(rel.as_slice(), text.as_slice(), false)
 }
 
 /// Symbolic links from `[package.dist] links` (`{ "bin/charmi" = "charmc" }`).  Exit status: 0 staged, 1 refused.
@@ -597,6 +563,7 @@ fn is_linux(tgt: []u8) bool { mem.ends_with(short_of(tgt), "-linux") }
 fn is_package_artifact(name: []u8) bool {
     mem.ends_with(name, ".tar.gz") or
         mem.ends_with(name, ".deb") or
+        mem.ends_with(name, "-oci.tar") or
         mem.ends_with(name, ".zip") or
         mem.ends_with(name, ".rpm") or
         mem.ends_with(name, ".tar.zst")
@@ -756,6 +723,7 @@ fn stage_target(
     tgt: []u8,
     st: &mut packager.Staging,
     long: &mut List(u8),
+    ends: &mut List(usize),
 ) Abort!u8 {
     let alloc = env.allocator()
     defer var work = List(u8).init(alloc)
@@ -790,14 +758,8 @@ fn stage_target(
             ),
         )
     }
-    defer var bin_path = List(u8).init(alloc)
-    join(&mut bin_path, "bin/", run.name, "")?
-    let staged = st.put(bin_path.as_slice(), bin.as_slice(), true)? and
-        stage_tree(env, st, art_dir.as_slice(), "", not run.completions)? and
-        stage_service(run, tgt, st)?
-    if not staged { return fail(env, "a file path is too long for a tar header in ", tgt) }
-    let docs_st = stage_docs(env, run, tgt, st)?
-    if docs_st != 0 { return Ok(docs_st) }
+    let files_st = stage_files(env, run, tgt, st, bin.as_slice(), art_dir.as_slice(), ends)?
+    if files_st != 0 { return Ok(files_st) }
     let links_st = stage_links(env, run, tgt, st)?
     if links_st != 0 { return Ok(links_st) }
     if run.formats.deb and debpkg.arch_of(tgt).is_some() {
@@ -1000,15 +962,52 @@ fn write_deb(
     write_artifact(env, run, tgt, file.as_slice(), deb.as_slice(), archives)
 }
 
-/// Packages one target in every asked format; appends each artifact's path and a NUL to `archives`.
-fn package_target(env: &Env, run: &Run, tgt: []u8, archives: &mut List(u8)) Abort!u8 {
+/// Packages one target in every asked format; appends each artifact's path and a NUL to `archives`, and adds the
+/// target's image to `image` (written after every target).
+fn package_target(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    image: &mut Image,
+    archives: &mut List(u8),
+) Abort!u8 {
     defer var st = packager.Staging.init(env.allocator())
     defer var long = List(u8).init(env.allocator())
-    let staged = stage_target(env, run, tgt, &mut st, &mut long)?
+    defer var ends = List(usize).init(env.allocator())
+    let staged = stage_target(env, run, tgt, &mut st, &mut long, &mut ends)?
     if staged != 0 { return Ok(staged) }
+    if run.dry_run {
+        packageplan.print_plan(
+            env,
+            run.dist_name,
+            run.version,
+            run.prebuilt,
+            tgt,
+            &st,
+            ends.as_slice(),
+        )
+        return Ok(0)
+    }
     let tarball = write_tarball(env, run, tgt, &st, archives)?
-    if tarball != 0 or not run.formats.deb { return Ok(tarball) }
-    write_deb(env, run, tgt, &st, long.as_slice(), archives)
+    if tarball != 0 { return Ok(tarball) }
+    if run.formats.deb {
+        let deb = write_deb(env, run, tgt, &st, long.as_slice(), archives)?
+        if deb != 0 { return Ok(deb) }
+    }
+    if not run.formats.oci { return Ok(0) }
+    ocicmd.add_target(env, &mut image.layout, &image.config, image.settings, tgt, &st, run.epoch)
+}
+
+/// The OCI image of a run (`--format oci`): its layout so far, and what every platform shares.
+const Image = linear struct {
+    layout: ocipkg.Image,
+    settings: &ocicmd.Settings,
+    config: ocipkg.Config,
+
+    fn deinit(self: Self) void {
+        let Image { layout, .. } = self
+        layout.deinit()
+    }
 }
 
 /// Writes the `.sha256` sidecar for the archive at `path`.
@@ -1058,6 +1057,14 @@ fn parse_args(
             opts.allow_toolchain_mismatch = true
             continue
         }
+        if eq(word, "--dry-run") {
+            opts.dry_run = true
+            continue
+        }
+        if eq(word, "--json") {
+            opts.json = true
+            continue
+        }
         // `--opt value` or `--opt=value`
         let eq_at = mem.index_of(u8, word, 61)
         let a = word.slice(0, eq_at ?? word.len) ?? word
@@ -1099,7 +1106,7 @@ fn add_words(list: []u8, out: &mut List(u8)) Abort!void {
 /// The formats of `words` (NUL-terminated; `[package.dist] formats` and `--format`).  None: one is not
 /// written today (reported, with help).
 fn formats_of(env: &Env, words: []u8) Abort!?packagemeta.Formats {
-    var f = packagemeta.Formats { deb: false }
+    var f = packagemeta.Formats { deb: false, oci: false }
     defer var parts = List([]u8).init(env.allocator())
     packagemeta.split_nul(words, &mut parts)?
     for w in parts.iter() {
@@ -1292,8 +1299,48 @@ fn no_options() Options {
         prebuilt: None,
         sign_key: None,
         passphrase_file: None,
-        allow_toolchain_mismatch: false
+        allow_toolchain_mismatch: false,
+        dry_run: false,
+        json: false
     }
+}
+
+/// Packages every target, then writes the image of them all.  Exit status: 0 fine, else the failure's.
+fn package_all(
+    env: &Env,
+    run: &Run,
+    wanted: [][]u8,
+    image: &mut Image,
+    archives: &mut List(u8),
+) Abort!u8 {
+    for t in wanted {
+        let st = package_target(env, run, t, image, archives)?
+        if st != 0 { return Ok(st) }
+    }
+    if not run.formats.oci or run.dry_run { return Ok(0) }
+    ocicmd.write(env, &mut image.layout, &image.config, run.epoch, archives)
+}
+
+fn image_of(
+    alloc: mem.Allocator,
+    run: &Run,
+    service: &sdunit.Service,
+    settings: &ocicmd.Settings,
+) Image {
+    let config = ocipkg.Config {
+        name: run.dist_name,
+        version: run.version,
+        entrypoint: settings.entrypoint.as_slice(),
+        description: run.meta.description.as_slice(),
+        license: run.meta.license.as_slice(),
+        homepage: run.meta.homepage.as_slice(),
+        port: ocipkg.port_of(service.listen.as_slice()),
+        check: false,
+        instances: settings.instances,
+        ca_source: "",
+        ca_digest: "",
+    }
+    Image { layout: ocipkg.Image.init(alloc), settings: settings, config: config }
 }
 
 // The command line, then the toolchain pin; Some(status) ends the command.
@@ -1305,16 +1352,38 @@ fn parse_and_gate(
     formats: &mut List(u8),
 ) Abort!?u8 {
     if parse_args(env, argv, opts, wanted, formats)? is Some(status) { return Ok(Some(status)) }
+    if opts.dry_run and opts.json {
+        return Ok(Some(usage_error(env, "--dry-run prints the plan as text; ", "drop --json", "")))
+    }
     toolchain.package_gate(env, opts.allow_toolchain_mismatch)
 }
 
-/// `charmi package` (`argv` after the command): 0 done, 1 refused or failed, 2 usage.
+/// Whether `--json` is among the arguments (read before parsing, so even a usage error ends with `finished`).
+fn wants_json(argv: [][]u8) bool {
+    for a in argv {
+        if eq(a, "--json") { return true }
+    }
+    false
+}
+
+/// `charmi package` (`argv` after the command): 0 done, 1 refused or failed, 2 usage.  With `--json` the last
+/// line of stdout is the `finished` event.
 pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     if argv.get(0) is Some(sub) {
         let rest = argv.slice(1, argv.len) ?? argv.slice(0, 0) ?? argv
         if eq(*sub, "keygen") { return packagesign.keygen_main(env, rest) }
         if eq(*sub, "verify") { return packagesign.verify_main(env, rest) }
     }
+    let status = package_main(env, argv)?
+    if wants_json(argv) {
+        defer var out = List(u8).init(env.allocator())
+        events.put_finished_profile(status, packageplan.RELEASE_PROFILE, &mut out)?
+        let _ = env.stdout().write_all(out.as_slice())
+    }
+    Ok(status)
+}
+
+fn package_main(env: &Env, argv: [][]u8) Abort!u8 {
     let alloc = env.allocator()
     defer var listed = List(u8).init(alloc)  // before `wanted`, which holds slices of it
     defer var words = List(u8).init(alloc)
@@ -1360,13 +1429,17 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
         completions: packagemeta.bool_at(alloc, manifest.as_slice(), &COMPLETIONS_PATH) ?? true,
         strip: packagemeta.bool_at(alloc, manifest.as_slice(), &STRIP_PATH) ?? true,
         service: &service,
+        dry_run: opts.dry_run,
     }
     defer var archives = List(u8).init(alloc)
-    for t in wanted.iter() {
-        let st = package_target(env, &run, *t, &mut archives)?
-        if st != 0 { return Ok(st) }
-    }
-    finish_outputs(env, &run, &opts, archives.as_slice())
+    defer var oci_settings = ocicmd.Settings.init(alloc)
+    oci_settings.load(manifest.as_slice(), run.name)?
+    defer var image = image_of(alloc, &run, &service, &oci_settings)
+    let packaged = package_all(env, &run, wanted.as_slice(), &mut image, &mut archives)?
+    if packaged != 0 or opts.dry_run { return Ok(packaged) }
+    let finished = finish_outputs(env, &run, &opts, archives.as_slice())?
+    if finished == 0 and opts.json { packageplan.put_artifact_events(env, archives.as_slice())? }
+    Ok(finished)
 }
 
 test "target names" {
@@ -1388,10 +1461,4 @@ test "archive and include path normalization" {
     testing.expect(not packager.is_clean_path("bin/charmi/"))?
     testing.expect(not packager.is_clean_path("bin/../charmi"))?
     testing.expect(not packager.is_clean_path("bin//charmi"))?
-    testing.expect(doc_rel_path("../LICENSE") is Some("LICENSE"))?
-    testing.expect(doc_rel_path("../../docs/README.md") is Some("docs/README.md"))?
-    testing.expect(doc_rel_path("./NOTICE") is Some("NOTICE"))?
-    testing.expect(doc_rel_path("/etc/passwd").is_none())?
-    testing.expect(doc_rel_path("a/../b").is_none())?
-    testing.expect(doc_rel_path("..").is_none())?
 }
