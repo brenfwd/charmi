@@ -1,0 +1,372 @@
+// brewformula: the Homebrew formula `charmi package --format brew` writes (docs/proposals/app-packager.md,
+// "Homebrew"): one `url`/`sha256` per macOS and Linux target, `bin.install`, man pages, completions, and a
+// `service do` block for the single default instance.  A multi-instance service (`[package.service] instances =
+// true`) gets no `service do`; its caveats say to use `NAME service install --instance I` (docs/proposals/
+// multi-instance.md 3a).  Pure functions over byte lists; packagebrew does the I/O.
+
+import diagnostics.Abort
+import std.ascii
+import std.collections.List
+import std.mem
+import std.testing
+
+const OS_MACOS: usize = 0
+const OS_LINUX: usize = 1
+const ARCH_ARM: usize = 0
+const ARCH_INTEL: usize = 1
+const OS_BLOCKS: [_][]u8 = ["on_macos", "on_linux"]
+const ARCH_BLOCKS: [_][]u8 = ["on_arm", "on_intel"]
+pub const SLOTS: usize = 4
+const MAN_DIR: []u8 = "share/man/man1/"
+const BASH_DIR: []u8 = "share/bash-completion/"
+const ZSH_DIR: []u8 = "share/zsh/"
+const FISH_DIR: []u8 = "share/fish/"
+
+/// The slot (`os * 2 + arch`) of a target, e.g. `aarch64-macos` or `x86_64-unknown-linux-gnu`; none for a
+/// target Homebrew does not run on (wasm, Windows, ...).
+pub fn slot_of(tgt: []u8) ?usize {
+    var os = OS_LINUX
+    if mem.index_of_slice(u8, tgt, "macos").is_some() or
+        mem.index_of_slice(u8, tgt, "darwin").is_some() {
+        os = OS_MACOS
+    } else if mem.index_of_slice(u8, tgt, "linux").is_none() {
+        return None
+    }
+    if mem.starts_with(tgt, "aarch64") or mem.starts_with(tgt, "arm64") {
+        return Some(os * 2 + ARCH_ARM)
+    }
+    if mem.starts_with(tgt, "x86_64") { return Some(os * 2 + ARCH_INTEL) }
+    None
+}
+
+/// What the formula installs besides the program, from the staged tree: man pages and the first file of each
+/// shell's completions (the same on every target); and what `[package.service]` asks for.
+pub const Extras = linear struct {
+    /// `[package.service]` is present, and has `instances = true`.
+    pub service: bool,
+    pub instances: bool,
+    pub man: bool,
+    pub bash: List(u8),
+    pub zsh: List(u8),
+    pub fish: List(u8),
+
+    pub fn init(alloc: mem.Allocator, service: bool, instances: bool) Extras {
+        Extras {
+            service: service,
+            instances: instances,
+            man: false,
+            bash: List(u8).init(alloc),
+            zsh: List(u8).init(alloc),
+            fish: List(u8).init(alloc)
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Extras { bash, zsh, fish, .. } = self
+        bash.deinit()
+        zsh.deinit()
+        fish.deinit()
+    }
+
+    /// Notes one staged path (a directory ends in `/`).
+    pub fn note(self: &mut Self, path: []u8) Abort!void {
+        if mem.ends_with(path, "/") { return Ok({}) }
+        if mem.starts_with(path, MAN_DIR) { self.man = true }
+        note_first(&mut self.bash, path, BASH_DIR)?
+        note_first(&mut self.zsh, path, ZSH_DIR)?
+        Ok(note_first(&mut self.fish, path, FISH_DIR)?)
+    }
+}
+
+fn note_first(slot: &mut List(u8), path: []u8, dir: []u8) Abort!void {
+    if slot.len() > 0 or not mem.starts_with(path, dir) { return Ok({}) }
+    Ok(slot.extend_from_slice(path)?)
+}
+
+/// Everything the formula text depends on.  `urls` and `shas` are indexed by `slot_of`; "" is no such target.
+pub const Spec = struct {
+    /// `[package.dist] name`: the formula's class and file name.
+    pub dist_name: []u8,
+    /// The program `bin.install` puts on the PATH.
+    pub program: []u8,
+    pub version: []u8,
+    pub desc: []u8,
+    pub homepage: []u8,
+    /// `[package] license`, an SPDX expression.
+    pub license: []u8,
+    pub urls: [SLOTS][]u8,
+    pub shas: [SLOTS][]u8,
+    pub extras: &Extras,
+    /// `[package.service]` is present.
+    pub service: bool,
+    /// `[package.service] instances = true`.
+    pub instances: bool,
+}
+
+fn put_all(out: &mut List(u8), parts: [][]u8) Abort!void {
+    for p in parts { out.extend_from_slice(p)? }
+    Ok({})
+}
+
+/// `"text"` as a Ruby double-quoted literal: `\`, `"` and `#` (interpolation) escaped.
+fn ruby_str(s: []u8, out: &mut List(u8)) Abort!void {
+    out.push(34)?
+    for b in s {
+        if b == 34 or b == 92 or b == 35 { out.push(92)? }
+        out.push(b)?
+    }
+    Ok(out.push(34)?)
+}
+
+/// `dist_name` as a Ruby class: `my-app_2` is `MyApp2`.
+fn class_name(name: []u8, out: &mut List(u8)) Abort!void {
+    var up = true
+    for b in name {
+        if b == b'-' or b == b'_' or b == b'.' {
+            up = true
+            continue
+        }
+        out.push(if up { ascii.to_upper(b) } else { b })?
+        up = false
+    }
+    Ok({})
+}
+
+/// `license "MIT"`, or `license any_of: ["MIT", "Apache-2.0"]` for `A OR B` (`all_of:` for `AND`).
+fn put_license(expr: []u8, out: &mut List(u8)) Abort!void {
+    if expr.len == 0 { return Ok({}) }
+    let has_or = mem.index_of_slice(u8, expr, " OR ").is_some()
+    let has_and = mem.index_of_slice(u8, expr, " AND ").is_some()
+    if has_or == has_and {
+        put_all(out, &["  license "])?
+        ruby_str(expr, out)?
+        return Ok(out.push(10)?)
+    }
+    let sep: []u8 = if has_or { " OR " } else { " AND " }
+    put_all(out, &["  license ", if has_or { "any_of" } else { "all_of" }, ": ["])?
+    var rest = expr
+    var first = true
+    while true {
+        let at = mem.index_of_slice(u8, rest, sep)
+        let part = rest.slice(0, at ?? rest.len) ?? ""
+        if not first { out.extend_from_slice(", ")? }
+        first = false
+        ruby_str(part, out)?
+        if at is Some(i) { rest = rest.slice(i +% sep.len, rest.len) ?? "" } else { break }
+    }
+    put_all(out, &["]\n"])
+}
+
+fn put_platforms(spec: &Spec, out: &mut List(u8)) Abort!void {
+    for os in 0 as usize..2 {
+        if spec.urls[os * 2].len == 0 and spec.urls[os * 2 + 1].len == 0 { continue }
+        put_all(out, &["\n  ", OS_BLOCKS[os], " do\n"])?
+        for arch in 0 as usize..2 {
+            let url = spec.urls[os * 2 + arch]
+            if url.len == 0 { continue }
+            put_all(out, &["    ", ARCH_BLOCKS[arch], " do\n      url "])?
+            ruby_str(url, out)?
+            out.extend_from_slice("\n      sha256 ")?
+            ruby_str(spec.shas[os * 2 + arch], out)?
+            out.extend_from_slice("\n    end\n")?
+        }
+        out.extend_from_slice("  end\n")?
+    }
+    Ok({})
+}
+
+fn put_install(spec: &Spec, out: &mut List(u8)) Abort!void {
+    put_all(out, &["\n  def install\n    bin.install \"bin/", spec.program, "\"\n"])?
+    if spec.extras.man { out.extend_from_slice("    man1.install Dir[\"share/man/man1/*\"]\n")? }
+    let shells: [_][]u8 = ["bash_completion", "zsh_completion", "fish_completion"]
+    let files = [
+        spec.extras.bash.as_slice(),
+        spec.extras.zsh.as_slice(),
+        spec.extras.fish.as_slice(),
+    ]
+    for i in 0 as usize..shells.len {
+        let file = files[i]
+        if file.len == 0 { continue }
+        put_all(out, &["    ", shells[i], ".install "])?
+        ruby_str(file, out)?
+        out.push(10)?
+    }
+    Ok(out.extend_from_slice("  end\n")?)
+}
+
+/// `service do` for the one default instance, as the launchd agent and the systemd unit run it.
+fn put_service(spec: &Spec, out: &mut List(u8)) Abort!void {
+    put_all(out, &[
+        "\n  service do\n    run [opt_bin/\"",
+        spec.program,
+        "\"]\n    keep_alive crashed: true\n    log_path var/\"log/",
+        spec.program,
+        ".log\"\n    error_log_path var/\"log/",
+        spec.program,
+        ".log\"\n  end\n",
+    ])
+}
+
+fn put_caveats(spec: &Spec, out: &mut List(u8)) Abort!void {
+    put_all(out, &[
+        "\n  def caveats\n    <<~EOS\n      ",
+        spec.program,
+        " runs one service per instance; there is no default service.  Install each with:\n        ",
+        spec.program,
+        " service install --instance I\n    EOS\n  end\n",
+    ])
+}
+
+/// The formula `NAME.rb` for `spec`.
+pub fn formula_text(spec: &Spec, out: &mut List(u8)) Abort!void {
+    out.extend_from_slice("class ")?
+    class_name(spec.dist_name, out)?
+    out.extend_from_slice(" < Formula\n")?
+    if spec.desc.len > 0 {
+        out.extend_from_slice("  desc ")?
+        ruby_str(spec.desc, out)?
+        out.push(10)?
+    }
+    if spec.homepage.len > 0 {
+        out.extend_from_slice("  homepage ")?
+        ruby_str(spec.homepage, out)?
+        out.push(10)?
+    }
+    out.extend_from_slice("  version ")?
+    ruby_str(spec.version, out)?
+    out.push(10)?
+    put_license(spec.license, out)?
+    put_platforms(spec, out)?
+    put_install(spec, out)?
+    if spec.service and not spec.instances { put_service(spec, out)? }
+    if spec.service and spec.instances { put_caveats(spec, out)? }
+    put_all(out, &[
+        "\n  test do\n    assert_predicate bin/\"",
+        spec.program,
+        "\", :executable?\n  end\nend\n",
+    ])
+}
+
+// --- tests ---
+
+fn sample(extras: &Extras) Spec {
+    Spec {
+        dist_name: "my-app",
+        program: "greet",
+        version: "1.2.0",
+        desc: "Say \"hello\"",
+        homepage: "https://example.com/greet",
+        license: "MIT OR Apache-2.0",
+        urls: [
+            "https://h/greet-1.2.0-aarch64-macos.tar.gz",
+            "",
+            "",
+            "https://h/greet-1.2.0-x86_64-linux.tar.gz",
+        ],
+        shas: ["aa", "", "", "bb"],
+        extras: extras,
+        service: false,
+        instances: false,
+    }
+}
+
+test "slots: macOS and Linux, arm and intel; nothing else" {
+    testing.expect_eq(0 as usize, slot_of("aarch64-macos") ?? 9)?
+    testing.expect_eq(1 as usize, slot_of("x86_64-apple-darwin") ?? 9)?
+    testing.expect_eq(2 as usize, slot_of("aarch64-unknown-linux-gnu") ?? 9)?
+    testing.expect_eq(3 as usize, slot_of("x86_64-linux") ?? 9)?
+    testing.expect(slot_of("wasm32-wasi").is_none() and slot_of("x86_64-windows").is_none())?
+    testing.expect(slot_of("riscv64-linux").is_none())?
+}
+
+test "formula: platforms, install, escaped strings, license list, test block" (
+    alloc: mem.Allocator,
+) {
+    defer var extras = Extras.init(alloc, false, false)
+    extras.note("share/man/man1/greet.1")?
+    extras.note("share/bash-completion/")?
+    extras.note("share/bash-completion/completions/greet")?
+    extras.note("share/zsh/site-functions/_greet")?
+    extras.note("share/zsh/site-functions/_other")?
+    defer var out = List(u8).init(alloc)
+    formula_text(&sample(&extras), &mut out)?
+    let want =
+        \\class MyApp < Formula
+        \\  desc "Say \"hello\""
+        \\  homepage "https://example.com/greet"
+        \\  version "1.2.0"
+        \\  license any_of: ["MIT", "Apache-2.0"]
+        \\
+        \\  on_macos do
+        \\    on_arm do
+        \\      url "https://h/greet-1.2.0-aarch64-macos.tar.gz"
+        \\      sha256 "aa"
+        \\    end
+        \\  end
+        \\
+        \\  on_linux do
+        \\    on_intel do
+        \\      url "https://h/greet-1.2.0-x86_64-linux.tar.gz"
+        \\      sha256 "bb"
+        \\    end
+        \\  end
+        \\
+        \\  def install
+        \\    bin.install "bin/greet"
+        \\    man1.install Dir["share/man/man1/*"]
+        \\    bash_completion.install "share/bash-completion/completions/greet"
+        \\    zsh_completion.install "share/zsh/site-functions/_greet"
+        \\  end
+        \\
+        \\  test do
+        \\    assert_predicate bin/"greet", :executable?
+        \\  end
+        \\end
+        \\
+    testing.expect_eq([]u8, want, out.as_slice())?
+}
+
+test "a default service gets service do and no caveats" (alloc: mem.Allocator) {
+    defer var extras = Extras.init(alloc, false, false)
+    var spec = sample(&extras)
+    spec.service = true
+    defer var out = List(u8).init(alloc)
+    formula_text(&spec, &mut out)?
+    let text = out.as_slice()
+    testing.expect(
+        mem.index_of_slice(u8, text, "  service do\n    run [opt_bin/\"greet\"]\n").is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, text, "keep_alive crashed: true\n").is_some())?
+    testing.expect(mem.index_of_slice(u8, text, "def caveats").is_none())?
+}
+
+test "instances: no service do; caveats say service install --instance I" (alloc: mem.Allocator) {
+    defer var extras = Extras.init(alloc, false, false)
+    var spec = sample(&extras)
+    spec.service = true
+    spec.instances = true
+    defer var out = List(u8).init(alloc)
+    formula_text(&spec, &mut out)?
+    let text = out.as_slice()
+    testing.expect(mem.index_of_slice(u8, text, "service do").is_none())?
+    testing.expect(mem.index_of_slice(u8, text, "  def caveats\n    <<~EOS\n").is_some())?
+    testing.expect(
+        mem.index_of_slice(u8, text, "      greet service install --instance I\n").is_some(),
+    )?
+}
+
+test "no service table: neither service do nor caveats; plain license, no homepage" (
+    alloc: mem.Allocator,
+) {
+    defer var extras = Extras.init(alloc, false, false)
+    var spec = sample(&extras)
+    spec.license = "MIT"
+    spec.homepage = ""
+    defer var out = List(u8).init(alloc)
+    formula_text(&spec, &mut out)?
+    let text = out.as_slice()
+    testing.expect(mem.index_of_slice(u8, text, "  license \"MIT\"\n").is_some())?
+    testing.expect(mem.index_of_slice(u8, text, "homepage").is_none())?
+    testing.expect(mem.index_of_slice(u8, text, "service").is_none())?
+    testing.expect(mem.index_of_slice(u8, text, "caveats").is_none())?
+}

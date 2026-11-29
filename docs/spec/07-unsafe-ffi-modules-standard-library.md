@@ -182,8 +182,11 @@ oci`) writes a from-scratch OCI image of the Linux targets, natively (no Docker)
 its tar `NAME-VERSION-oci.tar` for `podman load` / `docker load`, and an example `NAME-compose.yaml`.  The image runs
 `/usr/bin/NAME` (or `[package.dist] entrypoint`) with `XDG_CONFIG_HOME=/etc` and `XDG_STATE_HOME=/var/lib`, exposes the
 port of `[package.service] listen`, has a healthcheck when the man page lists `--check`, and bundles the host's CA roots
-(or `[package.dist] ca-roots = "FILE"`; `false` for none) when the binary links TLS.  A format not written yet (rpm,
-brew) is an error with help.  Signing runs after checksums: `--sign KEYFILE` (or `[package.dist] sign-key`, with optional
+(or `[package.dist] ca-roots = "FILE"`; `false` for none) when the binary links TLS.  `--format brew` writes the Homebrew formula
+`NAME.rb` for your tap: one `url` (`[package.dist] url`, with `{version}` and `{archive}`) and the sha256 of the tarball
+for each macOS and Linux target (aarch64, x86_64), `bin.install`, man pages and completions, and `service do` for
+`[package.service]`; with `instances = true` it has no `service do` and its caveats say to run
+`NAME service install --instance I`.  A format not written yet (rpm) is an error with help.  Signing runs after checksums: `--sign KEYFILE` (or `[package.dist] sign-key`, with optional
 `--passphrase-file FILE` / `sign-passphrase-file`, else a stdin prompt) signs each archive and `SHA256SUMS` with
 minisign-format Ed25519 (`.minisig`, prehashed with BLAKE2b-512; every primitive from `std.crypto`); `charmi package
 keygen` creates a 0600 scrypt-encrypted (or `--no-passphrase`) key pair and `charmi package verify FILE` verifies a
