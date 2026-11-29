@@ -48,6 +48,7 @@ import std.event.Source
 import std.fiber.group
 import std.fiber.queues.dequeue
 import std.fiber.queues.enqueue
+import std.fiber.queues.enqueue_inbox_waiters
 import std.fiber.queues.io_insert_rehash
 import std.fiber.queues.io_slot
 import std.fiber.queues.io_table_find
@@ -58,6 +59,7 @@ import std.fiber.queues.timer_add
 import std.fiber.queues.timer_remove
 import std.fiber.queues.waiters_add
 import std.fiber.queues.waiters_remove
+import std.fiber.queues.wake_channel_waiter
 import std.fiber.stacks
 import std.fiber.stacks.finish
 import std.fiber.stacks.resume
@@ -308,7 +310,7 @@ pub(package) const WAIT_IO: u8 = 2
 const WAIT_TIMER: u8 = 3
 const WAIT_JOIN: u8 = 4
 // Parked on a channel (std.sync's `Parker.park`), with or without a timer.
-const WAIT_CHANNEL: u8 = 5
+pub(package) const WAIT_CHANNEL: u8 = 5
 pub(package) const DONE: u8 = 6
 // Waiting in `select`: for its descriptor or its inbox, whichever is first.
 pub(package) const WAIT_SELECT: u8 = 7
@@ -484,6 +486,10 @@ pub(package) const State = linear struct {
     // The fibers parked on a channel: a wake-up of the waker enqueues them
     // all, and each looks at its channel again.
     pub(package) mut inbox_waiters: usize,
+    // Wake-ups sent through the waker (an eventfd write); same-thread wakes send none.
+    pub(package) mut waker_writes: u64,
+    // Fiber resumes (context switches in from the loop); tests count work with it.
+    pub(package) mut resumes: u64,
     // How std.sync parks and wakes this scheduler's fibers; the thread's
     // scheduler word holds its address.
     pub(package) mut parker: sync.Parker,
@@ -552,11 +558,23 @@ fn parker_park(s: usize, deadline: u64) void {
     }
 }
 
-// Wakes the scheduler `s` from any thread.
-fn parker_wake(s: usize) void {
+// Wakes the scheduler `s` from any thread.  On `s`'s own thread the parked
+// fibers go straight to the run queue (no eventfd write, no poll round-trip).
+// Wakes the channel waiter `f` of scheduler `s`: on the scheduler's own thread
+// just that fiber is enqueued; from another thread the loop is woken and
+// enqueues every channel waiter.
+fn parker_wake(s: usize, f: usize) void {
     // SAFETY: a parked waiter keeps its scheduler alive while it is listed,
     // and std.sync wakes only listed waiters (under the channel's lock).
-    unsafe { let _ = (*@bit_cast(*mut State, s)).waker.wake() }
+    unsafe {
+        let st = @bit_cast(*mut State, s)
+        if current_state() == s {
+            wake_channel_waiter(st, @bit_cast(*mut Fiber, f))
+            return
+        }
+        (*st).waker_writes +%= 1
+        let _ = (*st).waker.wake()
+    }
 }
 
 // Now on the clock of `s`, in nanoseconds.
@@ -755,22 +773,7 @@ unsafe fn drive(st: *mut State, until: usize) void {
                 got_event = true
                 if ev.token == WAKE_TOKEN {
                     let _ = (*st).waker.reset()
-                    var w = (*st).inbox_waiters
-                    (*st).inbox_waiters = 0
-                    while w != 0 {
-                        let wf = @bit_cast(*mut Fiber, w)
-                        w = (*wf).next
-                        (*wf).next = 0
-                        (*wf).prev = 0
-                        (*wf).listed = false
-                        if (*wf).wait == WAIT_CHANNEL {
-                            timer_remove(st, wf)
-                            enqueue(st, wf)
-                        } else if (*wf).wait == WAIT_SELECT {
-                            timer_remove(st, wf)
-                            enqueue(st, wf)
-                        }
-                    }
+                    enqueue_inbox_waiters(st)
                 } else {
                     io_wake(st, ev)
                 }
@@ -846,6 +849,8 @@ pub const Scheduler = linear struct {
                 clock: clock as *time.Clock,
                 poller: poller,
                 waker: waker,
+                waker_writes: 0,
+                resumes: 0,
                 main: blank_context(),
                 current: 0,
                 live: 0,
@@ -865,6 +870,7 @@ pub const Scheduler = linear struct {
                     on_fiber: parker_on_fiber,
                     park: parker_park,
                     wake: parker_wake,
+                    current: addr(@bit_cast(*mut u8, &mut (*st).current as *mut usize)),
                     now: parker_now,
                     wait_readable: waits.parker_wait_readable,
                 },
