@@ -169,10 +169,8 @@ class CtxTest(unittest.TestCase):
         self.write("logs/queue-fast/train-quick-tier.out", "FAIL: test_x (m.C.test_x)\nGATE FAILED quick tier\n")
         with unittest.mock.patch.dict(os.environ, {"CHARMI_GATE_LOG_DIR": base}):
             _, queue = self.run_ctx("why", "queue")
-            _, lane = self.run_ctx("why", "nolane")
-        for out in (queue, lane):
-            self.assertIn("-- queue-fast/train-quick-tier.out", out)
-            self.assertIn("GATE FAILED quick tier", out)
+        self.assertIn("-- queue-fast/train-quick-tier.out", queue)
+        self.assertIn("GATE FAILED quick tier", queue)
 
     def test_why_shows_only_the_failed_log(self):
         logs = os.path.join(self.root, "lane")

@@ -1,0 +1,67 @@
+"""./x why LANE: the lane's latest NEEDS-AUTHOR event, and only the shared fast-lane logs written during its run."""
+
+from __future__ import annotations
+
+import calendar
+import io
+import os
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+from xcli import run  # noqa: E402
+
+EVENT_TIME = "2026-11-30T00:53:20Z"
+EVENT_SECONDS = calendar.timegm(time.strptime(EVENT_TIME, "%Y-%m-%dT%H:%M:%SZ"))
+HOUR = 3600
+
+
+class WhyLaneTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.queue = os.path.join(tmp.name, "queue")
+        self.logs = os.path.join(tmp.name, "logs")
+        os.makedirs(self.queue)
+        os.makedirs(os.path.join(self.logs, "queue-fast"))
+        env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": self.queue, "CHARMI_GATE_LOG_DIR": self.logs})
+        env.start()
+        self.addCleanup(env.stop)
+        with open(os.path.join(self.queue, "log"), "w") as f:
+            f.write(f"{EVENT_TIME} NEEDS-AUTHOR mine FAST-RED preflight: style-lint: FAIL\n")
+
+    def write_log(self, name: str, mtime: float) -> None:
+        path = os.path.join(self.logs, "queue-fast", name)
+        with open(path, "w") as f:
+            f.write("VERIFY full=1 bootstrap=0\n")
+        os.utime(path, (mtime, mtime))
+
+    def why(self) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run.cmd_why(mock.Mock(lane="mine", stage=None, k=None))
+        return out.getvalue()
+
+    def test_stale_log_of_another_lane_is_not_shown(self):
+        self.write_log("stale.log", EVENT_SECONDS - 10 * HOUR)
+        self.write_log("mine.log", EVENT_SECONDS - 60)
+        out = self.why()
+        self.assertIn(f"event: {EVENT_TIME} NEEDS-AUTHOR mine FAST-RED preflight", out)
+        self.assertIn("mine.log", out)
+        self.assertNotIn("stale.log", out)
+
+    def test_event_line_alone_when_no_log_is_attributable(self):
+        self.write_log("stale.log", EVENT_SECONDS - 10 * HOUR)
+        out = self.why()
+        self.assertIn("event:", out)
+        self.assertNotIn("stale.log", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
