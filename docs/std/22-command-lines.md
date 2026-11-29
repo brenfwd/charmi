@@ -315,6 +315,11 @@ if app.instance() is Some(i) { env.println("{} from {}", i.name, i.file) }
 * `app.instance()` is `?cli.Instance { name, file, shared: ?[]u8 }` (None on a plain run), `app.instance_name()`
   the name.  `cli.parse_files(T, &env, &[instance, shared])` takes the layers from the caller (a fleet agent, a
   test); `cli.ConfigArgv.shared` gives `try_with_config` a shared layer's text.
+* `app.dirs(&env)` is `service.dirs(&env, arena, NAME, instance)`: `service.Dirs { state, logs, cache }`, each
+  `?[]u8`.  systemd's `$STATE_DIRECTORY`/`$LOGS_DIRECTORY`/`$CACHE_DIRECTORY` (first `:` entry) win; else, for
+  an instance, `$XDG_STATE_HOME/NAME/I` (`~/.local/state`) and `$XDG_CACHE_HOME/NAME/I` (no log root on Linux),
+  `~/Library/{Application Support,Logs,Caches}/NAME/I` on macOS (`/Library` as root), `%ProgramData%\NAME\I` on
+  Windows.  None on a plain run outside systemd: the program decides.  Nothing is created.
 * Errors (status 78): CF010 no such instance (the directories looked in), CF011 the program's own name (that file is
   the shared defaults), CF012 a `per_instance` key in the shared file (at its line), CF014 a name outside
   `[a-z0-9_-]+` (help: the name with dashes, `survival-eu`).  At compile time a field named `instance` is C0005, and
