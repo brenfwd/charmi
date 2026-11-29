@@ -125,6 +125,13 @@ def static_awslc_aarch64() -> bool:
     return libc != "" and staticlink.find_awslc("aarch64", libc)[0] != ""
 
 
+def static_vendored_aarch64() -> bool:
+    """Every vendored library of an AArch64 Linux build is in the cache (`tools/vendored.py`; the std tests link
+    them all, wamr included)."""
+    import vendored
+    return all(found != "" for _, found, _ in vendored.report(["aarch64-linux"], "x86_64-linux"))
+
+
 def can_run_static_aarch64() -> bool:
     return can_run_aarch64() and static_libc_aarch64()
 
@@ -845,6 +852,8 @@ class StdTests(unittest.TestCase):
         if zig() is None:
             print("skip: zig is not installed", file=sys.stderr)
             self.skipTest("zig is not installed")
+        if not static_vendored_aarch64():
+            self.skipTest("the AArch64 vendored libraries are not all built (`tools/vendored.py --targets aarch64-linux`)")
         with tempfile.TemporaryDirectory() as tmp:
             t = "aarch64-unknown-linux-llvm"
             stub = stub_link_libs(tmp, t)
@@ -856,7 +865,7 @@ class StdTests(unittest.TestCase):
     def test_std_tests_run_on_aarch64_linux_static(self):
         # LLVM-libc, no sysroot: the AArch64 std tests run under qemu, the
         # aws-lc-backed modules too (libcrypto built against LLVM-libc)
-        if zig() is None or not can_run_static_aarch64_awslc():
+        if zig() is None or not can_run_static_aarch64_awslc() or not static_vendored_aarch64():
             print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing", file=sys.stderr)
             self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing")
         if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
