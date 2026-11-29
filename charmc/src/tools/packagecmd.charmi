@@ -28,7 +28,9 @@ import tools.debpkg
 import tools.licenses
 import tools.ocicmd
 import tools.ocipkg
+import tools.packageinclude
 import tools.packagemeta
+import tools.packageplan
 import tools.packager
 import tools.packagesign
 import tools.pkgcmd
@@ -126,18 +128,6 @@ const Run = struct {
     /// `--dry-run`: stage and print, write nothing.
     dry_run: bool,
 }
-
-/// What staged a file, in the order `stage_target` stages them (`stage_target` records where each phase ends).
-const ORIGINS: [_][]u8 = [
-    "the binary",
-    "build artifacts (target/release/artifacts)",
-    "[package.service]",
-    "LICENSE* and [package.dist] include",
-    "generated: the vendored dependencies' licenses",
-    "[package.dist] links",
-]
-const BINARY_ORIGIN: usize = 0
-const RELEASE_PROFILE: []u8 = "release"
 
 // The command line, after the command.
 const Options = struct {
@@ -322,103 +312,6 @@ fn is_license_name(name: []u8) bool {
     false
 }
 
-// The number of leading `../` segments in `path` (ignoring leading `./`).
-fn leading_parent_count(path: []u8) usize {
-    var rest = path
-    var count: usize = 0
-    while true {
-        if mem.starts_with(rest, "../") {
-            count +%= 1
-            rest = rest.slice(3, rest.len) ?? ""
-        } else if mem.starts_with(rest, "./") {
-            rest = rest.slice(2, rest.len) ?? ""
-        } else {
-            break
-        }
-    }
-    count
-}
-
-fn slash_count(path: []u8) usize {
-    var n: usize = 0
-    for b in path {
-        if b == 47 { n +%= 1 }
-    }
-    n
-}
-
-fn parent_dir(path: []u8) ?[]u8 {
-    if path.len <= 1 { return None }
-    var i = path.len -% 1
-    while i > 0 {
-        if *(path.get(i) ?? &0u8) == 47 { return Some(path.slice(0, i) ?? "/") }
-        i -%= 1
-    }
-    None
-}
-
-fn is_within_root(path: []u8, root: []u8) bool {
-    if eq(path, root) { return true }
-    if eq(root, "/") { return mem.starts_with(path, "/") }
-    mem.starts_with(path, root) and *(path.get(root.len) ?? &0u8) == 47
-}
-
-fn is_workspace_or_repo_root(env: &Env, dir: []u8) Abort!bool {
-    let alloc = env.allocator()
-    defer var git_path = List(u8).init(alloc)
-    join(&mut git_path, dir, "/.git", "")?
-    if env.fs().stat(git_path.as_slice()).is_ok() { return Ok(true) }
-    defer var toml_path = List(u8).init(alloc)
-    join(&mut toml_path, dir, "/charmi.toml", "")?
-    if read_bytes(env, toml_path.as_slice()) is Some(text) {
-        defer text.deinit()
-        let ws_key: [_][]u8 = ["workspace"]
-        if packagemeta.kind_at(alloc, text.as_slice(), &ws_key) is Some(.Table) {
-            return Ok(true)
-        }
-    }
-    Ok(false)
-}
-
-// Finds the confinement root for `[package.dist] include`: the nearest ancestor with `[workspace]` or `.git`,
-// else `pkg_root` itself.
-fn find_confine_root(env: &Env, pkg_root: []u8, out: &mut List(u8)) Abort!void {
-    var cur = pkg_root
-    for _ in 0..32 {
-        if is_workspace_or_repo_root(env, cur)? {
-            out.extend_from_slice(cur)?
-            return Ok()
-        }
-        cur = parent_dir(cur) ?? break
-    }
-    out.extend_from_slice(pkg_root)?
-    Ok()
-}
-
-// The destination path below `share/doc/NAME/` for a `[package.dist] include` entry: leading `./` and `../`
-// segments (for files at the workspace root, like `../LICENSE`) are stripped; the remaining path must be a clean
-// relative path.
-fn doc_rel_path(path: []u8) ?[]u8 {
-    var rest = path
-    while true {
-        if mem.starts_with(rest, "../") {
-            rest = rest.slice(3, rest.len) ?? ""
-        } else if mem.starts_with(rest, "./") {
-            rest = rest.slice(2, rest.len) ?? ""
-        } else {
-            break
-        }
-    }
-    if packager.is_clean_path(rest) { Some(rest) } else { None }
-}
-
-// Whether `file` climbs above the confinement root (`max_up` `../` segments allowed) or resolves outside it.
-fn include_escapes(alloc: mem.Allocator, file: []u8, max_up: usize, root: []u8) bool {
-    if leading_parent_count(file) > max_up { return true }
-    defer var resolved = List(u8).init(alloc)
-    inputs.realpath_now(file, &mut resolved) and not is_within_root(resolved.as_slice(), root)
-}
-
 fn refuse_include_path(env: &Env, file: []u8) Abort!u8 {
     defer var m = List(u8).init(env.allocator())
     join(&mut m, "`[package.dist] include` path `", file, "` is not a relative file path")?
@@ -457,9 +350,11 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
         return fail(env, "cannot resolve the package root directory", "")
     }
     defer var confine_root = List(u8).init(alloc)
-    find_confine_root(env, pkg_root.as_slice(), &mut confine_root)?
-    let max_up = if slash_count(pkg_root.as_slice()) >= slash_count(confine_root.as_slice()) {
-        slash_count(pkg_root.as_slice()) -% slash_count(confine_root.as_slice())
+    packageinclude.find_confine_root(env, pkg_root.as_slice(), &mut confine_root)?
+    let max_up = if packageinclude.slash_count(pkg_root.as_slice()) >=
+        packageinclude.slash_count(confine_root.as_slice()) {
+        packageinclude.slash_count(pkg_root.as_slice()) -%
+            packageinclude.slash_count(confine_root.as_slice())
     } else {
         0
     }
@@ -469,7 +364,7 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
         packagemeta.split_nul(root.as_slice(), &mut names)?
         for n in names.iter() {
             if not is_license_name(*n) or inputs.isdir_now(env, *n) { continue }
-            if include_escapes(alloc, *n, max_up, confine_root.as_slice()) {
+            if packageinclude.include_escapes(alloc, *n, max_up, confine_root.as_slice()) {
                 return refuse_include(env, *n)
             }
             defer let data = read_bytes(env, *n) ?? continue
@@ -488,8 +383,8 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
     defer var files = List([]u8).init(alloc)
     packagemeta.split_nul(included.as_slice(), &mut files)?
     for f in files.iter() {
-        let dest = doc_rel_path(*f) ?? return refuse_include_path(env, *f)
-        if include_escapes(alloc, *f, max_up, confine_root.as_slice()) {
+        let dest = packageinclude.doc_rel_path(*f) ?? return refuse_include_path(env, *f)
+        if packageinclude.include_escapes(alloc, *f, max_up, confine_root.as_slice()) {
             return refuse_include(env, *f)
         }
         defer let data = read_bytes(env, *f) ?? continue
@@ -1082,7 +977,15 @@ fn package_target(
     let staged = stage_target(env, run, tgt, &mut st, &mut long, &mut ends)?
     if staged != 0 { return Ok(staged) }
     if run.dry_run {
-        print_plan(env, run, tgt, &st, ends.as_slice())
+        packageplan.print_plan(
+            env,
+            run.dist_name,
+            run.version,
+            run.prebuilt,
+            tgt,
+            &st,
+            ends.as_slice(),
+        )
         return Ok(0)
     }
     let tarball = write_tarball(env, run, tgt, &st, archives)?
@@ -1093,39 +996,6 @@ fn package_target(
     }
     if not run.formats.oci { return Ok(0) }
     ocicmd.add_target(env, &mut image.layout, &image.config, image.settings, tgt, &st, run.epoch)
-}
-
-/// `--dry-run`: the sysroot of `tgt`, one line per entry (size, path, what staged it); `ends[i]` is the item count
-/// after phase `i` (`ORIGINS`).
-fn print_plan(env: &Env, run: &Run, tgt: []u8, st: &packager.Staging, ends: []usize) void {
-    var out = env.stdout()
-    var total: usize = 0
-    for it in st.items.iter() { total +%= it.data_len }
-    let _ = io.println(
-        &mut out,
-        "{}-{}-{}/  {} entries, {} bytes",
-        run.dist_name,
-        run.version,
-        tgt,
-        st.items.len(),
-        total,
-    )
-    var phase: usize = 0
-    var index: usize = 0
-    for it in st.items.iter() {
-        while phase < ends.len and index >= ends[phase] { phase +%= 1 }
-        var origin = *(ORIGINS.get(phase) ?? &"")
-        if phase == BINARY_ORIGIN and run.prebuilt is Some(file) {
-            origin = file
-        }
-        index +%= 1
-        let path = st.path_of(it)
-        if it.is_symlink {
-            io.println(&mut out, "{:>10}  {} -> {}  <- {}", 0, path, st.data_of(it), origin)
-        } else {
-            io.println(&mut out, "{:>10}  {}  <- {}", it.data_len, path, origin)
-        }
-    }
 }
 
 /// The OCI image of a run (`--format oci`): its layout so far, and what every platform shares.
@@ -1488,29 +1358,6 @@ fn parse_and_gate(
     toolchain.package_gate(env, opts.allow_toolchain_mismatch)
 }
 
-/// `--json`: one `artifact` event per file the run wrote (the archives, then SHA256SUMS), each with its size and
-/// SHA-256.
-fn put_artifact_events(env: &Env, archives: []u8) Abort!void {
-    let alloc = env.allocator()
-    defer var sums_path = List(u8).init(alloc)  // before `paths`, which borrows it
-    join(&mut sums_path, OUT_DIR, "/SHA256SUMS", "")?
-    defer var paths = List([]u8).init(alloc)
-    packagemeta.split_nul(archives, &mut paths)?
-    paths.push(sums_path.as_slice())?
-    defer var out = List(u8).init(alloc)
-    for p in paths.iter() {
-        defer let data = read_bytes(env, *p) ?? continue
-        events.put_packaged(
-            *p,
-            RELEASE_PROFILE,
-            data.len(),
-            &hash.sha256(data.as_slice()).hex(),
-            &mut out,
-        )?
-    }
-    let _ = env.stdout().write_all(out.as_slice())
-}
-
 /// Whether `--json` is among the arguments (read before parsing, so even a usage error ends with `finished`).
 fn wants_json(argv: [][]u8) bool {
     for a in argv {
@@ -1530,7 +1377,7 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     let status = package_main(env, argv)?
     if wants_json(argv) {
         defer var out = List(u8).init(env.allocator())
-        events.put_finished_profile(status, RELEASE_PROFILE, &mut out)?
+        events.put_finished_profile(status, packageplan.RELEASE_PROFILE, &mut out)?
         let _ = env.stdout().write_all(out.as_slice())
     }
     Ok(status)
@@ -1591,7 +1438,7 @@ fn package_main(env: &Env, argv: [][]u8) Abort!u8 {
     let packaged = package_all(env, &run, wanted.as_slice(), &mut image, &mut archives)?
     if packaged != 0 or opts.dry_run { return Ok(packaged) }
     let finished = finish_outputs(env, &run, &opts, archives.as_slice())?
-    if finished == 0 and opts.json { put_artifact_events(env, archives.as_slice())? }
+    if finished == 0 and opts.json { packageplan.put_artifact_events(env, archives.as_slice())? }
     Ok(finished)
 }
 
@@ -1614,10 +1461,4 @@ test "archive and include path normalization" {
     testing.expect(not packager.is_clean_path("bin/charmi/"))?
     testing.expect(not packager.is_clean_path("bin/../charmi"))?
     testing.expect(not packager.is_clean_path("bin//charmi"))?
-    testing.expect(doc_rel_path("../LICENSE") is Some("LICENSE"))?
-    testing.expect(doc_rel_path("../../docs/README.md") is Some("docs/README.md"))?
-    testing.expect(doc_rel_path("./NOTICE") is Some("NOTICE"))?
-    testing.expect(doc_rel_path("/etc/passwd").is_none())?
-    testing.expect(doc_rel_path("a/../b").is_none())?
-    testing.expect(doc_rel_path("..").is_none())?
 }
