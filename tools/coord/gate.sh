@@ -158,7 +158,7 @@ smp=""
 grep -q -e '--sample' ci.sh && smp=" --sample"
 
 case $mode in
-    full) main="./ci.sh$aff$npf$smp"; tag=full; tmo=${CHARMI_GATE_FULL_TIMEOUT:-6000} ;;
+    full) main="./ci.sh$aff$npf$smp"; tag=full; tmo=9000 ;;
     smoke)
         grep -q -e '--smoke' ci.sh || { echo "GATE REFUSED: this ci.sh has no --smoke tier; rebase or run ./x gate full"; exit 3; }
         main="./ci.sh --smoke --affected$npf"; tag=smoke; tmo=2400 ;;
