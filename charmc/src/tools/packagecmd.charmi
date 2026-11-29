@@ -22,6 +22,8 @@ import std.str
 import std.target
 import std.testing
 import tools.debpkg
+import tools.ocicmd
+import tools.ocipkg
 import tools.packagemeta
 import tools.packager
 import tools.packagesign
@@ -47,6 +49,9 @@ pub const USAGE: []u8 =
     \\                               as conffiles); no dpkg needed.  Fields from [package] name, version,
     \\                               description, authors (the first is the Maintainer), homepage, and
     \\                               `[package.dist.deb] recommends` / `suggests`; no Depends (binaries are static)
+    \\                          oci  NAME-VERSION-oci/ (an OCI image layout, multi-arch for several Linux targets)
+    \\                               and NAME-VERSION-oci.tar (`podman load` / `docker load`), from scratch,
+    \\                               plus NAME-compose.yaml; `[package.dist] entrypoint`, `ca-roots`
     \\  --prebuilt FILE         package this executable for the one target instead of building it
     \\  --sign KEYFILE          sign each archive and SHA256SUMS with a minisign Ed25519 key (writes .minisig);
     \\                          overrides `[package.dist] sign-key`
@@ -597,6 +602,7 @@ fn is_linux(tgt: []u8) bool { mem.ends_with(short_of(tgt), "-linux") }
 fn is_package_artifact(name: []u8) bool {
     mem.ends_with(name, ".tar.gz") or
         mem.ends_with(name, ".deb") or
+        mem.ends_with(name, "-oci.tar") or
         mem.ends_with(name, ".zip") or
         mem.ends_with(name, ".rpm") or
         mem.ends_with(name, ".tar.zst")
@@ -1000,15 +1006,39 @@ fn write_deb(
     write_artifact(env, run, tgt, file.as_slice(), deb.as_slice(), archives)
 }
 
-/// Packages one target in every asked format; appends each artifact's path and a NUL to `archives`.
-fn package_target(env: &Env, run: &Run, tgt: []u8, archives: &mut List(u8)) Abort!u8 {
+/// Packages one target in every asked format; appends each artifact's path and a NUL to `archives`, and adds the
+/// target's image to `image` (written after every target).
+fn package_target(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    image: &mut Image,
+    archives: &mut List(u8),
+) Abort!u8 {
     defer var st = packager.Staging.init(env.allocator())
     defer var long = List(u8).init(env.allocator())
     let staged = stage_target(env, run, tgt, &mut st, &mut long)?
     if staged != 0 { return Ok(staged) }
     let tarball = write_tarball(env, run, tgt, &st, archives)?
-    if tarball != 0 or not run.formats.deb { return Ok(tarball) }
-    write_deb(env, run, tgt, &st, long.as_slice(), archives)
+    if tarball != 0 { return Ok(tarball) }
+    if run.formats.deb {
+        let deb = write_deb(env, run, tgt, &st, long.as_slice(), archives)?
+        if deb != 0 { return Ok(deb) }
+    }
+    if not run.formats.oci { return Ok(0) }
+    ocicmd.add_target(env, &mut image.layout, &image.config, image.settings, tgt, &st, run.epoch)
+}
+
+/// The OCI image of a run (`--format oci`): its layout so far, and what every platform shares.
+const Image = linear struct {
+    layout: ocipkg.Image,
+    settings: &ocicmd.Settings,
+    config: ocipkg.Config,
+
+    fn deinit(self: Self) void {
+        let Image { layout, .. } = self
+        layout.deinit()
+    }
 }
 
 /// Writes the `.sha256` sidecar for the archive at `path`.
@@ -1099,7 +1129,7 @@ fn add_words(list: []u8, out: &mut List(u8)) Abort!void {
 /// The formats of `words` (NUL-terminated; `[package.dist] formats` and `--format`).  None: one is not
 /// written today (reported, with help).
 fn formats_of(env: &Env, words: []u8) Abort!?packagemeta.Formats {
-    var f = packagemeta.Formats { deb: false }
+    var f = packagemeta.Formats { deb: false, oci: false }
     defer var parts = List([]u8).init(env.allocator())
     packagemeta.split_nul(words, &mut parts)?
     for w in parts.iter() {
@@ -1296,6 +1326,26 @@ fn no_options() Options {
     }
 }
 
+fn image_of(
+    alloc: mem.Allocator,
+    run: &Run,
+    service: &sdunit.Service,
+    settings: &ocicmd.Settings,
+) Image {
+    let config = ocipkg.Config {
+        name: run.dist_name,
+        version: run.version,
+        entrypoint: settings.entrypoint.as_slice(),
+        description: run.meta.description.as_slice(),
+        license: run.meta.license.as_slice(),
+        homepage: run.meta.homepage.as_slice(),
+        port: ocipkg.port_of(service.listen.as_slice()),
+        check: false,
+        instances: settings.instances,
+    }
+    Image { layout: ocipkg.Image.init(alloc), settings: settings, config: config }
+}
+
 // The command line, then the toolchain pin; Some(status) ends the command.
 fn parse_and_gate(
     env: &Env,
@@ -1362,9 +1412,16 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
         service: &service,
     }
     defer var archives = List(u8).init(alloc)
+    defer var oci_settings = ocicmd.Settings.init(alloc)
+    oci_settings.load(manifest.as_slice(), run.name)?
+    defer var image = image_of(alloc, &run, &service, &oci_settings)
     for t in wanted.iter() {
-        let st = package_target(env, &run, *t, &mut archives)?
+        let st = package_target(env, &run, *t, &mut image, &mut archives)?
         if st != 0 { return Ok(st) }
+    }
+    if formats.oci {
+        let oci = ocicmd.write(env, &mut image.layout, &image.config, run.epoch, &mut archives)?
+        if oci != 0 { return Ok(oci) }
     }
     finish_outputs(env, &run, &opts, archives.as_slice())
 }

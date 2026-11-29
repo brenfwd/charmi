@@ -1,0 +1,537 @@
+// ocipkg: the OCI image of `charmi package --format oci` (docs/proposals/app-packager.md section 5, rung 4),
+// written natively: an image layout (image-spec v1.1 `image-layout.md`) holding, per Linux target, one gzip layer
+// of the package's sysroot as a .deb installs it (`bin/` -> `/usr/bin/`, `etc/` stays), its config and its manifest.
+// From scratch: every Charmi binary is fully static, so there is no base image.  Several targets make a
+// multi-arch image index.  No Docker, no registry: `podman load` / `docker load` read the tar of the layout, and
+// `skopeo` / `crane` push it.
+//
+// One image serves every instance (docs/proposals/multi-instance.md section 3): no instance is baked in, and
+// `XDG_CONFIG_HOME=/etc`, `XDG_STATE_HOME=/var/lib` make the program find `/etc/NAME/` and `/var/lib/NAME/`, which
+// a container mounts as volumes.  Reproducible: the layer is packager's tar (sorted, fixed mtime and owners), gzip
+// without a name or time, and every JSON document is written in one fixed key order with no timestamp.
+// Pure functions over byte lists, so every rule has a test here; ocicmd does the I/O.
+
+import diagnostics.Abort
+import std.collections.List
+import std.compress.gzip
+import std.crypto.hash
+import std.mem
+import std.str.fmt_u64
+import std.testing
+import tools.debpkg
+import tools.packager
+
+const GZIP_LEVEL: u8 = 9
+/// The layer's tar holds paths below `./`, as a .deb's data does.
+const TAR_TOP: []u8 = "."
+const BLOB_DIR: []u8 = "blobs/sha256/"
+const SHA256: []u8 = "sha256:"
+const MEDIA_INDEX: []u8 = "application/vnd.oci.image.index.v1+json"
+const MEDIA_MANIFEST: []u8 = "application/vnd.oci.image.manifest.v1+json"
+const MEDIA_CONFIG: []u8 = "application/vnd.oci.image.config.v1+json"
+const MEDIA_LAYER: []u8 = "application/vnd.oci.image.layer.v1.tar+gzip"
+const LAYOUT_TEXT: []u8 = "{\"imageLayoutVersion\":\"1.0.0\"}"
+/// The annotation `podman load` and `docker load` name the image by.
+const REF_NAME: []u8 = "org.opencontainers.image.ref.name"
+/// Where the bundled CA roots go in the image, and the variable aws-lc (std.crypto.x509 `Roots.system`) reads.
+pub const CA_PATH: []u8 = "etc/ssl/certs/ca-certificates.crt"
+const CA_ENV: []u8 = "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+/// The variables every image sets: the program's directory, and the instance rules' XDG roots.
+const BASE_ENV: [_][]u8 = ["PATH=/usr/bin", "XDG_CONFIG_HOME=/etc", "XDG_STATE_HOME=/var/lib"]
+const BIN_DIR: []u8 = "/usr/bin/"
+const HEX_DIGITS: []u8 = "0123456789abcdef"
+
+/// What every platform's image of one package shares, from `charmi.toml`.
+pub const Config = struct {
+    pub name: []u8,
+    pub version: []u8,
+    /// The program the container runs: `[package.dist] entrypoint`, else the package's program.
+    pub entrypoint: []u8,
+    pub description: []u8,
+    pub license: []u8,
+    pub homepage: []u8,
+    /// The TCP port of `[package.service] listen` ("" when none): the image's `ExposedPorts`.
+    pub port: []u8,
+    /// Whether the program answers `--check` (its man page lists it): the image's `Healthcheck`.
+    pub check: bool,
+    /// `[package.service] instances`: the compose example runs one service per instance.
+    pub instances: bool,
+}
+
+/// The image layout being built: every blob staged at `blobs/sha256/HEX`, and one manifest descriptor per platform.
+pub const Image = linear struct {
+    pub files: packager.Staging,
+    /// The manifest descriptors, comma-separated JSON objects.
+    descriptors: List(u8),
+    /// The last platform's config and layer blob paths (`manifest.json` for a single platform).
+    config_blob: List(u8),
+    layer_blob: List(u8),
+    pub platforms: usize,
+
+    pub fn init(alloc: mem.Allocator) Image {
+        Image {
+            files: packager.Staging.init(alloc),
+            descriptors: List(u8).init(alloc),
+            config_blob: List(u8).init(alloc),
+            layer_blob: List(u8).init(alloc),
+            platforms: 0
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Image { files, descriptors, config_blob, layer_blob, .. } = self
+        files.deinit()
+        descriptors.deinit()
+        config_blob.deinit()
+        layer_blob.deinit()
+    }
+
+    /// Stages `data` as a blob; `hex` receives its digest.  False: as `Staging.put`.
+    fn put_blob(self: &mut Self, data: []u8, hex: &mut List(u8)) Abort!bool {
+        let d = hash.sha256(data)
+        hex.extend_from_slice(&d.hex())?
+        defer var path = List(u8).init(hex.alloc)
+        blob_path(hex.as_slice(), &mut path)?
+        for it in self.files.items.iter() {
+            if mem.eql(self.files.path_of(it), path.as_slice()) { return Ok(true) }
+        }
+        self.files.put(path.as_slice(), data, false)
+    }
+}
+
+fn blob_path(hex: []u8, out: &mut List(u8)) Abort!void {
+    out.extend_from_slice(BLOB_DIR)?
+    Ok(out.extend_from_slice(hex)?)
+}
+
+/// The OCI architecture of a Linux target (`amd64`, `arm64`); None for any other target.
+pub fn arch_of(target: []u8) ?[]u8 { debpkg.arch_of(target) }
+
+fn put_all(out: &mut List(u8), parts: [][]u8) Abort!void {
+    for p in parts { out.extend_from_slice(p)? }
+    Ok({})
+}
+
+fn put_decimal(out: &mut List(u8), value: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    Ok(out.extend_from_slice(fmt_u64(&mut buf, value))?)
+}
+
+/// Appends `s` as a JSON string: quoted, `"` and `\` escaped, control bytes as `\u00XX`.
+pub fn put_json_str(out: &mut List(u8), s: []u8) Abort!void {
+    out.push(34)?
+    for b in s {
+        if b == 34 or b == 92 {
+            out.push(92)?
+            out.push(b)?
+        } else if b < 32 {
+            out.extend_from_slice("\\u00")?
+            out.push(HEX_DIGITS[(b >> 4) as usize])?
+            out.push(HEX_DIGITS[(b & 15) as usize])?
+        } else {
+            out.push(b)?
+        }
+    }
+    Ok(out.push(34)?)
+}
+
+/// Appends a content descriptor `{"mediaType":..,"digest":"sha256:..","size":..` without the closing brace.
+fn put_descriptor_open(out: &mut List(u8), media: []u8, hex: []u8, size: usize) Abort!void {
+    put_all(out, &["{\"mediaType\":\"", media, "\",\"digest\":\"", SHA256, hex, "\",\"size\":"])?
+    put_decimal(out, size as u64)
+}
+
+fn put_platform(out: &mut List(u8), arch: []u8) Abort!void {
+    put_all(out, &[",\"platform\":{\"architecture\":\"", arch, "\",\"os\":\"linux\""])?
+    if mem.eql(arch, "arm64") { out.extend_from_slice(",\"variant\":\"v8\"")? }
+    Ok(out.push(125)?)
+}
+
+/// The labels (`org.opencontainers.image.*`) from `[package]`; empty fields are left out.
+fn put_labels(cfg: &Config, out: &mut List(u8)) Abort!void {
+    let keys: [_][]u8 = ["title", "version", "description", "licenses", "url"]
+    let vals: [_][]u8 = [cfg.name, cfg.version, cfg.description, cfg.license, cfg.homepage]
+    out.extend_from_slice("\"Labels\":{")?
+    var first = true
+    for i in 0..keys.len {
+        if vals[i].len == 0 { continue }
+        if not first { out.push(44)? }
+        first = false
+        put_all(out, &["\"org.opencontainers.image.", keys[i], "\":"])?
+        put_json_str(out, vals[i])?
+    }
+    Ok(out.push(125)?)
+}
+
+/// The image config (image-spec `config.md`): the platform, the run settings and the layer's diff id.  `Healthcheck`
+/// is Docker's extension of `config`, which podman and Docker honour and other runtimes ignore.
+pub fn config_json(
+    cfg: &Config,
+    arch: []u8,
+    ca: bool,
+    diff_hex: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    put_all(out, &["{\"architecture\":\"", arch, "\",\"os\":\"linux\""])?
+    if mem.eql(arch, "arm64") { out.extend_from_slice(",\"variant\":\"v8\"")? }
+    out.extend_from_slice(",\"config\":{\"Entrypoint\":[")?
+    defer var program = List(u8).init(out.alloc)
+    put_all(&mut program, &[BIN_DIR, cfg.entrypoint])?
+    put_json_str(out, program.as_slice())?
+    out.extend_from_slice("],\"Env\":[")?
+    for i in 0..BASE_ENV.len {
+        if i > 0 { out.push(44)? }
+        put_json_str(out, BASE_ENV[i])?
+    }
+    if ca {
+        out.push(44)?
+        put_json_str(out, CA_ENV)?
+    }
+    out.extend_from_slice("]")?
+    if cfg.port.len > 0 { put_all(out, &[",\"ExposedPorts\":{\"", cfg.port, "/tcp\":{}}"])? }
+    if cfg.check {
+        out.extend_from_slice(",\"Healthcheck\":{\"Test\":[\"CMD\",")?
+        put_json_str(out, program.as_slice())?
+        out.extend_from_slice(",\"--check\"]}")?
+    }
+    out.push(44)?
+    put_labels(cfg, out)?
+    put_all(out, &["},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"", SHA256, diff_hex, "\"]}}"])
+}
+
+/// The layer's files: the sysroot where a .deb installs it, and the CA roots when `ca_roots` is not empty.
+fn stage_layer(
+    alloc: mem.Allocator,
+    files: &packager.Staging,
+    ca_roots: []u8,
+    layer: &mut packager.Staging,
+) Abort!bool {
+    if not debpkg.stage_installed(alloc, files, layer)? { return Ok(false) }
+    if ca_roots.len == 0 { return Ok(true) }
+    layer.put(CA_PATH, ca_roots, false)
+}
+
+/// Adds the image of one platform (`arch`, from `arch_of`) of `files` (the sysroot, as the tarball stages it):
+/// its layer, config and manifest blobs and the manifest's descriptor.  `ca_roots` (PEM, or "") is bundled at
+/// `CA_PATH`.  False: a path is too long for a tar header.
+pub fn add_platform(
+    img: &mut Image,
+    cfg: &Config,
+    arch: []u8,
+    files: &packager.Staging,
+    ca_roots: []u8,
+    mtime: u64,
+) Abort!bool {
+    let alloc = img.descriptors.alloc
+    defer var layer = packager.Staging.init(alloc)
+    if not stage_layer(alloc, files, ca_roots, &mut layer)? { return Ok(false) }
+    defer var tar = List(u8).init(alloc)
+    if not packager.write_tar(alloc, TAR_TOP, &layer, mtime, &mut tar)? { return Ok(false) }
+    defer var tgz = List(u8).init(alloc)
+    if gzip.compress(alloc, tar.as_slice(), GZIP_LEVEL, &mut tgz).is_err() {
+        return Err(Abort.OutOfMemory)
+    }
+    let diff = hash.sha256(tar.as_slice())
+    defer var layer_hex = List(u8).init(alloc)
+    if not img.put_blob(tgz.as_slice(), &mut layer_hex)? { return Ok(false) }
+    img.layer_blob.clear()
+    blob_path(layer_hex.as_slice(), &mut img.layer_blob)?
+    defer var config = List(u8).init(alloc)
+    config_json(cfg, arch, ca_roots.len > 0, &diff.hex(), &mut config)?
+    defer var config_hex = List(u8).init(alloc)
+    if not img.put_blob(config.as_slice(), &mut config_hex)? { return Ok(false) }
+    img.config_blob.clear()
+    blob_path(config_hex.as_slice(), &mut img.config_blob)?
+    defer var manifest = List(u8).init(alloc)
+    put_all(&mut manifest, &[
+        "{\"schemaVersion\":2,\"mediaType\":\"",
+        MEDIA_MANIFEST,
+        "\",\"config\":",
+    ])?
+    put_descriptor_open(&mut manifest, MEDIA_CONFIG, config_hex.as_slice(), config.len())?
+    manifest.extend_from_slice("},\"layers\":[")?
+    put_descriptor_open(&mut manifest, MEDIA_LAYER, layer_hex.as_slice(), tgz.len())?
+    manifest.extend_from_slice("}]}")?
+    defer var manifest_hex = List(u8).init(alloc)
+    if not img.put_blob(manifest.as_slice(), &mut manifest_hex)? { return Ok(false) }
+    if img.platforms > 0 { img.descriptors.push(44)? }
+    put_descriptor_open(
+        &mut img.descriptors,
+        MEDIA_MANIFEST,
+        manifest_hex.as_slice(),
+        manifest.len(),
+    )?
+    put_platform(&mut img.descriptors, arch)?
+    img.descriptors.push(125)?
+    img.platforms +%= 1
+    Ok(true)
+}
+
+/// The image's reference, `NAME:VERSION` (the tag `podman load` gives it; `+` is not allowed in a tag).
+pub fn reference(cfg: &Config, out: &mut List(u8)) Abort!void {
+    put_all(out, &[cfg.name, ":"])?
+    for b in cfg.version { out.push(if b == 43 { 95 } else { b })? }
+    Ok({})
+}
+
+/// Stages `oci-layout`, `index.json` and, for one platform, Docker's `manifest.json` (Docker before 25 loads only
+/// that).  `index.json` names the manifest of one platform, or an image index blob of several.  False: no
+/// platform was added, or a path is too long.
+pub fn finish(img: &mut Image, cfg: &Config) Abort!bool {
+    if img.platforms == 0 { return Ok(false) }
+    let alloc = img.descriptors.alloc
+    defer var tag = List(u8).init(alloc)
+    reference(cfg, &mut tag)?
+    defer var index = List(u8).init(alloc)
+    put_all(&mut index, &[
+        "{\"schemaVersion\":2,\"mediaType\":\"",
+        MEDIA_INDEX,
+        "\",\"manifests\":[",
+    ])?
+    if img.platforms == 1 {
+        index.extend_from_slice(img.descriptors.as_slice())?
+        index.truncate(index.len() -% 1)  // reopen the descriptor for its annotation
+    } else {
+        defer var nested = List(u8).init(alloc)
+        put_all(&mut nested, &[
+            "{\"schemaVersion\":2,\"mediaType\":\"",
+            MEDIA_INDEX,
+            "\",\"manifests\":[",
+        ])?
+        nested.extend_from_slice(img.descriptors.as_slice())?
+        nested.extend_from_slice("]}")?
+        defer var hex = List(u8).init(alloc)
+        if not img.put_blob(nested.as_slice(), &mut hex)? { return Ok(false) }
+        put_descriptor_open(&mut index, MEDIA_INDEX, hex.as_slice(), nested.len())?
+    }
+    put_all(&mut index, &[",\"annotations\":{\"", REF_NAME, "\":"])?
+    put_json_str(&mut index, tag.as_slice())?
+    index.extend_from_slice("}}]}")?
+    if not img.files.put("oci-layout", LAYOUT_TEXT, false)? { return Ok(false) }
+    if not img.files.put("index.json", index.as_slice(), false)? { return Ok(false) }
+    if img.platforms != 1 { return Ok(true) }
+    defer var docker = List(u8).init(alloc)
+    put_all(&mut docker, &["[{\"Config\":\"", img.config_blob.as_slice(), "\",\"RepoTags\":["])?
+    put_json_str(&mut docker, tag.as_slice())?
+    put_all(&mut docker, &["],\"Layers\":[\"", img.layer_blob.as_slice(), "\"]}]"])?
+    img.files.put("manifest.json", docker.as_slice(), false)
+}
+
+fn put_compose_service(cfg: &Config, tag: []u8, instance: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["  ", cfg.name])?
+    if instance.len > 0 { put_all(out, &["-", instance])? }
+    put_all(out, &[":\n    image: ", tag, "\n    restart: unless-stopped\n"])?
+    if instance.len > 0 { put_all(out, &["    command: [\"--instance\", \"", instance, "\"]\n"])? }
+    if cfg.port.len > 0 {
+        put_all(out, &["    ports:\n      - \"", cfg.port, ":", cfg.port, "\"\n"])?
+    }
+    put_all(out, &["    volumes:\n      - ./etc:/etc/", cfg.name, ":ro\n      - ./state"])?
+    if instance.len > 0 { put_all(out, &["/", instance])? }
+    put_all(out, &[":/var/lib/", cfg.name])?
+    if instance.len > 0 { put_all(out, &["/", instance])? }
+    out.extend_from_slice("\n")?
+    if cfg.check {
+        put_all(out, &[
+            "    healthcheck:\n      test: [\"CMD\", \"",
+            BIN_DIR,
+            cfg.entrypoint,
+            "\", \"--check\"]\n",
+        ])?
+    }
+    Ok({})
+}
+
+/// The example `compose.yaml` beside the image: one service per instance (two examples, `a` and `b`, when
+/// `[package.service] instances` is set), each with its config directory and its state directory as volumes.
+pub fn compose_text(cfg: &Config, out: &mut List(u8)) Abort!void {
+    defer var tag = List(u8).init(out.alloc)
+    reference(cfg, &mut tag)?
+    put_all(out, &[
+        "# An example: `podman load -i ",
+        cfg.name,
+        "-",
+        cfg.version,
+        "-oci.tar`, then `podman compose up`.\n",
+    ])?
+    out.extend_from_slice(
+        "# Config is read from ./etc, state kept in ./state; edit the paths and ports to taste.\n",
+    )?
+    out.extend_from_slice("services:\n")?
+    if not cfg.instances { return put_compose_service(cfg, tag.as_slice(), "", out) }
+    put_compose_service(cfg, tag.as_slice(), "a", out)?
+    put_compose_service(cfg, tag.as_slice(), "b", out)
+}
+
+/// The TCP port of a `listen` address (`127.0.0.1:8737`, `[::]:80`, `:443`): the digits after the last `:`.
+pub fn port_of(listen: []u8) []u8 {
+    var colon: ?usize = None
+    for i in 0..listen.len {
+        if listen[i] == 58 { colon = Some(i) }
+    }
+    let at = colon ?? return ""
+    let port = listen.slice(at +% 1, listen.len) ?? ""
+    if port.len == 0 or port.len > 5 { return "" }
+    for b in port {
+        if b < 48 or b > 57 { return "" }
+    }
+    port
+}
+
+/// Whether a binary links aws-lc's TLS (libssl): its cipher-suite table names `TLS_AES_128_GCM_SHA256`.  A program
+/// that imports `std.crypto.tls`, directly or through std.http, std.rpc or a package, has it.
+pub fn uses_tls(bin: []u8) bool {
+    // Split so that charmc's own binary does not match itself.
+    let halves: [_][]u8 = ["TLS_AES_128", "_GCM_SHA256"]
+    var at: usize = 0
+    while true {
+        let i = mem.index_of_slice(u8, bin.slice(at, bin.len) ?? "", halves[0]) ?? return false
+        let tail = at +% i +% halves[0].len
+        if mem.starts_with(bin.slice(tail, bin.len) ?? "", halves[1]) { return true }
+        at = tail
+    }
+    false
+}
+
+/// Whether a man page lists the option `--check` (roff writes it `\-\-check`, or `--check`).
+pub fn lists_check(man: []u8) bool {
+    mem.index_of_slice(u8, man, "\\-\\-check").is_some() or
+        mem.index_of_slice(u8, man, "--check").is_some()
+}
+
+fn sample() Config {
+    Config {
+        name: "greet",
+        version: "1.2.0",
+        entrypoint: "greet",
+        description: "Say \"hi\"",
+        license: "MIT",
+        homepage: "",
+        port: "8737",
+        check: true,
+        instances: false,
+    }
+}
+
+// The image of a two-file sysroot for each of `arches`.
+fn build_into(img: &mut Image, arches: [][]u8, ca: []u8) Abort!bool {
+    defer var files = packager.Staging.init(img.descriptors.alloc)
+    let staged = files.put("bin/greet", "elf", true)? and
+        files.put("etc/greet/greet.toml", "name = 1\n", false)?
+    if not staged { return Ok(false) }
+    for a in arches {
+        if not add_platform(img, &sample(), a, &files, ca, 7)? { return Ok(false) }
+    }
+    finish(img, &sample())
+}
+
+fn file_of(img: &Image, path: []u8) []u8 {
+    for it in img.files.items.iter() {
+        if mem.eql(img.files.path_of(it), path) { return img.files.data_of(it) }
+    }
+    ""
+}
+
+fn has(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part).is_some() }
+
+test "one platform: layout, index naming the manifest, Docker's manifest.json" (
+    alloc: mem.Allocator,
+) {
+    defer var img = Image.init(alloc)
+    testing.expect(build_into(&mut img, &["amd64"], "")?)?
+    testing.expect_eq(1 as usize, img.platforms)?
+    testing.expect_eq([]u8, LAYOUT_TEXT, file_of(&img, "oci-layout"))?
+    let index = file_of(&img, "index.json")
+    testing.expect(
+        has(index, MEDIA_MANIFEST) and
+            has(index, "\"org.opencontainers.image.ref.name\":\"greet:1.2.0\""),
+    )?
+    testing.expect(has(index, "\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}"))?
+    testing.expect(has(file_of(&img, "manifest.json"), "\"RepoTags\":[\"greet:1.2.0\"]"))?
+    testing.expect_eq(6 as usize, img.files.items.len())?  // layer, config, manifest, oci-layout, index, manifest.json
+    for it in img.files.items.iter() {
+        let p = img.files.path_of(it)
+        if not mem.starts_with(p, BLOB_DIR) { continue }
+        let d = hash.sha256(img.files.data_of(it))
+        testing.expect_eq([]u8, &d.hex(), p.slice(BLOB_DIR.len, p.len) ?? "")?
+    }
+}
+
+test "the config: entrypoint, XDG roots, port, healthcheck, labels escaped" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    config_json(&sample(), "arm64", true, "ab", &mut out)?
+    let t = out.as_slice()
+    testing.expect(has(t, "\"architecture\":\"arm64\",\"os\":\"linux\",\"variant\":\"v8\""))?
+    testing.expect(has(t, "\"Entrypoint\":[\"/usr/bin/greet\"]"))?
+    testing.expect(has(t, "\"XDG_CONFIG_HOME=/etc\",\"XDG_STATE_HOME=/var/lib\",\"SSL_CERT_FILE="))?
+    testing.expect(has(t, "\"ExposedPorts\":{\"8737/tcp\":{}}"))?
+    testing.expect(has(t, "\"Healthcheck\":{\"Test\":[\"CMD\",\"/usr/bin/greet\",\"--check\"]}"))?
+    testing.expect(has(t, "\"org.opencontainers.image.description\":\"Say \\\"hi\\\"\""))?
+    testing.expect(not has(t, "image.url"))?
+    testing.expect(mem.ends_with(t, "\"diff_ids\":[\"sha256:ab\"]}}"))?
+}
+
+test "several platforms make a nested index; the same input the same bytes" (alloc: mem.Allocator) {
+    defer var a = Image.init(alloc)
+    defer var b = Image.init(alloc)
+    testing.expect(
+        build_into(&mut a, &["amd64", "arm64"], "PEM")? and
+            build_into(&mut b, &["amd64", "arm64"], "PEM")?,
+    )?
+    testing.expect_eq([]u8, file_of(&a, "index.json"), file_of(&b, "index.json"))?
+    testing.expect(
+        has(
+            file_of(&a, "index.json"),
+            "\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"digest\"",
+        ),
+    )?
+    testing.expect_eq([]u8, "", file_of(&a, "manifest.json"))?
+    var platforms: usize = 0
+    for it in a.files.items.iter() {
+        if has(
+            a.files.data_of(it),
+            "\"architecture\":\"arm64\",\"os\":\"linux\",\"variant\":\"v8\"}",
+        ) {
+            platforms +%= 1
+        }
+    }
+    testing.expect_eq(1 as usize, platforms)?  // the nested index's arm64 descriptor
+}
+
+test "compose: one service per instance with volumes" (alloc: mem.Allocator) {
+    var one = List(u8).init(alloc)
+    defer one.deinit()
+    compose_text(&sample(), &mut one)?
+    testing.expect(has(one.as_slice(), "  greet:\n    image: greet:1.2.0\n"))?
+    testing.expect(has(one.as_slice(), "      - \"8737:8737\"\n"))?
+    testing.expect(has(one.as_slice(), "      - ./state:/var/lib/greet\n"))?
+    var cfg = sample()
+    cfg.instances = true
+    var two = List(u8).init(alloc)
+    defer two.deinit()
+    compose_text(&cfg, &mut two)?
+    testing.expect(
+        has(two.as_slice(), "  greet-b:\n") and has(two.as_slice(), "[\"--instance\", \"a\"]"),
+    )?
+    testing.expect(has(two.as_slice(), "      - ./state/b:/var/lib/greet/b\n"))?
+}
+
+test "ports, TLS detection, --check, references" (alloc: mem.Allocator) {
+    testing.expect_eq([]u8, "8737", port_of("127.0.0.1:8737"))?
+    testing.expect_eq([]u8, "80", port_of("[::]:80"))?
+    testing.expect_eq([]u8, "", port_of("localhost"))?
+    testing.expect_eq([]u8, "", port_of("x:80a"))?
+    testing.expect(uses_tls("..TLS_AES_128TLS_AES_128_GCM_SHA256.."))?
+    testing.expect(not uses_tls("TLS_AES_128_GCM_SHA384"))?
+    testing.expect(lists_check(".B \\-\\-check\n") and not lists_check(".B \\-\\-help\n"))?
+    var cfg = sample()
+    cfg.version = "1.0.0+build.7"
+    var r = List(u8).init(alloc)
+    defer r.deinit()
+    reference(&cfg, &mut r)?
+    testing.expect_eq([]u8, "greet:1.0.0_build.7", r.as_slice())?
+    var j = List(u8).init(alloc)
+    defer j.deinit()
+    put_json_str(&mut j, "a\"\\\n")?
+    testing.expect_eq([]u8, "\"a\\\"\\\\\\u000a\"", j.as_slice())?
+}

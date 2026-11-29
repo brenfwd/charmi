@@ -176,8 +176,14 @@ and `share/doc/` name while keeping the binary at `bin/<package.name>`.  A binar
 `[package.dist] formats = ["deb"]` (or `--format deb`) also writes `NAME_VERSION_ARCH.deb` for each Linux target,
 natively (no dpkg): it installs below `/usr`, `etc/` stays at `/etc` as conffiles, there is no `Depends`.  Its control
 fields come from `[package]` `description`, `authors` (the first is the Maintainer), `homepage`, and `[package.dist.deb]
-recommends` / `suggests`; every key is optional, and a default is named in a note.  A format not written yet (rpm, brew,
-oci) is an error with help.  Signing runs after checksums: `--sign KEYFILE` (or `[package.dist] sign-key`, with optional
+recommends` / `suggests`; every key is optional, and a default is named in a note.  `formats = ["oci"]` (or `--format
+oci`) writes a from-scratch OCI image of the Linux targets, natively (no Docker): the layout directory
+`NAME-VERSION-oci/` (one gzip layer of the sysroot as the .deb installs it; several targets make a multi-arch index),
+its tar `NAME-VERSION-oci.tar` for `podman load` / `docker load`, and an example `NAME-compose.yaml`.  The image runs
+`/usr/bin/NAME` (or `[package.dist] entrypoint`) with `XDG_CONFIG_HOME=/etc` and `XDG_STATE_HOME=/var/lib`, exposes the
+port of `[package.service] listen`, has a healthcheck when the man page lists `--check`, and bundles the host's CA roots
+(or `[package.dist] ca-roots = "FILE"`; `false` for none) when the binary links TLS.  A format not written yet (rpm,
+brew) is an error with help.  Signing runs after checksums: `--sign KEYFILE` (or `[package.dist] sign-key`, with optional
 `--passphrase-file FILE` / `sign-passphrase-file`, else a stdin prompt) signs each archive and `SHA256SUMS` with
 minisign-format Ed25519 (`.minisig`, prehashed with BLAKE2b-512; every primitive from `std.crypto`); `charmi package
 keygen` creates a 0600 scrypt-encrypted (or `--no-passphrase`) key pair and `charmi package verify FILE` verifies a
