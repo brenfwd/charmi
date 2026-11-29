@@ -100,13 +100,21 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
     struct {
         const Self = @This()
         const IS_PWA: bool = opts.manifest.is_some()
+        const UPDATE: pwa.Update = (opts.manifest ?? pwa.Manifest.named("")).update_policy
         const MANIFEST_JSON: []u8 = (opts.manifest ?? pwa.Manifest.named("")).json()
 
         // What `index` gets before `</head>`.
         const HEAD: []u8 = comptime if not opts.inject_client {
             ""
         } else if opts.manifest.is_some() {
-            text.concat(pwa.MANIFEST_TAG, PWA_CLIENT_TAG)
+            text.concat(
+                pwa.MANIFEST_TAG,
+                if Self.UPDATE == pwa.Update.Prompt {
+                    PWA_PROMPT_CLIENT_TAG
+                } else {
+                    PWA_CLIENT_TAG
+                },
+            )
         } else {
             CLIENT_TAG
         }
@@ -126,7 +134,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
                     res.bytes("application/manifest+json", Self.MANIFEST_JSON)
                     return Ok()
                 }
-                if path == "sw.js" { return serve_worker(d, req, res) }
+                if path == "sw.js" { return serve_worker(d, Self.UPDATE, req, res) }
             } else {
                 if path == "sw.js" and not d.contains(path) { return serve_retired_worker(res) }
             }
@@ -191,7 +199,12 @@ fn references_client(page: []u8) bool {
 
 // The service worker: the tree's own `sw.js`, else the generated one; never cached unrevalidated, allowed the
 // whole site.
-fn serve_worker(d: embed.Dir, req: &http.Request, res: &mut http.Response) !void {
+fn serve_worker(
+    d: embed.Dir,
+    update: pwa.Update,
+    req: &http.Request,
+    res: &mut http.Response,
+) !void {
     _ = res.header("Cache-Control", REVALIDATE).header("Service-Worker-Allowed", "/")
     if d.get("sw.js") is Some(own) {
         res.bytes("text/javascript; charset=utf-8", own)
@@ -199,7 +212,7 @@ fn serve_worker(d: embed.Dir, req: &http.Request, res: &mut http.Response) !void
     }
     let id = build_id(d)
     defer var js = List(u8).init(req.allocator())
-    pwa.service_worker(d, &id, &mut js)?
+    pwa.service_worker(d, &id, update, &mut js)?
     res.bytes("text/javascript; charset=utf-8", js.as_slice())
     Ok()
 }
@@ -262,6 +275,10 @@ pub const CLIENT_TAG: []u8 = "<script src=\"/_web/client.js\"></script>\n"
 
 /// The tag a PWA's `index.html` gets: the client, which also registers the service worker.
 pub const PWA_CLIENT_TAG: []u8 = "<script src=\"/_web/client.js\" data-sw=\"/sw.js\"></script>\n"
+
+/// The same under `Update.Prompt`: the client snippet announces a waiting worker instead of reloading.
+pub const PWA_PROMPT_CLIENT_TAG: []u8 =
+    "<script src=\"/_web/client.js\" data-sw=\"/sw.js\" data-update=\"prompt\"></script>\n"
 
 fn serve_client(req: &http.Request, res: &mut http.Response) !void {
     serve_script(res, CLIENT_JS)
@@ -385,12 +402,37 @@ const CLIENT_HEAD: []u8 =
     \\(() => {
     \\  if (window.charmi) return;  // loaded twice (a page that carries the tag and an injected one): the first wins
     \\  const me = document.currentScript;
-    \\  if (me && me.dataset.sw && "serviceWorker" in navigator) navigator.serviceWorker.register(me.dataset.sw);
+    \\  const prompt = !!(me && me.dataset.update === "prompt");  // web.Update.Prompt: the page chooses when to update
+    \\  let waiting = null;
+    \\  const announce = (reg) => {
+    \\    if (!reg.waiting || !navigator.serviceWorker.controller) return;  // the first install is no update
+    \\    waiting = reg.waiting;
+    \\    dispatchEvent(new CustomEvent("charmi:update-ready"));
+    \\  };
+    \\  const watchUpdates = (reg) => {
+    \\    announce(reg);
+    \\    reg.addEventListener("updatefound", () => {
+    \\      const w = reg.installing;
+    \\      w.addEventListener("statechange", () => { if (w.state === "installed") announce(reg); });
+    \\    });
+    \\  };
+    \\  if (me && me.dataset.sw && "serviceWorker" in navigator) {
+    \\    const registered = navigator.serviceWorker.register(me.dataset.sw);
+    \\    if (prompt) registered.then(watchUpdates, () => {});
+    \\  }
+    \\  // The browser's install prompt, kept for charmi.install() when the page cancels `charmi:install-ready`.
+    \\  let installEvent = null;
+    \\  addEventListener("beforeinstallprompt", (e) => {
+    \\    if (dispatchEvent(new CustomEvent("charmi:install-ready", { cancelable: true }))) return;
+    \\    e.preventDefault();
+    \\    installEvent = e;
+    \\  });
+    \\  addEventListener("appinstalled", () => { installEvent = null; });
     \\  let build = null, live = false;
     \\  const seen = (id) => {
     \\    if (build === null) { build = id; return; }
     \\    if (id === build) return;
-    \\    if (window.charmi.beforeReload) window.charmi.beforeReload();
+    \\    if (!prompt && window.charmi.beforeReload) window.charmi.beforeReload();
     \\    reloadOnce();
     \\  };
     \\  // A controlling service worker serves the old precached app until it updates: fetch the new worker first and
@@ -400,6 +442,11 @@ const CLIENT_HEAD: []u8 =
     \\    if (reloading) return;
     \\    reloading = true;
     \\    const sw = navigator.serviceWorker;
+    \\    if (prompt && sw) {  // the page chooses: fetch the new worker; `charmi:update-ready` follows
+    \\      reloading = false;
+    \\      try { const reg = await sw.getRegistration(); if (reg) await reg.update(); } catch (_) {}
+    \\      return;
+    \\    }
     \\    if (!(sw && sw.controller)) { location.reload(); return; }
     \\    sw.addEventListener("controllerchange", () => location.reload());
     \\    setTimeout(() => location.reload(), 4000);
@@ -424,6 +471,24 @@ const CLIENT_TAIL: []u8 =
     \\      return es;
     \\    },
     \\    push: webPush,
+    \\    get updateReady() { return waiting !== null; },
+    \\    // Activates the waiting worker (web.Update.Prompt); the page reloads once it controls.  False: none waiting.
+    \\    async update() {
+    \\      if (!waiting) return false;
+    \\      const w = waiting;
+    \\      waiting = null;
+    \\      navigator.serviceWorker.addEventListener("controllerchange", () => location.reload(), { once: true });
+    \\      w.postMessage({ type: "skip-waiting" });
+    \\      return true;
+    \\    },
+    \\    // Shows the browser's install prompt kept by a cancelled `charmi:install-ready`: "accepted", "dismissed" or "unavailable".
+    \\    async install() {
+    \\      const e = installEvent;
+    \\      if (!e) return "unavailable";
+    \\      installEvent = null;
+    \\      e.prompt();
+    \\      return (await e.userChoice).outcome;
+    \\    },
     \\  };
     \\  // a refused stream (a 503: the server is full) is closed for good: open it again later
     \\  const watch = () => {
@@ -437,6 +502,25 @@ const CLIENT_TAIL: []u8 =
 /// The client snippet's text: the head, the push API (web.client, one source with the generated TypeScript module)
 /// and the tail.
 pub const CLIENT_JS: []u8 = text.concat(text.concat(CLIENT_HEAD, client.PUSH_JS), CLIENT_TAIL)
+
+test "the client snippet announces waiting workers only under the prompt policy" {
+    let js = CLIENT_JS
+    for want in [
+        "me.dataset.update === \"prompt\"",
+        "new CustomEvent(\"charmi:update-ready\")",
+        "w.postMessage({ type: \"skip-waiting\" })",
+        "addEventListener(\"beforeinstallprompt\"",
+        "new CustomEvent(\"charmi:install-ready\", { cancelable: true })",
+        "async update()",
+        "async install()",
+    ] {
+        testing.expect(mem.index_of_slice(u8, js, want).is_some())?
+    }
+    testing.expect(
+        mem.index_of_slice(u8, PWA_PROMPT_CLIENT_TAG, "data-update=\"prompt\"").is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, PWA_CLIENT_TAG, "data-update").is_none())?
+}
 
 test "fingerprinted assets" {
     testing.expect(fingerprinted("assets/index-DiwrgTda.js", "assets/"))?
