@@ -176,6 +176,7 @@ pub fn new_object(cx: &mut Cx, ty: TypeId, v: Value, name: Text, span: ?Span) Ab
         data_len: 0,
         alive: true,
         freed: false,
+        reusable: false,
         name: name,
         cells: n,
     })?
@@ -190,7 +191,9 @@ pub fn kill_objects(cx: &mut Cx, base: u32) void {
     while i > base as usize {
         i -%= 1
         let o = *(cx.ev.objs.get(i) ?? break)
+        let m = cx.ev.vals.obj(o)
         release(cx, o)
+        if m.alive and m.reusable { _ = cx.ev.free_objs.push(o) }
     }
     cx.ev.objs.truncate(base as usize)
 }
@@ -206,10 +209,40 @@ pub fn quoted_name(cx: &mut Cx, name: Text) Abort!Text {
 pub fn bind(cx: &mut Cx, l: LocalId, v: Value, span: ?Span) Abort!bool {
     let loc = local(cx, l)?
     let name = quoted_name(cx, loc.name)?
-    let o = new_object(cx, loc.ty, v, name, span)? ?? return Ok(false)
+    let o = match cx.ev.free_objs.pop() {
+        Some(old) => revive_object(cx, old, loc.ty, v, name, span)? ?? return Ok(false),
+        None => new_object(cx, loc.ty, v, name, span)? ?? return Ok(false),
+    }
+    if cx.ev.vals.obj_mut(o) is Some(m) { m.reusable = true }
     cx.ev.vals.own(o, v)
     set_local(cx, l, o)?
     Ok(true)
+}
+
+/// `new_object` into the dead reusable object `o` (`Evaluator.free_objs`).
+fn revive_object(
+    cx: &mut Cx,
+    o: ObjId,
+    ty: TypeId,
+    v: Value,
+    name: Text,
+    span: ?Span,
+) Abort!?ObjId {
+    let n = cells_of(cx, ty)?
+    if not reserve(cx, n, span)? { return Ok(None) }
+    let m = cx.ev.vals.obj_mut(o) ?? return Err(Abort.Internal)
+    m.ty = ty
+    m.value = v
+    m.has_data = false
+    m.data_start = 0
+    m.data_len = 0
+    m.alive = true
+    m.freed = false
+    m.name = name
+    m.cells = n
+    cx.ev.memory.cells +%= n
+    cx.ev.objs.push(o)?
+    Ok(Some(o))
 }
 
 pub fn set_local(cx: &mut Cx, l: LocalId, o: ObjId) Abort!void {
@@ -234,6 +267,13 @@ pub fn get_local(cx: &Cx, l: LocalId) ?ObjId {
         if b.local == l { return Some(b.obj) }
     }
     None
+}
+
+/// `o` (a local's object) is named by a place expression, so a reference to
+/// it may exist: it is never reused (`MemObject.reusable`).  Returns `o`.
+pub fn mark_addressed(cx: &mut Cx, o: ObjId) ObjId {
+    if cx.ev.vals.obj_mut(o) is Some(m) { m.reusable = false }
+    o
 }
 
 pub fn string_obj(cx: &mut Cx, data: Text) Abort!ObjId {
@@ -265,6 +305,7 @@ fn new_string_obj(cx: &mut Cx, data: Text) Abort!ObjId {
         data_len: data.len,
         alive: true,
         freed: false,
+        reusable: false,
         name: name,
         cells: 0,
     })
