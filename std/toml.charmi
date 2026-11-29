@@ -1492,9 +1492,35 @@ pub const Entry = struct {
 
 /// The `key = value` lines of `text` in order: `for e in toml.entries(text)` sees
 /// every key a file gives (a value that goes on over lines is one entry); a key
-/// with no value (`name =`) and lines it cannot read are skipped.
+/// with no value (`name =`) is skipped.  A line it cannot read (no `=`, a table
+/// header without `]`) ends the walk: `it.malformed()` then says which, as a
+/// scanner's `err()` does.
+///
+///     var it = toml.entries(text)
+///     loop { let e = it.next() ?? break; .. }
+///     if it.malformed() is Some(m) { .. m.line, m.column, m.reason .. }
 pub fn entries(text: []u8) Entries {
-    Entries { text: text, pos: 0, line: 1, table: "", array: false }
+    Entries { text: text, pos: 0, line: 1, table: "", array: false, stopped: None }
+}
+
+/// `Malformed.reason` for a line with no `=`.
+pub const NO_EQUALS: []u8 = "expected `=` after the key"
+/// `Malformed.reason` for a table header without `]`.
+pub const NO_BRACKET: []u8 = "a table header needs `]`"
+
+/// A line `entries` could not read, where it stopped.
+pub const Malformed = struct {
+    /// The line, from 1, and its text.
+    pub line: usize,
+    pub line_text: []u8,
+    /// Where the problem is on that line, from 1 (where `=` was expected).
+    pub column: usize,
+    /// What is wrong: "expected `=` after the key", "a table header needs `]`".
+    pub reason: []u8,
+    /// The line's text before and after `column`, trimmed (`port`, `25566`),
+    /// for a fix such as "write `port = 25566`".
+    pub before: []u8,
+    pub after: []u8,
 }
 
 /// The iterator `entries` returns.
@@ -1504,6 +1530,25 @@ pub const Entries = struct {
     line: usize,
     table: []u8,
     array: bool,
+    stopped: ?Malformed,
+
+    /// The line the walk stopped at, if one could not be read; None when
+    /// every line was (or the walk is not over).
+    pub fn malformed(self: &Self) ?Malformed { self.stopped }
+
+    // Ends the walk at the line `number` (text `raw`, starting at `pos0`).
+    fn stop(self: &mut Self, number: usize, raw: []u8, column: usize, reason: []u8) ?Entry {
+        self.pos = self.text.len
+        self.stopped = Some(Malformed {
+            line: number,
+            line_text: raw,
+            column: column,
+            reason: reason,
+            before: trim(raw.slice(0, column -% 1) ?? ""),
+            after: trim(raw.slice(column -% 1, raw.len) ?? ""),
+        })
+        None
+    }
 
     pub fn next(self: &mut Self) ?Entry {
         let text = self.text
@@ -1520,6 +1565,9 @@ pub const Entries = struct {
             if line[0] == b'[' {
                 var close: usize = 1
                 while close < line.len and line[close] != b']' { close += 1 }
+                if close >= line.len {
+                    return self.stop(number, raw, raw.len +% 1, NO_BRACKET)
+                }
                 self.array = line.len > 1 and line[1] == b'['
                 let from: usize = if self.array { 2 } else { 1 }
                 self.table = trim(line.slice(from, close) ?? "")
@@ -1527,7 +1575,9 @@ pub const Entries = struct {
             }
             var eq: usize = 0
             while eq < line.len and line[eq] != b'=' { eq += 1 }
-            if eq >= line.len { continue }
+            if eq >= line.len {
+                return self.stop(number, raw, key_end(raw) +% 1, NO_EQUALS)
+            }
             // the value may go on past this line (an array, an inline table, a
             // multi-line string): its lines are not keys
             let eq_at = pos0 +% eq_in(raw)
@@ -1557,6 +1607,15 @@ pub const Entries = struct {
         }
         None
     }
+}
+
+// Where the first key of the line `raw` ends: past its leading spaces and the
+// bytes up to the next space (or the line's end).
+fn key_end(raw: []u8) usize {
+    var i: usize = 0
+    while i < raw.len and is_space(raw[i]) { i += 1 }
+    while i < raw.len and not is_space(raw[i]) { i += 1 }
+    i
 }
 
 // Where the first `=` is in `s`.
@@ -2003,4 +2062,25 @@ test "entries gives each key with its table, line and columns" {
     let d = it.next() ?? return testing.expect(false)
     testing.expect(d.key == "x" and d.table == "rows" and d.array and d.line == 9)?
     testing.expect(it.next().is_none())?
+    testing.expect(it.malformed().is_none())?
+}
+
+test "entries stops at a line without `=` and says where" {
+    var it = entries("a = 1\n\nport 25566\nb = 2\n")
+    let a = it.next() ?? return testing.expect(false)
+    testing.expect(a.key == "a")?
+    testing.expect(it.next().is_none())?
+    let m = it.malformed() ?? return testing.expect(false)
+    testing.expect(m.line == 3 and m.column == 5 and m.line_text == "port 25566")?
+    testing.expect(m.before == "port" and m.after == "25566")?
+    testing.expect(m.reason == "expected `=` after the key")?
+    // the walk is over: later keys are not given
+    testing.expect(it.next().is_none())?
+}
+
+test "entries stops at a table header without `]`" {
+    var it = entries("[tls\ncert = 1\n")
+    testing.expect(it.next().is_none())?
+    let m = it.malformed() ?? return testing.expect(false)
+    testing.expect(m.line == 1 and m.column == 5 and m.reason == "a table header needs `]`")?
 }
