@@ -19,7 +19,6 @@
 // `/etc/credstore{,.encrypted}/NAME.*`, and std.cli reads `$CREDENTIALS_DIRECTORY/NAME.ID` before the variable.
 // Pure functions over byte lists, so every rule has a test here; packagecmd does the I/O.
 
-import build.manifest_edit
 import diagnostics.Abort
 import std.ascii
 import std.collections.List
@@ -104,21 +103,23 @@ pub const Service = linear struct {
         network.deinit()
     }
 
-    /// Reads `[package.service]` of `manifest`.  False: a value is wrong; `msg` and `help` say which and how.
+    /// Reads the service table at `base` of `manifest` (`PACKAGE_SERVICE`, or a program's `["bin", "#N", "service"]`).
+    /// False: a value is wrong; `msg` and `help` say which and how.
     pub fn load(
         self: &mut Self,
         manifest: []u8,
+        base: [][]u8,
         msg: &mut List(u8),
         help: &mut List(u8),
     ) Abort!bool {
         let alloc = self.kind.alloc
-        let table: [_][]u8 = ["package", "service"]
-        self.present = packagemeta.kind_at(alloc, manifest, &table) is Some(.Table)
+        defer var keys = List([]u8).init(alloc)
+        self.present = packagemeta.kind_at(alloc, manifest, base) is Some(.Table)
         if not self.present { return Ok(true) }
-        if not self.load_strings(manifest, msg, help)? { return Ok(false) }
-        let state: [_][]u8 = ["package", "service", "state"]
-        if packagemeta.kind_at(alloc, manifest, &state).is_some() {
-            self.state = packagemeta.bool_at(alloc, manifest, &state) ?? {
+        if not self.load_strings(manifest, base, msg, help)? { return Ok(false) }
+        let state = key_path(&mut keys, base, "state")?
+        if packagemeta.kind_at(alloc, manifest, state).is_some() {
+            self.state = packagemeta.bool_at(alloc, manifest, state) ?? {
                 return refuse(
                     msg,
                     help,
@@ -127,9 +128,9 @@ pub const Service = linear struct {
                 )
             }
         }
-        let systemd: [_][]u8 = ["package", "service", "systemd"]
-        if packagemeta.kind_at(alloc, manifest, &systemd).is_some() {
-            let v = packagemeta.int_at(alloc, manifest, &systemd) ?? 0
+        let systemd = key_path(&mut keys, base, "systemd")?
+        if packagemeta.kind_at(alloc, manifest, systemd).is_some() {
+            let v = packagemeta.int_at(alloc, manifest, systemd) ?? 0
             if v < 1 or v > 100000 {
                 return refuse(
                     msg,
@@ -140,28 +141,24 @@ pub const Service = linear struct {
             }
             self.systemd = v.truncate(u64)
         }
-        if not self.load_credentials(manifest, msg, help)? { return Ok(false) }
-        self.load_network(manifest, msg, help)
+        if not self.load_credentials(manifest, base, msg, help)? { return Ok(false) }
+        self.load_network(manifest, base, msg, help)
     }
 
     // `network`: each name becomes its `AF_*` family; an unknown name is refused with the valid ones.
     fn load_network(
         self: &mut Self,
         manifest: []u8,
+        base: [][]u8,
         msg: &mut List(u8),
         help: &mut List(u8),
     ) Abort!bool {
         let alloc = self.network.alloc
         defer var pool = toml.Strings.init(alloc)
         defer var doc = toml.Doc.init(alloc)
-        var n = match toml.loads(&mut doc, &mut pool, manifest) {
-            Ok(r) => r,
-            Err(_) => return Ok(true),
-        }
-        let path: [_][]u8 = ["package", "service", "network"]
-        for k in path {
-            n = toml.lookup(&doc, &pool, n, k) ?? return Ok(true)
-        }
+        defer var keys = List([]u8).init(alloc)
+        let path = key_path(&mut keys, base, "network")?
+        let n = packagemeta.node_at(&mut doc, &mut pool, manifest, path) ?? return Ok(true)
         if (doc.node(n).kind as u8) != (toml.Kind.Array as u8) {
             return refuse(
                 msg,
@@ -197,20 +194,16 @@ pub const Service = linear struct {
     fn load_credentials(
         self: &mut Self,
         manifest: []u8,
+        base: [][]u8,
         msg: &mut List(u8),
         help: &mut List(u8),
     ) Abort!bool {
         let alloc = self.credentials.alloc
         defer var pool = toml.Strings.init(alloc)
         defer var doc = toml.Doc.init(alloc)
-        var n = match toml.loads(&mut doc, &mut pool, manifest) {
-            Ok(r) => r,
-            Err(_) => return Ok(true),
-        }
-        let path: [_][]u8 = ["package", "service", "credentials"]
-        for k in path {
-            n = toml.lookup(&doc, &pool, n, k) ?? return Ok(true)
-        }
+        defer var keys = List([]u8).init(alloc)
+        let path = key_path(&mut keys, base, "credentials")?
+        let n = packagemeta.node_at(&mut doc, &mut pool, manifest, path) ?? return Ok(true)
         if (doc.node(n).kind as u8) != (toml.Kind.Array as u8) { return Ok(true) }
         var e = doc.node(n).first
         while true {
@@ -238,11 +231,13 @@ pub const Service = linear struct {
     fn load_strings(
         self: &mut Self,
         manifest: []u8,
+        base: [][]u8,
         msg: &mut List(u8),
         help: &mut List(u8),
     ) Abort!bool {
-        let kind: [_][]u8 = ["package", "service", "kind"]
-        if not manifest_edit.lookup_str(manifest, &kind, &mut self.kind)? {
+        defer var keys = List([]u8).init(self.kind.alloc)
+        let kind = key_path(&mut keys, base, "kind")?
+        if not packagemeta.str_at(manifest, kind, &mut self.kind)? {
             self.kind.extend_from_slice("simple")?
         }
         if not is_one_of(self.kind.as_slice(), &KINDS) {
@@ -251,8 +246,8 @@ pub const Service = linear struct {
             help.extend_from_slice(KINDS_HELP)?
             return Ok(false)
         }
-        let user: [_][]u8 = ["package", "service", "user"]
-        if not manifest_edit.lookup_str(manifest, &user, &mut self.user)? {
+        let user = key_path(&mut keys, base, "user")?
+        if not packagemeta.str_at(manifest, user, &mut self.user)? {
             self.user.extend_from_slice(DYNAMIC)?
         }
         if not is_user_name(self.user.as_slice()) {
@@ -263,8 +258,8 @@ pub const Service = linear struct {
                 "write `user = \"dynamic\"` (the default), `\"root\"` or an existing user's name",
             )
         }
-        let listen: [_][]u8 = ["package", "service", "listen"]
-        let _ = manifest_edit.lookup_str(manifest, &listen, &mut self.listen)?
+        let listen = key_path(&mut keys, base, "listen")?
+        let _ = packagemeta.str_at(manifest, listen, &mut self.listen)?
         if not is_safe_unit_value(self.listen.as_slice()) {
             return refuse(
                 msg,
@@ -273,13 +268,14 @@ pub const Service = linear struct {
                 "write a single-line address such as `listen = \"127.0.0.1:8737\"`",
             )
         }
-        self.load_optional_strings(manifest, msg, help)
+        self.load_optional_strings(manifest, base, msg, help)
     }
 
     // `[package] description` and `[package.service] group` / `after`, when present, must be valid.
     fn load_optional_strings(
         self: &Self,
         manifest: []u8,
+        base: [][]u8,
         msg: &mut List(u8),
         help: &mut List(u8),
     ) Abort!bool {
@@ -293,8 +289,9 @@ pub const Service = linear struct {
                 "write a single-line description without newlines, control characters, or a trailing `\\`",
             )
         }
-        let group_key: [_][]u8 = ["package", "service", "group"]
-        if present_but(alloc, manifest, &group_key, true)? {
+        defer var keys = List([]u8).init(alloc)
+        let group_key = key_path(&mut keys, base, "group")?
+        if present_but(alloc, manifest, group_key, true)? {
             return refuse(
                 msg,
                 help,
@@ -302,8 +299,8 @@ pub const Service = linear struct {
                 "use letters, digits, `_`, `-` and `.` without control characters",
             )
         }
-        let after_key: [_][]u8 = ["package", "service", "after"]
-        if present_but(alloc, manifest, &after_key, false)? {
+        let after_key = key_path(&mut keys, base, "after")?
+        if present_but(alloc, manifest, after_key, false)? {
             return refuse(
                 msg,
                 help,
@@ -319,9 +316,20 @@ pub const Service = linear struct {
 }
 
 // Whether the string at `key` exists and is invalid: not a user name (`as_name`) or not a safe unit value.
+/// The table of a single-program package's service.
+pub const PACKAGE_SERVICE: [_][]u8 = ["package", "service"]
+
+/// `base` followed by `key`, in `keys` (which backs the returned path).
+fn key_path(keys: &mut List([]u8), base: [][]u8, key: []u8) Abort![][]u8 {
+    keys.clear()
+    for b in base { keys.push(b)? }
+    keys.push(key)?
+    Ok(keys.as_slice())
+}
+
 fn present_but(alloc: mem.Allocator, manifest: []u8, key: [][]u8, as_name: bool) Abort!bool {
     defer var value = List(u8).init(alloc)
-    if not manifest_edit.lookup_str(manifest, key, &mut value)? { return Ok(false) }
+    if not packagemeta.str_at(manifest, key, &mut value)? { return Ok(false) }
     let ok = if as_name {
         is_user_name(value.as_slice())
     } else {
@@ -530,7 +538,7 @@ fn loaded(alloc: mem.Allocator, manifest: []u8) Abort!Service {
     errdefer var s = Service.init(alloc)
     defer var msg = List(u8).init(alloc)
     defer var help = List(u8).init(alloc)
-    let _ = s.load(manifest, &mut msg, &mut help)?
+    let _ = s.load(manifest, &PACKAGE_SERVICE, &mut msg, &mut help)?
     Ok(s)
 }
 
@@ -603,7 +611,11 @@ test "a bad kind, user or version is refused with help" (alloc: mem.Allocator) {
         defer var s = Service.init(alloc)
         defer var msg = List(u8).init(alloc)
         defer var help = List(u8).init(alloc)
-        testing.expect(not s.load(bad, &mut msg, &mut help)? and msg.len() > 0 and help.len() > 0)?
+        testing.expect(
+            not s.load(bad, &PACKAGE_SERVICE, &mut msg, &mut help)? and
+                msg.len() > 0 and
+                help.len() > 0,
+        )?
     }
     defer var named = loaded(alloc, "[package.service]\nuser = \"greeter\"\nkind = \"oneshot\"\n")?
     defer var u = List(u8).init(alloc)
@@ -642,7 +654,7 @@ test "network maps to RestrictAddressFamilies, absent means none, unknown is ref
         defer var msg = List(u8).init(alloc)
         defer var help = List(u8).init(alloc)
         testing.expect(
-            not b.load(bad, &mut msg, &mut help)? and
+            not b.load(bad, &PACKAGE_SERVICE, &mut msg, &mut help)? and
                 msg.len() > 0 and
                 mem.index_of_slice(u8, help.as_slice(), "bluetooth").is_some(),
         )?
@@ -690,7 +702,7 @@ test "rejects control chars, bad credential IDs, and XML-escapes plist" (alloc: 
         defer var s = Service.init(alloc)
         defer var msg = List(u8).init(alloc)
         defer var help = List(u8).init(alloc)
-        testing.expect(not s.load(bad, &mut msg, &mut help)? and msg.len() > 0)?
+        testing.expect(not s.load(bad, &PACKAGE_SERVICE, &mut msg, &mut help)? and msg.len() > 0)?
     }
     defer var plist = List(u8).init(alloc)
     plist_text("a<b&c>\"d'e", &mut plist)?

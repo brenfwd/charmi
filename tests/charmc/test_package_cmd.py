@@ -370,10 +370,10 @@ class DebTest(PackageCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error: unknown package format `debian`", r.stderr)
         self.assertIn("help: did you mean `deb`?", r.stderr)
-        root = self.project("rpm", MANIFEST + '[package.dist]\nformats = ["rpm"]\n')
+        root = self.project("zip", MANIFEST + '[package.dist]\nformats = ["zip"]\n')
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("the package format `rpm` is not written yet", r.stderr)
+        self.assertIn("the package format `zip` is not written yet", r.stderr)
         self.assertFalse(os.path.exists(self.archive(root)), "nothing is built before the formats are known")
 
     def test_a_real_build_packages_and_runs(self) -> None:
@@ -452,7 +452,7 @@ class DebTest(PackageCase):
         root = self.project("ver", MANIFEST.replace("1.2.0", "v1") + '[package.dist]\nformats = ["deb"]\n')
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("cannot be a Debian package version", r.stderr)
+        self.assertIn("cannot be a Debian or RPM package version", r.stderr)
 
     def test_completions_false_omits_shell_completions(self) -> None:
         manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\ncompletions = false\n')

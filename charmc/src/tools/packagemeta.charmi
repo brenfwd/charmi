@@ -13,14 +13,15 @@ import std.testing
 import std.toml
 
 const NUL: u8 = 0
+const INDEX_MARK: u8 = 35
 const MAX_IDENT_LEN: usize = 128
 /// Formats written today besides the tarball, which is always written.
-const KNOWN: [_][]u8 = ["tar.gz", "deb", "oci", "brew"]
+const KNOWN: [_][]u8 = ["tar.gz", "deb", "rpm", "oci", "brew"]
 /// Formats the proposal specifies that a later unit of docs/checklists/app-packager.md writes.
-const PLANNED: [_][]u8 = ["rpm", "tar.zst", "zip"]
+const PLANNED: [_][]u8 = ["tar.zst", "zip"]
 /// `[package.service] instances`: one unit per instance, not one service.
 pub const INSTANCES_PATH: [_][]u8 = ["package", "service", "instances"]
-const FORMATS_HELP: []u8 = "the formats are tar.gz (always written), deb, oci and brew"
+const FORMATS_HELP: []u8 = "the formats are tar.gz (always written), deb, rpm, oci and brew"
 
 /// Appends each string of the array at `path` of `manifest` to `out`, each followed by a NUL.  Nothing when the
 /// key is missing or not an array; non-string items are skipped.
@@ -64,16 +65,58 @@ pub fn pairs_at(manifest: []u8, path: [][]u8, out: &mut List(u8)) Abort!bool {
     Ok(true)
 }
 
-// The node at `path` of `manifest`, parsed into `doc`; None when the text does not parse or has no such key.
-fn node_at(doc: &mut toml.Doc, pool: &mut toml.Strings, manifest: []u8, path: [][]u8) ?u32 {
+/// The element `i` of the array `n`; None when `n` is not an array or is shorter.
+fn element(doc: &mut toml.Doc, n: u32, i: usize) ?u32 {
+    if (doc.node(n).kind as u8) != (toml.Kind.Array as u8) { return None }
+    var e = doc.node(n).first
+    var at: usize = 0
+    while true {
+        let x = doc.entry(e) ?? break
+        if at == i { return Some(x.val) }
+        at +%= 1
+        e = x.next
+    }
+    None
+}
+
+/// The index of a path segment `#N` (the N-th element of an array, e.g. `["bin", "#1", "name"]`).
+fn index_segment(key: []u8) ?usize {
+    if key.len < 2 or key[0] != INDEX_MARK { return None }
+    var at: usize = 0
+    for i in 1..key.len {
+        if key[i] < b'0' or key[i] > b'9' { return None }
+        at = at *% 10 +% (key[i] -% b'0') as usize
+    }
+    Some(at)
+}
+
+/// The node at `path` of `manifest`, parsed into `doc`; None when the text does not parse or has no such key.
+/// A segment `#N` steps into the N-th element of an array.
+pub fn node_at(doc: &mut toml.Doc, pool: &mut toml.Strings, manifest: []u8, path: [][]u8) ?u32 {
     var n = match toml.loads(doc, pool, manifest) {
         Ok(r) => r,
         Err(_) => return None,
     }
     for k in path {
-        n = toml.lookup(doc, pool, n, k) ?? return None
+        let next = if index_segment(k) is Some(i) {
+            element(doc, n, i)
+        } else {
+            toml.lookup(doc, pool, n, k)
+        }
+        n = next ?? return None
     }
     Some(n)
+}
+
+/// Appends the string at `path` of `manifest` to `out`.  False: there is no such string.
+pub fn str_at(manifest: []u8, path: [][]u8, out: &mut List(u8)) Abort!bool {
+    defer var pool = toml.Strings.init(out.alloc)
+    defer var doc = toml.Doc.init(out.alloc)
+    let n = node_at(&mut doc, &mut pool, manifest, path) ?? return Ok(false)
+    let v = doc.node(n)
+    if (v.kind as u8) != (toml.Kind.Str as u8) { return Ok(false) }
+    out.extend_from_slice(toml.bytes_of(&pool, v.text))?
+    Ok(true)
 }
 
 /// The kind of the value at `path` of `manifest`; None when there is no such key.
@@ -247,6 +290,8 @@ pub const Meta = linear struct {
 /// The formats to write besides the tarball.
 pub const Formats = struct {
     pub deb: bool,
+    /// A native RPM of the Linux targets (rpmpkg).
+    pub rpm: bool,
     /// An OCI image of the Linux targets (ocipkg).
     pub oci: bool,
     /// A Homebrew formula over the tarballs (packagebrew).
@@ -263,6 +308,7 @@ fn is_one_of(word: []u8, names: [][]u8) bool {
 /// Adds `word` (one format name) to `f`.  False: not a format written today; `msg` and `help` say why.
 pub fn add_format(f: &mut Formats, word: []u8, msg: &mut List(u8), help: &mut List(u8)) Abort!bool {
     if mem.eql(word, "deb") { f.deb = true }
+    if mem.eql(word, "rpm") { f.rpm = true }
     if mem.eql(word, "oci") { f.oci = true }
     if mem.eql(word, "brew") { f.brew = true }
     if is_one_of(word, &KNOWN) { return Ok(true) }
@@ -288,6 +334,7 @@ fn suggestion(word: []u8) ?[]u8 {
     if mem.starts_with(word, "deb") or mem.eql(word, "debian") or mem.eql(word, "dpkg") {
         return Some("deb")
     }
+    if is_one_of(word, &["fedora", "redhat", "rhel", "centos", "suse"]) { return Some("rpm") }
     if is_one_of(word, &["tgz", "tar", "targz", "gz", "tar.gzip"]) { return Some("tar.gz") }
     if is_one_of(word, &["homebrew", "formula", "tap"]) { return Some("brew") }
     if is_one_of(word, &["docker", "podman", "container", "image", "oci-image"]) {
@@ -332,20 +379,21 @@ pub fn is_valid_target(s: []u8) bool {
 }
 
 test "formats: known, planned, misspelled" (alloc: mem.Allocator) {
-    var f = Formats { deb: false, oci: false }
+    var f = Formats { deb: false, rpm: false, oci: false, brew: false }
     defer var msg = List(u8).init(alloc)
     defer var help = List(u8).init(alloc)
     testing.expect(add_format(&mut f, "tar.gz", &mut msg, &mut help)? and not f.deb)?
     testing.expect(add_format(&mut f, "deb", &mut msg, &mut help)? and f.deb)?
     testing.expect(add_format(&mut f, "oci", &mut msg, &mut help)? and f.oci)?
-    testing.expect(not add_format(&mut f, "rpm", &mut msg, &mut help)?)?
-    testing.expect_eq([]u8, "the package format `rpm` is not written yet", msg.as_slice())?
+    testing.expect(add_format(&mut f, "rpm", &mut msg, &mut help)? and f.rpm)?
+    testing.expect(not add_format(&mut f, "zip", &mut msg, &mut help)?)?
+    testing.expect_eq([]u8, "the package format `zip` is not written yet", msg.as_slice())?
     defer var msg2 = List(u8).init(alloc)
     defer var help2 = List(u8).init(alloc)
     testing.expect(not add_format(&mut f, "debian", &mut msg2, &mut help2)?)?
     testing.expect_eq(
         []u8,
-        "did you mean `deb`? the formats are tar.gz (always written), deb and oci",
+        "did you mean `deb`? the formats are tar.gz (always written), deb, rpm, oci and brew",
         help2.as_slice(),
     )?
 }
