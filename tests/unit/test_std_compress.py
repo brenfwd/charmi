@@ -35,6 +35,7 @@ from __future__ import annotations
 import gzip
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -422,13 +423,13 @@ class Source(unittest.TestCase):
 
     def test_no_unsafe_or_extern(self) -> None:
         paths = self.files()
-        self.assertEqual(len(paths), 6)
+        self.assertEqual(len(paths), 7)
         for path in paths:
             with open(path) as fh:
                 for n, line in enumerate(fh.read().splitlines()):
-                    code = line.split("//")[0]
+                    code = re.sub(r'"[^"]*"', '""', line.split("//")[0])  # not names inside strings
                     self.assertNotIn("unsafe", code, "%s:%d" % (path, n + 1))
-                    self.assertNotIn("extern", code, "%s:%d" % (path, n + 1))
+                    self.assertIsNone(re.search(r"\bextern\b", code), "%s:%d" % (path, n + 1))
 
     def test_umbrella_module_tests_by_path(self) -> None:
         # std/compress.charmi's `test ".." (alloc: Allocator)` checked by path:

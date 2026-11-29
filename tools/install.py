@@ -43,10 +43,12 @@ def install(root: str, build_bin: str, share: str, link_dir: str, sha: str, keep
     shutil.rmtree(dest, ignore_errors=True)
     os.rename(staging, dest)
     os.makedirs(link_dir, exist_ok=True)
-    for name in BINARIES:
+    for name in BINARIES:  # all checked before any link is made
         link = os.path.join(link_dir, name)
         if os.path.lexists(link) and not os.path.islink(link):
             sys.exit("error: %s is a file, not a link: not replacing it" % link)
+    for name in BINARIES:
+        link = os.path.join(link_dir, name)
         if os.path.lexists(os.path.join(dest, "bin", name)):
             fresh = link + ".new"
             os.symlink(os.path.join(dest, "bin", name), fresh)
