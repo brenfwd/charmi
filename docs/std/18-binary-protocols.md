@@ -2,7 +2,9 @@
 
 `std.wire` derives the wire form of a message from its struct: the field types,
 one `Protocol` value that states every default, and `@wire.field(..)` annotations where a field differs.  Decoding never
-panics and never allocates: strings and byte strings are views of the input, every length is checked against its
+panics and never allocates unless the message asks: `[]u8` strings and byte strings are views of the input, a `String`
+field is a copy (`decode_owned` / `decode_packet_owned` take the allocator; the plain decodes of such a message are a
+compile error naming the owned one), every length is checked against its
 limit and the remaining input before anything is sliced, and every failure is an `Error` value naming the field
 path and the byte offset.  Nothing in std.wire names a socket: it reads a `[]u8` (a datagram, a frame, a file) and
 appends to an `Out` buffer.
@@ -58,6 +60,7 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 | `f32`, `f64` | none or `.Fixed` / `.Be` / `.Le` | the IEEE 754 bit pattern in that order (NaN payloads kept) |
 | `bool` | none | one byte, decoded per `bools` |
 | `[]u8` | `.Str, max = N, unit = .Bytes / .Scalars / .Utf16, prefix = ..` | a length prefix, then valid UTF-8 of at most `N` units |
+| `String` | none (`.Str`), or `.Str, max = N, unit = .., prefix = ..` | as `[]u8` `.Str`; decoded as an owned copy (`decode_owned`, `decode_packet_owned`), so the message outlives its bytes |
 | `[]u8` | `.Bytes, max = N, prefix = ..` | a length prefix, then at most `N` bytes |
 | `[]u8` | `.Rest` (last field only), `max = N` optional | every remaining byte of the message (at most `N`: `TooLong`) |
 | `[]u8` | `.CStr, max = N` | at most `N` bytes, then a NUL (C strings: Postgres, SOCKS); a NUL inside is `Invalid` on encode |
@@ -368,7 +371,7 @@ try { Login.decode(junk); } catch (e) { if (e instanceof WireError) log(e.kind, 
 | integers up to 32 bits, `usize`, `isize`, floats | `number` |
 | `i64`, `u64` | `bigint` (exact) |
 | `bool` | `boolean` |
-| `[]u8` `.Str` | `string` (`max` in the field's `unit`: bytes, scalars or UTF-16 units) |
+| `[]u8` `.Str`, `String` | `string` (`max` in the field's `unit`: bytes, scalars or UTF-16 units) |
 | `[]u8` `.Bytes`, `.CStr`, `.Rest`; `[N]u8` | `Uint8Array` |
 | `[]T` `.List`, `wire.Seq(P, T, max)`, `[N]T` | `T[]` (`.List` decodes in TypeScript too) |
 | `?T` | `T \| null` |

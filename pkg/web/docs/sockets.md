@@ -120,9 +120,10 @@ native app, a Charmi client, a bot) gets binary frames in `web.WIRE` (little-end
 packet id, then its fields, as `wire.encode_packet` writes it); any other client gets JSON in the same room.  The codec follows std.wire's rules for versions: a packet id `In` has no variant for closes with 1003, a
 malformed packet with 1007, and `ws.refusal()` says which field and byte.  Add messages under new packet ids and
 fields with `@wire.since`, so an older client keeps working; std.compat locks a message's shape
-(`wire.compat_shape`).  A std.wire message's strings are views of the frame, valid until the next `recv`.  An `In` holding a `[]u8` does not compile yet
-(backlog "web.Socket: std.wire `In` with `[]u8` views"): give a page's messages numbers and enums, or send text as
-JSON (`String`).
+(`wire.compat_shape`).  Text is a `String` field (`@wire.packet(1) pub const Say = struct { pub text: String }`): the socket decodes it
+as a copy in the request's allocator (`wire.decode_packet_owned`), as JSON does, so the handler owns each message,
+keeps it across `recv`s and `send`s while it holds it.  An `In` with a `[]u8` view does not compile (B0001: the view
+would borrow the socket's frame); use `String`.
 
 **The page speaks it too, with no codec to write.**  `web.typescript(&[Up, Down])` sees that the types are std.wire
 messages and generates their codec in `web.WIRE` from the same types and annotations (std.wire.typescript,

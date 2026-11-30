@@ -103,12 +103,6 @@ Platform and tooling
     a named enum lifts each source variant into the same-named payload-free variant (`OutOfMemory`, `InvalidData`),
     as an inferred set already merges them; then `charmc`'s `Abort.of_format` and similar `.map_err(E.of_format)`
     helpers go away.  Decision tostring-utf8-error.
-- **web.Socket: std.wire `In` with `[]u8` views** (M, Opus; lane ws-wire-ts): `web.Socket(Shout, Echo)` with a
-  `@wire.field(.Str)` `[]u8` in `In` fails borrowck inside sockets.charmi (`next`'s raw-sink loop, `take_message` in
-  the wait loop: B0001, the returned `In` borrows the session's frame across iterations) and a handler cannot `send`
-  while it holds the view; std.json also cannot decode `[]u8`.  Needs copy-out decoding (frame bytes into the
-  request allocator) or a decode-after-loop restructure; until then a page's wire messages carry numbers and enums,
-  text goes as JSON `String`.  Repro: tests/backlog/web_socket_wire_views.md.
 - **std.wire.typescript: the cross-field annotations** (M, Opus; decision web-socket-wire-ts): `@wire.bits`,
   `@wire.present_if`, `@wire.tagged_by`, `@wire.sized_by`, `@wire.counted_by`, `@wire.since` / `@wire.until` (with a
   version in the generated value) and `wire.Uuid` are a compile error at the field today; only needed when a script
