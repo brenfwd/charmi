@@ -61,11 +61,44 @@ fn shared_ref_target(ar: &Ast, ty: NodeId) ?NodeId {
     }
 }
 
+/// The names a module's `import std.env.Env as A` / `import std.mem.Allocator as B` bind.
+pub const Aliases = struct {
+    env: ?ast.Sym,
+    allocator: ?ast.Sym,
+}
+
+/// The aliases of std's `Env` and `Allocator` among module `items`.
+pub fn aliases_of(ar: &Ast, items: ast.Range) Aliases {
+    var out = Aliases { env: None, allocator: None }
+    for item in ar.list(items) {
+        let Some(node) = ar.get(item) else { continue }
+        let Kind.ImportDecl(d) = node.kind else { continue }
+        let Some(alias) = d.alias else { continue }
+        let segs = ar.sym_list(d.path)
+        if d.relative or segs.len != 3 or ar.name(segs[0]) != "std" { continue }
+        let (m, n) = (ar.name(segs[1]), ar.name(segs[2]))
+        if m == "env" and n == "Env" { out.env = Some(alias) }
+        if m == "mem" and n == "Allocator" { out.allocator = Some(alias) }
+    }
+    out
+}
+
+fn is_name(ar: &Ast, w: []u8, plain: []u8, alias: ?ast.Sym) bool {
+    if w == plain { return true }
+    if alias is Some(a) { return w == ar.name(a) }
+    false
+}
+
 /// What the runner does with parameter `p`.
-pub fn role(ar: &Ast, p: &ast.Param) Role {
+pub fn role(ar: &Ast, p: &ast.Param, al: &Aliases) Role {
     if p.is_comptime { return Role.Passed }
-    if last_name(ar, p.ty) is Some(w) and (w == "Env" or w == "Allocator") { return Role.Passed }
-    if shared_ref_target(ar, p.ty) is Some(t) and last_name(ar, t) is Some(w) and w == "Env" {
+    if last_name(ar, p.ty) is Some(w) and
+        (is_name(ar, w, "Env", al.env) or is_name(ar, w, "Allocator", al.allocator)) {
+        return Role.Passed
+    }
+    if shared_ref_target(ar, p.ty) is Some(t) and
+        last_name(ar, t) is Some(w) and
+        is_name(ar, w, "Env", al.env) {
         return Role.EnvRef
     }
     Role.Fixture
@@ -133,12 +166,12 @@ fn defer_node(ar: &mut Ast, sp: Span, e: NodeId) Abort!NodeId {
 }
 
 // The function's parameters: the passed ones, and an `Env` for each `&Env`.
-fn runner_params(ar: &mut Ast, params: []NodeId) Abort!ast.Range {
+fn runner_params(ar: &mut Ast, params: []NodeId, al: &Aliases) Abort!ast.Range {
     let pm = ar.begin()
     for ap in params {
         let pn = *ar.get(ap)?
         let Kind.Param(p) = pn.kind else { continue }
-        match role(ar, &p) {
+        match role(ar, &p, al) {
             Role.Passed => ar.push_id(ap)?,
             Role.EnvRef => {
                 let env_ty = shared_ref_target(ar, p.ty) ?? return Err(Abort.Internal)
@@ -204,19 +237,25 @@ fn push_fixture(ar: &mut Ast, sp: Span, p: &ast.Param) Abort!void {
 
 /// The function test `td` is checked as when it has a fixture or an `env: &Env`; None when the
 /// runner passes every parameter (the test's own parameters and body are used).
-pub fn fixture_fn(alloc: Allocator, ar: &mut Ast, td: &ast.TestDecl, sp: Span) Abort!?FixtureFn {
+pub fn fixture_fn(
+    alloc: Allocator,
+    ar: &mut Ast,
+    td: &ast.TestDecl,
+    sp: Span,
+    al: &Aliases,
+) Abort!?FixtureFn {
     defer var params = List(NodeId).init(alloc)
     var any = false
     var uses_testing = false
     for ap in ar.list(td.params) {
         let Kind.Param(p) = ar.get(ap)?.kind else { continue }
-        let r = role(ar, &p)
+        let r = role(ar, &p, al)
         if not (r is Role.Passed) { any = true }
         if r is Role.Fixture { uses_testing = true }
         if params.push(ap) is Err(_) { return Err(Abort.Internal) }
     }
     if not any { return Ok(None) }
-    let fn_params = runner_params(ar, params.as_slice())?
+    let fn_params = runner_params(ar, params.as_slice(), al)?
     // The body: the context, then each fixture and borrowed `Env` in parameter order.
     let sm = ar.begin()
     if uses_testing { push_context(ar, sp, td.name)? }
@@ -226,7 +265,7 @@ pub fn fixture_fn(alloc: Allocator, ar: &mut Ast, td: &ast.TestDecl, sp: Span) A
         for ap in params.as_slice() {
             let pn = *ar.get(ap)?
             let Kind.Param(p) = pn.kind else { continue }
-            match role(ar, &p) {
+            match role(ar, &p, al) {
                 Role.Passed => {},
                 Role.EnvRef => {
                     if env_pass { push_env_borrow(ar, pn.span, &p)? }
