@@ -1,4 +1,4 @@
-"""std.math.float's transcendentals are the vendored musl's (spec 03 "Deterministic transcendentals", D-3574).
+"""std.math.float's transcendentals are the vendored musl's (spec 03 "Deterministic transcendentals").
 
 * The IR of a program calling each function calls the renamed `musl_NAME` symbol, never an LLVM intrinsic
   (`llvm.cos`, which LLVM may expand into the C library's `cos`) or the C library's own name.
