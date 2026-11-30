@@ -1,0 +1,1224 @@
+// std.http.websocket: the WebSocket protocol (RFC 6455) as a state machine over bytes, apart from any socket.
+//
+// Two ways in:
+//
+// * `Session.init` starts at the HTTP Upgrade request (a raw-bytes server, examples/websocket): std.pipe's `Http`
+//   framer cuts the request off the front of the input, `check_upgrade` judges it, the 101 response is queued, and
+//   whatever followed the request in the same read moves to the frame stack (`pipe.WebSocket`).
+// * `Session.open` starts after the handshake, when std.http's server answered it (`Response.upgrade`;
+//   pkg/web's `web.socket` route).
+//
+// Open phase, per RFC 6455: every client frame must be masked (else close 1002), no RSV bits, opcodes 0-2 and 8-10,
+// control frames at most 125 bytes and never fragmented, minimal length forms; a frame over `MAX_FRAME` is refused
+// from its header alone (1009).  Messages are reassembled from fragments (control frames may arrive between them),
+// capped by `max_message` (1009), and text is checked to be UTF-8 (1007).  A ping is answered with a pong (only the
+// latest of one read: RFC 6455 5.5.3), a close with a close; any violation queues a close frame with the status
+// code and ends the session.  `process` hands each whole data message to the caller; `send` queues the server's.
+// It began as examples/websocket, whose hostile-input review it passed.
+
+import std.base64
+import std.collections.List
+import std.crypto.legacy
+import std.http.parse.*
+import std.mem
+import std.pipe
+import std.str.Str
+import std.testing
+import std.wire
+import std.wire.Ctx
+import std.wire.Error
+import std.wire.In
+import std.wire.Out
+import std.wire.Protocol
+import std.wire.VarKind
+import std.wire.invalid
+import std.wire.too_long
+
+pub const GUID: []u8 = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const CLOSE_NORMAL: u16 = 1000
+pub const CLOSE_GOING_AWAY: u16 = 1001
+pub const CLOSE_PROTOCOL: u16 = 1002
+pub const CLOSE_NO_STATUS: u16 = 1005
+/// Never sent: the connection ended without a close frame.
+pub const CLOSE_ABNORMAL: u16 = 1006
+pub const CLOSE_BAD_DATA: u16 = 1007
+pub const CLOSE_POLICY: u16 = 1008
+pub const CLOSE_TOO_BIG: u16 = 1009
+
+// The largest control frame payload (a close frame's code and reason).
+const MAX_CONTROL: usize = 125
+
+// The longest prefix of `reason` that fits a close frame after its code, cut at a UTF-8 character boundary.
+fn close_reason_prefix(reason: []u8) []u8 {
+    var n = reason.len.min(MAX_CONTROL - 2)
+    while n > 0 and n < reason.len and (reason[n] & 0xc0) == 0x80 { n -= 1 }
+    reason.slice(0, n) ?? ""
+}
+
+/// The largest frame payload read at all (1 MiB); `max_message` caps a whole message below it.
+pub const MAX_FRAME: usize = 1048576
+
+// ---- the frame codec (RFC 6455 section 5.2) as a std.wire custom codec ----------------------------------------
+//
+//   byte 0:  FIN(1) RSV1-3(3) opcode(4)          bit fields in one byte
+//   byte 1:  MASK(1) payload length(7)           7 bits; 126 = a u16 follows, 127 = a u64 follows (big-endian)
+//   [2 or 8 bytes of extended length]
+//   [4 bytes of masking key, when MASK]
+//   payload
+//
+// Decoding does not unmask (the payload is a view of the input, still masked): the session copies it into its
+// message buffer through `unmask_into`, one pass.  Every rejection is `Error.Invalid` whose `value` is a negative
+// reason (the constants below), except a frame over the size cap: `wire.too_long`.
+
+/// Big-endian lengths; `max_len` is the frame size cap.
+pub const WS = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB,
+    bools: .Strict,
+    prefix: .U16,
+    max_len: MAX_FRAME
+}
+
+pub const OP_CONTINUATION: u8 = 0
+pub const OP_TEXT: u8 = 1
+pub const OP_BINARY: u8 = 2
+pub const OP_CLOSE: u8 = 8
+pub const OP_PING: u8 = 9
+pub const OP_PONG: u8 = 10
+
+/// `Invalid.value` of a rejected frame header.
+pub const BAD_RSV: i64 = -1
+pub const BAD_OPCODE: i64 = -2
+pub const BAD_LENGTH_FORM: i64 = -3
+pub const BAD_CONTROL: i64 = -4
+pub const BAD_LENGTH_BIT: i64 = -5
+
+pub const Frame = struct {
+    pub fin: bool,
+    pub opcode: u8,
+    pub masked: bool,
+    pub key: [4]u8,
+    /// A view of the input: masked when `masked`.
+    pub payload: []u8,
+
+    pub fn is_control(self: &Self) bool { self.opcode >= 8 }
+
+    pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Frame {
+        let start = r.pos
+        let flags = r.byte("flags", data)?
+        let len_byte = r.byte("length", data)?
+        if ((flags >> 4) & 7) != 0 { return Err(invalid(start, BAD_RSV)) }  // no extension is negotiated
+        let opcode = flags & 0xf
+        let ok = opcode <= 2 or (opcode >= 8 and opcode <= 10)
+        if not ok { return Err(invalid(start, BAD_OPCODE)) }
+        let fin = (flags & 0x80) != 0
+        var len = (len_byte & 0x7f) as u64
+        if len == 126 {
+            len = r.fixed("length", data, u16, .Big)? as u64
+            if len < 126 { return Err(invalid(start, BAD_LENGTH_FORM)) }  // not the shortest form
+        } else if len == 127 {
+            len = r.fixed("length", data, u64, .Big)?
+            if (len >> 63) != 0 { return Err(invalid(start, BAD_LENGTH_BIT)) }
+            if len < 65536 { return Err(invalid(start, BAD_LENGTH_FORM)) }
+        }
+        if opcode >= 8 and (not fin or len > 125) { return Err(invalid(start, BAD_CONTROL)) }
+        if len > proto.max_len as u64 {
+            return Err(too_long(start, len.truncate(i64), proto.max_len as u64))
+        }
+        let masked = (len_byte & 0x80) != 0
+        var key: [4]u8 = [0u8] ** 4
+        if masked {
+            let k = r.take("mask", data, 4)?
+            for i in 0..4 { key[i] = *(k.get(i) ?? break) }
+        }
+        let payload = r.take("payload", data, len.truncate(usize))?
+        Ok(Frame { fin: fin, opcode: opcode, masked: masked, key: key, payload: payload })
+    }
+
+    /// The header, the key when `masked`, and the payload (masked with `key` when `masked`).
+    pub fn wire_encode(self: &Self, comptime proto: Protocol, out: &mut Out, cx: Ctx) Error!void {
+        let len = self.payload.len
+        out.byte((if self.fin { 0x80u8 } else { 0u8 }) | (self.opcode & 0xf))?
+        let mask_bit: u8 = if self.masked { 0x80 } else { 0 }
+        if len < 126 {
+            out.byte(mask_bit | len.truncate(u8))?
+        } else if len < 65536 {
+            out.byte(mask_bit | 126)?
+            out.fixed("length", u16, .Big, len.truncate(u16))?
+        } else {
+            out.byte(mask_bit | 127)?
+            out.fixed("length", u64, .Big, len as u64)?
+        }
+        if not self.masked { return out.raw(self.payload) }
+        out.raw(&self.key)?
+        for i in 0..len {
+            out.byte(*(self.payload.get(i) ?? break) ^ *(self.key.get(i & 3) ?? break))?
+        }
+        Ok()
+    }
+}
+
+/// Append `payload` XOR the 4-byte `key` (RFC 6455 section 5.3: byte `i` with `key[i % 4]`) to `dst`.
+pub fn unmask_into(payload: []u8, key: &[4]u8, dst: &mut List(u8)) mem.AllocError!void {
+    for i in 0..payload.len {
+        dst.push(*(payload.get(i) ?? break) ^ *(key.get(i & 3) ?? break))?
+    }
+    Ok()
+}
+
+/// Append an unmasked (server) frame.
+pub fn server_frame(out: &mut Out, opcode: u8, payload: []u8) Error!void {
+    wire.encode(
+        WS,
+        &Frame { fin: true, opcode: opcode, masked: false, key: [0u8] ** 4, payload: payload },
+        out,
+    )
+}
+
+/// Append a masked (client) frame with `key`.
+pub fn client_frame(out: &mut Out, fin: bool, opcode: u8, key: [4]u8, payload: []u8) Error!void {
+    wire.encode(
+        WS,
+        &Frame { fin: fin, opcode: opcode, masked: true, key: key, payload: payload },
+        out,
+    )
+}
+
+// ---- the handshake (RFC 6455 section 4.2) ---------------------------------------------------------------------
+
+/// `Sec-WebSocket-Accept` for a key: base64(SHA-1(key + GUID)).
+pub fn accept_for(key: []u8, out: &mut List(u8)) mem.AllocError!void {
+    var sha = legacy.Sha1.init()
+    sha.update(key)
+    sha.update(GUID)
+    let digest = sha.finish()
+    base64.encode(digest.as_bytes(), out)
+}
+
+fn is_symbol(c: u8) bool {
+    (c >= b'A' and c <= b'Z') or
+        (c >= b'a' and c <= b'z') or
+        (c >= b'0' and c <= b'9') or
+        c == b'+' or
+        c == b'/'
+}
+
+/// A `Sec-WebSocket-Key`: the canonical base64 of 16 bytes, which is 22 symbols and `==`; the last symbol carries
+/// 4 bits of data and 2 zero bits, so it is one of `A`, `Q`, `g`, `w` (RFC 4648 section 3.5).
+pub fn is_key(key: []u8) bool {
+    if key.len != 24 { return false }
+    for k in 0usize..22 {
+        if not is_symbol(*(key.get(k) ?? return false)) { return false }
+    }
+    let last = *(key.get(21) ?? return false)
+    if last != b'A' and last != b'Q' and last != b'g' and last != b'w' { return false }
+    *(key.get(22) ?? return false) == b'=' and *(key.get(23) ?? return false) == b'='
+}
+
+/// What an Upgrade request comes to.
+pub const Upgrade = enum {
+    /// A WebSocket handshake: its `Sec-WebSocket-Key` (a view of the head).
+    Accept([]u8),
+    /// Not one: answer with this status (400, or 426 for another protocol version: send
+    /// `Sec-WebSocket-Version: 13` with it).
+    Refuse(u16),
+}
+
+/// The status a refused WebSocket version is answered with, beside `Sec-WebSocket-Version: 13`.
+pub const STATUS_UPGRADE_REQUIRED: u16 = 426
+
+/// Judges a request head as an RFC 6455 opening handshake: a GET over HTTP/1.1 with no body, `Upgrade: websocket`,
+/// `Connection: upgrade`, exactly one well-formed key and version 13 (a repeated key or version is ambiguous).
+pub fn check_upgrade(head: &Head) Upgrade {
+    let key = head.header("sec-websocket-key") ?? ""
+    let upgrade = head.header("upgrade") ?? ""
+    let connection = head.header("connection") ?? ""
+    let version = head.header("sec-websocket-version") ?? ""
+    if head.method != "GET" or
+        head.minor != 1 or
+        has_body(head) or
+        head.header_count("sec-websocket-key") > 1 or
+        head.header_count("sec-websocket-version") > 1 {
+        return Upgrade.Refuse(400)
+    }
+    if not eq_ignore_case(upgrade, "websocket") or
+        not has_token(connection, "upgrade") or
+        not is_key(key) {
+        return Upgrade.Refuse(400)
+    }
+    if version != "13" { return Upgrade.Refuse(STATUS_UPGRADE_REQUIRED) }
+    Upgrade.Accept(key)
+}
+
+// A request body that is really there: `Content-Length: 0` is none (a GET may carry it).
+fn has_body(head: &Head) bool {
+    match head.body {
+        BodyKind.None => false,
+        BodyKind.Length(0) => false,
+        _ => true,
+    }
+}
+
+// ---- the session ----------------------------------------------------------------------------------------------
+
+/// The Upgrade request: the request line (at most 1024 bytes), up to 8192 bytes of header fields and the blank line.
+const HANDSHAKE_LIMITS = Limits { request_line: 1024, headers: 32, header_bytes: 8192, body: 0 }
+const HANDSHAKE_MAX: usize = 1024 + 2 + 8192 + 2
+
+/// The Upgrade request's framing, and then the frames': a frame is at most `MAX_FRAME` of payload and 14 bytes of
+/// header.
+const HeadLink = pipe.Stack(struct { pub framing: pipe.Http(HANDSHAKE_MAX + MAX_FRAME + 14) })
+const FrameLink = pipe.Stack(struct { pub framing: pipe.WebSocket(MAX_FRAME + 14) })
+
+pub const Phase = enum { Handshake, Open, Closed }
+
+/// One whole data message: a view of the session, valid until its next `process` or `feed`.
+pub const Message = struct {
+    /// A text frame's (UTF-8, checked); else binary.
+    pub text: bool,
+    pub data: []u8,
+}
+
+// What one step of `process` came to.
+const Step = enum { More, Stop, Got }
+
+pub const Session = struct {
+    alloc: mem.Allocator,
+    pub phase: Phase,
+    /// The input while `Handshake`; empty once `Open`.
+    head_link: HeadLink,
+    /// The input once `Open` (the handshake's leftover bytes move here).
+    frame_link: FrameLink,
+    /// The input outgrew its bound (`feed` could not hold it): `process` ends the session.
+    overflow: bool,
+    out: Out,
+    /// The payload of the latest ping not yet answered: a flood of pings in one read costs one pong, not memory.
+    pong: List(u8),
+    pong_due: bool,
+    msg: List(u8),
+    msg_text: bool,
+    in_msg: bool,
+    /// `msg` holds a message `process` handed out: cleared on the next call.
+    handed: bool,
+    max_message: usize,
+    /// The status code of the close this session ended with (0 while open).
+    pub close_code: u16,
+    /// Data messages received.
+    pub messages: usize,
+    /// Frames received (any kind): a keep-alive sees whether the peer is still there.
+    pub frames: usize,
+
+    /// A session that starts at the HTTP Upgrade request.
+    pub fn init(alloc: mem.Allocator, max_message: usize) Session {
+        // The read-ahead bound is the type's: room for the request and the frame that came with it; the request alone
+        // is capped at `HANDSHAKE_MAX`.
+        var head_link = HeadLink.init(alloc)
+        head_link.limit_reads(HANDSHAKE_MAX)
+        Session.start(alloc, max_message, Phase.Handshake, head_link)
+    }
+
+    /// A session whose handshake is done (std.http's `Response.upgrade` answered it): frames from the first byte.
+    pub fn open(alloc: mem.Allocator, max_message: usize) Session {
+        Session.start(alloc, max_message, Phase.Open, HeadLink.init(alloc))
+    }
+
+    fn start(alloc: mem.Allocator, max_message: usize, phase: Phase, head_link: HeadLink) Session {
+        Session {
+            alloc: alloc,
+            phase: phase,
+            head_link: head_link,
+            frame_link: FrameLink.init(alloc),
+            overflow: false,
+            out: Out.init(alloc),
+            pong: List(u8).init(alloc),
+            pong_due: false,
+            msg: List(u8).init(alloc),
+            msg_text: false,
+            in_msg: false,
+            handed: false,
+            max_message: max_message.min(MAX_FRAME),
+            close_code: 0,
+            messages: 0,
+            frames: 0
+        }
+    }
+
+    pub fn deinit(self: Session) void {
+        let Session {
+            alloc,
+            phase,
+            head_link,
+            frame_link,
+            overflow,
+            out,
+            pong,
+            pong_due,
+            msg,
+            msg_text,
+            in_msg,
+            handed,
+            max_message,
+            close_code,
+            messages,
+            frames,
+        } = self
+        head_link.deinit()
+        frame_link.deinit()
+        out.deinit()
+        pong.deinit()
+        msg.deinit()
+    }
+
+    pub fn feed(self: &mut Self, bytes: []u8) mem.AllocError!void {
+        if self.phase == Phase.Closed { return Ok() }
+        let fed = if self.phase == Phase.Handshake {
+            self.head_link.feed(bytes)
+        } else {
+            self.frame_link.feed(bytes)
+        }
+        match fed {
+            Ok(_) => Ok(),
+            Err(pipe.Error.OutOfMemory) => Err(mem.AllocError.OutOfMemory),
+            Err(_) => {
+                self.overflow = true
+                Ok()
+            },
+        }
+    }
+
+    /// What to write to the peer.
+    pub fn output(self: &Self) []u8 { self.out.as_slice() }
+
+    pub fn closed(self: &Self) bool { self.phase == Phase.Closed }
+
+    /// Drops the first `n` bytes of `output` (written).
+    pub fn consume_output(self: &mut Self, n: usize) void {
+        let rest = self.out.as_slice().slice(n, self.out.len()) ?? ""
+        var keep = List(u8).init(self.alloc)
+        match keep.extend_from_slice(rest) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        self.out.clear()
+        match self.out.raw(&keep) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        keep.deinit()
+    }
+
+    /// Handles what the buffer holds that is whole, up to and including the next data message (None: more bytes
+    /// are needed, or the session ended).
+    pub fn process(self: &mut Self) Error!?Message {
+        if self.handed {
+            self.handed = false
+            self.msg.clear()
+        }
+        loop {
+            if self.phase == Phase.Closed { break }
+            if self.overflow {
+                if self.phase == Phase.Handshake {
+                    self.refuse(431, "")?
+                } else {
+                    self.fail(CLOSE_TOO_BIG)?
+                }
+                break
+            }
+            let step = if self.phase == Phase.Handshake { self.handshake()? } else { self.frame()? }
+            match step {
+                Step.More => {},
+                Step.Stop => break,
+                Step.Got => {
+                    self.flush_pong()?  // frames go out in the order their causes arrived
+                    return Ok(Some(Message { text: self.msg_text, data: self.msg.as_slice() }))
+                },
+            }
+        }
+        self.flush_pong()?
+        Ok(None)
+    }
+
+    /// Queues a data message (text: `data` must be UTF-8).
+    pub fn send(self: &mut Self, text: bool, data: []u8) Error!void {
+        if self.phase != Phase.Open { return Ok() }
+        server_frame(&mut self.out, if text { OP_TEXT } else { OP_BINARY }, data)
+    }
+
+    /// Queues a ping (at most 125 bytes of `payload`).
+    pub fn ping(self: &mut Self, payload: []u8) Error!void {
+        if self.phase != Phase.Open { return Ok() }
+        server_frame(&mut self.out, OP_PING, payload.slice(0, payload.len.min(125)) ?? "")
+    }
+
+    /// As `close`, with a reason the peer is shown (RFC 6455 section 7.4; UTF-8, cut to the 123 bytes that fit a
+    /// control frame, at a character boundary).
+    pub fn close_with(self: &mut Self, code: u16, reason: []u8) Error!void {
+        if self.phase == Phase.Closed { return Ok() }
+        self.send_close_with(code, reason)
+    }
+
+    /// Queues a close frame with `code` (none for 1005) and ends the session.
+    pub fn close(self: &mut Self, code: u16) Error!void {
+        if self.phase == Phase.Closed { return Ok() }
+        self.send_close(code)
+    }
+
+    /// Ends the session without a close handshake (the connection dropped): `close_code` 1006 unless one was set.
+    pub fn abandon(self: &mut Self) void {
+        if self.close_code == 0 { self.close_code = CLOSE_ABNORMAL }
+        self.phase = Phase.Closed
+    }
+
+    // The one pong owed for the pings of this read (none once the session is closed).
+    fn flush_pong(self: &mut Self) Error!void {
+        if not self.pong_due { return Ok() }
+        self.pong_due = false
+        if self.phase == Phase.Closed { return Ok() }
+        server_frame(&mut self.out, OP_PONG, &self.pong)
+    }
+
+    // ---- handshake --------------------------------------------------------------------------------------
+
+    fn handshake(self: &mut Self) Error!Step {
+        let request = match self.head_link.next() {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(Step.Stop),
+            Err(pipe.Error.OutOfMemory) => return Err(Error.OutOfMemory),
+            Err(pipe.Error.Layer(f)) => {
+                // not a whole request within the bound: malformed, or over it
+                match f.why {
+                    pipe.Reject.Malformed(_) => self.refuse(400, "")?,
+                    _ => self.refuse(431, "")?,
+                }
+                return Ok(Step.Stop)
+            },
+            Err(_) => {
+                self.refuse(400, "")?
+                return Ok(Step.Stop)
+            },
+        }
+        let head = match parse_head(request, &HANDSHAKE_LIMITS) {
+            Parsed.Incomplete => {
+                self.refuse(400, "")?
+                return Ok(Step.Stop)
+            },
+            Parsed.Reject(status) => {
+                self.refuse(status, "")?
+                return Ok(Step.Stop)
+            },
+            Parsed.Done(h) => h,
+        }
+        let key = match check_upgrade(&head) {
+            Upgrade.Accept(k) => k,
+            Upgrade.Refuse(STATUS_UPGRADE_REQUIRED) => {
+                self.refuse(STATUS_UPGRADE_REQUIRED, "Sec-WebSocket-Version: 13\r\n")?
+                return Ok(Step.Stop)
+            },
+            Upgrade.Refuse(status) => {
+                self.refuse(status, "")?
+                return Ok(Step.Stop)
+            },
+        }
+        defer var accept = List(u8).init(self.alloc)
+        accept_for(key, &mut accept)?
+        self.out.raw(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+        )?
+        self.out.raw(&accept)?
+        self.out.raw("\r\n\r\n")?
+        self.phase = Phase.Open
+        match self.head_link.upgrade_to(FrameLink, &mut self.frame_link) {
+            Ok(_) => Ok(Step.More),
+            Err(pipe.Error.OutOfMemory) => Err(Error.OutOfMemory),
+            Err(_) => {
+                self.fail(CLOSE_TOO_BIG)?
+                Ok(Step.Stop)
+            },
+        }
+    }
+
+    // An HTTP error response and the end of the session.
+    fn refuse(self: &mut Self, status: u16, extra: []u8) Error!void {
+        self.out.raw("HTTP/1.1 ")?
+        self.out.raw(
+            match status {
+                400 => "400 Bad Request",
+                426 => "426 Upgrade Required",
+                414 => "414 URI Too Long",
+                431 => "431 Request Header Fields Too Large",
+                501 => "501 Not Implemented",
+                505 => "505 HTTP Version Not Supported",
+                _ => "400 Bad Request",
+            },
+        )?
+        self.out.raw("\r\n")?
+        self.out.raw(extra)?
+        self.out.raw("Content-Length: 0\r\nConnection: close\r\n\r\n")?
+        self.phase = Phase.Closed
+        Ok()
+    }
+
+    // ---- frames -----------------------------------------------------------------------------------------
+
+    // One frame off the front of the buffer.
+    fn frame(self: &mut Self) Error!Step {
+        let data = match self.frame_link.next() {
+            Ok(Some(d)) => d,
+            Ok(None) => return Ok(Step.Stop),                    // not whole yet
+            Err(pipe.Error.OutOfMemory) => return Err(Error.OutOfMemory),
+            Err(pipe.Error.Layer(fault)) => {
+                match fault.why {
+                    pipe.Reject.TooLarge(_) => self.fail(CLOSE_TOO_BIG)?,
+                    _ => self.fail(CLOSE_PROTOCOL)?,
+                }
+                return Ok(Step.Stop)
+            },
+            Err(_) => {
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok(Step.Stop)
+            },
+        }
+        var r = In { pos: 0 }
+        let f = match wire.read(WS, Frame, data, &mut r) {
+            Ok(f) => f,
+            Err(Error.TooLong(_)) => {
+                self.fail(CLOSE_TOO_BIG)?
+                return Ok(Step.Stop)
+            },
+            Err(Error.Truncated(_)) => {  // the framer cut a whole frame: cannot happen
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok(Step.Stop)
+            },
+            Err(Error.Invalid(_)) => {
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok(Step.Stop)
+            },
+            Err(e) => return Err(e),
+        }
+        self.frames +%= 1
+        let opcode = f.opcode
+        let fin = f.fin
+        if not f.masked {
+            self.fail(CLOSE_PROTOCOL)?                          // RFC 6455 5.1: a client must mask
+            return Ok(Step.Stop)
+        }
+        // the unmasked payload, so that the input buffer can go
+        defer var body = List(u8).init(self.alloc)
+        unmask_into(f.payload, &f.key, &mut body)?
+        if opcode >= 8 {
+            self.control(opcode, &body)?
+            return Ok(if self.closed() { Step.Stop } else { Step.More })
+        }
+        self.data(opcode, fin, &body)
+    }
+
+    // A ping, pong or close (its unmasked payload `p`).
+    fn control(self: &mut Self, opcode: u8, p: []u8) Error!void {
+        if opcode == OP_PING {
+            self.pong.clear()
+            self.pong.extend_from_slice(p)?
+            self.pong_due = true
+            return Ok()
+        }
+        if opcode == OP_PONG { return Ok() }
+        // close: nothing, or a 2-byte status and a UTF-8 reason
+        if p.len == 0 { return self.send_close(CLOSE_NO_STATUS) }
+        if p.len == 1 { return self.fail(CLOSE_PROTOCOL) }
+        let code = ((*(p.get(0) ?? return Ok()) as u16) << 8) | *(p.get(1) ?? return Ok()) as u16
+        if not valid_close_code(code) { return self.fail(CLOSE_PROTOCOL) }
+        if not is_utf8(p.slice(2, p.len) ?? "") { return self.fail(CLOSE_BAD_DATA) }
+        self.send_close(code)
+    }
+
+    // A text, binary or continuation frame with its unmasked payload `p`.
+    fn data(self: &mut Self, opcode: u8, fin: bool, p: []u8) Error!Step {
+        if opcode == OP_CONTINUATION {
+            if not self.in_msg {
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok(Step.Stop)
+            }
+        } else {
+            if self.in_msg {
+                self.fail(CLOSE_PROTOCOL)?
+                return Ok(Step.Stop)
+            }
+            self.msg.clear()
+            self.msg_text = opcode == OP_TEXT
+            self.in_msg = true
+        }
+        if self.msg.len() +% p.len > self.max_message {
+            self.fail(CLOSE_TOO_BIG)?
+            return Ok(Step.Stop)
+        }
+        self.msg.extend_from_slice(p)?
+        if not fin { return Ok(Step.More) }
+        self.in_msg = false
+        if self.msg_text and not is_utf8(&self.msg) {
+            self.fail(CLOSE_BAD_DATA)?
+            return Ok(Step.Stop)
+        }
+        self.messages +%= 1
+        self.handed = true
+        Ok(Step.Got)
+    }
+
+    // A close frame with `code` (none for 1005) and the end of the session.
+    fn send_close(self: &mut Self, code: u16) Error!void { self.send_close_with(code, "") }
+
+    fn send_close_with(self: &mut Self, code: u16, reason: []u8) Error!void {
+        self.flush_pong()?
+        if code == CLOSE_NO_STATUS {
+            server_frame(&mut self.out, OP_CLOSE, "")?
+        } else {
+            var body: [MAX_CONTROL]u8 = [0u8] ** MAX_CONTROL
+            body[0] = (code >> 8).truncate(u8)
+            body[1] = code.truncate(u8)
+            let r = close_reason_prefix(reason)
+            let all: []mut u8 = &mut body
+            if all.slice_mut(2, MAX_CONTROL) is Some(dst) { let _ = mem.copy(u8, dst, r) }  // fits: at most 123 bytes
+            server_frame(&mut self.out, OP_CLOSE, body.slice(0, 2 + r.len) ?? "")?
+        }
+        self.close_code = code
+        self.phase = Phase.Closed
+        Ok()
+    }
+
+    // A protocol failure: close with the status code.
+    fn fail(self: &mut Self, code: u16) Error!void { self.send_close(code) }
+}
+
+// RFC 6455 7.4: the status codes a peer may send in a close frame.
+fn valid_close_code(code: u16) bool {
+    (code >= 1000 and code <= 1003) or
+        (code >= 1007 and code <= 1014) or
+        (code >= 3000 and code <= 4999)
+}
+
+fn is_utf8(b: []u8) bool {
+    match Str.from_utf8(b) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+test "the RFC 6455 accept key" (alloc: mem.Allocator) {
+    defer var accept = List(u8).init(alloc)
+    accept_for("dGhlIHNhbXBsZSBub25jZQ==", &mut accept)?
+    testing.expect_eq([]u8, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &accept)?
+}
+
+test "an open session hands out messages and queues its replies" (alloc: mem.Allocator) {
+    defer var s = Session.open(alloc, 1000)
+    defer var input = Out.init(alloc)
+    client_frame(&mut input, true, OP_TEXT, [1u8, 2, 3, 4], "hi")?
+    client_frame(&mut input, true, OP_PING, [1u8, 2, 3, 4], "p")?
+    client_frame(&mut input, true, OP_BINARY, [5u8, 6, 7, 8], "yo")?
+    s.feed(input.as_slice())?
+    let first = s.process()? ?? return Err(testing.fail("no first message"))
+    testing.expect(first.text)?
+    testing.expect_eq([]u8, "hi", first.data)?
+    let second = s.process()? ?? return Err(testing.fail("no second message"))
+    testing.expect(not second.text)?
+    testing.expect_eq([]u8, "yo", second.data)?
+    testing.expect(s.process()?.is_none())?
+    s.send(true, "back")?
+    var r = In { pos: 0 }
+    let pong = wire.read(WS, Frame, s.output(), &mut r)?
+    testing.expect_eq(OP_PONG, pong.opcode)?
+    let back = wire.read(WS, Frame, s.output(), &mut r)?
+    testing.expect_eq([]u8, "back", back.payload)?
+}
+
+// ---- tests (the hostile-input suite of examples/websocket) -------------------------------------------
+//
+// A session over in-memory bytes (`feed` / `output`), echoing every message as the example server did; nothing
+// waits for a time.
+
+const TEST_KEY: [4]u8 = [0x37, 0xfa, 0x21, 0x3d]
+
+const REQUEST: []u8 =
+    "GET /chat HTTP/1.1\r\nHost: demo\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+// A masked client frame with the test key.
+fn put(out: &mut Out, fin: bool, opcode: u8, payload: []u8) Error!void {
+    client_frame(out, fin, opcode, TEST_KEY, payload)
+}
+
+// A close frame body: the status code, then the reason.
+fn close_body(code: u16, reason: []u8, out: &mut List(u8)) mem.AllocError!void {
+    out.push((code >> 8).truncate(u8))?
+    out.push(code.truncate(u8))?
+    out.extend_from_slice(reason)
+}
+
+// Process what `c` holds, echoing each message back.
+fn echo(c: &mut Session) Error!void {
+    defer var copy = List(u8).init(c.alloc)
+    loop {
+        copy.clear()
+        let m = c.process()? ?? break
+        let text = m.text
+        copy.extend_from_slice(m.data)?
+        c.send(text, copy.as_slice())?
+    }
+    Ok()
+}
+
+// `REQUEST` and then the frames `add` appends.
+fn script(alloc: mem.Allocator) mem.AllocError!Out {
+    var o = Out.init(alloc)
+    match o.raw(REQUEST) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+    Ok(o)
+}
+
+// Feed `input` in one piece to a fresh connection (frames capped at `max_message` bytes per message), process it, and
+// leave the server's bytes in `reply`.
+fn talk(alloc: mem.Allocator, max_message: usize, input: []u8, reply: &mut List(u8)) !Phase {
+    defer var c = Session.init(alloc, max_message)
+    c.feed(input)?
+    echo(&mut c)?
+    reply.clear()
+    reply.extend_from_slice(c.output())?
+    Ok(c.phase)
+}
+
+// The index of the byte after the first blank line (the end of the HTTP head), 0 when there is none.
+fn head_end(reply: []u8) usize {
+    var at: usize = 0
+    while at +% 4 <= reply.len {
+        if (reply.slice(at, at +% 4) ?? "") == "\r\n\r\n" { return at +% 4 }
+        at +%= 1
+    }
+    0
+}
+
+// How many frames follow the HTTP head, and the close status of the last close frame (-1: no close frame; -2: the
+// bytes after the head are not frames).
+const Seen = struct { frames: usize, close: i64, first_opcode: i64, first_len: usize }
+
+fn inspect(reply: []u8) Seen {
+    var seen = Seen { frames: 0, close: -1, first_opcode: -1, first_len: 0 }
+    var r = In { pos: head_end(reply) }
+    while r.remaining(reply) > 0 {
+        let f = match wire.read(WS, Frame, reply, &mut r) {
+            Ok(f) => f,
+            Err(_) => {
+                seen.close = -2
+                return seen
+            },
+        }
+        if seen.frames == 0 {
+            seen.first_opcode = f.opcode as i64
+            seen.first_len = f.payload.len
+        }
+        seen.frames +%= 1
+        if f.opcode == OP_CLOSE {
+            seen.close = if f.payload.len >= 2 {
+                (((*(f.payload.get(0) ?? return seen) as u32) << 8) |
+                    *(f.payload.get(1) ?? return seen) as u32) as i64
+            } else {
+                1005
+            }
+        }
+    }
+    seen
+}
+
+fn is_101(reply: []u8) bool { (reply.slice(0, 12) ?? "") == "HTTP/1.1 101" }
+
+// A session: the handshake and the frames `f` writes; returns what it saw.
+fn run_frames(alloc: mem.Allocator, max_message: usize, build: fn(&mut Out) Error!void) !Seen {
+    defer var o = script(alloc)?
+    build(&mut o)?
+    defer var reply = List(u8).init(alloc)
+    let _ = talk(alloc, max_message, o.as_slice(), &mut reply)?
+    testing.expect(is_101(&reply))?
+    Ok(inspect(&reply))
+}
+
+fn put_text(o: &mut Out) Error!void { put(o, true, OP_TEXT, "hello") }
+fn put_unmasked(o: &mut Out) Error!void {
+    wire.encode(
+        WS,
+        &Frame { fin: true, opcode: OP_TEXT, masked: false, key: [0u8] ** 4, payload: "plain" },
+        o,
+    )
+}
+
+fn code_bytes(code: u16, reason: []u8, alloc: mem.Allocator, o: &mut Out) !void {
+    defer var b = List(u8).init(alloc)
+    close_body(code, reason, &mut b)?
+    put(o, true, OP_CLOSE, &b)?
+    Ok()
+}
+
+// ---- tests ----------------------------------------------------------------------------------------------------
+
+test "the RFC 6455 handshake example" (alloc: mem.Allocator) {
+    defer var accept = List(u8).init(alloc)
+    accept_for("dGhlIHNhbXBsZSBub25jZQ==", &mut accept)?
+    testing.expect_eq([]u8, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &accept)?
+    defer var reply = List(u8).init(alloc)
+    let phase = talk(alloc, 1000, REQUEST, &mut reply)?
+    testing.expect_eq(
+        []u8,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        reply.as_slice(),
+    )?
+    testing.expect(phase == Phase.Open)?
+    Ok()
+}
+
+test "an upgrade GET with `Content-Length: 0` is accepted" (alloc: mem.Allocator) {
+    defer var reply = List(u8).init(alloc)
+    let phase = talk(
+        alloc,
+        1000,
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n",
+        &mut reply,
+    )?
+    testing.expect(phase == Phase.Open)?
+    Ok()
+}
+
+test "a base64 key with non-zero trailing bits is refused" (alloc: mem.Allocator) {
+    defer var reply = List(u8).init(alloc)
+    let phase = talk(
+        alloc,
+        1000,
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAA7==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        &mut reply,
+    )?
+    testing.expect(phase == Phase.Closed)?
+    Ok()
+}
+
+test "payload lengths at their boundaries, echoed" (alloc: mem.Allocator) {
+    let sizes: [_]usize = [0, 1, 125, 126, 127, 65535, 65536, 70000]
+    defer var data = List(u8).init(alloc)
+    for n in sizes {
+        data.clear()
+        for k in 0..n { data.push((k & 0xff).truncate(u8))? }
+        defer var o = script(alloc)?
+        put(&mut o, true, OP_BINARY, &data)?
+        defer var reply = List(u8).init(alloc)
+        let _ = talk(alloc, 100000, o.as_slice(), &mut reply)?
+        let at = head_end(&reply)
+        let r = reply.as_slice()
+        // the echo is one unmasked binary frame: FIN + opcode 2, then 7, 16 or 64-bit length
+        testing.expect_eq(0x82, *(r.get(at) ?? &0u8))?
+        let b1 = *(r.get(at +% 1) ?? &0u8)
+        let header: usize = if n < 126 { 2 } else if n < 65536 { 4 } else { 10 }
+        let want_b1: u8 = if n < 126 { n.truncate(u8) } else if n < 65536 { 126 } else { 127 }
+        testing.expect_eq(want_b1, b1)?
+        testing.expect_eq(at +% header +% n, r.len)?
+        let seen = inspect(r)
+        testing.expect_eq(1, seen.frames)?
+        testing.expect_eq(n, seen.first_len)?
+    }
+    Ok()
+}
+
+test "masked frames are echoed unmasked; an unmasked client frame is 1002" (alloc: mem.Allocator) {
+    let ok = run_frames(alloc, 1000, put_text)?
+    testing.expect_eq(1, ok.first_opcode)?
+    testing.expect_eq(5, ok.first_len)?
+    testing.expect_eq(-1, ok.close)?
+    let bad = run_frames(alloc, 1000, put_unmasked)?
+    testing.expect_eq(1002, bad.close)?
+    testing.expect_eq(1, bad.frames)?
+    Ok()
+}
+
+fn put_fragments(o: &mut Out) Error!void {
+    put(o, false, OP_TEXT, "a")?
+    put(o, true, OP_PING, "x")?
+    put(o, false, OP_CONTINUATION, "b")?
+    put(o, true, OP_PONG, "")?
+    put(o, true, OP_CONTINUATION, "c")?
+    put(o, true, OP_TEXT, "d")
+}
+fn put_orphan(o: &mut Out) Error!void { put(o, true, OP_CONTINUATION, "x") }
+fn put_interleaved(o: &mut Out) Error!void {
+    put(o, false, OP_TEXT, "a")?
+    put(o, true, OP_TEXT, "b")
+}
+
+test "a flood of pings in one read is answered with one pong (the latest)" (alloc: mem.Allocator) {
+    defer var o = script(alloc)?
+    for i in 0usize..500 {
+        put(&mut o, true, OP_PING, if i == 499 { "last" } else { "earlier" })?
+    }
+    defer var reply = List(u8).init(alloc)
+    let _ = talk(alloc, 1000, o.as_slice(), &mut reply)?
+    var r = In { pos: head_end(&reply) }
+    let a = wire.read(WS, Frame, &reply, &mut r)?
+    testing.expect_eq(OP_PONG, a.opcode)?
+    testing.expect_eq([]u8, "last", a.payload)?
+    testing.expect_eq(0, r.remaining(&reply))?
+    Ok()
+}
+
+test "fragmented messages with control frames between fragments" (alloc: mem.Allocator) {
+    defer var o = script(alloc)?
+    put_fragments(&mut o)?
+    defer var reply = List(u8).init(alloc)
+    let _ = talk(alloc, 1000, o.as_slice(), &mut reply)?
+    // pong "x" for the ping, then the echo "abc", then the echo "d": the pong frame from the client is ignored
+    var r = In { pos: head_end(&reply) }
+    let a = wire.read(WS, Frame, &reply, &mut r)?
+    testing.expect_eq(OP_PONG, a.opcode)?
+    testing.expect_eq([]u8, "x", a.payload)?
+    let b = wire.read(WS, Frame, &reply, &mut r)?
+    testing.expect_eq(OP_TEXT, b.opcode)?
+    testing.expect_eq([]u8, "abc", b.payload)?
+    let c = wire.read(WS, Frame, &reply, &mut r)?
+    testing.expect_eq([]u8, "d", c.payload)?
+    testing.expect_eq(0, r.remaining(&reply))?
+    // a continuation with nothing to continue, and a new message inside an unfinished one
+    testing.expect_eq(1002, run_frames(alloc, 1000, put_orphan)?.close)?
+    testing.expect_eq(1002, run_frames(alloc, 1000, put_interleaved)?.close)?
+    Ok()
+}
+
+test "the close handshake" (alloc: mem.Allocator) {
+    defer var c = Session.init(alloc, 1000)
+    defer var o = script(alloc)?
+    code_bytes(1000, "bye", alloc, &mut o)?
+    put_text(&mut o)?                              // after the close: never read
+    c.feed(o.as_slice())?
+    echo(&mut c)?
+    testing.expect(c.closed())?
+    testing.expect_eq(1000, c.close_code)?
+    let seen = inspect(c.output())
+    testing.expect_eq(1000, seen.close)?
+    testing.expect_eq(1, seen.frames)?
+    // an empty close frame is answered with an empty one; a 1-byte body, 1005 / 1004 on the wire and a non-UTF-8 reason
+    // are protocol errors
+    defer var empty = script(alloc)?
+    put(&mut empty, true, OP_CLOSE, "")?
+    defer var reply = List(u8).init(alloc)
+    let _ = talk(alloc, 1000, empty.as_slice(), &mut reply)?
+    testing.expect_eq(1005, inspect(&reply).close)?
+    defer var one = script(alloc)?
+    put(&mut one, true, OP_CLOSE, "x")?
+    let _ = talk(alloc, 1000, one.as_slice(), &mut reply)?
+    testing.expect_eq(1002, inspect(&reply).close)?
+    defer var bad = script(alloc)?
+    code_bytes(1005, "", alloc, &mut bad)?
+    let _ = talk(alloc, 1000, bad.as_slice(), &mut reply)?
+    testing.expect_eq(1002, inspect(&reply).close)?
+    defer var bad2 = script(alloc)?
+    code_bytes(1004, "", alloc, &mut bad2)?
+    let _ = talk(alloc, 1000, bad2.as_slice(), &mut reply)?
+    testing.expect_eq(1002, inspect(&reply).close)?
+    defer var utf = script(alloc)?
+    defer var raw = List(u8).init(alloc)
+    close_body(1000, "", &mut raw)?
+    raw.push(0xff)?
+    put(&mut utf, true, OP_CLOSE, &raw)?
+    let _ = talk(alloc, 1000, utf.as_slice(), &mut reply)?
+    testing.expect_eq(1007, inspect(&reply).close)?
+    Ok()
+}
+
+test "frames in the same packet as the handshake, and any split of the stream" (
+    alloc: mem.Allocator,
+) {
+    defer var o = script(alloc)?
+    put_fragments(&mut o)?
+    defer var whole = List(u8).init(alloc)
+    let _ = talk(alloc, 1000, o.as_slice(), &mut whole)?
+    // the same bytes one at a time: the same answer
+    defer var c = Session.init(alloc, 1000)
+    let input = o.as_slice()
+    for k in 0..input.len {
+        c.feed(input.slice(k, k +% 1) ?? "")?
+        echo(&mut c)?
+    }
+    testing.expect_eq(whole.as_slice(), c.output())?
+    testing.expect_eq(3, inspect(c.output()).frames)?
+    // the handshake and the start of a frame in one read, the rest of the frame in the next
+    defer var d = Session.init(alloc, 1000)
+    defer var o2 = script(alloc)?
+    put_text(&mut o2)?
+    let all = o2.as_slice()
+    let cut = REQUEST.len +% 3
+    d.feed(all.slice(0, cut) ?? "")?
+    echo(&mut d)?
+    testing.expect(d.phase == Phase.Open)?
+    testing.expect_eq(0, inspect(d.output()).frames)?
+    d.feed(all.slice(cut, all.len) ?? "")?
+    echo(&mut d)?
+    testing.expect_eq(1, inspect(d.output()).frames)?
+    Ok()
+}
+
+fn raw_frame(alloc: mem.Allocator, bytes: []u8) !Seen {
+    defer var o = script(alloc)?
+    o.raw(bytes)?
+    defer var reply = List(u8).init(alloc)
+    let _ = talk(alloc, 1000, o.as_slice(), &mut reply)?
+    Ok(inspect(&reply))
+}
+
+test "hostile frame headers" (alloc: mem.Allocator) {
+    // RSV1 set; an unknown opcode; a control frame with 126 bytes; a fragmented ping; a 16-bit length that fits 7 bits;
+    // a 64-bit length with the top bit set; a 64-bit length that fits 16 bits
+    testing.expect_eq(1002, raw_frame(alloc, &[0xc1u8, 0x80, 0, 0, 0, 0])?.close)?
+    testing.expect_eq(1002, raw_frame(alloc, &[0x83u8, 0x80, 0, 0, 0, 0])?.close)?
+    testing.expect_eq(1002, raw_frame(alloc, &[0x89u8, 0xfe, 0, 126])?.close)?
+    testing.expect_eq(1002, raw_frame(alloc, &[0x09u8, 0x80, 0, 0, 0, 0])?.close)?
+    testing.expect_eq(1002, raw_frame(alloc, &[0x82u8, 0xfe, 0, 5])?.close)?
+    testing.expect_eq(1002, raw_frame(alloc, &[0x82u8, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0])?.close)?
+    testing.expect_eq(1002, raw_frame(alloc, &[0x82u8, 0xff, 0, 0, 0, 0, 0, 0, 0, 200])?.close)?
+    // a frame of 2 MiB is refused from its header: 1009, before any payload arrives
+    testing.expect_eq(1009, raw_frame(alloc, &[0x82u8, 0xff, 0, 0, 0, 0, 0, 0x20, 0, 0])?.close)?
+    // ... and one of 2^62 bytes
+    testing.expect_eq(1009, raw_frame(alloc, &[0x82u8, 0xff, 0x40, 0, 0, 0, 0, 0, 0, 0])?.close)?
+    // a header cut short: nothing yet, the session stays open
+    let cut = raw_frame(alloc, &[0x82u8, 0xfe, 0x01])?
+    testing.expect_eq(-1, cut.close)?
+    testing.expect_eq(0, cut.frames)?
+    Ok()
+}
+
+fn put_two_fragments(o: &mut Out) Error!void {
+    put(
+        o,
+        false,
+        OP_BINARY,
+        "0123456789012345678901234567890123456789012345678901234567890123456789",
+    )?
+    put(
+        o,
+        true,
+        OP_CONTINUATION,
+        "0123456789012345678901234567890123456789012345678901234567890123456789",
+    )
+}
+fn put_bad_utf8(o: &mut Out) Error!void { put(o, true, OP_TEXT, &[0xffu8, 0xfe]) }
+
+test "message size and UTF-8" (alloc: mem.Allocator) {
+    // 70 + 70 bytes over a limit of 100 per message: 1009 on the second fragment; under 200 they are echoed
+    testing.expect_eq(1009, run_frames(alloc, 100, put_two_fragments)?.close)?
+    let fine = run_frames(alloc, 200, put_two_fragments)?
+    testing.expect_eq(140, fine.first_len)?
+    testing.expect_eq(1007, run_frames(alloc, 1000, put_bad_utf8)?.close)?
+    Ok()
+}
+
+test "handshake failures" (alloc: mem.Allocator) {
+    defer var reply = List(u8).init(alloc)
+    // each is refused with an HTTP status and the session is closed
+    let cases: [_][]u8 = [
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: short\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "POST /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /chat HTTP/1.1\nHost: d\n\n",
+    ]
+    for c in cases {
+        let phase = talk(alloc, 1000, c, &mut reply)?
+        testing.expect(phase == Phase.Closed)?
+        testing.expect_eq([]u8, "HTTP/1.1 400 Bad Request", reply.as_slice().slice(0, 24) ?? "")?
+    }
+    // the wrong version is 426 and says which one is wanted
+    let _ = talk(
+        alloc,
+        1000,
+        "GET /chat HTTP/1.1\r\nHost: d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n",
+        &mut reply,
+    )?
+    testing.expect_eq(
+        []u8,
+        "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        reply.as_slice(),
+    )?
+    // the Upgrade and Connection headers are matched ignoring case and as token lists
+    let _ = talk(
+        alloc,
+        1000,
+        "GET /chat HTTP/1.1\r\nhost: d\r\nUPGRADE: WebSocket\r\nconnection: keep-alive,  upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n",
+        &mut reply,
+    )?
+    testing.expect(is_101(&reply))?
+    Ok()
+}
+
+// xorshift64: the fuzz inputs are the same on every run.
+fn next_random(state: &mut u64) u64 {
+    var x = *state
+    x ^= x.shl_wrapping(13)
+    x ^= x.shr_wrapping(7)
+    x ^= x.shl_wrapping(17)
+    *state = x
+    x
+}
+
+test "fuzz: the frame decoder and the connection on mutated and cut input" (alloc: mem.Allocator) {
+    defer var seed = Out.init(alloc)
+    put(&mut seed, false, OP_TEXT, "frag")?
+    put(&mut seed, true, OP_PING, "p")?
+    put(&mut seed, true, OP_CONTINUATION, "mented")?
+    put(
+        &mut seed,
+        true,
+        OP_BINARY,
+        "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+    )?
+    code_bytes(1000, "bye", alloc, &mut seed)?
+    var buf: [400]u8 = [0u8] ** 400
+    var state: u64 = 0x1234567887654321
+    var decoded: usize = 0
+    var closed: usize = 0
+    for round in 0usize..3000 {
+        var n = seed.len()
+        if n > 400 { n = 400 }
+        if n == 0 { continue }
+        for k in 0..n { buf[k] = *(seed.as_slice().get(k) ?? break) }
+        let flips = next_random(&mut state) % 4
+        for _ in 0..flips {
+            let at = (next_random(&mut state) % n as u64) as usize
+            let v = next_random(&mut state)
+            if at < buf.len { buf[at] = if v % 4 == 0 { 0xff } else { v.truncate(u8) } }
+        }
+        var len = n
+        if next_random(&mut state) % 3 == 0 { len = (next_random(&mut state) % n as u64) as usize }
+        let msg = buf.slice(0, len) ?? ""
+        // the decoder alone: every frame it yields is within the caps
+        var r = In { pos: 0 }
+        while r.remaining(msg) > 0 {
+            match wire.read(WS, Frame, msg, &mut r) {
+                Ok(f) => {
+                    decoded +%= 1
+                    testing.expect(f.payload.len <= WS.max_len)?
+                },
+                Err(_) => break,
+            }
+        }
+        // the connection (after a valid handshake): an error value or output, never a panic; output is whole frames
+        defer var c = Session.init(alloc, 300)
+        c.feed(REQUEST)?
+        c.feed(msg)?
+        echo(&mut c)?
+        if c.closed() { closed +%= 1 }
+        testing.expect(inspect(c.output()).close != -2)?
+    }
+    testing.expect(decoded > 1000)?
+    testing.expect(closed > 500)?
+    Ok()
+}
+
+test "a close reason is cut to fit a control frame, at a character boundary" {
+    testing.expect(close_reason_prefix("bye") == "bye")?
+    let long: [140]u8 = [0xc3u8, 0xa9] ** 70  // "é" 70 times: 140 bytes
+    testing.expect_eq(122, close_reason_prefix(&long).len)?
+}
