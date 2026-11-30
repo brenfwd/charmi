@@ -119,9 +119,9 @@ if [ "$(uname -s)" = Linux ] && command -v python3 > /dev/null 2>&1 \
     probe_cc="${CLANG:-clang} $probe_head"
     static_libc=1
 fi
-# Never the host's C library on Linux: no glibc, no musl (CLAUDE.md "NO musl or glibc").
+# Never the host's C library on Linux: LLVM-libc only (CLAUDE.md).
 [ "$(uname -s)" = Linux ] && [ -z "$static_libc" ] \
-    && die "a Linux bootstrap needs python3 and the vendored LLVM-libc (./x deps build llvm-libc): Charmi never builds against glibc or musl"
+    && die "a Linux bootstrap needs python3 and the vendored LLVM-libc (./x deps build llvm-libc): Charmi never builds against the host's C library"
 # Stage 0 builds for the static `-llvm` target, which names an LLVM-libc even when it only writes IR: the seed
 # gets it as $CHARMI_LLVM_LIBC in a preopened directory (WASI sees no other path, and cannot build one).
 stage0_libc=""
