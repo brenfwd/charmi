@@ -431,46 +431,12 @@ pub(package) fn read_field(
             Err(e) => Err(e.under(path)),
         }
     } else if T == String {
-        let s = r.str_capped(
-            path,
-            data,
-            proto,
-            comptime prefix(proto, a),
-            comptime max_bytes(a),
-            comptime limit(proto, a),
-            comptime unit(proto, a),
-        )?
-        // (`str_capped` checked the UTF-8: only memory can fail here.  No allocator is the plain decodes'
-        // compile error, so only a hand-made `In` gets here without one.)
-        let alloc = r.alloc ?? return Err(Error.OutOfMemory)
-        match String.from_utf8(alloc, s) {
-            Ok(v) => Ok(v),
-            Err(_) => Err(Error.OutOfMemory),
-        }
+        read_text(proto, a, data, r, path)
     } else if is_option(T) {
         if not r.boolean(path, data, proto.bools)? { return Ok(None) }
         Ok(Some(read_field(proto, option_inner(T), a, data, r, cx, path)?))
     } else if T.kind_of == TypeKind.Struct {
-        comptime if kind(a) == Kind.Sub {
-            let n = r.length_capped(
-                path,
-                data,
-                proto,
-                comptime prefix(proto, a),
-                comptime max_bytes(a),
-                comptime limit(proto, a),
-            )?
-            let end = r.pos +% n
-            let part = data.slice(0, end)
-                ?? return Err(Error.Truncated(fault(path, data.len, 0, 0)))
-            let v = read_struct(proto, T, part, r, cx, path)?
-            if r.pos != end {
-                return Err(Error.TrailingBytes(fault(path, r.pos, (end -% r.pos).bit_cast(i64), 0)))
-            }
-            Ok(v)
-        } else {
-            read_struct(proto, T, data, r, cx, path)
-        }
+        read_struct_field(proto, T, a, data, r, cx, path)
     } else if T.kind_of == TypeKind.Enum {
         let at = r.pos
         let n: i64 = comptime if is_var(enum_kind(T, a)) {
@@ -553,6 +519,83 @@ pub(package) fn read_field(
     }
 }
 
+// A `String` field: its `.Str` (the default) copied into the reader's allocator.
+fn read_text(
+    comptime proto: Protocol,
+    comptime a: ?field,
+    data: []u8,
+    r: &mut In,
+    comptime path: []u8,
+) Error!String {
+    let s = r.str_capped(
+        path,
+        data,
+        proto,
+        comptime prefix(proto, a),
+        comptime max_bytes(a),
+        comptime limit(proto, a),
+        comptime unit(proto, a),
+    )?
+    // (`str_capped` checked the UTF-8: only memory can fail here.  No allocator is the plain decodes'
+    // compile error, so only a hand-made `In` gets here without one.)
+    let alloc = r.alloc ?? return Err(Error.OutOfMemory)
+    match String.from_utf8(alloc, s) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Error.OutOfMemory),
+    }
+}
+
+// A struct field: inline, or (`.Sub`) length-delimited, filling exactly its length.
+fn read_struct_field(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!T {
+    comptime if kind(a) != Kind.Sub { return read_struct(proto, T, data, r, cx, path) }
+    let n = r.length_capped(
+        path,
+        data,
+        proto,
+        comptime prefix(proto, a),
+        comptime max_bytes(a),
+        comptime limit(proto, a),
+    )?
+    let end = r.pos +% n
+    let part = data.slice(0, end) ?? return Err(Error.Truncated(fault(path, data.len, 0, 0)))
+    let v = read_struct(proto, T, part, r, cx, path)?
+    if r.pos != end {
+        return Err(Error.TrailingBytes(fault(path, r.pos, (end -% r.pos).bit_cast(i64), 0)))
+    }
+    Ok(v)
+}
+
+// `read_struct_field`'s inverse: a `.Sub` struct gets its length prefix once written.
+fn write_struct_field(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    v: &T,
+    out: &mut Out,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!void {
+    comptime if kind(a) != Kind.Sub { return write_struct(proto, T, v, out, cx, path) }
+    let start = out.mark()
+    write_struct(proto, T, v, out, cx, path)?
+    out.prefix_from(
+        path,
+        proto,
+        comptime prefix(proto, a),
+        comptime sub_cap(a),
+        start,
+        comptime limit(proto, a),
+    )
+}
+
 // A face for sibling modules: the pre-check skips the private `write_field_unchecked`.
 pub(package) fn write_field(
     comptime proto: Protocol,
@@ -611,20 +654,7 @@ fn write_field_unchecked(
             None => out.boolean(path, false),
         }
     } else if T.kind_of == TypeKind.Struct {
-        comptime if kind(a) == Kind.Sub {
-            let start = out.mark()
-            write_struct(proto, T, v, out, cx, path)?
-            out.prefix_from(
-                path,
-                proto,
-                comptime prefix(proto, a),
-                comptime sub_cap(a),
-                start,
-                comptime limit(proto, a),
-            )
-        } else {
-            write_struct(proto, T, v, out, cx, path)
-        }
+        write_struct_field(proto, T, a, v, out, cx, path)
     } else if T.kind_of == TypeKind.Enum {
         let n = *v as i64
         comptime if is_var(enum_kind(T, a)) {
