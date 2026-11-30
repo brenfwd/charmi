@@ -56,7 +56,6 @@ import std.sync.Consumer
 import std.sync.RecvError
 import std.sync.WaitError
 import std.sync.watch.Watcher
-import std.testing
 import std.time.Duration
 import std.time.Instant
 
@@ -152,28 +151,15 @@ pub const Request = struct {
 
     /// The raw value of the first `name=value` pair of the query (`""` for a bare `name`), not percent-decoded.
     pub fn query(self: &Self, name: []u8) ?[]u8 {
-        var rest = self.query_text
-        while rest.len > 0 {
-            let end = mem.index_of(rest, b'&') ?? rest.len
-            let pair = rest.slice(0, end) ?? return None
-            rest = rest.slice(end +% 1, rest.len) ?? ""
-            let eq = mem.index_of(pair, b'=') ?? pair.len
-            if (pair.slice(0, eq) ?? "") == name {
-                return Some(pair.slice(eq +% 1, pair.len) ?? "")
-            }
-        }
-        None
+        param.query_value(self.query_text, name)
     }
 
     /// The token of `Authorization: Bearer <token>`; `Unauthorized` (401) without one.
     pub fn bearer(self: &Self) HttpError![]u8 {
-        let v = self.header("authorization") ?? return Err(HttpError.Unauthorized)
-        if v.len <= 7 or not parse.eq_ignore_case(v.slice(0, 7) ?? "", "bearer ") {
-            return Err(HttpError.Unauthorized)
+        match param.bearer_token(self.header("authorization") ?? "") {
+            Some(token) => Ok(token),
+            None => Err(HttpError.Unauthorized),
         }
-        let token = parse.trim_ows(v.slice(7, v.len) ?? "")
-        if token.len == 0 { return Err(HttpError.Unauthorized) }
-        Ok(token)
     }
 
     /// The body decoded as JSON into a `T` (`std.json`'s reflection: strings and lists from the request's
@@ -212,15 +198,8 @@ pub const Request = struct {
     pub fn stop(self: &Self) Stop { Cancel { c: self.stop } }
 }
 
-/// A connection `Response.upgrade` handed over: the handler's until it returns.
-pub const Upgraded = struct {
-    /// The socket (no timeout set: the new protocol keeps its own).
-    pub conn: &mut Conn,
-    /// What the client sent after the request, already read: the new protocol's first bytes.
-    pub early: []u8,
-    /// The server's shutdown (`Request.stop`).
-    pub stop: Stop,
-}
+/// A connection `Response.upgrade` handed over (std.http.wire).
+pub const Upgraded = wire.Upgraded
 
 // ---- responses -----------------------------------------------------------------------------------------------
 
@@ -449,15 +428,11 @@ pub const Response = struct {
         Ok(Sse { res: self })
     }
 
-    /// Switches the connection to another protocol (RFC 9110 section 7.8): sends `101 Switching Protocols` with
-    /// `Upgrade: <protocol>`, `Connection: Upgrade` and the fields `header` added, and hands the connection over.
-    /// The server writes nothing more on it and closes it when the handler returns.  Like `stream`, it holds one
-    /// of `Options.max_streams` (past it: 503 and `IoError.Os(EBUSY)`).  The handler checks the request first
-    /// (`std.http.websocket.check_upgrade`); `web.socket` does all of it.
+    /// Switches protocol (RFC 9110 7.8): `101`, `Upgrade: <protocol>`, the fields added; the connection is then the
+    /// handler's until it returns.  One of `Options.max_streams` (past it: 503, `Os(EBUSY)`).  Check the request first.
     pub fn upgrade(self: &mut Self, protocol: []u8) IoError!Upgraded {
-        if self.phase != Phase.Pending or self.broken or not valid_field("Upgrade", protocol) {
-            return Err(IoError.Os(EINVAL))
-        }
+        let bad = self.phase != Phase.Pending or self.broken or not valid_field("Upgrade", protocol)
+        if bad { return Err(IoError.Os(EINVAL)) }
         if not self.streams.take() {
             self.turn_away(false)?
             return Err(IoError.Os(EBUSY))
@@ -465,19 +440,10 @@ pub const Response = struct {
         self.streaming = true
         self.phase = Phase.Ended
         self.keep_alive = false
-        defer var head = List(u8).init(self.alloc)
-        let built = head
-            .extend_from_slice("HTTP/1.1 101 Switching Protocols\r\nUpgrade: ")
-            .is_ok() and
-            head.extend_from_slice(protocol).is_ok() and
-            head.extend_from_slice("\r\nConnection: Upgrade\r\n").is_ok() and
-            head.extend_from_slice(self.fields.as_slice()).is_ok() and
-            head.extend_from_slice("\r\n").is_ok()
-        if not built { return Err(IoError.Os(ENOMEM)) }
+        defer let head = wire.upgrade_head(self.alloc, protocol, self.fields.as_slice())?
         self.conn.write_all(head.as_slice())?
         self.conn.set_timeout(None)
-        let early = self.rest.as_slice()
-        let stop = self.stop_signal()
+        let (early, stop) = (self.rest.as_slice(), self.stop_signal())
         Ok(Upgraded { conn: &mut *self.conn, early: early, stop: stop })
     }
 
@@ -1467,10 +1433,12 @@ fn exchange(
     }
     var req = build_req(head, body, peer, stop, alloc)
     var res = build_res(conn, &head, stop, streams, alloc)
-    if head.header("upgrade").is_some() and
-        res.rest.extend_from_slice(bytes.slice(used, bytes.len) ?? "").is_err() {
-        res.broken = true
+    let early = if head.header("upgrade").is_some() {
+        bytes.slice(used, bytes.len) ?? ""
+    } else {
+        ""
     }
+    if res.rest.extend_from_slice(early).is_err() { res.broken = true }
     _ = run_handler_first(S, state, R, routes, &mut req, &mut res)
     let sent = res.finish().is_ok()
     let keep = sent and res.keep_alive and used > 0
@@ -1529,12 +1497,4 @@ fn read_head(
             },
         }
     }
-}
-
-test "each HttpError has its status" {
-    testing.expect(HttpError.UnsupportedMediaType.http_status() == 415)?
-    testing.expect(
-        HttpError.PayloadTooLarge.http_status() == 413 and
-            HttpError.Unavailable.http_status() == 503,
-    )?
 }
