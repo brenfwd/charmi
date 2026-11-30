@@ -1,0 +1,255 @@
+// sema.test_fixtures: the fixture parameters of a `test` block (spec 7.5 "Fixtures").
+// Every parameter other than `env: Env`, `env: &Env` and `alloc: Allocator` is a fixture: the
+// function the test is checked as builds it with `testing.fixture(T, &mut ctx)?` before the body
+// and releases it with `defer testing.teardown(T, name)` (std.testing "fixtures" shows the shape).
+// The classification is by the written type's last name, before types are known; a type that is
+// not a fixture is reported by `testing.fixture` at the parameter.
+
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import sema.stmts
+import std.collections.List
+import std.mem.Allocator
+
+/// How the runner provides one parameter of a test.
+pub const Role = enum {
+    /// `env: Env` or `alloc: Allocator` (and a `comptime` one, which X0002 reports): a parameter
+    /// of the test's function, which the runner passes.
+    Passed,
+    /// `env: &Env`: the runner passes an `Env`, the body borrows it and it is finished afterwards.
+    EnvRef,
+    /// Any other type: built by `testing.fixture`, released by `testing.release`.
+    Fixture,
+}
+
+/// The function a test with fixtures is checked as: its parameters, its body, and whether the body
+/// names `testing` (which the module must import).
+pub const FixtureFn = struct {
+    pub params: ast.Range,
+    pub body: NodeId,
+    pub uses_testing: bool,
+}
+
+// The reserved names of the generated code (`__` names cannot be written by users' tests).
+const CTX_NAME: []u8 = "__fixture_ctx"
+const ENV_NAME: []u8 = "__fixture_env"
+
+/// The last name of a type written `Name` or `a.b.Name`.
+fn last_name(ar: &Ast, ty: NodeId) ?[]u8 {
+    let n = ar.get(ty) ?? return None
+    match n.kind {
+        Kind.Name(x) => Some(ar.name(x.ident)),
+        Kind.Field(f) => Some(ar.name(f.name)),
+        _ => None,
+    }
+}
+
+/// `&T`'s `T`, None for any other type.
+fn shared_ref_target(ar: &Ast, ty: NodeId) ?NodeId {
+    let n = ar.get(ty) ?? return None
+    match n.kind {
+        Kind.Unary(u) => match u.op {
+            ast.Op.Ref => Some(u.operand),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What the runner does with parameter `p`.
+pub fn role(ar: &Ast, p: &ast.Param) Role {
+    if p.is_comptime { return Role.Passed }
+    if last_name(ar, p.ty) is Some(w) and (w == "Env" or w == "Allocator") { return Role.Passed }
+    if shared_ref_target(ar, p.ty) is Some(t) and last_name(ar, t) is Some(w) and w == "Env" {
+        return Role.EnvRef
+    }
+    Role.Fixture
+}
+
+fn name_node(ar: &mut Ast, sp: Span, s: []u8) Abort!NodeId {
+    let sym = ar.intern(s)?
+    ar.add(sp, Kind.Name(ast.Name { ident: sym, hygiene: 0 }))
+}
+
+fn field_node(ar: &mut Ast, sp: Span, base: NodeId, s: []u8) Abort!NodeId {
+    let sym = ar.intern(s)?
+    ar.add(sp, Kind.Field(ast.Field { base: base, name: sym, name_span: sp, line_start: false }))
+}
+
+/// `testing.<s>`.
+fn testing_path(ar: &mut Ast, sp: Span, s: []u8) Abort!NodeId {
+    let t = name_node(ar, sp, "testing")?
+    field_node(ar, sp, t, s)
+}
+
+fn call_node(ar: &mut Ast, sp: Span, callee: NodeId, args: []NodeId) Abort!NodeId {
+    let mark = ar.begin()
+    for a in args { ar.push_id(a)? }
+    let r = ar.finish(mark)?
+    ar.add(sp, Kind.Call(ast.Call {
+        callee: callee,
+        args: r,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))
+}
+
+/// `var name = value` (`let` when not `mutable`).
+fn let_node(
+    ar: &mut Ast,
+    sp: Span,
+    name_span: Span,
+    name: ast.Sym,
+    hygiene: u32,
+    mutable: bool,
+    value: NodeId,
+) Abort!NodeId {
+    if not mutable { return stmts.mk_ast_let(ar, sp, name_span, name, hygiene, None, value) }
+    let pat = ar.add(name_span, Kind.BindPat(ast.BindPat {
+        name: name,
+        hygiene: hygiene,
+        mutable: true
+    }))?
+    ar.add(sp, Kind.Let(ast.Let {
+        pattern: pat,
+        ty: None,
+        value: value,
+        else_: None,
+        else_bind: None,
+        lowered: None,
+    }))
+}
+
+fn defer_node(ar: &mut Ast, sp: Span, e: NodeId) Abort!NodeId {
+    ar.add(sp, Kind.Defer(ast.Defer { body: e }))
+}
+
+// The function's parameters: the passed ones, and an `Env` for each `&Env`.
+fn runner_params(ar: &mut Ast, params: []NodeId) Abort!ast.Range {
+    let pm = ar.begin()
+    for ap in params {
+        let pn = *ar.get(ap)?
+        let Kind.Param(p) = pn.kind else { continue }
+        match role(ar, &p) {
+            Role.Passed => ar.push_id(ap)?,
+            Role.EnvRef => {
+                let env_ty = shared_ref_target(ar, p.ty) ?? return Err(Abort.Internal)
+                let env_sym = ar.intern(ENV_NAME)?
+                let np = ar.add(pn.span, Kind.Param(ast.Param {
+                    attrs: ast.NONE,
+                    name: env_sym,
+                    name_span: p.name_span,
+                    ty: env_ty,
+                    is_comptime: false,
+                    hygiene: 0,
+                    rest: false,
+                    default: None,
+                }))?
+                ar.push_id(np)?
+            },
+            Role.Fixture => {},
+        }
+    }
+    ar.finish(pm)
+}
+
+// `var __fixture_ctx = testing.Context.init("name")`.
+fn push_context(ar: &mut Ast, sp: Span, test_name: Text) Abort!void {
+    let ctx_new = testing_path(ar, sp, "Context")?
+    let callee = field_node(ar, sp, ctx_new, "init")?
+    let name_lit = ar.add(sp, Kind.StrLit(ast.StrLit { value: test_name, is_raw: false }))?
+    let made = call_node(ar, sp, callee, &[name_lit])?
+    let ctx_sym = ar.intern(CTX_NAME)?
+    let ctx_let = let_node(ar, sp, sp, ctx_sym, 0, true, made)?
+    ar.push_id(ctx_let)
+}
+
+// `defer __fixture_env.finish()`, `let env = &__fixture_env` for the borrowed-`Env` parameter `p` at `sp`.
+fn push_env_borrow(ar: &mut Ast, sp: Span, p: &ast.Param) Abort!void {
+    let finished = name_node(ar, sp, ENV_NAME)?
+    let fin = field_node(ar, sp, finished, "finish")?
+    let fin_call = call_node(ar, sp, fin, &[])?
+    let fin_defer = defer_node(ar, sp, fin_call)?
+    ar.push_id(fin_defer)?
+    let borrowed = name_node(ar, sp, ENV_NAME)?
+    let borrow = ar.add(sp, Kind.Unary(ast.Unary { op: ast.Op.Ref, operand: borrowed }))?
+    let env_let = let_node(ar, sp, p.name_span, p.name, p.hygiene, false, borrow)?
+    ar.push_id(env_let)
+}
+
+// `var name = testing.fixture(T, &mut __fixture_ctx)?`, `defer testing.teardown(T, name)`; both calls
+// are at the parameter, where `testing.fixture` reports a type that is not one.
+fn push_fixture(ar: &mut Ast, sp: Span, p: &ast.Param) Abort!void {
+    let ctx = name_node(ar, sp, CTX_NAME)?
+    let ctx_ref = ar.add(sp, Kind.Unary(ast.Unary { op: ast.Op.RefMut, operand: ctx }))?
+    let make = testing_path(ar, sp, "fixture")?
+    let made = call_node(ar, sp, make, &[p.ty, ctx_ref])?
+    let tried = ar.add(sp, Kind.Try(ast.Try { operand: made }))?
+    let fixture_let = let_node(ar, sp, p.name_span, p.name, p.hygiene, true, tried)?
+    ar.push_id(fixture_let)?
+    let release = testing_path(ar, sp, "teardown")?
+    let own = ar.add(p.name_span, Kind.Name(ast.Name { ident: p.name, hygiene: p.hygiene }))?
+    let released = call_node(ar, sp, release, &[p.ty, own])?
+    let release_defer = defer_node(ar, sp, released)?
+    ar.push_id(release_defer)
+}
+
+/// The function test `td` is checked as when it has a fixture or an `env: &Env`; None when the
+/// runner passes every parameter (the test's own parameters and body are used).
+pub fn fixture_fn(alloc: Allocator, ar: &mut Ast, td: &ast.TestDecl, sp: Span) Abort!?FixtureFn {
+    defer var params = List(NodeId).init(alloc)
+    var any = false
+    var uses_testing = false
+    for ap in ar.list(td.params) {
+        let Kind.Param(p) = ar.get(ap)?.kind else { continue }
+        let r = role(ar, &p)
+        if not (r is Role.Passed) { any = true }
+        if r is Role.Fixture { uses_testing = true }
+        if params.push(ap) is Err(_) { return Err(Abort.Internal) }
+    }
+    if not any { return Ok(None) }
+    let fn_params = runner_params(ar, params.as_slice())?
+    // The body: the context, then each fixture and borrowed `Env` in parameter order.
+    let sm = ar.begin()
+    if uses_testing { push_context(ar, sp, td.name)? }
+    // Two passes: the borrowed `Env`'s `defer .. finish()` comes before every fixture, so a fixture
+    // that fails to build (its `?` returns) still finishes the `Env`.
+    for env_pass in [true, false] {
+        for ap in params.as_slice() {
+            let pn = *ar.get(ap)?
+            let Kind.Param(p) = pn.kind else { continue }
+            match role(ar, &p) {
+                Role.Passed => {},
+                Role.EnvRef => {
+                    if env_pass { push_env_borrow(ar, pn.span, &p)? }
+                },
+                Role.Fixture => {
+                    if not env_pass { push_fixture(ar, pn.span, &p)? }
+                },
+            }
+        }
+    }
+    let body_stmts = ar.finish(sm)?
+    let end = match ar.get(td.body) {
+        Some(b) => b.span,
+        None => sp,
+    }
+    let body = ar.add(sp, Kind.Block(ast.Block {
+        stmts: body_stmts,
+        tail: Some(td.body),
+        end_span: end,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))?
+    Ok(Some(FixtureFn { params: fn_params, body: body, uses_testing: uses_testing }))
+}

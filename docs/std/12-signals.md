@@ -2,13 +2,13 @@
 
 By default Ctrl-C (SIGINT), `kill PID` (SIGTERM) and a closed terminal
 (SIGHUP) end the process at once: no `defer` runs, nothing is saved.  A
-program that must stop cleanly asks for them as messages in an `Inbox`:
+program that must stop cleanly asks for them as messages in a `Channel`:
 
 ```
-import std.fiber.Inbox
+import std.sync.Channel
 import std.os.signal.Signal
 
-var signals = Inbox(Signal).init(env.allocator(), 4)?
+var signals = Channel(Signal).init(env.allocator(), 4)?
 defer signals.deinit()
 let listening = signal.listen(env.signals(), &signals, &[.Interrupt, .Terminate])?
 defer listening.stop()
@@ -39,7 +39,7 @@ if rx.try_recv() is Ok(sig) {
 
 Compared with other languages: Rust's `ctrlc` / `signal-hook` crates and
 Go's `signal.Notify(ch, os.Interrupt)` deliver to a channel the same way;
-Go's channel is the closest (here the `Inbox` is fiber-aware, and the
+Go's channel is the closest (here the `Channel` is fiber-aware, and the
 capability comes from `Env`, so a library cannot take over signals
 behind `main`'s back).  Examples: examples/minecraft saves its world on
 Ctrl-C; `charmi watch` stops its run's program on SIGTERM / SIGHUP.

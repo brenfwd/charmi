@@ -161,6 +161,7 @@ class StaticTests(unittest.TestCase):
                      "LLVMTargetMachineEmitToMemoryBuffer", "LLVMInitializeARMTarget"):
             self.assertNotRegex(text, r"\bfn " + name + r"\(", name)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the symbol check before the link is a static (Linux) build's")
     def test_link_without_llvm_words_names_llvm_config(self) -> None:
         # A std.llvm program linked without LLVM's libraries: F0202 (static builds check every symbol before the
         # link) says how to link them (was ld's raw undefined references only,

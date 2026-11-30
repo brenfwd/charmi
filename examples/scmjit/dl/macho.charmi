@@ -1,0 +1,301 @@
+// dl.macho: a minimal Mach-O (arm64 / x86-64, 64-bit) loader written in
+// Charmi, for the scmjit demo (not std).
+//
+//   open_self()   the main executable: LC_SYMTAB of the image dyld loaded
+//                 first, read in place from __LINKEDIT, plus its ASLR slide
+//   open_path(p)  a .dylib: its segments copied into one anonymous mapping,
+//                 LC_DYLD_CHAINED_FIXUPS applied (DYLD_CHAINED_PTR_64 and
+//                 _64_OFFSET rebases and binds), imports bound by name against
+//                 the executable and then libSystem (`dlsym(RTLD_DEFAULT)`),
+//                 segment protections set, the instruction cache flushed, and
+//                 the initializers (__mod_init_func / __init_offsets) run.  No
+//                 LC_DYLD_INFO opcodes (pre-chained-fixups binaries), no TLS,
+//                 no dependent dylibs of its own, no arm64e pointer formats.
+//   sym(h, name)  a defined external or local symbol by C name (no `_`).
+
+import dl.mem.*
+import std.target
+
+extern "c" {
+    @stack_hint(16384)
+    fn _dyld_get_image_header(i: u32) ?*mut u8
+    @stack_hint(16384)
+    fn _dyld_get_image_vmaddr_slide(i: u32) i64
+    @stack_hint(16384)
+    fn dlsym(handle: ?*mut u8, name: *u8) ?*mut u8
+    @stack_hint(16384)
+    fn sys_icache_invalidate(start: *mut u8, len: usize) void
+}
+
+const MH_MAGIC_64: u32 = 0xfeedfacf
+const LC_SYMTAB: u32 = 0x2
+const LC_SEGMENT_64: u32 = 0x19
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034
+const NLIST_SIZE: u64 = 16
+const N_STAB: u8 = 0xe0
+const N_TYPE: u8 = 0x0e
+const N_SECT: u8 = 0x0e
+const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9
+const S_INIT_FUNC_OFFSETS: u32 = 0x16
+const PTR_64: u16 = 2
+const PTR_64_OFFSET: u16 = 6
+const PAGE_START_NONE: u16 = 0xffff
+/// `dlsym`'s RTLD_DEFAULT on macOS: every image in load order.
+const RTLD_DEFAULT: u64 = 0xfffffffffffffffe
+
+// The macOS-only calls, behind comptime so a Linux build references none.
+fn main_header() u64 {
+    comptime if target.is_macos() {
+        return match unsafe { _dyld_get_image_header(0) } { Some(h) => addr(h), None => 0 }
+    } else {
+        return 0
+    }
+}
+
+fn main_slide() u64 {
+    comptime if target.is_macos() {
+        return unsafe { @bit_cast(u64, _dyld_get_image_vmaddr_slide(0)) }
+    } else {
+        return 0
+    }
+}
+
+fn system_sym(name: *u8) u64 {
+    comptime if target.is_macos() {
+        return match unsafe { dlsym(Some(ptr(RTLD_DEFAULT)), name) } {
+            Some(p) => addr(p),
+            None => 0,
+        }
+    } else {
+        return 0
+    }
+}
+
+fn flush_icache(start: u64, len: u64) void {
+    comptime if target.is_macos() { unsafe { sys_icache_invalidate(ptr(start), len as usize) } }
+}
+
+/// The load commands of the image whose header is at `h`: calls come from the loops below.
+fn first_cmd(h: u64) u64 { h +% 32 }
+fn ncmds(h: u64) u32 { r32(h +% 16) }
+fn next_cmd(c: u64) u64 { c +% (r32(c +% 4) as u64) }
+
+/// Whether segment command `c` is named `name` (16 bytes, NUL-padded).
+fn seg_named(c: u64, name: []u8) bool {
+    var i: usize = 0
+    while i < 16 {
+        let ch = r8(c +% 8 +% (i as u64))
+        let want: u8 = if i < name.len { *(name.get(i) ?? &0) } else { 0 }
+        if ch != want { return false }
+        if ch == 0 { return true }
+        i +%= 1
+    }
+    true
+}
+
+/// The image record of a Mach-O whose LC_SYMTAB reads at `linkedit_base` + file offset.
+fn symtab_image(h: u64, bias: u64, linkedit_base: u64) ?Image {
+    var c = first_cmd(h)
+    var i: u32 = 0
+    while i < ncmds(h) {
+        if r32(c) == LC_SYMTAB {
+            return Some(Image {
+                bias: bias,
+                symtab: linkedit_base +% (r32(c +% 8) as u64),
+                nsyms: r32(c +% 12) as u64,
+                strtab: linkedit_base +% (r32(c +% 16) as u64),
+                parent: 0,
+            })
+        }
+        c = next_cmd(c)
+        i +%= 1
+    }
+    None
+}
+
+/// The running executable, from the header dyld mapped.
+pub fn open_self() ?*mut u8 {
+    let h = main_header()
+    if h == 0 or r32(h) != MH_MAGIC_64 { return None }
+    let slide = main_slide()
+    // __LINKEDIT in memory: file offset `o` is at vmaddr + slide + (o - fileoff)
+    var c = first_cmd(h)
+    var i: u32 = 0
+    while i < ncmds(h) {
+        if r32(c) == LC_SEGMENT_64 and seg_named(c, "__LINKEDIT") {
+            let base = r64(c +% 24) +% slide -% r64(c +% 40)
+            return new_image(symtab_image(h, slide, base) ?? return None)
+        }
+        c = next_cmd(c)
+        i +%= 1
+    }
+    None
+}
+
+/// The address of the defined symbol `name` (a C name: the Mach-O name minus its `_`).
+pub fn sym(h: *mut u8, name: *u8) ?*mut u8 {
+    let img = image(h)
+    var i: u64 = 0
+    while i < img.nsyms {
+        let s = img.symtab +% i *% NLIST_SIZE
+        let ty = r8(s +% 4)
+        if ty & N_STAB == 0 and ty & N_TYPE == N_SECT {
+            let n = img.strtab +% (r32(s) as u64)
+            if r8(n) == b'_' and same_name(n +% 1, name) {
+                return Some(ptr(img.bias +% r64(s +% 8)))
+            }
+        }
+        i +%= 1
+    }
+    None
+}
+
+/// The address an import (a Mach-O name, `_`-prefixed) binds to: the executable's symbol, else libSystem's.
+fn bind_import(parent: *mut u8, mname: u64) u64 {
+    let c = if r8(mname) == b'_' { mname +% 1 } else { mname }
+    match sym(parent, cptr(c)) {
+        Some(p) => addr(p),
+        None => system_sym(cptr(c)),
+    }
+}
+
+/// Applies the chained fixups at `fx` (the LC_DYLD_CHAINED_FIXUPS payload) to the image at `base`.
+fn apply_fixups(fx: u64, base: u64, bias: u64, parent: *mut u8) bool {
+    let starts = fx +% (r32(fx +% 4) as u64)
+    let imports = fx +% (r32(fx +% 8) as u64)
+    let symbols = fx +% (r32(fx +% 12) as u64)
+    if r32(fx +% 20) != 1 { return false }      // DYLD_CHAINED_IMPORT only
+    let seg_count = r32(starts) as u64
+    var sg: u64 = 0
+    while sg < seg_count {
+        let off = r32(starts +% 4 +% sg *% 4) as u64
+        sg +%= 1
+        if off == 0 { continue }
+        let seg = starts +% off
+        let page_size = r16(seg +% 4) as u64
+        let format = r16(seg +% 6)
+        if format != PTR_64 and format != PTR_64_OFFSET { return false }
+        let seg_offset = r64(seg +% 8)
+        let page_count = r16(seg +% 20) as u64
+        var pg: u64 = 0
+        while pg < page_count {
+            let start = r16(seg +% 22 +% pg *% 2)
+            if start != PAGE_START_NONE {
+                var loc = base +% seg_offset +% pg *% page_size +% (start as u64)
+                loop {
+                    let v = r64(loc)
+                    if v >> 63 != 0 {
+                        // bind: ordinal (24 bits), addend (8 bits)
+                        let imp = r32(imports +% (v & 0xffffff) *% 4)
+                        let target_addr = bind_import(parent, symbols +% ((imp >> 9) as u64))
+                        if target_addr == 0 { return false }
+                        w64(loc, target_addr +% ((v >> 24) & 0xff))
+                    } else {
+                        // rebase: target (36 bits), high8 (8 bits)
+                        let t = v & 0xfffffffff
+                        let high = ((v >> 36) & 0xff) << 56
+                        w64(
+                            loc,
+                            (if format == PTR_64_OFFSET { base +% t } else { bias +% t }) | high,
+                        )
+                    }
+                    let next = (v >> 51) & 0xfff
+                    if next == 0 { break }
+                    loc +%= next *% 4
+                }
+            }
+            pg +%= 1
+        }
+    }
+    true
+}
+
+/// Loads the dylib at `path` (NUL-terminated).
+pub fn open_path(path: *u8) ?*mut u8 {
+    let (f, flen) = map_file(path) ?? return None
+    if r32(f) != MH_MAGIC_64 { return None }
+    // the span of the segments (a dylib has no __PAGEZERO)
+    var lo: u64 = 0xffffffffffffffff
+    var hi: u64 = 0
+    var c = first_cmd(f)
+    var i: u32 = 0
+    while i < ncmds(f) {
+        if r32(c) == LC_SEGMENT_64 and r64(c +% 32) != 0 {
+            let v = r64(c +% 24)
+            if v < lo { lo = v }
+            if v +% r64(c +% 32) > hi { hi = v +% r64(c +% 32) }
+        }
+        c = next_cmd(c)
+        i +%= 1
+    }
+    if hi <= lo { return None }
+    lo = page_down(lo)
+    let span = page_up(hi) -% lo
+    let m = map_rw(span) ?? return None
+    let bias = m -% lo
+    var fixups: u64 = 0
+    c = first_cmd(f)
+    i = 0
+    while i < ncmds(f) {
+        if r32(c) == LC_SEGMENT_64 {
+            let fileoff = r64(c +% 40)
+            let filesize = r64(c +% 48)
+            if fileoff +% filesize > flen { return None }
+            if filesize != 0 { copy(bias +% r64(c +% 24), f +% fileoff, filesize) }
+        } else if r32(c) == LC_DYLD_CHAINED_FIXUPS {
+            fixups = f +% (r32(c +% 8) as u64)
+        }
+        c = next_cmd(c)
+        i +%= 1
+    }
+    let img0 = symtab_image(f, bias, f) ?? return None
+    let parent = open_self() ?? return None
+    // segment_offset in the fixups counts from the image's first byte (the header)
+    // (no chained fixups: an LC_DYLD_INFO binary, which this loader does not read)
+    if fixups == 0 or not apply_fixups(fixups, bias +% lo, bias, parent) { return None }
+    // protections, then the instruction cache, then the initializers
+    var inits: u64 = 0
+    var ninits: u64 = 0
+    var offsets: u64 = 0
+    var noffsets: u64 = 0
+    c = first_cmd(f)
+    i = 0
+    while i < ncmds(f) {
+        if r32(c) == LC_SEGMENT_64 and r64(c +% 32) != 0 {
+            let nsects = r32(c +% 64) as u64
+            var k: u64 = 0
+            while k < nsects {
+                let sct = c +% 72 +% k *% 80
+                let kind = r32(sct +% 64) & 0xff
+                if kind == S_MOD_INIT_FUNC_POINTERS {
+                    inits = bias +% r64(sct +% 32)
+                    ninits = r64(sct +% 40) / 8
+                } else if kind == S_INIT_FUNC_OFFSETS {
+                    offsets = bias +% r64(sct +% 32)
+                    noffsets = r64(sct +% 40) / 4
+                }
+                k +%= 1
+            }
+            let start = page_down(bias +% r64(c +% 24))
+            let end = page_up(bias +% r64(c +% 24) +% r64(c +% 32))
+            flush_icache(start, end -% start)
+            protect(start, end -% start, (r32(c +% 60) & 7).truncate(u8) as i32)
+        }
+        c = next_cmd(c)
+        i +%= 1
+    }
+    run_initializers(inits, ninits)
+    var k: u64 = 0
+    while k < noffsets {
+        let fp = bias +% lo +% (r32(offsets +% k *% 4) as u64)
+        unsafe { (@bit_cast(extern "c" fn() void, fp))() }
+        k +%= 1
+    }
+    new_image(Image {
+        bias: img0.bias,
+        symtab: img0.symtab,
+        nsyms: img0.nsyms,
+        strtab: img0.strtab,
+        parent: addr(parent)
+    })
+}

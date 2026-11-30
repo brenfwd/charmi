@@ -18,12 +18,15 @@ import std.mem.AllocError
 import std.mem.Allocator
 
 /// The first bytes of a pack's payload (bumped with the record layout).
-pub const RECORD_MAGIC: []u8 = "charmc ct pack 1\n"
+pub const RECORD_MAGIC: []u8 = "charmc ct pack 2\n"
 
 /// A record key's length (hex digits).
 pub const KEY_LEN: usize = 64
 
 const LEN_BYTES: usize = 4
+
+/// The key of the pack's record of `sums`: the next process hashes no file whose stat held.
+const SUMS_KEY: []u8 = "0000000000000000000000000000000000000000000000000000000000000000"
 
 const EMPTY_IDS: []u32 = &[]
 
@@ -54,6 +57,12 @@ pub const CtCache = linear struct {
     by_hash: Map(u64, u32),
     /// Records checked against this compile's sources: true when they still hold.
     verified: Map(u32, bool),
+    /// How far the text of each verified source-text record moved (sema.ct_cache: an edit above it shifts it).
+    shifts: Map(u32, i64),
+    /// The sha256 (hex) of each file's bytes hashed in this process, by its path and stat (`sum`, `add_sum`): a
+    /// file is hashed once however often it is embedded, verified or logged.  Kept across compiles.
+    sums: List(u8),
+    sum_at: Map(u64, u32),
     /// The open windows: window `k` holds `items[marks[k] ..]`; `last[r]` the serial of the window `r` was last
     /// added to.
     items: List(u32),
@@ -84,6 +93,9 @@ pub const CtCache = linear struct {
             by_id: Map(u64, u32).init(alloc),
             by_hash: Map(u64, u32).init(alloc),
             verified: Map(u32, bool).init(alloc),
+            shifts: Map(u32, i64).init(alloc),
+            sums: List(u8).init(alloc),
+            sum_at: Map(u64, u32).init(alloc),
             items: List(u32).init(alloc),
             marks: List(u32).init(alloc),
             serials: List(u32).init(alloc),
@@ -109,6 +121,9 @@ pub const CtCache = linear struct {
             by_id,
             by_hash,
             verified,
+            shifts,
+            sums,
+            sum_at,
             items,
             marks,
             serials,
@@ -131,6 +146,9 @@ pub const CtCache = linear struct {
         by_id.deinit()
         by_hash.deinit()
         verified.deinit()
+        shifts.deinit()
+        sums.deinit()
+        sum_at.deinit()
         items.deinit()
         marks.deinit()
         serials.deinit()
@@ -151,6 +169,7 @@ pub const CtCache = linear struct {
         self.by_id.clear()
         self.by_hash.clear()
         self.verified.clear()
+        self.shifts.clear()
         self.items.clear()
         self.marks.clear()
         self.serials.clear()
@@ -177,18 +196,41 @@ pub const CtCache = linear struct {
             }
             at = at +% KEY_LEN +% LEN_BYTES +% len
         }
+        self.load_sums()
+    }
+
+    /// Adds the digests the pack read carries (`SUMS_KEY`, `sums`' layout) to `sums`.
+    fn load_sums(self: &mut Self) AllocError!void {
+        let (start, end) = self.find_range(SUMS_KEY) ?? return Ok()
+        let base = self.sums.len()
+        self.sums.extend_from_slice(self.blob.as_slice().slice(start, end) ?? "")?
+        var at = base
+        while at < self.sums.len() {
+            let s = self.sums.as_slice()
+            let n = (u32_at(s, at) ?? break) as usize
+            let key = s.slice(at +% 4, at +% 4 +% n) ?? break
+            let _ = self.sum_at.insert(fnv(key), u32.try_from(at) ?? break)?
+            at = at +% 4 +% n +% KEY_LEN
+        }
         Ok()
     }
 
     /// The payload of the record `key` of the pack read, if there is one.
     pub fn find(self: &Self, key: []u8) ?[]u8 {
+        let (start, end) = self.find_range(key) ?? return None
+        self.blob.as_slice().slice(start, end)
+    }
+
+    /// Where in `blob` the payload of record `key` is.
+    fn find_range(self: &Self, key: []u8) ?(usize, usize) {
         let ix = key_index(key) ?? return None
         let at = (*(self.old.get(&ix) ?? return None)) as usize
         let b = self.blob.as_slice()
         if not mem.eql(b.slice(at, at +% KEY_LEN) ?? return None, key) { return None }
         let len = record_len(b, at) ?? return None
         let start = at +% KEY_LEN +% LEN_BYTES
-        b.slice(start, start +% len)
+        if start +% len > b.len { return None }
+        Some((start, start +% len))
     }
 
     /// Adds record `key` to the pack written (a hit kept or a result made); the first one of a key stays.
@@ -203,6 +245,9 @@ pub const CtCache = linear struct {
     pub fn pack(self: &mut Self) AllocError![]u8 {
         let used = self.out.len() *% CARRY_FACTOR
         let limit = if used > CARRY_FLOOR { used } else { CARRY_FLOOR }
+        if self.sums.len() <= CARRY_FLOOR {
+            put_record(&mut self.out, &mut self.kept, SUMS_KEY, self.sums.as_slice())?
+        }
         let b = self.blob.as_slice()
         var at = RECORD_MAGIC.len
         while mem.starts_with(b, RECORD_MAGIC) and at < b.len and self.out.len() < limit {
@@ -254,6 +299,35 @@ pub const CtCache = linear struct {
 
     pub fn set_verdict(self: &mut Self, r: u32, ok: bool) AllocError!void {
         let _ = self.verified.insert(r, ok)?
+        Ok()
+    }
+
+    /// How far the text of verified record `r` moved (0: it did not).
+    pub fn shift(self: &Self, r: u32) i64 {
+        match self.shifts.get(&r) { Some(d) => *d, None => 0 }
+    }
+
+    pub fn set_shift(self: &mut Self, r: u32, d: i64) AllocError!void {
+        let _ = self.shifts.insert(r, d)?
+        Ok()
+    }
+
+    /// The digest stored under `key` (a path and its stat) by `add_sum`, if any.
+    pub fn sum(self: &Self, key: []u8) ?[]u8 {
+        let at = (*(self.sum_at.get(&fnv(key)) ?? return None)) as usize
+        let s = self.sums.as_slice()
+        let n = (u32_at(s, at) ?? return None) as usize
+        let k = s.slice(at +% 4, at +% 4 +% n) ?? return None
+        if not mem.eql(k, key) { return None }
+        s.slice(at +% 4 +% n, at +% 4 +% n +% KEY_LEN)
+    }
+
+    pub fn add_sum(self: &mut Self, key: []u8, hex: []u8) AllocError!void {
+        let at = u32.try_from(self.sums.len()) ?? return Ok()
+        put_u32(&mut self.sums, u32.try_from(key.len) ?? return Ok())?
+        self.sums.extend_from_slice(key)?
+        self.sums.extend_from_slice(hex)?
+        let _ = self.sum_at.insert(fnv(key), at)?
         Ok()
     }
 

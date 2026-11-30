@@ -432,10 +432,9 @@ pub fn cmd_run(
         out.stdout.clear()
         out.stderr.clear()
         let all = argv.as_slice()
-        let pargs: [][]u8 = if a.has_program_args {
-            all.slice(a.program_args_from as usize, all.len) ?? all
-        } else {
-            all.slice(0, 0) ?? all
+        let pargs: [][]u8 = match a.program_args_from {
+            Some(from) => all.slice(from as usize, all.len) ?? all,
+            None => all.slice(0, 0) ?? all,
         }
         match driver.run_executable_with(env, &runner, &exe, pargs, ds)? {
             Some(st) => { status = st },
@@ -563,6 +562,145 @@ pub fn compile_with(
     Ok(ok)
 }
 
+// Sorts the words of `test` into `files` and `filters` (a `fuzz` word that names no file or
+// directory is a filter), adding a workspace member's directory (`test DIR`).
+fn split_test_words(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    member: ?[]u8,
+    files: &mut List([]u8),
+    filters: &mut List([]u8),
+) Abort!void {
+    for r in a.files.as_slice() {
+        let p = val(argv, r)
+        if is(a, "fuzz") and
+            not mem.ends_with(p, ".charmi") and
+            p != "std" and
+            not path_ops.is_dir(env, p) and
+            not path_ops.is_file(env, p) {
+            push_word(filters, p)?
+        } else {
+            push_word(files, p)?
+        }
+    }
+    if member is Some(d) { push_word(files, d)? }
+    for r in a.filter_list.as_slice() { push_word(filters, val(argv, r))? }
+    Ok()
+}
+
+// The runner of `--target T`'s tests into `runner_opt` (`m_runner` holds its text).  `Some(code)`
+// when the target cannot run them: the error is reported and `code` is the exit status.
+fn test_runner_for_target(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    short: bool,
+    no_run: bool,
+    first_file: []u8,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+    m_runner: &mut List(u8),
+    runner_opt: &mut ?[]u8,
+) Abort!?u8 {
+    let t = a.target ?? return Ok(None)
+    let tv = target_val(argv, t)
+    if settle.target_runner_for(env, first_file, tv, ds.alloc(), m_runner)? {
+        *runner_opt = Some(m_runner.as_slice())
+    } else if targets.parse_triple(tv).os == targets.WASI {
+        // The tests run under the WASI runtime `charmc run` uses.
+        if not no_run and not a.list { wasi_runner_line(env, ds.alloc(), m_runner)? }
+        if m_runner.len() > 0 { *runner_opt = Some(m_runner.as_slice()) }
+    } else if not no_run and not a.list {
+        return emulated_runner(env, a, short, tv, val(argv, t), ds, out, runner_opt)
+    }
+    Ok(None)
+}
+
+// The qemu-user runner for a target that is not this host (`runner_opt`); `Some(code)` when there is none.
+fn emulated_runner(
+    env: &Env,
+    a: &CliArgs,
+    short: bool,
+    tv: []u8,
+    raw: []u8,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+    runner_opt: &mut ?[]u8,
+) Abort!?u8 {
+    let emu = emulator_for(tv)
+    let bench_or_fuzz = is(a, "fuzz") or is(a, "bench")
+    if bench_or_fuzz and not target_runs_here(tv) and emu.len == 0 {
+        let m = ds.mark()
+        ds.push("cannot run `")?
+        ds.push(raw)?
+        ds.push(
+            if is(a, "fuzz") { "` fuzz targets on this host" } else { "` benchmarks on this host" },
+        )?
+        let msg = ds.since(m)
+        let id = ds.error("F0203", msg, None, diagnostics.EMPTY)?
+        let h = ds.text(
+            "fuzz and bench targets require the host architecture, qemu-user, or `[targets.\"TRIPLE\"].runner`",
+        )?
+        ds.set_help(id, h)
+        ds.render(short, &mut out.stderr)?
+        return Ok(Some(2))
+    }
+    if not bench_or_fuzz and not target_runs_here(tv) {
+        let m = ds.mark()
+        ds.push("`--target ")?
+        ds.push(tv)?
+        ds.push("` needs `--no-run` with `test`: its tests cannot run on this machine")?
+        let msg = ds.since(m)
+        return Ok(Some(usage_error(ds, msg, command(a), out)?))
+    }
+    if emu.len == 0 { return Ok(None) }
+    if link.which(env, emu) {
+        *runner_opt = Some(emu)
+        return Ok(None)
+    }
+    let m = ds.mark()
+    ds.push("cannot run `")?
+    ds.push(tv)?
+    ds.push("` programs on this host: `")?
+    ds.push(emu)?
+    ds.push("` is not on PATH")?
+    let msg = ds.since(m)
+    let h = ds.text(
+        "install qemu-user (for example `apt install qemu-user`), set `[targets.\"TRIPLE\"].runner`, or use `--no-run`",
+    )?
+    let id = ds.error("F0201", msg, None, diagnostics.EMPTY)?
+    ds.set_help(id, h)
+    ds.render(short, &mut out.stderr)?
+    Ok(Some(2))
+}
+
+// The `--variants` words into their specs and the links each one adds.
+fn parse_variants(
+    argv: &List([]u8),
+    a: &CliArgs,
+    specs: &mut List(testrun_variants.VariantSpec),
+    links: &mut List([]u8),
+) Abort!void {
+    for r in a.variant_list.as_slice() { testrun_variants.variant_specs(val(argv, r), specs)? }
+    for r in a.variant_list.as_slice() { testrun_variants.variant_links(val(argv, r), links)? }
+    Ok()
+}
+
+// The build options of `test`, `bench` and `fuzz` before the link arguments and search paths.
+fn test_build_options(argv: &List([]u8), a: &CliArgs) options.Options {
+    var opts = options.default_options()
+    opts.check_only = false
+    opts.debug = a.debug
+    opts.test_runner = true
+    opts.bench = is(a, "bench")
+    opts.fuzz = is(a, "fuzz")
+    flags_to_options(argv, a, &mut opts)
+    if a.target is Some(x) { opts.target = Some(target_val(argv, x)) }
+    if a.stdlib is Some(x) { opts.stdlib = Some(val(argv, x)) }
+    opts
+}
+
 pub fn cmd_test(
     env: &Env,
     argv: &List([]u8),
@@ -575,38 +713,13 @@ pub fn cmd_test(
     let no_run = a.no_run or is(a, "check")  // `check` of a library (one_member)
     defer var files = List([]u8).init(ds.alloc())
     defer var filters = List([]u8).init(ds.alloc())
-    for r in a.files.as_slice() {
-        let p = val(argv, r)
-        if is(a, "fuzz") and
-            not mem.ends_with(p, ".charmi") and
-            p != "std" and
-            not path_ops.is_dir(env, p) and
-            not path_ops.is_file(env, p) {
-            push_word(&mut filters, p)?
-        } else {
-            push_word(&mut files, p)?
-        }
-    }
-    // A workspace member's directory: `test DIR`.
-    if member is Some(d) { push_word(&mut files, d)? }
-    for r in a.filter_list.as_slice() { push_word(&mut filters, val(argv, r))? }
+    split_test_words(env, argv, a, member, &mut files, &mut filters)?
     defer var specs = List(testrun_variants.VariantSpec).init(ds.alloc())
     defer var vlinks = List([]u8).init(ds.alloc())
-    for r in a.variant_list.as_slice() { testrun_variants.variant_specs(val(argv, r), &mut specs)? }
-    for r in a.variant_list.as_slice() {
-        testrun_variants.variant_links(val(argv, r), &mut vlinks)?
-    }
+    parse_variants(argv, a, &mut specs, &mut vlinks)?
     defer var las = List([]u8).init(ds.alloc())
     for la in a.link_arg_list.as_slice() { push_word(&mut las, val(argv, la))? }
-    var opts = options.default_options()
-    opts.check_only = false
-    opts.debug = a.debug
-    opts.test_runner = true
-    opts.bench = is(a, "bench")
-    opts.fuzz = is(a, "fuzz")
-    flags_to_options(argv, a, &mut opts)
-    if a.target is Some(x) { opts.target = Some(target_val(argv, x)) }
-    if a.stdlib is Some(x) { opts.stdlib = Some(val(argv, x)) }
+    var opts = test_build_options(argv, a)
     opts.link_args = las.as_slice()
     defer var sps = List([]u8).init(ds.alloc())
     words_of(argv, &a.search_paths, &mut sps)?
@@ -614,68 +727,20 @@ pub fn cmd_test(
     let stdlib: ?[]u8 = match a.stdlib { Some(t) => Some(val(argv, t)), None => None }
     var runner_opt: ?[]u8 = None
     defer var m_runner = List(u8).init(ds.alloc())
-    if a.target is Some(t) {
-        let tv = target_val(argv, t)
-        let raw = val(argv, t)
-        let base_path: []u8 = if files.len() > 0 { *files.get(0)? } else { "." }
-        if settle.target_runner_for(env, base_path, tv, ds.alloc(), &mut m_runner)? {
-            runner_opt = Some(m_runner.as_slice())
-        } else if targets.parse_triple(tv).os == targets.WASI {
-            // The tests run under the WASI runtime `charmc run` uses.
-            if not no_run and not a.list { wasi_runner_line(env, ds.alloc(), &mut m_runner)? }
-            if m_runner.len() > 0 { runner_opt = Some(m_runner.as_slice()) }
-        } else if not no_run and not a.list {
-            let emu = emulator_for(tv)
-            if (is(a, "fuzz") or is(a, "bench")) and not target_runs_here(tv) and emu.len == 0 {
-                let m = ds.mark()
-                ds.push("cannot run `")?
-                ds.push(raw)?
-                ds.push(
-                    if is(a, "fuzz") {
-                        "` fuzz targets on this host"
-                    } else {
-                        "` benchmarks on this host"
-                    },
-                )?
-                let msg = ds.since(m)
-                let id = ds.error("F0203", msg, None, diagnostics.EMPTY)?
-                let h = ds.text(
-                    "fuzz and bench targets require the host architecture, qemu-user, or `[targets.\"TRIPLE\"].runner`",
-                )?
-                ds.set_help(id, h)
-                ds.render(short, &mut out.stderr)?
-                return Ok(2)
-            }
-            if not is(a, "fuzz") and not is(a, "bench") and not target_runs_here(tv) {
-                let m = ds.mark()
-                ds.push("`--target ")?
-                ds.push(tv)?
-                ds.push("` needs `--no-run` with `test`: its tests cannot run on this machine")?
-                let msg = ds.since(m)
-                return usage_error(ds, msg, command(a), out)
-            }
-            if emu.len > 0 {
-                if link.which(env, emu) {
-                    runner_opt = Some(emu)
-                } else {
-                    let m = ds.mark()
-                    ds.push("cannot run `")?
-                    ds.push(tv)?
-                    ds.push("` programs on this host: `")?
-                    ds.push(emu)?
-                    ds.push("` is not on PATH")?
-                    let msg = ds.since(m)
-                    let h = ds.text(
-                        "install qemu-user (for example `apt install qemu-user`), set `[targets.\"TRIPLE\"].runner`, or use `--no-run`",
-                    )?
-                    let id = ds.error("F0201", msg, None, diagnostics.EMPTY)?
-                    ds.set_help(id, h)
-                    ds.render(short, &mut out.stderr)?
-                    return Ok(2)
-                }
-            }
-        }
-    }
+    let base: []u8 = if files.len() > 0 { *files.get(0)? } else { "." }
+    let stopped = test_runner_for_target(
+        env,
+        argv,
+        a,
+        short,
+        no_run,
+        base,
+        ds,
+        out,
+        &mut m_runner,
+        &mut runner_opt,
+    )?
+    if stopped is Some(code) { return Ok(code) }
     let compare = match a.bench_compare { Some(x) => Some(val(argv, x)), None => None }
     defer var baseline = List(u8).init(ds.alloc())
     if compare is Some(name) and
@@ -689,6 +754,7 @@ pub fn cmd_test(
         no_run: no_run,
         list: a.list,
         fail_fast: a.fail_fast,
+        update_snapshots: a.update_snapshots,
         shuffle: shuffle_seed(env, a),
         sim: sim_seed(env, argv, a),
         sim_files: files.as_slice(),
@@ -715,6 +781,7 @@ pub fn cmd_test(
         fuzz_corpus: None,
         fuzz_jobs: if is(a, "fuzz") and a.jobs_auto { member_jobs(env, a) } else { a.jobs },
         runner: runner_opt,
+        cwd: None,
     }
     defer var hint = List(u8).init(ds.alloc())
     let _ = usage_hint(command(a), &mut hint)?

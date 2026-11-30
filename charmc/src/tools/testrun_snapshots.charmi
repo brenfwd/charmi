@@ -1,0 +1,187 @@
+// testrun_snapshots: snapshots of `charmc test` (std.testing.snapshot, decision snapshots).
+//
+// A test's `testing.expect_snapshot("name", text)` sends `snap PATH TEXT` (both hexadecimal) on its
+// verdict pipe.  After the test's process ends, charmc compares each text with its file: a missing
+// or different one fails the test with the first differing line, and under `--update-snapshots` it
+// writes the file instead and prints `updated PATH`.
+import std.collections.List
+import std.env.Env
+import std.mem
+
+import diagnostics.Abort
+
+const SNAP: []u8 = "snap "
+// The longest line a failure quotes, in bytes.
+const LINE_CAP: usize = 80
+const UPDATE_HINT: []u8 = "; run `charmi test --update-snapshots` to accept the new text"
+
+/// Checks the snapshots of the `snap PATH TEXT` lines of `records`: true when every one matches its
+/// file (or, with `update`, was written; `updated PATH` lines go to `log`); otherwise the failures,
+/// one per line, are appended to `msg`.
+pub fn compare(
+    env: &Env,
+    records: []u8,
+    update: bool,
+    msg: &mut List(u8),
+    log: &mut List(u8),
+) Abort!bool {
+    var ok = true
+    var rest = records
+    defer var path = List(u8).init(log.alloc)
+    defer var data = List(u8).init(log.alloc)
+    defer var file = List(u8).init(log.alloc)
+    while rest.len > 0 {
+        let end = mem.index_of(rest, 10) ?? rest.len
+        let line = rest.slice(0, end) ?? ""
+        rest = rest.slice(end +% 1, rest.len) ?? ""
+        if not mem.starts_with(line, SNAP) { continue }
+        let fields = line.slice(SNAP.len, line.len) ?? ""
+        let sp = mem.index_of(fields, 32) ?? continue
+        path.clear()
+        data.clear()
+        file.clear()
+        if not unhex(fields.slice(0, sp) ?? "", &mut path)? { continue }
+        if not unhex(fields.slice(sp +% 1, fields.len) ?? "", &mut data)? { continue }
+        let p = path.as_slice()
+        let found = env.fs().read_into(p, &mut file) is Ok(_)
+        if found and file.as_slice() == data.as_slice() { continue }
+        if update {
+            if mem.last_index_of(p, 47) is Some(slash) {
+                _ = env.fs().create_dir_all(p.slice(0, slash) ?? "")
+            }
+            if env.fs().write_file(p, data.as_slice()) is Ok(_) {
+                log.extend_from_slice("updated ")?
+                log.extend_from_slice(p)?
+                log.push(10)?
+                continue
+            }
+        }
+        if not ok { msg.push(10)? }
+        ok = false
+        describe(p, if found { Some(file.as_slice()) } else { None }, data.as_slice(), msg)?
+    }
+    Ok(ok)
+}
+
+/// ``snapshot `NAME` differs at line N: expected `E`, actual `A` (PATH); run ...``, or ``is not
+/// recorded yet``; NAME is the file name without `.snap`.
+fn describe(path: []u8, old: ?[]u8, new: []u8, msg: &mut List(u8)) Abort!void {
+    let base = match mem.last_index_of(path, 47) {
+        Some(k) => path.slice(k +% 1, path.len) ?? path,
+        None => path,
+    }
+    let name = if mem.ends_with(base, ".snap") {
+        base.slice(0, base.len -% 5) ?? base
+    } else {
+        base
+    }
+    msg.extend_from_slice("snapshot `")?
+    msg.extend_from_slice(name)?
+    msg.extend_from_slice("` ")?
+    match old {
+        None => msg.extend_from_slice("is not recorded yet")?,
+        Some(o) => {
+            let (line, a, b) = first_difference(o, new)
+            msg.extend_from_slice("differs at line ")?
+            push_dec(msg, line)?
+            msg.extend_from_slice(": expected `")?
+            push_line(msg, o, a)?
+            msg.extend_from_slice("`, actual `")?
+            push_line(msg, new, b)?
+            msg.push(96)?
+        },
+    }
+    msg.extend_from_slice(" (")?
+    msg.extend_from_slice(path)?
+    msg.push(41)?
+    msg.extend_from_slice(UPDATE_HINT)?
+    Ok()
+}
+
+/// The 1-based line of the first byte where `a` and `b` differ, and where that line starts in each.
+fn first_difference(a: []u8, b: []u8) (u64, usize, usize) {
+    var line: u64 = 1
+    var start: usize = 0
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        let x = a[i]
+        if x != *(b.get(i) ?? break) { break }
+        i +%= 1
+        if x == 10 {
+            line +%= 1
+            start = i
+        }
+    }
+    (line, start, start)
+}
+
+/// The line of `s` that starts at `at`, cut at LINE_CAP bytes (`...` marks a cut).
+fn push_line(msg: &mut List(u8), s: []u8, at: usize) Abort!void {
+    let rest = s.slice(at, s.len) ?? ""
+    let end = mem.index_of(rest, 10) ?? rest.len
+    if end > LINE_CAP {
+        msg.extend_from_slice(rest.slice(0, LINE_CAP) ?? "")?
+        msg.extend_from_slice("...")?
+    } else {
+        msg.extend_from_slice(rest.slice(0, end) ?? "")?
+    }
+    Ok()
+}
+
+fn push_dec(msg: &mut List(u8), n: u64) Abort!void {
+    var digits: [20]u8 = [0u8] ** 20
+    var k: usize = 0
+    var v = n
+    while k < 20 {
+        digits[k] = b'0' +% (v % 10).truncate(u8)
+        k +%= 1
+        v = v / 10
+        if v == 0 { break }
+    }
+    while k > 0 {
+        k -%= 1
+        msg.push(digits[k])?
+    }
+    Ok()
+}
+
+fn nibble(c: u8) ?u8 {
+    if c >= b'0' and c <= b'9' { return Some(c - b'0') }
+    if c >= b'a' and c <= b'f' { return Some(c - b'a' + 10) }
+    None
+}
+
+/// `s` (lower-case hexadecimal) decoded onto `out`; false when it is not.
+fn unhex(s: []u8, out: &mut List(u8)) Abort!bool {
+    if s.len % 2 != 0 { return Ok(false) }
+    var i: usize = 0
+    while i +% 1 < s.len {
+        let hi = nibble(*(s.get(i) ?? return Ok(false))) ?? return Ok(false)
+        let lo = nibble(*(s.get(i +% 1) ?? return Ok(false))) ?? return Ok(false)
+        out.push((hi << 4) | lo)?
+        i +%= 2
+    }
+    Ok(true)
+}
+
+test "first_difference: the line and where it starts" (alloc: Allocator) {
+    testing.expect(first_difference("a\nbc\n", "a\nbd\n") == (2, 2, 2))?
+    testing.expect(first_difference("a", "ab") == (1, 0, 0))?
+    defer var msg = List(u8).init(alloc)
+    describe("s/snapshots/m/home page.snap", Some("x\ny\n"), "x\nz\n", &mut msg)?
+    testing.expect(
+        msg.as_slice() ==
+            "snapshot `home page` differs at line 2: expected `y`, actual `z` (s/snapshots/m/home page.snap); run `charmi test --update-snapshots` to accept the new text",
+    )?
+}
+
+test "unhex" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(unhex("68690a", &mut out)?)?
+    testing.expect(out.as_slice() == "hi\n")?
+    testing.expect(not unhex("6", &mut out)?)?
+    testing.expect(not unhex("zz", &mut out)?)?
+}
+
+import std.mem.Allocator
+import std.testing

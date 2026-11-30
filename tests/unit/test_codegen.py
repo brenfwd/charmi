@@ -338,3 +338,36 @@ class LifetimeMarkerTests(CodegenTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+FLOAT_MAC = """
+import std.math.float
+@export("mac32") pub fn mac32(x: f32, y: f32, z: f32) f32 { x * y + z }
+@export("mac64") pub fn mac64(x: f64, y: f64, z: f64) f64 { x * y + z }
+const V = Vector(4, f32)
+@export("macv") pub fn macv(x: f32, y: f32, z: f32) f32 {
+    let v = V.from_array([x, y, x, y]) * V.splat(y) + V.splat(z)
+    v[0] + v[3]
+}
+@export("fused") pub fn fused(x: f64, y: f64, z: f64) f64 { float.fma(x, y, z) }
+pub fn main(env: Env) !void { env.finish() }
+"""
+
+
+class StrictFloatTests(CodegenTestCase):
+    """Float arithmetic is strict IEEE: no fmuladd, no fast-math flags; `fma` is the only fusion."""
+
+    def test_o2_mul_add_is_never_fused(self):
+        src = os.path.join(self.tmp, "mac.charmi")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(FLOAT_MAC)
+        ll = os.path.join(self.tmp, "mac.ll")
+        proc = run_cli(["build", src, "-O2", "-o", os.path.join(self.tmp, "mac"), "--emit-llvm=" + ll,
+                        "--error-format=short"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(ll, encoding="utf-8") as f:
+            ir = f.read()
+        self.assertNotIn("fmuladd", ir)
+        self.assertNotRegex(ir, r"\b(fast|contract|reassoc|nnan|ninf|nsz|arcp|afn)\b")
+        self.assertRegex(ir, r"\bfmul\b")
+        self.assertEqual(len(re.findall(r"llvm\.fma\.f64", ir)) > 0, True)  # only the explicit fma

@@ -22,6 +22,8 @@ import sema.control.mk_deref
 import sema.control.tuple_elem
 import sema.control.txt
 import sema.control_support.FOR_HIDDEN
+import sema.control_support.FOR_INDEX
+import sema.control_support.mk_block_n
 import sema.control_support.ForKind
 import sema.control_support.ForMode
 import sema.control_support.ForShape
@@ -583,20 +585,6 @@ pub fn check_for_protocol(
         }
         try_not_fallible(ck, tk, what)?
     }
-    if is_enumerate {
-        let mk = vectors.buf_mark(ck)
-        say(ck, "`enumerate()` on an iterator (`")?
-        say_ty(ck, ty)?
-        say(ck, "`) is not supported in v1")?
-        let msg = vectors.buf_take_from(ck, mk)
-        let label = txt(ck, "an iterator, not an array or slice")?
-        let mk3 = vectors.buf_mark(ck)
-        say(ck, "count the elements yourself: `var i: usize = 0` before the loop, `i += 1` in it ")?
-        say(ck, "(decisions D-244)")?
-        let help = vectors.buf_take_from(ck, mk3)
-        error(ck, "T0001", msg, hsp, label, help)?
-        return Ok(Some(failed_for(ck, bc, e, f)?))
-    }
     let is_iter = match kind {
         ProtoKind.Iter | ProtoKind.TryIter => true,
         _ => false,
@@ -682,6 +670,7 @@ pub fn check_for_protocol(
     push_scope(ck, bc)?
     let hidden = trycoalesce.new_local(ck, bc, FOR_HIDDEN, ty, true, hsp)?
     define_hidden(ck, bc, hidden)?
+    let index = enumerate_counter(ck, bc, is_enumerate, hsp)?
     var call = mk_ast_hidden_next_call(&mut ck.ast, hsp)?
     if is_fallible and f.try_kw is Some(tk) {
         // `for try`: each step is `try it.next()`, so an `Err` returns from the
@@ -696,26 +685,17 @@ pub fn check_for_protocol(
     }
     push_scope(ck, bc)?
     let p = f.pattern
-    var pat = mk_pat_wild_err(&mut ck.hir, p_span)?
-    if has_or_pattern(&mut ck.ast, p) {
-        let msg = txt(ck, "`|` patterns in `for` are not supported yet")?
-        let label = txt(ck, "not supported yet")?
-        let help = txt(ck, "match on the element in the loop body (decisions D-068)")?
-        error(ck, "I0002", msg, p_span, label, help)?
-        pattern.bind_error_names(ck, bc, p)?
-    } else {
-        let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
-        pat = pattern.check_pat(ck, bc, p, elem, ForMode.Value)?
-        let _ = pattern.end_pattern(ck, &mut bc.pats, saved)?
-        check_irrefutable(ck, p, pat, elem, "`for`")?
-    }
+    let (pat, index_pat) = protocol_pattern(ck, bc, p, p_span, elem, is_enumerate)?
     set_for_pattern(&mut ck.hir, node, pat, None)
     let h8_108 = loop_ctx(node, false, None, block_defers_len(&mut bc.exits))
     bc.exits.loops.push(h8_108)?
     let h8_109 = Some(void_t())
-    let body = closures.check_block(ck, bc, f.body.i, h8_109, None, None)?
+    var body = closures.check_block(ck, bc, f.body.i, h8_109, None, None)?
     _ = pop_loop(&mut bc.exits)
     let sp = e_span
+    if (index, index_pat) is (Some(il), Some(ip)) {
+        body = enumerate_round(ck, il, ip, body, body_span, body_end)?
+    }
     var arms = List(trycoalesce.Arm).init(ck.ds.alloc())
     let r = protocol_arms(
         ck,
@@ -752,7 +732,21 @@ pub fn check_for_protocol(
         set_for_close(&mut ck.hir, node, st)
     }
     bc.scopes.current = saved_scope
-    Ok(Some(node))
+    let il = index ?? return Ok(Some(node))
+    // `for (i, x) in it.enumerate()`: `{ let index = 0; for ... }`.
+    let ut = usize_t()
+    let zero = casts.mk_int(ck, ut, hsp, 0)?
+    let init = trycoalesce.mk_let_bind(&mut ck.hir, hsp, ut, il, zero)?
+    set_for_via(ck, node, "next")?
+    let wrapped = trycoalesce.mk_block(
+        &mut ck.hir,
+        loop_ty,
+        e_span,
+        Some(init),
+        Some(node),
+        body_end,
+    )?
+    Ok(Some(wrapped))
 }
 
 pub fn protocol_arms(
@@ -1037,37 +1031,9 @@ pub fn finish_for(
         error(ck, "I0002", msg, p_span, label, help)?
         pattern.bind_error_names(ck, bc, p)?
     } else if is_enumerate {
-        let pair = match node_kind(ck, p) {
-            Some(Kind.TuplePat(tp)) => if tp.elems.len == 2 { Some(tp) } else { None },
-            _ => None,
-        }
-        match pair {
-            Some(tp) => {
-                let p0 = range_at(&mut ck.ast, tp.elems, 0)
-                let p1 = range_at(&mut ck.ast, tp.elems, 1)
-                let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
-                let h8_121 = usize_t()
-                let ip = pattern.check_pat(ck, bc, p0, h8_121, ForMode.Value)?
-                pat = pattern.check_pat(ck, bc, p1, elem, mode)?
-                let _ = pattern.end_pattern(ck, &mut bc.pats, saved)?
-                let ut = usize_t()
-                check_irrefutable(ck, p0, ip, ut, "`for`")?
-                check_irrefutable(ck, p1, pat, elem, "`for`")?
-                index_pat = Some(ip)
-            },
-            None => {
-                let msg = txt(
-                    ck,
-                    "the pattern of a `for` loop over `enumerate()` must be a pair `(i, x)`",
-                )?
-                let label = txt(ck, "expected `(index, element)`")?
-                let help = txt(
-                    ck,
-                    "write `for (i, x) in xs.enumerate()`; `i` is the `usize` index (decisions D-080)",
-                )?
-                error(ck, "T0201", msg, p_span, label, help)?
-                pattern.bind_error_names(ck, bc, p)?
-            },
+        if enumerate_pats(ck, bc, p, elem, mode)? is Some((ip, ep)) {
+            index_pat = Some(ip)
+            pat = ep
         }
     } else {
         let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
@@ -1084,4 +1050,119 @@ pub fn finish_for(
     bc.scopes.current = saved_scope
     set_loop_body(&mut ck.hir, node, body)
     Ok(node)
+}
+
+/// The `(index, element)` patterns of a `for` over `enumerate()`, checked
+/// against `usize` and `elem`; None after a T0201 (not a pair).
+fn enumerate_pats(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: ast.NodeId,
+    elem: TypeId,
+    mode: ForMode,
+) Abort!?(HPatId, HPatId) {
+    let pair = match node_kind(ck, p) {
+        Some(Kind.TuplePat(tp)) => if tp.elems.len == 2 { Some(tp) } else { None },
+        _ => None,
+    }
+    let tp = pair ?? {
+        let msg = txt(ck, "the pattern of a `for` loop over `enumerate()` must be a pair `(i, x)`")?
+        let label = txt(ck, "expected `(index, element)`")?
+        let help = txt(
+            ck,
+            "write `for (i, x) in xs.enumerate()`; `i` is the `usize` index (decisions D-080)",
+        )?
+        error(ck, "T0201", msg, expr.node_span(ck, p), label, help)?
+        pattern.bind_error_names(ck, bc, p)?
+        return Ok(None)
+    }
+    let index_ast = range_at(&mut ck.ast, tp.elems, 0)
+    let elem_ast = range_at(&mut ck.ast, tp.elems, 1)
+    let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
+    let ip = pattern.check_pat(ck, bc, index_ast, usize_t(), ForMode.Value)?
+    let ep = pattern.check_pat(ck, bc, elem_ast, elem, mode)?
+    let _ = pattern.end_pattern(ck, &mut bc.pats, saved)?
+    check_irrefutable(ck, index_ast, ip, usize_t(), "`for`")?
+    check_irrefutable(ck, elem_ast, ep, elem, "`for`")?
+    Ok(Some((ip, ep)))
+}
+
+/// `for (i, x) in it.enumerate()` over an iterator: the counter `index`
+/// (0 before the loop) is bound to `ip` and stepped before each round's
+/// `body`, so the loop stays the iterator protocol's (decisions D-244).
+fn enumerate_round(
+    ck: &mut Checker,
+    index: LocalId,
+    ip: HPatId,
+    body: HId,
+    sp: Span,
+    end: Span,
+) Abort!HId {
+    let ut = usize_t()
+    let cur = trycoalesce.mk_local_ref(ck, ut, sp, index)?
+    let bind = stmts.mk_let(ck, sp, ip, cur)?
+    let lhs = trycoalesce.mk_local_ref(ck, ut, sp, index)?
+    let old = trycoalesce.mk_local_ref(ck, ut, sp, index)?
+    let one = casts.mk_int(ck, ut, sp, 1)?
+    let next = methods.mk_binary(ck, ut, sp, "add_wrap", old, one, sp)?
+    let step = vectors.mk_assign(&mut ck.hir, sp, lhs, next, false)?
+    let run = stmts.mk_expr_stmt(ck, sp, body)?
+    mk_block_n(&mut ck.hir, void_t(), sp, &[bind, step, run], None, end)
+}
+
+/// The counter local of `for (i, x) in it.enumerate()` (None: no `enumerate`).
+fn enumerate_counter(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    is_enumerate: bool,
+    sp: Span,
+) Abort!?LocalId {
+    if not is_enumerate { return Ok(None) }
+    Ok(Some(trycoalesce.new_local(ck, bc, FOR_INDEX, usize_t(), true, sp)?))
+}
+
+/// `{ let index = 0; for ... }`: the loop `node` with its counter set first.
+fn enumerate_loop(
+    ck: &mut Checker,
+    index: LocalId,
+    node: HId,
+    ty: TypeId,
+    sp: Span,
+    end: Span,
+) Abort!HId {
+    let ut = usize_t()
+    let zero = casts.mk_int(ck, ut, sp, 0)?
+    let init = trycoalesce.mk_let_bind(&mut ck.hir, sp, ut, index, zero)?
+    set_for_via(ck, node, "next")?
+    trycoalesce.mk_block(&mut ck.hir, ty, sp, Some(init), Some(node), end)
+}
+
+/// The element pattern of an iterator `for` (and the index pattern of
+/// `enumerate()`), checked against `elem`.
+fn protocol_pattern(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: ast.NodeId,
+    p_span: Span,
+    elem: TypeId,
+    is_enumerate: bool,
+) Abort!(HPatId, ?HPatId) {
+    if has_or_pattern(&mut ck.ast, p) {
+        let msg = txt(ck, "`|` patterns in `for` are not supported yet")?
+        let label = txt(ck, "not supported yet")?
+        let help = txt(ck, "match on the element in the loop body (decisions D-068)")?
+        error(ck, "I0002", msg, p_span, label, help)?
+        pattern.bind_error_names(ck, bc, p)?
+        return Ok((mk_pat_wild_err(&mut ck.hir, p_span)?, None))
+    }
+    if is_enumerate {
+        let (ip, ep) = enumerate_pats(ck, bc, p, elem, ForMode.Value)?
+            ?? return Ok((mk_pat_wild_err(&mut ck.hir, p_span)?, None))
+        return Ok((ep, Some(ip)))
+    }
+    let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
+    let pat = pattern.check_pat(ck, bc, p, elem, ForMode.Value)?
+    let _ = pattern.end_pattern(ck, &mut bc.pats, saved)?
+    check_irrefutable(ck, p, pat, elem, "`for`")?
+    Ok((pat, None))
 }
