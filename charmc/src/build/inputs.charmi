@@ -30,6 +30,7 @@ import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Text
+import diagnostics.counters
 import diagnostics.oom
 import diagnostics.render
 import std.collections.List
@@ -872,6 +873,63 @@ pub fn embed_answer(ok: bool, what: []u8, out: &mut List(u8)) Abort!void {
     put(out, what)
 }
 
+/// The stat facts that say a file is unchanged since it was hashed: device, inode, size, mtime and ctime (5 u64s,
+/// little-endian); false when it cannot be stat'ed.
+pub fn stat_key(path: []u8, out: &mut List(u8)) Abort!bool {
+    let s = sys.stat_ids(path, false) ?? return Ok(false)
+    for n in [s.dev, s.ino, s.size, s.mtime_ns.truncate(u64), s.ctime_ns.truncate(u64)] {
+        for k in 0u64..8 { oom(out.push((n >> (k *% 8)).truncate(u8)))? }
+    }
+    Ok(true)
+}
+
+/// The size in a `stat_key`.
+pub fn stat_key_size(key: []u8) u64 {
+    var n: u64 = 0
+    for k in 0usize..8 { n |= (*(key.get(STAT_SIZE_AT +% k) ?? &0u8) as u64) << ((k as u64) *% 8) }
+    n
+}
+
+const STAT_SIZE_AT: usize = 16
+
+/// Appends the sha256 (hex) of `data`, the bytes of the file at `real`: hashed once per process while the file's
+/// stat holds (`CtCache.sum`), counted in `ct_hashes`.
+pub fn content_sha(ds: &mut Diagnostics, real: []u8, data: []u8, out: &mut List(u8)) Abort!void {
+    defer var key = List(u8).init(ds.alloc())
+    oom(key.extend_from_slice(real))?
+    oom(key.push(0))?
+    let known = stat_key(real, &mut key)?
+    if known and ds.ct.sum(key.as_slice()) is Some(hex) { return oom(out.extend_from_slice(hex)) }
+    let at = out.len()
+    oom(numfmt.push_hex_bytes(out, hash.sha256(data).as_bytes()))?
+    ds.count(counters.CT_HASHES)
+    if known { oom(ds.ct.add_sum(key.as_slice(), out.as_slice().slice(at, out.len()) ?? ""))? }
+    Ok()
+}
+
+/// What an embedded file's bytes say about the logged compile's anchors (`embed_pins`): unknown (no log was on).
+pub const PINS_UNKNOWN: u8 = 2
+
+/// Whether `data` names an anchor of the logged compile (`note_content`): 1 or 0, `PINS_UNKNOWN` with no log.
+pub fn embed_pins(ds: &Diagnostics, data: []u8) u8 {
+    if not ds.logging() { return PINS_UNKNOWN }
+    if buildcache.mentions(ds.log_anchors(), data) { 1 } else { 0 }
+}
+
+/// `note_embed` of a file sema's C calls read whole, known unchanged without reading it (its stat held): `hex`, its
+/// sha256, is the answer, and `pins` (`embed_pins`, not unknown) says whether it pins the compile.
+pub fn note_embed_known(ds: &mut Diagnostics, real: []u8, hex: []u8, pins: u8) Abort!void {
+    if not ds.logging() { return Ok() }
+    defer var arg = List(u8).init(ds.alloc())
+    put(&mut arg, "s")?
+    render.add_u64(&mut arg, embed.EMBED_LIMIT)?
+    put(&mut arg, "\x00")?
+    put(&mut arg, real)?
+    ds.log_note(OP_EMBED, &arg, hex)
+    if pins == 1 { ds.log_pin() }
+    Ok()
+}
+
 /// Records whole question `embed`: (`s` or `e` (the reader: sema's C calls
 /// or the driver's std.fs), the limit, NUL, the real path; the answer).
 pub fn note_embed(
@@ -889,7 +947,7 @@ pub fn note_embed(
     render.add_u64(&mut arg, limit)?
     put(&mut arg, "\x00")?
     put(&mut arg, real)?
-    embed_answer(ok, what, &mut a)?
+    if ok { content_sha(ds, real, what, &mut a)? } else { embed_answer(ok, what, &mut a)? }
     ds.log_note(OP_EMBED, &arg, &a)
     if ok { note_content(ds, what) }
     Ok()

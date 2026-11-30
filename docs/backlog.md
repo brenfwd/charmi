@@ -82,7 +82,7 @@ Lean output
 30. **Gpa 64-byte header per block** (M, Opus): a 16-byte block takes a 128-byte stride; a slab with one live block is never returned.
 31. **RELR (`-z pack-relative-relocs`)** (S, Sonnet): a static-PIE linking libcrypto carries ~23,300 `RELATIVE` relocs (~560 KB of 6.5 MB); the entry already applies RELR; check the in-process lld takes the flag.
 32. **RELRO before init-array** (S, Opus): `mprotect` in the self-relocation entry as machine code; nothing registers init-array callbacks today.
-33. **Idle fiber wakeups** (M, Opus): a fiber cannot wait on a socket and an `Inbox` at once, so each connection fiber wakes every 50 ms (an idle 50-player server: 1,000 wakeups/s); needs multi-source wait.
+33. **Idle fiber wakeups** (M, Opus): a fiber cannot wait on a socket and a `Channel` at once, so each connection fiber wakes every 50 ms (an idle 50-player server: 1,000 wakeups/s); needs multi-source wait.
 
 Platform and tooling
 34. **macOS, unverified without a Mac** (S, Sonnet, needs `ssh machost`): rerun tools/target_smoke.sh and record the results (case-exact lookup, libclang.dylib vs bindings 18.1.1, SDK zlib.h, 29_env_io cross probe); find how a macOS header reached the `aarch64-linux-gnu.2.35` spawn probe (rerun with `CHARMI_NO_CACHE=1`, print `cheaders.preprocessor_commands`); `charmc bindgen /usr/include/X.h` mapping to the SDK; a `// run-hosts:` filter in tests/unit/test_cross.py in place of CROSS_SKIP; AArch64 static-PIE ASLR on a real kernel (`tests/run/static_pie_aslr.charmi addr` twice); `charmi watch` on macOS: `proc_listchildpids` in `sys.child_pids` (a cancelled `run`'s program keeps running) and native FSEvents / kqueue notifications (measure first).
@@ -182,6 +182,16 @@ Platform and tooling
   `env.stdout()`; a `help` naming the `Env` accessor would fix it.
 - **`./x remote try <<EOF`** compiles an empty module (T0501 for `run`, "no tests found" and exit 0 for `test`):
   stdin does not reach the remote host.
+## Ergonomics review of magic-tests (2026-11-24)
+
+Fixed in the lane: `env: &Env` among fixtures (L0001 on a fixture's `?` path; the `Env`'s release now comes first),
+`charmi test --update-snapshots` spelled as the docs spell it, imports in the fixture snippet of docs/std/05-tests.md.
+Recorded (outside the lane's files, time box reached):
+- **`./x remote try test` on stdin hides compile errors**: a program that does not parse printed `no tests found
+  ... ok` with exit 0 (locally: S0001).  `try test` should fail on a compile error and warn on 0 tests.
+- **`pub struct X { .. }` / `impl`** get the generic S0001 "expected an item"; help should say `const X = struct { .. }`.
+- **`@compile_error_at` notes leak the library frame** ("reported by @compile_error_at in std.testing.fixture(T =
+  Plain) at std/testing.charmi:..."): the C0005 of a non-fixture parameter is at the right token, the note is noise.
 ## std.db.orm after std-orm-1 (2026-11-24; decision std-orm, docs/ergonomics-orm.md)
 
 - **`query_as(Row) { .. }`** (S, Sonnet; macros): a method macro cannot take a plain argument and a trailing brace

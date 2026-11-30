@@ -49,6 +49,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -168,20 +169,25 @@ CMAKE_FLAGS = COMMON_FLAGS + LIBC_FLAGS + BUILTINS_FLAGS
 LIBC_CFLAGS = "-nostdlibinc -DSCUDO_DISABLE_TBI " + " ".join(ob.size_flags())
 BUILTINS_CFLAGS = "-nostdlibinc " + " ".join(ob.SECTION_FLAGS)
 
+def zig_env_field(out: str, name: str) -> str | None:
+    """The string field ``name`` of `zig env` output: JSON before zig 0.15, ZON (`.name = "...",`) after."""
+    if out.lstrip().startswith("{"):
+        value = json.loads(out).get(name)
+        return None if value is None else str(value)
+    m = re.search(r'^\s*\.' + re.escape(name) + r' = ("(?:[^"\\]|\\.)*"),', out, re.M)
+    return None if m is None else json.loads(m.group(1))
+
+
 def zig_lib_dir() -> tuple[str, str]:
     """(zig's lib directory, zig's version) from `zig env`."""
     zig = shutil.which("zig")
     if zig is None:
         sys.exit("llvm_libc_build: zig not found; the build takes the Linux kernel headers from zig's lib directory")
     out = subprocess.run([zig, "env"], capture_output=True, text=True, check=True).stdout
-    if out.lstrip().startswith("{"):  # zig before 0.15 prints JSON
-        env = json.loads(out)
-        return str(env["lib_dir"]), str(env["version"])
-    # later zig prints ZON: `.lib_dir = "...",`
-    fields = dict(re.findall(r'^\s*\.(lib_dir|version) = "([^"]*)",', out, re.M))
-    if len(fields) != 2:
+    lib, version = zig_env_field(out, "lib_dir"), zig_env_field(out, "version")
+    if lib is None or version is None:
         sys.exit("llvm_libc_build: cannot read lib_dir and version from `zig env`")
-    return fields["lib_dir"], fields["version"]
+    return lib, version
 
 
 def kernel_headers(arch: str, dest: str) -> None:
@@ -193,6 +199,18 @@ def kernel_headers(arch: str, dest: str) -> None:
     for d in KERNEL_DIRS:
         shutil.copytree(os.path.join(base, "any-linux-any", d), os.path.join(dest, d), **copy)
     shutil.copytree(os.path.join(base, ZIG_ASM_DIR[arch], "asm"), os.path.join(dest, "asm"), **copy)
+
+
+def elf_archiver_flags() -> list[str]:
+    """llvm-ar and llvm-ranlib for a cross build off Linux: macOS's ar writes no ELF symbol table and refuses an
+    empty archive (LLVM-libc's libpthread.a has no members).  From the PATH, else Homebrew's llvm."""
+    flags = []
+    for var, name in (("CMAKE_AR", "llvm-ar"), ("CMAKE_RANLIB", "llvm-ranlib")):
+        found = shutil.which(name) or shutil.which(name, path="/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin")
+        if found is None:
+            sys.exit(f"llvm_libc_build: {name} not found (a cross build off Linux needs LLVM's archiver)")
+        flags.append(f"-D{var}={found}")
+    return flags
 
 
 def entry_patches(entry: str) -> list[str]:
@@ -421,6 +439,10 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, source: str | Non
             "-DCMAKE_MAKE_PROGRAM=" + tool("ninja"), "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
             "-DCMAKE_C_COMPILER_TARGET=" + triple, "-DCMAKE_CXX_COMPILER_TARGET=" + triple,
             "-DCMAKE_ASM_COMPILER_TARGET=" + triple, "-DLLVM_DEFAULT_TARGET_TRIPLE=" + triple]
+    if platform.system() != "Linux":
+        # A cross build from macOS names the target system: compiler-rt otherwise takes the host's (Darwin)
+        # architecture lists, where scudo has no aarch64.  A Linux host leaves it to cmake, as it always has.
+        base += ["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=" + arch] + elf_archiver_flags()
     base += list(COMMON_FLAGS)
     libc_build = os.path.join(build_dir, "libc")
     libc_install = os.path.join(build_dir, "install")

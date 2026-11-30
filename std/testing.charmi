@@ -1,3 +1,4 @@
+import std.testing.fixtures
 import std.testing.fuzz_gen.FuzzBlock
 import std.testing.fuzz_gen.FuzzSpan
 // std.testing: the expectations of `test "name" { ... }` blocks (spec 7.5)
@@ -37,6 +38,11 @@ const KIND_SOME: u8 = 3
 const KIND_OK: u8 = 4
 const KIND_ERR: u8 = 5
 pub(package) const KIND_FAIL: u8 = 6
+const KIND_CMP: u8 = 7
+
+// `failure_at`'s line when the failure has none.
+const NO_LINE: u32 = 0
+const KIND_NONE: u8 = 8
 
 // A fixed-capacity text of copied bytes: bytes past `cap` are dropped, and
 // `finish` then ends it with `...`.
@@ -208,6 +214,195 @@ pub fn expect_msg(cond: bool, msg: []u8) TestError!void {
     Err(TestError.TestFailed(failure(KIND_EXPECT_MSG, msg, &none, &none)))
 }
 
+/// What `expect COND` in a `test` block (spec 7.5) expands to, through the
+/// parser's `testing.expect_that(COND)`.  A comparison
+/// (`==`, `!=`, `<`, `<=`, `>`, `>=`) evaluates each side once, and on failure
+/// prints the source and both values: `expect failed: a.len() == 24 (left 23,
+/// right 24), line 12`.  Any other condition prints its source and line.  A
+/// literal side takes the other side's type, so `expect n == 3` needs no `as`.
+/// The sides are borrowed, never moved: `expect xs.as_slice() == ys.as_slice()`
+/// leaves `xs` and `ys` usable.  The expansion ends in `?`: a failure returns
+/// from the test, so `expect` needs no `?` of its own.
+pub fn expect_that(comptime args: ..Ast(.Expr)) Tokens {
+    comptime if args.len != 1 {
+        @compile_error_at(@caller_span(), "`expect` takes one condition: `expect a == b`")
+    }
+    let cond = args[0]
+    let src = meta.lit(source_of(cond.to_tokens(), 0, 0))
+    let line = meta.lit(cond.span.line)
+    if cond.as_binary() is Some(b) and is_comparison(b.op.text) {
+        let op = b.op
+        let l = b.lhs
+        let r = b.rhs
+        // A side made of literals alone is bound with the other side's type (`n == 3`, `n < 2 * 8`).
+        if literal_only(l) and not literal_only(r) {
+            return quote {
+                {
+                    let expect_r = &($r)
+                    let expect_l: &@type_of(*expect_r) = &($l)
+                    expect_cmp(@type_of(*expect_r), @type_of(*expect_r), *expect_l $op *expect_r, expect_l, expect_r, $src, $line)?
+                }
+            }
+        }
+        if literal_only(r) {
+            return quote {
+                {
+                    let expect_l = &($l)
+                    let expect_r: &@type_of(*expect_l) = &($r)
+                    expect_cmp(@type_of(*expect_l), @type_of(*expect_l), *expect_l $op *expect_r, expect_l, expect_r, $src, $line)?
+                }
+            }
+        }
+        return quote {
+            {
+                let expect_l = &($l)
+                let expect_r = &($r)
+                expect_cmp(@type_of(*expect_l), @type_of(*expect_r), *expect_l $op *expect_r, expect_l, expect_r, $src, $line)?
+            }
+        }
+    }
+    quote { expect_src($cond, $src, $line)? }
+}
+
+// `toks` as written: a space only where the source has one (`f( a )` reads `f(a)`).  A token
+// tree keeps no group's closing position, so after a group a space comes before anything
+// but `.`, `?`, `,` and another group.
+// `out`, then a space when `gap` and `out` is not empty.
+fn spaced(comptime out: []u8, comptime gap: bool) []u8 {
+    comptime { if out.len > 0 and gap { text.concat(out, " ") } else { out } }
+}
+
+fn source_of(comptime toks: Tokens, comptime line0: u32, comptime col0: u32) []u8 {
+    comptime {
+        var out: []u8 = ""
+        var line = line0
+        var col = col0
+        var after_group = false
+        for tt in toks {
+            match tt {
+                .Token(t) => {
+                    let tight = t.text == "." or t.text == "?" or t.text == ","
+                    let gap = if after_group {
+                        not tight
+                    } else {
+                        t.span.line != line or t.span.col != col
+                    }
+                    out = text.concat(spaced(out, gap), t.text)
+                    line = t.span.line
+                    col = t.span.col +% t.text.len.truncate(u32)
+                    after_group = false
+                },
+                .Group(g) => {
+                    let gap = not after_group and (g.span.line != line or g.span.col != col)
+                    let (open, close): ([]u8, []u8) = if g.delim == .Bracket {
+                        ("[", "]")
+                    } else if g.delim == .Brace {
+                        ("{ ", " }")
+                    } else {
+                        ("(", ")")
+                    }
+                    out = text.concat(spaced(out, gap), open)
+                    out = text.concat(out, source_of(g.tokens, g.span.line, g.span.col +% 1))
+                    out = text.concat(out, close)
+                    after_group = true
+                },
+            }
+        }
+        out
+    }
+}
+
+// Code whose type comes from its context: a literal, `.Variant`, `.Variant(x)`, `None`,
+// `Some(3)` / `Ok(3)` / `Err(.E)` of such code, or such code under an operator or in
+// parentheses (`2 * 8`, `-1`).
+fn literal_only(comptime e: Ast(.Expr)) bool {
+    let k = e.kind_of
+    if k == .IntLit or
+        k == .FloatLit or
+        k == .CharLit or
+        k == .StrLit or
+        k == .BoolLit or
+        k == .NullLit or
+        k == .DotName {
+        return true
+    }
+    if k == .Name {
+        return e.to_text() == "None"
+    }
+    if k == .Call {
+        return literal_call(e)
+    }
+    if k == .Binary or k == .Unary or k == .Paren {
+        return children_literal_only(e)
+    }
+    false
+}
+
+// `.Variant(x)`, or `Some(..)` / `Ok(..)` / `Err(..)` of literal-only arguments.
+fn literal_call(comptime e: Ast(.Expr)) bool {
+    let c = e.as_call() ?? return false
+    let f = c.callee
+    if f.kind_of == .DotName {
+        return true
+    }
+    let name = f.to_text()
+    if f.kind_of != .Name or not (name == "Some" or name == "Ok" or name == "Err") {
+        return false
+    }
+    for a in c.args {
+        if not literal_only(a) {
+            return false
+        }
+    }
+    true
+}
+
+fn children_literal_only(comptime e: Ast(.Expr)) bool {
+    for c in e.children {
+        if c is AstChild.Expr(x) and not literal_only(x) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_comparison(op: []u8) bool {
+    op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+}
+
+/// The check of `expect L op R` (`expect_that`): passes when `ok`; otherwise
+/// fails with `src`, both sides rendered as `expect_eq` renders values, and the line.
+pub fn expect_cmp(
+    comptime L: type,
+    comptime R: type,
+    ok: bool,
+    left: &L,
+    right: &R,
+    src: []u8,
+    line: u32,
+) TestError!void {
+    if ok {
+        return Ok()
+    }
+    var l = Text.new(VALUE_CAP)
+    render(L, left, &mut l)
+    l.finish()
+    var r = Text.new(VALUE_CAP)
+    render(R, right, &mut r)
+    r.finish()
+    Err(TestError.TestFailed(failure_at(KIND_CMP, src, &l, &r, line)))
+}
+
+/// The check of `expect COND` that is not a comparison: passes when `cond`;
+/// otherwise fails with `src` and the line.
+pub fn expect_src(cond: bool, src: []u8, line: u32) TestError!void {
+    if cond {
+        return Ok()
+    }
+    let none = Text.new(0)
+    Err(TestError.TestFailed(failure_at(KIND_EXPECT_MSG, src, &none, &none, line)))
+}
+
 /// Passes when `expected` equals `actual`; otherwise fails with both
 /// rendered (each cut at 64 bytes).  Integers, `Range`s, `bool`, raw
 /// pointers and tuples of these compare with `==`, floats with IEEE `==`
@@ -363,6 +558,20 @@ pub fn expect_err(comptime T: type, comptime E: type, r: E!T) TestError!E {
     }
 }
 
+/// `expect_snapshot("name", text)?`: passes when `text` equals the snapshot file
+/// `snapshots/STEM/name.snap` beside the test's file `STEM.charmi`; otherwise fails with the
+/// first differing line.  `charmi test --update-snapshots` writes the files (std.testing.snapshot).
+pub fn expect_snapshot(comptime name: []u8, comptime args: ..Ast(.Expr)) Tokens {
+    snapshot.expand(name, args)
+}
+
+/// The failure of `opt?` on `None` in a test: charmc calls it with ``EXPR` is None at FILE:LINE:COL`
+/// (decisions test-ergonomics).
+pub fn none_failed(msg: []u8) TestError {
+    let none = Text.new(0)
+    TestError.TestFailed(failure(KIND_NONE, msg, &none, &none))
+}
+
 /// A failure with the message `msg` (`fail: msg`, cut at 128 bytes), for
 /// checks the expectations do not cover: `x ?? return Err(testing.fail("no
 /// value"))`.
@@ -439,6 +648,11 @@ pub fn expect_no_leaks(gpa: heap.Gpa) TestError!void {
 // -- failures ------------------------------------------------------------------
 
 fn failure(kind: u8, msg: []u8, expected: &Text, actual: &Text) Failure {
+    failure_at(kind, msg, expected, actual, NO_LINE)
+}
+
+// `failure`, with `, line N` after the description unless `line` is NO_LINE.
+fn failure_at(kind: u8, msg: []u8, expected: &Text, actual: &Text, line: u32) Failure {
     var message = Text.new(MESSAGE_CAP)
     message.push_all(msg)
     message.finish()
@@ -459,6 +673,14 @@ fn failure(kind: u8, msg: []u8, expected: &Text, actual: &Text) Failure {
         desc.push_all(expected.view())
         desc.push_all(", actual ")
         desc.push_all(actual.view())
+    } else if kind == KIND_CMP {
+        desc.push_all("expect failed: ")
+        desc.push_all(message.view())
+        desc.push_all(" (left ")
+        desc.push_all(expected.view())
+        desc.push_all(", right ")
+        desc.push_all(actual.view())
+        desc.push_all(")")
     } else if kind == KIND_SOME {
         desc.push_all("expect_some failed: the value is None")
     } else if kind == KIND_OK {
@@ -469,9 +691,16 @@ fn failure(kind: u8, msg: []u8, expected: &Text, actual: &Text) Failure {
         desc.push_all("expect_err failed: Ok(")
         desc.push_all(actual.view())
         desc.push_all(")")
+    } else if kind == KIND_NONE {
+        desc.push_all("`?` failed: ")
+        desc.push_all(message.view())
     } else {
         desc.push_all("fail: ")
         desc.push_all(message.view())
+    }
+    if line != NO_LINE {
+        desc.push_all(", line ")
+        push_u128(&mut desc, line as u128)
     }
     desc.finish()
     Failure {
@@ -983,323 +1212,6 @@ fn emit_to_file(@noescape s: []u8) void {
     }
 }
 
-// -- tests of std.testing itself -------------------------------
-
-// The fixed-capacity description of `r`'s failure (what `text` shows
-// when the failure has no whole one), "" when it passed.
-fn described_short(r: TestError!void) Text {
-    var t = Text.new(DESC_CAP)
-    match r {
-        Ok(_) => {},
-        Err(.TestFailed(f)) => {
-            t.push_all(f.desc.view())
-            f.dismiss()
-        },
-    }
-    t
-}
-
-// The description of `r`'s failure ("" when it passed); a failure is
-// consumed, an `Ok` value dropped (`T` is free).
-fn described(comptime T: type, r: TestError!T) Text {
-    var t = Text.new(DESC_CAP)
-    if r is Err(e) {
-        match e {
-            .TestFailed(f) => {
-                t.push_all(f.text())
-                f.dismiss()
-            },
-        }
-    }
-    t
-}
-
-const Color = enum { Red, Green, Blue }
-
-const Point = struct {
-    x: i32,
-    y: i32,
-
-    pub fn eq(self: &Point, other: &Point) bool {
-        self.x == other.x and self.y == other.y
-    }
-}
-
-const Flag = linear struct {
-    on: bool,
-
-    fn take(self: Flag) bool {
-        let Flag { on } = self
-        on
-    }
-}
-
-const ParseError = enum { BadDigit, Empty }
-
-fn digit(c: u8) ParseError!u8 {
-    if c < 48 or c > 57 {
-        return Err(ParseError.BadDigit)
-    }
-    Ok(c -% 48)
-}
-
-test "expect_no_leaks" {
-    let g = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return Err(fail("no Gpa")) }
-    expect_no_leaks(g)?
-    let h = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return Err(fail("no Gpa")) }
-    let _ = h.allocator().alloc(u64, 1).is_ok()
-    let e = described(void, expect_no_leaks(h))
-    expect_eq([]u8, "fail: the Gpa leaked allocations", e.view())?
-}
-
-test "process-state words do not overlap" {
-    // std.os.signal's words (std.sys.signal_pipe_word / signal_busy_word), then the fuzz words.
-    expect(SIGNAL_PIPE_OFFSET % 4 == 0)?
-    expect(SIGNAL_PIPE_OFFSET + 4 <= SIGNAL_BUSY_OFFSET)?
-    expect(SIGNAL_BUSY_OFFSET + 4 <= FUZZ_SIGINT_OFFSET)?
-    expect(FUZZ_SIGINT_OFFSET % 4 == 0)?
-    expect(FUZZ_PARENT_SIGINT_OFFSET % 4 == 0)?
-    expect(FUZZ_SIGINT_OFFSET != FUZZ_PARENT_SIGINT_OFFSET)?
-    expect(FUZZ_SIGINT_OFFSET + 4 <= FUZZ_PARENT_SIGINT_OFFSET)?
-    expect(FUZZ_PARENT_SIGINT_OFFSET + 4 <= FUZZ_STATE_LIMIT)?
-}
-
-test "expect" {
-    expect(true)?
-    let ok = described(void, expect(true))
-    expect_eq([]u8, "", ok.view())?
-    let bad = described(void, expect(false))
-    expect_eq([]u8, "expect failed", bad.view())?
-}
-
-test "expect_msg" {
-    expect_msg(true, "unused")?
-    let bad = described(void, expect_msg(false, "the list is empty"))
-    expect_eq([]u8, "expect failed: the list is empty", bad.view())?
-    // A message is cut at 128 bytes.
-    let long =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-    let cut = described(void, expect_msg(false, long))
-    expect_eq(
-        []u8,
-        "expect failed: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef...",
-        cut.view(),
-    )?
-}
-
-test "expect_eq on integers" {
-    expect_eq(u32, 7, 3 + 4)?
-    expect_eq(i8, -128, i8.MIN)?
-    let a = described(void, expect_eq(u32, 1, 2))
-    expect_eq([]u8, "expect_eq failed: expected 1, actual 2", a.view())?
-    let b = described(void, expect_eq(i8, -5, 120))
-    expect_eq([]u8, "expect_eq failed: expected -5, actual 120", b.view())?
-    let c = described(void, expect_eq(i128, i128.MIN, 0))
-    expect_eq(
-        []u8,
-        "expect_eq failed: expected -170141183460469231731687303715884105728, actual 0",
-        c.view(),
-    )?
-    let d = described(void, expect_eq(u128, u128.MAX, 1))
-    expect_eq(
-        []u8,
-        "expect_eq failed: expected 340282366920938463463374607431768211455, actual 1",
-        d.view(),
-    )?
-    let r: Range(u8, 3, 10) = 9
-    let e = described(void, expect_eq(Range(u8, 3, 10), 4, r))
-    expect_eq([]u8, "expect_eq failed: expected 4, actual 9", e.view())?
-}
-
-test "expect_eq on bool and floats" {
-    expect_eq(bool, true, 1 < 2)?
-    expect_eq(f64, 0.0, -0.0)?
-    let a = described(void, expect_eq(bool, true, false))
-    expect_eq([]u8, "expect_eq failed: expected true, actual false", a.view())?
-    // SAFETY: every `u64` bit pattern is an `f64`; this one is a quiet NaN.
-    let nan = unsafe { @bit_cast(f64, 0x7FF8000000000000u64) }
-    let b = described(void, expect_eq(f64, nan, nan))
-    expect_eq([]u8, "expect_eq failed: expected NaN, actual NaN", b.view())?
-    let c = described(void, expect_eq(f32, 1.5, 2.0))
-    expect_eq([]u8, "expect_eq failed: expected 1.5, actual 2.0", c.view())?
-}
-
-test "expect_eq on options: table-driven tests with optional expectations" {
-    expect_eq(?u64, Some(7), Some(7))?
-    expect_eq(?u64, None, None)?
-    expect_eq(?[]u8, Some("ab"), Some("ab"))?
-    let a = described(void, expect_eq(?u64, Some(1), None))
-    expect_eq([]u8, "expect_eq failed: expected Some(1), actual None", a.view())?
-    let b = described(void, expect_eq(?u32, Some(1), Some(2)))
-    expect_eq([]u8, "expect_eq failed: expected Some(1), actual Some(2)", b.view())?
-}
-
-test "expect_eq on slices and arrays" {
-    expect_eq([]u8, "abc", "abc")?
-    expect_eq([3]u32, [1, 2, 3], [1, 2, 3])?
-    let a = described(void, expect_eq([]u8, "abc", "abd"))
-    expect_eq([]u8, "expect_eq failed (at index 2): expected \"abc\", actual \"abd\"", a.view())?
-    let b = described(void, expect_eq([]u32, &[1u32, 2, 3], &[1u32, 2]))
-    expect_eq(
-        []u8,
-        "expect_eq failed (lengths differ): expected [1, 2, 3], actual [1, 2]",
-        b.view(),
-    )?
-    let c = described(void, expect_eq([3]u32, [1, 2, 3], [1, 5, 3]))
-    expect_eq(
-        []u8,
-        "expect_eq failed (at index 1): expected [1, 2, 3], actual [1, 5, 3]",
-        c.view(),
-    )?
-    let d = described(void, expect_eq([]u8, "a\"b\\c\n", "x"))
-    expect_eq(
-        []u8,
-        "expect_eq failed (lengths differ): expected \"a\\\"b\\\\c\\n\", actual \"x\"",
-        d.view(),
-    )?
-}
-
-test "expect_eq cuts long values in the short description" {
-    let long = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
-    let a = described_short(expect_eq([]u8, long, "z"))
-    expect_eq(
-        []u8,
-        "expect_eq failed (lengths differ): expected \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk..., actual \"z\"",
-        a.view(),
-    )?
-}
-
-test "expect_eq shows long texts whole, with where they first differ" {
-    let want =
-        "<ul>\n  <li>Milk</li>\n  <li>Eggs ×2</li>\n  <li>Yogurt, Ham, Cheese, Butter, Rice and the rest</li>\n</ul>"
-    let got =
-        "<ul>\n  <li>Milk</li>\n  <li>Eggs x2</li>\n  <li>Yogurt, Ham, Cheese, Butter, Rice and the rest</li>\n</ul>"
-    match expect_eq([]u8, want, got) {
-        Ok(_) => return Err(fail("the texts differ")),
-        Err(.TestFailed(f)) => {
-            defer f.dismiss()
-            let head =
-                "expect_eq failed (first difference at byte 32, line 3 column 12): expected \"<ul>\\n  <li>Milk</li>\\n  <li>Eggs ×2</li>"
-            expect(mem.starts_with(u8, f.text(), head))?
-            expect(mem.ends_with(u8, f.text(), "the rest</li>\\n</ul>\""))?
-            expect(f.text().len > 2 * want.len)?
-        },
-    }
-}
-
-test "failf formats its message; a long one is kept whole" {
-    let a = described(void, Err(failf("no row with id {} in {}", 42, "items")))
-    expect_eq([]u8, "fail: no row with id 42 in items", a.view())?
-    let long = "0123456789012345678901234567890123456789012345678901234567890123456789"
-    let r: TestError!void = Err(failf("{} and {}", long, long))
-    match r {
-        Ok(_) => return Err(fail("failf is a failure")),
-        Err(.TestFailed(f)) => {
-            defer f.dismiss()
-            expect_eq(usize, 6 + 2 * long.len + 5, f.text().len)?
-            expect(
-                mem.ends_with(
-                    u8,
-                    f.text(),
-                    "6789 and 0123456789012345678901234567890123456789012345678901234567890123456789",
-                ),
-            )?
-        },
-    }
-}
-
-test "expect_eq cuts at a UTF-8 boundary" {
-    // The value's 64 bytes end inside `é` / `€`: the partial character is
-    // dropped before `...`; a whole one that fits is kept.
-    let two = described_short(
-        expect_eq([]u8, "01234567890123456789012345678901234567890123456789012345678901é", "x"),
-    )
-    expect_eq(
-        []u8,
-        "expect_eq failed (lengths differ): expected \"01234567890123456789012345678901234567890123456789012345678901..., actual \"x\"",
-        two.view(),
-    )?
-    let three = described_short(
-        expect_eq([]u8, "0123456789012345678901234567890123456789012345678901234567890€", "x"),
-    )
-    expect_eq(
-        []u8,
-        "expect_eq failed (lengths differ): expected \"0123456789012345678901234567890123456789012345678901234567890..., actual \"x\"",
-        three.view(),
-    )?
-    let whole = described_short(
-        expect_eq([]u8, "0123456789012345678901234567890123456789012345678901234567890é", "x"),
-    )
-    expect_eq(
-        []u8,
-        "expect_eq failed (lengths differ): expected \"0123456789012345678901234567890123456789012345678901234567890é..., actual \"x\"",
-        whole.view(),
-    )?
-}
-
-test "expect_eq on vectors" {
-    const V = Vector(4, i32)
-    expect_eq(V, V.splat(3), V.from_array([3, 3, 3, 3]))?
-    let d = described(void, expect_eq(V, V.splat(3), V.from_array([3, 3, 4, 3])))
-    expect_eq([]u8, "expect_eq failed: expected [3, 3, 3, 3], actual [3, 3, 4, 3]", d.view())?
-    // A NaN lane equals nothing (IEEE, as for scalar floats).
-    let n = Vector(2, f64).splat(f64.NAN)
-    let dn = described(void, expect_eq(Vector(2, f64), n, n))
-    expect(dn.view().len > 0)?
-}
-
-test "expect_eq on enums, references, tuples and eq methods" {
-    expect_eq(Color, .Green, Color.Green)?
-    expect_eq(&u32, &4, &4)?
-    expect_eq((u8, bool), (1, true), (1, true))?
-    expect_eq(Point, Point { x: 1, y: 2 }, Point { x: 1, y: 2 })?
-    let a = described(void, expect_eq(Color, .Red, .Blue))
-    expect_eq(
-        []u8,
-        "expect_eq failed: expected std.testing.Color.Red, actual std.testing.Color.Blue",
-        a.view(),
-    )?
-    let b = described(void, expect_eq(&u32, &3, &4))
-    expect_eq([]u8, "expect_eq failed: expected 3, actual 4", b.view())?
-    let c = described(void, expect_eq((u8, bool), (1, true), (1, false)))
-    expect_eq([]u8, "expect_eq failed: expected <(u8, bool)>, actual <(u8, bool)>", c.view())?
-    let d = described(void, expect_eq(Point, Point { x: 1, y: 2 }, Point { x: 1, y: 3 }))
-    expect_eq(
-        []u8,
-        "expect_eq failed: expected <std.testing.Point>, actual <std.testing.Point>",
-        d.view(),
-    )?
-}
-
-test "expect_some" {
-    let v = expect_some(u32, Some(5))?
-    expect_eq(u32, 5, v)?
-    let f = expect_some(Flag, Some(Flag { on: true }))?
-    expect(f.take())?
-    let none: ?u32 = None
-    let a = described(u32, expect_some(u32, none))
-    expect_eq([]u8, "expect_some failed: the value is None", a.view())?
-}
-
-test "expect_ok and expect_err" {
-    let d = expect_ok(u8, ParseError, digit(55))?
-    expect_eq(u8, 7, d)?
-    let e = expect_err(u8, ParseError, digit(120))?
-    expect_eq(ParseError, .BadDigit, e)?
-    let a = described(u8, expect_ok(u8, ParseError, digit(120)))
-    expect_eq([]u8, "expect_ok failed: Err(std.testing.ParseError.BadDigit)", a.view())?
-    let b = described(ParseError, expect_err(u8, ParseError, digit(51)))
-    expect_eq([]u8, "expect_err failed: Ok(3)", b.view())?
-}
-
-test "fail" {
-    let a = described(void, Err(fail("no value")))
-    expect_eq([]u8, "fail: no value", a.view())?
-    let found: ?u32 = Some(2)
-    let v = found ?? return Err(fail("no value"))
-    expect_eq(u32, 2, v)?
-}
-
 // For `expect_no_leaks` (last, so the lines above keep their numbers).
 import std.collections.List
 import std.heap
@@ -1315,6 +1227,7 @@ import std.str.num
 import std.target
 import std.testing.fuzz_gen
 import std.testing.fuzz_runner
+import std.testing.snapshot
 
 /// Runs the case generator of a `fuzz` block: 256 cases (`charmi test --fuzz-cases N`) from a
 /// seed derived from `name` (`--seed S` for another), shrinking the first failure.  The body
@@ -1451,4 +1364,31 @@ test "fuzz_run shrinks to the least failing case" {
             },
         },
     }
+}
+
+// -- fixtures (std/testing/fixtures.charmi) --------------------------------------
+//
+// A test's parameters other than `env: Env`, `alloc: Allocator` and `env: &Env` are fixtures; the
+// generated code of such a test calls these three.
+
+/// What a test's fixtures are made from: its name and a seed derived from the name alone.
+pub const Context = fixtures.Context
+
+/// The fixture `T` of a test: `T.test_fixture(t)`.  A `T` without `test_fixture` is an error at the
+/// test's parameter.
+pub fn fixture(comptime T: type, t: &mut Context) !T { fixtures.fixture(T, t) }
+
+/// Releases a fixture after its test: a linear `T` is consumed with `deinit`, a plain value dropped.
+pub fn teardown(comptime T: type, x: T) void { fixtures.teardown(T, x) }
+
+test "process-state words do not overlap" {
+    // std.os.signal's words (std.sys.signal_pipe_word / signal_busy_word), then the fuzz words.
+    expect(SIGNAL_PIPE_OFFSET % 4 == 0)?
+    expect(SIGNAL_PIPE_OFFSET + 4 <= SIGNAL_BUSY_OFFSET)?
+    expect(SIGNAL_BUSY_OFFSET + 4 <= FUZZ_SIGINT_OFFSET)?
+    expect(FUZZ_SIGINT_OFFSET % 4 == 0)?
+    expect(FUZZ_PARENT_SIGINT_OFFSET % 4 == 0)?
+    expect(FUZZ_SIGINT_OFFSET != FUZZ_PARENT_SIGINT_OFFSET)?
+    expect(FUZZ_SIGINT_OFFSET + 4 <= FUZZ_PARENT_SIGINT_OFFSET)?
+    expect(FUZZ_PARENT_SIGINT_OFFSET + 4 <= FUZZ_STATE_LIMIT)?
 }

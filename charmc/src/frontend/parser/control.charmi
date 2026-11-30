@@ -35,6 +35,8 @@ import frontend.parser.diag.m
 import frontend.parser.diag.mt
 import frontend.parser.diag.parse_discard
 import frontend.parser.diag.report_help
+import frontend.parser.expect.parse_expect
+import frontend.parser.expect.starts_expect
 import frontend.parser.expr.has_is_conjunct
 import frontend.parser.expr.lower_cond
 import frontend.parser.expr.mk_empty_block
@@ -126,6 +128,92 @@ pub fn parse_block(p: &mut Parser, is_unsafe: bool, is_comptime: bool, start: ?u
     }))
 }
 
+// A local `const` takes `///` and `@doc("..")` alike.
+fn parse_local_const(p: &mut Parser, start: u32) PErr!NodeId {
+    let (doc, attrs) = parse_head_attrs(p)?
+    reject_non_doc_attrs(p, attrs, "a local `const`")?
+    let decl = parse_const_decl(p, start, false, attrs, doc)?
+    let sp = span_of(p, decl)
+    node(p, sp, Kind.ConstStmt(ast.ConstStmt { decl: decl }))
+}
+
+// `defer { block }` or `defer <call>`: sema checks the call form is a call.
+fn parse_defer(p: &mut Parser, start: u32) PErr!NodeId {
+    _ = advance(p)?
+    if at(p, "unsafe") or at(p, "comptime") {
+        return Err(fail_expected(p, "`{` or a call after `defer`"))
+    }
+    let here = cur(p)
+    let next = peek(p, 1)
+    let body = if at(p, "let") or at(p, "var") {
+        // `defer let x = e` (D-defer-let): sema releases `x` with its type's release method.
+        deferred_binding(p)?
+    } else if at(p, "{") {
+        let b = parse_block(p, false, false, None)?
+        if at(p, ".") { return Err(defer_block_method(p, b)) }
+        b
+    } else if ident_is(p, &here, "_") and tok_is(p, &next, "=") {
+        // `defer _ = <call>`: the call's `E!T` dropped on purpose (L0206)
+        parse_discard(p)?
+    } else {
+        parse_expr(p, 0, false)?
+    }
+    node_from(p, start, Kind.Defer(ast.Defer { body: body }))
+}
+
+// `errdefer <call>`, `errdefer _ = <call>` (the same) or `errdefer let x = e`: sema checks it is a call.
+fn parse_errdefer(p: &mut Parser, start: u32) PErr!NodeId {
+    _ = advance(p)?
+    let here = cur(p)
+    let next = peek(p, 1)
+    let call = if at(p, "let") or at(p, "var") {
+        deferred_binding(p)?
+    } else if ident_is(p, &here, "_") and tok_is(p, &next, "=") {
+        // `errdefer _ = <call>` means `errdefer <call>` (fmt `errdefer-discard`)
+        parse_discard(p)?
+    } else {
+        parse_expr(p, 0, false)?
+    }
+    node_from(p, start, Kind.ErrDefer(ast.ErrDefer { call: call }))
+}
+
+// The S0101 failure of a declaration or block that is only allowed at module level (the message is built).
+fn nested_item_error(p: &mut Parser, help: []u8) PErr {
+    fail_help(p, "S0101", None, help)
+}
+
+// Fails when the statement starts a module-level declaration: `pub`, `import`, `extern`, `package`,
+// a nested `fn` or `unsafe fn` (a `extern "c" fn(..)` type is an expression).
+fn reject_nested_item(p: &mut Parser, t: &Token, next: &Token) PErr!void {
+    let after_str = peek(p, 2)
+    let after_fn = peek(p, 3)
+    let c_fn_type = at(p, "extern") and
+        is_kind(next, TokKind.Str) and
+        tok_is(p, &after_str, "fn") and
+        tok_is(p, &after_fn, "(")
+    let help_fn = "move the function to the top level of the file and call it from here"
+    if at(p, "pub") or at(p, "import") or (at(p, "extern") and not c_fn_type) or at(p, "package") {
+        clear(p)
+        m(p, "`")?
+        mt(p, 0, t)?
+        m(p, "` is only allowed at module level")?
+        return Err(
+            nested_item_error(p, "move it to the top level of the file, outside any function"),
+        )
+    }
+    if at(p, "fn") and is_ident(next) {
+        clear(p)
+        m(p, "nested function declarations are not supported; use a closure or a module-level fn")?
+        return Err(nested_item_error(p, help_fn))
+    }
+    if at(p, "unsafe") and tok_is(p, next, "fn") {
+        clear(p)
+        m(p, "nested function declarations are not supported")?
+        return Err(nested_item_error(p, help_fn))
+    }
+    Ok()
+}
+
 pub fn parse_stmt(p: &mut Parser) PErr!?NodeId {
     let t = cur(p)
     let start = t.span.start
@@ -136,91 +224,12 @@ pub fn parse_stmt(p: &mut Parser) PErr!?NodeId {
     if at(p, "let") { return Ok(Some(parse_let(p)?)) }
     if at(p, "var") { return Ok(Some(parse_var(p)?)) }
     if at(p, "const") or (is_doc_attr_token(p) and attrs_before_const_ahead(p)) {
-        // a local `const` takes `///` and `@doc("..")` alike
-        let (doc, attrs) = parse_head_attrs(p)?
-        reject_non_doc_attrs(p, attrs, "a local `const`")?
-        let decl = parse_const_decl(p, start, false, attrs, doc)?
-        let sp = span_of(p, decl)
-        return Ok(Some(node(p, sp, Kind.ConstStmt(ast.ConstStmt { decl: decl }))?))
+        return Ok(Some(parse_local_const(p, start)?))
     }
-    if at(p, "defer") {
-        // `defer { block }` or `defer <call>`: sema checks the call form is a call.
-        _ = advance(p)?
-        if at(p, "unsafe") or at(p, "comptime") {
-            return Err(fail_expected(p, "`{` or a call after `defer`"))
-        }
-        let here = cur(p)
-        let next = peek(p, 1)
-        let body = if at(p, "let") or at(p, "var") {
-            // `defer let x = e` (D-defer-let): sema releases `x` with its type's release method.
-            deferred_binding(p)?
-        } else if at(p, "{") {
-            let b = parse_block(p, false, false, None)?
-            if at(p, ".") { return Err(defer_block_method(p, b)) }
-            b
-        } else if ident_is(p, &here, "_") and tok_is(p, &next, "=") {
-            // `defer _ = <call>`: the call's `E!T` dropped on purpose (L0206)
-            parse_discard(p)?
-        } else {
-            parse_expr(p, 0, false)?
-        }
-        return Ok(Some(node_from(p, start, Kind.Defer(ast.Defer { body: body }))?))
-    }
-    if at(p, "errdefer") {
-        // `errdefer <call>`: sema checks it is a call.
-        _ = advance(p)?
-        let call = if at(p, "let") or at(p, "var") {
-            deferred_binding(p)?
-        } else {
-            parse_expr(p, 0, false)?
-        }
-        return Ok(Some(node_from(p, start, Kind.ErrDefer(ast.ErrDefer { call: call }))?))
-    }
+    if at(p, "defer") { return Ok(Some(parse_defer(p, start)?)) }
+    if at(p, "errdefer") { return Ok(Some(parse_errdefer(p, start)?)) }
     let n1 = peek(p, 1)
-    let n2 = peek(p, 2)
-    let n3 = peek(p, 3)
-    let c_fn_type = at(p, "extern") and
-        is_kind(&n1, TokKind.Str) and
-        tok_is(p, &n2, "fn") and
-        tok_is(p, &n3, "(")
-    if at(p, "pub") or at(p, "import") or (at(p, "extern") and not c_fn_type) or at(p, "package") {
-        clear(p)
-        m(p, "`")?
-        mt(p, 0, &t)?
-        m(p, "` is only allowed at module level")?
-        return Err(
-            fail_help(
-                p,
-                "S0101",
-                None,
-                "move it to the top level of the file, outside any function",
-            ),
-        )
-    }
-    if at(p, "fn") and is_ident(&n1) {
-        clear(p)
-        m(p, "nested function declarations are not supported; use a closure or a module-level fn")?
-        return Err(
-            fail_help(
-                p,
-                "S0101",
-                None,
-                "move the function to the top level of the file and call it from here",
-            ),
-        )
-    }
-    if at(p, "unsafe") and tok_is(p, &n1, "fn") {
-        clear(p)
-        m(p, "nested function declarations are not supported")?
-        return Err(
-            fail_help(
-                p,
-                "S0101",
-                None,
-                "move the function to the top level of the file and call it from here",
-            ),
-        )
-    }
+    reject_nested_item(p, &t, &n1)?
     if is_test_kw(p, &t) and is_kind(&n1, TokKind.Str) {
         if p.ds.is_doc_file(p.file) {
             // a doc example in a `///` comment inside a body
@@ -232,14 +241,13 @@ pub fn parse_stmt(p: &mut Parser) PErr!?NodeId {
         m(p, kw)?
         m(p, " blocks are only allowed at module level")?
         return Err(
-            fail_help(
+            nested_item_error(
                 p,
-                "S0101",
-                None,
                 "move the block to the top level of the file, outside any function",
             ),
         )
     }
+    if starts_expect(p, &t, &n1) { return Ok(Some(parse_expect(p, &t)?)) }
     let expr = parse_expr(p, 0, false)?
     let op = cur(p)
     if is_kind(&op, TokKind.Punct) and one_of(text(p, &op), &ASSIGN_TEXTS) {

@@ -33,8 +33,15 @@ from tests.procs import run_cpu, performance  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmc(args: list[str], cwd: str = REPO, timeout: int = 600) -> subprocess.CompletedProcess:
+def charmc(args: list[str], cwd: str = REPO, timeout: int = 600,
+           env_over: dict[str, str | None] | None = None) -> subprocess.CompletedProcess:
+    """charmc with ``args``; ``env_over`` sets (a string) or removes (None) environment variables."""
     env = dict(os.environ)
+    for k, v in (env_over or {}).items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = v
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
     return subprocess.run(compiler.command() + args, cwd=cwd, env=env,
@@ -151,8 +158,23 @@ class SwitchTests(unittest.TestCase):
             out = subprocess.run([os.path.join(d, "sw")], capture_output=True, timeout=60)
             self.assertEqual(out.returncode, 0)
 
+    def test_an_object_without_c_facts_builds_no_libc(self):
+        # An object that links nothing and asks no C fact needs no LLVM-libc: an empty libc cache must not start
+        # the target's libc build (minutes, a cross build).  No PATH: a build that did start fails at once.
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "m.charmi")
+            with open(src, "w") as f:
+                f.write("pub fn main() i32 { 0 }\n")
+            r = charmc(["build", src, "--target", "aarch64-unknown-linux-llvm", "--emit-obj", os.path.join(d, "m.o")],
+                       env_over={"CHARMI_LLVM_LIBC": None, "CHARMI_NO_AUTO_TARGET": None, "PATH": "/nonexistent",
+                                 "CHARMI_LLVM_LIBC_CACHE": os.path.join(d, "no-libc")})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("Building llvm-libc", r.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(d, "m.o")))
+
     def test_per_target_code(self):
-        # Without a linker: the object of each other target, with its switch.
+        # Without a linker: the object of each other target, with its switch.  Its code asks the C facts, so
+        # the Linux one needs that target's LLVM-libc (`charmi target add` builds it, on macOS too).
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "sw.charmi")
             with open(src, "w") as f:

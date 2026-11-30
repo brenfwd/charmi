@@ -7,6 +7,7 @@ import diagnostics.Text
 import diagnostics.export
 import frontend.ast
 import frontend.ast.Kind
+import frontend.release_form
 import lsp.actions.AMPERSAND
 import lsp.actions.ActionKind
 import lsp.actions.Actions
@@ -52,6 +53,7 @@ import lsp.actions_deinit.standalone_release_line
 import lsp.actions_deinit.statement_line_end
 import lsp.actions_release.members_by_kind
 import lsp.actions_release.type_node
+import lsp.actions_rewrite.has_comment
 import lsp.analysis.Analysis
 import lsp.index
 import lsp.index.Index
@@ -61,9 +63,17 @@ import std.collections.List
 import std.mem
 import support.ids
 
+/// T0909: `x?.f` -> `(x?).f`, which keeps propagating `None` out of the function (`sp` is `x?`).
+fn t0909_fix(sp: Span, id: u32, acts: &mut Actions) Abort!void {
+    acts.begin(ActionKind.QuickFix, "Write `(x?)` to keep returning `None` from the function", id)?
+    acts.edit(sp.start, sp.start, "(")?
+    acts.edit(sp.end, sp.end, ")")?
+    Ok()
+}
+
 /// L0203: "Delete this release", the dead hand-written copy of a `defer`'s call at `sp`: its whole line
 /// when it stands alone on one, else the call.
-pub fn l0203_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+fn l0203_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
     acts.begin(ActionKind.QuickFix, "Delete this release", id)?
     if first_on_line(text, sp.start) and statement_line_end(text, sp.start) is Some(end) {
         acts.edit(line_start(text, sp.start), end, "")?
@@ -74,7 +84,7 @@ pub fn l0203_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
 }
 
 /// L0204: "Remove the defer", the `defer <call>` at the keyword `sp` that never runs: its whole line.
-pub fn l0204_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+fn l0204_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
     if export.is_deferred_binding(text, sp.end) {
         // `defer let x = e`: keep the binding, drop the keyword and the blank after it.
         var blanks: u32 = 0
@@ -90,6 +100,62 @@ pub fn l0204_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
         acts.edit(line_start(text, sp.start), end, "")?
     }
     Ok()
+}
+
+/// The `defer` diagnostics with quick fixes: L0201, L0203, L0204, L0206.
+pub fn is_defer_code(code: []u8) bool {
+    eq(code, "L0201") or eq(code, "L0203") or eq(code, "L0204") or eq(code, "L0206")
+}
+
+/// The quick fixes of the `defer` diagnostic `code` (`is_defer_code`) at `sp`.
+pub fn defer_fixes(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    sp: Span,
+    code: []u8,
+    acts: &mut Actions,
+) Abort!void {
+    if eq(code, "L0201") { return l0201_fix(an, text, id, sp, acts) }
+    if eq(code, "L0203") { return l0203_fix(text, id, sp, acts) }
+    if eq(code, "L0204") { return l0204_fix(text, id, sp, acts) }
+    l0206_errdefer_fix(text, id, sp, acts)?
+    l0206_fix(id, sp, acts)
+}
+
+/// L0201: "Release the optional directly", `defer { if o is Some(v) { v.m() } }` around the mention at `sp`
+/// becomes `defer o.m()`: a `?T` of a linear `T` forwards `T`'s release methods (D-option-release).
+pub fn l0201_fix(an: &Analysis, text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    let a = &an.res.ast
+    var n: u32 = 0
+    while n < a.len() {
+        let id_n = ids.NodeId.try_from(n) ?? return Ok()
+        let node = a.get(ast.NodeId { i: id_n }) ?? return Ok()
+        n +%= 1
+        let Kind.Defer(d) = node.kind else { continue }
+        let body = a.span(d.body) ?? continue
+        if body.start > sp.start or body.end < sp.end { continue }
+        let rf = release_form.block_release_form(a, d.body) ?? continue
+        let operand = a.span(rf.scrutinee) ?? continue
+        let src = text.slice(operand.start as usize, operand.end as usize) ?? continue
+        if has_comment(text, body.start, body.end) { continue }
+        acts.begin(ActionKind.QuickFix, "Release the optional directly (`defer x.m()`)", id)?
+        let wrap = src.len == 0 or contains_space(src)
+        defer var rep = List(u8).init(acts.buf.alloc)
+        if wrap { rep.push(LPAREN)? }
+        rep.extend_from_slice(src)?
+        if wrap { rep.push(RPAREN)? }
+        rep.push(DOT)?
+        rep.extend_from_slice(a.name(rf.method))?
+        rep.extend_from_slice("()")?
+        return acts.edit(body.start, body.end, rep.as_slice())
+    }
+    Ok()
+}
+
+fn contains_space(s: []u8) bool {
+    for c in s { if c == SPACE { return true } }
+    false
 }
 
 /// L0206: "Drop the error on purpose", `_ = ` before the deferred call at `sp` whose `E!T` a `defer` would drop
@@ -141,8 +207,29 @@ pub fn starts_fn(text: []u8, at: usize) bool {
     mem.starts_with(rest, "fn ") or mem.starts_with(rest, "pub fn ")
 }
 
+/// The quick fixes of the diagnostics at `sp` that need only the span (L0106, T0909) when `sp` meets `range`;
+/// true when `code` is one of them.
+pub fn span_fixes(
+    code: []u8,
+    text: []u8,
+    id: u32,
+    sp: Span,
+    range: (u32, u32),
+    acts: &mut Actions,
+) Abort!bool {
+    let (lo, hi) = range
+    let known = eq(code, "L0106") or eq(code, "T0909")
+    if not known or sp.start > hi or sp.end < lo { return Ok(known) }
+    if eq(code, "L0106") {
+        l0106_fixes(text, id, sp, acts)?
+    } else {
+        t0909_fix(sp, id, acts)?
+    }
+    Ok(true)
+}
+
 /// Quick fix for `L0106` (release of borrowed value): "Remove release of borrowed value".
-pub fn l0106_fixes(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+fn l0106_fixes(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
     if standalone_release_line(text, sp.start) is Some(pair) {
         let (from, to) = pair
         acts.begin(ActionKind.QuickFix, "Remove release of borrowed value", id)?
