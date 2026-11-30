@@ -103,6 +103,11 @@ Platform and tooling
     a named enum lifts each source variant into the same-named payload-free variant (`OutOfMemory`, `InvalidData`),
     as an inferred set already merges them; then `charmc`'s `Abort.of_format` and similar `.map_err(E.of_format)`
     helpers go away.  Decision tostring-utf8-error.
+- **std.wire in TypeScript** (L, Opus; decision web-socket-wire): a TypeScript encoder/decoder generated from std.wire
+  types (every `@wire.field` kind, versions), so `connect<Pair>` can ask for `charmi.wire` binary frames; today the
+  page speaks JSON to a wire socket (the server answers each member in its own codec).  L: a second code generator
+  over all of std.wire's kinds and protocols.  Also: a socket `In` that is a std.wire message with `[]u8` fields
+  is untested (its views borrow the frame, which `recv` reuses); copy-out decoding may be needed.
 - **Build steps follow-ups** (S, Sonnet; review of lane build-steps, decision build-steps): the language server's stale-embed note recomputes the step key (git ls-files, `--version`, input hashes) on every analysis of the file: cache it by the step and its directory's listing, or run it on open/save only; the `Building ...` progress line goes to stderr even under `--json` (route it through the events sink); an `inputs` pattern that matches nothing, or names a path outside the step's directory, is silently ignored (K0206 at the call would be better).
 
 ## Review of c9bde6cc0..cdfc12ccc (review-std, 2026-11-21)
