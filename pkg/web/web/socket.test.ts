@@ -7,16 +7,18 @@ class FakeSocket {
   static all: FakeSocket[] = [];
   readyState = 0;
   protocol = "";
-  sent: string[] = [];
+  sent: (string | Uint8Array)[] = [];
+  binaryType = "blob";
   onopen: (() => void) | null = null;
   onmessage: ((e: { data: unknown }) => void) | null = null;
   onclose: ((e: { code: number; reason: string }) => void) | null = null;
   constructor(public url: string, public protocols: string[]) { FakeSocket.all.push(this); }
-  send(text: string) { this.sent.push(text); }
+  send(data: string | Uint8Array) { this.sent.push(data); }
   close(code: number, reason: string) { this.drop(code, reason); }
   // the server's side
-  accept() { this.readyState = 1; this.onopen?.(); }
+  accept(protocol = "") { this.protocol = protocol; this.readyState = 1; this.onopen?.(); }
   say(m: unknown) { this.onmessage?.({ data: JSON.stringify(m) }); }
+  sayBytes(b: number[]) { this.onmessage?.({ data: Uint8Array.from(b).buffer }); }
   drop(code: number, reason = "") { this.readyState = 3; this.onclose?.({ code, reason }); }
 }
 
@@ -27,15 +29,17 @@ g.location = { href: "https://app.example/chat" };
 g.setTimeout = (f: () => void) => { f(); return 0; };
 
 const { connect } = await import("./charmi.ts");
+type SocketPair<S, R> = import("./charmi.ts").SocketPair<S, R>;
 
 interface Say { text: string }
 interface Said { who: string; text: string }
-interface Chat { send: Say; recv: Said }
+// What web.socket_typescript generates for a JSON pair.
+const Chat: SocketPair<Say, Said> = { wire: null };
 
 test("a typed socket: sends kept until open, messages by async iteration, the end on a meant close", async () => {
   FakeSocket.all = [];
   const closes: { code: number; reason: string; reconnecting: boolean }[] = [];
-  const s = connect<Chat>("/ws/lobby", { protocols: ["chat.v1"] });
+  const s = connect(Chat, "/ws/lobby", { protocols: ["chat.v1"] });
   s.onclose = (c) => closes.push(c);
   expect(FakeSocket.all[0].url).toBe("wss://app.example/ws/lobby");
   expect(FakeSocket.all[0].protocols).toEqual(["chat.v1"]);
@@ -64,11 +68,53 @@ test("a typed socket: sends kept until open, messages by async iteration, the en
 
 test("close() ends the loop and never reconnects", async () => {
   FakeSocket.all = [];
-  const s = connect<Chat>("/ws/lobby");
+  const s = connect(Chat, "/ws/lobby");
   FakeSocket.all[0].accept();
   s.close();
   const got: Said[] = [];
   for await (const m of s) got.push(m);
   expect(got).toEqual([]);
   expect(FakeSocket.all.length).toBe(1);
+});
+
+// A pair of std.wire messages, as web.socket_typescript generates it (the codec here is a stand-in: one byte of
+// length, then the text; std.wire.typescript's own codec is tested against std.wire in tests/unit/test_wire_typescript.py).
+const WireChat: SocketPair<Say, Said> = {
+  wire: {
+    encode: (m) => Uint8Array.of(m.text.length, ...new TextEncoder().encode(m.text)),
+    decode: (b) => {
+      if (b[0] !== b.length - 1) throw new Error("bad length");
+      return { who: "wire", text: new TextDecoder().decode(b.subarray(1)) };
+    },
+  },
+};
+
+test("a pair of std.wire messages asks for charmi.wire and speaks binary frames once the server agrees", async () => {
+  FakeSocket.all = [];
+  const s = connect(WireChat, "/ws/lobby", { protocols: ["chat.v1"] });
+  expect(FakeSocket.all[0].protocols).toEqual(["chat.v1", "charmi.wire"]);
+  expect(FakeSocket.all[0].binaryType).toBe("arraybuffer");
+  s.send({ text: "hi" });
+  FakeSocket.all[0].accept("charmi.wire");
+  expect(FakeSocket.all[0].sent).toEqual([Uint8Array.of(2, 104, 105)]);
+  FakeSocket.all[0].sayBytes([2, 111, 107]);
+  // a message the codec refuses closes the socket as the server would (1007) and ends the loop
+  FakeSocket.all[0].sayBytes([9, 1]);
+  const got: Said[] = [];
+  for await (const m of s) got.push(m);
+  expect(got).toEqual([{ who: "wire", text: "ok" }]);
+  expect(FakeSocket.all.length).toBe(1);
+});
+
+test("a server that did not choose charmi.wire gets JSON from the same pair", async () => {
+  FakeSocket.all = [];
+  const s = connect(WireChat, "/ws/lobby");
+  FakeSocket.all[0].accept("");
+  s.send({ text: "plain" });
+  expect(FakeSocket.all[0].sent).toEqual(['{"text":"plain"}']);
+  FakeSocket.all[0].say({ who: "ann", text: "json" });
+  s.close();
+  const got: Said[] = [];
+  for await (const m of s) got.push(m);
+  expect(got).toEqual([{ who: "ann", text: "json" }]);
 });

@@ -37,17 +37,17 @@ pub const API_TS = text.concat(web.typescript(&[Say, Said]), web.socket_typescri
 ```
 
 ```ts
-import type { Chat } from "./api";
+import { Chat } from "./api";
 
-const s = charmi.connect<Chat>("/chat/lobby?name=ann");   // or `connect` from web.CLIENT_TS with a bundler
+const s = charmi.connect(Chat, "/chat/lobby?name=ann");   // or `connect` from web.CLIENT_TS with a bundler
 s.onclose = ({ code, reason, reconnecting }) => status(code, reason, reconnecting);
 s.send({ text: "hello" });                                // type-checked against `Say`
 for await (const m of s) show(m.who, m.text);             // each `Said`; the loop ends when the socket does
 ```
 
 The page never writes a message type or a codec: `web.typescript` declares `Say` and `Said` from the Charmi types,
-`web.socket_typescript("Chat", ChatSocket)` declares the pair `{ send: Say; recv: Said }`, and `connect<Chat>` takes
-it.  A dropped connection is dialled again with backoff (250 ms doubling to 30 s, with jitter); messages sent while
+`web.socket_typescript("Chat", ChatSocket)` generates the pair `Chat` (a `SocketPair<Say, Said>`, carrying the
+std.wire codec when the types are std.wire messages, below), and `connect(Chat, url)` is typed by it.  A dropped connection is dialled again with backoff (250 ms doubling to 30 s, with jitter); messages sent while
 it is down are kept and go out once it is back.  A close the server or page meant (1000, a refused message
 1003/1007/1008/1009, an app code 4000-4999) ends the loop for good.
 
@@ -115,15 +115,32 @@ pub const Down = enum { Moved(Moved) }
 fn board(app: &App, req: &http.Request, ws: &mut web.Socket(Up, Down)) !void { .. }
 ```
 
-A client that offers the `charmi.wire` subprotocol (`Sec-WebSocket-Protocol: charmi.wire`: a native app, a Charmi
-client, a bot) gets binary frames in `web.WIRE` (little-endian, LEB128 varints; a message is its packet id, then its
-fields, as `wire.encode_packet` writes it); any other client, the browser's `connect` included, gets JSON in the same
-room.  The codec follows std.wire's rules for versions: a packet id `In` has no variant for closes with 1003, a
+A client that offers the `charmi.wire` subprotocol (`Sec-WebSocket-Protocol: charmi.wire`: the page's `connect`, a
+native app, a Charmi client, a bot) gets binary frames in `web.WIRE` (little-endian, LEB128 varints; a message is its
+packet id, then its fields, as `wire.encode_packet` writes it); any other client gets JSON in the same room.  The codec follows std.wire's rules for versions: a packet id `In` has no variant for closes with 1003, a
 malformed packet with 1007, and `ws.refusal()` says which field and byte.  Add messages under new packet ids and
 fields with `@wire.since`, so an older client keeps working; std.compat locks a message's shape
-(`wire.compat_shape`).  A std.wire message's strings are views of the frame, valid until the next `recv`.
+(`wire.compat_shape`).  A std.wire message's strings are views of the frame, valid until the next `recv`.  An `In` holding a `[]u8` does not compile yet
+(backlog "web.Socket: std.wire `In` with `[]u8` views"): give a page's messages numbers and enums, or send text as
+JSON (`String`).
 
-The page's `connect` speaks JSON: the browser has `JSON.parse`, and std.wire has no TypeScript codec yet.
+**The page speaks it too, with no codec to write.**  `web.typescript(&[Up, Down])` sees that the types are std.wire
+messages and generates their codec in `web.WIRE` from the same types and annotations (std.wire.typescript,
+docs/std/18-binary-protocols.md): the declarations in std.wire's shapes and a value per message.
+`web.socket_typescript("Board", web.Socket(Up, Down))` puts the codec in the pair, so `connect(Board, url)` offers
+`charmi.wire`, sends each `Up` as one binary frame and reads each `Down` from one, and falls back to JSON if the
+server did not choose `charmi.wire` (`Codec.Json`).  The shapes follow std.wire, not JSON: a 64-bit integer is a
+`bigint` (exact, where JSON's `number` would round past 2^53), a `.Bytes` field a `Uint8Array`, a `.Str` field a
+`string`, a dispatch enum `{ Move: Move }`.  A message the page's codec cannot read closes the socket with 1007, as
+the server does.
+
+```ts
+import { Board } from "./api";
+
+const s = charmi.connect(Board, "/board/1");   // binary charmi.wire frames
+s.send({ Move: { x: 3, y: 4 } });
+for await (const m of s) if ("Moved" in m) draw(m.Moved.who, m.Moved.x, m.Moved.y);
+```
 
 ## `web.Rooms(Out, State)`
 

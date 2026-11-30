@@ -19,10 +19,12 @@
 //   and a `Socket(In, Out)`: `recv()` is the next message decoded as an `In` (None once the connection is over),
 //   `send(&out)` encodes an `Out`.  When the handler returns, the socket closes (1000; 1011 when it returned an
 //   error).
-// * The codec comes from the types.  Messages are JSON text frames, which a page reads with no library
-//   (`connect<Pair>(url)` of web.client, typed by `web.socket_typescript`).  When `In` and `Out` are both std.wire messages (a `@wire.packet` struct, or a
-//   dispatch enum of them) a client that offers the `charmi.wire` subprotocol gets binary frames in `web.WIRE`
-//   instead; an unknown packet id closes with 1003, a malformed one with 1007, and `refusal()` says why.
+// * The codec comes from the types.  Messages are JSON text frames, which a page reads with no library.  When `In`
+//   and `Out` are both std.wire messages (a `@wire.packet` struct, or a dispatch enum of them) a client that offers
+//   the `charmi.wire` subprotocol gets binary frames in `web.WIRE` instead; an unknown packet id closes with 1003, a
+//   malformed one with 1007, and `refusal()` says why.  The page's client is generated either way:
+//   `web.socket_typescript("Chat", ..)` is the pair `Chat` that `connect(Chat, url)` of web.client opens, with the
+//   std.wire codec (std.wire.typescript) when the types are messages.
 // * A page of another site cannot open it: a browser's `Origin` must be this server's host (as every same-origin
 //   page sends), or one of `SocketOptions.origins`.  A request without `Origin` (not a
 //   browser) is let in: authenticate it in the handler.
@@ -50,7 +52,6 @@ import std.json.write.ListWriter
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
-import std.meta.annotation
 import std.meta.text
 import std.sync.Cancel
 import std.sync.Channel
@@ -105,7 +106,7 @@ pub const SocketError = enum {
 fn Next(comptime In: type) type {
     enum {
         Message(In),
-        // an undecoded message was copied to the caller's list; whether it came as text
+        // an undecoded message was copied to `Socket.raw`; whether it came as text
         Raw(bool),
         // the bell rang: a room queued frames, or dropped the member
         Rung,
@@ -131,23 +132,6 @@ pub const WIRE_SUBPROTOCOL: []u8 = "charmi.wire"
 
 /// RFC 6455's "unsupported data": a text frame on a wire socket, or a packet id `In` has no variant for.
 pub const CLOSE_UNSUPPORTED: u16 = 1003
-
-fn is_packet(comptime T: type) bool {
-    comptime if T.kind_of != .Struct { return false }
-    annotation.of_type(T, wire.packet).is_some()
-}
-
-/// Whether `T` travels as std.wire: a `@wire.packet` struct, or an enum whose every variant carries one (what
-/// `wire.dispatch` reads).
-pub fn is_wire_message(comptime T: type) bool {
-    comptime if is_packet(T) { return true }
-    comptime if T.kind_of != .Enum { return false }
-    comptime if T.variants.len == 0 { return false }
-    comptime for v in T.variants {
-        comptime if not v.has_payload or not is_packet(v.payload) { return false }
-    }
-    true
-}
 
 // `*v` as a std.wire packet appended to `out`.
 fn encode_wire(comptime T: type, v: &T, out: &mut wire.Out) SocketError!void {
@@ -181,6 +165,8 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
         // `session.frames` at the last ping: no new frame since means the client said nothing.
         frames_at_ping: usize,
         pinged: bool,
+        // the last message `recv_bytes` took, undecoded
+        raw: List(u8),
 
         const Self = @This()
         /// The message types (`web.socket` reads them off the handler).
@@ -188,7 +174,7 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
         pub const Outgoing = Out
         pub const IS_WEB_SOCKET = true
         /// Both message types are std.wire messages: a client may ask for binary frames.
-        pub const WIRE_TYPES = is_wire_message(In) and is_wire_message(Out)
+        pub const WIRE_TYPES = wire.is_message(In) and wire.is_message(Out)
 
         /// A socket on a connection `Response.upgrade` handed over (`web.socket` makes it).
         pub fn init(
@@ -212,7 +198,8 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
                 refused: None,
                 alloc: alloc,
                 frames_at_ping: 0,
-                pinged: false
+                pinged: false,
+                raw: List(u8).init(alloc)
             })
         }
 
@@ -222,7 +209,7 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
         /// until the next `recv`.
         pub fn recv(self: &mut Self) SocketError!?In {
             loop {
-                match self.next(None, None)? {
+                match self.next(None, false)? {
                     .Message(m) => return Ok(Some(m)),
                     .Raw(_) | .Rung => {},
                     .Closed => return Ok(None),
@@ -234,8 +221,11 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
         /// None once the socket is closed.  For a protocol of your own beside the typed messages.
         pub fn recv_bytes(self: &mut Self, out: &mut List(u8)) SocketError!?bool {
             loop {
-                match self.next(None, Some(&mut *out))? {
-                    .Raw(text) => return Ok(Some(text)),
+                match self.next(None, true)? {
+                    .Raw(text) => {
+                        out.extend_from_slice(self.raw.as_slice())?
+                        return Ok(Some(text))
+                    },
                     .Message(m) => mem.dispose(In, m),  // not with a raw sink
                     .Rung => {},
                     .Closed => return Ok(None),
@@ -299,9 +289,20 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
 
         /// Frees the socket (the connection is the server's).
         pub fn deinit(self: Self) void {
-            let Self { up, session, opts, binary, chosen, refused, alloc, frames_at_ping, pinged } =
-                self
+            let Self {
+                up,
+                session,
+                opts,
+                binary,
+                chosen,
+                refused,
+                alloc,
+                frames_at_ping,
+                pinged,
+                raw,
+            } = self
             session.deinit()
+            raw.deinit()
         }
 
         // Writes what the session queued.
@@ -332,16 +333,11 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
             self.session.abandon()
         }
 
-        // The next message (decoded, or copied to `raw`), a ring of `bell`, or the end of the socket.
-        pub(package) fn next(
-            self: &mut Self,
-            bell: ?&Channel(u8),
-            raw: ?&mut List(u8),
-        ) SocketError!Next(In) {
+        // The next message (decoded, or with `raw` copied to `self.raw`), a ring of `bell`, or the end of the socket.
+        pub(package) fn next(self: &mut Self, bell: ?&Channel(u8), raw: bool) SocketError!Next(In) {
             var buf: [READ_CHUNK]u8 = [0u8] ** READ_CHUNK
-            var sink = raw
             loop {
-                if self.take_message(&mut sink) is Some(m) {
+                if self.take_message(raw) is Some(m) {
                     let _ = self.flush()  // pongs owed before the message; a failure closes the socket
                     return Ok(m)
                 }
@@ -390,9 +386,9 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
             self.flush()
         }
 
-        // The next whole message, as an `In` or copied to `raw`; None when none is whole (or the session ended:
+        // The next whole message, as an `In` or (with `raw`) copied to `self.raw`; None when none is whole (or the session ended:
         // bad JSON or a malformed packet is 1007, an unknown packet id or a text frame on a binary socket 1003).
-        fn take_message(self: &mut Self, raw: &mut ?&mut List(u8)) ?Next(In) {
+        fn take_message(self: &mut Self, raw: bool) ?Next(In) {
             let m = match self.session.process() {
                 Ok(Some(m)) => m,
                 Ok(None) => return None,
@@ -401,9 +397,10 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
                     return None
                 },
             }
-            if raw is Some(out) {
+            if raw {
                 let text = m.text
-                if out.extend_from_slice(m.data).is_err() { return None }
+                self.raw.clear()
+                if self.raw.extend_from_slice(m.data).is_err() { return None }
                 return Some(Next(In).Raw(text))
             }
             comptime if Self.WIRE_TYPES {
@@ -1093,7 +1090,7 @@ pub fn Seat(comptime W: type, comptime R: type) type {
                     self.sock.close(ws.CLOSE_POLICY)
                     return Ok(None)
                 }
-                match self.sock.next(Some(bell), None)? {
+                match self.sock.next(Some(bell), false)? {
                     .Message(m) => return Ok(Some(m)),
                     .Raw(_) => {},
                     .Rung => {},
@@ -1163,7 +1160,7 @@ fn frame_message(
     out: &mut wire.Out,
     alloc: Allocator,
 ) SocketError!void {
-    comptime if is_wire_message(T) {
+    comptime if wire.is_message(T) {
         if binary {
             defer var body = wire.Out.init(alloc)
             encode_wire(T, v, &mut body)?

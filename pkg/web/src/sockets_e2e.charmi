@@ -1,7 +1,8 @@
 // End-to-end tests of web.sockets: a real server on 127.0.0.1 and raw-socket clients on the same scheduler, each
 // step waiting on the frame it expects (no timers): two clients in one room, a broadcast, a clean close, an
 // oversized frame, a full room and a foreign origin; then std.wire messages in binary frames beside a JSON client
-// in the same room, an unknown packet id and a malformed packet.  Each broadcast is encoded once per codec in its
+// in the same room, an unknown packet id and a malformed packet; then the raw layer (`recv_bytes`, `send_text`,
+// `send_binary`) after a typed message.  Each broadcast is encoded once per codec in its
 // room, counted by `Rooms.encodes`.
 
 import sockets
@@ -36,6 +37,12 @@ pub const Total = struct { pub n: i64 }
 pub const Up = enum { Add(Add) }
 
 pub const Down = enum { Total(Total) }
+
+@wire.packet(3)
+pub const Shout = struct { pub n: i64, @wire.field(.Zigzag) pub d: i32 }
+
+@wire.packet(4)
+pub const Echo = struct { pub n: i64, @wire.field(.Zigzag) pub d: i32 }
 
 const App = struct { rooms: Rooms(Note, i64), wire_rooms: Rooms(Down, i64) }
 
@@ -80,6 +87,19 @@ fn play_wire(app: &App, req: &http.Request, sock: &mut Socket(Up, Down)) !void {
     Ok()
 }
 
+// One typed message, echoed; then the raw layer: each undecoded message goes back
+// through `send_text` or `send_binary`, as it came.
+fn echo(app: &App, req: &http.Request, sock: &mut Socket(Shout, Echo)) !void {
+    let shout = sock.recv()? ?? return Ok()
+    sock.send(&Echo { n: shout.n, d: shout.d })?
+    defer var raw = List(u8).init(req.allocator())
+    loop {
+        raw.clear()
+        let text = sock.recv_bytes(&mut raw)? ?? return Ok()
+        if text { sock.send_text(raw.as_slice())? } else { sock.send_binary(raw.as_slice())? }
+    }
+}
+
 const SMALL = SocketOptions {
     max_message: 64,
     ping_every: SocketOptions.default().ping_every,
@@ -89,6 +109,7 @@ const SMALL = SocketOptions {
 const ROUTES = (
     sockets.socket_with("/ws/{room}", play, SMALL),
     sockets.socket("/wire/{room}", play_wire),
+    sockets.socket("/echo", echo),
 )
 
 fn deinit_app(app: App) void {
@@ -251,6 +272,31 @@ const SeenWire = struct {
     both_got_sum: bool,
     unknown_id: u16,
     malformed: u16,
+    echoed: bool,
+    raw_text: bool,
+    raw_binary: bool,
+}
+
+// A frame that is `op` with payload `want`, the next one read.
+fn next_is(c: &mut Client, op: u8, want: []u8, alloc: Allocator) !bool {
+    defer var p = List(u8).init(alloc)
+    let got = c.frame(&mut p)? ?? return Ok(false)
+    Ok(got == op and p.as_slice() == want)
+}
+
+fn echo_steps(env: &Env, addr: SocketAddr, seen: &mut SeenWire) !void {
+    let alloc = env.allocator()
+    defer var head = List(u8).init(alloc)
+    defer var e = Client.open(env, addr, "/echo", WIRE_OFFER, alloc)?
+    e.status(&mut head)?
+    // `Shout { n: 5, d: -1 }`: id 3, the i64 little-endian, the zigzag varint
+    e.send(ws.OP_BINARY, &[0x03u8, 5, 0, 0, 0, 0, 0, 0, 0, 1], alloc)?
+    seen.echoed = next_is(&mut e, ws.OP_BINARY, &[0x04u8, 5, 0, 0, 0, 0, 0, 0, 0, 1], alloc)?
+    e.send(ws.OP_TEXT, "not a Shout", alloc)?
+    seen.raw_text = next_is(&mut e, ws.OP_TEXT, "not a Shout", alloc)?
+    e.send(ws.OP_BINARY, &[0xffu8, 0], alloc)?
+    seen.raw_binary = next_is(&mut e, ws.OP_BINARY, &[0xffu8, 0], alloc)?
+    Ok()
 }
 
 const WIRE_OFFER: []u8 = "Sec-WebSocket-Protocol: charmi.wire\r\n"
@@ -367,7 +413,10 @@ test "rooms over JSON and std.wire: broadcast, close codes and reasons, a full r
         a_saw_two: false,
         both_got_sum: false,
         unknown_id: 0,
-        malformed: 0
+        malformed: 0,
+        echoed: false,
+        raw_text: false,
+        raw_binary: false
     }
     var failed = false
     let sched = Scheduler.init(alloc, env.clock())?
@@ -384,7 +433,8 @@ test "rooms over JSON and std.wire: broadcast, close codes and reasons, a full r
         stop,
     | () {
         failed = steps(&env, addr, &mut seen).is_err() or
-            wire_steps(&env, addr, &mut seen_wire).is_err()
+            wire_steps(&env, addr, &mut seen_wire).is_err() or
+            echo_steps(&env, addr, &mut seen_wire).is_err()
         _ = stop.try_send(Signal.Terminate)
     })
     client.join()
@@ -406,4 +456,7 @@ test "rooms over JSON and std.wire: broadcast, close codes and reasons, a full r
     testing.expect_eq(1007, seen_wire.malformed)?
     // std.wire: A's join (binary only: 1), B's join and the sum (both codecs: 2 each), C's join (2)
     testing.expect_eq(7, app.wire_rooms.encodes())?
+    // a typed echo, then the raw layer
+    testing.expect(seen_wire.echoed)?
+    testing.expect(seen_wire.raw_text and seen_wire.raw_binary)?
 }

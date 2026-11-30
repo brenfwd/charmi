@@ -29,7 +29,7 @@
 //   declarations of the browser client (web.client); `web.write_types` writes both files.
 // * `web.socket("/ws/{room}", play)` is a WebSocket route: `play` gets the upgrade request and a typed
 //   `web.Socket(In, Out)` (JSON, or std.wire binary frames when both types are std.wire messages and the client
-//   asks) on the connection's fiber; the page's typed client is `connect<Pair>(url)` (`web.socket_typescript`); `web.Rooms(Out, State)` seats sockets in rooms
+//   asks) on the connection's fiber; the page's typed client is `connect(Pair, url)` (`web.socket_typescript`); `web.Rooms(Out, State)` seats sockets in rooms
 //   with broadcast and per-room state (web.sockets, pkg/web/docs/sockets.md).
 // * `web.tailscale_login(req)` is who a request came from when `tailscale serve` proxied it (web.tailscale).
 //
@@ -57,6 +57,7 @@ import std.io
 import std.mem
 import std.meta.text
 import std.testing
+import std.wire
 
 /// A typed live channel (web.live).
 pub fn Live(comptime T: type) type { live.Live(T) }
@@ -81,11 +82,16 @@ pub fn spa_with(comptime d: embed.Dir, comptime opts: SpaOptions) http.server.Ro
 }
 
 /// The text of a TypeScript file declaring the types a server and its front end share (std.web.ts), after the
-/// browser client's declarations (web.client): `const API_TS = web.typescript(&[Board, Message])`.
-pub fn typescript(comptime types: []type) []u8 { ts.typescript_with(client.CLIENT_DTS, types) }
+/// browser client's declarations (web.client): `const API_TS = web.typescript(&[Board, Message])`.  A std.wire
+/// message in the list (`wire.is_message`) comes with its codec in `web.WIRE` (std.wire.typescript), which a socket
+/// pair of such messages speaks.
+pub fn typescript(comptime types: []type) []u8 {
+    ts.typescript_with_wire(client.CLIENT_DTS, sockets.WIRE, types)
+}
 
-/// The TypeScript pair of a socket type, for the page's `connect<Name>(url)` (web.client): `export interface
-/// Name { send: In; recv: Out; }`.  Put `In` and `Out` in `typescript(..)`'s list too:
+/// The TypeScript pair of a socket type, which the page opens with `connect(Name, url)` (web.client): `export const
+/// Name: SocketPair<In, Out>`, carrying the std.wire codec when both types are std.wire messages (the socket then
+/// speaks binary `charmi.wire` frames), else JSON.  Put `In` and `Out` in `typescript(..)`'s list too:
 ///
 ///     const API_TS = text.concat(web.typescript(&[Say, Said]), web.socket_typescript("Chat", ChatSocket))
 pub fn socket_typescript(comptime name: []u8, comptime S: type) []u8 {
@@ -97,12 +103,17 @@ pub fn socket_typescript(comptime name: []u8, comptime S: type) []u8 {
                 "`web.socket_typescript(\"Chat\", web.Socket(Say, Said))`",
             )
         }
-        text.concat(
-            text.concat(
-                text.concat("\nexport interface ", name),
-                text.concat(" { send: ", text.name(S.Incoming)),
-            ),
-            text.concat(text.concat("; recv: ", text.name(S.Outgoing)), "; }\n"),
+        let codec = if S.WIRE_TYPES {
+            text.fmt(
+                "{{ encode: (m) => {}.encodePacket(m), decode: (b) => {}.decodePacket(b) }}",
+                (text.name(S.Incoming), text.name(S.Outgoing)),
+            )
+        } else {
+            "null"
+        }
+        text.fmt(
+            "\nexport const {}: SocketPair<{}, {}> = {{ wire: {} }};\n",
+            (name, text.name(S.Incoming), text.name(S.Outgoing), codec),
         )
     }
 }
@@ -307,6 +318,22 @@ test "a socket's TypeScript pair names its message types" {
     const Said = struct { pub who: []u8, pub text: []u8 }
     testing.expect(
         socket_typescript("Chat", Socket(Say, Said)) ==
-            "\nexport interface Chat { send: Say; recv: Said; }\n",
+            "\nexport const Chat: SocketPair<Say, Said> = { wire: null };\n",
     )?
+}
+
+@wire.packet(1)
+const Ping = struct { @wire.field(.Str, max = 100) pub text: []u8 }
+
+@wire.packet(2)
+const Pong = struct { @wire.field(.Str, max = 100) pub text: []u8, pub at: i64 }
+
+test "a socket pair of std.wire messages carries their codec" {
+    testing.expect(
+        socket_typescript("Chat", Socket(Ping, Pong)) ==
+            "\nexport const Chat: SocketPair<Ping, Pong> = { wire: { encode: (m) => Ping.encodePacket(m), decode: (b) => Pong.decodePacket(b) } };\n",
+    )?
+    const TS = typescript(&[Ping, Pong])
+    testing.expect(mem.index_of_slice(u8, TS, "  at: bigint;\n").is_some())?
+    testing.expect(mem.index_of_slice(u8, TS, "export const Pong = {").is_some())?
 }
