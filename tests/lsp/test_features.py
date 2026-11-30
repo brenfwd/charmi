@@ -2839,10 +2839,10 @@ class JsonFeatureTest(unittest.TestCase):
 FIBER_PROGRAM = """\
 import std.fiber
 import std.fiber.Conn
-import std.fiber.InboxReceiver
+import std.sync.Receiver
 import std.fiber.Scheduler
 
-fn next(c: &Conn, rx: &mut InboxReceiver(u32)) u32 {
+fn next(c: &Conn, rx: &mut Receiver(u32)) u32 {
     match fiber.select(Conn, c, u32, rx) {
         Ok(.Message(v)) => v,
         Ok(.Readable) => 1,
@@ -2928,7 +2928,7 @@ class FiberFeatureTest(unittest.TestCase):
     def test_completion(self):
         labels = self.complete("        fiber.yield_now()\n", "        fiber.\n        fiber.yield_now()\n",
                                "        fiber.", 10)
-        for name in ("Scheduler", "JoinHandle", "Conn", "Listener", "Inbox", "InboxSender", "InboxReceiver",
+        for name in ("Scheduler", "JoinHandle", "Conn", "Listener",
                      "SpawnError", "InitError", "spawn", "yield_now", "sleep", "wait_readable", "wait_writable", "wait_writable_timeout", "Stream", "connect_rfcomm",
                      "connect", "send", "lock", "select", "Selected"):
             self.assertIn(name, labels)

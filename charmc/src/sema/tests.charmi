@@ -49,6 +49,7 @@ import sema.test_cases
 import sema.test_cases.CASE_PARAM_TYPES
 import sema.test_cases.RunTest
 import sema.test_cases.test_case_fn
+import sema.test_fixtures
 import sema.type_eval
 import sema.type_eval_lookup.const_type_value
 import sema.types
@@ -187,6 +188,51 @@ fn collect_in(ck: &mut Checker, order: []ModId) Abort!void {
     r
 }
 
+// True when the block is not part of this run: `charmi test` skips the `bench` blocks,
+// `charmi bench` the `test` blocks; a check that runs nothing (the language server) sees both.
+fn skips_block(ck: &mut Checker, m: ModId, td: &ast.TestDecl, buf: &mut List(u8)) Abort!bool {
+    if td.is_bench and ck.v.test_runner and not ck.v.bench_mode {
+        if not ck.v.fuzz_mode { skip_bench(ck, m, td.name, buf)? }
+        return Ok(true)
+    }
+    if td.is_bench and not ck.v.bench_mode and std_scope(ck, "bench").is_none() { return Ok(true) }
+    Ok((not td.is_bench and ck.v.bench_mode) or (not td.is_fuzz and ck.v.fuzz_mode))
+}
+
+// N0201 (true) for a `fuzz` block, or a test with fixture parameters, in a module that does not
+// import `std.testing`: the generated function calls it.  A `fuzz` block's function takes no
+// parameter (its parameters are drawn in the body).
+fn needs_testing_import(
+    ck: &mut Checker,
+    m: ModId,
+    td: &ast.TestDecl,
+    fixtures: ?test_fixtures.FixtureFn,
+    name_span: Span,
+) Abort!bool {
+    let fixtures_need = match fixtures {
+        Some(fx) => fx.uses_testing,
+        None => false,
+    }
+    let needs = td.is_fuzz or fixtures_need
+    if not needs or lookup_in(ck, m, "testing")?.is_some() { return Ok(false) }
+    let msg = ck.ds.text(
+        if td.is_fuzz {
+            "`fuzz` blocks need `std.testing`, which is not imported here"
+        } else {
+            "a test with fixture parameters needs `std.testing`, which is not imported here"
+        },
+    )?
+    let help = ck.ds.text(
+        if td.is_fuzz {
+            "add `import std.testing` at the top of the file (the same import the `testing.expect*` calls of a test need)"
+        } else {
+            "add `import std.testing` at the top of the file: the runner builds each fixture with `testing.fixture`"
+        },
+    )?
+    n0201(ck, name_span, msg, "no `testing` in scope", help)?
+    Ok(true)
+}
+
 fn collect_mods(ck: &mut Checker, order: []ModId, buf: &mut List(u8)) Abort!void {
     for m in order {
         let ms = *ck.res.mods.get(m)?
@@ -204,15 +250,7 @@ fn collect_mods(ck: &mut Checker, order: []ModId, buf: &mut List(u8)) Abort!void
             i += 1
             let node = *ck.ast.get(item)?
             let Kind.TestDecl(td) = node.kind else { continue }
-            // `charmi test` skips the `bench` blocks, `charmi bench` the `test` blocks; a check
-            // that runs nothing (the language server) sees both.
-            if td.is_bench and ck.v.test_runner and not ck.v.bench_mode {
-                if not ck.v.fuzz_mode { skip_bench(ck, m, td.name, buf)? }
-                continue
-            }
-            if td.is_bench and not ck.v.bench_mode and std_scope(ck, "bench").is_none() { continue }
-            if not td.is_bench and ck.v.bench_mode { continue }
-            if not td.is_fuzz and ck.v.fuzz_mode { continue }
+            if skips_block(ck, m, &td, buf)? { continue }
             let name_span = td.name_span ?? node.span
             buf.clear()
             embed_tests.test_display(ck.ast.text.get(td.name), buf)?
@@ -224,19 +262,21 @@ fn collect_mods(ck: &mut Checker, order: []ModId, buf: &mut List(u8)) Abort!void
                 error: None,
                 ok: ok
             }))?
-            // A `fuzz` block's function takes no parameter: its parameters are drawn in the body.
-            if td.is_fuzz and lookup_in(ck, m, "testing")?.is_none() {
-                let msg = ck.ds.text(
-                    "`fuzz` blocks need `std.testing`, which is not imported here",
-                )?
-                let help = ck.ds.text(
-                    "add `import std.testing` at the top of the file (the same import the `testing.expect*` calls of a test need)",
-                )?
-                n0201(ck, name_span, msg, "no `testing` in scope", help)?
-                continue
+            // A test with fixtures (or `env: &Env`) is checked as the function `test_fixtures` makes.
+            let fixtures: ?test_fixtures.FixtureFn = if td.is_fuzz {
+                None
+            } else {
+                test_fixtures.fixture_fn(ck.alloc, &mut ck.ast, &td, name_span)?
             }
-            let fn_params = if td.is_fuzz { ast.NONE } else { td.params }
-            let fn_body = if td.is_fuzz { fuzz_body(ck, &td, name_span)? } else { td.body }
+            if needs_testing_import(ck, m, &td, fixtures, name_span)? { continue }
+            let fn_params = match fixtures {
+                Some(fx) => fx.params,
+                None => if td.is_fuzz { ast.NONE } else { td.params },
+            }
+            let fn_body = match fixtures {
+                Some(fx) => fx.body,
+                None => if td.is_fuzz { fuzz_body(ck, &td, name_span)? } else { td.body },
+            }
             let d = ck.ast.add(node.span, Kind.FnDecl(ast.FnDecl {
                 head: ast.ItemHead {
                     is_pub: false,
@@ -741,8 +781,8 @@ fn kinds_in(ck: &mut Checker, ptys: []TypeId, out: &mut List(ParamKind)) Abort!b
     Ok(true)
 }
 
-/// X0002: a test takes no parameter, `env: Env`, `alloc:
-/// Allocator` or both (in either order).
+/// X0002: the parameters the runner passes (the others are fixtures,
+/// sema.test_fixtures) are at most one `env: Env` and one `alloc: Allocator`.
 pub fn check_test_params(ck: &mut Checker) Abort!void {
     var si: usize = 0
     while si < ck.tests.test_syms.len() {
@@ -824,10 +864,10 @@ fn test_params_error(ck: &mut Checker, f: FnId, params: ast.Range) Abort!void {
     ck.ds.push(")")?
     let label = ck.ds.since(mk)
     let msg = ck.ds.text(
-        "a test takes no parameter, `env: &Env` (or `env: Env`), `alloc: Allocator` or both",
+        "a test takes at most one `env: Env` (or `env: &Env`), one `alloc: Allocator`, and fixtures",
     )?
     let help = ck.ds.text(
-        "write `test \"name\" { ... }`, `test \"name\" (env: &Env) { ... }`, `test \"name\" (alloc: Allocator) { ... }` or `test \"name\" (env: &Env, alloc: Allocator) { ... }` (`Allocator` is `std.mem.Allocator`; never `&mut Env`); the runner makes a fresh `Env`, finishes it after a test that borrows it, and passes the process allocator (decisions D-262)",
+        "write `test \"name\" (env: Env, alloc: Allocator) { ... }` (either, both or neither; `Allocator` is `std.mem.Allocator`): the runner makes a fresh `Env` and passes the process allocator (decisions D-262); any other parameter is a fixture, whose type declares `pub fn test_fixture(t: &mut testing.Context) !Self` (`testing.Rng`, `fs.TempDir`)",
     )?
     error_full(ck, "X0002", msg, Some(span), label, &[], &[], Some(help))
 }

@@ -72,7 +72,7 @@ class FixtureTests(Tmp):
         names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
         have = {rule_of(p) for p in glob.glob(os.path.join(FIXTURES, "*.charmi"))}
         self.assertEqual(sorted(set(names) - have), [])
-        self.assertEqual(len(names), 29)
+        self.assertEqual(len(names), 30)
 
     def test_fixtures(self) -> None:
         for fixture in sorted(glob.glob(os.path.join(FIXTURES, "*.charmi"))):
@@ -132,6 +132,23 @@ class SettingsTests(Tmp):
         self.assertEqual(read(os.path.join(pkg, "src/main.charmi")),
                          "fn f(a: u32) u32 {\n    var b = a\n    b +%= 1\n    b\n}\n\npub fn main() void {}\n")
         self.assertEqual(finding_rules(run(["--check"], pkg).stderr), [])
+
+    def test_fix_twice_changes_nothing_the_second_time(self) -> None:
+        pkg = self.package()
+        path = os.path.join(pkg, "src/main.charmi")
+        self.assertEqual(run(["--fix"], pkg).returncode, 0)
+        once = read(path)
+        second = run(["--fix"], pkg)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(read(path), once)
+        self.assertNotIn("rewrite:", second.stderr)
+
+    def test_fix_with_one_rule_leaves_the_other_findings(self) -> None:
+        pkg = self.package()
+        r = run(["--rule=builtin:compound-assign", "--fix"], pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read(os.path.join(pkg, "src/main.charmi")),
+                         "fn f(a: u32) u32 {\n    var b = a\n    b +%= 1\n    return b\n}\n\npub fn main() void {}\n")
 
     def test_rule_and_group_levels(self) -> None:
         pkg = self.package('[fmt.rules]\nstyle = "allow"\ncompound-assign = "forbid"\n')

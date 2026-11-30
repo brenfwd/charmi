@@ -9,6 +9,7 @@ import sema.body.BodyChecker
 import sema.control
 import sema.control_support
 import sema.control_support.HKind
+import sema.ct_cache
 import sema.ct_for
 import sema.ct_for_support
 import sema.expr
@@ -32,6 +33,7 @@ import sema.untaken.CondValue
 import sema.untaken.Narrow
 import sema.untaken.checked_branch
 import sema.untaken.checker_resolve_untaken
+import sema.untaken_hooks
 import sema.untaken_hooks.bare_comptime_scalar
 import sema.untaken_hooks.block_end_span
 import sema.untaken_hooks.bool_t
@@ -604,6 +606,12 @@ pub fn check_comptime_for(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId)
 
 /// `comptime { ... }` in run-time code (spec 6.1):
 /// checked as a comptime region, evaluated once and replaced by its value.
+/// Whether a `comptime` block of this body may use the comptime result cache: not a pre-check or definition check,
+/// not an unrolled `comptime for` body (its loop variable is not among the key's bindings), not a raw parameter.
+fn cacheable_block(bc: &BodyChecker) bool {
+    not bc.v.precheck and not bc.v.defn_check and bc.v.unrolled == 0 and not bc.v.has_raw_param
+}
+
 pub fn check_comptime_block(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -616,11 +624,13 @@ pub fn check_comptime_block(
     bc.ct.return_ok = returnable
     let first = diag_items_len(&mut ck.ds)
     let errors_before = error_count(&mut ck.ds)
+    let cache_window = cacheable_block(bc) and ct_cache.open_block(&mut ck.ds)?
     let h = check_block(ck, bc, b, expected, alt_opt, None)?
     ct_for_support.leave_ct_region(bc, saved)?
     if bc.v.precheck and trycoalesce.hty_of(ck, h) == types.NEVER {
         // A pre-check's `comptime @compile_error_at(..)` (`builtins.precheck_compile_error`) diverges, as
         // `@compile_error` does, also in a branch of a condition the pre-check cannot know: not evaluated.
+        ct_cache.close_block(&mut ck.ds, cache_window)?
         return Ok(h)
     }
     let errors_checked = error_count(&mut ck.ds)
@@ -628,14 +638,14 @@ pub fn check_comptime_block(
     let end = block_end_span(&mut ck.ast, b)
     if returnable { ck.v.ct_return_ty = Some(trycoalesce.hfn_ret(ck, bc)) }
     ck.v.ct_returned = state.CT_NOT_RETURNED
-    let res = finish_comptime(
-        ck,
-        h,
-        first,
-        errors_before,
-        b_span,
-        "evaluating this `comptime` block",
-    )?
+    let what = "evaluating this `comptime` block"
+    let finished = if cache_window {
+        untaken_hooks.finish_block_comptime(ck, bc.v.sym, h, first, errors_before, b_span, what)
+    } else {
+        finish_comptime(ck, h, first, errors_before, b_span, what)
+    }
+    ct_cache.close_block(&mut ck.ds, cache_window)?
+    let res = finished?
     ck.v.ct_return_ty = None
     let returned = ck.v.ct_returned
     ck.v.ct_returned = state.CT_NOT_RETURNED

@@ -75,7 +75,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   safe wrappers, key handling and APIs over the library are fine.  A primitive no vendored library has means
   vendoring one, not writing one.
 
-- **No backward compatibility before 1.0.**  No deprecated aliases, old-name wrappers, doc redirects or compat flags: rename or move, then update every caller in this repo.  Downstream apps (fridgie, agentio, the only users) migrate with a temporary `charmi fix` codemod, deleted once they have.
+- **No backward compatibility before 1.0.**  No deprecated aliases, old-name wrappers, doc redirects or compat flags: rename or move, then update every caller in this repo.  Downstream apps (fridgie, agentio, the only users) migrate with an inline one-off `charmi fix` rule (`charmi fix --rule - <<'EOF'`, docs/tooling.md "One-off migrations") that the changelog gives each app to run; nothing is checked in.
 
 - **Compatible licenses only.**  Every vendored or third-party dependency is permissively licensed and compatible
   with Charmi's Apache-2.0 WITH LLVM-exception (release charmc embeds them and their texts): MIT, BSD-2/3-Clause,

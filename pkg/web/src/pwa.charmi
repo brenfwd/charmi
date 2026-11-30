@@ -20,8 +20,10 @@
 // * `sw.js` is served `Cache-Control: no-cache` with `Service-Worker-Allowed: /`, and the client snippet
 //   registers it;
 // * `Manifest.update(web.Update.Prompt)`: the new worker waits instead of taking over; the page hears the window
-//   event `charmi:update-ready` and calls `charmi.update()` when it chooses (a mid-game reload loses state).
-//   `charmi:install-ready` and `charmi.install()` give the page its own install button.
+//   event `charmi:update-ready` and calls `charmi.update()` when it chooses (an unsaved form, a call in progress).
+//   `web.Update.Manual` waits the same way and announces nothing (the browser's default; the app drives the
+//   registration itself).  `charmi:install-ready` and `charmi.install()` give the page its own install button;
+//   `charmi:installed` fires once the app is installed.
 
 import std.collections.List
 import std.embed
@@ -35,14 +37,19 @@ pub const Update = enum {
     /// The new worker takes over at once and the page reloads (the default; right for apps without in-page state).
     Reload,
     /// The new worker waits: the page gets a `charmi:update-ready` window event and calls `charmi.update()` when
-    /// it is a good moment (between game rounds, after a save); the page reloads once the worker controls it.
+    /// it is a good moment (no unsaved input, no call in progress); the page reloads once the worker controls it.
     Prompt,
+    /// The new worker waits, as the browser's default does, and nothing is announced: the page watches the service
+    /// worker registration itself, or the worker takes over once every tab of the app is closed.
+    Manual,
 }
 
-fn update_name(u: Update) []u8 {
+/// The policy's name: the worker's `UPDATE` and the client tag's `data-update`.
+pub fn update_name(u: Update) []u8 {
     match u {
         .Reload => "reload",
         .Prompt => "prompt",
+        .Manual => "manual",
     }
 }
 
@@ -56,6 +63,8 @@ pub const Display = enum {
     MinimalUi,
     /// A normal browser tab.
     Browser,
+    /// Standalone with the title bar's area given to the page (only meaningful in `display_override`).
+    WindowControlsOverlay,
 }
 
 /// The orientations an installed app may lock to (`orientation`, W3C values).
@@ -91,6 +100,7 @@ fn display_name(d: Display) []u8 {
         .Fullscreen => "fullscreen",
         .MinimalUi => "minimal-ui",
         .Browser => "browser",
+        .WindowControlsOverlay => "window-controls-overlay",
     }
 }
 
@@ -146,18 +156,147 @@ pub const Icon = struct {
     }
 }
 
+/// The direction of the manifest's text members (`dir`).
+pub const TextDir = enum {
+    LeftToRight,
+    RightToLeft,
+    /// Decided from the text.
+    Auto,
+}
+
+fn text_dir_name(d: TextDir) []u8 {
+    match d {
+        .LeftToRight => "ltr",
+        .RightToLeft => "rtl",
+        .Auto => "auto",
+    }
+}
+
+/// A launcher shortcut of the installed app (long-press the icon): a name and a URL inside the app's scope.
+pub const Shortcut = struct {
+    pub name: []u8,
+    pub url: []u8,
+    pub short_name: []u8,
+    pub description: []u8,
+
+    /// A shortcut called `name` that opens `url`.
+    pub fn to(name: []u8, url: []u8) Shortcut {
+        Shortcut { name: name, url: url, short_name: "", description: "" }
+    }
+
+    /// The name where there is little room.
+    pub fn short(self: Self, short_name: []u8) Shortcut {
+        var s = self
+        s.short_name = short_name
+        s
+    }
+
+    /// A sentence about it.
+    pub fn describe(self: Self, description: []u8) Shortcut {
+        var s = self
+        s.description = description
+        s
+    }
+}
+
+/// A store-listing screenshot of the app: a file of the embedded tree.
+pub const Screenshot = struct {
+    /// Its path in the tree.
+    pub src: []u8,
+    /// Where it is served.
+    pub url: []u8,
+    /// `"1280x720"`.
+    pub sizes: []u8,
+    pub mime: []u8,
+    /// A description for assistive technology (left out when empty).
+    pub label: []u8,
+    /// `"wide"` or `"narrow"` (left out when empty).
+    pub form_factor: []u8,
+    // Where the screenshot was named: a missing file is reported there.
+    at: Span,
+
+    /// A PNG of `w` by `h` pixels.
+    pub fn png(comptime src: []u8, comptime w: u32, comptime h: u32) Screenshot {
+        Screenshot {
+            src: src,
+            url: text.concat("/", src),
+            sizes: text.fmt("{}x{}", (w, h)),
+            mime: "image/png",
+            label: "",
+            form_factor: "",
+            at: @caller_span()
+        }
+    }
+
+    /// A JPEG of `w` by `h` pixels.
+    pub fn jpeg(comptime src: []u8, comptime w: u32, comptime h: u32) Screenshot {
+        Screenshot {
+            src: src,
+            url: text.concat("/", src),
+            sizes: text.fmt("{}x{}", (w, h)),
+            mime: "image/jpeg",
+            label: "",
+            form_factor: "",
+            at: @caller_span()
+        }
+    }
+
+    /// What the screenshot shows.
+    pub fn labeled(self: Self, label: []u8) Screenshot {
+        var s = self
+        s.label = label
+        s
+    }
+
+    /// For wide (desktop) windows.
+    pub fn wide(self: Self) Screenshot {
+        var s = self
+        s.form_factor = "wide"
+        s
+    }
+
+    /// For narrow (phone) windows.
+    pub fn narrow(self: Self) Screenshot {
+        var s = self
+        s.form_factor = "narrow"
+        s
+    }
+}
+
+// `xs` and `x` after it (the lists of a manifest grow one builder call at a time, at compile time).
+fn appended(comptime T: type, comptime xs: []T, comptime x: T) []T {
+    comptime {
+        let n = xs.len +% 1
+        let buf = @comptime_alloc(T, n)
+        var k: usize = 0
+        for old in xs {
+            unsafe { *buf.add(k) = old }  // SAFETY: `k < n`, each slot written once
+            k +%= 1
+        }
+        unsafe { *buf.add(k) = x }  // SAFETY: `k == n - 1`
+        @comptime_slice(buf, n)
+    }
+}
+
 /// The web app manifest; build it with `named` and the methods below (each returns the changed manifest).
 pub const Manifest = struct {
     pub name: []u8,
     pub short_name: []u8,
     pub description: []u8,
     pub start_url: []u8,
-    pub scope: []u8,
+    pub app_id: []u8,
+    pub scope_path: []u8,
     pub display: Display,
+    pub display_overrides: []Display,
     pub locked_orientation: ?Orientation,
     pub theme_color: []u8,
     pub background_color: []u8,
     pub icons: []Icon,
+    pub shortcut_list: []Shortcut,
+    pub category_list: [][]u8,
+    pub screenshot_list: []Screenshot,
+    pub language: []u8,
+    pub text_direction: ?TextDir,
     pub update_policy: Update,
 
     /// A standalone app called `name` that starts at `/` and covers the whole site.
@@ -167,12 +306,19 @@ pub const Manifest = struct {
             short_name: name,
             description: "",
             start_url: "/",
-            scope: "/",
+            app_id: "",
+            scope_path: "/",
             display: Display.Standalone,
+            display_overrides: &[],
             locked_orientation: None,
             theme_color: "",
             background_color: "",
             icons: &[],
+            shortcut_list: &[],
+            category_list: &[],
+            screenshot_list: &[],
+            language: "",
+            text_direction: None,
             update_policy: Update.Reload
         }
     }
@@ -206,6 +352,63 @@ pub const Manifest = struct {
         m
     }
 
+    /// The display modes to try, first supported wins, before falling back to `shown` (`display_override`).
+    pub fn display_override(comptime self: Self, comptime modes: []Display) Manifest {
+        var m = self
+        m.display_overrides = modes
+        m
+    }
+
+    /// The app's identity (`id`, a URL path); the start URL when not set.  Set it before the start URL ever
+    /// changes, or browsers treat the app as a new one.
+    pub fn id(self: Self, app_id: []u8) Manifest {
+        var m = self
+        m.app_id = app_id
+        m
+    }
+
+    /// The URLs the app covers (`/` unless set); a link outside it opens in the browser.
+    pub fn scope(self: Self, path: []u8) Manifest {
+        var m = self
+        m.scope_path = path
+        m
+    }
+
+    /// The language of the manifest's text (a BCP 47 tag, `"en-US"`).
+    pub fn lang(self: Self, tag: []u8) Manifest {
+        var m = self
+        m.language = tag
+        m
+    }
+
+    /// The direction of the manifest's text (left out, so `auto`, unless set).
+    pub fn dir(self: Self, d: TextDir) Manifest {
+        var m = self
+        m.text_direction = Some(d)
+        m
+    }
+
+    /// One more launcher shortcut.
+    pub fn shortcut(comptime self: Self, comptime s: Shortcut) Manifest {
+        var m = self
+        m.shortcut_list = appended(Shortcut, self.shortcut_list, s)
+        m
+    }
+
+    /// One more store category (`"productivity"`, `"games"`; the W3C list).
+    pub fn category(comptime self: Self, comptime c: []u8) Manifest {
+        var m = self
+        m.category_list = appended([]u8, self.category_list, c)
+        m
+    }
+
+    /// One more store-listing screenshot.
+    pub fn screenshot(comptime self: Self, comptime s: Screenshot) Manifest {
+        var m = self
+        m.screenshot_list = appended(Screenshot, self.screenshot_list, s)
+        m
+    }
+
     /// Locks the app to an orientation (left out of the manifest, so the device decides, unless set).
     pub fn orientation(self: Self, o: Orientation) Manifest {
         var m = self
@@ -230,19 +433,9 @@ pub const Manifest = struct {
 
     /// One more icon.
     pub fn icon(comptime self: Self, comptime i: Icon) Manifest {
-        comptime {
-            let n = self.icons.len +% 1
-            let buf = @comptime_alloc(Icon, n)
-            var k: usize = 0
-            for old in self.icons {
-                unsafe { *buf.add(k) = old }  // SAFETY: `k < n`, each slot written once
-                k +%= 1
-            }
-            unsafe { *buf.add(k) = i }  // SAFETY: `k == n - 1`
-            var m = self
-            m.icons = @comptime_slice(buf, n)
-            m
-        }
+        var m = self
+        m.icons = appended(Icon, self.icons, i)
+        m
     }
 
     /// The manifest as JSON text, made at compile time: unset (empty) fields are left out, icon paths absolute.
@@ -252,29 +445,88 @@ pub const Manifest = struct {
             out = member(out, "name", self.name)
             out = member(out, "short_name", self.short_name)
             out = member(out, "description", self.description)
-            out = member(out, "id", self.start_url)
+            out = member(out, "lang", self.language)
+            if self.text_direction is Some(d) {
+                out = member(out, "dir", text_dir_name(d))
+            }
+            out = member(out, "id", if self.app_id.len == 0 { self.start_url } else { self.app_id })
             out = member(out, "start_url", self.start_url)
-            out = member(out, "scope", self.scope)
+            out = member(out, "scope", self.scope_path)
             out = member(out, "display", display_name(self.display))
+            out = array_member(out, "display_override", display_override_json(self))
             if self.locked_orientation is Some(o) {
                 out = member(out, "orientation", orientation_name(o))
             }
             out = member(out, "theme_color", self.theme_color)
             out = member(out, "background_color", self.background_color)
-            out = text.concat(out, "\"icons\":[")
-            var first = true
-            for i in self.icons {
-                if not first { out = text.concat(out, ",") }
-                first = false
-                var icon: []u8 = "{"
-                icon = member(icon, "src", i.url)
-                icon = member(icon, "sizes", i.sizes)
-                icon = member(icon, "type", i.mime)
-                icon = member(icon, "purpose", i.purpose)
-                out = text.concat(out, text.concat(trim_comma(icon), "}"))
-            }
-            text.concat(out, "]}")
+            out = array_member(out, "categories", categories_json(self))
+            out = array_member(out, "screenshots", screenshots_json(self))
+            out = array_member(out, "shortcuts", shortcuts_json(self))
+            // `icons` is always there, and last: it closes the object
+            text.fmt("{}\"icons\":[{}]}}", (out, icons_json(self)))
         }
+    }
+}
+
+fn display_override_json(comptime m: Manifest) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for d in m.display_overrides { out = list_item(out, quoted(display_name(d))) }
+        out
+    }
+}
+
+fn categories_json(comptime m: Manifest) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for c in m.category_list { out = list_item(out, quoted(c)) }
+        out
+    }
+}
+
+fn icons_json(comptime m: Manifest) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for i in m.icons {
+            var o: []u8 = ""
+            o = member(o, "src", i.url)
+            o = member(o, "sizes", i.sizes)
+            o = member(o, "type", i.mime)
+            o = member(o, "purpose", i.purpose)
+            out = list_item(out, object(o))
+        }
+        out
+    }
+}
+
+fn screenshots_json(comptime m: Manifest) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for s in m.screenshot_list {
+            var o: []u8 = ""
+            o = member(o, "src", s.url)
+            o = member(o, "sizes", s.sizes)
+            o = member(o, "type", s.mime)
+            o = member(o, "label", s.label)
+            o = member(o, "form_factor", s.form_factor)
+            out = list_item(out, object(o))
+        }
+        out
+    }
+}
+
+fn shortcuts_json(comptime m: Manifest) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for s in m.shortcut_list {
+            var o: []u8 = ""
+            o = member(o, "name", s.name)
+            o = member(o, "short_name", s.short_name)
+            o = member(o, "description", s.description)
+            o = member(o, "url", s.url)
+            out = list_item(out, object(o))
+        }
+        out
     }
 }
 
@@ -284,6 +536,29 @@ fn member(comptime out: []u8, comptime key: []u8, comptime value: []u8) []u8 {
         if value.len == 0 { return out }
         text.fmt("{}\"{}\":\"{}\",", (out, key, escaped(value)))
     }
+}
+
+// `"key":[items],` appended to `out`, unless `items` (comma-separated JSON values) is empty.
+fn array_member(comptime out: []u8, comptime key: []u8, comptime items: []u8) []u8 {
+    comptime {
+        if items.len == 0 { return out }
+        text.fmt("{}\"{}\":[{}],", (out, key, items))
+    }
+}
+
+// `members` (`"k":"v",` pairs) as a JSON object.
+fn object(comptime members: []u8) []u8 {
+    comptime text.concat(text.concat("{", trim_comma(members)), "}")
+}
+
+// `s` as a JSON string.
+fn quoted(comptime s: []u8) []u8 {
+    comptime text.concat("\"", text.concat(escaped(s), "\""))
+}
+
+// `list` with the JSON value `item` after it.
+fn list_item(comptime list: []u8, comptime item: []u8) []u8 {
+    comptime if list.len == 0 { item } else { text.fmt("{},{}", (list, item)) }
 }
 
 fn trim_comma(comptime s: []u8) []u8 {
@@ -309,8 +584,19 @@ fn escaped(comptime s: []u8) []u8 {
     }
 }
 
-/// A compile error at the manifest when one of its icons is not a file of `d`.
+/// A compile error at the manifest when one of its icons or screenshots is not a file of `d`.
 pub fn check_icons(comptime d: embed.Dir, comptime m: Manifest) void {
+    comptime for s in m.screenshot_list {
+        comptime if not d.contains(s.src) {
+            comptime @compile_error_at(
+                s.at,
+                text.fmt(
+                    "web.pwa: the manifest's screenshot `{}` is not in the embedded tree: add the file, or fix the path (relative to the @embed_dir, no leading `/`)",
+                    s.src,
+                ),
+            )
+        }
+    }
     comptime for i in m.icons {
         comptime if not d.contains(i.src) {
             comptime @compile_error_at(
@@ -457,6 +743,33 @@ test "the manifest's JSON leaves out what is not set" {
     testing.expect_eq([]u8, want, M.json())?
 }
 
+test "the manifest's identity, scope, language and direction" {
+    const M = Manifest
+        .named("notes")
+        .id("/notes")
+        .scope("/app/")
+        .starts_at("/app/home")
+        .lang("en-US")
+        .dir(TextDir.Auto)
+    let want =
+        "{\"name\":\"notes\",\"short_name\":\"notes\",\"lang\":\"en-US\",\"dir\":\"auto\",\"id\":\"/notes\",\"start_url\":\"/app/home\",\"scope\":\"/app/\",\"display\":\"standalone\",\"icons\":[]}"
+    testing.expect_eq([]u8, want, M.json())?
+}
+
+test "the manifest's display_override, categories, shortcuts and screenshots" {
+    const M = Manifest
+        .named("notes")
+        .display_override(&[Display.WindowControlsOverlay, Display.MinimalUi])
+        .category("productivity")
+        .category("utilities")
+        .shortcut(Shortcut.to("New note", "/new").short("New").describe("Start a blank note"))
+        .shortcut(Shortcut.to("Search", "/search"))
+        .screenshot(Screenshot.png("shot.png", 1280, 720).labeled("The list").wide())
+    let want =
+        "{\"name\":\"notes\",\"short_name\":\"notes\",\"id\":\"/\",\"start_url\":\"/\",\"scope\":\"/\",\"display\":\"standalone\",\"display_override\":[\"window-controls-overlay\",\"minimal-ui\"],\"categories\":[\"productivity\",\"utilities\"],\"screenshots\":[{\"src\":\"/shot.png\",\"sizes\":\"1280x720\",\"type\":\"image/png\",\"label\":\"The list\",\"form_factor\":\"wide\"}],\"shortcuts\":[{\"name\":\"New note\",\"short_name\":\"New\",\"description\":\"Start a blank note\",\"url\":\"/new\"},{\"name\":\"Search\",\"url\":\"/search\"}],\"icons\":[]}"
+    testing.expect_eq([]u8, want, M.json())?
+}
+
 test "the service worker lists the tree under its build" (alloc: mem.Allocator) {
     var out = List(u8).init(alloc)
     let made = service_worker(TREE, "0123456789abcdef", Update.Reload, &mut out).is_ok()
@@ -493,8 +806,17 @@ test "the service worker's update policy" (alloc: mem.Allocator) {
         mem.index_of_slice(u8, p, msg).is_some()
     testing.expect(ok)?
     const PROMPTED = Manifest.named("a").update(Update.Prompt).update_policy
+    const MANUAL = Manifest.named("a").update(Update.Manual).update_policy
     const DEFAULT = Manifest.named("a").update_policy
-    testing.expect(PROMPTED == Update.Prompt and DEFAULT == Update.Reload)?
+    testing.expect(
+        PROMPTED == Update.Prompt and MANUAL == Update.Manual and DEFAULT == Update.Reload,
+    )?
+    // Manual waits like Prompt: the worker does not skip waiting, and its name reaches the worker
+    defer var manual = List(u8).init(alloc)
+    service_worker(TREE, "0123456789abcdef", Update.Manual, &mut manual)?
+    testing.expect(
+        mem.index_of_slice(u8, manual.as_slice(), "const UPDATE = \"manual\";").is_some(),
+    )?
 }
 
 test "the push fragment is a classic script that adds only push handlers" {
