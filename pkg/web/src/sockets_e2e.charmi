@@ -1,0 +1,247 @@
+// End-to-end tests of web.sockets: a real server on 127.0.0.1 and raw-socket clients on the same scheduler, each
+// step waiting on the frame it expects (no timers): two clients in one room, a broadcast, a clean close, an
+// oversized frame and a foreign origin.
+
+import sockets
+import sockets.Rooms
+import sockets.Socket
+import sockets.SocketOptions
+import std.collections.List
+import std.env.Env
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.http
+import std.http.websocket as ws
+import std.mem
+import std.mem.Allocator
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.testing
+import std.wire
+
+const Note = struct { pub n: i64 }
+
+const App = struct { rooms: Rooms(Note, i64) }
+
+fn zero() i64 { 0 }
+
+// Each client is told how many are in the room when anyone joins; a message adds its `n` to the room's total,
+// which goes to everyone.
+fn play(app: &App, req: &http.Request, sock: &mut Socket(Note, Note)) !void {
+    defer var seat = app.rooms.join(sock, req.param("room") ?? "lobby")?
+    seat.broadcast(&Note { n: seat.members().truncate(i64) })?
+    while seat.recv()? is Some(note) {
+        let total = seat.with_state(fn |note| (sum) {
+            *sum = *sum +% note.n
+            *sum
+        })
+        seat.broadcast(&Note { n: total })?
+    }
+    Ok()
+}
+
+const SMALL = SocketOptions {
+    max_message: 64,
+    ping_every: SocketOptions.default().ping_every,
+    origins: &[]
+}
+
+const ROUTES = (sockets.socket_with("/ws/{room}", play, SMALL),)
+
+fn deinit_app(app: App) void {
+    let App { rooms } = app
+    rooms.deinit()
+}
+
+const E2E_STACK: usize = 262144
+const KEY: [4]u8 = [0x37, 0xfa, 0x21, 0x3d]
+
+// One raw client: its connection and what it has read and not yet taken.
+const Client = struct {
+    conn: fiber.Conn,
+    buf: List(u8),
+
+    fn open(env: &Env, addr: SocketAddr, path: []u8, origin: []u8, alloc: Allocator) !Client {
+        errdefer var c = Client { conn: fiber.connect(env.net(), addr)?, buf: List(u8).init(alloc) }
+        defer var req = List(u8).init(alloc)
+        req.extend_from_slice("GET ")?
+        req.extend_from_slice(path)?
+        req.extend_from_slice(
+            " HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+        )?
+        req.extend_from_slice(
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+        )?
+        req.extend_from_slice(origin)?
+        req.extend_from_slice("\r\n")?
+        c.conn.write_all(req.as_slice())?
+        Ok(c)
+    }
+
+    // The response head's status line; the head is taken off the buffer.
+    fn status(self: &mut Self, out: &mut List(u8)) !void {
+        loop {
+            if mem.index_of_slice(self.buf.as_slice(), "\r\n\r\n") is Some(end) {
+                let line_end = mem.index_of(self.buf.as_slice(), b'\r') ?? end
+                out.extend_from_slice(self.buf.as_slice().slice(0, line_end) ?? "")?
+                http.parse.drop_front(&mut self.buf, end +% 4)
+                return Ok()
+            }
+            if not self.fill()? { return Ok() }
+        }
+    }
+
+    // Reads more; false at the end of the stream.
+    fn fill(self: &mut Self) !bool {
+        var chunk: [4096]u8 = [0u8] ** 4096
+        let n = self.conn.read(&mut chunk)?
+        self.buf.extend_from_slice(chunk.slice(0, n) ?? "")?
+        Ok(n > 0)
+    }
+
+    // The next frame's opcode, its payload appended to `payload`; None at the end of the stream.
+    fn frame(self: &mut Self, payload: &mut List(u8)) !?u8 {
+        loop {
+            var r = wire.In { pos: 0 }
+            match wire.read(ws.WS, ws.Frame, self.buf.as_slice(), &mut r) {
+                Ok(f) => {
+                    payload.extend_from_slice(f.payload)?
+                    let op = f.opcode
+                    http.parse.drop_front(&mut self.buf, r.pos)
+                    return Ok(Some(op))
+                },
+                Err(wire.Error.Truncated(_)) => {},
+                Err(e) => return Err(e),
+            }
+            if not self.fill()? { return Ok(None) }
+        }
+    }
+
+    // Skips frames until a text frame whose payload is `want`.
+    fn expect_text(self: &mut Self, want: []u8, alloc: Allocator) !bool {
+        defer var p = List(u8).init(alloc)
+        loop {
+            p.clear()
+            let op = self.frame(&mut p)? ?? return Ok(false)
+            if op == ws.OP_TEXT and p.as_slice() == want { return Ok(true) }
+        }
+    }
+
+    // Skips frames until a close frame; its status code (0: none came).
+    fn close_code(self: &mut Self, alloc: Allocator) !u16 {
+        defer var p = List(u8).init(alloc)
+        loop {
+            p.clear()
+            let op = self.frame(&mut p)? ?? return Ok(0)
+            if op == ws.OP_CLOSE {
+                let hi = *(p.get(0) ?? &0u8) as u16
+                let lo = *(p.get(1) ?? &0u8) as u16
+                return Ok((hi << 8) | lo)
+            }
+        }
+    }
+
+    fn send(self: &mut Self, opcode: u8, payload: []u8, alloc: Allocator) !void {
+        defer var out = wire.Out.init(alloc)
+        ws.client_frame(&mut out, true, opcode, KEY, payload)?
+        self.conn.write_all(out.as_slice())?
+        Ok()
+    }
+
+    fn deinit(self: Self) void {
+        let Client { conn, buf } = self
+        conn.close()
+        buf.deinit()
+    }
+}
+
+// What the clients saw, step by step.
+const Seen = struct {
+    a_open: bool,
+    a_alone: bool,
+    a_saw_b: bool,
+    b_saw_two: bool,
+    both_got_sum: bool,
+    b_closed: u16,
+    a_too_big: u16,
+    foreign: bool,
+}
+
+fn steps(env: &Env, addr: SocketAddr, seen: &mut Seen) !void {
+    let alloc = env.allocator()
+    defer var line = List(u8).init(alloc)
+    defer var a = Client.open(env, addr, "/ws/r1", "", alloc)?
+    a.status(&mut line)?
+    seen.a_open = line.as_slice() == "HTTP/1.1 101 Switching Protocols"
+    seen.a_alone = a.expect_text("{\"n\":1}", alloc)?
+    defer var b = Client.open(env, addr, "/ws/r1", "", alloc)?
+    line.clear()
+    b.status(&mut line)?
+    seen.b_saw_two = b.expect_text("{\"n\":2}", alloc)?
+    seen.a_saw_b = a.expect_text("{\"n\":2}", alloc)?
+    // a broadcast: A's message reaches both
+    a.send(ws.OP_TEXT, "{\"n\":40}", alloc)?
+    let a_sum = a.expect_text("{\"n\":40}", alloc)?
+    b.send(ws.OP_TEXT, "{\"n\":2}", alloc)?
+    seen.both_got_sum = a_sum and
+        b.expect_text("{\"n\":42}", alloc)? and
+        a.expect_text("{\"n\":42}", alloc)?
+    // a clean close: the server answers with the same code
+    b.send(ws.OP_CLOSE, &[0x03u8, 0xe8], alloc)?
+    seen.b_closed = b.close_code(alloc)?
+    // an oversized message: 1009
+    a.send(ws.OP_TEXT, &([b'x'] ** 100), alloc)?
+    seen.a_too_big = a.close_code(alloc)?
+    // another site's page is refused before the upgrade
+    defer var c = Client.open(env, addr, "/ws/r1", "Origin: https://evil.example\r\n", alloc)?
+    line.clear()
+    c.status(&mut line)?
+    seen.foreign = mem.starts_with(u8, line.as_slice(), "HTTP/1.1 403")
+    Ok()
+}
+
+test "two clients in one room: broadcast, close, an oversized frame, a foreign origin" (env: Env) {
+    defer env.finish()
+    let alloc = env.allocator()
+    var srv = http.Server.bind(&env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let rooms = Rooms(Note, i64).init(alloc, zero)?
+    let app = App { rooms: rooms }
+    defer deinit_app(app)
+    var stops = Inbox(Signal).init(alloc, 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var seen = Seen {
+        a_open: false,
+        a_alone: false,
+        a_saw_b: false,
+        b_saw_two: false,
+        both_got_sum: false,
+        b_closed: 0,
+        a_too_big: 0,
+        foreign: false
+    }
+    var failed = false
+    let sched = Scheduler.init(alloc, env.clock())?
+    defer sched.close()
+    let server = sched.spawn_or_defer(E2E_STACK, fn |&mut srv, &app, &mut rx| () {
+        srv.run(&app, ROUTES, &mut rx)
+    })
+    let client = sched.spawn_or_defer(E2E_STACK, fn |&env, addr, &mut seen, &mut failed, stop| () {
+        failed = steps(&env, addr, &mut seen).is_err()
+        _ = stop.try_send(Signal.Terminate)
+    })
+    client.join()
+    server.join()
+    testing.expect(not failed)?
+    testing.expect(seen.a_open and seen.a_alone)?
+    testing.expect(seen.b_saw_two and seen.a_saw_b)?
+    testing.expect(seen.both_got_sum)?
+    testing.expect_eq(1000, seen.b_closed)?
+    testing.expect_eq(1009, seen.a_too_big)?
+    testing.expect(seen.foreign)?
+}
