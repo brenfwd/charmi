@@ -13,8 +13,7 @@ preprocessor over::
 
 and parsing the tokens after the marker (``errno_function_of_text``).  The
 expected shape is a dereferenced call of a function without arguments,
-``(*NAME())`` -- glibc and musl ``(*__errno_location ())``, LLVM-libc
-``(*__llvm_libc_errno())``, macOS ``(*__error())``, Bionic ``(*__errno())``
+``(*NAME())`` -- LLVM-libc ``(*__llvm_libc_errno())``, macOS ``(*__error())``, Bionic ``(*__errno())``
 -- with any number of enclosing parentheses, attributes and pointer casts.
 
 Which headers (``preprocessor_commands``):
@@ -32,7 +31,7 @@ Two more facts come from the same headers and the same commands:
 
 * ``spawn_chdir_function``: ``posix_spawn_file_actions_addchdir`` (POSIX.1-
   2024) when the preprocessed ``<spawn.h>`` declares it, else
-  ``posix_spawn_file_actions_addchdir_np`` (glibc, musl, macOS), else none;
+  ``posix_spawn_file_actions_addchdir_np`` (macOS), else none;
 * ``c_layout``: ``struct stat``'s size and the offsets and sizes of
   ``st_mode``, ``st_size`` and ``st_mtim`` (macOS: ``st_mtimespec``), and
   the sizes of ``pthread_mutex_t`` / ``pthread_cond_t``: the probe
@@ -65,7 +64,7 @@ MARKER = "charmi_errno_expansion"
 PROBE = "#include <errno.h>\n" + MARKER + " errno\n"
 SPAWN_PROBE = "#define _GNU_SOURCE 1\n#include <spawn.h>\n"
 SPAWN_CHDIR = "posix_spawn_file_actions_addchdir"  # POSIX.1-2024
-SPAWN_CHDIR_NP = "posix_spawn_file_actions_addchdir_np"  # glibc 2.29, musl 1.1.24, macOS 10.15
+SPAWN_CHDIR_NP = "posix_spawn_file_actions_addchdir_np"  # macOS 10.15
 # The layout probe: compiled to assembly, its array read back.  Each value is
 # a size or an offset, so none is 0 except an offset of 0 (the fields asked
 # for are never first).
@@ -98,16 +97,10 @@ MALLOC_NAME = "charmi_c_malloc"
 MALLOC_PROBE = """#define _GNU_SOURCE 1
 #include <stddef.h>
 #include <stdlib.h>
-#if defined(__GLIBC__) && (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 43))
-#define CHARMI_FREE_SIZED_LIB 0
-#else
-#define CHARMI_FREE_SIZED_LIB 1
-#endif
-__attribute__((used)) const unsigned long long charmi_c_malloc[] = { _Alignof(max_align_t), CHARMI_FREE_SIZED_LIB };
+__attribute__((used)) const unsigned long long charmi_c_malloc[] = { _Alignof(max_align_t) };
 """
-FREE_SIZED = "free_sized"  # C23; glibc 2.43
-CACHE_VERSION = "5"  # 3: glibc targets take the _np name only; 4: the malloc fact;
-# 5: free_sized only from glibc 2.43 (zig declares it for older glibc targets)
+FREE_SIZED = "free_sized"  # C23
+CACHE_VERSION = "6"  # 4: the malloc fact; 6: no glibc rules (Charmi never links glibc)
 TIMEOUT = 60  # seconds for one preprocessor run
 
 # zig's target names for the triples charmc builds (the fallback).
@@ -230,13 +223,13 @@ def malloc_of(text: str, asm: str) -> tuple[dict[str, object], str]:
     "max_align": `_Alignof(max_align_t)`}, or ({}, why)."""
     if "malloc" not in declared_functions(text):
         return {}, "the target's <stdlib.h> does not declare `malloc`"
-    vals, why = layout_of_asm(asm, MALLOC_NAME, ("max_align", "lib_has_free_sized"))
+    vals, why = layout_of_asm(asm, MALLOC_NAME, ("max_align",))
     if why != "":
         return {}, why
     a = vals["max_align"]
     if a < 8 or a & (a - 1) != 0:
         return {}, f"`_Alignof(max_align_t)` is {a}, not a power of two of at least 8"
-    sized = vals["lib_has_free_sized"] != 0 and FREE_SIZED in declared_functions(text)
+    sized = FREE_SIZED in declared_functions(text)
     return {"free": FREE_SIZED if sized else "free", "max_align": a}, ""
 
 
@@ -253,21 +246,12 @@ def foreign_headers(text: str, triple: str) -> str:
     return ""
 
 
-def spawn_chdir_of_text(text: str, triple: str = "") -> tuple[str, str]:
+def spawn_chdir_of_text(text: str) -> tuple[str, str]:
     """The ``addchdir`` file action the preprocessed ``SPAWN_PROBE`` declares:
-    the standard name first, then the ``_np`` one; else ("", why).  For a
-    glibc target the ``_np`` name only: glibc has never defined the
-    POSIX.1-2024 one, so headers declaring only that are not glibc's
-    """
+    the standard name first, then the ``_np`` one (macOS); else ("", why)."""
     names = declared_functions(text)
     if "posix_spawn" not in names:
         return "", "the target's <spawn.h> does not declare `posix_spawn`"
-    _, osname, env = parse_target(triple) if triple != "" else ("", "", "")
-    if osname == "linux" and env in ("gnu", ""):
-        if SPAWN_CHDIR_NP in names:
-            return SPAWN_CHDIR_NP, ""
-        return "", (f"the <spawn.h> read for the glibc target `{triple}` does not declare `{SPAWN_CHDIR_NP}` "
-                    "(glibc 2.29 or later has it, and never the standard name): not glibc's headers")
     for name in (SPAWN_CHDIR, SPAWN_CHDIR_NP):
         if name in names:
             return name, ""
@@ -533,7 +517,7 @@ def answer(kind: str, triple: str, cc: list[str], libc_dir: str, cache_dir: str)
         if kind == "errno":
             value, why = errno_function_of_text(text)
         elif kind == "spawn_chdir":
-            value, why = spawn_chdir_of_text(text, triple if libc_dir == "" else "")
+            value, why = spawn_chdir_of_text(text)
         elif kind == "malloc":
             asm, why = compiled_asm(cmd, probe)
             if why == "":

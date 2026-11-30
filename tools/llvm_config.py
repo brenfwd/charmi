@@ -418,7 +418,7 @@ def darwin_link_words(config: str, mode: str) -> list[str]:
     """The linker arguments on macOS (ld64): `--system-libs` are taken as
     they are (libm, libz and libxml2 are in the SDK as .tbd stubs, which
     `system_lib_words` cannot see; libzstd comes from Homebrew's lib
-    directory), no GNU `--as-needed`, and libc++ instead of libstdc++."""
+    directory), no GNU `--as-needed`, and LLVM's libc++."""
     words: list[str] = []
     shared = ["--link-shared"] if mode == "dynamic" else ["--link-static"]
     words += run_config(config, ["--ldflags"]).split()
