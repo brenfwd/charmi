@@ -547,7 +547,7 @@ the target's LLVM-libc entry exists: aarch64 is built and run under qemu by test
 A release charmc carries the cache entries above for every target (x86_64-linux, aarch64-linux, aarch64-macos,
 wasm32-wasi): `tools/embed_vendored.py pack OUT` packs the entries `make vendored-all` built (LLVM-libc, aws-lc, SQLite,
 libc++, zlib/zstd; not charmc's own LLVM, the wasi-sdk or the seed) into `OUT/<target>/<entry>.cvp.<NNN>`, one zlib
-stream per entry cut into 15 MiB chunks (`@embed_dir`'s 16 MiB file and 64 MiB call limits); `stage PACK...` copies
+stream per entry cut into 15 MiB chunks (made for `@embed_dir`'s former 16 MiB file and 64 MiB call limits); `stage PACK...` copies
 packs into `charmc/embedded-vendored/<target>/`, which `charmc/src/build/vendored_embed.charmi` embeds with one `@embed_dir`
 each, and writes `MANIFEST.txt`, which keys the head build (tools/chain_hash.py).  A dev build embeds the empty
 directories.  When `staticlink.entries` finds no complete entry of a kind for an architecture, or `find_vendored` none

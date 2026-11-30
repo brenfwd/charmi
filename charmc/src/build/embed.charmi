@@ -1,7 +1,7 @@
 // embed: `@embed_file("path")`, where a path leads and how the file is read
 // (the bootstrap's embed.py; spec 6.1, 7.6)
 // Nothing here reports a diagnostic: the results carry the
-// code (C0201, or I0102 for a file over `EMBED_LIMIT`), the message and a
+// code (C0201, or I0102 for a file past `EMBED_LIMIT`), the message and a
 // note as texts of the pool, and sema reports them at the path literal.
 //
 // Paths are byte strings (Python's `str` of a POSIX path); every string
@@ -27,8 +27,10 @@ import std.mem
 import std.testing
 import support.sys
 
-/// The largest file charmc embeds (an implementation limit, I0102).
-pub const EMBED_LIMIT: u64 = 16 * 1024 * 1024
+/// The largest file charmc embeds: no policy cap, only the real limit (I0102) that every byte of a
+/// compilation's text pool, an embedded file included, sits at a 32-bit offset (`diagnostics.Text`).
+/// A file is streamed into the pool in place, never copied through a buffer of its size.
+pub const EMBED_LIMIT: u64 = 0xffff_ffff
 const READ_CHUNK: usize = 65536
 
 const MANIFEST_NAME: []u8 = "charmi.toml"
@@ -793,10 +795,15 @@ fn too_large_in(
         add(out, " bytes")?
     }
     // I0102's "the bootstrap" becomes "charmc".
-    add(out, ", more than charmc embeds (at most ")?
+    add(out, ", more than charmc can hold of embedded files and source text in one compilation (")?
     size_text(out, limit)?
-    add(out, ")")?
-    failed(ds, I0102, &out, "this is an implementation limit of charmc (decisions D-164)")
+    add(out, ", 32-bit offsets)")?
+    failed(
+        ds,
+        I0102,
+        &out,
+        "this is an implementation limit of charmc; split the file, or embed only the part comptime code reads (decisions D-164)",
+    )
 }
 
 // (The language server's cache across compilations: only lsp/ uses it,
@@ -894,28 +901,26 @@ pub fn is_dir(path: []u8) bool { sys.is_dir(path) }
 /// for the size, `read` to end of file).  A directory is found by `read`'s
 /// `EISDIR`, a FIFO or socket by `lseek`'s `ESPIPE`.
 pub fn read_file_sys(ds: &mut Diagnostics, real: []u8, limit: u64) Abort!EmbedRead {
-    var out = List(u8).init(ds.alloc())
-    let r = sys.read_regular(real, limit, &mut out)
-    let res: Abort!EmbedRead = match r {
-        sys.ReadOutcome.Read => match ds.text(&out) {
-            Ok(t) => Ok(EmbedRead {
-                ok: true,
-                data: t,
-                code: [0u8] ** 5,
-                what: empty_text(),
-                note: empty_text(),
-                missing: false
-            }),
-            Err(e) => Err(e),
-        },
+    // Read straight into the pool (one resident copy): what the pool can still address is the limit.
+    let m = ds.mark()
+    let room = limit.min(0xffff_ffff -% m as u64)
+    let r = sys.read_regular(real, room, ds.pool.appender())
+    if not (r is sys.ReadOutcome.Read) { ds.reset(m) }
+    match r {
+        sys.ReadOutcome.Read => Ok(EmbedRead {
+            ok: true,
+            data: ds.since(m),
+            code: [0u8] ** 5,
+            what: empty_text(),
+            note: empty_text(),
+            missing: false
+        }),
         sys.ReadOutcome.Errno(e) => os_failure(ds, IoError.Os(e)),
         sys.ReadOutcome.Dir => not_regular(ds, fs.FileKind.Dir),
         sys.ReadOutcome.NotRegular => not_regular(ds, fs.FileKind.Other),
         sys.ReadOutcome.TooLarge(n) => too_large(ds, n, limit, true),
         sys.ReadOutcome.TooLargeRead(n) => too_large(ds, n, limit, false),
     }
-    out.deinit()
-    res
 }
 
 // The build cache's whole question `embed` for a read of `real`:
@@ -1242,6 +1247,9 @@ test "embed path refusals and show" {
     out.clear()
     let _ = size_text(&mut out, 16777216)
     testing.expect(expect_bytes(&out, "16 MiB (16777216 bytes)"))?
+    out.clear()
+    let _ = size_text(&mut out, EMBED_LIMIT)
+    testing.expect(expect_bytes(&out, "4294967295 bytes"))?
 }
 
 test "make_escape follows GCC" {
