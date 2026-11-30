@@ -73,7 +73,8 @@ one, so a deploy (or `charmc run` after an edit) reloads every open tab.  Set `c
 page to keep a draft or a scroll position.  Under a controlling service worker a plain reload would load the old
 precached app, so the client first asks the registration to `update()`, then reloads on `controllerchange` (the new
 worker must `skipWaiting` and claim its clients: `web.pwa`'s does, workbox needs `skipWaiting: true, clientsClaim:
-true`), or after four seconds anyway; it reloads at most once.
+true`), or after four seconds anyway; it reloads at most once.  An app with state a reload would lose chooses
+the moment itself: `Manifest.update(web.Update.Prompt)` (below).
 
 ### A live channel: `web.Live(T)`
 
@@ -153,6 +154,25 @@ old one, in step with the page's reload.  It answers assets from the cache and p
 "tag", "icon"}`) with a tap that focuses the app.  A `sw-extra.js` in the tree is imported into it; a `sw.js` of your
 own replaces it.  `sw.js` is served `no-cache` with `Service-Worker-Allowed: /`.  An icon that is not in the tree is a
 compile error at the `web.Icon.png(..)` that names it.
+
+By default a new build's worker takes over at once and the page reloads (`web.Update.Reload`).  An app with state a
+reload would lose (a game, an editor) sets `.update(web.Update.Prompt)`: the new worker installs but waits, the page
+never reloads by itself, and tells the app instead:
+
+```ts
+addEventListener("charmi:update-ready", () => showToast("New version", () => charmi.update()));
+if (charmi.updateReady) { /* the event fired before this script ran */ }
+```
+
+`charmi.update()` activates the waiting worker (resolves `false` when none waits) and the page reloads once, when the
+worker controls it; save state first.  The page can also `postMessage({type: "skip-waiting"})` to the waiting worker
+(`navigator.serviceWorker.getRegistration()`) in a client of its own.  For an install button of your own, cancel the
+`charmi:install-ready` event (the browser's `beforeinstallprompt`) and call `charmi.install()` from the click:
+
+```ts
+addEventListener("charmi:install-ready", (e) => { e.preventDefault(); installButton.hidden = false; });
+installButton.onclick = () => charmi.install();   // "accepted" | "dismissed" | "unavailable"
+```
 
 ### Authentication: Tailscale, signed sessions and OIDC
 
