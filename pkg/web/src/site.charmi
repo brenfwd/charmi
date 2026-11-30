@@ -107,14 +107,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
         const HEAD: []u8 = comptime if not opts.inject_client {
             ""
         } else if opts.manifest.is_some() {
-            text.concat(
-                pwa.MANIFEST_TAG,
-                if Self.UPDATE == pwa.Update.Prompt {
-                    PWA_PROMPT_CLIENT_TAG
-                } else {
-                    PWA_CLIENT_TAG
-                },
-            )
+            text.concat(pwa.MANIFEST_TAG, pwa_client_tag(Self.UPDATE))
         } else {
             CLIENT_TAG
         }
@@ -273,12 +266,14 @@ fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, hea
 /// The tag `index.html` gets (before `</head>`).
 pub const CLIENT_TAG: []u8 = "<script src=\"/_web/client.js\"></script>\n"
 
-/// The tag a PWA's `index.html` gets: the client, which also registers the service worker.
-pub const PWA_CLIENT_TAG: []u8 = "<script src=\"/_web/client.js\" data-sw=\"/sw.js\"></script>\n"
-
-/// The same under `Update.Prompt`: the client snippet announces a waiting worker instead of reloading.
-pub const PWA_PROMPT_CLIENT_TAG: []u8 =
-    "<script src=\"/_web/client.js\" data-sw=\"/sw.js\" data-update=\"prompt\"></script>\n"
+/// The tag a PWA's `index.html` gets: the client, which also registers the service worker; `data-update` is the
+/// update policy's name (`Update.Reload` reloads on a new build, the others leave the moment to the page).
+pub fn pwa_client_tag(comptime policy: pwa.Update) []u8 {
+    text.fmt(
+        "<script src=\"/_web/client.js\" data-sw=\"/sw.js\" data-update=\"{}\"></script>\n",
+        pwa.update_name(policy),
+    )
+}
 
 fn serve_client(req: &http.Request, res: &mut http.Response) !void {
     serve_script(res, CLIENT_JS)
@@ -402,7 +397,9 @@ const CLIENT_HEAD: []u8 =
     \\(() => {
     \\  if (window.charmi) return;  // loaded twice (a page that carries the tag and an injected one): the first wins
     \\  const me = document.currentScript;
-    \\  const prompt = !!(me && me.dataset.update === "prompt");  // web.Update.Prompt: the page chooses when to update
+    \\  const policy = (me && me.dataset.update) || "reload";  // web.Update, by name
+    \\  const prompt = policy === "prompt";  // announce a waiting worker as `charmi:update-ready`
+    \\  const waits = policy !== "reload";  // Prompt and Manual: the page, not the client, chooses when to update
     \\  let waiting = null;
     \\  const announce = (reg) => {
     \\    if (!reg.waiting || !navigator.serviceWorker.controller) return;  // the first install is no update
@@ -427,12 +424,12 @@ const CLIENT_HEAD: []u8 =
     \\    e.preventDefault();
     \\    installEvent = e;
     \\  });
-    \\  addEventListener("appinstalled", () => { installEvent = null; });
+    \\  addEventListener("appinstalled", () => { installEvent = null; dispatchEvent(new CustomEvent("charmi:installed")); });
     \\  let build = null, live = false;
     \\  const seen = (id) => {
     \\    if (build === null) { build = id; return; }
     \\    if (id === build) return;
-    \\    if (!prompt && window.charmi.beforeReload) window.charmi.beforeReload();
+    \\    if (!waits && window.charmi.beforeReload) window.charmi.beforeReload();
     \\    reloadOnce();
     \\  };
     \\  // A controlling service worker serves the old precached app until it updates: fetch the new worker first and
@@ -442,14 +439,14 @@ const CLIENT_HEAD: []u8 =
     \\    if (reloading) return;
     \\    reloading = true;
     \\    const sw = navigator.serviceWorker;
-    \\    if (prompt && sw) {  // the page chooses: fetch the new worker; `charmi:update-ready` follows
+    \\    if (waits && sw) {  // the page chooses: fetch the new worker (`charmi:update-ready` follows under Prompt)
     \\      reloading = false;
     \\      try { const reg = await sw.getRegistration(); if (reg) await reg.update(); } catch (_) {}
     \\      return;
     \\    }
     \\    if (!(sw && sw.controller)) { location.reload(); return; }
     \\    sw.addEventListener("controllerchange", () => location.reload());
-    \\    setTimeout(() => location.reload(), 4000);
+    \\    setTimeout(() => location.reload(), 4000);  // only if no controllerchange comes (a hung fetch of the worker)
     \\    try { const reg = await sw.getRegistration(); if (reg) await reg.update(); } catch (_) { location.reload(); }
     \\  };
     \\  const open = (url) => {
@@ -471,6 +468,7 @@ const CLIENT_TAIL: []u8 =
     \\      return es;
     \\    },
     \\    push: webPush,
+    \\    connect: webConnect,
     \\    get updateReady() { return waiting !== null; },
     \\    // Activates the waiting worker (web.Update.Prompt); the page reloads once it controls.  False: none waiting.
     \\    async update() {
@@ -501,12 +499,16 @@ const CLIENT_TAIL: []u8 =
 
 /// The client snippet's text: the head, the push API (web.client, one source with the generated TypeScript module)
 /// and the tail.
-pub const CLIENT_JS: []u8 = text.concat(text.concat(CLIENT_HEAD, client.PUSH_JS), CLIENT_TAIL)
+pub const CLIENT_JS: []u8 = text.concat(
+    text.concat(CLIENT_HEAD, text.concat(client.PUSH_JS, client.SOCKET_JS)),
+    CLIENT_TAIL,
+)
 
 test "the client snippet announces waiting workers only under the prompt policy" {
     let js = CLIENT_JS
     for want in [
-        "me.dataset.update === \"prompt\"",
+        "policy === \"prompt\"",
+        "new CustomEvent(\"charmi:installed\")",
         "new CustomEvent(\"charmi:update-ready\")",
         "w.postMessage({ type: \"skip-waiting\" })",
         "addEventListener(\"beforeinstallprompt\"",
@@ -516,10 +518,13 @@ test "the client snippet announces waiting workers only under the prompt policy"
     ] {
         testing.expect(mem.index_of_slice(u8, js, want).is_some())?
     }
-    testing.expect(
-        mem.index_of_slice(u8, PWA_PROMPT_CLIENT_TAG, "data-update=\"prompt\"").is_some(),
-    )?
-    testing.expect(mem.index_of_slice(u8, PWA_CLIENT_TAG, "data-update").is_none())?
+    // the tag names the policy (the client reads it as `data-update`)
+    const RELOAD = pwa_client_tag(pwa.Update.Reload)
+    const PROMPT = pwa_client_tag(pwa.Update.Prompt)
+    const MANUAL = pwa_client_tag(pwa.Update.Manual)
+    testing.expect(mem.index_of_slice(u8, RELOAD, "data-update=\"reload\"").is_some())?
+    testing.expect(mem.index_of_slice(u8, PROMPT, "data-update=\"prompt\"").is_some())?
+    testing.expect(mem.index_of_slice(u8, MANUAL, "data-update=\"manual\"").is_some())?
 }
 
 test "fingerprinted assets" {

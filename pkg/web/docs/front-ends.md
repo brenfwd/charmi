@@ -73,7 +73,7 @@ one, so a deploy (or `charmc run` after an edit) reloads every open tab.  Set `c
 page to keep a draft or a scroll position.  Under a controlling service worker a plain reload would load the old
 precached app, so the client first asks the registration to `update()`, then reloads on `controllerchange` (the new
 worker must `skipWaiting` and claim its clients: `web.pwa`'s does, workbox needs `skipWaiting: true, clientsClaim:
-true`), or after four seconds anyway; it reloads at most once.  An app with state a reload would lose chooses
+true`), or after four seconds anyway (a fallback for a worker that never takes control, not a setting); it reloads at most once.  An app with state a reload would lose chooses
 the moment itself: `Manifest.update(web.Update.Prompt)` (below).
 
 ### A live channel: `web.Live(T)`
@@ -156,7 +156,7 @@ own replaces it.  `sw.js` is served `no-cache` with `Service-Worker-Allowed: /`.
 compile error at the `web.Icon.png(..)` that names it.
 
 By default a new build's worker takes over at once and the page reloads (`web.Update.Reload`).  An app with state a
-reload would lose (a game, an editor) sets `.update(web.Update.Prompt)`: the new worker installs but waits, the page
+reload would lose (an editor, a form in progress) sets `.update(web.Update.Prompt)`: the new worker installs but waits, the page
 never reloads by itself, and tells the app instead:
 
 ```ts
@@ -165,14 +165,21 @@ if (charmi.updateReady) { /* the event fired before this script ran */ }
 ```
 
 `charmi.update()` activates the waiting worker (resolves `false` when none waits) and the page reloads once, when the
-worker controls it; save state first.  The page can also `postMessage({type: "skip-waiting"})` to the waiting worker
+worker controls it; save state first.  `web.Update.Manual` waits the same way and announces nothing: the browser's
+own behavior, for an app that drives the service worker registration itself.  The client tag carries the policy's name
+(`data-update="prompt"`), so a page that writes its own tag copies it.  The page can also `postMessage({type: "skip-waiting"})` to the waiting worker
 (`navigator.serviceWorker.getRegistration()`) in a client of its own.  For an install button of your own, cancel the
 `charmi:install-ready` event (the browser's `beforeinstallprompt`) and call `charmi.install()` from the click:
 
 ```ts
 addEventListener("charmi:install-ready", (e) => { e.preventDefault(); installButton.hidden = false; });
 installButton.onclick = () => charmi.install();   // "accepted" | "dismissed" | "unavailable"
+addEventListener("charmi:installed", () => { installButton.hidden = true; });   // the browser's `appinstalled`
 ```
+
+The manifest follows the W3C fields: `.id(..)`, `.scope(..)`, `.lang(..)`, `.dir(..)`, `.display_override(&[..])`,
+`.category(..)`, `.shortcut(web.Shortcut.to("New note", "/new"))` and `.screenshot(web.Screenshot.png("shot.png", 1280,
+720).wide())` (a screenshot not in the tree is a compile error, like an icon).
 
 ### Authentication: Tailscale, signed sessions and OIDC
 

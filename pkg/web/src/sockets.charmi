@@ -1,0 +1,1189 @@
+// web.socket: typed WebSockets on std.http's server (pkg/web/docs/sockets.md).
+//
+//     const App = struct { rooms: web.Rooms(Said, u64) }
+//
+//     fn chat(app: &App, req: &http.Request, ws: &mut web.Socket(Say, Said)) !void {
+//         let who = req.query("name") ?? "guest"
+//         defer var seat = app.rooms.join(ws, req.param("room") ?? "lobby")?
+//         while seat.recv()? is Some(say) {
+//             seat.broadcast(&Said { who: who, text: say.text })?
+//         }
+//         Ok()
+//     }
+//
+//     const ROUTES = (web.socket("/chat/{room}", chat), web.spa(DIST))
+//
+// * `web.socket(pattern, handler)` is a GET route that answers the RFC 6455 handshake (std.http.websocket) and runs
+//   `handler` on the connection's fiber with the upgrade request (its headers, cookies, path parameters: the
+//   handler authenticates before its first `recv`)
+//   and a `Socket(In, Out)`: `recv()` is the next message decoded as an `In` (None once the connection is over),
+//   `send(&out)` encodes an `Out`.  When the handler returns, the socket closes (1000; 1011 when it returned an
+//   error).
+// * The codec comes from the types.  Messages are JSON text frames, which a page reads with no library
+//   (`connect<Pair>(url)` of web.client, typed by `web.socket_typescript`).  When `In` and `Out` are both std.wire messages (a `@wire.packet` struct, or a
+//   dispatch enum of them) a client that offers the `charmi.wire` subprotocol gets binary frames in `web.WIRE`
+//   instead; an unknown packet id closes with 1003, a malformed one with 1007, and `refusal()` says why.
+// * A page of another site cannot open it: a browser's `Origin` must be this server's host (as every same-origin
+//   page sends), or one of `SocketOptions.origins`.  A request without `Origin` (not a
+//   browser) is let in: authenticate it in the handler.
+// * Keep-alive: after `ping_every` with nothing from the client the server pings; another `ping_every` of silence
+//   and the client is gone (1001).  A message over `max_message` closes with 1009, bad JSON with 1007, and a
+//   server shutdown closes every socket with 1001 at once.
+// * `web.Rooms(Out, State)` groups sockets: `rooms.join(ws, name)` seats a socket in a room (at most
+//   explicit `RoomOptions.max_members`, then `RoomError.Full`; rooms and slots are made as members join),
+//   `seat.broadcast(&out)` encodes once per codec in the room and queues the frame to every member, and each room has a `State`, made by the function given to `Rooms.init` fresh each time the room
+//   opens (`seat.with_state(f)`).  A member whose queue passes `send_queue` bytes (a
+//   client that stopped reading) is dropped with 1008, so one slow client never holds up a room.
+//
+// Fiber-safety: a socket's frames are written only by its own fiber; a broadcast appends to each member's queue
+// under the rooms' lock and rings the member's one-slot bell, which its `recv` waits on beside the socket.
+
+import std.collections.List
+import std.fiber
+import std.fiber.JoinHandle
+import std.http
+import std.http.websocket as ws
+import std.io
+import std.io.IoError
+import std.json
+import std.json.write.ListWriter
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.meta.annotation
+import std.meta.text
+import std.sync.Cancel
+import std.sync.Channel
+import std.sync.Mutex
+import std.testing
+import std.time.Duration
+import std.wire
+
+/// How a socket's messages are encoded.
+pub const Codec = enum {
+    /// JSON text frames; binary std.wire frames for a client that offers `charmi.wire` when `In` and `Out` are both
+    /// std.wire messages.
+    Auto,
+    /// JSON text frames only.
+    Json,
+    /// Binary std.wire frames only (`In` and `Out` must be std.wire messages).
+    Wire,
+}
+
+/// How a socket route behaves.
+pub const SocketOptions = struct {
+    /// The largest message taken from a client (bytes; at most `std.http.websocket.MAX_FRAME`); one over it
+    /// closes the socket with 1009.
+    pub max_message: usize = 65536,
+    /// Quiet this long and the server pings; quiet twice this long and the client is gone.
+    pub ping_every: Duration = Duration.from_secs(30),
+    /// Origins besides this server's own that may open the socket (`"https://app.example"`).
+    pub origins: [][]u8 = &[],
+    /// Subprotocols the server speaks (`Sec-WebSocket-Protocol`), in its order of preference: the first one the
+    /// client offers is chosen (`Socket.protocol()`).  `charmi.wire` is handled by `codec`, not listed here.
+    pub protocols: [][]u8 = &[],
+    /// The message encoding.
+    pub codec: Codec = Codec.Auto,
+
+    /// 64 KiB messages (a bound on what one client can make the server hold; raise it for uploads), a ping after
+    /// 30 s of quiet (inside the 60 s idle timeout of nginx's `proxy_read_timeout` and of AWS and Google Cloud
+    /// load balancers, so a proxy never cuts a quiet socket), same-origin pages only, no subprotocols, `Codec.Auto`.
+    pub fn default() SocketOptions { SocketOptions {} }
+}
+
+/// Why `send` (or a broadcast) sent nothing.
+pub const SocketError = enum {
+    /// No memory for the message.
+    OutOfMemory,
+    /// The value has no JSON form (a NaN or an infinite float).
+    InvalidValue,
+    /// The socket's connection failed (it is closed).
+    @from Io(IoError),
+}
+
+// What one wait of a socket came to.
+fn Next(comptime In: type) type {
+    enum {
+        Message(In),
+        // an undecoded message was copied to the caller's list; whether it came as text
+        Raw(bool),
+        // the bell rang: a room queued frames, or dropped the member
+        Rung,
+        Closed,
+    }
+}
+
+// The read buffer of one wait.
+const READ_CHUNK: usize = 4096
+
+/// The protocol of binary socket messages (std.wire): little-endian, LEB128 varints, strict bools, varint length
+/// prefixes.  A message is its `@wire.packet` id, then its fields.
+pub const WIRE = wire.Protocol {
+    endian: .Little,
+    varint: wire.VarKind.LEB,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 16777216
+}
+
+/// The `Sec-WebSocket-Protocol` a client offers for binary std.wire frames.
+pub const WIRE_SUBPROTOCOL: []u8 = "charmi.wire"
+
+/// RFC 6455's "unsupported data": a text frame on a wire socket, or a packet id `In` has no variant for.
+pub const CLOSE_UNSUPPORTED: u16 = 1003
+
+fn is_packet(comptime T: type) bool {
+    comptime if T.kind_of != .Struct { return false }
+    annotation.of_type(T, wire.packet).is_some()
+}
+
+/// Whether `T` travels as std.wire: a `@wire.packet` struct, or an enum whose every variant carries one (what
+/// `wire.dispatch` reads).
+pub fn is_wire_message(comptime T: type) bool {
+    comptime if is_packet(T) { return true }
+    comptime if T.kind_of != .Enum { return false }
+    comptime if T.variants.len == 0 { return false }
+    comptime for v in T.variants {
+        comptime if not v.has_payload or not is_packet(v.payload) { return false }
+    }
+    true
+}
+
+// `*v` as a std.wire packet appended to `out`.
+fn encode_wire(comptime T: type, v: &T, out: &mut wire.Out) SocketError!void {
+    match wire.encode_packet(WIRE, T, v, out, wire.Ctx.LATEST) {
+        Ok(_) => Ok(),
+        Err(_) => Err(SocketError.InvalidValue),
+    }
+}
+
+// The close code of a refused std.wire message: 1003 for a packet id the socket has no message for, else 1007.
+fn refusal_code(e: wire.Error) u16 {
+    if e is wire.Error.UnknownId(_) { CLOSE_UNSUPPORTED } else { ws.CLOSE_BAD_DATA }
+}
+
+// One `T` from all of `data`: its packet id, then its fields (an enum: the variant whose packet has the id).
+fn decode_wire(comptime T: type, data: []u8) wire.Error!T { wire.decode_packet(WIRE, T, data) }
+
+/// One WebSocket connection carrying typed messages (JSON, or std.wire when the client asked for it): `In` from the client, `Out` to it (module doc).
+pub fn Socket(comptime In: type, comptime Out: type) type {
+    struct {
+        up: http.server.Upgraded,
+        session: ws.Session,
+        opts: SocketOptions,
+        // binary std.wire frames (the client offered `charmi.wire` and the types are wire messages)
+        binary: bool,
+        // the subprotocol chosen from `opts.protocols` ("": none)
+        chosen: []u8,
+        // why the last message was refused (the socket then closed)
+        refused: ?wire.Error,
+        alloc: Allocator,
+        // `session.frames` at the last ping: no new frame since means the client said nothing.
+        frames_at_ping: usize,
+        pinged: bool,
+
+        const Self = @This()
+        /// The message types (`web.socket` reads them off the handler).
+        pub const Incoming = In
+        pub const Outgoing = Out
+        pub const IS_WEB_SOCKET = true
+        /// Both message types are std.wire messages: a client may ask for binary frames.
+        pub const WIRE_TYPES = is_wire_message(In) and is_wire_message(Out)
+
+        /// A socket on a connection `Response.upgrade` handed over (`web.socket` makes it).
+        pub fn init(
+            up: http.server.Upgraded,
+            opts: SocketOptions,
+            alloc: Allocator,
+            binary: bool,
+            chosen: []u8,
+        ) AllocError!Self {
+            var s = ws.Session.open(alloc, opts.max_message)
+            if s.feed(up.early).is_err() {
+                s.deinit()
+                return Err(AllocError.OutOfMemory)
+            }
+            Ok(Self {
+                up: up,
+                session: s,
+                opts: opts,
+                binary: binary and Self.WIRE_TYPES,
+                chosen: chosen,
+                refused: None,
+                alloc: alloc,
+                frames_at_ping: 0,
+                pinged: false
+            })
+        }
+
+        /// The next message from the client as an `In`; None once the socket is closed (the client closed it, went
+        /// quiet, broke the protocol or sent what is not an `In`, or the server is stopping).  A JSON message's
+        /// strings and lists come from the request's allocator; a std.wire message's are views of the frame, valid
+        /// until the next `recv`.
+        pub fn recv(self: &mut Self) SocketError!?In {
+            loop {
+                match self.next(None, None)? {
+                    .Message(m) => return Ok(Some(m)),
+                    .Raw(_) | .Rung => {},
+                    .Closed => return Ok(None),
+                }
+            }
+        }
+
+        /// The next message undecoded, appended to `out`: Some(true) when it came as text, Some(false) as binary;
+        /// None once the socket is closed.  For a protocol of your own beside the typed messages.
+        pub fn recv_bytes(self: &mut Self, out: &mut List(u8)) SocketError!?bool {
+            loop {
+                match self.next(None, Some(&mut *out))? {
+                    .Raw(text) => return Ok(Some(text)),
+                    .Message(m) => mem.dispose(In, m),  // not with a raw sink
+                    .Rung => {},
+                    .Closed => return Ok(None),
+                }
+            }
+        }
+
+        /// Sends `data` as one text message (UTF-8), undecoded.
+        pub fn send_text(self: &mut Self, data: []u8) SocketError!void {
+            wire_ok(self.session.send(true, data))?
+            self.flush()
+        }
+
+        /// Sends `data` as one binary message, undecoded.
+        pub fn send_binary(self: &mut Self, data: []u8) SocketError!void {
+            wire_ok(self.session.send(false, data))?
+            self.flush()
+        }
+
+        /// The subprotocol chosen from `SocketOptions.protocols` ("" when none was).
+        pub fn protocol(self: &Self) []u8 { self.chosen }
+
+        /// Sends `*v` as one message (a JSON text frame, or a binary std.wire one).  A closed socket takes it and
+        /// sends nothing.
+        pub fn send(self: &mut Self, v: &Out) SocketError!void {
+            comptime if Self.WIRE_TYPES {
+                if self.binary {
+                    defer var out = wire.Out.init(self.alloc)
+                    encode_wire(Out, v, &mut out)?
+                    wire_ok(self.session.send(false, out.as_slice()))?
+                    return self.flush()
+                }
+            }
+            defer var lw = ListWriter.init(self.alloc)
+            encode_json(Out, v, &mut lw)?
+            wire_ok(self.session.send(true, lw.bytes()))?
+            self.flush()
+        }
+
+        /// Whether the client asked for binary std.wire frames.
+        pub fn is_binary(self: &Self) bool { self.binary }
+
+        /// Why the server closed the socket on a message (an unknown packet id, a malformed one: the field and
+        /// byte offset), for the server's log; None while every message was taken.
+        pub fn refusal(self: &Self) ?wire.Error { self.refused }
+
+        /// Closes the socket with `code` (1000: normal; 4000-4999: the app's own); `recv` then returns None.
+        pub fn close(self: &mut Self, code: u16) void { self.close_with(code, "") }
+
+        /// As `close`, with a reason the client is shown (`CloseEvent.reason`; cut to 123 bytes).
+        pub fn close_with(self: &mut Self, code: u16, reason: []u8) void {
+            let _ = self.session.close_with(code, reason)
+            let _ = self.flush()
+        }
+
+        /// Whether the socket is still open.
+        pub fn is_open(self: &Self) bool { not self.session.closed() }
+
+        /// The status the socket closed with (0 while open): the client's, or why the server closed it.
+        pub fn close_code(self: &Self) u16 { self.session.close_code }
+
+        /// Frees the socket (the connection is the server's).
+        pub fn deinit(self: Self) void {
+            let Self { up, session, opts, binary, chosen, refused, alloc, frames_at_ping, pinged } =
+                self
+            session.deinit()
+        }
+
+        // Writes what the session queued.
+        fn flush(self: &mut Self) SocketError!void {
+            let n = self.session.output().len
+            if n == 0 { return Ok() }
+            let r = self.up.conn.write_all(self.session.output())
+            self.session.consume_output(n)
+            if r is Err(e) {
+                self.gone()
+                return Err(SocketError.Io(e))
+            }
+            Ok()
+        }
+
+        // Writes frames a room queued (already framed).
+        pub(package) fn write_frames(self: &mut Self, frames: []u8) bool {
+            if frames.len == 0 or self.session.closed() { return true }
+            if self.up.conn.write_all(frames).is_err() {
+                self.gone()
+                return false
+            }
+            true
+        }
+
+        // The connection is over without a close handshake (the client vanished or the socket failed).
+        fn gone(self: &mut Self) void {
+            self.session.abandon()
+        }
+
+        // The next message (decoded, or copied to `raw`), a ring of `bell`, or the end of the socket.
+        pub(package) fn next(
+            self: &mut Self,
+            bell: ?&Channel(u8),
+            raw: ?&mut List(u8),
+        ) SocketError!Next(In) {
+            var buf: [READ_CHUNK]u8 = [0u8] ** READ_CHUNK
+            var sink = raw
+            loop {
+                if self.take_message(&mut sink) is Some(m) {
+                    let _ = self.flush()  // pongs owed before the message; a failure closes the socket
+                    return Ok(m)
+                }
+                self.flush()?
+                if self.session.closed() { return Ok(Next(In).Closed) }
+                if self.up.stop.is_cancelled() {
+                    self.close(ws.CLOSE_GOING_AWAY)
+                    continue
+                }
+                self.up.conn.set_timeout(Some(self.opts.ping_every))
+                let cancel = match bell {
+                    Some(b) => Cancel.of(b),
+                    None => self.up.stop,
+                }
+                match self.up.conn.read_or(cancel, &mut buf) {
+                    Ok(0) => self.gone(),
+                    Ok(n) => {
+                        if self.session.feed(buf.slice(0, n) ?? "").is_err() {
+                            return Err(SocketError.OutOfMemory)
+                        }
+                    },
+                    Err(IoError.Cancelled) => {
+                        if bell is Some(b) {
+                            var rung = b.consumer()
+                            while rung.try_recv().is_ok() {}
+                            return Ok(Next(In).Rung)
+                        }
+                    },
+                    Err(IoError.TimedOut) => self.keepalive()?,
+                    Err(_) => self.gone(),
+                }
+            }
+        }
+
+        // Ping a quiet client; close one quiet since the last ping.
+        fn keepalive(self: &mut Self) SocketError!void {
+            let heard = self.session.frames != self.frames_at_ping
+            if self.pinged and not heard {
+                self.close(ws.CLOSE_GOING_AWAY)
+                self.gone()
+                return Ok()
+            }
+            self.frames_at_ping = self.session.frames
+            self.pinged = true
+            wire_ok(self.session.ping(""))?
+            self.flush()
+        }
+
+        // The next whole message, as an `In` or copied to `raw`; None when none is whole (or the session ended:
+        // bad JSON or a malformed packet is 1007, an unknown packet id or a text frame on a binary socket 1003).
+        fn take_message(self: &mut Self, raw: &mut ?&mut List(u8)) ?Next(In) {
+            let m = match self.session.process() {
+                Ok(Some(m)) => m,
+                Ok(None) => return None,
+                Err(_) => {
+                    let _ = self.session.close(ws.CLOSE_PROTOCOL)
+                    return None
+                },
+            }
+            if raw is Some(out) {
+                let text = m.text
+                if out.extend_from_slice(m.data).is_err() { return None }
+                return Some(Next(In).Raw(text))
+            }
+            comptime if Self.WIRE_TYPES {
+                if self.binary {
+                    if m.text {
+                        let _ = self.session.close(CLOSE_UNSUPPORTED)
+                        return None
+                    }
+                    let decoded = decode_wire(In, m.data)
+                    return match decoded {
+                        Ok(v) => Some(Next(In).Message(v)),
+                        Err(e) => {
+                            self.refused = Some(e)
+                            let _ = self.session.close(refusal_code(e))
+                            None
+                        },
+                    }
+                }
+            }
+            let decoded = json.decode_text(In, self.alloc, m.data)
+            match decoded {
+                Ok(v) => Some(Next(In).Message(v)),
+                Err(_) => {
+                    let _ = self.session.close(ws.CLOSE_BAD_DATA)
+                    None
+                },
+            }
+        }
+    }
+}
+
+fn encode_json(comptime T: type, v: &T, lw: &mut ListWriter) SocketError!void {
+    var w = json.Writer.init(dyn io.Writer(lw), json.Pretty.compact())
+    match json.encode(T, v, &mut w) {
+        Ok(_) => Ok(),
+        Err(json.WriteError.Io(_)) => Err(SocketError.OutOfMemory),  // the list could not grow
+        Err(_) => Err(SocketError.InvalidValue),
+    }
+}
+
+// A wire error of queueing a frame: only memory can run out.
+fn wire_ok(r: wire.Error!void) SocketError!void {
+    match r {
+        Ok(_) => Ok(),
+        Err(_) => Err(SocketError.OutOfMemory),
+    }
+}
+
+// ---- the route ------------------------------------------------------------------------------------------------
+
+/// A WebSocket route (module doc): `web.socket("/ws", play)` with `fn play(app: &App, req: &http.Request, ws: &mut
+/// web.Socket(In, Out)) !void` (or without the state).  `In` and `Out` are read off the handler.
+pub fn socket(comptime H: type, comptime pattern: []u8, comptime handler: H) http.server.Route(
+    SocketRoute(H, handler, SocketOptions.default()),
+) {
+    socket_with(H, pattern, handler, SocketOptions.default())
+}
+
+/// As `socket`, with options: `web.socket_with("/ws", play, .{ max_message: 4096, .. })`.
+pub fn socket_with(
+    comptime H: type,
+    comptime pattern: []u8,
+    comptime handler: H,
+    comptime opts: SocketOptions,
+) http.server.Route(SocketRoute(H, handler, opts)) {
+    comptime check_handler(H)
+    comptime if opts.codec == Codec.Wire and not socket_of(H).WIRE_TYPES {
+        comptime @compile_error_at(
+            @caller_span(),
+            "web: `Codec.Wire` needs std.wire messages, and this socket's `In` or `Out` is not one",
+            "make each a `@wire.packet(id)` struct or an enum of them, or leave `codec` at `Codec.Auto` for JSON",
+        )
+    }
+    http.server
+        .route(SocketRoute(H, handler, opts), "GET", pattern, SocketRoute(H, handler, opts) {})
+        .max_body(0)
+}
+
+// The `Socket(In, Out)` type a socket handler takes last.
+fn socket_of(comptime H: type) type {
+    const n = H.params.fields.len
+    H.params.fields[n - 1].ty.child
+}
+
+fn has_decl(comptime T: type, comptime name: []u8) bool {
+    comptime if T.kind_of != .Struct { return false }
+    comptime for d in T.decls {
+        comptime if d.name == name { return true }
+    }
+    false
+}
+
+/// Whether `T` is a `web.Socket(In, Out)`.
+pub fn is_socket_type(comptime T: type) bool { has_decl(T, "IS_WEB_SOCKET") }
+
+fn check_handler(comptime H: type) void {
+    const fits = H.kind_of == .Fn and
+        (H.params.fields.len == 2 or H.params.fields.len == 3) and
+        H.params.fields[H.params.fields.len - 1].ty.kind_of == .Ref and
+        has_decl(socket_of(H), "IS_WEB_SOCKET")
+    comptime if not fits {
+        comptime @compile_error_at(
+            @caller_span(),
+            "web: a socket route's handler takes the upgrade request and the socket",
+            "`fn play(req: &http.Request, ws: &mut web.Socket(In, Out)) !void`, or with the server's state first: `fn play(app: &App, req: &http.Request, ws: &mut web.Socket(In, Out)) !void`",
+        )
+    }
+}
+
+/// The handler type of a socket route (`socket`'s).
+pub fn SocketRoute(comptime H: type, comptime handler: H, comptime opts: SocketOptions) type {
+    return struct {
+        pub fn serve(
+            comptime S: type,
+            state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) http.HttpError!void {
+            const Sock = socket_of(H)
+            let key = match ws.check_upgrade(&req.head) {
+                ws.Upgrade.Accept(k) => k,
+                ws.Upgrade.Refuse(ws.STATUS_UPGRADE_REQUIRED) => {
+                    _ = res.status(ws.STATUS_UPGRADE_REQUIRED).header("Sec-WebSocket-Version", "13")
+                    return Ok()
+                },
+                ws.Upgrade.Refuse(_) => return Err(http.HttpError.BadRequest),
+            }
+            if not origin_allowed(req, opts.origins) { return Err(http.HttpError.Forbidden) }
+            defer var accept = List(u8).init(req.allocator())
+            if ws.accept_for(key, &mut accept).is_err() { return Err(http.HttpError.Internal) }
+            _ = res.header("Sec-WebSocket-Accept", accept.as_slice())
+            let offered = req.header("sec-websocket-protocol") ?? ""
+            let binary = comptime if not Sock.WIRE_TYPES {
+                false
+            } else {
+                match opts.codec {
+                    Codec.Wire => true,
+                    Codec.Json => false,
+                    Codec.Auto => offers(offered, WIRE_SUBPROTOCOL),
+                }
+            }
+            let chosen = choose_protocol(offered, opts.protocols)
+            if binary and offers(offered, WIRE_SUBPROTOCOL) {
+                _ = res.header("Sec-WebSocket-Protocol", WIRE_SUBPROTOCOL)
+            } else if chosen.len > 0 {
+                _ = res.header("Sec-WebSocket-Protocol", chosen)
+            }
+            let up = match res.upgrade("websocket") {
+                Ok(u) => u,
+                Err(_) => return Ok(),  // answered already (503), or the client is gone
+            }
+            var sock = match Sock.init(up, opts, req.allocator(), binary, chosen) {
+                Ok(s) => s,
+                Err(_) => return Ok(),
+            }
+            const n = H.params.fields.len
+            let r = comptime if n == 2 {
+                handler(req, &mut sock)
+            } else {
+                handler(state, req, &mut sock)
+            }
+            sock.close(if r.is_err() { 1011 } else { ws.CLOSE_NORMAL })
+            sock.deinit()
+            Ok()
+        }
+    }
+}
+
+/// Whether the `Sec-WebSocket-Protocol` list `offered` (comma-separated) names `name`.
+pub fn offers(offered: []u8, name: []u8) bool {
+    var rest = offered
+    loop {
+        let comma = mem.index_of(rest, b',') ?? rest.len
+        if http.parse.trim_ows(rest.slice(0, comma) ?? "") == name { return true }
+        if comma >= rest.len { return false }
+        rest = rest.slice(comma + 1, rest.len) ?? ""
+    }
+}
+
+/// The first of `ours` (the server's order of preference) that the client offered; "" when none.
+pub fn choose_protocol(offered: []u8, ours: [][]u8) []u8 {
+    for p in ours { if offers(offered, p) { return p } }
+    ""
+}
+
+/// Whether a socket may be opened from where `req` came: no `Origin` (not a browser), this server's own (the
+/// `Host` it was asked for), or one of `origins`.
+pub fn origin_allowed(req: &http.Request, origins: [][]u8) bool {
+    if req.head.header_count("origin") > 1 { return false }
+    let origin = req.header("origin") ?? return true
+    for o in origins { if http.parse.eq_ignore_case(o, origin) { return true } }
+    let host = req.header("host") ?? return false
+    let rest = if mem.starts_with(u8, origin, "https://") {
+        origin.slice(8, origin.len) ?? ""
+    } else if mem.starts_with(u8, origin, "http://") {
+        origin.slice(7, origin.len) ?? ""
+    } else {
+        return false
+    }
+    http.parse.eq_ignore_case(rest, host)
+}
+
+// ---- rooms ----------------------------------------------------------------------------------------------------
+
+/// How a `Rooms` behaves; `RoomOptions.default()` caps nothing.
+pub const RoomOptions = struct {
+    /// Rooms open at once (None: no cap; memory is bounded per member by `send_queue` and per server by
+    /// `http.Options.max_connections`).  Past it `join` is `RoomError.TooManyRooms`.
+    pub max_rooms: ?usize = None,
+    /// Members of one room (None: no cap).  Past it `join` is `RoomError.Full`.
+    pub max_members: ?usize = None,
+    /// Bytes queued for one member before it is dropped (1008): a client that stopped reading.
+    pub send_queue: usize = 262144,
+
+    /// No caps; 256 KiB queued per member (about a Linux socket's default send buffer, 208 KiB, so a member is
+    /// dropped only once the kernel's buffer and the room's are both full).
+    pub fn default() RoomOptions { RoomOptions {} }
+}
+
+/// Why `join` seated no one.
+pub const RoomError = enum {
+    /// The room has `RoomOptions.max_members` already (only with that cap).
+    Full,
+    /// `RoomOptions.max_rooms` rooms are open (only with that cap).
+    TooManyRooms,
+    /// The rooms were shut (`shut`).
+    Closed,
+    OutOfMemory,
+}
+
+// A member slot's index meaning "free".
+const NO_ROOM: usize = usize.MAX
+
+// A member slot's bell (a room queued frames for it, or dropped it) and leave signal.  Each pair is a heap block
+// of its own, so the references a seat's `recv` and relay fiber hold stay put while the slot table grows.
+const Signals = struct {
+    bell: Channel(u8),
+    leave: Channel(u8),
+}
+
+// One member slot: made when a member joins and none is free, reused after it leaves.
+const Slot = struct {
+    room: usize,
+    // frames queued for the member, written by its own fiber
+    queue: List(u8),
+    dropped: bool,
+    // the member's socket takes binary std.wire frames
+    binary: bool,
+    // the address of the slot's `Signals` block (an address, not a pointer, so the rooms hold no borrow)
+    signals: usize,
+}
+
+// The stack of the fiber that rings a seat's bell when the server stops.
+const RELAY_STACK: usize = 65536
+
+/// Sockets grouped in named rooms, each with a `State` (module doc).  `Out` is what a broadcast sends.
+pub fn Rooms(comptime Out: type, comptime State: type) type {
+    struct {
+        alloc: Allocator,
+        opts: RoomOptions,
+        fresh: fn() State,
+        table: Mutex(Table(State)),
+
+        const Self = @This()
+        pub const RoomState = State
+
+        /// Rooms with the default options (no caps); `fresh` makes a room's state when it opens.
+        pub fn init(alloc: Allocator, fresh: fn() State) AllocError!Self {
+            Self.init_with(alloc, RoomOptions.default(), fresh)
+        }
+
+        /// Rooms with options.  Nothing is made until a member joins.
+        pub fn init_with(alloc: Allocator, opts: RoomOptions, fresh: fn() State) AllocError!Self {
+            let t = Table(State) {
+                rooms: List(Room(State)).init(alloc),
+                slots: List(Slot).init(alloc),
+                closed: false,
+                encodes: 0
+            }
+            Ok(Self { alloc: alloc, opts: opts, fresh: fresh, table: Mutex(Table(State)).init(t) })
+        }
+
+        /// Seats `sock` in room `name` (opened, with a fresh state, if no one is in it) until the seat's `leave`.
+        pub fn join(self: &Self, comptime W: type, sock: &mut W, name: []u8) RoomError!Seat(
+            W,
+            Self,
+        ) {
+            comptime if W.Outgoing != Out {
+                comptime @compile_error_at(
+                    @caller_span(),
+                    "web: these rooms broadcast another message type than this socket sends",
+                    text.concat(
+                        text.concat("make the socket `web.Socket(In, ", text.name(Out)),
+                        ")`, the rooms' `Out`",
+                    ),
+                )
+            }
+            let slot = self.take_slot(name, sock.is_binary())?
+            let Some(sig) = self.signals(slot) else { return Err(RoomError.OutOfMemory) }
+            // drain what the slot's last member left
+            drain(&sig.bell)
+            drain(&sig.leave)
+            let relay = start_relay(sock.up.stop, &sig.bell, &sig.leave)
+            Ok(Seat(W, Self) { sock: sock, rooms: self, slot: slot, relay: relay })
+        }
+
+        /// Sends `*v` to every member of room `name` (none: nothing); how many it was queued for.
+        pub fn broadcast(self: &Self, name: []u8, v: &Out) SocketError!usize {
+            defer var g = fiber.lock(Table(State), &self.table)
+            let t = g.get_mut()
+            let Some(room) = t.find(name) else { return Ok(0) }
+            self.queue_message(t, room, v, NO_ROOM)
+        }
+
+        /// The members of room `name` (0 when it is not open).
+        pub fn count(self: &Self, name: []u8) usize {
+            defer var g = fiber.lock(Table(State), &self.table)
+            let t = g.get()
+            match t.find(name) {
+                Some(r) => if t.rooms.get(r) is Some(room) { room.members } else { 0 },
+                None => 0,
+            }
+        }
+
+        /// Ends every seat (its `recv` returns None) and refuses new ones.
+        pub fn shut(self: &Self) void {
+            defer var g = fiber.lock(Table(State), &self.table)
+            let t = g.get_mut()
+            t.closed = true
+            for s in t.slots.as_mut_slice() {
+                if s.room != NO_ROOM {
+                    s.dropped = true
+                    ring(s)
+                }
+            }
+        }
+
+        /// Frees the rooms (after every seat has left).
+        pub fn deinit(self: Self) void {
+            let Self { alloc, opts, fresh, table } = self
+            table.into_inner().deinit(alloc)
+        }
+
+        /// How many times a message was encoded for a broadcast: once per message and codec in use in its room,
+        /// however many members it reached (what the tests count).
+        pub fn encodes(self: &Self) usize {
+            defer var g = fiber.lock(Table(State), &self.table)
+            g.get().encodes
+        }
+
+        // A free slot in room `name`, opening the room and making the slot if need be.
+        fn take_slot(self: &Self, name: []u8, binary: bool) RoomError!usize {
+            defer var g = fiber.lock(Table(State), &self.table)
+            let t = g.get_mut()
+            if t.closed { return Err(RoomError.Closed) }
+            let room = t.find(name) ?? t.open(name, self.fresh, self.opts.max_rooms, self.alloc)?
+            let members = if t.rooms.get(room) is Some(r) { r.members } else { 0 }
+            if self.opts.max_members is Some(cap) and members >= cap { return Err(RoomError.Full) }
+            let i = t.free_slot() ?? t.add_slot(self.alloc)?
+            let Some(s) = t.slots.get_mut(i) else { return Err(RoomError.OutOfMemory) }
+            s.room = room
+            s.dropped = false
+            s.binary = binary
+            s.queue.clear()
+            if t.rooms.get_mut(room) is Some(r) { r.members +%= 1 }
+            Ok(i)
+        }
+
+        // Encodes `*v` once per codec the room's members use and queues it for every member of `room` but
+        // `skip`; drops a member whose queue would pass the bound.
+        fn queue_message(
+            self: &Self,
+            t: &mut Table(State),
+            room: usize,
+            v: &Out,
+            skip: usize,
+        ) SocketError!usize {
+            var need_text = false
+            var need_binary = false
+            for i in 0..t.slots.len() {
+                let s = t.slots.get(i) ?? break
+                if s.room != room or i == skip or s.dropped { continue }
+                if s.binary { need_binary = true } else { need_text = true }
+            }
+            defer var text_frame = wire.Out.init(self.alloc)
+            defer var binary_frame = wire.Out.init(self.alloc)
+            if need_text {
+                frame_message(Out, v, false, &mut text_frame, self.alloc)?
+                t.encodes +%= 1
+            }
+            if need_binary {
+                frame_message(Out, v, true, &mut binary_frame, self.alloc)?
+                t.encodes +%= 1
+            }
+            var sent: usize = 0
+            for i in 0..t.slots.len() {
+                let s = t.slots.get_mut(i) ?? break
+                if s.room != room or i == skip or s.dropped { continue }
+                let frame = if s.binary { binary_frame.as_slice() } else { text_frame.as_slice() }
+                if s.queue.len() +% frame.len > self.opts.send_queue or
+                    s.queue.extend_from_slice(frame).is_err() {
+                    s.dropped = true
+                    s.queue.clear()
+                } else {
+                    sent +%= 1
+                }
+                ring(s)
+            }
+            Ok(sent)
+        }
+
+        // The slot's signals (None: no such slot).
+        fn signals(self: &Self, slot: usize) ?&Signals {
+            let p = self.signals_at(slot) ?? return None
+            // SAFETY: a slot's signals block is made once and freed only by `deinit` (which consumes the rooms),
+            // after every seat has left.
+            Some(unsafe { &*p })
+        }
+
+        fn signals_at(self: &Self, slot: usize) ?*mut Signals {
+            defer var g = fiber.lock(Table(State), &self.table)
+            if g.get().slots.get(slot) is Some(s) { Some(signals_ptr(s)) } else { None }
+        }
+
+        pub(package) fn bell(self: &Self, slot: usize) ?&Channel(u8) {
+            if self.signals(slot) is Some(sig) { Some(&sig.bell) } else { None }
+        }
+
+        pub(package) fn signal_leave(self: &Self, slot: usize) void {
+            if self.signals(slot) is Some(sig) { let _ = sig.leave.sender().try_send(0) }
+        }
+
+        // Moves the slot's queued frames to `out`; false once the member was dropped.
+        pub(package) fn take_queue(self: &Self, slot: usize, out: &mut List(u8)) bool {
+            defer var g = fiber.lock(Table(State), &self.table)
+            let Some(s) = g.get_mut().slots.get_mut(slot) else { return false }
+            if s.dropped { return false }
+            if out.extend_from_slice(s.queue.as_slice()).is_ok() { s.queue.clear() }
+            true
+        }
+
+        pub(package) fn broadcast_from(
+            self: &Self,
+            slot: usize,
+            v: &Out,
+            skip: usize,
+        ) SocketError!usize {
+            defer var g = fiber.lock(Table(State), &self.table)
+            let t = g.get_mut()
+            let room = t.room_of(slot)
+            self.queue_message(t, room, v, skip)
+        }
+
+        pub(package) fn members_of(self: &Self, slot: usize) usize {
+            defer var g = fiber.lock(Table(State), &self.table)
+            let t = g.get()
+            if t.rooms.get(t.room_of(slot)) is Some(r) { r.members } else { 0 }
+        }
+
+        pub(package) fn with_state_of(
+            self: &Self,
+            slot: usize,
+            comptime F: fn(&mut State) _,
+            f: F,
+        ) F.result {
+            var g = fiber.lock(Table(State), &self.table)
+            let t = g.get_mut()
+            let room = t.room_of(slot)
+            // a seated slot's room is open; the spare state is never seen
+            var spare = (self.fresh)()
+            var call = f
+            let out = match t.rooms.get_mut(room) {
+                Some(r) => call(&mut r.state),
+                None => call(&mut spare),
+            }
+            g.unlock()
+            mem.dispose(State, spare)
+            out
+        }
+
+        // The seat's side of leaving: the slot freed, the room closed with its last member.
+        pub(package) fn leave_slot(self: &Self, slot: usize) void {
+            var g = fiber.lock(Table(State), &self.table)
+            g.get_mut().leave(slot)
+            g.unlock()
+        }
+    }
+}
+
+// Rings a member's bell (a full bell has rung already).
+fn ring(s: &Slot) void {
+    // SAFETY: see `Rooms.signals`.
+    let sig = unsafe { &*signals_ptr(s) }
+    let _ = sig.bell.sender().try_send(0)
+}
+
+fn signals_ptr(s: &Slot) *mut Signals {
+    // SAFETY: `signals` is the address `add_slot` took from `alloc_one`.
+    unsafe { @bit_cast(*mut Signals, s.signals) }
+}
+
+fn drain(c: &Channel(u8)) void {
+    var rx = c.consumer()
+    while rx.try_recv().is_ok() {}
+}
+
+// A fiber that rings `bell` when the server stops, until the seat leaves (None off the fibers).
+fn start_relay(stop: http.Stop, bell: &Channel(u8), leave: &Channel(u8)) ?JoinHandle(void) {
+    match fiber.spawn(
+        @type_of(relay_fn(stop, bell, leave)),
+        RELAY_STACK,
+        relay_fn(stop, bell, leave),
+    ) {
+        Ok(h) => Some(h),
+        Err(_) => None,  // the keep-alive still notices the stop
+    }
+}
+
+fn relay_fn(stop: http.Stop, bell: &Channel(u8), leave: &Channel(u8)) impl fn() void {
+    fn |stop, bell, leave| () {
+        var left = leave.consumer()
+        var halt = stop
+        select {
+            halt.recv() => {},  // nothing is ever sent: the stop seals it
+            halt.closed() => { let _ = bell.sender().try_send(0) },
+            let _ = left.recv() => {},
+            left.closed() => {},
+        }
+    }
+}
+
+// One room: its name (empty: free), members and state.
+fn Room(comptime State: type) type {
+    struct {
+        name: List(u8),
+        members: usize,
+        // the open room's state; a closed room keeps its last until it opens again
+        state: State,
+    }
+}
+
+// The rooms and member slots behind the lock.
+fn Table(comptime State: type) type {
+    struct {
+        rooms: List(Room(State)),
+        slots: List(Slot),
+        closed: bool,
+        // messages encoded by broadcasts (`Rooms.encodes`)
+        encodes: usize,
+
+        // Frees `slot`, and its room with its last member.
+        fn leave(self: &mut Self, slot: usize) void {
+            let Some(s) = self.slots.get_mut(slot) else { return }
+            let room = s.room
+            s.room = NO_ROOM
+            s.queue.clear()
+            let r = self.rooms.get_mut(room) ?? return
+            r.members -%= 1
+            if r.members == 0 { r.name.clear() }
+        }
+
+        fn room_of(self: &Self, slot: usize) usize {
+            if self.slots.get(slot) is Some(s) { s.room } else { NO_ROOM }
+        }
+
+        fn find(self: &Self, name: []u8) ?usize {
+            for i in 0..self.rooms.len() {
+                let r = self.rooms.get(i) ?? break
+                if r.members > 0 and r.name.as_slice() == name { return Some(i) }
+            }
+            None
+        }
+
+        fn free_slot(self: &Self) ?usize {
+            for i in 0..self.slots.len() {
+                let s = self.slots.get(i) ?? break
+                if s.room == NO_ROOM { return Some(i) }
+            }
+            None
+        }
+
+        // A new free slot with its signals.
+        fn add_slot(self: &mut Self, alloc: Allocator) RoomError!usize {
+            let Ok(bell) = Channel(u8).init(alloc, 1) else { return Err(RoomError.OutOfMemory) }
+            let Ok(leave) = Channel(u8).init(alloc, 1) else {
+                bell.deinit()
+                return Err(RoomError.OutOfMemory)
+            }
+            let Ok(sig) = alloc.alloc_one(Signals) else {
+                bell.deinit()
+                leave.deinit()
+                return Err(RoomError.OutOfMemory)
+            }
+            // SAFETY: `sig` is a fresh block; `Table.deinit` frees it.
+            unsafe { sig.write(Signals { bell: bell, leave: leave }) }
+            // SAFETY: a pointer's address; `signals_ptr` turns it back.
+            let addr = unsafe { @bit_cast(usize, sig) }
+            let slot = Slot {
+                room: NO_ROOM,
+                queue: List(u8).init(alloc),
+                dropped: false,
+                binary: false,
+                signals: addr
+            }
+            if self.slots.push(slot).is_err() {
+                free_signals(sig, alloc)
+                return Err(RoomError.OutOfMemory)
+            }
+            Ok(self.slots.len() -% 1)
+        }
+
+        // A free room (reused, or a new one under `cap`) named `name`, with a fresh state.
+        fn open(
+            self: &mut Self,
+            name: []u8,
+            fresh: fn() State,
+            cap: ?usize,
+            alloc: Allocator,
+        ) RoomError!usize {
+            for i in 0..self.rooms.len() {
+                let r = self.rooms.get_mut(i) ?? break
+                if r.members == 0 {
+                    r.name.clear()
+                    if r.name.extend_from_slice(name).is_err() { return Err(RoomError.OutOfMemory) }
+                    let old = mem.replace(State, &mut r.state, fresh())
+                    mem.dispose(State, old)
+                    return Ok(i)
+                }
+            }
+            if cap is Some(c) and self.rooms.len() >= c { return Err(RoomError.TooManyRooms) }
+            var named = List(u8).init(alloc)
+            if named.extend_from_slice(name).is_err() {
+                named.deinit()
+                return Err(RoomError.OutOfMemory)
+            }
+            if self.rooms.push(Room(State) { name: named, members: 0, state: fresh() }).is_err() {
+                return Err(RoomError.OutOfMemory)
+            }
+            Ok(self.rooms.len() -% 1)
+        }
+
+        fn deinit(self: Self, alloc: Allocator) void {
+            let Self { rooms, slots, closed, encodes } = self
+            const R = Room(State)
+            let rest = for r in rooms.drain() {
+                let R { name, members, state } = r
+                name.deinit()
+                mem.dispose(State, state)
+            }
+            rest.free_empty()
+            let left = for s in slots.drain() {
+                free_signals(signals_ptr(&s), alloc)
+                let Slot { room, queue, dropped, binary, signals } = s
+                queue.deinit()
+            }
+            left.free_empty()
+        }
+    }
+}
+
+fn free_signals(sig: *mut Signals, alloc: Allocator) void {
+    // SAFETY: `sig` came from `alloc.alloc_one` in `add_slot`, and no seat holds it any more.
+    unsafe {
+        let Signals { bell, leave } = sig.read()
+        bell.deinit()
+        leave.deinit()
+        alloc.destroy(Signals, sig)
+    }
+}
+
+/// A socket's place in a room (`Rooms.join`), until `leave`: receive, send and broadcast through it.
+pub fn Seat(comptime W: type, comptime R: type) type {
+    linear struct {
+        sock: &mut W,
+        rooms: &R,
+        slot: usize,
+        relay: ?JoinHandle(void),
+
+        const Self = @This()
+
+        /// The next message from this member's client (`Socket.recv`), writing the room's frames meanwhile;
+        /// None once the socket is closed, the member was dropped (a full queue: 1008) or the rooms were shut.
+        pub fn recv(self: &mut Self) SocketError!?W.Incoming {
+            let Some(bell) = self.rooms.bell(self.slot) else { return self.sock.recv() }
+            loop {
+                if not self.write_queued() {
+                    self.sock.close(ws.CLOSE_POLICY)
+                    return Ok(None)
+                }
+                match self.sock.next(Some(bell), None)? {
+                    .Message(m) => return Ok(Some(m)),
+                    .Raw(_) => {},
+                    .Rung => {},
+                    .Closed => return Ok(None),
+                }
+            }
+        }
+
+        /// Sends `*v` to this member alone.
+        pub fn send(self: &mut Self, v: &W.Outgoing) SocketError!void {
+            let _ = self.write_queued()
+            self.sock.send(v)
+        }
+
+        /// Sends `*v` to every member of the room, this one included.
+        pub fn broadcast(self: &mut Self, v: &W.Outgoing) SocketError!void {
+            self.broadcast_but(v, NO_ROOM)
+        }
+
+        /// Sends `*v` to every other member of the room.
+        pub fn broadcast_others(self: &mut Self, v: &W.Outgoing) SocketError!void {
+            self.broadcast_but(v, self.slot)
+        }
+
+        /// Runs `f` on the room's state under the rooms' lock (keep it short: no waits) and returns its result.
+        pub fn with_state(self: &Self, comptime F: fn(&mut R.RoomState) _, f: F) F.result {
+            self.rooms.with_state_of(self.slot, F, f)
+        }
+
+        /// The members of the room, this one included.
+        pub fn members(self: &Self) usize { self.rooms.members_of(self.slot) }
+
+        /// The socket this seat holds (to close it, or read its close code).
+        pub fn socket(self: &mut Self) &mut W { &mut *self.sock }
+
+        /// Leaves the room (the last member out closes it and drops its state).
+        pub fn leave(self: Self) void {
+            let Self { sock, rooms, slot, relay } = self
+            rooms.signal_leave(slot)
+            if relay is Some(h) { h.join() }
+            rooms.leave_slot(slot)
+        }
+
+        /// As `leave`, for `defer var seat = rooms.join(..)?`.
+        pub fn deinit(self: Self) void { self.leave() }
+
+        fn broadcast_but(self: &mut Self, v: &W.Outgoing, skip: usize) SocketError!void {
+            let _ = self.rooms.broadcast_from(self.slot, v, skip)?
+            let _ = self.write_queued()  // this member's own copy goes out now
+            Ok()
+        }
+
+        // Writes the frames queued for this member; false once it was dropped.
+        fn write_queued(self: &mut Self) bool {
+            defer var frames = List(u8).init(self.rooms.alloc)
+            if not self.rooms.take_queue(self.slot, &mut frames) { return false }
+            self.sock.write_frames(frames.as_slice())
+        }
+    }
+}
+
+// `*v` in one frame appended to `out`: a binary std.wire one, or JSON text.
+fn frame_message(
+    comptime T: type,
+    v: &T,
+    binary: bool,
+    out: &mut wire.Out,
+    alloc: Allocator,
+) SocketError!void {
+    comptime if is_wire_message(T) {
+        if binary {
+            defer var body = wire.Out.init(alloc)
+            encode_wire(T, v, &mut body)?
+            return wire_ok(ws.server_frame(out, ws.OP_BINARY, body.as_slice()))
+        }
+    }
+    defer var lw = ListWriter.init(alloc)
+    encode_json(T, v, &mut lw)?
+    wire_ok(ws.server_frame(out, ws.OP_TEXT, lw.bytes()))
+}
+
+test "rooms cap nothing by default" {
+    testing.expect(RoomOptions.default().max_members.is_none())?
+    testing.expect(RoomOptions.default().max_rooms.is_none())?
+}
+
+test "the client's subprotocol offer is matched by token" {
+    testing.expect(offers("chat, charmi.wire", WIRE_SUBPROTOCOL))?
+    testing.expect(not offers("charmi.wirex", WIRE_SUBPROTOCOL))?
+    let ours: [_][]u8 = ["v2.chat", "v1.chat"]
+    testing.expect(choose_protocol("v1.chat, v2.chat", &ours) == "v2.chat")?
+    testing.expect(choose_protocol("other", &ours) == "")?
+}
