@@ -1,0 +1,908 @@
+// rpmpkg: the RPM package (`.rpm`) of `charmi package`, written natively (no rpmbuild): the 96-byte lead, the
+// signature header (SHA-256 of the header, sizes), the header (name, files, scriptlets) and a gzip-compressed
+// `newc` cpio payload.  Everything is a pure function of the files and the archive time, so a build is
+// reproducible, and an .rpm cross-builds on any host.
+//
+// The sysroot installs as the .deb does: `bin/`, `lib/`, `share/` below `/usr`, `etc/` at `/etc` (every file
+// there is `%config(noreplace)`).  The package owns files, not directories.  Every binary is fully static, so
+// the package requires nothing but rpm's own features.  A systemd unit (`lib/systemd/system/`) adds scriptlets:
+// the first install enables and starts the units, an upgrade `try-restart`s them, removal stops them.  A package
+// with an instance template (`NAME@.service`, `[package.service] instances = true`) never enables or starts
+// anything: instances are added with `NAME service install --instance I`; an upgrade restarts `NAME.target`.
+// Layout of an .rpm: https://rpm-software-management.github.io/rpm/manual/format_v4.html
+
+import diagnostics.Abort
+import std.collections.List
+import std.compress.gzip
+import std.crypto.hash
+import std.mem
+import std.testing
+import tools.debpkg
+import tools.packager
+
+const LEAD_MAGIC: u64 = 0xedabeedb
+const LEAD_SIZE: usize = 96
+const LEAD_NAME_SIZE: usize = 66
+const LEAD_NAME_AT: usize = 10  // after the magic, version, type and architecture
+const LEAD_VERSION: u64 = 0x0300  // rpm file format 3.0
+const LEAD_TYPE_BINARY: u64 = 0
+const LEAD_OS_LINUX: u64 = 1
+const LEAD_SIGNATURE_TYPE_HEADER: u64 = 5
+const LEAD_RESERVED: usize = 16
+const HEADER_MAGIC: u64 = 0x8eade801
+const INDEX_ENTRY_SIZE: u64 = 16
+const REGION_SIZE: u64 = 16
+const TWO_POW_32: u64 = 4294967296
+const SECTION_ALIGN: usize = 8
+const RELEASE: []u8 = "1"
+const RPM_VERSION: []u8 = "charmi"
+const SHELL: []u8 = "/bin/sh"
+const GZIP_LEVEL: u8 = 9
+
+// header entry types
+const KIND_INT16: u64 = 3
+const KIND_INT32: u64 = 4
+const KIND_STRING: u64 = 6
+const KIND_BIN: u64 = 7
+const KIND_STRING_ARRAY: u64 = 8
+const KIND_I18N_STRING: u64 = 9
+
+// region tags: the signature header's and the main header's
+const REGION_SIGNATURES: u64 = 62
+const REGION_IMMUTABLE: u64 = 63
+// signature header tags
+const SIG_SHA256: u64 = 273
+const SIG_SIZE: u64 = 1000
+const SIG_PAYLOADSIZE: u64 = 1007
+// main header tags
+const TAG_I18NTABLE: u64 = 100
+const TAG_NAME: u64 = 1000
+const TAG_VERSION: u64 = 1001
+const TAG_RELEASE: u64 = 1002
+const TAG_SUMMARY: u64 = 1004
+const TAG_DESCRIPTION: u64 = 1005
+const TAG_BUILDTIME: u64 = 1006
+const TAG_SIZE: u64 = 1009
+const TAG_LICENSE: u64 = 1014
+const TAG_PACKAGER: u64 = 1015
+const TAG_URL: u64 = 1020
+const TAG_OS: u64 = 1021
+const TAG_ARCH: u64 = 1022
+const TAG_POSTIN: u64 = 1024
+const TAG_PREUN: u64 = 1025
+const TAG_POSTUN: u64 = 1026
+const TAG_FILESIZES: u64 = 1028
+const TAG_FILEMODES: u64 = 1030
+const TAG_FILERDEVS: u64 = 1033
+const TAG_FILEMTIMES: u64 = 1034
+const TAG_FILEDIGESTS: u64 = 1035
+const TAG_FILELINKTOS: u64 = 1036
+const TAG_FILEFLAGS: u64 = 1037
+const TAG_FILEUSERNAME: u64 = 1039
+const TAG_FILEGROUPNAME: u64 = 1040
+const TAG_PROVIDENAME: u64 = 1047
+const TAG_REQUIREFLAGS: u64 = 1048
+const TAG_REQUIRENAME: u64 = 1049
+const TAG_REQUIREVERSION: u64 = 1050
+const TAG_RPMVERSION: u64 = 1064
+const TAG_POSTINPROG: u64 = 1086
+const TAG_PREUNPROG: u64 = 1087
+const TAG_POSTUNPROG: u64 = 1088
+const TAG_FILEDEVICES: u64 = 1095
+const TAG_FILEINODES: u64 = 1096
+const TAG_FILELANGS: u64 = 1097
+const TAG_PROVIDEFLAGS: u64 = 1112
+const TAG_PROVIDEVERSION: u64 = 1113
+const TAG_DIRINDEXES: u64 = 1116
+const TAG_BASENAMES: u64 = 1117
+const TAG_DIRNAMES: u64 = 1118
+const TAG_PAYLOADFORMAT: u64 = 1124
+const TAG_PAYLOADCOMPRESSOR: u64 = 1125
+const TAG_PAYLOADFLAGS: u64 = 1126
+const TAG_FILEDIGESTALGO: u64 = 5011
+
+const DIGEST_ALGO_SHA256: u64 = 8
+const FILE_DEVICE: u64 = 1
+const FILE_OWNER: []u8 = "root"
+const SENSE_EQUAL: u64 = 8
+/// `rpmlib(...)` requirement: less-or-equal-or-equal flags with the rpmlib bit.
+const SENSE_RPMLIB: u64 = 0x100000a
+const RPMLIB_REQUIRES: [_][]u8 = ["rpmlib(CompressedFileNames)", "rpmlib(PayloadFilesHavePrefix)"]
+const RPMLIB_VERSIONS: [_][]u8 = ["3.0.4-1", "4.0-1"]
+const FILE_CONFIG: u64 = 1
+const FILE_DOC: u64 = 2
+const FILE_NOREPLACE: u64 = 16
+const MODE_REGULAR: u64 = 32768  // 0o100000
+const MODE_LINK: u64 = 40960  // 0o120000
+const CONF_DIR: []u8 = "etc/"
+const DOC_DIRS: [_][]u8 = ["usr/share/doc/", "usr/share/man/"]
+const UNIT_DIR: []u8 = "lib/systemd/system/"
+const TARGET_SUFFIX: []u8 = ".target"
+const TEMPLATE_MARK: []u8 = "@."
+
+// cpio `newc`: a 110-byte header of 13 eight-digit hex fields behind the magic
+const CPIO_MAGIC: []u8 = "070701"
+const CPIO_TRAILER: []u8 = "TRAILER!!!"
+const CPIO_ALIGN: usize = 4
+const CPIO_FIELD_DIGITS: usize = 8
+const CPIO_PREFIX: []u8 = "./"
+const HEX: []u8 = "0123456789abcdef"
+
+/// `postin`, with `{ENABLE}` and `{RESTART}` the units (quoted) to enable on first install and to restart on
+/// an upgrade; rpm passes the number of installed instances of the package in `$1`.
+const POSTIN_HEAD: []u8 =
+    \\if [ "$1" -ge 1 ] && [ -d /run/systemd/system ]; then
+    \\    systemctl daemon-reload >/dev/null || true
+    \\
+const POSTIN_ENABLE: []u8 =
+    \\    if [ "$1" -eq 1 ]; then
+    \\        systemctl enable --now {UNITS} || echo "{UNITS} did not start: journalctl -u {UNITS}" >&2
+    \\    fi
+    \\
+const POSTIN_RESTART: []u8 =
+    \\    if [ "$1" -ge 2 ]; then
+    \\        systemctl try-restart {UNITS} || true
+    \\    fi
+    \\
+const SCRIPT_TAIL: []u8 = "fi\n"
+/// `preun`: removing the package (not an upgrade) stops the units.
+const PREUN_HEAD: []u8 =
+    \\if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+    \\
+const PREUN_DISABLE: []u8 = "    systemctl disable --now {UNITS} >/dev/null || true\n"
+const PREUN_STOP: []u8 = "    systemctl stop {UNITS} >/dev/null || true\n"
+const POSTUN: []u8 =
+    \\if [ -d /run/systemd/system ]; then
+    \\    systemctl daemon-reload >/dev/null || true
+    \\fi
+    \\
+const UNITS_KEY: [_][]u8 = ["UNITS"]
+
+/// rpm's architecture name of a target (short `x86_64-linux` or a triple); None: not a Linux target.
+pub fn arch_of(target: []u8) ?[]u8 {
+    if debpkg.arch_of(target).is_none() { return None }
+    if mem.starts_with(target, "x86_64") { return Some("x86_64") }
+    Some("aarch64")
+}
+
+/// rpm's number for an architecture name in the lead (informational; rpm reads the header's `Arch`).
+fn arch_number(arch: []u8) u64 {
+    if mem.eql(arch, "x86_64") { 1 } else { 12 }
+}
+
+/// `NAME-VERSION-RELEASE.ARCH.rpm`, rpm's file name.
+pub fn file_name(c: &debpkg.Control, out: &mut List(u8)) Abort!void {
+    for part in [c.name, "-", c.version, "-", RELEASE, ".", c.arch, ".rpm"] {
+        out.extend_from_slice(part)?
+    }
+    Ok()
+}
+
+fn put_be(out: &mut List(u8), value: u64, bytes: usize) Abort!void {
+    var shift = bytes *% 8
+    while shift > 0 {
+        shift -%= 8
+        out.push((value >> (shift & 63)).truncate(u8))?
+    }
+    Ok()
+}
+
+fn put_cstr(out: &mut List(u8), text: []u8) Abort!void {
+    for b in text {
+        if b != 0 { out.push(b)? }
+    }
+    Ok(out.push(0)?)
+}
+
+fn pad_to(out: &mut List(u8), start: usize, align: usize) Abort!void {
+    if align == 0 { return Ok() }
+    while (out.len() -% start) % align != 0 { out.push(0)? }
+    Ok()
+}
+
+/// One header section under construction: index entries (sorted by tag: add them in order) and the data store.
+const Section = linear struct {
+    index: List(u8),
+    store: List(u8),
+    count: u64,
+
+    fn init(alloc: mem.Allocator) Section {
+        Section { index: List(u8).init(alloc), store: List(u8).init(alloc), count: 0 }
+    }
+
+    fn deinit(self: Self) void {
+        let Section { index, store, count } = self
+        index.deinit()
+        store.deinit()
+    }
+
+    /// Adds an entry of `kind` with `count` items packed in `data`.
+    fn add(self: &mut Self, tag: u64, kind: u64, count: u64, data: []u8) Abort!void {
+        let align: usize = if kind == KIND_INT16 { 2 } else if kind == KIND_INT32 { 4 } else { 1 }
+        pad_to(&mut self.store, 0, align)?
+        put_be(&mut self.index, tag, 4)?
+        put_be(&mut self.index, kind, 4)?
+        put_be(&mut self.index, self.store.len() as u64, 4)?
+        put_be(&mut self.index, count, 4)?
+        self.store.extend_from_slice(data)?
+        self.count +%= 1
+        Ok()
+    }
+
+    fn add_string(self: &mut Self, tag: u64, kind: u64, text: []u8) Abort!void {
+        defer var raw = List(u8).init(self.store.alloc)
+        put_cstr(&mut raw, text)?
+        self.add(tag, kind, 1, raw.as_slice())
+    }
+
+    fn add_int32(self: &mut Self, tag: u64, value: u64) Abort!void {
+        defer var raw = List(u8).init(self.store.alloc)
+        put_be(&mut raw, value, 4)?
+        self.add(tag, KIND_INT32, 1, raw.as_slice())
+    }
+
+    /// Writes the section: the intro, the region entry first, the entries, the store and the region's trailer.
+    fn write(self: &Self, region: u64, out: &mut List(u8)) Abort!void {
+        let total = self.count +% 1
+        let at = self.store.len() as u64
+        put_be(out, HEADER_MAGIC, 4)?
+        put_be(out, 0, 4)?
+        put_be(out, total, 4)?
+        put_be(out, at +% REGION_SIZE, 4)?
+        put_be(out, region, 4)?
+        put_be(out, KIND_BIN, 4)?
+        put_be(out, at, 4)?
+        put_be(out, REGION_SIZE, 4)?
+        out.extend_from_slice(self.index.as_slice())?
+        out.extend_from_slice(self.store.as_slice())?
+        put_be(out, region, 4)?
+        put_be(out, KIND_BIN, 4)?
+        put_be(out, TWO_POW_32 -% total *% INDEX_ENTRY_SIZE, 4)?  // the region spans every entry
+        Ok(put_be(out, REGION_SIZE, 4)?)
+    }
+}
+
+/// A sorted file of the package: its installed path (below `/`) and its index in the staging.
+const Row = struct { path: []u8, item: usize }
+
+// Where a sysroot path installs, without the leading `/`: `etc/` stays, the rest goes below `usr/`.
+fn installed_path(path: []u8, out: &mut List(u8)) Abort!void {
+    if not mem.starts_with(path, CONF_DIR) { out.extend_from_slice("usr/")? }
+    Ok(out.extend_from_slice(path)?)
+}
+
+// Stages the sysroot at its installed paths.  False: a path cannot be staged.
+fn stage_installed(
+    alloc: mem.Allocator,
+    files: &packager.Staging,
+    data: &mut packager.Staging,
+) Abort!bool {
+    for it in files.items.iter() {
+        defer var path = List(u8).init(alloc)
+        installed_path(files.path_of(it), &mut path)?
+        let ok = if it.is_symlink {
+            data.put_symlink(path.as_slice(), files.data_of(it))?
+        } else {
+            data.put_mode(path.as_slice(), files.data_of(it), it.mode)?
+        }
+        if not ok { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn starts_with_any(path: []u8, prefixes: [][]u8) bool {
+    for p in prefixes {
+        if mem.starts_with(path, p) { return true }
+    }
+    false
+}
+
+fn file_flags(path: []u8) u64 {
+    if mem.starts_with(path, CONF_DIR) { return FILE_CONFIG | FILE_NOREPLACE }
+    if starts_with_any(path, &DOC_DIRS) { return FILE_DOC }
+    0
+}
+
+fn put_hex(out: &mut List(u8), value: u64, digits: usize) Abort!void {
+    var shift = digits *% 4
+    while shift > 0 {
+        shift -%= 4
+        out.push(HEX[((value >> (shift & 63)) & 15) as usize])?
+    }
+    Ok()
+}
+
+// The units the scriptlets act on, space-separated and quoted: the valid unit names under `lib/systemd/system/`.
+// `instances`: a template `NAME@.service` is staged; then only `.target` units restart on an upgrade, and
+// everything else is enabled (the target and the template never are).
+fn unit_lists(
+    files: &packager.Staging,
+    enable: &mut List(u8),
+    restart: &mut List(u8),
+    instances: &mut bool,
+) Abort!void {
+    for it in files.items.iter() {
+        let path = files.path_of(it)
+        if it.is_symlink or not mem.starts_with(path, UNIT_DIR) { continue }
+        if debpkg.is_template_unit(path.slice(UNIT_DIR.len, path.len) ?? "") { *instances = true }
+    }
+    for it in files.items.iter() {
+        let path = files.path_of(it)
+        if it.is_symlink or not mem.starts_with(path, UNIT_DIR) { continue }
+        let rel = path.slice(UNIT_DIR.len, path.len) ?? ""
+        if not debpkg.is_valid_unit_name(rel) { continue }
+        let is_target = mem.ends_with(rel, TARGET_SUFFIX)
+        if not (*instances and is_target) { push_unit(enable, rel)? }
+        if is_target or not *instances { push_unit(restart, rel)? }
+    }
+    Ok()
+}
+
+fn push_unit(list: &mut List(u8), unit: []u8) Abort!void {
+    if list.len() > 0 { list.push(b' ')? }
+    list.push(b'\'')?
+    list.extend_from_slice(unit)?
+    Ok(list.push(b'\'')?)
+}
+
+// `template` with `{UNITS}` the `units`, appended to `out`.
+fn put_for_units(out: &mut List(u8), template: []u8, units: []u8) Abort!void {
+    let vals: [_][]u8 = [units]
+    packager.expand(template, &UNITS_KEY, &vals, out)
+}
+
+/// The scriptlets of the units of `files` (the sysroot): `postin`, `preun` and `postun`; all empty when the
+/// package has no unit.  `instances` is set when the units are instances of a template.
+pub fn scriptlets(
+    files: &packager.Staging,
+    postin: &mut List(u8),
+    preun: &mut List(u8),
+    postun: &mut List(u8),
+) Abort!void {
+    let alloc = postin.alloc
+    defer var enable = List(u8).init(alloc)
+    defer var restart = List(u8).init(alloc)
+    var instances = false
+    unit_lists(files, &mut enable, &mut restart, &mut instances)?
+    if enable.len() == 0 and restart.len() == 0 { return Ok() }
+    postin.extend_from_slice(POSTIN_HEAD)?
+    if enable.len() > 0 { put_for_units(postin, POSTIN_ENABLE, enable.as_slice())? }
+    if restart.len() > 0 { put_for_units(postin, POSTIN_RESTART, restart.as_slice())? }
+    postin.extend_from_slice(SCRIPT_TAIL)?
+    preun.extend_from_slice(PREUN_HEAD)?
+    if instances {
+        put_for_units(preun, PREUN_STOP, restart.as_slice())?
+    } else {
+        put_for_units(preun, PREUN_DISABLE, enable.as_slice())?
+    }
+    preun.extend_from_slice(SCRIPT_TAIL)?
+    postun.extend_from_slice(POSTUN)?
+    Ok()
+}
+
+// A cpio `newc` entry: header, name (NUL-terminated) and data, each padded to 4 bytes.
+fn put_cpio_entry(
+    out: &mut List(u8),
+    name: []u8,
+    ino: u64,
+    mode: u64,
+    mtime: u64,
+    data: []u8,
+) Abort!void {
+    let start = out.len()
+    out.extend_from_slice(CPIO_MAGIC)?
+    let fields: [_]u64 = [
+        ino,
+        mode,
+        0,
+        0,
+        1,
+        mtime,
+        data.len as u64,
+        0,
+        0,
+        0,
+        0,
+        name.len as u64 +% CPIO_PREFIX.len as u64 +% 1,
+        0,
+    ]
+    for f in fields { put_hex(out, f, CPIO_FIELD_DIGITS)? }
+    out.extend_from_slice(CPIO_PREFIX)?
+    put_cstr(out, name)?
+    pad_to(out, start, CPIO_ALIGN)?
+    let body = out.len()
+    out.extend_from_slice(data)?
+    pad_to(out, body, CPIO_ALIGN)
+}
+
+// The cpio trailer entry carries the bare name, without the `./`.
+fn put_cpio_trailer(out: &mut List(u8)) Abort!void {
+    let start = out.len()
+    out.extend_from_slice(CPIO_MAGIC)?
+    let fields: [_]u64 = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, CPIO_TRAILER.len as u64 +% 1, 0]
+    for f in fields { put_hex(out, f, CPIO_FIELD_DIGITS)? }
+    put_cstr(out, CPIO_TRAILER)?
+    pad_to(out, start, CPIO_ALIGN)
+}
+
+fn mode_of(it: &packager.Item) u64 {
+    (if it.is_symlink { MODE_LINK } else { MODE_REGULAR }) | it.mode
+}
+
+/// The per-file arrays of the header, one item per file in path order.
+const FileTags = linear struct {
+    count: u64,
+    sizes: List(u8),
+    modes: List(u8),
+    rdevs: List(u8),
+    mtimes: List(u8),
+    digests: List(u8),
+    links: List(u8),
+    flags: List(u8),
+    owners: List(u8),
+    devices: List(u8),
+    inodes: List(u8),
+    langs: List(u8),
+    dir_ix: List(u8),
+    bases: List(u8),
+    dirs: List(u8),
+
+    fn init(alloc: mem.Allocator) FileTags {
+        FileTags {
+            count: 0,
+            sizes: List(u8).init(alloc),
+            modes: List(u8).init(alloc),
+            rdevs: List(u8).init(alloc),
+            mtimes: List(u8).init(alloc),
+            digests: List(u8).init(alloc),
+            links: List(u8).init(alloc),
+            flags: List(u8).init(alloc),
+            owners: List(u8).init(alloc),
+            devices: List(u8).init(alloc),
+            inodes: List(u8).init(alloc),
+            langs: List(u8).init(alloc),
+            dir_ix: List(u8).init(alloc),
+            bases: List(u8).init(alloc),
+            dirs: List(u8).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let FileTags {
+            count,
+            sizes,
+            modes,
+            rdevs,
+            mtimes,
+            digests,
+            links,
+            flags,
+            owners,
+            devices,
+            inodes,
+            langs,
+            dir_ix,
+            bases,
+            dirs,
+        } = self
+        let _ = count
+        sizes.deinit()
+        modes.deinit()
+        rdevs.deinit()
+        mtimes.deinit()
+        digests.deinit()
+        links.deinit()
+        flags.deinit()
+        owners.deinit()
+        devices.deinit()
+        inodes.deinit()
+        langs.deinit()
+        dir_ix.deinit()
+        bases.deinit()
+        dirs.deinit()
+    }
+
+    /// Adds `rows` (sorted files of `data`) at archive time `epoch`.
+    fn collect(self: &mut Self, data: &packager.Staging, rows: &List(Row), epoch: u64) Abort!void {
+        defer var dir_names = List([]u8).init(self.sizes.alloc)
+        for row in rows.iter() {
+            let it = data.items.get(row.item) ?? continue
+            let slash = mem.last_index_of(u8, row.path, b'/') ?? 0
+            let dir = row.path.slice(0, slash +% 1) ?? ""
+            var at: usize = 0
+            while at < dir_names.len() and not mem.eql(*(dir_names.get(at) ?? &""), dir) {
+                at +%= 1
+            }
+            if at == dir_names.len() {
+                dir_names.push(dir)?
+                self.dirs.push(b'/')?
+                put_cstr(&mut self.dirs, dir)?
+            }
+            put_be(&mut self.dir_ix, at as u64, 4)?
+            put_cstr(&mut self.bases, row.path.slice(slash +% 1, row.path.len) ?? "")?
+            put_be(&mut self.sizes, it.data_len as u64, 4)?
+            put_be(&mut self.modes, mode_of(it), 2)?
+            put_be(&mut self.rdevs, 0, 2)?
+            put_be(&mut self.mtimes, epoch, 4)?
+            if it.is_symlink {
+                put_cstr(&mut self.digests, "")?
+                put_cstr(&mut self.links, data.data_of(it))?
+            } else {
+                let d = hash.sha256(data.data_of(it))
+                self.digests.extend_from_slice(&d.hex())?
+                self.digests.push(0)?
+                put_cstr(&mut self.links, "")?
+            }
+            put_be(&mut self.flags, file_flags(row.path), 4)?
+            put_cstr(&mut self.owners, FILE_OWNER)?
+            put_be(&mut self.devices, FILE_DEVICE, 4)?
+            put_be(&mut self.inodes, row.item as u64 +% 1, 4)?
+            put_cstr(&mut self.langs, "")?
+            self.count +%= 1
+        }
+        Ok()
+    }
+}
+
+// The first line of `text`.
+fn first_line(text: []u8) []u8 {
+    text.slice(0, mem.index_of(u8, text, b'\n') ?? text.len) ?? ""
+}
+
+// A string-array entry of the `texts` (each NUL-terminated).
+fn add_strings(sec: &mut Section, tag: u64, texts: [][]u8) Abort!void {
+    defer var raw = List(u8).init(sec.store.alloc)
+    for t in texts { put_cstr(&mut raw, t)? }
+    sec.add(tag, KIND_STRING_ARRAY, texts.len as u64, raw.as_slice())
+}
+
+fn add_int32s(sec: &mut Section, tag: u64, values: []u64) Abort!void {
+    defer var raw = List(u8).init(sec.store.alloc)
+    for v in values { put_be(&mut raw, v, 4)? }
+    sec.add(tag, KIND_INT32, values.len as u64, raw.as_slice())
+}
+
+/// The scriptlets of a package (each "" for none).
+const Scripts = struct { postin: []u8, preun: []u8, postun: []u8 }
+
+// The main header: tags in ascending order (rpm reads the index sorted).
+fn write_header(
+    c: &debpkg.Control,
+    files: &FileTags,
+    scripts: &Scripts,
+    installed: u64,
+    epoch: u64,
+    out: &mut List(u8),
+) Abort!void {
+    defer var sec = Section.init(out.alloc)
+    let n = files.count
+    let summary = first_line(c.description)
+    let long = if c.long_description.len > 0 { c.long_description } else { summary }
+    add_strings(&mut sec, TAG_I18NTABLE, &["C"])?
+    sec.add_string(TAG_NAME, KIND_STRING, c.name)?
+    sec.add_string(TAG_VERSION, KIND_STRING, c.version)?
+    sec.add_string(TAG_RELEASE, KIND_STRING, RELEASE)?
+    sec.add_string(TAG_SUMMARY, KIND_I18N_STRING, summary)?
+    sec.add_string(TAG_DESCRIPTION, KIND_I18N_STRING, long)?
+    sec.add_int32(TAG_BUILDTIME, epoch)?
+    sec.add_int32(TAG_SIZE, installed)?
+    if c.license.len > 0 { sec.add_string(TAG_LICENSE, KIND_STRING, c.license)? }
+    if c.maintainer.len > 0 { sec.add_string(TAG_PACKAGER, KIND_STRING, c.maintainer)? }
+    if c.homepage.len > 0 { sec.add_string(TAG_URL, KIND_STRING, c.homepage)? }
+    sec.add_string(TAG_OS, KIND_STRING, "linux")?
+    sec.add_string(TAG_ARCH, KIND_STRING, c.arch)?
+    if scripts.postin.len > 0 { sec.add_string(TAG_POSTIN, KIND_STRING, scripts.postin)? }
+    if scripts.preun.len > 0 { sec.add_string(TAG_PREUN, KIND_STRING, scripts.preun)? }
+    if scripts.postun.len > 0 { sec.add_string(TAG_POSTUN, KIND_STRING, scripts.postun)? }
+    sec.add(TAG_FILESIZES, KIND_INT32, n, files.sizes.as_slice())?
+    sec.add(TAG_FILEMODES, KIND_INT16, n, files.modes.as_slice())?
+    sec.add(TAG_FILERDEVS, KIND_INT16, n, files.rdevs.as_slice())?
+    sec.add(TAG_FILEMTIMES, KIND_INT32, n, files.mtimes.as_slice())?
+    sec.add(TAG_FILEDIGESTS, KIND_STRING_ARRAY, n, files.digests.as_slice())?
+    sec.add(TAG_FILELINKTOS, KIND_STRING_ARRAY, n, files.links.as_slice())?
+    sec.add(TAG_FILEFLAGS, KIND_INT32, n, files.flags.as_slice())?
+    sec.add(TAG_FILEUSERNAME, KIND_STRING_ARRAY, n, files.owners.as_slice())?
+    sec.add(TAG_FILEGROUPNAME, KIND_STRING_ARRAY, n, files.owners.as_slice())?
+    defer var provided = List(u8).init(out.alloc)
+    provided.extend_from_slice(c.version)?
+    provided.push(b'-')?
+    provided.extend_from_slice(RELEASE)?
+    add_strings(&mut sec, TAG_PROVIDENAME, &[c.name])?
+    add_int32s(&mut sec, TAG_REQUIREFLAGS, &[SENSE_RPMLIB, SENSE_RPMLIB])?
+    add_strings(&mut sec, TAG_REQUIRENAME, &RPMLIB_REQUIRES)?
+    add_strings(&mut sec, TAG_REQUIREVERSION, &RPMLIB_VERSIONS)?
+    sec.add_string(TAG_RPMVERSION, KIND_STRING, RPM_VERSION)?
+    if scripts.postin.len > 0 { sec.add_string(TAG_POSTINPROG, KIND_STRING, SHELL)? }
+    if scripts.preun.len > 0 { sec.add_string(TAG_PREUNPROG, KIND_STRING, SHELL)? }
+    if scripts.postun.len > 0 { sec.add_string(TAG_POSTUNPROG, KIND_STRING, SHELL)? }
+    sec.add(TAG_FILEDEVICES, KIND_INT32, n, files.devices.as_slice())?
+    sec.add(TAG_FILEINODES, KIND_INT32, n, files.inodes.as_slice())?
+    sec.add(TAG_FILELANGS, KIND_STRING_ARRAY, n, files.langs.as_slice())?
+    add_int32s(&mut sec, TAG_PROVIDEFLAGS, &[SENSE_EQUAL])?
+    add_strings(&mut sec, TAG_PROVIDEVERSION, &[provided.as_slice()])?
+    sec.add(TAG_DIRINDEXES, KIND_INT32, n, files.dir_ix.as_slice())?
+    sec.add(TAG_BASENAMES, KIND_STRING_ARRAY, n, files.bases.as_slice())?
+    sec.add(TAG_DIRNAMES, KIND_STRING_ARRAY, dir_count(files), files.dirs.as_slice())?
+    sec.add_string(TAG_PAYLOADFORMAT, KIND_STRING, "cpio")?
+    sec.add_string(TAG_PAYLOADCOMPRESSOR, KIND_STRING, "gzip")?
+    sec.add_string(TAG_PAYLOADFLAGS, KIND_STRING, "9")?
+    sec.add_int32(TAG_FILEDIGESTALGO, DIGEST_ALGO_SHA256)?
+    sec.write(REGION_IMMUTABLE, out)
+}
+
+// The number of NUL-terminated directory names in `files.dirs`.
+fn dir_count(files: &FileTags) u64 {
+    var n: u64 = 0
+    for b in files.dirs.iter() {
+        if *b == 0 { n +%= 1 }
+    }
+    n
+}
+
+// The signature header over the main `header` and the compressed payload; `payload_size`: the uncompressed size.
+fn write_signature(
+    header: []u8,
+    payload_len: usize,
+    payload_size: u64,
+    out: &mut List(u8),
+) Abort!void {
+    defer var sec = Section.init(out.alloc)
+    let d = hash.sha256(header)
+    defer var hex = List(u8).init(out.alloc)
+    hex.extend_from_slice(&d.hex())?
+    sec.add_string(SIG_SHA256, KIND_STRING, hex.as_slice())?
+    sec.add_int32(SIG_SIZE, (header.len +% payload_len) as u64)?
+    sec.add_int32(SIG_PAYLOADSIZE, payload_size)?
+    sec.write(REGION_SIGNATURES, out)
+}
+
+// The 96-byte lead: magic, format 3.0, binary, architecture, `NAME-VERSION-RELEASE`, Linux, header signatures.
+fn write_lead(c: &debpkg.Control, out: &mut List(u8)) Abort!void {
+    let start = out.len()
+    put_be(out, LEAD_MAGIC, 4)?
+    put_be(out, LEAD_VERSION, 2)?
+    put_be(out, LEAD_TYPE_BINARY, 2)?
+    put_be(out, arch_number(c.arch), 2)?
+    var name_len: usize = 0
+    for part in [c.name, "-", c.version, "-", RELEASE] {
+        for b in part {
+            if name_len +% 1 < LEAD_NAME_SIZE {
+                out.push(b)?
+                name_len +%= 1
+            }
+        }
+    }
+    out.push_n(LEAD_NAME_SIZE -% name_len, 0)?
+    put_be(out, LEAD_OS_LINUX, 2)?
+    put_be(out, LEAD_SIGNATURE_TYPE_HEADER, 2)?
+    out.push_n(LEAD_RESERVED, 0)?
+    Ok()
+}
+
+/// Appends the `.rpm` of `files` (the sysroot, as the tarball stages it) to `out`, every file at `mtime`.
+/// False: an installed path cannot be staged, or a size or the time does not fit rpm's 32-bit fields.
+pub fn write_rpm(
+    alloc: mem.Allocator,
+    c: &debpkg.Control,
+    files: &packager.Staging,
+    mtime: u64,
+    out: &mut List(u8),
+) Abort!bool {
+    if mtime >= TWO_POW_32 or debpkg.invalid_unit(files).is_some() { return Ok(false) }
+    defer var data = packager.Staging.init(alloc)
+    if not stage_installed(alloc, files, &mut data)? { return Ok(false) }
+    defer var rows = List(Row).init(alloc)
+    var i: usize = 0
+    for it in data.items.iter() {
+        rows.push(Row { path: data.path_of(it), item: i })?
+        i +%= 1
+    }
+    rows.sort_with(fn (a, b) { debpkg.bytes_less(a.path, b.path) })?
+    defer var tags = FileTags.init(alloc)
+    tags.collect(&data, &rows, mtime)?
+    defer var cpio = List(u8).init(alloc)
+    var installed: u64 = 0
+    for row in rows.iter() {
+        let it = data.items.get(row.item) ?? continue
+        installed +%= it.data_len as u64
+        put_cpio_entry(
+            &mut cpio,
+            row.path,
+            row.item as u64 +% 1,
+            mode_of(it),
+            mtime,
+            data.data_of(it),
+        )?
+    }
+    put_cpio_trailer(&mut cpio)?
+    if cpio.len() as u64 >= TWO_POW_32 { return Ok(false) }
+    defer var payload = List(u8).init(alloc)
+    if gzip.compress(alloc, cpio.as_slice(), GZIP_LEVEL, &mut payload).is_err() {
+        return Err(Abort.OutOfMemory)
+    }
+    defer var postin = List(u8).init(alloc)
+    defer var preun = List(u8).init(alloc)
+    defer var postun = List(u8).init(alloc)
+    scriptlets(files, &mut postin, &mut preun, &mut postun)?
+    let scripts = Scripts {
+        postin: postin.as_slice(),
+        preun: preun.as_slice(),
+        postun: postun.as_slice()
+    }
+    defer var header = List(u8).init(alloc)
+    write_header(c, &tags, &scripts, installed, mtime, &mut header)?
+    defer var signature = List(u8).init(alloc)
+    write_signature(header.as_slice(), payload.len(), cpio.len() as u64, &mut signature)?
+    let start = out.len()
+    write_lead(c, out)?
+    out.extend_from_slice(signature.as_slice())?
+    pad_to(out, start, SECTION_ALIGN)?
+    out.extend_from_slice(header.as_slice())?
+    out.extend_from_slice(payload.as_slice())?
+    Ok(true)
+}
+
+fn sample() debpkg.Control {
+    debpkg.Control {
+        name: "greet",
+        version: "1.2.0",
+        arch: "x86_64",
+        maintainer: "Ada <ada@example.com>",
+        description: "Say hello",
+        long_description: "",
+        homepage: "https://example.com/greet",
+        recommends: "",
+        suggests: "",
+        license: "MIT",
+        authors: "",
+    }
+}
+
+fn fill_sample(files: &mut packager.Staging) Abort!void {
+    let _ = files.put("bin/greet", "elf", true)?
+    let _ = files.put("etc/greet/greet.toml", "name = 1\n", false)?
+    let _ = files.put("share/man/man1/greet.1", ".TH GREET 1\n", false)?
+    let _ = files.put_symlink("bin/hi", "greet")?
+    Ok()
+}
+
+fn be_at(b: []u8, at: usize, n: usize) u64 {
+    var v: u64 = 0
+    for i in 0..n { v = v << 8 | *(b.get(at +% i) ?? &0u8) as u64 }
+    v
+}
+
+/// The index of `tag` in the header at `h` (its intro first), else None.
+fn entry_of(h: []u8, tag: u64) ?usize {
+    let n = be_at(h, 8, 4) as usize
+    for i in 0..n {
+        let at = 16 +% i *% 16
+        if be_at(h, at, 4) == tag { return Some(at) }
+    }
+    None
+}
+
+/// The NUL-terminated string of `tag`'s first item in the header `h`.
+fn string_of(h: []u8, tag: u64) []u8 {
+    let at = entry_of(h, tag) ?? return ""
+    let store = 16 +% be_at(h, 8, 4) as usize *% 16
+    let from = store +% be_at(h, at +% 8, 4) as usize
+    let rest = h.slice(from, h.len) ?? ""
+    rest.slice(0, mem.index_of(u8, rest, 0) ?? rest.len) ?? ""
+}
+
+/// The first int32 of `tag` in the header `h`.
+fn int_of(h: []u8, tag: u64) u64 {
+    let at = entry_of(h, tag) ?? return 0
+    let store = 16 +% be_at(h, 8, 4) as usize *% 16
+    be_at(h, store +% be_at(h, at +% 8, 4) as usize, 4)
+}
+
+fn header_len(h: []u8) usize {
+    16 +% be_at(h, 8, 4) as usize *% 16 +% be_at(h, 12, 4) as usize
+}
+
+test "the lead, signature header, header and payload parse" (alloc: mem.Allocator) {
+    defer var files = packager.Staging.init(alloc)
+    fill_sample(&mut files)?
+    defer var rpm = List(u8).init(alloc)
+    let c = sample()
+    testing.expect(write_rpm(alloc, &c, &files, 7, &mut rpm)?)?
+    let b = rpm.as_slice()
+    testing.expect_eq(0xedabeedb as u64, be_at(b, 0, 4))?
+    testing.expect_eq([]u8, "greet-1.2.0-1", b.slice(LEAD_NAME_AT, LEAD_NAME_AT +% 13) ?? "")?
+    let sig = b.slice(LEAD_SIZE, b.len) ?? ""
+    testing.expect_eq(0x8eade801 as u64, be_at(sig, 0, 4))?
+    let main_at = LEAD_SIZE +% (header_len(sig) +% 7) / 8 * 8
+    let h = b.slice(main_at, b.len) ?? ""
+    testing.expect_eq(0x8eade801 as u64, be_at(h, 0, 4))?
+    testing.expect_eq([]u8, "greet", string_of(h, TAG_NAME))?
+    testing.expect_eq([]u8, "1.2.0", string_of(h, TAG_VERSION))?
+    testing.expect_eq([]u8, "x86_64", string_of(h, TAG_ARCH))?
+    testing.expect_eq([]u8, "Say hello", string_of(h, TAG_SUMMARY))?
+    testing.expect_eq([]u8, "cpio", string_of(h, TAG_PAYLOADFORMAT))?
+    let files_at = entry_of(h, TAG_FILESIZES) ?? 0
+    testing.expect_eq(4 as u64, be_at(h, files_at +% 12, 4))?
+    let hex = string_of(sig, SIG_SHA256)
+    let want = hash.sha256(h.slice(0, header_len(h)) ?? "")
+    testing.expect_eq([]u8, &want.hex(), hex)?
+    let payload = h.slice(header_len(h), h.len) ?? ""
+    defer var cpio = List(u8).init(alloc)
+    testing.expect(gzip.decompress(payload, &mut cpio, 1 << 20).is_ok())?
+    testing.expect(mem.starts_with(cpio.as_slice(), "070701"))?
+    for name in [
+        "./usr/bin/greet\0",
+        "./etc/greet/greet.toml\0",
+        "./usr/share/man/man1/greet.1\0",
+        "./usr/bin/hi\0",
+        "TRAILER!!!\0",
+    ] {
+        testing.expect(mem.index_of_slice(u8, cpio.as_slice(), name).is_some())?
+    }
+    testing.expect_eq(cpio.len() as u64, int_of(sig, SIG_PAYLOADSIZE))?
+}
+
+test "the same files make the same .rpm" (alloc: mem.Allocator) {
+    defer var files = packager.Staging.init(alloc)
+    fill_sample(&mut files)?
+    defer var a = List(u8).init(alloc)
+    defer var b = List(u8).init(alloc)
+    let c = sample()
+    testing.expect(
+        write_rpm(alloc, &c, &files, 7, &mut a)? and write_rpm(alloc, &c, &files, 7, &mut b)?,
+    )?
+    testing.expect(a.len() > 200 and mem.eql(a.as_slice(), b.as_slice()))?
+    defer var file = List(u8).init(alloc)
+    file_name(&c, &mut file)?
+    testing.expect_eq([]u8, "greet-1.2.0-1.x86_64.rpm", file.as_slice())?
+}
+
+test "scriptlets: units enable on install, restart on upgrade, stop on removal" (
+    alloc: mem.Allocator,
+) {
+    defer var files = packager.Staging.init(alloc)
+    let _ = files.put("lib/systemd/system/greet.service", "[Unit]\n", false)?
+    defer var post = List(u8).init(alloc)
+    defer var pre = List(u8).init(alloc)
+    defer var postun = List(u8).init(alloc)
+    scriptlets(&files, &mut post, &mut pre, &mut postun)?
+    let p = post.as_slice()
+    testing.expect(mem.index_of_slice(u8, p, "systemctl enable --now 'greet.service'").is_some())?
+    testing.expect(mem.index_of_slice(u8, p, "systemctl try-restart 'greet.service'").is_some())?
+    testing.expect(
+        mem.index_of_slice(u8, pre.as_slice(), "systemctl disable --now 'greet.service'").is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, postun.as_slice(), "daemon-reload").is_some())?
+}
+
+test "scriptlets: an instance template and its target are never enabled; upgrade restarts the target" (
+    alloc: mem.Allocator,
+) {
+    defer var files = packager.Staging.init(alloc)
+    let _ = files.put("lib/systemd/system/greet@.service", "[Unit]\n", false)?
+    let _ = files.put("lib/systemd/system/greet.target", "[Unit]\n", false)?
+    defer var post = List(u8).init(alloc)
+    defer var pre = List(u8).init(alloc)
+    defer var postun = List(u8).init(alloc)
+    scriptlets(&files, &mut post, &mut pre, &mut postun)?
+    let p = post.as_slice()
+    testing.expect(mem.index_of_slice(u8, p, "enable").is_none())?
+    testing.expect(mem.index_of_slice(u8, p, "greet@").is_none())?
+    testing.expect(mem.index_of_slice(u8, p, "systemctl try-restart 'greet.target'").is_some())?
+    testing.expect(mem.index_of_slice(u8, pre.as_slice(), "disable").is_none())?
+    testing.expect(
+        mem.index_of_slice(u8, pre.as_slice(), "systemctl stop 'greet.target'").is_some(),
+    )?
+}
+
+test "no unit, no scriptlets; architectures" (alloc: mem.Allocator) {
+    defer var files = packager.Staging.init(alloc)
+    fill_sample(&mut files)?
+    defer var post = List(u8).init(alloc)
+    defer var pre = List(u8).init(alloc)
+    defer var postun = List(u8).init(alloc)
+    scriptlets(&files, &mut post, &mut pre, &mut postun)?
+    testing.expect(post.len() == 0 and pre.len() == 0 and postun.len() == 0)?
+    testing.expect_eq([]u8, "aarch64", arch_of("aarch64-linux") ?? "")?
+    testing.expect(arch_of("x86_64-macos").is_none())?
+}

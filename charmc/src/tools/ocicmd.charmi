@@ -1,0 +1,227 @@
+// ocicmd: the I/O of `charmi package --format oci` (ocipkg writes the bytes).  Per Linux target: the entrypoint
+// must be staged, its man page says whether it answers `--check`, and a binary that links TLS gets CA roots
+// (decision 8 of docs/proposals/app-packager.md).  After every target: the image layout directory
+// `target/package/NAME-VERSION-oci/`, its tar `NAME-VERSION-oci.tar` (for `podman load` / `docker load`; an
+// artifact the checksums cover) and the example `NAME-compose.yaml`.
+//
+// The CA roots are the build host's (or `[package.dist] ca-roots = "FILE"`), never vendored in charmc: the bundle
+// is the packager's data under its own terms, and a host's bundle tracks its distribution's updates.
+
+import build.manifest_edit
+import diagnostics.Abort
+import std.collections.List
+import std.crypto.hash
+import std.env.Env
+import std.mem
+import std.toml
+import tools.ocipkg
+import tools.packagemeta
+import tools.packager
+import tools.pkgcmd
+
+const OUT_DIR: []u8 = "target/package"
+const ENTRYPOINT_PATH: [_][]u8 = ["package", "dist", "entrypoint"]
+const CA_ROOTS_PATH: [_][]u8 = ["package", "dist", "ca-roots"]
+/// Where distributions keep the CA bundle (Debian/Ubuntu/Alpine/Arch, Fedora/RHEL, macOS/BSD), after `SSL_CERT_FILE`.
+const HOST_BUNDLES: [_][]u8 = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+]
+const CA_HELP: []u8 =
+    "set `[package.dist] ca-roots = \"FILE\"` to a PEM bundle, or `ca-roots = false` if the program brings its own roots"
+
+/// The settings of one run's image; `entrypoint` and `listen` back the `Config`'s slices.
+pub const Settings = linear struct {
+    pub entrypoint: List(u8),
+    /// `[package.dist] ca-roots`: false turns the bundle off; `ca_file` is a given bundle ("": the host's).
+    pub ca_roots: bool,
+    pub ca_file: List(u8),
+    pub instances: bool,
+
+    pub fn init(alloc: mem.Allocator) Settings {
+        Settings {
+            entrypoint: List(u8).init(alloc),
+            ca_roots: true,
+            ca_file: List(u8).init(alloc),
+            instances: false
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Settings { entrypoint, ca_file, .. } = self
+        entrypoint.deinit()
+        ca_file.deinit()
+    }
+
+    /// Reads the `[package.dist]` and `[package.service]` keys; `program` is the default entrypoint.
+    pub fn load(self: &mut Self, manifest: []u8, program: []u8) Abort!void {
+        let alloc = self.entrypoint.alloc
+        let _ = manifest_edit.lookup_str(manifest, &ENTRYPOINT_PATH, &mut self.entrypoint)?
+        if self.entrypoint.len() == 0 { self.entrypoint.extend_from_slice(program)? }
+        if packagemeta.kind_at(alloc, manifest, &CA_ROOTS_PATH) is Some(k) {
+            if (k as u8) == (toml.Kind.Bool as u8) {
+                self.ca_roots = packagemeta.bool_at(alloc, manifest, &CA_ROOTS_PATH) ?? true
+            } else {
+                let _ = manifest_edit.lookup_str(manifest, &CA_ROOTS_PATH, &mut self.ca_file)?
+            }
+        }
+        self.instances = packagemeta.bool_at(alloc, manifest, &packagemeta.INSTANCES_PATH) ?? false
+        Ok({})
+    }
+}
+
+fn join(out: &mut List(u8), parts: [][]u8) Abort!void {
+    for p in parts { out.extend_from_slice(p)? }
+    Ok({})
+}
+
+fn fail(env: &Env, parts: [][]u8, help: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    join(&mut m, parts)?
+    Ok(pkgcmd.refuse(env, m.as_slice(), help))
+}
+
+fn staged_data(st: &packager.Staging, path: []u8) ?[]u8 {
+    for it in st.items.iter() {
+        if mem.eql(st.path_of(it), path) and not it.is_symlink { return Some(st.data_of(it)) }
+    }
+    None
+}
+
+/// Reads the CA bundle into `out` and the path it came from into `source`: `ca_file`, else `SSL_CERT_FILE`, else
+/// the first of `HOST_BUNDLES`.  False: none could be read (reported).
+fn read_ca_roots(
+    env: &Env,
+    settings: &Settings,
+    out: &mut List(u8),
+    source: &mut List(u8),
+) Abort!bool {
+    defer var tried = List([]u8).init(env.allocator())
+    if settings.ca_file.len() > 0 {
+        tried.push(settings.ca_file.as_slice())?
+    } else {
+        if env.vars().get("SSL_CERT_FILE") is Some(f) { tried.push(f)? }
+        for b in HOST_BUNDLES { tried.push(b)? }
+    }
+    for path in tried.iter() {
+        match env.fs().read_file(env.allocator(), *path) {
+            Ok(bytes) => {
+                defer var b = bytes
+                if b.len() == 0 { continue }
+                out.extend_from_slice(b.as_slice())?
+                source.extend_from_slice(*path)?
+                return Ok(true)
+            },
+            Err(_) => {},
+        }
+    }
+    let first = *(tried.get(0) ?? &"")
+    let _ = fail(
+        env,
+        &["the program uses TLS but no CA roots could be read (tried `", first, "`)"],
+        CA_HELP,
+    )?
+    Ok(false)
+}
+
+/// Adds the image of `tgt` (its staged sysroot `st`) to `img`; a target that is not Linux is skipped with a
+/// note.  Exit status: 0 fine, 1 refused.
+pub fn add_target(
+    env: &Env,
+    img: &mut ocipkg.Image,
+    base: &ocipkg.Config,
+    settings: &Settings,
+    tgt: []u8,
+    st: &packager.Staging,
+    epoch: u64,
+) Abort!u8 {
+    let arch = ocipkg.arch_of(tgt) ?? {
+        defer var m = List(u8).init(env.allocator())
+        join(&mut m, &["the OCI image of ", tgt, " (an image is for Linux targets)"])?
+        pkgcmd.status(env, "Skipping", m.as_slice())
+        return Ok(0)
+    }
+    let alloc = env.allocator()
+    defer var bin_path = List(u8).init(alloc)
+    join(&mut bin_path, &["bin/", base.entrypoint])?
+    let bin = staged_data(st, bin_path.as_slice()) ?? {
+        return fail(
+            env,
+            &[
+                "the image's entrypoint `",
+                base.entrypoint,
+                "` is not a program of the package (no bin/",
+                base.entrypoint,
+                ")",
+            ],
+            "set `[package.dist] entrypoint` to one of the programs in bin/",
+        )
+    }
+    defer var man_path = List(u8).init(alloc)
+    join(&mut man_path, &["share/man/man1/", base.entrypoint, ".1"])?
+    var cfg = *base
+    cfg.check = ocipkg.lists_check(staged_data(st, man_path.as_slice()) ?? "")
+    defer var ca = List(u8).init(alloc)
+    defer var ca_source = List(u8).init(alloc)
+    defer var ca_digest = List(u8).init(alloc)
+    if settings.ca_roots and ocipkg.uses_tls(bin) {
+        if not read_ca_roots(env, settings, &mut ca, &mut ca_source)? { return Ok(1) }
+        ca_digest.extend_from_slice(&hash.sha256(ca.as_slice()).hex())?
+        cfg.ca_source = ca_source.as_slice()
+        cfg.ca_digest = ca_digest.as_slice()
+    }
+    if not ocipkg.add_platform(img, &cfg, arch, st, ca.as_slice(), epoch)? {
+        return fail(env, &["a file path is too long for a tar header in the image of ", tgt], "")
+    }
+    Ok(0)
+}
+
+/// Writes the image layout directory, its tar (appended to `archives`, NUL-ended) and the compose example.
+/// Exit status: 0 fine (nothing to write when no target was Linux), 1 failed.
+pub fn write(
+    env: &Env,
+    img: &mut ocipkg.Image,
+    cfg: &ocipkg.Config,
+    epoch: u64,
+    archives: &mut List(u8),
+) Abort!u8 {
+    if img.platforms == 0 { return Ok(0) }
+    if not ocipkg.finish(img, cfg)? { return fail(env, &["cannot lay out the OCI image"], "") }
+    let alloc = env.allocator()
+    defer var stem = List(u8).init(alloc)
+    join(&mut stem, &[cfg.name, "-", cfg.version, "-oci"])?
+    defer var dir = List(u8).init(alloc)
+    join(&mut dir, &[OUT_DIR, "/", stem.as_slice()])?
+    for it in img.files.items.iter() {
+        defer var path = List(u8).init(alloc)
+        join(&mut path, &[dir.as_slice(), "/", img.files.path_of(it)])?
+        let parent = path.as_slice().slice(0, mem.last_index_of(u8, path.as_slice(), 47) ?? 0) ?? ""
+        if env.fs().create_dir_all(parent).is_err() {
+            return fail(env, &["cannot create ", parent], "")
+        }
+        if env.fs().write_file(path.as_slice(), img.files.data_of(it)).is_err() {
+            return fail(env, &["cannot write ", path.as_slice()], "")
+        }
+    }
+    defer var tar = List(u8).init(alloc)
+    if not packager.write_tar(alloc, ".", &img.files, epoch, &mut tar)? {
+        return fail(env, &["cannot write the tar of ", dir.as_slice()], "")
+    }
+    defer var tar_path = List(u8).init(alloc)
+    join(&mut tar_path, &[dir.as_slice(), ".tar"])?
+    if env.fs().write_file(tar_path.as_slice(), tar.as_slice()).is_err() {
+        return fail(env, &["cannot write ", tar_path.as_slice()], "")
+    }
+    archives.extend_from_slice(tar_path.as_slice())?
+    archives.push(0)?
+    defer var compose = List(u8).init(alloc)
+    ocipkg.compose_text(cfg, &mut compose)?
+    defer var compose_path = List(u8).init(alloc)
+    join(&mut compose_path, &[OUT_DIR, "/", cfg.name, "-compose.yaml"])?
+    if env.fs().write_file(compose_path.as_slice(), compose.as_slice()).is_err() {
+        return fail(env, &["cannot write ", compose_path.as_slice()], "")
+    }
+    pkgcmd.status(env, "Packaged", dir.as_slice())
+    Ok(0)
+}

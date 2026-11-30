@@ -148,6 +148,14 @@ class ComptimeResultCacheTest(CharmiTest):
         self.assertEqual(warm["ct_evals"], 0, warm)
         self.assertGreaterEqual(warm["ct_hits"], 3, warm)
 
+    def test_block_of_an_instance_whose_type_changed_misses(self) -> None:
+        # The instance's binding is the type `Row`: the key names it, so its declaration is a dependency
+        # (std.db.orm's `Database(Schema, ...)` read stale columns of an edited table).
+        src = self.write(TYPE_BIND_PROGRAM.replace("FIELDS", "pub a: u64"))
+        self.check(src)
+        _, out = self.check(self.write(TYPE_BIND_PROGRAM.replace("FIELDS", "pub a: u64, pub b: u64")), ok=False)
+        self.assertIn("two fields", out)
+
     def test_block_reaching_an_edited_fn_misses(self) -> None:
         self.warm_std()
         src = self.write(BLOCK_PROGRAM.replace("STEP_K", "1"))
@@ -280,6 +288,14 @@ pub fn main() void {
     let _ = scaled(2)
     let _ = scaled(5)
 }
+"""
+
+# `width`'s block reads `Row` through its comptime binding `T` only.
+TYPE_BIND_PROGRAM = """const Row = struct { FIELDS }
+
+fn width(comptime T: type) usize { comptime { if T.size == 16 { @compile_error("two fields") } else { T.size } } }
+
+pub fn main() void { let _ = width(Row) }
 """
 
 EMBED_DIR_PROGRAM = """const ASSETS = @embed_dir("assets")

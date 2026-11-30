@@ -226,6 +226,11 @@ pub fn main(env: Env) !void {
   `~/.config/NAME/NAME.toml`), `<exe>/../etc/NAME/NAME.toml` and `/etc/NAME/NAME.toml` that exists.  The binary
   finds its file without knowing its install prefix: one build serves `/usr`, `/usr/local` and an archive unpacked
   into `/opt`.  None is fine; a file named by `--config` or `$NAME_CONFIG` that cannot be read is an error.
+  `@cli.app(config_flag = "config-file")` renames the flag and its variable (`--config-file`, `$NAME_CONFIG_FILE`),
+  for a program with a setting called `config`.  A field whose flag is a generated one (`--config`, `--print-config`,
+  `--help`) is a compile error at the field that says so.
+* **Malformed lines.**  A line of the file that is not `key = value` (`port 25566`, a `[table` without `]`) is
+  `error[CF013]` at its line with the fix as help (write `port = 25566`), status 78, never skipped.
 * **Per field**: `no_file` (a flag and variable, never a key: `--check`), `no_flag` (the file and the environment
   only: a long policy), `no_env` (no variable), `secret`, `non_empty` (rejects `""` with "must not be empty").
   Write boolean modifiers bare before keyword arguments (`@cli.arg("..", non_empty, default = "x")`) or named
@@ -277,6 +282,48 @@ generated at compile time, with one precedence and errors at the token.
 and FILES (the config search order, `$CREDENTIALS_DIRECTORY/`).  `Parsed(T).config_path()` returns the resolved
 config file path (`?[]u8`) — or the default candidate path when no file existed at startup, so a watcher can pick up a
 file created later.
+
+#### Instances: `@cli.app(instances)`
+
+Many configured copies of one program on one host (two game worlds, a staging and a production API) are one word:
+
+```charmi
+@cli.app(instances)                     // --instance NAME|PATH, DOORBELL_INSTANCE; no --config
+pub const Doorbell = struct {
+    @cli.arg("Address to listen on", per_instance) pub listen: []u8,   // never in the shared doorbell.toml
+    @cli.arg("How long a ring is kept", default = "7d") pub keep: Duration,
+    pub token: ?cli.Secret,
+}
+
+let app = cli.parse(Doorbell, &env)     // unchanged call
+defer app.deinit()
+if app.instance() is Some(i) { env.println("{} from {}", i.name, i.file) }
+```
+
+* An instance is a file.  `--instance front` (or `DOORBELL_INSTANCE=front`) finds `front.toml` in the config search
+  path (the first directory that has it); `--instance ./front.toml` (a `/` or a `.toml` ending) is that file.  The
+  shared defaults are the `doorbell.toml` **in the instance file's own directory**, never another search directory's.
+  Without `--instance`, `doorbell.toml` is read alone, as in a plain `@cli.app`.
+* Precedence: flag > credential > variable > instance file > shared file > default.  A secret's credential
+  `doorbell.front.token` comes before `token` and `doorbell.token`.  The variables keep the one `DOORBELL_` prefix:
+  each instance is its own process with its own environment (systemd's `EnvironmentFile=-/etc/doorbell/%i.env`).
+* `--print-config` names the layer: `/etc/doorbell/front.toml:4` or `/etc/doorbell/doorbell.toml:2 (shared)`;
+  secrets stay `[REDACTED]` whatever layer they came from.  Unknown keys and CF013 are reported in both files.
+* Search path, by platform: `$XDG_CONFIG_HOME/NAME` when set, else `~/.config/NAME` (Linux),
+  `~/Library/Application Support/NAME` (macOS), `%APPDATA%\NAME` (Windows); then `<exe>/../etc/NAME`; then
+  `/etc/NAME` (`%ProgramData%\NAME` on Windows).  Nothing assumes systemd.
+* `app.instance()` is `?cli.Instance { name, file, shared: ?[]u8 }` (None on a plain run), `app.instance_name()`
+  the name.  `cli.parse_files(T, &env, &[instance, shared])` takes the layers from the caller (a fleet agent, a
+  test); `cli.ConfigArgv.shared` gives `try_with_config` a shared layer's text.
+* `app.dirs(&env)` is `service.dirs(&env, arena, NAME, instance)`: `service.Dirs { state, logs, cache }`, each
+  `?[]u8`.  systemd's `$STATE_DIRECTORY`/`$LOGS_DIRECTORY`/`$CACHE_DIRECTORY` (first `:` entry) win; else, for
+  an instance, `$XDG_STATE_HOME/NAME/I` (`~/.local/state`) and `$XDG_CACHE_HOME/NAME/I` (no log root on Linux),
+  `~/Library/{Application Support,Logs,Caches}/NAME/I` on macOS (`/Library` as root), `%ProgramData%\NAME\I` on
+  Windows.  None on a plain run outside systemd: the program decides.  Nothing is created.
+* Errors (status 78): CF010 no such instance (the directories looked in), CF011 the program's own name (that file is
+  the shared defaults), CF012 a `per_instance` key in the shared file (at its line), CF014 a name outside
+  `[a-z0-9_-]+` (help: the name with dashes, `survival-eu`).  At compile time a field named `instance` is C0005, and
+  `per_instance` without `instances` is C0005.
 
 ### Live configuration reload: `cli.Live(T)` and `cli.watch`
 
