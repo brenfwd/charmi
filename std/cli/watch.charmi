@@ -68,15 +68,19 @@ const MAX_REFS: usize = usize.MAX / 2
 // Thread-safe refcounted mutex wrapper around a caller-supplied `Allocator`,
 // so concurrent `Live.reload`, `Watcher` allocations, and `Guard.deinit` on
 // any thread serialize access even when the caller passed a non-Sync allocator.
+// `mu` guards no value of its own: every use of `backing` holds it.  (A
+// `Mutex(Allocator)` guard is a raw pointer to a value holding a reference,
+// so `lock` would keep `self`, against RawAllocator's `@noescape self`.)
 const SharedAlloc = @satisfies(mem.RawAllocator) linear struct {
     refs: sync.Atomic(usize),
-    mu: sync.Mutex(Allocator),
+    mu: sync.Mutex(u8),
+    backing: Allocator,
     depth: u8,
 
     pub fn alloc_bytes(self: &Self, size: usize, align: usize) mem.AllocError!*mut u8 {
         let g = self.mu.lock()
-        // SAFETY: layered allocator call to backing under mutex (bounded by `depth`).
-        let res = unsafe { (*g.get()).bytes(size, align) }
+        // The backing allocator, under the mutex (layering bounded by `depth`).
+        let res = self.backing.bytes(size, align)
         g.unlock()
         res
     }
@@ -85,7 +89,7 @@ const SharedAlloc = @satisfies(mem.RawAllocator) linear struct {
     pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
         let g = self.mu.lock()
         // SAFETY: forwarded to backing allocator under mutex.
-        unsafe { (*g.get()).free_bytes(p, size, align) }
+        unsafe { self.backing.free_bytes(p, size, align) }
         g.unlock()
     }
 
@@ -99,7 +103,7 @@ const SharedAlloc = @satisfies(mem.RawAllocator) linear struct {
     ) bool {
         let g = self.mu.lock()
         // SAFETY: forwarded to backing allocator under mutex.
-        let ok = unsafe { (*g.get()).resize_bytes(p, old_size, new_size, align) }
+        let ok = unsafe { self.backing.resize_bytes(p, old_size, new_size, align) }
         g.unlock()
         ok
     }
@@ -112,7 +116,8 @@ fn alloc_shared_alloc(backing: Allocator) mem.AllocError!*mut SharedAlloc {
     unsafe {
         p.write(SharedAlloc {
             refs: sync.Atomic(usize).init(1),
-            mu: sync.Mutex(Allocator).init(backing),
+            mu: sync.Mutex(u8).init(0),
+            backing: backing,
             depth: d,
         })
     }
@@ -136,9 +141,9 @@ fn release_shared_alloc(sa: *mut SharedAlloc) void {
     sync.fence(.Acquire)
     // SAFETY: last reference dropped; `sa` is exclusively owned here.
     let inner = unsafe { sa.read() }
-    let SharedAlloc { refs, mu, depth: _ } = inner
+    let SharedAlloc { refs, mu, backing, depth: _ } = inner
     let _ = refs.into_inner()
-    let backing = mu.into_inner()
+    let _ = mu.into_inner()
     // SAFETY: `sa` came from `backing.alloc_one(SharedAlloc)` and is not used again.
     unsafe { backing.destroy(SharedAlloc, sa) }
 }
