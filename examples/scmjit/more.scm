@@ -1,0 +1,8 @@
+(define k 7)
+(define sq (lambda (x) (* x x)))
+(sq k)
+(let ((a -3) (b 10)) (begin (quotient b a)))
+(remainder 17 5)
+(define (loop n acc) (if (= n 0) acc (loop (- n 1) (+ acc 1))))
+(loop 10000000 0)
+(>= 3 3)

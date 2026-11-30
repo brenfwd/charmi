@@ -1,0 +1,258 @@
+// std.table: comptime data tables that live in .rodata (spec 9.x "std.table").
+//
+// Everything is computed by the compiler while it type-checks the `const` that names the table, so a table has
+// no run-time initializer and no constructor: its arrays are frozen constants (`private constant` in the IR).
+//
+//     const Block = struct { pub id: u16, pub name: []u8, pub solid: bool }
+//     const ROWS: []Block = &[Block { id: 1, name: "stone", solid: true }, ..]
+//     const blocks = table.columns(Block, ROWS)      // struct of arrays
+//     blocks.name()[i]   blocks.solid()              // one `[]T` per field, `.rodata`
+//     const by_id = table.index(u16, usize, ids, slots)   // sorted; by_id.get(5) is `?usize`
+//     const spans = table.ranges(u32, owners)        // run-length groups of equal neighbours
+//
+// Without `std.meta.Struct` (planned) a struct of arrays cannot be a record with one field per column, so a
+// column is a method (a method family, spec 3.2): `blocks.name()` for the field `name`.
+
+import std.io
+import std.meta.list.List
+import std.testing
+
+const NoArgs = (fn() void).params
+
+// Comptime branch quota (spec 6.1) for a table of n rows: the default 1,000,000 is spent by a merge sort of
+// ~20k rows, so each builder raises it by a per-row allowance (a sort pass touches every row, ~40 times).
+const QUOTA_BASE: usize = 1_000_000
+const QUOTA_PER_ROW: usize = 64
+const SORT_PASSES: usize = 20
+
+fn field_index(comptime S: type, comptime name: []u8, comptime i: usize) usize {
+    comptime if i >= S.fields.len {
+        @compile_error("std.table: the row type has no such field")
+    } else if S.fields[i].name == name {
+        i
+    } else {
+        field_index(S, name, i + 1)
+    }
+}
+
+/// The type of the column `name` of rows `Row`: the field's own type.
+pub fn Column(comptime Row: type, comptime name: []u8) type {
+    Row.fields[field_index(Row, name, 0)].ty
+}
+
+fn column_of(comptime Row: type, comptime rows: []Row, comptime name: []u8) []Column(Row, name) {
+    comptime {
+        @set_eval_quota(QUOTA_BASE + QUOTA_PER_ROW * rows.len)
+        var out = List(Column(Row, name)).init()
+        for r in rows { out.push(@field(r, name)) }
+        out.as_slice()
+    }
+}
+
+/// A struct of arrays over `rows`: `cols.f()` is the `[]F` of every row's field `f`, `cols.len()` the row count.
+/// The arrays are built once per column at compile time and frozen.
+pub fn Columns(comptime Row: type, comptime rows: []Row) type {
+    return struct {
+        pub fn len(self: &Self) usize { rows.len }
+        /// True when it holds nothing.
+        pub fn is_empty(self: &Self) bool { self.len() == 0 }
+
+        /// One method per field of `Row`: its column.
+        pub fn [name in Row](self: &Self, args: ..NoArgs) []Column(Row, name) {
+            column_of(Row, rows, name)
+        }
+    }
+}
+
+/// Transposes `rows` into its columns at compile time: `const t = columns(Row, ROWS)`.
+pub fn columns(comptime Row: type, comptime rows: []Row) Columns(Row, rows) {
+    Columns(Row, rows) {}
+}
+
+/// A run of equal neighbouring keys: positions `start..end` all hold `key`.
+pub fn Range(comptime K: type) type { struct { pub key: K, pub start: usize, pub end: usize } }
+
+/// Run-length groups of `keys` (`[a, a, b]` gives `a: 0..2`, `b: 2..3`), at compile time.  With keys sorted
+/// by owner (a block per state row) a range is "the states of block `key`".
+pub fn ranges(comptime K: type, comptime keys: []K) []Range(K) {
+    comptime {
+        @set_eval_quota(QUOTA_BASE + QUOTA_PER_ROW * keys.len)
+        var out = List(Range(K)).init()
+        var i: usize = 0
+        while i < keys.len {
+            var j = i + 1
+            while j < keys.len and keys[j] == keys[i] { j += 1 }
+            out.push(Range(K) { key: keys[i], start: i, end: j })
+            i = j
+        }
+        out.as_slice()
+    }
+}
+
+fn less(comptime K: type, a: K, b: K) bool {
+    comptime if K == []u8 {
+        var i: usize = 0
+        while i < a.len and i < b.len {
+            if a[i] != b[i] { return a[i] < b[i] }
+            i += 1
+        }
+        a.len < b.len
+    } else {
+        a < b
+    }
+}
+
+/// The order of `keys` as a permutation, by a stable bottom-up merge sort (O(n log n): tables have 27k rows).
+/// Two arrays of `len` slots are reused by every pass, so the evaluator allocates no more than 2n cells.
+fn sorted_order(comptime K: type, comptime keys: []K) []usize {
+    comptime {
+        @set_eval_quota(QUOTA_BASE + QUOTA_PER_ROW * SORT_PASSES * keys.len)
+        var cur = List(usize).init()
+        var next = List(usize).init()
+        var i: usize = 0
+        while i < keys.len {
+            cur.push(i)
+            next.push(i)
+            i += 1
+        }
+        var width: usize = 1
+        while width < keys.len {
+            var out: usize = 0
+            var lo: usize = 0
+            while lo < keys.len {
+                let mid = if lo + width < keys.len { lo + width } else { keys.len }
+                let hi = if lo + 2 * width < keys.len { lo + 2 * width } else { keys.len }
+                var a = lo
+                var b = mid
+                while a < mid or b < hi {
+                    let take_b = a >= mid or (b < hi and less(K, keys[cur.at(b)], keys[cur.at(a)]))
+                    if take_b {
+                        next.set(out, cur.at(b))
+                        b += 1
+                    } else {
+                        next.set(out, cur.at(a))
+                        a += 1
+                    }
+                    out += 1
+                }
+                lo = hi
+            }
+            let done = cur
+            cur = next
+            next = done
+            width *= 2
+        }
+        cur.as_slice()
+    }
+}
+
+fn sorted_keys(comptime K: type, comptime keys: []K) []K {
+    comptime {
+        let order = sorted_order(K, keys)
+        var out = List(K).init()
+        for o in order { out.push(keys[o]) }
+        var i: usize = 1
+        while i < out.len() {
+            if not less(K, out.at(i - 1), out.at(i)) {
+                @compile_error("std.table.index: duplicate key")
+            }
+            i += 1
+        }
+        out.as_slice()
+    }
+}
+
+fn sorted_values(comptime K: type, comptime V: type, comptime keys: []K, comptime vals: []V) []V {
+    comptime {
+        let order = sorted_order(K, keys)
+        var out = List(V).init()
+        for o in order { out.push(vals[o]) }
+        out.as_slice()
+    }
+}
+
+/// A map from `keys[i]` to `vals[i]`, sorted at compile time and searched by binary search at run time (and at
+/// compile time: `get` is an ordinary function).  Keys are integers, `bool`s or `[]u8`; a duplicate key is a
+/// compile error.
+pub fn Index(comptime K: type, comptime V: type, comptime keys: []K, comptime vals: []V) type {
+    comptime if keys.len != vals.len {
+        @compile_error("std.table.Index: keys and vals differ in length")
+    }
+    return struct {
+        const KEYS: []K = sorted_keys(K, keys)
+        const VALS: []V = sorted_values(K, V, keys, vals)
+
+        pub fn len(self: &Self) usize { Self.KEYS.len }
+        /// True when it holds nothing.
+        pub fn is_empty(self: &Self) bool { self.len() == 0 }
+
+        /// The value of `key`, `None` when absent.
+        pub fn get(self: &Self, key: K) ?V {
+            var lo: usize = 0
+            var hi: usize = Self.KEYS.len
+            while lo < hi {
+                let mid = lo +% (hi -% lo) / 2
+                if mid >= Self.KEYS.len { break }
+                if less(K, Self.KEYS[mid], key) { lo = mid +% 1 } else { hi = mid }
+            }
+            if lo < Self.KEYS.len and not less(K, key, Self.KEYS[lo]) {
+                Some(Self.VALS[lo])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `Index(K, V, keys, vals) {}`: `const by_id = table.index(u16, usize, ids, slots)`.
+pub fn index(comptime K: type, comptime V: type, comptime keys: []K, comptime vals: []V) Index(
+    K,
+    V,
+    keys,
+    vals,
+) {
+    Index(K, V, keys, vals) {}
+}
+
+const Row = struct { pub id: u32, pub name: []u8, pub grp: u8 }
+const ROWS: []Row = &[
+    Row { id: 30, name: "c", grp: 1 },
+    Row { id: 10, name: "a", grp: 1 },
+    Row { id: 20, name: "b", grp: 2 },
+]
+const T = columns(Row, ROWS)
+const WORDS: []Row = &[
+    Row { id: 1, name: "pear", grp: 0 },
+    Row { id: 2, name: "apple", grp: 0 },
+    Row { id: 3, name: "fig", grp: 0 },
+]
+const WORD_IDS: []usize = &[1, 2, 3]
+const BY_NAME = index([]u8, usize, columns(Row, WORDS).name(), WORD_IDS)
+const BY_ID = index(u32, []u8, T.id(), T.name())
+const GROUPS = ranges(u8, T.grp())
+
+test "columns are one slice per field" {
+    testing.expect_eq(usize, 3, T.len())?
+    let ids = T.id()
+    if ids.len > 2 { testing.expect_eq(u32, 20, ids[2])? }
+    testing.expect_eq(usize, 3, T.name().len)?
+}
+
+test "index finds by binary search, sorted at compile time" {
+    testing.expect(BY_ID.get(10) is Some(_))?
+    testing.expect(BY_ID.get(11) is None)?
+    testing.expect_eq(usize, 3, BY_ID.len())?
+}
+
+test "index over byte-string keys" {
+    testing.expect_eq(usize, 1, BY_NAME.get("pear") ?? 99)?
+    testing.expect_eq(usize, 99, BY_NAME.get("kiwi") ?? 99)?
+}
+
+test "ranges group equal neighbours" {
+    testing.expect_eq(usize, 2, GROUPS.len)?
+    if GROUPS.len > 1 {
+        testing.expect_eq(usize, 2, GROUPS[0].end)?
+        testing.expect_eq(u8, 2, GROUPS[1].key)?
+    }
+}

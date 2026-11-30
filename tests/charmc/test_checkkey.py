@@ -316,7 +316,7 @@ class FingerprintTests(unittest.TestCase):
         lab = Lab(self, dict(FILES, **{"main.charmi": prog}))
         lab.std = dst
         before = lab.keys()
-        eql = {sym for (_, sym) in before.keys if re.search(r"(^|\.)eql($|[^A-Za-z0-9_])", sym)}
+        eql = {sym for (_, sym) in before.keys if re.search(r"\bstd\.mem\.eql($|[^A-Za-z0-9_])", sym)}
         self.assertTrue(eql, "no key for std.mem.eql")
         path = os.path.join(dst, "mem.charmi")
         with open(path) as f:
@@ -453,6 +453,22 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(edited.rc, 1, body + edited.err)
             self.assertIn("P0001", edited.err, body)
             self.assertIn("main.charmi:4:", edited.err, body)
+
+    def test_a_callee_write_edit_misses_its_callers(self) -> None:
+        # `bump` writes only `n`, so `get` keeps `i < b.items.len` across the call; once `bump` writes `items`
+        # the fact dies and the cached "proven" index must not be replayed.
+        buf = "pub const Buf = struct { pub items: []i32, pub n: usize }\n\npub fn bump(b: &mut Buf) void { b.n = b.n +% 1 }\n"
+        main = ("import buf\n\npub fn get(b: &mut buf.Buf, i: usize) i32 {\n"
+                "    if i < b.items.len {\n        buf.bump(b)\n        b.items[i]\n    } else { 0 }\n}\n\n"
+                "pub fn main() i32 { 0 }\n")
+        lab = CacheLab(self, {"main.charmi": main, "buf.charmi": buf})
+        first = lab.check()
+        self.assertEqual(first.rc, 0, first.err)
+        self.assertEqual(lab.check().misses, 0)
+        lab.write({"buf.charmi": buf.replace("b.n = b.n +% 1", "b.items = b.items")})
+        edited = lab.check()
+        self.assertEqual(edited.rc, 1, edited.err)
+        self.assertIn("P0001", edited.err)
 
     def test_verify_agrees_with_every_hit(self) -> None:
         lab = CacheLab(self)

@@ -291,3 +291,39 @@ pub const PLAN = migrate.Plan {
 A struct-derived step and the ORM produce the same DDL, and an ORM table compares equal to the same table written
 by hand (`migrate.compare_schemas`; `NOT NULL` on an `INTEGER PRIMARY KEY` is not a difference, since databases
 an earlier std.db.orm made have it).  Decisions: std-db-migrate, orm-friction.
+
+### Migrate, then open the typed database
+
+A migration runs on a plain `sqlite.Conn`; `Db.from_conn` then wraps that same connection as the ORM's `Db`
+(`into_conn` gives it back, `Db.close` closes it):
+
+```charmi
+const Schema = struct { pub saves: Save }
+const Db = orm.Database(Schema, sqlite.Driver)
+
+@orm.unique_together(["login", "slot"])   // one save per login and slot: a composite UNIQUE index
+const Save = struct {
+    @orm.primary_key pub id: i64,
+    pub login: []u8,
+    pub slot: i64,
+}
+
+const PLAN = migrate.Plan { steps: &[Step.sql("tables", orm.tables_sql(Schema))], objects: "" }
+
+pub fn open_db(alloc: Allocator, path: []u8) !Db {
+    var conn = sqlite.Conn.open(alloc, path)?
+    errdefer conn.close()
+    let _ = PLAN.run(&mut conn)?        // the plan first, on the bare connection
+    Ok(Db.from_conn(conn))              // `conn` moves in: close the `Db`, not `conn`
+}
+
+// caller: var db = open_db(alloc, "game.db")?; defer db.close()
+//         let _ = db.exec { INSERT INTO saves (login, slot) VALUES ("ada", 1) }?
+//         a second ("ada", 1) is `Constraint`
+```
+
+`@orm.unique_together([..])` on the row struct is the composite form of the field's `@orm.unique`: it adds
+`CREATE UNIQUE INDEX "saves.login.slot" ON "saves" ("login", "slot")` (the name is `table.col.col`, or `name = ..`) to
+`create_table`, `tables_sql` and `table_ddl`.  `migrate.compare_schemas` and `check_upgrades` see the index like any
+other, so a table made without it drifts.  An unknown column is a compile error at the struct, and a struct has one
+such key; further ones are `Step.add_unique_index(table, "a, b")`.

@@ -94,7 +94,7 @@ class HiddenFieldsTests(unittest.TestCase):
                       "(declare them `pub` if this code may read them)", out)
 
     def test_no_error_no_note(self) -> None:
-        out = check(JSON % ("Secret", "Secret { a: 1, b: 2 }"))
+        out = check(JSON % ("Point", "Point { x: 1, y: 2 }"))
         self.assertNotIn("error", out)
         self.assertNotIn("was empty", out)
         self.assertNotIn("warning", out)
