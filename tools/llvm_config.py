@@ -335,13 +335,26 @@ def vendored_entry(v, libc_dir: str) -> str:
 
 
 def vendored_archives() -> list[str]:
-    """The aws-lc archives charmc's own code links (std.crypto, std.awslc), built against the LLVM-libc charmc picks
-    (macOS: libSystem): what charmc's driver adds to its links, for wasm_bootstrap.sh's clang link of stage 1."""
+    """The archives charmc's own code links, built against the LLVM-libc charmc picks (macOS: libSystem): aws-lc
+    (std.crypto, std.awslc) and BLAKE2 (std.crypto.hash, which `charmi package` signing uses): what charmc's driver adds
+    to its links, for wasm_bootstrap.sh's clang link of stage 1."""
     staticlink = tools_import("staticlink")
-    awslc = vendored_entry(staticlink.VENDORED[0], vendored_libc())
+    libc_dir = vendored_libc()
+    awslc = vendored_entry(staticlink.VENDORED[0], libc_dir)
     if awslc == "":
         raise RuntimeError(f"no aws-lc entry for {host_arch()} in {staticlink.cache_root()}: run `make vendored`")
-    return [os.path.join(awslc, "lib", "libssl.a"), os.path.join(awslc, "lib", "libcrypto.a")]
+    out = [os.path.join(awslc, "lib", "libssl.a"), os.path.join(awslc, "lib", "libcrypto.a")]
+    for v in staticlink.VENDORED[1:]:
+        if v.lib in CHARMC_OWN_LIBS:
+            entry = vendored_entry(v, libc_dir)
+            if entry == "":
+                raise RuntimeError(f"no {v.lib} entry for {host_arch()} in {staticlink.cache_root()}: run `make vendored`")
+            out.append(os.path.join(entry, "lib", f"lib{v.lib}.a"))
+    return out
+
+
+# The vendored libraries beyond aws-lc that charmc's own code links (stage 1's link names their archives).
+CHARMC_OWN_LIBS = ("blake2",)
 
 
 def vendored_dirs() -> list[str]:
