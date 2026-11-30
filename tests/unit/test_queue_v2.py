@@ -138,6 +138,26 @@ class BatchTest(NeverWaits, unittest.TestCase):
         self.assertIn(" PRIORITY p join the train", self.events())
         self.assertEqual(self.events().count(" LANDED a p at "), 1)
 
+    def test_a_held_lane_whose_branch_moves_during_a_land_is_released_before_the_next_land(self):
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
+        for lane in "abh":
+            self.commit(lane, f"{lane}.txt", "x\n")
+        for lane in "abh":
+            self.add(lane)
+        held = [e for e in qr.pending() if e.lane == "h"][0]
+        qr.hold_for_author(held, "CONFLICT", "x")
+        held_when_landing = []
+
+        def land(worktree, steps, entry, main):
+            held_when_landing.append(self.lanes(qr.NEEDS_AUTHOR))
+            if len(held_when_landing) == 1:
+                self.commit("h", "h2.txt", "y\n", branch_from="h")  # the author pushes while the first lane lands
+            return False
+
+        self.patch(fast_lane, "land", land)
+        fast_lane.run_pass(self.fast_steps.worktree, self.fast_steps, self.main)
+        self.assertEqual(held_when_landing, [["h"], []])
+
     def test_an_illegal_move_is_logged_not_fatal(self):
         self.commit("a", "a.txt", "a\n")
         self.add("a")
