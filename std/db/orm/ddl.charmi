@@ -12,6 +12,7 @@ import std.db.sql.sqlite
 import std.meta.annotation
 import std.meta.list
 import std.meta.text
+import std.str
 
 fn sql_type(comptime k: Kind) []u8 {
     match k {
@@ -61,6 +62,13 @@ pub fn column_sql(comptime T: type, comptime col: core.Column) []u8 {
 pub fn index_sql(comptime table: []u8, comptime T: type, comptime column: []u8) []u8 {
     comptime {
         if annotation.of_field(T, column, orm.index) is Some(ix) {
+            if ix.keys.len > 0 {
+                @compile_error_at(
+                    T,
+                    core.cat("`@orm.index` on the field `", column, "` takes no column lists"),
+                    "composite indexes go on the struct: `@orm.index([\"a, b\"])`",
+                )
+            }
             var key = core.quoted(column)
             if ix.collate is Some(c) { key = core.cat(key, " COLLATE ", collation_sql(c)) }
             core.cat(
@@ -88,54 +96,111 @@ pub fn row_table_sql(comptime name: []u8, comptime T: type, comptime cols: []cor
             out = text.concat(out, column_sql(T, col))
             indexes = text.concat(indexes, index_sql(name, T, col.name))
         }
-        core.cat(out, ");", text.concat(indexes, unique_together_sql(name, T, cols)))
+        core.cat(out, ");", text.concat(indexes, composite_indexes_sql(name, T, cols)))
     }
 }
 
-/// The `CREATE UNIQUE INDEX` of the struct's `@orm.unique_together` ("" for none); a column the row lacks is a
-/// compile error at the struct.
-fn unique_together_sql(comptime table: []u8, comptime T: type, comptime cols: []core.Column) []u8 {
+// A compile error at `T` unless `c` is a column of the row (`who` names the annotation).
+fn require_column(
+    comptime T: type,
+    comptime cols: []core.Column,
+    comptime c: []u8,
+    comptime who: []u8,
+) void {
     comptime {
-        if annotation.of_type(T, orm.unique_together) is Some(u) {
-            if u.columns.len < 2 {
+        for col in cols { if col.name == c { return } }
+        @compile_error_at(
+            T,
+            core.cat(
+                "`",
+                who,
+                core.cat(
+                    "` names `",
+                    c,
+                    core.cat("`, which is not a column of `", text.name(T), "`"),
+                ),
+            ),
+            core.cat("name `pub` fields of this struct: `", who, "([\"a, b\"])`"),
+        )
+    }
+}
+
+/// The `CREATE [UNIQUE] INDEX` of each key of `keys` on `table`, named `table.a.b`: a key is its columns,
+/// comma-separated (`"user, org"`).  `who` (`@orm.index`) names the annotation in errors.  A column the row
+/// lacks, or a key of one column, is a compile error at the struct.
+fn composite_sql(
+    comptime table: []u8,
+    comptime T: type,
+    comptime cols: []core.Column,
+    comptime keys: [][]u8,
+    comptime unique: bool,
+    comptime who: []u8,
+) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for key in keys {
+            var list: []u8 = ""
+            var name = table
+            var count: usize = 0
+            var parts = str.split(key, b',')
+            while parts.next() is Some(raw) {
+                let c = str.trim(raw)
+                require_column(T, cols, c, who)
+                list = if count == 0 {
+                    core.quoted(c)
+                } else {
+                    core.cat(list, ", ", core.quoted(c))
+                }
+                name = core.cat(name, ".", c)
+                count = count +% 1
+            }
+            if count < 2 {
                 @compile_error_at(
                     T,
-                    "`@orm.unique_together` needs two or more columns",
-                    "a single column is `@orm.unique` on its field",
+                    core.cat("`", who, "` needs two or more columns in each key"),
+                    core.cat(
+                        "a single column is `@orm.",
+                        if unique { "unique" } else { "index" },
+                        "` on its field",
+                    ),
                 )
             }
-            var key: []u8 = ""
-            var default_name = table
-            for (i, c) in u.columns.enumerate() {
-                var known = false
-                for col in cols { if col.name == c { known = true } }
-                if not known {
-                    @compile_error_at(
-                        T,
-                        core.cat(
-                            "`@orm.unique_together` names `",
-                            c,
-                            core.cat("`, which is not a column of `", text.name(T), "`"),
-                        ),
-                        "name `pub` fields of this struct: `@orm.unique_together([\"login\", \"slot\"])`",
-                    )
-                }
-                if i > 0 { key = text.concat(key, ", ") }
-                key = text.concat(key, core.quoted(c))
-                default_name = core.cat(default_name, ".", c)
+            let head = if unique {
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+            } else {
+                "CREATE INDEX IF NOT EXISTS "
             }
-            core.cat(
-                core.cat(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS ",
-                    core.quoted(u.name ?? default_name),
-                    " ON ",
-                ),
-                core.quoted(table),
-                core.cat(" (", key, ");"),
-            )
-        } else {
-            ""
+            let on = core.cat(core.cat(head, core.quoted(name), " ON "), core.quoted(table), " (")
+            out = text.concat(out, core.cat(on, list, ");"))
         }
+        out
+    }
+}
+
+/// The composite indexes the struct asks for: `@orm.unique_together` (unique) and a struct-level `@orm.index`
+/// ("" for none).
+fn composite_indexes_sql(
+    comptime table: []u8,
+    comptime T: type,
+    comptime cols: []core.Column,
+) []u8 {
+    comptime {
+        var out: []u8 = ""
+        if annotation.of_type(T, orm.unique_together) is Some(u) {
+            out = composite_sql(table, T, cols, u.keys, true, "@orm.unique_together")
+        }
+        if annotation.of_type(T, orm.index) is Some(ix) {
+            if ix.keys.len > 0 {
+                out = text.concat(out, composite_sql(table, T, cols, ix.keys, false, "@orm.index"))
+            } else {
+                @compile_error_at(
+                    T,
+                    "a struct's `@orm.index` needs its keys: `@orm.index([\"a, b\"])`",
+                    "an index on one column is `@orm.index` on its field",
+                )
+            }
+        }
+        out
     }
 }
 
