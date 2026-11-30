@@ -23,7 +23,8 @@
 //
 // The protocol states every default (byte order, varint kind, bool policy,
 // length prefix, length limit); a field annotation overrides one for that
-// field.  Decoding never panics and never allocates: strings and byte
+// field.  Decoding never panics and allocates only for `String` fields
+// (`decode_owned`, `decode_packet_owned`): `[]u8` strings and byte
 // strings are views of the input, and every length is checked against its
 // limit and the remaining input before anything is sliced.  Errors are
 // values naming the field path (`Handshake.host`) and the byte offset.
@@ -38,6 +39,10 @@
 // `Ctx` (the protocol version) and `Framing` come with unit 4.  A
 // field of another type, and a linear field without `deinit`, is a compile
 // error naming it (a decode that fails releases what it read).
+//
+// `typescript(proto, &[Login])` is the same codec as a TypeScript module,
+// generated at compile time (std.wire.typescript): `Login.encodePacket(v)`,
+// `Login.decode(bytes)`, 64-bit integers as `bigint`.
 
 import std.collections.List
 import std.compat
@@ -75,6 +80,7 @@ import std.wire.schema
 import std.wire.schema.check_dispatch
 import std.wire.schema.packet_versions
 import std.wire.schema.short_name
+import std.wire.typescript as ts_codec
 import std.wire.write
 
 pub(package) const EMPTY_PROTOCOL: []u8 = schema.EMPTY_PROTOCOL
@@ -173,6 +179,22 @@ pub(package) fn is_packet(comptime P: type) bool { schema.is_packet(P) }
 
 /// The `@wire.packet` id of `P` (`wire.packet_id(LoginStart)`; comptime).
 pub fn packet_id(comptime P: type) i32 { schema.packet_id(P) }
+
+/// Whether `T` is a std.wire message: a `@wire.packet` struct, or a dispatch enum (every variant carries one).
+pub fn is_message(comptime T: type) bool { ts_codec.is_message(T) }
+
+/// The TypeScript module of a codec for `types` (structs or dispatch enums) in `proto`, generated at compile time
+/// from the same types and annotations (std.wire.typescript): `Login.encode(v)`, `Login.decode(bytes)`,
+/// `Login.encodePacket(v)`, the declarations, and `WireError` for what std.wire refuses.
+pub fn typescript(comptime proto: Protocol, comptime types: []type) []u8 {
+    ts_codec.typescript(proto, types)
+}
+
+/// A TypeScript `WireFraming` value `name` for frames `f` of `proto`, to append to a `typescript(..)` text:
+/// `Name.frame(body)` (end_frame) and `Name.next(data, pos)` (next_frame).
+pub fn typescript_framing(comptime name: []u8, comptime proto: Protocol, comptime f: Framing) []u8 {
+    ts_codec.typescript_framing(name, proto, f)
+}
 
 pub(package) fn field_path(comptime path: []u8, comptime name: []u8) []u8 {
     schema.field_path(path, name)
@@ -1120,10 +1142,36 @@ pub fn decode(
     data: []u8,
     cx: Ctx = Ctx.LATEST,
 ) Error!P {
-    comptime if linear_problem(P).len > 0 { comptime @compile_error_at(P, linear_problem(P)) }
+    comptime if schema.owned_problem(P, "decode_owned").len > 0 {
+        comptime @compile_error_at(@caller_span(), schema.owned_problem(P, "decode_owned"))
+    }
     var r = In { pos: 0 }
-    let p = read(proto, P, data, &mut r, cx)?
-    whole(P, p, data, &r)
+    decode_from(proto, P, data, &mut r, cx)
+}
+
+/// `decode`, with each `String` field copied into `alloc` (the value owns them: `deinit` frees them); `[]u8`
+/// fields stay views of `data`.  For a message the caller keeps past `data`.
+pub fn decode_owned(
+    comptime proto: Protocol,
+    comptime P: type,
+    alloc: mem.Allocator,
+    data: []u8,
+    cx: Ctx = Ctx.LATEST,
+) Error!P {
+    var r = In { pos: 0, alloc: Some(alloc) }
+    decode_from(proto, P, data, &mut r, cx)
+}
+
+fn decode_from(
+    comptime proto: Protocol,
+    comptime P: type,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+) Error!P {
+    comptime if linear_problem(P).len > 0 { comptime @compile_error_at(P, linear_problem(P)) }
+    let p = read(proto, P, data, r, cx)?
+    whole(P, p, data, r)
 }
 
 // `p`, read from `data` up to `r`, when that was all of `data`; else `TrailingBytes` (and `p` released).
@@ -1172,6 +1220,10 @@ pub fn Seq(comptime proto: Protocol, comptime T: type, comptime max: usize) type
         pub cx: Ctx,
 
         const Self = @This()
+        // What std.wire.typescript reads off the type.
+        pub const WIRE_SEQ_ITEM = T
+        pub const WIRE_SEQ_MAX = max
+        pub const WIRE_SEQ_PROTOCOL = proto
 
         /// The number of items.
         pub fn len(self: &Self) usize { self.count }
@@ -1288,15 +1340,41 @@ pub fn decode_packet(
     data: []u8,
     cx: Ctx = Ctx.LATEST,
 ) Error!P {
-    comptime if P.kind_of == TypeKind.Enum { return dispatch(proto, P, data, cx) }
-    comptime if linear_problem(P).len > 0 { comptime @compile_error_at(P, linear_problem(P)) }
+    comptime if schema.owned_problem(P, "decode_packet_owned").len > 0 {
+        comptime @compile_error_at(@caller_span(), schema.owned_problem(P, "decode_packet_owned"))
+    }
     var r = In { pos: 0 }
+    packet_from(proto, P, data, &mut r, cx)
+}
+
+/// `decode_packet`, with each `String` field copied into `alloc` (`decode_owned`): a chat message
+/// `struct { text: String }` outlives the frame it came in.
+pub fn decode_packet_owned(
+    comptime proto: Protocol,
+    comptime P: type,
+    alloc: mem.Allocator,
+    data: []u8,
+    cx: Ctx = Ctx.LATEST,
+) Error!P {
+    var r = In { pos: 0, alloc: Some(alloc) }
+    packet_from(proto, P, data, &mut r, cx)
+}
+
+fn packet_from(
+    comptime proto: Protocol,
+    comptime P: type,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+) Error!P {
+    comptime if P.kind_of == TypeKind.Enum { return dispatch_from(proto, P, data, r, cx) }
+    comptime if linear_problem(P).len > 0 { comptime @compile_error_at(P, linear_problem(P)) }
     let id = r.varint(comptime short_name(P), data, i32, proto.varint)?
     if id != (comptime packet_id(P)) or not (comptime packet_versions(P)).has(cx.version) {
         return Err(Error.UnknownId(fault(comptime short_name(P), 0, id as i64, 0)))
     }
-    let p = read_struct(proto, P, data, &mut r, cx, comptime short_name(P))?
-    whole(P, p, data, &r)
+    let p = read_struct(proto, P, data, r, cx, comptime short_name(P))?
+    whole(P, p, data, r)
 }
 
 /// Decodes one packet of the dispatch enum `E` from all of `data`: a
@@ -1307,10 +1385,23 @@ pub fn decode_packet(
 /// `@wire.until` at `cx`'s version) is `UnknownId`, which a caller that skips
 /// some packets matches on (or see `dispatch_skipping`).
 pub fn dispatch(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx) Error!E {
-    comptime check_dispatch(E)
+    comptime if schema.owned_problem(E, "decode_packet_owned").len > 0 {
+        comptime @compile_error_at(@caller_span(), schema.owned_problem(E, "decode_packet_owned"))
+    }
     var r = In { pos: 0 }
+    dispatch_from(proto, E, data, &mut r, cx)
+}
+
+fn dispatch_from(
+    comptime proto: Protocol,
+    comptime E: type,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+) Error!E {
+    comptime check_dispatch(E)
     let id = r.varint(comptime short_name(E), data, i32, proto.varint)?
-    match dispatch_id(proto, E, data, &mut r, id, cx)? {
+    match dispatch_id(proto, E, data, r, id, cx)? {
         Some(p) => Ok(p),
         None => Err(Error.UnknownId(fault(comptime short_name(E), 0, id as i64, 0))),
     }
@@ -1330,6 +1421,9 @@ pub fn dispatch(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx)
 ///     }
 pub fn dispatch_skipping(comptime proto: Protocol, comptime E: type, data: []u8, cx: Ctx) Error!?E {
     comptime check_dispatch(E)
+    comptime if schema.owned_problem(E, "decode_packet_owned").len > 0 {
+        comptime @compile_error_at(@caller_span(), schema.owned_problem(E, "decode_packet_owned"))
+    }
     var r = In { pos: 0 }
     let id = r.varint(comptime short_name(E), data, i32, proto.varint)?
     match dispatch_id(proto, E, data, &mut r, id, cx)? {
@@ -1379,6 +1473,7 @@ fn dispatch_id(
                         v.payload,
                     ))?
                     if r.remaining(data) != 0 {
+                        comptime if v.payload.linear { p.deinit() } else { let _ = p }
                         return Err(
                             Error.TrailingBytes(
                                 fault(
