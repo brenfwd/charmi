@@ -110,7 +110,7 @@ Two rules:
   body is written by the compiler.  A hand-written `deinit` wins.  A field that is linear but not disposable (a
   `File`, whose `close` can fail) keeps today's rule, and the error names that field.
 - **Literals that clean up.**  Today `M { a: String.from(alloc, "x")?, b: String.from(alloc, "y")? }` is rejected
-  with L001 "linear temporary ... is not consumed on this path" *(probed)*; it is the gap
+  with L0001 "linear temporary ... is not consumed on this path" *(probed)*; it is the gap
   `charmi-gaps/literal_fallible_linear_fields.charmi`.  New rule: when a later field's `?` leaves, the fields
   already built are disposed, in reverse order.  This is what the `errdefer` chain spells by hand.
 
@@ -204,8 +204,8 @@ fn page(req: &http.Request, res: &mut http.Response) !void {
 
 - **`main(env: &Env)`** (and `test "..." (env: &Env)`): the runtime owns the `Env` and finishes it after `main`
   returns.  No special linearity rule: a borrow is not consumed.  `main(env: Env)` stays for a program that hands
-  the `Env` on.  Today leaving out `finish` is L001 *(probed)*; its help gains "or take `env: &Env`".
-- **A `!void` body may end in a statement.**  Today that is T001 "expected `main.Error!void`, found `void`", with a
+  the `Env` on.  Today leaving out `finish` is L0001 *(probed)*; its help gains "or take `env: &Env`".
+- **A `!void` body may end in a statement.**  Today that is T0001 "expected `main.Error!void`, found `void`", with a
   help that says to add `Ok()` *(probed)*.  The compiler knows the only possible answer; Zig and Swift do not ask
   for it either.  Rust does, and it is a well-known papercut there.  `Ok()` remains valid; a `fmt` rule with an
   autofix removes it.
@@ -267,7 +267,7 @@ new reserved word in test scope only; snapshots need a no-wall-clock, no-path di
 
 ### 5. Structural `==`, hash and copy for structs (M)
 
-`a == b` on two plain structs is T007 "`==` does not compare structs", help "give the struct a `fn eql`" *(probed)*.
+`a == b` on two plain structs is T0006 "`==` does not compare structs", help "give the struct a `fn eql`" *(probed)*.
 Hand-written `eq` bodies exist in `std/net.charmi:80`, `:157`, `:240`, `std/str.charmi:327`, `charmc/src/ast.charmi:60`
 and the language server even has a quick fix that writes the stub (`charmc/src/lsp/actions.charmi:3913`): a quick
 fix that generates boilerplate is a sign the compiler should have.
@@ -341,7 +341,7 @@ After: none of those lines.
 - **Prelude**: `List`, `Map`, `Set`, `String`, `Str`, `Allocator`, `AllocError`, `IoError`, and `testing` inside
   tests.  A fixed, short, documented list (Rust's prelude and Kotlin's default imports; Go and Zig have none and
   pay for it in every file).  A local declaration shadows a prelude name with no warning.
-- **`charmi fix --imports`** and the editor's on-save action: N001 already knows the answer ("add `import
+- **`charmi fix --imports`** and the editor's on-save action: N0001 already knows the answer ("add `import
   std.collections.List`" *(probed)*), so applying it is the autofix the lint rule says every diagnostic with one
   answer should have; unused imports are removed by the same pass.
 

@@ -1,0 +1,120 @@
+// packageinclude: where `[package.dist] include` files may come from and go to (`charmi package`): the
+// confinement root (the nearest workspace or repository above the package), the `../` budget below it, and the
+// destination below `share/doc/NAME/`.
+
+import build.inputs
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.mem
+import std.testing
+import tools.packagemeta
+import tools.packager
+
+// The number of leading `../` segments in `path` (ignoring leading `./`).
+fn leading_parent_count(path: []u8) usize {
+    var rest = path
+    var count: usize = 0
+    while true {
+        if mem.starts_with(rest, "../") {
+            count +%= 1
+            rest = rest.slice(3, rest.len) ?? ""
+        } else if mem.starts_with(rest, "./") {
+            rest = rest.slice(2, rest.len) ?? ""
+        } else {
+            break
+        }
+    }
+    count
+}
+
+pub fn slash_count(path: []u8) usize {
+    var n: usize = 0
+    for b in path {
+        if b == 47 { n +%= 1 }
+    }
+    n
+}
+
+fn parent_dir(path: []u8) ?[]u8 {
+    if path.len <= 1 { return None }
+    var i = path.len -% 1
+    while i > 0 {
+        if *(path.get(i) ?? &0u8) == 47 { return Some(path.slice(0, i) ?? "/") }
+        i -%= 1
+    }
+    None
+}
+
+fn is_within_root(path: []u8, root: []u8) bool {
+    if mem.eql(path, root) { return true }
+    if mem.eql(root, "/") { return mem.starts_with(path, "/") }
+    mem.starts_with(path, root) and *(path.get(root.len) ?? &0u8) == 47
+}
+
+fn is_workspace_or_repo_root(env: &Env, dir: []u8) Abort!bool {
+    let alloc = env.allocator()
+    defer var git_path = List(u8).init(alloc)
+    git_path.extend_from_slice(dir)?
+    git_path.extend_from_slice("/.git")?
+    if env.fs().stat(git_path.as_slice()).is_ok() { return Ok(true) }
+    defer var toml_path = List(u8).init(alloc)
+    toml_path.extend_from_slice(dir)?
+    toml_path.extend_from_slice("/charmi.toml")?
+    if env.fs().read_file(alloc, toml_path.as_slice()) is Ok(text) {
+        defer text.deinit()
+        let ws_key: [_][]u8 = ["workspace"]
+        if packagemeta.kind_at(alloc, text.as_slice(), &ws_key) is Some(.Table) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Finds the confinement root for `[package.dist] include`: the nearest ancestor with `[workspace]` or `.git`,
+// else `pkg_root` itself.
+pub fn find_confine_root(env: &Env, pkg_root: []u8, out: &mut List(u8)) Abort!void {
+    var cur = pkg_root
+    for _ in 0..32 {
+        if is_workspace_or_repo_root(env, cur)? {
+            out.extend_from_slice(cur)?
+            return Ok()
+        }
+        cur = parent_dir(cur) ?? break
+    }
+    out.extend_from_slice(pkg_root)?
+    Ok()
+}
+
+// The destination path below `share/doc/NAME/` for a `[package.dist] include` entry: leading `./` and `../`
+// segments (for files at the workspace root, like `../LICENSE`) are stripped; the remaining path must be a clean
+// relative path.
+pub fn doc_rel_path(path: []u8) ?[]u8 {
+    var rest = path
+    while true {
+        if mem.starts_with(rest, "../") {
+            rest = rest.slice(3, rest.len) ?? ""
+        } else if mem.starts_with(rest, "./") {
+            rest = rest.slice(2, rest.len) ?? ""
+        } else {
+            break
+        }
+    }
+    if packager.is_clean_path(rest) { Some(rest) } else { None }
+}
+
+// Whether `file` climbs above the confinement root (`max_up` `../` segments allowed) or resolves outside it.
+pub fn include_escapes(alloc: mem.Allocator, file: []u8, max_up: usize, root: []u8) bool {
+    if leading_parent_count(file) > max_up { return true }
+    defer var resolved = List(u8).init(alloc)
+    inputs.realpath_now(file, &mut resolved) and not is_within_root(resolved.as_slice(), root)
+}
+
+test "include destinations" {
+    testing.expect(doc_rel_path("../LICENSE") is Some("LICENSE"))?
+    testing.expect(doc_rel_path("../../docs/README.md") is Some("docs/README.md"))?
+    testing.expect(doc_rel_path("./NOTICE") is Some("NOTICE"))?
+    testing.expect(doc_rel_path("/etc/passwd").is_none())?
+    testing.expect(doc_rel_path("a/../b").is_none())?
+    testing.expect(doc_rel_path("..").is_none())?
+}
