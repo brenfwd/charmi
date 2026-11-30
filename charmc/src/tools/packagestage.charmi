@@ -1,0 +1,112 @@
+// packagestage: staging the build's artifacts directory into the sysroot of `charmi package`, and the byte helpers
+// its stages share.
+
+import build.inputs
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.mem
+import tools.packagemeta
+import tools.packager
+
+/// `build --emit-artifacts` keeps its bookkeeping file in the artifacts directory; it is not shipped.
+const ARTIFACTS_MANIFEST: []u8 = ".manifest"
+/// The `@cli.app` text the build leaves in `share/doc/NAME/` for the packager: read, never staged.
+pub const ABOUT_FILE: []u8 = "about.txt"
+const COMPLETION_DIRS: [_][]u8 = ["share/bash-completion/", "share/zsh/", "share/fish/"]
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
+
+pub fn join(out: &mut List(u8), a: []u8, b: []u8, c: []u8) Abort!void {
+    out.extend_from_slice(a)?
+    out.extend_from_slice(b)?
+    Ok(out.extend_from_slice(c)?)
+}
+
+pub fn read_bytes(env: &Env, path: []u8) ?List(u8) {
+    match env.fs().read_file(env.allocator(), path) {
+        Ok(l) => Some(l),
+        Err(_) => None,
+    }
+}
+
+fn is_completion_path(rel: []u8) bool {
+    for dir in COMPLETION_DIRS {
+        if mem.starts_with(rel, dir) { return true }
+    }
+    false
+}
+
+/// Stages every file under `dir` at its relative path below `prefix`.  False: a path is too long for ustar.
+/// Iterative: `todo` holds `DIR NUL PREFIX NUL` records of the directories still to read.
+pub fn stage_tree(
+    env: &Env,
+    st: &mut packager.Staging,
+    dir: []u8,
+    prefix: []u8,
+    skip_completions: bool,
+) Abort!bool {
+    defer var todo = List(u8).init(env.allocator())
+    join(&mut todo, dir, "\x00", prefix)?
+    todo.push(0)?
+    var cursor: usize = 0
+    while cursor < todo.len() {
+        defer var record = List(u8).init(env.allocator())
+        record.extend_from_slice(todo.as_slice().slice(cursor, todo.len()) ?? "")?
+        defer var parts = List([]u8).init(env.allocator())
+        packagemeta.split_nul(record.as_slice(), &mut parts)?
+        let here = *(parts.get(0) ?? break)
+        let rel = *(parts.get(1) ?? break)
+        cursor +%= here.len +% rel.len +% 2
+        if not stage_dir(env, st, here, rel, skip_completions, &mut todo)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+// Stages the files of `dir` (relative prefix `prefix`) and appends its subdirectories to `todo`.
+fn stage_dir(
+    env: &Env,
+    st: &mut packager.Staging,
+    dir: []u8,
+    prefix: []u8,
+    skip_completions: bool,
+    todo: &mut List(u8),
+) Abort!bool {
+    defer var names = List(u8).init(env.allocator())
+    if not inputs.names_now(env, dir, &mut names) { return Ok(true) }
+    defer var items = List([]u8).init(env.allocator())
+    packagemeta.split_nul(names.as_slice(), &mut items)?
+    for n in items.iter() {
+        if eq(*n, ".") or
+            eq(*n, "..") or
+            eq(*n, "") or
+            eq(*n, ARTIFACTS_MANIFEST) or
+            eq(*n, ABOUT_FILE) {
+            continue
+        }
+        defer var full = List(u8).init(env.allocator())
+        join(&mut full, dir, "/", *n)?
+        defer var rel = List(u8).init(env.allocator())
+        join(&mut rel, prefix, *n, "")?
+        if inputs.isdir_now(env, full.as_slice()) {
+            rel.push(47)?
+            join(todo, full.as_slice(), "\x00", rel.as_slice())?
+            todo.push(0)?
+            continue
+        }
+        if skip_completions and is_completion_path(rel.as_slice()) { continue }
+        defer let data = read_bytes(env, full.as_slice()) ?? continue
+        let mode = match env.fs().stat(full.as_slice()) {
+            Ok(m) => if (m.mode() & 73) != 0 {
+                packager.MODE_EXEC
+            } else if (m.mode() & 63) == 0 {
+                packager.MODE_PRIVATE
+            } else {
+                packager.MODE_PLAIN
+            },
+            Err(_) => packager.MODE_PLAIN,
+        }
+        if not st.put_mode(rel.as_slice(), data.as_slice(), mode)? { return Ok(false) }
+    }
+    Ok(true)
+}

@@ -3,7 +3,8 @@
 # ~/.cache/charmi-ci/charmc-O2/<sha>/charmc, with `latest -> <sha>`.
 # Reuses the -O2 binary already produced by tests/charmc/wasm_build.py instead of compiling -O2 twice!
 set -e
-S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# $0 may be a symlink (~/.local/share/charmi-coord/publish_o2.sh): resolve it to find the repo's tools/coord.
+S=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
 R=${CHARMI_MASTER_REPO:-$(git rev-parse --show-toplevel 2>/dev/null || echo /home/user/source/charmi)}
 W=${CHARMI_O2_WORKTREE:-$(dirname "$R")/charmi-o2}
 P=${CHARMI_O2_CACHE:-$HOME/.cache/charmi-ci/charmc-O2}

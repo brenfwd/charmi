@@ -20,6 +20,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import io
+import json
 import os
 import platform
 import shutil
@@ -148,6 +149,7 @@ class PackageTest(PackageCase):
                 TOP, TOP + "/bin", TOP + "/bin/greet",
                 TOP + "/etc", TOP + "/etc/greet", TOP + "/etc/greet/greet.toml",
                 TOP + "/share", TOP + "/share/doc", TOP + "/share/doc/greet", TOP + "/share/doc/greet/LICENSE",
+                TOP + "/share/doc/greet/THIRD_PARTY.md",
                 TOP + "/share/man", TOP + "/share/man/man1", TOP + "/share/man/man1/greet.1",
             ])
             for m in members:
@@ -368,10 +370,10 @@ class DebTest(PackageCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error: unknown package format `debian`", r.stderr)
         self.assertIn("help: did you mean `deb`?", r.stderr)
-        root = self.project("rpm", MANIFEST + '[package.dist]\nformats = ["rpm"]\n')
+        root = self.project("zip", MANIFEST + '[package.dist]\nformats = ["zip"]\n')
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("the package format `rpm` is not written yet", r.stderr)
+        self.assertIn("the package format `zip` is not written yet", r.stderr)
         self.assertFalse(os.path.exists(self.archive(root)), "nothing is built before the formats are known")
 
     def test_a_real_build_packages_and_runs(self) -> None:
@@ -450,7 +452,7 @@ class DebTest(PackageCase):
         root = self.project("ver", MANIFEST.replace("1.2.0", "v1") + '[package.dist]\nformats = ["deb"]\n')
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("cannot be a Debian package version", r.stderr)
+        self.assertIn("cannot be a Debian or RPM package version", r.stderr)
 
     def test_completions_false_omits_shell_completions(self) -> None:
         manifest = DEB_MANIFEST.replace('[package.dist]\n', '[package.dist]\ncompletions = false\n')
@@ -1012,6 +1014,61 @@ class ToolchainPinTest(PackageCase):
     def write_main(root: str) -> None:
         with open(os.path.join(root, "src", "main.charmi"), "w") as f:
             f.write("pub fn main(env: Env) !void {\n    env.finish()\n    Ok()\n}\n")
+
+
+class PlanAndEventsTest(PackageCase):
+    """`--dry-run` (the sysroot plan, nothing written), `--json` (artifact events) and THIRD_PARTY.md."""
+
+    def test_dry_run_prints_the_tree_and_writes_nothing(self) -> None:
+        root = self.project("dry", MANIFEST + '[package.dist]\nlinks = { "bin/hi" = "greet" }\n')
+        r = self.package(root, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0].split("  ", 1)[0], TOP + "/")
+        rows = {ln.split()[1]: ln for ln in lines[1:]}
+        size = len(static_elf())
+        self.assertEqual(rows["bin/greet"].split(), [str(size), "bin/greet", "<-", self.elf])
+        self.assertIn("<- build artifacts", rows["share/man/man1/greet.1"])
+        self.assertIn("<- LICENSE* and [package.dist] include", rows["share/doc/greet/LICENSE"])
+        self.assertIn("<- generated: the vendored dependencies' licenses", rows["share/doc/greet/THIRD_PARTY.md"])
+        self.assertIn("bin/hi -> greet", rows["bin/hi"])
+        self.assertIn("<- [package.dist] links", rows["bin/hi"])
+        self.assertFalse(os.path.exists(self.archive(root)))
+        self.assertFalse(os.path.exists(os.path.join(root, "target/package/SHA256SUMS")))
+
+    def test_dry_run_and_json_exclude_each_other(self) -> None:
+        r = self.package(self.project("both"), "--dry-run", "--json")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--dry-run prints the plan as text", r.stderr)
+        self.assertEqual(json.loads(r.stdout.splitlines()[-1]), {"type": "finished", "status": "failed", "exit": 2,
+                                                                  "profile": "release"})
+
+    def test_json_artifact_events(self) -> None:
+        root = self.project("json")
+        r = self.package(root, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        events = [json.loads(ln) for ln in r.stdout.splitlines()]
+        self.assertEqual([e["type"] for e in events], ["artifact", "artifact", "finished"])
+        archive, sums, finished = events
+        self.assertEqual(archive["path"], f"target/package/{TOP}.tar.gz")
+        data = slurp(self.archive(root), "rb")
+        self.assertEqual((archive["size"], archive["sha256"]), (len(data), hashlib.sha256(data).hexdigest()))
+        self.assertEqual(sums["path"], "target/package/SHA256SUMS")
+        self.assertEqual(sums["sha256"], hashlib.sha256(slurp(os.path.join(root, "target/package/SHA256SUMS"), "rb")).hexdigest())
+        self.assertEqual(finished, {"type": "finished", "status": "ok", "exit": 0, "profile": "release"})
+
+    def test_third_party_markdown_is_staged_and_an_include_wins(self) -> None:
+        root = self.project("tp")
+        self.assertEqual(self.package(root).returncode, 0)
+        with tarfile.open(self.archive(root)) as t:
+            text = t.extractfile(TOP + "/share/doc/greet/THIRD_PARTY.md").read().decode()
+        self.assertTrue(text.startswith("# Third-party licenses\n"), text[:60])
+        mine = self.project("own", MANIFEST + '[package.dist]\ninclude = ["THIRD_PARTY.md"]\n')
+        with open(os.path.join(mine, "THIRD_PARTY.md"), "w") as f:
+            f.write("ours\n")
+        self.assertEqual(self.package(mine).returncode, 0)
+        with tarfile.open(self.archive(mine)) as t:
+            self.assertEqual(t.extractfile(TOP + "/share/doc/greet/THIRD_PARTY.md").read(), b"ours\n")
 
 
 if __name__ == "__main__":

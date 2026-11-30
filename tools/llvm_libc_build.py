@@ -169,20 +169,25 @@ CMAKE_FLAGS = COMMON_FLAGS + LIBC_FLAGS + BUILTINS_FLAGS
 LIBC_CFLAGS = "-nostdlibinc -DSCUDO_DISABLE_TBI " + " ".join(ob.size_flags())
 BUILTINS_CFLAGS = "-nostdlibinc " + " ".join(ob.SECTION_FLAGS)
 
+def zig_env_field(out: str, name: str) -> str | None:
+    """The string field ``name`` of `zig env` output: JSON before zig 0.15, ZON (`.name = "...",`) after."""
+    if out.lstrip().startswith("{"):
+        value = json.loads(out).get(name)
+        return None if value is None else str(value)
+    m = re.search(r'^\s*\.' + re.escape(name) + r' = ("(?:[^"\\]|\\.)*"),', out, re.M)
+    return None if m is None else json.loads(m.group(1))
+
+
 def zig_lib_dir() -> tuple[str, str]:
     """(zig's lib directory, zig's version) from `zig env`."""
     zig = shutil.which("zig")
     if zig is None:
         sys.exit("llvm_libc_build: zig not found; the build takes the Linux kernel headers from zig's lib directory")
     out = subprocess.run([zig, "env"], capture_output=True, text=True, check=True).stdout
-    if out.lstrip().startswith("{"):  # zig before 0.15 prints JSON
-        env = json.loads(out)
-        return str(env["lib_dir"]), str(env["version"])
-    # later zig prints ZON: `.lib_dir = "...",`
-    fields = dict(re.findall(r'^\s*\.(lib_dir|version) = "([^"]*)",', out, re.M))
-    if len(fields) != 2:
+    lib, version = zig_env_field(out, "lib_dir"), zig_env_field(out, "version")
+    if lib is None or version is None:
         sys.exit("llvm_libc_build: cannot read lib_dir and version from `zig env`")
-    return fields["lib_dir"], fields["version"]
+    return lib, version
 
 
 def kernel_headers(arch: str, dest: str) -> None:

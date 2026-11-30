@@ -9,11 +9,21 @@
 // `[package.service] kind = "notify"`: systemd then counts the service as
 // started only once it calls `ready`.  Outside systemd (a terminal, macOS, a
 // unit of another type) `$NOTIFY_SOCKET` is unset and every call is a no-op.
+//
+// `dirs` gives a service instance its state, log and cache directories:
+//
+//     let d = service.dirs(&env, arena, "tuff", Some("survival"))
+//     let state = d.state ?? "."
 
+import std.collections.List
 import std.env.Env
+import std.heap
 import std.io.IoError
 import std.mem
+import std.mem.Allocator
 import std.net
+import std.os
+import std.target
 import std.testing
 
 /// The variable systemd sets to the socket a `Type=notify` service reports to.
@@ -45,4 +55,247 @@ test "unix socket paths are accepted and vsock addresses are ignored" {
     testing.expect(is_unix_socket("@/org/freedesktop/systemd1/notify"))?
     testing.expect(not is_unix_socket("vsock:2:1234"))?
     testing.expect(not is_unix_socket(""))?
+}
+
+// -- directories ------------------------------------------------------------------
+
+/// A program's state, log and cache directories (spec 22, "Instances").  None:
+/// nothing says where, and the program decides (`.`, the working directory).
+pub const Dirs = struct {
+    pub state: ?[]u8 = None,
+    pub logs: ?[]u8 = None,
+    pub cache: ?[]u8 = None,
+}
+
+/// The directories of program `name`, run as `instance` (None on a plain run):
+/// systemd's `$STATE_DIRECTORY`, `$LOGS_DIRECTORY` and `$CACHE_DIRECTORY` (the
+/// first `:`-separated entry) first; else, for an instance, the platform's
+/// per-user roots (`$XDG_STATE_HOME/NAME/I`, `~/Library/Application
+/// Support/NAME/I`, `%ProgramData%\NAME\I`).  Nothing is created.  The paths
+/// are in `alloc`, never freed one by one: pass an arena.
+pub fn dirs(env: &Env, alloc: Allocator, name: []u8, instance: ?[]u8) Dirs {
+    let vars = env.vars()
+    let host = Host {
+        state_directory: vars.get("STATE_DIRECTORY") ?? "",
+        logs_directory: vars.get("LOGS_DIRECTORY") ?? "",
+        cache_directory: vars.get("CACHE_DIRECTORY") ?? "",
+        xdg_state_home: vars.get("XDG_STATE_HOME") ?? "",
+        xdg_cache_home: vars.get("XDG_CACHE_HOME") ?? "",
+        home: vars.get("HOME") ?? "",
+        program_data: vars.get("ProgramData") ?? "",
+        is_root: is_root(),
+    }
+    dirs_on(host_platform(), &host, alloc, name, instance)
+}
+
+// The platforms whose roots differ (proposal multi-instance.md 3a).
+const Platform = enum { Linux, MacOs, Windows }
+
+fn host_platform() Platform {
+    comptime if target.is_windows() {
+        Platform.Windows
+    } else if target.is_macos() {
+        Platform.MacOs
+    } else {
+        Platform.Linux
+    }
+}
+
+// A macOS daemon runs as root and uses `/Library`, not the user's `~/Library`.
+fn is_root() bool {
+    comptime if target.is_macos() { os.current_uid() == 0 } else { false }
+}
+
+// What `dirs` reads from the environment ("" when unset); tests build their own.
+const Host = struct {
+    state_directory: []u8,
+    logs_directory: []u8,
+    cache_directory: []u8,
+    xdg_state_home: []u8,
+    xdg_cache_home: []u8,
+    home: []u8,
+    program_data: []u8,
+    is_root: bool,
+}
+
+// The roots one platform puts an instance's directories under.
+const Roots = struct {
+    state: []u8,
+    logs: []u8,
+    cache: []u8,
+    sep: []u8,
+    // after the instance in the log directory: Windows keeps logs inside the state directory
+    logs_leaf: []u8 = "",
+}
+
+fn dirs_on(platform: Platform, host: &Host, alloc: Allocator, name: []u8, instance: ?[]u8) Dirs {
+    let systemd = Dirs {
+        state: first_entry(host.state_directory),
+        logs: first_entry(host.logs_directory),
+        cache: first_entry(host.cache_directory),
+    }
+    let i = instance ?? return systemd
+    let roots = roots_of(platform, host, alloc)
+    Dirs {
+        state: systemd.state ?? under(alloc, roots.state, roots.sep, name, i, ""),
+        logs: systemd.logs ?? under(alloc, roots.logs, roots.sep, name, i, roots.logs_leaf),
+        cache: systemd.cache ?? under(alloc, roots.cache, roots.sep, name, i, ""),
+    }
+}
+
+// Linux has no per-user log root: a user run's logs go to stderr (None).
+fn roots_of(platform: Platform, host: &Host, alloc: Allocator) Roots {
+    match platform {
+        Platform.Linux => Roots {
+            state: or_home(alloc, host.xdg_state_home, host.home, "/.local/state"),
+            logs: "",
+            cache: or_home(alloc, host.xdg_cache_home, host.home, "/.cache"),
+            sep: "/",
+        },
+        Platform.MacOs => {
+            let library = if host.is_root {
+                "/Library"
+            } else {
+                joined(alloc, host.home, "/Library")
+            }
+            Roots {
+                state: joined(alloc, library, "/Application Support"),
+                logs: joined(alloc, library, "/Logs"),
+                cache: joined(alloc, library, "/Caches"),
+                sep: "/",
+            }
+        },
+        Platform.Windows => Roots {
+            state: host.program_data,
+            logs: host.program_data,
+            cache: host.program_data,
+            sep: "\\",
+            logs_leaf: "\\logs",
+        },
+    }
+}
+
+// `xdg` when set, else `home + rest`, else "".
+fn or_home(alloc: Allocator, xdg: []u8, home: []u8, rest: []u8) []u8 {
+    if xdg.len > 0 { xdg } else { joined(alloc, home, rest) }
+}
+
+// `root/name/instance` + `leaf` (with `sep`), or None when `root` is unset.
+fn under(alloc: Allocator, root: []u8, sep: []u8, name: []u8, instance: []u8, leaf: []u8) ?[]u8 {
+    if root.len == 0 { return None }
+    var list = List(u8).init(alloc)
+    for part in [root, sep, name, sep, instance, leaf] {
+        if list.extend_from_slice(part) is Err(_) {
+            list.deinit()
+            return None
+        }
+    }
+    Some(leaked(list))
+}
+
+// `a + b`, or "" when `a` is unset or memory is short.
+fn joined(alloc: Allocator, a: []u8, b: []u8) []u8 {
+    if a.len == 0 { return "" }
+    var list = List(u8).init(alloc)
+    if list.extend_from_slice(a) is Err(_) or list.extend_from_slice(b) is Err(_) {
+        list.deinit()
+        return ""
+    }
+    leaked(list)
+}
+
+// The text of `list`, left in its allocator (an arena frees it).
+fn leaked(list: List(u8)) []u8 {
+    let view = list.as_slice()
+    let (ptr, len) = (view.ptr, view.len)
+    // SAFETY: the block is never freed through `list` again: it lives until
+    // the caller's arena is freed.
+    unsafe {
+        mem.leak(List(u8), list)
+        mem.from_raw_parts(u8, ptr, len)
+    }
+}
+
+// The first entry of a systemd `:`-separated directory list; None when unset.
+fn first_entry(list: []u8) ?[]u8 {
+    let entry = match mem.index_of(list, b':') {
+        Some(i) => list.slice(0, i) ?? list,
+        None => list,
+    }
+    if entry.len == 0 { None } else { Some(entry) }
+}
+
+// A host with nothing set: tests set what they need.
+fn bare_host() Host {
+    Host {
+        state_directory: "",
+        logs_directory: "",
+        cache_directory: "",
+        xdg_state_home: "",
+        xdg_cache_home: "",
+        home: "",
+        program_data: "",
+        is_root: false,
+    }
+}
+
+test "systemd's directories win, the first entry of a list" {
+    defer var arena = heap.Arena.init(heap.page())?
+    var host = bare_host()
+    host.state_directory = "/var/lib/tuff/a:/var/lib/tuff/old"
+    host.logs_directory = "/var/log/tuff/a"
+    host.home = "/home/u"
+    let d = dirs_on(Platform.Linux, &host, arena.allocator(), "tuff", Some("a"))
+    testing.expect_eq([]u8, "/var/lib/tuff/a", d.state ?? "")?
+    testing.expect_eq([]u8, "/var/log/tuff/a", d.logs ?? "")?
+    testing.expect_eq([]u8, "/home/u/.cache/tuff/a", d.cache ?? "")?
+}
+
+test "a plain run outside systemd has no directories" {
+    defer var arena = heap.Arena.init(heap.page())?
+    var host = bare_host()
+    host.home = "/home/u"
+    for platform in [Platform.Linux, Platform.MacOs, Platform.Windows] {
+        let d = dirs_on(platform, &host, arena.allocator(), "tuff", None)
+        testing.expect(d.state is None and d.logs is None and d.cache is None)?
+    }
+}
+
+test "a Linux instance uses XDG, else ~/.local/state, and has no log root" {
+    defer var arena = heap.Arena.init(heap.page())?
+    var host = bare_host()
+    host.home = "/home/u"
+    let d = dirs_on(Platform.Linux, &host, arena.allocator(), "tuff", Some("eu"))
+    testing.expect_eq([]u8, "/home/u/.local/state/tuff/eu", d.state ?? "")?
+    testing.expect(d.logs is None)?
+    host.xdg_state_home = "/x/state"
+    host.xdg_cache_home = "/x/cache"
+    let x = dirs_on(Platform.Linux, &host, arena.allocator(), "tuff", Some("eu"))
+    testing.expect_eq([]u8, "/x/state/tuff/eu", x.state ?? "")?
+    testing.expect_eq([]u8, "/x/cache/tuff/eu", x.cache ?? "")?
+    let none = dirs_on(Platform.Linux, &bare_host(), arena.allocator(), "tuff", Some("eu"))
+    testing.expect(none.state is None and none.cache is None)?
+}
+
+test "a macOS instance uses ~/Library, or /Library as root" {
+    defer var arena = heap.Arena.init(heap.page())?
+    var host = bare_host()
+    host.home = "/Users/u"
+    let d = dirs_on(Platform.MacOs, &host, arena.allocator(), "tuff", Some("eu"))
+    testing.expect_eq([]u8, "/Users/u/Library/Application Support/tuff/eu", d.state ?? "")?
+    testing.expect_eq([]u8, "/Users/u/Library/Logs/tuff/eu", d.logs ?? "")?
+    testing.expect_eq([]u8, "/Users/u/Library/Caches/tuff/eu", d.cache ?? "")?
+    host.is_root = true
+    let r = dirs_on(Platform.MacOs, &host, arena.allocator(), "tuff", Some("eu"))
+    testing.expect_eq([]u8, "/Library/Application Support/tuff/eu", r.state ?? "")?
+    testing.expect_eq([]u8, "/Library/Logs/tuff/eu", r.logs ?? "")?
+}
+
+test "a Windows instance lives under %ProgramData%" {
+    defer var arena = heap.Arena.init(heap.page())?
+    var host = bare_host()
+    host.program_data = "C:\\ProgramData"
+    let d = dirs_on(Platform.Windows, &host, arena.allocator(), "tuff", Some("eu"))
+    testing.expect_eq([]u8, "C:\\ProgramData\\tuff\\eu", d.state ?? "")?
+    testing.expect_eq([]u8, "C:\\ProgramData\\tuff\\eu\\logs", d.logs ?? "")?
 }
