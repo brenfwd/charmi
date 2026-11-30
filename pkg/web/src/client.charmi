@@ -1,4 +1,4 @@
-// web.client: the browser side of std.web.push, written once.
+// web.client: the browser side of std.web.push and web.socket, written once.
 //
 // * `PUSH_JS` is plain JavaScript defining `webPush` (`state`, `enable`, `disable`, `installHint`).  `/_web/client.js`
 //   embeds it as `window.charmi.push` (web.spa apps).
@@ -7,9 +7,11 @@
 //       const CLIENT = web.CLIENT_TS
 //       web.write_client(&env, "web/src/lib/charmi.ts")?          // behind `--emit-ts`, as web.write_typescript
 //
-//   `import { live, push, type PushState } from "./lib/charmi"`.  Test that it is current with
+//   `import { live, push, connect, type PushState } from "./lib/charmi"`.  Test that it is current with
 //   `testing.expect(web.CLIENT_TS == @embed_file("../web/src/lib/charmi.ts"))?`.
 // * `CLIENT_DTS` declares `window.charmi` for `web.typescript` output.
+//
+// * `SOCKET_JS` defines `webConnect`, a typed web.socket client (`window.charmi.connect`, the module's `connect`).
 //
 // The server side is `web.Push(A).routes(prefix, ..)`: `GET {prefix}/key`, `POST` and `DELETE {prefix}/subscribe`,
 // `POST {prefix}/status` (whether this browser's endpoint is the caller's: what `state()` asks).
@@ -113,9 +115,121 @@ pub const PUSH_JS: []u8 =
     \\  };
     \\
 
+/// The socket API's types (`connect`, a `CharmiSocket`): `web.socket_typescript` declares each socket's pair.
+pub const SOCKET_TYPES: []u8 =
+    \\/** How a socket closed: the code and reason the server or browser gave, and whether `connect` dials again. */
+    \\export interface SocketClose { code: number; reason: string; reconnecting: boolean; }
+    \\
+    \\export interface SocketOptions {
+    \\  /** Subprotocols to offer (the server's `SocketOptions.protocols`). */
+    \\  protocols?: string[];
+    \\  /** Dial again after a dropped connection (default true); never after a close the server or page meant. */
+    \\  reconnect?: boolean;
+    \\  /** The longest wait between attempts, in ms (default 30000); waits double from 250 ms, with jitter. */
+    \\  maxDelay?: number;
+    \\}
+    \\
+    \\/** A web.socket's messages: what the page sends (the server's `In`) and receives (`Out`). */
+    \\export interface SocketPair { send: unknown; recv: unknown; }
+    \\
+    \\/** A typed web.socket: `for await (const m of s)` reads, `s.send(m)` writes; the loop ends with the socket. */
+    \\export interface CharmiSocket<Send, Recv> extends AsyncIterable<Recv> {
+    \\  /** Sends one message (kept until the socket is open, also across a reconnect). */
+    \\  send(message: Send): void;
+    \\  /** Closes for good (1000 by default); the loop then ends. */
+    \\  close(code?: number, reason?: string): void;
+    \\  readonly open: boolean;
+    \\  /** The subprotocol the server chose ("" when none). */
+    \\  readonly protocol: string;
+    \\  onopen: (() => void) | null;
+    \\  onclose: ((close: SocketClose) => void) | null;
+    \\}
+    \\
+
+/// The socket API: JavaScript that defines `webConnect`.
+pub const SOCKET_JS: []u8 =
+    \\  // charmi.connect: a web.socket of JSON messages, read by async iteration.  A dropped connection is dialled again
+    \\  // with backoff; a close the server or the page meant (1000, a refused message, an app code 4000-4999) ends it.
+    \\  const FINAL_CLOSES = [1000, 1003, 1007, 1008, 1009];
+    \\  const webConnect = (url, options = {}) => {
+    \\    const target = new URL(url, location.href);
+    \\    if (target.protocol === "http:") target.protocol = "ws:";
+    \\    if (target.protocol === "https:") target.protocol = "wss:";
+    \\    const maxDelay = options.maxDelay ?? 30000;
+    \\    const inbox = [], waiters = [], outbox = [];
+    \\    let ws = null, ended = false, finished = false, attempt = 0;
+    \\    const item = (m) => (m === undefined ? { value: undefined, done: true } : { value: m, done: false });
+    \\    const deliver = (m) => {
+    \\      const w = waiters.shift();
+    \\      if (w) w(item(m)); else inbox.push(m);
+    \\    };
+    \\    const finish = () => {
+    \\      if (finished) return;
+    \\      finished = true;
+    \\      ended = true;
+    \\      deliver(undefined);
+    \\      for (const w of waiters.splice(0)) w(item(undefined));
+    \\    };
+    \\    const sock = {
+    \\      onopen: null,
+    \\      onclose: null,
+    \\      get open() { return ws !== null && ws.readyState === 1; },
+    \\      get protocol() { return ws ? ws.protocol : ""; },
+    \\      send(message) {
+    \\        if (ended) throw new Error("charmi.connect: the socket is closed");
+    \\        const text = JSON.stringify(message);
+    \\        if (sock.open) ws.send(text); else outbox.push(text);
+    \\      },
+    \\      close(code = 1000, reason = "") {
+    \\        ended = true;
+    \\        if (ws && ws.readyState <= 1) ws.close(code, reason); else finish();
+    \\      },
+    \\      [Symbol.asyncIterator]() {
+    \\        return {
+    \\          next: () => {
+    \\            if (inbox.length) return Promise.resolve(item(inbox.shift()));
+    \\            if (finished) return Promise.resolve(item(undefined));
+    \\            return new Promise((r) => waiters.push(r));
+    \\          },
+    \\          return: () => { sock.close(); return Promise.resolve(item(undefined)); },
+    \\        };
+    \\      },
+    \\    };
+    \\    const dial = () => {
+    \\      const s = new WebSocket(target.href, options.protocols ?? []);
+    \\      ws = s;
+    \\      s.onopen = () => {
+    \\        attempt = 0;
+    \\        for (const text of outbox.splice(0)) s.send(text);
+    \\        if (sock.onopen) sock.onopen();
+    \\      };
+    \\      s.onmessage = (e) => { if (typeof e.data === "string") deliver(JSON.parse(e.data)); };
+    \\      s.onclose = (e) => {
+    \\        const again = options.reconnect !== false && !ended && !FINAL_CLOSES.includes(e.code) && e.code < 4000;
+    \\        if (sock.onclose) sock.onclose({ code: e.code, reason: e.reason, reconnecting: again });
+    \\        if (!again) return finish();
+    \\        const wait = Math.min(maxDelay, 250 * 2 ** attempt++);
+    \\        setTimeout(dial, wait / 2 + Math.random() * (wait / 2));
+    \\      };
+    \\    };
+    \\    dial();
+    \\    return sock;
+    \\  };
+    \\
+
+/// The module's `connect`.
+pub const CONNECT_TS: []u8 =
+    \\
+    \\/** Opens a web.socket (`url` may be relative: "/ws/lobby"): `const s = connect<Room>("/ws/lobby")`, then
+    \\ *  `s.send({...})` and `for await (const m of s)`.  `Room` is the pair `web.socket_typescript` declared. */
+    \\export function connect<P extends SocketPair>(url: string, options?: SocketOptions): CharmiSocket<P["send"], P["recv"]> {
+    \\  return webConnect(url, options);
+    \\}
+    \\
+
 /// `window.charmi` for web.spa apps (appended to `web.typescript` output).
 pub const CLIENT_DTS: []u8 = text.concat(
-    text.concat("\n", PUSH_TYPES),
+    text.concat(text.concat("\n", PUSH_TYPES), text.concat("\n", SOCKET_TYPES)),
     \\export interface Charmi {
     \\  /** The server's build id, once known. */
     \\  readonly build: string | null;
@@ -123,6 +237,8 @@ pub const CLIENT_DTS: []u8 = text.concat(
     \\  beforeReload: (() => void) | null;
     \\  live<T = unknown>(url: string, onMessage: (message: T) => void, onResync?: () => void): EventSource;
     \\  push: CharmiPush;
+    \\  /** Opens a web.socket: `charmi.connect<Room>("/ws/lobby")` (see `connect` in web.CLIENT_TS). */
+    \\  connect<P extends SocketPair>(url: string, options?: SocketOptions): CharmiSocket<P["send"], P["recv"]>;
     \\  /** A new worker is waiting (web.Update.Prompt). */
     \\  readonly updateReady: boolean;
     \\  /** Activates the waiting worker (web.Update.Prompt); the page reloads once it controls.  False: none waiting. */
@@ -167,9 +283,9 @@ pub const CLIENT_TS: []u8 = text.concat(
             CLIENT_HEADER,
             "// @ts-nocheck: the implementation is the JavaScript of /_web/client.js; the types below are the API.\n\n",
         ),
-        text.concat(PUSH_TYPES, PUSH_JS),
+        text.concat(text.concat(PUSH_TYPES, SOCKET_TYPES), text.concat(PUSH_JS, SOCKET_JS)),
     ),
-    text.concat(LIVE_TS, "\nexport const push: CharmiPush = webPush;\n"),
+    text.concat(text.concat(LIVE_TS, CONNECT_TS), "\nexport const push: CharmiPush = webPush;\n"),
 )
 
 test "the TypeScript module and the client snippet share one implementation" {
@@ -201,4 +317,8 @@ test "state() asks the server's status route about this browser's endpoint, and 
             )
             .is_some(),
     )?
+}
+
+test "pkg/web/web/charmi.ts is CLIENT_TS (the module web/socket.test.ts runs under bun)" {
+    testing.expect(CLIENT_TS == @embed_file("../web/charmi.ts"))?
 }

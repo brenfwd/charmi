@@ -14,6 +14,34 @@ export interface CharmiPush {
   /** "Share, Add to Home Screen" text on iOS/iPadOS Safari outside a Home Screen app; null elsewhere. */
   installHint(): string | null;
 }
+
+/** How a socket closed: the code and reason the server or browser gave, and whether `connect` dials again. */
+export interface SocketClose { code: number; reason: string; reconnecting: boolean; }
+
+export interface SocketOptions {
+  /** Subprotocols to offer (the server's `SocketOptions.protocols`). */
+  protocols?: string[];
+  /** Dial again after a dropped connection (default true); never after a close the server or page meant. */
+  reconnect?: boolean;
+  /** The longest wait between attempts, in ms (default 30000); waits double from 250 ms, with jitter. */
+  maxDelay?: number;
+}
+
+/** A web.socket's messages: what the page sends (the server's `In`) and receives (`Out`). */
+export interface SocketPair { send: unknown; recv: unknown; }
+
+/** A typed web.socket: `for await (const m of s)` reads, `s.send(m)` writes; the loop ends with the socket. */
+export interface CharmiSocket<Send, Recv> extends AsyncIterable<Recv> {
+  /** Sends one message (kept until the socket is open, also across a reconnect). */
+  send(message: Send): void;
+  /** Closes for good (1000 by default); the loop then ends. */
+  close(code?: number, reason?: string): void;
+  readonly open: boolean;
+  /** The subprotocol the server chose ("" when none). */
+  readonly protocol: string;
+  onopen: (() => void) | null;
+  onclose: ((close: SocketClose) => void) | null;
+}
 export interface Charmi {
   /** The server's build id, once known. */
   readonly build: string | null;
@@ -21,9 +49,23 @@ export interface Charmi {
   beforeReload: (() => void) | null;
   live<T = unknown>(url: string, onMessage: (message: T) => void, onResync?: () => void): EventSource;
   push: CharmiPush;
+  /** Opens a web.socket: `charmi.connect<Room>("/ws/lobby")` (see `connect` in web.CLIENT_TS). */
+  connect<P extends SocketPair>(url: string, options?: SocketOptions): CharmiSocket<P["send"], P["recv"]>;
+  /** A new worker is waiting (web.Update.Prompt). */
+  readonly updateReady: boolean;
+  /** Activates the waiting worker (web.Update.Prompt); the page reloads once it controls.  False: none waiting. */
+  update(): Promise<boolean>;
+  /** Shows the install prompt kept when a `charmi:install-ready` listener called `preventDefault()`. */
+  install(): Promise<"accepted" | "dismissed" | "unavailable">;
 }
 
 declare global {
+  interface WindowEventMap {
+    /** web.Update.Prompt: a new version is installed and waiting; call `charmi.update()` to switch. */
+    "charmi:update-ready": CustomEvent;
+    /** The app can be installed; `preventDefault()` it to show your own button and call `charmi.install()`. */
+    "charmi:install-ready": CustomEvent;
+  }
   interface Window { charmi: Charmi; }
   const charmi: Charmi;
 }
