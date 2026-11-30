@@ -361,7 +361,7 @@ class DebTest(PackageCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Skipping the .deb of aarch64-macos", r.stderr)
         self.assertEqual(sorted(os.listdir(os.path.join(root, "target/package"))),
-                         ["SHA256SUMS", "greet-1.2.0-aarch64-macos.tar.gz", "greet-1.2.0-aarch64-macos.tar.gz.sha256",
+                         ["SHA256SUMS", "SHA256SUMS.unsigned", "greet-1.2.0-aarch64-macos.tar.gz", "greet-1.2.0-aarch64-macos.tar.gz.sha256",
                           "work"])
 
     def test_unknown_and_planned_formats_have_help(self) -> None:
@@ -370,10 +370,10 @@ class DebTest(PackageCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error: unknown package format `debian`", r.stderr)
         self.assertIn("help: did you mean `deb`?", r.stderr)
-        root = self.project("zip", MANIFEST + '[package.dist]\nformats = ["zip"]\n')
+        root = self.project("zip", MANIFEST + '[package.dist]\nformats = ["tar.zst"]\n')
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("the package format `zip` is not written yet", r.stderr)
+        self.assertIn("the package format `tar.zst` is not written yet", r.stderr)
         self.assertFalse(os.path.exists(self.archive(root)), "nothing is built before the formats are known")
 
     def test_a_real_build_packages_and_runs(self) -> None:
