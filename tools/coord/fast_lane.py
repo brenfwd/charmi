@@ -50,7 +50,7 @@ def is_ancestor(worktree: str, commit: str, of: str) -> bool:
 
 
 def run_pass(worktree: str, steps, main: str) -> int:
-    """One pass: master-ci's newest verdict, the held lanes whose branch moved, then every pending fast lane.
+    """One pass: master-ci's newest verdict, the held lanes whose branch moved (again before each land), then every pending fast lane.
     The number of lanes landed."""
     if not qr.fetch_or_log(worktree):
         return 0
@@ -62,6 +62,7 @@ def run_pass(worktree: str, steps, main: str) -> int:
     landed = 0
     for entry in lanes:
         qr.fetch_or_log(worktree)
+        qr.release_moved(worktree)  # a land takes minutes: a held lane whose branch moved meanwhile need not wait for the next pass
         landed += land(worktree, steps, entry, main)
     return landed + (qr.PRECHECK and precheck_one(worktree, steps))
 
