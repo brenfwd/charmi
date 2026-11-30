@@ -491,14 +491,14 @@ overview = "docs/overview.md"      # tailscale(7); default: the root module's do
 - **Discovery.**  With no `[[bin]]`, a package is one program named after it (today's behaviour).  Files under
   `src/bin/*.charmi` with a `main` are programs named by their stems, as Cargo does; `[[bin]]` names or overrides them.
   `charmi build`, `run`, `test` take `--bin NAME` (one) or `--bins` (all); `run` with several and no `--bin` is error
-  `X0101`, listing them.
+  `K0006` (the proposal's `X0101` was taken), listing them.
 - **Man pages.**  Each program gets its own `NAME(1)` from its own CLI struct (`build.program_name()` in 12o-1's
   `emit`).  The package gets one shared page, `PACKAGE(7)`, from `overview` (Markdown) or the root module's doc
   comment: what the parts are and how they fit.  Every page's SEE ALSO lists its siblings and the overview, and
   `NAME.toml(5)` for each settings file.
 - **Shared settings.**  Two programs that parse the same `@cli.app` struct share one file (`etc/PACKAGE/FILE.toml`,
   written once).  Programs with their own structs get their own files; two different structs claiming one file name
-  is error `P014` at the second `@cli.app(file = ..)`.
+  is refused by `charmi package` (the proposal's `P014`: the packager sees each program's artifacts, not one compile).
 - **Services.**  `service` on a `[[bin]]` entry (same keys as `[package.service]`, which stays as the shorthand for a
   one-program package) gives that program a unit, `NAME.service`.  A daemon and its client are the common shape: the
   unit is the daemon's, the client only gets completions.  `after = ["other-bin"]` orders units in one package.

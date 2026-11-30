@@ -34,6 +34,7 @@ import tools.packagebrew
 import tools.packageinclude
 import tools.packagemeta
 import tools.packageplan
+import tools.packageprograms
 import tools.packager
 import tools.packagesign
 import tools.packagestage.ABOUT_FILE
@@ -267,9 +268,24 @@ fn stage_files(
     tgt: []u8,
     st: &mut packager.Staging,
     art_dir: []u8,
+    work: []u8,
     ends: &mut List(usize),
 ) Abort!u8 {
-    var staged = stage_tree(env, st, art_dir, "", not run.completions)?
+    let merged = run.prebuilt.len == 0 and multi_program(run)
+    if merged {
+        let status = packageprograms.stage_artifacts(
+            env,
+            run.manifest,
+            run.bins,
+            run.dist_name,
+            run.meta.description.as_slice(),
+            work,
+            not run.completions,
+            st,
+        )?
+        if status != 0 { return Ok(status) }
+    }
+    var staged = merged or stage_tree(env, st, art_dir, "", not run.completions)?
     ends.push(st.items.len())?
     staged = staged and
         run.bins.stage_services(
@@ -510,16 +526,11 @@ fn collect_env(env: &Env, vars: &mut List(u8), ends: &mut List(usize)) Abort!voi
     Ok()
 }
 
+/// Whether the package has several programs (or names its one in `[[bin]]`): each is built with `--bin NAME`.
+fn multi_program(run: &Run) bool { run.bins.explicit or run.bins.count() > 1 }
+
 fn make_binary(env: &Env, run: &Run, tgt: []u8, program: []u8, path: []u8, art: []u8) Abort!bool {
     if run.prebuilt.len > 0 { return copy_prebuilt(env, run, program, path) }
-    if run.bins.explicit {
-        let _ = pkgcmd.refuse(
-            env,
-            "building the programs of a `[[bin]]` package is not written yet (`charmi build --bin`)",
-            "build each program, then pass `--prebuilt NAME=FILE` once per program",
-        )
-        return Ok(false)
-    }
     let exe = match env.current_exe(env.allocator()) {
         Ok(e) => e,
         Err(_) => {
@@ -541,6 +552,10 @@ fn make_binary(env: &Env, run: &Run, tgt: []u8, program: []u8, path: []u8, art: 
         "-o",
         path,
     ] { argv.push(arg)? }
+    if multi_program(run) {
+        argv.push("--bin")?
+        argv.push(program)?
+    }
     if run.strip and is_linux(tgt) {
         argv.push("--link-arg")?
         argv.push("-Wl,--strip-all")?
@@ -584,11 +599,18 @@ fn stage_target(
     defer var art_dir = List(u8).init(alloc)
     if run.prebuilt.len > 0 {
         artifacts_dir(env, triple_of(tgt), &mut art_dir)?
+    } else if multi_program(run) {
+        // the primary program's artifacts stand for the package (its about.txt, ...)
+        packageprograms.art_dir_of(
+            work.as_slice(),
+            run.bins.name_at(run.bins.primary),
+            &mut art_dir,
+        )?
     } else {
         join(&mut art_dir, work.as_slice(), "/artifacts", "")?
     }
     defer var programs = List([]u8).init(alloc)
-    run.bins.list(&mut programs)?
+    packageprograms.build_order(run.bins, &mut programs)?
     for program in programs.iter() {
         let staged = stage_program(
             env,
@@ -602,7 +624,7 @@ fn stage_target(
         if staged != 0 { return Ok(staged) }
     }
     ends.push(st.items.len())?
-    let files_st = stage_files(env, run, tgt, st, art_dir.as_slice(), ends)?
+    let files_st = stage_files(env, run, tgt, st, art_dir.as_slice(), work.as_slice(), ends)?
     if files_st != 0 { return Ok(files_st) }
     let links_st = stage_links(env, run, tgt, st)?
     if links_st != 0 { return Ok(links_st) }
@@ -633,7 +655,15 @@ fn stage_program(
     defer var path = List(u8).init(alloc)
     join(&mut path, work, "/", program)?
     pkgcmd.status(env, "Building", tgt)
-    if not make_binary(env, run, tgt, program, path.as_slice(), art_dir)? { return Ok(1) }
+    defer var own_art = List(u8).init(alloc)
+    if multi_program(run) and run.prebuilt.len == 0 {
+        packageprograms.art_dir_of(work, program, &mut own_art)?
+    } else {
+        own_art.extend_from_slice(art_dir)?
+    }
+    if not make_binary(env, run, tgt, program, path.as_slice(), own_art.as_slice())? {
+        return Ok(1)
+    }
     let hooked = run_hook(env, run, tgt, "post-link", "binary", path.as_slice())?
     if hooked != 0 { return Ok(hooked) }
     defer let bin = read_bytes(env, path.as_slice())
@@ -1393,6 +1423,7 @@ fn package_main(env: &Env, argv: [][]u8) Abort!u8 {
     if format_bad != 0 { return Ok(format_bad) }
     defer var bins = packagebins.Bins.init(alloc)
     if not load_bins(env, manifest.as_slice(), meta.name.as_slice(), &mut bins)? { return Ok(1) }
+    packageprograms.discover(env, manifest.as_slice(), meta.name.as_slice(), &mut bins)?
     let run = run_of(env, &opts, manifest.as_slice(), &meta, formats, &bins)?
     defer var archives = List(u8).init(alloc)
     defer var oci_settings = ocicmd.Settings.init(alloc)

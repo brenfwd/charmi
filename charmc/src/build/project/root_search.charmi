@@ -1,10 +1,14 @@
 import build.deps
 import build.deps.dep_graph
 import build.inputs
+import build.inputs.ReadResult
+import build.project.BinSpec
 import build.project.MANIFEST_NAME
 import build.project.Manifest
 import build.project.Seg
 import build.project.TESTS_DIR
+import build.project.bins
+import build.project.is_module_path
 import build.project.manifest_read.byte
 import build.project.manifest_read.key_span
 import build.project.manifest_read.line_span
@@ -512,9 +516,17 @@ pub fn search_path_with_deps(
 pub fn entry_module_file(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!(bool, Text) {
     let mi = sp.manifest ?? return Ok((false, ds.text("no `charmi.toml` here")?))
     let (main, mpath) = match sp.manifests.get(mi as usize) {
-        Some(m) => (m.main, m.path),
+        Some(m) => (chosen_main(env, ds, sp, m)? ?? return unknown_program(ds, sp), m.path),
         None => return Err(Abort.Internal),
     }
+    entry_of_main(env, ds, sp, main, mpath)
+}
+
+// The entry file of module `main` (named in the manifest `mpath`), or the error message.
+fn entry_of_main(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, main: Text, mpath: Text) Abort!(
+    bool,
+    Text,
+) {
     errdefer var segs = List(Text).init(ds.alloc())
     if not main_segs(ds, main, &mut segs)? {
         segs.deinit()
@@ -536,6 +548,133 @@ pub fn entry_module_file(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort
     tried.deinit()
     dirs.deinit()
     out
+}
+
+// The package's program name when no `[[bin]]` names one: `[package] name`.
+fn package_program(ds: &Diagnostics, m: &Manifest) []u8 {
+    match m.name {
+        Some(n) => ds.get_text(n),
+        None => "main",
+    }
+}
+
+// The primary program of a package with `[[bin]]` entries: the one named like the package, else the first.
+fn primary_bin(ds: &Diagnostics, m: &Manifest) ?BinSpec {
+    if bins.find_bin(ds, m, package_program(ds, m)) is Some(b) { return Some(b) }
+    if m.bins.get(0) is Some(b) { return Some(*b) }
+    None
+}
+
+// The directory of the package's own source root (`src`), whose `bin/` holds the discovered programs.
+fn own_root_dir(sp: &SearchPath) ?Text {
+    for r in sp.roots.as_slice() {
+        if is_kind(r.kind, RootKind.Package) { return Some(r.dir) }
+    }
+    None
+}
+
+// The module of the discovered program `name` (`src/bin/NAME.charmi` defining a `main`), else None.
+fn discovered_main(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, name: Text) Abort!?Text {
+    let dir = own_root_dir(sp) ?? return Ok(None)
+    defer var path = List(u8).init(ds.alloc())
+    put(&mut path, ds.get_text(dir))?
+    put(&mut path, "/")?
+    put(&mut path, bins.BIN_DIR)?
+    put(&mut path, "/")?
+    put(&mut path, ds.get_text(name))?
+    put(&mut path, ".charmi")?
+    let src = match inputs.read_text(env, ds, path.as_slice())? {
+        ReadResult.Text(t) => t,
+        ReadResult.Error(_) => return Ok(None),
+    }
+    if not bins.defines_main(ds.get_text(src)) { return Ok(None) }
+    let m = ds.mark()
+    ds.push(bins.BIN_DIR)?
+    ds.push(".")?
+    ds.push_text(name)?
+    Ok(Some(ds.since(m)))
+}
+
+// The entry module of the program chosen with `--bin` (None: it names no program), else the package's primary one.
+fn chosen_main(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, m: &Manifest) Abort!?Text {
+    let chosen = match sp.bin {
+        Some(n) => n,
+        None => {
+            if primary_bin(ds, m) is Some(b) { return Ok(Some(bins.bin_main(ds, b)?)) }
+            return Ok(Some(m.main))
+        },
+    }
+    let name = ds.get_text(chosen)
+    if bins.find_bin(ds, m, name) is Some(b) { return Ok(Some(bins.bin_main(ds, b)?)) }
+    if m.bins.len() == 0 and name == package_program(ds, m) { return Ok(Some(m.main)) }
+    discovered_main(env, ds, sp, chosen)
+}
+
+// The error of `--bin NAME` naming no program: the message, with the program names.
+fn unknown_program(ds: &mut Diagnostics, sp: &SearchPath) Abort!(bool, Text) {
+    let name = sp.bin ?? return Err(Abort.Internal)
+    let m = ds.mark()
+    ds.push("the package has no program `")?
+    ds.push_text(name)?
+    ds.push("`")?
+    Ok((false, ds.since(m)))
+}
+
+/// The package's programs into `out`: its `[[bin]]` names, or the one named like the package when its entry
+/// module exists, then the files of `src/bin/` that define a `main`, by name.
+pub fn program_names(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    out: &mut List(Text),
+) Abort!void {
+    let mi = sp.manifest ?? return Ok()
+    let m = sp.manifests.get(mi as usize) ?? return Err(Abort.Internal)
+    for b in m.bins.as_slice() { out.push(b.name)? }
+    if m.bins.len() == 0 {
+        let (found, _) = entry_of_main(env, ds, sp, m.main, m.path)?
+        let t = match m.name {
+            Some(n) => n,
+            None => ds.text("main")?,
+        }
+        if found { out.push(t)? }
+    }
+    let dir = own_root_dir(sp) ?? return Ok()
+    defer var path = List(u8).init(ds.alloc())
+    put(&mut path, ds.get_text(dir))?
+    put(&mut path, "/")?
+    put(&mut path, bins.BIN_DIR)?
+    defer var names = List(u8).init(ds.alloc())
+    if not inputs.names_now(env, path.as_slice(), &mut names) { return Ok() }
+    defer var stems = List(Text).init(ds.alloc())
+    for n in str.split(names.as_slice(), 0) {
+        if not mem.ends_with(n, ".charmi") { continue }
+        let stem = n.slice(0, n.len -% 7) ?? continue
+        if not is_module_path(stem) or has_text(ds, out, stem) { continue }
+        let t = ds.text(stem)?
+        if discovered_main(env, ds, sp, t)? is None { continue }
+        let at = sorted_at(ds, &stems, stem)
+        if stems.insert(at, t).is_err() { return Err(Abort.Internal) }
+    }
+    for s in stems.as_slice() { out.push(s)? }
+    Ok()
+}
+
+fn has_text(ds: &Diagnostics, l: &List(Text), s: []u8) bool {
+    for t in l.as_slice() {
+        if ds.get_text(t) == s { return true }
+    }
+    false
+}
+
+// Where `s` goes in `l`, which is in byte order.
+fn sorted_at(ds: &Diagnostics, l: &List(Text), s: []u8) usize {
+    var k: usize = 0
+    for t in l.as_slice() {
+        if mem.compare(u8, ds.get_text(t), s) != mem.Order.Less { break }
+        k +%= 1
+    }
+    k
 }
 
 /// Whether `path` is the program's entry point, so its `main` is checked
@@ -610,6 +749,11 @@ pub fn entry_module_help(ds: &mut Diagnostics, sp: &SearchPath) Abort!Text {
             first_root = Some(r.dir)
             break
         }
+    }
+    if sp.bin is Some(_) {
+        return ds.text(
+            "create `src/bin/NAME.charmi` with a `main`, or name the entry module with `main = \"app.daemon\"` in the program's `[[bin]]` entry",
+        )
     }
     let rd = first_root ?? return ds.text("set `main` in `[package]` to a module path")
     if not ok {
