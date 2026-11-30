@@ -46,6 +46,16 @@ pub const CLOSE_BAD_DATA: u16 = 1007
 pub const CLOSE_POLICY: u16 = 1008
 pub const CLOSE_TOO_BIG: u16 = 1009
 
+// The largest control frame payload (a close frame's code and reason).
+const MAX_CONTROL: usize = 125
+
+// The longest prefix of `reason` that fits a close frame after its code, cut at a UTF-8 character boundary.
+fn close_reason_prefix(reason: []u8) []u8 {
+    var n = reason.len.min(MAX_CONTROL - 2)
+    while n > 0 and n < reason.len and (reason[n] & 0xc0) == 0x80 { n -= 1 }
+    reason.slice(0, n) ?? ""
+}
+
 /// The largest frame payload read at all (1 MiB); `max_message` caps a whole message below it.
 pub const MAX_FRAME: usize = 1048576
 
@@ -441,6 +451,13 @@ pub const Session = struct {
         server_frame(&mut self.out, OP_PING, payload.slice(0, payload.len.min(125)) ?? "")
     }
 
+    /// As `close`, with a reason the peer is shown (RFC 6455 section 7.4; UTF-8, cut to the 123 bytes that fit a
+    /// control frame, at a character boundary).
+    pub fn close_with(self: &mut Self, code: u16, reason: []u8) Error!void {
+        if self.phase == Phase.Closed { return Ok() }
+        self.send_close_with(code, reason)
+    }
+
     /// Queues a close frame with `code` (none for 1005) and ends the session.
     pub fn close(self: &mut Self, code: u16) Error!void {
         if self.phase == Phase.Closed { return Ok() }
@@ -647,13 +664,20 @@ pub const Session = struct {
     }
 
     // A close frame with `code` (none for 1005) and the end of the session.
-    fn send_close(self: &mut Self, code: u16) Error!void {
+    fn send_close(self: &mut Self, code: u16) Error!void { self.send_close_with(code, "") }
+
+    fn send_close_with(self: &mut Self, code: u16, reason: []u8) Error!void {
         self.flush_pong()?
         if code == CLOSE_NO_STATUS {
             server_frame(&mut self.out, OP_CLOSE, "")?
         } else {
-            let body: [_]u8 = [(code >> 8).truncate(u8), code.truncate(u8)]
-            server_frame(&mut self.out, OP_CLOSE, &body)?
+            var body: [MAX_CONTROL]u8 = [0u8] ** MAX_CONTROL
+            body[0] = (code >> 8).truncate(u8)
+            body[1] = code.truncate(u8)
+            let r = close_reason_prefix(reason)
+            let all: []mut u8 = &mut body
+            if all.slice_mut(2, MAX_CONTROL) is Some(dst) { let _ = mem.copy(u8, dst, r) }  // fits: at most 123 bytes
+            server_frame(&mut self.out, OP_CLOSE, body.slice(0, 2 + r.len) ?? "")?
         }
         self.close_code = code
         self.phase = Phase.Closed
@@ -1191,4 +1215,10 @@ test "fuzz: the frame decoder and the connection on mutated and cut input" (allo
     testing.expect(decoded > 1000)?
     testing.expect(closed > 500)?
     Ok()
+}
+
+test "a close reason is cut to fit a control frame, at a character boundary" {
+    testing.expect(close_reason_prefix("bye") == "bye")?
+    let long: [140]u8 = [0xc3u8, 0xa9] ** 70  // "é" 70 times: 140 bytes
+    testing.expect_eq(122, close_reason_prefix(&long).len)?
 }
