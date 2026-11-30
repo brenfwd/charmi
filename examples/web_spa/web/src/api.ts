@@ -21,9 +21,21 @@ export interface Charmi {
   beforeReload: (() => void) | null;
   live<T = unknown>(url: string, onMessage: (message: T) => void, onResync?: () => void): EventSource;
   push: CharmiPush;
+  /** A new worker is waiting (web.Update.Prompt). */
+  readonly updateReady: boolean;
+  /** Activates the waiting worker (web.Update.Prompt); the page reloads once it controls.  False: none waiting. */
+  update(): Promise<boolean>;
+  /** Shows the install prompt kept when a `charmi:install-ready` listener called `preventDefault()`. */
+  install(): Promise<"accepted" | "dismissed" | "unavailable">;
 }
 
 declare global {
+  interface WindowEventMap {
+    /** web.Update.Prompt: a new version is installed and waiting; call `charmi.update()` to switch. */
+    "charmi:update-ready": CustomEvent;
+    /** The app can be installed; `preventDefault()` it to show your own button and call `charmi.install()`. */
+    "charmi:install-ready": CustomEvent;
+  }
   interface Window { charmi: Charmi; }
   const charmi: Charmi;
 }
