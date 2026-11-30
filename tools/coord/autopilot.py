@@ -52,6 +52,7 @@ SMOKE_PROGRAM = """pub fn main(env: Env) !void {
     Ok()
 }
 """
+SKIP_FILE = "autopilot-skip.txt"  # under COORD_HOME: one branch per line, `# reason`
 QUEUE_DIRS = ("pending", "needs-author", "gated", "gating")  # under COORD_HOME/queue: a lane here is the runner's
 
 
@@ -92,13 +93,20 @@ def seed_skip_reason(green_sha: str, seed_base: str, *, descends: bool, moved_un
     return ""
 
 
+def superseded(name: str, branches: dict[str, str], unmerged: Callable[[str], bool]) -> bool:
+    """`x-phaseb` is superseded when a later sibling `x-phaseb-N` is already merged."""
+    prefix = f"{name}-"
+    return any(other.startswith(prefix) and other[len(prefix):].isdigit() and not unmerged(other) for other in branches)
+
+
 def phaseb_candidates(branches: dict[str, str], unmerged: Callable[[str], bool], queued: set[str],
-                      attempted: dict[str, str], seed_commit: str) -> list[str]:
-    """Branch names to try, sorted.  `branches`: name -> tip.  Skipped: merged ones, lanes the queue holds, and a
-    (tip, seed commit) pair already tried (a red one is retried only when the branch or the seed moves)."""
+                      attempted: dict[str, str], seed_commit: str, skip: frozenset[str] = frozenset()) -> list[str]:
+    """Branch names to try, sorted.  `branches`: name -> tip.  Skipped: the skip list, merged ones (all patches in
+    the trunk), ones whose later `-phaseb-N` sibling is merged, lanes the queue holds, and a (tip, seed commit)
+    pair already tried (a red one is retried only when the branch or the seed moves)."""
     out = []
     for name in sorted(branches):
-        if name in queued or not unmerged(name):
+        if name in skip or name in queued or not unmerged(name) or superseded(name, branches, unmerged):
             continue
         if attempted.get(name) == f"{branches[name]}@{seed_commit}":
             continue
@@ -270,6 +278,11 @@ def read_text(path: str) -> str:
         return ""
 
 
+def parse_skip(text: str) -> frozenset[str]:
+    lines = (line.split("#", 1)[0].strip() for line in text.splitlines())
+    return frozenset(line for line in lines if line)
+
+
 def seed_base(env: Env) -> str:
     txt = env.git("show", f"{ORIGIN_TRUNK}:{SEED_MANIFEST}").out
     for line in txt.splitlines():
@@ -372,7 +385,8 @@ def phaseb_pass(env: Env, state: dict) -> None:
     base = seed_base(env)
     attempted = state.setdefault("phaseb_attempted", {})
     branches = phaseb_branches(env)
-    todo = phaseb_candidates(branches, lambda n: unmerged(env, n), env.queue_lanes() | set(state.get("queued", {})), attempted, base)
+    todo = phaseb_candidates(branches, lambda n: unmerged(env, n), env.queue_lanes() | set(state.get("queued", {})), attempted, base,
+                              parse_skip(read_text(os.path.join(env.coord_home, SKIP_FILE))))
     for name in todo:
         key = f"{branches[name]}@{base}"
         if env.dry:

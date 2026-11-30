@@ -53,6 +53,16 @@ class DecisionTests(unittest.TestCase):
         out = ap.phaseb_candidates(branches, lambda n: n != "done-phaseb", {"held-phaseb"}, {"red-phaseb": "t5@S"}, "S")
         self.assertEqual(out, ["a-phaseb", "b-phaseb"])
 
+    def test_skip_list_and_superseded(self):
+        branches = {"a-phaseb": "t1", "a-phaseb-2": "t2", "b-phaseb": "t3", "det-phaseb": "t4", "c-phaseb-x": "t5"}
+        merged = {"a-phaseb-2"}
+        out = ap.phaseb_candidates(branches, lambda n: n not in merged, set(), {}, "S", frozenset({"det-phaseb"}))
+        self.assertEqual(out, ["b-phaseb", "c-phaseb-x"])
+
+    def test_parse_skip(self):
+        text = "# c\ndet-math-phaseb # musl\n\n  x-phaseb  \n"
+        self.assertEqual(ap.parse_skip(text), {"det-math-phaseb", "x-phaseb"})
+
     def test_red_branch_retried_when_seed_or_tip_moves(self):
         branches = {"red-phaseb": "t5"}
         self.assertEqual(ap.phaseb_candidates(branches, lambda n: True, set(), {"red-phaseb": "t5@S"}, "S2"), ["red-phaseb"])
