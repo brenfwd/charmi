@@ -248,6 +248,44 @@ The engine is `charmc/src/tools/fix/typed.charmi`; the driver is `charmc/src/lsp
 | `notes(&plan, &set, &mut out)` | the rolled-back sites, refused finds, a cycle or the pass limit |
 | `plan.stats` | the counted work (`fmt.fixpoint.Stats`, for the budget test) |
 
+### One-off migrations: `charmi fix` with an inline rule
+
+A change that breaks downstream code (a rename, a moved module) is migrated by a rule written inline and run once:
+nothing is checked in, and the changelog entry of the change gives each downstream app the rule to run.  The rule is
+typed and verified as above, `--diff` previews it, and `--rule -` reads the plugin from standard input (as `./x try`
+reads a program).  Copy-paste form; `on: .Code(..)` matches an expression, a type or an `import` line, `$t` is a
+hole, and a rule with no `fix`/`where` code needs no build:
+
+```
+charmi fix --rule - --diff <<'EOF'
+import std.syntax.Rule
+
+pub const rules = [
+    Rule { name: "import-inbox", on: .Code("import std.fiber.Inbox"), action: .Rewrite, message: "now std.sync.Channel", rewrite: "import std.sync.Channel" },
+    Rule { name: "import-inbox-rx", on: .Code("import std.fiber.InboxReceiver"), action: .Rewrite, message: "now std.sync.Receiver", rewrite: "import std.sync.Receiver" },
+    Rule { name: "import-inbox-tx", on: .Code("import std.fiber.InboxSender"), action: .Rewrite, message: "now std.sync.Sender", rewrite: "import std.sync.Sender" },
+    Rule { name: "inbox", on: .Code("Inbox($t)"), action: .Rewrite, message: "now Channel", rewrite: "Channel($t)" },
+    Rule { name: "inbox-rx", on: .Code("InboxReceiver($t)"), action: .Rewrite, message: "now Receiver", rewrite: "Receiver($t)" },
+    Rule { name: "inbox-tx", on: .Code("InboxSender($t)"), action: .Rewrite, message: "now Sender", rewrite: "Sender($t)" },
+]
+EOF
+```
+
+Drop `--diff` to write.  For one pattern, no plugin: `charmi fix -e 'InboxSender($t) => Sender($t)' --diff`.  The
+example is the `std.fiber.Inbox` to `std.sync.Channel` rename, run by `tests/lsp/test_fix_inline_rule.py`.
+
+### Migrating to a new charmc
+
+1. Commit or stash your work: `charmi fix` refuses a dirty tree unless `--allow-dirty`.
+2. Read the changelog entries between your charmc and the new one: a breaking change carries its inline rule (above).
+3. Run each rule with `--diff`, read it, then without `--diff`; a site that would not type-check is skipped and
+   listed: fix those by hand.
+4. `charmi fix` (no options): the compiler's machine-applicable fixes and the package's `[fmt] plugins` rewrites,
+   among them T0909 (`x?.f` on an option becomes `(x?).f`; a `Result` receiver is left alone).
+5. `charmi fmt --fix`: the built-in lints' fixes, then the formatter, over the whole file; a second run changes
+   nothing.  `charmc fmt --rule FILE|builtin:NAME --fix` takes one rule's fixes only (the file is still formatted).
+6. `charmi check` and `charmi test`; commit.
+
 ### Plugins from dependencies
 
 A package publishes plugins for its dependents in its own charmi.toml, and a dependent names them with `dep:`:
