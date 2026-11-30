@@ -1,8 +1,12 @@
 // End-to-end tests of web.sockets: a real server on 127.0.0.1 and raw-socket clients on the same scheduler, each
 // step waiting on the frame it expects (no timers): two clients in one room, a broadcast, a clean close, an
-// oversized frame and a foreign origin.
+// oversized frame, a full room and a foreign origin; then std.wire messages in binary frames beside a JSON client
+// in the same room, an unknown packet id and a malformed packet.  Each broadcast is encoded once per codec in its
+// room, counted by `Rooms.encodes`.
 
 import sockets
+import sockets.RoomError
+import sockets.RoomOptions
 import sockets.Rooms
 import sockets.Socket
 import sockets.SocketOptions
@@ -22,14 +26,35 @@ import std.wire
 
 const Note = struct { pub n: i64 }
 
-const App = struct { rooms: Rooms(Note, i64) }
+@wire.packet(1)
+pub const Add = struct { pub n: i64 }
+
+@wire.packet(2)
+pub const Total = struct { pub n: i64 }
+
+// std.wire messages: a page that offers `charmi.wire` gets binary frames, any other JSON.
+pub const Up = enum { Add(Add) }
+
+pub const Down = enum { Total(Total) }
+
+const App = struct { rooms: Rooms(Note, i64), wire_rooms: Rooms(Down, i64) }
 
 fn zero() i64 { 0 }
+
+// The app's close code for a full room.
+const CLOSE_FULL: u16 = 4001
 
 // Each client is told how many are in the room when anyone joins; a message adds its `n` to the room's total,
 // which goes to everyone.
 fn play(app: &App, req: &http.Request, sock: &mut Socket(Note, Note)) !void {
-    defer var seat = app.rooms.join(sock, req.param("room") ?? "lobby")?
+    defer var seat = match app.rooms.join(sock, req.param("room") ?? "lobby") {
+        Ok(s) => s,
+        Err(RoomError.Full) => {
+            sock.close_with(CLOSE_FULL, "room is full")
+            return Ok()
+        },
+        Err(e) => return Err(e),
+    }
     seat.broadcast(&Note { n: seat.members().truncate(i64) })?
     while seat.recv()? is Some(note) {
         let total = seat.with_state(fn |note| (sum) {
@@ -41,17 +66,32 @@ fn play(app: &App, req: &http.Request, sock: &mut Socket(Note, Note)) !void {
     Ok()
 }
 
+// `play` with std.wire messages.
+fn play_wire(app: &App, req: &http.Request, sock: &mut Socket(Up, Down)) !void {
+    defer var seat = app.wire_rooms.join(sock, req.param("room") ?? "lobby")?
+    seat.broadcast(&Down.Total(Total { n: seat.members().truncate(i64) }))?
+    while seat.recv()? is Some(Up.Add(add)) {
+        let total = seat.with_state(fn |add| (sum) {
+            *sum = *sum +% add.n
+            *sum
+        })
+        seat.broadcast(&Down.Total(Total { n: total }))?
+    }
+    Ok()
+}
+
 const SMALL = SocketOptions {
     max_message: 64,
     ping_every: SocketOptions.default().ping_every,
     origins: &[]
 }
 
-const ROUTES = (sockets.socket_with("/ws/{room}", play, SMALL),)
+const ROUTES = (sockets.socket_with("/ws/{room}", play, SMALL), sockets.socket("/wire/{room}", play_wire))
 
 fn deinit_app(app: App) void {
-    let App { rooms } = app
+    let App { rooms, wire_rooms } = app
     rooms.deinit()
+    wire_rooms.deinit()
 }
 
 const E2E_STACK: usize = 262144
@@ -80,10 +120,13 @@ const Client = struct {
     }
 
     // The response head's status line; the head is taken off the buffer.
-    fn status(self: &mut Self, out: &mut List(u8)) !void {
+    fn status(self: &mut Self, out: &mut List(u8)) !void { self.head(out, false) }
+
+    // The response head (`whole`) or its status line, taken off the buffer.
+    fn head(self: &mut Self, out: &mut List(u8), whole: bool) !void {
         loop {
             if mem.index_of_slice(self.buf.as_slice(), "\r\n\r\n") is Some(end) {
-                let line_end = mem.index_of(self.buf.as_slice(), b'\r') ?? end
+                let line_end = if whole { end } else { mem.index_of(self.buf.as_slice(), b'\r') ?? end }
                 out.extend_from_slice(self.buf.as_slice().slice(0, line_end) ?? "")?
                 http.parse.drop_front(&mut self.buf, end +% 4)
                 return Ok()
@@ -128,8 +171,27 @@ const Client = struct {
         }
     }
 
+    // Skips frames until a binary frame that is the std.wire `Down.Total(want)`.
+    fn expect_total(self: &mut Self, want: i64, alloc: Allocator) !bool {
+        defer var p = List(u8).init(alloc)
+        loop {
+            p.clear()
+            let op = self.frame(&mut p)? ?? return Ok(false)
+            if op != ws.OP_BINARY { continue }
+            if wire.dispatch(sockets.WIRE, Down, p.as_slice(), wire.Ctx.LATEST) is Ok(Down.Total(t)) and t.n == want {
+                return Ok(true)
+            }
+        }
+    }
+
     // Skips frames until a close frame; its status code (0: none came).
     fn close_code(self: &mut Self, alloc: Allocator) !u16 {
+        defer var reason = List(u8).init(alloc)
+        self.close_frame(&mut reason, alloc)
+    }
+
+    // Skips frames until a close frame: its status code (0: none came), its reason appended to `reason`.
+    fn close_frame(self: &mut Self, reason: &mut List(u8), alloc: Allocator) !u16 {
         defer var p = List(u8).init(alloc)
         loop {
             p.clear()
@@ -137,6 +199,7 @@ const Client = struct {
             if op == ws.OP_CLOSE {
                 let hi = *(p.get(0) ?? &0u8) as u16
                 let lo = *(p.get(1) ?? &0u8) as u16
+                reason.extend_from_slice(p.as_slice().slice(2, p.len()) ?? "")?
                 return Ok((hi << 8) | lo)
             }
         }
@@ -165,7 +228,49 @@ const Seen = struct {
     both_got_sum: bool,
     b_closed: u16,
     a_too_big: u16,
+    full: bool,
     foreign: bool,
+}
+
+// What the std.wire clients saw.
+const SeenWire = struct {
+    agreed: bool,
+    a_alone: bool,
+    json_saw_two: bool,
+    a_saw_two: bool,
+    both_got_sum: bool,
+    unknown_id: u16,
+    malformed: u16,
+}
+
+const WIRE_OFFER: []u8 = "Sec-WebSocket-Protocol: charmi.wire\r\n"
+
+fn wire_steps(env: &Env, addr: SocketAddr, seen: &mut SeenWire) !void {
+    let alloc = env.allocator()
+    defer var head = List(u8).init(alloc)
+    defer var a = Client.open(env, addr, "/wire/w1", WIRE_OFFER, alloc)?
+    a.head(&mut head, true)?
+    seen.agreed = mem.index_of_slice(head.as_slice(), "Sec-WebSocket-Protocol: charmi.wire").is_some()
+    seen.a_alone = a.expect_total(1, alloc)?
+    // a page without the offer gets JSON in the same room
+    defer var b = Client.open(env, addr, "/wire/w1", "", alloc)?
+    head.clear()
+    b.status(&mut head)?
+    seen.json_saw_two = b.expect_text("{\"Total\":{\"n\":2}}", alloc)?
+    seen.a_saw_two = a.expect_total(2, alloc)?
+    // `Up.Add(40)`: packet id 1, then the i64 little-endian
+    a.send(ws.OP_BINARY, &[0x01u8, 40, 0, 0, 0, 0, 0, 0, 0], alloc)?
+    seen.both_got_sum = a.expect_total(40, alloc)? and b.expect_text("{\"Total\":{\"n\":40}}", alloc)?
+    // a packet id `Up` has no message for: 1003
+    a.send(ws.OP_BINARY, &[0x09u8], alloc)?
+    seen.unknown_id = a.close_code(alloc)?
+    // a packet cut short: 1007
+    defer var c = Client.open(env, addr, "/wire/w1", WIRE_OFFER, alloc)?
+    head.clear()
+    c.status(&mut head)?
+    c.send(ws.OP_BINARY, &[0x01u8, 0x05], alloc)?
+    seen.malformed = c.close_code(alloc)?
+    Ok()
 }
 
 fn steps(env: &Env, addr: SocketAddr, seen: &mut Seen) !void {
@@ -187,6 +292,12 @@ fn steps(env: &Env, addr: SocketAddr, seen: &mut Seen) !void {
     seen.both_got_sum = a_sum and
         b.expect_text("{\"n\":42}", alloc)? and
         a.expect_text("{\"n\":42}", alloc)?
+    // an explicit `max_members` of 2: a third is refused with the app's close code and reason
+    defer var d = Client.open(env, addr, "/ws/r1", "", alloc)?
+    line.clear()
+    d.status(&mut line)?
+    defer var reason = List(u8).init(alloc)
+    seen.full = d.close_frame(&mut reason, alloc)? == CLOSE_FULL and reason.as_slice() == "room is full"
     // a clean close: the server answers with the same code
     b.send(ws.OP_CLOSE, &[0x03u8, 0xe8], alloc)?
     seen.b_closed = b.close_code(alloc)?
@@ -207,8 +318,15 @@ test "two clients in one room: broadcast, close, an oversized frame, a foreign o
     var srv = http.Server.bind(&env, "127.0.0.1:0", http.Options.default())?
     defer srv.deinit()
     let addr = srv.local_addr()?
-    let rooms = Rooms(Note, i64).init(alloc, zero)?
-    let app = App { rooms: rooms }
+    let rooms = Rooms(Note, i64).init_with(alloc, RoomOptions { max_members: Some(2) }, zero)?
+    let wire_rooms = match Rooms(Down, i64).init(alloc, zero) {
+        Ok(r) => r,
+        Err(e) => {
+            rooms.deinit()
+            return Err(e)
+        },
+    }
+    let app = App { rooms: rooms, wire_rooms: wire_rooms }
     defer deinit_app(app)
     var stops = Inbox(Signal).init(alloc, 1)?
     defer stops.deinit()
@@ -223,7 +341,17 @@ test "two clients in one room: broadcast, close, an oversized frame, a foreign o
         both_got_sum: false,
         b_closed: 0,
         a_too_big: 0,
+        full: false,
         foreign: false
+    }
+    var seen_wire = SeenWire {
+        agreed: false,
+        a_alone: false,
+        json_saw_two: false,
+        a_saw_two: false,
+        both_got_sum: false,
+        unknown_id: 0,
+        malformed: 0
     }
     var failed = false
     let sched = Scheduler.init(alloc, env.clock())?
@@ -231,8 +359,8 @@ test "two clients in one room: broadcast, close, an oversized frame, a foreign o
     let server = sched.spawn_or_defer(E2E_STACK, fn |&mut srv, &app, &mut rx| () {
         srv.run(&app, ROUTES, &mut rx)
     })
-    let client = sched.spawn_or_defer(E2E_STACK, fn |&env, addr, &mut seen, &mut failed, stop| () {
-        failed = steps(&env, addr, &mut seen).is_err()
+    let client = sched.spawn_or_defer(E2E_STACK, fn |&env, addr, &mut seen, &mut seen_wire, &mut failed, stop| () {
+        failed = steps(&env, addr, &mut seen).is_err() or wire_steps(&env, addr, &mut seen_wire).is_err()
         _ = stop.try_send(Signal.Terminate)
     })
     client.join()
@@ -243,5 +371,15 @@ test "two clients in one room: broadcast, close, an oversized frame, a foreign o
     testing.expect(seen.both_got_sum)?
     testing.expect_eq(1000, seen.b_closed)?
     testing.expect_eq(1009, seen.a_too_big)?
+    testing.expect(seen.full)?
     testing.expect(seen.foreign)?
+    // JSON: four broadcasts (two joins, two sums) to two members, each encoded once
+    testing.expect_eq(4, app.rooms.encodes())?
+    testing.expect(seen_wire.agreed and seen_wire.a_alone)?
+    testing.expect(seen_wire.json_saw_two and seen_wire.a_saw_two)?
+    testing.expect(seen_wire.both_got_sum)?
+    testing.expect_eq(1003, seen_wire.unknown_id)?
+    testing.expect_eq(1007, seen_wire.malformed)?
+    // std.wire: A's join (binary only: 1), B's join and the sum (both codecs: 2 each), C's join (2)
+    testing.expect_eq(7, app.wire_rooms.encodes())?
 }
