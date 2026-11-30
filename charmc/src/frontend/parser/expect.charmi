@@ -1,0 +1,117 @@
+// expect: the `expect COND` statement of `test` blocks (spec 7.5, magic plan item 4).
+//
+// `expect COND` parses as the call `testing.expect_that(COND)`: the callee and its
+// parts carry the span of the `expect` token.  std.testing's
+// `expect_that` macro does the rest (each side of a comparison evaluated once, both
+// values printed on failure), so the statement adds no evaluation rule.  The formatter
+// prints the call back as `expect COND` (`is_expect_call`).
+//
+// `expect` is a keyword only in a `test` or `fuzz` body, at the start of a statement,
+// and only when an expression follows on the same line: `expect(x)?` (the function
+// `testing.expect` imported by name) stays a call, `expect (a + b) == c` is the keyword.
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.lexer.token_list.Token
+import frontend.parser.BodyKind
+import frontend.parser.PErr
+import frontend.parser.Parser
+import frontend.parser.TokKind
+import frontend.parser.advance
+import frontend.parser.diag.clear
+import frontend.parser.diag.lab
+import frontend.parser.diag.m
+import frontend.parser.diag.report_help
+import frontend.parser.expr.parse_expr
+import frontend.parser.ident_is
+import frontend.parser.is_kind
+import frontend.parser.raw.begin
+import frontend.parser.raw.call_kind
+import frontend.parser.raw.finish
+import frontend.parser.raw.intern
+import frontend.parser.raw.node
+import frontend.parser.raw.push
+import frontend.parser.raw.span_of
+import frontend.parser.text
+import frontend.parser.tok_is
+
+/// The module and the macro an `expect` statement calls.
+const MODULE: []u8 = "testing"
+const MACRO: []u8 = "expect_that"
+
+/// Punctuation that starts the condition of `expect` when a space separates it from the
+/// keyword: `expect (a + b) == c`, `expect [1, 2] == xs`, `expect -x < 0`, `expect *p == 1`, `expect &a == &b`.
+const OPENERS: [_][]u8 = ["(", "[", "-", "*", "&"]
+
+/// True when `t` (an identifier) and `next` begin an `expect COND` statement.
+pub fn starts_expect(p: &Parser, t: &Token, next: &Token) bool {
+    if not ident_is(p, t, "expect") or next.nl_before { return false }
+    let spaced = next.span.start > t.span.end
+    match next.kind {
+        TokKind.Ident |
+            TokKind.Int |
+            TokKind.Float |
+            TokKind.Str |
+            TokKind.Char |
+            TokKind.Builtin => spaced,
+        TokKind.Kw => spaced and
+            (tok_is(p, next, "not") or tok_is(p, next, "true") or tok_is(p, next, "false")),
+        TokKind.Punct => {
+            if not spaced { return false }
+            for o in &OPENERS {
+                if tok_is(p, next, o) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// `expect COND` (the current token is `expect`): the statement, or S0101 outside a test.
+pub fn parse_expect(p: &mut Parser, kw: &Token) PErr!NodeId {
+    if p.body != BodyKind.Test {
+        clear(p)
+        m(p, "`expect` is a statement of `test` blocks")?
+        lab(p, "outside a `test` block")?
+        let help =
+            "inside a function, return the check: `testing.expect(cond)?`; or move the check into a `test \"name\" { .. }` block"
+        report_help(p, "S0101", kw.span, help)?
+    }
+    _ = advance(p)?  // `expect`
+    let cond = parse_expr(p, 0, false)?
+    let cs = span_of(p, cond)
+    let module = intern(p, MODULE)?
+    let base = node(p, kw.span, Kind.Name(ast.Name { ident: module, hygiene: 0 }))?
+    let name = intern(p, MACRO)?
+    let callee = node(p, kw.span, Kind.Field(ast.Field {
+        base: base,
+        name: name,
+        name_span: kw.span,
+        line_start: false
+    }))?
+    let mark = begin(p)
+    push(p, cond)?
+    let args = finish(p, mark)?
+    let sp = diagnostics_span(kw, cs)
+    let call = node(p, sp, call_kind(callee, args, false, false))?
+    node(p, sp, Kind.ExprStmt(ast.ExprStmt { expr: call }))
+}
+
+fn diagnostics_span(kw: &Token, cond: Span) Span {
+    Span { file: kw.span.file, start: kw.span.start, end: cond.end, expansion: kw.span.expansion }
+}
+
+/// True when `call` is the call an `expect` statement parsed to (the formatter prints it as `expect COND`).
+pub fn is_expect_call(a: &Ast, call: NodeId) bool {
+    let Some(n) = a.get(call) else { return false }
+    let Kind.Call(c) = n.kind else { return false }
+    if c.args.len != 1 { return false }
+    let Some(f) = a.get(c.callee) else { return false }
+    let Kind.Field(field) = f.kind else { return false }
+    // Written out, `testing.expect_that` has a name span of its own; the parsed keyword's is the callee's.
+    field.name_span.start == f.span.start and
+        field.name_span.end == f.span.end and
+        a.name(field.name) == MACRO
+}

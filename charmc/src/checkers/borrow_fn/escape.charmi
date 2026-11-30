@@ -763,45 +763,16 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
         for inst in c.inst_list(&bb) {
             inst_uses_defs(c, &inst, &mut total, &mut defs)?
             match inst {
-                Inst.Assign(a) => {
-                    if a.dest.proj.len == 0 and byte_ptr_place(c, &a.value) is Some(src) {
-                        if src.proj.len > 0 {
-                            if is_plain_raw_ptr(k, c, ts, a.dest)? and
-                                is_plain_raw_ptr(k, c, ts, src)? {
-                                sadd(&mut cands, a.dest.local.raw())?
-                            }
-                        } else if holds_byte_ptr(k, c, ts, a.dest)? {
-                            flows.push((src.local.raw(), a.dest.local.raw()))?
-                            sadd(&mut cands, a.dest.local.raw())?
-                        }
-                    }
-                    if a.value is Rvalue.Intrinsic(x) and copies_bytes(k, c, ts, &x)? {
-                        plain_locals(c.op_list(x.args), &mut safe)?
-                    } else if a.value is Rvalue.MakeSlice(m) {
-                        plain_locals(&[m.ptr], &mut safe)?
-                    } else if a.value is Rvalue.Ref(r) and c.has_deref(r.place) {
-                        safe.push(r.place.local.raw())?
-                    } else if a.value is Rvalue.IndexRef(x) {
-                        plain_locals(&[x.ptr], &mut safe)?
-                    }
-                    accesses_through(k, c, ts, &a, &mut safe)?
-                },
-                Inst.Call(call) => {
-                    if call.dest is Some(d) and
-                        d.proj.len == 0 and
-                        is_plain_raw_ptr(k, c, ts, d)? and
-                        callee_summary(k, c, &call) is Some(sm) and
-                        sm.known and
-                        sm.stored == 0 {
-                        sadd(&mut cands, d.local.raw())?
-                    }
-                    let promised = extern_promise(c, &call)
-                    var i: usize = 0
-                    for op in c.op_list(call.args) {
-                        if promised & param_bit(i) != 0 { plain_locals(&[op], &mut safe)? }
-                        i +%= 1
-                    }
-                },
+                Inst.Assign(a) => assign_byte_ptrs(
+                    k,
+                    c,
+                    ts,
+                    &a,
+                    &mut cands,
+                    &mut flows,
+                    &mut safe,
+                )?,
+                Inst.Call(call) => call_byte_ptrs(k, c, ts, &call, &mut cands, &mut safe)?,
                 Inst.Discard(d) => plain_locals(&[d.operand], &mut safe)?,
                 _ => {},
             }
@@ -835,6 +806,88 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
         flows.as_slice(),
         &mut k.byte_ptrs,
     )
+}
+
+/// `find_byte_ptrs` for one assignment: a raw byte pointer it makes (a
+/// candidate) and the locals it uses harmlessly.
+fn assign_byte_ptrs(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    a: &cir.Assign,
+    cands: &mut List(u32),
+    flows: &mut List((u32, u32)),
+    safe: &mut List(u32),
+) Abort!void {
+    assign_candidate(k, c, ts, a, cands, flows)?
+    if a.value is Rvalue.Intrinsic(x) and copies_bytes(k, c, ts, &x)? {
+        plain_locals(c.op_list(x.args), safe)?
+    } else if a.value is Rvalue.MakeSlice(m) {
+        plain_locals(&[m.ptr], safe)?
+    } else if a.value is Rvalue.Ref(r) and c.has_deref(r.place) {
+        safe.push(r.place.local.raw())?
+    } else if a.value is Rvalue.IndexRef(x) {
+        plain_locals(&[x.ptr], safe)?
+    }
+    accesses_through(k, c, ts, a, safe)?
+    Ok()
+}
+
+/// A raw byte pointer `a` makes from another (a candidate), and the flow
+/// between the two.
+fn assign_candidate(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    a: &cir.Assign,
+    cands: &mut List(u32),
+    flows: &mut List((u32, u32)),
+) Abort!void {
+    if a.dest.proj.len != 0 { return Ok() }
+    let src = byte_ptr_place(c, &a.value) ?? return Ok()
+    let dest = a.dest.local.raw()
+    if src.proj.len > 0 {
+        if is_plain_raw_ptr(k, c, ts, a.dest)? and is_plain_raw_ptr(k, c, ts, src)? {
+            sadd(cands, dest)?
+        }
+    } else if holds_byte_ptr(k, c, ts, a.dest)? {
+        flows.push((src.local.raw(), dest))?
+        sadd(cands, dest)?
+    }
+    Ok()
+}
+
+/// `find_byte_ptrs` for one call: a raw pointer result of a callee that keeps
+/// nothing (a candidate) and the arguments it neither keeps nor returns.
+fn call_byte_ptrs(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    call: &cir.Call,
+    cands: &mut List(u32),
+    safe: &mut List(u32),
+) Abort!void {
+    if call.dest is Some(d) and
+        d.proj.len == 0 and
+        is_plain_raw_ptr(k, c, ts, d)? and
+        callee_summary(k, c, call) is Some(sm) and
+        sm.known and
+        sm.stored == 0 {
+        sadd(cands, d.local.raw())?
+    }
+    // An argument the callee neither keeps nor returns: an
+    // extern's `@noescape` pointer, or a parameter a known
+    // summary shows unkept (`gpa_free(self.state, ..)`).
+    var promised = extern_promise(c, call)
+    if callee_summary(k, c, call) is Some(sm) and sm.known {
+        promised |= ~(sm.stored | sm.result)
+    }
+    var i: usize = 0
+    for op in c.op_list(call.args) {
+        if promised & param_bit(i) != 0 { plain_locals(&[op], safe)? }
+        i +%= 1
+    }
+    Ok()
 }
 
 /// The greatest subset of `cands` in which every use of a local (`total`, sorted)
@@ -931,10 +984,29 @@ fn accesses_through(
 ) Abort!void {
     if not traced_or_plain(k, ts, ptype(k, c, ts, a.dest)?)? { return Ok() }
     if deref_shape(c, a.dest).1 { safe.push(a.dest.local.raw())? }
-    if a.value is Rvalue.Use(u) and op_place(u.operand) is Some(p) and deref_shape(c, p).1 {
-        safe.push(p.local.raw())?
+    // A load through the pointer of a value that carries no untraced raw
+    // pointer (`(*st).last == 0`) copies the pointee's bytes, not the pointer.
+    let (first, second) = loaded_operands(&a.value)
+    for op in [first, second] {
+        let p = op_place(op ?? continue) ?? continue
+        if deref_shape(c, p).1 and traced_or_plain(k, ts, ptype(k, c, ts, p)?)? {
+            safe.push(p.local.raw())?
+        }
     }
     Ok()
+}
+
+/// The operands `rv` reads as values (a copy, an operator's operands, a
+/// cast's source); None for the rest.
+fn loaded_operands(rv: &Rvalue) (?Operand, ?Operand) {
+    match *rv {
+        Rvalue.Use(u) => (Some(u.operand), None),
+        Rvalue.BinOp(b) => (Some(b.lhs), Some(b.rhs)),
+        Rvalue.OverflowOp(o) => (Some(o.lhs), Some(o.rhs)),
+        Rvalue.UnOp(u) => (Some(u.operand), None),
+        Rvalue.Cast(x) => (Some(x.operand), None),
+        _ => (None, None),
+    }
 }
 
 /// A value of type `ty` whose loans the dataflow follows, or that reaches no
@@ -1048,7 +1120,11 @@ pub fn forges(
             Some(p) => c.has_deref(p) and not holds_any(h, holder(p.local)) and new.len == 0,
             None => false,
         },
-        Rvalue.Ref(r) => c.has_deref(r.place) and not holds_any(h, holder(r.place.local)),
+        // A reborrow of a static (`borrow (*%t)`, `%t = const static`) is
+        // traced: it holds the static pseudo-loan (`transfer_holds`).
+        Rvalue.Ref(r) => c.has_deref(r.place) and
+            not holds_any(h, holder(r.place.local)) and
+            not shas(&k.const_ptrs, r.place.local.raw()),
         Rvalue.MakeSlice(m) => op_place(m.ptr).is_some() and new.len == 0,
         Rvalue.IndexRef(x) => op_place(x.ptr).is_some() and new.len == 0,
         Rvalue.MakeView(m) => op_place(m.ref_).is_some() and new.len == 0,

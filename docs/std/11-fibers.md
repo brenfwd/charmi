@@ -46,16 +46,16 @@ async and no coloured functions.
   `event.Source` -- one waiting fiber per descriptor at a time.  With no
   scheduler on the thread a `Conn`'s timeout limits each `poll(2)` (no
   clock to read).
-* Handles may be kept in a `List`, `Deque` or `Inbox`; the container then
+* Handles may be kept in a `List`, `Deque` or `Channel`; the container then
   keeps everything the fibers borrow borrowed (returning it from the
   function that owns a borrowed local is B0102).  A handle taken out of a
   container keeps the container borrowed until it is joined.  A fiber may
   not store a borrow of its closure's own by-value captures outside it
   (B0101): they live on its stack.
-* `fiber.Inbox(T).init(alloc, cap)?` is a queue other threads send to:
+* `sync.Channel(T).init(alloc, cap)?` is a queue other threads send to:
   `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`)
   that borrow the inbox: to keep one in a table that outlives the
-  receiving fiber, share the inbox instead (`sync.Shared(Inbox(T))`,
+  receiving fiber, share the inbox instead (`sync.Shared(Channel(T))`,
   store a `clone()`; examples/minecraft's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
   fiber until a value arrives (`let (tx, var rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?` waits
@@ -71,7 +71,7 @@ data; a fiber runs on its scheduler's thread only, interleaved at parks,
 and may share anything by plain borrows.  A blocking call in a fiber --
 `Mutex.lock`, `Channel.recv`, a thread `join`, `Clock.sleep` -- blocks its
 whole thread, every fiber included.  Use one thread per CPU-heavy job and
-fibers for many connections; the two mix through `Inbox` and `Channel`
+fibers for many connections; the two mix through `Channel` and `Channel`
 (the Minecraft server: a tick thread and a scheduler thread under a
 `thread.Scope`).  See examples/44_fibers.charmi.
 

@@ -1,0 +1,134 @@
+// List growth fast path, one-copy `extend_from_slice`, and std.wire
+// `Out.fixed` writing one `[T.size]u8` (perf F1/F2): the bytes are the same
+// as the bytewise form for every Endian x {u16,u32,u64,i64,f32,f64}, a 64 KiB
+// extend round-trips, and the allocator calls are counted: growth doubles
+// from 4, an extend into an empty list allocates once, and 8 `fixed(u64)`
+// writes grow 8, 16, 32, 64 (the bytewise form grew 4, 8, .., 64).
+// expect-output:
+// u16 big 0102 little 0201
+// u32 big 01020304 little 04030201
+// u64 big 0102030405060708 little 0807060504030201
+// i64 big fffffffffffffffe little feffffffffffffff
+// f32 big 3f800000 little 0000803f
+// f64 big 3ff0000000000000 little 000000000000f03f
+// varint 300: ac02
+// push 1000: len 1000 sum 499500 allocs 9
+// extend 65536: equal true allocs 1
+// fixed x8: len 64 allocs 4
+// gpa: ok
+
+import std.collections.List
+import std.heap
+import std.io
+import std.mem
+import std.wire.Endian
+import std.wire.Out
+import std.wire.VarKind
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+// An allocator over a Gpa that counts its allocation calls.
+const Counting = struct {
+    calls: *mut u32,
+    inner: &heap.Gpa,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 {
+        unsafe { *self.calls = *self.calls +% 1 }
+        self.inner.alloc_bytes(size, align)
+    }
+
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        unsafe { self.inner.free_bytes(p, size, align) }
+    }
+}
+
+fn hex(w: dyn io.Writer, bytes: []u8) void {
+    for b in bytes { let _ = w.print("{:02x}", b) }
+}
+
+fn both(w: dyn io.Writer, a: Allocator, comptime name: []u8, comptime T: type, v: T) void {
+    let _ = w.print("{} big ", name)
+    var big = Out.init(a)
+    if big.fixed("v", T, Endian.Big, v).is_ok() { hex(w, big.as_slice()) }
+    big.deinit()
+    let _ = w.print(" little ")
+    var little = Out.init(a)
+    if little.fixed("v", T, Endian.Little, v).is_ok() { hex(w, little.as_slice()) }
+    little.deinit()
+    let _ = w.print("\n")
+}
+
+fn vectors(w: dyn io.Writer, a: Allocator) void {
+    both(w, a, "u16", u16, 0x0102)
+    both(w, a, "u32", u32, 0x01020304)
+    both(w, a, "u64", u64, 0x0102030405060708)
+    both(w, a, "i64", i64, -2)
+    both(w, a, "f32", f32, 1.0)
+    both(w, a, "f64", f64, 1.0)
+    var o = Out.init(a)
+    if o.varint("v", u32, VarKind.LEB, 300).is_ok() {
+        let _ = w.print("varint 300: ")
+        hex(w, o.as_slice())
+        let _ = w.print("\n")
+    }
+    o.deinit()
+}
+
+fn pushes(w: dyn io.Writer, g: &heap.Gpa) AllocError!void {
+    var calls: u32 = 0
+    let c = Counting { calls: &mut calls as *mut u32, inner: g }
+    let a = unsafe { Allocator.of(&c) }
+    defer var xs = List(u32).init(a)
+    for i in 0..1000 { xs.push(i as u32)? }
+    var sum: u64 = 0
+    for x in xs.as_slice() { sum +%= x as u64 }
+    let _ = w.print("push 1000: len {} sum {} allocs {}\n", xs.len(), sum, calls)
+    Ok()
+}
+
+fn extends(w: dyn io.Writer, g: &heap.Gpa) AllocError!void {
+    var calls: u32 = 0
+    let c = Counting { calls: &mut calls as *mut u32, inner: g }
+    let a = unsafe { Allocator.of(&c) }
+    defer var src = List(u8).init(g.allocator())
+    for i in 0..65536 { src.push((i *% 7).truncate(u8))? }
+    defer var xs = List(u8).init(a)
+    xs.extend_from_slice(src.as_slice())?
+    let _ = w.print(
+        "extend 65536: equal {} allocs {}\n",
+        mem.eql(u8, xs.as_slice(), src.as_slice()),
+        calls,
+    )
+    Ok()
+}
+
+fn fixed_allocs(w: dyn io.Writer, g: &heap.Gpa) void {
+    var calls: u32 = 0
+    let c = Counting { calls: &mut calls as *mut u32, inner: g }
+    let a = unsafe { Allocator.of(&c) }
+    var o = Out.init(a)
+    for i in 0..8 { if o.fixed("w", u64, Endian.Big, i as u64).is_err() { break } }
+    let _ = w.print("fixed x8: len {} allocs {}\n", o.len(), calls)
+    o.deinit()
+}
+
+fn run_all(w: dyn io.Writer) i32 {
+    let gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    vectors(w, gpa.allocator())
+    if pushes(w, &gpa).is_err() { let _ = w.print("push: OOM\n") }
+    if extends(w, &gpa).is_err() { let _ = w.print("extend: OOM\n") }
+    fixed_allocs(w, &gpa)
+    match gpa.deinit() {
+        Ok(_) => { let _ = w.print("gpa: ok\n") },
+        Err(_) => { let _ = w.print("gpa: leaked\n") },
+    }
+    0
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let _ = run_all(&mut stdout)
+    env.finish()
+    Ok({})
+}

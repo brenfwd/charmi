@@ -158,6 +158,32 @@ pub const KIND_FRAME: u8 = 0
 pub const KIND_STATIC: u8 = 1
 pub const KIND_HEAP: u8 = 2
 
+/// The fixed names of objects (`eval_mem.object_name`), by `NAME_*`.
+pub const OBJECT_NAMES: [4][]u8 = [
+    "a temporary",
+    "a string literal",
+    "the iterated array",
+    "a block of the comptime allocator",
+]
+
+pub const NAME_TEMPORARY: usize = 0
+pub const NAME_STRING_LITERAL: usize = 1
+pub const NAME_ITERATED_ARRAY: usize = 2
+pub const NAME_HEAP_BLOCK: usize = 3
+
+/// `ObjEntry.slot` of a dead object.
+pub const DEAD_SLOT: u32 = 0xffff_ffff
+
+/// An object id's entry: the slot of `Values.slots` its record lives in, or
+/// `DEAD_SLOT` once it died, when the slot serves a later object and only
+/// what a dangling use reports is kept (`name`, `freed`).  Ids are never
+/// reused, so a stale reference still finds its object dead.
+pub const ObjEntry = struct {
+    pub slot: u32,
+    pub name: Text,
+    pub freed: bool,
+}
+
 /// A block of comptime memory: `data` (a string literal's bytes, NONE
 /// start: none) is a run of `Values.bytes`.
 pub const MemObject = struct {
@@ -169,10 +195,6 @@ pub const MemObject = struct {
     pub data_len: u32,
     pub alive: bool,
     pub freed: bool,
-    /// A local's object no place expression ever named (`&x`, `x.f = v`, a
-    /// method's `self`), so no reference to it exists: once it dies, `bind`
-    /// may reuse it (`Evaluator.free_objs`).
-    pub reusable: bool,
     pub name: Text,
     pub cells: i64,
 }
@@ -188,14 +210,24 @@ pub const Values = linear struct {
     pub enums: TypedArena(VEnum, EnumId),
     pub vectors: TypedArena(VVector, VecId),
     pub steps: List(i64),
-    pub objects: TypedArena(MemObject, ObjId),
+    /// Every object made, by id (the live ones point into `slots`).
+    pub objects: TypedArena(ObjEntry, ObjId),
+    /// The records of the live objects; a dead object's slot is reused, so
+    /// a loop that binds locals stays bounded (`free_slots`).
+    pub slots: List(MemObject),
+    pub free_slots: List(u32),
+    /// Object names (`eval_mem.object_name`, `quoted_name`), one pool text
+    /// each however many objects carry them.
+    /// By `OBJECT_NAMES` index (`EMPTY`: not made yet).
+    pub mut names: [OBJECT_NAMES.len]Text,
+    pub mut quoted_names: Map((u32, u32), Text),
     pub bytes: List(u8),
     /// The aggregate the last `copy_value` made (`None`: none yet), which the
     /// `bind` that follows may own (charmc only: frame objects' copies are
     /// reused once the object dies, so a loop of `let b = a` stays bounded;
     /// The bootstrap's garbage collector does this).
     pub last_copy: ?AggId,
-    /// Per object: the aggregate it owns (`None`: none).
+    /// Per slot: the aggregate its object owns (`None`: none).
     pub obj_owned: List(?AggId),
     /// Dead owned aggregates' cells, for reuse by one of the same length.
     pub free_blocks: List(VAgg),
@@ -225,7 +257,11 @@ pub const Values = linear struct {
             enums: TypedArena(VEnum, EnumId).init(alloc),
             vectors: TypedArena(VVector, VecId).init(alloc),
             steps: List(i64).init(alloc),
-            objects: TypedArena(MemObject, ObjId).init(alloc),
+            objects: TypedArena(ObjEntry, ObjId).init(alloc),
+            slots: List(MemObject).init(alloc),
+            free_slots: List(u32).init(alloc),
+            names: [EMPTY, EMPTY, EMPTY, EMPTY],
+            quoted_names: Map((u32, u32), Text).init(alloc),
             bytes: List(u8).init(alloc),
             last_copy: None,
             obj_owned: List(?AggId).init(alloc),
@@ -269,19 +305,21 @@ pub const Values = linear struct {
     /// Object `o` owns aggregate `a`, its value's only holder.
     fn adopt(self: &mut Self, o: ObjId, a: AggId) void {
         if self.agg_of(a).len < MIN_REUSE { return }
-        while self.obj_owned.len() <= (o as usize) {
+        let s = self.slot(o) ?? return
+        while self.obj_owned.len() <= (s as usize) {
             if self.obj_owned.push(None) is Err(_) {
                 return
             }
         }
-        if self.obj_owned.get_mut(o as usize) is Some(x) {
+        if self.obj_owned.get_mut(s as usize) is Some(x) {
             *x = Some(a)
         }
     }
 
     /// Object `o` died: the cells of the aggregate it owns may be reused.
     pub fn free_owned(self: &mut Self, o: ObjId) void {
-        let x = self.obj_owned.get_mut(o as usize) ?? return
+        let s = self.slot(o) ?? return
+        let x = self.obj_owned.get_mut(s as usize) ?? return
         let a = *x ?? return
         *x = None
         if self.free_blocks.len() >= 64 { return }
@@ -322,6 +360,10 @@ pub const Values = linear struct {
             vectors,
             steps,
             objects,
+            slots,
+            free_slots,
+            names: _,
+            quoted_names,
             bytes,
             last_copy: _,
             obj_owned,
@@ -346,6 +388,9 @@ pub const Values = linear struct {
         vectors.deinit()
         steps.deinit()
         objects.deinit()
+        slots.deinit()
+        free_slots.deinit()
+        quoted_names.deinit()
         bytes.deinit()
     }
 
@@ -609,13 +654,51 @@ pub const Values = linear struct {
 
     /// Adds a memory object.
     pub fn add_object(self: &mut Self, o: MemObject) Abort!ObjId {
-        let id = self.objects.push(o)?
+        let name = o.name
+        var s: u32 = 0
+        if self.free_slots.pop() is Some(free) {
+            s = free
+            *(self.slots.get_mut(s as usize) ?? return Err(Abort.Internal)) = o
+        } else {
+            s = u32.try_from(self.slots.len()) ?? return Err(Abort.Internal)
+            self.slots.push(o)?
+        }
+        let id = self.objects.push(ObjEntry { slot: s, name: name, freed: false })?
         Ok(id)
     }
 
-    pub fn obj(self: &Self, o: ObjId) MemObject {
-        *(self.objects.get(o) ?? return dead_object())
+    /// The slot of live object `o`.
+    fn slot(self: &Self, o: ObjId) ?u32 {
+        let e = self.objects.get(o) ?? return None
+        if e.slot == DEAD_SLOT { None } else { Some(e.slot) }
     }
+
+    pub fn obj(self: &Self, o: ObjId) MemObject {
+        let e = *(self.objects.get(o) ?? return dead_object())
+        if e.slot == DEAD_SLOT {
+            var d = dead_object()
+            d.name = e.name
+            d.freed = e.freed
+            return d
+        }
+        *(self.slots.get(e.slot as usize) ?? return dead_object())
+    }
+
+    /// Object `o` died (`memory.release`): its slot serves the next object.
+    pub fn retire(self: &mut Self, o: ObjId) void {
+        let s = self.slot(o) ?? return
+        if self.free_slots.push(s) is Err(_) { return }
+        if self.objects.get_mut(o) is Some(e) { e.slot = DEAD_SLOT }
+    }
+
+    /// Dead object `o` was freed by the program (`@comptime_free`,
+    /// `free_bytes`), not by its block or call ending.
+    pub fn mark_freed(self: &mut Self, o: ObjId) void {
+        if self.objects.get_mut(o) is Some(e) { e.freed = true }
+    }
+
+    /// The objects alive now.
+    pub fn live_objects(self: &Self) usize { self.slots.len() -% self.free_slots.len() }
 
     /// The object of a slice or raw pointer (`None`, null or an empty slice of
     /// nothing: a dead object).
@@ -626,7 +709,10 @@ pub const Values = linear struct {
         }
     }
 
-    pub fn obj_mut(self: &mut Self, o: ObjId) ?&mut MemObject { self.objects.get_mut(o) }
+    pub fn obj_mut(self: &mut Self, o: ObjId) ?&mut MemObject {
+        let s = self.slot(o) ?? return None
+        self.slots.get_mut(s as usize)
+    }
 
     /// Byte `i` of `o`'s `data`.
     pub fn data_byte(self: &Self, o: &MemObject, i: i64) ?u8 {
@@ -654,7 +740,6 @@ fn dead_object() MemObject {
         data_len: 0,
         alive: false,
         freed: false,
-        reusable: false,
         name: EMPTY,
         cells: 0,
     }
