@@ -224,7 +224,8 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 
 | Option | Effect |
 |---|---|
-| `--rule FILE` | that plugin alone (`builtin:NAME` a built-in rule; without it only plugins' rules run, the built-ins are `charmc fmt`'s); the compiler's own fixes are skipped |
+| `--rule FILE` | that plugin alone (`builtin:NAME` a built-in rule, `builtin:option-chain` T0909's `x?.f` -> `(x?).f`); the compiler's own fixes are skipped |
+| `--progress` | a line on standard error as each analysis and file starts (the default when standard error is a terminal) |
 | `-e 'PATTERN => REPLACEMENT'` | a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt plugins, above): `charmi fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types; repeatable; alone (beside `--rule`'s plugins), no compiler fixes |
 | `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it |
 | `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing; `--check` exits 1 when something is pending |
@@ -234,6 +235,16 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 
 Files named on the command line without any of the rules' required words are neither analyzed nor parsed (the
 prefilter).  Decision `fx-typed`.
+
+The stages after the typed rewrites need no analysis per file:
+
+* the built-in rules' fixes (`charmi fmt --fix`'s, at any level) are applied file by file, parsed only, in parallel;
+* one analysis per program (its entry module first, the other inputs as overlays) finds the T0909 sites that
+  `--rule builtin:option-chain` parenthesizes (the edit keeps today's meaning, so it is not re-checked) and which
+  files have a compiler diagnostic: only those get the compiler fixes, each of which re-analyzes the program.
+
+T0909 is not a `charmi fmt` built-in: whether `x?` unwraps an option or an error union is sema's answer, and fmt
+reads one file without types.
 
 The engine is `charmc/src/tools/fix/typed.charmi`; the driver is `charmc/src/lsp/fixcmd.charmi`:
 

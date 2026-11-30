@@ -1,0 +1,193 @@
+// lsp.fix_program: `charmi fix`'s program-wide look at its inputs, one analysis per program rather than
+// one per file and fix:
+// * `Scan.diagnosed`, the compiler-fix prefilter: `actions_json.fix_text` analyzes the whole program for
+//   every candidate fix, so a file without a diagnostic of its own is not given to it;
+// * `Scan.chains`, the T0909 sites (`x?.f`) of `charmi fix --rule builtin:option-chain`, written
+//   `(x?).f` by `option_chains` without a check: the parentheses keep what the program does today.
+// The inputs' current texts are the analyses' overlays, so the spans are those of the texts being fixed.  A module
+// no other imports is a program of its own: one more analysis.
+
+import diagnostics.Abort
+import fmt.fixpoint.Input
+import lsp.actions.eq
+import lsp.actions.published
+import lsp.analysis
+import lsp.analysis.Analysis
+import std.collections.List
+import std.env.Env
+import std.mem
+import tools.fix.typed
+
+/// `--rule builtin:option-chain`: not an fmt rule (T0909 needs sema's types), `charmi fix`'s own.
+pub const OPTION_CHAIN_RULE: []u8 = "builtin:option-chain"
+
+/// The code whose sites `option_chains` rewrites.
+const OPTION_CHAIN_CODE: []u8 = "T0909"
+
+/// One T0909 site: the span of `x?` in input `input`.
+pub const Chain = struct {
+    pub input: usize,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// What the analyses of the inputs' programs found.
+pub const Scan = linear struct {
+    /// Per input: a compiler diagnostic is in it (the fmt lints X01xx are the built-in stage's), or no
+    /// analysis reached it as it is.
+    pub diagnosed: List(bool),
+    pub chains: List(Chain),
+    /// Programs analyzed.
+    pub analyses: u32,
+
+    pub fn init(alloc: mem.Allocator) Scan {
+        Scan { diagnosed: List(bool).init(alloc), chains: List(Chain).init(alloc), analyses: 0 }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Scan { diagnosed, chains, analyses: _ } = self
+        diagnosed.deinit()
+        chains.deinit()
+    }
+}
+
+/// Analyzes the programs of `inputs` into `out`, each analysis's document the input no analysis has reached
+/// yet that most likely is a program's entry (`next_document`), the other inputs its overlays; `shown`: a
+/// progress line for each.
+pub fn scan(
+    env: &Env,
+    alloc: mem.Allocator,
+    inputs: []Input,
+    shown: bool,
+    out: &mut Scan,
+) Abort!void {
+    defer var reals = List(u8).init(alloc)
+    defer var ends = List(usize).init(alloc)
+    defer var real = List(u8).init(alloc)
+    defer var covered = List(bool).init(alloc)
+    for inp in inputs {
+        typed.real_of(inp.path, &mut real)?
+        reals.extend_from_slice(real.as_slice())?
+        ends.push(reals.len())?
+        covered.push(false)?
+        out.diagnosed.push(false)?
+    }
+    var entry: ?usize = None
+    while next_document(inputs, covered.as_slice(), entry) is Some(i) {
+        let inp = inputs.get(i) ?? break
+        if shown { progress(env, alloc, "analyzing the program of ", inp.path)? }
+        defer var an = Analysis.init(alloc)
+        for (j, other) in inputs.enumerate() {
+            if j != i { analysis.add_overlay(&mut an, other.path, other.text)? }
+        }
+        out.analyses +%= 1
+        analysis.analyze(env, &mut an, inp.path, inp.text, None)?
+        // Input index of each of the analysis's files (None: not an input, or not as it is now).
+        defer var of_file = List(?usize).init(alloc)
+        var id: u32 = 0
+        while id < an.ds.file_count() {
+            typed.real_of(an.ds.file_path(id), &mut real)?
+            let k = input_at(reals.as_slice(), ends.as_slice(), real.as_slice())
+            var mine: ?usize = None
+            if k is Some(j) and covered.get_mut(j) is Some(c) {
+                *c = true
+                if (inputs.get(j) ?? continue).text == an.ds.file_text(id) {
+                    mine = k
+                } else if out.diagnosed.get_mut(j) is Some(d) {
+                    *d = true
+                }
+            }
+            of_file.push(mine)?
+            id +%= 1
+        }
+        entry = None
+        defer var entry_path = List(u8).init(alloc)
+        if analysis.entry_module_path(env, &mut an, &mut entry_path)? {
+            typed.real_of(entry_path.as_slice(), &mut real)?
+            entry = input_at(reals.as_slice(), ends.as_slice(), real.as_slice())
+        }
+        if covered.get_mut(i) is Some(c) and not *c {
+            *c = true
+            if out.diagnosed.get_mut(i) is Some(d) { *d = true }
+        }
+        var n: u32 = 0
+        while n < published(&an) {
+            let d = *(an.ds.get(an.ds.item(n)) ?? break)
+            n +%= 1
+            if not d.has_span or mem.starts_with(u8, &d.code, "X01") { continue }
+            let j = *(of_file.get(d.span.file as usize) ?? continue) ?? continue
+            if out.diagnosed.get_mut(j) is Some(flag) { *flag = true }
+            if eq(&d.code, OPTION_CHAIN_CODE) {
+                out.chains.push(Chain { input: j, start: d.span.start, end: d.span.end })?
+            }
+        }
+    }
+    Ok()
+}
+
+// The input to analyze next, of those not `covered`: the entry module of the last analysis's package
+// (`entry`), else one named `main.charmi` or `lib.charmi` (an entry reaches its package's other modules), else
+// the first.
+fn next_document(inputs: []Input, covered: []bool, entry: ?usize) ?usize {
+    if entry is Some(k) and open(covered, k) { return Some(k) }
+    var first: ?usize = None
+    for (k, inp) in inputs.enumerate() {
+        if not open(covered, k) { continue }
+        if mem.ends_with(u8, inp.path, "main.charmi") or mem.ends_with(u8, inp.path, "lib.charmi") {
+            return Some(k)
+        }
+        if first.is_none() { first = Some(k) }
+    }
+    first
+}
+
+fn open(covered: []bool, k: usize) bool { not *(covered.get(k) ?? &true) }
+
+// The index of the input whose real path is `real` (`reals`: theirs end to end, ending at `ends`).
+fn input_at(reals: []u8, ends: []usize, real: []u8) ?usize {
+    var start: usize = 0
+    for (k, e) in ends.enumerate() {
+        if (reals.slice(start, e) ?? "") == real { return Some(k) }
+        start = e
+    }
+    None
+}
+
+/// `text` (input `input`) with its sites of `chains` written `(x?)`, into `out`; the number written.
+/// A `(` and a `)` at one offset: the `)` closes an earlier site first.
+pub fn option_chains(chains: []Chain, input: usize, text: []u8, out: &mut List(u8)) Abort!u32 {
+    out.clear()
+    var at: u32 = 0
+    var sites: u32 = 0
+    for c in chains { if c.input == input { sites +%= 1 } }
+    if sites == 0 { return Ok(0) }
+    // Each offset where a parenthesis goes, smallest first, until the text's end.
+    while true {
+        var next: u32 = 0xffffffff
+        for c in chains {
+            if c.input != input { continue }
+            if c.start >= at and c.start < next { next = c.start }
+            if c.end >= at and c.end < next { next = c.end }
+        }
+        if next == 0xffffffff or next as usize > text.len { break }
+        out.extend_from_slice(text.slice(at as usize, next as usize) ?? "")?
+        for c in chains { if c.input == input and c.end == next { out.extend_from_slice(")")? } }
+        for c in chains { if c.input == input and c.start == next { out.extend_from_slice("(")? } }
+        at = next +% 1
+        out.extend_from_slice(text.slice(next as usize, at as usize) ?? "")?
+    }
+    out.extend_from_slice(text.slice(at as usize, text.len) ?? "")?
+    Ok(sites)
+}
+
+/// `charmi fix: MESSAGE PATH` on standard error at once: the lines of a long run as it goes.
+pub fn progress(env: &Env, alloc: mem.Allocator, message: []u8, path: []u8) Abort!void {
+    defer var line = List(u8).init(alloc)
+    line.extend_from_slice("charmi fix: ")?
+    line.extend_from_slice(message)?
+    line.extend_from_slice(path)?
+    line.extend_from_slice("\n")?
+    var e = env.stderr()
+    let _ = e.write_all(line.as_slice())
+    Ok()
+}
