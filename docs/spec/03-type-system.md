@@ -18,6 +18,8 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
 
 **Strict floats.** `f32` and `f64` arithmetic (`+ - * /`, `%`, comparisons, conversions, and the vector forms) is IEEE 754 binary32/binary64 on every target (x86-64, aarch64, wasm32), rounded to nearest-even, and the result is the same bits on all of them. charmc never fuses, reassociates or widens: `x * y + z` is a multiply and an add, each rounded, never an FMA, whatever the optimization level or CPU features (no `fmuladd`, no `contract` or other fast-math flag in the IR; x86-64 uses SSE2 and never x87). The one way to fuse is the explicit `std.math.float.fma(x, y, z)` / `fma_f32` and the vector method `v.fma(b, c)`, which round once. A port that must match another program bit for bit (a game's world generator) can rely on this.
 
+**Deterministic transcendentals.** `std.math.float`'s `exp exp2 expm1 ln ln1p log2 log10 cbrt sin cos tan asin acos atan sinh cosh tanh pow hypot atan2` (and their `_f32` twins) are musl 1.2.5's C, vendored and linked statically on every target, built with no fused multiply-add: the same bits on x86-64, aarch64 and wasm32, equal to musl's and the Rust `libm` crate's. They are not correctly rounded, and they are not evaluated at comptime (C0001). A NaN result is a NaN, but its sign bit is the CPU's. D-3574.
+
 ### Compound types
 
 - **Structs:** `struct { x: i32, y: i32 }`. Nominal: each `struct` expression creates a distinct type. Named by binding: `const Point = struct { ... }`.
