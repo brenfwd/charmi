@@ -42,6 +42,7 @@ import checkers.borrow_fn.local_of
 import checkers.borrow_fn.lower32
 import checkers.borrow_fn.lower64
 import checkers.borrow_fn.make_cfg
+import checkers.borrow_fn.moved_loan
 import checkers.borrow_fn.op_place
 import checkers.borrow_fn.operand_loans
 import checkers.borrow_fn.param_bit
@@ -1535,6 +1536,9 @@ pub fn summarize_in(
         let sl = k.loans.next_id()?
         k.static_loan = Some(sl)
         k.loans.push(Loan.new(sl, sink, false, None, false, NONE, NONE))?
+        // `moved_loan`: right after the static one.
+        let ml = k.loans.next_id()?
+        k.loans.push(Loan.new(ml, sink, true, None, false, NONE, NONE))?
         liveness(k, c)?
     }
     // After the setup: these read the callees' summaries, which a later round
@@ -1549,6 +1553,7 @@ pub fn summarize_in(
     var outside_own: u64 = 0
     var result: u64 = 0
     var result_own: u64 = 0
+    var result_moved: u64 = 0
     var fabricates = false
     var forged_stored = false
     errdefer var h = List(u64).init(k.alloc)
@@ -1560,18 +1565,7 @@ pub fn summarize_in(
         let outs = outs_of(k, bid) ?? continue
         escapes |= outside_params(k, c, outs, SINK_HOLDER, &mut hl, &mut forged_stored)?
         outside_own |= own_mask_of(k, c, hl.as_slice())?
-        for row in 0..STORE_TARGETS {
-            let held_here = outside_params(
-                k,
-                c,
-                outs,
-                behind_holder(row),
-                &mut hl,
-                &mut forged_stored,
-            )?
-            behind[row] |= held_here
-            outside_own |= own_mask_of(k, c, hl.as_slice())?
-        }
+        outside_own |= behind_rows(k, c, outs, &mut hl, &mut forged_stored, &mut behind)?
         let bb = block_of(k, c, bid)?
         let v = match bb.term {
             Some(Terminator.Return(r)) => r.value ?? continue,
@@ -1584,12 +1578,11 @@ pub fn summarize_in(
         result |= mask_of(k, c, hl.as_slice())?
         result_own |= referent_params(k, c, h.as_slice(), hl.as_slice())?
         untrack_returned_read(k, c, ts, h.as_slice(), v)?
-        if k.forged_loan is Some(fl) and shas_loan(hl.as_slice(), fl) {
-            // The returned value holds a made-up reference.
-            fabricates = true
-            result |= made_up_targets(k, c, ts)?
-            result_own |= made_up_targets(k, c, ts)?
-        }
+        let (forged, made_up, moved) = returned_pseudo(k, c, ts, hl.as_slice())?
+        fabricates = fabricates or forged
+        result |= made_up
+        result_own |= made_up
+        result_moved |= moved
     }
     h.deinit()
     hl.deinit()
@@ -1600,7 +1593,8 @@ pub fn summarize_in(
     let untracked_held = mask_of(k, c, k.untracked.as_slice())?
     var untracked = own_mask_of(k, c, k.untracked.as_slice())? | untraced_params_mask(k, c, ts)?
     let untracked_ret = mask_of(k, c, k.untracked_ret.as_slice())?
-    // A made-up reference stored outside may point into any parameter.
+    // A made-up reference (or a moved-out value, `outside_params`) stored
+    // outside may point into any parameter.
     if forged_stored { untracked |= ref_params_mask(k, c, ts)? }
     // `@escapes` reserves the right to keep the argument.
     let reserved = k.f.escapes
@@ -1624,7 +1618,39 @@ pub fn summarize_in(
         fabricates: fabricates,
         laundered: laundered,
         moves: moving_params(k, c, ts)?,
+        result_moved: result_moved & ~result,
     })
+}
+
+/// The parameters `outs` holds behind each reference parameter, added to
+/// `behind`; the result: those whose own memory is held there.
+fn behind_rows(
+    k: &Fc,
+    c: &Cir,
+    outs: []u64,
+    hl: &mut List(LoanId),
+    forged: &mut bool,
+    behind: &mut [STORE_TARGETS]u64,
+) Abort!u64 {
+    var own: u64 = 0
+    for row in 0..STORE_TARGETS {
+        behind[row] |= outside_params(k, c, outs, behind_holder(row), hl, forged)?
+        own |= own_mask_of(k, c, hl.as_slice())?
+    }
+    Ok(own)
+}
+
+/// What a returned value holding the loans `hl` adds to the summary: the
+/// value holds a made-up reference (the function `fabricates`), the parameters
+/// it may point into, and those a moved-out value in it was read out of
+/// (`Summary.result_moved`).
+fn returned_pseudo(k: &mut Fc, c: &Cir, ts: &mut Types, hl: []LoanId) Abort!(bool, u64, u64) {
+    var forged = false
+    if k.forged_loan is Some(fl) and shas_loan(hl, fl) { forged = true }
+    let made_up = if forged { made_up_targets(k, c, ts)? } else { 0 }
+    var moved: u64 = 0
+    if moved_loan(k) is Some(ml) and shas_loan(hl, ml) { moved = ref_params_mask(k, c, ts)? }
+    Ok((forged, made_up, moved))
 }
 
 /// The parameters a made-up reference the function returns may point into:
@@ -1636,7 +1662,9 @@ fn made_up_targets(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
 }
 
 /// The parameters whose pseudo-loans the outside holder `hd` holds in `outs`;
-/// `forged`: it holds the made-up loan too (`Fc.forged_loan`).
+/// `forged`: it holds the made-up loan too (`Fc.forged_loan`), or `moved_loan`
+/// (conservative: as contents only, a stored moved-out value would count as
+/// kept and break `@noescape` promises std relies on).
 fn outside_params(
     k: &Fc,
     c: &Cir,
@@ -1648,6 +1676,7 @@ fn outside_params(
     hl.clear()
     held(outs, hd, hl)?
     if k.forged_loan is Some(fl) and shas_loan(hl.as_slice(), fl) { *forged = true }
+    if moved_loan(k) is Some(ml) and shas_loan(hl.as_slice(), ml) { *forged = true }
     mask_of(k, c, hl.as_slice())
 }
 
@@ -1928,7 +1957,8 @@ pub const SetupCache = linear struct {
         // others go to the (cleared) loans `k` held before.
         var n = k.loans.len()
         if e.forged.is_some() { n -%= 1 }
-        if e.static_loan.is_some() { n -%= 1 }
+        // The static pseudo-loan and `moved_loan` after it.
+        if e.static_loan.is_some() { n -%= 2 }
         if copy_loans(&k.loans, n, &mut e.loans) is Err(x) {
             e.deinit()
             return Err(x)
