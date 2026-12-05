@@ -22,7 +22,7 @@ pub fn main(env: Env) !void {
 
     var poller = event.Poller.init()?  // a linear handle: close it
     defer poller.close()
-    var events = event.Events(8).new()  // room for 8 events per `poll`
+    var events = event.Events(8).init()  // room for 8 events per `poll`
     let no_wait = Some(Duration.ZERO)  // a timeout of zero: look, do not wait
 
     var listener = TcpListener.bind(net, "127.0.0.1:0")?

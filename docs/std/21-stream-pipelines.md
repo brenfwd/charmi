@@ -256,7 +256,7 @@ CRC-32/ISO-HDLC trailer (`std.hash.crc32`) on write and verifies and strips it o
 a bad checksum is `Invalid`).
 
 **Message layers.**  After the codec, any number of message layers see each message as the type the application
-reads or writes (`link.read(In)` / `link.write(P, &p)`; a write sees a copy): `pipe.Translate(E).new(on_read,
+reads or writes (`link.read(In)` / `link.write(P, &p)`; a write sees a copy): `pipe.Translate(E).init(on_read,
 on_write)` rewrites the messages of type `E` (two `fn(&mut E) pipe.Reject!void`; other types pass), `pipe.Tap(S)` shows each message as debug
 text to a sink `S` (`pub fn line(self: &mut S, dir: []u8, n: u64, text: []u8) void`; `Tap(S).to(sink)`, or `init()`
 with `S.init()`), and a layer of your own declares `LEVEL = .Messages`, a `NAME` and

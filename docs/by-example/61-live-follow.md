@@ -55,7 +55,7 @@ pub fn main(env: Env) !void {
     }
     // The server's stop (`http.Stop`); here we stop it by hand.
     defer var stopping = Channel(u8).unbounded(env.allocator())
-    let stop = Cancel.of(&stopping)
+    let stop = Cancel.from(&stopping)
     // A server task: `http.serve_with_task(&env, addr, &app, ROUTES, app.live.follow(&app.count, current))`.
     let follow = app.live.follow(&app.count, current)
     let s = Scheduler.init(env.allocator(), env.clock())?

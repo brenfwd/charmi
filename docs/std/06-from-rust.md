@@ -24,6 +24,6 @@ allocator):
 | `println!("{}", x)` | `fmt("{}\n", x).write_to(dyn io.Writer(&mut out))?` with `var out = env.stdout()` |
 | `std::process::exit(3)` | `process.exit(3)` |
 | `std::env::args()` | `env.args()` |
-| `Command::new("sh").arg("-c").output()` | `env.spawner().output(a, &Command.new(&argv))?` (`.status`, `.stdout`, `.stderr`; `deinit()`) |
-| `Command::new("sh").status()` | `env.spawner().status(a, &Command.new(&argv))?` |
+| `Command::new("sh").arg("-c").output()` | `env.spawner().output(a, &Command.init(&argv))?` (`.status`, `.stdout`, `.stderr`; `deinit()`) |
+| `Command::new("sh").status()` | `env.spawner().status(a, &Command.init(&argv))?` |
 

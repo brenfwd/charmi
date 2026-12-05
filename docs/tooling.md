@@ -438,6 +438,7 @@ plugin rule with a built-in rule's name takes its place.
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
 | `missing-docs` | pedantic | a `pub` function or constant without `///` | - |
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
+| `naming-verbs` | style | a `pub fn new` / `of` / `create` (`File.create` aside) or a `pub` type named `*Failure` (std naming rule) | - |
 | `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
 | `needless-ok` | pedantic | `Ok()` / `Ok({})` ending an `E!void` function or a test (kept after a call that would become the tail) | removes it |
 | `lent-env` | pedantic | `main` or a test taking `env: Env` only to `defer env.finish()`, every other use `env.x` | `env: &Env`, the `defer` removed |
