@@ -8,6 +8,13 @@ from unittest import mock
 from tests import compiler
 
 
+class MissingCompilerTests(unittest.TestCase):
+    def test_a_missing_charmc_names_the_fix_once(self) -> None:
+        with mock.patch.dict(os.environ, {"CHARMC": "/nonexistent/charmc"}):
+            with self.assertRaisesRegex(RuntimeError, "set CHARMC or run ./x dev"):
+                compiler.command()
+
+
 class PinToolCachesTests(unittest.TestCase):
     def test_the_libc_cache_stays_the_callers_after_xdg_moves(self) -> None:
         with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": "/home/u/.cache"}):
