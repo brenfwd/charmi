@@ -767,6 +767,9 @@ pub const Result = linear struct {
     pub mut wasi_files: List(WasiFile),
     /// The functions' escape summaries (`borrow`; the language server's hover).
     pub escapes: List(borrow_fn.FnEscape),
+    /// Sema reported errors, so lowering skipped the erroneous bodies (G66: the borrow checker
+    /// drops what their callers report).
+    pub sema_errors: bool,
     /// The `check` cache of the CIR checkers (`check_and_finish`).
     pub checks: ?checkcache.Session,
     /// Dump text the stages leave (`--dump-cir=lowered`).
@@ -863,6 +866,7 @@ pub const Result = linear struct {
             callgraph: callgraph.CallGraph.init(alloc),
             wasi_files: List(WasiFile).init(alloc),
             escapes: List(borrow_fn.FnEscape).init(alloc),
+            sema_errors: false,
             checks: None,
             dump: List(u8).init(alloc),
             main_stack: DEFAULT_MAIN_STACK,
@@ -975,6 +979,7 @@ pub fn compile_file_stages(
     if not run_steps(env, res, ds)? { return Ok(false) }
     let first_sema_item = ds.len()
     let sema_ok = run_stage(env, "sema", path, opts, res, ds)?
+    res.sema_errors = not sema_ok
     if opts.front_only {
         res.ok = sema_ok and ds.error_count() == 0
         return Ok(res.ok)
@@ -1165,7 +1170,7 @@ pub fn range_checks_after_errors(
     if not lowerable_after_errors(hprog_of(res)) { return Ok() }
     let first = ds.len()
     let ok = match run_stage(env, "lower", path, opts, res, ds) {
-        Ok(true) => match run_stage(env, "ranges", path, opts, res, ds) {
+        Ok(true) => match borrow_and_ranges_after_errors(env, path, opts, res, ds) {
             Ok(_) => true,
             Err(Abort.TooManyErrors) => return Err(Abort.TooManyErrors),
             Err(_) => false,
@@ -1173,19 +1178,39 @@ pub fn range_checks_after_errors(
         Err(Abort.TooManyErrors) => return Err(Abort.TooManyErrors),
         _ => false,
     }
-    keep_range_codes(ds, first, ok)
+    keep_checker_codes(ds, first, ok)
     Ok()
 }
 
-/// Of the diagnostics since `first` of a lowering after errors, keeps the range checks' P-codes,
-/// or none when the lowering or the checks failed: they are extra findings, and a body that
-/// slipped past `HFunction.body_errors` (an erroneous constant it reads) must not add an I0001.
-fn keep_range_codes(ds: &mut Diagnostics, first: u32, ok: bool) void {
+/// The CIR checkers that report on the bodies sema left clean (G66): linearity (the borrow
+/// checker reads what it settles), the borrow checker and the range checks.  A callee whose
+/// body had errors was not lowered: it has no summary, so its callers treat it as keeping
+/// every argument (`escape.callee_summary`).
+fn borrow_and_ranges_after_errors(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+) Abort!void {
+    open_checks(env, path, false, &opts.remote, res, ds)?
+    let _ = run_stage(env, "linearity", path, opts, res, ds)?
+    let _ = run_stage(env, "borrow", path, opts, res, ds)?
+    let _ = run_stage(env, "ranges", path, opts, res, ds)?
+    if mem.replace(&mut res.checks, None) is Some(s) { s.close(env, &opts.remote) }
+    Ok()
+}
+
+/// Of the diagnostics since `first` of a lowering after errors, keeps the borrow checker's
+/// B-codes and the range checks' P-codes, or none when the lowering or the checks failed: they
+/// are extra findings, and a body that slipped past `HFunction.body_errors` (an erroneous
+/// constant it reads) must not add an I0001.
+fn keep_checker_codes(ds: &mut Diagnostics, first: u32, ok: bool) void {
     var i = ds.len()
     while i > first {
         i -%= 1
         let keep = match ds.get(ds.item(i)) {
-            Some(d) => ok and d.code[0] == 80,  // 'P'
+            Some(d) => ok and (d.code[0] == 80 or d.code[0] == 66),  // 'P', 'B'
             None => false,
         }
         if not keep { ds.remove_at(i) }
@@ -1410,7 +1435,15 @@ fn checker_stage(
         linearity.check_program(&mut res.cir, &mut sp.ts, ds, &p, cache, check_threads(opts))?
     } else if name == "borrow" {
         dump_check_keys(env, &res.cir, &sp.ts, ds, &p, checkkey.Checker.Borrow)?
-        borrow_fn.check_program(&res.cir, &mut sp.ts, ds, &p, opts.all_summaries, &mut res.escapes)?
+        borrow_fn.check_program(
+            &res.cir,
+            &mut sp.ts,
+            ds,
+            &p,
+            opts.all_summaries,
+            res.sema_errors,
+            &mut res.escapes,
+        )?
     } else {
         // Temporary: the counters (flows, rechecks, live visits / blocks) go to phases JSON (8b).
         dump_check_keys(env, &res.cir, &sp.ts, ds, &p, checkkey.Checker.Ranges)?

@@ -1,0 +1,202 @@
+// packagerepro: `charmi package verify FILE --reproduce` (docs/proposals/app-packager.md, section 8): rebuild
+// an archive from the source tree and compare it byte for byte.
+
+import diagnostics.Abort
+import std.collections.List
+import std.crypto.hash
+import std.env.Env
+import std.mem
+import tools.packageargs
+import tools.packagemeta
+import tools.packager
+import tools.packagesign
+import tools.packagestage.OUT_DIR
+import tools.packagestage.UNSIGNED_SUMS
+import tools.packagestage.join
+import tools.packagestage.read_bytes
+import tools.packageusage.REPRODUCE_USAGE
+import tools.pkgcmd
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
+
+fn fail(env: &Env, msg: []u8, a: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    join(&mut m, msg, a, "")?
+    Ok(pkgcmd.refuse(env, m.as_slice(), ""))
+}
+
+/// Whether `argv` holds `flag`.
+pub fn has_word(argv: [][]u8, flag: []u8) bool {
+    for w in argv {
+        if eq(w, flag) { return true }
+    }
+    false
+}
+
+/// What `charmi package verify FILE --reproduce` was asked: the archive and the `--prebuilt` pairs to rebuild with.
+const Reproduce = linear struct {
+    file: ?[]u8,
+    prebuilt: List([]u8),
+
+    fn deinit(self: Self) void {
+        let Reproduce { prebuilt, .. } = self
+        prebuilt.deinit()
+    }
+}
+
+// Reads the `verify --reproduce` command line.  Some(status): help (0) or a usage error (2), printed.
+fn parse_reproduce_args(env: &Env, argv: [][]u8, ask: &mut Reproduce) Abort!?u8 {
+    var i: usize = 0
+    while i < argv.len {
+        let word = *(argv.get(i) ?? break)
+        i +%= 1
+        if eq(word, "--reproduce") { continue }
+        if eq(word, "-h") or eq(word, "--help") {
+            let _ = env.stdout().write_all(REPRODUCE_USAGE)
+            return Ok(Some(0))
+        }
+        if eq(word, "--prebuilt") {
+            let v = *(argv.get(i)
+                ?? return Ok(Some(packageargs.usage_error(env, "", word, " needs a value"))))
+            i +%= 1
+            ask.prebuilt.push(word)?
+            ask.prebuilt.push(v)?
+        } else if mem.starts_with(word, "-") or ask.file.is_some() {
+            return Ok(Some(packageargs.usage_error(env, "unexpected argument `", word, "`")))
+        } else {
+            ask.file = Some(word)
+        }
+    }
+    Ok(None)
+}
+
+/// Puts `saved` back at `path` when the rebuild overwrote it with other bytes.
+fn restore_file(env: &Env, path: []u8, saved: []u8) void {
+    defer let now = read_bytes(env, path) ?? return
+    if not mem.eql(now.as_slice(), saved) { let _ = env.fs().write_file(path, saved) }
+}
+
+/// The offset of the first byte where `a` and `b` differ (the shorter's length when one is a prefix).
+fn first_difference(a: []u8, b: []u8) usize {
+    var i: usize = 0
+    while i < a.len and i < b.len and a[i] == b[i] { i +%= 1 }
+    i
+}
+
+// Whether `listed` is the digest `hex`.
+fn digest_is(listed: ?[]u8, hex: []u8) bool {
+    if listed is Some(d) { return mem.eql(d, hex) }
+    false
+}
+
+// The text of the file at `path`, empty when there is none.
+fn text_or_empty(env: &Env, path: []u8) List(u8) {
+    match env.fs().read_file(env.allocator(), path) {
+        Ok(text) => text,
+        Err(_) => List(u8).init(env.allocator()),
+    }
+}
+
+/// `SHA256SUMS.unsigned`: the checksums of the archives before any hook or signature touched them, updated with
+/// this run's `fresh` lines (the archives of earlier runs stay listed).  The exit status.
+pub fn write_unsigned_sums(env: &Env, fresh: []u8) Abort!u8 {
+    let alloc = env.allocator()
+    defer var path = List(u8).init(alloc)
+    join(&mut path, OUT_DIR, "/", UNSIGNED_SUMS)?
+    defer var prior = text_or_empty(env, path.as_slice())
+    defer var merged = List(u8).init(alloc)
+    packager.merge_sums(alloc, prior.as_slice(), fresh, &mut merged)?
+    if env.fs().write_file(path.as_slice(), merged.as_slice()).is_err() {
+        return fail(env, "cannot write ", path.as_slice())
+    }
+    Ok(0)
+}
+
+/// Whether the `SHA256SUMS` beside `path` lists `hex` for `base`.
+fn shipped_is(env: &Env, path: []u8, base: []u8, hex: []u8, alloc: mem.Allocator) Abort!bool {
+    defer var sums_path = List(u8).init(alloc)
+    join(&mut sums_path, path.slice(0, path.len -% base.len) ?? "", "SHA256SUMS", "")?
+    defer var text = text_or_empty(env, sums_path.as_slice())
+    Ok(digest_is(packager.sums_digest_of(alloc, text.as_slice(), base)?, hex))
+}
+
+/// Rebuilds the archive `path` names (`NAME-VERSION-TARGET.tar.gz` or `.zip`, of the package in the current
+/// directory) from the source tree with no hooks, and compares it with `path` byte for byte.  A signed archive is
+/// compared by the digest `SHA256SUMS.unsigned` beside it lists.  The exit status: 0 the same, else 1.
+fn reproduce(env: &Env, path: []u8, prebuilt: [][]u8, rebuild: fn(&Env, [][]u8) Abort!u8) Abort!u8 {
+    let alloc = env.allocator()
+    var manifest = match env.fs().read_file(alloc, "charmi.toml") {
+        Ok(m) => m,
+        Err(_) => return fail(env, "no charmi.toml here: run it at the package's root", ""),
+    }
+    defer manifest.deinit()
+    defer var meta = packagemeta.Meta.init(alloc)
+    if not meta.load(manifest.as_slice())? {
+        return fail(env, "charmi.toml needs [package] name and version to rebuild", "")
+    }
+    defer var prefix = List(u8).init(alloc)
+    join(&mut prefix, meta.dist_name.as_slice(), "-", meta.version.as_slice())?
+    prefix.push(45)?
+    let base = packagesign.basename_of(path)
+    let rest = if mem.starts_with(base, prefix.as_slice()) {
+        base.slice(prefix.len(), base.len)
+    } else {
+        None
+    }
+    let target_ext = rest ?? return fail(env, "not an archive of this package and version: ", base)
+    let zip = mem.ends_with(target_ext, ".zip")
+    if not zip and not mem.ends_with(target_ext, ".tar.gz") {
+        return fail(env, "only a .tar.gz or .zip archive is rebuilt: ", base)
+    }
+    let tgt = target_ext.slice(0, target_ext.len -% (if zip { 4 } else { 7 })) ?? target_ext
+    defer let saved = read_bytes(env, path) ?? return fail(env, "cannot read ", path)
+    defer var sums_path = List(u8).init(alloc)
+    join(&mut sums_path, path.slice(0, path.len -% base.len) ?? "", UNSIGNED_SUMS, "")?
+    defer var listed = text_or_empty(env, sums_path.as_slice())
+    let digest = packager.sums_digest_of(alloc, listed.as_slice(), base)?
+    defer var args = List([]u8).init(alloc)
+    for a in ["--target", tgt, "--unsigned"] { args.push(a)? }
+    if zip { for a in ["--format", "zip"] { args.push(a)? } }
+    for a in prebuilt { args.push(a)? }
+    let status = rebuild(env, args.as_slice())?
+    if status != 0 { return Ok(status) }
+    defer var built_path = List(u8).init(alloc)
+    join(&mut built_path, OUT_DIR, "/", base)?
+    defer let built = read_bytes(env, built_path.as_slice())
+        ?? return fail(env, "the rebuild did not write ", built_path.as_slice())
+    restore_file(env, path, saved.as_slice())  // the rebuild may have been over `path` itself
+    judge(env, path, base, built.as_slice(), saved.as_slice(), digest)
+}
+
+// Reports whether `saved` (at `path`) is genuine against the `built` rebuild; the exit status.  `digest`: what
+// `SHA256SUMS.unsigned` lists for `base`.
+fn judge(env: &Env, path: []u8, base: []u8, built: []u8, saved: []u8, digest: ?[]u8) Abort!u8 {
+    let alloc = env.allocator()
+    let built_sum = hash.sha256(built).hex()
+    let saved_sum = hash.sha256(saved).hex()
+    // `path` is genuine when it is the rebuild, or (a signed archive) the rebuild matches the unsigned digest and
+    // `path` is the file `SHA256SUMS` lists
+    let unsigned_ok = digest_is(digest, &built_sum)
+    let shipped = shipped_is(env, path, base, &saved_sum, alloc)?
+    if mem.eql(&built_sum, &saved_sum) or (unsigned_ok and shipped) {
+        pkgcmd.status(env, "Reproduced", path)
+        return Ok(0)
+    }
+    defer var m = List(u8).init(alloc)
+    join(&mut m, "the rebuilt ", base, " differs from ")?
+    if digest.is_some() and not unsigned_ok {
+        join(&mut m, path, "'s digest in ", UNSIGNED_SUMS)?
+    } else {
+        join(&mut m, path, ": first differing byte ", "")?
+        packagesign.append_u64(&mut m, first_difference(built, saved) as u64)?
+    }
+    Ok(pkgcmd.refuse(env, m.as_slice(), "the rebuilt archive stays in target/package"))
+}
+
+pub fn reproduce_main(env: &Env, argv: [][]u8, rebuild: fn(&Env, [][]u8) Abort!u8) Abort!u8 {
+    defer var ask = Reproduce { file: None, prebuilt: List([]u8).init(env.allocator()) }
+    if parse_reproduce_args(env, argv, &mut ask)? is Some(status) { return Ok(status) }
+    let file = ask.file
+        ?? return Ok(packageargs.usage_error(env, "missing FILE to reproduce", "", ""))
+    reproduce(env, file, ask.prebuilt.as_slice(), rebuild)
+}

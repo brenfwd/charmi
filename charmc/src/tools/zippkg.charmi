@@ -1,0 +1,252 @@
+// zippkg: the reproducible `.zip` of `charmi package --format zip` (docs/proposals/app-packager.md, sections 8
+// and 9): what notarization accepts for macOS and what Windows opens.  The tar's layout (one top directory,
+// entries sorted bytewise, a directory before its contents), a fixed DOS time, deflate at one fixed level, no
+// extra fields, no comments, UTF-8 names.  Unix modes ride in the external attributes (Info-ZIP's way: a
+// symlink is an entry whose data is its target) and Windows extractors ignore them.  No zip64: an archive of
+// 4 GiB or 65535 entries is refused.
+
+import diagnostics.Abort
+import std.collections.List
+import std.compress.deflate
+import std.compress.zip
+import std.hash.crc32
+import std.mem
+import std.testing
+import tools.packager
+
+const DEFLATE_LEVEL: u8 = 9
+const LOCAL_SIG: u64 = 0x04034b50
+const CENTRAL_SIG: u64 = 0x02014b50
+const END_SIG: u64 = 0x06054b50
+const VERSION_NEEDED: u64 = 20  // deflate, directories
+const MADE_BY_UNIX: u64 = 0x0314  // Unix, spec version 2.0
+const FLAG_UTF8: u64 = 0x0800
+const METHOD_STORED: u64 = 0
+const METHOD_DEFLATE: u64 = 8
+const MAX_U32: u64 = 0xffffffff
+const MAX_U16: usize = 65535
+const DOS_EPOCH: u64 = 315532800  // 1980-01-01T00:00:00Z, the earliest DOS time
+const DOS_LATEST: u64 = 4354819198  // 2107-12-31T23:59:58Z
+const SECONDS_PER_DAY: u64 = 86400
+const DOS_DIR_FLAG: u64 = 0x10
+const UNIX_FILE: u64 = 0x8000
+const UNIX_DIR: u64 = 0x4000
+const UNIX_SYMLINK: u64 = 0xA000
+
+fn put_le(out: &mut List(u8), v: u64, n: usize) Abort!void {
+    for i in 0..n {
+        let shift = ((8 *% i) & 63) as u64
+        out.push(((v >> shift) & 255).truncate(u8))?
+    }
+    Ok()
+}
+
+/// `epoch` (UTC seconds) as the DOS date in the high half and time in the low half of a u32, clamped to the
+/// range DOS can say (1980 to 2107).  Seconds have a granularity of 2.
+fn dos_stamp(epoch: u64) u64 {
+    let t = if epoch < DOS_EPOCH {
+        DOS_EPOCH
+    } else if epoch > DOS_LATEST {
+        DOS_LATEST
+    } else {
+        epoch
+    }
+    let days = t / SECONDS_PER_DAY
+    let secs = t % SECONDS_PER_DAY
+    // civil date from days since 1970-01-01 (Hinnant's algorithm)
+    let z = days +% 719468
+    let era = z / 146097
+    let doe = z -% era *% 146097
+    let yoe = (doe -% doe / 1460 +% doe / 36524 -% doe / 146096) / 365
+    let doy = doe -% (365 *% yoe +% yoe / 4 -% yoe / 100)
+    let mp = (5 *% doy +% 2) / 153
+    let day = doy -% (153 *% mp +% 2) / 5 +% 1
+    let month = if mp < 10 { mp +% 3 } else { mp -% 9 }
+    let year = yoe +% era *% 400 +% (if month <= 2 { 1 } else { 0 })
+    let date = ((year -% 1980) << 9) | (month << 5) | day
+    let time = ((secs / 3600) << 11) | (((secs % 3600) / 60) << 5) | ((secs % 60) / 2)
+    (date << 16) | time
+}
+
+/// The external attributes of `it`: its Unix type and mode high, the DOS flags low.
+fn attrs_of(it: &packager.Item) u64 {
+    let kind = if it.is_symlink { UNIX_SYMLINK } else { UNIX_FILE }
+    (kind | it.mode) << 16
+}
+
+const DIR_ATTRS: u64 = ((UNIX_DIR | packager.MODE_EXEC) << 16) | DOS_DIR_FLAG
+
+// Appends one entry to `out` and its central directory record to `central`.  False: it does not fit without zip64.
+fn put_entry(
+    alloc: mem.Allocator,
+    out: &mut List(u8),
+    central: &mut List(u8),
+    path: []u8,
+    data: []u8,
+    attrs: u64,
+    stamp: u64,
+) Abort!bool {
+    let offset = out.len() as u64
+    if offset > MAX_U32 or data.len as u64 > MAX_U32 { return Ok(false) }
+    defer var packed = List(u8).init(alloc)
+    if data.len > 0 { deflate.compress(alloc, data, DEFLATE_LEVEL, &mut packed)? }
+    let deflated = packed.len() > 0 and packed.len() < data.len
+    let body = if deflated { packed.as_slice() } else { data }
+    let method = if deflated { METHOD_DEFLATE } else { METHOD_STORED }
+    let crc = crc32.crc32(data) as u64
+    put_le(out, LOCAL_SIG, 4)?
+    put_le(out, VERSION_NEEDED, 2)?
+    put_le(out, FLAG_UTF8, 2)?
+    put_le(out, method, 2)?
+    put_le(out, stamp & 0xffff, 2)?
+    put_le(out, stamp >> 16, 2)?
+    put_le(out, crc, 4)?
+    put_le(out, body.len as u64, 4)?
+    put_le(out, data.len as u64, 4)?
+    put_le(out, path.len as u64, 2)?
+    put_le(out, 0, 2)?
+    out.extend_from_slice(path)?
+    out.extend_from_slice(body)?
+    put_le(central, CENTRAL_SIG, 4)?
+    put_le(central, MADE_BY_UNIX, 2)?
+    put_le(central, VERSION_NEEDED, 2)?
+    put_le(central, FLAG_UTF8, 2)?
+    put_le(central, method, 2)?
+    put_le(central, stamp & 0xffff, 2)?
+    put_le(central, stamp >> 16, 2)?
+    put_le(central, crc, 4)?
+    put_le(central, body.len as u64, 4)?
+    put_le(central, data.len as u64, 4)?
+    put_le(central, path.len as u64, 2)?
+    put_le(central, 0, 2)?  // extra
+    put_le(central, 0, 2)?  // comment
+    put_le(central, 0, 2)?  // disk
+    put_le(central, 0, 2)?  // internal attributes
+    put_le(central, attrs, 4)?
+    put_le(central, offset, 4)?
+    central.extend_from_slice(path)?
+    Ok(true)
+}
+
+/// Appends the reproducible zip of `top` and `files` to `out`, every entry stamped with `mtime`.  False
+/// (nothing useful appended): `top` is not one clean name, or the archive needs zip64.
+pub fn write_zip(
+    alloc: mem.Allocator,
+    top: []u8,
+    files: &packager.Staging,
+    mtime: u64,
+    out: &mut List(u8),
+) Abort!bool {
+    defer var entries = List(packager.Entry).init(alloc)
+    defer var arena = List(u8).init(alloc)
+    if not packager.lay_out(top, files, false, &mut entries, &mut arena)? { return Ok(false) }
+    if entries.len() > MAX_U16 { return Ok(false) }
+    let stamp = dos_stamp(mtime)
+    defer var central = List(u8).init(alloc)
+    for e in entries.iter() {
+        var data: []u8 = ""
+        var attrs = DIR_ATTRS
+        if files.items.get(e.item) is Some(it) {
+            data = files.data_of(it)
+            attrs = attrs_of(it)
+        }
+        if not put_entry(
+            alloc,
+            out,
+            &mut central,
+            packager.entry_path(arena.as_slice(), e),
+            data,
+            attrs,
+            stamp,
+        )? {
+            return Ok(false)
+        }
+    }
+    let at = out.len() as u64
+    if at +% central.len() as u64 > MAX_U32 { return Ok(false) }
+    out.extend_from_slice(central.as_slice())?
+    put_le(out, END_SIG, 4)?
+    put_le(out, 0, 2)?  // this disk
+    put_le(out, 0, 2)?  // the central directory's disk
+    put_le(out, entries.len() as u64, 2)?
+    put_le(out, entries.len() as u64, 2)?
+    put_le(out, central.len() as u64, 4)?
+    put_le(out, at, 4)?
+    put_le(out, 0, 2)?  // comment
+    Ok(true)
+}
+
+fn fill(s: &mut packager.Staging) Abort!void {
+    let _ = s.put("bin/t.exe", "MZ-binary-binary-binary-binary-binary-binary", true)?
+    let _ = s.put("share/doc/t/README.txt", "hello hello hello hello hello hello", false)?
+    let _ = s.put("share/doc/t/EMPTY", "", false)?
+    Ok()
+}
+
+test "the zip reads back with std.compress.zip: names, contents, directories" (
+    alloc: mem.Allocator,
+) {
+    defer var s = packager.Staging.init(alloc)
+    fill(&mut s)?
+    defer var a = List(u8).init(alloc)
+    testing.expect(write_zip(alloc, "t-1.0-x86_64-windows", &s, 1700000000, &mut a)?)?
+    defer var z = zip.Archive.open(alloc, a.as_slice(), zip.Limits {})?
+    let names: [_][]u8 = [
+        "t-1.0-x86_64-windows/",
+        "t-1.0-x86_64-windows/bin/",
+        "t-1.0-x86_64-windows/bin/t.exe",
+        "t-1.0-x86_64-windows/share/",
+        "t-1.0-x86_64-windows/share/doc/",
+        "t-1.0-x86_64-windows/share/doc/t/",
+        "t-1.0-x86_64-windows/share/doc/t/EMPTY",
+        "t-1.0-x86_64-windows/share/doc/t/README.txt",
+    ]
+    testing.expect_eq(names.len, z.entries().len)?
+    for i in 0..names.len {
+        let got = z.entries().get(i) ?? return Err(Abort.OutOfMemory)
+        testing.expect_eq([]u8, names[i], got.name)?
+    }
+    defer var text = List(u8).init(alloc)
+    let readme = z.find("t-1.0-x86_64-windows/share/doc/t/README.txt")
+        ?? return Err(Abort.OutOfMemory)
+    z.read(readme, &mut text)?
+    testing.expect_eq([]u8, "hello hello hello hello hello hello", text.as_slice())?
+    testing.expect(readme.method == zip.Method.Deflate)?
+}
+
+test "a symlink is an entry holding its target" (alloc: mem.Allocator) {
+    defer var s = packager.Staging.init(alloc)
+    testing.expect(s.put("bin/t", "x", true)?)?
+    testing.expect(s.put_symlink("bin/t2", "t")?)?
+    defer var a = List(u8).init(alloc)
+    testing.expect(write_zip(alloc, "t", &s, 0, &mut a)?)?
+    // stored as is (a one-byte target does not deflate smaller) right after its 30-byte header and name
+    let at = mem.index_of_slice(u8, a.as_slice(), "t/bin/t2") ?? return Err(Abort.OutOfMemory)
+    testing.expect_eq(116 as u8, *(a.get(at +% 8) ?? &0u8))?
+}
+
+test "the same files make the same zip, and the time is the DOS time of the epoch" (
+    alloc: mem.Allocator,
+) {
+    defer var s = packager.Staging.init(alloc)
+    fill(&mut s)?
+    defer var a = List(u8).init(alloc)
+    defer var b = List(u8).init(alloc)
+    testing.expect(write_zip(alloc, "t", &s, 1700000000, &mut a)?)?
+    testing.expect(write_zip(alloc, "t", &s, 1700000000, &mut b)?)?
+    testing.expect(a.len() > 100 and mem.eql(a.as_slice(), b.as_slice()))?
+    // 2023-11-14T22:13:20Z: date (2023-1980) << 9 | 11 << 5 | 14, time 22 << 11 | 13 << 5 | 10
+    testing.expect_eq(
+        ((43 << 9) | (11 << 5) | 14) << 16 | ((22 << 11) | (13 << 5) | 10),
+        dos_stamp(1700000000),
+    )?
+    testing.expect_eq(dos_stamp(DOS_EPOCH), dos_stamp(0))?
+    testing.expect_eq((1 << 5 | 1) << 16, dos_stamp(0))?
+}
+
+test "a bad top directory is refused" (alloc: mem.Allocator) {
+    defer var s = packager.Staging.init(alloc)
+    fill(&mut s)?
+    defer var a = List(u8).init(alloc)
+    testing.expect(not write_zip(alloc, "a/b", &s, 0, &mut a)?)?
+}

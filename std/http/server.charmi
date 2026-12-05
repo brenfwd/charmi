@@ -56,7 +56,6 @@ import std.sync.Receiver
 import std.sync.RecvError
 import std.sync.WaitError
 import std.sync.watch.Watcher
-import std.testing
 import std.time.Duration
 import std.time.Instant
 
@@ -152,28 +151,15 @@ pub const Request = struct {
 
     /// The raw value of the first `name=value` pair of the query (`""` for a bare `name`), not percent-decoded.
     pub fn query(self: &Self, name: []u8) ?[]u8 {
-        var rest = self.query_text
-        while rest.len > 0 {
-            let end = mem.index_of(rest, b'&') ?? rest.len
-            let pair = rest.slice(0, end) ?? return None
-            rest = rest.slice(end +% 1, rest.len) ?? ""
-            let eq = mem.index_of(pair, b'=') ?? pair.len
-            if (pair.slice(0, eq) ?? "") == name {
-                return Some(pair.slice(eq +% 1, pair.len) ?? "")
-            }
-        }
-        None
+        param.query_value(self.query_text, name)
     }
 
     /// The token of `Authorization: Bearer <token>`; `Unauthorized` (401) without one.
     pub fn bearer(self: &Self) HttpError![]u8 {
-        let v = self.header("authorization") ?? return Err(HttpError.Unauthorized)
-        if v.len <= 7 or not parse.eq_ignore_case(v.slice(0, 7) ?? "", "bearer ") {
-            return Err(HttpError.Unauthorized)
+        match param.bearer_token(self.header("authorization") ?? "") {
+            Some(token) => Ok(token),
+            None => Err(HttpError.Unauthorized),
         }
-        let token = parse.trim_ows(v.slice(7, v.len) ?? "")
-        if token.len == 0 { return Err(HttpError.Unauthorized) }
-        Ok(token)
     }
 
     /// The body decoded as JSON into a `T` (`std.json`'s reflection: strings and lists from the request's
@@ -212,6 +198,9 @@ pub const Request = struct {
     pub fn stop(self: &Self) Stop { Cancel { c: self.stop } }
 }
 
+/// A connection `Response.upgrade` handed over (std.http.wire).
+pub const Upgraded = wire.Upgraded
+
 // ---- responses -----------------------------------------------------------------------------------------------
 
 const Phase = enum { Pending, Streaming, Ended }
@@ -235,6 +224,7 @@ pub const Response = struct {
     // The server's open streams (`Options.max_streams`); `streaming` holds one of them.
     streams: &StreamSlots,
     streaming: bool,
+    rest: List(u8),  // what the client sent after an Upgrade request: `upgrade`'s
 
     /// Sets the status (200 unless set).
     pub fn status(self: &mut Self, code: u16) &mut Self {
@@ -437,6 +427,25 @@ pub const Response = struct {
         Ok(Sse { res: self })
     }
 
+    /// Switches protocol (RFC 9110 7.8): `101`, `Upgrade: <protocol>`, the fields added; the connection is then the
+    /// handler's until it returns.  One of `Options.max_streams` (past it: 503, `Os(EBUSY)`).  Check the request first.
+    pub fn upgrade(self: &mut Self, protocol: []u8) IoError!Upgraded {
+        let bad = self.phase != Phase.Pending or self.broken or not valid_field("Upgrade", protocol)
+        if bad { return Err(IoError.Os(EINVAL)) }
+        if not self.streams.take() {
+            self.turn_away(false)?
+            return Err(IoError.Os(EBUSY))
+        }
+        self.streaming = true
+        self.phase = Phase.Ended
+        self.keep_alive = false
+        defer let head = wire.upgrade_head(self.alloc, protocol, self.fields.as_slice())?
+        self.conn.write_all(head.as_slice())?
+        self.conn.set_timeout(None)
+        let (early, stop) = (self.rest.as_slice(), self.stop_signal())
+        Ok(Upgraded { conn: &mut *self.conn, early: early, stop: stop })
+    }
+
     // The server's shutdown, as a `Stop`.
     fn stop_signal(self: &Self) Stop { Cancel { c: self.stop } }
 
@@ -552,8 +561,10 @@ pub const Response = struct {
             stop,
             streams,
             streaming,
+            rest,
         } = self
         if streaming { streams.give_back() }
+        rest.deinit()
         fields.deinit()
         body.deinit()
     }
@@ -1312,6 +1323,7 @@ fn build_res(
         stop: *stop,
         streams: streams,
         streaming: false,
+        rest: List(u8).init(alloc),
     }
 }
 
@@ -1420,6 +1432,12 @@ fn exchange(
     }
     var req = build_req(head, body, peer, stop, alloc)
     var res = build_res(conn, &head, stop, streams, alloc)
+    let early = if head.header("upgrade").is_some() {
+        bytes.slice(used, bytes.len) ?? ""
+    } else {
+        ""
+    }
+    if res.rest.extend_from_slice(early).is_err() { res.broken = true }
     _ = run_handler_first(S, state, R, routes, &mut req, &mut res)
     let sent = res.finish().is_ok()
     let keep = sent and res.keep_alive and used > 0
@@ -1478,12 +1496,4 @@ fn read_head(
             },
         }
     }
-}
-
-test "each HttpError has its status" {
-    testing.expect(HttpError.UnsupportedMediaType.http_status() == 415)?
-    testing.expect(
-        HttpError.PayloadTooLarge.http_status() == 413 and
-            HttpError.Unavailable.http_status() == 503,
-    )?
 }

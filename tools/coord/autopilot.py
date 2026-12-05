@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""The infra autopilot: install, seed and phase B with no coordinator session (`./x autopilot`).
+
+Run every 10 minutes by the user timer `charmi-autopilot.timer` (tools/coord/systemd/).  One pass, in order:
+
+1. install: origin/<trunk> moved since the last install and the change touches charmc/, std/ or pkg/ -> fast-forward
+   the main checkout (clean, on the trunk), publish the -O2 charmc, `./x bootstrap`, smoke it; a failed smoke
+   restores the previous build/bin/charmc.
+2. seed: master-ci is GREEN on a commit newer than the seed's base and a `*-phaseb` branch waits (or the trigger
+   file exists) -> `./x seed-step` on that commit in a scratch worktree, bootstrap + smoke, push the `seed-<sha>`
+   branch and queue it.
+3. phaseb: after a new seed (or a moved branch tip), each unmerged `origin/*-phaseb*` branch: trial no-ff merge on the
+   trunk in a scratch worktree, bootstrap + `./ci.sh --smoke`; green -> queued; conflict or red -> skipped and logged.
+
+Single writer: the autopilot NEVER pushes the trunk.  A seed or phase-B lane is a branch (new branch pushes only,
+never a force) plus `./x queue add --priority`; the queue runner is the only trunk writer (its push lock, its gate,
+its master-ci revert).  The decisions are pure functions (tests/unit/test_autopilot.py); the I/O goes through `Env`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from typing import Callable
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
+
+HOME = os.path.expanduser("~")
+COORD_HOME = os.path.join(HOME, ".local", "share", "charmi-coord")
+MAIN_CHECKOUT = os.path.join(HOME, "source", "charmi")
+MASTER_CI_LATEST = os.path.join(HOME, ".cache", "charmi-tmp", "master-ci", "latest")
+INSTALL_PATHS = ("charmc/", "std/", "pkg/")
+SEED_PATHS = ("charmc/", "std/")
+SEED_MANIFEST = "bootstrap/charmc.wasm.txt"
+PHASEB_GLOB = "origin/*-phaseb*"
+PHASEB_SEPARATOR = "-phaseb"
+SEED_BRANCH_PREFIX = "seed-"
+# Seconds, per step: nothing waits forever.
+T_GIT, T_BUILD, T_SMOKE, T_SEED, T_BOOTSTRAP = 120, 3600, 900, 7200, 3600
+SMOKE_PROGRAM = """pub fn main(env: Env) !void {
+    defer env.finish()
+    env.println("smoke ok")
+    Ok()
+}
+"""
+SKIP_FILE = "autopilot-skip.txt"  # under COORD_HOME: one branch per line, `# reason`
+QUEUE_DIRS = ("pending", "needs-author", "gated", "gating")  # under COORD_HOME/queue: a lane here is the runner's
+
+
+# ---------------------------------------------------------------- decisions (pure)
+
+def touches(paths: list[str], prefixes: tuple[str, ...]) -> bool:
+    return any(p.startswith(prefixes) for p in paths)
+
+
+def should_install(trunk_sha: str, installed_sha: str, changed: list[str]) -> str:
+    """"" when nothing to do, else the reason to install.  `changed`: paths between the installed sha and the trunk."""
+    if trunk_sha == installed_sha:
+        return ""
+    if not installed_sha:
+        return "first install"
+    return "trunk moved under charmc/std/pkg" if touches(changed, INSTALL_PATHS) else ""
+
+
+def should_seed(green_sha: str, seed_base: str, trunk_sha: str, *, descends: bool, phaseb_waiting: bool, trigger: bool,
+                attempted: list[str], seed_queued: bool, moved_under_seed_paths: bool) -> str:
+    """"" when no seed is cut now, else why.  `descends`: green_sha is a strict descendant of the seed's base;
+    `moved_under_seed_paths`: charmc/ or std/ changed between green_sha and the trunk tip (the gate would refuse)."""
+    if not green_sha or green_sha == seed_base or not descends:
+        return ""
+    if seed_queued or green_sha in attempted:
+        return ""
+    if not (phaseb_waiting or trigger):
+        return ""
+    if moved_under_seed_paths:
+        return ""
+    return "manual trigger" if trigger else "phase-B branch waiting"
+
+
+def seed_skip_reason(green_sha: str, seed_base: str, *, descends: bool, moved_under_seed_paths: bool) -> str:
+    """Why a wanted seed cannot be cut yet (logged once), "" when it can."""
+    if green_sha and green_sha != seed_base and descends and moved_under_seed_paths:
+        return f"charmc/std moved after green {green_sha[:9]}; waiting for master-ci on a newer commit"
+    return ""
+
+
+def superseded(name: str, branches: dict[str, str], unmerged: Callable[[str], bool]) -> bool:
+    """`x-phaseb` is superseded when a later sibling `x-phaseb-N` is already merged."""
+    prefix = f"{name}-"
+    return any(other.startswith(prefix) and other[len(prefix):].isdigit() and not unmerged(other) for other in branches)
+
+
+def phaseb_candidates(branches: dict[str, str], unmerged: Callable[[str], bool], queued: set[str],
+                      attempted: dict[str, str], seed_commit: str, skip: frozenset[str] = frozenset()) -> list[str]:
+    """Branch names to try, sorted.  `branches`: name -> tip.  Skipped: the skip list, merged ones (all patches in
+    the trunk), ones whose later `-phaseb-N` sibling is merged, lanes the queue holds, and a (tip, seed commit)
+    pair already tried (a red one is retried only when the branch or the seed moves)."""
+    out = []
+    for name in sorted(branches):
+        if name in skip or name in queued or not unmerged(name) or superseded(name, branches, unmerged):
+            continue
+        if attempted.get(name) == f"{branches[name]}@{seed_commit}":
+            continue
+        out.append(name)
+    return out
+
+
+def parse_master_ci(text: str) -> tuple[str, str]:
+    """(sha, verdict) of master-ci's `latest` line (`<sha> GREEN|RED ...`); ("", "") when malformed."""
+    parts = text.split()
+    return (parts[0], parts[1]) if len(parts) >= 2 else ("", "")
+
+
+# ---------------------------------------------------------------- environment
+
+class Result:
+    def __init__(self, code: int, out: str):
+        self.code, self.out = code, out
+
+    @property
+    def ok(self) -> bool:
+        return self.code == 0
+
+
+def run_cmd(cmd: list[str], cwd: str, timeout: int, stdin: str = "") -> Result:
+    """Runs `cmd` in its own process group; the group is killed at the timeout (exit 124)."""
+    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         start_new_session=True)
+    try:
+        out, _ = p.communicate(stdin, timeout=timeout)
+        return Result(p.returncode, out)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, _ = p.communicate()
+        return Result(124, (out or "") + f"\n[timeout after {timeout}s]")
+
+
+class Env:
+    """Everything the passes touch: commands, files, the clock, the log.  Tests replace `run` and the paths."""
+
+    def __init__(self, coord_home: str = COORD_HOME, main: str = MAIN_CHECKOUT, master_ci: str = MASTER_CI_LATEST,
+                 run: Callable[..., Result] = run_cmd, now: Callable[[], datetime.datetime] | None = None):
+        self.coord_home, self.main, self.master_ci_file, self.run = coord_home, main, master_ci, run
+        self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
+        self.scratch_root = os.path.dirname(main)
+        self.state_file = os.path.join(coord_home, "autopilot-state.json")
+        self.log_file = os.path.join(coord_home, "autopilot.log")
+        self.waves_file = os.path.join(coord_home, "waves.txt")
+        self.trigger_file = os.path.join(coord_home, "autopilot-seed-now")
+        self.dry = False
+
+    def git(self, *args: str, cwd: str = "", timeout: int = T_GIT) -> Result:
+        return self.run(["git", *args], cwd or self.main, timeout)
+
+    def x(self, *args: str, cwd: str = "", timeout: int = T_BUILD, stdin: str = "") -> Result:
+        return self.run(["./x", *args], cwd or self.main, timeout, stdin)
+
+    def stamp(self) -> str:
+        return self.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def log(self, event: str, msg: str, waves: bool = False) -> None:
+        line = f"{self.stamp()} {event} {msg}"
+        print(line, flush=True)
+        os.makedirs(self.coord_home, exist_ok=True)
+        for path in (self.log_file, self.waves_file) if waves else (self.log_file,):
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+    def load_state(self) -> dict:
+        try:
+            with open(self.state_file, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def save_state(self, state: dict) -> None:
+        tmp = self.state_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=1, sort_keys=True)
+        os.replace(tmp, self.state_file)
+
+    def rev(self, ref: str, cwd: str = "") -> str:
+        r = self.git("rev-parse", "--verify", "-q", ref, cwd=cwd)
+        return r.out.strip() if r.ok else ""
+
+    def changed_paths(self, a: str, b: str) -> list[str]:
+        return self.git("diff", "--name-only", a, b).out.split()
+
+    def is_ancestor(self, a: str, b: str) -> bool:
+        return self.git("merge-base", "--is-ancestor", a, b).ok
+
+    def queue_lanes(self) -> set[str]:
+        """Lane names the queue runner holds (never touched here)."""
+        names: set[str] = set()
+        for d in QUEUE_DIRS:
+            path = os.path.join(self.coord_home, "queue", d)
+            if not os.path.isdir(path):
+                continue
+            for f in os.listdir(path):
+                try:
+                    with open(os.path.join(path, f), encoding="utf-8") as fh:
+                        names.add(json.load(fh)["lane"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    names.add(f.split("-", 1)[-1].removesuffix(".json"))
+        return names
+
+    def smoke(self, cwd: str) -> Result:
+        """`charmc --version`, then run SMOKE_PROGRAM through ./x try run."""
+        v = self.run([os.path.join(cwd, "build", "bin", "charmc"), "--version"], cwd, T_SMOKE)
+        if not v.ok:
+            return v
+        r = self.x("try", "run", cwd=cwd, timeout=T_SMOKE, stdin=SMOKE_PROGRAM)
+        return r if not r.ok or "smoke ok" in r.out else Result(1, "smoke program printed no `smoke ok`\n" + r.out)
+
+
+# ---------------------------------------------------------------- passes
+
+def tail(r: Result, n: int = 3) -> str:
+    return " | ".join(r.out.strip().splitlines()[-n:])[:300]
+
+
+def install_pass(env: Env, state: dict) -> None:
+    git = env.git
+    if not git("fetch", "-q", "origin").ok:
+        return env.log("SKIPPED", "install: git fetch failed")
+    trunk_sha = env.rev(ORIGIN_TRUNK)
+    installed = state.get("installed", "")
+    reason = should_install(trunk_sha, installed, env.changed_paths(installed, trunk_sha) if installed else [])
+    if not reason:
+        if trunk_sha != installed:
+            state["installed"] = trunk_sha  # a move that touches no compiler input: nothing to install
+        return
+    branch = git("rev-parse", "--abbrev-ref", "HEAD").out.strip()
+    dirty = git("status", "--porcelain", "--untracked-files=no").out.strip()
+    if branch != TRUNK or dirty:
+        return env.log("SKIPPED", f"install {trunk_sha[:9]}: main checkout {'dirty' if dirty else 'on ' + branch}", waves=True)
+    if env.dry:
+        return env.log("DRY", f"would install {trunk_sha[:9]} ({reason})")
+    if not git("pull", "--ff-only", "-q").ok:
+        return env.log("SKIPPED", f"install {trunk_sha[:9]}: pull --ff-only failed", waves=True)
+    charmc = os.path.join(env.main, "build", "bin", "charmc")
+    backup = charmc + ".autopilot-prev"
+    had = os.path.exists(charmc)
+    if had:
+        shutil.copy2(charmc, backup)
+    for step, cmd, t in (("publish_o2", ["sh", os.path.join(env.coord_home, "publish_o2.sh")], T_BUILD),
+                         ("bootstrap", ["./x", "bootstrap"], T_BOOTSTRAP)):
+        r = env.run(cmd, env.main, t)
+        if not r.ok:
+            return restore(env, charmc, backup, had, f"install {trunk_sha[:9]}: {step} failed ({tail(r)})")
+    s = env.smoke(env.main)
+    if not s.ok:
+        return restore(env, charmc, backup, had, f"install {trunk_sha[:9]}: smoke failed ({tail(s)})")
+    state["installed"] = trunk_sha
+    env.log("INSTALLED", f"{trunk_sha[:9]} ({reason}), smoke ok", waves=True)
+
+
+def restore(env: Env, charmc: str, backup: str, had: bool, why: str) -> None:
+    if had and os.path.exists(backup):
+        shutil.copy2(backup, charmc)
+    env.log("SKIPPED", why + "; previous compiler kept", waves=True)
+
+
+def read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def parse_skip(text: str) -> frozenset[str]:
+    lines = (line.split("#", 1)[0].strip() for line in text.splitlines())
+    return frozenset(line for line in lines if line)
+
+
+def seed_base(env: Env) -> str:
+    txt = env.git("show", f"{ORIGIN_TRUNK}:{SEED_MANIFEST}").out
+    for line in txt.splitlines():
+        if line.startswith("commit "):
+            return line.split()[1]
+    return ""
+
+
+def phaseb_branches(env: Env) -> dict[str, str]:
+    r = env.git("for-each-ref", "--format=%(refname:short) %(objectname)", f"refs/remotes/{PHASEB_GLOB}")
+    out = {}
+    for line in r.out.splitlines():
+        ref, sha = line.split()
+        out[ref.removeprefix("origin/")] = sha
+    return out
+
+
+def unmerged(env: Env, name: str) -> bool:
+    return any(line.startswith("+") for line in env.git("cherry", ORIGIN_TRUNK, f"origin/{name}").out.splitlines())
+
+
+def scratch_worktree(env: Env, name: str, ref: str) -> str:
+    """A clean detached worktree of `ref` beside the main checkout (recreated each time)."""
+    path = os.path.join(env.scratch_root, f"charmi-autopilot-{name}")
+    if os.path.isdir(path):
+        env.git("worktree", "remove", "--force", path)
+        shutil.rmtree(path, ignore_errors=True)
+    env.git("worktree", "prune")
+    env.git("worktree", "add", "-q", "--detach", path, ref)
+    return path
+
+
+def drop_worktree(env: Env, path: str) -> None:
+    env.git("worktree", "remove", "--force", path)
+
+
+def seed_pass(env: Env, state: dict) -> None:
+    sha, verdict = parse_master_ci(read_text(env.master_ci_file))
+    if verdict != "GREEN":
+        return
+    base = seed_base(env)
+    trunk_sha = env.rev(ORIGIN_TRUNK)
+    descends = bool(base) and sha != base and env.is_ancestor(base, sha)
+    moved = bool(trunk_sha) and bool(env.git("diff", "--name-only", sha, trunk_sha, "--", *SEED_PATHS).out.strip())
+    trigger = os.path.exists(env.trigger_file)
+    waiting = any(unmerged(env, n) for n in phaseb_branches(env))
+    queued_branch = state.get("seed_branch", "")
+    seed_queued = bool(queued_branch) and bool(env.rev(f"origin/{queued_branch}")) and unmerged(env, queued_branch)
+    why = should_seed(sha, base, trunk_sha, descends=descends, phaseb_waiting=waiting, trigger=trigger,
+                      attempted=state.setdefault("seed_attempted", []), seed_queued=seed_queued, moved_under_seed_paths=moved)
+    if not why:
+        wait = seed_skip_reason(sha, base, descends=descends, moved_under_seed_paths=moved) if (waiting or trigger) else ""
+        if wait and state.get("seed_wait_logged") != sha:
+            state["seed_wait_logged"] = sha
+            env.log("SKIPPED", "seed: " + wait)
+        return
+    if env.dry:
+        return env.log("DRY", f"would cut a seed on {sha[:9]} ({why})")
+    state["seed_attempted"].append(sha)
+    if trigger:
+        os.remove(env.trigger_file)
+    branch = SEED_BRANCH_PREFIX + sha[:9]
+    wt = scratch_worktree(env, "seed", sha)
+    try:
+        env.git("checkout", "-q", "-b", branch, cwd=wt)
+        steps = (("seed-step", ["seed-step"], T_SEED), ("bootstrap", ["bootstrap"], T_BOOTSTRAP))
+        for step, args, t in steps:
+            r = env.x(*args, cwd=wt, timeout=t)
+            if not r.ok:
+                return env.log("SKIPPED", f"seed {sha[:9]}: {step} failed ({tail(r)})", waves=True)
+        changed = env.git("diff", "--name-only", sha, "HEAD", cwd=wt).out.split()
+        if not changed or touches(changed, SEED_PATHS) or set(changed) - {SEED_MANIFEST, "third_party/deps.toml"}:
+            return env.log("SKIPPED", f"seed {sha[:9]}: seed commit changed {changed or 'nothing'}", waves=True)
+        s = env.smoke(wt)
+        if not s.ok:
+            return env.log("SKIPPED", f"seed {sha[:9]}: smoke failed ({tail(s)})", waves=True)
+        enqueue(env, state, wt, branch, "seed", tests="", why=f"seed on green {sha[:9]}")
+        state["seed_branch"] = branch
+    finally:
+        drop_worktree(env, wt)
+
+
+def enqueue(env: Env, state: dict, wt: str, branch: str, kind: str, tests: str, why: str) -> bool:
+    """Pushes `branch` when it is local only (never forced) and queues it with --priority: the runner writes the trunk."""
+    if env.rev(f"origin/{branch}") == "":
+        if not env.git("push", "-u", "origin", branch, cwd=wt, timeout=T_BUILD).ok:
+            env.log("SKIPPED", f"{kind} {branch}: push failed", waves=True)
+            return False
+    args = ["queue", "add", branch, "--priority"] + (["--tests", tests] if tests else [])
+    r = env.x(*args, cwd=wt, timeout=T_GIT * 2)
+    if not r.ok:
+        env.log("SKIPPED", f"{kind} {branch}: queue add failed ({tail(r)})", waves=True)
+        return False
+    state.setdefault("queued", {})[branch] = env.rev(f"origin/{branch}")
+    env.log("QUEUED", f"{branch} priority ({why})", waves=True)
+    return True
+
+
+def phaseb_pass(env: Env, state: dict) -> None:
+    base = seed_base(env)
+    attempted = state.setdefault("phaseb_attempted", {})
+    branches = phaseb_branches(env)
+    todo = phaseb_candidates(branches, lambda n: unmerged(env, n), env.queue_lanes() | set(state.get("queued", {})), attempted, base,
+                              parse_skip(read_text(os.path.join(env.coord_home, SKIP_FILE))))
+    for name in todo:
+        key = f"{branches[name]}@{base}"
+        if env.dry:
+            env.log("DRY", f"would try {name}")
+            continue
+        attempted[name] = key
+        try_phaseb(env, state, name)
+
+
+def try_phaseb(env: Env, state: dict, name: str) -> None:
+    wt = scratch_worktree(env, "phaseb", ORIGIN_TRUNK)
+    try:
+        m = env.git("merge", "--no-ff", "--no-edit", f"origin/{name}", cwd=wt)
+        if not m.ok:
+            env.git("merge", "--abort", cwd=wt)
+            return env.log("SKIPPED", f"phaseb {name}: conflict with {TRUNK} ({tail(m)})", waves=True)
+        b = env.x("bootstrap", cwd=wt, timeout=T_BOOTSTRAP)
+        if not b.ok:
+            return env.log("SKIPPED", f"phaseb {name}: bootstrap red ({tail(b)})", waves=True)
+        c = env.x("run", "--", "./ci.sh", "--smoke", cwd=wt, timeout=T_BUILD)
+        if not c.ok:
+            return env.log("SKIPPED", f"phaseb {name}: ci --smoke red ({tail(c)})", waves=True)
+        enqueue(env, state, wt, name, "phaseb", tests="", why="trial merge, bootstrap and smoke green")
+    finally:
+        drop_worktree(env, wt)
+
+
+def landed_pass(env: Env, state: dict) -> None:
+    """Logs LANDED for each queued branch that has reached the trunk."""
+    for branch, tip in sorted(state.get("queued", {}).items()):
+        if tip and env.is_ancestor(tip, ORIGIN_TRUNK):
+            env.log("LANDED", f"{branch} (queued by autopilot)", waves=True)
+            del state["queued"][branch]
+
+
+PASSES: dict[str, Callable[[Env, dict], None]] = {
+    "install": install_pass, "seed": seed_pass, "phaseb": phaseb_pass,
+}
+
+
+def run_passes(env: Env, names: list[str]) -> int:
+    """One locked pass; an exception in one step is logged and the next step still runs."""
+    os.makedirs(env.coord_home, exist_ok=True)
+    with open(os.path.join(env.coord_home, "autopilot.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            env.log("BUSY", "another autopilot run holds the lock")
+            return 0
+        state = env.load_state()
+        if env.git("fetch", "-q", "origin").ok:
+            landed_pass(env, state)
+        for name in names:
+            try:
+                PASSES[name](env, state)
+            except Exception as e:  # noqa: BLE001  one step's bug never stops the others
+                env.log("ERROR", f"{name}: {type(e).__name__}: {e}")
+            if not env.dry:
+                env.save_state(state)
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+UNITS = ("charmi-autopilot.service", "charmi-autopilot.timer")
+
+
+def status(env: Env) -> int:
+    st = env.load_state()
+    print(f"installed: {st.get('installed', '-')[:9]}  seed_branch: {st.get('seed_branch', '-')}  "
+          f"queued: {sorted(st.get('queued', {}))}  trigger: {os.path.exists(env.trigger_file)}")
+    r = subprocess.run(["systemctl", "--user", "is-active", "charmi-autopilot.timer"], capture_output=True, text=True)
+    print("timer:", r.stdout.strip() or r.stderr.strip())
+    if os.path.exists(env.log_file):
+        with open(env.log_file, encoding="utf-8") as f:
+            print("".join(f.readlines()[-8:]), end="")
+    return 0
+
+
+def systemctl_units(enable: bool) -> int:
+    unit_dir = os.path.join(HOME, ".config", "systemd", "user")
+    if enable:
+        os.makedirs(unit_dir, exist_ok=True)
+        for u in UNITS:
+            shutil.copy2(os.path.join(HERE, "systemd", u), os.path.join(unit_dir, u))
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        return subprocess.run(["systemctl", "--user", "enable", "--now", "charmi-autopilot.timer"]).returncode
+    return subprocess.run(["systemctl", "--user", "disable", "--now", "charmi-autopilot.timer"]).returncode
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("cmd", choices=["status", "run", "install", "seed", "phaseb", "enable", "disable", "seed-now"])
+    ap.add_argument("--dry-run", action="store_true", help="decide and log, change nothing")
+    args = ap.parse_args(argv)
+    env = Env()
+    env.dry = args.dry_run
+    if args.cmd == "status":
+        return status(env)
+    if args.cmd in ("enable", "disable"):
+        return systemctl_units(args.cmd == "enable")
+    if args.cmd == "seed-now":
+        open(env.trigger_file, "a").close()
+        env.log("TRIGGER", "seed requested by hand")
+        return 0
+    return run_passes(env, ["install", "seed", "phaseb"] if args.cmd == "run" else [args.cmd])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

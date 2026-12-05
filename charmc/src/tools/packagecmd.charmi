@@ -29,14 +29,22 @@ import tools.debpkg
 import tools.licenses
 import tools.ocicmd
 import tools.ocipkg
+import tools.packageargs.Options
+import tools.packageargs.no_options
+import tools.packageargs.parse_args
+import tools.packageargs.usage_error
 import tools.packagebins
 import tools.packagebrew
 import tools.packageinclude
 import tools.packagemeta
 import tools.packageplan
+import tools.packageprograms
 import tools.packager
+import tools.packagerepro
 import tools.packagesign
 import tools.packagestage.ABOUT_FILE
+import tools.packagestage.OUT_DIR
+import tools.packagestage.UNSIGNED_SUMS
 import tools.packagestage.join
 import tools.packagestage.read_bytes
 import tools.packagestage.stage_tree
@@ -45,8 +53,8 @@ import tools.pkgcmd
 import tools.readmetext
 import tools.rpmpkg
 import tools.sdunit
+import tools.zippkg
 
-const OUT_DIR: []u8 = "target/package"
 const ARTIFACTS_DIR: []u8 = "target/release/artifacts"
 const LICENSE_PREFIXES: [_][]u8 = ["LICENSE", "COPYING", "NOTICE"]
 const DOC_PREFIX: []u8 = "share/doc/"
@@ -76,22 +84,8 @@ const Run = struct {
     bins: &packagebins.Bins,
     /// `--dry-run`: stage and print, write nothing.
     dry_run: bool,
-}
-
-// The command line, after the command.
-const Options = linear struct {
-    all_targets: bool,
-    prebuilt: List([]u8),
-    sign_key: ?[]u8,
-    passphrase_file: ?[]u8,
-    allow_toolchain_mismatch: bool,
-    dry_run: bool,
-    json: bool,
-
-    fn deinit(self: Self) void {
-        let Options { prebuilt, .. } = self
-        prebuilt.deinit()
-    }
+    /// False (`--unsigned`): no post-link or post-archive hook runs and nothing is signed.
+    hooks: bool,
 }
 
 fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
@@ -267,9 +261,24 @@ fn stage_files(
     tgt: []u8,
     st: &mut packager.Staging,
     art_dir: []u8,
+    work: []u8,
     ends: &mut List(usize),
 ) Abort!u8 {
-    var staged = stage_tree(env, st, art_dir, "", not run.completions)?
+    let merged = run.prebuilt.len == 0 and multi_program(run)
+    if merged {
+        let status = packageprograms.stage_artifacts(
+            env,
+            run.manifest,
+            run.bins,
+            run.dist_name,
+            run.meta.description.as_slice(),
+            work,
+            not run.completions,
+            st,
+        )?
+        if status != 0 { return Ok(status) }
+    }
+    var staged = merged or stage_tree(env, st, art_dir, "", not run.completions)?
     ends.push(st.items.len())?
     staged = staged and
         run.bins.stage_services(
@@ -427,6 +436,7 @@ fn run_hook(
     subject_key: []u8,
     subject: []u8,
 ) Abort!u8 {
+    if not run.hooks { return Ok(0) }
     defer var cmd = List(u8).init(env.allocator())
     if not hook_command(run, tgt, stage, &mut cmd)? { return Ok(0) }
     if tgt.len >= 5 and mem.ends_with(tgt, "macos") and not target.is_macos() {
@@ -510,16 +520,11 @@ fn collect_env(env: &Env, vars: &mut List(u8), ends: &mut List(usize)) Abort!voi
     Ok()
 }
 
+/// Whether the package has several programs (or names its one in `[[bin]]`): each is built with `--bin NAME`.
+fn multi_program(run: &Run) bool { run.bins.explicit or run.bins.count() > 1 }
+
 fn make_binary(env: &Env, run: &Run, tgt: []u8, program: []u8, path: []u8, art: []u8) Abort!bool {
     if run.prebuilt.len > 0 { return copy_prebuilt(env, run, program, path) }
-    if run.bins.explicit {
-        let _ = pkgcmd.refuse(
-            env,
-            "building the programs of a `[[bin]]` package is not written yet (`charmi build --bin`)",
-            "build each program, then pass `--prebuilt NAME=FILE` once per program",
-        )
-        return Ok(false)
-    }
     let exe = match env.current_exe(env.allocator()) {
         Ok(e) => e,
         Err(_) => {
@@ -541,6 +546,10 @@ fn make_binary(env: &Env, run: &Run, tgt: []u8, program: []u8, path: []u8, art: 
         "-o",
         path,
     ] { argv.push(arg)? }
+    if multi_program(run) {
+        argv.push("--bin")?
+        argv.push(program)?
+    }
     if run.strip and is_linux(tgt) {
         argv.push("--link-arg")?
         argv.push("-Wl,--strip-all")?
@@ -584,11 +593,18 @@ fn stage_target(
     defer var art_dir = List(u8).init(alloc)
     if run.prebuilt.len > 0 {
         artifacts_dir(env, triple_of(tgt), &mut art_dir)?
+    } else if multi_program(run) {
+        // the primary program's artifacts stand for the package (its about.txt, ...)
+        packageprograms.art_dir_of(
+            work.as_slice(),
+            run.bins.name_at(run.bins.primary),
+            &mut art_dir,
+        )?
     } else {
         join(&mut art_dir, work.as_slice(), "/artifacts", "")?
     }
     defer var programs = List([]u8).init(alloc)
-    run.bins.list(&mut programs)?
+    packageprograms.build_order(run.bins, &mut programs)?
     for program in programs.iter() {
         let staged = stage_program(
             env,
@@ -602,7 +618,7 @@ fn stage_target(
         if staged != 0 { return Ok(staged) }
     }
     ends.push(st.items.len())?
-    let files_st = stage_files(env, run, tgt, st, art_dir.as_slice(), ends)?
+    let files_st = stage_files(env, run, tgt, st, art_dir.as_slice(), work.as_slice(), ends)?
     if files_st != 0 { return Ok(files_st) }
     let links_st = stage_links(env, run, tgt, st)?
     if links_st != 0 { return Ok(links_st) }
@@ -633,7 +649,15 @@ fn stage_program(
     defer var path = List(u8).init(alloc)
     join(&mut path, work, "/", program)?
     pkgcmd.status(env, "Building", tgt)
-    if not make_binary(env, run, tgt, program, path.as_slice(), art_dir)? { return Ok(1) }
+    defer var own_art = List(u8).init(alloc)
+    if multi_program(run) and run.prebuilt.len == 0 {
+        packageprograms.art_dir_of(work, program, &mut own_art)?
+    } else {
+        own_art.extend_from_slice(art_dir)?
+    }
+    if not make_binary(env, run, tgt, program, path.as_slice(), own_art.as_slice())? {
+        return Ok(1)
+    }
     let hooked = run_hook(env, run, tgt, "post-link", "binary", path.as_slice())?
     if hooked != 0 { return Ok(hooked) }
     defer let bin = read_bytes(env, path.as_slice())
@@ -679,24 +703,106 @@ fn write_artifact(
     run_hook(env, run, tgt, "post-archive", "archive", path.as_slice())
 }
 
-/// `NAME-VERSION-TARGET.tar.gz`: the sysroot below one top directory.
-fn write_tarball(
+/// The `NAME-VERSION-TARGET.tar.gz` (`zip`: `.zip`) of the sysroot `st` below one top directory: its file name
+/// appended to `name`, its bytes to `bytes`.  The exit status: 0 built, else refused (reported).
+fn build_archive(
     env: &Env,
     run: &Run,
     tgt: []u8,
     st: &packager.Staging,
-    archives: &mut List(u8),
+    zip: bool,
+    name: &mut List(u8),
+    bytes: &mut List(u8),
 ) Abort!u8 {
     let alloc = env.allocator()
     defer var top = List(u8).init(alloc)
     join(&mut top, run.dist_name, "-", run.version)?
     join(&mut top, "-", tgt, "")?
-    defer var tgz = List(u8).init(alloc)
-    if not packager.write_tar_gz(alloc, top.as_slice(), st, run.epoch, &mut tgz)? {
+    if zip {
+        if not zippkg.write_zip(alloc, top.as_slice(), st, run.epoch, bytes)? {
+            return fail(
+                env,
+                "a path is refused (zip64 would be needed) in the zip below ",
+                top.as_slice(),
+            )
+        }
+    } else if not packager.write_tar_gz(alloc, top.as_slice(), st, run.epoch, bytes)? {
         return fail(env, "a file path is too long for a tar header below ", top.as_slice())
     }
-    top.extend_from_slice(".tar.gz")?
-    write_artifact(env, run, tgt, top.as_slice(), tgz.as_slice(), archives)
+    join(name, top.as_slice(), if zip { ".zip" } else { ".tar.gz" }, "")?
+    Ok(0)
+}
+
+/// Writes the tarball (`zip`: the zip) of `tgt` and runs the post-archive hook on it.
+fn write_archive(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    st: &packager.Staging,
+    zip: bool,
+    archives: &mut List(u8),
+) Abort!u8 {
+    defer var name = List(u8).init(env.allocator())
+    defer var bytes = List(u8).init(env.allocator())
+    let built = build_archive(env, run, tgt, st, zip, &mut name, &mut bytes)?
+    if built != 0 { return Ok(built) }
+    write_artifact(env, run, tgt, name.as_slice(), bytes.as_slice(), archives)
+}
+
+/// `run` with no hook: what `--unsigned` runs.
+fn unhooked(run: &Run) Run {
+    Run {
+        manifest: run.manifest,
+        meta: run.meta,
+        name: run.name,
+        dist_name: run.dist_name,
+        version: run.version,
+        epoch: run.epoch,
+        prebuilt: run.prebuilt,
+        formats: run.formats,
+        completions: run.completions,
+        strip: run.strip,
+        bins: run.bins,
+        dry_run: run.dry_run,
+        hooks: false,
+    }
+}
+
+/// Appends to `sums` the checksum line of the tarball (`zip`: zip) of `tgt` as it is before any hook touched it:
+/// what `verify --reproduce` rebuilds.  A target with a post-link hook is staged again without it.
+fn note_unsigned(
+    env: &Env,
+    run: &Run,
+    tgt: []u8,
+    st: &packager.Staging,
+    zip: bool,
+    sums: &mut List(u8),
+) Abort!u8 {
+    let alloc = env.allocator()
+    defer var cmd = List(u8).init(alloc)
+    let hooked = run.hooks and hook_command(run, tgt, "post-link", &mut cmd)?
+    defer var fresh = packager.Staging.init(alloc)
+    if hooked {
+        defer var long = List(u8).init(alloc)
+        defer var ends = List(usize).init(alloc)
+        let plain = unhooked(run)
+        let staged = stage_target(env, &plain, tgt, &mut fresh, &mut long, &mut ends)?
+        if staged != 0 { return Ok(staged) }
+    }
+    defer var name = List(u8).init(alloc)
+    defer var bytes = List(u8).init(alloc)
+    let built = build_archive(
+        env,
+        run,
+        tgt,
+        if hooked { &fresh } else { st },
+        zip,
+        &mut name,
+        &mut bytes,
+    )?
+    if built != 0 { return Ok(built) }
+    packager.checksum_line(bytes.as_slice(), name.as_slice(), sums)?
+    Ok(0)
 }
 
 /// The Debian package name and version of the package, into `name` and `version`.  The exit status: 0, else
@@ -906,6 +1012,7 @@ fn package_target(
     image: &mut Image,
     brew: &mut brewformula.Extras,
     archives: &mut List(u8),
+    unsigned: &mut List(u8),
 ) Abort!u8 {
     defer var st = packager.Staging.init(env.allocator())
     defer var long = List(u8).init(env.allocator())
@@ -924,8 +1031,16 @@ fn package_target(
         )
         return Ok(0)
     }
-    let tarball = write_tarball(env, run, tgt, &st, archives)?
+    let tarball = write_archive(env, run, tgt, &st, false, archives)?
     if tarball != 0 { return Ok(tarball) }
+    let tar_sum = note_unsigned(env, run, tgt, &st, false, unsigned)?
+    if tar_sum != 0 { return Ok(tar_sum) }
+    if run.formats.zip {
+        let zipped = write_archive(env, run, tgt, &st, true, archives)?
+        if zipped != 0 { return Ok(zipped) }
+        let zip_sum = note_unsigned(env, run, tgt, &st, true, unsigned)?
+        if zip_sum != 0 { return Ok(zip_sum) }
+    }
     if run.formats.brew {
         for it in st.items.iter() { brew.note(st.path_of(it))? }
     }
@@ -968,88 +1083,8 @@ fn write_sidecar(env: &Env, path: []u8) Abort!bool {
     Ok(env.fs().write_file(side.as_slice(), line.as_slice()).is_ok())
 }
 
-/// Prints `error: MSG` and the usage; the exit status 2.
-fn usage_error(env: &Env, msg: []u8, a: []u8, rest: []u8) u8 {
-    var e = env.stderr()
-    for s in ["error: ", msg, a, rest, "\n\n", USAGE] { let _ = e.write_all(s) }
-    2
-}
-
-/// Reads the command line into `opts`, the targets into `wanted` and the `--format` words into `formats`.
-/// Some(status): help (0) or a usage error (2), already printed.
-fn parse_args(
-    env: &Env,
-    argv: [][]u8,
-    opts: &mut Options,
-    wanted: &mut List([]u8),
-    formats: &mut List(u8),
-) Abort!?u8 {
-    var i: usize = 0
-    while i < argv.len {
-        let word = *(argv.get(i) ?? break)
-        i +%= 1
-        if eq(word, "-h") or eq(word, "--help") {
-            let _ = env.stdout().write_all(USAGE)
-            return Ok(Some(0))
-        }
-        if eq(word, "--all-targets") {
-            opts.all_targets = true
-            continue
-        }
-        if eq(word, "--allow-toolchain-mismatch") {
-            opts.allow_toolchain_mismatch = true
-            continue
-        }
-        if eq(word, "--dry-run") {
-            opts.dry_run = true
-            continue
-        }
-        if eq(word, "--json") {
-            opts.json = true
-            continue
-        }
-        // `--opt value` or `--opt=value`
-        let eq_at = mem.index_of(u8, word, 61)
-        let a = word.slice(0, eq_at ?? word.len) ?? word
-        if not (eq(a, "--target") or
-            eq(a, "--prebuilt") or
-            eq(a, "--format") or
-            eq(a, "--sign") or
-            eq(a, "--passphrase-file")) {
-            return Ok(Some(usage_error(env, "unknown option `", a, "`")))
-        }
-        var v = word.slice((eq_at ?? 0) +% 1, word.len) ?? ""
-        if eq_at.is_none() {
-            v = *(argv.get(i) ?? return Ok(Some(usage_error(env, "", a, " needs a value"))))
-            i +%= 1
-        }
-        if eq(a, "--target") {
-            wanted.push(v)?
-        } else if eq(a, "--prebuilt") {
-            opts.prebuilt.push(v)?
-        } else if eq(a, "--sign") {
-            opts.sign_key = Some(v)
-        } else if eq(a, "--passphrase-file") {
-            opts.passphrase_file = Some(v)
-        } else {
-            add_words(v, formats)?
-        }
-    }
-    Ok(None)
-}
-
-/// The comma-separated words of `list`, each followed by a NUL, appended to `out`.
-fn add_words(list: []u8, out: &mut List(u8)) Abort!void {
-    for b in list {
-        out.push(if b == 44 { 0 } else { b })?
-    }
-    Ok(out.push(0)?)
-}
-
-/// The formats of `words` (NUL-terminated; `[package.dist] formats` and `--format`).  None: one is not
-/// written today (reported, with help).
 fn formats_of(env: &Env, words: []u8) Abort!?packagemeta.Formats {
-    var f = packagemeta.Formats { deb: false, rpm: false, oci: false, brew: false }
+    var f = packagemeta.Formats { deb: false, rpm: false, oci: false, brew: false, zip: false }
     defer var parts = List([]u8).init(env.allocator())
     packagemeta.split_nul(words, &mut parts)?
     for w in parts.iter() {
@@ -1066,7 +1101,7 @@ fn formats_of(env: &Env, words: []u8) Abort!?packagemeta.Formats {
 
 /// The checksums of every artifact (`FILE.sha256` for this run's outputs, and `SHA256SUMS` across all
 /// package artifacts in `target/package/`), after every hook has run.
-fn write_checksums(env: &Env, archives: []u8) Abort!u8 {
+fn write_checksums(env: &Env, archives: []u8, unsigned: []u8) Abort!u8 {
     let alloc = env.allocator()
     defer var paths = List([]u8).init(alloc)
     packagemeta.split_nul(archives, &mut paths)?
@@ -1096,7 +1131,7 @@ fn write_checksums(env: &Env, archives: []u8) Abort!u8 {
     if env.fs().write_file(sums_path.as_slice(), sums.as_slice()).is_err() {
         return fail(env, "cannot write ", sums_path.as_slice())
     }
-    Ok(0)
+    packagerepro.write_unsigned_sums(env, unsigned)
 }
 
 /// Notes once when a .deb will be written whose Maintainer has no `<email>` (the default, or a bare name).
@@ -1157,9 +1192,9 @@ fn resolve_targets(
     wanted.sort()?
     Ok(wanted.dedup())
 }
-fn finish_outputs(env: &Env, run: &Run, opts: &Options, archives: []u8) Abort!u8 {
-    let chk_status = write_checksums(env, archives)?  // covers what the hooks left
-    if chk_status != 0 { return Ok(chk_status) }
+fn finish_outputs(env: &Env, run: &Run, opts: &Options, archives: []u8, unsigned: []u8) Abort!u8 {
+    let chk_status = write_checksums(env, archives, unsigned)?  // covers what the hooks left
+    if chk_status != 0 or not run.hooks { return Ok(chk_status) }
     let alloc = env.allocator()
     defer var sums_path = List(u8).init(alloc)  // outlives `to_sign`, which borrows it
     join(&mut sums_path, OUT_DIR, "/SHA256SUMS", "")?
@@ -1245,18 +1280,6 @@ fn check_targets(env: &Env, opts: &Options, wanted: [][]u8) Abort!u8 {
     Ok(0)
 }
 
-fn no_options(alloc: mem.Allocator) Options {
-    Options {
-        all_targets: false,
-        prebuilt: List([]u8).init(alloc),
-        sign_key: None,
-        passphrase_file: None,
-        allow_toolchain_mismatch: false,
-        dry_run: false,
-        json: false
-    }
-}
-
 /// Packages every target, then writes the image of them all.  Exit status: 0 fine, else the failure's.
 fn package_all(
     env: &Env,
@@ -1265,9 +1288,10 @@ fn package_all(
     image: &mut Image,
     brew: &mut brewformula.Extras,
     archives: &mut List(u8),
+    unsigned: &mut List(u8),
 ) Abort!u8 {
     for t in wanted {
-        let st = package_target(env, run, t, image, brew, archives)?
+        let st = package_target(env, run, t, image, brew, archives, unsigned)?
         if st != 0 { return Ok(st) }
     }
     if not run.formats.oci or run.dry_run { return Ok(0) }
@@ -1325,6 +1349,9 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     if argv.get(0) is Some(sub) {
         let rest = argv.slice(1, argv.len) ?? argv.slice(0, 0) ?? argv
         if eq(*sub, "keygen") { return packagesign.keygen_main(env, rest) }
+        if eq(*sub, "verify") and packagerepro.has_word(rest, "--reproduce") {
+            return packagerepro.reproduce_main(env, rest, package_main)
+        }
         if eq(*sub, "verify") { return packagesign.verify_main(env, rest) }
     }
     let status = package_main(env, argv)?
@@ -1357,6 +1384,7 @@ fn run_of(
         strip: packagemeta.bool_at(env.allocator(), manifest, &STRIP_PATH) ?? true,
         bins: bins,
         dry_run: opts.dry_run,
+        hooks: not opts.unsigned,
     })
 }
 
@@ -1393,27 +1421,51 @@ fn package_main(env: &Env, argv: [][]u8) Abort!u8 {
     if format_bad != 0 { return Ok(format_bad) }
     defer var bins = packagebins.Bins.init(alloc)
     if not load_bins(env, manifest.as_slice(), meta.name.as_slice(), &mut bins)? { return Ok(1) }
-    let run = run_of(env, &opts, manifest.as_slice(), &meta, formats, &bins)?
+    packageprograms.discover(env, manifest.as_slice(), meta.name.as_slice(), &mut bins)?
+    run_package(env, &opts, manifest.as_slice(), &meta, formats, &bins, wanted.as_slice())
+}
+
+/// Packages `wanted` and writes the checksums and signatures; the exit status.
+fn run_package(
+    env: &Env,
+    opts: &Options,
+    manifest: []u8,
+    meta: &packagemeta.Meta,
+    formats: packagemeta.Formats,
+    bins: &packagebins.Bins,
+    wanted: [][]u8,
+) Abort!u8 {
+    let alloc = env.allocator()
+    let run = run_of(env, opts, manifest, meta, formats, bins)?
     defer var archives = List(u8).init(alloc)
+    defer var unsigned = List(u8).init(alloc)
     defer var oci_settings = ocicmd.Settings.init(alloc)
-    oci_settings.load(manifest.as_slice(), bins.name_at(bins.entry))?
+    oci_settings.load(manifest, bins.name_at(bins.entry))?
     defer var entry_service = sdunit.Service.init(alloc)
-    bins.load_entry_service(manifest.as_slice(), &mut entry_service)?
+    bins.load_entry_service(manifest, &mut entry_service)?
     defer var image = image_of(alloc, &run, &entry_service, &oci_settings)
     defer var brew = brewformula.Extras.init(alloc, bins.any_service(), oci_settings.instances)
-    let packaged = package_all(env, &run, wanted.as_slice(), &mut image, &mut brew, &mut archives)?
+    let packaged = package_all(
+        env,
+        &run,
+        wanted,
+        &mut image,
+        &mut brew,
+        &mut archives,
+        &mut unsigned,
+    )?
     if packaged != 0 or opts.dry_run { return Ok(packaged) }
     let brewed = packagebrew.write(
         env,
-        &meta,
-        manifest.as_slice(),
+        meta,
+        manifest,
         archives.as_slice(),
         &brew,
-        &bins,
+        bins,
         formats.brew,
     )?
     if brewed != 0 { return Ok(brewed) }
-    let finished = finish_outputs(env, &run, &opts, archives.as_slice())?
+    let finished = finish_outputs(env, &run, opts, archives.as_slice(), unsigned.as_slice())?
     if finished == 0 and opts.json { packageplan.put_artifact_events(env, archives.as_slice())? }
     Ok(finished)
 }

@@ -103,6 +103,10 @@ Platform and tooling
     a named enum lifts each source variant into the same-named payload-free variant (`OutOfMemory`, `InvalidData`),
     as an inferred set already merges them; then `charmc`'s `Abort.of_format` and similar `.map_err(E.of_format)`
     helpers go away.  Decision tostring-utf8-error.
+- **std.wire.typescript: the cross-field annotations** (M, Opus; decision web-socket-wire-ts): `@wire.bits`,
+  `@wire.present_if`, `@wire.tagged_by`, `@wire.sized_by`, `@wire.counted_by`, `@wire.since` / `@wire.until` (with a
+  version in the generated value) and `wire.Uuid` are a compile error at the field today; only needed when a script
+  must speak a third-party protocol.
 - **Build steps follow-ups** (S, Sonnet; review of lane build-steps, decision build-steps): the language server's stale-embed note recomputes the step key (git ls-files, `--version`, input hashes) on every analysis of the file: cache it by the step and its directory's listing, or run it on open/save only; the `Building ...` progress line goes to stderr even under `--json` (route it through the events sink); an `inputs` pattern that matches nothing, or names a path outside the step's directory, is silently ignored (K0206 at the call would be better).
 
 ## Review of c9bde6cc0..cdfc12ccc (review-std, 2026-11-21)

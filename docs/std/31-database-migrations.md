@@ -298,14 +298,16 @@ A migration runs on a plain `sqlite.Conn`; `Db.from_conn` then wraps that same c
 (`into_conn` gives it back, `Db.close` closes it):
 
 ```charmi
-const Schema = struct { pub saves: Save }
+const Schema = struct { pub memberships: Membership }
 const Db = orm.Database(Schema, sqlite.Driver)
 
-@orm.unique_together(["login", "slot"])   // one save per login and slot: a composite UNIQUE index
-const Save = struct {
+@orm.unique_together(["user, org"])   // one membership per user and org: a composite UNIQUE index
+@orm.index(["org, joined_at"])       // a plain composite index, for lookups
+const Membership = struct {
     @orm.primary_key pub id: i64,
-    pub login: []u8,
-    pub slot: i64,
+    pub user: []u8,
+    pub org: i64,
+    pub joined_at: []u8,
 }
 
 const PLAN = migrate.Plan { steps: &[Step.sql("tables", orm.tables_sql(Schema))], objects: "" }
@@ -317,13 +319,15 @@ pub fn open_db(alloc: Allocator, path: []u8) !Db {
     Ok(Db.from_conn(conn))              // `conn` moves in: close the `Db`, not `conn`
 }
 
-// caller: var db = open_db(alloc, "game.db")?; defer db.close()
-//         let _ = db.exec { INSERT INTO saves (login, slot) VALUES ("ada", 1) }?
+// caller: var db = open_db(alloc, "app.db")?; defer db.close()
+//         let _ = db.exec { INSERT INTO memberships (user, org, joined_at) VALUES ("ada", 1, "2026-01-01") }?
 //         a second ("ada", 1) is `Constraint`
 ```
 
-`@orm.unique_together([..])` on the row struct is the composite form of the field's `@orm.unique`: it adds
-`CREATE UNIQUE INDEX "saves.login.slot" ON "saves" ("login", "slot")` (the name is `table.col.col`, or `name = ..`) to
-`create_table`, `tables_sql` and `table_ddl`.  `migrate.compare_schemas` and `check_upgrades` see the index like any
-other, so a table made without it drifts.  An unknown column is a compile error at the struct, and a struct has one
-such key; further ones are `Step.add_unique_index(table, "a, b")`.
+`@orm.unique_together([..])` on the row struct is the composite form of the field's `@orm.unique`: each key is a
+string of comma-separated columns, and `["user, org", "org, email"]` makes two keys.  A key adds
+`CREATE UNIQUE INDEX "memberships.user.org" ON "memberships" ("user", "org")` (named `table.col.col`) to
+`create_table`, `tables_sql` and `table_ddl`.  `@orm.index([..])` on the struct is the same with a plain
+`CREATE INDEX` (a field's own `@orm.index` stays for one column).  `migrate.compare_schemas` and `check_upgrades`
+see both kinds like any other index, so a table made without one drifts.  An unknown column, or a key of one
+column, is a compile error at the struct.

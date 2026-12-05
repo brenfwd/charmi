@@ -164,10 +164,11 @@ const Bufs = linear struct {
 /// Read the file the literal path of an `@embed_file` call names
 /// its bytes, printed and real path, or None after reporting
 /// C0201 / I0102 at the literal.  A literal a macro's `quote` made resolves
-/// relative to the macro's file.  `raw` is the literal's bytes.
-pub fn embed_read(ck: &mut Checker, raw: []u8, span: Span) Abort!?Embedded {
+/// relative to the macro's file.  `raw` is the literal's bytes; `missing`: the help a missing file's C0201
+/// carries (`@embed_file(.., missing = "run tools/stage.sh")`).
+pub fn embed_read(ck: &mut Checker, raw: []u8, span: Span, missing: ?Text) Abort!?Embedded {
     var bufs = Bufs.init(ck.alloc)
-    let r = embed_in(ck, raw, span, &mut bufs)
+    let r = embed_in(ck, raw, span, missing, &mut bufs)
     bufs.deinit()
     r
 }
@@ -232,7 +233,13 @@ pub const Located = struct {
     pub res: Resolved,
 }
 
-fn embed_in(ck: &mut Checker, raw: []u8, span: Span, bufs: &mut Bufs) Abort!?Embedded {
+fn embed_in(
+    ck: &mut Checker,
+    raw: []u8,
+    span: Span,
+    missing: ?Text,
+    bufs: &mut Bufs,
+) Abort!?Embedded {
     let loc = locate(ck, raw, span, bufs, embed.WHAT_FILE)? ?? return Ok(None)
     let ms = loc.ms
     let res = loc.res
@@ -240,7 +247,8 @@ fn embed_in(ck: &mut Checker, raw: []u8, span: Span, bufs: &mut Bufs) Abort!?Emb
     let rd = read_resolved(ck, &res)?
     if not rd.ok {
         var notes = List(Text).init(ck.alloc)
-        let r = embed_failed(ck, &ms, &res, &rd, span, &mut notes, bufs)
+        let help = if rd.missing { missing } else { None }
+        let r = embed_failed(ck, &ms, &res, &rd, span, help, &mut notes, bufs)
         notes.deinit()
         r?
         return Ok(None)
@@ -377,6 +385,7 @@ fn embed_failed(
     res: &Resolved,
     rd: &embed.EmbedRead,
     span: Span,
+    help: ?Text,
     notes: &mut List(Text),
     bufs: &mut Bufs,
 ) Abort!void {
@@ -411,7 +420,7 @@ fn embed_failed(
     embed.failure_message(&mut ck.ds, res, rd, &mut bufs.d)?
     let msg = ck.ds.text(&bufs.d)?
     let code: []u8 = if rd.code[0] == 73 { "I0102" } else { "C0201" }
-    embed_report(ck, code, msg, span, &notes, None)
+    embed_report(ck, code, msg, span, &notes, help)
 }
 
 /// Where the `@embed_file` paths of module `m` may lead:
@@ -561,14 +570,80 @@ pub fn embedded_list(ck: &mut Checker) Abort!List(hir.EmbeddedFile) {
     Ok(out)
 }
 
-/// `@embed_file("path")` (spec 6.1): the bytes of the file as
+/// `@embed_file`'s `missing = "..."` option into `hint` (None without it); false after T0101 for another
+/// keyword argument, a second `missing`, or a value that is not a string literal.
+fn missing_option(
+    ck: &mut Checker,
+    call: ast.BuiltinCall,
+    fallback: Span,
+    hint: &mut ?Text,
+) Abort!bool {
+    var kws = List(ast.NodeId).init(ck.alloc)
+    for x in ck.ast.list(call.kwargs) {
+        if kws.push(x).is_err() {
+            kws.deinit()
+            return Err(Abort.OutOfMemory)
+        }
+    }
+    let r = missing_option_in(ck, &kws, fallback, hint)
+    kws.deinit()
+    r
+}
+
+fn missing_option_in(
+    ck: &mut Checker,
+    kws: &List(ast.NodeId),
+    fallback: Span,
+    hint: &mut ?Text,
+) Abort!bool {
+    for kn in kws.as_slice() {
+        let Some(node) = ck.ast.get(kn) else { continue }
+        let Kind.KwArg(kw) = node.kind else { continue }
+        let kspan = ck.ast.span(kn) ?? fallback
+        let value = core_unparen(ck, kw.value)
+        let lit = match ck.ast.get(value) {
+            Some(v) => match v.kind {
+                Kind.StrLit(s) => Some(s),
+                _ => None,
+            },
+            None => None,
+        }
+        let known = ck.ast.name(kw.name) == "missing"
+        if not known or hint.is_some() or lit.is_none() {
+            let msg = ck.ds.text(
+                if not known {
+                    "`@embed_file` has no such option"
+                } else if hint.is_some() {
+                    "`missing` is given twice"
+                } else {
+                    "`missing` must be a string literal"
+                },
+            )?
+            let label = ck.ds.text(if known { "here" } else { "unknown option" })?
+            let help = ck.ds.text(
+                "the one option is the help a missing file's error shows: `@embed_file(\"staged/server.jar\", missing = \"run tools/stage.sh\")` (spec 6.1)",
+            )?
+            error_full(ck, "T0101", msg, Some(kspan), label, &[], &[], Some(help))?
+            return Ok(false)
+        }
+        let Some(s) = lit else { return Ok(false) }
+        *hint = Some(ck.ds.text(ck.ast.text.get(s.value))?)
+    }
+    Ok(true)
+}
+
+/// `@embed_file("path", missing = "how to make it")` (spec 6.1): the bytes of the file as
 /// an `HStrLit` of type `&[N]u8` carrying the printed path as its origin.
-/// T0101 for another number of arguments or a keyword argument, C0201 for an
-/// argument that is not a string literal.
+/// T0101 for another number of arguments or an unknown keyword argument, C0201 for an
+/// argument that is not a string literal; a missing file's C0201 shows `missing` as its help.
 pub fn check_embed_file(ck: &mut Checker, e: ast.NodeId) Abort!ExprId {
     let node = *ck.ast.get(e)?
     let Kind.BuiltinCall(call) = node.kind else { return Err(Abort.Internal) }
-    if call.args.len != 1 or call.kwargs.len != 0 {
+    var missing: ?Text = None
+    if not missing_option(ck, call, node.span, &mut missing)? {
+        return expr.err_expr(&mut ck.hir, node.span)
+    }
+    if call.args.len != 1 {
         let msg = ck.ds.text("`@embed_file` takes one argument: the path, as a string literal")?
         var lab = List(u8).init(ck.alloc)
         let r = embed_tests.builtin_args_label(&ck.ast, e, &mut lab)
@@ -611,7 +686,7 @@ pub fn check_embed_file(ck: &mut Checker, e: ast.NodeId) Abort!ExprId {
         raw.deinit()
         return Err(Abort.Internal)
     }
-    let got = embed_read(ck, &raw, ln.span)
+    let got = embed_read(ck, &raw, ln.span, missing)
     raw.deinit()
     let g = got? ?? return expr.err_expr(&mut ck.hir, node.span)
     let ty = core.str_lit_type(&mut ck.ts, u64.try_from(g.data.len) ?? 0)?
@@ -692,6 +767,8 @@ pub fn set_search_path(ck: &mut Checker, sp: &search.SearchPath) Abort!void {
     if sp.manifest is Some(mi) and sp.manifests.get(mi as usize) is Some(m) {
         ck.set_embed_manifest_dir(Some(m.dir))
         if m.name is Some(n) { ck.emb.root_pkg_name = n }
+        // `--bin NAME`: the program's name, for its man page and completions.
+        if sp.bin is Some(b) { ck.emb.root_pkg_name = b }
     }
     Ok()
 }
