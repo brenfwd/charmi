@@ -228,7 +228,8 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 | `--progress` | a line on standard error as each analysis and file starts (the default when standard error is a terminal) |
 | `-e 'PATTERN => REPLACEMENT'` | a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt plugins, above): `charmi fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types; repeatable; alone (beside `--rule`'s plugins), no compiler fixes |
 | `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it |
-| `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing; `--check` exits 1 when something is pending |
+| `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing, for every mode (a package or workspace, `--rule`, `builtin:` rules, `-e`, compiler fixes; exit 0); `--check` is the same and exits 1 when something is pending |
+| `-v`, `--verbose` | also list the files without fixes (by default only files with fixes get an `applied N fixes to PATH` line, then one `charmi fix: ...` summary line per kind: rewrites by rule, compiler fixes) |
 | `--allow-dirty` | write into a git tree whose paths have uncommitted changes (refused otherwise) |
 | `--verify=parse` | each file alone, its passes only parsed, files in parallel on the native workers (fmt.fixpoint) |
 | `--stats` | the counted work: `fix-stats: files= prefiltered= parses= passes= analyses= rewrites= rolled_back= cycles= parallel=` |
