@@ -8,3 +8,9 @@ spec) checks every `*_<model>.cfg` next to it.  Toolchain: `./x tla install` (to
 |---|---|---|---|
 | `sync/` | `Channel.tla` | std/sync/channels.charmi, std/sync/wait.charmi | bounded, rendezvous, select, close |
 | `queue/` | `RedStage.tla` | tools/coord/queue_policy.py, queue_runner.py `settle_red` | 1 lane, 2 lanes |
+| `queue/` | `EntryFiles.tla` | queue_runner.py `Entry.move` and its four actors | fixed (2 and 3 lanes), pre-fix |
+| `coord/` | `Autopilot.tla` | tools/coord/autopilot.py, tools/master_ci.sh `heavy_wait` | safe, install-gap |
+| `build/` | `BuildCache.tla` | charmc/src/build/buildcache.charmi `write_atomic`, `load_in` | procs, threads, threads-torn |
+
+A `<Spec>.<name>.cfg` (a dot, not `_`) is a model that fails by design (a bug before its fix, a known gap); `./x tla
+check` skips it unless named with `--cfg`.
