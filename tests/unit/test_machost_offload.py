@@ -236,7 +236,7 @@ class TryStdinTests(unittest.TestCase):
 class TryNoTestsTests(unittest.TestCase):
     def run_try(self, mode: str, code: int, text: str) -> int:
         from xcli import run
-        args = mock.Mock(file="p.charmi", mode=mode, t=5, flags=[])
+        args = mock.Mock(file="p.charmi", mode=mode, t=5, flags=[], after="")
         done = mock.Mock(returncode=code, stdout=text, stderr="")
         with mock.patch.object(run.subprocess, "run", return_value=done), \
                 mock.patch.object(run, "pick_compiler", return_value=("/c/charmc", False)), \

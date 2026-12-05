@@ -29,6 +29,7 @@ import fmt.plugins_load
 import fmt.plugins_read
 import lsp.actions
 import lsp.actions_json
+import lsp.fix_program
 import lsp.fix_web_move
 import std.collections.List
 import std.env.Env
@@ -37,10 +38,11 @@ import std.mem.Allocator
 import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
+import support.sys
 import tools.fix.typed
 
 const USAGE: []u8 =
-    "usage: charmi fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']... [--typed] [--imports] [--diff | --check] [--allow-dirty] [--verify=check|parse] [--stats]\n  apply the project's fmt plugin rewrites (`[fmt] plugins`) to a fixed point, typed and verified: a rewrite that\n  would not type-check is skipped at that site and listed; then every machine-applicable compiler fix\n  (decisions D-1860), to each FILE, directory, package or workspace;\n  --rule FILE      only that plugin's rewrites (`-`: the plugin on standard input; repeatable; `builtin:NAME` for a built-in rule), no compiler fixes\n  -e 'P => R'       a one-off rewrite: the code pattern P (`$x`, `$..xs`, `;`) replaced by R (repeatable), no\n                   compiler fixes\n  --imports        only add the imports the program is missing (each name with one exporter), no rewrites\n  --typed          stop when the program does not type-check (else its files are matched alone, as `charmi fmt` does)\n  --diff           (or --dry-run) print the unified diff instead of writing\n  --check          as --diff, and exit 1 when something is pending\n  --allow-dirty    write into a git tree with uncommitted changes\n  --verify=parse   fix each file alone, only parsing the results (in parallel)\n  --stats          print the counted work\n"
+    "usage: charmi fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']... [--typed] [--imports] [--diff | --check] [-v] [--allow-dirty] [--verify=check|parse] [--stats] [--progress]\n  apply the project's fmt plugin rewrites (`[fmt] plugins`) to a fixed point, typed and verified: a rewrite that\n  would not type-check is skipped at that site and listed; then every machine-applicable compiler fix\n  (decisions D-1860), to each FILE, directory, package or workspace;\n  --rule FILE      only that plugin's rewrites (`-`: the plugin on standard input; repeatable; `builtin:NAME` for a built-in rule, `builtin:option-chain` for T0909's `(x?).f`), no compiler fixes\n  -e 'P => R'       a one-off rewrite: the code pattern P (`$x`, `$..xs`, `;`) replaced by R (repeatable), no\n                   compiler fixes\n  --imports        only add the imports the program is missing (each name with one exporter), no rewrites\n  --typed          stop when the program does not type-check (else its files are matched alone, as `charmi fmt` does)\n  --diff           (or --dry-run) print the unified diff instead of writing\n  --check          as --diff, and exit 1 when something is pending\n  -v, --verbose    also list the files without fixes\n  --allow-dirty    write into a git tree with uncommitted changes\n  --verify=parse   fix each file alone, only parsing the results (in parallel)\n  --stats          print the counted work\n  --progress       a line on standard error as each analysis and file starts (the default on a terminal)\n"
 
 /// `--rule -` reads the plugin from standard input (a heredoc: the one-off migration form of docs/tooling.md).
 const STDIN_RULE: []u8 = "/dev/stdin"
@@ -49,6 +51,8 @@ const Opts = linear struct {
     diff: bool,
     check: bool,
     allow_dirty: bool,
+    /// `-v`: a line for each file, also one without fixes.
+    verbose: bool,
     stats: bool,
     /// `--verify=parse`: each file alone, parsed (fmt.fixpoint), not the typed fixed point.
     parse_only: bool,
@@ -56,21 +60,42 @@ const Opts = linear struct {
     typed_only: bool,
     /// `--imports`: only the compiler's added imports (`actions_json.FixSet.Imports`).
     imports: bool,
+    /// `--progress` (or standard error a terminal): a line as each analysis and file starts.
+    progress: bool,
     /// `--rule` values, `-e` rewrites and paths, as argv indices (a `--rule=FILE` argument's value is
     /// from byte 7).
     rules: List(u32),
     exprs: List(u32),
     paths: List(u32),
 
+    fn init(alloc: Allocator) Self {
+        Opts {
+            diff: false,
+            check: false,
+            allow_dirty: false,
+            verbose: false,
+            stats: false,
+            parse_only: false,
+            typed_only: false,
+            imports: false,
+            progress: false,
+            rules: List(u32).init(alloc),
+            exprs: List(u32).init(alloc),
+            paths: List(u32).init(alloc),
+        }
+    }
+
     fn deinit(self: Self) void {
         let Opts {
             diff: _,
             check: _,
             allow_dirty: _,
+            verbose: _,
             stats: _,
             parse_only: _,
             typed_only: _,
             imports: _,
+            progress: _,
             rules,
             exprs,
             paths,
@@ -87,6 +112,32 @@ fn add_dec(out: &mut List(u8), n: u32) Abort!void { fixpoint.add_dec(out, n) }
 
 // The outcome of `parse`: fine, help asked, or a usage error (its message written).
 const Parsed = enum { Fine, Help, Usage }
+
+// Sets the flag of the switch `a` (`--diff`, `--check`, ...) in `o`; false when `a` is none.
+fn switch(o: &mut Opts, a: []u8) bool {
+    if a == "--dry-run" or a == "--diff" {
+        o.diff = true
+    } else if a == "--check" {
+        o.check = true
+    } else if a == "--allow-dirty" {
+        o.allow_dirty = true
+    } else if a == "-v" or a == "--verbose" {
+        o.verbose = true
+    } else if a == "--stats" {
+        o.stats = true
+    } else if a == "--verify=parse" or a == "--verify=check" {
+        o.parse_only = a == "--verify=parse"
+    } else if a == "--typed" {
+        o.typed_only = true
+    } else if a == "--imports" {
+        o.imports = true
+    } else if a == "--progress" {
+        o.progress = true
+    } else {
+        return false
+    }
+    true
+}
 
 // The command line into `o`; a usage error's message into `msg`.
 fn parse(argv: [][]u8, o: &mut Opts, msg: &mut List(u8)) Abort!Parsed {
@@ -106,22 +157,8 @@ fn parse(argv: [][]u8, o: &mut Opts, msg: &mut List(u8)) Abort!Parsed {
             rule_next = true
         } else if mem.starts_with(u8, a, "--rule=") {
             o.rules.push(at)?
-        } else if a == "--dry-run" or a == "--diff" {
-            o.diff = true
-        } else if a == "--check" {
-            o.check = true
-        } else if a == "--allow-dirty" {
-            o.allow_dirty = true
-        } else if a == "--stats" {
-            o.stats = true
-        } else if a == "--verify=parse" {
-            o.parse_only = true
-        } else if a == "--verify=check" {
-            o.parse_only = false
-        } else if a == "--typed" {
-            o.typed_only = true
-        } else if a == "--imports" {
-            o.imports = true
+        } else if switch(o, a) {
+            continue
         } else if a == "--help" or a == "-h" {
             return Ok(Parsed.Help)
         } else if a.len > 0 and a[0] == b'-' {
@@ -197,6 +234,39 @@ fn dirty(env: &Env, paths: [][]u8, out: &mut List(u8)) Abort!bool {
     Ok(found)
 }
 
+// A file's rewrite outcome: its notes to `stderr`, a failure into `status`, its rule counts added to `per_rule`.
+fn take_outcome(
+    f: &FileFix,
+    per_rule: &mut List(u32),
+    status: &mut u8,
+    stderr: &mut List(u8),
+) Abort!void {
+    add(stderr, f.notes.as_slice())?
+    if f.failed and *status == 0 { *status = 1 }
+    for (r, n) in f.per_rule.enumerate() {
+        if per_rule.get_mut(r) is Some(c) { *c +%= n }
+    }
+    Ok()
+}
+
+// The exit status when the command line asked for help (0) or was wrong (2, `msg` and the usage written); else none.
+fn usage_exit(parsed: Parsed, msg: []u8, stdout: &mut List(u8), stderr: &mut List(u8)) Abort!?u8 {
+    match parsed {
+        Parsed.Help => {
+            add(stdout, USAGE)?
+            Ok(Some(0))
+        },
+        Parsed.Usage => {
+            add(stderr, "error: ")?
+            add(stderr, msg)?
+            add(stderr, "\n")?
+            add(stderr, USAGE)?
+            Ok(Some(2))
+        },
+        Parsed.Fine => Ok(None),
+    }
+}
+
 /// `charmi fix [FILE|DIR...] [--rule FILE]... [--diff | --check] [--allow-dirty]
 /// [--verify=check|parse] [--stats]`: 0; 1 with `--check` when something is pending or for a
 /// rule that forbids what it found; 2 for a usage error, an unreadable or unwritable file or a
@@ -210,90 +280,45 @@ pub fn main(
     workers: ?backend.Workers,
 ) Abort!u8 {
     let alloc = ds.alloc()
-    var o = Opts {
-        diff: false,
-        check: false,
-        allow_dirty: false,
-        stats: false,
-        parse_only: false,
-        typed_only: false,
-        imports: false,
-        rules: List(u32).init(alloc),
-        exprs: List(u32).init(alloc),
-        paths: List(u32).init(alloc),
-    }
-    defer o.deinit()
+    defer var o = Opts.init(alloc)
     defer var msg = List(u8).init(alloc)
-    match parse(argv, &mut o, &mut msg)? {
-        Parsed.Help => {
-            add(stdout, USAGE)?
-            return Ok(0)
-        },
-        Parsed.Usage => {
-            add(stderr, "error: ")?
-            add(stderr, msg.as_slice())?
-            add(stderr, "\n")?
-            add(stderr, USAGE)?
-            return Ok(2)
-        },
-        Parsed.Fine => {},
-    }
+    let parsed = parse(argv, &mut o, &mut msg)?
+    if usage_exit(parsed, msg.as_slice(), stdout, stderr)? is Some(code) { return Ok(code) }
     defer var files = cli.Files.init(ds)
     // The paths and rule files as written.
     defer var paths = List([]u8).init(alloc)
     for k in o.paths { paths.push(*(argv.get(k as usize) ?? continue))? }
     defer var rule_files = List([]u8).init(alloc)
-    rule_values(argv, o.rules.as_slice(), &mut rule_files)?
+    let option_chain = rule_values(argv, o.rules.as_slice(), &mut rule_files)?
     if not gather(env, ds, paths.as_slice(), &mut files, stderr)? { return Ok(2) }
     let writes = not o.diff and not o.check
     if writes and not o.allow_dirty and refuse_dirty(env, alloc, paths.as_slice(), stderr)? {
         return Ok(2)
     }
-    // Temporary (lsp.fix_web_move): std.web's move to the package `web`.
-    let moved = fix_web_move.run(env, ds, &files, writes, stdout)?
+    let rules_only = rule_files.len() > 0 or o.exprs.len() > 0 or option_chain
+    // Temporary (lsp.fix_web_move): std.web's move to the package `web`; not beside `--rule`, `-e` or `--imports`.
+    let moved = if rules_only or o.imports {
+        0
+    } else {
+        fix_web_move.run(env, ds, &files, writes, stdout)?
+    }
     defer var ps = plugins.Set.init(alloc)
-    let rules_only = rule_files.len() > 0 or o.exprs.len() > 0
-    // `-e` alone runs its rewrites alone; with `--rule`, beside those plugins.
-    if not o.imports and (o.exprs.len() == 0 or rule_files.len() > 0) {
+    // `-e` (or `--rule builtin:option-chain`) alone runs its rewrites alone; with `--rule`, beside those plugins.
+    if not o.imports and (rule_files.len() > 0 or not rules_only) {
         if not cli.load_rules(env, ds, rule_files.as_slice(), &mut ps, stderr)? { return Ok(2) }
     }
     if not add_exprs(&mut ps, argv, o.exprs.as_slice(), stderr)? { return Ok(2) }
     if not plugins_load.start(env, &mut ps, stderr)? { return Ok(2) }
+    // `charmi fix` applies the built-in rules' fixes at any level, as `charmi fmt --fix` does.
+    ps.fix_all = true
     var status: u8 = if o.check and moved > 0 { 1 } else { 0 }
     // The files' texts, end to end, and the inputs over them.
     defer var texts = List(u8).init(alloc)
     defer var ends = List(usize).init(alloc)
     defer var readable = List(bool).init(alloc)
-    var k: usize = 0
-    while k < files.count() {
-        let path = files.path(k)
-        k +%= 1
-        defer var one = List(u8).init(alloc)
-        let ok = cli.read_file(env, path, &mut one)? == 0
-        if not ok {
-            add(stderr, "error: cannot read `")?
-            add(stderr, path)?
-            add(stderr, "`\n")?
-            status = 2
-        }
-        add(&mut texts, one.as_slice())?
-        ends.push(texts.len())?
-        readable.push(ok)?
-    }
+    if not read_all(env, &files, &mut texts, &mut ends, &mut readable, stderr)? { status = 2 }
     defer var inputs = List(Input).init(alloc)
-    var start: usize = 0
-    k = 0
-    while k < files.count() {
-        let end = *(ends.get(k) ?? break)
-        if *(readable.get(k) ?? &false) {
-            inputs.push(Input {
-                path: files.path(k),
-                text: texts.as_slice().slice(start, end) ?? ""
-            })?
-        }
-        start = end
-        k +%= 1
-    }
+    readable_inputs(&files, texts.as_slice(), ends.as_slice(), readable.as_slice(), &mut inputs)?
     var outs = List(FileFix).init(alloc)
     defer fixpoint.free_all(outs)
     var st = fixpoint.Stats {}
@@ -304,16 +329,17 @@ pub fn main(
         if plugins_edits.rewrites_any(&ps) {
             fixpoint.run_files(alloc, &mut ps, inputs.as_slice(), workers, &mut outs, &mut st)?
         }
-    } else if typed.rewrites(&ps) {
-        let given = paths.len() > 0
-        if not typed.fix_inputs(
+    } else {
+        let stage = Stage { inputs: inputs.as_slice(), workers: workers, given: paths.len() > 0 }
+        if not typed_then_builtins(
             env,
             ds,
             &mut ps,
-            inputs.as_slice(),
-            given,
+            stage,
             o.typed_only,
             &mut plan,
+            &mut outs,
+            &mut st,
             stderr,
         )? {
             add(
@@ -322,43 +348,47 @@ pub fn main(
             )?
             return Ok(1)
         }
-        st.add(&plan.stats)
         for (r, n) in plan.applied.enumerate() {
             if per_rule.get_mut(r) is Some(c) { *c +%= n }
         }
-        outputs_of(&plan, inputs.as_slice(), &mut outs)?
     }
+    // One analysis per program: the T0909 sites, and which files the compiler fixes need to look at.
+    defer var scan = fix_program.Scan.init(alloc)
+    let shown = o.progress or sys.is_terminal(2)
+    if option_chain or not rules_only {
+        defer var now = List(Input).init(alloc)
+        current(inputs.as_slice(), &outs, &mut now)?
+        fix_program.scan(env, alloc, now.as_slice(), shown, &mut scan)?
+        st.analyses +%= scan.analyses
+        if st.files == 0 { st.files = u32.try_from(inputs.len()) ?? 0 }
+    }
+    if option_chain { option_chain_fixes(inputs.as_slice(), &scan, &mut outs, &mut st)? }
+    // The files the compiler fixes look at (one analysis of the program for each candidate fix).
+    var to_compile: u32 = 0
+    for d in scan.diagnosed { if d { to_compile +%= 1 } }
+    var compiling: u32 = 0
     var pending: u32 = 0
     var changed_files: u32 = 0
+    var tally = CompilerTally { fixes: 0, files: 0 }
     defer var compiled = List(u8).init(alloc)
     defer var err = List(u8).init(alloc)
     for (i, inp) in inputs.enumerate() {
         let path = inp.path
         var cur = inp.text
         if outs.get(i) is Some(f) {
-            add(stderr, f.notes.as_slice())?
-            if f.failed { status = if status == 0 { 1 } else { status } }
-            for (r, n) in f.per_rule.enumerate() {
-                if per_rule.get_mut(r) is Some(c) { *c +%= n }
-            }
+            take_outcome(f, &mut per_rule, &mut status, stderr)?
             cur = f.text.as_slice()
         }
-        if not rules_only {
-            let set = if o.imports { actions_json.FixSet.Imports } else { actions_json.FixSet.All }
-            let n = actions_json.fix_text(env, alloc, path, cur, set, &mut compiled)?
+        // A file without a diagnostic of its own has no compiler fix (the scan's analysis says so).
+        if not rules_only and *(scan.diagnosed.get(i) ?? &true) {
+            compiling +%= 1
+            if shown { compiler_progress(env, alloc, compiling, to_compile, path)? }
+            let n = compiler_fixes(env, path, cur, o.imports, &mut compiled, &mut st)?
             cur = compiled.as_slice()
-            add(stderr, if writes { "applied " } else { "would apply " })?
-            add_dec(stderr, n)?
-            add(stderr, if n == 1 { " fix to " } else { " fixes to " })?
-            add(stderr, path)?
-            add(stderr, "\n")?
-            if n >= actions_json.MAX_FIXES {
-                add(stderr, "warning: stopped at the limit of ")?
-                add_dec(stderr, actions_json.MAX_FIXES)?
-                add(stderr, " fixes per file; fixes may remain: run `charmi fix` again on ")?
-                add(stderr, path)?
-                add(stderr, "\n")?
-            }
+            tally.add(n)
+            if n > 0 or o.verbose { applied_line(n, path, writes, stderr)? }
+        } else if not rules_only and o.verbose {
+            applied_line(0, path, writes, stderr)?
         }
         if cur == inp.text { continue }
         changed_files +%= 1
@@ -391,17 +421,50 @@ pub fn main(
     if st.rewrites > 0 or st.rolled_back > 0 {
         summary(&ps, per_rule.as_slice(), changed_files, &st, writes, stderr)?
     }
+    tally.summary(writes, stderr)?
     if o.stats { stats_line(&st, stderr)? }
     if o.check and pending > 0 and status == 0 { status = 1 }
     Ok(status)
 }
 
-// The `--rule` values at argv indices `ks`.
-fn rule_values(argv: [][]u8, ks: []u32, out: &mut List([]u8)) Abort!void {
+// The `--rule` values at argv indices `ks`, but `builtin:option-chain`: whether it is one of them.
+fn rule_values(argv: [][]u8, ks: []u32, out: &mut List([]u8)) Abort!bool {
+    var option_chain = false
     for k in ks {
         let a = *(argv.get(k as usize) ?? continue)
         let value = if mem.starts_with(u8, a, "--rule=") { a.slice(7, a.len) ?? "" } else { a }
+        if value == fix_program.OPTION_CHAIN_RULE {
+            option_chain = true
+            continue
+        }
         out.push(if value == "-" { STDIN_RULE } else { value })?
+    }
+    Ok(option_chain)
+}
+
+// Each input as the stages so far left it (`outs`, else as read), into `now`.
+fn current(inputs: []Input, outs: &List(FileFix), now: &mut List(Input)) Abort!void {
+    for (i, inp) in inputs.enumerate() {
+        let text = match outs.get(i) {
+            Some(f) => f.text.as_slice(),
+            None => inp.text,
+        }
+        now.push(Input { path: inp.path, text: text })?
+    }
+    Ok()
+}
+
+// An unchanged outcome for each input `outs` has none for yet.
+fn unchanged_outs(inputs: []Input, outs: &mut List(FileFix)) Abort!void {
+    var i = outs.len()
+    while inputs.get(i) is Some(inp) {
+        errdefer var f = FileFix.init(outs.alloc)
+        f.set_text(inp.text, inp.text)?
+        if outs.try_push(f) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.Internal)
+        }
+        i +%= 1
     }
     Ok()
 }
@@ -460,6 +523,191 @@ fn outputs_of(plan: &typed.Plan, inputs: []Input, outs: &mut List(FileFix)) Abor
     Ok()
 }
 
+// Each file of `files` read onto the end of `texts` (its end into `ends`, whether it could be read into
+// `readable`); false after an error in `stderr` for each that could not.
+fn read_all(
+    env: &Env,
+    files: &cli.Files,
+    texts: &mut List(u8),
+    ends: &mut List(usize),
+    readable: &mut List(bool),
+    stderr: &mut List(u8),
+) Abort!bool {
+    var all = true
+    defer var one = List(u8).init(texts.alloc)
+    for k in 0..files.count() {
+        let path = files.path(k)
+        one.clear()
+        let ok = cli.read_file(env, path, &mut one)? == 0
+        if not ok {
+            add(stderr, "error: cannot read `")?
+            add(stderr, path)?
+            add(stderr, "`\n")?
+            all = false
+        }
+        add(texts, one.as_slice())?
+        ends.push(texts.len())?
+        readable.push(ok)?
+    }
+    Ok(all)
+}
+
+// The inputs of the rewrite stages, and whether they were named on the command line.
+const Stage = struct {
+    inputs: []Input,
+    workers: ?backend.Workers,
+    given: bool,
+}
+
+// The plugins' rewrites with sema's types (fix.typed), then the built-in rules' fixes on the result, into
+// `outs`; false when `typed_only` and the program does not type-check.
+fn typed_then_builtins(
+    env: &Env,
+    ds: &mut Diagnostics,
+    ps: &mut plugins.Set,
+    stage: Stage,
+    typed_only: bool,
+    plan: &mut typed.Plan,
+    outs: &mut List(FileFix),
+    st: &mut fixpoint.Stats,
+    stderr: &mut List(u8),
+) Abort!bool {
+    ps.rewriters = plugins.Rewriters.Plugins
+    if typed.rewrites(ps) {
+        if not typed.fix_inputs(env, ds, ps, stage.inputs, stage.given, typed_only, plan, stderr)? {
+            return Ok(false)
+        }
+        st.add(&plan.stats)
+        outputs_of(plan, stage.inputs, outs)?
+    }
+    ps.rewriters = plugins.Rewriters.Builtins
+    if plugins_edits.rewrites_any(ps) {
+        builtin_fixes(ds.alloc(), ps, stage.inputs, stage.workers, outs, st)?
+    }
+    Ok(true)
+}
+
+// `--rule builtin:option-chain`: the T0909 sites of `scan` parenthesized in `outs`.
+fn option_chain_fixes(
+    inputs: []Input,
+    scan: &fix_program.Scan,
+    outs: &mut List(FileFix),
+    st: &mut fixpoint.Stats,
+) Abort!void {
+    unchanged_outs(inputs, outs)?
+    defer var chained = List(u8).init(outs.alloc)
+    for (i, inp) in inputs.enumerate() {
+        let f = outs.get_mut(i) ?? break
+        let n = fix_program.option_chains(
+            scan.chains.as_slice(),
+            i,
+            f.text.as_slice(),
+            &mut chained,
+        )?
+        if n == 0 { continue }
+        f.set_text(chained.as_slice(), inp.text)?
+        st.rewrites +%= n
+        st.passes +%= 1
+    }
+    Ok()
+}
+
+// `charmi fix: compiler fixes (3/12): PATH`.
+fn compiler_progress(env: &Env, alloc: Allocator, nth: u32, count: u32, path: []u8) Abort!void {
+    defer var counter = List(u8).init(alloc)
+    add(&mut counter, "compiler fixes (")?
+    add_dec(&mut counter, nth)?
+    add(&mut counter, "/")?
+    add_dec(&mut counter, count)?
+    add(&mut counter, "): ")?
+    fix_program.progress(env, alloc, counter.as_slice(), path)
+}
+
+// `applied N fixes to PATH` (`would apply` without `writes`), and the warning at the limit.
+fn applied_line(n: u32, path: []u8, writes: bool, stderr: &mut List(u8)) Abort!void {
+    add(stderr, if writes { "applied " } else { "would apply " })?
+    add_dec(stderr, n)?
+    add(stderr, if n == 1 { " fix to " } else { " fixes to " })?
+    add(stderr, path)?
+    add(stderr, "\n")?
+    if n >= actions_json.MAX_FIXES {
+        add(stderr, "warning: stopped at the limit of ")?
+        add_dec(stderr, actions_json.MAX_FIXES)?
+        add(stderr, " fixes per file; fixes may remain: run `charmi fix` again on ")?
+        add(stderr, path)?
+        add(stderr, "\n")?
+    }
+    Ok()
+}
+
+// The inputs over the texts (`ends`: where each file's text ends) of the readable files.
+fn readable_inputs(
+    files: &cli.Files,
+    texts: []u8,
+    ends: []usize,
+    readable: []bool,
+    inputs: &mut List(Input),
+) Abort!void {
+    var start: usize = 0
+    for (k, end) in ends.enumerate() {
+        if *(readable.get(k) ?? &false) {
+            inputs.push(Input { path: files.path(k), text: texts.slice(start, end) ?? "" })?
+        }
+        start = end
+    }
+    Ok()
+}
+
+// The compiler fixes applied so far, over the files they were applied to.
+const CompilerTally = struct {
+    fixes: u32,
+    files: u32,
+
+    fn add(self: &mut Self, n: u32) void {
+        self.fixes +%= n
+        if n > 0 { self.files +%= 1 }
+    }
+
+    // `charmi fix: 5 compiler fixes in 2 files` (`pending in` without `writes`); nothing when there were none.
+    fn summary(self: &Self, writes: bool, out: &mut List(u8)) Abort!void {
+        if self.fixes == 0 { return Ok() }
+        add(out, "charmi fix: ")?
+        add_dec(out, self.fixes)?
+        add(out, if self.fixes == 1 { " compiler fix" } else { " compiler fixes" })?
+        add(out, if writes { " in " } else { " pending in " })?
+        add_dec(out, self.files)?
+        add(out, if self.files == 1 { " file\n" } else { " files\n" })
+    }
+}
+
+// The built-in rules' fixes, file by file and without types (`charmi fmt --fix`'s), over each input as
+// the typed rewrites left it (`outs`, else as read), merged into `outs`.
+fn builtin_fixes(
+    alloc: Allocator,
+    ps: &mut plugins.Set,
+    inputs: []Input,
+    workers: ?backend.Workers,
+    outs: &mut List(FileFix),
+    st: &mut fixpoint.Stats,
+) Abort!void {
+    var fixed = List(FileFix).init(alloc)
+    defer fixpoint.free_all(fixed)
+    // The typed stage counted the same files.
+    let counted = st.files
+    errdefer var now = List(Input).init(alloc)
+    current(inputs, outs, &mut now)?
+    fixpoint.run_files(alloc, ps, now.as_slice(), workers, &mut fixed, st)?
+    now.deinit()
+    if counted > 0 { st.files = counted }
+    for (i, inp) in inputs.enumerate() {
+        let f = fixed.get_mut(i) ?? return Err(Abort.Internal)
+        if outs.get(i) is Some(before) { f.continues(before)? }
+        let _ = f.changed_from(inp.text)
+    }
+    mem.swap(outs, &mut fixed)
+    Ok()
+}
+
 // Whether `path` (a file of the plan) is one of `inputs` (real paths compared).
 fn paired(alloc: mem.Allocator, inputs: []Input, path: []u8) Abort!bool {
     defer var a = List(u8).init(alloc)
@@ -511,6 +759,22 @@ fn summary(
     add(out, "\n")
 }
 
+// The compiler's machine-applicable fixes of `text` (only the imports' with `imports`) into `out`; the
+// number applied, their analyses counted in `st`.
+fn compiler_fixes(
+    env: &Env,
+    path: []u8,
+    text: []u8,
+    imports: bool,
+    out: &mut List(u8),
+    st: &mut fixpoint.Stats,
+) Abort!u32 {
+    let set = if imports { actions_json.FixSet.Imports } else { actions_json.FixSet.All }
+    let done = actions_json.fix_text(env, out.alloc, path, text, set, out)?
+    st.fix_analyses +%= done.analyses
+    Ok(done.applied)
+}
+
 // The counted work, one line (`--stats`; the budget test reads it).
 fn stats_line(st: &fixpoint.Stats, out: &mut List(u8)) Abort!void {
     let fields: [_]([]u8, u32) = [
@@ -519,6 +783,7 @@ fn stats_line(st: &fixpoint.Stats, out: &mut List(u8)) Abort!void {
         ("parses", st.parses),
         ("passes", st.passes),
         ("analyses", st.analyses),
+        ("fix_analyses", st.fix_analyses),
         ("rewrites", st.rewrites),
         ("rolled_back", st.rolled_back),
         ("cycles", st.cycles),

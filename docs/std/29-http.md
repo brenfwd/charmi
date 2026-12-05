@@ -9,7 +9,6 @@ self-signed device is trusted by a pin; a fetch reaches public addresses only, r
 ```charmi
 fn hello(req: &http.Request, res: &mut http.Response) !void {
     res.text("hello\n")
-    Ok()
 }
 
 pub fn main(env: Env) !void {
@@ -21,8 +20,11 @@ pub fn main(env: Env) !void {
 * Routes: `http.get` / `post` / `put` / `patch` / `delete` / `any(pattern, handler)`.  A pattern is literal
   segments, `{name}` (`req.param("name")`, or `req.param_as(i64, "id")?` for a typed parse with 400 on
   invalid/missing values) and a final `{*rest}`.
-* Responses: `res.json(&val)` infers the type (including `orm.Rows(T)` and `orm.OneRow(T)`, answering 404 when an
-  `OneRow` is empty); `res.json_or_404(&opt)` answers with JSON or 404 for `?T` and `orm.OneRow(T)`.
+* Responses: `res.text(s)`, `res.html(s)`, `res.bytes(type, data)` and `res.json(&val)` all return
+  `HttpError!void`: one is a handler's last line as it is, or takes `?` mid-body.  `res.json` infers the type
+  (including `orm.Rows(T)`); an empty `?T` or `orm.OneRow(T)` is `HttpError.NotFound`, a 404.
+* Requests: `req.body()` is the whole body (the client's `ClientResponse.body()` has the same form);
+  `req.json(T)?` decodes it (400 when it is not a `T`), `req.param`, `req.query`, `req.header`, `req.cookie`.
 * Handlers: `fn(req, res) E!void`, or with the server's state first, `fn(state: &S, req, res)`
   (`http.serve_with(&env, addr, &state, routes)`).  The error picks the status: `HttpError`, or any error type
   with `http_status()`; 500 otherwise.
@@ -33,6 +35,33 @@ pub fn main(env: Env) !void {
   write another site's page sent is 403 ("Host names and cross-origin writes" below).
 * Every answer carries `X-Content-Type-Options: nosniff` (once; a handler's own value for the field is kept), so a
   browser never reinterprets a JSON or file answer as HTML.
+
+### A database in the handlers
+
+An `orm.Database` is shared through `&`: put it in the server's state and every handler queries it as is.  Each
+statement takes the connection's lock while it runs (a transaction holds it from `transaction()` to `commit()`),
+so concurrent requests take turns on one SQLite connection:
+
+```charmi
+const Todo = struct { pub id: i64, pub title: String }
+const Db = orm.Database(struct { pub todos: Todo }, sqlite.Driver)
+const App = struct { db: Db }
+
+fn show(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    let id = req.param_as(i64, "id")?
+    let todo = app.db.first { SELECT * FROM todos WHERE id = $id }?
+    res.json(&todo)                              // 404 when there is no such row
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    defer var app = App { db: Db.open(env.alloc(), "app.db")? }
+    app.db.create_tables()?
+    http.serve_with(&env, "127.0.0.1:8080", &app, (http.get("/todos/{id}", show),))
+}
+```
+
+`charmi new --template web` starts from this shape.
 
 ### Live updates and shutdown
 

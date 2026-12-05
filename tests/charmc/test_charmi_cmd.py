@@ -72,8 +72,8 @@ class NewTests(CharmiTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "")
         self.assertEqual(r.stderr, "     Created program package `hello` in hello/\n"
-                                   "        Next: cd hello && charmi run\n")
-        self.assertEqual(self.read("hello", "charmi.toml"), '[package]\nname = "hello"\n')
+                                   "        Next: cd hello && charmi run (and `charmi test`)\n")
+        self.assertEqual(self.read("hello", "charmi.toml"), '[package]\nname = "hello"\nversion = "0.1.0"\n')
         self.assertEqual(self.read("hello", ".gitignore"), "/target/\n")
         self.assertIn("pub fn main(env: &Env) !void", self.read("hello", "src", "main.charmi"))
         if shutil.which("git"):
@@ -122,6 +122,34 @@ class NewTests(CharmiTest):
         r = self.charmi("fmt", "--check", cwd=os.path.join(self.work, "my-lib"))
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
+    def test_new_web_template(self) -> None:
+        """`--template web`: a JSON API over an ORM database and a page; it tests, checks, is formatted, builds
+        and packages with no edit."""
+        r = self.charmi("new", "shop", "--template", "web", "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Created web app package `shop` in shop/", r.stderr)
+        pkg = os.path.join(self.work, "shop")
+        main = self.read("shop", "src", "main.charmi")
+        for want in ("orm.Database(", "http.serve_with(", "res.json(&todos)", "@embed_file(\"page.html\")"):
+            self.assertIn(want, main)
+        self.assertIn("fetch(\"/api/todos\")", self.read("shop", "src", "page.html"))
+        r = self.charmi("test", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("2 passed; 0 failed", r.stdout)
+        r = self.charmi("fmt", "--check", cwd=pkg)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        r = self.charmi("build", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(pkg, "target", "dev", "shop")))
+        r = self.charmi("package", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.charmi("new", "both", "--lib", "--template", "web")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("pick one", r.stderr)
+        r = self.charmi("new", "x", "--template", "cli")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("`--template` takes `web`, not `cli`", r.stderr)
+
     def test_init(self) -> None:
         d = os.path.join(self.work, "tool")
         os.makedirs(d)
@@ -131,10 +159,10 @@ class NewTests(CharmiTest):
             f.write("*.log\n")
         r = self.charmi("init", "--vcs=none", cwd=d)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stderr, "     Created program package `tool`\n        Next: charmi run\n")
+        self.assertEqual(r.stderr, "     Created program package `tool`\n        Next: charmi run (and `charmi test`)\n")
         self.assertEqual(self.read("tool", "notes.txt"), "keep\n")
         self.assertEqual(self.read("tool", ".gitignore"), "*.log\n")  # an existing file is kept
-        self.assertEqual(self.read("tool", "charmi.toml"), '[package]\nname = "tool"\n')
+        self.assertEqual(self.read("tool", "charmi.toml"), '[package]\nname = "tool"\nversion = "0.1.0"\n')
         # twice: refused, nothing written
         r = self.charmi("init", cwd=d)
         self.assertEqual(r.returncode, 1)
@@ -143,7 +171,7 @@ class NewTests(CharmiTest):
         # init PATH with --name
         r = self.charmi("init", "other", "--name", "renamed", "--vcs", "none")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.read("other", "charmi.toml"), '[package]\nname = "renamed"\n')
+        self.assertEqual(self.read("other", "charmi.toml"), '[package]\nname = "renamed"\nversion = "0.1.0"\n')
 
     def test_refusals(self) -> None:
         os.makedirs(os.path.join(self.work, "taken"))
@@ -244,8 +272,11 @@ class StatusAndJsonTests(CharmiTest):
 
     def test_status_lines(self) -> None:
         pkg = self.new_package()
-        with open(os.path.join(pkg, "charmi.toml"), "a", encoding="utf-8") as f:
-            f.write('version = "0.2.0"\n')
+        manifest = os.path.join(pkg, "charmi.toml")
+        with open(manifest, encoding="utf-8") as f:
+            text = f.read().replace('version = "0.1.0"', 'version = "0.2.0"')
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write(text)
         # piped stderr: no status line, hit or miss (spec 8.7)
         r = self.charmi("check", cwd=pkg)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
@@ -419,12 +450,12 @@ class PackageCommandTests(CharmiTest):
         self.assertIn("error: the package in `../util` is `util`, not `lib`", r.stderr)
         self.assertEqual(self.read("app", "charmi.toml"), original + 'util = { path = "../util" }\n')
         r = self.charmi("tree", cwd=app)
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "app\n└── util v0.0.0 (path ../util)\n", ""))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "app\n└── util v0.1.0 (path ../util)\n", ""))
         r = self.charmi("tree", "--json", cwd=app)  # One `package` event per line
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual([json.loads(line) for line in r.stdout.splitlines()], [
             {"type": "package", "name": "app", "version": "0.0.0", "source": "root", "depth": 0, "dev": False, "repeat": False},
-            {"type": "package", "name": "util", "version": "0.0.0", "source": "path", "path": "../util", "depth": 1,
+            {"type": "package", "name": "util", "version": "0.1.0", "source": "path", "path": "../util", "depth": 1,
              "dev": False, "repeat": False},
             {"type": "finished", "status": "ok", "exit": 0}])
         r = self.charmi("remove", "util", cwd=app)

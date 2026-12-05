@@ -109,7 +109,7 @@ COMMANDS = (
     Command("todo", "todo [CHECKLIST]",
             "Open items of a checklist (11c, phase12a, a path); no argument: all with open items", NAV, "docs"),
     Command("st", "st", "One screen of lane state: branch, commits, dirty files, compiler, last gate", NAV, "run"),
-    Command("try", "try [run|check|test] [FILE]", "Compile and run a small program (FILE or stdin), time-limited, output capped",
+    Command("try", "try [run|check|test] [FILE] [-- ARGS]", "Compile and run a small program (FILE or stdin), time-limited, output capped",
             NAV, "run"),
     Command("fmt-try", "fmt-try [--rewrite] [--rules FILE] PATHS...",
             "Run an ad-hoc fmt plugin (rules on stdin) over PATHS: findings and the rewrite diff; --rewrite writes",
@@ -139,6 +139,9 @@ COMMANDS = (
     Command("wait", "wait FILE... [-k REGEX] | --pid PID | --master-ci [SHA]",
             "Wake when a file has a matching line, a process has exited, or master-ci has a verdict\n"
             "(inotify, no polling; exit 124 on a timeout); run it in the background", NAV, "wait"),
+    Command("tla", "tla check SPEC [--cfg CFG] [--workers N] [--apalache] | sany|pcal SPEC | install",
+            "Model-check a TLA+ spec (TLC or Apalache, 4 workers, 4G heap, in charmi.slice): one verdict per\n"
+            "model, the counterexample trace on a violation (skill charmi-tla)", COORD, "tla", needs_slice=True),
     Command("why", "why [LANE|LOGDIR]", "Why a gate failed: verdict, failed stages, distinct failure lines", NAV, "run"),
 )
 
