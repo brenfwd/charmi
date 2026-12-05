@@ -70,6 +70,8 @@ check)
     step uv run python -m unittest tests.charmc.test_charmi_cmd
     # `charmi doc` and doc examples: the site, escaping, links, search, `charmi test` running examples
     step uv run python -m unittest tests.charmc.test_charmi_doc
+    # the built-in lint rules: each fixture of tests/fmt_builtin against its findings and --fix goldens
+    step env CHARMC="$charmc" uv run python -m unittest tests.charmc.test_builtin_lints
     exit $status
     ;;
 *)

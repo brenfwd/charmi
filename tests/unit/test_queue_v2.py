@@ -67,6 +67,26 @@ class RedTrunkTest(NeverWaits, unittest.TestCase):
         self.assertEqual((self.lanes("landed"), self.lanes(qr.NEEDS_AUTHOR)), (["a"], ["c"]))
         self.assertRegex(self.events(), r" EVICTED c spot checks ")
 
+    def test_trunk_green_clears_the_trunk_red_record(self):
+        os.makedirs(qr.queue_dir(), exist_ok=True)
+        qr.write_entry(os.path.join(qr.queue_dir(), qr.TRUNK_RED_FILE), {"trunk": "abc", "since": "t", "stages": {"spot checks": ["x"]}})
+        self.assertEqual(qr.cmd_trunk_green(None), 0)
+        self.assertEqual(qr.trunk_red(), {})
+        self.assertIn(" TRUNK GREEN by hand", self.events())
+
+    def test_a_green_base_probe_drops_only_the_items_it_ran_from_the_trunk_red_record(self):
+        # specs/tla/queue/RedStage.tla RecordKept: a lane red on its own target B, green on the base, said nothing of
+        # the trunk's red A; the whole stage's record was dropped
+        os.makedirs(qr.queue_dir(), exist_ok=True)
+        qr.write_entry(os.path.join(qr.queue_dir(), qr.TRUNK_RED_FILE), {"trunk": "abc", "since": "t", "stages": {"spot checks": ["A", "C"]}})
+        qr.drop_green_items("spot checks", frozenset({"B"}))
+        self.assertEqual(qr.trunk_red()["stages"], {"spot checks": ["A", "C"]})
+        qr.drop_green_items("spot checks", frozenset({"A", "B"}))
+        self.assertEqual(qr.trunk_red()["stages"], {"spot checks": ["C"]})
+        self.assertIn(" TRUNK GREEN spot checks: A pass on ", self.events())
+        qr.drop_green_items("spot checks", frozenset({"C"}))
+        self.assertEqual(qr.trunk_red(), {})
+
     def test_a_fast_lane_lands_on_a_trunk_whose_preflight_is_red(self):
         self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
         self.red_master("lint-bad")
@@ -165,6 +185,46 @@ class BatchTest(NeverWaits, unittest.TestCase):
         entry.move(qr.NEEDS_AUTHOR, reason="EVICTED", held_at="x")
         entry.move("landed")
         self.assertIn("NOTE a: needs-author -> landed is not a move of the lane state machine", self.events())
+
+    # specs/tla/queue/EntryFiles.tla: each actor holds an Entry read earlier, whose file another may have moved.
+    def states_of(self, lane):
+        return [kind for kind in ("pending", "train", qr.NEEDS_AUTHOR, "landed", "removed") if lane in self.lanes(kind)]
+
+    def test_a_stale_entry_moves_nothing_and_the_landing_keeps_its_merge(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        fast_view, gated_view = qr.pending()[0], qr.pending()[0]
+        self.assertTrue(fast_view.move("landed", commit="c", merge="m"))
+        self.assertFalse(gated_view.move("landed", commit="already on master"))  # next_train's stale listing
+        self.assertEqual(self.states_of("a"), ["landed"])
+        with open(fast_view.path, encoding="utf-8") as f:
+            self.assertEqual(base.json.load(f)["merge"], "m")  # master-ci's revert finds the lane by it
+
+    def test_a_precheck_hold_of_a_lane_the_batch_took_leaves_it_in_the_batch_only(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        precheck_view = qr.pending()[0]
+        qr.start_train(self.steps.worktree, qr.pending(), self.steps)
+        qr.hold_for_author(precheck_view, "FAST-RED", "x")
+        self.assertEqual(self.states_of("a"), ["train"])
+
+    def test_a_lane_the_precheck_held_first_is_not_taken_into_the_batch(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        train = qr.pending()
+        qr.hold_for_author(qr.pending()[0], "FAST-RED", "x")
+        qr.start_train(self.steps.worktree, train, self.steps)
+        self.assertEqual((train, self.states_of("a")), ([], [qr.NEEDS_AUTHOR]))
+
+    def test_next_train_leaves_a_fast_lane_to_the_fast_path(self):
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        git(self.main, "fetch", "-q", "origin")
+        git(self.main, "push", "-q", "origin", "origin/a:refs/heads/master")  # the fast thread pushed it, not yet recorded
+        qr.fetch_or_log(self.steps.worktree)
+        self.assertEqual(qr.next_train(self.steps.worktree, self.steps), [])
+        self.assertEqual(self.states_of("a"), ["pending"])  # fast_lane.land records it, with its merge
 
 
 class PrecheckTest(NeverWaits, unittest.TestCase):
