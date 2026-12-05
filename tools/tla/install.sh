@@ -8,7 +8,7 @@
 # Every download is pinned by version and sha256; a bump changes the pair below together.
 set -euo pipefail
 
-TLA_HOME="${CHARMI_TLA_HOME:-$HOME/.local/opt/charmi-tla}"
+TLA_HOME="$HOME/.local/opt/charmi-tla"
 
 TLA2TOOLS_VERSION="v1.8.0"   # MIT; tlaplus/tlaplus release tag
 TLA2TOOLS_SHA256="05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e"

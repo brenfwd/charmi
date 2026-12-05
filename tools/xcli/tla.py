@@ -22,7 +22,7 @@ import time
 
 from xcli.common import ROOT
 
-TLA_HOME = os.environ.get("CHARMI_TLA_HOME") or os.path.expanduser("~/.local/opt/charmi-tla")
+TLA_HOME = os.path.expanduser("~/.local/opt/charmi-tla")  # tools/tla/install.sh puts it there
 INSTALL = os.path.join(ROOT, "tools", "tla", "install.sh")
 LOG_DIR = os.path.join(ROOT, "build", "tla")
 DEFAULT_WORKERS = 4
