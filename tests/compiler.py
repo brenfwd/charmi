@@ -62,7 +62,7 @@ def command() -> list[str]:
     """argv[0:] of the compiler (`build`, `run`, `test`, ... follow)."""
     b = charmc_binary()
     if not os.path.isfile(b):
-        raise RuntimeError(f"no charmc at {b}: build it with `{build_command()}`")
+        raise RuntimeError(f"no charmc at {b}: set CHARMC or run ./x dev (or build it with `{build_command()}`)")
     return [b]
 
 
