@@ -716,9 +716,7 @@ in `specs/tla/<area>/`, each with a README mapping the spec to the code; skill `
 
 - Install (user-local, no sudo): `./x tla install` runs `tools/tla/install.sh`, which fetches pinned, sha256-checked
   tla2tools.jar v1.8.0 (TLC, SANY, PlusCal; MIT) and Apalache 0.63.0 (Apache-2.0) into `~/.local/opt/charmi-tla`,
-  and a Temurin JDK 21 when no JDK 17+ is found.  `--specular` also checks out a pinned
-  [Specular](https://github.com/specular-org/Specular) (Apache-2.0; agent-driven spec writing and bug replay),
-  not set up: its `specular setup` edits agent configuration and runs billable agents, so it is run by hand.  These
+  and a Temurin JDK 21 when no JDK 17+ is found.  These
   are developer tools: nothing is vendored into or linked by Charmi.
 - Check: `./x tla check SPEC.tla [--cfg CFG] [--workers N] [--heap 4g] [--timeout S]` runs TLC on every
   `SPEC_*.cfg` next to the spec (or `--cfg`) inside charmi.slice, 4 workers and a 4 GB heap by default; one verdict
