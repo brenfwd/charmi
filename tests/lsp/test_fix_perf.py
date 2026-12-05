@@ -118,6 +118,26 @@ class FixPerfTest(unittest.TestCase):
                 self.assertIn("would apply 1 fix to src/hits.charmi", r.stderr)
                 self.assertIn("+pub fn x_of(p: ?Point) ?u32 { Some((p?).x) }", r.stdout)
 
+    def test_warnings_without_a_fix_cost_no_compiler_fix_analysis(self):
+        # Every module has a warning no fix applies to (cognitive complexity): one analysis finds them all,
+        # and no file goes through the compiler fixes.
+        nested = "".join(f"{'    ' * (d + 1)}if n > {d} {{\n" for d in range(8))
+        closing = "".join(f"{'    ' * (d + 1)}}}\n" for d in reversed(range(8)))
+        deep = f"pub fn deep(n: u32) u32 {{\n    var x: u32 = 0\n{nested}{'    ' * 9}x = 1\n{closing}    x\n}}\n"
+        for i in range(CLEAN):
+            self.write(f"src/c{i}.charmi", f"pub fn f{i}() u32 {{ {i} }}\n\n{deep}")
+        os.remove(self.hits)
+        os.remove(os.path.join(self.root, "src/orphan.charmi"))
+        self.write("src/main.charmi", "".join(f"import c{i}\n" for i in range(CLEAN))
+                   + "\npub fn main() void {\n" + "".join(f"    let _ = c{i}.f{i}()\n" for i in range(CLEAN)) + "}\n")
+        check = subprocess.run([compiler.charmc_binary(), "check"], cwd=self.root, capture_output=True,
+                               text=True, timeout=600)
+        self.assertEqual(check.stderr.count("cognitive complexity"), CLEAN, check.stderr)
+        r = self.fix("--diff")
+        s = stats(r.stderr)
+        self.assertEqual((s["analyses"], s["fix_analyses"]), (1, 0), r.stderr)
+        self.assertNotIn("charmi fix: compiler fixes (", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

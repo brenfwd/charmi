@@ -9,8 +9,11 @@
 
 import diagnostics.Abort
 import fmt.fixpoint.Input
+import lsp.actions.Actions
+import lsp.actions.collect
 import lsp.actions.eq
 import lsp.actions.published
+import lsp.actions_json.first_candidate
 import lsp.analysis
 import lsp.analysis.Analysis
 import std.collections.List
@@ -77,29 +80,12 @@ pub fn scan(
         let inp = inputs.get(i) ?? break
         if shown { progress(env, alloc, "analyzing the program of ", inp.path)? }
         defer var an = Analysis.init(alloc)
-        for (j, other) in inputs.enumerate() {
-            if j != i { analysis.add_overlay(&mut an, other.path, other.text)? }
-        }
+        overlay_others(&mut an, inputs, i)?
         out.analyses +%= 1
         analysis.analyze(env, &mut an, inp.path, inp.text, None)?
-        // Input index of each of the analysis's files (None: not an input, or not as it is now).
         defer var of_file = List(?usize).init(alloc)
-        var id: u32 = 0
-        while id < an.ds.file_count() {
-            typed.real_of(an.ds.file_path(id), &mut real)?
-            let k = input_at(reals.as_slice(), ends.as_slice(), real.as_slice())
-            var mine: ?usize = None
-            if k is Some(j) and covered.get_mut(j) is Some(c) {
-                *c = true
-                if (inputs.get(j) ?? continue).text == an.ds.file_text(id) {
-                    mine = k
-                } else if out.diagnosed.get_mut(j) is Some(d) {
-                    *d = true
-                }
-            }
-            of_file.push(mine)?
-            id +%= 1
-        }
+        let names = Names { reals: reals.as_slice(), ends: ends.as_slice() }
+        files_of(&an, inputs, names, &mut covered, out, &mut of_file)?
         entry = None
         defer var entry_path = List(u8).init(alloc)
         if analysis.entry_module_path(env, &mut an, &mut entry_path)? {
@@ -110,19 +96,95 @@ pub fn scan(
             *c = true
             if out.diagnosed.get_mut(i) is Some(d) { *d = true }
         }
-        var n: u32 = 0
-        while n < published(&an) {
-            let d = *(an.ds.get(an.ds.item(n)) ?? break)
-            n +%= 1
-            if not d.has_span or mem.starts_with(u8, &d.code, "X01") { continue }
-            let j = *(of_file.get(d.span.file as usize) ?? continue) ?? continue
-            if out.diagnosed.get_mut(j) is Some(flag) { *flag = true }
-            if eq(&d.code, OPTION_CHAIN_CODE) {
-                out.chains.push(Chain { input: j, start: d.span.start, end: d.span.end })?
-            }
-        }
+        sites_of(env, &mut an, inputs, of_file.as_slice(), out)?
     }
     Ok()
+}
+
+// Every input but the document `doc` as an overlay of `an`.
+fn overlay_others(an: &mut Analysis, inputs: []Input, doc: usize) Abort!void {
+    for (j, other) in inputs.enumerate() {
+        if j != doc { analysis.add_overlay(an, other.path, other.text)? }
+    }
+    Ok()
+}
+
+// The inputs' real paths, end to end, each ending at its `ends` entry.
+const Names = struct {
+    reals: []u8,
+    ends: []usize,
+}
+
+// Into `of_file`, the input index of each of `an`'s files (None: not an input, or not as it is now); marks
+// each input reached `covered`, and one reached with another text `diagnosed`.
+fn files_of(
+    an: &Analysis,
+    inputs: []Input,
+    names: Names,
+    covered: &mut List(bool),
+    out: &mut Scan,
+    of_file: &mut List(?usize),
+) Abort!void {
+    defer var real = List(u8).init(of_file.alloc)
+    for id in 0..an.ds.file_count() {
+        typed.real_of(an.ds.file_path(id), &mut real)?
+        let k = input_at(names.reals, names.ends, real.as_slice())
+        var mine: ?usize = None
+        if k is Some(j) and covered.get_mut(j) is Some(c) and inputs.get(j) is Some(inp) {
+            *c = true
+            if inp.text == an.ds.file_text(id) {
+                mine = k
+            } else if out.diagnosed.get_mut(j) is Some(d) {
+                *d = true
+            }
+        }
+        of_file.push(mine)?
+    }
+    Ok()
+}
+
+// Collects `an`'s T0909 sites, and marks diagnosed each input with a published compiler diagnostic of
+// `an` and a machine-applicable candidate fix (`has_candidate`): a warning without a fix (complexity,
+// length) costs `fix_text` no analysis.
+fn sites_of(
+    env: &Env,
+    an: &mut Analysis,
+    inputs: []Input,
+    of_file: []?usize,
+    out: &mut Scan,
+) Abort!void {
+    defer var flagged = List(bool).init(out.chains.alloc)
+    for _ in of_file { flagged.push(false)? }
+    for n in 0..published(an) {
+        let d = *(an.ds.get(an.ds.item(n)) ?? break)
+        if not d.has_span or mem.starts_with(u8, &d.code, "X01") { continue }
+        let j = *(of_file.get(d.span.file as usize) ?? continue) ?? continue
+        if flagged.get_mut(d.span.file as usize) is Some(f) { *f = true }
+        if eq(&d.code, OPTION_CHAIN_CODE) {
+            out.chains.push(Chain { input: j, start: d.span.start, end: d.span.end })?
+        }
+    }
+    let document = an.file
+    for (id, f) in flagged.enumerate() {
+        let j = *(of_file.get(id) ?? continue) ?? continue
+        let inp = inputs.get(j) ?? continue
+        if not f or not has_candidate(env, an, u32.try_from(id) ?? continue, inp.text)? { continue }
+        if out.diagnosed.get_mut(j) is Some(flag) { *flag = true }
+    }
+    an.file = document
+    Ok()
+}
+
+/// Whether file `id` of `an` (its text `text`) has a diagnostic with a candidate machine-applicable fix,
+/// its actions collected as if it were the analysis's document (`an.file`, left at `id`).
+pub fn has_candidate(env: &Env, an: &mut Analysis, id: u32, text: []u8) Abort!bool {
+    an.file = id
+    defer var acts = Actions.init(an.ds.alloc())
+    collect(env, an, text, 0, u32.try_from(text.len) ?? 0xffffffff, &mut acts)?
+    for k in 0..acts.acts.len() {
+        if first_candidate(&acts, k) { return Ok(true) }
+    }
+    Ok(false)
 }
 
 // The input to analyze next, of those not `covered`: the entry module of the last analysis's package
@@ -162,14 +224,8 @@ pub fn option_chains(chains: []Chain, input: usize, text: []u8, out: &mut List(u
     for c in chains { if c.input == input { sites +%= 1 } }
     if sites == 0 { return Ok(0) }
     // Each offset where a parenthesis goes, smallest first, until the text's end.
-    while true {
-        var next: u32 = 0xffffffff
-        for c in chains {
-            if c.input != input { continue }
-            if c.start >= at and c.start < next { next = c.start }
-            if c.end >= at and c.end < next { next = c.end }
-        }
-        if next == 0xffffffff or next as usize > text.len { break }
+    while next_paren(chains, input, at) is Some(next) {
+        if next as usize > text.len { break }
         out.extend_from_slice(text.slice(at as usize, next as usize) ?? "")?
         for c in chains { if c.input == input and c.end == next { out.extend_from_slice(")")? } }
         for c in chains { if c.input == input and c.start == next { out.extend_from_slice("(")? } }
@@ -178,6 +234,17 @@ pub fn option_chains(chains: []Chain, input: usize, text: []u8, out: &mut List(u
     }
     out.extend_from_slice(text.slice(at as usize, text.len) ?? "")?
     Ok(sites)
+}
+
+// The smallest offset at or after `at` where a parenthesis of input `input`'s sites of `chains` goes.
+fn next_paren(chains: []Chain, input: usize, at: u32) ?u32 {
+    var next: ?u32 = None
+    for c in chains {
+        if c.input != input { continue }
+        if c.start >= at and (next ?? c.start) >= c.start { next = Some(c.start) }
+        if c.end >= at and (next ?? c.end) >= c.end { next = Some(c.end) }
+    }
+    next
 }
 
 /// `charmi fix: MESSAGE PATH` on standard error at once: the lines of a long run as it goes.
