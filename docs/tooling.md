@@ -416,6 +416,8 @@ plugin rule with a built-in rule's name takes its place.
 | `needless-parens` | style | `if (c)`, `while (c)`, `match (x)`, `return (v)`, `= (v)` | drops them |
 | `explicit-array-length` | style | `let a: [3]u8 = [1, 2, 3]` | `[_]u8` |
 | `let-and-return` | style | `let v = e` then `v` as the block's value | `e` |
+| `ok-unit` | style | `Ok({})` | `Ok()` (one spelling for the unit success value) |
+| `lent-env` | style | `main` or a test taking `env: Env` only to `defer env.finish()`, every other use `env.x` | `env: &Env`, the `defer` removed |
 | `needless-bool` | complexity | `if c { true } else { false }` | `c` (`not c`) |
 | `manual-unwrap-or` | complexity | `match x { Some(v) => v, None => d }`, `if x is Some(v) { v } else { d }` | `x ?? d` |
 | `single-arm-match` | complexity | `match x { Some(v) => body, None => {} }` (`_`, `Err(_)` too) | `if x is Some(v) { body }` |
@@ -429,7 +431,6 @@ plugin rule with a built-in rule's name takes its place.
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
 | `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
 | `needless-ok` | pedantic | `Ok()` / `Ok({})` ending an `E!void` function or a test (kept after a call that would become the tail) | removes it |
-| `lent-env` | pedantic | `main` or a test taking `env: Env` only to `defer env.finish()`, every other use `env.x` | `env: &Env`, the `defer` removed |
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
 | `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
 | `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |

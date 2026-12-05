@@ -37,8 +37,7 @@ const GREETING = @embed_file("../assets/greeting.txt")
 // A directory: a constant `std.embed.Dir` with every file below it, sorted by path.
 const PAGES = @embed_dir("../assets/pages")
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     out.print("{}", GREETING)?
 

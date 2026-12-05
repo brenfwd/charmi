@@ -70,8 +70,7 @@ fn depth(n: u32) !u32 { if n == 0 { return Ok(0) }  Ok(depth(n - 1)? +% 1) }
 ```rs
 import std.io
 
-pub fn main(env: Env) !void {      // `Env` is linear: the only door to the outside world
-    defer env.finish()
+pub fn main(env: &Env) !void {      // `Env` is linear: the only door to the outside world
     var out = env.stdout()
     io.println(&mut out, "Hello, {}!", "world")?
     Ok()

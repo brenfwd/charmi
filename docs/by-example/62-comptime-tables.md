@@ -26,8 +26,7 @@ const blocks = table.columns(Block, ROWS)
 const by_id = table.index(u16, usize, blocks.id(), &[0, 1, 2, 3, 4])
 const by_owner = table.ranges(u8, blocks.owner())
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     io.println(&mut out, "{} rows", blocks.len())?
     // `get` is an ordinary function: a binary search over the sorted ids.

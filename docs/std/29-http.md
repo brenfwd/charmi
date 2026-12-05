@@ -12,8 +12,7 @@ fn hello(req: &http.Request, res: &mut http.Response) !void {
     Ok()
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     http.serve(&env, "127.0.0.1:8080", (http.get("/", hello),))
 }
 ```

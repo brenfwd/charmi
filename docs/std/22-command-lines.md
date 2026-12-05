@@ -18,8 +18,7 @@ const Config = struct {
     @cli.arg("Seconds before an idle connection closes", value_name = "SECS") pub idle_timeout: ?u32,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let cfg = cli.parse(Config, &env).into_plain()   // `--help` prints the help and exits 0; an error exits 2
     if cfg.root.len == 0 { cli.fail(Config, &env, "`--root` is empty") }
     ..
@@ -201,8 +200,7 @@ const Doorbell = struct {
     @cli.arg("Check the settings and exit", no_file) pub check: bool,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let app = cli.parse(Doorbell, &env)                    // errors at the file's line or the variable
     defer app.deinit()
     let s = app.get()                                      // &Doorbell
@@ -341,8 +339,7 @@ const App = struct {
     pub cfg: cli.Live(Config),
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let app = App { cfg: cli.watch(Config, &env, env.allocator()) }
     defer app.cfg.deinit()
 

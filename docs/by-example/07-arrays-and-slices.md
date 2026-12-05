@@ -20,8 +20,7 @@ fn zero(xs: []mut u32) void {  // a mutable slice
     }
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     var a = [1u32, 2, 3, 4, 5]  // [5]u32
     let zeros = [0u8] ** 4  // repeat

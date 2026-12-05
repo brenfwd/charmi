@@ -3,7 +3,7 @@
 A program that does I/O starts at
 
 ```
-pub fn main(env: Env) !void
+pub fn main(env: &Env) !void
 ```
 
 `Env` is a linear bundle of capabilities (spec 7.3), made once per process

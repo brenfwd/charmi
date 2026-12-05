@@ -10,8 +10,7 @@ fn sign(x: i32) []u8 {
     if x < 0 { "negative" } else if x == 0 { "zero" } else { "positive" }  // `if` is an expression
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     out.println("{} {}", sign(-4), sign(0))?
 
