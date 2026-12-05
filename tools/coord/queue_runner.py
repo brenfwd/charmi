@@ -111,7 +111,14 @@ DEPS_TOML = "third_party/deps.toml"
 # At most this many targets per `./x test` of the spot checks: one call of 31 modules ran past its 3600 s at load 55
 # (2026-11-28), a timeout that says nothing about the tests.  A `-k` filter counts as one target.
 SPOT_CHUNK = 8
-SPOT_CORPUS_CAP = 200  # import-closure corpus tests in the spot checks (distance-first: every direct importer of a typical lane)
+# Import-closure corpus tests in the spot checks (distance-first: the closest importers of the changed modules).  The
+# lanes' own tests come first and are never capped; the full gate and master-ci cover the rest of the closure
+# (2026-12-05: 200 tests added to 11 other targets ran past the stage's timeout at load 25-30).
+SPOT_CORPUS_CAP = 40
+SPOT_CHUNK_TIMEOUT = 1800  # seconds per `./x test` chunk of the spot checks; a chunk's timeout is INFRA, finished chunks stay done
+SPOT_PROGRESS = "spot-progress.json"  # under log_dir: {"tree": HEAD tree, "done": [chunk keys]}; a retry on the same tree resumes
+HEAVY_FILE = "heavy"  # under the queue directory: the runner's pid while a gated batch is in spot checks or smoke; master-ci yields
+HEAVY = threading.Event()  # set while a gated batch runs spot checks or smoke: the prechecks pause
 ATTRIBUTE_MAX = 12  # failing tests a dev re-run attributes a bootstrap red with; more only slow each probe
 AUTOFMT_MAX = 20  # files an fmt-only red may have reformatted on integ; more is a lane's mess
 FORMATTER_PATHS = ("charmc/src/fmt/", "charmc/src/frontend/")  # a change here reformats files nobody wrote
@@ -774,6 +781,40 @@ def kill_group(proc: subprocess.Popen) -> None:
     proc.communicate()
 
 
+def spot_progress(path: str, tree: str) -> list[str]:
+    """The chunk keys already green on `tree` (empty for another tree, no tree or no record)."""
+    if not tree:
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return list(data.get("done", [])) if data.get("tree") == tree else []
+
+
+def write_json(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+
+
+@contextlib.contextmanager
+def heavy_stage():
+    """A gated batch's CPU-heavy stage: the prechecks pause (HEAVY) and master-ci yields (HEAVY_FILE holds our pid)."""
+    marker = os.path.join(queue_dir(), HEAVY_FILE)
+    HEAVY.set()
+    with contextlib.suppress(OSError):
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    try:
+        yield
+    finally:
+        HEAVY.clear()
+        with contextlib.suppress(OSError):
+            os.remove(marker)
+
+
 class Steps:
     """The train's stages and its wait for a fixer.  The real ones run the repository's tools in the runner's
     worktree, each stage's output in log_dir (`./x why queue`); tests replace them."""
@@ -914,8 +955,22 @@ class Steps:
         red (the others still run, so one look shows every failure)."""
         if not runs:
             return True, "no tests named"
-        results = [self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run, timeout=3600, write_log=False)
-                   for run in runs]
+        tree = git(self.worktree, "rev-parse", "HEAD^{tree}").stdout.strip()
+        progress = os.path.join(self.log_dir, SPOT_PROGRESS)
+        done = spot_progress(progress, tree)
+        results = []
+        with heavy_stage():
+            for run in runs:
+                key = " ".join(run)
+                if key in done:
+                    results.append((True, "(green earlier on this tree: skipped)"))
+                    continue
+                ok, text = self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
+                                   timeout=SPOT_CHUNK_TIMEOUT, write_log=False)
+                results.append((ok, text))
+                if ok and tree:
+                    done.append(key)
+                    write_json(progress, {"tree": tree, "done": done})
         out = "\n".join(f"$ ./x test {' '.join(run)}\n{text}" for run, (_, text) in zip(runs, results))
         ok = all(passed for passed, _ in results)
         self.write_stage_log("spot checks", ok, out)  # every run's output, once
@@ -964,9 +1019,10 @@ class Steps:
         if not ok:
             self.write_stage_log("smoke", ok, out)
             return ok, out
-        ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
-                          os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
-                          env=self.dev_env(), timeout=600)
+        with heavy_stage():
+            ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
+                              os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
+                              env=self.dev_env(), timeout=600)
         laps = SMOKE_LAP.findall(out)
         if laps:
             log("SMOKE " + ", ".join(f"{name} {secs} s" for name, secs in laps))
@@ -2725,7 +2781,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     steps = steps or Steps(worktree)
     fast_steps = fast_steps or Steps(fast_worktree, fast_lane.FAST_LANE)
     precheck_steps = Steps(precheck_worktree, fast_lane.PRECHECK_LANE)
-    precheck_steps.preempt = lambda: fast_lane.landable(precheck_worktree)
+    precheck_steps.preempt = lambda: HEAVY.is_set() or fast_lane.landable(precheck_worktree)
     pause = wait or wait_for_work
     code = git(main, "rev-parse", "--short=9", "HEAD").stdout.strip()  # the commit its code is (update_checkout)
     stamp = code_stamp(main)

@@ -146,7 +146,7 @@ def precheck_loop(worktree: str, steps, pause) -> None:
         worked = 0
         try:
             with PRECHECK_BUSY:
-                if qr.PRECHECK and qr.fetch_or_log(worktree) and not landable(worktree):
+                if qr.PRECHECK and not qr.HEAVY.is_set() and qr.fetch_or_log(worktree) and not landable(worktree):
                     worked = precheck_one(worktree, steps)
         except Exception as err:
             qr.log(f"NOTE precheck pass failed: {err!r}")

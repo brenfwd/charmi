@@ -162,6 +162,18 @@ queue_waiting() {
 # the fixed masters were never run).  The caller then skips the bisect; the newest master runs next (`exec "$0"`).
 SLOT_WAIT_MAX=${MASTER_CI_SLOT_WAIT_MAX:-1800}
 SLOT_NOTE=""
+# heavy_wait: the queue runner writes its pid to $q/heavy while a gated batch runs its spot checks or smoke (CPU-heavy;
+# timeouts at load 25-30, 2026-12-05).  A full run waits for that to end, at most MASTER_CI_HEAVY_WAIT seconds, unless
+# `wanted` asks for it now.
+heavy_wait() {
+    q=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
+    waited=0
+    while [ ! -e "$O/wanted" ] && [ -s "$q/heavy" ] && kill -0 "$(cat "$q/heavy")" 2>/dev/null \
+            && [ "$waited" -lt "${MASTER_CI_HEAVY_WAIT:-1800}" ]; do
+        sleep 30
+        waited=$((waited + 30))
+    done
+}
 take_slots() {
     [ "$1" = run ] && return 0
     exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
@@ -500,6 +512,7 @@ else
     # (--no-preflight; it took 3086 s under load on c36d12068 and finds nothing on master).
     t_wait=$(date +%s)
     take_slots run
+    heavy_wait
     rm -f "$O/wanted"
     echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
     if $VERDICT serial "$(cut -d' ' -f1 /proc/loadavg)" "$CHARMI_CI_JOBS"; then

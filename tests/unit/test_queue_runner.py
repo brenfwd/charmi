@@ -1318,7 +1318,7 @@ class SpotRunsTest(unittest.TestCase):
             with open(os.path.join(top, "x"), "w", encoding="utf-8") as f:
                 f.write(f'#!/bin/sh\necho "$*" >> {seen}\ncase "$*" in *bad*) echo FAIL: bad; exit 1;; esac\n')
             os.chmod(os.path.join(top, "x"), 0o755)
-            with mock.patch.dict(os.environ, {"HOME": top}):
+            with mock.patch.dict(os.environ, {"HOME": top, "CHARMI_QUEUE_DIR": top}):
                 steps = qr.Steps(top)
                 ok, out = steps.spot([["test", "tests.unit.test_bad"], ["test", "tests.unit.test_ok", "-k", "y"]])
                 with open(os.path.join(top, ".cache", "charmi-tmp", qr.QUEUE_LANE, "train-spot-checks.out"),
@@ -1332,6 +1332,52 @@ class SpotRunsTest(unittest.TestCase):
                                                          "test test tests.unit.test_ok -k y", "test tests.unit.test_ok"])
         self.assertFalse(ok)
         self.assertIn("$ ./x test test tests.unit.test_ok -k y", out)
+
+
+class SpotResumeTest(unittest.TestCase):
+    """A retried spot stage on the same tree re-runs only the chunks that did not pass; a chunk's timeout is INFRA."""
+
+    def make_steps(self, top):
+        os.makedirs(os.path.join(top, "queue"))
+        with open(os.path.join(top, "x"), "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {top}/seen\ncase "$*" in *bad*) [ -e {top}/fixed ] || exit 1;; esac\n')
+        os.chmod(os.path.join(top, "x"), 0o755)
+        for args in (["init", "-q"], ["add", "x"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
+            subprocess.run(["git", *args], cwd=top, check=True, capture_output=True)
+        return qr.Steps(top)
+
+    def test_a_retry_on_the_same_tree_skips_the_green_chunks(self):
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(
+                os.environ, {"HOME": top, "CHARMI_QUEUE_DIR": os.path.join(top, "queue")}):
+            steps = self.make_steps(top)
+            runs = [["tests.unit.test_a"], ["tests.unit.test_bad"]]
+            self.assertFalse(steps.spot(runs)[0])
+            open(os.path.join(top, "fixed"), "w").close()
+            self.assertTrue(steps.spot(runs)[0])
+            with open(os.path.join(top, "seen"), encoding="utf-8") as f:
+                self.assertEqual(f.read().splitlines(), ["test tests.unit.test_a", "test tests.unit.test_bad",
+                                                         "test tests.unit.test_bad"])
+
+    def test_progress_of_another_tree_is_ignored(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "p.json")
+            qr.write_json(path, {"tree": "t1", "done": ["a"]})
+            self.assertEqual(qr.spot_progress(path, "t1"), ["a"])
+            self.assertEqual(qr.spot_progress(path, "t2"), [])
+            self.assertEqual(qr.spot_progress(path, ""), [])
+
+    def test_a_chunk_timeout_is_infra(self):
+        self.assertTrue(qr.policy.is_infra(f"x test: no result in {qr.SPOT_CHUNK_TIMEOUT} s"))
+
+    def test_heavy_stage_pauses_prechecks_and_leaves_a_marker_for_master_ci(self):
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):
+            marker = os.path.join(top, qr.HEAVY_FILE)
+            with qr.heavy_stage():
+                self.assertTrue(qr.HEAVY.is_set())
+                with open(marker, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), str(os.getpid()))
+            self.assertFalse(qr.HEAVY.is_set())
+            self.assertFalse(os.path.exists(marker))
 
 
 class CandidateSeedTest(unittest.TestCase):
@@ -1941,7 +1987,7 @@ class ImportClosureRunsTest(unittest.TestCase):
             with mock.patch.object(qr.subprocess, "run", return_value=done) as run:
                 self.assertEqual(qr.import_closure_runs(tmp), [["-k", "run/a.charmi", "-k", "reject/pkg/"]])
             argv = run.call_args.args[0]
-            self.assertEqual(argv[argv.index("--cap") + 1], "200")
+            self.assertEqual(argv[argv.index("--cap") + 1], str(qr.SPOT_CORPUS_CAP))
             failed = subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
             with mock.patch.object(qr.subprocess, "run", return_value=failed):
                 self.assertEqual(qr.import_closure_runs(tmp), [])
