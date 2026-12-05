@@ -184,7 +184,7 @@ never holds more than one maximal frame, its prefix and one read (`Io.BUFFER_MAX
 and one output buffer.  A protocol that accepts only small frames until a login lowers the cap while it runs:
 `io.limit_bodies(max)` refuses, from the head, a body the header declares over `max` (`Http`: its `Content-Length`; `Resume.body_max`).
 `io.limit_reads(2048)` (a value over the framer's `max` is clamped to it, so `FRAME.max` lifts the cap again); a longer frame
-is refused from its prefix with the framer's usual error, as examples/minecraft does for its handshake, status and
+is refused from its prefix with the framer's usual error, as a game server does for its handshake, status and
 login states.
 
 **Errors** end the stream: after a framer error `next` returns the same error again; close the connection.

@@ -395,7 +395,7 @@ head parser and chunked-body decoder over messages cut by `pipe.Http`, keep-aliv
 cuts the Upgrade request, `upgrade_to` hands the stream to a `pipe.WebSocket` stack, the frame header's bit fields and
 three length forms are one custom codec, masking),
 `examples/protobuf` (wire format runtime, code generator, and demo on std.wire: varint kinds, ZigZag, little-endian fixed widths, length-delimited fields, unknown-field preservation), and
-`examples/minecraft`.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
+a game-server example.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
 
 **Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` and `examples/http` use the scanning framers `pipe.WebSocket` (a length inside the header) and `pipe.Http` (a header block, then a `Content-Length` or chunked body).
 
