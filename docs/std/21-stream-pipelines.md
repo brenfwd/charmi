@@ -85,7 +85,7 @@ a byte layer; it must come before the framer `framing`").  The fields must be `p
 
 **Switching mid-stream.**  `pipe.Switch(L)` is off (the identity) until `link.enable(L { .. })?`, and
 `link.disable(L)?` turns it off again.  Enable a cipher right after `next` returns the frame that tells you to
-(Minecraft's EncryptionResponse): the stack keeps its read-ahead raw and runs byte layers only up to the end of the
+(a legacy protocol's EncryptionResponse): the stack keeps its read-ahead raw and runs byte layers only up to the end of the
 frame being cut, so every byte after that frame is deciphered with the new cipher, however much was already read
 from the socket.  Enabling a byte layer while a frame is partly read is `Error.NotAtBoundary` (`io.at_boundary()`
 tells).  On the write side every `write_frame` is encoded completely before it returns, so a switch applies from
@@ -239,16 +239,17 @@ pub const Sum = struct {
 `pipe.Pass(.Bytes)` / `pipe.Pass(.Frames)` is the identity layer (a placeholder).  The framer is `pipe.Framed(proto, framing)` (a length prefix), or one of the framers that look at the bytes (below); a type of
 your own declaring `.Framer` is a compile error unless it is a scanning framer (`SCAN = true`, below).  `link.flush_to(w)` that fails part-way keeps exactly the unsent bytes in `link.output()`.
 
-**Compression.**  `pipe.Zlib { threshold, inflate_max }` (`level` defaults to `COMPRESS_LEVEL`; `.at(level)` or `level:` picks it) is Minecraft's per-frame format as a frame layer: a frame
-of at least `threshold` bytes is written as `[data length: VarInt][zlib stream]`, a smaller one as `[0][bytes]`.
+**Compression.**  `pipe.Zlib(F) { threshold, inflate_max }` (`level` defaults to `COMPRESS_LEVEL`, zlib's 6; `.at(level)` or `level:` picks it) is a per-frame format as a frame layer.  `F` is the length framing, a type with
+`put(out, n)` and `get(body)` that writes and reads the data length: std ships `pipe.U32Be`, `pipe.U32Le` and `pipe.Leb128`; a protocol with its own prefix writes `F` itself.  A frame
+of at least `threshold` bytes is written as `[data length: F][zlib stream]`, a smaller one as `[0: F][bytes]`.
 Reading refuses a declared size under `threshold` ("zlib: frame 1: size 5 is below the minimum 16") or over
 `inflate_max` ("size 9000 exceeds max 4096", before inflating), inflates at most the declared size, and rejects a
 stream that inflates to more ("the data inflates past its limit") or to less ("size 50, expected 100"): a zlib bomb
-costs at most `inflate_max` bytes.  There is no default `inflate_max`; `Stack.init` cannot make a bare `pipe.Zlib`
-(a compile error saying so): build the stack with `Io.with(alloc, layers)`, or put `pub z: pipe.Switch(pipe.Zlib)` in
-it and `link.enable(pipe.Zlib { threshold: 256, inflate_max: 8 * MiB })?` when the protocol says so.
+costs at most `inflate_max` bytes.  There is no default `inflate_max`; `Stack.init` cannot make a bare `pipe.Zlib(F)`
+(a compile error saying so): build the stack with `Io.with(alloc, layers)`, or put `pub z: pipe.Switch(pipe.Zlib(pipe.Leb128))` in
+it and `link.enable(pipe.Zlib(pipe.Leb128) { threshold: 256, inflate_max: 8 * MiB })?` when the protocol says so.
 `pipe.Deflate { inflate_max }` is raw DEFLATE per frame (permessage-deflate): the same bound, a bomb stops at
-`inflate_max` + 1.  Both compress at zlib's fast level 1 and allocate a decoder per compressed frame (a kept decoder
+`inflate_max` + 1.  Both compress at zlib's default level 6 and allocate a decoder per compressed frame (a kept decoder
 needs linear layers: unit 4).
 
 **Checksums.**  `pipe.Crc32` is a frame layer (`LEVEL = .Frames`, `init()`) that appends a 4-byte big-endian
@@ -287,16 +288,16 @@ wipes it once both directions are made, so one key is not enabled twice by accid
 
 ```
 const Io = pipe.Stack(struct {
-    pub crypt: pipe.Switch(cipher.Aes128Cfb8),                     // Minecraft: key = IV = the shared secret
+    pub crypt: pipe.Switch(cipher.Aes128Cfb8),                     // a legacy protocol: key = IV = the shared secret
     pub framing: pipe.Framed(MC, FRAME),
-    pub zip: pipe.Switch(pipe.Zlib),
+    pub zip: pipe.Switch(pipe.Zlib(pipe.Leb128)),
 })
 link.enable_key(cipher.Aes128Cfb8, crypto.Secret(16).take(&mut shared))?   // right after the frame that says so
 
 const Server = pipe.Stack(struct {
     pub framing: pipe.Framed(P, F),
     pub seal: pipe.Switch(cipher.ChaCha20Poly1305(.Server)),       // AEAD records; the peer declares `.Client`
-    pub zip: pipe.Switch(pipe.Zlib),                               // above the seal: compress, then encrypt
+    pub zip: pipe.Switch(pipe.Zlib(pipe.Leb128)),                  // above the seal: compress, then encrypt
 })
 link.enable_key(cipher.ChaCha20Poly1305(.Server), key)?            // key: crypto.Secret(32)
 ```

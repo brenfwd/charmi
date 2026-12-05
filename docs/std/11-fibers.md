@@ -72,7 +72,7 @@ and may share anything by plain borrows.  A blocking call in a fiber --
 `Mutex.lock`, `Channel.recv`, a thread `join`, `Clock.sleep` -- blocks its
 whole thread, every fiber included.  Use one thread per CPU-heavy job and
 fibers for many connections; the two mix through `Channel` and `Channel`
-(the Minecraft server: a tick thread and a scheduler thread under a
+(a game server: a tick thread and a scheduler thread under a
 `thread.Scope`).  See examples/44_fibers.charmi.
 
 

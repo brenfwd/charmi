@@ -100,7 +100,7 @@ class WaitTest(unittest.TestCase):
         self.append("0123456 GREEN corpus unit\n")
         self.assertFalse(cond.met())
         other = os.path.join(self.dir, "new")
-        self.append("deadbeef RED minecraft_load\n", other)
+        self.append("deadbeef RED game_server_load\n", other)
         os.replace(other, self.log)  # the way master-ci writes its verdict
         self.assertTrue(cond.met())
         self.assertIn(":1: deadbeef RED", cond.found)
@@ -145,10 +145,10 @@ class WaitTest(unittest.TestCase):
             self.append("64d46d1ba0c1 GREEN corpus unit\n", verdict)
             self.assertEqual(self.run_cmd("--master-ci", "64d46d1b", "-t", "5")[0], 0)
             os.remove(verdict)
-            self.append("64d46d1ba0c1 RED minecraft_load culprit 64d46d1ba0c1\n", verdict)
+            self.append("64d46d1ba0c1 RED game_server_load culprit 64d46d1ba0c1\n", verdict)
             code, out = self.run_cmd("--master-ci", "64d46d1b", "-t", "5")
             self.assertEqual(code, 1)
-            self.assertIn("RED minecraft_load", out)
+            self.assertIn("RED game_server_load", out)
             os.remove(verdict)
             self.append("64d46d1ba0c1 INFRA bootstrap\n", verdict)
             self.assertEqual(self.run_cmd("--master-ci", "64d46d1b", "-t", "5")[0], 2)  # out of time: not RED

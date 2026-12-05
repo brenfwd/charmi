@@ -9,7 +9,7 @@
 #                      cross-linked for aarch64 Linux / macOS (and run
 #                      under qemu-user when it is installed), then the
 #                      tooling tests (language server, VS Code extension),
-#                      the Minecraft server's protocol tests (tests/minecraft),
+#                      the game-server example's protocol tests (tests/minecraft),
 #                      the static stage (executables against LLVM-libc, below);
 #                      after all of those, the serial performance stage.
 #   ./ci.sh --quick    the QUICK tier -- the inner loop (target: a minute):
@@ -72,7 +72,7 @@
 # pinned source against each LLVM-libc entry (cmake, ninja and, once, the network), so
 # `std.crypto` works in static builds; the stage runs every std.crypto program, the
 # exit/thread/fiber programs, `charmc test std --static` (crypto modules included)
-# and the Minecraft server and bots built `--static` (CHARMI_MC_STATIC=1).
+# and the game-server example and bots built `--static` (CHARMI_MC_STATIC=1).
 # CHARMI_STATIC_BUILD=1 / CHARMI_CI=1 build the aws-lc entries too (a missing
 # tool is then a failing stage).  The test_static.py and
 # test_static_pie.py unit tests that need no libc (command lists, F0202, readers,
@@ -82,7 +82,7 @@
 # CHARMI_CI_JOBS (default: the CPU count) scales the parallelism.  The full
 # tier's job server (tests/jobserver.py) holds CHARMI_CI_JOBS tokens: every
 # corpus case, tests/unit or tests/lsp shard, corpus-wide test item, cross
-# build, example and the Minecraft server's build takes one while it runs, so
+# build, example and the game-server example's build takes one while it runs, so
 # that many jobs run at once across all the stages (the test shards and
 # corpus-wide items, the long chains, first; the corpus, cross and example
 # builds take the tokens no one waits for).  Each stage's own limit is only
@@ -482,7 +482,7 @@ fi
 
 # The full tier's job server (tests/jobserver.py): CHARMI_CI_JOBS tokens in
 # a named pipe that this shell keeps open.  Every corpus case, test shard,
-# corpus-wide item, cross build, example and the Minecraft server's build
+# corpus-wide item, cross build, example and the game-server example's build
 # (tests/minecraft/_build.py) takes one while it runs, so
 # CHARMI_CI_JOBS of them run at once across the stages (each stage's own
 # limit above is only its most): the stages together keep every CPU busy,
@@ -567,7 +567,7 @@ maybe_start() {
 
 # The remote stages (--remote, above): started first, so the remote's own chain
 # build overlaps this one.
-REMOTE_OK="corpus cache_twice std std_opt examples minecraft minecraft_load fmt lsp vscode performance"
+REMOTE_OK="corpus cache_twice std std_opt examples game_server game_server_load fmt lsp vscode performance"
 remote_host=""; remote_stages=""
 if [ -n "$remote" ] && [ -z "$quick" ] && [ -z "$charmc_only" ]; then
     remote_host=${remote%%:*}
@@ -792,8 +792,8 @@ else
     # built once (-O2 --leak-check, about 15 s), the tests take about 55 s.
     # The load test (10 bots for 20 s, the bots built the same way) runs
     # beside them as a stage of its own.
-    maybe_start minecraft "minecraft" uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py'
-    maybe_start minecraft_load "minecraft load" uv run python -m unittest discover -s tests/minecraft -p test_load.py
+    maybe_start game_server "game server" uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py'
+    maybe_start game_server_load "game server load" uv run python -m unittest discover -s tests/minecraft -p test_load.py
     # The canonical layout (phase 5.2, decisions D-311, D-316): std, the
     # examples, the test corpus and the formatter's goldens are fixed
     # points.  Explicit trees only, so scratch directories (tests/review/,

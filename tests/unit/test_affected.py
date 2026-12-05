@@ -47,8 +47,8 @@ class MapTests(unittest.TestCase):
             self.assertEqual(seen.setdefault(label, name), name, f"the label {label!r} names two stages")
         self.assertEqual(affected.stage_labels(text)["build cache (--cache-twice)"], "cache_twice")
         r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--stage-of",
-                            "minecraft load"], capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.stdout.strip(), "minecraft_load")
+                            "game server load"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.strip(), "game_server_load")
 
     def test_unknown_paths_run_everything(self) -> None:
         self.assertEqual(self.stages("somewhere/new.txt"), list(affected.ALL))
@@ -98,7 +98,7 @@ class MapTests(unittest.TestCase):
         )
         self.assertEqual(self.stages("docs/spec/03-type-system.md"), ["corpus", "vscode", "performance"])
         self.assertEqual(self.stages("docs/bootstrap.md"), ["corpus"])
-        self.assertIn("minecraft", self.stages("docs/minecraft-protocol.md"))
+        self.assertIn("game_server", self.stages("docs/minecraft-protocol.md"))
 
     def test_tooling(self) -> None:
         self.assertEqual(self.stages("editors/vscode/src/extension.ts"), ["vscode"])
@@ -109,7 +109,7 @@ class MapTests(unittest.TestCase):
 
     def test_examples(self) -> None:
         got = self.stages("examples/minecraft/src/main.charmi")
-        for s in ("examples", "minecraft", "minecraft_load", "static", "lsp"):
+        for s in ("examples", "game_server", "game_server_load", "static", "lsp"):
             self.assertIn(s, got)
         self.assertNotIn("cross", got)
         self.assertNotIn("bootstrap", got)

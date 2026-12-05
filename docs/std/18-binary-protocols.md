@@ -81,7 +81,7 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 
 `@wire.field` on an enum *type* (`@wire.field(.Varint) pub const GameMode = enum { .. }`) is the default of every field of that
 type; a field's own `@wire.field` wins.  `max_bytes = K` on a varint field caps it below its type's `ceil(bits / 7)` bytes
-(Minecraft's 3-byte frame length); on `.Str`, `.Bytes`, `.List` and `.Sub` it caps a varint length prefix (MQTT's
+(a legacy protocol's 3-byte frame length); on `.Str`, `.Bytes`, `.List` and `.Sub` it caps a varint length prefix (MQTT's
 4-byte "remaining length": `@wire.field(.Sub, max = 268435455, max_bytes = 4)`).  A longer varint is `VarIntTooLong` on decode, and encoding a value
 that needs more is `VarIntTooLong` too (nothing is written).  Decoding a `[]T` list (`T` not `u8`)
 is a compile error: it would need storage, and std.wire decodes without allocating; declare the field as
@@ -166,12 +166,12 @@ tag; an `@wire.otherwise` that is not `[]u8`.  A `counted_by` count is still cap
 tests/run/wire_tagged.charmi decodes captured Postgres and DNS EDNS(0) bytes and re-encodes them byte-exact.
 
 **Varints**.  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
-7-bit groups, least significant first: unsigned LEB128, and Minecraft's VarInt / VarLong, where a negative number
+7-bit groups, least significant first: unsigned LEB128, and a legacy protocol's VarInt / VarLong, where a negative number
 takes the maximum length), `.Sleb` (signed LEB128) or `.Zigzag` (protobuf `sint32` / `sint64`).  A field of `N` bits
 takes at most `ceil(N / 7)` bytes (5 for `i32`, 10 for `i64`); one more is `VarIntTooLong`, a cut-off one
 `Truncated`.  `overlong` says what decode does with an encoding longer than its value needs (`0x80 0x00` for 0) or
 with bits beyond the field's width in the last byte: `.Accept` ignores them (`VarKind.LEB_LENIENT`, what vanilla
-Minecraft does), `.Reject` is `VarIntTooLong` (`VarKind.LEB`).  Encode always writes the shortest form.  `.Leb`,
+a legacy protocol does), `.Reject` is `VarIntTooLong` (`VarKind.LEB`).  Encode always writes the shortest form.  `.Leb`,
 `.Sleb` and `.Zigzag` on a field use the protocol's `overlong`; they always reject a value outside the field's range
 (they are not wrap encodings).  Write `.Varint` for "the protocol's varint" (what most fields want); `.Leb`, `.Sleb`
 and `.Zigzag` name an encoding the protocol's default is not (protobuf: `.Varint` for `int32`, `.Zigzag` for
@@ -179,7 +179,7 @@ and `.Zigzag` name an encoding the protocol's default is not (protobuf: `.Varint
 negative length is `Negative`, never a huge `usize`.
 
 **Strings and limits.**  `max` counts `unit`s: bytes (the default), Unicode scalars or UTF-16 code units (Java's and
-Minecraft's `String.length()`: a character outside the BMP is two).  Decode checks the prefix against a byte cap
+a legacy protocol's `String.length()`: a character outside the BMP is two).  Decode checks the prefix against a byte cap
 first (`max`, `4 * max` scalars, `3 * max` UTF-16 units) and against the remaining input, then validates UTF-8
 (`BadUtf8`, never a lossy replace) and checks the unit count exactly; a `TooLong` names what it counts ("length 7
 bytes exceeds max 6 bytes" for the byte cap, "length 3 UTF-16 units exceeds max 2 UTF-16 units" for the count).  Encode checks the same limit and the prefix's
@@ -234,7 +234,7 @@ rest of the input.
 (no interface to implement; a type may have only one, e.g. a decode-only inbound type):
 
 ```
-pub const Position = struct {          // Minecraft: x 26 bits, z 26, y 12 in one big-endian u64
+pub const Position = struct {          // a game protocol: x 26 bits, z 26, y 12 in one big-endian u64
     pub x: i32, pub y: i32, pub z: i32,
 
     pub fn wire_decode(comptime proto: Protocol, r: &mut In, data: []u8, cx: Ctx) Error!Position {
@@ -320,7 +320,7 @@ the name, writes a pointer to the longest one found, and remembers the suffixes 
 tests/run/wire_backref.charmi), so `encode(DNS, Record, ..)` compresses without a compressor value passed around.
 
 **Framing.**  `Framing { prefix, max_bytes, min, max }` says how a stream is cut into messages: a length prefix
-(`max_bytes`: a cap on a varint prefix, `Some(3)` for Minecraft, else `None`; `Some(0)` is no cap), then that many bytes, at least `min`
+(`max_bytes`: a cap on a varint prefix, `Some(3)` for a legacy protocol, else `None`; `Some(0)` is no cap), then that many bytes, at least `min`
 and at most `max`.  `next_frame(proto, f, data, &mut r)` returns the next frame's body as a view, or `None` while
 `data` holds only part of one (the position stays: read more bytes, append, call again); a prefix over its cap,
 negative, over `max` or under `min` is an error as soon as the prefix is complete, before the body arrives.  To send,
@@ -340,7 +340,7 @@ end_frame(MC, FRAME, &mut out, at)?
 A failed `encode` leaves what it wrote before the failure in `out`: take `let at = out.mark()` first and
 `out.truncate(at)` on an error when the buffer is reused.  `encode_packet` of a packet outside its own `@wire.since` /
 `@wire.until` is `UnknownId`.  Under `VarKind.LEB_LENIENT` a packet id, like any varint, accepts overlong forms and drops
-bits beyond 32 (`87 80 80 80 10` is id 7): vanilla Minecraft does the same.
+bits beyond 32 (`87 80 80 80 10` is id 7): some legacy protocols does the same.
 
 `next_frame` never copies or compacts: the caller owns the buffer.  After a read, drop what was consumed (copy
 `buf[r.pos..]` to the front and set `r.pos = 0`) before appending more, so a long connection's buffer stays as small

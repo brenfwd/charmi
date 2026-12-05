@@ -81,6 +81,14 @@ pub const app = struct {
     /// instance's file over the shared `NAME.toml` beside it
     /// (docs/std/22-command-lines.md "Instances").
     pub instances: bool,
+    /// The subdirectory of each config directory that holds the instance
+    /// files (`instance_dir = "instances"` reads `/etc/NAME/instances/X.toml`;
+    /// the shared `NAME.toml` stays in `/etc/NAME/`).  The config directory
+    /// itself when left out.
+    pub instance_dir: ?[]u8,
+    /// Opt in to a variable per instance: `NAME_<INSTANCE>_KEY` is read before
+    /// `NAME_KEY` (`NAME_EU_PORT` for instance `eu`).
+    pub instance_env: bool,
 }
 
 /// A secret setting (an API key, a password, a token): read from the
@@ -157,6 +165,8 @@ fn app_spec(comptime T: type) app {
                 env_prefix: None,
                 config_flag: None,
                 instances: false,
+                instance_dir: None,
+                instance_env: false,
             }
     }
 }
@@ -192,9 +202,67 @@ pub(package) fn config_flag_of(comptime T: type) []u8 {
     }
 }
 
+// The extension of `T`'s config files, from its format (TOML).
+pub(package) fn ext_of(comptime T: type) []u8 { comptime { ".toml" } }
+
 // The config file's name: `doorbell.toml`.
 pub(package) fn file_of(comptime T: type) []u8 {
-    comptime { text.concat(app_spec(T).file ?? name_of(T), ".toml") }
+    comptime { text.concat(app_spec(T).file ?? name_of(T), ext_of(T)) }
+}
+
+// The subdirectory of a config directory the instance files are in ("" for
+// the directory itself).
+fn instance_dir_of(comptime T: type) []u8 { comptime { app_spec(T).instance_dir ?? "" } }
+
+// Whether `T` reads `PREFIX_<INSTANCE>_KEY` variables.
+pub(package) fn has_instance_env(comptime T: type) bool { comptime { app_spec(T).instance_env } }
+
+// `PREFIX_`: what `OsArgv` swaps for `instance_scope` ("" when `T` has no
+// per-instance variables).
+pub(package) fn instance_env_base(comptime T: type) []u8 {
+    comptime { if has_instance_env(T) { text.concat(prefix_of(T), "_") } else { "" } }
+}
+
+// `PREFIX_INSTANCE_` in `alloc` ("" when `T` has no per-instance variables or
+// this is not an instance run): the instance's name in upper snake case.
+pub(package) fn instance_scope(comptime T: type, instance: []u8, alloc: Allocator) []u8 {
+    comptime if not has_instance_env(T) { return "" }
+    if instance.len == 0 { return "" }
+    var list = List(u8).init(alloc)
+    match scope_into(&mut list, comptime { instance_env_base(T) }, instance) {
+        Ok(_) => kept(list),
+        Err(_) => {
+            list.deinit()
+            ""
+        },
+    }
+}
+
+fn scope_into(list: &mut List(u8), base: []u8, instance: []u8) AllocError!void {
+    for c in base { list.push(c)? }
+    for c in instance { list.push(scope_byte(c))? }
+    list.push(b'_')
+}
+
+// An instance name's byte in a variable name: upper case, `-` `.` `:` as `_`.
+fn scope_byte(c: u8) u8 {
+    if c >= b'a' and c <= b'z' {
+        c -% 32
+    } else if c == b'-' or c == b'.' or c == b':' {
+        b'_'
+    } else {
+        c
+    }
+}
+
+// Whether the variable `name` is `PREFIX_INSTANCE_KEY` (`start` is `PREFIX_`).
+fn is_scoped_var(name: []u8, start: []u8, instance: []u8) bool {
+    let at = start.len
+    if instance.len == 0 or name.len <= at +% instance.len { return false }
+    for i in 0..instance.len {
+        if byte(name, at +% i) != scope_byte(instance[i]) { return false }
+    }
+    byte(name, at +% instance.len) == b'_'
 }
 
 // The variables' prefix: `DOORBELL`.
@@ -394,18 +462,19 @@ fn is_separator(c: u8) bool {
 // -- instances ---------------------------------------------------------------------------
 //
 // `@cli.app(instances)`: `--instance X` (or `$NAME_INSTANCE`) is a path when
-// `X` has a `/` or ends in `.toml`, else a name looked up as `X.toml` in
-// `config_dirs`.  The shared defaults are the `NAME.toml` in the instance
-// file's own directory, never another search directory's.
+// it starts with `/` or `./`, else a name looked up as `X.toml` in
+// `config_dirs` (in their `instance_dir`, when the app has one).  The shared
+// defaults are the `NAME.toml` beside the instance file (above `instance_dir`),
+// never another search directory's.
 
 /// Which instance a program runs as (`app.instance()`): its name, its file
 /// and the shared defaults' file beside it.
 pub const Instance = struct {
-    /// `survival`: the file's stem, a safe file, unit and credential name.
+    /// `eu`: the file's stem, a safe file, unit and credential name.
     pub name: []u8,
-    /// `/etc/tuff/survival.toml`.
+    /// `/etc/bell/eu.toml`.
     pub file: []u8,
-    /// `/etc/tuff/tuff.toml`, when it exists.
+    /// `/etc/bell/bell.toml`, when it exists.
     pub shared: ?[]u8,
 }
 
@@ -415,21 +484,20 @@ pub(package) fn has_instances(comptime T: type) bool { comptime { app_spec(T).in
 // The instance `given` names, read with the shared file beside it; an error
 // (CF010, CF011, CF014) ends the program with status 78.
 fn find_instance(comptime T: type, env: &Env, given: []u8, alloc: Allocator) Found {
-    let is_path = mem.index_of(u8, given, b'/').is_some() or
-        mem.ends_with(u8, given, ".toml") or
-        (target.is_windows() and mem.index_of(u8, given, b'\\').is_some())
-    let name = stem(given)
+    let ext = comptime { ext_of(T) }
+    let is_path = is_instance_path(given)
+    let name = if is_path { stem(given, ext) } else { given }
     var err = env.stderr()
     let w = dyn io.Writer(&mut err)
     if not is_instance_name(name) {
         let _ = write_bad_name(name, w)
         process.exit(CONFIG_EXIT)
     }
-    if name == comptime { stem(file_of(T)) } {
+    if name == comptime { stem(file_of(T), ext_of(T)) } {
         let _ = write_reserved(name, comptime { file_of(T) }, w)
         process.exit(CONFIG_EXIT)
     }
-    let file = joined(alloc, name, ".toml", "")
+    let file = joined(alloc, name, ext, "")
     let path = if is_path {
         if env.fs().exists(given) { given } else { "" }
     } else {
@@ -440,11 +508,13 @@ fn find_instance(comptime T: type, env: &Env, given: []u8, alloc: Allocator) Fou
             name,
             if is_path { given } else { "" },
             &config_dirs(T, env, alloc),
+            comptime { instance_dir_of(T) },
+            ext,
             w,
         )
         process.exit(CONFIG_EXIT)
     }
-    let shared = joined(alloc, dir_part(path), comptime { file_of(T) }, "")
+    let shared = joined(alloc, shared_dir(T, path), comptime { file_of(T) }, "")
     let has_shared = shared.len > 0 and env.fs().exists(shared)
     Found {
         path: path,
@@ -457,9 +527,14 @@ fn find_instance(comptime T: type, env: &Env, given: []u8, alloc: Allocator) Fou
 
 // The first `DIR/file` of `config_dirs` that exists, or "".
 fn first_in(comptime T: type, env: &Env, file: []u8, alloc: Allocator) []u8 {
+    let sub = comptime { instance_dir_of(T) }
     for dir in config_dirs(T, env, alloc) {
         if dir.len == 0 { continue }
-        let p = joined(alloc, dir, "/", file)
+        let p = if sub.len > 0 {
+            joined(alloc, joined(alloc, dir, "/", sub), "/", file)
+        } else {
+            joined(alloc, dir, "/", file)
+        }
         if p.len > 0 and env.fs().exists(p) { return p }
     }
     ""
@@ -482,7 +557,7 @@ pub(package) fn found_of_layers(
         text: read_or_exit(env, first, alloc),
         shared_path: shared,
         shared_text: if shared.len > 0 { read_or_exit(env, shared, alloc) } else { "" },
-        instance: stem(first),
+        instance: stem(first, comptime { ext_of(T) }),
     }
 }
 
@@ -496,10 +571,10 @@ pub(package) fn reread(
     text_: []u8,
     alloc: Allocator,
 ) Found {
-    let name = stem(path)
+    let name = stem(path, comptime { ext_of(T) })
     comptime if not has_instances(T) { return Found { path: path, text: text_ } }
-    if name == comptime { stem(file_of(T)) } { return Found { path: path, text: text_ } }
-    let shared = joined(alloc, dir_part(path), comptime { file_of(T) }, "")
+    if name == comptime { stem(file_of(T), ext_of(T)) } { return Found { path: path, text: text_ } }
+    let shared = joined(alloc, shared_dir(T, path), comptime { file_of(T) }, "")
     let shared_text = match env.fs().read_file(alloc, shared) {
         Ok(list) => kept(list),
         Err(_) => return Found { path: path, text: text_, instance: name },
@@ -507,7 +582,29 @@ pub(package) fn reread(
     Found { path: path, text: text_, shared_path: shared, shared_text: shared_text, instance: name }
 }
 
-// `/etc/tuff/survival.toml` as `/etc/tuff/` ("" for a bare file name).
+// Whether `given` is a file path, not an instance name: it starts with `/`
+// or `./` (`.\` on Windows).
+fn is_instance_path(given: []u8) bool {
+    mem.starts_with(u8, given, "/") or
+        mem.starts_with(u8, given, "./") or
+        (target.is_windows() and
+            (mem.starts_with(u8, given, ".\\") or mem.starts_with(u8, given, "\\")))
+}
+
+// The directory of the shared file for the instance file `path`: its own
+// directory, one up when that is the app's `instance_dir`.
+fn shared_dir(comptime T: type, path: []u8) []u8 {
+    let dir = dir_part(path)
+    let sub = comptime { instance_dir_of(T) }
+    if sub.len == 0 or dir.len < sub.len +% 2 { return dir }
+    let cut = dir.len -% sub.len -% 1
+    if is_separator(byte(dir, cut -% 1)) and tail(head(dir, dir.len -% 1), cut) == sub {
+        return head(dir, cut)
+    }
+    dir
+}
+
+// `/etc/bell/eu.toml` as `/etc/bell/` ("" for a bare file name).
 pub(package) fn dir_part(path: []u8) []u8 {
     var end: usize = 0
     for i in 0..path.len {
@@ -516,15 +613,16 @@ pub(package) fn dir_part(path: []u8) []u8 {
     head(path, end)
 }
 
-// `/etc/tuff/survival.toml` as `survival`.
-pub(package) fn stem(path: []u8) []u8 {
+// `/etc/bell/eu.toml` as `eu` (`ext` is `.toml`).
+pub(package) fn stem(path: []u8, ext: []u8) []u8 {
     let base = tail(path, dir_part(path).len)
-    if mem.ends_with(u8, base, ".toml") { head(base, base.len -% 5) } else { base }
+    if mem.ends_with(u8, base, ext) { head(base, base.len -% ext.len) } else { base }
 }
 
-// Whether `s` is an instance name: one or more of `a-z`, `0-9`, `-`, `_`.
+// Whether `s` is an instance name: one or more of `A-Za-z0-9._:-`, not
+// starting with `.` (no hidden file, no `..`).
 pub(package) fn is_instance_name(s: []u8) bool {
-    if s.len == 0 { return false }
+    if s.len == 0 or s[0] == b'.' { return false }
     for c in s {
         if not is_name_byte(c) { return false }
     }
@@ -532,7 +630,13 @@ pub(package) fn is_instance_name(s: []u8) bool {
 }
 
 fn is_name_byte(c: u8) bool {
-    (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'-' or c == b'_'
+    (c >= b'a' and c <= b'z') or
+        (c >= b'A' and c <= b'Z') or
+        (c >= b'0' and c <= b'9') or
+        c == b'-' or
+        c == b'_' or
+        c == b'.' or
+        c == b':'
 }
 
 // CF010: no instance file, with the directories looked in (`path` set: the
@@ -541,28 +645,28 @@ fn write_no_instance(
     name: []u8,
     path: []u8,
     dirs: &[CONFIG_DIRS][]u8,
+    sub: []u8,
+    ext: []u8,
     w: dyn io.Writer,
 ) IoError!void {
     if path.len > 0 {
         w.print("error[CF010]: no instance file `{}`\n", path)?
         return w.print("  = help: create it, or name an instance: `--instance {}`\n", name)
     }
-    w.print("error[CF010]: no instance `{}`\n  = note: looked for {}.toml in ", name, name)?
+    w.print("error[CF010]: no instance `{}`\n  = note: looked for {}{} in ", name, name, ext)?
     var first = true
     var last: []u8 = ""
     for dir in dirs {
         if dir.len == 0 { continue }
         if not first { put(w, ", ")? }
         put(w, dir)?
+        if sub.len > 0 { w.print("/{}", sub)? }
         first = false
         last = dir
     }
-    w.print(
-        "\n  = help: create {}/{}.toml, or give a file: `--instance ./{}.toml`\n",
-        last,
-        name,
-        name,
-    )
+    w.print("\n  = help: create {}/", last)?
+    if sub.len > 0 { w.print("{}/", sub)? }
+    w.print("{}{}, or give a file: `--instance ./{}{}`\n", name, ext, name, ext)
 }
 
 // CF011: the program's own name is the shared defaults, not an instance.
@@ -578,22 +682,21 @@ fn write_reserved(name: []u8, file: []u8, w: dyn io.Writer) IoError!void {
     )
 }
 
-// CF014: a name (or a file's stem) that is not `[a-z0-9_-]+`, with the same
-// name spelled with dashes as the fix.
+// CF014: a name (or a file's stem) outside `[A-Za-z0-9._:-]+` (or starting
+// with `.`), with the name spelled with dashes as the fix.
 fn write_bad_name(name: []u8, w: dyn io.Writer) IoError!void {
     w.print("error[CF014]: `{}` is not an instance name\n", name)?
     put(
         w,
-        "  = note: an instance name (or an instance file's stem) uses only a-z, 0-9, `-` and `_`\n",
+        "  = note: an instance name (or an instance file's stem) uses only A-Z, a-z, 0-9, `.`, `_`, `:` and `-`, and does not start with `.`\n",
     )?
     put(w, "  = help: use a dash: `")?
     var dash = false
     var any = false
     for c in name {
-        let low = if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
-        if is_name_byte(low) and low != b'-' {
+        if is_name_byte(c) and c != b'-' and not (c == b'.' and not any) {
             if dash and any { put(w, "-")? }
-            let one: [1]u8 = [low]
+            let one: [1]u8 = [c]
             put(w, one.slice(0, 1) ?? "")?
             dash = false
             any = true
@@ -737,7 +840,7 @@ pub(package) fn credential_table(comptime R: type, comptime G: type, comptime pr
 /// `alloc` (the arena), as records `credential_for` reads; none without the
 /// variable.  A record is `VAR\tSTATE\tcredential NAME\tLEN\n` and LEN bytes.
 /// For an `instance` (not ""), `APP.INSTANCE.NAME` is read first
-/// (`tuff.survival.token`).
+/// (`bell.eu.token`).
 pub(package) fn read_credentials(
     comptime T: type,
     env: &Env,
@@ -1117,6 +1220,9 @@ pub(package) fn check_sources(comptime T: type, env: &Env, found: &Found) void {
     loop {
         let (name, _) = vars.next() ?? break
         if head(name, start.len) != start or name == config_var { continue }
+        comptime if has_instance_env(T) {
+            if is_scoped_var(name, start, found.instance) { continue }
+        }
         var hit = false
         var from: usize = 0
         for i in 0..read.len {
