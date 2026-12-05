@@ -298,6 +298,10 @@ def needing_author() -> list[Entry]:
     return entries(NEEDS_AUTHOR)
 
 
+class Preempted(Exception):
+    """A stage was killed because `Steps.preempt` said so (a precheck yielding to a fast lane): not a verdict."""
+
+
 class EvictionRequested(Exception):
     """`./x queue evict` asked for a lane of the running train: the stage in flight was killed."""
 
@@ -768,6 +772,7 @@ class Steps:
     def __init__(self, worktree: str, logs: str = QUEUE_LANE):
         self.worktree = worktree
         self.probes = 0
+        self.preempt = lambda: False  # polled while a stage runs: true kills it (Preempted); the precheck's yield to a fast lane
         self.train_charmc = ""  # the compiler the red preflight built (saved by keep_red_logs), for fmt probes
         self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{logs}")
         self.master_ci_dir = os.path.expanduser(MASTER_CI_DIR)
@@ -793,6 +798,9 @@ class Steps:
                 if evict_requests():  # only this stage's own process group dies
                     kill_group(proc)
                     raise EvictionRequested() from None
+                if self.preempt():
+                    kill_group(proc)
+                    raise Preempted() from None
                 if time.monotonic() >= deadline:
                     kill_group(proc)
                     ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
@@ -2664,7 +2672,9 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, fas
 
 def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=None) -> int:
     """The runner's loop (the caller holds the lock): one gated batch after the other until idle.  The fast path
-    runs beside it: a thread under --forever (a batch never holds a fast lane up), else a pass before each batch."""
+    runs beside it: a thread under --forever (a batch never holds a fast lane up), else a pass before each batch.
+    The prechecks of gated lanes run in a thread of their own that yields to a fast lane, so a long precheck never
+    holds one up either: at most one fast lane or precheck runs beside the batch."""
     import fast_lane
     # Gates inherit ignored signals: under `nohup` SIGHUP stayed ignored and std.os.signal's tests (which keep an
     # ignored signal ignored, as specified) failed in every gate (2026-11-15).
@@ -2673,8 +2683,11 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     main = main_checkout()
     worktree = ensure_worktree(main)
     fast_worktree = ensure_worktree(main, fast_lane.FAST_LANE)
+    precheck_worktree = ensure_worktree(main, fast_lane.PRECHECK_LANE)
     steps = steps or Steps(worktree)
     fast_steps = fast_steps or Steps(fast_worktree, fast_lane.FAST_LANE)
+    precheck_steps = Steps(precheck_worktree, fast_lane.PRECHECK_LANE)
+    precheck_steps.preempt = lambda: fast_lane.landable(precheck_worktree)
     pause = wait or wait_for_work
     code = git(main, "rev-parse", "--short=9", "HEAD").stdout.strip()  # the commit its code is (update_checkout)
     stamp = code_stamp(main)
@@ -2684,6 +2697,8 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     if args.forever:
         threading.Thread(target=fast_lane.loop, args=(fast_worktree, fast_steps, main, pause), daemon=True,
                          name="fast-lanes").start()
+        threading.Thread(target=fast_lane.precheck_loop, args=(precheck_worktree, precheck_steps, pause), daemon=True,
+                         name="prechecks").start()
     idle_since = time.time()
     while True:
         if not fetch_or_log(worktree):  # no train from a stale origin/<trunk>
@@ -2691,9 +2706,11 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
                 break
             pause(60.0)
             continue
-        if not args.forever and fast_lane.run_pass(fast_worktree, fast_steps, main):
+        if not args.forever and (fast_lane.run_pass(fast_worktree, fast_steps, main)
+                                 or PRECHECK and not fast_lane.landable(fast_worktree)
+                                 and fast_lane.precheck_one(fast_worktree, fast_steps)):
             idle_since = time.time()
-        if args.forever and code_stamp(main) != stamp and fast_lane.BUSY.acquire(blocking=False):
+        if args.forever and code_stamp(main) != stamp and fast_lane.take_idle():
             # after_landing fast-forwarded the checkout onto new runner code: run it, between batches, without
             # anyone restarting the service (2026-11-28: fixes sat unused behind a runner of the old code)
             log(f"RUNNER code changed ({stamp[:9]} -> {code_stamp(main)[:9]}): starting again on it")
