@@ -1,0 +1,96 @@
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.fiber.Selected
+// `fiber.select_consumer` woken by its descriptor and by a value in the same scheduler round returns
+// `Readable`; the value's wake-up passes to the next consumer (here a thread in `recv`), which would
+// otherwise sleep beside the value (a hang; found by specs/tla/fiber/SelectWake.tla).
+// expect-output:
+// select: 7 (7: Readable), the other consumer: 42
+import std.io
+import std.io.IoError
+import std.net.TcpListener
+import std.net.TcpStream
+import std.sync.Atomic
+import std.sync.Channel
+import std.sync.Consumer
+import std.thread
+
+fn pair(env: &Env) !(Conn, TcpStream) {
+    let tl = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    var l = match Listener.from(tl) {
+        Ok(l) => l,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    defer l.close()
+    let addr = l.local_addr()?
+    let peer = TcpStream.connect(env.net(), addr)?
+    errdefer peer.close()
+    let c = l.accept()?
+    Ok((c, peer))
+}
+
+fn code(r: IoError!Selected(u32)) u32 {
+    match r {
+        Ok(.Message(v)) => v,
+        Ok(.Readable) => 7,
+        Ok(.Closed) => 9,
+        Err(IoError.WouldBlock) => 8,
+        Err(_) => 0,
+    }
+}
+
+fn run(env: &Env, out: dyn io.Writer) !void {
+    let (c1, p1) = pair(env)?
+    var a = c1
+    defer a.close()
+    var pa = p1
+    defer pa.close()
+    let (c2, p2) = pair(env)?
+    var b = c2
+    defer b.close()
+    var pb = p2
+    defer pb.close()
+    defer var ch = Channel(u32).init(env.allocator(), 4)?
+    let tx = ch.sender()
+    let k1 = ch.consumer()
+    let k2 = ch.consumer()
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    defer s.close()
+    defer let ready = Atomic(u32).init(0)
+    var ts = thread.Scope.init(env.allocator())
+    let t = ts.spawn_or_defer(262144, fn |&k2, &ready| () u32 {
+        while ready.load(.Acquire) == 0 {}
+        match k2.recv() {
+            Ok(v) => v,
+            Err(_) => 0,
+        }
+    })
+    let f1 = s.spawn_or_defer(65536, fn |&mut a, &k1| () u32 {
+        code(fiber.select_consumer(Conn, &a, u32, &k1, None))
+    })
+    let d = s.spawn_or_defer(65536, fn |&mut pa, tx, &ready| () {
+        let _ = ready.store(1, .Release)
+        for _ in 0u32..2000 { fiber.yield_now() }
+        let _ = pa.write_all("x")
+        fiber.yield_now()
+        let _ = tx.try_send(42)
+    })
+    d.join()
+    let r1 = f1.join()
+    let r2 = t.join()
+    ts.close()
+    out.print("select: {} (7: Readable), the other consumer: {}\n", r1, r2)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, &mut out)
+    env.finish()
+    r
+}
