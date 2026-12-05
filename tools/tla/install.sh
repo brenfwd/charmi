@@ -3,7 +3,6 @@
 # Dev tools only: nothing here is vendored into or linked by charmi.  No sudo; everything lands in $TLA_HOME.
 #
 #   tools/tla/install.sh            # tla2tools.jar (TLC, SANY, PlusCal), Apalache, and a JDK 21 if none is found
-#   tools/tla/install.sh --specular # also a pinned checkout of Specular (agent-driven spec mining; not set up)
 #
 # Every download is pinned by version and sha256; a bump changes the pair below together.
 set -euo pipefail
@@ -18,7 +17,6 @@ JDK_RELEASE="21.0.13.1_2"    # Eclipse Temurin (GPLv2+CE runtime, a dev tool onl
 JDK_TAG="jdk-21.0.13.1%2B2"
 JDK_SHA256_x64="bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e"
 JDK_SHA256_aarch64="8c72816a6b308842d5ed1f13e5826b69c567da4784f7238d7e800efa71fe54b1"
-SPECULAR_COMMIT="821af6f9ad4954f696657b6cd4f59821dd537fee"  # Apache-2.0; github.com/specular-org/Specular
 
 fetch() {  # fetch URL DEST SHA256
     local url="$1" dest="$2" want="$3"
@@ -60,11 +58,5 @@ if [[ -z "$java_bin" ]]; then
     java_bin="$TLA_HOME/jdk/bin/java"
 fi
 ln -sfn "$java_bin" "$TLA_HOME/java"
-
-if [[ "${1:-}" == "--specular" ]]; then
-    if [[ ! -d "$TLA_HOME/specular/.git" ]]; then git clone -q https://github.com/specular-org/Specular.git "$TLA_HOME/specular"; fi
-    git -C "$TLA_HOME/specular" fetch -q origin "$SPECULAR_COMMIT" && git -C "$TLA_HOME/specular" checkout -q "$SPECULAR_COMMIT"
-    echo "specular: $TLA_HOME/specular @ ${SPECULAR_COMMIT:0:12} (see its README; \`specular setup\` edits agent config, run it by hand)"
-fi
 
 echo "tla2tools $TLA2TOOLS_VERSION, apalache $APALACHE_VERSION, java $("$TLA_HOME/java" -version 2>&1 | head -1) in $TLA_HOME"
