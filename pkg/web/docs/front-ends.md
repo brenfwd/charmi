@@ -140,7 +140,7 @@ with no JSON form is a compile error naming the type and the field path.
 
 ```charmi
 const APP = web.Manifest.named("notes")
-    .colors("#0b0d12", "#0b0d12")
+    .theme_color("#0b0d12").background_color("#0b0d12")
     .icon(web.Icon.png("icon-192.png", 192))
     .icon(web.Icon.maskable("icon-512.png", 512))
 
