@@ -701,20 +701,27 @@ pub fn untrack_call_args(
     Ok()
 }
 
-/// Summary mode: `a` defines an integer whose address never becomes a pointer
-/// again (`Fc.addr_ints`), or a pointer used only to reborrow
-/// (`Fc.reborrow_ptrs`): making it untracks nothing.
-pub fn makes_untracked_nothing(k: &Fc, a: &cir.Assign) bool {
+/// Summary mode: what `a` reads may be untracked (`escape_untracked`): it
+/// does not copy a harmless raw pointer (`reads_into_byte_ptr`) or define an
+/// integer whose address never becomes a pointer again
+/// (`HarmlessLocals.addr_ints`) or a pointer used only to reborrow
+/// (`HarmlessLocals.reborrow_ptrs`).
+pub fn untracks_at(c: &Cir, k: &Fc, a: &cir.Assign) bool {
+    not reads_into_byte_ptr(c, k, a) and not makes_untracked_nothing(k, a)
+}
+
+/// `a` defines a local in `HarmlessLocals.addr_ints` or `.reborrow_ptrs`.
+fn makes_untracked_nothing(k: &Fc, a: &cir.Assign) bool {
     if a.dest.proj.len != 0 { return false }
     let d = a.dest.local.raw()
-    shas(k.addr_ints.as_slice(), d) or shas(k.reborrow_ptrs.as_slice(), d)
+    shas(k.harmless.addr_ints.as_slice(), d) or shas(k.harmless.reborrow_ptrs.as_slice(), d)
 }
 
 /// Summary mode: `a` copies a raw pointer into a temporary that `find_byte_ptrs`
 /// found harmless (read from memory, or passed on from another such local):
 /// no loan is lost by reading it.
 pub fn reads_into_byte_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
-    if a.dest.proj.len != 0 or not shas(k.byte_ptrs.as_slice(), a.dest.local.raw()) {
+    if a.dest.proj.len != 0 or not shas(k.harmless.byte_ptrs.as_slice(), a.dest.local.raw()) {
         return false
     }
     // A root reads a projected place (`buf.ptr`); a flow passes on a whole local.
@@ -724,7 +731,7 @@ pub fn reads_into_byte_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
 /// Summary mode: `a` assigns into a raw pointer temporary whose only non-safe
 /// escape is `return` (`ret_ptrs`), so reading it reaches `result`, not `stored`.
 pub fn reads_into_ret_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
-    if a.dest.proj.len != 0 or not shas(k.ret_ptrs.as_slice(), a.dest.local.raw()) {
+    if a.dest.proj.len != 0 or not shas(k.harmless.ret_ptrs.as_slice(), a.dest.local.raw()) {
         return false
     }
     a.value is Rvalue.Use(_) or byte_ptr_place(c, &a.value).is_some()
@@ -755,7 +762,7 @@ fn byte_ptr_place(c: &Cir, rv: &Rvalue) ?Place {
 /// another local (`Some(p)`, `p as *u8`, `p.add(i)`, a copy into a `match`
 /// result) counts as harmless when that local is harmless in turn (the greatest
 /// set, found by removing the locals with another use).  Fills
-/// `k.byte_ptrs` and, in summary mode, `k.ret_ptrs` (also allowing `return p`).
+/// `k.harmless.byte_ptrs` and, in summary mode, `k.harmless.ret_ptrs` (also allowing `return p`).
 fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
     defer var cands = List(u32).init(k.alloc)
     // (from, into): `into = Some(from)` and the like (`byte_ptr_source`).
@@ -790,26 +797,7 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
         }
     }
     total.sort_unstable()
-    ints.safe.sort_unstable()
-    harmless_ptrs(
-        ints.cands.as_slice(),
-        total.as_slice(),
-        ints.safe.as_slice(),
-        ints.flows.as_slice(),
-        &mut k.addr_ints,
-    )?
-    reborrows.safe.sort_unstable()
-    harmless_ptrs(
-        reborrows.cands.as_slice(),
-        total.as_slice(),
-        reborrows.safe.as_slice(),
-        reborrows.flows.as_slice(),
-        &mut k.reborrow_ptrs,
-    )?
-    // A pointer turned into such an integer (`@bit_cast(usize, p)`) goes nowhere.
-    for (ptr, int) in ints.ptr_casts.as_slice() {
-        if shas(k.addr_ints.as_slice(), int) { safe.push(ptr)? }
-    }
+    find_harmless_ints(k, total.as_slice(), &mut ints, &mut reborrows, &mut safe)?
     if k.summarizing {
         defer var ret_all = List(u32).init(k.alloc)
         ret_all.extend_from_slice(safe.as_slice())?
@@ -820,7 +808,7 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
             total.as_slice(),
             ret_all.as_slice(),
             flows.as_slice(),
-            &mut k.ret_ptrs,
+            &mut k.harmless.ret_ptrs,
         )?
     }
     safe.sort_unstable()
@@ -829,7 +817,7 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
         total.as_slice(),
         safe.as_slice(),
         flows.as_slice(),
-        &mut k.byte_ptrs,
+        &mut k.harmless.byte_ptrs,
     )
 }
 
@@ -845,7 +833,8 @@ fn assign_byte_ptrs(
     safe: &mut List(u32),
 ) Abort!void {
     assign_candidate(k, c, ts, a, cands, flows)?
-    if a.value is Rvalue.Intrinsic(x) and (copies_bytes(k, c, ts, &x)? or plain_atomic(k, c, ts, &x)?) {
+    if a.value is Rvalue.Intrinsic(x) and
+        (copies_bytes(k, c, ts, &x)? or plain_atomic(k, c, ts, &x)?) {
         plain_locals(c.op_list(x.args), safe)?
     } else if a.value is Rvalue.MakeSlice(m) {
         plain_locals(&[m.ptr], safe)?
@@ -878,6 +867,39 @@ fn assign_candidate(
     } else if holds_byte_ptr(k, c, ts, a.dest)? {
         flows.push((src.local.raw(), dest))?
         sadd(cands, dest)?
+    }
+    Ok()
+}
+
+/// `HarmlessLocals.addr_ints` and `.reborrow_ptrs` from what `find_byte_ptrs`
+/// gathered (`total` sorted); a pointer cast into a harmless integer is a
+/// safe use of it (`safe`).
+fn find_harmless_ints(
+    k: &mut Fc,
+    total: []u32,
+    ints: &mut AddrInts,
+    reborrows: &mut Reborrows,
+    safe: &mut List(u32),
+) Abort!void {
+    ints.safe.sort_unstable()
+    harmless_ptrs(
+        ints.cands.as_slice(),
+        total,
+        ints.safe.as_slice(),
+        ints.flows.as_slice(),
+        &mut k.harmless.addr_ints,
+    )?
+    reborrows.safe.sort_unstable()
+    harmless_ptrs(
+        reborrows.cands.as_slice(),
+        total,
+        reborrows.safe.as_slice(),
+        reborrows.flows.as_slice(),
+        &mut k.harmless.reborrow_ptrs,
+    )?
+    // A pointer turned into such an integer (`@bit_cast(usize, p)`) goes nowhere.
+    for (ptr, int) in ints.ptr_casts.as_slice() {
+        if shas(k.harmless.addr_ints.as_slice(), int) { safe.push(ptr)? }
     }
     Ok()
 }
