@@ -128,11 +128,12 @@ class FixPerfTest(unittest.TestCase):
                     self.assertIn(f"+pub fn x{i}_of(p: ?Point) ?u32 {{ Some((p?).x) }}", r.stdout)
 
     def test_warnings_without_a_fix_cost_no_compiler_fix_analysis(self):
-        # Every module has a warning no fix applies to (cognitive complexity): one analysis finds them all,
-        # and no file goes through the compiler fixes.
+        # Every module has a warning no fix applies to (cognitive complexity), and a built-in rewrite
+        # (`x = x +% 1`) the analysis must see as rewritten: one analysis finds them all, and no file goes
+        # through the compiler fixes.
         nested = "".join(f"{'    ' * (d + 1)}if n > {d} {{\n" for d in range(8))
         closing = "".join(f"{'    ' * (d + 1)}}}\n" for d in reversed(range(8)))
-        deep = f"pub fn deep(n: u32) u32 {{\n    var x: u32 = 0\n{nested}{'    ' * 9}x = 1\n{closing}    x\n}}\n"
+        deep = f"pub fn deep(n: u32) u32 {{\n    var x: u32 = 0\n{nested}{'    ' * 9}x = 1\n{closing}    x = x +% 1\n    x\n}}\n"
         for i in range(CLEAN):
             self.write(f"src/c{i}.charmi", f"pub fn f{i}() u32 {{ {i} }}\n\n{deep}")
         os.remove(self.hits)
@@ -147,6 +148,7 @@ class FixPerfTest(unittest.TestCase):
         s = stats(r.stderr)
         self.assertEqual((s["analyses"], s["fix_analyses"]), (1, 0), r.stderr)
         self.assertNotIn("charmi fix: compiler fixes (", r.stderr)
+        self.assertGreaterEqual(s["rewrites"], CLEAN, r.stderr)
 
 
 if __name__ == "__main__":
