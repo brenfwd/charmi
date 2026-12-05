@@ -4,8 +4,10 @@
 //   every candidate fix, so a file without a diagnostic of its own is not given to it;
 // * `Scan.chains`, the T0909 sites (`x?.f`) of `charmi fix --rule builtin:option-chain`, written
 //   `(x?).f` by `option_chains` without a check: the parentheses keep what the program does today.
-// The inputs' current texts are the analyses' overlays, so the spans are those of the texts being fixed.  A module
-// no other imports is a program of its own: one more analysis.
+// The inputs' current texts are the analyses' overlays, so the spans are those of the texts being fixed.  The
+// modules the entry's analysis did not reach (no other module imports them: generators, tools) are analyzed
+// together, from one probe document beside them that imports each (`probe_of`): one more analysis, however many
+// there are; only a module no import can name is a program of its own.
 
 import diagnostics.Abort
 import fmt.fixpoint.Input
@@ -16,6 +18,7 @@ import lsp.actions.published
 import lsp.actions_json.first_candidate
 import lsp.analysis
 import lsp.analysis.Analysis
+import lsp.refactor.module_path_at
 import std.collections.List
 import std.env.Env
 import std.mem
@@ -75,16 +78,32 @@ pub fn scan(
         covered.push(false)?
         out.diagnosed.push(false)?
     }
+    let names = Names { reals: reals.as_slice(), ends: ends.as_slice() }
     var entry: ?usize = None
-    while next_document(inputs, covered.as_slice(), entry) is Some(i) {
-        let inp = inputs.get(i) ?? break
-        if shown { progress(env, alloc, "analyzing the program of ", inp.path)? }
+    defer var probe = Probe.init(alloc)
+    var probed = false
+    loop {
+        var doc: ?usize = None
+        if probe.text.len() == 0 {
+            doc = Some(next_document(inputs, covered.as_slice(), entry) ?? break)
+        }
+        let path = if doc is Some(i) {
+            (inputs.get(i) ?? break).path
+        } else {
+            probe.path.as_slice()
+        }
+        let text = if doc is Some(i) {
+            (inputs.get(i) ?? break).text
+        } else {
+            probe.text.as_slice()
+        }
+        if shown { progress(env, alloc, "analyzing the program of ", path)? }
         defer var an = Analysis.init(alloc)
-        overlay_others(&mut an, inputs, i)?
+        overlay_others(&mut an, inputs, doc ?? inputs.len)?
         out.analyses +%= 1
-        analysis.analyze(env, &mut an, inp.path, inp.text, None)?
+        analysis.analyze(env, &mut an, path, text, None)?
+        probe.text.clear()
         defer var of_file = List(?usize).init(alloc)
-        let names = Names { reals: reals.as_slice(), ends: ends.as_slice() }
         files_of(&an, inputs, names, &mut covered, out, &mut of_file)?
         entry = None
         defer var entry_path = List(u8).init(alloc)
@@ -92,13 +111,74 @@ pub fn scan(
             typed.real_of(entry_path.as_slice(), &mut real)?
             entry = input_at(reals.as_slice(), ends.as_slice(), real.as_slice())
         }
-        if covered.get_mut(i) is Some(c) and not *c {
+        if doc is Some(i) and covered.get_mut(i) is Some(c) and not *c {
             *c = true
             if out.diagnosed.get_mut(i) is Some(d) { *d = true }
         }
         sites_of(env, &mut an, inputs, of_file.as_slice(), out)?
+        if not probed {
+            probed = true
+            probe_of(&an, inputs, covered.as_slice(), &mut probe)?
+        }
     }
     Ok()
+}
+
+// The probe document that imports the modules no analysis reached yet: its path (in a source root, not on disk)
+// and text, empty when there is none.
+const Probe = linear struct {
+    path: List(u8),
+    text: List(u8),
+
+    fn init(alloc: mem.Allocator) Probe {
+        Probe { path: List(u8).init(alloc), text: List(u8).init(alloc) }
+    }
+
+    fn deinit(self: Self) void {
+        let Probe { path, text } = self
+        path.deinit()
+        text.deinit()
+    }
+}
+
+/// The probe file's name, in the source root of the modules it imports.
+const PROBE_NAME: []u8 = "/__charmc_fix_scan__.charmi"
+
+// Into `probe`, a document in the source root of `an`'s entry module importing each input not `covered` that has
+// a module path there.  Inputs elsewhere (another root, a stem that is no identifier) are left to their own
+// analyses.
+fn probe_of(an: &Analysis, inputs: []Input, covered: []bool, probe: &mut Probe) Abort!void {
+    let alloc = probe.path.alloc
+    defer var root = List(u8).init(alloc)
+    if not source_root(an, &mut root)? { return Ok() }
+    defer var mp = List(u8).init(alloc)
+    defer var why = List(u8).init(alloc)
+    for (k, inp) in inputs.enumerate() {
+        if not open(covered, k) { continue }
+        why.clear()
+        if not module_path_at(root.as_slice(), inp.path, &mut mp, &mut why)? { continue }
+        probe.text.extend_from_slice("import ")?
+        probe.text.extend_from_slice(mp.as_slice())?
+        probe.text.extend_from_slice("\n")?
+    }
+    probe.path.clear()
+    probe.path.extend_from_slice(root.as_slice())?
+    probe.path.extend_from_slice(PROBE_NAME)?
+    Ok()
+}
+
+// The source root of `an`'s entry module: its real path less its module path's directories and stem.
+fn source_root(an: &Analysis, root: &mut List(u8)) Abort!bool {
+    let entry = an.res.entry ?? return Ok(false)
+    let ms = an.res.scope.module(entry) ?? return Ok(false)
+    typed.real_of(an.ds.get_text(ms.path), root)?
+    defer var tail = List(u8).init(root.alloc)
+    tail.push(b'/')?
+    for c in an.ds.get_text(ms.module_path) { tail.push(if c == b'.' { b'/' } else { c })? }
+    tail.extend_from_slice(".charmi")?
+    if not mem.ends_with(u8, root.as_slice(), tail.as_slice()) { return Ok(false) }
+    root.truncate(root.len() -% tail.len())
+    Ok(true)
 }
 
 // Every input but the document `doc` as an overlay of `an`.
