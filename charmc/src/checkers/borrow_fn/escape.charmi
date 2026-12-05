@@ -701,6 +701,15 @@ pub fn untrack_call_args(
     Ok()
 }
 
+/// Summary mode: `a` defines an integer whose address never becomes a pointer
+/// again (`Fc.addr_ints`), or a pointer used only to reborrow
+/// (`Fc.reborrow_ptrs`): making it untracks nothing.
+pub fn makes_untracked_nothing(k: &Fc, a: &cir.Assign) bool {
+    if a.dest.proj.len != 0 { return false }
+    let d = a.dest.local.raw()
+    shas(k.addr_ints.as_slice(), d) or shas(k.reborrow_ptrs.as_slice(), d)
+}
+
 /// Summary mode: `a` copies a raw pointer into a temporary that `find_byte_ptrs`
 /// found harmless (read from memory, or passed on from another such local):
 /// no loan is lost by reading it.
@@ -755,6 +764,8 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
     defer var safe = List(u32).init(k.alloc)
     defer var ret_safe = List(u32).init(k.alloc)
     defer var defs = List(u32).init(k.alloc)
+    defer var ints = AddrInts.init(k.alloc)
+    defer var reborrows = Reborrows.init(k.alloc)
     var oi: usize = 0
     while oi < k.order.len() {
         let bid = *(k.order.get(oi) ?? break)
@@ -763,15 +774,11 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
         for inst in c.inst_list(&bb) {
             inst_uses_defs(c, &inst, &mut total, &mut defs)?
             match inst {
-                Inst.Assign(a) => assign_byte_ptrs(
-                    k,
-                    c,
-                    ts,
-                    &a,
-                    &mut cands,
-                    &mut flows,
-                    &mut safe,
-                )?,
+                Inst.Assign(a) => {
+                    assign_byte_ptrs(k, c, ts, &a, &mut cands, &mut flows, &mut safe)?
+                    ints.assign(k, c, ts, &a)?
+                    reborrows.assign(k, c, ts, &a)?
+                },
                 Inst.Call(call) => call_byte_ptrs(k, c, ts, &call, &mut cands, &mut safe)?,
                 Inst.Discard(d) => plain_locals(&[d.operand], &mut safe)?,
                 _ => {},
@@ -782,11 +789,31 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
             plain_locals(&[v], &mut ret_safe)?
         }
     }
+    total.sort_unstable()
+    ints.safe.sort_unstable()
+    harmless_ptrs(
+        ints.cands.as_slice(),
+        total.as_slice(),
+        ints.safe.as_slice(),
+        ints.flows.as_slice(),
+        &mut k.addr_ints,
+    )?
+    reborrows.safe.sort_unstable()
+    harmless_ptrs(
+        reborrows.cands.as_slice(),
+        total.as_slice(),
+        reborrows.safe.as_slice(),
+        reborrows.flows.as_slice(),
+        &mut k.reborrow_ptrs,
+    )?
+    // A pointer turned into such an integer (`@bit_cast(usize, p)`) goes nowhere.
+    for (ptr, int) in ints.ptr_casts.as_slice() {
+        if shas(k.addr_ints.as_slice(), int) { safe.push(ptr)? }
+    }
     if k.summarizing {
         defer var ret_all = List(u32).init(k.alloc)
         ret_all.extend_from_slice(safe.as_slice())?
         ret_all.extend_from_slice(ret_safe.as_slice())?
-        total.sort_unstable()
         ret_all.sort_unstable()
         harmless_ptrs(
             cands.as_slice(),
@@ -795,8 +822,6 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
             flows.as_slice(),
             &mut k.ret_ptrs,
         )?
-    } else {
-        total.sort_unstable()
     }
     safe.sort_unstable()
     harmless_ptrs(
@@ -820,7 +845,7 @@ fn assign_byte_ptrs(
     safe: &mut List(u32),
 ) Abort!void {
     assign_candidate(k, c, ts, a, cands, flows)?
-    if a.value is Rvalue.Intrinsic(x) and copies_bytes(k, c, ts, &x)? {
+    if a.value is Rvalue.Intrinsic(x) and (copies_bytes(k, c, ts, &x)? or plain_atomic(k, c, ts, &x)?) {
         plain_locals(c.op_list(x.args), safe)?
     } else if a.value is Rvalue.MakeSlice(m) {
         plain_locals(&[m.ptr], safe)?
@@ -855,6 +880,122 @@ fn assign_candidate(
         sadd(cands, dest)?
     }
     Ok()
+}
+
+/// The integer locals `find_byte_ptrs` gathers for `Fc.addr_ints`: every
+/// whole integer local an assignment defines is a candidate; an integer
+/// operand of arithmetic or of a cast into one flows into it; the offset of a
+/// pointer `add`/`sub` is a safe use.  Any other use (a call argument, a
+/// store, a `return`, a cast into a pointer, a branch) disqualifies it.
+const AddrInts = linear struct {
+    cands: List(u32),
+    flows: List((u32, u32)),
+    safe: List(u32),
+    /// (pointer, integer): a whole pointer local cast into a candidate.
+    ptr_casts: List((u32, u32)),
+
+    fn init(alloc: Allocator) AddrInts {
+        AddrInts {
+            cands: List(u32).init(alloc),
+            flows: List((u32, u32)).init(alloc),
+            safe: List(u32).init(alloc),
+            ptr_casts: List((u32, u32)).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let AddrInts { cands, flows, safe, ptr_casts } = self
+        cands.deinit()
+        flows.deinit()
+        safe.deinit()
+        ptr_casts.deinit()
+    }
+
+    fn assign(self: &mut Self, k: &mut Fc, c: &Cir, ts: &mut Types, a: &cir.Assign) Abort!void {
+        if a.value is Rvalue.BinOp(b) and (c.eq(b.op, "ptr_add") or c.eq(b.op, "ptr_sub")) {
+            return plain_locals(&[b.rhs], &mut self.safe)
+        }
+        if a.dest.proj.len != 0 or not is_int(k, c, ts, a.dest)? { return Ok() }
+        let dest = a.dest.local.raw()
+        sadd(&mut self.cands, dest)?
+        // A pointer operand (`@bit_cast(usize, p)`) is where an address enters.
+        let (first, second): (?Operand, ?Operand) = match a.value {
+            Rvalue.BitCast(x) => (Some(x.operand), None),
+            _ => loaded_operands(&a.value),
+        }
+        for op in [first, second] {
+            let p = op_place(op ?? continue) ?? continue
+            if p.proj.len != 0 { continue }
+            if is_int(k, c, ts, p)? {
+                self.flows.push((p.local.raw(), dest))?
+            } else if is_plain_raw_ptr(k, c, ts, p)? {
+                self.ptr_casts.push((p.local.raw(), dest))?
+            }
+        }
+        Ok()
+    }
+}
+
+/// The value of place `p` is an integer.
+fn is_int(k: &mut Fc, c: &Cir, ts: &mut Types, p: Place) Abort!bool {
+    let ty = ptype(k, c, ts, p)?
+    Ok(ts.kind(ty) is Ty.Int(_))
+}
+
+/// The raw-pointer locals `find_byte_ptrs` gathers for `Fc.reborrow_ptrs`:
+/// a whole raw-pointer local cast or copied from a whole reference or raw
+/// pointer local is a candidate (a flow from a raw pointer); a reborrow
+/// through it (`&mut *p`, `&(*p).q`) is a safe use.  Any other use (a read
+/// or write through it, a call argument, a store, a `return`) disqualifies it.
+const Reborrows = linear struct {
+    cands: List(u32),
+    flows: List((u32, u32)),
+    safe: List(u32),
+
+    fn init(alloc: Allocator) Reborrows {
+        Reborrows {
+            cands: List(u32).init(alloc),
+            flows: List((u32, u32)).init(alloc),
+            safe: List(u32).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Reborrows { cands, flows, safe } = self
+        cands.deinit()
+        flows.deinit()
+        safe.deinit()
+    }
+
+    fn assign(self: &mut Self, k: &mut Fc, c: &Cir, ts: &mut Types, a: &cir.Assign) Abort!void {
+        if a.value is Rvalue.Ref(r) and deref_shape(c, r.place).1 {
+            return Ok(self.safe.push(r.place.local.raw())?)
+        }
+        if a.dest.proj.len != 0 or not is_raw_ptr(k, c, ts, a.dest)? { return Ok() }
+        let op = match a.value {
+            Rvalue.Use(u) => u.operand,
+            Rvalue.Cast(x) => x.operand,
+            Rvalue.BitCast(x) => x.operand,
+            _ => return Ok(),
+        }
+        let src = op_place(op) ?? return Ok()
+        if src.proj.len != 0 { return Ok() }
+        let dest = a.dest.local.raw()
+        if is_raw_ptr(k, c, ts, src)? {
+            self.flows.push((src.local.raw(), dest))?
+        } else {
+            let sty = ptype(k, c, ts, src)?
+            if not ts.is_ref(sty) { return Ok() }
+        }
+        sadd(&mut self.cands, dest)?
+        Ok()
+    }
+}
+
+/// The value of place `p` is a raw pointer.
+fn is_raw_ptr(k: &mut Fc, c: &Cir, ts: &mut Types, p: Place) Abort!bool {
+    let ty = ptype(k, c, ts, p)?
+    Ok(ts.kind(ty) is Ty.RawPtr(_))
 }
 
 /// `find_byte_ptrs` for one call: a raw pointer result of a callee that keeps
@@ -969,6 +1110,16 @@ fn copies_bytes(k: &mut Fc, c: &Cir, ts: &mut Types, x: &cir.Intrinsic) Abort!bo
     }
 }
 
+/// An atomic operation (`atomic.load`, `.swap`, `.cmpxchg`, ...) on a `T`
+/// that holds no loan and no raw pointer (an integer, a `bool`): it reads and
+/// writes plain bytes through its pointer and keeps nothing of it, and its
+/// other operands are plain values.
+fn plain_atomic(k: &mut Fc, c: &Cir, ts: &mut Types, x: &cir.Intrinsic) Abort!bool {
+    if not mem.starts_with(c.bytes(x.name), "atomic.") { return Ok(false) }
+    let t = x.type_arg ?? return Ok(false)
+    Ok(not carries_loans(k, ts, t)? and not reaches_raw(k, ts, t)?)
+}
+
 /// The pointer locals `a` reads or writes a value through (`x = *p`, `*p = x`:
 /// `p.read()`, `p.write(x)`), into `safe`, when the dataflow follows that
 /// value's loans itself or it holds no pointer at all: the access copies the
@@ -1044,7 +1195,10 @@ pub fn escape_untracked(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rval
         Rvalue.TakeElem(t) => untrack_place(k, c, ts, h, t.place, false),
         Rvalue.MakeView(m) => untrack_operand(k, c, ts, h, m.ref_, false),
         Rvalue.Upcast(u) => untrack_operand(k, c, ts, h, u.operand, false),
-        Rvalue.Intrinsic(x) => untrack_operands(k, c, ts, h, c.op_list(x.args), true),
+        Rvalue.Intrinsic(x) => {
+            if plain_atomic(k, c, ts, &x)? { return Ok() }
+            untrack_operands(k, c, ts, h, c.op_list(x.args), true)
+        },
         Rvalue.VectorOp(x) => untrack_operands(k, c, ts, h, c.op_list(x.args), true),
         _ => Ok(),
     }
