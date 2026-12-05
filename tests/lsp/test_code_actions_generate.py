@@ -280,7 +280,7 @@ class GenerateTest(unittest.TestCase):
             r = subprocess.run([compiler.charmc_binary(), "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("would apply 0 fixes to", r.stderr)
+            self.assertNotIn("would apply", r.stderr)
 
     def test_import_unloaded_std_symbol_and_module(self):
         src = (
