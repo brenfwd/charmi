@@ -708,3 +708,20 @@ lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
   `-j` and `CHARMI_TEST_JOBS` still win.
 - `./x queue add`'s smoke runs the lane's `--tests` through `./x remote q test` (machost, local fallback) when machost
   is usable, then `./ci.sh --smoke --affected` locally (fmt, goldens, Linux-only stages) with no `GATE_TESTS`.
+
+## Model checking with TLA+
+
+Concurrency and protocol designs (std.sync channels and select, the landing queue's state machine) have TLA+ specs
+in `specs/tla/<area>/`, each with a README mapping the spec to the code; skill `charmi-tla` says when to write one.
+
+- Install (user-local, no sudo): `./x tla install` runs `tools/tla/install.sh`, which fetches pinned, sha256-checked
+  tla2tools.jar v1.8.0 (TLC, SANY, PlusCal; MIT) and Apalache 0.63.0 (Apache-2.0) into `~/.local/opt/charmi-tla`,
+  and a Temurin JDK 21 when no JDK 17+ is found.  `--specular` also checks out a pinned
+  [Specular](https://github.com/specular-org/Specular) (Apache-2.0; agent-driven spec writing and bug replay),
+  not set up: its `specular setup` edits agent configuration and runs billable agents, so it is run by hand.  These
+  are developer tools: nothing is vendored into or linked by Charmi.
+- Check: `./x tla check SPEC.tla [--cfg CFG] [--workers N] [--heap 4g] [--timeout S]` runs TLC on every
+  `SPEC_*.cfg` next to the spec (or `--cfg`) inside charmi.slice, 4 workers and a 4 GB heap by default; one verdict
+  line per model, and on a violation the trace with only the variables each step changed.  `--apalache --length N`
+  runs Apalache instead (it needs type annotations).  `./x tla sany SPEC` parses; `./x tla pcal SPEC` translates
+  PlusCal.  Full output: `build/tla/<model>.log`.
