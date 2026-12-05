@@ -263,7 +263,10 @@ class Entry:
             pass
         return self.cached_tests
 
-    def move(self, kind: str, **extra) -> None:
+    def move(self, kind: str, **extra) -> bool:
+        """Move the entry's file to state `kind`; False (nothing written) when the file is no longer where this
+        Entry read it: another actor (the fast-lane or precheck thread, the batch, `./x queue rm`) moved it since,
+        and writing the target too would leave the lane in two states (specs/tla/queue/EntryFiles.tla)."""
         target = os.path.join(state(kind), os.path.basename(self.path))
         old = os.path.basename(os.path.dirname(self.path))
         if not policy.legal(old, kind):  # never fatal: the runner outlives a bug in its own bookkeeping
@@ -272,7 +275,10 @@ class Entry:
             try:
                 with open(self.path, encoding="utf-8") as f:
                     data = json.load(f)
-            except (FileNotFoundError, json.JSONDecodeError):  # gone or unreadable while in the train; record it all the same
+            except FileNotFoundError:
+                log(f"NOTE {self.lane}: not moved to {kind}: its entry left {old} meanwhile")
+                return False
+            except json.JSONDecodeError:  # unreadable: record it all the same
                 data = {"lane": self.lane, "tests": self.cached_tests}
             data.update(extra, **({"finished": now()} if kind not in ("train", "pending") else {}))
             write_entry(target, data)
@@ -280,6 +286,7 @@ class Entry:
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(self.path)
         self.path = target
+        return True
 
 
 def entries(kind: str) -> list[Entry]:
@@ -372,7 +379,8 @@ def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", *
     """Move the lane to needs-author, held at its branch's tip until that moves, and log it in the stable form
     `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator relays to the lane's agent."""
     tip = rev(worktree or ROOT, entry.ref)
-    entry.move(NEEDS_AUTHOR, reason=kind, held_at=tip, **extra)
+    if not entry.move(NEEDS_AUTHOR, reason=kind, held_at=tip, **extra):
+        return
     log(f"NEEDS-AUTHOR {entry.lane} {kind} {details} (held at {tip[:9]}: fix, rebase on {ORIGIN_TRUNK} and push; "
         "the lane is pending again once its branch moves)")
 
@@ -597,7 +605,8 @@ def cmd_rm(args: argparse.Namespace) -> int:
     lane = args.lane.removeprefix("origin/")
     for e in pending() + needing_author():
         if e.lane == lane:
-            e.move("removed", reason="removed by hand")
+            if not e.move("removed", reason="removed by hand"):  # the runner took it meanwhile
+                break
             log(f"REMOVED {e.lane}")
             return 0
     if any(e.lane == lane for e in in_train()):
@@ -1599,8 +1608,9 @@ def set_aside_conflict(worktree: str, train: list[Entry], ref: str, why: list[st
 def start_train(worktree: str, train: list[Entry], steps) -> None:
     """Merge every lane of the train onto origin/<trunk> and publish the result as origin/integ.  A lane that
     conflicts outside the generated files is not merged: CONFLICT is logged and the train waits for its fixer."""
-    for e in train:
-        e.move("train")
+    train[:] = [e for e in train if e.move("train")]  # a lane another thread moved meanwhile is not taken
+    if not train:
+        return
     log(f"TRAIN {len(train)} lane(s): {' '.join(e.lane for e in train)}")
     steps.begin()
     if merge_train(worktree, train):
@@ -2205,8 +2215,9 @@ def join_priority(worktree: str, train: list[Entry]) -> bool:
     joining = pending_priority(worktree)
     if not joining:
         return False
-    for e in joining:
-        e.move("train")
+    joining = [e for e in joining if e.move("train")]
+    if not joining:
+        return False
     train.extend(joining)
     log(f"PRIORITY {' '.join(e.lane for e in joining)} join the train: the trunk is red and they may fix it")
     merge_train(worktree, train, keep_fixes_of=rev(worktree, f"origin/{INTEG}"))
@@ -2739,6 +2750,8 @@ def next_train(worktree: str, steps) -> list[Entry]:
         return train
     waiting = []
     for e in pending():
+        if e.lane_path in LANDS_ALONE:  # the fast path's (fast_lane.land records its landing with the merge)
+            continue
         if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
             e.move("landed", commit="already on master")  # landed some other way since it was queued
             log(f"LANDED {e.lane} (already on master)")
