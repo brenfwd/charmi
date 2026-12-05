@@ -88,10 +88,11 @@ More: [Charmi by Example](docs/by-example/README.md) (from hello world to fibers
 
 ```sh
 ./x doctor       # check LLVM 22, lld/wasmtime accelerators, optional tools, and disk space
-make             # bootstrap the compiler from the WebAssembly seed (downloaded once; cached)
-make install     # build the vendored libraries, put `charmi` and `charmc` on your PATH (~/.local/bin)
-make hello       # create and run a hello-world project
+make install     # build the compiler and the vendored libraries; put `charmi` and `charmc` in ~/.local/bin
+charmi new hello && cd hello && charmi run
 ```
+
+This is the one install path; [docs/getting-started.md](docs/getting-started.md) walks through the same steps.
 
 `make help` lists every Make target (`make vscode` and `make install-vscode` package and install the VS Code extension),
 and `./x help` lists the developer workflow commands.
@@ -112,12 +113,10 @@ and `./x help` lists the developer workflow commands.
 
 ## Playbook
 
-### 1. Bootstrap the compiler (wasm route)
+### 1. What `make install` builds
 
-```sh
-make compiler
-# same as: uv sync && ./x bootstrap   (./x bootstrap --verify: stages 2 and 3 and their comparison)
-```
+`make install` bootstraps the compiler (`make compiler`, the same as `uv sync && ./x bootstrap`; `./x bootstrap
+--verify` adds stages 2 and 3 and their comparison), builds the vendored libraries, then installs.
 
 The build starts from a WebAssembly build of an earlier charmc (the seed). It is not in git: each seed is a
 GitHub release asset pinned by url and sha256 in `third_party/deps.toml` (`[seed]`), downloaded and checked once
@@ -133,11 +132,10 @@ result to `build/bin/charmi` and `build/bin/charmc`.
 
 See [docs/bootstrap.md](docs/bootstrap.md) for the stages and the seed.
 
-### 2. Install
+### 2. Install somewhere else
 
 ```sh
-make install-compiler        # links ~/.local/bin/charmi and charmc into this checkout
-make install PREFIX=/usr/local   # or anywhere else
+make install PREFIX=/usr/local   # instead of ~/.local
 ```
 
 `make install` first runs `make vendored`: it fetches the pinned sources of `third_party/deps.toml` (sha256-checked)

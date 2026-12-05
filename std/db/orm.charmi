@@ -56,6 +56,7 @@ import std.db.orm.list.bind_list
 import std.db.orm.list.list_arg
 import std.db.orm.parse
 import std.db.orm.rows
+import std.db.orm.run_call.run_call
 import std.db.sql.dialect.Dialect
 import std.db.sql.lex
 import std.db.sql.sqlite as sql_sqlite
@@ -67,6 +68,8 @@ import std.meta.annotation
 import std.meta.list
 import std.meta.text
 import std.str.String
+import std.sync.Mutex
+import std.sync.MutexGuard
 import std.testing
 
 /// What a call reports (`std.db.Error`: Busy, Constraint(..), Mismatch, Sql(code and message), OutOfMemory).
@@ -997,7 +1000,8 @@ pub fn statement_code(
     comptime S: type,
     comptime d: Dialect,
     comptime db_type: Tokens,
-    comptime conn: Tokens,
+    comptime handle: Tokens,
+    comptime locks: bool,
     comptime q: Tokens,
     comptime mode: Mode,
     comptime row: Tokens,
@@ -1031,6 +1035,7 @@ pub fn statement_code(
     let (elems, params, binds, passed) = params_code(&p, db, St)
     let (result, body, decode) = mode_code(mode, Row, St, reads, inits)
     let sql = meta.lit(p.sql)
+    let call = run_call(locks, handle, Query, passed)
     quote {
         {
             const $Db = $db_type
@@ -1050,7 +1055,7 @@ pub fn statement_code(
                     $decode
                 }
             }
-            ($Query).run($conn, $passed)
+            $call
         }
     }
 }
@@ -1156,8 +1161,9 @@ fn stmt_for(
     comptime q: Tokens,
     comptime mode: Mode,
     comptime row: Tokens,
+    comptime locks: bool,
 ) Tokens {
-    statement_code(S, d, quote { Self }, quote { ($self).connection() }, q, mode, row)
+    statement_code(S, d, quote { Self }, quote { $self }, locks, q, mode, row)
 }
 
 /// The SQL `q` renders to in dialect `d`, as a string constant (what the macros prepare).
@@ -1180,7 +1186,7 @@ pub fn sql_text(comptime S: type, comptime q: Tokens) Tokens {
 pub fn Database(comptime S: type, comptime D: type) type {
     comptime sdb.check_driver(D)
     linear struct {
-        conn: D.Conn,
+        conn: Mutex(D.Conn),  // a `&Database` runs statements: each, and a transaction, holds the lock
 
         pub const Driver = D
         /// The SQL dialect this database checks and renders statements against (`D.DIALECT`).
@@ -1194,78 +1200,92 @@ pub fn Database(comptime S: type, comptime D: type) type {
 
         /// Opens the database at `path` (SQLite: a file name; `":memory:"`: in memory).
         pub fn open(alloc: Allocator, path: []u8) DbError!Self {
-            Ok(Self { conn: D.Conn.open(alloc, path)? })
+            Ok(Self { conn: Mutex(D.Conn).init(D.Conn.open(alloc, path)?) })
         }
 
+        @release
         pub fn close(self: Self) void {
             let Self { conn } = self
-            conn.close()
+            conn.into_inner().close()
         }
 
-        pub fn connection(self: &mut Self) &mut D.Conn { &mut self.conn }
+        /// The driver connection, for what the statement macros do not cover: needs `&mut`; else `lock()` it.
+        pub fn connection(self: &mut Self) &mut D.Conn { self.conn.get_mut() }
+
+        /// Takes the connection's lock, waiting for a statement or transaction: `g.get_mut()` is the connection.
+        pub fn lock(self: &Self) MutexGuard(D.Conn) { self.conn.lock() }
 
         /// Wraps a connection that is already open (one a migration ran on, a test's in-memory database):
         /// `into_conn` gives it back, `close` closes it.
-        pub fn from_conn(conn: D.Conn) Self { Self { conn: conn } }
+        pub fn from_conn(conn: D.Conn) Self { Self { conn: Mutex(D.Conn).init(conn) } }
 
         /// Ends the wrapper and returns its connection, still open.
         pub fn into_conn(self: Self) D.Conn {
             let Self { conn } = self
-            conn
+            conn.into_inner()
         }
 
         /// Creates the tables and indexes that do not exist yet, and (re)creates the views.
-        pub fn create_tables(self: &mut Self) DbError!void { self.conn.exec(Self.CREATE) }
+        pub fn create_tables(self: &Self) DbError!void { self.exec_sql(Self.CREATE) }
 
         /// Runs SQL text as it is (a migration step, a PRAGMA): nothing in it is checked or bound.
-        pub fn exec_sql(self: &mut Self, @noescape sql: []u8) DbError!void { self.conn.exec(sql) }
+        pub fn exec_sql(self: &Self, @noescape sql: []u8) DbError!void {
+            defer var g = self.conn.lock()
+            g.get_mut().exec(sql)
+        }
 
         /// Inserts `row` into its table (found by its type); the new rowid.
-        pub fn insert(self: &mut Self, comptime T: type, row: &T) DbError!i64 {
-            insert_row(S, D, &mut self.conn, T, row)
+        pub fn insert(self: &Self, comptime T: type, row: &T) DbError!i64 {
+            defer var g = self.conn.lock()
+            insert_row(S, D, g.get_mut(), T, row)
         }
 
         /// `db.query { SELECT .. }`: every row, as a `List` of a struct with one field per result column.
         pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Rows, quote {})
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Rows, quote {}, true)
         }
 
         /// `db.query_as(Row, { SELECT .. })`: every row as the caller's struct `Row` (a field per column).
         pub fn query_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, ROW_FORM)
-            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Rows, a.0)
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Rows, a.0, true)
         }
 
         /// `db.first { .. }`: the first row, or None.
         pub fn first(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.First, quote {})
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.First, quote {}, true)
         }
 
         /// `db.first_as(Row, { .. })`: the first row as the caller's struct, or None.
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, ROW_FORM)
-            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.FirstAs, a.0)
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.FirstAs, a.0, true)
         }
 
         /// `db.scalar(T, { SELECT .. })`: the single column of the first row as `T` (`?T` or `OneRow(T)`).
         pub fn scalar(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, "db.scalar(T, { SELECT .. })")
-            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Scalar, a.0)
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Scalar, a.0, true)
         }
 
         /// `db.exec { UPDATE .. }`: runs an INSERT, UPDATE or DELETE; the number of rows it changed.
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Exec, quote {})
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Exec, quote {}, true)
         }
 
         /// `Db.sql { .. }`: the SQL a statement macro would prepare.
         pub fn sql(comptime q: Tokens) Tokens { sql_text(Self.Tables, q) }
 
-        /// Starts a transaction: a linear handle that must be committed or rolled back; the database is
-        /// borrowed until then.
-        pub fn transaction(self: &mut Self) DbError!Transaction(S, D) {
-            let tx = self.conn.begin()?
-            Ok(Transaction(S, D) { conn: &mut self.conn, tx: tx })
+        /// Starts a transaction (a linear handle to commit or roll back); it holds the lock until then: keep it short.
+        pub fn transaction(self: &Self) DbError!Transaction(S, D) {
+            var lock = self.conn.lock()
+            match lock.get_mut().begin() {
+                Ok(tx) => Ok(Transaction(S, D) { lock: lock, tx: tx }),
+                Err(e) => {
+                    lock.unlock()
+                    Err(e)
+                },
+            }
         }
 
         pub fn Out(comptime t: usize, comptime c: usize) type { Owned(Field(S, t, c)) }
@@ -1277,7 +1297,7 @@ pub fn Database(comptime S: type, comptime D: type) type {
 /// sure one of them does (it is linear).  On an early exit, `errdefer tx.rollback()` ends it.
 pub fn Transaction(comptime S: type, comptime D: type) type {
     linear struct {
-        conn: &mut D.Conn,
+        lock: MutexGuard(D.Conn),
         tx: D.Tx,
 
         pub const Driver = D
@@ -1286,50 +1306,52 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
         /// The schema struct, as `Database(S, D).Tables` (the language server's SQL completion reads it).
         pub const Tables = S
 
-        pub fn connection(self: &mut Self) &mut D.Conn { &mut *self.conn }
+        pub fn connection(self: &mut Self) &mut D.Conn { self.lock.get_mut() }
 
         pub fn insert(self: &mut Self, comptime T: type, row: &T) DbError!i64 {
-            insert_row(S, D, self.conn, T, row)
+            insert_row(S, D, self.lock.get_mut(), T, row)
         }
 
         pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Rows, quote {})
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Rows, quote {}, false)
         }
 
         pub fn query_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, ROW_FORM)
-            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Rows, a.0)
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Rows, a.0, false)
         }
 
         pub fn first(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.First, quote {})
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.First, quote {}, false)
         }
 
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, ROW_FORM)
-            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.FirstAs, a.0)
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.FirstAs, a.0, false)
         }
 
         pub fn scalar(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args, "tx.scalar(T, { SELECT .. })")
-            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Scalar, a.0)
+            stmt_for(Self.Tables, Self.DIALECT, self, a.1, Mode.Scalar, a.0, false)
         }
 
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
-            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Exec, quote {})
+            stmt_for(Self.Tables, Self.DIALECT, self, q, Mode.Exec, quote {}, false)
         }
 
         /// Makes the transaction's changes permanent.  If that fails, the changes are rolled back and the
         /// error returned.
         pub fn commit(self: Self) DbError!void {
-            let Self { conn: _, tx } = self
+            let Self { lock, tx } = self
+            defer lock.unlock()
             tx.commit()
         }
 
         /// Discards the transaction's changes.
         pub fn rollback(self: Self) void {
-            let Self { conn: _, tx } = self
+            let Self { lock, tx } = self
             tx.rollback()
+            lock.unlock()
         }
 
         pub fn Out(comptime t: usize, comptime c: usize) type { Owned(Field(S, t, c)) }
