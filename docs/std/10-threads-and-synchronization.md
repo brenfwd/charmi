@@ -52,6 +52,10 @@
   `ScopedHandle(R)` keeps those borrows alive until `join`.  Join every
   handle, then `s.close()`.
 * `thread.available_parallelism()` and `thread.yield_now()`.
+* Collections and threads: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue` are `Send` / `Sync` exactly when
+  their elements (and keys) are, so a pool task may capture `&m` of a shared map.  Disjoint mutable parts:
+  `pool.for_each_entry_mut(&mut m, fn (k, v) { .. })` (each entry's value to one task; keys and shape fixed),
+  `pool.chunks_mut(xs, size, fn (chunk) { .. })`, `list.split_at_mut(i)` (`?([]mut T, []mut T)`).
 * `Mutex(T)` and `RwLock(T)` are disposable when `T` is (`DISPOSABLE = true`) or has a `deinit(self: Self) void`
   and no `DISPOSABLE`: `deinit` releases the value, so a struct holding one gets the derived `deinit` (spec 4.9).
   An explicit `DISPOSABLE = false` in `T` still refuses; take the value with `into_inner()`.
