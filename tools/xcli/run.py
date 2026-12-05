@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -276,6 +275,8 @@ TRY_MODES = ("run", "check", "test", "build")
 def try_tail(args: argparse.Namespace) -> list[str]:
     """What follows the source file on the compiler's command line: after `--`, the program's arguments for `run`
     (the compiler's own `-- ARGS`), compiler flags for the other modes."""
+    import shlex  # lazy: `./x st` must not import it (test_xcli_startup)
+
     after = shlex.split(args.after)
     return ["--", *after] if args.mode == "run" and after else after
 
@@ -400,6 +401,8 @@ def split_after_dashes(argv: list[str]) -> list[str]:
     positionals, which argparse would mix with them): program arguments for `run`, compiler flags otherwise."""
     if "--" not in argv:
         return argv
+    import shlex  # lazy, as in try_tail
+
     at = argv.index("--")
     return [f"--after={shlex.join(argv[at + 1:])}", *argv[:at]]
 
