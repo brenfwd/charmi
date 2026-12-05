@@ -68,6 +68,23 @@ const Opts = linear struct {
     exprs: List(u32),
     paths: List(u32),
 
+    fn init(alloc: Allocator) Self {
+        Opts {
+            diff: false,
+            check: false,
+            allow_dirty: false,
+            verbose: false,
+            stats: false,
+            parse_only: false,
+            typed_only: false,
+            imports: false,
+            progress: false,
+            rules: List(u32).init(alloc),
+            exprs: List(u32).init(alloc),
+            paths: List(u32).init(alloc),
+        }
+    }
+
     fn deinit(self: Self) void {
         let Opts {
             diff: _,
@@ -217,6 +234,39 @@ fn dirty(env: &Env, paths: [][]u8, out: &mut List(u8)) Abort!bool {
     Ok(found)
 }
 
+// A file's rewrite outcome: its notes to `stderr`, a failure into `status`, its rule counts added to `per_rule`.
+fn take_outcome(
+    f: &FileFix,
+    per_rule: &mut List(u32),
+    status: &mut u8,
+    stderr: &mut List(u8),
+) Abort!void {
+    add(stderr, f.notes.as_slice())?
+    if f.failed and *status == 0 { *status = 1 }
+    for (r, n) in f.per_rule.enumerate() {
+        if per_rule.get_mut(r) is Some(c) { *c +%= n }
+    }
+    Ok()
+}
+
+// The exit status when the command line asked for help (0) or was wrong (2, `msg` and the usage written); else none.
+fn usage_exit(parsed: Parsed, msg: []u8, stdout: &mut List(u8), stderr: &mut List(u8)) Abort!?u8 {
+    match parsed {
+        Parsed.Help => {
+            add(stdout, USAGE)?
+            Ok(Some(0))
+        },
+        Parsed.Usage => {
+            add(stderr, "error: ")?
+            add(stderr, msg)?
+            add(stderr, "\n")?
+            add(stderr, USAGE)?
+            Ok(Some(2))
+        },
+        Parsed.Fine => Ok(None),
+    }
+}
+
 /// `charmi fix [FILE|DIR...] [--rule FILE]... [--diff | --check] [--allow-dirty]
 /// [--verify=check|parse] [--stats]`: 0; 1 with `--check` when something is pending or for a
 /// rule that forbids what it found; 2 for a usage error, an unreadable or unwritable file or a
@@ -230,36 +280,10 @@ pub fn main(
     workers: ?backend.Workers,
 ) Abort!u8 {
     let alloc = ds.alloc()
-    var o = Opts {
-        diff: false,
-        check: false,
-        allow_dirty: false,
-        verbose: false,
-        stats: false,
-        parse_only: false,
-        typed_only: false,
-        imports: false,
-        progress: false,
-        rules: List(u32).init(alloc),
-        exprs: List(u32).init(alloc),
-        paths: List(u32).init(alloc),
-    }
-    defer o.deinit()
+    defer var o = Opts.init(alloc)
     defer var msg = List(u8).init(alloc)
-    match parse(argv, &mut o, &mut msg)? {
-        Parsed.Help => {
-            add(stdout, USAGE)?
-            return Ok(0)
-        },
-        Parsed.Usage => {
-            add(stderr, "error: ")?
-            add(stderr, msg.as_slice())?
-            add(stderr, "\n")?
-            add(stderr, USAGE)?
-            return Ok(2)
-        },
-        Parsed.Fine => {},
-    }
+    let parsed = parse(argv, &mut o, &mut msg)?
+    if usage_exit(parsed, msg.as_slice(), stdout, stderr)? is Some(code) { return Ok(code) }
     defer var files = cli.Files.init(ds)
     // The paths and rule files as written.
     defer var paths = List([]u8).init(alloc)
@@ -294,19 +318,7 @@ pub fn main(
     defer var readable = List(bool).init(alloc)
     if not read_all(env, &files, &mut texts, &mut ends, &mut readable, stderr)? { status = 2 }
     defer var inputs = List(Input).init(alloc)
-    var start: usize = 0
-    var k: usize = 0
-    while k < files.count() {
-        let end = *(ends.get(k) ?? break)
-        if *(readable.get(k) ?? &false) {
-            inputs.push(Input {
-                path: files.path(k),
-                text: texts.as_slice().slice(start, end) ?? ""
-            })?
-        }
-        start = end
-        k +%= 1
-    }
+    readable_inputs(&files, texts.as_slice(), ends.as_slice(), readable.as_slice(), &mut inputs)?
     var outs = List(FileFix).init(alloc)
     defer fixpoint.free_all(outs)
     var st = fixpoint.Stats {}
@@ -357,19 +369,14 @@ pub fn main(
     var compiling: u32 = 0
     var pending: u32 = 0
     var changed_files: u32 = 0
-    var compiler_total: u32 = 0
-    var compiler_files: u32 = 0
+    var tally = CompilerTally { fixes: 0, files: 0 }
     defer var compiled = List(u8).init(alloc)
     defer var err = List(u8).init(alloc)
     for (i, inp) in inputs.enumerate() {
         let path = inp.path
         var cur = inp.text
         if outs.get(i) is Some(f) {
-            add(stderr, f.notes.as_slice())?
-            if f.failed { status = if status == 0 { 1 } else { status } }
-            for (r, n) in f.per_rule.enumerate() {
-                if per_rule.get_mut(r) is Some(c) { *c +%= n }
-            }
+            take_outcome(f, &mut per_rule, &mut status, stderr)?
             cur = f.text.as_slice()
         }
         // A file without a diagnostic of its own has no compiler fix (the scan's analysis says so).
@@ -378,9 +385,8 @@ pub fn main(
             if shown { compiler_progress(env, alloc, compiling, to_compile, path)? }
             let n = compiler_fixes(env, path, cur, o.imports, &mut compiled, &mut st)?
             cur = compiled.as_slice()
+            tally.add(n)
             if n > 0 or o.verbose { applied_line(n, path, writes, stderr)? }
-            if n > 0 { compiler_files +%= 1 }
-            compiler_total +%= n
         } else if not rules_only and o.verbose {
             applied_line(0, path, writes, stderr)?
         }
@@ -415,7 +421,7 @@ pub fn main(
     if st.rewrites > 0 or st.rolled_back > 0 {
         summary(&ps, per_rule.as_slice(), changed_files, &st, writes, stderr)?
     }
-    if compiler_total > 0 { compiler_summary(compiler_total, compiler_files, writes, stderr)? }
+    tally.summary(writes, stderr)?
     if o.stats { stats_line(&st, stderr)? }
     if o.check and pending > 0 and status == 0 { status = 1 }
     Ok(status)
@@ -634,14 +640,44 @@ fn applied_line(n: u32, path: []u8, writes: bool, stderr: &mut List(u8)) Abort!v
     Ok()
 }
 
-// `charmi fix: 5 compiler fixes in 2 files` (`pending in` without `writes`).
-fn compiler_summary(n: u32, files: u32, writes: bool, out: &mut List(u8)) Abort!void {
-    add(out, "charmi fix: ")?
-    add_dec(out, n)?
-    add(out, if n == 1 { " compiler fix" } else { " compiler fixes" })?
-    add(out, if writes { " in " } else { " pending in " })?
-    add_dec(out, files)?
-    add(out, if files == 1 { " file\n" } else { " files\n" })
+// The inputs over the texts (`ends`: where each file's text ends) of the readable files.
+fn readable_inputs(
+    files: &cli.Files,
+    texts: []u8,
+    ends: []usize,
+    readable: []bool,
+    inputs: &mut List(Input),
+) Abort!void {
+    var start: usize = 0
+    for (k, end) in ends.enumerate() {
+        if *(readable.get(k) ?? &false) {
+            inputs.push(Input { path: files.path(k), text: texts.slice(start, end) ?? "" })?
+        }
+        start = end
+    }
+    Ok()
+}
+
+// The compiler fixes applied so far, over the files they were applied to.
+const CompilerTally = struct {
+    fixes: u32,
+    files: u32,
+
+    fn add(self: &mut Self, n: u32) void {
+        self.fixes +%= n
+        if n > 0 { self.files +%= 1 }
+    }
+
+    // `charmi fix: 5 compiler fixes in 2 files` (`pending in` without `writes`); nothing when there were none.
+    fn summary(self: &Self, writes: bool, out: &mut List(u8)) Abort!void {
+        if self.fixes == 0 { return Ok() }
+        add(out, "charmi fix: ")?
+        add_dec(out, self.fixes)?
+        add(out, if self.fixes == 1 { " compiler fix" } else { " compiler fixes" })?
+        add(out, if writes { " in " } else { " pending in " })?
+        add_dec(out, self.files)?
+        add(out, if self.files == 1 { " file\n" } else { " files\n" })
+    }
 }
 
 // The built-in rules' fixes, file by file and without types (`charmi fmt --fix`'s), over each input as
