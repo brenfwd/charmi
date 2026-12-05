@@ -23,6 +23,18 @@ compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `e
 `Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
 `fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer`.
 
+`fmt` is in the prelude (no import).  To build an owned `String`, pass an allocator to `to_string`; the
+`String` is linear, so it is returned, `deinit`ed or moved:
+
+```charmi
+let greeting = fmt("hello, {} ({} bytes)", name, name.len).to_string(env.allocator())?
+defer greeting.deinit()
+env.println("{}", &greeting)
+```
+
+`fmt(..).append_to(&mut s)?` adds to a `String` you already have.  `{}` of an `?T` is refused; print it with
+`{:?}` or unwrap it first (`x ?? default`).
+
 A program's own status lines, where a failed write leaves nothing to do, use `env.println("listening on {}", a)`
 (also `print`, and `eprintln` / `eprint` for standard error): the same formatting, but `void`, so no `let _ =`.
 Output another program reads keeps `out.println(..)?` (decision ergo-audit-m).
