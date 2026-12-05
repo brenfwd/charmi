@@ -415,6 +415,16 @@ class CtxTest(unittest.TestCase):
         code, out = self.run_ctx("q", "--last", "-k", "absent")
         self.assertEqual(code, 1)
 
+    def test_q_last_k_lists_every_matching_line(self):
+        logs = os.path.join(self.root, "qlogs")
+        os.makedirs(logs)
+        self.set_env("CHARMI_Q_DIR", logs)
+        with open(os.path.join(logs, "1-a.log"), "w", encoding="utf-8") as f:
+            f.write("a\nneedle one\nb\nneedle two\nc\n")
+        code, out = self.run_ctx("q", "--last", "-k", "needle")
+        self.assertEqual(code, 0)
+        self.assertIn("-- 2 matching lines\n2: needle one\n4: needle two\n-- first match (line 2)", out)
+
     def test_grep_groups_hits_by_file_with_their_declaration(self):
         self.write("src/other.charmi", "fn other() i32 {\n    helper(2)\n}\n")
         self.git("init", "-q")

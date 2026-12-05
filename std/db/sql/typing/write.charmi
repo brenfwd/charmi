@@ -14,6 +14,7 @@ import std.db.orm
 import std.db.orm.core.Kind
 import std.db.orm.core.Parser
 import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
 import std.db.orm.core.Verb
 import std.db.orm.core.cat
 import std.db.orm.core.emit
@@ -34,6 +35,7 @@ import std.db.sql.lex.Tk
 import std.db.sql.lex.Tok
 import std.db.sql.lex.did_you_mean
 import std.db.sql.lex.same_name
+import std.db.sql.pragmas
 import std.db.sql.render
 import std.db.sql.resolve
 import std.db.sql.scope.min_len
@@ -49,6 +51,7 @@ import std.db.sql.typing.rules.type_text
 import std.db.sql.typing.select
 import std.db.sql.typing.set_aside
 import std.meta.text
+import std.str
 import std.testing
 
 /// The most columns an INSERT names.
@@ -396,27 +399,62 @@ fn conflict_target(p: &mut Parser, t: Ast, u: usize, tg: Target) {
     let e = p.nscope - 1
     let prefix = p.scope[e].prefix
     p.scope[e].prefix = ""
+    let declared = names_declared_key(p, t, head, tg)
     emit(p, " (")
     for (i, term) in t.items(head).enumerate() {
         if i > 0 { emit(p, ", ") }
-        conflict_term(p, t, term, tg)
+        conflict_term(p, t, term, tg, declared)
     }
     emit(p, ")")
     where_clause(p, t, t.kid(u, ast.UPS_TARGET_WHERE))
     p.scope[e].prefix = prefix
 }
 
-/// One column of a conflict target: a column must be unique for a row to conflict on it.
-fn conflict_term(p: &mut Parser, t: Ast, term: usize, tg: Target) {
+/// The target `head` is plain columns that are exactly the columns of one of the table's `@orm.unique_together`
+/// keys, in any order: together they are unique, though none is alone.
+fn names_declared_key(p: &Parser, t: Ast, head: usize, tg: Target) bool {
+    var n: usize = 0
+    for term in t.items(head) {
+        let value = t.kid(term, ast.KID)
+        if t.kind(value) != NodeKind.Column or t.kid(value, ast.TABLE) != NONE { return false }
+        n += 1
+    }
+    for key in p.schema.tables[tg.table].unique_keys {
+        if key_has_columns(t, head, key, n) { return true }
+    }
+    false
+}
+
+/// `key` ("a, b") has `n` columns and each target term names one of them.
+fn key_has_columns(t: Ast, head: usize, key: []u8, n: usize) bool {
+    var count: usize = 0
+    var parts = str.split(key, b',')
+    while parts.next() is Some(_) { count += 1 }
+    if count != n { return false }
+    for term in t.items(head) {
+        let name = first(t, t.kid(t.kid(term, ast.KID), ast.KID))
+        var found = false
+        var cols = str.split(key, b',')
+        while cols.next() is Some(raw) {
+            if same_name(str.trim(raw), name.text) { found = true }
+        }
+        if not found { return false }
+    }
+    true
+}
+
+/// One column of a conflict target: a column must be unique for a row to conflict on it, alone or (`declared`) as
+/// part of an `@orm.unique_together` key named whole.
+fn conflict_term(p: &mut Parser, t: Ast, term: usize, tg: Target, declared: bool) {
     let value = t.kid(term, ast.KID)
     if t.kind(value) == NodeKind.Column and t.kid(value, ast.TABLE) == NONE {
         let name = first(t, t.kid(value, ast.KID))
         let col = p.schema.columns[table_column(p, tg.table, name)]
-        if not (col.unique or col.primary) {
+        if not (col.unique or col.primary or declared) {
             fail(
                 name.span,
                 cat("`", col.name, "` is not unique, so no row conflicts on it"),
-                "mark the field `@orm.unique` or `@orm.primary_key`, or name a unique column",
+                "mark the field `@orm.unique` or `@orm.primary_key`, name all columns of an `@orm.unique_together` key, or name a unique column",
             )
         }
         emit(p, quoted(col.name))
@@ -605,27 +643,41 @@ fn pragma(p: &mut Parser, t: Ast, n: usize) {
     if schema != NONE { emit(p, text.concat(quoted(first(t, schema).text), ".")) }
     emit(p, name.text)
     let value = node.kids[ast.PRAGMA_VALUE]
+    let known = pragmas.find(name.text)
     if value == NONE {
+        if known is Some(pr) { return pragma_result(p, pr.cols, name.span) }
+        // not in SQLite's list: one untyped column named after it
         p.result_first = p.nouts
         p.why = ""
-        select.add_out(
-            p,
-            lex.lower(name.text),
-            Ty { kind: Kind.Any, nullable: false, column: None, param: None, shape: None },
-            name.span,
-            None,
-        )
+        select.add_out(p, lex.lower(name.text), UNTYPED, name.span, None)
         p.result_count = 1
         return
     }
-    if not sets {
-        fail(
-            name.span,
-            cat("the columns of `PRAGMA ", name.text, "(..)` are not known here"),
-            cat("read it as a table: `SELECT .. FROM pragma_", lex.lower(name.text), "(..)`"),
-        )
+    if sets {
+        emit(p, text.concat(" = ", pragma_value(t, value)))
+        if known is Some(pr) and pr.set_row { pragma_result(p, pr.cols, name.span) }
+        return
     }
-    emit(p, text.concat(" = ", pragma_value(t, value)))
+    if known is Some(pr) {
+        emit(p, text.concat("(", text.concat(pragma_value(t, value), ")")))
+        return pragma_result(p, pr.cols, name.span)
+    }
+    fail(
+        name.span,
+        cat("the columns of `PRAGMA ", name.text, "(..)` are not known here"),
+        cat("read it as a table: `SELECT .. FROM pragma_", lex.lower(name.text), "(..)`"),
+    )
+}
+
+/// The result columns of a PRAGMA that answers rows.
+fn pragma_result(p: &mut Parser, cols: []pragmas.SysCol, at: Span) {
+    p.result_first = p.nouts
+    p.why = ""
+    for c in cols {
+        let ty = Ty { kind: c.kind, nullable: c.nullable, column: None, param: None, shape: None }
+        select.add_out(p, c.name, ty, at, None)
+    }
+    p.result_count = cols.len
 }
 
 /// A pragma's value: a name, a string, or a number with its sign.
