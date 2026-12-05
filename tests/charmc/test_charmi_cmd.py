@@ -72,8 +72,8 @@ class NewTests(CharmiTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "")
         self.assertEqual(r.stderr, "     Created program package `hello` in hello/\n"
-                                   "        Next: cd hello && charmi run\n")
-        self.assertEqual(self.read("hello", "charmi.toml"), '[package]\nname = "hello"\n')
+                                   "        Next: cd hello && charmi run (and `charmi test`)\n")
+        self.assertEqual(self.read("hello", "charmi.toml"), '[package]\nname = "hello"\nversion = "0.1.0"\n')
         self.assertEqual(self.read("hello", ".gitignore"), "/target/\n")
         self.assertIn("pub fn main(env: &Env) !void", self.read("hello", "src", "main.charmi"))
         if shutil.which("git"):
@@ -121,6 +121,34 @@ class NewTests(CharmiTest):
         self.assertIn('test my_lib: "add" ... ok', r.stdout)
         r = self.charmi("fmt", "--check", cwd=os.path.join(self.work, "my-lib"))
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_new_web_template(self) -> None:
+        """`--template web`: a JSON API over an ORM database and a page; it tests, checks, is formatted, builds
+        and packages with no edit."""
+        r = self.charmi("new", "shop", "--template", "web", "--vcs", "none")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Created web app package `shop` in shop/", r.stderr)
+        pkg = os.path.join(self.work, "shop")
+        main = self.read("shop", "src", "main.charmi")
+        for want in ("orm.Database(", "http.serve_with(", "res.json(&todos)", "@embed_file(\"page.html\")"):
+            self.assertIn(want, main)
+        self.assertIn("fetch(\"/api/todos\")", self.read("shop", "src", "page.html"))
+        r = self.charmi("test", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("2 passed; 0 failed", r.stdout)
+        r = self.charmi("fmt", "--check", cwd=pkg)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        r = self.charmi("build", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(pkg, "target", "dev", "shop")))
+        r = self.charmi("package", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.charmi("new", "both", "--lib", "--template", "web")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("pick one", r.stderr)
+        r = self.charmi("new", "x", "--template", "cli")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("`--template` takes `web`, not `cli`", r.stderr)
 
     def test_init(self) -> None:
         d = os.path.join(self.work, "tool")

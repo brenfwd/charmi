@@ -35,7 +35,7 @@ deps: ## Check prerequisites and sync Python deps
 	@command -v clang >/dev/null || command -v cc >/dev/null || { echo "missing: a C compiler"; exit 1; }
 	uv sync
 
-compiler: deps ## Bootstrap charmc from the checked-in seed (cached; ~4 min cold with wasmtime, ~2 min warm)
+compiler: deps ## Bootstrap charmc from the downloaded wasm seed (cached; ~4 min cold with wasmtime, ~2 min warm)
 	./x bootstrap
 
 # The vendored C libraries charmc links (third_party/deps.toml; tools/vendored.py): LLVM-libc for static Linux
