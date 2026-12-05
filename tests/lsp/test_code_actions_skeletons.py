@@ -167,7 +167,7 @@ class SkeletonsTest(unittest.TestCase):
             r = subprocess.run([compiler.charmc_binary(), "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("would apply 0 fixes to", r.stderr)
+            self.assertNotIn("would apply", r.stderr)
 
 
 if __name__ == "__main__":

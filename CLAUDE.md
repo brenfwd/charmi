@@ -3,7 +3,7 @@
 Charmi is a self-hosting language: the compiler `charmc` (charmc/src) is written in Charmi; `docs/spec/` is the
 source of truth.  Many agents work in parallel, each in its own worktree, and land through one queue.
 
-Procedures are skills, `.agents/skills/charmi-*/SKILL.md` (`.claude/skills` links there): `nav`, `inner-loop`,
+Procedures are skills, `.agents/skills/charmi-*/SKILL.md` (`.claude/skills` links there): `nav`, `tla`, `inner-loop`,
 `land`, `gate-triage`, `language-feature`, `seed`, `delegate`, `coordinator`.  Load the one that fits before you
 start; if your harness does not load skills, read the file.
 
