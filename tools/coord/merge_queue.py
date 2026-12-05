@@ -240,7 +240,7 @@ def isolate_culprit(root: str, base_ref: str, lanes: list[str], gate_cmd: str = 
 
 # Every ./x queue subcommand word (tests/unit/test_queue_runner.py: equal to queue_runner.SUBCOMMANDS).  A word missing
 # here fell through to the lane-merging CLI below and merged the lane in the cwd (evict, 2026-11-27).
-QUEUE_COMMANDS = ("add", "run", "list", "rm", "remove", "edit", "restart", "status", "status-page", "stats", "promote", "evict")
+QUEUE_COMMANDS = ("add", "run", "list", "rm", "remove", "edit", "restart", "status", "status-page", "trunk-green", "stats", "promote", "evict")
 
 
 def main(argv: list[str]) -> int:

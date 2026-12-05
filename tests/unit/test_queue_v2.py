@@ -67,6 +67,13 @@ class RedTrunkTest(NeverWaits, unittest.TestCase):
         self.assertEqual((self.lanes("landed"), self.lanes(qr.NEEDS_AUTHOR)), (["a"], ["c"]))
         self.assertRegex(self.events(), r" EVICTED c spot checks ")
 
+    def test_trunk_green_clears_the_trunk_red_record(self):
+        os.makedirs(qr.queue_dir(), exist_ok=True)
+        qr.write_entry(os.path.join(qr.queue_dir(), qr.TRUNK_RED_FILE), {"trunk": "abc", "since": "t", "stages": {"spot checks": ["x"]}})
+        self.assertEqual(qr.cmd_trunk_green(None), 0)
+        self.assertEqual(qr.trunk_red(), {})
+        self.assertIn(" TRUNK GREEN by hand", self.events())
+
     def test_a_fast_lane_lands_on_a_trunk_whose_preflight_is_red(self):
         self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
         self.red_master("lint-bad")

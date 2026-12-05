@@ -630,6 +630,15 @@ def listed(entry: Entry) -> str:
     return f"{entry.lane}({entry.lane_path or '?'}{marks})"
 
 
+def cmd_trunk_green(args: argparse.Namespace) -> int:
+    """Clear the trunk-red record by hand (a stale one waives real failures)."""
+    known = trunk_red()
+    clear_trunk_red()
+    log(f"TRUNK GREEN by hand: dropped the trunk-red record ({' '.join(known.get('stages', {})) or 'none'})")
+    print("trunk-red record cleared" if known else "no trunk-red record")
+    return 0
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
     import queue_stats
     return queue_stats.report(os.path.join(queue_dir(), "log"), days=args.days)
@@ -2283,8 +2292,12 @@ def settle_red(worktree: str, steps, train: list[Entry], stage: str, out: str, r
             # a base that is red without naming anything (it does not build) fails everything the candidate fails
             if failing is None:
                 failing = (kit.items_of(text) or kit.items) if base_red else frozenset()
+            unmatched = policy.names_missing_target(text)
+            if (unmatched or not base_red) and not policy.is_infra(text) and stage in trunk_red().get("stages", {}):
+                log(f"TRUNK GREEN {stage}: its red targets {'match no test' if unmatched else 'pass'} on {ORIGIN_TRUNK} now; record dropped")
+                clear_trunk_red(stage)
             return red._replace(base_red=base_red, base_infra=policy.is_infra(text), base_items=failing,
-                                base_unmatched=policy.names_missing_target(text))
+                                base_unmatched=unmatched)
         found, how = bisect(worktree, steps, train, stage, out, kit, red.base_items)
         kit = kit._replace(how=how)
         git(worktree, "reset", "-q", "--hard", head)
@@ -2815,6 +2828,7 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("stats", help="queue-to-land per path, trunk red hours, reverts and evictions per day")
     st.add_argument("--days", type=int, default=14, help="the last DAYS UTC days (default 14)")
     st.set_defaults(run=cmd_stats)
+    sub.add_parser("trunk-green", help="clear the trunk-red record (what list shows as waived); logged").set_defaults(run=cmd_trunk_green)
     pr = sub.add_parser("promote", help="make a DEMOTED optimistic category optimistic again (a fresh revert window)")
     pr.add_argument("category")
     pr.set_defaults(run=cmd_promote)
