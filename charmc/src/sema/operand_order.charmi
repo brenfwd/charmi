@@ -1,0 +1,212 @@
+// sema.operand_order: operands are evaluated left to right, so in `(s, s.push(7).is_ok())` element 0 copies `s`
+// before element 1 mutates it, and the tuple holds `s` without the push.  The code reads like "push, then use `s`",
+// so a copy of a place that a later sibling operand (of a tuple, array or struct literal, or a call's arguments)
+// mutates is B0003, at the copy, with the fix in its help.  A non-Copy operand is a move, and the later use is
+// L0101 already.
+
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import sema.expr
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.HExprKind
+import sema.hir.HStmtKind
+import sema.hir.LocalId
+import sema.hir_walk
+import sema.operand_release.Owner
+import sema.operand_release.say_operand
+import sema.state.Checker
+import sema.state_report.error_full
+import sema.state_say.say
+import sema.state_say.say_u64
+import sema.state_say.take
+import sema.types.Ty
+import sema.types_kind.is_linear
+import std.collections.List
+
+/// A path step that may be any part of its base (an index): two paths that reach one overlap.
+const ANY_PART: i64 = -1
+
+/// The field steps a place keeps, innermost cut first; a deeper place keeps its outer steps (`ANY_PART` beyond).
+const MAX_STEPS: usize = 8
+
+/// A place as its root local and its field indices, outermost first, cut at the first `ANY_PART`.
+const Place = struct {
+    root: LocalId,
+    steps: [MAX_STEPS]i64,
+    len: usize,
+
+    fn step(self: &Self, i: usize) i64 {
+        if i >= self.len or i >= MAX_STEPS { return ANY_PART }
+        self.steps[i]
+    }
+}
+
+/// `e` without the coercions sema wrapped around it.
+fn bare(h: &hir.Hir, e: ExprId) Abort!ExprId {
+    var cur = e
+    while (h.expr(cur)?).kind is HExprKind.Coerce(c) { cur = c.expr }
+    Ok(cur)
+}
+
+/// The place `e` names, or None when `e` is not a place rooted at a local.
+fn place_of(h: &hir.Hir, e: ExprId) Abort!?Place {
+    // innermost step first; reversed at the root
+    defer var rev = List(i64).init(h.alloc)
+    var cur = bare(h, e)?
+    loop {
+        match (h.expr(cur)?).kind {
+            HExprKind.LocalRef(l) => return Ok(Some(outermost_first(l.local, rev.as_slice()))),
+            HExprKind.Field(f) => {
+                rev.push(f.index)?
+                cur = f.base
+            },
+            HExprKind.Index(i) => {
+                cut(&mut rev)?
+                cur = i.base
+            },
+            // through a reference: the pointee is named by the reference local (another alias is not tracked)
+            HExprKind.Deref(d) => { cur = d.base },
+            // a reborrow sema made to project through a reference (`(&mut *r).f`): the same place
+            HExprKind.AddrOf(a) => { cur = a.place },
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// Forgets the steps inside an index: the place is any part of what is outside it.
+fn cut(rev: &mut List(i64)) Abort!void {
+    rev.clear()
+    Ok(rev.push(ANY_PART)?)
+}
+
+fn outermost_first(root: LocalId, rev: []i64) Place {
+    var p = Place { root, steps: [ANY_PART] ** MAX_STEPS, len: 0 }
+    var i = rev.len
+    while i > 0 and p.len < MAX_STEPS {
+        i -= 1
+        p.steps[p.len] = *(rev.get(i) ?? break)
+        p.len += 1
+    }
+    if i > 0 { p.len = MAX_STEPS }
+    p
+}
+
+/// Whether `a` and `b` share memory: one is a part of the other.
+fn overlaps(a: &Place, b: &Place) bool {
+    if a.root != b.root { return false }
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let (x, y) = (a.step(i), b.step(i))
+        if x == ANY_PART or y == ANY_PART { return true }
+        if x != y { return false }
+    }
+    true
+}
+
+/// Where `e` writes to or mutably borrows a place overlapping `copied`; None: it does not.
+fn mutation_in(h: &hir.Hir, e: ExprId, copied: &Place) Abort!?Span {
+    defer var work = List(ExprId).init(h.alloc)
+    work.push(e)?
+    while work.pop() is Some(id) {
+        let x = h.expr(id)?
+        match x.kind {
+            HExprKind.AddrOf(a) => {
+                if a.mut_ and touches(h, a.place, copied)? { return Ok(Some(x.span)) }
+                // a place's own reborrows are part of it, not mutations of their own; a temporary's operands run
+                if place_of(h, a.place)?.is_some() { continue }
+            },
+            HExprKind.Block(b) => if assignment_in(h, b.stmts, copied)? is Some(sp) {
+                return Ok(Some(sp))
+            },
+            _ => {},
+        }
+        hir_walk.expr_children(h, id, &mut work)?
+    }
+    Ok(None)
+}
+
+/// The span of a statement of `stmts` that assigns to a place overlapping `copied`.
+fn assignment_in(h: &hir.Hir, stmts: hir.IdRun, copied: &Place) Abort!?Span {
+    for s in h.typed_ids(hir.StmtId, stmts) {
+        let st = h.stmt(s)?
+        if st.kind is HStmtKind.Assign(a) and touches(h, a.place, copied)? {
+            return Ok(Some(st.span))
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the place `e` overlaps `copied`.
+fn touches(h: &hir.Hir, e: ExprId, copied: &Place) Abort!bool {
+    let p = place_of(h, e)? ?? return Ok(false)
+    Ok(overlaps(&p, copied))
+}
+
+/// The place operand `e` copies: None when it is not a place, is moved (a linear value), or is a reference (a
+/// reborrow, the borrow checker's).
+fn copies_place(ck: &mut Checker, e: ExprId) Abort!?Place {
+    let x = *ck.hir.expr(bare(&ck.hir, e)?)?
+    if is_linear(&mut ck.ts, x.ty)? { return Ok(None) }
+    match ck.ts.kind(x.ty) {
+        Ty.Ref(_) | Ty.Dyn(_) => return Ok(None),
+        _ => {},
+    }
+    place_of(&ck.hir, e)
+}
+
+/// B0003 at each operand of `ops` (in evaluation order) that copies a place a later operand mutates.  `fields`
+/// maps an operand to its struct field (empty: operand `i` is `i`).  Returns whether it reported any.
+pub fn check_copies(ck: &mut Checker, ops: []ExprId, owner: Owner, fields: []u32) Abort!bool {
+    var any = false
+    for (i, op) in ops.enumerate() {
+        let copied = copies_place(ck, op)? ?? continue
+        let later = ops.slice(i +% 1, ops.len) ?? continue
+        for (k, next) in later.enumerate() {
+            let at = mutation_in(&ck.hir, next, &copied)? ?? continue
+            report(ck, owner, op, field_at(fields, i), field_at(fields, i +% 1 +% k), at)?
+            any = true
+            break
+        }
+    }
+    Ok(any)
+}
+
+fn field_at(fields: []u32, i: usize) u32 {
+    *(fields.get(i) ?? &i.truncate(u32))
+}
+
+/// `say_operand`, with an argument's position (its own message names no single argument).
+fn name_operand(ck: &mut Checker, owner: Owner, i: u32) Abort!void {
+    if not (owner is Owner.Args) { return say_operand(ck, owner, i) }
+    say(ck, "argument ")?
+    say_u64(ck, i as u64)
+}
+
+/// B0003 at operand `op` (`copier`), whose place operand `mutator` mutates at `at`.
+fn report(
+    ck: &mut Checker,
+    owner: Owner,
+    op: ExprId,
+    copier: u32,
+    mutator: u32,
+    at: Span,
+) Abort!void {
+    let copy_span = (ck.hir.expr(op)?).span
+    name_operand(ck, owner, copier)?
+    say(ck, " copies a value that ")?
+    name_operand(ck, owner, mutator)?
+    say(ck, " then mutates: the copy does not see the change")?
+    let msg = take(ck)?
+    say(ck, "copied here, before the later operand runs")?
+    let label = take(ck)?
+    say(ck, "mutated here, after the copy")?
+    let later = Label { span: at, message: take(ck)? }
+    say(
+        ck,
+        "operands run left to right; bind the mutating operand to a name first (`let ok = ...`), then use both",
+    )?
+    let help = take(ck)?
+    error_full(ck, "B0003", msg, Some(copy_span), label, &[later], &expr.NO_NOTES, Some(help))
+}
