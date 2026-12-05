@@ -2,7 +2,9 @@
 
 `std.wire` derives the wire form of a message from its struct: the field types,
 one `Protocol` value that states every default, and `@wire.field(..)` annotations where a field differs.  Decoding never
-panics and never allocates: strings and byte strings are views of the input, every length is checked against its
+panics and never allocates unless the message asks: `[]u8` strings and byte strings are views of the input, a `String`
+field is a copy (`decode_owned` / `decode_packet_owned` take the allocator; the plain decodes of such a message are a
+compile error naming the owned one), every length is checked against its
 limit and the remaining input before anything is sliced, and every failure is an `Error` value naming the field
 path and the byte offset.  Nothing in std.wire names a socket: it reads a `[]u8` (a datagram, a frame, a file) and
 appends to an `Out` buffer.
@@ -58,6 +60,7 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 | `f32`, `f64` | none or `.Fixed` / `.Be` / `.Le` | the IEEE 754 bit pattern in that order (NaN payloads kept) |
 | `bool` | none | one byte, decoded per `bools` |
 | `[]u8` | `.Str, max = N, unit = .Bytes / .Scalars / .Utf16, prefix = ..` | a length prefix, then valid UTF-8 of at most `N` units |
+| `String` | none (`.Str`), or `.Str, max = N, unit = .., prefix = ..` | as `[]u8` `.Str`; decoded as an owned copy (`decode_owned`, `decode_packet_owned`), so the message outlives its bytes |
 | `[]u8` | `.Bytes, max = N, prefix = ..` | a length prefix, then at most `N` bytes |
 | `[]u8` | `.Rest` (last field only), `max = N` optional | every remaining byte of the message (at most `N`: `TooLong`) |
 | `[]u8` | `.CStr, max = N` | at most `N` bytes, then a NUL (C strings: Postgres, SOCKS); a NUL inside is `Invalid` on encode |
@@ -347,6 +350,44 @@ The same `mark` / `prefix_from` pair, or a `.Sub` field, covers a length-delimit
 remaining length, protobuf's embedded messages).  A field present only when an earlier field of the same struct is
 nonzero is `@wire.present_if` (above), and `"header.qos"` reaches into an earlier struct field (MQTT's `qos` in the
 fixed header, the packet id in the body).
+
+**TypeScript.**  `wire.typescript(PROTO, &[Login, Reply])` is, at compile time, the text of a TypeScript module that
+reads and writes exactly the bytes std.wire does, generated from the same types and annotations (std/wire/typescript.charmi;
+a browser page, Bun, Node or Deno program speaks the protocol with no codec written by hand).  Write it to a file
+from the program (`ts.write_typescript(&env, "web/src/codec.ts", CODEC_TS)`, std.web.ts) or embed it.  For every
+struct and enum the listed types reach it declares the TypeScript type and, for each struct, a value of the same
+name:
+
+```ts
+import { Login, Reply, WireError } from "./codec";
+
+const bytes = Login.encodePacket({ name: "ann", version: 763n });   // wire.encode_packet: the id, then the fields
+const r = Reply.decodePacket(bytes2);                              // wire.decode_packet; `encode` / `decode` without the id
+try { Login.decode(junk); } catch (e) { if (e instanceof WireError) log(e.kind, e.field, e.offset); }
+```
+
+| Charmi | TypeScript |
+|---|---|
+| integers up to 32 bits, `usize`, `isize`, floats | `number` |
+| `i64`, `u64` | `bigint` (exact) |
+| `bool` | `boolean` |
+| `[]u8` `.Str`, `String` | `string` (`max` in the field's `unit`: bytes, scalars or UTF-16 units) |
+| `[]u8` `.Bytes`, `.CStr`, `.Rest`; `[N]u8` | `Uint8Array` |
+| `[]T` `.List`, `wire.Seq(P, T, max)`, `[N]T` | `T[]` (`.List` decodes in TypeScript too) |
+| `?T` | `T \| null` |
+| a struct; a plain enum; a dispatch enum | `interface`; `"A" \| "B"`; `{ Hello: Hello } \| { Bye: Bye }` |
+
+Every kind, prefix (`.Varint`, `.U8`, `.U16`, `.U32`, `.Decimal`), byte order, varint kind (`.Leb`, `.Sleb`,
+`.Zigzag`, overlong `Accept` / `Reject`), `max_bytes`, `.Sub`, `bools` policy and enum discriminant is followed; a
+refused value throws `WireError` whose `kind` is the `wire.Error` variant std.wire gives for the same bytes
+(`TooLong`, `BadUtf8`, `VarIntTooLong`, `UnknownId`, `TrailingBytes`, ..) and whose `field` is its path.
+`wire.typescript_framing("Frames", PROTO, FRAMING)`, appended to the module, is a `WireFraming` with `frame(body)`
+(`end_frame`) and `next(data, pos)` (`next_frame`: the body and the next offset, or `null` while a frame is still
+arriving).  The bit-level and cross-field annotations (`@wire.bits`, `@wire.present_if`, `@wire.tagged_by`,
+`@wire.sized_by`, `@wire.counted_by`, `@wire.since` / `@wire.until`) and custom codecs are a compile error at the
+field: they describe someone else's protocol, which a script does not speak.  tests/unit/test_wire_typescript.py
+holds the two codecs to each other on every field kind, both directions, and on broken input.  web.socket uses it
+for the page's `connect` (pkg/web/docs/sockets.md).
 
 **Worked examples** (each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded

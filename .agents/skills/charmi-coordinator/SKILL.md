@@ -208,6 +208,27 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
 The "Wave lifecycle" below still describes planning, briefs, worktrees, cleanup and the seed; its integration
 steps (an `integ<N>` branch, a merge agent, `integ<N>-gate.sh`) are superseded by the queue.
 
+## Autopilot (when the coordinator is away)
+
+`tools/coord/autopilot.py` (`./x autopilot status|run|install|seed|phaseb|seed-now|enable|disable [--dry-run]`) is the
+user timer `charmi-autopilot.timer` (every 10 min, `charmi-autopilot.service` in charmi.slice, one run at a time by
+`~/.local/share/charmi-coord/autopilot.lock`).  No Claude in the loop.  Per pass:
+
+- **install:** the trunk moved under charmc/, std/ or pkg/ since the last install -> fast-forward the main checkout
+  (only when clean and on the trunk, else `SKIPPED`), `publish_o2.sh`, `./x bootstrap`, smoke (`charmc --version` and a
+  `./x try run` hello); a red smoke restores the previous `build/bin/charmc`.
+- **seed:** master-ci GREEN on a commit newer than the seed's base, a `*-phaseb` branch waiting (or the trigger file
+  `~/.local/share/charmi-coord/autopilot-seed-now`, made by `./x autopilot seed-now`), charmc/ and std/ unchanged
+  since that commit -> `./x seed-step` in a scratch worktree, bootstrap, smoke, push branch `seed-<sha9>`.
+- **phaseb:** each unmerged `origin/*-phaseb*` branch (new seed or moved tip): trial no-ff merge on the trunk,
+  bootstrap + `./ci.sh --smoke`; conflict or red -> `SKIPPED` and the next branch.
+- **Single writer:** the autopilot never pushes the trunk.  A seed or phase-B lane is a new branch (never forced)
+  plus `./x queue add <branch> --priority`; the queue runner lands it (its gate, its master-ci revert).  Lanes the
+  queue already holds are not touched.  A queued lane that reaches the trunk logs `LANDED`.
+- **Log:** `~/.local/share/charmi-coord/autopilot.log` (UTC, one line per event; `INSTALLED`, `QUEUED`, `LANDED`,
+  `SKIPPED reason`, `BUSY`, `ERROR`), the same lines in `waves.txt`; state in `autopilot-state.json`.  A `SKIPPED
+  phaseb` branch is retried only when its tip or the seed moves.  `./x autopilot disable` stops the timer.
+
 ## Wave lifecycle
 
 1. **Plan:** pick open slices from `docs/checklists/phase11-ergonomics.md` / `phase12-build-tool.md` (per-slice files

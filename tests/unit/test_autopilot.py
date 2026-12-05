@@ -1,0 +1,265 @@
+"""tools/coord/autopilot.py: when to install, seed and try a phase-B branch, and the passes against a fake git and ./x
+(no real pushes, no clock)."""
+
+import datetime
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools", "coord"))
+import autopilot as ap  # noqa: E402
+
+TRUNK_REF = ap.ORIGIN_TRUNK
+OK = ap.Result(0, "")
+
+
+class DecisionTests(unittest.TestCase):
+    def test_install_first_time(self):
+        self.assertTrue(ap.should_install("b", "", []))
+
+    def test_install_only_for_compiler_inputs(self):
+        self.assertTrue(ap.should_install("b", "a", ["std/x.charmi"]))
+        self.assertTrue(ap.should_install("b", "a", ["docs/a.md", "pkg/web/src/a.charmi"]))
+        self.assertEqual(ap.should_install("b", "a", ["docs/a.md", "tools/coord/x.py"]), "")
+
+    def test_install_nothing_when_unmoved(self):
+        self.assertEqual(ap.should_install("a", "a", ["charmc/src/x.charmi"]), "")
+
+    def seed(self, **kw):
+        args = dict(green_sha="g", seed_base="s", trunk_sha="t", descends=True, phaseb_waiting=True, trigger=False,
+                    attempted=[], seed_queued=False, moved_under_seed_paths=False)
+        args.update(kw)
+        return ap.should_seed(args.pop("green_sha"), args.pop("seed_base"), args.pop("trunk_sha"), **args)
+
+    def test_seed_when_phaseb_waits(self):
+        self.assertEqual(self.seed(), "phase-B branch waiting")
+
+    def test_seed_by_trigger_without_phaseb(self):
+        self.assertEqual(self.seed(phaseb_waiting=False, trigger=True), "manual trigger")
+
+    def test_no_seed_without_reason_or_when_stale(self):
+        self.assertEqual(self.seed(phaseb_waiting=False), "")
+        self.assertEqual(self.seed(green_sha="s"), "")
+        self.assertEqual(self.seed(descends=False), "")
+        self.assertEqual(self.seed(attempted=["g"]), "")
+        self.assertEqual(self.seed(seed_queued=True), "")
+        self.assertEqual(self.seed(moved_under_seed_paths=True), "")
+
+    def test_phaseb_candidates(self):
+        branches = {"b-phaseb": "t1", "a-phaseb": "t2", "done-phaseb": "t3", "held-phaseb": "t4", "red-phaseb": "t5"}
+        out = ap.phaseb_candidates(branches, lambda n: n != "done-phaseb", {"held-phaseb"}, {"red-phaseb": "t5@S"}, "S")
+        self.assertEqual(out, ["a-phaseb", "b-phaseb"])
+
+    def test_skip_list_and_superseded(self):
+        branches = {"a-phaseb": "t1", "a-phaseb-2": "t2", "b-phaseb": "t3", "det-phaseb": "t4", "c-phaseb-x": "t5"}
+        merged = {"a-phaseb-2"}
+        out = ap.phaseb_candidates(branches, lambda n: n not in merged, set(), {}, "S", frozenset({"det-phaseb"}))
+        self.assertEqual(out, ["b-phaseb", "c-phaseb-x"])
+
+    def test_parse_skip(self):
+        text = "# c\ndet-math-phaseb # musl\n\n  x-phaseb  \n"
+        self.assertEqual(ap.parse_skip(text), {"det-math-phaseb", "x-phaseb"})
+
+    def test_red_branch_retried_when_seed_or_tip_moves(self):
+        branches = {"red-phaseb": "t5"}
+        self.assertEqual(ap.phaseb_candidates(branches, lambda n: True, set(), {"red-phaseb": "t5@S"}, "S2"), ["red-phaseb"])
+        self.assertEqual(ap.phaseb_candidates({"red-phaseb": "t6"}, lambda n: True, set(), {"red-phaseb": "t5@S"}, "S"), ["red-phaseb"])
+
+    def test_master_ci_line(self):
+        self.assertEqual(ap.parse_master_ci("abc GREEN\n"), ("abc", "GREEN"))
+        self.assertEqual(ap.parse_master_ci(""), ("", ""))
+
+
+class FakeWorld:
+    """A scripted git and ./x: `rules` maps a predicate on the command line to a Result; every command is recorded."""
+
+    def __init__(self):
+        self.calls: list[tuple[list[str], str]] = []
+        self.rules: list[tuple[str, ap.Result]] = []
+        self.refs = {TRUNK_REF: "t" * 40}
+
+    def when(self, needle: str, code: int = 0, out: str = ""):
+        self.rules.append((needle, ap.Result(code, out)))
+
+    def run(self, cmd, cwd, timeout, stdin=""):
+        self.calls.append((list(cmd), cwd))
+        line = " ".join(cmd)
+        for needle, res in self.rules:
+            if needle in line:
+                return res
+        if cmd[:2] == ["git", "rev-parse"] and "--verify" in cmd:
+            return ap.Result(0, self.refs.get(cmd[-1], "") + "\n") if cmd[-1] in self.refs else ap.Result(1, "")
+        return OK
+
+    def ran(self, needle: str) -> bool:
+        return any(needle in " ".join(c) for c, _ in self.calls)
+
+
+class PassTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        home = os.path.join(self.tmp.name, "coord")
+        os.makedirs(home)
+        self.main = os.path.join(self.tmp.name, "charmi")
+        os.makedirs(os.path.join(self.main, "build", "bin"))
+        with open(os.path.join(self.main, "build", "bin", "charmc"), "w") as f:
+            f.write("old")
+        self.world = FakeWorld()
+        self.clock = datetime.datetime(2026, 11, 30, 5, 0, 0, tzinfo=datetime.timezone.utc)
+        self.master_ci = os.path.join(self.tmp.name, "latest")
+        self.env = ap.Env(home, self.main, self.master_ci, run=self.world.run, now=lambda: self.clock)
+        self.trunk = "t" * 40
+
+    def log_text(self) -> str:
+        with open(self.env.log_file) as f:
+            return f.read()
+
+    def charmc(self) -> str:
+        with open(os.path.join(self.main, "build", "bin", "charmc")) as f:
+            return f.read()
+
+    def test_install_skipped_when_checkout_dirty(self):
+        self.world.when("diff --name-only", out="std/a.charmi\n")
+        self.world.when("rev-parse --abbrev-ref", out=ap.TRUNK + "\n")
+        self.world.when("status --porcelain", out=" M foo\n")
+        state = {"installed": "a" * 40}
+        ap.install_pass(self.env, state)
+        self.assertIn("SKIPPED install", self.log_text())
+        self.assertFalse(self.world.ran("pull --ff-only"))
+        self.assertEqual(state["installed"], "a" * 40)
+
+    def test_install_ok_records_sha(self):
+        self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
+        self.world.when("rev-parse --abbrev-ref", out=ap.TRUNK + "\n")
+        self.world.when("smoke ok", 0, "smoke ok")
+        self.world.when("try run", 0, "smoke ok\n")
+        state = {"installed": "a" * 40}
+        ap.install_pass(self.env, state)
+        self.assertEqual(state["installed"], self.trunk)
+        self.assertIn("INSTALLED", self.log_text())
+        self.assertTrue(self.world.ran("publish_o2.sh") and self.world.ran("./x bootstrap"))
+
+    def test_failed_smoke_restores_previous_compiler(self):
+        self.world.when("diff --name-only", out="std/a.charmi\n")
+        self.world.when("rev-parse --abbrev-ref", out=ap.TRUNK + "\n")
+        self.world.when("./x bootstrap", 0, "")
+
+        def bootstrap_replaces(cmd, cwd, timeout, stdin=""):
+            if cmd[:2] == ["./x", "bootstrap"]:
+                with open(os.path.join(self.main, "build", "bin", "charmc"), "w") as f:
+                    f.write("new")
+            return self.world.run(cmd, cwd, timeout, stdin)
+
+        self.env.run = bootstrap_replaces
+        self.world.when("try run", 1, "boom")
+        state = {"installed": "a" * 40}
+        ap.install_pass(self.env, state)
+        self.assertEqual(self.charmc(), "old")
+        self.assertEqual(state["installed"], "a" * 40)
+        self.assertIn("previous compiler kept", self.log_text())
+
+    def test_install_ignores_a_move_without_compiler_inputs(self):
+        self.world.when("diff --name-only", out="docs/a.md\n")
+        state = {"installed": "a" * 40}
+        ap.install_pass(self.env, state)
+        self.assertFalse(self.world.ran("pull"))
+        self.assertEqual(state["installed"], self.trunk)
+
+    def test_seed_pass_never_pushes_the_trunk_and_queues_priority(self):
+        green = "g" * 40
+        with open(self.master_ci, "w") as f:
+            f.write(green + " GREEN\n")
+        self.world.when("show", out="commit " + "s" * 40 + "\n")
+        self.world.when("for-each-ref", out="origin/x-phaseb 1\n")
+        self.world.when("cherry", out="+ abc\n")
+        self.world.when("diff --name-only " + green + " HEAD", out="bootstrap/charmc.wasm.txt\nthird_party/deps.toml\n")
+        self.world.when("try run", 0, "smoke ok\n")
+        state = {}
+        ap.seed_pass(self.env, state)
+        pushes = [c for c, _ in self.world.calls if c[:2] == ["git", "push"]]
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(pushes[0][-1], state["seed_branch"])
+        self.assertNotIn(ap.TRUNK, pushes[0])
+        self.assertFalse(any("--force" in c or "-f" in c for c in pushes[0]))
+        self.assertTrue(self.world.ran("queue add " + state["seed_branch"] + " --priority"))
+        self.assertIn(green, state["seed_attempted"])
+
+    def test_seed_commit_touching_charmc_is_refused(self):
+        green = "g" * 40
+        with open(self.master_ci, "w") as f:
+            f.write(green + " GREEN\n")
+        self.world.when("show", out="commit " + "s" * 40 + "\n")
+        self.world.when("for-each-ref", out="origin/x-phaseb 1\n")
+        self.world.when("cherry", out="+ abc\n")
+        self.world.when("diff --name-only " + green + " HEAD", out="charmc/src/a.charmi\n")
+        ap.seed_pass(self.env, {})
+        self.assertFalse(self.world.ran("git push"))
+        self.assertIn("SKIPPED seed", self.log_text())
+
+    def test_seed_waits_on_red_master_ci(self):
+        with open(self.master_ci, "w") as f:
+            f.write("g" * 40 + " RED\n")
+        ap.seed_pass(self.env, {})
+        self.assertFalse(self.world.ran("seed-step"))
+
+    def test_phaseb_conflict_is_skipped_and_the_next_branch_still_runs(self):
+        self.world.when("for-each-ref", out="origin/a-phaseb 1\norigin/b-phaseb 2\n")
+        self.world.when("cherry", out="+ abc\n")
+        self.world.when("show", out="commit " + "s" * 40 + "\n")
+        self.world.when("merge --no-ff --no-edit origin/a-phaseb", 1, "CONFLICT in x")
+        self.world.when("try run", 0, "smoke ok\n")
+        state = {}
+        ap.phaseb_pass(self.env, state)
+        log = self.log_text()
+        self.assertIn("SKIPPED phaseb a-phaseb: conflict", log)
+        self.assertIn("QUEUED b-phaseb priority", log)
+        self.assertTrue(self.world.ran("merge --abort"))
+        self.assertFalse(self.world.ran("queue add a-phaseb"))
+        self.assertEqual(state["phaseb_attempted"]["a-phaseb"], "1@" + "s" * 40)
+
+    def test_phaseb_red_smoke_is_not_queued(self):
+        self.world.when("for-each-ref", out="origin/a-phaseb 1\n")
+        self.world.when("cherry", out="+ abc\n")
+        self.world.when("show", out="commit S\n")
+        self.world.when("ci.sh --smoke", 1, "FAIL")
+        ap.phaseb_pass(self.env, {})
+        self.assertFalse(self.world.ran("queue add"))
+        self.assertIn("ci --smoke red", self.log_text())
+
+    def test_phaseb_leaves_queue_lanes_alone(self):
+        qdir = os.path.join(self.env.coord_home, "queue", "pending")
+        os.makedirs(qdir)
+        with open(os.path.join(qdir, "1-a-phaseb.json"), "w") as f:
+            json.dump({"lane": "a-phaseb"}, f)
+        self.world.when("for-each-ref", out="origin/a-phaseb 1\n")
+        self.world.when("cherry", out="+ abc\n")
+        self.world.when("show", out="commit S\n")
+        ap.phaseb_pass(self.env, {})
+        self.assertFalse(self.world.ran("merge"))
+
+    def test_landed_logged_once_for_a_queued_branch(self):
+        state = {"queued": {"b-phaseb": "tip"}}
+        ap.landed_pass(self.env, state)
+        self.assertEqual(state["queued"], {})
+        self.assertIn("LANDED b-phaseb", self.log_text())
+
+    def test_log_lines_are_utc_and_waves_get_the_event(self):
+        self.env.log("INSTALLED", "x", waves=True)
+        with open(self.env.waves_file) as f:
+            self.assertTrue(f.read().startswith("2026-11-30T05:00:00Z INSTALLED x"))
+
+    def test_second_run_is_refused_by_the_lock(self):
+        import fcntl
+        with open(os.path.join(self.env.coord_home, "autopilot.lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            ap.run_passes(self.env, ["install"])
+        self.assertIn("BUSY", self.log_text())
+        self.assertFalse(self.world.ran("fetch"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -72,6 +72,9 @@ COMMANDS = (
             "The landing queue: a done lane is added; a fast one (nothing charmc compiles) lands alone after preflight\n"
             "and its tests, an optimistic one (diagnostics/lsp/fmt/tools/cli charmc code) also after the affected quick\n"
             "tier, a gated one in a batch of up to 4 after the full gate; a red or conflict -> needs-author", COORD, "coord"),
+    Command("autopilot", "autopilot status|run|install|seed|phaseb|seed-now|enable|disable [--dry-run]",
+            "Install, seed and phase B with no coordinator (timer every 10 min; queues priority lanes, never pushes the\n"
+            "trunk): status, one pass, a manual seed trigger, the timer on/off", COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
     Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",

@@ -21,19 +21,30 @@ import web
 
 // ---- the app --------------------------------------------------------------------------------------------------
 
+// std.wire messages: a page that offers `charmi.wire` (the generated client does) gets binary frames, any other
+// client JSON.  A `String` arrives as the handler's own copy.
+
 /// What a client says.
+@wire.packet(1)
 const Say = struct { pub text: String }
+
+/// How many are in the room (a `bigint` on the page).
+@wire.packet(2)
+const Joined = struct { pub members: i64 }
+
+/// A line someone said.
+@wire.packet(3)
+const Line = struct { pub text: String }
 
 /// What everyone in the room hears.
 const Heard = enum {
-    // how many are in the room (a u32: a JavaScript number holds it exactly)
-    Joined(u32),
-    Line(String),
+    Joined(Joined),
+    Line(Line),
 
     pub fn deinit(self: Self) void {
         match self {
             Heard.Joined(_) => {},
-            Heard.Line(s) => s.deinit(),
+            Heard.Line(l) => l.deinit(),
         }
     }
 }
@@ -44,11 +55,11 @@ fn no_lines() i64 { 0 }
 
 fn chat(app: &App, req: &http.Request, sock: &mut web.Socket(Say, Heard)) !void {
     defer var seat = app.rooms.join(sock, req.param("room") ?? "lobby")?
-    defer let joined = Heard.Joined(seat.members().truncate(u32))
+    defer let joined = Heard.Joined(Joined { members: seat.members().truncate(i64) })
     seat.broadcast(&joined)?
-    while seat.recv()? is Some(say) {
+    while seat.recv()? is Some(Say { text }) {
         seat.with_state(fn (lines) { *lines = *lines +% 1 })
-        defer let line = Heard.Line(say.text)
+        defer let line = Heard.Line(Line { text: text })
         seat.broadcast(&line)?
     }
     Ok()
@@ -62,7 +73,7 @@ fn deinit_app(app: App) void {
 const ROUTES = (web.socket("/chat/{room}", chat),)
 
 /// The page's types, for `web.write_typescript(&env, "web/src/api.ts", API_TS)`: `Say`, `Heard` and the pair
-/// `Chat`, so the page opens the room with `charmi.connect<Chat>("/chat/lobby")` and writes no message type.
+/// `Chat`, so the page opens the room with `charmi.connect(Chat, "/chat/lobby")` and writes no message type.
 pub const API_TS: []u8 = text.concat(
     web.typescript(&[Say, Heard]),
     web.socket_typescript("Chat", web.Socket(Say, Heard)),
@@ -71,10 +82,18 @@ pub const API_TS: []u8 = text.concat(
 test "the page's socket pair is generated from the server's types" {
     testing.expect(
         mem
-            .index_of_slice(u8, API_TS, "export interface Chat { send: Say; recv: Heard; }")
+            .index_of_slice(
+                u8,
+                API_TS,
+                "export const Chat: SocketPair<Say, Heard> = { wire: { encode: (m) => Say.encodePacket(m), decode: (b) => Heard.decodePacket(b) } };",
+            )
             .is_some(),
     )?
-    testing.expect(mem.index_of_slice(u8, API_TS, "connect<P extends SocketPair>").is_some())?
+    testing.expect(
+        mem
+            .index_of_slice(u8, API_TS, "connect<Send, Recv>(pair: SocketPair<Send, Recv>")
+            .is_some(),
+    )?
 }
 
 // ---- the loopback run -----------------------------------------------------------------------------------------
@@ -87,11 +106,14 @@ const Client = struct {
     conn: fiber.Conn,
     buf: List(u8),
 
-    fn open(env: &Env, addr: SocketAddr, alloc: Allocator) !Client {
+    // `extra`: more request headers (a subprotocol offer).
+    fn open(env: &Env, addr: SocketAddr, extra: []u8, alloc: Allocator) !Client {
         errdefer var c = Client { conn: fiber.connect(env.net(), addr)?, buf: List(u8).init(alloc) }
         c.conn.write_all(
-            "GET /chat/demo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /chat/demo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
         )?
+        c.conn.write_all(extra)?
+        c.conn.write_all("\r\n")?
         Ok(c)
     }
 
@@ -116,8 +138,8 @@ const Client = struct {
         }
     }
 
-    // Prints the next frame (its text, or `close CODE`).
-    fn show(self: &mut Self, who: []u8, w: dyn io.Writer) !void {
+    // Prints the next frame: its text, a binary frame as the `Heard` it decodes to, or `close CODE`.
+    fn show(self: &mut Self, who: []u8, w: dyn io.Writer, alloc: Allocator) !void {
         loop {
             var r = wire.In { pos: 0 }
             match wire.read(ws.WS, ws.Frame, self.buf.as_slice(), &mut r) {
@@ -127,6 +149,14 @@ const Client = struct {
                         let hi = *(f.payload.get(0) ?? &0u8) as u32
                         let lo = *(f.payload.get(1) ?? &0u8) as u32
                         w.print(" <- close {}\n", (hi << 8) | lo)?
+                    } else if f.opcode == ws.OP_BINARY {
+                        match wire.decode_packet_owned(web.WIRE, Heard, alloc, f.payload)? {
+                            Heard.Joined(j) => w.print(" <- binary Joined {}\n", j.members)?,
+                            Heard.Line(l) => {
+                                defer l.deinit()
+                                w.print(" <- binary Line {}\n", l.text.as_str())?
+                            },
+                        }
                     } else {
                         w.print(" <- ")?
                         w.write_all(f.payload)?
@@ -156,22 +186,30 @@ const Client = struct {
     }
 }
 
+// Ann speaks std.wire (binary frames, as the page does), Bob JSON; both hear every line.
 fn talk(env: &Env, addr: SocketAddr, w: dyn io.Writer) !void {
     let alloc = env.allocator()
-    defer var ann = Client.open(env, addr, alloc)?
+    defer var ann = Client.open(env, addr, "Sec-WebSocket-Protocol: charmi.wire\r\n", alloc)?
     ann.status(w)?
-    ann.show("ann", w)?
-    defer var bob = Client.open(env, addr, alloc)?
+    ann.show("ann", w, alloc)?
+    defer var bob = Client.open(env, addr, "", alloc)?
     bob.status(w)?
-    bob.show("bob", w)?
-    ann.show("ann", w)?
-    ann.send(ws.OP_TEXT, "{\"text\":\"hi bob\"}", alloc)?
-    ann.show("ann", w)?
-    bob.show("bob", w)?
+    bob.show("bob", w, alloc)?
+    ann.show("ann", w, alloc)?
+    defer var say = wire.Out.init(alloc)
+    defer let hi = Say { text: String.from(alloc, "hi bob")? }
+    wire.encode_packet(web.WIRE, Say, &hi, &mut say, wire.Ctx.LATEST)?
+    ann.send(ws.OP_BINARY, say.as_slice(), alloc)?
+    ann.show("ann", w, alloc)?
+    bob.show("bob", w, alloc)?
+    bob.send(ws.OP_TEXT, "{\"text\":\"hi ann\"}", alloc)?
+    ann.show("ann", w, alloc)?
+    bob.show("bob", w, alloc)?
     bob.send(ws.OP_CLOSE, &[0x03u8, 0xe8], alloc)?
-    bob.show("bob", w)?
-    ann.send(ws.OP_TEXT, "not json", alloc)?
-    ann.show("ann", w)?
+    bob.show("bob", w, alloc)?
+    // a packet id that is not a `Say`
+    ann.send(ws.OP_BINARY, &[0x09u8], alloc)?
+    ann.show("ann", w, alloc)?
     Ok()
 }
 
@@ -211,11 +249,13 @@ pub fn main(env: Env) !void {
 
 // expect-output:
 // HTTP/1.1 101 Switching Protocols
-// ann <- {"Joined":1}
+// ann <- binary Joined 1
 // HTTP/1.1 101 Switching Protocols
-// bob <- {"Joined":2}
-// ann <- {"Joined":2}
-// ann <- {"Line":"hi bob"}
-// bob <- {"Line":"hi bob"}
+// bob <- {"Joined":{"members":2}}
+// ann <- binary Joined 2
+// ann <- binary Line hi bob
+// bob <- {"Line":{"text":"hi bob"}}
+// ann <- binary Line hi ann
+// bob <- {"Line":{"text":"hi ann"}}
 // bob <- close 1000
-// ann <- close 1007
+// ann <- close 1003

@@ -174,14 +174,18 @@ pub const NAME_HEAP_BLOCK: usize = 3
 /// `ObjEntry.slot` of a dead object.
 pub const DEAD_SLOT: u32 = 0xffff_ffff
 
+/// `ObjEntry.name`'s bit: the dead object was freed by the program.
+const FREED_BIT: u32 = 0x8000_0000
+
 /// An object id's entry: the slot of `Values.slots` its record lives in, or
 /// `DEAD_SLOT` once it died, when the slot serves a later object and only
-/// what a dangling use reports is kept (`name`, `freed`).  Ids are never
-/// reused, so a stale reference still finds its object dead.
+/// what a dangling use reports is kept (its name, and whether it was freed).  Ids are never
+/// reused, so a stale reference still finds its object dead.  Eight bytes: every object a long
+/// evaluation makes keeps one (a 18,000-entry jar opened at comptime makes millions).
 pub const ObjEntry = struct {
     pub slot: u32,
-    pub name: Text,
-    pub freed: bool,
+    /// The index of the object's name in `Values.entry_names`, with `FREED_BIT`.
+    name: u32,
 }
 
 /// A block of comptime memory: `data` (a string literal's bytes, NONE
@@ -248,6 +252,12 @@ pub const Values = linear struct {
     /// `@embed_file` constant, indexed in a loop is one object, not a copy
     /// of its bytes per evaluation.
     pub mut string_objects: Map((u32, u32), ObjId),
+    /// The other way: each string literal object's pool `Text`, which freezing it reuses (a 62 MB embedded jar
+    /// a constant holds is not copied into the pool a second time).
+    pub mut string_texts: Map(ObjId, Text),
+    /// The distinct object names `ObjEntry.name` indexes, and the index of each by its text (start, len).
+    entry_names: List(Text),
+    entry_name_index: Map((u32, u32), u32),
 
     pub fn init(alloc: Allocator) Values {
         Values {
@@ -271,6 +281,9 @@ pub const Values = linear struct {
             scalar_objects: Map((i64, TypeId), ObjId).init(alloc),
             elem_spans: Map((ObjId, i64), Span).init(alloc),
             string_objects: Map((u32, u32), ObjId).init(alloc),
+            string_texts: Map(ObjId, Text).init(alloc),
+            entry_names: List(Text).init(alloc),
+            entry_name_index: Map((u32, u32), u32).init(alloc),
         }
     }
 
@@ -373,8 +386,14 @@ pub const Values = linear struct {
             scalar_objects,
             elem_spans,
             string_objects,
+            string_texts,
+            entry_names,
+            entry_name_index,
         } = self
+        entry_names.deinit()
+        entry_name_index.deinit()
         string_objects.deinit()
+        string_texts.deinit()
         const_objects.deinit()
         scalar_objects.deinit()
         elem_spans.deinit()
@@ -618,6 +637,10 @@ pub const Values = linear struct {
 
     pub fn push_byte(self: &mut Self, b: u8) std.mem.AllocError!void { self.bytes.push(b) }
 
+    pub fn push_bytes(self: &mut Self, s: []u8) std.mem.AllocError!void {
+        self.bytes.extend_from_slice(s)
+    }
+
     /// Byte `i` of `o`'s `data` becomes `b`; false when `i` is outside it.
     pub fn set_data_byte(self: &mut Self, o: &MemObject, i: i64, b: u8) bool {
         let k = u32.try_from(i) ?? return false
@@ -663,8 +686,20 @@ pub const Values = linear struct {
             s = u32.try_from(self.slots.len()) ?? return Err(Abort.Internal)
             self.slots.push(o)?
         }
-        let id = self.objects.push(ObjEntry { slot: s, name: name, freed: false })?
+        let n = self.name_index(name)?
+        let id = self.objects.push(ObjEntry { slot: s, name: n })?
         Ok(id)
+    }
+
+    /// The index of `name` in `entry_names`, added once.
+    fn name_index(self: &mut Self, name: Text) Abort!u32 {
+        let key = (name.start, name.len)
+        if self.entry_name_index.get(&key) is Some(i) { return Ok(*i) }
+        let i = u32.try_from(self.entry_names.len()) ?? return Err(Abort.Internal)
+        if i >= FREED_BIT { return Err(Abort.Internal) }
+        self.entry_names.push(name)?
+        if self.entry_name_index.insert(key, i) is Err(_) { return Err(Abort.Internal) }
+        Ok(i)
     }
 
     /// The slot of live object `o`.
@@ -677,8 +712,8 @@ pub const Values = linear struct {
         let e = *(self.objects.get(o) ?? return dead_object())
         if e.slot == DEAD_SLOT {
             var d = dead_object()
-            d.name = e.name
-            d.freed = e.freed
+            d.name = *(self.entry_names.get((e.name & ~FREED_BIT) as usize) ?? return d)
+            d.freed = e.name & FREED_BIT != 0
             return d
         }
         *(self.slots.get(e.slot as usize) ?? return dead_object())
@@ -694,7 +729,7 @@ pub const Values = linear struct {
     /// Dead object `o` was freed by the program (`@comptime_free`,
     /// `free_bytes`), not by its block or call ending.
     pub fn mark_freed(self: &mut Self, o: ObjId) void {
-        if self.objects.get_mut(o) is Some(e) { e.freed = true }
+        if self.objects.get_mut(o) is Some(e) { e.name |= FREED_BIT }
     }
 
     /// The objects alive now.

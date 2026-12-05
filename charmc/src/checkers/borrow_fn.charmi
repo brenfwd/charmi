@@ -1581,11 +1581,12 @@ pub fn check_program(
     ds: &mut Diagnostics,
     prog: &cir.Program,
     all_summaries: bool,
+    after_errors: bool,
     escapes: &mut List(FnEscape),
 ) Abort!void {
     var memos = TypeMemos.init(ds.alloc())
     var sums = List(Summary).init(ds.alloc())
-    let r = check_program_in(c, ts, ds, prog, all_summaries, &mut memos, &mut sums)
+    let r = check_program_in(c, ts, ds, prog, all_summaries, after_errors, &mut memos, &mut sums)
     // Even after errors: the hover still shows what the pass inferred.
     let r2 = escapes_of(c, ts, &sums, escapes)
     sums.deinit()
@@ -1638,6 +1639,7 @@ fn check_program_in(
     ds: &mut Diagnostics,
     prog: &cir.Program,
     all_summaries: bool,
+    after_errors: bool,
     memos: &mut TypeMemos,
     sums: &mut List(Summary),
 ) Abort!void {
@@ -1651,7 +1653,7 @@ fn check_program_in(
     var plan = SummaryPlan.init(alloc, all_summaries)
     // No setups kept before the checks of `prog.functions` (`check_functions`).
     var cache = SetupCache.init(alloc, 0)
-    let r = check_program_with(c, ts, ds, prog, &mut k, &mut plan, &mut cache)
+    let r = check_program_with(c, ts, ds, prog, after_errors, &mut k, &mut plan, &mut cache)
     cache.deinit()
     plan.deinit()
     let (back, back_sums) = k.finish()
@@ -1673,6 +1675,7 @@ fn check_program_with(
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
+    after_errors: bool,
     k: &mut Fc,
     plan: &mut SummaryPlan,
     cache: &mut SetupCache,
@@ -1699,7 +1702,7 @@ fn check_program_with(
         r?
         rl?
     }
-    check_functions(c, ts, ds, prog, k, plan, cache)?
+    check_functions(c, ts, ds, prog, after_errors, k, plan, cache)?
     ensure_all(plan, c, ts, ds, k, cache)
 }
 
@@ -1711,6 +1714,7 @@ fn check_functions(
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
+    after_errors: bool,
     k: &mut Fc,
     plan: &mut SummaryPlan,
     cache: &mut SetupCache,
@@ -1723,10 +1727,12 @@ fn check_functions(
     // The setups the summaries ahead of the checks would keep are not read
     // soon: none is kept before.
     cache.set_max(SETUP_CACHE_MAX)
+    defer var dropped = Set(u32).init(k.alloc)
+    if after_errors { callers_of_unlowered(c, prog, &mut dropped)? }
     let first = ds.len()
     ds.suspend_limit()
     var r = check_each(c, ts, ds, prog, k, plan, cache, &order, &mut runs)
-    if r is Ok(_) { r = report_in_order(c, ts, ds, prog, first, &runs, k.alloc) }
+    if r is Ok(_) { r = report_in_order(c, ts, ds, prog, first, &runs, &dropped, k.alloc) }
     let rl = ds.resume_limit()
     r?
     rl?
@@ -1790,6 +1796,7 @@ fn report_in_order(
     prog: &cir.Program,
     first: u32,
     runs: [](u32, u32),
+    dropped: &Set(u32),
     alloc: Allocator,
 ) Abort!void {
     defer var raw = List(u32).init(alloc)
@@ -1804,6 +1811,10 @@ fn report_in_order(
     for run in runs {
         let (start, end) = run
         let at = ds.len()
+        if dropped.contains(&(*fns.get(pos)? as u32)) {
+            pos +%= 1
+            continue
+        }
         for j in start..end {
             if ds.push_counted(*raw.get((j -% first) as usize)?)? {
                 return Err(Abort.TooManyErrors)
@@ -1815,6 +1826,38 @@ fn report_in_order(
         pos +%= 1
     }
     Ok()
+}
+
+/// After sema errors (G66): into `out`, the functions of `prog` that call one whose body was not
+/// lowered (it had errors; no blocks), directly or through each other.  Their callee's missing
+/// summary makes the check assume it keeps every argument, so what it reports there may be a
+/// cascade of the error: those reports are dropped.
+fn callers_of_unlowered(c: &Cir, prog: &cir.Program, out: &mut Set(u32)) Abort!void {
+    var changed = true
+    while changed {
+        changed = false
+        for fid in c.fn_list(prog.functions) {
+            if out.contains(&(fid as u32)) { continue }
+            if not calls_unlowered(c, *c.func(fid)?, out)? { continue }
+            if out.insert(fid as u32) is Err(_) { return Err(Abort.Internal) }
+            changed = true
+        }
+    }
+    Ok()
+}
+
+/// `f` calls a function with no lowered body or one in `bad`.
+fn calls_unlowered(c: &Cir, f: Function, bad: &Set(u32)) Abort!bool {
+    for bid in cir.block_ids(&f) {
+        let b = *c.block(&f, bid)?
+        for inst in c.inst_list(&b) {
+            let cir.Inst.Call(call) = inst else { continue }
+            let cir.Callee.Fn(g) = call.callee else { continue }
+            if bad.contains(&(g as u32)) { return Ok(true) }
+            if c.func(g) is Some(gf) and gf.blocks.len == 0 { return Ok(true) }
+        }
+    }
+    Ok(false)
 }
 
 test "may-hold state pairs" {

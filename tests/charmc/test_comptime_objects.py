@@ -62,7 +62,65 @@ def table(i: int) -> dict:
     return {"type": "minecraft:block", "pools": pools, "random_sequence": f"minecraft:blocks/b{i}"}
 
 
+ZIP_PROGRAM = """import std.compress.zip
+import std.heap
+
+const ZIP: []u8 = @embed_file("z.zip")
+
+fn count() usize {
+    @set_eval_quota(4_000_000_000)
+    var ar = zip.Archive.open(heap.page(), ZIP, zip.Limits {}).ok() ?? return 0
+    let n = ar.entries().len
+    ar.deinit()
+    n
+}
+
+const N: usize = if count() == ENTRIES { ENTRIES } else { @compile_error("wrong entry count") }
+
+pub fn main() void {}
+"""
+
+
 class ComptimeObjectsTest(CharmiTest):
+    def counters(self, src_text: str) -> dict:
+        """The phase-times counters of `charmc check` of `src_text` (as main.charmi in the work directory)."""
+        src = os.path.join(self.work, "main.charmi")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(src_text)
+        phase = os.path.join(self.tmp, "phase.jsonl")
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        env["CHARMI_PHASE_TIMES"] = phase
+        r = subprocess.run([*_compiler.command(), "check", src], cwd=self.work, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(phase) as f:
+            lines = f.read().splitlines()
+        os.remove(phase)
+        out: dict = {}
+        for line in lines:
+            for k, v in json.loads(line).get("counters", {}).items():
+                out[k] = max(out.get(k, 0), v)
+        return out
+
+    def zip_objects_made(self, n: int) -> int:
+        """The objects (live or dead) `zip.Archive.open` makes at comptime over an embedded `n`-entry archive."""
+        import zipfile
+        with zipfile.ZipFile(os.path.join(self.work, "z.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+            for i in range(n):
+                z.writestr(zipfile.ZipInfo(f"data/minecraft/recipe/Item_{i:05d}.json", (1980, 2, 1, 0, 0, 0)),
+                           '{"type":"minecraft:crafting_shaped"}')
+        return self.counters(ZIP_PROGRAM.replace("ENTRIES", str(n)))["ct_objects_made"]
+
+    def test_zip_open_objects_per_entry(self) -> None:
+        # Each made object keeps an id entry, so they bound the memory per entry.  Interpreted, the central
+        # directory's byte reads and the name sort's per-byte compares made ~8,000 per entry (a 10.7k-entry data
+        # pack needed over 8 GB); natively (sema/ct/native.charmi) about 750 are left.
+        few = self.zip_objects_made(100)
+        many = self.zip_objects_made(400)
+        self.assertLess((many - few) / 300, 1_500)
+
     def peak_objects(self, n: int) -> int:
         """The evaluator's peak live objects decoding `n` tables (the sum checked at compile time)."""
         os.makedirs(os.path.join(self.work, "d"), exist_ok=True)

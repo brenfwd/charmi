@@ -67,7 +67,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 
 - **Fully static, always.**  Every binary Charmi builds or ships (charmc included) links statically against
   LLVM-libc, on every target, as Go does; macOS links only libSystem.  No dynamic linking: no `-l` of a system
-  shared library, no glibc, no `.so`.
+  shared library, no `.so`.  **No musl or glibc anywhere**: neither is vendored, linked, wrapped or supported
+  in any form (no musl libm either); libc and libm come only from LLVM-libc.
 
 - **No home-made crypto.**  Every cryptographic primitive, protocol, and constant-time routine comes from a
   trusted, proven, vendored library (aws-lc, BLAKE2's reference code, ...) through `std.awslc` / `std.crypto`
