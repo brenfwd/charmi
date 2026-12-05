@@ -643,6 +643,12 @@ if [ -z "$charmc_only" ]; then
     echo "ci.sh: charmc from the wasm route ($(($(date +%s) - t0_chain)) s): $CHARMC"
 fi
 
+# A $CHARMC that is not an executable would fail every stage on its own, one by one: fail once, here.
+if [ -n "${CHARMC:-}" ] && [ ! -x "$CHARMC" ]; then
+    echo "ci.sh: FAIL: no charmc at $CHARMC: set CHARMC or run ./x dev"
+    exit 1
+fi
+
 
 # The IR-hash oracle (tools/irhash.py, D-1479).  Under --affected, with a
 # master run's published keys for BASE or an ancestor, this tree's keys are

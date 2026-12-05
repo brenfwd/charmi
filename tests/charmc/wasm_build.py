@@ -55,9 +55,18 @@ def link_bin(charmc: str) -> None:
         os.replace(tmp, os.path.join(d, name))
 
 
+KEEP_OLD_KEYS = 1  # the previous key stays: a test run started before an edit of charmc/ still execs it (K0203 flake)
+
+
+def stale_keys(top: str, current: str) -> list[str]:
+    """The key directories of `top` other than `current`, newest first."""
+    keys = [os.path.join(top, k) for k in os.listdir(top) if os.path.join(top, k) != current]
+    return sorted((k for k in keys if os.path.isdir(k)), key=os.path.getmtime, reverse=True)
+
+
 def place_local(charmc: str) -> str:
     """compiler.wasm_local_binary(): a hard link (else a copy) of the shared binary inside this checkout, so that
-    the std charmc finds above its executable is this checkout's; older keys' links are removed."""
+    the std charmc finds above its executable is this checkout's; all but the newest older key's link are removed."""
     local = compiler.wasm_local_binary()
     d = os.path.dirname(local)
     top = os.path.dirname(d)
@@ -67,9 +76,8 @@ def place_local(charmc: str) -> str:
     with open(top + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         os.makedirs(d, exist_ok=True)
-        for old in os.listdir(top):
-            if os.path.join(top, old) != d:
-                shutil.rmtree(os.path.join(top, old), ignore_errors=True)
+        for old in stale_keys(top, d)[KEEP_OLD_KEYS:]:
+            shutil.rmtree(old, ignore_errors=True)
         tmp = os.path.join(d, f".charmc.{os.getpid()}.{threading.get_ident()}")
         try:
             os.link(charmc, tmp)

@@ -49,8 +49,10 @@ whole DDL as a string; for migrations (docs/std/31-database-migrations.md) it co
 **Raw SQL** is the escape hatch for what the statements do not cover: `db.exec_sql(text)` runs a step that returns
 no rows (a PRAGMA that sets something, `ALTER TABLE`, a trigger), unchecked; `db.connection()` is the driver's
 connection (`std.db`), whose `statement(sql)` steps and reads rows by hand.  SQLite's own tables need neither:
-`sqlite_master` (`sqlite_schema`), `pragma_table_info("t")`, `pragma_index_list("t")`, `pragma_data_version` and
-`pragma_user_version` are read like tables, checked and typed, and `changes()`, `total_changes()` and
+`sqlite_master` (`sqlite_schema`) and every `pragma_NAME` table function of SQLite's documented pragmas
+(`pragma_table_info("t")`, `pragma_application_id`, `pragma_journal_mode`, ..) are read like tables, checked and typed;
+`PRAGMA name` and `PRAGMA name = v` answer typed rows too (`db.scalar(String, { PRAGMA journal_mode = WAL })`), and
+`std.db.sql.pragmas` is the list.  `changes()`, `total_changes()` and
 `last_insert_rowid()` are functions:
 
 ```charmi
@@ -113,7 +115,7 @@ let img = db.first { SELECT image, image_type FROM receipts WHERE id = $id AND i
 kinds on both sides of a comparison, in arithmetic, in a function's arguments and in CASE branches; `= NULL`;
 conditions that are not true or false; aggregates outside the select list and HAVING; plain columns beside an
 aggregate that are not grouped; an INSERT that leaves out a NOT NULL column with no default; NULL (or a value that
-may be NULL) written to a NOT NULL column; ON CONFLICT on a column that is not unique; writes to a view; result
+may be NULL) written to a NOT NULL column; ON CONFLICT on columns that are not unique; writes to a view; result
 columns without a name or with the same name.  Each error is at the SQL token, with the fix as `help`.
 
 A statement costs what it has when the program compiles: its tokens are kept in a list of their own length and
@@ -127,7 +129,7 @@ more, so its SQL always pastes into sqlite3), `RIGHT` and `FULL [OUTER] JOIN`, `
 `IS [NOT] DISTINCT FROM`, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE ..)`,
 `count(DISTINCT ..)`, an aggregate's own `ORDER BY` (`group_concat(name, ", " ORDER BY name)`, SQLite 3.44),
 `json_each(..)` as a table; `INSERT .. VALUES | SELECT | DEFAULT VALUES`, `INSERT OR ..`,
-`ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. [FROM ..]
+`ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col` (the target is a unique column, the primary key, or all the columns of an `@orm.unique_together` key, in any order); `UPDATE .. SET .. [FROM ..]
 WHERE` (SQLite 3.33: the FROM's tables and subqueries are in scope in the SET and WHERE, so a value worked out per
 row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: every function of SQLite as std.db.sqlite builds it (the core, date and time, math, JSON, aggregate and
 window functions of sqlite.org's lists), each with its argument kinds, result type and nullability, from the
@@ -150,7 +152,7 @@ join, the bitwise operators, `->` / `->>`, REGEXP and MATCH are typed by the dia
 any type name takes the dialect's affinity, `LIMIT n, m` renders as `LIMIT m OFFSET n`, and an alias may be a
 string (`AS "total"`).  A part with no precise rule (a row value) is of the type checked at run time.  A write
 that uses a construct its checker does not type yet (`SET (a, b) = ..`, an alias on the written table, a USING in
-its subquery) and `PRAGMA name` still compile: tables checked, SQL from its own text, result columns checked at
+its subquery) still compile: tables checked, SQL from its own text, result columns checked at
 run time (docs/design/sql-compiler.md, unit 4 types them).  When a column may be NULL and the row's field is not
 optional, the error says why: the optional side of an outer join, an aggregate of no rows, a window frame that can
 be empty, `lag` past the partition's edge, a CASE without ELSE, a subquery that finds no row.  OFFSET needs a
