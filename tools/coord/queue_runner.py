@@ -2349,9 +2349,8 @@ def settle_red(worktree: str, steps, train: list[Entry], stage: str, out: str, r
             if failing is None:
                 failing = (kit.items_of(text) or kit.items) if base_red else frozenset()
             unmatched = policy.names_missing_target(text)
-            if (unmatched or not base_red) and not policy.is_infra(text) and stage in trunk_red().get("stages", {}):
-                log(f"TRUNK GREEN {stage}: its red targets {'match no test' if unmatched else 'pass'} on {ORIGIN_TRUNK} now; record dropped")
-                clear_trunk_red(stage)
+            if not policy.is_infra(text):
+                drop_green_items(stage, kit.items - failing)
             return red._replace(base_red=base_red, base_infra=policy.is_infra(text), base_items=failing,
                                 base_unmatched=unmatched)
         found, how = bisect(worktree, steps, train, stage, out, kit, red.base_items)
@@ -2401,6 +2400,26 @@ def clear_trunk_red(stage: str = "") -> None:
     elif known:
         with contextlib.suppress(OSError):
             os.remove(os.path.join(queue_dir(), TRUNK_RED_FILE))
+
+
+def drop_green_items(stage: str, green: frozenset) -> None:
+    """A base probe ran `green` without a failure: they leave `stage`'s trunk-red record, and the stage leaves it
+    with its last item.  Only what the probe ran: a candidate that fails a target of its own, green on the base,
+    says nothing of the trunk's other red targets (specs/tla/queue/RedStage.tla, RecordKept: dropping the whole
+    stage on any green probe lost a red the probe never ran)."""
+    items = trunk_red().get("stages", {}).get(stage)
+    if items is None:
+        return
+    left = [item for item in items if item not in green]
+    if len(left) == len(items):
+        return
+    log(f"TRUNK GREEN {stage}: {' '.join(sorted(set(items) - set(left)))[:300]} pass on {ORIGIN_TRUNK} now"
+        + ("" if left else "; record dropped"))
+    if left:
+        known = trunk_red()
+        write_entry(os.path.join(queue_dir(), TRUNK_RED_FILE), {**known, "stages": {**known["stages"], stage: left}})
+    else:
+        clear_trunk_red(stage)
 
 
 def stage_after(stage: str) -> str:
