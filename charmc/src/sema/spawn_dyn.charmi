@@ -36,13 +36,16 @@ import sema.state_report.error_full
 import sema.state_say.push_type
 import sema.state_say.push_types_text
 import sema.state_say.txt
+import sema.std_types
 import sema.template_call.SpawnBind
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind
 import sema.types_kind.contains_ref
 import sema.types_names.write_type
 import sema.types_preds.closure_info
+import sema.types_walk
 import sema.types_walk.contains_param
 import std.collections.List
 import std.mem
@@ -115,14 +118,31 @@ fn captures_cross(
     owner: []u8,
     callee: ast.Sym,
     at: Span,
+    params: types.Elems,
 ) Abort!bool {
     var ok = true
+    // A parameter that borrows (a `[]mut T` chunk, a `&mut V` entry) lives for one call only: a capture with a
+    // lock or channel holding borrows could keep it past the pool's call.
+    var lends = false
+    for p in ck.ts.elems(params) {
+        if types_kind.plain_ref(&ck.ts, p)? { lends = true }
+    }
+    let alloc_t = std_types.allocator_type(ck)?
     // A shared closure (`Pool.map`) is called by several threads at once: each capture must be `Sync`.
     let word: []u8 = if shared { "Sync" } else { "Send" }
     for f in fields {
         var why = send.send_problem(ck, f.ty, shared)?
         if shared and why.len == 0 and ck.ts.kind(f.ty) is Ty.Ref(r) and r.mut_ {
             why = txt(ck, "a `&mut` borrow, which several threads would write at once")?
+        }
+        if shared and
+            why.len == 0 and
+            lends and
+            types_walk.cell_keeps_borrow(&ck.ts, f.ty, alloc_t)? {
+            why = txt(
+                ck,
+                "a lock or channel holding borrows, which could keep the closure's parameter past the call",
+            )?
         }
         if why.len > 0 {
             let mk = ck.ds.mark()
@@ -137,7 +157,7 @@ fn captures_cross(
             ck.ds.push_text(why)?
             let msg = ck.ds.since(mk)
             let help: []u8 = if shared {
-                "every thread calls this closure at once: capture shared borrows of `Sync` data (`fn |&x| (..)`), and change data through the closure's parameters or an atomic (spec 7.4, decisions sync-collections)"
+                "change data through the closure's parameter (or an atomic), not a capture: every thread calls this closure at once, so capture only shared borrows of `Sync` data (`fn |&x| (..)`) and keep no parameter past the call (spec 7.4, decisions sync-collections)"
             } else {
                 "only `Send` values may cross threads: no raw pointers, `dyn` views or `@not_send` types, and a shared borrow needs a `Sync` target (spec 7.4, decisions D-350)"
             }
@@ -302,7 +322,7 @@ pub fn check_spawn_closure(
     if ck.ts.struct_of(ct) is Some(s) {
         fields.extend_from_slice(&s.fields)?
     }
-    let ok = captures_cross(ck, fields.as_slice(), shared, owner, callee, at)?
+    let ok = captures_cross(ck, fields.as_slice(), shared, owner, callee, at, info.params)?
     fields.deinit()
     var ok = ok
     if ok {
