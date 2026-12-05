@@ -32,6 +32,18 @@ class PhaseTimesTests(unittest.TestCase):
         self.assertIn("total", line["stages"])
         self.assertGreaterEqual(line["stages"]["total"], line["stages"]["stage_sema"])
 
+    def test_a_build_cache_hit_times_its_replay(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "a.charmi")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(MAIN)
+            env = dict(os.environ, CHARMI_PHASE_TIMES="-", XDG_CACHE_HOME=os.path.join(d, "cache"))
+            argv = [*compiler.command(), "build", src, "-o", os.path.join(d, "a.bin")]
+            subprocess.run(argv, env=env, capture_output=True, text=True, timeout=300, check=True)
+            hit = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=300, check=True)
+        self.assertIn("build_hits", hit.stderr)
+        self.assertRegex(hit.stderr, r"(?m)^  stage_cache_replay +\d+\.\d{3} ms$")
+
     def test_dash_prints_a_table_on_stderr(self):
         r = self.check("-")
         self.assertEqual(r.returncode, 0, r.stderr)

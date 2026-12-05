@@ -27,7 +27,9 @@ class PlaceLocalRace(unittest.TestCase):
             os.chmod(shared, 0o755)
             top = os.path.join(d, "wasm-bin")
             local = os.path.join(top, "key", "charmc")
-            os.makedirs(os.path.join(top, "older"))  # a stale key every placement removes
+            for i, name in enumerate(("oldest", "older")):  # stale keys: the newest one stays, the other goes
+                os.makedirs(os.path.join(top, name))
+                os.utime(os.path.join(top, name), (1000 + i, 1000 + i))
             go = threading.Barrier(RACERS)  # all racers start together: events, not timing
             failures: list[BaseException] = []
 
@@ -49,7 +51,7 @@ class PlaceLocalRace(unittest.TestCase):
                 for t in threads:
                     t.join()
             self.assertEqual(failures, [])
-            self.assertEqual(sorted(os.listdir(top)), ["key"])
+            self.assertEqual(sorted(os.listdir(top)), ["key", "older"])
             self.assertEqual(os.listdir(os.path.dirname(local)), ["charmc"])  # no temp name left behind
 
 

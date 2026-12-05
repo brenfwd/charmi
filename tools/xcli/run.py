@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -272,6 +273,13 @@ NO_TESTS = "no tests found"  # the summary line of a `test` run over a program w
 TRY_MODES = ("run", "check", "test", "build")
 
 
+def try_tail(args: argparse.Namespace) -> list[str]:
+    """What follows the source file on the compiler's command line: after `--`, the program's arguments for `run`
+    (the compiler's own `-- ARGS`), compiler flags for the other modes."""
+    after = shlex.split(args.after)
+    return ["--", *after] if args.mode == "run" and after else after
+
+
 def cmd_try(args: argparse.Namespace) -> int:
     """Compile and run (or check, or test) a small Charmi program from a file or stdin, capped and time-limited."""
     top = git("rev-parse", "--show-toplevel") or ROOT
@@ -287,7 +295,7 @@ def cmd_try(args: argparse.Namespace) -> int:
     if not compiler:
         sys.exit("x try: no compiler built: run ./x dev (or ./x test once, which builds HEAD's)")
     argv = [os.path.join(top, "x"), "run", "--", "timeout", str(args.t), compiler, args.mode, source,
-            "--stdlib", os.path.join(top, "std"), *args.flags]
+            "--stdlib", os.path.join(top, "std"), *try_tail(args)]
     done = subprocess.run(argv, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                           check=False, cwd=out_dir)
     lines = (done.stdout + done.stderr).rstrip("\n").split("\n")
@@ -372,13 +380,12 @@ def add_try(sub) -> None:
     tr.add_argument("mode", nargs="?", default="run", help="run (default), check, test or build; omit it for `try FILE`")
     tr.add_argument("file", nargs="?", help="a .charmi file; omitted or `-`: the program is read from stdin")
     tr.add_argument("-t", type=int, default=60, metavar="SECONDS")
-    tr.add_argument("flags", nargs=argparse.REMAINDER, help="after --: extra compiler flags")
+    tr.add_argument("--after", default="", help=argparse.SUPPRESS)  # set by main: the words after `--`, joined
     tr.set_defaults(run=cmd_try)
 
 
 def validate(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.cmd == "try":
-        args.flags = [f for f in args.flags if f != "--"]
         if args.mode not in TRY_MODES:  # `try FILE`: the first positional is the file
             if args.file is not None:
                 p.error("try: mode is run, check, test or build")
@@ -388,5 +395,16 @@ def validate(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 ADDERS = {"why": add_why, "st": add_st, "try": add_try, "fmt-try": add_fmt_try}
 
 
+def split_after_dashes(argv: list[str]) -> list[str]:
+    """`try run FILE -- a b`: the words after the first `--` become `--after='a b'` (kept apart from the
+    positionals, which argparse would mix with them): program arguments for `run`, compiler flags otherwise."""
+    if "--" not in argv:
+        return argv
+    at = argv.index("--")
+    return [f"--after={shlex.join(argv[at + 1:])}", *argv[:at]]
+
+
 def main(cmd: str, argv: list[str]) -> int:
+    if cmd == "try":
+        argv = split_after_dashes(argv)
     return dispatch(cmd, argv, ADDERS, validate)
