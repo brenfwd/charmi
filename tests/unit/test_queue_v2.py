@@ -74,6 +74,19 @@ class RedTrunkTest(NeverWaits, unittest.TestCase):
         self.assertEqual(qr.trunk_red(), {})
         self.assertIn(" TRUNK GREEN by hand", self.events())
 
+    def test_a_green_base_probe_drops_only_the_items_it_ran_from_the_trunk_red_record(self):
+        # specs/tla/queue/RedStage.tla RecordKept: a lane red on its own target B, green on the base, said nothing of
+        # the trunk's red A; the whole stage's record was dropped
+        os.makedirs(qr.queue_dir(), exist_ok=True)
+        qr.write_entry(os.path.join(qr.queue_dir(), qr.TRUNK_RED_FILE), {"trunk": "abc", "since": "t", "stages": {"spot checks": ["A", "C"]}})
+        qr.drop_green_items("spot checks", frozenset({"B"}))
+        self.assertEqual(qr.trunk_red()["stages"], {"spot checks": ["A", "C"]})
+        qr.drop_green_items("spot checks", frozenset({"A", "B"}))
+        self.assertEqual(qr.trunk_red()["stages"], {"spot checks": ["C"]})
+        self.assertIn(" TRUNK GREEN spot checks: A pass on ", self.events())
+        qr.drop_green_items("spot checks", frozenset({"C"}))
+        self.assertEqual(qr.trunk_red(), {})
+
     def test_a_fast_lane_lands_on_a_trunk_whose_preflight_is_red(self):
         self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
         self.red_master("lint-bad")
