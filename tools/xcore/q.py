@@ -53,6 +53,7 @@ def configure(runner: Callable | None = None, notes: dict[int, str] | None = Non
 Q_SMALL = 40
 Q_FAILURE_LINES = 25
 Q_TAIL = 12
+Q_MATCHES = 30  # matching lines `q --last -k` lists before the first match's block
 Q_BLOCK = 25
 # Where the first failure of a test or build log starts: a unittest `ERROR:`/`FAIL:` header, a charmc diagnostic,
 # or a Python traceback.
@@ -166,13 +167,19 @@ def cmd_q_last(args: argparse.Namespace) -> int:
         pat = k_pattern(args.k)
     except re.error as e:
         sys.exit(f"x q: bad -k pattern {args.k}: {e}")
-    for n, line in enumerate(lines):
-        if pat.search(line):
-            print(f"-- first match (line {n + 1})")
-            print("\n".join(clip(row) for row in failure_block(lines, n)))
-            return 0
-    print(f"no line matches {args.k}")
-    return 1
+    hits = [n for n, line in enumerate(lines) if pat.search(line)]
+    if not hits:
+        print(f"no line matches {args.k}")
+        return 1
+    if len(hits) > 1:
+        print(f"-- {len(hits)} matching lines")
+        for n in hits[:Q_MATCHES]:
+            print(f"{n + 1}: {shorten(lines[n])}")
+        if len(hits) > Q_MATCHES:
+            print(f"({len(hits) - Q_MATCHES} more)")
+    print(f"-- first match (line {hits[0] + 1})")
+    print("\n".join(clip(row) for row in failure_block(lines, hits[0])))
+    return 0
 
 
 def cmd_q(args: argparse.Namespace) -> int:
