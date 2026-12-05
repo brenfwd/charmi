@@ -436,7 +436,7 @@ class GitFetchTests(GitCase):
         self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
 
     def test_errors_in_a_git_dependency_name_the_package(self):
-        repo = self.make_repo(files={"src/g.charmi": "pub fn triple(x: i32) i32 { x * 3 }\n"})
+        repo = self.make_repo(files={"src/g.charmi": "@no_trap\npub fn triple(x: i32) i32 { x * 3 }\n"})
         self.app_with(repo)
         self.resolve_deps(mode="fetch")
         res, diags = self.compile()
