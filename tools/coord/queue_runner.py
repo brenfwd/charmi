@@ -2348,6 +2348,26 @@ def back_to_pending(train: list[Entry], **changes) -> None:
     del train[:]
 
 
+def refresh_stale_red(worktree: str, steps, train: list[Entry], stage: str, out: str, seen: set[str]) -> str:
+    """A red stage of a batch built on an older trunk: master may have fixed it since (2026-12-05: the batch's spot
+    checks failed on a web test that web-wire-pair had fixed on master hours before; probe, bisect and split would
+    have run the lanes alone again).  Once per trunk tip the batch is merged onto it and only the failing targets
+    run again; the stage to continue at when they are green, else "" (the red stands)."""
+    if stage in ("preflight", "fetch", "push", "conflict") or not fetch_or_log(worktree):
+        return ""
+    tip = rev(worktree, ORIGIN_TRUNK)
+    if tip in seen or git(worktree, "merge-base", "--is-ancestor", ORIGIN_TRUNK, "HEAD").returncode == 0:
+        return ""
+    seen.add(tip)
+    log(f"STALE {stage} red on a batch built before {tip[:9]}: merging the batch again and re-running the failing targets")
+    merge_train(worktree, train)
+    kit = red_kit(worktree, steps, train, stage, out)
+    if not train or kit.rerun is None:
+        return ""
+    ok, _ = kit.rerun()
+    return stage_after(stage) if ok else ""
+
+
 def run_batch(worktree: str, train: list[Entry], steps, pause=time.sleep) -> None:
     """Take the batch on HEAD through its stages until every lane of it has landed or left it.  Nothing here waits
     for a person: a red stage is settled by queue_policy (flake, waived for a red trunk, culprit evicted, batch
@@ -2355,7 +2375,7 @@ def run_batch(worktree: str, train: list[Entry], steps, pause=time.sleep) -> Non
     started = time.time()
     resume_at = ""
     formatted: dict[str, list[str]] = {}  # lane -> files autofmt reformatted on the candidate
-    tried: dict[str, set[str]] = {"fmt": set(), "ratchet": set(), "style": set()}  # trees each auto-fix has run on
+    tried: dict[str, set[str]] = {"fmt": set(), "ratchet": set(), "style": set(), "stale": set()}  # trees each auto-fix has run on; trunk tips a stale red was tried on
     while train:
         if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
             resume_at = ""
@@ -2393,6 +2413,10 @@ def run_batch(worktree: str, train: list[Entry], steps, pause=time.sleep) -> Non
                     resume_at = ""
                     continue
             steps.keep_red_logs(short(worktree))
+            if not landing:
+                resume_at = refresh_stale_red(worktree, steps, train, stage, out, tried["stale"])
+                if resume_at:
+                    continue
             old_integ = rev(worktree, "HEAD")
             action, red, found, kit = settle_red(worktree, steps, train, stage, out, rerun_stage)
         except PriorityJoined:  # the batch holds a priority lane now: every stage again

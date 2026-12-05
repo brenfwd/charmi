@@ -710,6 +710,27 @@ class TrainTest(QueueRepo, unittest.TestCase):
             return real_spot(tests)
         self.steps.spot = spot_then_queue_p
 
+    def test_a_spot_red_that_master_fixed_during_the_gate_is_re_run_on_the_new_master_not_probed(self):
+        self.set_evict(True)
+        self.commit("master", "spotr-A", "x")
+        git(self.main, "push", "-q", "origin", "master")
+        self.add_lanes(("a", "a.txt"), ("b", "b.txt"))
+        real_spot = self.steps.spot
+
+        def spot_while_master_fixes_it(tests):
+            result = real_spot(tests)  # red: the batch was built on the broken master
+            git(self.main, "rm", "-q", "spotr-A")
+            git(self.main, "commit", "-q", "-m", "fix the trunk")
+            git(self.main, "push", "-q", "origin", "master")
+            return result
+        self.steps.spot = spot_while_master_fixes_it
+        self.run_queue(once=True)
+        events = self.events()
+        self.assertIn(" STALE spot checks red on a batch built before ", events)
+        self.assertNotIn(" PROBE ", events)
+        self.assertEqual(self.steps.calls.count("spot"), 1)  # only the failing targets ran again
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "b"], []))
+
     def test_a_green_train_runs_the_smoke_stage_once_between_the_spot_checks_and_the_bootstrap(self):
         self.add_lanes(("a", "a.txt"))
         self.run_queue(once=True)
