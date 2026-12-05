@@ -56,6 +56,15 @@ class World:
 
 
 class ScenarioTest(unittest.TestCase):
+    def test_a_target_missing_on_the_base_is_never_waived(self):
+        # 2026-12-05: the base run said "no test matched" for the batch's own new tests; every item was waived
+        red = Red(2, frozenset({"pkg/web", "const_nested_slice"}), rerun_red=True, base_red=True,
+                  base_items=frozenset({"pkg/web", "const_nested_slice"}), base_unmatched=True)
+        self.assertNotEqual(policy.decide(red), Action.WAIVE)
+        self.assertTrue(policy.names_missing_target("x test: FAILED: no test matched -k const_nested_slice"))
+        self.assertTrue(policy.names_missing_target("x test: no unittest test matched: tests.sqlite"))
+        self.assertFalse(policy.names_missing_target("test result: FAILED. 40 passed; 1 failed"))
+
     def test_a_test_red_on_the_base_is_waived_and_no_lane_is_blamed(self):
         # 2026-11-28: test_overview was red on master; the runner bisected for 90 min and blamed masterci-fix-dd36
         world = World(base={"test_overview"})
@@ -126,7 +135,7 @@ class PropertyTest(unittest.TestCase):
             if policy.decide(red) in Action.BLAMES:
                 self.assertIsNotNone(red.base_red, red)
                 self.assertFalse(red.base_infra, red)
-                self.assertTrue(red.new_items, red)
+                self.assertTrue(red.new_items or red.base_unmatched, red)  # a missing target on the base proves nothing
 
     def test_infrastructure_is_blamed_on_a_lane_only_after_the_base_passed_the_same_stage(self):
         for red in every_red():

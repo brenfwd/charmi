@@ -2217,7 +2217,7 @@ def base_verdict(worktree: str, stage: str, kit: RedKit) -> tuple[bool, str, fro
         log(f"BASE {stage} on {trunk[:9]}: {'red' if red else 'green'} in base-results (no probe)")
         return red, f"base-results {trunk[:9]}: {' '.join(sorted(failing)) or 'green'}", failing
     red, text = kit.probe([])
-    if not policy.is_infra(text):
+    if not policy.is_infra(text) and not policy.names_missing_target(text):
         failing = (kit.items_of(text) or kit.items) if red else frozenset()
         base_results.record(trunk, stage, sorted(failing), checked=sorted(kit.items | failing))
     return red, text, None
@@ -2283,7 +2283,8 @@ def settle_red(worktree: str, steps, train: list[Entry], stage: str, out: str, r
             # a base that is red without naming anything (it does not build) fails everything the candidate fails
             if failing is None:
                 failing = (kit.items_of(text) or kit.items) if base_red else frozenset()
-            return red._replace(base_red=base_red, base_infra=policy.is_infra(text), base_items=failing)
+            return red._replace(base_red=base_red, base_infra=policy.is_infra(text), base_items=failing,
+                                base_unmatched=policy.names_missing_target(text))
         found, how = bisect(worktree, steps, train, stage, out, kit, red.base_items)
         kit = kit._replace(how=how)
         git(worktree, "reset", "-q", "--hard", head)

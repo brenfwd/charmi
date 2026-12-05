@@ -60,6 +60,14 @@ def is_infra(out: str) -> bool:
     return bool(INFRA_MARKERS.search(out))
 
 
+MISSING_TARGET = re.compile(r"no (?:unittest )?test matched")  # `x test` output for a target the tree lacks
+
+
+def names_missing_target(out: str) -> bool:
+    """`out` says a test target matches nothing: on the base, a lane's own new test, so the base's red proves nothing."""
+    return bool(MISSING_TARGET.search(out))
+
+
 class Action:
     RERUN = "rerun"  # run the failing items again on the candidate (the flake filter)
     FLAKE = "flake"  # green when run again: the stage counts as green
@@ -87,6 +95,7 @@ class Red(NamedTuple):
     base_red: bool | None = None  # the items on the base alone: red?  None: not probed yet
     base_infra: bool = False  # ... and that run was an infrastructure failure
     base_items: frozenset = frozenset()  # what failed on the base
+    base_unmatched: bool = False  # the base's run named a target that matches no test there (it does not exist on the base)
     culprit: bool | None = None  # the bisect named a lane?  None: not bisected yet
 
     @property
@@ -108,7 +117,7 @@ def decide(red: Red) -> str:
         return Action.PROBE_BASE
     if red.base_infra:
         return Action.REQUEUE
-    if red.base_red and not red.new_items:
+    if red.base_red and not red.new_items and not red.base_unmatched:  # a missing target is no evidence
         return Action.WAIVE
     if red.lanes <= 1:
         return Action.HOLD
