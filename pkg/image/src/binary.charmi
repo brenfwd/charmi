@@ -1,0 +1,491 @@
+// image.binary: thresholds (Sauvola over integral images, Otsu, fixed) and connected components.
+//
+// A mask is a one-channel `Image(u8)` whose foreground is 255 and background 0.  The thresholds mark the *dark*
+// side (ink on paper) as foreground, ready for `connected_components`; `invert` gives the other polarity.
+
+import core
+import core.Image
+import core.ImageError
+import core.View
+import std.collections.List
+import std.math.float
+import std.mem.Allocator
+import std.testing
+
+/// Foreground in a mask.
+pub const ON: u8 = 255
+
+/// Fills a `List` with `n` copies of `v`, or frees it and fails.
+fn filled(comptime T: type, alloc: Allocator, n: usize, v: T) ImageError!List(T) {
+    comptime assert_free(T)
+    var l = List(T).init(alloc)
+    match l.resize(n, v) {
+        Ok(_) => Ok(l),
+        Err(_) => {
+            l.deinit()
+            Err(ImageError.OutOfMemory)
+        },
+    }
+}
+
+/// Summed-area tables of a gray image: `sum(x0, y0, x1, y1)` of the values and of their squares over any
+/// rectangle in constant time.
+pub const Integral = linear struct {
+    sums: List(f64),
+    squares: List(f64),
+    /// One more than the image's width (the tables have a zero row and column).
+    cols: usize,
+
+    const Self = @This()
+
+    /// The tables of the one-channel `src`.
+    pub fn of(alloc: Allocator, src: View(u8)) ImageError!Integral {
+        if src.channels != core.GRAY { return Err(ImageError.BadChannels) }
+        let cols = (src.width as usize) + 1
+        let n = cols * ((src.height as usize) + 1)
+        var sums = filled(f64, alloc, n, 0.0)?
+        let sq_r = filled(f64, alloc, n, 0.0)
+        var squares = match sq_r {
+            Ok(l) => l,
+            Err(e) => {
+                sums.deinit()
+                return Err(e)
+            },
+        }
+        let s = sums.as_mut_slice()
+        let q = squares.as_mut_slice()
+        for y in 0..(src.height as usize) {
+            let row = src.row(y)
+            var run: f64 = 0.0
+            var run_sq: f64 = 0.0
+            for x in 0..row.len {
+                let v = row[x] as f64
+                run += v
+                run_sq += v * v
+                let above = y *% cols +% x +% 1
+                let here = above +% cols
+                if here < s.len and here < q.len and above < s.len and above < q.len {
+                    s[here] = s[above] + run
+                    q[here] = q[above] + run_sq
+                }
+            }
+        }
+        Ok(Integral { sums: sums, squares: squares, cols: cols })
+    }
+
+    /// The sums of values and of squares over pixels x0..=x1, y0..=y1.
+    pub fn sum(self: &Self, x0: usize, y0: usize, x1: usize, y1: usize) (f64, f64) {
+        let a = y0 *% self.cols +% x0
+        let b = y0 *% self.cols +% x1 +% 1
+        let c = (y1 +% 1) *% self.cols +% x0
+        let d = (y1 +% 1) *% self.cols +% x1 +% 1
+        (
+            corner_sum(self.sums.as_slice(), a, b, c, d),
+            corner_sum(self.squares.as_slice(), a, b, c, d),
+        )
+    }
+
+    pub fn deinit(self: Self) void {
+        let Integral { sums: s, squares: q, cols: _ } = self
+        s.deinit()
+        q.deinit()
+    }
+}
+
+/// t[d] - t[b] - t[c] + t[a] (0 for an index outside `t`).
+fn corner_sum(t: []f64, a: usize, b: usize, c: usize, d: usize) f64 {
+    entry(t, d) - entry(t, b) - entry(t, c) + entry(t, a)
+}
+
+fn entry(t: []f64, i: usize) f64 { if i < t.len { t[i] } else { 0.0 } }
+
+/// Sauvola's local threshold of the gray `src`: pixel p is foreground (dark) when
+/// p <= mean * (1 + k * (stddev / 128 - 1)) over the `window` x `window` box around it (clipped at the
+/// borders).  Typical document values: `window` 15..31 (about the height of a text line), `k` 0.2..0.5.
+pub fn threshold_sauvola(alloc: Allocator, src: View(u8), window: u16, k: f32) ImageError!Image(
+    u8,
+) {
+    if src.channels != core.GRAY { return Err(ImageError.BadChannels) }
+    if window == 0 { return Err(ImageError.BadSize) }
+    let integral = Integral.of(alloc, src)?
+    defer integral.deinit()
+    let out_r = Image(u8).init(alloc, src.width, src.height, core.GRAY)
+    var out = out_r?
+    let half = (window / 2) as usize
+    let w = src.width as usize
+    let h = src.height as usize
+    let kk = k as f64
+    for y in 0..h {
+        let y0 = if y > half { y - half } else { 0 }
+        let y1 = if y + half < h { y + half } else { h - 1 }
+        let row = src.row(y)
+        let dst = out.row_mut(y)
+        for x in 0..w {
+            let x0 = if x > half { x - half } else { 0 }
+            let x1 = if x + half < w { x + half } else { w - 1 }
+            let count = ((u32.try_from(x1 -% x0 +% 1) ?? 1) as f64) *
+                ((u32.try_from(y1 -% y0 +% 1) ?? 1) as f64)
+            let (s, q) = integral.sum(x0, y0, x1, y1)
+            let mean = s / count
+            let variance = q / count - mean * mean
+            let sd = if variance > 0.0 { float.sqrt(variance) } else { 0.0 }
+            let t = mean * (1.0 + kk * (sd / 128.0 - 1.0))
+            if x < row.len and x < dst.len and (row[x] as f64) <= t { dst[x] = ON }
+        }
+    }
+    Ok(out)
+}
+
+/// Otsu's global threshold of the gray `src`: the level that best separates its histogram into two classes
+/// (pixels <= level are the dark class).
+pub fn otsu_level(src: View(u8)) u8 {
+    var hist: [256]u32 = [0u32] ** 256
+    var total: f64 = 0.0
+    for y in 0..(src.height as usize) {
+        for v in src.row(y) {
+            hist[v as usize] +%= 1
+            total += 1.0
+        }
+    }
+    var sum_all: f64 = 0.0
+    for i in 0..hist.len { sum_all += (i as u8 as f64) * (hist[i] as f64) }
+    var best: u8 = 0
+    var best_var: f64 = -1.0
+    var w0: f64 = 0.0
+    var sum0: f64 = 0.0
+    for level in 0..(256 as u16) {
+        let i = level as usize
+        if i < hist.len {
+            w0 += hist[i] as f64
+            sum0 += (level as f64) * (hist[i] as f64)
+        }
+        let w1 = total - w0
+        if w0 > 0.0 and w1 > 0.0 {
+            let m0 = sum0 / w0
+            let m1 = (sum_all - sum0) / w1
+            let between = w0 * w1 * (m0 - m1) * (m0 - m1)
+            if between > best_var {
+                best_var = between
+                best = u8.try_from(level) ?? 255
+            }
+        }
+    }
+    best
+}
+
+/// The mask of the gray `src`'s pixels at or below `level` (the dark side).
+pub fn threshold(alloc: Allocator, src: View(u8), level: u8) ImageError!Image(u8) {
+    if src.channels != core.GRAY { return Err(ImageError.BadChannels) }
+    var out = Image(u8).init(alloc, src.width, src.height, core.GRAY)?
+    for y in 0..(src.height as usize) {
+        let row = src.row(y)
+        let dst = out.row_mut(y)
+        for x in 0..dst.len {
+            if x < row.len and row[x] <= level { dst[x] = ON }
+        }
+    }
+    Ok(out)
+}
+
+/// `threshold` at `otsu_level`.
+pub fn threshold_otsu(alloc: Allocator, src: View(u8)) ImageError!Image(u8) {
+    threshold(alloc, src, otsu_level(src))
+}
+
+/// Swaps a mask's foreground and background in place.
+pub fn invert(mask: &mut Image(u8)) void {
+    let d = mask.data_mut()
+    for i in 0..d.len { d[i] = if d[i] == 0 { ON } else { 0 } }
+}
+
+/// Which neighbours join two foreground pixels into one component.
+pub const Connectivity = enum {
+    /// Left, right, up, down.
+    Four,
+    /// The four, and the diagonals.
+    Eight,
+}
+
+/// One connected component's statistics.
+pub const Component = struct {
+    /// Its label in `Components.labels` (1-based).
+    pub label: u32,
+    /// The bounding box: left, top, width and height in pixels.
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    /// The number of pixels.
+    pub area: u32,
+    /// The mean pixel position.
+    pub cx: f64,
+    pub cy: f64,
+}
+
+/// The components of a mask: a label image (0 for background, 1..=count for the components, in scan order of
+/// their first pixel) and the statistics of each, `stats[label - 1]`.
+pub const Components = linear struct {
+    pub labels: Image(u32),
+    pub stats: List(Component),
+
+    const Self = @This()
+
+    /// The number of components.
+    pub fn count(self: &Self) usize { self.stats.len() }
+
+    /// Component `label`'s statistics (1-based), or `None`.
+    pub fn get(self: &Self, label: u32) ?Component {
+        if label == 0 { return None }
+        let c = self.stats.get((label - 1) as usize)?
+        Some(*c)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Components { labels: l, stats: s } = self
+        l.deinit()
+        s.deinit()
+    }
+}
+
+/// The root of `x` in the union-find forest `parent`, halving paths on the way.
+fn find_root(parent: []mut u32, x: u32) u32 {
+    var i = x
+    var steps: usize = 0
+    while steps < parent.len {
+        let p = parent.get(i as usize) ?? return i
+        if *p == i { return i }
+        let gp = *(parent.get(*p as usize) ?? return *p)
+        let at = i as usize
+        if at < parent.len { parent[at] = gp }
+        i = gp
+        steps += 1
+    }
+    i
+}
+
+/// Joins the sets of `a` and `b` (the smaller root wins, so labels follow scan order).
+fn join(parent: []mut u32, a: u32, b: u32) void {
+    let ra = find_root(parent, a)
+    let rb = find_root(parent, b)
+    if ra == rb { return }
+    let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) }
+    let at = hi as usize
+    if at < parent.len { parent[at] = lo }
+}
+
+/// `lab[i]` when `valid`, else 0 (background).
+fn label_at(lab: []u32, valid: bool, i: usize) u32 {
+    if valid and i < lab.len { lab[i] } else { 0 }
+}
+
+/// The connected components of the nonzero pixels of the one-channel `mask` (two passes over a union-find of
+/// provisional labels).
+pub fn connected_components(
+    alloc: Allocator,
+    mask: View(u8),
+    connectivity: Connectivity,
+) ImageError!Components {
+    if mask.channels != core.GRAY { return Err(ImageError.BadChannels) }
+    var labels = Image(u32).init(alloc, mask.width, mask.height, core.GRAY)?
+    let parent_r = filled(u32, alloc, 1, 0)
+    var parent = match parent_r {
+        Ok(p) => p,
+        Err(e) => {
+            labels.deinit()
+            return Err(e)
+        },
+    }
+    let w = mask.width as usize
+    let h = mask.height as usize
+    let eight = connectivity == Connectivity.Eight
+    var failed = false
+    // Pass 1: provisional labels, equivalences in `parent`.
+    for y in 0..h {
+        let row = mask.row(y)
+        for x in 0..w {
+            if x < row.len and row[x] != 0 {
+                let lab = labels.data()
+                let here = y * w + x
+                let seen = [
+                    label_at(lab, x > 0, here -% 1),
+                    label_at(lab, y > 0, here -% w),
+                    label_at(lab, eight and x > 0 and y > 0, here -% w -% 1),
+                    label_at(lab, eight and y > 0 and x + 1 < w, here -% w +% 1),
+                ]
+                var label: u32 = 0
+                for s in seen {
+                    if s != 0 and (label == 0 or s < label) { label = s }
+                }
+                if label == 0 {
+                    label = u32.try_from(parent.len()) ?? 0
+                    if parent.push(label).is_err() { failed = true }
+                } else {
+                    for s in seen {
+                        if s != 0 { join(parent.as_mut_slice(), label, s) }
+                    }
+                }
+                let _ = labels.set(x, y, 0, label)
+            }
+        }
+    }
+    if failed {
+        labels.deinit()
+        parent.deinit()
+        return Err(ImageError.OutOfMemory)
+    }
+    // Resolve every provisional label to its root, then number the roots 1, 2, ... in scan order.
+    let p = parent.as_mut_slice()
+    var next: u32 = 0
+    var final = filled(u32, alloc, p.len, 0)
+    var compact = match final {
+        Ok(c) => c,
+        Err(e) => {
+            labels.deinit()
+            parent.deinit()
+            return Err(e)
+        },
+    }
+    let cs = compact.as_mut_slice()
+    for i in 1..p.len {
+        let r = find_root(p, u32.try_from(i) ?? 0) as usize
+        if r == i and i < cs.len {
+            next +%= 1
+            cs[i] = next
+        }
+    }
+    for i in 1..p.len {
+        let r = find_root(p, u32.try_from(i) ?? 0) as usize
+        if i < cs.len and r < cs.len { cs[i] = cs[r] }
+    }
+    // Pass 2: final labels and statistics.
+    var stats = List(Component).init(alloc)
+    var sums = List((f64, f64, u16, u16)).init(alloc)  // (sum x, sum y, max x, max y)
+    for n in 1..((next as u64) + 1) {
+        let label = u32.try_from(n) ?? 0
+        let c = Component {
+            label: label,
+            x: 65535,
+            y: 65535,
+            width: 0,
+            height: 0,
+            area: 0,
+            cx: 0.0,
+            cy: 0.0
+        }
+        if stats.push(c).is_err() or sums.push((0.0, 0.0, 0, 0)).is_err() { failed = true }
+    }
+    let st = stats.as_mut_slice()
+    let sm = sums.as_mut_slice()
+    for y in 0..mask.height {
+        let lrow = labels.row_mut(y as usize)
+        for x in 0..mask.width {
+            let xi = x as usize
+            if xi < lrow.len and lrow[xi] != 0 {
+                let id = (lrow[xi] as usize)
+                let label = if id < cs.len { cs[id] } else { 0 }
+                lrow[xi] = label
+                let k = (label as usize) -% 1
+                if k < st.len and k < sm.len {
+                    st[k].area +%= 1
+                    if x < st[k].x { st[k].x = x }
+                    if y < st[k].y { st[k].y = y }
+                    let (sx, sy, mx, my) = sm[k]
+                    sm[k] = (
+                        sx + (x as f64),
+                        sy + (y as f64),
+                        if x > mx { x } else { mx },
+                        if y > my { y } else { my },
+                    )
+                }
+            }
+        }
+    }
+    for k in 0..st.len {
+        if k < sm.len {
+            let (sx, sy, mx, my) = sm[k]
+            let a = st[k].area as f64
+            if a > 0.0 {
+                st[k].cx = sx / a
+                st[k].cy = sy / a
+            }
+            st[k].width = mx -% st[k].x +% 1
+            st[k].height = my -% st[k].y +% 1
+        }
+    }
+    sums.deinit()
+    compact.deinit()
+    parent.deinit()
+    if failed {
+        labels.deinit()
+        stats.deinit()
+        return Err(ImageError.OutOfMemory)
+    }
+    Ok(Components { labels: labels, stats: stats })
+}
+
+/// A gray image from rows of art: '#' is 255, anything else 0.
+fn from_art(alloc: Allocator, rows: [][]u8) ImageError!Image(u8) {
+    let h = u16.try_from(rows.len) ?? 0
+    let w = if rows.len > 0 { u16.try_from(rows[0].len) ?? 0 } else { 0 }
+    var im = Image(u8).init(alloc, w, h, core.GRAY)?
+    for y in 0..rows.len {
+        let r = rows[y]
+        for x in 0..r.len {
+            let ch = r[x]
+            let v: u8 = if ch == 0x23 { 255 } else if ch == 0x35 { 50 } else { 0 }  // '#', '5'
+            let _ = im.set(x, y, 0, v)
+        }
+    }
+    Ok(im)
+}
+
+test "otsu and fixed threshold" (alloc: Allocator) {
+    var im = from_art(alloc, &["##5", "5##", "#55"])?
+    defer im.deinit()
+    let level = otsu_level(im.view())
+    testing.expect(level >= 50 and level < 255)?
+    var m = threshold_otsu(alloc, im.view())?
+    defer m.deinit()
+    testing.expect(m.data() == [0u8, 0, 255, 255, 0, 0, 0, 255, 255])?
+    invert(&mut m)
+    testing.expect(m.at(0, 0, 0) == 255 and m.at(2, 0, 0) == 0)?
+}
+
+test "sauvola finds dark text under a brightness gradient" (alloc: Allocator) {
+    // Paper brightening left to right (100 -> 240) with a dark stroke at x = 5 and x = 14 (paper - 60).
+    var im = Image(u8).init(alloc, 20, 9, core.GRAY)?
+    defer im.deinit()
+    for y in 0..(9 as usize) {
+        for x in 0..(20 as u8) {
+            let paper = 100 + 7 * x
+            let _ = im.set(x as usize, y, 0, if x == 5 or x == 14 { paper - 60 } else { paper })
+        }
+    }
+    var m = threshold_sauvola(alloc, im.view(), 7, 0.2)?
+    defer m.deinit()
+    var on: usize = 0
+    for v in m.data() {
+        if v == ON { on +%= 1 }
+    }
+    testing.expect(m.at(5, 4, 0) == ON and m.at(14, 4, 0) == ON and on == 18)?
+}
+
+test "connected components with 4 and 8 neighbours" (alloc: Allocator) {
+    var m = from_art(alloc, &["##..#", "#...#", "..#..", "...##"])?
+    defer m.deinit()
+    var c4 = connected_components(alloc, m.view(), Connectivity.Four)?
+    defer c4.deinit()
+    testing.expect(c4.count() == 4)?
+    let a = testing.expect_some(Component, c4.get(1))?
+    testing.expect(a.area == 3 and a.x == 0 and a.y == 0 and a.width == 2 and a.height == 2)?
+    let b = testing.expect_some(Component, c4.get(2))?
+    testing.expect(b.x == 4 and b.height == 2 and b.cy == 0.5)?
+    testing.expect(
+        c4.labels.at(2, 2, 0) == 3 and c4.labels.at(4, 3, 0) == 4 and c4.labels.at(1, 1, 0) == 0,
+    )?
+    var c8 = connected_components(alloc, m.view(), Connectivity.Eight)?
+    defer c8.deinit()
+    testing.expect(c8.count() == 3)?
+    let joined = testing.expect_some(Component, c8.get(3))?
+    testing.expect(joined.area == 3 and joined.x == 2 and joined.width == 3 and joined.height == 2)?
+}
