@@ -283,6 +283,26 @@ class Cases:
         ok = subprocess.run(["python3", VCS_PY, "-C", path, "is-ancestor", self.base, "HEAD"])
         self.assertEqual(ok.returncode, 0)
 
+    def test_workspace_remove_refuses_unsaved_work(self) -> None:
+        path = os.path.join(self.tmp, "lane")
+        vcs.worktree_add(path, "lane", self.trunk, self.main)
+        write(path, "new.txt", "unsnapshotted\n")  # no jj command ran in the workspace since
+        with self.assertRaises(vcs.VcsError) as cm:
+            vcs.workspace_remove("lane", self.main)
+        self.assertIn("--force", str(cm.exception))
+        self.assertTrue(os.path.isdir(path))
+        vcs.workspace_remove("lane", self.main, force=True)
+        self.assertFalse(os.path.exists(path))
+
+    def test_workspace_remove_after_push(self) -> None:
+        path = self.lane()
+        write(path, "new.txt", "work\n")
+        vcs.commit("lane work", cwd=path)
+        vcs.push("lane", cwd=path)
+        vcs.workspace_remove("lane", self.main)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(vcs.show("lane", "new.txt", self.main), "work\n")  # kept on the branch
+
 
 class GitTests(Cases, unittest.TestCase):
     MODE = "git"
