@@ -15,8 +15,7 @@ fn sum(xs: []u32) u64 {
     s
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     var data: [100]u32 = [0u32] ** 100
     for (i, x) in (&mut data).enumerate() { *x = i.truncate(u32) +% 1 }
@@ -50,11 +49,14 @@ $ charmi run 27-threads.charmi
   `select` beside the work's channel. `fiber.scope` is the same for fibers.
 - `thread.Scope` is the lower level: `scope.spawn(stack_size, closure)` returns a linear handle you `join`, and a
   closure that cannot start comes back in the error.
-- A loop over a slice needs no scope by hand: `thread.Pool.init(alloc)` (one thread per core) runs
+- A loop over a slice needs no scope by hand: `defer let pool = thread.Pool.init(alloc)` (one thread per core,
+  started once and parked between calls) runs
   `pool.for_each_mut(&mut chunks, fn (c) { c.tick() })`, `pool.for_each(xs, f)`, `pool.chunks(xs, 64, f)`,
   `pool.parallel_for(n, fn |&total| (i) { .. })` and `let lights = pool.map(xs, fn (c) { c.light() })?` (a `List`,
   in order).  An idle thread steals work from a busy one, and the closure borrows as a scope's threads do;
   `thread.par_map(alloc, xs, f)` and friends are the one-call forms (tests/run/thread_pool_loops.charmi).
+  `pool.scope(fn |&world| (s) { for shard in world.shards() { s.spawn(fn |shard| () { tick(shard) }) } })` is
+  `thread.scope` on the parked workers: no thread is created per scope, so a game tick can fan out every phase.
 - Collections cross threads as their elements do: a `Map`, `List`, `Set` or `Deque` is `Sync` when its keys and
   elements are, so pool tasks read one shared map directly, and change disjoint parts of one through the pool
   (tests/run/sync_collections.charmi):

@@ -29,8 +29,7 @@ fn total(xs: []u32) u32 {
     t
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let alloc = env.allocator()
 

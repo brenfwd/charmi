@@ -50,6 +50,7 @@ import tools.testrun_fuzz.auto_corpus_dir
 import tools.testrun_fuzz.build_fuzz_env_words
 import tools.testrun_fuzz.fuzz_timeout
 import tools.testrun_fuzz.isolate_child
+import tools.testrun_fuzz.package_root_of
 import tools.testrun_fuzz.push_kv_hex
 import tools.testrun_select.Selected
 import tools.testrun_select.Target
@@ -69,6 +70,8 @@ pub const TargetScope = enum { File, Package, Std }
 /// the caller (`[v_from, v_to)`, `[o_from, o_to)`, `[e_from, e_to)`).
 pub const TestResult = struct {
     pub passed: bool,
+    /// The test ended with `testing.skip(reason)`: not passed, not failed; the reason is `v_from..v_to`.
+    pub skipped: bool,
     pub v_from: usize,
     pub v_to: usize,
     pub o_from: usize,
@@ -80,7 +83,16 @@ pub const TestResult = struct {
 /// A result with nothing recorded yet (`verdict`, `stdout`, `stderr` are
 /// the ranges `v_from..v_to`, ... of the text its caller appends to).
 pub fn new_result(passed: bool) TestResult {
-    TestResult { passed: passed, v_from: 0, v_to: 0, o_from: 0, o_to: 0, e_from: 0, e_to: 0 }
+    TestResult {
+        passed: passed,
+        skipped: false,
+        v_from: 0,
+        v_to: 0,
+        o_from: 0,
+        o_to: 0,
+        e_from: 0,
+        e_to: 0
+    }
 }
 
 pub fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
@@ -142,10 +154,13 @@ pub fn write_summary(
     any_run: bool,
     passed: u64,
     failed: u64,
+    skipped: u64,
     filtered: u64,
 ) Abort!void {
     if any_run { add(out, "\n")? }
-    if passed == 0 and failed == 0 and filtered == 0 { add(out, "no tests found\n")? }
+    if passed == 0 and failed == 0 and skipped == 0 and filtered == 0 {
+        add(out, "no tests found\n")?
+    }
     add(out, "test result: ")?
     add(out, if failed > 0 { "FAILED" } else { "ok" })?
     add(out, ". ")?
@@ -153,6 +168,10 @@ pub fn write_summary(
     add(out, " passed; ")?
     add_dec(out, failed)?
     add(out, " failed; ")?
+    if skipped > 0 {
+        add_dec(out, skipped)?
+        add(out, " skipped; ")?
+    }
     add_dec(out, filtered)?
     add(out, " filtered out\n")
 }
@@ -236,6 +255,24 @@ fn all_digits(s: []u8) bool {
 /// The verdict text of one test process appended to `text`; true
 /// if it passed (exit 0 after an `ok` record).  `status` is negative for
 /// a signal.
+/// The reason of a `skip REASON` verdict record (`testing.skip`), else None.
+fn skip_reason_of(record: []u8) ?[]u8 {
+    var rec = record
+    if mem.ends_with(rec, "\n") { rec = rec.slice(0, rec.len -% 1) ?? rec }
+    if not mem.starts_with(rec, "skip ") { return None }
+    rec.slice(5, rec.len)
+}
+
+// Sets `r` from the verdict record: a skip (`testing.skip`) with its reason, else the pass or failure.
+fn record_verdict(r: &mut TestResult, status: i64, record: []u8, text: &mut List(u8)) Abort!void {
+    if skip_reason_of(record) is Some(why) {
+        r.skipped = true
+        return add(text, why)
+    }
+    r.passed = verdict_of(status, record, text)?
+    Ok()
+}
+
 pub fn verdict_of(status: i64, record: []u8, text: &mut List(u8)) Abort!bool {
     var rec = record
     if mem.ends_with(rec, "\n") { rec = rec.slice(0, rec.len -% 1) ?? rec }
@@ -525,7 +562,7 @@ pub fn run_one_in(
         } else {
             defer var verdict = text.init_like()
             benchrun.split_record(rec.as_slice(), &mut verdict, samples)?
-            r.passed = verdict_of(status, verdict.as_slice(), text)?
+            record_verdict(&mut r, status, verdict.as_slice(), text)?
         }
         r.v_to = text.len()
     }
@@ -634,7 +671,57 @@ pub fn report_diagnostics(
 pub fn write_failures(out: &mut List(u8), text: []u8, failures: []Failure) Abort!void {
     for f in failures {
         let r = f.r
+        if r.skipped { continue }
         write_failure(out, text.slice(f.l_from, f.l_to) ?? "", &r, text)?
+    }
+    Ok()
+}
+
+// `test LABEL ... ok|FAILED|SKIPPED (reason)`; the label is `text[l_from..l_to]`.
+fn add_result_line(
+    out: &mut List(u8),
+    text: []u8,
+    l_from: usize,
+    l_to: usize,
+    r: &TestResult,
+) Abort!void {
+    add(out, "test ")?
+    add(out, text.slice(l_from, l_to) ?? "")?
+    if r.skipped {
+        add(out, " ... SKIPPED (")?
+        add(out, text.slice(r.v_from, r.v_to) ?? "")?
+        return add(out, ")\n")
+    }
+    add(out, if r.passed { " ... ok\n" } else { " ... FAILED\n" })
+}
+
+/// Whether `results` (failures and skips) holds a real failure.
+fn has_failure(results: []Failure) bool {
+    for f in results {
+        if not f.r.skipped { return true }
+    }
+    false
+}
+
+fn count_skipped(results: []Failure) u64 {
+    var n: u64 = 0
+    for f in results {
+        if f.r.skipped { n +%= 1 }
+    }
+    n
+}
+
+/// The skipped tests, each with its reason (`results` holds failures and skips).
+fn write_skips(out: &mut List(u8), text: []u8, results: []Failure) Abort!void {
+    if count_skipped(results) == 0 { return Ok() }
+    add(out, "\nskipped:\n")?
+    for f in results {
+        if not f.r.skipped { continue }
+        add(out, "    ")?
+        add(out, text.slice(f.l_from, f.l_to) ?? "")?
+        add(out, ": ")?
+        add(out, text.slice(f.r.v_from, f.r.v_to) ?? "")?
+        add(out, "\n")?
     }
     Ok()
 }
@@ -648,8 +735,10 @@ pub fn write_report(
     filtered: u64,
 ) Abort!void {
     write_failures(out, text, failures)?
-    let nf = failures.len as u64
-    write_summary(out, ran > 0, (ran as u64) -% nf, nf, filtered)
+    write_skips(out, text, failures)?
+    let ns = count_skipped(failures)
+    let nf = (failures.len as u64) -% ns
+    write_summary(out, ran > 0, (ran as u64) -% nf -% ns, nf, ns, filtered)
 }
 
 // Prints what was produced so far to the standard streams when `args.live`.
@@ -848,7 +937,7 @@ pub fn run_selected(
     say_run_seeds(env, args, stdout, stderr)?
     var p: usize = 0
     while p < order.len() {
-        if args.fail_fast and failures.len() > 0 { break }
+        if args.fail_fast and has_failure(failures.as_slice()) { break }
         let k = *order.get(p)?
         let te = *tests.get(k)?
         let module = ds.get_text(te.module)
@@ -872,12 +961,10 @@ pub fn run_selected(
             p += 1
             continue
         }
-        add(stdout, "test ")?
-        add(stdout, text.as_slice().slice(l_from, l_to) ?? "")?
-        add(stdout, if r.passed { " ... ok\n" } else { " ... FAILED\n" })?
+        add_result_line(stdout, text.as_slice(), l_from, l_to, &r)?
         flush_live(env, args, stdout, stderr)
         if not r.passed {
-            if args.sim is Some(seed) { say_replay(args, seed, name, stdout)? }
+            if args.sim is Some(seed) and not r.skipped { say_replay(args, seed, name, stdout)? }
             failures.push(Failure { l_from: l_from, l_to: l_to, r: r })?
         }
         p += 1
@@ -900,7 +987,7 @@ pub fn run_selected(
         }
     }
     flush_live(env, args, stdout, stderr)
-    Ok(if failures.len() > 0 { 1 } else { 0 })
+    Ok(if has_failure(failures.as_slice()) { 1 } else { 0 })
 }
 
 // `{"type":"test","name":"module: \"name\"","result":"ok"|"failed","time":0.012}`, a failed
@@ -917,7 +1004,13 @@ fn test_event(
     events.put_string(text.slice(l_from, l_to) ?? "", o)?
     add(
         o,
-        if r.passed { ",\"result\":\"ok\",\"time\":" } else { ",\"result\":\"failed\",\"time\":" },
+        if r.passed {
+            ",\"result\":\"ok\",\"time\":"
+        } else if r.skipped {
+            ",\"result\":\"skipped\",\"time\":"
+        } else {
+            ",\"result\":\"failed\",\"time\":"
+        },
     )?
     let us = u64.try_from(ns / 1000) ?? 0
     add_dec(o, us / 1000000)?
@@ -928,7 +1021,10 @@ fn test_event(
         add_dec(o, (frac / scale) % 10)?
         scale = scale / 10
     }
-    if not r.passed {
+    if r.skipped {
+        add(o, ",\"reason\":")?
+        events.put_string(text.slice(r.v_from, r.v_to) ?? "", o)?
+    } else if not r.passed {
         add(o, ",\"stdout\":")?
         events.put_string(text.slice(r.o_from, r.o_to) ?? "", o)?
         add(o, ",\"stderr\":")?
@@ -1066,6 +1162,40 @@ pub fn test_target(
     r
 }
 
+// Whether `--emit-llvm` is on; `out` then holds the file to write: `--emit-llvm-path`, else `STEM.ll`.
+fn emit_ll_name(args: &TestArgs, path: []u8, out: &mut List(u8)) Abort!bool {
+    if not args.emit_llvm { return Ok(false) }
+    match args.emit_llvm_path {
+        Some(p) => add(out, p)?,
+        None => {
+            add(out, file_stem(path))?
+            add(out, ".ll")?
+        },
+    }
+    Ok(true)
+}
+
+// Whether the fuzz corpus directory is chosen by default (not set by a flag or the environment); `out` holds it.
+fn wants_auto_corpus(
+    env: &Env,
+    t: &Target,
+    path: []u8,
+    args: &TestArgs,
+    out: &mut List(u8),
+) Abort!bool {
+    if env.vars().get("CHARMI_FUZZ_CORPUS").is_some() or
+        env.vars().get("CHARMI_FUZZ_SAVE") == Some("0") {
+        return Ok(false)
+    }
+    auto_corpus_dir(env, t, path, args.fuzz, out)
+}
+
+// Whether `t` is a file inside a package; then `out` holds the package root.
+fn file_package_root(env: &Env, t: &Target, path: []u8, out: &mut List(u8)) Abort!bool {
+    if not (t.scope is TargetScope.File) { return Ok(false) }
+    package_root_of(env, path, out)
+}
+
 fn test_in_tmp(
     env: &Env,
     args: &TestArgs,
@@ -1080,25 +1210,17 @@ fn test_in_tmp(
     counts: &mut [counters.COUNTERS]u32,
 ) Abort!u8 {
     errdefer var emit_buf = List(u8).init(alloc)
-    var emit: ?[]u8 = None
-    if args.emit_llvm {
-        match args.emit_llvm_path {
-            Some(p) => { emit = Some(p) },
-            None => {
-                add(&mut emit_buf, file_stem(path))?
-                add(&mut emit_buf, ".ll")?
-                emit = Some(emit_buf.as_slice())
-            },
-        }
-    }
+    let emit_on = emit_ll_name(args, path, &mut emit_buf)?
+    let emit: ?[]u8 = if emit_on { Some(emit_buf.as_slice()) } else { None }
     defer var corpus_buf = List(u8).init(alloc)
     var eff_args = *args
-    if eff_args.fuzz_corpus.is_none() and
-        env.vars().get("CHARMI_FUZZ_CORPUS").is_none() and
-        env.vars().get("CHARMI_FUZZ_SAVE") != Some("0") {
-        let on = auto_corpus_dir(env, t, path, args.fuzz, &mut corpus_buf)?
-        if on { eff_args.fuzz_corpus = Some(corpus_buf.as_slice()) }
-    }
+    let corpus_on = eff_args.fuzz_corpus.is_none() and
+        wants_auto_corpus(env, t, path, args, &mut corpus_buf)?
+    if corpus_on { eff_args.fuzz_corpus = Some(corpus_buf.as_slice()) }
+    // A file inside a package runs its tests in the package root, as the package's tests do.
+    defer var root_buf = List(u8).init(alloc)
+    let in_root = eff_args.cwd.is_none() and file_package_root(env, t, path, &mut root_buf)?
+    if in_root { eff_args.cwd = Some(root_buf.as_slice()) }
     var opts = test_options(&eff_args, t)
     opts.test_files = files
     opts.output = Some(exe)

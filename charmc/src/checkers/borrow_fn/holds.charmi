@@ -154,12 +154,14 @@ fn reaches_open(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
 }
 
 /// A place of type `ty` may own memory a derived reference points to
-/// without the checker knowing its type (a `&mut` or a raw pointer).
+/// without the checker knowing its type (a `&mut` or a raw pointer of its
+/// own).  Raw memory behind a shared reference is that referent's: a value
+/// read from it holds the reference's loan, not one of the place.
 fn may_own(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
     if k.memos.owns.get(&ty) is Some(r) {
         return Ok(*r)
     }
-    let r = borrow.reaches_mut_ref(ts, ty)? or reaches_raw(k, ts, ty)?
+    let r = borrow.reaches_mut_ref(ts, ty)? or borrow.reaches_owned_raw(ts, ty)?
     k.memos.put_ty(0, ty, r)?
     Ok(r)
 }
@@ -217,7 +219,7 @@ fn any_compatible(k: &mut Fc, ts: &mut Types, res: types.Elems, memory: TypeId) 
 fn may_reach_owned(k: &mut Fc, ts: &mut Types, res: types.Elems, pty: TypeId) Abort!bool {
     if not only_sealed(k, ts, res) or
         borrow.reaches_mut_ref(ts, pty)? or
-        reaches_open(k, ts, pty)? {
+        borrow.reaches_owned_open_raw(ts, pty)? {
         return Ok(true)
     }
     holds_allocator_object(k, ts, res, pty)
@@ -1564,7 +1566,7 @@ fn call_stores_in(
                 continue
             }
             let lty = ptype(k, c, ts, loan(k, lid)?.place)?
-            if point_into(k, ts, aty, lty, true, false)? or reaches_raw(k, ts, lty)? {
+            if can_be_given(ts, aty, lty)? {
                 s.stored.push(lid)?
             } else if opaque_fits(
                 k,
@@ -1640,6 +1642,36 @@ fn call_stores_in(
         for sl in s.stored.as_slice() { add_hold(h, holder(ap.local), sl)? }
     }
     Ok()
+}
+
+// A call can store a loan of a place of type `lty` in an argument of type `aty` only if what the argument
+// gives the callee to write has a reference field (inline or in memory it owns, a list's elements) that can point
+// into the place: into the place itself or into raw memory the place owns, not one behind a shared reference,
+// slice or view, which is that reference's referent's.  So `fn f(e: &mut Entity, kit: &mut Kit)` with a `Kit` of
+// plain values and lists stores nothing of `e` in `kit`.
+fn can_be_given(ts: &mut Types, aty: TypeId, lty: TypeId) Abort!bool {
+    defer var refs = List(TypeId).init(ts.alloc)
+    // The argument's own reference points at the slot the callee writes, not at memory a store keeps.
+    let slot = match ts.kind(aty) {
+        Ty.Ref(p) => p.to,
+        _ => aty,
+    }
+    borrow.held_ref_pointees(ts, slot, &mut refs)?
+    if refs.len() == 0 { return Ok(false) }
+    for pt in refs.as_slice() {
+        if borrow.has_component_of(ts, lty, pt)? or borrow.encloses(ts, pt, lty)? {
+            return Ok(true)
+        }
+    }
+    defer var memory = List(TypeId).init(ts.alloc)
+    borrow.owned_raw_pointees(ts, lty, &mut memory)?
+    // Heap memory is never inside a bigger object, so only a reference to a part of it counts (no `encloses`).
+    for pt in refs.as_slice() {
+        for mt in memory.as_slice() {
+            if borrow.has_component_of(ts, mt, pt)? { return Ok(true) }
+        }
+    }
+    Ok(false)
 }
 
 // `tl`, a loan the argument holds, is memory the callee can write through it: one its type `aty` can point into.

@@ -33,8 +33,7 @@ const PUBLIC_PEM =
     \\BR3PwPVNaxb/DYFO+QIDAQAB
     \\-----END PUBLIC KEY-----
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
 
     // Randomness is a capability. Its values vary, so the program prints only what is predictable.

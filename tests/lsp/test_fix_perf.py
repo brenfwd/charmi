@@ -150,6 +150,19 @@ class FixPerfTest(unittest.TestCase):
         self.assertNotIn("charmi fix: compiler fixes (", r.stderr)
         self.assertGreaterEqual(s["rewrites"], CLEAN, r.stderr)
 
+    def test_a_nested_module_main_does_not_reach_gets_its_compiler_fix(self):
+        # The probe analysis reaches src/gen/leak.charmi; its L0001 fix needs it as the document, so it is
+        # diagnosed and fixed, not missed.
+        leak = self.write(
+            "src/gen/leak.charmi",
+            "const Tok = linear struct { id: u32, pub fn deinit(self: Self) void { let Tok { id: _ } = self } }\n"
+            "pub fn use_tok() void {\n    let t = Tok { id: 1 }\n}\n",
+        )
+        r = self.fix("--allow-dirty")
+        self.assertEqual(stats(r.stderr)["analyses"], 2, r.stderr)
+        with open(leak) as f:
+            self.assertIn("defer t.deinit()", f.read())
+
 
 if __name__ == "__main__":
     unittest.main()

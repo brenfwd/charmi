@@ -93,7 +93,7 @@ Line counts for the port are measured in lane std-web-port (agentio's own reposi
 | `web.spa(DIST)` | the catch-all route serving an `@embed_dir` as a single-page app (put it last) |
 | `web.spa_with(DIST, opts)`, `web.SpaOptions` | the index page, the API prefix (`api/`), the assets dir (`assets/`), client injection, a manifest |
 | `web.pwa(DIST, manifest)` | `spa` plus `/manifest.webmanifest` and a generated `/sw.js` |
-| `web.Manifest.named(n).short(..).describe(..).colors(theme, bg).shown(..).starts_at(..).icon(..)` | the manifest, built at compile time |
+| `web.Manifest.named(n).short_name(..).description(..).theme_color(..).background_color(..).display(..).start_url(..).icon(..)` | the manifest, built at compile time |
 | `web.Icon.png(path, px)`, `.maskable(path, px)`, `.svg(path)` | icons; a path not in the tree is a compile error at the call |
 | `web.build_id(DIST)` | 16 hex digits over the tree's paths and sha256s |
 | `web.Live(T).init(alloc, DIST)`, `.init_with(alloc, ?Dir, LiveOptions)` | a typed live channel |

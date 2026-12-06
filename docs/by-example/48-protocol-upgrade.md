@@ -24,8 +24,7 @@ const PROTO = wire.Protocol {
 }
 const Binary = pipe.Stack(struct { pub framing: pipe.Framed(PROTO, FRAME) })
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let alloc = env.allocator()
 

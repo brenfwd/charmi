@@ -160,7 +160,7 @@ class FakeSteps:
         red = self.spot_red_names()
         return not red, "$ ./x test std.x\nx test: std passed\n" + self.spot_red_output(red)
 
-    def smoke(self, checks=None):  # red while a file `smoke-bad` is in the tree, naming the check it breaks
+    def smoke(self, checks=None, heavy=True):  # red while a file `smoke-bad` is in the tree, naming the check it breaks
         self.calls.append("smoke" if checks is None else "smoke-probe")
         if checks is not None:
             self.smoke_probes.append(checks)
@@ -840,6 +840,71 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.run_queue(once=True)
         self.assertEqual((self.lanes("needs-author"), self.lanes("landed"), self.lanes("train")), (["a"], [], []))
         self.assertNotIn("lint-bad", self.master_files())
+
+    def test_a_tip_pushed_during_the_batch_runs_every_stage_after_an_eviction(self):
+        # QueueLife_moved-tip.cfg: b is evicted at the bootstrap after a pushed a2 (red at the spot checks); the
+        # batch merged again at a2 must not resume at the bootstrap, which would land a2 untested.
+        self.set_evict(True)
+        self.commit("a", "a.txt", "x")
+        self.commit("b", "gate-bad", "x")
+        self.add("a")
+        self.add("b")
+        archive = self.steps.archive_eviction
+
+        def push_a2_then_archive(lane):  # the author pushes after the probes named b, before the batch is merged again
+            if lane == "b":
+                self.commit("a", "spot-bad", "x", branch_from="origin/a")
+            return archive(lane)
+
+        self.steps.archive_eviction = push_a2_then_archive
+        self.run_queue(once=True)
+        self.assertNotIn("spot-bad", self.master_files())  # landed untested before the fix
+        self.assertIn(" MOVED a during the batch: every stage runs again", self.events())
+        self.assertEqual(sorted(self.lanes("needs-author")), ["a", "b"])
+
+    def test_a_restart_between_the_push_and_the_record_keeps_the_lanes_merges(self):
+        # QueueLife_crash-record.cfg: the runner stops after the trunk push; the next one records the lanes landed
+        # with their merges (master-ci's revert finds them), not "already on master" nor batched again.
+        self.set_evict(True)
+        for lane in ("a", "b"):
+            self.commit(lane, f"{lane}.txt", "x")
+            self.add(lane)
+
+        class Stopped(Exception):
+            pass
+
+        def stop():
+            raise Stopped()
+
+        self.steps.kick_master_ci = stop
+        with self.assertRaises(Stopped):
+            self.run_queue(once=True)
+        self.assertEqual(self.lanes("train"), ["a", "b"])
+        del self.steps.kick_master_ci
+        self.steps.calls.clear()
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a", "b"])
+        self.assertNotIn("bootstrap", self.steps.calls)  # no batch gate again
+        merges = git(self.main, "rev-list", "--first-parent", "--merges", "origin/master").split()
+        for entry in qr.entries("landed"):
+            with open(entry.path, encoding="utf-8") as f:
+                self.assertIn(json.load(f)["merge"], merges)
+
+    def test_a_stale_listing_does_not_release_a_lane_held_again_at_its_new_tip(self):
+        # QueueLife_release-listed.cfg: two release_moved callers list the held lane; one releases it, the batch holds
+        # it again at the new tip, and the other's stale Entry must not release it a second time.
+        self.commit("a", "a.txt", "x")
+        self.add("a")
+        qr.hold_for_author(qr.pending()[0], "CONFLICT", "x", self.worktree, tip=git(self.main, "rev-parse", "origin/a"))
+        stale = qr.needing_author()
+        self.commit("a", "a2.txt", "x", branch_from="origin/a")
+        qr.fetch_or_log(self.worktree)
+        qr.release_moved(self.worktree)
+        self.assertEqual(self.lanes("pending"), ["a"])
+        qr.hold_for_author(qr.pending()[0], "CONFLICT", "x", self.worktree, tip=git(self.main, "rev-parse", "origin/a"))
+        with mock.patch.object(qr, "needing_author", lambda: stale):
+            qr.release_moved(self.worktree)
+        self.assertEqual(self.lanes("needs-author"), ["a"])
 
     def test_a_red_train_waits_with_no_deadline_and_lands_nothing(self):
         self.commit("a", "lint-bad", "x")
@@ -1649,6 +1714,42 @@ class FormattableTests(unittest.TestCase):
         paths = ["std/json.charmi", "charmc/src/cli.charmi", "editors/vscode/test/grammar/spec/3.5-interfaces.charmi",
                  "std/README.md", "stdx/a.charmi"]
         self.assertEqual(qr.formattable(paths), ["std/json.charmi", "charmc/src/cli.charmi"])
+
+
+class FixDriftCompilerTest(unittest.TestCase):
+    def run_fix_drift(self, build_ok: bool, argvs: list | None = None) -> list[str]:
+        steps = qr.Steps(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, steps.worktree, True)
+        os.makedirs(os.path.join(steps.worktree, "std"))
+        with open(os.path.join(steps.worktree, "std", "a.charmi"), "w", encoding="utf-8") as f:
+            f.write("")
+        names: list[str] = []
+
+        def fake_sh(name, *argv, **kw):
+            names.append(name)
+            if argvs is not None:
+                argvs.append(argv)
+            if name == "fmt-compiler-build":
+                return build_ok, "build"
+            return True, "/head/charmc\n"
+
+        with mock.patch.object(steps, "sh", fake_sh), mock.patch.object(steps, "regen", lambda: (True, "")), \
+                mock.patch.object(qr, "git", lambda *a, **k: mock.Mock(stdout="")):
+            steps.fix_drift(["std/a.charmi"])
+        return names
+
+    def test_builds_heads_compiler_before_naming_it_and_formatting(self):
+        self.assertEqual(self.run_fix_drift(True), ["fmt-compiler-build", "fmt-compiler", "fmt"])
+
+    def test_build_does_not_need_uv_on_path(self):
+        argvs: list = []
+        self.run_fix_drift(True, argvs)
+        build = [a for a in argvs[0] if not a.endswith("charmc-slot")]
+        self.assertEqual(build[0], sys.executable)
+        self.assertNotIn("uv", build)
+
+    def test_a_failed_build_never_falls_back_to_a_stale_dev_compiler(self):
+        self.assertEqual(self.run_fix_drift(False), ["fmt-compiler-build"])
 
 
 if __name__ == "__main__":
@@ -2512,6 +2613,30 @@ class FastPathTest(QueueRepo, unittest.TestCase):
         self.assertIn(" RECLASSIFIED g gated ", self.events())
         self.assertEqual(qr.pending()[0].lane_path, qr.GATED)
 
+    def test_a_restart_between_the_fast_push_and_the_record_keeps_the_merge(self):
+        # QueueLife_crash-record.cfg on the fast path: the merge is recorded, not "already on master"
+        self.commit("f", "docs.txt", "docs\n")
+        self.add("f")
+
+        class Stopped(Exception):
+            pass
+
+        real_git = fast_lane.git
+
+        def git_stopping_after_the_trunk_push(worktree, *argv):
+            done = real_git(worktree, *argv)
+            if argv[:1] == ("push",) and argv[-1] == f"HEAD:{qr.TRUNK}":
+                raise Stopped()
+            return done
+
+        with mock.patch.object(fast_lane, "git", git_stopping_after_the_trunk_push), self.assertRaises(Stopped):
+            self.run_queue(once=True)
+        self.assertEqual(self.lanes("pending"), ["f"])
+        self.run_queue(once=True)
+        merge = git(self.main, "rev-parse", "origin/master")
+        self.assertIn(f" LANDED f at {merge[:9]} (pushed before a restart)", self.events())
+        self.assertIsNotNone(fast_lane.landed_by_merge(self.worktree, merge))
+
 
 class GatedBatchTest(QueueRepo, unittest.TestCase):
     """The gated path with the hybrid model's rules: clashing lanes wait for the next batch, a lane that conflicts
@@ -2850,35 +2975,18 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
 
 
 class IsolatedEnvTests(unittest.TestCase):
-    """A stage sees only its worktree's artifacts: no inherited CHARMC, and the worktree's vendored view."""
+    """A stage sees only its worktree's artifacts: no inherited CHARMC."""
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d)
         os.makedirs(os.path.join(self.d, "tools"))
 
-    def env(self, script: str | None):
-        if script is not None:
-            with open(os.path.join(self.d, "tools", "vendored_view.py"), "w", encoding="utf-8") as f:
-                f.write(script)
+    def env(self):
         with mock.patch.dict(os.environ, {"CHARMC": "/other/tree/charmc", "CHARMI_LLVM_LIBC_CACHE": "/stale/view"}):
             return qr.Steps(self.d).isolated_env()
 
-    def test_a_tree_without_the_view_still_drops_another_trees_compiler(self):
-        env = self.env(None)
+    def test_another_trees_compiler_and_cache_are_dropped(self):
+        env = self.env()
         self.assertNotIn("CHARMC", env)
         self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
-
-    def test_the_view_script_names_the_cache_variables(self):
-        script = ("import sys\nprint('CHARMI_LLVM_LIBC_CACHE=' + sys.argv[1])\n"
-                  "print('CHARMI_VENDORED_SHARED_CACHE=/shared')\n")
-        env = self.env(script)
-        self.assertEqual(env["CHARMI_LLVM_LIBC_CACHE"], os.path.join(self.d, "build", qr.VENDORED_VIEW_DIR))
-        self.assertEqual(env["CHARMI_VENDORED_SHARED_CACHE"], "/shared")
-        self.assertNotIn("CHARMC", env)
-
-    def test_a_failing_view_script_is_noted_and_the_stage_runs_without_it(self):
-        with mock.patch.object(qr, "log") as log:
-            env = self.env("raise SystemExit('boom')\n")
-        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
-        self.assertIn("vendored view", log.call_args[0][0])

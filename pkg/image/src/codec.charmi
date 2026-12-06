@@ -6,6 +6,7 @@ import core.Image
 import core.View
 import jpeg
 import png
+import std.collections.List
 import std.mem
 import std.mem.Allocator
 import std.testing
@@ -21,6 +22,25 @@ pub const DecodeError = enum {
     Unsupported,
     /// The pixels could not be allocated.
     @from(mem.AllocError) OutOfMemory,
+}
+
+/// How `decode_with` decodes: both fields cost nothing to leave at their defaults.
+pub const DecodeOptions = struct {
+    /// Gray (one channel) instead of the file's colours.  A colour JPEG then decodes only its luma, skipping
+    /// the chroma and the colour conversion (much faster than `to_gray` after an RGB decode, and within a
+    /// few levels of it).
+    pub gray: bool = false,
+    /// The smallest width and height the caller will use (0: any), upright.  A JPEG that is larger decodes
+    /// at the smallest scale of 1/8, 2/8, ... 8/8 that still covers both, so a caller that shrinks the image
+    /// anyway skips most of the decoding work; resize the result to the exact size.
+    pub min_width: u16 = 0,
+    pub min_height: u16 = 0,
+    /// The largest factor a JPEG may shrink by to meet the minimum size: 8 (the default) allows 1/8, 2 never
+    /// goes below 1/2, 1 always decodes at full size.  The scaled decode is geometrically exact (strokes keep
+    /// their position and angle) and down to 1/2 keeps 1-pixel strokes within a few levels of a full decode
+    /// resized by `Interp.Area`, but at 1/4 and 1/8 they lose about half their contrast: an analysis of
+    /// thin features (text, line art, edges) at a fine output size sets `max_shrink: 2`.
+    pub max_shrink: u8 = 8,
 }
 
 /// An encoded image's format.
@@ -41,11 +61,28 @@ pub fn is_jpeg(bytes: []u8) bool { mem.starts_with(u8, bytes, &[0xffu8, 0xd8, 0x
 
 /// Decodes a JPEG or PNG (sniffed from its first bytes) to `u8` pixels, turned upright by its EXIF orientation.
 pub fn decode(alloc: Allocator, bytes: []u8) DecodeError!Image(u8) {
+    decode_with(alloc, bytes, DecodeOptions {})
+}
+
+/// `decode`, gray and / or scaled down while decoding as `options` ask: the fast way to a thumbnail or to the
+/// gray image an analysis wants (`decode_with(alloc, bytes, DecodeOptions { gray: true, min_width: 240,
+/// min_height: 320 })?.view().resize(alloc, 240, 320, Interp.Area)`).
+pub fn decode_with(alloc: Allocator, bytes: []u8, options: DecodeOptions) DecodeError!Image(u8) {
     match sniff(bytes) {
-        Some(Format.Png) => png.decode_png(alloc, bytes),
+        Some(Format.Png) => {
+            var im = png.decode_png(alloc, bytes)?
+            if not options.gray or im.channels == core.GRAY { return Ok(im) }
+            let g = im.view().to_gray(alloc)
+            im.deinit()
+            match g {
+                Ok(gray) => Ok(gray),
+                Err(_) => Err(DecodeError.OutOfMemory),
+            }
+        },
         Some(Format.Jpeg) => {
-            var im = jpeg.decode_jpeg(alloc, bytes)?
             let o = exif_orientation(bytes)
+            let stored = stored_options(o, options)
+            var im = jpeg.decode_jpeg_with(alloc, bytes, stored)?
             if o == 1 { return Ok(im) }
             let r = orient(u8, alloc, im.view(), o)
             im.deinit()
@@ -56,6 +93,183 @@ pub fn decode(alloc: Allocator, bytes: []u8) DecodeError!Image(u8) {
         },
         None => Err(DecodeError.UnknownFormat),
     }
+}
+
+/// A decoded width and height.
+pub const Size = struct {
+    pub width: u16,
+    pub height: u16,
+}
+
+/// The factor `decode_with` shrank the image by: `num / den`, in eighths for a JPEG (1/8 .. 8/8), 1 for a PNG.
+pub const Scale = struct {
+    pub num: u8,
+    pub den: u8,
+
+    const Self = @This()
+
+    /// A full-resolution length `v` at this scale, rounded up as the JPEG decoder does.
+    pub fn down(self: Self, v: u32) u32 {
+        let den = self.den as u32
+        if den == 0 { return v }
+        (v *% (self.num as u32) +% den -% 1) / den
+    }
+
+    /// A length `v` measured in the decoded image, mapped back to full resolution (rounded to nearest).
+    pub fn up(self: Self, v: u32) u32 {
+        let num = self.num as u32
+        if num == 0 { return v }
+        (v *% (self.den as u32) +% num / 2) / num
+    }
+}
+
+/// What the header of an encoded image says, read without decoding any pixels (`info`).
+pub const Info = struct {
+    pub format: Format,
+    /// The size `decode` returns: the stored size, swapped for EXIF orientations 5 to 8.
+    pub width: u16,
+    pub height: u16,
+    /// The size of the pixels as stored in the file.
+    pub stored_width: u16,
+    pub stored_height: u16,
+    /// The EXIF orientation (1..8); 1 for a PNG or a JPEG without the tag.
+    pub orientation: u8,
+
+    const Self = @This()
+
+    /// The scale `decode_with(.., options)` decodes this image at (`Scale.down` maps full-resolution lengths
+    /// to the decoded image, `Scale.up` back).
+    pub fn scale_for(self: Self, options: DecodeOptions) Scale {
+        match self.format {
+            Format.Png => Scale { num: 8, den: 8 },
+            Format.Jpeg => {
+                let eighths = jpeg.scale_eighths(
+                    self.stored_width as i32,
+                    self.stored_height as i32,
+                    stored_options(self.orientation, options),
+                )
+                Scale { num: eighths.truncate(u8), den: 8 }
+            },
+        }
+    }
+
+    /// Options whose decode keeps the longer side at least `long_side` pixels (and the aspect ratio), as
+    /// small as the decoder can go; a smaller image decodes at full size.
+    pub fn fit_long_side(self: Self, long_side: u16) DecodeOptions {
+        let longest = if self.width > self.height { self.width } else { self.height }
+        if longest == 0 or long_side >= longest { return DecodeOptions {} }
+        let l = long_side as u32
+        let m = longest as u32
+        DecodeOptions {
+            min_width: (((self.width as u32) *% l +% m -% 1) / m).truncate(u16),
+            min_height: (((self.height as u32) *% l +% m -% 1) / m).truncate(u16),
+        }
+    }
+}
+
+/// `options` for the pixels as stored: the minimum is upright, and the stored pixels are turned a quarter for
+/// EXIF orientations 5 to 8.
+fn stored_options(orientation: u8, options: DecodeOptions) DecodeOptions {
+    if orientation >= 5 and orientation <= 8 {
+        DecodeOptions {
+            gray: options.gray,
+            min_width: options.min_height,
+            min_height: options.min_width
+        }
+    } else {
+        options
+    }
+}
+
+/// Reads the format, size and EXIF orientation from the header of a JPEG or PNG, decoding no pixels: enough
+/// to choose `decode_with`'s minimum size (`Info.fit_long_side`) and to map results back to full resolution
+/// (`Info.scale_for`).  `Truncated` when the header is cut short, `BadData` when it is malformed.
+pub fn info(bytes: []u8) DecodeError!Info {
+    match sniff(bytes) {
+        Some(Format.Png) => {
+            let s = png.png_size(bytes)?
+            Ok(Info {
+                format: Format.Png,
+                width: s.width,
+                height: s.height,
+                stored_width: s.width,
+                stored_height: s.height,
+                orientation: 1
+            })
+        },
+        Some(Format.Jpeg) => {
+            let s = jpeg_stored_size(bytes)?
+            let o = exif_orientation(bytes)
+            let turned = o >= 5 and o <= 8
+            Ok(Info {
+                format: Format.Jpeg,
+                width: if turned { s.height } else { s.width },
+                height: if turned { s.width } else { s.height },
+                stored_width: s.width,
+                stored_height: s.height,
+                orientation: o
+            })
+        },
+        None => Err(DecodeError.UnknownFormat),
+    }
+}
+
+const SOF0: u8 = 0xc0
+const SOF15: u8 = 0xcf
+const DHT: u8 = 0xc4
+const JPG: u8 = 0xc8
+const DAC: u8 = 0xcc
+const SOI: u8 = 0xd8
+const EOI: u8 = 0xd9
+const TEM: u8 = 0x01
+const RST0: u8 = 0xd0
+const RST7: u8 = 0xd7
+
+/// A JPEG marker's code and the offset just after it.
+const Marker = struct {
+    code: u8,
+    end: usize,
+}
+
+/// The marker at `at`, after any 0xff fill bytes.
+fn marker_at(bytes: []u8, at: usize) DecodeError!Marker {
+    if *(bytes.get(at) ?? return Err(DecodeError.Truncated)) != 0xff {
+        return Err(DecodeError.BadData)
+    }
+    var m = at +% 1
+    while *(bytes.get(m) ?? return Err(DecodeError.Truncated)) == 0xff { m +%= 1 }
+    Ok(Marker { code: *(bytes.get(m) ?? return Err(DecodeError.Truncated)), end: m +% 1 })
+}
+
+/// Whether `code` starts a start-of-frame segment (the other markers in that range are tables).
+fn is_sof(code: u8) bool {
+    code >= SOF0 and code <= SOF15 and code != DHT and code != JPG and code != DAC
+}
+
+/// The stored size from the start-of-frame segment of the JPEG `bytes`.
+fn jpeg_stored_size(bytes: []u8) DecodeError!Size {
+    var at: usize = 0
+    while true {
+        let marker = marker_at(bytes, at)?
+        at = marker.end
+        let code = marker.code
+        if code == SOI or code == TEM or (code >= RST0 and code <= RST7) { continue }
+        if code == EOI or code == SOS { return Err(DecodeError.BadData) }
+        if bytes.len < at +% 2 { return Err(DecodeError.Truncated) }
+        let len = read16(bytes, at, true) as usize
+        if len < 2 { return Err(DecodeError.BadData) }
+        let body = bytes.slice(at +% 2, at +% len) ?? return Err(DecodeError.Truncated)
+        if is_sof(code) {
+            // Precision (1 byte), height, width.
+            if body.len < 5 { return Err(DecodeError.BadData) }
+            let h = read16(body, 1, true)
+            let w = read16(body, 3, true)
+            if w == 0 or h == 0 { return Err(DecodeError.BadData) }
+            return Ok(Size { width: w, height: h })
+        }
+        at +%= len
+    }
+    Err(DecodeError.BadData)
 }
 
 /// The big- or little-endian `u16` at `at`, or 0 past the end.
@@ -190,4 +404,115 @@ test "orient covers all eight" (alloc: Allocator) {
         o.deinit()
         testing.expect(ok)?
     }
+}
+
+/// Whether `r` failed with `want`.
+fn info_failed(r: DecodeError!Info, want: DecodeError) bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => e == want,
+    }
+}
+
+test "info reads size and orientation from the header" {
+    let up = info(@embed_file("testdata/halves_16x8.jpg"))?
+    testing.expect(
+        up.format == Format.Jpeg and
+            up.width == 16 and
+            up.height == 8 and
+            up.stored_width == 16 and
+            up.stored_height == 8 and
+            up.orientation == 1,
+    )?
+    // Orientation 6 stores 16 x 8 pixels that display as 8 x 16.
+    let turned = info(@embed_file("testdata/halves_exif6.jpg"))?
+    testing.expect(
+        turned.width == 8 and
+            turned.height == 16 and
+            turned.stored_width == 16 and
+            turned.stored_height == 8 and
+            turned.orientation == 6,
+    )?
+    let p = info(@embed_file("testdata/rgba_3x2.png"))?
+    testing.expect(
+        p.format == Format.Png and
+            p.width == 3 and
+            p.height == 2 and
+            p.stored_width == 3 and
+            p.stored_height == 2 and
+            p.orientation == 1,
+    )?
+    let prog = info(@embed_file("testdata/halves_progressive.jpg"))?
+    testing.expect(prog.width == 16 and prog.height == 8)?
+}
+
+test "info matches the decoded size" (alloc: Allocator) {
+    let files = [
+        @embed_file("testdata/halves_16x8.jpg"),
+        @embed_file("testdata/halves_exif6.jpg"),
+        @embed_file("testdata/halves_progressive.jpg"),
+        @embed_file("testdata/gray_8x8.jpg"),
+        @embed_file("testdata/adam7_9x9.png"),
+        @embed_file("testdata/pal_4x1.png"),
+    ]
+    for bytes in files {
+        let i = info(bytes)?
+        var im = decode(alloc, bytes)?
+        defer im.deinit()
+        testing.expect(im.width == i.width and im.height == i.height)?
+    }
+}
+
+test "info rejects junk, truncation and a missing frame" {
+    testing.expect(info_failed(info("GIF89a...."), DecodeError.UnknownFormat))?
+    testing.expect(info_failed(info(""), DecodeError.UnknownFormat))?
+    let jpg = @embed_file("testdata/halves_16x8.jpg")
+    // Cut inside the first segments, before the start of frame.
+    testing.expect(info_failed(info(jpg.slice(0, 5) ?? jpg), DecodeError.Truncated))?
+    testing.expect(info_failed(info(jpg.slice(0, 3) ?? jpg), DecodeError.Truncated))?
+    // A marker byte that is not 0xff where a segment should start.
+    testing.expect(
+        info_failed(info(&[0xffu8, 0xd8, 0xff, 0xe0, 0, 2, 0x12, 0x34]), DecodeError.BadData),
+    )?
+    // Start of scan reached with no frame header.
+    testing.expect(info_failed(info(&[0xffu8, 0xd8, 0xff, 0xda, 0, 2]), DecodeError.BadData))?
+    let png_bytes = @embed_file("testdata/gray_2x2.png")
+    testing.expect(info_failed(info(png_bytes.slice(0, 20) ?? png_bytes), DecodeError.Truncated))?
+    testing.expect(info_failed(info(png_bytes.slice(0, 8) ?? png_bytes), DecodeError.Truncated))?
+}
+
+test "info, fit_long_side and scale_for drive decode_with" (alloc: Allocator) {
+    // Stored 16 x 8, shown 8 x 16: a long side of 8 decodes at 4/8, to 4 x 8.
+    let bytes = @embed_file("testdata/halves_exif6.jpg")
+    let i = info(bytes)?
+    let options = i.fit_long_side(8)
+    testing.expect(options.min_width == 4 and options.min_height == 8)?
+    let scale = i.scale_for(options)
+    testing.expect(scale.num == 4 and scale.den == 8)?
+    var im = decode_with(alloc, bytes, options)?
+    defer im.deinit()
+    testing.expect(im.width == 4 and im.height == 8)?
+    testing.expect(scale.down(i.width as u32) == im.width as u32)?
+    testing.expect(scale.up(im.height as u32) == i.height as u32)?
+    // A long side the image does not exceed, and a PNG, decode at full size.
+    testing.expect(i.scale_for(i.fit_long_side(100)).num == 8)?
+    let p = info(@embed_file("testdata/rgba_3x2.png"))?
+    testing.expect(p.scale_for(p.fit_long_side(1)).num == 8)?
+}
+
+test "a generated 200 x 100 JPEG decodes at the scale info predicts" (alloc: Allocator) {
+    var src = Image(u8).init(alloc, 200, 100, core.RGB)?
+    defer src.deinit()
+    src.fill(120)
+    var bytes = List(u8).init(alloc)
+    defer bytes.deinit()
+    jpeg.encode_jpeg(src.view(), 90, jpeg.Subsampling.S420, &mut bytes)?
+    let i = info(bytes.as_slice())?
+    testing.expect(i.width == 200 and i.height == 100 and i.orientation == 1)?
+    let options = i.fit_long_side(50)
+    let scale = i.scale_for(options)
+    var im = decode_with(alloc, bytes.as_slice(), options)?
+    defer im.deinit()
+    testing.expect(scale.num == 2 and im.width == 50 and im.height == 25)?
+    testing.expect(scale.up(im.width as u32) == 200)?
 }

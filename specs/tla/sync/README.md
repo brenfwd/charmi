@@ -58,3 +58,23 @@ Regression: `sealed_then_sender_timed_out` in tests/run/select_runtime.charmi.
 
 Result (2026-12-05): all five models pass (up to 4.3k distinct states, 2 s each).  Not modelled: select timer arms
 (they only add an exit), consumers vs receiver claims, unbounded channels.
+
+## PoolScope: the persistent pool's park/unpark and scope join
+
+`PoolScope.tla` models `Pool` (std/thread/parked.charmi): workers that park on one futex word,
+`Pool.scope` handing tasks to the queue and helping at its end, `Pool.deinit`.  `MCPoolScope_<model>.cfg`: two
+workers with a nesting and a self-spawning task, one worker with every task kind, an idle pool.
+
+| Spec | Code |
+|---|---|
+| `queue`, `pending[s]`, `epoch`, `sleepers`, `stop` | `Workers.jobs`, a scope's `pending`, `Workers.epoch` / `sleepers` / `stop` |
+| `OwnerSpawn`, `TaskBody` (fork, nest) | `submit` (from `Group.spawn_sized`) |
+| "loop" frame `Look`/`JoinDone`/`Take`/`WorkerExit`/`ParkInc`/`FutexWait`/`ParkDec` | `worker_main`, `help_until_done`, `park` |
+| `BumpEpoch`, `BumpWake` | `bump` |
+| `TaskFinish` | `PoolTask(F).run`'s count and last-task bump |
+| `OwnerStop`, `OwnerJoinWorkers` | `stop_workers` |
+
+Checked: deadlock (a lost wake-up), `JoinAfterTasks` (no join returns before its scope's tasks end), `NoLostTask`,
+`NoWorkerLeak`, `EventuallyDone`.  A mutant whose last task does not bump deadlocks at depth 42 (`one_worker`).
+
+Result (2026-12-06): all three models pass (`two_workers` 1.6M distinct states, 255 s with 2 workers).

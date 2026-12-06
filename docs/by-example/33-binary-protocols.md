@@ -46,8 +46,7 @@ pub const Packet = struct {
     @wire.tagged_by("kind") @wire.sized_by("len") pub body: Body,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let h = Handshake { version: 765, host: "localhost", port: 25565, secure: true }
 

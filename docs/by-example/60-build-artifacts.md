@@ -23,8 +23,7 @@ fn man_page(comptime T: type) []u8 {
     text.fmt(".TH GREET 1\n.SH NAME\ngreet \\- reads {}\n", (T.name,))
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     build.emit("share/man/man1/greet.1", man_page(Args))
     comptime {
         for path in ["share/bash-completion/completions/greet", "share/zsh/site-functions/_greet"] {

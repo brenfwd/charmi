@@ -22,12 +22,9 @@ fn gaussian_kernel(alloc: Allocator, sigma: f32) ImageError!List(f32) {
     }
     var k = List(f32).init(alloc)
     let mid = r as usize
-    match k.resize(2 * mid + 1, 0.0) {
-        Ok(_) => {},
-        Err(_) => {
-            k.deinit()
-            return Err(ImageError.OutOfMemory)
-        },
+    if k.resize(2 * mid + 1, 0.0).is_err() {
+        k.deinit()
+        return Err(ImageError.OutOfMemory)
     }
     let ws = k.as_mut_slice()
     var sum: f32 = 0.0
@@ -54,7 +51,8 @@ fn reflect(i: i64, n: i64) i64 {
     if j >= n { period -% j } else { j }
 }
 
-/// `src` convolved along one axis with the odd-length `kernel`, as `f32` samples.
+/// `src` convolved along one axis with the odd-length `kernel`, as `f32` samples.  Each tap is summed in
+/// kernel order, so both directions give the same result as a per-pixel loop.
 fn convolve_axis(
     comptime T: type,
     alloc: Allocator,
@@ -64,28 +62,74 @@ fn convolve_axis(
 ) ImageError!Image(f32) {
     comptime assert_free(T)
     var out = Image(f32).init(alloc, src.width, src.height, src.channels)?
+    errdefer out.deinit()
+    if vertical {
+        convolve_down(T, src, kernel, &mut out)
+    } else {
+        convolve_across(T, alloc, src, kernel, &mut out)?
+    }
+    Ok(out)
+}
+
+/// Each row of `src` convolved with `kernel` into `out`, through a row buffer padded by reflection, so the
+/// inner loop reads consecutive samples with no edge test.
+fn convolve_across(
+    comptime T: type,
+    alloc: Allocator,
+    src: View(T),
+    kernel: []f32,
+    out: &mut Image(f32),
+) ImageError!void {
+    comptime assert_free(T)
     let ch = src.channels as usize
-    let r = (kernel.len / 2).truncate(i64)
+    let r = kernel.len / 2
     let w = src.width as i64
-    let h = src.height as i64
-    for y in 0..src.height {
-        let dst = out.row_mut(y as usize)
-        for x in 0..src.width {
+    var padded = List(f32).init(alloc)
+    defer padded.deinit()
+    let row_px = (src.width as usize) +% 2 *% r
+    padded.resize(row_px *% ch, 0.0)?
+    let pad = padded.as_mut_slice()
+    for y in 0..(src.height as usize) {
+        let s = src.row(y)
+        for j in 0..row_px {
+            let sx = usize.try_from(reflect(j.truncate(i64) -% r.truncate(i64), w)) ?? 0
             for c in 0..ch {
-                var acc: f32 = 0.0
-                for k in 0..kernel.len {
-                    let off = k.truncate(i64) -% r
-                    let sx = if vertical { x as i64 } else { reflect((x as i64) +% off, w) }
-                    let sy = if vertical { reflect((y as i64) +% off, h) } else { y as i64 }
-                    let v = src.at(usize.try_from(sx) ?? 0, usize.try_from(sy) ?? 0, c)
-                    acc += kernel[k] * core.to_f32(T, v)
-                }
-                let i = (x as usize) *% ch +% c
-                if i < dst.len { dst[i] = acc }
+                let from = sx *% ch +% c
+                let to = j *% ch +% c
+                if from < s.len and to < pad.len { pad[to] = core.to_f32(T, s[from]) }
+            }
+        }
+        let dst = out.row_mut(y)
+        for i in 0..dst.len {
+            var acc: f32 = 0.0
+            for k in 0..kernel.len {
+                let at = i +% k *% ch
+                if at < pad.len { acc += kernel[k] * pad[at] }
+            }
+            dst[i] = acc
+        }
+    }
+    Ok()
+}
+
+/// Each column of `src` convolved with `kernel` into `out`: every output row is the weighted sum of the
+/// (reflected) source rows around it, a loop over whole rows.
+fn convolve_down(comptime T: type, src: View(T), kernel: []f32, out: &mut Image(f32)) void {
+    comptime assert_free(T)
+    let r = (kernel.len / 2).truncate(i64)
+    let h = src.height as i64
+    for y in 0..(src.height as usize) {
+        let dst = out.row_mut(y)
+        for i in 0..dst.len { dst[i] = 0.0 }
+        for k in 0..kernel.len {
+            let sy = usize.try_from(reflect(y.truncate(i64) +% (k.truncate(i64) -% r), h)) ?? 0
+            let s = src.row(sy)
+            let wk = kernel[k]
+            for i in 0..dst.len {
+                if i < s.len { dst[i] += wk * core.to_f32(T, s[i]) }
             }
         }
     }
-    Ok(out)
 }
 
 /// `src` blurred by a Gaussian of standard deviation `sigma` pixels (two 1-D passes); `sigma <= 0` copies it.
