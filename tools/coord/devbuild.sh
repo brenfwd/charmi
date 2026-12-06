@@ -16,6 +16,15 @@ export PATH
 src_key=$(cd "$W" && vcs git ls-files -s -- charmc/src | sha256sum | cut -c1-64)
 mb=$(cd "$W" && vcs git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)
 head=$(cd "$W" && vcs git rev-parse HEAD 2>/dev/null || true)
+mkdir -p "$W/build/dev"
+# Private names per run: two `./x dev` in one worktree used to share charmc.prev, and the second run's copy
+# rewrote the binary the first was executing (Linux no longer refuses writes to a running executable with
+# ETXTBSY), so the first died with SIGSEGV.  build/dev/charmc is replaced only by rename, never written in place.
+run=$(mktemp -d "$W/build/dev/run.XXXXXX") || exit 2
+trap 'rm -rf "$run"' EXIT
+# The binary is dated at the start of the run, so a charmc/src edit made while it compiles is newer than it
+# (stale_source); the stamp key (the index) does not see an uncommitted edit.
+touch "$run/start"
 prev=${1:-}
 # The dev compiler is reused only when it was built from an ancestor of HEAD.  Any other one (a queue worktree reset
 # to another batch's merge keeps the last batch's build) may carry an evicted lane's language change and reject this
@@ -47,14 +56,8 @@ if [ ! -x "$prev" ]; then
     prev=$(cd "$W" && python3 -I tests/compiler.py)
 fi
 
-mkdir -p "$W/build/dev"
 # charmc is fully static: tools/llvm_static_build.py's LLVM over LLVM-libc.
 link=$(cd "$W" && python3 -I tools/llvm_config.py --link static) || exit 2
-# Private names per run: two `./x dev` in one worktree used to share charmc.prev, and the second run's copy
-# rewrote the binary the first was executing (Linux no longer refuses writes to a running executable with
-# ETXTBSY), so the first died with SIGSEGV.  build/dev/charmc is replaced only by rename, never written in place.
-run=$(mktemp -d "$W/build/dev/run.XXXXXX") || exit 2
-trap 'rm -rf "$run"' EXIT
 cp -f "$prev" "$run/charmc.prev"
 
 charmi_scope
@@ -63,6 +66,7 @@ charmi_scope
 (cd "$W/charmc" && "$S/charmc-slot" $SCOPE timeout 1800 "$run/charmc.prev" build src/main.charmi -O0 \
     --stdlib "$W/std" -o "$run/charmc.new" $link) || { echo "devbuild: FAILED" >&2; exit 1; }
 printf 'src %s\nbase %s\nhead %s\n' "$src_key" "$mb" "$head" > "$run/charmc.src"
+touch -r "$run/start" "$run/charmc.new"
 mv -f "$run/charmc.new" "$W/build/dev/charmc"
 mv -f "$run/charmc.src" "$W/build/dev/charmc.src"
 echo "devbuild: $W/build/dev/charmc (export CHARMC=$W/build/dev/charmc)"
