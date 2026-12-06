@@ -277,14 +277,14 @@ class CleanWaveProtectedRefTests(CleanWaveSafetyTests):
     def test_refused_ref_is_reported_and_the_rest_deleted(self) -> None:
         for name in ("a", "b", "c"):
             self.merged_lane(name)
-        real_git = clean_wave._git
+        real_delete = clean_wave.vcs.push_delete
 
-        def remote_refusing_b(root: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-            if args[:2] == ("push", "origin") and "b" in args:  # a protected branch fails its whole push
-                return subprocess.CompletedProcess(args, 1, "", "error: protected branch b\n! [remote rejected] b")
-            return real_git(root, *args, check=check)
+        def remote_refusing_b(names: list[str], root: str, remote: str = "origin") -> subprocess.CompletedProcess[str]:
+            if "b" in names:  # a protected branch fails its whole push
+                return subprocess.CompletedProcess(names, 1, "", "error: protected branch b\n! [remote rejected] b")
+            return real_delete(names, root, remote)
 
-        with mock.patch.object(clean_wave, "_git", remote_refusing_b):
+        with mock.patch.object(clean_wave.vcs, "push_delete", remote_refusing_b):
             res = self.clean()
         self.assertEqual([n for n, _ in res["failed"]], ["b"])
         remote = git(self.repo, "ls-remote", "--heads", "origin")
@@ -637,9 +637,10 @@ class DevbuildConcurrencyTests(unittest.TestCase):
         self.repo = init_repo(os.path.join(self.tmp, "repo"))
         coord = os.path.join(self.repo, "tools", "coord")
         os.makedirs(coord)
-        for name in ("devbuild.sh", "lib.sh", "trunk.sh", "charmc-slot"):
+        for name in ("devbuild.sh", "lib.sh", "trunk.sh", "vcs.sh", "charmc-slot"):
             shutil.copy2(os.path.join(COORD, name), coord)
-        shutil.copy2(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(self.repo, "tools"))
+        for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # vcs.sh runs tools/vcs.py
+            shutil.copy2(os.path.join(ROOT, "tools", name), os.path.join(self.repo, "tools"))
         with open(os.path.join(self.repo, "tools", "llvm_config.py"), "w", encoding="utf-8") as f:
             f.write("print('')\n")
         os.makedirs(os.path.join(self.repo, "charmc"))
@@ -680,7 +681,7 @@ class DevbuildConcurrencyTests(unittest.TestCase):
         dev = os.path.join(self.repo, "build", "dev")
         with open(os.path.join(dev, "charmc"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "built\n")
-        self.assertEqual(os.listdir(dev), ["charmc"])  # each run's private directory is gone
+        self.assertEqual(sorted(os.listdir(dev)), ["charmc", "charmc.src"])  # each run's private directory is gone
 
 
 if __name__ == "__main__":
