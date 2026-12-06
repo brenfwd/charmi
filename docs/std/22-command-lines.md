@@ -18,8 +18,7 @@ const Config = struct {
     @cli.arg("Seconds before an idle connection closes", value_name = "SECS") pub idle_timeout: ?u32,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let cfg = cli.parse(Config, &env).into_plain()   // `--help` prints the help and exits 0; an error exits 2
     if cfg.root.len == 0 { cli.fail(Config, &env, "`--root` is empty") }
     ..
@@ -201,8 +200,7 @@ const Doorbell = struct {
     @cli.arg("Check the settings and exit", no_file) pub check: bool,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let app = cli.parse(Doorbell, &env)                    // errors at the file's line or the variable
     defer app.deinit()
     let s = app.get()                                      // &Doorbell
@@ -288,7 +286,7 @@ file created later.
 Many configured copies of one program on one host (two game worlds, a staging and a production API) are one word:
 
 ```charmi
-@cli.app(instances)                     // --instance NAME|PATH, DOORBELL_INSTANCE; no --config
+@cli.app(instances)                     // --instance NAME|./PATH, DOORBELL_INSTANCE; no --config
 pub const Doorbell = struct {
     @cli.arg("Address to listen on", per_instance) pub listen: []u8,   // never in the shared doorbell.toml
     @cli.arg("How long a ring is kept", default = "7d") pub keep: Duration,
@@ -301,9 +299,15 @@ if app.instance() is Some(i) { env.println("{} from {}", i.name, i.file) }
 ```
 
 * An instance is a file.  `--instance front` (or `DOORBELL_INSTANCE=front`) finds `front.toml` in the config search
-  path (the first directory that has it); `--instance ./front.toml` (a `/` or a `.toml` ending) is that file.  The
-  shared defaults are the `doorbell.toml` **in the instance file's own directory**, never another search directory's.
+  path (the first directory that has it); `--instance ./front.toml` is that file: only a value starting with `/` or
+  `./` is a path, everything else is a name.  The extension is the app's config format's (`.toml`).  The
+  shared defaults are the `doorbell.toml` **beside the instance file**, never another search directory's.
   Without `--instance`, `doorbell.toml` is read alone, as in a plain `@cli.app`.
+* `@cli.app(instances, instance_dir = "instances")` keeps the instance files in a subdirectory of each config
+  directory (`/etc/doorbell/instances/front.toml`); the shared `doorbell.toml` stays in `/etc/doorbell/`.
+* `@cli.app(instances, instance_env)` opts in to a variable per instance: `DOORBELL_FRONT_PORT` is read before
+  `DOORBELL_PORT` for instance `front` (the instance's name in upper case, `-` `.` `:` as `_`).  Other instances'
+  variables are reported as unknown ones.
 * Precedence: flag > credential > variable > instance file > shared file > default.  A secret's credential
   `doorbell.front.token` comes before `token` and `doorbell.token`.  The variables keep the one `DOORBELL_` prefix:
   each instance is its own process with its own environment (systemd's `EnvironmentFile=-/etc/doorbell/%i.env`).
@@ -322,7 +326,7 @@ if app.instance() is Some(i) { env.println("{} from {}", i.name, i.file) }
   Windows.  None on a plain run outside systemd: the program decides.  Nothing is created.
 * Errors (status 78): CF010 no such instance (the directories looked in), CF011 the program's own name (that file is
   the shared defaults), CF012 a `per_instance` key in the shared file (at its line), CF014 a name outside
-  `[a-z0-9_-]+` (help: the name with dashes, `survival-eu`).  At compile time a field named `instance` is C0005, and
+  `[A-Za-z0-9._:-]+` or a leading `.` (help: the name with dashes, `my-bell`).  At compile time a field named `instance` is C0005, and
   `per_instance` without `instances` is C0005.
 
 ### Live configuration reload: `cli.Live(T)` and `cli.watch`
@@ -341,8 +345,7 @@ const App = struct {
     pub cfg: cli.Live(Config),
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let app = App { cfg: cli.watch(Config, &env, env.allocator()) }
     defer app.cfg.deinit()
 

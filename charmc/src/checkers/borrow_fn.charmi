@@ -50,6 +50,7 @@ import checkers.borrow_fn.threads.collect_thread_loans
 import checkers.borrow_fn.threads.is_closure
 import checkers.borrow_fn.threads.report_inflows
 import checkers.borrow_fn.threads.thread_shared
+import checkers.borrow_fn.two_phase
 import checkers.linearity
 import checkers.linearity.paths
 import diagnostics
@@ -233,6 +234,14 @@ pub fn lower64(xs: []u64, x: u64) usize {
     lo
 }
 
+/// Summary mode: the pseudo-loan of a value moved out of untraced memory
+/// (`Summary.result_moved`), added right after `Fc.static_loan`.  None outside
+/// summary mode.
+pub fn moved_loan(k: &Fc) ?LoanId {
+    let s = k.static_loan ?? return None
+    LoanId.try_from(s.raw() +% 1)
+}
+
 /// The loans `local` may hold, added to `out`.
 pub fn held(h: []u64, local: Holder, out: &mut List(LoanId)) Abort!void {
     for i in lower64(h, hkey(local, LoanId.from(0)))..h.len {
@@ -380,6 +389,16 @@ pub const Summary = struct {
     /// behind one may move behind another, so a caller makes each such
     /// argument's targets hold what the others' targets hold.
     pub mut moves: u64,
+    /// The reference parameters whose reachable memory the result may hold a
+    /// value moved out of (read whole through a raw pointer: `Deque.pop_front`'s
+    /// `buf.at(s).read()`), of a type whose references are sealed views and
+    /// whose raw pointers own plain memory (`moved_out_owned`: a `List(u8)`).
+    /// Such a value never points into that memory (a reference stored in
+    /// memory never points into the memory holding it, B0101), so it holds only
+    /// what is stored there, at any depth: a caller ties the result to the
+    /// argument's contents (`moved_contents`), never to the argument's own borrow.
+    /// Not in `result`: a `@noescape` promise holds (`check_promises`).
+    pub mut result_moved: u64,
 }
 
 /// The summary of a function the summary pass has not reached.
@@ -395,6 +414,7 @@ pub const UNKNOWN_SUMMARY: Summary = Summary {
     fabricates: false,
     laundered: 0,
     moves: 0,
+    result_moved: 0,
 }
 
 /// The rows of `Summary.into`: one per parameter below LATER_PARAMS_ROW, and
@@ -434,6 +454,24 @@ pub fn kept_outside_only(sm: &Summary, j: usize) bool {
     true
 }
 
+/// The parameters `sm` keeps beyond the call (`stored`), less each one stored
+/// only back behind itself, and only what its referent holds (not in
+/// `stored_own`): `self.buf.resize(self.alloc, ..)` moves `*self`'s allocator
+/// within `*self`, which keeps no borrow the caller did not already lend `*self`.
+pub fn kept_beyond_call(sm: &Summary) u64 {
+    var kept = sm.stored
+    for j in 0..LATER_PARAMS_ROW {
+        let bit = param_bit(j)
+        if (sm.stored_own | sm.escapes) & bit != 0 { continue }
+        var elsewhere = false
+        for row in 0..STORE_TARGETS {
+            if row != j and (sm.behind[row] | sm.into[row]) & bit != 0 { elsewhere = true }
+        }
+        if not elsewhere { kept &= ~bit }
+    }
+    kept
+}
+
 /// The row of `Summary.into` for parameter `j`.
 pub fn store_row(j: usize) usize {
     if j < LATER_PARAMS_ROW { j } else { LATER_PARAMS_ROW }
@@ -454,6 +492,55 @@ pub fn param_bit(i: usize) u64 {
 /// `TypeMemos` and escape summaries while it runs (`check_function` hands
 /// them back).  `summarizing`: the dataflow runs to compute this function's
 /// summary and reports nothing.
+/// The locals `find_byte_ptrs` shows harmless: reading or making them
+/// untracks nothing (each list sorted).
+pub const HarmlessLocals = linear struct {
+    /// Summary mode: the raw-pointer temporaries (`p = buf.ptr`) whose every use
+    /// copies bytes (`mem.copy`, `mem.set`), builds a slice/ref (`MakeSlice`,
+    /// `&*p`) or is an `@noescape` extern argument: reading them from a
+    /// parameter's memory keeps nothing.  Sorted.
+    pub mut byte_ptrs: List(u32),
+    /// Same as `byte_ptrs`, but also allowing `return p`: still reaches
+    /// `Summary.result`, not `Summary.stored`.  Sorted.
+    pub mut ret_ptrs: List(u32),
+    /// Summary mode: the integer locals that hold at most an address turned
+    /// into a number (`@bit_cast(usize, p)`, a hash of it) and are used only
+    /// in arithmetic into another such local or as the offset of a pointer
+    /// `add`/`sub`, whose result has the base pointer's provenance (an LLVM
+    /// `getelementptr`): the address never becomes a pointer again, so
+    /// making it launders nothing (`park_bucket`).  Sorted.
+    pub mut addr_ints: List(u32),
+    /// Summary mode: the raw-pointer locals made from a reference or another
+    /// such pointer and used only to reborrow it (`&mut *p`, `&(*p).q`): the
+    /// dataflow follows the loans through the cast into the reborrow
+    /// (`Channel.state`'s `&mut *@bit_cast(*mut Self, self as *Self)`).  Sorted.
+    pub mut reborrow_ptrs: List(u32),
+
+    pub fn init(alloc: Allocator) HarmlessLocals {
+        HarmlessLocals {
+            byte_ptrs: List(u32).init(alloc),
+            ret_ptrs: List(u32).init(alloc),
+            addr_ints: List(u32).init(alloc),
+            reborrow_ptrs: List(u32).init(alloc),
+        }
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.byte_ptrs.clear()
+        self.ret_ptrs.clear()
+        self.addr_ints.clear()
+        self.reborrow_ptrs.clear()
+    }
+
+    pub fn deinit(self: Self) void {
+        let HarmlessLocals { byte_ptrs, ret_ptrs, addr_ints, reborrow_ptrs } = self
+        byte_ptrs.deinit()
+        ret_ptrs.deinit()
+        addr_ints.deinit()
+        reborrow_ptrs.deinit()
+    }
+}
+
 pub const Fc = linear struct {
     pub mut fid: cir.FnId,
     pub mut f: Function,
@@ -473,14 +560,12 @@ pub const Fc = linear struct {
     /// and whether the value being untracked now is such an integer.
     pub mut laundered: List(LoanId),
     pub mut launder_now: bool,
-    /// Summary mode: the raw-pointer temporaries (`p = buf.ptr`) whose every use
-    /// copies bytes (`mem.copy`, `mem.set`), builds a slice/ref (`MakeSlice`,
-    /// `&*p`) or is an `@noescape` extern argument: reading them from a
-    /// parameter's memory keeps nothing.  Sorted.
-    pub mut byte_ptrs: List(u32),
-    /// Same as `byte_ptrs`, but also allowing `return p`: still reaches
-    /// `Summary.result`, not `Summary.stored`.  Sorted.
-    pub mut ret_ptrs: List(u32),
+    /// Summary mode: the loans a value moved out of memory held before it took
+    /// `moved_loan` instead (`holds.to_moved`): the parameters (or the made-up
+    /// loan) whose memory such values came from.
+    pub mut moved_from: List(LoanId),
+    /// Summary mode: the locals whose use keeps nothing (`find_byte_ptrs`).
+    pub mut harmless: HarmlessLocals,
     /// Summary mode: the pseudo-loan of a reference made up from memory the
     /// checker cannot trace (`forges`; an EXTERNAL loan of no parameter, so
     /// it flows into SINK like a parameter's).  NONE outside summary mode.
@@ -518,6 +603,8 @@ pub const Fc = linear struct {
     /// (a self-referential store); `self_reported`: reported ones.
     pub mut self_stores: List(LoanId),
     pub mut self_reported: List(LoanId),
+    /// Sorted: the reserving temporaries and their waiting call results (`two_phase.find_chains`).
+    pub mut chains: List(u32),
     pub mut cur_loan: ?LoanId,
     pub mut cur_h: List(u64),
     pub mut cur_live: List(u32),
@@ -562,8 +649,8 @@ pub const Fc = linear struct {
             untrack_to_ret: false,
             laundered: List(LoanId).init(alloc),
             launder_now: false,
-            byte_ptrs: List(u32).init(alloc),
-            ret_ptrs: List(u32).init(alloc),
+            moved_from: List(LoanId).init(alloc),
+            harmless: HarmlessLocals.init(alloc),
             forged_loan: None,
             static_loan: None,
             const_ptrs: List(u32).init(alloc),
@@ -585,6 +672,7 @@ pub const Fc = linear struct {
             fiber_stored: List(LoanId).init(alloc),
             self_stores: List(LoanId).init(alloc),
             self_reported: List(LoanId).init(alloc),
+            chains: List(u32).init(alloc),
             cur_loan: None,
             cur_h: List(u64).init(alloc),
             cur_live: List(u32).init(alloc),
@@ -618,8 +706,8 @@ pub const Fc = linear struct {
         self.untrack_to_ret = false
         self.laundered.clear()
         self.launder_now = false
-        self.byte_ptrs.clear()
-        self.ret_ptrs.clear()
+        self.moved_from.clear()
+        self.harmless.clear()
         self.forged_loan = None
         self.static_loan = None
         self.const_ptrs.clear()
@@ -641,6 +729,7 @@ pub const Fc = linear struct {
         self.fiber_stored.clear()
         self.self_stores.clear()
         self.self_reported.clear()
+        self.chains.clear()
         self.cur_loan = None
         self.cur_h.clear()
         self.cur_live.clear()
@@ -662,6 +751,7 @@ pub const Fc = linear struct {
     }
 
     /// Releases the checker and hands back the memos and summaries.
+    // fmt-allow: too-long-fn one line per field: the destructuring and its releases cannot shrink
     pub fn finish(self: Self) (TypeMemos, List(Summary)) {
         let Fc {
             fid: _,
@@ -674,9 +764,9 @@ pub const Fc = linear struct {
             untracked_ret,
             untrack_to_ret: _,
             laundered,
+            moved_from,
             launder_now: _,
-            byte_ptrs,
-            ret_ptrs,
+            harmless,
             forged_loan: _,
             static_loan: _,
             const_ptrs,
@@ -698,6 +788,7 @@ pub const Fc = linear struct {
             fiber_stored,
             self_stores,
             self_reported,
+            chains,
             cur_loan: _,
             cur_h,
             cur_live,
@@ -751,9 +842,10 @@ pub const Fc = linear struct {
         untracked.deinit()
         untracked_ret.deinit()
         laundered.deinit()
-        byte_ptrs.deinit()
+        moved_from.deinit()
+        harmless.deinit()
         const_ptrs.deinit()
-        ret_ptrs.deinit()
+        chains.deinit()
         kept.deinit()
         (memos, sums)
     }
@@ -1021,6 +1113,7 @@ fn check_packed_refs(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
 
 pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
     collect_local_refs(k, c)?
+    two_phase.find_chains(k, c)?
     for pid in c.params(&k.f) {
         let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
         if contains_ref(ts, pty)? { push_param_loans(k, c, ts, pid)? }

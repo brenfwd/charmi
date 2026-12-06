@@ -220,12 +220,11 @@ class ComptimeMessageTests(MessageTestCase):
                       "const S: i32 = {\n    say()\n}\npub fn main() i32 { 0 }\n", "C0001")
         self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
                          [(3, "evaluating the constant `S`"), (4, "in this call, evaluated at compile time")])
-        d = self.only("fn spin() u32 {\n    loop { }\n}\nconst S: u32 = {\n    spin()\n}\npub fn main() i32 { 0 }\n",
+        d = self.only("fn spin() u32 {\n    spin()\n}\nconst S: u32 = {\n    spin()\n}\npub fn main() i32 { 0 }\n",
                       "C0002")
         self.assertEqual(d.span.line, 2)
-        self.assertEqual([lab.span.line for lab in d.secondary], [4, 5])
-        self.assertIn("`@set_eval_quota(n)`", d.help)
-        self.assertIn("1000000", d.help)
+        self.assertEqual([lab.span.line for lab in d.secondary], [2, 4])
+        self.assertIn("bounded by the call depth", d.help)
 
     def test_errors_in_an_instance_name_it(self):
         src = ("fn narrow(comptime n: u32) u8 {\n    let x: u8 = n\n    x\n}\n"

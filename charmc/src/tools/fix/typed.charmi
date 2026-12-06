@@ -33,6 +33,7 @@ import fmt.plugins_edits
 import fmt.plugins_load
 import lsp.analysis
 import lsp.analysis.Analysis
+import lsp.refactor.module_path_at
 import std.collections.List
 import std.env.Env
 import std.mem
@@ -93,6 +94,9 @@ pub const Plan = linear struct {
     pub typed: bool,
     /// The counted work (`charmi fix --stats`).
     pub stats: fixpoint.Stats,
+    /// The probe root (`probe_roots`): its path, not on disk, and its text, imports only; empty when none.
+    probe_path: List(u8),
+    probe_text: List(u8),
 
     pub fn init(alloc: mem.Allocator) Plan {
         Plan {
@@ -108,6 +112,8 @@ pub const Plan = linear struct {
             pass: 0,
             typed: true,
             stats: fixpoint.Stats {},
+            probe_path: List(u8).init(alloc),
+            probe_text: List(u8).init(alloc),
         }
     }
 
@@ -125,7 +131,11 @@ pub const Plan = linear struct {
             pass: _,
             typed: _,
             stats: _,
+            probe_path,
+            probe_text,
         } = self
+        probe_path.deinit()
+        probe_text.deinit()
         roots.deinit()
         baseline.deinit()
         files.deinit()
@@ -274,17 +284,28 @@ pub fn collect(
     if plan.pass == 1 { plugins_edits.required_words(set, &mut plan.words)? }
     defer var wanted = List(u8).init(alloc)
     for p in only { add_real(p, &mut wanted)? }
+    // The first pass drops each root an earlier analysis reached (its modules' real paths, by line), so a
+    // package's modules given one by one cost one analysis, not one each.
+    defer var reached = List(u8).init(alloc)
     var k: usize = 0
     while k < plan.roots.len() {
         let root = *(plan.roots.get(k) ?? break)
-        k +%= 1
         defer var rpath = List(u8).init(alloc)
         add(&mut rpath, plan.text_of(root))?
+        if plan.pass == 1 and k > 0 and reached_line(alloc, rpath.as_slice(), reached.as_slice())? {
+            let _ = plan.roots.remove(k)
+            continue
+        }
+        k +%= 1
         defer var an = Analysis.init(alloc)
         overlay(plan, &mut an)?
         defer var first = List(u8).init(alloc)
         let errors = analyze_root(env, plan, rpath.as_slice(), &mut an, &mut first)?
         plan.baseline.push(errors)?
+        if plan.pass == 1 {
+            reach(&an, &mut reached)?
+            if k == 1 { probe_roots(&an, plan, reached.as_slice())? }
+        }
         if errors > 0 { plan.typed = false }
         collect_root(set, &an, errors == 0, wanted.as_slice(), plan, problems)?
     }
@@ -503,10 +524,15 @@ fn analyze_root(
     first: &mut List(u8),
 ) Abort!u32 {
     defer var text = List(u8).init(plan.texts.alloc)
-    // The root's own rewrites, else the file on disk.
-    let rendered = match plan.file_of(path) {
-        Some(f) => plan.render(f, &mut text)?,
-        None => false,
+    // The probe's imports, else the root's own rewrites, else the file on disk.
+    let rendered = if plan.probe_path.len() > 0 and path == plan.probe_path.as_slice() {
+        add(&mut text, plan.probe_text.as_slice())?
+        true
+    } else {
+        match plan.file_of(path) {
+            Some(f) => plan.render(f, &mut text)?,
+            None => false,
+        }
     }
     if not rendered and cli.read_file(env, path, &mut text)? != 0 {
         add(first, path)?
@@ -516,6 +542,73 @@ fn analyze_root(
     plan.stats.analyses +%= 1
     analysis.analyze(env, an, path, text.as_slice(), None)?
     errors_of(an, first)
+}
+
+// Whether the real path of `path` is a line of `reached`.
+fn reached_line(alloc: mem.Allocator, path: []u8, reached: []u8) Abort!bool {
+    defer var real = List(u8).init(alloc)
+    real_of(path, &mut real)?
+    Ok(has_line(reached, real.as_slice()))
+}
+
+// The real path of each module of `an` outside std and the dependencies, a line each, onto `reached`.
+fn reach(an: &Analysis, reached: &mut List(u8)) Abort!void {
+    for (_, ms) in an.res.scope.mods {
+        if ms.under_std or ms.in_dep { continue }
+        add_real(an.ds.get_text(ms.path), reached)?
+    }
+    Ok()
+}
+
+// After the first root's analysis `an`: the later roots no analysis reached that have a module path in its
+// source root are replaced by one probe root there importing each, so they cost one analysis together (the
+// probe is `analyze_root`'s text, not a file).  A root elsewhere stays a root of its own.
+fn probe_roots(an: &Analysis, plan: &mut Plan, reached: []u8) Abort!void {
+    let alloc = plan.texts.alloc
+    defer var root = List(u8).init(alloc)
+    if not source_root(an, &mut root)? { return Ok() }
+    defer var mp = List(u8).init(alloc)
+    defer var why = List(u8).init(alloc)
+    defer var path = List(u8).init(alloc)
+    var k: usize = 1
+    while k < plan.roots.len() {
+        let r = *(plan.roots.get(k) ?? break)
+        path.clear()
+        add(&mut path, plan.text_of(r))?
+        why.clear()
+        if reached_line(alloc, path.as_slice(), reached)? or
+            not module_path_at(root.as_slice(), path.as_slice(), &mut mp, &mut why)? {
+            k +%= 1
+            continue
+        }
+        let _ = plan.roots.remove(k)
+        add(&mut plan.probe_text, "import ")?
+        add(&mut plan.probe_text, mp.as_slice())?
+        add(&mut plan.probe_text, "\n")?
+    }
+    if plan.probe_text.len() == 0 { return Ok() }
+    add(&mut plan.probe_path, root.as_slice())?
+    add(&mut plan.probe_path, PROBE_NAME)?
+    add(&mut root, PROBE_NAME)?
+    plan.add_root(root.as_slice())
+}
+
+/// The name of a probe document, in the source root of the modules it imports.
+pub const PROBE_NAME: []u8 = "/__charmc_fix_scan__.charmi"
+
+/// The source root of `an`'s entry module into `root`: its real path less its module path's directories and
+/// stem; false when it has none.
+pub fn source_root(an: &Analysis, root: &mut List(u8)) Abort!bool {
+    let entry = an.res.entry ?? return Ok(false)
+    let ms = an.res.scope.module(entry) ?? return Ok(false)
+    real_of(an.ds.get_text(ms.path), root)?
+    defer var tail = List(u8).init(root.alloc)
+    tail.push(b'/')?
+    for c in an.ds.get_text(ms.module_path) { tail.push(if c == b'.' { b'/' } else { c })? }
+    tail.extend_from_slice(".charmi")?
+    if not mem.ends_with(u8, root.as_slice(), tail.as_slice()) { return Ok(false) }
+    root.truncate(root.len() -% tail.len())
+    Ok(true)
 }
 
 /// The errors `an` publishes; the first as `PATH:LINE:COL: CODE message` into `first` (`charmc rename` verifies

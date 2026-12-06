@@ -26,11 +26,11 @@ import checkers.borrow_fn.escape.note_moving_cast
 import checkers.borrow_fn.escape.note_stored_except
 import checkers.borrow_fn.escape.note_stored_into
 import checkers.borrow_fn.escape.outside_holders
-import checkers.borrow_fn.escape.reads_into_byte_ptr
 import checkers.borrow_fn.escape.reads_into_ret_ptr
 import checkers.borrow_fn.escape.stores_outside
 import checkers.borrow_fn.escape.target_params
 import checkers.borrow_fn.escape.untrack_call_args
+import checkers.borrow_fn.escape.untracks_at
 import checkers.borrow_fn.held
 import checkers.borrow_fn.hholder
 import checkers.borrow_fn.hkey
@@ -43,6 +43,7 @@ import checkers.borrow_fn.loan
 import checkers.borrow_fn.loan_at
 import checkers.borrow_fn.local_of
 import checkers.borrow_fn.lower64
+import checkers.borrow_fn.moved_loan
 import checkers.borrow_fn.op_place
 import checkers.borrow_fn.operand_loans
 import checkers.borrow_fn.otype
@@ -153,12 +154,14 @@ fn reaches_open(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
 }
 
 /// A place of type `ty` may own memory a derived reference points to
-/// without the checker knowing its type (a `&mut` or a raw pointer).
+/// without the checker knowing its type (a `&mut` or a raw pointer of its
+/// own).  Raw memory behind a shared reference is that referent's: a value
+/// read from it holds the reference's loan, not one of the place.
 fn may_own(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
     if k.memos.owns.get(&ty) is Some(r) {
         return Ok(*r)
     }
-    let r = borrow.reaches_mut_ref(ts, ty)? or reaches_raw(k, ts, ty)?
+    let r = borrow.reaches_mut_ref(ts, ty)? or borrow.reaches_owned_raw(ts, ty)?
     k.memos.put_ty(0, ty, r)?
     Ok(r)
 }
@@ -216,7 +219,7 @@ fn any_compatible(k: &mut Fc, ts: &mut Types, res: types.Elems, memory: TypeId) 
 fn may_reach_owned(k: &mut Fc, ts: &mut Types, res: types.Elems, pty: TypeId) Abort!bool {
     if not only_sealed(k, ts, res) or
         borrow.reaches_mut_ref(ts, pty)? or
-        reaches_open(k, ts, pty)? {
+        borrow.reaches_owned_open_raw(ts, pty)? {
         return Ok(true)
     }
     holds_allocator_object(k, ts, res, pty)
@@ -678,6 +681,9 @@ fn reads_const(k: &Fc, c: &Cir, rv: &Rvalue) bool {
     }
 }
 
+/// `p` is a whole local listed in the sorted `locals`.
+fn whole_local_in(locals: []u32, p: Place) bool { p.proj.len == 0 and shas(locals, p.local.raw()) }
+
 pub fn transfer_holds(
     k: &mut Fc,
     c: &Cir,
@@ -696,7 +702,7 @@ pub fn transfer_holds(
             if k.summarizing {
                 let dty = ptype(k, c, ts, a.dest)?
                 k.launder_now = not carries_loans(k, ts, dty)? and not reaches_raw(k, ts, dty)?
-                if not reads_into_byte_ptr(c, k, &a) {
+                if untracks_at(c, k, &a) {
                     k.untrack_to_ret = reads_into_ret_ptr(c, k, &a)
                     escape_untracked(k, c, ts, &h, &a.value)?
                     k.untrack_to_ret = false
@@ -708,9 +714,7 @@ pub fn transfer_holds(
                 if reads_const(k, c, &a.value) and k.static_loan is Some(sl) {
                     if carries_loans(k, ts, dty)? { sadd_loan(&mut new, sl)? }
                 }
-                if forges(k, c, ts, &h, &a, &new)? {
-                    if k.forged_loan is Some(fl) { sadd_loan(&mut new, fl)? }
-                }
+                add_pseudo_loans(k, c, ts, &h, &a, &mut new)?
             }
             write_holds(k, c, ts, h, a.dest, &new)?
             if a.dest.proj.len == 0 or covers_all_loans(k, c, ts, a.dest)? {
@@ -769,9 +773,9 @@ pub fn transfer_holds(
                     // `@noescape` promise); safe uses (`&*p`,
                     // `from_raw_parts`, `mem.copy`) keep `stored` clear.
                     if reaches_raw(k, ts, dty)? and not carries_loans(k, ts, dty)? {
-                        let byte_safe = d.proj.len == 0 and shas(&k.byte_ptrs, d.local.raw())
+                        let byte_safe = whole_local_in(&k.harmless.byte_ptrs, d)
                         if not byte_safe {
-                            k.untrack_to_ret = d.proj.len == 0 and shas(&k.ret_ptrs, d.local.raw())
+                            k.untrack_to_ret = whole_local_in(&k.harmless.ret_ptrs, d)
                             untrack_call_args(
                                 k,
                                 c,
@@ -870,8 +874,17 @@ fn call_result_loans(
             Some(sm) => ((sm.result & param_bit(ai)) != 0, (sm.result_own & param_bit(ai)) != 0),
             None => (true, true),
         }
+        let moved = match sum {
+            Some(sm) => (sm.result_moved & param_bit(ai)) != 0,
+            None => false,
+        }
         ai +%= 1
-        if op_place(a).is_none() or not returned { continue }
+        if op_place(a).is_none() { continue }
+        if moved and not returned {
+            moved_contents(k, c, ts, h, a, out)?
+            continue
+        }
+        if not returned { continue }
         let aty = otype(k, c, ts, a)?
         if not carries_loans(k, ts, aty)? { continue }
         let how = ArgResult {
@@ -962,8 +975,33 @@ fn referent_contents(
 ) Abort!void {
     defer var whole = List(LoanId).init(k.alloc)
     operand_loans(k, c, ts, h, a, &mut whole)?
-    for lid in whole.as_slice() { loan_contents(k, c, h, lid, out)? }
+    let aty = otype(k, c, ts, a)?
+    let to = match ts.kind(aty) {
+        Ty.Ref(p) => Some(p.to),
+        _ => None,
+    }
+    for lid in whole.as_slice() {
+        if to is Some(t) and points_behind(k, c, ts, lid, t)? {
+            // A `&mut T` made up from a raw pointer the borrowed local holds (`guard.get_mut()`): its referent is
+            // the memory that pointer reaches, so its contents are what that memory holds, one level down.
+            defer var via = List(LoanId).init(k.alloc)
+            held(h, holder(loan(k, lid)?.place.local), &mut via)?
+            for m in via.as_slice() { loan_contents(k, c, h, m, out)? }
+        } else {
+            loan_contents(k, c, h, lid, out)?
+        }
+    }
     Ok()
+}
+
+// True if the loan `lid` is of a whole local (no deref, no projection) that cannot hold a `T` by value: a reference
+// to `T` that holds it points behind the local (through a raw pointer in it, as a `MutexGuard(T)` does), not into it.
+fn points_behind(k: &mut Fc, c: &Cir, ts: &mut Types, lid: LoanId, t: TypeId) Abort!bool {
+    let l = loan(k, lid)?
+    if l.external() or l.place.proj.len != 0 { return Ok(false) }
+    let lt = ptype(k, c, ts, l.place)?
+    if lt == t or compatible(k, ts, t, lt)? { return Ok(false) }
+    reaches_raw(k, ts, lt)
 }
 
 /// The loans argument `a` (parameter `pi`) hands a callee that keeps it:
@@ -1071,6 +1109,30 @@ fn points_only_sealed(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
 }
 
 /// Every pointee in `res` is the erased object of a sealed view (an `Allocator`'s).
+/// The parameters whose referents may hold a loan: a reference among their
+/// pointees' (`pointees`) contents carries loans or reaches raw memory.  A
+/// `[]u8` or `&i32` holds none: nothing moved out of memory came from it.
+pub fn holding_params_mask(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
+    var m: u64 = 0
+    var i: usize = 0
+    let f = k.f
+    for pid in c.params(&f) {
+        let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
+        let res = pointees(k, ts, pty)?
+        var j: u32 = 0
+        while j < res.len {
+            let t = memo_ty(k, res, j)
+            if carries_loans(k, ts, t)? or reaches_raw(k, ts, t)? {
+                m |= param_bit(i)
+                break
+            }
+            j +%= 1
+        }
+        i +%= 1
+    }
+    Ok(m)
+}
+
 fn only_sealed(k: &Fc, ts: &Types, res: types.Elems) bool {
     var i: u32 = 0
     while i < res.len {
@@ -1082,6 +1144,152 @@ fn only_sealed(k: &Fc, ts: &Types, res: types.Elems) bool {
         i +%= 1
     }
     true
+}
+
+/// Summary mode: assignment `a` moves a value out of memory behind an untraced
+/// raw pointer (`copy (*p)` of `p = buf.at(s)`, `ptr.read()`), and the value is
+/// owned: its references are sealed views (an `Allocator`) and its raw
+/// pointers reach plain memory it owns (a `List(u8)`'s block).  It holds
+/// `moved_loan`, not the made-up loan: what it holds was stored in memory the
+/// parameters reach, so it points into none of that memory
+/// (`Summary.result_moved`).  A value that may hold an unsealed reference or a
+/// raw pointer to other pointers (`List(&T)`, `[]u8`, `*mut T`) stays made up:
+/// it may point into the memory it was read from (an element of the same
+/// buffer).
+fn moves_out_owned(k: &mut Fc, c: &Cir, ts: &mut Types, a: &cir.Assign) Abort!bool {
+    // The one operand read: whole (`copy (*p)`) or wrapped (`Some(move (*p))`).
+    let op = match a.value {
+        Rvalue.Use(u) => u.operand,
+        Rvalue.MakeEnum(m) => m.payload ?? return Ok(false),
+        _ => return Ok(false),
+    }
+    let p = op_place(op) ?? return Ok(false)
+    if not c.has_deref(p) { return Ok(false) }
+    let base = local_of(k, c, p.local)?.ty
+    if not (ts.kind(base) is Ty.RawPtr(_)) { return Ok(false) }
+    let vty = ptype(k, c, ts, p)?
+    owned_value(k, ts, vty, 0)
+}
+
+/// How deep `owned_value` follows owners' blocks (`List(List(u8))`: 2).
+const OWNED_DEPTH: u32 = 4
+
+/// `t` is the erased object of a sealed view (an `Allocator`'s).
+fn sealed_erased(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Erased(iface) => borrow.sealed_iface(ts, iface),
+        _ => false,
+    }
+}
+
+/// A value of type `ty` owns all it points to but allocator objects: its
+/// references are sealed views and the memory its raw pointers reach holds
+/// such values in turn (a `List(u16)`, a struct of `List`s), `depth` levels
+/// down so far.
+@recursive(max_depth = OWNED_DEPTH)
+fn owned_value(k: &mut Fc, ts: &mut Types, ty: TypeId, depth: u32) Abort!bool {
+    if depth > OWNED_DEPTH or refs_unsealed(k, ts, ty)? { return Ok(false) }
+    // Store mode: not through a sealed view into the allocator object.
+    let pts = raw_pointees_of(k, ts, ty, true)?
+    var i: u32 = 0
+    while i < pts.len {
+        let pt = memo_ty(k, pts, i)
+        i +%= 1
+        // An allocator object (a sealed view's erased pointee) is not owned.
+        if pt == ty or sealed_erased(ts, pt) { continue }
+        if not owned_value(k, ts, pt, depth +% 1)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+/// Summary mode: a made-up value (`forges`) holds the made-up pseudo-loan; a
+/// moved-out one (`moves_out_owned`) `moved_loan` instead of what the pointer
+/// it was read through holds (`to_moved`).
+fn add_pseudo_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    a: &cir.Assign,
+    new: &mut List(LoanId),
+) Abort!void {
+    let moved_out = moves_out_owned(k, c, ts, a)?
+    if forges(k, c, ts, h, a, new)? {
+        let pseudo = if moved_out { moved_loan(k) } else { k.forged_loan }
+        if pseudo is Some(pl) { sadd_loan(new, pl)? }
+    }
+    if moved_out { to_moved(k, new)? }
+    Ok()
+}
+
+/// Summary mode: the loans of a value moved out of memory (`moves_out_owned`)
+/// as `moved_loan`: a parameter's pseudo-loan or the made-up one the pointer
+/// read through holds names memory the value was stored in, not memory it
+/// points into.  A borrow of a local stays.
+fn to_moved(k: &mut Fc, new: &mut List(LoanId)) Abort!void {
+    let ml = moved_loan(k) ?? return Ok()
+    var any = false
+    var i: usize = 0
+    while i < new.len() {
+        let lid = *(new.get(i) ?? break)
+        if is_ext(k, lid) or k.forged_loan == Some(lid) {
+            let _ = new.remove(i)
+            sadd_loan(&mut k.moved_from, lid)?
+            any = true
+        } else {
+            i +%= 1
+        }
+    }
+    if any { sadd_loan(new, ml)? }
+    Ok()
+}
+
+/// The most loans `moved_contents` gathers before it gives up and takes them all.
+const MOVED_CONTENTS_MAX: usize = 256
+
+/// What a value moved out of memory argument `a` reaches may hold
+/// (`Summary.result_moved`): what its referent holds and, through each borrow
+/// of a local among those, what that local holds, at any depth.  Never the
+/// argument's own borrow: the value was stored in that memory and so points
+/// into none of it.  Summary mode: a parameter's pseudo-loan met on the way
+/// becomes `moved_loan` (the caller's `result_moved`), not the parameter's
+/// borrow.
+fn moved_contents(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    a: Operand,
+    out: &mut List(LoanId),
+) Abort!void {
+    defer var todo = List(LoanId).init(k.alloc)
+    referent_contents(k, c, ts, h, a, &mut todo)?
+    var i: usize = 0
+    while i < todo.len() {
+        let lid = *(todo.get(i) ?? break)
+        i +%= 1
+        if i > MOVED_CONTENTS_MAX { return operand_loans(k, c, ts, h, a, out) }
+        if is_ext(k, lid) and k.summarizing {
+            if moved_loan(k) is Some(ml) { sadd_loan(out, ml)? }
+            continue
+        }
+        sadd_loan(out, lid)?
+        let l = loan(k, lid)?
+        if l.place.local == borrow.SINK_LOCAL { continue }
+        defer var more = List(LoanId).init(k.alloc)
+        held(h, holder(l.place.local), &mut more)?
+        for m in more.as_slice() {
+            if not contains_loan(todo.as_slice(), m) { todo.push(m)? }
+        }
+    }
+    Ok()
+}
+
+fn contains_loan(xs: []LoanId, x: LoanId) bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
 }
 
 /// Whether a reference in `ty` may point at something other than a sealed object (an `Allocator`'s): a
@@ -1358,7 +1566,7 @@ fn call_stores_in(
                 continue
             }
             let lty = ptype(k, c, ts, loan(k, lid)?.place)?
-            if point_into(k, ts, aty, lty, true, false)? or reaches_raw(k, ts, lty)? {
+            if can_be_given(ts, aty, lty)? {
                 s.stored.push(lid)?
             } else if opaque_fits(
                 k,
@@ -1434,6 +1642,36 @@ fn call_stores_in(
         for sl in s.stored.as_slice() { add_hold(h, holder(ap.local), sl)? }
     }
     Ok()
+}
+
+// A call can store a loan of a place of type `lty` in an argument of type `aty` only if what the argument
+// gives the callee to write has a reference field (inline or in memory it owns, a list's elements) that can point
+// into the place: into the place itself or into raw memory the place owns, not one behind a shared reference,
+// slice or view, which is that reference's referent's.  So `fn f(e: &mut Entity, kit: &mut Kit)` with a `Kit` of
+// plain values and lists stores nothing of `e` in `kit`.
+fn can_be_given(ts: &mut Types, aty: TypeId, lty: TypeId) Abort!bool {
+    defer var refs = List(TypeId).init(ts.alloc)
+    // The argument's own reference points at the slot the callee writes, not at memory a store keeps.
+    let slot = match ts.kind(aty) {
+        Ty.Ref(p) => p.to,
+        _ => aty,
+    }
+    borrow.held_ref_pointees(ts, slot, &mut refs)?
+    if refs.len() == 0 { return Ok(false) }
+    for pt in refs.as_slice() {
+        if borrow.has_component_of(ts, lty, pt)? or borrow.encloses(ts, pt, lty)? {
+            return Ok(true)
+        }
+    }
+    defer var memory = List(TypeId).init(ts.alloc)
+    borrow.owned_raw_pointees(ts, lty, &mut memory)?
+    // Heap memory is never inside a bigger object, so only a reference to a part of it counts (no `encloses`).
+    for pt in refs.as_slice() {
+        for mt in memory.as_slice() {
+            if borrow.has_component_of(ts, mt, pt)? { return Ok(true) }
+        }
+    }
+    Ok(false)
 }
 
 // `tl`, a loan the argument holds, is memory the callee can write through it: one its type `aty` can point into.

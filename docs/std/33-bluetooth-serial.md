@@ -86,8 +86,7 @@ fn send(net: &Net, clock: &Clock, addr: BtAddr, link: RfcommStream, job: []u8, s
     Ok(fresh)
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let addr = BtAddr.parse("3A:9F:3B:3D:C4:E5")?
     let seed = env.random().next_u64()?
     errdefer var link = connect_with_backoff(env.net(), env.clock(), addr, seed)?

@@ -142,21 +142,49 @@ class BatchTest(NeverWaits, unittest.TestCase):
         self.assertRegex(self.events(), r" EVICTED a bootstrap \(alone on origin/master; fails bootstrap\)")
         self.assertEqual(self.steps.probe_count, 1)
 
-    def test_a_priority_lane_joins_the_batch_before_its_gate_stage(self):
+    def test_a_priority_lane_joins_the_batch_before_its_spot_checks(self):
+        self.commit("a", "a.txt", "a\n")
+        self.commit("p", "p.txt", "p\n")
+        self.add("a")
+        real = self.steps.regen
+
+        def regen():
+            if not self.lanes("landed") and "p" not in self.lanes("train"):
+                self.add("p", "", "--priority")
+            return real()
+
+        self.steps.regen = regen
+        self.drain()
+        self.assertIn(" PRIORITY p join the train", self.events())
+        self.assertEqual(self.events().count(" LANDED a p at "), 1)
+
+    def test_a_priority_lane_added_during_the_spot_checks_rides_the_next_batch(self):
+        # Joining after green spot checks threw them away (2026-12-06): the lane waits instead.
         self.commit("a", "a.txt", "a\n")
         self.commit("p", "p.txt", "p\n")
         self.add("a")
         real = self.steps.spot
 
         def spot(tests):
-            if not self.lanes("landed") and "p" not in self.lanes("train"):
+            if not self.lanes("landed") and not self.lanes("pending") and "p" not in self.lanes("train"):
                 self.add("p", "", "--priority")
             return real(tests)
 
         self.steps.spot = spot
         self.drain()
-        self.assertIn(" PRIORITY p join the train", self.events())
-        self.assertEqual(self.events().count(" LANDED a p at "), 1)
+        self.assertNotIn(" PRIORITY p join the train", self.events())
+        self.assertIn(" LANDED a at ", self.events())
+        self.assertIn(" LANDED p at ", self.events())
+
+    def test_a_held_lane_is_released_by_the_release_pass_without_a_fast_pass(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        qr.hold_for_author(qr.pending()[0], "EVICTED", "x", self.steps.worktree)
+        self.assertEqual(fast_lane.release_pass(self.main), 0)
+        self.commit("a", "a2.txt", "y\n", branch_from="a")
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.GATED, []))
+        self.assertEqual(fast_lane.release_pass(self.main), 1)
+        self.assertEqual(self.states_of("a"), ["pending"])
 
     def test_a_held_lane_whose_branch_moves_during_a_land_is_released_before_the_next_land(self):
         self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
@@ -177,6 +205,45 @@ class BatchTest(NeverWaits, unittest.TestCase):
         self.patch(fast_lane, "land", land)
         fast_lane.run_pass(self.fast_steps.worktree, self.fast_steps, self.main)
         self.assertEqual(held_when_landing, [["h"], []])
+
+    def test_a_fast_red_hold_is_released_when_the_branch_moved_during_the_check(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        entry = qr.pending()[0]
+        checked = qr.rev(self.fast_steps.worktree, entry.ref)
+        self.commit("a", "a2.txt", "y\n", branch_from="a")  # the author pushes while the check runs
+        fast_lane.hold(self.fast_steps.worktree, entry, ("FAST-RED", "preflight"), checked)
+        self.assertEqual(self.states_of("a"), [qr.NEEDS_AUTHOR])
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
+        qr.release_moved(self.fast_steps.worktree)
+        self.assertEqual(self.states_of("a"), ["pending"])
+
+    def test_a_batch_eviction_holds_the_lane_at_the_tip_the_batch_merged(self):
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.GATED, []))
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        train = qr.pending()
+        qr.start_train(self.steps.worktree, train, self.steps)
+        self.commit("a", "a2.txt", "y\n", branch_from="a")  # the author pushes while the batch runs
+        qr.hold_for_author(train[0], "EVICTED", "x", self.steps.worktree)
+        qr.release_moved(self.steps.worktree)
+        self.assertEqual(self.states_of("a"), ["pending"])
+
+    def test_a_conflict_hold_is_at_the_tip_that_was_tested(self):
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.GATED, []))
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        moved = []
+
+        def conflicting_files(*args):
+            moved.append(self.commit("a", "a2.txt", "y\n", branch_from="a"))  # pushed during the test merge
+            return ["f.txt"]
+
+        self.patch(qr.merge_queue, "conflicting_files", conflicting_files)
+        self.patch(qr.merge_queue, "auto_resolved_files", lambda *args: [])
+        self.assertFalse(qr.premerge_check(self.steps.worktree, qr.pending()[0]))
+        qr.release_moved(self.steps.worktree)
+        self.assertEqual(self.states_of("a"), ["pending"])
 
     def test_an_illegal_move_is_logged_not_fatal(self):
         self.commit("a", "a.txt", "a\n")
@@ -248,29 +315,31 @@ class PrecheckTest(NeverWaits, unittest.TestCase):
         self.assertEqual(self.lanes("landed"), ["good"])
         self.assertNotIn(" BISECT ", self.events())
 
-    def test_a_fast_lane_landing_never_waits_for_a_check_and_a_check_yields_to_it(self):
+    def test_a_waiting_fast_lane_does_not_drop_a_precheck(self):
         self.patch(qr.lane_class, "classify", lambda lane_dir, old, new, *args: (
             lane_class.FAST if "fast" in lane_dir or "fast" in new else lane_class.GATED, []))
         self.commit("g", "g.txt", "g\n")
+        self.commit("f", "f.txt", "f\n")
         self.add("g")
+        self.patch(qr, "classified", lambda *args: (lane_class.FAST, []))
+        self.add("f")  # a fast lane is pending while g is checked
         worktree = self.fast_steps.worktree
-        self.fast_steps.preempt = lambda: bool(fast_lane.landable(worktree))
-        stages = []
+        self.fast_steps.preempt = qr.HEAVY.is_set  # the runner's wiring: only a batch's heavy stage preempts
+        self.assertTrue(fast_lane.landable(worktree))
+        self.assertEqual(fast_lane.precheck_one(worktree, self.fast_steps), 1)
+        self.assertRegex(self.events(), r" CHECKED g tip=\w+")
+        self.assertNotIn(" dropped", self.events())
 
-        def preflight(*args, **kwargs):  # the gated lane's check is mid-stage when a fast lane is queued
-            stages.append("preflight")
-            self.commit("f", "f.txt", "f\n")
-            self.patch(qr, "classified", lambda *args: (lane_class.FAST, []))
-            self.add("f")
-            raise qr.Preempted()
-
-        self.fast_steps.preflight = preflight
-        self.assertEqual(fast_lane.precheck_one(worktree, self.fast_steps), 0)
-        self.assertIn(" NOTE precheck of g dropped: a fast lane is waiting", self.events())
-        self.assertNotIn(" CHECKED ", self.events())
-        self.fast_steps.preflight = lambda *a, **k: (True, "")
-        self.assertEqual(fast_lane.run_pass(worktree, self.fast_steps, self.main), 1)
-        self.assertEqual(self.lanes("landed"), ["f"])
+    def test_a_precheck_runs_the_smoke_its_diff_touches_alone(self):
+        self.commit("s", "std/x.charmi", "x\n")
+        self.commit("t", "tools/t.py", "x\n")
+        self.add("s")
+        self.add("t")
+        worktree = self.fast_steps.worktree
+        self.assertEqual(fast_lane.precheck_one(worktree, self.fast_steps), 1)
+        self.assertEqual(fast_lane.precheck_one(worktree, self.fast_steps), 1)
+        smokes = [c for c in self.fast_steps.calls if c.startswith("smoke")]
+        self.assertEqual(len(smokes), 1)
 
     def test_a_gated_batch_mid_gate_lets_a_fast_lane_land_then_spots_again_on_the_moved_master(self):
         self.commit("g", "g.txt", "g\n")
@@ -294,12 +363,23 @@ class PrecheckTest(NeverWaits, unittest.TestCase):
         self.assertIn(" MASTER moved: merging origin/master into integ", self.events())
         self.assertEqual(self.steps.calls.count("spot"), 2)  # once on the batch, once on the moved master
 
-    def test_a_batch_never_waits_for_the_check(self):
+    def test_an_unprechecked_lane_is_never_batched(self):
         self.commit("a", "a.txt", "a\n")
         self.add("a")
-        self.patch(fast_lane, "precheck_one", lambda worktree, steps: 0)  # the fast worker is busy elsewhere
+        self.patch(fast_lane, "precheck_one", lambda worktree, steps: 0)  # no precheck has run for it
         self.drain()
-        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertEqual(self.lanes("landed"), [])
+        self.assertEqual(self.lanes("pending"), ["a"])
+        self.assertNotIn(" TRAIN ", self.events())
+
+    def test_a_failed_precheck_holds_the_lane_for_its_author_and_never_batches_it(self):
+        self.commit("bad", "lint-bad", "x")
+        self.add("bad")
+        self.assertEqual(fast_lane.precheck_one(self.fast_steps.worktree, self.fast_steps), 1)
+        self.assertEqual(self.lanes(qr.NEEDS_AUTHOR), ["bad"])
+        self.drain()
+        self.assertEqual(self.lanes("landed"), [])
+        self.assertNotIn(" TRAIN ", self.events())
 
 
 if __name__ == "__main__":

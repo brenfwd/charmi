@@ -23,8 +23,7 @@ fn add_all(xs: []mut i32, k: i32) void {
     }
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
 
     let a = V4.from_array([1, 2, 3, 4])

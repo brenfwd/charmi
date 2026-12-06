@@ -428,6 +428,8 @@ plugin rule with a built-in rule's name takes its place.
 | `needless-parens` | style | `if (c)`, `while (c)`, `match (x)`, `return (v)`, `= (v)` | drops them |
 | `explicit-array-length` | style | `let a: [3]u8 = [1, 2, 3]` | `[_]u8` |
 | `let-and-return` | style | `let v = e` then `v` as the block's value | `e` |
+| `ok-unit` | style | `Ok({})` | `Ok()` (one spelling for the unit success value) |
+| `lent-env` | style | `main` or a test taking `env: Env` only to `defer env.finish()`, every other use `env.x` | `env: &Env`, the `defer` removed |
 | `needless-bool` | complexity | `if c { true } else { false }` | `c` (`not c`) |
 | `manual-unwrap-or` | complexity | `match x { Some(v) => v, None => d }`, `if x is Some(v) { v } else { d }` | `x ?? d` |
 | `single-arm-match` | complexity | `match x { Some(v) => body, None => {} }` (`_`, `Err(_)` too) | `if x is Some(v) { body }` |
@@ -441,7 +443,6 @@ plugin rule with a built-in rule's name takes its place.
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
 | `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
 | `needless-ok` | pedantic | `Ok()` / `Ok({})` ending an `E!void` function or a test (kept after a call that would become the tail) | removes it |
-| `lent-env` | pedantic | `main` or a test taking `env: Env` only to `defer env.finish()`, every other use `env.x` | `env: &Env`, the `defer` removed |
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
 | `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
 | `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |
@@ -723,3 +724,30 @@ in `specs/tla/<area>/`, each with a README mapping the spec to the code; skill `
   line per model, and on a violation the trace with only the variables each step changed.  `--apalache --length N`
   runs Apalache instead (it needs type annotations).  `./x tla sany SPEC` parses; `./x tla pcal SPEC` translates
   PlusCal.  Full output: `build/tla/<model>.log`.
+
+## Git or jj: `tools/vcs.py`
+
+Every script reaches the version control through one helper, so it runs the same in a git checkout and in a
+colocated jj (Jujutsu) checkout: `tools/vcs.py` (Python: `import vcs`; CLI: `python3 tools/vcs.py [-C DIR] OP`) and
+`tools/coord/vcs.sh` (shell: `. "$S/vcs.sh"`, then `vcs OP`).  It picks jj when the checkout root has `.jj/` and `jj`
+is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
+
+- **Reads** (`rev`, `head`, `is-ancestor`, `merge-base`, `changed`, `show`, and `vcs git ARGS` for any other
+  plumbing such as `cherry` or `merge-tree`) are git on the shared `.git`, which a colocated jj repo keeps.  In a jj
+  workspace (no `.git` of its own) `HEAD` in an argument means the workspace's head commit.
+- **Mutations** in jj mode are jj commands, used the jj way: `worktree-add` makes a workspace (`<repo>-ws-<lane>`)
+  whose change is described first; `commit` is `jj commit` plus `jj bookmark set`; `merge` is `jj new A B -m`, one
+  two-parent merge per lane (master-ci's bisect needs it), touching no working copy; `rebase`; `push` sets one
+  bookmark and runs `jj git push --bookmark` (never `--all`); `fast-forward` needs no clean tree and no stash.
+  `undo` and `op-log` recover.  jj runs no git hooks, so `commit` and `merge` check the message themselves (no
+  `Claude-Session:` trailer).
+- **Conflicts** never abort in jj: a conflicted merge or rebase is kept and `vcs conflicts [REVSET]` lists it, to be
+  resolved in place (`jj new <change>`, fix, `jj squash`).  git mode keeps git's behaviour: the merge or rebase is
+  aborted and reported.
+- **Exception until the jj cut-over:** the scratch worktrees a tool owns (the queue runner's, master-ci's, seed_step's,
+  publish_o2's) stay git worktrees in both modes (`git-worktree-add`), so the runner's resets, merges and reverts are
+  unchanged.  At the cut-over (the main checkout moves to jj) the runner keeps a conflicting lane in the train as a
+  conflicted merge (`vcs.merge` + `vcs.conflicts`) and emits a resolve task instead of CONFLICT and a hold for its
+  author (TODO in `merge_train`).
+
+Tests: `tests/unit/test_vcs.py` runs every operation in a temp git repo and a temp colocated jj repo.

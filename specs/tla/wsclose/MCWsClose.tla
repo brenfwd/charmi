@@ -1,0 +1,3 @@
+---- MODULE MCWsClose ----
+EXTENDS WsClose
+====

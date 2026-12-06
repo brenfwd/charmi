@@ -25,6 +25,7 @@ for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord
 import affected  # noqa: E402
 import clean_wave  # noqa: E402
 import preflight  # noqa: E402
+from xcli import common  # noqa: E402
 
 COORD = os.path.join(ROOT, "tools", "coord")
 LIB_SH = os.path.join(COORD, "lib.sh")
@@ -277,14 +278,14 @@ class CleanWaveProtectedRefTests(CleanWaveSafetyTests):
     def test_refused_ref_is_reported_and_the_rest_deleted(self) -> None:
         for name in ("a", "b", "c"):
             self.merged_lane(name)
-        real_git = clean_wave._git
+        real_delete = clean_wave.vcs.push_delete
 
-        def remote_refusing_b(root: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-            if args[:2] == ("push", "origin") and "b" in args:  # a protected branch fails its whole push
-                return subprocess.CompletedProcess(args, 1, "", "error: protected branch b\n! [remote rejected] b")
-            return real_git(root, *args, check=check)
+        def remote_refusing_b(names: list[str], root: str, remote: str = "origin") -> subprocess.CompletedProcess[str]:
+            if "b" in names:  # a protected branch fails its whole push
+                return subprocess.CompletedProcess(names, 1, "", "error: protected branch b\n! [remote rejected] b")
+            return real_delete(names, root, remote)
 
-        with mock.patch.object(clean_wave, "_git", remote_refusing_b):
+        with mock.patch.object(clean_wave.vcs, "push_delete", remote_refusing_b):
             res = self.clean()
         self.assertEqual([n for n, _ in res["failed"]], ["b"])
         remote = git(self.repo, "ls-remote", "--heads", "origin")
@@ -637,9 +638,10 @@ class DevbuildConcurrencyTests(unittest.TestCase):
         self.repo = init_repo(os.path.join(self.tmp, "repo"))
         coord = os.path.join(self.repo, "tools", "coord")
         os.makedirs(coord)
-        for name in ("devbuild.sh", "lib.sh", "trunk.sh", "charmc-slot"):
+        for name in ("devbuild.sh", "lib.sh", "trunk.sh", "vcs.sh", "charmc-slot"):
             shutil.copy2(os.path.join(COORD, name), coord)
-        shutil.copy2(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(self.repo, "tools"))
+        for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # vcs.sh runs tools/vcs.py
+            shutil.copy2(os.path.join(ROOT, "tools", name), os.path.join(self.repo, "tools"))
         with open(os.path.join(self.repo, "tools", "llvm_config.py"), "w", encoding="utf-8") as f:
             f.write("print('')\n")
         os.makedirs(os.path.join(self.repo, "charmc"))
@@ -680,7 +682,57 @@ class DevbuildConcurrencyTests(unittest.TestCase):
         dev = os.path.join(self.repo, "build", "dev")
         with open(os.path.join(dev, "charmc"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "built\n")
-        self.assertEqual(os.listdir(dev), ["charmc"])  # each run's private directory is gone
+        self.assertEqual(sorted(os.listdir(dev)), ["charmc", "charmc.src"])  # each run's private directory is gone
+
+
+class DevbuildCompilerChoiceTests(DevbuildConcurrencyTests):
+    """build/dev/charmc compiles the next tree only when it was built from an ancestor of HEAD.  A queue worktree
+    reset to the next batch's merge kept the last batch's dev compiler, which had an evicted lane's language change
+    and the same trunk base, and rejected charmc/src with I0002 on `fmt.cli.main` (2026-12-06)."""
+
+    def tagged_charmc(self, path: str, tag: str) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho {tag} > "$2"\n')
+        os.chmod(path, 0o755)
+
+    def build_with_dev_from(self, dev_head: str) -> str:
+        home = os.path.join(self.tmp, "home")
+        self.tagged_charmc(os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc"), "trunk")
+        dev = os.path.join(self.repo, "build", "dev")
+        self.tagged_charmc(os.path.join(dev, "charmc"), "dev")
+        with open(os.path.join(dev, "charmc.src"), "w", encoding="utf-8") as f:
+            f.write(f"src k\nbase b\nhead {dev_head}\n")
+        done = subprocess.run([os.path.join(self.repo, "tools", "coord", "devbuild.sh")], cwd=self.repo,
+                              env=dict(self.env, HOME=home), capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(os.path.join(dev, "charmc"), encoding="utf-8") as f:
+            return f.read().strip()
+
+    def test_a_dev_compiler_of_another_branch_is_not_used(self) -> None:
+        git(self.repo, "checkout", "-qb", "other")
+        other = commit_file(self.repo, "lane.txt", "evicted lane\n")
+        git(self.repo, "checkout", "-q", "master")
+        self.assertEqual(self.build_with_dev_from(other), "trunk")
+
+    def test_an_edit_during_the_compile_leaves_the_binary_stale(self) -> None:
+        commit_file(self.repo, "charmc/src/a.charmi", "// v1\n")
+        edited = os.path.join(self.repo, "charmc", "src", "a.charmi")
+        # The fake compiler "edits" the file mid-run, one second after the run's start marker (no sleeps).
+        prev = os.path.join(self.tmp, "editing-charmc")
+        with open(prev, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho built > "$2"\n'
+                    f'echo "// v2" > {edited}\n'
+                    f'touch -d "@$(( $(stat -c %Y "$(dirname "$0")/start") + 1 ))" {edited}\n')
+        os.chmod(prev, 0o755)
+        done = subprocess.run([os.path.join(self.repo, "tools", "coord", "devbuild.sh"), prev], cwd=self.repo,
+                              env=self.env, capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        dev = os.path.join(self.repo, "build", "dev", "charmc")
+        self.assertEqual(common.stale_source(dev, self.repo), edited)
+
+    def test_a_dev_compiler_of_an_ancestor_is_reused(self) -> None:
+        self.assertEqual(self.build_with_dev_from(git(self.repo, "rev-parse", "HEAD")), "dev")
 
 
 if __name__ == "__main__":

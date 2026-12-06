@@ -1,0 +1,260 @@
+// image.jpeg: JPEG decoding and encoding over libjpeg-turbo's TurboJPEG API (std.turbojpeg_raw, vendored and
+// linked statically: third_party/deps.toml [libjpeg-turbo]).
+//
+// Baseline, progressive and arithmetic-coded JPEGs decode to gray (one channel) or RGB; CMYK and YCCK files are
+// `Unsupported`.  EXIF orientation is applied by `codec.decode`, not here.
+
+import codec.DecodeError
+import codec.DecodeOptions
+import core
+import core.Image
+import core.View
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import std.testing
+import std.turbojpeg_raw as tj
+
+/// A TurboJPEG enumerator as the C `int` its functions take.
+fn c_int(x: u32) i32 { x.truncate(i32) }
+
+/// A TurboJPEG handle, destroyed on `deinit`.
+const Handle = linear struct {
+    h: *mut u8,
+
+    const Self = @This()
+
+    fn deinit(self: Self) void {
+        let Handle { h: h } = self
+        // SAFETY: `h` came from tjInit* and is destroyed once, here.
+        let _ = unsafe { tj.tjDestroy(h) }
+    }
+}
+
+/// Decodes the JPEG `bytes` to gray or RGB `u8` pixels.
+pub fn decode_jpeg(alloc: Allocator, bytes: []u8) DecodeError!Image(u8) {
+    decode_jpeg_with(alloc, bytes, DecodeOptions {})
+}
+
+/// Decodes the JPEG `bytes` to `u8` pixels, gray and / or scaled down by TurboJPEG's DCT scaling as `options`
+/// ask (`codec.DecodeOptions`; its minimum size is of the pixels as stored here, before any EXIF turn).
+pub fn decode_jpeg_with(alloc: Allocator, bytes: []u8, options: DecodeOptions) DecodeError!Image(
+    u8,
+) {
+    if bytes.len < 4 { return Err(DecodeError.Truncated) }
+    // SAFETY: tjInitDecompress takes no arguments; a null result is an allocation failure.
+    let raw = unsafe { tj.tjInitDecompress() } ?? return Err(DecodeError.OutOfMemory)
+    let handle = Handle { h: raw }
+    let r = decode_with(alloc, handle.h, bytes, options)
+    handle.deinit()
+    r
+}
+
+fn decode_with(alloc: Allocator, h: *mut u8, bytes: []u8, options: DecodeOptions) DecodeError!Image(
+    u8,
+) {
+    var w: i32 = 0
+    var ht: i32 = 0
+    var subsamp: i32 = 0
+    var colorspace: i32 = 0
+    let len = bytes.len as u64
+    // SAFETY: `bytes` holds `len` bytes; the four outputs are locals.
+    let rc = unsafe {
+        tj.tjDecompressHeader3(
+            h,
+            bytes.ptr,
+            len,
+            &mut w as *mut i32,
+            &mut ht as *mut i32,
+            &mut subsamp as *mut i32,
+            &mut colorspace as *mut i32,
+        )
+    }
+    if rc != 0 { return Err(DecodeError.BadData) }
+    if colorspace == c_int(tj.TJCS_CMYK) or colorspace == c_int(tj.TJCS_YCCK) {
+        return Err(DecodeError.Unsupported)
+    }
+    let eighths = scale_eighths(w, ht, options)
+    let sw = scaled(w, eighths)
+    let sh = scaled(ht, eighths)
+    let width = u16.try_from(sw) ?? return Err(DecodeError.Unsupported)
+    let height = u16.try_from(sh) ?? return Err(DecodeError.Unsupported)
+    let gray = options.gray or colorspace == c_int(tj.TJCS_GRAY)
+    let channels = if gray { core.GRAY } else { core.RGB }
+    let format = if gray { tj.TJPF_GRAY } else { tj.TJPF_RGB }
+    var out = match Image(u8).init(alloc, width, height, channels) {
+        Ok(im) => im,
+        Err(_) => return Err(DecodeError.OutOfMemory),
+    }
+    let dst = out.data_mut()
+    // SAFETY: `dst` holds width * height * channels bytes, exactly what TurboJPEG writes for this format with a
+    // tight pitch (0) at the scale whose size is `sw` x `sh` (one it supports); `bytes` holds `len` bytes.
+    let drc = unsafe {
+        tj.tjDecompress2(
+            h,
+            bytes.ptr,
+            len,
+            dst.ptr,
+            sw,
+            0,
+            sh,
+            format,
+            tj.TJFLAG_ACCURATEDCT as i32,
+        )
+    }
+    // A warning (a truncated or slightly corrupt file) still leaves a usable image, as in every viewer.
+    // SAFETY: `h` is a live handle.
+    if drc != 0 and unsafe { tj.tjGetErrorCode(h) } != c_int(tj.TJERR_WARNING) {
+        out.deinit()
+        return Err(DecodeError.BadData)
+    }
+    Ok(out)
+}
+
+/// A side of `side` pixels decoded at `eighths` / 8 (TurboJPEG's TJSCALED: rounded up).
+fn scaled(side: i32, eighths: i32) i32 { (side *% eighths +% 7) / 8 }
+
+/// The smallest scale in eighths (1 to 8, all of which TurboJPEG decodes) that keeps a `w` x `h` image at
+/// least `options.min_width` x `options.min_height` and shrinks by at most `options.max_shrink`; 8 (full size)
+/// when neither minimum is set.
+pub fn scale_eighths(w: i32, h: i32, options: DecodeOptions) i32 {
+    if options.min_width == 0 and options.min_height == 0 { return 8 }
+    let shrink = if options.max_shrink == 0 { 1 } else { options.max_shrink as i32 }
+    for n in ((8 + shrink - 1) / shrink)..(8 as i32) {
+        if scaled(w, n) >= (options.min_width as i32) and
+            scaled(h, n) >= (options.min_height as i32) {
+            return n
+        }
+    }
+    8
+}
+
+/// JPEG chroma subsampling for `encode_jpeg`.
+pub const Subsampling = enum {
+    /// Full color resolution (best for text and sharp edges).
+    S444,
+    /// Half horizontal color resolution.
+    S422,
+    /// Half color resolution both ways (typical for photos).
+    S420,
+}
+
+/// The JPEG of `src` (gray or RGB, `u8`) at `quality` 1..100, appended to `out`.  `Unsupported` for RGBA.
+pub fn encode_jpeg(
+    src: View(u8),
+    quality: u8,
+    subsampling: Subsampling,
+    out: &mut List(u8),
+) DecodeError!void {
+    if src.channels != core.GRAY and src.channels != core.RGB {
+        return Err(DecodeError.Unsupported)
+    }
+    // SAFETY: tjInitCompress takes no arguments; a null result is an allocation failure.
+    let raw = unsafe { tj.tjInitCompress() } ?? return Err(DecodeError.OutOfMemory)
+    let handle = Handle { h: raw }
+    let r = encode_with(handle.h, src, quality, subsampling, out)
+    handle.deinit()
+    r
+}
+
+fn encode_with(
+    h: *mut u8,
+    src: View(u8),
+    quality: u8,
+    subsampling: Subsampling,
+    out: &mut List(u8),
+) DecodeError!void {
+    let gray = src.channels == core.GRAY
+    let samp = if gray {
+        tj.TJSAMP_GRAY
+    } else {
+        match subsampling {
+            Subsampling.S444 => tj.TJSAMP_444,
+            Subsampling.S422 => tj.TJSAMP_422,
+            Subsampling.S420 => tj.TJSAMP_420,
+        }
+    }
+    let format = if gray { tj.TJPF_GRAY } else { tj.TJPF_RGB }
+    let q = if quality < 1 { 1 } else if quality > 100 { 100 } else { quality }
+    let need = (src.height as usize -% 1) *% src.stride +%
+        (src.width as usize) *% (src.channels as usize)
+    if src.data.len < need { return Err(DecodeError.BadData) }
+    let pitch = i32.try_from(src.stride) ?? return Err(DecodeError.Unsupported)
+    var buf: ?*mut u8 = None
+    var size: u64 = 0
+    // SAFETY: `src.data` holds `height` rows of `pitch` elements (the last one possibly short, checked above);
+    // TurboJPEG allocates `buf` (freed below with tjFree) and sets `size`.
+    let rc = unsafe {
+        tj.tjCompress2(
+            h,
+            src.data.ptr,
+            src.width as i32,
+            pitch,
+            src.height as i32,
+            format,
+            &mut buf as *mut ?*mut u8,
+            &mut size as *mut u64,
+            c_int(samp),
+            q as i32,
+            tj.TJFLAG_ACCURATEDCT as i32,
+        )
+    }
+    let p = buf ?? return Err(DecodeError.OutOfMemory)
+    let n = usize.try_from(size) ?? 0
+    // SAFETY: on success TurboJPEG wrote `size` bytes at `p`; `p` is freed once, after the copy.
+    let bytes = unsafe { mem.from_raw_parts(u8, p as *u8, n) }
+    let copied = if rc == 0 { out.extend_from_slice(bytes) } else { Ok() }
+    unsafe { tj.tjFree(p) }
+    if rc != 0 { return Err(DecodeError.BadData) }
+    if copied.is_err() { return Err(DecodeError.OutOfMemory) }
+    Ok()
+}
+
+const HALVES: []u8 = @embed_file("testdata/halves_16x8.jpg")  // 16 x 8 RGB: left (230, 20, 20), right (20, 20, 230)
+const HALVES_PROGRESSIVE: []u8 = @embed_file("testdata/halves_progressive.jpg")  // the same, progressive 4:2:0
+const GRAY_8X8: []u8 = @embed_file("testdata/gray_8x8.jpg")  // 8 x 8 gray 128
+
+/// Whether pixel (`x`, `y`) of `im` is within 6 of `rgb` in every channel.
+fn close(im: &Image(u8), x: usize, y: usize, rgb: [3]u8) bool {
+    var ok = true
+    for c in 0..rgb.len {
+        let v = im.at(x, y, c)
+        ok = ok and (if v > rgb[c] { v -% rgb[c] } else { rgb[c] -% v }) <= 6
+    }
+    ok
+}
+
+test "jpeg decodes baseline, progressive and gray" (alloc: Allocator) {
+    var a = decode_jpeg(alloc, HALVES)?
+    defer a.deinit()
+    testing.expect(a.width == 16 and a.height == 8 and a.channels == core.RGB)?
+    testing.expect(close(&a, 2, 3, [230, 20, 20]) and close(&a, 13, 5, [20, 20, 230]))?
+    var p = decode_jpeg(alloc, HALVES_PROGRESSIVE)?
+    defer p.deinit()
+    testing.expect(close(&p, 1, 1, [230, 20, 20]) and close(&p, 14, 6, [20, 20, 230]))?
+    var g = decode_jpeg(alloc, GRAY_8X8)?
+    defer g.deinit()
+    testing.expect(g.channels == core.GRAY and g.at(4, 4, 0) >= 126 and g.at(4, 4, 0) <= 130)?
+}
+
+test "jpeg round trip and bad data" (alloc: Allocator) {
+    var src = Image(u8).init(alloc, 24, 16, core.RGB)?
+    defer src.deinit()
+    src.fill(90)
+    var bytes = List(u8).init(alloc)
+    defer bytes.deinit()
+    encode_jpeg(src.view(), 90, Subsampling.S420, &mut bytes)?
+    var back = decode_jpeg(alloc, bytes.as_slice())?
+    defer back.deinit()
+    testing.expect(back.width == 24 and back.height == 16 and close(&back, 10, 10, [90, 90, 90]))?
+    let junk = [0xffu8, 0xd8, 0xff, 0x00, 1, 2, 3]
+    let r = decode_jpeg(alloc, &junk)
+    let bad = match r {
+        Ok(im) => {
+            im.deinit()
+            false
+        },
+        Err(_) => true,
+    }
+    testing.expect(bad)?
+}

@@ -1,0 +1,276 @@
+// std.thread.parked: the parked worker threads behind `thread.Pool` (see the comment below and
+// specs/tla/sync/PoolScope.tla).
+import std.collections.List
+import std.mem.Allocator
+import std.sync.Mutex
+import std.sys
+import std.thread.GROUP_STACK
+import std.thread.JoinHandle
+import std.thread.spawn
+
+// -- the pool's parked workers ------------------------------------------------------
+//
+// A `Pool` starts its workers once, in `init`, and joins them in `deinit`.  Between the two each worker loops: take a
+// job from the queue and run it, or park.  A `Pool.scope` hands each task to the queue as a `Job` and, at its end,
+// runs queued jobs itself until its own count of unfinished tasks (`pending`) is 0, parking when the queue is empty.
+// Everyone parks on one futex word, `epoch`: a new job and a scope's last task end each bump it (and wake the
+// sleepers), so a thread that read the old value before it looked at the queue or its count cannot sleep through the
+// change.  specs/tla/sync/PoolScope.tla models this protocol.
+
+// One queued task: `run(data)` runs it, frees its box and counts it done.
+const Job = struct {
+    run: fn(usize) void,
+    data: usize,
+}
+
+// The orderings of `sys.atomic_*`: every access of the protocol's words is sequentially consistent, so a sleeper's
+// `sleepers` increment and a waker's `epoch` bump are seen in one order (the waker skips the wake-up only when no
+// thread is about to sleep).
+pub(package) const SEQ_CST: u8 = 4
+// `futex_wake`'s count for "every waiter".
+const WAKE_ALL: i32 = 0x7fff_ffff
+
+// The workers of one pool and their queue, in one block of the pool's allocator (`Pool.workers` is its address).
+const Workers = linear struct {
+    alloc: Allocator,
+    lock: Mutex(u8),
+    jobs: List(Job),
+    handles: List(JoinHandle(void)),
+    // Futex word: bumped by each new job and each scope's last task end.
+    epoch: u32,
+    // Threads parked (or about to park) on `epoch`.
+    sleepers: u32,
+    // Set by `deinit`: a worker that finds the queue empty ends.
+    stop: u32,
+    // OS threads the pool started: its workers, plus a thread for each task whose stack is bigger than a worker's.
+    started: u64,
+}
+
+// The workers at `addr`.
+// SAFETY: `addr` is a live `Workers` block (`start_workers`)
+unsafe fn workers_at(addr: usize) *mut Workers {
+    // SAFETY: the caller's guarantee.
+    unsafe { @bit_cast(*mut Workers, addr) }
+}
+
+// Starts `n` workers in a fresh block of `alloc`; its address, or 0 when `n` is 0 or there is no memory (every task
+// then runs on a thread of its own, as `thread.scope`).
+pub(package) fn start_workers(alloc: Allocator, n: usize) usize {
+    if n == 0 { return 0 }
+    let Ok(handles) = List(JoinHandle(void)).init_capacity(alloc, n) else { return 0 }
+    let Ok(p) = alloc.alloc_one(Workers) else {
+        let rest = for h in handles.drain() { h.join() }  // none
+        rest.free_empty()
+        return 0
+    }
+    // SAFETY: `p` is a fresh block for one `Workers`.
+    let addr = unsafe {
+        p.write(Workers {
+            alloc: alloc,
+            lock: Mutex(u8).init(0),
+            jobs: List(Job).init(alloc),
+            handles: handles,
+            epoch: 0,
+            sleepers: 0,
+            stop: 0,
+            started: 0
+        })
+        @bit_cast(usize, p)
+    }
+    for _ in 0..n {
+        match spawn(alloc, GROUP_STACK, fn |addr| () { worker_main(addr) }) {
+            // SAFETY: the block is alive; room for `n` handles was reserved; only the pool's thread touches them.
+            Ok(h) => unsafe {
+                let w = workers_at(addr)
+                if (*w).handles.try_push(h) is Err((_, h)) { h.join() }
+                (*w).started +%= 1
+            },
+            Err(_) => {},  // fewer workers: the scope's own thread runs what they do not
+        }
+    }
+    addr
+}
+
+// Ends and joins the workers at `addr`, then frees the block.  No scope runs on them (`Pool.deinit` owns the pool).
+// SAFETY: `addr` is a live `Workers` block, not used after this
+pub(package) unsafe fn stop_workers(addr: usize) void {
+    // SAFETY: the caller's guarantee; the workers only read the block's words and queue, and are joined before the
+    // block is read out and freed.
+    unsafe {
+        let w = workers_at(addr)
+        sys.atomic_store(u32, &mut (*w).stop as *mut u32, 1, SEQ_CST)
+        bump(w)
+        while (*w).handles.pop() is Some(h) { h.join() }
+        let Workers {
+            alloc,
+            lock,
+            jobs,
+            handles,
+            epoch: _,
+            sleepers: _,
+            stop: _,
+            started: _,
+        } = w.read()
+        lock.deinit()
+        jobs.deinit()
+        let rest = for h in handles.drain() { h.join() }  // none left
+        rest.free_empty()
+        alloc.free_bytes(@bit_cast(*mut u8, w), Workers.size, Workers.align)
+    }
+}
+
+// A worker: runs jobs while there are any, parks while there are none, ends at `stop`.
+fn worker_main(addr: usize) void {
+    // SAFETY: the pool joins its workers before it frees the block.
+    unsafe {
+        let w = workers_at(addr)
+        loop {
+            let seen = sys.atomic_load(u32, &mut (*w).epoch as *mut u32, SEQ_CST)
+            if take_job(w) is Some(job) {
+                run_job(job)
+                continue
+            }
+            if sys.atomic_load(u32, &mut (*w).stop as *mut u32, SEQ_CST) != 0 { return }
+            park(w, seen)
+        }
+    }
+}
+
+// Runs queued jobs (any scope's) until the count at `pending` is 0, parking when the queue is empty.
+// SAFETY: `addr` is a live `Workers` block; `pending` is a live scope's count
+pub(package) unsafe fn help_until_done(addr: usize, pending: *mut usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let w = workers_at(addr)
+        loop {
+            let seen = sys.atomic_load(u32, &mut (*w).epoch as *mut u32, SEQ_CST)
+            if sys.atomic_load(usize, pending, SEQ_CST) == 0 { return }
+            if take_job(w) is Some(job) {
+                run_job(job)
+                continue
+            }
+            park(w, seen)
+        }
+    }
+}
+
+fn run_job(job: Job) void {
+    let run = job.run
+    run(job.data)
+}
+
+// Sleeps while `epoch` is still `seen`.
+// SAFETY: `w` is a live `Workers` block
+unsafe fn park(w: *mut Workers, seen: u32) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let _ = sys.atomic_add(u32, &mut (*w).sleepers as *mut u32, 1, SEQ_CST)
+        let _ = sys.futex_wait(&mut (*w).epoch as *mut u32, seen, 0 - 1)
+        let _ = sys.atomic_sub(u32, &mut (*w).sleepers as *mut u32, 1, SEQ_CST)
+    }
+}
+
+// Bumps `epoch` and wakes every sleeper, if there is one.
+// SAFETY: `w` is a live `Workers` block
+unsafe fn bump(w: *mut Workers) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let _ = sys.atomic_add(u32, &mut (*w).epoch as *mut u32, 1, SEQ_CST)
+        if sys.atomic_load(u32, &mut (*w).sleepers as *mut u32, SEQ_CST) != 0 {
+            sys.futex_wake(&mut (*w).epoch as *mut u32, WAKE_ALL)
+        }
+    }
+}
+
+// The newest queued job, if any.
+// SAFETY: `w` is a live `Workers` block
+unsafe fn take_job(w: *mut Workers) ?Job {
+    // SAFETY: the caller's guarantee; the queue is only touched under `lock`.
+    unsafe {
+        let guard = (*w).lock.lock()
+        let job = (*w).jobs.pop()
+        guard.unlock()
+        job
+    }
+}
+
+// Counts a thread a pool scope started for a task too big for a worker's stack.
+// SAFETY: `addr` is a live `Workers` block
+pub(package) unsafe fn count_started(addr: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let _ = sys.atomic_add(u64, &mut (*workers_at(addr)).started as *mut u64, 1, SEQ_CST)
+    }
+}
+
+// Hands `f` to the workers at `addr` as a task of the scope whose count is at `pending`; runs it here when there is no
+// memory for it.
+// SAFETY: `addr` is a live `Workers` block; the scope at `pending` waits for the task before it ends
+pub(package) unsafe fn submit(
+    comptime F: type,
+    addr: usize,
+    pending: *mut usize,
+    alloc: Allocator,
+    f: F,
+) void {
+    let Ok(p) = alloc.alloc_one(PoolTask(F)) else {
+        var call = f  // a closure with `var` captures is called through a `var`
+        call()
+        return
+    }
+    // SAFETY: the caller's guarantee; `p` is a fresh block for one task, read once by `PoolTask(F).run`.
+    unsafe {
+        let _ = sys.atomic_add(usize, pending, 1, SEQ_CST)
+        p.write(PoolTask(F) {
+            f: f,
+            alloc: alloc,
+            workers: addr,
+            pending: @bit_cast(usize, pending)
+        })
+        let data = @bit_cast(usize, p)
+        let w = workers_at(addr)
+        let guard = (*w).lock.lock()
+        let full = (*w).jobs.push(Job { run: PoolTask(F).run, data: data })
+        guard.unlock()
+        if full is Err(_) {
+            PoolTask(F).run(data)  // no room in the queue: run it here
+            return
+        }
+        bump(w)
+    }
+}
+
+// A queued task's box: the closure and what ending it needs.
+fn PoolTask(comptime F: type) type {
+    linear struct {
+        f: F,
+        alloc: Allocator,
+        workers: usize,
+        pending: usize,
+
+        const Self = @This()
+
+        // Takes the closure out, frees the box, runs the closure and counts the task done; the scope's last task
+        // wakes the scope.
+        fn run(data: usize) void {
+            // SAFETY: `data` is a box `submit` wrote, run exactly once; the scope and the pool outlive it.
+            unsafe {
+                let p = @bit_cast(*mut Self, data)
+                let Self { f, alloc, workers, pending } = p.read()
+                alloc.free_bytes(@bit_cast(*mut u8, p), Self.size, Self.align)
+                var call = f
+                call()
+                if sys.atomic_sub(usize, @bit_cast(*mut usize, pending), 1, SEQ_CST) == 1 {
+                    bump(workers_at(workers))
+                }
+            }
+        }
+    }
+}
+
+// The OS threads the workers at `addr` started (`Pool.threads_started`).
+// SAFETY: `addr` is a live `Workers` block
+pub(package) unsafe fn started(addr: usize) u64 {
+    // SAFETY: the caller's guarantee.
+    unsafe { sys.atomic_load(u64, &mut (*workers_at(addr)).started as *mut u64, SEQ_CST) }
+}

@@ -27,7 +27,13 @@ description: >-
    naming or readability offender in std or charmc/src fails with its rule and fix (`--fix-script -k RULE | ./x py -c`
    fixes most); a fixed row of `tools/style-lint-baseline.tsv` is deleted with `./x style-lint --update`.
 6. Commit without a `Claude-Session:` trailer (`./x queue add` and preflight refuse it; `Co-Authored-By` is fine) (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
-7. `git push -u origin <branch>` (retry with backoff on network errors).
+7. `git push -u origin <branch>` (retry with backoff on network errors).  In a jj checkout (`.jj/` at the root; user
+   skill `jj`): `jj commit -m MSG` then `jj bookmark set <branch> -r @-`, and push with
+   `python3 tools/vcs.py push <branch>` (one bookmark only); scripts reach either VCS through `tools/vcs.py`
+   (docs/tooling.md "Git or jj").
+   Never `jj workspace forget` + `rm` by hand (unsnapshotted edits vanish with no op-log trace): remove a workspace
+   with `python3 tools/vcs.py -C <main> workspace-remove NAME` (snapshots, refuses unpushed work).  Before
+   `jj rebase -s X`, check `jj log -r 'X:: & working_copies()'`.
 8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"` (it prints the lane's path).  A **fast** lane (nothing
    charmc compiles: not charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml or a std module charmc imports) is
    merged onto the trunk with its fmt/regen drift, runs preflight and GATE_TESTS, and lands alone in minutes;

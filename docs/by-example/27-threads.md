@@ -15,8 +15,7 @@ fn sum(xs: []u32) u64 {
     s
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     var data: [100]u32 = [0u32] ** 100
     for (i, x) in (&mut data).enumerate() { *x = i.truncate(u32) +% 1 }
@@ -50,11 +49,32 @@ $ charmi run 27-threads.charmi
   `select` beside the work's channel. `fiber.scope` is the same for fibers.
 - `thread.Scope` is the lower level: `scope.spawn(stack_size, closure)` returns a linear handle you `join`, and a
   closure that cannot start comes back in the error.
-- A loop over a slice needs no scope by hand: `thread.Pool.init(alloc)` (one thread per core) runs
+- A loop over a slice needs no scope by hand: `defer let pool = thread.Pool.init(alloc)` (one thread per core,
+  started once and parked between calls) runs
   `pool.for_each_mut(&mut chunks, fn (c) { c.tick() })`, `pool.for_each(xs, f)`, `pool.chunks(xs, 64, f)`,
   `pool.parallel_for(n, fn |&total| (i) { .. })` and `let lights = pool.map(xs, fn (c) { c.light() })?` (a `List`,
   in order).  An idle thread steals work from a busy one, and the closure borrows as a scope's threads do;
   `thread.par_map(alloc, xs, f)` and friends are the one-call forms (tests/run/thread_pool_loops.charmi).
+  `pool.scope(fn |&world| (s) { for shard in world.shards() { s.spawn(fn |shard| () { tick(shard) }) } })` is
+  `thread.scope` on the parked workers: no thread is created per scope, so a game tick can fan out every phase.
+- Collections cross threads as their elements do: a `Map`, `List`, `Set` or `Deque` is `Sync` when its keys and
+  elements are, so pool tasks read one shared map directly, and change disjoint parts of one through the pool
+  (tests/run/sync_collections.charmi):
+
+  ```charmi
+  let lens = pool.map(&keys, fn |&regions| (k) { count(&regions, *k) })?   // parallel read of `&Map`
+  pool.for_each_entry_mut(&mut regions, fn (k, cells) { tick(cells) })        // one task per entry
+  pool.chunks_mut(xs.as_mut_slice(), 64, fn (c) { for i in 0..c.len { c[i] += 1 } })   // disjoint chunks
+  let (left, right) = xs.split_at_mut(mid) ?? return                         // two halves, two threads
+  thread.par_for_each_entry_mut(alloc, &mut scores, fn (_, v) { *v *= 2 })  // `_`: the key is not used
+  ```
+
+  A parameter the closure does not use is written `_`.  The closure gets each part for one call: change data
+  through its parameter, not a capture; a `&mut` capture, or a captured lock that could keep a parameter past the
+  call, is C0005.  `mem.split_at_mut(xs, i)` splits any `[]mut T`; `thread.par_chunks_mut` and
+  `thread.par_for_each_entry_mut` are the one-call forms.
+
+  Two `&mut` of the same list at once do not compile (B0001); a collection of a `@not_sync` type is not `Sync`.
 - `.Relaxed` is the memory ordering of the atomic add. A scope's threads get `thread.GROUP_STACK` (1 MiB);
   `g.spawn_sized(stack_size, closure)` picks another, and the compiler checks the closure fits.
 - `m.with(fn (x) { .. })` runs a closure while holding the lock. `m.lock()` gives a guard you `unlock()`.

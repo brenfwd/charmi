@@ -39,8 +39,7 @@ pub const Hello = struct {
     @since(2) pub color: ?u8,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var stdout = env.stdout()
     let w = dyn io.Writer(&mut stdout)
     var out = Out.init(heap.page())

@@ -163,10 +163,14 @@ pub(package) fn is_plain_enum(comptime T: type) bool { schema.is_plain_enum(T) }
 // `.Fixed` (the enum's size in the protocol's byte order).
 pub(package) fn enum_kind(comptime T: type, comptime a: ?field) Kind { schema.enum_kind(T, a) }
 
-// The integer an enum's varint is read as: `i32` (Minecraft's VarInt) for
+// The integer an enum's varint is read as: `i32` (a legacy VarInt) for
 // enums up to 2 bytes, `i64` for `enum(u32)` and wider (their values may
 // not fit an `i32`).
 pub(package) fn enum_var_type(comptime T: type) type { schema.enum_var_type(T) }
+
+pub(package) fn enum_var(comptime proto: Protocol, comptime T: type) type {
+    schema.enum_var(proto, T)
+}
 
 pub(package) fn array_len(comptime T: type) usize { schema.array_len(T) }
 
@@ -178,7 +182,34 @@ pub(package) fn versions(comptime s: ?since, comptime u: ?until) Versions { sche
 pub(package) fn is_packet(comptime P: type) bool { schema.is_packet(P) }
 
 /// The `@wire.packet` id of `P` (`wire.packet_id(LoginStart)`; comptime).
-pub fn packet_id(comptime P: type) i32 { schema.packet_id(P) }
+pub fn packet_id(comptime P: type) i64 { schema.packet_id(P) }
+
+// `v`, a packet id read as `I` (`proto.id`), as an `i64`.
+fn id_value(comptime I: type, v: I) i64 {
+    let raw = to_bits(I, v)
+    comptime if signed_int(I) {
+        sign_extend(raw.bit_cast(i64), width(I))
+    } else {
+        raw.bit_cast(i64)
+    }
+}
+
+// The packet id `id` as the protocol's id type `I`; one that does not fit is a
+// compile error naming the packet.
+fn id_as(comptime I: type, comptime P: type, comptime id: i64) I {
+    comptime {
+        let v = from_bits(I, id.bit_cast(u64))
+        if id_value(I, v) != id {
+            @compile_error(
+                text.fmt(
+                    "std.wire: the id {} of packet `{}` does not fit the protocol's id type `{}` (`Protocol {{ id: .. }}`)",
+                    (id, P, I),
+                ),
+            )
+        }
+        v
+    }
+}
 
 /// Whether `T` is a std.wire message: a `@wire.packet` struct, or a dispatch enum (every variant carries one).
 pub fn is_message(comptime T: type) bool { ts_codec.is_message(T) }
@@ -343,14 +374,14 @@ pub const Endian = enum { Big, Little }
 
 /// How a varint maps to a number: `Leb` is the value's two's-complement bit
 /// pattern in 7-bit groups, least significant first (LEB128 for unsigned
-/// fields; Minecraft's VarInt / VarLong, where a negative number always takes
+/// fields; a legacy protocol's VarInt / VarLong, where a negative number always takes
 /// the maximum length); `Sleb` is signed LEB128 (sign-extended from the last
 /// group); `Zigzag` is protobuf's `sint32` / `sint64` (zigzag, then `Leb`).
 pub const VarEnc = enum { Leb, Sleb, Zigzag }
 
 /// What decode does with a varint longer than its value needs (`0x80 0x00`
 /// for 0), or with bits beyond the field's width in its last byte: `Accept`
-/// ignores them (vanilla Minecraft), `Reject` is `VarIntTooLong`.  Encode
+/// ignores them (some legacy protocols), `Reject` is `VarIntTooLong`.  Encode
 /// always writes the shortest form.
 pub const Overlong = enum { Accept, Reject }
 
@@ -362,7 +393,7 @@ pub const VarKind = struct {
 
     /// LEB128, canonical encodings only.
     pub const LEB: VarKind = VarKind { enc: VarEnc.Leb, overlong: Overlong.Reject }
-    /// LEB128 accepting overlong encodings (Minecraft's VarInt and VarLong).
+    /// LEB128 accepting overlong encodings (a legacy protocol's VarInt and VarLong).
     pub const LEB_LENIENT: VarKind = VarKind { enc: VarEnc.Leb, overlong: Overlong.Accept }
 }
 
@@ -394,6 +425,12 @@ pub const Protocol = struct {
     pub prefix: Prefix,
     pub max_len: usize,
     pub unit: Unit = Unit.Bytes,
+    /// The integer type a packet id is written as (a varint of this type;
+    /// default `i32`).  An id that does not fit it is a compile error.
+    pub id: type = i32,
+    /// The integer type a varint enum's value is written as; None picks `i32`
+    /// for enums up to 2 bytes and `i64` for wider ones.
+    pub enum_var: ?type = None,
 }
 
 // -- the annotation ------------------------------------------------------------
@@ -545,7 +582,7 @@ pub const counted_by = struct {
 /// `dispatch` matches (a varint of the protocol's kind before the fields).
 @annotation
 pub const packet = struct {
-    pub id: i32,
+    pub id: i64,
 }
 
 /// `@wire.skip([id, ..])` on a dispatch enum: the packet ids of its state
@@ -554,7 +591,7 @@ pub const packet = struct {
 /// skips nothing.
 @annotation
 pub const skip = struct {
-    pub ids: []i32,
+    pub ids: []i64,
 }
 
 /// The run-time context of a decode or encode: the protocol version that
@@ -1322,11 +1359,16 @@ pub fn encode_packet(
         if not (comptime packet_versions(P)).has(cx.version) {
             return Err(
                 Error.UnknownId(
-                    fault(comptime short_name(P), out.mark(), comptime packet_id(P) as i64, 0),
+                    fault(comptime short_name(P), out.mark(), comptime packet_id(P), 0),
                 ),
             )
         }
-        out.varint(comptime short_name(P), i32, proto.varint, comptime packet_id(P))?
+        out.varint(
+            comptime short_name(P),
+            proto.id,
+            proto.varint,
+            comptime id_as(proto.id, P, packet_id(P)),
+        )?
         write_struct(proto, P, p, out, cx, comptime short_name(P))
     }
 }
@@ -1369,9 +1411,9 @@ fn packet_from(
 ) Error!P {
     comptime if P.kind_of == TypeKind.Enum { return dispatch_from(proto, P, data, r, cx) }
     comptime if linear_problem(P).len > 0 { comptime @compile_error_at(P, linear_problem(P)) }
-    let id = r.varint(comptime short_name(P), data, i32, proto.varint)?
+    let id = id_value(proto.id, r.varint(comptime short_name(P), data, proto.id, proto.varint)?)
     if id != (comptime packet_id(P)) or not (comptime packet_versions(P)).has(cx.version) {
-        return Err(Error.UnknownId(fault(comptime short_name(P), 0, id as i64, 0)))
+        return Err(Error.UnknownId(fault(comptime short_name(P), 0, id, 0)))
     }
     let p = read_struct(proto, P, data, r, cx, comptime short_name(P))?
     whole(P, p, data, r)
@@ -1400,10 +1442,10 @@ fn dispatch_from(
     cx: Ctx,
 ) Error!E {
     comptime check_dispatch(E)
-    let id = r.varint(comptime short_name(E), data, i32, proto.varint)?
+    let id = id_value(proto.id, r.varint(comptime short_name(E), data, proto.id, proto.varint)?)
     match dispatch_id(proto, E, data, r, id, cx)? {
         Some(p) => Ok(p),
-        None => Err(Error.UnknownId(fault(comptime short_name(E), 0, id as i64, 0))),
+        None => Err(Error.UnknownId(fault(comptime short_name(E), 0, id, 0))),
     }
 }
 
@@ -1425,32 +1467,32 @@ pub fn dispatch_skipping(comptime proto: Protocol, comptime E: type, data: []u8,
         comptime @compile_error_at(@caller_span(), schema.owned_problem(E, "decode_packet_owned"))
     }
     var r = In { pos: 0 }
-    let id = r.varint(comptime short_name(E), data, i32, proto.varint)?
+    let id = id_value(proto.id, r.varint(comptime short_name(E), data, proto.id, proto.varint)?)
     match dispatch_id(proto, E, data, &mut r, id, cx)? {
         Some(p) => Ok(Some(p)),
         None => {
             if is_skipped(E, id) { return Ok(None) }
-            Err(Error.UnknownId(fault(comptime short_name(E), 0, id as i64, 0)))
+            Err(Error.UnknownId(fault(comptime short_name(E), 0, id, 0)))
         },
     }
 }
 
 /// The ids `E`'s `@wire.skip(..)` lists (empty without one).
-pub fn skipped(comptime E: type) []i32 {
+pub fn skipped(comptime E: type) []i64 {
     comptime {
         match annotation.of_type(E, skip) { Some(s) => s.ids, None => &NO_IDS }
     }
 }
 
 /// `id` is in `E`'s `@wire.skip(..)`.
-pub fn is_skipped(comptime E: type, id: i32) bool {
+pub fn is_skipped(comptime E: type, id: i64) bool {
     for s in skipped(E) {
-        if s == id { return true }
+        if (s as i64) == id { return true }
     }
     false
 }
 
-const NO_IDS: [0]i32 = []
+const NO_IDS: [0]i64 = []
 
 // The packet of `E` with id `id` (read already), decoded from `r` to the
 // end of `data`; None when `E` has no packet with that id at `cx`'s version.
@@ -1459,7 +1501,7 @@ fn dispatch_id(
     comptime E: type,
     data: []u8,
     r: &mut In,
-    id: i32,
+    id: i64,
     cx: Ctx,
 ) Error!?E {
     // (A type that is not an enum is `check_dispatch`'s one error, not an N0004 here.)
@@ -1495,7 +1537,7 @@ fn dispatch_id(
 
 /// How a stream is cut into messages: a length prefix (`prefix`; a varint
 /// of at most `max_bytes` bytes when given), then that many bytes, at least
-/// `min` and at most `max`.  Minecraft: `Framing { prefix: .Varint,
+/// `min` and at most `max`.  A legacy game protocol: `Framing { prefix: .Varint,
 /// max_bytes: Some(3), min: 1, max: 2097151 }`.
 pub const Framing = struct {
     pub prefix: Prefix,
@@ -1595,7 +1637,7 @@ pub fn end_frame(
 // -- common custom types -----------------------------------------------------
 
 /// A UUID: 16 bytes, the most significant first (RFC 9562 byte order;
-/// Minecraft's two big-endian longs), whatever the protocol's `endian`.
+/// a legacy protocol's two big-endian longs), whatever the protocol's `endian`.
 pub const Uuid = struct {
     pub hi: u64,
     pub lo: u64,

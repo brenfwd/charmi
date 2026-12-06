@@ -109,6 +109,17 @@ class FixEngineTest(unittest.TestCase):
         self.assertIn("charmi fix: 2 rewrites in 1 of 1 files (no-id 2)", r.stderr)
         self.assertEqual(stats(r.stderr)["passes"], 2)
 
+    def test_a_field_to_method_rewrite_applies_once(self):
+        # `$r.body => $r.body()`: the output's callee `r.body` is a method, not the field the pattern names, so the
+        # rule does not match its own output again (it once gave `r.body()()()...`).
+        src = self.write("req.charmi", "pub fn f(r: &Req) []u8 { r.body }\n")
+        r = self.fix("-e", "$r.body => $r.body()", "--verify=parse", src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pub fn f(r: &Req) []u8 { r.body() }\n", self.read(src))
+        again = self.fix("-e", "$r.body => $r.body()", "--verify=parse", src)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("{ r.body() }\n", self.read(src))
+
     def test_rules_that_undo_each_other_are_named(self):
         r_path = self.write("r.charmi", rules(rule("to-len", "size", "$recv.len()"), rule("to-size", "len", "$recv.size()")))
         for verify in ("--verify=check", "--verify=parse"):
@@ -179,8 +190,8 @@ class FixEngineTest(unittest.TestCase):
 
     def test_budget_counts_the_work(self):
         # Typed: the 97 files without the word are neither analyzed nor parsed (the prefilter).
-        # The 3 others are their own programs: a pass that matches (3 analyses, 3 parses) and
-        # verifies (3 analyses), then one that finds nothing (3 analyses, 3 parses).
+        # The first of the 3 is a program; the other two share one probe analysis: a pass that matches (2
+        # analyses), verifies (2) and one that finds nothing (2), 3 parses each pass.
         r_path = self.budget_files()
         r = self.fix("--rule", r_path, "--stats", "--diff", "src")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -189,7 +200,7 @@ class FixEngineTest(unittest.TestCase):
         self.assertEqual(s["prefiltered"], 97)
         self.assertEqual(s["parses"], 6)
         self.assertEqual(s["passes"], 1)
-        self.assertEqual(s["analyses"], 9)
+        self.assertEqual(s["analyses"], 6)
         self.assertEqual(s["rewrites"], 3)
         self.assertEqual(s["parallel"], 0)
         self.assertEqual(r.stdout.count("+pub fn second(b: &Bag) u32 { b.len() }"), 3)

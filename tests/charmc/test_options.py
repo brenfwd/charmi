@@ -32,7 +32,7 @@ APP_MAIN = """import std.build
 pub fn main(env: Env) !void {
     errdefer env.finish()
     var out = env.stdout()
-    out.println(u32, build.option(u32, "max_players"))?
+    out.println("{}", build.option(u32, "max_players"))?
     comptime if build.option(bool, "verbose") { out.print("verbose\\n")? }
     out.print(build.option([]u8, "motd"))?
     out.print("\\n")?
@@ -111,7 +111,7 @@ class ValueTests(OptionTest):
 
     def test_negative_integer(self) -> None:
         pkg = self.app(APP_TOML.replace("max_players = 20", "delta = -5"),
-                       APP_MAIN.replace('u32, build.option(u32, "max_players")', 'i32, build.option(i32, "delta")')
+                       APP_MAIN.replace('build.option(u32, "max_players")', 'build.option(i32, "delta")')
                        .replace('build.option(bool, "verbose")', 'false'))
         self.assertTrue(self.run_ok(pkg).startswith("-5\n"))
 
@@ -121,10 +121,10 @@ class ErrorTests(OptionTest):
         pkg = self.app(main=APP_MAIN.replace('"max_players"', '"max_playes"'))
         self.assertEqual(self.check_err(pkg),
                          "error[K0003]: option `max_playes` is not declared in charmi.toml\n"
-                         " --> src/main.charmi:6:40\n"
+                         " --> src/main.charmi:6:41\n"
                          "  |\n"
-                         '6 |     out.println(u32, build.option(u32, "max_playes"))?\n'
-                         "  |                                        ^^^^^^^^^^^^ not in `[options]`\n"
+                         '6 |     out.println("{}", build.option(u32, "max_playes"))?\n'
+                         "  |                                         ^^^^^^^^^^^^ not in `[options]`\n"
                          "  = help: did you mean `max_players`?  options are: max_players, verbose, motd\n"
                          "\n"
                          "error: aborting due to 1 previous error\n")
@@ -149,8 +149,7 @@ class ErrorTests(OptionTest):
         self.assertIn("= help: read it as an integer type such as `u32`, or change its default under [options]\n", err)
 
     def test_value_does_not_fit(self) -> None:
-        pkg = self.app(main=APP_MAIN.replace('build.option(u32, "max_players")', 'build.option(u8, "max_players")')
-                       .replace("println(u32", "println(u8"))
+        pkg = self.app(main=APP_MAIN.replace('build.option(u32, "max_players")', 'build.option(u8, "max_players")'))
         self.assertIn("option `max_players` is 20", self.run_ok(pkg, "--option", "max_players=20") and "option `max_players` is 20")
         err = self.check_err(pkg, "--option", "max_players=300")
         self.assertIn("error[K0003]: option `max_players` is 300, which does not fit `u8`\n", err)
@@ -275,7 +274,7 @@ class DependencyTests(OptionTest):
         self.write("util/src/util.charmi",
                    'import std.build\n\npub fn loud() bool { comptime if build.option(bool, "loud") { true } else { false } }\n')
         main = ('import std.build\nimport util\n\npub fn main(env: Env) !void {\n    errdefer env.finish()\n'
-                '    var out = env.stdout()\n    out.println(bool, util.loud())?\n    out.println(u32, build.option(u32, "max_players"))?\n'
+                '    var out = env.stdout()\n    out.println("{}", util.loud())?\n    out.println("{}", build.option(u32, "max_players"))?\n'
                 '    env.finish()\n    Ok()\n}\n')
         pkg = self.app(APP_TOML + '\n[dependencies]\nutil = { path = "../util" }\n', main)
         self.assertEqual(self.run_ok(pkg), "false\n20\n")

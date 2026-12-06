@@ -17,8 +17,7 @@ fn names(alloc: Allocator, all: [][]u8) !List(String) {
     Ok(out)
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     let alloc = env.allocator()
     defer var ns = names(alloc, &["ada", "grace", "ada"])?
     defer var seen = Set([]u8).init(alloc)

@@ -56,8 +56,7 @@ fn fib(n: u64) u64 {  // an ordinary function ...
 }
 const FIB_30: u64 = fib(30)  // ... run by the compiler: a module `const` is computed at compile time
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     out.println("{} {} {}", max(u8, 3, 9), max(f64, 2.5, -1.0), largest(&[4u32, 11, 7]))?
     var s = Stack(u32, 2).init(0)

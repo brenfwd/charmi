@@ -36,6 +36,9 @@ lookup of a run).
 8. **Reviewers get the diff range (`./x changed BASE`) and the checklist, not your conclusion**, and report
    `file:line -- defect -- failing scenario`, most severe first, 15 at most.
 
+Workspaces (jj): never `jj workspace forget` + `rm` by hand; use `python3 tools/vcs.py -C <main> workspace-remove NAME`
+(snapshots, refuses unpushed work).  Before `jj rebase -s X`, check `jj log -r 'X:: & working_copies()'`.
+
 ## Model tiers
 
 | Tier | Claude Code | Antigravity (Gemini only) | Work |

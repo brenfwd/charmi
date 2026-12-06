@@ -15,8 +15,7 @@ const LISTENER: event.Token = 1
 const WAKER: event.Token = 2
 const CLIENT: event.Token = 3
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let net = env.net()
 

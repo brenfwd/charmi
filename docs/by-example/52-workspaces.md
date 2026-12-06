@@ -68,8 +68,7 @@ import geometry.shapes
 import std.io
 import textkit.count
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     out.println("area {}, vowels {}", shapes.area(3, 4), count.vowels("education"))?
     Ok()

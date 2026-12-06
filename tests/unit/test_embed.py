@@ -294,25 +294,25 @@ class MissingHintTests(EmbedCase):
 
     def test_missing_file_shows_the_hint(self):
         proc = self.check("""\
-            const JAR: []u8 = @embed_file("staged/server.jar", missing = "run tools/regen-vanilla.sh 26.3")
-            pub fn main() i32 { JAR.len.truncate(i32) }
+            const BLOB: []u8 = @embed_file("staged/data.bin", missing = "run tools/regen-data.sh 26.3")
+            pub fn main() i32 { BLOB.len.truncate(i32) }
             """)
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("error[C0201]: cannot embed `staged/server.jar`: no such file", proc.stderr)
-        self.assertIn("= help: run tools/regen-vanilla.sh 26.3", proc.stderr)
+        self.assertIn("error[C0201]: cannot embed `staged/data.bin`: no such file", proc.stderr)
+        self.assertIn("= help: run tools/regen-data.sh 26.3", proc.stderr)
 
     def test_present_file_ignores_the_hint(self):
-        self.write("staged/server.jar", b"jar")
+        self.write("staged/data.bin", b"jar")
         proc = self.check("""\
-            const JAR: []u8 = @embed_file("staged/server.jar", missing = "run tools/stage.sh")
-            pub fn main() i32 { JAR.len.truncate(i32) }
+            const BLOB: []u8 = @embed_file("staged/data.bin", missing = "run tools/stage.sh")
+            pub fn main() i32 { BLOB.len.truncate(i32) }
             """)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_unknown_option_is_t0101(self):
         proc = self.check("""\
-            const JAR: []u8 = @embed_file("x.bin", max = 3)
-            pub fn main() i32 { JAR.len.truncate(i32) }
+            const BLOB: []u8 = @embed_file("x.bin", max = 3)
+            pub fn main() i32 { BLOB.len.truncate(i32) }
             """)
         self.assertIn("error[T0101]: `@embed_file` has no such option", proc.stderr)
         self.assertIn("missing = ", proc.stderr)

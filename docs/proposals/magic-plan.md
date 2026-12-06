@@ -179,8 +179,7 @@ Every program and many tests open and close the same way: `defer env.finish()` i
 Before (`docs/by-example/01-hello-world.charmi`, `~/projects/agentio/src/server/app.charmi:102`):
 
 ```charmi
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     env.stdout().println("Hello, {}!", "world")
 }
 
