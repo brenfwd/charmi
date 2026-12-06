@@ -869,9 +869,8 @@ def heavy_stage():
 
 
 # Variables naming one tree's artifacts that a stage must not inherit from the runner's environment: CHARMC (the
-# compiler under test), and the vendored cache variables Steps.isolated_env sets for the worktree.
-TREE_PRIVATE_ENV = ("CHARMC", "CHARMI_LLVM_LIBC_CACHE", "CHARMI_VENDORED_SHARED_CACHE")
-VENDORED_VIEW_DIR = "vendored-view"  # build/<this>: the worktree's view of the vendored cache
+# compiler under test) and a cache directory the runner was started with.
+TREE_PRIVATE_ENV = ("CHARMC", "CHARMI_LLVM_LIBC_CACHE")
 
 
 class Steps:
@@ -925,21 +924,9 @@ class Steps:
             f.write(out + ("" if ok else f"\nGATE FAILED {stage}\n"))
 
     def isolated_env(self) -> dict:
-        """The environment of a stage: only artifacts of this worktree's merged tree.  No inherited CHARMC (a
-        compiler of another tree), and vendored links through the worktree's own view of the shared cache
-        (tools/vendored_view.py), refreshed for the tree checked out now: charmc links the newest entry of a
-        library, and another lane's recipe (a new define) must not be it."""
-        env = {k: v for k, v in os.environ.items() if k not in TREE_PRIVATE_ENV}
-        script = os.path.join(self.worktree, "tools", "vendored_view.py")
-        if not os.path.isfile(script):  # a tree from before the view
-            return env
-        view = os.path.join(self.worktree, "build", VENDORED_VIEW_DIR)
-        done = subprocess.run(["python3", "-I", script, view], cwd=self.worktree, capture_output=True, text=True,
-                              env=env, check=False)
-        if done.returncode != 0:
-            log(f"NOTE vendored view of {self.worktree} not refreshed: {last_lines(done.stdout + done.stderr, 2)}")
-            return env
-        return {**env, **dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)}
+        """The environment of a stage: no inherited CHARMC (a compiler of another tree).  Vendored libraries need
+        nothing more: charmc links only the entry of its own tree's recipe (recipes.charmi)."""
+        return {k: v for k, v in os.environ.items() if k not in TREE_PRIVATE_ENV}
 
     def begin(self) -> None:
         """A new train: the previous train's stage and gate logs go, so that `./x why queue` shows only this one's."""

@@ -2975,35 +2975,18 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
 
 
 class IsolatedEnvTests(unittest.TestCase):
-    """A stage sees only its worktree's artifacts: no inherited CHARMC, and the worktree's vendored view."""
+    """A stage sees only its worktree's artifacts: no inherited CHARMC."""
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d)
         os.makedirs(os.path.join(self.d, "tools"))
 
-    def env(self, script: str | None):
-        if script is not None:
-            with open(os.path.join(self.d, "tools", "vendored_view.py"), "w", encoding="utf-8") as f:
-                f.write(script)
+    def env(self):
         with mock.patch.dict(os.environ, {"CHARMC": "/other/tree/charmc", "CHARMI_LLVM_LIBC_CACHE": "/stale/view"}):
             return qr.Steps(self.d).isolated_env()
 
-    def test_a_tree_without_the_view_still_drops_another_trees_compiler(self):
-        env = self.env(None)
+    def test_another_trees_compiler_and_cache_are_dropped(self):
+        env = self.env()
         self.assertNotIn("CHARMC", env)
         self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
-
-    def test_the_view_script_names_the_cache_variables(self):
-        script = ("import sys\nprint('CHARMI_LLVM_LIBC_CACHE=' + sys.argv[1])\n"
-                  "print('CHARMI_VENDORED_SHARED_CACHE=/shared')\n")
-        env = self.env(script)
-        self.assertEqual(env["CHARMI_LLVM_LIBC_CACHE"], os.path.join(self.d, "build", qr.VENDORED_VIEW_DIR))
-        self.assertEqual(env["CHARMI_VENDORED_SHARED_CACHE"], "/shared")
-        self.assertNotIn("CHARMC", env)
-
-    def test_a_failing_view_script_is_noted_and_the_stage_runs_without_it(self):
-        with mock.patch.object(qr, "log") as log:
-            env = self.env("raise SystemExit('boom')\n")
-        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
-        self.assertIn("vendored view", log.call_args[0][0])
