@@ -684,5 +684,39 @@ class DevbuildConcurrencyTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(dev)), ["charmc", "charmc.src"])  # each run's private directory is gone
 
 
+class DevbuildCompilerChoiceTests(DevbuildConcurrencyTests):
+    """build/dev/charmc compiles the next tree only when it was built from an ancestor of HEAD.  A queue worktree
+    reset to the next batch's merge kept the last batch's dev compiler, which had an evicted lane's language change
+    and the same trunk base, and rejected charmc/src with I0002 on `fmt.cli.main` (2026-12-06)."""
+
+    def tagged_charmc(self, path: str, tag: str) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho {tag} > "$2"\n')
+        os.chmod(path, 0o755)
+
+    def build_with_dev_from(self, dev_head: str) -> str:
+        home = os.path.join(self.tmp, "home")
+        self.tagged_charmc(os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc"), "trunk")
+        dev = os.path.join(self.repo, "build", "dev")
+        self.tagged_charmc(os.path.join(dev, "charmc"), "dev")
+        with open(os.path.join(dev, "charmc.src"), "w", encoding="utf-8") as f:
+            f.write(f"src k\nbase b\nhead {dev_head}\n")
+        done = subprocess.run([os.path.join(self.repo, "tools", "coord", "devbuild.sh")], cwd=self.repo,
+                              env=dict(self.env, HOME=home), capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(os.path.join(dev, "charmc"), encoding="utf-8") as f:
+            return f.read().strip()
+
+    def test_a_dev_compiler_of_another_branch_is_not_used(self) -> None:
+        git(self.repo, "checkout", "-qb", "other")
+        other = commit_file(self.repo, "lane.txt", "evicted lane\n")
+        git(self.repo, "checkout", "-q", "master")
+        self.assertEqual(self.build_with_dev_from(other), "trunk")
+
+    def test_a_dev_compiler_of_an_ancestor_is_reused(self) -> None:
+        self.assertEqual(self.build_with_dev_from(git(self.repo, "rev-parse", "HEAD")), "dev")
+
+
 if __name__ == "__main__":
     unittest.main()

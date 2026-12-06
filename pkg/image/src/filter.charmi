@@ -1,0 +1,209 @@
+// image.filter: separable Gaussian blur and Sobel gradients.  Borders read the image mirrored (`Edge.Reflect`).
+
+import core
+import core.Image
+import core.ImageError
+import core.View
+import geometry.Edge
+import std.collections.List
+import std.math.float
+import std.mem.Allocator
+import std.testing
+
+/// A kernel radius never exceeds this many pixels (sigma up to about 340).
+const MAX_RADIUS: u16 = 1024
+
+/// The normalized 1-D Gaussian of standard deviation `sigma`, radius ceil(3 sigma) (2r + 1 taps).
+fn gaussian_kernel(alloc: Allocator, sigma: f32) ImageError!List(f32) {
+    let r: u16 = if sigma > 0.0 {
+        u16.try_from(float.ceil_f32(float.minimum_f32(3.0 * sigma, MAX_RADIUS as f32)) as f64) ?? 0
+    } else {
+        0
+    }
+    var k = List(f32).init(alloc)
+    let mid = r as usize
+    match k.resize(2 * mid + 1, 0.0) {
+        Ok(_) => {},
+        Err(_) => {
+            k.deinit()
+            return Err(ImageError.OutOfMemory)
+        },
+    }
+    let ws = k.as_mut_slice()
+    var sum: f32 = 0.0
+    for d in 0..((r as u32) + 1) {
+        let df = (u16.try_from(d) ?? 0) as f32
+        let w = if r == 0 { 1.0 } else { float.exp_f32(-(df * df) / (2.0 * sigma * sigma)) }
+        let lo = mid -% (d as usize)
+        let hi = mid +% (d as usize)
+        if lo < ws.len { ws[lo] = w }
+        if hi < ws.len { ws[hi] = w }
+        sum += if d == 0 { w } else { 2.0 * w }
+    }
+    for i in 0..ws.len { ws[i] = ws[i] / sum }
+    Ok(k)
+}
+
+/// Mirrors index `i` (which may be off either end by up to the image size) into 0..n.
+fn reflect(i: i64, n: i64) i64 {
+    if n <= 1 { return 0 }
+    var j = i
+    if j < 0 { j = 0 -% j }
+    let period = 2 *% n -% 2
+    j = j.checked_rem(period) ?? 0
+    if j >= n { period -% j } else { j }
+}
+
+/// `src` convolved along one axis with the odd-length `kernel`, as `f32` samples.
+fn convolve_axis(
+    comptime T: type,
+    alloc: Allocator,
+    src: View(T),
+    kernel: []f32,
+    vertical: bool,
+) ImageError!Image(f32) {
+    comptime assert_free(T)
+    var out = Image(f32).init(alloc, src.width, src.height, src.channels)?
+    let ch = src.channels as usize
+    let r = (kernel.len / 2).truncate(i64)
+    let w = src.width as i64
+    let h = src.height as i64
+    for y in 0..src.height {
+        let dst = out.row_mut(y as usize)
+        for x in 0..src.width {
+            for c in 0..ch {
+                var acc: f32 = 0.0
+                for k in 0..kernel.len {
+                    let off = k.truncate(i64) -% r
+                    let sx = if vertical { x as i64 } else { reflect((x as i64) +% off, w) }
+                    let sy = if vertical { reflect((y as i64) +% off, h) } else { y as i64 }
+                    let v = src.at(usize.try_from(sx) ?? 0, usize.try_from(sy) ?? 0, c)
+                    acc += kernel[k] * core.to_f32(T, v)
+                }
+                let i = (x as usize) *% ch +% c
+                if i < dst.len { dst[i] = acc }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `src` blurred by a Gaussian of standard deviation `sigma` pixels (two 1-D passes); `sigma <= 0` copies it.
+pub fn gaussian_blur(comptime T: type, alloc: Allocator, src: View(T), sigma: f32) ImageError!Image(
+    T,
+) {
+    comptime assert_free(T)
+    let k = gaussian_kernel(alloc, sigma)?
+    defer k.deinit()
+    let across = convolve_axis(T, alloc, src, k.as_slice(), false)
+    var tmp = across?
+    let down = convolve_axis(f32, alloc, tmp.view(), k.as_slice(), true)
+    tmp.deinit()
+    var blurred = down?
+    defer blurred.deinit()
+    convert_from_f32(T, alloc, blurred.view())
+}
+
+/// `src` (f32 samples) as a `T` image.
+fn convert_from_f32(comptime T: type, alloc: Allocator, src: View(f32)) ImageError!Image(T) {
+    comptime assert_free(T)
+    var out = Image(T).init(alloc, src.width, src.height, src.channels)?
+    for y in 0..(src.height as usize) {
+        let s = src.row(y)
+        let dst = out.row_mut(y)
+        for i in 0..dst.len {
+            if i < s.len { dst[i] = core.from_f32(T, s[i]) }
+        }
+    }
+    Ok(out)
+}
+
+/// The direction of a derivative.
+pub const Axis = enum {
+    /// d/dx: positive where the image gets brighter to the right.
+    X,
+    /// d/dy: positive where the image gets brighter downwards.
+    Y,
+}
+
+/// The 3 x 3 Sobel derivative of a gray image along `axis`, in sample units (a step of 1 between two flat
+/// regions gives 4 at the edge).
+pub fn sobel(comptime T: type, alloc: Allocator, src: View(T), axis: Axis) ImageError!Image(f32) {
+    comptime assert_free(T)
+    if src.channels != core.GRAY { return Err(ImageError.BadChannels) }
+    // Smoothing [1 2 1] across the axis, difference [-1 0 1] along it.
+    let smooth = [1.0f32, 2.0, 1.0]
+    let diff = [-1.0f32, 0.0, 1.0]
+    let first = convolve_axis(T, alloc, src, if axis == Axis.X { &diff } else { &smooth }, false)
+    var tmp = first?
+    let second = convolve_axis(
+        f32,
+        alloc,
+        tmp.view(),
+        if axis == Axis.X { &smooth } else { &diff },
+        true,
+    )
+    tmp.deinit()
+    second
+}
+
+/// The Sobel gradient magnitude sqrt(dx^2 + dy^2) of a gray image.
+pub fn gradient_magnitude(comptime T: type, alloc: Allocator, src: View(T)) ImageError!Image(f32) {
+    comptime assert_free(T)
+    var gx = sobel(T, alloc, src, Axis.X)?
+    let gy_r = sobel(T, alloc, src, Axis.Y)
+    var gy = match gy_r {
+        Ok(g) => g,
+        Err(e) => {
+            gx.deinit()
+            return Err(e)
+        },
+    }
+    let ys = gy.data()
+    let xs = gx.data_mut()
+    for i in 0..xs.len {
+        if i < ys.len { xs[i] = float.sqrt_f32(xs[i] * xs[i] + ys[i] * ys[i]) }
+    }
+    gy.deinit()
+    Ok(gx)
+}
+
+fn near(a: f32, b: f32) bool { float.abs_f32(a - b) < 0.01 }
+
+test "gaussian blur keeps flat images and the sum of an impulse" (alloc: Allocator) {
+    var flat = Image(u8).init(alloc, 5, 4, core.RGB)?
+    defer flat.deinit()
+    flat.fill(77)
+    var b = gaussian_blur(u8, alloc, flat.view(), 1.5)?
+    defer b.deinit()
+    testing.expect(b.data() == flat.data())?
+    var dot = Image(f32).init(alloc, 9, 9, core.GRAY)?
+    defer dot.deinit()
+    let _ = dot.set(4, 4, 0, 1.0)
+    var g = gaussian_blur(f32, alloc, dot.view(), 1.0)?
+    defer g.deinit()
+    var sum: f32 = 0.0
+    for v in g.data() { sum += v }
+    testing.expect(
+        near(sum, 1.0) and g.at(4, 4, 0) > g.at(5, 4, 0) and near(g.at(3, 4, 0), g.at(5, 4, 0)),
+    )?
+}
+
+test "sobel on a vertical step" (alloc: Allocator) {
+    var im = Image(u8).init(alloc, 6, 3, core.GRAY)?
+    defer im.deinit()
+    for y in 0..(3 as usize) {
+        for x in 3..(6 as usize) { let _ = im.set(x, y, 0, 10) }
+    }
+    var gx = sobel(u8, alloc, im.view(), Axis.X)?
+    defer gx.deinit()
+    var gy = sobel(u8, alloc, im.view(), Axis.Y)?
+    defer gy.deinit()
+    testing.expect(
+        near(gx.at(2, 1, 0), 40.0) and near(gx.at(3, 1, 0), 40.0) and near(gx.at(0, 1, 0), 0.0),
+    )?
+    testing.expect(near(gy.at(3, 1, 0), 0.0))?
+    var m = gradient_magnitude(u8, alloc, im.view())?
+    defer m.deinit()
+    testing.expect(near(m.at(2, 1, 0), 40.0))?
+}

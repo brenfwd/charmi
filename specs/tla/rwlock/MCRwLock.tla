@@ -1,0 +1,3 @@
+---- MODULE MCRwLock ----
+EXTENDS RwLock
+====

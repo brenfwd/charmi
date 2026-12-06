@@ -27,6 +27,7 @@ import checkers.borrow_fn.hlocal
 import checkers.borrow_fn.holder
 import checkers.borrow_fn.holds.carries_loans
 import checkers.borrow_fn.holds.deref_shape
+import checkers.borrow_fn.holds.holding_params_mask
 import checkers.borrow_fn.holds.reaches_raw
 import checkers.borrow_fn.holds.transfer_holds
 import checkers.borrow_fn.is_ext
@@ -42,6 +43,7 @@ import checkers.borrow_fn.local_of
 import checkers.borrow_fn.lower32
 import checkers.borrow_fn.lower64
 import checkers.borrow_fn.make_cfg
+import checkers.borrow_fn.moved_loan
 import checkers.borrow_fn.op_place
 import checkers.borrow_fn.operand_loans
 import checkers.borrow_fn.param_bit
@@ -701,11 +703,27 @@ pub fn untrack_call_args(
     Ok()
 }
 
+/// Summary mode: what `a` reads may be untracked (`escape_untracked`): it
+/// does not copy a harmless raw pointer (`reads_into_byte_ptr`) or define an
+/// integer whose address never becomes a pointer again
+/// (`HarmlessLocals.addr_ints`) or a pointer used only to reborrow
+/// (`HarmlessLocals.reborrow_ptrs`).
+pub fn untracks_at(c: &Cir, k: &Fc, a: &cir.Assign) bool {
+    not reads_into_byte_ptr(c, k, a) and not makes_untracked_nothing(k, a)
+}
+
+/// `a` defines a local in `HarmlessLocals.addr_ints` or `.reborrow_ptrs`.
+fn makes_untracked_nothing(k: &Fc, a: &cir.Assign) bool {
+    if a.dest.proj.len != 0 { return false }
+    let d = a.dest.local.raw()
+    shas(k.harmless.addr_ints.as_slice(), d) or shas(k.harmless.reborrow_ptrs.as_slice(), d)
+}
+
 /// Summary mode: `a` copies a raw pointer into a temporary that `find_byte_ptrs`
 /// found harmless (read from memory, or passed on from another such local):
 /// no loan is lost by reading it.
 pub fn reads_into_byte_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
-    if a.dest.proj.len != 0 or not shas(k.byte_ptrs.as_slice(), a.dest.local.raw()) {
+    if a.dest.proj.len != 0 or not shas(k.harmless.byte_ptrs.as_slice(), a.dest.local.raw()) {
         return false
     }
     // A root reads a projected place (`buf.ptr`); a flow passes on a whole local.
@@ -715,7 +733,7 @@ pub fn reads_into_byte_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
 /// Summary mode: `a` assigns into a raw pointer temporary whose only non-safe
 /// escape is `return` (`ret_ptrs`), so reading it reaches `result`, not `stored`.
 pub fn reads_into_ret_ptr(c: &Cir, k: &Fc, a: &cir.Assign) bool {
-    if a.dest.proj.len != 0 or not shas(k.ret_ptrs.as_slice(), a.dest.local.raw()) {
+    if a.dest.proj.len != 0 or not shas(k.harmless.ret_ptrs.as_slice(), a.dest.local.raw()) {
         return false
     }
     a.value is Rvalue.Use(_) or byte_ptr_place(c, &a.value).is_some()
@@ -746,7 +764,7 @@ fn byte_ptr_place(c: &Cir, rv: &Rvalue) ?Place {
 /// another local (`Some(p)`, `p as *u8`, `p.add(i)`, a copy into a `match`
 /// result) counts as harmless when that local is harmless in turn (the greatest
 /// set, found by removing the locals with another use).  Fills
-/// `k.byte_ptrs` and, in summary mode, `k.ret_ptrs` (also allowing `return p`).
+/// `k.harmless.byte_ptrs` and, in summary mode, `k.harmless.ret_ptrs` (also allowing `return p`).
 fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
     defer var cands = List(u32).init(k.alloc)
     // (from, into): `into = Some(from)` and the like (`byte_ptr_source`).
@@ -755,6 +773,8 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
     defer var safe = List(u32).init(k.alloc)
     defer var ret_safe = List(u32).init(k.alloc)
     defer var defs = List(u32).init(k.alloc)
+    defer var ints = AddrInts.init(k.alloc)
+    defer var reborrows = Reborrows.init(k.alloc)
     var oi: usize = 0
     while oi < k.order.len() {
         let bid = *(k.order.get(oi) ?? break)
@@ -763,15 +783,11 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
         for inst in c.inst_list(&bb) {
             inst_uses_defs(c, &inst, &mut total, &mut defs)?
             match inst {
-                Inst.Assign(a) => assign_byte_ptrs(
-                    k,
-                    c,
-                    ts,
-                    &a,
-                    &mut cands,
-                    &mut flows,
-                    &mut safe,
-                )?,
+                Inst.Assign(a) => {
+                    assign_byte_ptrs(k, c, ts, &a, &mut cands, &mut flows, &mut safe)?
+                    ints.assign(k, c, ts, &a)?
+                    reborrows.assign(k, c, ts, &a)?
+                },
                 Inst.Call(call) => call_byte_ptrs(k, c, ts, &call, &mut cands, &mut safe)?,
                 Inst.Discard(d) => plain_locals(&[d.operand], &mut safe)?,
                 _ => {},
@@ -782,21 +798,20 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
             plain_locals(&[v], &mut ret_safe)?
         }
     }
+    total.sort_unstable()
+    find_harmless_ints(k, total.as_slice(), &mut ints, &mut reborrows, &mut safe)?
     if k.summarizing {
         defer var ret_all = List(u32).init(k.alloc)
         ret_all.extend_from_slice(safe.as_slice())?
         ret_all.extend_from_slice(ret_safe.as_slice())?
-        total.sort_unstable()
         ret_all.sort_unstable()
         harmless_ptrs(
             cands.as_slice(),
             total.as_slice(),
             ret_all.as_slice(),
             flows.as_slice(),
-            &mut k.ret_ptrs,
+            &mut k.harmless.ret_ptrs,
         )?
-    } else {
-        total.sort_unstable()
     }
     safe.sort_unstable()
     harmless_ptrs(
@@ -804,7 +819,7 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
         total.as_slice(),
         safe.as_slice(),
         flows.as_slice(),
-        &mut k.byte_ptrs,
+        &mut k.harmless.byte_ptrs,
     )
 }
 
@@ -820,7 +835,8 @@ fn assign_byte_ptrs(
     safe: &mut List(u32),
 ) Abort!void {
     assign_candidate(k, c, ts, a, cands, flows)?
-    if a.value is Rvalue.Intrinsic(x) and copies_bytes(k, c, ts, &x)? {
+    if a.value is Rvalue.Intrinsic(x) and
+        (copies_bytes(k, c, ts, &x)? or plain_atomic(k, c, ts, &x)?) {
         plain_locals(c.op_list(x.args), safe)?
     } else if a.value is Rvalue.MakeSlice(m) {
         plain_locals(&[m.ptr], safe)?
@@ -855,6 +871,155 @@ fn assign_candidate(
         sadd(cands, dest)?
     }
     Ok()
+}
+
+/// `HarmlessLocals.addr_ints` and `.reborrow_ptrs` from what `find_byte_ptrs`
+/// gathered (`total` sorted); a pointer cast into a harmless integer is a
+/// safe use of it (`safe`).
+fn find_harmless_ints(
+    k: &mut Fc,
+    total: []u32,
+    ints: &mut AddrInts,
+    reborrows: &mut Reborrows,
+    safe: &mut List(u32),
+) Abort!void {
+    ints.safe.sort_unstable()
+    harmless_ptrs(
+        ints.cands.as_slice(),
+        total,
+        ints.safe.as_slice(),
+        ints.flows.as_slice(),
+        &mut k.harmless.addr_ints,
+    )?
+    reborrows.safe.sort_unstable()
+    harmless_ptrs(
+        reborrows.cands.as_slice(),
+        total,
+        reborrows.safe.as_slice(),
+        reborrows.flows.as_slice(),
+        &mut k.harmless.reborrow_ptrs,
+    )?
+    // A pointer turned into such an integer (`@bit_cast(usize, p)`) goes nowhere.
+    for (ptr, int) in ints.ptr_casts.as_slice() {
+        if shas(k.harmless.addr_ints.as_slice(), int) { safe.push(ptr)? }
+    }
+    Ok()
+}
+
+/// The integer locals `find_byte_ptrs` gathers for `Fc.addr_ints`: every
+/// whole integer local an assignment defines is a candidate; an integer
+/// operand of arithmetic or of a cast into one flows into it; the offset of a
+/// pointer `add`/`sub` is a safe use.  Any other use (a call argument, a
+/// store, a `return`, a cast into a pointer, a branch) disqualifies it.
+const AddrInts = linear struct {
+    cands: List(u32),
+    flows: List((u32, u32)),
+    safe: List(u32),
+    /// (pointer, integer): a whole pointer local cast into a candidate.
+    ptr_casts: List((u32, u32)),
+
+    fn init(alloc: Allocator) AddrInts {
+        AddrInts {
+            cands: List(u32).init(alloc),
+            flows: List((u32, u32)).init(alloc),
+            safe: List(u32).init(alloc),
+            ptr_casts: List((u32, u32)).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let AddrInts { cands, flows, safe, ptr_casts } = self
+        cands.deinit()
+        flows.deinit()
+        safe.deinit()
+        ptr_casts.deinit()
+    }
+
+    fn assign(self: &mut Self, k: &mut Fc, c: &Cir, ts: &mut Types, a: &cir.Assign) Abort!void {
+        if a.value is Rvalue.BinOp(b) and (c.eq(b.op, "ptr_add") or c.eq(b.op, "ptr_sub")) {
+            return plain_locals(&[b.rhs], &mut self.safe)
+        }
+        if a.dest.proj.len != 0 or not is_int(k, c, ts, a.dest)? { return Ok() }
+        let dest = a.dest.local.raw()
+        sadd(&mut self.cands, dest)?
+        // A pointer operand (`@bit_cast(usize, p)`) is where an address enters.
+        let (first, second): (?Operand, ?Operand) = match a.value {
+            Rvalue.BitCast(x) => (Some(x.operand), None),
+            _ => loaded_operands(&a.value),
+        }
+        for op in [first, second] {
+            let p = op_place(op ?? continue) ?? continue
+            if p.proj.len != 0 { continue }
+            if is_int(k, c, ts, p)? {
+                self.flows.push((p.local.raw(), dest))?
+            } else if is_plain_raw_ptr(k, c, ts, p)? {
+                self.ptr_casts.push((p.local.raw(), dest))?
+            }
+        }
+        Ok()
+    }
+}
+
+/// The value of place `p` is an integer.
+fn is_int(k: &mut Fc, c: &Cir, ts: &mut Types, p: Place) Abort!bool {
+    let ty = ptype(k, c, ts, p)?
+    Ok(ts.kind(ty) is Ty.Int(_))
+}
+
+/// The raw-pointer locals `find_byte_ptrs` gathers for `Fc.reborrow_ptrs`:
+/// a whole raw-pointer local cast or copied from a whole reference or raw
+/// pointer local is a candidate (a flow from a raw pointer); a reborrow
+/// through it (`&mut *p`, `&(*p).q`) is a safe use.  Any other use (a read
+/// or write through it, a call argument, a store, a `return`) disqualifies it.
+const Reborrows = linear struct {
+    cands: List(u32),
+    flows: List((u32, u32)),
+    safe: List(u32),
+
+    fn init(alloc: Allocator) Reborrows {
+        Reborrows {
+            cands: List(u32).init(alloc),
+            flows: List((u32, u32)).init(alloc),
+            safe: List(u32).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Reborrows { cands, flows, safe } = self
+        cands.deinit()
+        flows.deinit()
+        safe.deinit()
+    }
+
+    fn assign(self: &mut Self, k: &mut Fc, c: &Cir, ts: &mut Types, a: &cir.Assign) Abort!void {
+        if a.value is Rvalue.Ref(r) and deref_shape(c, r.place).1 {
+            return Ok(self.safe.push(r.place.local.raw())?)
+        }
+        if a.dest.proj.len != 0 or not is_raw_ptr(k, c, ts, a.dest)? { return Ok() }
+        let op = match a.value {
+            Rvalue.Use(u) => u.operand,
+            Rvalue.Cast(x) => x.operand,
+            Rvalue.BitCast(x) => x.operand,
+            _ => return Ok(),
+        }
+        let src = op_place(op) ?? return Ok()
+        if src.proj.len != 0 { return Ok() }
+        let dest = a.dest.local.raw()
+        if is_raw_ptr(k, c, ts, src)? {
+            self.flows.push((src.local.raw(), dest))?
+        } else {
+            let sty = ptype(k, c, ts, src)?
+            if not ts.is_ref(sty) { return Ok() }
+        }
+        sadd(&mut self.cands, dest)?
+        Ok()
+    }
+}
+
+/// The value of place `p` is a raw pointer.
+fn is_raw_ptr(k: &mut Fc, c: &Cir, ts: &mut Types, p: Place) Abort!bool {
+    let ty = ptype(k, c, ts, p)?
+    Ok(ts.kind(ty) is Ty.RawPtr(_))
 }
 
 /// `find_byte_ptrs` for one call: a raw pointer result of a callee that keeps
@@ -969,6 +1134,16 @@ fn copies_bytes(k: &mut Fc, c: &Cir, ts: &mut Types, x: &cir.Intrinsic) Abort!bo
     }
 }
 
+/// An atomic operation (`atomic.load`, `.swap`, `.cmpxchg`, ...) on a `T`
+/// that holds no loan and no raw pointer (an integer, a `bool`): it reads and
+/// writes plain bytes through its pointer and keeps nothing of it, and its
+/// other operands are plain values.
+fn plain_atomic(k: &mut Fc, c: &Cir, ts: &mut Types, x: &cir.Intrinsic) Abort!bool {
+    if not mem.starts_with(c.bytes(x.name), "atomic.") { return Ok(false) }
+    let t = x.type_arg ?? return Ok(false)
+    Ok(not carries_loans(k, ts, t)? and not reaches_raw(k, ts, t)?)
+}
+
 /// The pointer locals `a` reads or writes a value through (`x = *p`, `*p = x`:
 /// `p.read()`, `p.write(x)`), into `safe`, when the dataflow follows that
 /// value's loans itself or it holds no pointer at all: the access copies the
@@ -1044,7 +1219,10 @@ pub fn escape_untracked(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rval
         Rvalue.TakeElem(t) => untrack_place(k, c, ts, h, t.place, false),
         Rvalue.MakeView(m) => untrack_operand(k, c, ts, h, m.ref_, false),
         Rvalue.Upcast(u) => untrack_operand(k, c, ts, h, u.operand, false),
-        Rvalue.Intrinsic(x) => untrack_operands(k, c, ts, h, c.op_list(x.args), true),
+        Rvalue.Intrinsic(x) => {
+            if plain_atomic(k, c, ts, &x)? { return Ok() }
+            untrack_operands(k, c, ts, h, c.op_list(x.args), true)
+        },
         Rvalue.VectorOp(x) => untrack_operands(k, c, ts, h, c.op_list(x.args), true),
         _ => Ok(),
     }
@@ -1359,6 +1537,9 @@ pub fn summarize_in(
         let sl = k.loans.next_id()?
         k.static_loan = Some(sl)
         k.loans.push(Loan.new(sl, sink, false, None, false, NONE, NONE))?
+        // `moved_loan`: right after the static one.
+        let ml = k.loans.next_id()?
+        k.loans.push(Loan.new(ml, sink, true, None, false, NONE, NONE))?
         liveness(k, c)?
     }
     // After the setup: these read the callees' summaries, which a later round
@@ -1373,8 +1554,10 @@ pub fn summarize_in(
     var outside_own: u64 = 0
     var result: u64 = 0
     var result_own: u64 = 0
+    var result_moved: u64 = 0
     var fabricates = false
     var forged_stored = false
+    let moved = moved_sources(k, c, ts)?
     errdefer var h = List(u64).init(k.alloc)
     errdefer var hl = List(LoanId).init(k.alloc)
     var oi: usize = 0
@@ -1382,20 +1565,9 @@ pub fn summarize_in(
         let bid = *(k.order.get(oi) ?? break)
         oi +%= 1
         let outs = outs_of(k, bid) ?? continue
-        escapes |= outside_params(k, c, outs, SINK_HOLDER, &mut hl, &mut forged_stored)?
-        outside_own |= own_mask_of(k, c, hl.as_slice())?
-        for row in 0..STORE_TARGETS {
-            let held_here = outside_params(
-                k,
-                c,
-                outs,
-                behind_holder(row),
-                &mut hl,
-                &mut forged_stored,
-            )?
-            behind[row] |= held_here
-            outside_own |= own_mask_of(k, c, hl.as_slice())?
-        }
+        let (sunk, own) = outside_rows(k, c, moved, outs, &mut hl, &mut forged_stored, &mut behind)?
+        escapes |= sunk
+        outside_own |= own
         let bb = block_of(k, c, bid)?
         let v = match bb.term {
             Some(Terminator.Return(r)) => r.value ?? continue,
@@ -1408,24 +1580,19 @@ pub fn summarize_in(
         result |= mask_of(k, c, hl.as_slice())?
         result_own |= referent_params(k, c, h.as_slice(), hl.as_slice())?
         untrack_returned_read(k, c, ts, h.as_slice(), v)?
-        if k.forged_loan is Some(fl) and shas_loan(hl.as_slice(), fl) {
-            // The returned value holds a made-up reference.
-            fabricates = true
-            result |= made_up_targets(k, c, ts)?
-            result_own |= made_up_targets(k, c, ts)?
-        }
+        let (forged, made_up, moved) = returned_pseudo(k, c, ts, hl.as_slice())?
+        fabricates = fabricates or forged
+        result |= made_up
+        result_own |= made_up
+        result_moved |= moved
     }
     h.deinit()
     hl.deinit()
     // A laundered contents pseudo-loan (an address read out of `*p` turned into
     // an integer) is in `untracked_held` too: a caller untracks only the referent's contents.
     let laundered = own_mask_of(k, c, k.laundered.as_slice())?
-    // Only what their referents hold, for the contents pseudo-loans (`untrack_place`).
-    let untracked_held = mask_of(k, c, k.untracked.as_slice())?
-    var untracked = own_mask_of(k, c, k.untracked.as_slice())? | untraced_params_mask(k, c, ts)?
+    let (untracked, untracked_held) = untracked_masks(k, c, ts, forged_stored)?
     let untracked_ret = mask_of(k, c, k.untracked_ret.as_slice())?
-    // A made-up reference stored outside may point into any parameter.
-    if forged_stored { untracked |= ref_params_mask(k, c, ts)? }
     // `@escapes` reserves the right to keep the argument.
     let reserved = k.f.escapes
     var stored_own = outside_own | untracked | reserved
@@ -1448,7 +1615,77 @@ pub fn summarize_in(
         fabricates: fabricates,
         laundered: laundered,
         moves: moving_params(k, c, ts)?,
+        result_moved: result_moved & ~result,
     })
+}
+
+/// The parameters `outs` holds outside the function: in SINK (the first
+/// result) and behind each reference parameter (added to `behind`); the second
+/// result: those whose own memory is held there.  `forged`: a made-up
+/// reference is stored, or a moved-out value in SINK.  `moved_from`: the
+/// parameters moved-out values came from (`moved_sources`).
+fn outside_rows(
+    k: &Fc,
+    c: &Cir,
+    moved_from: u64,
+    outs: []u64,
+    hl: &mut List(LoanId),
+    forged: &mut bool,
+    behind: &mut [STORE_TARGETS]u64,
+) Abort!(u64, u64) {
+    let sunk = outside_params(k, c, outs, SINK_HOLDER, hl)?
+    let (sunk_made_up, sunk_moved) = stored_pseudo(k, hl.as_slice())
+    if sunk_made_up or sunk_moved { *forged = true }
+    var own = own_mask_of(k, c, hl.as_slice())?
+    for row in 0..STORE_TARGETS {
+        behind[row] |= outside_params(k, c, outs, behind_holder(row), hl)?
+        let (made_up, moved) = stored_pseudo(k, hl.as_slice())
+        if made_up { *forged = true }
+        // A moved-out value kept behind a parameter holds what its sources' referents held
+        // (`moved_contents`): their contents, kept behind this row; none of them escapes.  Its
+        // own contents moved within it relate nothing new.
+        if moved { behind[row] |= moved_from & ~param_bit(row) }
+        own |= own_mask_of(k, c, hl.as_slice())?
+    }
+    Ok((sunk, own))
+}
+
+/// What a returned value holding the loans `hl` adds to the summary: the
+/// value holds a made-up reference (the function `fabricates`), the parameters
+/// it may point into, and those a moved-out value in it was read out of
+/// (`Summary.result_moved`).
+/// The parameters whose loans went where no loan follows them (`Fc.untracked`): whole, and only
+/// what their referents hold (the contents pseudo-loans, `untrack_place`).
+fn untracked_masks(k: &mut Fc, c: &Cir, ts: &mut Types, forged_stored: bool) Abort!(u64, u64) {
+    let held = mask_of(k, c, k.untracked.as_slice())?
+    var whole = own_mask_of(k, c, k.untracked.as_slice())? | untraced_params_mask(k, c, ts)?
+    // A made-up reference (or a moved-out value, `stored_pseudo`) stored
+    // where no row follows it may point into any parameter.
+    if forged_stored { whole |= ref_params_mask(k, c, ts)? }
+    Ok((whole, held))
+}
+
+/// The parameters whose memory moved-out values were read from (`Fc.moved_from`),
+/// only those whose referents may hold a loan (`holding_params_mask`); every one
+/// such when one was read through a made-up pointer.
+fn moved_sources(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
+    let holding = holding_params_mask(k, c, ts)?
+    let forged = if k.forged_loan is Some(fl) {
+        shas_loan(k.moved_from.as_slice(), fl)
+    } else {
+        false
+    }
+    if forged { return Ok(holding) }
+    Ok(mask_of(k, c, k.moved_from.as_slice())? & holding)
+}
+
+fn returned_pseudo(k: &mut Fc, c: &Cir, ts: &mut Types, hl: []LoanId) Abort!(bool, u64, u64) {
+    var forged = false
+    if k.forged_loan is Some(fl) and shas_loan(hl, fl) { forged = true }
+    let made_up = if forged { made_up_targets(k, c, ts)? } else { 0 }
+    var moved: u64 = 0
+    if moved_loan(k) is Some(ml) and shas_loan(hl, ml) { moved = ref_params_mask(k, c, ts)? }
+    Ok((forged, made_up, moved))
 }
 
 /// The parameters a made-up reference the function returns may point into:
@@ -1460,19 +1697,21 @@ fn made_up_targets(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
 }
 
 /// The parameters whose pseudo-loans the outside holder `hd` holds in `outs`;
-/// `forged`: it holds the made-up loan too (`Fc.forged_loan`).
-fn outside_params(
-    k: &Fc,
-    c: &Cir,
-    outs: []u64,
-    hd: Holder,
-    hl: &mut List(LoanId),
-    forged: &mut bool,
-) Abort!u64 {
+/// its loans in `hl`.
+fn outside_params(k: &Fc, c: &Cir, outs: []u64, hd: Holder, hl: &mut List(LoanId)) Abort!u64 {
     hl.clear()
     held(outs, hd, hl)?
-    if k.forged_loan is Some(fl) and shas_loan(hl.as_slice(), fl) { *forged = true }
     mask_of(k, c, hl.as_slice())
+}
+
+/// Whether stored loans `hl` hold the made-up loan (`Fc.forged_loan`) and
+/// `moved_loan`.  A moved-out value stored where no row follows it counts as
+/// made up (conservative: as contents only, it would count as kept and break
+/// `@noescape` promises std relies on).
+fn stored_pseudo(k: &Fc, hl: []LoanId) (bool, bool) {
+    let forged = if k.forged_loan is Some(fl) { shas_loan(hl, fl) } else { false }
+    let moved = if moved_loan(k) is Some(ml) { shas_loan(hl, ml) } else { false }
+    (forged, moved)
 }
 
 /// Summary mode: `return copy %t.ptr` reads a raw pointer out of a place in the
@@ -1752,7 +1991,8 @@ pub const SetupCache = linear struct {
         // others go to the (cleared) loans `k` held before.
         var n = k.loans.len()
         if e.forged.is_some() { n -%= 1 }
-        if e.static_loan.is_some() { n -%= 1 }
+        // The static pseudo-loan and `moved_loan` after it.
+        if e.static_loan.is_some() { n -%= 2 }
         if copy_loans(&k.loans, n, &mut e.loans) is Err(x) {
             e.deinit()
             return Err(x)

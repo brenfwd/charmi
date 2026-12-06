@@ -316,7 +316,7 @@ class TestBench(unittest.TestCase):
         self.assertIn("usage: charmi bench [FILE...|DIR] [options]", r.stdout)
         self.assertIn("--save NAME writes the results to target/bench/NAME.json", r.stdout)
         r = self.run_cmd("help")
-        self.assertIn("  bench            time its `bench` blocks", r.stdout)
+        self.assertIn("  test, bench      run its `test` blocks; time its `bench` blocks", r.stdout)
 
 
 if __name__ == "__main__":
