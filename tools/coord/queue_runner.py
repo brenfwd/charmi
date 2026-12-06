@@ -101,8 +101,15 @@ import seed_step
 import session_trailer
 from lane_class import GATED, LANDS_ALONE
 from queue_policy import Action
+from preflight import FMT_TREES
 
 IDLE_SECONDS = 1800
+
+
+def formattable(paths: list[str]) -> list[str]:
+    """The Charmi files of ``paths`` that preflight's fmt check covers (preflight.FMT_TREES): not the VS Code
+    grammar snippets, which are fragments and do not parse (ergo-lang-1's spec snapshots)."""
+    return [p for p in paths if p.endswith(".charmi") and any(p.startswith(t + "/") for t in FMT_TREES)]
 # A batch changing the seed or toolchain pins keeps the full gate; every other batch gets the fast gate (bootstrap
 # runs in it anyway and catches changes to bootstrap/, ci.sh, gate.sh and the other dependencies).
 FULL_GATE_PATHS = ("tools/wasm_seed.py",)  # the seed-cut logic
@@ -1140,10 +1147,16 @@ class Steps:
 
     def fix_drift(self, paths: list[str]) -> tuple[bool, str]:
         """A fast lane's fmt and regen drift, committed (preflight would fail on it, and nothing in it is the
-        author's to decide): `./x fmt` of the lane's changed Charmi files, then regen."""
-        charmi = [p for p in paths if p.endswith(".charmi") and os.path.isfile(os.path.join(self.worktree, p))]
+        author's to decide): `./x fmt` of the lane's changed Charmi files that preflight formats, then regen.
+        The formatter is the tree's own HEAD compiler (tests/compiler.py, cached by tree hash): a dev compiler of
+        another tree may predate the lane's syntax and reject correct files (ergo-lang-1, I0002)."""
+        charmi = [p for p in formattable(paths) if os.path.isfile(os.path.join(self.worktree, p))]
         if charmi:
-            ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *charmi, timeout=900)
+            ok, out = self.sh("fmt-compiler", sys.executable, "-I", os.path.join("tests", "compiler.py"), timeout=3600)
+            if not ok:
+                return ok, out
+            ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *charmi, timeout=900,
+                              env={"CHARMC": out.strip().splitlines()[-1]})
             if not ok:
                 return ok, out
             if git(self.worktree, "status", "--porcelain", "--untracked-files=no").stdout.strip():

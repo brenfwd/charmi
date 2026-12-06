@@ -1634,6 +1634,13 @@ class SmokeRoutingTests(unittest.TestCase):
         self.assertEqual(qr.smoke_plan("  ", True), (False, "  "))
 
 
+class FormattableTests(unittest.TestCase):
+    def test_only_the_trees_preflight_formats(self) -> None:
+        paths = ["std/json.charmi", "charmc/src/cli.charmi", "editors/vscode/test/grammar/spec/3.5-interfaces.charmi",
+                 "std/README.md", "stdx/a.charmi"]
+        self.assertEqual(qr.formattable(paths), ["std/json.charmi", "charmc/src/cli.charmi"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
