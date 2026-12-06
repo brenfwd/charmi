@@ -46,15 +46,16 @@ alone, once per trunk commit:
     bisected (`BISECT`, `PROBE` per prefix, at most BISECT_BUDGET seconds) and the culprit evicted, the rest going
     on from the red stage; with no lane named the batch is split (`SPLIT`: each lane rides alone, where one look
     at the trunk decides).
-A priority lane added while a batch runs its cheap stages joins it (`PRIORITY ... join the train`); after the gate
-stage has started it rides the next batch.  If the trunk moved during the batch, origin/<trunk> is merged into integ
+A priority lane added before a batch's spot checks start joins it (`PRIORITY ... join the train`), never a
+batch resumed after an eviction; later it rides the next batch.  If the trunk moved during the batch, origin/<trunk> is merged into integ
 and only the spot checks run again before the push; a conflict there merges the batch again.  origin/integ is the
 runner's alone (pushed for `./x why queue`; nobody else pushes it).  While it has nothing to land, the fast path's
 worker checks gated lanes one by one alone on the trunk (PRECHECK: `CHECKED <lane>`, or needs-author with no
 bisect); batches take checked lanes first and never wait for the check.  After a landing fast-forwards the main
 checkout onto new runner code the runner starts itself again between batches (`RUNNER code changed`).
 
-needs-author: the lane is held (needs-author/) until its branch moves, then it is pending again (`RETRY`).  Every
+needs-author: the lane is held (needs-author/) until its branch moves, then it is pending again (`RETRY`, checked
+every minute by a thread of its own).  Every
 hold logs `NEEDS-AUTHOR <lane> <CONFLICT|EVICTED|REVERTED|FAST-RED> <details>`, for the coordinator to relay.
 
 State is in $CHARMI_QUEUE_DIR (default ~/.local/share/charmi-coord/queue): pending/, train/, needs-author/, landed/,
@@ -813,8 +814,11 @@ def kill_group(proc: subprocess.Popen) -> None:
     proc.communicate()
 
 
-def spot_progress(path: str, tree: str) -> list[str]:
-    """The chunk keys already green on `tree` (empty for another tree, no tree or no record)."""
+def spot_progress(path: str, tree: str, base: str = "", lanes: list[str] | None = None) -> list[str]:
+    """The chunk keys already green on `tree`, or on a batch of the same trunk `base` whose lane tips include all of
+    `lanes`: the batch less an evicted lane (2026-12-06: each eviction ran every chunk again, 15-25 min).  A green
+    chunk of the larger batch is taken as green for the smaller; master-ci runs the full tier on what lands.
+    Empty for another tree and base, no tree or no record."""
     if not tree:
         return []
     try:
@@ -822,7 +826,17 @@ def spot_progress(path: str, tree: str) -> list[str]:
             data = json.load(f)
     except (OSError, ValueError):
         return []
-    return list(data.get("done", [])) if data.get("tree") == tree else []
+    if data.get("tree") == tree:
+        return list(data.get("done", []))
+    if base and lanes and data.get("base") == base and set(lanes) <= set(data.get("lanes", [])):
+        return list(data.get("done", []))
+    return []
+
+
+def merged_lane_tips(worktree: str) -> list[str]:
+    """The tips the first-parent merges of HEAD since origin/<trunk> brought in (the batch's lanes)."""
+    out = git(worktree, "log", "--first-parent", "--merges", "--format=%P", f"{ORIGIN_TRUNK}..HEAD").stdout
+    return sorted(parents.split()[1] for parents in out.splitlines() if len(parents.split()) > 1)
 
 
 def write_json(path: str, data: dict) -> None:
@@ -1013,7 +1027,9 @@ class Steps:
             return True, "no tests named"
         tree = git(self.worktree, "rev-parse", "HEAD^{tree}").stdout.strip()
         progress = os.path.join(self.log_dir, SPOT_PROGRESS)
-        done = spot_progress(progress, tree)
+        base = rev(self.worktree, ORIGIN_TRUNK)
+        lanes = merged_lane_tips(self.worktree)
+        done = spot_progress(progress, tree, base, lanes)
         results = []
         with heavy_stage():
             for run in runs:
@@ -1026,7 +1042,7 @@ class Steps:
                 results.append((ok, text))
                 if ok and tree:
                     done.append(key)
-                    write_json(progress, {"tree": tree, "done": done})
+                    write_json(progress, {"tree": tree, "base": base, "lanes": lanes, "done": done})
         out = "\n".join(f"$ ./x test {' '.join(run)}\n{text}" for run, (_, text) in zip(runs, results))
         ok = all(passed for passed, _ in results)
         self.write_stage_log("spot checks", ok, out)  # every run's output, once
@@ -1791,9 +1807,11 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
     for index, (name, run) in enumerate(stages):
         if index < first and name != "regen":
             continue
-        # A priority lane (a trunk fix, a landing the user wants now) joins the batch while its cheap stages run;
-        # once the gate stage has started it rides the next batch.
-        if publish and EVICT and 0 < index < len(stages) - 1 and not train[0].quiet and join_priority(worktree, train):
+        # A priority lane (a trunk fix, a landing the user wants now) joins the batch only before its spot checks,
+        # on a run from the start; later it rides the next batch.  Joining later threw away green stages: 2026-12-06,
+        # five joins after the spot checks or after an eviction's resume cost ~2.5 h of repeated stages.
+        if (publish and EVICT and first == 0 and 0 < index <= PRIORITY_JOIN_LAST
+                and not train[0].quiet and join_priority(worktree, train)):
             raise PriorityJoined()
         ok, out = run()
         if not ok:
@@ -2290,6 +2308,7 @@ def join_priority(worktree: str, train: list[Entry]) -> bool:
     return True
 
 
+PRIORITY_JOIN_LAST = 2  # run_stages' index of the last stage a priority lane may join before: the spot checks
 LAND = "land"  # run_stages' resume point after the last stage: nothing left but the push
 BISECT_BUDGET = 2700  # seconds of probes one red stage may cost the batch before it is split instead
 LAND_RETRY_SECONDS = 60  # between tries of a landing the network or the remote refused
@@ -2892,6 +2911,8 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
                          name="fast-lanes").start()
         threading.Thread(target=fast_lane.precheck_loop, args=(precheck_worktree, precheck_steps, pause), daemon=True,
                          name="prechecks").start()
+        threading.Thread(target=fast_lane.release_loop, args=(main, time.sleep), daemon=True,
+                         name="releases").start()
     idle_since = time.time()
     while True:
         if not fetch_or_log(worktree):  # no train from a stale origin/<trunk>
