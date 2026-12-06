@@ -14,6 +14,10 @@ description: >-
 tests tools examples docs; `map` defaults to charmc/src; `changed` compares with origin/<trunk>).  This skill is the
 Charmi-specific part: the language-server commands, decisions, checklists, and where things are.
 
+A checkout with `.jj/` at its root is a colocated jj (Jujutsu) checkout: load the user skill `jj` before any VCS
+mutation; reads (`./x changed`, `git log`, `git show`) work as in git.  Scripts go through `tools/vcs.py`
+(docs/tooling.md "Git or jj").
+
 Each command prints a bounded answer and the line range to read next.  Everything a later turn does not need is
 paid for again on every turn, so ask for the exact thing.
 
