@@ -109,10 +109,21 @@ Push(l) ==
     /\ UNCHANGED <<loc, heldAt, checkedV, trunk, rs, crashes, splits>> /\ UNCHANGED BatchVars
     /\ UNCHANGED FastVars /\ Rigid /\ Ghosts
 
-(* next_train + start_train + merge_train (record_merged_tips): a batch of pending gated lanes. *)
+(* fast_lane.precheck: a pending gated lane alone on the trunk (preflight, its tests, its smoke): green sets
+   checkedV to its tip (`checked_at`); a lane-local failure holds it for its author now.  Concurrent with the batch. *)
+Precheck(l) ==
+    /\ l \in Gated /\ loc[l] = "pending" /\ checkedV[l] # tip[l]
+    /\ IF <<l, tip[l]>> \in spotBad \cup smokeBad
+          THEN Hold(l, tip[l])
+          ELSE checkedV' = [checkedV EXCEPT ![l] = tip[l]] /\ UNCHANGED <<loc, heldAt>>
+    /\ UNCHANGED <<tip, trunk, rs, crashes, splits>> /\ UNCHANGED BatchVars
+    /\ UNCHANGED FastVars /\ Rigid /\ Ghosts
+
+(* next_train + start_train + merge_train (record_merged_tips): a batch of pending gated lanes, all prechecked at
+   their tips (`Prechecked`: next_train drops the others). *)
 Pick ==
     /\ bpc = "idle" /\ \A l \in Lanes : loc[l] # "train"
-    /\ \E S \in SUBSET {l \in Gated : loc[l] = "pending" /\ <<l, tip[l]>> \notin trunk} :
+    /\ \E S \in SUBSET {l \in Gated : loc[l] = "pending" /\ checkedV[l] = tip[l] /\ <<l, tip[l]>> \notin trunk} :
         /\ S # {}
         /\ B' = S /\ mt' = [l \in Lanes |-> IF l \in S THEN tip[l] ELSE mt[l]]
         /\ loc' = [l \in Lanes |-> IF l \in S THEN "train" ELSE loc[l]]
@@ -286,7 +297,7 @@ Crash ==
     /\ UNCHANGED <<tip, loc, heldAt, checkedV, trunk, mt, bbase, runId, dev, fl, fv, fbase, splits>>
     /\ Rigid /\ Ghosts
 
-Runner == Pick \/ Resume \/ ResumeLanded \/ Spot \/ Smoke \/ Land \/ Record
+Runner == Pick \/ (\E l \in Lanes : Precheck(l)) \/ Resume \/ ResumeLanded \/ Spot \/ Smoke \/ Land \/ Record
           \/ (\E l \in Lanes : FPrepare(l)) \/ FCheck \/ FPush \/ FRecord
           \/ \E r \in Releasers, l \in Lanes : RList(r, l) \/ RMove(r, l)
 
@@ -295,7 +306,7 @@ Next == Runner \/ Crash \/ \E l \in Lanes : Push(l)
 Fairness ==
     /\ WF_vars(Pick) /\ WF_vars(Resume) /\ WF_vars(ResumeLanded) /\ WF_vars(Spot) /\ WF_vars(Smoke)
     /\ WF_vars(Land) /\ WF_vars(Record) /\ WF_vars(FCheck) /\ WF_vars(FPush) /\ WF_vars(FRecord)
-    /\ \A l \in Lanes : WF_vars(FPrepare(l))
+    /\ \A l \in Lanes : WF_vars(FPrepare(l)) /\ WF_vars(Precheck(l))
     /\ \A r \in Releasers, l \in Lanes : WF_vars(RList(r, l)) /\ WF_vars(RMove(r, l))
 
 Spec == Init /\ [][Next]_vars /\ Fairness

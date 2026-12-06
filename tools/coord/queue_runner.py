@@ -50,8 +50,8 @@ A priority lane added before a batch's spot checks start joins it (`PRIORITY ...
 batch resumed after an eviction; later it rides the next batch.  If the trunk moved during the batch, origin/<trunk> is merged into integ
 and only the spot checks run again before the push; a conflict there merges the batch again.  origin/integ is the
 runner's alone (pushed for `./x why queue`; nobody else pushes it).  While it has nothing to land, the fast path's
-worker checks gated lanes one by one alone on the trunk (PRECHECK: `CHECKED <lane>`, or needs-author with no
-bisect); batches take checked lanes first and never wait for the check.  After a landing fast-forwards the main
+worker checks gated lanes one by one alone on the trunk (PRECHECK: preflight, the lane's tests and the smoke its diff
+touches; `CHECKED <lane>`, or needs-author with no bisect); batches take only checked lanes (priority lanes excepted).  After a landing fast-forwards the main
 checkout onto new runner code the runner starts itself again between batches (`RUNNER code changed`).
 
 needs-author: the lane is held (needs-author/) until its branch moves, then it is pending again (`RETRY`, checked
@@ -1078,14 +1078,15 @@ class Steps:
             f.write(tree)
         return True, ""
 
-    def smoke(self, checks: list[str] | None = None) -> tuple[bool, str]:
+    def smoke(self, checks: list[str] | None = None, heavy: bool = True) -> tuple[bool, str]:
         """tools/coord/smoke.sh (std-link, wasm, static: what only master-ci caught) with this tree's dev charmc; `checks`
-        names the ones to run (a probe re-runs the failing ones).  Logs one `SMOKE` line with each check's seconds."""
+        names the ones to run (a probe re-runs the failing ones).  Logs one `SMOKE` line with each check's seconds.
+        `heavy` marks the stage (heavy_stage); a precheck's own smoke does not, or it would pause itself."""
         ok, out = self.ensure_dev_charmc()
         if not ok:
             self.write_stage_log("smoke", ok, out)
             return ok, out
-        with heavy_stage():
+        with heavy_stage() if heavy else contextlib.nullcontext():
             ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
                               os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
                               env=self.dev_env(), timeout=600)
@@ -2885,7 +2886,8 @@ def next_train(worktree: str, steps) -> list[Entry]:
             continue
         elif not held(worktree, e) and (not CONFLICTS_TO_AUTHOR or premerge_check(worktree, e)):
             waiting.append(e)
-    waiting.sort(key=lambda e: e.checked_at != rev(worktree, e.ref))  # stable: the lanes whose own check passed first
+    if PRECHECK:  # a gated lane joins a batch only with its solo check green at this tip (fast_lane.precheck); priority lanes are exempt
+        waiting = [e for e in waiting if e.priority or e.checked_at == rev(worktree, e.ref)]
     train += pick_batch(waiting, clashes_with(worktree))
     if train:
         start_train(worktree, train, steps)
@@ -2925,8 +2927,8 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, fas
 def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=None) -> int:
     """The runner's loop (the caller holds the lock): one gated batch after the other until idle.  The fast path
     runs beside it: a thread under --forever (a batch never holds a fast lane up), else a pass before each batch.
-    The prechecks of gated lanes run in a thread of their own that yields to a fast lane, so a long precheck never
-    holds one up either: at most one fast lane or precheck runs beside the batch."""
+    The prechecks of gated lanes run in a thread of their own, one at a time and never held up by a fast lane (a gated
+    lane joins a batch only after its precheck), so at most one fast lane and one precheck run beside the batch."""
     import fast_lane
     # Gates inherit ignored signals: under `nohup` SIGHUP stayed ignored and std.os.signal's tests (which keep an
     # ignored signal ignored, as specified) failed in every gate (2026-11-15).
@@ -2939,7 +2941,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     steps = steps or Steps(worktree)
     fast_steps = fast_steps or Steps(fast_worktree, fast_lane.FAST_LANE)
     precheck_steps = Steps(precheck_worktree, fast_lane.PRECHECK_LANE)
-    precheck_steps.preempt = lambda: HEAVY.is_set() or fast_lane.landable(precheck_worktree)
+    precheck_steps.preempt = HEAVY.is_set  # a fast lane never preempts a precheck: it has a worktree and a thread of its own
     pause = wait or wait_for_work
     code = vcs.short("HEAD", main, 9)  # the commit its code is (update_checkout)
     stamp = code_stamp(main)
@@ -2961,8 +2963,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
             pause(60.0)
             continue
         if not args.forever and (fast_lane.run_pass(fast_worktree, fast_steps, main)
-                                 or PRECHECK and not fast_lane.landable(fast_worktree)
-                                 and fast_lane.precheck_one(fast_worktree, fast_steps)):
+                                 or PRECHECK and fast_lane.precheck_one(fast_worktree, fast_steps)):
             idle_since = time.time()
         if args.forever and code_stamp(main) != stamp and fast_lane.take_idle():
             # after_landing fast-forwarded the checkout onto new runner code: run it, between batches, without

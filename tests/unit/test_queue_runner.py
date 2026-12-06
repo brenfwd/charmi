@@ -160,7 +160,7 @@ class FakeSteps:
         red = self.spot_red_names()
         return not red, "$ ./x test std.x\nx test: std passed\n" + self.spot_red_output(red)
 
-    def smoke(self, checks=None):  # red while a file `smoke-bad` is in the tree, naming the check it breaks
+    def smoke(self, checks=None, heavy=True):  # red while a file `smoke-bad` is in the tree, naming the check it breaks
         self.calls.append("smoke" if checks is None else "smoke-probe")
         if checks is not None:
             self.smoke_probes.append(checks)
