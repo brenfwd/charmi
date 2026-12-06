@@ -27,6 +27,7 @@ import std.mem.Allocator
 /// Draws a red box around every ink blob of a page photo that is bigger than a speck.
 fn outline_blobs(alloc: Allocator, jpeg_bytes: []u8) !image.Image(u8) {
     var photo = image.decode(alloc, jpeg_bytes)?          // upright, whatever the phone's EXIF says
+    errdefer photo.deinit()
     var gray = photo.view().to_gray(alloc)?
     defer gray.deinit()
     var ink = binary.threshold_sauvola(alloc, gray.view(), 25, 0.3)?   // robust to uneven lighting

@@ -31,8 +31,9 @@ class StdTestPolicyTests(unittest.TestCase):
                 continue
             # std.awslc (generated bindings) links aws-lc, which `charmc test std` never builds:
             # its tests are the package tests/awslc (tests/unit/test_awslc.py).
-            # std.blake2_raw (generated bindings) is covered by std.crypto.hash's KATs; std.wamr_raw by pkg/wasm's.
-            if rel in ("awslc.charmi", "awslc/ssl.charmi", "blake2_raw.charmi", "wamr_raw.charmi"):
+            # std.blake2_raw (generated bindings) is covered by std.crypto.hash's KATs; std.wamr_raw by pkg/wasm's,
+            # std.turbojpeg_raw by pkg/image's.
+            if rel in ("awslc.charmi", "awslc/ssl.charmi", "blake2_raw.charmi", "wamr_raw.charmi", "turbojpeg_raw.charmi"):
                 self.assertEqual(count, 0, rel)
                 continue
             # std.sqlite3 (generated bindings), std.db.sqlite and std.db.migrate link libsqlite3.a, which `charmc test
