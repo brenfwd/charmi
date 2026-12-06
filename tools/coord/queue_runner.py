@@ -98,6 +98,7 @@ import merge_queue
 import base_results
 import queue_policy as policy
 import seed_step
+import vcs  # tools/vcs.py: git or jj checkouts
 import session_trailer
 from lane_class import GATED, LANDS_ALONE
 from queue_policy import Action
@@ -192,7 +193,9 @@ def log(line: str) -> None:
 
 
 def git(cwd: str, *argv: str, check: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *argv], cwd=cwd, capture_output=True, text=True, check=check)
+    """Git plumbing through tools/vcs.py: plain git in a git checkout and in the runner's own worktrees (git
+    worktrees in either mode); against the shared .git in a jj workspace."""
+    return vcs.git(cwd, *argv, check=check)
 
 
 def rev(cwd: str, ref: str) -> str:
@@ -725,8 +728,10 @@ WantedBy=default.target
 
 
 def main_checkout() -> str:
-    common = git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
-    return os.path.dirname(common) if common.endswith("/.git") else ROOT
+    try:
+        return vcs.main_checkout(ROOT)
+    except vcs.VcsError:
+        return ROOT
 
 
 def unit_path() -> str:
@@ -765,11 +770,11 @@ def update_checkout(main: str) -> None:
     from a worktree leaves this checkout behind.  A checkout off the trunk or with local commits is left alone."""
     if not fetch_or_log(main, TRUNK):
         return
-    branch = git(main, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    branch = vcs.branch(main) or "HEAD"
     if branch != TRUNK:
         print(f"queue: {main} is on {branch}, not {TRUNK}: the runner runs its code", file=sys.stderr)
         return
-    if git(main, "merge", "-q", "--ff-only", ORIGIN_TRUNK).returncode != 0:
+    if not vcs.fast_forward(ORIGIN_TRUNK, main):
         print(f"queue: {main} cannot fast-forward to {ORIGIN_TRUNK}: the runner runs its code", file=sys.stderr)
 
 
@@ -1230,9 +1235,8 @@ def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
     path = os.path.join(source_root, f"charmi-{name}")
     if not os.path.isdir(path):
         git(main, "worktree", "prune")
-        made = git(main, "worktree", "add", "-f", "-B", name, path, ORIGIN_TRUNK)
-        if made.returncode != 0:
-            raise RuntimeError(f"cannot create {path}: {made.stderr.strip()}")
+        if not vcs.git_worktree_add(path, ORIGIN_TRUNK, main, branch_name=name):  # the runner's own: git in either mode
+            raise RuntimeError(f"cannot create the worktree {path}")
     return path
 
 
@@ -1628,6 +1632,8 @@ def merge_train(worktree: str, train: list[Entry], keep_fixes_of: str = "") -> l
     """Reset to origin/<trunk>, merge every lane of the train and publish the result as origin/integ; the lanes
     that conflict outside the generated files, logged as CONFLICT.  `keep_fixes_of` (the integ of before an
     eviction): a lane that conflicts again gets the resolution a fixer pushed there (2026-11-25: a rebuild lost two)."""
+    # TODO(jj cut-over, docs/tooling.md "Git or jj"): in a jj repo a conflicting lane stays in the train as a conflicted
+    # merge (vcs.merge + vcs.conflicts) and becomes a resolve task, instead of CONFLICT and a hold for its author.
     record_merged_tips(worktree, train)
     _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])
     if keep_fixes_of:
@@ -2723,13 +2729,13 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
 
 def after_landing(main: str) -> None:
     """Fast-forward the main checkout: the hooks and skills every session loads come from it."""
-    if git(main, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() != TRUNK:
+    if vcs.branch(main) != TRUNK:
         return
-    if git(main, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+    if vcs.blocking_changes(main):
         log("NOTE the main checkout has uncommitted changes; not fast-forwarded")
         return
     if fetch_or_log(main):
-        git(main, "merge", "-q", "--ff-only", ORIGIN_TRUNK)
+        vcs.fast_forward(ORIGIN_TRUNK, main)
 
 
 def fill_batch(candidates: list[Entry], clash) -> list[Entry]:
@@ -2876,7 +2882,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     precheck_steps = Steps(precheck_worktree, fast_lane.PRECHECK_LANE)
     precheck_steps.preempt = lambda: HEAVY.is_set() or fast_lane.landable(precheck_worktree)
     pause = wait or wait_for_work
-    code = git(main, "rev-parse", "--short=9", "HEAD").stdout.strip()  # the commit its code is (update_checkout)
+    code = vcs.short("HEAD", main, 9)  # the commit its code is (update_checkout)
     stamp = code_stamp(main)
     log(f"RUNNER started pid={os.getpid()} worktree={worktree} code={code}")
     if fetch_or_log(worktree):
@@ -2921,7 +2927,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
 
 def code_stamp(main: str) -> str:
     """The tree of the runner's code in the main checkout: when it changes, the runner starts itself again."""
-    return git(main, "rev-parse", "HEAD:tools/coord").stdout.strip()
+    return git(main, "rev-parse", vcs.resolve("HEAD:tools/coord", main)).stdout.strip()
 
 
 def wait_for_work(seconds: float) -> None:

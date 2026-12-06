@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import glob
-import hashlib
 import os
 import subprocess
 import sys
@@ -38,6 +37,7 @@ SRC_DIR = "charmc/src"
 def source_key(top: str) -> str:
     """The content key of `top`'s charmc/src: sha256 of `git ls-files -s` over it (paths and blob ids, so an added
     or deleted file counts too); "" outside git.  devbuild.sh computes the same bytes with sha256sum."""
+    import hashlib  # lazy: `./x st` and the nav commands never need it (tests/unit/test_xcli_startup.py)
     done = subprocess.run(["git", "-C", top, "ls-files", "-s", "--", SRC_DIR], capture_output=True, check=False)
     return hashlib.sha256(done.stdout).hexdigest() if done.returncode == 0 else ""
 

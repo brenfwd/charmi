@@ -11,6 +11,7 @@ PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
 . "$S/trunk.sh"
+. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 
 no_preflight=${CHARMI_NO_PREFLIGHT:-}
 pos1=""
@@ -29,18 +30,18 @@ prev_arg=$pos2
 if [ -n "${LANE:-}" ] && [ -d "${CHARMI_SOURCE_ROOT:-/home/user/source}/charmi-$LANE" ]; then
     W="${CHARMI_SOURCE_ROOT:-/home/user/source}/charmi-$LANE"
 else
-    W=$(git rev-parse --show-toplevel) || { echo "gate.sh: set LANE or run inside a git worktree" >&2; exit 2; }
+    W=$(vcs root) || { echo "gate.sh: set LANE or run inside a git worktree" >&2; exit 2; }
     LANE=${LANE:-$(basename "$W" | sed 's/^charmi-//')}
 fi
 L=${CHARMI_GATE_LOG_DIR:-$HOME/.cache/charmi-tmp/$LANE}
 mkdir -p "$L" "$HOME/.cache/charmi-tmp"
 cd "$W" || exit 2
 
-# a failed fetch only warns here (a docs-only change needs no fresh master); line "git fetch -q origin || exit 2" below
+# a failed fetch only warns here (a docs-only change needs no fresh master); line "vcs fetch origin || exit 2" below
 # refuses every gate on one
-git fetch -q origin 2>/dev/null || echo "gate.sh: warning: git fetch origin failed; $ORIGIN_TRUNK may be stale" >&2
+vcs fetch origin 2>/dev/null || echo "gate.sh: warning: git fetch origin failed; $ORIGIN_TRUNK may be stale" >&2
 docs_only=0
-mb=$(git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)  # no merge base: not docs-only, the gate runs
+mb=$(vcs git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)  # no merge base: not docs-only, the gate runs
 # No change at all is docs-only too: nothing to gate, so no wait for the gate lock.  The queue's eviction bisect
 # probes origin/<trunk> alone through this gate; that probe waited 96 min on the lock to print "no CI" (2026-11-25).
 if [ -n "$mb" ] && [ -z "$(ci_paths "$mb" HEAD)" ]; then
@@ -67,18 +68,18 @@ if [ "$docs_only" != 1 ] && command -v flock >/dev/null 2>&1; then
     done
 fi
 
-git fetch -q origin || exit 2
-if [ "$(git merge-base HEAD $ORIGIN_TRUNK)" != "$(git rev-parse $ORIGIN_TRUNK)" ] \
-        && [ -z "$(git status --porcelain --untracked-files=no)" ]; then
+vcs fetch origin || exit 2
+if [ "$(vcs git merge-base HEAD $ORIGIN_TRUNK)" != "$(vcs git rev-parse $ORIGIN_TRUNK)" ] \
+        && [ -z "$(vcs blocking-changes)" ]; then
     sh "$S/rebase_auto.sh" || true
 fi
 
-base=$(git rev-parse $ORIGIN_TRUNK)
-if [ "$(git merge-base HEAD $ORIGIN_TRUNK)" != "$base" ]; then
+base=$(vcs git rev-parse $ORIGIN_TRUNK)
+if [ "$(vcs git merge-base HEAD $ORIGIN_TRUNK)" != "$base" ]; then
     echo "GATE REFUSED: HEAD is not rebased on $ORIGIN_TRUNK ($base); run ./x rebase first"
     exit 3
 fi
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+if [ -n "$(vcs blocking-changes)" ]; then
     echo "GATE REFUSED: uncommitted changes; commit first"
     exit 3
 fi
@@ -90,9 +91,9 @@ if [ -d docs/decisions/unassigned ] && [ -f "$S/decisions.py" ]; then
     fi
 fi
 
-head=$(git rev-parse HEAD)
-patches=$(git format-patch -q --stdout "$base..$head" | git patch-id --stable | awk '{print $1}' | sha256sum | cut -c1-16)
-changed=$(git diff --name-only "$base" "$head")
+head=$(vcs head)
+patches=$(vcs git format-patch -q --stdout "$base..$head" | vcs git patch-id --stable | awk '{print $1}' | sha256sum | cut -c1-16)
+changed=$(vcs git diff --name-only "$base" "$head")
 if [ -z "$(ci_paths "$base" "$head")" ]; then
     if [ -z "$no_preflight" ] && [ -f tools/preflight.py ]; then
         python3 -I tools/preflight.py --base "$base" --skip-fmt --skip-seed || { echo "VERIFY docs=1 bootstrap=1 (preflight failed)"; exit 1; }
@@ -126,15 +127,15 @@ fi
 
 # The wasm seed refresh (the wasm seed is the only seed, docs/bootstrap.md).
 if printf '%s\n' "$changed" | grep -qx bootstrap/charmc.wasm.txt; then
-    mc=$(git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^commit \([0-9a-f]*\).*/\1/p')
-    mtree=$(git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^tree \([0-9a-f]*\).*/\1/p')
-    sc=$(git log -1 --format=%H "$base..$head" -- bootstrap/charmc.wasm.txt)
-    if [ -z "$mc" ] || ! git merge-base --is-ancestor "$mc" "$head"; then
+    mc=$(vcs git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^commit \([0-9a-f]*\).*/\1/p')
+    mtree=$(vcs git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^tree \([0-9a-f]*\).*/\1/p')
+    sc=$(vcs git log -1 --format=%H "$base..$head" -- bootstrap/charmc.wasm.txt)
+    if [ -z "$mc" ] || ! vcs git merge-base --is-ancestor "$mc" "$head"; then
         echo "GATE REFUSED: the wasm seed's commit ${mc:-?} (bootstrap/charmc.wasm.txt) is not in this change's history"; exit 3
     fi
-    if ! git diff --quiet "$mc" "$sc^" -- charmc std; then
+    if ! vcs git diff --quiet "$mc" "$sc^" -- charmc std; then
         echo "GATE REFUSED: charmc/ or std/ changed between the wasm seed's commit $mc and the seed refresh $sc:"
-        git diff --stat "$mc" "$sc^" -- charmc std | tail -5; exit 3
+        vcs git diff --stat "$mc" "$sc^" -- charmc std | tail -5; exit 3
     fi
     if [ -n "$mtree" ] && [ -f tools/chain_hash.py ]; then
         expect_tree=$(python3 -I tools/chain_hash.py --tree "$sc^")
@@ -199,8 +200,8 @@ charmi_scope
     > "$L/g-build.log" 2>&1 || { tail -8 "$L/g-build.log"; echo "VERIFY $tag=1 bootstrap=1 (charmc build failed)"; exit 1; }
 
 L=$L sh "$S/regen.sh" || { echo "VERIFY $tag=1 bootstrap=1 (regenerating test data failed)"; exit 1; }
-head=$(git rev-parse HEAD)
-patches=$(git format-patch -q --stdout "$base..$head" | git patch-id --stable | awk '{print $1}' | sha256sum | cut -c1-16)
+head=$(vcs head)
+patches=$(vcs git format-patch -q --stdout "$base..$head" | vcs git patch-id --stable | awk '{print $1}' | sha256sum | cut -c1-16)
 
 if [ "$need_bs" = 1 ]; then
     # Running inside a second scope when systemd-run is available so main and bootstrap get independent 8G caps inside 24G charmi.slice.
@@ -257,7 +258,7 @@ fi
 # the summaries are for the reader: no match is fine
 tail -22 "$L/g-main.log" | grep -E "PASS|FAIL|WARN|stage" | tail -20 || true
 grep "bootstrap_corpus\|bootstrap: \|new failure\|now passes\|FAIL" "$L/g-bs.log" | tail -6 || true
-if [ "$(git rev-parse HEAD)" != "$head" ] || [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+if [ "$(vcs head)" != "$head" ] || [ -n "$(vcs blocking-changes)" ]; then
     echo "GATE VOID: the worktree changed while the gate ran"
     exit 4
 fi

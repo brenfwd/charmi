@@ -28,7 +28,8 @@ def sha256_file(path: str) -> str:
 
 def git(*args: str, cwd: str | None = None) -> str:
     """Stdout of `git ARGS` (in `cwd`); raises subprocess.CalledProcessError on a non-zero exit."""
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+    import vcs  # tools/vcs.py: git or jj checkouts (tools/ is on sys.path for every _common user)
+    return vcs.git(cwd or ".", *args, check=True).stdout
 
 
 def run(tool: str, cmd: list[str], cwd: str, env: dict[str, str]) -> None:

@@ -69,6 +69,10 @@
 # no -e: a=$? and b=$? keep the stages' statuses; a failed stage is a verdict, not an abort
 R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
 ORIGIN_TRUNK=origin/$(cat "$R/tools/TRUNK")  # the trunk (tools/TRUNK)
+# tools/vcs.py: R may be a git or a colocated jj checkout.  Fetches and the worktree go through it; the reads below
+# are git plumbing on R's .git, and the `green` tag stays git (a tag, not a branch: vcs pushes branches only).
+VCS_PY=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/vcs.py  # beside this script: R may predate it
+vcs() { python3 "$VCS_PY" "$@"; }
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
 T=$HOME/.cache/charmi-tmp
 O=$T/master-ci
@@ -79,7 +83,7 @@ exec 8>"$O/run.lock"
 flock -n 8 || { echo "master-ci: a run is in progress ($(cat "$O/running" 2>/dev/null))"; exit 0; }
 
 newest() {
-    git -C "$R" fetch -q origin || return 1
+    vcs -C "$R" fetch origin || return 1
     git -C "$R" rev-parse $ORIGIN_TRUNK
 }
 QUEUE=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
@@ -257,7 +261,7 @@ echo "$sha $(date -u +%FT%TZ)" > "$O/running"
 echo "master-ci: $sha"
 
 if [ ! -d "$W/.git" ] && [ ! -f "$W/.git" ]; then
-    git -C "$R" worktree add -q --detach "$W" "$sha" || exit 1
+    vcs -C "$R" git-worktree-add "$W" "$sha" || exit 1
 fi
 cd "$W" || exit 1
 
@@ -568,7 +572,7 @@ else
     # The bisect: the commits after the last T1 GREEN (else the `green` tag) on master's first-parent line, newest
     # first.  The failing corpus tests are read now, while the worktree is at $sha.
     bisect_items=$($VERDICT items "$sha" corpus | tr '\n' ' ')
-    git -C "$R" fetch -q -f origin "refs/tags/green:refs/tags/green" 2>/dev/null
+    vcs -C "$R" fetch origin "+refs/tags/green:refs/tags/green" 2>/dev/null
     good=$(git -C "$R" rev-parse -q --verify "$(cat "$O/t1-green" 2>/dev/null)^{commit}" \
         || git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
     case " $fail " in *" ci.sh("*) ci_note="ci.sh died before its table (see $sha.main.log)" ;; esac

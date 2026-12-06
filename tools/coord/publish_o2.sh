@@ -5,7 +5,8 @@
 set -e
 # $0 may be a symlink (~/.local/share/charmi-coord/publish_o2.sh): resolve it to find the repo's tools/coord.
 S=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
-R=${CHARMI_MASTER_REPO:-$(git rev-parse --show-toplevel 2>/dev/null || echo /home/user/source/charmi)}
+. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
+R=${CHARMI_MASTER_REPO:-$(vcs root 2>/dev/null || echo /home/user/source/charmi)}
 W=${CHARMI_O2_WORKTREE:-$(dirname "$R")/charmi-o2}
 P=${CHARMI_O2_CACHE:-$HOME/.cache/charmi-ci/charmc-O2}
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
@@ -13,15 +14,15 @@ export PATH
 . "$S/lib.sh"
 . "$S/trunk.sh"
 
-cd "$R" && git fetch -q origin || exit 2
-sha=$(git rev-parse $ORIGIN_TRUNK)
+cd "$R" && vcs fetch origin || exit 2
+sha=$(vcs git rev-parse $ORIGIN_TRUNK)
 if [ -x "$P/$sha/charmc" ]; then
     ln -sfn "$sha" "$P/latest"
     echo "publish_o2: $sha already published"
     exit 0
 fi
 
-[ -d "$W" ] || git worktree add -q --detach "$W" "$sha" || exit 2
+[ -d "$W" ] || vcs git-worktree-add "$W" "$sha" || exit 2  # its own git worktree in either mode
 cd "$W" && git checkout -q --detach "$sha" && uv sync -q || exit 2
 
 charmi_scope

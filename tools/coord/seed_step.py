@@ -26,6 +26,7 @@ COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, os.path.dirname(COORD_DIR))
 import deps  # noqa: E402  (tools/deps.py: the seed's pin is third_party/deps.toml `seed`)
+import vcs  # noqa: E402  (tools/vcs.py: git or jj checkouts)
 
 SEED_DEP = "seed"
 SEED_GZ = os.path.join("bootstrap", "charmc.wasm.gz")  # wasm_seed.py's output; gitignored
@@ -70,7 +71,7 @@ def upload(root: str, head_sha: str, key: str) -> bool:
         cmd = ["gh", "release", "upload", tag, gz, "--clobber"]
     else:
         # The release targets the seed commit, so GitHub must have it: push it to the release's branch first.
-        if _run(["git", "push", "-q", "origin", f"{head_sha}:refs/heads/{tag}"], cwd=root).returncode != 0:
+        if vcs.push(tag, head_sha, root).returncode != 0:
             return False
         cmd = ["gh", "release", "create", tag, gz, "--target", head_sha, "--title", f"wasm seed {key}",
                "--notes", f"charmc for wasm32-wasi built from {head_sha} (bootstrap/charmc.wasm.txt; docs/bootstrap.md)."]
@@ -122,13 +123,13 @@ def candidate(root: str, sha: str, state_dir: str, do_upload: bool) -> int:
     candidate only once it is uploaded.  A seed already built from the same sources is not built again."""
     wt = os.path.join(state_dir, "build")
     shutil.rmtree(wt, ignore_errors=True)
-    _run(["git", "worktree", "prune"], cwd=root)
-    if _run(["git", "worktree", "add", "-q", "--detach", wt, sha], cwd=root).returncode != 0:
+    vcs.git(root, "worktree", "prune")
+    if not vcs.git_worktree_add(wt, sha, root):  # the step's own scratch worktree: git in either mode
         return 1
     try:
         return _build_candidate(wt, sha, state_dir, do_upload)
     finally:
-        _run(["git", "worktree", "remove", "--force", wt], cwd=root)
+        vcs.git_worktree_remove(wt, root)
 
 
 def _build_candidate(wt: str, sha: str, state_dir: str, do_upload: bool) -> int:
@@ -172,9 +173,8 @@ def pin_candidate(root: str, state_dir: str) -> str:
         return ""
     shutil.copy(os.path.join(state_dir, "charmc.wasm.txt"), os.path.join(root, SEED_MANIFEST))
     pin_seed(root, cand["key"], gz)
-    subprocess.run(["git", "add", "--", *COMMITTED], cwd=root, check=True)
     msg = f"bootstrap: pin candidate seed {cand['key']} (built by the train from {cand['commit'][:8]})"
-    subprocess.run(["git", "commit", "-q", "-m", msg], cwd=root, check=True)
+    vcs.commit(msg, COMMITTED, root)
     return cand["key"]
 
 
@@ -199,7 +199,7 @@ def prune_releases(root: str, pinned: str) -> None:
     now = datetime.datetime.now(datetime.timezone.utc)
     for tag in expired_seeds(json.loads(listing.stdout or "[]"), pinned, now):
         _run(["gh", "release", "delete", tag, "--yes", "--cleanup-tag"], cwd=root)
-        _run(["git", "push", "-q", "origin", "--delete", tag], cwd=root)
+        vcs.push_delete([tag], root)
 
 
 def _run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
@@ -222,24 +222,21 @@ def main(argv: list[str]) -> int:
 
     root = args.root
     if not root:
-        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-        root = p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else DEFAULT_ROOT
+        try:
+            root = vcs.root()
+        except vcs.VcsError:
+            root = DEFAULT_ROOT
 
     if args.candidate:
         return candidate(root, args.candidate, args.state_dir, args.upload)
 
-    dirty = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=no"],
-        cwd=root, capture_output=True, text=True, check=True,
-    ).stdout.strip()
+    dirty = "\n".join(vcs.blocking_changes(root))  # jj: none, the seed commit takes only its own files
     if dirty:
         print("seed-step: working tree has uncommitted tracked changes; commit Phase A first:", file=sys.stderr)
         print(dirty, file=sys.stderr)
         return 2
 
-    head_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True,
-    ).stdout.strip()
+    head_sha = vcs.head(root)
     short_sha = head_sha[:8]
 
     # 1. Preflight check on Phase A before building seed
@@ -273,14 +270,12 @@ def main(argv: list[str]) -> int:
         print(f"seed-step: refreshed the seed manifest and deps.toml on {short_sha} (--no-commit)")
         return 0
 
-    subprocess.run(["git", "add", "--", *COMMITTED], cwd=root, check=True)
-    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=root).returncode == 0:
+    if not set(vcs.status(root)) & set(COMMITTED):
         print(f"seed-step: the seed manifest and deps.toml already up to date on {short_sha}")
         return 0
 
     msg = args.message.strip() or f"bootstrap: refresh wasm seed on {short_sha}"
-    subprocess.run(["git", "commit", "-m", msg], cwd=root, check=True)
-    new_sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+    new_sha = vcs.commit(msg, COMMITTED, root)[:7]
     print(f"seed-step: committed {new_sha} ({msg}); Phase B edits can now use the new language/std constructs")
     return 0
 

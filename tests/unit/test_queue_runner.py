@@ -2026,7 +2026,8 @@ class RegenInALaneTest(unittest.TestCase):
             repo = os.path.join(tmp, "repo")
             os.makedirs(os.path.join(repo, "tools"))
             shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
-            shutil.copy(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(repo, "tools", "TRUNK"))
+            for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # decisions.py commits through tools/vcs.py
+                shutil.copy(os.path.join(ROOT, "tools", name), os.path.join(repo, "tools", name))
             os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
             files = [("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"), ("a.txt", "a\n")]
             if notes:
