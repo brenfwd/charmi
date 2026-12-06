@@ -7,7 +7,6 @@ from old commits (`strip_trailer`).  Standard library only.
 from __future__ import annotations
 
 import re
-import subprocess
 
 TRAILER_RE = re.compile(r"^Claude-Session:.*(?:\n|$)", re.MULTILINE | re.IGNORECASE)
 FIX_HINT = ("remove the trailer from your own commits (`git rebase -r origin/<trunk> --exec "
@@ -22,8 +21,8 @@ def strip_trailer(message: str) -> str:
 
 def offending_commits(root: str, base: str, tip: str = "HEAD") -> list[str]:
     """Short shas of the commits in base..tip whose message has a `Claude-Session:` trailer line."""
-    out = subprocess.run(["git", "log", "--format=%H%x00%B%x01", f"{base}..{tip}"], cwd=root,
-                         capture_output=True, text=True).stdout
+    import vcs  # tools/vcs.py (imports this module: a local import breaks the cycle)
+    out = vcs.git(root, "log", "--format=%H%x00%B%x01", f"{base}..{tip}").stdout
     found = []
     for record in out.split("\x01"):
         sha, _, body = record.strip("\n").partition("\x00")

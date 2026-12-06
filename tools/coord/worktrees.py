@@ -22,6 +22,7 @@ import time
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK  # noqa: E402
+import vcs  # noqa: E402  (tools/vcs.py)
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 KEEP_NAMES = ("charmi-queue", "charmi-masterci", "charmi-o2")  # queue runner, master-ci, the -O2 slot
 IGNORED_UNTRACKED = ("build/", "scratch/")
@@ -32,7 +33,8 @@ UNITS = ((86400, "d"), (3600, "h"), (60, "m"))
 
 
 def git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    """Git worktree plumbing through tools/vcs.py (jj workspaces are not listed yet: until the jj cut-over)."""
+    return vcs.git(cwd, *args)
 
 
 class Worktree:
@@ -274,8 +276,8 @@ def prune(root: str, wts: list[Worktree], keep: list[str], unmerged_pushed: bool
             if dry_run:
                 note = f"; would delete branch {wt.branch}"
             else:
-                p = git(root, "branch", "-d", wt.branch)
-                note = f"; deleted branch {wt.branch}" if p.returncode == 0 else f"; branch {wt.branch} kept ({p.stderr.strip()})"
+                gone = vcs.branch_delete(wt.branch, root)
+                note = f"; deleted branch {wt.branch}" if gone else f"; branch {wt.branch} kept (not fully merged)"
         lines.append(f"  {verb:7} {name:36} {why}{note}")
     if not dry_run:
         git(root, "worktree", "prune")

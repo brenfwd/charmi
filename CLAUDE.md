@@ -3,8 +3,8 @@
 Charmi is a self-hosting language: the compiler `charmc` (charmc/src) is written in Charmi; `docs/spec/` is the
 source of truth.  Many agents work in parallel, each in its own worktree, and land through one queue.
 
-Procedures are skills, `.agents/skills/charmi-*/SKILL.md` (`.claude/skills` links there): `nav`, `inner-loop`,
-`land`, `gate-triage`, `language-feature`, `seed`, `delegate`, `coordinator`.  Load the one that fits before you
+Procedures are skills, `.agents/skills/charmi-*/SKILL.md` (`.claude/skills` links there): `nav`, `tla`, `inner-loop`,
+`land`, `gate-triage`, `language-feature`, `seed`, `delegate`, `coordinator` (and the user skill `jj` in a jj checkout).  Load the one that fits before you
 start; if your harness does not load skills, read the file.
 
 The trunk (`master` today, `main` after the cut-over) is the one value in `tools/TRUNK`: Python imports `tools/trunk.py`, shell

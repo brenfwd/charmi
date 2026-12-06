@@ -39,7 +39,7 @@ over ssh to `HOST:charmi-ci/repo.git` and runs those stages there (`tools/ci_rem
 `tools/ci_remote_host.sh`, builds charmc through the chain and runs `./ci.sh --only=...`), beside the local stages;
 their logs and rows come back, marked `@HOST`.  A stage the remote does not run (unreachable, on battery, busy,
 its chain build failed) runs locally afterwards with a WARN, never a silent skip; a dirty tree runs everything
-locally.  Full gates offload `performance,examples,lsp,minecraft,minecraft_load` to `machost` (the idle M4 Mac),
+locally.  Full gates offload `performance,examples,lsp,game_server,game_server_load` to `machost` (the idle M4 Mac),
 master-ci only `performance`.  `CHARMI_CI_REMOTE=` turns it off.  Host setup: `~/.config/charmi/ci-remote.env`
 there puts uv, zig, bun, `flock` and `timeout` on PATH; LLVM is the static entry `make vendored` builds (no `CHARMI_LLVM_CONFIG`: a Homebrew LLVM is dynamic and has no lld headers).
 

@@ -245,6 +245,91 @@ pub fn interior_in(ts: &Types, t: TypeId, seen: &mut Set(TypeId)) Abort!bool {
     }
 }
 
+/// A value of `t` reaches an `INTERIOR_MUT` cell (a `Mutex`, a channel, ...) whose contents can hold a borrow
+/// (a reference, slice or `dyn` view, also behind the raw pointer of a collection's storage; `skip`, std's
+/// `Allocator`, is a view of an owner and holds none).  Written through a shared reference, such a cell can keep a
+/// borrow past the call that lent it (decisions sync-collections).
+pub fn cell_keeps_borrow(ts: &Types, t: TypeId, skip: ?TypeId) Abort!bool {
+    var seen = Set(TypeId).init(ts.alloc)
+    let r = cell_in(ts, t, skip, &mut seen)
+    seen.deinit()
+    r
+}
+
+@recursive(max_depth = WALK_DEPTH)
+fn cell_in(ts: &Types, t: TypeId, skip: ?TypeId, seen: &mut Set(TypeId)) Abort!bool {
+    if ts.struct_of(t) is Some(st) and st.interior {
+        var inner = Set(TypeId).init(ts.alloc)
+        var r: Abort!bool = Ok(false)
+        for f in st.fields.as_slice() {
+            r = holds_borrow_in(ts, f.ty, skip, &mut inner)
+            if r is Ok(false) { continue }
+            break
+        }
+        inner.deinit()
+        return r
+    }
+    walk_parts(ts, t, skip, seen, false)
+}
+
+/// A value of `t` holds a reference, slice or `dyn` view (see `cell_keeps_borrow`).
+@recursive(max_depth = WALK_DEPTH)
+fn holds_borrow_in(ts: &Types, t: TypeId, skip: ?TypeId, seen: &mut Set(TypeId)) Abort!bool {
+    match k(ts, t) {
+        Ty.Ref(_) => Ok(true),
+        Ty.Slice(_) => Ok(true),
+        Ty.Dyn(_) => Ok(true),
+        Ty.LinearDyn(_) => Ok(true),
+        _ => if skip is Some(s) and s == t {
+            Ok(false)
+        } else {
+            walk_parts(ts, t, skip, seen, true)
+        },
+    }
+}
+
+/// `cell_in` (`borrows` false) or `holds_borrow_in` (true) over the parts of `t`: its fields, elements, payloads
+/// and pointees.
+@recursive(max_depth = WALK_DEPTH)
+fn walk_parts(
+    ts: &Types,
+    t: TypeId,
+    skip: ?TypeId,
+    seen: &mut Set(TypeId),
+    borrows: bool,
+) Abort!bool {
+    defer var parts = List(TypeId).init(ts.alloc)
+    match k(ts, t) {
+        Ty.Ref(p) => parts.push(p.to)?,
+        Ty.Slice(p) => parts.push(p.to)?,
+        Ty.RawPtr(p) => parts.push(p.pointee)?,
+        Ty.Array(a) => parts.push(a.elem)?,
+        Ty.Tuple(e) => parts.extend_from_slice(ts.elems(e))?,
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(false)
+            if not mark(seen, t)? { return Ok(false) }
+            for f in st.fields.as_slice() { parts.push(f.ty)? }
+        },
+        Ty.Enum(_) => {
+            let e = ts.enum_of(t) ?? return Ok(false)
+            if not mark(seen, t)? { return Ok(false) }
+            for v in e.variants.as_slice() {
+                if v.payload is Some(p) { parts.push(p)? }
+            }
+        },
+        _ => {},
+    }
+    for p in parts.as_slice() {
+        let hit = if borrows {
+            holds_borrow_in(ts, p, skip, seen)?
+        } else {
+            cell_in(ts, p, skip, seen)?
+        }
+        if hit { return Ok(true) }
+    }
+    Ok(false)
+}
+
 pub fn iface_precheck(ts: &Types, i: TypeId) bool {
     match ts.iface_of(i) {
         Some(it) => it.precheck_only,

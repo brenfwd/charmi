@@ -12,16 +12,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 REMOTE_OUT = """ci-remote: abc pushed to mac in 1 s
 ci-remote: ran abc on mac (Darwin arm64, 14 CPUs, load 1.0)
-ci.sh: ONLY the stages minecraft performance
-==== ci.sh: minecraft (55 s, exit 0) ====
-ok minecraft
-==== ci.sh: minecraft load (0 s, exit 0) ====
+ci.sh: ONLY the stages game_server performance
+==== ci.sh: game_server (55 s, exit 0) ====
+ok game_server
+==== ci.sh: game server load (0 s, exit 0) ====
 SKIP (not affected by the change against HEAD)
 ==== ci.sh: performance (serial) (158 s, exit 1) ====
 FAIL     test_std_thread_sync: 1 performance test (2.5s)
 
 ci.sh stage                result  seconds
-  minecraft                PASS    55
+  game_server                PASS    55
 ci-remote: exit 1 (300 s)
 """
 
@@ -60,14 +60,14 @@ class RemoteStageTests(unittest.TestCase):
         self.assertNotIn("ci.sh stage", log)  # the remote's table is not part of the stage's log
         self.assertEqual(files["performance.rsecs"], "158")
         self.assertEqual(files["performance.where"], "@mac")
-        rc, log, files = self.run_stage("minecraft", "minecraft", REMOTE_OUT)
-        self.assertEqual((rc, files["minecraft.rsecs"]), (0, "55"))
-        self.assertIn("ok minecraft", log)
-        self.assertNotIn("SKIP", log)  # `minecraft load` is another stage
+        rc, log, files = self.run_stage("game_server", "game_server", REMOTE_OUT)
+        self.assertEqual((rc, files["game_server.rsecs"]), (0, "55"))
+        self.assertIn("ok game_server", log)
+        self.assertNotIn("SKIP", log)  # `game server load` is another stage
 
     def test_a_stage_the_remote_did_not_run_runs_here(self) -> None:
         for out in (None, "ci-remote: REFUSED mac is on battery (40%)\n", REMOTE_OUT):
-            for name, label in (("examples", "examples"), ("minecraft_load", "minecraft load")):
+            for name, label in (("examples", "examples"), ("game_server_load", "game server load")):
                 rc, log, files = self.run_stage(name, label, out)
                 self.assertEqual(rc, 7, out)
                 self.assertIn("did not run this stage", log)

@@ -56,13 +56,13 @@ async and no coloured functions.
   `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`)
   that borrow the inbox: to keep one in a table that outlives the
   receiving fiber, share the inbox instead (`sync.Shared(Channel(T))`,
-  store a `clone()`; examples/minecraft's doorbell),
+  store a `clone()`; a server's doorbell),
   `inbox.receiver()` the one linear receiver whose `recv()` parks the
   fiber until a value arrives (`let (tx, var rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?` waits
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
   `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
   timeout to poll.  From a fiber to a thread, send on a
-  `sync.Channel` with `fiber.send(T, &sender, x)`, which parks while it is
+  `sync.Channel` with `sender.send(x)`, which parks a fiber while it is
   full.  `fiber.lock(T, &mutex)` takes a `Mutex` by yielding until it is
   free.
 
@@ -72,7 +72,7 @@ and may share anything by plain borrows.  A blocking call in a fiber --
 `Mutex.lock`, `Channel.recv`, a thread `join`, `Clock.sleep` -- blocks its
 whole thread, every fiber included.  Use one thread per CPU-heavy job and
 fibers for many connections; the two mix through `Channel` and `Channel`
-(the Minecraft server: a tick thread and a scheduler thread under a
+(a game server: a tick thread and a scheduler thread under a
 `thread.Scope`).  See examples/44_fibers.charmi.
 
 

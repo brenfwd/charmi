@@ -165,15 +165,27 @@ pub(package) fn prefix_max(comptime proto: wire.Protocol, comptime f: wire.Frami
 /// switched off or replaced and when the stack is.
 pub fn Switch(comptime L: type) type { framers.Switch(L) }
 
-/// The compression level `Zlib` and `Deflate` encode at (zlib's fast level, what
-/// Minecraft's server uses).
+/// The compression level `Zlib` and `Deflate` encode at (zlib's default).
 pub const COMPRESS_LEVEL: u8 = framers.COMPRESS_LEVEL
 
-/// Per-frame zlib compression in Minecraft's data-length format,
-/// a frame layer:
+/// A decoded length prefix (`value`, and the bytes it `used`): what a length
+/// framing's `get` returns.
+pub const Length = framers.Length
+
+/// Length prefix: 4 bytes, big-endian (a `Zlib` framing).
+pub const U32Be = framers.U32Be
+
+/// Length prefix: 4 bytes, little-endian (a `Zlib` framing).
+pub const U32Le = framers.U32Le
+
+/// Length prefix: unsigned LEB128, at most 5 bytes (a `Zlib` framing).
+pub const Leb128 = framers.Leb128
+
+/// Per-frame zlib compression behind a length prefix `F` (`pipe.U32Be`,
+/// `pipe.U32Le`, `pipe.Leb128`, or a protocol's own `put`/`get`), a frame layer:
 ///
-///     [data length: VarInt][zlib stream]     the frame inflates to `data length` bytes
-///     [0][bytes]                             a frame below `threshold`, not compressed
+///     [data length: F][zlib stream]     the frame inflates to `data length` bytes
+///     [0: F][bytes]                     a frame below `threshold`, not compressed
 ///
 /// Writing compresses a frame of at least `threshold` bytes and leaves a
 /// smaller one as it is (behind a 0).  Reading checks the declared size against
@@ -182,8 +194,8 @@ pub const COMPRESS_LEVEL: u8 = framers.COMPRESS_LEVEL
 /// at most `inflate_max` bytes; an inflated size other than the declared one is
 /// `Mismatch`.  There is no default `inflate_max`: decompression needs a bound.
 ///
-///     pub z: pipe.Switch(pipe.Zlib)              // off until `enable(pipe.Zlib.init(256, 8 * MiB))`
-pub const Zlib = framers.Zlib
+///     pub z: pipe.Switch(pipe.Zlib(pipe.Leb128))   // off until `enable(pipe.Zlib(pipe.Leb128).init(256, 8 * MiB))`
+pub fn Zlib(comptime F: type) type { framers.Zlib(F) }
 
 /// Per-frame raw DEFLATE (RFC 1951, no header, no length: what WebSocket's
 /// permessage-deflate sends), a frame layer.  Reading inflates at most
@@ -1631,7 +1643,7 @@ test "Crc32 appends and checks a 4-byte CRC-32 trailer and recovers after a bad 
 const TestZlibStack = Stack(
     struct {
         pub framing: Framed(TEST_PROTO, TEST_FRAMING),
-        pub z: Zlib,
+        pub z: Zlib(Leb128),
     },
 )
 
@@ -1642,10 +1654,49 @@ const TestDeflateStack = Stack(
     },
 )
 
+// A `Zlib` over `F`: a short frame is stored behind a 0 prefix of `prefix_len`
+// bytes, a long one is compressed behind its length; both read back.
+fn zlib_round_trip(comptime F: type, alloc: mem.Allocator, prefix_len: usize) !void {
+    var z = Zlib(F).init(16, TEST_INFLATE_MAX)
+    defer var short = List(u8).init(alloc)
+    for b in "tiny" { short.push(b)? }
+    z.encode(&mut short)?
+    testing.expect_eq(usize, 4 +% prefix_len, short.len())?
+    z.decode(&mut short)?
+    testing.expect_eq([]u8, "tiny", short.as_slice())?
+    defer var long = List(u8).init(alloc)
+    for _ in 0..200 { long.push(7)? }
+    z.encode(&mut long)?
+    testing.expect(long.len() < 200)?
+    var rx = Zlib(F).init(16, TEST_INFLATE_MAX)
+    defer rx.drop_state(alloc)
+    rx.decode(&mut long)?
+    testing.expect_eq(usize, 200, long.len())?
+}
+
+test "Zlib over U32Be, U32Le and Leb128 round-trips; the prefix is the framing's" (
+    alloc: mem.Allocator,
+) {
+    zlib_round_trip(U32Be, alloc, 4)?
+    zlib_round_trip(U32Le, alloc, 4)?
+    zlib_round_trip(Leb128, alloc, 1)?
+    defer var out = List(u8).init(alloc)
+    U32Be.put(&mut out, 0x01020304)?
+    U32Le.put(&mut out, 0x01020304)?
+    Leb128.put(&mut out, 300)?
+    testing.expect_eq([]u8, x"01 02 03 04 04 03 02 01 ac 02", out.as_slice())?
+    testing.expect_eq(usize, 0x01020304, U32Be.get(out.as_slice())?.value)?
+    testing.expect_eq(usize, 300, Leb128.get(out.as_slice().slice(8, 10) ?? "")?.value)?
+    // Truncated and overlong prefixes are rejected.
+    testing.expect(U32Be.get(x"01 02").is_err())?
+    testing.expect(Leb128.get(x"80 80").is_err())?
+    testing.expect(Leb128.get(x"80 80 80 80 80 01").is_err())?
+}
+
 test "Zlib and Deflate keep one decoder per direction across frames (PP2)" (alloc: mem.Allocator) {
     let layers = TestZlibStack.Layers {
         framing: Framed(TEST_PROTO, TEST_FRAMING).init(),
-        z: Zlib.init(TEST_COMPRESS_THRESHOLD, TEST_INFLATE_MAX)
+        z: Zlib(Leb128).init(TEST_COMPRESS_THRESHOLD, TEST_INFLATE_MAX)
     }
     defer var tx = TestZlibStack.with(alloc, layers)
     defer var rx = TestZlibStack.with(alloc, layers)

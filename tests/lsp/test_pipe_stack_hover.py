@@ -32,7 +32,7 @@ const Link = pipe.Stack(
     struct {
         pub framing: pipe.Framed(MC, FRAME),
         pub crc: pipe.Crc32,
-        pub compress: pipe.Zlib,
+        pub compress: pipe.Zlib(pipe.Leb128),
         pub sum: Sum,
     },
 )

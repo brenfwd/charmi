@@ -7,7 +7,8 @@
 # docs/decisions/unassigned/ (two lanes once took the same number).  A commit holds only regen's own outputs.
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-W=$(git rev-parse --show-toplevel) || exit 2
+. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
+W=$(vcs root) || exit 2
 cd "$W"
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
@@ -59,19 +60,31 @@ if [ -n "$no_commit" ]; then
     exit 0
 fi
 
+if [ "$(vcs kind)" = jj ]; then  # no index: commit exactly the outputs that exist (jj tracks new files itself)
+    present=""
+    for g in $outputs; do [ -e "$g" ] && present="$present $g"; done
+    base_short=$(vcs short $ORIGIN_TRUNK 2>/dev/null || vcs short HEAD)
+    # shellcheck disable=SC2086
+    if [ -z "$present" ] || ! vcs commit "generated test data (VS Code spec examples, decision numbers) regenerated on $base_short (gate)" $present 2>/dev/null; then
+        echo "regen: unchanged"
+        exit 0
+    fi
+    echo "regen: committed $(vcs short HEAD)"
+    exit 0
+fi
 staged=""
 for g in $outputs; do
     [ -e "$g" ] || continue
     git add -A -- "$g" || echo "regen: warning: git add of $g failed" >&2
     # git rejects a pathspec it knows nothing of (an empty, untracked docs/decisions/unassigned).
-    [ -n "$(git ls-files -- "$g"; git ls-tree --name-only HEAD -- "$g")" ] && staged="$staged $g"
+    [ -n "$(vcs git ls-files -- "$g"; git ls-tree --name-only HEAD -- "$g")" ] && staged="$staged $g"
 done
 # shellcheck disable=SC2086  # $staged: paths without spaces
 if [ -z "$staged" ] || git diff --cached --quiet -- $staged; then
     echo "regen: unchanged"
     exit 0
 fi
-base_short=$(git rev-parse --short $ORIGIN_TRUNK 2>/dev/null || git rev-parse --short HEAD)
+base_short=$(vcs git rev-parse --short $ORIGIN_TRUNK 2>/dev/null || vcs git rev-parse --short HEAD)
 # shellcheck disable=SC2086
 git commit -qm "generated test data (VS Code spec examples, decision numbers) regenerated on $base_short (gate)" -- $staged
-echo "regen: committed $(git rev-parse --short HEAD)"
+echo "regen: committed $(vcs git rev-parse --short HEAD)"
