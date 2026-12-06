@@ -301,8 +301,8 @@ A migration runs on a plain `sqlite.Conn`; `Db.from_conn` then wraps that same c
 const Schema = struct { pub memberships: Membership }
 const Db = orm.Database(Schema, sqlite.Driver)
 
-@orm.unique_together(["user, org"])   // one membership per user and org: a composite UNIQUE index
-@orm.index(["org, joined_at"])       // a plain composite index, for lookups
+@orm.unique_together([["user", "org"]])   // one membership per user and org: a composite UNIQUE index
+@orm.index([["org", "joined_at"]])       // a plain composite index, for lookups
 const Membership = struct {
     @orm.primary_key pub id: i64,
     pub user: []u8,
@@ -325,9 +325,10 @@ pub fn open_db(alloc: Allocator, path: []u8) !Db {
 ```
 
 `@orm.unique_together([..])` on the row struct is the composite form of the field's `@orm.unique`: each key is a
-string of comma-separated columns, and `["user, org", "org, email"]` makes two keys.  A key adds
-`CREATE UNIQUE INDEX "memberships.user.org" ON "memberships" ("user", "org")` (named `table.col.col`) to
+list of the row's fields, and `[["user", "org"], ["org", "email"]]` makes two keys.  A key adds
+`CREATE UNIQUE INDEX "memberships.user.org" ON "memberships" ("user", "org")` (named `table.col.col`, or by
+`names = ["one_membership", "one_email"]`, one name per key) to
 `create_table`, `tables_sql` and `table_ddl`.  `@orm.index([..])` on the struct is the same with a plain
 `CREATE INDEX` (a field's own `@orm.index` stays for one column).  `migrate.compare_schemas` and `check_upgrades`
-see both kinds like any other index, so a table made without one drifts.  An unknown column, or a key of one
-column, is a compile error at the struct.
+see both kinds like any other index, so a table made without one drifts.  An unknown column is a compile error at
+the string that names it; a key of one column, at the struct.
