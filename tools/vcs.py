@@ -39,6 +39,7 @@ from session_trailer import TRAILER_RE  # noqa: E402
 KINDS = ("git", "jj")
 BRANCH_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")  # one plain branch: no refspec, glob, option or `--all`
 HEAD_REF = re.compile(r"^HEAD(?=$|[\^~:@])")  # `HEAD`, `HEAD^`, `HEAD~2`, `HEAD:path`
+HEAD_IN_ARG = re.compile(r"(?:(?<=^)|(?<=\.\.)|(?<=\.\.\.))HEAD(?=$|[\^~:@.])")  # also `A..HEAD`, `HEAD...B`
 
 
 class VcsError(RuntimeError):
@@ -135,10 +136,13 @@ def _plain_git(cwd: str) -> bool:
 def git(cwd: str, *argv: str, check: bool = False, input: str | None = None,
         timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     """`git ARGV` in `cwd`: exactly that in git mode.  In a jj workspace (no .git of its own) it runs against the
-    shared git directory with no work tree: read-only plumbing only, and `HEAD` there is not the workspace's
-    (use `head()` / `resolve()`)."""
+    shared git directory with no work tree: read-only plumbing only, with `HEAD` in an argument (`HEAD`, `HEAD^`,
+    `A..HEAD`, `HEAD:path`) replaced by the workspace's head commit."""
     if _plain_git(cwd):
         return _run(["git", *argv], cwd=cwd, check=check, input=input, timeout=timeout)
+    if any(HEAD_IN_ARG.search(a) for a in argv):  # HEAD of the shared .git is not this workspace's: substitute it
+        sha = head(cwd)
+        argv = tuple(HEAD_IN_ARG.sub(sha, a) for a in argv)
     return _run(["git", f"--git-dir={git_dir(cwd)}", *argv], cwd=cwd, check=check, input=input, timeout=timeout)
 
 
@@ -445,12 +449,14 @@ def blocking_changes(cwd: str = ".") -> list[str]:
 
 
 def rebase(source: str, onto: str, cwd: str = ".") -> bool:
-    """Move `source` and its descendants onto `onto`.  git: the checkout's branch (which holds `source`) is
+    """Move `source` and its descendants onto `onto` (`HEAD`: the checkout's whole branch).  git: the checkout's branch (which holds `source`) is
     rebased, aborted on a conflict (False).  jj: `jj rebase -s SOURCE -o ONTO` always succeeds; conflicted
     commits are recorded (`conflicts()`)."""
+    whole = source == "HEAD"  # the checkout's whole branch: every commit not on `onto`
     if kind(cwd) == "jj":
-        return _jj(cwd, "rebase", "--quiet", "-s", resolve(source, cwd), "-o", rev(onto, cwd), check=False).returncode == 0
-    if git(cwd, "rebase", "-q", "--onto", onto, f"{source}^").returncode == 0:
+        what = ["-b", "@"] if whole else ["-s", resolve(source, cwd)]
+        return _jj(cwd, "rebase", "--quiet", *what, "-o", rev(onto, cwd), check=False).returncode == 0
+    if git(cwd, "rebase", "-q", *([onto] if whole else ["--onto", onto, f"{source}^"])).returncode == 0:
         return True
     git(cwd, "rebase", "--abort")
     return False

@@ -256,6 +256,21 @@ class Cases:
         vcs.git_worktree_remove(scratch, self.main)
         self.assertFalse(os.path.exists(scratch))
 
+    def test_plumbing_sees_the_checkouts_head(self) -> None:
+        path = self.lane()
+        self.assertEqual(vcs.git(path, "rev-parse", "HEAD").stdout.strip(), vcs.head(path))
+        self.assertEqual(vcs.git(path, "rev-list", "--count", f"{self.trunk}..HEAD").stdout.strip(), "1")
+
+    def test_rebase_whole_branch(self) -> None:
+        path = self.lane()
+        main_work = os.path.join(self.tmp, "trunkwork")
+        vcs.worktree_add(main_work, "moved", self.trunk, self.main)
+        write(main_work, "m.txt", "m\n")
+        moved = vcs.commit("trunk moves", cwd=main_work)
+        self.assertTrue(vcs.rebase("HEAD", moved, path))
+        self.assertTrue(vcs.is_ancestor(moved, "lane", self.main))
+        self.assertEqual(vcs.changed(moved, "lane", self.main), ["lane.txt"])
+
     # --- the shell side ---
 
     def test_shell_wrapper(self) -> None:

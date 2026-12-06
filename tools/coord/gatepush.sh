@@ -4,6 +4,7 @@
 set -eu
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$S/trunk.sh"
+. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 
@@ -12,7 +13,7 @@ existing=${2:-}
 if [ -n "${LANE:-}" ] && [ -d "${CHARMI_SOURCE_ROOT:-/home/user/source}/charmi-$LANE" ]; then
     W="${CHARMI_SOURCE_ROOT:-/home/user/source}/charmi-$LANE"
 else
-    W=$(git rev-parse --show-toplevel) || { echo "gatepush.sh: set LANE or run inside a git worktree" >&2; exit 2; }
+    W=$(vcs root) || { echo "gatepush.sh: set LANE or run inside a git worktree" >&2; exit 2; }
     LANE=${LANE:-$(basename "$W" | sed 's/^charmi-//')}
 fi
 export LANE
@@ -21,8 +22,8 @@ mkdir -p "$L"
 
 if [ "$mode" = auto ] || [ "$mode" = smoke ]; then
     mode=full
-    if (cd "$W" && git fetch -q origin && grep -q -e '--smoke' ci.sh 2>/dev/null && [ -f tools/affected.py ]); then
-        base_mb=$(cd "$W" && git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)
+    if (cd "$W" && vcs fetch origin && grep -q -e '--smoke' ci.sh 2>/dev/null && [ -f tools/affected.py ]); then
+        base_mb=$(cd "$W" && vcs git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)
         if [ -n "$base_mb" ]; then
             mode=$(cd "$W" && python3 -I tools/affected.py --gate --base "$base_mb" 2>/dev/null || echo full)
             [ "$mode" = smoke ] || mode=full

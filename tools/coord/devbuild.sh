@@ -4,16 +4,17 @@
 # Set CHARMI_DEV_LINK=dynamic for dynamic LLVM linking, or default static so build/dev/charmc is self-contained.
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-W=$(git rev-parse --show-toplevel) || exit 2
+W=$(vcs root) || exit 2
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
 . "$S/trunk.sh"
+. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 
 # The stamp build/dev/charmc.src (tools/xcli/common.py dev_stamp): `src` = this tree's charmc/src content key, taken
 # before the compile reads it; `base` = its merge base with the trunk.
-src_key=$(cd "$W" && git ls-files -s -- charmc/src | sha256sum | cut -c1-64)
-mb=$(cd "$W" && git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)
+src_key=$(cd "$W" && vcs git ls-files -s -- charmc/src | sha256sum | cut -c1-64)
+mb=$(cd "$W" && vcs git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)
 prev=${1:-}
 # A dev compiler of another base (a queue worktree reset to another lane's merge keeps it) may carry that lane's
 # language change and reject this tree's charmc/src (ergo-lang-1, 2026-12-06): the trunk's own build of this base
