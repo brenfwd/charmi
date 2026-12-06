@@ -1,0 +1,585 @@
+// Nonlinear least squares by Levenberg-Marquardt: minimize `0.5 * Σ ρ(rᵢ(x)²)` over `x`, with optional
+// per-parameter bounds and a robust loss `ρ`.
+//
+//     let fit = optimize.least_squares(alloc, fn (p, out) {
+//         for i in 0..out.len { out[i] = model(p, t[i]) - y[i] }
+//     }, &[1.0, 0.1], ys.len, optimize.Options { loss: .Huber })?
+//
+// Each iteration builds the Jacobian once (the user's, or forward differences), forms the normal equations
+// `(JᵀWJ + λD) δ = -JᵀWr` and solves them by Cholesky; when Cholesky fails or the system is ill-conditioned it
+// falls back to Householder QR on the augmented system `[√W J; √(λD)] δ ≈ [-√W r; 0]`.  `W` holds the IRLS
+// weights of the robust loss.  Every buffer is allocated once, before the first iteration.
+
+import dense
+import dense.LinalgError
+import dense.Matrix
+import std.collections.List
+import std.math.float
+import std.mem.Allocator
+
+/// The robust loss applied to each squared, scaled residual `z = (r / f_scale)²`.
+pub const Loss = enum {
+    /// `ρ(z) = z`: ordinary least squares.
+    Linear,
+    /// `ρ(z) = z` for `z <= 1`, `2√z - 1` beyond: quadratic near zero, linear in the tails.
+    Huber,
+    /// `ρ(z) = ln(1 + z)`: strongly down-weights outliers.
+    Cauchy,
+}
+
+/// Why `least_squares` stopped.
+pub const Reason = enum {
+    /// The (projected) gradient's largest component fell below `gtol`.
+    Gtol,
+    /// The step fell below `xtol * (‖x‖ + xtol)`.
+    Xtol,
+    /// The relative cost reduction fell below `ftol`.
+    Ftol,
+    /// `max_iter` iterations ran.
+    MaxIter,
+}
+
+/// Settings of `least_squares`; every field has a default, so `Options {}` (the default argument) is complete.
+pub const Options = struct {
+    /// The largest number of Jacobian evaluations (outer iterations).
+    pub max_iter: u32 = 100,
+    pub gtol: f64 = 1e-10,
+    pub xtol: f64 = 1e-10,
+    pub ftol: f64 = 1e-10,
+    pub loss: Loss = .Linear,
+    /// The residual size where a robust loss starts to down-weight (the inlier scale).
+    pub f_scale: f64 = 1.0,
+    /// Lower bounds, one per parameter, or empty for none (use `-f64.INF` for an unbounded entry).
+    pub lower: []f64 = &[],
+    /// Upper bounds, one per parameter, or empty for none.
+    pub upper: []f64 = &[],
+    /// The relative forward-difference step; 0 means `√ε`.  Ignored with an analytic Jacobian.
+    pub diff_step: f64 = 0.0,
+    /// Keep the Jacobian at the solution in `Fit.jacobian` (for covariance estimates).
+    pub keep_jacobian: bool = false,
+}
+
+/// The result of `least_squares`.  Linear: release it with `deinit`.
+pub const Fit = struct {
+    /// The parameters at the solution.
+    pub params: List(f64),
+    /// `0.5 * f_scale² * Σ ρ(zᵢ)` at the solution.
+    pub cost: f64,
+    /// The iterations run (Jacobian evaluations).
+    pub iterations: u32,
+    pub reason: Reason,
+    /// The `m` x `n` Jacobian at the solution when `Options.keep_jacobian` was set.
+    pub jacobian: ?Matrix,
+
+    /// The parameters at the solution.
+    pub fn x(self: &Self) []f64 { self.params.as_slice() }
+
+    pub fn deinit(self: Self) void {
+        let Fit { params, jacobian, .. } = self
+        params.deinit()
+        if jacobian is Some(j) { j.deinit() }
+    }
+}
+
+/// Minimizes `0.5 * Σ ρ(rᵢ(x)²)` starting at `x0`, where `residuals(x, out)` writes the `m` residuals at `x`
+/// into `out`.  The Jacobian comes from forward differences; `least_squares_with_jacobian` takes an analytic one.
+/// `DimensionMismatch` when the bounds do not have one entry per parameter or `x0` is empty.
+pub fn least_squares(
+    alloc: Allocator,
+    comptime F: fn([]f64, []mut f64) void,
+    residuals: F,
+    x0: []f64,
+    m: usize,
+    opts: Options = Options {},
+) LinalgError!Fit {
+    solve(alloc, F, residuals, fn([]f64, &mut Matrix) void, no_jacobian, false, x0, m, opts)
+}
+
+/// `least_squares` with an analytic Jacobian: `jacobian(x, j)` fills the `m` x `n` matrix `j` with
+/// `∂rᵢ/∂xⱼ` (`j.set(i, j, v)` or `j.row_mut(i)`).
+pub fn least_squares_with_jacobian(
+    alloc: Allocator,
+    comptime F: fn([]f64, []mut f64) void,
+    residuals: F,
+    comptime J: fn([]f64, &mut Matrix) void,
+    jacobian: J,
+    x0: []f64,
+    m: usize,
+    opts: Options = Options {},
+) LinalgError!Fit {
+    solve(alloc, F, residuals, J, jacobian, true, x0, m, opts)
+}
+
+fn no_jacobian(x: []f64, j: &mut Matrix) void {
+    _ = x
+    _ = j
+}
+
+/// Below this reciprocal condition estimate the Cholesky solve of the normal equations is replaced by QR: the
+/// normal equations square the condition number, so ~1e-10 leaves about 6 correct digits.
+const RCOND_FALLBACK: f64 = 1e-10
+
+/// The initial damping relative to the largest diagonal entry of `JᵀWJ` (Madsen, Nielsen & Tingleff).
+const TAU: f64 = 1e-3
+
+/// The buffers of one run, allocated once.
+const Work = struct {
+    n: usize,
+    m: usize,
+    x: List(f64),
+    x_new: List(f64),
+    step: List(f64),
+    grad: List(f64),
+    /// Parameters held at a bound this iteration: at the bound with the gradient pushing outward.
+    active: List(bool),
+    /// The Marquardt scaling: the running maximum of `diag(JᵀWJ)`.
+    scale: List(f64),
+    r: List(f64),
+    r_new: List(f64),
+    /// IRLS weights `ρ'(zᵢ)`.
+    w: List(f64),
+    jac: Matrix,
+    /// `JᵀWJ`, `n` x `n`.
+    jtj: Matrix,
+    /// The damped copy that Cholesky factors in place.
+    chol: Matrix,
+    /// The augmented `(m + n)` x `n` system of the QR fallback.
+    aug: Matrix,
+    aug_rhs: List(f64),
+    qr_rdiag: List(f64),
+    qr_beta: List(f64),
+
+    fn init(alloc: Allocator, n: usize, m: usize) LinalgError!Work {
+        Ok(Work {
+            n,
+            m,
+            x: zeros(alloc, n)?,
+            x_new: zeros(alloc, n)?,
+            step: zeros(alloc, n)?,
+            grad: zeros(alloc, n)?,
+            active: falses(alloc, n)?,
+            scale: zeros(alloc, n)?,
+            r: zeros(alloc, m)?,
+            r_new: zeros(alloc, m)?,
+            w: zeros(alloc, m)?,
+            jac: Matrix.zeros(alloc, m, n)?,
+            jtj: Matrix.zeros(alloc, n, n)?,
+            chol: Matrix.zeros(alloc, n, n)?,
+            aug: Matrix.zeros(alloc, m +% n, n)?,
+            aug_rhs: zeros(alloc, m +% n)?,
+            qr_rdiag: zeros(alloc, n)?,
+            qr_beta: zeros(alloc, n)?,
+        })
+    }
+
+    fn deinit(self: Self) void {
+        let Work {
+            x,
+            x_new,
+            step,
+            grad,
+            active,
+            scale,
+            r,
+            r_new,
+            w,
+            jac,
+            jtj,
+            chol,
+            aug,
+            aug_rhs,
+            qr_rdiag,
+            qr_beta,
+            ..
+        } = self
+        x.deinit()
+        x_new.deinit()
+        step.deinit()
+        grad.deinit()
+        active.deinit()
+        scale.deinit()
+        r.deinit()
+        r_new.deinit()
+        w.deinit()
+        jac.deinit()
+        jtj.deinit()
+        chol.deinit()
+        aug.deinit()
+        aug_rhs.deinit()
+        qr_rdiag.deinit()
+        qr_beta.deinit()
+    }
+}
+
+fn falses(alloc: Allocator, n: usize) LinalgError!List(bool) {
+    var xs = List(bool).init(alloc)
+    errdefer xs.deinit()
+    xs.push_n(n, false)?
+    Ok(xs)
+}
+
+fn zeros(alloc: Allocator, n: usize) LinalgError!List(f64) {
+    var xs = List(f64).init(alloc)
+    errdefer xs.deinit()
+    xs.push_n(n, 0.0)?
+    Ok(xs)
+}
+
+/// `x` clamped into `[lower[i], upper[i]]` (empty bounds do nothing).
+fn clamp_to(x: []mut f64, lower: []f64, upper: []f64) void {
+    for i in 0..x.len {
+        if i < lower.len and x[i] < lower[i] { x[i] = lower[i] }
+        if i < upper.len and x[i] > upper[i] { x[i] = upper[i] }
+    }
+}
+
+/// `ρ(z)` and `ρ'(z)` of `loss`.
+fn rho(loss: Loss, z: f64) (f64, f64) {
+    match loss {
+        .Linear => (z, 1.0),
+        .Huber => if z <= 1.0 {
+            (z, 1.0)
+        } else {
+            let s = float.sqrt(z)
+            (2.0 * s - 1.0, 1.0 / s)
+        },
+        .Cauchy => (float.ln(1.0 + z), 1.0 / (1.0 + z)),
+    }
+}
+
+/// The robust cost of the residuals `r`.
+fn cost_of(r: []f64, opts: &Options) f64 {
+    let s2 = opts.f_scale * opts.f_scale
+    var c: f64 = 0.0
+    for v in r { c += rho(opts.loss, v * v / s2).0 }
+    0.5 * s2 * c
+}
+
+/// Fills `wk.w` with the IRLS weights of `wk.r`.
+fn weigh(wk: &mut Work, opts: &Options) void {
+    let s2 = opts.f_scale * opts.f_scale
+    let r = wk.r.as_slice()
+    let w = wk.w.as_mut_slice()
+    for i in 0..w.len {
+        if i < r.len { w[i] = rho(opts.loss, r[i] * r[i] / s2).1 }
+    }
+}
+
+/// The forward-difference Jacobian at `wk.x` (whose residuals are `wk.r`), using `wk.r_new` as scratch.
+fn finite_difference(
+    comptime F: fn([]f64, []mut f64) void,
+    residuals: F,
+    wk: &mut Work,
+    opts: &Options,
+) void {
+    let rel = if opts.diff_step > 0.0 { opts.diff_step } else { float.sqrt(f64.EPSILON) }
+    for j in 0..wk.n {
+        let xs = wk.x.as_mut_slice()
+        if j >= xs.len { return }
+        let xj = xs[j]
+        var h = rel * fmax(1.0, float.abs(xj))
+        if j < opts.upper.len and xj + h > opts.upper[j] { h = -h }
+        xs[j] = xj + h
+        let hh = xs[j] - xj  // the step actually taken, after rounding
+        residuals(wk.x.as_slice(), wk.r_new.as_mut_slice())
+        wk.x.as_mut_slice()[j] = xj
+        let r = wk.r.as_slice()
+        let rn = wk.r_new.as_slice()
+        for i in 0..rn.len {
+            if i < r.len { _ = wk.jac.set(i, j, (rn[i] - r[i]) / hh) }
+        }
+    }
+}
+
+/// `JᵀWJ` into `wk.jtj` and the gradient `JᵀWr` into `wk.grad`.
+fn normal_equations(wk: &mut Work) void {
+    wk.jtj.fill(0.0)
+    let g = wk.grad.as_mut_slice()
+    for i in 0..g.len { g[i] = 0.0 }
+    let w = wk.w.as_slice()
+    let r = wk.r.as_slice()
+    for k in 0..wk.m {
+        let row = wk.jac.row(k)
+        let wk_k = if k < w.len { w[k] } else { 0.0 }
+        let wr = if k < r.len { wk_k * r[k] } else { 0.0 }
+        for a in 0..row.len {
+            let va = wk_k * row[a]
+            if a < g.len { g[a] += wr * row[a] }
+            if va == 0.0 { continue }
+            let ar = wk.jtj.row_mut(a)
+            for b in a..row.len {
+                if b < ar.len { ar[b] += va * row[b] }
+            }
+        }
+    }
+    mirror_upper(&mut wk.jtj)
+}
+
+/// Copies the upper triangle of the square `a` onto its lower triangle.
+fn mirror_upper(a: &mut Matrix) void {
+    for i in 0..a.rows {
+        for j in 0..i { _ = a.set(i, j, a.at(j, i)) }
+    }
+}
+
+/// Marks the parameters held at a bound (at it, with the gradient pushing outward) in `wk.active`, and returns
+/// the largest magnitude of the gradient over the others (the projected gradient's norm).
+fn projected_gradient_norm(wk: &mut Work, opts: &Options) f64 {
+    let g = wk.grad.as_slice()
+    let x = wk.x.as_slice()
+    let active = wk.active.as_mut_slice()
+    var mx: f64 = 0.0
+    for i in 0..active.len {
+        if i >= x.len or i >= g.len { break }
+        let at_lower = i < opts.lower.len and x[i] <= opts.lower[i] and g[i] > 0.0
+        let at_upper = i < opts.upper.len and x[i] >= opts.upper[i] and g[i] < 0.0
+        active[i] = at_lower or at_upper
+        if not active[i] { mx = fmax(mx, float.abs(g[i])) }
+    }
+    mx
+}
+
+fn fmax(a: f64, b: f64) f64 { if a > b { a } else { b } }
+
+/// Solves the damped system for `wk.step`: Cholesky on the normal equations, QR on the augmented system when
+/// Cholesky fails or is ill-conditioned.
+fn damped_step(wk: &mut Work, lambda: f64) LinalgError!void {
+    let n = wk.n
+    {
+        let c = wk.chol.as_mut_slice()
+        let a = wk.jtj.as_slice()
+        for i in 0..c.len {
+            if i < a.len { c[i] = a[i] }
+        }
+    }
+    let d = wk.scale.as_slice()
+    for i in 0..n {
+        if i < d.len { _ = wk.chol.set(i, i, wk.jtj.at(i, i) + lambda * d[i]) }
+    }
+    let active = wk.active.as_slice()
+    for i in 0..n {
+        if i < active.len and active[i] { pin(&mut wk.chol, i) }
+    }
+    if dense.cholesky_in_place(wk.chol.as_mut_slice(), n) and
+        dense.cholesky_rcond(wk.chol.as_slice(), n) > RCOND_FALLBACK {
+        let s = wk.step.as_mut_slice()
+        let g = wk.grad.as_slice()
+        for i in 0..s.len {
+            if i < g.len and i < active.len { s[i] = if active[i] { 0.0 } else { -g[i] } }
+        }
+        dense.cholesky_solve_in_place(wk.chol.as_slice(), n, s)
+        return Ok()
+    }
+    qr_step(wk, lambda)
+}
+
+/// The QR fallback of `damped_step`.
+fn qr_step(wk: &mut Work, lambda: f64) LinalgError!void {
+    let n = wk.n
+    let m = wk.m
+    let rows = m +% n
+    let aug = &mut wk.aug
+    aug.fill(0.0)
+    let w = wk.w.as_slice()
+    let r = wk.r.as_slice()
+    let rhs = wk.aug_rhs.as_mut_slice()
+    for k in 0..m {
+        let sw = if k < w.len { float.sqrt(w[k]) } else { 0.0 }
+        let src = wk.jac.row(k)
+        let dst = aug.row_mut(k)
+        for j in 0..dst.len {
+            if j < src.len { dst[j] = sw * src[j] }
+        }
+        if k < rhs.len and k < r.len { rhs[k] = -sw * r[k] }
+    }
+    let d = wk.scale.as_slice()
+    let active = wk.active.as_slice()
+    for j in 0..n {
+        let pinned = j < active.len and active[j]
+        if pinned {
+            for k in 0..m { _ = aug.set(k, j, 0.0) }
+        }
+        if j < d.len {
+            _ = aug.set(m +% j, j, if pinned { 1.0 } else { float.sqrt(lambda * d[j]) })
+        }
+        let k = m +% j
+        if k < rhs.len { rhs[k] = 0.0 }
+    }
+    dense.qr_in_place(
+        aug.as_mut_slice(),
+        rows,
+        n,
+        wk.qr_rdiag.as_mut_slice(),
+        wk.qr_beta.as_mut_slice(),
+    )
+    dense.qr_solve_in_place(
+        aug.as_slice(),
+        rows,
+        n,
+        wk.qr_rdiag.as_slice(),
+        wk.qr_beta.as_slice(),
+        rhs,
+        wk.step.as_mut_slice(),
+    )
+}
+
+/// Replaces row and column `i` of the square `a` by those of the identity, so the solve leaves parameter `i`
+/// where it is.
+fn pin(a: &mut Matrix, i: usize) void {
+    for k in 0..a.rows {
+        _ = a.set(i, k, 0.0)
+        _ = a.set(k, i, 0.0)
+    }
+    _ = a.set(i, i, 1.0)
+}
+
+/// The decrease the quadratic model predicts for `step`: `-(gᵀδ + ½ δᵀ(JᵀWJ)δ)`.
+fn predicted_decrease(wk: &Work) f64 {
+    let s = wk.step.as_slice()
+    var quad: f64 = 0.0
+    for i in 0..s.len { quad += s[i] * dense.dot(wk.jtj.row(i), s) }
+    -(dense.dot(wk.grad.as_slice(), s) + 0.5 * quad)
+}
+
+/// Builds `wk.x_new = clamp(x + step)` and replaces `step` by the step actually taken; returns its norm.
+fn take_step(wk: &mut Work, opts: &Options) f64 {
+    let x = wk.x.as_slice()
+    let xn = wk.x_new.as_mut_slice()
+    let s = wk.step.as_mut_slice()
+    for i in 0..xn.len {
+        if i < x.len and i < s.len { xn[i] = x[i] + s[i] }
+    }
+    clamp_to(xn, opts.lower, opts.upper)
+    for i in 0..s.len {
+        if i < x.len and i < xn.len { s[i] = xn[i] - x[i] }
+    }
+    dense.norm(s)
+}
+
+/// Grows the Marquardt scaling to the running maximum of `diag(JᵀWJ)` (floored so no direction is undamped).
+fn update_scale(wk: &mut Work) void {
+    var dmax: f64 = 0.0
+    for i in 0..wk.n {
+        let s = wk.scale.as_mut_slice()
+        if i < s.len {
+            s[i] = fmax(s[i], wk.jtj.at(i, i))
+            dmax = fmax(dmax, s[i])
+        }
+    }
+    let floor = fmax(dmax, 1.0) * f64.EPSILON
+    for v in wk.scale.iter_mut() { *v = fmax(*v, floor) }
+}
+
+/// Copies `src` into `dst` (the common prefix).
+fn copy(dst: []mut f64, src: []f64) void {
+    for i in 0..dst.len {
+        if i < src.len { dst[i] = src[i] }
+    }
+}
+
+fn solve(
+    alloc: Allocator,
+    comptime F: fn([]f64, []mut f64) void,
+    residuals: F,
+    comptime J: fn([]f64, &mut Matrix) void,
+    jacobian: J,
+    analytic: bool,
+    x0: []f64,
+    m: usize,
+    opts: Options,
+) LinalgError!Fit {
+    let n = x0.len
+    if n == 0 or
+        m == 0 or
+        (opts.lower.len != 0 and opts.lower.len != n) or
+        (opts.upper.len != 0 and opts.upper.len != n) {
+        return Err(LinalgError.DimensionMismatch)
+    }
+    defer var wk = Work.init(alloc, n, m)?
+    copy(wk.x.as_mut_slice(), x0)
+    clamp_to(wk.x.as_mut_slice(), opts.lower, opts.upper)
+    residuals(wk.x.as_slice(), wk.r.as_mut_slice())
+    var cost = cost_of(wk.r.as_slice(), &opts)
+    var lambda: f64 = 0.0
+    var nu: f64 = 2.0
+    var iterations: u32 = 0
+    var reason = Reason.MaxIter
+    while iterations < opts.max_iter {
+        iterations +%= 1
+        if analytic {
+            jacobian(wk.x.as_slice(), &mut wk.jac)
+        } else {
+            finite_difference(F, residuals, &mut wk, &opts)
+        }
+        weigh(&mut wk, &opts)
+        normal_equations(&mut wk)
+        if projected_gradient_norm(&mut wk, &opts) <= opts.gtol {
+            reason = .Gtol
+            break
+        }
+        update_scale(&mut wk)
+        if lambda == 0.0 {
+            var dmax: f64 = 0.0
+            for v in wk.scale.iter() { dmax = fmax(dmax, *v) }
+            lambda = TAU * dmax
+        }
+        let (stop, new_cost) = inner(F, residuals, &mut wk, &opts, cost, &mut lambda, &mut nu)?
+        if stop is Some(why) {
+            if new_cost < cost { cost = new_cost }
+            reason = why
+            break
+        }
+        cost = new_cost
+    }
+    var params = List(f64).init(alloc)
+    errdefer params.deinit()
+    params.extend_from_slice(wk.x.as_slice())?
+    let jac_out: ?Matrix = if opts.keep_jacobian {
+        if not analytic {
+            finite_difference(F, residuals, &mut wk, &opts)
+        } else {
+            jacobian(wk.x.as_slice(), &mut wk.jac)
+        }
+        Some(wk.jac.clone()?)
+    } else {
+        None
+    }
+    Ok(Fit { params, cost, iterations, reason, jacobian: jac_out })
+}
+
+/// Tries damped steps until one lowers the cost (then updates `x`, `r` and the damping) or a tolerance stops the
+/// run.  Returns the stop reason, if any, and the cost at the (possibly new) `x`.
+fn inner(
+    comptime F: fn([]f64, []mut f64) void,
+    residuals: F,
+    wk: &mut Work,
+    opts: &Options,
+    cost: f64,
+    lambda: &mut f64,
+    nu: &mut f64,
+) LinalgError!(?Reason, f64) {
+    while true {
+        damped_step(wk, *lambda)?
+        let step_norm = take_step(wk, opts)
+        if step_norm <= opts.xtol * (dense.norm(wk.x.as_slice()) + opts.xtol) {
+            return Ok((Some(Reason.Xtol), cost))
+        }
+        residuals(wk.x_new.as_slice(), wk.r_new.as_mut_slice())
+        let new_cost = cost_of(wk.r_new.as_slice(), opts)
+        let pred = predicted_decrease(wk)
+        let gain = if pred > 0.0 { (cost - new_cost) / pred } else { -1.0 }
+        if gain > 0.0 and float.is_finite(new_cost) {
+            copy(wk.x.as_mut_slice(), wk.x_new.as_slice())
+            copy(wk.r.as_mut_slice(), wk.r_new.as_slice())
+            let t = 2.0 * gain - 1.0
+            *lambda *= fmax(1.0 / 3.0, 1.0 - t * t * t)
+            *nu = 2.0
+            if cost - new_cost <= opts.ftol * cost { return Ok((Some(Reason.Ftol), new_cost)) }
+            return Ok((None, new_cost))
+        }
+        *lambda *= *nu
+        *nu *= 2.0
+        if not float.is_finite(*lambda) { return Ok((Some(Reason.Xtol), cost)) }
+    }
+    Ok((None, cost))
+}

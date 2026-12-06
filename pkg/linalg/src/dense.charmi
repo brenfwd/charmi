@@ -1,0 +1,927 @@
+// Dense f64 matrices and their decompositions: `Matrix` (owned, row-major), `MatrixView` (borrowed),
+// LU with partial pivoting, Cholesky, Householder QR, one-sided Jacobi SVD and the Jacobi symmetric eigensolver.
+//
+// Sizes are runtime values; every decomposition allocates its result once from the matrix's allocator.  The
+// algorithms favour correctness on small and medium sizes (up to a few hundred columns) over blocking for cache.
+
+import std.collections.List
+import std.math
+import std.math.float
+import std.mem.AllocError
+import std.mem.Allocator
+
+/// Everything a linear-algebra call can fail with.
+pub const LinalgError = enum {
+    @from OutOfMemory(AllocError),
+    /// The operands' shapes do not fit the operation (or `rows * cols` overflows).
+    DimensionMismatch,
+    /// The matrix is singular or too ill-conditioned for a meaningful answer (reciprocal pivot ratio below
+    /// `n * f64.EPSILON`).
+    Singular,
+    /// Cholesky met a non-positive pivot: the matrix is not symmetric positive definite.
+    NotPositiveDefinite,
+    /// An iterative method (SVD, eigen) did not converge in its sweep limit.
+    NoConvergence,
+}
+
+/// The largest number of Jacobi sweeps the SVD and the eigensolver run before `NoConvergence`.
+const MAX_SWEEPS: u32 = 100
+
+/// `n` as an `f64` (exact for every size a matrix can have).
+pub fn size_f64(n: usize) f64 { n.truncate(u32) as f64 }
+
+/// Element (i, j) of a row-major buffer with `cols` columns; 0 outside the buffer.  The algorithms only call it
+/// with in-range indices; the test keeps the access proven.
+fn ld(a: []f64, cols: usize, i: usize, j: usize) f64 {
+    let k = i *% cols +% j
+    if k < a.len { a[k] } else { 0.0 }
+}
+
+/// Stores `v` at (i, j) of a row-major buffer with `cols` columns; ignored outside the buffer.
+fn st(a: []mut f64, cols: usize, i: usize, j: usize, v: f64) void {
+    let k = i *% cols +% j
+    if k < a.len { a[k] = v }
+}
+
+/// Row `i` of a row-major buffer with `cols` columns; empty when out of range.
+fn row_of(a: []f64, cols: usize, i: usize) []f64 {
+    let lo = i *% cols
+    let hi = lo +% cols
+    if lo <= hi and hi <= a.len { a[lo..hi] } else { a[0..0] }
+}
+
+/// Mutable row `i` of a row-major buffer with `cols` columns; empty when out of range.
+fn row_of_mut(a: []mut f64, cols: usize, i: usize) []mut f64 {
+    let lo = i *% cols
+    let hi = lo +% cols
+    if lo <= hi and hi <= a.len { a[lo..hi] } else { a[0..0] }
+}
+
+/// The dot product of the common prefix of `a` and `b`.
+pub fn dot(a: []f64, b: []f64) f64 {
+    var s: f64 = 0.0
+    for i in 0..a.len {
+        if i < b.len { s += a[i] * b[i] }
+    }
+    s
+}
+
+/// The Euclidean norm of `a`.
+pub fn norm(a: []f64) f64 { float.sqrt(dot(a, a)) }
+
+fn fmax(a: f64, b: f64) f64 { if a > b { a } else { b } }
+
+fn fmin(a: f64, b: f64) f64 { if a < b { a } else { b } }
+
+/// `rows * cols`, or `DimensionMismatch` when it overflows.
+fn area(rows: usize, cols: usize) LinalgError!usize {
+    if rows.checked_mul(cols) is Some(n) { Ok(n) } else { Err(LinalgError.DimensionMismatch) }
+}
+
+/// A borrowed, row-major view of `rows * cols` values: a `Matrix` lent out, or a caller's own buffer.
+pub const MatrixView = struct {
+    pub rows: usize,
+    pub cols: usize,
+    pub data: []f64,
+
+    /// Views `data` as a `rows` x `cols` matrix; `DimensionMismatch` unless `data.len == rows * cols`.
+    pub fn of(rows: usize, cols: usize, data: []f64) LinalgError!MatrixView {
+        if area(rows, cols)? != data.len { return Err(LinalgError.DimensionMismatch) }
+        Ok(MatrixView { rows, cols, data })
+    }
+
+    /// Element (i, j); NaN when out of range (use `get` to test).
+    pub fn at(self: &Self, i: usize, j: usize) f64 { self.get(i, j) ?? f64.NAN }
+
+    /// Element (i, j), or `None` when out of range.
+    pub fn get(self: &Self, i: usize, j: usize) ?f64 {
+        let k = i *% self.cols +% j
+        if i < self.rows and j < self.cols and k < self.data.len {
+            Some(self.data[k])
+        } else {
+            None
+        }
+    }
+
+    /// Row `i` as a slice (empty when out of range).
+    pub fn row(self: &Self, i: usize) []f64 {
+        if i < self.rows { row_of(self.data, self.cols, i) } else { self.data[0..0] }
+    }
+
+    /// An owned copy.
+    pub fn to_matrix(self: &Self, alloc: Allocator) LinalgError!Matrix {
+        Matrix.from_slice(alloc, self.rows, self.cols, self.data)
+    }
+}
+
+/// An owned, row-major `rows` x `cols` matrix of f64.  Linear: release it with `deinit`.
+///
+///     defer var a = Matrix.from_rows(alloc, &[[4.0f64, 1.0], [1.0, 3.0]])?
+///     a.set(0, 1, 2.0)
+///     let x = a.at(1, 1)          // 3.0
+pub const Matrix = struct {
+    pub rows: usize,
+    pub cols: usize,
+    alloc: Allocator,
+    data: List(f64),
+
+    /// A `rows` x `cols` matrix of zeros.
+    pub fn zeros(alloc: Allocator, rows: usize, cols: usize) LinalgError!Matrix {
+        var data = List(f64).init(alloc)
+        errdefer data.deinit()
+        data.push_n(area(rows, cols)?, 0.0)?
+        Ok(Matrix { rows, cols, alloc, data })
+    }
+
+    /// The `n` x `n` identity.
+    pub fn identity(alloc: Allocator, n: usize) LinalgError!Matrix {
+        var m = Matrix.zeros(alloc, n, n)?
+        for i in 0..n { m.set(i, i, 1.0) }
+        Ok(m)
+    }
+
+    /// A copy of the row-major `data` as a `rows` x `cols` matrix; `DimensionMismatch` unless the length fits.
+    pub fn from_slice(alloc: Allocator, rows: usize, cols: usize, data: []f64) LinalgError!Matrix {
+        if area(rows, cols)? != data.len { return Err(LinalgError.DimensionMismatch) }
+        Ok(Matrix { rows, cols, alloc, data: List(f64).from_slice(alloc, data)? })
+    }
+
+    /// A matrix from an array of equal-length rows, the convenient form for small fixed sizes:
+    /// `Matrix.from_rows(alloc, &[[1.0f64, 2.0], [3.0, 4.0]])` (the first literal names the element type).
+    pub fn from_rows(alloc: Allocator, comptime T: type, rows: &T) LinalgError!Matrix {
+        var data = List(f64).init(alloc)
+        errdefer data.deinit()
+        let nrows = rows.len
+        var cols: usize = 0
+        for r in rows {
+            if data.len() == 0 {
+                cols = r.len
+            } else if r.len != cols {
+                return Err(LinalgError.DimensionMismatch)
+            }
+            data.extend_from_slice(&r)?
+        }
+        Ok(Matrix { rows: nrows, cols, alloc, data })
+    }
+
+    /// Releases the storage.
+    pub fn deinit(self: Self) void {
+        let Matrix { data, .. } = self
+        data.deinit()
+    }
+
+    /// A deep copy.
+    pub fn clone(self: &Self) LinalgError!Matrix {
+        var data = self.data.init_like()
+        errdefer data.deinit()
+        data.extend_from_slice(self.data.as_slice())?
+        Ok(Matrix { rows: self.rows, cols: self.cols, alloc: self.alloc, data })
+    }
+
+    /// A new zero matrix from the same allocator.
+    fn zeros_like(self: &Self, rows: usize, cols: usize) LinalgError!Matrix {
+        var data = self.data.init_like()
+        errdefer data.deinit()
+        data.push_n(area(rows, cols)?, 0.0)?
+        Ok(Matrix { rows, cols, alloc: self.alloc, data })
+    }
+
+    /// Element (i, j); NaN when out of range (use `get` to test).
+    pub fn at(self: &Self, i: usize, j: usize) f64 { self.get(i, j) ?? f64.NAN }
+
+    /// Element (i, j), or `None` when out of range.
+    pub fn get(self: &Self, i: usize, j: usize) ?f64 {
+        let s = self.data.as_slice()
+        let k = i *% self.cols +% j
+        if i < self.rows and j < self.cols and k < s.len { Some(s[k]) } else { None }
+    }
+
+    /// Sets element (i, j) and returns true; returns false (and changes nothing) when out of range.
+    pub fn set(self: &mut Self, i: usize, j: usize, x: f64) bool {
+        let rows = self.rows
+        let cols = self.cols
+        let s = self.data.as_mut_slice()
+        let k = i *% cols +% j
+        if i < rows and j < cols and k < s.len {
+            s[k] = x
+            return true
+        }
+        false
+    }
+
+    /// Row `i` (empty when out of range).
+    pub fn row(self: &Self, i: usize) []f64 {
+        if i < self.rows {
+            row_of(self.data.as_slice(), self.cols, i)
+        } else {
+            self.data.as_slice()[0..0]
+        }
+    }
+
+    /// Mutable row `i` (empty when out of range).
+    pub fn row_mut(self: &mut Self, i: usize) []mut f64 {
+        let ok = i < self.rows
+        let cols = self.cols
+        let s = self.data.as_mut_slice()
+        if ok { row_of_mut(s, cols, i) } else { s[0..0] }
+    }
+
+    /// The row-major elements.
+    pub fn as_slice(self: &Self) []f64 { self.data.as_slice() }
+
+    /// The row-major elements, mutable.
+    pub fn as_mut_slice(self: &mut Self) []mut f64 { self.data.as_mut_slice() }
+
+    /// A borrowed view.
+    pub fn view(self: &Self) MatrixView {
+        MatrixView { rows: self.rows, cols: self.cols, data: self.data.as_slice() }
+    }
+
+    /// Sets every element to `x`.
+    pub fn fill(self: &mut Self, x: f64) void {
+        for v in self.data.iter_mut() { *v = x }
+    }
+
+    /// The transpose, a new matrix.
+    pub fn transpose(self: &Self) LinalgError!Matrix {
+        var t = self.zeros_like(self.cols, self.rows)?
+        let a = self.data.as_slice()
+        let ts = t.data.as_mut_slice()
+        for i in 0..self.rows {
+            for j in 0..self.cols { st(ts, self.rows, j, i, ld(a, self.cols, i, j)) }
+        }
+        Ok(t)
+    }
+
+    /// The product `self * b`; `DimensionMismatch` unless `self.cols == b.rows`.
+    pub fn matmul(self: &Self, b: &Matrix) LinalgError!Matrix {
+        if self.cols != b.rows { return Err(LinalgError.DimensionMismatch) }
+        var c = self.zeros_like(self.rows, b.cols)?
+        for i in 0..self.rows {
+            let ai = self.row(i)
+            let ci = c.row_mut(i)
+            for k in 0..ai.len {
+                let aik = ai[k]
+                let bk = b.row(k)
+                for j in 0..ci.len {
+                    if j < bk.len { ci[j] += aik * bk[j] }
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    /// `out = self * x`; `DimensionMismatch` unless `x.len == cols` and `out.len == rows`.
+    pub fn mul_vec(self: &Self, x: []f64, out: []mut f64) LinalgError!void {
+        if x.len != self.cols or out.len != self.rows { return Err(LinalgError.DimensionMismatch) }
+        for i in 0..out.len { out[i] = dot(self.row(i), x) }
+        Ok()
+    }
+
+    /// The largest absolute difference to `b` (infinity when the shapes differ): for tests and tolerances.
+    pub fn max_abs_diff(self: &Self, b: &Matrix) f64 {
+        if self.rows != b.rows or self.cols != b.cols { return f64.INF }
+        let x = self.data.as_slice()
+        let y = b.data.as_slice()
+        var d: f64 = 0.0
+        for i in 0..x.len {
+            if i < y.len { d = fmax(d, float.abs(x[i] - y[i])) }
+        }
+        d
+    }
+
+    /// Solves `self * x = b` for square `self` by LU with partial pivoting.  `Singular` when the matrix is
+    /// singular or so ill-conditioned that the answer would be noise.
+    pub fn solve(self: &Self, b: []f64, x: []mut f64) LinalgError!void {
+        defer let f = self.lu()?
+        f.solve(b, x)
+    }
+
+    /// The LU factorization with partial pivoting of a square matrix.
+    pub fn lu(self: &Self) LinalgError!Lu {
+        if self.rows != self.cols { return Err(LinalgError.DimensionMismatch) }
+        var a = self.clone()?
+        errdefer a.deinit()
+        var perm = List(usize).init(self.alloc)
+        errdefer perm.deinit()
+        for i in 0..self.rows { perm.push(i)? }
+        lu_in_place(a.data.as_mut_slice(), self.rows, perm.as_mut_slice())?
+        Ok(Lu { lu: a, perm })
+    }
+
+    /// The Cholesky factor `L` (lower triangular, `self = L Lᵀ`) of a symmetric positive definite matrix;
+    /// `NotPositiveDefinite` otherwise.  Only the lower triangle of `self` is read.
+    pub fn cholesky(self: &Self) LinalgError!Cholesky {
+        if self.rows != self.cols { return Err(LinalgError.DimensionMismatch) }
+        var l = self.clone()?
+        errdefer l.deinit()
+        if not cholesky_in_place(l.data.as_mut_slice(), self.rows) {
+            return Err(LinalgError.NotPositiveDefinite)
+        }
+        Ok(Cholesky { l })
+    }
+
+    /// The Householder QR factorization of a matrix with `rows >= cols`.
+    pub fn qr(self: &Self) LinalgError!Qr {
+        if self.rows < self.cols { return Err(LinalgError.DimensionMismatch) }
+        var a = self.clone()?
+        errdefer a.deinit()
+        var rdiag = self.data.init_like()
+        errdefer rdiag.deinit()
+        rdiag.push_n(self.cols, 0.0)?
+        var beta = self.data.init_like()
+        errdefer beta.deinit()
+        beta.push_n(self.cols, 0.0)?
+        qr_in_place(
+            a.data.as_mut_slice(),
+            self.rows,
+            self.cols,
+            rdiag.as_mut_slice(),
+            beta.as_mut_slice(),
+        )
+        Ok(Qr { qr: a, rdiag, beta })
+    }
+
+    /// The singular value decomposition `self = U diag(s) Vᵀ` by one-sided Jacobi: `U` is `rows` x `k`,
+    /// `s` holds `k` values in descending order and `V` is `cols` x `cols`, with `k = cols`.  A wide matrix
+    /// (`rows < cols`) is padded with zero rows, so `V` is always the full right basis: its last columns span the
+    /// null space (the DLT trick).
+    pub fn svd(self: &Self) LinalgError!Svd { svd_of(self) }
+
+    /// The eigen decomposition of a symmetric matrix by cyclic Jacobi: eigenvalues ascending, eigenvectors the
+    /// columns of `vectors`.  Only symmetry is assumed; the upper triangle wins if the input is not symmetric.
+    pub fn symmetric_eigen(self: &Self) LinalgError!SymmetricEigen { eigen_of(self) }
+}
+
+/// The LU factorization `P A = L U` of a square matrix.
+pub const Lu = struct {
+    lu: Matrix,
+    perm: List(usize),
+
+    /// Solves `A x = b`.
+    pub fn solve(self: &Self, b: []f64, x: []mut f64) LinalgError!void {
+        let n = self.lu.rows
+        if b.len != n or x.len != n { return Err(LinalgError.DimensionMismatch) }
+        let p = self.perm.as_slice()
+        for i in 0..x.len {
+            if i < p.len {
+                let src = p[i]
+                if src < b.len { x[i] = b[src] }
+            }
+        }
+        lu_solve_in_place(self.lu.data.as_slice(), n, x)
+        Ok()
+    }
+
+    /// The determinant of `A`.
+    pub fn determinant(self: &Self) f64 {
+        let n = self.lu.rows
+        let a = self.lu.data.as_slice()
+        var d: f64 = 1.0
+        for i in 0..n { d *= ld(a, n, i, i) }
+        if permutation_is_odd(self.perm.as_slice()) { -d } else { d }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Lu { lu, perm } = self
+        lu.deinit()
+        perm.deinit()
+    }
+}
+
+/// The Cholesky factorization `A = L Lᵀ`.
+pub const Cholesky = struct {
+    l: Matrix,
+
+    /// The lower-triangular factor `L` (its upper triangle holds the input's upper triangle; read `at(i, j)`
+    /// with `j <= i`).
+    pub fn l(self: &Self) MatrixView { self.l.view() }
+
+    /// Solves `A x = b`.
+    pub fn solve(self: &Self, b: []f64, x: []mut f64) LinalgError!void {
+        let n = self.l.rows
+        if b.len != n or x.len != n { return Err(LinalgError.DimensionMismatch) }
+        for i in 0..x.len {
+            if i < b.len { x[i] = b[i] }
+        }
+        cholesky_solve_in_place(self.l.data.as_slice(), n, x)
+        Ok()
+    }
+
+    pub fn deinit(self: Self) void {
+        let Cholesky { l } = self
+        l.deinit()
+    }
+}
+
+/// The Householder QR factorization `A = Q R` of an `m` x `n` matrix, `m >= n`.
+pub const Qr = struct {
+    qr: Matrix,
+    rdiag: List(f64),
+    beta: List(f64),
+
+    /// The thin `Q`, `m` x `n` with orthonormal columns.
+    pub fn q(self: &Self) LinalgError!Matrix {
+        let m = self.qr.rows
+        let n = self.qr.cols
+        var out = self.qr.zeros_like(m, n)?
+        for j in 0..n { out.set(j, j, 1.0) }
+        let a = self.qr.data.as_slice()
+        let beta = self.beta.as_slice()
+        let o = out.data.as_mut_slice()
+        var k = n
+        while k > 0 {
+            k -= 1
+            let bk = if k < beta.len { beta[k] } else { 0.0 }
+            for j in 0..n {
+                var s: f64 = 0.0
+                for i in k..m { s += ld(a, n, i, k) * ld(o, n, i, j) }
+                s *= bk
+                for i in k..m { st(o, n, i, j, ld(o, n, i, j) - s * ld(a, n, i, k)) }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The upper-triangular `R`, `n` x `n`.
+    pub fn r(self: &Self) LinalgError!Matrix {
+        let n = self.qr.cols
+        var out = self.qr.zeros_like(n, n)?
+        let rd = self.rdiag.as_slice()
+        for i in 0..n {
+            if i < rd.len { out.set(i, i, rd[i]) }
+            for j in (i +% 1)..n { out.set(i, j, self.qr.at(i, j)) }
+        }
+        Ok(out)
+    }
+
+    /// The least-squares solution of `A x ≈ b` (`b.len == m`, `x.len == n`); `Singular` when `A` is rank
+    /// deficient.  Allocates one copy of `b`.
+    pub fn solve_least_squares(self: &Self, b: []f64, x: []mut f64) LinalgError!void {
+        if b.len != self.qr.rows or x.len != self.qr.cols {
+            return Err(LinalgError.DimensionMismatch)
+        }
+        defer var work = List(f64).from_slice(self.qr.alloc, b)?
+        qr_solve_in_place(
+            self.qr.data.as_slice(),
+            self.qr.rows,
+            self.qr.cols,
+            self.rdiag.as_slice(),
+            self.beta.as_slice(),
+            work.as_mut_slice(),
+            x,
+        )
+    }
+
+    pub fn deinit(self: Self) void {
+        let Qr { qr, rdiag, beta } = self
+        qr.deinit()
+        rdiag.deinit()
+        beta.deinit()
+    }
+}
+
+/// `A = U diag(s) Vᵀ`, singular values descending.
+pub const Svd = struct {
+    pub u: Matrix,
+    pub s: List(f64),
+    pub v: Matrix,
+
+    /// The singular values, descending.
+    pub fn values(self: &Self) []f64 { self.s.as_slice() }
+
+    /// Column `j` of `V` copied into `out` (`out.len == v.rows`); the last column is the null-space direction
+    /// of a rank-deficient or wide matrix.
+    pub fn right_vector(self: &Self, j: usize, out: []mut f64) void {
+        for i in 0..out.len { out[i] = self.v.at(i, j) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Svd { u, s, v } = self
+        u.deinit()
+        s.deinit()
+        v.deinit()
+    }
+}
+
+/// The eigenvalues (ascending) and eigenvectors (columns) of a symmetric matrix.
+pub const SymmetricEigen = struct {
+    pub values: List(f64),
+    pub vectors: Matrix,
+
+    pub fn deinit(self: Self) void {
+        let SymmetricEigen { values, vectors } = self
+        values.deinit()
+        vectors.deinit()
+    }
+}
+
+/// True when the permutation `p` (a list of distinct indices) is odd.
+fn permutation_is_odd(p: []usize) bool {
+    // Every transposition sorting `p` flips the parity; selection by cycles without allocating:
+    // for each element, walk its cycle once from the cycle's smallest index.
+    var odd = false
+    for start in 0..p.len {
+        var len: usize = 0
+        var i = start
+        var smallest = true
+        var steps: usize = 0
+        while steps < p.len {
+            if i >= p.len { break }
+            let nx = p[i]
+            len +%= 1
+            steps +%= 1
+            if nx == start { break }
+            if nx < start {
+                smallest = false
+                break
+            }
+            i = nx
+        }
+        if smallest and len > 0 and len % 2 == 0 { odd = not odd }
+    }
+    odd
+}
+
+/// The row at or below `k` with the largest `|a[i][k]|`, and that magnitude.
+fn pivot_row(a: []f64, n: usize, k: usize) (usize, f64) {
+    var p = k
+    var best = float.abs(ld(a, n, k, k))
+    for i in (k +% 1)..n {
+        let v = float.abs(ld(a, n, i, k))
+        if v > best {
+            best = v
+            p = i
+        }
+    }
+    (p, best)
+}
+
+/// Swaps rows `i` and `j` of the row-major `a` (`cols` wide).
+fn swap_rows(a: []mut f64, cols: usize, i: usize, j: usize) void {
+    for k in 0..cols {
+        let t = ld(a, cols, i, k)
+        st(a, cols, i, k, ld(a, cols, j, k))
+        st(a, cols, j, k, t)
+    }
+}
+
+/// LU with partial pivoting of the `n` x `n` row-major `a`, in place (L below the diagonal with unit diagonal,
+/// U on and above it); `perm[i]` is the input row now at row `i`.
+pub fn lu_in_place(a: []mut f64, n: usize, perm: []mut usize) LinalgError!void {
+    var umax: f64 = 0.0
+    for v in a { umax = fmax(umax, float.abs(v)) }
+    if umax == 0.0 and n > 0 { return Err(LinalgError.Singular) }
+    for k in 0..n {
+        let (p, best) = pivot_row(a, n, k)
+        if not float.is_finite(best) or best <= umax * size_f64(n) * f64.EPSILON {
+            return Err(LinalgError.Singular)
+        }
+        if p != k {
+            swap_rows(a, n, k, p)
+            if k < perm.len and p < perm.len {
+                let t = perm[k]
+                perm[k] = perm[p]
+                perm[p] = t
+            }
+        }
+        let pivot = ld(a, n, k, k)
+        for i in (k +% 1)..n {
+            let f = ld(a, n, i, k) / pivot
+            st(a, n, i, k, f)
+            if f != 0.0 {
+                for j in (k +% 1)..n { st(a, n, i, j, ld(a, n, i, j) - f * ld(a, n, k, j)) }
+            }
+        }
+    }
+    // The ratio of the smallest to the largest pivot bounds the reciprocal condition number from above; below
+    // `n * eps` the solution has no correct digits.
+    var dmin = f64.INF
+    var dmax: f64 = 0.0
+    for k in 0..n {
+        let d = float.abs(ld(a, n, k, k))
+        dmin = fmin(dmin, d)
+        dmax = fmax(dmax, d)
+    }
+    if n > 0 and dmin <= dmax * size_f64(n) * f64.EPSILON { return Err(LinalgError.Singular) }
+    Ok()
+}
+
+/// Forward then back substitution with an `lu_in_place` result; `x` holds the permuted right-hand side.
+pub fn lu_solve_in_place(a: []f64, n: usize, x: []mut f64) void {
+    for i in 0..x.len {
+        var s = x[i]
+        for j in 0..i { s -= ld(a, n, i, j) * x[j] }
+        x[i] = s
+    }
+    var i = x.len
+    while i > 0 {
+        i -= 1
+        var s = x[i]
+        for j in (i +% 1)..x.len { s -= ld(a, n, i, j) * x[j] }
+        x[i] = s / ld(a, n, i, i)
+    }
+}
+
+/// Cholesky of the `n` x `n` row-major symmetric `a` in place (its lower triangle becomes `L`); false when a
+/// pivot is not positive and finite.
+pub fn cholesky_in_place(a: []mut f64, n: usize) bool {
+    for j in 0..n {
+        var d = ld(a, n, j, j)
+        for k in 0..j { d -= ld(a, n, j, k) * ld(a, n, j, k) }
+        if not (d > 0.0) or not float.is_finite(d) { return false }
+        let ljj = float.sqrt(d)
+        st(a, n, j, j, ljj)
+        for i in (j +% 1)..n {
+            var s = ld(a, n, i, j)
+            for k in 0..j { s -= ld(a, n, i, k) * ld(a, n, j, k) }
+            st(a, n, i, j, s / ljj)
+        }
+    }
+    true
+}
+
+/// Solves `L Lᵀ x = b` with a `cholesky_in_place` factor; `x` holds `b` on entry.
+pub fn cholesky_solve_in_place(l: []f64, n: usize, x: []mut f64) void {
+    for i in 0..x.len {
+        var s = x[i]
+        let ri = row_of(l, n, i)
+        for k in 0..i {
+            if k < ri.len { s -= ri[k] * x[k] }
+        }
+        x[i] = s / ld(l, n, i, i)
+    }
+    var i = x.len
+    while i > 0 {
+        i -= 1
+        var s = x[i]
+        for k in (i +% 1)..x.len { s -= ld(l, n, k, i) * x[k] }
+        x[i] = s / ld(l, n, i, i)
+    }
+}
+
+/// The ratio of the smallest to the largest diagonal entry of a Cholesky factor, squared: an estimate of the
+/// reciprocal condition number of `A = L Lᵀ`.
+pub fn cholesky_rcond(l: []f64, n: usize) f64 {
+    var dmin = f64.INF
+    var dmax: f64 = 0.0
+    for i in 0..n {
+        let d = ld(l, n, i, i)
+        dmin = fmin(dmin, d)
+        dmax = fmax(dmax, d)
+    }
+    if dmax == 0.0 { return 0.0 }
+    let r = dmin / dmax
+    r * r
+}
+
+/// Householder QR of the `m` x `n` row-major `a` (`m >= n`) in place: the reflectors' vectors below and on the
+/// diagonal, R strictly above it, R's diagonal in `rdiag` and the reflectors' `2 / vᵀv` in `beta`.
+pub fn qr_in_place(a: []mut f64, m: usize, n: usize, rdiag: []mut f64, beta: []mut f64) void {
+    for k in 0..n {
+        var nrm: f64 = 0.0
+        for i in k..m { nrm = float.hypot(nrm, ld(a, n, i, k)) }
+        if k >= rdiag.len or k >= beta.len { return }
+        if nrm == 0.0 {
+            rdiag[k] = 0.0
+            beta[k] = 0.0
+            continue
+        }
+        let x0 = ld(a, n, k, k)
+        let alpha = if x0 > 0.0 { -nrm } else { nrm }
+        st(a, n, k, k, x0 - alpha)
+        let bk = 1.0 / (nrm * (nrm + float.abs(x0)))
+        rdiag[k] = alpha
+        beta[k] = bk
+        for j in (k +% 1)..n {
+            var s: f64 = 0.0
+            for i in k..m { s += ld(a, n, i, k) * ld(a, n, i, j) }
+            s *= bk
+            for i in k..m { st(a, n, i, j, ld(a, n, i, j) - s * ld(a, n, i, k)) }
+        }
+    }
+}
+
+/// Applies `Qᵀ` of a `qr_in_place` result to `b` (length `m`) in place.
+pub fn qr_apply_qt(a: []f64, m: usize, n: usize, beta: []f64, b: []mut f64) void {
+    for k in 0..n {
+        if k >= beta.len { return }
+        var s: f64 = 0.0
+        for i in k..m {
+            if i < b.len { s += ld(a, n, i, k) * b[i] }
+        }
+        s *= beta[k]
+        for i in k..m {
+            if i < b.len { b[i] -= s * ld(a, n, i, k) }
+        }
+    }
+}
+
+/// The least-squares solve with a `qr_in_place` result: `b` (length `m`) is overwritten with `Qᵀ b`, and `x`
+/// (length `n`) gets the solution; `Singular` when R has a negligible diagonal entry.
+pub fn qr_solve_in_place(
+    a: []f64,
+    m: usize,
+    n: usize,
+    rdiag: []f64,
+    beta: []f64,
+    b: []mut f64,
+    x: []mut f64,
+) LinalgError!void {
+    var rmax: f64 = 0.0
+    for i in 0..rdiag.len { rmax = fmax(rmax, float.abs(rdiag[i])) }
+    for i in 0..rdiag.len {
+        if float.abs(rdiag[i]) <= rmax * size_f64(math.max(usize, m, n)) * f64.EPSILON or
+            rmax == 0.0 {
+            return Err(LinalgError.Singular)
+        }
+    }
+    qr_apply_qt(a, m, n, beta, b)
+    var i = x.len
+    while i > 0 {
+        i -= 1
+        var s = if i < b.len { b[i] } else { 0.0 }
+        for j in (i +% 1)..x.len { s -= ld(a, n, i, j) * x[j] }
+        x[i] = if i < rdiag.len { s / rdiag[i] } else { 0.0 }
+    }
+    Ok()
+}
+
+/// The Jacobi rotation `(c, s)` that zeroes the off-diagonal of the symmetric 2x2 `[[app, apq], [apq, aqq]]`
+/// under `Jᵀ A J`, with `J = [[c, s], [-s, c]]`; the smaller of the two angles.
+fn jacobi_rotation(app: f64, aqq: f64, apq: f64) (f64, f64) {
+    let theta = (aqq - app) / (2.0 * apq)
+    let t = float.copysign(1.0, theta) / (float.abs(theta) + float.hypot(theta, 1.0))
+    let c = 1.0 / float.hypot(t, 1.0)
+    (c, t * c)
+}
+
+/// Rotates rows `p` and `q` of the row-major `a` (`cols` wide): `p' = c p - s q`, `q' = s p + c q`.
+fn rotate_rows(a: []mut f64, cols: usize, p: usize, q: usize, c: f64, s: f64) void {
+    for k in 0..cols {
+        let x = ld(a, cols, p, k)
+        let y = ld(a, cols, q, k)
+        st(a, cols, p, k, c * x - s * y)
+        st(a, cols, q, k, s * x + c * y)
+    }
+}
+
+/// Rotates columns `p` and `q` of the `rows` x `cols` row-major `a` the same way.
+fn rotate_cols(a: []mut f64, rows: usize, cols: usize, p: usize, q: usize, c: f64, s: f64) void {
+    for k in 0..rows {
+        let x = ld(a, cols, k, p)
+        let y = ld(a, cols, k, q)
+        st(a, cols, k, p, c * x - s * y)
+        st(a, cols, k, q, s * x + c * y)
+    }
+}
+
+/// The indices `0..vals.len` ordered by `vals`, descending or ascending (selection sort: `n` is small).
+/// `vals[idx[k]]`, 0 outside either.
+fn key_at(vals: []f64, idx: &List(usize), k: usize) f64 {
+    if idx.get(k) is Some(i) and *i < vals.len { vals[*i] } else { 0.0 }
+}
+
+fn order_by(alloc: Allocator, vals: []f64, descending: bool) AllocError!List(usize) {
+    var idx = List(usize).init(alloc)
+    errdefer idx.deinit()
+    for i in 0..vals.len { idx.push(i)? }
+    for i in 0..vals.len {
+        var best = i
+        for j in (i +% 1)..vals.len {
+            let a = key_at(vals, &idx, j)
+            let b = key_at(vals, &idx, best)
+            if (descending and a > b) or (not descending and a < b) { best = j }
+        }
+        _ = idx.swap(i, best)
+    }
+    Ok(idx)
+}
+
+/// One sweep of one-sided Jacobi over the rows of `ws` (`n` rows of `mm`), accumulating the rotations into the
+/// rows of `vs` (`n` x `n`); false when every pair was already orthogonal.
+fn svd_sweep(ws: []mut f64, mm: usize, vs: []mut f64, n: usize) bool {
+    var rotated = false
+    for p in 0..n {
+        for q in (p +% 1)..n {
+            let rp = row_of(ws, mm, p)
+            let rq = row_of(ws, mm, q)
+            let alpha = dot(rp, rp)
+            let beta = dot(rq, rq)
+            let gamma = dot(rp, rq)
+            if gamma == 0.0 or float.abs(gamma) <= f64.EPSILON * float.sqrt(alpha * beta) {
+                continue
+            }
+            rotated = true
+            let (c, s) = jacobi_rotation(alpha, beta, gamma)
+            rotate_rows(ws, mm, p, q, c, s)
+            rotate_rows(vs, n, p, q, c, s)
+        }
+    }
+    rotated
+}
+
+fn svd_of(a: &Matrix) LinalgError!Svd {
+    let m = a.rows
+    let n = a.cols
+    let mm = math.max(usize, m, n)
+    // `w` is Aᵀ padded to n x mm: its rows are A's columns, so the rotations walk contiguous memory.
+    defer var w = a.zeros_like(n, mm)?
+    let src = a.data.as_slice()
+    for i in 0..m {
+        for j in 0..n { st(w.data.as_mut_slice(), mm, j, i, ld(src, n, i, j)) }
+    }
+    defer var vt = Matrix.identity(a.alloc, n)?
+    let ws = w.data.as_mut_slice()
+    let vs = vt.data.as_mut_slice()
+    var sweep: u32 = 0
+    while svd_sweep(ws, mm, vs, n) {
+        if sweep >= MAX_SWEEPS { return Err(LinalgError.NoConvergence) }
+        sweep +%= 1
+    }
+    var sv = a.data.init_like()
+    errdefer sv.deinit()
+    for j in 0..n { sv.push(norm(row_of(ws, mm, j)))? }
+    defer let ord = order_by(a.alloc, sv.as_slice(), true)?
+    var u = a.zeros_like(m, n)?
+    errdefer u.deinit()
+    var v = a.zeros_like(n, n)?
+    errdefer v.deinit()
+    var s = a.data.init_like()
+    errdefer s.deinit()
+    let o = ord.as_slice()
+    let svs = sv.as_slice()
+    for jj in 0..o.len {
+        let j = o[jj]
+        let sj = if j < svs.len { svs[j] } else { 0.0 }
+        s.push(sj)?
+        for i in 0..m {
+            let x = if sj > 0.0 { ld(ws, mm, j, i) / sj } else { 0.0 }
+            st(u.data.as_mut_slice(), n, i, jj, x)
+        }
+        for i in 0..n { st(v.data.as_mut_slice(), n, i, jj, ld(vs, n, j, i)) }
+    }
+    sv.deinit()
+    Ok(Svd { u, s, v })
+}
+
+/// The sum of squares above the diagonal of the `n` x `n` `a`.
+fn off_diagonal(a: []f64, n: usize) f64 {
+    var off: f64 = 0.0
+    for p in 0..n {
+        for q in (p +% 1)..n { off += ld(a, n, p, q) * ld(a, n, p, q) }
+    }
+    off
+}
+
+/// One cyclic Jacobi sweep over the symmetric `ws`, accumulating the rotations into the columns of `vs`.
+fn eigen_sweep(ws: []mut f64, vs: []mut f64, n: usize) void {
+    for p in 0..n {
+        for q in (p +% 1)..n {
+            let apq = ld(ws, n, p, q)
+            if apq == 0.0 { continue }
+            let (c, s) = jacobi_rotation(ld(ws, n, p, p), ld(ws, n, q, q), apq)
+            rotate_cols(ws, n, n, p, q, c, s)
+            rotate_rows(ws, n, p, q, c, s)
+            rotate_cols(vs, n, n, p, q, c, s)
+        }
+    }
+}
+
+fn eigen_of(a: &Matrix) LinalgError!SymmetricEigen {
+    if a.rows != a.cols { return Err(LinalgError.DimensionMismatch) }
+    let n = a.rows
+    defer var w = a.clone()?
+    let ws = w.data.as_mut_slice()
+    // Symmetrize from the upper triangle.
+    for i in 0..n {
+        for j in 0..i { st(ws, n, i, j, ld(ws, n, j, i)) }
+    }
+    var vec = Matrix.identity(a.alloc, n)?
+    errdefer vec.deinit()
+    let vs = vec.data.as_mut_slice()
+    var total: f64 = 0.0
+    for x in ws { total += x * x }
+    var sweep: u32 = 0
+    while off_diagonal(ws, n) > total * f64.EPSILON * f64.EPSILON {
+        if sweep >= MAX_SWEEPS { return Err(LinalgError.NoConvergence) }
+        sweep +%= 1
+        eigen_sweep(ws, vs, n)
+    }
+    var diag = a.data.init_like()
+    defer diag.deinit()
+    for i in 0..n { diag.push(ld(ws, n, i, i))? }
+    defer let ord = order_by(a.alloc, diag.as_slice(), false)?
+    var values = a.data.init_like()
+    errdefer values.deinit()
+    var vectors = a.zeros_like(n, n)?
+    errdefer vectors.deinit()
+    let o = ord.as_slice()
+    for jj in 0..o.len {
+        let j = o[jj]
+        values.push(if j < diag.len() { diag.as_slice()[j] } else { 0.0 })?
+        for i in 0..n { vectors.set(i, jj, ld(vs, n, i, j)) }
+    }
+    vec.deinit()
+    Ok(SymmetricEigen { values, vectors })
+}
