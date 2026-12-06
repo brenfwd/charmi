@@ -50,8 +50,8 @@ A priority lane added before a batch's spot checks start joins it (`PRIORITY ...
 batch resumed after an eviction; later it rides the next batch.  If the trunk moved during the batch, origin/<trunk> is merged into integ
 and only the spot checks run again before the push; a conflict there merges the batch again.  origin/integ is the
 runner's alone (pushed for `./x why queue`; nobody else pushes it).  While it has nothing to land, the fast path's
-worker checks gated lanes one by one alone on the trunk (PRECHECK: `CHECKED <lane>`, or needs-author with no
-bisect); batches take checked lanes first and never wait for the check.  After a landing fast-forwards the main
+worker checks gated lanes one by one alone on the trunk (PRECHECK: preflight, the lane's tests and the smoke its diff
+touches; `CHECKED <lane>`, or needs-author with no bisect); batches take only checked lanes (priority lanes excepted).  After a landing fast-forwards the main
 checkout onto new runner code the runner starts itself again between batches (`RUNNER code changed`).
 
 needs-author: the lane is held (needs-author/) until its branch moves, then it is pending again (`RETRY`, checked
@@ -869,9 +869,8 @@ def heavy_stage():
 
 
 # Variables naming one tree's artifacts that a stage must not inherit from the runner's environment: CHARMC (the
-# compiler under test), and the vendored cache variables Steps.isolated_env sets for the worktree.
-TREE_PRIVATE_ENV = ("CHARMC", "CHARMI_LLVM_LIBC_CACHE", "CHARMI_VENDORED_SHARED_CACHE")
-VENDORED_VIEW_DIR = "vendored-view"  # build/<this>: the worktree's view of the vendored cache
+# compiler under test) and a cache directory the runner was started with.
+TREE_PRIVATE_ENV = ("CHARMC", "CHARMI_LLVM_LIBC_CACHE")
 
 
 class Steps:
@@ -925,21 +924,9 @@ class Steps:
             f.write(out + ("" if ok else f"\nGATE FAILED {stage}\n"))
 
     def isolated_env(self) -> dict:
-        """The environment of a stage: only artifacts of this worktree's merged tree.  No inherited CHARMC (a
-        compiler of another tree), and vendored links through the worktree's own view of the shared cache
-        (tools/vendored_view.py), refreshed for the tree checked out now: charmc links the newest entry of a
-        library, and another lane's recipe (a new define) must not be it."""
-        env = {k: v for k, v in os.environ.items() if k not in TREE_PRIVATE_ENV}
-        script = os.path.join(self.worktree, "tools", "vendored_view.py")
-        if not os.path.isfile(script):  # a tree from before the view
-            return env
-        view = os.path.join(self.worktree, "build", VENDORED_VIEW_DIR)
-        done = subprocess.run(["python3", "-I", script, view], cwd=self.worktree, capture_output=True, text=True,
-                              env=env, check=False)
-        if done.returncode != 0:
-            log(f"NOTE vendored view of {self.worktree} not refreshed: {last_lines(done.stdout + done.stderr, 2)}")
-            return env
-        return {**env, **dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)}
+        """The environment of a stage: no inherited CHARMC (a compiler of another tree).  Vendored libraries need
+        nothing more: charmc links only the entry of its own tree's recipe (recipes.charmi)."""
+        return {k: v for k, v in os.environ.items() if k not in TREE_PRIVATE_ENV}
 
     def begin(self) -> None:
         """A new train: the previous train's stage and gate logs go, so that `./x why queue` shows only this one's."""
@@ -1091,14 +1078,15 @@ class Steps:
             f.write(tree)
         return True, ""
 
-    def smoke(self, checks: list[str] | None = None) -> tuple[bool, str]:
+    def smoke(self, checks: list[str] | None = None, heavy: bool = True) -> tuple[bool, str]:
         """tools/coord/smoke.sh (std-link, wasm, static: what only master-ci caught) with this tree's dev charmc; `checks`
-        names the ones to run (a probe re-runs the failing ones).  Logs one `SMOKE` line with each check's seconds."""
+        names the ones to run (a probe re-runs the failing ones).  Logs one `SMOKE` line with each check's seconds.
+        `heavy` marks the stage (heavy_stage); a precheck's own smoke does not, or it would pause itself."""
         ok, out = self.ensure_dev_charmc()
         if not ok:
             self.write_stage_log("smoke", ok, out)
             return ok, out
-        with heavy_stage():
+        with heavy_stage() if heavy else contextlib.nullcontext():
             ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
                               os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
                               env=self.dev_env(), timeout=600)
@@ -1176,11 +1164,17 @@ class Steps:
     def fix_drift(self, paths: list[str]) -> tuple[bool, str]:
         """A fast lane's fmt and regen drift, committed (preflight would fail on it, and nothing in it is the
         author's to decide): `./x fmt` of the lane's changed Charmi files that preflight formats, then regen.
-        The formatter is the tree's own HEAD compiler (tests/compiler.py, cached by tree hash): a dev compiler of
-        another tree may predate the lane's syntax and reject correct files (ergo-lang-1, I0002)."""
+        The formatter is the tree's own HEAD compiler, built here (wasm_build.py, cached by tree hash; compiler.py
+        only names the binary, and falls back to a stale build/dev/charmc without it, which predates the lane's
+        syntax and rejects correct files: ergo-lang-1, ergo-ops)."""
         charmi = [p for p in formattable(paths) if os.path.isfile(os.path.join(self.worktree, p))]
         if charmi:
-            ok, out = self.sh("fmt-compiler", sys.executable, "-I", os.path.join("tests", "compiler.py"), timeout=3600)
+            slot = os.path.join(COORD_DIR, "charmc-slot")
+            build = [sys.executable, os.path.join("tests", "charmc", "wasm_build.py")]
+            ok, out = self.sh("fmt-compiler-build", *([slot] if os.access(slot, os.X_OK) else []), *build, timeout=3600)
+            if not ok:
+                return ok, out
+            ok, out = self.sh("fmt-compiler", sys.executable, "-I", os.path.join("tests", "compiler.py"), timeout=60)
             if not ok:
                 return ok, out
             ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *charmi, timeout=900,
@@ -2892,7 +2886,8 @@ def next_train(worktree: str, steps) -> list[Entry]:
             continue
         elif not held(worktree, e) and (not CONFLICTS_TO_AUTHOR or premerge_check(worktree, e)):
             waiting.append(e)
-    waiting.sort(key=lambda e: e.checked_at != rev(worktree, e.ref))  # stable: the lanes whose own check passed first
+    if PRECHECK:  # a gated lane joins a batch only with its solo check green at this tip (fast_lane.precheck); priority lanes are exempt
+        waiting = [e for e in waiting if e.priority or e.checked_at == rev(worktree, e.ref)]
     train += pick_batch(waiting, clashes_with(worktree))
     if train:
         start_train(worktree, train, steps)
@@ -2932,8 +2927,8 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, fas
 def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=None) -> int:
     """The runner's loop (the caller holds the lock): one gated batch after the other until idle.  The fast path
     runs beside it: a thread under --forever (a batch never holds a fast lane up), else a pass before each batch.
-    The prechecks of gated lanes run in a thread of their own that yields to a fast lane, so a long precheck never
-    holds one up either: at most one fast lane or precheck runs beside the batch."""
+    The prechecks of gated lanes run in a thread of their own, one at a time and never held up by a fast lane (a gated
+    lane joins a batch only after its precheck), so at most one fast lane and one precheck run beside the batch."""
     import fast_lane
     # Gates inherit ignored signals: under `nohup` SIGHUP stayed ignored and std.os.signal's tests (which keep an
     # ignored signal ignored, as specified) failed in every gate (2026-11-15).
@@ -2946,7 +2941,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     steps = steps or Steps(worktree)
     fast_steps = fast_steps or Steps(fast_worktree, fast_lane.FAST_LANE)
     precheck_steps = Steps(precheck_worktree, fast_lane.PRECHECK_LANE)
-    precheck_steps.preempt = lambda: HEAVY.is_set() or fast_lane.landable(precheck_worktree)
+    precheck_steps.preempt = HEAVY.is_set  # a fast lane never preempts a precheck: it has a worktree and a thread of its own
     pause = wait or wait_for_work
     code = vcs.short("HEAD", main, 9)  # the commit its code is (update_checkout)
     stamp = code_stamp(main)
@@ -2968,8 +2963,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
             pause(60.0)
             continue
         if not args.forever and (fast_lane.run_pass(fast_worktree, fast_steps, main)
-                                 or PRECHECK and not fast_lane.landable(fast_worktree)
-                                 and fast_lane.precheck_one(fast_worktree, fast_steps)):
+                                 or PRECHECK and fast_lane.precheck_one(fast_worktree, fast_steps)):
             idle_since = time.time()
         if args.forever and code_stamp(main) != stamp and fast_lane.take_idle():
             # after_landing fast-forwarded the checkout onto new runner code: run it, between batches, without

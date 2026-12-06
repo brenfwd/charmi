@@ -11,8 +11,7 @@ import std.io
 import std.io.ErrorKind
 import std.str.String
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let fs = env.fs()
 

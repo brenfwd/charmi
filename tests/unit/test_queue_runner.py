@@ -160,7 +160,7 @@ class FakeSteps:
         red = self.spot_red_names()
         return not red, "$ ./x test std.x\nx test: std passed\n" + self.spot_red_output(red)
 
-    def smoke(self, checks=None):  # red while a file `smoke-bad` is in the tree, naming the check it breaks
+    def smoke(self, checks=None, heavy=True):  # red while a file `smoke-bad` is in the tree, naming the check it breaks
         self.calls.append("smoke" if checks is None else "smoke-probe")
         if checks is not None:
             self.smoke_probes.append(checks)
@@ -1716,6 +1716,42 @@ class FormattableTests(unittest.TestCase):
         self.assertEqual(qr.formattable(paths), ["std/json.charmi", "charmc/src/cli.charmi"])
 
 
+class FixDriftCompilerTest(unittest.TestCase):
+    def run_fix_drift(self, build_ok: bool, argvs: list | None = None) -> list[str]:
+        steps = qr.Steps(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, steps.worktree, True)
+        os.makedirs(os.path.join(steps.worktree, "std"))
+        with open(os.path.join(steps.worktree, "std", "a.charmi"), "w", encoding="utf-8") as f:
+            f.write("")
+        names: list[str] = []
+
+        def fake_sh(name, *argv, **kw):
+            names.append(name)
+            if argvs is not None:
+                argvs.append(argv)
+            if name == "fmt-compiler-build":
+                return build_ok, "build"
+            return True, "/head/charmc\n"
+
+        with mock.patch.object(steps, "sh", fake_sh), mock.patch.object(steps, "regen", lambda: (True, "")), \
+                mock.patch.object(qr, "git", lambda *a, **k: mock.Mock(stdout="")):
+            steps.fix_drift(["std/a.charmi"])
+        return names
+
+    def test_builds_heads_compiler_before_naming_it_and_formatting(self):
+        self.assertEqual(self.run_fix_drift(True), ["fmt-compiler-build", "fmt-compiler", "fmt"])
+
+    def test_build_does_not_need_uv_on_path(self):
+        argvs: list = []
+        self.run_fix_drift(True, argvs)
+        build = [a for a in argvs[0] if not a.endswith("charmc-slot")]
+        self.assertEqual(build[0], sys.executable)
+        self.assertNotIn("uv", build)
+
+    def test_a_failed_build_never_falls_back_to_a_stale_dev_compiler(self):
+        self.assertEqual(self.run_fix_drift(False), ["fmt-compiler-build"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -2939,35 +2975,18 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
 
 
 class IsolatedEnvTests(unittest.TestCase):
-    """A stage sees only its worktree's artifacts: no inherited CHARMC, and the worktree's vendored view."""
+    """A stage sees only its worktree's artifacts: no inherited CHARMC."""
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d)
         os.makedirs(os.path.join(self.d, "tools"))
 
-    def env(self, script: str | None):
-        if script is not None:
-            with open(os.path.join(self.d, "tools", "vendored_view.py"), "w", encoding="utf-8") as f:
-                f.write(script)
+    def env(self):
         with mock.patch.dict(os.environ, {"CHARMC": "/other/tree/charmc", "CHARMI_LLVM_LIBC_CACHE": "/stale/view"}):
             return qr.Steps(self.d).isolated_env()
 
-    def test_a_tree_without_the_view_still_drops_another_trees_compiler(self):
-        env = self.env(None)
+    def test_another_trees_compiler_and_cache_are_dropped(self):
+        env = self.env()
         self.assertNotIn("CHARMC", env)
         self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
-
-    def test_the_view_script_names_the_cache_variables(self):
-        script = ("import sys\nprint('CHARMI_LLVM_LIBC_CACHE=' + sys.argv[1])\n"
-                  "print('CHARMI_VENDORED_SHARED_CACHE=/shared')\n")
-        env = self.env(script)
-        self.assertEqual(env["CHARMI_LLVM_LIBC_CACHE"], os.path.join(self.d, "build", qr.VENDORED_VIEW_DIR))
-        self.assertEqual(env["CHARMI_VENDORED_SHARED_CACHE"], "/shared")
-        self.assertNotIn("CHARMC", env)
-
-    def test_a_failing_view_script_is_noted_and_the_stage_runs_without_it(self):
-        with mock.patch.object(qr, "log") as log:
-            env = self.env("raise SystemExit('boom')\n")
-        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
-        self.assertIn("vendored view", log.call_args[0][0])

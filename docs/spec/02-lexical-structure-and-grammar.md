@@ -21,7 +21,7 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
 - **Float literals:** `1.5`, `2e10`, suffix `f32`/`f64`.
 - **String literals:** `"..."` with escapes `\n \t \\ \" \0 \x7f \u{1F600}`; type `&[u8]` (static, UTF-8). Multiline raw: lines prefixed by `\\`.
 - **Hex byte strings:** `x"de ad be ef"`: the bytes as pairs of hex digits (either case), with spaces, tabs or newlines between bytes but not inside one; the same type as `"..."` (it compares, matches and coerces like one, to `Str` only when its bytes are UTF-8). A group with a non-hex character or an odd number of digits is S0007. For test fixtures and binary constants (decision hex-bytes-literal).
-- **Char literals:** `'a'`, type `u32` (Unicode scalar). Byte: `b'a'`, type `u8`.
+- **Char literals:** `'a'`, type `u32` (Unicode scalar) unless the context expects another integer type: `b == '\n'` with `b: u8`, `let c: u8 = 'z'` take that type when the code point fits it (T0401 at the literal when it does not). Byte: `b'a'`, type `u8`.
 - **Keywords:** `fn struct enum union type const let var mut if else while for in loop break continue return match comptime pub import package extern unsafe linear and or not true false null defer errdefer try as`.
 
 ### Grammar (EBNF, abridged)
@@ -44,7 +44,7 @@ stmt        = let_stmt | var_stmt | assign | expr_stmt | defer_stmt | errdefer_s
             | "return" [ expr ] ;
 let_stmt    = "let" pattern [ ":" expr ] "=" expr [ "else" [ "|" IDENT "|" ] block ] ;
 var_stmt    = "var" IDENT [ ":" expr ] "=" expr ;
-assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "+%=" | "-%=" | "*%=" ) expr ;
+assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "/=" | "%=" | "<<=" | ">>=" | "+%=" | "-%=" | "*%=" ) expr ;
 defer_stmt  = "defer" ( block | postfix ) ;  (* a call, run at every exit; a block: free values only; see 4.6 *)
 errdefer_stmt = "errdefer" postfix ;     (* one call, run on error exits only; see 4.6 *)
 

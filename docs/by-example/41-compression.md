@@ -13,8 +13,7 @@ import std.io
 
 const LINE = "No panics in safe code: every failure is a value, never a crash. "
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let alloc = env.allocator()
 

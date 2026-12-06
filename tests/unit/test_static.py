@@ -1101,18 +1101,23 @@ class FindLibcTests(unittest.TestCase):
     def vendored(self, prefix: str, files: tuple[str, ...], recipe: str) -> str:
         return self.entry(prefix + "1.0-x86_64-" + recipe[::-1], files, "built against LLVM-libc " + recipe)
 
+    def sqlite_entry(self) -> str:
+        """A sqlite entry built against OLD, of this tree's recipe (its `INPUTS`)."""
+        sl = self.staticlink
+        d = self.entry("sqlite-1.0-x86_64-cccccccccccc", ("lib/libsqlite3.a",),
+                       f"sqlite 1.0 (x86_64, libc {self.OLD}, recipe cccccccccccc)")
+        return write(os.path.join(d, "INPUTS"), sl.recipe_inputs(sl.VENDORED[1], "x86_64") + "\n")
+
     def test_newer_libc_built_alone_does_not_hide_the_vendored_one(self):
         old = self.libc(self.OLD)
         self.vendored("awslc-", self.staticlink.AWSLC_REQUIRED, self.OLD)
-        self.entry("sqlite-1.0-x86_64-cccccccccccc", ("lib/libsqlite3.a",),
-                   f"sqlite 1.0 (x86_64, libc {self.OLD}, recipe cccccccccccc)")
+        self.sqlite_entry()
         self.libc(self.NEW)
         self.assertEqual(self.staticlink.find_libc("x86_64", None), (old, ""))
 
     def test_sqlite_names_its_libc_as_libc_hash(self):
         old = self.libc(self.OLD)
-        self.entry("sqlite-1.0-x86_64-cccccccccccc", ("lib/libsqlite3.a",),
-                   f"sqlite 1.0 (x86_64, libc {self.OLD}, recipe cccccccccccc)")
+        self.sqlite_entry()
         self.libc(self.NEW)
         self.assertEqual(self.staticlink.find_libc("x86_64", None), (old, ""))
 

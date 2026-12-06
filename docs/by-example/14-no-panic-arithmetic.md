@@ -33,8 +33,7 @@ fn depth(n: u32) !u32 {  // recursion needs a bound; going deeper is an error, n
     Ok(depth(n - 1)? +% 1)
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let a: u8 = 250
     out.println("wrapping: {}", a +% 10)?

@@ -9,8 +9,7 @@ import std.io
 import std.process
 import std.time.Duration
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
 
     let args = env.args()  // argument 0 is the program

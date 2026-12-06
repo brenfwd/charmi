@@ -964,6 +964,30 @@ fn install_extracted_tree(
     Ok(Git.Fail)
 }
 
+/// `final` holds this package's whole checkout (its marker names `url` and
+/// `commit`, its files hash to the marker's hash): the hash into `hash`, true.
+/// A checkout whose files no longer match is removed (false: extract it again).
+fn adopt_checkout(
+    env: &Env,
+    ds: &mut Diagnostics,
+    final: []u8,
+    url: []u8,
+    commit: []u8,
+    hash: &mut List(u8),
+) Abort!bool {
+    let marker = read_marker(env, ds, final)?
+    if not marker_is(ds, marker, commit, url) { return Ok(false) }
+    let mh = match marker { Some(m) => m.hash, None => diagnostics.EMPTY }
+    defer var copy = List(u8).init(ds.alloc())
+    put(&mut copy, ds.get_text(mh))?
+    if content_matches(env, ds, final, &copy)? {
+        put(hash, &copy)?
+        return Ok(true)
+    }
+    remove_tree(env, final)?  // corrupted or edited
+    Ok(false)
+}
+
 /// Extracts `commit` to `git/src/<name>-<commit[:12]>` unless it is there
 /// already; the directory and hash into `dir` / `hash`.
 pub fn extract(
@@ -981,20 +1005,10 @@ pub fn extract(
     dir.clear()
     src_path(cache, name, commit, dir)?
     let final = dir.as_slice()
-    let marker = read_marker(env, ds, final)?
-    if marker_is(ds, marker, commit, url) {
-        let mh = match marker { Some(m) => m.hash, None => diagnostics.EMPTY }
-        let mhs = ds.get_text(mh)
-        defer var copy = dir.init_like()
-        put(&mut copy, mhs)?
-        if content_matches(env, ds, final, &copy)? {
-            put(hash, &copy)?
-            return Ok(Git.Ok)
-        }
-        copy.deinit()
-        remove_tree(env, final)?  // corrupted or edited: extracted again
-    }
+    if adopt_checkout(env, ds, final, url, commit, hash)? { return Ok(Git.Ok) }
     if inputs.exists(env, ds, final) or inputs.islink(ds, final) {
+        // A concurrent charmc may have committed `final` after the check above.
+        if adopt_checkout(env, ds, final, url, commit, hash)? { return Ok(Git.Ok) }
         put(why, "`")?
         put(why, final)?
         put(
@@ -1059,4 +1073,26 @@ test "write_new_file refuses an existing file" (env: Env) {
     back.deinit()
     let _ = env.fs().remove_file(path)
     testing.expect(first and not second and intact)?
+}
+
+test "adopt_checkout takes a checkout another process committed, not a markerless one" (env: Env) {
+    defer env.finish()
+    defer var ds = Diagnostics.init(env.allocator())
+    let dir = "charmi-trees-race-test"
+    remove_tree(&env, dir)?
+    let _ = env.fs().create_dir(dir)
+    defer _ = remove_tree(&env, dir)
+    testing.expect(write_new_file(&env, "charmi-trees-race-test/a.txt", "one", 420))?
+    defer var hash = List(u8).init(env.allocator())
+    defer var why = List(u8).init(env.allocator())
+    testing.expect(is_ok(hash_directory(&env, &mut ds, dir, &mut hash, &mut why)?))?
+    defer var got = List(u8).init(env.allocator())
+    // The window of the race: the directory exists, its marker is not there yet.
+    testing.expect(not adopt_checkout(&env, &mut ds, dir, "u", "c", &mut got)?)?
+    defer var mk = List(u8).init(env.allocator())
+    marker_text("u", "c", &hash, &mut mk)?
+    testing.expect(write_new_file(&env, "charmi-trees-race-test/.charmi-pkg", &mk, 420))?
+    testing.expect(not adopt_checkout(&env, &mut ds, dir, "u", "other", &mut got)?)?
+    testing.expect(adopt_checkout(&env, &mut ds, dir, "u", "c", &mut got)?)?
+    testing.expect_eq([]u8, hash.as_slice(), got.as_slice())?
 }

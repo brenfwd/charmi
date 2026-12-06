@@ -295,10 +295,28 @@ def find_vendored(v: Vendored, arch: str, libc_dir: str) -> str:
     (any entry when ``libc_dir`` is ""; none when it names no recipe, as charmc's ``built_for``); "" when there
     is none."""
     want = libc_recipe(libc_dir) if libc_dir != "" else ""
+    inputs = recipe_inputs(v, arch)
     for d in vendored_entries(arch, v):
-        if libc_dir == "" or built_against(d) == want:
+        if (libc_dir == "" or built_against(d) == want) and (inputs == "" or entry_inputs(d) == inputs):
             return d
     return ""
+
+
+def entry_inputs(entry_dir: str) -> str:
+    """The inputs digest an entry records (tools/cdep_build.py ``INPUTS_FILE``); "" when it records none."""
+    try:
+        with open(os.path.join(entry_dir, "INPUTS"), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def recipe_inputs(v: Vendored, arch: str) -> str:
+    """The inputs digest of this tree's recipe of ``v`` for ``arch`` (charmc's ``recipes.inputs_for``); "" for a
+    dependency with another builder, which is not keyed by deps.toml."""
+    import cdep_build
+    lib = next((l for l in cdep_build.c_libs() if l.name + "-" == v.prefix), None)
+    return cdep_build.inputs_digest(lib, arch) if lib is not None and lib.builds_for(arch) else ""
 
 
 def find_awslc(arch: str, libc_dir: str) -> tuple[str, str]:

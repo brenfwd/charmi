@@ -75,6 +75,9 @@ test result: ok. 6 passed; 0 failed; 0 filtered out
   afterwards), or your type with `pub fn test_fixture(t: &mut testing.Context) !Self` and, if linear, `deinit`.
 - `testing.expect_snapshot("home page", html)?` compares text with `snapshots/<file>/home page.snap` beside the
   test; `charmi test --update-snapshots` writes the files ([std: Snapshots](../std/05-tests.md)).
+- A test runs in the package root, so `env.fs().read_file(alloc, "fixtures/x.jpg")?` finds the package's files.
+- `testing.skip("reason")?` or `testing.skip_unless(cond, "reason")?` ends a test as `SKIPPED (reason)`: counted apart
+  from passes, never a failure ([std: Skipping](../std/05-tests.md)).
 - `charmi test --filter digit` runs the tests whose name contains `digit`; `--list` lists them.
 
 Previous: [Macros](24-macros.md) | [Index](README.md) | Next: [Benchmarks](26-benchmarks.md)

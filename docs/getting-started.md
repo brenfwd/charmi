@@ -163,7 +163,7 @@ test result: ok. 1 passed; 0 failed; 0 filtered out
 ```
 
 `charmi test --filter NAME` runs the tests whose name contains NAME, and `--list` lists them. A failing test
-prints what was expected and what it got, and the command exits with status 1.  `charmi test --sim` runs each
+prints what was expected and what it got, and the command exits with status 1.  Tests run in the package root (`fixtures/x.txt` opens as written), and `testing.skip("reason")?` marks a test `SKIPPED` without failing the run.  `charmi test --sim` runs each
 test as a deterministic simulation: fiber schedulers pick the next fiber from a seeded generator, the seed is
 printed, and a failure prints the `charmi test --sim --seed 0xN ...` command that replays it exactly
 ([by example 59](by-example/59-deterministic-simulation.md)).

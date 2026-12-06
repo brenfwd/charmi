@@ -6,8 +6,7 @@ memory, `@bit_cast`. Linearity and borrow checks still apply inside it.
 ```charmi
 import std.io
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let alloc = env.allocator()
 

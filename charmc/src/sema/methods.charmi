@@ -46,6 +46,7 @@ import sema.helpers
 import sema.hir
 import sema.hir.HExprKind
 import sema.hir.Hir
+import sema.hir_util
 import sema.hir_walk
 import sema.layout_checks
 import sema.macro_body
@@ -100,15 +101,18 @@ import sema.template_call
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind
 import sema.types_preds.is_meta
 import sema.types_preds.is_result
 import sema.variants
 import sema.variants.LocalId
 import sema.variants_convert.check_convert
 import sema.variants_convert.convert_method
+import sema.variants_query
 import sema.variants_query.check_get
 import sema.variants_query.check_map
 import sema.variants_query.check_variant_query
+import sema.variants_util
 import sema.variants_util.Args
 import sema.vecops
 import sema.vectors
@@ -628,7 +632,7 @@ fn seq_shape(ck: &mut Checker, st: TypeId) SeqShape {
     }
 }
 
-/// `get` / `slice` on an array or slice; `get_mut` / `slice_mut` on a slice, which must be a unique `[]mut T`.
+/// `get` / `slice` on an array or slice; `get_mut` / `slice_mut` on a mutable array place or a unique `[]mut T`.
 fn seq_get_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -644,13 +648,105 @@ fn seq_get_call(
         (text_is(ck, c.name, "get") or text_is(ck, c.name, "slice")) {
         return Ok(Some(check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)?))
     }
+    let copy_from = seq.is_slice and text_is(ck, c.name, "copy_from")
     let get_mut = text_is(ck, c.name, "get_mut") or text_is(ck, c.name, "slice_mut")
-    if not seq.is_slice or not get_mut { return Ok(None) }
+    if not (get_mut or copy_from) or not (seq.is_arr or seq.is_slice) { return Ok(None) }
+    if seq.is_arr { return Ok(Some(check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)?)) }
     if not seq.slice_mut { return Ok(Some(get_mut_on_shared_slice(ck, bc, c, rty, seq.elem)?)) }
     if hir_walk.is_place(&ck.hir, &ck.ts, cur) and unique_reason(ck, cur)? is Some(reason) {
         return Ok(Some(get_mut_not_unique(ck, bc, c, cur, reason)?))
     }
+    if copy_from { return Ok(Some(copy_from_call(ck, bc, c, cur, seq.elem)?)) }
     Ok(Some(check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)?))
+}
+
+/// `dst.copy_from(src)` on a unique `[]mut T`: copies `src` into `dst`, whose lengths must be proven equal
+/// (decision slice-copy-from; an unproven mismatch is P0001 at the call, never a trap).  Checked as
+/// `mem.copy(T, dst[0..src.len].ptr, src[0..dst.len].ptr, src.len)`: the two subslices carry the obligations
+/// `src.len <= dst.len` and `dst.len <= src.len`, so `if dst.len == src.len { dst.copy_from(src) }` is proven.
+/// A side that is not a simple place is held in a local first (`$copy_dst`, `$copy_src`).
+fn copy_from_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &MCall,
+    cur: ExprId,
+    elem: TypeId,
+) Abort!ExprId {
+    if c.args.len != 1 {
+        variants_query.t0101_count(ck, "copy_from", 1, c.args, c.span)?
+        variants.infer_args(ck, bc, Some(c.args))?
+        return expr.err_expr(&mut ck.hir, c.span)
+    }
+    let dst_t = ck.ts.slice(elem, true)?
+    let src_t = ck.ts.slice(elem, false)?
+    let src0 = coerce.expr_to(ck, bc, variants_util.arg(ck, c.args, 0), src_t)?
+    if core.is_err(coerce.hty(ck, src0)) { return expr.err_expr(&mut ck.hir, c.span) }
+    if not types_kind.is_copyable(&mut ck.ts, elem)? {
+        say(ck, "`copy_from` copies elements bit for bit, but `")?
+        say_ty(ck, elem)?
+        say(ck, "` is not copyable")?
+        let m = take(ck)?
+        let l = label(ck, "elements not copyable")?
+        let help = label(ck, "move the elements one at a time instead, e.g. with `swap`")?
+        report(ck, "T0001", m, c.name_span, l, Some(help))?
+        return expr.err_expr(&mut ck.hir, c.span)
+    }
+    defer var stmts = List(hir.StmtId).init(ck.alloc)
+    var dst0 = cur
+    if not hir_walk.is_place(&ck.hir, &ck.ts, cur) { dst0 = coerce.use_value(ck, bc, cur)? }
+    let dst = held(ck, bc, dst0, dst_t, "$copy_dst", &mut stmts)?
+    let src = held(ck, bc, src0, src_t, "$copy_src", &mut stmts)?
+    let dst_fit = copy_prefix(ck, dst, dst_t, src)?
+    let src_fit = copy_prefix(ck, src, src_t, dst)?
+    let ptr_t = ck.ds.text("ptr")?
+    let dptr_t = ck.ts.raw_ptr(elem, true, false)?
+    let sptr_t = ck.ts.raw_ptr(elem, false, false)?
+    let args: [_]ExprId = [
+        mk_field_k(&mut ck.hir, dptr_t, c.span, dst_fit, 0, ptr_t)?,
+        mk_field_k(&mut ck.hir, sptr_t, c.span, src_fit, 0, ptr_t)?,
+        slice_len_of(ck, src)?,
+    ]
+    let copy_t = ck.ds.text("mem.copy")?
+    let call = reflect_body.mk_intrinsic(
+        &mut ck.hir,
+        types.VOID,
+        c.span,
+        copy_t,
+        &args,
+        Some(elem),
+    )?
+    variants_util.mk_block(&mut ck.hir, types.VOID, c.span, stmts.as_slice(), call)
+}
+
+/// `e` as a simple place to read again (`clone_place`), or a local holding it (a `let` appended to `stmts`).
+fn held(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ExprId,
+    ty: TypeId,
+    name: []u8,
+    stmts: &mut List(hir.StmtId),
+) Abort!ExprId {
+    if hir_util.simple_place(&ck.hir, &ck.ds.pool, e) { return Ok(e) }
+    let sp = coerce.hspan(ck, e)
+    let l = variants_util.new_local(ck, bc, name, ty, false, sp)?
+    let pat = variants_util.mk_pat_bind(ck, sp, ty, l)?
+    stmts.push(variants_util.mk_let(ck, sp, pat, e)?)?
+    variants_util.mk_local_ref(ck, ty, sp, l)
+}
+
+/// `a[0..b.len]` (copies of the places `a` and `b`): the obligation `b.len <= a.len`, spanned at `a`.
+fn copy_prefix(ck: &mut Checker, a: ExprId, a_t: TypeId, b: ExprId) Abort!ExprId {
+    let b_len = slice_len_of(ck, b)?
+    let base = hir_util.clone_place(&mut ck.hir, a)?
+    aggregates.mk_subslice(&mut ck.hir, a_t, coerce.hspan(ck, a), base, None, Some(b_len))
+}
+
+/// `s.len` of a copy of the slice place `s`.
+fn slice_len_of(ck: &mut Checker, s: ExprId) Abort!ExprId {
+    let len_t = ck.ds.text("len")?
+    let r = hir_util.clone_place(&mut ck.hir, s)?
+    mk_field_k(&mut ck.hir, types.USIZE, coerce.hspan(ck, s), r, 1, len_t)
 }
 
 /// A method declared on the nominal type `st` (or its interfaces' defaults, or a callable field), with the

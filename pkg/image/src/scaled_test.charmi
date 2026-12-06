@@ -1,0 +1,232 @@
+// Geometry of DCT-scaled JPEG decoding: a page of thin strokes decoded at full size and at a reduced scale,
+// both resized to the same size, must put every stroke at the same place and angle.
+
+import codec
+import codec.DecodeOptions
+import core
+import core.Image
+import geometry
+import geometry.Interp
+import jpeg
+import std.collections.List
+import std.math.float
+import std.mem.Allocator
+import std.testing
+
+/// The stroke slope: tan(-2.5 degrees).
+const SLOPE: f32 = -0.04366
+/// Where the near-horizontal stroke crosses x = 0, and the near-vertical one y = 0, as fractions of the side.
+const ROW_AT: f32 = 0.4
+const COL_AT: f32 = 0.45
+
+/// The integer nearest `v` (0 when out of range).
+fn nearest(v: f32) usize { usize.try_from(float.round_f32(v)) ?? 0 }
+
+/// A white upright `w` x `h` RGB page with two 1-pixel black strokes at the angle `SLOPE`: one
+/// near-horizontal, one near-vertical.
+fn page(alloc: Allocator, w: u16, h: u16, ink: u8) !Image(u8) {
+    var im = Image(u8).init(alloc, w, h, core.RGB)?
+    im.fill(255)
+    let fw = w as f32
+    let fh = h as f32
+    for x in 0..(w as usize) {
+        let y = nearest(ROW_AT * fh + SLOPE * f32.round_from(x))
+        for c in 0..(3 as usize) { let _ = im.set(x, y, c, ink) }
+    }
+    for y in 0..(h as usize) {
+        let x = nearest(COL_AT * fw - SLOPE * f32.round_from(y))
+        for c in 0..(3 as usize) { let _ = im.set(x, y, c, ink) }
+    }
+    Ok(im)
+}
+
+/// `bytes` (a JPEG starting with SOI) with an EXIF APP1 segment carrying orientation `o` inserted after SOI.
+fn with_orientation(bytes: []u8, o: u8, out: &mut List(u8)) !void {
+    out.extend_from_slice(bytes.slice(0, 2) ?? return Ok({}))?
+    // APP1, length 34: "Exif\0\0", big-endian TIFF, IFD0 at 8 with one SHORT entry 0x0112 = o, no next IFD.
+    out.extend_from_slice(&[
+        0xffu8, 0xe1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0,
+        0, 0, 1, 0, o, 0, 0, 0, 0, 0, 0,
+    ])?
+    out.extend_from_slice(bytes.slice(2, bytes.len) ?? return Ok({}))?
+    Ok({})
+}
+
+/// A straight line fitted to darkness centroids: `pos = at + slope * t` along the stroke.
+const Fit = struct {
+    slope: f32,
+    at: f32,
+    /// The mean darkest level along the stroke (0 black .. 255 white).
+    ink: f32,
+}
+
+/// Fits the stroke near `guess + SLOPE * t` (rows when `horizontal`, else columns) in the gray `im`.
+fn fit(im: &Image(u8), horizontal: bool, guess: f32, slope: f32) Fit {
+    let n = if horizontal { im.width } else { im.height } as usize
+    let span = if horizontal { im.height } else { im.width } as i64
+    var st: f64 = 0.0
+    var sp: f64 = 0.0
+    var stt: f64 = 0.0
+    var stp: f64 = 0.0
+    var count: f64 = 0.0
+    var ink: f64 = 0.0
+    // Skip the ends, where the other stroke or the border could bias the centroid.
+    for t in (n / 16)..(n -% n / 16) {
+        let centre = i64.try_from(float.round_f32(guess + slope * f32.round_from(t))) ?? 0
+        var mass: f64 = 0.0
+        var moment: f64 = 0.0
+        var darkest: u8 = 255
+        for d in 0..13 {
+            let p = centre -% 6 +% (i64.try_from(d) ?? 0)
+            if p < 0 or p >= span { continue }
+            let v = if horizontal {
+                im.at(t, p as usize, 0)
+            } else {
+                im.at(p as usize, t, 0)
+            }
+            let dark = f64.round_from(255 - (v as i64))
+            mass += dark
+            moment += dark * f64.round_from(p)
+            if v < darkest { darkest = v }
+        }
+        if mass < 1.0 { continue }
+        let pos = moment / mass
+        let tf = f64.round_from(t)
+        st += tf
+        sp += pos
+        stt += tf * tf
+        stp += tf * pos
+        count += 1.0
+        ink += f64.round_from(darkest)
+    }
+    let slope_fit = (count * stp - st * sp) / (count * stt - st * st)
+    Fit {
+        slope: f32.round_from(slope_fit),
+        at: f32.round_from((sp - slope_fit * st) / count),
+        ink: f32.round_from(ink / count),
+    }
+}
+
+/// Decodes `bytes` to gray with `options` and Area-resizes the result to `w` x `h`.
+fn decode_resized(alloc: Allocator, bytes: []u8, options: DecodeOptions, w: u16, h: u16) !Image(u8) {
+    var im = codec.decode_with(alloc, bytes, options)?
+    defer im.deinit()
+    Ok(geometry.resize(u8, alloc, im.view(), w, h, Interp.Area)?)
+}
+
+/// The two decodes of one page, resized to the same size, compared.
+const Comparison = struct {
+    /// The scale of the scaled decode, in eighths.
+    eighths: u8,
+    /// The mean absolute per-pixel difference.
+    mean_diff: f64,
+    /// The full-size and scaled fits of the near-horizontal and the near-vertical stroke.
+    full_h: Fit,
+    scaled_h: Fit,
+    full_v: Fit,
+    scaled_v: Fit,
+}
+
+/// Encodes an upright `w` x `h` page with strokes of level `ink`, stored with EXIF orientation `o` (1 or 6),
+/// and compares its full-size decode with its decode at `options` (and a long side of `long_side`), both
+/// gray and resized to `ow` x `oh` by `Interp.Area`.
+fn compare(
+    alloc: Allocator,
+    w: u16,
+    h: u16,
+    ink: u8,
+    o: u8,
+    long_side: u16,
+    options: DecodeOptions,
+    ow: u16,
+    oh: u16,
+) !Comparison {
+    var up = page(alloc, w, h, ink)?
+    defer up.deinit()
+    // Store the pixels so that orientation `o` turns them upright: 6 (turn clockwise) undoes 8.
+    var stored = codec.orient(u8, alloc, up.view(), if o == 6 { 8 } else { 1 })?
+    defer stored.deinit()
+    var plain = List(u8).init(alloc)
+    defer plain.deinit()
+    jpeg.encode_jpeg(stored.view(), 92, jpeg.Subsampling.S420, &mut plain)?
+    var bytes = List(u8).init(alloc)
+    defer bytes.deinit()
+    with_orientation(plain.as_slice(), o, &mut bytes)?
+    let i = codec.info(bytes.as_slice())?
+    testing.expect(i.width == w and i.height == h and i.orientation == o)?
+    var scaled_options = i.fit_long_side(long_side)
+    scaled_options.gray = true
+    scaled_options.max_shrink = options.max_shrink
+    var full = decode_resized(alloc, bytes.as_slice(), DecodeOptions { gray: true }, ow, oh)?
+    defer full.deinit()
+    var small = decode_resized(alloc, bytes.as_slice(), scaled_options, ow, oh)?
+    defer small.deinit()
+    var diff: f64 = 0.0
+    let small_data = small.data()
+    for k in 0..full.data().len {
+        let d = (full.data()[k] as i64) - (*(small_data.get(k) ?? &0u8) as i64)
+        diff += f64.round_from(if d < 0 { -d } else { d })
+    }
+    let sx = f32.round_from(ow) / f32.round_from(w)
+    let sy = f32.round_from(oh) / f32.round_from(h)
+    let row_guess = ROW_AT * f32.round_from(h) * sy
+    let col_guess = COL_AT * f32.round_from(w) * sx
+    let hs = SLOPE * sy / sx
+    let vs = -SLOPE * sx / sy
+    Ok(Comparison {
+        eighths: i.scale_for(scaled_options).num,
+        mean_diff: diff / f64.round_from(full.data().len),
+        full_h: fit(&full, true, row_guess, hs),
+        scaled_h: fit(&small, true, row_guess, hs),
+        full_v: fit(&full, false, col_guess, vs),
+        scaled_v: fit(&small, false, col_guess, vs),
+    })
+}
+
+fn abs(v: f32) f32 { if v < 0.0 { -v } else { v } }
+
+/// Whether the scaled decode puts both strokes at the full decode's angle (within 0.01 degree) and place
+/// (within `shift` output pixels).
+fn same_geometry(c: Comparison, shift: f32) bool {
+    abs(c.full_h.slope - c.scaled_h.slope) < 0.0002 and abs(c.full_v.slope - c.scaled_v.slope) < 0.0002 and
+        abs(c.full_h.at - c.scaled_h.at) < shift and abs(c.full_v.at - c.scaled_v.at) < shift
+}
+
+/// How much of the full decode's stroke depth (paper minus the darkest level) the scaled decode keeps.
+fn kept_depth(c: Comparison) f32 { (255.0 - c.scaled_h.ink) / (255.0 - c.full_h.ink) }
+
+test "a scaled decode keeps thin strokes at their angle and place, orientation 1 and 6" (alloc: Allocator) {
+    // 1932 is not a multiple of the 16-pixel 4:2:0 MCU; at 4/8, then 6/8 and 2/8.
+    let any = DecodeOptions {}
+    let a = compare(alloc, 1932, 2576, 0, 1, 1280, any, 960, 1280)?
+    testing.expect(a.eighths == 4 and same_geometry(a, 0.05) and a.mean_diff < 0.2)?
+    let b = compare(alloc, 1932, 2576, 0, 6, 1280, any, 960, 1280)?
+    testing.expect(b.eighths == 4 and same_geometry(b, 0.05) and b.mean_diff < 0.2)?
+    let c = compare(alloc, 1932, 2576, 0, 6, 1700, any, 960, 1280)?
+    testing.expect(c.eighths == 6 and same_geometry(c, 0.05))?
+    let d = compare(alloc, 1932, 2576, 0, 1, 600, any, 480, 640)?
+    testing.expect(d.eighths == 2 and same_geometry(d, 0.05))?
+}
+
+test "an odd-sized scaled decode is off by at most its rounded-up last pixel" (alloc: Allocator) {
+    // 1931 / 2 decodes 966 columns (TurboJPEG rounds up), so the resize sees 0.5 pixel more image: a shift
+    // under 0.3 output pixels at the far side, and no shear.
+    let any = DecodeOptions {}
+    let a = compare(alloc, 1931, 2573, 0, 1, 1280, any, 960, 1280)?
+    testing.expect(a.eighths == 4 and same_geometry(a, 0.3))?
+    let b = compare(alloc, 1931, 2573, 0, 6, 1000, any, 750, 1000)?
+    testing.expect(b.eighths == 4 and same_geometry(b, 0.3))?
+}
+
+test "1-pixel strokes keep their contrast down to 1/2; max_shrink caps the scale" (alloc: Allocator) {
+    let any = DecodeOptions {}
+    let half = compare(alloc, 1932, 2576, 0, 6, 1280, any, 960, 1280)?
+    testing.expect(kept_depth(half) > 0.95)?
+    let faint = compare(alloc, 1932, 2576, 150, 6, 1280, any, 960, 1280)?
+    testing.expect(kept_depth(faint) > 0.95)?
+    // At 2/8 a stroke keeps only about 55% of its depth.
+    let quarter = compare(alloc, 1932, 2576, 0, 1, 600, any, 480, 640)?
+    testing.expect(quarter.eighths == 2 and kept_depth(quarter) < 0.7)?
+    let capped = compare(alloc, 1932, 2576, 0, 1, 600, DecodeOptions { max_shrink: 2 }, 480, 640)?
+    testing.expect(capped.eighths == 4 and kept_depth(capped) > 0.9 and same_geometry(capped, 0.05))?
+}

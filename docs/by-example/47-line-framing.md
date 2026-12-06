@@ -18,8 +18,7 @@ const Records = pipe.Stack(struct { pub rec: pipe.Delimited("\0", 16) })
 // One frame per datagram: the boundaries come from the transport, not from the bytes.
 const Packets = pipe.Stack(struct { pub dg: pipe.Datagrams(64) })
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let alloc = env.allocator()
 

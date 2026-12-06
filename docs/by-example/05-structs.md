@@ -23,8 +23,7 @@ const Window = struct {
     pub height: u32 = 600,
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     var p = Point.new(3, -4)
     p.shift(2)  // the receiver is borrowed for you
