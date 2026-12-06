@@ -680,7 +680,7 @@ class DevbuildConcurrencyTests(unittest.TestCase):
         dev = os.path.join(self.repo, "build", "dev")
         with open(os.path.join(dev, "charmc"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "built\n")
-        self.assertEqual(os.listdir(dev), ["charmc"])  # each run's private directory is gone
+        self.assertEqual(sorted(os.listdir(dev)), ["charmc", "charmc.src"])  # each run's private directory is gone
 
 
 if __name__ == "__main__":
