@@ -1,0 +1,78 @@
+// checkers.borrow_fn.two_phase: a two-phase `&mut` reserved through a call result (decision
+// two-phase-call-result).  In `put(l.as_mut_slice(), 1, at(l.as_slice(), 1))` the receiver borrow of
+// `as_mut_slice` is held by its result, which waits as an argument of `put`: until `put` runs, the later
+// arguments may read `l` (a shared borrow or a read that ends before the call), but not write it or borrow it
+// mutably; at `put` the borrow activates and must conflict with nothing still live.
+
+import checkers.borrow.Loan
+import checkers.borrow_fn.Fc
+import checkers.borrow_fn.block_of
+import checkers.borrow_fn.local_of
+import checkers.borrow_fn.reserves
+import checkers.borrow_fn.sadd
+import checkers.borrow_fn.shas
+import diagnostics.Abort
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Inst
+import middle.cir.Operand
+import std.collections.List
+
+/// Fills `k.chain_origins` and `k.chain_temps`: a reserving temporary (a two-phase `&mut` argument) moved
+/// into a call whose result temporary is moved whole into another call's arguments.
+pub fn find_chains(k: &mut Fc, c: &Cir) Abort!void {
+    k.chain_origins.clear()
+    k.chain_temps.clear()
+    defer var reserving = List(u32).init(k.alloc)
+    defer var call_args = List(u32).init(k.alloc)
+    for bid in k.order.as_slice() {
+        let b = block_of(k, c, bid)?
+        for inst in c.inst_list(&b) {
+            match inst {
+                Inst.Assign(a) => if reserves(&a) { sadd(&mut reserving, a.dest.local.raw())? },
+                Inst.Call(x) => moved_args(c, &x, &mut call_args)?,
+                _ => {},
+            }
+        }
+    }
+    if reserving.len() == 0 { return Ok() }
+    for bid in k.order.as_slice() {
+        let b = block_of(k, c, bid)?
+        for inst in c.inst_list(&b) {
+            let Inst.Call(x) = inst else { continue }
+            let d = whole_temp(k, c, x.dest)? ?? continue
+            if not shas(call_args.as_slice(), d) { continue }
+            for op in c.op_list(x.args) {
+                let Operand.Move(p) = op else { continue }
+                if p.proj.len != 0 or not shas(reserving.as_slice(), p.local.raw()) { continue }
+                sadd(&mut k.chain_origins, p.local.raw())?
+                sadd(&mut k.chain_temps, d)?
+            }
+        }
+    }
+    Ok()
+}
+
+/// `l` is a two-phase loan whose reservation may pass through a call result (`find_chains`).
+pub fn chained(k: &Fc, l: Loan) bool { l.two_phase and shas(k.chain_origins.as_slice(), l.origin) }
+
+/// `holder` is a call result waiting as another call's argument, which keeps `l` reserved.
+pub fn waits_as_arg(k: &Fc, l: Loan, holder: u32) bool {
+    chained(k, l) and shas(k.chain_temps.as_slice(), holder)
+}
+
+/// The locals moved whole into `call`'s arguments, added to the sorted set `out`.
+fn moved_args(c: &Cir, call: &cir.Call, out: &mut List(u32)) Abort!void {
+    for a in c.op_list(call.args) {
+        if a is Operand.Move(p) and p.proj.len == 0 { sadd(out, p.local.raw())? }
+    }
+    Ok()
+}
+
+/// The temporary `dest` is, when it is a whole temporary.
+fn whole_temp(k: &Fc, c: &Cir, dest: ?cir.Place) Abort!?u32 {
+    let p = dest ?? return Ok(None)
+    if p.proj.len != 0 { return Ok(None) }
+    if local_of(k, c, p.local)?.kind != cir.LocalKind.Temp { return Ok(None) }
+    Ok(Some(p.local.raw()))
+}
