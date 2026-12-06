@@ -2,10 +2,11 @@
 \* std.http.server connection lifecycle and graceful shutdown: `Server.run_with_task` (accept loop, stop_all seal, join
 \* of every connection), `serve_conn` / `serve_one` (keep-alive and pipelining), `Response.stream` (a handler that waits for the stop).
 \* A client opens each connection with `Reqs` pipelined requests; a handler either answers at once or streams until
-\* the stop is sealed.  `SpawnFails` lets `fiber.spawn` fail (the `Err((_, f)) => f()` path serves the connection inline).
+\* the stop is sealed.  `SpawnFails` lets `fiber.spawn` (or keeping its handle) fail; `TurnAway` is the fix: such a
+\* connection gets 503 and is closed at once (`wire.turn_away`) instead of being served inline by the accept loop.
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Conns, Reqs, SpawnFails   \* Conns: connection ids; Reqs: pipelined requests per connection
+CONSTANTS Conns, Reqs, SpawnFails, TurnAway   \* Conns: connection ids; Reqs: pipelined requests per connection
 VARIABLES acc,       \* accept loop: "loop" | "inline" | "joining" | "done"
           stopSig,   \* the server's stop signal arrived (`stops` receiver)
           sealed,    \* stop_all sealed (broadcast to every connection and the task)
@@ -25,7 +26,8 @@ Arrive(c) == /\ cst[c] = "none" /\ cst' = [cst EXCEPT ![c] = "queued"] /\ UNCHAN
 Seal == /\ acc = "loop" /\ stopSig /\ acc' = "joining" /\ sealed' = TRUE /\ UNCHANGED <<stopSig, cst, next, log, inl>>
 Accept(c) == /\ acc = "loop" /\ cst[c] = "queued"
     /\ \/ /\ cst' = [cst EXCEPT ![c] = "idle"] /\ UNCHANGED <<acc, inl>>        \* spawned on its own fiber
-       \/ /\ SpawnFails /\ cst' = [cst EXCEPT ![c] = "idle"] /\ acc' = "inline" /\ inl' = c  \* served inline: the loop is busy
+       \/ /\ SpawnFails /\ ~TurnAway /\ cst' = [cst EXCEPT ![c] = "idle"] /\ acc' = "inline" /\ inl' = c  \* served inline: the loop is busy
+       \/ /\ SpawnFails /\ TurnAway /\ cst' = [cst EXCEPT ![c] = "closed"] /\ UNCHANGED <<acc, inl>>  \* 503, closed
     /\ UNCHANGED <<stopSig, sealed, next, log>>
 
 \* wait_request: a readable connection (a request waits) is served; a sealed stop closes it; an idle timeout closes it.
