@@ -55,3 +55,52 @@ Found (2026-12-05), `EntryFiles.pre-fix.cfg` (run it with `--cfg`; it fails by d
   `join_priority`, `hold_for_author` and `cmd_rm` act on that; `next_train` leaves fast and optimistic lanes to the
   fast path.  Tests: tests/unit/test_queue_v2.py `test_a_stale_entry_*`, `test_a_precheck_hold_*`,
   `test_a_lane_the_precheck_held_first_*`, `test_next_train_leaves_a_fast_lane_*`.
+
+# The lane lifecycle
+
+`QueueLife.tla` models a lane from `add` to `landed`: the gated batch (preflight, regen and bootstrap fold into
+`Spot` and `Smoke`, which behave alike), evict/hold/split, the trunk push, the fast-lane thread racing it, the two
+callers of `release_moved`, a runner crash and its resume, and authors pushing at any time.  The lanes' faults are
+chosen in `Init` (`spotBad`, `smokeBad`; version `MaxV` is always the author's good fix); `NeedsAB` makes lane a's
+tests pass only with b's work.  Switches select old or fixed code (header of the spec).
+
+| Spec | Code |
+|---|---|
+| `Pick` | `next_train` -> `pick_batch`, `start_train`, `merge_train` (`record_merged_tips`) |
+| `Resume`, `ResumeLanded` | `next_train`'s train/ branch: RESUMED when integ is not on the trunk, else re-batched |
+| `Spot`, `prog`, `ReuseOK` | `Steps.spot`, `spot_progress`, `spot-progress.json` (written only when a chunk ran green) |
+| `Smoke`, `dev` | `Steps.smoke`, `ensure_dev_charmc` (`DEV_STAMP`), `probe_smoke`; base via `base_verdict` |
+| `Evict(l, next)` | `evict_lane` (`hold_for_author` at `merged_tip`, `merge_train` of the rest), `resume_at = stage` |
+| split branch of `Smoke` | `Action.SPLIT` -> `back_to_pending(quiet=True)` |
+| `Land`, `Record` | `land()` (push under `push_lock`; master moved -> merge it, spot again), `run_batch`'s `e.move("landed")` |
+| `FPrepare`, `FCheck`, `FPush`, `FRecord` | `fast_lane.land`: `prepare`, `check`, push, `entry.move("landed")` |
+| `RList(r, l)`, `RMove(r, l)` | `release_moved` from `release_loop` ("thread") and `run_pass` ("pass") |
+| `Crash` | systemd restart: thread memory lost; files, origin, build/dev and (if `ProgressPersist`) the record stay |
+
+Invariants: `TrunkGreen`, `NoHiddenRed`, `NoRepeatRun`, `HeldAtChecked`, `NoInnocentHold`, `LandedHasMerge`,
+`ReleaseOnMove`, `LandedOnTrunk`; liveness (`_fixed`, weak fairness on every runner action, none on pushes and
+crashes): `Released` (a held lane whose branch moved leaves needs-author), `BatchEnds`, `Decided`.
+
+| Model | Result |
+|---|---|
+| `_fixed` (2 gated lanes, all fixes, liveness) | green, 77k states, depth 27 |
+| `_fast` (+ a fast lane) | green, 4.4M states, depth 36 |
+| `_subset` (today's spot_progress, independent lanes) | green |
+| `_hold-now`, `_stale-dev`, `_no-progress` | today's earlier bugs, reachable: `HeldAtChecked` (e5cb08670), `NoInnocentHold` (fc619ba7e), `NoRepeatRun` (39a2f8818) |
+| `_moved-tip` | `TrunkGreen`: bug `queue-evict-remerge-moved-tip`; `_moved-tip-fixed` re-merges at the tested tips |
+| `_crash-record` | `LandedHasMerge`: bug `queue-crash-between-push-and-record` |
+| `_release-listed` | `ReleaseOnMove`: bug `queue-release-stale-entry-aba` |
+| `_needs` | `NoHiddenRed`: design limit, see below |
+
+Found (2026-12-06):
+- `_moved-tip`: an eviction (also a STALE re-merge) merges the rest at their branches' tips now, but resumes after
+  the red stage; a tip pushed during the run lands without the earlier stages.  Trace: batch {a1, b1}, spot green,
+  a pushes a2, smoke red, b evicted, `merge_train` records a2, resume at smoke, a2 lands, its tests never ran.
+- `_crash-record`: a restart between the trunk push and the landed record re-batches the lanes (integ is on the
+  trunk, so not RESUMED) and records them with no merge: master-ci cannot revert them.
+- `_release-listed`: two `release_moved` callers; one releases, the lane is held again at its new tip, the other's
+  stale Entry (held_at of before) releases it again although the branch did not move.
+- Design limit, not filed: a lane whose tests pass only with another lane of the batch (`NeedsAB`) lands without
+  it after that lane's eviction (`resume_at` skips the earlier stages; spot progress carries over).  `spot_progress`
+  also carries over after SPLIT, REQUEUE and DEFERRED, not only the eviction its docstring names (`_subset` vs a
+  scope "evict").  master-ci's full tier is the backstop the docstring cites.
