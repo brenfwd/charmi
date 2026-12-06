@@ -375,10 +375,11 @@ def apply_evictions(worktree: str, train: list[Entry]) -> bool:
     return evicted
 
 
-def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", **extra) -> None:
-    """Move the lane to needs-author, held at its branch's tip until that moves, and log it in the stable form
-    `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator relays to the lane's agent."""
-    tip = rev(worktree or ROOT, entry.ref)
+def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", *, tip: str = "", **extra) -> None:
+    """Move the lane to needs-author, held at `tip` (the tip that was checked; default: its branch's tip now) until
+    the branch moves, and log it in the stable form `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator
+    relays to the lane's agent.  A branch that moved during a long check is thus released at once."""
+    tip = tip or rev(worktree or ROOT, entry.ref)
     if not entry.move(NEEDS_AUTHOR, reason=kind, held_at=tip, **extra):
         return
     log(f"NEEDS-AUTHOR {entry.lane} {kind} {details} (held at {tip[:9]}: fix, rebase on {ORIGIN_TRUNK} and push; "

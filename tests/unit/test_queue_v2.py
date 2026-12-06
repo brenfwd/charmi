@@ -178,6 +178,18 @@ class BatchTest(NeverWaits, unittest.TestCase):
         fast_lane.run_pass(self.fast_steps.worktree, self.fast_steps, self.main)
         self.assertEqual(held_when_landing, [["h"], []])
 
+    def test_a_fast_red_hold_is_released_when_the_branch_moved_during_the_check(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        entry = qr.pending()[0]
+        checked = qr.rev(self.fast_steps.worktree, entry.ref)
+        self.commit("a", "a2.txt", "y\n", branch_from="a")  # the author pushes while the check runs
+        fast_lane.hold(self.fast_steps.worktree, entry, ("FAST-RED", "preflight"), checked)
+        self.assertEqual(self.states_of("a"), [qr.NEEDS_AUTHOR])
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
+        qr.release_moved(self.fast_steps.worktree)
+        self.assertEqual(self.states_of("a"), ["pending"])
+
     def test_an_illegal_move_is_logged_not_fatal(self):
         self.commit("a", "a.txt", "a\n")
         self.add("a")

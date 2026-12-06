@@ -108,19 +108,19 @@ def precheck(worktree: str, steps, entry, tip: str) -> None:
     if not os.path.exists(entry.path):  # a batch took it meanwhile: the batch decides
         return
     if held:
-        hold(worktree, entry, held)
+        hold(worktree, entry, held, tip)
         return
     with contextlib.suppress(FileNotFoundError):
         qr.update_entry(entry.path, checked_at=tip)
         qr.log(f"CHECKED {entry.lane} tip={tip[:8]} (gated, {int(time.time() - started)} s): green alone on {qr.ORIGIN_TRUNK}")
 
 
-def hold(worktree: str, entry, held: tuple[str, str]) -> None:
+def hold(worktree: str, entry, held: tuple[str, str], tip: str) -> None:
     """Act on prepare's or check's answer: an infrastructure failure backs the lane off (it stays pending), anything
-    else holds it for its author."""
+    else holds it for its author, at the `tip` that was checked (the branch may have moved meanwhile)."""
     kind, details = held
     if kind != INFRA:
-        qr.hold_for_author(entry, kind, details, worktree)
+        qr.hold_for_author(entry, kind, details, worktree, tip=tip)
         return
     with contextlib.suppress(FileNotFoundError):
         qr.update_entry(entry.path, not_before=time.time() + qr.policy.REQUEUE_SECONDS)
@@ -174,7 +174,7 @@ def land(worktree: str, steps, entry, main: str) -> bool:
         held = (prepare(worktree, steps, entry, tip, lane_path)
                 or check(steps, worktree, entry, full=attempt == 0, optimistic=lane_path == OPTIMISTIC))
         if held:
-            hold(worktree, entry, held)
+            hold(worktree, entry, held, tip)
             return False
         with qr.push_lock():
             pushed = git(worktree, "push", "-q", "origin", f"HEAD:{qr.TRUNK}")
