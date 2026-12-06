@@ -480,6 +480,8 @@ pub fn macro_origin(ck: &Checker, exp: u32, keyword: ?Span) ?hir.MacroOrigin {
 
 pub const MAX_EXPANSION_DEPTH: u32 = 128
 pub const SPLICE_UNITS: u64 = 100
+/// One macro expansion over this many tokens is C0002: it grows without end.
+pub const MAX_EXPANSION_TOKENS: i64 = 4 * 1024 * 1024
 pub const SPLICE_TOKEN_UNITS: u64 = 4
 
 /// M0003: the 129th nested expansion, once, at the outermost
@@ -649,6 +651,50 @@ pub fn expand_macro_call(
     r
 }
 
+/// M0001 for a macro that returned a value, not code; always `None`.
+fn report_not_code(
+    ck: &mut Checker,
+    q: Text,
+    ty: TypeId,
+    name_span: Span,
+    call_span: Span,
+) Abort!?NodeId {
+    say(ck, "the result of `")?
+    say_text(ck, q)?
+    say(ck, "` is a `")?
+    say_ty(ck, ty)?
+    say(ck, "` value, not code")?
+    let msg = take(ck)?
+    let label = txt(ck, "expanded here")?
+    let sec = returns_label(ck, q, ty, name_span)?
+    let help = txt(
+        ck,
+        "a macro returns the built-in `Tokens` or an `Ast(K)` (spec 6.4, decisions D-182)",
+    )?
+    error_full(ck, "M0001", msg, Some(call_span), label, &[sec], &[], Some(help))?
+    Ok(None)
+}
+
+/// The size of expansion `toks`; None after C0002 when it is over MAX_EXPANSION_TOKENS (a macro doubling its own
+/// argument grows without end).
+fn bounded_expansion_size(ck: &mut Checker, root: u32, toks: u32) Abort!?i64 {
+    let size = tokens_size(&mut ck.ct.code, toks)?
+    if size <= MAX_EXPANSION_TOKENS { return Ok(Some(size)) }
+    if ck.mac.expansions.get_mut(root) is Some(x) { x.stopped = true }
+    say(ck, "macro expansion of ")?
+    say_u64(ck, u64.try_from(size) ?? 0)?
+    say(ck, " tokens exceeds the expansion bound")?
+    let msg = take(ck)?
+    let label = txt(ck, "this expansion is too large")?
+    let help = txt(
+        ck,
+        "make the macro generate less code; an expansion that splices its own result grows without end (spec 6.4)",
+    )?
+    let rc = ck.mac.expansions.get(root)?.call
+    error_full(ck, "C0002", msg, Some(rc), label, &[], &[], Some(help))?
+    Ok(None)
+}
+
 fn expand_in(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -716,36 +762,8 @@ fn expand_in(
             toks = o.i
         }
     }
-    if toks == ids.NONE {
-        say(ck, "the result of `")?
-        say_text(ck, q)?
-        say(ck, "` is a `")?
-        say_ty(ck, res.ty)?
-        say(ck, "` value, not code")?
-        let msg = take(ck)?
-        let label = txt(ck, "expanded here")?
-        let sec = returns_label(ck, q, res.ty, s.name_span)?
-        let help = txt(
-            ck,
-            "a macro returns the built-in `Tokens` or an `Ast(K)` (spec 6.4, decisions D-182)",
-        )?
-        error_full(ck, "M0001", msg, Some(call_span), label, &[sec], &[], Some(help))?
-        return Ok(None)
-    }
-    let size = tokens_size(&mut ck.ct.code, toks)?
-    if size > eval.MAX_CELLS {
-        // An expansion that grows without end (a macro doubling its own argument) is stopped by memory (D-3596).
-        if ck.mac.expansions.get_mut(root) is Some(x) { x.stopped = true }
-        say(ck, "macro expansion of ")?
-        say_u64(ck, u64.try_from(size) ?? 0)?
-        say(ck, " tokens exceeds the comptime memory bound")?
-        let msg = take(ck)?
-        let label = txt(ck, "this expansion is too large")?
-        let help = txt(ck, "make the macro generate less code; an expansion that splices its own result grows without end (spec 6.4, decisions D-3596)")?
-        let rc = ck.mac.expansions.get(root)?.call
-        error_full(ck, "C0002", msg, Some(rc), label, &[], &[], Some(help))?
-        return Ok(None)
-    }
+    if toks == ids.NONE { return report_not_code(ck, q, res.ty, s.name_span, call_span) }
+    let size = bounded_expansion_size(ck, root, toks)? ?? return Ok(None)
     let cost = (u64.try_from(size) ?? 0) *% SPLICE_TOKEN_UNITS +% SPLICE_UNITS
     ck.mac.expansions.charge(quota, cost)
     let qs2 = *ck.mac.expansions.quotas.get(quota as usize)?
@@ -762,7 +780,7 @@ fn expand_in(
         let note = take(ck)?
         let help = txt(
             ck,
-            "raise `limit_steps` in the `[[build.generate]]` entry, or make the macro generate less code (spec 6.4, decisions D-186, D-3596)",
+            "raise `limit_steps` in the `[[build.generate]]` entry, or make the macro generate less code (spec 6.4)",
         )?
         let rc = ck.mac.expansions.get(root)?.call
         error_full(ck, "C0002", msg, Some(rc), label, &[], &[note], Some(help))?

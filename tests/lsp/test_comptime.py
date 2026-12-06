@@ -94,7 +94,7 @@ class ComptimeFeatureTest(unittest.TestCase):
         line, ch = find(PROGRAM, "bit_cast(u32")
         r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
         labels = [i["label"] for i in r["items"]]
-        for name in ("bit_cast", "set_eval_quota", "comptime_alloc", "comptime_free", "comptime_slice"):
+        for name in ("bit_cast", "comptime_alloc", "comptime_free", "comptime_slice"):
             self.assertIn(name, labels)
 
 

@@ -230,7 +230,8 @@ class SandboxTests(GenerateTest):
         toml = TOML + "limit_steps = 2000000\n"
         pkg = self.app(toml, GENERATOR.replace(LET, "        var i: u64 = 0\n        while true { i = i +% 1 }\n" + LET))
         err = self.check_fails(pkg)
-        self.assertIn("error[K0203]: generator `tables` failed: compile-time evaluation exceeded its quota of ", err)
+        self.assertIn("error[K0203]: generator `tables` failed: ", err)
+        self.assertIn("ran past its `limit_steps` of ", err)
         self.assertIn("backward branches and calls", err)
 
     def test_step_limit_is_shared(self) -> None:

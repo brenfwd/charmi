@@ -1,4 +1,4 @@
-"""Comptime has no step quota (decisions D-3596): a runaway evaluation is stopped by the memory cap, whose C0002
+"""Comptime has no step quota: a runaway evaluation is stopped by the memory cap, whose C0002
 names every comptime call site; `@set_eval_quota` is gone (N0001 with a delete-the-line help).
 
     uv run python -m unittest tests.charmc.test_comptime_unbounded   (CHARMC=path overrides the binary)

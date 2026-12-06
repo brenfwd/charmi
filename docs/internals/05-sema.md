@@ -446,7 +446,7 @@
   time is checked on the values (C0004), an extern call or a linear value
   is C0001, a generator's `limit_steps` (back edges and calls, and copying or
   creating aggregates at `WORK_CELLS` work per unit, `charge` / `work_of`;
-  outside a generator there is no step quota, `NO_STEP_LIMIT`, D-3596), the call depth, the nesting depth
+  outside a generator there is no step quota, `NO_STEP_LIMIT`), the call depth, the nesting depth
   (`MAX_EVAL_DEPTH`) and the memory bound (frames, the heap and held
   temporaries, `hold`; `MAX_CELLS`, about 4 GiB) are C0002; `eval_watch` prints a progress
   note with the comptime stack on stderr after 10 s and every 30 s, and from then on Ctrl-C prints the stack and exits 130; a `@recursive(max_depth = N)` function's
