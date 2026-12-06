@@ -841,6 +841,71 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual((self.lanes("needs-author"), self.lanes("landed"), self.lanes("train")), (["a"], [], []))
         self.assertNotIn("lint-bad", self.master_files())
 
+    def test_a_tip_pushed_during_the_batch_runs_every_stage_after_an_eviction(self):
+        # QueueLife_moved-tip.cfg: b is evicted at the bootstrap after a pushed a2 (red at the spot checks); the
+        # batch merged again at a2 must not resume at the bootstrap, which would land a2 untested.
+        self.set_evict(True)
+        self.commit("a", "a.txt", "x")
+        self.commit("b", "gate-bad", "x")
+        self.add("a")
+        self.add("b")
+        archive = self.steps.archive_eviction
+
+        def push_a2_then_archive(lane):  # the author pushes after the probes named b, before the batch is merged again
+            if lane == "b":
+                self.commit("a", "spot-bad", "x", branch_from="origin/a")
+            return archive(lane)
+
+        self.steps.archive_eviction = push_a2_then_archive
+        self.run_queue(once=True)
+        self.assertNotIn("spot-bad", self.master_files())  # landed untested before the fix
+        self.assertIn(" MOVED a during the batch: every stage runs again", self.events())
+        self.assertEqual(sorted(self.lanes("needs-author")), ["a", "b"])
+
+    def test_a_restart_between_the_push_and_the_record_keeps_the_lanes_merges(self):
+        # QueueLife_crash-record.cfg: the runner stops after the trunk push; the next one records the lanes landed
+        # with their merges (master-ci's revert finds them), not "already on master" nor batched again.
+        self.set_evict(True)
+        for lane in ("a", "b"):
+            self.commit(lane, f"{lane}.txt", "x")
+            self.add(lane)
+
+        class Stopped(Exception):
+            pass
+
+        def stop():
+            raise Stopped()
+
+        self.steps.kick_master_ci = stop
+        with self.assertRaises(Stopped):
+            self.run_queue(once=True)
+        self.assertEqual(self.lanes("train"), ["a", "b"])
+        del self.steps.kick_master_ci
+        self.steps.calls.clear()
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a", "b"])
+        self.assertNotIn("bootstrap", self.steps.calls)  # no batch gate again
+        merges = git(self.main, "rev-list", "--first-parent", "--merges", "origin/master").split()
+        for entry in qr.entries("landed"):
+            with open(entry.path, encoding="utf-8") as f:
+                self.assertIn(json.load(f)["merge"], merges)
+
+    def test_a_stale_listing_does_not_release_a_lane_held_again_at_its_new_tip(self):
+        # QueueLife_release-listed.cfg: two release_moved callers list the held lane; one releases it, the batch holds
+        # it again at the new tip, and the other's stale Entry must not release it a second time.
+        self.commit("a", "a.txt", "x")
+        self.add("a")
+        qr.hold_for_author(qr.pending()[0], "CONFLICT", "x", self.worktree, tip=git(self.main, "rev-parse", "origin/a"))
+        stale = qr.needing_author()
+        self.commit("a", "a2.txt", "x", branch_from="origin/a")
+        qr.fetch_or_log(self.worktree)
+        qr.release_moved(self.worktree)
+        self.assertEqual(self.lanes("pending"), ["a"])
+        qr.hold_for_author(qr.pending()[0], "CONFLICT", "x", self.worktree, tip=git(self.main, "rev-parse", "origin/a"))
+        with mock.patch.object(qr, "needing_author", lambda: stale):
+            qr.release_moved(self.worktree)
+        self.assertEqual(self.lanes("needs-author"), ["a"])
+
     def test_a_red_train_waits_with_no_deadline_and_lands_nothing(self):
         self.commit("a", "lint-bad", "x")
         self.add("a")
@@ -1241,6 +1306,18 @@ class EvictionLogsTest(unittest.TestCase):
         self.assertEqual(qr.failure_lines(out, 2), "/q/x test std.fiber: no result in 3600 s")
         self.assertTrue(qr.policy.is_infra(out))
 
+    def test_a_passing_test_whose_name_says_error_is_not_the_evidence(self):
+        # fix-perf-3, 2026-12-06: the summary was five `... ok` lines that contain "error".
+        out = ('test std.wire: "a negative signed size is an error, not a huge size" ... ok\n'
+               'test push_hub: "a hub error composes" ... ok\n'
+               "FAIL run/sql_sqlite_functions.charmi: 8 functions not in the table\n"
+               'test std.rpc: "surfaces a read error" ... ok\n'
+               "corpus + unit (quick)    FAIL    1358\n")
+        got = qr.failure_lines(out)
+        self.assertNotIn("... ok", got)
+        self.assertEqual(got, "FAIL run/sql_sqlite_functions.charmi: 8 functions not in the table | "
+                              "corpus + unit (quick)    FAIL    1358")
+
     def test_failure_lines_lead_with_the_first_failing_test_and_name_a_kill(self):
         noise = "".join(f"FAIL     t{i}\n" for i in range(8))
         out = ("    FAIL: test_x (m.C.test_x)\n    Traceback (most recent call last):\n    AssertionError: -9 != 0 : \n"
@@ -1365,6 +1442,16 @@ class SpotResumeTest(unittest.TestCase):
             self.assertEqual(qr.spot_progress(path, "t1"), ["a"])
             self.assertEqual(qr.spot_progress(path, "t2"), [])
             self.assertEqual(qr.spot_progress(path, ""), [])
+
+    def test_progress_carries_over_to_the_batch_less_an_evicted_lane(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "p.json")
+            qr.write_json(path, {"tree": "t1", "base": "m", "lanes": ["a1", "b1", "c1"], "done": ["x"]})
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "c1"]), ["x"])  # b evicted
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "d1"]), [])  # a lane joined
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "b2"]), [])  # b moved
+            self.assertEqual(qr.spot_progress(path, "t2", "m2", ["a1"]), [])  # the trunk moved
+            self.assertEqual(qr.spot_progress(path, "t2", "m", []), [])
 
     def test_a_timeout_names_the_command_still_running(self):
         proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
@@ -1620,6 +1707,13 @@ class SmokeRoutingTests(unittest.TestCase):
     def test_everything_local_when_machost_is_down_or_no_tests(self) -> None:
         self.assertEqual(qr.smoke_plan("std.json", False), (False, "std.json"))
         self.assertEqual(qr.smoke_plan("  ", True), (False, "  "))
+
+
+class FormattableTests(unittest.TestCase):
+    def test_only_the_trees_preflight_formats(self) -> None:
+        paths = ["std/json.charmi", "charmc/src/cli.charmi", "editors/vscode/test/grammar/spec/3.5-interfaces.charmi",
+                 "std/README.md", "stdx/a.charmi"]
+        self.assertEqual(qr.formattable(paths), ["std/json.charmi", "charmc/src/cli.charmi"])
 
 
 if __name__ == "__main__":
@@ -2007,7 +2101,8 @@ class RegenInALaneTest(unittest.TestCase):
             repo = os.path.join(tmp, "repo")
             os.makedirs(os.path.join(repo, "tools"))
             shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
-            shutil.copy(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(repo, "tools", "TRUNK"))
+            for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # decisions.py commits through tools/vcs.py
+                shutil.copy(os.path.join(ROOT, "tools", name), os.path.join(repo, "tools", name))
             os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
             files = [("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"), ("a.txt", "a\n")]
             if notes:
@@ -2482,6 +2577,30 @@ class FastPathTest(QueueRepo, unittest.TestCase):
         self.assertIn(" RECLASSIFIED g gated ", self.events())
         self.assertEqual(qr.pending()[0].lane_path, qr.GATED)
 
+    def test_a_restart_between_the_fast_push_and_the_record_keeps_the_merge(self):
+        # QueueLife_crash-record.cfg on the fast path: the merge is recorded, not "already on master"
+        self.commit("f", "docs.txt", "docs\n")
+        self.add("f")
+
+        class Stopped(Exception):
+            pass
+
+        real_git = fast_lane.git
+
+        def git_stopping_after_the_trunk_push(worktree, *argv):
+            done = real_git(worktree, *argv)
+            if argv[:1] == ("push",) and argv[-1] == f"HEAD:{qr.TRUNK}":
+                raise Stopped()
+            return done
+
+        with mock.patch.object(fast_lane, "git", git_stopping_after_the_trunk_push), self.assertRaises(Stopped):
+            self.run_queue(once=True)
+        self.assertEqual(self.lanes("pending"), ["f"])
+        self.run_queue(once=True)
+        merge = git(self.main, "rev-parse", "origin/master")
+        self.assertIn(f" LANDED f at {merge[:9]} (pushed before a restart)", self.events())
+        self.assertIsNotNone(fast_lane.landed_by_merge(self.worktree, merge))
+
 
 class GatedBatchTest(QueueRepo, unittest.TestCase):
     """The gated path with the hybrid model's rules: clashing lanes wait for the next batch, a lane that conflicts
@@ -2817,3 +2936,38 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
         self.run_queue(once=True)
         self.assertNotIn("AUTOFMT", self.events())
         self.assertNotIn("fmt", self.steps.calls)
+
+
+class IsolatedEnvTests(unittest.TestCase):
+    """A stage sees only its worktree's artifacts: no inherited CHARMC, and the worktree's vendored view."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        os.makedirs(os.path.join(self.d, "tools"))
+
+    def env(self, script: str | None):
+        if script is not None:
+            with open(os.path.join(self.d, "tools", "vendored_view.py"), "w", encoding="utf-8") as f:
+                f.write(script)
+        with mock.patch.dict(os.environ, {"CHARMC": "/other/tree/charmc", "CHARMI_LLVM_LIBC_CACHE": "/stale/view"}):
+            return qr.Steps(self.d).isolated_env()
+
+    def test_a_tree_without_the_view_still_drops_another_trees_compiler(self):
+        env = self.env(None)
+        self.assertNotIn("CHARMC", env)
+        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
+
+    def test_the_view_script_names_the_cache_variables(self):
+        script = ("import sys\nprint('CHARMI_LLVM_LIBC_CACHE=' + sys.argv[1])\n"
+                  "print('CHARMI_VENDORED_SHARED_CACHE=/shared')\n")
+        env = self.env(script)
+        self.assertEqual(env["CHARMI_LLVM_LIBC_CACHE"], os.path.join(self.d, "build", qr.VENDORED_VIEW_DIR))
+        self.assertEqual(env["CHARMI_VENDORED_SHARED_CACHE"], "/shared")
+        self.assertNotIn("CHARMC", env)
+
+    def test_a_failing_view_script_is_noted_and_the_stage_runs_without_it(self):
+        with mock.patch.object(qr, "log") as log:
+            env = self.env("raise SystemExit('boom')\n")
+        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
+        self.assertIn("vendored view", log.call_args[0][0])

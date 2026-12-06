@@ -124,17 +124,17 @@ class PassTests(unittest.TestCase):
 
     def test_install_skipped_when_checkout_dirty(self):
         self.world.when("diff --name-only", out="std/a.charmi\n")
-        self.world.when("rev-parse --abbrev-ref", out=ap.TRUNK + "\n")
-        self.world.when("status --porcelain", out=" M foo\n")
+        self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
+        self.world.when(f"{self.main} blocking-changes", out="foo\n")
         state = {"installed": "a" * 40}
         ap.install_pass(self.env, state)
         self.assertIn("SKIPPED install", self.log_text())
-        self.assertFalse(self.world.ran("pull --ff-only"))
+        self.assertFalse(self.world.ran("fast-forward"))
         self.assertEqual(state["installed"], "a" * 40)
 
     def test_install_ok_records_sha(self):
         self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
-        self.world.when("rev-parse --abbrev-ref", out=ap.TRUNK + "\n")
+        self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
         self.world.when("smoke ok", 0, "smoke ok")
         self.world.when("try run", 0, "smoke ok\n")
         state = {"installed": "a" * 40}
@@ -145,7 +145,7 @@ class PassTests(unittest.TestCase):
 
     def test_failed_smoke_restores_previous_compiler(self):
         self.world.when("diff --name-only", out="std/a.charmi\n")
-        self.world.when("rev-parse --abbrev-ref", out=ap.TRUNK + "\n")
+        self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
         self.world.when("./x bootstrap", 0, "")
 
         def bootstrap_replaces(cmd, cwd, timeout, stdin=""):
@@ -166,7 +166,7 @@ class PassTests(unittest.TestCase):
         self.world.when("diff --name-only", out="docs/a.md\n")
         state = {"installed": "a" * 40}
         ap.install_pass(self.env, state)
-        self.assertFalse(self.world.ran("pull"))
+        self.assertFalse(self.world.ran("fast-forward"))
         self.assertEqual(state["installed"], self.trunk)
 
     def test_seed_pass_never_pushes_the_trunk_and_queues_priority(self):

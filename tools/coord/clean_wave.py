@@ -29,6 +29,7 @@ import time
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK  # noqa: E402
+import vcs  # noqa: E402  (tools/vcs.py: git or jj; `git cherry` and friends are read-only plumbing under it)
 if COORD_DIR not in sys.path:
     sys.path.insert(0, COORD_DIR)
 import worktrees  # noqa: E402  (shared worktree state and removal, also `./x worktrees`)
@@ -41,7 +42,7 @@ SNAPSHOT_GRACE_HOURS = 1.0  # charmi-wip-snapshot writes every 10 minutes while 
 
 
 def _git(root: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=check)
+    return vcs.git(root, *args, check=check)
 
 
 def is_merged_into(root: str, target_sha: str, branch_sha: str) -> tuple[bool, str]:
@@ -173,11 +174,11 @@ def delete_remote_branches(root: str, remote: str, names: list[str]) -> tuple[li
     failed: list[tuple[str, str]] = []
     for i in range(0, len(names), PUSH_BATCH):
         batch = names[i:i + PUSH_BATCH]
-        if _git(root, "push", remote, "--delete", *batch, check=False).returncode == 0:
+        if vcs.push_delete(batch, root, remote).returncode == 0:
             deleted += batch
             continue
         for name in batch:
-            p = _git(root, "push", remote, "--delete", name, check=False)
+            p = vcs.push_delete([name], root, remote)
             if p.returncode == 0:
                 deleted.append(name)
             else:
@@ -239,7 +240,7 @@ def execute_cleanup(
     grace_hours: float = SNAPSHOT_GRACE_HOURS,
 ) -> dict:
     if remote and not dry_run:
-        _git(root, "fetch", "-q", "--prune", remote, check=False)
+        vcs.fetch(root, remote, prune=True)
     target_sha = _git(root, "rev-parse", "--verify", f"{target_ref}^{{commit}}").stdout.strip()
     to_delete, to_keep = plan_cleanup(root, target_ref=target_ref, remote=remote, only_names=only_names,
                                        grace_hours=grace_hours)
@@ -264,7 +265,7 @@ def execute_cleanup(
                 _git(root, "update-ref", "-d", f"refs/wip/{lane}-head", check=False)
                 _git(root, "update-ref", "-d", f"refs/wip/{lane}-tree", check=False)
             if local_branch_is_redundant(root, target_sha, name):
-                _git(root, "branch", "-D", name, check=False)
+                vcs.branch_delete(name, root, force=True)
             elif _git(root, "rev-parse", "-q", "--verify", f"refs/heads/{name}", check=False).returncode == 0:
                 kept_local.append(name)
 
@@ -301,8 +302,10 @@ def main(argv: list[str]) -> int:
 
     root = args.root
     if not root:
-        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-        root = p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else DEFAULT_ROOT
+        try:
+            root = vcs.root()
+        except vcs.VcsError:
+            root = DEFAULT_ROOT
 
     res = execute_cleanup(
         root,

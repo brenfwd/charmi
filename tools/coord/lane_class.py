@@ -22,6 +22,7 @@ COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import affected`
 import affected  # noqa: E402
 import queue_stats  # noqa: E402
+import vcs  # noqa: E402  (tools/vcs.py)
 
 FAST = "fast"
 OPTIMISTIC = "optimistic"
@@ -70,15 +71,15 @@ SMALL_LINES = 60  # ... with at most this many lines added and removed in them t
 
 
 def git(root: str, *argv: str, stdin: str | None = None) -> str:
-    return subprocess.run(["git", *argv], cwd=root, input=stdin, capture_output=True, text=True,
-                          check=False).stdout
+    """Read-only plumbing through tools/vcs.py (a jj workspace reads the shared .git)."""
+    return vcs.git(root, *argv, input=stdin).stdout
 
 
 def files_at(root: str, rev: str, paths: list[str]) -> dict[str, str]:
     """`path -> text` of `paths` at `rev`, read with one `git cat-file --batch`."""
     if not paths:
         return {}
-    done = subprocess.run(["git", "cat-file", "--batch"], cwd=root, capture_output=True, check=False,
+    done = subprocess.run(["git", f"--git-dir={vcs.git_dir(root)}", "cat-file", "--batch"], cwd=root, capture_output=True, check=False,
                           input="".join(f"{rev}:{p}\n" for p in paths).encode())
     out, texts, at = done.stdout, {}, 0
     for path in paths:

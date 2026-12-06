@@ -51,7 +51,23 @@
   enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
   `ScopedHandle(R)` keeps those borrows alive until `join`.  Join every
   handle, then `s.close()`.
+* `thread.Pool.init(alloc)` (every core) / `Pool.init_threads(alloc, n)` starts `n - 1` workers once and parks
+  them; `pool.deinit()` joins them (the pool is linear: `defer let pool = ..`).  Its loops (`for_each`,
+  `for_each_mut`, `chunks`, `chunks_mut`, `for_each_entry_mut`, `map`, `parallel_for`) and
+  `pool.scope(fn |..| (s) { s.spawn(..) })` / `pool.try_scope(E, ..)` hand tasks to the parked workers and wait
+  for them, starting no thread: a 20 Hz tick that fans out every phase pays no thread creation.  `s` is a `Group`,
+  so cancellation and borrowing are `thread.scope`'s; a task may spawn into its scope or open a nested one, and a
+  waiting scope runs queued tasks itself.  A `spawn_sized` task bigger than `GROUP_STACK` gets its own thread.
+  `pool.threads_started()` counts the threads the pool created.  The one-call forms (`thread.par_map`, ...) make a
+  pool per call; keep a `Pool` for repeated work.  Protocol: specs/tla/sync/PoolScope.tla.
 * `thread.available_parallelism()` and `thread.yield_now()`.
+* Collections and threads: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue` are `Send` / `Sync` exactly when
+  their elements (and keys) are, so a pool task may capture `&m` of a shared map.  Disjoint mutable parts:
+  `pool.for_each_entry_mut(&mut m, fn (k, v) { .. })` (each entry's value to one task; keys and shape fixed),
+  `pool.chunks_mut(xs, size, fn (chunk) { .. })`, `list.split_at_mut(i)` and `mem.split_at_mut(xs, i)`
+  (`?([]mut T, []mut T)`, None past the end); one-call forms `thread.par_chunks_mut`, `thread.par_for_each_entry_mut`.
+  A pool closure may not keep a parameter past the call: a `&mut` capture, or a captured lock or channel holding
+  borrows, is C0005.  A collection's `Allocator` crosses threads by its loan (see decisions sync-collections).
 * `Mutex(T)` and `RwLock(T)` are disposable when `T` is (`DISPOSABLE = true`) or has a `deinit(self: Self) void`
   and no `DISPOSABLE`: `deinit` releases the value, so a struct holding one gets the derived `deinit` (spec 4.9).
   An explicit `DISPOSABLE = false` in `T` still refuses; take the value with `into_inner()`.
