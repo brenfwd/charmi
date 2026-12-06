@@ -92,6 +92,14 @@ Done == /\ pcF = "done" /\ sent /\ io /\ (pcT = "done" \/ (pcT = "blocked" /\ q 
 Next == FStart \/ FResume \/ TRecv \/ Send \/ Write \/ IoWake \/ Done
 Spec == Init /\ [][Next]_vars
 
+\* Liveness (the _deep model): the environment sends and writes; every actor is weakly fair.
+\* The select always returns, and the thread never waits for ever beside a value.
+LiveSpec == Spec /\ WF_vars(FStart) /\ WF_vars(FResume) /\ WF_vars(TRecv) /\ WF_vars(Send)
+            /\ WF_vars(Write) /\ WF_vars(IoWake)
+SelectReturns == <>(pcF = "done")
+ValueTaken == <>[](sent => (q = 0 \/ pcT = "done"))
+ThreadSettles == <>[](pcT = "done" \/ (pcT = "blocked" /\ q = 0))
+
 \* The one value is taken once.
 NoDuplicate == ~(gotF /\ gotT) /\ (q > 0 => ~gotF /\ ~gotT)
 =============================================================================
