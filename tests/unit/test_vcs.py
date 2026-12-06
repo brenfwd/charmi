@@ -157,15 +157,75 @@ class Cases:
         if self.MODE == "jj":
             self.assertEqual(vcs.head(self.main), main_head)
 
-    def test_merge_conflict_raises(self) -> None:
+    def two_lanes_editing_a(self) -> tuple[str, str]:
         path = self.lane()
         write(path, "a.txt", "lane\n")
         vcs.commit("lane edits a", cwd=path)
         other = self.lane("other")
         write(other, "a.txt", "other\n")
         vcs.commit("other edits a", cwd=other)
-        with self.assertRaises(vcs.VcsError):
-            vcs.merge("lane", "other", "Merge other", self.main)
+        return path, other
+
+    def test_merge_conflict(self) -> None:
+        self.two_lanes_editing_a()
+        if self.MODE == "git":
+            with self.assertRaises(vcs.VcsError):
+                vcs.merge("lane", "other", "Merge other", self.main)
+            self.assertEqual(vcs.conflicts(cwd=self.main), [])
+            return
+        sha = vcs.merge("lane", "other", "Merge other", self.main, set_branch="lane")  # kept, not aborted
+        self.assertEqual(vcs.conflicts(cwd=self.main), [sha])
+        self.assertEqual(vcs.rev("lane", self.main), sha)
+
+    def test_rebase(self) -> None:
+        path, other = self.two_lanes_editing_a()
+        write(other, "b.txt", "b\n")
+        vcs.commit("other adds b", cwd=other)
+        first = vcs.rev("HEAD^", other)
+        if self.MODE == "git":  # a conflict aborts and leaves the branch alone
+            tip = vcs.head(other)
+            self.assertFalse(vcs.rebase(first, "lane", other))
+            self.assertEqual(vcs.head(other), tip)
+            self.assertTrue(vcs.rebase(vcs.head(other), self.trunk, other))
+            return
+        self.assertTrue(vcs.rebase(first, "lane", other))  # always succeeds; the conflict is recorded
+        self.assertTrue(vcs.conflicts(cwd=other))
+        self.assertTrue(vcs.is_ancestor("lane", "other", other))
+
+    def test_intent_described_first(self) -> None:
+        path = os.path.join(self.tmp, "ws")
+        vcs.worktree_add(path, "ws", self.trunk, self.main, intent="feat: the lane's intent")
+        if self.MODE == "jj":
+            self.assertEqual(self.sh(path, "jj", "log", "--no-graph", "-r", "@", "-T", "description").strip(),
+                             "feat: the lane's intent")
+        self.assertEqual(vcs.head(path) if self.MODE == "git" else vcs.rev("ws", path), self.base)
+
+    def test_undo_and_op_log(self) -> None:
+        path = self.lane()
+        self.assertTrue(vcs.op_log(path))
+        if self.MODE == "git":
+            with self.assertRaises(vcs.VcsError):
+                vcs.undo(path)
+            return
+        before = vcs.rev("lane", path)
+        vcs.branch_delete("lane", path, force=True)
+        self.assertFalse(vcs.has_branch("lane", path))
+        vcs.undo(path)
+        self.assertEqual(vcs.rev("lane", path), before)
+
+    def test_fast_forward_carries_work_in_jj(self) -> None:
+        path = self.lane()
+        write(self.main, "wip.txt", "w\n")
+        write(self.main, "a.txt", "edited\n")
+        if self.MODE == "git":
+            self.assertEqual(vcs.blocking_changes(self.main), ["a.txt"])
+            return
+        self.assertEqual(vcs.blocking_changes(self.main), [])
+        self.assertTrue(vcs.fast_forward(vcs.head(path), self.main))
+        self.assertEqual(vcs.rev(self.trunk, self.main), vcs.head(path))
+        self.assertTrue(os.path.exists(os.path.join(self.main, "lane.txt")))
+        with open(os.path.join(self.main, "a.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "edited\n")  # the working-copy change came along
 
     def test_fast_forward(self) -> None:
         path = self.lane()

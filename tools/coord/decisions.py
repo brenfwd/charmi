@@ -21,6 +21,8 @@ import sys
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
+sys.path.insert(0, os.path.dirname(COORD_DIR))
+import vcs  # noqa: E402  (tools/vcs.py: git or jj checkouts)
 DECISION_ID_RE = re.compile(r"\bD-(\d{3,5})\b")
 PLACEHOLDER_RE = re.compile(r"\bD-(?:XXXX|TBD)\b")
 
@@ -121,14 +123,14 @@ def assign_unassigned(root: str, commit: bool = False) -> list[tuple[str, list[s
             if os.path.exists(path):
                 os.unlink(path)
 
-    if assigned and os.path.exists(os.path.join(root, ".git")):
-        subprocess.run(["git", "add", "--", "docs/decisions.md"], cwd=root, check=False)
-        udir = os.path.join(root, "docs", "decisions", "unassigned")
-        if os.path.exists(udir) or True:
-            subprocess.run(["git", "add", "-A", "--", "docs/decisions/unassigned"], cwd=root, check=False)
+    in_repo = os.path.exists(os.path.join(root, ".git")) or os.path.exists(os.path.join(root, ".jj"))
+    if assigned and in_repo:
+        paths = ["docs/decisions.md", "docs/decisions/unassigned"]
         if commit:
             summary = ", ".join(i for _, ids in assigned for i in ids) or "decisions"
-            subprocess.run(["git", "commit", "-qm", f"docs: assign {summary} in docs/decisions.md"], cwd=root, check=True)
+            vcs.commit(f"docs: assign {summary} in docs/decisions.md", paths, root)
+        elif vcs.kind(root) == "git":  # staged for the caller's commit (jj has no index)
+            vcs.git(root, "add", "-A", "--", *paths)
     return assigned
 
 
@@ -149,8 +151,10 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     root = args.root
     if not root:
-        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-        root = p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else DEFAULT_ROOT
+        try:
+            root = vcs.root()
+        except vcs.VcsError:
+            root = DEFAULT_ROOT
 
     if args.cmd == "next-id":
         nxt = highest_decision_id(os.path.join(root, "docs", "decisions.md")) + 1
