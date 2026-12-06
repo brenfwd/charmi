@@ -16,7 +16,7 @@ from xcli import __main__ as xmain  # noqa: E402
 from xcli import coord  # noqa: E402
 from xcli import registry  # noqa: E402
 
-NEEDS_SLICE = {"check", "dev", "fmt", "test", "preflight", "regen", "run", "seed-step", "bootstrap", "sig", "hover", "def", "py"}
+NEEDS_SLICE = {"check", "dev", "fmt", "test", "preflight", "regen", "run", "seed-step", "bootstrap", "sig", "hover", "def", "py", "tla"}
 NOT_IN_SLICE = {"gate", "land", "queue"}  # they open two 8G scopes themselves
 
 
