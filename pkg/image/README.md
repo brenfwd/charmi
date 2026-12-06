@@ -9,8 +9,8 @@ vision pipeline needs, and JPEG / PNG decoding.  Add it with `charmi add image` 
 | `image.geometry` | `to_gray`, `to_rgb`, `to_float`, `to_bytes`; bilinear `sample` with `Edge` modes; `remap` (dense backward map), `remap_mesh` (coarse grid of source points); `Homography.from_points`, `warp_perspective`; `resize` (`Interp.Bilinear`, `Interp.Area`) |
 | `image.filter` | separable `gaussian_blur`, `sobel`, `gradient_magnitude` |
 | `image.binary` | `threshold_sauvola` (integral images), `otsu_level` / `threshold_otsu`, `invert`, `connected_components` (labels plus bbox, area and centroid per component) |
-| `image.codec` | `decode` (sniffs JPEG / PNG, applies EXIF orientation), `exif_orientation`, `orient` |
-| `image.jpeg`, `image.png` | `decode_jpeg`, `encode_jpeg` (libjpeg-turbo, vendored and linked statically); `decode_png` (in Charmi, over std.compress) |
+| `image.codec` | `decode` (sniffs JPEG / PNG, applies EXIF orientation), `decode_with` (`DecodeOptions`: gray, and a minimum size a JPEG is DCT-scaled down to while decoding), `exif_orientation`, `orient` |
+| `image.jpeg`, `image.png` | `decode_jpeg`, `decode_jpeg_with`, `encode_jpeg` (libjpeg-turbo, vendored and linked statically); `decode_png` (in Charmi, over std.compress) |
 
 Conventions: pixel centres are at whole coordinates; sides are at most 65535 pixels; a mask is a gray `Image(u8)`
 whose foreground is 255, and the thresholds mark the *dark* side (ink on paper) as foreground.  Most operations
