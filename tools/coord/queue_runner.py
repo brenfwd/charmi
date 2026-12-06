@@ -250,6 +250,7 @@ class Entry:
         self.not_before: float = float(data.get("not_before", 0))  # a requeued lane (infrastructure) is not tried before this time
         self.checked_at: str = data.get("checked_at", "")  # the lane tip that passed the per-lane check (fast_lane.precheck)
         self.revert: str = data.get("revert", "")  # the trunk commit that reverted the lane's last fast landing
+        self.merged_tip: str = data.get("merged_tip", "")  # train: the lane tip the batch merged and tests
         self.ref = f"origin/{self.lane}"
 
     @property
@@ -263,7 +264,10 @@ class Entry:
             pass
         return self.cached_tests
 
-    def move(self, kind: str, **extra) -> None:
+    def move(self, kind: str, **extra) -> bool:
+        """Move the entry's file to state `kind`; False (nothing written) when the file is no longer where this
+        Entry read it: another actor (the fast-lane or precheck thread, the batch, `./x queue rm`) moved it since,
+        and writing the target too would leave the lane in two states (specs/tla/queue/EntryFiles.tla)."""
         target = os.path.join(state(kind), os.path.basename(self.path))
         old = os.path.basename(os.path.dirname(self.path))
         if not policy.legal(old, kind):  # never fatal: the runner outlives a bug in its own bookkeeping
@@ -272,7 +276,10 @@ class Entry:
             try:
                 with open(self.path, encoding="utf-8") as f:
                     data = json.load(f)
-            except (FileNotFoundError, json.JSONDecodeError):  # gone or unreadable while in the train; record it all the same
+            except FileNotFoundError:
+                log(f"NOTE {self.lane}: not moved to {kind}: its entry left {old} meanwhile")
+                return False
+            except json.JSONDecodeError:  # unreadable: record it all the same
                 data = {"lane": self.lane, "tests": self.cached_tests}
             data.update(extra, **({"finished": now()} if kind not in ("train", "pending") else {}))
             write_entry(target, data)
@@ -280,6 +287,7 @@ class Entry:
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(self.path)
         self.path = target
+        return True
 
 
 def entries(kind: str) -> list[Entry]:
@@ -368,11 +376,14 @@ def apply_evictions(worktree: str, train: list[Entry]) -> bool:
     return evicted
 
 
-def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", **extra) -> None:
-    """Move the lane to needs-author, held at its branch's tip until that moves, and log it in the stable form
-    `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator relays to the lane's agent."""
-    tip = rev(worktree or ROOT, entry.ref)
-    entry.move(NEEDS_AUTHOR, reason=kind, held_at=tip, **extra)
+def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", *, tip: str = "", **extra) -> None:
+    """Move the lane to needs-author, held at `tip` (the tip that was checked; default: its branch's tip now) until
+    the branch moves, and log it in the stable form `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator
+    relays to the lane's agent.  A branch that moved during a long check is thus released at once."""
+    in_batch = os.path.basename(os.path.dirname(entry.path)) == "train"
+    tip = tip or (entry.merged_tip if in_batch else "") or rev(worktree or ROOT, entry.ref)
+    if not entry.move(NEEDS_AUTHOR, reason=kind, held_at=tip, **extra):
+        return
     log(f"NEEDS-AUTHOR {entry.lane} {kind} {details} (held at {tip[:9]}: fix, rebase on {ORIGIN_TRUNK} and push; "
         "the lane is pending again once its branch moves)")
 
@@ -597,7 +608,8 @@ def cmd_rm(args: argparse.Namespace) -> int:
     lane = args.lane.removeprefix("origin/")
     for e in pending() + needing_author():
         if e.lane == lane:
-            e.move("removed", reason="removed by hand")
+            if not e.move("removed", reason="removed by hand"):  # the runner took it meanwhile
+                break
             log(f"REMOVED {e.lane}")
             return 0
     if any(e.lane == lane for e in in_train()):
@@ -774,6 +786,14 @@ def cmd_status_page(args: argparse.Namespace) -> int:
 EVICT_POLL_SECONDS = 3.0  # how often a running stage looks for a manual eviction request
 
 
+def running_commands(pid: int, limit: int = 3) -> str:
+    """The newest commands of the session `pid` leads (a stage started its own), so a timeout names the test that was
+    still running: a hang shows one stuck command, load a different one each time."""
+    ps = subprocess.run(["ps", "--sid", str(pid), "-o", "args="], capture_output=True, text=True, check=False)
+    lines = [line.strip()[:200] for line in ps.stdout.splitlines() if line.strip()]
+    return " | ".join(lines[-limit:])
+
+
 def kill_group(proc: subprocess.Popen) -> None:
     """Kill a stage's process group (it started its own session) and reap it."""
     with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -852,8 +872,9 @@ class Steps:
                     kill_group(proc)
                     raise Preempted() from None
                 if time.monotonic() >= deadline:
+                    running = running_commands(proc.pid)
                     kill_group(proc)
-                    ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
+                    ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s; still running: {running}"
                     break
         if write_log:
             self.write_stage_log(stage, ok, out)
@@ -1556,10 +1577,20 @@ def pin_candidate_seed(worktree: str) -> None:
         log(f"PINNED candidate seed {key}")
 
 
+def record_merged_tips(worktree: str, train: list[Entry]) -> None:
+    """Each lane's tip as the batch merges it: a hold is at that tip, so a branch that moves while the batch runs
+    is released (held at the tip of hold time, a push during the run would never count as a move)."""
+    for e in train:
+        e.merged_tip = rev(worktree, e.ref)
+        with contextlib.suppress(FileNotFoundError):
+            update_entry(e.path, merged_tip=e.merged_tip)
+
+
 def merge_train(worktree: str, train: list[Entry], keep_fixes_of: str = "") -> list[str]:
     """Reset to origin/<trunk>, merge every lane of the train and publish the result as origin/integ; the lanes
     that conflict outside the generated files, logged as CONFLICT.  `keep_fixes_of` (the integ of before an
     eviction): a lane that conflicts again gets the resolution a fixer pushed there (2026-11-25: a rebuild lost two)."""
+    record_merged_tips(worktree, train)
     _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])
     if keep_fixes_of:
         for ref, why in list(skipped):
@@ -1599,8 +1630,9 @@ def set_aside_conflict(worktree: str, train: list[Entry], ref: str, why: list[st
 def start_train(worktree: str, train: list[Entry], steps) -> None:
     """Merge every lane of the train onto origin/<trunk> and publish the result as origin/integ.  A lane that
     conflicts outside the generated files is not merged: CONFLICT is logged and the train waits for its fixer."""
-    for e in train:
-        e.move("train")
+    train[:] = [e for e in train if e.move("train")]  # a lane another thread moved meanwhile is not taken
+    if not train:
+        return
     log(f"TRAIN {len(train)} lane(s): {' '.join(e.lane for e in train)}")
     steps.begin()
     if merge_train(worktree, train):
@@ -2205,8 +2237,9 @@ def join_priority(worktree: str, train: list[Entry]) -> bool:
     joining = pending_priority(worktree)
     if not joining:
         return False
-    for e in joining:
-        e.move("train")
+    joining = [e for e in joining if e.move("train")]
+    if not joining:
+        return False
     train.extend(joining)
     log(f"PRIORITY {' '.join(e.lane for e in joining)} join the train: the trunk is red and they may fix it")
     merge_train(worktree, train, keep_fixes_of=rev(worktree, f"origin/{INTEG}"))
@@ -2349,9 +2382,8 @@ def settle_red(worktree: str, steps, train: list[Entry], stage: str, out: str, r
             if failing is None:
                 failing = (kit.items_of(text) or kit.items) if base_red else frozenset()
             unmatched = policy.names_missing_target(text)
-            if (unmatched or not base_red) and not policy.is_infra(text) and stage in trunk_red().get("stages", {}):
-                log(f"TRUNK GREEN {stage}: its red targets {'match no test' if unmatched else 'pass'} on {ORIGIN_TRUNK} now; record dropped")
-                clear_trunk_red(stage)
+            if not policy.is_infra(text):
+                drop_green_items(stage, kit.items - failing)
             return red._replace(base_red=base_red, base_infra=policy.is_infra(text), base_items=failing,
                                 base_unmatched=unmatched)
         found, how = bisect(worktree, steps, train, stage, out, kit, red.base_items)
@@ -2401,6 +2433,26 @@ def clear_trunk_red(stage: str = "") -> None:
     elif known:
         with contextlib.suppress(OSError):
             os.remove(os.path.join(queue_dir(), TRUNK_RED_FILE))
+
+
+def drop_green_items(stage: str, green: frozenset) -> None:
+    """A base probe ran `green` without a failure: they leave `stage`'s trunk-red record, and the stage leaves it
+    with its last item.  Only what the probe ran: a candidate that fails a target of its own, green on the base,
+    says nothing of the trunk's other red targets (specs/tla/queue/RedStage.tla, RecordKept: dropping the whole
+    stage on any green probe lost a red the probe never ran)."""
+    items = trunk_red().get("stages", {}).get(stage)
+    if items is None:
+        return
+    left = [item for item in items if item not in green]
+    if len(left) == len(items):
+        return
+    log(f"TRUNK GREEN {stage}: {' '.join(sorted(set(items) - set(left)))[:300]} pass on {ORIGIN_TRUNK} now"
+        + ("" if left else "; record dropped"))
+    if left:
+        known = trunk_red()
+        write_entry(os.path.join(queue_dir(), TRUNK_RED_FILE), {**known, "stages": {**known["stages"], stage: left}})
+    else:
+        clear_trunk_red(stage)
 
 
 def stage_after(stage: str) -> str:
@@ -2689,13 +2741,14 @@ def premerge_check(worktree: str, e: Entry) -> bool:
     """Test-merge a pending lane with origin/<trunk> before it is picked (git merge-tree, no worktree).  A lane
     that conflicts goes to needs-author now (False) so the batch fills with lanes that merge; clashes the train
     settles itself (generated files, logs, decision drafts) are logged AUTO-RESOLVED."""
+    tip = rev(worktree, e.ref)
     try:
         files = merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, e.ref)
         auto = merge_queue.auto_resolved_files(worktree, ORIGIN_TRUNK, e.ref)
     except (OSError, subprocess.SubprocessError):
         return True
     if files:
-        hold_for_author(e, "CONFLICT", f"with {ORIGIN_TRUNK}: {', '.join(files)[:300]}", worktree)
+        hold_for_author(e, "CONFLICT", f"with {ORIGIN_TRUNK}: {', '.join(files)[:300]}", worktree, tip=tip)
         return False
     if auto:
         log(f"AUTO-RESOLVED {e.lane} {', '.join(auto)[:300]}")
@@ -2720,6 +2773,8 @@ def next_train(worktree: str, steps) -> list[Entry]:
         return train
     waiting = []
     for e in pending():
+        if e.lane_path in LANDS_ALONE:  # the fast path's (fast_lane.land records its landing with the merge)
+            continue
         if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
             e.move("landed", commit="already on master")  # landed some other way since it was queued
             log(f"LANDED {e.lane} (already on master)")

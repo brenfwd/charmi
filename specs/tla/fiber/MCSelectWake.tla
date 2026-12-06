@@ -1,0 +1,3 @@
+---- MODULE MCSelectWake ----
+EXTENDS SelectWake
+====

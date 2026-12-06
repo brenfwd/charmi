@@ -10,8 +10,9 @@ Invariants this module holds by construction:
 2. A lane is blamed (EVICT, HOLD) only after the failing items were run on the base alone (`base_red is not None`):
    what is red on the base is never a lane's.  A base that is red the same way waives the stage (WAIVE): a red
    trunk blocks neither its fix nor the lanes behind it.
-3. Infrastructure (a timeout, a kill, a compiler that did not build) is never a lane's failure until the same
-   stage passes on the base alone in the same conditions.
+3. Infrastructure (a timeout, a kill, a compiler that did not build) is never a lane's failure until its failing
+   items ran on the base alone without an infrastructure failure, and the candidate fails one the base does not
+   (or one the base does not have).  specs/tla/queue/RedStage.tla checks 2 and 3 against `decide`.
 4. A candidate of several lanes whose red is not pinned on one of them is split (each lane rides alone, where 2
    decides): one broken lane costs the others one batch, never a wait.
 """
