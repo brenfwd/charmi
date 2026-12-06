@@ -119,7 +119,7 @@ L0202 (now L0002).  This is exactly the machinery decisions.md:9993-10020 alread
     ...
     buf.deinit()
     c.disconnect()
-    Ok({})
+    Ok()
 
 // after
     var c = BotConn.connect(n, opts.addr, alloc)?

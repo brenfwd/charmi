@@ -10,7 +10,7 @@ pub fn main(env: Env) !void {
     errdefer env.finish()          // runs only if `run(&env)?` fails
     run(&env)?
     env.finish()
-    Ok({})
+    Ok()
 }
 
 fn run(env: &Env) !void {
@@ -18,7 +18,7 @@ fn run(env: &Env) !void {
     errdefer lines.deinit()
     read_lines(env, &mut lines)?   // an error frees the list
     lines.deinit()
-    Ok({})
+    Ok()
 }
 
 fn write_notes(fs: &fs.Fs, path: []u8) IoError!void {

@@ -41,8 +41,7 @@ fn port(s: []u8) !u16 {  // `!T`: the error set is inferred (`port.Error`)
     Ok(p)
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     defer var xs = List(u8).init(env.allocator())
     var out = env.stdout()
     let results = [step(3, &mut xs), step(0, &mut xs), step(12, &mut xs)]

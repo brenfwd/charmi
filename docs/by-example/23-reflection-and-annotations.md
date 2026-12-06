@@ -46,8 +46,7 @@ fn show(comptime T: type, x: &T, out: &mut io.Stdout) io.IoError!void {
     Ok()
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let u = User { id: 7, name: "ada", password: "hunter2", admin: true }
     show(User, &u, &mut out)?
