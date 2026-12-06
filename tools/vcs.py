@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""One VCS helper for every Charmi script: the same calls work in a git checkout and in a jj (Jujutsu) checkout.
+
+Detection: jj when the checkout root (the nearest directory with `.jj/` or `.git`) has `.jj/` and `jj` is on PATH,
+else git.  `CHARMI_VCS=git|jj` overrides it.  A jj repository must be colocated (`jj git init --colocate`): the
+`.git` directory stays, so read-only git plumbing (`merge-base`, `cherry`, `cat-file`, `merge-tree`, `rev-list`,
+`for-each-ref`, `log`, `diff A B`) keeps working through `git()`, which in a jj workspace (no `.git` of its own)
+runs against the main checkout's git directory with no work tree.  Mutations of a jj working copy (commit, a
+branch move, a workspace, a fast-forward) go through jj, never `git commit|checkout|reset|merge` there.
+
+Scratch worktrees a tool owns outright (the queue runner's integration worktree, master-ci's, seed_step's) are
+plain git worktrees in both modes (`git_worktree_add`): nobody edits them, jj never sees their working copy, and
+their merges, resets and reverts stay git plumbing, so their behaviour is identical in either mode.
+
+jj facts relied on: a colocated git HEAD is detached; bookmarks never advance by themselves (`commit` moves the
+workspace's bookmark); jj runs no git hooks, so `commit` and `merge` check the message themselves (no
+`Claude-Session:` trailer, tools/session_trailer.py); jj imports git refs moved by `git fetch`/`git push` on its
+next command.  Read-only jj queries use --ignore-working-copy (no snapshot).
+
+Python: `import vcs` (tools/ on sys.path).  Shell: `. tools/coord/vcs.sh` for the `vcs` function, or
+`python3 tools/vcs.py OP [ARGS] [-C DIR]` (`vcs.py help` lists the operations).  Standard library only.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from session_trailer import TRAILER_RE  # noqa: E402
+
+KINDS = ("git", "jj")
+BRANCH_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")  # one plain branch: no refspec, glob, option or `--all`
+HEAD_REF = re.compile(r"^HEAD(?=$|[\^~:@])")  # `HEAD`, `HEAD^`, `HEAD~2`, `HEAD:path`
+
+
+class VcsError(RuntimeError):
+    """A VCS operation failed; the message carries the tool's stderr."""
+
+
+def _run(argv: list[str], cwd: str | None = None, check: bool = True, input: str | None = None,
+         timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, input=input, timeout=timeout)
+    if check and done.returncode != 0:
+        raise VcsError(f"{' '.join(argv[:4])}...: {done.stderr.strip() or done.stdout.strip()}")
+    return done
+
+
+def _jj(cwd: str, *argv: str, check: bool = True, read_only: bool = False) -> subprocess.CompletedProcess[str]:
+    flags = ["--ignore-working-copy"] if read_only else []
+    return _run(["jj", "-R", root(cwd), "--no-pager", "--color=never", *flags, *argv], cwd=cwd, check=check)
+
+
+def _find_root(cwd: str) -> str:
+    d = os.path.realpath(cwd)
+    while True:
+        if os.path.exists(os.path.join(d, ".jj")) or os.path.exists(os.path.join(d, ".git")):
+            return d
+        if d == os.path.dirname(d):
+            raise VcsError(f"not inside a repository: {cwd}")
+        d = os.path.dirname(d)
+
+
+def _jj_root(cwd: str) -> str | None:
+    d = os.path.realpath(cwd)
+    while True:
+        if os.path.isdir(os.path.join(d, ".jj")):
+            return d
+        if d == os.path.dirname(d):
+            return None
+        d = os.path.dirname(d)
+
+
+def kind(cwd: str = ".") -> str:
+    """`git` or `jj` for the checkout holding `cwd`."""
+    forced = os.environ.get("CHARMI_VCS", "")
+    if forced:
+        if forced not in KINDS:
+            raise VcsError(f"CHARMI_VCS must be git or jj, not {forced!r}")
+        return forced
+    top = _find_root(cwd)
+    return "jj" if os.path.isdir(os.path.join(top, ".jj")) and shutil.which("jj") else "git"
+
+
+def root(cwd: str = ".") -> str:
+    """The top of the checkout (worktree or workspace) holding `cwd`."""
+    if kind(cwd) == "jj":
+        top = _jj_root(cwd)
+        if top is None:
+            raise VcsError(f"CHARMI_VCS=jj but no .jj/ above {cwd}")
+        return top
+    return _run(["git", "-C", cwd, "rev-parse", "--show-toplevel"]).stdout.strip()
+
+
+def main_checkout(cwd: str = ".") -> str:
+    """The main checkout (the one holding the repository) of the worktree or workspace at `cwd`."""
+    if kind(cwd) == "jj":
+        top = root(cwd)
+        repo = os.path.join(top, ".jj", "repo")
+        if os.path.isdir(repo):
+            return top
+        with open(repo, encoding="utf-8") as f:  # a secondary workspace: .jj/repo is a file naming the repo dir
+            target = f.read().strip()
+        target = target if os.path.isabs(target) else os.path.join(top, ".jj", target)
+        return os.path.realpath(os.path.join(target, "..", ".."))
+    return os.path.dirname(git_dir(cwd))
+
+
+def git_dir(cwd: str = ".") -> str:
+    """The shared git directory (a colocated jj repo's `.git`)."""
+    if kind(cwd) == "jj":
+        d = os.path.join(main_checkout(cwd), ".git")
+        if not os.path.isdir(d):
+            raise VcsError(f"{main_checkout(cwd)} is a jj repo without a colocated .git (jj git init --colocate)")
+        return d
+    return _run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.strip()
+
+
+def _plain_git(cwd: str) -> bool:
+    """Whether `git` runs as usual in `cwd`: git mode, or a directory with its own .git (a colocated main checkout
+    or a tool's git worktree) inside a jj repo."""
+    return kind(cwd) == "git" or os.path.exists(os.path.join(_find_root(cwd), ".git"))
+
+
+def git(cwd: str, *argv: str, check: bool = False, input: str | None = None,
+        timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    """`git ARGV` in `cwd`: exactly that in git mode.  In a jj workspace (no .git of its own) it runs against the
+    shared git directory with no work tree: read-only plumbing only, and `HEAD` there is not the workspace's
+    (use `head()` / `resolve()`)."""
+    if _plain_git(cwd):
+        return _run(["git", *argv], cwd=cwd, check=check, input=input, timeout=timeout)
+    return _run(["git", f"--git-dir={git_dir(cwd)}", *argv], cwd=cwd, check=check, input=input, timeout=timeout)
+
+
+def head(cwd: str = ".") -> str:
+    """The checkout's last commit (git HEAD).  jj: `@` when it has a description, else its parent (the working
+    copy's own changes are not committed yet, as in git)."""
+    if kind(cwd) == "git":
+        return _run(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
+    template = 'if(description, commit_id, parents.map(|c| c.commit_id()).join("\\n")) ++ "\\n"'
+    return _jj(cwd, "log", "--no-graph", "-r", "@", "-T", template, read_only=True).stdout.split()[0]
+
+
+def resolve(ref: str, cwd: str = ".") -> str:
+    """`ref` with a leading `HEAD` replaced by the checkout's head commit (only needed in a jj workspace)."""
+    if kind(cwd) == "jj" and HEAD_REF.match(ref):
+        return head(cwd) + ref[4:]
+    return ref
+
+
+def rev(ref: str, cwd: str = ".") -> str:
+    """The full commit id of `ref` (a sha, branch, `origin/<branch>`, tag, `HEAD`), or "" when it is unknown."""
+    return git(cwd, "rev-parse", "-q", "--verify", f"{resolve(ref, cwd)}^{{commit}}").stdout.strip()
+
+
+def short(ref: str, cwd: str = ".", width: int = 7) -> str:
+    return rev(ref, cwd)[:width]
+
+
+def is_ancestor(a: str, b: str, cwd: str = ".") -> bool:
+    """Whether commit `a` is an ancestor of (or is) `b`."""
+    return git(cwd, "merge-base", "--is-ancestor", resolve(a, cwd), resolve(b, cwd)).returncode == 0
+
+
+def merge_base(a: str, b: str, cwd: str = ".") -> str:
+    return git(cwd, "merge-base", resolve(a, cwd), resolve(b, cwd)).stdout.strip()
+
+
+def changed(base: str, tip: str = "HEAD", cwd: str = ".", since_fork: bool = True) -> list[str]:
+    """Paths `tip` changes: since its fork point from `base` (`base...tip`), or against `base` itself."""
+    spec = f"{resolve(base, cwd)}{'...' if since_fork else '..'}{resolve(tip, cwd)}"
+    done = git(cwd, "diff", "--name-only", spec)
+    if done.returncode != 0:
+        raise VcsError(f"diff {spec}: {done.stderr.strip()}")
+    return done.stdout.split()
+
+
+def show(ref: str, path: str, cwd: str = ".") -> str | None:
+    """The text of `path` at `ref`, or None when it does not exist there."""
+    done = git(cwd, "show", f"{resolve(ref, cwd)}:{path}")
+    return done.stdout if done.returncode == 0 else None
+
+
+def branch(cwd: str = ".") -> str:
+    """The checkout's branch, "" when detached.  jj: the bookmark on the nearest bookmarked ancestor of `@`;
+    when several share that commit, the trunk in the main checkout, another one elsewhere."""
+    if kind(cwd) == "git":
+        return git(cwd, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
+    names = _jj(cwd, "log", "--no-graph", "-r", "heads(::@ & bookmarks())", "-T",
+                'local_bookmarks.map(|b| b.name()).join("\\n") ++ "\\n"', read_only=True).stdout.split()
+    trunks = [n for n in names if n in _trunk_names()]
+    if trunks and root(cwd) == main_checkout(cwd):  # the main checkout sits on the trunk
+        return trunks[0]
+    others = [n for n in names if n not in trunks]
+    return (others or names or [""])[0]
+
+
+def _trunk_names() -> tuple[str, ...]:
+    try:
+        from trunk import TRUNK
+        return (TRUNK,)
+    except (ImportError, OSError):
+        return ()
+
+
+def has_branch(name: str, cwd: str = ".") -> bool:
+    return git(cwd, "rev-parse", "-q", "--verify", f"refs/heads/{name}").returncode == 0
+
+
+def status(cwd: str = ".", untracked: bool = True) -> list[str]:
+    """Dirty paths of the checkout; [] when clean.  jj tracks new files itself, so `untracked=False` still counts
+    them there (only ignored files are left out)."""
+    if kind(cwd) == "jj":
+        return _jj(cwd, "diff", "--name-only").stdout.split()
+    argv = ["status", "--porcelain", *([] if untracked else ["--untracked-files=no"])]
+    return [line[3:] for line in git(cwd, *argv, check=True).stdout.splitlines() if line]
+
+
+def check_message(message: str) -> None:
+    """The commit-msg rules jj cannot run as a hook: no `Claude-Session:` trailer (user rule, 2026-11-23)."""
+    if not message.strip():
+        raise VcsError("empty commit message")
+    if TRAILER_RE.search(message):
+        raise VcsError("commit message carries a Claude-Session trailer; Charmi commits never do")
+
+
+def commit(message: str, paths: list[str] | None = None, cwd: str = ".", tracked_only: bool = False) -> str:
+    """Commit every change (or only `paths`; `tracked_only`: modified tracked files, `git commit -a`) and return
+    the new commit id.  jj: `jj commit` and the workspace's bookmark moves onto the commit."""
+    check_message(message)
+    if kind(cwd) == "git":
+        if tracked_only:
+            git(cwd, "commit", "-q", "-a", "-m", message, check=True)
+        else:
+            git(cwd, "add", "-A", "--", *(paths or ["."]), check=True)
+            git(cwd, "commit", "-q", "-m", message, *(["--", *paths] if paths else []), check=True)
+        return head(cwd)
+    on = branch(cwd)
+    filesets = [f'cwd:"{p}"' for p in paths or []]
+    if not _jj(cwd, "diff", "--name-only", *filesets).stdout.strip():
+        raise VcsError("nothing to commit")
+    _jj(cwd, "commit", "--quiet", "-m", message, *filesets)
+    if on:
+        _jj(cwd, "bookmark", "set", "--quiet", on, "-r", "@-", read_only=True)
+    return _jj(cwd, "log", "--no-graph", "-r", "@-", "-T", "commit_id", read_only=True).stdout.strip()
+
+
+def fetch(cwd: str = ".", remote: str = "origin", *refs: str, prune: bool = False) -> bool:
+    """`git fetch -q REMOTE REFS` (jj imports the moved remote refs on its next command)."""
+    return git(cwd, "fetch", "-q", *(["--prune"] if prune else []), remote, *refs).returncode == 0
+
+
+def push(branch_name: str, src: str | None = None, cwd: str = ".", remote: str = "origin", force: bool = False,
+         upstream: bool = False) -> subprocess.CompletedProcess[str]:
+    """Push ONE branch: `src` (default the branch itself; `HEAD` or a commit is fine) to REMOTE's `branch_name`.
+    Never `--all` or a glob.  jj: the commit is pushed by id with git (its bookmark is untouched)."""
+    if not BRANCH_NAME.match(branch_name):
+        raise VcsError(f"push takes one plain branch name, not {branch_name!r}")
+    flags = ["-q", *(["-f"] if force else []), *(["-u"] if upstream and kind(cwd) == "git" else [])]
+    if src is None and kind(cwd) == "git":
+        return git(cwd, "push", *flags, remote, branch_name)
+    commit_id = rev(src or branch_name, cwd)
+    if not commit_id:
+        raise VcsError(f"push: unknown revision {src or branch_name}")
+    target = branch_name if branch_name.startswith("refs/") else f"refs/heads/{branch_name}"
+    return git(cwd, "push", *flags, remote, f"{commit_id if kind(cwd) == 'jj' else (src or branch_name)}:{target}")
+
+
+def push_delete(names: list[str], cwd: str = ".", remote: str = "origin") -> subprocess.CompletedProcess[str]:
+    """Delete the named remote branches (named one by one, never a pattern)."""
+    bad = [n for n in names if not BRANCH_NAME.match(n)]
+    if bad or not names:
+        raise VcsError(f"push_delete takes plain branch names, not {bad or names!r}")
+    return git(cwd, "push", remote, "--delete", *names)
+
+
+def branch_delete(name: str, cwd: str = ".", force: bool = False) -> bool:
+    """Delete a local branch (`force`: even when unmerged).  jj: the bookmark."""
+    if kind(cwd) == "jj":
+        merged = any(is_ancestor(name, f"origin/{t}", cwd) for t in _trunk_names())
+        if not force and not merged:  # git's -d: merged into the trunk
+            return False
+        return _jj(cwd, "bookmark", "delete", "--quiet", f"exact:{name}", check=False, read_only=True).returncode == 0
+    return git(cwd, "branch", "-q", "-D" if force else "-d", name).returncode == 0
+
+
+def worktree_add(path: str, branch_name: str, base: str = "", cwd: str = ".", detach: bool = False) -> None:
+    """A new checkout at `path` on `branch_name`, created off `base` when missing (`detach`: on `base` with no
+    branch).  jj: a workspace named after the directory."""
+    main = main_checkout(cwd)
+    if kind(cwd) == "git":
+        if detach:
+            git(main, "worktree", "add", "-q", "--detach", path, base, check=True)
+        elif has_branch(branch_name, main):
+            git(main, "worktree", "add", "-q", path, branch_name, check=True)
+        else:
+            git(main, "worktree", "add", "-q", "-b", branch_name, path, base, check=True)
+        return
+    target = rev(base, main) if detach else branch_name
+    if not detach and not has_branch(branch_name, main):
+        _jj(main, "bookmark", "create", "--quiet", branch_name, "-r", rev(base, main), read_only=True)
+    _jj(main, "workspace", "add", "--quiet", "--name", os.path.basename(os.path.normpath(path)), "-r", target, path)
+
+
+def worktree_remove(path: str, cwd: str = ".", force: bool = False) -> None:
+    """Remove the checkout at `path`; refused with uncommitted changes unless `force`."""
+    main = main_checkout(cwd)
+    if kind(cwd) == "git":
+        git(main, "worktree", "remove", *(["--force"] if force else []), path, check=True)
+        return
+    real = os.path.realpath(path)
+    listing = _jj(main, "workspace", "list", "-T", 'name ++ "\\t" ++ self.root() ++ "\\n"', read_only=True).stdout
+    names = [n for n, _, r in (line.partition("\t") for line in listing.splitlines()) if os.path.realpath(r) == real]
+    if not names or names[0] == "default":
+        raise VcsError(f"no removable jj workspace at {path}")
+    if not force and os.path.isdir(path) and status(path):
+        raise VcsError(f"workspace {path} has uncommitted changes")
+    _jj(main, "workspace", "forget", names[0], read_only=True)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def git_worktree_add(path: str, ref: str, cwd: str = ".", branch_name: str = "", force: bool = False) -> bool:
+    """A git worktree a tool owns (detached at `ref`, or on `branch_name` reset to `ref`): plain git in both modes,
+    since a colocated jj repo keeps .git.  Its working copy is the tool's alone; jj never snapshots it."""
+    main = main_checkout(cwd)
+    where = ["-f", "-B", branch_name] if branch_name else ["--detach"]
+    if force and not branch_name:
+        where = ["-f", *where]
+    return git(main, "worktree", "add", "-q", *where, path, resolve(ref, cwd)).returncode == 0
+
+
+def git_worktree_remove(path: str, cwd: str = ".") -> None:
+    main = main_checkout(cwd)
+    git(main, "worktree", "remove", "--force", path)
+    git(main, "worktree", "prune")
+
+
+def merge(base: str, other: str, message: str, cwd: str = ".", set_branch: str = "") -> str:
+    """A real two-parent merge commit of `other` into `base` (first parent `base`), made without touching any
+    checkout's working copy; `set_branch` then points at it.  Returns its id; VcsError on conflicts."""
+    check_message(message)
+    a, b = rev(base, cwd), rev(other, cwd)
+    if not a or not b:
+        raise VcsError(f"merge: unknown revision {base if not a else other}")
+    if kind(cwd) == "jj":
+        main = main_checkout(cwd)
+        out = _jj(main, "new", "--no-edit", a, b, "-m", message).stderr
+        made = re.search(r"Created new commit (\w+)", out)
+        change = made.group(1) if made else ""
+        info = _jj(main, "log", "--no-graph", "-r", change, "-T", 'commit_id ++ " " ++ conflict', read_only=True)
+        sha, _, conflicted = info.stdout.strip().partition(" ")
+        if conflicted == "true":
+            _jj(main, "abandon", "--quiet", change, read_only=True)
+            raise VcsError(f"merge of {other} into {base} conflicts")
+        if set_branch:
+            _jj(main, "bookmark", "set", "--quiet", "--allow-backwards", set_branch, "-r", sha, read_only=True)
+        return sha
+    scratch = tempfile.mkdtemp(prefix="vcs-merge-")
+    os.rmdir(scratch)
+    if not git_worktree_add(scratch, a, cwd):
+        raise VcsError("merge: cannot make a scratch worktree")
+    try:
+        done = git(scratch, "merge", "-q", "--no-ff", "--no-edit", "-m", message, b)
+        if done.returncode != 0:
+            git(scratch, "merge", "--abort")
+            raise VcsError(f"merge of {other} into {base} conflicts")
+        sha = rev("HEAD", scratch)
+    finally:
+        git_worktree_remove(scratch, cwd)
+    if set_branch:
+        git(cwd, "update-ref", f"refs/heads/{set_branch}", sha, check=True)
+    return sha
+
+
+def fast_forward(to: str, cwd: str = ".") -> bool:
+    """Move the checkout (and its branch) forward to `to`; False when that is not a fast-forward or the checkout
+    has uncommitted tracked changes.  jj: the bookmark moves and a new empty `@` starts on `to`."""
+    if kind(cwd) == "git":
+        return git(cwd, "merge", "-q", "--ff-only", to).returncode == 0
+    target = rev(to, cwd)
+    if target and is_ancestor(target, "HEAD", cwd):
+        return True  # already there, as `git merge --ff-only`
+    if not target or not is_ancestor("HEAD", target, cwd) or status(cwd):
+        return False
+    on = branch(cwd)
+    if on:
+        _jj(cwd, "bookmark", "set", "--quiet", on, "-r", target, read_only=True)
+    _jj(cwd, "new", "--quiet", target)
+    return True
+
+
+OPS = {  # CLI: op -> (function, number of positional args it takes at least, prints)
+    "kind": kind, "root": root, "main": main_checkout, "git-dir": git_dir, "head": head, "branch": branch,
+    "rev": rev, "short": short, "is-ancestor": is_ancestor, "merge-base": merge_base, "changed": changed,
+    "show": show, "status": status, "has-branch": has_branch, "commit": commit, "fetch": fetch, "push": push,
+    "branch-delete": branch_delete, "worktree-add": worktree_add, "worktree-remove": worktree_remove,
+    "git-worktree-add": git_worktree_add, "git-worktree-remove": git_worktree_remove, "merge": merge,
+    "fast-forward": fast_forward, "resolve": resolve,
+}
+USAGE = """usage: vcs.py [-C DIR] OP [ARGS]
+  kind | root | main | git-dir | head | branch        detected VCS, checkout top, main checkout, shared .git, ...
+  rev REF | short REF | resolve REF                   commit id ("" + exit 1 when unknown)
+  is-ancestor A B | has-branch NAME                   exit status only
+  merge-base A B | changed BASE [TIP] | show REF PATH | status
+  commit MSG [PATH...] | fetch [REMOTE [REF...]] | push BRANCH [SRC] [--force] | branch-delete NAME [--force]
+  worktree-add PATH BRANCH [BASE] | worktree-remove PATH [--force]
+  git-worktree-add PATH REF | git-worktree-remove PATH
+  merge BASE OTHER MSG [BRANCH] | fast-forward TO
+  git ARGS...                                         git plumbing (see the module doc)"""
+
+
+def cli(argv: list[str]) -> int:
+    cwd = "."
+    if argv[:1] == ["-C"] and len(argv) > 1:
+        cwd, argv = argv[1], argv[2:]
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        print(USAGE)
+        return 0 if argv else 2
+    op, args = argv[0], argv[1:]
+    try:
+        if op == "git":
+            done = git(cwd, *args)
+            sys.stdout.write(done.stdout)
+            sys.stderr.write(done.stderr)
+            return done.returncode
+        force = "--force" in args
+        args = [a for a in args if a != "--force"]
+        if op == "commit":
+            result: object = commit(args[0], args[1:] or None, cwd)
+        elif op == "fetch":
+            result = fetch(cwd, *(args or ["origin"]))
+        elif op == "push":
+            done = push(args[0], args[1] if len(args) > 1 else None, cwd, force=force)
+            sys.stderr.write(done.stderr)
+            return done.returncode
+        elif op == "branch-delete":
+            result = branch_delete(args[0], cwd, force)
+        elif op == "worktree-remove":
+            worktree_remove(args[0], cwd, force)
+            result = True
+        elif op == "worktree-add":
+            worktree_add(args[0], args[1], args[2] if len(args) > 2 else "", cwd)
+            result = True
+        elif op == "merge":
+            result = merge(args[0], args[1], args[2], cwd, args[3] if len(args) > 3 else "")
+        elif op == "changed":
+            result = changed(args[0], args[1] if len(args) > 1 else "HEAD", cwd)
+        elif op in ("git-worktree-add",):
+            result = git_worktree_add(args[0], args[1], cwd)
+        elif op in OPS:
+            result = OPS[op](*args, cwd) if args or op not in ("status",) else OPS[op](cwd)
+        else:
+            print(USAGE, file=sys.stderr)
+            return 2
+    except VcsError as e:
+        print(f"vcs: {e}", file=sys.stderr)
+        return 1
+    if isinstance(result, bool):
+        return 0 if result else 1
+    if result is None:
+        return 0 if op == "git-worktree-remove" else 1
+    if isinstance(result, list):
+        result = "\n".join(result)
+    if result != "":
+        print(result)
+    return 0 if result != "" or op in ("status", "changed", "branch", "show") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))
