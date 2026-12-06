@@ -253,8 +253,9 @@ def revision_file(rev: str, repo_path: str, tmp: str) -> str:
 
 
 def git(*argv: str, cwd: str | None = None) -> str:
-    return subprocess.run(["git", *argv], cwd=cwd or os.getcwd(), capture_output=True, text=True,
-                          check=False).stdout.strip("\n")
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # tools/, for tools/vcs.py
+    import vcs  # git or jj checkouts
+    return vcs.git(cwd or os.getcwd(), *argv).stdout.strip("\n")
 
 
 def unique_path(folder: str, stem: str, suffix: str) -> str:

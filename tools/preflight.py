@@ -27,6 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
 import session_trailer  # noqa: E402
+import vcs  # noqa: E402  (tools/vcs.py: git or jj checkouts)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "codemods"))
 import defer_let  # noqa: E402
 from trunk import ORIGIN_TRUNK  # noqa: E402
@@ -37,7 +38,7 @@ FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "test
 
 
 def _git(*args: str, root: str = ROOT) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    return vcs.git(root, *args)
 
 
 def check_scratch_tracked(root: str = ROOT) -> list[str]:
