@@ -7,6 +7,7 @@ import core
 import core.Image
 import core.ImageError
 import core.View
+import std.collections.List
 import std.math
 import std.math.float
 import std.mem.Allocator
@@ -51,7 +52,7 @@ fn edge_index(i: i64, n: u16, edge: Edge) ?usize {
             } else {
                 let period = 2 * len - 2
                 var r = i.checked_rem(period) ?? 0
-                if r < 0 { r = r +% period }
+                if r < 0 { r +%= period }
                 if r >= len { period -% r } else { r }
             }
         },
@@ -393,57 +394,233 @@ pub fn resize(
     interp: Interp,
 ) ImageError!Image(T) {
     comptime assert_free(T)
+    match interp {
+        Interp.Bilinear => resize_bilinear(T, alloc, src, width, height),
+        Interp.Area => resize_area(T, alloc, src, width, height),
+    }
+}
+
+/// Where output index `i` of a side scaled by `scale` samples a source side of `n` pixels for bilinear
+/// interpolation: the two clamped source indices and the weight of the second.
+const LerpTap = struct {
+    lo: usize,
+    hi: usize,
+    frac: f32,
+}
+
+/// The bilinear taps of every output index along a side (`count` outputs over `n` source pixels).
+fn lerp_taps(alloc: Allocator, count: u16, n: u16, scale: f32) ImageError!List(LerpTap) {
+    var taps = List(LerpTap).init(alloc)
+    errdefer taps.deinit()
+    taps.reserve(count as usize)?
+    for i in 0..count {
+        let f = ((i as f32) + 0.5) * scale - 0.5
+        let i0 = floor_i64(f)
+        let lo = edge_index(i0, n, Edge.Clamp) ?? 0
+        let hi = edge_index(i0 +% 1, n, Edge.Clamp) ?? 0
+        taps.push(LerpTap { lo: lo, hi: hi, frac: frac(f) })?
+    }
+    Ok(taps)
+}
+
+/// `xs[i]`, or `zero` past the end (an index the caller's tables keep in range).
+fn load(comptime T: type, xs: []T, i: usize, zero: T) T {
+    if i < xs.len { xs[i] } else { zero }
+}
+
+/// Stores `v` at `xs[i]` when `i` is in range.
+fn store(comptime T: type, xs: []mut T, i: usize, v: T) void {
+    if i < xs.len { xs[i] = v }
+}
+
+/// Bilinear `resize`: the taps of each column and row are computed once, then every output row reads two
+/// source rows.  The arithmetic is `sample`'s, so the result is the same to the bit.
+fn resize_bilinear(
+    comptime T: type,
+    alloc: Allocator,
+    src: View(T),
+    width: u16,
+    height: u16,
+) ImageError!Image(T) {
+    comptime assert_free(T)
     var out = Image(T).init(alloc, width, height, src.channels)?
+    errdefer out.deinit()
+    let cols = lerp_taps(alloc, width, src.width, (src.width as f32) / (width as f32))?
+    defer cols.deinit()
+    let rows = lerp_taps(alloc, height, src.height, (src.height as f32) / (height as f32))?
+    defer rows.deinit()
     let ch = src.channels as usize
-    let sx = (src.width as f32) / (width as f32)
-    let sy = (src.height as f32) / (height as f32)
-    for y in 0..height {
-        let dst = out.row_mut(y as usize)
-        for x in 0..width {
-            let at = (x as usize) * ch
-            match interp {
-                Interp.Bilinear => {
-                    let fx = ((x as f32) + 0.5) * sx - 0.5
-                    let fy = ((y as f32) + 0.5) * sy - 0.5
-                    sample_into(T, &src, fx, fy, Edge.Clamp, dst, at)
-                },
-                Interp.Area => {
-                    for c in 0..ch {
-                        let v = area_mean(T, &src, (x as f32) * sx, (y as f32) * sy, sx, sy, c)
-                        let k = at +% c
-                        if k < dst.len { dst[k] = core.from_f32(T, v) }
-                    }
-                },
+    let zero = core.from_f32(T, 0.0)
+    for y in 0..rows.len() {
+        let ty = rows.as_slice()[y]
+        let top = src.row(ty.lo)
+        let bottom = src.row(ty.hi)
+        let dst = out.row_mut(y)
+        for x in 0..cols.len() {
+            let tx = cols.as_slice()[x]
+            let a = tx.lo *% ch
+            let b = tx.hi *% ch
+            for c in 0..ch {
+                let v = [
+                    core.to_f32(T, load(T, top, a +% c, zero)),
+                    core.to_f32(T, load(T, top, b +% c, zero)),
+                    core.to_f32(T, load(T, bottom, a +% c, zero)),
+                    core.to_f32(T, load(T, bottom, b +% c, zero)),
+                ]
+                store(T, dst, x *% ch +% c, core.from_f32(T, lerp4(v, tx.frac, ty.frac)))
             }
         }
     }
     Ok(out)
 }
 
-/// The mean of channel `c` over the source box [x0, x0 + w) x [y0, y0 + h), pixels weighted by their overlap.
-fn area_mean(comptime T: type, src: &View(T), x0: f32, y0: f32, w: f32, h: f32, c: usize) f32 {
-    comptime assert_free(T)
-    let x1 = x0 + w
-    let y1 = y0 + h
-    var sum: f32 = 0.0
-    var total: f32 = 0.0
-    // Whole-pixel cells walked as floats (exact below 2^24), each made an index only to read it.
-    var fy = float.floor_f32(y0)
-    while fy < y1 {
-        let wy = float.minimum_f32(fy + 1.0, y1) - float.maximum_f32(fy, y0)
-        var fx = float.floor_f32(x0)
-        while fx < x1 {
-            let wx = float.minimum_f32(fx + 1.0, x1) - float.maximum_f32(fx, x0)
-            let wgt = wx * wy
-            if wgt > 0.0 {
-                sum += wgt * texel(T, src, floor_i64(fx), floor_i64(fy), c, Edge.Clamp)
-                total += wgt
+/// One source pixel an area-resized output pixel covers along a side, and the length of the overlap.
+const AreaTap = struct {
+    index: usize,
+    weight: f32,
+}
+
+/// The taps `taps[first..first + count]` of one output pixel along a side, and their total weight.
+const AreaSpan = struct {
+    first: usize,
+    count: usize,
+    total: f32,
+}
+
+/// The area spans of `count` outputs over a source side of `n` pixels, each `scale` source pixels wide; the
+/// taps go to `taps`.  Cells past the side read its last pixel (`Edge.Clamp`), as in `area_mean`.
+fn area_spans(
+    alloc: Allocator,
+    count: u16,
+    n: u16,
+    scale: f32,
+    taps: &mut List(AreaTap),
+) ImageError!List(AreaSpan) {
+    var spans = List(AreaSpan).init(alloc)
+    errdefer spans.deinit()
+    spans.reserve(count as usize)?
+    for i in 0..count {
+        let lo = (i as f32) * scale
+        let hi = lo + scale
+        let first = taps.len()
+        var total: f32 = 0.0
+        // Whole-pixel cells walked as floats (exact below 2^24).
+        var cell = float.floor_f32(lo)
+        while cell < hi {
+            let w = float.minimum_f32(cell + 1.0, hi) - float.maximum_f32(cell, lo)
+            if w > 0.0 {
+                let index = edge_index(floor_i64(cell), n, Edge.Clamp) ?? 0
+                taps.push(AreaTap { index: index, weight: w })?
+                total += w
             }
-            fx += 1.0
+            cell += 1.0
         }
-        fy += 1.0
+        spans.push(AreaSpan { first: first, count: taps.len() -% first, total: total })?
     }
-    if total > 0.0 { sum / total } else { 0.0 }
+    Ok(spans)
+}
+
+/// Area `resize`, separable: each source row is reduced across into `f32` columns, then each output row is
+/// the weighted sum of the reduced rows it covers.  The same means as `area_mean` up to `f32` rounding.
+fn resize_area(
+    comptime T: type,
+    alloc: Allocator,
+    src: View(T),
+    width: u16,
+    height: u16,
+) ImageError!Image(T) {
+    comptime assert_free(T)
+    var out = Image(T).init(alloc, width, height, src.channels)?
+    errdefer out.deinit()
+    var taps = List(AreaTap).init(alloc)
+    defer taps.deinit()
+    let cols = area_spans(alloc, width, src.width, (src.width as f32) / (width as f32), &mut taps)?
+    defer cols.deinit()
+    let rows = area_spans(
+        alloc,
+        height,
+        src.height,
+        (src.height as f32) / (height as f32),
+        &mut taps,
+    )?
+    defer rows.deinit()
+    let line = (width as usize) * (src.channels as usize)
+    // The source rows reduced across: `src.height` rows of `line` sums.
+    var across = List(f32).init(alloc)
+    defer across.deinit()
+    across.resize((src.height as usize) * line, 0.0)?
+    for y in 0..(src.height as usize) {
+        reduce_row(
+            T,
+            src.row(y),
+            cols.as_slice(),
+            taps.as_slice(),
+            src.channels as usize,
+            across.as_mut_slice(),
+            y *% line,
+        )
+    }
+    var sums = List(f32).init(alloc)
+    defer sums.deinit()
+    sums.resize(line, 0.0)?
+    for y in 0..rows.len() {
+        let span = rows.as_slice()[y]
+        sum_rows(across.as_slice(), line, span, taps.as_slice(), sums.as_mut_slice())
+        let dst = out.row_mut(y)
+        let row_sum = sums.as_slice()
+        let ch = src.channels as usize
+        for x in 0..cols.len() {
+            let total = cols.as_slice()[x].total * span.total
+            for c in 0..ch {
+                let i = x *% ch +% c
+                let v = load(f32, row_sum, i, 0.0)
+                store(T, dst, i, core.from_f32(T, if total > 0.0 { v / total } else { 0.0 }))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `row_sum` set to the weighted sum of the `line`-long rows of `acc` that `span`'s taps name.
+fn sum_rows(acc: []f32, line: usize, span: AreaSpan, taps: []AreaTap, row_sum: []mut f32) void {
+    for i in 0..row_sum.len { row_sum[i] = 0.0 }
+    for k in span.first..(span.first +% span.count) {
+        if k < taps.len {
+            let tap = taps[k]
+            let start = tap.index *% line
+            let from = acc.slice(start, start +% line) ?? acc.slice(0, 0) ?? acc
+            for i in 0..from.len {
+                if i < row_sum.len { row_sum[i] += tap.weight * from[i] }
+            }
+        }
+    }
+}
+
+/// Row `s` reduced across by the column `spans` into `dst[at..at + spans.len * ch]`.
+fn reduce_row(
+    comptime T: type,
+    s: []T,
+    spans: []AreaSpan,
+    taps: []AreaTap,
+    ch: usize,
+    dst: []mut f32,
+    at: usize,
+) void {
+    comptime assert_free(T)
+    let zero = core.from_f32(T, 0.0)
+    for x in 0..spans.len {
+        let span = spans[x]
+        for c in 0..ch {
+            var sum: f32 = 0.0
+            for k in span.first..(span.first +% span.count) {
+                if k < taps.len {
+                    let tap = taps[k]
+                    sum += tap.weight * core.to_f32(T, load(T, s, tap.index *% ch +% c, zero))
+                }
+            }
+            store(f32, dst, at +% x *% ch +% c, sum)
+        }
+    }
 }
 
 /// The luminance image of `src` (BT.601 weights for RGB and RGBA, alpha ignored); a copy when it is gray.
@@ -455,19 +632,42 @@ pub fn to_gray(comptime T: type, alloc: Allocator, src: View(T)) ImageError!Imag
     for y in 0..(src.height as usize) {
         let s = src.row(y)
         let dst = out.row_mut(y)
-        for x in 0..dst.len {
-            let i = x *% ch
-            let gi = i +% 1
-            let bi = i +% 2
-            if i < s.len and gi < s.len and bi < s.len {
-                let r = core.to_f32(T, s[i])
-                let g = core.to_f32(T, s[gi])
-                let b = core.to_f32(T, s[bi])
-                dst[x] = core.from_f32(T, 0.299 * r + 0.587 * g + 0.114 * b)
+        comptime if T == u8 {
+            gray_row_u8(s, ch, dst)
+        } else {
+            for x in 0..dst.len {
+                let i = x *% ch
+                let gi = i +% 1
+                let bi = i +% 2
+                if i < s.len and gi < s.len and bi < s.len {
+                    let r = core.to_f32(T, s[i])
+                    let g = core.to_f32(T, s[gi])
+                    let b = core.to_f32(T, s[bi])
+                    dst[x] = core.from_f32(T, 0.299 * r + 0.587 * g + 0.114 * b)
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// BT.601 luma weights in 16-bit fixed point (they sum to 65536).
+const LUMA_R: u32 = 19595
+const LUMA_G: u32 = 38470
+const LUMA_B: u32 = 7471
+
+/// One row of `u8` pixels of `ch` channels (3 or 4) to luma in integer arithmetic: within 1 of the `f32` sum.
+fn gray_row_u8(s: []u8, ch: usize, dst: []mut u8) void {
+    var i: usize = 0
+    for x in 0..dst.len {
+        let gi = i +% 1
+        let bi = i +% 2
+        if i < s.len and gi < s.len and bi < s.len {
+            let y = LUMA_R * (s[i] as u32) + LUMA_G * (s[gi] as u32) + LUMA_B * (s[bi] as u32)
+            dst[x] = ((y + 32768) >> 16).truncate(u8)
+        }
+        i +%= ch
+    }
 }
 
 /// The RGB image of `src`: gray repeated in each channel, RGBA without its alpha, RGB copied.
