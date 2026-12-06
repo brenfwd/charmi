@@ -1,0 +1,3 @@
+---- MODULE MCHttpConn ----
+EXTENDS HttpConn
+====

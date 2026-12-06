@@ -367,6 +367,58 @@ def worktree_remove(path: str, cwd: str = ".", force: bool = False) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _workspace_dir(name: str, cwd: str) -> str:
+    """The directory of workspace/worktree `name` (jj: its name; git: the worktree whose directory is or ends in NAME)."""
+    main = main_checkout(cwd)
+    if kind(cwd) == "git":
+        listing = git(main, "worktree", "list", "--porcelain").stdout
+        dirs = [line[len("worktree "):] for line in listing.splitlines() if line.startswith("worktree ")]
+        for d in dirs[1:]:  # the first is the main checkout
+            if os.path.basename(d) == name or os.path.basename(d).endswith(f"-{name}"):
+                return d
+        raise VcsError(f"no git worktree named {name}")
+    listing = _jj(main, "workspace", "list", "-T", 'name ++ "\\t" ++ self.root() ++ "\\n"', read_only=True).stdout
+    for line in listing.splitlines():
+        n, _, r = line.partition("\t")
+        if n == name:
+            return r
+    raise VcsError(f"no jj workspace named {name}")
+
+
+def workspace_remove(name: str, cwd: str = ".", force: bool = False) -> str:
+    """Remove workspace (git: worktree) `name` without losing work; returns the removed directory.  jj snapshots
+    the workspace first (`jj st` there: edits no jj command ever saw would otherwise vanish with no op-log trace),
+    then REFUSES while it holds non-empty changes not reachable from a remote bookmark (printing the diff stats
+    against the parent and the trunk, and how to push).  git: refused when dirty or with unpushed commits.
+    `force` skips the checks."""
+    main = main_checkout(cwd)
+    path = _workspace_dir(name, cwd)
+    if name == "default" or os.path.realpath(path) == os.path.realpath(main):
+        raise VcsError("refusing to remove the main checkout")
+    if kind(cwd) == "git":
+        problems = [f"uncommitted changes: {line}" for line in status(path)[:5]]
+        if _run(["git", "-C", path, "rev-list", "-n1", "HEAD", "--not", "--remotes"]).stdout.strip():
+            problems.append("commits not on any remote branch")
+        if problems and not force:
+            raise VcsError(f"worktree {name} has unsaved work ({'; '.join(problems)}); commit and "
+                           f"`git push -u origin <branch>`, or pass --force")
+        git(main, "worktree", "remove", "--force", path, check=True)
+        return path
+    _jj(path, "st")  # the snapshot
+    lost = _jj(path, "log", "--no-graph", "-r", f"(::{name}@ ~ ::remote_bookmarks()) ~ empty()", "-T",
+               'change_id.short() ++ " " ++ description.first_line() ++ "\\n"', read_only=True).stdout.strip()
+    if lost and not force:
+        trunk = f"{_trunk_names()[0]}@origin"
+        stats = "\n".join(_jj(path, "diff", "--stat", *args, read_only=True).stdout.strip() for args in (
+            ["-r", f"{name}@"], ["--from", trunk, "--to", f"{name}@"]))
+        raise VcsError(f"workspace {name} has changes on no remote bookmark:\n{lost}\n{stats}\n"
+                       f"push them: `jj bookmark set <name> -r {name}@- && jj git push --bookmark <name>` "
+                       f"(describe the change first), or pass --force")
+    _jj(main, "workspace", "forget", name, read_only=True)
+    shutil.rmtree(path, ignore_errors=True)
+    return path
+
+
 def git_worktree_add(path: str, ref: str, cwd: str = ".", branch_name: str = "", force: bool = False) -> bool:
     """A git worktree a tool owns (detached at `ref`, or on `branch_name` reset to `ref`): plain git in both modes,
     since a colocated jj repo keeps .git.  Its working copy is the tool's alone; jj never snapshots it."""
@@ -493,7 +545,7 @@ OPS = {  # CLI: op -> (function, number of positional args it takes at least, pr
     "branch-delete": branch_delete, "worktree-add": worktree_add, "worktree-remove": worktree_remove,
     "git-worktree-add": git_worktree_add, "git-worktree-remove": git_worktree_remove, "merge": merge,
     "fast-forward": fast_forward, "resolve": resolve, "conflicts": conflicts, "undo": undo, "op-log": op_log,
-    "rebase": rebase, "workspace-path": workspace_path, "blocking-changes": blocking_changes,
+    "rebase": rebase, "workspace-remove": workspace_remove, "workspace-path": workspace_path, "blocking-changes": blocking_changes,
 }
 USAGE = """usage: vcs.py [-C DIR] OP [ARGS]
   kind | root | main | git-dir | head | branch        detected VCS, checkout top, main checkout, shared .git, ...
@@ -503,6 +555,7 @@ USAGE = """usage: vcs.py [-C DIR] OP [ARGS]
   commit MSG [PATH...] | fetch [REMOTE [REF...]] | push BRANCH [SRC] [--force] | branch-delete NAME [--force]
   worktree-add PATH BRANCH [BASE] | worktree-remove PATH [--force]
   git-worktree-add PATH REF | git-worktree-remove PATH
+  workspace-remove NAME [--force]                     snapshot, refuse unpushed work, forget and delete
   merge BASE OTHER MSG [BRANCH] | fast-forward TO | rebase SOURCE ONTO
   conflicts [REVSET] | undo | op-log | workspace-path NAME   recovery and jj conflict reports
   git ARGS...                                         git plumbing (see the module doc)"""
@@ -537,6 +590,9 @@ def cli(argv: list[str]) -> int:
         elif op == "worktree-remove":
             worktree_remove(args[0], cwd, force)
             result = True
+        elif op == "workspace-remove":
+            print(f"removed {workspace_remove(args[0], cwd, force)}")
+            return 0
         elif op == "worktree-add":
             worktree_add(args[0], args[1], args[2] if len(args) > 2 else "", cwd)
             result = True

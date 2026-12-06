@@ -75,5 +75,7 @@ SeedOnlyGreen == \A s \in seeded : ~trunk[s].red
 InstallTested ==    \* the design question: install only what master-ci called GREEN
     installed > 0 => ~trunk[installed].red
 (* master-ci never waits on the queue for ever: every started run reaches its verdict (with heavy flipping). *)
+(* The trunk stops growing (MaxCommits), so master-ci ends with a verdict on its tip (the _deep model). *)
+TipJudged == <>[](latest.sha = Len(trunk))
 CiProgress == (ciPc = "wait") ~> (ciPc = "idle")
 =============================================================================

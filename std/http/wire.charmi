@@ -5,9 +5,11 @@ import std.fiber
 import std.fiber.Conn
 import std.fiber.JoinHandle
 import std.heap
+import std.http.guard
 import std.http.options.BUSY_RESPONSE
 import std.http.options.Options
 import std.http.param
+import std.http.param.Params
 import std.http.parse
 import std.http.parse.BodyKind
 import std.http.parse.ChunkScan
@@ -18,6 +20,7 @@ import std.http.status
 import std.io.IoError
 import std.mem
 import std.mem.Allocator
+import std.net.Shutdown
 import std.sync.Cancel
 import std.sync.Consumer
 import std.testing
@@ -31,6 +34,10 @@ pub(package) const STATUS_REQUEST_TIMEOUT: u16 = 408
 
 // The longest a turned-away connection may take to accept its 503: the accept loop waits on it.
 const TURN_AWAY_WRITE_TIMEOUT: Duration = Duration.from_millis(100)
+
+// A lingering close's bounds: the longest it waits for the client's end of stream, and the most it reads.
+const LINGER_TIME: Duration = Duration.from_secs(2)
+const LINGER_BYTES: usize = 1048576
 
 // What reading a request body came to.
 pub(package) const Got = enum {
@@ -154,6 +161,59 @@ pub(package) fn turn_away(c: Conn) void {
     conn.set_timeout(Some(TURN_AWAY_WRITE_TIMEOUT))
     let _ = conn.write_all(BUSY_RESPONSE)
     conn.close()
+}
+
+// Closes a connection after the server's last write without losing that write to a reset, as nginx's lingering
+// close does.  Closing a socket with unread input makes the kernel send RST, and the client then drops what it has
+// not read yet: a 4xx sent before the request body was read, a WebSocket Close frame.  So writing is shut down
+// first (the client sees the end of the response), and what the client still sends is read and dropped until its
+// end of stream, `LINGER_BYTES`, `LINGER_TIME` or `stop`, whichever comes first.
+pub(package) fn linger_close(c: Conn, stop: Cancel) void {
+    var conn = c
+    if conn.shutdown(Shutdown.Write).is_ok() {
+        let start = fiber.now()
+        var drain: [4096]u8 = [0u8] ** 4096
+        var left = LINGER_BYTES
+        loop {
+            let wait = linger_time_left(start) ?? break
+            conn.set_timeout(Some(wait))
+            let n = conn.read_or(stop, &mut drain).ok() ?? break
+            if n == 0 or n >= left { break }
+            left -= n
+        }
+    }
+    conn.close()
+}
+
+// What is left of a lingering close's `LINGER_TIME` that began at `start` (None once it is spent; with no clock,
+// all of it each time: `LINGER_BYTES` still ends it).
+fn linger_time_left(start: ?Instant) ?Duration {
+    let (Some(t0), Some(now)) = (start, fiber.now()) else { return Some(LINGER_TIME) }
+    let left = LINGER_TIME.checked_sub(now.saturating_since(t0)) ?? return None
+    if left.is_zero() { None } else { Some(left) }
+}
+
+// `fiber.spawn` for a connection's fiber, with `open` connections open; past `Options.spawn_limit` (tests) it fails
+// as an out-of-memory spawn would.
+pub(package) fn spawn_conn(
+    comptime F: type,
+    comptime stack: usize,
+    opts: &Options,
+    open: usize,
+    f: F,
+) (fiber.SpawnError, F)!JoinHandle(void) {
+    if opts.spawn_limit is Some(n) and open >= n { return Err((fiber.SpawnError.OutOfMemory, f)) }
+    fiber.spawn(stack, f)
+}
+
+// The fiber running now, as a number (0 off the fibers): a connection's closure compares it with the accept
+// loop's to tell that its spawn failed and it runs inline.
+pub(package) fn fiber_id() usize {
+    match fiber.current_fiber() {
+        // SAFETY: only the address is read, as a number; nothing is dereferenced.
+        Some((_, f)) => unsafe { @bit_cast(usize, f) },
+        None => 0,
+    }
 }
 
 pub(package) fn send_continue(conn: &mut Conn) bool {
@@ -323,4 +383,70 @@ test "collect_set_cookies keeps Set-Cookie headers and drops content headers" (a
         "Set-Cookie: session=; Max-Age=0\r\nset-cookie: a=b\r\n",
         kept.as_slice(),
     )?
+}
+
+// A route tuple may hold another route tuple (`web.Push(Login).routes(..)` is four routes): every walk over the
+// routes below goes into a nested tuple where it stands, so the order is the one written.
+pub(package) fn is_routes(comptime T: type) bool { T.kind_of == .Tuple }
+
+// The largest body the server or any route takes: what a request head may announce.
+pub(package) fn widest_body(comptime R: type, comptime routes: R, server_limit: usize) usize {
+    comptime if guard.is_guarded(R) {
+        return widest_body(@type_of(routes.routes), routes.routes, server_limit)
+    } else comptime if not is_routes(R) {
+        return if routes.body_limit is Some(n) and n > server_limit { n } else { server_limit }
+    }
+    var most = server_limit
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        most = widest_body(@type_of(r), r, most)
+    }
+    most
+}
+
+// The body limit of the route a request goes to (the first that matches, as `dispatch` picks), else the server's.
+pub(package) fn body_limit_of(
+    comptime R: type,
+    comptime routes: R,
+    head: &Head,
+    server_limit: usize,
+) usize {
+    let target = head.target
+    let path = target.slice(0, mem.index_of(target, b'?') ?? target.len) ?? ""
+    var scratch = Params.none()
+    matched_limit(R, routes, head.method, path, &mut scratch, server_limit) ?? server_limit
+}
+
+// `body_limit_of` for the routes of `R`: Some(limit) of the first route that takes the request.
+fn matched_limit(
+    comptime R: type,
+    comptime routes: R,
+    method: []u8,
+    path: []u8,
+    scratch: &mut Params,
+    server_limit: usize,
+) ?usize {
+    comptime if guard.is_guarded(R) {
+        return matched_limit(
+            @type_of(routes.routes),
+            routes.routes,
+            method,
+            path,
+            scratch,
+            server_limit,
+        )
+    } else comptime if not is_routes(R) {
+        if param.match_path(routes.pattern, path, scratch) and
+            param.method_matches(routes.method, method) {
+            return Some(routes.body_limit ?? server_limit)
+        }
+        return None
+    }
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        if matched_limit(@type_of(r), r, method, path, scratch, server_limit) is Some(n) {
+            return Some(n)
+        }
+    }
+    None
 }

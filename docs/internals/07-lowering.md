@@ -94,7 +94,7 @@
   run time is the place `HDeref(HStatic(&T))`, lowered through a
   temporary holding the pointer like any dereference; a frozen `[]T` is
   `HMakeSlice(HStatic(&[N]T), start, len)` (constant bounds).  A
-  run-time `@set_eval_quota` (`hir.HComptimeBuiltin`) lowers to nothing;
+  run-time `@compile_warning` (`hir.HComptimeBuiltin`) lowers to nothing;
   the allocator builtins never reach `lower_program` (C0003 outside comptime
   code).
 * `lower_for_checks(hf, frozen_result)` lowers comptime

@@ -49,11 +49,12 @@ class TlaTest(unittest.TestCase):
 
     def test_every_model_config_next_to_the_spec_is_checked(self):
         with tempfile.TemporaryDirectory() as d:
-            for name in ("MCChan.tla", "MCChan_a.cfg", "MCChan_b.cfg", "Other_c.cfg"):
+            for name in ("MCChan.tla", "MCChan_a.cfg", "MCChan_b.cfg", "MCChan_deep.cfg", "Other_c.cfg"):
                 open(os.path.join(d, name), "w").close()
             spec = os.path.join(d, "MCChan.tla")
             self.assertEqual([os.path.basename(c) for c in tla.configs_for(spec, None)], ["MCChan_a.cfg", "MCChan_b.cfg"])
             self.assertEqual(tla.configs_for(spec, "x.cfg"), ["x.cfg"])
+            self.assertEqual([os.path.basename(c) for c in tla.configs_for(spec, None, deep=True)], ["MCChan_deep.cfg"])
 
     def test_a_spec_without_a_config_is_a_usage_error(self):
         with tempfile.TemporaryDirectory() as d:
