@@ -19,6 +19,8 @@ pub fn main(env: &Env) !void {
     var count: u32 = 0  // `var` can change; `let` cannot
     count += 1
     count *%= 3  // `*%` wraps instead of overflowing
+    count <<= 2  // every binary operator has its `op=`: `/=`, `%=`, `<<=`, `>>=` too
+    count /= 4
     out.println("count = {}", count)?
 
     let wide: u64 = count as u64  // `as` only widens
