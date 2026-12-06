@@ -1241,6 +1241,18 @@ class EvictionLogsTest(unittest.TestCase):
         self.assertEqual(qr.failure_lines(out, 2), "/q/x test std.fiber: no result in 3600 s")
         self.assertTrue(qr.policy.is_infra(out))
 
+    def test_a_passing_test_whose_name_says_error_is_not_the_evidence(self):
+        # fix-perf-3, 2026-12-06: the summary was five `... ok` lines that contain "error".
+        out = ('test std.wire: "a negative signed size is an error, not a huge size" ... ok\n'
+               'test push_hub: "a hub error composes" ... ok\n'
+               "FAIL run/sql_sqlite_functions.charmi: 8 functions not in the table\n"
+               'test std.rpc: "surfaces a read error" ... ok\n'
+               "corpus + unit (quick)    FAIL    1358\n")
+        got = qr.failure_lines(out)
+        self.assertNotIn("... ok", got)
+        self.assertEqual(got, "FAIL run/sql_sqlite_functions.charmi: 8 functions not in the table | "
+                              "corpus + unit (quick)    FAIL    1358")
+
     def test_failure_lines_lead_with_the_first_failing_test_and_name_a_kill(self):
         noise = "".join(f"FAIL     t{i}\n" for i in range(8))
         out = ("    FAIL: test_x (m.C.test_x)\n    Traceback (most recent call last):\n    AssertionError: -9 != 0 : \n"
@@ -1620,6 +1632,13 @@ class SmokeRoutingTests(unittest.TestCase):
     def test_everything_local_when_machost_is_down_or_no_tests(self) -> None:
         self.assertEqual(qr.smoke_plan("std.json", False), (False, "std.json"))
         self.assertEqual(qr.smoke_plan("  ", True), (False, "  "))
+
+
+class FormattableTests(unittest.TestCase):
+    def test_only_the_trees_preflight_formats(self) -> None:
+        paths = ["std/json.charmi", "charmc/src/cli.charmi", "editors/vscode/test/grammar/spec/3.5-interfaces.charmi",
+                 "std/README.md", "stdx/a.charmi"]
+        self.assertEqual(qr.formattable(paths), ["std/json.charmi", "charmc/src/cli.charmi"])
 
 
 if __name__ == "__main__":
@@ -2817,3 +2836,38 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
         self.run_queue(once=True)
         self.assertNotIn("AUTOFMT", self.events())
         self.assertNotIn("fmt", self.steps.calls)
+
+
+class IsolatedEnvTests(unittest.TestCase):
+    """A stage sees only its worktree's artifacts: no inherited CHARMC, and the worktree's vendored view."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        os.makedirs(os.path.join(self.d, "tools"))
+
+    def env(self, script: str | None):
+        if script is not None:
+            with open(os.path.join(self.d, "tools", "vendored_view.py"), "w", encoding="utf-8") as f:
+                f.write(script)
+        with mock.patch.dict(os.environ, {"CHARMC": "/other/tree/charmc", "CHARMI_LLVM_LIBC_CACHE": "/stale/view"}):
+            return qr.Steps(self.d).isolated_env()
+
+    def test_a_tree_without_the_view_still_drops_another_trees_compiler(self):
+        env = self.env(None)
+        self.assertNotIn("CHARMC", env)
+        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
+
+    def test_the_view_script_names_the_cache_variables(self):
+        script = ("import sys\nprint('CHARMI_LLVM_LIBC_CACHE=' + sys.argv[1])\n"
+                  "print('CHARMI_VENDORED_SHARED_CACHE=/shared')\n")
+        env = self.env(script)
+        self.assertEqual(env["CHARMI_LLVM_LIBC_CACHE"], os.path.join(self.d, "build", qr.VENDORED_VIEW_DIR))
+        self.assertEqual(env["CHARMI_VENDORED_SHARED_CACHE"], "/shared")
+        self.assertNotIn("CHARMC", env)
+
+    def test_a_failing_view_script_is_noted_and_the_stage_runs_without_it(self):
+        with mock.patch.object(qr, "log") as log:
+            env = self.env("raise SystemExit('boom')\n")
+        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
+        self.assertIn("vendored view", log.call_args[0][0])

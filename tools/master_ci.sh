@@ -282,10 +282,20 @@ export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
 MASTER_CI_CI_TIMEOUT=${MASTER_CI_CI_TIMEOUT:-14400}
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=$MASTER_CI_CPU_WEIGHT -p IOWeight=$MASTER_CI_CPU_WEIGHT --"
 
+# vendored_view: link vendored libraries through this tree's own view of the shared cache (tools/vendored_view.py,
+# as the queue's stages do): charmc links the newest entry of a library, and another tree's recipe (sqlite with
+# FTS5, 9eba6c9a3) must not be it.  Exports the view's variables; a tree from before the view keeps the cache.
+vendored_view() {
+    [ -f tools/vendored_view.py ] || return 0
+    vars=$(python3 -I tools/vendored_view.py "$W/build/vendored-view") || { echo "NOTE vendored view not refreshed" >&2; return 0; }
+    for kv in $vars; do export "${kv?}"; done
+}
+
 # checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
 checkout() {
     git reset -q --hard "$1" && git clean -q -fd || return 1
     uv sync -q > /dev/null 2>&1 || return 1
+    vendored_view
     # shellcheck disable=SC2086
     nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 7200 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
 }
