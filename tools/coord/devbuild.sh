@@ -4,12 +4,12 @@
 # Set CHARMI_DEV_LINK=dynamic for dynamic LLVM linking, or default static so build/dev/charmc is self-contained.
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 W=$(vcs root) || exit 2
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
 . "$S/trunk.sh"
-. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 
 # The stamp build/dev/charmc.src (tools/xcli/common.py dev_stamp): `src` = this tree's charmc/src content key, taken
 # before the compile reads it; `base` = its merge base with the trunk.

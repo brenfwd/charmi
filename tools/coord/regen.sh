@@ -7,13 +7,13 @@
 # docs/decisions/unassigned/ (two lanes once took the same number).  A commit holds only regen's own outputs.
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 W=$(vcs root) || exit 2
 cd "$W"
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
 . "$S/trunk.sh"
-. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 
 no_commit=""
 train=""

@@ -71,7 +71,8 @@ R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
 ORIGIN_TRUNK=origin/$(cat "$R/tools/TRUNK")  # the trunk (tools/TRUNK)
 # tools/vcs.py: R may be a git or a colocated jj checkout.  Fetches and the worktree go through it; the reads below
 # are git plumbing on R's .git, and the `green` tag stays git (a tag, not a branch: vcs pushes branches only).
-vcs() { python3 "$R/tools/vcs.py" "$@"; }
+VCS_PY=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/vcs.py  # beside this script: R may predate it
+vcs() { python3 "$VCS_PY" "$@"; }
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
 T=$HOME/.cache/charmi-tmp
 O=$T/master-ci

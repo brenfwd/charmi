@@ -5,6 +5,7 @@
 set -e
 # $0 may be a symlink (~/.local/share/charmi-coord/publish_o2.sh): resolve it to find the repo's tools/coord.
 S=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 R=${CHARMI_MASTER_REPO:-$(vcs root 2>/dev/null || echo /home/user/source/charmi)}
 W=${CHARMI_O2_WORKTREE:-$(dirname "$R")/charmi-o2}
 P=${CHARMI_O2_CACHE:-$HOME/.cache/charmi-ci/charmc-O2}
@@ -12,7 +13,6 @@ PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
 . "$S/trunk.sh"
-. "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 
 cd "$R" && vcs fetch origin || exit 2
 sha=$(vcs git rev-parse $ORIGIN_TRUNK)
