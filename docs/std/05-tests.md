@@ -12,6 +12,28 @@ Each test runs in its own process with a fresh `Env`; a test that returns
 `Ok` with allocations still live fails with `leaked N allocations (B
 bytes)`.
 
+A test runs in its package's root, whichever directory `charmi test` was started in, so a file that is part of
+the package opens by its path from there: `env.fs().read_file(alloc, "fixtures/photo.jpg")?`.  This holds for
+`charmi test` on a package and on a file inside one.  A file outside any package runs in a private scratch
+directory.
+
+### Skipping
+
+`testing.skip("reason")?` ends the test as skipped; `testing.skip_unless(cond, "reason")?` skips when `cond` is
+false.  Use it for an optional input, such as a gitignored fixture:
+
+```
+test "decodes the large photo" (env: &Env) {
+    testing.skip_unless(env.fs().exists("fixtures/big.jpg"), "no fixtures/big.jpg")?
+    ...
+}
+```
+
+`charmi test` prints `test main: "decodes the large photo" ... SKIPPED (no fixtures/big.jpg)`, lists the skips
+(each with its reason) before the summary, and counts them apart: `ok. 3 passed; 0 failed; 1 skipped; 0 filtered
+out`.  A skip is not a pass and does not fail the run; the count is left out when it is 0.  With `--json` the
+test event has `"result":"skipped"` and `"reason"`.
+
 ### Fixtures
 
 Any other parameter is a fixture: the runner builds it before the body with its
