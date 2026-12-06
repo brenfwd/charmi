@@ -1,0 +1,193 @@
+// image.codec: decoding with format sniffing, and EXIF orientation (phone photos store pixels as the sensor saw
+// them and a tag saying how to turn them upright).
+
+import core
+import core.Image
+import core.View
+import jpeg
+import png
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+pub const DecodeError = enum {
+    /// The bytes are not a PNG or JPEG image (or not the format asked for).
+    UnknownFormat,
+    /// The data ends early.
+    Truncated,
+    /// A malformed header, chunk, marker or compressed stream.
+    BadData,
+    /// A valid file this decoder does not handle (a CMYK JPEG, a side over 65535 pixels, ...).
+    Unsupported,
+    /// The pixels could not be allocated.
+    @from(mem.AllocError) OutOfMemory,
+}
+
+/// An encoded image's format.
+pub const Format = enum {
+    Jpeg,
+    Png,
+}
+
+/// The format of `bytes` from their first bytes, or `None`.
+pub fn sniff(bytes: []u8) ?Format {
+    if png.is_png(bytes) { return Some(Format.Png) }
+    if is_jpeg(bytes) { return Some(Format.Jpeg) }
+    None
+}
+
+/// Whether `bytes` start with a JPEG start-of-image marker.
+pub fn is_jpeg(bytes: []u8) bool { mem.starts_with(u8, bytes, &[0xffu8, 0xd8, 0xff]) }
+
+/// Decodes a JPEG or PNG (sniffed from its first bytes) to `u8` pixels, turned upright by its EXIF orientation.
+pub fn decode(alloc: Allocator, bytes: []u8) DecodeError!Image(u8) {
+    match sniff(bytes) {
+        Some(Format.Png) => png.decode_png(alloc, bytes),
+        Some(Format.Jpeg) => {
+            var im = jpeg.decode_jpeg(alloc, bytes)?
+            let o = exif_orientation(bytes)
+            if o == 1 { return Ok(im) }
+            let r = orient(u8, alloc, im.view(), o)
+            im.deinit()
+            match r {
+                Ok(up) => Ok(up),
+                Err(_) => Err(DecodeError.OutOfMemory),
+            }
+        },
+        None => Err(DecodeError.UnknownFormat),
+    }
+}
+
+/// The big- or little-endian `u16` at `at`, or 0 past the end.
+fn read16(b: []u8, at: usize, big: bool) u16 {
+    let s = b.slice(at, at +% 2) ?? return 0
+    if s.len != 2 { return 0 }
+    if big { (s[0] as u16) << 8 | (s[1] as u16) } else { (s[1] as u16) << 8 | (s[0] as u16) }
+}
+
+/// The big- or little-endian `u32` at `at`, or 0 past the end.
+fn read32(b: []u8, at: usize, big: bool) u32 {
+    let hi = read16(b, if big { at } else { at +% 2 }, big) as u32
+    let lo = read16(b, if big { at +% 2 } else { at }, big) as u32
+    hi << 16 | lo
+}
+
+const APP1: u8 = 0xe1
+const SOS: u8 = 0xda
+const ORIENTATION_TAG: u16 = 0x0112
+
+/// The EXIF orientation (1..8, TIFF tag 274) of the JPEG `bytes`; 1 (upright) when there is none.
+pub fn exif_orientation(bytes: []u8) u8 {
+    if not is_jpeg(bytes) { return 1 }
+    var at: usize = 2
+    // Walk the marker segments up to the image data.
+    while at +% 4 <= bytes.len {
+        if bytes.get(at).is_none() or read16(bytes, at, true) >> 8 != 0xff { return 1 }
+        let marker = (read16(bytes, at, true) & 0xff).truncate(u8)
+        if marker == SOS { return 1 }
+        let len = read16(bytes, at +% 2, true) as usize
+        let body = bytes.slice(at +% 4, at +% 2 +% len) ?? return 1
+        if marker == APP1 and mem.starts_with(u8, body, "Exif\x00\x00") {
+            return tiff_orientation(body.slice(6, body.len) ?? return 1)
+        }
+        at = at +% 2 +% len
+    }
+    1
+}
+
+/// The orientation tag of IFD0 of a TIFF header (EXIF's payload); 1 when absent or malformed.
+fn tiff_orientation(t: []u8) u8 {
+    let big = mem.starts_with(u8, t, "MM")
+    if not big and not mem.starts_with(u8, t, "II") { return 1 }
+    if read16(t, 2, big) != 42 { return 1 }
+    let ifd = read32(t, 4, big) as usize
+    let count = read16(t, ifd, big) as usize
+    for i in 0..count {
+        let e = ifd +% 2 +% i *% 12
+        if read16(t, e, big) == ORIENTATION_TAG {
+            let v = read16(t, e +% 8, big)
+            return if v >= 1 and v <= 8 { v.truncate(u8) } else { 1 }
+        }
+    }
+    1
+}
+
+/// `src` turned by EXIF orientation `o`: 2 mirrors, 3 turns 180 degrees, 4 flips, 5 transposes, 6 turns 90
+/// degrees clockwise, 7 transverses, 8 turns 90 degrees counter-clockwise; anything else copies.
+pub fn orient(comptime T: type, alloc: Allocator, src: View(T), o: u8) core.ImageError!Image(T) {
+    comptime assert_free(T)
+    let swap = o >= 5 and o <= 8
+    let w = if swap { src.height } else { src.width }
+    let h = if swap { src.width } else { src.height }
+    var out = Image(T).init(alloc, w, h, src.channels)?
+    let last_x = (src.width as usize) -% 1
+    let last_y = (src.height as usize) -% 1
+    for y in 0..(h as usize) {
+        for x in 0..(w as usize) {
+            let (sx, sy) = match o {
+                2 => (last_x -% x, y),
+                3 => (last_x -% x, last_y -% y),
+                4 => (x, last_y -% y),
+                5 => (y, x),
+                6 => (y, last_y -% x),
+                7 => (last_x -% y, last_y -% x),
+                8 => (last_x -% y, x),
+                _ => (x, y),
+            }
+            for c in 0..(src.channels as usize) { let _ = out.set(x, y, c, src.at(sx, sy, c)) }
+        }
+    }
+    Ok(out)
+}
+
+test "sniff and decode both formats" (alloc: Allocator) {
+    testing.expect(
+        sniff(&[0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) == Some(Format.Png) and
+            sniff("GIF89a") == None,
+    )?
+    var p = decode(alloc, @embed_file("testdata/gray_2x2.png"))?
+    defer p.deinit()
+    testing.expect(p.data() == [0u8, 64, 128, 255])?
+    let r = decode(alloc, "GIF89a....")
+    testing.expect(png.core_failed(r, DecodeError.UnknownFormat))?
+}
+
+test "exif orientation 6 turns a phone photo upright" (alloc: Allocator) {
+    // Stored 16 x 8, left half red and right half blue, tagged "turn 90 degrees clockwise".
+    let bytes = @embed_file("testdata/halves_exif6.jpg")
+    testing.expect(
+        exif_orientation(bytes) == 6 and
+            exif_orientation(@embed_file("testdata/halves_16x8.jpg")) == 1,
+    )?
+    var im = decode(alloc, bytes)?
+    defer im.deinit()
+    testing.expect(im.width == 8 and im.height == 16)?
+    testing.expect(
+        im.at(4, 2, 0) > 200 and
+            im.at(4, 2, 2) < 40 and
+            im.at(4, 13, 2) > 200 and
+            im.at(4, 13, 0) < 40,
+    )?
+}
+
+test "orient covers all eight" (alloc: Allocator) {
+    // 3 x 2:  a b c / d e f
+    var src = Image(u8).from_slice(alloc, 3, 2, core.GRAY, &[1u8, 2, 3, 4, 5, 6])?
+    defer src.deinit()
+    let want: [_][6]u8 = [
+        [1, 2, 3, 4, 5, 6],
+        [3, 2, 1, 6, 5, 4],
+        [6, 5, 4, 3, 2, 1],
+        [4, 5, 6, 1, 2, 3],
+        [1, 4, 2, 5, 3, 6],
+        [4, 1, 5, 2, 6, 3],
+        [6, 3, 5, 2, 4, 1],
+        [3, 6, 2, 5, 1, 4],
+    ]
+    for i in 0..want.len {
+        var o = orient(u8, alloc, src.view(), (i + 1).truncate(u8))?
+        let ok = o.data() == want[i]
+        o.deinit()
+        testing.expect(ok)?
+    }
+}

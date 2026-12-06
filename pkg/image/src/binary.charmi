@@ -9,6 +9,7 @@ import core.ImageError
 import core.View
 import std.collections.List
 import std.math.float
+import std.mem
 import std.mem.Allocator
 import std.testing
 
@@ -287,23 +288,38 @@ pub fn connected_components(
 ) ImageError!Components {
     if mask.channels != core.GRAY { return Err(ImageError.BadChannels) }
     var labels = Image(u32).init(alloc, mask.width, mask.height, core.GRAY)?
-    let parent_r = filled(u32, alloc, 1, 0)
-    var parent = match parent_r {
-        Ok(p) => p,
-        Err(e) => {
+    var parent = List(u32).init(alloc)
+    var stats = List(Component).init(alloc)
+    var r = provisional_labels(&mut labels, &mut parent, mask, connectivity == Connectivity.Eight)
+    if r.is_ok() {
+        let count = renumber(parent.as_mut_slice())
+        r = measure(&mut labels, parent.as_slice(), count, &mut stats)
+    }
+    parent.deinit()
+    match r {
+        Ok(_) => Ok(Components { labels: labels, stats: stats }),
+        Err(_) => {
             labels.deinit()
-            return Err(e)
+            stats.deinit()
+            Err(ImageError.OutOfMemory)
         },
     }
+}
+
+/// Pass 1: gives each foreground pixel the smallest label among its already-visited neighbours, or a new one,
+/// and records which labels touch in the union-find forest `parent` (entry 0 is the background).
+fn provisional_labels(
+    labels: &mut Image(u32),
+    parent: &mut List(u32),
+    mask: View(u8),
+    eight: bool,
+) mem.AllocError!void {
+    parent.push(0)?
     let w = mask.width as usize
-    let h = mask.height as usize
-    let eight = connectivity == Connectivity.Eight
-    var failed = false
-    // Pass 1: provisional labels, equivalences in `parent`.
-    for y in 0..h {
+    for y in 0..(mask.height as usize) {
         let row = mask.row(y)
-        for x in 0..w {
-            if x < row.len and row[x] != 0 {
+        for x in 0..row.len {
+            if row[x] != 0 {
                 let lab = labels.data()
                 let here = y * w + x
                 let seen = [
@@ -312,58 +328,71 @@ pub fn connected_components(
                     label_at(lab, eight and x > 0 and y > 0, here -% w -% 1),
                     label_at(lab, eight and y > 0 and x + 1 < w, here -% w +% 1),
                 ]
-                var label: u32 = 0
-                for s in seen {
-                    if s != 0 and (label == 0 or s < label) { label = s }
-                }
+                var label = smallest_label(seen)
                 if label == 0 {
                     label = u32.try_from(parent.len()) ?? 0
-                    if parent.push(label).is_err() { failed = true }
-                } else {
-                    for s in seen {
-                        if s != 0 { join(parent.as_mut_slice(), label, s) }
-                    }
+                    parent.push(label)?
+                }
+                for s in seen {
+                    if s != 0 { join(parent.as_mut_slice(), label, s) }
                 }
                 let _ = labels.set(x, y, 0, label)
             }
         }
     }
-    if failed {
-        labels.deinit()
-        parent.deinit()
-        return Err(ImageError.OutOfMemory)
+    Ok()
+}
+
+/// The smallest nonzero label of `seen`, or 0.
+fn smallest_label(seen: [4]u32) u32 {
+    var label: u32 = 0
+    for s in seen {
+        if s != 0 and (label == 0 or s < label) { label = s }
     }
-    // Resolve every provisional label to its root, then number the roots 1, 2, ... in scan order.
-    let p = parent.as_mut_slice()
-    var next: u32 = 0
-    var final = filled(u32, alloc, p.len, 0)
-    var compact = match final {
-        Ok(c) => c,
-        Err(e) => {
-            labels.deinit()
-            parent.deinit()
-            return Err(e)
-        },
+    label
+}
+
+/// Rewrites the forest `parent` in place so `parent[i]` is provisional label i's final label (1, 2, ... in order
+/// of each component's first pixel); returns the number of components.  Every link points to a smaller label,
+/// so one ascending sweep finds the roots and a second numbers them.
+fn renumber(parent: []mut u32) u32 {
+    for i in 1..parent.len {
+        let r = find_root(parent, u32.try_from(i) ?? 0)
+        parent[i] = r
     }
-    let cs = compact.as_mut_slice()
-    for i in 1..p.len {
-        let r = find_root(p, u32.try_from(i) ?? 0) as usize
-        if r == i and i < cs.len {
-            next +%= 1
-            cs[i] = next
+    var count: u32 = 0
+    for i in 1..parent.len {
+        let r = parent[i] as usize
+        if r == i {
+            count +%= 1
+            parent[i] = count
+        } else if r < parent.len {
+            parent[i] = parent[r]
         }
     }
-    for i in 1..p.len {
-        let r = find_root(p, u32.try_from(i) ?? 0) as usize
-        if i < cs.len and r < cs.len { cs[i] = cs[r] }
-    }
-    // Pass 2: final labels and statistics.
-    var stats = List(Component).init(alloc)
-    var sums = List((f64, f64, u16, u16)).init(alloc)  // (sum x, sum y, max x, max y)
-    for n in 1..((next as u64) + 1) {
-        let label = u32.try_from(n) ?? 0
-        let c = Component {
-            label: label,
+    count
+}
+
+/// A component's running sums while `measure` scans.
+const Extent = struct {
+    sum_x: f64,
+    sum_y: f64,
+    max_x: u16,
+    max_y: u16,
+}
+
+/// Pass 2: replaces provisional labels by final ones (`final[provisional]`) and fills `stats` for `count`
+/// components.
+fn measure(
+    labels: &mut Image(u32),
+    final: []u32,
+    count: u32,
+    stats: &mut List(Component),
+) mem.AllocError!void {
+    var extents = List(Extent).init(stats.alloc)
+    for n in 0..count {
+        let blank = Component {
+            label: n +% 1,
             x: 65535,
             y: 65535,
             width: 0,
@@ -372,55 +401,52 @@ pub fn connected_components(
             cx: 0.0,
             cy: 0.0
         }
-        if stats.push(c).is_err() or sums.push((0.0, 0.0, 0, 0)).is_err() { failed = true }
+        let pushed = stats.push(blank)
+        if pushed.is_err() or
+            extents.push(Extent { sum_x: 0.0, sum_y: 0.0, max_x: 0, max_y: 0 }).is_err() {
+            extents.deinit()
+            return Err(mem.AllocError.OutOfMemory)
+        }
     }
     let st = stats.as_mut_slice()
-    let sm = sums.as_mut_slice()
-    for y in 0..mask.height {
-        let lrow = labels.row_mut(y as usize)
-        for x in 0..mask.width {
+    let ex = extents.as_mut_slice()
+    for y in 0..labels.height {
+        let row = labels.row_mut(y as usize)
+        for x in 0..(row.len.truncate(u16)) {
             let xi = x as usize
-            if xi < lrow.len and lrow[xi] != 0 {
-                let id = (lrow[xi] as usize)
-                let label = if id < cs.len { cs[id] } else { 0 }
-                lrow[xi] = label
+            if xi < row.len and row[xi] != 0 {
+                let id = row[xi] as usize
+                let label = if id < final.len { final[id] } else { 0 }
+                row[xi] = label
                 let k = (label as usize) -% 1
-                if k < st.len and k < sm.len {
+                if k < st.len and k < ex.len {
                     st[k].area +%= 1
-                    if x < st[k].x { st[k].x = x }
-                    if y < st[k].y { st[k].y = y }
-                    let (sx, sy, mx, my) = sm[k]
-                    sm[k] = (
-                        sx + (x as f64),
-                        sy + (y as f64),
-                        if x > mx { x } else { mx },
-                        if y > my { y } else { my },
-                    )
+                    st[k].x = if x < st[k].x { x } else { st[k].x }
+                    st[k].y = if y < st[k].y { y } else { st[k].y }
+                    ex[k].sum_x += x as f64
+                    ex[k].sum_y += y as f64
+                    ex[k].max_x = if x > ex[k].max_x { x } else { ex[k].max_x }
+                    ex[k].max_y = if y > ex[k].max_y { y } else { ex[k].max_y }
                 }
             }
         }
     }
     for k in 0..st.len {
-        if k < sm.len {
-            let (sx, sy, mx, my) = sm[k]
-            let a = st[k].area as f64
-            if a > 0.0 {
-                st[k].cx = sx / a
-                st[k].cy = sy / a
-            }
-            st[k].width = mx -% st[k].x +% 1
-            st[k].height = my -% st[k].y +% 1
-        }
+        if k < ex.len { finish(&mut st[k], ex[k]) }
     }
-    sums.deinit()
-    compact.deinit()
-    parent.deinit()
-    if failed {
-        labels.deinit()
-        stats.deinit()
-        return Err(ImageError.OutOfMemory)
+    extents.deinit()
+    Ok()
+}
+
+/// Sets `c`'s size and centroid from its extent.
+fn finish(c: &mut Component, e: Extent) {
+    let a = c.area as f64
+    if a > 0.0 {
+        c.cx = e.sum_x / a
+        c.cy = e.sum_y / a
     }
-    Ok(Components { labels: labels, stats: stats })
+    c.width = e.max_x -% c.x +% 1
+    c.height = e.max_y -% c.y +% 1
 }
 
 /// A gray image from rows of art: '#' is 255, anything else 0.

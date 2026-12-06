@@ -4,6 +4,7 @@
 // 16-bit samples keep their high byte, and 1/2/4-bit gray is scaled to 0..255.  Chunk CRCs are not checked (the
 // zlib stream's Adler-32 is); ancillary chunks other than tRNS are skipped.
 
+import codec.DecodeError
 import core
 import core.Image
 import std.collections.List
@@ -12,19 +13,6 @@ import std.compress.zlib
 import std.mem
 import std.mem.Allocator
 import std.testing
-
-pub const DecodeError = enum {
-    /// The bytes are not a PNG or JPEG image (or not the format asked for).
-    UnknownFormat,
-    /// The data ends early.
-    Truncated,
-    /// A malformed header, chunk, marker or compressed stream.
-    BadData,
-    /// A valid file this decoder does not handle (a JPEG in CMYK, a side over 65535 pixels, ...).
-    Unsupported,
-    /// The pixels could not be allocated.
-    @from(mem.AllocError) OutOfMemory,
-}
 
 const SIGNATURE: [8]u8 = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 
@@ -228,7 +216,13 @@ pub fn decode_png(alloc: Allocator, bytes: []u8) DecodeError!Image(u8) {
 }
 
 /// Inflates and unfilters the image data and expands it to `u8` pixels.
-fn decode_pixels(alloc: Allocator, h: Header, zdata: []u8, palette: []u8, trns: []u8) DecodeError!Image(u8) {
+fn decode_pixels(
+    alloc: Allocator,
+    h: Header,
+    zdata: []u8,
+    palette: []u8,
+    trns: []u8,
+) DecodeError!Image(u8) {
     let samples = samples_of(h.color) as usize
     let bits = samples * (h.depth as usize)
     let bpp = if bits >= 8 { bits / 8 } else { 1 }
@@ -244,15 +238,29 @@ fn decode_pixels(alloc: Allocator, h: Header, zdata: []u8, palette: []u8, trns: 
         Ok(_) => {},
         Err(e) => {
             raw.deinit()
-            return Err(if e == InflateError.OutOfMemory { DecodeError.OutOfMemory } else { DecodeError.BadData })
+            return Err(
+                if e == InflateError.OutOfMemory {
+                    DecodeError.OutOfMemory
+                } else {
+                    DecodeError.BadData
+                },
+            )
         },
     }
     if raw.len() < expected {
         raw.deinit()
         return Err(DecodeError.Truncated)
     }
-    let has_alpha = h.color == GRAY_ALPHA_TYPE or h.color == RGBA_TYPE or (h.color == PALETTE_TYPE and trns.len > 0)
-    let out_ch: u8 = if has_alpha { core.RGBA } else if h.color == GRAY_TYPE { core.GRAY } else { core.RGB }
+    let has_alpha = h.color == GRAY_ALPHA_TYPE or
+        h.color == RGBA_TYPE or
+        (h.color == PALETTE_TYPE and trns.len > 0)
+    let out_ch: u8 = if has_alpha {
+        core.RGBA
+    } else if h.color == GRAY_TYPE {
+        core.GRAY
+    } else {
+        core.RGB
+    }
     let out_r = Image(u8).init(alloc, h.width, h.height, out_ch)
     var out = match out_r {
         Ok(o) => o,
@@ -262,40 +270,14 @@ fn decode_pixels(alloc: Allocator, h: Header, zdata: []u8, palette: []u8, trns: 
         },
     }
     var prev = List(u8).init(alloc)
-    let data = raw.as_mut_slice()
-    var pos: usize = 0
+    let px = Pixels { h: h, samples: samples, palette: palette, trns: trns }
+    var rd = Rows { data: raw.as_mut_slice(), pos: 0, bits: bits, bpp: bpp }
     var failed: ?DecodeError = None
     for p in passes {
-        let pw = count_from(h.width, p.x0, p.dx)
-        let ph = count_from(h.height, p.y0, p.dy)
-        let rb = row_bytes(pw, bits)
-        prev.clear()
-        if pw > 0 and prev.push_n(rb, 0).is_err() { failed = Some(DecodeError.OutOfMemory) }
-        for ry in 0..ph {
-            if pw == 0 or failed.is_some() { break }
-            let kind = byte_at(data, pos)
-            let row_start = pos +% 1
-            pos = row_start +% rb
-            let row = match data.slice_mut(row_start, pos) {
-                Some(r) => r,
-                None => {
-                    failed = Some(DecodeError.Truncated)
-                    break
-                },
-            }
-            match unfilter(kind, row, prev.as_slice(), bpp) {
+        if failed.is_none() {
+            match decode_pass(&mut out, &mut rd, &mut prev, p, &px) {
                 Ok(_) => {},
-                Err(e) => {
-                    failed = Some(e)
-                    break
-                },
-            }
-            let pv = prev.as_mut_slice()
-            let _ = mem.copy(u8, pv, row)
-            let y = (p.y0 as usize) +% ry *% (p.dy as usize)
-            for rx in 0..pw {
-                let x = (p.x0 as usize) +% rx *% (p.dx as usize)
-                put_pixel(&mut out, x, y, h, pv, rx, samples, palette, trns)
+                Err(e) => { failed = Some(e) },
             }
         }
     }
@@ -310,8 +292,66 @@ fn decode_pixels(alloc: Allocator, h: Header, zdata: []u8, palette: []u8, trns: 
     }
 }
 
+/// The inflated rows: the next row's filter byte is at `pos`.
+const Rows = struct {
+    data: []mut u8,
+    pos: usize,
+    /// Bits per pixel, and whole bytes per pixel (at least 1) for the filters.
+    bits: usize,
+    bpp: usize,
+}
+
+/// What `put_pixel` needs to expand a row's samples.
+const Pixels = struct {
+    h: Header,
+    samples: usize,
+    palette: []u8,
+    trns: []u8,
+}
+
+/// Unfilters and stores the rows of pass `p`; `prev` is scratch for the previous row.
+fn decode_pass(
+    out: &mut Image(u8),
+    rd: &mut Rows,
+    prev: &mut List(u8),
+    p: Pass,
+    px: &Pixels,
+) DecodeError!void {
+    let pw = count_from(px.h.width, p.x0, p.dx)
+    let ph = count_from(px.h.height, p.y0, p.dy)
+    if pw == 0 { return Ok() }
+    let rb = row_bytes(pw, rd.bits)
+    prev.clear()
+    prev.push_n(rb, 0)?
+    for ry in 0..ph {
+        let kind = byte_at(rd.data, rd.pos)
+        let row_start = rd.pos +% 1
+        rd.pos = row_start +% rb
+        let row = rd.data.slice_mut(row_start, rd.pos) ?? return Err(DecodeError.Truncated)
+        unfilter(kind, row, prev.as_slice(), rd.bpp)?
+        let pv = prev.as_mut_slice()
+        let _ = mem.copy(u8, pv, row)
+        let y = (p.y0 as usize) +% ry *% (p.dy as usize)
+        for rx in 0..pw {
+            let x = (p.x0 as usize) +% rx *% (p.dx as usize)
+            put_pixel(out, x, y, px.h, pv, rx, px.samples, px.palette, px.trns)
+        }
+    }
+    Ok()
+}
+
 /// Writes pixel `rx` of the unfiltered `row` to (`x`, `y`) of `out`.
-fn put_pixel(out: &mut Image(u8), x: usize, y: usize, h: Header, row: []u8, rx: usize, samples: usize, palette: []u8, trns: []u8) {
+fn put_pixel(
+    out: &mut Image(u8),
+    x: usize,
+    y: usize,
+    h: Header,
+    row: []u8,
+    rx: usize,
+    samples: usize,
+    palette: []u8,
+    trns: []u8,
+) {
     let k = rx *% samples
     let d = h.depth
     if h.color == PALETTE_TYPE {
@@ -356,7 +396,9 @@ test "png gray, rgba and palette" (alloc: Allocator) {
     testing.expect(c.at(2, 1, 0) == 250 and c.at(2, 1, 3) == 128 and c.at(1, 0, 1) == 20)?
     var p = decode_png(alloc, PAL_4X1)?
     defer p.deinit()
-    testing.expect(p.data() == [255u8, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255])?
+    testing.expect(
+        p.data() == [255u8, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255],
+    )?
 }
 
 test "png adam7 16-bit" (alloc: Allocator) {
