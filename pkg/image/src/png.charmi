@@ -1,0 +1,390 @@
+// image.png: a PNG decoder in Charmi over std.compress.zlib (every color type, bit depths 1 to 16, Adam7).
+//
+// Output is `u8`: gray stays one channel, RGB three, and gray+alpha, RGBA and a palette with transparency four;
+// 16-bit samples keep their high byte, and 1/2/4-bit gray is scaled to 0..255.  Chunk CRCs are not checked (the
+// zlib stream's Adler-32 is); ancillary chunks other than tRNS are skipped.
+
+import core
+import core.Image
+import std.collections.List
+import std.compress.inflate.InflateError
+import std.compress.zlib
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+pub const DecodeError = enum {
+    /// The bytes are not a PNG or JPEG image (or not the format asked for).
+    UnknownFormat,
+    /// The data ends early.
+    Truncated,
+    /// A malformed header, chunk, marker or compressed stream.
+    BadData,
+    /// A valid file this decoder does not handle (a JPEG in CMYK, a side over 65535 pixels, ...).
+    Unsupported,
+    /// The pixels could not be allocated.
+    @from(mem.AllocError) OutOfMemory,
+}
+
+const SIGNATURE: [8]u8 = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+/// Whether `bytes` start with the PNG signature.
+pub fn is_png(bytes: []u8) bool { mem.starts_with(u8, bytes, &SIGNATURE) }
+
+/// `s[i]`, or 0 past the end.
+fn byte_at(s: []u8, i: usize) u8 { byte_or(s, i, 0) }
+
+/// `s[i]`, or `default` past the end.
+fn byte_or(s: []u8, i: usize, default: u8) u8 { if i < s.len { s[i] } else { default } }
+
+/// The big-endian `u32` at `at`, or `None` past the end.
+fn be32(b: []u8, at: usize) ?u32 {
+    let s = b.slice(at, at +% 4)?
+    if s.len != 4 { return None }
+    Some((s[0] as u32) << 24 | (s[1] as u32) << 16 | (s[2] as u32) << 8 | (s[3] as u32))
+}
+
+/// The chunk type `name` as the big-endian `u32` it is stored as.
+fn tag(name: []u8) u32 { be32(name, 0) ?? 0 }
+
+/// IHDR's fields.
+const Header = struct {
+    width: u16,
+    height: u16,
+    depth: u8,
+    color: u8,
+    interlaced: bool,
+}
+
+const GRAY_TYPE: u8 = 0
+const RGB_TYPE: u8 = 2
+const PALETTE_TYPE: u8 = 3
+const GRAY_ALPHA_TYPE: u8 = 4
+const RGBA_TYPE: u8 = 6
+
+/// Samples per pixel of a color type (0 if it is invalid).
+fn samples_of(color: u8) u8 {
+    match color {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => 0,
+    }
+}
+
+/// Whether `depth` is allowed for `color` (PNG 11.2.2).
+fn depth_ok(color: u8, depth: u8) bool {
+    match color {
+        0 => depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16,
+        3 => depth == 1 or depth == 2 or depth == 4 or depth == 8,
+        2 | 4 | 6 => depth == 8 or depth == 16,
+        _ => false,
+    }
+}
+
+fn parse_header(d: []u8) DecodeError!Header {
+    if d.len != 13 { return Err(DecodeError.BadData) }
+    let w = be32(d, 0) ?? 0
+    let h = be32(d, 4) ?? 0
+    if w == 0 or h == 0 { return Err(DecodeError.BadData) }
+    let width = u16.try_from(w) ?? return Err(DecodeError.Unsupported)
+    let height = u16.try_from(h) ?? return Err(DecodeError.Unsupported)
+    let depth = d[8]
+    let color = d[9]
+    if not depth_ok(color, depth) { return Err(DecodeError.BadData) }
+    if d[10] != 0 or d[11] != 0 or d[12] > 1 { return Err(DecodeError.BadData) }
+    Ok(Header { width: width, height: height, depth: depth, color: color, interlaced: d[12] == 1 })
+}
+
+/// One Adam7 pass (or the whole image): where its pixels sit in the image.
+const Pass = struct {
+    x0: u16,
+    y0: u16,
+    dx: u16,
+    dy: u16,
+}
+
+const ADAM7: [7]Pass = [
+    Pass { x0: 0, y0: 0, dx: 8, dy: 8 },
+    Pass { x0: 4, y0: 0, dx: 8, dy: 8 },
+    Pass { x0: 0, y0: 4, dx: 4, dy: 8 },
+    Pass { x0: 2, y0: 0, dx: 4, dy: 4 },
+    Pass { x0: 0, y0: 2, dx: 2, dy: 4 },
+    Pass { x0: 1, y0: 0, dx: 2, dy: 2 },
+    Pass { x0: 0, y0: 1, dx: 1, dy: 2 },
+]
+
+const WHOLE: Pass = Pass { x0: 0, y0: 0, dx: 1, dy: 1 }
+
+/// The number of positions `start, start + step, ...` below `n`.
+fn count_from(n: u16, start: u16, step: u16) usize {
+    if start >= n or step == 0 { return 0 }
+    ((n - start - 1) / step) as usize + 1
+}
+
+/// Bytes in one filtered row of `pixels` pixels (without the filter byte).
+fn row_bytes(pixels: usize, bits_per_pixel: usize) usize { (pixels *% bits_per_pixel +% 7) / 8 }
+
+/// The Paeth predictor (PNG 9.4).
+fn paeth(a: u8, b: u8, c: u8) u8 {
+    let p = (a as i32) + (b as i32) - (c as i32)
+    let pa = if p > (a as i32) { p - (a as i32) } else { (a as i32) - p }
+    let pb = if p > (b as i32) { p - (b as i32) } else { (b as i32) - p }
+    let pc = if p > (c as i32) { p - (c as i32) } else { (c as i32) - p }
+    if pa <= pb and pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Undoes filter `kind` on `cur` given the previous (already unfiltered) row `prev` (zeros for the first row)
+/// and `bpp` bytes per complete pixel (at least 1).
+fn unfilter(kind: u8, cur: []mut u8, prev: []u8, bpp: usize) DecodeError!void {
+    for i in 0..cur.len {
+        let left = i -% bpp  // wraps past the end when i < bpp, and then reads 0
+        let a = if i >= bpp { byte_at(cur, left) } else { 0 }
+        let b = byte_at(prev, i)
+        let c = if i >= bpp { byte_at(prev, left) } else { 0 }
+        let pred: u8 = match kind {
+            0 => 0,
+            1 => a,
+            2 => b,
+            3 => (((a as u16) + (b as u16)) / 2).truncate(u8),
+            4 => paeth(a, b, c),
+            _ => return Err(DecodeError.BadData),
+        }
+        cur[i] = cur[i] +% pred
+    }
+    Ok()
+}
+
+/// Sample `k` of a row at bit depth `depth` (1, 2, 4, 8, or 16: the high byte).
+fn sample_at(row: []u8, k: usize, depth: u8) u8 {
+    match depth {
+        8 => byte_at(row, k),
+        16 => byte_at(row, k *% 2),
+        _ => {
+            // 1, 2 or 4 bits, the first sample in the high bits.
+            let bits = (depth % 8) as usize
+            let bit = k *% bits
+            let byte = byte_at(row, bit / 8)
+            let shift = (8 -% bits -% bit % 8).truncate(u8) % 8
+            let all: u8 = 0xff
+            let mask = all >> ((8 -% depth) % 8)
+            (byte >> shift) & mask
+        },
+    }
+}
+
+/// Decodes the PNG `bytes`.
+pub fn decode_png(alloc: Allocator, bytes: []u8) DecodeError!Image(u8) {
+    if not is_png(bytes) { return Err(DecodeError.UnknownFormat) }
+    var at: usize = SIGNATURE.len
+    var header: ?Header = None
+    var palette: []u8 = bytes.slice(0, 0) ?? bytes
+    var trns: []u8 = palette
+    var idat = List(u8).init(alloc)
+    var ended = false
+    while not ended {
+        let len = be32(bytes, at) ?? break
+        let kind = be32(bytes, at +% 4) ?? break
+        let start = at +% 8
+        let data = bytes.slice(start, start +% (len as usize)) ?? break
+        at = start +% (len as usize) +% 4  // data, then the CRC
+        if kind == tag("IHDR") {
+            match parse_header(data) {
+                Ok(h) => { header = Some(h) },
+                Err(e) => {
+                    idat.deinit()
+                    return Err(e)
+                },
+            }
+        } else if kind == tag("PLTE") {
+            palette = data
+        } else if kind == tag("tRNS") {
+            trns = data
+        } else if kind == tag("IDAT") {
+            if idat.extend_from_slice(data).is_err() {
+                idat.deinit()
+                return Err(DecodeError.OutOfMemory)
+            }
+        } else if kind == tag("IEND") {
+            ended = true
+        }
+    }
+    let h = match header {
+        Some(h) => h,
+        None => {
+            idat.deinit()
+            return Err(DecodeError.Truncated)
+        },
+    }
+    if not ended or idat.is_empty() {
+        idat.deinit()
+        return Err(DecodeError.Truncated)
+    }
+    let r = decode_pixels(alloc, h, idat.as_slice(), palette, trns)
+    idat.deinit()
+    r
+}
+
+/// Inflates and unfilters the image data and expands it to `u8` pixels.
+fn decode_pixels(alloc: Allocator, h: Header, zdata: []u8, palette: []u8, trns: []u8) DecodeError!Image(u8) {
+    let samples = samples_of(h.color) as usize
+    let bits = samples * (h.depth as usize)
+    let bpp = if bits >= 8 { bits / 8 } else { 1 }
+    let passes: []Pass = if h.interlaced { &ADAM7 } else { &[WHOLE] }
+    var expected: usize = 0
+    for p in passes {
+        let pw = count_from(h.width, p.x0, p.dx)
+        let ph = count_from(h.height, p.y0, p.dy)
+        if pw > 0 { expected = expected +% ph *% (1 +% row_bytes(pw, bits)) }
+    }
+    var raw = List(u8).init(alloc)
+    match zlib.decompress(zdata, &mut raw, expected) {
+        Ok(_) => {},
+        Err(e) => {
+            raw.deinit()
+            return Err(if e == InflateError.OutOfMemory { DecodeError.OutOfMemory } else { DecodeError.BadData })
+        },
+    }
+    if raw.len() < expected {
+        raw.deinit()
+        return Err(DecodeError.Truncated)
+    }
+    let has_alpha = h.color == GRAY_ALPHA_TYPE or h.color == RGBA_TYPE or (h.color == PALETTE_TYPE and trns.len > 0)
+    let out_ch: u8 = if has_alpha { core.RGBA } else if h.color == GRAY_TYPE { core.GRAY } else { core.RGB }
+    let out_r = Image(u8).init(alloc, h.width, h.height, out_ch)
+    var out = match out_r {
+        Ok(o) => o,
+        Err(_) => {
+            raw.deinit()
+            return Err(DecodeError.OutOfMemory)
+        },
+    }
+    var prev = List(u8).init(alloc)
+    let data = raw.as_mut_slice()
+    var pos: usize = 0
+    var failed: ?DecodeError = None
+    for p in passes {
+        let pw = count_from(h.width, p.x0, p.dx)
+        let ph = count_from(h.height, p.y0, p.dy)
+        let rb = row_bytes(pw, bits)
+        prev.clear()
+        if pw > 0 and prev.push_n(rb, 0).is_err() { failed = Some(DecodeError.OutOfMemory) }
+        for ry in 0..ph {
+            if pw == 0 or failed.is_some() { break }
+            let kind = byte_at(data, pos)
+            let row_start = pos +% 1
+            pos = row_start +% rb
+            let row = match data.slice_mut(row_start, pos) {
+                Some(r) => r,
+                None => {
+                    failed = Some(DecodeError.Truncated)
+                    break
+                },
+            }
+            match unfilter(kind, row, prev.as_slice(), bpp) {
+                Ok(_) => {},
+                Err(e) => {
+                    failed = Some(e)
+                    break
+                },
+            }
+            let pv = prev.as_mut_slice()
+            let _ = mem.copy(u8, pv, row)
+            let y = (p.y0 as usize) +% ry *% (p.dy as usize)
+            for rx in 0..pw {
+                let x = (p.x0 as usize) +% rx *% (p.dx as usize)
+                put_pixel(&mut out, x, y, h, pv, rx, samples, palette, trns)
+            }
+        }
+    }
+    prev.deinit()
+    raw.deinit()
+    match failed {
+        Some(e) => {
+            out.deinit()
+            Err(e)
+        },
+        None => Ok(out),
+    }
+}
+
+/// Writes pixel `rx` of the unfiltered `row` to (`x`, `y`) of `out`.
+fn put_pixel(out: &mut Image(u8), x: usize, y: usize, h: Header, row: []u8, rx: usize, samples: usize, palette: []u8, trns: []u8) {
+    let k = rx *% samples
+    let d = h.depth
+    if h.color == PALETTE_TYPE {
+        let i = sample_at(row, k, d) as usize
+        for c in 0..(3 as usize) { let _ = out.set(x, y, c, byte_at(palette, i *% 3 +% c)) }
+        if out.channels == core.RGBA { let _ = out.set(x, y, 3, byte_or(trns, i, 255)) }
+        return
+    }
+    // Gray below 8 bits scales to 0..255: 1 bit by 255, 2 bits by 85, 4 bits by 17.
+    let scale: u8 = match d {
+        1 => 255,
+        2 => 85,
+        4 => 17,
+        _ => 1,
+    }
+    if h.color == GRAY_TYPE or h.color == GRAY_ALPHA_TYPE {
+        let g = sample_at(row, k, d) *% scale
+        if out.channels == core.GRAY {
+            let _ = out.set(x, y, 0, g)
+        } else {
+            for c in 0..(3 as usize) { let _ = out.set(x, y, c, g) }
+            let _ = out.set(x, y, 3, sample_at(row, k +% 1, d))
+        }
+        return
+    }
+    for c in 0..(out.channels as usize) { let _ = out.set(x, y, c, sample_at(row, k +% c, d)) }
+}
+
+/// The fixtures: tiny PNGs written by Python's zlib (tests/: see each comment for the pixels).
+const GRAY_2X2: []u8 = @embed_file("testdata/gray_2x2.png")  // 8-bit gray [0, 64; 128, 255], filters None/Sub
+const RGBA_3X2: []u8 = @embed_file("testdata/rgba_3x2.png")  // 8-bit RGBA, Up and Paeth filters
+const PAL_4X1: []u8 = @embed_file("testdata/pal_4x1.png")  // 2-bit palette (red, green, blue, white) with tRNS
+const ADAM7_9X9: []u8 = @embed_file("testdata/adam7_9x9.png")  // 16-bit gray, interlaced, pixel = 1000 x + 6000 y
+
+test "png gray, rgba and palette" (alloc: Allocator) {
+    var g = decode_png(alloc, GRAY_2X2)?
+    defer g.deinit()
+    testing.expect(g.channels == core.GRAY and g.data() == [0u8, 64, 128, 255])?
+    var c = decode_png(alloc, RGBA_3X2)?
+    defer c.deinit()
+    testing.expect(c.channels == core.RGBA and c.width == 3 and c.height == 2)?
+    testing.expect(c.at(2, 1, 0) == 250 and c.at(2, 1, 3) == 128 and c.at(1, 0, 1) == 20)?
+    var p = decode_png(alloc, PAL_4X1)?
+    defer p.deinit()
+    testing.expect(p.data() == [255u8, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255])?
+}
+
+test "png adam7 16-bit" (alloc: Allocator) {
+    var im = decode_png(alloc, ADAM7_9X9)?
+    defer im.deinit()
+    var ok = im.width == 9 and im.height == 9
+    for y in 0..(9 as u32) {
+        for x in 0..(9 as u32) {
+            let v = 1000 * x + 6000 * y
+            ok = ok and im.at(x as usize, y as usize, 0) == (v >> 8).truncate(u8)
+        }
+    }
+    testing.expect(ok)?
+}
+
+test "png rejects junk and truncation" (alloc: Allocator) {
+    testing.expect(core_failed(decode_png(alloc, "not a png"), DecodeError.UnknownFormat))?
+    let cut = GRAY_2X2.slice(0, GRAY_2X2.len - 20) ?? GRAY_2X2
+    testing.expect(core_failed(decode_png(alloc, cut), DecodeError.Truncated))?
+}
+
+/// Whether `r` failed with `want` (an image is freed).
+pub fn core_failed(r: DecodeError!Image(u8), want: DecodeError) bool {
+    match r {
+        Ok(im) => {
+            im.deinit()
+            false
+        },
+        Err(e) => e == want,
+    }
+}
