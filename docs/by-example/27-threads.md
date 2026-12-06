@@ -63,8 +63,14 @@ $ charmi run 27-threads.charmi
   let lens = pool.map(&keys, fn |&regions| (k) { count(&regions, *k) })?   // parallel read of `&Map`
   pool.for_each_entry_mut(&mut regions, fn (k, cells) { tick(cells) })        // one task per entry
   pool.chunks_mut(xs.as_mut_slice(), 64, fn (c) { for i in 0..c.len { c[i] += 1 } })   // disjoint chunks
-  let Some((left, right)) = xs.split_at_mut(mid) else { return }             // two halves, two threads
+  let (left, right) = xs.split_at_mut(mid) ?? return                         // two halves, two threads
+  thread.par_for_each_entry_mut(alloc, &mut scores, fn (_, v) { *v *= 2 })  // `_`: the key is not used
   ```
+
+  A parameter the closure does not use is written `_`.  The closure gets each part for one call: change data
+  through its parameter, not a capture; a `&mut` capture, or a captured lock that could keep a parameter past the
+  call, is C0005.  `mem.split_at_mut(xs, i)` splits any `[]mut T`; `thread.par_chunks_mut` and
+  `thread.par_for_each_entry_mut` are the one-call forms.
 
   Two `&mut` of the same list at once do not compile (B0001); a collection of a `@not_sync` type is not `Sync`.
 - `.Relaxed` is the memory ordering of the atomic add. A scope's threads get `thread.GROUP_STACK` (1 MiB);
