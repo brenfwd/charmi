@@ -22,7 +22,6 @@ STAT = re.compile(r"^charmc ct: objects (\d+) aggs (\d+) enums (\d+) steps (\d+)
 PROGRAM = """import std.str
 const SRC: []u8 = @embed_file("lines.txt")
 fn count(src: []u8) usize {
-    @set_eval_quota(100000000)
     var n: usize = 0
     for line in str.lines(src) { n +%= line.len }
     n

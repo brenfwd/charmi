@@ -355,6 +355,20 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* Liveness (the _deep models): every process and every seal/close is weakly fair.  Then every run
+\* terminates (every send returns, every receiver and select sees Closed), and every value sent is
+\* received, handed back or disposed.
+SenderStep(p) == TryStart(p) \/ SendStart(p) \/ SendWake(p) \/ AwaitWake(p)
+ReceiverStep(p) == Recv(p) \/ RecvWake(p)
+SelectStep(p) == SelTry(p) \/ SelBeginEnlist(p) \/ SelEnlist(p) \/ SelWait(p) \/ SelDelist(p) \/ SelChosen(p)
+LiveSpec == /\ Spec
+            /\ \A p \in Senders : WF_vars(SenderStep(p))
+            /\ \A p \in Receivers : WF_vars(ReceiverStep(p))
+            /\ \A p \in Selectors : WF_vars(SelectStep(p))
+            /\ \A c \in Chans : WF_vars(Seal(c)) /\ WF_vars(Close(c))
+EventuallyTerminated == <>Terminated
+EverySendSettles == \A s \in Senders : <>(s \in {g[2] : g \in got} \cup returned \cup disposed)
+
 -----------------------------------------------------------------------------
 (* Properties.  Deadlock (TLC's default check) is the lost wake-up: some    *)
 (* process still waits and no step can wake it.                            *)

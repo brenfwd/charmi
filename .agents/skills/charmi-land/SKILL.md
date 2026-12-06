@@ -31,6 +31,9 @@ description: >-
    skill `jj`): `jj commit -m MSG` then `jj bookmark set <branch> -r @-`, and push with
    `python3 tools/vcs.py push <branch>` (one bookmark only); scripts reach either VCS through `tools/vcs.py`
    (docs/tooling.md "Git or jj").
+   Never `jj workspace forget` + `rm` by hand (unsnapshotted edits vanish with no op-log trace): remove a workspace
+   with `python3 tools/vcs.py -C <main> workspace-remove NAME` (snapshots, refuses unpushed work).  Before
+   `jj rebase -s X`, check `jj log -r 'X:: & working_copies()'`.
 8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"` (it prints the lane's path).  A **fast** lane (nothing
    charmc compiles: not charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml or a std module charmc imports) is
    merged onto the trunk with its fmt/regen drift, runs preflight and GATE_TESTS, and lands alone in minutes;

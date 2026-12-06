@@ -190,8 +190,8 @@ class FixEngineTest(unittest.TestCase):
 
     def test_budget_counts_the_work(self):
         # Typed: the 97 files without the word are neither analyzed nor parsed (the prefilter).
-        # The 3 others are their own programs: a pass that matches (3 analyses, 3 parses) and
-        # verifies (3 analyses), then one that finds nothing (3 analyses, 3 parses).
+        # The first of the 3 is a program; the other two share one probe analysis: a pass that matches (2
+        # analyses), verifies (2) and one that finds nothing (2), 3 parses each pass.
         r_path = self.budget_files()
         r = self.fix("--rule", r_path, "--stats", "--diff", "src")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -200,7 +200,7 @@ class FixEngineTest(unittest.TestCase):
         self.assertEqual(s["prefiltered"], 97)
         self.assertEqual(s["parses"], 6)
         self.assertEqual(s["passes"], 1)
-        self.assertEqual(s["analyses"], 9)
+        self.assertEqual(s["analyses"], 6)
         self.assertEqual(s["rewrites"], 3)
         self.assertEqual(s["parallel"], 0)
         self.assertEqual(r.stdout.count("+pub fn second(b: &Bag) u32 { b.len() }"), 3)

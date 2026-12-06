@@ -1,0 +1,3 @@
+---- MODULE MCParkLot ----
+EXTENDS ParkLot
+====

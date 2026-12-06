@@ -81,6 +81,9 @@ import sema.ct.eval_types.ev_type_expr
 import sema.ct.eval_types.ev_type_op
 import sema.ct.eval_view.ev_call_view
 import sema.ct.eval_view.ev_make_view
+import sema.ct.eval_watch
+import sema.ct.eval_watch.WATCH_MASK
+import sema.ct.eval_watch.Watch
 import sema.ct.keys
 import sema.ct.memory
 import sema.ct.value
@@ -145,8 +148,12 @@ import support.ids.TypeId
 // The bootstrap's per-frame lists (`Frame.locals`, `.objects`, `.defers`) are
 // stacks shared by every frame here, each frame remembering its bases.
 
-pub const DEFAULT_QUOTA: i64 = 1000000
-pub const MAX_CELLS: i64 = 16777216
+/// Comptime evaluation has no step quota: only a generator's
+/// `limit_steps` (`Diagnostics.gen_quota`) bounds its branches and calls.
+pub const NO_STEP_LIMIT: i64 = i64.MAX
+/// The memory cap of one top-level evaluation, in value cells (about 4 GiB of
+/// evaluator heap): what stops a runaway evaluation, with its comptime stack.
+pub const MAX_CELLS: i64 = memory.MAX_CELLS
 pub const MAX_CALL_DEPTH: u32 = 1000
 pub const MAX_FRAME_LABELS: u32 = 10
 pub const MAX_INT_BITS: u64 = 65536
@@ -236,12 +243,14 @@ pub const Evaluator = linear struct {
     pub mut return_ok: bool,
     pub mut returned: bool,
     pub mut returned_error: bool,
+    /// Progress notes and Ctrl-C (eval_watch).
+    pub mut watch: Watch,
 
     pub fn init(alloc: Allocator, site: Span, site_label: Text) Evaluator {
         Evaluator {
             site: site,
             site_label: site_label,
-            quota: DEFAULT_QUOTA,
+            quota: NO_STEP_LIMIT,
             branches: 0,
             work: 0,
             depth: 0,
@@ -260,6 +269,7 @@ pub const Evaluator = linear struct {
             return_ok: false,
             returned: false,
             returned_error: false,
+            watch: Watch.init(),
         }
     }
 
@@ -274,6 +284,8 @@ pub const Evaluator = linear struct {
     /// in).
 
     pub fn deinit(self: Self) void {
+        var w = self.watch
+        w.stop()
         let Evaluator {
             site: _,
             site_label: _,
@@ -293,6 +305,10 @@ pub const Evaluator = linear struct {
             flow_value: _,
             flow_error: _,
             scratch,
+            return_ok: _,
+            returned: _,
+            returned_error: _,
+            watch: _,
         } = self
         vals.deinit()
         frames.deinit()
@@ -652,28 +668,23 @@ pub fn later(cx: &mut Cx, qualname: []u8) Abort!Value {
 /// One backward branch or call; false after C0002.
 pub fn tick(cx: &mut Cx, span: ?Span) Abort!bool {
     cx.ev.branches +%= 1
+    if cx.ev.branches & WATCH_MASK == 0 { eval_watch.poll(cx, span)? }
     if cx.ev.branches <= cx.ev.quota { return Ok(true) }
     over_quota(cx, span)
 }
 
-/// C0002 for the quota (always false).
+/// C0002 for a generator's `limit_steps` (always false).
 pub fn over_quota(cx: &mut Cx, span: ?Span) Abort!bool {
     let q = cx.ev.quota
     let m = cx.ds.mark()
-    cx.ds.push("compile-time evaluation exceeded its quota of ")?
+    cx.ds.push("the generator ran past its `limit_steps` of ")?
     push_i64(cx, q)?
     cx.ds.push(" backward branches and calls")?
     let message = cx.ds.since(m)
-    let h = cx.ds.mark()
-    cx.ds.push("raise it with `@set_eval_quota(n)` in the evaluation (the current quota is ")?
-    push_i64(cx, q)?
-    cx.ds.push(
-        "); every back edge of a `while`, `loop` or `for`, every `continue` and every call counts 1, and so does copying or creating ",
+    let help = cx.ds.text(
+        "raise `limit_steps` in the `[[build.generate]]` entry; outside a generator comptime has no step limit",
     )?
-    push_i64(cx, WORK_CELLS)?
-    cx.ds.push(" scalar values or one aggregate value (decisions D-141, D-144)")?
-    let help = cx.ds.since(h)
-    _ = fail1(cx, "C0002", message, span, "the quota ran out here", Some(help))?
+    _ = fail1(cx, "C0002", message, span, "the generator's step limit ran out here", Some(help))?
     Ok(false)
 }
 
@@ -736,6 +747,9 @@ fn is_aggregate(ts: &Types, t: TypeId) bool { memory.is_aggregate(ts, t) }
 /// Bulk work: `cells` of work costs one quota unit per WORK_CELLS; false
 /// after C0002.
 pub fn charge(cx: &mut Cx, cells: i64, span: ?Span) Abort!bool {
+    // A copy or walk bigger than the memory cap (a token tree doubled 40 times) never ends in
+    // useful time: C0002 at once, as a value that big would be.
+    if cells > MAX_CELLS { return over_memory(cx, cells, span) }
     cx.ev.work = sat_add(cx.ev.work, cells)
     if cx.ev.work < WORK_CELLS { return Ok(true) }
     let units = cx.ev.work / WORK_CELLS
@@ -743,6 +757,21 @@ pub fn charge(cx: &mut Cx, cells: i64, span: ?Span) Abort!bool {
     cx.ev.branches = sat_add(cx.ev.branches, units)
     if cx.ev.branches <= cx.ev.quota { return Ok(true) }
     over_quota(cx, span)
+}
+
+/// C0002 for one copy or walk of `cells` value cells, over the memory cap (always false).
+fn over_memory(cx: &mut Cx, cells: i64, span: ?Span) Abort!bool {
+    let m = cx.ds.mark()
+    cx.ds.push("compile-time evaluation would copy or walk ")?
+    push_i64(cx, cells)?
+    cx.ds.push(" value cells at once, over the memory bound of ")?
+    push_i64(cx, MAX_CELLS)?
+    let message = cx.ds.since(m)
+    let help = cx.ds.text(
+        "comptime has no step limit, but one value it copies or walks must fit its memory bound",
+    )?
+    _ = fail1(cx, "C0002", message, span, "this value is too large", Some(help))?
+    Ok(false)
 }
 
 pub fn is_linear(cx: &mut Cx, ty: TypeId) Abort!bool { types_kind.is_linear(cx.ts, ty) }
