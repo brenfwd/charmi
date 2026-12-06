@@ -73,7 +73,7 @@ class IdsTest(unittest.TestCase):
         n = 0
         with open(IDS, encoding="utf-8") as f:
             for line in f:
-                m = re.match(r"pub const (\w+): (?:i32|u8) = (0x[0-9A-Fa-f]+|\d+)\s+// (\w+) (toServer|toClient) (\w+)", line)
+                m = re.match(r"pub const (\w+): (?:i64|u8) = (0x[0-9A-Fa-f]+|\d+)\s+// (\w+) (toServer|toClient) (\w+)", line)
                 if m is None:
                     self.assertNotRegex(line, r"^pub const", f"an ID line without its minecraft-data name: {line}")
                     continue
@@ -102,7 +102,7 @@ class IdsTest(unittest.TestCase):
         self.assertGreaterEqual(len(rows), 60)
         named = {(st, d, n) for st, d, _, n, _ in rows}
         for line in ids.splitlines():
-            m = re.match(r"pub const \w+: i32 = 0x[0-9A-F]+\s+// (configuration|play) (toServer|toClient) (\w+)", line)
+            m = re.match(r"pub const \w+: i64 = 0x[0-9A-F]+\s+// (configuration|play) (toServer|toClient) (\w+)", line)
             if m and m.group(3) not in SKIPPED:
                 self.assertIn(m.groups(), named, f"{m.groups()} has no row in docs/minecraft-protocol.md")
         for state, direction, hexid, name, md_fields in rows:
@@ -127,7 +127,7 @@ def _skipped():
     with open(IDS, encoding="utf-8") as f:
         ids = f.read()
     for c in consts:
-        m = re.search(rf"pub const {c}: i32 = 0x[0-9A-F]+\s+// play toServer (\w+)", ids)
+        m = re.search(rf"pub const {c}: i64 = 0x[0-9A-F]+\s+// play toServer (\w+)", ids)
         SKIPPED.add(m.group(1))
     return consts
 
@@ -222,7 +222,7 @@ class TablesTest(unittest.TestCase):
             handled.add(c)
         with open(IDS, encoding="utf-8") as f:
             ids = f.read()
-        every = set(re.findall(r"pub const (PLAY_SB_\w+): i32", ids))
+        every = set(re.findall(r"pub const (PLAY_SB_\w+): i64", ids))
         self.assertEqual(handled | set(SKIP_CONSTS), every)
         self.assertEqual(handled & set(SKIP_CONSTS), set())
         self.assertEqual(len(every), len(table("play", "toServer")))

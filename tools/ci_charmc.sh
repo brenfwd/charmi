@@ -10,14 +10,25 @@
 # The `charmc` stage: charmc's test blocks (`charmc test charmc`), the corpus
 # (run_tests.py), the readable dump goldens (tests/charmc/golden.py), the examples
 # (examples/check.py), the tools' goldens (tests/charmc/tooling.py) and the
-# build cache (tests/charmc/test_buildcache.py).  Each step prints its seconds;
+# build cache and every other tests/charmc/test_*.py (discovered; ci_skip.txt lists the exceptions).  Each step prints its seconds;
 # the stage fails if any step fails.
 set -eu
 cd "$(dirname "$0")/.." || exit 2
 # scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1)
 scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }
 
+# The tests/charmc modules `check` runs: every test_*.py not named in ci_skip.txt.
+unit_modules() {
+    for f in tests/charmc/test_*.py; do
+        mod=$(basename "$f" .py)
+        grep -q "^$mod " tests/charmc/ci_skip.txt || echo "$mod"
+    done
+}
+
 case "${1:-}" in
+list)
+    unit_modules
+    ;;
 build)
     exec uv run python tests/charmc/wasm_build.py
     ;;
@@ -63,19 +74,16 @@ check)
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python examples/check.py
     # charmc's tools (audit, fmt, bindgen, ...) against their goldens
     step uv run python tests/charmc/tooling.py
-    # the build cache's command-line contract (spec 8.7): hits, misses, replayed errors, --no-cache,
-    # corrupt entries, eviction, `charmc cache` (a charmc that stores no entry fails here instead of skipping)
-    step env CHARMI_BUILDCACHE_REQUIRED=1 uv run python -m unittest tests.charmc.test_buildcache
-    # the `charmi` command: new / init, help, --version, target/, edition, in temporary directories
-    step uv run python -m unittest tests.charmc.test_charmi_cmd
-    # `charmi doc` and doc examples: the site, escaping, links, search, `charmi test` running examples
-    step uv run python -m unittest tests.charmc.test_charmi_doc
-    # the built-in lint rules: each fixture of tests/fmt_builtin against its findings and --fix goldens
-    step env CHARMC="$charmc" uv run python -m unittest tests.charmc.test_builtin_lints
+    # every tests/charmc/test_*.py module, discovered (a new module runs with no edit here), except the
+    # ones in tests/charmc/ci_skip.txt (each with its reason; tests/unit/test_ci_discover.py enforces this).
+    # test_buildcache's contract (spec 8.7) must be exercised, not skipped: a charmc that stores no entry fails.
+    for mod in $(unit_modules); do
+        step env CHARMC="$charmc" CHARMI_BUILDCACHE_REQUIRED=1 uv run python -m unittest "tests.charmc.$mod"
+    done
     exit $status
     ;;
 *)
-    echo "usage: tools/ci_charmc.sh build | check RCFILE" >&2
+    echo "usage: tools/ci_charmc.sh build | check RCFILE | list" >&2
     exit 2
     ;;
 esac

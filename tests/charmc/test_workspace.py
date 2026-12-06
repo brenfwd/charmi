@@ -54,7 +54,7 @@ class LayoutTests(WorkspaceTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "     Created program package `lint` in tools/lint/\n"
                                    "       Added tools/lint to `[workspace] members` in charmi.toml\n"
-                                   "        Next: cd tools/lint && charmi run\n")
+                                   "        Next: cd tools/lint && charmi run (and `charmi test`)\n")
         self.assertEqual(self.read("charmi.toml"), '[workspace]\nmembers = ["crates/*", "tools/lint"]\n')
 
     def test_one_lock_one_target(self) -> None:
@@ -127,7 +127,7 @@ class LayoutTests(WorkspaceTest):
                                           "  ok      app (crates/app)\n"
                                           "  ok      util (crates/util)\n"), r.stderr)
         self.write("crates/util/src/util.charmi", self.read("crates", "util", "src", "util.charmi")
-                   .replace("testing.expect_eq(u32, 5,", "testing.expect_eq(u32, 6,"))
+                   .replace("testing.expect_eq(5,", "testing.expect_eq(6,"))
         r = self.charmi("test")
         self.assertEqual(r.returncode, 1)
         self.assertIn("  FAILED  util (crates/util)\n", r.stderr)
@@ -146,7 +146,7 @@ class LayoutTests(WorkspaceTest):
                                             "  ok      app (crates/app)\n"
                                             "  ok      util (crates/util)\n"), par.stderr)
         self.write("crates/util/src/util.charmi", self.read("crates", "util", "src", "util.charmi")
-                   .replace("testing.expect_eq(u32, 5,", "testing.expect_eq(u32, 6,"))
+                   .replace("testing.expect_eq(5,", "testing.expect_eq(6,"))
         r = self.charmi("test", "-j", "2")
         self.assertEqual(r.returncode, 1)
         self.assertIn("  FAILED  util (crates/util)\n", r.stderr)
@@ -163,7 +163,7 @@ class LayoutTests(WorkspaceTest):
         r = self.charmi("new", "--lib", "crates/zed", "--vcs", "none")
         self.assertEqual(r.returncode, 0, r.stderr)
         main = self.read("crates", "app", "src", "main.charmi")
-        self.write("crates/app/src/main.charmi", main.replace("Ok()", "let x: u32 = true\n    Ok()"))
+        self.write("crates/app/src/main.charmi", main.replace("    env.stdout()", "    let x: u32 = true\n    env.stdout()"))
         r = self.charmi("test", "-j", "2")
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("internal compiler error", r.stderr)
@@ -176,9 +176,9 @@ class LayoutTests(WorkspaceTest):
         self.charmi("new", "tools/lint", "--vcs", "none")
         r = self.charmi("tree")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, "app\n└── util v0.0.0 (path ../util)\n\nutil\n\nlint\n")
+        self.assertEqual(r.stdout, "app v0.1.0\n└── util v0.1.0 (path ../util)\n\nutil v0.1.0\n\nlint v0.1.0\n")
         r = self.charmi("tree", "-p", "lint")
-        self.assertEqual(r.stdout, "lint\n")
+        self.assertEqual(r.stdout, "lint v0.1.0\n")
         self.assertEqual(self.charmi("build").returncode, 0)
         r = self.charmi("clean", "-p", "app")
         self.assertEqual(r.returncode, 0, r.stderr)
