@@ -73,8 +73,26 @@ BASE_FLAGS = ("-O2", "-fPIC")
 die = functools.partial(_common.die, "cdep_build")
 
 
+# Set (with CHARMI_LLVM_LIBC_CACHE at a worktree's view, tools/vendored_view.py): where entries are built and kept.
+SHARED_ENV = "CHARMI_VENDORED_SHARED_CACHE"
+
+
 def cache_root(override: str = "") -> str:
-    return override or staticlink.cache_root()
+    """Where entries are built: ``override``, else the shared cache behind a worktree's view, else
+    ``staticlink.cache_root()``."""
+    return override or os.environ.get(SHARED_ENV, "").strip() or staticlink.cache_root()
+
+
+def link_into_view(final: str) -> str:
+    """``final`` built in the shared cache is linked into the view charmc reads (``staticlink.cache_root()``) when
+    that is another directory.  Returns ``final``."""
+    view = staticlink.cache_root()
+    if os.path.dirname(final) == view or not os.environ.get(SHARED_ENV, "").strip() or not os.path.isdir(view):
+        return final
+    link = os.path.join(view, os.path.basename(final))
+    if not os.path.lexists(link):
+        os.symlink(final, link)
+    return final
 
 
 class Lib:
@@ -207,11 +225,11 @@ def build(name: str, target: str, cache: str, libc_dir: str) -> str:
     final = os.path.join(cache, entry_name(lib, target, rhash))
     os.makedirs(cache, exist_ok=True)
     if cache_entry.is_complete(final):
-        return final
+        return link_into_view(final)
     with cache_entry.exclusive(final):
         if cache_entry.is_complete(final):
-            return final
-        return build_locked(lib, target, libc_dir, clang, lrecipe, rhash, final)
+            return link_into_view(final)
+        return link_into_view(build_locked(lib, target, libc_dir, clang, lrecipe, rhash, final))
 
 
 def build_locked(lib: Lib, target: str, libc_dir: str, clang: str, lrecipe: str, rhash: str, final: str) -> str:
