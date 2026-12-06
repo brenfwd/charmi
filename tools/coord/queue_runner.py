@@ -774,6 +774,14 @@ def cmd_status_page(args: argparse.Namespace) -> int:
 EVICT_POLL_SECONDS = 3.0  # how often a running stage looks for a manual eviction request
 
 
+def running_commands(pid: int, limit: int = 3) -> str:
+    """The newest commands of the session `pid` leads (a stage started its own), so a timeout names the test that was
+    still running: a hang shows one stuck command, load a different one each time."""
+    ps = subprocess.run(["ps", "--sid", str(pid), "-o", "args="], capture_output=True, text=True, check=False)
+    lines = [line.strip()[:200] for line in ps.stdout.splitlines() if line.strip()]
+    return " | ".join(lines[-limit:])
+
+
 def kill_group(proc: subprocess.Popen) -> None:
     """Kill a stage's process group (it started its own session) and reap it."""
     with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -852,8 +860,9 @@ class Steps:
                     kill_group(proc)
                     raise Preempted() from None
                 if time.monotonic() >= deadline:
+                    running = running_commands(proc.pid)
                     kill_group(proc)
-                    ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
+                    ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s; still running: {running}"
                     break
         if write_log:
             self.write_stage_log(stage, ok, out)

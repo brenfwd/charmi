@@ -1366,6 +1366,12 @@ class SpotResumeTest(unittest.TestCase):
             self.assertEqual(qr.spot_progress(path, "t2"), [])
             self.assertEqual(qr.spot_progress(path, ""), [])
 
+    def test_a_timeout_names_the_command_still_running(self):
+        proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertIn("sleep 30", qr.running_commands(proc.pid))
+
     def test_a_chunk_timeout_is_infra(self):
         self.assertTrue(qr.policy.is_infra(f"x test: no result in {qr.SPOT_CHUNK_TIMEOUT} s"))
 
