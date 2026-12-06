@@ -315,29 +315,31 @@ class PrecheckTest(NeverWaits, unittest.TestCase):
         self.assertEqual(self.lanes("landed"), ["good"])
         self.assertNotIn(" BISECT ", self.events())
 
-    def test_a_fast_lane_landing_never_waits_for_a_check_and_a_check_yields_to_it(self):
+    def test_a_waiting_fast_lane_does_not_drop_a_precheck(self):
         self.patch(qr.lane_class, "classify", lambda lane_dir, old, new, *args: (
             lane_class.FAST if "fast" in lane_dir or "fast" in new else lane_class.GATED, []))
         self.commit("g", "g.txt", "g\n")
+        self.commit("f", "f.txt", "f\n")
         self.add("g")
+        self.patch(qr, "classified", lambda *args: (lane_class.FAST, []))
+        self.add("f")  # a fast lane is pending while g is checked
         worktree = self.fast_steps.worktree
-        self.fast_steps.preempt = lambda: bool(fast_lane.landable(worktree))
-        stages = []
+        self.fast_steps.preempt = qr.HEAVY.is_set  # the runner's wiring: only a batch's heavy stage preempts
+        self.assertTrue(fast_lane.landable(worktree))
+        self.assertEqual(fast_lane.precheck_one(worktree, self.fast_steps), 1)
+        self.assertRegex(self.events(), r" CHECKED g tip=\w+")
+        self.assertNotIn(" dropped", self.events())
 
-        def preflight(*args, **kwargs):  # the gated lane's check is mid-stage when a fast lane is queued
-            stages.append("preflight")
-            self.commit("f", "f.txt", "f\n")
-            self.patch(qr, "classified", lambda *args: (lane_class.FAST, []))
-            self.add("f")
-            raise qr.Preempted()
-
-        self.fast_steps.preflight = preflight
-        self.assertEqual(fast_lane.precheck_one(worktree, self.fast_steps), 0)
-        self.assertIn(" NOTE precheck of g dropped: a fast lane is waiting", self.events())
-        self.assertNotIn(" CHECKED ", self.events())
-        self.fast_steps.preflight = lambda *a, **k: (True, "")
-        self.assertEqual(fast_lane.run_pass(worktree, self.fast_steps, self.main), 1)
-        self.assertEqual(self.lanes("landed"), ["f"])
+    def test_a_precheck_runs_the_smoke_its_diff_touches_alone(self):
+        self.commit("s", "std/x.charmi", "x\n")
+        self.commit("t", "tools/t.py", "x\n")
+        self.add("s")
+        self.add("t")
+        worktree = self.fast_steps.worktree
+        self.assertEqual(fast_lane.precheck_one(worktree, self.fast_steps), 1)
+        self.assertEqual(fast_lane.precheck_one(worktree, self.fast_steps), 1)
+        smokes = [c for c in self.fast_steps.calls if c.startswith("smoke")]
+        self.assertEqual(len(smokes), 1)
 
     def test_a_gated_batch_mid_gate_lets_a_fast_lane_land_then_spots_again_on_the_moved_master(self):
         self.commit("g", "g.txt", "g\n")
@@ -361,12 +363,23 @@ class PrecheckTest(NeverWaits, unittest.TestCase):
         self.assertIn(" MASTER moved: merging origin/master into integ", self.events())
         self.assertEqual(self.steps.calls.count("spot"), 2)  # once on the batch, once on the moved master
 
-    def test_a_batch_never_waits_for_the_check(self):
+    def test_an_unprechecked_lane_is_never_batched(self):
         self.commit("a", "a.txt", "a\n")
         self.add("a")
-        self.patch(fast_lane, "precheck_one", lambda worktree, steps: 0)  # the fast worker is busy elsewhere
+        self.patch(fast_lane, "precheck_one", lambda worktree, steps: 0)  # no precheck has run for it
         self.drain()
-        self.assertEqual(self.lanes("landed"), ["a"])
+        self.assertEqual(self.lanes("landed"), [])
+        self.assertEqual(self.lanes("pending"), ["a"])
+        self.assertNotIn(" TRAIN ", self.events())
+
+    def test_a_failed_precheck_holds_the_lane_for_its_author_and_never_batches_it(self):
+        self.commit("bad", "lint-bad", "x")
+        self.add("bad")
+        self.assertEqual(fast_lane.precheck_one(self.fast_steps.worktree, self.fast_steps), 1)
+        self.assertEqual(self.lanes(qr.NEEDS_AUTHOR), ["bad"])
+        self.drain()
+        self.assertEqual(self.lanes("landed"), [])
+        self.assertNotIn(" TRAIN ", self.events())
 
 
 if __name__ == "__main__":
