@@ -34,7 +34,6 @@ const SRC: [COUNT][]u8 = [EMBEDS]
 
 /// Per table: 1000 per pool, one per entry, the length of its sequence name.
 fn tally() !u64 {
-    @set_eval_quota(4_000_000_000)
     var s: u64 = 0
     for src in SRC {
         defer let t = json.decode_text(Table, heap.page(), src)?
@@ -68,7 +67,6 @@ import std.heap
 const ZIP: []u8 = @embed_file("z.zip")
 
 fn count() usize {
-    @set_eval_quota(4_000_000_000)
     var ar = zip.Archive.open(heap.page(), ZIP, zip.Limits {}).ok() ?? return 0
     let n = ar.entries().len
     ar.deinit()
