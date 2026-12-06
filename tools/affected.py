@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CI_STAGES = (
     "corpus", "cache_twice", "cross", "static", "std", "std_opt", "pkg", "examples",
-    "minecraft", "minecraft_load", "fmt", "llvm", "lsp", "vscode", "charmc", "performance",
+    "game_server", "game_server_load", "fmt", "llvm", "lsp", "vscode", "charmc", "performance",
 )
 BOOTSTRAP_STAGES = ("bootstrap", "bootstrap_full")
 ALL = CI_STAGES + BOOTSTRAP_STAGES
@@ -70,7 +70,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("docs/spec/*",), ("corpus", "vscode", "performance"),
      "tests/unit/test_std_thread_sync.py, editors/vscode/test (spec examples, keywords), tests/unit/test_std_perf.py"),
     (("docs/internals/*",), ("performance",), "tests/unit/test_std_perf.py's corpus"),
-    (("docs/minecraft-protocol.md",), ("minecraft", "static"), "tests/minecraft/test_data.py (static runs it too)"),
+    (("docs/minecraft-protocol.md",), ("game_server", "static"), "tests/minecraft/test_data.py (static runs it too)"),
     (("docs/*", "CLAUDE.md", "AGENTS.md", "README.md", ".agents/*", ".claude/*", ".gitignore"), (),
      "documentation"),
     # The editor extension: only its own tests read it (no test outside editors/ names it).
@@ -91,10 +91,10 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("tests/charmc/bootstrap_corpus.py", "tests/known_failures.txt"), ("bootstrap_full",), "the stage-2 corpus"),
     (("tests/charmc/*",), ("charmc",), "the charmc stage's goldens and tools tests"),
     # The Minecraft server's protocol tests (tools/ci_static.sh runs them --static too).
-    (("tests/minecraft/*",), ("minecraft", "minecraft_load", "static"), "examples/minecraft's tests"),
+    (("tests/minecraft/*",), ("game_server", "game_server_load", "static"), "examples/minecraft's tests"),
     # examples/minecraft: examples/check.py builds it, tests/minecraft and tests/lsp/test_minecraft.py drive it,
     # the static stage builds it --static, fmt checks the examples tree.
-    (("examples/minecraft/*",), ("examples", "minecraft", "minecraft_load", "static", "fmt", "lsp"),
+    (("examples/minecraft/*",), ("examples", "game_server", "game_server_load", "static", "fmt", "lsp"),
      "the Minecraft server"),
     # The other examples.
     (("examples/*",), ("examples", "fmt", "corpus", "static", "lsp", "performance", "charmc"), "an example"),

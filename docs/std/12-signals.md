@@ -41,6 +41,6 @@ Compared with other languages: Rust's `ctrlc` / `signal-hook` crates and
 Go's `signal.Notify(ch, os.Interrupt)` deliver to a channel the same way;
 Go's channel is the closest (here the `Channel` is fiber-aware, and the
 capability comes from `Env`, so a library cannot take over signals
-behind `main`'s back).  Examples: examples/minecraft saves its world on
+behind `main`'s back).  Examples: a game server saves its world on
 Ctrl-C; `charmi watch` stops its run's program on SIGTERM / SIGHUP.
 

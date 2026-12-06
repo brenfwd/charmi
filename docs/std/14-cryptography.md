@@ -23,7 +23,7 @@ static library): `crypto.blake2b(data)` (BLAKE2b-512), `crypto.blake2s(data)` (B
 long is `InvalidLength`, a digest length outside 1..64 (`Blake2s`: 1..32) a compile error.
 SHA-3 and SHAKE hold an `EVP_MD_CTX` and are linear (`finish` / `finish_into(out)` / `deinit` consume them):
 `var x = crypto.Shake128.init(); x.update(m); x.finish_into(&mut out)`.  A `Digest` is public data: `eq` is constant
-time, `hex()` and `{}` give lowercase hex.  `crypto.legacy.Sha1` / `Md5` are for protocols that fix them (Minecraft's
+time, `hex()` and `{}` give lowercase hex.  `crypto.legacy.Sha1` / `Md5` are for protocols that fix them (a legacy protocol's
 server hash, offline UUIDs); `Md5` and `Blake2b256` are refused in a FIPS build.
 
 
@@ -118,7 +118,7 @@ g.deinit()
   for each message (a counter, or `Random.fill`).
 * **`Aes128Cfb8`** (`encryptor` / `decryptor` / `encryptor_for` / `decryptor_for`,
   `update`, `update_in_place`, `deinit`) is a stream cipher **without integrity** (`@audited`),
-  kept for protocols that mandate it (Minecraft).  Not for new protocols:
+  kept for protocols that mandate it (a legacy protocol).  Not for new protocols:
   use GCM.
 * **RSA** (`RsaPrivateKey.generate(rng, bits)` with `bits` a
   `Range(u32, 1024, 4097)`, `public_key_der`, `decrypt_pkcs1v15`;

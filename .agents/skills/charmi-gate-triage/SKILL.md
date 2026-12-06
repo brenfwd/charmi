@@ -43,7 +43,7 @@ branch from `origin/integ` and is pushed fast-forward to `origin/integ` (`charmi
 | `performance (serial) FAIL` | a CPU-time budget | re-run alone: `./x q -- uv run python tests/run_tests.py --perf`; never widen a budget because it failed under load |
 | no summary line, exit 137 | killed for memory | `~/.local/state/charmi-rss-guard.log`; a finding, not "still running" |
 | a corpus variant or `cache_twice` FAIL, log says `SAMPLED ... seed S` | the train's full gate samples: one variant per case (every 8th: all five), `--cache-smoke` cases by seed (tree hash); master-ci runs all | reproduce with the same seed: `./x run -- ./ci.sh --only=corpus --sample=S`; a variant RED that never reproduces sampled is master-ci's |
-| `minecraft load` FAIL once, passes alone | a known load flake | re-run that stage; if it repeats, it is a bug |
+| `game server load` FAIL once, passes alone | a known load flake | re-run that stage; if it repeats, it is a bug |
 
 The train's full gate (`gate.sh full`) is sampled (`./ci.sh --sample`, seeded by HEAD's tree hash: the same tree
 picks the same work) and runs the bootstrap only when `charmc/`, the seed, the LLVM pin or what builds charmc changed
