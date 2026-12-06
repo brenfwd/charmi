@@ -224,16 +224,28 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 
 | Option | Effect |
 |---|---|
-| `--rule FILE` | that plugin alone (`builtin:NAME` a built-in rule; without it only plugins' rules run, the built-ins are `charmc fmt`'s); the compiler's own fixes are skipped |
+| `--rule FILE` | that plugin alone (`builtin:NAME` a built-in rule, `builtin:option-chain` T0909's `x?.f` -> `(x?).f`); the compiler's own fixes are skipped |
+| `--progress` | a line on standard error as each analysis and file starts (the default when standard error is a terminal) |
 | `-e 'PATTERN => REPLACEMENT'` | a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt plugins, above): `charmi fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types; repeatable; alone (beside `--rule`'s plugins), no compiler fixes |
 | `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it |
-| `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing; `--check` exits 1 when something is pending |
+| `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing, for every mode (a package or workspace, `--rule`, `builtin:` rules, `-e`, compiler fixes; exit 0); `--check` is the same and exits 1 when something is pending |
+| `-v`, `--verbose` | also list the files without fixes (by default only files with fixes get an `applied N fixes to PATH` line, then one `charmi fix: ...` summary line per kind: rewrites by rule, compiler fixes) |
 | `--allow-dirty` | write into a git tree whose paths have uncommitted changes (refused otherwise) |
 | `--verify=parse` | each file alone, its passes only parsed, files in parallel on the native workers (fmt.fixpoint) |
 | `--stats` | the counted work: `fix-stats: files= prefiltered= parses= passes= analyses= rewrites= rolled_back= cycles= parallel=` |
 
 Files named on the command line without any of the rules' required words are neither analyzed nor parsed (the
 prefilter).  Decision `fx-typed`.
+
+The stages after the typed rewrites need no analysis per file:
+
+* the built-in rules' fixes (`charmi fmt --fix`'s, at any level) are applied file by file, parsed only, in parallel;
+* one analysis per program (its entry module first, the other inputs as overlays) finds the T0909 sites that
+  `--rule builtin:option-chain` parenthesizes (the edit keeps today's meaning, so it is not re-checked) and which
+  files have a compiler diagnostic: only those get the compiler fixes, each of which re-analyzes the program.
+
+T0909 is not a `charmi fmt` built-in: whether `x?` unwraps an option or an error union is sema's answer, and fmt
+reads one file without types.
 
 The engine is `charmc/src/tools/fix/typed.charmi`; the driver is `charmc/src/lsp/fixcmd.charmi`:
 
@@ -697,3 +709,18 @@ lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
   `-j` and `CHARMI_TEST_JOBS` still win.
 - `./x queue add`'s smoke runs the lane's `--tests` through `./x remote q test` (machost, local fallback) when machost
   is usable, then `./ci.sh --smoke --affected` locally (fmt, goldens, Linux-only stages) with no `GATE_TESTS`.
+
+## Model checking with TLA+
+
+Concurrency and protocol designs (std.sync channels and select, the landing queue's state machine) have TLA+ specs
+in `specs/tla/<area>/`, each with a README mapping the spec to the code; skill `charmi-tla` says when to write one.
+
+- Install (user-local, no sudo): `./x tla install` runs `tools/tla/install.sh`, which fetches pinned, sha256-checked
+  tla2tools.jar v1.8.0 (TLC, SANY, PlusCal; MIT) and Apalache 0.63.0 (Apache-2.0) into `~/.local/opt/charmi-tla`,
+  and a Temurin JDK 21 when no JDK 17+ is found.  These
+  are developer tools: nothing is vendored into or linked by Charmi.
+- Check: `./x tla check SPEC.tla [--cfg CFG] [--workers N] [--heap 4g] [--timeout S]` runs TLC on every
+  `SPEC_*.cfg` next to the spec (or `--cfg`) inside charmi.slice, 4 workers and a 4 GB heap by default; one verdict
+  line per model, and on a violation the trace with only the variables each step changed.  `--apalache --length N`
+  runs Apalache instead (it needs type annotations).  `./x tla sany SPEC` parses; `./x tla pcal SPEC` translates
+  PlusCal.  Full output: `build/tla/<model>.log`.

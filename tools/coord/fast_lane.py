@@ -38,7 +38,9 @@ PUSH_ATTEMPTS = 3  # merges onto a trunk that moved under the checks before the 
 SEEN_T2_VERDICT = "master-ci-t2.seen"  # the same for T2 (`latest-t2`)
 SEEN_VERDICT = "master-ci.seen"  # under the queue directory: the last master-ci verdict line acted on
 INFRA = "INFRA"  # check's answer for a red that is the machine's (queue_policy.REQUEUE): the lane is tried again later
+PRECHECK_LANE = "queue-precheck"  # the worktree charmi-queue-precheck of the gated lanes' own check
 BUSY = threading.Lock()  # held while a pass runs: the runner starts itself again on new code only between passes
+PRECHECK_BUSY = threading.Lock()  # the same for a precheck
 
 
 def git(worktree: str, *argv: str):
@@ -56,7 +58,7 @@ def run_pass(worktree: str, steps, main: str) -> int:
         return 0
     check_master_ci(worktree, steps)
     qr.release_moved(worktree)
-    lanes = [e for e in qr.pending() if e.lane_path in LANDS_ALONE and not qr.held(worktree, e) and not qr.backed_off(e)]
+    lanes = landable(worktree)
     # stable: priority lanes first, then the fast ones (seconds) before the optimistic ones (a quick tier), each oldest first
     lanes.sort(key=lambda e: (not e.priority, e.lane_path == OPTIMISTIC))
     landed = 0
@@ -64,17 +66,36 @@ def run_pass(worktree: str, steps, main: str) -> int:
         qr.fetch_or_log(worktree)
         qr.release_moved(worktree)  # a land takes minutes: a held lane whose branch moved meanwhile need not wait for the next pass
         landed += land(worktree, steps, entry, main)
-    return landed + (qr.PRECHECK and precheck_one(worktree, steps))
+    return landed
+
+
+def landable(worktree: str) -> list:
+    """The pending lanes of the fast path that are neither held nor backed off."""
+    return [e for e in qr.pending() if e.lane_path in LANDS_ALONE and not qr.held(worktree, e) and not qr.backed_off(e)]
+
+
+def take_idle() -> bool:
+    """Take both workers' locks without waiting (never released: the runner execs itself); False when one is mid-pass."""
+    if not BUSY.acquire(blocking=False):
+        return False
+    if PRECHECK_BUSY.acquire(blocking=False):
+        return True
+    BUSY.release()
+    return False
 
 
 def precheck_one(worktree: str, steps) -> int:
-    """With nothing left to land: the per-lane check of the oldest gated lane that has none at its tip (one a pass,
-    so a new fast lane never waits behind several).  1 when a lane was checked."""
+    """The per-lane check of the oldest gated lane that has none at its tip (one a pass).  1 when a lane was checked;
+    0 when none needs it, or a fast lane arrived and the check was dropped (steps.preempt: it runs again later)."""
     for entry in qr.pending():
         tip = qr.rev(worktree, entry.ref)
         if (entry.lane_path == GATED and not entry.priority and tip and entry.checked_at != tip
                 and not qr.backed_off(entry) and not is_ancestor(worktree, tip, qr.ORIGIN_TRUNK)):
-            precheck(worktree, steps, entry, tip)
+            try:
+                precheck(worktree, steps, entry, tip)
+            except qr.Preempted:
+                qr.log(f"NOTE precheck of {entry.lane} dropped: a fast lane is waiting; it is checked again later")
+                return 0
             return 1
     return 0
 
@@ -87,19 +108,19 @@ def precheck(worktree: str, steps, entry, tip: str) -> None:
     if not os.path.exists(entry.path):  # a batch took it meanwhile: the batch decides
         return
     if held:
-        hold(worktree, entry, held)
+        hold(worktree, entry, held, tip)
         return
     with contextlib.suppress(FileNotFoundError):
         qr.update_entry(entry.path, checked_at=tip)
         qr.log(f"CHECKED {entry.lane} tip={tip[:8]} (gated, {int(time.time() - started)} s): green alone on {qr.ORIGIN_TRUNK}")
 
 
-def hold(worktree: str, entry, held: tuple[str, str]) -> None:
+def hold(worktree: str, entry, held: tuple[str, str], tip: str) -> None:
     """Act on prepare's or check's answer: an infrastructure failure backs the lane off (it stays pending), anything
-    else holds it for its author."""
+    else holds it for its author, at the `tip` that was checked (the branch may have moved meanwhile)."""
     kind, details = held
     if kind != INFRA:
-        qr.hold_for_author(entry, kind, details, worktree)
+        qr.hold_for_author(entry, kind, details, worktree, tip=tip)
         return
     with contextlib.suppress(FileNotFoundError):
         qr.update_entry(entry.path, not_before=time.time() + qr.policy.REQUEUE_SECONDS)
@@ -115,6 +136,20 @@ def loop(worktree: str, steps, main: str, pause) -> None:
                 worked = run_pass(worktree, steps, main)
         except Exception as err:  # the thread must outlive one bad pass; the next pass tries again
             qr.log(f"NOTE fast-lane pass failed: {err!r}")
+        if not worked:
+            pause(60.0)
+
+
+def precheck_loop(worktree: str, steps, pause) -> None:
+    """The prechecks' thread: one gated lane's check at a time, only while no fast lane waits; `pause` when idle."""
+    while True:
+        worked = 0
+        try:
+            with PRECHECK_BUSY:
+                if qr.PRECHECK and not qr.HEAVY.is_set() and qr.fetch_or_log(worktree) and not landable(worktree):
+                    worked = precheck_one(worktree, steps)
+        except Exception as err:
+            qr.log(f"NOTE precheck pass failed: {err!r}")
         if not worked:
             pause(60.0)
 
@@ -139,7 +174,7 @@ def land(worktree: str, steps, entry, main: str) -> bool:
         held = (prepare(worktree, steps, entry, tip, lane_path)
                 or check(steps, worktree, entry, full=attempt == 0, optimistic=lane_path == OPTIMISTIC))
         if held:
-            hold(worktree, entry, held)
+            hold(worktree, entry, held, tip)
             return False
         with qr.push_lock():
             pushed = git(worktree, "push", "-q", "origin", f"HEAD:{qr.TRUNK}")

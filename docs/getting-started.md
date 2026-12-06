@@ -10,12 +10,13 @@ dependencies. `charmc` is the same program under the compiler's name.
 ## 1. Build the toolchain
 
 There are no binary releases yet. You build `charmi` from this repository. The compiler is written in Charmi, so
-the build starts from a checked-in seed (a WebAssembly build of an earlier compiler) and uses it to build the
-current one.
+the build starts from a seed (a WebAssembly build of an earlier compiler, a GitHub release asset pinned by sha256 in
+`third_party/deps.toml`, downloaded once and cached) and uses it to build the current one.
 
 You need:
 
-- a git checkout of this repository (it contains the seed; the build needs no download beyond `uv sync`),
+- a git checkout of this repository, and network access for the first build (the seed and the vendored libraries'
+  sources are downloaded once, checked and cached under `~/.cache/charmi/`),
 - Linux x86-64, or arm64 macOS (see below),
 - Python 3.12 and [uv](https://docs.astral.sh/uv/),
 - LLVM 22.1 with its static libraries. `tools/llvm_config.py` finds it through `CHARMI_LLVM_CONFIG`,
@@ -26,14 +27,14 @@ You need:
 Then, in the checkout:
 
 ```sh
-uv sync
-uv run python tests/charmc/wasm_build.py
-export PATH=$PWD/build/bin:$PATH
+./x doctor        # checks the prerequisites above
+make install      # builds the compiler and the vendored libraries; installs `charmi` and `charmc` in ~/.local/bin
 charmi --version
 ```
 
-The second command builds the compiler and links `build/bin/charmi` (and `build/bin/charmc`) to it. The first
-build takes about 12 minutes; later builds of a changed tree take 2-3 minutes, and an unchanged tree costs
+This is the one install path, the same as the README's (`make install PREFIX=/usr/local` installs elsewhere; make
+sure `~/.local/bin` is on your `PATH`). The first build takes 3-4 minutes with `wasmtime` and `lld` installed (about
+12 without); later builds of a changed tree take 2-3 minutes, and an unchanged tree costs
 nothing, because results are cached in `~/.cache/charmi-chain/`. The last command prints something like:
 
 ```text

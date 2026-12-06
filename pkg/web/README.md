@@ -1,0 +1,73 @@
+# Web apps in Charmi: a 5-minute quickstart
+
+A Charmi web app is `std.http` (routes and handlers), `std.db.orm` (a database checked at compile time) and a
+page.  The package `web` (this directory) adds the larger pieces on top: a front-end site with live reload, PWA
+and push notifications, WebSockets, OIDC and Tailscale login.
+
+## 1. Make the app (1 minute)
+
+```sh
+charmi new todo --template web
+cd todo
+charmi run          # serving http://127.0.0.1:8080
+```
+
+Open http://127.0.0.1:8080, add a todo, and reload: it is stored in `app.db` (SQLite).  `charmi test` runs the
+app's tests on an in-memory database; `charmi watch run` restarts the server on every save.
+
+## 2. Read what it made (2 minutes)
+
+`src/main.charmi` is the whole app:
+
+```charmi
+const Todo = struct {
+    @orm.primary_key pub id: i64,
+    pub title: String,
+    pub done: bool,
+}
+
+const Db = orm.Database(struct { pub todos: Todo }, sqlite.Driver)
+
+fn show(db: &Db, req: &http.Request, res: &mut http.Response) !void {
+    let id = req.param_as(i64, "id")?                                      // 400 when not a number
+    defer let todo = db.first_as(Todo, { SELECT * FROM todos WHERE id = $id })?
+    res.json(&todo)                                                        // 404 when there is no row
+}
+```
+
+- **The table is the struct.**  `db.create_tables()` makes `todos` from `Todo`; the SQL inside `{ }` is checked
+  against it when the app compiles (a misspelled column is a compile error at that token).
+- **Handlers share the database through `&Db`.**  `http.serve_with(&env, addr, &db, ROUTES)` hands the state to
+  every handler; statements on a shared `&Db` take the connection's lock while they run, so concurrent requests
+  take turns and nothing needs a `Mutex` of yours.  More state: a struct with a `db: Db` field.
+- **Responses.**  `res.text(s)`, `res.html(s)`, `res.bytes(type, data)` and `res.json(&v)` return `HttpError!void`:
+  write one as the handler's last line, or with `?` before more code.  `res.status(201).json(&v)` sets the status.
+- **Requests.**  `req.json(T)?` decodes the body (400 when it is not a `T`), `req.body()` is the raw bytes,
+  `req.param_as(T, "name")?`, `req.query("name")`, `req.header("name")`, `req.cookie("name")`.
+- **Errors pick the status.**  `?` on an `HttpError` answers its status (`NotFound` 404, `BadRequest` 400); any
+  other error is 500.
+- **The page** is `src/page.html`, compiled into the binary with `@embed_file`.
+
+## 3. Change it (2 minutes)
+
+Add a route that marks a todo done:
+
+```charmi
+fn finish(db: &Db, req: &http.Request, res: &mut http.Response) !void {
+    let id = req.param_as(i64, "id")?
+    let changed = db.exec { UPDATE todos SET done = true WHERE id = $id }?
+    if changed == 0 { return Err(http.HttpError.NotFound) }
+    res.status(204)
+    Ok()
+}
+```
+
+and list it in `ROUTES`: `http.post("/api/todos/{id}/done", finish)`.
+
+## Next
+
+- [docs/std/29-http.md](../../docs/std/29-http.md): routes, guards, cookies, Server-Sent Events, shutdown.
+- [docs/std/30-typed-sql.md](../../docs/std/30-typed-sql.md): the ORM's statements, rows, transactions and migrations.
+- [docs/front-ends.md](docs/front-ends.md): a TypeScript or bundled front end served by `web.Site`;
+  [push.md](docs/push.md) and [sockets.md](docs/sockets.md) for push notifications and WebSockets.
+- `charmi package` makes a release archive (`charmi new` writes the `version` it needs).

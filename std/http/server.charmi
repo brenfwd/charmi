@@ -116,12 +116,14 @@ pub const Request = struct {
     pub path: []u8,
     /// The target's query (after the `?`; empty without one).
     pub query_text: []u8,
-    /// The whole body (a chunked one decoded).
-    pub body: []u8,
+    content: []u8,
     params: Params,
     alloc: Allocator,
     stop: Consumer(u8),
     peer_addr: ?net.SocketAddr,
+
+    /// The whole body (a chunked one decoded); the client's `ClientResponse.body()` has the same form.
+    pub fn body(self: &Self) []u8 { self.content }
 
     /// The method (`"GET"`).
     pub fn method(self: &Self) []u8 { self.head.method }
@@ -165,7 +167,7 @@ pub const Request = struct {
     /// The body decoded as JSON into a `T` (`std.json`'s reflection: strings and lists from the request's
     /// allocator); `BadRequest` (400) when it is not JSON or not a `T`.
     pub fn json(self: &Self, comptime T: type) HttpError!T {
-        match json.decode_text(T, self.alloc, self.body) {
+        match json.decode_text(T, self.alloc, self.content) {
             Ok(v) => Ok(v),
             Err(_) => Err(HttpError.BadRequest),
         }
@@ -174,7 +176,7 @@ pub const Request = struct {
     /// The body parsed as JSON, unchecked against any type; `BadRequest` (400) when it is not valid JSON, so
     /// `?` works in a handler.  Free the document with `deinit`.
     pub fn json_value(self: &Self) HttpError!json.Document {
-        match json.parse(self.alloc, self.body) {
+        match json.parse(self.alloc, self.content) {
             Ok(d) => Ok(d),
             Err(_) => Err(HttpError.BadRequest),
         }
@@ -183,7 +185,7 @@ pub const Request = struct {
     /// `json`, strictly (`json.decode_strict`): a key `T` has no field for, or a missing `?T` key, is
     /// `BadRequest` too.  A `??T` field (a merge patch's) may still be left out.
     pub fn json_strict(self: &Self, comptime T: type) HttpError!T {
-        match json.decode_text_strict(T, self.alloc, self.body) {
+        match json.decode_text_strict(T, self.alloc, self.content) {
             Ok(v) => Ok(v),
             Err(_) => Err(HttpError.BadRequest),
         }
@@ -202,6 +204,8 @@ pub const Request = struct {
 pub const Upgraded = wire.Upgraded
 
 // ---- responses -----------------------------------------------------------------------------------------------
+
+const TEXT_PLAIN: []u8 = "text/plain; charset=utf-8"
 
 const Phase = enum { Pending, Streaming, Ended }
 
@@ -279,25 +283,38 @@ pub const Response = struct {
         self.phase != Phase.Pending or self.code != 200 or self.body.len() > 0 or self.broken
     }
 
+    // `text`, `html`, `bytes` and `json` all return `HttpError!void`: a handler's last line, or `?` mid-body.
     /// `s` as `text/plain; charset=utf-8`.
-    pub fn text(self: &mut Self, s: []u8) void { self.bytes("text/plain; charset=utf-8", s) }
+    pub fn text(self: &mut Self, s: []u8) HttpError!void { self.bytes(TEXT_PLAIN, s) }
 
     /// `s` as `text/html; charset=utf-8`.
-    pub fn html(self: &mut Self, s: []u8) void { self.bytes("text/html; charset=utf-8", s) }
+    pub fn html(self: &mut Self, s: []u8) HttpError!void {
+        self.bytes("text/html; charset=utf-8", s)
+    }
 
     /// `data` as the body, with this `Content-Type` (unless a `header` call set one).
-    pub fn bytes(self: &mut Self, content_type: []u8, data: []u8) void {
+    pub fn bytes(self: &mut Self, content_type: []u8, data: []u8) HttpError!void {
+        self.put(content_type, data)
+        Ok()
+    }
+
+    fn put(self: &mut Self, content_type: []u8, data: []u8) void {
         if not self.typed { _ = self.header("Content-Type", content_type) }
         self.body.clear()
         if self.body.extend_from_slice(data).is_err() { self.broken = true }
     }
 
-    /// `*v` encoded as JSON (`std.json`'s reflection) as `application/json`.
-    /// For a single-row container (`orm.OneRow(R)`), writes the row as JSON, or is `Err(HttpError.NotFound)` when
-    /// empty (the 404), so a handler ends with `return res.json(&row)`.
+    /// `*v` encoded as JSON (`std.json`'s reflection) as `application/json`.  An empty optional (`?R`) or
+    /// single-row result (`orm.OneRow(R)`) is `Err(HttpError.NotFound)` (the 404), so a handler ends with
+    /// `res.json(&row)`.
     pub fn json(self: &mut Self, comptime T: type, v: &T) HttpError!void {
         comptime if param.is_one_row(T) {
             match v.get() {
+                Some(row) => self.encode_json(row),
+                None => return Err(HttpError.NotFound),
+            }
+        } else if param.is_option(T) {
+            match v {
                 Some(row) => self.encode_json(row),
                 None => return Err(HttpError.NotFound),
             }
@@ -307,34 +324,17 @@ pub const Response = struct {
         Ok()
     }
 
-    /// `*v` (an optional `?R` or `orm.OneRow(R)`) encoded as JSON, or 404 Not Found when empty.
-    pub fn json_or_404(self: &mut Self, comptime T: type, v: &T) void {
-        comptime if param.is_one_row(T) {
-            match v.get() {
-                Some(row) => self.encode_json(row),
-                None => self.not_found(),
-            }
-        } else if param.is_option(T) {
-            match v {
-                Some(row) => self.encode_json(row),
-                None => self.not_found(),
-            }
-        } else {
-            @compile_error("Response.json_or_404: expected an optional (?T) or orm.OneRow(T)")
-        }
-    }
-
     fn encode_json(self: &mut Self, comptime T: type, v: &T) void {
         var lw = ListWriter.init(self.alloc)
         var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
         let ok = json.encode(T, v, &mut w).is_ok()
-        if ok { self.bytes("application/json", lw.bytes()) } else { self.broken = true }
+        if ok { self.put("application/json", lw.bytes()) } else { self.broken = true }
         lw.deinit()
     }
 
     fn not_found(self: &mut Self) void {
         _ = self.status(404)
-        self.text("not found\n")
+        self.put(TEXT_PLAIN, "not found\n")
     }
 
     /// An embedded file (`@embed_dir`'s `Dir.entry`): 404 for `None`, 304 when the request's `If-None-Match`
@@ -347,14 +347,14 @@ pub const Response = struct {
         if req.header("if-none-match") is Some(want) and param.etag_listed(&e, want) {
             return self.not_modified()
         }
-        self.bytes(param.content_type_of(e.path), e.bytes)
+        self.put(param.content_type_of(e.path), e.bytes)
     }
 
     /// Sets a strong `ETag` (the sha256 of `bytes`, quoted) and answers 304 when the request's `If-None-Match`
     /// (a list, `W/` weak tags, or `*`) names it.  True = 304 sent: return; else send the body yourself.
     ///
     ///     if res.etag_bytes(req, photo) { return Ok() }
-    ///     res.bytes("image/png", photo)
+    ///     res.bytes("image/png", photo)  // the handler's last line
     pub fn etag_bytes(self: &mut Self, req: &Request, bytes: []u8) bool {
         let hex = sha256(bytes).hex()
         var tag: [66]u8 = [34u8] ** 66
@@ -502,7 +502,7 @@ pub const Response = struct {
         self.broken = false
         self.typed = false
         let r = reason(code)
-        self.text(r)
+        self.put(TEXT_PLAIN, r)
         if self.body.extend_from_slice("\n").is_err() { self.broken = true }
     }
 
@@ -1294,7 +1294,7 @@ fn build_req(
         head: head,
         path: path,
         query_text: query_text,
-        body: body,
+        content: body,
         params: Params.none(),
         alloc: alloc,
         stop: *stop,

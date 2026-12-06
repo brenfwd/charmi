@@ -23,6 +23,7 @@ import lsp.actions.eq
 import lsp.actions.error_counts
 import lsp.actions.format_action_text
 import lsp.actions.formatted_line_edits
+import lsp.actions.message_of
 import lsp.actions.passes
 import lsp.actions.published
 import lsp.actions.ran_linearity
@@ -72,11 +73,14 @@ pub fn only_passing_fix(
     acts: &Actions,
     diag: u32,
     text: []u8,
+    analyses: &mut u32,
 ) Abort!?usize {
     var found: ?usize = None
     for k in 0..acts.acts.len() {
         let a = acts.acts[k]
-        if a.diag == diag and passes(env, an, how, before, before_lin, acts, &a, text)? {
+        if a.diag != diag { continue }
+        *analyses +%= 1
+        if passes(env, an, how, before, before_lin, acts, &a, text)? {
             if found.is_some() { return Ok(None) }
             found = Some(k)
         }
@@ -107,17 +111,90 @@ pub fn machine_applicable(
     acts: &Actions,
     text: []u8,
     set: FixSet,
+    memo: &mut FixMemo,
 ) Abort!?usize {
+    defer var key = List(u8).init(acts.buf.alloc)
     for k in 0..acts.acts.len() {
         let diag = acts.acts[k].diag
-        if first_candidate(acts, k) and in_set(acts, &acts.acts[k], set) {
-            let only = only_passing_fix(env, an, how, before, before_lin, acts, diag, text)?
-            if only is Some(j) and acts.acts.get(j) is Some(a) and machine_applicable_fix(a, 1) {
-                return Ok(Some(j))
-            }
+        if not first_candidate(acts, k) or not in_set(acts, &acts.acts[k], set) { continue }
+        key_of(an, acts, diag, text, &mut key)?
+        if memo.failed(key.as_slice()) { continue }
+        let only = only_passing_fix(
+            env,
+            an,
+            how,
+            before,
+            before_lin,
+            acts,
+            diag,
+            text,
+            &mut memo.analyses,
+        )?
+        if only is Some(j) and acts.acts.get(j) is Some(a) and machine_applicable_fix(a, 1) {
+            return Ok(Some(j))
         }
+        memo.remember(key.as_slice())?
     }
     Ok(None)
+}
+
+/// What `fix_text` did: the fixes applied, and the analyses run for them (counted work).
+pub const Fixed = struct {
+    pub applied: u32,
+    pub analyses: u32,
+}
+
+/// What `fix_text` keeps across its rounds on one file: the diagnostics whose fixes did not pass their check
+/// (by `key_of`, as spans move from round to round), so a later round does not analyze them again, and the
+/// analyses run (counted work, `--stats`' `fix_analyses`).
+pub const FixMemo = linear struct {
+    keys: List(u8),
+    ends: List(usize),
+    pub mut analyses: u32,
+
+    pub fn init(alloc: mem.Allocator) FixMemo {
+        FixMemo { keys: List(u8).init(alloc), ends: List(usize).init(alloc), analyses: 0 }
+    }
+
+    pub fn deinit(self: Self) void {
+        let FixMemo { keys, ends, analyses: _ } = self
+        keys.deinit()
+        ends.deinit()
+    }
+
+    /// Whether a diagnostic of key `key` already had no passing fix.
+    pub fn failed(self: &Self, key: []u8) bool {
+        var from: usize = 0
+        for end in self.ends {
+            if (self.keys.as_slice().slice(from, end) ?? "") == key { return true }
+            from = end
+        }
+        false
+    }
+
+    pub fn remember(self: &mut Self, key: []u8) Abort!void {
+        self.keys.extend_from_slice(key)?
+        self.ends.push(self.keys.len())
+    }
+}
+
+// Into `out`, diagnostic `diag`'s message and each of its fixes (title, and per edit the text replaced and
+// the new text): the same in a later round unless an applied fix changed what it touches.
+fn key_of(an: &Analysis, acts: &Actions, diag: u32, text: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    add(out, message_of(an, diag))?
+    for a in acts.acts {
+        if a.diag != diag { continue }
+        add(out, "\x00")?
+        add(out, acts.text(a.title_from, a.title_to))?
+        for e in acts.edits.as_slice().slice(a.first, a.first +% a.count) ?? continue {
+            add(out, "\x01")?
+            add(out, text.slice(e.start as usize, e.end as usize) ?? "")?
+            add(out, "\x02")?
+            add(out, acts.text(e.from, e.to))?
+        }
+    }
+    Ok()
 }
 
 /// `text` of the file `path` with every machine-applicable fix applied, one
@@ -130,14 +207,16 @@ pub fn fix_text(
     text: []u8,
     set: FixSet,
     out: &mut List(u8),
-) Abort!u32 {
+) Abort!Fixed {
     out.clear()
+    defer var memo = FixMemo.init(alloc)
     add(out, text)?
     let how = Reanalyze { srv: None, doc: 0, path: path }
     var applied: u32 = 0
     defer var next = List(u8).init(alloc)
     while applied < MAX_FIXES {
         errdefer var an = Analysis.init(alloc)
+        memo.analyses +%= 1
         analysis.analyze(env, &mut an, path, &out, None)?
         errdefer var acts = Actions.init(alloc)
         collect(env, &an, &out, 0, u32_of(out.len()), &mut acts)?
@@ -152,6 +231,7 @@ pub fn fix_text(
             &acts,
             out.as_slice(),
             set,
+            &mut memo,
         )?
         if pick is Some(k) and acts.acts.get(k) is Some(a) {
             let _ = format_action_text(alloc, &out, path, &acts, a, &mut next)?
@@ -164,7 +244,7 @@ pub fn fix_text(
         an.deinit()
         if pick.is_none() { break }
     }
-    Ok(applied)
+    Ok(Fixed { applied: applied, analyses: memo.analyses })
 }
 
 /// Per-file analysis and candidate action cache used while streaming

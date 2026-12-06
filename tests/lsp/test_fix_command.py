@@ -116,7 +116,39 @@ class FixCommandTest(unittest.TestCase):
         self.assertIn("+    defer c.close()", r.stdout)
         self.assertIn("+    defer p.deinit()", r.stdout)
         self.assertIn("would apply 2 fixes to", r.stderr)
+        self.assertIn("charmi fix: 2 compiler fixes pending in 1 file", r.stderr)
         self.assertEqual(self.text(), PROGRAM)
+
+    def test_check_exits_1_when_fixes_are_pending_and_writes_nothing(self):
+        r = run("fix", "--check", self.path)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("+    defer c.close()", r.stdout)
+        self.assertEqual(self.text(), PROGRAM)
+
+    def test_dry_run_with_a_builtin_rule_prints_the_diff(self):
+        src = "fn f(a: u32) u32 {\n    let b = (a + 1)\n    b\n}\n\npub fn main() void {}\n"
+        with open(self.path, "w") as f:
+            f.write(src)
+        r = run("fix", "--diff", "--rule", "builtin:needless-parens", self.path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("+    let b = a + 1", r.stdout)
+        self.assertEqual(self.text(), src)
+
+    def test_expr_rewrite_runs_alone_not_the_web_move(self):
+        src = "import std.web\n\nfn f(a: u32) u32 {\n    a\n}\n\npub fn main() void {}\n"
+        with open(self.path, "w") as f:
+            f.write(src)
+        r = run("fix", "--allow-dirty", "-e", "$x.zzz() => $x.yyy()", self.path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.text(), src)
+
+    def test_needless_parens_dropped_after_a_bare_if_value(self):
+        src = "fn f(a: u32) u32 {\n    var x = 0\n    x |= (if a > 1 { 1 } else { 2 })\n    x\n}\n\npub fn main() void {}\n"
+        with open(self.path, "w") as f:
+            f.write(src)
+        r = run("fix", "--rule", "builtin:needless-parens", "--allow-dirty", self.path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("x |= if a > 1 { 1 } else { 2 }", self.text())
 
     def test_fix_writes_and_leaves_only_the_ambiguous_error(self):
         r = run("fix", self.path)
@@ -133,7 +165,7 @@ class FixCommandTest(unittest.TestCase):
     def test_usage(self):
         r = run("fix")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("usage: charmi fix [FILE|DIR...] [--rule FILE]... [-e 'PATTERN => REPLACEMENT']...", r.stderr)
+        self.assertIn("usage: charmi fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']...", r.stderr)
         r = run("fix", "--frobnicate", self.path)
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown option `--frobnicate`", r.stderr)
@@ -253,7 +285,9 @@ class FixCommandTest(unittest.TestCase):
         self.assertEqual(via_json, fixed)
         again = run("fix", self.path)
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertIn("applied 0 fixes to", again.stderr)
+        self.assertNotIn("applied 0 fixes", again.stderr)
+        self.assertNotIn("charmi fix:", again.stderr)
+        self.assertIn("applied 0 fixes to", run("fix", "-v", self.path).stderr)
         self.assertEqual(self.read_bytes(), fixed)
         return fixed
 
@@ -264,7 +298,7 @@ class FixCommandTest(unittest.TestCase):
         self.write_bytes(PROGRAM.encode())
         self.assertEqual(run("fix", self.path).returncode, 0)
         once = self.read_bytes()
-        self.assertIn("applied 0 fixes to", run("fix", self.path).stderr)
+        self.assertNotIn("applied 0 fixes", run("fix", self.path).stderr)
         self.assertEqual(self.read_bytes(), once)
 
     def test_fix_keeps_a_bom(self):
