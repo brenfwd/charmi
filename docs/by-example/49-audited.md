@@ -20,8 +20,7 @@ fn tags_equal(a: []u8, b: []u8) bool {
     diff == 0
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     out.println("same: {}", tags_equal("s3cret", "s3cret"))?
     out.println("different: {}", tags_equal("s3cret", "s3creT"))?

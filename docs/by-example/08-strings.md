@@ -17,8 +17,7 @@ fn command(word: []u8) []u8 {
     }
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     let line: Str = "  name = Charmi  "  // `Str`: a UTF-8 view
     let (k, v) = line.trim().split_once("=") ?? ("", "")

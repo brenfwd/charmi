@@ -6,8 +6,7 @@ floats are `f32` and `f64`. There are no implicit conversions between number typ
 ```charmi
 import std.io
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
 
     let n = 7  // an unsuffixed integer with no other type is i32

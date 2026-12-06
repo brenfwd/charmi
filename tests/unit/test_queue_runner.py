@@ -1716,6 +1716,42 @@ class FormattableTests(unittest.TestCase):
         self.assertEqual(qr.formattable(paths), ["std/json.charmi", "charmc/src/cli.charmi"])
 
 
+class FixDriftCompilerTest(unittest.TestCase):
+    def run_fix_drift(self, build_ok: bool, argvs: list | None = None) -> list[str]:
+        steps = qr.Steps(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, steps.worktree, True)
+        os.makedirs(os.path.join(steps.worktree, "std"))
+        with open(os.path.join(steps.worktree, "std", "a.charmi"), "w", encoding="utf-8") as f:
+            f.write("")
+        names: list[str] = []
+
+        def fake_sh(name, *argv, **kw):
+            names.append(name)
+            if argvs is not None:
+                argvs.append(argv)
+            if name == "fmt-compiler-build":
+                return build_ok, "build"
+            return True, "/head/charmc\n"
+
+        with mock.patch.object(steps, "sh", fake_sh), mock.patch.object(steps, "regen", lambda: (True, "")), \
+                mock.patch.object(qr, "git", lambda *a, **k: mock.Mock(stdout="")):
+            steps.fix_drift(["std/a.charmi"])
+        return names
+
+    def test_builds_heads_compiler_before_naming_it_and_formatting(self):
+        self.assertEqual(self.run_fix_drift(True), ["fmt-compiler-build", "fmt-compiler", "fmt"])
+
+    def test_build_does_not_need_uv_on_path(self):
+        argvs: list = []
+        self.run_fix_drift(True, argvs)
+        build = [a for a in argvs[0] if not a.endswith("charmc-slot")]
+        self.assertEqual(build[0], sys.executable)
+        self.assertNotIn("uv", build)
+
+    def test_a_failed_build_never_falls_back_to_a_stale_dev_compiler(self):
+        self.assertEqual(self.run_fix_drift(False), ["fmt-compiler-build"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

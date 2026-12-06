@@ -50,6 +50,7 @@ fn total(xs: &List(u32)) u32 {
 }
 ```
 - `xs[a..b]` slicing requires `a <= b <= xs.len`; `xs.slice(a, b)` returns `?[]T`.  Slicing an array place (`b[a..]`, also through a reference) is a shared `[]T`; slicing a mutable borrow, `(&mut b)[a..]`, is a `[]mut T` (as is a subslice of a `[]mut T`), and writing an element of a shared `[]T` is `T0601` whose help and quick fix make it a `[]mut T` (decision slice-mut-borrow).
+- `dst.copy_from(src)` on a unique `[]mut T` copies the `[]T` (or `[]mut T`, `&[N]T`) `src` into `dst`; the element type must be copyable (`T0001`).  It requires `dst.len == src.len` proven, as two slice bounds (`P0001` at the call otherwise; never a trap): `if dst.len == src.len { dst.copy_from(src) }` (range analysis does not yet relate a fresh subslice's length to its bounds, so `out[0..row.len].copy_from(row)` is still `P0001`).  `mem.copy(T, dst, src)` copies into a longer `dst` and returns `TooShort` instead (decision slice-copy-from).
 
 ### 5.4 Allocation
 

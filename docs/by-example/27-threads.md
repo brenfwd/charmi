@@ -15,8 +15,7 @@ fn sum(xs: []u32) u64 {
     s
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
     var data: [100]u32 = [0u32] ** 100
     for (i, x) in (&mut data).enumerate() { *x = i.truncate(u32) +% 1 }
