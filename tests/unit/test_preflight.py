@@ -25,12 +25,19 @@ class OnlyTest(unittest.TestCase):
         self.patch("session_trailer", mock.Mock(offending_commits=mock.Mock(return_value=[])))
         self.patch("changed_files", mock.Mock(return_value=["std/x.charmi"]))
         self.patch("unconverted_defer_let", mock.Mock(return_value=[]))
+        self.recipes = self.patch("recipes_stale", mock.Mock(return_value=False))
 
     def patch(self, name, value):
         patcher = mock.patch.object(preflight, name, value)
         patcher.start()
         self.addCleanup(patcher.stop)
         return value
+
+    def test_a_stale_recipe_table_fails(self):
+        self.recipes.return_value = True
+        code, err = self.run_only("recipes")
+        self.assertEqual(code, 1)
+        self.assertIn("preflight: FAIL: charmc/src/backend/staticlink/recipes.charmi is stale", err)
 
     def run_only(self, *only, quiet=False):
         err = io.StringIO()
