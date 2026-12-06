@@ -12,25 +12,30 @@ export PATH
 . "$S/trunk.sh"
 
 # The stamp build/dev/charmc.src (tools/xcli/common.py dev_stamp): `src` = this tree's charmc/src content key, taken
-# before the compile reads it; `base` = its merge base with the trunk.
+# before the compile reads it; `base` = its merge base with the trunk; `head` = the commit it was built from.
 src_key=$(cd "$W" && vcs git ls-files -s -- charmc/src | sha256sum | cut -c1-64)
 mb=$(cd "$W" && vcs git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)
+head=$(cd "$W" && vcs git rev-parse HEAD 2>/dev/null || true)
 prev=${1:-}
-# A dev compiler of another base (a queue worktree reset to another lane's merge keeps it) may carry that lane's
-# language change and reject this tree's charmc/src (ergo-lang-1, 2026-12-06): the trunk's own build of this base
-# comes first then.
-dev_base=$(sed -n 's/^base //p' "$W/build/dev/charmc.src" 2>/dev/null || true)
-if [ -z "$prev" ] && [ -n "$mb" ] && [ "$dev_base" != "$mb" ] && [ -x "$HOME/.cache/charmi-ci/charmc-O2/$mb/charmc" ]; then
-    prev=$HOME/.cache/charmi-ci/charmc-O2/$mb/charmc
+# The dev compiler is reused only when it was built from an ancestor of HEAD.  Any other one (a queue worktree reset
+# to another batch's merge keeps the last batch's build) may carry an evicted lane's language change and reject this
+# tree's charmc/src: ergo-lang-1, binary-size-regress, ergo-overflow (2026-12-06, I0002 on `fmt.cli.main`), whose
+# stale compiler had the same trunk base, so a base comparison did not catch it.  The trunk's build comes first then.
+dev_head=$(sed -n 's/^head //p' "$W/build/dev/charmc.src" 2>/dev/null || true)
+dev_ok=
+if [ -n "$dev_head" ] && (cd "$W" && vcs git merge-base --is-ancestor "$dev_head" HEAD 2>/dev/null); then
+    dev_ok=1
 fi
-if [ -z "$prev" ]; then
+if [ -z "$prev" ] && [ -z "$dev_ok" ]; then
+    for trunk_build in "$HOME/.cache/charmi-ci/charmc-O2/${mb:-none}/charmc" "$HOME/.cache/charmi-ci/charmc-O2/latest/charmc"; do
+        if [ -x "$trunk_build" ]; then
+            prev=$trunk_build
+            break
+        fi
+    done
+fi
+if [ -z "$prev" ]; then  # an ancestor's dev build, else a stale one beats bootstrapping from wasm
     prev=$(ls -t "$W"/build/dev/charmc "$W"/build/wasm-bin/*/charmc 2>/dev/null | head -1 || true)
-fi
-if [ -z "$prev" ] && [ -n "$mb" ] && [ -x "$HOME/.cache/charmi-ci/charmc-O2/$mb/charmc" ]; then
-    prev=$HOME/.cache/charmi-ci/charmc-O2/$mb/charmc
-fi
-if [ -z "$prev" ] && [ -x "$HOME/.cache/charmi-ci/charmc-O2/latest/charmc" ]; then
-    prev=$HOME/.cache/charmi-ci/charmc-O2/latest/charmc
 fi
 if [ -z "$prev" ]; then
     prev=$(ls -t "${CHARMI_WASM_HEAD:-$HOME/.cache/charmi-chain/wasm-head}"/*/charmc \
@@ -57,7 +62,7 @@ charmi_scope
 # shellcheck disable=SC2086
 (cd "$W/charmc" && "$S/charmc-slot" $SCOPE timeout 1800 "$run/charmc.prev" build src/main.charmi -O0 \
     --stdlib "$W/std" -o "$run/charmc.new" $link) || { echo "devbuild: FAILED" >&2; exit 1; }
-printf 'src %s\nbase %s\n' "$src_key" "$mb" > "$run/charmc.src"
+printf 'src %s\nbase %s\nhead %s\n' "$src_key" "$mb" "$head" > "$run/charmc.src"
 mv -f "$run/charmc.new" "$W/build/dev/charmc"
 mv -f "$run/charmc.src" "$W/build/dev/charmc.src"
 echo "devbuild: $W/build/dev/charmc (export CHARMC=$W/build/dev/charmc)"
