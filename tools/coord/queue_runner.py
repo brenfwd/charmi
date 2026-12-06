@@ -835,6 +835,12 @@ def heavy_stage():
             os.remove(marker)
 
 
+# Variables naming one tree's artifacts that a stage must not inherit from the runner's environment: CHARMC (the
+# compiler under test), and the vendored cache variables Steps.isolated_env sets for the worktree.
+TREE_PRIVATE_ENV = ("CHARMC", "CHARMI_LLVM_LIBC_CACHE", "CHARMI_VENDORED_SHARED_CACHE")
+VENDORED_VIEW_DIR = "vendored-view"  # build/<this>: the worktree's view of the vendored cache
+
+
 class Steps:
     """The train's stages and its wait for a fixer.  The real ones run the repository's tools in the runner's
     worktree, each stage's output in log_dir (`./x why queue`); tests replace them."""
@@ -857,7 +863,7 @@ class Steps:
         # stderr into stdout, in order: appended after it, git's warnings ended the output and became the
         # evidence of an EVICTED line instead of the verdict (r-codes, 2026-11-23).
         proc = subprocess.Popen(list(argv), cwd=self.worktree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, env={**os.environ, **(env or {})}, start_new_session=True)
+                                text=True, env={**self.isolated_env(), **(env or {})}, start_new_session=True)
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -884,6 +890,23 @@ class Steps:
         os.makedirs(self.log_dir, exist_ok=True)
         with open(os.path.join(self.log_dir, f"train-{stage.replace(' ', '-')}.out"), "w", encoding="utf-8") as f:
             f.write(out + ("" if ok else f"\nGATE FAILED {stage}\n"))
+
+    def isolated_env(self) -> dict:
+        """The environment of a stage: only artifacts of this worktree's merged tree.  No inherited CHARMC (a
+        compiler of another tree), and vendored links through the worktree's own view of the shared cache
+        (tools/vendored_view.py), refreshed for the tree checked out now: charmc links the newest entry of a
+        library, and another lane's recipe (a new define) must not be it."""
+        env = {k: v for k, v in os.environ.items() if k not in TREE_PRIVATE_ENV}
+        script = os.path.join(self.worktree, "tools", "vendored_view.py")
+        if not os.path.isfile(script):  # a tree from before the view
+            return env
+        view = os.path.join(self.worktree, "build", VENDORED_VIEW_DIR)
+        done = subprocess.run(["python3", "-I", script, view], cwd=self.worktree, capture_output=True, text=True,
+                              env=env, check=False)
+        if done.returncode != 0:
+            log(f"NOTE vendored view of {self.worktree} not refreshed: {last_lines(done.stdout + done.stderr, 2)}")
+            return env
+        return {**env, **dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)}
 
     def begin(self) -> None:
         """A new train: the previous train's stage and gate logs go, so that `./x why queue` shows only this one's."""
@@ -1206,6 +1229,8 @@ def last_lines(text: str, n: int = 6) -> str:
 
 # The lines of a red stage's output that say what failed: the gate's verdict, ci.sh's failed stage rows, test failures.
 FAILURE_LINE = re.compile(r"^(VERIFY |GATE |FAIL|ERROR|.*\b(FAIL|FAILED|Error|error)\b|.*: no result in \d+ s$)")  # the last: sh's timeout
+# A passing test's line, whatever its name says (`test std.wire: "a negative size is an error" ... ok`): never evidence.
+PASSING_LINE = re.compile(r"(\.\.\. ?(ok|skipped\b.*|expected failure)|\bPASS(ED)?|\bok)$|^(ok|PASS(ED)?)\b")
 GIT_WARNING = re.compile(r"^(warning|hint): ")
 
 
@@ -1228,7 +1253,7 @@ def failure_lines(text: str, n: int = 6) -> str:
     output's failure lines (the last n), else its last lines; never git's warnings (`warning: exhaustive rename
     detection was skipped`), which say nothing about the failure.  A SIGKILLed child says so (memory: retry)."""
     lines = [line for line in text.strip().splitlines() if not GIT_WARNING.match(line.strip())]
-    failing = [line for line in lines if FAILURE_LINE.match(line.strip())]
+    failing = [line for line in lines if FAILURE_LINE.match(line.strip()) and not PASSING_LINE.search(line.strip())]
     tail = (failing or lines)[-n:]
     head = [line for line in first_unittest_failure(lines) if line not in [t.strip() for t in tail]]
     note = ["killed (memory), retry"] if KILLED.search(text) else []
