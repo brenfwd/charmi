@@ -44,7 +44,7 @@ stmt        = let_stmt | var_stmt | assign | expr_stmt | defer_stmt | errdefer_s
             | "return" [ expr ] ;
 let_stmt    = "let" pattern [ ":" expr ] "=" expr [ "else" [ "|" IDENT "|" ] block ] ;
 var_stmt    = "var" IDENT [ ":" expr ] "=" expr ;
-assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "+%=" | "-%=" | "*%=" ) expr ;
+assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "/=" | "%=" | "<<=" | ">>=" | "+%=" | "-%=" | "*%=" ) expr ;
 defer_stmt  = "defer" ( block | postfix ) ;  (* a call, run at every exit; a block: free values only; see 4.6 *)
 errdefer_stmt = "errdefer" postfix ;     (* one call, run on error exits only; see 4.6 *)
 

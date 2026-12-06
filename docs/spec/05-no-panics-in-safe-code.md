@@ -24,8 +24,8 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 | `a + b`, `a - b`, `a * b` | Allowed only when the range analysis proves no overflow. Otherwise compile error `P0101` suggesting `checked_*`, `wrapping` (`+%`), or `saturating_*`. |
 | `a +% b`, `-%`, `*%` | Wrapping; always allowed.  `x +%= y`, `-%=`, `*%=` are `x = x +% y` (`hits +%= 1` for a counter that may wrap). |
 | `a.checked_add(b)` | Returns `?T`. |
-| `a / b`, `a % b` | `b` must have a range excluding 0 (`P0102`); for signed `a`, additionally `a` excludes `MIN` or `b` excludes `-1` (`P0103`). `checked_div` returns `?T`. |
-| `a << b`, `a >> b` | `b` must be in `Range(u32, 0, bits)` (`P0104`); or use `a.shl_wrapping(b)` which masks. |
+| `a / b`, `a % b` | `b` must have a range excluding 0 (`P0102`); for signed `a`, additionally `a` excludes `MIN` or `b` excludes `-1` (`P0103`). `checked_div` returns `?T`.  `x /= b`, `x %= b` are `x = x / b`, `x = x % b` with the same obligations. |
+| `a << b`, `a >> b` | `b` must be in `Range(u32, 0, bits)` (`P0104`); or use `a.shl_wrapping(b)` which masks.  `x <<= b`, `x >>= b` are `x = x << b`, `x = x >> b`. |
 | `x as U` | Only lossless widening, and a signed `x` into an unsigned `U` at least as wide when range analysis proves `x >= 0` (`if i >= 0 { xs[i as usize] }`; P0002 otherwise). Narrowing uses `U.try_from(x)` (`?U`) or `x.truncate(U)` (explicit wrap). |
 
 **Range analysis** (simple, intraprocedural): each integer value has an interval. Sources: literals, `Range` types, comparisons in `if`/`while` conditions (narrowing in the taken branch), `len()` of arrays (comptime) and slices (`[0, isize.MAX]`), loop counters from `for i in 0..n`, and results of `min`, `max`, `clamp`, `%` by a positive constant, `&` with a mask. Intervals widen to the type bounds at loop heads after 2 iterations (standard widening). Function parameters and returns use their declared types; `Range` types let users carry facts across calls.
