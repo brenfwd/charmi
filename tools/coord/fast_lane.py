@@ -140,6 +140,29 @@ def loop(worktree: str, steps, main: str, pause) -> None:
             pause(60.0)
 
 
+RELEASE_SECONDS = 60.0  # between the release thread's looks at the held lanes' branches
+
+
+def release_pass(worktree: str) -> int:
+    """Fetch, then send the held lanes whose branch moved back to pending; the number released."""
+    if not qr.needing_author() or not qr.fetch_or_log(worktree):
+        return 0
+    before = len(qr.needing_author())
+    qr.release_moved(worktree)
+    return before - len(qr.needing_author())
+
+
+def release_loop(worktree: str, pause) -> None:
+    """The release thread: a held lane is pending again within a minute of its push, not after the fast path's
+    current land (2026-12-06: fridgie-borrow-regress stayed held behind a 35-minute optimistic quick tier)."""
+    while True:
+        try:
+            release_pass(worktree)
+        except Exception as err:  # the thread must outlive one bad pass
+            qr.log(f"NOTE release pass failed: {err!r}")
+        pause(RELEASE_SECONDS)
+
+
 def precheck_loop(worktree: str, steps, pause) -> None:
     """The prechecks' thread: one gated lane's check at a time, only while no fast lane waits; `pause` when idle."""
     while True:

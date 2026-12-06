@@ -1378,6 +1378,16 @@ class SpotResumeTest(unittest.TestCase):
             self.assertEqual(qr.spot_progress(path, "t2"), [])
             self.assertEqual(qr.spot_progress(path, ""), [])
 
+    def test_progress_carries_over_to_the_batch_less_an_evicted_lane(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "p.json")
+            qr.write_json(path, {"tree": "t1", "base": "m", "lanes": ["a1", "b1", "c1"], "done": ["x"]})
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "c1"]), ["x"])  # b evicted
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "d1"]), [])  # a lane joined
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "b2"]), [])  # b moved
+            self.assertEqual(qr.spot_progress(path, "t2", "m2", ["a1"]), [])  # the trunk moved
+            self.assertEqual(qr.spot_progress(path, "t2", "m", []), [])
+
     def test_a_timeout_names_the_command_still_running(self):
         proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
         self.addCleanup(proc.wait)
@@ -2026,7 +2036,8 @@ class RegenInALaneTest(unittest.TestCase):
             repo = os.path.join(tmp, "repo")
             os.makedirs(os.path.join(repo, "tools"))
             shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
-            shutil.copy(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(repo, "tools", "TRUNK"))
+            for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # decisions.py commits through tools/vcs.py
+                shutil.copy(os.path.join(ROOT, "tools", name), os.path.join(repo, "tools", name))
             os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
             files = [("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"), ("a.txt", "a\n")]
             if notes:

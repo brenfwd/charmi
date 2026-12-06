@@ -34,6 +34,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 
+VCS_PY = os.path.join(os.path.dirname(HERE), "vcs.py")  # git or jj; the main checkout's mutations go through it
+
 HOME = os.path.expanduser("~")
 COORD_HOME = os.path.join(HOME, ".local", "share", "charmi-coord")
 MAIN_CHECKOUT = os.path.join(HOME, "source", "charmi")
@@ -161,6 +163,11 @@ class Env:
     def git(self, *args: str, cwd: str = "", timeout: int = T_GIT) -> Result:
         return self.run(["git", *args], cwd or self.main, timeout)
 
+    def vcs(self, *args: str, cwd: str = "", timeout: int = T_GIT) -> Result:
+        """tools/vcs.py OP: the main checkout's branch, status and fast-forward in a git or a jj checkout.  The
+        scratch worktrees stay git worktrees (plumbing through `git`)."""
+        return self.run([sys.executable, VCS_PY, "-C", cwd or self.main, *args], cwd or self.main, timeout)
+
     def x(self, *args: str, cwd: str = "", timeout: int = T_BUILD, stdin: str = "") -> Result:
         return self.run(["./x", *args], cwd or self.main, timeout, stdin)
 
@@ -239,14 +246,14 @@ def install_pass(env: Env, state: dict) -> None:
         if trunk_sha != installed:
             state["installed"] = trunk_sha  # a move that touches no compiler input: nothing to install
         return
-    branch = git("rev-parse", "--abbrev-ref", "HEAD").out.strip()
-    dirty = git("status", "--porcelain", "--untracked-files=no").out.strip()
+    branch = env.vcs("branch").out.strip()
+    dirty = env.vcs("blocking-changes").out.strip()
     if branch != TRUNK or dirty:
         return env.log("SKIPPED", f"install {trunk_sha[:9]}: main checkout {'dirty' if dirty else 'on ' + branch}", waves=True)
     if env.dry:
         return env.log("DRY", f"would install {trunk_sha[:9]} ({reason})")
-    if not git("pull", "--ff-only", "-q").ok:
-        return env.log("SKIPPED", f"install {trunk_sha[:9]}: pull --ff-only failed", waves=True)
+    if not env.vcs("fast-forward", ORIGIN_TRUNK).ok:
+        return env.log("SKIPPED", f"install {trunk_sha[:9]}: fast-forward to {ORIGIN_TRUNK} failed", waves=True)
     charmc = os.path.join(env.main, "build", "bin", "charmc")
     backup = charmc + ".autopilot-prev"
     had = os.path.exists(charmc)

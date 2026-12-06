@@ -142,21 +142,49 @@ class BatchTest(NeverWaits, unittest.TestCase):
         self.assertRegex(self.events(), r" EVICTED a bootstrap \(alone on origin/master; fails bootstrap\)")
         self.assertEqual(self.steps.probe_count, 1)
 
-    def test_a_priority_lane_joins_the_batch_before_its_gate_stage(self):
+    def test_a_priority_lane_joins_the_batch_before_its_spot_checks(self):
+        self.commit("a", "a.txt", "a\n")
+        self.commit("p", "p.txt", "p\n")
+        self.add("a")
+        real = self.steps.regen
+
+        def regen():
+            if not self.lanes("landed") and "p" not in self.lanes("train"):
+                self.add("p", "", "--priority")
+            return real()
+
+        self.steps.regen = regen
+        self.drain()
+        self.assertIn(" PRIORITY p join the train", self.events())
+        self.assertEqual(self.events().count(" LANDED a p at "), 1)
+
+    def test_a_priority_lane_added_during_the_spot_checks_rides_the_next_batch(self):
+        # Joining after green spot checks threw them away (2026-12-06): the lane waits instead.
         self.commit("a", "a.txt", "a\n")
         self.commit("p", "p.txt", "p\n")
         self.add("a")
         real = self.steps.spot
 
         def spot(tests):
-            if not self.lanes("landed") and "p" not in self.lanes("train"):
+            if not self.lanes("landed") and not self.lanes("pending") and "p" not in self.lanes("train"):
                 self.add("p", "", "--priority")
             return real(tests)
 
         self.steps.spot = spot
         self.drain()
-        self.assertIn(" PRIORITY p join the train", self.events())
-        self.assertEqual(self.events().count(" LANDED a p at "), 1)
+        self.assertNotIn(" PRIORITY p join the train", self.events())
+        self.assertIn(" LANDED a at ", self.events())
+        self.assertIn(" LANDED p at ", self.events())
+
+    def test_a_held_lane_is_released_by_the_release_pass_without_a_fast_pass(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        qr.hold_for_author(qr.pending()[0], "EVICTED", "x", self.steps.worktree)
+        self.assertEqual(fast_lane.release_pass(self.main), 0)
+        self.commit("a", "a2.txt", "y\n", branch_from="a")
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.GATED, []))
+        self.assertEqual(fast_lane.release_pass(self.main), 1)
+        self.assertEqual(self.states_of("a"), ["pending"])
 
     def test_a_held_lane_whose_branch_moves_during_a_land_is_released_before_the_next_land(self):
         self.patch(qr.lane_class, "classify", lambda *args: (lane_class.FAST, []))
