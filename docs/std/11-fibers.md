@@ -62,7 +62,7 @@ async and no coloured functions.
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
   `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
   timeout to poll.  From a fiber to a thread, send on a
-  `sync.Channel` with `fiber.send(T, &sender, x)`, which parks while it is
+  `sync.Channel` with `sender.send(x)`, which parks a fiber while it is
   full.  `fiber.lock(T, &mutex)` takes a `Mutex` by yielding until it is
   free.
 

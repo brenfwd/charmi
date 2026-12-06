@@ -109,6 +109,17 @@ class FixEngineTest(unittest.TestCase):
         self.assertIn("charmi fix: 2 rewrites in 1 of 1 files (no-id 2)", r.stderr)
         self.assertEqual(stats(r.stderr)["passes"], 2)
 
+    def test_a_field_to_method_rewrite_applies_once(self):
+        # `$r.body => $r.body()`: the output's callee `r.body` is a method, not the field the pattern names, so the
+        # rule does not match its own output again (it once gave `r.body()()()...`).
+        src = self.write("req.charmi", "pub fn f(r: &Req) []u8 { r.body }\n")
+        r = self.fix("-e", "$r.body => $r.body()", "--verify=parse", src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pub fn f(r: &Req) []u8 { r.body() }\n", self.read(src))
+        again = self.fix("-e", "$r.body => $r.body()", "--verify=parse", src)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("{ r.body() }\n", self.read(src))
+
     def test_rules_that_undo_each_other_are_named(self):
         r_path = self.write("r.charmi", rules(rule("to-len", "size", "$recv.len()"), rule("to-size", "len", "$recv.size()")))
         for verify in ("--verify=check", "--verify=parse"):
