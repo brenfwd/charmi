@@ -72,5 +72,12 @@ Next == \/ \E t \in Threads : Cas(t) \/ Spin(t) \/ Swap(t) \/ Loop(t) \/ Woke(t)
         \/ Finished
 Spec == Init /\ [][Next]_vars
 
+\* Liveness (the _deep model): each thread's steps are weakly fair, so a thread
+\* asleep in futex_wait wakes only if an unlock woke it; a lost wake-up leaves it asleep.
+Thread(t) == Cas(t) \/ Spin(t) \/ Swap(t) \/ Loop(t) \/ Woke(t) \/ Reswap(t) \/ Unlock(t)
+LiveSpec == Spec /\ \A t \in Threads : WF_vars(Thread(t))
+AllFinish == <>(\A t \in Threads : pc[t] = "end")
+NoSleeperLeft == (\A t \in Threads : pc[t] = "end") => sleeping = {}
+
 MutualExclusion == Cardinality({t \in Threads : pc[t] = "held"}) <= 1
 =============================================================================

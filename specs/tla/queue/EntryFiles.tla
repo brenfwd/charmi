@@ -152,6 +152,14 @@ Next == GList \/ GWalk \/ GWalked \/ GLand \/ FPush \/ FRecord \/ FRelease \/ PS
 
 Spec == Init /\ [][Next]_vars
 
+\* Liveness (the _deep model): the gated and fast threads are weakly fair; the precheck, release_moved and
+\* the CLI are the environment (a lane may be held and released for ever).
+LiveSpec == Spec /\ WF_vars(GList) /\ WF_vars(GWalk) /\ WF_vars(GWalked) /\ WF_vars(GLand)
+            /\ WF_vars(FPush) /\ WF_vars(FRecord)
+LeavesPending == \A l \in Lanes : ("pending" \in loc[l]) ~> ("pending" \notin loc[l])
+TrainLands == \A l \in Lanes : ("train" \in loc[l]) ~> ("train" \notin loc[l])
+PushRecorded == (fPc = "pushed") ~> (fPc = "idle")
+
 ---------------------------------------------------------------------------
 TypeOK == \A l \in Lanes : loc[l] \subseteq Dirs
 
