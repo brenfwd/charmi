@@ -185,6 +185,11 @@ def land(worktree: str, steps, entry, main: str) -> bool:
         qr.log(f"NOTE {entry.lane}: origin/{entry.lane} not found; it stays pending")
         return False
     if is_ancestor(worktree, tip, qr.ORIGIN_TRUNK):
+        merge = entry.landing_merge
+        if merge and is_ancestor(worktree, merge, qr.ORIGIN_TRUNK):  # pushed by a runner stopped before recording it
+            entry.move("landed", commit=merge[:9], merge=merge, path=entry.lane_path)
+            qr.log(f"LANDED {entry.lane} at {merge[:9]} (pushed before a restart)")
+            return False
         entry.move("landed", commit="already on master")
         qr.log(f"LANDED {entry.lane} (already on master)")
         return False
@@ -199,6 +204,8 @@ def land(worktree: str, steps, entry, main: str) -> bool:
         if held:
             hold(worktree, entry, held, tip)
             return False
+        with contextlib.suppress(FileNotFoundError):  # the merge, recorded before the push (qr.record_landing)
+            qr.update_entry(entry.path, landing_merge=qr.rev(worktree, "HEAD"))
         with qr.push_lock():
             pushed = git(worktree, "push", "-q", "origin", f"HEAD:{qr.TRUNK}")
         if pushed.returncode == 0:
