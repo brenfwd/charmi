@@ -233,12 +233,11 @@ class SandboxTests(GenerateTest):
         self.assertIn("error[K0203]: generator `tables` failed: compile-time evaluation exceeded its quota of ", err)
         self.assertIn("backward branches and calls", err)
 
-    def test_step_limit_is_shared_and_set_eval_quota_blocked(self) -> None:
+    def test_step_limit_is_shared(self) -> None:
         toml = TOML + "limit_steps = 500\n"
         gen_src = (
             "import std.build.gen\n"
             "fn work() u64 {\n"
-            "    @set_eval_quota(1000000)\n"
             "    var s: u64 = 0\n"
             "    var i: u64 = 0\n"
             "    while i < 350 {\n"
@@ -256,7 +255,7 @@ class SandboxTests(GenerateTest):
         pkg = self.app(toml, gen_src)
         err = self.check_fails(pkg)
         self.assertIn("error[K0203]: generator `tables` failed:", err)
-        self.assertIn("exceeded its quota", err)
+        self.assertIn("ran past its `limit_steps`", err)
 
     def test_the_environment_is_empty(self) -> None:
         # A generator's compile gets HOME, PATH and the cache variables only: a variable of the user's

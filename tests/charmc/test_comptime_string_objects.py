@@ -26,7 +26,6 @@ DATA_BYTES = 4096
 PROGRAM = """const DATA = @embed_file("data.txt")
 
 fn count(n: usize) usize {
-    @set_eval_quota(100000000)
     var hits: usize = 0
     var i: usize = 0
     while i < n and i < DATA.len {

@@ -444,11 +444,12 @@
   `@comptime_free` / `@comptime_slice` (`hir.HComptimeBuiltin`, only in
   comptime code).  Every obligation the CIR checkers prove at run
   time is checked on the values (C0004), an extern call or a linear value
-  is C0001, the quota (`DEFAULT_QUOTA` back edges and calls, and copying or
+  is C0001, a generator's `limit_steps` (back edges and calls, and copying or
   creating aggregates at `WORK_CELLS` work per unit, `charge` / `work_of`;
-  raised by `@set_eval_quota`), the call depth, the nesting depth
+  outside a generator there is no step quota, `NO_STEP_LIMIT`, D-3596), the call depth, the nesting depth
   (`MAX_EVAL_DEPTH`) and the memory bound (frames, the heap and held
-  temporaries, `hold`) are C0002; a `@recursive(max_depth = N)` function's
+  temporaries, `hold`; `MAX_CELLS`, about 4 GiB) are C0002; `eval_watch` prints a progress
+  note with the comptime stack on stderr after 10 s and every 30 s, and from then on Ctrl-C prints the stack and exits 130; a `@recursive(max_depth = N)` function's
   (N+1)-th live activation returns `Err(error.StackExhausted)`
   (`Evaluator.active`).  f32 values keep their exact
   bits, NaN payloads included (`f32_from_bits` / `f32_bits`).  The fold helpers (`wrap_int`, `fold_int_op`,
@@ -461,7 +462,7 @@
   (`comptime.Freezer`) into a `CtResult`; regions of a body
   (`BodyChecker.enter_ct_region` / `leave_ct_region`: `comptime { }`,
   local constants, repeat counts, comptime arguments, run-time calls of
-  comptime-only functions, `@set_eval_quota`) call `finish_comptime`
+  comptime-only functions) call `finish_comptime`
   directly.  `Checker.comptime_body` / `comptime_set_variant` are the
   interpreter's host interface (bodies checked on demand, T0002 for one
   being checked; also `memoized` / `memo_entry` / `memo_start` /
@@ -502,9 +503,7 @@
   `const_to_expr` report C0003 for a type that holds a comptime-only type
   other than a bare `comptime_int` / `comptime_float` (whose values become
   literals; a `comptime` block's bare literal value is returned unwrapped
-  so it coerces like any constant).  A run-time `@set_eval_quota(n)` stays
-  an `HComptimeBuiltin` with `n` as an `HIntLit` (it raises the quota when
-  comptime code calls the function).  Instance comptime parameters are
+  so it coerces like any constant).  Instance comptime parameters are
   `ConstValue`s with `is_param` (a pattern name shadows them).
   `Checker.sig_param_spans` (beside `sig_params`, None outside a signature
   and while a constant is evaluated) gives C0003 for an earlier run-time

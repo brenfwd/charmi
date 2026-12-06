@@ -1,0 +1,124 @@
+// eval_watch: what stands in for an eval quota (decisions D-3596).  Comptime
+// evaluation runs until it finishes; a long one says so on stderr (a progress
+// note after WATCH_FIRST_NOTE_NS, then every WATCH_NOTE_EVERY_NS, never an
+// error), and Ctrl-C during it prints its comptime call stack before charmc
+// stops.  The memory cap (`eval_mem.reserve`) is what fails a runaway one.
+
+import diagnostics.Abort
+import diagnostics.Span
+import sema.ct.eval.Cx
+import std.collections.List
+import support.sys
+
+/// Branches and calls between two looks at the clock (a power of two, minus 1).
+pub const WATCH_MASK: i64 = 1048575
+const WATCH_FIRST_NOTE_NS: u64 = 10000000000
+const WATCH_NOTE_EVERY_NS: u64 = 30000000000
+const NS_PER_SEC: u64 = 1000000000
+/// The frames a note lists before "... N more".
+const WATCH_MAX_FRAMES: u32 = 20
+/// The exit status after Ctrl-C (128 + SIGINT), as a shell reports it.
+const INTERRUPTED_EXIT: i32 = 130
+
+/// One top-level evaluation's watch: when it started (0: not yet looked) and
+/// when its next note is due; the read end of the Ctrl-C pipe (-1: none).
+pub const Watch = struct {
+    pub mut started_ns: u64,
+    pub mut next_note_ns: u64,
+    pub mut interrupt_fd: i32,
+
+    pub fn init() Watch { Watch { started_ns: 0, next_note_ns: 0, interrupt_fd: -1 } }
+
+    /// Gives SIGINT back when this evaluation had it.
+    pub fn stop(self: &mut Self) void {
+        sys.interrupt_stop(self.interrupt_fd)
+        self.interrupt_fd = -1
+    }
+}
+
+/// Every WATCH_MASK + 1 branches: a progress note when one is due, and the
+/// comptime stack then an exit when Ctrl-C came.  `at` is where it runs now.
+pub fn poll(cx: &mut Cx, at: ?Span) Abort!void {
+    let now = sys.monotonic_ns()
+    if now == 0 { return Ok() }
+    let w = &mut cx.ev.watch
+    if w.started_ns == 0 {
+        w.started_ns = now
+        w.next_note_ns = now.saturating_add(WATCH_FIRST_NOTE_NS)
+        return Ok()
+    }
+    if sys.interrupt_pending(w.interrupt_fd) {
+        report(cx, at, "interrupted: comptime evaluation stopped at ", now)?
+        sys.exit_now(INTERRUPTED_EXIT)
+    }
+    if now < w.next_note_ns { return Ok() }
+    w.next_note_ns = now.saturating_add(WATCH_NOTE_EVERY_NS)
+    // From the first note on, Ctrl-C prints the stack (before it, charmc stops as usual).
+    if w.interrupt_fd < 0 { w.interrupt_fd = sys.interrupt_start() }
+    report(cx, at, "note: comptime evaluation still running at ", now)
+}
+
+// One stderr block: `head`, the innermost location, the call sites outward,
+// the evaluation's site, and the time so far.
+fn report(cx: &mut Cx, at: ?Span, head: []u8, now: u64) Abort!void {
+    defer var out = List(u8).init(cx.ds.alloc())
+    out.extend_from_slice(head)?
+    location(cx, &mut out, at ?? cx.ev.site)?
+    out.extend_from_slice(" (")?
+    push_u64(&mut out, now.saturating_sub(cx.ev.watch.started_ns) / NS_PER_SEC)?
+    out.extend_from_slice(" s so far)\n")?
+    var shown: u32 = 0
+    var hidden: u32 = 0
+    var i = cx.ev.frames.len()
+    while i > 0 {
+        i -%= 1
+        let f = *(cx.ev.frames.get(i) ?? break)
+        let cs = f.call_span ?? continue
+        if cs.same(&cx.ev.site) { continue }
+        if shown == WATCH_MAX_FRAMES {
+            hidden +%= 1
+            continue
+        }
+        out.extend_from_slice("  called from ")?
+        location(cx, &mut out, cs)?
+        out.push(10)?
+        shown +%= 1
+    }
+    if hidden > 0 {
+        out.extend_from_slice("  ... ")?
+        push_u64(&mut out, hidden as u64)?
+        out.extend_from_slice(" more frames\n")?
+    }
+    out.extend_from_slice("  evaluated for ")?
+    location(cx, &mut out, cx.ev.site)?
+    out.extend_from_slice("\n  comptime has no step limit (decisions D-3596); Ctrl-C prints this stack and stops\n")?
+    sys.write_stderr(out.as_slice())
+    Ok()
+}
+
+// `path:line:col` of `sp`.
+fn location(cx: &mut Cx, out: &mut List(u8), sp: Span) Abort!void {
+    out.extend_from_slice(cx.ds.file_path(sp.file))?
+    let (line, col) = cx.ds.line_col(sp.file, sp.start)
+    out.push(58)?
+    push_u64(out, line as u64)?
+    out.push(58)?
+    push_u64(out, col as u64)
+}
+
+fn push_u64(out: &mut List(u8), n: u64) Abort!void {
+    var buf = List(u8).init(out.alloc)
+    defer buf.deinit()
+    var v = n
+    loop {
+        buf.push(48 +% (v % 10).truncate(u8))?
+        v = v / 10
+        if v == 0 { break }
+    }
+    var k = buf.len()
+    while k > 0 {
+        k -%= 1
+        out.push(*buf.get(k)?)?
+    }
+    Ok()
+}
