@@ -69,6 +69,10 @@
 # no -e: a=$? and b=$? keep the stages' statuses; a failed stage is a verdict, not an abort
 R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
 ORIGIN_TRUNK=origin/$(cat "$R/tools/TRUNK")  # the trunk (tools/TRUNK)
+# tools/vcs.py: R may be a git or a colocated jj checkout.  Fetches and the worktree go through it; the reads below
+# are git plumbing on R's .git, and the `green` tag stays git (a tag, not a branch: vcs pushes branches only).
+VCS_PY=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/vcs.py  # beside this script: R may predate it
+vcs() { python3 "$VCS_PY" "$@"; }
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
 T=$HOME/.cache/charmi-tmp
 O=$T/master-ci
@@ -79,7 +83,7 @@ exec 8>"$O/run.lock"
 flock -n 8 || { echo "master-ci: a run is in progress ($(cat "$O/running" 2>/dev/null))"; exit 0; }
 
 newest() {
-    git -C "$R" fetch -q origin || return 1
+    vcs -C "$R" fetch origin || return 1
     git -C "$R" rev-parse $ORIGIN_TRUNK
 }
 QUEUE=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
@@ -162,6 +166,18 @@ queue_waiting() {
 # the fixed masters were never run).  The caller then skips the bisect; the newest master runs next (`exec "$0"`).
 SLOT_WAIT_MAX=${MASTER_CI_SLOT_WAIT_MAX:-1800}
 SLOT_NOTE=""
+# heavy_wait: the queue runner writes its pid to $q/heavy while a gated batch runs its spot checks or smoke (CPU-heavy;
+# timeouts at load 25-30, 2026-12-05).  A full run waits for that to end, at most MASTER_CI_HEAVY_WAIT seconds, unless
+# `wanted` asks for it now.
+heavy_wait() {
+    q=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
+    waited=0
+    while [ ! -e "$O/wanted" ] && [ -s "$q/heavy" ] && kill -0 "$(cat "$q/heavy")" 2>/dev/null \
+            && [ "$waited" -lt "${MASTER_CI_HEAVY_WAIT:-1800}" ]; do
+        sleep 30
+        waited=$((waited + 30))
+    done
+}
 take_slots() {
     [ "$1" = run ] && return 0
     exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
@@ -245,7 +261,7 @@ echo "$sha $(date -u +%FT%TZ)" > "$O/running"
 echo "master-ci: $sha"
 
 if [ ! -d "$W/.git" ] && [ ! -f "$W/.git" ]; then
-    git -C "$R" worktree add -q --detach "$W" "$sha" || exit 1
+    vcs -C "$R" git-worktree-add "$W" "$sha" || exit 1
 fi
 cd "$W" || exit 1
 
@@ -270,10 +286,20 @@ export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
 MASTER_CI_CI_TIMEOUT=${MASTER_CI_CI_TIMEOUT:-14400}
 SCOPE="systemd-run --user --scope -q --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=$MASTER_CI_CPU_WEIGHT -p IOWeight=$MASTER_CI_CPU_WEIGHT --"
 
+# vendored_view: link vendored libraries through this tree's own view of the shared cache (tools/vendored_view.py,
+# as the queue's stages do): charmc links the newest entry of a library, and another tree's recipe (sqlite with
+# FTS5, 9eba6c9a3) must not be it.  Exports the view's variables; a tree from before the view keeps the cache.
+vendored_view() {
+    [ -f tools/vendored_view.py ] || return 0
+    vars=$(python3 -I tools/vendored_view.py "$W/build/vendored-view") || { echo "NOTE vendored view not refreshed" >&2; return 0; }
+    for kv in $vars; do export "${kv?}"; done
+}
+
 # checkout SHA: the worktree at SHA, its environment and HEAD's charmc (the wasm route); non-zero when that fails.
 checkout() {
     git reset -q --hard "$1" && git clean -q -fd || return 1
     uv sync -q > /dev/null 2>&1 || return 1
+    vendored_view
     # shellcheck disable=SC2086
     nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 7200 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
 }
@@ -500,6 +526,7 @@ else
     # (--no-preflight; it took 3086 s under load on c36d12068 and finds nothing on master).
     t_wait=$(date +%s)
     take_slots run
+    heavy_wait
     rm -f "$O/wanted"
     echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
     if $VERDICT serial "$(cut -d' ' -f1 /proc/loadavg)" "$CHARMI_CI_JOBS"; then
@@ -545,7 +572,7 @@ else
     # The bisect: the commits after the last T1 GREEN (else the `green` tag) on master's first-parent line, newest
     # first.  The failing corpus tests are read now, while the worktree is at $sha.
     bisect_items=$($VERDICT items "$sha" corpus | tr '\n' ' ')
-    git -C "$R" fetch -q -f origin "refs/tags/green:refs/tags/green" 2>/dev/null
+    vcs -C "$R" fetch origin "+refs/tags/green:refs/tags/green" 2>/dev/null
     good=$(git -C "$R" rev-parse -q --verify "$(cat "$O/t1-green" 2>/dev/null)^{commit}" \
         || git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
     case " $fail " in *" ci.sh("*) ci_note="ci.sh died before its table (see $sha.main.log)" ;; esac

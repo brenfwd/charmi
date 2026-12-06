@@ -139,6 +139,9 @@ COMMANDS = (
     Command("wait", "wait FILE... [-k REGEX] | --pid PID | --master-ci [SHA]",
             "Wake when a file has a matching line, a process has exited, or master-ci has a verdict\n"
             "(inotify, no polling; exit 124 on a timeout); run it in the background", NAV, "wait"),
+    Command("tla", "tla check SPEC [--cfg CFG] [--workers N] [--apalache] | sany|pcal SPEC | install",
+            "Model-check a TLA+ spec (TLC or Apalache, 4 workers, 4G heap, in charmi.slice): one verdict per\n"
+            "model, the counterexample trace on a violation (skill charmi-tla)", COORD, "tla", needs_slice=True),
     Command("why", "why [LANE|LOGDIR]", "Why a gate failed: verdict, failed stages, distinct failure lines", NAV, "run"),
 )
 

@@ -710,6 +710,27 @@ class TrainTest(QueueRepo, unittest.TestCase):
             return real_spot(tests)
         self.steps.spot = spot_then_queue_p
 
+    def test_a_spot_red_that_master_fixed_during_the_gate_is_re_run_on_the_new_master_not_probed(self):
+        self.set_evict(True)
+        self.commit("master", "spotr-A", "x")
+        git(self.main, "push", "-q", "origin", "master")
+        self.add_lanes(("a", "a.txt"), ("b", "b.txt"))
+        real_spot = self.steps.spot
+
+        def spot_while_master_fixes_it(tests):
+            result = real_spot(tests)  # red: the batch was built on the broken master
+            git(self.main, "rm", "-q", "spotr-A")
+            git(self.main, "commit", "-q", "-m", "fix the trunk")
+            git(self.main, "push", "-q", "origin", "master")
+            return result
+        self.steps.spot = spot_while_master_fixes_it
+        self.run_queue(once=True)
+        events = self.events()
+        self.assertIn(" STALE spot checks red on a batch built before ", events)
+        self.assertNotIn(" PROBE ", events)
+        self.assertEqual(self.steps.calls.count("spot"), 1)  # only the failing targets ran again
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "b"], []))
+
     def test_a_green_train_runs_the_smoke_stage_once_between_the_spot_checks_and_the_bootstrap(self):
         self.add_lanes(("a", "a.txt"))
         self.run_queue(once=True)
@@ -1220,6 +1241,18 @@ class EvictionLogsTest(unittest.TestCase):
         self.assertEqual(qr.failure_lines(out, 2), "/q/x test std.fiber: no result in 3600 s")
         self.assertTrue(qr.policy.is_infra(out))
 
+    def test_a_passing_test_whose_name_says_error_is_not_the_evidence(self):
+        # fix-perf-3, 2026-12-06: the summary was five `... ok` lines that contain "error".
+        out = ('test std.wire: "a negative signed size is an error, not a huge size" ... ok\n'
+               'test push_hub: "a hub error composes" ... ok\n'
+               "FAIL run/sql_sqlite_functions.charmi: 8 functions not in the table\n"
+               'test std.rpc: "surfaces a read error" ... ok\n'
+               "corpus + unit (quick)    FAIL    1358\n")
+        got = qr.failure_lines(out)
+        self.assertNotIn("... ok", got)
+        self.assertEqual(got, "FAIL run/sql_sqlite_functions.charmi: 8 functions not in the table | "
+                              "corpus + unit (quick)    FAIL    1358")
+
     def test_failure_lines_lead_with_the_first_failing_test_and_name_a_kill(self):
         noise = "".join(f"FAIL     t{i}\n" for i in range(8))
         out = ("    FAIL: test_x (m.C.test_x)\n    Traceback (most recent call last):\n    AssertionError: -9 != 0 : \n"
@@ -1297,7 +1330,7 @@ class SpotRunsTest(unittest.TestCase):
             with open(os.path.join(top, "x"), "w", encoding="utf-8") as f:
                 f.write(f'#!/bin/sh\necho "$*" >> {seen}\ncase "$*" in *bad*) echo FAIL: bad; exit 1;; esac\n')
             os.chmod(os.path.join(top, "x"), 0o755)
-            with mock.patch.dict(os.environ, {"HOME": top}):
+            with mock.patch.dict(os.environ, {"HOME": top, "CHARMI_QUEUE_DIR": top}):
                 steps = qr.Steps(top)
                 ok, out = steps.spot([["test", "tests.unit.test_bad"], ["test", "tests.unit.test_ok", "-k", "y"]])
                 with open(os.path.join(top, ".cache", "charmi-tmp", qr.QUEUE_LANE, "train-spot-checks.out"),
@@ -1311,6 +1344,68 @@ class SpotRunsTest(unittest.TestCase):
                                                          "test test tests.unit.test_ok -k y", "test tests.unit.test_ok"])
         self.assertFalse(ok)
         self.assertIn("$ ./x test test tests.unit.test_ok -k y", out)
+
+
+class SpotResumeTest(unittest.TestCase):
+    """A retried spot stage on the same tree re-runs only the chunks that did not pass; a chunk's timeout is INFRA."""
+
+    def make_steps(self, top):
+        os.makedirs(os.path.join(top, "queue"))
+        with open(os.path.join(top, "x"), "w", encoding="utf-8") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {top}/seen\ncase "$*" in *bad*) [ -e {top}/fixed ] || exit 1;; esac\n')
+        os.chmod(os.path.join(top, "x"), 0o755)
+        for args in (["init", "-q"], ["add", "x"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
+            subprocess.run(["git", *args], cwd=top, check=True, capture_output=True)
+        return qr.Steps(top)
+
+    def test_a_retry_on_the_same_tree_skips_the_green_chunks(self):
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(
+                os.environ, {"HOME": top, "CHARMI_QUEUE_DIR": os.path.join(top, "queue")}):
+            steps = self.make_steps(top)
+            runs = [["tests.unit.test_a"], ["tests.unit.test_bad"]]
+            self.assertFalse(steps.spot(runs)[0])
+            open(os.path.join(top, "fixed"), "w").close()
+            self.assertTrue(steps.spot(runs)[0])
+            with open(os.path.join(top, "seen"), encoding="utf-8") as f:
+                self.assertEqual(f.read().splitlines(), ["test tests.unit.test_a", "test tests.unit.test_bad",
+                                                         "test tests.unit.test_bad"])
+
+    def test_progress_of_another_tree_is_ignored(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "p.json")
+            qr.write_json(path, {"tree": "t1", "done": ["a"]})
+            self.assertEqual(qr.spot_progress(path, "t1"), ["a"])
+            self.assertEqual(qr.spot_progress(path, "t2"), [])
+            self.assertEqual(qr.spot_progress(path, ""), [])
+
+    def test_progress_carries_over_to_the_batch_less_an_evicted_lane(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "p.json")
+            qr.write_json(path, {"tree": "t1", "base": "m", "lanes": ["a1", "b1", "c1"], "done": ["x"]})
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "c1"]), ["x"])  # b evicted
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "d1"]), [])  # a lane joined
+            self.assertEqual(qr.spot_progress(path, "t2", "m", ["a1", "b2"]), [])  # b moved
+            self.assertEqual(qr.spot_progress(path, "t2", "m2", ["a1"]), [])  # the trunk moved
+            self.assertEqual(qr.spot_progress(path, "t2", "m", []), [])
+
+    def test_a_timeout_names_the_command_still_running(self):
+        proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertIn("sleep 30", qr.running_commands(proc.pid))
+
+    def test_a_chunk_timeout_is_infra(self):
+        self.assertTrue(qr.policy.is_infra(f"x test: no result in {qr.SPOT_CHUNK_TIMEOUT} s"))
+
+    def test_heavy_stage_pauses_prechecks_and_leaves_a_marker_for_master_ci(self):
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):
+            marker = os.path.join(top, qr.HEAVY_FILE)
+            with qr.heavy_stage():
+                self.assertTrue(qr.HEAVY.is_set())
+                with open(marker, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), str(os.getpid()))
+            self.assertFalse(qr.HEAVY.is_set())
+            self.assertFalse(os.path.exists(marker))
 
 
 class CandidateSeedTest(unittest.TestCase):
@@ -1547,6 +1642,13 @@ class SmokeRoutingTests(unittest.TestCase):
     def test_everything_local_when_machost_is_down_or_no_tests(self) -> None:
         self.assertEqual(qr.smoke_plan("std.json", False), (False, "std.json"))
         self.assertEqual(qr.smoke_plan("  ", True), (False, "  "))
+
+
+class FormattableTests(unittest.TestCase):
+    def test_only_the_trees_preflight_formats(self) -> None:
+        paths = ["std/json.charmi", "charmc/src/cli.charmi", "editors/vscode/test/grammar/spec/3.5-interfaces.charmi",
+                 "std/README.md", "stdx/a.charmi"]
+        self.assertEqual(qr.formattable(paths), ["std/json.charmi", "charmc/src/cli.charmi"])
 
 
 if __name__ == "__main__":
@@ -1920,7 +2022,7 @@ class ImportClosureRunsTest(unittest.TestCase):
             with mock.patch.object(qr.subprocess, "run", return_value=done) as run:
                 self.assertEqual(qr.import_closure_runs(tmp), [["-k", "run/a.charmi", "-k", "reject/pkg/"]])
             argv = run.call_args.args[0]
-            self.assertEqual(argv[argv.index("--cap") + 1], "200")
+            self.assertEqual(argv[argv.index("--cap") + 1], str(qr.SPOT_CORPUS_CAP))
             failed = subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
             with mock.patch.object(qr.subprocess, "run", return_value=failed):
                 self.assertEqual(qr.import_closure_runs(tmp), [])
@@ -1934,7 +2036,8 @@ class RegenInALaneTest(unittest.TestCase):
             repo = os.path.join(tmp, "repo")
             os.makedirs(os.path.join(repo, "tools"))
             shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
-            shutil.copy(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(repo, "tools", "TRUNK"))
+            for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # decisions.py commits through tools/vcs.py
+                shutil.copy(os.path.join(ROOT, "tools", name), os.path.join(repo, "tools", name))
             os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
             files = [("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"), ("a.txt", "a\n")]
             if notes:
@@ -2744,3 +2847,38 @@ class PreflightAttributionTest(QueueRepo, unittest.TestCase):
         self.run_queue(once=True)
         self.assertNotIn("AUTOFMT", self.events())
         self.assertNotIn("fmt", self.steps.calls)
+
+
+class IsolatedEnvTests(unittest.TestCase):
+    """A stage sees only its worktree's artifacts: no inherited CHARMC, and the worktree's vendored view."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        os.makedirs(os.path.join(self.d, "tools"))
+
+    def env(self, script: str | None):
+        if script is not None:
+            with open(os.path.join(self.d, "tools", "vendored_view.py"), "w", encoding="utf-8") as f:
+                f.write(script)
+        with mock.patch.dict(os.environ, {"CHARMC": "/other/tree/charmc", "CHARMI_LLVM_LIBC_CACHE": "/stale/view"}):
+            return qr.Steps(self.d).isolated_env()
+
+    def test_a_tree_without_the_view_still_drops_another_trees_compiler(self):
+        env = self.env(None)
+        self.assertNotIn("CHARMC", env)
+        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
+
+    def test_the_view_script_names_the_cache_variables(self):
+        script = ("import sys\nprint('CHARMI_LLVM_LIBC_CACHE=' + sys.argv[1])\n"
+                  "print('CHARMI_VENDORED_SHARED_CACHE=/shared')\n")
+        env = self.env(script)
+        self.assertEqual(env["CHARMI_LLVM_LIBC_CACHE"], os.path.join(self.d, "build", qr.VENDORED_VIEW_DIR))
+        self.assertEqual(env["CHARMI_VENDORED_SHARED_CACHE"], "/shared")
+        self.assertNotIn("CHARMC", env)
+
+    def test_a_failing_view_script_is_noted_and_the_stage_runs_without_it(self):
+        with mock.patch.object(qr, "log") as log:
+            env = self.env("raise SystemExit('boom')\n")
+        self.assertNotIn("CHARMI_LLVM_LIBC_CACHE", env)
+        self.assertIn("vendored view", log.call_args[0][0])

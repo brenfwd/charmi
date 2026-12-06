@@ -26,6 +26,7 @@
 // packet's `run` through a function pointer.
 
 import std.collections.List
+import std.collections.Map
 import std.heap
 import std.mem
 import std.mem.AllocError
@@ -743,6 +744,7 @@ pub const Pool = struct {
     }
 
     /// Calls `f(i)` once for each `i` in `0..n`, in parallel, in no particular order.
+    @thread_spawn(scoped, F, f)
     pub fn parallel_for(self: &Self, n: usize, comptime F: fn(usize) void, f: F) void {
         comptime if F.linear {
             @compile_error(
@@ -755,6 +757,7 @@ pub const Pool = struct {
     }
 
     /// Calls `f(&x)` once for each element of `xs`, in parallel.
+    @thread_spawn(scoped, F, f)
     pub fn for_each(self: &Self, comptime T: type, xs: []T, comptime F: fn(&T) void, f: F) void {
         comptime if F.linear {
             @compile_error(
@@ -770,6 +773,7 @@ pub const Pool = struct {
     }
 
     /// Calls `f(&mut x)` once for each element of `xs`, in parallel: each element is changed by one thread only.
+    @thread_spawn(scoped, F, f)
     pub fn for_each_mut(
         self: &Self,
         comptime T: type,
@@ -799,6 +803,7 @@ pub const Pool = struct {
     }
 
     /// Calls `f(chunk)` for each `size`-element chunk of `xs` (the last may be shorter), in parallel; `size` 0 is 1.
+    @thread_spawn(scoped, F, f)
     pub fn chunks(
         self: &Self,
         comptime T: type,
@@ -826,7 +831,88 @@ pub const Pool = struct {
         })
     }
 
+    /// Calls `f(chunk)` for each `size`-element writable chunk of `xs` (the last may be shorter), in parallel: the
+    /// chunks are disjoint, so each is changed by one thread only.  `size` 0 is 1.
+    @thread_spawn(scoped, F, f)
+    pub fn chunks_mut(
+        self: &Self,
+        comptime T: type,
+        xs: []mut T,
+        size: usize,
+        comptime F: fn([]mut T) void,
+        f: F,
+    ) void {
+        comptime if F.linear {
+            @compile_error(
+                "Pool.chunks_mut: every thread calls the closure, so it cannot own a linear value (help: capture it by reference, `fn |&x| (..)`)",
+            )
+        }
+        comptime if not T.send {
+            @compile_error(
+                "Pool.chunks_mut: the elements must be Send: another thread changes them",
+            )
+        }
+        let step = if size < 1 { 1 } else { size }
+        let len = xs.len
+        // SAFETY: an address is any pointer's bits.
+        let base = unsafe { @bit_cast(usize, xs.ptr) }
+        self.ranges(ceil_div(len, step), fn |base, f, step, len| (lo, hi) {
+            for c in lo..hi {
+                let start = c.saturating_mul(step)
+                let end = start.saturating_add(step).min(len)
+                // SAFETY: `[start, end)` is in `xs`, which this call borrows mutably; chunk `c` goes to one thread.
+                f(unsafe {
+                    mem.from_raw_parts_mut(
+                        T,
+                        @bit_cast(*mut T, base).add(start),
+                        end.saturating_sub(start),
+                    )
+                })
+            }
+        })
+    }
+
+    /// Calls `f(&key, &mut value)` once for each entry of `m`, in parallel: each value is changed by one thread
+    /// only, and the keys and the map's shape stay fixed (`m` is borrowed mutably for the call).
+    @thread_spawn(scoped, F, f)
+    pub fn for_each_entry_mut(
+        self: &Self,
+        comptime K: type,
+        comptime V: type,
+        m: &mut Map(K, V),
+        comptime F: fn(&K, &mut V) void,
+        f: F,
+    ) void {
+        comptime if F.linear {
+            @compile_error(
+                "Pool.for_each_entry_mut: every thread calls the closure, so it cannot own a linear value (help: capture it by reference, `fn |&x| (..)`)",
+            )
+        }
+        comptime if not V.send {
+            @compile_error(
+                "Pool.for_each_entry_mut: the values must be Send: another thread changes them",
+            )
+        }
+        comptime if not K.sync {
+            @compile_error(
+                "Pool.for_each_entry_mut: the keys must be Sync: other threads read them",
+            )
+        }
+        let shared: &Map(K, V) = m
+        // SAFETY: an address is any pointer's bits.
+        let at = unsafe { @bit_cast(usize, shared as *Map(K, V)) }
+        self.ranges(shared.slot_count(), fn |at, f| (lo, hi) {
+            // SAFETY: `m` is borrowed mutably for the call, so nothing else reads or writes it; threads only read its
+            // control bytes and keys, and slot `i` in `[lo, hi)` is given to this thread alone.
+            let map = unsafe { &*@bit_cast(*Map(K, V), at) }
+            for i in lo..hi {
+                if map.slot_entry(i) is Some((k, v)) { f(k, unsafe { &mut *v }) }
+            }
+        })
+    }
+
     /// `f(&x)` for each element of `xs`, computed in parallel, in `xs`'s order.
+    @thread_spawn(scoped, F, f)
     pub fn map(self: &Self, comptime T: type, xs: []T, comptime F: fn(&T) _, f: F) AllocError!List(
         F.result,
     ) {
@@ -859,6 +945,7 @@ pub const Pool = struct {
 
     // Calls `body(lo, hi)` for disjoint index ranges that cover `0..n` once, on up to `self.threads` threads that
     // steal units from each other.
+    @thread_spawn(scoped, B, body)
     fn ranges(self: &Self, n: usize, comptime B: fn(usize, usize) void, body: B) void {
         let threads = Pool.init_threads(self.alloc, self.threads).threads
         let units = n.min(threads.saturating_mul(UNITS_PER_THREAD))
@@ -882,11 +969,18 @@ pub const Pool = struct {
         }
         let plan = Plan { n: n, grain: grain }
         let own = slots.as_slice()
-        scope(self.alloc, fn |own, &body, plan, workers| (g) {
+        // The closure is passed by address: its captures were checked at the pool's caller (`@thread_spawn`), where
+        // its loans are known; through the parameter here only its type would be, which no allocator view passes.
+        // SAFETY: an address is any pointer's bits.
+        let at = unsafe { @bit_cast(usize, &body as *B) }
+        scope(self.alloc, fn |own, at, plan, workers| (g) {
             for w in 1..workers {
-                g.spawn(fn |own, &body, plan, w| () { work(own, w, plan, &body) })
+                // SAFETY: `body` outlives the scope, which joins every thread before `ranges` returns.
+                g.spawn(fn |own, at, plan, w| () {
+                    work(own, w, plan, unsafe { &*@bit_cast(*B, at) })
+                })
             }
-            work(own, 0, plan, &body)
+            work(own, 0, plan, unsafe { &*@bit_cast(*B, at) })  // SAFETY: as above.
         })
         let rest = for s in slots.drain() { s.deinit() }
         rest.free_empty()
@@ -984,11 +1078,13 @@ fn steal(slots: []Atomic(u64), me: usize, mine: &Atomic(u64)) bool {
 /// `Pool.init(alloc).parallel_for(n, f)`: `f(i)` for each `i` in `0..n`, on every core.
 ///
 ///     thread.parallel_for(alloc, rows, fn |&image| (y) { shade_row(&image, y) })
+@thread_spawn(scoped, F, f)
 pub fn parallel_for(alloc: Allocator, n: usize, comptime F: fn(usize) void, f: F) void {
     Pool.init(alloc).parallel_for(n, f)
 }
 
 /// `Pool.init(alloc).for_each(xs, f)`: `f(&x)` for each element, on every core.
+@thread_spawn(scoped, F, f)
 pub fn par_for_each(
     comptime T: type,
     alloc: Allocator,
@@ -1000,6 +1096,7 @@ pub fn par_for_each(
 }
 
 /// `Pool.init(alloc).for_each_mut(xs, f)`: `f(&mut x)` for each element, on every core.
+@thread_spawn(scoped, F, f)
 pub fn par_for_each_mut(
     comptime T: type,
     alloc: Allocator,
@@ -1011,6 +1108,7 @@ pub fn par_for_each_mut(
 }
 
 /// `Pool.init(alloc).chunks(xs, size, f)`: `f(chunk)` for each `size`-element chunk, on every core.
+@thread_spawn(scoped, F, f)
 pub fn par_chunks(
     comptime T: type,
     alloc: Allocator,
@@ -1022,9 +1120,41 @@ pub fn par_chunks(
     Pool.init(alloc).chunks(xs, size, f)
 }
 
+/// `Pool.init(alloc).chunks_mut(xs, size, f)`: `f(chunk)` for each disjoint writable `size`-element chunk, on
+/// every core.
+///
+///     thread.par_chunks_mut(alloc, pixels.as_mut_slice(), width, fn (row) { blur(row) })
+@thread_spawn(scoped, F, f)
+pub fn par_chunks_mut(
+    comptime T: type,
+    alloc: Allocator,
+    xs: []mut T,
+    size: usize,
+    comptime F: fn([]mut T) void,
+    f: F,
+) void {
+    Pool.init(alloc).chunks_mut(xs, size, f)
+}
+
+/// `Pool.init(alloc).for_each_entry_mut(m, f)`: `f(&key, &mut value)` for each entry of `m`, on every core.
+///
+///     thread.par_for_each_entry_mut(alloc, &mut scores, fn (_, v) { *v *= 2 })
+@thread_spawn(scoped, F, f)
+pub fn par_for_each_entry_mut(
+    comptime K: type,
+    comptime V: type,
+    alloc: Allocator,
+    m: &mut Map(K, V),
+    comptime F: fn(&K, &mut V) void,
+    f: F,
+) void {
+    Pool.init(alloc).for_each_entry_mut(m, f)
+}
+
 /// `Pool.init(alloc).map(xs, f)`: the list of `f(&x)` for each element, in order, computed on every core.
 ///
 ///     let heights = thread.par_map(alloc, columns.as_slice(), fn (c) { c.height() })?
+@thread_spawn(scoped, F, f)
 pub fn par_map(
     comptime T: type,
     alloc: Allocator,

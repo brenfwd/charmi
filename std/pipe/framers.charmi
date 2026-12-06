@@ -1002,24 +1002,93 @@ pub(package) fn peek_layer(comptime T: type, layer: &mut T, buf: []mut u8) Rejec
     }
 }
 
-/// The compression level `Zlib` and `Deflate` encode at (zlib's fast level, what
-/// Minecraft's server uses).
-pub const COMPRESS_LEVEL: u8 = 1
+/// The compression level `Zlib` and `Deflate` encode at (zlib's default).
+pub const COMPRESS_LEVEL: u8 = 6
 
-// The data-length prefix of Minecraft's compressed format: a VarInt.
-const LENGTH_PROTO = wire.Protocol {
-    endian: .Big,
-    varint: wire.VarKind.LEB_LENIENT,
-    bools: .Strict,
-    prefix: .Varint,
-    max_len: 32767,
+/// A decoded length prefix: the number and the bytes it took.
+pub const Length = struct {
+    pub value: usize,
+    pub used: usize,
 }
 
-/// Per-frame zlib compression in Minecraft's data-length format,
-/// a frame layer:
+/// Length prefix as a 4-byte big-endian integer.
+pub const U32Be = struct {
+    pub fn put(out: &mut List(u8), n: usize) Reject!void {
+        if n > 0xFFFF_FFFF { return Err(too_large(n, 0xFFFF_FFFF)) }
+        for k in 0..4 { out.push(((n >> (24 - 8 * k)) & 0xFF).truncate(u8))? }
+        Ok()
+    }
+
+    pub fn get(body: []u8) Reject!Length {
+        if body.len < 4 { return Err(Reject.malformed(body.len.bit_cast(i64))) }
+        var n: usize = 0
+        for k in 0..4 { n = (n << 8) | (body[k] as usize) }
+        Ok(Length { value: n, used: 4 })
+    }
+}
+
+/// Length prefix as a 4-byte little-endian integer.
+pub const U32Le = struct {
+    pub fn put(out: &mut List(u8), n: usize) Reject!void {
+        if n > 0xFFFF_FFFF { return Err(too_large(n, 0xFFFF_FFFF)) }
+        for k in 0..4 { out.push(((n >> (8 * k)) & 0xFF).truncate(u8))? }
+        Ok()
+    }
+
+    pub fn get(body: []u8) Reject!Length {
+        if body.len < 4 { return Err(Reject.malformed(body.len.bit_cast(i64))) }
+        var n: usize = 0
+        for k in 0..4 { n = n | ((body[k] as usize) << (8 * k)) }
+        Ok(Length { value: n, used: 4 })
+    }
+}
+
+const LEB_MAX_BYTES: usize = 5
+
+/// Length prefix as unsigned LEB128, at most 5 bytes (a `u32`); a longer one is `Malformed`.
+pub const Leb128 = struct {
+    pub fn put(out: &mut List(u8), n: usize) Reject!void {
+        if n > 0xFFFF_FFFF { return Err(too_large(n, 0xFFFF_FFFF)) }
+        var rest = n
+        loop {
+            let low = (rest & 0x7F).truncate(u8)
+            rest = rest >> 7
+            if rest == 0 {
+                out.push(low)?
+                break
+            }
+            out.push(low | 0x80)?
+        }
+        Ok()
+    }
+
+    pub fn get(body: []u8) Reject!Length {
+        var n: usize = 0
+        for k in 0..LEB_MAX_BYTES {
+            let b = *(body.get(k) ?? return Err(Reject.malformed(body.len.bit_cast(i64))))
+            n = n | (((b & 0x7F) as usize) << (7 * k))
+            if b & 0x80 == 0 { return Ok(Length { value: n, used: k + 1 }) }
+        }
+        Err(Reject.malformed(6))
+    }
+}
+
+fn check_framing(comptime F: type) void {
+    comptime if not (F.has("put") and F.has("get")) {
+        @compile_error(
+            text.fmt(
+                "`pipe.Zlib({})`: a length framing has `pub fn put(out: &mut List(u8), n: usize) pipe.Reject!void` (append the prefix for `n`) and `pub fn get(body: []u8) pipe.Reject!pipe.Length` (read it from the front of `body`); std ships `pipe.U32Be`, `pipe.U32Le` and `pipe.Leb128`",
+                F,
+            ),
+        )
+    }
+}
+
+/// Per-frame zlib compression with a length prefix, a frame layer.  `F` writes and
+/// reads the prefix (`pipe.U32Be`, `pipe.U32Le`, `pipe.Leb128`, or a protocol's own `put`/`get`):
 ///
-///     [data length: VarInt][zlib stream]     the frame inflates to `data length` bytes
-///     [0][bytes]                             a frame below `threshold`, not compressed
+///     [data length: F][zlib stream]     the frame inflates to `data length` bytes
+///     [0: F][bytes]                     a frame below `threshold`, not compressed
 ///
 /// Writing compresses a frame of at least `threshold` bytes and leaves a
 /// smaller one as it is (behind a 0).  Reading checks the declared size against
@@ -1028,118 +1097,126 @@ const LENGTH_PROTO = wire.Protocol {
 /// at most `inflate_max` bytes; an inflated size other than the declared one is
 /// `Mismatch`.  There is no default `inflate_max`: decompression needs a bound.
 ///
-///     pub z: pipe.Switch(pipe.Zlib)              // off until `enable(pipe.Zlib.new(256, 8 * MiB))`
-pub const Zlib = struct {
-    pub const LEVEL: Level = Level.Frames
-    pub const NAME: []u8 = "zlib"
-    pub const NO_INIT: []u8 =
-        "`pipe.Zlib` needs `inflate_max`: decompression without a bound is a decompression bomb; give it a value: `Link.with(alloc, layers)` with `pipe.Zlib { threshold: 256, inflate_max: 8 * MiB }`, or put the layer in a `pipe.Switch(pipe.Zlib)` and `enable` it"
-    /// Frames of at least this many bytes are compressed.
-    pub threshold: usize,
-    /// The most a frame may inflate to (and be written as).
-    pub inflate_max: usize,
-    /// The compression level frames are written at (0-9, default `COMPRESS_LEVEL`).
-    pub level: Range(u8, 0, 10) = COMPRESS_LEVEL,
-    /// The stack's: leave it out.  The reading direction's decoder, made on the
-    /// first compressed frame and reset for each (PP2); `pub` only so a
-    /// literal may leave it out, and nothing outside std.pipe can use it.
-    pub inf: Held(inflate.Inflater) = NO_DECODER,
+///     pub z: pipe.Switch(pipe.Zlib(pipe.Leb128))   // off until `enable(pipe.Zlib(pipe.Leb128).new(256, 8 * MiB))`
+pub fn Zlib(comptime F: type) type {
+    comptime check_framing(F)
+    struct {
+        pub const LEVEL: Level = Level.Frames
+        pub const NAME: []u8 = "zlib"
+        pub const NO_INIT: []u8 =
+            "`pipe.Zlib` needs `inflate_max`: decompression without a bound is a decompression bomb; give it a value: `Link.with(alloc, layers)` with `pipe.Zlib(F) { threshold: 256, inflate_max: 8 * MiB }`, or put the layer in a `pipe.Switch(pipe.Zlib(F))` and `enable` it"
+        /// Frames of at least this many bytes are compressed.
+        pub threshold: usize,
+        /// The most a frame may inflate to (and be written as).
+        pub inflate_max: usize,
+        /// The compression level frames are written at (0-9, default `COMPRESS_LEVEL`).
+        pub level: Range(u8, 0, 10) = COMPRESS_LEVEL,
+        /// The stack's: leave it out.  The reading direction's decoder, made on the
+        /// first compressed frame and reset for each (PP2); `pub` only so a
+        /// literal may leave it out, and nothing outside std.pipe can use it.
+        pub inf: Held(inflate.Inflater) = NO_DECODER,
 
-    /// Compression above `threshold` bytes, inflating to at most
-    /// `inflate_max`, at `COMPRESS_LEVEL`: `pipe.Zlib.new(256, 8 * MiB)`.
-    pub fn new(threshold: usize, inflate_max: usize) Self {
-        Zlib { threshold: threshold, inflate_max: inflate_max, level: COMPRESS_LEVEL }
-    }
-
-    /// The same layer writing at `level` (0 stores, 1 fastest, 9 smallest):
-    /// `pipe.Zlib.new(256, 8 * MiB).at(6)`.
-    pub fn at(self: Self, level: Range(u8, 0, 10)) Self {
-        Zlib { threshold: self.threshold, inflate_max: self.inflate_max, level: level }
-    }
-
-    pub(package) fn forget_state(self: &mut Self) void { self.inf.forget() }
-
-    pub(package) fn drop_state(self: &mut Self, alloc: mem.Allocator) void { self.inf.clear(alloc) }
-
-    // Private, as the decoder it keeps is the stack's: a copy of the layer
-    // (`link.reading.z`) cannot reach it.
-    pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-        var r = wire.In { pos: 0 }
-        let body = frame.as_slice()
-        let declared = r.varint("data length", body, i32, LENGTH_PROTO.varint).map_err(Reject.Wire)?
-        if declared < 0 {
-            return Err(Reject.malformed(declared as i64))
+        /// Compression above `threshold` bytes, inflating to at most
+        /// `inflate_max`, at `COMPRESS_LEVEL`: `pipe.Zlib(pipe.Leb128).new(256, 8 * MiB)`.
+        pub fn new(threshold: usize, inflate_max: usize) Self {
+            Self { threshold: threshold, inflate_max: inflate_max, level: COMPRESS_LEVEL }
         }
-        let size = (declared as i64).bit_cast(u64) as usize
-        if size > self.inflate_max { return Err(too_large(size, self.inflate_max)) }
-        if size == 0 {
-            // Not compressed: the rest is the frame.
-            shift_down(frame.as_mut_slice(), r.pos)
-            frame.truncate(frame.len() -% r.pos)
-            if frame.len() > self.inflate_max {
-                return Err(too_large(frame.len(), self.inflate_max))
+
+        /// The same layer writing at `level` (0 stores, 1 fastest, 9 smallest):
+        /// `pipe.Zlib(pipe.Leb128).new(256, 8 * MiB).at(9)`.
+        pub fn at(self: Self, level: Range(u8, 0, 10)) Self {
+            Self { threshold: self.threshold, inflate_max: self.inflate_max, level: level }
+        }
+
+        pub(package) fn forget_state(self: &mut Self) void { self.inf.forget() }
+
+        pub(package) fn drop_state(self: &mut Self, alloc: mem.Allocator) void {
+            self.inf.clear(alloc)
+        }
+
+        // Private, as the decoder it keeps is the stack's: a copy of the layer
+        // (`link.reading.z`) cannot reach it.
+        pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let body = frame.as_slice()
+            let head = F.get(body)?
+            let size = head.value
+            let used = head.used
+            if size > self.inflate_max { return Err(too_large(size, self.inflate_max)) }
+            if size == 0 {
+                // Not compressed: the rest is the frame.
+                shift_down(frame.as_mut_slice(), used)
+                frame.truncate(frame.len() -% used)
+                if frame.len() > self.inflate_max {
+                    return Err(too_large(frame.len(), self.inflate_max))
+                }
+                return Ok()
             }
-            return Ok()
-        }
-        if size < self.threshold {
-            return Err(Reject.TooSmall(Floor { value: size as u64, min: self.threshold as u64 }))
-        }
-        let d = inflater(&mut self.inf, frame.alloc, inflate.Format.Zlib)?
-        var out = frame.init_like()
-        let result = inflate_exact(d, r.rest(body), &mut out, size)
-        match result {
-            Ok(_) => {
-                mem.swap(frame, &mut out)
-                out.deinit()
-                Ok()
-            },
-            Err(e) => {
-                out.deinit()
-                Err(e)
-            },
-        }
-    }
-
-    pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-        let n = frame.len()
-        if n > self.inflate_max { return Err(too_large(n, self.inflate_max)) }
-        // (An empty frame is never compressed: threshold 0 would write a zlib
-        // stream behind data length 0, which reads back as raw bytes.)
-        if n < self.threshold or n == 0 {
-            match frame.insert(0, 0) {
-                Ok(_) => return Ok(),
-                Err(_) => return Err(Reject.OutOfMemory),
+            if size < self.threshold {
+                return Err(Reject.TooSmall(Floor {
+                    value: size as u64,
+                    min: self.threshold as u64
+                }))
+            }
+            let d = inflater(&mut self.inf, frame.alloc, inflate.Format.Zlib)?
+            var out = frame.init_like()
+            let result = inflate_exact(d, body.slice(used, body.len) ?? "", &mut out, size)
+            match result {
+                Ok(_) => {
+                    mem.swap(frame, &mut out)
+                    out.deinit()
+                    Ok()
+                },
+                Err(e) => {
+                    out.deinit()
+                    Err(e)
+                },
             }
         }
-        var out = frame.init_like()
-        let r = compress_into(&mut out, &frame, self.level)
-        match r {
-            Ok(_) => {
-                mem.swap(frame, &mut out)
-                out.deinit()
-                Ok()
-            },
-            Err(e) => {
-                out.deinit()
-                Err(e)
-            },
+
+        pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
+            let n = frame.len()
+            if n > self.inflate_max { return Err(too_large(n, self.inflate_max)) }
+            // (An empty frame is never compressed: threshold 0 would write a zlib
+            // stream behind data length 0, which reads back as raw bytes.)
+            if n < self.threshold or n == 0 {
+                return stored(F, frame)
+            }
+            var out = frame.init_like()
+            let r = compress_into(F, &mut out, &frame, self.level)
+            match r {
+                Ok(_) => {
+                    mem.swap(frame, &mut out)
+                    out.deinit()
+                    Ok()
+                },
+                Err(e) => {
+                    out.deinit()
+                    Err(e)
+                },
+            }
         }
     }
 }
 
-// `out` = the VarInt length of `data`, then its zlib stream.
-fn compress_into(out: &mut List(u8), data: []u8, level: Range(u8, 0, 10)) Reject!void {
-    var rest = data.len
-    loop {
-        let low = (rest & 0x7F).truncate(u8)
-        rest = rest >> 7
-        if rest == 0 {
-            out.push(low)?
-            break
-        }
-        out.push(low | 0x80)?
-    }
+// `out` = the length prefix of `data`, then its zlib stream.
+fn compress_into(
+    comptime F: type,
+    out: &mut List(u8),
+    data: []u8,
+    level: Range(u8, 0, 10),
+) Reject!void {
+    F.put(out, data.len)?
     zlib.compress(out.alloc, data, level, out)?
+    Ok()
+}
+
+// `frame` behind a length prefix of 0: sent as it is.
+fn stored(comptime F: type, frame: &mut List(u8)) Reject!void {
+    errdefer var out = frame.init_like()
+    F.put(&mut out, 0)?
+    for b in frame.as_slice() { out.push(b)? }
+    mem.swap(frame, &mut out)
+    out.deinit()
     Ok()
 }
 

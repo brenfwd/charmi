@@ -1,0 +1,411 @@
+// image.core: the pixel containers.  `Image(T)` owns its pixels; `View(T)` borrows a rectangle of them.
+//
+// Pixels are interleaved (`RGBRGB...`), rows top to bottom.  The element type is `u8` (0..255) or `f32` (0.0..1.0
+// by convention, not enforced).  A side is at most 65535 pixels (`u16`, as in JPEG), so every pixel index is
+// computed without overflow.
+
+import binary
+import filter
+import geometry
+import geometry.Edge
+import geometry.Homography
+import geometry.Interp
+import geometry.Mesh
+import std.collections.List
+import std.math
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+/// One channel: luminance.
+pub const GRAY: u8 = 1
+/// Three channels: red, green, blue.
+pub const RGB: u8 = 3
+/// Four channels: red, green, blue, alpha.
+pub const RGBA: u8 = 4
+
+pub const ImageError = enum {
+    /// A channel count other than 1, 3 or 4, or one the operation does not take.
+    BadChannels,
+    /// A zero width or height, or a rectangle outside the image.
+    BadSize,
+    /// Two images (or maps) whose sizes or channel counts must agree do not.
+    SizeMismatch,
+    /// The pixels could not be allocated.
+    @from(mem.AllocError) OutOfMemory,
+}
+
+/// Whether `ch` is a channel count an image may have.
+pub fn valid_channels(ch: u8) bool { ch == GRAY or ch == RGB or ch == RGBA }
+
+/// `v` as an `f32` sample.
+pub fn to_f32(comptime T: type, v: T) f32 {
+    comptime if T == u8 { v as f32 } else { v }
+}
+
+/// The sample `v` as a `T`: for `u8` rounded to nearest and clamped to 0..255.
+pub fn from_f32(comptime T: type, v: f32) T {
+    comptime if T == u8 { clamp_u8(v) } else { v }
+}
+
+/// `v` rounded to nearest and clamped to 0..255 (NaN is 0).
+pub fn clamp_u8(v: f32) u8 {
+    if not (v > 0.0) { return 0 }
+    if v >= 255.0 { return 255 }
+    u8.try_from(math.floor(v as f64 + 0.5)) ?? 255
+}
+
+/// A borrowed rectangle of pixels: row `y` starts at `data[y * stride]`.
+pub fn View(comptime T: type) type {
+    return struct {
+        /// The elements, from the top-left pixel on.
+        pub data: []T,
+        pub width: u16,
+        pub height: u16,
+        pub channels: u8,
+        /// Elements from one row to the next.
+        pub stride: usize,
+
+        const Self = @This()
+
+        /// The view of `data` as a `width` x `height` image with `channels` channels and tight rows; `None`
+        /// when `data` is too short or the shape is invalid.
+        pub fn of(data: []T, width: u16, height: u16, channels: u8) ?Self {
+            if not valid_channels(channels) or width == 0 or height == 0 { return None }
+            let stride = (width as usize) * (channels as usize)
+            if data.len < stride * (height as usize) { return None }
+            Some(Self {
+                data: data,
+                width: width,
+                height: height,
+                channels: channels,
+                stride: stride
+            })
+        }
+
+        /// The index of channel `c` of pixel (`x`, `y`) in `data` (not checked against the view).
+        fn index(self: &Self, x: u16, y: u16, c: u8) usize {
+            (y as usize) *% self.stride +% (x as usize) * (self.channels as usize) +% (c as usize)
+        }
+
+        /// Channel `c` of pixel (`x`, `y`), or `None` outside the view.
+        pub fn get(self: &Self, x: usize, y: usize, c: usize) ?T {
+            comptime assert_free(T)
+            if x >= (self.width as usize) or
+                y >= (self.height as usize) or
+                c >= (self.channels as usize) {
+                return None
+            }
+            let i = y *% self.stride +% x *% (self.channels as usize) +% c
+            if i < self.data.len { Some(self.data[i]) } else { None }
+        }
+
+        /// Channel `c` of pixel (`x`, `y`); 0 outside the view.
+        pub fn at(self: &Self, x: usize, y: usize, c: usize) T {
+            comptime assert_free(T)
+            self.get(x, y, c) ?? (0 as T)
+        }
+
+        /// Row `y`: `width * channels` elements (empty past the bottom).
+        pub fn row(self: &Self, y: usize) []T {
+            let start = y *% self.stride
+            let n = (self.width as usize) * (self.channels as usize)
+            self.data.slice(start, start +% n) ?? self.data.slice(0, 0) ?? self.data
+        }
+
+        /// The `w` x `h` rectangle whose top left is (`x`, `y`); `None` unless it is non-empty and inside.
+        pub fn crop(self: &Self, x: u16, y: u16, w: u16, h: u16) ?Self {
+            if w == 0 or h == 0 { return None }
+            if (x as u32) + (w as u32) > (self.width as u32) or
+                (y as u32) + (h as u32) > (self.height as u32) {
+                return None
+            }
+            let start = self.index(x, y, 0)
+            let rest = self.data.slice(start, self.data.len)?
+            Some(Self {
+                data: rest,
+                width: w,
+                height: h,
+                channels: self.channels,
+                stride: self.stride
+            })
+        }
+
+        /// The number of pixels.
+        pub fn pixel_count(self: &Self) usize { (self.width as usize) * (self.height as usize) }
+
+        // The operations of the other modules as methods, so a pipeline reads left to right.
+
+        /// The luminance image (`geometry.to_gray`).
+        pub fn to_gray(self: &Self, alloc: Allocator) ImageError!Image(T) {
+            geometry.to_gray(T, alloc, *self)
+        }
+
+        /// The RGB image (`geometry.to_rgb`).
+        pub fn to_rgb(self: &Self, alloc: Allocator) ImageError!Image(T) {
+            geometry.to_rgb(T, alloc, *self)
+        }
+
+        /// Channel `c` at (`x`, `y`) by bilinear interpolation (`geometry.sample`).
+        pub fn sample(self: &Self, x: f32, y: f32, c: usize, edge: Edge) f32 {
+            geometry.sample(T, *self, x, y, c, edge)
+        }
+
+        /// Scaled to `width` x `height` (`geometry.resize`).
+        pub fn resize(
+            self: &Self,
+            alloc: Allocator,
+            width: u16,
+            height: u16,
+            interp: Interp,
+        ) ImageError!Image(T) {
+            geometry.resize(T, alloc, *self, width, height, interp)
+        }
+
+        /// Warped by the source-to-output homography `h` into a `width` x `height` image
+        /// (`geometry.warp_perspective`).
+        pub fn warp_perspective(
+            self: &Self,
+            alloc: Allocator,
+            h: Homography,
+            width: u16,
+            height: u16,
+            edge: Edge,
+        ) ImageError!Image(T) {
+            geometry.warp_perspective(T, alloc, *self, h, width, height, edge)
+        }
+
+        /// Sampled through the backward maps `map_x`, `map_y` (`geometry.remap`).
+        pub fn remap(
+            self: &Self,
+            alloc: Allocator,
+            map_x: View(f32),
+            map_y: View(f32),
+            edge: Edge,
+        ) ImageError!Image(T) {
+            geometry.remap(T, alloc, *self, map_x, map_y, edge)
+        }
+
+        /// Sampled through a coarse backward mesh into a `width` x `height` image (`geometry.remap_mesh`).
+        pub fn remap_mesh(
+            self: &Self,
+            alloc: Allocator,
+            mesh: Mesh,
+            width: u16,
+            height: u16,
+            edge: Edge,
+        ) ImageError!Image(T) {
+            geometry.remap_mesh(T, alloc, *self, mesh, width, height, edge)
+        }
+
+        /// Gaussian-blurred with standard deviation `sigma` (`filter.gaussian_blur`).
+        pub fn blur(self: &Self, alloc: Allocator, sigma: f32) ImageError!Image(T) {
+            filter.gaussian_blur(T, alloc, *self, sigma)
+        }
+
+        /// The Sobel derivative along `axis` of a gray view (`filter.sobel`).
+        pub fn sobel(self: &Self, alloc: Allocator, axis: filter.Axis) ImageError!Image(f32) {
+            filter.sobel(T, alloc, *self, axis)
+        }
+
+        /// A copy of the view as an owned image.
+        pub fn to_image(self: &Self, alloc: Allocator) ImageError!Image(T) {
+            comptime assert_free(T)
+            var out = Image(T).init(alloc, self.width, self.height, self.channels)?
+            for y in 0..(self.height as usize) {
+                let src = self.row(y)
+                let dst = out.row_mut(y)
+                let _ = mem.copy(T, dst, src)
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// An owned image: `width * height * channels` elements in one allocation.
+pub fn Image(comptime T: type) type {
+    return linear struct {
+        pixels: List(T),
+        pub width: u16,
+        pub height: u16,
+        pub channels: u8,
+
+        const Self = @This()
+
+        /// A `width` x `height` image of zeros (black, transparent).
+        pub fn init(alloc: Allocator, width: u16, height: u16, channels: u8) ImageError!Self {
+            comptime assert_free(T)
+            if not valid_channels(channels) { return Err(ImageError.BadChannels) }
+            if width == 0 or height == 0 { return Err(ImageError.BadSize) }
+            var px = List(T).init(alloc)
+            let n = (width as usize) * (height as usize) * (channels as usize)
+            match px.resize(n, 0 as T) {
+                Ok(_) => {},
+                Err(_) => {
+                    px.deinit()
+                    return Err(ImageError.OutOfMemory)
+                },
+            }
+            Ok(Self { pixels: px, width: width, height: height, channels: channels })
+        }
+
+        /// An image holding a copy of `data` (tight rows, `width * height * channels` elements).
+        pub fn from_slice(
+            alloc: Allocator,
+            width: u16,
+            height: u16,
+            channels: u8,
+            data: []T,
+        ) ImageError!Self {
+            comptime assert_free(T)
+            let v = View(T).of(data, width, height, channels)
+                ?? return Err(
+                    if valid_channels(channels) {
+                        ImageError.BadSize
+                    } else {
+                        ImageError.BadChannels
+                    },
+                )
+            v.to_image(alloc)
+        }
+
+        /// The whole image as a view.
+        pub fn view(self: &Self) View(T) {
+            View(T) {
+                data: self.pixels.as_slice(),
+                width: self.width,
+                height: self.height,
+                channels: self.channels,
+                stride: (self.width as usize) * (self.channels as usize),
+            }
+        }
+
+        /// All elements, row after row.
+        pub fn data(self: &Self) []T { self.pixels.as_slice() }
+
+        /// All elements, writable.
+        pub fn data_mut(self: &mut Self) []mut T { self.pixels.as_mut_slice() }
+
+        /// Row `y`, writable (empty past the bottom).
+        pub fn row_mut(self: &mut Self, y: usize) []mut T {
+            let n = (self.width as usize) * (self.channels as usize)
+            let start = y *% n
+            let all = self.pixels.as_mut_slice()
+            if start > all.len or all.len - start < n { return all.slice_mut(0, 0) ?? all }
+            all.slice_mut(start, start + n) ?? all
+        }
+
+        /// Channel `c` of pixel (`x`, `y`), or `None` outside.
+        pub fn get(self: &Self, x: usize, y: usize, c: usize) ?T {
+            comptime assert_free(T)
+            self.view().get(x, y, c)
+        }
+
+        /// Channel `c` of pixel (`x`, `y`); 0 outside.
+        pub fn at(self: &Self, x: usize, y: usize, c: usize) T {
+            comptime assert_free(T)
+            self.view().at(x, y, c)
+        }
+
+        /// Sets channel `c` of pixel (`x`, `y`); returns false (and writes nothing) outside the image.
+        pub fn set(self: &mut Self, x: usize, y: usize, c: usize, v: T) bool {
+            comptime assert_free(T)
+            let ch = self.channels as usize
+            if x >= (self.width as usize) or y >= (self.height as usize) or c >= ch { return false }
+            let i = (y * (self.width as usize) + x) * ch + c
+            let all = self.pixels.as_mut_slice()
+            if i >= all.len { return false }
+            all[i] = v
+            true
+        }
+
+        /// Sets every channel of every pixel to `v`.
+        pub fn fill(self: &mut Self, v: T) void {
+            comptime assert_free(T)
+            mem.set(T, self.pixels.as_mut_slice(), v)
+        }
+
+        /// The `w` x `h` rectangle at (`x`, `y`) as a view; `None` unless inside.
+        pub fn crop(self: &Self, x: u16, y: u16, w: u16, h: u16) ?View(T) {
+            self.view().crop(x, y, w, h)
+        }
+
+        /// The number of pixels.
+        pub fn pixel_count(self: &Self) usize { (self.width as usize) * (self.height as usize) }
+
+        /// Draws the outline of the `w` x `h` rectangle at (`x`, `y`), `thickness` pixels wide inside it, in `color`
+        /// (one value per channel; missing channels are left alone).  Parts outside the image are clipped.
+        pub fn draw_rect(
+            self: &mut Self,
+            x: u16,
+            y: u16,
+            w: u16,
+            h: u16,
+            thickness: u16,
+            color: []T,
+        ) void {
+            comptime assert_free(T)
+            let x1 = (x as u32) + (w as u32)
+            let y1 = (y as u32) + (h as u32)
+            let t = thickness as u32
+            for py in (y as u32)..y1 {
+                for px in (x as u32)..x1 {
+                    let edge = py < (y as u32) + t or
+                        py + t >= y1 or
+                        px < (x as u32) + t or
+                        px + t >= x1
+                    if edge {
+                        for c in 0..color.len {
+                            let _ = self.set(px as usize, py as usize, c, color[c])
+                        }
+                    }
+                }
+            }
+        }
+
+        pub fn deinit(self: Self) void {
+            let Self { pixels: px, width: _, height: _, channels: _ } = self
+            px.deinit()
+        }
+    }
+}
+
+test "image init, set, view, crop" (alloc: Allocator) {
+    var im = Image(u8).init(alloc, 4, 3, GRAY)?
+    defer im.deinit()
+    testing.expect(im.set(2, 1, 0, 9) and not im.set(4, 0, 0, 1))?
+    testing.expect(im.at(2, 1, 0) == 9 and im.get(5, 5, 0).is_none())?
+    let v = testing.expect_some(View(u8), im.crop(1, 1, 2, 2))?
+    testing.expect(v.at(1, 0, 0) == 9 and v.width == 2 and v.at(2, 0, 0) == 0)?
+    testing.expect(im.crop(3, 0, 2, 1).is_none())?
+    var copy = v.to_image(alloc)?
+    defer copy.deinit()
+    testing.expect(copy.data() == [0u8, 9, 0, 0])?
+}
+
+test "draw_rect outlines and clips" (alloc: Allocator) {
+    var im = Image(u8).init(alloc, 5, 4, GRAY)?
+    defer im.deinit()
+    im.draw_rect(1, 1, 3, 3, 1, &[7u8])
+    im.draw_rect(4, 3, 9, 9, 2, &[1u8])
+    testing.expect(im.data() == [0u8, 0, 0, 0, 0, 0, 7, 7, 7, 0, 0, 7, 0, 7, 0, 0, 7, 7, 7, 1])?
+}
+
+/// Whether `r` is the error `want` (an image it holds is freed).
+pub fn failed_with(comptime T: type, r: ImageError!Image(T), want: ImageError) bool {
+    match r {
+        Ok(im) => {
+            im.deinit()
+            false
+        },
+        Err(e) => e == want,
+    }
+}
+
+test "image shape errors" (alloc: Allocator) {
+    testing.expect(failed_with(f32, Image(f32).init(alloc, 2, 2, 2), ImageError.BadChannels))?
+    testing.expect(
+        failed_with(u8, Image(u8).from_slice(alloc, 2, 2, RGB, &[1u8, 2, 3]), ImageError.BadSize),
+    )?
+    testing.expect(clamp_u8(-3.0) == 0 and clamp_u8(254.6) == 255 and clamp_u8(1.49) == 1)?
+}

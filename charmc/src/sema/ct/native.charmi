@@ -14,15 +14,17 @@
 // - zero-copy in: a static byte argument is a view into `Values.bytes`;
 // - invisible: results, errors and quota behaviour match the interpreted
 //   body; users never see or extend the registry;
-// - a byte argument that is not static data (a local array, comptime heap
-//   cells) is not native-ready: the interpreter runs the body, so a test
-//   compares both paths on the same function (tests/run/ct_native.charmi).
+// - a byte argument is read from static data without a copy, and from a
+//   comptime array of byte cells (a local array, a heap block retyped to
+//   `u8`) by gathering them first; any other argument is not native-ready:
+//   the interpreter runs the body, so a test compares both paths on the same
+//   function (tests/run/ct_native.charmi).
 //
 // A byte output (inflate) is appended to the caller's comptime `List(u8)`
 // when its allocator is the comptime byte heap (`ct.byte_heap`): the block
 // grows as `List` would grow it and the bytes are written in place.  Any other
-// list or allocator is interpreted.  Add an entry: a `NATIVE_*` id, its name
-// in `native_id` and a `call_*`.
+// list or allocator is interpreted.  Add an entry: a `NATIVE_*` id, its row in
+// `REGISTRY` and a `call_*`.
 
 import diagnostics.Abort
 import diagnostics.Span
@@ -67,22 +69,35 @@ const NATIVE_ZIP_SAFE_NAME: u8 = 12
 /// (and meets the memory bound there).
 const MAX_NATIVE_OUT: usize = 1 << 28
 
-/// The registry: a std function's qualified name -> its native id.
+/// One registered function: its qualified name and native id.
+const Entry = struct {
+    name: []u8,
+    id: u8,
+}
+
+/// The registry: std functions by qualified name.  std.compress.zip's
+/// central-directory helpers: `Archive.open` calls them per field and per name
+/// byte, and interpreted each call leaves frame objects behind (a
+/// 10,000-entry jar needed gigabytes).
+const REGISTRY: [12]Entry = [
+    Entry { name: "std.hash.crc32.crc32", id: NATIVE_CRC32 },
+    Entry { name: "std.hash.crc32.crc32_update", id: NATIVE_CRC32_UPDATE },
+    Entry { name: "std.mem.find_bytes", id: NATIVE_FIND },
+    Entry { name: "std.compress.inflate.decompress", id: NATIVE_INFLATE },
+    Entry { name: "std.compress.zip.u16_at", id: NATIVE_ZIP_U16 },
+    Entry { name: "std.compress.zip.u32_at", id: NATIVE_ZIP_U32 },
+    Entry { name: "std.compress.zip.u64_at", id: NATIVE_ZIP_U64 },
+    Entry { name: "std.compress.zip.name_less", id: NATIVE_ZIP_NAME_LESS },
+    Entry { name: "std.compress.zip.same_folded", id: NATIVE_ZIP_SAME_FOLDED },
+    Entry { name: "std.compress.zip.is_under", id: NATIVE_ZIP_IS_UNDER },
+    Entry { name: "std.compress.zip.body_of", id: NATIVE_ZIP_BODY_OF },
+    Entry { name: "std.compress.zip.is_safe_name", id: NATIVE_ZIP_SAFE_NAME },
+]
+
 fn native_id(name: []u8) u8 {
-    if name == "std.hash.crc32.crc32" { return NATIVE_CRC32 }
-    if name == "std.hash.crc32.crc32_update" { return NATIVE_CRC32_UPDATE }
-    if name == "std.mem.find_bytes" { return NATIVE_FIND }
-    if name == "std.compress.inflate.decompress" { return NATIVE_INFLATE }
-    // std.compress.zip's central-directory helpers: `Archive.open` calls them per field and per name byte, and
-    // interpreted each call leaves frame objects behind (a 10,000-entry jar needed gigabytes).
-    if name == "std.compress.zip.u16_at" { return NATIVE_ZIP_U16 }
-    if name == "std.compress.zip.u32_at" { return NATIVE_ZIP_U32 }
-    if name == "std.compress.zip.u64_at" { return NATIVE_ZIP_U64 }
-    if name == "std.compress.zip.name_less" { return NATIVE_ZIP_NAME_LESS }
-    if name == "std.compress.zip.same_folded" { return NATIVE_ZIP_SAME_FOLDED }
-    if name == "std.compress.zip.is_under" { return NATIVE_ZIP_IS_UNDER }
-    if name == "std.compress.zip.body_of" { return NATIVE_ZIP_BODY_OF }
-    if name == "std.compress.zip.is_safe_name" { return NATIVE_ZIP_SAFE_NAME }
+    for e in REGISTRY {
+        if name == e.name { return e.id }
+    }
     NATIVE_NONE
 }
 
@@ -91,14 +106,28 @@ fn native_id(name: []u8) u8 {
 pub fn call(cx: &mut Cx, fun: &hir.HFunction, args: []Value, span: Span) Abort!?Value {
     let id = native_id(cx.ds.get_text(fun.name))
     if id == NATIVE_NONE { return Ok(None) }
-    if id == NATIVE_CRC32 { return call_crc32(cx, 0, arg(args, 0), span) }
+    var held = Gathered.init(cx.ts.alloc)
+    let result = call_registered(cx, id, fun, args, &mut held, span)
+    held.deinit()
+    result
+}
+
+fn call_registered(
+    cx: &mut Cx,
+    id: u8,
+    fun: &hir.HFunction,
+    args: []Value,
+    held: &mut Gathered,
+    span: Span,
+) Abort!?Value {
+    if id == NATIVE_CRC32 { return call_crc32(cx, 0, arg(args, 0), held, span) }
     if id == NATIVE_CRC32_UPDATE {
         let Some(crc) = int_arg(cx, arg(args, 0)) else { return Ok(None) }
-        return call_crc32(cx, u32.try_from(crc) ?? return Ok(None), arg(args, 1), span)
+        return call_crc32(cx, u32.try_from(crc) ?? return Ok(None), arg(args, 1), held, span)
     }
-    if id == NATIVE_INFLATE { return call_inflate(cx, fun.ret, args, span) }
-    if id >= NATIVE_ZIP_U16 { return call_zip(cx, id, fun.ret, args, span) }
-    call_find(cx, fun.ret, args, span)
+    if id == NATIVE_INFLATE { return call_inflate(cx, fun.ret, args, held, span) }
+    if id >= NATIVE_ZIP_U16 { return call_zip(cx, id, fun.ret, args, held, span) }
+    call_find(cx, fun.ret, args, held, span)
 }
 
 fn arg(args: []Value, i: usize) Value { *(args.get(i) ?? return Value.Void) }
@@ -106,6 +135,43 @@ fn arg(args: []Value, i: usize) Value { *(args.get(i) ?? return Value.Void) }
 fn int_arg(cx: &Cx, v: Value) ?u64 {
     let Value.Int(n) = v else { return None }
     cx.ev.vals.ints.to_u64(n)
+}
+
+/// Byte copies of the arguments that are arrays of cells, alive for one call
+/// (`first` for argument 0, `second` for argument 1).
+const Gathered = struct {
+    first: List(u8),
+    second: List(u8),
+
+    fn init(alloc: mem.Allocator) Gathered {
+        Gathered { first: List(u8).init(alloc), second: List(u8).init(alloc) }
+    }
+
+    fn deinit(self: Self) void {
+        let Gathered { first, second } = self
+        first.deinit()
+        second.deinit()
+    }
+}
+
+/// The bytes of the `[]u8` argument `v` (number `n`): a view of static data
+/// (no copy), or a copy of a comptime array of byte cells in `held`; None for
+/// anything else (a slice into a struct, an element that is not a byte).
+fn bytes_arg(cx: &Cx, v: Value, out: &mut List(u8)) ?[]u8 {
+    if static_bytes(cx, v) is Some(b) { return Some(b) }
+    let Value.Slice(s) = v else { return None }
+    if s.path.len != 0 or s.start < 0 or s.length < 0 { return None }
+    let o = cx.ev.vals.obj_at(s.obj)
+    if o.has_data or not o.alive { return None }
+    let Value.Agg(a) = o.value else { return None }
+    for i in 0..(usize.try_from(s.length) ?? return None) {
+        let at = s.start +% (i64.try_from(i) ?? return None)
+        let Value.Int(x) = cx.ev.vals.elem(a, at) else { return None }
+        let b = cx.ev.vals.ints.to_u64(x) ?? return None
+        let byte = u8.try_from(b) ?? return None
+        if out.push(byte) is Err(_) { return None }
+    }
+    Some(out.as_slice())
 }
 
 /// A view of a static `[]u8` argument's bytes (no copy); None when it is
@@ -129,17 +195,23 @@ fn charge_bytes(cx: &mut Cx, n: usize, span: Span) Abort!bool {
     charge(cx, steps / STEP_BYTES * WORK_CELLS, Some(span))
 }
 
-fn call_crc32(cx: &mut Cx, crc: u32, data_v: Value, span: Span) Abort!?Value {
-    let Some(data) = static_bytes(cx, data_v) else { return Ok(None) }
+fn call_crc32(cx: &mut Cx, crc: u32, data_v: Value, held: &mut Gathered, span: Span) Abort!?Value {
+    let Some(data) = bytes_arg(cx, data_v, &mut held.first) else { return Ok(None) }
     let c = crc32.crc32_update(crc, data)
     if not charge_bytes(cx, data.len, span)? { return Ok(Some(abort(cx))) }
     Ok(Some(cx.ev.vals.int(c as i128)?))
 }
 
 /// `std.mem.find_bytes(haystack, needle) ?usize`.
-fn call_find(cx: &mut Cx, ret: TypeId, args: []Value, span: Span) Abort!?Value {
-    let Some(hay) = static_bytes(cx, arg(args, 0)) else { return Ok(None) }
-    let Some(needle) = static_bytes(cx, arg(args, 1)) else { return Ok(None) }
+fn call_find(
+    cx: &mut Cx,
+    ret: TypeId,
+    args: []Value,
+    held: &mut Gathered,
+    span: Span,
+) Abort!?Value {
+    let Some(hay) = bytes_arg(cx, arg(args, 0), &mut held.first) else { return Ok(None) }
+    let Some(needle) = bytes_arg(cx, arg(args, 1), &mut held.second) else { return Ok(None) }
     let found = mem.find_bytes(hay, needle)
     // Charged as if the whole haystack was scanned: the cost does not depend
     // on where the needle is, like the interpreter's worst case.
@@ -251,11 +323,17 @@ fn append(cx: &mut Cx, l: ByteList, bytes: []u8, span: Span) Abort!bool {
 
 /// `std.compress.inflate.decompress(data, out, limit)`: the stream decodes
 /// natively and its bytes are appended to the comptime list `out`.
-fn call_inflate(cx: &mut Cx, ret: TypeId, args: []Value, span: Span) Abort!?Value {
+fn call_inflate(
+    cx: &mut Cx,
+    ret: TypeId,
+    args: []Value,
+    held: &mut Gathered,
+    span: Span,
+) Abort!?Value {
     let Value.Ref(r) = arg(args, 1) else { return Ok(None) }
     let Some(limit) = int_arg(cx, arg(args, 2)) else { return Ok(None) }
     let Some(l) = open_list(cx, r)? else { return Ok(None) }
-    let Some(data) = static_bytes(cx, arg(args, 0)) else { return Ok(None) }
+    let Some(data) = bytes_arg(cx, arg(args, 0), &mut held.first) else { return Ok(None) }
     let clamped = limit > MAX_NATIVE_OUT as u64
     var tmp = List(u8).init(cx.ts.alloc)
     let res = inflate.decompress(
@@ -363,8 +441,8 @@ const ZipAnswer = enum {
 }
 
 /// The answer of zip helper `id` and the bytes it touched; None when an argument is not native-ready.
-fn zip_answer(cx: &Cx, id: u8, args: []Value) ?(ZipAnswer, usize) {
-    let a = static_bytes(cx, arg(args, 0))?
+fn zip_answer(cx: &Cx, id: u8, args: []Value, held: &mut Gathered) ?(ZipAnswer, usize) {
+    let a = bytes_arg(cx, arg(args, 0), &mut held.first)?
     if id <= NATIVE_ZIP_U64 {
         let at = usize.try_from(int_arg(cx, arg(args, 1))?)?
         return Some((ZipAnswer.Int(zip_le(a, at, zip_width(id))), 0))
@@ -377,7 +455,7 @@ fn zip_answer(cx: &Cx, id: u8, args: []Value) ?(ZipAnswer, usize) {
         return Some((ZipAnswer.Slice(t), 0))
     }
     if id == NATIVE_ZIP_SAFE_NAME { return Some((ZipAnswer.Bool(zip.is_safe_name(a)), a.len)) }
-    let b = static_bytes(cx, arg(args, 1))?
+    let b = bytes_arg(cx, arg(args, 1), &mut held.second)?
     let r = if id == NATIVE_ZIP_NAME_LESS {
         zip_name_less(a, b)
     } else if id == NATIVE_ZIP_SAME_FOLDED {
@@ -388,8 +466,15 @@ fn zip_answer(cx: &Cx, id: u8, args: []Value) ?(ZipAnswer, usize) {
     Some((ZipAnswer.Bool(r), a.len.min(b.len)))
 }
 
-fn call_zip(cx: &mut Cx, id: u8, ret: TypeId, args: []Value, span: Span) Abort!?Value {
-    let Some((answer, touched)) = zip_answer(cx, id, args) else { return Ok(None) }
+fn call_zip(
+    cx: &mut Cx,
+    id: u8,
+    ret: TypeId,
+    args: []Value,
+    held: &mut Gathered,
+    span: Span,
+) Abort!?Value {
+    let Some((answer, touched)) = zip_answer(cx, id, args, held) else { return Ok(None) }
     // One step per call, like the smallest interpreted body, plus the bytes compared.
     let bytes = (i64.try_from(touched) ?? i64.MAX) / STEP_BYTES
     if not charge(cx, WORK_CELLS +% bytes *% WORK_CELLS, Some(span))? { return Ok(Some(abort(cx))) }

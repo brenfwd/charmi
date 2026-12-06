@@ -108,19 +108,19 @@ def precheck(worktree: str, steps, entry, tip: str) -> None:
     if not os.path.exists(entry.path):  # a batch took it meanwhile: the batch decides
         return
     if held:
-        hold(worktree, entry, held)
+        hold(worktree, entry, held, tip)
         return
     with contextlib.suppress(FileNotFoundError):
         qr.update_entry(entry.path, checked_at=tip)
         qr.log(f"CHECKED {entry.lane} tip={tip[:8]} (gated, {int(time.time() - started)} s): green alone on {qr.ORIGIN_TRUNK}")
 
 
-def hold(worktree: str, entry, held: tuple[str, str]) -> None:
+def hold(worktree: str, entry, held: tuple[str, str], tip: str) -> None:
     """Act on prepare's or check's answer: an infrastructure failure backs the lane off (it stays pending), anything
-    else holds it for its author."""
+    else holds it for its author, at the `tip` that was checked (the branch may have moved meanwhile)."""
     kind, details = held
     if kind != INFRA:
-        qr.hold_for_author(entry, kind, details, worktree)
+        qr.hold_for_author(entry, kind, details, worktree, tip=tip)
         return
     with contextlib.suppress(FileNotFoundError):
         qr.update_entry(entry.path, not_before=time.time() + qr.policy.REQUEUE_SECONDS)
@@ -140,13 +140,36 @@ def loop(worktree: str, steps, main: str, pause) -> None:
             pause(60.0)
 
 
+RELEASE_SECONDS = 60.0  # between the release thread's looks at the held lanes' branches
+
+
+def release_pass(worktree: str) -> int:
+    """Fetch, then send the held lanes whose branch moved back to pending; the number released."""
+    if not qr.needing_author() or not qr.fetch_or_log(worktree):
+        return 0
+    before = len(qr.needing_author())
+    qr.release_moved(worktree)
+    return before - len(qr.needing_author())
+
+
+def release_loop(worktree: str, pause) -> None:
+    """The release thread: a held lane is pending again within a minute of its push, not after the fast path's
+    current land (2026-12-06: fridgie-borrow-regress stayed held behind a 35-minute optimistic quick tier)."""
+    while True:
+        try:
+            release_pass(worktree)
+        except Exception as err:  # the thread must outlive one bad pass
+            qr.log(f"NOTE release pass failed: {err!r}")
+        pause(RELEASE_SECONDS)
+
+
 def precheck_loop(worktree: str, steps, pause) -> None:
     """The prechecks' thread: one gated lane's check at a time, only while no fast lane waits; `pause` when idle."""
     while True:
         worked = 0
         try:
             with PRECHECK_BUSY:
-                if qr.PRECHECK and qr.fetch_or_log(worktree) and not landable(worktree):
+                if qr.PRECHECK and not qr.HEAVY.is_set() and qr.fetch_or_log(worktree) and not landable(worktree):
                     worked = precheck_one(worktree, steps)
         except Exception as err:
             qr.log(f"NOTE precheck pass failed: {err!r}")
@@ -174,7 +197,7 @@ def land(worktree: str, steps, entry, main: str) -> bool:
         held = (prepare(worktree, steps, entry, tip, lane_path)
                 or check(steps, worktree, entry, full=attempt == 0, optimistic=lane_path == OPTIMISTIC))
         if held:
-            hold(worktree, entry, held)
+            hold(worktree, entry, held, tip)
             return False
         with qr.push_lock():
             pushed = git(worktree, "push", "-q", "origin", f"HEAD:{qr.TRUNK}")

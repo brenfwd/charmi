@@ -36,13 +36,16 @@ import sema.state_report.error_full
 import sema.state_say.push_type
 import sema.state_say.push_types_text
 import sema.state_say.txt
+import sema.std_types
 import sema.template_call.SpawnBind
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind
 import sema.types_kind.contains_ref
 import sema.types_names.write_type
 import sema.types_preds.closure_info
+import sema.types_walk
 import sema.types_walk.contains_param
 import std.collections.List
 import std.mem
@@ -89,6 +92,86 @@ fn spawn_form(ar: &Ast, d: ast.FnDecl) ?([]u8, []u8, []u8) {
         }
     }
     None
+}
+
+/// How the callee's owner is written in a message: `Pool.`, `Scope.`, `fiber.`, ... (`owner_none`: a free function).
+fn callee_owner(kind: []u8, shared: bool, owner_none: bool) []u8 {
+    if shared and owner_none {
+        "thread."
+    } else if shared {
+        "Pool."
+    } else if kind == "scoped" {
+        "Scope."
+    } else if kind == "fiber" {
+        if owner_none { "fiber." } else { "Scheduler." }
+    } else {
+        "thread."
+    }
+}
+
+/// C0005 for each capture in `fields` that cannot cross threads: not `Send`, or for a `shared` closure (a pool's,
+/// called by several threads at once) not `Sync` or a `&mut`.  True when every capture can.
+fn captures_cross(
+    ck: &mut Checker,
+    fields: []types.StructField,
+    shared: bool,
+    owner: []u8,
+    callee: ast.Sym,
+    at: Span,
+    params: types.Elems,
+) Abort!bool {
+    var ok = true
+    // A parameter that borrows (a `[]mut T` chunk, a `&mut V` entry) lives for one call only: a capture with a
+    // lock or channel holding borrows could keep it past the pool's call.
+    var lends = false
+    for p in ck.ts.elems(params) {
+        if types_kind.plain_ref(&ck.ts, p)? { lends = true }
+    }
+    let alloc_t = std_types.allocator_type(ck)?
+    // A shared closure (`Pool.map`) is called by several threads at once: each capture must be `Sync`.
+    let word: []u8 = if shared { "Sync" } else { "Send" }
+    for f in fields {
+        var why = send.send_problem(ck, f.ty, shared)?
+        if shared and why.len == 0 and ck.ts.kind(f.ty) is Ty.Ref(r) and r.mut_ {
+            why = txt(ck, "a `&mut` borrow, which several threads would write at once")?
+        }
+        if shared and
+            why.len == 0 and
+            lends and
+            types_walk.cell_keeps_borrow(&ck.ts, f.ty, alloc_t)? {
+            why = txt(
+                ck,
+                "a lock or channel holding borrows, which could keep the closure's parameter past the call",
+            )?
+        }
+        if why.len > 0 {
+            let mk = ck.ds.mark()
+            push_callee(ck, owner, callee)?
+            ck.ds.push(" needs a `")?
+            ck.ds.push(word)?
+            ck.ds.push("` closure, but the capture `")?
+            push_types_text(ck, f.name)?
+            ck.ds.push("` is not `")?
+            ck.ds.push(word)?
+            ck.ds.push("`: it holds ")?
+            ck.ds.push_text(why)?
+            let msg = ck.ds.since(mk)
+            let help: []u8 = if shared {
+                "change data through the closure's parameter (or an atomic), not a capture: every thread calls this closure at once, so capture only shared borrows of `Sync` data (`fn |&x| (..)`) and keep no parameter past the call (spec 7.4, decisions sync-collections)"
+            } else {
+                "only `Send` values may cross threads: no raw pointers, `dyn` views or `@not_send` types, and a shared borrow needs a `Sync` target (spec 7.4, decisions D-350)"
+            }
+            fail(
+                ck,
+                msg,
+                at,
+                if shared { "this closure is not `Sync`" } else { "this closure is not `Send`" },
+                help,
+            )?
+            ok = false
+        }
+    }
+    Ok(ok)
 }
 
 /// "thread" / "scoped" / "fiber" for a std function marked `@thread_spawn`
@@ -152,6 +235,7 @@ pub fn check_spawn_closure(
         }
     }
     let fi = fidx ?? return Ok(true)
+    let shared = kind == "scoped" and signatures.fn_bound(&ck.ast, d, tname)
     if (fi as usize) >= argmap.len {
         return Ok(true)
     }
@@ -190,13 +274,7 @@ pub fn check_spawn_closure(
     }
     // The callee as written: `Scope.` and the function's name
     // (`spawn_or_defer` too).
-    let owner: []u8 = if kind == "scoped" {
-        "Scope."
-    } else if kind == "fiber" {
-        if owner_none { "fiber." } else { "Scheduler." }
-    } else {
-        "thread."
-    }
+    let owner = callee_owner(kind, shared, owner_none)
     let callee = d.name
     let info = match closure_info(&ck.ts, ct) {
         Some(i) => *i,
@@ -220,7 +298,7 @@ pub fn check_spawn_closure(
     if info.has_error {
         return Ok(false)
     }
-    if info.params.len > 0 {
+    if info.params.len > 0 and not shared {
         let fiber = kind == "fiber"
         let who: []u8 = if fiber { "fiber" } else { "thread" }
         let mk = ck.ds.mark()
@@ -240,32 +318,13 @@ pub fn check_spawn_closure(
     if kind == "fiber" {
         return check_fiber_closure(ck, info, stack, at)
     }
-    var ok = true
     errdefer var fields = List(types.StructField).init(ck.alloc)
     if ck.ts.struct_of(ct) is Some(s) {
         fields.extend_from_slice(&s.fields)?
     }
-    for f in fields.as_slice() {
-        let why = send.send_problem(ck, f.ty, false)?
-        if why.len > 0 {
-            let mk = ck.ds.mark()
-            push_callee(ck, owner, callee)?
-            ck.ds.push(" needs a `Send` closure, but the capture `")?
-            push_types_text(ck, f.name)?
-            ck.ds.push("` is not `Send`: it holds ")?
-            ck.ds.push_text(why)?
-            let msg = ck.ds.since(mk)
-            fail(
-                ck,
-                msg,
-                at,
-                "this closure is not `Send`",
-                "only `Send` values may cross threads: no raw pointers, `dyn` views or `@not_send` types, and a shared borrow needs a `Sync` target (spec 7.4, decisions D-350)",
-            )?
-            ok = false
-        }
-    }
+    let ok = captures_cross(ck, fields.as_slice(), shared, owner, callee, at, info.params)?
     fields.deinit()
+    var ok = ok
     if ok {
         let why = send.send_problem(ck, info.ret, false)?
         if why.len > 0 {

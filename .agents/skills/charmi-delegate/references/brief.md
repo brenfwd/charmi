@@ -7,6 +7,8 @@ the rules, the brief carries only what is particular to this unit.
 You own <lane>: docs/checklists/<file> items <N..M>.  <One sentence: what is true when you are done.>
 
 Worktree <path>, branch <lane>, base origin/<trunk> <sha>.
+<jj checkout: workspace <repo>-ws-<lane> (`python3 tools/vcs.py worktree-add`), bookmark <lane>; describe first
+(`jj describe -m "<intent>"`), one workspace per agent, conflicts are resolved in place, never aborted (skill jj).>
 Skills: charmi-nav, charmi-inner-loop, charmi-land<, charmi-language-feature><, charmi-seed> (read each SKILL.md if
 your harness does not load it).  First call: `./x st; ./x todo <checklist> -k <lane>`.  Then name everything you
 need and look it up in ONE call (`./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`).

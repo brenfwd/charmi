@@ -228,7 +228,8 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 | `--progress` | a line on standard error as each analysis and file starts (the default when standard error is a terminal) |
 | `-e 'PATTERN => REPLACEMENT'` | a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt plugins, above): `charmi fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types; repeatable; alone (beside `--rule`'s plugins), no compiler fixes |
 | `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it |
-| `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing; `--check` exits 1 when something is pending |
+| `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing, for every mode (a package or workspace, `--rule`, `builtin:` rules, `-e`, compiler fixes; exit 0); `--check` is the same and exits 1 when something is pending |
+| `-v`, `--verbose` | also list the files without fixes (by default only files with fixes get an `applied N fixes to PATH` line, then one `charmi fix: ...` summary line per kind: rewrites by rule, compiler fixes) |
 | `--allow-dirty` | write into a git tree whose paths have uncommitted changes (refused otherwise) |
 | `--verify=parse` | each file alone, its passes only parsed, files in parallel on the native workers (fmt.fixpoint) |
 | `--stats` | the counted work: `fix-stats: files= prefiltered= parses= passes= analyses= rewrites= rolled_back= cycles= parallel=` |
@@ -707,3 +708,45 @@ lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
   `-j` and `CHARMI_TEST_JOBS` still win.
 - `./x queue add`'s smoke runs the lane's `--tests` through `./x remote q test` (machost, local fallback) when machost
   is usable, then `./ci.sh --smoke --affected` locally (fmt, goldens, Linux-only stages) with no `GATE_TESTS`.
+
+## Model checking with TLA+
+
+Concurrency and protocol designs (std.sync channels and select, the landing queue's state machine) have TLA+ specs
+in `specs/tla/<area>/`, each with a README mapping the spec to the code; skill `charmi-tla` says when to write one.
+
+- Install (user-local, no sudo): `./x tla install` runs `tools/tla/install.sh`, which fetches pinned, sha256-checked
+  tla2tools.jar v1.8.0 (TLC, SANY, PlusCal; MIT) and Apalache 0.63.0 (Apache-2.0) into `~/.local/opt/charmi-tla`,
+  and a Temurin JDK 21 when no JDK 17+ is found.  These
+  are developer tools: nothing is vendored into or linked by Charmi.
+- Check: `./x tla check SPEC.tla [--cfg CFG] [--workers N] [--heap 4g] [--timeout S]` runs TLC on every
+  `SPEC_*.cfg` next to the spec (or `--cfg`) inside charmi.slice, 4 workers and a 4 GB heap by default; one verdict
+  line per model, and on a violation the trace with only the variables each step changed.  `--apalache --length N`
+  runs Apalache instead (it needs type annotations).  `./x tla sany SPEC` parses; `./x tla pcal SPEC` translates
+  PlusCal.  Full output: `build/tla/<model>.log`.
+
+## Git or jj: `tools/vcs.py`
+
+Every script reaches the version control through one helper, so it runs the same in a git checkout and in a
+colocated jj (Jujutsu) checkout: `tools/vcs.py` (Python: `import vcs`; CLI: `python3 tools/vcs.py [-C DIR] OP`) and
+`tools/coord/vcs.sh` (shell: `. "$S/vcs.sh"`, then `vcs OP`).  It picks jj when the checkout root has `.jj/` and `jj`
+is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
+
+- **Reads** (`rev`, `head`, `is-ancestor`, `merge-base`, `changed`, `show`, and `vcs git ARGS` for any other
+  plumbing such as `cherry` or `merge-tree`) are git on the shared `.git`, which a colocated jj repo keeps.  In a jj
+  workspace (no `.git` of its own) `HEAD` in an argument means the workspace's head commit.
+- **Mutations** in jj mode are jj commands, used the jj way: `worktree-add` makes a workspace (`<repo>-ws-<lane>`)
+  whose change is described first; `commit` is `jj commit` plus `jj bookmark set`; `merge` is `jj new A B -m`, one
+  two-parent merge per lane (master-ci's bisect needs it), touching no working copy; `rebase`; `push` sets one
+  bookmark and runs `jj git push --bookmark` (never `--all`); `fast-forward` needs no clean tree and no stash.
+  `undo` and `op-log` recover.  jj runs no git hooks, so `commit` and `merge` check the message themselves (no
+  `Claude-Session:` trailer).
+- **Conflicts** never abort in jj: a conflicted merge or rebase is kept and `vcs conflicts [REVSET]` lists it, to be
+  resolved in place (`jj new <change>`, fix, `jj squash`).  git mode keeps git's behaviour: the merge or rebase is
+  aborted and reported.
+- **Exception until the jj cut-over:** the scratch worktrees a tool owns (the queue runner's, master-ci's, seed_step's,
+  publish_o2's) stay git worktrees in both modes (`git-worktree-add`), so the runner's resets, merges and reverts are
+  unchanged.  At the cut-over (the main checkout moves to jj) the runner keeps a conflicting lane in the train as a
+  conflicted merge (`vcs.merge` + `vcs.conflicts`) and emits a resolve task instead of CONFLICT and a hold for its
+  author (TODO in `merge_train`).
+
+Tests: `tests/unit/test_vcs.py` runs every operation in a temp git repo and a temp colocated jj repo.

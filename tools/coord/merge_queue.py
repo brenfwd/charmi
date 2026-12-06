@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 sys.path.insert(0, COORD_DIR)
 import merge_drivers  # noqa: E402
+import vcs  # noqa: E402  (tools/vcs.py; the merges here run in the runner's own git worktree)
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 
 AUTO_THEIRS_GLOBS = (
@@ -39,7 +40,7 @@ DRIVEN_FILES = {path: kind for kind, (path, _what) in merge_drivers.FILES.items(
 
 
 def _git(root: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=check)
+    return vcs.git(root, *args, check=check)
 
 
 def _is_generated(path: str) -> bool:
@@ -240,7 +241,7 @@ def isolate_culprit(root: str, base_ref: str, lanes: list[str], gate_cmd: str = 
 
 # Every ./x queue subcommand word (tests/unit/test_queue_runner.py: equal to queue_runner.SUBCOMMANDS).  A word missing
 # here fell through to the lane-merging CLI below and merged the lane in the cwd (evict, 2026-11-27).
-QUEUE_COMMANDS = ("add", "run", "list", "rm", "remove", "edit", "restart", "status", "status-page", "stats", "promote", "evict")
+QUEUE_COMMANDS = ("add", "run", "list", "rm", "remove", "edit", "restart", "status", "status-page", "trunk-green", "stats", "promote", "evict")
 
 
 def main(argv: list[str]) -> int:
