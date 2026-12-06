@@ -1,0 +1,225 @@
+// Tests of `optimize.least_squares`: Rosenbrock, a robust exponential fit, bounds, an analytic Jacobian, and a
+// 200-parameter problem.
+
+import dense
+import dense.Matrix
+import optimize
+import optimize.Fit
+import std.collections.List
+import std.math.float
+import std.mem.Allocator
+import std.testing
+
+fn nth(xs: []f64, i: usize) f64 { if i < xs.len { xs[i] } else { f64.NAN } }
+
+/// Rosenbrock as residuals: `r = (10 (x₁ - x₀²), 1 - x₀)`, minimum 0 at (1, 1).
+fn rosenbrock(x: []f64, out: []mut f64) void {
+    if x.len < 2 or out.len < 2 { return }
+    out[0] = 10.0 * (x[1] - x[0] * x[0])
+    out[1] = 1.0 - x[0]
+}
+
+fn rosenbrock_jacobian(x: []f64, j: &mut Matrix) void {
+    if x.len < 2 { return }
+    _ = j.set(0, 0, -20.0 * x[0])
+    _ = j.set(0, 1, 10.0)
+    _ = j.set(1, 0, -1.0)
+    _ = j.set(1, 1, 0.0)
+}
+
+test "Rosenbrock converges to (1, 1) from (-1.2, 1)" (alloc: Allocator) {
+    defer let fit = optimize.least_squares(alloc, rosenbrock, &[-1.2, 1.0], 2)?
+    testing.expect(
+        float.abs(nth(fit.x(), 0) - 1.0) < 1e-8 and float.abs(nth(fit.x(), 1) - 1.0) < 1e-8,
+    )?
+    testing.expect(fit.cost < 1e-16)?
+    testing.expect(fit.iterations < 100)?
+}
+
+test "an analytic Jacobian gives the same answer and is kept on request" (alloc: Allocator) {
+    defer let fit = optimize.least_squares_with_jacobian(
+        alloc,
+        rosenbrock,
+        rosenbrock_jacobian,
+        &[-1.2, 1.0],
+        2,
+        optimize.Options { keep_jacobian: true },
+    )?
+    testing.expect(float.abs(nth(fit.x(), 0) - 1.0) < 1e-8)?
+    let Some(j) = &fit.jacobian else { return testing.expect(false) }
+    testing.expect(float.abs(j.at(0, 0) + 20.0) < 1e-6)?
+}
+
+test "bounds are respected: x₀ <= 0.5 pins the first parameter" (alloc: Allocator) {
+    defer let fit = optimize.least_squares(
+        alloc,
+        rosenbrock,
+        &[-1.2, 1.0],
+        2,
+        optimize.Options {
+            lower: &[-2.0, -2.0],
+            upper: &[0.5, 2.0],
+        },
+    )?
+    let x = fit.x()
+    testing.expect(nth(x, 0) <= 0.5 and nth(x, 0) >= -2.0 and nth(x, 1) <= 2.0)?
+    testing.expect(float.abs(nth(x, 0) - 0.5) < 1e-8 and float.abs(nth(x, 1) - 0.25) < 1e-6)?
+}
+
+/// A deterministic uniform value in [-1, 1) from a 64-bit LCG state.
+fn uniform(state: &mut u64) f64 {
+    *state = *state *% 6364136223846793005 +% 1442695040888963407
+    let top = (*state >> 11).truncate(u32)
+    (top as f64) / 1048576.0 / 1024.0 * 2.0 - 1.0
+}
+
+const N_POINTS: usize = 60
+
+/// `y = 2.5 e^{-1.3 t}` with ±0.01 noise and every 10th point an outlier of +3.
+fn exponential_data(ts: []mut f64, ys: []mut f64) void {
+    var state: u64 = 42
+    for i in 0..ts.len {
+        let t = dense.size_f64(i) * 0.05
+        ts[i] = t
+        if i < ys.len {
+            ys[i] = 2.5 * float.exp(-1.3 * t) + 0.01 * uniform(&mut state)
+            if i % 10 == 3 { ys[i] += 3.0 }
+        }
+    }
+}
+
+fn fit_exponential(alloc: Allocator, ts: []f64, ys: []f64, loss: optimize.Loss) !Fit {
+    let res = fn |ts, ys| (p: []f64, out: []mut f64) void {
+        if p.len < 2 { return }
+        for i in 0..out.len {
+            if i < ts.len and i < ys.len { out[i] = p[0] * float.exp(p[1] * ts[i]) - ys[i] }
+        }
+    }
+    Ok(
+        optimize.least_squares(
+            alloc,
+            res,
+            &[1.0, 0.0],
+            ts.len,
+            optimize.Options { loss: loss, f_scale: 0.05 },
+        )?,
+    )
+}
+
+test "exponential fit with outliers: Huber and Cauchy beat plain least squares" (alloc: Allocator) {
+    var ts = [0.0f64] ** N_POINTS
+    var ys = [0.0f64] ** N_POINTS
+    exponential_data(&mut ts, &mut ys)
+    defer let plain = fit_exponential(alloc, &ts, &ys, .Linear)?
+    defer let huber = fit_exponential(alloc, &ts, &ys, .Huber)?
+    defer let cauchy = fit_exponential(alloc, &ts, &ys, .Cauchy)?
+    let err_plain = float.abs(nth(plain.x(), 0) - 2.5) + float.abs(nth(plain.x(), 1) + 1.3)
+    let err_huber = float.abs(nth(huber.x(), 0) - 2.5) + float.abs(nth(huber.x(), 1) + 1.3)
+    let err_cauchy = float.abs(nth(cauchy.x(), 0) - 2.5) + float.abs(nth(cauchy.x(), 1) + 1.3)
+    testing.expect(err_huber < err_plain and err_cauchy < err_plain)?
+    testing.expect(err_huber < 0.1 and err_cauchy < 0.1)?
+}
+
+test "mismatched bounds are a DimensionMismatch" (alloc: Allocator) {
+    match optimize.least_squares(
+        alloc,
+        rosenbrock,
+        &[0.0, 0.0],
+        2,
+        optimize.Options { lower: &[0.0] },
+    ) {
+        Ok(fit) => {
+            fit.deinit()
+            testing.expect(false)?
+        },
+        Err(e) => testing.expect(e is .DimensionMismatch)?,
+    }
+}
+
+fn truth(k: usize) f64 { 1.0 + 0.002 * dense.size_f64(k) }
+
+/// The 200-parameter, 10 000-residual shape: residual `i` couples parameters `i mod n` and `(i + 1) mod n`
+/// through `pₐ e^{p_b tᵢ} - yᵢ` with `yᵢ` from known parameters, a sparse but full-rank Jacobian solved densely.
+fn large(alloc: Allocator, n: usize, m: usize, max_iter: u32) !Fit {
+    let res = fn |n| (p: []f64, out: []mut f64) void {
+        if n == 0 { return }
+        for i in 0..out.len {
+            let a = i % n
+            let b = (i +% 1) % n
+            let t = dense.size_f64(i % 97) * 0.001
+            let want = truth(a) * float.exp(truth(b) * t)
+            if a < p.len and b < p.len { out[i] = p[a] * float.exp(p[b] * t) - want }
+        }
+    }
+    var x0 = List(f64).init(alloc)
+    defer x0.deinit()
+    x0.push_n(n, 0.5)?
+    Ok(
+        optimize.least_squares(alloc, res, x0.as_slice(), m, optimize.Options {
+            max_iter: max_iter
+        })?,
+    )
+}
+
+test "a 20-parameter, 1000-residual problem converges" (alloc: Allocator) {
+    defer let fit = large(alloc, 20, 1000, 50)?
+    testing.expect(fit.cost < 1e-12)?
+}
+
+bench "least_squares: 200 params x 10000 residuals, 3 iterations" (alloc: Allocator) {
+    measure {
+        match large(alloc, 200, 10000, 3) {
+            Ok(fit) => fit.deinit(),
+            Err(_) => {},
+        }
+    }
+}
+
+test "an ill-conditioned linear fit (t near 10⁴) takes the QR fallback and stays exact" (
+    alloc: Allocator,
+) {
+    // JᵀJ has condition number ~1e17 here, so Cholesky of the normal equations would lose every digit.
+    let res = fn (p: []f64, out: []mut f64) void {
+        if p.len < 2 { return }
+        for i in 0..out.len {
+            let t = 10000.0 + dense.size_f64(i) * 0.01
+            out[i] = p[0] + p[1] * t - (3.0 + 2.0 * t)
+        }
+    }
+    defer let fit = optimize.least_squares(alloc, res, &[0.0, 0.0], 50)?
+    testing.expect(float.abs(nth(fit.x(), 1) - 2.0) < 1e-9)?
+    testing.expect(float.abs(nth(fit.x(), 0) - 3.0) < 1e-4)?
+}
+
+// The README's example, kept compiling.
+fn fit_decay(alloc: Allocator, ts: []f64, ys: []f64) !(f64, f64) {
+    let model = fn |ts, ys| (p: []f64, out: []mut f64) void {
+        if p.len < 2 { return }
+        for i in 0..out.len {
+            if i < ts.len and i < ys.len { out[i] = p[0] * float.exp(p[1] * ts[i]) - ys[i] }
+        }
+    }
+    defer let fit = optimize.least_squares(
+        alloc,
+        model,
+        &[1.0, 0.0],
+        ts.len,
+        optimize.Options {
+            loss: .Huber,
+            f_scale: 0.05,
+            upper: &[10.0, 0.0],
+            lower: &[0.0, -10.0],
+        },
+    )?
+    let p = fit.x()
+    if p.len < 2 { return Err(error.NoFit) }
+    Ok((p[0], p[1]))
+}
+
+test "the README example fits a decay with bounds" (alloc: Allocator) {
+    var ts = [0.0f64] ** N_POINTS
+    var ys = [0.0f64] ** N_POINTS
+    exponential_data(&mut ts, &mut ys)
+    let (a, b) = fit_decay(alloc, &ts, &ys)?
+    testing.expect(float.abs(a - 2.5) < 0.1 and float.abs(b + 1.3) < 0.1)?
+}
