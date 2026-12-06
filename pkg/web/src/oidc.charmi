@@ -1094,7 +1094,7 @@ fn e2e_callback(app: &E2eApp, req: &http.Request, res: &mut http.Response) !void
 }
 
 fn e2e_logout(app: &E2eApp, req: &http.Request, res: &mut http.Response) !void {
-    app.sessions.clear(res)
+    app.sessions.logout(req, res, app.env.clock().wall())
     res.redirect("/logged-out")
     Ok()
 }
@@ -1119,7 +1119,7 @@ const APP_ROUTES = (
     http.get("/login", e2e_login),
     http.get("/auth/callback", e2e_callback),
     http.post("/logout", e2e_logout),
-    http.guard(e2e_require_user, (http.get("/api/me", e2e_me),)),
+    http.guard(e2e_require_user, (http.get("/api/me", e2e_me), http.post("/api/touch", e2e_me))),
 )
 
 fn e2e_send(env: &Env, addr: SocketAddr, line: []u8, headers: []u8) !List(u8) {
@@ -1251,8 +1251,52 @@ fn e2e_steps(env: &Env, app_addr: SocketAddr, idp: &MockIdp) bool {
     let body = r_me.as_slice().slice(body_sep +% 4, r_me.len()) ?? ""
     if body != "ada@example.com|Ada Lovelace|https://cdn.example/ada.jpg" { return false }
 
+    e2e_csrf_and_logout(env, app_addr, sess_tok, sess_hdr.as_slice())
+}
+
+// Steps 5b-7, signed in as `tok` (`hdr` is its `Cookie:` line).
+fn e2e_csrf_and_logout(env: &Env, app_addr: SocketAddr, sess_tok: []u8, sess_hdr: []u8) bool {
+    // 5b. CSRF: a POST with the cookie from another site is refused (403, std.http); from this site's own page it
+    // is accepted.
+    if not e2e_post_status(
+        env,
+        app_addr,
+        sess_tok,
+        "Sec-Fetch-Site: cross-site\r\n",
+        "HTTP/1.1 403",
+    ) {
+        return false
+    }
+    if not e2e_post_status(
+        env,
+        app_addr,
+        sess_tok,
+        "Origin: https://evil.example\r\n",
+        "HTTP/1.1 403",
+    ) {
+        return false
+    }
+    if not e2e_post_status(
+        env,
+        app_addr,
+        sess_tok,
+        "Sec-Fetch-Site: same-origin\r\n",
+        "HTTP/1.1 200",
+    ) {
+        return false
+    }
+    if not e2e_post_status(
+        env,
+        app_addr,
+        sess_tok,
+        "Origin: http://127.0.0.1\r\n",
+        "HTTP/1.1 200",
+    ) {
+        return false
+    }
+
     // 6. Logout clears SessionCookie and subsequent /api/me is rejected with 401.
-    defer let r_out = match e2e_send(env, app_addr, "POST /logout", sess_hdr.as_slice()) {
+    defer let r_out = match e2e_send(env, app_addr, "POST /logout", sess_hdr) {
         Ok(r) => r,
         Err(_) => return false,
     }
@@ -1266,7 +1310,33 @@ fn e2e_steps(env: &Env, app_addr: SocketAddr, idp: &MockIdp) bool {
         Ok(r) => r,
         Err(_) => return false,
     }
-    mem.starts_with(u8, r_after.as_slice(), "HTTP/1.1 401")
+    if not mem.starts_with(u8, r_after.as_slice(), "HTTP/1.1 401") { return false }
+
+    // 7. The logged-out cookie, replayed (copied off the wire before logout), is revoked server-side: 401.
+    defer let r_replay = match e2e_send(env, app_addr, "GET /api/me", sess_hdr) {
+        Ok(r) => r,
+        Err(_) => return false,
+    }
+    mem.starts_with(u8, r_replay.as_slice(), "HTTP/1.1 401")
+}
+
+// Whether a POST /api/touch with the session cookie and `extra` headers is answered with `status`.
+fn e2e_post_status(env: &Env, app_addr: SocketAddr, tok: []u8, extra: []u8, status: []u8) bool {
+    var hdr = List(u8).init(env.allocator())
+    let built = hdr.extend_from_slice("Cookie: session=").is_ok() and
+        hdr.extend_from_slice(tok).is_ok() and
+        hdr.extend_from_slice("\r\n").is_ok() and
+        hdr.extend_from_slice(extra).is_ok()
+    let ok = built and match e2e_send(env, app_addr, "POST /api/touch", hdr.as_slice()) {
+        Ok(r) => {
+            let hit = mem.starts_with(u8, r.as_slice(), status)
+            r.deinit()
+            hit
+        },
+        Err(_) => false,
+    }
+    hdr.deinit()
+    ok
 }
 
 fn loopback_url(alloc: Allocator, addr: SocketAddr, path: []u8) mem.AllocError!List(u8) {

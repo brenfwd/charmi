@@ -14,9 +14,9 @@ session cookie once and reads messages until close.
 |---|---|
 | `WsAuth_bleed.cfg` | `NoAuthBleed` holds (136 states, depth 9): no auth context outlives its request |
 | `WsAuth.reuse-bug.cfg` | fails by design (depth 3): what a per-connection auth cache would do |
-| `WsAuth.expiry.cfg` | fails, depth 4: upgrade, cookie expires, message handled |
+| `WsAuth.expiry.cfg` | holds (76 states) with `Watch = TRUE` |
+| `WsAuth.unwatched.cfg` | fails by design: a socket checked only at the upgrade |
 
-The expiry trace is a design limit, like `../rpc` revoke: the session is checked once at the upgrade and
-`SocketRoute` cannot know the app's auth, so a socket outlives its cookie's `exp` (and a logout) until it closes.
-Remote, low: needs a once-valid session.  A fix is policy: a max socket age option, or handlers re-checking.
-No message is handled after close (Session.process breaks at Closed), so that target is clean.
+Fixed by lane sec-web (D-3555): the handler calls `sock.watch(sessions.watch(&s, env.clock()))`;
+`take_message` checks the watch before every message and the read wakes for it (1008 on revocation or expiry;
+`SocketOptions.max_age`).  A revocation in another process reaches the socket at its expiry or `max_age`.

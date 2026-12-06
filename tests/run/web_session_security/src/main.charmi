@@ -1,0 +1,148 @@
+// Web session security defaults over a real server (lane sec-web): a cross-site POST with the session cookie is
+// refused (403, std.http's default) and a same-origin one accepted (CSRF), and a cookie replayed after logout gets 401 (server-side
+// revocation).  The client runs on the server's scheduler and waits on each response, never on a timer.
+import std.collections.List
+import std.fiber
+import std.fiber.Scheduler
+import std.http
+import std.io
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.sync.Channel
+import web
+
+const App = struct { env: &Env, sessions: web.SessionCookie }
+
+fn login(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    app.sessions.set(
+        req.allocator(),
+        res,
+        web.User { email: "ada@example.com" },
+        app.env.clock().wall(),
+    )?
+    res.text("in")?
+    Ok()
+}
+
+fn act(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    defer let _s = app.sessions.verify(req, app.env.clock().wall())
+        ?? return Err(http.HttpError.Unauthorized)
+    res.text("done")?
+    Ok()
+}
+
+fn logout(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    app.sessions.logout(req, res, app.env.clock().wall())
+    res.text("out")?
+    Ok()
+}
+
+const ROUTES = (http.post("/login", login), http.post("/act", act), http.post("/logout", logout))
+
+// One request on its own connection; the response's status line.
+fn send(env: &Env, addr: SocketAddr, line: []u8, headers: []u8) !List(u8) {
+    defer var req = List(u8).init(env.allocator())
+    for part in [
+        line,
+        " HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+        headers,
+        "Content-Length: 0\r\nConnection: close\r\n\r\n",
+    ] {
+        req.extend_from_slice(part)?
+    }
+    var conn = fiber.connect(env.net(), addr)?
+    defer conn.close()
+    conn.write_all(req.as_slice())?
+    errdefer var resp = List(u8).init(env.allocator())
+    var buf: [1024]u8 = [0u8] ** 1024
+    loop {
+        let n = conn.read(&mut buf).ok() ?? 0
+        if n == 0 { break }
+        let got: []u8 = &buf
+        resp.extend_from_slice(got.slice(0, n) ?? "")?
+    }
+    Ok(resp)
+}
+
+// The status code of `resp` ("401").
+fn status(resp: []u8) []u8 { resp.slice(9, 12) ?? "" }
+
+// The value of the session cookie a response set.
+fn session_of(resp: []u8) ?[]u8 {
+    let at = mem.index_of_slice(u8, resp, "Set-Cookie: session=")?
+    let rest = resp.slice(at +% 20, resp.len)?
+    rest.slice(0, mem.index_of(rest, b';') ?? rest.len)
+}
+
+fn steps(env: &Env, addr: SocketAddr) !void {
+    var out = env.stdout()
+    defer let signed_in = send(env, addr, "POST /login", "")?
+    defer var cookie = List(u8).init(env.allocator())
+    cookie.extend_from_slice("Cookie: session=")?
+    cookie.extend_from_slice(session_of(signed_in.as_slice()) ?? "")?
+    cookie.extend_from_slice("\r\n")?
+    for (what, extra) in [
+        ("same-origin", "Sec-Fetch-Site: same-origin\r\n"),
+        ("cross-site", "Sec-Fetch-Site: cross-site\r\n"),
+        ("same-site", "Sec-Fetch-Site: same-site\r\n"),
+        ("origin ours", "Origin: http://127.0.0.1\r\n"),
+        ("origin evil", "Origin: https://evil.example\r\n"),
+        ("no browser", ""),
+    ] {
+        defer var h = List(u8).init(env.allocator())
+        h.extend_from_slice(cookie.as_slice())?
+        h.extend_from_slice(extra)?
+        defer let r = send(env, addr, "POST /act", h.as_slice())?
+        io.println(&mut out, "{}: {}", what, status(r.as_slice()))?
+    }
+    defer let gone = send(env, addr, "POST /logout", cookie.as_slice())?
+    io.println(&mut out, "logout: {}", status(gone.as_slice()))?
+    defer let replay = send(env, addr, "POST /act", cookie.as_slice())?
+    io.println(&mut out, "replayed after logout: {}", status(replay.as_slice()))?
+    Ok()
+}
+
+pub fn main(env: &Env) !void {
+    let alloc = env.allocator()
+    var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sessions = web.SessionCookie.init(
+        alloc,
+        "0123456789abcdef0123456789abcdef",
+        web.SessionOptions {
+            secure: false
+        },
+    )?
+    defer let app = App { env: env, sessions: sessions }
+    var stops = Channel(Signal).init(alloc, 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var failed = false
+    let sched = Scheduler.init(alloc, env.clock())?
+    defer sched.close()
+    let server = sched.spawn_or_defer(262144, fn |&mut srv, &app, &mut rx| () {
+        srv.run(&app, ROUTES, &mut rx)
+    })
+    let client = sched.spawn_or_defer(262144, fn |env, addr, &mut failed, stop| () {
+        failed = steps(env, addr).is_err()
+        _ = stop.try_send(Signal.Terminate)
+    })
+    client.join()
+    server.join()
+    if failed { io.println(&mut env.stdout(), "failed")? }
+    Ok()
+}
+
+// expect-output:
+// same-origin: 200
+// cross-site: 403
+// same-site: 403
+// origin ours: 200
+// origin evil: 403
+// no browser: 200
+// logout: 200
+// replayed after logout: 401

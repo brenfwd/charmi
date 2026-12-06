@@ -86,6 +86,7 @@ import std.rpc.transport.tls_error
 import std.rpc.transport.wake_pipe_close
 import std.rpc.transport.wake_pipe_open
 import std.str
+import std.sync.Atomic
 import std.sys
 import std.testing
 import std.thread
@@ -355,6 +356,8 @@ pub const CallCtx = scope.CallCtx
 pub const TraceContext = observe.TraceContext
 pub const Observer = observe.Observer
 pub const ObserverSink = observe.ObserverSink
+pub const PeerCheck = observe.PeerCheck
+pub const PeerCheckSink = observe.PeerCheckSink
 pub const ErrorSink = observe.ErrorSink
 pub const CallStart = observe.CallStart
 pub const CallEnd = observe.CallEnd
@@ -364,6 +367,11 @@ pub const MetricsObserver = observe.MetricsObserver
 
 /// Wraps any `Send` `Observer` for `ServerOptions.observer` or `ClientOptions.observer`.
 pub fn observer(comptime T: type, target: &mut T) ObserverSink { observe.observer(T, target) }
+
+/// Wraps a `Send` and `Sync` `PeerCheck` for `ServerOptions.peer_check`.
+pub fn peer_check(comptime T: type, target: &T) PeerCheckSink {
+    observe.PeerCheckSink.from(T, target)
+}
 
 /// Wraps any `Send` `io.Writer` for `ServerOptions.error_log`.
 pub fn error_sink(comptime W: type, target: &mut W) ErrorSink { observe.error_sink(W, target) }
@@ -1093,6 +1101,12 @@ pub const ServerOptions = struct {
     /// Rate limit for failed-call error lines (lines per second; burst size).
     pub error_rate_per_sec: u64 = 10,
     pub error_rate_burst: u64 = 5,
+    /// The longest a connection may keep calling (read on `clock`): its first call after closes it, and the
+    /// client reconnects, re-authenticating (a revoked or expired certificate is refused then).  None: no limit.
+    pub max_conn_age: ?std.time.Duration = None,
+    /// Asked before every call whether the peer may still call (`rpc.peer_check(T, &check)`); a no closes the
+    /// connection, so a revocation reaches live connections.  None: identity and roles are fixed at the handshake.
+    pub peer_check: ?PeerCheckSink = None,
 }
 
 pub fn ClientOptions(comptime Role: type) type {
@@ -1461,6 +1475,59 @@ test "the connection watcher reads every pipelined frame while a handler runs, a
     let served = srv.join()
     driven?
     testing.expect(served == (true, true))?
+}
+
+// A `PeerCheck` that an operator flips: every peer is allowed until `revoke`.
+const RevokeSwitch = linear struct {
+    const DISPOSABLE: bool = true
+    gone: Atomic(bool),
+
+    fn deinit(self: Self) void {
+        let RevokeSwitch { gone } = self
+        let _ = gone.into_inner()
+    }
+
+    pub fn allowed(self: &Self, @noescape peer: []u8) bool { not self.gone.load(.Acquire) }
+}
+
+test "a revocation reaches a live connection: its next call closes it (peer_check)" {
+    let n = netcap.make_net()
+    defer netcap.retire_net(n)
+    defer var lis = listen_with(&n, pipe_server_opts())?
+    defer let addr = pipe_addr(&lis)
+    defer let switch = RevokeSwitch { gone: Atomic(bool).init(false) }
+    var opts = pipe_server_opts()
+    opts.peer_check = Some(peer_check(RevokeSwitch, &switch))
+    var worker = PipeWorker {}
+    var server = serve_in(heap.page(), PipeSvc.bind(&mut worker), opts)?
+    defer var tasks = thread.Scope.init(heap.page())
+    let srv = match tasks.spawn(PIPE_STACK, fn |&mut server, &mut lis| () bool {
+        server.accept_one(&mut lis) is Err(Error.Unauthenticated)
+    }) {
+        Ok(h) => h,
+        Err(_) => return testing.expect(false),
+    }
+    let driven = revoked_mid_connection(&n, addr.as_bytes(), &switch)
+    let refused = srv.join()
+    driven?
+    testing.expect(refused)?
+}
+
+// One call is answered; after the revocation the next call gets no reply: the connection is closed.
+fn revoked_mid_connection(n: &net.Net, addr: []u8, switch: &RevokeSwitch) !void {
+    defer var client = dial_with(n, heap.page(), PipeSvc, addr, plain_client_opts())?
+    const L = Link(PeerRole)
+    match &mut client.link {
+        L.Net(conn) => {
+            send_raw_call(conn, 201, PIPE_PING)?
+            testing.expect(read_raw_reply(conn)? == (201, None))?
+            switch.gone.store(true, .Release)
+            send_raw_call(conn, 202, PIPE_PING)?
+            testing.expect(read_raw_reply(conn) is Err(_))?
+        },
+        L.Local(_) => testing.expect(false)?,
+    }
+    Ok()
 }
 
 // A call, a call behind it, then the first call's cancel: the cancel is not stuck behind the queued

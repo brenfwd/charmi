@@ -11,10 +11,9 @@
 
 | Model | Invariants | Result |
 |---|---|---|
-| `MCRpcPeer_auth.cfg` | `NoCallBeforeAuth`, `NoCrossConnAuth` | hold (1,802 states) |
-| `MCRpcPeer_revoke.cfg` | `NoActionAfterRevoke` | **violated**, depth 5: accept, handshake, revoke, call succeeds |
+| `MCRpcPeer_auth.cfg` | `NoCallBeforeAuth`, `NoCrossConnAuth` | hold (834 states) |
+| `MCRpcPeer_revoke.cfg` | `NoActionAfterRevoke` | holds (834 states) with `PeerCheck = TRUE` |
+| `RpcPeer.unchecked.cfg` | `NoActionAfterRevoke` | fails by design: roles fixed at accept |
 
-The violation is a design limit, confirmed at `server.charmi:785-795`: roles and identity are
-captured once per connection and the certificate is never re-checked, so a long-lived connection
-keeps its authority after revocation or cert expiry until it closes.  Severity: needs a client that
-was once authorized; low.  A fix is a policy (max connection age, or re-checking grants per call).
+Fixed by lane sec-web (D-3555): `ServerOptions.peer_check` is asked before every call (`may_call` in
+`serve_conn`) and `max_conn_age` bounds a connection; either closes it with `Error.Unauthenticated`.
