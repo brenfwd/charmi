@@ -743,9 +743,9 @@ is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
 - **Conflicts** never abort in jj: a conflicted merge or rebase is kept and `vcs conflicts [REVSET]` lists it, to be
   resolved in place (`jj new <change>`, fix, `jj squash`).  git mode keeps git's behaviour: the merge or rebase is
   aborted and reported.
-- **Exception until phase 2:** the scratch worktrees a tool owns (the queue runner's, master-ci's, seed_step's,
+- **Exception until the jj cut-over:** the scratch worktrees a tool owns (the queue runner's, master-ci's, seed_step's,
   publish_o2's) stay git worktrees in both modes (`git-worktree-add`), so the runner's resets, merges and reverts are
-  unchanged.  Phase 2, after the main checkout moves to jj: the runner keeps a conflicting lane in the train as a
+  unchanged.  At the cut-over (the main checkout moves to jj) the runner keeps a conflicting lane in the train as a
   conflicted merge (`vcs.merge` + `vcs.conflicts`) and emits a resolve task instead of CONFLICT and a hold for its
   author (TODO in `merge_train`).
 

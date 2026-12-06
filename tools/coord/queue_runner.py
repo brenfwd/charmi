@@ -1632,7 +1632,7 @@ def merge_train(worktree: str, train: list[Entry], keep_fixes_of: str = "") -> l
     """Reset to origin/<trunk>, merge every lane of the train and publish the result as origin/integ; the lanes
     that conflict outside the generated files, logged as CONFLICT.  `keep_fixes_of` (the integ of before an
     eviction): a lane that conflicts again gets the resolution a fixer pushed there (2026-11-25: a rebuild lost two)."""
-    # TODO(jj phase 2, docs/tooling.md "jj"): in a jj repo a conflicting lane stays in the train as a conflicted
+    # TODO(jj cut-over, docs/tooling.md "Git or jj"): in a jj repo a conflicting lane stays in the train as a conflicted
     # merge (vcs.merge + vcs.conflicts) and becomes a resolve task, instead of CONFLICT and a hold for its author.
     record_merged_tips(worktree, train)
     _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])

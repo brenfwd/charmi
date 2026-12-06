@@ -11,7 +11,7 @@ command, used the jj way: a lane's workspace is described first (`worktree_add(i
 clean tree or a stash, merges are `jj new A B -m` (one two-parent merge per lane), and a conflict never aborts:
 the conflicted change is kept and `conflicts()` lists it for a resolve task.  `undo()` / `op_log()` recover.
 
-The one exception, until phase 2 of the jj move: scratch worktrees a tool owns outright (the queue runner's
+The one exception, until the jj cut-over: scratch worktrees a tool owns outright (the queue runner's
 integration worktree, master-ci's, seed_step's) are git worktrees in both modes (`git_worktree_add`).  They are
 not the colocated checkout: nobody edits them, jj never snapshots them, and their merges, resets and reverts stay
 git there, so the runner behaves identically in either mode.
@@ -31,10 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from session_trailer import TRAILER_RE  # noqa: E402
 
 KINDS = ("git", "jj")
 BRANCH_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")  # one plain branch: no refspec, glob, option or `--all`
@@ -234,6 +231,8 @@ def check_message(message: str) -> None:
     """The commit-msg rules jj cannot run as a hook: no `Claude-Session:` trailer (user rule, 2026-11-23)."""
     if not message.strip():
         raise VcsError("empty commit message")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from session_trailer import TRAILER_RE  # lazy: `./x` startup imports this module for its git reads
     if TRAILER_RE.search(message):
         raise VcsError("commit message carries a Claude-Session trailer; Charmi commits never do")
 
@@ -404,6 +403,7 @@ def merge(base: str, other: str, message: str, cwd: str = ".", set_branch: str =
         if set_branch:
             _jj(main, "bookmark", "set", "--quiet", "--allow-backwards", set_branch, "-r", sha, read_only=True)
         return sha
+    import tempfile
     scratch = tempfile.mkdtemp(prefix="vcs-merge-")
     os.rmdir(scratch)
     if not git_worktree_add(scratch, a, cwd):

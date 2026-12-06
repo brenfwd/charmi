@@ -33,7 +33,7 @@ UNITS = ((86400, "d"), (3600, "h"), (60, "m"))
 
 
 def git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:
-    """Git worktree plumbing through tools/vcs.py (jj workspaces are not listed yet: phase 2 of the jj move)."""
+    """Git worktree plumbing through tools/vcs.py (jj workspaces are not listed yet: until the jj cut-over)."""
     return vcs.git(cwd, *args)
 
 
