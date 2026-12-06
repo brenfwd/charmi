@@ -1182,7 +1182,7 @@ class Steps:
         charmi = [p for p in formattable(paths) if os.path.isfile(os.path.join(self.worktree, p))]
         if charmi:
             slot = os.path.join(COORD_DIR, "charmc-slot")
-            build = ["uv", "run", "python", os.path.join("tests", "charmc", "wasm_build.py")]
+            build = [sys.executable, os.path.join("tests", "charmc", "wasm_build.py")]
             ok, out = self.sh("fmt-compiler-build", *([slot] if os.access(slot, os.X_OK) else []), *build, timeout=3600)
             if not ok:
                 return ok, out
