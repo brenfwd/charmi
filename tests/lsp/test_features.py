@@ -2418,7 +2418,7 @@ fn serve(n: &net.Net) IoError!void {
     var p = Poller.init()?
     errdefer p.close()
     p.register(TcpListener, &l, 1, Interest.READABLE)?
-    var evs = Events(8).new()
+    var evs = Events(8).init()
     let k = p.poll(8, &mut evs, None)?
     let a = net.SocketAddr.parse("127.0.0.1:80")
     p.close()

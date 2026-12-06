@@ -24,14 +24,14 @@ pub fn main(env: &Env) !void {
     out.println("level: {}", level)?
 
     let argv: [_][]u8 = ["/bin/sh", "-c", "echo from the child; exit 3"]
-    let cmd = process.Command.new(&argv)  // the child inherits stdout unless told otherwise
+    let cmd = process.Command.init(&argv)  // the child inherits stdout unless told otherwise
     let child = env.spawner().spawn(env.allocator(), &cmd)?
     match child.wait()? {  // `wait` consumes the linear `Child`
         .Exited(code) => out.println("the child exited with {}", code)?,
         .Signaled(sig) => out.println("the child was killed by signal {}", sig)?,
     }
     let script: [_][]u8 = ["/bin/sh", "-c", "echo captured; echo oops >&2"]
-    defer let got = env.spawner().output(env.allocator(), &process.Command.new(&script))?  // runs it, capturing both streams
+    defer let got = env.spawner().output(env.allocator(), &process.Command.init(&script))?  // runs it, capturing both streams
     out.print("stdout: {}stderr: {}", got.stdout.as_slice(), got.stderr.as_slice())?
     out.println("success: {}", got.status.success())?
     let d = Duration.from_millis(1500)
