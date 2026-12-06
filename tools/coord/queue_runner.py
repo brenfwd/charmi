@@ -250,6 +250,7 @@ class Entry:
         self.not_before: float = float(data.get("not_before", 0))  # a requeued lane (infrastructure) is not tried before this time
         self.checked_at: str = data.get("checked_at", "")  # the lane tip that passed the per-lane check (fast_lane.precheck)
         self.revert: str = data.get("revert", "")  # the trunk commit that reverted the lane's last fast landing
+        self.merged_tip: str = data.get("merged_tip", "")  # train: the lane tip the batch merged and tests
         self.ref = f"origin/{self.lane}"
 
     @property
@@ -379,7 +380,8 @@ def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", *
     """Move the lane to needs-author, held at `tip` (the tip that was checked; default: its branch's tip now) until
     the branch moves, and log it in the stable form `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator
     relays to the lane's agent.  A branch that moved during a long check is thus released at once."""
-    tip = tip or rev(worktree or ROOT, entry.ref)
+    in_batch = os.path.basename(os.path.dirname(entry.path)) == "train"
+    tip = tip or (entry.merged_tip if in_batch else "") or rev(worktree or ROOT, entry.ref)
     if not entry.move(NEEDS_AUTHOR, reason=kind, held_at=tip, **extra):
         return
     log(f"NEEDS-AUTHOR {entry.lane} {kind} {details} (held at {tip[:9]}: fix, rebase on {ORIGIN_TRUNK} and push; "
@@ -1575,10 +1577,20 @@ def pin_candidate_seed(worktree: str) -> None:
         log(f"PINNED candidate seed {key}")
 
 
+def record_merged_tips(worktree: str, train: list[Entry]) -> None:
+    """Each lane's tip as the batch merges it: a hold is at that tip, so a branch that moves while the batch runs
+    is released (held at the tip of hold time, a push during the run would never count as a move)."""
+    for e in train:
+        e.merged_tip = rev(worktree, e.ref)
+        with contextlib.suppress(FileNotFoundError):
+            update_entry(e.path, merged_tip=e.merged_tip)
+
+
 def merge_train(worktree: str, train: list[Entry], keep_fixes_of: str = "") -> list[str]:
     """Reset to origin/<trunk>, merge every lane of the train and publish the result as origin/integ; the lanes
     that conflict outside the generated files, logged as CONFLICT.  `keep_fixes_of` (the integ of before an
     eviction): a lane that conflicts again gets the resolution a fixer pushed there (2026-11-25: a rebuild lost two)."""
+    record_merged_tips(worktree, train)
     _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])
     if keep_fixes_of:
         for ref, why in list(skipped):
@@ -2729,13 +2741,14 @@ def premerge_check(worktree: str, e: Entry) -> bool:
     """Test-merge a pending lane with origin/<trunk> before it is picked (git merge-tree, no worktree).  A lane
     that conflicts goes to needs-author now (False) so the batch fills with lanes that merge; clashes the train
     settles itself (generated files, logs, decision drafts) are logged AUTO-RESOLVED."""
+    tip = rev(worktree, e.ref)
     try:
         files = merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, e.ref)
         auto = merge_queue.auto_resolved_files(worktree, ORIGIN_TRUNK, e.ref)
     except (OSError, subprocess.SubprocessError):
         return True
     if files:
-        hold_for_author(e, "CONFLICT", f"with {ORIGIN_TRUNK}: {', '.join(files)[:300]}", worktree)
+        hold_for_author(e, "CONFLICT", f"with {ORIGIN_TRUNK}: {', '.join(files)[:300]}", worktree, tip=tip)
         return False
     if auto:
         log(f"AUTO-RESOLVED {e.lane} {', '.join(auto)[:300]}")
