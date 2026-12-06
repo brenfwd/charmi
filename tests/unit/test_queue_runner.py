@@ -1717,7 +1717,7 @@ class FormattableTests(unittest.TestCase):
 
 
 class FixDriftCompilerTest(unittest.TestCase):
-    def run_fix_drift(self, build_ok: bool) -> list[str]:
+    def run_fix_drift(self, build_ok: bool, argvs: list | None = None) -> list[str]:
         steps = qr.Steps(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, steps.worktree, True)
         os.makedirs(os.path.join(steps.worktree, "std"))
@@ -1727,6 +1727,8 @@ class FixDriftCompilerTest(unittest.TestCase):
 
         def fake_sh(name, *argv, **kw):
             names.append(name)
+            if argvs is not None:
+                argvs.append(argv)
             if name == "fmt-compiler-build":
                 return build_ok, "build"
             return True, "/head/charmc\n"
@@ -1738,6 +1740,13 @@ class FixDriftCompilerTest(unittest.TestCase):
 
     def test_builds_heads_compiler_before_naming_it_and_formatting(self):
         self.assertEqual(self.run_fix_drift(True), ["fmt-compiler-build", "fmt-compiler", "fmt"])
+
+    def test_build_does_not_need_uv_on_path(self):
+        argvs: list = []
+        self.run_fix_drift(True, argvs)
+        build = [a for a in argvs[0] if not a.endswith("charmc-slot")]
+        self.assertEqual(build[0], sys.executable)
+        self.assertNotIn("uv", build)
 
     def test_a_failed_build_never_falls_back_to_a_stale_dev_compiler(self):
         self.assertEqual(self.run_fix_drift(False), ["fmt-compiler-build"])
