@@ -1176,11 +1176,17 @@ class Steps:
     def fix_drift(self, paths: list[str]) -> tuple[bool, str]:
         """A fast lane's fmt and regen drift, committed (preflight would fail on it, and nothing in it is the
         author's to decide): `./x fmt` of the lane's changed Charmi files that preflight formats, then regen.
-        The formatter is the tree's own HEAD compiler (tests/compiler.py, cached by tree hash): a dev compiler of
-        another tree may predate the lane's syntax and reject correct files (ergo-lang-1, I0002)."""
+        The formatter is the tree's own HEAD compiler, built here (wasm_build.py, cached by tree hash; compiler.py
+        only names the binary, and falls back to a stale build/dev/charmc without it, which predates the lane's
+        syntax and rejects correct files: ergo-lang-1, ergo-ops)."""
         charmi = [p for p in formattable(paths) if os.path.isfile(os.path.join(self.worktree, p))]
         if charmi:
-            ok, out = self.sh("fmt-compiler", sys.executable, "-I", os.path.join("tests", "compiler.py"), timeout=3600)
+            slot = os.path.join(COORD_DIR, "charmc-slot")
+            build = ["uv", "run", "python", os.path.join("tests", "charmc", "wasm_build.py")]
+            ok, out = self.sh("fmt-compiler-build", *([slot] if os.access(slot, os.X_OK) else []), *build, timeout=3600)
+            if not ok:
+                return ok, out
+            ok, out = self.sh("fmt-compiler", sys.executable, "-I", os.path.join("tests", "compiler.py"), timeout=60)
             if not ok:
                 return ok, out
             ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *charmi, timeout=900,
