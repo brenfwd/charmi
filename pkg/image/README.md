@@ -9,7 +9,7 @@ vision pipeline needs, and JPEG / PNG decoding.  Add it with `charmi add image` 
 | `image.geometry` | `to_gray`, `to_rgb`, `to_float`, `to_bytes`; bilinear `sample` with `Edge` modes; `remap` (dense backward map), `remap_mesh` (coarse grid of source points); `Homography.from_points`, `warp_perspective`; `resize` (`Interp.Bilinear`, `Interp.Area`) |
 | `image.filter` | separable `gaussian_blur`, `sobel`, `gradient_magnitude` |
 | `image.binary` | `threshold_sauvola` (integral images), `otsu_level` / `threshold_otsu`, `invert`, `connected_components` (labels plus bbox, area and centroid per component) |
-| `image.codec` | `decode` (sniffs JPEG / PNG, applies EXIF orientation), `decode_with` (`DecodeOptions`: gray, and a minimum size a JPEG is DCT-scaled down to while decoding), `exif_orientation`, `orient` |
+| `image.codec` | `decode` (sniffs JPEG / PNG, applies EXIF orientation), `decode_with` (`DecodeOptions`: gray, and a minimum size a JPEG is DCT-scaled down to while decoding), `info` (format, upright and stored size, EXIF orientation from the header alone; `Info.fit_long_side`, `Info.scale_for`), `exif_orientation`, `orient` |
 | `image.jpeg`, `image.png` | `decode_jpeg`, `decode_jpeg_with`, `encode_jpeg` (libjpeg-turbo, vendored and linked statically); `decode_png` (in Charmi, over std.compress) |
 
 Conventions: pixel centres are at whole coordinates; sides are at most 65535 pixels; a mask is a gray `Image(u8)`
@@ -40,6 +40,36 @@ fn outline_blobs(alloc: Allocator, jpeg_bytes: []u8) !image.Image(u8) {
     Ok(photo)
 }
 ```
+
+## Example: analyse a small decode, report in full-resolution pixels
+
+`info` reads only the header, so the target size is known before any pixel is decoded, and `Scale` maps
+results back from the decoded image (the JPEG is DCT-scaled in eighths, so the decoded size is not exactly the
+target).
+
+```charmi
+import image
+
+/// The box `[x, y, width, height]` (full-resolution pixels) of the first ink blob of a photo, found on a 1280-pixel decode.
+fn first_blob(alloc: Allocator, bytes: []u8) ![4]u32 {
+    let info = image.info(bytes)?                         // header only: upright size, orientation
+    let options = info.fit_long_side(1280)                // decode at the smallest scale that keeps 1280 px
+    let scale = info.scale_for(options)                   // what decode_with will actually use
+    var small = image.decode_with(alloc, bytes, options)?
+    defer small.deinit()
+    var gray = small.view().to_gray(alloc)?
+    defer gray.deinit()
+    var ink = image.binary.threshold_sauvola(alloc, gray.view(), 25, 0.3)?
+    defer ink.deinit()
+    var blobs = image.binary.connected_components(alloc, ink.view(), image.Connectivity.Eight)?
+    defer blobs.deinit()
+    let c = blobs.stats.get(0) ?? return Err(image.ImageError.BadSize)
+    // Map back: the box in the full-resolution upright image (`info.width` x `info.height`).
+    Ok([scale.up(c.x as u32), scale.up(c.y as u32), scale.up(c.width as u32), scale.up(c.height as u32)])
+}
+```
+
+For a PNG, or an image smaller than the target, `scale` is 8/8 and the decode is full size.
 
 To straighten the page instead, map its four corners onto a rectangle and warp:
 
