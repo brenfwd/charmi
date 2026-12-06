@@ -1,0 +1,103 @@
+// A value taken out of a list whose elements hold references (`pop`, a
+// draining iterator, `mem.replace` through `iter_mut`) holds what those
+// references point to, not a borrow of the list; and a call `f(&level, &mut
+// out)` whose `out` can hold no reference into `level` (only owned lists and
+// their allocators) leaves `out` free of `level`.  So the level may be
+// changed while `out` holds what the shards handed back.
+// Downstream repro: a level split into shards that reference its
+// environment, run, and taken back.
+// expect-output:
+// pop 3 drain 3 replace 3
+import std.collections.List
+import std.io
+import std.mem
+
+const Level = struct { env: &Env, n: usize }
+const Shard = struct { env: &Env, data: List(u32) }
+const Step = List(Shard).Step
+
+fn shard(lv: &Level) Shard {
+    var data = List(u32).init(lv.env.allocator())
+    _ = data.push(7)
+    Shard { env: lv.env, data: data }
+}
+
+fn dissolve(s: Shard) List(u32) {
+    let Shard { env: _, data } = s
+    data
+}
+
+fn give(parts: &mut List(List(u32)), data: List(u32)) {
+    if parts.try_push(data) is Err((_, back)) { back.deinit() }
+}
+
+fn shards_of(lv: &Level) List(Shard) {
+    var shards = List(Shard).init(lv.env.allocator())
+    for _ in 0..3 {
+        if shards.try_push(shard(lv)) is Err((_, back)) { dissolve(back).deinit() }
+    }
+    shards
+}
+
+fn by_pop(lv: &Level, parts: &mut List(List(u32))) {
+    var shards = shards_of(lv)
+    while shards.pop() is Some(sh) { give(parts, dissolve(sh)) }
+    shards.deinit()
+}
+
+fn by_drain(lv: &Level, parts: &mut List(List(u32))) {
+    let shards = shards_of(lv)
+    var d = shards.drain()
+    loop {
+        match d.next() {
+            Step.Item(sh, rest) => {
+                give(parts, dissolve(sh))
+                d = rest
+            },
+            Step.Done(e) => {
+                e.free_empty()
+                break
+            },
+        }
+    }
+}
+
+fn by_replace(lv: &Level, parts: &mut List(List(u32))) {
+    var shards = shards_of(lv)
+    for sh in shards.iter_mut() { give(parts, mem.replace(&mut sh.data, List(u32).init(lv.env.allocator()))) }
+    while shards.pop() is Some(sh) { dissolve(sh).deinit() }
+    shards.deinit()
+}
+
+fn take_back(lv: &mut Level, parts: List(List(u32))) {
+    var ps = parts
+    while ps.pop() is Some(p) {
+        lv.n +%= p.len()
+        p.deinit()
+    }
+    ps.deinit()
+}
+
+fn run(lv: &mut Level, how: u8) usize {
+    lv.n = 0
+    var parts = List(List(u32)).init(lv.env.allocator())
+    {
+        let level: &Level = lv
+        match how {
+            0 => by_pop(level, &mut parts),
+            1 => by_drain(level, &mut parts),
+            _ => by_replace(level, &mut parts),
+        }
+    }
+    take_back(lv, parts)
+    lv.n
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var lv = Level { env: &env, n: 0 }
+    let popped = run(&mut lv, 0)
+    let drained = run(&mut lv, 1)
+    let replaced = run(&mut lv, 2)
+    _ = io.println(&mut env.stdout(), "pop {} drain {} replace {}", popped, drained, replaced)
+}
