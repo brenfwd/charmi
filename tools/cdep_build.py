@@ -105,9 +105,10 @@ class Lib:
             if t not in OS_TARGETS:
                 die(f"[{name}] unknown target `{t}` (one of {', '.join(OS_TARGETS)})")
 
-    def flags(self) -> list[str]:
-        """The compile options, in order (a recipe input)."""
-        prelude = ["-include", os.path.join(ROOT, self.prelude)] if self.prelude else []
+    def flags(self, relative: bool = False) -> list[str]:
+        """The compile options, in order (a recipe input); ``relative`` keeps the prelude's repo-relative path, so
+        the text does not depend on where the checkout is."""
+        prelude = ["-include", self.prelude if relative else os.path.join(ROOT, self.prelude)] if self.prelude else []
         return list(BASE_FLAGS) + ["-D" + d for d in self.defines] + prelude + self.cflags
 
     def builds_for(self, target: str) -> bool:
@@ -163,8 +164,8 @@ def recipe_hash(lib: Lib, target: str, libc_recipe: str, clang_version: str) -> 
 def inputs_digest(lib: Lib, target: str) -> str:
     """What deps.toml (and the files it names) decides of ``target``'s entry, without the compiler and the libc:
     the part charmc can check (``recipes.charmi``).  A host entry's size flags follow the builder's OS, so they
-    are left out."""
-    text = lib.version + "\n" + lib.pin["sha256"] + "\n" + target + "\n" + "\n".join(lib.flags()) + "\n"
+    are left out.  Nothing in it depends on the checkout's path."""
+    text = lib.version + "\n" + lib.pin["sha256"] + "\n" + target + "\n" + "\n".join(lib.flags(relative=True)) + "\n"
     text += ("" if target == HOST else " ".join(size_words(target)) + "\n") + sources_text(lib) + patches_text(lib)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 

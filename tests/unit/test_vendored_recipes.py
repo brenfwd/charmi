@@ -5,6 +5,8 @@ recipe is never linked, and an architecture with no entry of this recipe is F020
 (fix-perf-3 and the aarch64 miss, 2026-12-06).  Entries here are fake directories: nothing is built."""
 
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +37,18 @@ class TableTests(unittest.TestCase):
     def test_the_generated_table_is_current(self):
         with open(cdep_build.RECIPES_PATH, encoding="utf-8") as f:
             self.assertEqual(f.read(), cdep_build.recipes_charmi(), "run `uv run python tools/cdep_build.py recipes`")
+
+    def test_the_table_is_the_same_in_another_checkout(self):
+        """The generator reads only the repository's own files: a copy at another path (as the queue's checkout is)
+        yields the same table."""
+        with tempfile.TemporaryDirectory(prefix="charmi-recipes-copy-") as other:
+            shutil.copytree(os.path.join(ROOT, "tools"), os.path.join(other, "tools"),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(os.path.join(ROOT, "third_party", "patches"), os.path.join(other, "third_party", "patches"))
+            shutil.copy(os.path.join(ROOT, "third_party", "deps.toml"), os.path.join(other, "third_party", "deps.toml"))
+            code = "import sys; sys.path.insert(0, 'tools'); import cdep_build; sys.stdout.write(cdep_build.recipes_charmi())"
+            out = subprocess.run([sys.executable, "-c", code], cwd=other, capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out, cdep_build.recipes_charmi())
 
     def test_the_digest_follows_the_recipe_and_the_target(self):
         lib = cdep_build.lib_of("sqlite")
