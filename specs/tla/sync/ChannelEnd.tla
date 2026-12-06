@@ -299,6 +299,20 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* Liveness (the _deep models): every actor is weakly fair and every deadline passes eventually
+\* (Late is fair).  Then every run reaches AllDone's end state: no waiter is left for ever.
+LiveSpec == /\ Spec
+            /\ \A p \in Timed : WF_vars(Late(p))
+            /\ \A p \in TSenders : WF_vars(TSend(p) \/ AwaitTaken(p))
+            /\ \A p \in TReceivers : WF_vars(TRecv(p))
+            /\ \A p \in SelSenders : WF_vars(SelSendTry(p) \/ SelSendEnlist(p))
+            /\ \A p \in Enders : WF_vars(EnderEnlist(p) \/ EnderTry(p))
+            /\ \A p \in Selects : WF_vars(SelWait(p) \/ SelDelist(p))
+            /\ WF_vars(Seal) /\ WF_vars(Close)
+EndState == /\ \A p \in Procs \ Enders : pc[p] = "done"
+            /\ \A p \in Enders : pc[p] = "done" \/ (pc[p] = "wait" /\ ~Ended)
+EventuallyEnds == <>EndState
+
 -----------------------------------------------------------------------------
 QVals == {q[i] : i \in DOMAIN q}
 \* No value in two places at once, and none queued twice.

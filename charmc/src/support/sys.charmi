@@ -693,3 +693,107 @@ pub fn pid_exists(pid: i32) bool {
 
 /// `kill`'s "not allowed to signal it": the process exists.
 const EPERM: i32 = 1
+
+// ---------------------------------------------------------------------------
+// The comptime evaluator's watch: a monotonic clock for its
+// progress notes, and Ctrl-C while a long evaluation runs.  charmc has no
+// mutable globals, so the SIGINT handler finds its pipe at a fixed descriptor.
+
+extern "c" {
+    @stack_hint(1024)
+    fn clock_gettime(clock: i32, ts: *mut i64) i32
+    @stack_hint(1024)
+    fn pipe(fds: *mut i32) i32
+    @stack_hint(1024)
+    fn fcntl(fd: i32, cmd: i32, ...) i32
+    @stack_hint(1024)
+    fn dup2(from: i32, to: i32) i32
+    @stack_hint(16384)
+    fn signal(sig: i32, handler: ?extern "c" fn(i32) void) usize
+    @stack_hint(16384)
+    fn _exit(code: i32) never
+}
+
+const CLOCK_MONOTONIC: i32 = if target.is_macos() { 6 } else { 1 }
+const NANOS_PER_SEC: u64 = 1000000000
+const SIGINT: i32 = 2
+/// `signal`'s SIG_IGN: an ignored SIGINT (`nohup`, a background job) stays ignored.
+const SIG_IGN: usize = 1
+const F_GETFD: i32 = 1
+const F_SETFL: i32 = 4
+/// The write end of the interrupt pipe, where `on_interrupt` writes.
+const INTERRUPT_FD: i32 = 1000
+
+/// Nanoseconds of the monotonic clock; 0 where there is none (the wasm seed).
+pub fn monotonic_ns() u64 {
+    comptime if target.is_wasi() { return 0 }
+    var ts: [_]i64 = [0i64, 0i64]
+    // SAFETY: `ts` is a writable `struct timespec` (two 64-bit words).
+    if unsafe { clock_gettime(CLOCK_MONOTONIC, @bit_cast(*mut i64, &mut ts as *mut [2]i64)) } != 0 {
+        return 0
+    }
+    let s = u64.try_from(ts[0]) ?? 0
+    let n = u64.try_from(ts[1]) ?? 0
+    s.saturating_mul(NANOS_PER_SEC).saturating_add(n)
+}
+
+// The SIGINT handler: one byte into the interrupt pipe (async-signal-safe).
+extern "c" fn on_interrupt(sig: i32) {
+    let b = u8.try_from(sig) ?? 0
+    // SAFETY: `b` is one live byte; a full or closed pipe only drops it.
+    _ = unsafe { write(INTERRUPT_FD, &b as *u8, 1) }
+}
+
+/// Routes SIGINT into a pipe and returns its read end, or -1 when it cannot
+/// (no signals, SIGINT ignored, or another evaluation's watch has it).
+/// `interrupt_stop` gives SIGINT back its default action.
+pub fn interrupt_start() i32 {
+    comptime if target.is_wasi() { return -1 }
+    // SAFETY: fcntl and pipe take no pointer but `fds`, a writable `int[2]`.
+    unsafe {
+        if fcntl(INTERRUPT_FD, F_GETFD) != -1 { return -1 }
+        var fds: [_]i32 = [-1, -1]
+        if pipe(@bit_cast(*mut i32, &mut fds as *mut [2]i32)) != 0 { return -1 }
+        let moved = dup2(fds[1], INTERRUPT_FD)
+        _ = close(fds[1])
+        if moved != INTERRUPT_FD {
+            _ = close(fds[0])
+            return -1
+        }
+        _ = fcntl(INTERRUPT_FD, F_SETFL, O_NONBLOCK)
+        _ = fcntl(fds[0], F_SETFL, O_NONBLOCK)
+        let handler: extern "c" fn(i32) void = on_interrupt
+        if signal(SIGINT, Some(handler)) == SIG_IGN {
+            _ = signal(SIGINT, @bit_cast(?extern "c" fn(i32) void, SIG_IGN))
+            _ = close(INTERRUPT_FD)
+            _ = close(fds[0])
+            return -1
+        }
+        fds[0]
+    }
+}
+
+/// Whether SIGINT arrived since `interrupt_start` returned `fd`.
+pub fn interrupt_pending(fd: i32) bool {
+    if fd < 0 { return false }
+    var b: u8 = 0
+    // SAFETY: `b` is one writable byte; the read end does not block.
+    unsafe { read(fd, &mut b as *mut u8, 1) } > 0
+}
+
+/// Gives SIGINT its default action again and closes the pipe `fd`.
+pub fn interrupt_stop(fd: i32) void {
+    if fd < 0 { return }
+    // SAFETY: SIG_DFL (None) is an action `signal` accepts; both descriptors are ours.
+    unsafe {
+        _ = signal(SIGINT, None)
+        _ = close(INTERRUPT_FD)
+        _ = close(fd)
+    }
+}
+
+/// Ends charmc at once with `code` (130 after Ctrl-C), as the shell would.
+pub fn exit_now(code: i32) never {
+    // SAFETY: `_exit` takes no pointer.
+    unsafe { _exit(code) }
+}

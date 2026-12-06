@@ -1,0 +1,138 @@
+// std.http.server: connection lifecycle tests over loopback (specs/tla/httpconn, specs/tla/wsclose).
+import std.collections.List
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Scheduler
+import std.http
+import std.http.Options
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.sync.Channel
+import std.sync.Sender
+import std.testing
+
+const STACK: usize = 262144
+
+const Nothing = struct {}
+
+// A stream that lasts until the server stops.
+fn events(req: &http.Request, res: &mut http.Response) !void {
+    var sse = res.sse()?
+    sse.comment("open")?
+    var stop = req.stop()
+    stop.wait()
+    Ok()
+}
+
+fn small(req: &http.Request, res: &mut http.Response) !void {
+    res.text("ok\n")?
+    Ok()
+}
+
+const ROUTES = (http.get("/events", events), http.post("/small", small).max_body(16))
+
+// More than the loopback socket buffers hold, less than a lingering close reads.
+const BIG_BODY: usize = 524288
+
+// Sends `head` (and `body`, if any, ignoring a failed write), then reads to the end: what came, and whether it
+// ended cleanly (not with a reset).
+fn exchange(env: &Env, addr: SocketAddr, head: []u8, body: []u8, got: &mut List(u8)) !bool {
+    defer var conn = fiber.connect(env.net(), addr)?
+    conn.write_all(head)?
+    if body.len > 0 { let _ = conn.write_all(body) }
+    var buf: [512]u8 = [0u8] ** 512
+    loop {
+        let n = match conn.read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => return Ok(false),
+        }
+        if n == 0 { return Ok(true) }
+        let all: []u8 = &buf
+        got.extend_from_slice(all.slice(0, n) ?? "")?
+    }
+}
+
+// Runs a server with `opts` and `client` beside it on one scheduler; the client's result, once the server stopped.
+fn with_server(env: &Env, opts: Options, comptime F: type, client: F) !F.result {
+    defer var stops = Channel(Signal).init(env.allocator(), 1)?
+    let (stop, rx) = stops.split()
+    defer var rx = rx
+    defer var srv = http.Server.bind(env, "127.0.0.1:0", opts)?
+    let addr = srv.local_addr()?
+    defer let sched = Scheduler.init(env.allocator(), env.clock())?
+    var state = Nothing {}
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &state, &mut rx| () {
+        srv.run(&state, ROUTES, &mut rx)
+    })
+    let steps = sched.spawn_or_defer(STACK, fn |client, addr, stop| () F.result {
+        var c = client
+        let r = c(addr)
+        _ = stop.try_send(Signal.Terminate)
+        r
+    })
+    let r = steps.join()
+    server.join()  // a hang here is the bug: shutdown never reached the open stream
+    Ok(r)
+}
+
+// Opens a stream, then a connection whose fiber spawn fails: it gets 503 at once, and the stop still ends the
+// stream (bug http-inline-serve-blocks-shutdown: it was served inline, holding the accept loop and the shutdown).
+fn spawn_fails(env: &Env, addr: SocketAddr) !(bool, bool) {
+    defer var stream = fiber.connect(env.net(), addr)?
+    stream.write_all(
+        "GET /events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+    )?
+    var buf: [256]u8 = [0u8] ** 256
+    let _ = stream.read(&mut buf)?
+    defer var got = List(u8).init(env.allocator())
+    let clean = exchange(
+        env,
+        addr,
+        "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "",
+        &mut got,
+    )?
+    Ok((clean, mem.starts_with(u8, got.as_slice(), "HTTP/1.1 503")))
+}
+
+test "a connection whose fiber spawn fails is turned away, and shutdown still ends the open stream" (
+    env: Env,
+) {
+    defer env.finish()
+    var opts = Options.default()
+    opts.spawn_limit = Some(1)
+    let (clean, busy) = with_server(&env, opts, fn |&env| (addr: SocketAddr) (bool, bool) {
+        spawn_fails(&env, addr).ok() ?? (false, false)
+    })?
+    testing.expect(clean)?
+    testing.expect(busy)?
+}
+
+// Sends a body larger than the socket buffers to a route that refuses it from the head (413): the client reads the
+// whole refusal, not a reset (bug http-close-rst-loses-final-response: the server closed with the body unread).
+fn early_reject(env: &Env, addr: SocketAddr) !(bool, bool) {
+    defer var body = List(u8).init(env.allocator())
+    for _ in 0..BIG_BODY { body.push(b'x')? }
+    defer var got = List(u8).init(env.allocator())
+    let clean = exchange(
+        env,
+        addr,
+        "POST /small HTTP/1.1\r\nHost: localhost\r\nContent-Length: 524288\r\n\r\n",
+        body.as_slice(),
+        &mut got,
+    )?
+    Ok((clean, mem.starts_with(u8, got.as_slice(), "HTTP/1.1 413")))
+}
+
+test "a request refused before its large body is read gets the whole 4xx, not a reset" (env: Env) {
+    defer env.finish()
+    let (clean, refused) = with_server(&env, Options.default(), fn |&env| (addr: SocketAddr) (
+        bool,
+        bool,
+    ) {
+        early_reject(&env, addr).ok() ?? (false, false)
+    })?
+    testing.expect(clean)?
+    testing.expect(refused)?
+}

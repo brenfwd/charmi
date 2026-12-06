@@ -43,14 +43,21 @@ def tool_paths() -> tuple[str, str, str]:
     return java, jar, apalache
 
 
-def configs_for(spec: str, cfg: str | None) -> list[str]:
-    """The model configs to check: `--cfg`, else SPEC_*.cfg, else SPEC.cfg next to the spec."""
+DEEP_SUFFIX = "_deep.cfg"
+
+
+def configs_for(spec: str, cfg: str | None, deep: bool = False) -> list[str]:
+    """The model configs to check: `--cfg`, else SPEC_*.cfg, else SPEC.cfg next to the spec.
+
+    A `*_deep.cfg` (large constants, liveness; idle or overnight runs) is checked only with `deep`,
+    and then alone."""
     if cfg:
         return [cfg]
     base = spec[:-4] if spec.endswith(".tla") else spec
     folder = os.path.dirname(base) or "."
     stem = os.path.basename(base)
     found = sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.startswith(stem + "_") and f.endswith(".cfg"))
+    found = [f for f in found if f.endswith(DEEP_SUFFIX) == deep]
     if found:
         return found
     if os.path.exists(base + ".cfg"):
@@ -182,7 +189,7 @@ def check(args: argparse.Namespace) -> int:
     if not os.path.exists(spec):
         sys.exit(f"tla: no such spec: {args.spec}")
     failed = 0
-    for cfg in configs_for(spec, args.cfg):
+    for cfg in configs_for(spec, args.cfg, args.deep):
         name = model_name(cfg)
         log = os.path.join(LOG_DIR, name + ".log")
         scratch = os.path.join(LOG_DIR, name + ".states")
@@ -244,6 +251,7 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     c.add_argument("--heap", default=DEFAULT_HEAP, help="JVM heap cap (default 4g)")
     c.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per model (default 1800)")
+    c.add_argument("--deep", action="store_true", help="only the *_deep.cfg models (larger, with liveness)")
     c.add_argument("--apalache", action="store_true", help="symbolic, bounded: Apalache instead of TLC")
     c.add_argument("--length", type=int, default=10, help="Apalache: steps to explore (default 10)")
     c.set_defaults(fn=check)

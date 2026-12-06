@@ -59,6 +59,13 @@ Next == \E w \in Writers : Create(w) \/ Write(w, "hdr", "body") \/ Write(w, "bod
 
 Spec == Init /\ [][Next]_vars
 
+\* Liveness (the _deep model): every writer finishes; once all have, a whole entry is in place
+\* (with one temporary name per process).
+Writer(w) == Create(w) \/ Write(w, "hdr", "body") \/ Write(w, "body", "rename") \/ Rename(w)
+LiveSpec == Spec /\ \A w \in Writers : WF_vars(Writer(w))
+WritersFinish == <>(\A w \in Writers : pc[w] = "done")
+EntryLands == <>[](entry # NoFile /\ IsWhole(entry))
+
 HitsWhole == \A h \in hits : IsWhole(h)                 \* a hit is one writer's whole entry
 (* With one temporary name per process, the entry is always whole or absent (the reader's digest is then *)
 (* never needed); with threads sharing it, a torn entry can be renamed into place and only the digest    *)
