@@ -39,6 +39,7 @@ import std.sync.fallible
 import std.sync.fallible.FirstError
 import std.sys
 import std.testing
+import std.thread.parked
 
 /// Why a thread could not be started.  The closure always comes back.
 pub const SpawnError = enum {
@@ -527,10 +528,15 @@ pub const Group = @sync(true) linear struct {
     running: *mut List(ScopedHandle(void)),
     lock: *Mutex(u8),
     stop: *Channel(u8),
+    // The `Pool`'s workers (`Workers`' address) when the scope runs on a pool, else 0; and the count of the
+    // scope's tasks handed to them that have not ended yet.
+    pool: usize,
+    pending: *mut usize,
 
     const Self = @This()
 
-    /// Starts a thread running `f` on a `GROUP_STACK` stack (on this thread if none can start).
+    /// Starts a thread running `f` on a `GROUP_STACK` stack (on this thread if none can start).  In a
+    /// `Pool.scope`, `f` goes to one of the pool's parked workers instead: no thread is started.
     @thread_spawn(scoped, F, f)
     pub fn spawn(self: &Self, comptime F: type, f: F) void { self.spawn_sized(F, GROUP_STACK, f) }
 
@@ -540,6 +546,16 @@ pub const Group = @sync(true) linear struct {
         comptime if not F.send { @compile_error("Group.spawn needs a Send closure") }
         // SAFETY: the `scope` call's allocator outlives every `&Group`.
         let alloc = unsafe { *self.alloc }
+        // A worker's stack is `GROUP_STACK`: a closure checked against a bigger one gets a thread of its own.
+        if self.pool != 0 and stack_size <= GROUP_STACK {
+            // SAFETY: `pool` and `pending` are the scope's, which waits for every task before it ends.
+            unsafe { parked.submit(F, self.pool, self.pending, alloc, f) }
+            return
+        }
+        if self.pool != 0 {
+            // SAFETY: the pool outlives the scope.
+            unsafe { parked.count_started(self.pool) }
+        }
         match start_scoped(F, alloc, stack_size, f) {
             Ok(h) => {
                 // SAFETY: `running` and `lock` are the `scope` call's, which outlive every `&Group`; `lock` is held.
@@ -571,6 +587,17 @@ pub const Group = @sync(true) linear struct {
     /// Whether the scope was cancelled.
     pub fn is_cancelled(self: &Self) bool { self.cancel_signal().is_cancelled() }
 
+    // Whether a thread of the scope is left to join.
+    fn has_threads(self: &Self) bool {
+        // SAFETY: as in `spawn_sized`.
+        unsafe {
+            let guard = (*self.lock).lock()
+            let some = (*self.running).len() > 0
+            guard.unlock()
+            some
+        }
+    }
+
     // The next thread to join, if any is left.
     fn take_one(self: &Self) ?ScopedHandle(void) {
         // SAFETY: as in `spawn_sized`.
@@ -590,20 +617,35 @@ pub const Group = @sync(true) linear struct {
 ///         for part in data.chunks(25) { g.spawn(fn |part, &total| () { total.fetch_add(sum(part), .Relaxed) }) }
 ///     })
 pub fn scope(alloc: Allocator, comptime B: fn(&Group) _, body: B) B.result {
+    scope_on(alloc, 0, body)
+}
+
+// `scope`, with the group's tasks handed to the `Workers` at `pool` (0: a thread per task).
+fn scope_on(alloc: Allocator, pool: usize, comptime B: fn(&Group) _, body: B) B.result {
     var running = List(ScopedHandle(void)).init(alloc)
     let lock = Mutex(u8).init(0)
     let stop = Channel(u8).unbounded(alloc)
+    var pending: usize = 0
     let g = Group {
         alloc: &alloc as *Allocator,
         running: &mut running as *mut List(ScopedHandle(void)),
         lock: &lock as *Mutex(u8),
-        stop: &stop as *Channel(u8)
+        stop: &stop as *Channel(u8),
+        pool: pool,
+        pending: &mut pending as *mut usize
     }
     var run = body
     let r = run(&g)
-    // A thread may start another until it is joined: take them one at a time.
-    while g.take_one() is Some(h) { h.join() }
-    let Group { alloc: _, running: _, lock: _, stop: _ } = g
+    // A thread or task may start another until it ends: take the threads one at a time, wait for (and help with)
+    // the pool's tasks, and look again until neither is left.
+    loop {
+        while g.take_one() is Some(h) { h.join() }
+        if pool == 0 { break }
+        // SAFETY: `pending` counts this scope's tasks; the pool outlives the scope.
+        unsafe { parked.help_until_done(pool, &mut pending as *mut usize) }
+        if not g.has_threads() { break }
+    }
+    let Group { alloc: _, running: _, lock: _, stop: _, pool: _, pending: _ } = g
     let rest = for h in running.drain() { h.join() }  // none left
     rest.free_empty()
     lock.deinit()
@@ -674,6 +716,17 @@ pub fn try_scope(
     comptime B: fn(&TryGroup(E)) _,
     body: B,
 ) E!fallible.Success(B.result) {
+    try_scope_on(E, alloc, 0, body)
+}
+
+// `try_scope` on the `Workers` at `pool` (0: a thread per task), as `scope_on`.
+fn try_scope_on(
+    comptime E: type,
+    alloc: Allocator,
+    pool: usize,
+    comptime B: fn(&TryGroup(E)) _,
+    body: B,
+) E!fallible.Success(B.result) {
     comptime if E.linear {
         @compile_error("thread.try_scope: the error type must be free (later errors are dropped)")
     }
@@ -684,7 +737,7 @@ pub fn try_scope(
     }
     var slot = Mutex(?E).init(None)
     var run = body
-    let r = scope(alloc, fn |&slot, &mut run| (g) {
+    let r = scope_on(alloc, pool, fn |&slot, &mut run| (g) {
         // Through a raw pointer, so the view borrows neither `g` nor its signal (each lives as long as the scope).
         let group = g as *Group
         // SAFETY: `group` is `g`, alive for the whole body.
@@ -716,21 +769,27 @@ fn pack(lo: usize, hi: usize) u64 { ((lo as u64) << HALF_BITS) | (hi as u64) }
 fn unpack_lo(v: u64) usize { (v >> HALF_BITS) as usize }
 fn unpack_hi(v: u64) usize { (v & HALF_MASK) as usize }
 
-/// How a parallel loop runs: on up to `threads` threads (the calling thread is one of them), with thread packets
-/// from `alloc`.  `Pool.init(alloc)` uses every core (`available_parallelism()`).  A pool is a plain value: copy it,
-/// keep one in a struct, or call `thread.parallel_for(alloc, ..)` and friends, which make one.
+/// A set of worker threads started once and parked between uses: each call runs on up to `threads` threads (the
+/// calling thread is one of them, so `threads - 1` workers), with task boxes from `alloc`.  `Pool.init(alloc)` uses
+/// every core (`available_parallelism()`).  Linear: `deinit()` ends and joins the workers.  Keep one for the life of
+/// a loop that runs every tick; `thread.parallel_for(alloc, ..)` and friends make one per call.
 ///
 ///     let pool = thread.Pool.init(alloc)
+///     defer pool.deinit()
 ///     pool.for_each_mut(chunks.as_mut_slice(), fn (c) { c.tick() })
 ///     let lights = pool.map(chunks.as_slice(), fn (c) { c.light_level() })?
+///     pool.scope(fn |&world| (s) { for shard in world.shards() { s.spawn(fn |shard| () { tick(shard) }) } })
 ///
 /// The work is cut into units, a few per thread; a thread that finishes its own units steals half of what another
-/// has left, so uneven items (one chunk full of redstone) do not leave cores idle.  Each call starts its threads and
-/// joins them before it returns (a `thread.scope`), so the closure may borrow from the caller's stack: what it
-/// borrows must be `Sync` (`&x`) or `Send` (`&mut x`), as for `Group.spawn` (C0005 at the capture otherwise).
-pub const Pool = struct {
+/// has left, so uneven items (one chunk full of redstone) do not leave cores idle.  Each call hands its tasks to the
+/// parked workers and waits for them before it returns (no thread is started), so the closure may borrow from the
+/// caller's stack: what it borrows must be `Sync` (`&x`) or `Send` (`&mut x`), as for `Group.spawn` (C0005 at the
+/// capture otherwise).
+pub const Pool = linear struct {
     pub alloc: Allocator,
     pub threads: usize,
+    // The workers' block (`Workers`), 0 for a one-thread pool.
+    workers: usize,
 
     const Self = @This()
 
@@ -738,9 +797,47 @@ pub const Pool = struct {
     pub fn init(alloc: Allocator) Pool { Pool.init_threads(alloc, available_parallelism()) }
 
     /// A pool using `n` threads, at least 1 and at most `MAX_POOL_THREADS` (1: every call runs on the caller).
+    /// Starts its `n - 1` workers now; they park until a call has work.
     pub fn init_threads(alloc: Allocator, n: usize) Pool {
-        let t = if n < 1 { 1 } else if n > MAX_POOL_THREADS { MAX_POOL_THREADS } else { n }
-        Pool { alloc: alloc, threads: t }
+        let t = clamp_threads(n)
+        Pool { alloc: alloc, threads: t, workers: parked.start_workers(alloc, t.saturating_sub(1)) }
+    }
+
+    /// Ends and joins the workers.
+    pub fn deinit(self: Self) void {
+        let Self { alloc: _, threads: _, workers } = self
+        // SAFETY: the pool's own block, not used after this.
+        if workers != 0 { unsafe { parked.stop_workers(workers) } }
+    }
+
+    /// `thread.scope` on the pool's workers: `s.spawn(f)` hands `f` to a parked worker instead of starting a thread,
+    /// and the call waits for every task (running queued ones itself meanwhile) before it returns.  A task may spawn
+    /// more into the same scope, or open a scope of its own.  Cancellation is the `Group`'s: `s.cancel()`,
+    /// `s.cancel_signal()`.
+    ///
+    ///     pool.scope(fn |&parts, &total| (s) {
+    ///         for part in parts.chunks(25) { s.spawn(fn |part, &total| () { total.fetch_add(sum(part), .Relaxed) }) }
+    ///     })
+    pub fn scope(self: &Self, comptime B: fn(&Group) _, body: B) B.result {
+        scope_on(self.alloc, self.workers, body)
+    }
+
+    /// `thread.try_scope` on the pool's workers, as `scope`: the first `Err` cancels the scope and is its result.
+    pub fn try_scope(
+        self: &Self,
+        comptime E: type,
+        comptime B: fn(&TryGroup(E)) _,
+        body: B,
+    ) E!fallible.Success(B.result) {
+        try_scope_on(E, self.alloc, self.workers, body)
+    }
+
+    /// The OS threads this pool has started: its workers, plus one for each `spawn_sized` task whose stack is bigger
+    /// than a worker's (`GROUP_STACK`).  Constant across calls otherwise: a test's handle on "no thread per scope".
+    pub fn threads_started(self: &Self) u64 {
+        if self.workers == 0 { return 0 }
+        // SAFETY: the pool's own block.
+        unsafe { parked.started(self.workers) }
     }
 
     /// Calls `f(i)` once for each `i` in `0..n`, in parallel, in no particular order.
@@ -948,7 +1045,7 @@ pub const Pool = struct {
     // steal units from each other.
     @thread_spawn(scoped, B, body)
     fn ranges(self: &Self, n: usize, comptime B: fn(usize, usize) void, body: B) void {
-        let threads = Pool.init_threads(self.alloc, self.threads).threads
+        let threads = clamp_threads(self.threads)
         let units = n.min(threads.saturating_mul(UNITS_PER_THREAD))
         let workers = threads.min(units)
         if workers <= 1 {
@@ -974,7 +1071,7 @@ pub const Pool = struct {
         // its loans are known; through the parameter here only its type would be, which no allocator view passes.
         // SAFETY: an address is any pointer's bits.
         let at = unsafe { @bit_cast(usize, &body as *B) }
-        scope(self.alloc, fn |own, at, plan, workers| (g) {
+        scope_on(self.alloc, self.workers, fn |own, at, plan, workers| (g) {
             for w in 1..workers {
                 // SAFETY: `body` outlives the scope, which joins every thread before `ranges` returns.
                 g.spawn(fn |own, at, plan, w| () {
@@ -997,6 +1094,11 @@ const Plan = struct {
         let lo = u.saturating_mul(self.grain)
         if lo < self.n { body(lo, lo.saturating_add(self.grain).min(self.n)) }
     }
+}
+
+// `n` threads clamped to `1..=MAX_POOL_THREADS`.
+fn clamp_threads(n: usize) usize {
+    if n < 1 { 1 } else if n > MAX_POOL_THREADS { MAX_POOL_THREADS } else { n }
 }
 
 // `a / b` rounded up; 0 when `b` is 0.
@@ -1076,15 +1178,18 @@ fn steal(slots: []Atomic(u64), me: usize, mine: &Atomic(u64)) bool {
     false
 }
 
-/// `Pool.init(alloc).parallel_for(n, f)`: `f(i)` for each `i` in `0..n`, on every core.
+/// `pool.parallel_for(n, f)` on a pool made for the call (its threads start and end with it): `f(i)` for each `i` in `0..n`, on every core.
 ///
 ///     thread.parallel_for(alloc, rows, fn |&image| (y) { shade_row(&image, y) })
 @thread_spawn(scoped, F, f)
 pub fn parallel_for(alloc: Allocator, n: usize, comptime F: fn(usize) void, f: F) void {
-    Pool.init(alloc).parallel_for(n, f)
+    let pool = Pool.init(alloc)
+    let r = pool.parallel_for(n, f)
+    pool.deinit()
+    r
 }
 
-/// `Pool.init(alloc).for_each(xs, f)`: `f(&x)` for each element, on every core.
+/// `pool.for_each(xs, f)` on a pool made for the call (its threads start and end with it): `f(&x)` for each element, on every core.
 @thread_spawn(scoped, F, f)
 pub fn par_for_each(
     comptime T: type,
@@ -1093,10 +1198,13 @@ pub fn par_for_each(
     comptime F: fn(&T) void,
     f: F,
 ) void {
-    Pool.init(alloc).for_each(xs, f)
+    let pool = Pool.init(alloc)
+    let r = pool.for_each(xs, f)
+    pool.deinit()
+    r
 }
 
-/// `Pool.init(alloc).for_each_mut(xs, f)`: `f(&mut x)` for each element, on every core.
+/// `pool.for_each_mut(xs, f)` on a pool made for the call (its threads start and end with it): `f(&mut x)` for each element, on every core.
 @thread_spawn(scoped, F, f)
 pub fn par_for_each_mut(
     comptime T: type,
@@ -1105,10 +1213,13 @@ pub fn par_for_each_mut(
     comptime F: fn(&mut T) void,
     f: F,
 ) void {
-    Pool.init(alloc).for_each_mut(xs, f)
+    let pool = Pool.init(alloc)
+    let r = pool.for_each_mut(xs, f)
+    pool.deinit()
+    r
 }
 
-/// `Pool.init(alloc).chunks(xs, size, f)`: `f(chunk)` for each `size`-element chunk, on every core.
+/// `pool.chunks(xs, size, f)` on a pool made for the call (its threads start and end with it): `f(chunk)` for each `size`-element chunk, on every core.
 @thread_spawn(scoped, F, f)
 pub fn par_chunks(
     comptime T: type,
@@ -1118,10 +1229,13 @@ pub fn par_chunks(
     comptime F: fn([]T) void,
     f: F,
 ) void {
-    Pool.init(alloc).chunks(xs, size, f)
+    let pool = Pool.init(alloc)
+    let r = pool.chunks(xs, size, f)
+    pool.deinit()
+    r
 }
 
-/// `Pool.init(alloc).chunks_mut(xs, size, f)`: `f(chunk)` for each disjoint writable `size`-element chunk, on
+/// `pool.chunks_mut(xs, size, f)` on a pool made for the call (its threads start and end with it): `f(chunk)` for each disjoint writable `size`-element chunk, on
 /// every core.
 ///
 ///     thread.par_chunks_mut(alloc, pixels.as_mut_slice(), width, fn (row) { blur(row) })
@@ -1134,10 +1248,13 @@ pub fn par_chunks_mut(
     comptime F: fn([]mut T) void,
     f: F,
 ) void {
-    Pool.init(alloc).chunks_mut(xs, size, f)
+    let pool = Pool.init(alloc)
+    let r = pool.chunks_mut(xs, size, f)
+    pool.deinit()
+    r
 }
 
-/// `Pool.init(alloc).for_each_entry_mut(m, f)`: `f(&key, &mut value)` for each entry of `m`, on every core.
+/// `pool.for_each_entry_mut(m, f)` on a pool made for the call (its threads start and end with it): `f(&key, &mut value)` for each entry of `m`, on every core.
 ///
 ///     thread.par_for_each_entry_mut(alloc, &mut scores, fn (_, v) { *v *= 2 })
 @thread_spawn(scoped, F, f)
@@ -1149,10 +1266,13 @@ pub fn par_for_each_entry_mut(
     comptime F: fn(&K, &mut V) void,
     f: F,
 ) void {
-    Pool.init(alloc).for_each_entry_mut(m, f)
+    let pool = Pool.init(alloc)
+    let r = pool.for_each_entry_mut(m, f)
+    pool.deinit()
+    r
 }
 
-/// `Pool.init(alloc).map(xs, f)`: the list of `f(&x)` for each element, in order, computed on every core.
+/// `pool.map(xs, f)` on a pool made for the call (its threads start and end with it): the list of `f(&x)` for each element, in order, computed on every core.
 ///
 ///     let heights = thread.par_map(alloc, columns.as_slice(), fn (c) { c.height() })?
 @thread_spawn(scoped, F, f)
@@ -1163,7 +1283,10 @@ pub fn par_map(
     comptime F: fn(&T) _,
     f: F,
 ) AllocError!List(F.result) {
-    Pool.init(alloc).map(xs, f)
+    let pool = Pool.init(alloc)
+    let r = pool.map(xs, f)
+    pool.deinit()
+    r
 }
 
 // -- tests -------------------------------------------------------------------------
@@ -1202,9 +1325,11 @@ test "Pool.parallel_for: each index once, on several threads" {
         if seen.push(Atomic(u32).init(0)) is Err(_) { break }
     }
     let counts = seen.as_slice()
-    Pool.init_threads(heap.page(), 4).parallel_for(n, fn |&counts| (i) {
-            if counts.get(i) is Some(c) { _ = c.fetch_add(1, .Relaxed) }
-        })
+    let pool = Pool.init_threads(heap.page(), 4)
+    pool.parallel_for(n, fn |&counts| (i) {
+        if counts.get(i) is Some(c) { _ = c.fetch_add(1, .Relaxed) }
+    })
+    pool.deinit()
     var once: usize = 0
     let rest = for c in seen.drain() { if c.into_inner() == 1 { once +%= 1 } }
     rest.free_empty()
@@ -1212,7 +1337,7 @@ test "Pool.parallel_for: each index once, on several threads" {
 }
 
 test "Pool: for_each, for_each_mut, chunks and map" {
-    let pool = Pool.init_threads(heap.page(), 3)
+    defer let pool = Pool.init_threads(heap.page(), 3)
     defer var xs = List(u64).init(heap.page())
     for i in 0u64..100 { xs.push(i + 1)? }
     defer let total = Atomic(u64).init(0)
@@ -1241,28 +1366,92 @@ test "Pool: an idle thread steals the units of a blocked one" {
     let n: usize = 32
     let others: usize = 31
     let done = Atomic(usize).init(0)
-    Pool.init_threads(heap.page(), 2).parallel_for(n, fn |&done, others| (i) {
-            if i == 0 {
-                while done.load(.Acquire) < others { yield_now() }
-            } else {
-                _ = done.fetch_add(1, .AcqRel)
-            }
-        })
+    let pool = Pool.init_threads(heap.page(), 2)
+    pool.parallel_for(n, fn |&done, others| (i) {
+        if i == 0 {
+            while done.load(.Acquire) < others { yield_now() }
+        } else {
+            _ = done.fetch_add(1, .AcqRel)
+        }
+    })
+    pool.deinit()
     testing.expect(done.into_inner() == others)?
 }
 
 test "Pool: one thread, empty input, clamped size" {
-    testing.expect(Pool.init_threads(heap.page(), 0).threads == 1)?
-    testing.expect(Pool.init_threads(heap.page(), 100000).threads == MAX_POOL_THREADS)?
-    testing.expect(Pool.init(heap.page()).threads == available_parallelism())?
+    testing.expect(clamp_threads(0) == 1 and clamp_threads(100000) == MAX_POOL_THREADS)?
+    defer let all = Pool.init(heap.page())
+    testing.expect(all.threads == available_parallelism())?
+    defer let one = Pool.init_threads(heap.page(), 1)
+    testing.expect(one.threads == 1 and one.threads_started() == 0)?
     var calls: u32 = 0
     let count = Atomic(u32).init(0)
-    Pool
-        .init_threads(heap.page(), 1)
-        .parallel_for(5, fn |&count| (i) { _ = count.fetch_add(1, .Relaxed) })
+    one.parallel_for(5, fn |&count| (i) { _ = count.fetch_add(1, .Relaxed) })
     parallel_for(heap.page(), 0, fn |&count| (i) { _ = count.fetch_add(100, .Relaxed) })
     testing.expect(count.into_inner() == 5 and calls == 0)?
     defer let none = List(u8).init(heap.page())
     defer let empty = par_map(heap.page(), none.as_slice(), fn (x) { *x })?
     testing.expect(empty.len() == 0)?
+}
+
+test "Pool.scope: tasks on the parked workers give the serial results" {
+    defer let pool = Pool.init_threads(heap.page(), 4)
+    var out: [64]u64 = [0] ** 64
+    pool.scope(fn |&mut out| (s) {
+        for x in &mut out { s.spawn(fn |x| () { *x = 7 }) }
+    })
+    var serial: u64 = 0
+    for x in out { serial +%= x }
+    testing.expect(serial == 64 * 7)?
+    // A task spawns more into its own scope, and opens a scope of its own.
+    defer let total = Atomic(u64).init(0)
+    pool.scope(fn |&total| (s) {
+        for _ in 0..4 {
+            s.spawn(fn |s, &total| () {
+                s.spawn(fn |&total| () { _ = total.fetch_add(1, .Relaxed) })
+                scope(heap.page(), fn |&total| (inner) {
+                    inner.spawn(fn |&total| () { _ = total.fetch_add(10, .Relaxed) })
+                })
+            })
+        }
+    })
+    testing.expect(total.load(.Relaxed) == 44)?
+}
+
+test "Pool.scope: cancel reaches the tasks; try_scope returns the first error" {
+    defer let pool = Pool.init_threads(heap.page(), 3)
+    defer let seen = Atomic(u32).init(0)
+    pool.scope(fn |&seen| (s) {
+        s.cancel()
+        let stop = s.cancel_signal()
+        for _ in 0..3 {
+            s.spawn(fn |stop, &seen| () {
+                if stop.is_cancelled() { _ = seen.fetch_add(1, .Relaxed) }
+            })
+        }
+    })
+    testing.expect(seen.load(.Relaxed) == 3)?
+    let r = pool.try_scope(Refused, fn (s) {
+        for i in 0u32..4 { s.spawn(fn |i| () { _ = refuse_two(i)? }) }
+    })
+    testing.expect(r is Err(Refused.Two))?
+}
+
+const Refused = enum { Two }
+
+// `i`, or `Err(Refused.Two)` for 2.
+fn refuse_two(i: u32) Refused!u32 { if i == 2 { Err(Refused.Two) } else { Ok(i) } }
+
+test "Pool: 1000 scopes of 4 tasks start no thread after init" {
+    let idle = Pool.init_threads(heap.page(), 2)
+    idle.deinit()  // never used: its workers are parked
+    defer let pool = Pool.init_threads(heap.page(), 4)
+    testing.expect(pool.threads_started() == 3)?
+    defer let runs = Atomic(u64).init(0)
+    for _ in 0..1000 {
+        pool.scope(fn |&runs| (s) {
+            for _ in 0..4 { s.spawn(fn |&runs| () { _ = runs.fetch_add(1, .Relaxed) }) }
+        })
+    }
+    testing.expect(runs.load(.Relaxed) == 4000 and pool.threads_started() == 3)?
 }
