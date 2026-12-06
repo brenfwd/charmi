@@ -1,0 +1,637 @@
+// image.geometry: channel and sample-type conversions, bilinear sampling, backward-map remapping (dense and mesh),
+// perspective warps and resizing.
+//
+// Coordinates are in pixels with pixel centres at whole numbers: (0, 0) is the centre of the top-left pixel.
+
+import core
+import core.Image
+import core.ImageError
+import core.View
+import std.math
+import std.math.float
+import std.mem.Allocator
+import std.testing
+
+/// What a sample outside the image reads.
+pub const Edge = enum {
+    /// The nearest edge pixel.
+    Clamp,
+    /// The image mirrored about its edge pixels (`dcb|abcd|cba`).
+    Reflect,
+    /// The image repeated (`abcd|abcd|abcd`).
+    Wrap,
+    /// Zero (black, transparent).
+    Zero,
+}
+
+/// A point in pixel coordinates.
+pub const Point = struct {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Coordinates beyond this many pixels are clamped before rounding, so no integer step can overflow.
+const FAR: f32 = 1.0e9
+
+/// The index along a side of `n` pixels that `i` reads under `edge`; `None` for `Zero` outside.
+fn edge_index(i: i64, n: u16, edge: Edge) ?usize {
+    if n == 0 { return None }
+    let len = n as i64
+    if i >= 0 and i < len { return usize.try_from(i) }
+    let j = match edge {
+        Edge.Zero => return None,
+        Edge.Clamp => if i < 0 { 0 } else { len - 1 },
+        Edge.Wrap => {
+            let r = i.checked_rem(len) ?? 0
+            if r < 0 { r +% len } else { r }
+        },
+        Edge.Reflect => {
+            if len == 1 {
+                0
+            } else {
+                let period = 2 * len - 2
+                var r = i.checked_rem(period) ?? 0
+                if r < 0 { r = r +% period }
+                if r >= len { period -% r } else { r }
+            }
+        },
+    }
+    usize.try_from(j)
+}
+
+/// `v` rounded down to an integer, clamped to +-FAR (NaN is 0).
+fn floor_i64(v: f32) i64 {
+    if not (v > -FAR) { return if v < 0.0 { -1000000000 } else { 0 } }
+    if v > FAR { return 1000000000 }
+    i64.try_from(float.floor_f32(v) as f64) ?? 0
+}
+
+/// The fractional part of `v` (in [0, 1)).
+fn frac(v: f32) f32 { v - float.floor_f32(v) }
+
+/// Channel `c` of the pixel at integer position (`x`, `y`) under `edge`, as an `f32`.
+fn texel(comptime T: type, src: &View(T), x: i64, y: i64, c: usize, edge: Edge) f32 {
+    comptime assert_free(T)
+    let xi = edge_index(x, src.width, edge) ?? return 0.0
+    let yi = edge_index(y, src.height, edge) ?? return 0.0
+    match src.get(xi, yi, c) {
+        Some(v) => core.to_f32(T, v),
+        None => 0.0,
+    }
+}
+
+/// Channel `c` of `src` at (`x`, `y`) by bilinear interpolation, reading outside the image under `edge`.
+pub fn sample(comptime T: type, src: View(T), x: f32, y: f32, c: usize, edge: Edge) f32 {
+    comptime assert_free(T)
+    let x0 = floor_i64(x)
+    let y0 = floor_i64(y)
+    let fx = frac(x)
+    let fy = frac(y)
+    let corners = [
+        texel(T, &src, x0, y0, c, edge),
+        texel(T, &src, x0 +% 1, y0, c, edge),
+        texel(T, &src, x0, y0 +% 1, c, edge),
+        texel(T, &src, x0 +% 1, y0 +% 1, c, edge),
+    ]
+    lerp4(corners, fx, fy)
+}
+
+/// Writes every channel of `src` sampled at (`x`, `y`) into the pixel `dst` (its first `channels` elements).
+fn sample_into(
+    comptime T: type,
+    src: &View(T),
+    x: f32,
+    y: f32,
+    edge: Edge,
+    dst: []mut T,
+    at: usize,
+) void {
+    comptime assert_free(T)
+    for c in 0..(src.channels as usize) {
+        let k = at +% c
+        if k < dst.len { dst[k] = core.from_f32(T, sample(T, *src, x, y, c, edge)) }
+    }
+}
+
+/// The image whose pixel (x, y) is `src` sampled at (`map_x`(x, y), `map_y`(x, y)): a backward map, one-channel
+/// `f32` maps of the output's size.
+pub fn remap(
+    comptime T: type,
+    alloc: Allocator,
+    src: View(T),
+    map_x: View(f32),
+    map_y: View(f32),
+    edge: Edge,
+) ImageError!Image(T) {
+    comptime assert_free(T)
+    if map_x.channels != 1 or map_y.channels != 1 { return Err(ImageError.BadChannels) }
+    if map_x.width != map_y.width or map_x.height != map_y.height {
+        return Err(ImageError.SizeMismatch)
+    }
+    var out = Image(T).init(alloc, map_x.width, map_x.height, src.channels)?
+    let ch = src.channels as usize
+    for y in 0..(map_x.height as usize) {
+        let mx = map_x.row(y)
+        let my = map_y.row(y)
+        let dst = out.row_mut(y)
+        for x in 0..mx.len {
+            if x < my.len { sample_into(T, &src, mx[x], my[x], edge, dst, x *% ch) }
+        }
+    }
+    Ok(out)
+}
+
+/// A coarse grid of source points for `remap_mesh`: `points[row * cols + col]`, rows top to bottom.  Node (col,
+/// row) belongs to the output point (col * (width - 1) / (cols - 1), row * (height - 1) / (rows - 1)).
+pub const Mesh = struct {
+    pub cols: u16,
+    pub rows: u16,
+    pub points: []Point,
+
+    const Self = @This()
+
+    /// Node (`col`, `row`), clamped into the grid.
+    fn node(self: &Self, col: i64, row: i64) Point {
+        let xi = edge_index(col, self.cols, Edge.Clamp) ?? 0
+        let yi = edge_index(row, self.rows, Edge.Clamp) ?? 0
+        let i = yi *% (self.cols as usize) +% xi
+        if i < self.points.len { self.points[i] } else { Point { x: 0.0, y: 0.0 } }
+    }
+}
+
+/// The source point the mesh gives to grid position (`gx`, `gy`) (fractional), by bilinear interpolation.
+fn mesh_point(mesh: &Mesh, gx: f32, gy: f32) Point {
+    let x0 = floor_i64(gx)
+    let y0 = floor_i64(gy)
+    let a = mesh.node(x0, y0)
+    let b = mesh.node(x0 +% 1, y0)
+    let c = mesh.node(x0, y0 +% 1)
+    let d = mesh.node(x0 +% 1, y0 +% 1)
+    let fx = frac(gx)
+    let fy = frac(gy)
+    let xs = [a.x, b.x, c.x, d.x]
+    let ys = [a.y, b.y, c.y, d.y]
+    Point { x: lerp4(xs, fx, fy), y: lerp4(ys, fx, fy) }
+}
+
+/// Bilinear interpolation between corners `v` (top left, top right, bottom left, bottom right).
+fn lerp4(v: [4]f32, fx: f32, fy: f32) f32 {
+    let top = v[0] + (v[1] - v[0]) * fx
+    let bottom = v[2] + (v[3] - v[2]) * fx
+    top + (bottom - top) * fy
+}
+
+/// A `width` x `height` image sampled from `src` through a coarse backward mesh: each output pixel's source point
+/// is interpolated bilinearly between the four nearest mesh nodes (the dense map of `remap`, never stored).
+/// `SizeMismatch` unless the mesh has at least 2 x 2 nodes and `cols * rows` points.
+pub fn remap_mesh(
+    comptime T: type,
+    alloc: Allocator,
+    src: View(T),
+    mesh: Mesh,
+    width: u16,
+    height: u16,
+    edge: Edge,
+) ImageError!Image(T) {
+    comptime assert_free(T)
+    if mesh.cols < 2 or
+        mesh.rows < 2 or
+        mesh.points.len != (mesh.cols as usize) * (mesh.rows as usize) {
+        return Err(ImageError.SizeMismatch)
+    }
+    var out = Image(T).init(alloc, width, height, src.channels)?
+    let ch = src.channels as usize
+    let sx = if width > 1 { ((mesh.cols -% 1) as f32) / ((width -% 1) as f32) } else { 0.0 }
+    let sy = if height > 1 { ((mesh.rows -% 1) as f32) / ((height -% 1) as f32) } else { 0.0 }
+    for y in 0..height {
+        let dst = out.row_mut(y as usize)
+        for x in 0..width {
+            let p = mesh_point(&mesh, (x as f32) * sx, (y as f32) * sy)
+            sample_into(T, &src, p.x, p.y, edge, dst, (x as usize) * ch)
+        }
+    }
+    Ok(out)
+}
+
+/// A 3 x 3 homography, row-major `m`: (x, y) maps to ((m0 x + m1 y + m2) / w, (m3 x + m4 y + m5) / w) with
+/// w = m6 x + m7 y + m8.
+pub const Homography = struct {
+    pub m: [9]f32,
+
+    const Self = @This()
+
+    /// The identity.
+    pub const IDENTITY: Homography = Homography { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+
+    /// `p` mapped; `None` where w is 0 (the point goes to infinity).
+    pub fn apply(self: &Self, p: Point) ?Point {
+        let h = self.m
+        let w = h[6] * p.x + h[7] * p.y + h[8]
+        if w == 0.0 { return None }
+        Some(Point {
+            x: (h[0] * p.x + h[1] * p.y + h[2]) / w,
+            y: (h[3] * p.x + h[4] * p.y + h[5]) / w
+        })
+    }
+
+    /// The product `self * b`: `b` applied first, then `self`.
+    pub fn then_after(self: &Self, b: Homography) Homography {
+        var out: [9]f32 = [0.0] ** 9
+        for r in 0..(3 as usize) {
+            for c in 0..(3 as usize) {
+                var s: f32 = 0.0
+                for k in 0..(3 as usize) { s += self.m[r * 3 + k] * b.m[k * 3 + c] }
+                out[r * 3 + c] = s
+            }
+        }
+        Homography { m: out }
+    }
+
+    /// The inverse, or `None` if the matrix is singular.
+    pub fn invert(self: &Self) ?Homography {
+        let h = self.m
+        let c0 = h[4] * h[8] - h[5] * h[7]
+        let c1 = h[5] * h[6] - h[3] * h[8]
+        let c2 = h[3] * h[7] - h[4] * h[6]
+        let det = h[0] * c0 + h[1] * c1 + h[2] * c2
+        if not (float.abs_f32(det) > 1.0e-20) { return None }
+        let d = 1.0 / det
+        Some(Homography {
+            m: [
+                c0 * d,
+                (h[2] * h[7] - h[1] * h[8]) * d,
+                (h[1] * h[5] - h[2] * h[4]) * d,
+                c1 * d,
+                (h[0] * h[8] - h[2] * h[6]) * d,
+                (h[2] * h[3] - h[0] * h[5]) * d,
+                c2 * d,
+                (h[1] * h[6] - h[0] * h[7]) * d,
+                (h[0] * h[4] - h[1] * h[3]) * d,
+            ],
+        })
+    }
+
+    /// The homography that maps each `from[i]` to `to[i]` (four pairs, no three points collinear), or `None` when
+    /// the points are degenerate.  For a page scan, `from` is the page's corners in the photo and `to` the
+    /// corners of the output rectangle.
+    pub fn from_points(from: [4]Point, to: [4]Point) ?Homography {
+        // Hartley normalization keeps the f32 solve well conditioned for coordinates in the thousands.
+        let nf = normalizer(from)?
+        let nt = normalizer(to)?
+        var a: [72]f32 = [0.0] ** 72  // 8 rows of [h0..h7 | rhs]
+        for i in 0..from.len {
+            let p = nf.apply(from[i])?
+            let q = nt.apply(to[i])?
+            let r = i * 18
+            let row_u = [p.x, p.y, 1.0, 0.0, 0.0, 0.0, -p.x * q.x, -p.y * q.x, q.x]
+            let row_v = [0.0, 0.0, 0.0, p.x, p.y, 1.0, -p.x * q.y, -p.y * q.y, q.y]
+            for k in 0..row_u.len {
+                if r + k < a.len { a[r + k] = row_u[k] }
+                if r + 9 + k < a.len { a[r + 9 + k] = row_v[k] }
+            }
+        }
+        let h = solve8(&mut a)?
+        let hn = Homography { m: [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1.0] }
+        let back = nt.invert()?
+        Some(back.then_after(hn.then_after(nf)))
+    }
+}
+
+/// The similarity that moves `pts`' centroid to the origin and their mean distance from it to sqrt(2).
+fn normalizer(pts: [4]Point) ?Homography {
+    var cx: f32 = 0.0
+    var cy: f32 = 0.0
+    for i in 0..pts.len {
+        cx += pts[i].x
+        cy += pts[i].y
+    }
+    cx = cx / 4.0
+    cy = cy / 4.0
+    var dist: f32 = 0.0
+    for i in 0..pts.len {
+        let dx = pts[i].x - cx
+        let dy = pts[i].y - cy
+        dist += float.sqrt_f32(dx * dx + dy * dy)
+    }
+    if not (dist > 0.0) { return None }
+    let s = 1.41421356 * 4.0 / dist
+    Some(Homography { m: [s, 0.0, -s * cx, 0.0, s, -s * cy, 0.0, 0.0, 1.0] })
+}
+
+/// Solves the 8 x 8 system held as rows of 9 (`[coefficients | rhs]`) in `a` by Gauss-Jordan elimination with
+/// partial pivoting; `None` when it is singular.
+fn solve8(a: &mut [72]f32) ?[8]f32 {
+    const N: usize = 8
+    const W: usize = 9
+    for col in 0..N {
+        var best = col
+        for r in col..N {
+            if float.abs_f32(a[r * W + col]) > float.abs_f32(a[best * W + col]) { best = r }
+        }
+        let pivot = a[best * W + col]
+        if not (float.abs_f32(pivot) > 1.0e-12) { return None }
+        for k in 0..W {
+            let t = a[col * W + k]
+            a[col * W + k] = a[best * W + k]
+            a[best * W + k] = t
+        }
+        for r in 0..N {
+            if r != col {
+                let f = a[r * W + col] / pivot
+                for k in 0..W { a[r * W + k] = a[r * W + k] - f * a[col * W + k] }
+            }
+        }
+    }
+    var x: [8]f32 = [0.0] ** 8
+    for i in 0..N { x[i] = a[i * W + 8] / a[i * W + i] }
+    Some(x)
+}
+
+/// A `width` x `height` image whose pixel p is `src` at `invert(h)`(p): `h` maps source points to output
+/// points (as `perspective_from_points` gives it).  `BadSize` when `h` is singular.
+pub fn warp_perspective(
+    comptime T: type,
+    alloc: Allocator,
+    src: View(T),
+    h: Homography,
+    width: u16,
+    height: u16,
+    edge: Edge,
+) ImageError!Image(T) {
+    comptime assert_free(T)
+    let back = h.invert() ?? return Err(ImageError.BadSize)
+    var out = Image(T).init(alloc, width, height, src.channels)?
+    let ch = src.channels as usize
+    for y in 0..height {
+        let dst = out.row_mut(y as usize)
+        for x in 0..width {
+            let at = (x as usize) * ch
+            match back.apply(Point { x: x as f32, y: y as f32 }) {
+                Some(p) => sample_into(T, &src, p.x, p.y, edge, dst, at),
+                None => {},
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How `resize` computes a pixel.
+pub const Interp = enum {
+    /// Bilinear interpolation at the pixel's centre: smooth, for enlarging or small reductions.
+    Bilinear,
+    /// The mean over the source area the pixel covers: no aliasing when shrinking.
+    Area,
+}
+
+/// `src` scaled to `width` x `height`.
+pub fn resize(
+    comptime T: type,
+    alloc: Allocator,
+    src: View(T),
+    width: u16,
+    height: u16,
+    interp: Interp,
+) ImageError!Image(T) {
+    comptime assert_free(T)
+    var out = Image(T).init(alloc, width, height, src.channels)?
+    let ch = src.channels as usize
+    let sx = (src.width as f32) / (width as f32)
+    let sy = (src.height as f32) / (height as f32)
+    for y in 0..height {
+        let dst = out.row_mut(y as usize)
+        for x in 0..width {
+            let at = (x as usize) * ch
+            match interp {
+                Interp.Bilinear => {
+                    let fx = ((x as f32) + 0.5) * sx - 0.5
+                    let fy = ((y as f32) + 0.5) * sy - 0.5
+                    sample_into(T, &src, fx, fy, Edge.Clamp, dst, at)
+                },
+                Interp.Area => {
+                    for c in 0..ch {
+                        let v = area_mean(T, &src, (x as f32) * sx, (y as f32) * sy, sx, sy, c)
+                        let k = at +% c
+                        if k < dst.len { dst[k] = core.from_f32(T, v) }
+                    }
+                },
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The mean of channel `c` over the source box [x0, x0 + w) x [y0, y0 + h), pixels weighted by their overlap.
+fn area_mean(comptime T: type, src: &View(T), x0: f32, y0: f32, w: f32, h: f32, c: usize) f32 {
+    comptime assert_free(T)
+    let x1 = x0 + w
+    let y1 = y0 + h
+    var sum: f32 = 0.0
+    var total: f32 = 0.0
+    // Whole-pixel cells walked as floats (exact below 2^24), each made an index only to read it.
+    var fy = float.floor_f32(y0)
+    while fy < y1 {
+        let wy = float.minimum_f32(fy + 1.0, y1) - float.maximum_f32(fy, y0)
+        var fx = float.floor_f32(x0)
+        while fx < x1 {
+            let wx = float.minimum_f32(fx + 1.0, x1) - float.maximum_f32(fx, x0)
+            let wgt = wx * wy
+            if wgt > 0.0 {
+                sum += wgt * texel(T, src, floor_i64(fx), floor_i64(fy), c, Edge.Clamp)
+                total += wgt
+            }
+            fx += 1.0
+        }
+        fy += 1.0
+    }
+    if total > 0.0 { sum / total } else { 0.0 }
+}
+
+/// The luminance image of `src` (BT.601 weights for RGB and RGBA, alpha ignored); a copy when it is gray.
+pub fn to_gray(comptime T: type, alloc: Allocator, src: View(T)) ImageError!Image(T) {
+    comptime assert_free(T)
+    if src.channels == core.GRAY { return src.to_image(alloc) }
+    var out = Image(T).init(alloc, src.width, src.height, core.GRAY)?
+    let ch = src.channels as usize
+    for y in 0..(src.height as usize) {
+        let s = src.row(y)
+        let dst = out.row_mut(y)
+        for x in 0..dst.len {
+            let i = x *% ch
+            let gi = i +% 1
+            let bi = i +% 2
+            if i < s.len and gi < s.len and bi < s.len {
+                let r = core.to_f32(T, s[i])
+                let g = core.to_f32(T, s[gi])
+                let b = core.to_f32(T, s[bi])
+                dst[x] = core.from_f32(T, 0.299 * r + 0.587 * g + 0.114 * b)
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The RGB image of `src`: gray repeated in each channel, RGBA without its alpha, RGB copied.
+pub fn to_rgb(comptime T: type, alloc: Allocator, src: View(T)) ImageError!Image(T) {
+    comptime assert_free(T)
+    var out = Image(T).init(alloc, src.width, src.height, core.RGB)?
+    let ch = src.channels as usize
+    for y in 0..(src.height as usize) {
+        let s = src.row(y)
+        let dst = out.row_mut(y)
+        for x in 0..(src.width as usize) {
+            for c in 0..(3 as usize) {
+                let from = if ch == 1 { x } else { x *% ch +% c }
+                let to = x * 3 + c
+                if from < s.len and to < dst.len { dst[to] = s[from] }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `src` as `f32` samples: 0..255 scaled to 0.0..1.0.
+pub fn to_float(alloc: Allocator, src: View(u8)) ImageError!Image(f32) {
+    var out = Image(f32).init(alloc, src.width, src.height, src.channels)?
+    for y in 0..(src.height as usize) {
+        let s = src.row(y)
+        let dst = out.row_mut(y)
+        for i in 0..math.min(usize, s.len, dst.len) {
+            if i < s.len and i < dst.len { dst[i] = (s[i] as f32) / 255.0 }
+        }
+    }
+    Ok(out)
+}
+
+/// `src` as `u8` samples: 0.0..1.0 scaled to 0..255, rounded and clamped.
+pub fn to_bytes(alloc: Allocator, src: View(f32)) ImageError!Image(u8) {
+    var out = Image(u8).init(alloc, src.width, src.height, src.channels)?
+    for y in 0..(src.height as usize) {
+        let s = src.row(y)
+        let dst = out.row_mut(y)
+        for i in 0..math.min(usize, s.len, dst.len) {
+            if i < s.len and i < dst.len { dst[i] = core.clamp_u8(s[i] * 255.0) }
+        }
+    }
+    Ok(out)
+}
+
+fn near(a: f32, b: f32) bool { float.abs_f32(a - b) < 0.001 }
+
+/// A 4 x 4 gray ramp: pixel (x, y) is 10 x + 40 y.
+fn ramp(alloc: Allocator) ImageError!Image(u8) {
+    var im = Image(u8).init(alloc, 4, 4, core.GRAY)?
+    for y in 0..(4 as u8) {
+        for x in 0..(4 as u8) { let _ = im.set(x as usize, y as usize, 0, 10 * x + 40 * y) }
+    }
+    Ok(im)
+}
+
+test "bilinear sample and edges" (alloc: Allocator) {
+    var im = ramp(alloc)?
+    defer im.deinit()
+    let v = im.view()
+    testing.expect(near(sample(u8, v, 1.5, 2.25, 0, Edge.Clamp), 15.0 + 90.0))?
+    testing.expect(near(sample(u8, v, -3.0, 0.0, 0, Edge.Clamp), 0.0))?
+    testing.expect(near(sample(u8, v, -1.0, 0.0, 0, Edge.Reflect), 10.0))?
+    testing.expect(near(sample(u8, v, 4.0, 0.0, 0, Edge.Wrap), 0.0))?
+    testing.expect(
+        near(sample(u8, v, 4.0, 0.0, 0, Edge.Zero), 0.0) and
+            near(sample(u8, v, 3.5, 0.0, 0, Edge.Zero), 15.0),
+    )?
+}
+
+test "remap and remap_mesh shift by one pixel" (alloc: Allocator) {
+    var im = ramp(alloc)?
+    defer im.deinit()
+    var mx = Image(f32).init(alloc, 3, 2, core.GRAY)?
+    defer mx.deinit()
+    var my = Image(f32).init(alloc, 3, 2, core.GRAY)?
+    defer my.deinit()
+    for y in 0..(2 as u8) {
+        for x in 0..(3 as u8) {
+            let _ = mx.set(x as usize, y as usize, 0, (x + 1) as f32)
+            let _ = my.set(x as usize, y as usize, 0, y as f32)
+        }
+    }
+    var out = remap(u8, alloc, im.view(), mx.view(), my.view(), Edge.Clamp)?
+    defer out.deinit()
+    testing.expect(out.data() == [10u8, 20, 30, 50, 60, 70])?
+    let pts = [
+        Point { x: 1.0, y: 0.0 },
+        Point { x: 3.0, y: 0.0 },
+        Point { x: 1.0, y: 1.0 },
+        Point { x: 3.0, y: 1.0 },
+    ]
+    var m = remap_mesh(
+        u8,
+        alloc,
+        im.view(),
+        Mesh { cols: 2, rows: 2, points: &pts },
+        3,
+        2,
+        Edge.Clamp,
+    )?
+    defer m.deinit()
+    testing.expect(m.data() == out.data())?
+}
+
+test "perspective from points, invert and warp" (alloc: Allocator) {
+    let from = [
+        Point { x: 0.0, y: 0.0 },
+        Point { x: 3.0, y: 0.0 },
+        Point { x: 3.0, y: 3.0 },
+        Point { x: 0.0, y: 3.0 },
+    ]
+    let to = [
+        Point { x: 1.0, y: 2.0 },
+        Point { x: 7.0, y: 2.5 },
+        Point { x: 6.0, y: 9.0 },
+        Point { x: 0.5, y: 8.0 },
+    ]
+    let h = testing.expect_some(Homography, Homography.from_points(from, to))?
+    for i in 0..from.len {
+        let p = testing.expect_some(Point, h.apply(from[i]))?
+        testing.expect(near(p.x, to[i].x) and near(p.y, to[i].y))?
+    }
+    let back = testing.expect_some(Homography, h.invert())?
+    let q = testing.expect_some(Point, back.apply(to[2]))?
+    testing.expect(near(q.x, 3.0) and near(q.y, 3.0))?
+    // A pure translation by (-1, -1): output (x, y) reads source (x + 1, y + 1).
+    var im = ramp(alloc)?
+    defer im.deinit()
+    let shift = Homography { m: [1.0, 0.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0] }
+    var w = warp_perspective(u8, alloc, im.view(), shift, 2, 2, Edge.Zero)?
+    defer w.deinit()
+    testing.expect(w.data() == [50u8, 60, 90, 100])?
+}
+
+test "resize bilinear and area" (alloc: Allocator) {
+    var im = ramp(alloc)?
+    defer im.deinit()
+    var half = resize(u8, alloc, im.view(), 2, 2, Interp.Area)?
+    defer half.deinit()
+    testing.expect(half.data() == [25u8, 45, 105, 125])?
+    var bl = resize(u8, alloc, im.view(), 2, 2, Interp.Bilinear)?
+    defer bl.deinit()
+    testing.expect(bl.data() == half.data())?
+    var same = resize(u8, alloc, im.view(), 4, 4, Interp.Bilinear)?
+    defer same.deinit()
+    testing.expect(same.data() == im.data())?
+}
+
+test "gray, rgb, float and byte conversions" (alloc: Allocator) {
+    var rgb = Image(u8).from_slice(alloc, 2, 1, core.RGB, &[255u8, 0, 0, 10, 20, 30])?
+    defer rgb.deinit()
+    var g = to_gray(u8, alloc, rgb.view())?
+    defer g.deinit()
+    testing.expect(g.data() == [76u8, 18])?
+    var back = to_rgb(u8, alloc, g.view())?
+    defer back.deinit()
+    testing.expect(back.data() == [76u8, 76, 76, 18, 18, 18])?
+    var f = to_float(alloc, rgb.view())?
+    defer f.deinit()
+    testing.expect(near(f.at(0, 0, 0), 1.0) and near(f.at(1, 0, 1), 20.0 / 255.0))?
+    var b = to_bytes(alloc, f.view())?
+    defer b.deinit()
+    testing.expect(b.data() == rgb.data())?
+}
