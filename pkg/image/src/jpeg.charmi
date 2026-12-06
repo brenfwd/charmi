@@ -5,6 +5,7 @@
 // `Unsupported`.  EXIF orientation is applied by `codec.decode`, not here.
 
 import codec.DecodeError
+import codec.DecodeOptions
 import core
 import core.Image
 import core.View
@@ -32,16 +33,26 @@ const Handle = linear struct {
 
 /// Decodes the JPEG `bytes` to gray or RGB `u8` pixels.
 pub fn decode_jpeg(alloc: Allocator, bytes: []u8) DecodeError!Image(u8) {
+    decode_jpeg_with(alloc, bytes, DecodeOptions {})
+}
+
+/// Decodes the JPEG `bytes` to `u8` pixels, gray and / or scaled down by TurboJPEG's DCT scaling as `options`
+/// ask (`codec.DecodeOptions`; its minimum size is of the pixels as stored here, before any EXIF turn).
+pub fn decode_jpeg_with(alloc: Allocator, bytes: []u8, options: DecodeOptions) DecodeError!Image(
+    u8,
+) {
     if bytes.len < 4 { return Err(DecodeError.Truncated) }
     // SAFETY: tjInitDecompress takes no arguments; a null result is an allocation failure.
     let raw = unsafe { tj.tjInitDecompress() } ?? return Err(DecodeError.OutOfMemory)
     let handle = Handle { h: raw }
-    let r = decode_with(alloc, handle.h, bytes)
+    let r = decode_with(alloc, handle.h, bytes, options)
     handle.deinit()
     r
 }
 
-fn decode_with(alloc: Allocator, h: *mut u8, bytes: []u8) DecodeError!Image(u8) {
+fn decode_with(alloc: Allocator, h: *mut u8, bytes: []u8, options: DecodeOptions) DecodeError!Image(
+    u8,
+) {
     var w: i32 = 0
     var ht: i32 = 0
     var subsamp: i32 = 0
@@ -63,9 +74,12 @@ fn decode_with(alloc: Allocator, h: *mut u8, bytes: []u8) DecodeError!Image(u8) 
     if colorspace == c_int(tj.TJCS_CMYK) or colorspace == c_int(tj.TJCS_YCCK) {
         return Err(DecodeError.Unsupported)
     }
-    let width = u16.try_from(w) ?? return Err(DecodeError.Unsupported)
-    let height = u16.try_from(ht) ?? return Err(DecodeError.Unsupported)
-    let gray = colorspace == c_int(tj.TJCS_GRAY)
+    let eighths = scale_eighths(w, ht, options)
+    let sw = scaled(w, eighths)
+    let sh = scaled(ht, eighths)
+    let width = u16.try_from(sw) ?? return Err(DecodeError.Unsupported)
+    let height = u16.try_from(sh) ?? return Err(DecodeError.Unsupported)
+    let gray = options.gray or colorspace == c_int(tj.TJCS_GRAY)
     let channels = if gray { core.GRAY } else { core.RGB }
     let format = if gray { tj.TJPF_GRAY } else { tj.TJPF_RGB }
     var out = match Image(u8).init(alloc, width, height, channels) {
@@ -74,9 +88,19 @@ fn decode_with(alloc: Allocator, h: *mut u8, bytes: []u8) DecodeError!Image(u8) 
     }
     let dst = out.data_mut()
     // SAFETY: `dst` holds width * height * channels bytes, exactly what TurboJPEG writes for this format with a
-    // tight pitch (0); `bytes` holds `len` bytes.
+    // tight pitch (0) at the scale whose size is `sw` x `sh` (one it supports); `bytes` holds `len` bytes.
     let drc = unsafe {
-        tj.tjDecompress2(h, bytes.ptr, len, dst.ptr, w, 0, ht, format, tj.TJFLAG_ACCURATEDCT as i32)
+        tj.tjDecompress2(
+            h,
+            bytes.ptr,
+            len,
+            dst.ptr,
+            sw,
+            0,
+            sh,
+            format,
+            tj.TJFLAG_ACCURATEDCT as i32,
+        )
     }
     // A warning (a truncated or slightly corrupt file) still leaves a usable image, as in every viewer.
     // SAFETY: `h` is a live handle.
@@ -85,6 +109,22 @@ fn decode_with(alloc: Allocator, h: *mut u8, bytes: []u8) DecodeError!Image(u8) 
         return Err(DecodeError.BadData)
     }
     Ok(out)
+}
+
+/// A side of `side` pixels decoded at `eighths` / 8 (TurboJPEG's TJSCALED: rounded up).
+fn scaled(side: i32, eighths: i32) i32 { (side *% eighths +% 7) / 8 }
+
+/// The smallest scale in eighths (1 to 8, all of which TurboJPEG decodes) that keeps a `w` x `h` image at
+/// least `options.min_width` x `options.min_height`; 8 (full size) when neither is set.
+pub fn scale_eighths(w: i32, h: i32, options: DecodeOptions) i32 {
+    if options.min_width == 0 and options.min_height == 0 { return 8 }
+    for n in 1..(8 as i32) {
+        if scaled(w, n) >= (options.min_width as i32) and
+            scaled(h, n) >= (options.min_height as i32) {
+            return n
+        }
+    }
+    8
 }
 
 /// JPEG chroma subsampling for `encode_jpeg`.

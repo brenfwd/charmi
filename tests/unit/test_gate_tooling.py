@@ -25,6 +25,7 @@ for _p in (ROOT, os.path.join(ROOT, "tools"), os.path.join(ROOT, "tools", "coord
 import affected  # noqa: E402
 import clean_wave  # noqa: E402
 import preflight  # noqa: E402
+from xcli import common  # noqa: E402
 
 COORD = os.path.join(ROOT, "tools", "coord")
 LIB_SH = os.path.join(COORD, "lib.sh")
@@ -713,6 +714,22 @@ class DevbuildCompilerChoiceTests(DevbuildConcurrencyTests):
         other = commit_file(self.repo, "lane.txt", "evicted lane\n")
         git(self.repo, "checkout", "-q", "master")
         self.assertEqual(self.build_with_dev_from(other), "trunk")
+
+    def test_an_edit_during_the_compile_leaves_the_binary_stale(self) -> None:
+        commit_file(self.repo, "charmc/src/a.charmi", "// v1\n")
+        edited = os.path.join(self.repo, "charmc", "src", "a.charmi")
+        # The fake compiler "edits" the file mid-run, one second after the run's start marker (no sleeps).
+        prev = os.path.join(self.tmp, "editing-charmc")
+        with open(prev, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho built > "$2"\n'
+                    f'echo "// v2" > {edited}\n'
+                    f'touch -d "@$(( $(stat -c %Y "$(dirname "$0")/start") + 1 ))" {edited}\n')
+        os.chmod(prev, 0o755)
+        done = subprocess.run([os.path.join(self.repo, "tools", "coord", "devbuild.sh"), prev], cwd=self.repo,
+                              env=self.env, capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        dev = os.path.join(self.repo, "build", "dev", "charmc")
+        self.assertEqual(common.stale_source(dev, self.repo), edited)
 
     def test_a_dev_compiler_of_an_ancestor_is_reused(self) -> None:
         self.assertEqual(self.build_with_dev_from(git(self.repo, "rev-parse", "HEAD")), "dev")

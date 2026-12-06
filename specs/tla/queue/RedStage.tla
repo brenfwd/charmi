@@ -115,6 +115,10 @@ Done == action \in Terminal /\ UNCHANGED vars
 Next == Step \/ Done
 Spec == Init /\ [][Next]_vars
 
+\* Liveness (the _deep model): settle_red always ends in a terminal action.
+LiveSpec == Spec /\ WF_vars(Step)
+Terminates == <>(action \in Terminal)
+
 -----------------------------------------------------------------------------
 (* Properties: queue_policy's docstring invariants, and the record's.       *)
 

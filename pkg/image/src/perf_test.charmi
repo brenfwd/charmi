@@ -1,0 +1,281 @@
+// Benchmarks of the decode -> gray -> resize pipeline on a generated 960 x 1280 photo-like JPEG
+// (`charmi bench pkg/image`), and the tests that hold the fast paths to the slow ones.
+
+import codec
+import codec.DecodeOptions
+import core
+import core.Image
+import filter
+import geometry
+import geometry.Edge
+import geometry.Interp
+import jpeg
+import std.bench
+import std.collections.List
+import std.math.float
+import std.mem.Allocator
+import std.testing
+
+const W: u16 = 960
+const H: u16 = 1280
+
+/// A smooth colour field with some texture, so the JPEG has realistic entropy.
+fn photo(alloc: Allocator, w: u16, h: u16) !Image(u8) {
+    var im = Image(u8).init(alloc, w, h, core.RGB)?
+    for y in 0..(h as usize) {
+        for x in 0..(w as usize) {
+            let t = ((x *% 7) ^ (y *% 13)) & 31
+            let _ = im.set(x, y, 0, ((x / 4 +% t) & 255).truncate(u8))
+            let _ = im.set(x, y, 1, ((y / 5 +% t) & 255).truncate(u8))
+            let _ = im.set(x, y, 2, (((x +% y) / 9 +% t) & 255).truncate(u8))
+        }
+    }
+    Ok(im)
+}
+
+/// The JPEG (4:2:0, quality 90) of a generated `w` x `h` photo, appended to `out`.
+fn photo_jpeg(alloc: Allocator, w: u16, h: u16, out: &mut List(u8)) !void {
+    var im = photo(alloc, w, h)?
+    defer im.deinit()
+    jpeg.encode_jpeg(im.view(), 90, jpeg.Subsampling.S420, out)?
+}
+
+bench "jpeg decode 960x1280" (alloc: Allocator) {
+    defer var bytes = List(u8).init(alloc)
+    photo_jpeg(alloc, W, H, &mut bytes)?
+    measure {
+        var im = jpeg.decode_jpeg(alloc, bytes.as_slice())?
+        _ = bench.keep(im.at(5, 5, 0))
+        im.deinit()
+    }
+}
+
+bench "jpeg decode 960x1280 to gray" (alloc: Allocator) {
+    defer var bytes = List(u8).init(alloc)
+    photo_jpeg(alloc, W, H, &mut bytes)?
+    measure {
+        var im = jpeg.decode_jpeg_with(alloc, bytes.as_slice(), DecodeOptions { gray: true })?
+        _ = bench.keep(im.at(5, 5, 0))
+        im.deinit()
+    }
+}
+
+bench "pipeline fast: decode gray at 1/4, area resize to 240x320" (alloc: Allocator) {
+    defer var bytes = List(u8).init(alloc)
+    photo_jpeg(alloc, W, H, &mut bytes)?
+    let options = DecodeOptions { gray: true, min_width: 240, min_height: 320 }
+    measure {
+        var g = codec.decode_with(alloc, bytes.as_slice(), options)?
+        defer g.deinit()
+        var r = geometry.resize(u8, alloc, g.view(), 240, 320, Interp.Area)?
+        defer r.deinit()
+        _ = bench.keep(r.at(5, 5, 0))
+    }
+}
+
+bench "to_gray 960x1280" (alloc: Allocator) {
+    var im = photo(alloc, W, H)?
+    defer im.deinit()
+    measure {
+        var g = geometry.to_gray(u8, alloc, im.view())?
+        _ = bench.keep(g.at(5, 5, 0))
+        g.deinit()
+    }
+}
+
+bench "resize area 960x1280 to 240x320" (alloc: Allocator) {
+    var im = photo(alloc, W, H)?
+    defer im.deinit()
+    var g = geometry.to_gray(u8, alloc, im.view())?
+    defer g.deinit()
+    measure {
+        var r = geometry.resize(u8, alloc, g.view(), 240, 320, Interp.Area)?
+        _ = bench.keep(r.at(5, 5, 0))
+        r.deinit()
+    }
+}
+
+bench "resize bilinear 960x1280 to 480x640" (alloc: Allocator) {
+    var im = photo(alloc, W, H)?
+    defer im.deinit()
+    var g = geometry.to_gray(u8, alloc, im.view())?
+    defer g.deinit()
+    measure {
+        var r = geometry.resize(u8, alloc, g.view(), 480, 640, Interp.Bilinear)?
+        _ = bench.keep(r.at(5, 5, 0))
+        r.deinit()
+    }
+}
+
+bench "pipeline decode, gray, area resize to 240x320" (alloc: Allocator) {
+    defer var bytes = List(u8).init(alloc)
+    photo_jpeg(alloc, W, H, &mut bytes)?
+    measure {
+        var im = jpeg.decode_jpeg(alloc, bytes.as_slice())?
+        defer im.deinit()
+        var g = geometry.to_gray(u8, alloc, im.view())?
+        defer g.deinit()
+        var r = geometry.resize(u8, alloc, g.view(), 240, 320, Interp.Area)?
+        defer r.deinit()
+        _ = bench.keep(r.at(5, 5, 0))
+    }
+}
+
+bench "orient 6 960x1280 RGB" (alloc: Allocator) {
+    var im = photo(alloc, W, H)?
+    defer im.deinit()
+    measure {
+        var o = codec.orient(u8, alloc, im.view(), 6)?
+        _ = bench.keep(o.at(5, 5, 0))
+        o.deinit()
+    }
+}
+
+bench "gaussian blur sigma 1.5 gray 960x1280" (alloc: Allocator) {
+    var im = photo(alloc, W, H)?
+    defer im.deinit()
+    var g = geometry.to_gray(u8, alloc, im.view())?
+    defer g.deinit()
+    measure {
+        var b = filter.gaussian_blur(u8, alloc, g.view(), 1.5)?
+        _ = bench.keep(b.at(5, 5, 0))
+        b.deinit()
+    }
+}
+
+/// |a - b|.
+fn absdiff(a: u8, b: u8) u8 { if a > b { a -% b } else { b -% a } }
+
+/// The largest difference between two images' samples, or 255 when their shapes differ.
+fn max_diff(a: &Image(u8), b: &Image(u8)) u8 {
+    if a.width != b.width or a.height != b.height or a.channels != b.channels { return 255 }
+    var worst: u8 = 0
+    let xs = a.data()
+    let ys = b.data()
+    for i in 0..xs.len {
+        if i < ys.len {
+            let d = absdiff(xs[i], ys[i])
+            if d > worst { worst = d }
+        }
+    }
+    worst
+}
+
+test "jpeg gray decode is within three levels of RGB decode and to_gray" (alloc: Allocator) {
+    defer var bytes = List(u8).init(alloc)
+    photo_jpeg(alloc, 64, 48, &mut bytes)?
+    var rgb = jpeg.decode_jpeg(alloc, bytes.as_slice())?
+    defer rgb.deinit()
+    var slow = geometry.to_gray(u8, alloc, rgb.view())?
+    defer slow.deinit()
+    var fast = jpeg.decode_jpeg_with(alloc, bytes.as_slice(), DecodeOptions { gray: true })?
+    defer fast.deinit()
+    // Luma straight from YCbCr skips the RGB rounding and clamping: a few levels apart at most.
+    testing.expect(fast.channels == core.GRAY and max_diff(&fast, &slow) <= 3)?
+}
+
+test "jpeg scaled decode picks the smallest covering scale and matches an area resize" (
+    alloc: Allocator,
+) {
+    defer var bytes = List(u8).init(alloc)
+    photo_jpeg(alloc, 128, 96, &mut bytes)?
+    let options = DecodeOptions { min_width: 30, min_height: 20 }
+    var small = jpeg.decode_jpeg_with(alloc, bytes.as_slice(), options)?
+    defer small.deinit()
+    testing.expect(small.width == 32 and small.height == 24 and small.channels == core.RGB)?
+    var full = jpeg.decode_jpeg(alloc, bytes.as_slice())?
+    defer full.deinit()
+    var shrunk = geometry.resize(u8, alloc, full.view(), 32, 24, Interp.Area)?
+    defer shrunk.deinit()
+    // DCT scaling is a low-pass of its own: close to, not equal to, the area mean.
+    var total: u64 = 0
+    let a = small.data()
+    let b = shrunk.data()
+    for i in 0..a.len {
+        if i < b.len { total +%= absdiff(a[i], b[i]) as u64 }
+    }
+    testing.expect(total <= 6 *% (a.len as u64))?
+    // Asking for more than the image keeps the full size.
+    var same = jpeg.decode_jpeg_with(alloc, bytes.as_slice(), DecodeOptions { min_width: 500 })?
+    defer same.deinit()
+    testing.expect(same.width == 128 and same.height == 96)?
+}
+
+test "decode_with turns the minimum size with the EXIF orientation" (alloc: Allocator) {
+    // Stored 16 x 8 and tagged orientation 6, so upright 8 x 16: half of that is 4 x 8.
+    let options = DecodeOptions { gray: true, min_width: 4, min_height: 8 }
+    var im = codec.decode_with(alloc, @embed_file("testdata/halves_exif6.jpg"), options)?
+    defer im.deinit()
+    testing.expect(im.width == 4 and im.height == 8 and im.channels == core.GRAY)?
+}
+
+test "fast to_gray, resize and blur agree with the per-pixel definitions" (alloc: Allocator) {
+    var im = photo(alloc, 37, 29)?
+    defer im.deinit()
+    let v = im.view()
+    // to_gray: integer luma within one level of the f32 sum.
+    var g = geometry.to_gray(u8, alloc, v)?
+    defer g.deinit()
+    var gf = geometry.to_float(alloc, v)?
+    defer gf.deinit()
+    var gray_f = geometry.to_gray(f32, alloc, gf.view())?
+    defer gray_f.deinit()
+    var gray_b = geometry.to_bytes(alloc, gray_f.view())?
+    defer gray_b.deinit()
+    testing.expect(max_diff(&g, &gray_b) <= 1)?
+    // Bilinear resize: `sample` at each output pixel's centre, bit for bit.
+    var up = geometry.resize(u8, alloc, v, 50, 21, Interp.Bilinear)?
+    defer up.deinit()
+    var ok = true
+    for y in 0..(21 as u16) {
+        for x in 0..(50 as u16) {
+            for c in 0..(3 as usize) {
+                let fx = ((x as f32) + 0.5) * (37.0 / 50.0) - 0.5
+                let fy = ((y as f32) + 0.5) * (29.0 / 21.0) - 0.5
+                let want = core.clamp_u8(geometry.sample(u8, v, fx, fy, c, Edge.Clamp))
+                if up.at(x as usize, y as usize, c) != want { ok = false }
+            }
+        }
+    }
+    testing.expect(ok)?
+    // Area resize (a non-integer ratio): within one level of `area_mean`'s per-pixel sums.
+    var down = geometry.resize(u8, alloc, v, 10, 7, Interp.Area)?
+    defer down.deinit()
+    var area_ok = true
+    for y in 0..(7 as u16) {
+        for x in 0..(10 as u16) {
+            for c in 0..(3 as usize) {
+                let want = core.clamp_u8(area_mean_reference(&v, x, y, 3.7, 29.0 / 7.0, c))
+                let got = down.at(x as usize, y as usize, c)
+                if absdiff(got, want) > 1 { area_ok = false }
+            }
+        }
+    }
+    testing.expect(area_ok)?
+}
+
+/// The area mean of output pixel (`ox`, `oy`) of a resize by `sx` x `sy`, one source pixel at a time.
+fn area_mean_reference(src: &core.View(u8), ox: u16, oy: u16, sx: f32, sy: f32, c: usize) f32 {
+    let x0 = (ox as f32) * sx
+    let y0 = (oy as f32) * sy
+    var sum: f32 = 0.0
+    var total: f32 = 0.0
+    var fy = float.floor_f32(y0)
+    while fy < y0 + sy {
+        let wy = float.minimum_f32(fy + 1.0, y0 + sy) - float.maximum_f32(fy, y0)
+        var fx = float.floor_f32(x0)
+        while fx < x0 + sx {
+            let wx = float.minimum_f32(fx + 1.0, x0 + sx) - float.maximum_f32(fx, x0)
+            let xi = float.minimum_f32(fx, (src.width as f32) - 1.0)
+            let yi = float.minimum_f32(fy, (src.height as f32) - 1.0)
+            let px = src.at(usize.try_from(xi as f64) ?? 0, usize.try_from(yi as f64) ?? 0, c)
+            if wx * wy > 0.0 {
+                sum += wx * wy * (px as f32)
+                total += wx * wy
+            }
+            fx += 1.0
+        }
+        fy += 1.0
+    }
+    sum / total
+}

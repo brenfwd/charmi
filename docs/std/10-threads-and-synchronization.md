@@ -51,6 +51,15 @@
   enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
   `ScopedHandle(R)` keeps those borrows alive until `join`.  Join every
   handle, then `s.close()`.
+* `thread.Pool.init(alloc)` (every core) / `Pool.init_threads(alloc, n)` starts `n - 1` workers once and parks
+  them; `pool.deinit()` joins them (the pool is linear: `defer let pool = ..`).  Its loops (`for_each`,
+  `for_each_mut`, `chunks`, `chunks_mut`, `for_each_entry_mut`, `map`, `parallel_for`) and
+  `pool.scope(fn |..| (s) { s.spawn(..) })` / `pool.try_scope(E, ..)` hand tasks to the parked workers and wait
+  for them, starting no thread: a 20 Hz tick that fans out every phase pays no thread creation.  `s` is a `Group`,
+  so cancellation and borrowing are `thread.scope`'s; a task may spawn into its scope or open a nested one, and a
+  waiting scope runs queued tasks itself.  A `spawn_sized` task bigger than `GROUP_STACK` gets its own thread.
+  `pool.threads_started()` counts the threads the pool created.  The one-call forms (`thread.par_map`, ...) make a
+  pool per call; keep a `Pool` for repeated work.  Protocol: specs/tla/sync/PoolScope.tla.
 * `thread.available_parallelism()` and `thread.yield_now()`.
 * Collections and threads: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue` are `Send` / `Sync` exactly when
   their elements (and keys) are, so a pool task may capture `&m` of a shared map.  Disjoint mutable parts:
