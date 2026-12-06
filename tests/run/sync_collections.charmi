@@ -1,0 +1,102 @@
+// std collections are `Sync` exactly when their elements (and keys) are, and `Send` likewise (decision
+// sync-collections).  A shared `&Map` is read by pool tasks; disjoint `&mut` parts go to pool tasks through
+// `Pool.for_each_entry_mut`, `Pool.chunks_mut` and `List.split_at_mut`.
+// expect-output:
+// Map sync=true, Map(_, Shaky) sync=false send=true, List(Shaky) sync=false, Set sync=true, Deque sync=true
+// shared read: 3 6 0
+// entry_mut sum: 10100
+// chunks_mut: 0 1 2 0 1 2 0 1 2 0
+// split_at_mut: 15 30
+import std.collections.Deque
+import std.collections.List
+import std.collections.Map
+import std.collections.Set
+import std.heap
+import std.io
+import std.thread
+
+/// A cell-like handle whose `&self` methods would write without a lock: never `Sync`.
+const Shaky = @not_sync struct { raw: i32 }
+
+const STACK: usize = 64 * 1024
+
+fn yn(b: bool) []u8 { if b { "true" } else { "false" } }
+
+/// The total of the list under `k`, or 0.
+fn total(m: &Map(i32, List(u16)), k: i32) usize {
+    var t: usize = 0
+    if m.get(&k) is Some(l) { for x in l.as_slice() { t +%= x as usize } }
+    t
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    w.print(
+        "Map sync={}, Map(_, Shaky) sync={} send={}, List(Shaky) sync={}, Set sync={}, Deque sync={}\n",
+        yn(Map(i32, List(u16)).sync),
+        yn(Map(i32, Shaky).sync),
+        yn(Map(i32, Shaky).send),
+        yn(List(Shaky).sync),
+        yn(Set(u32).sync),
+        yn(Deque(u32).sync),
+    )?
+    let alloc = heap.page()
+    let pool = thread.Pool.init_threads(alloc, 4)
+
+    // Parallel read over a shared map of lists: each task borrows `&m`.
+    var m = Map(i32, List(u16)).init(alloc)
+    defer m.deinit()
+    for k in 1..3 {
+        var l = List(u16).init(alloc)
+        for x in 0..(k as u16 +% 1) { if l.push(x +% 1) is Err(_) { break } }
+        if m.insert(k, l)? is Some(old) { old.deinit() }
+    }
+    let keys = [1, 2, 9]
+    defer let sums = pool.map(&keys, fn |&m| (k) { total(&m, *k) })?
+    w.print("shared read:")?
+    for n in sums.as_slice() { w.print(" {}", n)? }
+    w.print("\n")?
+
+    // Parallel mutation of disjoint entries: each value is changed by one task.
+    var scores = Map(u32, u64).init(alloc)
+    defer scores.deinit()
+    for k in 0u32..100 { _ = scores.insert(k, k as u64)? }
+    pool.for_each_entry_mut(&mut scores, fn (k, v) { *v = *v +% (*k as u64) +% 2 })
+    var sum: u64 = 0
+    for (_, v) in scores.iter() { sum +%= *v }
+    w.print("entry_mut sum: {}\n", sum)?
+
+    // Disjoint chunks of a list, each filled by one task.
+    var xs = List(u32).init(alloc)
+    defer xs.deinit()
+    for _ in 0..10 { xs.push(0)? }
+    pool.chunks_mut(xs.as_mut_slice(), 3, fn (c) { for i in 0..c.len { c[i] = i.truncate(u32) } })
+    w.print("chunks_mut:")?
+    for x in xs.as_slice() { w.print(" {}", x)? }
+    w.print("\n")?
+
+    // Two halves changed by two scoped threads at once.
+    var ys = List(u32).init(alloc)
+    defer ys.deinit()
+    for i in 1u32..10 { ys.push(i)? }
+    if ys.split_at_mut(5) is Some((lo, hi)) {
+        let scope = thread.Scope.init(alloc)
+        let left = scope.spawn_or_defer(STACK, fn |lo| () {
+            for i in 0..lo.len { lo[i] = lo[i] *% 1 }
+        })
+        let right = scope.spawn_or_defer(STACK, fn |hi| () {
+            for i in 0..hi.len { hi[i] = hi[i] *% 1 }
+        })
+        left.join()
+        right.join()
+        scope.close()
+    }
+    var a: u32 = 0
+    var b: u32 = 0
+    for i in 0..ys.len() {
+        if ys.get(i) is Some(x) { if i < 5 { a +%= *x } else { b +%= *x } }
+    }
+    w.print("split_at_mut: {} {}\n", a, b)?
+}
