@@ -125,13 +125,30 @@ class TrunkFixerTest(QueueDirTest):
              mock.patch.object(fast_lane, "revert_culprit", lambda *_: True):
             fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
             fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
-        self.assertEqual(self.bug_ids(), ["trunk-red-abc123def"])
+        self.assertEqual(self.bug_ids(), ["mci-red-corpus-ergo-ops"])
         with open(self.bugs, encoding="utf-8") as f:
             self.assertEqual(json.loads(f.read())["lane"], "ergo-ops")
 
     def test_a_sha_that_is_not_a_commit_dispatches_no_fixer(self):
         self.assertEqual(fast_lane.dispatch_trunk_fixer(os.path.dirname(__file__), "1281dafc0" + "0" * 31, "bootstrap", "", ""), "")
         self.assertFalse(os.path.exists(self.bugs))
+
+
+    def test_a_culprit_lane_red_on_two_masters_is_one_bug_and_no_lane_keys_by_sha(self):
+        with mock.patch.object(fast_lane, "landed_by_merge", lambda _w, _m: SimpleNamespace(lane="ergo-ops")), \
+             mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True):
+            self.assertEqual(fast_lane.dispatch_trunk_fixer("wt", "a" * 40, "std corpus", "f" * 40, ""), "mci-red-std-ergo-ops")
+            self.assertEqual(fast_lane.dispatch_trunk_fixer("wt", "b" * 40, "std", "f" * 40, ""), "")
+        with mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True):
+            self.assertEqual(fast_lane.dispatch_trunk_fixer("wt", "c" * 40, "std", "", ""), "trunk-red-ccccccccc")
+        self.assertEqual(self.bug_ids(), ["mci-red-std-ergo-ops", "trunk-red-ccccccccc"])
+
+    def test_a_t2_red_files_one_bug_per_stage_once(self):
+        steps = SimpleNamespace(master_ci_dir=self.top)
+        self.assertTrue(fast_lane.log_t2_verdict("wt", steps, ["a" * 40, "RED", "fmt", "lsp"]))
+        fast_lane.log_t2_verdict("wt", steps, ["b" * 40, "RED", "lsp"])
+        fast_lane.log_t2_verdict("wt", steps, ["c" * 40, "GREEN"])
+        self.assertEqual(self.bug_ids(), ["t2-red-fmt", "t2-red-lsp"])
 
 
 class PrebuildO2Test(QueueDirTest):

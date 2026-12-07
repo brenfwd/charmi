@@ -30,7 +30,7 @@ class DecisionTests(unittest.TestCase):
 
     def seed(self, **kw):
         args = dict(green_sha="g", seed_base="s", trunk_sha="t", descends=True, phaseb_waiting=True, trigger=False,
-                    attempted=[], seed_queued=False, moved_under_seed_paths=False)
+                    attempted=[], seed_queued=False)
         args.update(kw)
         return ap.should_seed(args.pop("green_sha"), args.pop("seed_base"), args.pop("trunk_sha"), **args)
 
@@ -46,7 +46,9 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(self.seed(descends=False), "")
         self.assertEqual(self.seed(attempted=["g"]), "")
         self.assertEqual(self.seed(seed_queued=True), "")
-        self.assertEqual(self.seed(moved_under_seed_paths=True), "")
+
+    def test_seed_is_cut_from_green_even_when_the_trunk_moved_past_it(self):
+        self.assertEqual(self.seed(green_sha="g", trunk_sha="newer"), "phase-B branch waiting")
 
     def test_phaseb_candidates(self):
         branches = {"b-phaseb": "t1", "a-phaseb": "t2", "done-phaseb": "t3", "held-phaseb": "t4", "red-phaseb": "t5"}

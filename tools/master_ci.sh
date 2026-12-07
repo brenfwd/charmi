@@ -24,9 +24,19 @@
 # recorded GREEN at once (`<sha> GREEN` in latest, as a run's; `green-by-gate` and the gate's summary in <sha>.out;
 # the green tag moves) without taking the gate slots, so the next train's gate does not wait ~35 min behind a re-run
 # of what it just passed.  Anything landed another way (a direct push, a train whose master moved after its gate)
-# still gets the full run.  Once a UTC day (full.day) the newest master gets the full run anyway, by-gate or not; it
+# still gets a run.  When the full tier is due (master_ci_plan.py tier) the newest master gets it, by-gate or not; it
 # yields to the train like any run (take_slots), and while it waits newer gated masters are still recorded.
 # `--record-only`: only the by-gate record of the newest master, then exit (tests; a quick verdict by hand).
+#
+# Two tiers of runs (tools/coord/master_ci_plan.py decides which; `tier: fast|full` heads <sha>.out):
+# - fast, on each landed wave: the HEAD build, then the stages the changes since the newest GREEN ancestor affect,
+#   plus the corpus, as shards of `ci.sh --only` (each a MemoryMax=8G scope started only while 8 GiB is available),
+#   each capped at MASTER_CI_FAST_TIMEOUT (1500 s).  Its verdict is T1's `latest`; a RED bisects and reverts.
+# - full, every MASTER_CI_FULL_EVERY seconds (2 h) or when the queue is idle: T1 and T2 below, on the newest master
+#   (a newer one waiting is taken instead: the run starts from `newest`).  A sha whose fast run is done gets its full
+#   run when the cadence is due.
+# The bisect is binary over the first-parent merges (CHARMI_BISECT_STEPS steps cover 2^N waves) and is never given up
+# because master moved: only a queued fix or a GREEN master ends it.
 #
 # Started by the queue runner at once after each push it makes to the trunk (a fast lane, a batch, a revert:
 # `systemctl --user start --no-block charmi-master-ci.service`), and by the user timer charmi-master-ci.timer
@@ -87,8 +97,14 @@ newest() {
     git -C "$R" rev-parse $ORIGIN_TRUNK
 }
 QUEUE=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
-# full_due: no full run has finished this UTC day.
-full_due() { [ "$(cat "$O/full.day" 2>/dev/null)" != "$(date -u +%F)" ]; }
+# The tier planner: beside this script in a checkout, else the main checkout's (an installed copy has no tools/).
+PLAN_PY=$(dirname -- "$VCS_PY")/coord/master_ci_plan.py
+[ -f "$PLAN_PY" ] || PLAN_PY=$R/tools/coord/master_ci_plan.py
+PLAN="python3 -I $PLAN_PY"
+# full_due SHA: the full tier is due on SHA (the 2 h cadence, or an idle queue: master_ci_plan.py tier).
+full_due() { [ "$($PLAN tier "$O" "$1" 2>/dev/null || echo full)" = full ]; }
+# full_of SHA: SHA's verdict is a full run's.
+full_of() { grep -q '^tier: full' "$O/$1.out" 2>/dev/null; }
 # by_gate SHA: SHA's verdict is a by-gate record, not a run.
 by_gate() { grep -q '^green-by-gate' "$O/$1.out" 2>/dev/null; }
 # record_if_gated SHA: when SHA has no verdict and its tree passed a train's full gate, record it GREEN by that gate.
@@ -108,8 +124,8 @@ record_if_gated() {
     echo "$1 GREEN" > "$O/latest"
     echo "master-ci: $1 GREEN by gate (tree $tree)"
 }
-# skip_run SHA: SHA needs no run now: it has its verdict, unless that is by-gate and the daily full run is due.
-skip_run() { [ -e "$O/$1.out" ] && ! { full_due && by_gate "$1"; }; }
+# skip_run SHA: SHA needs no run now: it has its verdict, unless that is not a full run's and the full tier is due.
+skip_run() { [ -e "$O/$1.out" ] && { full_of "$1" || ! full_due "$1"; }; }
 
 sha=$(newest) || { echo "master-ci: git fetch failed"; exit 1; }
 record_if_gated "$sha"
@@ -194,9 +210,15 @@ take_slots() {
         sleep 30
         waited=$((waited + 30))
         [ -n "$2" ] || continue
-        SLOT_NOTE=$(superseded "$2"); [ $? -eq 1 ] || return 1
+        # a newer master (rc 2) does not end the wait: its run would abort this bisect and no RED would name a culprit
+        SLOT_NOTE=$(superseded "$2"); [ $? -ne 0 ] || return 1
         SLOT_NOTE=""
-        [ "$waited" -lt "$SLOT_WAIT_MAX" ] || { SLOT_NOTE="no idle queue after $waited s"; return 1; }
+        # a queue that never idles: the bisect goes ahead at its low weights, on free memory, without the slots
+        if [ "$waited" -ge "$SLOT_WAIT_MAX" ]; then
+            SLOT_NOTE="no idle queue after $waited s: bisecting without the slots"
+            mem_wait
+            return 0
+        fi
     done
 }
 release_slots() { flock -u 6 2>/dev/null; flock -u 9 2>/dev/null; return 0; }
@@ -234,20 +256,21 @@ superseded() {
     echo "newer master $(echo "$next" | cut -c1-9): running it first"
     return 2
 }
-# bisect_stop SHA: prints why the bisect of SHA should end and returns 0, or returns 1: superseded, but a newer master
-# defers it at most MASTER_CI_DEFER_MAX times in a row (`deferred`) so a master that moves every hour cannot prevent
-# every bisect.
-BISECT_DEFER_MAX=${MASTER_CI_DEFER_MAX:-2}
+# bisect_stop SHA: prints why the bisect of SHA should end and returns 0, or returns 1.  Only a queued fix or a GREEN
+# master ends it: a newer master never does (master moves every ~20 min and a full tier takes 80+, so deferring to it
+# aborted 10 of 11 bisects, 2026-12-07; the newer master runs once this bisect has named its culprit).
 bisect_stop() {
-    reason=$(superseded "$1"); rc=$?
-    case $rc in
-        0) echo "stopped: $reason"; return 0 ;;
-        2) n=$(cat "$O/deferred" 2>/dev/null || echo 0)
-           [ "$n" -lt "$BISECT_DEFER_MAX" ] || return 1
-           echo $((n + 1)) > "$O/deferred"
-           echo "stopped: $reason"; return 0 ;;
-    esac
-    return 1
+    reason=$(superseded "$1") || return 1
+    echo "stopped: $reason"
+}
+# mem_wait: until MemAvailable is 8 GiB or more (one MemoryMax=8G scope fits), at most MASTER_CI_MEM_WAIT seconds.
+mem_wait() {
+    mw=0
+    while ! $PLAN mem-ok && [ "$mw" -lt "${MASTER_CI_MEM_WAIT:-3600}" ]; do
+        sleep 30
+        mw=$((mw + 30))
+    done
+    $PLAN mem-ok
 }
 
 trap 'rm -f "$O/running" "$O/waiting"' EXIT
@@ -397,22 +420,29 @@ bisect_check() {
     return 0
 }
 
-# bisect_walk TOP STAGES BS: TOP is known to fail; walks the first-parent commits between `green` (GOOD) and TOP,
-# newest first, to the first failing one after a passing one: culprit.  steps and the cap are shared; `stopped`
-# is set when bisect_stop ended the walk.
+# bisect_walk TOP STAGES BS: TOP is known to fail and GOOD to pass; a binary search over the first-parent commits
+# (one merge per lane or wave) between them narrows that to the first failing one: culprit.  steps and the cap are
+# shared; `stopped` is set when bisect_stop or the cap ended the search before it named one commit (no culprit then:
+# a revert needs the exact one).
 bisect_walk() {
     culprit=$1
-    for c in $(git -C "$R" rev-list --first-parent "$good..$1" | tail -n +2); do
-        [ "$steps" -ge "$STEPS" ] && { bisect_note="stopped after $STEPS steps"; break; }
+    w_stages=$2
+    w_bs=$3
+    pass=$good
+    while :; do
+        # shellcheck disable=SC2046
+        set -- $(git -C "$R" rev-list --reverse --first-parent "$pass..$culprit")
+        [ $# -ge 2 ] || break  # culprit is the only commit after a passing one
+        [ "$steps" -ge "$STEPS" ] && { bisect_note="stopped after $STEPS steps"; stopped=1; break; }
+        eval "c=\${$(( $# / 2 ))}"  # the middle of the untested commits, the failing top excluded
         [ "$steps" -eq 0 ] || yield_between_steps
         if reason=$(bisect_stop "$sha"); then bisect_note=$reason; stopped=1; break; fi
         steps=$((steps + 1))
-        bisect_check "$c" "$2" "$3" "$O/$sha.bisect-$c.log"
+        bisect_check "$c" "$w_stages" "$w_bs" "$O/$sha.bisect-$c.log"
         rc=$?
         echo "bisect: $c $([ $rc = 0 ] && echo passes || echo fails)"
         [ "$rc" -ne 2 ] || { stopped=1; break; }
-        [ "$rc" -eq 0 ] && break
-        culprit=$c
+        if [ "$rc" -eq 0 ]; then pass=$c; else culprit=$c; fi
     done
 }
 
@@ -494,6 +524,49 @@ perf_retry() {
     return 1
 }
 
+# green_ancestor FILE...: the newest commit the master-ci FILEs name (fast-green, t1-green) that is an ancestor of
+# $sha, else the `green` tag.
+green_ancestor() {
+    for name in "$@"; do
+        g=$(git -C "$R" rev-parse -q --verify "$(cat "$O/$name" 2>/dev/null)^{commit}") || continue
+        [ "$g" != "$sha" ] && git -C "$R" merge-base --is-ancestor "$g" "$sha" && { echo "$g"; return 0; }
+    done
+    git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}"
+}
+
+# fast_run BASE: the fast tier's shards (master_ci_plan.py shards: the corpus, then the stages the changes since BASE
+# affect), each in its own MemoryMax=8G scope, started only while 8 GiB is available (mem_wait), side by side as
+# memory allows.  Prints the judge's parts (`ci:RC:LOG:STAGES`); a shard that never found the memory is a timeout
+# (INFRA: the machine, not the code).
+MASTER_CI_FAST_TIMEOUT=${MASTER_CI_FAST_TIMEOUT:-1500}
+fast_run() {
+    stages=$(python3 -I tools/affected.py ${1:+--base "$1"} --head "$sha" 2>/dev/null)
+    n=0
+    pids=""
+    for shard in $($PLAN shards $stages); do
+        n=$((n + 1))
+        log=$O/$sha.fast-$n.log
+        echo "$shard" > "$O/$sha.fast-$n.stages"
+        if mem_wait; then
+            # shellcheck disable=SC2086
+            ( $SCOPE timeout "$MASTER_CI_FAST_TIMEOUT" ./ci.sh --no-preflight "--only=$shard" > "$log" 2>&1
+              echo $? > "$log.rc" ) &
+            pids="$pids $!"
+            sleep 20  # the shard's scope takes its memory before the next shard's check reads MemAvailable
+        else
+            echo "==== ci.sh: UNFINISHED $shard (stopped: never 8 GiB available)" > "$log"
+            echo 124 > "$log.rc"
+        fi
+    done
+    # shellcheck disable=SC2086
+    wait $pids
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        i=$((i + 1))
+        echo "ci:$(cat "$O/$sha.fast-$i.log.rc"):$O/$sha.fast-$i.log:$(cat "$O/$sha.fast-$i.stages")"
+    done
+}
+
 t0=$(date +%s)
 checkout "$sha"
 c=$?
@@ -504,8 +577,16 @@ again_if_late "HEAD build" "$c" checkout_again; c=$?
 # the tiers as this tree defines them (after the checkout: the worktree held the previous master until now)
 T1_STAGES=$($VERDICT tiers | sed -n 's/^t1 //p')
 T2_STAGES=$($VERDICT tiers | sed -n 's/^t2 //p')
+TIER=full
+full_due "$sha" || TIER=fast
+echo "master-ci: $sha $TIER tier"
 if [ "$c" -ne 0 ]; then
     line=$($VERDICT judge "$sha" --record "build:$c:$O/$sha.build.log")
+elif [ "$TIER" = fast ]; then
+    fast_base=$(green_ancestor fast-green t1-green)
+    # shellcheck disable=SC2046
+    line=$($VERDICT judge "$sha" --record $(fast_run "$fast_base"))
+    for f in "$O/$sha".fast-*.log; do sed -n '/^ci.sh stage/,/^$/p' "$f"; done > "$O/$sha.main.log" 2>/dev/null
 else
     # The vendored libraries first (ci.sh does it too; here once, before its two concurrent runs).
     # shellcheck disable=SC2086
@@ -545,7 +626,8 @@ release_slots
 verdict=$(echo "$line" | cut -d' ' -f2)
 fail=""
 [ "$verdict" != RED ] || fail=$(echo "$line" | cut -d' ' -f3-)
-date -u +%F > "$O/full.day"
+# the full tier's cadence starts again from this run (master_ci_plan.py tier)
+[ "$TIER" != full ] || echo "$sha" > "$O/full.stamp"
 # A RED verdict is `latest` at once, not after the bisect (hours): queue_waiting's age and `./x st` see it.  Not
 # <sha>.out: skip_run keys on that, and a bisect that is killed must run again.
 [ -z "$fail" ] || { echo "$sha RED $fail" > "$O/latest"; echo "master-ci: $sha RED $fail: verdict written"; }
@@ -557,14 +639,15 @@ ci_note=""
 if [ "$verdict" = INFRA ]; then
     bisect_note="out of time twice (load $(cut -d' ' -f1 /proc/loadavg)): the machine, not the code; no bisect"
 elif [ "$verdict" = GREEN ]; then
-    echo "$sha" > "$O/t1-green"
+    # a fast GREEN covers the corpus and what changed: a fast bisect may start there, a full one may not
+    echo "$sha" > "$O/fast-green"
+    [ "$TIER" != full ] || echo "$sha" > "$O/t1-green"
 else
     # The bisect: the commits after the last T1 GREEN (else the `green` tag) on master's first-parent line, newest
     # first.  The failing corpus tests are read now, while the worktree is at $sha.
     bisect_items=$($VERDICT items "$sha" corpus | tr '\n' ' ')
     vcs -C "$R" fetch origin "+refs/tags/green:refs/tags/green" 2>/dev/null
-    good=$(git -C "$R" rev-parse -q --verify "$(cat "$O/t1-green" 2>/dev/null)^{commit}" \
-        || git -C "$R" rev-parse -q --verify "refs/tags/green^{commit}")
+    if [ "$TIER" = fast ]; then good=$(green_ancestor fast-green t1-green); else good=$(green_ancestor t1-green); fi
     case " $fail " in *" ci.sh("*) ci_note="ci.sh died before its table (see $sha.main.log)" ;; esac
     ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g; s/ interp-audit / /g; s/ ci\.sh([^ ]*) / /g' \
         | xargs)
@@ -617,7 +700,6 @@ else
         done
         # a stopped bisect names no culprit: the range is not narrowed (a revert needs one)
         [ -z "$stopped" ] || culprit=""
-        [ -n "$stopped" ] || rm -f "$O/deferred"
         release_slots
         cl=$O/$sha.main.log
         [ "$culprit" = "$sha" ] || cl=$O/$sha.bisect-$culprit.log
@@ -634,6 +716,7 @@ else
 fi
 {
     echo "master-ci $sha, $(( $(date +%s) - t0 )) s, finished $(date -u +%FT%TZ)"
+    echo "tier: $TIER"
     sed -n '/^ci.sh stage/,$p' "$O/$sha.main.log" 2>/dev/null
     grep -E '^(bootstrap|stage[23]|bootstrap_corpus)' "$O/$sha.bs.log" 2>/dev/null | tail -8
     grep -E '^irhash|IR keys' "$O/$sha.main.log" 2>/dev/null | tail -2
@@ -647,7 +730,7 @@ echo "$line" > "$O/latest"
 echo "$line"
 
 # T2, after a T1 GREEN.  `green` (checkpoint tags, seed refreshes) and the VS Code artifact need both tiers GREEN.
-if [ "$verdict" = GREEN ] && t2_due; then
+if [ "$verdict" = GREEN ] && [ "$TIER" = full ] && t2_due; then
     echo "$sha T2 $(date -u +%FT%TZ)" > "$O/running"
     t2_run "$CHARMI_CI_JOBS"
     a2=$?
@@ -674,7 +757,7 @@ if [ "$verdict" = GREEN ] && t2_due; then
     } >> "$O/$sha.out"
     echo "$line2" > "$O/latest-t2"
     echo "T2 $line2"
-elif [ "$verdict" = GREEN ]; then
+elif [ "$verdict" = GREEN ] && [ "$TIER" = full ]; then
     echo "T2 skipped: a newer master waits for its T1" >> "$O/$sha.out"
 fi
 # a master that landed during this run (the push's `systemctl start` was a no-op while it ran) gets its run now
