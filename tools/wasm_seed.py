@@ -9,8 +9,8 @@ uploads a new one and bumps the entry).
     uv run python tools/wasm_seed.py --twice   # build twice; the two must be identical
 
 The seed is charmc/src/main_wasm.charmi built for wasm32-wasi by HEAD's charmc
-(tests/compiler.py, or $CHARMC) with FLAGS below, linked by the pinned WASI SDK
-(tools/wasi_sdk.py).  It has no LLVM: the LLVM calls left in the program
+(tests/compiler.py, or $CHARMC) with FLAGS below, linked in process by charmc's
+lld.WASM against LLVM-libc for wasm32 (tools/llvm_libc_wasm_build.py).  It has no LLVM: the LLVM calls left in the program
 (backend, debug info) become traps at the link (`--unresolved-symbols=ignore-all`),
 and the seed's one job, `--emit-llvm-raw=PATH --stop-after=irbuild`, reaches none
 of them.  The build is deterministic: the same tree, the same charmc and the
@@ -37,7 +37,6 @@ MANIFEST = os.path.join(ROOT, "bootstrap", "charmc.wasm.txt")
 # is heap: compiling charmc takes about 2.4 GiB, so 3.5 GiB is enough.
 FLAGS = ["build", "src/main_wasm.charmi", "--target", "wasm32-wasi", "-O2", "--main-stack", "448M",
          "--stdlib", "../std", "--link-arg=-Wl,--unresolved-symbols=ignore-all"]
-SDK_VERSION = "34.0"
 SEED_DEP = "seed"  # its entry in third_party/deps.toml
 
 
@@ -63,11 +62,11 @@ def source_tree_hash() -> str:
 
 
 def build(out: str, cc: str = "") -> None:
-    # CHARMI_NO_CACHE: the seed never depends on what charmc's build cache holds.  The build-tool caches (the WASI
-    # SDK, the vendored libraries in the LLVM-libc cache) stay the caller's, as tests/unit pins them.
+    # CHARMI_NO_CACHE: the seed never depends on what charmc's build cache holds.  The build-tool caches
+    # (the vendored libraries and LLVM-libc for wasm32) stay the caller's, as tests/unit pins them.
     env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "TMPDIR": tempfile.gettempdir(),
            "LC_ALL": "C", "TZ": "UTC", "CHARMI_NO_CACHE": "1"}
-    for k in ("CHARMI_WASI_SDK", "CHARMI_LLVM_LIBC_CACHE", "XDG_CACHE_HOME"):
+    for k in ("CHARMI_LLVM_LIBC_CACHE", "XDG_CACHE_HOME"):
         if k in os.environ:
             env[k] = os.environ[k]
     r = subprocess.run([compiler(cc)] + FLAGS + ["-o", out], cwd=os.path.join(ROOT, "charmc"), env=env)
@@ -212,8 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         with open(MANIFEST, "w", encoding="utf-8") as f:
             f.write("# bootstrap/charmc.wasm.gz: charmc for wasm32-wasi, the wasm seed (docs/bootstrap.md\n"
                     "# \"The wasm seed\").  Built by `uv run python tools/wasm_seed.py` from\n"
-                    "# `commit` (`tree` = charmc/ + std/ source hash) with that commit's charmc and wasi-sdk "
-                    + SDK_VERSION + "; reproduce it with\n"
+                    "# `commit` (`tree` = charmc/ + std/ source hash) with that commit's charmc and LLVM-libc wasm32; reproduce it with\n"
                     "# `git checkout COMMIT && uv run python tools/wasm_seed.py --check`.\n"
                     f"commit {commit}\n"
                     f"tree {tree}\n"

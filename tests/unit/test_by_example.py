@@ -157,8 +157,8 @@ class ByExample(unittest.TestCase):
                 consoles = list(CONSOLE.finditer(page))
                 self.assertTrue(consoles, f"{name}.md has no ```console block")
                 for out in consoles:
-                    if WASM_TARGET in out.group(1) and test_wasm.sdk() is None:
-                        self.skipTest("no WASI SDK (install it with `uv run python tools/wasi_sdk.py`)")
+                    if WASM_TARGET in out.group(1) and test_wasm.wasm_libc() is None:
+                        self.skipTest("no LLVM-libc for wasm32 (build with `uv run --group libcbuild python tools/deps.py build llvm-libc-wasm`)")
                     proc = run_page(name, out.group(1))
                     self.assertEqual(proc.returncode, 0, f"{name}: exit {proc.returncode}\n{proc.stderr}")
                     self.assertEqual(proc.stdout, out.group(2), f"{name}: output of `{out.group(1)}` differs from the page")

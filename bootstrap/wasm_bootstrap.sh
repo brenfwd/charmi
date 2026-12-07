@@ -265,7 +265,7 @@ if [ -z "$from_tree" ] && [ -n "$use_cache" ] && [ "$stop" != 0 ]; then
 fi
 
 # -- stage 0: the seed writes charmc as LLVM IR -----------------------------------
-# Every path is absolute and under a preopened directory: wasi-libc resolves
+# Every path is absolute and under a preopened directory: WASI resolves
 # "/" and "." alike, so the longer preopens ROOT and OUT are what make the
 # absolute paths work (in both runtimes).
 # stage0: the seed compiles $src's charmc; its status is the seed's.

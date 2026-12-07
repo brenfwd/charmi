@@ -28,7 +28,7 @@ One entry per target and recipe where the LLVM-libc entries are (``staticlink.ca
         lib/lib<lib>.a  include/<headers>  VERSION  COMPLETE
 
 * ``--arch A`` (x86_64, aarch64) builds against the LLVM-libc of A (``--libc DIR`` names another), for static
-  links; ``--arch wasm32`` with the pinned wasi-sdk; ``all`` is every target of ``targets`` this host builds.
+  links; ``--arch wasm32`` against LLVM-libc for wasm32; ``all`` is every target of ``targets`` this host builds.
 * ``--host`` (the default) builds with the system compiler and C library, for dynamic links on the host.
 
 ``bind`` writes the raw bindings ``std/<std>.charmi`` with ``charmc bindgen`` over ``headers`` (the module doc
@@ -56,8 +56,8 @@ import deps  # noqa: E402  (the pins live in third_party/deps.toml)
 import _common  # noqa: E402
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: clang, ar, libc recipe)
+import llvm_libc_wasm_build  # noqa: E402
 import staticlink  # noqa: E402
-import wasi_sdk  # noqa: E402
 import awslc_noescape  # noqa: E402  (marks the `noescape` parameters)
 import dep_patches  # noqa: E402  (`patches`)
 
@@ -65,7 +65,7 @@ BUILD_KIND = "c-sources"
 HOOK_KIND = "cmake-runtimes"   # a derived entry's `hook` script builds it
 HOST = "host"
 WASM32 = "wasm32"
-WASM32_TRIPLE = "wasm32-wasip1"
+WASM32_TRIPLE = "wasm32-unknown-wasip1"
 OS_TARGETS = ("linux", "macos", WASM32)
 BASE_FLAGS = ("-O2", "-fPIC")
 
@@ -223,18 +223,19 @@ def entry_name(lib: Lib, target: str, rhash: str) -> str:
     return lib.name + "-" + lib.version + "-" + target + "-" + rhash
 
 
-def wasm32_sdk() -> str:
-    """The installed pinned wasi-sdk (tools/wasi_sdk.py), or a stop naming the command that installs it."""
-    sdk = wasi_sdk.sdk_dir(wasi_sdk.cache_dir())
-    if not wasi_sdk.installed(sdk):
-        die("no wasi-sdk " + wasi_sdk.VERSION + " in " + sdk + "; install it with `uv run python tools/wasi_sdk.py`")
-    return sdk
+def wasm32_libc(explicit: str = "") -> str:
+    """The installed LLVM-libc for wasm32 (tools/llvm_libc_wasm_build.py), or a stop naming the build command."""
+    d = explicit or llvm_libc_wasm_build.find_wasm_libc()
+    why = llvm_libc_wasm_build.check_entry(d) if d else "not built"
+    if why != "":
+        die("no LLVM-libc for wasm32 (" + why + "); build it with `uv run --group libcbuild python tools/deps.py build llvm-libc-wasm`")
+    return d
 
 
 def recipe_of(lib: Lib, target: str, libc_dir: str) -> tuple[str, str, str]:
     """(the clang, the libc recipe, the recipe hash) of ``target``'s entry."""
-    clang = os.path.join(wasm32_sdk(), "bin", "clang") if target == WASM32 else ob.find_clang()
-    lrecipe = {HOST: "system", WASM32: wasi_sdk.TAG}.get(target) or ob.libc_recipe(libc_dir)
+    clang = ob.find_clang()
+    lrecipe = "system" if target == HOST else ob.libc_recipe(libc_dir)
     return clang, lrecipe, recipe_hash(lib, target, lrecipe, ob.clang_version_line(clang))
 
 
@@ -247,10 +248,10 @@ def entry_path(name: str, target: str, cache: str, libc_dir: str) -> str:
 def target_flags(target: str, clang: str, libc_dir: str) -> list[str]:
     if target == HOST:
         return []
-    if target == WASM32:
-        return ["--target=" + WASM32_TRIPLE]
-    return ["--target=" + ob.TRIPLE[target], "-nostdinc", "-isystem" + os.path.join(ob.clang_resource_dir(clang), "include"),
-            "-isystem" + os.path.join(libc_dir, "include")]
+    triple = WASM32_TRIPLE if target == WASM32 else ob.TRIPLE[target]
+    extra = ["-mbulk-memory"] if target == WASM32 else []
+    return ["--target=" + triple, "-nostdinc", "-isystem" + os.path.join(ob.clang_resource_dir(clang), "include"),
+            "-isystem" + os.path.join(libc_dir, "include")] + extra
 
 
 def source_files(lib: Lib, src: str) -> list[str]:
@@ -265,7 +266,7 @@ def source_files(lib: Lib, src: str) -> list[str]:
 
 
 def archiver(target: str) -> str:
-    return os.path.join(wasm32_sdk(), "bin", "llvm-ar") if target == WASM32 else ob.find_tools().ar
+    return llvm_libc_wasm_build.find_archiver("llvm-ar") if target == WASM32 else ob.find_tools().ar
 
 
 def build(name: str, target: str, cache: str, libc_dir: str) -> str:
@@ -407,7 +408,7 @@ def stamp(cache: str) -> int:
             continue
         try:
             if target not in versions:
-                clang = os.path.join(wasm32_sdk(), "bin", "clang") if target == WASM32 else ob.find_clang()
+                clang = ob.find_clang()
                 versions[target] = ob.clang_version_line(clang)
             want = recipe_hash(lib, target, recorded_libc(path), versions[target])
         except (SystemExit, OSError):
@@ -469,7 +470,12 @@ def main(argv: list[str]) -> int:
     for t in chosen:
         if not lib.builds_for(t):
             die(f"[{lib.name}] does not build for {t} (its targets: {', '.join(lib.targets)})")
-        libc_dir = "" if t in (HOST, WASM32) else libc_of(t, libc)
+        if t == HOST:
+            libc_dir = ""
+        elif t == WASM32:
+            libc_dir = wasm32_libc(libc)
+        else:
+            libc_dir = libc_of(t, libc)
         sys.stdout.write(build(lib.name, t, cache_root(cache), libc_dir) + "\n")
     return 0
 

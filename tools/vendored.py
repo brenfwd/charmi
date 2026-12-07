@@ -13,8 +13,8 @@ host can build.  A target is one of charmc's supported (arch, OS) pairs (tools/t
   libunwind: tools/libcxx_build.py) and the `c-sources` libraries of `targets` "linux" against it, for static links (every Linux build is static:
   there are no Linux ``host`` entries);
 * ``aarch64-macos``: the ``host`` entries of aws-lc and the "macos" `c-sources` libraries, built on a Mac only (macOS has no static libc);
-* ``wasm32-wasi``: the pinned wasi-sdk (tools/wasi_sdk.py) and aws-lc for wasm32 (libcrypto) and the "wasm32" `c-sources`
-  libraries (SQLite has no wasm32 entry yet).
+* ``wasm32-wasi``: LLVM-libc for wasm32 (tools/llvm_libc_wasm_build.py), aws-lc for wasm32 (libcrypto), and the
+  "wasm32" `c-sources` libraries (SQLite has no wasm32 entry yet).
 
 ``all`` is every target this host can build: Linux builds both Linux targets (LLVM-libc cross-builds) and wasm32; a
 Mac builds its own target and wasm32.  Every builder is cached and idempotent, so a built target costs a few
@@ -44,7 +44,6 @@ import llvm_libc_overlay_build  # noqa: E402
 import llvm_libc_wasm_build  # noqa: E402
 import staticlink  # noqa: E402
 import targets  # noqa: E402
-import wasi_sdk  # noqa: E402
 
 TARGETS: tuple[str, ...] = tuple(arch + "-" + os_name for arch, os_name in targets.SUPPORTED)
 WASM_TARGET = "wasm32-wasi"
@@ -100,16 +99,30 @@ def libc_entry(arch: str) -> tuple[str, str]:
     return ("", bad) if bad else (entry, "")
 
 
+def wasm_libc_entry() -> tuple[str, str]:
+    try:
+        entry = llvm_libc_wasm_build.entry_path(llvm_libc_wasm_build.cache_root())
+    except SystemExit as e:
+        return "", str(e)
+    found, why = complete(entry)
+    if found == "":
+        return found, why
+    bad = llvm_libc_wasm_build.check_entry(entry)
+    return ("", bad) if bad else (entry, "")
+
+
 def built_against_libc(entry_path: Callable[[str, str, str], str], arch: str, cache: str) -> tuple[str, str]:
-    """The entry of a library built against ``arch``'s pinned LLVM-libc (``libc_entry``, which ``run_tool`` hands
-    the builders), or against the system's (``host``) or the wasi-sdk's (``wasm32``)."""
+    """The entry of a library built against ``arch``'s pinned LLVM-libc (``libc_entry`` or ``wasm_libc_entry``),
+    or against the system's (``host``)."""
     libc_dir = ""
-    if arch not in (HOST, awslc_build.WASM32):
+    if arch == awslc_build.WASM32:
+        libc_dir, _ = wasm_libc_entry()
+        if libc_dir == "":
+            return "", "needs LLVM-libc wasm32 first"
+    elif arch != HOST:
         libc_dir, _ = libc_entry(arch)
         if libc_dir == "":
             return "", "needs LLVM-libc first"
-    if arch == awslc_build.WASM32 and not wasi_sdk.installed(wasi_sdk.sdk_dir(wasi_sdk.cache_dir())):
-        return "", "needs the wasi-sdk first"
     try:
         return complete(entry_path(arch, cache, libc_dir))
     except SystemExit as e:  # the builders stop with a message (no clang, ...)
@@ -185,23 +198,9 @@ def c_lib_steps(target: str, os_name: str, arch: str) -> list[Step]:
     return [c_lib_step(target, lib, arch) for lib in cdep_build.c_libs() if os_name in lib.targets]
 
 
-def wasi_sdk_step(target: str) -> Step:
-    def where() -> tuple[str, str]:
-        sdk = wasi_sdk.sdk_dir(wasi_sdk.cache_dir())
-        return (sdk, "") if wasi_sdk.installed(sdk) else ("", "not installed (" + sdk + ")")
-    return Step(target, "wasi-sdk " + wasi_sdk.VERSION, "wasi_sdk.py", [], where)
-
-
 def wasm_libc_step(target: str) -> Step:
-    """wasm32-wasi: LLVM-libc (libm.a) linked ahead of wasi-libc (tools/llvm_libc_wasm_build.py)."""
-    root = llvm_libc_wasm_build.cache_root()
-
-    def where() -> tuple[str, str]:
-        found = llvm_libc_wasm_build.find_wasm_libc(root)
-        if found:
-            return found, ""
-        return "", "not built (" + llvm_libc_wasm_build.entry_path(root) + ")"
-    return runtimes_step(target, "llvm-libc wasm32", llvm_libc_wasm_build.ENTRY, [], where)
+    """wasm32-wasi: LLVM-libc + compiler-rt builtins + WASI shim (tools/llvm_libc_wasm_build.py)."""
+    return runtimes_step(target, "llvm-libc wasm32", llvm_libc_wasm_build.ENTRY, [], wasm_libc_entry)
 
 
 def seed_step(target: str) -> Step:
@@ -214,7 +213,7 @@ def seed_step(target: str) -> Step:
 def steps_for(target: str, host: str) -> list[Step]:
     """The entries of ``target`` in build order (LLVM-libc before what links against it)."""
     if target == WASM_TARGET:
-        return [wasi_sdk_step(target), wasm_libc_step(target), awslc_step(target, awslc_build.WASM32)] + c_lib_steps(
+        return [wasm_libc_step(target), awslc_step(target, awslc_build.WASM32)] + c_lib_steps(
             target, WASM_OS, WASM_ARCH)
     out: list[Step] = []
     arch = arch_of(target)

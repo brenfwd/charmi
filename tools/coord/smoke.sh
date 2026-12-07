@@ -8,12 +8,11 @@
 #   static    examples/01_hello.charmi links statically against LLVM-libc and runs
 #
 # Each prints `SMOKE <check> PASS|FAIL|SKIP <s> s`; a failure also prints `FAIL     smoke/<check>` and the compiler's
-# first error lines (the queue attributes a red by those names).  Exit 1 when a check failed; a missing WASI SDK,
+# first error lines (the queue attributes a red by those names).  Exit 1 when a check failed; a missing
 # LLVM-libc cache or wasmtime skips what needs it.  CHARMC is the compiler (default build/dev/charmc); run under
 # `./x run --` (charmi.slice).
 CHARMC=${CHARMC:-build/dev/charmc}
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}
-WASI_SDK=${CHARMI_WASI_SDK:-$CACHE/charmc/wasi-sdk}
 LIBC_CACHE=${CHARMI_LLVM_LIBC_CACHE:-$CACHE/charmc/llvm-libc}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/charmi-smoke.XXXXXX") || exit 2
 trap 'rm -rf "$TMP"' EXIT
@@ -38,7 +37,7 @@ check() {
 std_link() { "$CHARMC" test std --filter "no such test anywhere"; }
 
 wasm() {
-    [ -f "$WASI_SDK/bin/clang" ] || { echo "no WASI SDK in $WASI_SDK"; return $SKIPPED; }
+    [ -d "$LIBC_CACHE" ] || { echo "no LLVM-libc in $LIBC_CACHE"; return $SKIPPED; }
     for src in examples/01_hello.charmi docs/by-example/46-webassembly.charmi; do
         "$CHARMC" build "$src" --target wasm32-wasi -o "$TMP/$(basename "$src" .charmi).wasm" || return 1
     done

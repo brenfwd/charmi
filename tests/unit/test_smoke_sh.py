@@ -1,5 +1,5 @@
 """tools/coord/smoke.sh with a fake CHARMC script: a failing check prints `FAIL     smoke/<check>` and the compiler's
-first error lines and exits 1; a missing WASI SDK or LLVM-libc cache skips; named checks run alone."""
+first error lines and exits 1; a missing LLVM-libc cache skips; named checks run alone."""
 
 import os
 import stat
@@ -21,10 +21,7 @@ class SmokeShTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
         self.log = os.path.join(self.tmp, "calls")
-        self.sdk = os.path.join(self.tmp, "sdk")
         self.libc = os.path.join(self.tmp, "libc")
-        os.makedirs(os.path.join(self.sdk, "bin"))
-        open(os.path.join(self.sdk, "bin", "clang"), "w", encoding="utf-8").close()
         os.makedirs(self.libc)
 
     def fake_charmc(self, body):
@@ -34,8 +31,8 @@ class SmokeShTest(unittest.TestCase):
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
         return path
 
-    def smoke(self, charmc, *checks, sdk=None, libc=None):
-        env = {**os.environ, "CHARMC": charmc, "CHARMI_WASI_SDK": sdk or self.sdk,
+    def smoke(self, charmc, *checks, libc=None):
+        env = {**os.environ, "CHARMC": charmc,
                "CHARMI_LLVM_LIBC_CACHE": libc or self.libc, "PATH": f"{self.tmp}/nowasmtime:/usr/bin:/bin"}
         done = subprocess.run(["sh", SMOKE, *checks], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
                               check=False)
@@ -66,11 +63,11 @@ class SmokeShTest(unittest.TestCase):
         self.assertEqual(len(wasm_builds), 2)  # hello and the by-example page
         self.assertTrue(any(c.startswith("build examples/01_hello.charmi --static") for c in self.calls()))
 
-    def test_a_missing_wasi_sdk_or_libc_skips_with_the_reason_and_passes(self):
+    def test_a_missing_libc_skips_with_the_reason_and_passes(self):
         charmc = self.fake_charmc("exit 0")
-        code, out = self.smoke(charmc, "wasm", "static", sdk=os.path.join(self.tmp, "none"), libc=os.path.join(self.tmp, "none"))
+        code, out = self.smoke(charmc, "wasm", "static", libc=os.path.join(self.tmp, "none"))
         self.assertEqual(code, 0, out)
-        self.assertRegex(out, r"SMOKE wasm SKIP \d+ s \(no WASI SDK in ")
+        self.assertRegex(out, r"SMOKE wasm SKIP \d+ s \(no LLVM-libc in ")
         self.assertRegex(out, r"SMOKE static SKIP \d+ s \(no LLVM-libc in ")
         self.assertFalse(os.path.exists(self.log))  # the compiler was not asked
 

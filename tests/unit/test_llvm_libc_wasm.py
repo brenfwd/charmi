@@ -1,5 +1,5 @@
-"""tools/llvm_libc_wasm_build.py: LLVM-libc (libm.a) for wasm32-wasi,
-linked ahead of wasi-libc so wasm32 math comes from LLVM-libc (bit-identical to Linux and macOS)."""
+"""tools/llvm_libc_wasm_build.py: full LLVM-libc + compiler-rt builtins + WASI shim sysroot for wasm32-wasi,
+linked in process by charmc's lld.WASM with no external WASI SDK."""
 
 import os
 import shutil
@@ -47,9 +47,10 @@ class WasmLibcRecipeTests(unittest.TestCase):
 
     def test_check_entry(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            self.assertIn("libm.a", wasm_libc.check_entry(d))
+            self.assertIn("lib/libc.a", wasm_libc.check_entry(d))
             os.makedirs(os.path.join(d, "lib"))
-            open(os.path.join(d, "lib", "libm.a"), "w").close()
+            for rel in wasm_libc.REQUIRED_FILES:
+                open(os.path.join(d, rel), "w").close()
             self.assertIn("include/", wasm_libc.check_entry(d))
             os.makedirs(os.path.join(d, "include"))
             self.assertEqual(wasm_libc.check_entry(d), "")
@@ -57,26 +58,32 @@ class WasmLibcRecipeTests(unittest.TestCase):
 
 @unittest.skipUnless(wasm_libc.find_wasm_libc(), "requires built llvm-libc-wasm")
 class WasmLibcEntryTests(unittest.TestCase):
-    def test_archive_defines_libm_without_foreign_deps(self) -> None:
+    def test_sysroot_defines_libc_and_libm_without_foreign_deps(self) -> None:
         nm = find_nm()
         if nm is None:
             self.skipTest("no llvm-nm on PATH")
-        lib = os.path.join(wasm_libc.find_wasm_libc(), "lib", "libm.a")
-        out = subprocess.run([nm, "-g", lib], capture_output=True, text=True, check=True, timeout=TIMEOUT).stdout
+        entry = wasm_libc.find_wasm_libc()
         defined, undef = set(), set()
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0] == "U":
-                undef.add(parts[1])
-            elif len(parts) == 3 and parts[1] != "U":
-                defined.add(parts[2])
-        for sym in ("sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+        for rel in wasm_libc.REQUIRED_FILES:
+            out = subprocess.run([nm, "-g", os.path.join(entry, rel)],
+                                 capture_output=True, text=True, check=True, timeout=TIMEOUT).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "U":
+                    undef.add(parts[1])
+                elif len(parts) == 3 and parts[1] != "U":
+                    defined.add(parts[2])
+        for sym in ("_start", "malloc", "free", "aligned_alloc", "open", "read", "write", "close",
+                    "stat", "fstat", "opendir", "readdir", "closedir", "clock_gettime", "getentropy",
+                    "__errno_location", "__llvm_libc_errno", "memcpy", "memset", "strlen", "strtod",
+                    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
                     "exp", "exp2", "expm1", "log", "log1p", "log2", "log10", "cbrt", "pow", "hypot",
                     "fmod", "remainder", "ldexp", "erf", "erff", "asinhf", "acoshf", "atanhf"):
-            self.assertIn(sym, defined, f"missing {sym} in {lib}")
-        # Only compiler-rt builtins and wasm linker globals may remain external.
-        ext = {s for s in (undef - defined) if not s.startswith("__")}
-        self.assertEqual(ext, set(), f"unexpected external symbols in {lib}: {sorted(ext)}")
+            self.assertIn(sym, defined, f"missing {sym} in {entry}")
+        # Only WASI host imports, compiler-rt/EH hooks, and wasm linker globals may remain external.
+        ext = {s for s in (undef - defined)
+               if not s.startswith(("__", "wasi_", "_Unwind_"))}
+        self.assertEqual(ext, set(), f"unexpected external symbols in {entry}: {sorted(ext)}")
 
     def test_ct_libm_all_runs_on_wasm32(self) -> None:
         wt = shutil.which("wasmtime")

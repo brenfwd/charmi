@@ -80,12 +80,11 @@ def skip_without_charmc(case) -> None:
 
 def pin_tool_caches() -> None:
     """Name the caller's build-tool caches in the environment before a test points `XDG_CACHE_HOME` elsewhere: the
-    LLVM-libc of static builds (`CHARMI_LLVM_LIBC_CACHE`) and the WASI SDK (`CHARMI_WASI_SDK`) are
-    build tools, not compile caches, so they stay `$XDG_CACHE_HOME/charmc/...` of the caller, as ci.sh does."""
+    LLVM-libc cache (`CHARMI_LLVM_LIBC_CACHE`, which holds Linux, macOS and wasm32 LLVM-libc entries) is a build
+    tool, not a compile cache, so it stays `$XDG_CACHE_HOME/charmc/llvm-libc` of the caller, as ci.sh does."""
     xdg = os.environ.get("XDG_CACHE_HOME", "") or os.path.join(os.path.expanduser("~"), ".cache")
-    for var, sub in (("CHARMI_LLVM_LIBC_CACHE", "llvm-libc"), ("CHARMI_WASI_SDK", "wasi-sdk")):
-        if os.environ.get(var, "") == "":
-            os.environ[var] = os.path.join(xdg, "charmc", sub)
+    if os.environ.get("CHARMI_LLVM_LIBC_CACHE", "") == "":
+        os.environ["CHARMI_LLVM_LIBC_CACHE"] = os.path.join(xdg, "charmc", "llvm-libc")
 
 
 def share_c_facts(xdg: str) -> None:
