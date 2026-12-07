@@ -39,6 +39,24 @@ class ComptimeLeakRodataTest(CharmiTest):
         self.assertEqual(len(blobs), 2, "expected the two leaked lists as private constants")
         self.assertIn('c"grass_block\\00"', ir)
 
+    def test_static_json_document_is_rodata(self) -> None:
+        ll = os.path.join(self.tmp, "json.ll")
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        prog = os.path.join(ROOT, "tests", "run", "json_static_document.charmi")
+        r = subprocess.run([*_compiler.command(), "build", prog, "-o", os.path.join(self.tmp, "json.out"),
+                            "--emit-llvm=" + ll], cwd=self.work, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(ll, encoding="utf-8") as f:
+            ir = f.read()
+        self.assertNotIn("global_ctors", ir)
+        # `DOC` has 12 Node values (40 bytes each on 64-bit -> 480 bytes) in .rodata.
+        self.assertIsNotNone(re.search(r"^@\S+ = private constant \[480 x i8\]", ir, re.M),
+                             "expected DOC nodes in .rodata")
+        self.assertIn('c"a12hi!bnestedk-42\\00"', ir)
+
 
 if __name__ == "__main__":
     unittest.main()

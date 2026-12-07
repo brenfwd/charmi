@@ -33,6 +33,8 @@ import sema.ct.eval.Cx
 import sema.ct.eval.WORK_CELLS
 import sema.ct.eval.abort
 import sema.ct.eval.charge
+import sema.ct.eval.local
+import sema.ct.eval.run_local
 import sema.ct.eval_mem
 import sema.ct.native_math
 import sema.ct.value.ObjId
@@ -42,10 +44,12 @@ import sema.ct.value.VSlice
 import sema.ct.value.Value
 import sema.hir
 import sema.types
+import sema.types.Ty
 import std.collections.List
 import std.compress.inflate
 import std.compress.zip
 import std.hash.crc32
+import std.json
 import std.mem
 import support.ids.TypeId
 
@@ -65,6 +69,7 @@ const NATIVE_ZIP_SAME_FOLDED: u8 = 9
 const NATIVE_ZIP_IS_UNDER: u8 = 10
 const NATIVE_ZIP_BODY_OF: u8 = 11
 const NATIVE_ZIP_SAFE_NAME: u8 = 12
+const NATIVE_JSON_PARSE: u8 = 13
 
 /// The most output decoded natively; a stream that needs more is interpreted
 /// (and meets the memory bound there).
@@ -80,7 +85,7 @@ const Entry = struct {
 /// central-directory helpers: `Archive.open` calls them per field and per name
 /// byte, and interpreted each call leaves frame objects behind (a
 /// 10,000-entry jar needed gigabytes).
-const REGISTRY: [12]Entry = [
+const REGISTRY: [13]Entry = [
     Entry { name: "std.hash.crc32.crc32", id: NATIVE_CRC32 },
     Entry { name: "std.hash.crc32.crc32_update", id: NATIVE_CRC32_UPDATE },
     Entry { name: "std.mem.find_bytes", id: NATIVE_FIND },
@@ -93,6 +98,7 @@ const REGISTRY: [12]Entry = [
     Entry { name: "std.compress.zip.is_under", id: NATIVE_ZIP_IS_UNDER },
     Entry { name: "std.compress.zip.body_of", id: NATIVE_ZIP_BODY_OF },
     Entry { name: "std.compress.zip.is_safe_name", id: NATIVE_ZIP_SAFE_NAME },
+    Entry { name: "std.json.parse_into", id: NATIVE_JSON_PARSE },
 ]
 
 fn native_id(name: []u8) u8 {
@@ -131,6 +137,7 @@ fn call_registered(
         return call_crc32(cx, u32.try_from(crc) ?? return Ok(None), arg(args, 1), held, span)
     }
     if id == NATIVE_INFLATE { return call_inflate(cx, fun.ret, args, held, span) }
+    if id == NATIVE_JSON_PARSE { return call_json_parse(cx, fun, args, held, span) }
     if id >= NATIVE_ZIP_U16 { return call_zip(cx, id, fun.ret, args, held, span) }
     call_find(cx, fun.ret, args, held, span)
 }
@@ -493,5 +500,156 @@ fn call_zip(
         ),
         ZipAnswer.Bool(r) => Ok(Some(Value.Bool(r))),
         ZipAnswer.Slice(s) => Ok(Some(Value.Slice(s))),
+    }
+}
+
+// -- std.json.parse_into -------------------------------------------------------
+
+fn json_opts(cx: &Cx, v: Value) ?json.ParseOptions {
+    let Value.Agg(a) = v else { return None }
+    let md = usize.try_from(int_arg(cx, cx.ev.vals.elem(a, 0))?)?
+    let mn = usize.try_from(int_arg(cx, cx.ev.vals.elem(a, 1))?)?
+    Some(json.ParseOptions { max_depth: md, max_nodes: mn })
+}
+
+fn json_node_types(cx: &mut Cx, fun: &hir.HFunction) Abort!?(TypeId, TypeId) {
+    let p = run_local(cx, fun.params, 2)?
+    let pty = local(cx, p)?.ty
+    let Ty.Ref(rf) = cx.ts.kind(pty) else { return Ok(None) }
+    let buf_ty = cx.ts.field_ty(rf.to, 0)
+    let ptr_ty = cx.ts.field_ty(buf_ty, 0)
+    let Ty.RawPtr(rp) = cx.ts.kind(ptr_ty) else { return Ok(None) }
+    let kind_ty = cx.ts.field_ty(rp.pointee, 0)
+    Ok(Some((rp.pointee, kind_ty)))
+}
+
+fn json_err_parts(e: json.ParseError) ?(i64, usize) {
+    match e {
+        .UnexpectedEnd(o) => Some((0, o)),
+        .UnexpectedByte(o) => Some((1, o)),
+        .InvalidNumber(o) => Some((2, o)),
+        .InvalidEscape(o) => Some((3, o)),
+        .InvalidUtf8(o) => Some((4, o)),
+        .LoneSurrogate(o) => Some((5, o)),
+        .ControlChar(o) => Some((6, o)),
+        .TooDeep(o) => Some((7, o)),
+        .TooManyNodes(o) => Some((8, o)),
+        .TrailingData(o) => Some((9, o)),
+        .OutOfMemory => None,
+    }
+}
+
+const JsonKinds = struct {
+    null_: Value,
+    false_: Value,
+    true_: Value,
+    number: Value,
+    string: Value,
+    array: Value,
+    object: Value,
+}
+
+fn json_kind_val(kinds: &JsonKinds, k: json.NodeKind) Value {
+    match k {
+        .Null => kinds.null_,
+        .False => kinds.false_,
+        .True => kinds.true_,
+        .Number => kinds.number,
+        .String => kinds.string,
+        .Array => kinds.array,
+        .Object => kinds.object,
+    }
+}
+
+/// Checks `r` as an empty byte-heap `List` (`cap == 0`, `len == 0`) without
+/// requiring its element type to be `u8`.
+fn open_empty_list(cx: &mut Cx, r: VRef) Abort!?ByteList {
+    let alloc = list_field(cx, r, LIST_ALLOC, NO_STEP)?
+    if not byte_heap.is_heap_view(cx, alloc) { return Ok(None) }
+    let Some(len) = list_usize(cx, r, LIST_LEN, NO_STEP)? else { return Ok(None) }
+    let Some(cap) = list_usize(cx, r, LIST_BUF, BUF_CAP)? else { return Ok(None) }
+    if len != 0 or cap != 0 { return Ok(None) }
+    Ok(Some(ByteList { place: r, block: None, len: 0, cap: 0 }))
+}
+
+fn write_json_nodes(
+    cx: &mut Cx,
+    nodes_list: ByteList,
+    node_ty: TypeId,
+    kind_ty: TypeId,
+    nodes: []json.Node,
+    span: Span,
+) Abort!bool {
+    if nodes.len == 0 { return Ok(true) }
+    let Some(o) = byte_heap.init_agg_block(cx, node_ty, nodes.len, span)? else {
+        return Ok(false)
+    }
+    let Value.Agg(arr) = cx.ev.vals.obj(o).value else { return Err(Abort.Internal) }
+    let kinds = JsonKinds {
+        null_: cx.ev.vals.enum_(kind_ty, 0, Value.Uninit)?,
+        false_: cx.ev.vals.enum_(kind_ty, 1, Value.Uninit)?,
+        true_: cx.ev.vals.enum_(kind_ty, 2, Value.Uninit)?,
+        number: cx.ev.vals.enum_(kind_ty, 3, Value.Uninit)?,
+        string: cx.ev.vals.enum_(kind_ty, 4, Value.Uninit)?,
+        array: cx.ev.vals.enum_(kind_ty, 5, Value.Uninit)?,
+        object: cx.ev.vals.enum_(kind_ty, 6, Value.Uninit)?,
+    }
+    for i in 0..nodes.len {
+        let n = nodes[i]
+        let na = cx.ev.vals.agg_fill(node_ty, 5, Value.Uninit)?
+        let Value.Agg(na_id) = na else { return Err(Abort.Internal) }
+        cx.ev.vals.set_elem(na_id, 0, json_kind_val(&kinds, n.kind))
+        cx.ev.vals.set_elem(na_id, 1, cx.ev.vals.int(n.start as i128)?)
+        cx.ev.vals.set_elem(na_id, 2, cx.ev.vals.int(n.end as i128)?)
+        cx.ev.vals.set_elem(na_id, 3, cx.ev.vals.int(n.count as i128)?)
+        cx.ev.vals.set_elem(na_id, 4, cx.ev.vals.int(n.next as i128)?)
+        cx.ev.vals.set_elem(arr, i.truncate(i64), na)
+    }
+    let ptr = Value.Ptr(byte_heap.start_of(o))
+    let ptr_path = field_path(cx, nodes_list.place, LIST_BUF, BUF_PTR)?
+    eval_mem.write(cx, nodes_list.place.obj, ptr_path, ptr, None)?
+    write_int(cx, nodes_list.place, LIST_BUF, BUF_CAP, nodes.len)?
+    write_int(cx, nodes_list.place, LIST_LEN, NO_STEP, nodes.len)?
+    Ok(true)
+}
+
+/// `std.json.parse_into(text, opts, nodes, bytes)`: parses static/byte-array
+/// JSON natively in `charmc` and populates the caller's comptime lists.
+fn call_json_parse(
+    cx: &mut Cx,
+    fun: &hir.HFunction,
+    args: []Value,
+    held: &mut Gathered,
+    span: Span,
+) Abort!?Value {
+    let Some(opts) = json_opts(cx, arg(args, 1)) else { return Ok(None) }
+    let Value.Ref(nr) = arg(args, 2) else { return Ok(None) }
+    let Value.Ref(br) = arg(args, 3) else { return Ok(None) }
+    let Some(nodes_list) = open_empty_list(cx, nr)? else { return Ok(None) }
+    let Some(bytes_list) = open_empty_list(cx, br)? else { return Ok(None) }
+    let Some((node_ty, kind_ty)) = json_node_types(cx, fun)? else { return Ok(None) }
+    let Some(data) = bytes_arg(cx, arg(args, 0), &mut held.first) else { return Ok(None) }
+    let data_len = data.len
+    let parsed = json.parse_with(cx.ts.alloc, data, opts)
+    match parsed {
+        Ok(doc) => {
+            defer doc.deinit()
+            let (ns, bs) = doc.parts()
+            let work = data_len +% bs.len +% ns.len *% 40
+            if not charge_bytes(cx, work, span)? { return Ok(Some(abort(cx))) }
+            if not append(cx, bytes_list, bs, span)? { return Ok(Some(abort(cx))) }
+            if not write_json_nodes(cx, nodes_list, node_ty, kind_ty, ns, span)? {
+                return Ok(Some(abort(cx)))
+            }
+            Ok(Some(cx.ev.vals.enum_(fun.ret, types.OK_VARIANT as i64, Value.Void)?))
+        },
+        Err(e) => {
+            let Some((variant, off)) = json_err_parts(e) else { return Ok(None) }
+            if not charge_bytes(cx, off.min(data_len), span)? { return Ok(Some(abort(cx))) }
+            let et = cx.ts.enum_payload(fun.ret, types.ERR_VARIANT as u32) ?? return Ok(None)
+            let ov = cx.ev.vals.int(off as i128)?
+            let ev = cx.ev.vals.enum_(et, variant, ov)?
+            Ok(Some(cx.ev.vals.enum_(fun.ret, types.ERR_VARIANT as i64, ev)?))
+        },
     }
 }
