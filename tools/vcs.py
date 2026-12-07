@@ -334,7 +334,7 @@ def workspace_path(name: str, cwd: str = ".") -> str:
 
 
 def _base_commit(base: str, main: str) -> str:
-    """The commit of a new jj workspace's `base`: a git ref (`origin/master`) or a jj revset (`master@origin`).
+    """The commit of a new jj workspace's `base`: a git ref (`origin/<trunk>`) or a jj revset (`<trunk>@origin`).
     VcsError when neither names one (an empty `-r` once failed as "a value is required for --revision")."""
     found = rev(base, main) if base else ""
     if not found and base:

@@ -111,7 +111,7 @@ class FastRunTest(Tmp):
                 f'python3() {{ case "$*" in *affected.py*) echo "std lsp";; *) command python3 "$@";; esac; }}\n'
                 f'n_mem=0\nmem_wait() {{ n_mem=$((n_mem + 1)); [ "$n_mem" -le {mem} ]; }}\n'
                 'timeout() { shift; shift; case "$*" in *only=std*) echo "ci.sh stage"; return 1;; esac; echo "ok $*"; }\n'
-                f"{source('fast_run')}\nfast_run base")
+                f"{source('fast_run', 'shard_run')}\nfast_run base")
         out = sh(fake)
         self.assertEqual(out.returncode, 0, out.stderr)
         return out.stdout.split()
@@ -126,6 +126,23 @@ class FastRunTest(Tmp):
         self.run_fast(mem=99)
         with open(f"{self.dir}/s1.fast-2.log", encoding="utf-8") as f:
             self.assertIn("--shard=2/", f.read())
+
+    def test_the_fast_tier_skips_the_variants_the_full_tier_covers(self):
+        self.run_fast(mem=99)
+        with open(f"{self.dir}/s1.fast-1.log", encoding="utf-8") as f:
+            self.assertIn("--no-variants", f.read())
+
+    def test_the_full_tier_runs_only_the_corpus_shards_with_the_variants(self):
+        fake = (f'O="{self.dir}"\nsha=s1\nSCOPE=""\nsleep() {{ :; }}\nmem_wait() {{ :; }}\n'
+                f'PLAN="python3 -I {ROOT}/tools/coord/master_ci_plan.py"\n'
+                'timeout() { shift; echo "ok $*"; }\n'
+                f"{source('shard_run')}\nshard_run '' 5400")
+        parts = sh(fake).stdout.split()
+        self.assertEqual(len(parts), plan.CORPUS_SHARDS)
+        with open(f"{self.dir}/s1.fast-1.log", encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("--no-variants", text)
+        self.assertIn("--only=corpus --shard=1/", text)
 
     def test_a_shard_without_memory_is_a_timeout_not_a_failure(self):
         parts = self.run_fast(mem=plan.CORPUS_SHARDS)

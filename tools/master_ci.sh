@@ -497,10 +497,11 @@ bootstrap_run() {
     # the wasm seed's stage-0 peak memory against tools/ratchet.json's limit (4 GiB on wasm32)
     [ ! -f tools/bootstrap_peak.py ] || python3 -I tools/bootstrap_peak.py "$O/$sha.bs.log" >> "$O/$sha.bs.log" 2>&1
 }
-# t1_run JOBS: T1's ci.sh stages.
-t1_run() {
-    # shellcheck disable=SC2086
-    CHARMI_CI_JOBS=$1 timed_part ci $MASTER_CI_T1_TIMEOUT $SCOPE ./ci.sh --no-preflight --only=$T1_STAGES > "$O/$sha.main.log" 2>&1
+# t1_shards: T1's corpus (with every variant) as the fast tier's shards, each in its own 8G scope; prints the judge's
+# parts and leaves the stage tables in <sha>.main.log (the bisect reads it).
+t1_shards() {
+    shard_run "" "$MASTER_CI_T1_TIMEOUT"
+    for f in "$O/$sha".fast-*.log; do sed -n '/^ci.sh stage/,/^$/p' "$f"; done > "$O/$sha.main.log" 2>/dev/null
 }
 # t2_run JOBS: T2, which also publishes the IR keys (cross, static) for later --affected runs.
 t2_run() {
@@ -560,6 +561,14 @@ green_ancestor() {
 MASTER_CI_FAST_TIMEOUT=${MASTER_CI_FAST_TIMEOUT:-1500}
 fast_run() {
     stages=$(python3 -I tools/affected.py ${1:+--base "$1"} --head "$sha" 2>/dev/null)
+    shard_run "$stages" "$MASTER_CI_FAST_TIMEOUT" --no-variants  # the full tier runs the variants
+}
+# shard_run STAGES SECONDS [CI_ARG]: the shards of the corpus and STAGES, each under SECONDS, CI_ARG added to ci.sh.
+shard_run() {
+    stages=$1
+    timeout_s=$2
+    ci_arg=${3:-}
+    rm -f "$O/$sha".fast-*  # no stale shard of an earlier run of this sha
     n=0
     pids=""
     for shard in $($PLAN shards $stages); do
@@ -570,7 +579,7 @@ fast_run() {
         echo "$shard" > "$O/$sha.fast-$n.stages"
         if mem_wait; then
             # shellcheck disable=SC2086
-            ( $SCOPE timeout "$MASTER_CI_FAST_TIMEOUT" ./ci.sh --no-preflight "--only=$shard" $shard_arg > "$log" 2>&1
+            ( $SCOPE timeout "$timeout_s" ./ci.sh --no-preflight $ci_arg "--only=$shard" $shard_arg > "$log" 2>&1
               echo $? > "$log.rc" ) &
             pids="$pids $!"
             sleep 20  # the shard's scope takes its memory before the next shard's check reads MemAvailable
@@ -596,7 +605,6 @@ c=$?
 checkout_again() { checkout "$sha"; }
 again_if_late "HEAD build" "$c" checkout_again; c=$?
 # the tiers as this tree defines them (after the checkout: the worktree held the previous master until now)
-T1_STAGES=$($VERDICT tiers | sed -n 's/^t1 //p')
 T2_STAGES=$($VERDICT tiers | sed -n 's/^t2 //p')
 TIER=full
 full_due "$sha" || TIER=fast
@@ -625,22 +633,19 @@ else
         echo "master-ci: $sha load above $CHARMI_CI_JOBS: bootstrap, then the corpus"
         bootstrap_run "$CHARMI_CI_JOBS"
         b=$?
-        t1_run "$CHARMI_CI_JOBS"
-        a=$?
+        t1_parts=$(t1_shards)
     else
         bootstrap_run "$CHARMI_CI_JOBS" &
         bpid=$!
-        t1_run "$CHARMI_CI_JOBS"
-        a=$?
+        t1_parts=$(t1_shards)
         wait $bpid
         b=$?
     fi
     again_if_late bootstrap "$b" bootstrap_run; b=$?
-    again_if_late "T1 ci.sh" "$a" t1_run; a=$?
     audit=0
     interp_audit "$sha" || audit=1
-    line=$($VERDICT judge "$sha" --record "bootstrap:$b:$O/$sha.bs.log" "ci:$a:$O/$sha.main.log:$T1_STAGES" \
-        "audit:$audit:$O/$sha.audit.log")
+    # shellcheck disable=SC2046
+    line=$($VERDICT judge "$sha" --record "bootstrap:$b:$O/$sha.bs.log" $t1_parts "audit:$audit:$O/$sha.audit.log")
 fi
 [ -n "$line" ] || line="$sha RED master-ci-verdict"  # the judge itself failed: say so, never GREEN
 release_slots

@@ -128,7 +128,7 @@ export CHARMI_OFFLOAD=0  # the gate runs its tests here (tools/xcli/remote.py ma
 # position; every other argument passes through, in order, to tests/run_tests.py
 # (or, under --bootstrap, to bootstrap/verify.sh).
 quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; smoke=""; only=""
-no_preflight=""; cache_smoke=""; sample_seed=""; cache_rotate=""
+no_preflight=""; cache_smoke=""; sample_seed=""; cache_rotate=""; no_variants=""
 remote=${CHARMI_CI_REMOTE:-}
 n=$#
 while [ "$n" -gt 0 ]; do
@@ -141,6 +141,7 @@ while [ "$n" -gt 0 ]; do
         --charmc-full) charmc_full=1 ;;
         --bootstrap) bootstrap=1 ;;
         --no-preflight) no_preflight=1 ;;
+        --no-variants) no_variants=1 ;;
         --cache-smoke) cache_smoke=1 ;;
         --cache-rotate) cache_rotate=1 ;;
         --sample) sample_seed=$(git rev-parse 'HEAD^{tree}') ;;
@@ -756,10 +757,13 @@ else
     # the -O0 builds of the single-file run programs trap-audit their IR
     # (--trap-audit, tests/trap_audit_hook.py), which tests/unit/test_trap_audit.py's
     # test_every_program then leaves out (CHARMI_TRAP_AUDIT=corpus).
+    # `--no-variants` (master-ci's fast tier): the default build only; the full tier covers the variants.
+    variants="-O2;-Os;-g;-O2 -g;-Os -g"
+    [ -z "$no_variants" ] || variants=""
     maybe_start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_STATIC=skip \
         CHARMI_FRONT_DIGESTS=corpus \
         CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
-        --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit $sample_args -j "$jobs" "$@"
+        ${variants:+--also-variants="$variants"} ${variants:+--check-front-unchanged} --trap-audit $sample_args -j "$jobs" "$@"
     # Phase 7c (decisions D-440, D-2485), back with charmc's build cache (phase 12a): every run, reject and test case
     # judged twice, the second build from the build cache (spec 8.7), at -O0 (plus one run case with -g).  Under
     # --affected, when no cache/driver/harness file changed, --cache-smoke exercises ~32 representative cases + remote

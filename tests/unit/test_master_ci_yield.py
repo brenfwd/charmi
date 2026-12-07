@@ -265,7 +265,7 @@ class SlotScopeTest(unittest.TestCase):
         self.assertLess(self.at('checkout "$sha"\nc=$?'), slots)
         self.assertLess(self.at("tools/vendored.py"), slots)
         self.assertLess(slots, self.at('bootstrap_run "$CHARMI_CI_JOBS" &'))
-        self.assertLess(slots, self.at('t1_run "$CHARMI_CI_JOBS"\n'))
+        self.assertLess(slots, self.at("t1_parts=$(t1_shards)"))
 
     def test_no_slot_is_held_while_deciding_to_skip_a_sha(self):
         self.assertLess(self.at("skip_run"), self.at("take_slots run"))
