@@ -3150,6 +3150,21 @@ def kick_autopilot() -> None:
         log(f"NOTE could not start {AUTOPILOT_SERVICE}: {last_lines(done.stderr, 2)}")
 
 
+AUTOPILOT_LOG = "~/.local/share/charmi-coord/autopilot.log"  # `<stamp> INSTALLED <sha9> ...` per install
+
+
+def installed_at(sha: str) -> float | None:
+    """When the autopilot logged the install of `sha` (its newest INSTALLED line for it); None when not found."""
+    lines: list[str] = []
+    with contextlib.suppress(OSError), open(os.path.expanduser(AUTOPILOT_LOG), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    for line in reversed(lines):
+        words = line.split()
+        if len(words) >= 3 and words[1] == "INSTALLED" and sha.startswith(words[2]):
+            return iso_seconds(words[0])
+    return None
+
+
 def installed_sha() -> str:
     """The trunk commit whose compiler the autopilot installed last ("" when unknown)."""
     with contextlib.suppress(OSError, ValueError), open(os.path.expanduser(AUTOPILOT_STATE), encoding="utf-8") as f:
@@ -3173,6 +3188,7 @@ def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
     if not installed:
         return []
     at = time.time() if at is None else at
+    done_at = installed_at(installed) or at  # the install's own time; the pass may run long after it
     done = []
     for e in entries("landed"):
         with contextlib.suppress(OSError, ValueError):
@@ -3186,7 +3202,7 @@ def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
                 continue
             if git(worktree, "merge-base", "--is-ancestor", merge, installed).returncode != 0:
                 continue
-            seconds = int(at - added)
+            seconds = int(done_at - added)
             update_entry(e.path, ttfc=seconds)
             log(f"TTFC {e.lane} {seconds}")
             done.append((e.lane, seconds))
