@@ -677,7 +677,9 @@ variables decide whether it runs again.  Undeclared dependencies (a global tool 
 
 ## `charmi.lock` and the toolchain
 
-`web = "toolchain"` means "follow the toolchain's copy".  After a compiler install the lock names the old
+`web = "toolchain"` means "follow the toolchain's copy".  Every first-party package under `pkg/` (`image`, `linalg`,
+`pdf`, `wasm`, `web`) is shipped this way: `pdf = "toolchain"`, `charmi add pdf`.  The list is `project.FIRST_PARTY`, kept equal
+to `pkg/` by `tests/unit/test_first_party_table.py`; any other name is a path or a git dependency (`K0001`).  After a compiler install the lock names the old
 toolchain; every command (`check`, `build`, `run`, `test`, `package`, ...) re-records the entry's `toolchain`
 (the compiler's first 12 digits) and prints `note: charmi.lock: web now follows toolchain <id>`.  Commit the
 changed lock.  Nothing else in the lock changes, so it stays deterministic.  `charmi package --locked` (what CI
