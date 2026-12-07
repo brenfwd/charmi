@@ -512,6 +512,7 @@ def fast_forward(to: str, cwd: str = ".") -> bool:
     change with content is rebased onto `to` (no clean tree needed, no stash)."""
     if kind(cwd) == "git":
         return git(cwd, "merge", "-q", "--ff-only", to).returncode == 0
+    _jj(cwd, "git", "import", "--quiet", check=False)  # a plain `git fetch` moved refs jj has not seen yet
     target = rev(to, cwd)
     if target and is_ancestor(target, "HEAD", cwd):
         return True  # already there, as `git merge --ff-only`
