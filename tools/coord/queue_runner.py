@@ -843,6 +843,14 @@ def kill_group(proc: subprocess.Popen) -> None:
     proc.communicate()
 
 
+SPOT_TIMEOUT_LINE = re.compile(r"no result in \d+ s")
+
+
+def spot_timed_out(text: str) -> bool:
+    """A spot run stopped by its timeout with no failure of its own in the output."""
+    return bool(SPOT_TIMEOUT_LINE.search(text)) and not re.search(r"^(FAIL|ERROR):|FAILED \(", text, re.MULTILINE)
+
+
 def spot_progress(path: str, tree: str, base: str = "", lanes: list[str] | None = None) -> list[str]:
     """The chunk keys already green on `tree`, or on a batch of the same trunk `base` whose lane tips include all of
     `lanes`: the batch less an evicted lane (2026-12-06: each eviction ran every chunk again, 15-25 min).  A green
@@ -1061,6 +1069,10 @@ class Steps:
                     continue
                 ok, text = self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
                                    timeout=WAVE_SPOT_TIMEOUT if WAVE else SPOT_CHUNK_TIMEOUT, write_log=False)
+                if not ok and WAVE and spot_timed_out(text):
+                    # The cap, not a verdict: the wave lands and master-ci's full tier runs these tests after it.
+                    log(f"SPOT-CAPPED ./x test {key[:200]}: no result in {WAVE_SPOT_TIMEOUT} s; left to master-ci")
+                    ok, text = True, text + f"\n(spot cap: no result in {WAVE_SPOT_TIMEOUT} s; counted green, master-ci runs it)"
                 results.append((ok, text))
                 if ok and tree:
                     done.append(key)

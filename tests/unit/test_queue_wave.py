@@ -64,6 +64,13 @@ class WavePickTest(unittest.TestCase):
 
 
 
+class SpotCapTest(unittest.TestCase):
+    def test_a_timed_out_run_without_failures_is_capped_a_failing_one_is_not(self):
+        self.assertTrue(qr.spot_timed_out("x test a: no result in 600 s; still running: ..."))
+        self.assertFalse(qr.spot_timed_out("FAIL: test_x (m.C.test_x)\nx test a: no result in 600 s"))
+        self.assertFalse(qr.spot_timed_out("FAILED (failures=1)"))
+
+
 class ResolverTest(QueueDirTest):
     def entry(self, name, **data):
         path = os.path.join(qr.state("pending"), f"0001-{name}.json")
