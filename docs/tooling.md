@@ -714,6 +714,26 @@ wall clock, so a loaded machine inflates them; compare runs on the same machine.
 machine-readable form (a JSON line per compile with the stage times and the cache and work counters, `=-` a raw
 table), for scripts and the compiler's own tests (docs/internals/12-driver-and-cli.md "Phase times").
 
+## How much stack each entry needs: `--stack-report`
+
+`charmi build --stack-report` (also `run`, `test`) prints, on stderr, the static worst-case stack bound that
+P0202 checks, for every entry: `main`, and each thread or fiber spawn site with the closure it starts.  Each row
+gives the bound (the frames of the object LLVM emitted along the call graph's deepest path, plus the reserves
+of spec 5.5), the stack the entry gets (`--main-stack`, the spawn's `stack_size`) and the deepest path, naming
+each recursion (bounded by its `@recursive` count) and the extern it ends in.  An indirect call counts every
+type-compatible address-taken function.  The report turns the build cache off: code generation makes it.
+
+```
+$ charmi build --stack-report app.charmi
+stack report: each entry's worst-case stack bound, of the stack it gets, and its deepest path
+  main `main`: 28240 bytes (about 28 KiB) of 8388608 bytes (8 MiB)
+    path: main -> mid -> leaf
+  thread `{closure@app.charmi:19:48}` spawned at app.charmi:19:48: 29312 bytes (about 29 KiB) of 65536 bytes (64 KiB)
+    path: {closure@app.charmi:19:48} -> mid -> leaf
+```
+
+Pick a spawn's `stack_size` from it: the bound plus headroom.
+
 ## charmi explain
 
 `charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
