@@ -736,6 +736,11 @@ stack report: each entry's worst-case stack bound, of the stack it gets, and its
 
 Pick a spawn's `stack_size` from it: the bound plus headroom.
 
+`charmi check` does not report P0202: frame sizes exist only after LLVM has generated machine code, and no sound
+estimate is available before it (inlining, stack coloring and the optimization level change every frame).  To see
+P0202 without linking, run `charmi build --emit-obj OUT.o` (code generation and the stack stage, no link); `test`
+and `build` always report it.
+
 ## charmi explain
 
 `charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
