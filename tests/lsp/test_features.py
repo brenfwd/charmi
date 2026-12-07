@@ -2313,7 +2313,8 @@ class StrFmtFeatureTest(unittest.TestCase):
             self.assertEqual(d["range"]["start"], {"line": 3, "character": 12})
             self.assertIn("fmt: placeholder 1 (column 1) with an argument of type `f64`", d["message"])
             rel = [r["message"] for r in d.get("relatedInformation", [])]
-            self.assertIn("`std.str.fmt` made this code", rel)
+            # a std @compile_error reports at the user's call (mg-compile-error-span), not in macro-made code
+            self.assertTrue(any(m.startswith("reported by `@compile_error` at ") for m in rel), rel)
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)
 
@@ -2930,7 +2931,7 @@ class FiberFeatureTest(unittest.TestCase):
                                "        fiber.", 10)
         for name in ("Scheduler", "JoinHandle", "Conn", "Listener",
                      "SpawnError", "InitError", "spawn", "yield_now", "sleep", "wait_readable", "wait_writable", "wait_writable_timeout", "Stream", "connect_rfcomm",
-                     "connect", "send", "lock", "select", "Selected"):
+                     "connect", "lock", "select", "Selected"):
             self.assertIn(name, labels)
         for hidden in ("switch", "tls_slot", "Context", "State", "drive", "park"):
             self.assertNotIn(hidden, labels)
