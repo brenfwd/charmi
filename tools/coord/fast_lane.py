@@ -47,6 +47,10 @@ def git(worktree: str, *argv: str):
     return qr.git(worktree, *argv)
 
 
+def is_commit(worktree: str, sha: str) -> bool:
+    return git(worktree, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+
+
 def is_ancestor(worktree: str, commit: str, of: str) -> bool:
     return git(worktree, "merge-base", "--is-ancestor", commit, of).returncode == 0
 
@@ -373,6 +377,9 @@ def dispatch_trunk_fixer(worktree: str, sha: str, stages: str, culprit: str, who
     """A master-ci RED is fixed forward: one bug queue entry per red trunk commit names the stages and the lane
     whose merge master-ci's bisect blamed, and the bug dispatcher starts its fixer.  Landings go on meanwhile.
     The entry's id, "" when it was there already."""
+    if not is_commit(worktree, sha):
+        qr.log(f"FIXER not dispatched: {sha[:9]} is not a commit of {worktree}")
+        return ""
     entry = landed_by_merge(worktree, culprit) if culprit else None
     lane = entry.lane if entry else ""
     bug = f"trunk-red-{sha[:9]}"

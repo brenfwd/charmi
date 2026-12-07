@@ -116,6 +116,9 @@ class ResolverTest(QueueDirTest):
             self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
             with mock.patch.dict(os.environ, {"CHARMI_COORD_DIR": self.top}):
                 self.assertEqual(qr.bugs_path(), os.path.join(self.top, "bugs.jsonl"))
+            with mock.patch.dict(os.environ), mock.patch.dict(sys.modules):
+                sys.modules.pop("unittest")  # a subprocess of a test has the env only
+                self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
             with mock.patch.dict(os.environ):
                 os.environ.pop("CHARMI_QUEUE_DIR")
                 with self.assertRaises(RuntimeError):
@@ -127,12 +130,17 @@ class TrunkFixerTest(QueueDirTest):
         steps = SimpleNamespace(master_ci_dir=self.top)
         culprit = SimpleNamespace(lane="ergo-ops")
         with mock.patch.object(fast_lane, "landed_by_merge", lambda _w, _m: culprit), \
+             mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True), \
              mock.patch.object(fast_lane, "revert_culprit", lambda *_: True):
             fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
             fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
         self.assertEqual(self.bug_ids(), ["trunk-red-abc123def"])
         with open(self.bugs, encoding="utf-8") as f:
             self.assertEqual(json.loads(f.read())["lane"], "ergo-ops")
+
+    def test_a_sha_that_is_not_a_commit_dispatches_no_fixer(self):
+        self.assertEqual(fast_lane.dispatch_trunk_fixer(os.path.dirname(__file__), "1281dafc0" + "0" * 31, "bootstrap", "", ""), "")
+        self.assertFalse(os.path.exists(self.bugs))
 
 
 class TtfcTest(QueueDirTest):
@@ -155,6 +163,21 @@ class TtfcTest(QueueDirTest):
             os.utime(path, (added + 100, added + 100))
             self.assertEqual(qr.ttfc_pass("wt", at=added + 125), [("a", 60)])  # timed to the install's log line
             self.assertEqual(qr.ttfc_pass("wt", at=added + 130), [])
+
+
+    def test_a_wave_entry_without_a_merge_is_timed_by_its_landing_commit(self):
+        self.assertEqual(qr.landed_commit({"merge": "", "landing_merge": "lm", "commit": "c"}), "lm")
+        self.assertEqual(qr.landed_commit({"merge": "", "commit": "c"}), "c")
+        self.assertEqual(qr.landed_commit({"merge": "m", "landing_merge": "lm"}), "m")
+
+    def test_the_install_time_is_read_from_the_autopilot_log_stamp(self):
+        log = os.path.join(self.top, "autopilot.log")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("2026-12-07T00:01:00Z SKIPPED install aaaaaaaaa: x\n"
+                    "2026-12-07T00:02:00Z INSTALLED aaaaaaaaa (why), smoke ok\n")
+        with mock.patch.object(qr, "AUTOPILOT_LOG", log):
+            self.assertEqual(qr.installed_at("a" * 40), qr.iso_seconds("2026-12-07T00:02:00Z"))
+            self.assertIsNone(qr.installed_at("b" * 40))
 
 
 @unittest.skipUnless(shutil.which("jj"), "jj is not installed")

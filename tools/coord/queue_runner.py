@@ -199,8 +199,8 @@ def bugs_path() -> str:
     if BUGS_JSONL:
         return os.path.expanduser(BUGS_JSONL)
     coord = os.environ.get("CHARMI_COORD_DIR")
-    if not coord and "unittest" in sys.modules:
-        coord = queue_dir()  # raises when CHARMI_QUEUE_DIR is unset
+    if not coord and ("unittest" in sys.modules or os.environ.get("CHARMI_QUEUE_DIR")):
+        coord = queue_dir()  # a test's temporary dir; a subprocess of a test has the env but not unittest (2026-12-07)
     return os.path.join(os.path.expanduser(coord or LIVE_COORD_DIR), "bugs.jsonl")
 
 
@@ -3191,6 +3191,12 @@ def iso_seconds(stamp: str) -> float | None:
     return None
 
 
+def landed_commit(data: dict) -> str:
+    """The commit of a landed entry that the installed compiler must contain: its own merge, else (a wave merges all
+    lanes at once, so `merge` is empty) the lane's merge in the wave, else the commit that was pushed."""
+    return data.get("merge") or data.get("landing_merge") or data.get("commit", "")
+
+
 TTFC_RECENT = 2 * 86400  # landed entries older than this (file mtime) are not looked at again
 
 
@@ -3210,7 +3216,7 @@ def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
             with open(e.path, encoding="utf-8") as f:
                 data = json.load(f)
             added = iso_seconds(data.get("added", ""))
-            merge = data.get("merge", "")
+            merge = landed_commit(data)
             if "ttfc" in data or added is None or not merge:
                 continue
             if git(worktree, "merge-base", "--is-ancestor", merge, installed).returncode != 0:
