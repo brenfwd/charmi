@@ -421,6 +421,9 @@ def snapshot(cwd: str = ".") -> None:
         out = done.stdout + done.stderr
         if done.returncode == 0 and "Error" not in out:
             return
+        if "working copy is stale" in out:  # another workspace rewrote @: update-stale snapshots it first
+            _jj(cwd, "workspace", "update-stale", check=False)
+            continue
         time.sleep(min(2 ** attempt, 10))
     raise VcsError(f"jj snapshot of {cwd} keeps failing: {out.strip()[-500:]}")
 

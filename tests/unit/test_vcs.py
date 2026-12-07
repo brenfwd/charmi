@@ -243,7 +243,6 @@ class Cases:
         # watchman 4.9 + jj 0.47: a background snapshot left .git/index.lock; `jj st` then silently missed files
         if self.MODE == "git":
             return
-        self.sh(self.main, "jj", "new", "--ignore-working-copy", vcs.head(self.lane()))  # git HEAD must be reset
         lock = os.path.join(vcs.git_dir(self.main), "index.lock")
         write(self.main, "seen.txt", "s\n")
         open(lock, "w").close()
