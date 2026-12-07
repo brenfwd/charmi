@@ -353,5 +353,168 @@ pub fn main() i32 {
 """
 
 
+class GrowFrontEndTests(unittest.TestCase):
+    """Front-end and static-bound checks for `@recursive(grow)`: P0201 breaking,
+    P0202 segment cut, `--max-grow-stack` / `[package] max-grow-stack`, P0202
+    help text, `--stack-report` grow rows, and wasm32 compile-time error."""
+
+    def test_p0202_segment_cut_accepts_deep_recursion(self):
+        # Replaces `tests/reject/p0202_recursion_depth.charmi`'s `max_depth = 1000000`
+        # (which P0202 rejects on an 8 MiB stack) with `@recursive(grow)` and
+        # `@recursive(grow, max_depth = 1000000)`: both cut the call graph so
+        # `main` fits even a 64 KiB `--main-stack`.
+        src = """
+        const Token = linear struct { id: u32 }
+        fn consume(t: Token) u32 {
+            let Token { id } = t
+            id
+        }
+
+        @recursive(grow)
+        fn down(t: Token, n: u64) u64 {
+            if n == 0 { return consume(t) as u64 }
+            across(t, n - 1) +% 1
+        }
+        fn across(t: Token, n: u64) u64 { down(t, n) }
+
+        @recursive(grow, max_depth = 1000000)
+        fn bounded(n: u64) !u64 {
+            if n == 0 { return Ok(0) }
+            let v = bounded(n - 1)?
+            Ok(v +% 1)
+        }
+
+        pub fn main() i32 {
+            let a = down(Token { id: 1 }, 10)
+            let b = bounded(10).ok() ?? 0
+            if a == 11 and b == 10 { 0 } else { 1 }
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_program(tmp, "grow_ok.charmi", src)
+            out = os.path.join(tmp, "grow_ok")
+            r = subprocess.run(
+                [*compiler.command(), "build", path, "--main-stack", "64K",
+                 "--stack-report", "-o", out],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("  grow `down`:", r.stderr)
+            self.assertIn("  grow `bounded`:", r.stderr)
+            self.assertIn("-> grow ", r.stderr)
+            run = subprocess.run([out], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_p0202_rejects_grow_segment_over_max_grow_stack(self):
+        # A single segment whose frame + reserves exceeds `--max-grow-stack`
+        # (or `[package] max-grow-stack`) fails P0202.
+        src = """
+        @recursive(grow)
+        fn big_frame(n: u32) u32 {
+            var buf = [0u8] ** 32768
+            buf[0] = n.truncate(u8)
+            if n == 0 { return buf[0] as u32 }
+            big_frame(n - 1) +% (buf[0] as u32)
+        }
+        pub fn main() i32 {
+            let _ = big_frame(1)
+            0
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_program(tmp, "grow_cap.charmi", src)
+            r = subprocess.run(
+                [*compiler.command(), "build", path, "--max-grow-stack", "16K",
+                 "-o", os.path.join(tmp, "grow_cap")],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("error[P0202]: a grown segment of `big_frame`", r.stderr)
+            self.assertIn("--max-grow-stack", r.stderr)
+
+            # Same via `[package] max-grow-stack` in charmi.toml.
+            pkg = os.path.join(tmp, "pkg")
+            os.makedirs(os.path.join(pkg, "src"))
+            write_program(pkg, "charmi.toml", '[package]\nname = "g"\nversion = "0.1.0"\nmax-grow-stack = "16K"\n')
+            write_program(os.path.join(pkg, "src"), "main.charmi", src)
+            r2 = subprocess.run(
+                [*compiler.command(), "build", "-o", os.path.join(tmp, "pkg_bin")],
+                capture_output=True, text=True, cwd=pkg,
+            )
+            self.assertEqual(r2.returncode, 1, r2.stderr)
+            self.assertIn("error[P0202]: a grown segment of `big_frame`", r2.stderr)
+            self.assertIn("max-grow-stack", r2.stderr)
+
+    def test_p0202_help_suggests_grow_only_on_recursion(self):
+        # Recursive P0202 suggests `@recursive(grow)`.
+        rec_path = os.path.join(ROOT, "tests", "reject", "p0202_recursion_depth.charmi")
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run(
+                [*compiler.command(), "build", rec_path, "-o", os.path.join(tmp, "rec")],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("error[P0202]", r.stderr)
+            self.assertIn("@recursive(grow)", r.stderr)
+
+            # Non-recursive big-local P0202 names the largest frame, NOT `@recursive(grow)`.
+            big_src = """
+            fn huge() u8 {
+                var a = [0u8] ** 32768
+                a[0] = 1
+                a[0]
+            }
+            pub fn main() i32 { huge() as i32 }
+            """
+            big_path = write_program(tmp, "big.charmi", big_src)
+            r2 = subprocess.run(
+                [*compiler.command(), "build", big_path, "--main-stack", "16K",
+                 "-o", os.path.join(tmp, "big")],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            self.assertEqual(r2.returncode, 1, r2.stderr)
+            self.assertIn("error[P0202]", r2.stderr)
+            self.assertIn("largest frame is `huge`", r2.stderr)
+            self.assertNotIn("@recursive(grow)", r2.stderr)
+
+    def test_p0201_help_mentions_grow(self):
+        src = """
+        fn f(n: u32) u32 { if n == 0 { 0 } else { f(n - 1) } }
+        pub fn main() i32 {
+            let _ = f(1)
+            0
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_program(tmp, "p0201.charmi", src)
+            r = subprocess.run(
+                [*compiler.command(), "check", path],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("error[P0201]", r.stderr)
+            self.assertIn("@recursive(grow)", r.stderr)
+
+    def test_wasm32_rejects_recursive_grow(self):
+        src = """
+        @recursive(grow)
+        fn down(n: u32) u32 { if n == 0 { 0 } else { down(n - 1) } }
+        pub fn main() i32 {
+            let _ = down(3)
+            0
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_program(tmp, "w.charmi", src)
+            r = subprocess.run(
+                [*compiler.command(), "check", "--target", "wasm32-wasi", path],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("error[F0204]", r.stderr)
+            self.assertIn("segment growth is not yet supported on wasm32", r.stderr)
+            self.assertIn("@recursive(max_depth = N)", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

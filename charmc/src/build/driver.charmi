@@ -36,9 +36,11 @@ import build.driver.link.stage_link
 import build.driver.link.word
 import build.driver.link.word2
 import build.driver.options.DEFAULT_MAIN_STACK
+import build.driver.options.DEFAULT_MAX_GROW_STACK
 import build.driver.options.Options
 import build.driver.options.TestScope
 import build.driver.options.choose_leak_check
+import build.driver.options.choose_max_grow_stack
 import build.driver.options.report_no_main
 import build.driver.options.test_roots
 import build.driver.path_ops.dirname
@@ -55,6 +57,7 @@ import build.driver.settle.stage_project
 import build.driver.static_checks.WasiFile
 import build.driver.static_checks.check_std_target
 import build.driver.static_checks.check_wasi_calls
+import build.driver.static_checks.check_wasm_grow
 import build.driver.static_checks.collect_wasi_files
 import build.driver.static_checks.uses_c_malloc
 import build.embed
@@ -781,6 +784,9 @@ pub const Result = linear struct {
     /// The main thread's stack and why (`choose_main_stack`).
     pub mut main_stack: u64,
     pub mut main_stack_how: Text,
+    /// The per-thread grown-stack cap and why (`choose_max_grow_stack`).
+    pub mut max_grow_stack: u64,
+    pub mut max_grow_stack_how: Text,
     /// The verified, unoptimized module text (`--emit-llvm`).
     pub mut ir_out: List(u8),
     /// The frame sizes LLVM reported (the `stack` stage).
@@ -877,6 +883,8 @@ pub const Result = linear struct {
             dump: List(u8).init(alloc),
             main_stack: DEFAULT_MAIN_STACK,
             main_stack_how: diagnostics.EMPTY,
+            max_grow_stack: DEFAULT_MAX_GROW_STACK,
+            max_grow_stack_how: diagnostics.EMPTY,
             ir_out: List(u8).init(alloc),
             frames: stack.frames_init(alloc),
             marked: 0,
@@ -1716,8 +1724,7 @@ pub fn do_stage(
             let sp = &mut res.sema ?? return Ok(false)
             let al = ds.alloc()
             callgraph.check_program(&mut res.cir, &mut sp.ts, ds, &p, al, &mut res.callgraph)?
-            let tg = opts.target ?? ""
-            if targets.os_of_triple(tg) == targets.WASI { check_wasi_calls(res, tg, ds)? }
+            check_callgraph_target(res, opts.target ?? "", ds)?
             return Ok(true)
         },
         "codegen" => {
@@ -1759,6 +1766,7 @@ fn stage_stack(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics
     let entry = program_entry(res)
     let alloc = ds.alloc()
     if res.sema.is_none() { return Ok(false) }
+    if res.max_grow_stack_how == diagnostics.EMPTY { choose_max_grow_stack(res, opts, ds)? }
     errdefer var how = List(u8).init(alloc)
     put(&mut how, ds.get_text(res.main_stack_how))?
     var bound: i128 = 0
@@ -1782,7 +1790,12 @@ fn stage_stack(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics
             res.main_stack as i128,
             how.as_slice(),
             ds,
-            stack.EntryKind { c_entry: false, thread_site: None, fiber: false },
+            stack.EntryKind {
+                c_entry: false,
+                thread_site: None,
+                fiber: false,
+                grow_segment: false
+            },
             if want_report { Some(&mut report) } else { None },
         )?
         if want_report {
@@ -1835,6 +1848,47 @@ fn all_entry_bounds(
     Ok()
 }
 
+fn check_callgraph_target(res: &mut Result, tg: []u8, ds: &mut Diagnostics) Abort!void {
+    if targets.os_of_triple(tg) == targets.WASI { check_wasi_calls(res, tg, ds)? }
+    if targets.arch_of_triple(tg) == targets.WASM32 { check_wasm_grow(res, tg, ds)? }
+    Ok()
+}
+
+fn check_grow_entry(
+    c: &Cir,
+    ts: &sema.types.Types,
+    g: &callgraph.CallGraph,
+    plan: &stack.StackPlan,
+    i: u32,
+    cap: u64,
+    cap_how: Text,
+    ds: &mut Diagnostics,
+    report: bool,
+    rows: &mut List(u8),
+) Abort!void {
+    let alloc = ds.alloc()
+    errdefer var ghow = List(u8).init(alloc)
+    put(&mut ghow, ds.get_text(cap_how))?
+    let req = stack.check_stack_bounds(
+        alloc,
+        c,
+        ts,
+        g,
+        plan,
+        i,
+        cap as i128,
+        ghow.as_slice(),
+        ds,
+        stack.EntryKind { c_entry: false, thread_site: None, fiber: false, grow_segment: true },
+        None,
+    )?
+    ghow.deinit()
+    if report {
+        stack.report_row(c, g, plan, "grow", i, None, req, cap as i128, ds, rows)?
+    }
+    Ok()
+}
+
 // P0202 for function `fid` (graph index `i`) as an entry: called from C, against what a C caller leaves; each
 // thread std.thread starts there, against its `stack_size`; each fiber std.fiber starts.  With `rows`, a
 // `--stack-report` row (when `report`) for each spawn.
@@ -1863,18 +1917,47 @@ fn entry_bounds(
             callgraph.FOREIGN_STACK as i128,
             "a C caller must leave",
             ds,
-            stack.EntryKind { c_entry: true, thread_site: None, fiber: false },
+            stack.EntryKind { c_entry: true, thread_site: None, fiber: false, grow_segment: false },
             None,
         )?
     }
     if not func.reachable { return Ok() }
+    if func.grow_stack {
+        check_grow_entry(
+            &res.cir,
+            ts,
+            g,
+            plan,
+            i,
+            res.max_grow_stack,
+            res.max_grow_stack_how,
+            ds,
+            report,
+            rows,
+        )?
+    }
+    check_thread_entries(&res.cir, ts, g, plan, i, func.thread_entries, ds, report, rows)
+}
+
+fn check_thread_entries(
+    c: &Cir,
+    ts: &sema.types.Types,
+    g: &callgraph.CallGraph,
+    plan: &stack.StackPlan,
+    i: u32,
+    entries: cir.Range,
+    ds: &mut Diagnostics,
+    report: bool,
+    rows: &mut List(u8),
+) Abort!void {
+    let alloc = ds.alloc()
     defer var tes = List(u32).init(alloc)
-    tes.extend_from_slice(res.cir.u32_list(func.thread_entries))?
+    tes.extend_from_slice(c.u32_list(entries))?
     for ti in tes.as_slice() {
-        let te = *res.cir.threads.get(ti as usize)?
+        let te = *c.threads.get(ti as usize)?
         let spawned = stack.check_stack_bounds(
             alloc,
-            &res.cir,
+            c,
             ts,
             g,
             plan,
@@ -1882,13 +1965,18 @@ fn entry_bounds(
             te.stack as i128,
             "given to `spawn`",
             ds,
-            stack.EntryKind { c_entry: false, thread_site: Some(te.site), fiber: te.fiber },
+            stack.EntryKind {
+                c_entry: false,
+                thread_site: Some(te.site),
+                fiber: te.fiber,
+                grow_segment: false
+            },
             None,
         )?
         if report {
             let kind = if te.fiber { "fiber" } else { "thread" }
             stack.report_row(
-                &res.cir,
+                c,
                 g,
                 plan,
                 kind,
@@ -2030,6 +2118,8 @@ pub fn result_reset_backend(res: &mut Result, marked: u32, alloc: mem.Allocator)
     res.needs_libm = false
     res.main_stack = DEFAULT_MAIN_STACK
     res.main_stack_how = diagnostics.EMPTY
+    res.max_grow_stack = DEFAULT_MAX_GROW_STACK
+    res.max_grow_stack_how = diagnostics.EMPTY
     res.stack_bound = 0
     res.marked = marked
     res.libc_dir = None

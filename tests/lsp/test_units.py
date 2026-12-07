@@ -408,6 +408,31 @@ class PipelineTest(ServerTest):
                 "}\n")
         self.assertEqual(self.doc(text).codes(), [("P0201", 3)])
 
+    def test_recursive_grow_accepted_and_hovered(self):
+        text = (
+            "@recursive(grow)\n"
+            "fn down(n: u32) u32 {\n"
+            "    if n == 0 { return 0 }\n"
+            "    down(n - 1) +% 1\n"
+            "}\n"
+            "@recursive(grow, max_depth = 8)\n"
+            "fn bounded(n: u32) !u32 {\n"
+            "    if n == 0 { return Ok(0) }\n"
+            "    bounded(n - 1)\n"
+            "}\n"
+            "pub fn main() i32 {\n"
+            "    let _ = down(3)\n"
+            "    let _ = bounded(3)\n"
+            "    0\n"
+            "}\n"
+        )
+        d = self.doc(text)
+        self.assertEqual(d.codes(), [])
+        h = d.hover(text.index("recursive"))
+        self.assertIsNotNone(h)
+        self.assertIn("@recursive(grow)", h[0])
+        self.assertIn("stack segments on demand", h[0])
+
 
 class FaultInjectionTest(unittest.TestCase):
     """A failure of the compiler inside a stage is an I0001 diagnostic naming
