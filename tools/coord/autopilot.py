@@ -232,6 +232,38 @@ def tail(r: Result, n: int = 3) -> str:
     return " | ".join(r.out.strip().splitlines()[-n:])[:300]
 
 
+def main_on_trunk(env: Env, trunk_sha: str) -> bool:
+    """True when the main checkout is on the trunk, moving it there itself when it has no local changes (an agent's
+    jj operation left it on a lane branch for 4 h, 2026-12-07); real local changes skip the install and file a bug."""
+    branch = env.vcs("branch").out.strip()
+    on_trunk = branch == TRUNK
+    dirty = env.vcs("blocking-changes" if on_trunk else "status").out.strip()
+    if on_trunk and not dirty:
+        return True
+    if dirty:
+        what = "dirty" if on_trunk else f"on {branch} with local changes"
+        env.log("SKIPPED", f"install {trunk_sha[:9]}: main checkout {what}", waves=True)
+        file_checkout_bug(env, what)
+        return False
+    if env.dry:
+        env.log("DRY", f"would move main checkout from {branch} to {TRUNK}")
+        return True
+    if not env.vcs("checkout-trunk", TRUNK).ok:
+        env.log("SKIPPED", f"install {trunk_sha[:9]}: cannot move main checkout from {branch} to {TRUNK}", waves=True)
+        file_checkout_bug(env, f"on {branch}, not movable to {TRUNK}")
+        return False
+    env.log("MOVED", f"main checkout from {branch or 'a detached HEAD'} to {TRUNK}", waves=True)
+    return True
+
+
+def file_checkout_bug(env: Env, what: str) -> None:
+    """Tell the coordinator (bugs.jsonl, deduped by append_bug) that installs are blocked by the main checkout."""
+    import queue_runner as qr
+    qr.append_bug({"id": f"autopilot-main-checkout-{env.stamp()[:10]}", "area": "autopilot: main checkout blocks install",
+                   "severity": "blocks-landing", "lane": "autopilot",
+                   "detail": f"{env.main} is {what}; the autopilot skips every install until it is clean and on {TRUNK}"})
+
+
 def install_pass(env: Env, state: dict) -> None:
     git = env.git
     if not git("fetch", "-q", "origin").ok:
@@ -243,10 +275,8 @@ def install_pass(env: Env, state: dict) -> None:
         if trunk_sha != installed:
             state["installed"] = trunk_sha  # a move that touches no compiler input: nothing to install
         return
-    branch = env.vcs("branch").out.strip()
-    dirty = env.vcs("blocking-changes").out.strip()
-    if branch != TRUNK or dirty:
-        return env.log("SKIPPED", f"install {trunk_sha[:9]}: main checkout {'dirty' if dirty else 'on ' + branch}", waves=True)
+    if not main_on_trunk(env, trunk_sha):
+        return
     if env.dry:
         return env.log("DRY", f"would install {trunk_sha[:9]} ({reason})")
     if not env.vcs("fast-forward", ORIGIN_TRUNK).ok:

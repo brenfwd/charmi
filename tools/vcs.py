@@ -693,6 +693,21 @@ def fast_forward(to: str, cwd: str = ".", branch_name: str = "") -> bool:
     return True
 
 
+def checkout_trunk(trunk: str, cwd: str = ".") -> bool:
+    """Move a checkout with no local changes onto `trunk` fast-forwarded to `origin/<trunk>` (an agent's operation left
+    it on a lane branch).  False when it has changes, or `trunk` has commits `origin/<trunk>` lacks."""
+    if status(cwd):
+        return False
+    target = f"origin/{trunk}"
+    if kind(cwd) == "git":
+        return git(cwd, "checkout", "-q", trunk).returncode == 0 and git(cwd, "merge", "-q", "--ff-only", target).returncode == 0
+    _jj(cwd, "git", "import", "--quiet", check=False)
+    if has_branch(trunk, cwd) and not is_ancestor(trunk, target, cwd):
+        return False
+    _jj(cwd, "bookmark", "set", "--quiet", trunk, "-r", rev(target, cwd), read_only=True)
+    return _jj(cwd, "new", "--quiet", trunk, check=False).returncode == 0
+
+
 def blocking_changes(cwd: str = ".") -> list[str]:
     """The uncommitted tracked changes that stop a checkout update: git's dirty paths; [] in jj, where the
     working copy is a commit that simply moves along."""
@@ -745,6 +760,7 @@ OPS = {  # CLI: op -> (function, number of positional args it takes at least, pr
     "git-worktree-add": git_worktree_add, "git-worktree-remove": git_worktree_remove, "merge": merge,
     "fast-forward": fast_forward, "resolve": resolve, "conflicts": conflicts, "undo": undo, "op-log": op_log,
     "rebase": rebase, "workspace-remove": workspace_remove, "workspace-owner": workspace_owner, "workspace-path": workspace_path, "blocking-changes": blocking_changes,
+    "checkout-trunk": checkout_trunk,
 }
 USAGE = """usage: vcs.py [-C DIR] OP [ARGS]
   kind | root | main | git-dir | head | branch        detected VCS, checkout top, main checkout, shared .git, ...

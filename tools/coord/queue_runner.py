@@ -909,6 +909,9 @@ def update_checkout(main: str) -> None:
     if not fetch_or_log(main, TRUNK):
         return
     branch = vcs.branch(main)
+    if branch not in ("", TRUNK) and vcs.checkout_trunk(TRUNK, main):  # a lane branch left by an agent, no local changes
+        print(f"queue: MOVED {main} from {branch} to {TRUNK}", file=sys.stderr)
+        return
     if branch != TRUNK and (branch or vcs.status(main, untracked=False)):  # a clean detached HEAD is taken onto the trunk
         print(f"queue: {main} is on {branch or 'a detached HEAD'}, not {TRUNK}: the runner runs its code", file=sys.stderr)
         return

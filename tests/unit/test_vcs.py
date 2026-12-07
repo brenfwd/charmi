@@ -227,6 +227,26 @@ class Cases:
         with open(os.path.join(self.main, "a.txt"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "edited\n")  # the working-copy change came along
 
+    def put_main_on_side_branch(self) -> None:
+        """What an agent's `jj new`/`git checkout` left behind: the main checkout on a lane branch."""
+        if self.MODE == "git":
+            self.sh(self.main, "git", "checkout", "-q", "-b", "side")
+            return
+        self.sh(self.main, "jj", "bookmark", "create", "side", "-r", "@")
+        self.sh(self.main, "jj", "new", "side")
+
+    def test_checkout_trunk_moves_a_change_free_checkout(self) -> None:
+        self.put_main_on_side_branch()
+        self.assertEqual(vcs.branch(self.main), "side")
+        self.assertTrue(vcs.checkout_trunk(self.trunk, self.main))
+        self.assertEqual(vcs.branch(self.main), self.trunk)
+
+    def test_checkout_trunk_refuses_local_changes(self) -> None:
+        self.put_main_on_side_branch()
+        write(self.main, "a.txt", "edited\n")
+        self.assertFalse(vcs.checkout_trunk(self.trunk, self.main))
+        self.assertEqual(vcs.branch(self.main), "side")
+
     def test_fast_forward_to_a_commit_only_git_fetched(self) -> None:
         # 2026-12-07: the runner's after_landing fetched with plain git and jj did not know the new master yet
         other = os.path.join(self.tmp, "pusher")

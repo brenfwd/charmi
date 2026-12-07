@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools", "coord"))
@@ -110,6 +111,10 @@ class PassTests(unittest.TestCase):
         os.makedirs(os.path.join(self.main, "build", "bin"))
         with open(os.path.join(self.main, "build", "bin", "charmc"), "w") as f:
             f.write("old")
+        queue_dir = os.path.join(self.tmp.name, "queue")
+        patched = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": queue_dir})
+        patched.start()
+        self.addCleanup(patched.stop)
         self.world = FakeWorld()
         self.clock = datetime.datetime(2026, 11, 30, 5, 0, 0, tzinfo=datetime.timezone.utc)
         self.master_ci = os.path.join(self.tmp.name, "latest")
@@ -133,6 +138,32 @@ class PassTests(unittest.TestCase):
         self.assertIn("SKIPPED install", self.log_text())
         self.assertFalse(self.world.ran("fast-forward"))
         self.assertEqual(state["installed"], "a" * 40)
+
+    def test_install_moves_clean_checkout_off_lane_branch(self):
+        self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
+        self.world.when(f"{self.main} branch", out="infra-loop\n")
+        self.world.when("try run", 0, "smoke ok\n")
+        state = {"installed": "a" * 40}
+        ap.install_pass(self.env, state)
+        self.assertTrue(self.world.ran(f"checkout-trunk {ap.TRUNK}"))
+        self.assertIn(f"MOVED main checkout from infra-loop to {ap.TRUNK}", self.log_text())
+        self.assertEqual(state["installed"], self.trunk)
+
+    def test_install_off_trunk_with_changes_skips_and_files_bug_once(self):
+        import queue_runner as qr
+        bugs = os.path.join(self.tmp.name, "bugs.jsonl")
+        self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
+        self.world.when(f"{self.main} branch", out="infra-loop\n")
+        self.world.when(f"{self.main} status", out="foo\n")
+        state = {"installed": "a" * 40}
+        old, qr.BUGS_JSONL = qr.BUGS_JSONL, bugs
+        self.addCleanup(setattr, qr, "BUGS_JSONL", old)
+        ap.install_pass(self.env, state)
+        ap.install_pass(self.env, state)
+        self.assertFalse(self.world.ran("checkout-trunk"))
+        self.assertIn("SKIPPED install", self.log_text())
+        with open(bugs) as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
 
     def test_install_ok_records_sha(self):
         self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
