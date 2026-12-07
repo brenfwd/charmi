@@ -33,7 +33,7 @@ import defer_let  # noqa: E402
 from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
-CHECKS = ("scratch", "trailer", "lint", "defer-let", "fmt", "seed")  # `--only` names, in run order
+CHECKS = ("scratch", "trailer", "lint", "recipes", "defer-let", "fmt", "seed")  # `--only` names, in run order
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
 
 
@@ -47,6 +47,13 @@ def check_scratch_tracked(root: str = ROOT) -> list[str]:
     if r.returncode != 0:
         return []
     return sorted({ln.strip() for ln in r.stdout.splitlines() if ln.strip()})
+
+
+def recipes_stale(root: str = ROOT) -> bool:
+    """Is the generated vendored-recipe table (charmc's recipes.charmi) out of date with tools/cdep_build.py's inputs?"""
+    import cdep_build
+    with open(os.path.join(root, os.path.relpath(cdep_build.RECIPES_PATH, cdep_build.ROOT)), encoding="utf-8") as f:
+        return f.read() != cdep_build.recipes_charmi()
 
 
 def _newest_executable(patterns: list[str]) -> str:
@@ -260,6 +267,15 @@ def run_preflight(
             print("preflight: FAIL: lint (run `./x lint`)", file=sys.stderr)
             return 1
         lap.done("lint")
+
+    # 1b'. The generated vendored-recipe table matches deps.toml and the recipe files (a stale one fails master-ci).
+    if wanted("recipes"):
+        stale = recipes_stale(root)
+        lap.done("recipes")
+        if stale:
+            print("preflight: FAIL: charmc/src/backend/staticlink/recipes.charmi is stale "
+                  "(run `uv run python tools/cdep_build.py recipes`, or `./x regen`)", file=sys.stderr)
+            return 1
 
     changed = changed_files(base, root)
     cc = ""

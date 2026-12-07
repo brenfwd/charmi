@@ -1,6 +1,6 @@
 #!/bin/sh
 # regen.sh [--no-commit] (cwd: a checkout/worktree):
-# Regenerate generated test data (VS Code spec examples/snapshots, and any unassigned decision files in
+# Regenerate generated files (the vendored-recipe table charmc/src/backend/staticlink/recipes.charmi, VS Code spec snapshots, and any unassigned decision files in
 # docs/decisions/unassigned/*.md) and commit them unless --no-commit.  Needs no charmc: charmc's dump goldens are a
 # curated set, updated by hand in the lane that changes them (tests/charmc/golden.py --update).
 # Decision numbers are the train's alone (`--train`, passed by the queue runner): in a lane the notes stay in
@@ -29,7 +29,7 @@ mkdir -p "$L"
 
 charmi_scope
 
-outputs="editors/vscode/test/grammar/spec"
+outputs="editors/vscode/test/grammar/spec charmc/src/backend/staticlink/recipes.charmi"
 if [ -n "$train" ]; then
     outputs="docs/decisions.md docs/decisions/unassigned $outputs"
 else
@@ -47,6 +47,9 @@ step_done() {
     echo "regen: $1 $((now - step_start)) s" >&2
     step_start=$now
 }
+
+python3 -I "$S/../cdep_build.py" recipes || { echo "regen: the vendored-recipe table failed" >&2; exit 1; }
+step_done "vendored recipes"
 
 if command -v bun >/dev/null 2>&1; then
     [ -d editors/vscode/node_modules ] || (cd editors/vscode && bun install --frozen-lockfile > /dev/null 2>&1)
