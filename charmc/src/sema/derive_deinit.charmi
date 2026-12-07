@@ -36,6 +36,7 @@ import sema.state_say.take
 import sema.state_values.CtVal
 import sema.stmts
 import sema.stmts_defer.release_name
+import sema.stmts_defer.sole_release_candidate
 import sema.trycoalesce.option_payload
 import sema.types
 import sema.types.Ty
@@ -501,6 +502,330 @@ fn deinit_decl(ck: &mut Checker, st: TypeId, sp: Span, hyg: u32) Abort!ast.NodeI
     }))
 }
 
+const CK_NONE: u8 = 0
+const CK_DRAIN: u8 = 1
+const CK_MAP: u8 = 2
+const CK_SHARED: u8 = 3
+
+fn field_ty(ts: &types.Types, t: TypeId, name: []u8) ?TypeId {
+    let idx = ts.field_index(t, name) ?? return None
+    let s = ts.struct_of(t) ?? return None
+    Some((s.fields.get(idx as usize) ?? return None).ty)
+}
+
+fn assoc_type_const(ck: &mut Checker, t: TypeId, name: []u8, at: Span) Abort!?TypeId {
+    var i: usize = 0
+    while assoc_at(&ck.ts, t, i) is Some(a) {
+        i +%= 1
+        if ck.ts.text(a.name) != name { continue }
+        let v = consts.eval_const(ck, a.sym, at)?
+        return Ok(
+            match v.value {
+                CtVal.Type(ty) => Some(ty),
+                CtVal.V(Value.Type(ty)) => Some(ty),
+                _ => None,
+            },
+        )
+    }
+    Ok(None)
+}
+
+fn pointee_ty(ts: &types.Types, t: TypeId) ?TypeId {
+    if ts.kind(t) is Ty.RawPtr(p) { return Some(p.pointee) }
+    None
+}
+
+fn container_tag(ts: &types.Types, t: TypeId) u8 {
+    let si = ts.struct_of(t) ?? return 0u8
+    let full = ts.text(si.name)
+    if mem.starts_with(full, "std.collections.map.Map(") { return 1u8 }
+    if mem.starts_with(full, "std.collections.List(") or
+        mem.starts_with(full, "std.collections.seq.Deque(") or
+        mem.starts_with(full, "std.collections.seq.Slab(") or
+        mem.starts_with(full, "std.collections.seq.PriorityQueue(") {
+        return 2u8
+    }
+    if mem.starts_with(full, "std.collections.map.Set(") { return 3u8 }
+    if mem.starts_with(full, "std.sync.channels.Channel(") { return 4u8 }
+    if mem.starts_with(full, "std.sync.owned.Rx(") { return 5u8 }
+    if mem.starts_with(full, "std.sync.Shared(") { return 6u8 }
+    0u8
+}
+
+fn tuple_elem_at(ck: &mut Checker, tuple_ty: TypeId, idx: u32) ?TypeId {
+    if ck.ts.kind(tuple_ty) is Ty.Tuple(e) and idx < e.len {
+        return Some(ck.ts.elem(e, idx))
+    }
+    None
+}
+
+/// `(CK_*, element_or_inner_ty)` for standard containers and `Shared(T)`.
+fn container_kind(ck: &mut Checker, t: TypeId, at: Span) Abort!(u8, TypeId) {
+    match container_tag(&ck.ts, t) {
+        1u8 => {
+            let owns = assoc_type_const(ck, t, "OWNS", at)? ?? return Ok((CK_NONE, t))
+            let val = tuple_elem_at(ck, owns, 1) ?? return Ok((CK_NONE, t))
+            Ok((CK_MAP, val))
+        },
+        2u8 => {
+            let elem = assoc_type_const(ck, t, "OWNS", at)? ?? return Ok((CK_NONE, t))
+            Ok((CK_DRAIN, elem))
+        },
+        3u8 => {
+            let map_ty = field_ty(&ck.ts, t, "m") ?? return Ok((CK_NONE, t))
+            let owns = assoc_type_const(ck, map_ty, "OWNS", at)? ?? return Ok((CK_NONE, t))
+            let elem = tuple_elem_at(ck, owns, 0) ?? return Ok((CK_NONE, t))
+            Ok((CK_DRAIN, elem))
+        },
+        4u8 => {
+            let q_ty = field_ty(&ck.ts, t, "q") ?? return Ok((CK_NONE, t))
+            let elem = assoc_type_const(ck, q_ty, "OWNS", at)? ?? return Ok((CK_NONE, t))
+            Ok((CK_DRAIN, elem))
+        },
+        5u8 => {
+            let cell_ptr = field_ty(&ck.ts, t, "cell") ?? return Ok((CK_NONE, t))
+            let cell_ty = pointee_ty(&ck.ts, cell_ptr) ?? return Ok((CK_NONE, t))
+            let ch_ty = field_ty(&ck.ts, cell_ty, "ch") ?? return Ok((CK_NONE, t))
+            let q_ty = field_ty(&ck.ts, ch_ty, "q") ?? return Ok((CK_NONE, t))
+            let elem = assoc_type_const(ck, q_ty, "OWNS", at)? ?? return Ok((CK_NONE, t))
+            Ok((CK_DRAIN, elem))
+        },
+        6u8 => {
+            let cell_ptr = field_ty(&ck.ts, t, "cell") ?? return Ok((CK_NONE, t))
+            let cell_ty = pointee_ty(&ck.ts, cell_ptr) ?? return Ok((CK_NONE, t))
+            let inner = field_ty(&ck.ts, cell_ty, "value") ?? return Ok((CK_NONE, t))
+            Ok((CK_SHARED, inner))
+        },
+        _ => Ok((CK_NONE, t)),
+    }
+}
+
+/// The void consuming method name for `t`: its `@release`/`deinit` when it returns `void`, else its sole `fn(self: Self) void` method.
+fn void_release_method(ck: &mut Checker, t: TypeId) ?[]u8 {
+    if release_name(ck, t) is Some(m) {
+        var i: usize = 0
+        while assoc_at(&ck.ts, t, i) is Some(a) {
+            i +%= 1
+            if a.name == m and consumes_to_void(ck, t, a) { return Some(ck.ts.text(m)) }
+        }
+        return None
+    }
+    if sole_release_candidate(ck, t) is Some(m) { return Some(ck.ts.text(m)) }
+    None
+}
+
+fn append_drain_release(
+    ck: &mut Checker,
+    expr_name: []u8,
+    inner: TypeId,
+    out: &mut List(u8),
+) Abort!void {
+    out.extend_from_slice(expr_name)?
+    out.extend_from_slice(".drain_into(")?
+    defer var rel_buf = List(u8).init(ck.alloc)
+    if void_release_method(ck, inner) is Some(m) { rel_buf.extend_from_slice(m)? }
+    let sname = short_name(&ck.ts, inner)
+    if rel_buf.len() > 0 and sname.len > 0 {
+        out.extend_from_slice(sname)?
+        out.extend_from_slice(".")?
+        out.extend_from_slice(&rel_buf)?
+    } else if rel_buf.len() > 0 {
+        out.extend_from_slice("fn (x) { x.")?
+        out.extend_from_slice(&rel_buf)?
+        out.extend_from_slice("() }")?
+    } else {
+        out.extend_from_slice("fn (x) { ... }")?
+    }
+    out.extend_from_slice(")")
+}
+
+fn append_map_release(
+    ck: &mut Checker,
+    expr_name: []u8,
+    inner: TypeId,
+    out: &mut List(u8),
+) Abort!void {
+    out.extend_from_slice(expr_name)?
+    out.extend_from_slice(".drain_into(fn (_, v) { ")?
+    if void_release_method(ck, inner) is Some(m) {
+        out.extend_from_slice("v.")?
+        out.extend_from_slice(m)?
+        out.extend_from_slice("()")?
+    } else {
+        out.extend_from_slice("...")?
+    }
+    out.extend_from_slice(" })")
+}
+
+fn append_shared_release(
+    ck: &mut Checker,
+    expr_name: []u8,
+    inner: TypeId,
+    at: Span,
+    depth: u32,
+    out: &mut List(u8),
+) Abort!void {
+    out.extend_from_slice(expr_name)?
+    out.extend_from_slice(".deinit_with(")?
+    let (ikind, _) = container_kind(ck, inner, at)?
+    if ikind != CK_NONE {
+        out.extend_from_slice("fn (v) { ")?
+        append_release_expr(ck, "v", inner, at, depth +% 1, out)?
+        out.extend_from_slice(" }")?
+    } else {
+        defer var rel_buf = List(u8).init(ck.alloc)
+        if void_release_method(ck, inner) is Some(m) { rel_buf.extend_from_slice(m)? }
+        let sname = short_name(&ck.ts, inner)
+        if rel_buf.len() > 0 and sname.len > 0 {
+            out.extend_from_slice(sname)?
+            out.extend_from_slice(".")?
+            out.extend_from_slice(&rel_buf)?
+        } else {
+            out.extend_from_slice("fn (v) { ... }")?
+        }
+    }
+    out.extend_from_slice(")")
+}
+
+fn append_direct_release(
+    ck: &mut Checker,
+    expr_name: []u8,
+    ty: TypeId,
+    out: &mut List(u8),
+) Abort!void {
+    if release_name(ck, ty) is Some(m) {
+        var fal = false
+        var i: usize = 0
+        while assoc_at(&ck.ts, ty, i) is Some(a) {
+            i +%= 1
+            if a.name == m {
+                fal = release_of(ck, ty, a) is types.SelfRelease.ReturnsResult
+                break
+            }
+        }
+        out.extend_from_slice(expr_name)?
+        out.extend_from_slice(".")?
+        out.extend_from_slice(ck.ts.text(m))?
+        out.extend_from_slice(if fal { "()?" } else { "()" })?
+        return Ok()
+    }
+    if sole_release_candidate(ck, ty) is Some(m) {
+        out.extend_from_slice(expr_name)?
+        out.extend_from_slice(".")?
+        out.extend_from_slice(ck.ts.text(m))?
+        out.extend_from_slice("()")?
+        return Ok()
+    }
+    let sname = short_name(&ck.ts, ty)
+    if sname.len > 0 {
+        out.extend_from_slice("let ")?
+        out.extend_from_slice(sname)?
+        out.extend_from_slice(" { .. } = ")?
+        out.extend_from_slice(expr_name)?
+    } else {
+        out.extend_from_slice("/* consume ")?
+        out.extend_from_slice(expr_name)?
+        out.extend_from_slice(" */")?
+    }
+    Ok()
+}
+
+@recursive(max_depth = 16)
+fn append_release_expr(
+    ck: &mut Checker,
+    expr_name: []u8,
+    ty: TypeId,
+    at: Span,
+    depth: u32,
+    out: &mut List(u8),
+) Abort!void {
+    if depth >= 8 { return Ok(out.extend_from_slice("/* ... */")?) }
+    if option_payload(&mut ck.ts, ty) is Some(p) {
+        out.extend_from_slice("if ")?
+        out.extend_from_slice(expr_name)?
+        out.extend_from_slice(" is Some(v) { ")?
+        append_release_expr(ck, "v", p, at, depth +% 1, out)?
+        return Ok(out.extend_from_slice(" }")?)
+    }
+    if ck.ts.kind(ty) is Ty.Array(a) {
+        out.extend_from_slice("for x in ")?
+        out.extend_from_slice(expr_name)?
+        out.extend_from_slice(" { ")?
+        append_release_expr(ck, "x", a.elem, at, depth +% 1, out)?
+        return Ok(out.extend_from_slice(" }")?)
+    }
+    let (kind, inner) = container_kind(ck, ty, at)?
+    if kind == CK_DRAIN { return append_drain_release(ck, expr_name, inner, out) }
+    if kind == CK_MAP { return append_map_release(ck, expr_name, inner, out) }
+    if kind == CK_SHARED { return append_shared_release(ck, expr_name, inner, at, depth, out) }
+    append_direct_release(ck, expr_name, ty, out)
+}
+
+fn append_deinit_skeleton(ck: &mut Checker, st: TypeId, at: Span, out: &mut List(u8)) Abort!void {
+    let n = match ck.ts.struct_of(st) {
+        Some(s) => s.fields.len(),
+        None => return Ok(),
+    }
+    out.extend_from_slice("`let ")?
+    out.extend_from_slice(short_name(&ck.ts, st))?
+    out.extend_from_slice(" { ")?
+    for i in 0..n {
+        if i > 0 { out.extend_from_slice(", ")? }
+        let f = match ck.ts.struct_of(st) {
+            Some(s) => *(s.fields.get(i) ?? return Ok()),
+            None => return Ok(),
+        }
+        let lin = is_linear(&mut ck.ts, f.ty)?
+        out.extend_from_slice(ck.ts.text(f.name))?
+        if not lin { out.extend_from_slice(": _")? }
+    }
+    out.extend_from_slice(" } = self`")?
+    var any = false
+    var k = n
+    while k > 0 {
+        k -%= 1
+        let f = match ck.ts.struct_of(st) {
+            Some(s) => *(s.fields.get(k) ?? return Ok()),
+            None => return Ok(),
+        }
+        if not is_linear(&mut ck.ts, f.ty)? { continue }
+        out.extend_from_slice(if not any { ", then `" } else { "`, `" })?
+        any = true
+        defer var fname = List(u8).init(ck.alloc)
+        fname.extend_from_slice(ck.ts.text(f.name))?
+        append_release_expr(ck, &fname, f.ty, at, 0, out)?
+    }
+    if any { out.extend_from_slice("`")? }
+    Ok()
+}
+
+fn field_blocker_help(
+    ck: &mut Checker,
+    st: TypeId,
+    f: types.StructField,
+    at: Span,
+) Abort!?diagnostics.Text {
+    defer var skel = List(u8).init(ck.alloc)
+    append_deinit_skeleton(ck, st, at, &mut skel)?
+    say(ck, "`")?
+    say_ty(ck, st)?
+    say(ck, "` gets no derived `deinit`: its field `")?
+    say_ts_text(ck, f.name)?
+    say(ck, ": ")?
+    say_ty(ck, f.ty)?
+    say(
+        ck,
+        if has_member(ck, f.ty, DEINIT) {
+            "` declares `DISPOSABLE = false`: its elements need a decision; write `pub fn deinit(self: Self) void`: "
+        } else {
+            "` is linear and has no `deinit(self: Self) void` (releasing it can fail or needs a decision); write `pub fn deinit(self: Self) void`: "
+        },
+    )?
+    say(ck, &skel)?
+    say(ck, " (spec 4.9)")?
+    Ok(Some(take(ck)?))
+}
+
 /// The help of N0004 "no method named `deinit`" on a linear struct that derives none: which field, or the
 /// opt-out, stops it.
 pub fn no_deinit_help(ck: &mut Checker, st: TypeId, at: Span) Abort!?diagnostics.Text {
@@ -525,25 +850,7 @@ pub fn no_deinit_help(ck: &mut Checker, st: TypeId, at: Span) Abort!?diagnostics
             None => return Ok(None),
         }
         if is_linear(&mut ck.ts, f.ty)? { owns = true }
-        if releasable(ck, f.ty, at)? { continue }
-        say(ck, "`")?
-        say_ty(ck, st)?
-        say(ck, "` gets no derived `deinit`: its field `")?
-        say_ts_text(ck, f.name)?
-        say(ck, ": ")?
-        say_ty(ck, f.ty)?
-        if has_member(ck, f.ty, DEINIT) {
-            say(
-                ck,
-                "` declares `DISPOSABLE = false`: its elements need a decision (`drain()` them); write `pub fn deinit(self: Self) void` that destructures the value and releases each field (spec 4.9)",
-            )?
-            return Ok(Some(take(ck)?))
-        }
-        say(
-            ck,
-            "` is linear and has no `deinit(self: Self) void` (releasing it can fail or needs a decision); write `pub fn deinit(self: Self) void` (or a fallible `close`) that destructures the value and releases each field (spec 4.9)",
-        )?
-        return Ok(Some(take(ck)?))
+        if not releasable(ck, f.ty, at)? { return field_blocker_help(ck, st, f, at) }
     }
     say(ck, "`")?
     say_ty(ck, st)?

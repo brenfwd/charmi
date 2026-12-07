@@ -5,6 +5,7 @@ import std.collections.base.DrainOf
 import std.collections.base.EmptyOf
 import std.collections.base.OOM
 import std.collections.base.StepOf
+import std.collections.base.drain_each_into
 import std.collections.base.elem_message
 import std.collections.base.is_bytes
 import std.collections.base.reject_key
@@ -15,10 +16,12 @@ import std.collections.hashable
 import std.collections.keys_equal
 import std.collections.less_than
 import std.collections.orderable
+import std.heap
 import std.math
 import std.mem
 import std.meta.text
 import std.str
+import std.testing
 
 // Control bytes: a full slot holds the 7-bit tag H2 (0..0x7f).
 const CTRL_EMPTY: u8 = 0x80
@@ -571,7 +574,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         pub fn deinit(self: Self) void {
             comptime if not (mem.disposable(K) and mem.disposable(V)) {
                 @compile_error(
-                    "Map.deinit() would discard linear keys or values; give them deinit(self: Self) void and DISPOSABLE = true, or drain() the map, then free_empty() the marker it ends with",
+                    "Map.deinit() would discard linear keys or values; give them deinit(self: Self) void and DISPOSABLE = true, or drain it with drain_into() or drain()",
                 )
             }
             var me = self
@@ -615,6 +618,31 @@ pub fn Map(comptime K: type, comptime V: type) type {
                         d = rest
                     },
                     S.Done(e) => return e,
+                }
+            }
+        }
+
+        /// Consumes every `(key, value)` with `f(key, value)` and frees the table.
+        pub fn drain_into(self: Self, comptime F: fn(K, V) void, f: F) void {
+            comptime if F.linear {
+                @compile_error(
+                    "Map.drain_into() calls the closure once per entry, so it cannot own a linear capture (capture it by `&` or `&mut`, or use `for (k, v) in m.drain() { .. } |> _.free_empty()`)",
+                )
+            }
+            var mf = f
+            const S = StepOf(Map(K, V), (K, V))
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(kv, rest) => {
+                        let (k, v) = kv
+                        mf(k, v)
+                        d = rest
+                    },
+                    S.Done(e) => {
+                        e.free_empty()
+                        return
+                    },
                 }
             }
         }
@@ -897,7 +925,7 @@ pub fn Set(comptime T: type) type {
         pub fn deinit(self: Self) void {
             comptime if not mem.disposable(T) {
                 @compile_error(
-                    "Set.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the set, then free_empty() the marker it ends with",
+                    "Set.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain it with drain_into() or drain()",
                 )
             }
             let Self { m, alloc: _ } = self
@@ -931,6 +959,11 @@ pub fn Set(comptime T: type) type {
                     S.Done(e) => return e,
                 }
             }
+        }
+
+        /// Consumes every element with `f` and frees the table.
+        pub fn drain_into(self: Self, comptime F: fn(T) void, f: F) void {
+            drain_each_into(Set(T), T, F, self.drain(), f)
         }
 
         /// Borrows every element.
@@ -1191,4 +1224,39 @@ fn positions_of(comptime K: type, comptime V: type, entries: [](K, V), k: &K) ?(
         }
     }
     None
+}
+
+const MapBurnItem = linear struct {
+    n: u32,
+    pub fn burn(self: Self) void { let MapBurnItem { n: _ } = self }
+    pub fn hash(self: &Self) u64 { self.n as u64 }
+    pub fn eql(self: &Self, other: &Self) bool { self.n == other.n }
+}
+
+test "Map and Set drain_into consumes linear entries and frees storage" {
+    var m = Map(u32, MapBurnItem).init(heap.page())
+    match m.try_insert(1, MapBurnItem { n: 5 }) {
+        Ok(Some((_, o))) => o.burn(),
+        Ok(None) => {},
+        Err((_, _, b)) => b.burn(),
+    }
+    var map_sum: u32 = 0
+    m.drain_into(fn |&mut map_sum| (k, v) {
+        map_sum +%= k +% v.n
+        v.burn()
+    })
+    testing.expect(map_sum == 6)?
+
+    var s = Set(MapBurnItem).init(heap.page())
+    match s.try_insert(MapBurnItem { n: 9 }) {
+        Ok(Some(o)) => o.burn(),
+        Ok(None) => {},
+        Err((_, b)) => b.burn(),
+    }
+    var set_sum: u32 = 0
+    s.drain_into(fn |&mut set_sum| (x) {
+        set_sum +%= x.n
+        x.burn()
+    })
+    testing.expect(set_sum == 9)?
 }

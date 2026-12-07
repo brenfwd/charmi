@@ -167,7 +167,7 @@ fn send_all(sock: Socket, data: []u8) (IoError, Socket)!Socket {
 
 ### 4.8 Leaks
 
-Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. Shared ownership of an immutable value is `std.sync.Shared(T)` (counted handles, each linear and released by its own `deinit()`; the last one destroys the value); otherwise it uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A cycle of counted handles through interior mutability (a `Shared(Mutex(T))` whose value holds a handle to itself, an `Rx` sent into its own channel) is the one way safe code loses a value, which `--leak-check` reports; so a counted handle (`Shared`, `Tx`, `Rx`) cannot hold a value whose loss is unsound, a scoped thread's handle (C0005 at the type, and erasing one into a `linear dyn` is C0005 too). A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.  A data struct's `deinit` can be derived (4.9).
+Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. Shared ownership of an immutable value is `std.sync.Shared(T)` (counted handles, each linear and released by its own `deinit()`, or `deinit_with(f)` when `T` is not disposable; the last one destroys or hands the value to `f`); otherwise it uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A cycle of counted handles through interior mutability (a `Shared(Mutex(T))` whose value holds a handle to itself, an `Rx` sent into its own channel) is the one way safe code loses a value, which `--leak-check` reports; so a counted handle (`Shared`, `Tx`, `Rx`) cannot hold a value whose loss is unsound, a scoped thread's handle (C0005 at the type, and erasing one into a `linear dyn` is C0005 too). A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.  A data struct's `deinit` can be derived (4.9).
 
 ### 4.9 Derived release: owned data structs
 
@@ -213,6 +213,7 @@ defer m.deinit()   // derived: text, sender, thread
 ```
 
 When a struct derives none, `x.deinit()` is N0004 and its help names the reason: the field whose type has no
-infallible `deinit` (write the struct's `deinit` by hand, destructuring it and releasing that field), the token, or
+infallible `deinit` (including a container declaring `DISPOSABLE = false`, where the help writes out the
+destructure and `drain_into` / `deinit_with` calls and the language server offers a quick fix), the token, or
 `@linear(manual)`.  `@linear(manual)` takes exactly the argument `manual` and goes before a `struct` type
 expression or the `const` that binds it (I0002 otherwise).

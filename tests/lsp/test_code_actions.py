@@ -198,7 +198,7 @@ class CodeActionTest(unittest.TestCase):
         acts = self.actions_at("const Bag", 6)
         self.assertEqual(self.titles(acts), ["Generate `deinit` for `Bag`"])
         text, _ = self.after(acts[0])
-        self.assertIn("        items.drain_each(Buf.deinit).free_empty()\n", text)
+        self.assertIn("        items.drain_into(Buf.deinit)\n", text)
 
     def test_an_action_that_would_not_compile_is_not_offered(self):
         # `Mutex(Pinned).deinit()` needs a releasable `Pinned`, and `DISPOSABLE = false` says it is not: the check

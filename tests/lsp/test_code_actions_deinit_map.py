@@ -1,5 +1,5 @@
 """Generated `deinit` for a `Map` of linear values: the values
-are released by draining the map (`for (_, v) in m.drain() { v.deinit() } |> _.free_empty()`),
+are released by draining the map (`m.drain_into(fn (_, v) { v.deinit() })`),
 and a struct holding a type whose only release is fallible (`close() E!void`) gets no
 generated `deinit` (a body that propagates the first error would leak the other
 fields, and one that collects errors needs an error union the editor cannot name).  The
@@ -57,7 +57,7 @@ HUB_DEINIT = """\
 
     pub fn deinit(self: Self) void {
         let Hub { name: _, by_id } = self
-        for (_, v) in by_id.drain() { v.deinit() } |> _.free_empty()
+        by_id.drain_into(fn (_, v) { v.deinit() })
     }
 }
 """

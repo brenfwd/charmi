@@ -95,7 +95,7 @@ class FixPairsTest(unittest.TestCase):
             after = f.read()
         self.assertIn("    let c = open(1)\n    defer c.close()\n    let n = check(ok)?\n", after)
         self.assertIn("        let c = open(2)\n        defer c.close()\n        if i == 3 { break }\n", after)
-        self.assertIn("        for (_, v) in by_id.drain() { v.deinit() } |> _.free_empty()\n", after)
+        self.assertIn("        by_id.drain_into(fn (_, v) { v.deinit() })\n", after)
         self.assertIn("    defer h.deinit()\n", after)
         check = run("check", self.path)
         self.assertEqual(check.returncode, 0, check.stderr)
