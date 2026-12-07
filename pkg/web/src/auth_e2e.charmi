@@ -8,6 +8,7 @@ import auth.ApiToken
 import auth.Auth
 import auth.Principal
 import auth.Provider
+import harness
 import session.SessionCookie
 import session.User
 import sockets
@@ -15,16 +16,11 @@ import sockets.Socket
 import std.collections.List
 import std.env.Env
 import std.fiber
-import std.fiber.Scheduler
 import std.http
 import std.mem
 import std.net.SocketAddr
-import std.os.signal.Signal
-import std.sync.Channel
 import std.testing
 import std.time
-
-const STACK: usize = 262144
 
 // The longest summary a test reads back.
 const SUMMARY_MAX: usize = 512
@@ -69,8 +65,12 @@ const ROUTES = auth.secure(
             auth.require(auth.any_of(&["ci"]), http.post("/deploy", plain)),
         ),
         sockets.socket("/ws", hello),
+        auth.require(auth.cap(FRIDGIE), auth.get("/fridge", me)),
+        auth.require(auth.cap(FRIDGIE).with("role", "admin"), http.get("/fridge/admin", plain)),
     ),
 )
+
+const FRIDGIE: []u8 = "example.com/cap/fridgie"
 
 const TOKENS = [
     ApiToken { token: "ci-secret-0123456789", id: "ci" },
@@ -80,10 +80,10 @@ const TOKENS = [
 test "the route table shows what each route requires" {
     testing.expect_eq(
         []u8,
-        "GET /healthz  public\nGET /me  authenticated\nGET /plain  authenticated\nGET /statusz  operator\nGET /ada  check\nPOST /deploy  via(token) & any_of(ci)\nGET /ws  authenticated\n",
-        auth.route_table(ROUTES),
+        "GET /healthz  public\nGET /me  authenticated\nGET /plain  authenticated\nGET /statusz  operator\nGET /ada  check\nPOST /deploy  via(token) & any_of(ci)\nGET /ws  authenticated\nGET /fridge  cap(example.com/cap/fridgie)\nGET /fridge/admin  cap(example.com/cap/fridgie, role=admin)\n",
+        auth.route_table(ROUTES).as_bytes(),
     )?
-    testing.expect_eq([]u8, "GET /plain  none\n", auth.route_table(http.get("/plain", plain)))?
+    testing.expect_eq([]u8, "GET /plain  none\n", auth.route_table(http.get("/plain", plain)).as_bytes())?
 }
 
 // Sends `head`, reads to the end, and appends `<status>` (and `:<body>` when there is one) and a space to `out`.
@@ -129,28 +129,6 @@ fn complete(text: []u8) bool {
     body.len >= len
 }
 
-// Runs the server with `app` and `client` beside it on one scheduler; the client's summary, once the server stopped.
-fn with_server(env: &Env, app: &App, comptime F: type, client: F) !F.result {
-    defer var stops = Channel(Signal).init(env.allocator(), 1)?
-    let (stop, rx) = stops.split()
-    defer var rx = rx
-    defer var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
-    let addr = srv.local_addr()?
-    defer let sched = Scheduler.init(env.allocator(), env.clock())?
-    let server = sched.spawn_or_defer(STACK, fn |&mut srv, app, &mut rx| () {
-        srv.run(app, ROUTES, &mut rx)
-    })
-    let steps = sched.spawn_or_defer(STACK, fn |client, addr, stop| () F.result {
-        var c = client
-        let r = c(addr)
-        _ = stop.try_send(Signal.Terminate)
-        r
-    })
-    let r = steps.join()
-    server.join()
-    Ok(r)
-}
-
 // Each request of `reqs` (`<method> <path>|<extra header lines>`), summarized in order.
 fn run_all(env: &Env, addr: SocketAddr, reqs: [][]u8, out: &mut List(u8)) !void {
     for r in reqs {
@@ -171,10 +149,11 @@ fn run_all(env: &Env, addr: SocketAddr, reqs: [][]u8, out: &mut List(u8)) !void 
 // Each request of `reqs` against a server with `app`, summarized into `out`.
 fn summary(env: &Env, app: &App, reqs: [][]u8, out: &mut List(u8)) !void {
     // A fiber's result holds no reference: the summary comes back as bytes in an array.
-    let (bytes, len) = with_server(env, app, fn |env, reqs| (addr: SocketAddr) (
+    let (bytes, len) = harness.serve(env, app, ROUTES, fn |env, reqs| (c: &harness.Client) (
         [SUMMARY_MAX]u8,
         usize,
     ) {
+        let addr = c.addr()
         var mine = List(u8).init(env.allocator())
         if run_all(env, addr, reqs, &mut mine).is_err() { _ = mine.extend_from_slice("ERR") }
         var arr: [SUMMARY_MAX]u8 = [0u8] ** SUMMARY_MAX
@@ -286,4 +265,60 @@ test "a WebSocket handler that takes the principal: 401 before the upgrade witho
     // The second is upgraded (101) and its first frame is `{"n":2}`: the handler got principal `ci`.
     testing.expect(mem.starts_with(u8, got, "401:Unauthorized\n 101"))?
     testing.expect(mem.index_of_slice(u8, got, "{\"n\":2}").is_some())?
+}
+
+// What `tailscale serve --accept-app-caps=example.com/cap/fridgie` forwards: the tailnet name as Host, the grants.
+const TS_HOST: ([]u8, []u8) = ("Host", "fridgie.tail1.ts.net")
+const CAPS_HEADER: []u8 = "Tailscale-App-Capabilities"
+
+test "Tailscale app capability grants: a tagged device is a principal; a fact narrows a route; operators by cap" (
+    env: Env,
+) {
+    defer env.finish()
+    let app = App {
+        auth: Auth
+            .chain(&[Provider.Tailscale])
+            .caps(&[FRIDGIE])
+            .operator_caps(&[auth.cap(FRIDGIE).with("role", "admin")])
+    }
+    const TV = "{\"example.com/cap/fridgie\":[{\"id\":\"living-room-tv\",\"role\":\"viewer\"}]}"
+    const ADMIN = "{\"example.com/cap/fridgie\":[{\"role\":\"admin\"}],\"example.com/cap/other\":[{}]}"
+    const OTHER = "{\"example.com/cap/other\":[{\"role\":\"admin\"}]}"
+    let tailnet = http.Options.default().host("*.ts.net")
+    let got = harness.serve_with(&env, tailnet, &app, ROUTES, fn || (c: &harness.Client) [8]u16 {
+        [
+            c.get_as("/fridge", &[TS_HOST, (CAPS_HEADER, TV)]).status,
+            c.get_as("/fridge/admin", &[TS_HOST, (CAPS_HEADER, TV)]).status,
+            c.get_as("/fridge/admin", &[TS_HOST, (CAPS_HEADER, ADMIN)]).status,
+            c.get_as("/statusz", &[TS_HOST, (CAPS_HEADER, ADMIN)]).status,
+            c.get_as("/statusz", &[TS_HOST, (CAPS_HEADER, TV)]).status,
+            // A capability the app does not accept names nobody; nor does the header without the tailnet Host.
+            c.get_as("/fridge", &[TS_HOST, (CAPS_HEADER, OTHER)]).status,
+            c.get_as("/fridge", &[(CAPS_HEADER, TV)]).status,
+            // A user with the grant: the login is the id, the grant is on it.
+            c.get_as(
+                "/fridge/admin",
+                &[TS_HOST, ("Tailscale-User-Login", "ada@example.com"), (CAPS_HEADER, ADMIN)],
+            ).status,
+        ]
+    })?
+    testing.expect_eq([8]u16, [200, 403, 200, 200, 403, 401, 401, 200], got)?
+    let named = harness.serve_with(&env, tailnet, &app, ROUTES, fn || (c: &harness.Client) harness.Reply {
+        c.get_as("/fridge", &[TS_HOST, (CAPS_HEADER, TV)])
+    })?
+    testing.expect_eq([]u8, "living-room-tv", named.text())?
+}
+
+test "a principal's caps from a list: web.cap matches any provider's grants" (env: Env) {
+    defer env.finish()
+    const ROLE = [auth.Attr { name: "role", value: "admin" }]
+    const GRANTS = [auth.Cap { name: FRIDGIE, attrs: &ROLE }]
+    let app = App {
+        auth: auth.as_principal(Principal { id: "kiosk", provider: "test", caps: auth.Caps.from_list(&GRANTS) })
+    }
+    let got = harness.serve(&env, &app, ROUTES, fn || (c: &harness.Client) (u16, u16) {
+        (c.get("/fridge/admin").status, c.get("/ada").status)
+    })?
+    testing.expect_eq(u16, 200, got.0)?
+    testing.expect_eq(u16, 403, got.1)?
 }

@@ -2,14 +2,14 @@
 // app's SQLite database, serves the routes the page subscribes through, and sends a notification to every device of
 // an audience (`A`: the app's "who": a login, a user id, a struct), pruning the ones a push service says are gone.
 //
-//     const App = struct { pub push: web.Push([]u8), .. }
+//     const App = struct { pub auth: web.Auth, pub push: web.Push([]u8), .. }
 //
-//     fn login(req: &http.Request) ?[]u8 { http.tailscale_login(req) }   // who is asking; None: 401
+//     fn audience(who: &web.Principal) ?[]u8 { Some(who.id) }   // the principal's audience; None: 403
 //
-//     const ROUTES = (
-//         web.Push([]u8).routes("/api/push", login),          // GET key, POST and DELETE subscribe
-//         web.spa(DIST),
-//     )
+//     const ROUTES = web.secure((
+//         web.Push([]u8).routes("/api/push", audience),       // GET key, POST and DELETE subscribe
+//         web.public(web.spa(DIST)),
+//     ))
 //
 //     var app = App { push: web.Push([]u8).open(&env, "app.db", "mailto:ops@example.com", web.PushOptions {})? }
 //     let sent = app.push.notify(who, web.Notification { title: Some("Ready"), url: Some("/orders/7") })?
@@ -20,6 +20,7 @@
 // subscribe, one per notify (the prunes and `last_ok_at` together).  `PushTestService` (web.push_service) is a
 // push service on loopback for tests.
 
+import auth
 import std.cli
 import std.collections.List
 import std.crypto.error.CryptoError
@@ -31,6 +32,7 @@ import std.db.sqlite
 import std.env.Env
 import std.fiber
 import std.fiber.JoinHandle
+import std.heap
 import std.http
 import std.io
 import std.io.IoError
@@ -394,8 +396,9 @@ pub fn Push(comptime A: type) type {
         /// * `POST {prefix}/status`, body `{"endpoint": ".."}`: `{"subscribed": true}` when that device is the
         ///   caller's (the page's `state()` asks it about the browser's own subscription).
         ///
-        /// `audience_of(req)` (or `audience_of(app, req)`, with the server's state first, to share the app's own
-        /// request checks: an allowed `Host`, a session) names who is asking; None is 401.  The routes that change
+        /// The routes take a principal (the server state's `auth: web.Auth`; 401 without one), and
+        /// `audience_of(who)` (or `audience_of(app, who)`, with the server's state first) names its audience
+        /// (`who: &web.Principal`); None is 403.  The routes that change
         /// or ask about a subscription answer 403 to a cross-site request (`Sec-Fetch-Site: cross-site` or
         /// `same-site`, or an `Origin` that is not the request's `Host`).  The hub is the field of type
         /// `web.Push(A)` of the server's state.  Put the result in the route tuple as it is:
@@ -770,9 +773,29 @@ fn Handler(
     comptime verb: Verb,
 ) type {
     return struct {
+        // A principal route: `web.secure` and `web.route_table` see it as requiring one.
+        pub const REQUIREMENT: []u8 = "authenticated"
+
+        const Self = @This()
+
         pub fn serve(
             comptime S: type,
             state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) http.HttpError!void {
+            let who = auth.identify_in(S, state, req) ?? return Err(http.HttpError.Unauthorized)
+            let p = who.principal()
+            let r = Self.serve_as(S, state, &p, req, res)
+            who.deinit()
+            r
+        }
+
+        // `serve` for the principal `p`.
+        fn serve_as(
+            comptime S: type,
+            state: &S,
+            p: &auth.Principal,
             req: &http.Request,
             res: &mut http.Response,
         ) http.HttpError!void {
@@ -783,11 +806,11 @@ fn Handler(
                 if not same_origin(req) { return Err(http.HttpError.Forbidden) }
             }
             let asked = comptime if F.params.fields.len == 1 {
-                audience_of(req)
+                audience_of(p)
             } else {
-                audience_of(state, req)
+                audience_of(state, p)
             }
-            let who = asked ?? return Err(http.HttpError.Unauthorized)
+            let who = asked ?? return Err(http.HttpError.Forbidden)
             defer mem.dispose(A, who)
             comptime if verb == Verb.Key {
                 defer let key = hub.public_key(req.allocator()).map_err(internal)?
@@ -847,26 +870,27 @@ fn find_field(comptime S: type, comptime T: type) []u8 {
 }
 
 fn check_audience_of(comptime A: type, comptime F: type) void {
-    const fits = takes_request(A, F)
+    const fits = takes_principal(A, F)
     comptime if not fits {
         comptime @compile_error_at(
             @caller_span(),
-            "web: `routes(prefix, audience_of)` takes who is asking from the request",
+            "web: `routes(prefix, audience_of)` takes the audience of the request's principal",
             text.concat(
-                text.concat("`fn audience_of(req: &http.Request) ?", text.name(A)),
-                "`, or with the server's state first: `fn audience_of(app: &App, req: &http.Request) ?..` (None answers 401)",
+                text.concat("`fn audience_of(who: &web.Principal) ?", text.name(A)),
+                "`, or with the server's state first: `fn audience_of(app: &App, who: &web.Principal) ?..` (None answers 403)",
             ),
         )
     }
 }
 
-// Is `F` a `fn(&http.Request) ?A` or a `fn(&S, &http.Request) ?A`?  (`S` is checked where the routes are served.)
-fn takes_request(comptime A: type, comptime F: type) bool {
+// Is `F` a `fn(&web.Principal) ?A` or a `fn(&S, &web.Principal) ?A`?  (`S` is checked where the routes are
+// served.)
+fn takes_principal(comptime A: type, comptime F: type) bool {
     comptime if F.kind_of != .Fn { return false }
     const n = F.params.fields.len
     comptime if n != 1 and n != 2 { return false }
     comptime if n == 2 and F.params.fields[0].ty.kind_of != .Ref { return false }
-    comptime { F.params.fields[n - 1].ty == &http.Request and F.result == ?A }
+    comptime { F.params.fields[n - 1].ty == &auth.Principal and F.result == ?A }
 }
 
 // Whether a request comes from a page of the app's own origin: duplicate `Sec-Fetch-Site` or `Origin`
@@ -1151,21 +1175,16 @@ test "a VAPID key from the settings (`PushOptions.vapid_key`) reads as PEM or as
     }
 }
 
-const RouteState = struct { pub push: Push([]u8) }
+const RouteState = struct { pub auth: auth.Auth, pub push: Push([]u8) }
 
-fn request_only(req: &http.Request) ?[]u8 { req.header("x-login") }
+fn principal_only(who: &auth.Principal) ?[]u8 { Some(who.id) }
 
-fn with_state(state: &RouteState, req: &http.Request) ?[]u8 { req.header("x-login") }
+fn with_state(state: &RouteState, who: &auth.Principal) ?[]u8 { Some(who.id) }
 
-const OwnedRouteState = struct { pub push: Push(String) }
-
-fn owned_audience(req: &http.Request) ?String {
-    let login = req.header("x-login") ?? return None
-    fmt("{}", login).to_string(req.allocator()).ok()
-}
+fn owned_audience(who: &auth.Principal) ?String { fmt("{}", who.id).to_string(heap.page()).ok() }
 
 test "the routes compile in a const route tuple with either form of audience_of" {
-    const ONLY_REQUEST = (Push([]u8).routes("/api/push", request_only),)
+    const ONLY_REQUEST = (Push([]u8).routes("/api/push", principal_only),)
     const STATE_FIRST = (Push([]u8).routes("/api/push", with_state),)
     const OWNED_AUDIENCE = (Push(String).routes("/api/push", owned_audience),)
     let _ = ONLY_REQUEST

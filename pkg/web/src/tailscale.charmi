@@ -1,7 +1,14 @@
-// web.tailscale: who a request came from when `tailscale serve` proxied it (`web.tailscale_user`, `web.tailscale_login`).
+// web.tailscale: who a request came from when `tailscale serve` proxied it, for `web.Auth`'s `.Tailscale` provider:
+// the user's identity headers and the app capabilities of `tailscale serve --accept-app-caps`
+// (https://tailscale.com/kb/1312/serve, https://tailscale.com/kb/1537/grants-app-capabilities).
 
+import std.ascii
+import std.base64
+import std.collections.List
 import std.heap
+import std.mem
 import std.http
+import std.mem.Allocator
 import std.net
 import std.testing
 import std.url
@@ -38,13 +45,95 @@ pub fn user(req: &http.Request) ?TailscaleUser {
     )
 }
 
-/// The Tailscale login (`ada@example.com`) of the person a request came from, when `tailscale serve`
-/// proxied it (`web.tailscale_user(req)` returning `Some(u)` -> `Some(u.login)`).
-pub fn login(req: &http.Request) ?[]u8 {
-    match user(req) {
-        Some(u) => Some(u.login),
-        None => None,
+/// The header `tailscale serve --accept-app-caps=<cap>,..` sets: the caller's granted app capabilities as JSON,
+/// `{"example.com/cap/fridgie": [{"role": "admin"}]}` (each grant's value an object), possibly RFC 2047-encoded.
+/// Set for users and for tagged devices alike (tagged devices get no `Tailscale-User-*` headers).
+pub const APP_CAPS_HEADER: []u8 = "tailscale-app-capabilities"
+
+/// The JSON of the request's app capabilities (decoded into `out`), under the same trust rule as `user`: a
+/// loopback peer and a `<name>.ts.net` Host.  False (and `out` untouched) when untrusted, absent or undecodable.
+pub fn app_caps(req: &http.Request, out: &mut List(u8)) bool {
+    let peer = req.peer() ?? return false
+    app_caps_from(&peer, req.header("host"), req.header(APP_CAPS_HEADER), out)
+}
+
+// `app_caps`'s rule, apart from the request.
+fn app_caps_from(peer: &net.SocketAddr, host: ?[]u8, value: ?[]u8, out: &mut List(u8)) bool {
+    if not peer.is_loopback() or not is_ts_net_host(host) { return false }
+    let v = non_empty(value) ?? return false
+    decode_word(v, out)
+}
+
+// An RFC 2047 encoded-word (`=?utf-8?q?..?=` or `=?utf-8?b?..?=`, as Go's mime.QEncoding writes a non-ASCII
+// header value) decoded into `out`; any other value is copied as it is.
+fn decode_word(v: []u8, out: &mut List(u8)) bool {
+    let word = encoded_word(v) ?? return out.extend_from_slice(v).is_ok()
+    let (charset, encoding, text) = word
+    if not ascii.eq_ignore_case(charset, "utf-8") and not ascii.eq_ignore_case(charset, "us-ascii") { return false }
+    if ascii.eq_ignore_case(encoding, "q") { return decode_q(text, out) }
+    ascii.eq_ignore_case(encoding, "b") and base64.decode(text, out).is_ok()
+}
+
+// The charset, encoding and text of `=?<charset>?<encoding>?<text>?=`; None for any other value.
+fn encoded_word(v: []u8) ?([]u8, []u8, []u8) {
+    if not mem.starts_with(u8, v, "=?") or not mem.ends_with(u8, v, "?=") or v.len < 4 { return None }
+    let inner = v.slice(2, v.len -% 2)?
+    let q1 = mem.index_of(inner, b'?')?
+    let rest = inner.slice(q1 +% 1, inner.len)?
+    let q2 = mem.index_of(rest, b'?')?
+    Some((inner.slice(0, q1)?, rest.slice(0, q2)?, rest.slice(q2 +% 1, rest.len)?))
+}
+
+// RFC 2047 "Q": `_` is a space, `=XX` a byte in hex, anything else itself.
+fn decode_q(text: []u8, out: &mut List(u8)) bool {
+    var i: usize = 0
+    while text.get(i) is Some(c) {
+        let b = if *c == b'_' {
+            b' '
+        } else if *c == b'=' {
+            let hi = hex(*(text.get(i +% 1) ?? return false)) ?? return false
+            let lo = hex(*(text.get(i +% 2) ?? return false)) ?? return false
+            i +%= 2
+            hi * 16 + lo
+        } else {
+            *c
+        }
+        if out.push(b).is_err() { return false }
+        i +%= 1
     }
+    true
+}
+
+fn hex(c: u8) ?u8 {
+    if c >= b'0' and c <= b'9' { return Some(c - b'0') }
+    if c >= b'a' and c <= b'f' { return Some(c - b'a' + 10) }
+    if c >= b'A' and c <= b'F' { return Some(c - b'A' + 10) }
+    None
+}
+
+test "app capabilities: plain and RFC 2047 values, trusted only from the local serve hop" (alloc: Allocator) {
+    let local = net.SocketAddr.parse("127.0.0.1:50123") ?? return Err(testing.fail("no address"))
+    let remote = net.SocketAddr.parse("100.101.102.103:50123") ?? return Err(testing.fail("no address"))
+    let host: ?[]u8 = Some("app.tail1.ts.net")
+    let plain: []u8 = "{\"example.com/cap/fridgie\":[{\"role\":\"viewer\"}]}"
+    defer var out = List(u8).init(alloc)
+    testing.expect(app_caps_from(&local, host, Some(plain), &mut out))?
+    testing.expect_eq([]u8, plain, out.as_slice())?
+    // The example of https://tailscale.com/kb/1312/serve: a Q-encoded value with a non-ASCII role.
+    defer var q = List(u8).init(alloc)
+    let encoded: []u8 = "=?utf-8?q?{\"example.com/cap/monitoring\":[{\"role\":\"=F0=9F=90=BF=EF=B8=8F\"}]}?="
+    testing.expect(app_caps_from(&local, host, Some(encoded), &mut q))?
+    testing.expect_eq([]u8, "{\"example.com/cap/monitoring\":[{\"role\":\"\u{1F43F}\u{FE0F}\"}]}", q.as_slice())?
+    defer var b = List(u8).init(alloc)
+    testing.expect(app_caps_from(&local, host, Some("=?UTF-8?B?eyJhIjpbXX0=?="), &mut b))?
+    testing.expect_eq([]u8, "{\"a\":[]}", b.as_slice())?
+    // A peer that is not this machine, or a Host that is not the tailnet name, is never believed.
+    defer var none = List(u8).init(alloc)
+    testing.expect(not app_caps_from(&remote, host, Some(plain), &mut none))?
+    testing.expect(not app_caps_from(&local, Some("localhost:8080"), Some(plain), &mut none))?
+    testing.expect(not app_caps_from(&local, host, None, &mut none))?
+    testing.expect(not app_caps_from(&local, host, Some("=?utf-8?q?=Z1?="), &mut none))?
+    testing.expect_eq(usize, 0, none.as_slice().len)?
 }
 
 fn non_empty(v: ?[]u8) ?[]u8 {

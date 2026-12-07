@@ -30,7 +30,7 @@ let app = App { auth: web.Auth.chain(&[.Tailscale, .Localhost]).operators(&["ada
 
 | Provider | Principal | Trusted when |
 |---|---|---|
-| `.Tailscale` | `id` = Tailscale login, `display`, `pic` | loopback peer and a `*.ts.net` Host (proxy-identity.md) |
+| `.Tailscale` | `id` = Tailscale login, `display`, `pic`; `caps` from `Auth.caps`; a tagged device by its cap | loopback peer and a `*.ts.net` Host (proxy-identity.md) |
 | `.Session` | `id` = the session's email | the cookie of `Auth.sessions(&cookie, clock)` verifies (web.session) |
 | `.Bearer` | the `ApiToken`'s `id`, `display`, `attrs` | `Authorization: Bearer` equals a token of `Auth.tokens` (constant time) |
 | `.Localhost` | `localhost` | loopback peer, loopback Host, no `Forwarded`/`X-Forwarded-*`/`X-Real-IP` header |
@@ -44,7 +44,7 @@ let app = App { auth: web.Auth.chain(&[.Tailscale, .Localhost]).operators(&["ada
   handler taking the principal, says otherwise.  Wrap the whole route tuple once.
 - `web.public(routes)`: no principal needed (inside `secure`).
 - `web.require(need, routes)`: `web.AUTHENTICATED`, `web.OPERATOR` (localhost or `Auth.operators`),
-  `web.any_of(&["id", ..])`, `web.via("token")`, or a predicate `fn(p: &web.Principal) bool`.  Nested requirements
+  `web.any_of(&["id", ..])`, `web.via("token")`, `web.cap(name)` (optionally `.with("role", "admin")`), or a predicate `fn(p: &web.Principal) bool`.  Nested requirements
   all apply.  No principal: 401; one that falls short: 403.
 - `web.get/post/put/patch/delete(pattern, h)`: `h` takes `who: &web.Principal` after the state.
 - `web.socket(pattern, h)` with `h(app, who: &web.Principal, req, ws)`: identified before the upgrade (401), and the
@@ -53,7 +53,89 @@ let app = App { auth: web.Auth.chain(&[.Tailscale, .Localhost]).operators(&["ada
 `web.route_table(ROUTES)` is the policy as text, one route per line (`GET /statusz  operator`): pin it in a test
 so a review sees every change.
 
-## Audit fields and tests
+## Devices and capability grants
 
-Pass `who.id` to the ORM (`actor = $who.id`, `created_by = $who.id`).  A test gives its state
-`auth: web.as_principal(web.Principal { id: "ada", provider: "test" })` and calls protected routes as Ada.
+A tagged device (a TV, a kiosk iPad, homebridge) has no user, so `tailscale serve` sends it no `Tailscale-User-*`
+header.  Grant it an app capability in the tailnet policy instead, and let `tailscale serve` forward it:
+
+```json
+"grants": [
+  {
+    "src": ["tag:tv", "tag:kiosk"],
+    "dst": ["tag:fridgie"],
+    "app": { "example.com/cap/fridgie": [{ "id": "kitchen-devices", "role": "viewer" }] }
+  },
+  {
+    "src": ["group:family"],
+    "dst": ["tag:fridgie"],
+    "app": { "example.com/cap/fridgie": [{ "role": "admin" }] }
+  }
+]
+```
+
+```sh
+tailscale serve --bg --accept-app-caps=example.com/cap/fridgie 8080
+```
+
+`tailscale serve` then sends `Tailscale-App-Capabilities: {"example.com/cap/fridgie":[{"role":"viewer"}]}` (JSON,
+RFC 2047-encoded when it is not ASCII) for users and tagged devices alike.  The app names the capabilities it reads,
+and requires them per route:
+
+```charmi
+const FRIDGIE: []u8 = "example.com/cap/fridgie"
+
+let app = App {
+    auth: web.Auth.chain(&[.Tailscale, .Localhost])
+        .caps(&[FRIDGIE])                                      // the same names as --accept-app-caps
+        .operator_caps(&[web.cap(FRIDGIE).with("role", "admin")]),
+}
+
+const ROUTES = web.secure((
+    web.require(web.cap(FRIDGIE), web.get("/api/board", board)),
+    web.require(web.cap(FRIDGIE).with("role", "admin"), http.post("/api/reset", reset)),
+    web.require(web.OPERATOR, http.get("/statusz", statusz)),   // localhost, or a cap admin
+))
+
+fn board(app: &App, who: &web.Principal, req: &http.Request, res: &mut http.Response) !void {
+    let role = who.caps.attr(FRIDGIE, "role") ?? "viewer"
+    ...
+}
+```
+
+- A request with no login but an accepted capability is a principal: `provider` `"tailscale"`, `id` its grant's
+  `"id"` fact if it has one, else the capability's name (serve names no device, so give each device class its own
+  `"id"` in the grant).  A user's request keeps its login as `id` and carries its grants in `caps`.
+- Capabilities `Auth.caps` does not name are ignored; the header is believed only under the login headers' rule
+  (a loopback peer and a `*.ts.net` Host), so a client on the network cannot send it.
+- `Principal.caps` is generic: another provider (or a test, `web.Caps.from_list(&[web.Cap { .. }])`) fills it the
+  same way, and `web.cap` checks any provider's grants.  `who.caps.has(name)`, `who.caps.attr(name, fact)` and
+  `for g in who.caps.grants()` read them.
+
+Sources: https://tailscale.com/kb/1312/serve (the `--accept-app-caps` flag and the `Tailscale-App-Capabilities`
+header, Tailscale v1.92+; identity headers are not set for tagged devices),
+https://tailscale.com/kb/1537/grants-app-capabilities (the `app` section of a grant).
+
+## Audit fields
+
+Pass `who.id` to the ORM (`actor = $who.id`, `created_by = $who.id`).
+
+## Testing (`web.testing`)
+
+`web.testing.serve(&env, &app, ROUTES, steps)` serves the routes on 127.0.0.1 and runs `steps(&client)` beside them;
+the client sends one request per call (`get`, `get_as(path, headers)`, `post`, `request`) and returns a free
+`web.testing.Reply` (`status`, `text()`).  `steps` returns what the test checks:
+
+```charmi
+test "the board needs the capability" (env: Env) {
+    defer env.finish()
+    let app = App { auth: web.Auth.chain(&[.Bearer]).tokens(&TOKENS) }
+    let (anon, ci) = web.testing.serve(&env, &app, ROUTES, fn || (c: &web.testing.Client) (u16, u16) {
+        (c.get("/api/board").status, c.get_as("/api/board", &[("Authorization", "Bearer ci-token")]).status)
+    })?
+    testing.expect_eq(u16, 401, anon)?
+    testing.expect_eq(u16, 200, ci)?
+}
+```
+
+`auth: web.as_principal(web.Principal { id: "ada", provider: "test", caps: .. })` calls every route as Ada; `web.testing.serve_with(&env, http.Options.default().host("*.ts.net"), &app, ROUTES, steps)` with a
+`("Host", "x.tail1.ts.net")` header and the Tailscale headers tests the `.Tailscale` provider end to end.

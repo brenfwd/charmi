@@ -1,0 +1,198 @@
+// web.testing: request-level tests of an app's routes (pkg/web/docs/auth.md "Testing"): the app's state and route
+// tuple served on 127.0.0.1 beside the test's steps, on one scheduler, with a client that sends raw HTTP/1.1.
+//
+//     test "items need a principal" (env: Env) {
+//         defer env.finish()
+//         let app = App { auth: web.Auth.chain(&[.Bearer]).tokens(&TOKENS) }
+//         let (anon, ci) = web.testing.serve(&env, &app, ROUTES, fn || (c: &web.testing.Client) (u16, u16) {
+//             (c.get("/api/items").status, c.get_as("/api/items", BEARER_CI).status)
+//         })?
+//         testing.expect_eq(u16, 401, anon)?
+//         testing.expect_eq(u16, 200, ci)?
+//     }
+
+import std.ascii
+import std.collections.List
+import std.env.Env
+import std.fiber
+import std.fiber.Scheduler
+import std.http
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.str.num
+import std.sync.Channel
+
+// The fibers' stack: the app's handlers run on the server's.
+const STACK: usize = 1048576
+
+/// The most bytes of a reply's body a `Reply` keeps (`truncated` says when it kept fewer).
+pub const BODY_MAX: usize = 4096
+
+/// Serves `routes` with the server state `state` on 127.0.0.1 (an unused port) and runs `steps(&client)` beside
+/// it; returns what `steps` returned once the server stopped.  `steps` is a closure
+/// `fn |..| (c: &web.testing.Client) T`; `T` holds no reference (a status, a `Reply`, a tuple of them).
+pub fn serve(
+    comptime S: type,
+    comptime R: type,
+    comptime F: type,
+    env: &Env,
+    state: &S,
+    comptime routes: R,
+    steps: F,
+) !F.result {
+    serve_with(env, http.Options.default(), state, routes, steps)
+}
+
+/// `serve` with the server's options `opts`: `http.Options.default().host("*.ts.net")` for requests that come
+/// through `tailscale serve`.
+pub fn serve_with(
+    comptime S: type,
+    comptime R: type,
+    comptime F: type,
+    env: &Env,
+    opts: http.Options,
+    state: &S,
+    comptime routes: R,
+    steps: F,
+) !F.result {
+    defer mem.dispose(steps)   // only when a setup step fails: the steps' fiber takes it otherwise
+    defer var stops = Channel(Signal).init(env.allocator(), 1)?
+    let (stop, rx) = stops.split()
+    defer var rx = rx
+    defer var srv = http.Server.bind(env, "127.0.0.1:0", opts)?
+    let addr = srv.local_addr()?
+    defer let sched = Scheduler.init(env.allocator(), env.clock())?
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, state, &mut rx| () {
+        srv.run(state, routes, &mut rx)
+    })
+    let run = sched.spawn_or_defer(STACK, fn |steps, env, addr, stop| () F.result {
+        var s = steps
+        let client = Client { env: env, at: addr }
+        let r = s(&client)
+        _ = stop.try_send(Signal.Terminate)
+        r
+    })
+    let r = run.join()
+    server.join()
+    Ok(r)
+}
+
+/// A test's client of the served app: each call is one request on a fresh connection (`Connection: close`), with
+/// `Host: localhost` unless the call's headers name one (`("Host", "app.tail1.ts.net")` for a proxied request).
+pub const Client = struct {
+    env: &Env,
+    at: SocketAddr,
+
+    /// The server's address.
+    pub fn addr(self: &Self) SocketAddr { self.at }
+
+    /// `GET path`.
+    pub fn get(self: &Self, path: []u8) Reply { self.request("GET", path, &[], "") }
+
+    /// `GET path` with header fields `headers`: `c.get_as("/me", &[("Authorization", "Bearer s3cret")])`.
+    pub fn get_as(self: &Self, path: []u8, headers: []([]u8, []u8)) Reply {
+        self.request("GET", path, headers, "")
+    }
+
+    /// `POST path` with `body` and header fields `headers`.
+    pub fn post(self: &Self, path: []u8, headers: []([]u8, []u8), body: []u8) Reply {
+        self.request("POST", path, headers, body)
+    }
+
+    /// Any request.  A request the client could not send or whose reply it could not read is status 0.
+    pub fn request(self: &Self, method: []u8, path: []u8, headers: []([]u8, []u8), body: []u8) Reply {
+        var reply = Reply.empty()
+        if self.exchange(method, path, headers, body, &mut reply).is_err() { reply.status = 0 }
+        reply
+    }
+
+    fn exchange(
+        self: &Self,
+        method: []u8,
+        path: []u8,
+        headers: []([]u8, []u8),
+        body: []u8,
+        reply: &mut Reply,
+    ) !void {
+        defer var head = List(u8).init(self.env.allocator())
+        head.extend_from_slice(method)?
+        head.push(b' ')?
+        head.extend_from_slice(path)?
+        head.extend_from_slice(" HTTP/1.1\r\nConnection: close\r\n")?
+        if not names(headers, "host") { head.extend_from_slice("Host: localhost\r\n")? }
+        for (name, value) in headers {
+            head.extend_from_slice(name)?
+            head.extend_from_slice(": ")?
+            head.extend_from_slice(value)?
+            head.extend_from_slice("\r\n")?
+        }
+        if body.len > 0 or method == "POST" or method == "PUT" or method == "PATCH" {
+            head.extend_from_slice("Content-Length: ")?
+            var digits: [20]u8 = [0u8] ** 20
+            head.extend_from_slice(num.fmt_u64(&mut digits, body.len as u64))?
+            head.extend_from_slice("\r\n")?
+        }
+        head.extend_from_slice("\r\n")?
+        head.extend_from_slice(body)?
+        defer var conn = fiber.connect(self.env.net(), self.at)?
+        conn.write_all(head.as_slice())?
+        defer var got = List(u8).init(self.env.allocator())
+        var buf: [4096]u8 = [0u8] ** 4096
+        loop {
+            let n = conn.read(&mut buf)?
+            if n == 0 { break }
+            let all: []u8 = &buf
+            got.extend_from_slice(all.slice(0, n) ?? "")?
+        }
+        reply.fill(got.as_slice())
+        Ok()
+    }
+}
+
+/// A reply: its status and (up to `BODY_MAX` bytes of) its body.  Free: a test's steps may return it.
+pub const Reply = struct {
+    pub status: u16,
+    /// Whether the body was longer than `BODY_MAX`.
+    pub truncated: bool,
+    bytes: [BODY_MAX]u8,
+    len: usize,
+
+    fn empty() Reply { Reply { status: 0, truncated: false, bytes: [0u8] ** BODY_MAX, len: 0 } }
+
+    /// The body.
+    pub fn text(self: &Self) []u8 {
+        let all: []u8 = &self.bytes
+        all.slice(0, self.len) ?? ""
+    }
+
+    // The status and body of the whole response `raw`.
+    fn fill(self: &mut Self, raw: []u8) void {
+        self.status = parse_status(raw)
+        let end = mem.index_of_slice(u8, raw, "\r\n\r\n") ?? return
+        let body = raw.slice(end +% 4, raw.len) ?? ""
+        self.truncated = body.len > BODY_MAX
+        let n = if self.truncated { BODY_MAX } else { body.len }
+        for i in 0usize..n { self.bytes[i] = *(body.get(i) ?? &0u8) }
+        self.len = n
+    }
+}
+
+// The three digits after `HTTP/1.1 `; 0 when they are not there.
+fn parse_status(raw: []u8) u16 {
+    let digits = raw.slice(9, 12) ?? return 0
+    var code: u16 = 0
+    for c in digits {
+        if c < b'0' or c > b'9' { return 0 }
+        code = code * 10 + (c - b'0') as u16
+    }
+    code
+}
+
+// Whether `headers` has a field `name` (ASCII case-insensitive).
+fn names(headers: []([]u8, []u8), name: []u8) bool {
+    for (n, _) in headers {
+        if ascii.eq_ignore_case(n, name) { return true }
+    }
+    false
+}
