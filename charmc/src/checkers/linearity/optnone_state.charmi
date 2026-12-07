@@ -9,7 +9,9 @@ import sema.types.Ty
 import sema.types.Types
 import sema.types_kind.is_linear
 import sema.types_preds.is_option
+import sema.types_walk
 import std.collections.List
+import std.collections.Set
 import std.mem.Allocator
 import support.ids.TypeId
 
@@ -333,7 +335,7 @@ pub const OptNone = linear struct {
     pub mut work: OptState,
 
     pub fn init(alloc: Allocator, c: &Cir, ts: &mut Types, f: &Function, nb: u32) Abort!OptNone {
-        let on = has_opt_linear_assign(c, ts, f)?
+        let on = has_opt_linear_assign(alloc, c, ts, f)?
         errdefer var blocks = List(OptState).init(alloc)
         errdefer var has = List(bool).init(alloc)
         if on {
@@ -380,13 +382,13 @@ pub const OptNone = linear struct {
 }
 
 /// Fast pre-scan: true iff `f` has any assignment targeting a `?Linear` place (or aggregate holding one).
-fn has_opt_linear_assign(c: &Cir, ts: &mut Types, f: &Function) Abort!bool {
+fn has_opt_linear_assign(alloc: Allocator, c: &Cir, ts: &mut Types, f: &Function) Abort!bool {
     for bid in cir.block_ids(f) {
         let bb = c.block(f, bid) ?? continue
         for inst in c.inst_list(bb) {
             if inst is Inst.Assign(a) {
                 let ty = c.place_type(ts, f, a.dest)?
-                if is_linear(ts, ty)? and contains_linear_option(ts, ty, 0)? {
+                if is_linear(ts, ty)? and contains_linear_option(alloc, ts, ty)? {
                     return Ok(true)
                 }
             }
@@ -395,35 +397,69 @@ fn has_opt_linear_assign(c: &Cir, ts: &mut Types, f: &Function) Abort!bool {
     Ok(false)
 }
 
-@recursive(max_depth = 16)
-fn contains_linear_option(ts: &mut Types, t: TypeId, depth: u32) Abort!bool {
-    if depth >= 16 { return Ok(false) }
-    if is_option(ts, t) and is_linear(ts, t)? { return Ok(true) }
+fn check_or_enqueue_linear_option(
+    ts: &mut Types,
+    ty: TypeId,
+    seen: &mut Set(TypeId),
+    work: &mut List(TypeId),
+) Abort!bool {
+    if is_option(ts, ty) and is_linear(ts, ty)? { return Ok(true) }
+    match ts.kind(ty) {
+        Ty.Struct(_) | Ty.Tuple(_) | Ty.Array(_) => {
+            if types_walk.mark(seen, ty)? { work.push(ty)? }
+        },
+        _ => {},
+    }
+    Ok(false)
+}
+
+fn step_linear_option(
+    ts: &mut Types,
+    t: TypeId,
+    seen: &mut Set(TypeId),
+    work: &mut List(TypeId),
+) Abort!bool {
     match ts.kind(t) {
         Ty.Struct(_) => {
             let st = ts.struct_of(t) ?? return Ok(false)
             for i in 0..st.fields.len() {
-                let fty = match ts.struct_of(t) {
-                    Some(s2) => match s2.fields.get(i) {
-                        Some(fl) => fl.ty,
-                        None => return Ok(false),
-                    },
-                    None => return Ok(false),
-                }
-                if contains_linear_option(ts, fty, depth +% 1)? { return Ok(true) }
+                let cur_struct = ts.struct_of(t) ?? break
+                let fl = cur_struct.fields.get(i) ?? break
+                if check_or_enqueue_linear_option(ts, fl.ty, seen, work)? { return Ok(true) }
             }
             Ok(false)
         },
         Ty.Tuple(e) => {
             for i in 0..e.len {
-                let et = ts.elem(e, i)
-                if contains_linear_option(ts, et, depth +% 1)? { return Ok(true) }
+                if check_or_enqueue_linear_option(ts, ts.elem(e, i), seen, work)? {
+                    return Ok(true)
+                }
             }
             Ok(false)
         },
-        Ty.Array(a) => contains_linear_option(ts, a.elem, depth +% 1),
+        Ty.Array(a) => if a.length > 0 {
+            check_or_enqueue_linear_option(ts, a.elem, seen, work)
+        } else {
+            Ok(false)
+        },
         _ => Ok(false),
     }
+}
+
+fn contains_linear_option(alloc: Allocator, ts: &mut Types, root: TypeId) Abort!bool {
+    if is_option(ts, root) and is_linear(ts, root)? { return Ok(true) }
+    match ts.kind(root) {
+        Ty.Struct(_) | Ty.Tuple(_) | Ty.Array(_) => {},
+        _ => return Ok(false),
+    }
+    defer var seen = Set(TypeId).init(alloc)
+    defer var work = List(TypeId).init(alloc)
+    if not types_walk.mark(&mut seen, root)? { return Ok(false) }
+    work.push(root)?
+    while work.pop() is Some(t) {
+        if step_linear_option(ts, t, &mut seen, &mut work)? { return Ok(true) }
+    }
+    Ok(false)
 }
 
 // -- key relations ------------------------------------------------------------

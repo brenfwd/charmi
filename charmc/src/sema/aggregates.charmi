@@ -506,55 +506,72 @@ pub fn const_usize(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, what: 
 }
 
 /// `[x] ** N` (spec 9.5): `N` copies of an array of copyable elements.
-fn all_trivially_repeatable(
-    hir_arena: &Hir,
-    ts: &mut Types,
-    run: hir.ExprRun,
-    depth: u32,
-) Abort!bool {
+fn push_expr_run(hir_arena: &Hir, run: hir.ExprRun, work: &mut List(HId)) Abort!void {
     for id in hir_arena.exprs_of(run) {
-        if not is_trivially_repeatable(hir_arena, ts, id, depth)? { return Ok(false) }
+        work.push(id)?
     }
-    Ok(true)
+    Ok()
 }
 
-/// Whether an HIR expression holds no linear value or `&mut` reference at run time
-/// and can therefore be duplicated by array repetition (`[None] ** N`, `[Slot { item: None }] ** N`).
-@recursive(max_depth = 64)
-fn is_trivially_repeatable(hir_arena: &Hir, ts: &mut Types, h: HId, depth: u32) Abort!bool {
-    if depth >= 64 { return Ok(false) }
+fn step_trivially_repeatable(
+    hir_arena: &Hir,
+    ts: &mut Types,
+    h: HId,
+    work: &mut List(HId),
+) Abort!bool {
     let ex = match hir_arena.expr(h) {
         Some(v) => *v,
         None => return Ok(false),
     }
     if is_err(ex.ty) or trycoalesce.is_copyable(ts, ex.ty) { return Ok(true) }
-    let next = depth +% 1
     match ex.kind {
         HExprKind.MakeEnum(me) => {
             let e = ts.enum_of(ex.ty) ?? return Ok(false)
             if e.declared_linear { return Ok(false) }
-            match me.payload {
-                None => Ok(true),
-                Some(p) => is_trivially_repeatable(hir_arena, ts, p, next),
-            }
+            if me.payload is Some(p) { work.push(p)? }
+            Ok(true)
         },
         HExprKind.StructLit(sl) => {
             if sl.union_member >= 0 { return Ok(false) }
             let st = ts.struct_of(ex.ty) ?? return Ok(false)
             if st.declared_linear { return Ok(false) }
-            all_trivially_repeatable(hir_arena, ts, sl.fields, next)
+            push_expr_run(hir_arena, sl.fields, work)?
+            Ok(true)
         },
-        HExprKind.TupleLit(tl) => all_trivially_repeatable(hir_arena, ts, tl.elems, next),
-        HExprKind.ArrayLit(al) => all_trivially_repeatable(hir_arena, ts, al.elems, next),
-        HExprKind.ArrayRepeat(ar) => is_trivially_repeatable(hir_arena, ts, ar.base, next),
-        HExprKind.Coerce(co) => is_trivially_repeatable(hir_arena, ts, co.expr, next),
+        HExprKind.TupleLit(tl) => {
+            push_expr_run(hir_arena, tl.elems, work)?
+            Ok(true)
+        },
+        HExprKind.ArrayLit(al) => {
+            push_expr_run(hir_arena, al.elems, work)?
+            Ok(true)
+        },
+        HExprKind.ArrayRepeat(ar) => {
+            work.push(ar.base)?
+            Ok(true)
+        },
+        HExprKind.Coerce(co) => {
+            work.push(co.expr)?
+            Ok(true)
+        },
         _ => Ok(false),
     }
 }
 
+/// Whether an HIR expression holds no linear value or `&mut` reference at run time
+/// and can therefore be duplicated by array repetition (`[None] ** N`, `[Slot { item: None }] ** N`).
+fn is_trivially_repeatable(hir_arena: &Hir, ts: &mut Types, root: HId) Abort!bool {
+    defer var work = List(HId).init(ts.alloc)
+    work.push(root)?
+    while work.pop() is Some(h) {
+        if not step_trivially_repeatable(hir_arena, ts, h, &mut work)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
 fn can_repeat_element(ck: &mut Checker, elem: TypeId, base: HId) Abort!bool {
     if trycoalesce.is_copyable(&mut ck.ts, elem) { return Ok(true) }
-    is_trivially_repeatable(&ck.hir, &mut ck.ts, base, 0)
+    is_trivially_repeatable(&ck.hir, &mut ck.ts, base)
 }
 
 pub fn check_repeat(
