@@ -111,6 +111,16 @@ class ResolverTest(QueueDirTest):
         self.assertFalse(qr.append_bug({"id": "x"}))
         self.assertEqual(self.bug_ids(), ["x"])
 
+    def test_the_bug_queue_path_never_is_the_live_file_in_a_test(self):
+        with mock.patch.object(qr, "BUGS_JSONL", ""):
+            self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
+            with mock.patch.dict(os.environ, {"CHARMI_COORD_DIR": self.top}):
+                self.assertEqual(qr.bugs_path(), os.path.join(self.top, "bugs.jsonl"))
+            with mock.patch.dict(os.environ):
+                os.environ.pop("CHARMI_QUEUE_DIR")
+                with self.assertRaises(RuntimeError):
+                    qr.bugs_path()
+
 
 class TrunkFixerTest(QueueDirTest):
     def test_a_red_verdict_dispatches_one_fixer_and_names_the_culprit_lane(self):

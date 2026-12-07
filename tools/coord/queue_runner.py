@@ -167,7 +167,8 @@ EVICT = True
 WAVE = True
 WAVE_SPOT_TIMEOUT = 600  # seconds per `./x test` run of a wave's spot checks
 RESOLVE_SECONDS = 1800  # a conflicted lane's resolver is dispatched again after this long without a push
-BUGS_JSONL = "~/.local/share/charmi-coord/bugs.jsonl"  # the bug queue: its dispatcher starts a fixer per entry
+LIVE_COORD_DIR = "~/.local/share/charmi-coord"
+BUGS_JSONL = ""  # tests may set a path; else bugs_path()
 AUTOPILOT_SERVICE = "charmi-autopilot.service"  # installs the trunk's compiler (tools/coord/autopilot.py)
 AUTOPILOT_STATE = "~/.local/share/charmi-coord/autopilot-state.json"  # {"installed": <sha>, ...}
 TTFC_WINDOW = 10  # `./x queue list` shows the median TTFC of this many newest landings
@@ -189,6 +190,18 @@ def queue_dir() -> str:
     if not path and "unittest" in sys.modules:
         raise RuntimeError("a test must set CHARMI_QUEUE_DIR to a temporary directory; never the live queue")
     return path or os.path.expanduser(LIVE_QUEUE_DIR)
+
+
+def bugs_path() -> str:
+    """The bug queue (its dispatcher starts a fixer per entry): BUGS_JSONL, else $CHARMI_COORD_DIR/bugs.jsonl, else
+    in a test the queue dir (a temporary one), else the live file.  Under unittest the live file is refused: tests
+    once appended 34 fake trunk-red entries to it (2026-12-07)."""
+    if BUGS_JSONL:
+        return os.path.expanduser(BUGS_JSONL)
+    coord = os.environ.get("CHARMI_COORD_DIR")
+    if not coord and "unittest" in sys.modules:
+        coord = queue_dir()  # raises when CHARMI_QUEUE_DIR is unset
+    return os.path.join(os.path.expanduser(coord or LIVE_COORD_DIR), "bugs.jsonl")
 
 
 def state(kind: str) -> str:
@@ -2965,7 +2978,7 @@ def resolver_due(e: Entry, tip: str, at: float) -> bool:
 
 def append_bug(item: dict) -> bool:
     """Append one entry to the bug queue (its dispatcher starts the fixer); False when its id is there already."""
-    path = os.path.expanduser(BUGS_JSONL)
+    path = bugs_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with file_lock("bugs"):
         with contextlib.suppress(FileNotFoundError), open(path, encoding="utf-8") as f:
