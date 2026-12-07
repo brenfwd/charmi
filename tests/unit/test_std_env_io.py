@@ -110,14 +110,14 @@ fn open_read(fs: &fs.Fs, p: []u8) IoError!void {
 }
 
 fn open_write(fs: &fs.Fs, p: []u8) IoError!void {
-    var o = OpenOptions.new()
+    var o = OpenOptions.init()
     o.write = true
     let f = File.open_with(fs, p, o)?
     f.close()
 }
 
 fn write_full(fs: &fs.Fs) IoError!void {
-    var o = OpenOptions.new()
+    var o = OpenOptions.init()
     o.write = true
     var f = File.open_with(fs, "/dev/full", o)?
     let r = f.write_all("x")
@@ -166,7 +166,7 @@ fn spawns(env: &Env, n: u32) !void {
     let argv: [1][]u8 = ["true"]
     var k: u32 = 0
     while k < n {
-        let c = env.spawner().spawn(env.allocator(), &Command.new(&argv))?
+        let c = env.spawner().spawn(env.allocator(), &Command.init(&argv))?
         let st = c.wait()?
         if not st.success() { return Err(IoError.Short) }
         k += 1

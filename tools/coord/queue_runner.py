@@ -880,6 +880,7 @@ class Steps:
     def __init__(self, worktree: str, logs: str = QUEUE_LANE):
         self.worktree = worktree
         self.probes = 0
+        self.heavy = True  # spot checks mark the heavy stage; a fast lane's and a precheck's do not (see heavy_scope)
         self.preempt = lambda: False  # polled while a stage runs: true kills it (Preempted); the precheck's yield to a fast lane
         self.train_charmc = ""  # the compiler the red preflight built (saved by keep_red_logs), for fmt probes
         self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{logs}")
@@ -1014,6 +1015,11 @@ class Steps:
             log("REGEN " + ", ".join(steps))
         return ok, out
 
+    def heavy_scope(self):
+        """heavy_stage for a gated batch's Steps; nothing for a precheck's or fast lane's own, which would otherwise
+        set HEAVY and preempt themselves (precheck_steps.preempt is HEAVY.is_set)."""
+        return heavy_stage() if self.heavy else contextlib.nullcontext()
+
     def spot(self, runs: list[list[str]]) -> tuple[bool, str]:
         """The tests the lanes named (`./x queue add --tests`), one `./x test` per run of spot_tests; red when any is
         red (the others still run, so one look shows every failure)."""
@@ -1025,7 +1031,7 @@ class Steps:
         lanes = merged_lane_tips(self.worktree)
         done = spot_progress(progress, tree, base, lanes)
         results = []
-        with heavy_stage():
+        with self.heavy_scope():
             for run in runs:
                 key = " ".join(run)
                 if key in done:
@@ -2941,6 +2947,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     steps = steps or Steps(worktree)
     fast_steps = fast_steps or Steps(fast_worktree, fast_lane.FAST_LANE)
     precheck_steps = Steps(precheck_worktree, fast_lane.PRECHECK_LANE)
+    fast_steps.heavy = precheck_steps.heavy = False
     precheck_steps.preempt = HEAVY.is_set  # a fast lane never preempts a precheck: it has a worktree and a thread of its own
     pause = wait or wait_for_work
     code = vcs.short("HEAD", main, 9)  # the commit its code is (update_checkout)

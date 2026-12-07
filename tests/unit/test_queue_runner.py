@@ -1472,6 +1472,26 @@ class SpotResumeTest(unittest.TestCase):
             self.assertFalse(qr.HEAVY.is_set())
             self.assertFalse(os.path.exists(marker))
 
+    def test_a_prechecks_own_spot_stage_does_not_preempt_it(self):
+        """Regression (2026-12-06): the precheck's spot checks set HEAVY, which is its preempt signal: it dropped itself forever."""
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):
+            precheck, batch = qr.Steps(top), qr.Steps(top)
+            precheck.heavy = False
+            precheck.preempt = qr.HEAVY.is_set
+            self.assertFalse(precheck.preempt())  # no batch: prechecks run
+            with precheck.heavy_scope():
+                self.assertFalse(precheck.preempt())
+            with batch.heavy_scope():  # a batch's heavy stage defers it
+                self.assertTrue(precheck.preempt())
+            self.assertFalse(precheck.preempt())  # the batch ended: prechecks resume
+
+    def test_a_batch_that_aborts_in_its_heavy_stage_leaves_no_heavy_state(self):
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):
+            with self.assertRaises(RuntimeError), qr.Steps(top).heavy_scope():
+                raise RuntimeError("aborted")
+            self.assertFalse(qr.HEAVY.is_set())
+            self.assertFalse(os.path.exists(os.path.join(top, qr.HEAVY_FILE)))
+
 
 class CandidateSeedTest(unittest.TestCase):
     """A candidate seed built after a landing is named by its source tree hash, pinned by the next train only once it
@@ -2139,6 +2159,8 @@ class RegenInALaneTest(unittest.TestCase):
             shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
             for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # decisions.py commits through tools/vcs.py
                 shutil.copy(os.path.join(ROOT, "tools", name), os.path.join(repo, "tools", name))
+            with open(os.path.join(repo, "tools", "cdep_build.py"), "w", encoding="utf-8") as f:
+                f.write("")  # regen.sh runs `cdep_build.py recipes`; the table is not under test here
             os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
             files = [("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"), ("a.txt", "a\n")]
             if notes:
