@@ -116,6 +116,9 @@ class ResolverTest(QueueDirTest):
             self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
             with mock.patch.dict(os.environ, {"CHARMI_COORD_DIR": self.top}):
                 self.assertEqual(qr.bugs_path(), os.path.join(self.top, "bugs.jsonl"))
+            with mock.patch.dict(os.environ), mock.patch.dict(sys.modules):
+                sys.modules.pop("unittest")  # a subprocess of a test has the env only
+                self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
             with mock.patch.dict(os.environ):
                 os.environ.pop("CHARMI_QUEUE_DIR")
                 with self.assertRaises(RuntimeError):
@@ -127,12 +130,17 @@ class TrunkFixerTest(QueueDirTest):
         steps = SimpleNamespace(master_ci_dir=self.top)
         culprit = SimpleNamespace(lane="ergo-ops")
         with mock.patch.object(fast_lane, "landed_by_merge", lambda _w, _m: culprit), \
+             mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True), \
              mock.patch.object(fast_lane, "revert_culprit", lambda *_: True):
             fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
             fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
         self.assertEqual(self.bug_ids(), ["trunk-red-abc123def"])
         with open(self.bugs, encoding="utf-8") as f:
             self.assertEqual(json.loads(f.read())["lane"], "ergo-ops")
+
+    def test_a_sha_that_is_not_a_commit_dispatches_no_fixer(self):
+        self.assertEqual(fast_lane.dispatch_trunk_fixer(os.path.dirname(__file__), "1281dafc0" + "0" * 31, "bootstrap", "", ""), "")
+        self.assertFalse(os.path.exists(self.bugs))
 
 
 class TtfcTest(QueueDirTest):

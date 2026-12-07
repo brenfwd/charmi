@@ -199,8 +199,8 @@ def bugs_path() -> str:
     if BUGS_JSONL:
         return os.path.expanduser(BUGS_JSONL)
     coord = os.environ.get("CHARMI_COORD_DIR")
-    if not coord and "unittest" in sys.modules:
-        coord = queue_dir()  # raises when CHARMI_QUEUE_DIR is unset
+    if not coord and ("unittest" in sys.modules or os.environ.get("CHARMI_QUEUE_DIR")):
+        coord = queue_dir()  # a test's temporary dir; a subprocess of a test has the env but not unittest (2026-12-07)
     return os.path.join(os.path.expanduser(coord or LIVE_COORD_DIR), "bugs.jsonl")
 
 
