@@ -87,4 +87,5 @@ and list it in `ROUTES`: `http.post("/api/todos/{id}/done", finish)`.
 - [docs/std/30-typed-sql.md](../../docs/std/30-typed-sql.md): the ORM's statements, rows, transactions and migrations.
 - [docs/front-ends.md](docs/front-ends.md): a TypeScript or bundled front end served by `web.Site`;
   [push.md](docs/push.md) and [sockets.md](docs/sockets.md) for push notifications and WebSockets.
+- [docs/health.md](docs/health.md): `/healthz` and `/statusz`, the app's checks and status sections.
 - `charmi package` makes a release archive (`charmi new` writes the `version` it needs).
