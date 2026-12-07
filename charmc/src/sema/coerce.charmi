@@ -48,6 +48,7 @@ import sema.coerce_support.is_capture_field
 import sema.coerce_support.is_index
 import sema.coerce_support.is_lane_extract
 import sema.coerce_support.is_meta_value
+import sema.coerce_support.iterated_view
 import sema.coerce_support.literal_topic_of
 import sema.coerce_support.literal_topic_place
 import sema.coerce_support.mk_err_widen
@@ -60,6 +61,8 @@ import sema.coerce_support.mk_opaque
 import sema.coerce_support.mutability_help
 import sema.coerce_support.owns
 import sema.coerce_support.path_base
+import sema.coerce_support.report_lane_borrow
+import sema.coerce_support.report_mut_empty_lit
 import sema.coerce_support.say_defining_module_help_of
 import sema.coerce_support.say_int
 import sema.coerce_support.say_module_path
@@ -1256,53 +1259,23 @@ pub fn check_borrow(
     mut_: bool,
     expected: ?TypeId,
 ) Abort!ExprId {
-    var hint: ?TypeId = None
-    if expected is Some(x) {
-        match ck.ts.kind(x) {
-            Ty.Ref(r) => {
-                hint = Some(r.to)
-                // `&mut []` where `&mut []T` is expected: the empty slice needs a
-                // variable to be borrowed mutably.
-                if mut_ and ck.ts.kind(r.to) is Ty.Slice(_) and is_empty_array_lit(ck, operand) {
-                    say(ck, "cannot infer the element type of the empty array `[]`")?
-                    let m = take(ck)?
-                    say(ck, "type unknown")?
-                    let l = take(ck)?
-                    say(ck, "`&mut` needs a place: declare the empty slice first, `var xs: ")?
-                    say_ty(ck, r.to)?
-                    say(ck, " = &[]`, then pass `&mut xs`")?
-                    let hp = take(ck)?
-                    let un = unparen(ck, operand)
-                    let lsp = ck.ast.span(ast.NodeId { i: un }) ?? esp
-                    error_at(ck, "T0002", m, lsp, l, &[], &[], Some(hp))?
-                    return expr.err_expr(&mut ck.hir, esp)
-                }
-            },
-            Ty.Slice(sl) => {
-                let un = unparen(ck, operand)
-                if ck.ast.get(ast.NodeId { i: un }) is Some(nd) and
-                    nd.kind is ast.Kind.ArrayLit(al) {
-                    if al.elems.len == 0 and not mut_ and not sl.mut_ {
-                        // `&[]` where a `[]T` is expected: the empty slice, a static value like a
-                        // string literal.
-                        let at = ck.ts.array(sl.to, 0)?
-                        let rt = ck.ts.ref_to(at, false)?
-                        return ck.hir.add_expr(rt, esp, hir.HExprKind.StrLit(hir.HStrLit {
-                            value: EMPTY,
-                            origin: EMPTY,
-                            shared: hir.NO_TEXTS
-                        }))
-                    }
-                    if al.elems.len > 0 {
-                        // `&[Some(1), None]` where a `[]?u32` is expected: the elements are typed from
-                        // the slice's element type, as in `let a: [_]?u32 = [Some(1), None]`.
-                        hint = Some(ck.ts.array(sl.to, al.elems.len as u64)?)
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
+    borrow_or_reborrow(ck, bc, operand, esp, mut_, expected, false)
+}
+
+/// `check_borrow`; with `reborrow`, a borrow of a reference to an array or slice of the same mutability is that
+/// reference itself (`for x in &mut jobs` with `jobs: &mut [N]T` iterates `jobs`, which the loop reborrows), as
+/// Rust reborrows `&mut *jobs` implicitly.
+pub fn borrow_or_reborrow(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    operand: NodeId,
+    esp: Span,
+    mut_: bool,
+    expected: ?TypeId,
+    reborrow: bool,
+) Abort!ExprId {
+    let (hint, early) = borrow_hint(ck, operand, esp, mut_, expected)?
+    if early is Some(e) { return Ok(e) }
     let inner = unparen(ck, operand)
     var h: ExprId = 0
     match literal_topic_of(&mut ck.ast, &mut bc.closure, inner) {
@@ -1315,22 +1288,9 @@ pub fn check_borrow(
     }
     let hty0 = hty(ck, h)
     if core.is_err(hty0) { return expr.err_expr(&mut ck.hir, esp) }
-    if is_lane_extract(ck, h, inner) {
-        say(ck, "a lane of a vector has no address: cannot borrow `")?
-        let isp = node_span(ck, inner)
-        say_source(ck, isp)?
-        say(ck, "`")?
-        let m = take(ck)?
-        say(ck, "a lane is not a place in memory")?
-        let l = take(ck)?
-        let hp = help_text(
-            ck,
-            "copy the lane first (`let x = v[i]`), or borrow `v.to_array()` (spec 3.6)",
-        )?
-        error_at(ck, "T1009", m, esp, l, &[], &[], hp)?
-        return expr.err_expr(&mut ck.hir, esp)
-    }
+    if is_lane_extract(ck, h, inner) { return report_lane_borrow(ck, inner, esp) }
     h = materialize(ck, bc, h, hint)?
+    if reborrow and iterated_view(ck, operand, esp, h, mut_)? is Some(r) { return Ok(r) }
     if hir_walk.is_place(&ck.hir, &ck.ts, h) {
         if mut_ and place_mutability(ck, bc, h)? is Some(reason) {
             say(ck, "cannot borrow `")?
@@ -1369,6 +1329,51 @@ pub fn check_borrow(
         return mk_addr_of(&mut ck.hir, rt, esp, h, mut_)
     }
     addr_or_promoted(ck, rt, esp, h, mut_)
+}
+
+/// `check_borrow`'s type hint for the operand from the expected type; Some(expr) when the borrow is decided here
+/// (`&[]` as an empty slice, or an error).
+fn borrow_hint(ck: &mut Checker, operand: NodeId, esp: Span, mut_: bool, expected: ?TypeId) Abort!(
+    ?TypeId,
+    ?ExprId,
+) {
+    let Some(x) = expected else { return Ok((None, None)) }
+    var hint: ?TypeId = None
+    match ck.ts.kind(x) {
+        Ty.Ref(r) => {
+            hint = Some(r.to)
+            // `&mut []` where `&mut []T` is expected: the empty slice needs a
+            // variable to be borrowed mutably.
+            if mut_ and ck.ts.kind(r.to) is Ty.Slice(_) and is_empty_array_lit(ck, operand) {
+                return Ok((None, Some(report_mut_empty_lit(ck, operand, esp, r.to)?)))
+            }
+        },
+        Ty.Slice(sl) => {
+            let un = unparen(ck, operand)
+            if ck.ast.get(ast.NodeId { i: un }) is Some(nd) and nd.kind is ast.Kind.ArrayLit(al) {
+                if al.elems.len == 0 and not mut_ and not sl.mut_ {
+                    // `&[]` where a `[]T` is expected: the empty slice, a static value like a
+                    // string literal.
+                    let at = ck.ts.array(sl.to, 0)?
+                    let rt = ck.ts.ref_to(at, false)?
+                    return Ok(
+                        (None, Some(ck.hir.add_expr(rt, esp, hir.HExprKind.StrLit(hir.HStrLit {
+                                    value: EMPTY,
+                                    origin: EMPTY,
+                                    shared: hir.NO_TEXTS
+                                }))?)),
+                    )
+                }
+                if al.elems.len > 0 {
+                    // `&[Some(1), None]` where a `[]?u32` is expected: the elements are typed from
+                    // the slice's element type, as in `let a: [_]?u32 = [Some(1), None]`.
+                    hint = Some(ck.ts.array(sl.to, al.elems.len as u64)?)
+                }
+            }
+        },
+        _ => {},
+    }
+    Ok((hint, None))
 }
 
 // ---- merged from sema.temp8j_coerce ----
