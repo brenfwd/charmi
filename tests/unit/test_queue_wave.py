@@ -119,11 +119,11 @@ class ResolverTest(QueueDirTest):
         self.assertEqual(self.bug_ids(), ["x", "x-r2", "x-r3"])
 
     def test_closing_one_bug_does_not_close_another(self):
-        qr.append_bug({"id": "x"})
-        qr.append_bug({"id": "xy"})
+        qr.append_bug({"id": "x", "area": "a"})
+        qr.append_bug({"id": "xy", "area": "b"})
         self.close_bug("xy")
-        self.assertFalse(qr.append_bug({"id": "x"}))
-        self.assertTrue(qr.append_bug({"id": "xy"}))
+        self.assertFalse(qr.append_bug({"id": "x", "area": "a"}))
+        self.assertTrue(qr.append_bug({"id": "xy", "area": "b"}))
         self.assertEqual(self.bug_ids(), ["x", "xy", "xy-r2"])
 
     def test_the_bug_queue_does_not_re_append_an_open_bug_of_the_same_kind_and_lane(self):
