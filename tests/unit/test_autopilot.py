@@ -118,7 +118,9 @@ class PassTests(unittest.TestCase):
         self.world = FakeWorld()
         self.clock = datetime.datetime(2026, 11, 30, 5, 0, 0, tzinfo=datetime.timezone.utc)
         self.master_ci = os.path.join(self.tmp.name, "latest")
-        self.env = ap.Env(home, self.main, self.master_ci, run=self.world.run, now=lambda: self.clock)
+        self.free_gb = 64.0
+        self.env = ap.Env(home, self.main, self.master_ci, run=self.world.run, now=lambda: self.clock,
+                          free_gb=lambda: self.free_gb)
         self.trunk = "t" * 40
 
     def log_text(self) -> str:
@@ -261,6 +263,51 @@ class PassTests(unittest.TestCase):
         ap.seed_pass(self.env, {})
         self.assertFalse(self.world.ran("git push"))
         self.assertIn("SKIPPED seed", self.log_text())
+
+    def seed_setup(self, green: str = "g" * 40) -> None:
+        with open(self.master_ci, "w") as f:
+            f.write(green + " GREEN\n")
+        self.world.when("show", out="commit " + "s" * 40 + "\n")
+        self.world.when("for-each-ref", out="origin/x-phaseb 1\n")
+        self.world.when("cherry", out="+ abc\n")
+
+    def test_seed_failure_logs_files_a_bug_and_is_not_retried(self):
+        self.seed_setup()
+        self.world.when("seed-step", 137, "Killed\n")
+        state = {}
+        ap.seed_pass(self.env, state)
+        self.assertIn("SEED FAILED " + "g" * 9, self.log_text())
+        self.assertIn("exit 137", self.log_text())
+        self.assertIn("g" * 40, state["seed_attempted"])
+        with open(os.path.join(self.tmp.name, "queue", "bugs.jsonl")) as f:
+            self.assertEqual(sum("autopilot-seed-failed-" + "g" * 9 in line for line in f), 1)
+        self.world.calls.clear()
+        ap.seed_pass(self.env, state)
+        self.assertFalse(self.world.ran("seed-step"))
+
+    def test_seed_attempt_is_saved_before_the_build(self):
+        self.seed_setup()
+        self.world.when("seed-step", 1, "x")
+        ap.seed_pass(self.env, {})
+        self.assertIn("g" * 40, self.env.load_state()["seed_attempted"])
+
+    def test_seed_waits_for_free_memory(self):
+        self.seed_setup()
+        self.free_gb = 3.0
+        state = {}
+        ap.seed_pass(self.env, state)
+        self.assertFalse(self.world.ran("seed-step"))
+        self.assertIn("SEED WAIT", self.log_text())
+        self.assertEqual(state.get("seed_attempted"), [])
+
+    def test_builds_run_in_their_own_memory_scope(self):
+        self.seed_setup()
+        ap.seed_pass(self.env, {})
+        build = [c for c, _ in self.world.calls if "seed-step" in c or "bootstrap" in c]
+        self.assertTrue(build)
+        for c in build:
+            self.assertEqual(c[:len(ap.HEAVY_SCOPE)], ap.HEAVY_SCOPE)
+        self.assertIn("MemoryMax=8G", ap.HEAVY_SCOPE)
 
     def test_seed_waits_on_red_master_ci(self):
         with open(self.master_ci, "w") as f:

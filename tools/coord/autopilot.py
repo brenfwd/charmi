@@ -59,6 +59,10 @@ SMOKE_PROGRAM = """pub fn main(env: Env) !void {
     Ok()
 }
 """
+# Heavy children run in their own scope under charmi.slice, outside this service's small MemoryMax (CLAUDE.md "Memory safety").
+HEAVY_SCOPE = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G",
+               "-p", "OOMPolicy=continue", "-p", "CPUWeight=100", "-p", "IOWeight=100", "--"]
+MIN_FREE_GB = 8  # a seed cut starts only with this much memory available
 SKIP_FILE = "autopilot-skip.txt"  # under COORD_HOME: one branch per line, `# reason`
 QUEUE_DIRS = ("pending", "needs-author", "gated", "gating")  # under COORD_HOME/queue: a lane here is the runner's
 
@@ -131,6 +135,15 @@ class Result:
         return self.code == 0
 
 
+def available_gb() -> float:
+    """MemAvailable of /proc/meminfo in GiB (`free -g`'s "available")."""
+    with open("/proc/meminfo", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / (1 << 20)
+    return 0.0
+
+
 def run_cmd(cmd: list[str], cwd: str, timeout: int, stdin: str = "") -> Result:
     """Runs `cmd` in its own process group; the group is killed at the timeout (exit 124)."""
     p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -148,7 +161,8 @@ class Env:
     """Everything the passes touch: commands, files, the clock, the log.  Tests replace `run` and the paths."""
 
     def __init__(self, coord_home: str = COORD_HOME, main: str = MAIN_CHECKOUT, master_ci: str = MASTER_CI_LATEST,
-                 run: Callable[..., Result] = run_cmd, now: Callable[[], datetime.datetime] | None = None):
+                 run: Callable[..., Result] = run_cmd, now: Callable[[], datetime.datetime] | None = None,
+                 free_gb: Callable[[], float] = available_gb):
         self.coord_home, self.main, self.master_ci_file, self.run = coord_home, main, master_ci, run
         self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.scratch_root = os.path.dirname(main)
@@ -157,6 +171,11 @@ class Env:
         self.waves_file = os.path.join(coord_home, "waves.txt")
         self.trigger_file = os.path.join(coord_home, "autopilot-seed-now")
         self.dry = False
+        self.free_gb = free_gb
+
+    def heavy(self, cmd: list[str], cwd: str, timeout: int, stdin: str = "") -> Result:
+        """`cmd` in its own memory-capped scope: a build must not run inside the service's 1G cgroup."""
+        return self.run([*HEAVY_SCOPE, *cmd], cwd, timeout, stdin)
 
     def git(self, *args: str, cwd: str = "", timeout: int = T_GIT) -> Result:
         return self.run(["git", *args], cwd or self.main, timeout)
@@ -289,7 +308,7 @@ def install_pass(env: Env, state: dict) -> None:
         shutil.copy2(charmc, backup)
     for step, cmd, t in (("publish_o2", ["sh", os.path.join(env.coord_home, "publish_o2.sh")], T_BUILD),
                          ("bootstrap", ["./x", "bootstrap"], T_BOOTSTRAP)):
-        r = env.run(cmd, env.main, t)
+        r = env.heavy(cmd, env.main, t)
         if not r.ok:
             return restore(env, charmc, backup, had, f"install {trunk_sha[:9]}: {step} failed ({tail(r)})")
     s = env.smoke(env.main)
@@ -371,7 +390,11 @@ def seed_pass(env: Env, state: dict) -> None:
         return
     if env.dry:
         return env.log("DRY", f"would cut a seed on {sha[:9]} ({why})")
-    state["seed_attempted"].append(sha)
+    free = env.free_gb()
+    if free < MIN_FREE_GB:
+        return env.log("SEED WAIT", f"{sha[:9]}: {free:.1f} GiB available, need {MIN_FREE_GB}")
+    state["seed_attempted"].append(sha)  # saved before the build: a killed run must not retry this sha every pass
+    env.save_state(state)
     if trigger:
         os.remove(env.trigger_file)
     branch = SEED_BRANCH_PREFIX + sha[:9]
@@ -380,9 +403,9 @@ def seed_pass(env: Env, state: dict) -> None:
         env.git("checkout", "-q", "-b", branch, cwd=wt)
         steps = (("seed-step", ["seed-step"], T_SEED), ("bootstrap", ["bootstrap"], T_BOOTSTRAP))
         for step, args, t in steps:
-            r = env.x(*args, cwd=wt, timeout=t)
+            r = env.heavy(["./x", *args], wt, t)
             if not r.ok:
-                return env.log("SKIPPED", f"seed {sha[:9]}: {step} failed ({tail(r)})", waves=True)
+                return seed_failed(env, sha, f"{step} failed, exit {r.code} ({tail(r)})")
         changed = env.git("diff", "--name-only", sha, "HEAD", cwd=wt).out.split()
         if not changed or touches(changed, SEED_PATHS) or set(changed) - {SEED_MANIFEST, "third_party/deps.toml"}:
             return env.log("SKIPPED", f"seed {sha[:9]}: seed commit changed {changed or 'nothing'}", waves=True)
@@ -393,6 +416,14 @@ def seed_pass(env: Env, state: dict) -> None:
         state["seed_branch"] = branch
     finally:
         drop_worktree(env, wt)
+
+
+def seed_failed(env: Env, sha: str, reason: str) -> None:
+    """Log it, file a bug (deduped by append_bug); the sha stays in `seed_attempted`: no retry until a newer green."""
+    env.log("SEED FAILED", f"{sha[:9]} {reason}", waves=True)
+    import queue_runner as qr
+    qr.append_bug({"id": f"autopilot-seed-failed-{sha[:9]}", "area": "autopilot: seed cut failed", "severity": "blocks-landing",
+                   "lane": "autopilot", "detail": f"seed cut on {sha} failed: {reason}; not retried on this sha"})
 
 
 def enqueue(env: Env, state: dict, wt: str, branch: str, kind: str, tests: str, why: str) -> bool:
