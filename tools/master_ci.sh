@@ -478,7 +478,7 @@ bootstrap_run() {
     # shellcheck disable=SC2086
     CHARMI_CI_JOBS=$1 CHARMI_TEST_JOBS=$1 timed_part bootstrap $MASTER_CI_T1_TIMEOUT $SCOPE ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1 || return $?
     # the wasm seed's stage-0 peak memory against tools/ratchet.json's limit (4 GiB on wasm32)
-    python3 -I tools/bootstrap_peak.py "$O/$sha.bs.log" >> "$O/$sha.bs.log"
+    [ ! -f tools/bootstrap_peak.py ] || python3 -I tools/bootstrap_peak.py "$O/$sha.bs.log" >> "$O/$sha.bs.log" 2>&1
 }
 # t1_run JOBS: T1's ci.sh stages.
 t1_run() {

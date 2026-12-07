@@ -588,20 +588,26 @@ class Stage1SeedTests(unittest.TestCase):
             self.assertRegex(r.stdout.strip(), re.escape(cache) + r"/[0-9a-f]{16}/charmc$")
 
     def test_seed_check_runs_check_with_that_compiler(self) -> None:
-        calls: list[list[str]] = []
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(preflight, "find_cached_compiler", return_value=("", False)), \
-                mock.patch.object(preflight, "find_stage1_compiler", return_value="/x/stage1/charmc"), \
-                mock.patch.object(preflight, "exact_wasm_head_cached", return_value=False), \
-                mock.patch.object(preflight, "check_scratch_tracked", return_value=[]), \
-                mock.patch.object(preflight.session_trailer, "offending_commits", return_value=[]), \
-                mock.patch.object(preflight, "changed_files", return_value=["std/x.charmi"]), \
-                mock.patch.object(preflight.subprocess, "run",
-                                  side_effect=lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=1)), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = preflight.run_preflight(ROOT, base="HEAD", skip_fmt=True)
-        self.assertEqual(rc, 1)
-        self.assertEqual(calls[0][:3], ["/x/stage1/charmc", "check", "charmc/src/main.charmi"])
+        for changed, want_entry in (
+            (["charmc/src/main.charmi"], "charmc/src/main.charmi"),
+            (["std/io.charmi"], "std/io.charmi"),
+        ):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as cache:
+                calls: list[list[str]] = []
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache}), \
+                        mock.patch.object(preflight, "find_cached_compiler", return_value=("", False)), \
+                        mock.patch.object(preflight, "find_stage1_compiler", return_value="/x/stage1/charmc"), \
+                        mock.patch.object(preflight, "exact_wasm_head_cached", return_value=False), \
+                        mock.patch.object(preflight, "check_scratch_tracked", return_value=[]), \
+                        mock.patch.object(preflight.session_trailer, "offending_commits", return_value=[]), \
+                        mock.patch.object(preflight, "changed_files", return_value=changed), \
+                        mock.patch.object(preflight.subprocess, "run",
+                                          side_effect=lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=1)), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = preflight.run_preflight(ROOT, base="HEAD", skip_fmt=True)
+                self.assertEqual(rc, 1)
+                self.assertEqual(calls[0][:3], ["/x/stage1/charmc", "check", want_entry])
 
 
 class RebaseMarkerTests(unittest.TestCase):
