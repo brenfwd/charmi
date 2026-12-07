@@ -103,6 +103,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 60. [Build artifacts](60-build-artifacts.md) (`std.build.emit`, `--emit-artifacts`: a man page computed at compile time)
 61. [The prelude](61-the-prelude.md) (`List`, `String`, `Allocator`, `testing`, ... with no `import`)
 62. [Comptime tables](62-comptime-tables.md) (`std.table`: `columns`, `index`, `ranges` in `.rodata`)
+63. [Multi-instance services](63-multi-instance.md) (`@cli.app(instances, service)`, `app.dirs`, `service install|uninstall|list`)
 46. [WebAssembly](46-webassembly.md) (`--target wasm32-wasi`)
 51. [Build options](51-build-options.md) (`[options]` and `--option`)
 52. [Workspaces](52-workspaces.md) (`-j N`, `--keep-going`)

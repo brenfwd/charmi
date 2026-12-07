@@ -258,6 +258,26 @@ class CliManPackageTest(unittest.TestCase):
                 f"{rel}: subcommands disagree\n--help:\n{help_run.stdout}\nman:\n{man_text}",
             )
 
+    def test_service_help_and_man_agree(self) -> None:
+        with open(os.path.join(ROOT, "docs/by-example/63-multi-instance.charmi"), encoding="utf-8") as f:
+            src = f.read()
+        pkg = self.make_pkg("doorbell", src)
+        art = os.path.join(pkg, "target", "dev", "artifacts")
+        bin_path = os.path.join(pkg, "target", "dev", "doorbell")
+        os.makedirs(os.path.dirname(bin_path), exist_ok=True)
+        build = self.run_charmi(pkg, "build", f"--emit-artifacts={art}", "-o", bin_path)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        with open(os.path.join(art, "share", "man", "man1", "doorbell.1"), encoding="utf-8") as f:
+            man_text = f.read()
+        help_run = subprocess.run([bin_path, "--help"], cwd=pkg, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(help_run.returncode, 0, help_run.stderr)
+        help_opts, help_cmds = extract_help_tokens(help_run.stdout)
+        man_opts, man_cmds = extract_man_tokens(man_text)
+        self.assertEqual(help_opts, man_opts)
+        self.assertEqual(help_cmds, man_cmds)
+        self.assertIn("service", help_cmds)
+
 
 if __name__ == "__main__":
     unittest.main()

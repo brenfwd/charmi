@@ -24,6 +24,9 @@ import std.mem.Allocator
 import std.net
 import std.os
 import std.process
+pub import std.service.manage
+pub import std.service.plan
+import std.sys.macos
 import std.target
 import std.testing
 
@@ -87,6 +90,93 @@ pub fn listen_fds(env: &Env) u32 {
     listen_fds_for(vars.get("LISTEN_PID"), vars.get("LISTEN_FDS"), process.id())
 }
 
+/// The default socket dictionary key `charmi package` writes under `<key>Sockets</key>` in launchd plists.
+pub const LAUNCHD_SOCKET_NAME: []u8 = "Listeners"
+
+/// The listening socket descriptors launchd passed under `name` (`launch_activate_socket`); empty
+/// outside macOS or launchd socket activation.  Call at most once per socket name (`launch_activate_socket`
+/// returns `EALREADY` afterwards).
+pub fn launchd_sockets(alloc: Allocator, name: []u8) List(i32) {
+    var out = List(i32).init(alloc)
+    comptime if not target.is_macos() { return out }
+    if name.len == 0 or name.len >= 128 { return out }
+    var cbuf: [128]u8 = [0u8] ** 128
+    for i in 0..name.len {
+        if name[i] == 0 { return out }
+        cbuf[i] = name[i]
+    }
+    var raw_fds: ?*mut i32 = None
+    var cnt: usize = 0
+    // SAFETY: `cbuf` is NUL-terminated and `raw_fds` / `cnt` are valid out pointers; `launch_activate_socket`
+    // allocates `*raw_fds` via malloc on success, freed immediately after copying below.
+    let rc = unsafe {
+        macos.launch_activate_socket(
+            &cbuf[0] as *u8,
+            &mut raw_fds as *mut ?*mut i32,
+            &mut cnt as *mut usize,
+        )
+    }
+    if rc == 0 {
+        // SAFETY: `launch_activate_socket` returned 0, so `raw_fds` holds `cnt` valid `i32` descriptors.
+        unsafe { collect_raw_fds(raw_fds, cnt, &mut out) }
+    }
+    if raw_fds is Some(p) {
+        // SAFETY: `raw_fds` was allocated by `launch_activate_socket` (free(NULL) is a no-op, guarded here).
+        unsafe { macos.free(@bit_cast(?*mut u8, p)) }
+    }
+    out
+}
+
+/// Returns an inherited listening `TcpListener` matching `addr`'s port from systemd `LISTEN_FDS`
+/// (Linux) or launchd `launch_activate_socket` (macOS), or None outside socket activation.
+pub fn inherited_tcp_listener(env: &Env, addr: []u8) ?net.TcpListener {
+    let want = net.SocketAddr.parse(addr) ?? return None
+    if want.port() == 0 { return None }
+    comptime if target.is_linux() {
+        let count = i32.try_from(listen_fds(env)) ?? 0
+        var next = LISTEN_FDS_START
+        while next < LISTEN_FDS_START +% count {
+            let fd = next
+            next = next +% 1
+            if take_inherited_tcp(fd, want.port()) is Some(tcp) { return Some(tcp) }
+        }
+    } else if target.is_macos() {
+        defer var fds = launchd_sockets(env.allocator(), LAUNCHD_SOCKET_NAME)
+        for fd in fds.iter() {
+            if take_inherited_tcp(*fd, want.port()) is Some(tcp) { return Some(tcp) }
+        }
+    }
+    None
+}
+
+fn take_inherited_tcp(fd: i32, want_port: u16) ?net.TcpListener {
+    // SAFETY: the service manager passed `fd` as a listening socket; it is owned from here on
+    // and handed back unchanged when its port does not match.
+    let tcp = unsafe { net.TcpListener.from_raw_fd(fd) }
+    let port = match tcp.local_addr() {
+        Ok(a) => a.port(),
+        Err(_) => 0,
+    }
+    if port == 0 or port != want_port {
+        let _ = tcp.into_raw_fd()
+        return None
+    }
+    Some(tcp)
+}
+
+// Copies `cnt` descriptors from a C `int *` buffer into `out`.
+// SAFETY: `ptr` is None or points to at least `cnt` readable `i32` elements.
+unsafe fn collect_raw_fds(ptr: ?*mut i32, cnt: usize, out: &mut List(i32)) void {
+    let base = ptr ?? return
+    for i in 0..cnt {
+        // SAFETY: caller guarantees `base` has `cnt` elements.
+        let fd = unsafe { base.add(i).read() }
+        if fd >= 0 {
+            let _ = out.push(fd)
+        }
+    }
+}
+
 // A non-empty run of ASCII digits; None otherwise or past ten digits.
 fn decimal(s: []u8) ?u64 {
     if s.len == 0 or s.len > 10 { return None }
@@ -106,6 +196,18 @@ test "LISTEN_FDS counts only when LISTEN_PID is this process" {
     testing.expect_eq(0, listen_fds_for(Some("41"), Some("x"), 41))?
     testing.expect_eq(0, listen_fds_for(Some("41"), Some(""), 41))?
     testing.expect_eq(0, listen_fds_for(Some("41"), Some("99999999"), 41))?
+}
+
+test "launchd collect_raw_fds copies non-negative descriptors and handles null" (alloc: Allocator) {
+    defer var empty = List(i32).init(alloc)
+    unsafe { collect_raw_fds(None, 3, &mut empty) }
+    testing.expect_eq(0 as usize, empty.len())?
+    var buf: [3]i32 = [5, -1, 7]
+    defer var got = List(i32).init(alloc)
+    unsafe { collect_raw_fds(Some(&mut buf[0] as *mut i32), 3, &mut got) }
+    testing.expect_eq(2 as usize, got.len())?
+    testing.expect_eq(5, *(got.get(0) ?? &0i32))?
+    testing.expect_eq(7, *(got.get(1) ?? &0i32))?
 }
 
 // -- directories ------------------------------------------------------------------

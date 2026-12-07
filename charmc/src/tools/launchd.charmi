@@ -10,9 +10,8 @@
 //   KeepAlive             restart after a failed exit; a clean exit stays stopped
 //   WorkingDirectory      /Library/Application Support/NAME/I       (std.service.dirs, daemon)
 //   StandardOutPath       /Library/Logs/NAME/I/NAME.log, StandardErrorPath NAME.err.log
-//
-// launchd's `Sockets` (socket activation) is not written: std.http inherits only systemd's `LISTEN_FDS`
-// (std.service.listen_fds), and launchd hands sockets over through `launch_activate_socket` instead.
+//   Sockets               Listeners dict when `[package.service] listen` is set (std.http activates via
+//                         launch_activate_socket("Listeners", ...)).
 // Pure functions over byte lists, so every rule has a test here; packagebins does the staging.
 
 import diagnostics.Abort
@@ -54,12 +53,13 @@ pub fn template_path(name: []u8, out: &mut List(u8)) Abort!void {
 }
 
 /// The launch agent of a macOS target (`launchctl bootstrap gui/$UID share/NAME/NAME.plist`): run at load,
-/// restarted when it fails.  The binary is `/usr/local/bin/NAME`, where the tarball's `bin/` is usually put.
-pub fn plist_text(name: []u8, out: &mut List(u8)) Abort!void {
+/// restarted when it fails, with `Sockets` when `sdunit.has_socket(s)`.  The binary is `/usr/local/bin/NAME`.
+pub fn plist_text(s: &sdunit.Service, name: []u8, out: &mut List(u8)) Abort!void {
     out.extend_from_slice(PLIST_HEAD)?
     put_string_entry(out, "Label", &[name])?
     put_program(out, name, &[])?
     out.extend_from_slice(KEEP_ALIVE)?
+    if sdunit.has_socket(s) { put_sockets(out, s.listen.as_slice())? }
     Ok(out.extend_from_slice(PLIST_TAIL)?)
 }
 
@@ -124,6 +124,40 @@ fn put_program(out: &mut List(u8), name: []u8, args: [][]u8) Abort!void {
     Ok(out.extend_from_slice("  </array>\n")?)
 }
 
+/// Emits launchd `<key>Sockets</key>` with socket name `Listeners` from `listen` (`8737`, `127.0.0.1:8737`,
+/// `[::1]:8737`, or `/path/to.sock`).
+pub fn put_sockets(out: &mut List(u8), listen: []u8) Abort!void {
+    if listen.len == 0 { return Ok() }
+    out.extend_from_slice("  <key>Sockets</key>\n  <dict>\n    <key>Listeners</key>\n    <dict>\n")?
+    if mem.starts_with(listen, "/") {
+        put_socket_entry(out, "SockPathName", listen)?
+    } else {
+        let (host, port) = split_listen(listen)
+        if host.len > 0 { put_socket_entry(out, "SockNodeName", host)? }
+        if port.len > 0 { put_socket_entry(out, "SockServiceName", port)? }
+    }
+    Ok(out.extend_from_slice("    </dict>\n  </dict>\n")?)
+}
+
+fn put_socket_entry(out: &mut List(u8), key: []u8, val: []u8) Abort!void {
+    sdunit.put_all(out, &["      <key>", key, "</key>\n      <string>"])?
+    sdunit.xml_escape(val, out)?
+    Ok(out.extend_from_slice("</string>\n")?)
+}
+
+fn split_listen(listen: []u8) ([]u8, []u8) {
+    if sdunit.is_port(listen) { return ("127.0.0.1", listen) }
+    if mem.starts_with(listen, "[") {
+        if mem.index_of_slice(u8, listen, "]:") is Some(at) {
+            return (listen.slice(1, at) ?? "", listen.slice(at +% 2, listen.len) ?? "")
+        }
+    }
+    if mem.last_index_of(u8, listen, b':') is Some(colon) {
+        return (listen.slice(0, colon) ?? "", listen.slice(colon +% 1, listen.len) ?? "")
+    }
+    ("", listen)
+}
+
 fn has(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part).is_some() }
 
 // The service of `[package.service] instances = true` (and `label`, when given).
@@ -141,10 +175,43 @@ test "paths and the agent" (alloc: mem.Allocator) {
     template_path("greet", &mut p)?
     testing.expect_eq([]u8, "share/greet/greet.plistshare/greet/greet@.plist.in", p.as_slice())?
     defer var x = List(u8).init(alloc)
-    plist_text("greet", &mut x)?
+    defer var plain = sdunit.Service.init(alloc)
+    plist_text(&plain, "greet", &mut x)?
     testing.expect(has(x.as_slice(), "<string>/usr/local/bin/greet</string>"))?
     testing.expect(has(x.as_slice(), "<key>KeepAlive</key>"))?
     testing.expect(not has(x.as_slice(), "--instance"))?
+    testing.expect(not has(x.as_slice(), "<key>Sockets</key>"))?
+}
+
+test "a service that listens gets a launchd Sockets dictionary" (alloc: mem.Allocator) {
+    defer var s = instances(alloc, "[package.service]\nkind = \"notify\"\nlisten = \"8737\"\n")?
+    defer var x = List(u8).init(alloc)
+    plist_text(&s, "greet", &mut x)?
+    let want =
+        \\  <key>Sockets</key>
+        \\  <dict>
+        \\    <key>Listeners</key>
+        \\    <dict>
+        \\      <key>SockNodeName</key>
+        \\      <string>127.0.0.1</string>
+        \\      <key>SockServiceName</key>
+        \\      <string>8737</string>
+        \\    </dict>
+        \\  </dict>
+        \\
+    testing.expect(has(x.as_slice(), want))?
+    defer var v6 = instances(alloc, "[package.service]\nlisten = \"[::1]:9090\"\n")?
+    defer var y = List(u8).init(alloc)
+    plist_text(&v6, "greet", &mut y)?
+    testing.expect(has(y.as_slice(), "<key>SockNodeName</key>\n      <string>::1</string>"))?
+    testing.expect(has(y.as_slice(), "<key>SockServiceName</key>\n      <string>9090</string>"))?
+    defer var oneshot = instances(
+        alloc,
+        "[package.service]\nkind = \"oneshot\"\nlisten = \"8737\"\n",
+    )?
+    defer var z = List(u8).init(alloc)
+    plist_text(&oneshot, "greet", &mut z)?
+    testing.expect(not has(z.as_slice(), "<key>Sockets</key>"))?
 }
 
 test "an instance plist has a label, arguments, KeepAlive and logs in the instance's directories" (
@@ -194,6 +261,7 @@ test "an instance plist has a label, arguments, KeepAlive and logs in the instan
 
 test "plist text is XML-escaped" (alloc: mem.Allocator) {
     defer var plist = List(u8).init(alloc)
-    plist_text("a<b&c>\"d'e", &mut plist)?
+    defer var plain = sdunit.Service.init(alloc)
+    plist_text(&plain, "a<b&c>\"d'e", &mut plist)?
     testing.expect(has(plist.as_slice(), "<string>a&lt;b&amp;c&gt;&quot;d&apos;e</string>"))?
 }
