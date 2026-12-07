@@ -260,7 +260,7 @@ def compile_flags(arch: str, libc_dir: str, libcxx: str, resource_dir: str, lto:
 
 # The system libraries LLVM's cmake links by name (LLVM_SYSTEM_LIBS: -lpthread -lrt -ldl -lm).  LLVM-libc's libc.a
 # holds what they would; libm.a is the entry's own.  Without a directory holding them ahead of the linker's default
-# paths, lld takes the host's glibc archives (libm-2.43.a: undefined _dl_x86_cpu_features).
+# paths, lld takes the host's C library archives (a libm.a with undefined _dl_x86_cpu_features).
 STUB_SYSTEM_LIBS = ("libpthread.a", "librt.a", "libdl.a")
 EMPTY_ARCHIVE = b"!<arch>\n"
 

@@ -46,6 +46,7 @@ discussion first.
 | 0009 | POSIX (a config fix) | ready for PR | AArch64 lists `<nl_types.h>` and `catopen`, `catclose`, `catgets`, as x86_64 does: libc++ with localization includes `<nl_types.h>` (`<__locale_dir/messages.h>`). |
 | 0010 | POSIX (a config fix) | ready for PR | AArch64 lists `utimes` (`<sys/time.h>`; generic, over `utimensat`), as x86_64 does: libc++'s filesystem calls `::utimes`. |
 | 0011 | POSIX 2024 (Darwin overlay) | local only | The macOS overlay defines `posix_spawn_file_actions_addchdir` / `addfchdir`, forwarding to libSystem's `_np` forms (macOS 10.15+; libSystem has the POSIX names only from macOS 26), so charmc names only the POSIX functions on every target. |
+| 0012 | C (`<math.h>`, a correctness fix) | ready for PR (still on main 2026-11-30) | `atan` takes its `x - sign(x) * epsilon` shortcut only below 2^-27: on [2^-27, 2^-26) `x^3/3` can exceed half an ulp and the shortcut was one ulp off (found by std.math.float's correctly-rounded table, tests/run/std_math_cr).  Its test checks those inputs and a sweep of the binade against MPFR in every rounding mode. |
 
 ## Working on the patches
 

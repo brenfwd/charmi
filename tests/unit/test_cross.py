@@ -4,9 +4,8 @@
 The supported targets are x86-64 and aarch64 Linux and aarch64 macOS
 (`targets.SUPPORTED`).  Everything here runs on one x86-64 Linux machine:
 LLVM (llvmlite) emits every target, `zig cc -target ...` links them (and
-ships the glibc and macOS SDK headers the probes compile against), and
-an aarch64 Linux executable built with `--static` (LLVM-libc,
-; there is no musl target and no aarch64 glibc sysroot here)
+ships the macOS SDK headers the probes compile against), and
+an aarch64 Linux executable built with `--static` (LLVM-libc)
 runs under qemu-user (binfmt_misc or `qemu-aarch64`) once `tools/llvm_libc_build.py`
 has filled the cache.  A test whose tool is missing is skipped with a printed
 reason.  Nothing here runs macOS code: that needs a Mac
