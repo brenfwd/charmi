@@ -1435,7 +1435,9 @@ class SpotParallelTest(unittest.TestCase):
                 f.write(f'#!/bin/sh\ntouch {top}/started-$2\nother=a; [ "$2" = a ] && other=b\n'
                         f'for i in $(seq 100); do [ -e {top}/started-$other ] && exit 0; sleep 0.1; done\nexit 1\n')
             os.chmod(os.path.join(top, "x"), 0o755)
-            with mock.patch.dict(os.environ, {"HOME": top, "CHARMI_QUEUE_DIR": top}):
+            with mock.patch.dict(os.environ, {"HOME": top, "CHARMI_QUEUE_DIR": top}), \
+                    mock.patch.object(qr, "mem_available_gib", lambda: 64.0), \
+                    mock.patch.object(qr, "WAVE", True):  # waves run in parallel, the memory gate admits both
                 ok, out = qr.Steps(top).spot([["a"], ["b"]])
         self.assertTrue(ok, out)
 

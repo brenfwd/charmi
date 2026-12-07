@@ -168,6 +168,7 @@ EVICT = True
 # (dispatch_resolver) and the lane rides the wave after its resolution is pushed.
 WAVE = True
 WAVE_SPOT_TIMEOUT = 300  # seconds per `./x test` run of a wave's spot checks; past it master-ci has them
+SPOT_MIN_AVAILABLE_GIB = 8  # a spot run starts alongside others only while this much memory is available
 SPOT_PARALLEL = 3  # a wave's `./x test` runs at once (charmi.slice holds ~3 test runs; they share one dev build)
 RESOLVE_SECONDS = 1800  # a conflicted lane's resolver is dispatched again after this long without a push
 LIVE_COORD_DIR = "~/.local/share/charmi-coord"
@@ -898,6 +899,43 @@ def kill_group(proc: subprocess.Popen) -> None:
 SPOT_TIMEOUT_LINE = re.compile(r"no result in \d+ s")
 
 
+
+def mem_available_gib() -> float:
+    """MemAvailable of /proc/meminfo in GiB (infinite where it cannot be read)."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / (1024 * 1024)
+    except OSError:
+        pass
+    return float("inf")
+
+
+class SpotGate:
+    """Admits spot runs: up to `limit` at once, but a run joins others only while `min_gib` of memory is available;
+    with none running it always starts (the serial fallback), so a low-memory host still makes progress."""
+
+    def __init__(self, limit: int, min_gib: float, available=None, recheck: float = 5.0):
+        self.limit, self.min_gib, self.recheck = limit, min_gib, recheck
+        self.available = available or (lambda: mem_available_gib())  # looked up per call (tests patch it)
+        self.running = 0
+        self.cond = threading.Condition()
+
+    @contextlib.contextmanager
+    def admitted(self):
+        with self.cond:
+            while self.running and (self.running >= self.limit or self.available() < self.min_gib):
+                self.cond.wait(self.recheck)  # a run's end wakes it; the timeout re-reads the memory
+            self.running += 1
+        try:
+            yield
+        finally:
+            with self.cond:
+                self.running -= 1
+                self.cond.notify_all()
+
+
 def spot_timed_out(text: str) -> bool:
     """A spot run stopped by its timeout with no failure of its own in the output."""
     return bool(SPOT_TIMEOUT_LINE.search(text)) and not re.search(r"^(FAIL|ERROR):|FAILED \(", text, re.MULTILINE)
@@ -1112,12 +1150,14 @@ class Steps:
         base = rev(self.worktree, ORIGIN_TRUNK)
         lanes = merged_lane_tips(self.worktree)
         done = spot_progress(progress, tree, base, lanes)
+        gate = SpotGate(SPOT_PARALLEL, SPOT_MIN_AVAILABLE_GIB)
         def one(run: list[str]) -> tuple[bool, str]:
             key = " ".join(run)
             if key in done:
                 return True, "(green earlier on this tree: skipped)"
-            ok, text = self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
-                               timeout=WAVE_SPOT_TIMEOUT if WAVE else SPOT_CHUNK_TIMEOUT, write_log=False)
+            with gate.admitted():
+                ok, text = self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
+                                   timeout=WAVE_SPOT_TIMEOUT if WAVE else SPOT_CHUNK_TIMEOUT, write_log=False)
             if not ok and WAVE and spot_timed_out(text):
                 # The cap, not a verdict: the wave lands and master-ci's full tier runs these tests after it.
                 log(f"SPOT-CAPPED ./x test {key[:200]}: no result in {WAVE_SPOT_TIMEOUT} s; left to master-ci")

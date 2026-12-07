@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -267,3 +268,33 @@ class NoConflictedPushTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpotGateTest(unittest.TestCase):
+    def test_a_run_joins_others_only_when_memory_is_available(self):
+        free = {"gib": 1.0}
+        gate = qr.SpotGate(3, 8, available=lambda: free["gib"], recheck=0.01)
+        entered, leave = threading.Event(), threading.Event()
+
+        def second():
+            with gate.admitted():
+                entered.set()
+                leave.wait(5)
+
+        with gate.admitted():  # the first run starts whatever the memory is
+            thread = threading.Thread(target=second)
+            thread.start()
+            self.assertFalse(entered.is_set())
+            self.assertEqual(gate.running, 1)
+            free["gib"] = 20.0  # memory frees: the second joins while the first still runs
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(gate.running, 2)
+        leave.set()
+        thread.join(5)
+        self.assertEqual(gate.running, 0)
+
+    def test_the_limit_holds_with_plenty_of_memory(self):
+        gate = qr.SpotGate(2, 8, available=lambda: 20.0, recheck=0.01)
+        with gate.admitted(), gate.admitted():
+            self.assertEqual(gate.running, 2)
+        self.assertEqual(gate.running, 0)
