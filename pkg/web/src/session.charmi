@@ -3,10 +3,17 @@
 // Wire format: `<base64url(json)>.<base64url(hmac_sha256(key, base64url(json)))>` using
 // `base64.Alphabet.UrlNoPad` and `std.crypto.mac` (`Tag.verify` in constant time).
 // Keys must be at least 32 bytes and are stored in `SecretBytes` (wiped on `deinit`).
+//
+// The cookie is signed, but not stateless: a `RevocationStore` (in memory by default, `SessionCookie.use_store`
+// for one shared by many processes) remembers what `logout` revoked and each user's session generation, which
+// `logout_everywhere` bumps.  `verify` checks both (CSRF is refused earlier, for every route, by std.http's
+// server: `http.Options.cross_origin`).  `watch` hands a WebSocket the same checks,
+// so a socket closes when its session is revoked or expires (pkg/web README, "Security").
 
 import std.base64
 import std.base64.Alphabet
 import std.collections.List
+import std.collections.Map
 import std.crypto
 import std.crypto.secret.SecretBytes
 import std.http
@@ -16,8 +23,12 @@ import std.json.write.ListWriter
 import std.mem
 import std.mem.Allocator
 import std.str.String
+import std.sync.Mutex
+import std.sync.Shared
 import std.testing
+import std.time
 import std.time.Duration
+import std.time.Instant
 import std.time.SystemTime
 
 /// Minimum HMAC key length in bytes (256 bits).
@@ -37,6 +48,10 @@ pub const Session = linear struct {
     pub name: ?String,
     pub pic: ?String,
     pub exp: i64,
+    // The revocation keys: the token's id, its user's, and the user's generation when it was issued.
+    id: u64,
+    user_key: u64,
+    gen: u64,
 
     /// Borrows this session's identity as a `User`.
     pub fn user(self: &Self) User {
@@ -52,7 +67,7 @@ pub const Session = linear struct {
     }
 
     pub fn deinit(self: Self) void {
-        let Session { email, name, pic, exp: _ } = self
+        let Session { email, name, pic, exp: _, id: _, user_key: _, gen: _ } = self
         email.deinit()
         if name is Some(s) { s.deinit() }
         if pic is Some(s) { s.deinit() }
@@ -70,6 +85,160 @@ pub const SessionOptions = struct {
     pub same_site: http.SameSite = .Lax,
 }
 
+/// Where revoked sessions and each user's session generation live.  The default is `MemoryRevocations`
+/// (one process; forgotten on restart, when a revoked cookie is valid again until it expires).  A deployment of
+/// several processes keeps them in a shared store, an SQL table for example, given to `SessionCookie.use_store`.
+/// Keys are 64-bit: `id` names one session (from its signature), `user` one account (from its email).
+/// Each method is called from many requests at once: an implementation locks what it changes.
+pub const RevocationStore = interface {
+    /// Whether the session `id` was revoked.
+    fn is_revoked(self: &Self, id: u64) bool
+    /// Revokes the session `id`, which expires at `exp` (Unix seconds; the entry may be dropped after it);
+    /// false when it could not be recorded.
+    fn revoke(self: &Self, id: u64, exp: i64, now: i64) bool
+    /// The user's session generation: 0 until the first `bump`.
+    fn generation(self: &Self, user: u64) u64
+    /// Ends every session of `user` issued before (their generation is now old); false when not recorded.
+    fn bump(self: &Self, user: u64) bool
+}
+
+// What a `MemoryRevocations` holds: revoked session ids with their expiry, and generations bumped from 0.
+const RevokedState = linear struct {
+    pub const DISPOSABLE: bool = true
+    alloc: Allocator,
+    ids: Map(u64, i64),
+    gens: Map(u64, u64),
+    // When `ids` reaches this size, entries past their expiry are dropped (then it doubles past what is left).
+    prune_at: usize,
+
+    pub fn deinit(self: Self) void {
+        let RevokedState { alloc: _, ids, gens, prune_at: _ } = self
+        ids.deinit()
+        gens.deinit()
+    }
+}
+
+// The size of `RevokedState.ids` that first prunes it.
+const FIRST_PRUNE: usize = 1024
+
+/// The in-memory `RevocationStore`: what `SessionCookie` uses unless given another.  Revoked ids are kept until
+/// their session expires.
+pub const MemoryRevocations = linear struct {
+    pub const DISPOSABLE: bool = true
+    state: Mutex(RevokedState),
+
+    pub fn init(alloc: Allocator) MemoryRevocations {
+        MemoryRevocations {
+            state: Mutex(RevokedState).init(RevokedState {
+                alloc: alloc,
+                ids: Map(u64, i64).init(alloc),
+                gens: Map(u64, u64).init(alloc),
+                prune_at: FIRST_PRUNE,
+            }),
+        }
+    }
+
+    pub fn is_revoked(self: &Self, id: u64) bool {
+        defer var g = self.state.lock()
+        g.get_mut().ids.get(&id).is_some()
+    }
+
+    pub fn revoke(self: &Self, id: u64, exp: i64, now: i64) bool {
+        defer var g = self.state.lock()
+        let st = g.get_mut()
+        if st.ids.len() >= st.prune_at {
+            prune_expired(st.alloc, &mut st.ids, now)
+            st.prune_at = st.ids.len().saturating_mul(2).max(FIRST_PRUNE)
+        }
+        st.ids.insert(id, exp).is_ok()
+    }
+
+    pub fn generation(self: &Self, user: u64) u64 {
+        defer var g = self.state.lock()
+        match g.get_mut().gens.get(&user) {
+            Some(n) => *n,
+            None => 0,
+        }
+    }
+
+    pub fn bump(self: &Self, user: u64) bool {
+        defer var g = self.state.lock()
+        let st = g.get_mut()
+        let next = match st.gens.get(&user) {
+            Some(n) => *n +% 1,
+            None => 1,
+        }
+        st.gens.insert(user, next).is_ok()
+    }
+
+    pub fn deinit(self: Self) void {
+        let MemoryRevocations { state } = self
+        state.deinit()
+    }
+}
+
+// Drops the revoked ids whose session has expired by `now`.
+fn prune_expired(alloc: Allocator, ids: &mut Map(u64, i64), now: i64) {
+    var gone = List(u64).init(alloc)
+    for (id, exp) in ids.iter() {
+        if *exp <= now and gone.push(*id).is_err() { break }
+    }
+    for id in gone.as_slice() { let _ = ids.remove(&id) }
+    gone.deinit()
+}
+
+/// A live connection's view of its session (`SessionCookie.watch`; `Socket.watch` takes it): whether the session
+/// was revoked (by `logout` or `logout_everywhere` in this process) or expired, or the connection outlived its
+/// `max_age`.
+pub const SessionWatch = linear struct {
+    revs: Shared(MemoryRevocations),
+    clock: time.ClockRef,
+    id: u64,
+    user_key: u64,
+    gen: u64,
+    // When the session expires (or the connection is too old), on `clock`; None: past the end of the clock.
+    deadline: ?Instant,
+
+    /// Ends the watch at `max_age` from now if that is before the session expires.
+    pub fn limit(self: Self, max_age: Duration) SessionWatch {
+        var w = self
+        if w.clock.now().checked_add(max_age) is Some(t) {
+            let sooner = match w.deadline {
+                Some(d) => t.since(d).is_none(),
+                None => true,
+            }
+            if sooner { w.deadline = Some(t) }
+        }
+        w
+    }
+
+    /// Why the connection must end now (`"session revoked"`, `"session expired"`), or None while it may go on.
+    pub fn ended(self: &Self) ?[]u8 {
+        let revs = self.revs.get()
+        if revs.is_revoked(self.id) or revs.generation(self.user_key) != self.gen {
+            return Some("session revoked")
+        }
+        if self.deadline is Some(d) and self.clock.now().since(d).is_some() {
+            return Some("session expired")
+        }
+        None
+    }
+
+    /// The time left until the session expires (zero once it has).
+    pub fn remaining(self: &Self) Duration {
+        match self.deadline {
+            Some(d) => d.saturating_since(self.clock.now()),
+            None => Duration.MAX,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let SessionWatch { revs, clock, id: _, user_key: _, gen: _, deadline: _ } = self
+        revs.deinit()
+        clock.deinit()
+    }
+}
+
 /// Why a `SessionCookie` operation failed.
 pub const SessionError = enum {
     KeyTooShort,
@@ -83,6 +252,8 @@ const SessionPayload = struct {
     pub name: ?[]u8,
     pub pic: ?[]u8,
     pub exp: i64,
+    // the user's session generation at issue (`RevocationStore.generation`)
+    pub gen: u64,
 }
 
 /// Stateless HMAC-SHA256 session cookie issuer and verifier.
@@ -94,6 +265,10 @@ pub const SessionCookie = linear struct {
     ttl_secs: i64,
     secure: bool,
     same_site: http.SameSite,
+    // This process's revocations: always written, so the sockets watching a session see a logout at once.
+    memory: Shared(MemoryRevocations),
+    // The shared store, when the app gave one (`use_store`): read and written beside `memory`.
+    store: ?dyn &RevocationStore,
 
     /// Creates a `SessionCookie` copying `key` (>= 32 bytes) into wiped `SecretBytes`.
     pub fn init(
@@ -103,17 +278,25 @@ pub const SessionCookie = linear struct {
     ) SessionError!SessionCookie {
         if key.len < MIN_KEY_LEN { return Err(SessionError.KeyTooShort) }
         let secret = SecretBytes.copy_of(alloc, key)?
-        Self.from_secret(secret, opts)
+        Self.from_secret(alloc, secret, opts)
     }
 
-    /// Creates a `SessionCookie` taking ownership of `key` (>= 32 bytes).
+    /// Creates a `SessionCookie` taking ownership of `key` (>= 32 bytes); `alloc` holds its revocations.
     pub fn from_secret(
+        alloc: Allocator,
         key: SecretBytes,
         opts: SessionOptions = SessionOptions {},
     ) SessionError!SessionCookie {
         if key.len() < MIN_KEY_LEN {
             key.deinit()
             return Err(SessionError.KeyTooShort)
+        }
+        let memory = match Shared(MemoryRevocations).init(alloc, MemoryRevocations.init(alloc)) {
+            Ok(m) => m,
+            Err(_) => {
+                key.deinit()
+                return Err(SessionError.OutOfMemory)
+            },
         }
         let ttl = i64.try_from(opts.ttl.as_secs()) ?? 604800
         Ok(SessionCookie {
@@ -123,8 +306,13 @@ pub const SessionCookie = linear struct {
             ttl_secs: ttl,
             secure: opts.secure,
             same_site: opts.same_site,
+            memory: memory,
+            store: None,
         })
     }
+
+    /// Keeps revocations and generations in `store` (shared by every process of the app) as well as in memory.
+    pub fn use_store(self: &mut Self, store: dyn &RevocationStore) void { self.store = Some(store) }
 
     /// Signs `u` into a `<b64url(json)>.<b64url(hmac)>` cookie value expiring at `now + ttl`.
     pub fn issue_token(
@@ -135,7 +323,14 @@ pub const SessionCookie = linear struct {
     ) SessionError!String {
         if u.email.len == 0 { return Err(SessionError.InvalidUser) }
         let exp = now.unix_secs().checked_add(self.ttl_secs) ?? i64.MAX
-        let payload = SessionPayload { email: u.email, name: u.name, pic: u.pic, exp: exp }
+        let gen = self.generation(user_key(u.email))
+        let payload = SessionPayload {
+            email: u.email,
+            name: u.name,
+            pic: u.pic,
+            exp: exp,
+            gen: gen
+        }
         defer var lw = ListWriter.init(alloc)
         var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
         if json.encode(SessionPayload, &payload, &mut w).is_err() {
@@ -178,21 +373,98 @@ pub const SessionCookie = linear struct {
         })
     }
 
-    /// Reads and verifies this session cookie from `req` at wall time `now`.
+    /// The session of `req` at wall time `now`: its cookie is signed by this key, not expired and not revoked.
     pub fn verify(self: &Self, req: &http.Request, now: SystemTime) ?Session {
         let raw = req.cookie(self.name) ?? return None
         self.verify_token(req.allocator(), raw, now)
     }
 
-    /// Verifies a raw signed cookie value at wall time `now`.
+    /// Verifies a raw signed cookie value at wall time `now` (signature, expiry, revocation).
     pub fn verify_token(self: &Self, alloc: Allocator, token: []u8, now: SystemTime) ?Session {
         defer let raw_json = verify_signed(alloc, self.key.expose(), token)?
-        decode_session(alloc, raw_json.as_slice(), now)
+        let s = decode_session(alloc, raw_json.as_slice(), token_id(token), now)?
+        if self.is_revoked(s.id) or self.generation(s.user_key) != s.gen {
+            s.deinit()
+            return None
+        }
+        Some(s)
+    }
+
+    /// Logs `req`'s session out: revokes it server-side (a copy of the cookie is refused from now on) and clears
+    /// the cookie on `res`.  Without a valid session it only clears the cookie.
+    pub fn logout(self: &Self, req: &http.Request, res: &mut http.Response, now: SystemTime) void {
+        if self.verify(req, now) is Some(s) {
+            let _ = self.revoke(&s, now)
+            s.deinit()
+        }
+        self.clear(res)
+    }
+
+    /// Revokes one session server-side until it expires; false when the store could not record it.
+    pub fn revoke(self: &Self, s: &Session, now: SystemTime) bool {
+        let t = now.unix_secs()
+        let local = self.memory.get().revoke(s.id, s.exp, t)
+        match self.store {
+            Some(st) => st.revoke(s.id, s.exp, t) and local,
+            None => local,
+        }
+    }
+
+    /// Ends every session of `email` on every device ("log out everywhere", a password change); its next login
+    /// starts a new generation.  False when the store could not record it.
+    pub fn logout_everywhere(self: &Self, email: []u8) bool {
+        let user = user_key(email)
+        let local = self.memory.get().bump(user)
+        match self.store {
+            Some(st) => st.bump(user) and local,
+            None => local,
+        }
+    }
+
+    /// A watch of `s` for a long-lived connection (`Socket.watch`): it ends when `s` is revoked in this process or
+    /// expires, read on `clock` (`env.clock()`).
+    pub fn watch(self: &Self, s: &Session, clock: &time.Clock) SessionWatch {
+        let left = s.exp.saturating_sub(clock.wall().unix_secs())
+        let secs = u64.try_from(left) ?? 0
+        let deadline = clock.now().checked_add(Duration.from_secs(secs))
+        SessionWatch {
+            revs: self.memory.clone(),
+            clock: clock.share(),
+            id: s.id,
+            user_key: s.user_key,
+            gen: s.gen,
+            deadline: deadline,
+        }
+    }
+
+    fn is_revoked(self: &Self, id: u64) bool {
+        if self.memory.get().is_revoked(id) { return true }
+        match self.store {
+            Some(st) => st.is_revoked(id),
+            None => false,
+        }
+    }
+
+    fn generation(self: &Self, user: u64) u64 {
+        match self.store {
+            Some(st) => st.generation(user),
+            None => self.memory.get().generation(user),
+        }
     }
 
     pub fn deinit(self: Self) void {
-        let SessionCookie { key, name: _, path: _, ttl_secs: _, secure: _, same_site: _ } = self
+        let SessionCookie {
+            key,
+            name: _,
+            path: _,
+            ttl_secs: _,
+            secure: _,
+            same_site: _,
+            memory,
+            store: _,
+        } = self
         key.deinit()
+        memory.deinit()
     }
 }
 
@@ -248,7 +520,27 @@ pub(package) fn verify_signed(alloc: Allocator, key: []u8, token: []u8) ?List(u8
     Some(payload)
 }
 
-fn decode_session(alloc: Allocator, text: []u8, now: SystemTime) ?Session {
+// The first 8 bytes of a digest, little-endian.
+fn key_of(bytes: []u8) u64 {
+    var k: u64 = 0
+    for i in 0usize..8 { k |= (*(bytes.get(i) ?? &0u8) as u64) << (i * 8).truncate(u32) }
+    k
+}
+
+// A session's revocation id: from its signature (unique per token; the token's own bytes never reach a store).
+fn token_id(token: []u8) u64 {
+    let dot = mem.index_of(token, b'.') ?? 0
+    let d = crypto.sha256(token.slice(dot, token.len) ?? "")
+    key_of(d.as_bytes())
+}
+
+// A user's revocation key, from the email.
+fn user_key(email: []u8) u64 {
+    let d = crypto.sha256(email)
+    key_of(d.as_bytes())
+}
+
+fn decode_session(alloc: Allocator, text: []u8, id: u64, now: SystemTime) ?Session {
     defer let doc = match json.parse(alloc, text) {
         Ok(d) => d,
         Err(_) => return None,
@@ -258,6 +550,7 @@ fn decode_session(alloc: Allocator, text: []u8, now: SystemTime) ?Session {
     if now.unix_secs() >= exp { return None }
     let email_raw = (root.get("email")?).as_bytes()?
     if email_raw.len == 0 { return None }
+    let gen = u64.try_from((root.get("gen")?).as_i64()?)?
 
     let email = copy_string(alloc, email_raw)?
     let name = match optional_string(alloc, root.get("name")) {
@@ -275,7 +568,15 @@ fn decode_session(alloc: Allocator, text: []u8, now: SystemTime) ?Session {
             return None
         },
     }
-    Some(Session { email: email, name: name, pic: pic, exp: exp })
+    Some(Session {
+        email: email,
+        name: name,
+        pic: pic,
+        exp: exp,
+        id: id,
+        user_key: user_key(email_raw),
+        gen: gen,
+    })
 }
 
 fn copy_string(alloc: Allocator, bytes: []u8) ?String {
@@ -373,4 +674,75 @@ test "SessionCookie round-trips user with name and pic, and rejects tamper/expir
         },
     }
     testing.expect(bad_none)?
+}
+
+// Whether `tok` verifies at `now`.
+fn verifies(sc: &SessionCookie, alloc: Allocator, tok: []u8, now: SystemTime) bool {
+    match sc.verify_token(alloc, tok, now) {
+        Some(s) => {
+            s.deinit()
+            true
+        },
+        None => false,
+    }
+}
+
+test "revoke ends one session server-side; logout_everywhere ends every older one, not the next login" (
+    alloc: Allocator,
+) {
+    defer let sc = SessionCookie.init(alloc, "0123456789abcdef0123456789abcdef", SessionOptions {
+        secure: false
+    })?
+    let t0 = SystemTime.from_parts(1700000000, 0) ?? return Err(testing.fail("bad time"))
+    let ada = User { email: "ada@example.com" }
+    defer let phone = sc.issue_token(alloc, ada, t0)?
+    defer let laptop = sc.issue_token(
+        alloc,
+        User { email: "ada@example.com", name: Some("Ada") },
+        t0,
+    )?
+    defer let bob = sc.issue_token(alloc, User { email: "bob@example.com" }, t0)?
+
+    // Logging the phone out revokes its cookie (a copy of it is refused), not the laptop's.
+    defer let s = sc.verify_token(alloc, phone.as_bytes(), t0)
+        ?? return Err(testing.fail("expected a session"))
+    testing.expect(sc.revoke(&s, t0))?
+    testing.expect(not verifies(&sc, alloc, phone.as_bytes(), t0))?
+    testing.expect(verifies(&sc, alloc, laptop.as_bytes(), t0))?
+
+    // Log out everywhere: every session of ada ends, bob's stays, and ada's next login works.
+    testing.expect(sc.logout_everywhere("ada@example.com"))?
+    testing.expect(not verifies(&sc, alloc, laptop.as_bytes(), t0))?
+    testing.expect(verifies(&sc, alloc, bob.as_bytes(), t0))?
+    defer let again = sc.issue_token(alloc, ada, t0)?
+    testing.expect(verifies(&sc, alloc, again.as_bytes(), t0))?
+}
+
+test "a session watch ends on revocation, on expiry and at max_age" (alloc: Allocator) {
+    let clock = time.manual_clock_at(
+        SystemTime.from_parts(1700000000, 0) ?? return Err(testing.fail("bad time")),
+    )
+    defer time.retire_manual_clock(clock)
+    defer let sc = SessionCookie.init(alloc, "0123456789abcdef0123456789abcdef", SessionOptions {
+        ttl: Duration.from_secs(600),
+        secure: false
+    })?
+    defer let tok = sc.issue_token(alloc, User { email: "ada@example.com" }, clock.wall())?
+    defer let s = sc.verify_token(alloc, tok.as_bytes(), clock.wall())
+        ?? return Err(testing.fail("expected a session"))
+
+    defer let w = sc.watch(&s, &clock)
+    defer let short = sc.watch(&s, &clock).limit(Duration.from_secs(60))
+    testing.expect(w.ended().is_none() and short.ended().is_none())?
+    clock.advance(Duration.from_secs(60))
+    testing.expect(w.ended().is_none())?
+    testing.expect_eq(?[]u8, Some("session expired"), short.ended())?
+    clock.advance(Duration.from_secs(540))
+    testing.expect_eq(?[]u8, Some("session expired"), w.ended())?
+
+    clock.set_wall(SystemTime.from_parts(1700000100, 0) ?? return Err(testing.fail("bad time")))
+    defer let live = sc.watch(&s, &clock)
+    testing.expect(live.ended().is_none())?
+    testing.expect(sc.revoke(&s, clock.wall()))?
+    testing.expect_eq(?[]u8, Some("session revoked"), live.ended())?
 }

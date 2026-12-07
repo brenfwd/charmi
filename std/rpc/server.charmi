@@ -26,6 +26,7 @@ import std.rpc.MAX_FRAME
 import std.rpc.ObserverSink
 import std.rpc.PROTO
 import std.rpc.Peer
+import std.rpc.PeerCheckSink
 import std.rpc.PeerHow
 import std.rpc.Reply
 import std.rpc.Scope
@@ -108,6 +109,8 @@ pub(package) fn serve_in(
         log_errors: opts.log_errors,
         log_app_errors: opts.log_app_errors,
         error_log: opts.error_log,
+        max_conn_age: opts.max_conn_age,
+        peer_check: opts.peer_check,
         err_limiter: limiter,
         err_suppressed: 0,
         calls: [[0u64] ** SC] ** M,
@@ -125,6 +128,12 @@ const WATCHER_STACK: usize = 256 * 1024
 
 // Frames the watcher reads ahead of the running call before it stops reading (TCP backpressure).
 const MAX_READ_AHEAD: usize = 64
+
+// Drops what the watcher read ahead of a finished connection.
+fn end_watch(w: ConnWatch) void {
+    let ConnWatch { ahead, conn_addr: _, call_id: _, scope_addr: _, closed: _, failure: _ } = w
+    ahead.drain_each(drop_out).free_empty()
+}
 
 // What a connection's loop tells its watcher thread over the control pipe.
 const WATCH_GO: u8 = 1
@@ -363,6 +372,10 @@ pub(package) fn Server(comptime B: type) type {
         log_errors: bool,
         log_app_errors: bool,
         error_log: ?ErrorSink,
+        // A connection older than this makes no further call (`ServerOptions.max_conn_age`; needs `clock`).
+        max_conn_age: ?time.Duration,
+        // Asked before each call whether the peer may still call (`ServerOptions.peer_check`).
+        peer_check: ?PeerCheckSink,
         err_limiter: ?log.RateLimiter,
         err_suppressed: u64,
         // Inline zero-alloc in-process RPC metrics per service method.
@@ -544,6 +557,40 @@ pub(package) fn Server(comptime B: type) type {
                     )
                     Err(err)
                 },
+            }
+        }
+
+        // Now on the server's clock (None without one).
+        fn now(self: &Self) ?time.Instant {
+            match self.clock {
+                Some(c) => Some(c.now()),
+                None => None,
+            }
+        }
+
+        // The connection's next frame, if `peer` may still call (`may_call`): else the connection ends unread.
+        fn next_frame(
+            self: &Self,
+            @noescape peer: &Peer(B.Def.Roles),
+            opened: ?time.Instant,
+            c: &mut Conn,
+            w: &mut ConnWatch,
+        ) Error!?wire.Out {
+            let f = read_next_wire_frame(self.alloc, c, w)? ?? return Ok(None)
+            if self.may_call(peer, opened) { return Ok(Some(f)) }
+            f.deinit()
+            Err(Error.Unauthenticated)
+        }
+
+        // Whether `peer`, connected at `opened`, may make another call: the connection is within `max_conn_age`
+        // and `peer_check` still allows the peer.
+        fn may_call(self: &Self, @noescape peer: &Peer(B.Def.Roles), opened: ?time.Instant) bool {
+            if (self.max_conn_age, self.clock, opened) is (Some(age), Some(c), Some(t0)) {
+                if c.now().saturating_since(t0).as_nanos() >= age.as_nanos() { return false }
+            }
+            match &self.peer_check {
+                Some(chk) => chk.allowed(peer.name()),
+                None => true,
             }
         }
 
@@ -814,8 +861,9 @@ pub(package) fn Server(comptime B: type) type {
             let watcher = Watcher.start(self.alloc, unsafe {
                 @bit_cast(usize, &mut w as *mut ConnWatch)
             })
+            let opened = self.now()
             let res: Error!void = loop {
-                let owned_frame = match read_next_wire_frame(self.alloc, &mut c, &mut w) {
+                let owned_frame = match self.next_frame(peer, opened, &mut c, &mut w) {
                     Ok(Some(f)) => f,
                     Ok(None) => break Ok(),
                     Err(e) => break Err(e),
@@ -885,15 +933,7 @@ pub(package) fn Server(comptime B: type) type {
                 if sent is Err(e) { break Err(e) }
             }
             deinit_opt_watcher(watcher)
-            let ConnWatch {
-                ahead,
-                conn_addr: _,
-                call_id: _,
-                scope_addr: _,
-                closed: _,
-                failure: _,
-            } = w
-            ahead.drain_each(drop_out).free_empty()
+            end_watch(w)
             res
         }
     }

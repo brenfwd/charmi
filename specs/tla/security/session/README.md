@@ -13,12 +13,11 @@ requests, replays them, and replays the OIDC callback.
 
 | Model | Invariants | Result |
 |---|---|---|
-| `MCSessionCookie_login.cfg` | `OneSessionPerCode`, `NoActionAfterExpiry` | hold (45,864 states) |
-| `MCSessionCookie_revoke.cfg` | `NoActionAfterRevoke` | **violated**, depth 5: login, send, logout, the in-flight request is accepted |
+| `MCSessionCookie_login.cfg` | `OneSessionPerCode`, `NoActionAfterExpiry` | hold (46,880 states) |
+| `MCSessionCookie_revoke.cfg` | `NoActionAfterRevoke` | holds (46,880 states): `ServerRevoke = TRUE` |
+| `SessionCookie.stateless-bug.cfg` | `NoActionAfterRevoke` | fails by design: the cookie before lane sec-web |
 
-`NoActionAfterRevoke` fails by design: the cookie is stateless, so logout cannot revoke a token
-already sent or copied; it stays valid until `exp` (default TTL 7 days).  Confirmed at
-`session.charmi:169-191`.  Severity: needs a copied token (no remote exploit alone); the window is
-the TTL.  Closing it needs server state (a per-user session generation or deny list checked in
-`verify`), a feature slice, not a fix here.  `OneSessionPerCode` relies on the IdP's single-use
-codes: the flow cookie itself is replayable within its TTL.
+Fixed by lane sec-web (D-3555): `SessionCookie.logout` revokes the session's id in a `RevocationStore`
+(in memory by default, `use_store` for a shared one) and `verify_token` refuses it; `logout_everywhere` bumps the
+user's generation.  `OneSessionPerCode` relies on the IdP's single-use codes: the flow cookie itself is replayable
+within its TTL.
