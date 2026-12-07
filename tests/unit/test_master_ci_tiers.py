@@ -29,6 +29,9 @@ CORPUS_RED = """FAIL     run/arrays.charmi
 ci.sh stage                result  seconds
   corpus + variants + unit FAIL    5439
 """
+GREEN_CORPUS = """ci.sh stage                result  seconds
+  corpus + variants + unit PASS    900
+"""
 GREEN_TABLE = """ci.sh stage                result  seconds
   std -O0                  PASS    28
   lsp                      PASS    2724
@@ -68,6 +71,17 @@ class JudgeTest(unittest.TestCase):
         j = mcv.judge([part("ci", 0, GREEN_TABLE, ["std", "lsp"]), part("build", 0), part("audit", 0)])
         self.assertEqual(j.line(SHA), f"{SHA} GREEN")
         self.assertEqual(j.finished, {"std": [], "lsp": [], "charmc-build": [], "interp-audit": []})
+
+    def test_a_stage_run_as_shards_fails_if_any_shard_fails(self):
+        j = mcv.judge([part("ci", 0, GREEN_CORPUS, ["corpus"]), part("ci", 1, CORPUS_RED, ["corpus"]),
+                       part("ci", 0, GREEN_CORPUS, ["corpus"])])
+        self.assertEqual(j.line(SHA), f"{SHA} RED corpus")
+        self.assertEqual(j.finished["corpus"], ["run/arrays.charmi"])  # a later green shard does not clear it
+
+    def test_a_stage_with_a_shard_out_of_time_is_not_recorded_green(self):
+        j = mcv.judge([part("ci", 0, GREEN_CORPUS, ["corpus"]), part("ci", 124, TIMED_OUT, ["corpus"])])
+        self.assertEqual(j.line(SHA), f"{SHA} INFRA corpus")
+        self.assertNotIn("corpus", j.finished)
 
     def test_the_tiers_split_ci_sh_s_stages(self):
         self.assertEqual(mcv.T1_CI_STAGES, ("corpus",))

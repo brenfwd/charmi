@@ -19,7 +19,7 @@ from .process import Options, REMOTE_EVERY, Result
 from .cases import TestCase, discover, select
 from .args import apply_known, build_arg_parser, lint_frozen_trees, print_result, read_known_failures
 from .diagnostics import clip
-from .sampling import changed_paths, parse_flag_sets, select_cache_smoke, select_rotation, touched_cases
+from .sampling import changed_paths, parse_flag_sets, parse_shard, select_cache_smoke, select_rotation, select_shard, touched_cases
 from .shards import run_perf_tests, run_unit_tests, unit_summary
 from .execute import timed_case
 
@@ -88,6 +88,10 @@ def main(argv: list[str]) -> int:
         os.environ.pop("CHARMI_TRAP_AUDIT", None)
 
     cases = select(discover(TESTS_DIR), args.filters)
+    if args.shard != "":
+        shard = parse_shard(args.shard)
+        cases = select_shard(cases, shard)
+        args.unit = args.unit and shard[0] == 1
     touched = touched_cases(cases, changed_paths(args.touched_since)) if args.touched_since != "" else []
     if args.cache_smoke and not args.cache_twice and len(args.filters) == 0:
         cases = select_cache_smoke(cases, args.sample_seed, touched)

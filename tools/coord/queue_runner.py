@@ -78,6 +78,7 @@ import contextlib
 import datetime
 import fcntl
 import glob
+import itertools
 import json
 import os
 import re
@@ -90,6 +91,7 @@ import sys
 import threading
 import time
 import tomllib
+from collections.abc import Iterator
 from typing import NamedTuple
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -3082,17 +3084,40 @@ def resolver_due(e: Entry, tip: str, at: float) -> bool:
     return e.resolve_tip != tip or at - e.resolve_since >= RESOLVE_SECONDS
 
 
-def append_bug(item: dict) -> bool:
-    """Append one entry to the bug queue (its dispatcher starts the fixer); False when its id is there already."""
+DISPATCHED_FILE = "bugs-dispatched.txt"  # beside bugs.jsonl: one id per line, written by the bug dispatcher when it closes an entry
+
+
+def refile_ids(base: str) -> Iterator[str]:
+    """`base`, then `base-r2`, `base-r3`...: the ids one recurring bug is filed under, oldest first."""
+    yield base
+    for n in itertools.count(2):
+        yield f"{base}-r{n}"
+
+
+def append_bug(item: dict) -> str:
+    """Append one entry to the bug queue (its dispatcher starts the fixer) and return its id; "" when an entry of
+    that id is still open.  An entry is closed once its id is in bugs-dispatched.txt: the same bug going red again
+    is then filed anew, as `<id>-r2`, `-r3`...  (the dispatcher closes by id, so a second entry cannot reuse one)."""
     path = bugs_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with file_lock("bugs"):
+        filed: set[str] = set()
         with contextlib.suppress(FileNotFoundError), open(path, encoding="utf-8") as f:
-            if any(json.loads(line).get("id") == item["id"] for line in f if line.strip().startswith("{")):
-                return False
+            filed = {json.loads(line).get("id") for line in f if line.strip().startswith("{")}
+        closed: set[str] = set()
+        with contextlib.suppress(FileNotFoundError), open(os.path.join(os.path.dirname(path), DISPATCHED_FILE),
+                                                          encoding="utf-8") as f:
+            closed = {line.strip() for line in f}
+        bug = ""
+        for candidate in refile_ids(item["id"]):
+            if candidate not in filed:
+                bug = candidate
+                break
+            if candidate not in closed:
+                return ""  # still open
         with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(item) + "\n")
-    return True
+            f.write(json.dumps({**item, "id": bug}) + "\n")
+    return bug
 
 
 def dispatch_resolver(worktree: str, conflicted: list[tuple[Entry, list[str]]], at: float | None = None) -> str:

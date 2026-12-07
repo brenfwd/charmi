@@ -135,6 +135,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "each case is built with one of the --also-variants flag sets, every "
                          f"{FULL_VARIANTS_EVERY}th case with all of them, and --cache-smoke picks its cases by SEED; "
                          "the same SEED reproduces the same run (master-ci runs unsampled)")
+    ap.add_argument("--shard", default="", metavar="K/N",
+                    help="run only shard K of N of the corpus cases (a stable hash of the case's path); tests/unit "
+                         "(--unit) runs in shard 1 only (master-ci's fast tier runs the corpus as N shards)")
     ap.add_argument("--cache-twice-remote", type=int, default=REMOTE_EVERY, metavar="N",
                     help="with --cache-twice: every Nth case (by a stable hash of its name) is also built by a writer "
                          "and a reader of a file:// remote with empty local caches (phase 12l); 0: none, 1: all "

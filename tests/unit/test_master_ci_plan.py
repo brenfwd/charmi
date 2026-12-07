@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "tools", "coord"))
 import master_ci_plan as plan  # noqa: E402
 
+CORPUS = [[f"corpus@{k}/{plan.CORPUS_SHARDS}"] for k in range(1, plan.CORPUS_SHARDS + 1)]
 SCRIPT = os.path.join(ROOT, "tools", "master_ci.sh")
 
 
@@ -67,10 +68,10 @@ class TierTest(Tmp):
 class ShardTest(unittest.TestCase):
     def test_the_corpus_runs_alone_first_and_slow_stages_stay_in_the_full_tier(self):
         self.assertEqual(plan.shards(["std", "corpus", "fmt", "lsp", "performance", "pkg", "llvm", "std_opt", "std"]),
-                         [["corpus"], ["std", "fmt", "pkg"], ["llvm", "std_opt"]])
+                         CORPUS + [["std", "fmt", "pkg"], ["llvm", "std_opt"]])
 
     def test_nothing_affected_is_the_corpus(self):
-        self.assertEqual(plan.shards([]), [["corpus"]])
+        self.assertEqual(plan.shards([]), CORPUS)
 
 
 class MemoryTest(unittest.TestCase):
@@ -109,20 +110,28 @@ class FastRunTest(Tmp):
                 f'PLAN="python3 -I {ROOT}/tools/coord/master_ci_plan.py"\n'
                 f'python3() {{ case "$*" in *affected.py*) echo "std lsp";; *) command python3 "$@";; esac; }}\n'
                 f'n_mem=0\nmem_wait() {{ n_mem=$((n_mem + 1)); [ "$n_mem" -le {mem} ]; }}\n'
-                'timeout() { shift; shift; case "$*" in *only=std*) echo "ci.sh stage"; return 1;; esac; echo ok; }\n'
+                'timeout() { shift; shift; case "$*" in *only=std*) echo "ci.sh stage"; return 1;; esac; echo "ok $*"; }\n'
                 f"{source('fast_run')}\nfast_run base")
         out = sh(fake)
         self.assertEqual(out.returncode, 0, out.stderr)
         return out.stdout.split()
 
     def test_each_shard_is_a_judge_part(self):
-        parts = self.run_fast(mem=2)
-        self.assertEqual(parts, [f"ci:0:{self.dir}/s1.fast-1.log:corpus", f"ci:1:{self.dir}/s1.fast-2.log:std"])
+        parts = self.run_fast(mem=99)
+        n = plan.CORPUS_SHARDS
+        self.assertEqual(parts[:n], [f"ci:0:{self.dir}/s1.fast-{k}.log:corpus" for k in range(1, n + 1)])
+        self.assertEqual(parts[n], f"ci:1:{self.dir}/s1.fast-{n + 1}.log:std")
+
+    def test_a_corpus_shard_gets_its_shard_argument(self):
+        self.run_fast(mem=99)
+        with open(f"{self.dir}/s1.fast-2.log", encoding="utf-8") as f:
+            self.assertIn("--shard=2/", f.read())
 
     def test_a_shard_without_memory_is_a_timeout_not_a_failure(self):
-        parts = self.run_fast(mem=1)
-        self.assertEqual(parts[1], f"ci:124:{self.dir}/s1.fast-2.log:std")
-        with open(f"{self.dir}/s1.fast-2.log", encoding="utf-8") as f:
+        parts = self.run_fast(mem=plan.CORPUS_SHARDS)
+        last = plan.CORPUS_SHARDS + 1
+        self.assertEqual(parts[-1], f"ci:124:{self.dir}/s1.fast-{last}.log:std")
+        with open(f"{self.dir}/s1.fast-{last}.log", encoding="utf-8") as f:
             self.assertIn("UNFINISHED std", f.read())
 
 

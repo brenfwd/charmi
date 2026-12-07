@@ -78,6 +78,19 @@ class BaselineTests(Fixture):
         with open(os.path.join(self.root, ratchet.BASELINE)) as f:
             self.assertEqual(json.load(f)["counts"]["decision citations: std"], 1)
 
+    def test_update_keeps_the_limits(self):
+        self.write("std/a.charmi", "// D-123\n")
+        self.run_ratchet()
+        path = os.path.join(self.root, ratchet.BASELINE)
+        with open(path) as f:
+            base = json.load(f)
+        base["limits"] = {"wasm stage-0 peak RSS (MB)": 3584}
+        with open(path, "w") as f:
+            json.dump(base, f)
+        self.assertEqual(ratchet.run(self.root, update=True, quiet=True), 0)
+        with open(path) as f:
+            self.assertEqual(json.load(f)["limits"], {"wasm stage-0 peak RSS (MB)": 3584})
+
     def test_a_rise_fails_naming_what_rose(self):
         self.write("std/a.charmi", "// D-123\n")
         self.run_ratchet()

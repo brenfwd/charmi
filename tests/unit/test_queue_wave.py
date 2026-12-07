@@ -112,6 +112,27 @@ class ResolverTest(QueueDirTest):
         self.assertFalse(qr.append_bug({"id": "x"}))
         self.assertEqual(self.bug_ids(), ["x"])
 
+    def close_bug(self, bug):
+        with open(os.path.join(os.path.dirname(self.bugs), qr.DISPATCHED_FILE), "a", encoding="utf-8") as f:
+            f.write(bug + "\n")
+
+    def test_a_closed_bug_that_goes_red_again_is_filed_anew(self):
+        self.assertEqual(qr.append_bug({"id": "x", "n": 1}), "x")
+        self.assertEqual(qr.append_bug({"id": "x"}), "")  # open
+        self.close_bug("x")
+        self.assertEqual(qr.append_bug({"id": "x", "n": 2}), "x-r2")
+        self.assertEqual(qr.append_bug({"id": "x"}), "")  # the refile is open
+        self.close_bug("x-r2")
+        self.assertEqual(qr.append_bug({"id": "x"}), "x-r3")
+        self.assertEqual(self.bug_ids(), ["x", "x-r2", "x-r3"])
+
+    def test_closing_one_bug_does_not_close_another(self):
+        qr.append_bug({"id": "x"})
+        qr.append_bug({"id": "y"})
+        self.close_bug("y")
+        self.assertEqual(qr.append_bug({"id": "x"}), "")
+        self.assertEqual(qr.append_bug({"id": "y"}), "y-r2")
+
     def test_the_bug_queue_path_never_is_the_live_file_in_a_test(self):
         with mock.patch.object(qr, "BUGS_JSONL", ""):
             self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))

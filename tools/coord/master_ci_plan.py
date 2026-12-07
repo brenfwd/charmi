@@ -9,7 +9,7 @@ cadence: when no full run finished in MASTER_CI_FULL_EVERY seconds (2 h), or whe
 trunk has had no full run.
 
     master_ci_plan.py tier DIR SHA          prints `fast` or `full`
-    master_ci_plan.py shards STAGE...       one `ci.sh --only` stage list per line (the corpus first, alone)
+    master_ci_plan.py shards STAGE...       one `ci.sh --only` stage list per line (the corpus first, as `corpus@K/N` shards)
     master_ci_plan.py mem-ok [GIB]          exit 0 when MemAvailable >= GIB (default 8)
     master_ci_plan.py summary DIR           the tiers' newest verdicts, one line each
 """
@@ -30,6 +30,7 @@ MEM_GIB = 8  # one shard's scope is MemoryMax=8G: never start one with less avai
 # stages are not `ci.sh --only` stages; the rest took 45-75 min each in T2 (df1cf650, 2026-12-07), past the 25 min.
 FAST_EXCLUDED = ("performance", "bootstrap", "bootstrap_full", "charmc_build",
                  "cross", "examples", "lsp", "charmc", "game_server_load")
+CORPUS_SHARDS = 4  # the corpus runs as this many `ci.sh --only=corpus --shard=K/N` shards, one 8G scope each (25 min target)
 SHARD_STAGES = 3  # stages per non-corpus shard: one 8G scope each
 
 
@@ -58,9 +59,11 @@ def tier(directory: str, sha: str, queue: str, now: float | None = None) -> str:
 
 
 def shards(stages: list[str]) -> list[list[str]]:
-    """The fast tier's shards: the corpus alone first, then the other affected stages SHARD_STAGES at a time."""
+    """The fast tier's shards: the corpus as CORPUS_SHARDS shards (`corpus@K/N`) first, then the other affected
+    stages SHARD_STAGES at a time."""
     rest = [s for s in dict.fromkeys(stages) if s not in FAST_EXCLUDED and s != "corpus"]
-    return [["corpus"]] + [rest[i:i + SHARD_STAGES] for i in range(0, len(rest), SHARD_STAGES)]
+    corpus = [[f"corpus@{k}/{CORPUS_SHARDS}"] for k in range(1, CORPUS_SHARDS + 1)]
+    return corpus + [rest[i:i + SHARD_STAGES] for i in range(0, len(rest), SHARD_STAGES)]
 
 
 def mem_available_gib(meminfo: str = "/proc/meminfo") -> float:

@@ -31,6 +31,20 @@ class SampleTests(unittest.TestCase):
         work = sum(len(g) for g in got)
         self.assertLess(work, len(NAMES) * len(SETS) // 2)
 
+    def test_shards_partition_the_cases_stably(self) -> None:
+        tests_dir = os.path.join(ROOT, "tests")
+        cases = [run_tests.TestCase("run", os.path.join(tests_dir, f"{n}.charmi"), tests_dir) for n in NAMES]
+        shards = [[c.name for c in run_tests.select_shard(cases, (k, 4))] for k in range(1, 5)]
+        self.assertEqual(sorted(sum(shards, [])), sorted(c.name for c in cases))  # each case in exactly one shard
+        self.assertTrue(all(len(s) > len(NAMES) // 8 for s in shards), [len(s) for s in shards])
+        self.assertEqual(shards[1], [c.name for c in run_tests.select_shard(cases, (2, 4))])
+
+    def test_shard_argument_is_k_of_n(self) -> None:
+        self.assertEqual(run_tests.parse_shard("2/4"), (2, 4))
+        for bad in ("0/4", "5/4", "x", "1/", "1/0"):
+            with self.assertRaises(ValueError, msg=bad):
+                run_tests.parse_shard(bad)
+
     def test_cache_smoke_rotates_with_the_seed(self) -> None:
         tests_dir = os.path.join(ROOT, "tests")
         cases = [run_tests.TestCase("run", os.path.join(tests_dir, f"{n}.charmi"), tests_dir) for n in NAMES]
