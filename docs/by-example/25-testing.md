@@ -78,6 +78,9 @@ test result: ok. 6 passed; 0 failed; 0 filtered out
 - A test runs in the package root, so `env.fs().read_file(alloc, "fixtures/x.jpg")?` finds the package's files.
 - `testing.skip("reason")?` or `testing.skip_unless(cond, "reason")?` ends a test as `SKIPPED (reason)`: counted apart
   from passes, never a failure ([std: Skipping](../std/05-tests.md)).
+- `pub(test)` restricts a function, constant, type, struct field (`pub(test) mut` when writable), or enum variant
+  to test contexts (`test`/`bench`/`fuzz` blocks, `*_test.charmi` files, modules under `tests/`, and `pub(test)`
+  declarations), across modules and packages; non-test uses fail with `N0103`.
 - `charmi test --filter digit` runs the tests whose name contains `digit`; `--list` lists them.
 
 Previous: [Macros](24-macros.md) | [Index](README.md) | Next: [Benchmarks](26-benchmarks.md)
