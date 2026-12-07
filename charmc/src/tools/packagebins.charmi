@@ -17,9 +17,11 @@ import diagnostics.Abort
 import std.collections.List
 import std.mem
 import std.testing
+import tools.launchd
 import tools.packagemeta
 import tools.packager
 import tools.sdunit
+import tools.winsvc
 
 const BIN: []u8 = "bin"
 const ENTRY_HELP: []u8 =
@@ -341,8 +343,7 @@ pub const Bins = linear struct {
         self: &Self,
         manifest: []u8,
         description: []u8,
-        macos: bool,
-        linux: bool,
+        os: ServiceOs,
         st: &mut packager.Staging,
     ) Abort!bool {
         let alloc = self.names.alloc
@@ -351,12 +352,11 @@ pub const Bins = linear struct {
             defer var svc = sdunit.Service.init(alloc)
             self.load_checked_service(manifest, i, &mut svc)?
             let name = self.name_at(i)
-            let staged = if macos {
-                stage_plist(name, st)?
-            } else if linux {
-                stage_unit(&svc, name, description, st)?
-            } else {
-                true
+            let staged = match os {
+                .MacOs => stage_plist(&svc, name, st)?,
+                .Linux => stage_unit(&svc, name, description, st)?,
+                .Windows => stage_windows(&svc, name, description, st)?,
+                .Other => true,
             }
             if not staged { return Ok(false) }
         }
@@ -377,17 +377,39 @@ pub const Bins = linear struct {
     }
 }
 
-/// The launchd agent `share/NAME/NAME.plist`.
-fn stage_plist(name: []u8, st: &mut packager.Staging) Abort!bool {
+/// Which service backend a target gets: systemd units, launchd plists, a Windows `sc.exe` script, or none.
+pub const ServiceOs = enum { Linux, MacOs, Windows, Other }
+
+/// The launchd agent `share/NAME/NAME.plist`; with `instances` the template `share/NAME/NAME@.plist.in`.
+fn stage_plist(svc: &sdunit.Service, name: []u8, st: &mut packager.Staging) Abort!bool {
     defer var path = List(u8).init(st.names.alloc)
     defer var text = List(u8).init(st.names.alloc)
-    sdunit.plist_path(name, &mut path)?
-    sdunit.plist_text(name, &mut text)?
+    if svc.instances {
+        launchd.template_path(name, &mut path)?
+        launchd.instance_plist_text(svc, name, launchd.INSTANCE_WORD, &mut text)?
+    } else {
+        launchd.plist_path(name, &mut path)?
+        launchd.plist_text(name, &mut text)?
+    }
+    st.put(path.as_slice(), text.as_slice(), false)
+}
+
+/// `share/NAME/NAME-service.cmd`: installs the service (`NAME-I` per instance) with `sc.exe`.
+fn stage_windows(
+    svc: &sdunit.Service,
+    name: []u8,
+    description: []u8,
+    st: &mut packager.Staging,
+) Abort!bool {
+    defer var path = List(u8).init(st.names.alloc)
+    defer var text = List(u8).init(st.names.alloc)
+    winsvc.script_path(name, &mut path)?
+    winsvc.script_text(st.names.alloc, name, description, svc.instances, &mut text)?
     st.put(path.as_slice(), text.as_slice(), false)
 }
 
 /// The unit `NAME.service`, `NAME.socket` when it listens (a file of `include` at either path wins), and the
-/// empty 0600 secrets file it reads.
+/// empty 0600 secrets file it reads.  With `instances`: the template `NAME@.service` and `NAME.target` instead.
 fn stage_unit(
     svc: &sdunit.Service,
     name: []u8,
@@ -397,12 +419,25 @@ fn stage_unit(
     let alloc = st.names.alloc
     defer var path = List(u8).init(alloc)
     defer var text = List(u8).init(alloc)
-    sdunit.unit_path(name, &mut path)?
+    if svc.instances {
+        sdunit.template_path(name, &mut path)?
+    } else {
+        sdunit.unit_path(name, &mut path)?
+    }
     if not packager.is_staged(st, path.as_slice()) {
         sdunit.unit_text(svc, name, description, &mut text)?
         if not st.put(path.as_slice(), text.as_slice(), false)? { return Ok(false) }
     }
     path.clear()
+    if svc.instances {
+        sdunit.target_path(name, &mut path)?
+        if not packager.is_staged(st, path.as_slice()) {
+            text.clear()
+            sdunit.target_text(name, description, &mut text)?
+            if not st.put(path.as_slice(), text.as_slice(), false)? { return Ok(false) }
+        }
+        path.clear()
+    }
     sdunit.socket_path(name, &mut path)?
     if sdunit.has_socket(svc) and not packager.is_staged(st, path.as_slice()) {
         text.clear()

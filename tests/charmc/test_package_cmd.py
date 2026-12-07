@@ -483,6 +483,7 @@ class DebTest(PackageCase):
 
 SERVICE_MANIFEST = DEB_MANIFEST + '[package.service]\nkind = "notify"\nlisten = "127.0.0.1:8737"\n'
 UNIT = "lib/systemd/system/greet.service"
+SOCKET = "lib/systemd/system/greet.socket"
 
 
 class ServiceTest(PackageCase):
@@ -491,12 +492,16 @@ class ServiceTest(PackageCase):
     def deb_members(self, root: str) -> list[tuple[str, bytes]]:
         return ar_members(slurp(os.path.join(root, "target/package", DEB), "rb"))
 
-    def unit_of(self, manifest: str, name: str = "unit") -> str:
+    def units_of(self, manifest: str, name: str, *members: str) -> dict[str, str]:
+        """The named members of the archive that exist, by name."""
         root = self.project(name, manifest)
         r = self.package(root)
         self.assertEqual(r.returncode, 0, r.stderr)
         with tarfile.open(self.archive(root)) as t:
-            return t.extractfile(f"{TOP}/{UNIT}").read().decode()
+            return {m: t.extractfile(f"{TOP}/{m}").read().decode() for m in members if f"{TOP}/{m}" in t.getnames()}
+
+    def unit_of(self, manifest: str, name: str = "unit") -> str:
+        return self.units_of(manifest, name, UNIT)[UNIT]
 
     def test_the_unit_the_secrets_file_and_the_scripts(self) -> None:
         root = self.project("svc", SERVICE_MANIFEST)
@@ -536,11 +541,15 @@ class ServiceTest(PackageCase):
     def test_systemd_analyze_verifies_both_units(self) -> None:
         for i, extra in enumerate(("", 'systemd = 252\ncredentials = ["gemini_api_key"]\nuser = "root"\nkind = "oneshot"\n')):
             # verify checks that ExecStart exists: point it at a binary this host has
-            unit = self.unit_of(SERVICE_MANIFEST.replace('kind = "notify"\n', "") + extra, f"unit-{i}")
+            units = self.units_of(SERVICE_MANIFEST.replace('kind = "notify"\n', "") + extra, f"unit-{i}", UNIT, SOCKET)
+            unit = units[UNIT]
             unit = unit.replace("ExecStart=/usr/bin/greet", f"ExecStart={shutil.which('true')}")
             path = os.path.join(self.tmp, "greet.service")
             with open(path, "w") as f:
                 f.write(unit)
+            if SOCKET in units:  # verify loads the units a service requires
+                with open(os.path.join(self.tmp, "greet.socket"), "w") as f:
+                    f.write(units[SOCKET])
             r = subprocess.run(["systemd-analyze", "verify", path], capture_output=True, text=True, timeout=TIMEOUT)
             problems = [line for line in r.stderr.splitlines() if "greet.service" in line]
             self.assertEqual((r.returncode, problems), (0, []), r.stderr)
@@ -554,15 +563,78 @@ class ServiceTest(PackageCase):
 
     def test_a_macos_target_gets_a_launchd_plist(self) -> None:
         root = self.project("mac", MANIFEST + "[package.service]\n")
-        r = subprocess.run([*_compiler.command(), "package", "--target", "aarch64-macos", "--prebuilt", self.elf],
-                           cwd=root, env={**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH},
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        r = self.package_for(root, "aarch64-macos")
         self.assertEqual(r.returncode, 0, r.stderr)
         with tarfile.open(os.path.join(root, "target/package/greet-1.2.0-aarch64-macos.tar.gz")) as t:
             names = t.getnames()
             plist = t.extractfile("greet-1.2.0-aarch64-macos/share/greet/greet.plist").read().decode()
         self.assertIn("<string>/usr/local/bin/greet</string>", plist)
         self.assertFalse([n for n in names if "systemd" in n or n.endswith(".env")], names)
+
+    INSTANCES = DEB_MANIFEST + '[package.service]\nkind = "notify"\ninstances = true\nlabel = "com.example"\n'
+
+    def package_for(self, root: str, target: str) -> subprocess.CompletedProcess:
+        return subprocess.run([*_compiler.command(), "package", "--target", target, "--prebuilt", self.elf],
+                              cwd=root, env={**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH},
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+
+    def test_instances_write_a_template_and_a_target_and_enable_nothing(self) -> None:
+        root = self.project("inst", self.INSTANCES)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            names = t.getnames()
+            template = t.extractfile(f"{TOP}/lib/systemd/system/greet@.service").read().decode()
+            target = t.extractfile(f"{TOP}/lib/systemd/system/greet.target").read().decode()
+        self.assertNotIn(f"{TOP}/{UNIT}", names)
+        self.assertFalse([n for n in names if n.endswith(".socket")], names)
+        for line in ("ExecStart=/usr/bin/greet --instance %i", "PartOf=greet.target", "StateDirectory=greet/%i",
+                     "LogsDirectory=greet/%i", "EnvironmentFile=-/etc/greet/%i.env", "WantedBy=greet.target"):
+            self.assertIn(line + "\n", template)
+        self.assertIn("WantedBy=multi-user.target\n", target)
+        control = self.deb_members(root)[1][1]
+        with tar_of(control) as t:
+            postinst = t.extractfile("./postinst").read().decode()
+            prerm = t.extractfile("./prerm").read().decode()
+        self.assertNotIn("enable", postinst)
+        self.assertIn("systemctl try-restart 'greet.target'", postinst)
+        self.assertIn("systemctl stop 'greet@*.service'", prerm)
+
+    def test_listen_is_refused_with_instances(self) -> None:
+        root = self.project("inst-listen", self.INSTANCES + 'listen = "8737"\n')
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("`[package.service] listen` cannot be set with `instances = true`", r.stderr)
+        self.assertIn("help: put each instance's port or bind address in its own", r.stderr)
+
+    def test_a_macos_target_with_instances_gets_a_plist_template(self) -> None:
+        root = self.project("mac-inst", self.INSTANCES)
+        r = self.package_for(root, "aarch64-macos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(os.path.join(root, "target/package/greet-1.2.0-aarch64-macos.tar.gz")) as t:
+            names = t.getnames()
+            plist = t.extractfile("greet-1.2.0-aarch64-macos/share/greet/greet@.plist.in").read().decode()
+        self.assertNotIn("greet-1.2.0-aarch64-macos/share/greet/greet.plist", names)
+        for text in ("<string>com.example.greet.INSTANCE</string>", "<string>--instance</string>",
+                     "<string>INSTANCE</string>", "<key>KeepAlive</key>",
+                     "<string>/Library/Logs/greet/INSTANCE/greet.log</string>"):
+            self.assertIn(text, plist)
+
+    def test_a_windows_target_gets_an_sc_exe_script(self) -> None:
+        for name, manifest, want in (
+            ("win", MANIFEST + "[package.service]\n", ['sc.exe create "greet" binPath=', 'obj= "NT SERVICE\\greet"']),
+            ("win-inst", self.INSTANCES, ['sc.exe create "greet-%INSTANCE%" binPath=', "--instance %INSTANCE%",
+                                          'set "STATE=%ProgramData%\\greet\\%INSTANCE%"']),
+        ):
+            root = self.project(name, manifest)
+            r = self.package_for(root, "x86_64-windows")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = os.path.join(root, "target/package")
+            archive = "greet-1.2.0-x86_64-windows"
+            with tarfile.open(os.path.join(out, archive + ".tar.gz")) as t:
+                script = t.extractfile(f"{archive}/share/greet/greet-service.cmd").read().decode()
+            for text in want + ["sc.exe failure", "restart/5000/restart/5000/restart/60000"]:
+                self.assertIn(text, script)
 
 
 class ReleaseLayoutTest(PackageCase):

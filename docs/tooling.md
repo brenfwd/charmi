@@ -881,3 +881,30 @@ sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
 - An upgrade (`dpkg -i`, `rpm -U`) restarts only the service.  The socket stays up, so connections made during the
   swap wait in the kernel's backlog and are served by the new version.  The first upgrade from a package without the
   socket stops the old service (it holds the port), enables and starts the socket, then starts the service.
+
+### Instances: `[package.service] instances = true`
+
+One program, several configurations (`NAME --instance I`, docs/proposals/multi-instance.md).  The key replaces
+`NAME.service` by a template and a target, and each platform gets its own backend:
+
+| Target | Written | Install an instance |
+|---|---|---|
+| Linux (.deb, .rpm, tarball) | `lib/systemd/system/NAME@.service` (`ExecStart=` `--instance %i`, `StateDirectory=` and `LogsDirectory=` `NAME/%i`, `EnvironmentFile=` `NAME.env` and `%i.env`, `PartOf=NAME.target`) and `NAME.target` | `systemctl enable --now NAME@I` |
+| macOS | `share/NAME/NAME@.plist.in`: a LaunchDaemon with `INSTANCE` where the instance goes: `Label` `[LABEL.]NAME.INSTANCE`, `ProgramArguments` `NAME --instance INSTANCE`, `KeepAlive` (restart after a failed exit), logs in `/Library/Logs/NAME/INSTANCE/` | `sed s/INSTANCE/eu/g NAME@.plist.in > /Library/LaunchDaemons/LABEL.plist`, then `launchctl bootstrap system` it |
+| Windows (zip) | `share/NAME/NAME-service.cmd` around `sc.exe`: service `NAME-I` under the virtual account `NT SERVICE\NAME-I`, automatic start, restart 5 s after a crash twice and then every minute, state in `%ProgramData%\NAME\I` | `NAME-service.cmd install I` (`uninstall I` removes it) |
+
+- The package enables nothing, the template and the target included.  An upgrade (`dpkg -i`, `rpm -U`) runs
+  `systemctl try-restart NAME.target`, which restarts the running instances through `PartOf=` and starts none; removal
+  stops `NAME@*.service`.  `systemctl restart NAME.target` acts on all instances.
+- `listen` (and `ports`) are refused with `instances = true`: one address cannot serve every instance.  Each instance
+  sets its own in `/etc/NAME/I.toml`; for socket activation add a drop-in `NAME@I.socket`.  launchd's `Sockets` and
+  the Windows SCM have no socket activation: std.http inherits only systemd's `LISTEN_FDS`.
+- `systemd = 252`: `credentials = ["token"]` becomes `LoadCredential=NAME.%i.token:/etc/credstore/NAME.%i.token`.
+  With the default `ImportCredential=NAME.*`, an instance reads `NAME.I.token`.
+- `label = "com.example"` is the reverse-DNS prefix of the macOS `Label` (default: none, so `NAME.I`).
+- A plain `[package.service]` (no `instances`) gets `NAME.service` (Linux), `share/NAME/NAME.plist` (macOS, a launch
+  agent) or `share/NAME/NAME-service.cmd` installing the service `NAME` (Windows).  The Windows script needs a
+  program that talks to the Service Control Manager (`std.service` on Windows, slice 12o-16) to report `RUNNING`.
+- The OCI image (one image, no instance baked in) sets `XDG_CONFIG_HOME=/etc` and `XDG_STATE_HOME=/var/lib`, exposes
+  no port and has no default `Cmd`: `docker run -v ...:/etc/NAME:ro NAME --instance I`.
+- The brew formula has no `service do` (brew runs one service per formula); its caveats name the install command.
