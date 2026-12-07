@@ -1,18 +1,20 @@
 // pdf.jpeg: what a PDF needs to know about a JPEG to embed it unchanged (`/DCTDecode`): its size, components and
-// sample precision from the start-of-frame segment, and whether an Adobe APP14 segment marks inverted CMYK.
+// sample precision from an 8-bit baseline/progressive DCT frame header, and any Adobe APP14 `ColorTransform`
+// byte (whether before or after the frame header).
 
 import std.testing
 
-/// A JPEG's frame header.
+/// A JPEG's frame header and optional Adobe APP14 color transform.
 pub const JpegInfo = struct {
     pub width: u32,
     pub height: u32,
-    /// 1 (gray), 3 (YCbCr / RGB) or 4 (CMYK).
+    /// 1 (gray), 3 (YCbCr / RGB) or 4 (CMYK / YCCK).
     pub components: u8,
-    /// Sample precision: 8 (12 is valid JPEG, but PDF readers rarely decode it).
+    /// Sample precision (always 8 for PDF `/DCTDecode`).
     pub bits: u8,
-    /// An Adobe APP14 segment came before the frame (Photoshop's CMYK JPEGs store inverted samples).
-    pub adobe: bool,
+    /// The `ColorTransform` byte from an Adobe APP14 segment (`0` = RGB/CMYK, `1` = YCbCr, `2` = YCCK), or
+    /// `None` when no valid Adobe APP14 segment is present.
+    pub color_transform: ?u8,
 }
 
 /// The big-endian `u16` at `i`, or `None` past the end.
@@ -24,49 +26,73 @@ fn be16(b: []u8, i: usize) ?u32 {
 
 fn byte(b: []u8, i: usize) ?u8 { if i < b.len { Some(b[i]) } else { None } }
 
-/// Whether `marker` starts a frame (SOF0 to SOF15, without DHT, JPG and DAC).
-fn is_frame(marker: u8) bool {
+/// Whether `marker` is any start-of-frame marker (SOF0..SOF15, excluding DHT, JPG and DAC).
+fn is_any_sof(marker: u8) bool {
     marker >= 0xc0 and marker <= 0xcf and marker != 0xc4 and marker != 0xc8 and marker != 0xcc
 }
 
-/// The frame header whose body starts at `body`; `None` for an empty or unsupported one.
-fn frame(bytes: []u8, body: usize, adobe: bool) ?JpegInfo {
+/// Whether `marker` is a Huffman DCT frame that PDF `/DCTDecode` supports (SOF0, SOF1 or SOF2).
+fn is_supported_sof(marker: u8) bool { marker == 0xc0 or marker == 0xc1 or marker == 0xc2 }
+
+/// The frame header whose body starts at `body` inside a segment of length `len`; `None` when invalid or
+/// unsupported.
+fn frame(bytes: []u8, len: usize, body: usize) ?JpegInfo {
+    if len < 8 { return None }
     let info = JpegInfo {
         bits: byte(bytes, body)?,
         height: be16(bytes, body +% 1)?,
         width: be16(bytes, body +% 3)?,
         components: byte(bytes, body +% 5)?,
-        adobe: adobe,
+        color_transform: None,
     }
-    if info.width == 0 or info.height == 0 { return None }
+    if info.bits != 8 or info.width == 0 or info.height == 0 { return None }
     if info.components != 1 and info.components != 3 and info.components != 4 { return None }
+    if len < 8 +% 3 *% (info.components as usize) { return None }
     Some(info)
 }
 
-/// Reads the frame header of the JPEG `bytes`, walking its segments; `None` when they are not a JPEG or end
-/// before the frame.
+/// Reads the frame header and Adobe APP14 transform of the JPEG `bytes`, walking its segments up to SOS/EOI;
+/// `None` when `bytes` is not an 8-bit baseline/progressive DCT JPEG or is truncated.
 pub fn jpeg_info(bytes: []u8) ?JpegInfo {
     if byte(bytes, 0)? != 0xff or byte(bytes, 1)? != 0xd8 { return None }
     var i: usize = 2
-    var adobe = false
-    loop {
-        if byte(bytes, i)? != 0xff { return None }
-        let marker = byte(bytes, i +% 1)?
+    var found: ?JpegInfo = None
+    var transform: ?u8 = None
+    while i < bytes.len {
+        if bytes[i] != 0xff { return None }
+        let marker = byte(bytes, i +% 1) ?? return None
         if marker == 0xff {  // fill byte
             i +%= 1
             continue
         }
-        if marker == 0xd8 or marker == 0x01 or (marker >= 0xd0 and marker <= 0xd7) {
-            i +%= 2  // a marker with no segment
+        if marker == 0x00 { return None }
+        // Markers without a segment length: TEM, RST0..7, SOI.
+        if marker == 0x01 or (marker >= 0xd0 and marker <= 0xd8) {
+            i +%= 2
             continue
         }
+        // End of image or start of scan: stop walking marker segments.
+        if marker == 0xd9 or marker == 0xda { break }
         let len = be16(bytes, i +% 2)? as usize
-        if len < 2 { return None }
+        if len < 2 or len > bytes.len -% (i +% 2) { return None }
         let body = i +% 4
-        if marker == 0xee and (bytes.slice(body, body +% 5) ?? "") == "Adobe" { adobe = true }
-        if is_frame(marker) { return frame(bytes, body, adobe) }
-        if marker == 0xd9 or marker == 0xda { return None }  // end of image or scan data before any frame
+        if marker == 0xee and len >= 14 and (bytes.slice(body, body +% 5) ?? "") == "Adobe" {
+            transform = byte(bytes, body +% 11)
+        } else if is_any_sof(marker) {
+            if not is_supported_sof(marker) or found is Some(_) { return None }
+            found = Some(frame(bytes, len, body)?)
+        }
         i +%= 2 +% len
+    }
+    match found {
+        Some(info) => Some(JpegInfo {
+            width: info.width,
+            height: info.height,
+            components: info.components,
+            bits: info.bits,
+            color_transform: transform,
+        }),
+        None => None,
     }
 }
 
@@ -81,10 +107,37 @@ test "jpeg frame header" {
                 i.height == 200 and
                 i.components == 3 and
                 i.bits == 8 and
-                not i.adobe,
+                i.color_transform is None,
             None => false,
         },
     )?
     testing.expect(jpeg_info("not a jpeg") is None)?
     testing.expect(jpeg_info(x"ffd8ffe00010") is None)?
+}
+
+test "jpeg scans APP14 after SOF and checks bounds" {
+    // SOI, SOF0 (4-comp 10x10), then Adobe APP14 (ColorTransform=2), then SOS.
+    let post_app14 = jpeg_info(
+        x"ffd8ffc0001408000a000a04011100021100031100041100ffee000e41646f626500640000000002ffda",
+    )
+    testing.expect(
+        match post_app14 {
+            Some(i) => i.components == 4 and i.color_transform is Some(2),
+            None => false,
+        },
+    )?
+    // Truncated APP14 (len=2) does not read past segment and yields color_transform=None.
+    let short_app14 = jpeg_info(x"ffd8ffee0002ffc0001108000a000a03011100021100031100ffda")
+    testing.expect(
+        match short_app14 {
+            Some(i) => i.components == 3 and i.color_transform is None,
+            None => false,
+        },
+    )?
+    // 12-bit, lossless SOF3, arithmetic SOF9, short SOF0, and bare EOI are all rejected cleanly.
+    testing.expect(jpeg_info(x"ffd8ffc000110c000a000a03011100021100031100") is None)?
+    testing.expect(jpeg_info(x"ffd8ffc3001108000a000a03011100021100031100") is None)?
+    testing.expect(jpeg_info(x"ffd8ffc9001108000a000a03011100021100031100") is None)?
+    testing.expect(jpeg_info(x"ffd8ffc0000608000a00") is None)?
+    testing.expect(jpeg_info(x"ffd8ffd9") is None)?
 }
