@@ -3191,6 +3191,12 @@ def iso_seconds(stamp: str) -> float | None:
     return None
 
 
+def landed_commit(data: dict) -> str:
+    """The commit of a landed entry that the installed compiler must contain: its own merge, else (a wave merges all
+    lanes at once, so `merge` is empty) the lane's merge in the wave, else the commit that was pushed."""
+    return data.get("merge") or data.get("landing_merge") or data.get("commit", "")
+
+
 TTFC_RECENT = 2 * 86400  # landed entries older than this (file mtime) are not looked at again
 
 
@@ -3210,7 +3216,7 @@ def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
             with open(e.path, encoding="utf-8") as f:
                 data = json.load(f)
             added = iso_seconds(data.get("added", ""))
-            merge = data.get("merge", "")
+            merge = landed_commit(data)
             if "ttfc" in data or added is None or not merge:
                 continue
             if git(worktree, "merge-base", "--is-ancestor", merge, installed).returncode != 0:

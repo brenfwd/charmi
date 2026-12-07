@@ -157,6 +157,21 @@ class TtfcTest(QueueDirTest):
             self.assertEqual(qr.ttfc_pass("wt", at=added + 130), [])
 
 
+    def test_a_wave_entry_without_a_merge_is_timed_by_its_landing_commit(self):
+        self.assertEqual(qr.landed_commit({"merge": "", "landing_merge": "lm", "commit": "c"}), "lm")
+        self.assertEqual(qr.landed_commit({"merge": "", "commit": "c"}), "c")
+        self.assertEqual(qr.landed_commit({"merge": "m", "landing_merge": "lm"}), "m")
+
+    def test_the_install_time_is_read_from_the_autopilot_log_stamp(self):
+        log = os.path.join(self.top, "autopilot.log")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("2026-12-07T00:01:00Z SKIPPED install aaaaaaaaa: x\n"
+                    "2026-12-07T00:02:00Z INSTALLED aaaaaaaaa (why), smoke ok\n")
+        with mock.patch.object(qr, "AUTOPILOT_LOG", log):
+            self.assertEqual(qr.installed_at("a" * 40), qr.iso_seconds("2026-12-07T00:02:00Z"))
+            self.assertIsNone(qr.installed_at("b" * 40))
+
+
 @unittest.skipUnless(shutil.which("jj"), "jj is not installed")
 class NoConflictedPushTest(unittest.TestCase):
     """The guard of land(): a candidate with a conflicted change in its history is never pushed."""
