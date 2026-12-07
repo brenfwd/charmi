@@ -86,6 +86,32 @@ const PRERM: []u8 =
     \\    systemctl disable --now {UNITS} >/dev/null || true
     \\fi
     \\
+/// `postinst` of a package with an instance template (`NAME@.service`, `[package.service] instances = true`), with
+/// `{TARGETS}` its `.target` units: nothing is enabled or started on install, instances are added with
+/// `NAME service install --instance I` (`systemctl enable --now NAME@I`); an upgrade restarts, through `PartOf=`,
+/// every running instance of the targets and starts none.
+const POSTINST_INSTANCES: []u8 =
+    \\#!/bin/sh
+    \\set -e
+    \\if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    \\    systemctl daemon-reload >/dev/null || true
+    \\    if [ -n "$2" ]; then
+    \\        systemctl try-restart {TARGETS} || true
+    \\    fi
+    \\fi
+    \\
+/// `prerm` of such a package, with `{TEMPLATES}` the globs of its templates (`'NAME@*.service'`): removing the
+/// package stops every instance (an upgrade does not).
+const PRERM_INSTANCES: []u8 =
+    \\#!/bin/sh
+    \\set -e
+    \\if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    \\    systemctl stop {TEMPLATES} >/dev/null || true
+    \\fi
+    \\
+const TARGETS_KEY: [_][]u8 = ["TARGETS"]
+const TEMPLATES_KEY: [_][]u8 = ["TEMPLATES"]
+const TARGET_SUFFIX: []u8 = ".target"
 const UNITS_KEY: [_][]u8 = ["UNITS"]
 const POSTINST_KEYS: [_][]u8 = ["UNITS", "RESTART", "SOCKETS"]
 const SOCKET_SUFFIX: []u8 = ".socket"
@@ -409,6 +435,12 @@ fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.S
     defer var units = List(u8).init(alloc)
     defer var restart = List(u8).init(alloc)
     defer var sockets = List(u8).init(alloc)
+    defer var targets = List(u8).init(alloc)
+    defer var templates = List(u8).init(alloc)
+    for u in unit_list.iter() {
+        if mem.ends_with(*u, TARGET_SUFFIX) { push_quoted(&mut targets, *u)? }
+    }
+    push_template_globs(files, &mut templates)?
     for u in unit_list.iter() {
         push_quoted(&mut units, *u)?
         if mem.ends_with(*u, SOCKET_SUFFIX) {
@@ -418,18 +450,63 @@ fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.S
         }
     }
     defer var conffiles = List(u8).init(alloc)
-    for p in conf_list.iter() {
-        conffiles.push(b'/')?
-        conffiles.extend_from_slice(*p)?
-        conffiles.push(b'\n')?
-    }
+    for p in conf_list.iter() { push_conffile(&mut conffiles, *p)? }
     defer var text = List(u8).init(alloc)
     control_text(c, (bytes +% KIB -% 1) / KIB, &mut text)?
     let _ = control.put("control", text.as_slice(), false)?
     if conffiles.len() > 0 { let _ = control.put("conffiles", conffiles.as_slice(), false)? }
-    if units.len() > 0 {
+    // a template with other units keeps the plain scripts (they enable those units; the template is skipped)
+    if templates.len() > 0 and targets.len() == units.len() {
+        stage_instance_scripts(targets.as_slice(), templates.as_slice(), control)?
+    } else if units.len() > 0 {
         stage_unit_scripts(units.as_slice(), restart.as_slice(), sockets.as_slice(), control)?
     }
+    Ok()
+}
+
+// One `conffiles` line: `path` made absolute.
+fn push_conffile(out: &mut List(u8), path: []u8) Abort!void {
+    out.push(b'/')?
+    out.extend_from_slice(path)?
+    out.push(b'\n')?
+}
+
+// The instance glob of every template unit staged in `files`, appended to `list`.
+fn push_template_globs(files: &packager.Staging, list: &mut List(u8)) Abort!void {
+    for it in files.items.iter() {
+        let path = files.path_of(it)
+        if it.is_symlink or not mem.starts_with(path, UNIT_DIR) { continue }
+        let rel = path.slice(UNIT_DIR.len, path.len) ?? ""
+        if is_template_unit(rel) { push_instance_glob(list, rel)? }
+    }
+}
+
+// The glob of template `unit` (`NAME@.service`), shell-quoted: `'NAME@*.service'`, appended to `list`.
+fn push_instance_glob(list: &mut List(u8), unit: []u8) Abort!void {
+    let at = mem.index_of(u8, unit, b'@') ?? return Ok()
+    defer var glob = List(u8).init(list.alloc)
+    glob.extend_from_slice(unit.slice(0, at + 1) ?? "")?
+    glob.push(b'*')?
+    glob.extend_from_slice(unit.slice(at + 1, unit.len) ?? "")?
+    push_quoted(list, glob.as_slice())
+}
+
+// `postinst`, `prerm` and `postrm` of an instance template: see `POSTINST_INSTANCES`.
+fn stage_instance_scripts(
+    targets: []u8,
+    templates: []u8,
+    control: &mut packager.Staging,
+) Abort!void {
+    let alloc = control.names.alloc
+    defer var postinst = List(u8).init(alloc)
+    let post_vals: [_][]u8 = [targets]
+    packager.expand(POSTINST_INSTANCES, &TARGETS_KEY, &post_vals, &mut postinst)?
+    defer var prerm = List(u8).init(alloc)
+    let pre_vals: [_][]u8 = [templates]
+    packager.expand(PRERM_INSTANCES, &TEMPLATES_KEY, &pre_vals, &mut prerm)?
+    let _ = control.put("postinst", postinst.as_slice(), true)?
+    let _ = control.put("prerm", prerm.as_slice(), true)?
+    let _ = control.put("postrm", SYSTEMD_RELOAD, true)?
     Ok()
 }
 
@@ -768,6 +845,28 @@ test "an upgrade restarts the service, never its socket, and migrates an install
     testing.expect(not contains(post, "try-restart 'greet.service' 'greet.socket'"))?
     testing.expect(contains(post, "for socket in 'greet.socket'; do"))?
     testing.expect(contains(post, "systemctl stop \"$service\""))?
+}
+
+test "an instance template enables nothing, upgrades restart the target and removal stops the instances" (
+    alloc: mem.Allocator,
+) {
+    defer var files = packager.Staging.init(alloc)
+    testing.expect(files.put("lib/systemd/system/tuff@.service", "[Unit]\n", false)?)?
+    testing.expect(files.put("lib/systemd/system/tuff.target", "[Unit]\n", false)?)?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    let post = control.data_of(control.items.get(1) ?? return Err(testing.fail("missing postinst")))
+    let prerm = control.data_of(control.items.get(2) ?? return Err(testing.fail("missing prerm")))
+    testing.expect(contains(post, "systemctl daemon-reload"))?
+    testing.expect(
+        contains(
+            post,
+            "if [ -n \"$2\" ]; then\n        systemctl try-restart 'tuff.target' || true",
+        ),
+    )?
+    testing.expect(not contains(post, "enable"))?
+    testing.expect(contains(prerm, "systemctl stop 'tuff@*.service' >/dev/null || true"))?
+    testing.expect(not contains(prerm, "disable"))?
 }
 
 test "unit names are validated, drop-ins and templates skipped, and scripts shell-quoted" (

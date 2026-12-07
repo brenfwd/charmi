@@ -1,0 +1,199 @@
+// launchd: the plists `charmi package` writes for a macOS target (docs/proposals/multi-instance.md section 3a).
+//
+// A plain `[package.service]` gets one launch agent, `share/NAME/NAME.plist` (`launchctl bootstrap gui/$UID`).  With
+// `instances = true` launchd has no template, so the package carries `share/NAME/NAME@.plist.in`: a LaunchDaemon with
+// the word `INSTANCE` where the instance goes, and `sed s/INSTANCE/eu/g` turns it into the plist of instance `eu`
+// (`/Library/LaunchDaemons/LABEL.plist`, `launchctl bootstrap system ...`).  An instance's plist has
+//
+//   Label                 [LABEL.]NAME.I            `[package.service] label` is the reverse-DNS prefix
+//   ProgramArguments      /usr/local/bin/NAME --instance I
+//   KeepAlive             restart after a failed exit; a clean exit stays stopped
+//   WorkingDirectory      /Library/Application Support/NAME/I       (std.service.dirs, daemon)
+//   StandardOutPath       /Library/Logs/NAME/I/NAME.log, StandardErrorPath NAME.err.log
+//
+// launchd's `Sockets` (socket activation) is not written: std.http inherits only systemd's `LISTEN_FDS`
+// (std.service.listen_fds), and launchd hands sockets over through `launch_activate_socket` instead.
+// Pure functions over byte lists, so every rule has a test here; packagebins does the staging.
+
+import diagnostics.Abort
+import std.collections.List
+import std.mem
+import std.testing
+import tools.sdunit
+
+/// The word of the template that `sed` replaces with the instance.
+pub const INSTANCE_WORD: []u8 = "INSTANCE"
+const PLIST_HEAD: []u8 =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    \\<plist version="1.0">
+    \\<dict>
+    \\
+const KEEP_ALIVE: []u8 =
+    \\  <key>RunAtLoad</key>
+    \\  <true/>
+    \\  <key>KeepAlive</key>
+    \\  <dict>
+    \\    <key>SuccessfulExit</key>
+    \\    <false/>
+    \\  </dict>
+    \\
+const PLIST_TAIL: []u8 = "</dict>\n</plist>\n"
+const BIN_DIR: []u8 = "/usr/local/bin/"
+const SUPPORT_DIR: []u8 = "/Library/Application Support/"
+const LOG_DIR: []u8 = "/Library/Logs/"
+
+/// Where the launch agent is staged: `share/NAME/NAME.plist`.
+pub fn plist_path(name: []u8, out: &mut List(u8)) Abort!void {
+    sdunit.put_all(out, &["share/", name, "/", name, ".plist"])
+}
+
+/// Where an instance service's template is staged: `share/NAME/NAME@.plist.in`.
+pub fn template_path(name: []u8, out: &mut List(u8)) Abort!void {
+    sdunit.put_all(out, &["share/", name, "/", name, "@.plist.in"])
+}
+
+/// The launch agent of a macOS target (`launchctl bootstrap gui/$UID share/NAME/NAME.plist`): run at load,
+/// restarted when it fails.  The binary is `/usr/local/bin/NAME`, where the tarball's `bin/` is usually put.
+pub fn plist_text(name: []u8, out: &mut List(u8)) Abort!void {
+    out.extend_from_slice(PLIST_HEAD)?
+    put_string_entry(out, "Label", &[name])?
+    put_program(out, name, &[])?
+    out.extend_from_slice(KEEP_ALIVE)?
+    Ok(out.extend_from_slice(PLIST_TAIL)?)
+}
+
+/// The LaunchDaemon of instance `instance` of `name`; the template is this with `INSTANCE_WORD` as the instance.
+pub fn instance_plist_text(
+    s: &sdunit.Service,
+    name: []u8,
+    instance: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    out.extend_from_slice(PLIST_HEAD)?
+    let prefix = s.label.as_slice()
+    if prefix.len > 0 {
+        put_string_entry(out, "Label", &[prefix, ".", name, ".", instance])?
+    } else {
+        put_string_entry(out, "Label", &[name, ".", instance])?
+    }
+    put_program(out, name, &["--instance", instance])?
+    out.extend_from_slice(KEEP_ALIVE)?
+    if s.state {
+        put_string_entry(out, "WorkingDirectory", &[SUPPORT_DIR, name, "/", instance])?
+        put_string_entry(out, "StandardOutPath", &[
+            LOG_DIR,
+            name,
+            "/",
+            instance,
+            "/",
+            name,
+            ".log",
+        ])?
+        put_string_entry(out, "StandardErrorPath", &[
+            LOG_DIR,
+            name,
+            "/",
+            instance,
+            "/",
+            name,
+            ".err.log",
+        ])?
+    }
+    Ok(out.extend_from_slice(PLIST_TAIL)?)
+}
+
+// `  <key>KEY</key>\n  <string>parts...</string>\n`, XML-escaped.
+fn put_string_entry(out: &mut List(u8), key: []u8, parts: [][]u8) Abort!void {
+    sdunit.put_all(out, &["  <key>", key, "</key>\n  <string>"])?
+    for p in parts { sdunit.xml_escape(p, out)? }
+    Ok(out.extend_from_slice("</string>\n")?)
+}
+
+// `ProgramArguments`: `/usr/local/bin/NAME` and `args`.
+fn put_program(out: &mut List(u8), name: []u8, args: [][]u8) Abort!void {
+    out.extend_from_slice("  <key>ProgramArguments</key>\n  <array>\n    <string>")?
+    sdunit.xml_escape(BIN_DIR, out)?
+    sdunit.xml_escape(name, out)?
+    out.extend_from_slice("</string>\n")?
+    for a in args {
+        out.extend_from_slice("    <string>")?
+        sdunit.xml_escape(a, out)?
+        out.extend_from_slice("</string>\n")?
+    }
+    Ok(out.extend_from_slice("  </array>\n")?)
+}
+
+fn has(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part).is_some() }
+
+// The service of `[package.service] instances = true` (and `label`, when given).
+fn instances(alloc: mem.Allocator, manifest: []u8) Abort!sdunit.Service {
+    errdefer var s = sdunit.Service.init(alloc)
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    let _ = s.load(manifest, &sdunit.PACKAGE_SERVICE, &mut msg, &mut help)?
+    Ok(s)
+}
+
+test "paths and the agent" (alloc: mem.Allocator) {
+    defer var p = List(u8).init(alloc)
+    plist_path("greet", &mut p)?
+    template_path("greet", &mut p)?
+    testing.expect_eq([]u8, "share/greet/greet.plistshare/greet/greet@.plist.in", p.as_slice())?
+    defer var x = List(u8).init(alloc)
+    plist_text("greet", &mut x)?
+    testing.expect(has(x.as_slice(), "<string>/usr/local/bin/greet</string>"))?
+    testing.expect(has(x.as_slice(), "<key>KeepAlive</key>"))?
+    testing.expect(not has(x.as_slice(), "--instance"))?
+}
+
+test "an instance plist has a label, arguments, KeepAlive and logs in the instance's directories" (
+    alloc: mem.Allocator,
+) {
+    defer var s = instances(
+        alloc,
+        "[package.service]\ninstances = true\nlabel = \"com.example\"\n",
+    )?
+    defer var x = List(u8).init(alloc)
+    instance_plist_text(&s, "tuff", "eu", &mut x)?
+    let want =
+        \\<plist version="1.0">
+        \\<dict>
+        \\  <key>Label</key>
+        \\  <string>com.example.tuff.eu</string>
+        \\  <key>ProgramArguments</key>
+        \\  <array>
+        \\    <string>/usr/local/bin/tuff</string>
+        \\    <string>--instance</string>
+        \\    <string>eu</string>
+        \\  </array>
+        \\  <key>RunAtLoad</key>
+        \\  <true/>
+        \\  <key>KeepAlive</key>
+        \\  <dict>
+        \\    <key>SuccessfulExit</key>
+        \\    <false/>
+        \\  </dict>
+        \\  <key>WorkingDirectory</key>
+        \\  <string>/Library/Application Support/tuff/eu</string>
+        \\  <key>StandardOutPath</key>
+        \\  <string>/Library/Logs/tuff/eu/tuff.log</string>
+        \\  <key>StandardErrorPath</key>
+        \\  <string>/Library/Logs/tuff/eu/tuff.err.log</string>
+        \\</dict>
+        \\</plist>
+        \\
+    let at = mem.index_of_slice(u8, x.as_slice(), "<plist") ?? 0
+    testing.expect_eq([]u8, want, x.as_slice().slice(at, x.len()) ?? "")?
+    defer var bare = instances(alloc, "[package.service]\ninstances = true\n")?
+    defer var y = List(u8).init(alloc)
+    instance_plist_text(&bare, "tuff", INSTANCE_WORD, &mut y)?
+    testing.expect(has(y.as_slice(), "<string>tuff.INSTANCE</string>"))?
+    testing.expect(has(y.as_slice(), "/Library/Logs/tuff/INSTANCE/tuff.log"))?
+}
+
+test "plist text is XML-escaped" (alloc: mem.Allocator) {
+    defer var plist = List(u8).init(alloc)
+    plist_text("a<b&c>\"d'e", &mut plist)?
+    testing.expect(has(plist.as_slice(), "<string>a&lt;b&amp;c&gt;&quot;d&apos;e</string>"))?
+}

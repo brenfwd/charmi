@@ -1,6 +1,7 @@
 // sdunit: the service `charmi package` writes for `[package.service]` (docs/proposals/app-packager.md section 5,
 // rung 2): the systemd unit `lib/systemd/system/NAME.service`, the empty secrets file `etc/NAME/NAME.env` (0600)
-// it reads, and for macOS the launchd plist `share/NAME/NAME.plist`.
+// it reads; with `instances = true` the template `NAME@.service` and `NAME.target` instead (launchd and Windows:
+// launchd.charmi, winsvc.charmi).
 //
 // Every key is optional; an empty `[package.service]` is a hardened service under a dynamic user with
 // `/var/lib/NAME` as its state and working directory, so a relative `--db fridgie.db` default lands there:
@@ -45,6 +46,10 @@ const NETWORK_FAMILIES: [_][]u8 = [
     "AF_NETLINK",
     "AF_PACKET",
 ]
+/// Keys that name one address, so they cannot serve every instance.
+const INSTANCE_REFUSED: [_][]u8 = ["listen", "ports"]
+const INSTANCE_LISTEN_HELP: []u8 =
+    "put each instance's port or bind address in its own `/etc/NAME/I.toml`; for socket activation add a drop-in `NAME@I.socket`"
 const NETWORK_HELP: []u8 =
     "write `network = [\"unix\", \"inet\", \"inet6\", \"bluetooth\", \"netlink\", \"packet\"]` (any subset), or leave it out for no limit"
 
@@ -81,6 +86,11 @@ pub const Service = linear struct {
     pub credentials: List(u8),
     /// The `RestrictAddressFamilies=` values (`AF_UNIX`, ...), each followed by a NUL; empty: no directive.
     pub network: List(u8),
+    /// `instances = true`: a template `NAME@.service` and `NAME.target` instead of `NAME.service`
+    /// (docs/proposals/multi-instance.md section 3).
+    pub instances: bool,
+    /// `label`: the reverse-DNS prefix of a launchd instance's `Label` (`com.example`); empty: none.
+    pub label: List(u8),
 
     pub fn init(alloc: mem.Allocator) Service {
         Service {
@@ -91,17 +101,20 @@ pub const Service = linear struct {
             systemd: IMPORT_CREDENTIAL_SINCE,
             listen: List(u8).init(alloc),
             credentials: List(u8).init(alloc),
-            network: List(u8).init(alloc)
+            network: List(u8).init(alloc),
+            instances: false,
+            label: List(u8).init(alloc)
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Service { kind, user, listen, credentials, network, .. } = self
+        let Service { kind, user, listen, credentials, network, label, .. } = self
         kind.deinit()
         user.deinit()
         listen.deinit()
         credentials.deinit()
         network.deinit()
+        label.deinit()
     }
 
     /// Reads the service table at `base` of `manifest` (`PACKAGE_SERVICE`, or a program's `["bin", "#N", "service"]`).
@@ -143,7 +156,42 @@ pub const Service = linear struct {
             self.systemd = v.truncate(u64)
         }
         if not self.load_credentials(manifest, base, msg, help)? { return Ok(false) }
-        self.load_network(manifest, base, msg, help)
+        if not self.load_network(manifest, base, msg, help)? { return Ok(false) }
+        self.load_instances(manifest, base, msg, help)
+    }
+
+    // `instances = true`: one value cannot be every instance's, so `listen` and `ports` are refused.
+    fn load_instances(
+        self: &mut Self,
+        manifest: []u8,
+        base: [][]u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.kind.alloc
+        defer var keys = List([]u8).init(alloc)
+        let key = key_path(&mut keys, base, "instances")?
+        if packagemeta.kind_at(alloc, manifest, key).is_none() { return Ok(true) }
+        self.instances = packagemeta.bool_at(alloc, manifest, key) ?? {
+            return refuse(
+                msg,
+                help,
+                "`[package.service] instances` is not true or false",
+                "write `instances = true` for a `NAME@.service` template, or leave it out",
+            )
+        }
+        if not self.instances { return Ok(true) }
+        for refused in INSTANCE_REFUSED {
+            let k = key_path(&mut keys, base, refused)?
+            if packagemeta.kind_at(alloc, manifest, k).is_some() {
+                msg.extend_from_slice("`[package.service] ")?
+                msg.extend_from_slice(refused)?
+                msg.extend_from_slice("` cannot be set with `instances = true`")?
+                help.extend_from_slice(INSTANCE_LISTEN_HELP)?
+                return Ok(false)
+            }
+        }
+        Ok(true)
     }
 
     // `network`: each name becomes its `AF_*` family; an unknown name is refused with the valid ones.
@@ -269,6 +317,16 @@ pub const Service = linear struct {
                 "write a single-line address such as `listen = \"127.0.0.1:8737\"`",
             )
         }
+        let label = key_path(&mut keys, base, "label")?
+        let _ = packagemeta.str_at(manifest, label, &mut self.label)?
+        if not is_label_prefix(self.label.as_slice()) {
+            return refuse(
+                msg,
+                help,
+                "`[package.service] label` is not a reverse-DNS prefix",
+                "write letters, digits, `-` and dots, e.g. `label = \"com.example\"` (a launchd Label is `LABEL.NAME.INSTANCE`)",
+            )
+        }
         self.load_optional_strings(manifest, base, msg, help)
     }
 
@@ -374,6 +432,23 @@ pub fn is_safe_unit_value(s: []u8) bool {
 
 /// Whether `s` is a valid systemd credential ID (`[A-Za-z0-9_.-]+`, 1..=128 bytes, no `:`, `/`, `..`,
 /// leading `.` or `-`, or control characters).
+/// A launchd label prefix: empty, or dot-separated parts of letters, digits and `-`.
+pub fn is_label_prefix(s: []u8) bool {
+    if s.len == 0 { return true }
+    var prev_dot = true
+    for c in s {
+        if c == b'.' {
+            if prev_dot { return false }
+            prev_dot = true
+        } else if ascii.is_alnum(c) or c == b'-' {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    not prev_dot
+}
+
 pub fn is_valid_credential_id(s: []u8) bool {
     if s.len == 0 or s.len > 128 or s[0] == b'.' or s[0] == b'-' { return false }
     if mem.index_of_slice(u8, s, "..").is_some() { return false }
@@ -385,7 +460,7 @@ pub fn is_valid_credential_id(s: []u8) bool {
 }
 
 // Appends `s` sanitized for a single-line systemd value (control bytes folded/stripped, trailing `\` trimmed).
-fn put_unit_value(out: &mut List(u8), s: []u8) Abort!void {
+pub fn put_unit_value(out: &mut List(u8), s: []u8) Abort!void {
     var end = s.len
     while end > 0 and *(s.get(end -% 1) ?? &0u8) == b'\\' { end -%= 1 }
     let trimmed = s.slice(0, end) ?? ""
@@ -400,7 +475,7 @@ fn put_unit_value(out: &mut List(u8), s: []u8) Abort!void {
 }
 
 // Appends `s` XML-escaped for a plist `<string>` element, stripping ASCII control characters.
-fn xml_escape(s: []u8, out: &mut List(u8)) Abort!void {
+pub fn xml_escape(s: []u8, out: &mut List(u8)) Abort!void {
     for c in s {
         if c == b'&' {
             out.extend_from_slice("&amp;")?
@@ -419,7 +494,7 @@ fn xml_escape(s: []u8, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
-fn put_all(out: &mut List(u8), parts: [][]u8) Abort!void {
+pub fn put_all(out: &mut List(u8), parts: [][]u8) Abort!void {
     for p in parts { out.extend_from_slice(p)? }
     Ok()
 }
@@ -429,12 +504,23 @@ pub fn unit_path(name: []u8, out: &mut List(u8)) Abort!void {
     put_all(out, &["lib/systemd/system/", name, ".service"])
 }
 
+/// Where an instance service's template is staged: `lib/systemd/system/NAME@.service`.
+pub fn template_path(name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["lib/systemd/system/", name, "@.service"])
+}
+
+/// Where the target that groups the instances is staged: `lib/systemd/system/NAME.target`.
+pub fn target_path(name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["lib/systemd/system/", name, ".target"])
+}
+
 /// Where the socket unit is staged: `lib/systemd/system/NAME.socket`.
 pub fn socket_path(name: []u8, out: &mut List(u8)) Abort!void {
     put_all(out, &["lib/systemd/system/", name, ".socket"])
 }
 
 /// Whether the service gets a `NAME.socket` unit: it listens (`listen`) and keeps running (not a oneshot).
+/// An instance template never does: `listen` is refused with `instances`.
 pub fn has_socket(s: &Service) bool {
     s.listen.len() > 0 and not mem.eql(s.kind.as_slice(), "oneshot")
 }
@@ -442,11 +528,6 @@ pub fn has_socket(s: &Service) bool {
 /// Where the secrets file is staged: `etc/NAME/NAME.env`, empty, mode 0600.
 pub fn env_file_path(name: []u8, out: &mut List(u8)) Abort!void {
     put_all(out, &["etc/", name, "/", name, ".env"])
-}
-
-/// Where the launchd plist is staged: `share/NAME/NAME.plist`.
-pub fn plist_path(name: []u8, out: &mut List(u8)) Abort!void {
-    put_all(out, &["share/", name, "/", name, ".plist"])
 }
 
 /// The unit `NAME.service`: what to run, as whom, with which state, secrets and sandbox.
@@ -463,17 +544,33 @@ pub fn unit_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8))
     }
     out.extend_from_slice("[Unit]\nDescription=")?
     put_unit_value(out, description)?
+    if s.instances { out.extend_from_slice(", instance %i")? }
     out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n")?
+    if s.instances { put_all(out, &["PartOf=", name, ".target\n"])? }
     if has_socket(s) { put_all(out, &["Requires=", name, ".socket\nAfter=", name, ".socket\n"])? }
     out.push(b'\n')?
-    put_all(out, &["[Service]\nType=", s.kind.as_slice(), "\nExecStart=/usr/bin/", name, "\n"])?
+    put_all(out, &["[Service]\nType=", s.kind.as_slice(), "\nExecStart=/usr/bin/", name])?
+    if s.instances { out.extend_from_slice(" --instance %i")? }
+    out.push(b'\n')?
     if not mem.eql(s.kind.as_slice(), "oneshot") { out.extend_from_slice("Restart=on-failure\n")? }
     identity_lines(s, name, out)?
     put_all(out, &["EnvironmentFile=-/etc/", name, "/", name, ".env\n"])?
+    if s.instances { put_all(out, &["EnvironmentFile=-/etc/", name, "/%i.env\n"])? }
     credential_lines(s, name, out)?
     out.extend_from_slice(HARDENING)?
     address_family_line(s, out)?
+    if s.instances { return Ok(put_all(out, &["\n[Install]\nWantedBy=", name, ".target\n"])?) }
     Ok(out.extend_from_slice("\n[Install]\nWantedBy=multi-user.target\n")?)
+}
+
+/// `NAME.target`, which groups the instances: `systemctl restart NAME.target` acts on all of them (each instance
+/// is `PartOf=` it), and enabling it starts none.
+pub fn target_text(name: []u8, description: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &[
+        "# Written by `charmi package` from charmi.toml [package.service] instances.\n[Unit]\nDescription=",
+    ])?
+    put_unit_value(out, description)?
+    Ok(out.extend_from_slice(", all instances\n\n[Install]\nWantedBy=multi-user.target\n")?)
 }
 
 /// The socket unit of a service that listens (`has_socket`): systemd holds the listening socket and passes it to
@@ -510,10 +607,19 @@ fn identity_lines(s: &Service, name: []u8, out: &mut List(u8)) Abort!void {
     } else if not mem.eql(user, ROOT) {
         put_all(out, &["User=", user, "\n"])?
     }
-    if s.state {
-        put_all(out, &["StateDirectory=", name, "\nWorkingDirectory=/var/lib/", name, "\n"])?
+    if not s.state { return Ok() }
+    if s.instances {
+        return put_all(out, &[
+            "StateDirectory=",
+            name,
+            "/%i\nLogsDirectory=",
+            name,
+            "/%i\nWorkingDirectory=/var/lib/",
+            name,
+            "/%i\n",
+        ])
     }
-    Ok()
+    put_all(out, &["StateDirectory=", name, "\nWorkingDirectory=/var/lib/", name, "\n"])
 }
 
 // `RestrictAddressFamilies=` when `network` is set.
@@ -536,41 +642,24 @@ fn credential_lines(s: &Service, name: []u8, out: &mut List(u8)) Abort!void {
     if s.imports_credentials() { return put_all(out, &["ImportCredential=", name, ".*\n"]) }
     defer var ids = List([]u8).init(out.alloc)
     packagemeta.split_nul(s.credentials.as_slice(), &mut ids)?
+    // an instance reads `NAME.I.ID`: the template's `%i` is the instance
+    let inst: []u8 = if s.instances { "%i." } else { "" }
     for id in ids.iter() {
         put_all(out, &[
             "LoadCredential=",
             name,
             ".",
+            inst,
             *id,
             ":/etc/credstore/",
             name,
             ".",
+            inst,
             *id,
             "\n",
         ])?
     }
     Ok()
-}
-
-/// The launchd agent of a macOS target (`launchctl bootstrap gui/$UID share/NAME/NAME.plist`): run at load,
-/// restarted when it fails.  The binary is `/usr/local/bin/NAME`, where the tarball's `bin/` is usually put.
-pub fn plist_text(name: []u8, out: &mut List(u8)) Abort!void {
-    put_all(out, &[
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
-        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
-        "<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>",
-    ])?
-    xml_escape(name, out)?
-    out.extend_from_slice(
-        "</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/usr/local/bin/",
-    )?
-    xml_escape(name, out)?
-    put_all(out, &[
-        "</string>\n  </array>\n",
-        "  <key>RunAtLoad</key>\n  <true/>\n",
-        "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n",
-        "</dict>\n</plist>\n",
-    ])
 }
 
 fn loaded(alloc: mem.Allocator, manifest: []u8) Abort!Service {
@@ -676,6 +765,112 @@ test "a service that listens gets a socket unit it requires" (alloc: mem.Allocat
     testing.expect(mem.index_of_slice(u8, v.as_slice(), ".socket").is_none())?
 }
 
+test "instances = true writes a template and a target, not a service" (alloc: mem.Allocator) {
+    defer let s = loaded(
+        alloc,
+        "[package]\nname = \"tuff\"\n[package.service]\nkind = \"notify\"\ninstances = true\n",
+    )?
+    testing.expect(s.instances and not has_socket(&s))?
+    defer var u = List(u8).init(alloc)
+    unit_text(&s, "tuff", "A server", &mut u)?
+    let want =
+        \\[Unit]
+        \\Description=A server, instance %i
+        \\Wants=network-online.target
+        \\After=network-online.target
+        \\PartOf=tuff.target
+        \\
+        \\[Service]
+        \\Type=notify
+        \\ExecStart=/usr/bin/tuff --instance %i
+        \\Restart=on-failure
+        \\DynamicUser=yes
+        \\StateDirectory=tuff/%i
+        \\LogsDirectory=tuff/%i
+        \\WorkingDirectory=/var/lib/tuff/%i
+        \\EnvironmentFile=-/etc/tuff/tuff.env
+        \\EnvironmentFile=-/etc/tuff/%i.env
+        \\ImportCredential=tuff.*
+        \\NoNewPrivileges=yes
+        \\
+    let at = mem.index_of_slice(u8, u.as_slice(), "[Unit]") ?? 0
+    testing.expect(mem.starts_with(u.as_slice().slice(at, u.len()) ?? "", want))?
+    testing.expect(mem.ends_with(u8, u.as_slice(), "\n[Install]\nWantedBy=tuff.target\n"))?
+    testing.expect(mem.index_of_slice(u8, u.as_slice(), "ConditionPathExists").is_none())?
+    defer var t = List(u8).init(alloc)
+    target_text("tuff", "A server", &mut t)?
+    let want_target =
+        \\[Unit]
+        \\Description=A server, all instances
+        \\
+        \\[Install]
+        \\WantedBy=multi-user.target
+        \\
+    let tat = mem.index_of_slice(u8, t.as_slice(), "[Unit]") ?? 0
+    testing.expect_eq([]u8, want_target, t.as_slice().slice(tat, t.len()) ?? "")?
+}
+
+test "an instance's credentials are NAME.%i.ID before systemd 254" (alloc: mem.Allocator) {
+    defer let s = loaded(
+        alloc,
+        "[package.service]\ninstances = true\nsystemd = 252\ncredentials = [\"token\"]\n",
+    )?
+    defer var u = List(u8).init(alloc)
+    unit_text(&s, "tuff", "A server", &mut u)?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                u.as_slice(),
+                "LoadCredential=tuff.%i.token:/etc/credstore/tuff.%i.token\n",
+            )
+            .is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, u.as_slice(), "ImportCredential").is_none())?
+}
+
+test "listen and ports are refused with instances, with help" (alloc: mem.Allocator) {
+    for key in ["listen = \"127.0.0.1:8737\"", "ports = [8737]"] {
+        defer var s = Service.init(alloc)
+        defer var msg = List(u8).init(alloc)
+        defer var help = List(u8).init(alloc)
+        defer var text = List(u8).init(alloc)
+        text.extend_from_slice("[package.service]\ninstances = true\n")?
+        text.extend_from_slice(key)?
+        testing.expect(not s.load(text.as_slice(), &PACKAGE_SERVICE, &mut msg, &mut help)?)?
+        testing.expect(
+            mem
+                .index_of_slice(u8, msg.as_slice(), "cannot be set with `instances = true`")
+                .is_some(),
+        )?
+        testing.expect(mem.index_of_slice(u8, help.as_slice(), "I.toml").is_some())?
+    }
+    defer var s = Service.init(alloc)
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    testing.expect(
+        not s.load("[package.service]\ninstances = 3\n", &PACKAGE_SERVICE, &mut msg, &mut help)?,
+    )?
+    defer let plain = loaded(alloc, "[package.service]\ninstances = false\nlisten = \"8737\"\n")?
+    testing.expect(not plain.instances and has_socket(&plain))?
+}
+
+test "a label is a reverse-DNS prefix" (alloc: mem.Allocator) {
+    testing.expect(
+        is_label_prefix("") and is_label_prefix("com.example") and is_label_prefix("a-b.c1"),
+    )?
+    testing.expect(
+        not is_label_prefix(".a") and not is_label_prefix("a.") and not is_label_prefix("a..b"),
+    )?
+    testing.expect(not is_label_prefix("a b") and not is_label_prefix("a/b"))?
+    defer var s = Service.init(alloc)
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    testing.expect(
+        not s.load("[package.service]\nlabel = \"a b\"\n", &PACKAGE_SERVICE, &mut msg, &mut help)?,
+    )?
+}
+
 test "a bad kind, user or version is refused with help" (alloc: mem.Allocator) {
     for bad in [
         "[package.service]\nkind = \"forking\"\n",
@@ -736,24 +931,20 @@ test "network maps to RestrictAddressFamilies, absent means none, unknown is ref
     }
 }
 
-test "paths and the plist" (alloc: mem.Allocator) {
+test "paths" (alloc: mem.Allocator) {
     defer var p = List(u8).init(alloc)
     unit_path("greet", &mut p)?
     env_file_path("greet", &mut p)?
-    plist_path("greet", &mut p)?
+    template_path("greet", &mut p)?
+    target_path("greet", &mut p)?
     testing.expect_eq(
         []u8,
-        "lib/systemd/system/greet.serviceetc/greet/greet.envshare/greet/greet.plist",
+        "lib/systemd/system/greet.serviceetc/greet/greet.envlib/systemd/system/greet@.servicelib/systemd/system/greet.target",
         p.as_slice(),
-    )?
-    defer var x = List(u8).init(alloc)
-    plist_text("greet", &mut x)?
-    testing.expect(
-        mem.index_of_slice(u8, x.as_slice(), "<string>/usr/local/bin/greet</string>").is_some(),
     )?
 }
 
-test "rejects control chars, bad credential IDs, and XML-escapes plist" (alloc: mem.Allocator) {
+test "rejects control chars and bad credential IDs" (alloc: mem.Allocator) {
     testing.expect(is_valid_credential_id("api_key-1.pem"))?
     testing.expect(not is_valid_credential_id(""))?
     testing.expect(not is_valid_credential_id("k:/etc/shadow"))?
@@ -779,11 +970,4 @@ test "rejects control chars, bad credential IDs, and XML-escapes plist" (alloc: 
         defer var help = List(u8).init(alloc)
         testing.expect(not s.load(bad, &PACKAGE_SERVICE, &mut msg, &mut help)? and msg.len() > 0)?
     }
-    defer var plist = List(u8).init(alloc)
-    plist_text("a<b&c>\"d'e", &mut plist)?
-    testing.expect(
-        mem
-            .index_of_slice(u8, plist.as_slice(), "<string>a&lt;b&amp;c&gt;&quot;d&apos;e</string>")
-            .is_some(),
-    )?
 }
