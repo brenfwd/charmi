@@ -1,8 +1,7 @@
 ## JSON
 
 `std.json` is RFC 8259: a flat `Document` you read by reference, a streaming `Writer`, and
-encoding and decoding derived from types by reflection.  Everything allocating takes its allocator once and keeps it
-in a read-only `pub alloc` field; every failure is a value.
+encoding and decoding derived from types by reflection.  Everything allocating takes its allocator once; every failure is a value.
 
 ```
 import std.json
@@ -18,15 +17,13 @@ doc.deinit()                                                       // after the 
   `None`; a number keeps its text, so `u64.MAX` and 128-bit integers survive), `as_f64`, `as_number_text`, `as_str`,
   `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
   `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
-  `items()`, `entries()`.  A `JsonRef` borrows its
-  `Document` (or `StaticDocument`): `doc.deinit()` while one is used later is `L0104`.
-* **Comptime static documents.** `json.parse_static(@embed_file("data.json"))` parses at compile time into a
-  non-linear `StaticDocument` whose `nodes()` and `bytes()` live in `.rodata` (no run-time allocation or `deinit`,
-  same `root()` / `JsonRef` / `json.decode` API; `write.stringify_static(&doc, &mut w)` and
-  `err.explain_static(&doc, w)`). Inside a `comptime` block, `doc.leak()` turns a parsed `Document` into a
-  `StaticDocument`, `StaticDocument.from_parts(nodes, bytes)` wraps pre-parsed slices, `Document.from_static(s)` wraps
-  a `StaticDocument` as a zero-allocation `Document` (`deinit()` is a no-op), and `Document.from_parts(alloc, nodes, bytes)`
-  copies slices onto `alloc`. Invalid JSON in `parse_static` is `C0005` with the line and column.
+  `items()`, `entries()`.  A `JsonRef` borrows its `Document`: `doc.deinit()` while one is used later is `L0104`.
+* **Comptime documents.** `const DOC = json.parse_const(@embed_file("data.json"))` parses at compile time into a
+  `Document` whose nodes and bytes live in `.rodata` with no run-time allocation or `deinit` (`DOC.deinit()` is
+  `L0106`), and uses the identical `&Document` / `root()` / `JsonRef` / `json.decode` / `write.stringify` /
+  `DecodeError.explain` API. Inside a function, `let doc = comptime json.parse_const(src)` yields an owned
+  `.rodata`-backed `Document` whose `deinit()` is a no-op, so it unifies with `json.parse(alloc, text)`. Invalid JSON
+  in `parse_const` is `C0005` with the line and column.
 * **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
   `line_col(text)`); `{}` prints `unexpected byte at byte 13`.  A `DecodeError` prints with `{}` too, and

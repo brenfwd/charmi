@@ -1,7 +1,6 @@
-// `StaticDocument`: a JSON document parsed at compile time into `.rodata`,
-// usable at run time with no allocation and the same `JsonRef` / decode /
-// stringify API as `Document`.
-import std.heap
+// Comptime `Document` (`json.parse_const`): parsed at compile time into `.rodata`,
+// usable at run time with no allocation and the identical `Document` / `JsonRef` /
+// `decode` / `write.stringify` / `DecodeError.explain` API.
 import std.io
 import std.json
 import std.json.write
@@ -11,21 +10,13 @@ import std.str.String
 
 const RAW: []u8 = "{\"a\":[1,2,\"hi\\u0021\"],\"b\":true,\"nested\":{\"k\":-42}}"
 
-const DOC: json.StaticDocument = json.parse_static(RAW)
+const DOC: json.Document = json.parse_const(RAW)
 
-const DOC_METHOD: json.StaticDocument = json.StaticDocument.parse("[10, 20, 30]")
-
-const DOC_LEAK: json.StaticDocument = comptime {
-    match json.parse(heap.page(), "{\"x\":7,\"y\":[true,false,null]}") {
-        Ok(d) => d.leak(),
-        Err(_) => @compile_error("parse failed"),
-    }
-}
-
-const PARTS_DOC: json.StaticDocument = json.StaticDocument.from_parts(DOC.nodes(), DOC.bytes())
+const DOC_SHORT = comptime json.parse_const("[10, 20, 30]")
 
 const EmptyErr = enum {
     @from(AllocError) Oom,
+    @from(json.ParseError) Parse,
     @from(json.DecodeError) Decode,
     @from(json.WriteError) Write,
     @from(io.IoError) Io,
@@ -41,46 +32,50 @@ const Sample = struct {
 }
 
 fn read_nested_from_const() ?i64 {
-    // Static pseudo-loan: a JsonRef from a module `const` can even be used anywhere.
+    // Static pseudo-loan: a JsonRef from a module `const Document` can be used anywhere.
     let v = DOC.root().path("nested.k")?
     v.as_i64()
+}
+
+fn shared_count(doc: &json.Document) usize { doc.node_count() }
+
+fn parse_or_default(alloc: mem.Allocator, input: ?[]u8) json.ParseError!json.Document {
+    match input {
+        Some(s) => json.parse(alloc, s),
+        None => Ok(comptime json.parse_const("[10, 20, 30]")),
+    }
 }
 
 fn check_doc(alloc: mem.Allocator) EmptyErr!bool {
     let hi = (DOC.root().path("a[2]") ?? return Ok(false)).as_bytes() ?? ""
     let b = (DOC.root().get("b") ?? return Ok(false)).as_bool() ?? false
     let k = read_nested_from_const() ?? 0
-    let m1 = (DOC_METHOD.root().at(1) ?? return Ok(false)).as_i64() ?? 0
-    let lx = (DOC_LEAK.root().get("x") ?? return Ok(false)).as_i64() ?? 0
-    let pn = (PARTS_DOC.root().path("a[0]") ?? return Ok(false)).as_i64() ?? 0
+    let m1 = (DOC_SHORT.root().at(1) ?? return Ok(false)).as_i64() ?? 0
 
     let dec = json.decode(Sample, alloc, DOC.root())?
 
-    // `write.stringify_static` and `write.stringify_ref` on StaticDocument.
+    // Same `write.stringify` on a comptime `const Document`.
     var lw = write.ListWriter.init(alloc)
     defer lw.into_list().deinit()
     var w = json.Writer.init(&mut lw, json.Pretty.compact())
-    write.stringify_static(&DOC_METHOD, &mut w)?
+    write.stringify(&DOC_SHORT, &mut w)?
     w.finish()?
 
-    // `Document.from_static` wraps a StaticDocument with zero allocations; `deinit` is a no-op.
-    let wrapped = json.Document.from_static(DOC)
-    let w_cnt = wrapped.node_count()
-    wrapped.deinit()
+    // Same `&Document` helper accepts both comptime `const` and runtime `Document`.
+    defer let rt = json.parse(alloc, RAW)?
+    let same_cnt = shared_count(&DOC) == shared_count(&rt)
 
-    // `Document.from_parts` copies slices into an owned runtime Document (Tuff repro shape).
-    let (ns, bs) = DOC.parts()
-    let owned = json.Document.from_parts(alloc, ns, bs)?
-    let o_cnt = owned.node_count()
-    owned.deinit()
+    // Owned `.rodata`-backed `Document` unifies with runtime `json.parse`; `deinit` is a no-op.
+    defer let fallback = parse_or_default(alloc, None)?
+    let fb_cnt = fallback.node_count()
 
-    // `DecodeError.explain_static` writes the failing path.
+    // Same `DecodeError.explain` on a comptime `const Document`.
     var err_buf = String.init(alloc)
     defer err_buf.deinit()
     let bad = json.decode(Nested, alloc, DOC.root())
     var explained = false
     if bad is Err(e) {
-        e.explain_static(&DOC, &mut err_buf)?
+        e.explain(&DOC, &mut err_buf)?
         explained = err_buf.as_str() == ".: an object lacks a field the type requires"
     }
 
@@ -92,11 +87,9 @@ fn check_doc(alloc: mem.Allocator) EmptyErr!bool {
             dec.nested.k == -42 and
             k == -42 and
             m1 == 20 and
-            lx == 7 and
-            pn == 1 and
             lw.bytes() == "[10,20,30]" and
-            w_cnt == 12 and
-            o_cnt == 12 and
+            same_cnt and
+            fb_cnt == 4 and
             explained,
     )
 }

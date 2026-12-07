@@ -172,42 +172,81 @@ pub const ParseOptions = struct {
     }
 }
 
-/// A read-only parsed JSON document over borrowed node and byte slices
-/// (typically `.rodata` produced at compile time via `parse_static` or
-/// `Document.leak`).  Non-linear and allocation-free; shares `JsonRef` and
-/// the reading API with `Document`.
-pub const StaticDocument = struct {
-    nodes_slice: []Node,
-    bytes_slice: []u8,
+const DocStorage = linear enum {
+    Owned((List(Node), List(u8))),
+    Static(([]Node, []u8)),
+}
 
-    /// Parses `text` at compile time into `.rodata` (`parse_static`).
-    pub fn parse(comptime text: []u8) StaticDocument { parse_static(text) }
+/// A parsed JSON document: owns its nodes and bytes (or borrows `.rodata` when
+/// produced at compile time via `parse_const`).
+pub const Document = @satisfies(mem.Deinit) linear struct {
+    storage: DocStorage,
 
-    /// Builds a `StaticDocument` from pre-parsed `nodes` and `bytes` slices
-    /// with no allocation or copy.
-    pub fn from_parts(nodes: []Node, bytes: []u8) StaticDocument {
-        StaticDocument { nodes_slice: nodes, bytes_slice: bytes }
+    const OWNS_POINTEE: bool = true
+    const COMPTIME_STATIC: bool = true
+
+    /// Frees everything at once (`mem.Deinit`).
+    pub const DISPOSABLE: bool = true
+
+    /// Frees the document; every `JsonRef` of it must be dead.  No-op for a
+    /// compile-time `.rodata` document.
+    pub fn deinit(self: Self) void {
+        let Document { storage } = self
+        match storage {
+            .Owned((nodes, bytes)) => {
+                nodes.deinit()
+                bytes.deinit()
+            },
+            .Static(_) => {},
+        }
+    }
+
+    // Converts a comptime-parsed document to `.Static` so it freezes cleanly into `.rodata`.
+    fn into_static(self: Self) Document {
+        let Document { storage } = self
+        match storage {
+            .Owned((nodes, bytes)) => {
+                let ns: []Node = nodes.leak()
+                let bs: []u8 = bytes.leak()
+                Document { storage: DocStorage.Static((ns, bs)) }
+            },
+            .Static((ns, bs)) => Document { storage: DocStorage.Static((ns, bs)) },
+        }
+    }
+
+    pub(package) fn nodes_view(self: &Self) []Node {
+        match &self.storage {
+            .Owned((nodes, _)) => nodes.as_slice(),
+            .Static((ns, _)) => *ns,
+        }
+    }
+
+    pub(package) fn bytes_view(self: &Self) []u8 {
+        match &self.storage {
+            .Owned((_, bytes)) => bytes.as_slice(),
+            .Static((_, bs)) => *bs,
+        }
     }
 
     /// The root value.
     pub fn root(self: &Self) JsonRef { JsonRef { doc: self, id: 0 } }
 
     /// The number of nodes (keys count).
-    pub fn node_count(self: &Self) usize { self.nodes_slice.len }
+    pub fn node_count(self: &Self) usize { self.nodes_view().len }
 
     /// The node at `id` (None for a position outside the document).
     pub fn node(self: &Self, id: NodeId) ?Node {
-        let n = self.nodes_slice.get(id.i) ?? return None
+        let n = self.nodes_view().get(id.i) ?? return None
         Some(*n)
     }
 
     /// The bytes of `n`'s text (a number's source, a string's contents).
     pub fn text_of(self: &Self, n: Node) []u8 {
-        self.bytes_slice.slice(n.start, n.end) ?? ""
+        self.bytes_view().slice(n.start, n.end) ?? ""
     }
 
     /// Writes where `id` is, from the root: `.members[1].age` (`.` alone for the root; a key
-    /// that is not a plain name is quoted, `["a b"]`).  `DecodeError.explain_static` uses it.
+    /// that is not a plain name is quoted, `["a b"]`).  `DecodeError.explain` uses it.
     pub fn write_path(self: &Self, id: NodeId, w: dyn io.Writer) io.IoError!void {
         if id.i == 0 { return w.print(".") }
         var cur: usize = 0
@@ -244,102 +283,12 @@ pub const StaticDocument = struct {
 
     /// The value at `id` (None outside the document).
     pub fn ref_at(self: &Self, id: NodeId) ?JsonRef {
-        if id.i >= self.nodes_slice.len { return None }
+        if id.i >= self.nodes_view().len { return None }
         Some(JsonRef { doc: self, id: id.i })
     }
 
-    /// The underlying preorder node slice.
-    pub fn nodes(self: &Self) []Node { self.nodes_slice }
-
-    /// The underlying unescaped string and number text bytes.
-    pub fn bytes(self: &Self) []u8 { self.bytes_slice }
-
-    /// Both slices `(nodes, bytes)`.
-    pub fn parts(self: &Self) ([]Node, []u8) { (self.nodes_slice, self.bytes_slice) }
-}
-
-/// A parsed JSON document: owns its nodes and bytes (or borrows a `StaticDocument`).
-pub const Document = @satisfies(mem.Deinit) linear struct {
-    pub alloc: Allocator,
-    raw: StaticDocument,
-    nodes_cap: usize,
-    bytes_cap: usize,
-
-    const OWNS_POINTEE: bool = true
-
-    /// Frees everything at once (`mem.Deinit`).
-    pub const DISPOSABLE: bool = true
-
-    /// Frees the document; every `JsonRef` of it must be dead.
-    pub fn deinit(self: Self) void {
-        let Document { alloc, raw, nodes_cap, bytes_cap } = self
-        // SAFETY: when `nodes_cap > 0` / `bytes_cap > 0`, the slices came from `List.leak()`
-        // on `alloc` with those capacities and nothing else holds them.
-        unsafe {
-            if nodes_cap > 0 {
-                alloc.free(Node, @bit_cast(*mut Node, raw.nodes_slice.ptr), nodes_cap)
-            }
-            if bytes_cap > 0 { alloc.free(u8, @bit_cast(*mut u8, raw.bytes_slice.ptr), bytes_cap) }
-        }
-    }
-
-    /// Consumes the document without freeing its buffers (at compile time,
-    /// freezes them into static `.rodata`).
-    pub fn leak(self: Self) StaticDocument {
-        let Document { alloc: _, raw, nodes_cap: _, bytes_cap: _ } = self
-        raw
-    }
-
-    /// Borrows the document as a `StaticDocument`.
-    pub fn as_static(self: &Self) &StaticDocument { &self.raw }
-
-    /// Wraps a `StaticDocument` as a zero-allocation `Document` (`deinit()` is a no-op).
-    pub fn from_static(s: StaticDocument) Document {
-        Document { alloc: heap.page(), raw: s, nodes_cap: 0, bytes_cap: 0 }
-    }
-
-    /// Copies `nodes` and `bytes` into an owned `Document` on `alloc`.
-    pub fn from_parts(alloc: Allocator, nodes: []Node, bytes: []u8) AllocError!Document {
-        errdefer var nl = List(Node).from_slice(alloc, nodes)?
-        let bl = List(u8).from_slice(alloc, bytes)?
-        Ok(Document.from_lists(alloc, nl, bl))
-    }
-
-    /// The underlying `(nodes, bytes)` slices.
-    pub fn parts(self: &Self) ([]Node, []u8) { self.raw.parts() }
-
-    /// The root value.
-    pub fn root(self: &Self) JsonRef { JsonRef { doc: &self.raw, id: 0 } }
-
-    /// The number of nodes (keys count).
-    pub fn node_count(self: &Self) usize { self.raw.node_count() }
-
-    /// The node at `id` (None for a position outside the document).
-    pub fn node(self: &Self, id: NodeId) ?Node { self.raw.node(id) }
-
-    /// The bytes of `n`'s text (a number's source, a string's contents).
-    pub fn text_of(self: &Self, n: Node) []u8 { self.raw.text_of(n) }
-
-    /// Writes where `id` is, from the root: `.members[1].age` (`.` alone for the root; a key
-    /// that is not a plain name is quoted, `["a b"]`).  `DecodeError.explain` uses it.
-    pub fn write_path(self: &Self, id: NodeId, w: dyn io.Writer) io.IoError!void {
-        self.raw.write_path(id, w)
-    }
-
-    /// The value at `id` (None outside the document).
-    pub fn ref_at(self: &Self, id: NodeId) ?JsonRef { self.raw.ref_at(id) }
-
-    pub(package) fn from_lists(alloc: Allocator, nodes: List(Node), bytes: List(u8)) Document {
-        let ncap = nodes.capacity()
-        let bcap = bytes.capacity()
-        let ns: []Node = nodes.leak()
-        let bs: []u8 = bytes.leak()
-        Document {
-            alloc: alloc,
-            raw: StaticDocument { nodes_slice: ns, bytes_slice: bs },
-            nodes_cap: ncap,
-            bytes_cap: bcap,
-        }
+    pub(package) fn from_lists(nodes: List(Node), bytes: List(u8)) Document {
+        Document { storage: DocStorage.Owned((nodes, bytes)) }
     }
 }
 
@@ -354,18 +303,18 @@ fn write_key(key: []u8, w: dyn io.Writer) io.IoError!void {
 
 /// A borrowed view of one value of a `Document`.
 pub const JsonRef = struct {
-    doc: &StaticDocument,
+    doc: &Document,
     id: usize,
 
     fn node(self: JsonRef) Node {
-        match self.doc.nodes_slice.get(self.id) {
+        match self.doc.nodes_view().get(self.id) {
             Some(n) => *n,
             None => Node { kind: NodeKind.Null, start: 0, end: 0, count: 0, next: 0 },
         }
     }
 
-    /// The static document view this value belongs to.
-    pub fn document(self: JsonRef) &StaticDocument { self.doc }
+    /// The document this value belongs to.
+    pub fn document(self: JsonRef) &Document { self.doc }
 
     /// The node positions `[from, to)` of this value's whole subtree (std.json.write).
     pub(package) fn span(self: JsonRef) (usize, usize) {
@@ -468,7 +417,7 @@ pub const JsonRef = struct {
         if i >= n.count { return None }
         var cur = self.id +% 1
         for k in 0..i {
-            let nn = self.doc.nodes_slice.get(cur) ?? return None
+            let nn = self.doc.nodes_view().get(cur) ?? return None
             cur = nn.next
         }
         Some(JsonRef { doc: self.doc, id: cur })
@@ -564,14 +513,14 @@ pub const JsonRef = struct {
 
 /// The elements of an array.
 pub const Items = struct {
-    doc: &StaticDocument,
+    doc: &Document,
     cur: usize,
     left: usize,
 
     /// The next element.
     pub fn next(self: &mut Self) ?JsonRef {
         if self.left == 0 { return None }
-        let n = self.doc.nodes_slice.get(self.cur) ?? return None
+        let n = self.doc.nodes_view().get(self.cur) ?? return None
         let r = JsonRef { doc: self.doc, id: self.cur }
         self.cur = n.next
         self.left -%= 1
@@ -581,7 +530,7 @@ pub const Items = struct {
 
 /// The members of an object.
 pub const Entries = struct {
-    doc: &StaticDocument,
+    doc: &Document,
     cur: usize,
     left: usize,
 
@@ -597,9 +546,9 @@ pub const Entries = struct {
     /// As `next`, with the key as bytes.
     pub fn next_bytes(self: &mut Self) ?([]u8, JsonRef) {
         if self.left == 0 { return None }
-        let kn = self.doc.nodes_slice.get(self.cur) ?? return None
+        let kn = self.doc.nodes_view().get(self.cur) ?? return None
         let vi = self.cur +% 1
-        let vn = self.doc.nodes_slice.get(vi) ?? return None
+        let vn = self.doc.nodes_view().get(vi) ?? return None
         let key = self.doc.text_of(*kn)
         let r = JsonRef { doc: self.doc, id: vi }
         self.cur = vn.next
@@ -984,7 +933,7 @@ pub fn parse_with(alloc: Allocator, text: []u8, opts: ParseOptions) ParseError!D
     var nodes = List(Node).init(alloc)
     var bytes = List(u8).init(alloc)
     match parse_into(text, opts, &mut nodes, &mut bytes) {
-        Ok(_) => Ok(Document.from_lists(alloc, nodes, bytes)),
+        Ok(_) => Ok(Document.from_lists(nodes, bytes)),
         Err(e) => {
             nodes.deinit()
             bytes.deinit()
@@ -1071,21 +1020,21 @@ pub fn parse(alloc: Allocator, text: []u8) ParseError!Document {
     parse_with(alloc, text, ParseOptions.default())
 }
 
-/// Parses `text` at compile time into a read-only `StaticDocument` whose
-/// nodes and bytes live in `.rodata`; invalid JSON is a compile error (`C0005`,
-/// naming the line and column).
-pub fn parse_static(comptime text: []u8) StaticDocument {
+/// Parses `text` at compile time into a `Document` whose nodes and bytes live
+/// in `.rodata`; invalid JSON is a compile error (`C0005`, naming the line and
+/// column).
+pub fn parse_const(comptime text: []u8) Document {
     comptime {
         match parse(heap.page(), text) {
-            Ok(d) => d.leak(),
+            Ok(d) => d.into_static(),
             Err(e) => {
                 let what = parse_error_kind(&e)
                 let msg = match e.line_col(text) {
                     Some((line, col)) => mtext.fmt(
-                        "json.parse_static: {} at line {}, col {}",
+                        "json.parse_const: {} at line {}, col {}",
                         (what, line, col),
                     ),
-                    None => mtext.fmt("json.parse_static: {}", (what,)),
+                    None => mtext.fmt("json.parse_const: {}", (what,)),
                 }
                 @compile_error(msg)
             },

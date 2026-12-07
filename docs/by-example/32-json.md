@@ -29,7 +29,7 @@ pub const ServerPatch = struct {
 }
 
 // Parse embedded or constant JSON at compile time into `.rodata` (no run-time parsing or allocation).
-const DEFAULT_CFG: json.StaticDocument = json.parse_static("{\"port\":25565}")
+const DEFAULT_CFG: json.Document = json.parse_const("{\"port\":25565}")
 
 // Writing has `WriteError.NestingTooDeep` and parsing has `ParseError.TooDeep`, different errors
 // with different payloads: name them in an enum and let `?` lift each one.
@@ -121,8 +121,8 @@ strict: error.UnknownField(std.json.NodeId { .. })
 - `json.decode` builds owned values, so strings are `String`, and the decoded struct is freed with `deinit`.
 - `doc.root().get("port")` returns `?JsonRef`; `as_u64`, `as_str`, `at(i)`, `items()` and `entries()` read it.
   A `JsonRef` borrows the document.
-- `json.parse_static(text)` parses JSON at compile time into a read-only `StaticDocument` in `.rodata` with no
-  run-time allocation or `deinit`, sharing the same `JsonRef` and `json.decode` API.
+- `json.parse_const(text)` parses JSON at compile time into a read-only `Document` in `.rodata` with no
+  run-time allocation or `deinit`, sharing the identical `Document`, `JsonRef`, `json.decode`, and `write.stringify` API.
 - Every failure is a value with the byte offset; parsing is strict RFC 8259.
 - A `??T` field keeps a merge patch's three states apart: key absent `None`, `null` `Some(None)`, a value
   `Some(Some(v))`; `std.db.orm` binds it into `SET col = $p.col ?? col`.
