@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -291,7 +292,7 @@ class Cases:
         locks = [os.path.join(gd, "packed-refs.lock"), os.path.join(gd, vcs.OWNERS_FILE + ".lock")]
         for lock in locks:
             open(lock, "w").close()
-            os.utime(lock, (0, 0))
+            os.utime(lock, (time.time() - 120, time.time() - 120))  # stale, but younger than LIVE_GIT_LOCK_SECONDS
         running, vcs._git_or_jj_running = vcs._git_or_jj_running, lambda: True
         self.addCleanup(setattr, vcs, "_git_or_jj_running", running)
         vcs.clear_stale_locks(self.main)
@@ -460,6 +461,35 @@ class Cases:
                              capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("names no commit" if self.MODE == "jj" else "invalid reference", bad.stdout + bad.stderr)
+
+    def main_state(self) -> tuple[str, str, str]:
+        """What `workspace-add` must not touch: the main checkout's git HEAD, current branch, and jj @."""
+        at = self.sh(self.main, "jj", "log", "--no-graph", "-r", "@", "-T", "commit_id") if self.MODE == "jj" else ""
+        return (self.sh(self.main, "git", "rev-parse", "HEAD"), vcs.branch(self.main), at)
+
+    def test_workspace_add_leaves_the_invoking_checkout_alone(self) -> None:
+        before = self.main_state()
+        path = os.path.join(self.tmp, "side")
+        base = f"{self.trunk}@origin" if self.MODE == "jj" else f"origin/{self.trunk}"
+        done = subprocess.run(["python3", VCS_PY, "-C", self.main, "workspace-add", path, "side", base],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.main_state(), before)
+        self.assertEqual(vcs.branch(path), "side")
+
+    def test_every_entry_point_clears_a_stale_lock_and_logs_it(self) -> None:
+        log = os.path.join(self.tmp, "stale-locks.log")
+        os.environ["CHARMI_STALE_LOCK_LOG"] = log
+        lock = os.path.join(vcs.git_dir(self.main), "packed-refs.lock")
+        for op in ("workspace-add", "workspace-remove", "snapshot"):
+            write(os.path.dirname(lock), "packed-refs.lock", "")
+            os.utime(lock, (1, 1))
+            subprocess.run(["python3", VCS_PY, "-C", self.main, op, *(["nonesuch"] if op == "workspace-remove" else
+                           [os.path.join(self.tmp, "w"), "w"] if op == "workspace-add" else [])],
+                           capture_output=True, text=True)
+            self.assertFalse(os.path.exists(lock), op)
+        with open(log, encoding="utf-8") as f:
+            self.assertEqual(f.read().count("packed-refs.lock"), 3)
 
     def test_a_dead_pid_owner_does_not_block(self) -> None:
         path = os.path.join(self.tmp, "owned")

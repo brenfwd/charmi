@@ -448,6 +448,7 @@ def workspace_add(path: str, branch_name: str, base: str = "", owner: str = "", 
                   intent: str = "") -> str:
     """`worktree_add` that records `owner` (default_owner()) for the checkout; refused while another LIVE owner holds
     it (two agents in one workspace overwrite each other's work).  Returns the owner."""
+    clear_stale_locks(cwd)
     owner = owner or default_owner()
     key = os.path.realpath(path)
     with _owners(cwd) as table:
@@ -501,6 +502,8 @@ def _workspace_dir(name: str, cwd: str) -> str:
 
 
 STALE_LOCK_SECONDS = 60
+LIVE_GIT_LOCK_SECONDS = 600  # a packed-refs.lock this old is stale even while some git/jj runs (it holds one for ms)
+STALE_LOCK_LOG = os.path.join(os.path.expanduser("~"), ".local", "share", "charmi-coord", "stale-locks.log")
 SNAPSHOT_TRIES = 5
 
 
@@ -524,32 +527,47 @@ def _git_or_jj_running() -> bool:
     return False
 
 
+def _remove_stale(path: str, mtime: float) -> None:
+    """Delete a stale lock and log it (UTC time, path, mtime, pid) to $CHARMI_STALE_LOCK_LOG or STALE_LOCK_LOG, to
+    correlate with whatever left it behind."""
+    try:
+        os.remove(path)
+    except OSError:
+        return
+    stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
+    log = os.environ.get("CHARMI_STALE_LOCK_LOG") or STALE_LOCK_LOG
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(f"{stamp(time.time())} removed {path} mtime {stamp(mtime)} by pid {os.getpid()}\n")
+
+
 def clear_stale_locks(cwd: str) -> None:
     """Remove the lock files a killed git or jj left behind (each one breaks every later jj op): the index.locks
     older than STALE_LOCK_SECONDS; packed-refs.lock (2026-12-07: an empty one kept reappearing in the main
-    checkout) when also no git or jj process is alive; the owner registry's lock when no one flocks it."""
+    checkout) when also no git or jj process is alive, or when older than LIVE_GIT_LOCK_SECONDS (on a busy host
+    some git always runs); the owner registry's lock when no one flocks it.  Every removal is logged."""
     try:
         gd = git_dir(cwd)
     except VcsError:  # no repository here: no locks
         return
     now = time.time()
-    def old(path: str) -> bool:
+    def age(path: str) -> float:
         with contextlib.suppress(OSError):
-            return now - os.path.getmtime(path) > STALE_LOCK_SECONDS
-        return False
+            return now - os.path.getmtime(path)
+        return 0.0
     for lock in _index_locks(cwd):
-        if old(lock):
-            with contextlib.suppress(OSError):
-                os.remove(lock)
+        if age(lock) > STALE_LOCK_SECONDS:
+            _remove_stale(lock, now - age(lock))
     packed = os.path.join(gd, "packed-refs.lock")
-    if old(packed) and not _git_or_jj_running():
-        with contextlib.suppress(OSError):
-            os.remove(packed)
+    packed_age = age(packed)
+    if packed_age > STALE_LOCK_SECONDS and (packed_age > LIVE_GIT_LOCK_SECONDS or not _git_or_jj_running()):
+        _remove_stale(packed, now - packed_age)
     owners = os.path.join(gd, OWNERS_FILE + ".lock")
-    if old(owners):
+    if age(owners) > STALE_LOCK_SECONDS:
         with contextlib.suppress(OSError), open(owners, "a", encoding="utf-8") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # OSError while an _owners() holds it
-            os.remove(owners)
+            _remove_stale(owners, now - age(owners))
 
 
 def snapshot(cwd: str = ".") -> None:
@@ -579,6 +597,7 @@ def workspace_remove(name: str, cwd: str = ".", force: bool = False) -> str:
     then REFUSES while it holds non-empty changes not reachable from a remote bookmark (printing the diff stats
     against the parent and the trunk, and how to push).  git: refused when dirty or with unpushed commits.
     `force` skips the checks."""
+    clear_stale_locks(cwd)
     main = main_checkout(cwd)
     path = _workspace_dir(name, cwd)
     if name == "default" or os.path.realpath(path) == os.path.realpath(main):
@@ -793,6 +812,7 @@ OPS = {  # CLI: op -> (function, number of positional args it takes at least, pr
     "fast-forward": fast_forward, "resolve": resolve, "conflicts": conflicts, "undo": undo, "op-log": op_log,
     "rebase": rebase, "workspace-remove": workspace_remove, "workspace-owner": workspace_owner, "workspace-path": workspace_path, "blocking-changes": blocking_changes,
     "checkout-trunk": checkout_trunk,
+    "snapshot": snapshot,
 }
 USAGE = """usage: vcs.py [-C DIR] OP [ARGS]
   kind | root | main | git-dir | head | branch        detected VCS, checkout top, main checkout, shared .git, ...
@@ -806,6 +826,7 @@ USAGE = """usage: vcs.py [-C DIR] OP [ARGS]
   workspace-owner PATH                                the live owner of a checkout
   workspace-remove NAME [--force]                     snapshot, refuse unpushed work, forget and delete
   merge BASE OTHER MSG [BRANCH] | fast-forward TO | rebase SOURCE ONTO
+  snapshot                                            jj: snapshot the working copy, clearing stale locks first
   conflicts [REVSET] | undo | op-log | workspace-path NAME   recovery and jj conflict reports
   git ARGS...                                         git plumbing (see the module doc)"""
 
@@ -818,6 +839,7 @@ def cli(argv: list[str]) -> int:
         print(USAGE)
         return 0 if argv else 2
     op, args = argv[0], argv[1:]
+    clear_stale_locks(cwd)  # every entry point: a stale lock would fail the op below
     try:
         if op == "git":
             done = git(cwd, *args)
@@ -872,7 +894,7 @@ def cli(argv: list[str]) -> int:
     if isinstance(result, bool):
         return 0 if result else 1
     if result is None:
-        return 0 if op == "git-worktree-remove" else 1
+        return 0 if op in ("git-worktree-remove", "snapshot") else 1
     if isinstance(result, list):
         result = "\n".join(result)
     if result != "":
