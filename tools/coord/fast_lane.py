@@ -248,7 +248,7 @@ def prepare(worktree: str, steps, entry, tip: str, lane_path: str) -> tuple[str,
             return "CONFLICT", f"reapplying its reverted work (git revert {entry.revert[:9]}) on {qr.ORIGIN_TRUNK}"
     _, _, skipped = qr.merge_queue.merge_lanes(worktree, qr.ORIGIN_TRUNK, [side])
     if skipped:
-        return "CONFLICT", f"with {qr.ORIGIN_TRUNK}: {', '.join(skipped[0][1])[:300]}"
+        return "CONFLICT", f"with {qr.ORIGIN_TRUNK}: {', '.join(skipped[0][1])[:300]}{qr.resolve_task(entry.lane)}"
     merge = qr.rev(worktree, "HEAD")
     changed = git(worktree, "diff", "--name-only", qr.ORIGIN_TRUNK, "HEAD").stdout.split()
     ok, out = steps.fix_drift(changed)

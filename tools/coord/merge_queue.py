@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -151,10 +152,154 @@ def probe_conflicts(root: str, lane_ref: str, base_ref: str, others: dict[str, s
     return found
 
 
+def _is_jj(root: str) -> bool:
+    """The runner's checkouts are colocated jj repos (2026-12-07 jj cut-over): their batches are built with jj."""
+    return os.path.isdir(os.path.join(root, ".jj"))
+
+
+def _jj(root: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    done = subprocess.run(["jj", "-R", root, "--no-pager", "--color=never", *args], cwd=root, capture_output=True,
+                          text=True, check=False)
+    if check and done.returncode != 0:
+        raise RuntimeError(f"jj {' '.join(args[:3])}: {done.stderr.strip()}")
+    return done
+
+
+def _jj_field(root: str, rev: str, template: str) -> str:
+    return _jj(root, "log", "--no-graph", "-r", rev, "-T", template).stdout.strip()
+
+
+def _jj_conflicts(root: str, change: str) -> list[str]:
+    """The conflicted paths of `change` (`jj resolve --list`; its rows are `PATH    N-sided conflict`)."""
+    done = _jj(root, "resolve", "--list", "-r", change, check=False)
+    return [re.split(r"\s{2,}", row.strip())[0] for row in done.stdout.splitlines() if row.strip()]
+
+
+def _show(root: str, rev: str, path: str) -> str | None:
+    got = _git(root, "show", f"{rev}:{path}", check=False)
+    return got.stdout if got.returncode == 0 else None
+
+
+def _union(base: str, ours: str, theirs: str) -> str:
+    """Both sides' lines, each once (`git merge-file --union`): the append-only logs."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="mq-union-") as d:
+        names = []
+        for name, text in (("ours", ours), ("base", base), ("theirs", theirs)):
+            names.append(os.path.join(d, name))
+            with open(names[-1], "w", encoding="utf-8") as f:
+                f.write(text)
+        return subprocess.run(["git", "merge-file", "-p", "--union", *names], capture_output=True, text=True,
+                              check=False).stdout
+
+
+def _jj_settle(root: str, change: str, ours: str, theirs: str) -> list[str]:
+    """Resolve the generated-file conflicts of the merge `change` (parents `ours`, `theirs`) the way
+    `_resolve_merge_conflicts` does for git: generated files and unassigned decisions take ours, the ratchet and
+    style baselines go through merge_drivers, the append-only logs are a union.  The paths left for a human."""
+    paths = _jj_conflicts(root, change)
+    if not paths:
+        return []
+    base = _git(root, "merge-base", ours, theirs).stdout.strip()
+    texts: dict[str, str] = {}
+    bad: list[str] = []
+    for path in paths:
+        if path == "docs/llm.md" and _show(root, base, path) is None or _is_generated(path) \
+                or path.startswith(UNASSIGNED_PREFIX):
+            side = base if path == "docs/llm.md" else ours  # absent on that side: the file is deleted
+            _jj(root, "restore", "--from", side, "--into", change, "--", f'root-file:"{path}"')
+            continue
+        sides = [_show(root, r, path) for r in (base, ours, theirs)]
+        if path in DRIVEN_FILES and sides[1] is not None and sides[2] is not None:
+            try:
+                texts[path] = merge_drivers.merge_text(DRIVEN_FILES[path], sides[0] or "", sides[1], sides[2])
+                continue
+            except ValueError:
+                pass
+        if path in APPEND_LOG_FILES and sides[1] is not None and sides[2] is not None:
+            texts[path] = _union(sides[0] or "", sides[1], sides[2])
+            continue
+        bad.append(path)
+    if bad:
+        return bad
+    if texts:  # file contents: written into the merge's own working copy, which jj then snapshots
+        _jj(root, "edit", change)
+        for path, text in texts.items():
+            with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+                f.write(text)
+        _jj(root, "status")
+    return _jj_conflicts(root, change)
+
+
+def jj_merge(root: str, base: str, other: str, message: str) -> tuple[str, str, list[str], bool]:
+    """One merge change of `other` into `base` (shas), made with `jj new --no-edit BASE OTHER` and its generated
+    files settled.  `(commit, change id, files left conflicted, whether it conflicted at all)`; a conflicted
+    change is left for the caller."""
+    # a commit the runner made with git (a revert, a reapplied side) is in no ref jj imported: pin both first
+    for name, sha in (("queue-jj-base", base), ("queue-jj-side", other)):
+        _git(root, "update-ref", f"refs/heads/{name}", sha)
+    _jj(root, "git", "import", "--quiet")
+    out = _jj(root, "new", "--no-edit", base, other, "-m", message).stderr
+    made = re.search(r"Created new commit (\w+)", out)
+    if not made:
+        raise RuntimeError(f"jj new made no commit: {out.strip()}")
+    change = made.group(1)
+    clashed = bool(_jj_conflicts(root, change))
+    bad = _jj_settle(root, change, base, other) if clashed else []
+    return _jj_field(root, change, "commit_id"), _jj_field(root, change, "change_id"), bad, clashed
+
+
+def jj_checkout(root: str, commit: str) -> None:
+    """The checkout's working copy becomes an empty change on `commit` (git HEAD there)."""
+    _jj(root, "new", commit)
+
+
+def jj_abandon(root: str, change: str) -> None:
+    _jj(root, "abandon", "--quiet", "-r", change)
+
+
+def _jj_merge_lanes(root: str, base_sha: str, lanes: list[str]) -> tuple[bool, list[str], list[tuple[str, list[str]]]]:
+    """merge_lanes in a colocated jj checkout: one `jj new TIP LANE` merge change per lane (first parent the
+    batch so far, so the first-parent bisect still names a lane); a lane whose merge keeps a conflict outside the
+    generated files is abandoned and skipped.  The checkout ends on the last merge (git HEAD there too)."""
+    _git(root, "reset", "-q", "--hard", base_sha)  # an interrupted git op of before must not be snapshotted
+    _jj(root, "new", base_sha)
+    # earlier batches' merges are garbage: nothing names them but the runner, and origin/integ keeps the pushed one
+    _jj(root, "abandon", "--quiet", "-r", "mutable() ~ ::(@ | remote_bookmarks())", check=False)
+    tip = base_sha
+    merged: list[str] = []
+    skipped: list[tuple[str, list[str]]] = []
+    for lane in lanes:
+        found = _git(root, "rev-parse", "--verify", "-q", f"{lane}^{{commit}}", check=False)
+        if found.returncode != 0:
+            skipped.append((lane, ["unknown revision"]))
+            continue
+        lane_sha = found.stdout.strip()
+        scratch = [p for p in _git(root, "ls-tree", "-r", "--name-only", lane_sha, "--", "scratch").stdout.splitlines() if p]
+        if scratch:
+            skipped.append((lane, [f"tracked scratch file: {scratch[0]}"]))
+            continue
+        if _git(root, "merge-base", "--is-ancestor", lane_sha, tip, check=False).returncode == 0:
+            continue
+        commit, change, bad, _ = jj_merge(root, tip, lane_sha, f"Merge {lane}")
+        if bad:
+            jj_abandon(root, change)
+            skipped.append((lane, bad))
+            continue
+        tip = commit
+        merged.append(lane)
+    jj_checkout(root, tip)  # an empty change on the batch: git HEAD is its last merge, as after the git merges
+    contained = [(lane, why) for lane, why in skipped if _is_merged(root, lane)]
+    merged += [lane for lane, _ in contained]
+    return True, merged, [entry for entry in skipped if entry not in contained]
+
+
 def merge_lanes(root: str, base_ref: str, lanes: list[str]) -> tuple[bool, list[str], list[tuple[str, list[str]]]]:
     """Reset worktree to ``base_ref`` and `--no-ff` merge each lane that merges without code conflicts.
     Returns `(ok, merged_lanes, skipped_with_reasons)`."""
     base_sha = _git(root, "rev-parse", "--verify", f"{base_ref}^{{commit}}").stdout.strip()
+    if _is_jj(root):
+        return _jj_merge_lanes(root, base_sha, lanes)
     _git(root, "reset", "--hard", base_sha)
     merged: list[str] = []
     skipped: list[tuple[str, list[str]]] = []
