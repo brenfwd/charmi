@@ -40,6 +40,7 @@
 // Fiber-safety: a socket's frames are written only by its own fiber; a broadcast appends to each member's queue
 // under the rooms' lock and rings the member's one-slot bell, which its `recv` waits on beside the socket.
 
+import auth
 import session.SessionWatch
 import std.collections.List
 import std.fiber
@@ -554,14 +555,15 @@ pub fn is_socket_type(comptime T: type) bool { has_decl(T, "IS_WEB_SOCKET") }
 
 fn check_handler(comptime H: type) void {
     const fits = H.kind_of == .Fn and
-        (H.params.fields.len == 2 or H.params.fields.len == 3) and
+        H.params.fields.len >= 2 and
+        H.params.fields.len <= 4 and
         H.params.fields[H.params.fields.len - 1].ty.kind_of == .Ref and
         has_decl(socket_of(H), "IS_WEB_SOCKET")
     comptime if not fits {
         comptime @compile_error_at(
             @caller_span(),
             "web: a socket route's handler takes the upgrade request and the socket",
-            "`fn play(req: &http.Request, ws: &mut web.Socket(In, Out)) !void`, or with the server's state first: `fn play(app: &App, req: &http.Request, ws: &mut web.Socket(In, Out)) !void`",
+            "`fn play(req: &http.Request, ws: &mut web.Socket(In, Out)) !void`, or with the server's state first: `fn play(app: &App, req: &http.Request, ws: &mut web.Socket(In, Out)) !void`, or with the principal after it: `fn play(app: &App, who: &web.Principal, req: &http.Request, ws: &mut web.Socket(In, Out)) !void`",
         )
     }
 }
@@ -569,9 +571,34 @@ fn check_handler(comptime H: type) void {
 /// The handler type of a socket route (`socket`'s).
 pub fn SocketRoute(comptime H: type, comptime handler: H, comptime opts: SocketOptions) type {
     return struct {
+        // A handler that takes the principal (four parameters) speaks for its route: it needs one (web.auth).
+        pub const REQUIREMENT: []u8 = if H.params.fields.len == 4 { "authenticated" } else { "" }
+
         pub fn serve(
             comptime S: type,
             state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) http.HttpError!void {
+            const n = H.params.fields.len
+            comptime if n == 4 {
+                // Who it is, before the upgrade: a refusal is a plain 401, and the principal lives as long as the
+                // connection.
+                let who = auth.identify_in(S, state, req) ?? return Err(http.HttpError.Unauthorized)
+                let p = who.principal()
+                let r = Self.upgrade_and_run(S, state, &p, req, res)
+                who.deinit()
+                return r
+            }
+            Self.upgrade_and_run(S, state, &auth.NOBODY, req, res)
+        }
+
+        const Self = @This()
+
+        fn upgrade_and_run(
+            comptime S: type,
+            state: &S,
+            who: &auth.Principal,
             req: &http.Request,
             res: &mut http.Response,
         ) http.HttpError!void {
@@ -615,8 +642,10 @@ pub fn SocketRoute(comptime H: type, comptime handler: H, comptime opts: SocketO
             const n = H.params.fields.len
             let r = comptime if n == 2 {
                 handler(req, &mut sock)
-            } else {
+            } else if n == 3 {
                 handler(state, req, &mut sock)
+            } else {
+                handler(state, who, req, &mut sock)
             }
             sock.close(if r.is_err() { 1011 } else { ws.CLOSE_NORMAL })
             sock.deinit()

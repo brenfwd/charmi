@@ -183,6 +183,10 @@ The manifest follows the W3C fields: `.id(..)`, `.scope(..)`, `.lang(..)`, `.dir
 
 ### Authentication: Tailscale, signed sessions and OIDC
 
+One mechanism ties these together (auth.md): `auth: web.Auth.chain(&[.Tailscale, .Session, .Bearer, .Localhost])`
+in the server's state, `web.secure(ROUTES)` to deny by default, and handlers that take `who: &web.Principal`.  The
+pieces below are what the providers use.
+
 * **Tailscale (`web.tailscale_user`, `web.tailscale_login`).** Behind `tailscale serve`, `web.tailscale_user(req)`
   returns `?web.TailscaleUser { login, name, pic }` from `Tailscale-User-Login`, `Tailscale-User-Name`, and
   `Tailscale-User-Profile-Pic` only when `req.peer()` is a loopback address.

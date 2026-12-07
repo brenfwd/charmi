@@ -1,0 +1,289 @@
+// End-to-end tests of web.auth: a real server on 127.0.0.1 and raw HTTP/1.1 clients on the same scheduler.  Each
+// provider (bearer token, session cookie, localhost, a fixed test principal), deny by default, `public`, `require`
+// with a `Need` and with a predicate, a handler that takes the principal, a WebSocket that takes it, and the route
+// table.
+
+import auth
+import auth.ApiToken
+import auth.Auth
+import auth.Principal
+import auth.Provider
+import session.SessionCookie
+import session.User
+import sockets
+import sockets.Socket
+import std.collections.List
+import std.env.Env
+import std.fiber
+import std.fiber.Scheduler
+import std.http
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.sync.Channel
+import std.testing
+import std.time
+
+const STACK: usize = 262144
+
+// The longest summary a test reads back.
+const SUMMARY_MAX: usize = 512
+
+const App = struct { pub auth: Auth }
+
+const Note = struct { pub n: i64 }
+
+fn health(req: &http.Request, res: &mut http.Response) !void {
+    res.text("ok")?
+    Ok()
+}
+
+fn plain(req: &http.Request, res: &mut http.Response) !void {
+    res.text("plain")?
+    Ok()
+}
+
+// A handler that takes the principal: never called without one.
+fn me(app: &App, who: &Principal, req: &http.Request, res: &mut http.Response) !void {
+    res.text(who.id)?
+    Ok()
+}
+
+fn is_ada(p: &Principal) bool { p.id == "ada" }
+
+// A socket that knows who opened it: sends the length of its principal's id, then closes.
+fn hello(app: &App, who: &Principal, req: &http.Request, ws: &mut Socket(Note, Note)) !void {
+    ws.send(&Note { n: who.id.len.truncate(i64) })?
+    Ok()
+}
+
+const ROUTES = auth.secure(
+    (
+        auth.public(http.get("/healthz", health)),
+        auth.get("/me", me),
+        http.get("/plain", plain),
+        auth.require(auth.OPERATOR, http.get("/statusz", plain)),
+        auth.require(is_ada, http.get("/ada", plain)),
+        auth.require(
+            auth.via("token"),
+            auth.require(auth.any_of(&["ci"]), http.post("/deploy", plain)),
+        ),
+        sockets.socket("/ws", hello),
+    ),
+)
+
+const TOKENS = [
+    ApiToken { token: "ci-secret-0123456789", id: "ci" },
+    ApiToken { token: "ops-secret-0123456789", id: "ops" },
+]
+
+test "the route table shows what each route requires" {
+    testing.expect_eq(
+        []u8,
+        "GET /healthz  public\nGET /me  authenticated\nGET /plain  authenticated\nGET /statusz  operator\nGET /ada  check\nPOST /deploy  via(token) & any_of(ci)\nGET /ws  authenticated\n",
+        auth.route_table(ROUTES),
+    )?
+    testing.expect_eq([]u8, "GET /plain  none\n", auth.route_table(http.get("/plain", plain)))?
+}
+
+// Sends `head`, reads to the end, and appends `<status>` (and `:<body>` when there is one) and a space to `out`.
+fn exchange(env: &Env, addr: SocketAddr, head: []u8, out: &mut List(u8)) !void {
+    defer var conn = fiber.connect(env.net(), addr)?
+    conn.write_all(head)?
+    defer var got = List(u8).init(env.allocator())
+    var buf: [512]u8 = [0u8] ** 512
+    loop {
+        let n = conn.read(&mut buf)?
+        if n == 0 { break }
+        let all: []u8 = &buf
+        got.extend_from_slice(all.slice(0, n) ?? "")?
+        if complete(got.as_slice()) { break }
+    }
+    let text = got.as_slice()
+    out.extend_from_slice(text.slice(9, 12) ?? "???")?
+    if mem.index_of_slice(u8, text, "\r\n\r\n") is Some(end) {
+        let body = text.slice(end +% 4, text.len) ?? ""
+        if body.len > 0 and body.len < 40 {
+            out.push(b':')?
+            out.extend_from_slice(body)?
+        }
+    }
+    out.push(b' ')?
+}
+
+// Whether `text` is a whole answer: a body as long as its Content-Length, or after a 101 the first frame's JSON.
+// (A refused upgrade keeps its connection open, so the client cannot wait for the end.)
+fn complete(text: []u8) bool {
+    let end = mem.index_of_slice(u8, text, "\r\n\r\n") ?? return false
+    let body = text.slice(end +% 4, text.len) ?? ""
+    if mem.starts_with(u8, text, "HTTP/1.1 101") { return mem.index_of(body, b'}') is Some(_) }
+    let at = mem.index_of_slice(u8, text, "Content-Length: ") ?? return false
+    var len: usize = 0
+    var i = at +% 16
+    while i < end {
+        let c = *(text.get(i) ?? &0u8)
+        if c < b'0' or c > b'9' { break }
+        len = len *% 10 +% (c -% b'0') as usize
+        i +%= 1
+    }
+    body.len >= len
+}
+
+// Runs the server with `app` and `client` beside it on one scheduler; the client's summary, once the server stopped.
+fn with_server(env: &Env, app: &App, comptime F: type, client: F) !F.result {
+    defer var stops = Channel(Signal).init(env.allocator(), 1)?
+    let (stop, rx) = stops.split()
+    defer var rx = rx
+    defer var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
+    let addr = srv.local_addr()?
+    defer let sched = Scheduler.init(env.allocator(), env.clock())?
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, app, &mut rx| () {
+        srv.run(app, ROUTES, &mut rx)
+    })
+    let steps = sched.spawn_or_defer(STACK, fn |client, addr, stop| () F.result {
+        var c = client
+        let r = c(addr)
+        _ = stop.try_send(Signal.Terminate)
+        r
+    })
+    let r = steps.join()
+    server.join()
+    Ok(r)
+}
+
+// Each request of `reqs` (`<method> <path>|<extra header lines>`), summarized in order.
+fn run_all(env: &Env, addr: SocketAddr, reqs: [][]u8, out: &mut List(u8)) !void {
+    for r in reqs {
+        defer var head = List(u8).init(env.allocator())
+        let bar = mem.index_of(r, b'|') ?? r.len
+        head.extend_from_slice(r.slice(0, bar) ?? "")?
+        head.extend_from_slice(" HTTP/1.1\r\nHost: localhost\r\n")?
+        let extra = r.slice(bar +% 1, r.len) ?? ""
+        if mem.index_of_slice(u8, extra, "Connection:") is None {
+            head.extend_from_slice("Connection: close\r\n")?
+        }
+        head.extend_from_slice(extra)?
+        head.extend_from_slice("\r\n")?
+        exchange(env, addr, head.as_slice(), out)?
+    }
+}
+
+// Each request of `reqs` against a server with `app`, summarized into `out`.
+fn summary(env: &Env, app: &App, reqs: [][]u8, out: &mut List(u8)) !void {
+    // A fiber's result holds no reference: the summary comes back as bytes in an array.
+    let (bytes, len) = with_server(env, app, fn |env, reqs| (addr: SocketAddr) (
+        [SUMMARY_MAX]u8,
+        usize,
+    ) {
+        var mine = List(u8).init(env.allocator())
+        if run_all(env, addr, reqs, &mut mine).is_err() { _ = mine.extend_from_slice("ERR") }
+        var arr: [SUMMARY_MAX]u8 = [0u8] ** SUMMARY_MAX
+        let n = if mine.len() < SUMMARY_MAX { mine.len() } else { SUMMARY_MAX }
+        for i in 0usize..n { arr[i] = *(mine.as_slice().get(i) ?? &0u8) }
+        mine.deinit()
+        (arr, n)
+    })?
+    let all: []u8 = &bytes
+    out.extend_from_slice(all.slice(0, len) ?? "")?
+    Ok()
+}
+
+test "bearer tokens: deny by default, public routes, requirements, the principal in the handler" (
+    env: Env,
+) {
+    defer env.finish()
+    let app = App { auth: Auth.chain(&[Provider.Bearer]).tokens(&TOKENS).operators(&["ops"]) }
+    defer var got_list = List(u8).init(env.allocator())
+    summary(
+        &env,
+        &app,
+        &[
+            "GET /healthz",
+            "GET /plain",
+            "GET /plain|Authorization: Bearer ci-secret-0123456789\r\n",
+            "GET /plain|Authorization: Bearer wrong\r\n",
+            "GET /me|Authorization: Bearer ci-secret-0123456789\r\n",
+            "GET /statusz|Authorization: Bearer ci-secret-0123456789\r\n",
+            "GET /statusz|Authorization: Bearer ops-secret-0123456789\r\n",
+            "GET /ada|Authorization: Bearer ci-secret-0123456789\r\n",
+            "POST /deploy|Authorization: Bearer ci-secret-0123456789\r\nContent-Length: 0\r\n",
+            "POST /deploy|Authorization: Bearer ops-secret-0123456789\r\nContent-Length: 0\r\n",
+        ],
+        &mut got_list,
+    )?
+    let got = got_list.as_slice()
+    testing.expect_eq(
+        []u8,
+        "200:ok 401:unauthorized\n 200:plain 401:unauthorized\n 200:ci 403:forbidden\n 200:plain 403:forbidden\n 200:plain 403:forbidden\n ",
+        got,
+    )?
+}
+
+test "localhost is an operator only when the request was not relayed by a proxy" (env: Env) {
+    defer env.finish()
+    let app = App { auth: Auth.chain(&[Provider.Localhost]) }
+    defer var got_list = List(u8).init(env.allocator())
+    summary(
+        &env,
+        &app,
+        &["GET /statusz", "GET /me", "GET /statusz|X-Forwarded-For: 203.0.113.9\r\n"],
+        &mut got_list,
+    )?
+    let got = got_list.as_slice()
+    testing.expect_eq([]u8, "200:plain 200:localhost 401:unauthorized\n ", got)?
+}
+
+test "as_principal: a test calls protected routes as a fixed principal" (env: Env) {
+    defer env.finish()
+    let app = App { auth: auth.as_principal(Principal { id: "ada", provider: "test" }) }
+    defer var got_list = List(u8).init(env.allocator())
+    summary(&env, &app, &["GET /me", "GET /ada", "GET /statusz"], &mut got_list)?
+    let got = got_list.as_slice()
+    testing.expect_eq([]u8, "200:ada 200:plain 403:forbidden\n ", got)?
+}
+
+test "the session cookie names its user; a forged one is nobody" (env: Env) {
+    defer env.finish()
+    let alloc = env.allocator()
+    defer let cookie = SessionCookie.init(alloc, "0123456789abcdef0123456789abcdef")?
+    let clock = env.clock()
+    defer let token = cookie.issue_token(alloc, User { email: "bob@example.com" }, clock.wall())?
+    let app = App {
+        auth: Auth
+            .chain(&[Provider.Session, Provider.Bearer])
+            .sessions(&cookie, clock)
+            .tokens(&TOKENS)
+    }
+    defer var with_cookie = List(u8).init(alloc)
+    with_cookie.extend_from_slice("GET /me|Cookie: session=")?
+    with_cookie.extend_from_slice(token.as_bytes())?
+    with_cookie.extend_from_slice("\r\n")?
+    let reqs = [
+        with_cookie.as_slice(),
+        "GET /me|Cookie: session=forged.value\r\n",
+        "GET /me|Authorization: Bearer ci-secret-0123456789\r\n",
+    ]
+    defer var got_list = List(u8).init(alloc)
+    summary(&env, &app, &reqs, &mut got_list)?
+    let got = got_list.as_slice()
+    testing.expect_eq([]u8, "200:bob@example.com 401:unauthorized\n 200:ci ", got)?
+}
+
+test "a WebSocket handler that takes the principal: 401 before the upgrade without one" (env: Env) {
+    defer env.finish()
+    let app = App { auth: Auth.chain(&[Provider.Bearer]).tokens(&TOKENS) }
+    defer var got_list = List(u8).init(env.allocator())
+    summary(
+        &env,
+        &app,
+        &[
+            "GET /ws|Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "GET /ws|Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer ci-secret-0123456789\r\n",
+        ],
+        &mut got_list,
+    )?
+    let got = got_list.as_slice()
+    // The second is upgraded (101) and its first frame is `{"n":2}`: the handler got principal `ci`.
+    testing.expect(mem.starts_with(u8, got, "401:Unauthorized\n 101"))?
+    testing.expect(mem.index_of_slice(u8, got, "{\"n\":2}").is_some())?
+}
