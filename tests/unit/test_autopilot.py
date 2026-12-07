@@ -254,6 +254,39 @@ class PassTests(unittest.TestCase):
         with open(self.env.waves_file) as f:
             self.assertTrue(f.read().startswith("2026-11-30T05:00:00Z INSTALLED x"))
 
+    def test_the_install_holds_the_lock_and_builds_o2_once(self):
+        import fcntl
+        held = []
+
+        def run(cmd, cwd, timeout, stdin=""):
+            if "publish_o2.sh" in " ".join(cmd):
+                with open(os.path.join(self.env.coord_home, "autopilot.lock"), "w") as other:
+                    try:
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        held.append(True)  # the install pass is the one holding it
+            return self.world.run(cmd, cwd, timeout, stdin)
+        self.env.run = run
+        self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
+        self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
+        self.world.when("try run", 0, "smoke ok\n")
+        self.env.save_state({"installed": "a" * 40})
+        ap.run_passes(self.env, ["install"])
+        self.assertEqual(held, [True])
+        self.assertEqual(sum("publish_o2.sh" in " ".join(c) for c, _ in self.world.calls), 1)
+        self.assertEqual(self.env.load_state()["installed"], self.trunk)
+
+    def test_wrappers_exec_the_checkout_tool_instead_of_copying_it(self):
+        bin_dir = os.path.join(self.tmp.name, "bin")
+        os.makedirs(bin_dir)
+        stale = os.path.join(bin_dir, "charmi-master-ci")
+        with open(stale, "w") as f:
+            f.write("#!/bin/sh\n# an old copy\n")
+        ap.install_wrapper(bin_dir, "charmi-master-ci", "/co/tools/master_ci.sh")
+        with open(stale) as f:
+            self.assertEqual(f.read(), '#!/bin/sh\nexec sh "/co/tools/master_ci.sh" "$@"\n')
+        self.assertTrue(os.access(stale, os.X_OK))
+
     def test_second_run_is_refused_by_the_lock(self):
         import fcntl
         with open(os.path.join(self.env.coord_home, "autopilot.lock"), "w") as held:

@@ -549,11 +549,15 @@ def resolve_task(base: str, other: str, message: str, cwd: str = ".", fetch: tup
     return made.group(1) if done.returncode == 0 and made else ""
 
 
-def fast_forward(to: str, cwd: str = ".") -> bool:
+def fast_forward(to: str, cwd: str = ".", branch_name: str = "") -> bool:
     """Move the checkout (and its branch) forward to `to`; False when that is not a fast-forward or the checkout
     has uncommitted tracked changes.  jj: the bookmark moves; an empty `@` starts afresh on `to`, a working-copy
-    change with content is rebased onto `to` (no clean tree needed, no stash)."""
+    change with content is rebased onto `to` (no clean tree needed, no stash).  `branch_name`: the branch to move
+    and check out when the checkout is detached (git) or sits on no bookmark (jj); `to` must descend from HEAD."""
     if kind(cwd) == "git":
+        if branch_name and not branch(cwd):
+            ahead = git(cwd, "merge-base", "--is-ancestor", "HEAD", to).returncode == 0
+            return ahead and git(cwd, "checkout", "-q", "-B", branch_name, to).returncode == 0
         return git(cwd, "merge", "-q", "--ff-only", to).returncode == 0
     _jj(cwd, "git", "import", "--quiet", check=False)  # a plain `git fetch` moved refs jj has not seen yet
     target = rev(to, cwd)
@@ -561,7 +565,7 @@ def fast_forward(to: str, cwd: str = ".") -> bool:
         return True  # already there, as `git merge --ff-only`
     if not target or not is_ancestor("HEAD", target, cwd):
         return False
-    on = branch(cwd)
+    on = branch(cwd) or branch_name
     if on:
         _jj(cwd, "bookmark", "set", "--quiet", on, "-r", target, read_only=True)
     if status(cwd):
