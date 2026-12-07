@@ -61,10 +61,11 @@ VENDORED_FILES = ("awslc.charmi", "sqlite3.charmi")
 # The header each function belongs to, for grouping the missing ones.
 HEADERS = {
     "string.h": "memcpy memmove memset memcmp bcmp strlen",
-    "math.h": ("acos acosf asin asinf atan atan2 atan2f atanf cbrt cbrtf ceil ceilf cos cosf cosh coshf exp exp2 "
-               "exp2f expf expm1 expm1f floor floorf fma fmaf fmod fmodf hypot hypotf log log10 log10f log1p "
-               "log1pf log2 log2f logf nearbyint nearbyintf pow powf rint rintf round roundeven roundevenf "
-               "roundf sin sinf sinh sinhf tan tanf tanh tanhf trunc truncf"),
+    "math.h": ("acos acosf acoshf asin asinf asinhf atan atan2 atan2f atanf atanhf cbrt cbrtf ceil ceilf cos cosf "
+               "cosh coshf exp exp2 exp2f expf expm1 expm1f floor floorf fma fmaf fmod fmodf hypot hypotf ldexp "
+               "ldexpf log log10 log10f log1p log1pf log2 log2f logf nearbyint nearbyintf pow powf remainder "
+               "remainderf rint rintf round roundeven roundevenf roundf sin sinf sinh sinhf tan tanf tanh tanhf "
+               "trunc truncf"),
     "pthread.h": ("pthread_attr_destroy pthread_attr_init pthread_attr_setstack "
                   "pthread_create pthread_join pthread_mutex_init pthread_mutex_lock "
                   "pthread_mutex_unlock pthread_condattr_init pthread_condattr_setclock pthread_condattr_destroy "

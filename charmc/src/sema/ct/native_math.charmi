@@ -1,0 +1,263 @@
+// sema.ct.native_math: comptime dispatch for std.math.float's libm-backed
+// functions.
+//
+// Each entry calls the exact same std.math.float function compiled into charmc
+// (backed by LLVM-libc's correctly rounded or IEEE-exact libm), so compile-time
+// and run-time results are bit-identical with no opt-in and no visible
+// annotation.
+
+import diagnostics.Abort
+import diagnostics.Span
+import sema.ct.eval.Cx
+import sema.ct.eval.WORK_CELLS
+import sema.ct.eval.abort
+import sema.ct.eval.charge
+import sema.ct.value.Value
+import std.math.float
+import std.mem
+import support.fbits
+
+pub const MATH_NONE: u8 = 0
+
+// Unary f64 (1..17)
+const M_EXP: u8 = 1
+const M_EXP2: u8 = 2
+const M_EXPM1: u8 = 3
+const M_LN: u8 = 4
+const M_LN1P: u8 = 5
+const M_LOG2: u8 = 6
+const M_LOG10: u8 = 7
+const M_CBRT: u8 = 8
+const M_SIN: u8 = 9
+const M_COS: u8 = 10
+const M_TAN: u8 = 11
+const M_ASIN: u8 = 12
+const M_ACOS: u8 = 13
+const M_ATAN: u8 = 14
+const M_SINH: u8 = 15
+const M_COSH: u8 = 16
+const M_TANH: u8 = 17
+
+// Unary f32 (18..37)
+const M_EXP_F32: u8 = 18
+const M_EXP2_F32: u8 = 19
+const M_EXPM1_F32: u8 = 20
+const M_LN_F32: u8 = 21
+const M_LN1P_F32: u8 = 22
+const M_LOG2_F32: u8 = 23
+const M_LOG10_F32: u8 = 24
+const M_CBRT_F32: u8 = 25
+const M_SIN_F32: u8 = 26
+const M_COS_F32: u8 = 27
+const M_TAN_F32: u8 = 28
+const M_ASIN_F32: u8 = 29
+const M_ACOS_F32: u8 = 30
+const M_ATAN_F32: u8 = 31
+const M_SINH_F32: u8 = 32
+const M_COSH_F32: u8 = 33
+const M_TANH_F32: u8 = 34
+const M_ASINH_F32: u8 = 35
+const M_ACOSH_F32: u8 = 36
+const M_ATANH_F32: u8 = 37
+
+// Binary f64 (38..42)
+const M_POW: u8 = 38
+const M_HYPOT: u8 = 39
+const M_ATAN2: u8 = 40
+const M_FMOD: u8 = 41
+const M_REMAINDER: u8 = 42
+
+// Binary f32 (43..47)
+const M_POW_F32: u8 = 43
+const M_HYPOT_F32: u8 = 44
+const M_ATAN2_F32: u8 = 45
+const M_FMOD_F32: u8 = 46
+const M_REMAINDER_F32: u8 = 47
+
+// Scale (float, i32) (48..49)
+const M_LDEXP: u8 = 48
+const M_LDEXP_F32: u8 = 49
+
+const FLOAT_PREFIX: []u8 = "std.math.float."
+
+const Entry = struct {
+    short: []u8,
+    id: u8,
+}
+
+const REGISTRY: [49]Entry = [
+    Entry { short: "exp", id: M_EXP },
+    Entry { short: "exp2", id: M_EXP2 },
+    Entry { short: "expm1", id: M_EXPM1 },
+    Entry { short: "ln", id: M_LN },
+    Entry { short: "ln1p", id: M_LN1P },
+    Entry { short: "log2", id: M_LOG2 },
+    Entry { short: "log10", id: M_LOG10 },
+    Entry { short: "cbrt", id: M_CBRT },
+    Entry { short: "sin", id: M_SIN },
+    Entry { short: "cos", id: M_COS },
+    Entry { short: "tan", id: M_TAN },
+    Entry { short: "asin", id: M_ASIN },
+    Entry { short: "acos", id: M_ACOS },
+    Entry { short: "atan", id: M_ATAN },
+    Entry { short: "sinh", id: M_SINH },
+    Entry { short: "cosh", id: M_COSH },
+    Entry { short: "tanh", id: M_TANH },
+    Entry { short: "exp_f32", id: M_EXP_F32 },
+    Entry { short: "exp2_f32", id: M_EXP2_F32 },
+    Entry { short: "expm1_f32", id: M_EXPM1_F32 },
+    Entry { short: "ln_f32", id: M_LN_F32 },
+    Entry { short: "ln1p_f32", id: M_LN1P_F32 },
+    Entry { short: "log2_f32", id: M_LOG2_F32 },
+    Entry { short: "log10_f32", id: M_LOG10_F32 },
+    Entry { short: "cbrt_f32", id: M_CBRT_F32 },
+    Entry { short: "sin_f32", id: M_SIN_F32 },
+    Entry { short: "cos_f32", id: M_COS_F32 },
+    Entry { short: "tan_f32", id: M_TAN_F32 },
+    Entry { short: "asin_f32", id: M_ASIN_F32 },
+    Entry { short: "acos_f32", id: M_ACOS_F32 },
+    Entry { short: "atan_f32", id: M_ATAN_F32 },
+    Entry { short: "sinh_f32", id: M_SINH_F32 },
+    Entry { short: "cosh_f32", id: M_COSH_F32 },
+    Entry { short: "tanh_f32", id: M_TANH_F32 },
+    Entry { short: "asinh_f32", id: M_ASINH_F32 },
+    Entry { short: "acosh_f32", id: M_ACOSH_F32 },
+    Entry { short: "atanh_f32", id: M_ATANH_F32 },
+    Entry { short: "pow", id: M_POW },
+    Entry { short: "hypot", id: M_HYPOT },
+    Entry { short: "atan2", id: M_ATAN2 },
+    Entry { short: "fmod", id: M_FMOD },
+    Entry { short: "remainder", id: M_REMAINDER },
+    Entry { short: "pow_f32", id: M_POW_F32 },
+    Entry { short: "hypot_f32", id: M_HYPOT_F32 },
+    Entry { short: "atan2_f32", id: M_ATAN2_F32 },
+    Entry { short: "fmod_f32", id: M_FMOD_F32 },
+    Entry { short: "remainder_f32", id: M_REMAINDER_F32 },
+    Entry { short: "ldexp", id: M_LDEXP },
+    Entry { short: "ldexp_f32", id: M_LDEXP_F32 },
+]
+
+/// Returns the native math id for a qualified function name, or `MATH_NONE`.
+pub fn lookup(name: []u8) u8 {
+    if not mem.starts_with(u8, name, FLOAT_PREFIX) { return MATH_NONE }
+    let short = name.slice(FLOAT_PREFIX.len, name.len) ?? return MATH_NONE
+    for entry in REGISTRY {
+        if short == entry.short { return entry.id }
+    }
+    MATH_NONE
+}
+
+fn f64_arg(args: []Value, idx: usize) ?f64 {
+    let Value.Float(f) = *(args.get(idx) ?? return None) else { return None }
+    Some(f)
+}
+
+fn f32_arg(args: []Value, idx: usize) ?f32 {
+    let f = f64_arg(args, idx)?
+    Some(fbits.f32_bits(f).bit_cast(f32))
+}
+
+fn i32_arg(args: []Value, idx: usize) ?i32 {
+    let Value.Int(n) = *(args.get(idx) ?? return None) else { return None }
+    i32.try_from(n.to_i64()?)
+}
+
+fn f32_value(r: f32) Value { Value.Float(fbits.f32_from_bits(r.bit_cast(u32))) }
+
+fn eval_unary_f64(id: u8, x: f64) f64 {
+    match id {
+        M_EXP => float.exp(x),
+        M_EXP2 => float.exp2(x),
+        M_EXPM1 => float.expm1(x),
+        M_LN => float.ln(x),
+        M_LN1P => float.ln1p(x),
+        M_LOG2 => float.log2(x),
+        M_LOG10 => float.log10(x),
+        M_CBRT => float.cbrt(x),
+        M_SIN => float.sin(x),
+        M_COS => float.cos(x),
+        M_TAN => float.tan(x),
+        M_ASIN => float.asin(x),
+        M_ACOS => float.acos(x),
+        M_ATAN => float.atan(x),
+        M_SINH => float.sinh(x),
+        M_COSH => float.cosh(x),
+        _ => float.tanh(x),
+    }
+}
+
+fn eval_unary_f32(id: u8, x: f32) f32 {
+    match id {
+        M_EXP_F32 => float.exp_f32(x),
+        M_EXP2_F32 => float.exp2_f32(x),
+        M_EXPM1_F32 => float.expm1_f32(x),
+        M_LN_F32 => float.ln_f32(x),
+        M_LN1P_F32 => float.ln1p_f32(x),
+        M_LOG2_F32 => float.log2_f32(x),
+        M_LOG10_F32 => float.log10_f32(x),
+        M_CBRT_F32 => float.cbrt_f32(x),
+        M_SIN_F32 => float.sin_f32(x),
+        M_COS_F32 => float.cos_f32(x),
+        M_TAN_F32 => float.tan_f32(x),
+        M_ASIN_F32 => float.asin_f32(x),
+        M_ACOS_F32 => float.acos_f32(x),
+        M_ATAN_F32 => float.atan_f32(x),
+        M_SINH_F32 => float.sinh_f32(x),
+        M_COSH_F32 => float.cosh_f32(x),
+        M_TANH_F32 => float.tanh_f32(x),
+        M_ASINH_F32 => float.asinh_f32(x),
+        M_ACOSH_F32 => float.acosh_f32(x),
+        _ => float.atanh_f32(x),
+    }
+}
+
+fn eval_binary_f64(id: u8, x: f64, y: f64) f64 {
+    match id {
+        M_POW => float.pow(x, y),
+        M_HYPOT => float.hypot(x, y),
+        M_ATAN2 => float.atan2(x, y),
+        M_FMOD => float.fmod(x, y),
+        _ => float.remainder(x, y),
+    }
+}
+
+fn eval_binary_f32(id: u8, x: f32, y: f32) f32 {
+    match id {
+        M_POW_F32 => float.pow_f32(x, y),
+        M_HYPOT_F32 => float.hypot_f32(x, y),
+        M_ATAN2_F32 => float.atan2_f32(x, y),
+        M_FMOD_F32 => float.fmod_f32(x, y),
+        _ => float.remainder_f32(x, y),
+    }
+}
+
+/// Evaluates a registered `std.math.float` function natively, charging one
+/// quota step.  Returns `None` if an argument does not match the expected
+/// scalar shape.
+pub fn eval(cx: &mut Cx, id: u8, args: []Value, span: Span) Abort!?Value {
+    let result: Value = if id <= M_TANH {
+        let Some(x) = f64_arg(args, 0) else { return Ok(None) }
+        Value.Float(eval_unary_f64(id, x))
+    } else if id <= M_ATANH_F32 {
+        let Some(x) = f32_arg(args, 0) else { return Ok(None) }
+        f32_value(eval_unary_f32(id, x))
+    } else if id <= M_REMAINDER {
+        let Some(x) = f64_arg(args, 0) else { return Ok(None) }
+        let Some(y) = f64_arg(args, 1) else { return Ok(None) }
+        Value.Float(eval_binary_f64(id, x, y))
+    } else if id <= M_REMAINDER_F32 {
+        let Some(x) = f32_arg(args, 0) else { return Ok(None) }
+        let Some(y) = f32_arg(args, 1) else { return Ok(None) }
+        f32_value(eval_binary_f32(id, x, y))
+    } else if id == M_LDEXP {
+        let Some(x) = f64_arg(args, 0) else { return Ok(None) }
+        let Some(exp) = i32_arg(args, 1) else { return Ok(None) }
+        Value.Float(float.ldexp(x, exp))
+    } else {
+        let Some(x) = f32_arg(args, 0) else { return Ok(None) }
+        let Some(exp) = i32_arg(args, 1) else { return Ok(None) }
+        f32_value(float.ldexp_f32(x, exp))
+    }
+    if not charge(cx, WORK_CELLS, Some(span))? { return Ok(Some(abort(cx))) }
+    Ok(Some(result))
+}
