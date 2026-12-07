@@ -69,8 +69,11 @@ and list it in `ROUTES`: `http.post("/api/todos/{id}/done", finish)`.
 - **CSRF is refused by default**, by std.http's server for every route: a POST, PUT, PATCH or DELETE that the
   browser says came from another site (`Sec-Fetch-Site`, or `Origin` against `Host`) gets 403 before your handler
   runs.  Your own pages, forms and `fetch` calls pass with no token.  A route that must take cross-site posts (a
-  webhook, a bearer-token API called from other origins): `http.post("/hooks/x", hook).cross_origin()`.  Session
-  cookies are `HttpOnly`, `Secure` and `SameSite=Lax` by default.
+  webhook, a signed callback): `web.post("/hooks/x", hook).cross_origin()`.  A request authenticated by
+  `Authorization: Bearer` alone (no cookie) is never refused: another site's page cannot send one, so a bearer API
+  needs nothing.  The 403 names its reason and the first one logs a hint on stderr.  WebSocket upgrades check
+  `Origin` (cross-site WebSocket hijacking; `SocketOptions.origins` adds others).  Session cookies are
+  `HttpOnly`, `Secure` and `SameSite=Lax` by default.
 - **Logout revokes.**  `sessions.logout(req, res, now)` revokes the session server-side (a copied cookie gets 401)
   and clears it; `sessions.logout_everywhere(email)` ends every session of a user (a
   password change).  Revocations live in memory by

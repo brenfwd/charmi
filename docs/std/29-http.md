@@ -208,7 +208,10 @@ Every server checks two things before any handler runs, so that no handler can f
 * **Cross-origin writes** (CSRF).  A method other than GET, HEAD and OPTIONS is 403 when `Sec-Fetch-Site` is
   `cross-site` or `same-site`; a browser too old to send it is held to its `Origin`, which must name the
   request's Host.  A request with neither header is not a browser's cross-site request (curl, another server,
-  a CLI) and passes, as in Go's `http.CrossOriginProtection`.
+  a CLI) and passes, as in Go's `http.CrossOriginProtection`.  A request whose credential is a bearer token
+  (`Authorization: Bearer`, no `Cookie`) passes too: no browser attaches one by itself.  The 403 names the reason
+  (`Forbidden: cross-origin request refused (Origin does not match Host)`), and the first one prints a hint on
+  stderr.  There are no CSRF tokens to thread through forms: every supported browser sends these headers.
 
 ```charmi
 let opts = http.Options.default().host("*.example.com").hosts(settings.hosts)   // each call adds names
