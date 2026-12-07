@@ -37,6 +37,7 @@ from typing import Callable
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
+import vcs  # noqa: E402
 
 VCS_PY = os.path.join(os.path.dirname(HERE), "vcs.py")  # git or jj; the main checkout's mutations go through it
 
@@ -138,7 +139,7 @@ def run_cmd(cmd: list[str], cwd: str, timeout: int, stdin: str = "") -> Result:
         out, _ = p.communicate(stdin, timeout=timeout)
         return Result(p.returncode, out)
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
+        vcs.stop_group(p)
         out, _ = p.communicate()
         return Result(124, (out or "") + f"\n[timeout after {timeout}s]")
 
@@ -549,6 +550,8 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     env = Env()
     env.dry = args.dry_run
+    if args.cmd not in ("status", "enable", "disable", "seed-now"):
+        vcs.clear_stale_locks(env.main)  # before the first git/jj command: a stale lock must not take the unit down
     if args.cmd not in ("status", "enable", "disable", "seed-now"):
         reexec_from_trunk(argv, env)
     if args.cmd == "status":

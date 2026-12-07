@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -293,12 +294,26 @@ class Cases:
             os.utime(lock, (0, 0))
         running, vcs._git_or_jj_running = vcs._git_or_jj_running, lambda: True
         self.addCleanup(setattr, vcs, "_git_or_jj_running", running)
-        vcs._clear_stale_locks(self.main)
+        vcs.clear_stale_locks(self.main)
         self.assertTrue(os.path.exists(locks[0]))  # a live git may hold it
         self.assertFalse(os.path.exists(locks[1]))
         vcs._git_or_jj_running = lambda: False
         vcs.snapshot(self.main)
         self.assertFalse(os.path.exists(locks[0]))
+
+    def test_clear_stale_locks_outside_a_repository_is_a_no_op(self) -> None:
+        with tempfile.TemporaryDirectory() as bare:
+            vcs.clear_stale_locks(bare)
+
+    def test_stop_group_terminates_before_killing(self) -> None:
+        # a SIGTERM lets git remove its lock files; the child here exits on it, so no SIGKILL (exit -15, not -9)
+        proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        vcs.stop_group(proc, grace=5)
+        self.assertEqual(proc.returncode, -signal.SIGTERM)
+
+    def test_run_timeout_stops_the_child(self) -> None:
+        with self.assertRaises(subprocess.TimeoutExpired):
+            vcs._run(["sleep", "60"], timeout=0.2)
 
     def test_snapshot_fails_loudly_on_a_lock_it_may_not_remove(self) -> None:
         if self.MODE == "git":

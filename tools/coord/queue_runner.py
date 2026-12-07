@@ -949,9 +949,7 @@ def running_commands(pid: int, limit: int = 3) -> str:
 
 def kill_group(proc: subprocess.Popen) -> None:
     """Kill a stage's process group (it started its own session) and reap it."""
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    proc.communicate()
+    vcs.stop_group(proc)
 
 
 def spot_progress(path: str, tree: str, base: str = "", lanes: list[str] | None = None) -> list[str]:
@@ -3411,6 +3409,7 @@ SUBCOMMANDS = subcommand_names(build_parser())
 
 def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
+    vcs.clear_stale_locks(main_checkout())  # before the first git/jj command: a stale lock must not crash the service
     return args.run(args)
 
 

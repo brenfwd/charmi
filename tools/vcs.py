@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -46,9 +47,34 @@ class VcsError(RuntimeError):
     """A VCS operation failed; the message carries the tool's stderr."""
 
 
+STOP_GRACE_SECONDS = 15
+
+
+def stop_group(proc: subprocess.Popen, grace: float = STOP_GRACE_SECONDS) -> None:
+    """Stop `proc` (which leads its own session) and its group: SIGTERM, then SIGKILL after `grace` seconds.  git
+    and jj remove their lock files on SIGTERM; a SIGKILL mid-write leaves packed-refs.lock behind (2026-12-07)."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.communicate(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.communicate()
+
+
 def _run(argv: list[str], cwd: str | None = None, check: bool = True, input: str | None = None,
          timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-    done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, input=input, timeout=timeout)
+    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stop_group(proc)
+        raise
+    done = subprocess.CompletedProcess(argv, proc.returncode, out, err)
     if check and done.returncode != 0:
         raise VcsError(f"{' '.join(argv[:4])}...: {done.stderr.strip() or done.stdout.strip()}")
     return done
@@ -498,10 +524,14 @@ def _git_or_jj_running() -> bool:
     return False
 
 
-def _clear_stale_locks(cwd: str) -> None:
+def clear_stale_locks(cwd: str) -> None:
     """Remove the lock files a killed git or jj left behind (each one breaks every later jj op): the index.locks
     older than STALE_LOCK_SECONDS; packed-refs.lock (2026-12-07: an empty one kept reappearing in the main
     checkout) when also no git or jj process is alive; the owner registry's lock when no one flocks it."""
+    try:
+        gd = git_dir(cwd)
+    except VcsError:  # no repository here: no locks
+        return
     now = time.time()
     def old(path: str) -> bool:
         with contextlib.suppress(OSError):
@@ -511,7 +541,6 @@ def _clear_stale_locks(cwd: str) -> None:
         if old(lock):
             with contextlib.suppress(OSError):
                 os.remove(lock)
-    gd = git_dir(cwd)
     packed = os.path.join(gd, "packed-refs.lock")
     if old(packed) and not _git_or_jj_running():
         with contextlib.suppress(OSError):
@@ -532,7 +561,7 @@ def snapshot(cwd: str = ".") -> None:
         return
     out = ""
     for attempt in range(SNAPSHOT_TRIES):
-        _clear_stale_locks(cwd)
+        clear_stale_locks(cwd)
         done = _jj(cwd, "status", check=False)
         out = done.stdout + done.stderr
         if done.returncode == 0 and "Error" not in out:

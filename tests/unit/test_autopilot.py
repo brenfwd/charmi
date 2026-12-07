@@ -147,6 +147,14 @@ class PassTests(unittest.TestCase):
         self.assertTrue(self.world.ran(f"checkout-trunk {ap.TRUNK}"))
         self.assertIn("MOVED main checkout from a detached HEAD", self.log_text())
 
+    def test_main_clears_stale_locks_before_the_first_git_command(self):
+        order = []
+        with mock.patch.object(ap.vcs, "clear_stale_locks", side_effect=lambda cwd: order.append("clear")), \
+                mock.patch.object(ap, "reexec_from_trunk", side_effect=lambda *a: order.append("reexec")), \
+                mock.patch.object(ap, "run_passes", return_value=0):
+            self.assertEqual(ap.main(["run"]), 0)
+        self.assertEqual(order, ["clear", "reexec"])
+
     def test_reexec_runs_the_trunk_snapshot_once(self):
         with mock.patch.dict(os.environ), mock.patch.object(ap.subprocess, "run") as run, \
                 mock.patch.object(ap.os, "execv") as execv, mock.patch.object(ap.os.path, "exists", return_value=True):

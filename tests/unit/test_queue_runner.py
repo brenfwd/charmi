@@ -1357,6 +1357,18 @@ class EvictionLogsTest(unittest.TestCase):
         self.assertIn("ERROR: test_y (m.C.test_y)", plain)
 
 
+class StartupLockCleanupTest(unittest.TestCase):
+    def test_main_clears_stale_locks_before_running_the_command(self):
+        order = []
+        args = types.SimpleNamespace(run=lambda a: order.append("run") or 0)
+        parser = mock.Mock(parse_args=mock.Mock(return_value=args))
+        with mock.patch.object(qr, "build_parser", return_value=parser), \
+                mock.patch.object(qr, "main_checkout", return_value="/main"), \
+                mock.patch.object(qr.vcs, "clear_stale_locks", side_effect=lambda cwd: order.append(("clear", cwd))):
+            self.assertEqual(qr.main(["run"]), 0)
+        self.assertEqual(order, [("clear", "/main"), "run"])
+
+
 class EditAndServiceTest(unittest.TestCase):
     """`./x queue edit` is seen by an Entry already loaded; the unit file is generated, never started here."""
 
