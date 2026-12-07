@@ -22,7 +22,9 @@ import checkers.borrow_fn.escape.SetupCache
 import checkers.borrow_fn.escape.holds_in
 import checkers.borrow_fn.escape.liveness
 import checkers.borrow_fn.escape.may_hold
+import checkers.borrow_fn.escape.points_behind_params
 import checkers.borrow_fn.holds.carries_loans
+import checkers.borrow_fn.holds.deref_shape
 import checkers.borrow_fn.holds.pointees
 import checkers.borrow_fn.holds.reaches_raw
 import checkers.borrow_fn.holds.transfer_holds
@@ -516,18 +518,27 @@ pub const HarmlessLocals = linear struct {
     /// `getelementptr`): the address never becomes a pointer again, so
     /// making it launders nothing (`park_bucket`).  Sorted.
     pub mut addr_ints: List(u32),
+    /// Same as `addr_ints`, but also allowing `return a`: reaches `Summary.result`
+    /// without marking `stored` or `laundered` unless the caller misuses the result.
+    pub mut ret_addr_ints: List(u32),
     /// Summary mode: the raw-pointer locals made from a reference or another
     /// such pointer and used only to reborrow it (`&mut *p`, `&(*p).q`): the
     /// dataflow follows the loans through the cast into the reborrow
     /// (`Channel.state`'s `&mut *@bit_cast(*mut Self, self as *Self)`).  Sorted.
     pub mut reborrow_ptrs: List(u32),
+    /// Summary mode: `(cast_local, ptr_local)` for single-def `(&mut (*p).f as *mut T)`
+    /// casts whose only use is a raw read (`*q`), so `q` inherits `p`'s held loans
+    /// without keeping the temporary `&mut (*p).f` loan alive.
+    pub mut raw_read_src: List((u32, u32)),
 
     pub fn init(alloc: Allocator) HarmlessLocals {
         HarmlessLocals {
             byte_ptrs: List(u32).init(alloc),
             ret_ptrs: List(u32).init(alloc),
             addr_ints: List(u32).init(alloc),
+            ret_addr_ints: List(u32).init(alloc),
             reborrow_ptrs: List(u32).init(alloc),
+            raw_read_src: List((u32, u32)).init(alloc),
         }
     }
 
@@ -535,15 +546,26 @@ pub const HarmlessLocals = linear struct {
         self.byte_ptrs.clear()
         self.ret_ptrs.clear()
         self.addr_ints.clear()
+        self.ret_addr_ints.clear()
         self.reborrow_ptrs.clear()
+        self.raw_read_src.clear()
     }
 
     pub fn deinit(self: Self) void {
-        let HarmlessLocals { byte_ptrs, ret_ptrs, addr_ints, reborrow_ptrs } = self
+        let HarmlessLocals {
+            byte_ptrs,
+            ret_ptrs,
+            addr_ints,
+            ret_addr_ints,
+            reborrow_ptrs,
+            raw_read_src,
+        } = self
         byte_ptrs.deinit()
         ret_ptrs.deinit()
         addr_ints.deinit()
+        ret_addr_ints.deinit()
         reborrow_ptrs.deinit()
+        raw_read_src.deinit()
     }
 }
 
@@ -1137,7 +1159,7 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
     two_phase.find_chains(k, c)?
     for pid in c.params(&k.f) {
         let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
-        if contains_ref(ts, pty)? { push_param_loans(k, c, ts, pid)? }
+        if carries_loans(k, ts, pty)? { push_param_loans(k, c, ts, pid)? }
     }
     var oi: usize = 0
     while oi < k.order.len() {
@@ -1310,17 +1332,41 @@ pub fn operand_loans(
             if capture_loan(k, lid, field)? is Some(cl) { hl[i] = cl }
         }
     }
-    if c.has_deref(p) and hl.len() > 0 and not reaches_raw(k, ts, ty)? {
+    if c.has_deref(p) and hl.len() > 0 {
+        return deref_read_loans(k, c, ts, h, p, ty, hl.as_slice(), out)
+    }
+    sunion_loan(out, &hl)
+}
+
+/// Loans of a value read through a dereferenced place `p` whose local holds `hl`.
+fn deref_read_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    p: Place,
+    ty: TypeId,
+    hl: []LoanId,
+    out: &mut List(LoanId),
+) Abort!void {
+    if not reaches_raw(k, ts, ty)? {
         let res = pointees(k, ts, ty)?
         defer var seen = List(LoanId).init(k.alloc)
         // Read out of a parameter's referent: what it holds, not its own memory.
         defer var read = List(LoanId).init(k.alloc)
-        for lid in hl.as_slice() { sadd_loan(&mut read, contents_loan(k, lid)?)? }
-        value_loans(k, c, ts, h, &read, res, &mut seen, out)?
-    } else {
-        sunion_loan(out, &hl)?
+        for lid in hl { sadd_loan(&mut read, contents_loan(k, lid)?)? }
+        return value_loans(k, c, ts, h, &read, res, &mut seen, out)
     }
-    Ok()
+    if k.summarizing and
+        not borrow.reaches_owned_raw(ts, ty)? and
+        deref_shape(c, p).1 and
+        points_behind_params(k, c, ts, h, p.local)? {
+        // A shared reference, slice or view read out of a parameter's referent cannot point into
+        // that referent's own memory even when its target holds a raw pointer (`level.env` -> `&Env`).
+        for lid in hl { sadd_loan(out, contents_loan(k, lid)?)? }
+        return Ok()
+    }
+    sunion_loan(out, hl)
 }
 
 // --- driver ----------------------------------------------------------------------------

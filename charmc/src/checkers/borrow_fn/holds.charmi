@@ -300,6 +300,18 @@ pub fn rvalue_loans(
             if contains_ref(ts, x.to_ty)? {
                 return operand_loans(k, c, ts, h, x.operand, out)
             }
+            if carries_loans(k, ts, x.to_ty)? {
+                let fty = otype(k, c, ts, x.operand)?
+                if ts.kind(fty) is Ty.RawPtr(_) {
+                    return operand_loans(k, c, ts, h, x.operand, out)
+                }
+            }
+            Ok()
+        },
+        Rvalue.BinOp(b) => {
+            if c.eq(b.op, "ptr_add") or c.eq(b.op, "ptr_sub") {
+                return operand_loans(k, c, ts, h, b.lhs, out)
+            }
             Ok()
         },
         Rvalue.MakeStruct(m) => {
@@ -695,6 +707,25 @@ fn begin_inst(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, inst: &Inst) Abort!
     note_cell_stores(k, c, ts, h, inst)
 }
 
+fn escape_assign_untracked(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    a: &cir.Assign,
+    dty: TypeId,
+) Abort!void {
+    if not untracks_at(c, k, a) { return Ok() }
+    k.untrack_to_ret = reads_into_ret_ptr(c, k, a)
+    k.launder_now = not k.untrack_to_ret and
+        not carries_loans(k, ts, dty)? and
+        not reaches_raw(k, ts, dty)?
+    escape_untracked(k, c, ts, h, &a.value)?
+    k.untrack_to_ret = false
+    k.launder_now = false
+    Ok()
+}
+
 pub fn transfer_holds(
     k: &mut Fc,
     c: &Cir,
@@ -712,13 +743,7 @@ pub fn transfer_holds(
             rvalue_loans(k, c, ts, &h, &a.value, nl, &mut new)?
             if k.summarizing {
                 let dty = ptype(k, c, ts, a.dest)?
-                k.launder_now = not carries_loans(k, ts, dty)? and not reaches_raw(k, ts, dty)?
-                if untracks_at(c, k, &a) {
-                    k.untrack_to_ret = reads_into_ret_ptr(c, k, &a)
-                    escape_untracked(k, c, ts, &h, &a.value)?
-                    k.untrack_to_ret = false
-                }
-                k.launder_now = false
+                escape_assign_untracked(k, c, ts, &h, &a, dty)?
                 note_moving_cast(k, c, ts, &h, &a.value)?
                 // A value read through a `const`'s address is static data
                 // (`copy (*%t)[0].0` after `%t = const static`).
@@ -1282,6 +1307,15 @@ fn add_pseudo_loans(
     a: &cir.Assign,
     new: &mut List(LoanId),
 ) Abort!void {
+    if a.value is Rvalue.Cast(_) and a.dest.proj.len == 0 {
+        let dl = a.dest.local.raw()
+        for pair in k.harmless.raw_read_src.as_slice() {
+            if pair.0 == dl {
+                held(h, holder(cir.LocalId.try_from(pair.1)?), new)?
+                break
+            }
+        }
+    }
     let moved_out = moves_out_owned(k, c, ts, a)?
     if forges(k, c, ts, h, a, new)? {
         let pseudo = if moved_out { moved_loan(k) } else { k.forged_loan }
@@ -1720,12 +1754,23 @@ fn call_stores_in(
         while ti < s.tmp.len() {
             let tl = s.tmp[ti]
             ti +%= 1
-            if not arg_reaches_target(k, c, ts, aty, tl)? { continue }
+            if not arg_reaches_target(k, c, ts, aty, mut_local_ref, tl)? { continue }
             store_into(k, c, ts, h, call, s, aty, dyn_arg, tl)?
         }
         for sl in s.stored.as_slice() { add_hold(h, holder(ap.local), sl)? }
     }
     Ok()
+}
+
+fn has_inner_writable(k: &mut Fc, ts: &mut Types, mut_local_ref: bool, aty: TypeId) Abort!bool {
+    if not mut_local_ref { return Ok(true) }
+    match ts.kind(aty) {
+        Ty.Ref(p) => {
+            let iw = writable_of(k, ts, p.to, false)?
+            Ok(contains_mut_ref(ts, p.to)? or reaches_raw(k, ts, p.to)? or iw.len > 0)
+        },
+        _ => Ok(true),
+    }
 }
 
 // A call can store a loan of a place of type `lty` in an argument of type `aty` only if what the argument
@@ -1761,8 +1806,33 @@ fn can_be_given(ts: &mut Types, aty: TypeId, lty: TypeId) Abort!bool {
 // `tl`, a loan the argument holds, is memory the callee can write through it: one its type `aty` can point into.
 // A loan the argument only views through (`name: []u8` of a struct borrowing a parsed command line) is not a
 // target: the callee cannot store a reference there.
-fn arg_reaches_target(k: &mut Fc, c: &Cir, ts: &mut Types, aty: TypeId, tl: LoanId) Abort!bool {
-    if is_ext(k, tl) { return Ok(true) }
+fn arg_reaches_target(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    aty: TypeId,
+    mut_local_ref: bool,
+    tl: LoanId,
+) Abort!bool {
+    if is_ext(k, tl) {
+        if not has_inner_writable(k, ts, mut_local_ref, aty)? { return Ok(false) }
+        let pid = loan(k, tl)?.param
+        if pid == NONE { return Ok(true) }
+        let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
+        if pty == aty or ts.kind(pty) is Ty.RawPtr(_) { return Ok(true) }
+        let w_param = writable_of(k, ts, pty, false)?
+        if w_param.len == 0 {
+            return Ok(contains_mut_ref(ts, pty)? or reaches_raw(k, ts, pty)?)
+        }
+        if ts.kind(aty) is Ty.RawPtr(_) { return Ok(true) }
+        let w_arg = writable_of(k, ts, aty, false)?
+        if w_arg.len == 0 { return Ok(false) }
+        defer var a_tys = List(TypeId).init(k.alloc)
+        defer var p_tys = List(TypeId).init(k.alloc)
+        memo_copy(k, w_arg, &mut a_tys)?
+        memo_copy(k, w_param, &mut p_tys)?
+        return borrow.types_overlap(ts, &a_tys, &p_tys)
+    }
     let tty = ptype(k, c, ts, loan(k, tl)?.place)?
     point_into(k, ts, aty, tty, true, true)
 }
@@ -1851,14 +1921,18 @@ fn keep_behind(
     targets.clear()
     held(&h, holder(ap.local), targets)?
     if k.summarizing and targets.len() == 0 { escape_loans(k, h, kept)? }
+    let aty = ptype(k, c, ts, ap)?
     for tl in targets.as_slice() {
         let tloan = loan(k, tl)?
         if tloan.external() {
+            if not arg_reaches_target(k, c, ts, aty, false, tl)? { continue }
             outside_holders(k, c, ts, &h, &[tl], outside)?
             for sl in kept { hold_in(h, &outside, sl)? }
             note_stored_except(k, c, ts, &h, &[tl], kept, skip)?
             continue
         }
+        let tty = ptype(k, c, ts, tloan.place)?
+        if not point_into(k, ts, aty, tty, true, false)? { continue }
         if k.summarizing and stores_outside(k, c, &h, &[tl])? {
             escape_behind(k, c, ts, h, &[tl], kept)?
             note_stored_except(k, c, ts, &h, &[tl], kept, skip)?
@@ -2004,14 +2078,25 @@ fn store_into(
             hold_stored(k, c, ts, h, target, sl)?
         } else if any_can_point(k, c, ts, &s.one, sp)? {
             hold_stored(k, c, ts, h, target, sl)?
-        } else if contains_ref(ts, tty)? {
-            let slty = ptype(k, c, ts, loan(k, sl)?.place)?
-            if reaches_open(k, ts, slty)? and carriers_may_point(k, c, ts, &h, call, sl, tty)? {
-                hold_stored(k, c, ts, h, target, sl)?
-            }
+        } else if contains_ref(ts, tty)? and open_raw_store(k, c, ts, &h, call, sl, tty)? {
+            hold_stored(k, c, ts, h, target, sl)?
         }
     }
     hold_viewed_objects(k, c, ts, h, target, tty, s)
+}
+
+fn open_raw_store(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    call: &cir.Call,
+    sl: LoanId,
+    tty: TypeId,
+) Abort!bool {
+    let slty = ptype(k, c, ts, loan(k, sl)?.place)?
+    if not borrow.reaches_owned_open_raw(ts, slty)? { return Ok(false) }
+    carriers_may_point(k, c, ts, h, call, sl, tty)
 }
 
 /// `sl` is one of the argument's own loans (the memory it points to) and no
