@@ -101,8 +101,8 @@ fn dump_into(doc: &json.Document, lw: &mut write.ListWriter) bool {
 }
 
 // The compact text of `doc` (empty when writing failed).
-fn canon(doc: &json.Document) List(u8) {
-    var lw = write.ListWriter.init(doc.alloc)
+fn canon(a: mem.Allocator, doc: &json.Document) List(u8) {
+    var lw = write.ListWriter.init(a)
     let _ = dump_into(doc, &mut lw)
     lw.into_list()
 }
@@ -171,7 +171,7 @@ fn run(env: &Env) !void {
             pos = pos +% 4 +% len
             match json.parse_with(a, rec, o) {
                 Ok(doc) => {
-                    let c = canon(&doc)
+                    let c = canon(a, &doc)
                     doc.deinit()
                     errdefer c.deinit()
                     res.push(0)?
@@ -201,7 +201,7 @@ fn perf(a: mem.Allocator, text: []u8, reps: u64) void {
         match json.parse(a, text) {
             Ok(doc) => {
                 if n +% 1 == reps {
-                    let c = canon(&doc)
+                    let c = canon(a, &doc)
                     keep.extend_from_slice(c.as_slice()).is_ok()
                     c.deinit()
                 }

@@ -20,7 +20,7 @@ STAT = re.compile(r"^charmc ct: objects (\d+) aggs (\d+) enums (\d+) steps (\d+)
 
 NATIVE_10K = """import std.json
 const DATA = @embed_file("data.json")
-const DOC: json.StaticDocument = json.parse_static(DATA)
+const DOC: json.Document = json.parse_const(DATA)
 pub fn main() void { _ = DOC.node_count() }
 """
 
