@@ -273,7 +273,8 @@ def cmd_st(args: argparse.Namespace) -> int:
     for row in master_ci_summary(os.path.expanduser("~/.cache/charmi-tmp/master-ci")):
         print(f"master-ci {shorten(row)}")
     state = os.path.join(top, "scratch", "STATE.md")
-    if os.path.isfile(state):
+    on_trunk = f"origin/{git('rev-parse', '--abbrev-ref', 'HEAD', cwd=top)}" == ORIGIN_TRUNK
+    if os.path.isfile(state) and not on_trunk:  # the main checkout's file is a stale hand-off, never a lane's
         print(f"scratch/STATE.md: {len(read_lines(state))} lines (read it before anything else)")
     return 0
 

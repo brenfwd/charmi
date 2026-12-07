@@ -3012,14 +3012,25 @@ def resolver_due(e: Entry, tip: str, at: float) -> bool:
     return e.resolve_tip != tip or at - e.resolve_since >= RESOLVE_SECONDS
 
 
+def bug_key(item: dict) -> tuple[str, tuple[str, ...], str]:
+    """What a bug is about: its kind (area), the lane(s) and the stages (a red trunk), not the id (a timestamp or sha)."""
+    return item.get("area", ""), tuple(sorted(item.get("lanes") or [item.get("lane", "")])), item.get("stages", "")
+
+
 def append_bug(item: dict) -> bool:
-    """Append one entry to the bug queue (its dispatcher starts the fixer); False when its id is there already."""
+    """Append one entry to the bug queue (its dispatcher starts the fixer); False when its id is there already or an
+    OPEN entry (its id not yet in bugs-dispatched.txt beside the queue) has the same bug_key: one fixer per bug."""
     path = bugs_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with file_lock("bugs"):
+        dispatched = set()
+        with contextlib.suppress(FileNotFoundError), open(os.path.join(os.path.dirname(path), "bugs-dispatched.txt"),
+                                                          encoding="utf-8") as f:
+            dispatched = set(f.read().split())
         with contextlib.suppress(FileNotFoundError), open(path, encoding="utf-8") as f:
-            if any(json.loads(line).get("id") == item["id"] for line in f if line.strip().startswith("{")):
-                return False
+            for old in (json.loads(line) for line in f if line.strip().startswith("{")):
+                if old.get("id") == item["id"] or (old.get("id") not in dispatched and bug_key(old) == bug_key(item)):
+                    return False
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(item) + "\n")
     return True
@@ -3231,6 +3242,8 @@ def landed_commit(data: dict) -> str:
     return data.get("merge") or data.get("landing_merge") or data.get("commit", "")
 
 
+WAVES_SINCE = "2026-12-07T04:18:00Z"  # the wave policy went live (321f8a9d6)
+WAVES_SINCE_SECONDS = calendar.timegm(time.strptime(WAVES_SINCE, "%Y-%m-%dT%H:%M:%SZ"))
 TTFC_RECENT = 2 * 86400  # landed entries older than this (file mtime) are not looked at again
 
 
@@ -3251,8 +3264,8 @@ def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
                 data = json.load(f)
             added = iso_seconds(data.get("added", ""))
             merge = landed_commit(data)
-            if "ttfc" in data or added is None or not merge:
-                continue
+            if "ttfc" in data or added is None or not merge or added < WAVES_SINCE_SECONDS:
+                continue  # no backfill: a lane queued before the waves has no wave-era TTFC
             if git(worktree, "merge-base", "--is-ancestor", merge, installed).returncode != 0:
                 continue
             seconds = int(done_at - added)
@@ -3262,7 +3275,6 @@ def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
     return done
 
 
-WAVES_SINCE = "2026-12-07T04:18:00Z"  # the wave policy went live (321f8a9d6)
 TTFC_LINE = re.compile(r"\bTTFC (\S+) (\d+)$")
 
 
@@ -3270,7 +3282,7 @@ def ttfc_median(lines: list[str], window: int = TTFC_WINDOW) -> tuple[int, int] 
     """(median seconds, count) of the newest `window` TTFC lines of the queue log whose lane was added after the wave
     policy went live (WAVES_SINCE; the line's time less its seconds); None when there are none.  The first TTFC pass
     backfilled lanes queued days before the waves (2026-12-07: a 575 min median)."""
-    since = calendar.timegm(time.strptime(WAVES_SINCE, "%Y-%m-%dT%H:%M:%SZ"))
+    since = WAVES_SINCE_SECONDS
     values = []
     for line in lines:
         m = TTFC_LINE.search(line)

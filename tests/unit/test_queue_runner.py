@@ -30,6 +30,7 @@ spec.loader.exec_module(qr)
 # covers the wave mode the live runner uses.
 qr.WAVE, qr.PRECHECK = False, True
 import fast_lane  # noqa: E402
+fast_lane.qr = qr  # an earlier test module (test_affected, ...) may have imported fast_lane against another queue_runner object
 import lane_class  # noqa: E402
 classify_real = lane_class.classify
 import queue_stats  # noqa: E402
