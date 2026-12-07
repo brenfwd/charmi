@@ -41,6 +41,7 @@ import libcxx_build  # noqa: E402
 import llvm_static_build  # noqa: E402
 import llvm_libc_build  # noqa: E402
 import llvm_libc_overlay_build  # noqa: E402
+import llvm_libc_wasm_build  # noqa: E402
 import staticlink  # noqa: E402
 import targets  # noqa: E402
 import wasi_sdk  # noqa: E402
@@ -191,6 +192,18 @@ def wasi_sdk_step(target: str) -> Step:
     return Step(target, "wasi-sdk " + wasi_sdk.VERSION, "wasi_sdk.py", [], where)
 
 
+def wasm_libc_step(target: str) -> Step:
+    """wasm32-wasi: LLVM-libc (libm.a) linked ahead of wasi-libc (tools/llvm_libc_wasm_build.py)."""
+    root = llvm_libc_wasm_build.cache_root()
+
+    def where() -> tuple[str, str]:
+        found = llvm_libc_wasm_build.find_wasm_libc(root)
+        if found:
+            return found, ""
+        return "", "not built (" + llvm_libc_wasm_build.entry_path(root) + ")"
+    return runtimes_step(target, "llvm-libc wasm32", llvm_libc_wasm_build.ENTRY, [], where)
+
+
 def seed_step(target: str) -> Step:
     def where() -> tuple[str, str]:
         name = "seed"
@@ -201,7 +214,8 @@ def seed_step(target: str) -> Step:
 def steps_for(target: str, host: str) -> list[Step]:
     """The entries of ``target`` in build order (LLVM-libc before what links against it)."""
     if target == WASM_TARGET:
-        return [wasi_sdk_step(target), awslc_step(target, awslc_build.WASM32)] + c_lib_steps(target, WASM_OS, WASM_ARCH)
+        return [wasi_sdk_step(target), wasm_libc_step(target), awslc_step(target, awslc_build.WASM32)] + c_lib_steps(
+            target, WASM_OS, WASM_ARCH)
     out: list[Step] = []
     arch = arch_of(target)
     if os_of(target) == "linux":

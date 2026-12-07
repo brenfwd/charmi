@@ -28,6 +28,7 @@ LINK_FILES = [
     "tools/cdep_build.py",
     "tools/llvm_libc_build.py",
     "tools/llvm_libc_overlay_build.py",
+    "tools/llvm_libc_wasm_build.py",
     "tools/libcxx_build.py",
     "tools/awslc_build.py",
     "tools/llvm_static_build.py",
