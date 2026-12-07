@@ -143,10 +143,58 @@ class TrunkFixerTest(QueueDirTest):
         self.assertFalse(os.path.exists(self.bugs))
 
 
+class PrebuildO2Test(QueueDirTest):
+    def test_the_wave_head_is_built_by_sha(self):
+        with tempfile.TemporaryDirectory() as top:
+            subprocess.run(["git", "init", "-q", top], check=True)
+            subprocess.run(["git", "-C", top, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                            "--allow-empty", "-m", "x"], check=True)
+            script = os.path.join(top, "publish.sh")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write(f'echo "$CHARMI_O2_SHA" > {top}/built\n')
+            qr.prebuild_o2(top, os.path.join(top, "logs"), script)
+            built = os.path.join(top, "built")
+            for _ in range(100):  # the build is never waited for: wait for its mark here, bounded
+                if os.path.exists(built) and os.path.getsize(built):
+                    break
+                time.sleep(0.05)
+            with open(built, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), qr.rev(top, "HEAD"))
+
+
+class MergedLintTest(QueueDirTest):
+    """`./x queue add` lints the lane merged onto the trunk: red output when the merge fails the lint, else ""."""
+
+    def test_red_only_when_the_merged_tree_fails(self):
+        with tempfile.TemporaryDirectory() as top:
+            repo, origin = os.path.join(top, "repo"), os.path.join(top, "origin.git")
+            subprocess.run(["git", "init", "-q", "--bare", origin], check=True)
+            subprocess.run(["git", "clone", "-q", origin, repo], check=True, capture_output=True)
+            g = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                          check=True, capture_output=True)
+            with open(os.path.join(repo, "x"), "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\nif [ -e too-long ]; then echo "ratchet: FAIL"; exit 1; fi\n')
+            os.chmod(os.path.join(repo, "x"), 0o755)
+            g("add", "x"); g("commit", "-qm", "trunk"); g("push", "-q", "origin", f"HEAD:{qr.TRUNK}")
+            g("fetch", "-q", "origin")
+            g("checkout", "-qb", "good"); open(os.path.join(repo, "fine"), "w").close()
+            g("add", "fine"); g("commit", "-qm", "good")
+            good = qr.rev(repo, "HEAD")
+            g("checkout", "-qb", "bad"); open(os.path.join(repo, "too-long"), "w").close()
+            g("add", "too-long"); g("commit", "-qm", "bad")
+            bad = qr.rev(repo, "HEAD")
+            tree = os.path.join(top, "lint")
+            self.assertEqual(qr.merged_lint(repo, good, tree), "")
+            self.assertIn("ratchet: FAIL", qr.merged_lint(repo, bad, tree))
+            self.assertEqual(qr.merged_lint(repo, good, tree), "")  # the kept worktree starts clean again
+
+
 class TtfcTest(QueueDirTest):
     def test_the_median_of_the_newest_ten(self):
-        lines = [f"2026-12-07T00:00:00Z TTFC l{i} {i * 60}" for i in range(1, 13)] + ["x TTFC bad"]
+        lines = [f"2026-12-07T12:00:00Z TTFC l{i} {i * 60}" for i in range(1, 13)] + ["x TTFC bad"]
         self.assertEqual(qr.ttfc_median(lines), (450, 10))
+        # a lane added before the waves (12:00 less 9 h) is not counted
+        self.assertEqual(qr.ttfc_median(lines + ["2026-12-07T12:00:00Z TTFC old 32400"]), (450, 10))
         self.assertIsNone(qr.ttfc_median(["nothing"]))
 
     def test_a_landed_lane_is_timed_once_when_the_installed_compiler_contains_it(self):

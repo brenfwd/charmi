@@ -72,6 +72,8 @@ runner of before the hybrid model.  Standard library only.
 from __future__ import annotations
 
 import argparse
+import calendar
+import concurrent.futures
 import contextlib
 import datetime
 import fcntl
@@ -165,7 +167,8 @@ EVICT = True
 # that conflicts with the trunk is not sent to its author: one resolver per wave gets the bug queue entry
 # (dispatch_resolver) and the lane rides the wave after its resolution is pushed.
 WAVE = True
-WAVE_SPOT_TIMEOUT = 600  # seconds per `./x test` run of a wave's spot checks
+WAVE_SPOT_TIMEOUT = 300  # seconds per `./x test` run of a wave's spot checks; past it master-ci has them
+SPOT_PARALLEL = 3  # a wave's `./x test` runs at once (charmi.slice holds ~3 test runs; they share one dev build)
 RESOLVE_SECONDS = 1800  # a conflicted lane's resolver is dispatched again after this long without a push
 LIVE_COORD_DIR = "~/.local/share/charmi-coord"
 BUGS_JSONL = ""  # tests may set a path; else bugs_path()
@@ -603,6 +606,13 @@ def cmd_add(args: argparse.Namespace) -> int:
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
     if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
         print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
+    if not getattr(args, "no_lint", False) and "unittest" not in sys.modules:  # tests call merged_lint directly
+        red = merged_lint(top, tip)
+        if red:
+            print(f"queue: {lane} merged onto {ORIGIN_TRUNK} fails `./x lint`; the wave would evict it.  Fix it "
+                  f"(`./x ratchet --update`, split a long file), push and add again (--no-lint skips):\n{red}",
+                  file=sys.stderr)
+            return 1
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
     # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
@@ -629,6 +639,35 @@ def cmd_add(args: argparse.Namespace) -> int:
     if not args.no_start:
         ensure_service()
     return 0
+
+
+LINT_TREE = "~/.cache/charmi-tmp/queue-add-lint"  # the worktree `add` merges a lane in to lint it
+
+
+def merged_lint(top: str, tip: str, tree: str = "") -> str:
+    """The failing output of `./x preflight --only lint` (ratchet, file sizes, the lint tests; seconds) on `tip`
+    merged onto the trunk, in a worktree kept for it; "" when green, when the merge conflicts (the wave's resolver
+    owns that) or when the check cannot run.  2026-12-07: two of eight lanes were evicted by a ratchet the wave
+    found, 20-40 min each; here the author sees it before queueing."""
+    tree = tree or os.path.expanduser(LINT_TREE)
+    with file_lock("add-lint.lock"):
+        if not os.path.isdir(tree):
+            os.makedirs(os.path.dirname(tree), exist_ok=True)
+            if git(top, "worktree", "add", "-q", "--detach", tree, ORIGIN_TRUNK).returncode != 0:
+                return ""
+        git(tree, "reset", "-q", "--hard")
+        if git(tree, "checkout", "-q", "--detach", rev(top, ORIGIN_TRUNK)).returncode != 0:
+            return ""
+        if git(tree, "-c", "user.name=queue", "-c", "user.email=queue@localhost", "merge", "-q", "--no-edit",
+               tip).returncode != 0:
+            git(tree, "merge", "--abort")
+            return ""
+        try:
+            done = subprocess.run([os.path.join(tree, "x"), "preflight", "--only", "lint"], cwd=tree,
+                                  capture_output=True, text=True, timeout=300, check=False)
+        except subprocess.TimeoutExpired:
+            return ""
+        return "" if done.returncode == 0 else last_lines(done.stdout + done.stderr, 12)
 
 
 def cmd_edit(args: argparse.Namespace) -> int:
@@ -1073,23 +1112,31 @@ class Steps:
         base = rev(self.worktree, ORIGIN_TRUNK)
         lanes = merged_lane_tips(self.worktree)
         done = spot_progress(progress, tree, base, lanes)
-        results = []
+        def one(run: list[str]) -> tuple[bool, str]:
+            key = " ".join(run)
+            if key in done:
+                return True, "(green earlier on this tree: skipped)"
+            ok, text = self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
+                               timeout=WAVE_SPOT_TIMEOUT if WAVE else SPOT_CHUNK_TIMEOUT, write_log=False)
+            if not ok and WAVE and spot_timed_out(text):
+                # The cap, not a verdict: the wave lands and master-ci's full tier runs these tests after it.
+                log(f"SPOT-CAPPED ./x test {key[:200]}: no result in {WAVE_SPOT_TIMEOUT} s; left to master-ci")
+                ok, text = True, text + f"\n(spot cap: no result in {WAVE_SPOT_TIMEOUT} s; counted green, master-ci runs it)"
+            return ok, text
+
         with self.heavy_scope():
-            for run in runs:
-                key = " ".join(run)
-                if key in done:
-                    results.append((True, "(green earlier on this tree: skipped)"))
-                    continue
-                ok, text = self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
-                                   timeout=WAVE_SPOT_TIMEOUT if WAVE else SPOT_CHUNK_TIMEOUT, write_log=False)
-                if not ok and WAVE and spot_timed_out(text):
-                    # The cap, not a verdict: the wave lands and master-ci's full tier runs these tests after it.
-                    log(f"SPOT-CAPPED ./x test {key[:200]}: no result in {WAVE_SPOT_TIMEOUT} s; left to master-ci")
-                    ok, text = True, text + f"\n(spot cap: no result in {WAVE_SPOT_TIMEOUT} s; counted green, master-ci runs it)"
-                results.append((ok, text))
-                if ok and tree:
-                    done.append(key)
-                    write_json(progress, {"tree": tree, "base": base, "lanes": lanes, "done": done})
+            # The runs at once (2026-12-07: one after the other, a wave's lane tests and import-closure corpus
+            # tests took 10-17 min); an eviction or preemption raised in any run is raised here once all have ended.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=SPOT_PARALLEL if WAVE else 1) as pool:
+                futures = [pool.submit(one, run) for run in runs]
+                concurrent.futures.wait(futures)
+            results = [f.result() for f in futures]
+        for run, (ok, _) in zip(runs, results):
+            key = " ".join(run)
+            if ok and tree and key not in done:
+                done.append(key)
+        if tree:
+            write_json(progress, {"tree": tree, "base": base, "lanes": lanes, "done": done})
         out = "\n".join(f"$ ./x test {' '.join(run)}\n{text}" for run, (_, text) in zip(runs, results))
         ok = all(passed for passed, _ in results)
         self.write_stage_log("spot checks", ok, out)  # every run's output, once
@@ -1915,7 +1962,24 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
             record_gated(worktree, out)
         log(f"PASS {name} at {short(worktree)}")
         clear_trunk_red(name)
+        if WAVE and name == "regen" and "unittest" not in sys.modules:  # a test's wave builds nothing
+            prebuild_o2(worktree, steps.log_dir)
     return "", ""
+
+
+def prebuild_o2(worktree: str, log_dir: str, script: str = "") -> None:
+    """Start the -O2 build of the wave's head (publish_o2.sh, CHARMI_O2_SHA) beside its spot checks and never wait:
+    the head lands as it is, and the autopilot's install then finds the binary published instead of building it
+    (2026-12-07: ~5 min of every lane's TTFC).  A wave that does not land wasted one build."""
+    script = script or os.path.join(main_checkout(), "tools", "coord", "publish_o2.sh")
+    if not os.path.isfile(script):
+        return
+    sha = rev(worktree, "HEAD")
+    os.makedirs(log_dir, exist_ok=True)
+    with open(os.path.join(log_dir, "prebuild-o2.log"), "w", encoding="utf-8") as out:
+        subprocess.Popen(["sh", script], cwd=os.path.dirname(script), stdout=out, stderr=subprocess.STDOUT,
+                         env={**os.environ, "CHARMI_O2_SHA": sha}, start_new_session=True)
+    log(f"PREBUILD O2 {sha[:9]} (the autopilot's install reuses it)")
 
 
 def record_landing(worktree: str, train: list[Entry]) -> None:
@@ -3228,12 +3292,22 @@ def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
     return done
 
 
+WAVES_SINCE = "2026-12-07T04:18:00Z"  # the wave policy went live (321f8a9d6)
 TTFC_LINE = re.compile(r"\bTTFC (\S+) (\d+)$")
 
 
 def ttfc_median(lines: list[str], window: int = TTFC_WINDOW) -> tuple[int, int] | None:
-    """(median seconds, count) of the newest `window` TTFC lines of the queue log; None when there are none."""
-    values = [int(m.group(2)) for line in lines if (m := TTFC_LINE.search(line))][-window:]
+    """(median seconds, count) of the newest `window` TTFC lines of the queue log whose lane was added after the wave
+    policy went live (WAVES_SINCE; the line's time less its seconds); None when there are none.  The first TTFC pass
+    backfilled lanes queued days before the waves (2026-12-07: a 575 min median)."""
+    since = calendar.timegm(time.strptime(WAVES_SINCE, "%Y-%m-%dT%H:%M:%SZ"))
+    values = []
+    for line in lines:
+        m = TTFC_LINE.search(line)
+        with contextlib.suppress(ValueError):
+            if m and calendar.timegm(time.strptime(line[:20], "%Y-%m-%dT%H:%M:%SZ")) - int(m.group(2)) >= since:
+                values.append(int(m.group(2)))
+    values = values[-window:]
     if not values:
         return None
     return int(statistics.median(values)), len(values)
@@ -3264,6 +3338,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("lane")
     a.add_argument("--tests", default="", help='the lane\'s spot checks for ./x test, e.g. "tests.unit.test_x -k name"')
     a.add_argument("--no-start", action="store_true", help="do not start a runner")
+    a.add_argument("--no-lint", action="store_true",
+                   help="skip the lint of the lane merged onto the trunk (ratchet, file sizes) that `add` runs first")
     a.add_argument("--smoke", dest="smoke", action="store_true",
                    help="opt in: run the affected smoke (./ci.sh --smoke --affected) before queueing a gated lane "
                         "(slow when a batch holds the gate slots; red: not queued).  Off by default: the batch "
