@@ -144,6 +144,17 @@ class ToolchainPackageTests(ToolchainCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("K0001", r.stderr)
         self.assertIn("which is not a first-party package", r.stderr)
+        self.assertIn("the toolchain ships the packages `image`, `linalg`, `pdf`, `wasm`, `web`;", r.stderr)
+
+    def test_every_first_party_package_is_a_toolchain_dependency(self) -> None:
+        for name in ("image", "linalg", "pdf", "wasm"):
+            self.write(os.path.join(self.toolchain, "pkg", name, "charmi.toml"),
+                       f'[package]\nname = "{name}"\nversion = "0.1.0"\n')
+            self.write(os.path.join(self.toolchain, "pkg", name, "src", f"{name}.charmi"),
+                       "pub fn id() u32 { 1 }\n")
+            app = self.app(f'{name} = "toolchain"\n', main="pub fn main() i32 { 0 }\n")
+            r = self.charmi("check", cwd=app)
+            self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
 
     def test_a_toolchain_without_the_package(self) -> None:
         shutil.rmtree(os.path.join(self.toolchain, "pkg"))
