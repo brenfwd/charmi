@@ -104,6 +104,28 @@ class ResolverTest(QueueDirTest):
         self.assertFalse(qr.append_bug({"id": "x"}))
         self.assertEqual(self.bug_ids(), ["x"])
 
+    def close_bug(self, bug):
+        with open(os.path.join(os.path.dirname(self.bugs), "bugs-dispatched.txt"), "a", encoding="utf-8") as f:
+            f.write(bug + "\n")
+
+    def test_a_closed_bug_that_goes_red_again_is_filed_anew(self):
+        self.assertTrue(qr.append_bug({"id": "x"}))
+        self.assertFalse(qr.append_bug({"id": "x"}))  # open
+        self.close_bug("x")
+        self.assertTrue(qr.append_bug({"id": "x"}))
+        self.assertFalse(qr.append_bug({"id": "x"}))  # the refiling is open
+        self.close_bug("x-r2")
+        self.assertTrue(qr.append_bug({"id": "x"}))
+        self.assertEqual(self.bug_ids(), ["x", "x-r2", "x-r3"])
+
+    def test_closing_one_bug_does_not_close_another(self):
+        qr.append_bug({"id": "x"})
+        qr.append_bug({"id": "xy"})
+        self.close_bug("xy")
+        self.assertFalse(qr.append_bug({"id": "x"}))
+        self.assertTrue(qr.append_bug({"id": "xy"}))
+        self.assertEqual(self.bug_ids(), ["x", "xy", "xy-r2"])
+
     def test_the_bug_queue_does_not_re_append_an_open_bug_of_the_same_kind_and_lane(self):
         self.assertTrue(qr.append_bug({"id": "w1", "area": "queue: wave merge conflict", "lanes": ["a", "b"]}))
         self.assertFalse(qr.append_bug({"id": "w2", "area": "queue: wave merge conflict", "lanes": ["b", "a"]}))

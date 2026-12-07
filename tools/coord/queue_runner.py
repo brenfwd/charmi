@@ -80,6 +80,7 @@ import datetime
 import fcntl
 import hashlib
 import glob
+import itertools
 import json
 import os
 import re
@@ -3017,9 +3018,21 @@ def bug_key(item: dict) -> tuple[str, tuple[str, ...], str]:
     return item.get("area", ""), tuple(sorted(item.get("lanes") or [item.get("lane", "")])), item.get("stages", "")
 
 
+def is_filing_of(entry_id: str, base: str) -> bool:
+    """`entry_id` is `base` or one of its refilings (`base-r2`...)."""
+    return re.fullmatch(rf"{re.escape(base)}(-r\d+)?", entry_id) is not None
+
+
+def refiled_id(base: str, filed: set[str]) -> str:
+    """The id a bug whose earlier entries are all closed is filed under: `base`, else `base-r2`, `-r3`... (the
+    dispatcher closes an entry by its id, so a recurrence cannot reuse a closed one)."""
+    return next(i for i in (base, *(f"{base}-r{n}" for n in itertools.count(2))) if i not in filed)
+
+
 def append_bug(item: dict) -> bool:
-    """Append one entry to the bug queue (its dispatcher starts the fixer); False when its id is there already or an
-    OPEN entry (its id not yet in bugs-dispatched.txt beside the queue) has the same bug_key: one fixer per bug."""
+    """Append one entry to the bug queue (its dispatcher starts the fixer); False when an OPEN entry (its id not yet
+    in bugs-dispatched.txt beside the queue) has the same id or the same bug_key: one fixer per bug.  A bug whose
+    entries are all closed and goes red again is filed anew, as `<id>-r2`..."""
     path = bugs_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with file_lock("bugs"):
@@ -3027,12 +3040,15 @@ def append_bug(item: dict) -> bool:
         with contextlib.suppress(FileNotFoundError), open(os.path.join(os.path.dirname(path), "bugs-dispatched.txt"),
                                                           encoding="utf-8") as f:
             dispatched = set(f.read().split())
+        filed: set[str] = set()
         with contextlib.suppress(FileNotFoundError), open(path, encoding="utf-8") as f:
             for old in (json.loads(line) for line in f if line.strip().startswith("{")):
-                if old.get("id") == item["id"] or (old.get("id") not in dispatched and bug_key(old) == bug_key(item)):
+                filed.add(old.get("id", ""))
+                if old.get("id") not in dispatched and (is_filing_of(old.get("id", ""), item["id"])
+                                                        or bug_key(old) == bug_key(item)):
                     return False
         with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(item) + "\n")
+            f.write(json.dumps({**item, "id": refiled_id(item["id"], filed)}) + "\n")
     return True
 
 

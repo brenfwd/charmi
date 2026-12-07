@@ -146,7 +146,8 @@ def lowered(old: dict, cur: Counts, cur_items: Items, force: bool) -> dict:
         key = ITEM_OF_COUNT.get(name)
         if key:
             items[key] = cur_items[key] if take_cur else old["items"].get(key, [])
-    return {"counts": dict(sorted(counts.items())), "items": items}
+    # "limits": budgets of measurements ratchet cannot make here (tools/bootstrap_peak.py); only a person edits them
+    return {"counts": dict(sorted(counts.items())), "items": items, "limits": old.get("limits", {})}
 
 
 def run(root: str = ROOT, update: bool = False, force: bool = False, quiet: bool = False) -> int:

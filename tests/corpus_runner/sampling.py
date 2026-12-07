@@ -27,6 +27,20 @@ def sample_variants(case_name: str, flag_sets: list[list[str]], seed: str) -> li
     return [flag_sets[sample_hash(seed, case_name) % len(flag_sets)]]
 
 
+def parse_shard(text: str) -> tuple[int, int]:
+    """``K/N`` -> (K, N), 1 <= K <= N."""
+    k, _, n = text.partition("/")
+    if not (k.isdigit() and n.isdigit() and 1 <= int(k) <= int(n)):
+        raise ValueError(f"--shard wants K/N with 1 <= K <= N, got {text!r}")
+    return int(k), int(n)
+
+
+def select_shard(cases: list[TestCase], shard: tuple[int, int]) -> list[TestCase]:
+    """The cases of shard K of N: a stable hash of the case's path (not the seed), so the N shards partition the corpus."""
+    k, n = shard
+    return [c for c in cases if sample_hash("", c.name) % n == k - 1]
+
+
 def select_cache_smoke(cases: list[TestCase], seed: str = "", touched: list[TestCase] | None = None) -> list[TestCase]:
     """Deterministic ~32-case representative sample across single/multi run, reject, and test cases (D-2485);
     a non-empty ``seed`` (--sample-seed) rotates which cases of each kind are picked."""

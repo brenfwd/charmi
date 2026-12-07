@@ -111,7 +111,8 @@ def judge(parts: list[Part]) -> Judgement:
             r, i, f = judge_ci(part, labels)
             red += r
             infra += i
-            finished.update(f)
+            for stage, items in f.items():  # a stage run as several shards: one failing shard fails it
+                finished[stage] = finished.get(stage, []) + items
             continue
         stage = {"build": "charmc-build", "bootstrap": "bootstrap", "audit": "interp-audit"}[part.kind]
         if part.rc == TIMEOUT:
@@ -121,6 +122,9 @@ def judge(parts: list[Part]) -> Judgement:
             finished[stage] = (bootstrap_failures(part.log) if part.kind == "bootstrap" else []) or [base_results.WHOLE]
         else:
             finished[stage] = []
+    for stage in infra:  # a shard of the stage ran out of time: its other shards' result is not the stage's
+        if not any(stage == r for r in red):
+            finished.pop(stage, None)
     return Judgement(tuple(dict.fromkeys(red)), tuple(dict.fromkeys(infra)), finished)
 
 

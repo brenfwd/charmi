@@ -45,7 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 import staticlink
 import targets
 import wasm_seed
-from tests import compiler
+from tests import compiler, stdgraph
 from tests.procs import corpus_slice, corpus_wide, full_tier, scaled, workers
 from tests.run_tests import parse_expectations
 from tests.stdgraph import reaches
@@ -358,6 +358,86 @@ pub fn main() void {
     let _ = cores()
 }
 """
+
+
+WASM_ENTRY = os.path.join(REPO, "charmc", "src", "main_wasm.charmi")
+LOCAL_IMPORT = re.compile(r"^\s*(?:pub\s+)?import\s+([\w.]+)", re.M)
+# The std modules the wasm seed's charmc (main_wasm.charmi) may reach, through charmc/src and then std itself.  The seed
+# compiles charmc in 4 GiB of wasm32 memory (stage 0 peaked at 2.8 GB), and a module WASI cannot back is F0204:
+# a new entry is a deliberate choice (check that the wasm build still fits), a std module that grows an import of one
+# of WASM_EXCLUDED fails here, not in the next seed refresh.
+WASM_ALLOWED_STD = frozenset((
+    "ascii", "awslc", "base64", "bench", "blake2_raw", "collections", "collections.arena", "collections.base",
+    "collections.interner", "collections.map", "collections.seq", "collections.sort", "compress.adler32",
+    "compress.deflate", "compress.gzip", "compress.inflate", "compress.zip", "compress.zlib", "crypto.algo",
+    "crypto.ct", "crypto.error", "crypto.fips", "crypto.hash", "crypto.kdf", "crypto.mac", "crypto.random",
+    "crypto.secret", "crypto.sign.ed25519", "embed", "env", "event", "fs", "hash", "hash.crc32", "hash.fxhash",
+    "hash.hasher", "hash.siphash", "heap", "heap.cmalloc", "heap.gpa", "io", "json", "json.ct", "json.derive",
+    "json.write", "llvm", "llvm.c", "llvm.heavy", "llvm.ir", "llvm.passes", "llvm.target", "math", "math.float",
+    "math.libm", "mem", "meta", "meta.annotation", "meta.build", "meta.keypath", "meta.list", "meta.text", "netcap",
+    "os", "os.sigcap", "process", "process.pump", "rand", "sim", "str", "str.format", "str.num", "str.parse",
+    "str.utf8", "sync", "sync.cancel", "sync.channels", "sync.owned", "sync.wait", "sync.watch", "syntax", "sys",
+    "sys.errno_slot", "sys.linux", "sys.macos", "sys.seccomp", "sys.wasi", "target", "testing", "testing.fixtures",
+    "testing.fuzz_gen", "testing.fuzz_runner", "testing.snapshot", "time", "time.civil", "time.core", "time.error",
+    "time.tz", "time.tzdata", "time.tzif", "toml", "valgrind",
+))
+WASM_EXCLUDED_STD = ("fiber", "net", "http", "db")
+
+
+def charmc_file(dotted: str) -> str | None:
+    """The charmc/src file of the longest prefix of `dotted` that is a charmc module, else None."""
+    parts = dotted.split(".")
+    for n in range(len(parts), 0, -1):
+        f = os.path.join(REPO, "charmc", "src", *parts[:n]) + ".charmi"
+        if os.path.isfile(f):
+            return f
+    return None
+
+
+def wasm_std_closure() -> set[str]:
+    """The std modules (`json.write`) main_wasm.charmi reaches: its charmc/src imports, then std's own."""
+    seen: set[str] = set()
+    std_files: set[str] = set()
+    todo = [WASM_ENTRY]
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        with open(path, encoding="utf-8") as f:
+            for m in LOCAL_IMPORT.finditer(f.read()):
+                dotted = m.group(1)
+                found = stdgraph.std_file(dotted[4:]) if dotted.startswith("std.") else charmc_file(dotted)
+                if found is None:
+                    continue
+                if dotted.startswith("std."):
+                    std_files.add(found)
+                else:
+                    todo.append(found)
+    reached: set[str] = set()
+    todo = sorted(std_files)
+    while todo:
+        path = todo.pop()
+        if path not in reached:
+            reached.add(path)
+            todo.extend(stdgraph._imports(path))
+    return {os.path.relpath(p, stdgraph.STD)[: -len(".charmi")].replace(os.sep, ".") for p in reached}
+
+
+class WasmStdClosureTests(unittest.TestCase):
+    """What the wasm seed's charmc may import (no SDK needed: a static walk of the import lines)."""
+
+    def test_closure_stays_within_the_allowed_set(self):
+        extra = sorted(wasm_std_closure() - WASM_ALLOWED_STD)
+        self.assertEqual(extra, [], "std modules main_wasm.charmi newly reaches: allow them in WASM_ALLOWED_STD "
+                                    "after checking the seed's stage-0 memory (tools/ratchet.json limits)")
+
+    def test_fibers_net_http_and_db_are_out(self):
+        got = wasm_std_closure()
+        for prefix in WASM_EXCLUDED_STD:
+            with self.subTest(module=prefix):
+                self.assertEqual([m for m in got if m == prefix or m.startswith(prefix + ".")], [])
+        self.assertIn("sys.wasi", got)  # the walk finds std at all
 
 
 class BuildTests(unittest.TestCase):
