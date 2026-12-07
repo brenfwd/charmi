@@ -1419,27 +1419,10 @@ class SpotRunsTest(unittest.TestCase):
                 self.assertIn("test_ok -k y", logged)
                 self.assertTrue(steps.spot([["tests.unit.test_ok"]])[0])
             with open(seen, encoding="utf-8") as f:
-                self.assertEqual(sorted(f.read().splitlines()), ["test test tests.unit.test_bad",  # runs run at once
+                self.assertEqual(sorted(f.read().splitlines()), ["test test tests.unit.test_bad",
                                                                  "test test tests.unit.test_ok -k y", "test tests.unit.test_ok"])
         self.assertFalse(ok)
         self.assertIn("$ ./x test test tests.unit.test_ok -k y", out)
-
-
-class SpotParallelTest(unittest.TestCase):
-    """A wave's spot runs run at once: two runs that each wait for the other's start both finish."""
-
-    def test_runs_overlap(self):
-        with tempfile.TemporaryDirectory() as top:
-            with open(os.path.join(top, "x"), "w", encoding="utf-8") as f:
-                # each run marks its start, then waits (bounded) for the other's mark: green only when they overlap
-                f.write(f'#!/bin/sh\ntouch {top}/started-$2\nother=a; [ "$2" = a ] && other=b\n'
-                        f'for i in $(seq 100); do [ -e {top}/started-$other ] && exit 0; sleep 0.1; done\nexit 1\n')
-            os.chmod(os.path.join(top, "x"), 0o755)
-            with mock.patch.dict(os.environ, {"HOME": top, "CHARMI_QUEUE_DIR": top}), \
-                    mock.patch.object(qr, "mem_available_gib", lambda: 64.0), \
-                    mock.patch.object(qr, "WAVE", True):  # waves run in parallel, the memory gate admits both
-                ok, out = qr.Steps(top).spot([["a"], ["b"]])
-        self.assertTrue(ok, out)
 
 
 class SpotResumeTest(unittest.TestCase):
