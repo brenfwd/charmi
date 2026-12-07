@@ -9,7 +9,8 @@
 //     kind = "notify"          # simple (default) | notify (the program calls std.service.ready) | oneshot
 //     user = "dynamic"         # dynamic (DynamicUser=yes, the default) | root | an existing user's name
 //     state = true             # StateDirectory=NAME, WorkingDirectory=/var/lib/NAME (default true)
-//     listen = "127.0.0.1:8737"   # said after install and in the unit; the program's own default decides
+//     listen = "127.0.0.1:8737"   # a NAME.socket unit holds it (socket activation: std.http serves on it), so a
+//                              # restart drops no connection; a bare port is 127.0.0.1:PORT
 //     systemd = 252            # the oldest systemd it must run on (default 254: ImportCredential=)
 //     credentials = ["gemini_api_key"]   # systemd < 254: each is LoadCredential=NAME.ID
 //     network = ["unix", "inet", "inet6", "bluetooth"]   # RestrictAddressFamilies=AF_UNIX AF_INET ...; absent: no limit
@@ -428,6 +429,16 @@ pub fn unit_path(name: []u8, out: &mut List(u8)) Abort!void {
     put_all(out, &["lib/systemd/system/", name, ".service"])
 }
 
+/// Where the socket unit is staged: `lib/systemd/system/NAME.socket`.
+pub fn socket_path(name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["lib/systemd/system/", name, ".socket"])
+}
+
+/// Whether the service gets a `NAME.socket` unit: it listens (`listen`) and keeps running (not a oneshot).
+pub fn has_socket(s: &Service) bool {
+    s.listen.len() > 0 and not mem.eql(s.kind.as_slice(), "oneshot")
+}
+
 /// Where the secrets file is staged: `etc/NAME/NAME.env`, empty, mode 0600.
 pub fn env_file_path(name: []u8, out: &mut List(u8)) Abort!void {
     put_all(out, &["etc/", name, "/", name, ".env"])
@@ -452,7 +463,9 @@ pub fn unit_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8))
     }
     out.extend_from_slice("[Unit]\nDescription=")?
     put_unit_value(out, description)?
-    out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n\n")?
+    out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n")?
+    if has_socket(s) { put_all(out, &["Requires=", name, ".socket\nAfter=", name, ".socket\n"])? }
+    out.push(b'\n')?
     put_all(out, &["[Service]\nType=", s.kind.as_slice(), "\nExecStart=/usr/bin/", name, "\n"])?
     if not mem.eql(s.kind.as_slice(), "oneshot") { out.extend_from_slice("Restart=on-failure\n")? }
     identity_lines(s, name, out)?
@@ -461,6 +474,32 @@ pub fn unit_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8))
     out.extend_from_slice(HARDENING)?
     address_family_line(s, out)?
     Ok(out.extend_from_slice("\n[Install]\nWantedBy=multi-user.target\n")?)
+}
+
+/// The socket unit of a service that listens (`has_socket`): systemd holds the listening socket and passes it to
+/// each start of `NAME.service` (std.http serves on it), so during a restart connections wait in the kernel's
+/// backlog instead of being refused.  A bare port listens on 127.0.0.1.
+pub fn socket_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &[
+        "# Written by `charmi package` from charmi.toml [package.service] listen: holds the listening socket\n",
+        "# while ",
+        name,
+        ".service restarts.\n[Unit]\nDescription=",
+    ])?
+    put_unit_value(out, description)?
+    out.extend_from_slice(" (socket)\n\n[Socket]\nListenStream=")?
+    let listen = s.listen.as_slice()
+    if is_port(listen) { out.extend_from_slice("127.0.0.1:")? }
+    put_unit_value(out, listen)?
+    Ok(out.extend_from_slice("\n\n[Install]\nWantedBy=sockets.target\n")?)
+}
+
+fn is_port(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s {
+        if not ascii.is_digit(c) { return false }
+    }
+    true
 }
 
 // As whom the service runs, and its state directory.
@@ -599,6 +638,42 @@ test "before systemd 254 each credential is loaded by name" (alloc: mem.Allocato
     for absent in ["ImportCredential", "DynamicUser", "User=", "StateDirectory"] {
         testing.expect(mem.index_of_slice(u8, t, absent).is_none())?
     }
+}
+
+test "a service that listens gets a socket unit it requires" (alloc: mem.Allocator) {
+    defer let s = loaded(
+        alloc,
+        "[package]\nname = \"greet\"\n[package.service]\nkind = \"notify\"\nlisten = \"8737\"\n",
+    )?
+    testing.expect(has_socket(&s))?
+    defer var sock = List(u8).init(alloc)
+    socket_text(&s, "greet", "Say hello", &mut sock)?
+    let want =
+        \\# Written by `charmi package` from charmi.toml [package.service] listen: holds the listening socket
+        \\# while greet.service restarts.
+        \\[Unit]
+        \\Description=Say hello (socket)
+        \\
+        \\[Socket]
+        \\ListenStream=127.0.0.1:8737
+        \\
+        \\[Install]
+        \\WantedBy=sockets.target
+        \\
+    testing.expect(mem.eql(sock.as_slice(), want))?
+    defer var u = List(u8).init(alloc)
+    unit_text(&s, "greet", "Say hello", &mut u)?
+    testing.expect(
+        mem
+            .index_of_slice(u8, u.as_slice(), "Requires=greet.socket\nAfter=greet.socket\n\n")
+            .is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, u.as_slice(), "Type=notify\n").is_some())?
+    defer let none = loaded(alloc, "[package]\nname = \"greet\"\n[package.service]\n")?
+    testing.expect(not has_socket(&none))?
+    defer var v = List(u8).init(alloc)
+    unit_text(&none, "greet", "g", &mut v)?
+    testing.expect(mem.index_of_slice(u8, v.as_slice(), ".socket").is_none())?
 }
 
 test "a bad kind, user or version is refused with help" (alloc: mem.Allocator) {

@@ -22,6 +22,7 @@ import build.project
 import build.project.root_search
 import diagnostics
 import diagnostics.Abort
+import diagnostics.Diagnostic
 import diagnostics.Diagnostics
 import diagnostics.Severity
 import fmt.cli
@@ -77,6 +78,9 @@ pub const Plan = linear struct {
     roots: List(Str),
     /// The errors of each root before any rewrite: `verify` accepts no more than these.
     baseline: List(u32),
+    /// The errors of the roots before the pass's rewrites, a line each (`error_keys`): a rolled-back site is
+    /// reported with the first error not among them.
+    known: List(u8),
     files: List(File),
     /// The last pass's sites.
     pub sites: List(Site),
@@ -92,6 +96,8 @@ pub const Plan = linear struct {
     pass: u32,
     /// Every root type-checked, so every rule matched with sema's facts.
     pub typed: bool,
+    /// Some root had errors before the first rewrite (a migration's old API).
+    erred: bool,
     /// The counted work (`charmi fix --stats`).
     pub stats: fixpoint.Stats,
     /// The probe root (`probe_roots`): its path, not on disk, and its text, imports only; empty when none.
@@ -102,6 +108,7 @@ pub const Plan = linear struct {
         Plan {
             roots: List(Str).init(alloc),
             baseline: List(u32).init(alloc),
+            known: List(u8).init(alloc),
             files: List(File).init(alloc),
             sites: List(Site).init(alloc),
             texts: List(u8).init(alloc),
@@ -111,6 +118,7 @@ pub const Plan = linear struct {
             words: List(u8).init(alloc),
             pass: 0,
             typed: true,
+            erred: false,
             stats: fixpoint.Stats {},
             probe_path: List(u8).init(alloc),
             probe_text: List(u8).init(alloc),
@@ -121,6 +129,7 @@ pub const Plan = linear struct {
         let Plan {
             roots,
             baseline,
+            known,
             files,
             sites,
             texts,
@@ -130,6 +139,7 @@ pub const Plan = linear struct {
             words,
             pass: _,
             typed: _,
+            erred: _,
             stats: _,
             probe_path,
             probe_text,
@@ -138,6 +148,7 @@ pub const Plan = linear struct {
         probe_text.deinit()
         roots.deinit()
         baseline.deinit()
+        known.deinit()
         files.deinit()
         sites.deinit()
         texts.deinit()
@@ -279,6 +290,7 @@ pub fn collect(
     let alloc = plan.texts.alloc
     plan.pass +%= 1
     plan.baseline.clear()
+    plan.known.clear()
     plan.sites.clear()
     plan.notes.clear()
     if plan.pass == 1 { plugins_edits.required_words(set, &mut plan.words)? }
@@ -302,11 +314,15 @@ pub fn collect(
         defer var first = List(u8).init(alloc)
         let errors = analyze_root(env, plan, rpath.as_slice(), &mut an, &mut first)?
         plan.baseline.push(errors)?
+        error_keys(&an, &mut plan.known)?
         if plan.pass == 1 {
             reach(&an, &mut reached)?
             if k == 1 { probe_roots(&an, plan, reached.as_slice())? }
         }
-        if errors > 0 { plan.typed = false }
+        if errors > 0 {
+            plan.typed = false
+            if plan.pass == 1 { plan.erred = true }
+        }
         collect_root(set, &an, errors == 0, wanted.as_slice(), plan, problems)?
     }
     Ok()
@@ -329,9 +345,10 @@ fn collect_root(
         let sp = an.res.ast.span(ms.module) ?? continue
         if mem.index_of(u32, files.as_slice(), sp.file).is_some() { continue }
         let p = an.ds.file_path(sp.file)
-        if plan.file_of(p) is Some(f) and (plan.files.get(f) ?? continue).pass == plan.pass {
-            continue
-        }
+        // By real path: the probe's analysis names a file the entry's reached by another path.
+        real_of(p, &mut real)?
+        let known = plan.file_of(p) ?? plan.file_at_real(real.as_slice())? ?? usize.MAX
+        if plan.files.get(known) is Some(f) and f.pass == plan.pass { continue }
         if wanted.len > 0 {
             real_of(p, &mut real)?
             if not has_line(wanted, real.as_slice()) { continue }
@@ -473,7 +490,10 @@ fn checks(env: &Env, plan: &mut Plan, first: &mut List(u8)) Abort!bool {
         defer var an = Analysis.init(alloc)
         overlay(plan, &mut an)?
         first.clear()
-        if analyze_root(env, plan, rpath.as_slice(), &mut an, first)? > before { return Ok(false) }
+        if analyze_root(env, plan, rpath.as_slice(), &mut an, first)? > before {
+            first_new_error(&an, plan.known.as_slice(), first)?
+            return Ok(false)
+        }
     }
     first.clear()
     Ok(true)
@@ -482,9 +502,17 @@ fn checks(env: &Env, plan: &mut Plan, first: &mut List(u8)) Abort!bool {
 // Each file of `plan` whose text is not the one on disk, as an overlay of `an`.
 fn overlay(plan: &Plan, an: &mut Analysis) Abort!void {
     defer var text = List(u8).init(plan.texts.alloc)
+    defer var real = List(u8).init(plan.texts.alloc)
     var f: usize = 0
     while f < plan.file_count() {
-        if plan.render(f, &mut text)? { analysis.add_overlay(an, plan.path(f), text.as_slice())? }
+        if plan.render(f, &mut text)? {
+            analysis.add_overlay(an, plan.path(f), text.as_slice())?
+            // A probe's analysis loads the module by its real path.
+            real_of(plan.path(f), &mut real)?
+            if real.as_slice() != plan.path(f) {
+                analysis.add_overlay(an, real.as_slice(), text.as_slice())?
+            }
+        }
         f +%= 1
     }
     Ok()
@@ -530,7 +558,11 @@ fn analyze_root(
         true
     } else {
         match plan.file_of(path) {
-            Some(f) => plan.render(f, &mut text)?,
+            // Its text now, rewritten or not (`render` is false for the text as read, but fills `text`).
+            Some(f) => {
+                let _ = plan.render(f, &mut text)?
+                true
+            },
             None => false,
         }
     }
@@ -614,8 +646,7 @@ pub fn source_root(an: &Analysis, root: &mut List(u8)) Abort!bool {
 /// The errors `an` publishes; the first as `PATH:LINE:COL: CODE message` into `first` (`charmc rename` verifies
 /// with it too, lsp.refactor).
 pub fn errors_of(an: &Analysis, first: &mut List(u8)) Abort!u32 {
-    let n = an.ds.len()
-    let upto = if an.upto != 0xffffffff and u32_of(an.upto)? < n { u32_of(an.upto)? } else { n }
+    let upto = published(an)?
     var errors: u32 = 0
     var i: u32 = 0
     while i < upto {
@@ -624,21 +655,73 @@ pub fn errors_of(an: &Analysis, first: &mut List(u8)) Abort!u32 {
         let d = *(an.ds.get(id) ?? continue)
         if not (d.severity is Severity.Error) { continue }
         errors +%= 1
-        if errors > 1 { continue }
-        if d.has_span {
-            add(first, an.ds.file_path(d.span.file))?
-            let (line, col) = line_col(an.ds.file_text(d.span.file), d.span.start)
-            add(first, ":")?
-            add_dec(first, line)?
-            add(first, ":")?
-            add_dec(first, col)?
-            add(first, ": ")?
-        }
-        add(first, d.code.slice(0, d.code.len) ?? "")?
-        add(first, " ")?
-        add(first, an.ds.get_text(d.message))?
+        if errors == 1 { describe(an, &d, first)? }
     }
     Ok(errors)
+}
+
+// Each error `an` publishes as a line `PATH CODE message` onto `out`: no position, so a rewrite that moves an
+// error leaves its line unchanged.
+fn error_keys(an: &Analysis, out: &mut List(u8)) Abort!void {
+    var i: u32 = 0
+    while i < published(an)? {
+        let id = an.ds.item(i)
+        i +%= 1
+        let d = *(an.ds.get(id) ?? continue)
+        if not (d.severity is Severity.Error) { continue }
+        error_key(an, &d, out)?
+        add(out, "\n")?
+    }
+    Ok()
+}
+
+fn error_key(an: &Analysis, d: &Diagnostic, out: &mut List(u8)) Abort!void {
+    if d.has_span { add(out, an.ds.file_path(d.span.file))? }
+    add(out, " ")?
+    add(out, d.code.slice(0, d.code.len) ?? "")?
+    add(out, " ")?
+    add(out, an.ds.get_text(d.message))
+}
+
+// The first error of `an` whose key (`error_keys`) is not a line of `known` into `first` (cleared first), as
+// `errors_of` writes it; `first` stays as it was when every error is known.
+fn first_new_error(an: &Analysis, known: []u8, first: &mut List(u8)) Abort!void {
+    defer var key = List(u8).init(first.alloc)
+    var i: u32 = 0
+    while i < published(an)? {
+        let id = an.ds.item(i)
+        i +%= 1
+        let d = *(an.ds.get(id) ?? continue)
+        if not (d.severity is Severity.Error) { continue }
+        key.clear()
+        error_key(an, &d, &mut key)?
+        if has_line(known, key.as_slice()) { continue }
+        first.clear()
+        return describe(an, &d, first)
+    }
+    Ok()
+}
+
+// The number of diagnostics `an` publishes.
+fn published(an: &Analysis) Abort!u32 {
+    let n = an.ds.len()
+    Ok(if an.upto != 0xffffffff and u32_of(an.upto)? < n { u32_of(an.upto)? } else { n })
+}
+
+// `PATH:LINE:COL: CODE message` of `d` onto `out`.
+fn describe(an: &Analysis, d: &Diagnostic, out: &mut List(u8)) Abort!void {
+    if d.has_span {
+        add(out, an.ds.file_path(d.span.file))?
+        let (line, col) = line_col(an.ds.file_text(d.span.file), d.span.start)
+        add(out, ":")?
+        add_dec(out, line)?
+        add(out, ":")?
+        add_dec(out, col)?
+        add(out, ": ")?
+    }
+    add(out, d.code.slice(0, d.code.len) ?? "")?
+    add(out, " ")?
+    add(out, an.ds.get_text(d.message))
 }
 
 // The line and column (from 1, bytes) of offset `at` of `text`.
@@ -855,6 +938,11 @@ pub fn fix_inputs(
     }
     plan.stats.files = u32_of(files.len)?
     add_roots(env, ds, roots.as_slice(), plan)?
+    // A package's modules its entry does not reach (a test-only module, a `*_test_support` file, a generator)
+    // are roots too: the first pass folds them into one probe analysis (`probe_roots`).
+    if not given {
+        for f in files { plan.add_root(f.path)? }
+    }
     let none: [_][]u8 = []
     fix_point(env, set, if given { roots.as_slice() } else { &none }, typed_only, plan, problems)
 }
@@ -862,11 +950,22 @@ pub fn fix_inputs(
 /// What the last pass did not apply, into `out`: a note when the program does not type-check, each site
 /// `verify` rolled back with the compiler's first message, each find refused, a cycle or the pass limit.
 pub fn notes(plan: &Plan, set: &plugins.Set, out: &mut List(u8)) Abort!void {
-    if not plan.typed and (plan.stats.rewrites > 0 or plan.sites.len() > 0) {
+    if plan.erred and (plan.stats.rewrites > 0 or plan.sites.len() > 0) {
         add(
             out,
-            "note: the program does not type-check: the rules matched each file alone, as `charmi fmt` does\n  help: fix the errors first, or pass `--typed` to stop instead\n",
+            "note: the program had errors, so the rules matched by syntax, without types; a rewrite was kept ",
         )?
+        add(out, "when it added no error\n")?
+        if left_error(plan) is Some(e) {
+            add(out, "  help: `charmi check` lists the errors left (the first: ")?
+            add(out, e)?
+            add(
+                out,
+                "); a call the rules missed (through an alias, `const A = B`) needs a rule for the name it uses\n",
+            )?
+        } else {
+            add(out, "  = the program type-checks now\n")?
+        }
     }
     for s in plan.sites {
         if s.kept { continue }
@@ -882,4 +981,21 @@ pub fn notes(plan: &Plan, set: &plugins.Set, out: &mut List(u8)) Abort!void {
         add(out, "\n")?
     }
     add(out, plan.notes.as_slice())
+}
+
+// The first error the last pass's analyses still had (`known`), other than in the probe's own text.
+fn left_error(plan: &Plan) ?[]u8 {
+    let probe = plan.probe_path.as_slice()
+    let known = plan.known.as_slice()
+    var start: usize = 0
+    while start < known.len {
+        let end = start +%
+            (mem.index_of(u8, known.slice(start, known.len) ?? "", b'\n') ?? known.len -% start)
+        let line = known.slice(start, end) ?? ""
+        start = end +% 1
+        if line.len > 0 and not (probe.len > 0 and mem.starts_with(u8, line, probe)) {
+            return Some(line)
+        }
+    }
+    None
 }

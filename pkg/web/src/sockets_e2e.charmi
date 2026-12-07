@@ -5,6 +5,9 @@
 // `send_binary`) after a typed message.  Each broadcast is encoded once per codec in its
 // room, counted by `Rooms.encodes`.
 
+import session.SessionCookie
+import session.SessionOptions
+import session.User
 import sockets
 import sockets.RoomError
 import sockets.RoomOptions
@@ -24,6 +27,7 @@ import std.os.signal.Signal
 import std.str.String
 import std.sync.Channel
 import std.testing
+import std.time
 import std.wire
 
 const Note = struct { pub n: i64 }
@@ -467,4 +471,92 @@ test "rooms over JSON and std.wire: broadcast, close codes and reasons, a full r
     // a typed echo, then the raw layer
     testing.expect(seen_wire.echoed)?
     testing.expect(seen_wire.raw_text and seen_wire.raw_binary)?
+}
+
+// A socket that lives by its session: the app's cookie issuer and clock.
+const Watched = struct { sessions: SessionCookie, clock: &time.Clock }
+
+// The app's close code for a socket opened without a session.
+const CLOSE_SIGN_IN: u16 = 4401
+
+// Echoes each note while the session in the upgrade request's cookie lives.
+fn watched(app: &Watched, req: &http.Request, sock: &mut Socket(Note, Note)) !void {
+    defer let s = app.sessions.verify(req, app.clock.wall()) ?? {
+        sock.close_with(CLOSE_SIGN_IN, "sign in")
+        return Ok()
+    }
+    sock.watch(app.sessions.watch(&s, app.clock))
+    while sock.recv()? is Some(note) { sock.send(&note)? }
+    Ok()
+}
+
+const WATCHED_ROUTES = (sockets.socket("/watched", watched),)
+
+// What the watched socket's client saw: its note echoed, then the close after the logout.
+const SeenWatched = struct { echoed: bool, closed: u16, reason_ok: bool }
+
+fn watched_steps(env: &Env, addr: SocketAddr, app: &Watched, seen: &mut SeenWatched) !void {
+    let alloc = env.allocator()
+    let now = env.clock().wall()
+    defer let tok = app.sessions.issue_token(alloc, User { email: "ada@example.com" }, now)?
+    defer var cookie = List(u8).init(alloc)
+    cookie.extend_from_slice("Cookie: session=")?
+    cookie.extend_from_slice(tok.as_bytes())?
+    cookie.extend_from_slice("\r\n")?
+    defer var head = List(u8).init(alloc)
+    defer var c = Client.open(env, addr, "/watched", cookie.as_slice(), alloc)?
+    c.status(&mut head)?
+    c.send(ws.OP_TEXT, "{\"n\":7}", alloc)?
+    seen.echoed = next_is(&mut c, ws.OP_TEXT, "{\"n\":7}", alloc)?
+    // The user logs out (on another connection): the session is revoked server-side.
+    defer let s = app.sessions.verify_token(alloc, tok.as_bytes(), now) ?? return Ok()
+    let _ = app.sessions.revoke(&s, now)
+    c.send(ws.OP_TEXT, "{\"n\":8}", alloc)?
+    defer var reason = List(u8).init(alloc)
+    seen.closed = c.close_frame(&mut reason, alloc)?
+    seen.reason_ok = reason.as_slice() == "session revoked"
+    Ok()
+}
+
+test "a socket that watches its session closes with 1008 at logout, before taking another message" (
+    env: Env,
+) {
+    defer env.finish()
+    let alloc = env.allocator()
+    var srv = http.Server.bind(&env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sessions = SessionCookie.init(alloc, "0123456789abcdef0123456789abcdef", SessionOptions {
+        secure: false
+    })?
+    defer let app = Watched { sessions: sessions, clock: env.clock() }
+    var stops = Channel(Signal).init(alloc, 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var seen = SeenWatched { echoed: false, closed: 0, reason_ok: false }
+    var failed = false
+    let sched = Scheduler.init(alloc, env.clock())?
+    defer sched.close()
+    let server = sched.spawn_or_defer(E2E_STACK, fn |&mut srv, &app, &mut rx| () {
+        srv.run(&app, WATCHED_ROUTES, &mut rx)
+    })
+    let client = sched.spawn_or_defer(E2E_STACK, fn |
+        &env,
+        addr,
+        &app,
+        &mut seen,
+        &mut failed,
+        stop,
+    | () {
+        failed = watched_steps(&env, addr, &app, &mut seen).is_err()
+        _ = stop.try_send(Signal.Terminate)
+    })
+    client.join()
+    server.join()
+    testing.expect(not failed)?
+    testing.expect(seen.echoed)?
+    testing.expect_eq(sockets.CLOSE_POLICY, seen.closed)?
+    testing.expect(seen.reason_ok)?
 }

@@ -21,6 +21,7 @@ import sema.casts
 import sema.closures
 import sema.coerce as rc
 import sema.coerce_borrow
+import sema.coerce_support
 import sema.control
 import sema.control_support
 import sema.core
@@ -47,6 +48,7 @@ import sema.method_family
 import sema.methods
 import sema.methods_recv
 import sema.operand_release
+import sema.ops
 import sema.paths
 import sema.state
 import sema.state.Checker
@@ -588,6 +590,26 @@ fn mk_index(h: &mut Hir, ty: TypeId, sp: Span, base: HId, idx: HId, reported: bo
 
 /// `xs[i]`.  A macro call as the index is expanded first,
 /// so one that makes a range `a..b` slices like `xs[a..b]`.
+/// `xs[f()]` where the call splices to a range `a..b` / `a..=b`: checked as the slice `xs[a..b]`.
+fn range_as_slice(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    base: ast.NodeId,
+    idx: ast.NodeId,
+    sp: Span,
+) Abort!?HId {
+    let Some(Kind.Binary(b)) = node_kind(ck, idx) else { return Ok(None) }
+    if not (b.op is Op.DotDot or b.op is Op.DotDotEq) { return Ok(None) }
+    let se = ast.SliceExpr {
+        base: base,
+        lo: Some(b.lhs),
+        hi: Some(b.rhs),
+        inclusive: b.op is Op.DotDotEq
+    }
+    let n = ck.ast.add(sp, Kind.SliceExpr(se))?
+    Ok(Some(expr.check_expr(ck, bc, n, None)?))
+}
+
 pub fn check_index(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -607,11 +629,7 @@ pub fn check_index(
             vectors.expr_infer(ck, bc, ix0.base)?
             return expr.err_expr(&mut ck.hir, sp)
         }
-        if node_kind(ck, idx) is Some(Kind.Binary(b)) and b.op is Op.DotDot {
-            let se = ast.SliceExpr { base: ix0.base, lo: Some(b.lhs), hi: Some(b.rhs) }
-            let n = ck.ast.add(sp, Kind.SliceExpr(se))?
-            return expr.check_expr(ck, bc, n, None)
-        }
+        if range_as_slice(ck, bc, ix0.base, idx, sp)? is Some(sliced) { return Ok(sliced) }
         if idx.i != ui.i {
             ix = ast.Index { base: ix0.base, index: idx }
             e = ck.ast.add(sp, Kind.Index(ix))?
@@ -959,13 +977,10 @@ pub fn check_slice(
     let sp = expr.node_span(ck, e)
     let base = matching.check_expr(ck, bc, se.base, None)?
     var lo: ?HId = None
-    var hi: ?HId = None
     if se.lo is Some(x) {
         lo = Some(coerce_borrow.index_operand(ck, bc, x.i, expr.node_span(ck, se.base))?)
     }
-    if se.hi is Some(x) {
-        hi = Some(coerce_borrow.index_operand(ck, bc, x.i, expr.node_span(ck, se.base))?)
-    }
+    let hi = slice_end(ck, bc, e, se)?
     let bty = ty(ck, base)
     if is_err(bty) or opt_err(ck, lo) or opt_err(ck, hi) { return expr.err_expr(&mut ck.hir, sp) }
     if is_never(bty) { return Ok(base) }  // diverges at its base
@@ -1061,6 +1076,46 @@ pub fn check_slice(
     let a64 = i64.try_from(a.mag) ?? 0
     let n64 = i64.try_from(b.mag -% a.mag) ?? 0
     mk_make_slice(ck, sty, sp, r, a64, n64)
+}
+
+/// The exclusive end of a slice expression: its `hi`, or `last + 1` for `xs[lo..=last]`.
+fn slice_end(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, se: ast.SliceExpr) Abort!?HId {
+    var hi: ?HId = None
+    if se.hi is Some(x) {
+        hi = Some(coerce_borrow.index_operand(ck, bc, x.i, expr.node_span(ck, se.base))?)
+    }
+    if se.inclusive { return Ok(Some(inclusive_end(ck, e, hi)?)) }
+    Ok(hi)
+}
+
+/// The exclusive end of `xs[lo..=last]`: `last + 1`, folded when `last` is a literal.  The `+ 1` cannot overflow
+/// once the subslice is in bounds (`last < xs.len`), and its check is proven with the bound (decisions
+/// inclusive-range).  `xs[lo..=]` has no last index: an error expression.
+fn inclusive_end(ck: &mut Checker, e: ast.NodeId, last: ?HId) Abort!HId {
+    let sp = expr.node_span(ck, e)
+    let h = last ?? {
+        let msg = ck.ds.text("an inclusive slice `xs[a..=]` needs its last index")?
+        let help = ck.ds.text(
+            "write `xs[a..]` for the rest of `xs`, or `xs[a..=b]` to end at index `b`",
+        )?
+        casts.err(ck, "S0001", msg, sp, "missing last index", help)?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    let t = ty(ck, h)
+    if is_err(t) { return Ok(h) }
+    let hsp = stmts.hspan(ck, h)
+    if casts.int_lit(ck, h) is Some(v) {
+        let next = hir.IntVal { neg: false, mag: v.mag +% 1 }
+        return coerce_support.mk_int_lit(&mut ck.hir, t, hsp, next, false)
+    }
+    let one = coerce_support.mk_int_lit(
+        &mut ck.hir,
+        t,
+        hsp,
+        hir.IntVal { neg: false, mag: 1 },
+        false,
+    )?
+    ops.mk_binary(ck, t, hsp, "add", h, one, hsp)
 }
 
 /// `h` is a mutable borrow expression, `&mut place`.

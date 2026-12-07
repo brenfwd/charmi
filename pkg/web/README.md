@@ -64,10 +64,28 @@ fn finish(db: &Db, req: &http.Request, res: &mut http.Response) !void {
 
 and list it in `ROUTES`: `http.post("/api/todos/{id}/done", finish)`.
 
+## Security
+
+- **CSRF is refused by default**, by std.http's server for every route: a POST, PUT, PATCH or DELETE that the
+  browser says came from another site (`Sec-Fetch-Site`, or `Origin` against `Host`) gets 403 before your handler
+  runs.  Your own pages, forms and `fetch` calls pass with no token.  A route that must take cross-site posts (a
+  webhook, a bearer-token API called from other origins): `http.post("/hooks/x", hook).cross_origin()`.  Session
+  cookies are `HttpOnly`, `Secure` and `SameSite=Lax` by default.
+- **Logout revokes.**  `sessions.logout(req, res, now)` revokes the session server-side (a copied cookie gets 401)
+  and clears it; `sessions.logout_everywhere(email)` ends every session of a user (a
+  password change).  Revocations live in memory by
+  default; several processes share a `RevocationStore` (an SQL table: `is_revoked`, `revoke`, `generation`, `bump`
+  on two indexed tables) given to `sessions.use_store(dyn web.RevocationStore(&store))`.
+- **Sockets end with their session.**  In the socket handler, after checking the cookie:
+  `sock.watch(app.sessions.watch(&session, env.clock()))`.  On logout or expiry the socket closes with 1008
+  (`"session revoked"`, `"session expired"`); `SocketOptions.max_age` bounds it.  std.rpc servers:
+  `ServerOptions { peer_check: Some(rpc.peer_check(T, &check)), max_conn_age: Some(..) }`.
+
 ## Next
 
 - [docs/std/29-http.md](../../docs/std/29-http.md): routes, guards, cookies, Server-Sent Events, shutdown.
 - [docs/std/30-typed-sql.md](../../docs/std/30-typed-sql.md): the ORM's statements, rows, transactions and migrations.
 - [docs/front-ends.md](docs/front-ends.md): a TypeScript or bundled front end served by `web.Site`;
   [push.md](docs/push.md) and [sockets.md](docs/sockets.md) for push notifications and WebSockets.
-- `charmi package` makes a release archive (`charmi new` writes the `version` it needs).
+- `charmi package` makes a release archive (`charmi new` writes the `version` it needs);
+  [docs/deploying.md](docs/deploying.md): zero-downtime redeploys under systemd.

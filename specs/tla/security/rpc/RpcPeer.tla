@@ -5,7 +5,8 @@
 \* bytes before the handshake ends), and an operator who revokes a grant.
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Conns, MaxCalls
+CONSTANTS Conns, MaxCalls,
+    PeerCheck   \* TRUE: ServerOptions.peer_check asked before each call (sec-web); FALSE: roles fixed at accept
 
 VARIABLES
     phase,    \* conn -> "idle" | "handshake" | "open" | "closed"
@@ -37,12 +38,16 @@ HandshakeOk(c) == \* secure(): handshake, peer_identity, Conn.open; serve_accept
     /\ roles' = [roles EXCEPT ![c] = granted]
     /\ UNCHANGED <<early, granted, served, ncalls>>
 
-\* serve_conn -> invoke: role check against the Peer captured at accept.
+\* serve_conn -> invoke: role check against the Peer captured at accept.  With PeerCheck, may_call asks
+\* the operator's current grant first; a no closes the connection (Error.Unauthenticated) unserved.
 Call(c) ==
     /\ phase[c] = "open" /\ ncalls < MaxCalls
-    /\ served' = served \cup {[c |-> c, ok |-> roles[c], granted |-> granted, early |-> early[c]]}
     /\ ncalls' = ncalls + 1
-    /\ UNCHANGED <<phase, early, roles, granted>>
+    /\ IF PeerCheck /\ ~granted
+         THEN /\ phase' = [phase EXCEPT ![c] = "closed"] /\ UNCHANGED served
+         ELSE /\ served' = served \cup {[c |-> c, ok |-> roles[c], granted |-> granted, early |-> early[c]]}
+              /\ UNCHANGED phase
+    /\ UNCHANGED <<early, roles, granted>>
 
 Revoke ==   \* operator removes the grant (or the client's cert is revoked)
     /\ granted /\ granted' = FALSE

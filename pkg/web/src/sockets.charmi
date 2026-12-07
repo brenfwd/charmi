@@ -40,6 +40,7 @@
 // Fiber-safety: a socket's frames are written only by its own fiber; a broadcast appends to each member's queue
 // under the rooms' lock and rings the member's one-slot bell, which its `recv` waits on beside the socket.
 
+import session.SessionWatch
 import std.collections.List
 import std.fiber
 import std.fiber.JoinHandle
@@ -85,6 +86,9 @@ pub const SocketOptions = struct {
     pub protocols: [][]u8 = &[],
     /// The message encoding.
     pub codec: Codec = Codec.Auto,
+    /// The longest a socket that `watch`es its session stays open (then it closes with 1008 "session expired",
+    /// and the client reconnects with a fresh session); None: until the session expires.
+    pub max_age: ?Duration = None,
 
     /// 64 KiB messages (a bound on what one client can make the server hold; raise it for uploads), a ping after
     /// 30 s of quiet (inside the 60 s idle timeout of nginx's `proxy_read_timeout` and of AWS and Google Cloud
@@ -130,6 +134,9 @@ pub const WIRE = wire.Protocol {
 /// The `Sec-WebSocket-Protocol` a client offers for binary std.wire frames.
 pub const WIRE_SUBPROTOCOL: []u8 = "charmi.wire"
 
+/// RFC 6455's "policy violation": a socket whose session was revoked or expired (`Socket.watch`).
+pub const CLOSE_POLICY: u16 = 1008
+
 /// RFC 6455's "unsupported data": a text frame on a wire socket, or a packet id `In` has no variant for.
 pub const CLOSE_UNSUPPORTED: u16 = 1003
 
@@ -169,6 +176,8 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
         pinged: bool,
         // the last message `recv_bytes` took, undecoded
         raw: List(u8),
+        // the session this socket lives by (`watch`): revoked or expired, the socket closes
+        guard: ?SessionWatch,
 
         const Self = @This()
         /// The message types (`web.socket` reads them off the handler).
@@ -201,8 +210,21 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
                 alloc: alloc,
                 frames_at_ping: 0,
                 pinged: false,
-                raw: List(u8).init(alloc)
+                raw: List(u8).init(alloc),
+                guard: None,
             })
+        }
+
+        /// Ties the socket to a session (`sessions.watch(&session, env.clock())`): once the session is logged out
+        /// (`logout`, `logout_everywhere`), expires, or the socket passes `SocketOptions.max_age`, no further message
+        /// is taken and the socket closes with 1008 and the reason.  The socket notices within `ping_every` while
+        /// the client is quiet, and before handing over any message.
+        pub fn watch(self: &mut Self, w: SessionWatch) void {
+            let limited = match self.opts.max_age {
+                Some(age) => w.limit(age),
+                None => w,
+            }
+            if mem.replace(&mut self.guard, Some(limited)) is Some(old) { old.deinit() }
         }
 
         /// The next message from the client as an `In`; None once the socket is closed (the client closed it, went
@@ -304,9 +326,11 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
                 frames_at_ping,
                 pinged,
                 raw,
+                guard,
             } = self
             session.deinit()
             raw.deinit()
+            if guard is Some(g) { g.deinit() }
         }
 
         // Writes what the session queued.
@@ -351,9 +375,9 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
                     self.close(ws.CLOSE_GOING_AWAY)
                     continue
                 }
-                self.up.conn.set_timeout(Some(self.opts.ping_every))
+                self.up.conn.set_timeout(Some(self.wait_for()))
                 let cancel = match bell {
-                    Some(b) => Cancel.of(b),
+                    Some(b) => Cancel.from(b),
                     None => self.up.stop,
                 }
                 match self.up.conn.read_or(cancel, &mut buf) {
@@ -376,6 +400,32 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
             }
         }
 
+        // Closes the socket (1008, with the reason) when its watched session ended; whether it did.  A closed socket
+        // takes no further message.
+        fn guard_ended(self: &mut Self) bool {
+            if self.session.closed() { return false }
+            let why = match &self.guard {
+                Some(g) => g.ended() ?? return false,
+                None => return false,
+            }
+            self.close_with(CLOSE_POLICY, why)
+            true
+        }
+
+        // How long one read waits: `ping_every`, or less when the watched session ends sooner.
+        fn wait_for(self: &Self) Duration {
+            let left = match &self.guard {
+                Some(g) => g.remaining(),
+                None => return self.opts.ping_every,
+            }
+            // at least 1 ms: a zero timeout would mean none
+            if left.as_nanos() < self.opts.ping_every.as_nanos() {
+                left.max(Duration.from_millis(1))
+            } else {
+                self.opts.ping_every
+            }
+        }
+
         // Ping a quiet client; close one quiet since the last ping.
         fn keepalive(self: &mut Self) SocketError!void {
             let heard = self.session.frames != self.frames_at_ping
@@ -391,8 +441,10 @@ pub fn Socket(comptime In: type, comptime Out: type) type {
         }
 
         // The next whole message, as an `In` or (with `raw`) copied to `self.raw`; None when none is whole (or the session ended:
-        // bad JSON or a malformed packet is 1007, an unknown packet id or a text frame on a binary socket 1003).
+        // bad JSON or a malformed packet is 1007, an unknown packet id or a text frame on a binary socket 1003; a
+        // watched session that ended is 1008, before any message is taken).
         fn take_message(self: &mut Self, raw: bool) ?Next(In) {
+            if self.guard_ended() { return None }
             let m = match self.session.process() {
                 Ok(Some(m)) => m,
                 Ok(None) => return None,

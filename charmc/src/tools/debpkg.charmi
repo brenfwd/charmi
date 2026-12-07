@@ -51,8 +51,11 @@ const SYSTEMD_RELOAD: []u8 =
     \\    systemctl daemon-reload >/dev/null || true
     \\fi
     \\
-/// `postinst`, with `{UNITS}` the staged units: systemd rereads its units, then the first install enables and starts
-/// them (a unit that does not start says where to look, and the install still succeeds); an upgrade restarts them.
+/// `postinst`, with `{UNITS}` the staged units, `{RESTART}` those but sockets and `{SOCKETS}` the sockets: systemd
+/// rereads its units, then the first install enables and starts them (a unit that does not start says where to
+/// look, and the install still succeeds); an upgrade restarts the services only.  A socket unit stays up and holds
+/// the listening socket, so connections wait in its backlog while the new version starts.  The first upgrade from a
+/// package without the socket stops the service that holds the port, then starts the socket and the service.
 const POSTINST: []u8 =
     \\#!/bin/sh
     \\set -e
@@ -61,7 +64,17 @@ const POSTINST: []u8 =
     \\    if [ -z "$2" ]; then
     \\        systemctl enable --now {UNITS} || echo "{UNITS} did not start: journalctl -u {UNITS}" >&2
     \\    else
-    \\        systemctl try-restart {UNITS} || true
+    \\        for socket in {SOCKETS}; do
+    \\            service="${socket%.socket}.service"
+    \\            if ! systemctl is-active --quiet "$socket" && systemctl is-enabled --quiet "$service"; then
+    \\                systemctl stop "$service" || true
+    \\                systemctl enable --now "$socket" || true
+    \\            fi
+    \\        done
+    \\        systemctl try-restart {RESTART} || true
+    \\        for socket in {SOCKETS}; do
+    \\            systemctl is-enabled --quiet "$socket" && systemctl start "${socket%.socket}.service" || true
+    \\        done
     \\    fi
     \\fi
     \\
@@ -74,6 +87,8 @@ const PRERM: []u8 =
     \\fi
     \\
 const UNITS_KEY: [_][]u8 = ["UNITS"]
+const POSTINST_KEYS: [_][]u8 = ["UNITS", "RESTART", "SOCKETS"]
+const SOCKET_SUFFIX: []u8 = ".socket"
 const ZSH_SITE: []u8 = "share/zsh/site-functions/"
 const ZSH_VENDOR: []u8 = "share/zsh/vendor-completions/"
 
@@ -392,11 +407,15 @@ fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.S
     unit_list.sort_with(fn (a, b) { bytes_less(*a, *b) })?
     conf_list.sort_with(fn (a, b) { bytes_less(*a, *b) })?
     defer var units = List(u8).init(alloc)
+    defer var restart = List(u8).init(alloc)
+    defer var sockets = List(u8).init(alloc)
     for u in unit_list.iter() {
-        if units.len() > 0 { units.push(b' ')? }
-        units.push(b'\'')?
-        units.extend_from_slice(*u)?
-        units.push(b'\'')?
+        push_quoted(&mut units, *u)?
+        if mem.ends_with(*u, SOCKET_SUFFIX) {
+            push_quoted(&mut sockets, *u)?
+        } else {
+            push_quoted(&mut restart, *u)?
+        }
     }
     defer var conffiles = List(u8).init(alloc)
     for p in conf_list.iter() {
@@ -408,15 +427,33 @@ fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.S
     control_text(c, (bytes +% KIB -% 1) / KIB, &mut text)?
     let _ = control.put("control", text.as_slice(), false)?
     if conffiles.len() > 0 { let _ = control.put("conffiles", conffiles.as_slice(), false)? }
-    if units.len() > 0 { stage_unit_scripts(units.as_slice(), control)? }
+    if units.len() > 0 {
+        stage_unit_scripts(units.as_slice(), restart.as_slice(), sockets.as_slice(), control)?
+    }
     Ok()
 }
 
-// `postinst`, `prerm` and `postrm` for the space-separated `units`.
-fn stage_unit_scripts(units: []u8, control: &mut packager.Staging) Abort!void {
+fn contains(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part).is_some() }
+
+// `unit`, shell-quoted, appended to the space-separated `list`.
+fn push_quoted(list: &mut List(u8), unit: []u8) Abort!void {
+    if list.len() > 0 { list.push(b' ')? }
+    list.push(b'\'')?
+    list.extend_from_slice(unit)?
+    Ok(list.push(b'\'')?)
+}
+
+// `postinst`, `prerm` and `postrm` for the space-separated `units`: `restart` those but sockets, `sockets` the rest.
+fn stage_unit_scripts(
+    units: []u8,
+    restart: []u8,
+    sockets: []u8,
+    control: &mut packager.Staging,
+) Abort!void {
     let vals: [_][]u8 = [units]
+    let postinst_vals: [_][]u8 = [units, restart, sockets]
     defer var postinst = List(u8).init(control.names.alloc)
-    packager.expand(POSTINST, &UNITS_KEY, &vals, &mut postinst)?
+    packager.expand(POSTINST, &POSTINST_KEYS, &postinst_vals, &mut postinst)?
     defer var prerm = List(u8).init(control.names.alloc)
     packager.expand(PRERM, &UNITS_KEY, &vals, &mut prerm)?
     let _ = control.put("postinst", postinst.as_slice(), true)?
@@ -715,6 +752,22 @@ test "symlinks install under usr/ in the deb without inflating Installed-Size" (
     defer var deb = List(u8).init(alloc)
     testing.expect(write_deb(alloc, &sample(), &files, 7, "", &mut deb)?)?
     testing.expect(mem.starts_with(deb.as_slice(), AR_MAGIC))?
+}
+
+test "an upgrade restarts the service, never its socket, and migrates an install without one" (
+    alloc: mem.Allocator,
+) {
+    defer var files = packager.Staging.init(alloc)
+    testing.expect(files.put("lib/systemd/system/greet.service", "[Unit]\n", false)?)?
+    testing.expect(files.put("lib/systemd/system/greet.socket", "[Socket]\n", false)?)?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    let post = control.data_of(control.items.get(1) ?? return Err(testing.fail("missing postinst")))
+    testing.expect(contains(post, "systemctl enable --now 'greet.service' 'greet.socket'"))?
+    testing.expect(contains(post, "systemctl try-restart 'greet.service' ||"))?
+    testing.expect(not contains(post, "try-restart 'greet.service' 'greet.socket'"))?
+    testing.expect(contains(post, "for socket in 'greet.socket'; do"))?
+    testing.expect(contains(post, "systemctl stop \"$service\""))?
 }
 
 test "unit names are validated, drop-ins and templates skipped, and scripts shell-quoted" (

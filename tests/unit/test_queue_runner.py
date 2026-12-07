@@ -26,6 +26,9 @@ spec = importlib.util.spec_from_file_location("queue_runner", os.path.join(COORD
 qr = importlib.util.module_from_spec(spec)
 sys.modules["queue_runner"] = qr  # fast_lane imports it by name: the same module, so the tests' patches reach it
 spec.loader.exec_module(qr)
+# These tests drive the gated machinery (prechecks, smoke, bootstrap) that waves skip; tests/unit/test_queue_wave.py
+# covers the wave mode the live runner uses.
+qr.WAVE, qr.PRECHECK = False, True
 import fast_lane  # noqa: E402
 import lane_class  # noqa: E402
 classify_real = lane_class.classify
@@ -313,6 +316,14 @@ class QueueRepo:
         if branch != "master":
             git(self.main, "push", "-q", "-f", "origin", branch)
             git(self.main, "checkout", "-q", "master")
+            self.fetch_runner()
+
+    def fetch_runner(self):
+        """The runner's checkouts are clones of their own: they see a push once they fetch, as the runner's own
+        fetches would have it by then."""
+        for path in (getattr(self, "worktree", ""), getattr(getattr(self, "fast_steps", None), "worktree", "")):
+            if path and os.path.isdir(path):
+                git(path, "fetch", "-q", "origin")
 
     def add(self, lane, tests="", *flags):
         out = io.StringIO()
@@ -323,7 +334,9 @@ class QueueRepo:
     def run_queue(self, once=False):
         args = type("Args", (), {"once": once, "idle": 0, "forever": False})()
         with contextlib.redirect_stdout(io.StringIO()):
-            return qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None, fast_steps=self.fast_steps)
+            code = qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None, fast_steps=self.fast_steps)
+        git(self.main, "fetch", "-q", "--prune", "origin")  # the runner's checkouts are clones of their own
+        return code
 
     def fixer(self, *removed, merge=None, touch=None):
         """A fixer: on a branch from origin/integ, merges `merge` (keeping its side), removes files or adds the file
@@ -356,6 +369,7 @@ class QueueRepo:
         return git(self.main, "ls-tree", "-r", "--name-only", "origin/master").split()
 
     def master_text(self, name):
+        git(self.main, "fetch", "-q", "origin")
         return git(self.main, "show", f"origin/master:{name}")
 
     def events(self):
@@ -1472,6 +1486,37 @@ class SpotResumeTest(unittest.TestCase):
             self.assertFalse(qr.HEAVY.is_set())
             self.assertFalse(os.path.exists(marker))
 
+    def test_a_prechecks_own_spot_stage_does_not_preempt_it(self):
+        """Regression (2026-12-06): the precheck's spot checks set HEAVY, which is its preempt signal: it dropped itself forever."""
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):
+            precheck, batch = qr.Steps(top), qr.Steps(top)
+            precheck.heavy = False
+            precheck.preempt = qr.HEAVY.is_set
+            self.assertFalse(precheck.preempt())  # no batch: prechecks run
+            with precheck.heavy_scope():
+                self.assertFalse(precheck.preempt())
+            with batch.heavy_scope():  # a batch's heavy stage defers it
+                self.assertTrue(precheck.preempt())
+            self.assertFalse(precheck.preempt())  # the batch ended: prechecks resume
+
+    def test_a_prechecks_smoke_probe_does_not_preempt_it(self):
+        """Regression (2026-12-07): a precheck's smoke re-run on master (a probe) set HEAVY and dropped the precheck."""
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):
+            precheck = qr.Steps(top)
+            precheck.heavy = False
+            seen = []
+            with mock.patch.object(precheck, "ensure_dev_charmc", return_value=(True, "")), \
+                    mock.patch.object(precheck, "sh", side_effect=lambda *a, **k: (seen.append(qr.HEAVY.is_set()), (True, ""))[1]):
+                precheck.smoke(["std-link"])
+            self.assertEqual(seen, [False])
+
+    def test_a_batch_that_aborts_in_its_heavy_stage_leaves_no_heavy_state(self):
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):
+            with self.assertRaises(RuntimeError), qr.Steps(top).heavy_scope():
+                raise RuntimeError("aborted")
+            self.assertFalse(qr.HEAVY.is_set())
+            self.assertFalse(os.path.exists(os.path.join(top, qr.HEAVY_FILE)))
+
 
 class CandidateSeedTest(unittest.TestCase):
     """A candidate seed built after a landing is named by its source tree hash, pinned by the next train only once it
@@ -2139,6 +2184,8 @@ class RegenInALaneTest(unittest.TestCase):
             shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
             for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # decisions.py commits through tools/vcs.py
                 shutil.copy(os.path.join(ROOT, "tools", name), os.path.join(repo, "tools", name))
+            with open(os.path.join(repo, "tools", "cdep_build.py"), "w", encoding="utf-8") as f:
+                f.write("")  # regen.sh runs `cdep_build.py recipes`; the table is not under test here
             os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
             files = [("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"), ("a.txt", "a\n")]
             if notes:

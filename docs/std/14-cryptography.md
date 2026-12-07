@@ -83,7 +83,7 @@ let mut client = ccfg.session("example.com")?                     // feed / take
 // Resumption: ClientConfig.builder(alloc).session_cache(64) keeps sessions by server name (off by default:
 // it lets a server link a client's connections); session.resumed() / stream.resumed() say a handshake resumed.
 // One line to a server: let mut s = tls.connect(env, "example.com:443")?   // blocking, io.Reader/io.Writer
-// Poller loops: tls.Conn.new(alloc, session, tcp)?; conn.register(&mut poller, TOKEN)?; conn.on_ready(..)?
+// Poller loops: tls.Conn.init(alloc, session, tcp)?; conn.register(&mut poller, TOKEN)?; conn.on_ready(..)?
 // std.pipe: std.pipe.tls.Layer sits between the transport and a pipe.Stack (TLS records reframe bytes).
 // Turning verification off is spelled out: ClientConfig.builder(alloc).insecure().skip_verify().build()?
 

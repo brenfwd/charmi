@@ -4,10 +4,13 @@
 \* exchange 1433-1434), then a WebSocket upgrade whose handler owns the
 \* connection (sockets.charmi SocketRoute.serve 520-572) and reads messages
 \* (Socket.next 341-377 -> take_message -> websocket.charmi Session.process).
-\* The app checks the session cookie in the handler, once, at the upgrade.
+\* The app checks the session cookie in the handler at the upgrade; with Watch the handler
+\* also calls Socket.watch(sessions.watch(..)), and take_message checks the watch before every message
+\* (guard_ended: revoked or expired closes with 1008).
 EXTENDS Naturals
 
-CONSTANTS Users, MaxReq, ReuseCtx  \* ReuseCtx: buggy mode, auth ctx kept per connection
+CONSTANTS Users, MaxReq, ReuseCtx,  \* ReuseCtx: buggy mode, auth ctx kept per connection
+    Watch   \* TRUE: the socket watches its session (sec-web); FALSE: checked at the upgrade only
 
 VARIABLES
     ctx,      \* the auth context the handler sees ("none" or a user)
@@ -38,11 +41,15 @@ Upgrade(u) ==   \* handler checks the cookie, then loops on recv
     /\ ctx' = IF ReuseCtx /\ ctx # "none" THEN ctx ELSE u
     /\ UNCHANGED <<nreq, valid, bad>>
 
-\* Session.process returns a message only while phase # Closed (websocket.charmi:419).
+\* Session.process returns a message only while phase # Closed (websocket.charmi:419).  A watched socket
+\* whose session ended closes (1008) instead of handing the message over.
 Msg ==
     /\ phase = "ws"
-    /\ bad' = IF ~valid[wsuser] THEN bad \cup {"expired"} ELSE bad
-    /\ UNCHANGED <<ctx, sender, nreq, phase, valid, wsuser>>
+    /\ IF Watch /\ ~valid[wsuser]
+         THEN /\ phase' = "closed" /\ UNCHANGED bad
+         ELSE /\ bad' = IF ~valid[wsuser] THEN bad \cup {"expired"} ELSE bad
+              /\ UNCHANGED phase
+    /\ UNCHANGED <<ctx, sender, nreq, valid, wsuser>>
 
 MsgAfterClose ==   \* frames buffered behind a close: process breaks at Closed
     /\ phase = "closed"
@@ -50,6 +57,7 @@ MsgAfterClose ==   \* frames buffered behind a close: process breaks at Closed
 
 Close == /\ phase = "ws" /\ phase' = "closed" /\ UNCHANGED <<ctx, sender, nreq, valid, wsuser, bad>>
 
+\* The session expires, or is revoked (logout, logout_everywhere).
 Expire(u) == /\ valid[u] /\ valid' = [valid EXCEPT ![u] = FALSE]
              /\ UNCHANGED <<ctx, sender, nreq, phase, wsuser, bad>>
 

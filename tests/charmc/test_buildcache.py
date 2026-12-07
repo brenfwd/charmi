@@ -998,6 +998,67 @@ class PhaseTimesTests(CacheCase):
         self.assertNotIn("parsed_files", warm["counters"], "a hit parses nothing")
 
 
+class TimingsTests(CacheCase):
+    """`--timings` (docs/tooling.md "Where the time goes"): the table on stderr; rows are counted, durations never
+    compared."""
+
+    def test_timings_table(self) -> None:
+        r = self.run_charmc(["check", "src/main.charmi", "--no-cache", "--timings"])
+        self.assertEqual(r.status, 0, r.show())
+        err = r.stderr.decode()
+        lines = err.splitlines()
+        self.assertIn("timings (wall clock):", lines, err)
+        start = lines.index("timings (wall clock):") + 1
+        stages = []
+        for line in lines[start:]:
+            if not line.startswith("  ") or line.startswith("    ") or line.endswith(":"):
+                break
+            stages.append(line.split()[0])
+        for stage in ("parse", "resolve", "sema", "total"):
+            self.assertIn(stage, stages, err)
+        self.assertEqual(stages[-1], "total", err)
+        for title in ("  sema, by step:", "  sema, the slowest function bodies (with what they check on demand):"):
+            self.assertIn(title, lines, err)
+        steps = lines.index("  sema, by step:") + 1
+        self.assertEqual([ln.split()[0] for ln in lines[steps:steps + 7]],
+                         ["module", "items", "constants", "signatures", "generic", "bodies", "used"], err)
+
+    def test_env_scope_walks_grow_linearly(self) -> None:
+        """Regression guard (lane check-perf): sema's walks of a scope's comptime entries visit that scope's entries,
+        not every entry of the program, so doubling the generic instances about doubles the visits (a scan of
+        every entry per walk quadruples them)."""
+        def visits(n: int) -> int:
+            src = os.path.join(self.tmp, f"gen{n}.charmi")
+            fns = "".join(f"fn gen{i}(comptime T: type, x: T) T {{ x }}\n" for i in range(n))
+            calls = "".join(f"    let _ = gen{i}(u32, {i})\n    let _ = gen{i}(u64, {i})\n" for i in range(n))
+            write(src, fns + "pub fn main() void {\n" + calls + "}\n")
+            return PhaseTimesTests.times(self, ["check", src, "--no-cache"])["counters"].get("env_scope_visits", 0)
+        small, big = visits(40), visits(80)
+        self.assertGreater(small, 0)
+        self.assertLess(big, 3 * small, (small, big))
+
+    def test_sql_query_memo_keys_stay_small(self) -> None:
+        """Regression guard (lane sql-check-perf): the typed-SQL checker passes its `Parser` (whose tokens hold
+        comptime-only `TokenTree`s, but no `type`) through many small helpers.  Those calls are not memoized, so no
+        call encodes the whole parser and schema as a key: the canonical-text bytes do not grow with the number of
+        queries (memoizing them encoded ~50 KB per `tok(p)` call, about 7 MB per query)."""
+        def canon_bytes(queries: int) -> int:
+            src = os.path.join(self.tmp, f"sql{queries}.charmi")
+            fields = "".join(f"    pub c{c}: ?[]u8,\n" for c in range(20))
+            reads = "".join(f"    let r{q} = db.query_as(Row, {{ SELECT id, c0 FROM items WHERE id > {q} }})?\n"
+                            f"    r{q}.deinit()\n" for q in range(queries))
+            write(src, "import std.db.orm\nimport std.db.sqlite\nimport std.str.String\n"
+                  f"const Item = struct {{\n    @orm.primary_key pub id: i64,\n{fields}}}\n"
+                  "const Db = orm.Database(struct { pub items: Item }, sqlite.Driver)\n"
+                  "const Row = struct { pub id: i64, pub c0: ?String }\n"
+                  f"pub fn read(db: &mut Db) !void {{\n{reads}    Ok()\n}}\npub fn main() void {{}}\n")
+            return PhaseTimesTests.times(self, ["check", src, "--no-cache"])["counters"].get("ct_canon_bytes", 0)
+        one, four = canon_bytes(1), canon_bytes(4)
+        self.assertGreater(one, 0)
+        # about 0.1 MB a query is its instances (row checks, the Query struct); the parser keys were ~7 MB a query
+        self.assertLess(four - one, 3 * 250_000, (one, four))
+
+
 class CacheCommandTests(CacheCase):
     def test_dir(self) -> None:
         r = self.run_charmc(["cache", "dir"])

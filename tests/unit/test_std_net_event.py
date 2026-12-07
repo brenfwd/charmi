@@ -77,7 +77,7 @@ class CompileTests(unittest.TestCase):
 
     def test_events_zero_is_c0005(self):
         src = self.write("ev0.charmi", "import std.event\n"
-                         "pub fn main() void {\n    let e = event.Events(0).new()\n    let _ = e.len()\n}\n")
+                         "pub fn main() void {\n    let e = event.Events(0).init()\n    let _ = e.len()\n}\n")
         r = charmc(["check", src])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("error[C0005]: Events needs room for at least one event", r.stderr)

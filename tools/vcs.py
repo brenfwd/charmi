@@ -11,10 +11,9 @@ command, used the jj way: a lane's workspace is described first (`worktree_add(i
 clean tree or a stash, merges are `jj new A B -m` (one two-parent merge per lane), and a conflict never aborts:
 the conflicted change is kept and `conflicts()` lists it for a resolve task.  `undo()` / `op_log()` recover.
 
-The one exception, until the jj cut-over: scratch worktrees a tool owns outright (the queue runner's
-integration worktree, master-ci's, seed_step's) are git worktrees in both modes (`git_worktree_add`).  They are
-not the colocated checkout: nobody edits them, jj never snapshots them, and their merges, resets and reverts stay
-git there, so the runner behaves identically in either mode.
+Scratch checkouts a tool owns outright and only reads master in (master-ci's, seed_step's) are git worktrees in
+both modes (`git_worktree_add`).  The queue runner's are colocated jj clones of their own (`runner_clone`): it
+builds batches with jj there and keeps git for resets and pushes (docs/tooling.md "Git or jj").
 
 jj facts relied on: a colocated git HEAD is detached; bookmarks never advance by themselves (`commit` moves the
 workspace's bookmark); jj runs no git hooks, so `commit` and `merge` check the message themselves (no
@@ -26,11 +25,13 @@ Python: `import vcs` (tools/ on sys.path).  Shell: `. tools/coord/vcs.sh` for th
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 
 
 KINDS = ("git", "jj")
@@ -149,7 +150,9 @@ def head(cwd: str = ".") -> str:
     if kind(cwd) == "git":
         return _run(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
     template = 'if(description, commit_id, parents.map(|c| c.commit_id()).join("\\n")) ++ "\\n"'
-    return _jj(cwd, "log", "--no-graph", "-r", "@", "-T", template, read_only=True).stdout.split()[0]
+    # not read-only: in a colocated checkout a plain git command (the runner's `git reset --hard`) may have moved HEAD,
+    # and jj sees that only when it imports, which --ignore-working-copy skips (2026-12-07: a stale head refused a gate)
+    return _jj(cwd, "log", "--no-graph", "-r", "@", "-T", template).stdout.split()[0]
 
 
 def resolve(ref: str, cwd: str = ".") -> str:
@@ -279,6 +282,7 @@ def push(branch_name: str, src: str | None = None, cwd: str = ".", remote: str =
     if kind(cwd) == "git":
         flags = ["-q", *(["-f"] if force else []), *(["-u"] if upstream else [])]
         return git(cwd, "push", *flags, remote, f"{src}:refs/heads/{branch_name}" if src else branch_name)
+    snapshot(cwd)  # the pushed change must hold every edit
     if src is not None:
         commit_id = rev(src, cwd)
         if not commit_id:
@@ -385,6 +389,45 @@ def _workspace_dir(name: str, cwd: str) -> str:
     raise VcsError(f"no jj workspace named {name}")
 
 
+STALE_LOCK_SECONDS = 60
+SNAPSHOT_TRIES = 5
+
+
+def _index_locks(cwd: str) -> list[str]:
+    """The git index.lock files a jj snapshot of `cwd` may trip on: the repo's own and its workspaces'."""
+    gd = git_dir(cwd)
+    found = [os.path.join(gd, "index.lock")]
+    wt = os.path.join(gd, "worktrees")
+    if os.path.isdir(wt):
+        found += [os.path.join(wt, d, "index.lock") for d in os.listdir(wt)]
+    return [p for p in found if os.path.exists(p)]
+
+
+def snapshot(cwd: str = ".") -> None:
+    """Snapshot the jj working copy at `cwd` for sure.  A watchman background snapshot (watchman 4.9, jj 0.47
+    colocated) can leave a stale git index.lock; `jj st` then prints "Error: Failed to reset Git HEAD state" and
+    silently misses files.  A lock older than STALE_LOCK_SECONDS is removed and `jj st` runs again until it prints
+    no `Error`; VcsError after SNAPSHOT_TRIES.  git: nothing to do."""
+    if kind(cwd) != "jj":
+        return
+    out = ""
+    for attempt in range(SNAPSHOT_TRIES):
+        now = time.time()
+        for lock in _index_locks(cwd):
+            with contextlib.suppress(OSError):
+                if now - os.path.getmtime(lock) > STALE_LOCK_SECONDS:
+                    os.remove(lock)
+        done = _jj(cwd, "status", check=False)
+        out = done.stdout + done.stderr
+        if done.returncode == 0 and "Error" not in out:
+            return
+        if "working copy is stale" in out:  # another workspace rewrote @: update-stale snapshots it first
+            _jj(cwd, "workspace", "update-stale", check=False)
+            continue
+        time.sleep(min(2 ** attempt, 10))
+    raise VcsError(f"jj snapshot of {cwd} keeps failing: {out.strip()[-500:]}")
+
+
 def workspace_remove(name: str, cwd: str = ".", force: bool = False) -> str:
     """Remove workspace (git: worktree) `name` without losing work; returns the removed directory.  jj snapshots
     the workspace first (`jj st` there: edits no jj command ever saw would otherwise vanish with no op-log trace),
@@ -404,7 +447,7 @@ def workspace_remove(name: str, cwd: str = ".", force: bool = False) -> str:
                            f"`git push -u origin <branch>`, or pass --force")
         git(main, "worktree", "remove", "--force", path, check=True)
         return path
-    _jj(path, "st")  # the snapshot
+    snapshot(path)
     lost = _jj(path, "log", "--no-graph", "-r", f"(::{name}@ ~ ::remote_bookmarks()) ~ empty()", "-T",
                'change_id.short() ++ " " ++ description.first_line() ++ "\\n"', read_only=True).stdout.strip()
     if lost and not force:
@@ -473,12 +516,46 @@ def merge(base: str, other: str, message: str, cwd: str = ".", set_branch: str =
     return sha
 
 
+def runner_clone(path: str, ref: str, source: str) -> bool:
+    """A checkout of the queue runner's own: a colocated jj repo cloned from `source` (objects hard-linked, origin
+    the same remote), detached at `ref`.  Untracked files are never snapshotted (build output); no watchman."""
+    url = git(source, "remote", "get-url", "origin").stdout.strip()
+    steps = [["git", "clone", "-q", "--no-checkout", git_dir(source), path],
+             ["git", "-C", path, "remote", "set-url", "origin", url],
+             ["git", "-C", path, "fetch", "-q", "--prune", "origin"],
+             ["git", "-C", path, "checkout", "-q", "--detach", ref],
+             ["jj", "git", "init", "--colocate", "--quiet", path],
+             ["jj", "-R", path, "config", "set", "--repo", "snapshot.auto-track", "none()"]]
+    # no watchman: the runner is machine-driven and snapshots when it runs jj; a background snapshot could race its git
+    # commands or leave a stale index.lock
+    steps.append(["jj", "-R", path, "config", "set", "--repo", "fsmonitor.backend", "none"])
+    steps.append(["jj", "-R", path, "status", "--quiet"])
+    for argv in steps:
+        if _run(argv, cwd=source, check=False).returncode != 0:
+            return False
+    return True
+
+
+def resolve_task(base: str, other: str, message: str, cwd: str = ".", fetch: tuple[str, ...] = ()) -> str:
+    """The merge of `other` into `base` (jj revisions such as `master@origin`) as a new change of the jj repo at
+    `cwd`, conflicts and all, for a fixer to resolve on (`jj new CHANGE`); its change id.  `fetch`: the bookmarks
+    fetched first.  "" in a git checkout or when it cannot be made."""
+    if kind(cwd) != "jj":
+        return ""
+    if fetch:
+        _jj(cwd, "git", "fetch", "--quiet", *[a for b in fetch for a in ("-b", b)], check=False, read_only=True)
+    done = _jj(cwd, "new", "--no-edit", base, other, "-m", message, check=False, read_only=True)
+    made = re.search(r"Created new commit (\w+)", done.stderr)
+    return made.group(1) if done.returncode == 0 and made else ""
+
+
 def fast_forward(to: str, cwd: str = ".") -> bool:
     """Move the checkout (and its branch) forward to `to`; False when that is not a fast-forward or the checkout
     has uncommitted tracked changes.  jj: the bookmark moves; an empty `@` starts afresh on `to`, a working-copy
     change with content is rebased onto `to` (no clean tree needed, no stash)."""
     if kind(cwd) == "git":
         return git(cwd, "merge", "-q", "--ff-only", to).returncode == 0
+    _jj(cwd, "git", "import", "--quiet", check=False)  # a plain `git fetch` moved refs jj has not seen yet
     target = rev(to, cwd)
     if target and is_ancestor(target, "HEAD", cwd):
         return True  # already there, as `git merge --ff-only`

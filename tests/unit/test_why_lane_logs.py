@@ -65,3 +65,22 @@ class WhyLaneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WhyMasterCiTests(unittest.TestCase):
+    """`why master-ci` reads only the run its `latest` verdict names, not an older run's stale stage table."""
+
+    def test_only_the_latest_runs_logs(self):
+        with tempfile.TemporaryDirectory() as logs:
+            ci = os.path.join(logs, "master-ci")
+            os.makedirs(ci)
+            for sha, row in (("old0", "examples FAIL 3"), ("new1", "corpus FAIL 9")):
+                with open(os.path.join(ci, f"{sha}.out"), "w") as f:
+                    f.write(f"{row}\nGATE FAILED\n")
+            with open(os.path.join(ci, "latest"), "w") as f:
+                f.write("new1 RED corpus\n")
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"CHARMI_GATE_LOG_DIR": logs, "CHARMI_QUEUE_DIR": logs}), redirect_stdout(out):
+                run.cmd_why(mock.Mock(lane="master-ci", k=None))
+            self.assertIn("new1.out", out.getvalue())
+            self.assertNotIn("old0", out.getvalue())

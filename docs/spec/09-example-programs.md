@@ -101,7 +101,7 @@ import std.thread
 import std.collections.List
 
 pub fn main(env: &Env) !void {
-    serve(&env)?
+    serve(env)?
     Ok()
 }
 

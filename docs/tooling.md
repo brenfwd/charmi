@@ -286,6 +286,28 @@ EOF
 Drop `--diff` to write.  For one pattern, no plugin: `charmi fix -e 'InboxSender($t) => Sender($t)' --diff`.  The
 example is the `std.fiber.Inbox` to `std.sync.Channel` rename, run by `tests/lsp/test_fix_inline_rule.py`.
 
+After a rename the code no longer type-checks (`N0004 no associated function named `new``): that is the case these
+rules exist for.  `charmi fix` then matches the rules by syntax, without types, keeps each rewrite that adds no
+error, and says whether the program type-checks afterwards; `--typed` refuses instead.  Every module of the package
+is matched, also those only tests reach (`*_test_support` files).  A rename of an associated function takes two
+rules per type, the bare and the qualified name:
+
+```
+charmi fix --rule - --diff <<'EOF'
+import std.syntax.Rule
+
+pub const rules = [
+    Rule { name: "zlib", on: .Code("Zlib($t).new($..a)"), action: .Rewrite, message: "now init", rewrite: "Zlib($t).init($..a)" },
+    Rule { name: "zlib-m", on: .Code("$m.Zlib($t).new($..a)"), action: .Rewrite, message: "now init", rewrite: "$m.Zlib($t).init($..a)" },
+    // A call through a local alias (`const Zlib = pipe.Zlib(pipe.Leb128)`) is matched by the alias's name.
+    Rule { name: "zlib-alias", on: .Code("Zlib.new($..a)"), action: .Rewrite, message: "now init", rewrite: "Zlib.init($..a)" },
+]
+EOF
+```
+
+Syntax matching does not follow an alias: a call left behind shows as the same `N0004` in `charmi check`, and the
+note says so.  `tests/lsp/test_fix_migrate.py` runs this case.
+
 ### Migrating to a new charmc
 
 1. Commit or stash your work: `charmi fix` refuses a dirty tree unless `--allow-dirty`.
@@ -441,6 +463,7 @@ plugin rule with a built-in rule's name takes its place.
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
 | `missing-docs` | pedantic | a `pub` function or constant without `///` | - |
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
+| `naming-verbs` | style | a `pub fn new` / `of` / `create` (`File.create` aside) or a `pub` type named `*Failure` (std naming rule) | - |
 | `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
 | `needless-ok` | pedantic | `Ok()` / `Ok({})` ending an `E!void` function or a test (kept after a call that would become the tail) | removes it |
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
@@ -652,6 +675,35 @@ variables decide whether it runs again.  Undeclared dependencies (a global tool 
 `env`.  A step is stopped after
 30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
 
+## Where the time goes: `--timings`
+
+`charmi check --timings` (also `build`, `run`, `test`) prints, on stderr, where each compile's time went: the
+stages slowest first, in seconds and percent of the whole, then `sema`'s steps, its ten slowest function bodies
+and its ten slowest modules.  A body's time includes what it checks on demand: the generic instances it makes,
+the comptime calls it evaluates and the callee bodies sema needs first.
+
+```
+$ charmi check --timings --no-cache
+timings (wall clock):
+  sema                                                80.540 s  75.9 %
+  borrow                                               2.583 s   2.4 %
+  parse                                                1.235 s   1.2 %
+  ...
+  total                                              106.122 s 100.0 %
+  sema, by step:
+    bodies                                            71.902 s  67.8 %
+    ...
+  sema, the slowest function bodies (with what they check on demand):
+    api.handle                                         9.120 s   8.6 %
+  sema, the slowest modules (their functions' bodies):
+    api                                               20.311 s  19.1 %
+```
+
+A cache hit compiles nothing, so its table is the replay alone: add `--no-cache` to time a compile.  The times are
+wall clock, so a loaded machine inflates them; compare runs on the same machine.  `CHARMI_PHASE_TIMES=FILE` is the
+machine-readable form (a JSON line per compile with the stage times and the cache and work counters, `=-` a raw
+table), for scripts and the compiler's own tests (docs/internals/12-driver-and-cli.md "Phase times").
+
 ## charmi explain
 
 `charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
@@ -744,10 +796,56 @@ is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
 - **Conflicts** never abort in jj: a conflicted merge or rebase is kept and `vcs conflicts [REVSET]` lists it, to be
   resolved in place (`jj new <change>`, fix, `jj squash`).  git mode keeps git's behaviour: the merge or rebase is
   aborted and reported.
-- **Exception until the jj cut-over:** the scratch worktrees a tool owns (the queue runner's, master-ci's, seed_step's,
-  publish_o2's) stay git worktrees in both modes (`git-worktree-add`), so the runner's resets, merges and reverts are
-  unchanged.  At the cut-over (the main checkout moves to jj) the runner keeps a conflicting lane in the train as a
-  conflicted merge (`vcs.merge` + `vcs.conflicts`) and emits a resolve task instead of CONFLICT and a hold for its
-  author (TODO in `merge_train`).
+- **The queue runner (jj since 2026-12-07):** its checkouts (charmi-queue, -fast, -precheck) are colocated jj
+  clones of their own (`vcs.runner_clone`: no shared op log with the agents' workspaces; untracked build output is
+  never snapshotted; fsmonitor is off: background snapshots would race the runner's git
+  commands).  A batch is one `jj new BATCH LANE` merge change per lane (`merge_queue.merge_lanes`), so master-ci's
+  first-parent bisect still names a lane; generated files are settled on the merge change (goldens, VS Code
+  snapshots and decision drafts take the batch's side and are regenerated, ratchet and style baselines go through
+  `merge_drivers`, `docs/decisions.md`/`docs/backlog.md` are a union).  A lane that still conflicts with the trunk
+  leaves the batch and is held with a **resolve task**: its conflicted merge is a change in the main jj repo
+  (`vcs.resolve_task`), named in the hold (`jj new CHANGE`, resolve, `jj squash`, `jj bookmark set LANE -r CHANGE`,
+  `jj git push -b LANE`).  A clash with another lane of the batch only defers it.  A master that moved is merged in
+  as one more merge change; master itself is pushed with `git push HEAD:master`, which a server refuses unless it is
+  a fast-forward (`jj git push` would force a moved bookmark).  master-ci, seed_step and publish_o2 keep git
+  worktrees for their read-only checkouts of master.
 
 Tests: `tests/unit/test_vcs.py` runs every operation in a temp git repo and a temp colocated jj repo.
+
+## Profiling
+
+Every binary charmc builds is profiler-ready, in `dev` and `release` alike: each function keeps a frame pointer
+(LLVM `"frame-pointer"="all"`, as LLVM-libc is built), carries unwind tables (`uwtable`, `.eh_frame`), and the
+link keeps `.symtab` (readable names such as `charmi.parse` and `charmi.main.{closure#4}`; nothing is stripped
+unless you pass `--strip-all` through the link arguments).  Stacks therefore cross fibers and the libc startup.
+
+```
+perf record -g ./target/release/app && perf report --no-children      # frame-pointer stacks, no flags needed
+samply record ./target/release/app                                    # opens the Firefox Profiler
+charmi build --release -g                                             # add DWARF: source lines in perf/samply
+perf report --no-children -g caller,0.5,callee,function,percent,srcline
+```
+
+`-g` is full DWARF; without it you get function names but no lines.  `perf record --call-graph dwarf` also works
+but is heavy; prefer `-g` (frame pointers).  Inlined functions show as their caller unless `-g` is given.  There
+is no `charmi run --profile`: `perf`/`samply` already take the binary as an argument, and a wrapper would only hide
+which tool and options were used.  Frame pointers cost a register and a push/pop per non-leaf function: not measurable on a call-heavy
+benchmark here (binary +0.5%), 1-2% in the literature, the price Go, Fedora and Ubuntu pay for working profiles by
+default.
+
+## Packaging services: `charmi package`
+
+`[package.service]` in `charmi.toml` makes `charmi package` write a hardened systemd unit (`NAME.service`, a
+dynamic user, systemd credentials; the keys are documented in `charmc/src/tools/sdunit.charmi`).  A service that
+sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
+
+- `NAME.socket` (`ListenStream=` the `listen` address; a bare port is `127.0.0.1:PORT`) owns the listening socket.
+  `NAME.service` has `Requires=`/`After=NAME.socket`; std.http finds the socket systemd passes (`LISTEN_FDS`,
+  `std.service.listen_fds`) and serves on it instead of binding, with no app code.
+- `kind = "notify"`: `http.serve` says `READY=1` once its routes are up (after the startup work that runs before
+  it, migrations included) and `STOPPING=1` when SIGTERM comes; it then stops accepting, finishes the requests in
+  flight, closes pkg/web sockets with 1001 (clients reconnect) and exits 0.  systemd's `TimeoutStopSec=` bounds the
+  drain.
+- An upgrade (`dpkg -i`, `rpm -U`) restarts only the service.  The socket stays up, so connections made during the
+  swap wait in the kernel's backlog and are served by the new version.  The first upgrade from a package without the
+  socket stops the old service (it holds the port), enables and starts the socket, then starts the service.

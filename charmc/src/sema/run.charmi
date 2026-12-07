@@ -62,6 +62,8 @@ import sema.state_values.ConstValue
 import sema.state_values.CtVal
 import sema.state_values.not_ported
 import sema.tests
+import sema.timings
+import sema.timings.Timer
 import sema.types
 import sema.types.Types
 import sema.types_walk.contains_param
@@ -70,12 +72,14 @@ import sema.visibility
 import std.collections.List
 import std.mem
 import std.mem.Allocator
+import std.time
 import support.ids
 import support.ids.ModId
 import support.ids.SymId
 
 /// The phases of a program check.
-pub fn run_phases(ck: &mut Checker) Abort!void {
+/// The phases, their steps and function bodies timed by `tm` (`--timings`; off: `Timer.init(.., None)`).
+pub fn run_phases(ck: &mut Checker, tm: &mut Timer) Abort!void {
     let n = u32.try_from(ck.res.mods.len())?
     // 0. module-level macro calls, per module, before anything else is
     // checked
@@ -93,12 +97,14 @@ pub fn run_phases(ck: &mut Checker) Abort!void {
     er?
     visibility.bind_pending_imports(ck)?
     public_names.collect(ck)?  // before any type is made or printed
+    tm.step("module macros")?
     // 1. items that are not supported yet, attributes
     m = 0
     while m < n {
         phase1_module(ck, ModId.try_from(m)?)?
         m +%= 1
     }
+    tm.step("items")?
     if ck.v.sema_stop_items { return Ok() }
     // 2. constants: creates struct types, folds integer constants
     m = 0
@@ -138,6 +144,7 @@ pub fn run_phases(ck: &mut Checker) Abort!void {
     layout_checks.check_recursive_structs(ck)?
     layout_checks.check_struct_sizes(ck)?
     nominal.check_late_linear_lifts(ck)?  // sources that were still being defined ( (g))
+    tm.step("constants and comptime items")?
     // 3. signatures, module by module in source order (associated fns
     // after their struct)
     m = 0
@@ -166,22 +173,14 @@ pub fn run_phases(ck: &mut Checker) Abort!void {
         None => if ck.res.entry_main { entry.check_imported_main(ck)? },
     }
     ffi.check_extern_names(ck)?
+    tm.step("signatures")?
     // 4. the generic linear pre-check of the `pub` generics
     fnbody.run_prechecks(ck)?
+    tm.step("generic pre-checks")?
     // 5. bodies, the members of constructed types that were used, then
     // the error sets left unresolved
-    k = 0
-    while k < ck.syms.fn_order.len() {
-        let f = *ck.syms.fn_order.get(k)?
-        if in_off_dependency(ck, f) {
-            // No taken code can call it (a use is K0002), so its body is neither
-            // checked nor compiled unless something checks it on demand.
-            defaults.set_body_deferred(ck, f)?
-        } else {
-            fnbody.check_fn_body(ck, f, None, None)?
-        }
-        k +%= 1
-    }
+    check_bodies(ck, tm)?
+    tm.step("bodies")?
     lazy_fns(ck)?
     defaults.check_interface_defaults(ck)?  // interfaces type constructors made since
     lazy_fns(ck)?
@@ -202,7 +201,7 @@ pub fn run_phases(ck: &mut Checker) Abort!void {
     // the HProgram lists are build_hprogram's
     macro_check.note_soft_shadows(ck)?
     send.resolve_pending_send(ck, true)?  // every `@send` / `@sync` has a value now
-    Ok()
+    tm.step("used members, error sets, tests")
 }
 
 /// True iff function `f` is declared in an optional dependency that is off.
@@ -682,7 +681,31 @@ fn phase1_module(ck: &mut Checker, m: ModId) Abort!void {
 
 /// The bootstrap raises Python's recursion limit here; charmc's pipeline thread
 /// has its stack already (record ).
-pub fn run(ck: &mut Checker) Abort!void { run_phases(ck) }
+// Step 5: every function's body, in declaration order, each timed by `tm`.
+fn check_bodies(ck: &mut Checker, tm: &mut Timer) Abort!void {
+    var k: usize = 0
+    while k < ck.syms.fn_order.len() {
+        let f = *ck.syms.fn_order.get(k)?
+        if in_off_dependency(ck, f) {
+            // No taken code can call it (a use is K0002), so its body is neither
+            // checked nor compiled unless something checks it on demand.
+            defaults.set_body_deferred(ck, f)?
+        } else {
+            let start = tm.body_start()
+            fnbody.check_fn_body(ck, f, None, None)?
+            tm.body(f, start)?
+        }
+        k +%= 1
+    }
+    Ok()
+}
+
+pub fn run(ck: &mut Checker) Abort!void {
+    var tm = Timer.init(ck.alloc, None)
+    let r = run_phases(ck, &mut tm)
+    tm.deinit()
+    r
+}
 
 /// Checks the program whose entry module is `entry`; hands back the
 /// diagnostics.  returns no HProgram until hir lands.
@@ -789,6 +812,8 @@ pub const Program = linear struct {
     pub consts: List(ConstValue),
     /// The tools' lists.
     pub tools: Tools,
+    /// Where `sema` spent its time (`SemaMode.clock`; empty without).
+    pub times: timings.Times,
 
     pub fn init(alloc: Allocator) Abort!Program {
         Ok(Program {
@@ -798,6 +823,7 @@ pub const Program = linear struct {
             vals: Values.init(alloc),
             consts: List(ConstValue).init(alloc),
             tools: Tools.init(alloc),
+            times: timings.Times.init(alloc),
         })
     }
 
@@ -825,7 +851,8 @@ pub const Program = linear struct {
     /// The types, writable (the CIR checkers).
 
     pub fn deinit(self: Self) void {
-        let Program { ts, hir, hprog: _, vals, consts, tools } = self
+        let Program { ts, hir, hprog: _, vals, consts, tools, times } = self
+        times.deinit()
         vals.deinit()
         consts.deinit()
         tools.deinit()
@@ -863,7 +890,12 @@ pub fn check_program(
         None => Ok(),
     }
     if r.is_ok() { r = apply_mode(&mut ck, mode) }
-    if r.is_ok() { r = run(&mut ck) }
+    var tm = Timer.init(alloc, mode.clock)
+    if r.is_ok() { r = run_phases(&mut ck, &mut tm) }
+    match tm.finish(&ck) {
+        Ok(t) => put(timings.Times, &mut out.times, t),
+        Err(e) => if r.is_ok() { r = Err(e) },
+    }
     if r is Ok(_) {
         match build_hprogram(&mut ck) {
             Ok(p) => { out.hprog = Some(p) },
@@ -897,6 +929,8 @@ pub const SemaMode = struct {
     pub opt_level: u8,
     /// The build target (`sema.check(.., target)`; texts of the driver's pool).
     pub target: targets.TargetInfo,
+    /// `--timings`: the clock that times `sema`'s steps and bodies (None: untimed).
+    pub clock: ?&time.Clock,
 }
 
 fn apply_mode(ck: &mut Checker, mode: SemaMode) Abort!void {

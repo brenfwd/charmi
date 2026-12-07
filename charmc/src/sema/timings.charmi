@@ -1,0 +1,180 @@
+// sema.timings: where `sema` spends its time, for `--timings` (docs/tooling.md
+// "Where the time goes").  Off (no clock), each step costs one branch.
+//
+// A step's time runs from the end of the previous step to its own end.  A
+// function's time is its body check in the `bodies` step, including the
+// bodies, instances and comptime calls it checks on demand.
+
+import diagnostics.Abort
+import diagnostics.oom
+import sema.calls_args.sym_qual_name
+import sema.state.Checker
+import std.collections.List
+import std.mem.Allocator
+import std.time
+import support.ids.ModId
+import support.ids.SymId
+
+/// How many functions and modules `Times` keeps (the heaviest).
+pub const TOP: usize = 10
+
+const U64_MAX: u64 = 18446744073709551615
+
+/// A named duration of `Times` (a step of `sema`, a function or a module); its
+/// name is `Times.text(e)`.
+pub const Entry = struct {
+    start: u32,
+    len: u32,
+    pub ns: u64,
+}
+
+/// What a timed `sema` measured: its steps in order, then the heaviest
+/// function bodies and modules (`TOP` each, heaviest first).
+pub const Times = linear struct {
+    buf: List(u8),
+    pub steps: List(Entry),
+    pub fns: List(Entry),
+    pub mods: List(Entry),
+
+    pub fn init(alloc: Allocator) Times {
+        Times {
+            buf: List(u8).init(alloc),
+            steps: List(Entry).init(alloc),
+            fns: List(Entry).init(alloc),
+            mods: List(Entry).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Times { buf, steps, fns, mods } = self
+        buf.deinit()
+        steps.deinit()
+        fns.deinit()
+        mods.deinit()
+    }
+
+    pub fn text(self: &Self, e: Entry) []u8 {
+        self.buf.as_slice().slice(e.start as usize, (e.start as usize) +% (e.len as usize)) ?? ""
+    }
+
+    fn entry(self: &mut Self, name: []u8, ns: u64) Abort!Entry {
+        let start = u32.try_from(self.buf.len())?
+        oom(self.buf.extend_from_slice(name))?
+        Ok(Entry { start: start, len: u32.try_from(name.len)?, ns: ns })
+    }
+}
+
+// The time one function's body check took.
+const FnTime = struct {
+    sym: SymId,
+    ns: u64,
+}
+
+// The summed body time of one module.
+const ModTime = struct {
+    module: ModId,
+    ns: u64,
+}
+
+/// The stopwatch of one `sema` run (`clock` None: off).
+pub const Timer = linear struct {
+    clock: ?&time.Clock,
+    started: ?time.Instant,
+    last: u64,
+    times: Times,
+    bodies: List(FnTime),
+
+    pub fn init(alloc: Allocator, clock: ?&time.Clock) Timer {
+        let started: ?time.Instant = match clock {
+            Some(c) => Some(c.now()),
+            None => None,
+        }
+        Timer {
+            clock: clock,
+            started: started,
+            last: 0,
+            times: Times.init(alloc),
+            bodies: List(FnTime).init(alloc)
+        }
+    }
+
+    // Nanoseconds since `init` (0 when off).
+    fn now(self: &Self) u64 {
+        let c = self.clock ?? return 0
+        let started = self.started ?? return 0
+        u64.try_from(c.now().saturating_since(started).as_nanos()) ?? U64_MAX
+    }
+
+    /// Ends step `name`: the time since the previous step ended.
+    pub fn step(self: &mut Self, name: []u8) Abort!void {
+        if self.clock.is_none() { return Ok() }
+        let now = self.now()
+        let e = self.times.entry(name, now.saturating_sub(self.last))?
+        self.last = now
+        oom(self.times.steps.push(e))
+    }
+
+    /// The start of a function body's check (for `body`).
+    pub fn body_start(self: &Self) u64 { self.now() }
+
+    /// Ends the check of `sym`'s body started at `start`.
+    pub fn body(self: &mut Self, sym: SymId, start: u64) Abort!void {
+        if self.clock.is_none() { return Ok() }
+        oom(self.bodies.push(FnTime { sym: sym, ns: self.now().saturating_sub(start) }))
+    }
+
+    pub fn deinit(self: Self) void {
+        let Timer { clock: _, started: _, last: _, times, bodies } = self
+        times.deinit()
+        bodies.deinit()
+    }
+
+    /// The `Times`, with the heaviest bodies and modules named.
+    pub fn finish(self: Self, ck: &Checker) Abort!Times {
+        let Timer { clock: _, started: _, last: _, times, bodies } = self
+        var bodies = bodies
+        var times = times
+        let r = top_entries(ck, &mut bodies, &mut times)
+        bodies.deinit()
+        if r is Err(e) {
+            times.deinit()
+            return Err(e)
+        }
+        Ok(times)
+    }
+}
+
+// Adds the `TOP` heaviest bodies and modules of `bodies` to `times`.
+fn top_entries(ck: &Checker, bodies: &mut List(FnTime), times: &mut Times) Abort!void {
+    defer var mods = List(ModTime).init(ck.alloc)
+    for b in bodies.as_slice() {
+        let s = ck.res.sym(b.sym) ?? continue
+        let m = s.module ?? continue
+        add_to_module(&mut mods, m, b.ns)?
+    }
+    oom(bodies.sort_by_key(fn (b: &FnTime) u64 { U64_MAX - b.ns }))?
+    for b in bodies.as_slice() {
+        if times.fns.len() >= TOP { break }
+        let e = times.entry(ck.ds.get_text(sym_qual_name(&ck.res, b.sym)), b.ns)?
+        oom(times.fns.push(e))?
+    }
+    oom(mods.sort_by_key(fn (m: &ModTime) u64 { U64_MAX - m.ns }))?
+    for m in mods.as_slice() {
+        if times.mods.len() >= TOP { break }
+        let ms = ck.res.mods.get(m.module) ?? continue
+        let e = times.entry(ck.ds.get_text(ms.module_path), m.ns)?
+        oom(times.mods.push(e))?
+    }
+    Ok()
+}
+
+fn add_to_module(mods: &mut List(ModTime), m: ModId, ns: u64) Abort!void {
+    for i in 0..mods.len() {
+        let mt = mods.get_mut(i) ?? continue
+        if mt.module == m {
+            mt.ns +%= ns
+            return Ok()
+        }
+    }
+    oom(mods.push(ModTime { module: m, ns: ns }))
+}

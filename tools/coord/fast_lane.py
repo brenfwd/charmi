@@ -167,6 +167,8 @@ def release_loop(worktree: str, pause) -> None:
     while True:
         try:
             release_pass(worktree)
+            if qr.WAVE:  # a wave's batch holds the main loop for minutes: TTFC is timed here, within a minute of an install
+                qr.ttfc_pass(worktree)
         except Exception as err:  # the thread must outlive one bad pass
             qr.log(f"NOTE release pass failed: {err!r}")
         pause(RELEASE_SECONDS)
@@ -248,7 +250,7 @@ def prepare(worktree: str, steps, entry, tip: str, lane_path: str) -> tuple[str,
             return "CONFLICT", f"reapplying its reverted work (git revert {entry.revert[:9]}) on {qr.ORIGIN_TRUNK}"
     _, _, skipped = qr.merge_queue.merge_lanes(worktree, qr.ORIGIN_TRUNK, [side])
     if skipped:
-        return "CONFLICT", f"with {qr.ORIGIN_TRUNK}: {', '.join(skipped[0][1])[:300]}"
+        return "CONFLICT", f"with {qr.ORIGIN_TRUNK}: {', '.join(skipped[0][1])[:300]}{qr.resolve_task(entry.lane)}"
     merge = qr.rev(worktree, "HEAD")
     changed = git(worktree, "diff", "--name-only", qr.ORIGIN_TRUNK, "HEAD").stdout.split()
     ok, out = steps.fix_drift(changed)
@@ -361,9 +363,27 @@ def act_on_verdict(worktree: str, steps, words: list[str]) -> bool:
     stages = " ".join(words[2:words.index("culprit")] if culprit else words[2:])
     who = culprit_detail(steps, culprit)
     qr.log(f"TRUNK RED {sha[:9]} {stages} " + (f"culprit {culprit[:9]} {who or 'unknown'} (fixer)" if culprit else "no culprit (fixer)"))
+    dispatch_trunk_fixer(worktree, sha, stages, culprit, who)
     if not culprit or not set(stages.split()) & set(REVERT_STAGES):
         return True
     return revert_culprit(worktree, steps, culprit, f"master-ci RED {stages} at {sha[:9]}")
+
+
+def dispatch_trunk_fixer(worktree: str, sha: str, stages: str, culprit: str, who: str) -> str:
+    """A master-ci RED is fixed forward: one bug queue entry per red trunk commit names the stages and the lane
+    whose merge master-ci's bisect blamed, and the bug dispatcher starts its fixer.  Landings go on meanwhile.
+    The entry's id, "" when it was there already."""
+    entry = landed_by_merge(worktree, culprit) if culprit else None
+    lane = entry.lane if entry else ""
+    bug = f"trunk-red-{sha[:9]}"
+    blame = f"culprit merge {culprit[:9]} ({lane or who or 'not a lane'})" if culprit else "no culprit named"
+    if not qr.append_bug({"id": bug, "area": "trunk: master-ci RED", "severity": "red-trunk", "lane": lane,
+                          "summary": f"master-ci RED at {sha[:9]}: {stages}; {blame}. Fix forward on {qr.ORIGIN_TRUNK} "
+                                     "and `./x queue add --priority` the fix (logs: ./x why master-ci).",
+                          "repro": f"./x why master-ci; git show {culprit or sha}"}):
+        return ""
+    qr.log(f"FIXER dispatched for the red trunk {sha[:9]} (bug queue {bug}; {blame})")
+    return bug
 
 
 def culprit_detail(steps, culprit: str) -> str:
