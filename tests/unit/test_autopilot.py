@@ -139,6 +139,27 @@ class PassTests(unittest.TestCase):
         self.assertFalse(self.world.ran("fast-forward"))
         self.assertEqual(state["installed"], "a" * 40)
 
+    def test_install_moves_clean_detached_checkout(self):
+        self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
+        self.world.when("try run", 0, "smoke ok\n")  # `branch` prints nothing: detached HEAD / jj @ on no bookmark
+        state = {"installed": "a" * 40}
+        ap.install_pass(self.env, state)
+        self.assertTrue(self.world.ran(f"checkout-trunk {ap.TRUNK}"))
+        self.assertIn("MOVED main checkout from a detached HEAD", self.log_text())
+
+    def test_reexec_runs_the_trunk_snapshot_once(self):
+        with mock.patch.dict(os.environ), mock.patch.object(ap.subprocess, "run") as run, \
+                mock.patch.object(ap.os, "execv") as execv, mock.patch.object(ap.os.path, "exists", return_value=True):
+            os.environ.pop(ap.SNAPSHOT_ENV, None)
+            run.return_value.returncode = 0
+            ap.reexec_from_trunk(["run"], self.env)
+            snap = os.environ[ap.SNAPSHOT_ENV]
+            self.assertIn(f"git archive {ap.ORIGIN_TRUNK} tools", run.call_args[0][0])
+            self.assertEqual(execv.call_args[0][1][-2:], [os.path.join(snap, "tools", "coord", "autopilot.py"), "run"])
+            execv.reset_mock()
+            ap.reexec_from_trunk(["run"], self.env)  # already the snapshot: no second exec
+            execv.assert_not_called()
+
     def test_install_moves_clean_checkout_off_lane_branch(self):
         self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
         self.world.when(f"{self.main} branch", out="infra-loop\n")

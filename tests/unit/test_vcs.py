@@ -241,6 +241,16 @@ class Cases:
         self.assertTrue(vcs.checkout_trunk(self.trunk, self.main))
         self.assertEqual(vcs.branch(self.main), self.trunk)
 
+    def test_checkout_trunk_moves_a_detached_stale_checkout_and_attaches_git_head(self) -> None:
+        self.put_main_on_side_branch()
+        if self.MODE == "jj":  # @ is an empty change on an old bookmarked commit, git HEAD detached
+            self.sh(self.main, "git", "checkout", "-q", "--detach")
+        else:
+            self.sh(self.main, "git", "checkout", "-q", "--detach", "side")
+        self.assertTrue(vcs.checkout_trunk(self.trunk, self.main))
+        self.assertEqual(vcs.branch(self.main), self.trunk)
+        self.assertEqual(self.sh(self.main, "git", "symbolic-ref", "--short", "HEAD").strip(), self.trunk)
+
     def test_checkout_trunk_refuses_local_changes(self) -> None:
         self.put_main_on_side_branch()
         write(self.main, "a.txt", "edited\n")
@@ -248,6 +258,7 @@ class Cases:
         self.assertEqual(vcs.branch(self.main), "side")
 
     def test_fast_forward_to_a_commit_only_git_fetched(self) -> None:
+
         # 2026-12-07: the runner's after_landing fetched with plain git and jj did not know the new master yet
         other = os.path.join(self.tmp, "pusher")
         self.sh(self.tmp, "git", "clone", "-q", self.remote, other)

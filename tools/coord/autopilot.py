@@ -523,6 +523,25 @@ def systemctl_units(enable: bool) -> int:
     return subprocess.run(["systemctl", "--user", "disable", "--now", "charmi-autopilot.timer"]).returncode
 
 
+SNAPSHOT_ENV = "CHARMI_AUTOPILOT_SNAPSHOT"
+
+
+def reexec_from_trunk(argv: list[str], env: Env) -> None:
+    """Run the passes from a snapshot of origin/<trunk>'s tools/, not from the main checkout's own (possibly stale)
+    copy: a fix to the autopilot must not wait for an install the stale copy blocks (2026-12-07).  Any failure keeps
+    the running code."""
+    if os.environ.get(SNAPSHOT_ENV) or not env.git("fetch", "-q", "origin").ok:
+        return
+    import tempfile
+    snap = tempfile.mkdtemp(prefix="autopilot-snap-")
+    pack = subprocess.run(f"git archive {ORIGIN_TRUNK} tools | tar -x -C {snap}", shell=True, cwd=env.main)
+    script = os.path.join(snap, "tools", "coord", "autopilot.py")
+    if pack.returncode != 0 or not os.path.exists(script):
+        return env.log("WARN", "autopilot: no trunk snapshot; running the checkout's own code")
+    os.environ[SNAPSHOT_ENV] = snap
+    os.execv(sys.executable, [sys.executable, "-I", script, *argv])
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("cmd", choices=["status", "run", "install", "seed", "phaseb", "enable", "disable", "seed-now"])
@@ -530,6 +549,8 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     env = Env()
     env.dry = args.dry_run
+    if args.cmd not in ("status", "enable", "disable", "seed-now"):
+        reexec_from_trunk(argv, env)
     if args.cmd == "status":
         return status(env)
     if args.cmd in ("enable", "disable"):

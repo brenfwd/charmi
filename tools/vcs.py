@@ -705,7 +705,10 @@ def checkout_trunk(trunk: str, cwd: str = ".") -> bool:
     if has_branch(trunk, cwd) and not is_ancestor(trunk, target, cwd):
         return False
     _jj(cwd, "bookmark", "set", "--quiet", trunk, "-r", rev(target, cwd), read_only=True)
-    return _jj(cwd, "new", "--quiet", trunk, check=False).returncode == 0
+    moved = _jj(cwd, "new", "--quiet", trunk, check=False).returncode == 0
+    if moved:  # colocated: leave git's HEAD on the trunk branch, not detached
+        git(cwd, "checkout", "-q", trunk)
+    return moved
 
 
 def blocking_changes(cwd: str = ".") -> list[str]:
