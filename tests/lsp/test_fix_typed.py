@@ -176,7 +176,7 @@ class FixTypedTest(unittest.TestCase):
         self.assertEqual(self.main_text(), broken)
         # Without `--typed`: matched file-local, with a note; no rewrite adds an error.
         r = run("fix", "--rule", "rules.charmi", cwd=self.pkg)
-        self.assertIn("note: the program does not type-check", r.stderr)
+        self.assertIn("note: the program had errors, so the rules matched by syntax", r.stderr)
         self.assertIn("    let b = new(2)\n", self.main_text())
         self.assertIn("    let a: i32 = old(1)\n", self.main_text())
 

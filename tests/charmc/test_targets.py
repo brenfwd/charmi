@@ -180,7 +180,7 @@ class TargetCommandTests(unittest.TestCase):
 
         r = _run(["target", "list"])
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("x86_64-unknown-linux-gnu", r.stdout)
+        self.assertIn("x86_64-unknown-linux-llvm (x86_64-linux)", r.stdout)
         self.assertIn("aarch64-unknown-linux-llvm (aarch64-linux)", r.stdout)
         self.assertIn("wasm32-wasi", r.stdout)
 
@@ -189,6 +189,8 @@ class TargetCommandTests(unittest.TestCase):
         rows = [pyjson.loads(line) for line in rj.stdout.splitlines() if line.strip()]
         triples = {row["triple"]: row for row in rows}
         self.assertEqual(rows[0]["type"], "target")
+        self.assertIn("x86_64-unknown-linux-llvm", triples)
+        self.assertEqual(triples["x86_64-unknown-linux-llvm"]["alias"], "x86_64-linux")
         self.assertIn("aarch64-unknown-linux-llvm", triples)
         self.assertEqual(triples["aarch64-unknown-linux-llvm"]["alias"], "aarch64-linux")
         self.assertIn(triples["wasm32-wasi"]["status"], ("installed", "available"))

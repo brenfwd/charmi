@@ -1048,9 +1048,19 @@ def cross_one_timed(
         inc: list[str] = []
         if triple.endswith("-llvm"):
             # a static build's C sources see LLVM-libc's headers (the `-none`
-            # target of zig cc has none of its own)
+            # target of zig cc has none of its own); if the exact recipe hash
+            # is not built yet, fall back to the pinned-LLVM entry charmc uses
             import staticlink
-            libc = staticlink.find_libc(triple.split("-")[0], None)[0]
+            arch = triple.split("-")[0]
+            libc, why = staticlink.find_libc(arch, None)
+            if libc == "":
+                label = staticlink.pinned_llvm_label()
+                got = [d for d in staticlink.cache_entries(arch)
+                       if label == "" or os.path.basename(d).startswith(label + "-" + arch + "-")]
+                if got:
+                    libc = staticlink.most_vendored(arch, got)
+            if libc == "":
+                return ("build", why)
             inc = ["-isystem", os.path.join(libc, "include")]
         for k, c in enumerate(exp.c_sources):
             obj = os.path.join(tmp, f"c{k}.o")
