@@ -754,6 +754,102 @@ fn float_in_range(
     bin_temp(fl, c, ts, "and", both, not_niche, types.BOOL, types.BOOL, sp)
 }
 
+/// `a op b` as an `OverflowOp` pair: the overflow flag and the wrapped value.
+fn overflow_parts(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    opn: []u8,
+    a: Operand,
+    b: Operand,
+    ty: TypeId,
+    sp: ?Span,
+) Abort!(Operand, Operand) {
+    let tys = [ty, types.BOOL]
+    let pair_ty = ts.tuple(&tys)?
+    let pair = new_temp(fl, c, pair_ty, sp)?
+    let o = c.add_text(opn)?
+    let pl = cir.local_place(cir.LocalId.try_from(pair)?)
+    assign(fl, pl, Rvalue.OverflowOp(cir.OverflowOp { op: o, lhs: a, rhs: b, ty: ty }), sp)?
+    let flag_name = c.add_text("1")?
+    let value_name = c.add_text("0")?
+    Ok((Operand.Copy(c.field(pl, 1, flag_name)?), Operand.Copy(c.field(pl, 0, value_name)?)))
+}
+
+/// The exact compare sema writes for `==` / `!=` on an unsigned `+` / `*`: `Some(v) == a.checked_add(b)` (either
+/// side first).  Gives the checked operation, `v`, and whether the checked operation is the left side.
+pub fn exact_compare_parts(h: &Hir, hp: &Pool, b: hir.HBinary) Abort!?(
+    hir.HCheckedArith,
+    hir.ExprId,
+    bool,
+) {
+    if not (heq(hp, b.op, "eq") or heq(hp, b.op, "ne")) { return Ok(None) }
+    let l = (hx(h, b.lhs)?).kind
+    let r = (hx(h, b.rhs)?).kind
+    if l is HExprKind.CheckedArith(ca) and
+        r is HExprKind.MakeEnum(me) and
+        is_some_of(me) is Some(v) {
+        return Ok(Some((ca, v, true)))
+    }
+    if r is HExprKind.CheckedArith(ca) and
+        l is HExprKind.MakeEnum(me) and
+        is_some_of(me) is Some(v) {
+        return Ok(Some((ca, v, false)))
+    }
+    Ok(None)
+}
+
+fn is_some_of(me: hir.HMakeEnum) ?hir.ExprId {
+    if (u32.try_from(me.variant) ?? 0) != types.SOME_VARIANT { return None }
+    me.payload
+}
+
+/// `Some(v) == a.checked_add(b)`: `ne` is `overflow or v != a + b`, `eq` is `not overflow and v == a + b`.  The
+/// prover then sees the plain equality `v == a + b` where there is no overflow (`xs.len == n + 1` proves
+/// `xs[n]`).  Operands evaluate in source order.
+@recursive(max_depth = 1024)
+pub fn lower_exact_compare(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+    ca: hir.HCheckedArith,
+    v: hir.ExprId,
+    checked_first: bool,
+    ne: bool,
+) Abort!Operand {
+    let x = hx(h, e)?
+    errdefer var pending = Pending.init(h.alloc)
+    errdefer var ops = List(Operand).init(h.alloc)
+    let (e0, e1, e2) = if checked_first { (ca.lhs, ca.rhs, v) } else { (v, ca.lhs, ca.rhs) }
+    let args = [e0, e1, e2]
+    lower_args(fl, h, hp, ts, c, &args, None, &[], false, &mut pending, false, &mut ops)?
+    let sp = Some(x.span)
+    let first = stabilize(fl, c, ts, *ops.get(0)?, Some((hx(h, e0)?).span))?
+    let second = stabilize(fl, c, ts, *ops.get(1)?, Some((hx(h, e1)?).span))?
+    let third = stabilize(fl, c, ts, *ops.get(2)?, Some((hx(h, e2)?).span))?
+    finish_pending(fl, &mut pending, sp)?
+    pending.deinit()
+    ops.deinit()
+    let (a, b, want) = if checked_first { (first, second, third) } else { (second, third, first) }
+    let ty = int_type(ts, hty(h, ca.lhs)?)?
+    let (flag, w) = overflow_parts(fl, c, ts, hp.get(ca.op), a, b, ty, sp)?
+    let same = bin_temp(fl, c, ts, if ne { "ne" } else { "eq" }, want, w, ty, types.BOOL, sp)?
+    if ne { return bin_temp(fl, c, ts, "or", flag, same, types.BOOL, types.BOOL, sp) }
+    let nt = c.add_text("not")?
+    let ok = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.UnOp(cir.UnOp { op: nt, operand: flag, ty: types.BOOL, site: None }),
+        types.BOOL,
+        sp,
+    )?
+    bin_temp(fl, c, ts, "and", ok, same, types.BOOL, types.BOOL, sp)
+}
+
 @recursive(max_depth = 1024)
 pub fn lower_checked(
     fl: &mut Fl,
@@ -781,21 +877,8 @@ pub fn lower_checked(
     let sp = Some(x.span)
     let opn = hp.get(ca.op)
     if opn is "add" | "sub" | "mul" {
-        let tys = [ty, types.BOOL]
-        let pair_ty = ts.tuple(&tys)?
-        let pair = new_temp(fl, c, pair_ty, sp)?
-        let o = copy_text(c, hp, ca.op)?
-        assign(
-            fl,
-            cir.local_place(cir.LocalId.try_from(pair)?),
-            Rvalue.OverflowOp(cir.OverflowOp { op: o, lhs: a, rhs: b, ty: ty }),
-            sp,
-        )?
-        let n1 = c.add_text("1")?
-        let flag = Operand.Copy(c.field(cir.local_place(cir.LocalId.try_from(pair)?), 1, n1)?)
+        let (flag, w) = overflow_parts(fl, c, ts, hp.get(ca.op), a, b, ty, sp)?
         let st = option_begin(fl, c, x.ty, flag, sp)?
-        let n0 = c.add_text("0")?
-        let w = Operand.Copy(c.field(cir.local_place(cir.LocalId.try_from(pair)?), 0, n0)?)
         return option_end(fl, x.ty, st, w, sp)
     }
     if opn != "div" and opn != "rem" { return Err(LOWER_ERROR) }
