@@ -102,7 +102,7 @@ pub const SCHEMA = migrate.Plan {
 | `Step.create_table(name, T)` | `CREATE TABLE IF NOT EXISTS` and its indexes, from the struct `T` as std.db.orm declares it. |
 | `Step.add_field(table, T, field)` | `add_column` of one field of `T`, declared the same way, and its `@orm.index`. |
 | `Step.rebuild(table, create)` | A change `ALTER TABLE` cannot make (below). |
-| `Step.rebuild_with(table, create, select)` | `rebuild`, filling the new table from `select`. |
+| `Step.rebuild_with(table, create, columns, select)` | `rebuild`, filling `columns` (comma-separated) of the new table from `select`. |
 
 A struct makes the table std.db.orm makes from it (docs/std/30-typed-sql.md): integers and `bool` are `INTEGER`,
 `f64` `REAL`, text `TEXT`, `List(u8)` `BLOB`, each `NOT NULL` unless it is `?T`, with the field's
@@ -131,9 +131,10 @@ or key needs the table rebuilt.  `Step.rebuild("items", NEW_CREATE)` does SQLite
 3. rename `items` to `items_old` (the legacy rename, so the foreign keys of *other* tables keep naming `items`);
 4. run `NEW_CREATE`, a `CREATE TABLE items (...)` under the same name (another name fails the step: the
    copy finds no `items`);
-5. copy the rows: the columns both tables have, by name; or `rebuild_with`'s `SELECT ... FROM items_old`, which
-   can compute new columns (`round(price * 100)`) or drop rows.  A new `NOT NULL` column needs a `DEFAULT`
-   or `rebuild_with`, or the copy fails;
+5. copy the rows: the columns both tables have, by name; or `rebuild_with`'s `columns` and `SELECT ... FROM items_old`,
+   which can compute new columns (`"id, name, price_cents"`, `"SELECT id, name, round(price * 100) FROM items_old"`)
+   or drop rows.  Because `columns` names only the columns this step fills, later `add_column` / `add_field` steps
+   never break it.  A new `NOT NULL` column needs a `DEFAULT` or `rebuild_with`, or the copy fails;
 6. drop `items_old`, re-create the saved indexes (those `NEW_CREATE` did not make already: `orm.table_ddl` comes
    with the table's indexes), triggers and views;
 7. after every step, `pragma_foreign_key_check`: a row pointing nowhere rolls everything back with
@@ -273,14 +274,20 @@ pub fn bring_up_to_date(conn: &mut sqlite.Conn) migrate.MigrateError!migrate.Rep
 }
 ```
 
-After, the loops and the mark are the library's, and the mark is set in the migration's transaction:
+After, the loops and the mark are the library's, and the mark is set in the migration's transaction.  Applied steps
+are fingerprinted in `_charmi_migrations` (existing databases without fingerprints are backfilled silently): in
+production `PLAN.run(conn)` warns via `Report.changed_steps` (and `preview` logs a warning) and continues, while
+`PLAN.verify(conn)` (also called by `check_upgrades`) fails with `MigrateError.ChangedStep` if an applied step was
+edited.  Keep shipped steps immutable (freeze their DDL or pass a versioned struct such as `SchemaV1`, rather than
+a live `db.Schema` struct that later steps will modify):
 
 ```charmi
 // schema.charmi
 pub const PLAN = migrate.Plan {
     steps: &[
-        Step.sql("tables", orm.tables_sql(db.Schema)),
-        // later: Step.rebuild("items", orm.table_ddl(db.Schema, "items")),
+        Step.sql("tables", orm.tables_sql(db.SchemaV1)),
+        // later: Step.rebuild("items", orm.table_ddl(db.SchemaV2, "items")),
+        // or:    Step.rebuild_with("items", orm.table_ddl(db.SchemaV2, "items"), "id, name, price_cents", "SELECT id, name, round(price * 100) FROM items_old"),
     ],
     objects: text.concat(orm.views_sql(db.Schema), TRIGGERS),
     application_id: 0x46524447,   // "FRDG"
