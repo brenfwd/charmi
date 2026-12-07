@@ -1721,7 +1721,7 @@ pub fn do_stage(
         "codegen" => {
             return stage_codegen(env, opts, res, ds)
         },
-        "stack" => return stage_stack(env, res, ds),
+        "stack" => return stage_stack(env, opts, res, ds),
         "object" => {
             return stage_object(env, opts, res, ds)
         },
@@ -1751,8 +1751,9 @@ pub fn doc_test_scope(opts: &Options) u8 {
 // The `stack` stage: the stack bound of the program's entry
 // point against the main thread's stack, and of each function C calls
 // against what a C caller leaves.  `CHARMI_STACK_REPORT` (any value): the
-// entry point's bound and its whole deepest path on stderr.
-fn stage_stack(env: &Env, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+// entry point's bound and its whole deepest path on stderr.  `--stack-report`:
+// one row per entry (main, each thread and fiber spawn) on stderr.
+fn stage_stack(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
     let entry = program_entry(res)
     let alloc = ds.alloc()
     if res.sema.is_none() { return Ok(false) }
@@ -1765,6 +1766,7 @@ fn stage_stack(env: &Env, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
     // One frame table and one set of bounds for every entry checked below.
     var plan = stack.stack_plan(alloc, &res.cir, g, &res.frames, ds)?
     defer stack.plan_free(plan)
+    defer var rows = List(u8).init(alloc)
     if entry is Some(f) and g.index_of(f) is Some(i) {
         defer var report = List(u8).init(alloc)
         let want_report = env.vars().get("CHARMI_STACK_REPORT").is_some()
@@ -1785,54 +1787,119 @@ fn stage_stack(env: &Env, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
             var e = env.stderr()
             let _ = e.write_all(&report)
         }
-    }
-    how.deinit()
-    var i: u32 = 0
-    while i < g.len() {
-        let fid = *(g.functions.get(i as usize) ?? break)
-        let f = res.cir.func(fid)?
-        if f.c_abi and not f.thread_start {
-            let _ = stack.check_stack_bounds(
-                alloc,
+        if opts.stack_report {
+            stack.report_row(
                 &res.cir,
-                ts,
                 g,
                 &plan,
+                "main",
                 i,
-                callgraph.FOREIGN_STACK as i128,
-                "a C caller must leave",
-                ds,
-                stack.EntryKind { c_entry: true, thread_site: None, fiber: false },
                 None,
+                bound,
+                res.main_stack as i128,
+                ds,
+                &mut rows,
             )?
         }
-        // Each thread std.thread starts, against its `stack_size`
-        // , and each fiber std.fiber starts.
-        let f2 = *res.cir.func(fid)?
-        if f2.reachable {
-            defer var tes = List(u32).init(alloc)
-            tes.extend_from_slice(res.cir.u32_list(f2.thread_entries))?
-            for ti in tes.as_slice() {
-                let te = *res.cir.threads.get(ti as usize)?
-                let _ = stack.check_stack_bounds(
-                    alloc,
-                    &res.cir,
-                    ts,
-                    g,
-                    &plan,
-                    i,
-                    te.stack as i128,
-                    "given to `spawn`",
-                    ds,
-                    stack.EntryKind { c_entry: false, thread_site: Some(te.site), fiber: te.fiber },
-                    None,
-                )?
-            }
-        }
-        i +%= 1
     }
+    how.deinit()
+    all_entry_bounds(env, opts.stack_report, res, &plan, &mut rows, ds)?
     res.stack_bound = bound
     Ok(true)
+}
+
+// `entry_bounds` for every function of the call graph; with `report`, the `--stack-report` table on stderr.
+fn all_entry_bounds(
+    env: &Env,
+    report: bool,
+    res: &mut Result,
+    plan: &stack.StackPlan,
+    rows: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!void {
+    var i: u32 = 0
+    while i < res.callgraph.len() {
+        let fid = *(res.callgraph.functions.get(i as usize) ?? break)
+        entry_bounds(res, plan, i, fid, ds, report, rows)?
+        i +%= 1
+    }
+    if report {
+        var e = env.stderr()
+        let _ = e.write_all(
+            "stack report: each entry's worst-case stack bound, of the stack it gets, and its deepest path\n",
+        )
+        let _ = e.write_all(rows)
+    }
+    Ok()
+}
+
+// P0202 for function `fid` (graph index `i`) as an entry: called from C, against what a C caller leaves; each
+// thread std.thread starts there, against its `stack_size`; each fiber std.fiber starts.  With `rows`, a
+// `--stack-report` row (when `report`) for each spawn.
+fn entry_bounds(
+    res: &mut Result,
+    plan: &stack.StackPlan,
+    i: u32,
+    fid: cir.FnId,
+    ds: &mut Diagnostics,
+    report: bool,
+    rows: &mut List(u8),
+) Abort!void {
+    let alloc = ds.alloc()
+    let sp = &mut res.sema ?? return Err(Abort.Internal)
+    let ts = &mut sp.ts
+    let g = &res.callgraph
+    let func = *res.cir.func(fid)?
+    if func.c_abi and not func.thread_start {
+        let _ = stack.check_stack_bounds(
+            alloc,
+            &res.cir,
+            ts,
+            g,
+            plan,
+            i,
+            callgraph.FOREIGN_STACK as i128,
+            "a C caller must leave",
+            ds,
+            stack.EntryKind { c_entry: true, thread_site: None, fiber: false },
+            None,
+        )?
+    }
+    if not func.reachable { return Ok() }
+    defer var tes = List(u32).init(alloc)
+    tes.extend_from_slice(res.cir.u32_list(func.thread_entries))?
+    for ti in tes.as_slice() {
+        let te = *res.cir.threads.get(ti as usize)?
+        let spawned = stack.check_stack_bounds(
+            alloc,
+            &res.cir,
+            ts,
+            g,
+            plan,
+            i,
+            te.stack as i128,
+            "given to `spawn`",
+            ds,
+            stack.EntryKind { c_entry: false, thread_site: Some(te.site), fiber: te.fiber },
+            None,
+        )?
+        if report {
+            let kind = if te.fiber { "fiber" } else { "thread" }
+            stack.report_row(
+                &res.cir,
+                g,
+                plan,
+                kind,
+                i,
+                Some(te.site),
+                spawned,
+                te.stack as i128,
+                ds,
+                rows,
+            )?
+        }
+    }
+    Ok()
 }
 
 // -- the target and static builds (driver.py: manifest_for .. check_static_symbols) ------
