@@ -111,6 +111,16 @@ class ResolverTest(QueueDirTest):
         self.assertFalse(qr.append_bug({"id": "x"}))
         self.assertEqual(self.bug_ids(), ["x"])
 
+    def test_the_bug_queue_path_never_is_the_live_file_in_a_test(self):
+        with mock.patch.object(qr, "BUGS_JSONL", ""):
+            self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
+            with mock.patch.dict(os.environ, {"CHARMI_COORD_DIR": self.top}):
+                self.assertEqual(qr.bugs_path(), os.path.join(self.top, "bugs.jsonl"))
+            with mock.patch.dict(os.environ):
+                os.environ.pop("CHARMI_QUEUE_DIR")
+                with self.assertRaises(RuntimeError):
+                    qr.bugs_path()
+
 
 class TrunkFixerTest(QueueDirTest):
     def test_a_red_verdict_dispatches_one_fixer_and_names_the_culprit_lane(self):
@@ -136,10 +146,14 @@ class TtfcTest(QueueDirTest):
         qr.write_entry(path, {"lane": "a", "added": "2026-12-07T00:00:00Z", "merge": "m" * 40})
         added = qr.iso_seconds("2026-12-07T00:00:00Z")
         ancestor = SimpleNamespace(returncode=0)
+        log = os.path.join(self.top, "autopilot.log")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("2026-12-07T00:01:00Z INSTALLED iiiiiiiii (trunk moved), smoke ok\n")
         with mock.patch.object(qr, "installed_sha", lambda: "i" * 40), \
+             mock.patch.object(qr, "AUTOPILOT_LOG", log), \
              mock.patch.object(qr, "git", lambda *_: ancestor):
             os.utime(path, (added + 100, added + 100))
-            self.assertEqual(qr.ttfc_pass("wt", at=added + 125), [("a", 125)])
+            self.assertEqual(qr.ttfc_pass("wt", at=added + 125), [("a", 60)])  # timed to the install's log line
             self.assertEqual(qr.ttfc_pass("wt", at=added + 130), [])
 
 

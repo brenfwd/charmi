@@ -159,6 +159,13 @@ def lane_event(lane: str) -> tuple[float, str] | None:
     return found
 
 
+def latest_master_ci(log_dir: str) -> str:
+    """The commit of master-ci's newest verdict (`latest`: `<sha> GREEN|RED ...`), "" when there is none."""
+    path = os.path.join(log_dir, "latest")
+    words = read_lines(path)[0].split() if os.path.isfile(path) and read_lines(path) else []
+    return words[0] if words else ""
+
+
 def cmd_why(args: argparse.Namespace) -> int:
     """Why a gate failed: the verdict lines, the stages that did not pass, and the distinct failure lines."""
     lane = args.lane or re.sub(r"^charmi-", "", os.path.basename(os.getcwd()))
@@ -192,6 +199,12 @@ def cmd_why(args: argparse.Namespace) -> int:
         ends = event[0]
         found = [f for f in found if not f[0].startswith("queue-fast/")
                  or ends - FAST_RUN_SECONDS <= os.path.getmtime(f[1]) <= ends + 60]
+    # master-ci keeps every run's logs as <sha>.*: only the run its `latest` verdict names (an older run's stale stage
+    # table read as the current RED, 2026-12-07).
+    latest = latest_master_ci(own) if lane == "master-ci" else ""
+    if latest:
+        print(f"latest: {latest[:9]} {read_lines(os.path.join(own, 'latest'))[0].partition(' ')[2]}")
+        found = [f for f in found if os.path.basename(f[1]).startswith(latest)]
     found.sort(key=lambda f: os.path.getmtime(f[1]))
     log_dir = " + ".join(log_dirs)
     print(f"== {log_dir} ({len(found)} logs, oldest first; only logs with a failure are shown)")

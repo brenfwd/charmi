@@ -167,6 +167,8 @@ def release_loop(worktree: str, pause) -> None:
     while True:
         try:
             release_pass(worktree)
+            if qr.WAVE:  # a wave's batch holds the main loop for minutes: TTFC is timed here, within a minute of an install
+                qr.ttfc_pass(worktree)
         except Exception as err:  # the thread must outlive one bad pass
             qr.log(f"NOTE release pass failed: {err!r}")
         pause(RELEASE_SECONDS)
