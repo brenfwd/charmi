@@ -46,7 +46,13 @@ pub const ObjId = distinct(.niche) u32
 /// The path step into an enum's payload.
 pub const PAYLOAD: i64 = -1
 
-/// A path: `len` steps from `Values.steps[start]` (the bootstrap's tuple).
+/// Bit 31 of `Path.start` when a 1-step path stores `step + 1` inline instead
+/// of allocating a slot in `Values.steps`.
+const INLINE_STEP_FLAG: u32 = 0x8000_0000
+const INLINE_STEP_MAX: i64 = 0x7FFF_FFFE
+
+/// A path: `len` steps from `Values.steps[start]` (the bootstrap's tuple), or
+/// an inline single step when `len == 1` and `start & INLINE_STEP_FLAG != 0`.
 pub const Path = struct {
     pub start: u32,
     pub len: u32,
@@ -54,6 +60,18 @@ pub const Path = struct {
 
 /// The empty path `()`.
 pub const ROOT: Path = Path { start: 0, len: 0 }
+
+/// `p` with its last step removed (`ROOT` when `p.len <= 1`).
+pub fn path_parent(p: Path) Path {
+    if p.len <= 1 { ROOT } else { Path { start: p.start, len: p.len -% 1 } }
+}
+
+/// A 1-step path stored inline when `step` fits `PAYLOAD..=INLINE_STEP_MAX`.
+fn inline_path(step: i64) ?Path {
+    if step < PAYLOAD or step > INLINE_STEP_MAX { return None }
+    let encoded = u32.try_from(step +% 1) ?? return None
+    Some(Path { start: INLINE_STEP_FLAG | encoded, len: 1 })
+}
 
 /// `&T` / `&mut T`: the place at `path` in `obj`.
 pub const VRef = struct {
@@ -206,6 +224,12 @@ pub const MemObject = struct {
 /// Aggregates shorter than this are not reused (not worth the search).
 pub const MIN_REUSE: u32 = 64
 
+/// A freed byte range in `Values.bytes`, kept sorted and coalesced for reuse.
+const ByteRange = struct {
+    start: u32,
+    len: u32,
+}
+
 /// The arena of one top-level evaluation's values and objects.
 pub const Values = linear struct {
     pub mut ints: Ints,
@@ -226,6 +250,9 @@ pub const Values = linear struct {
     pub mut names: [OBJECT_NAMES.len]Text,
     pub mut quoted_names: Map((u32, u32), Text),
     pub bytes: List(u8),
+    /// Freed runs of `bytes` from released byte-heap blocks, sorted by `start`
+    /// and coalesced so looped allocations reuse storage instead of growing.
+    free_byte_ranges: List(ByteRange),
     /// The aggregate the last `copy_value` made (`None`: none yet), which the
     /// `bind` that follows may own (charmc only: frame objects' copies are
     /// reused once the object dies, so a loop of `let b = a` stays bounded;
@@ -273,6 +300,7 @@ pub const Values = linear struct {
             names: [EMPTY, EMPTY, EMPTY, EMPTY],
             quoted_names: Map((u32, u32), Text).init(alloc),
             bytes: List(u8).init(alloc),
+            free_byte_ranges: List(ByteRange).init(alloc),
             last_copy: None,
             obj_owned: List(?AggId).init(alloc),
             free_blocks: List(VAgg).init(alloc),
@@ -318,6 +346,14 @@ pub const Values = linear struct {
     /// Object `o` owns aggregate `a`, its value's only holder.
     fn adopt(self: &mut Self, o: ObjId, a: AggId) void {
         if self.agg_of(a).len < MIN_REUSE { return }
+        self.record_owned(o, a)
+    }
+
+    /// Heap object `o` owns its root aggregate `a` (even when `a` is a small
+    /// outer array or struct containing large unshared arrays such as `Box(State)`).
+    pub fn adopt_heap(self: &mut Self, o: ObjId, a: AggId) void { self.record_owned(o, a) }
+
+    fn record_owned(self: &mut Self, o: ObjId, a: AggId) void {
         let s = self.slot(o) ?? return
         while self.obj_owned.len() <= (s as usize) {
             if self.obj_owned.push(None) is Err(_) {
@@ -329,19 +365,50 @@ pub const Values = linear struct {
         }
     }
 
-    /// Object `o` died: the cells of the aggregate it owns may be reused.
+    /// Object `o` died: the cells of unshared aggregates it owns may be reused.
     pub fn free_owned(self: &mut Self, o: ObjId) void {
         let s = self.slot(o) ?? return
         let x = self.obj_owned.get_mut(s as usize) ?? return
         let a = *x ?? return
         *x = None
         if self.free_blocks.len() >= 64 { return }
-        let g = self.agg_of(a)
-        // A reader still holds a shared aggregate: its cells stay.  This is
-        // the one guard of block reuse under copy on write (`adopt` and a
-        // stale `last_copy` may name an aggregate shared since).
+        self.share_work.truncate(0)
+        if self.share_work.push(Value.Agg(a)) is Err(_) { return }
+        while self.share_work.pop() is Some(cur) {
+            if self.free_blocks.len() >= 64 { break }
+            self.reclaim_owned_value(cur)
+        }
+    }
+
+    fn reclaim_owned_value(self: &mut Self, cur: Value) void {
+        match cur {
+            Value.Agg(id) => self.reclaim_owned_agg(id),
+            Value.Enum(e) => {
+                let r = self.enum_of(e)
+                if r.shared { return }
+                if r.payload is Value.Agg(_) or r.payload is Value.Enum(_) {
+                    let _ = self.share_work.push(r.payload)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn reclaim_owned_agg(self: &mut Self, id: AggId) void {
+        let g = self.agg_of(id)
+        // A reader still holds a shared aggregate: its cells stay.
+        // This is the one guard of block reuse under copy on write.
         if g.shared { return }
-        let _ = self.free_blocks.push(g)
+        if g.len >= MIN_REUSE {
+            let _ = self.free_blocks.push(g)
+            return
+        }
+        for k in 0..g.len {
+            let c = *(self.cells.get((g.start +% k) as usize) ?? break)
+            if c is Value.Agg(_) or c is Value.Enum(_) {
+                if self.share_work.push(c) is Err(_) { break }
+            }
+        }
     }
 
     /// The start of a dead block of exactly `n` cells, taken off the list.
@@ -378,6 +445,7 @@ pub const Values = linear struct {
             names: _,
             quoted_names,
             bytes,
+            free_byte_ranges,
             last_copy: _,
             obj_owned,
             free_blocks,
@@ -410,6 +478,7 @@ pub const Values = linear struct {
         slots.deinit()
         free_slots.deinit()
         quoted_names.deinit()
+        free_byte_ranges.deinit()
         bytes.deinit()
     }
 
@@ -598,7 +667,12 @@ pub const Values = linear struct {
 
     /// A path of `steps`.
     pub fn path(self: &mut Self, steps: []i64) Abort!Path {
+        if steps.len == 0 { return Ok(ROOT) }
+        if steps.len == 1 {
+            if inline_path(steps[0]) is Some(p) { return Ok(p) }
+        }
         let start = u32.try_from(self.steps.len())?
+        if start >= INLINE_STEP_FLAG { return Err(Abort.Internal) }
         for s in steps { self.steps.push(s)? }
         let n = u32.try_from(steps.len)?
         Ok(Path { start: start, len: n })
@@ -606,7 +680,11 @@ pub const Values = linear struct {
 
     /// `p + (step,)`.
     pub fn path_add(self: &mut Self, p: Path, step: i64) Abort!Path {
+        if p.len == 0 {
+            if inline_path(step) is Some(ip) { return Ok(ip) }
+        }
         let start = u32.try_from(self.steps.len())?
+        if start >= INLINE_STEP_FLAG { return Err(Abort.Internal) }
         var i: u32 = 0
         while i < p.len {
             let s = self.step(p, i)
@@ -619,6 +697,10 @@ pub const Values = linear struct {
 
     /// Step `i` of `p`.
     pub fn step(self: &Self, p: Path, i: u32) i64 {
+        if p.len == 1 and p.start & INLINE_STEP_FLAG != 0 {
+            if i == 0 { return ((p.start & ~INLINE_STEP_FLAG) as i64) -% 1 }
+            return 0
+        }
         *(self.steps.get((p.start +% i) as usize) ?? return 0)
     }
 
@@ -641,6 +723,170 @@ pub const Values = linear struct {
         self.bytes.extend_from_slice(s)
     }
 
+    /// Allocates `n` zeroed bytes in `bytes`, reusing a best-fit freed range
+    /// before growing the arena.
+    pub fn alloc_byte_range(self: &mut Self, n: u32) Abort!u32 {
+        if n == 0 { return Ok(u32.try_from(self.bytes.len())?) }
+        var best: ?usize = None
+        var best_len: u32 = 0xffff_ffff
+        for i in 0..self.free_byte_ranges.len() {
+            let r = self.free_byte_ranges[i]
+            if r.len >= n and r.len <= best_len {
+                best = Some(i)
+                best_len = r.len
+                if r.len == n { break }
+            }
+        }
+        if best is Some(idx) {
+            let Some(r_ref) = self.free_byte_ranges.get(idx) else { return Err(Abort.Internal) }
+            let r = *r_ref
+            if r.len == n {
+                self.remove_free_range(idx)
+            } else if self.free_byte_ranges.get_mut(idx) is Some(slot) {
+                slot.start +%= n
+                slot.len -%= n
+            }
+            self.fill_bytes(r.start, n, 0)
+            return Ok(r.start)
+        }
+        let start = u32.try_from(self.bytes.len())?
+        let end = (start as u64) +% (n as u64)
+        if end > 4294967295 { return Err(Abort.Internal) }
+        self.bytes.resize(end as usize, 0)?
+        Ok(start)
+    }
+
+    /// Releases `[start .. start + len]` in `bytes`, coalescing with adjacent
+    /// free ranges and truncating `bytes` when the tail becomes free.
+    pub fn free_byte_range(self: &mut Self, start: u32, len: u32) void {
+        if len == 0 { return }
+        let end = (start as usize) +% (len as usize)
+        if end == self.bytes.len() {
+            self.bytes.truncate(start as usize)
+            self.trim_byte_tail()
+            return
+        }
+        let count = self.free_byte_ranges.len()
+        var pos: usize = count
+        for i in 0..count {
+            if self.free_byte_ranges[i].start > start {
+                pos = i
+                break
+            }
+        }
+        let merge_left = pos > 0 and
+            self.free_byte_ranges[pos -% 1].start +% self.free_byte_ranges[pos -% 1].len == start
+        let merge_right = pos < count and start +% len == self.free_byte_ranges[pos].start
+        if merge_left and merge_right {
+            let add = len +% self.free_byte_ranges[pos].len
+            if self.free_byte_ranges.get_mut(pos -% 1) is Some(l) { l.len +%= add }
+            self.remove_free_range(pos)
+        } else if merge_left {
+            if self.free_byte_ranges.get_mut(pos -% 1) is Some(l) { l.len +%= len }
+        } else if merge_right {
+            if self.free_byte_ranges.get_mut(pos) is Some(r) {
+                r.start = start
+                r.len +%= len
+            }
+        } else {
+            self.insert_free_range(pos, ByteRange { start: start, len: len })
+        }
+        self.trim_byte_tail()
+    }
+
+    /// Grows `[start .. start + old_len]` by `grow` zero bytes in place when
+    /// it reaches the end of `bytes` or an adjacent free range can cover it.
+    pub fn grow_byte_range(self: &mut Self, start: u32, old_len: u32, grow: u32) Abort!bool {
+        if grow == 0 { return Ok(true) }
+        let end = (start as u64) +% (old_len as u64)
+        let new_end = end +% (grow as u64)
+        if new_end > 4294967295 { return Ok(false) }
+        if end as usize == self.bytes.len() {
+            self.bytes.resize(new_end as usize, 0)?
+            return Ok(true)
+        }
+        let end32 = u32.try_from(end) ?? return Ok(false)
+        for i in 0..self.free_byte_ranges.len() {
+            let r = self.free_byte_ranges[i]
+            if r.start > end32 { break }
+            if r.start == end32 {
+                if r.len < grow { return Ok(false) }
+                if r.len == grow {
+                    self.remove_free_range(i)
+                } else if self.free_byte_ranges.get_mut(i) is Some(slot) {
+                    slot.start +%= grow
+                    slot.len -%= grow
+                }
+                self.fill_bytes(end32, grow, 0)
+                return Ok(true)
+            }
+        }
+        Ok(false)
+    }
+
+    fn trim_byte_tail(self: &mut Self) void {
+        while self.free_byte_ranges.len() > 0 {
+            let last_idx = self.free_byte_ranges.len() -% 1
+            let r = self.free_byte_ranges[last_idx]
+            if (r.start as usize) +% (r.len as usize) != self.bytes.len() { break }
+            self.bytes.truncate(r.start as usize)
+            self.free_byte_ranges.truncate(last_idx)
+        }
+    }
+
+    fn remove_free_range(self: &mut Self, idx: usize) void {
+        let count = self.free_byte_ranges.len()
+        if idx >= count { return }
+        var i = idx
+        while i +% 1 < count {
+            let Some(next_ref) = self.free_byte_ranges.get(i +% 1) else { break }
+            let next = *next_ref
+            if self.free_byte_ranges.get_mut(i) is Some(x) { *x = next }
+            i +%= 1
+        }
+        self.free_byte_ranges.truncate(count -% 1)
+    }
+
+    fn insert_free_range(self: &mut Self, pos: usize, r: ByteRange) void {
+        if self.free_byte_ranges.push(r) is Err(_) { return }
+        var i = self.free_byte_ranges.len() -% 1
+        while i > pos {
+            let Some(prev_ref) = self.free_byte_ranges.get(i -% 1) else { break }
+            let prev = *prev_ref
+            if self.free_byte_ranges.get_mut(i) is Some(x) { *x = prev }
+            i -%= 1
+        }
+        if self.free_byte_ranges.get_mut(pos) is Some(x) { *x = r }
+    }
+
+    /// Fills `len` bytes of `bytes` from `start` with `b`.
+    pub fn fill_bytes(self: &mut Self, start: u32, len: u32, b: u8) void {
+        let s = start as usize
+        let e = s +% (len as usize)
+        if e < s or e > self.bytes.len() { return }
+        for i in s..e {
+            if self.bytes.get_mut(i) is Some(slot) { *slot = b }
+        }
+    }
+
+    /// Writes `src` into `bytes` starting at `start + offset`.
+    pub fn write_bytes_at(self: &mut Self, start: u32, offset: usize, src: []u8) bool {
+        let base = (start as usize) +% offset
+        let end = base +% src.len
+        if base < offset or end < base or end > self.bytes.len() { return false }
+        for i in 0..src.len {
+            if self.bytes.get_mut(base +% i) is Some(slot) { *slot = src[i] }
+        }
+        true
+    }
+
+    /// Writes `src` into `o`'s `data` starting at `at`; false when out of range.
+    pub fn write_data_bytes(self: &mut Self, o: &MemObject, at: usize, src: []u8) bool {
+        let end = at +% src.len
+        if end < at or end > o.data_len as usize { return false }
+        self.write_bytes_at(o.data_start, at, src)
+    }
+
     /// Byte `i` of `o`'s `data` becomes `b`; false when `i` is outside it.
     pub fn set_data_byte(self: &mut Self, o: &MemObject, i: i64, b: u8) bool {
         let k = u32.try_from(i) ?? return false
@@ -652,9 +898,14 @@ pub const Values = linear struct {
 
     /// Copies `n` bytes of `bytes` from `from` to `to` (disjoint runs).
     pub fn copy_bytes(self: &mut Self, from: u32, to: u32, n: u32) void {
-        for k in 0..n {
-            let b = *(self.bytes.get((from +% k) as usize) ?? return)
-            let Some(x) = self.bytes.get_mut((to +% k) as usize) else { return }
+        let s = from as usize
+        let d = to as usize
+        let count = n as usize
+        let total = self.bytes.len()
+        if s +% count < s or s +% count > total or d +% count < d or d +% count > total { return }
+        for k in 0..count {
+            let b = *(self.bytes.get(s +% k) ?? return)
+            let Some(x) = self.bytes.get_mut(d +% k) else { return }
             *x = b
         }
     }

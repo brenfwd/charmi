@@ -16,6 +16,7 @@ import sema.ct.eval.safety
 import sema.ct.eval_mem.read
 import sema.ct.eval_mem.write
 import sema.ct.eval_place.ptr_place
+import sema.ct.value
 import sema.ct.value.Path
 import sema.ct.value.VPtr
 import sema.ct.value.VSlice
@@ -86,7 +87,7 @@ fn from_raw_parts(cx: &mut Cx, elem: TypeId, p: VPtr, n: i64, span: Span) Abort!
     if not byte_heap.as_elem(cx, p, elem, Some(span))? { return Ok(Value.Void) }
     if p.single {
         if n != 1 or p.path.len == 0 { return out_of_object(cx, span) }
-        let parent = Path { start: p.path.start, len: p.path.len -% 1 }
+        let parent = value.path_parent(p.path)
         let last = cx.ev.vals.step(p.path, p.path.len -% 1)
         return Ok(Value.Slice(VSlice { obj: p.obj, path: parent, start: last, length: 1 }))
     }
@@ -106,6 +107,7 @@ fn copy(cx: &mut Cx, elem: TypeId, dst: VPtr, src: VPtr, n: i64, span: Span) Abo
     if n <= 0 { return Ok(Value.Void) }
     if not byte_heap.as_elem(cx, dst, elem, Some(span))? { return Ok(Value.Void) }
     if not byte_heap.as_elem(cx, src, elem, Some(span))? { return Ok(Value.Void) }
+    if elem == types.U8 and copy_byte_blocks(cx, dst, src, n) { return Ok(Value.Void) }
     for k in 0..n {
         let s = VPtr { obj: src.obj, path: src.path, index: src.index +% k, single: src.single }
         let d = VPtr { obj: dst.obj, path: dst.path, index: dst.index +% k, single: dst.single }
@@ -119,10 +121,29 @@ fn copy(cx: &mut Cx, elem: TypeId, dst: VPtr, src: VPtr, n: i64, span: Span) Abo
     Ok(Value.Void)
 }
 
+/// Fast path for `copy_raw(u8, ..)` between two live byte-backed blocks.
+fn copy_byte_blocks(cx: &mut Cx, dst: VPtr, src: VPtr, n: i64) bool {
+    if dst.single or src.single or dst.path.len != 0 or src.path.len != 0 { return false }
+    if dst.index < 0 or src.index < 0 { return false }
+    let (Some(dob), Some(so)) = (dst.obj, src.obj) else { return false }
+    let dr = cx.ev.vals.obj(dob)
+    let sr = cx.ev.vals.obj(so)
+    if not dr.alive or not sr.alive or not dr.has_data or not sr.has_data { return false }
+    if dr.kind == value.KIND_STATIC { return false }
+    let count = u32.try_from(n) ?? return false
+    let d_off = u32.try_from(dst.index) ?? return false
+    let s_off = u32.try_from(src.index) ?? return false
+    if (d_off as u64) +% (count as u64) > dr.data_len as u64 { return false }
+    if (s_off as u64) +% (count as u64) > sr.data_len as u64 { return false }
+    cx.ev.vals.copy_bytes(sr.data_start +% s_off, dr.data_start +% d_off, count)
+    true
+}
+
 /// `set_raw(dst, v, n)`: `n` bytes at `dst` set to `v`.
 fn set(cx: &mut Cx, dst: VPtr, v: i64, n: i64, span: Span) Abort!Value {
     if n <= 0 { return Ok(Value.Void) }
     if not byte_heap.as_elem(cx, dst, types.U8, Some(span))? { return Ok(Value.Void) }
+    if set_byte_block(cx, dst, v, n) { return Ok(Value.Void) }
     let b = cx.ev.vals.int(v as i128)?
     for k in 0..n {
         let d = VPtr { obj: dst.obj, path: dst.path, index: dst.index +% k, single: dst.single }
@@ -131,4 +152,18 @@ fn set(cx: &mut Cx, dst: VPtr, v: i64, n: i64, span: Span) Abort!Value {
         if flowing(cx) { return Ok(Value.Void) }
     }
     Ok(Value.Void)
+}
+
+/// Fast path for `set_raw` on a live writable byte-backed block.
+fn set_byte_block(cx: &mut Cx, dst: VPtr, v: i64, n: i64) bool {
+    if dst.single or dst.path.len != 0 or dst.index < 0 { return false }
+    let byte = u8.try_from(v) ?? return false
+    let Some(dob) = dst.obj else { return false }
+    let dr = cx.ev.vals.obj(dob)
+    if not dr.alive or not dr.has_data or dr.kind == value.KIND_STATIC { return false }
+    let count = u32.try_from(n) ?? return false
+    let d_off = u32.try_from(dst.index) ?? return false
+    if (d_off as u64) +% (count as u64) > dr.data_len as u64 { return false }
+    cx.ev.vals.fill_bytes(dr.data_start +% d_off, count, byte)
+    true
 }

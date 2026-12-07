@@ -46,8 +46,10 @@ import sema.hir
 import sema.types
 import sema.types.Ty
 import std.collections.List
+import std.compress.gzip
 import std.compress.inflate
 import std.compress.zip
+import std.compress.zlib
 import std.hash.crc32
 import std.json
 import std.mem
@@ -61,15 +63,18 @@ const NATIVE_CRC32: u8 = 1
 const NATIVE_CRC32_UPDATE: u8 = 2
 const NATIVE_FIND: u8 = 3
 const NATIVE_INFLATE: u8 = 4
-const NATIVE_ZIP_U16: u8 = 5
-const NATIVE_ZIP_U32: u8 = 6
-const NATIVE_ZIP_U64: u8 = 7
-const NATIVE_ZIP_NAME_LESS: u8 = 8
-const NATIVE_ZIP_SAME_FOLDED: u8 = 9
-const NATIVE_ZIP_IS_UNDER: u8 = 10
-const NATIVE_ZIP_BODY_OF: u8 = 11
-const NATIVE_ZIP_SAFE_NAME: u8 = 12
-const NATIVE_JSON_PARSE: u8 = 13
+const NATIVE_INFLATE_FORMAT: u8 = 5
+const NATIVE_GZIP_DECOMPRESS: u8 = 6
+const NATIVE_ZLIB_DECOMPRESS: u8 = 7
+const NATIVE_ZIP_U16: u8 = 8
+const NATIVE_ZIP_U32: u8 = 9
+const NATIVE_ZIP_U64: u8 = 10
+const NATIVE_ZIP_NAME_LESS: u8 = 11
+const NATIVE_ZIP_SAME_FOLDED: u8 = 12
+const NATIVE_ZIP_IS_UNDER: u8 = 13
+const NATIVE_ZIP_BODY_OF: u8 = 14
+const NATIVE_ZIP_SAFE_NAME: u8 = 15
+const NATIVE_JSON_PARSE: u8 = 16
 
 /// The most output decoded natively; a stream that needs more is interpreted
 /// (and meets the memory bound there).
@@ -85,11 +90,14 @@ const Entry = struct {
 /// central-directory helpers: `Archive.open` calls them per field and per name
 /// byte, and interpreted each call leaves frame objects behind (a
 /// 10,000-entry jar needed gigabytes).
-const REGISTRY: [13]Entry = [
+const REGISTRY: [16]Entry = [
     Entry { name: "std.hash.crc32.crc32", id: NATIVE_CRC32 },
     Entry { name: "std.hash.crc32.crc32_update", id: NATIVE_CRC32_UPDATE },
     Entry { name: "std.mem.find_bytes", id: NATIVE_FIND },
     Entry { name: "std.compress.inflate.decompress", id: NATIVE_INFLATE },
+    Entry { name: "std.compress.inflate.decompress_format", id: NATIVE_INFLATE_FORMAT },
+    Entry { name: "std.compress.gzip.decompress", id: NATIVE_GZIP_DECOMPRESS },
+    Entry { name: "std.compress.zlib.decompress", id: NATIVE_ZLIB_DECOMPRESS },
     Entry { name: "std.compress.zip.u16_at", id: NATIVE_ZIP_U16 },
     Entry { name: "std.compress.zip.u32_at", id: NATIVE_ZIP_U32 },
     Entry { name: "std.compress.zip.u64_at", id: NATIVE_ZIP_U64 },
@@ -138,6 +146,17 @@ fn call_registered(
     }
     if id == NATIVE_INFLATE { return call_inflate(cx, fun.ret, args, held, span) }
     if id == NATIVE_JSON_PARSE { return call_json_parse(cx, fun, args, held, span) }
+    if id == NATIVE_INFLATE_FORMAT { return call_inflate_format(cx, fun.ret, args, held, span) }
+    if id == NATIVE_GZIP_DECOMPRESS or id == NATIVE_ZLIB_DECOMPRESS {
+        return call_container_decompress(
+            cx,
+            id == NATIVE_GZIP_DECOMPRESS,
+            fun.ret,
+            args,
+            held,
+            span,
+        )
+    }
     if id >= NATIVE_ZIP_U16 { return call_zip(cx, id, fun.ret, args, held, span) }
     call_find(cx, fun.ret, args, held, span)
 }
@@ -325,10 +344,7 @@ fn append(cx: &mut Cx, l: ByteList, bytes: []u8, span: Span) Abort!bool {
     }
     let Some(b) = block else { return Err(Abort.Internal) }
     let o = cx.ev.vals.obj(b)
-    for i in 0..bytes.len {
-        let at = i64.try_from(l.len +% i) ?? return Ok(false)
-        _ = cx.ev.vals.set_data_byte(&o, at, *(bytes.get(i) ?? return Ok(false)))
-    }
+    if not cx.ev.vals.write_data_bytes(&o, l.len, bytes) { return Ok(false) }
     write_int(cx, l.place, LIST_LEN, NO_STEP, need)?
     Ok(true)
 }
@@ -361,6 +377,108 @@ fn call_inflate(
     Ok(value)
 }
 
+fn inflate_format_arg(cx: &Cx, v: Value) ?inflate.Format {
+    let Value.Enum(e) = v else { return None }
+    let tag = cx.ev.vals.enum_of(e).variant
+    if tag == 0 { return Some(inflate.Format.Raw) }
+    if tag == 1 { return Some(inflate.Format.Zlib) }
+    if tag == 2 { return Some(inflate.Format.Gzip) }
+    None
+}
+
+/// `std.compress.inflate.decompress_format(format, data, out, limit)`: one
+/// raw, zlib or gzip stream decoded natively into the comptime list `out`.
+fn call_inflate_format(
+    cx: &mut Cx,
+    ret: TypeId,
+    args: []Value,
+    held: &mut Gathered,
+    span: Span,
+) Abort!?Value {
+    let Some(fmt) = inflate_format_arg(cx, arg(args, 0)) else { return Ok(None) }
+    let Value.Ref(r) = arg(args, 2) else { return Ok(None) }
+    let Some(limit) = int_arg(cx, arg(args, 3)) else { return Ok(None) }
+    let Some(l) = open_list(cx, r)? else { return Ok(None) }
+    let Some(data) = bytes_arg(cx, arg(args, 1), &mut held.first) else { return Ok(None) }
+    let clamped = limit > MAX_NATIVE_OUT as u64
+    let eff_limit = if clamped { MAX_NATIVE_OUT } else { limit as usize }
+    var tmp = List(u8).init(cx.ts.alloc)
+    let res: inflate.InflateError!usize = match inflate.Inflater.init_format(cx.ts.alloc, fmt) {
+        Ok(d0) => {
+            var d = d0
+            let r_dec = d.decompress(data, &mut tmp, eff_limit)
+            d.deinit()
+            r_dec
+        },
+        Err(_) => Err(inflate.InflateError.OutOfMemory),
+    }
+    let read = data.len +% tmp.len()
+    let result = inflate_result(cx, ret, l, res, tmp.as_slice(), clamped, span)
+    tmp.deinit()
+    let value = result?
+    if value is Some(_) and not charge_bytes(cx, read, span)? { return Ok(Some(abort(cx))) }
+    Ok(value)
+}
+
+/// `std.compress.gzip.decompress` and `std.compress.zlib.decompress`: run the
+/// same std function natively and append its bytes to the comptime list `out`.
+fn call_container_decompress(
+    cx: &mut Cx,
+    is_gzip: bool,
+    ret: TypeId,
+    args: []Value,
+    held: &mut Gathered,
+    span: Span,
+) Abort!?Value {
+    let Value.Ref(r) = arg(args, 1) else { return Ok(None) }
+    let Some(limit) = int_arg(cx, arg(args, 2)) else { return Ok(None) }
+    let Some(l) = open_list(cx, r)? else { return Ok(None) }
+    let Some(data) = bytes_arg(cx, arg(args, 0), &mut held.first) else { return Ok(None) }
+    let clamped = limit > MAX_NATIVE_OUT as u64
+    let eff_limit = if clamped { MAX_NATIVE_OUT } else { limit as usize }
+    var tmp = List(u8).init(cx.ts.alloc)
+    let res = if is_gzip {
+        gzip.decompress(data, &mut tmp, eff_limit)
+    } else {
+        zlib.decompress(data, &mut tmp, eff_limit)
+    }
+    let read = data.len +% tmp.len()
+    let result = container_result(cx, ret, l, res, tmp.as_slice(), clamped, span)
+    tmp.deinit()
+    let value = result?
+    if value is Some(_) and not charge_bytes(cx, read, span)? { return Ok(Some(abort(cx))) }
+    Ok(value)
+}
+
+fn container_result(
+    cx: &mut Cx,
+    ret: TypeId,
+    l: ByteList,
+    res: inflate.InflateError!void,
+    out: []u8,
+    clamped: bool,
+    span: Span,
+) Abort!?Value {
+    match res {
+        Ok(_) => {
+            if not append(cx, l, out, span)? { return Ok(Some(abort(cx))) }
+            Ok(Some(cx.ev.vals.enum_(ret, types.OK_VARIANT as i64, Value.Void)?))
+        },
+        Err(e) => inflate_err(cx, ret, e, clamped),
+    }
+}
+
+fn inflate_err(cx: &mut Cx, ret: TypeId, e: inflate.InflateError, clamped: bool) Abort!?Value {
+    // The cap or the native heap ran out: the interpreter decides.
+    if e == inflate.InflateError.OutOfMemory or
+        (clamped and e == inflate.InflateError.LimitExceeded) {
+        return Ok(None)
+    }
+    let et = cx.ts.enum_payload(ret, types.ERR_VARIANT as u32) ?? return Ok(None)
+    let ev = cx.ev.vals.enum_(et, e as i64, Value.Uninit)?
+    Ok(Some(cx.ev.vals.enum_(ret, types.ERR_VARIANT as i64, ev)?))
+}
+
 fn inflate_result(
     cx: &mut Cx,
     ret: TypeId,
@@ -376,16 +494,7 @@ fn inflate_result(
             let n = cx.ev.vals.int(used as i128)?
             Ok(Some(cx.ev.vals.enum_(ret, types.OK_VARIANT as i64, n)?))
         },
-        Err(e) => {
-            // The cap or the native heap ran out: the interpreter decides.
-            if e == inflate.InflateError.OutOfMemory or
-                (clamped and e == inflate.InflateError.LimitExceeded) {
-                return Ok(None)
-            }
-            let et = cx.ts.enum_payload(ret, types.ERR_VARIANT as u32) ?? return Ok(None)
-            let ev = cx.ev.vals.enum_(et, e as i64, Value.Uninit)?
-            Ok(Some(cx.ev.vals.enum_(ret, types.ERR_VARIANT as i64, ev)?))
-        },
+        Err(e) => inflate_err(cx, ret, e, clamped),
     }
 }
 
