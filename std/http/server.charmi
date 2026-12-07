@@ -74,27 +74,8 @@ pub const BUSY_RETRY_MS: u32 = options.BUSY_RETRY_MS
 
 // ---- errors and statuses -------------------------------------------------------------------------------------
 
-/// An error a handler can return for a status other than 500 (`return Err(HttpError.NotFound)`): the server
-/// answers with `http_status()`.  A handler's inferred error set (`!void`) keeps these variant names, so they
-/// keep their status there too; any other error type with a method `http_status(self: &Self) u16` works the same
-/// way, and every other error is a 500.
-pub const HttpError = enum {
-    BadRequest,
-    Unauthorized,
-    Forbidden,
-    NotFound,
-    MethodNotAllowed,
-    Conflict,
-    PayloadTooLarge,
-    UnsupportedMediaType,
-    UnprocessableContent,
-    TooManyRequests,
-    Internal,
-    Unavailable,
-
-    /// The response status.
-    pub fn http_status(self: &Self) u16 { status.named(meta.tag_name(HttpError, self)) ?? 500 }
-}
+/// An error a handler can return for a status other than 500 (`return Err(HttpError.NotFound)`; std.http.status).
+pub const HttpError = status.HttpError
 
 /// The reason phrase of a status code (`"Not Found"`), `""` for one it does not know (std.http.status).
 pub fn reason(code: u16) []u8 { status.reason(code) }
@@ -801,7 +782,7 @@ fn run_handler(
     comptime h: H,
     req: &Request,
     res: &mut Response,
-) void {
+) u16 {
     comptime if H.kind_of == .Struct {
         if H.serve(S, state, req, res) is Err(e) { res.fail(status_of(&e)) }
     } else {
@@ -809,6 +790,7 @@ fn run_handler(
         let r = comptime if n == 2 { h(req, res) } else { h(state, req, res) }
         if r is Err(e) { res.fail(status_of(&e)) }
     }
+    res.code
 }
 
 /// Whether a route of `routes` (a route, a tuple of routes, a guarded group) takes a `method` request for `path`:
@@ -886,7 +868,9 @@ fn run_handler_first(
     } else comptime if not wire.is_routes(R) {
         if param.match_path(routes.pattern, req.path, &mut req.params) and
             param.method_matches(routes.method, req.head.method) {
-            run_handler(S, state, @type_of(routes.handler), routes.handler, req, res)
+            let began = observer_began(S, state)
+            let code = run_handler(S, state, @type_of(routes.handler), routes.handler, req, res)
+            observer_ended(S, state, routes.method, routes.pattern, code, began)
             return true
         }
         return false
@@ -900,6 +884,37 @@ fn run_handler_first(
         }
     }
     false
+}
+
+/// The name of the server state's field whose type declares `HTTP_OBSERVER` (`""`: none).  Such a field hears of
+/// every request a route takes: `began()` before its handler and `ended(method, pattern, status, began)` after it,
+/// with the route's own method and pattern (web.Ops keeps per-route counts and latencies so).  It is called on the
+/// hot path of every request from every connection's fiber: keep it to atomic counters.
+pub fn observer_field(comptime S: type) []u8 {
+    comptime if S.kind_of != .Struct { return "" }
+    comptime for f in S.fields {
+        if f.ty.kind_of == .Struct and f.ty.has("HTTP_OBSERVER") { return f.name }
+    }
+    ""
+}
+
+fn observer_began(comptime S: type, state: &S) u64 {
+    const FIELD = observer_field(S)
+    comptime if FIELD.len == 0 { return 0 }
+    @field(state, FIELD).began()
+}
+
+fn observer_ended(
+    comptime S: type,
+    state: &S,
+    method: []u8,
+    pattern: []u8,
+    status: u16,
+    began: u64,
+) void {
+    const FIELD = observer_field(S)
+    comptime if FIELD.len == 0 { return }
+    @field(state, FIELD).ended(method, pattern, status, began)
 }
 
 // The `Allow` list: the methods of the routes of `R` whose pattern matches the path.
