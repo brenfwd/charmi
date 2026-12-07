@@ -982,7 +982,7 @@ pub fn Shared(comptime T: type) type {
         pub fn deinit(self: Self) void {
             comptime if not mem.disposable(T) {
                 @compile_error(
-                    "Shared(T).deinit() would discard a linear value that is not disposable; use into_inner()",
+                    "Shared(T).deinit() would discard a linear value that is not disposable; use deinit_with() or into_inner()",
                 )
             }
             let alloc = self.alloc
@@ -994,6 +994,21 @@ pub fn Shared(comptime T: type) type {
             }
             // SAFETY: the last handle is gone; the block came from `alloc`.
             unsafe { alloc.destroy(SharedCell(T), p) }
+        }
+
+        /// Drops this handle; if this was the last one, consumes the value
+        /// with `f` (after freeing the block).  `f` cannot own a linear
+        /// capture because it is not called when other handles remain.
+        pub fn deinit_with(self: Self, comptime F: fn(T) void, f: F) void {
+            comptime if F.linear {
+                @compile_error(
+                    "Shared(T).deinit_with() only calls the closure on the last handle, so it cannot own a linear capture (capture it by `&` or `&mut`, or use `into_inner()`)",
+                )
+            }
+            if self.into_inner() is Some(v) {
+                var mf = f
+                mf(v)
+            }
         }
 
         /// Drops this handle; the last one hands the value back (and frees
@@ -1253,4 +1268,48 @@ test "refcount_overflows: past half the range only" {
     testing.expect(not refcount_overflows(1))?
     testing.expect(not refcount_overflows(MAX_REFCOUNT))?
     testing.expect(refcount_overflows(MAX_REFCOUNT + 1))?
+}
+
+const SyncItem = linear struct {
+    n: u32,
+    pub fn burn(self: Self) void { let SyncItem { n: _ } = self }
+}
+
+test "Rx.drain_into and Shared(Channel).deinit_with on non-disposable linear T" {
+    let (tx, rx) = channel(SyncItem, heap.page(), 4)?
+    match tx.send(SyncItem { n: 7 }) { Ok(_) => {}, Err((_, b)) => b.burn() }
+    tx.deinit()
+    var sum: u32 = 0
+    rx.drain_into(fn |&mut sum| (x) {
+        sum +%= x.n
+        x.burn()
+    })
+    testing.expect(sum == 7)?
+
+    let c0 = Channel(SyncItem).init(heap.page(), 4)?
+    let sc = match Shared(Channel(SyncItem)).try_init(heap.page(), c0) {
+        Ok(s) => s,
+        Err((_, c)) => {
+            c.drain_into(SyncItem.burn)
+            return Err(testing.fail("Shared.try_init failed"))
+        },
+    }
+    defer sc.deinit_with(fn (ch) { ch.drain_into(SyncItem.burn) })
+    match sc.get().sender().send(SyncItem { n: 9 }) { Ok(_) => {}, Err((_, b)) => b.burn() }
+    let sc2 = sc.clone()
+    var ran: u32 = 0
+    sc2.deinit_with(fn |&mut ran| (ch) {
+        ch.drain_into(fn |&mut ran| (x) {
+            ran +%= x.n
+            x.burn()
+        })
+    })
+    testing.expect(ran == 0)?
+    sc.deinit_with(fn |&mut ran| (ch) {
+        ch.drain_into(fn |&mut ran| (x) {
+            ran +%= x.n
+            x.burn()
+        })
+    })
+    testing.expect(ran == 9)?
 }

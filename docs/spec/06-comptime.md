@@ -91,7 +91,7 @@ A parameter constrained by an interface (`comptime W: Writer`, 3.5) is checked i
 
 ### 6.3 Example
 
-Every container stores the allocator it was made with (user decision 2026-10-30): `init(alloc)` keeps it in the read-only `pub alloc` field, and no other method takes one. `xs.init_like()` is an empty container of `xs`'s type on `xs.alloc`. The plain `push` exists only for disposable elements (`std.mem.disposable`, 4.8) and destroys an element it cannot store; `try_push` hands it back for every `T`. A list of linear elements that are not disposable is released through `drain()`, whose last step yields an `Empty` marker that `free_empty()` frees.
+Every container stores the allocator it was made with (user decision 2026-10-30): `init(alloc)` keeps it in the read-only `pub alloc` field, and no other method takes one. `xs.init_like()` is an empty container of `xs`'s type on `xs.alloc`. The plain `push` exists only for disposable elements (`std.mem.disposable`, 4.8) and destroys an element it cannot store; `try_push` hands it back for every `T`. A list of linear elements that are not disposable is released in one call with `drain_into(f)` (passing each element to `f` and freeing the container) or through `drain()`, whose last step yields an `Empty` marker that `free_empty()` frees.
 
 ```
 pub fn List(comptime T: type) type {

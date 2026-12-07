@@ -125,9 +125,10 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   first handle (`try_init` hands `x` back on failure), `h.get()` gives `&T`,
   `h.clone()` one more handle to the same value (no copy, cannot fail),
   `h.strong_count()` the number of handles.  Each handle is linear and released
-  by `h.deinit()`; the last one destroys the value (`mem.dispose`) and frees
-  the block, or `h.into_inner()` gives it back (`None` while other handles
-  live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
+  by `h.deinit()` (or `h.deinit_with(f)` when `T` is not disposable, such as
+  `Shared(Channel(linear T))`); the last one destroys the value (`mem.dispose`)
+  or passes it to `f` and frees the block, or `h.into_inner()` gives it back
+  (`None` while other handles live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
   No `Shared`, `Tx` or `Rx` may hold a `thread.ScopedHandle` (C0005):
   a cycle through a `Mutex` would leak it; join the thread and share its result.
   `Send` and `Sync` iff `T` is both, so a `Shared(List(u8))` made from

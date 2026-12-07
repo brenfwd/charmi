@@ -1,7 +1,7 @@
 """The generated `deinit`, end to end over JSON-RPC:
 the generator recurses into the linear types of the document that have no release
 method (one action, one edit per type), releases an array element by element, drains a
-`List` of non-disposable values with `drain_each(T.release).free_empty()`, and writes an
+`List` of non-disposable values with `drain_into(T.release)`, and writes an
 enum's `deinit` as a `match` with one arm per variant (no `_` arm, which would discard a
 linear payload).  Each "after" text is opened again and must compile."""
 
@@ -49,7 +49,7 @@ SESSION_DEINIT = """\
         if last is Some(v) { v.deinit() }
         for x in pair { x.deinit() }
         shape.deinit()
-        inbox.drain_each(Msg.deinit).free_empty()
+        inbox.drain_into(Msg.deinit)
     }
 }
 """
@@ -406,3 +406,43 @@ class ReviewFindingsTest(unittest.TestCase):
         self.assertIn(".Open(x0, x1) => {", after_e)
         diags_e = self.c.open(uri_for("code_actions_deinit_fallible_e.charmi"), after_e)
         self.assertEqual([d.get("code") for d in diags_e if d.get("severity") == 1], [])
+
+    def test_n0004_quick_fix_for_non_disposable_containers(self):
+        src = (
+            "import std.collections.List\n"
+            "import std.collections.Map\n"
+            "import std.collections.Slab\n"
+            "import std.sync\n\n"
+            "const Stack = linear struct {\n"
+            "    id: u32,\n"
+            "    pub fn burn(self: Self) void { let Stack { id: _ } = self }\n"
+            "}\n\n"
+            "const Inv = struct {\n"
+            "    slots: List(Stack),\n"
+            "    bag: Map(u32, Stack),\n"
+            "    slab: Slab(Stack),\n"
+            "    rx: sync.Rx(Stack),\n"
+            "    shared: sync.Shared(sync.Channel(Stack)),\n"
+            "}\n\n"
+            "fn drop_inv(inv: Inv) void {\n"
+            "    inv.deinit()\n"
+            "}\n\n"
+            "pub fn main() void {}\n"
+        )
+        uri = uri_for("code_actions_n0004_containers.charmi")
+        diags = self.c.open(uri, src)
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], ["N0004"])
+        pos = offset_to_pos(src, src.index("inv.deinit()") + 5)
+        acts = self.c.request("textDocument/codeAction", {
+            "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos},
+            "context": {"diagnostics": diags}})
+        self.assertEqual([a["title"] for a in acts], ["Generate `deinit` for `Inv`"])
+        self.assertEqual(acts[0]["kind"], "quickfix")
+        after = apply_edits(src, acts[0]["edit"]["changes"][uri])
+        self.assertIn("shared.deinit_with(fn (v) { v.drain_into(Stack.burn) })", after)
+        self.assertIn("rx.drain_into(Stack.burn)", after)
+        self.assertIn("slab.drain_into(Stack.burn)", after)
+        self.assertIn("bag.drain_into(fn (_, v) { v.burn() })", after)
+        self.assertIn("slots.drain_into(Stack.burn)", after)
+        diags_after = self.c.open(uri_for("code_actions_n0004_containers_after.charmi"), after)
+        self.assertEqual([d.get("code") for d in diags_after if d.get("severity") == 1], [])

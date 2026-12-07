@@ -127,6 +127,7 @@ pub fn value_type_def(an: &Analysis, ix: &Index, d: u32) u32 {
 pub fn is_release(an: &Analysis, ix: &Index, m: u32, type_name: []u8, fallible: bool) bool {
     let x = *(ix.def(m) ?? return false)
     if x.kind != index.K_METHOD { return false }
+    if mem.starts_with(ix.name(m), "into_") { return false }
     let n = *(an.res.ast.get(opt_node(x.node) ?? return false) ?? return false)
     let f = match n.kind { Kind.FnDecl(f) => f, _ => return false }
     let ps = an.res.ast.list(f.params)
@@ -185,11 +186,51 @@ pub fn own_linear_type(an: &Analysis, ix: &Index, t: u32) bool {
     }
 }
 
+fn own_struct_or_enum(an: &Analysis, ix: &Index, t: u32) bool {
+    let x = *(ix.def(t) ?? return false)
+    if x.file != ix.file { return false }
+    match an.res.ast.get(type_node(an, ix, t) ?? return false) {
+        Some(n) => match &n.kind {
+            Kind.StructType(s) => x.kind == index.K_STRUCT and not s.is_union,
+            Kind.EnumType(_) => x.kind == index.K_ENUM,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn has_linear_member_def(ix: &Index, t: u32) Abort!bool {
+    defer var ms = List(u32).init(ix.pool.alloc)
+    index_declare.members_of(ix, t, &mut ms)?
+    for m in ms.as_slice() {
+        if ix.def(m) is Some(x) and
+            (x.kind == index.K_FIELD or x.kind == index.K_VARIANT) and
+            x.lin {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn has_derived_deinit(an: &Analysis, ix: &Index, t: u32) bool {
+    let x = *(ix.def(t) ?? return false)
+    if x.hir_ty is Some(ht) and &an.res.sema is Some(sp) {
+        if sp.ts.struct_of(ht) is Some(si) {
+            for a in si.assoc.as_slice() {
+                if eq(sp.ts.text(a.name), "deinit") { return true }
+            }
+        }
+    }
+    false
+}
+
 /// Whether type def `t` is a linear type of the document with no release
 /// method, fallible ones included (a `close() !void` must not be bypassed by a
 /// generated `deinit` that never calls it).
 pub fn needs_deinit(an: &Analysis, ix: &Index, t: u32) Abort!bool {
-    if t == NONE or not own_linear_type(an, ix, t) { return Ok(false) }
+    if t == NONE or not own_struct_or_enum(an, ix, t) { return Ok(false) }
+    if not own_linear_type(an, ix, t) and not has_linear_member_def(ix, t)? { return Ok(false) }
+    if has_derived_deinit(an, ix, t) { return Ok(false) }
     defer var rel = List(u32).init(ix.pool.alloc)
     release_methods(an, ix, t, true, &mut rel)?
     let none = rel.len() == 0
@@ -270,7 +311,10 @@ pub fn type_src_is_linear(an: &Analysis, ix: &Index, raw: []u8) Abort!bool {
         }
     }
     if w.len == 0 { return Ok(false) }
-    if drained_element(w).len > 0 or map_comma(w) > 0 or mem.starts_with(w, "Set(") {
+    if drained_element(w).len > 0 or
+        map_comma(w) > 0 or
+        shared_inner(w).len > 0 or
+        mem.starts_with(strip_mod_prefix(w), "Set(") {
         return Ok(true)
     }
     let td = type_def_named_any(ix, w)
@@ -302,6 +346,8 @@ pub fn value_src_release_fallible(an: &Analysis, ix: &Index, raw: []u8, depth: u
     }
     let mv = map_value(w)
     if mv.len > 0 { return value_src_release_fallible(an, ix, mv, depth +% 1) }
+    let sh = shared_inner(w)
+    if sh.len > 0 { return Ok(false) }
     let el = drained_element(w)
     if el.len > 0 { return value_src_release_fallible(an, ix, el, depth +% 1) }
     let td = type_def_named_any(ix, w)
@@ -393,22 +439,52 @@ pub fn put_release_info(
 }
 
 /// The containers whose elements `deinit` releases only when disposable,
-/// and which `drain_each(f)` empties otherwise (std.collections).
-pub const DRAINABLE: [_][]u8 = ["List(", "Deque(", "PriorityQueue("]
+/// and which `drain_into(f)` empties otherwise (std.collections / std.sync).
+pub const DRAINABLE: [_][]u8 = [
+    "List(",
+    "Deque(",
+    "PriorityQueue(",
+    "Slab(",
+    "Set(",
+    "Rx(",
+    "Channel(",
+]
+
+/// Strips a `mod.` prefix before `(` (`sync.Rx(T)` -> `Rx(T)`).
+pub fn strip_mod_prefix(w: []u8) []u8 {
+    let open = mem.index_of(w, LPAREN) ?? return w
+    var k = open
+    while k > 0 {
+        k -%= 1
+        if byte(w, k) == DOT { return w.slice(k +% 1, w.len) ?? w }
+    }
+    w
+}
+
+/// The inner type written in `Shared(T)` / `sync.Shared(T)`, else "".
+pub fn shared_inner(raw: []u8) []u8 {
+    let w = strip_mod_prefix(trim_ws(raw))
+    if mem.starts_with(w, "Shared(") and mem.ends_with(w, ")") {
+        return trim_ws(w.slice(7, w.len -% 1) ?? "")
+    }
+    ""
+}
 
 /// The element type written in `w` if it is a drainable container of one
 /// (`List(Buf)`: `Buf`), else "".
-pub fn drained_element(w: []u8) []u8 {
+pub fn drained_element(raw: []u8) []u8 {
+    let w = strip_mod_prefix(trim_ws(raw))
     for c in &DRAINABLE {
         if mem.starts_with(w, c) and mem.ends_with(w, ")") {
-            return w.slice(c.len, w.len -% 1) ?? ""
+            return trim_ws(w.slice(c.len, w.len -% 1) ?? "")
         }
     }
     ""
 }
 
 /// The comma that splits `Map(K, V)` in `w` into key and value (0: `w` is not a `Map`).
-pub fn map_comma(w: []u8) usize {
+pub fn map_comma(raw: []u8) usize {
+    let w = strip_mod_prefix(trim_ws(raw))
     if not (mem.starts_with(w, "Map(") and mem.ends_with(w, ")")) { return 0 }
     var depth: usize = 0
     var i: usize = 4
@@ -431,14 +507,18 @@ pub fn trim_front(s: []u8) []u8 {
 
 /// The value type written in `w` if it is a `Map(K, V)` (`Map(u32, Buf)`:
 /// `Buf`), else "".
-pub fn map_value(w: []u8) []u8 {
+pub fn map_value(raw: []u8) []u8 {
+    let w = strip_mod_prefix(trim_ws(raw))
     let c = map_comma(w)
     if c == 0 { return "" }
     trim_front(w.slice(c +% 1, w.len -% 1) ?? "")
 }
 
 /// The key type written in `w` if it is a `Map(K, V)`, else "".
-pub fn map_key(w: []u8) []u8 { trim_front(w.slice(4, map_comma(w)) ?? "") }
+pub fn map_key(raw: []u8) []u8 {
+    let w = strip_mod_prefix(trim_ws(raw))
+    trim_front(w.slice(4, map_comma(w)) ?? "")
+}
 
 /// Whether `name` occurs as a whole word inside a parenthesised part of `w` (`List(Tok)`, `Map(u32, Tok)`).
 pub fn in_container(w: []u8, name: []u8) bool {
@@ -476,6 +556,120 @@ pub fn disposable(ix: &Index, t: u32) Abort!bool {
     Ok(yes)
 }
 
+fn put_map_release(
+    an: &Analysis,
+    ix: &Index,
+    name: []u8,
+    val: []u8,
+    pending: &mut List(u32),
+    call: &mut List(u8),
+) Abort!bool {
+    errdefer var rname = call.init_like()
+    let ri = put_release_info(an, ix, val, pending, &mut rname)?
+    if ri.fallible {
+        add(call, "for (_, v) in ")?
+        add(call, name)?
+        add(call, ".drain() { v.")?
+        add(call, &rname)?
+        add(call, "()? } |> _.free_empty()")?
+    } else {
+        add(call, name)?
+        add(call, ".drain_into(fn (_, v) { v.")?
+        add(call, &rname)?
+        add(call, "() })")?
+    }
+    rname.deinit()
+    Ok(ri.ok)
+}
+
+fn put_drain_release(
+    an: &Analysis,
+    ix: &Index,
+    name: []u8,
+    elem: []u8,
+    pending: &mut List(u32),
+    call: &mut List(u8),
+) Abort!bool {
+    add(call, name)?
+    add(call, ".drain_into(")?
+    add(call, elem)?
+    add(call, ".")?
+    let ri = put_release_info(an, ix, elem, pending, call)?
+    add(call, ")")?
+    Ok(ri.ok and not ri.fallible)
+}
+
+fn put_shared_release(
+    an: &Analysis,
+    ix: &Index,
+    name: []u8,
+    sh: []u8,
+    pending: &mut List(u32),
+    call: &mut List(u8),
+) Abort!bool {
+    let sh_elem = drained_element(sh)
+    let sh_elem_def = if sh_elem.len > 0 { type_def_named_any(ix, sh_elem) } else { NONE }
+    let sh_val = map_value(sh)
+    let sh_val_def = if sh_val.len > 0 { type_def_named_any(ix, sh_val) } else { NONE }
+    let sh_def = type_def_named_any(ix, sh)
+    if sh_val_def != NONE and not disposable(ix, sh_val_def)? {
+        add(call, name)?
+        add(call, ".deinit_with(fn (v) { v.drain_into(fn (_, x) { x.")?
+        let ri = put_release_info(an, ix, sh_val, pending, call)?
+        add(call, "() }) })")?
+        return Ok(ri.ok and not ri.fallible)
+    }
+    if sh_elem_def != NONE and not disposable(ix, sh_elem_def)? {
+        add(call, name)?
+        add(call, ".deinit_with(fn (v) { v.drain_into(")?
+        add(call, sh_elem)?
+        add(call, ".")?
+        let ri = put_release_info(an, ix, sh_elem, pending, call)?
+        add(call, ") })")?
+        return Ok(ri.ok and not ri.fallible)
+    }
+    if sh_def != NONE and not disposable(ix, sh_def)? {
+        add(call, name)?
+        add(call, ".deinit_with(")?
+        add(call, sh)?
+        add(call, ".")?
+        let ri = put_release_info(an, ix, sh, pending, call)?
+        add(call, ")")?
+        return Ok(ri.ok and not ri.fallible)
+    }
+    add(call, name)?
+    add(call, ".deinit()")?
+    Ok(true)
+}
+
+fn put_direct_release(
+    an: &Analysis,
+    ix: &Index,
+    name: []u8,
+    w: []u8,
+    pending: &mut List(u32),
+    err_ids: &mut List(u32),
+    next_err: &mut u32,
+    call: &mut List(u8),
+) Abort!bool {
+    errdefer var rname = call.init_like()
+    let ri = put_release_info(an, ix, w, pending, &mut rname)?
+    if ri.fallible {
+        let eid = *next_err
+        *next_err = eid +% 1
+        err_ids.push(eid)?
+        add(call, "let _r")?
+        jsonrpc.put_u64(call, eid as u64)?
+        add(call, " = ")?
+    }
+    add(call, name)?
+    add(call, ".")?
+    add(call, &rname)?
+    add(call, "()")?
+    rname.deinit()
+    Ok(ri.ok)
+}
+
 /// Emits one release line for `name` (of type `w`), tracking any fallible
 /// call bindings in `err_ids` so every value is released before propagating.
 pub fn put_value_release_mode(
@@ -491,63 +685,33 @@ pub fn put_value_release_mode(
 ) Abort!bool {
     let w = trim_ws(raw_w)
     defer var call = out.init_like()
-    var ok = true
     let elem = drained_element(w)
     let elem_def = if elem.len > 0 { type_def_named_any(ix, elem) } else { NONE }
     let val = map_value(w)
     let val_def = if val.len > 0 { type_def_named_any(ix, val) } else { NONE }
-    if w.len > 0 and byte(w, 0) == QUESTION {
+    let ok = if w.len > 0 and byte(w, 0) == QUESTION {
         add(&mut call, "if ")?
         add(&mut call, name)?
         add(&mut call, " is Some(v) { v.")?
         let ri = put_release_info(an, ix, w.slice(1, w.len) ?? "", pending, &mut call)?
-        ok = ri.ok
         add(&mut call, if ri.fallible { "()? }" } else { "() }" })?
+        ri.ok
     } else if w.len > 1 and byte(w, 0) == LBRACKET and byte(w, 1) != RBRACKET {
-        // `[N]T`: each element.
         let close = mem.index_of(w, RBRACKET) ?? 0
         add(&mut call, "for x in ")?
         add(&mut call, name)?
         add(&mut call, " { x.")?
         let ri = put_release_info(an, ix, w.slice(close +% 1, w.len) ?? "", pending, &mut call)?
-        ok = ri.ok
         add(&mut call, if ri.fallible { "()? }" } else { "() }" })?
+        ri.ok
     } else if val_def != NONE and not disposable(ix, val_def)? {
-        // A `Map` of linear values: drain it, release each value, free the marker.
-        add(&mut call, "for (_, v) in ")?
-        add(&mut call, name)?
-        add(&mut call, ".drain() { v.")?
-        let ri = put_release_info(an, ix, val, pending, &mut call)?
-        ok = ri.ok
-        add(
-            &mut call,
-            if ri.fallible { "()? } |> _.free_empty()" } else { "() } |> _.free_empty()" },
-        )?
+        put_map_release(an, ix, name, val, pending, &mut call)?
     } else if elem_def != NONE and not disposable(ix, elem_def)? {
-        add(&mut call, name)?
-        add(&mut call, ".drain_each(")?
-        add(&mut call, elem)?
-        add(&mut call, ".")?
-        let ri = put_release_info(an, ix, elem, pending, &mut call)?
-        ok = ri.ok and not ri.fallible
-        add(&mut call, ").free_empty()")?
+        put_drain_release(an, ix, name, elem, pending, &mut call)?
+    } else if shared_inner(w).len > 0 {
+        put_shared_release(an, ix, name, shared_inner(w), pending, &mut call)?
     } else {
-        errdefer var rname = out.init_like()
-        let ri = put_release_info(an, ix, w, pending, &mut rname)?
-        ok = ri.ok
-        if ri.fallible {
-            let eid = *next_err
-            *next_err = eid +% 1
-            err_ids.push(eid)?
-            add(&mut call, "let _r")?
-            jsonrpc.put_u64(&mut call, eid as u64)?
-            add(&mut call, " = ")?
-        }
-        add(&mut call, name)?
-        add(&mut call, ".")?
-        add(&mut call, &rname)?
-        add(&mut call, "()")?
-        rname.deinit()
+        put_direct_release(an, ix, name, w, pending, err_ids, next_err, &mut call)?
     }
     if ok {
         add(out, indent)?

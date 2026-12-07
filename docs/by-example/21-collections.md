@@ -109,6 +109,9 @@ wait at amber: 3 s
   not keys.
 - Iterate with `for x in xs` (a `Map`, `Set` or `Deque` calls its `iter()` for you; `for x in &mut xs` calls
   `iter_mut()`), or call `xs.iter()`, `xs.iter_mut()` or `xs.as_slice()` yourself.
+- A collection of non-disposable linear elements (`deinit()` is `C0005`) drains in one call with
+  `xs.drain_into(fn (x) { ... })` (`m.drain_into(fn (k, v) { ... })` for `Map`), or with
+  `for x in xs.drain() { ... } |> _.free_empty()`.
 - `sort_by(.age)`, `min_by(.age)`, `max_by(.age)`, `index_by(.id)` and `group_by(.city)` take a field name where
   you would write a closure `fn (p) { p.age }`; the field must be `pub`, and an unknown or unorderable one is an
   error at the `.age` token.
