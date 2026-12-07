@@ -363,7 +363,7 @@ pub fn main() void {
 WASM_ENTRY = os.path.join(REPO, "charmc", "src", "main_wasm.charmi")
 LOCAL_IMPORT = re.compile(r"^\s*(?:pub\s+)?import\s+([\w.]+)", re.M)
 # The std modules the wasm seed's charmc (main_wasm.charmi) may reach, through charmc/src and then std itself.  The seed
-# compiles charmc in 4 GiB of wasm32 memory (stage 0 peaked at 2.8 GB, D-1953), and a module WASI cannot back is F0204:
+# compiles charmc in 4 GiB of wasm32 memory (stage 0 peaked at 2.8 GB), and a module WASI cannot back is F0204:
 # a new entry is a deliberate choice (check that the wasm build still fits), a std module that grows an import of one
 # of WASM_EXCLUDED fails here, not in the next seed refresh.
 WASM_ALLOWED_STD = frozenset((
