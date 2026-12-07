@@ -633,17 +633,17 @@ class InteractionTests(unittest.TestCase):
 
     def test_fmt_moving_a_dependency_lines(self) -> None:
         lab = Lab(self)
-        lab.write({"pkg/src/util.charmi": "// c\n\n\n\n\npub fn twice(x:i32)i32{x*2}\n"})  # unformatted, and P0101 in it
+        lab.write({"pkg/src/util.charmi": "// c\n\n\n\n@no_trap\npub fn twice(x:i32)i32{x*2}\n"})  # unformatted, and P0101 in it
         before, _ = lab.same(self)
         self.assertEqual(before.rc, 1)
         self.assertIn("util.charmi:6:", before.err)
         r = lab.charmi(["fmt", "src/util.charmi"])
         self.assertEqual(r.rc, 0, r.err)
-        self.assertEqual(lab.read("pkg/src/util.charmi").count("\n"), 3)
+        self.assertEqual(lab.read("pkg/src/util.charmi").count("\n"), 4)
         after, _ = lab.same(self)
         self.assertEqual(hits(after), (0, 1))
         self.assertEqual(after.rc, 1)
-        self.assertIn("util.charmi:3:", after.err)  # the report moved with the line
+        self.assertIn("util.charmi:4:", after.err)  # the report moved with the line
         self.assertNotIn("util.charmi:6:", after.err)
 
     def test_test_blocks_and_build_share_nothing(self) -> None:

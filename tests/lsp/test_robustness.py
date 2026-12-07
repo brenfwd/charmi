@@ -14,7 +14,7 @@ import time
 import unittest
 import urllib.parse
 
-from tests.lsp.lsp_client import Doc, LspClient, ResponseError, find, frame, pos_to_offset, uri_for
+from tests.lsp.lsp_client import ROOT, Doc, LspClient, ResponseError, find, frame, pos_to_offset, uri_for
 
 # The reader's limits (charmc/src/lsp/jsonrpc.charmi).
 MAX_HEADER_LINES = 64
@@ -551,7 +551,6 @@ class RenameSafetyTest(unittest.TestCase):
 class ComptimeLoopTest(ServerCase):
     """An endless comptime loop in a document is an error at its keyword, not a hung server."""
 
-    @unittest.skip("comptime has no step quota any more (a8f9e3fe4) and the server has no deadline of its own: proposed lane lsp-comptime-deadline")
     def test_infinite_comptime_loop_publishes_c0002_and_the_server_answers(self):
         text = ("const SPIN: u32 = {\n    while true { }\n    0\n}\n\n"
                 "fn helper(n: u32) u32 { n }\n\npub fn main() i32 { 0 }\n")
@@ -563,6 +562,17 @@ class ComptimeLoopTest(ServerCase):
         r = self.c.request("textDocument/hover", self.c.pos(uri, line, ch))
         self.assertIn("fn helper(n: u32) u32", r["contents"]["value"])
         self.assert_alive()
+
+
+class SemaErrorsSuppressBorrowTest(ServerCase):
+    """When Step.Sema fails, the LSP sets sema_errors so RangeChecksAfterErrors suppresses spurious B0102."""
+
+    def test_c0005_json_decode_tuple_linear_emits_no_b0102(self):
+        with open(os.path.join(ROOT, "tests", "reject", "c0005_json_decode_tuple_linear.charmi"),
+                  encoding="utf-8") as f:
+            text = f.read()
+        diags = self.c.open(uri_for("c0005_json_decode_tuple_linear.charmi"), text)
+        self.assertEqual([d["code"] for d in diags], ["C0005"])
 
 
 

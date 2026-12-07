@@ -38,8 +38,9 @@ def setUpModule():
 
 
 def join(port, name, view=2):
-    p = Player(port, name, view=view)
-    p.joined = p.enter()
+    # 30 s hang guard (same as place_stone); enter() returns on window_items, after chunk_batch_finished.
+    p = Player(port, name, view=view, timeout=30)
+    p.joined = p.enter(timeout=30)
     return p
 
 
