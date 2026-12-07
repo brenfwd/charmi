@@ -3026,7 +3026,7 @@ def is_filing_of(entry_id: str, base: str) -> bool:
 def refiled_id(base: str, filed: set[str]) -> str:
     """The id a bug whose earlier entries are all closed is filed under: `base`, else `base-r2`, `-r3`... (the
     dispatcher closes an entry by its id, so a recurrence cannot reuse a closed one)."""
-    return next(i for i in (base, *(f"{base}-r{n}" for n in itertools.count(2))) if i not in filed)
+    return next(i for i in itertools.chain([base], (f"{base}-r{n}" for n in itertools.count(2))) if i not in filed)
 
 
 def append_bug(item: dict) -> bool:
