@@ -569,7 +569,19 @@ class ServiceTest(PackageCase):
             names = t.getnames()
             plist = t.extractfile("greet-1.2.0-aarch64-macos/share/greet/greet.plist").read().decode()
         self.assertIn("<string>/usr/local/bin/greet</string>", plist)
+        self.assertNotIn("<key>Sockets</key>", plist)
         self.assertFalse([n for n in names if "systemd" in n or n.endswith(".env")], names)
+
+    def test_a_macos_target_with_listen_gets_sockets(self) -> None:
+        root = self.project("mac-sock", SERVICE_MANIFEST)
+        r = self.package_for(root, "aarch64-macos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(os.path.join(root, "target/package/greet-1.2.0-aarch64-macos.tar.gz")) as t:
+            plist = t.extractfile("greet-1.2.0-aarch64-macos/share/greet/greet.plist").read().decode()
+        for want in ("<key>Sockets</key>", "<key>Listeners</key>",
+                     "<key>SockNodeName</key>", "<string>127.0.0.1</string>",
+                     "<key>SockServiceName</key>", "<string>8737</string>"):
+            self.assertIn(want, plist)
 
     INSTANCES = DEB_MANIFEST + '[package.service]\nkind = "notify"\ninstances = true\nlabel = "com.example"\n'
 
@@ -586,19 +598,23 @@ class ServiceTest(PackageCase):
             names = t.getnames()
             template = t.extractfile(f"{TOP}/lib/systemd/system/greet@.service").read().decode()
             target = t.extractfile(f"{TOP}/lib/systemd/system/greet.target").read().decode()
+            tsock = t.extractfile(f"{TOP}/lib/systemd/system/greet@.socket").read().decode()
         self.assertNotIn(f"{TOP}/{UNIT}", names)
-        self.assertFalse([n for n in names if n.endswith(".socket")], names)
-        for line in ("ExecStart=/usr/bin/greet --instance %i", "PartOf=greet.target", "StateDirectory=greet/%i",
+        self.assertNotIn(f"{TOP}/{SOCKET}", names)
+        self.assertIn(f"{TOP}/lib/systemd/system/greet@.socket", names)
+        for line in ("ExecStart=/usr/bin/greet --instance %i", "PartOf=greet.target",
+                     "After=greet@%i.socket", "StateDirectory=greet/%i",
                      "LogsDirectory=greet/%i", "EnvironmentFile=-/etc/greet/%i.env", "WantedBy=greet.target"):
             self.assertIn(line + "\n", template)
         self.assertIn("WantedBy=multi-user.target\n", target)
+        self.assertIn("Service=greet@%i.service\n", tsock)
         control = self.deb_members(root)[1][1]
         with tar_of(control) as t:
             postinst = t.extractfile("./postinst").read().decode()
             prerm = t.extractfile("./prerm").read().decode()
         self.assertNotIn("enable", postinst)
         self.assertIn("systemctl try-restart 'greet.target'", postinst)
-        self.assertIn("systemctl stop 'greet@*.service'", prerm)
+        self.assertIn("systemctl stop 'greet@*.service' 'greet@*.socket'", prerm)
 
     def test_listen_is_refused_with_instances(self) -> None:
         root = self.project("inst-listen", self.INSTANCES + 'listen = "8737"\n')
@@ -635,6 +651,55 @@ class ServiceTest(PackageCase):
                 script = t.extractfile(f"{archive}/share/greet/greet-service.cmd").read().decode()
             for text in want + ["sc.exe failure", "restart/5000/restart/5000/restart/60000"]:
                 self.assertIn(text, script)
+
+    def test_service_goldens(self) -> None:
+        goldens_dir = os.path.join(HERE, "goldens", "package")
+        update = os.environ.get("CHARMI_UPDATE_PACKAGE_GOLDENS") == "1"
+        got: dict[str, str] = {}
+
+        # Single-instance Linux & macOS & Windows
+        s_root = self.project("gold-single", SERVICE_MANIFEST)
+        self.assertEqual(self.package(s_root).returncode, 0)
+        with tarfile.open(self.archive(s_root)) as t:
+            got["greet.service"] = t.extractfile(f"{TOP}/{UNIT}").read().decode()
+            got["greet.socket"] = t.extractfile(f"{TOP}/{SOCKET}").read().decode()
+        self.assertEqual(self.package_for(s_root, "aarch64-macos").returncode, 0)
+        with tarfile.open(os.path.join(s_root, "target/package/greet-1.2.0-aarch64-macos.tar.gz")) as t:
+            got["greet.plist"] = t.extractfile("greet-1.2.0-aarch64-macos/share/greet/greet.plist").read().decode()
+        self.assertEqual(self.package_for(s_root, "x86_64-windows").returncode, 0)
+        with tarfile.open(os.path.join(s_root, "target/package/greet-1.2.0-x86_64-windows.tar.gz")) as t:
+            got["greet-service.cmd"] = t.extractfile(
+                "greet-1.2.0-x86_64-windows/share/greet/greet-service.cmd"
+            ).read().decode()
+
+        # Multi-instance Linux & macOS & Windows
+        i_root = self.project("gold-inst", self.INSTANCES)
+        self.assertEqual(self.package(i_root).returncode, 0)
+        with tarfile.open(self.archive(i_root)) as t:
+            got["greet@.service"] = t.extractfile(f"{TOP}/lib/systemd/system/greet@.service").read().decode()
+            got["greet@.socket"] = t.extractfile(f"{TOP}/lib/systemd/system/greet@.socket").read().decode()
+            got["greet.target"] = t.extractfile(f"{TOP}/lib/systemd/system/greet.target").read().decode()
+        self.assertEqual(self.package_for(i_root, "aarch64-macos").returncode, 0)
+        with tarfile.open(os.path.join(i_root, "target/package/greet-1.2.0-aarch64-macos.tar.gz")) as t:
+            got["greet@.plist.in"] = t.extractfile(
+                "greet-1.2.0-aarch64-macos/share/greet/greet@.plist.in"
+            ).read().decode()
+        self.assertEqual(self.package_for(i_root, "x86_64-windows").returncode, 0)
+        with tarfile.open(os.path.join(i_root, "target/package/greet-1.2.0-x86_64-windows.tar.gz")) as t:
+            got["greet-inst-service.cmd"] = t.extractfile(
+                "greet-1.2.0-x86_64-windows/share/greet/greet-service.cmd"
+            ).read().decode()
+
+        for fname, text in got.items():
+            gpath = os.path.join(goldens_dir, fname)
+            if update:
+                os.makedirs(goldens_dir, exist_ok=True)
+                with open(gpath, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+            else:
+                self.assertTrue(os.path.isfile(gpath), f"missing golden {gpath}")
+                with open(gpath, encoding="utf-8", newline="") as f:
+                    self.assertEqual(text, f.read(), fname)
 
 
 class ReleaseLayoutTest(PackageCase):

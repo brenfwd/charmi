@@ -519,10 +519,25 @@ pub fn socket_path(name: []u8, out: &mut List(u8)) Abort!void {
     put_all(out, &["lib/systemd/system/", name, ".socket"])
 }
 
+/// Where an instance socket's template is staged: `lib/systemd/system/NAME@.socket`.
+pub fn template_socket_path(name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["lib/systemd/system/", name, "@.socket"])
+}
+
+/// Relative drop-in path for instance `instance`'s socket port: `NAME@I.socket.d/listen.conf`.
+pub fn instance_socket_dropin_path(name: []u8, instance: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &[name, "@", instance, ".socket.d/listen.conf"])
+}
+
 /// Whether the service gets a `NAME.socket` unit: it listens (`listen`) and keeps running (not a oneshot).
 /// An instance template never does: `listen` is refused with `instances`.
 pub fn has_socket(s: &Service) bool {
     s.listen.len() > 0 and not mem.eql(s.kind.as_slice(), "oneshot")
+}
+
+/// Whether an instance service gets a `NAME@.socket` template (every non-oneshot `instances` service).
+pub fn has_template_socket(s: &Service) bool {
+    s.instances and not mem.eql(s.kind.as_slice(), "oneshot")
 }
 
 /// Where the secrets file is staged: `etc/NAME/NAME.env`, empty, mode 0600.
@@ -547,6 +562,7 @@ pub fn unit_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8))
     if s.instances { out.extend_from_slice(", instance %i")? }
     out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n")?
     if s.instances { put_all(out, &["PartOf=", name, ".target\n"])? }
+    if has_template_socket(s) { put_all(out, &["After=", name, "@%i.socket\n"])? }
     if has_socket(s) { put_all(out, &["Requires=", name, ".socket\nAfter=", name, ".socket\n"])? }
     out.push(b'\n')?
     put_all(out, &["[Service]\nType=", s.kind.as_slice(), "\nExecStart=/usr/bin/", name])?
@@ -591,7 +607,34 @@ pub fn socket_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8
     Ok(out.extend_from_slice("\n\n[Install]\nWantedBy=sockets.target\n")?)
 }
 
-fn is_port(s: []u8) bool {
+/// The template socket unit `NAME@.socket` for an `instances = true` service: each instance sets
+/// `ListenStream=` via a drop-in (`NAME@I.socket.d/listen.conf`, written by `NAME service install I`).
+pub fn template_socket_text(name: []u8, description: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &[
+        "# Written by `charmi package` from charmi.toml [package.service] instances: holds the listening\n",
+        "# socket while ",
+        name,
+        "@%i.service restarts.  Set ListenStream= per instance in a drop-in\n",
+        "# (",
+        name,
+        "@I.socket.d/listen.conf or `",
+        name,
+        " service install I`).\n[Unit]\nDescription=",
+    ])?
+    put_unit_value(out, description)?
+    put_all(out, &[", instance %i (socket)\n\n[Socket]\nService=", name, "@%i.service\n"])?
+    Ok(out.extend_from_slice("\n[Install]\nWantedBy=sockets.target\n")?)
+}
+
+/// Drop-in content (`[Socket]\nListenStream=...\n`) for an instance's `NAME@I.socket.d/listen.conf`.
+pub fn socket_dropin_text(listen: []u8, out: &mut List(u8)) Abort!void {
+    out.extend_from_slice("[Socket]\nListenStream=")?
+    if is_port(listen) { out.extend_from_slice("127.0.0.1:")? }
+    put_unit_value(out, listen)?
+    Ok(out.push(b'\n')?)
+}
+
+pub fn is_port(s: []u8) bool {
     if s.len == 0 { return false }
     for c in s {
         if not ascii.is_digit(c) { return false }
@@ -779,6 +822,7 @@ test "instances = true writes a template and a target, not a service" (alloc: me
         \\Wants=network-online.target
         \\After=network-online.target
         \\PartOf=tuff.target
+        \\After=tuff@%i.socket
         \\
         \\[Service]
         \\Type=notify
@@ -808,6 +852,30 @@ test "instances = true writes a template and a target, not a service" (alloc: me
         \\
     let tat = mem.index_of_slice(u8, t.as_slice(), "[Unit]") ?? 0
     testing.expect_eq([]u8, want_target, t.as_slice().slice(tat, t.len()) ?? "")?
+    testing.expect(has_template_socket(&s))?
+    defer var ts = List(u8).init(alloc)
+    template_socket_text("tuff", "A server", &mut ts)?
+    let tsat = mem.index_of_slice(u8, ts.as_slice(), "[Unit]") ?? 0
+    let want_ts =
+        \\[Unit]
+        \\Description=A server, instance %i (socket)
+        \\
+        \\[Socket]
+        \\Service=tuff@%i.service
+        \\
+        \\[Install]
+        \\WantedBy=sockets.target
+        \\
+    testing.expect_eq([]u8, want_ts, ts.as_slice().slice(tsat, ts.len()) ?? "")?
+    defer var dp = List(u8).init(alloc)
+    instance_socket_dropin_path("tuff", "eu", &mut dp)?
+    testing.expect_eq([]u8, "tuff@eu.socket.d/listen.conf", dp.as_slice())?
+    defer var drop = List(u8).init(alloc)
+    socket_dropin_text("25565", &mut drop)?
+    testing.expect_eq([]u8, "[Socket]\nListenStream=127.0.0.1:25565\n", drop.as_slice())?
+    drop.clear()
+    socket_dropin_text("0.0.0.0:25566", &mut drop)?
+    testing.expect_eq([]u8, "[Socket]\nListenStream=0.0.0.0:25566\n", drop.as_slice())?
 }
 
 test "an instance's credentials are NAME.%i.ID before systemd 254" (alloc: mem.Allocator) {

@@ -1,0 +1,870 @@
+// std.service.manage: argument handling and live execution for the
+// `NAME service install|uninstall|list [INSTANCE]` subcommand.
+
+import std.collections.List
+import std.env.Env
+import std.io
+import std.io.IoError
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.os
+import std.process.Command
+import std.service.plan
+import std.service.plan.Action
+import std.service.plan.Backend
+import std.service.plan.CmdSpec
+import std.service.plan.PackagedParams
+import std.service.plan.Plan
+import std.service.plan.Request
+import std.service.plan.Scope
+import std.service.plan.build_plan
+import std.service.plan.default_params
+import std.service.plan.effective_label
+import std.service.plan.format_plan
+import std.service.plan.is_system_scope
+import std.service.plan.join_parts
+import std.service.plan.launchd_label
+import std.service.plan.launchd_plist_dir
+import std.service.plan.parse_plist_into
+import std.service.plan.parse_systemd_unit
+import std.service.plan.parse_windows_cmd
+import std.target
+import std.testing
+import std.toml
+
+/// Parsed arguments for `NAME service ...`.
+pub const Args = struct {
+    pub action: Action,
+    pub instance: ?[]u8,
+    pub scope: Scope,
+    pub label: ?[]u8,
+    pub listen: ?[]u8,
+    pub dry_run: bool,
+    pub action_help: bool,
+}
+
+/// Host backend for `build_plan`.
+pub fn host_backend() Backend {
+    comptime if target.is_windows() {
+        Backend.Windows
+    } else if target.is_macos() {
+        Backend.MacOs
+    } else {
+        Backend.Linux
+    }
+}
+
+/// Where `"service"` appears as the program's subcommand in `words` (skipping leading `--instance`).
+/// Returns `(service_index, pre_instance)`; None when another positional word comes first.
+pub fn find_service_word(words: [][]u8) ?(usize, ?[]u8) {
+    var pre_instance: ?[]u8 = None
+    var i: usize = 1
+    while i < words.len {
+        let w = words[i]
+        if w == "--" { return None }
+        if mem.starts_with(w, "--instance=") {
+            pre_instance = Some(w.slice(11, w.len) ?? "")
+            i +%= 1
+            continue
+        }
+        if w == "--instance" {
+            let next = words.get(i +% 1) ?? return None
+            pre_instance = Some(*next)
+            i +%= 2
+            continue
+        }
+        if mem.starts_with(w, "-") { return None }
+        if w == "service" { return Some((i, pre_instance)) }
+        return None
+    }
+    None
+}
+
+const ParseState = struct {
+    scope: Scope,
+    flag_inst: ?[]u8,
+    pos_inst: ?[]u8,
+    label: ?[]u8,
+    listen: ?[]u8,
+    dry_run: bool,
+    help: bool,
+    action: ?Action,
+}
+
+/// Parses arguments starting after `"service"`.
+/// Returns None and writes a diagnostic into `err_out` on invalid arguments.
+pub fn parse_args(
+    prog: []u8,
+    instances: bool,
+    tail_words: [][]u8,
+    pre_instance: ?[]u8,
+    err_out: &mut List(u8),
+) AllocError!?Args {
+    var st = ParseState {
+        scope: Scope.Auto,
+        flag_inst: pre_instance,
+        pos_inst: None,
+        label: None,
+        listen: None,
+        dry_run: false,
+        help: false,
+        action: None,
+    }
+    var i: usize = 0
+    while i < tail_words.len {
+        if not parse_arg_step(&mut st, tail_words[i], tail_words, &mut i, err_out)? {
+            return Ok(None)
+        }
+    }
+    if st.help {
+        return Ok(Some(Args {
+            action: st.action ?? Action.Help,
+            instance: st.pos_inst ?? st.flag_inst,
+            scope: st.scope,
+            label: st.label,
+            listen: st.listen,
+            dry_run: st.dry_run,
+            action_help: st.action.is_some(),
+        }))
+    }
+    let act = st.action ?? return fail_missing_action(err_out, prog)
+    validate_instance(
+        prog,
+        instances,
+        act,
+        st.pos_inst,
+        st.flag_inst,
+        st.scope,
+        st.label,
+        st.listen,
+        st.dry_run,
+        err_out,
+    )
+}
+
+fn parse_arg_step(
+    st: &mut ParseState,
+    w: []u8,
+    tail_words: [][]u8,
+    idx: &mut usize,
+    err_out: &mut List(u8),
+) AllocError!bool {
+    if w == "-h" or w == "--help" {
+        st.help = true
+        *idx +%= 1
+        return Ok(true)
+    }
+    if w == "--dry-run" {
+        st.dry_run = true
+        *idx +%= 1
+        return Ok(true)
+    }
+    if w == "--user" or w == "--system" {
+        return parse_scope_flag(st, w == "--system", idx, err_out)
+    }
+    if parse_value_flag(st, w, tail_words, idx, err_out)? is Some(ok) { return Ok(ok) }
+    if mem.starts_with(w, "-") { return fail_unknown_flag_ok(err_out, w) }
+    if st.action.is_none() {
+        st.action = match parse_action(w) {
+            Some(a) => Some(a),
+            None => {
+                let _ = fail_unknown_action(err_out, w)?
+                return Ok(false)
+            },
+        }
+        *idx +%= 1
+        return Ok(true)
+    }
+    if st.pos_inst.is_none() {
+        st.pos_inst = Some(w)
+        *idx +%= 1
+        return Ok(true)
+    }
+    let _ = fail_unexpected_arg(err_out, w)?
+    Ok(false)
+}
+
+fn parse_scope_flag(
+    st: &mut ParseState,
+    system: bool,
+    idx: &mut usize,
+    err_out: &mut List(u8),
+) AllocError!bool {
+    let conflict = if system { Scope.User } else { Scope.System }
+    if st.scope == conflict {
+        let _ = fail_arg(err_out, "`--user` and `--system` cannot both be set", "")?
+        return Ok(false)
+    }
+    st.scope = if system { Scope.System } else { Scope.User }
+    *idx +%= 1
+    Ok(true)
+}
+
+fn parse_value_flag(
+    st: &mut ParseState,
+    w: []u8,
+    tail_words: [][]u8,
+    idx: &mut usize,
+    err_out: &mut List(u8),
+) AllocError!?bool {
+    if read_flag_val(w, tail_words, idx, "--instance") is Some(v) {
+        if v.len == 0 {
+            let _ = fail_arg(err_out, "`--instance` needs a value", "")?
+            return Ok(Some(false))
+        }
+        st.flag_inst = Some(v)
+        return Ok(Some(true))
+    }
+    if read_flag_val(w, tail_words, idx, "--label") is Some(v) {
+        st.label = Some(v)
+        return Ok(Some(true))
+    }
+    if read_flag_val(w, tail_words, idx, "--listen") is Some(v) {
+        st.listen = Some(v)
+        return Ok(Some(true))
+    }
+    Ok(None)
+}
+
+fn fail_unknown_flag_ok(err_out: &mut List(u8), flag: []u8) AllocError!bool {
+    let _ = fail_unknown_flag(err_out, flag)?
+    Ok(false)
+}
+
+fn read_flag_val(w: []u8, words: [][]u8, idx: &mut usize, flag: []u8) ?[]u8 {
+    if mem.starts_with(w, flag) and w.len > flag.len and w[flag.len] == b'=' {
+        *idx +%= 1
+        return Some(w.slice(flag.len +% 1, w.len) ?? "")
+    }
+    if w == flag {
+        let val = words.get(*idx +% 1) ?? return Some("")
+        *idx +%= 2
+        return Some(*val)
+    }
+    None
+}
+
+fn parse_action(w: []u8) ?Action {
+    if w == "install" { return Some(Action.Install) }
+    if w == "uninstall" { return Some(Action.Uninstall) }
+    if w == "list" { return Some(Action.List) }
+    None
+}
+
+fn validate_instance(
+    prog: []u8,
+    instances: bool,
+    act: Action,
+    pos_inst: ?[]u8,
+    flag_inst: ?[]u8,
+    scope: Scope,
+    label: ?[]u8,
+    listen: ?[]u8,
+    dry_run: bool,
+    err_out: &mut List(u8),
+) AllocError!?Args {
+    var resolved: ?[]u8 = None
+    if act == Action.List {
+        if pos_inst is Some(p) { return fail_unexpected_arg(err_out, p) }
+    } else if not instances {
+        if (pos_inst ?? flag_inst) is Some(given) {
+            return fail_single_instance(err_out, prog, given)
+        }
+    } else {
+        let inst = check_instance_name(prog, act, pos_inst, flag_inst, err_out)? ?? return Ok(None)
+        resolved = Some(inst)
+    }
+    Ok(Some(Args {
+        action: act,
+        instance: resolved,
+        scope: scope,
+        label: label,
+        listen: listen,
+        dry_run: dry_run,
+        action_help: false,
+    }))
+}
+
+fn fail_single_instance(err_out: &mut List(u8), prog: []u8, given: []u8) AllocError!?Args {
+    err_out.extend_from_slice("error: `")?
+    err_out.extend_from_slice(prog)?
+    err_out.extend_from_slice("` is a single-instance service and does not take instance `")?
+    err_out.extend_from_slice(given)?
+    err_out.extend_from_slice("`\n")?
+    Ok(None)
+}
+
+fn check_instance_name(
+    prog: []u8,
+    act: Action,
+    pos_inst: ?[]u8,
+    flag_inst: ?[]u8,
+    err_out: &mut List(u8),
+) AllocError!?[]u8 {
+    if pos_inst is Some(p) and flag_inst is Some(f) and p != f {
+        err_out.extend_from_slice("error: instance `")?
+        err_out.extend_from_slice(p)?
+        err_out.extend_from_slice("` does not match `--instance ")?
+        err_out.extend_from_slice(f)?
+        err_out.extend_from_slice("`\n")?
+        return Ok(None)
+    }
+    let inst = pos_inst ?? flag_inst ?? {
+        let act_name: []u8 = if act == Action.Install { "install" } else { "uninstall" }
+        err_out.extend_from_slice("error: missing instance name\n  = help: run `")?
+        err_out.extend_from_slice(prog)?
+        err_out.extend_from_slice(" service ")?
+        err_out.extend_from_slice(act_name)?
+        err_out.extend_from_slice(" INSTANCE` or `--instance INSTANCE`\n")?
+        return Ok(None)
+    }
+    if not is_valid_instance_name(inst) {
+        err_out.extend_from_slice("error[CF014]: `")?
+        err_out.extend_from_slice(inst)?
+        err_out.extend_from_slice("` is not an instance name\n")?
+        err_out.extend_from_slice(
+            "  = note: an instance name uses only A-Z, a-z, 0-9, `.`, `_`, `:` and `-`, and does not start with `.`\n",
+        )?
+        return Ok(None)
+    }
+    if inst == prog {
+        err_out.extend_from_slice("error[CF011]: `")?
+        err_out.extend_from_slice(inst)?
+        err_out.extend_from_slice("` is the program's shared name, not an instance\n")?
+        return Ok(None)
+    }
+    Ok(Some(inst))
+}
+
+fn is_valid_instance_name(s: []u8) bool {
+    if s.len == 0 or s[0] == b'.' { return false }
+    for c in s {
+        let ok = (c >= b'a' and c <= b'z') or
+            (c >= b'A' and c <= b'Z') or
+            (c >= b'0' and c <= b'9') or
+            c == b'-' or
+            c == b'_' or
+            c == b'.' or
+            c == b':'
+        if not ok { return false }
+    }
+    true
+}
+
+fn fail_arg(err_out: &mut List(u8), msg: []u8, help: []u8) AllocError!?Args {
+    err_out.extend_from_slice("error: ")?
+    err_out.extend_from_slice(msg)?
+    err_out.push(b'\n')?
+    if help.len > 0 {
+        err_out.extend_from_slice("  = help: ")?
+        err_out.extend_from_slice(help)?
+        err_out.push(b'\n')?
+    }
+    Ok(None)
+}
+
+fn fail_unknown_flag(err_out: &mut List(u8), flag: []u8) AllocError!?Args {
+    err_out.extend_from_slice("error: unknown option `")?
+    err_out.extend_from_slice(flag)?
+    err_out.extend_from_slice("` for `service`\n")?
+    Ok(None)
+}
+
+fn fail_unknown_action(err_out: &mut List(u8), word: []u8) AllocError!?Args {
+    err_out.extend_from_slice("error: unknown service command `")?
+    err_out.extend_from_slice(word)?
+    err_out.extend_from_slice("`\n  = help: valid commands are: install, uninstall, list\n")?
+    Ok(None)
+}
+
+fn fail_unexpected_arg(err_out: &mut List(u8), word: []u8) AllocError!?Args {
+    err_out.extend_from_slice("error: unexpected argument `")?
+    err_out.extend_from_slice(word)?
+    err_out.extend_from_slice("`\n")?
+    Ok(None)
+}
+
+fn fail_missing_action(err_out: &mut List(u8), prog: []u8) AllocError!?Args {
+    err_out.extend_from_slice("error: `")?
+    err_out.extend_from_slice(prog)?
+    err_out.extend_from_slice(" service` needs a command\n  = help: run `")?
+    err_out.extend_from_slice(prog)?
+    err_out.extend_from_slice(" service install|uninstall|list`\n")?
+    Ok(None)
+}
+
+/// Writes help text for `NAME service`.
+pub fn write_help(prog: []u8, instances: bool, w: dyn io.Writer) IoError!void {
+    let inst_arg: []u8 = if instances { " INSTANCE" } else { "" }
+    w.print("Manage the system service for `{}`.\n\n", prog)?
+    w.print("usage: {} service <COMMAND>{} [OPTIONS]\n\n", prog, inst_arg)?
+    w.print("Commands:\n")?
+    w.print("  install{}     Install and start the service\n", inst_arg)?
+    w.print("  uninstall{}   Stop and remove the service\n", inst_arg)?
+    w.print("  list         List installed services\n\n")?
+    w.print("Options:\n")?
+    if instances {
+        w.print("      --instance <NAME>  Instance name (same as positional INSTANCE)\n")?
+    }
+    w.print("      --user             Install as a user service (systemd --user / LaunchAgent)\n")?
+    w.print(
+        "      --system           Install as a system service (systemd system / LaunchDaemon)\n",
+    )?
+    w.print("      --label <PREFIX>   Reverse-DNS prefix for launchd Label\n")?
+    w.print("      --listen <ADDR>    Socket activation port or address\n")?
+    w.print("      --dry-run          Print planned changes without executing\n")?
+    w.print("  -h, --help             Print help\n")
+}
+
+/// Runs `NAME service ...` against the live host environment and returns the exit status.
+pub fn run_live(
+    env: &Env,
+    name: []u8,
+    description: []u8,
+    instances: bool,
+    app_label: []u8,
+    words: [][]u8,
+    service_idx: usize,
+    pre_instance: ?[]u8,
+    instance_listen: []u8,
+) u8 {
+    let alloc = env.allocator()
+    let tail_words = words.slice(service_idx +% 1, words.len) ?? &[]
+    defer var err_msg = List(u8).init(alloc)
+    let args = match parse_args(name, instances, tail_words, pre_instance, &mut err_msg) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            var e = env.stderr()
+            let _ = e.write_all(err_msg.as_slice())
+            return 2
+        },
+        Err(_) => return 1,
+    }
+    run_with_args(env, name, description, instances, app_label, &args, instance_listen)
+}
+
+/// Executes a pre-parsed `Args` against the live host environment and returns the exit status.
+pub fn run_with_args(
+    env: &Env,
+    name: []u8,
+    description: []u8,
+    instances: bool,
+    app_label: []u8,
+    args: &Args,
+    instance_listen: []u8,
+) u8 {
+    if args.action == Action.Help {
+        var o = env.stdout()
+        let _ = write_help(name, instances, dyn io.Writer(&mut o))
+        return 0
+    }
+    let alloc = env.allocator()
+    let exe_list = match env.current_exe(alloc) {
+        Ok(e) => e,
+        Err(_) => List(u8).init(alloc),
+    }
+    defer exe_list.deinit()
+    let exe = if exe_list.len() > 0 { exe_list.as_slice() } else { name }
+    defer var pkg_buf = List(u8).init(alloc)
+    defer var listen_buf = List(u8).init(alloc)
+    let params = discover_packaged_params(env, name, instances, exe, &mut pkg_buf, &mut listen_buf)
+    let vars = env.vars()
+    let req = Request {
+        name: name,
+        description: description,
+        instances: instances,
+        exe: exe,
+        action: args.action,
+        instance: args.instance,
+        scope: args.scope,
+        uid: current_uid(),
+        home: vars.get("HOME") ?? "",
+        xdg_config_home: vars.get("XDG_CONFIG_HOME") ?? "",
+        program_data: vars.get("ProgramData") ?? "",
+        label: args.label ?? app_label,
+        listen: args.listen ?? instance_listen,
+        params: params,
+    }
+    let backend = host_backend()
+    if args.action == Action.List and not args.dry_run {
+        return run_list(env, backend, &req, alloc)
+    }
+    let plan = match build_plan(alloc, backend, &req) {
+        Ok(p) => p,
+        Err(_) => return 1,
+    }
+    defer plan.deinit()
+    if args.dry_run {
+        defer var text = List(u8).init(alloc)
+        if format_plan(&plan, &mut text) is Err(_) { return 1 }
+        var o = env.stdout()
+        let _ = o.write_all(text.as_slice())
+        return 0
+    }
+    execute_plan(env, &plan, alloc)
+}
+
+fn current_uid() u32 {
+    comptime if target.is_linux() or target.is_macos() { os.current_uid() } else { 0 }
+}
+
+fn discover_packaged_params(
+    env: &Env,
+    name: []u8,
+    instances: bool,
+    exe: []u8,
+    pkg_buf: &mut List(u8),
+    listen_buf: &mut List(u8),
+) PackagedParams {
+    let alloc = env.allocator()
+    let prefix = exe_prefix(exe)
+    comptime if target.is_windows() {
+        return discover_windows_params(alloc, env, prefix, name, pkg_buf)
+    } else if target.is_macos() {
+        return discover_macos_params(alloc, env, prefix, name, instances, pkg_buf, listen_buf)
+    } else {
+        return discover_linux_params(alloc, env, prefix, name, instances, pkg_buf)
+    }
+}
+
+fn discover_windows_params(
+    alloc: Allocator,
+    env: &Env,
+    prefix: []u8,
+    name: []u8,
+    pkg_buf: &mut List(u8),
+) PackagedParams {
+    if join_parts(alloc, &[prefix, "\\share\\", name, "\\", name, "-service.cmd"]) is Ok(path) {
+        defer path.deinit()
+        if read_into(env, path.as_slice(), pkg_buf) {
+            return parse_windows_cmd(pkg_buf.as_slice())
+        }
+    }
+    default_params()
+}
+
+fn discover_macos_params(
+    alloc: Allocator,
+    env: &Env,
+    prefix: []u8,
+    name: []u8,
+    instances: bool,
+    pkg_buf: &mut List(u8),
+    listen_buf: &mut List(u8),
+) PackagedParams {
+    let leaf: []u8 = if instances { "@.plist.in" } else { ".plist" }
+    if join_parts(alloc, &[prefix, "/share/", name, "/", name, leaf]) is Ok(path) {
+        defer path.deinit()
+        if read_into(env, path.as_slice(), pkg_buf) {
+            if parse_plist_into(pkg_buf.as_slice(), name, listen_buf) is Ok(res) { return res }
+        }
+    }
+    default_params()
+}
+
+fn discover_linux_params(
+    alloc: Allocator,
+    env: &Env,
+    prefix: []u8,
+    name: []u8,
+    instances: bool,
+    pkg_buf: &mut List(u8),
+) PackagedParams {
+    let suf: []u8 = if instances { "@.service" } else { ".service" }
+    var has_sys = false
+    for sys_dir in ["/usr/lib/systemd/system/", "/lib/systemd/system/"] {
+        if join_parts(alloc, &[sys_dir, name, suf]) is Ok(sp) {
+            defer sp.deinit()
+            if env.fs().exists(sp.as_slice()) {
+                has_sys = true
+                if read_systemd_unit(env, sp.as_slice(), pkg_buf, true) is Some(p) { return p }
+            }
+        }
+    }
+    if join_parts(alloc, &[prefix, "/lib/systemd/system/", name, suf]) is Ok(lp) {
+        defer lp.deinit()
+        if read_systemd_unit(env, lp.as_slice(), pkg_buf, has_sys) is Some(p) { return p }
+    }
+    default_params()
+}
+
+fn read_systemd_unit(
+    env: &Env,
+    path: []u8,
+    pkg_buf: &mut List(u8),
+    packaged_sys: bool,
+) ?PackagedParams {
+    if read_into(env, path, pkg_buf) {
+        var p = parse_systemd_unit(pkg_buf.as_slice(), "")
+        p.packaged_system_unit = packaged_sys
+        return Some(p)
+    }
+    None
+}
+
+fn read_into(env: &Env, path: []u8, dst: &mut List(u8)) bool {
+    if env.fs().read_file(dst.alloc, path) is Ok(data) {
+        defer data.deinit()
+        return dst.extend_from_slice(data.as_slice()).is_ok()
+    }
+    false
+}
+
+fn exe_prefix(exe: []u8) []u8 {
+    var slash = exe.len
+    for i in 0..exe.len {
+        if exe[i] == b'/' or exe[i] == b'\\' { slash = i }
+    }
+    if slash == exe.len { return "." }
+    let bin_dir = exe.slice(0, slash) ?? return "."
+    var pslash = bin_dir.len
+    for i in 0..bin_dir.len {
+        if bin_dir[i] == b'/' or bin_dir[i] == b'\\' { pslash = i }
+    }
+    if pslash == bin_dir.len { return "." }
+    bin_dir.slice(0, pslash) ?? "."
+}
+
+fn execute_plan(env: &Env, plan: &Plan, alloc: Allocator) u8 {
+    let fs_cap = env.fs()
+    for d in plan.mkdirs.iter() {
+        if fs_cap.create_dir_all(d.as_slice()) is Err(e) {
+            report_io_err(env, "cannot create directory", d.as_slice(), &e)
+            return 1
+        }
+    }
+    for w in plan.writes.iter() {
+        if fs_cap.write_file(w.path.as_slice(), w.content.as_slice()) is Err(e) {
+            report_io_err(env, "cannot write", w.path.as_slice(), &e)
+            return 1
+        }
+    }
+    for r in plan.removes.iter() {
+        let _ = fs_cap.remove_file(r.as_slice())
+    }
+    for c in plan.commands.iter() {
+        if run_cmd(env, c, alloc) != 0 and not c.best_effort { return 1 }
+    }
+    var o = env.stdout()
+    let _ = o.write_all(plan.summary.as_slice())
+    0
+}
+
+fn run_cmd(env: &Env, c: &CmdSpec, alloc: Allocator) u8 {
+    defer var slices = List([]u8).init(alloc)
+    for a in c.argv.iter() {
+        if slices.push(a.as_slice()) is Err(_) { return 1 }
+    }
+    let cmd = Command.init(slices.as_slice())
+    match env.spawner().status(alloc, &cmd) {
+        Ok(st) => if st.success() { 0 } else { 1 },
+        Err(e) => {
+            if not c.best_effort {
+                var err = env.stderr()
+                let prog = *(slices.as_slice().get(0) ?? &"")
+                let _ = err.print("error: cannot run `{}`: {}\n", prog, e)
+            }
+            1
+        },
+    }
+}
+
+fn run_list(env: &Env, backend: Backend, req: &Request, alloc: Allocator) u8 {
+    match backend {
+        Backend.MacOs => list_launchd(env, req, alloc),
+        Backend.Windows => list_windows(env, req, alloc),
+        Backend.Linux => {
+            let plan = match build_plan(alloc, backend, req) {
+                Ok(p) => p,
+                Err(_) => return 1,
+            }
+            defer plan.deinit()
+            for c in plan.commands.iter() {
+                let _ = run_cmd(env, c, alloc)
+            }
+            0
+        },
+    }
+}
+
+fn list_launchd(env: &Env, req: &Request, alloc: Allocator) u8 {
+    let prefix = effective_label(req)
+    let Ok(stem_list) = launchd_label(alloc, prefix, req.name, None) else { return 1 }
+    defer stem_list.deinit()
+    let needle = if req.instances {
+        join_parts(alloc, &[stem_list.as_slice(), "."])
+    } else {
+        join_parts(alloc, &[stem_list.as_slice(), ".plist"])
+    }
+    let Ok(needle_list) = needle else { return 1 }
+    defer needle_list.deinit()
+    let Ok(dir_list) = launchd_plist_dir(alloc, req, is_system_scope(req)) else { return 1 }
+    defer dir_list.deinit()
+    var out = env.stdout()
+    if env.fs().read_dir(dir_list.as_slice()) is Ok(d) {
+        var dir = d
+        while dir.next() is Ok(Some(ent)) {
+            let fn_name = ent.name()
+            if not mem.ends_with(u8, fn_name, ".plist") { continue }
+            if req.instances {
+                if mem.starts_with(fn_name, needle_list.as_slice()) {
+                    let inst = fn_name.slice(needle_list.len(), fn_name.len -% 6) ?? ""
+                    let lbl = fn_name.slice(0, fn_name.len -% 6) ?? ""
+                    let _ = out.print("{}\t{}\t{}/{}\n", inst, lbl, dir_list.as_slice(), fn_name)
+                }
+            } else if fn_name == needle_list.as_slice() {
+                let _ = out.print("{}\t{}/{}\n", stem_list.as_slice(), dir_list.as_slice(), fn_name)
+            }
+        }
+        let _ = dir.close()
+    }
+    0
+}
+
+fn list_windows(env: &Env, req: &Request, alloc: Allocator) u8 {
+    let cmd_args: [6][]u8 = ["sc.exe", "query", "type=", "service", "state=", "all"]
+    let cmd = Command.init(&cmd_args)
+    let out = match env.spawner().output(alloc, &cmd) {
+        Ok(o) => o,
+        Err(_) => return 1,
+    }
+    defer out.deinit()
+    var stdout = env.stdout()
+    let prefix = if req.instances {
+        join_parts(alloc, &[req.name, "-"])
+    } else {
+        join_parts(alloc, &[req.name])
+    }
+    let Ok(p_list) = prefix else { return 1 }
+    defer p_list.deinit()
+    let text = out.stdout.as_slice()
+    var pos: usize = 0
+    while pos < text.len {
+        let end = match mem.index_of(u8, text.slice(pos, text.len) ?? "", b'\n') {
+            Some(off) => pos +% off,
+            None => text.len,
+        }
+        let line = text.slice(pos, end) ?? ""
+        if mem.index_of_slice(u8, line, "SERVICE_NAME:") is Some(at) {
+            let sname = trim_ws(line.slice(at +% 13, line.len) ?? "")
+            let matched = if req.instances {
+                mem.starts_with(sname, p_list.as_slice())
+            } else {
+                sname == p_list.as_slice()
+            }
+            if matched { let _ = stdout.print("{}\n", sname) }
+        }
+        pos = end +% 1
+    }
+    0
+}
+
+fn trim_ws(s: []u8) []u8 {
+    var a: usize = 0
+    while a < s.len and (s[a] == b' ' or s[a] == b'\t' or s[a] == b'\r') { a +%= 1 }
+    var b = s.len
+    while b > a and (s[b -% 1] == b' ' or s[b -% 1] == b'\t' or s[b -% 1] == b'\r') { b -%= 1 }
+    s.slice(a, b) ?? ""
+}
+
+fn report_io_err(env: &Env, what: []u8, path: []u8, e: &IoError) void {
+    var err = env.stderr()
+    let _ = err.print("error: {} `{}`: {}\n", what, path, *e)
+}
+
+/// Extracts `listen` (else `port`) from instance + shared TOML text into `out`.
+pub fn extract_listen_from_toml(
+    inst_toml: []u8,
+    shared_toml: []u8,
+    out: &mut List(u8),
+) AllocError!bool {
+    let val = toml.get(inst_toml, "listen")
+        ?? toml.get(inst_toml, "port")
+        ?? toml.get(shared_toml, "listen")
+        ?? toml.get(shared_toml, "port")
+        ?? return Ok(false)
+    if val.len == 0 { return Ok(false) }
+    out.extend_from_slice(val)?
+    Ok(true)
+}
+
+// -- unit tests --------------------------------------------------------------
+
+fn has(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part).is_some() }
+
+test "find_service_word detects service with optional leading --instance" {
+    testing.expect(find_service_word(&["bell", "service", "install", "eu"]) is Some((1, None)))?
+    testing.expect(
+        find_service_word(&["bell", "--instance", "eu", "service", "install"]) is Some(
+            (3, Some("eu"))
+        ),
+    )?
+    testing.expect(
+        find_service_word(&["bell", "--instance=eu", "service", "list"]) is Some((2, Some("eu"))),
+    )?
+    testing.expect(find_service_word(&["bell", "--help"]).is_none())?
+    testing.expect(find_service_word(&["bell", "other", "service"]).is_none())?
+}
+
+test "parse_args handles install, uninstall, list and validates instance rules" (alloc: Allocator) {
+    defer var err = List(u8).init(alloc)
+    let a1 = parse_args("bell", true, &["install", "eu", "--user"], None, &mut err)?
+        ?? return Err(testing.fail("expected install args"))
+    testing.expect(
+        a1.action == Action.Install and a1.instance == Some("eu") and a1.scope == Scope.User,
+    )?
+    let a2 = parse_args(
+        "bell",
+        true,
+        &["uninstall", "--instance", "us", "--system"],
+        None,
+        &mut err,
+    )?
+        ?? return Err(testing.fail("expected uninstall args"))
+    testing.expect(
+        a2.action == Action.Uninstall and a2.instance == Some("us") and a2.scope == Scope.System,
+    )?
+    let a3 = parse_args("bell", true, &["list"], None, &mut err)?
+        ?? return Err(testing.fail("expected list args"))
+    testing.expect(a3.action == Action.List and a3.instance.is_none())?
+
+    err.clear()
+    testing.expect(parse_args("bell", true, &["install"], None, &mut err)?.is_none())?
+    testing.expect(has(err.as_slice(), "missing instance name"))?
+
+    err.clear()
+    testing.expect(parse_args("bell", true, &["install", ".bad"], None, &mut err)?.is_none())?
+    testing.expect(has(err.as_slice(), "CF014"))?
+
+    err.clear()
+    testing.expect(parse_args("bell", false, &["install", "eu"], None, &mut err)?.is_none())?
+    testing.expect(has(err.as_slice(), "single-instance"))?
+
+    err.clear()
+    testing.expect(
+        parse_args(
+            "bell",
+            true,
+            &["install", "--user", "--system", "eu"],
+            None,
+            &mut err,
+        )?.is_none(),
+    )?
+    testing.expect(has(err.as_slice(), "cannot both be set"))?
+}
+
+test "extract_listen_from_toml prefers instance over shared and listen over port" (
+    alloc: Allocator,
+) {
+    defer var out = List(u8).init(alloc)
+    testing.expect(
+        extract_listen_from_toml("port = 9001\n", "listen = \"0.0.0.0:8080\"\n", &mut out)?,
+    )?
+    testing.expect_eq([]u8, "9001", out.as_slice())?
+    out.clear()
+    testing.expect(
+        extract_listen_from_toml("listen = \"127.0.0.1:9002\"\nport = 9001\n", "", &mut out)?,
+    )?
+    testing.expect_eq([]u8, "127.0.0.1:9002", out.as_slice())?
+}

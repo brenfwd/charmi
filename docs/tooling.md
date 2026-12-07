@@ -872,8 +872,10 @@ dynamic user, systemd credentials; the keys are documented in `charmc/src/tools/
 sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
 
 - `NAME.socket` (`ListenStream=` the `listen` address; a bare port is `127.0.0.1:PORT`) owns the listening socket.
-  `NAME.service` has `Requires=`/`After=NAME.socket`; std.http finds the socket systemd passes (`LISTEN_FDS`,
-  `std.service.listen_fds`) and serves on it instead of binding, with no app code.
+  `NAME.service` has `Requires=`/`After=NAME.socket`.  On macOS, `share/NAME/NAME.plist` emits `<key>Sockets</key>`
+  with a `Listeners` socket entry from `listen`.  `std.http` finds the socket systemd passes (`LISTEN_FDS`,
+  `std.service.listen_fds`) or launchd passes (`launch_activate_socket("Listeners", ...)`, `std.service.launchd_sockets`)
+  and serves on it instead of binding, with no app code.
 - `kind = "notify"`: `http.serve` says `READY=1` once its routes are up (after the startup work that runs before
   it, migrations included) and `STOPPING=1` when SIGTERM comes; it then stops accepting, finishes the requests in
   flight, closes pkg/web sockets with 1001 (clients reconnect) and exits 0.  systemd's `TimeoutStopSec=` bounds the
@@ -889,16 +891,22 @@ One program, several configurations (`NAME --instance I`, docs/proposals/multi-i
 
 | Target | Written | Install an instance |
 |---|---|---|
-| Linux (.deb, .rpm, tarball) | `lib/systemd/system/NAME@.service` (`ExecStart=` `--instance %i`, `StateDirectory=` and `LogsDirectory=` `NAME/%i`, `EnvironmentFile=` `NAME.env` and `%i.env`, `PartOf=NAME.target`) and `NAME.target` | `systemctl enable --now NAME@I` |
-| macOS | `share/NAME/NAME@.plist.in`: a LaunchDaemon with `INSTANCE` where the instance goes: `Label` `[LABEL.]NAME.INSTANCE`, `ProgramArguments` `NAME --instance INSTANCE`, `KeepAlive` (restart after a failed exit), logs in `/Library/Logs/NAME/INSTANCE/` | `sed s/INSTANCE/eu/g NAME@.plist.in > /Library/LaunchDaemons/LABEL.plist`, then `launchctl bootstrap system` it |
-| Windows (zip) | `share/NAME/NAME-service.cmd` around `sc.exe`: service `NAME-I` under the virtual account `NT SERVICE\NAME-I`, automatic start, restart 5 s after a crash twice and then every minute, state in `%ProgramData%\NAME\I` | `NAME-service.cmd install I` (`uninstall I` removes it) |
+| Linux (.deb, .rpm, tarball) | `lib/systemd/system/NAME@.service` (`ExecStart=` `--instance %i`, `StateDirectory=` and `LogsDirectory=` `NAME/%i`, `EnvironmentFile=` `NAME.env` and `%i.env`, `PartOf=NAME.target`), `NAME.target`, and `NAME@.socket` | `NAME service install I` (or `systemctl enable --now NAME@I`) |
+| macOS | `share/NAME/NAME@.plist.in`: a LaunchDaemon with `INSTANCE` where the instance goes: `Label` `[LABEL.]NAME.INSTANCE`, `ProgramArguments` `NAME --instance INSTANCE`, `KeepAlive` (restart after a failed exit), logs in `/Library/Logs/NAME/INSTANCE/` | `NAME service install I` (writes the plist and runs `launchctl bootstrap`) |
+| Windows (zip) | `share/NAME/NAME-service.cmd` around `sc.exe`: service `NAME-I` under the virtual account `NT SERVICE\NAME-I`, automatic start, restart 5 s after a crash twice and then every minute, state in `%ProgramData%\NAME\I` | `NAME service install I` (or `NAME-service.cmd install I`; `uninstall I` removes it) |
 
 - The package enables nothing, the template and the target included.  An upgrade (`dpkg -i`, `rpm -U`) runs
   `systemctl try-restart NAME.target`, which restarts the running instances through `PartOf=` and starts none; removal
-  stops `NAME@*.service`.  `systemctl restart NAME.target` acts on all instances.
+  stops `NAME@*.service` and `NAME@*.socket`.  `systemctl restart NAME.target` acts on all instances.
 - `listen` (and `ports`) are refused with `instances = true`: one address cannot serve every instance.  Each instance
-  sets its own in `/etc/NAME/I.toml`; for socket activation add a drop-in `NAME@I.socket`.  launchd's `Sockets` and
-  the Windows SCM have no socket activation: std.http inherits only systemd's `LISTEN_FDS`.
+  sets its own in `/etc/NAME/I.toml`; for socket activation `NAME@.socket` is staged and `NAME service install I` writes
+  the per-instance drop-in `NAME@I.socket.d/listen.conf` from the instance config's `listen`/`port` (and on macOS sets
+  `<key>Sockets</key>` on the instance plist for `launch_activate_socket`).  The Windows SCM has no socket activation.
+- `@cli.app` programs expose `NAME service install|uninstall|list [INSTANCE]` (`--instance I`, `--user`, `--system`,
+  `--label PREFIX`, `--listen ADDR`, `--dry-run`; add `@cli.app(service)` or `label = "com.example"` to also list
+  `service` in `--help`, the man page and completions).  On Linux it installs user or system units and drop-ins and
+  runs `systemctl enable --now`; on macOS it writes the per-instance plist and runs `launchctl bootstrap`/`bootout`; on
+  Windows it runs `sc.exe create`/`delete` from the packaged script's parameters.
 - `systemd = 252`: `credentials = ["token"]` becomes `LoadCredential=NAME.%i.token:/etc/credstore/NAME.%i.token`.
   With the default `ImportCredential=NAME.*`, an instance reads `NAME.I.token`.
 - `label = "com.example"` is the reverse-DNS prefix of the macOS `Label` (default: none, so `NAME.I`).

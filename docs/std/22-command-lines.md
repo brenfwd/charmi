@@ -328,6 +328,12 @@ if app.instance() is Some(i) { env.println("{} from {}", i.name, i.file) }
   the shared defaults), CF012 a `per_instance` key in the shared file (at its line), CF014 a name outside
   `[A-Za-z0-9._:-]+` or a leading `.` (help: the name with dashes, `my-bell`).  At compile time a field named `instance` is C0005, and
   `per_instance` without `instances` is C0005.
+* `@cli.app` programs without their own positional or subcommand fields get a generated
+  `NAME service install|uninstall|list [INSTANCE]` subcommand (`--instance I`, `--user`, `--system`,
+  `--label PREFIX`, `--listen ADDR`, `--dry-run`) backed by `std.service.manage`: it installs systemd units and
+  `NAME@I.socket.d/listen.conf` drop-ins on Linux, launchd plists with `bootstrap`/`bootout` on macOS, and `sc.exe`
+  services on Windows.  Pass `@cli.app(service)` or `@cli.app(label = "com.example")` to also include `service` in
+  `--help`, the man page and shell completions.
 
 ### Live configuration reload: `cli.Live(T)` and `cli.watch`
 

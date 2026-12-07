@@ -1,0 +1,1208 @@
+// std.service.plan: pure service-manager plan builder and packaged-file parsers
+// for `NAME service install|uninstall|list` (systemd, launchd, Windows SCM).
+
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.fmt_u64
+import std.testing
+
+/// Service subcommand action.
+pub const Action = enum { Install, Uninstall, List, Help }
+
+/// Unit installation scope (`Auto` chooses `User` when non-root, `System` when root).
+pub const Scope = enum { Auto, User, System }
+
+/// Target service manager backend.
+pub const Backend = enum { Linux, MacOs, Windows }
+
+/// Service parameters read from packaged files beside the executable (`NAME-service.cmd`,
+/// `NAME@.plist.in` / `NAME.plist`, `NAME@.service` / `NAME.service`).
+pub const PackagedParams = struct {
+    pub description: []u8,
+    pub label: []u8,
+    pub listen: []u8,
+    pub kind: []u8,
+    pub user: []u8,
+    pub failure_actions: []u8,
+    pub packaged_system_unit: bool,
+    pub has_cmd: bool,
+    pub has_plist: bool,
+}
+
+/// Inputs to `build_plan` (collected from `@cli.app`, packaged files and instance config).
+pub const Request = struct {
+    pub name: []u8,
+    pub description: []u8,
+    pub instances: bool,
+    pub exe: []u8,
+    pub action: Action,
+    pub instance: ?[]u8,
+    pub scope: Scope,
+    pub uid: u32,
+    pub home: []u8,
+    pub xdg_config_home: []u8,
+    pub program_data: []u8,
+    pub label: []u8,
+    pub listen: []u8,
+    pub params: PackagedParams,
+}
+
+/// A file to write on disk as part of a service action.
+pub const FileWrite = linear struct {
+    pub path: List(u8),
+    pub content: List(u8),
+
+    pub fn deinit(self: Self) void {
+        let FileWrite { path, content } = self
+        path.deinit()
+        content.deinit()
+    }
+}
+
+/// A command to execute (`best_effort`: ignore non-zero status, e.g. stopping an unloaded job).
+pub const CmdSpec = linear struct {
+    pub argv: List(List(u8)),
+    pub best_effort: bool,
+
+    pub fn deinit(self: Self) void {
+        let CmdSpec { argv, .. } = self
+        deinit_lists(argv)
+    }
+}
+
+/// Complete filesystem + command plan for `install` or `uninstall`.
+pub const Plan = linear struct {
+    pub mkdirs: List(List(u8)),
+    pub writes: List(FileWrite),
+    pub removes: List(List(u8)),
+    pub commands: List(CmdSpec),
+    pub summary: List(u8),
+
+    pub fn init(alloc: Allocator) Plan {
+        Plan {
+            mkdirs: List(List(u8)).init(alloc),
+            writes: List(FileWrite).init(alloc),
+            removes: List(List(u8)).init(alloc),
+            commands: List(CmdSpec).init(alloc),
+            summary: List(u8).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Plan { mkdirs, writes, removes, commands, summary } = self
+        deinit_lists(mkdirs)
+        let ew = for item in writes.drain() { item.deinit() }
+        ew.free_empty()
+        deinit_lists(removes)
+        let ec = for cmd in commands.drain() { cmd.deinit() }
+        ec.free_empty()
+        summary.deinit()
+    }
+}
+
+fn deinit_lists(items: List(List(u8))) void {
+    let e = for buf in items.drain() { buf.deinit() }
+    e.free_empty()
+}
+
+fn push_list(dst: &mut List(List(u8)), item: List(u8)) AllocError!void {
+    match dst.try_push(item) {
+        Ok(_) => Ok(),
+        Err((e, back)) => {
+            back.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn push_write(plan: &mut Plan, path: List(u8), content: List(u8)) AllocError!void {
+    match plan.writes.try_push(FileWrite { path: path, content: content }) {
+        Ok(_) => Ok(),
+        Err((e, back)) => {
+            back.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn push_cmd(plan: &mut Plan, argv: List(List(u8)), best_effort: bool) AllocError!void {
+    match plan.commands.try_push(CmdSpec { argv: argv, best_effort: best_effort }) {
+        Ok(_) => Ok(),
+        Err((e, back)) => {
+            back.deinit()
+            Err(e)
+        },
+    }
+}
+
+/// Empty `PackagedParams` with default Windows recovery actions.
+pub fn default_params() PackagedParams {
+    PackagedParams {
+        description: "",
+        label: "",
+        listen: "",
+        kind: "simple",
+        user: "dynamic",
+        failure_actions: "reset= 86400 actions= restart/5000/restart/5000/restart/60000",
+        packaged_system_unit: false,
+        has_cmd: false,
+        has_plist: false,
+    }
+}
+
+/// Whether `scope` targets the system-wide service manager rather than the user's.
+pub fn is_system_scope(req: &Request) bool {
+    match req.scope {
+        Scope.System => true,
+        Scope.User => false,
+        Scope.Auto => req.uid == 0,
+    }
+}
+
+/// Extracts description and recovery settings from a generated `NAME-service.cmd` script.
+pub fn parse_windows_cmd(text: []u8) PackagedParams {
+    var p = default_params()
+    p.has_cmd = true
+    if extract_after_quoted(text, "sc.exe description ") is Some(after_name) {
+        if extract_quoted(after_name) is Some(desc) { p.description = desc }
+    }
+    if mem.index_of_slice(u8, text, "sc.exe failure ") is Some(at) {
+        let rest = text.slice(at, text.len) ?? ""
+        let line_end = mem.index_of(u8, rest, b'\n') ?? rest.len
+        var line = rest.slice(0, line_end) ?? ""
+        if mem.ends_with(u8, line, "\r") {
+            line = line.slice(0, line.len -% 1) ?? ""
+        }
+        if mem.index_of_slice(u8, line, "reset=") is Some(r_at) {
+            var fa = line.slice(r_at, line.len) ?? ""
+            if mem.ends_with(u8, fa, " >nul") { fa = fa.slice(0, fa.len -% 5) ?? "" }
+            p.failure_actions = fa
+        }
+    }
+    p
+}
+
+/// Extracts launchd `label` prefix and `listen` into `out_listen` from a `.plist` / `.plist.in`.
+pub fn parse_plist_into(
+    text: []u8,
+    name: []u8,
+    out_listen: &mut List(u8),
+) AllocError!PackagedParams {
+    var p = default_params()
+    p.has_plist = true
+    if extract_plist_string(text, "Label") is Some(full) {
+        p.label = label_prefix_of(full, name)
+    }
+    if extract_plist_string(text, "SockPathName") is Some(sock_path) {
+        out_listen.extend_from_slice(sock_path)?
+        p.listen = out_listen.as_slice()
+    } else if extract_plist_string(text, "SockServiceName") is Some(port) {
+        if extract_plist_string(text, "SockNodeName") is Some(host) {
+            if mem.index_of(u8, host, b':').is_some() {
+                out_listen.push(b'[')?
+                out_listen.extend_from_slice(host)?
+                out_listen.extend_from_slice("]:")?
+            } else {
+                out_listen.extend_from_slice(host)?
+                out_listen.push(b':')?
+            }
+        }
+        out_listen.extend_from_slice(port)?
+        p.listen = out_listen.as_slice()
+    }
+    Ok(p)
+}
+
+fn label_prefix_of(full: []u8, name: []u8) []u8 {
+    let at = mem.index_of_slice(u8, full, name) ?? return ""
+    if at >= 2 and *(full.get(at -% 1) ?? &0u8) == b'.' {
+        let after = at +% name.len
+        if after == full.len or *(full.get(after) ?? &0u8) == b'.' {
+            return full.slice(0, at -% 1) ?? ""
+        }
+    }
+    ""
+}
+
+fn extract_plist_string(text: []u8, key: []u8) ?[]u8 {
+    var pos: usize = 0
+    while pos < text.len {
+        let open = mem.index_of_slice(u8, text.slice(pos, text.len) ?? "", "<key>") ?? return None
+        let kstart = pos +% open +% 5
+        let kend_rel = mem.index_of_slice(u8, text.slice(kstart, text.len) ?? "", "</key>")
+            ?? return None
+        let kname = text.slice(kstart, kstart +% kend_rel) ?? ""
+        pos = kstart +% kend_rel +% 6
+        if kname != key { continue }
+        let s_open = mem.index_of_slice(u8, text.slice(pos, text.len) ?? "", "<string>")
+            ?? return None
+        let vstart = pos +% s_open +% 8
+        let vend_rel = mem.index_of_slice(u8, text.slice(vstart, text.len) ?? "", "</string>")
+            ?? return None
+        return Some(text.slice(vstart, vstart +% vend_rel) ?? "")
+    }
+    None
+}
+
+fn extract_after_quoted(text: []u8, prefix: []u8) ?[]u8 {
+    let at = mem.index_of_slice(u8, text, prefix) ?? return None
+    let rest = text.slice(at +% prefix.len, text.len) ?? ""
+    let first_quote = mem.index_of(u8, rest, b'"') ?? return None
+    let after_open = rest.slice(first_quote +% 1, rest.len) ?? ""
+    let second_quote = mem.index_of(u8, after_open, b'"') ?? return None
+    Some(after_open.slice(second_quote +% 1, after_open.len) ?? "")
+}
+
+fn extract_quoted(text: []u8) ?[]u8 {
+    let open_quote = mem.index_of(u8, text, b'"') ?? return None
+    let after_open = text.slice(open_quote +% 1, text.len) ?? ""
+    let close_quote = mem.index_of(u8, after_open, b'"') ?? return None
+    Some(after_open.slice(0, close_quote) ?? "")
+}
+
+/// Extracts `Description=`, `Type=`, `User=` from a systemd unit and `ListenStream=` from a socket unit.
+pub fn parse_systemd_unit(unit_text: []u8, socket_text: []u8) PackagedParams {
+    var p = default_params()
+    if unit_field(unit_text, "Description=") is Some(d) {
+        if mem.index_of_slice(u8, d, ", instance %i") is Some(at) {
+            p.description = d.slice(0, at) ?? ""
+        } else {
+            p.description = d
+        }
+    }
+    if unit_field(unit_text, "Type=") is Some(k) { p.kind = k }
+    if unit_field(unit_text, "User=") is Some(u) {
+        p.user = u
+    } else if unit_field(unit_text, "DynamicUser=") is Some(du) {
+        if du == "yes" { p.user = "dynamic" }
+    } else if unit_text.len > 0 {
+        p.user = "root"
+    }
+    if unit_field(socket_text, "ListenStream=") is Some(ls) { p.listen = ls }
+    p
+}
+
+fn unit_field(text: []u8, prefix: []u8) ?[]u8 {
+    var pos: usize = 0
+    while pos < text.len {
+        let line_end = match mem.index_of(u8, text.slice(pos, text.len) ?? "", b'\n') {
+            Some(off) => pos +% off,
+            None => text.len,
+        }
+        let line = text.slice(pos, line_end) ?? ""
+        if mem.starts_with(line, prefix) {
+            return Some(line.slice(prefix.len, line.len) ?? "")
+        }
+        pos = line_end +% 1
+    }
+    None
+}
+
+/// Builds the full installation/uninstallation/list plan for `backend`.
+pub fn build_plan(alloc: Allocator, backend: Backend, req: &Request) AllocError!Plan {
+    match backend {
+        Backend.Linux => build_linux_plan(alloc, req),
+        Backend.MacOs => build_macos_plan(alloc, req),
+        Backend.Windows => build_windows_plan(alloc, req),
+    }
+}
+
+fn effective_desc(req: &Request) []u8 {
+    if req.description.len > 0 {
+        req.description
+    } else if req.params.description.len > 0 {
+        req.params.description
+    } else {
+        req.name
+    }
+}
+
+/// Returns the launchd reverse-DNS prefix (`req.label` when set, else packaged `params.label`).
+pub fn effective_label(req: &Request) []u8 {
+    if req.label.len > 0 { req.label } else { req.params.label }
+}
+
+fn effective_listen(req: &Request) []u8 {
+    if req.listen.len > 0 { req.listen } else { req.params.listen }
+}
+
+fn effective_kind(req: &Request) []u8 {
+    if req.params.kind.len > 0 { req.params.kind } else { "simple" }
+}
+
+fn is_port(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s {
+        if c < b'0' or c > b'9' { return false }
+    }
+    true
+}
+
+// -- Linux (systemd) ---------------------------------------------------------
+
+fn build_linux_plan(alloc: Allocator, req: &Request) AllocError!Plan {
+    errdefer var plan = Plan.init(alloc)
+    let system = is_system_scope(req)
+    defer let unit_dir = systemd_unit_dir(req, system, alloc)?
+    defer let unit_name = systemd_unit_name(req.name, req.instance, ".service", alloc)?
+    defer let sock_name = systemd_unit_name(req.name, req.instance, ".socket", alloc)?
+    let listen = effective_listen(req)
+    match req.action {
+        Action.Install => linux_install(
+            req,
+            system,
+            unit_dir.as_slice(),
+            unit_name.as_slice(),
+            sock_name.as_slice(),
+            listen,
+            &mut plan,
+            alloc,
+        )?,
+        Action.Uninstall => linux_uninstall(
+            req,
+            system,
+            unit_dir.as_slice(),
+            unit_name.as_slice(),
+            sock_name.as_slice(),
+            &mut plan,
+            alloc,
+        )?,
+        Action.List => {
+            let pat = if req.instances {
+                join_parts(alloc, &[req.name, "@*.service"])?
+            } else {
+                join_parts(alloc, &[req.name, ".service"])?
+            }
+            defer pat.deinit()
+            add_systemctl(
+                &mut plan,
+                system,
+                &["list-units", "--all", "--no-legend", "--plain", pat.as_slice()],
+                false,
+                alloc,
+            )?
+        },
+        Action.Help => {},
+    }
+    Ok(plan)
+}
+
+fn linux_install(
+    req: &Request,
+    system: bool,
+    unit_dir: []u8,
+    unit_name: []u8,
+    sock_name: []u8,
+    listen: []u8,
+    plan: &mut Plan,
+    alloc: Allocator,
+) AllocError!void {
+    if not (system and req.params.packaged_system_unit) {
+        add_mkdir(plan, unit_dir, alloc)?
+        write_systemd_units(req, system, unit_dir, listen, plan, alloc)?
+    }
+    if req.instances and listen.len > 0 {
+        defer let drop_dir = systemd_dropin_dir(unit_dir, req.name, req.instance ?? "", alloc)?
+        add_mkdir(plan, drop_dir.as_slice(), alloc)?
+        errdefer let drop_path = join_parts(alloc, &[drop_dir.as_slice(), "/listen.conf"])?
+        errdefer var drop_text = List(u8).init(alloc)
+        put_socket_dropin(listen, &mut drop_text)?
+        push_write(plan, drop_path, drop_text)?
+    }
+    if not (system and req.params.packaged_system_unit) or (req.instances and listen.len > 0) {
+        add_systemctl(plan, system, &["daemon-reload"], false, alloc)?
+    }
+    if listen.len > 0 and effective_kind(req) != "oneshot" {
+        add_systemctl(plan, system, &["enable", "--now", sock_name], false, alloc)?
+    }
+    add_systemctl(plan, system, &["enable", "--now", unit_name], false, alloc)?
+    put_line(&mut plan.summary, &["installed ", unit_name])
+}
+
+fn linux_uninstall(
+    req: &Request,
+    system: bool,
+    unit_dir: []u8,
+    unit_name: []u8,
+    sock_name: []u8,
+    plan: &mut Plan,
+    alloc: Allocator,
+) AllocError!void {
+    add_systemctl(plan, system, &["disable", "--now", unit_name], false, alloc)?
+    if effective_kind(req) != "oneshot" {
+        add_systemctl(plan, system, &["disable", "--now", sock_name], true, alloc)?
+    }
+    if req.instances {
+        defer let drop_dir = systemd_dropin_dir(unit_dir, req.name, req.instance ?? "", alloc)?
+        push_list(&mut plan.removes, join_parts(alloc, &[drop_dir.as_slice(), "/listen.conf"])?)?
+    } else if not (system and req.params.packaged_system_unit) {
+        push_list(&mut plan.removes, join_parts(alloc, &[unit_dir, "/", req.name, ".service"])?)?
+        push_list(&mut plan.removes, join_parts(alloc, &[unit_dir, "/", req.name, ".socket"])?)?
+    }
+    add_systemctl(plan, system, &["daemon-reload"], true, alloc)?
+    put_line(&mut plan.summary, &["uninstalled ", unit_name])
+}
+
+fn systemd_unit_dir(req: &Request, system: bool, alloc: Allocator) AllocError!List(u8) {
+    if system { return join_parts(alloc, &["/etc/systemd/system"]) }
+    if req.xdg_config_home.len > 0 {
+        return join_parts(alloc, &[req.xdg_config_home, "/systemd/user"])
+    }
+    if req.home.len > 0 {
+        return join_parts(alloc, &[req.home, "/.config/systemd/user"])
+    }
+    join_parts(alloc, &[".config/systemd/user"])
+}
+
+fn systemd_unit_name(name: []u8, instance: ?[]u8, suffix: []u8, alloc: Allocator) AllocError!List(
+    u8,
+) {
+    match instance {
+        Some(i) => join_parts(alloc, &[name, "@", i, suffix]),
+        None => join_parts(alloc, &[name, suffix]),
+    }
+}
+
+fn systemd_dropin_dir(unit_dir: []u8, name: []u8, instance: []u8, alloc: Allocator) AllocError!List(
+    u8,
+) {
+    join_parts(alloc, &[unit_dir, "/", name, "@", instance, ".socket.d"])
+}
+
+fn write_systemd_units(
+    req: &Request,
+    system: bool,
+    unit_dir: []u8,
+    listen: []u8,
+    plan: &mut Plan,
+    alloc: Allocator,
+) AllocError!void {
+    let desc = effective_desc(req)
+    let kind = effective_kind(req)
+    let is_oneshot = kind == "oneshot"
+    let suffix: []u8 = if req.instances { "@.service" } else { ".service" }
+    let svc_path = join_parts(alloc, &[unit_dir, "/", req.name, suffix])?
+    var svc_text = List(u8).init(alloc)
+    if render_systemd_service(req, system, desc, kind, listen, &mut svc_text) is Err(e) {
+        svc_path.deinit()
+        svc_text.deinit()
+        return Err(e)
+    }
+    push_write(plan, svc_path, svc_text)?
+    if req.instances {
+        let tgt_path = join_parts(alloc, &[unit_dir, "/", req.name, ".target"])?
+        var tgt_text = List(u8).init(alloc)
+        if render_systemd_target(req.name, desc, system, &mut tgt_text) is Err(e) {
+            tgt_path.deinit()
+            tgt_text.deinit()
+            return Err(e)
+        }
+        push_write(plan, tgt_path, tgt_text)?
+        if not is_oneshot {
+            let ts_path = join_parts(alloc, &[unit_dir, "/", req.name, "@.socket"])?
+            var ts_text = List(u8).init(alloc)
+            if render_systemd_template_socket(req.name, desc, &mut ts_text) is Err(e) {
+                ts_path.deinit()
+                ts_text.deinit()
+                return Err(e)
+            }
+            push_write(plan, ts_path, ts_text)?
+        }
+    } else if listen.len > 0 and not is_oneshot {
+        let s_path = join_parts(alloc, &[unit_dir, "/", req.name, ".socket"])?
+        var s_text = List(u8).init(alloc)
+        if render_systemd_socket(req.name, desc, listen, &mut s_text) is Err(e) {
+            s_path.deinit()
+            s_text.deinit()
+            return Err(e)
+        }
+        push_write(plan, s_path, s_text)?
+    }
+    Ok()
+}
+
+fn render_systemd_service(
+    req: &Request,
+    system: bool,
+    desc: []u8,
+    kind: []u8,
+    listen: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    let is_oneshot = kind == "oneshot"
+    put_slices(out, &[
+        "# Written by `",
+        req.name,
+        " service install`.\n[Unit]\nDescription=",
+        desc,
+    ])?
+    if req.instances { out.extend_from_slice(", instance %i")? }
+    out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n")?
+    if req.instances {
+        put_slices(out, &["PartOf=", req.name, ".target\n"])?
+        if not is_oneshot { put_slices(out, &["After=", req.name, "@%i.socket\n"])? }
+    } else if listen.len > 0 and not is_oneshot {
+        put_slices(out, &["Requires=", req.name, ".socket\nAfter=", req.name, ".socket\n"])?
+    }
+    put_slices(out, &["\n[Service]\nType=", kind, "\nExecStart=", req.exe])?
+    if req.instances { out.extend_from_slice(" --instance %i")? }
+    out.push(b'\n')?
+    if not is_oneshot { out.extend_from_slice("Restart=on-failure\n")? }
+    if system {
+        let u = req.params.user
+        if u == "dynamic" {
+            out.extend_from_slice("DynamicUser=yes\n")?
+        } else if u.len > 0 and u != "root" {
+            put_slices(out, &["User=", u, "\n"])?
+        }
+    }
+    if req.instances {
+        put_slices(out, &["StateDirectory=", req.name, "/%i\nLogsDirectory=", req.name, "/%i\n"])?
+    } else {
+        put_slices(out, &["StateDirectory=", req.name, "\n"])?
+    }
+    let env_dir: []u8 = if system { "/etc/" } else { "%E/" }
+    put_slices(out, &["EnvironmentFile=-", env_dir, req.name, "/", req.name, ".env\n"])?
+    if req.instances {
+        put_slices(out, &["EnvironmentFile=-", env_dir, req.name, "/%i.env\n"])?
+    }
+    if req.instances {
+        put_slices(out, &["\n[Install]\nWantedBy=", req.name, ".target\n"])
+    } else if system {
+        out.extend_from_slice("\n[Install]\nWantedBy=multi-user.target\n")
+    } else {
+        out.extend_from_slice("\n[Install]\nWantedBy=default.target\n")
+    }
+}
+
+fn render_systemd_target(name: []u8, desc: []u8, system: bool, out: &mut List(u8)) AllocError!void {
+    let wanted: []u8 = if system { "multi-user.target" } else { "default.target" }
+    put_slices(out, &[
+        "# Written by `",
+        name,
+        " service install`.\n[Unit]\nDescription=",
+        desc,
+        ", all instances\n\n[Install]\nWantedBy=",
+        wanted,
+        "\n",
+    ])
+}
+
+fn render_systemd_template_socket(name: []u8, desc: []u8, out: &mut List(u8)) AllocError!void {
+    put_slices(out, &[
+        "# Written by `",
+        name,
+        " service install`.\n[Unit]\nDescription=",
+        desc,
+        ", instance %i (socket)\n\n[Socket]\nService=",
+        name,
+        "@%i.service\n\n[Install]\nWantedBy=sockets.target\n",
+    ])
+}
+
+fn render_systemd_socket(name: []u8, desc: []u8, listen: []u8, out: &mut List(u8)) AllocError!void {
+    put_slices(out, &[
+        "# Written by `",
+        name,
+        " service install`.\n[Unit]\nDescription=",
+        desc,
+        " (socket)\n\n",
+    ])?
+    put_socket_dropin(listen, out)?
+    out.extend_from_slice("\n[Install]\nWantedBy=sockets.target\n")
+}
+
+/// Writes `[Socket]\nListenStream=...\n` (`127.0.0.1:PORT` for a bare port).
+pub fn put_socket_dropin(listen: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("[Socket]\nListenStream=")?
+    if is_port(listen) { out.extend_from_slice("127.0.0.1:")? }
+    out.extend_from_slice(listen)?
+    out.push(b'\n')
+}
+
+fn add_systemctl(
+    plan: &mut Plan,
+    system: bool,
+    args: [][]u8,
+    best_effort: bool,
+    alloc: Allocator,
+) AllocError!void {
+    var argv = List(List(u8)).init(alloc)
+    if push_str(&mut argv, "systemctl", alloc) is Err(e) {
+        deinit_lists(argv)
+        return Err(e)
+    }
+    if not system and push_str(&mut argv, "--user", alloc) is Err(e) {
+        deinit_lists(argv)
+        return Err(e)
+    }
+    for a in args {
+        if push_str(&mut argv, a, alloc) is Err(e) {
+            deinit_lists(argv)
+            return Err(e)
+        }
+    }
+    push_cmd(plan, argv, best_effort)
+}
+
+// -- macOS (launchd) ---------------------------------------------------------
+
+fn build_macos_plan(alloc: Allocator, req: &Request) AllocError!Plan {
+    errdefer var plan = Plan.init(alloc)
+    let system = is_system_scope(req)
+    defer let label = launchd_label(alloc, effective_label(req), req.name, req.instance)?
+    defer let plist_dir = launchd_plist_dir(alloc, req, system)?
+    errdefer let plist_path = join_parts(alloc, &[
+        plist_dir.as_slice(),
+        "/",
+        label.as_slice(),
+        ".plist",
+    ])?
+    defer let domain = launchd_domain(system, req.uid, alloc)?
+    defer let target_label = join_parts(alloc, &[domain.as_slice(), "/", label.as_slice()])?
+    match req.action {
+        Action.Install => macos_install(
+            alloc,
+            req,
+            system,
+            label.as_slice(),
+            plist_dir.as_slice(),
+            plist_path,
+            domain.as_slice(),
+            target_label.as_slice(),
+            &mut plan,
+        )?,
+        Action.Uninstall => {
+            add_cmd(&mut plan, &["launchctl", "bootout", target_label.as_slice()], false, alloc)?
+            push_list(&mut plan.removes, plist_path)?
+            put_line(&mut plan.summary, &["uninstalled ", label.as_slice()])?
+        },
+        _ => plist_path.deinit(),
+    }
+    Ok(plan)
+}
+
+fn macos_install(
+    alloc: Allocator,
+    req: &Request,
+    system: bool,
+    label: []u8,
+    plist_dir: []u8,
+    plist_path: List(u8),
+    domain: []u8,
+    target_label: []u8,
+    plan: &mut Plan,
+) AllocError!void {
+    errdefer plist_path.deinit()
+    add_mkdir(plan, plist_dir, alloc)?
+    defer let lib_root = launchd_lib_root(req, system, alloc)?
+    let state_dir = launchd_sub_dir(
+        lib_root.as_slice(),
+        "Application Support",
+        req.name,
+        req.instance,
+        alloc,
+    )?
+    defer state_dir.deinit()
+    defer let log_dir = launchd_sub_dir(lib_root.as_slice(), "Logs", req.name, req.instance, alloc)?
+    add_mkdir(plan, state_dir.as_slice(), alloc)?
+    add_mkdir(plan, log_dir.as_slice(), alloc)?
+    var plist = List(u8).init(alloc)
+    if render_launchd_plist(
+        req,
+        label,
+        state_dir.as_slice(),
+        log_dir.as_slice(),
+        effective_listen(req),
+        &mut plist,
+    ) is Err(e) {
+        plist.deinit()
+        return Err(e)
+    }
+    let plist_copy = match join_parts(alloc, &[plist_path.as_slice()]) {
+        Ok(c) => c,
+        Err(e) => {
+            plist.deinit()
+            return Err(e)
+        },
+    }
+    defer plist_copy.deinit()
+    push_write(plan, plist_path, plist)?
+    add_cmd(plan, &["launchctl", "bootout", target_label], true, alloc)?
+    add_cmd(plan, &["launchctl", "bootstrap", domain, plist_copy.as_slice()], false, alloc)?
+    put_line(&mut plan.summary, &["installed ", label])
+}
+
+/// Full launchd `Label`: `[prefix.]NAME[.INSTANCE]`.
+pub fn launchd_label(alloc: Allocator, prefix: []u8, name: []u8, instance: ?[]u8) AllocError!List(
+    u8,
+) {
+    errdefer var out = List(u8).init(alloc)
+    if prefix.len > 0 {
+        out.extend_from_slice(prefix)?
+        out.push(b'.')?
+    }
+    out.extend_from_slice(name)?
+    if req_inst(instance) is Some(i) {
+        out.push(b'.')?
+        out.extend_from_slice(i)?
+    }
+    Ok(out)
+}
+
+fn req_inst(instance: ?[]u8) ?[]u8 { instance }
+
+fn launchd_domain(system: bool, uid: u32, alloc: Allocator) AllocError!List(u8) {
+    if system { return join_parts(alloc, &["system"]) }
+    var ubuf: [20]u8 = [0u8] ** 20
+    let ustr = fmt_u64(&mut ubuf, uid as u64)
+    join_parts(alloc, &["gui/", ustr])
+}
+
+fn launchd_lib_root(req: &Request, system: bool, alloc: Allocator) AllocError!List(u8) {
+    if system { return join_parts(alloc, &["/Library"]) }
+    if req.home.len > 0 { return join_parts(alloc, &[req.home, "/Library"]) }
+    join_parts(alloc, &["Library"])
+}
+
+/// Directory holding launchd plists (`/Library/LaunchDaemons` or `~/Library/LaunchAgents`).
+pub fn launchd_plist_dir(alloc: Allocator, req: &Request, system: bool) AllocError!List(u8) {
+    if system { return join_parts(alloc, &["/Library/LaunchDaemons"]) }
+    if req.home.len > 0 { return join_parts(alloc, &[req.home, "/Library/LaunchAgents"]) }
+    join_parts(alloc, &["Library/LaunchAgents"])
+}
+
+fn launchd_sub_dir(
+    lib_root: []u8,
+    sub: []u8,
+    name: []u8,
+    instance: ?[]u8,
+    alloc: Allocator,
+) AllocError!List(u8) {
+    match instance {
+        Some(i) => join_parts(alloc, &[lib_root, "/", sub, "/", name, "/", i]),
+        None => join_parts(alloc, &[lib_root, "/", sub, "/", name]),
+    }
+}
+
+fn render_launchd_plist(
+    req: &Request,
+    label: []u8,
+    state_dir: []u8,
+    log_dir: []u8,
+    listen: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    out.extend_from_slice(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n",
+    )?
+    put_plist_str(out, "Label", &[label])?
+    out.extend_from_slice("  <key>ProgramArguments</key>\n  <array>\n    <string>")?
+    xml_escape(req.exe, out)?
+    out.extend_from_slice("</string>\n")?
+    if req.instance is Some(i) {
+        out.extend_from_slice("    <string>--instance</string>\n    <string>")?
+        xml_escape(i, out)?
+        out.extend_from_slice("</string>\n")?
+    }
+    out.extend_from_slice(
+        "  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n",
+    )?
+    put_plist_str(out, "WorkingDirectory", &[state_dir])?
+    put_plist_str(out, "StandardOutPath", &[log_dir, "/", req.name, ".log"])?
+    put_plist_str(out, "StandardErrorPath", &[log_dir, "/", req.name, ".err.log"])?
+    if listen.len > 0 and effective_kind(req) != "oneshot" {
+        put_launchd_sockets(out, listen)?
+    }
+    out.extend_from_slice("</dict>\n</plist>\n")
+}
+
+fn put_plist_str(out: &mut List(u8), key: []u8, parts: [][]u8) AllocError!void {
+    put_slices(out, &["  <key>", key, "</key>\n  <string>"])?
+    for p in parts { xml_escape(p, out)? }
+    out.extend_from_slice("</string>\n")
+}
+
+fn put_launchd_sockets(out: &mut List(u8), listen: []u8) AllocError!void {
+    out.extend_from_slice("  <key>Sockets</key>\n  <dict>\n    <key>Listeners</key>\n    <dict>\n")?
+    if mem.starts_with(listen, "/") {
+        put_sock_kv(out, "SockPathName", listen)?
+    } else {
+        let (host, port) = split_listen(listen)
+        if host.len > 0 { put_sock_kv(out, "SockNodeName", host)? }
+        if port.len > 0 { put_sock_kv(out, "SockServiceName", port)? }
+    }
+    out.extend_from_slice("    </dict>\n  </dict>\n")
+}
+
+fn put_sock_kv(out: &mut List(u8), key: []u8, val: []u8) AllocError!void {
+    put_slices(out, &["      <key>", key, "</key>\n      <string>"])?
+    xml_escape(val, out)?
+    out.extend_from_slice("</string>\n")
+}
+
+fn split_listen(listen: []u8) ([]u8, []u8) {
+    if is_port(listen) { return ("127.0.0.1", listen) }
+    if mem.starts_with(listen, "[") {
+        if mem.index_of_slice(u8, listen, "]:") is Some(at) {
+            return (listen.slice(1, at) ?? "", listen.slice(at +% 2, listen.len) ?? "")
+        }
+    }
+    if mem.last_index_of(u8, listen, b':') is Some(colon) {
+        return (listen.slice(0, colon) ?? "", listen.slice(colon +% 1, listen.len) ?? "")
+    }
+    ("", listen)
+}
+
+fn xml_escape(s: []u8, out: &mut List(u8)) AllocError!void {
+    for c in s {
+        if c == b'&' {
+            out.extend_from_slice("&amp;")?
+        } else if c == b'<' {
+            out.extend_from_slice("&lt;")?
+        } else if c == b'>' {
+            out.extend_from_slice("&gt;")?
+        } else if c == b'"' {
+            out.extend_from_slice("&quot;")?
+        } else if c == b'\'' {
+            out.extend_from_slice("&apos;")?
+        } else if c >= 32 and c != 127 {
+            out.push(c)?
+        }
+    }
+    Ok()
+}
+
+// -- Windows (sc.exe) --------------------------------------------------------
+
+fn build_windows_plan(alloc: Allocator, req: &Request) AllocError!Plan {
+    errdefer var plan = Plan.init(alloc)
+    defer let svc_name = windows_service_name(alloc, req.name, req.instance)?
+    match req.action {
+        Action.Install => windows_install(alloc, req, svc_name.as_slice(), &mut plan)?,
+        Action.Uninstall => {
+            add_cmd(&mut plan, &["sc.exe", "stop", svc_name.as_slice()], true, alloc)?
+            add_cmd(&mut plan, &["sc.exe", "delete", svc_name.as_slice()], false, alloc)?
+            put_line(&mut plan.summary, &["uninstalled ", svc_name.as_slice()])?
+        },
+        Action.List => {
+            add_cmd(
+                &mut plan,
+                &["sc.exe", "query", "type=", "service", "state=", "all"],
+                false,
+                alloc,
+            )?
+        },
+        Action.Help => {},
+    }
+    Ok(plan)
+}
+
+fn windows_install(
+    alloc: Allocator,
+    req: &Request,
+    svc_name: []u8,
+    plan: &mut Plan,
+) AllocError!void {
+    let pd = if req.program_data.len > 0 { req.program_data } else { "C:\\ProgramData" }
+    let state_dir = match req.instance {
+        Some(i) => join_parts(alloc, &[pd, "\\", req.name, "\\", i])?,
+        None => join_parts(alloc, &[pd, "\\", req.name])?,
+    }
+    defer state_dir.deinit()
+    defer let logs_dir = join_parts(alloc, &[state_dir.as_slice(), "\\logs"])?
+    defer let account = join_parts(alloc, &["NT SERVICE\\", svc_name])?
+    add_mkdir(plan, logs_dir.as_slice(), alloc)?
+    let bin_path = match req.instance {
+        Some(i) => join_parts(alloc, &["\"", req.exe, "\" --instance ", i])?,
+        None => join_parts(alloc, &["\"", req.exe, "\""])?,
+    }
+    defer bin_path.deinit()
+    add_cmd(
+        plan,
+        &[
+            "sc.exe",
+            "create",
+            svc_name,
+            "binPath=",
+            bin_path.as_slice(),
+            "start=",
+            "auto",
+            "obj=",
+            account.as_slice(),
+        ],
+        false,
+        alloc,
+    )?
+    add_cmd(plan, &["sc.exe", "sidtype", svc_name, "unrestricted"], false, alloc)?
+    let desc = effective_desc(req)
+    if desc.len > 0 {
+        add_cmd(plan, &["sc.exe", "description", svc_name, desc], false, alloc)?
+    }
+    add_failure_cmd(plan, svc_name, req.params.failure_actions, alloc)?
+    defer let grant = join_parts(alloc, &[account.as_slice(), ":(OI)(CI)F"])?
+    add_cmd(plan, &["icacls", state_dir.as_slice(), "/grant", grant.as_slice()], false, alloc)?
+    add_cmd(plan, &["sc.exe", "start", svc_name], false, alloc)?
+    put_line(&mut plan.summary, &["installed ", svc_name])
+}
+
+/// Windows service name: `NAME-I` for instances, `NAME` otherwise.
+pub fn windows_service_name(alloc: Allocator, name: []u8, instance: ?[]u8) AllocError!List(u8) {
+    match instance {
+        Some(i) => join_parts(alloc, &[name, "-", i]),
+        None => join_parts(alloc, &[name]),
+    }
+}
+
+fn add_failure_cmd(
+    plan: &mut Plan,
+    svc_name: []u8,
+    actions: []u8,
+    alloc: Allocator,
+) AllocError!void {
+    let text = if actions.len > 0 {
+        actions
+    } else {
+        "reset= 86400 actions= restart/5000/restart/5000/restart/60000"
+    }
+    errdefer var argv = List(List(u8)).init(alloc)
+    if push_str(&mut argv, "sc.exe", alloc) is Err(e) {
+        deinit_lists(argv)
+        return Err(e)
+    }
+    if push_str(&mut argv, "failure", alloc) is Err(e) {
+        deinit_lists(argv)
+        return Err(e)
+    }
+    if push_str(&mut argv, svc_name, alloc) is Err(e) {
+        deinit_lists(argv)
+        return Err(e)
+    }
+    var start: usize = 0
+    for i in 0..text.len + 1 {
+        let at_end = i == text.len
+        if at_end or *(text.get(i) ?? &0u8) == b' ' {
+            if i > start {
+                if push_str(&mut argv, text.slice(start, i) ?? "", alloc) is Err(e) {
+                    deinit_lists(argv)
+                    return Err(e)
+                }
+            }
+            start = i +% 1
+        }
+    }
+    push_cmd(plan, argv, false)
+}
+
+// -- small list/string helpers -----------------------------------------------
+
+fn add_mkdir(plan: &mut Plan, path: []u8, alloc: Allocator) AllocError!void {
+    push_list(&mut plan.mkdirs, join_parts(alloc, &[path])?)
+}
+
+fn add_cmd(plan: &mut Plan, args: [][]u8, best_effort: bool, alloc: Allocator) AllocError!void {
+    var argv = List(List(u8)).init(alloc)
+    for a in args {
+        if push_str(&mut argv, a, alloc) is Err(e) {
+            deinit_lists(argv)
+            return Err(e)
+        }
+    }
+    push_cmd(plan, argv, best_effort)
+}
+
+fn push_str(list: &mut List(List(u8)), s: []u8, alloc: Allocator) AllocError!void {
+    push_list(list, join_parts(alloc, &[s])?)
+}
+
+/// Concatenates `parts` into a freshly allocated `List(u8)`.
+pub fn join_parts(alloc: Allocator, parts: [][]u8) AllocError!List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    for p in parts { out.extend_from_slice(p)? }
+    Ok(out)
+}
+
+fn put_slices(out: &mut List(u8), parts: [][]u8) AllocError!void {
+    for p in parts { out.extend_from_slice(p)? }
+    Ok()
+}
+
+fn put_line(out: &mut List(u8), parts: [][]u8) AllocError!void {
+    put_slices(out, parts)?
+    out.push(b'\n')
+}
+
+/// Formats `plan` as human-readable lines for `--dry-run` and tests.
+pub fn format_plan(plan: &Plan, out: &mut List(u8)) AllocError!void {
+    for d in plan.mkdirs.iter() {
+        put_line(out, &["mkdir ", d.as_slice()])?
+    }
+    for w in plan.writes.iter() {
+        put_line(out, &["write ", w.path.as_slice()])?
+        out.extend_from_slice(w.content.as_slice())?
+        if w.content.len() > 0 and *(w.content.get(w.content.len() -% 1) ?? &0u8) != b'\n' {
+            out.push(b'\n')?
+        }
+    }
+    for r in plan.removes.iter() {
+        put_line(out, &["rm ", r.as_slice()])?
+    }
+    for c in plan.commands.iter() {
+        out.extend_from_slice("run")?
+        for a in c.argv.iter() {
+            out.push(b' ')?
+            out.extend_from_slice(a.as_slice())?
+        }
+        if c.best_effort { out.extend_from_slice(" (best-effort)")? }
+        out.push(b'\n')?
+    }
+    Ok()
+}
+
+// -- unit tests --------------------------------------------------------------
+
+fn has(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part).is_some() }
+
+test "parse_windows_cmd and parse_plist_into read generated parameters" (alloc: Allocator) {
+    let cmd =
+        \\sc.exe create "tuff-%INSTANCE%" binPath= "\"%~dp0..\..\bin\tuff.exe\" --instance %INSTANCE%" start= auto obj= "NT SERVICE\tuff-%INSTANCE%" || exit /b 1
+        \\sc.exe description "tuff-%INSTANCE%" "A Minecraft server" >nul
+        \\sc.exe failure "tuff-%INSTANCE%" reset= 86400 actions= restart/5000/restart/5000/restart/60000 >nul
+    let wp = parse_windows_cmd(cmd)
+    testing.expect_eq([]u8, "A Minecraft server", wp.description)?
+    testing.expect(has(wp.failure_actions, "restart/5000/restart/5000/restart/60000"))?
+
+    let plist =
+        \\<plist version="1.0"><dict>
+        \\  <key>Label</key>
+        \\  <string>com.example.tuff.INSTANCE</string>
+        \\  <key>Sockets</key><dict><key>Listeners</key><dict>
+        \\    <key>SockNodeName</key><string>127.0.0.1</string>
+        \\    <key>SockServiceName</key><string>25565</string>
+        \\  </dict></dict>
+        \\</dict></plist>
+    defer var lbuf = List(u8).init(alloc)
+    let lp = parse_plist_into(plist, "tuff", &mut lbuf)?
+    testing.expect_eq([]u8, "com.example", lp.label)?
+    testing.expect_eq([]u8, "127.0.0.1:25565", lp.listen)?
+}
+
+test "build_plan generates systemd user unit and per-instance socket drop-in" (alloc: Allocator) {
+    let req = Request {
+        name: "bell",
+        description: "Ring a doorbell",
+        instances: true,
+        exe: "/opt/bell/bin/bell",
+        action: Action.Install,
+        instance: Some("eu"),
+        scope: Scope.User,
+        uid: 1000,
+        home: "/home/ada",
+        xdg_config_home: "/home/ada/.config",
+        program_data: "",
+        label: "",
+        listen: "8081",
+        params: default_params(),
+    }
+    defer let plan = build_plan(alloc, Backend.Linux, &req)?
+    defer var out = List(u8).init(alloc)
+    format_plan(&plan, &mut out)?
+    let s = out.as_slice()
+    testing.expect(has(s, "write /home/ada/.config/systemd/user/bell@.service"))?
+    testing.expect(has(s, "write /home/ada/.config/systemd/user/bell@.socket"))?
+    testing.expect(has(s, "write /home/ada/.config/systemd/user/bell@eu.socket.d/listen.conf"))?
+    testing.expect(has(s, "[Socket]\nListenStream=127.0.0.1:8081\n"))?
+    testing.expect(has(s, "run systemctl --user daemon-reload"))?
+    testing.expect(has(s, "run systemctl --user enable --now bell@eu.socket"))?
+    testing.expect(has(s, "run systemctl --user enable --now bell@eu.service"))?
+}
+
+test "build_plan generates launchd plist and bootstrap/bootout" (alloc: Allocator) {
+    let req = Request {
+        name: "bell",
+        description: "Ring a doorbell",
+        instances: true,
+        exe: "/usr/local/bin/bell",
+        action: Action.Install,
+        instance: Some("eu"),
+        scope: Scope.System,
+        uid: 0,
+        home: "/var/root",
+        xdg_config_home: "",
+        program_data: "",
+        label: "com.example",
+        listen: "8081",
+        params: default_params(),
+    }
+    defer let plan = build_plan(alloc, Backend.MacOs, &req)?
+    defer var out = List(u8).init(alloc)
+    format_plan(&plan, &mut out)?
+    let s = out.as_slice()
+    testing.expect(has(s, "write /Library/LaunchDaemons/com.example.bell.eu.plist"))?
+    testing.expect(has(s, "<string>com.example.bell.eu</string>"))?
+    testing.expect(has(s, "<string>/Library/Logs/bell/eu/bell.log</string>"))?
+    testing.expect(has(s, "<key>SockServiceName</key>"))?
+    testing.expect(has(s, "<string>8081</string>"))?
+    testing.expect(has(s, "run launchctl bootout system/com.example.bell.eu (best-effort)"))?
+    testing.expect(
+        has(s, "run launchctl bootstrap system /Library/LaunchDaemons/com.example.bell.eu.plist"),
+    )?
+}
+
+test "build_plan generates Windows sc.exe create and delete" (alloc: Allocator) {
+    var p = default_params()
+    p.description = "Ring a doorbell"
+    let inst = Request {
+        name: "bell",
+        description: "",
+        instances: true,
+        exe: "C:\\bell\\bin\\bell.exe",
+        action: Action.Install,
+        instance: Some("eu"),
+        scope: Scope.Auto,
+        uid: 0,
+        home: "",
+        xdg_config_home: "",
+        program_data: "C:\\ProgramData",
+        label: "",
+        listen: "",
+        params: p,
+    }
+    defer let plan = build_plan(alloc, Backend.Windows, &inst)?
+    defer var out = List(u8).init(alloc)
+    format_plan(&plan, &mut out)?
+    let s = out.as_slice()
+    testing.expect(has(s, "mkdir C:\\ProgramData\\bell\\eu\\logs"))?
+    testing.expect(
+        has(
+            s,
+            "run sc.exe create bell-eu binPath= \"C:\\bell\\bin\\bell.exe\" --instance eu start= auto obj= NT SERVICE\\bell-eu",
+        ),
+    )?
+    testing.expect(has(s, "run sc.exe description bell-eu Ring a doorbell"))?
+    testing.expect(has(s, "run sc.exe start bell-eu"))?
+
+    let uninst = Request {
+        name: "bell",
+        description: "",
+        instances: true,
+        exe: "C:\\bell\\bin\\bell.exe",
+        action: Action.Uninstall,
+        instance: Some("eu"),
+        scope: Scope.Auto,
+        uid: 0,
+        home: "",
+        xdg_config_home: "",
+        program_data: "C:\\ProgramData",
+        label: "",
+        listen: "",
+        params: p,
+    }
+    defer let uplan = build_plan(alloc, Backend.Windows, &uninst)?
+    defer var uout = List(u8).init(alloc)
+    format_plan(&uplan, &mut uout)?
+    testing.expect(has(uout.as_slice(), "run sc.exe stop bell-eu (best-effort)"))?
+    testing.expect(has(uout.as_slice(), "run sc.exe delete bell-eu"))?
+}
