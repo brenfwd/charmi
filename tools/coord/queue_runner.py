@@ -61,7 +61,7 @@ hold logs `NEEDS-AUTHOR <lane> <CONFLICT|EVICTED|REVERTED|FAST-RED> <details>`, 
 State is in $CHARMI_QUEUE_DIR (default ~/.local/share/charmi-coord/queue): pending/, train/, needs-author/, landed/,
 removed/ hold one JSON file per entry, `log` one line per event (`./x wait .../log -k 'LANDED|RED|NEEDS-AUTHOR'
 --since <last event's timestamp>` wakes on the next one; `./x queue stats` summarises it), `lock` makes the runner
-single.  The runner works in its own worktrees ($CHARMI_SOURCE_ROOT/charmi-queue, charmi-queue-fast); stage logs are
+single.  The runner works in its own checkouts, colocated jj clones ($CHARMI_SOURCE_ROOT/charmi-queue, charmi-queue-fast); stage logs are
 in ~/.cache/charmi-tmp/queue and queue-fast (`./x why queue`), an evicted lane's in evicted/LANE.  `add` installs and
 starts the user service charmi-queue.service (Restart=on-failure, no idle exit; `./x queue restart | status`);
 `edit LANE --tests` changes a queued lane's tests, re-read at each use.  A bare `run` exits after IDLE_SECONDS
@@ -194,8 +194,8 @@ def log(line: str) -> None:
 
 
 def git(cwd: str, *argv: str, check: bool = False) -> subprocess.CompletedProcess:
-    """Git plumbing through tools/vcs.py: plain git in a git checkout and in the runner's own worktrees (git
-    worktrees in either mode); against the shared .git in a jj workspace."""
+    """Git plumbing through tools/vcs.py: plain git in a git checkout and in the runner's own checkouts (colocated
+    jj clones); against the shared .git in a jj workspace."""
     return vcs.git(cwd, *argv, check=check)
 
 
@@ -1092,7 +1092,7 @@ class Steps:
         if not ok:
             self.write_stage_log("smoke", ok, out)
             return ok, out
-        with heavy_stage() if heavy else contextlib.nullcontext():
+        with self.heavy_scope() if heavy else contextlib.nullcontext():  # a precheck's probes too (2026-12-07)
             ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
                               os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
                               env=self.dev_env(), timeout=600)
@@ -1257,9 +1257,11 @@ def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
     source_root = os.environ.get("CHARMI_SOURCE_ROOT") or os.path.dirname(main)
     path = os.path.join(source_root, f"charmi-{name}")
     if not os.path.isdir(path):
-        git(main, "worktree", "prune")
-        if not vcs.git_worktree_add(path, ORIGIN_TRUNK, main, branch_name=name):  # the runner's own: git in either mode
-            raise RuntimeError(f"cannot create the worktree {path}")
+        # its own colocated jj repo, not a workspace of the main one: the runner's git plumbing (reset, commit, push,
+        # merge-tree) keeps working there, and no agent's operation shares its op log
+        if not vcs.runner_clone(path, ORIGIN_TRUNK, main):
+            raise RuntimeError(f"cannot create the runner's checkout {path}")
+        merge_drivers.install(path)
     return path
 
 
@@ -1667,8 +1669,6 @@ def merge_train(worktree: str, train: list[Entry], keep_fixes_of: str = "") -> l
     """Reset to origin/<trunk>, merge every lane of the train and publish the result as origin/integ; the lanes
     that conflict outside the generated files, logged as CONFLICT.  `keep_fixes_of` (the integ of before an
     eviction): a lane that conflicts again gets the resolution a fixer pushed there (2026-11-25: a rebuild lost two)."""
-    # TODO(jj cut-over, docs/tooling.md "Git or jj"): in a jj repo a conflicting lane stays in the train as a conflicted
-    # merge (vcs.merge + vcs.conflicts) and becomes a resolve task, instead of CONFLICT and a hold for its author.
     record_merged_tips(worktree, train)
     _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])
     if keep_fixes_of:
@@ -1693,6 +1693,19 @@ def merge_train(worktree: str, train: list[Entry], keep_fixes_of: str = "") -> l
     return [ref for ref, _ in skipped]
 
 
+def resolve_task(lane: str) -> str:
+    """A lane that conflicts with the trunk gets its conflicted merge as a jj change in the main repo (conflicts are
+    first-class there): its fixer runs `jj new CHANGE`, resolves the files, `jj squash`es, points the lane at it and
+    pushes, instead of merging again by hand.  The text appended to the hold; "" in a git main checkout."""
+    main = main_checkout()
+    change = vcs.resolve_task(f"{TRUNK}@origin", f"{lane}@origin", f"resolve: merge origin/{lane} into {TRUNK}",
+                              main, fetch=(lane, TRUNK))
+    if not change:
+        return ""
+    return (f"; resolve task: jj change {change} in {main} (`jj new {change}`, resolve, `jj squash`, "
+            f"`jj bookmark set {lane} -r {change}`, `jj git push -b {lane}`)")
+
+
 def set_aside_conflict(worktree: str, train: list[Entry], ref: str, why: list[str]) -> None:
     """A lane of the batch that did not merge leaves it: to needs-author when it conflicts with the trunk itself
     (its author resolves that), else back to pending for the next batch (it clashed with a lane of this one)."""
@@ -1700,7 +1713,7 @@ def set_aside_conflict(worktree: str, train: list[Entry], ref: str, why: list[st
     train.remove(entry)
     files = ", ".join(why)[:300]
     if merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, ref):
-        hold_for_author(entry, "CONFLICT", f"with {ORIGIN_TRUNK}: {files}", worktree)
+        hold_for_author(entry, "CONFLICT", f"with {ORIGIN_TRUNK}: {files}{resolve_task(entry.lane)}", worktree)
     else:
         entry.move("pending")
         log(f"DEFERRED {entry.lane}: conflicts with a lane of this batch ({files}); it goes in the next one")
@@ -1896,7 +1909,17 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
         log(f"MASTER moved: merging {ORIGIN_TRUNK} into {INTEG}")
         base = rev(worktree, "HEAD")
         old_trunk = git(worktree, "merge-base", base, ORIGIN_TRUNK).stdout.strip()
-        if git(worktree, "merge", "-q", "--no-ff", "--no-edit", ORIGIN_TRUNK).returncode != 0:
+        if merge_queue._is_jj(worktree):  # a merge change, its generated files settled; a conflict is abandoned
+            commit, change, bad, clashed = merge_queue.jj_merge(worktree, base, rev(worktree, ORIGIN_TRUNK), f"Merge {ORIGIN_TRUNK}")
+            if bad:
+                merge_queue.jj_abandon(worktree, change)
+                return "conflict", f"CONFLICT master {', '.join(bad)[:300]} (a fixer merges {ORIGIN_TRUNK} into " \
+                                   f"origin/{INTEG} and pushes)"
+            merge_queue.jj_checkout(worktree, commit)
+            ok, out = steps.regen() if clashed else (True, "")  # the generated files took one side
+            if not ok:
+                return "regen", out
+        elif git(worktree, "merge", "-q", "--no-ff", "--no-edit", ORIGIN_TRUNK).returncode != 0:
             resolved, bad = merge_queue._resolve_merge_conflicts(worktree, base)
             if not resolved:
                 git(worktree, "merge", "--abort")
@@ -2858,7 +2881,8 @@ def premerge_check(worktree: str, e: Entry) -> bool:
     except (OSError, subprocess.SubprocessError):
         return True
     if files:
-        hold_for_author(e, "CONFLICT", f"with {ORIGIN_TRUNK}: {', '.join(files)[:300]}", worktree, tip=tip)
+        hold_for_author(e, "CONFLICT", f"with {ORIGIN_TRUNK}: {', '.join(files)[:300]}{resolve_task(e.lane)}",
+                        worktree, tip=tip)
         return False
     if auto:
         log(f"AUTO-RESOLVED {e.lane} {', '.join(auto)[:300]}")

@@ -11,10 +11,9 @@ command, used the jj way: a lane's workspace is described first (`worktree_add(i
 clean tree or a stash, merges are `jj new A B -m` (one two-parent merge per lane), and a conflict never aborts:
 the conflicted change is kept and `conflicts()` lists it for a resolve task.  `undo()` / `op_log()` recover.
 
-The one exception, until the jj cut-over: scratch worktrees a tool owns outright (the queue runner's
-integration worktree, master-ci's, seed_step's) are git worktrees in both modes (`git_worktree_add`).  They are
-not the colocated checkout: nobody edits them, jj never snapshots them, and their merges, resets and reverts stay
-git there, so the runner behaves identically in either mode.
+Scratch checkouts a tool owns outright and only reads master in (master-ci's, seed_step's) are git worktrees in
+both modes (`git_worktree_add`).  The queue runner's are colocated jj clones of their own (`runner_clone`): it
+builds batches with jj there and keeps git for resets and pushes (docs/tooling.md "Git or jj").
 
 jj facts relied on: a colocated git HEAD is detached; bookmarks never advance by themselves (`commit` moves the
 workspace's bookmark); jj runs no git hooks, so `commit` and `merge` check the message themselves (no
@@ -149,7 +148,9 @@ def head(cwd: str = ".") -> str:
     if kind(cwd) == "git":
         return _run(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
     template = 'if(description, commit_id, parents.map(|c| c.commit_id()).join("\\n")) ++ "\\n"'
-    return _jj(cwd, "log", "--no-graph", "-r", "@", "-T", template, read_only=True).stdout.split()[0]
+    # not read-only: in a colocated checkout a plain git command (the runner's `git reset --hard`) may have moved HEAD,
+    # and jj sees that only when it imports, which --ignore-working-copy skips (2026-12-07: a stale head refused a gate)
+    return _jj(cwd, "log", "--no-graph", "-r", "@", "-T", template).stdout.split()[0]
 
 
 def resolve(ref: str, cwd: str = ".") -> str:
@@ -473,12 +474,47 @@ def merge(base: str, other: str, message: str, cwd: str = ".", set_branch: str =
     return sha
 
 
+def runner_clone(path: str, ref: str, source: str) -> bool:
+    """A checkout of the queue runner's own: a colocated jj repo cloned from `source` (objects hard-linked, origin
+    the same remote), detached at `ref`.  Untracked files are never snapshotted (build output) and watchman
+    serves `jj st`, without background snapshots that would race the runner's git commands."""
+    url = git(source, "remote", "get-url", "origin").stdout.strip()
+    steps = [["git", "clone", "-q", "--no-checkout", git_dir(source), path],
+             ["git", "-C", path, "remote", "set-url", "origin", url],
+             ["git", "-C", path, "fetch", "-q", "--prune", "origin"],
+             ["git", "-C", path, "checkout", "-q", "--detach", ref],
+             ["jj", "git", "init", "--colocate", "--quiet", path],
+             ["jj", "-R", path, "config", "set", "--repo", "snapshot.auto-track", "none()"]]
+    if shutil.which("watchman"):
+        steps += [["jj", "-R", path, "config", "set", "--repo", "fsmonitor.backend", "watchman"],
+                  ["jj", "-R", path, "config", "set", "--repo", "fsmonitor.watchman.register-snapshot-trigger", "false"]]
+    steps.append(["jj", "-R", path, "status", "--quiet"])
+    for argv in steps:
+        if _run(argv, cwd=source, check=False).returncode != 0:
+            return False
+    return True
+
+
+def resolve_task(base: str, other: str, message: str, cwd: str = ".", fetch: tuple[str, ...] = ()) -> str:
+    """The merge of `other` into `base` (jj revisions such as `master@origin`) as a new change of the jj repo at
+    `cwd`, conflicts and all, for a fixer to resolve on (`jj new CHANGE`); its change id.  `fetch`: the bookmarks
+    fetched first.  "" in a git checkout or when it cannot be made."""
+    if kind(cwd) != "jj":
+        return ""
+    if fetch:
+        _jj(cwd, "git", "fetch", "--quiet", *[a for b in fetch for a in ("-b", b)], check=False, read_only=True)
+    done = _jj(cwd, "new", "--no-edit", base, other, "-m", message, check=False, read_only=True)
+    made = re.search(r"Created new commit (\w+)", done.stderr)
+    return made.group(1) if done.returncode == 0 and made else ""
+
+
 def fast_forward(to: str, cwd: str = ".") -> bool:
     """Move the checkout (and its branch) forward to `to`; False when that is not a fast-forward or the checkout
     has uncommitted tracked changes.  jj: the bookmark moves; an empty `@` starts afresh on `to`, a working-copy
     change with content is rebased onto `to` (no clean tree needed, no stash)."""
     if kind(cwd) == "git":
         return git(cwd, "merge", "-q", "--ff-only", to).returncode == 0
+    _jj(cwd, "git", "import", "--quiet", check=False)  # a plain `git fetch` moved refs jj has not seen yet
     target = rev(to, cwd)
     if target and is_ancestor(target, "HEAD", cwd):
         return True  # already there, as `git merge --ff-only`

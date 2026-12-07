@@ -313,6 +313,14 @@ class QueueRepo:
         if branch != "master":
             git(self.main, "push", "-q", "-f", "origin", branch)
             git(self.main, "checkout", "-q", "master")
+            self.fetch_runner()
+
+    def fetch_runner(self):
+        """The runner's checkouts are clones of their own: they see a push once they fetch, as the runner's own
+        fetches would have it by then."""
+        for path in (getattr(self, "worktree", ""), getattr(getattr(self, "fast_steps", None), "worktree", "")):
+            if path and os.path.isdir(path):
+                git(path, "fetch", "-q", "origin")
 
     def add(self, lane, tests="", *flags):
         out = io.StringIO()
@@ -323,7 +331,9 @@ class QueueRepo:
     def run_queue(self, once=False):
         args = type("Args", (), {"once": once, "idle": 0, "forever": False})()
         with contextlib.redirect_stdout(io.StringIO()):
-            return qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None, fast_steps=self.fast_steps)
+            code = qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None, fast_steps=self.fast_steps)
+        git(self.main, "fetch", "-q", "--prune", "origin")  # the runner's checkouts are clones of their own
+        return code
 
     def fixer(self, *removed, merge=None, touch=None):
         """A fixer: on a branch from origin/integ, merges `merge` (keeping its side), removes files or adds the file
@@ -356,6 +366,7 @@ class QueueRepo:
         return git(self.main, "ls-tree", "-r", "--name-only", "origin/master").split()
 
     def master_text(self, name):
+        git(self.main, "fetch", "-q", "origin")
         return git(self.main, "show", f"origin/master:{name}")
 
     def events(self):
@@ -1484,6 +1495,17 @@ class SpotResumeTest(unittest.TestCase):
             with batch.heavy_scope():  # a batch's heavy stage defers it
                 self.assertTrue(precheck.preempt())
             self.assertFalse(precheck.preempt())  # the batch ended: prechecks resume
+
+    def test_a_prechecks_smoke_probe_does_not_preempt_it(self):
+        """Regression (2026-12-07): a precheck's smoke re-run on master (a probe) set HEAVY and dropped the precheck."""
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):
+            precheck = qr.Steps(top)
+            precheck.heavy = False
+            seen = []
+            with mock.patch.object(precheck, "ensure_dev_charmc", return_value=(True, "")), \
+                    mock.patch.object(precheck, "sh", side_effect=lambda *a, **k: (seen.append(qr.HEAVY.is_set()), (True, ""))[1]):
+                precheck.smoke(["std-link"])
+            self.assertEqual(seen, [False])
 
     def test_a_batch_that_aborts_in_its_heavy_stage_leaves_no_heavy_state(self):
         with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": top}):

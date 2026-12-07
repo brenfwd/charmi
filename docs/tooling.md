@@ -745,10 +745,18 @@ is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
 - **Conflicts** never abort in jj: a conflicted merge or rebase is kept and `vcs conflicts [REVSET]` lists it, to be
   resolved in place (`jj new <change>`, fix, `jj squash`).  git mode keeps git's behaviour: the merge or rebase is
   aborted and reported.
-- **Exception until the jj cut-over:** the scratch worktrees a tool owns (the queue runner's, master-ci's, seed_step's,
-  publish_o2's) stay git worktrees in both modes (`git-worktree-add`), so the runner's resets, merges and reverts are
-  unchanged.  At the cut-over (the main checkout moves to jj) the runner keeps a conflicting lane in the train as a
-  conflicted merge (`vcs.merge` + `vcs.conflicts`) and emits a resolve task instead of CONFLICT and a hold for its
-  author (TODO in `merge_train`).
+- **The queue runner (jj since 2026-12-07):** its checkouts (charmi-queue, -fast, -precheck) are colocated jj
+  clones of their own (`vcs.runner_clone`: no shared op log with the agents' workspaces; untracked build output is
+  never snapshotted; watchman serves `jj st` without background snapshots, which would race the runner's git
+  commands).  A batch is one `jj new BATCH LANE` merge change per lane (`merge_queue.merge_lanes`), so master-ci's
+  first-parent bisect still names a lane; generated files are settled on the merge change (goldens, VS Code
+  snapshots and decision drafts take the batch's side and are regenerated, ratchet and style baselines go through
+  `merge_drivers`, `docs/decisions.md`/`docs/backlog.md` are a union).  A lane that still conflicts with the trunk
+  leaves the batch and is held with a **resolve task**: its conflicted merge is a change in the main jj repo
+  (`vcs.resolve_task`), named in the hold (`jj new CHANGE`, resolve, `jj squash`, `jj bookmark set LANE -r CHANGE`,
+  `jj git push -b LANE`).  A clash with another lane of the batch only defers it.  A master that moved is merged in
+  as one more merge change; master itself is pushed with `git push HEAD:master`, which a server refuses unless it is
+  a fast-forward (`jj git push` would force a moved bookmark).  master-ci, seed_step and publish_o2 keep git
+  worktrees for their read-only checkouts of master.
 
 Tests: `tests/unit/test_vcs.py` runs every operation in a temp git repo and a temp colocated jj repo.

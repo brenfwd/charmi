@@ -227,6 +227,26 @@ class Cases:
         with open(os.path.join(self.main, "a.txt"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "edited\n")  # the working-copy change came along
 
+    def test_fast_forward_to_a_commit_only_git_fetched(self) -> None:
+        # 2026-12-07: the runner's after_landing fetched with plain git and jj did not know the new master yet
+        other = os.path.join(self.tmp, "pusher")
+        self.sh(self.tmp, "git", "clone", "-q", self.remote, other)
+        write(other, "new.txt", "n\n")
+        self.sh(other, "git", "add", "-A")
+        self.sh(other, "git", "commit", "-qm", "new")
+        self.sh(other, "git", "push", "-q", "origin", f"HEAD:{self.trunk}")
+        self.sh(self.main, "git", "fetch", "-q", "origin")
+        self.assertTrue(vcs.fast_forward(f"origin/{self.trunk}", self.main))
+        self.assertTrue(os.path.exists(os.path.join(self.main, "new.txt")))
+
+    def test_head_follows_a_plain_git_reset(self) -> None:
+        # 2026-12-07: the runner resets its colocated checkout with git; head() must not report jj's stale @
+        tip = vcs.head(self.lane())
+        self.sh(self.main, "git", "reset", "-q", "--hard", tip)
+        self.assertEqual(vcs.head(self.main), tip)
+        self.sh(self.main, "git", "reset", "-q", "--hard", self.base)
+        self.assertEqual(vcs.head(self.main), self.base)
+
     def test_fast_forward(self) -> None:
         path = self.lane()
         tip = vcs.head(path)
