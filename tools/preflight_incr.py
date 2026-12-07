@@ -1,0 +1,85 @@
+"""Incremental preflight: the fmt and seed checks look only at the files a lane changed.
+
+A wave's merged tree is new every time, so "a compiler proven to be this tree's" meant a `./x dev` rebuild (minutes)
+and a whole-tree fmt before every wave (2026-12-07: fmt 236 s, seed 53 s).  Instead:
+
+* fmt: when no changed file is in `charmc/` or `bootstrap/` or a `charmi.toml`, the trunk's compiler (master-ci's
+  `charmc-O2/latest`, whose sha is compared with the tree's `charmc/`) formats exactly like this tree's, and the
+  unchanged files were formatted on the trunk.  Only the changed `.charmi` files are checked.
+* seed: the changed `std/` files are checked one by one with the seed's stage 1 (unchanged ones passed before); a `charmc/` change or a bulk one (`MAX_SEED_ENTRIES`) checks `charmc/src/main.charmi` as before.
+* Both skip a file whose content hash passed before: results live in `$XDG_CACHE_HOME/charmi-preflight/`, outside the clones, so every runner clone and workspace shares them.
+* master-ci's full fmt stage and the gate's builds still check everything."""
+
+import hashlib
+import os
+
+import vcs
+
+MAX_SEED_ENTRIES = 12
+FORMATTER_INPUTS = ("charmc/", "bootstrap/")  # a change here can change what the formatter says about every file
+
+
+def cache_dir() -> str:
+    return os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "charmi-preflight")
+
+
+def digest(root: str, rel: str) -> str:
+    with open(os.path.join(root, rel), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+class PassedFiles:
+    """Content hashes of files that passed check `kind` under `salt` (the compiler's identity): a marker file each."""
+
+    def __init__(self, kind: str, salt: str, root: str):
+        key = hashlib.sha256(salt.encode()).hexdigest()[:16]
+        self.dir, self.root = os.path.join(cache_dir(), kind, key), root
+
+    def passed(self, rel: str) -> bool:
+        return os.path.exists(os.path.join(self.dir, digest(self.root, rel)))
+
+    def record(self, rels: list[str]) -> None:
+        os.makedirs(self.dir, exist_ok=True)
+        for rel in rels:
+            open(os.path.join(self.dir, digest(self.root, rel)), "w").close()
+
+    def unchecked(self, rels: list[str]) -> list[str]:
+        return [r for r in rels if not self.passed(r)]
+
+
+def trunk_compiler(root: str) -> tuple[str, str]:
+    """`(charmc, sha)` of master-ci's latest -O2 build when this tree's `charmc/` and `bootstrap/` equal that
+    commit's (so it formats like this tree's own compiler would), else `("", "")`."""
+    latest = os.path.join(os.path.expanduser("~"), ".cache", "charmi-ci", "charmc-O2", "latest")
+    cc = os.path.join(latest, "charmc")
+    if not os.access(cc, os.X_OK):
+        return "", ""
+    sha = os.path.basename(os.path.realpath(latest))
+    same = vcs.git(root, "diff", "--quiet", sha, "--", "charmc", "bootstrap")
+    return (cc, sha) if same.returncode == 0 else ("", "")
+
+
+def fmt_incremental(changed: list[str], trees: tuple[str, ...], root: str) -> tuple[str, str, list[str]] | None:
+    """`(charmc, salt, files)` to check, or None when the whole-tree check with this tree's compiler is needed."""
+    if any(p.startswith(FORMATTER_INPUTS) or os.path.basename(p) == "charmi.toml" for p in changed):
+        return None
+    cc, sha = trunk_compiler(root)
+    if not cc:
+        return None
+    files = [p for p in changed if p.endswith(".charmi") and p.startswith(tuple(t + "/" for t in trees))
+             and os.path.isfile(os.path.join(root, p))]
+    return cc, sha, files
+
+
+SEED_MAIN = "charmc/src/main.charmi"
+
+
+def seed_entries(changed: list[str], root: str) -> list[str]:
+    """What the seed's stage 1 must check: each changed `std/` source alone (its import closure is small), and
+    `charmc/src/main.charmi` (the whole compiler, ~1 min) when `charmc/` changed or `std/` changed in bulk."""
+    def exists(p: str) -> bool:
+        return p.endswith(".charmi") and os.path.isfile(os.path.join(root, p))
+    std = [p for p in changed if p.startswith("std/") and exists(p)]
+    bulk = len(std) > MAX_SEED_ENTRIES
+    whole = bulk or any(p.startswith("charmc/") for p in changed)
+    return ([SEED_MAIN] if whole else []) + ([] if bulk else std)
