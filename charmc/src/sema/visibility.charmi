@@ -120,6 +120,16 @@ fn lookup_into(ck: &mut Checker, name: []u8, span: ?Span, cands: &mut List(SymId
     Ok(Some(resolve.ERROR_SYM))
 }
 
+fn lookup_in_macro_mod(ck: &mut Checker, ms: ?ModId, name: []u8, span: ?Span) Abort!?SymId {
+    let saved = ck.v.in_test
+    ck.v.in_test = in_test_context(ck)
+    let prev = enter(ck, ms)
+    let r = lookup_name(ck, name, span, 0)
+    leave(ck, prev)
+    ck.v.in_test = saved
+    r
+}
+
 /// A name a macro's `quote` made in hygiene context `hyg`.
 @recursive(max_depth = 4096)
 pub fn lookup_hygienic(ck: &mut Checker, name: []u8, span: ?Span, hyg: u32) Abort!?SymId {
@@ -149,14 +159,7 @@ pub fn lookup_hygienic(ck: &mut Checker, name: []u8, span: ?Span, hyg: u32) Abor
     }
     let caller = ck.v.scope
     if ms is None or ms == Some(caller) { return lookup_name(ck, name, span, 0) }
-    let caller_in_test = in_test_context(ck)
-    let saved_in_test = ck.v.in_test
-    ck.v.in_test = caller_in_test
-    let prev = enter(ck, ms)
-    let r = lookup_name(ck, name, span, 0)
-    leave(ck, prev)
-    ck.v.in_test = saved_in_test
-    let sym = r? ?? {
+    let sym = lookup_in_macro_mod(ck, ms, name, span)? ?? {
         if ck.res.lookup(caller, name) is Some(own) and ck.res.sym(own) is Some(x) and x.generated {
             return Ok(Some(own))
         }
@@ -171,40 +174,45 @@ pub fn lookup_hygienic(ck: &mut Checker, name: []u8, span: ?Span, hyg: u32) Abor
         None => true,
     }
     if span is Some(sp) and not special and not visible(ck, sym) {
-        if is_test_only_sym(ck, sym) {
-            report_test_only_sym(ck, sym, None, sp)?
-            return Ok(Some(sym))
-        }
-        let pkg = match ck.res.sym(sym) {
-            Some(x) => x.pub_package,
-            None => false,
-        }
-        let mpath = match ms {
-            Some(mm) => match ck.res.module(mm) {
-                Some(m) => m.module_path,
-                None => diagnostics.EMPTY,
-            },
-            None => diagnostics.EMPTY,
-        }
-        say(ck, "`")?
-        say(ck, name)?
-        say(ck, if pkg { "` is private to its package `" } else { "` is private to its module `" })?
-        say_text(ck, mpath)?
-        say(ck, "`")?
-        let msg = take(ck)?
-        let lab = txt(ck, "named by the macro's code")?
-        say(
-            ck,
-            "the code a macro generates has the rights of code written where it is called: make `",
-        )?
-        say(ck, name)?
-        say(ck, "` `pub` in `")?
-        say_text(ck, mpath)?
-        say(ck, "` (spec 6.4; decisions D-185)")?
-        let help = take(ck)?
-        let _ = report_once_full(ck, "N0101", msg, sp, lab, &NO_LABELS, Some(help))?
+        report_macro_hidden_sym(ck, sym, name, ms, sp)?
     }
     Ok(Some(sym))
+}
+
+fn report_macro_hidden_sym(
+    ck: &mut Checker,
+    sym: SymId,
+    name: []u8,
+    ms: ?ModId,
+    sp: Span,
+) Abort!void {
+    if is_test_only_sym(ck, sym) { return report_test_only_sym(ck, sym, None, sp) }
+    let pkg = match ck.res.sym(sym) {
+        Some(x) => x.pub_package,
+        None => false,
+    }
+    let mpath = match ms {
+        Some(mm) => match ck.res.module(mm) {
+            Some(m) => m.module_path,
+            None => diagnostics.EMPTY,
+        },
+        None => diagnostics.EMPTY,
+    }
+    say(ck, "`")?
+    say(ck, name)?
+    say(ck, if pkg { "` is private to its package `" } else { "` is private to its module `" })?
+    say_text(ck, mpath)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    let lab = txt(ck, "named by the macro's code")?
+    say(ck, "the code a macro generates has the rights of code written where it is called: make `")?
+    say(ck, name)?
+    say(ck, "` `pub` in `")?
+    say_text(ck, mpath)?
+    say(ck, "` (spec 6.4; decisions D-185)")?
+    let help = take(ck)?
+    let _ = report_once_full(ck, "N0101", msg, sp, lab, &NO_LABELS, Some(help))?
+    Ok()
 }
 
 /// N0204: `name` is supplied by two on-demand imports.
@@ -367,6 +375,59 @@ pub fn report_private_field(ck: &mut Checker, st: TypeId, idx: u32, span: Span) 
     report_private_field_use(ck, st, idx, span, false)
 }
 
+fn report_pkg_private_field(
+    ck: &mut Checker,
+    st: TypeId,
+    f: types.StructField,
+    module: ModId,
+    span: Span,
+    sec: []Label,
+    writes: bool,
+) Abort!void {
+    let pl = package_label(ck, module)?
+    say(ck, "field `")?
+    say_ts_text(ck, f.name)?
+    say(ck, "` of `")?
+    say_ty(ck, st)?
+    say(ck, "` is visible only in package `")?
+    say_text(ck, pl)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    say(ck, if writes { "declare it `pub mut " } else { "declare it `pub " })?
+    say_ts_text(ck, f.name)?
+    say(ck, ": ...` in ")?
+    say_path(ck, module)?
+    say(
+        ck,
+        if writes {
+            " to change it from other packages (decisions D-104, D-1690)"
+        } else {
+            " to use it from other packages (decisions D-104)"
+        },
+    )?
+    let help = take(ck)?
+    let label = txt(ck, "package-private field")?
+    error_full(ck, "N0102", msg, Some(span), label, sec, &expr.NO_NOTES, Some(help))
+}
+
+fn field_decl_label(ck: &mut Checker, f: types.StructField, buf: &mut [1]Label) Abort!bool {
+    let fs = span_of(ck, f.span) ?? return Ok(false)
+    say(ck, "`")?
+    say_ts_text(ck, f.name)?
+    say(ck, "` declared here")?
+    buf[0] = Label { span: fs, message: take(ck)? }
+    Ok(true)
+}
+
+fn enum_def_label(ck: &mut Checker, et: TypeId, esp: ?ids.SpanId, buf: &mut [1]Label) Abort!bool {
+    let s = span_of(ck, esp) ?? return Ok(false)
+    say(ck, "`")?
+    say_ty(ck, et)?
+    say(ck, "` defined here")?
+    buf[0] = Label { span: s, message: take(ck)? }
+    Ok(true)
+}
+
 /// N0102 for field `idx` of `st` used at `span`; `writes`: the use assigns it or borrows it `&mut`, so the help says
 /// `pub mut` (a plain `pub` field is read-only outside its module).
 pub fn report_private_field_use(
@@ -382,14 +443,7 @@ pub fn report_private_field_use(
     }
     // path: "its module" or `the module's path`
     var sec_buf: [_]Label = [Label { span: span, message: diagnostics_empty() }]
-    var n_sec: usize = 0
-    if span_of(ck, f.span) is Some(fs) {
-        say(ck, "`")?
-        say_ts_text(ck, f.name)?
-        say(ck, "` declared here")?
-        sec_buf[0] = Label { span: fs, message: take(ck)? }
-        n_sec = 1
-    }
+    let n_sec: usize = if field_decl_label(ck, f, &mut sec_buf)? { 1 } else { 0 }
     if f.pub_test {
         return test_visibility.report_test_only_field(
             ck,
@@ -402,39 +456,7 @@ pub fn report_private_field_use(
         )
     }
     if f.pub_package and omod is Some(module) {
-        let pl = package_label(ck, module)?
-        say(ck, "field `")?
-        say_ts_text(ck, f.name)?
-        say(ck, "` of `")?
-        say_ty(ck, st)?
-        say(ck, "` is visible only in package `")?
-        say_text(ck, pl)?
-        say(ck, "`")?
-        let msg = take(ck)?
-        say(ck, if writes { "declare it `pub mut " } else { "declare it `pub " })?
-        say_ts_text(ck, f.name)?
-        say(ck, ": ...` in ")?
-        say_path(ck, module)?
-        say(
-            ck,
-            if writes {
-                " to change it from other packages (decisions D-104, D-1690)"
-            } else {
-                " to use it from other packages (decisions D-104)"
-            },
-        )?
-        let help = take(ck)?
-        let label = txt(ck, "package-private field")?
-        return error_full(
-            ck,
-            "N0102",
-            msg,
-            Some(span),
-            label,
-            sec_buf[0..n_sec],
-            &expr.NO_NOTES,
-            Some(help),
-        )
+        return report_pkg_private_field(ck, st, f, module, span, sec_buf[0..n_sec], writes)
     }
     say(ck, "field `")?
     say_ts_text(ck, f.name)?
@@ -787,14 +809,7 @@ pub fn check_variant_visible(ck: &mut Checker, et: TypeId, name: []u8, span: Spa
         None => return Err(Abort.Internal),
     }
     var sec_buf: [_]Label = [Label { span: span, message: diagnostics_empty() }]
-    var n_sec: usize = 0
-    if span_of(ck, esp) is Some(s) {
-        say(ck, "`")?
-        say_ty(ck, et)?
-        say(ck, "` defined here")?
-        sec_buf[0] = Label { span: s, message: take(ck)? }
-        n_sec = 1
-    }
+    let n_sec: usize = if enum_def_label(ck, et, esp, &mut sec_buf)? { 1 } else { 0 }
     if test_ex {
         return test_visibility.report_test_only_enum_shorthand(
             ck,
