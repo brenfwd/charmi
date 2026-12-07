@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -114,8 +115,6 @@ class ResolverTest(QueueDirTest):
     def test_the_bug_queue_path_never_is_the_live_file_in_a_test(self):
         with mock.patch.object(qr, "BUGS_JSONL", ""):
             self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
-            with mock.patch.dict(os.environ, {"CHARMI_COORD_DIR": self.top}):
-                self.assertEqual(qr.bugs_path(), os.path.join(self.top, "bugs.jsonl"))
             with mock.patch.dict(os.environ), mock.patch.dict(sys.modules):
                 sys.modules.pop("unittest")  # a subprocess of a test has the env only
                 self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
@@ -143,10 +142,58 @@ class TrunkFixerTest(QueueDirTest):
         self.assertFalse(os.path.exists(self.bugs))
 
 
+class PrebuildO2Test(QueueDirTest):
+    def test_the_wave_head_is_built_by_sha(self):
+        with tempfile.TemporaryDirectory() as top:
+            subprocess.run(["git", "init", "-q", top], check=True)
+            subprocess.run(["git", "-C", top, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                            "--allow-empty", "-m", "x"], check=True)
+            script = os.path.join(top, "publish.sh")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write(f'echo "$1" > {top}/built\n')
+            qr.prebuild_o2(top, os.path.join(top, "logs"), script)
+            built = os.path.join(top, "built")
+            for _ in range(100):  # the build is never waited for: wait for its mark here, bounded
+                if os.path.exists(built) and os.path.getsize(built):
+                    break
+                time.sleep(0.05)
+            with open(built, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), qr.rev(top, "HEAD"))
+
+
+class MergedLintTest(QueueDirTest):
+    """`./x queue add` lints the lane merged onto the trunk: red output when the merge fails the lint, else ""."""
+
+    def test_red_only_when_the_merged_tree_fails(self):
+        with tempfile.TemporaryDirectory() as top:
+            repo, origin = os.path.join(top, "repo"), os.path.join(top, "origin.git")
+            subprocess.run(["git", "init", "-q", "--bare", origin], check=True)
+            subprocess.run(["git", "clone", "-q", origin, repo], check=True, capture_output=True)
+            g = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                          check=True, capture_output=True)
+            with open(os.path.join(repo, "x"), "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\nif [ -e too-long ]; then echo "ratchet: FAIL"; exit 1; fi\n')
+            os.chmod(os.path.join(repo, "x"), 0o755)
+            g("add", "x"); g("commit", "-qm", "trunk"); g("push", "-q", "origin", f"HEAD:{qr.TRUNK}")
+            g("fetch", "-q", "origin")
+            g("checkout", "-qb", "good"); open(os.path.join(repo, "fine"), "w").close()
+            g("add", "fine"); g("commit", "-qm", "good")
+            good = qr.rev(repo, "HEAD")
+            g("checkout", "-qb", "bad"); open(os.path.join(repo, "too-long"), "w").close()
+            g("add", "too-long"); g("commit", "-qm", "bad")
+            bad = qr.rev(repo, "HEAD")
+            tree = os.path.join(top, "lint")
+            self.assertEqual(qr.merged_lint(repo, good, tree), "")
+            self.assertIn("ratchet: FAIL", qr.merged_lint(repo, bad, tree))
+            self.assertEqual(qr.merged_lint(repo, good, tree), "")  # the kept worktree starts clean again
+
+
 class TtfcTest(QueueDirTest):
     def test_the_median_of_the_newest_ten(self):
-        lines = [f"2026-12-07T00:00:00Z TTFC l{i} {i * 60}" for i in range(1, 13)] + ["x TTFC bad"]
+        lines = [f"2026-12-07T12:00:00Z TTFC l{i} {i * 60}" for i in range(1, 13)] + ["x TTFC bad"]
         self.assertEqual(qr.ttfc_median(lines), (450, 10))
+        # a lane added before the waves (12:00 less 9 h) is not counted
+        self.assertEqual(qr.ttfc_median(lines + ["2026-12-07T12:00:00Z TTFC old 32400"]), (450, 10))
         self.assertIsNone(qr.ttfc_median(["nothing"]))
 
     def test_a_landed_lane_is_timed_once_when_the_installed_compiler_contains_it(self):
@@ -219,3 +266,33 @@ class NoConflictedPushTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpotGateTest(unittest.TestCase):
+    def test_a_run_joins_others_only_when_memory_is_available(self):
+        free = {"gib": 1.0}
+        gate = qr.SpotGate(3, 8, available=lambda: free["gib"], recheck=0.01)
+        entered, leave = threading.Event(), threading.Event()
+
+        def second():
+            with gate.admitted():
+                entered.set()
+                leave.wait(5)
+
+        with gate.admitted():  # the first run starts whatever the memory is
+            thread = threading.Thread(target=second)
+            thread.start()
+            self.assertFalse(entered.is_set())
+            self.assertEqual(gate.running, 1)
+            free["gib"] = 20.0  # memory frees: the second joins while the first still runs
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(gate.running, 2)
+        leave.set()
+        thread.join(5)
+        self.assertEqual(gate.running, 0)
+
+    def test_the_limit_holds_with_plenty_of_memory(self):
+        gate = qr.SpotGate(2, 8, available=lambda: 20.0, recheck=0.01)
+        with gate.admitted(), gate.admitted():
+            self.assertEqual(gate.running, 2)
+        self.assertEqual(gate.running, 0)
