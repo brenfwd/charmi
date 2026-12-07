@@ -251,6 +251,24 @@ class Cases:
         self.assertFalse(os.path.exists(lock))
         self.assertIn("seen.txt", self.sh(self.main, "jj", "diff", "--name-only", "--ignore-working-copy"))
 
+    def test_snapshot_clears_a_stale_packed_refs_lock_and_owners_lock(self) -> None:
+        # 2026-12-07: an empty packed-refs.lock kept reappearing in the main checkout and broke every jj op
+        if self.MODE == "git":
+            return
+        gd = vcs.git_dir(self.main)
+        locks = [os.path.join(gd, "packed-refs.lock"), os.path.join(gd, vcs.OWNERS_FILE + ".lock")]
+        for lock in locks:
+            open(lock, "w").close()
+            os.utime(lock, (0, 0))
+        running, vcs._git_or_jj_running = vcs._git_or_jj_running, lambda: True
+        self.addCleanup(setattr, vcs, "_git_or_jj_running", running)
+        vcs._clear_stale_locks(self.main)
+        self.assertTrue(os.path.exists(locks[0]))  # a live git may hold it
+        self.assertFalse(os.path.exists(locks[1]))
+        vcs._git_or_jj_running = lambda: False
+        vcs.snapshot(self.main)
+        self.assertFalse(os.path.exists(locks[0]))
+
     def test_snapshot_fails_loudly_on_a_lock_it_may_not_remove(self) -> None:
         if self.MODE == "git":
             return
@@ -383,6 +401,19 @@ class Cases:
         self.assertEqual(vcs.workspace_owner(path, self.main), "")
         vcs.workspace_add(path, "owned", self.trunk, "agent-b", self.main)
         self.assertEqual(vcs.workspace_owner(path, self.main), "agent-b")
+
+    def test_workspace_add_cli_takes_a_jj_revset_base(self) -> None:
+        # 2026-12-07: `vcs.py workspace-add PATH BRANCH master@origin` failed with "a value is required for --revision"
+        path = os.path.join(self.tmp, "cli-ws")
+        base = f"{self.trunk}@origin" if self.MODE == "jj" else f"origin/{self.trunk}"
+        done = subprocess.run(["python3", VCS_PY, "-C", self.main, "workspace-add", path, "cli-ws", base, "--owner", "agent-a"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(vcs.rev("cli-ws", self.main), vcs.rev(f"origin/{self.trunk}", self.main))
+        bad = subprocess.run(["python3", VCS_PY, "-C", self.main, "workspace-add", os.path.join(self.tmp, "x"), "x", "nope@nowhere"],
+                             capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("names no commit" if self.MODE == "jj" else "invalid reference", bad.stdout + bad.stderr)
 
     def test_a_dead_pid_owner_does_not_block(self) -> None:
         path = os.path.join(self.tmp, "owned")

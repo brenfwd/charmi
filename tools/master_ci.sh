@@ -89,8 +89,25 @@ O=$T/master-ci
 IR=${CHARMI_IRHASH_DIR:-$HOME/.cache/charmi-ci/irhash}
 STEPS=${CHARMI_BISECT_STEPS:-8}
 mkdir -p "$O" "$IR" || exit 2
-exec 8>"$O/run.lock"
-flock -n 8 || { echo "master-ci: a run is in progress ($(cat "$O/running" 2>/dev/null))"; exit 0; }
+# One run at a time: run.lock is flocked on fd 8 and run.pid names the run holding it.  A child of a killed run (a
+# service restart) can keep fd 8 open and the lock held for ever (2026-12-07: 1.5 h of "a run is in progress"):
+# when run.pid's process is gone, the lock file is replaced, so that the orphan holds a lock nobody else takes.
+take_run_lock() {
+    exec 8>>"$O/run.lock"
+    if ! flock -n 8; then
+        owner=$(cat "$O/run.pid" 2>/dev/null)
+        if [ -z "$owner" ] || kill -0 "$owner" 2>/dev/null; then
+            echo "master-ci: a run is in progress ($(cat "$O/running" 2>/dev/null))"
+            return 1
+        fi
+        echo "master-ci: taking over the lock of a dead run (pid $owner, $(cat "$O/running" 2>/dev/null))"
+        rm -f "$O/run.lock"
+        exec 8>>"$O/run.lock"
+        flock -n 8 || { echo "master-ci: a run is in progress (it took the lock meanwhile)"; return 1; }
+    fi
+    echo $$ > "$O/run.pid"
+}
+take_run_lock || exit 0
 
 newest() {
     vcs -C "$R" fetch origin || return 1

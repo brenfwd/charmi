@@ -333,6 +333,19 @@ def workspace_path(name: str, cwd: str = ".") -> str:
     return f"{main}-ws-{name}" if kind(cwd) == "jj" else f"{main}-{name}"
 
 
+def _base_commit(base: str, main: str) -> str:
+    """The commit of a new jj workspace's `base`: a git ref (`origin/master`) or a jj revset (`master@origin`).
+    VcsError when neither names one (an empty `-r` once failed as "a value is required for --revision")."""
+    found = rev(base, main) if base else ""
+    if not found and base:
+        done = _jj(main, "log", "--no-graph", "-r", base, "-T", 'commit_id ++ "\\n"', check=False, read_only=True)
+        lines = done.stdout.split() if done.returncode == 0 else []
+        found = lines[0] if len(lines) == 1 else ""
+    if not found:
+        raise VcsError(f"base {base!r} names no commit")
+    return found
+
+
 def worktree_add(path: str, branch_name: str, base: str = "", cwd: str = ".", detach: bool = False,
                  intent: str = "") -> None:
     """A new checkout at `path` on `branch_name`, created off `base` when missing (`detach`: on `base` with no
@@ -347,9 +360,9 @@ def worktree_add(path: str, branch_name: str, base: str = "", cwd: str = ".", de
         else:
             git(main, "worktree", "add", "-q", "-b", branch_name, path, base, check=True)
         return
-    target = rev(base, main) if detach else branch_name
+    target = _base_commit(base, main) if detach else branch_name
     if not detach and not has_branch(branch_name, main):
-        _jj(main, "bookmark", "create", "--quiet", branch_name, "-r", rev(base, main), read_only=True)
+        _jj(main, "bookmark", "create", "--quiet", branch_name, "-r", _base_commit(base, main), read_only=True)
     _jj(main, "workspace", "add", "--quiet", "--name", os.path.basename(os.path.normpath(path)), "-r", target, path)
     if intent:
         check_message(intent)
@@ -475,6 +488,41 @@ def _index_locks(cwd: str) -> list[str]:
     return [p for p in found if os.path.exists(p)]
 
 
+def _git_or_jj_running() -> bool:
+    """Whether a git or jj process of this user is alive (its lock files may be in use)."""
+    for pid in filter(str.isdigit, os.listdir("/proc") if os.path.isdir("/proc") else []):
+        with contextlib.suppress(OSError):
+            with open(f"/proc/{pid}/comm", encoding="utf-8") as f:
+                if f.read().strip() in ("git", "jj") and os.stat(f"/proc/{pid}").st_uid == os.getuid():
+                    return True
+    return False
+
+
+def _clear_stale_locks(cwd: str) -> None:
+    """Remove the lock files a killed git or jj left behind (each one breaks every later jj op): the index.locks
+    older than STALE_LOCK_SECONDS; packed-refs.lock (2026-12-07: an empty one kept reappearing in the main
+    checkout) when also no git or jj process is alive; the owner registry's lock when no one flocks it."""
+    now = time.time()
+    def old(path: str) -> bool:
+        with contextlib.suppress(OSError):
+            return now - os.path.getmtime(path) > STALE_LOCK_SECONDS
+        return False
+    for lock in _index_locks(cwd):
+        if old(lock):
+            with contextlib.suppress(OSError):
+                os.remove(lock)
+    gd = git_dir(cwd)
+    packed = os.path.join(gd, "packed-refs.lock")
+    if old(packed) and not _git_or_jj_running():
+        with contextlib.suppress(OSError):
+            os.remove(packed)
+    owners = os.path.join(gd, OWNERS_FILE + ".lock")
+    if old(owners):
+        with contextlib.suppress(OSError), open(owners, "a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # OSError while an _owners() holds it
+            os.remove(owners)
+
+
 def snapshot(cwd: str = ".") -> None:
     """Snapshot the jj working copy at `cwd` for sure.  A watchman background snapshot (watchman 4.9, jj 0.47
     colocated) can leave a stale git index.lock; `jj st` then prints "Error: Failed to reset Git HEAD state" and
@@ -484,11 +532,7 @@ def snapshot(cwd: str = ".") -> None:
         return
     out = ""
     for attempt in range(SNAPSHOT_TRIES):
-        now = time.time()
-        for lock in _index_locks(cwd):
-            with contextlib.suppress(OSError):
-                if now - os.path.getmtime(lock) > STALE_LOCK_SECONDS:
-                    os.remove(lock)
+        _clear_stale_locks(cwd)
         done = _jj(cwd, "status", check=False)
         out = done.stdout + done.stderr
         if done.returncode == 0 and "Error" not in out:

@@ -604,6 +604,19 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertIn(" PRIORITY fix join the train", self.events())
         self.assertIn("fix.txt", git(self.worktree, "ls-tree", "--name-only", "origin/integ"))
 
+    def test_a_priority_lane_that_cannot_join_does_not_restart_the_batch(self):
+        # 2026-12-07: ts-emit-rows was deferred on every join, and each join restarted trunk-green-1's stages forever
+        self.set_evict(True)
+        self.commit("a", "same.txt", "a")
+        self.add("a")
+        train = qr.in_train() or qr.pending()
+        qr.start_train(self.worktree, train, self.steps)
+        self.commit("fix", "same.txt", "fix")
+        self.add("fix", "", "--priority")
+        self.assertFalse(qr.join_priority(self.worktree, train))
+        self.assertEqual([e.lane for e in train], ["a"])
+        self.assertIn(" INFRA PRIORITY fix did not merge into the train", self.events())
+
     def test_a_red_train_evicts_the_lane_that_turns_it_red_and_lands_the_rest(self):
         self.set_evict(True)
         for lane, name in (("a", "a.txt"), ("b", "gate-bad"), ("c", "c.txt")):

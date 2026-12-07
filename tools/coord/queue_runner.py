@@ -2474,9 +2474,18 @@ def join_priority(worktree: str, train: list[Entry]) -> bool:
     joining = [e for e in joining if e.move("train")]
     if not joining:
         return False
+    # A lane queued since the train's last fetch is an unknown revision in this worktree until fetched
+    # (2026-12-07: ts-emit-rows was deferred as "unknown revision" on every try).
+    fetch_or_log(worktree, *(f"+refs/heads/{e.lane}:refs/remotes/{e.ref}" for e in joining))
     train.extend(joining)
     log(f"PRIORITY {' '.join(e.lane for e in joining)} join the train: the trunk is red and they may fix it")
     merge_train(worktree, train, keep_fixes_of=rev(worktree, f"origin/{INTEG}"))
+    # A lane that did not merge left the train again (set_aside_conflict).  When none joined, the batch goes on:
+    # True restarted its stages, and the deferred lane joined and left again on every run, forever (2026-12-07,
+    # trunk-green-1: a 45 s preflight cycle for 1.5 h, never landing).
+    if not any(e in train for e in joining):
+        log(f"INFRA PRIORITY {' '.join(e.lane for e in joining)} did not merge into the train: it goes on without them")
+        return False
     return True
 
 
