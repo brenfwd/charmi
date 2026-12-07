@@ -19,7 +19,14 @@ doc.deinit()                                                       // after the 
   `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
   `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
   `items()`, `entries()`.  A `JsonRef` borrows its
-  `Document`: `doc.deinit()` while one is used later is `L0104`.
+  `Document` (or `StaticDocument`): `doc.deinit()` while one is used later is `L0104`.
+* **Comptime static documents.** `json.parse_static(@embed_file("data.json"))` parses at compile time into a
+  non-linear `StaticDocument` whose `nodes()` and `bytes()` live in `.rodata` (no run-time allocation or `deinit`,
+  same `root()` / `JsonRef` / `json.decode` API; `write.stringify_static(&doc, &mut w)` and
+  `err.explain_static(&doc, w)`). Inside a `comptime` block, `doc.leak()` turns a parsed `Document` into a
+  `StaticDocument`, `StaticDocument.from_parts(nodes, bytes)` wraps pre-parsed slices, `Document.from_static(s)` wraps
+  a `StaticDocument` as a zero-allocation `Document` (`deinit()` is a no-op), and `Document.from_parts(alloc, nodes, bytes)`
+  copies slices onto `alloc`. Invalid JSON in `parse_static` is `C0005` with the line and column.
 * **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
   `line_col(text)`); `{}` prints `unexpected byte at byte 13`.  A `DecodeError` prints with `{}` too, and

@@ -28,6 +28,9 @@ pub const ServerPatch = struct {
     @json.field("maxPlayers") pub max_players: ?u32,
 }
 
+// Parse embedded or constant JSON at compile time into `.rodata` (no run-time parsing or allocation).
+const DEFAULT_CFG: json.StaticDocument = json.parse_static("{\"port\":25565}")
+
 // Writing has `WriteError.NestingTooDeep` and parsing has `ParseError.TooDeep`, different errors
 // with different payloads: name them in an enum and let `?` lift each one.
 const AppError = enum {
@@ -66,7 +69,8 @@ fn run(env: &Env) AppError!void {
     // Parse a document and read it by reference.
     defer let doc = json.parse(alloc, lw.bytes())?
     let port = doc.root().path("port")?  // `None` becomes `AppError.Missing`; "a.b[0]" walks nested values
-    out.println("port: {}", port.as_u64() ?? 0)?
+    let def_port = DEFAULT_CFG.root().path("port")?
+    out.println("port: {} (default {})", port.as_u64() ?? 0, def_port.as_u64() ?? 0)?
 
     // Decode it back into a struct.
     match json.decode(Server, alloc, doc.root()) {
@@ -105,7 +109,7 @@ fn run(env: &Env) AppError!void {
 ```console
 $ charmi run 32-json.charmi
 {"name":"lobby","port":25565,"maxPlayers":20}
-port: 25565
+port: 25565 (default 25565)
 decoded: lobby 25565 20 None
 patch: port Some(None), max_players None
 strict: error.UnknownField(std.json.NodeId { .. })
@@ -117,6 +121,8 @@ strict: error.UnknownField(std.json.NodeId { .. })
 - `json.decode` builds owned values, so strings are `String`, and the decoded struct is freed with `deinit`.
 - `doc.root().get("port")` returns `?JsonRef`; `as_u64`, `as_str`, `at(i)`, `items()` and `entries()` read it.
   A `JsonRef` borrows the document.
+- `json.parse_static(text)` parses JSON at compile time into a read-only `StaticDocument` in `.rodata` with no
+  run-time allocation or `deinit`, sharing the same `JsonRef` and `json.decode` API.
 - Every failure is a value with the byte offset; parsing is strict RFC 8259.
 - A `??T` field keeps a merge patch's three states apart: key absent `None`, `null` `Some(None)`, a value
   `Some(Some(v))`; `std.db.orm` binds it into `SET col = $p.col ?? col`.

@@ -1,0 +1,113 @@
+// Differential test for comptime native `std.json.parse_into` acceleration:
+// static bytes (native), local `[N]u8` (native-gathered), and `[N]u8` inside
+// a struct (interpreted) must agree on every node, byte and ParseError.
+import std.heap
+import std.io
+import std.json
+
+fn local_copy(comptime N: usize, s: []u8) [N]u8 {
+    var buf: [N]u8 = [0u8] ** N
+    for i in 0..s.len { if i < N { buf[i] = s[i] } }
+    buf
+}
+
+fn Boxed(comptime N: usize) type {
+    struct {
+        pub pad: u8,
+        pub data: [N]u8,
+    }
+}
+
+fn boxed_copy(comptime N: usize, s: []u8) Boxed(N) { Boxed(N) { pad: 0, data: local_copy(N, s) } }
+
+fn doc_digest(doc: &json.Document) u64 {
+    let (ns, bs) = doc.parts()
+    var h: u64 = ns.len as u64 *% 1000003 +% bs.len as u64
+    for n in ns {
+        h = h *% 1315423911 ^ ((n.kind as u64) +% 1)
+        h = h *% 31 +%
+            (n.start as u64) *% 7 +%
+            (n.end as u64) *% 13 +%
+            (n.count as u64) *% 17 +%
+            (n.next as u64)
+    }
+    for b in bs {
+        h = h *% 33 ^ (b as u64)
+    }
+    h
+}
+
+fn err_code(e: json.ParseError) u64 {
+    let off = e.offset() ?? 999999
+    let tag: u64 = match e {
+        .UnexpectedEnd(_) => 1,
+        .UnexpectedByte(_) => 2,
+        .InvalidNumber(_) => 3,
+        .InvalidEscape(_) => 4,
+        .InvalidUtf8(_) => 5,
+        .LoneSurrogate(_) => 6,
+        .ControlChar(_) => 7,
+        .TooDeep(_) => 8,
+        .TooManyNodes(_) => 9,
+        .TrailingData(_) => 10,
+        .OutOfMemory => 11,
+    }
+    tag *% 1000000 +% (off as u64)
+}
+
+fn parse_sig(s: []u8, opts: json.ParseOptions) u64 {
+    match json.parse_with(heap.page(), s, opts) {
+        Ok(d) => {
+            let dig = doc_digest(&d)
+            d.deinit()
+            dig
+        },
+        Err(e) => err_code(e),
+    }
+}
+
+fn same_parse(comptime N: usize, s: []u8, opts: json.ParseOptions) bool {
+    let buf = local_copy(N, s)
+    let boxed = boxed_copy(N, s)
+    let a = parse_sig(s, opts)
+    let b = parse_sig(&buf, opts)
+    let c = parse_sig(&boxed.data, opts)
+    a == b and a == c
+}
+
+const VALID_COMPLEX: []u8 =
+    "{\"a\":[1,-0,3.5e-2,true,false,null],\"s\":\"hi\\n\\t\\\"\\\\\\/\\u0041\\ud83d\\ude00\",\"empty\":[],\"obj\":{}}"
+
+comptime {
+    let def = json.ParseOptions.default()
+    if not same_parse(4, "null", def) { @compile_error("diff null") }
+    if not same_parse(2, "{}", def) { @compile_error("diff empty obj") }
+    if not same_parse(2, "[]", def) { @compile_error("diff empty arr") }
+    if not same_parse(VALID_COMPLEX.len, VALID_COMPLEX, def) { @compile_error("diff complex") }
+    // Errors: every ParseError variant.
+    if not same_parse(0, "", def) { @compile_error("diff UnexpectedEnd") }
+    if not same_parse(1, "]", def) { @compile_error("diff UnexpectedByte") }
+    if not same_parse(2, "01", def) { @compile_error("diff InvalidNumber") }
+    if not same_parse(4, "\"\\q\"", def) { @compile_error("diff InvalidEscape") }
+    if not same_parse(3, x"22 ff 22", def) { @compile_error("diff InvalidUtf8") }
+    if not same_parse(8, "\"\\ud800\"", def) { @compile_error("diff LoneSurrogate") }
+    if not same_parse(3, "\"\x01\"", def) { @compile_error("diff ControlChar") }
+    if not same_parse(5, "[[1]]", json.ParseOptions { max_depth: 1, max_nodes: 100 }) {
+        @compile_error("diff TooDeep")
+    }
+    if not same_parse(5, "[1,2]", json.ParseOptions { max_depth: 16, max_nodes: 2 }) {
+        @compile_error("diff TooManyNodes")
+    }
+    if not same_parse(3, "1 2", def) { @compile_error("diff TrailingData") }
+}
+
+const RUNTIME_SIG: u64 = comptime parse_sig(VALID_COMPLEX, json.ParseOptions.default())
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let rt = parse_sig(VALID_COMPLEX, json.ParseOptions.default())
+    io.println(&mut env.stdout(), "same={}", rt == RUNTIME_SIG)
+}
+
+// expect-output:
+// same=true

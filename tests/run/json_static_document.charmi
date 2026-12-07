@@ -1,0 +1,114 @@
+// `StaticDocument`: a JSON document parsed at compile time into `.rodata`,
+// usable at run time with no allocation and the same `JsonRef` / decode /
+// stringify API as `Document`.
+import std.heap
+import std.io
+import std.json
+import std.json.write
+import std.mem
+import std.mem.AllocError
+import std.str.String
+
+const RAW: []u8 = "{\"a\":[1,2,\"hi\\u0021\"],\"b\":true,\"nested\":{\"k\":-42}}"
+
+const DOC: json.StaticDocument = json.parse_static(RAW)
+
+const DOC_METHOD: json.StaticDocument = json.StaticDocument.parse("[10, 20, 30]")
+
+const DOC_LEAK: json.StaticDocument = comptime {
+    match json.parse(heap.page(), "{\"x\":7,\"y\":[true,false,null]}") {
+        Ok(d) => d.leak(),
+        Err(_) => @compile_error("parse failed"),
+    }
+}
+
+const PARTS_DOC: json.StaticDocument = json.StaticDocument.from_parts(DOC.nodes(), DOC.bytes())
+
+const EmptyErr = enum {
+    @from(AllocError) Oom,
+    @from(json.DecodeError) Decode,
+    @from(json.WriteError) Write,
+    @from(io.IoError) Io,
+}
+
+const Nested = struct {
+    pub k: i64,
+}
+
+const Sample = struct {
+    pub b: bool,
+    pub nested: Nested,
+}
+
+fn read_nested_from_const() ?i64 {
+    // Static pseudo-loan: a JsonRef from a module `const` can even be used anywhere.
+    let v = DOC.root().path("nested.k")?
+    v.as_i64()
+}
+
+fn check_doc(alloc: mem.Allocator) EmptyErr!bool {
+    let hi = (DOC.root().path("a[2]") ?? return Ok(false)).as_bytes() ?? ""
+    let b = (DOC.root().get("b") ?? return Ok(false)).as_bool() ?? false
+    let k = read_nested_from_const() ?? 0
+    let m1 = (DOC_METHOD.root().at(1) ?? return Ok(false)).as_i64() ?? 0
+    let lx = (DOC_LEAK.root().get("x") ?? return Ok(false)).as_i64() ?? 0
+    let pn = (PARTS_DOC.root().path("a[0]") ?? return Ok(false)).as_i64() ?? 0
+
+    let dec = json.decode(Sample, alloc, DOC.root())?
+
+    // `write.stringify_static` and `write.stringify_ref` on StaticDocument.
+    var lw = write.ListWriter.init(alloc)
+    defer lw.into_list().deinit()
+    var w = json.Writer.init(&mut lw, json.Pretty.compact())
+    write.stringify_static(&DOC_METHOD, &mut w)?
+    w.finish()?
+
+    // `Document.from_static` wraps a StaticDocument with zero allocations; `deinit` is a no-op.
+    let wrapped = json.Document.from_static(DOC)
+    let w_cnt = wrapped.node_count()
+    wrapped.deinit()
+
+    // `Document.from_parts` copies slices into an owned runtime Document (Tuff repro shape).
+    let (ns, bs) = DOC.parts()
+    let owned = json.Document.from_parts(alloc, ns, bs)?
+    let o_cnt = owned.node_count()
+    owned.deinit()
+
+    // `DecodeError.explain_static` writes the failing path.
+    var err_buf = String.init(alloc)
+    defer err_buf.deinit()
+    let bad = json.decode(Nested, alloc, DOC.root())
+    var explained = false
+    if bad is Err(e) {
+        e.explain_static(&DOC, &mut err_buf)?
+        explained = err_buf.as_str() == ".: an object lacks a field the type requires"
+    }
+
+    Ok(
+        DOC.node_count() == 12 and
+            hi == "hi!" and
+            b and
+            dec.b and
+            dec.nested.k == -42 and
+            k == -42 and
+            m1 == 20 and
+            lx == 7 and
+            pn == 1 and
+            lw.bytes() == "[10,20,30]" and
+            w_cnt == 12 and
+            o_cnt == 12 and
+            explained,
+    )
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let ok = match check_doc(env.allocator()) {
+        Ok(v) => v,
+        Err(_) => false,
+    }
+    io.println(&mut env.stdout(), "ok={}", ok)
+}
+
+// expect-output:
+// ok=true
