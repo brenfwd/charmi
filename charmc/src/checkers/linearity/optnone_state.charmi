@@ -1,0 +1,508 @@
+// optnone_state: place keys and per-block state for flow-sensitive `known-None` analysis.
+
+import diagnostics.Abort
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Function
+import middle.cir.Inst
+import sema.types.Ty
+import sema.types.Types
+import sema.types_kind.is_linear
+import sema.types_preds.is_option
+import std.collections.List
+import std.mem.Allocator
+import support.ids.TypeId
+
+pub const MAX_KEY_STEPS: usize = 32
+pub const MAX_KEYS: usize = 1024
+pub const MAX_EXPAND_ELEMS: u64 = 64
+
+/// One projection step in a canonical place key.
+pub const Step = enum {
+    Deref,
+    Field(u32),
+    ConstIdx(u32),
+    DynIdx(u32),
+    Slice,
+    AllElem,
+}
+
+pub fn step_eq(a: Step, b: Step) bool {
+    match (a, b) {
+        (Step.Deref, Step.Deref) => true,
+        (Step.Field(x), Step.Field(y)) => x == y,
+        (Step.ConstIdx(x), Step.ConstIdx(y)) => x == y,
+        (Step.DynIdx(x), Step.DynIdx(y)) => x == y,
+        (Step.Slice, Step.Slice) => true,
+        (Step.AllElem, Step.AllElem) => true,
+        _ => false,
+    }
+}
+
+/// An interned canonical place key (`root` local + slice of `KeyPool.steps`).
+pub const KeyEntry = struct {
+    pub root: u32,
+    pub start: u32,
+    pub len: u32,
+}
+
+/// Intern table for canonical place keys within one function.
+pub const KeyPool = linear struct {
+    entries: List(KeyEntry),
+    steps: List(Step),
+
+    pub fn init(alloc: Allocator) KeyPool {
+        KeyPool { entries: List(KeyEntry).init(alloc), steps: List(Step).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let KeyPool { entries, steps } = self
+        entries.deinit()
+        steps.deinit()
+    }
+
+    pub fn entry(self: &Self, id: u32) ?KeyEntry {
+        match self.entries.get(id as usize) {
+            Some(e) => Some(*e),
+            None => None,
+        }
+    }
+
+    pub fn key_steps(self: &Self, e: KeyEntry) []Step {
+        let a = e.start as usize
+        self.steps.as_slice().slice(a, a +% (e.len as usize)) ?? &[]
+    }
+
+    /// If `key` begins with `prefix`, returns the remaining tail steps of `key`.
+    pub fn strip_prefix(self: &Self, key: u32, prefix: u32) ?[]Step {
+        let ke = self.entry(key) ?? return None
+        let pe = self.entry(prefix) ?? return None
+        if ke.root != pe.root or ke.len < pe.len { return None }
+        let ks = self.key_steps(ke)
+        let ps = self.key_steps(pe)
+        for i in 0..ps.len {
+            let a = *(ks.get(i) ?? return None)
+            let b = *(ps.get(i) ?? return None)
+            if not step_eq(a, b) { return None }
+        }
+        ks.slice(ps.len, ks.len)
+    }
+
+    pub fn intern(self: &mut Self, root: u32, st: []Step) Abort!?u32 {
+        if st.len > MAX_KEY_STEPS { return Ok(None) }
+        for i in 0..self.entries.len() {
+            let e = *self.entries.get(i)?
+            if e.root != root or (e.len as usize) != st.len { continue }
+            let es = self.key_steps(e)
+            var same = true
+            for j in 0..st.len {
+                if not step_eq(*es.get(j)?, *st.get(j)?) {
+                    same = false
+                    break
+                }
+            }
+            if same { return Ok(Some(u32.try_from(i)?)) }
+        }
+        if self.entries.len() >= MAX_KEYS { return Ok(None) }
+        let start = u32.try_from(self.steps.len())?
+        self.steps.extend_from_slice(st)?
+        let id = u32.try_from(self.entries.len())?
+        self.entries.push(KeyEntry { root: root, start: start, len: u32.try_from(st.len)? })?
+        Ok(Some(id))
+    }
+
+    pub fn extend_step(self: &mut Self, base: u32, extra: Step) Abort!?u32 {
+        let tail: [_]Step = [extra]
+        self.append_steps(base, &tail)
+    }
+
+    pub fn append_steps(self: &mut Self, base: u32, tail: []Step) Abort!?u32 {
+        let e = self.entry(base) ?? return Ok(None)
+        let total = (e.len as usize) +% tail.len
+        if total > MAX_KEY_STEPS { return Ok(None) }
+        var buf: [32]Step = [Step.Deref] ** 32
+        let es = self.key_steps(e)
+        for i in 0..es.len {
+            if i < 32 { buf[i] = *es.get(i)? }
+        }
+        for i in 0..tail.len {
+            let pos = es.len +% i
+            if pos < 32 { buf[pos] = *tail.get(i)? }
+        }
+        self.intern(e.root, buf.slice(0, total) ?? &[])
+    }
+}
+
+/// Alias tracked for a local variable (temp copies, borrows, `IndexRef`, and slice accessors).
+pub const Alias = enum {
+    CopyLocal(u32),
+    Ref(u32),
+    SliceOf(u32),
+    ConstInt(u64),
+}
+
+pub fn alias_eq(a: Alias, b: Alias) bool {
+    match (a, b) {
+        (Alias.CopyLocal(x), Alias.CopyLocal(y)) => x == y,
+        (Alias.Ref(x), Alias.Ref(y)) => x == y,
+        (Alias.SliceOf(x), Alias.SliceOf(y)) => x == y,
+        (Alias.ConstInt(x), Alias.ConstInt(y)) => x == y,
+        _ => false,
+    }
+}
+
+pub const BoolFact = struct {
+    pub key: u32,
+    pub none_when_true: bool,
+}
+
+pub fn Entry(comptime V: type) type {
+    return struct {
+        pub local: u32,
+        pub mut val: V,
+    }
+}
+
+fn map_get(comptime V: type, list: &List(Entry(V)), local: u32) ?V {
+    for e in list.as_slice() {
+        if e.local == local { return Some(e.val) }
+        if e.local > local { return None }
+    }
+    None
+}
+
+fn map_set(comptime V: type, list: &mut List(Entry(V)), local: u32, val: V) Abort!void {
+    var pos: usize = 0
+    while pos < list.len() {
+        let cur = *list.get(pos)?
+        if cur.local == local {
+            if list.get_mut(pos) is Some(slot) { slot.val = val }
+            return Ok()
+        }
+        if cur.local > local { break }
+        pos +%= 1
+    }
+    list.push(Entry(V) { local: local, val: val })?
+    var i = list.len() -% 1
+    while i > pos {
+        let prev = *list.get(i -% 1)?
+        if list.get_mut(i) is Some(slot) { *slot = prev }
+        i -%= 1
+    }
+    if list.get_mut(pos) is Some(slot) { *slot = Entry(V) { local: local, val: val } }
+    Ok()
+}
+
+/// Per-program-point `known-None` abstract state.
+pub const OptState = linear struct {
+    pub const DISPOSABLE: bool = true
+    pub mut known_none: List(u32),
+    pub mut aliases: List(Entry(Alias)),
+    pub mut disc_of: List(Entry(u32)),
+    pub mut const_bool: List(Entry(bool)),
+    pub mut bool_facts: List(Entry(BoolFact)),
+
+    pub fn init(alloc: Allocator) OptState {
+        OptState {
+            known_none: List(u32).init(alloc),
+            aliases: List(Entry(Alias)).init(alloc),
+            disc_of: List(Entry(u32)).init(alloc),
+            const_bool: List(Entry(bool)).init(alloc),
+            bool_facts: List(Entry(BoolFact)).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let OptState { known_none, aliases, disc_of, const_bool, bool_facts } = self
+        known_none.deinit()
+        aliases.deinit()
+        disc_of.deinit()
+        const_bool.deinit()
+        bool_facts.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.known_none.clear()
+        self.aliases.clear()
+        self.disc_of.clear()
+        self.const_bool.clear()
+        self.bool_facts.clear()
+    }
+
+    pub fn copy_from(self: &mut Self, src: &OptState) Abort!void {
+        self.clear()
+        self.known_none.extend_from_slice(src.known_none.as_slice())?
+        self.aliases.extend_from_slice(src.aliases.as_slice())?
+        self.disc_of.extend_from_slice(src.disc_of.as_slice())?
+        self.const_bool.extend_from_slice(src.const_bool.as_slice())?
+        self.bool_facts.extend_from_slice(src.bool_facts.as_slice())?
+        Ok()
+    }
+
+    pub fn equals(self: &Self, other: &OptState) bool {
+        if self.known_none.len() != other.known_none.len() or
+            self.aliases.len() != other.aliases.len() or
+            self.disc_of.len() != other.disc_of.len() or
+            self.const_bool.len() != other.const_bool.len() or
+            self.bool_facts.len() != other.bool_facts.len() {
+            return false
+        }
+        for i in 0..self.known_none.len() {
+            let a = *(self.known_none.get(i) ?? return false)
+            let b = *(other.known_none.get(i) ?? return false)
+            if a != b { return false }
+        }
+        for i in 0..self.aliases.len() {
+            let a = *(self.aliases.get(i) ?? return false)
+            let b = *(other.aliases.get(i) ?? return false)
+            if a.local != b.local or not alias_eq(a.val, b.val) { return false }
+        }
+        for i in 0..self.disc_of.len() {
+            let a = *(self.disc_of.get(i) ?? return false)
+            let b = *(other.disc_of.get(i) ?? return false)
+            if a.local != b.local or a.val != b.val { return false }
+        }
+        for i in 0..self.const_bool.len() {
+            let a = *(self.const_bool.get(i) ?? return false)
+            let b = *(other.const_bool.get(i) ?? return false)
+            if a.local != b.local or a.val != b.val { return false }
+        }
+        for i in 0..self.bool_facts.len() {
+            let a = *(self.bool_facts.get(i) ?? return false)
+            let b = *(other.bool_facts.get(i) ?? return false)
+            if a.local != b.local or
+                a.val.key != b.val.key or
+                a.val.none_when_true != b.val.none_when_true {
+                return false
+            }
+        }
+        true
+    }
+
+    pub fn has_key(self: &Self, key: u32) bool {
+        for x in self.known_none.as_slice() { if x == key { return true } }
+        false
+    }
+
+    pub fn add_key(self: &mut Self, key: u32) Abort!void {
+        var pos: usize = 0
+        while pos < self.known_none.len() {
+            let cur = *self.known_none.get(pos)?
+            if cur == key { return Ok() }
+            if cur > key { break }
+            pos +%= 1
+        }
+        self.known_none.push(key)?
+        var i = self.known_none.len() -% 1
+        while i > pos {
+            let prev = *self.known_none.get(i -% 1)?
+            if self.known_none.get_mut(i) is Some(slot) { *slot = prev }
+            i -%= 1
+        }
+        if self.known_none.get_mut(pos) is Some(slot) { *slot = key }
+        Ok()
+    }
+
+    pub fn get_alias(self: &Self, local: u32) ?Alias { map_get(Alias, &self.aliases, local) }
+    pub fn set_alias(self: &mut Self, local: u32, a: Alias) Abort!void {
+        map_set(Alias, &mut self.aliases, local, a)
+    }
+    pub fn get_disc(self: &Self, local: u32) ?u32 { map_get(u32, &self.disc_of, local) }
+    pub fn set_disc(self: &mut Self, local: u32, k: u32) Abort!void {
+        map_set(u32, &mut self.disc_of, local, k)
+    }
+    pub fn get_const_bool(self: &Self, local: u32) ?bool { map_get(bool, &self.const_bool, local) }
+    pub fn set_const_bool(self: &mut Self, local: u32, v: bool) Abort!void {
+        map_set(bool, &mut self.const_bool, local, v)
+    }
+    pub fn get_bool_fact(self: &Self, local: u32) ?BoolFact {
+        map_get(BoolFact, &self.bool_facts, local)
+    }
+    pub fn set_bool_fact(self: &mut Self, local: u32, bf: BoolFact) Abort!void {
+        map_set(BoolFact, &mut self.bool_facts, local, bf)
+    }
+}
+
+/// Per-function `known-None` analysis state (inert when `enabled == false`).
+pub const OptNone = linear struct {
+    pub enabled: bool,
+    pub alloc: Allocator,
+    pub mut pool: KeyPool,
+    pub mut blocks: List(OptState),
+    pub mut has: List(bool),
+    pub mut work: OptState,
+
+    pub fn init(alloc: Allocator, c: &Cir, ts: &mut Types, f: &Function, nb: u32) Abort!OptNone {
+        let on = has_opt_linear_assign(c, ts, f)?
+        errdefer var blocks = List(OptState).init(alloc)
+        errdefer var has = List(bool).init(alloc)
+        if on {
+            blocks.reserve(nb as usize)?
+            has.reserve(nb as usize)?
+            for _ in 0..nb {
+                blocks.push(OptState.init(alloc))?
+                has.push(false)?
+            }
+        }
+        Ok(OptNone {
+            enabled: on,
+            alloc: alloc,
+            pool: KeyPool.init(alloc),
+            blocks: blocks,
+            has: has,
+            work: OptState.init(alloc),
+        })
+    }
+
+    pub fn deinit(self: Self) void {
+        let OptNone { enabled: _, alloc: _, pool, blocks, has, work } = self
+        pool.deinit()
+        blocks.deinit()
+        has.deinit()
+        work.deinit()
+    }
+
+    pub fn store_block(self: &mut Self, b: cir.BlockId) Abort!bool {
+        if not self.enabled { return Ok(false) }
+        let bi = b as usize
+        let had = *(self.has.get(bi) ?? return Ok(false))
+        if had {
+            if self.blocks.get(bi) is Some(cur) and cur.equals(&self.work) {
+                return Ok(false)
+            }
+        }
+        if self.blocks.get_mut(bi) is Some(slot) {
+            slot.copy_from(&self.work)?
+        }
+        if self.has.get_mut(bi) is Some(h) { *h = true }
+        Ok(true)
+    }
+}
+
+/// Fast pre-scan: true iff `f` has any assignment targeting a `?Linear` place (or aggregate holding one).
+fn has_opt_linear_assign(c: &Cir, ts: &mut Types, f: &Function) Abort!bool {
+    for bid in cir.block_ids(f) {
+        let bb = c.block(f, bid) ?? continue
+        for inst in c.inst_list(bb) {
+            if inst is Inst.Assign(a) {
+                let ty = c.place_type(ts, f, a.dest)?
+                if is_linear(ts, ty)? and contains_linear_option(ts, ty, 0)? {
+                    return Ok(true)
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+@recursive(max_depth = 16)
+fn contains_linear_option(ts: &mut Types, t: TypeId, depth: u32) Abort!bool {
+    if depth >= 16 { return Ok(false) }
+    if is_option(ts, t) and is_linear(ts, t)? { return Ok(true) }
+    match ts.kind(t) {
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(false)
+            for i in 0..st.fields.len() {
+                let fty = match ts.struct_of(t) {
+                    Some(s2) => match s2.fields.get(i) {
+                        Some(fl) => fl.ty,
+                        None => return Ok(false),
+                    },
+                    None => return Ok(false),
+                }
+                if contains_linear_option(ts, fty, depth +% 1)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Tuple(e) => {
+            for i in 0..e.len {
+                let et = ts.elem(e, i)
+                if contains_linear_option(ts, et, depth +% 1)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Array(a) => contains_linear_option(ts, a.elem, depth +% 1),
+        _ => Ok(false),
+    }
+}
+
+// -- key relations ------------------------------------------------------------
+
+/// Whether `key` mentions `local` as its root or as any `DynIdx(local)` step.
+pub fn key_mentions_local(pool: &KeyPool, key: u32, local: u32) bool {
+    let e = pool.entry(key) ?? return true
+    if e.root == local { return true }
+    for st in pool.key_steps(e) {
+        if st is Step.DynIdx(idx) and idx == local { return true }
+    }
+    false
+}
+
+/// Whether two canonical place keys may denote overlapping memory.
+pub fn keys_overlap(pool: &KeyPool, a: u32, b: u32) bool {
+    if a == b { return true }
+    let ea = pool.entry(a) ?? return true
+    let eb = pool.entry(b) ?? return true
+    if ea.root != eb.root { return false }
+    let sa = pool.key_steps(ea)
+    let sb = pool.key_steps(eb)
+    let n = if sa.len < sb.len { sa.len } else { sb.len }
+    for i in 0..n {
+        let xa = *(sa.get(i) ?? return true)
+        let xb = *(sb.get(i) ?? return true)
+        if step_eq(xa, xb) { continue }
+        match (xa, xb) {
+            (Step.Field(_), Step.Field(_)) => return false,
+            (Step.ConstIdx(_), Step.ConstIdx(_)) => return false,
+            (Step.DynIdx(_), Step.ConstIdx(_)) => return true,
+            (Step.ConstIdx(_), Step.DynIdx(_)) => return true,
+            (Step.DynIdx(_), Step.DynIdx(_)) => return true,
+            (Step.AllElem, Step.ConstIdx(_)) => return true,
+            (Step.ConstIdx(_), Step.AllElem) => return true,
+            (Step.AllElem, Step.DynIdx(_)) => return true,
+            (Step.DynIdx(_), Step.AllElem) => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether `pattern` (which may contain `AllElem` wildcards) matches `target`.
+pub fn pattern_matches(pool: &KeyPool, pattern: u32, target: u32) bool {
+    if pattern == target { return true }
+    let ep = pool.entry(pattern) ?? return false
+    let et = pool.entry(target) ?? return false
+    if ep.root != et.root or ep.len != et.len { return false }
+    let sp = pool.key_steps(ep)
+    let st = pool.key_steps(et)
+    for i in 0..sp.len {
+        let xp = *(sp.get(i) ?? return false)
+        let xt = *(st.get(i) ?? return false)
+        if step_eq(xp, xt) { continue }
+        match (xp, xt) {
+            (Step.AllElem, Step.ConstIdx(_)) => {},
+            (Step.AllElem, Step.DynIdx(_)) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// True if `key` is proven `None` in `state` (directly or via an `AllElem` wildcard).
+pub fn key_is_known_none(pool: &KeyPool, state: &OptState, key: u32) bool {
+    for k in state.known_none.as_slice() {
+        if pattern_matches(pool, k, key) { return true }
+    }
+    false
+}
+
+/// True if `key` starts with `Step.Deref` on a non-param local (an unaliased local ref).
+pub fn is_unaliased_local_deref(c: &Cir, f: &Function, pool: &KeyPool, key: u32) bool {
+    let e = pool.entry(key) ?? return true
+    if e.len == 0 { return false }
+    let st = pool.key_steps(e)
+    if not (*(st.get(0) ?? return false) is Step.Deref) { return false }
+    let lid = cir.LocalId.try_from(e.root) ?? return true
+    let loc = c.local(f, lid) ?? return true
+    not (loc.kind is cir.LocalKind.Param)
+}

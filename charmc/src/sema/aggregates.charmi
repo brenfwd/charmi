@@ -506,6 +506,57 @@ pub fn const_usize(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, what: 
 }
 
 /// `[x] ** N` (spec 9.5): `N` copies of an array of copyable elements.
+fn all_trivially_repeatable(
+    hir_arena: &Hir,
+    ts: &mut Types,
+    run: hir.ExprRun,
+    depth: u32,
+) Abort!bool {
+    for id in hir_arena.exprs_of(run) {
+        if not is_trivially_repeatable(hir_arena, ts, id, depth)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+/// Whether an HIR expression holds no linear value or `&mut` reference at run time
+/// and can therefore be duplicated by array repetition (`[None] ** N`, `[Slot { item: None }] ** N`).
+@recursive(max_depth = 64)
+fn is_trivially_repeatable(hir_arena: &Hir, ts: &mut Types, h: HId, depth: u32) Abort!bool {
+    if depth >= 64 { return Ok(false) }
+    let ex = match hir_arena.expr(h) {
+        Some(v) => *v,
+        None => return Ok(false),
+    }
+    if is_err(ex.ty) or trycoalesce.is_copyable(ts, ex.ty) { return Ok(true) }
+    let next = depth +% 1
+    match ex.kind {
+        HExprKind.MakeEnum(me) => {
+            let e = ts.enum_of(ex.ty) ?? return Ok(false)
+            if e.declared_linear { return Ok(false) }
+            match me.payload {
+                None => Ok(true),
+                Some(p) => is_trivially_repeatable(hir_arena, ts, p, next),
+            }
+        },
+        HExprKind.StructLit(sl) => {
+            if sl.union_member >= 0 { return Ok(false) }
+            let st = ts.struct_of(ex.ty) ?? return Ok(false)
+            if st.declared_linear { return Ok(false) }
+            all_trivially_repeatable(hir_arena, ts, sl.fields, next)
+        },
+        HExprKind.TupleLit(tl) => all_trivially_repeatable(hir_arena, ts, tl.elems, next),
+        HExprKind.ArrayLit(al) => all_trivially_repeatable(hir_arena, ts, al.elems, next),
+        HExprKind.ArrayRepeat(ar) => is_trivially_repeatable(hir_arena, ts, ar.base, next),
+        HExprKind.Coerce(co) => is_trivially_repeatable(hir_arena, ts, co.expr, next),
+        _ => Ok(false),
+    }
+}
+
+fn can_repeat_element(ck: &mut Checker, elem: TypeId, base: HId) Abort!bool {
+    if trycoalesce.is_copyable(&mut ck.ts, elem) { return Ok(true) }
+    is_trivially_repeatable(&ck.hir, &mut ck.ts, base, 0)
+}
+
 pub fn check_repeat(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -546,14 +597,14 @@ pub fn check_repeat(
         casts.err(ck, "T0006", m, op_span, "not an array", help)?
         return expr.err_expr(&mut ck.hir, sp)
     }
-    if not trycoalesce.is_copyable(&mut ck.ts, elem) {
+    if not can_repeat_element(ck, elem, base)? {
         say(ck, "array repetition copies its element, but `")?
         say_ty(ck, elem)?
         say(ck, "` cannot be copied")?
         let m = take(ck)
         let help = casts.txt(
             ck,
-            "repeat only free, copyable values; write each linear element out",
+            "repeat only free, copyable values or empty values like `None`; write each linear element out",
         )?
         casts.err(ck, "T0001", m, op_span, "element is not copyable", help)?
         return expr.err_expr(&mut ck.hir, sp)

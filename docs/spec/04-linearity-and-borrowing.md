@@ -8,7 +8,7 @@ The compiler never inserts destruction. A linear value must, on every control-fl
 2. Returning it, or yielding it as a block's or `break`'s value.
 3. Moving it into a struct, enum, array, tuple, or closure capture (the containing value then carries the obligation).
 4. Destructuring it with a `let` or `match` pattern (or an `if e is PAT` / `while e is PAT` test or a `let PAT = e else` that binds) that binds or consumes every linear field. Destructuring a linear type is only allowed **inside the module that defines it** (or where it is `pub destructure`). This is how destructors are written.
-5. Assigning it to a `var` place whose previous value has been consumed (moved-out).
+5. Assigning it to a `var` place whose previous value has been consumed (moved-out), or to a `?T` place (local, field, array/slice/`List` element, or behind `&mut`) whose value is proven to be `None` at the assignment (freshly initialized to `None` or `[None] ** N`, on the `None` branch of `is None` / `is_none()` / `is Some` / `is_some()` / `match`, or immediately after `mem.take` or `mem.replace(..., None)`). Overwriting a `?T` place that may hold `Some` remains `L0003`; for dynamic emptiness, `std.mem.fill(T, &mut slot, v)` returns `T!void` (storing `Some(v)` when empty and handing `v` back as `Err(v)` when occupied).
 
 ### 4.2 Errors
 
@@ -28,7 +28,7 @@ The compiler never inserts destruction. A linear value must, on every control-fl
 
 ### 4.3 Checking algorithm
 
-Run on the mid-level IR (section 8), after monomorphization. For each function, each linear local has an abstract state per program point: `Live`, `Moved`, `PartiallyMoved(fields)`, or `Uninit`. Forward dataflow over the CFG; join of differing states at a merge point is an error (`L0002`) unless one side is `never` (unreachable). At every `return` and at function end, all linear locals must be `Moved`/`Uninit` except the returned one. Fields: moving out of `s.f` leaves `s` `PartiallyMoved`; a partially moved struct may only be destructured or have the field re-assigned.
+Run on the mid-level IR (section 8), after monomorphization. For each function, each linear local has an abstract state per program point: `Live`, `Moved`, `PartiallyMoved(fields)`, or `Uninit`. Forward dataflow over the CFG; join of differing states at a merge point is an error (`L0002`) unless one side is `never` (unreachable). Alongside move states, flow analysis tracks canonical `?Linear` places known to hold `None` (intersected at joins, narrowed on `is None` / `is_none()` / `is Some` / `is_some()` branches, established by `None` / `[None] ** N` / `mem.take` / `mem.replace(..., None)`, and killed on mutations, index changes, or escaping `&mut` uses; never tracked through raw pointers). At every `return` and at function end, all linear locals must be `Moved`/`Uninit` except the returned one. Fields: moving out of `s.f` leaves `s` `PartiallyMoved`; a partially moved struct may only be destructured or have the field re-assigned.
 
 ### 4.4 Borrows
 
