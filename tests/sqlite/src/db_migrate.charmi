@@ -1021,7 +1021,8 @@ fn edited_shipped_step_detected(alloc: Allocator) !void {
     let _ = v1.run(&mut conn)?
     conn.exec("INSERT INTO documents (title, kind) VALUES ('Keep', 'scan')")?
 
-    // Editing a shipped step (even while appending a new step) is detected and rolled back.
+    // Editing a shipped step: `verify` fails with ChangedStep, while production `run` warns via
+    // `Report.changed_steps` (and `preview` logs a warning) and continues applying new steps.
     let edited = migrate.Plan {
         steps: &[
             Step.create_table("documents", DocV1),
@@ -1035,14 +1036,28 @@ fn edited_shipped_step_detected(alloc: Allocator) !void {
         ],
         objects: "",
     }
-    match edited.run(&mut conn) {
+    match edited.verify(&mut conn) {
         Err(migrate.MigrateError.ChangedStep(c)) => {
             testing.expect(c.version == 2)?
             testing.expect_eq([]u8, "rebuild", c.name.as_bytes())?
         },
-        _ => return Err(testing.fail("expected ChangedStep")),
+        _ => return Err(testing.fail("expected ChangedStep from verify")),
     }
-    testing.expect(version(&mut conn)? == 2)?
+    match migrate.verify(&mut conn, &edited) {
+        Err(migrate.MigrateError.ChangedStep(c)) => testing.expect(c.version == 2)?,
+        _ => return Err(testing.fail("expected ChangedStep from migrate.verify")),
+    }
+    defer var prev_log = edited.preview(&mut conn)?
+    testing.expect(
+        prev_log
+            .as_str()
+            .contains("-- warning: migration step 2 (rebuild) changed after it was applied\n"),
+    )?
+    let r_prod = edited.run(&mut conn)?
+    testing.expect(r_prod.from == 2 and r_prod.to == 3 and r_prod.changed_steps == 1)?
+    defer var prod_said = fmt("{}", &r_prod).to_string(alloc)?
+    testing.expect(prod_said.as_str().contains("warning: 1 shipped step changed"))?
+    testing.expect(version(&mut conn)? == 3)?
     defer var kind_kept = conn.scalar(
         String,
         "SELECT kind FROM documents WHERE title = 'Keep'",
@@ -1052,6 +1067,70 @@ fn edited_shipped_step_detected(alloc: Allocator) !void {
     Ok()
 }
 
-test "editing a shipped migration step is detected with ChangedStep" {
+test "editing a shipped migration step warns in run/preview and fails in verify" {
     edited_shipped_step_detected(heap.page())?
+}
+
+fn existing_db_without_fingerprints(alloc: Allocator) !void {
+    let plan = migrate.Plan {
+        steps: &[
+            Step.create_table("documents", DocV1),
+            Step.rebuild_with(
+                "documents",
+                orm.table_ddl(struct { pub documents: DocV2 }, "documents"),
+                "id, title, kind",
+                "SELECT id, title, 'scan' FROM documents_old",
+            ),
+            Step.add_field("documents", DocV3, "color_set"),
+        ],
+        objects: "",
+    }
+    // 1. Database created by old code before `_charmi_migrations` existed (user_version = 1).
+    defer var legacy = open(alloc)?
+    legacy.exec(orm.struct_table_sql("documents", DocV1))?
+    legacy.exec("INSERT INTO documents (title) VALUES ('Legacy')")?
+    legacy.exec("PRAGMA user_version = 1")?
+    let r1 = plan.run(&mut legacy)?
+    testing.expect(r1.from == 1 and r1.to == 3 and r1.changed_steps == 0)?
+    plan.verify(&mut legacy)?
+    testing.expect(legacy.scalar(i64, "SELECT count(*) FROM \"_charmi_migrations\"", &[])? == 3)?
+
+    // 2. Database whose `_charmi_migrations` table has rows with empty/NULL fingerprints (or no fingerprint col).
+    defer var empty_fp = open(alloc)?
+    empty_fp.exec(orm.struct_table_sql("documents", DocV1))?
+    empty_fp.exec(
+        "CREATE TABLE \"_charmi_migrations\" (version INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+    )?
+    empty_fp.exec("INSERT INTO \"_charmi_migrations\" (version, name) VALUES (1, 'create table')")?
+    empty_fp.exec("PRAGMA user_version = 1")?
+    let r2 = plan.run(&mut empty_fp)?
+    testing.expect(r2.from == 1 and r2.to == 3 and r2.changed_steps == 0)?
+    plan.verify(&mut empty_fp)?
+    testing.expect(
+        empty_fp.scalar(
+            i64,
+            "SELECT count(*) FROM \"_charmi_migrations\" WHERE length(fingerprint) = 32",
+            &[],
+        )? ==
+            3,
+    )?
+
+    // 3. Row with explicit NULL fingerprint in existing `_charmi_migrations` is backfilled silently too.
+    defer var null_fp = open(alloc)?
+    null_fp.exec(orm.struct_table_sql("documents", DocV1))?
+    null_fp.exec(
+        "CREATE TABLE \"_charmi_migrations\" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, fingerprint TEXT)",
+    )?
+    null_fp.exec(
+        "INSERT INTO \"_charmi_migrations\" (version, name, fingerprint) VALUES (1, 'create table', NULL)",
+    )?
+    null_fp.exec("PRAGMA user_version = 1")?
+    let r3 = plan.run(&mut null_fp)?
+    testing.expect(r3.from == 1 and r3.to == 3 and r3.changed_steps == 0)?
+    plan.verify(&mut null_fp)?
+    Ok()
+}
+
+test "existing databases without fingerprints are silently backfilled and never trigger ChangedStep" {
+    existing_db_without_fingerprints(heap.page())?
 }

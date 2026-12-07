@@ -14,8 +14,16 @@ const MIGRATIONS_TABLE_SQL =
     \\    fingerprint TEXT NOT NULL
     \\)
 
-/// Ensures `_charmi_migrations` exists.
-pub fn ensure_table(conn: &mut sqlite.Conn) db.Error!void { conn.exec(MIGRATIONS_TABLE_SQL) }
+/// Ensures `_charmi_migrations` exists and has a `fingerprint` column.
+pub fn ensure_table(conn: &mut sqlite.Conn) db.Error!void {
+    conn.exec(MIGRATIONS_TABLE_SQL)?
+    if not has_fingerprint_col(conn)? {
+        conn.exec(
+            "ALTER TABLE \"_charmi_migrations\" ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''",
+        )?
+    }
+    Ok()
+}
 
 /// Whether `_charmi_migrations` already exists in `conn`.
 pub fn has_table(conn: &mut sqlite.Conn) db.Error!bool {
@@ -29,28 +37,66 @@ pub fn has_table(conn: &mut sqlite.Conn) db.Error!bool {
     )
 }
 
-/// True when `_charmi_migrations` already has a row for `version` whose fingerprint differs from `fp`.
+fn has_fingerprint_col(conn: &mut sqlite.Conn) db.Error!bool {
+    Ok(
+        conn.scalar(
+            i64,
+            "SELECT count(*) FROM pragma_table_info('_charmi_migrations') WHERE name = 'fingerprint'",
+            &[],
+        )? >
+            0,
+    )
+}
+
+/// True when `_charmi_migrations` already has a non-empty fingerprint for `version` that differs from `fp`.
 pub fn is_changed(conn: &mut sqlite.Conn, version: i64, fp: []u8) db.Error!bool {
+    if not has_table(conn)? or not has_fingerprint_col(conn)? { return Ok(false) }
     defer var st = conn.statement(
         "SELECT fingerprint FROM \"_charmi_migrations\" WHERE version = ?1",
     )?
     db.bind_value(sqlite.Stmt, &mut st, 1, db.Value.Int(version))?
     if not st.step()? or st.is_null(0) { return Ok(false) }
+    let text = st.column_text(0)?
+    if text.len == 0 { return Ok(false) }
     defer var stored = String.init(conn.alloc)
-    if stored.push_bytes(st.column_text(0)?) is Err(_) { return Err(db.Error.OutOfMemory) }
+    if stored.push_bytes(text) is Err(_) { return Err(db.Error.OutOfMemory) }
     Ok(stored.as_bytes() != fp)
 }
 
-/// Inserts `(version, name, fp)` into `_charmi_migrations` if not already recorded.
-pub fn record(conn: &mut sqlite.Conn, version: i64, name: []u8, fp: []u8) db.Error!void {
-    defer var st = conn.statement(
-        "INSERT OR IGNORE INTO \"_charmi_migrations\" (version, name, fingerprint) VALUES (?1, ?2, ?3)",
-    )?
-    db.bind_value(sqlite.Stmt, &mut st, 1, db.Value.Int(version))?
-    db.bind_value(sqlite.Stmt, &mut st, 2, db.Value.Text(name))?
-    db.bind_value(sqlite.Stmt, &mut st, 3, db.Value.Text(fp))?
-    let _ = st.step()?
-    Ok()
+/// Records `(version, name, fp)` into `_charmi_migrations` if missing or empty; returns true if written.
+pub fn record(conn: &mut sqlite.Conn, version: i64, name: []u8, fp: []u8) db.Error!bool {
+    var exists = false
+    var empty_fp = false
+    {
+        defer var sel = conn.statement(
+            "SELECT fingerprint FROM \"_charmi_migrations\" WHERE version = ?1",
+        )?
+        db.bind_value(sqlite.Stmt, &mut sel, 1, db.Value.Int(version))?
+        if sel.step()? {
+            exists = true
+            empty_fp = sel.is_null(0) or sel.column_text(0)?.len == 0
+        }
+    }
+    if not exists {
+        defer var ins = conn.statement(
+            "INSERT INTO \"_charmi_migrations\" (version, name, fingerprint) VALUES (?1, ?2, ?3)",
+        )?
+        db.bind_value(sqlite.Stmt, &mut ins, 1, db.Value.Int(version))?
+        db.bind_value(sqlite.Stmt, &mut ins, 2, db.Value.Text(name))?
+        db.bind_value(sqlite.Stmt, &mut ins, 3, db.Value.Text(fp))?
+        let _ = ins.step()?
+        return Ok(true)
+    }
+    if empty_fp {
+        defer var upd = conn.statement(
+            "UPDATE \"_charmi_migrations\" SET fingerprint = ?2 WHERE version = ?1",
+        )?
+        db.bind_value(sqlite.Stmt, &mut upd, 1, db.Value.Int(version))?
+        db.bind_value(sqlite.Stmt, &mut upd, 2, db.Value.Text(fp))?
+        let _ = upd.step()?
+        return Ok(true)
+    }
+    Ok(false)
 }
 
 /// Incremental 128-bit fingerprint builder for one migration step.

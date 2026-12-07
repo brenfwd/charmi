@@ -275,9 +275,11 @@ pub fn bring_up_to_date(conn: &mut sqlite.Conn) migrate.MigrateError!migrate.Rep
 ```
 
 After, the loops and the mark are the library's, and the mark is set in the migration's transaction.  Applied steps
-are fingerprinted in `_charmi_migrations`, so editing a shipped step fails with `MigrateError.ChangedStep`: keep
-shipped steps immutable (freeze their DDL or pass a versioned struct such as `SchemaV1`, rather than a live
-`db.Schema` struct that later steps will modify):
+are fingerprinted in `_charmi_migrations` (existing databases without fingerprints are backfilled silently): in
+production `PLAN.run(conn)` warns via `Report.changed_steps` (and `preview` logs a warning) and continues, while
+`PLAN.verify(conn)` (also called by `check_upgrades`) fails with `MigrateError.ChangedStep` if an applied step was
+edited.  Keep shipped steps immutable (freeze their DDL or pass a versioned struct such as `SchemaV1`, rather than
+a live `db.Schema` struct that later steps will modify):
 
 ```charmi
 // schema.charmi
