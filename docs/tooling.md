@@ -747,7 +747,7 @@ is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
   aborted and reported.
 - **The queue runner (jj since 2026-12-07):** its checkouts (charmi-queue, -fast, -precheck) are colocated jj
   clones of their own (`vcs.runner_clone`: no shared op log with the agents' workspaces; untracked build output is
-  never snapshotted; watchman serves `jj st` without background snapshots, which would race the runner's git
+  never snapshotted; fsmonitor is off: background snapshots would race the runner's git
   commands).  A batch is one `jj new BATCH LANE` merge change per lane (`merge_queue.merge_lanes`), so master-ci's
   first-parent bisect still names a lane; generated files are settled on the merge change (goldens, VS Code
   snapshots and decision drafts take the batch's side and are regenerated, ratchet and style baselines go through

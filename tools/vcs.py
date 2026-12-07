@@ -25,11 +25,13 @@ Python: `import vcs` (tools/ on sys.path).  Shell: `. tools/coord/vcs.sh` for th
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 
 
 KINDS = ("git", "jj")
@@ -280,6 +282,7 @@ def push(branch_name: str, src: str | None = None, cwd: str = ".", remote: str =
     if kind(cwd) == "git":
         flags = ["-q", *(["-f"] if force else []), *(["-u"] if upstream else [])]
         return git(cwd, "push", *flags, remote, f"{src}:refs/heads/{branch_name}" if src else branch_name)
+    snapshot(cwd)  # the pushed change must hold every edit
     if src is not None:
         commit_id = rev(src, cwd)
         if not commit_id:
@@ -386,6 +389,42 @@ def _workspace_dir(name: str, cwd: str) -> str:
     raise VcsError(f"no jj workspace named {name}")
 
 
+STALE_LOCK_SECONDS = 60
+SNAPSHOT_TRIES = 5
+
+
+def _index_locks(cwd: str) -> list[str]:
+    """The git index.lock files a jj snapshot of `cwd` may trip on: the repo's own and its workspaces'."""
+    gd = git_dir(cwd)
+    found = [os.path.join(gd, "index.lock")]
+    wt = os.path.join(gd, "worktrees")
+    if os.path.isdir(wt):
+        found += [os.path.join(wt, d, "index.lock") for d in os.listdir(wt)]
+    return [p for p in found if os.path.exists(p)]
+
+
+def snapshot(cwd: str = ".") -> None:
+    """Snapshot the jj working copy at `cwd` for sure.  A watchman background snapshot (watchman 4.9, jj 0.47
+    colocated) can leave a stale git index.lock; `jj st` then prints "Error: Failed to reset Git HEAD state" and
+    silently misses files.  A lock older than STALE_LOCK_SECONDS is removed and `jj st` runs again until it prints
+    no `Error`; VcsError after SNAPSHOT_TRIES.  git: nothing to do."""
+    if kind(cwd) != "jj":
+        return
+    out = ""
+    for attempt in range(SNAPSHOT_TRIES):
+        now = time.time()
+        for lock in _index_locks(cwd):
+            with contextlib.suppress(OSError):
+                if now - os.path.getmtime(lock) > STALE_LOCK_SECONDS:
+                    os.remove(lock)
+        done = _jj(cwd, "status", check=False)
+        out = done.stdout + done.stderr
+        if done.returncode == 0 and "Error" not in out:
+            return
+        time.sleep(min(2 ** attempt, 10))
+    raise VcsError(f"jj snapshot of {cwd} keeps failing: {out.strip()[-500:]}")
+
+
 def workspace_remove(name: str, cwd: str = ".", force: bool = False) -> str:
     """Remove workspace (git: worktree) `name` without losing work; returns the removed directory.  jj snapshots
     the workspace first (`jj st` there: edits no jj command ever saw would otherwise vanish with no op-log trace),
@@ -405,7 +444,7 @@ def workspace_remove(name: str, cwd: str = ".", force: bool = False) -> str:
                            f"`git push -u origin <branch>`, or pass --force")
         git(main, "worktree", "remove", "--force", path, check=True)
         return path
-    _jj(path, "st")  # the snapshot
+    snapshot(path)
     lost = _jj(path, "log", "--no-graph", "-r", f"(::{name}@ ~ ::remote_bookmarks()) ~ empty()", "-T",
                'change_id.short() ++ " " ++ description.first_line() ++ "\\n"', read_only=True).stdout.strip()
     if lost and not force:
@@ -476,8 +515,7 @@ def merge(base: str, other: str, message: str, cwd: str = ".", set_branch: str =
 
 def runner_clone(path: str, ref: str, source: str) -> bool:
     """A checkout of the queue runner's own: a colocated jj repo cloned from `source` (objects hard-linked, origin
-    the same remote), detached at `ref`.  Untracked files are never snapshotted (build output) and watchman
-    serves `jj st`, without background snapshots that would race the runner's git commands."""
+    the same remote), detached at `ref`.  Untracked files are never snapshotted (build output); no watchman."""
     url = git(source, "remote", "get-url", "origin").stdout.strip()
     steps = [["git", "clone", "-q", "--no-checkout", git_dir(source), path],
              ["git", "-C", path, "remote", "set-url", "origin", url],
@@ -485,9 +523,9 @@ def runner_clone(path: str, ref: str, source: str) -> bool:
              ["git", "-C", path, "checkout", "-q", "--detach", ref],
              ["jj", "git", "init", "--colocate", "--quiet", path],
              ["jj", "-R", path, "config", "set", "--repo", "snapshot.auto-track", "none()"]]
-    if shutil.which("watchman"):
-        steps += [["jj", "-R", path, "config", "set", "--repo", "fsmonitor.backend", "watchman"],
-                  ["jj", "-R", path, "config", "set", "--repo", "fsmonitor.watchman.register-snapshot-trigger", "false"]]
+    # no watchman: the runner is machine-driven and snapshots when it runs jj; a background snapshot could race its git
+    # commands or leave a stale index.lock
+    steps.append(["jj", "-R", path, "config", "set", "--repo", "fsmonitor.backend", "none"])
     steps.append(["jj", "-R", path, "status", "--quiet"])
     for argv in steps:
         if _run(argv, cwd=source, check=False).returncode != 0:

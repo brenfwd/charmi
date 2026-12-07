@@ -239,6 +239,32 @@ class Cases:
         self.assertTrue(vcs.fast_forward(f"origin/{self.trunk}", self.main))
         self.assertTrue(os.path.exists(os.path.join(self.main, "new.txt")))
 
+    def test_snapshot_clears_a_stale_index_lock(self) -> None:
+        # watchman 4.9 + jj 0.47: a background snapshot left .git/index.lock; `jj st` then silently missed files
+        if self.MODE == "git":
+            return
+        self.sh(self.main, "jj", "new", "--ignore-working-copy", vcs.head(self.lane()))  # git HEAD must be reset
+        lock = os.path.join(vcs.git_dir(self.main), "index.lock")
+        write(self.main, "seen.txt", "s\n")
+        open(lock, "w").close()
+        os.utime(lock, (0, 0))  # long stale
+        vcs.snapshot(self.main)
+        self.assertFalse(os.path.exists(lock))
+        self.assertIn("seen.txt", self.sh(self.main, "jj", "diff", "--name-only", "--ignore-working-copy"))
+
+    def test_snapshot_fails_loudly_on_a_lock_it_may_not_remove(self) -> None:
+        if self.MODE == "git":
+            return
+        lane = self.lane()
+        self.sh(self.main, "jj", "new", "--ignore-working-copy", vcs.head(lane))  # @ moved: git HEAD must be reset
+        lock = os.path.join(vcs.git_dir(self.main), "index.lock")
+        open(lock, "w").close()  # fresh: someone may hold it
+        sleep, vcs.time.sleep = vcs.time.sleep, lambda s: None
+        self.addCleanup(setattr, vcs.time, "sleep", sleep)
+        with self.assertRaises(vcs.VcsError):
+            vcs.snapshot(self.main)
+        self.assertTrue(os.path.exists(lock))
+
     def test_head_follows_a_plain_git_reset(self) -> None:
         # 2026-12-07: the runner resets its colocated checkout with git; head() must not report jj's stale @
         tip = vcs.head(self.lane())
