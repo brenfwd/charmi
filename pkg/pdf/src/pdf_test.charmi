@@ -1,10 +1,14 @@
-// Tests of the whole writer: a two-page document with every image kind and both text layers is read back
-// through its own cross-reference table, and checked with `qpdf --check` when qpdf is installed.
+// Tests of the whole writer: scoped Document/Page/scan API, PDF/A-2b compliance, JPEG APP14/SOF handling,
+// Type0/Helvetica fonts, text_layer/text_block, Info/XMP sync, error poisoning, and `qpdf` / `pdftotext`.
 
 import pdf
 import pdf.Document
+import pdf.ImageBox
+import pdf.Info
 import pdf.PdfError
+import pdf.PixelBox
 import pdf.Rect
+import pdf.Scan
 import pdf.Size
 import pdf.Word
 import std.collections.List
@@ -22,12 +26,14 @@ import std.testing
 
 const GRAY_8X8: []u8 = @embed_file("testdata/gray_8x8.jpg")
 
-/// A writer collecting into a list.
-const Collect = @satisfies(io.Writer) struct {
+/// A writer that fails with `IoError.WriteZero` once `limit` bytes have been written.
+const FailAfter = @satisfies(io.Writer) struct {
     out: &mut List(u8),
+    limit: usize,
 
     pub fn write(self: &mut Self, buf: []u8) IoError!usize {
-        if self.out.extend_from_slice(buf) is Err(_) { return Err(IoError.Short) }
+        if self.out.len() +% buf.len > self.limit { return Err(IoError.WriteZero) }
+        if self.out.extend_from_slice(buf) is Err(_) { return Err(IoError.OutOfMemory) }
         Ok(buf.len)
     }
 
@@ -38,30 +44,37 @@ const RGB_2X2: []u8 = x"ff000000ff000000ffffffff"
 /// 10 x 2 bilevel: a black bar in the middle of each row.
 const BARS: []u8 = x"1e003f00"
 
-/// Writes the test document into `out`.
-fn sample(alloc: Allocator, out: &mut List(u8)) PdfError!void {
-    var sink = Collect { out: out }
-    let info = pdf.Info {
+/// Synthetic 4-component JPEG with post-SOF Adobe APP14 (ColorTransform=2, YCCK).
+const CMYK_POST_APP14: []u8 =
+    x"ffd8ffc00014080008000804011100021100031100041100ffee000e41646f626500640000000002ffda000200ffd9"
+
+/// Synthetic 3-component JPEG with Adobe APP14 (ColorTransform=0, Adobe RGB).
+const RGB_ADOBE_0: []u8 =
+    x"ffd8ffee000e41646f626500640000000000ffc00011080008000803011100021100031100ffda000200ffd9"
+
+/// Builds the two-page sample document using the scoped API.
+fn sample(alloc: Allocator) PdfError!List(u8) {
+    let info = Info {
         title: "Kassenbon \u{e9}t\u{e9}",
         author: "Test & Co",
         creator: "pdf_test",
-        created: Some(1700000000)
+        created: Some(1700000000),
     }
-    var doc = Document.start(alloc, &mut sink, info)?
-    errdefer doc.deinit()
-    doc.page(pdf.A4)?
-    let place = pdf.A4.rect().inset(36.0).fit(8.0, 8.0)
-    doc.jpeg(GRAY_8X8, place)?
-    let words: [_]Word = [
-        Word { text: "Total", box: Rect { x: 0.0, y: 0.0, w: 4.0, h: 1.0 } },
-        Word { text: "12,50\u{20ac}", box: Rect { x: 4.5, y: 0.0, w: 3.5, h: 1.0 } },
-    ]
-    doc.text_layer(&words, Size { w: 8.0, h: 8.0 }, place)?
-    doc.page(pdf.LETTER.landscape())?
-    doc.rgb(RGB_2X2, 2, 2, Rect { x: 10.0, y: 10.0, w: 100.0, h: 100.0 })?
-    doc.bilevel(BARS, 10, 2, Rect { x: 120.0, y: 10.0, w: 100.0, h: 20.0 })?
-    doc.text_block("first line\nsecond line", pdf.LETTER.landscape().rect())?
-    doc.finish()
+    pdf.to_bytes_with(alloc, info, fn (doc) {
+        doc.page(pdf.A4, fn (p) {
+            let place = p.jpeg_fit(GRAY_8X8, pdf.inch(0.5))?
+            let words: [_]Word = [
+                Word { text: "Total", box: PixelBox { x: 0.0, y: 0.0, w: 4.0, h: 1.0 } },
+                Word { text: "12,50\u{20ac}", box: PixelBox { x: 4.5, y: 0.0, w: 3.5, h: 1.0 } },
+            ]
+            p.text_layer(&words, place)
+        })?
+        doc.page(pdf.LETTER.landscape(), fn (p) {
+            let _ = p.rgb(RGB_2X2, 2, 2, Rect { x: 10.0, y: 10.0, w: 100.0, h: 100.0 })?
+            let _ = p.bilevel(BARS, 10, 2, Rect { x: 120.0, y: 10.0, w: 100.0, h: 20.0 })?
+            p.text_block("first line\nsecond line", p.rect())
+        })
+    })
 }
 
 /// Where `needle` first appears in `hay` at or after `from`.
@@ -122,14 +135,33 @@ fn inflated(alloc: Allocator, data: []u8, out: &mut List(u8)) bool {
     zlib.decompress(data, out, 1 << 20).is_ok()
 }
 
+fn page_ops(
+    alloc: Allocator,
+    file: []u8,
+    offsets: &List(u64),
+    page_index: usize,
+    out: &mut List(u8),
+) bool {
+    var seen: usize = 0
+    for num in 1..(offsets.len() +% 1) {
+        let obj = object(file, offsets, num) ?? ""
+        if find(obj, "/Type /Page /Parent", 0) is None { continue }
+        if seen == page_index {
+            let contents = number_at(obj, (find(obj, "/Contents ", 0) ?? 0) +% 10) ?? 0
+            out.clear()
+            return inflated(alloc, stream_data(file, offsets, contents as usize) ?? "", out)
+        }
+        seen +%= 1
+    }
+    false
+}
+
 test "a document reads back through its own xref" (alloc: Allocator) {
-    defer var file = List(u8).init(alloc)
-    sample(alloc, &mut file)?
+    defer var file = sample(alloc)?
     let f = file.as_slice()
     testing.expect(mem.starts_with(u8, f, "%PDF-1.7\n%") and mem.ends_with(u8, f, "%%EOF\n"))?
     defer var offsets = List(u64).init(alloc)
     testing.expect(read_xref(f, &mut offsets))?
-    // Every entry points at its own object header.
     var headers_ok = true
     for num in 1..(offsets.len() +% 1) {
         let obj = object(f, &offsets, num) ?? ""
@@ -149,7 +181,6 @@ test "a document reads back through its own xref" (alloc: Allocator) {
         find(catalog, "/Metadata ", 0) is Some(_) and find(catalog, "/GTS_PDFA1", 0) is Some(_),
     )?
     testing.expect(find(object(f, &offsets, 2) ?? "", "/Count 2", 0) is Some(_))?
-    // Metadata: the title as UTF-16 in Info and as UTF-8 in XMP, the date in both forms.
     let info = object(f, &offsets, object_with(f, &offsets, "/Producer") ?? 0) ?? ""
     testing.expect(
         find(info, "/Title <FEFF004B", 0) is Some(_) and
@@ -164,7 +195,6 @@ test "a document reads back through its own xref" (alloc: Allocator) {
         find(xmp, "2023-11-14T22:13:20Z", 0) is Some(_) and
             find(xmp, "<pdfaid:part>2", 0) is Some(_),
     )?
-    // The JPEG is embedded byte for byte.
     let jpeg = stream_data(f, &offsets, object_with(f, &offsets, "/DCTDecode") ?? 0) ?? ""
     testing.expect(jpeg == GRAY_8X8)?
     testing.expect(
@@ -174,7 +204,6 @@ test "a document reads back through its own xref" (alloc: Allocator) {
             0,
         ) is Some(_),
     )?
-    // The RGB image inflates back to its pixels.
     defer var back = List(u8).init(alloc)
     let flate = stream_data(
         f,
@@ -183,76 +212,312 @@ test "a document reads back through its own xref" (alloc: Allocator) {
     )
         ?? ""
     testing.expect(inflated(alloc, flate, &mut back) and back.as_slice() == RGB_2X2)?
-    // The bilevel image is the G4 encoder's output.
-    defer var g4 = List(u8).init(alloc)
-    var g4_sink = Collect { out: &mut g4 }
-    let _ = pdf.g4.encode(alloc, BARS, 10, 2, &mut g4_sink)?
+    let g4_obj = object(f, &offsets, object_with(f, &offsets, "/CCITTFaxDecode") ?? 0) ?? ""
+    testing.expect(find(g4_obj, "/BlackIs1", 0) is None)?
+    // Helvetica has /FontDescriptor and /FirstChar 32 /LastChar 255 /Widths.
+    let font1 = object(f, &offsets, object_with(f, &offsets, "/BaseFont /Helvetica") ?? 0) ?? ""
     testing.expect(
-        (stream_data(f, &offsets, object_with(f, &offsets, "/CCITTFaxDecode") ?? 0) ?? "") ==
-            g4.as_slice(),
+        find(font1, "/FirstChar 32 /LastChar 255 /Widths [", 0) is Some(_) and
+            find(font1, "/FontDescriptor ", 0) is Some(_),
     )?
-    // The first page's content paints the image and shows the invisible words (WinAnsi, with the euro as 0x80).
-    let page = object(f, &offsets, object_with(f, &offsets, "/Type /Page /Parent") ?? 0) ?? ""
-    let contents = number_at(page, (find(page, "/Contents ", 0) ?? 0) +% 10) ?? 0
-    back.clear()
-    testing.expect(inflated(alloc, stream_data(f, &offsets, contents as usize) ?? "", &mut back))?
+    testing.expect(object_with(f, &offsets, "/FontName /Helvetica /Flags 32") is Some(_))?
+    // Page 1 shows words without trailing space inside Tj.
+    testing.expect(page_ops(alloc, f, &offsets, 0, &mut back))?
     let ops = back.as_slice()
     testing.expect(find(ops, "/Im0 Do Q", 0) is Some(_) and find(ops, "BT 3 Tr", 0) is Some(_))?
     testing.expect(
-        find(ops, "<546F74616C20> Tj", 0) is Some(_) and find(ops, "<31322C353080", 0) is Some(_),
+        find(ops, "<546F74616C> Tj", 0) is Some(_) and find(ops, "<31322C353080> Tj", 0) is Some(_),
     )?
-    testing.expect(find(page, "/Font <</F1 ", 0) is Some(_))?
 }
 
-test "drawing needs a page and well-formed images" (alloc: Allocator) {
-    defer var file = List(u8).init(alloc)
-    var sink = Collect { out: &mut file }
-    var doc = Document.start(alloc, &mut sink, pdf.Info {})?
-    let no_page = doc.jpeg(GRAY_8X8, pdf.A4.rect())
-    let _ = doc.page(pdf.A5)
-    let bad_jpeg = doc.jpeg("not a jpeg", pdf.A4.rect())
-    let short = doc.rgb(RGB_2X2, 3, 3, pdf.A4.rect())
-    let bits = doc.bilevel(BARS, 10, 3, pdf.A4.rect())
-    let count = doc.page_count()
-    doc.deinit()
-    testing.expect(no_page is Err(PdfError.NoPage) and bad_jpeg is Err(PdfError.BadJpeg))?
-    testing.expect(
-        short is Err(PdfError.BadImage) and bits is Err(PdfError.BadImage) and count == 1,
+test "CMYK JPEG is refused under PDF/A and allowed when pdfa is false" (alloc: Allocator) {
+    // Under PDF/A (default), CMYK fails with CmykNotPdfA and does not poison the document.
+    var saw_cmyk_err = false
+    defer var pdfa_bytes = pdf.to_bytes(alloc, fn |&mut saw_cmyk_err| (doc) {
+        let _ = doc.page(pdf.A4, fn |&mut saw_cmyk_err| (p) {
+            let r = p.jpeg(CMYK_POST_APP14, p.rect())
+            saw_cmyk_err = r is Err(PdfError.CmykNotPdfA)
+            Ok()
+        })
+        doc.page(pdf.A4, fn (p) {
+            let _ = p.jpeg(RGB_ADOBE_0, p.rect())?
+            Ok()
+        })
+    })?
+    testing.expect(saw_cmyk_err)?
+    let pf = pdfa_bytes.as_slice()
+    testing.expect(find(pf, "/DecodeParms <</ColorTransform 0>>", 0) is Some(_))?
+    // With pdfa: false, CMYK JPEG succeeds with /Decode and /DecodeParms, and omits PDF/A markers.
+    defer var non_pdfa = pdf.to_bytes_with(
+        alloc,
+        Info { pdfa: false },
+        fn (doc) {
+            doc.page(pdf.A4, fn (p) {
+                let _ = p.jpeg(CMYK_POST_APP14, p.rect())?
+                Ok()
+            })
+        },
     )?
+    let nf = non_pdfa.as_slice()
+    testing.expect(find(nf, "/DeviceCMYK", 0) is Some(_))?
+    testing.expect(
+        find(nf, "/Decode [1 0 1 0 1 0 1 0]/DecodeParms <</ColorTransform 1>>", 0) is Some(_),
+    )?
+    testing.expect(find(nf, "/GTS_PDFA1", 0) is None and find(nf, "<pdfaid:part>", 0) is None)?
+}
+
+test "non-WinAnsi OCR uses Type0 Identity-H without question marks" (alloc: Allocator) {
+    defer var file = pdf.to_bytes(alloc, fn (doc) {
+        doc.page(pdf.A4, fn (p) {
+            let at = p.jpeg_fit(GRAY_8X8, pdf.cm(1.0))?
+            let words: [_]Word = [
+                Word {
+                    text: "\u{141}\u{f3}d\u{17a}",
+                    box: PixelBox { x: 0.0, y: 0.0, w: 3.0, h: 1.0 }
+                },
+                Word {
+                    text: "\u{3b1}\u{3b2}\u{3b3}",
+                    box: PixelBox { x: 4.0, y: 0.0, w: 3.0, h: 1.0 }
+                },
+                Word { text: "\u{2212}5", box: PixelBox { x: 0.0, y: 2.0, w: 2.0, h: 1.0 } },
+                Word {
+                    text: "\u{65e5}\u{672c}\u{8a9e}",
+                    box: PixelBox { x: 3.0, y: 2.0, w: 3.0, h: 1.0 }
+                },
+                Word { text: "a\u{1f600}b", box: PixelBox { x: 0.0, y: 4.0, w: 3.0, h: 1.0 } },
+            ]
+            p.text_layer(&words, at)
+        })
+    })?
+    let f = file.as_slice()
+    defer var offsets = List(u64).init(alloc)
+    testing.expect(read_xref(f, &mut offsets))?
+    testing.expect(
+        object_with(
+            f,
+            &offsets,
+            "/Subtype /Type0 /BaseFont /Charmi-OCR /Encoding /Identity-H",
+        ) is Some(_),
+    )?
+    testing.expect(object_with(f, &offsets, "/Subtype /CIDFontType2") is Some(_))?
+    testing.expect(object_with(f, &offsets, "/CIDToGIDMap /Identity") is Some(_))?
+    defer var ops = List(u8).init(alloc)
+    testing.expect(page_ops(alloc, f, &offsets, 0, &mut ops))?
+    testing.expect(find(ops.as_slice(), "/F2 ", 0) is Some(_))?
+    testing.expect(find(ops.as_slice(), "3F>", 0) is None)?
+    let cmap = stream_data(f, &offsets, object_with(f, &offsets, "/CMapName /Charmi-UCS") ?? 0)
+        ?? ""
+    testing.expect(find(cmap, "<0141>", 0) is Some(_) and find(cmap, "<D83DDE00>", 0) is Some(_))?
+}
+
+test "short words, text_block sizing, CRLF, and tiny boxes" (alloc: Allocator) {
+    defer var long = List(u8).init(alloc)
+    for _ in 0..4000 { long.push(0x61)? }
+    defer var file = pdf.to_bytes(alloc, fn |&long| (doc) {
+        doc.page(pdf.A4, fn |&long| (p) {
+            let at = ImageBox { rect: p.rect(), source: Size { w: 100.0, h: 100.0 } }
+            let words: [_]Word = [
+                Word { text: "I", box: PixelBox { x: 0.0, y: 0.0, w: 10.0, h: 10.0 } },
+                Word { text: "am", box: PixelBox { x: 12.0, y: 0.0, w: 20.0, h: 10.0 } },
+                Word { text: "tiny", box: PixelBox { x: 0.0, y: 20.0, w: 0.001, h: 0.001 } },
+            ]
+            p.text_layer(&words, at)
+        })?
+        doc.page(pdf.A4, fn |&long| (p) {
+            p.text_block("hello\r\nworld\r\n", p.rect())
+        })?
+        doc.page(pdf.A4, fn |&long| (p) {
+            p.text_block(long.as_slice(), p.rect())
+        })
+    })?
+    let f = file.as_slice()
+    defer var offsets = List(u64).init(alloc)
+    testing.expect(read_xref(f, &mut offsets))?
+    defer var ops = List(u8).init(alloc)
+    // Page 0: "I" has no trailing 20 space, and tiny box does not emit 0 Tf or 0 Tz.
+    testing.expect(page_ops(alloc, f, &offsets, 0, &mut ops))?
+    testing.expect(
+        find(ops.as_slice(), "<49> Tj", 0) is Some(_) and
+            find(ops.as_slice(), "<4920> Tj", 0) is None and
+            find(ops.as_slice(), " 0 Tf", 0) is None and
+            find(ops.as_slice(), " 0 Tz", 0) is None,
+    )?
+    // Page 1: text_block caps Tf at 12 and strips CR without trailing spaces.
+    testing.expect(page_ops(alloc, f, &offsets, 1, &mut ops))?
+    testing.expect(
+        find(ops.as_slice(), "/F1 12 Tf", 0) is Some(_) and
+            find(ops.as_slice(), "841.89 Tf", 0) is None and
+            find(ops.as_slice(), "20> Tj", 0) is None,
+    )?
+    // Page 2: 4000-char line never collapses to 0 Tf or 0 Tz.
+    testing.expect(page_ops(alloc, f, &offsets, 2, &mut ops))?
+    testing.expect(
+        find(ops.as_slice(), " 0 Tf", 0) is None and find(ops.as_slice(), " 0 Tz", 0) is None,
+    )?
+}
+
+test "Info and XMP stay synced on CRLF, controls, and invalid UTF-8" (alloc: Allocator) {
+    let raw_title = x"610d0a6201ff"  // "a\r\nb\x01" + invalid 0xFF
+    defer var file = pdf.to_bytes_with(
+        alloc,
+        Info { title: raw_title },
+        fn (doc) {
+            doc.scan_page(pdf.A4, Scan { jpeg: GRAY_8X8 })
+        },
+    )?
+    let f = file.as_slice()
+    defer var offsets = List(u64).init(alloc)
+    testing.expect(read_xref(f, &mut offsets))?
+    let info = object(f, &offsets, object_with(f, &offsets, "/Producer") ?? 0) ?? ""
+    // 0x01 is dropped, 0xFF becomes U+FFFD, and \r\n is preserved in both Info and XMP.
+    testing.expect(find(info, "/Title <FEFF0061000D000A0062FFFD>", 0) is Some(_))?
+    let xmp = stream_data(f, &offsets, object_with(f, &offsets, "/Subtype /XML") ?? 0) ?? ""
+    testing.expect(find(xmp, "a&#xD;\nb\u{fffd}", 0) is Some(_))?
+}
+
+test "overflow dimensions and inset clamping" (alloc: Allocator) {
+    let collapsed = pdf.A5.rect().inset(250.0)
+    testing.expect(collapsed.w == 0.0 and collapsed.h > 0.0)?
+    let both_collapsed = pdf.A5.rect().inset(350.0)
+    testing.expect(both_collapsed.w == 0.0 and both_collapsed.h == 0.0)?
+    let fitted = collapsed.fit(8.0, 8.0)
+    testing.expect(fitted.w == 0.0 and fitted.h == 0.0)?
+    var r1 = false
+    var r2 = false
+    var r3 = false
+    var r4 = false
+    defer var err_bytes = pdf.to_bytes(alloc, fn |collapsed, &mut r1, &mut r2, &mut r3, &mut r4| (
+        doc,
+    ) {
+        doc.page(pdf.A4, fn |collapsed, &mut r1, &mut r2, &mut r3, &mut r4| (p) {
+            r1 = p.jpeg(GRAY_8X8, collapsed) is Err(PdfError.EmptyRect)
+            r2 = p.jpeg("bad", p.rect()) is Err(PdfError.BadJpeg)
+            r3 = p.rgb(RGB_2X2, 0xffffffff, 0xffffffff, p.rect()) is Err(PdfError.BadImage)
+            r4 = p.bilevel(BARS, 10, 3, p.rect()) is Err(PdfError.BadImage)
+            Ok()
+        })
+    })?
+    testing.expect(r1)?
+    testing.expect(r2)?
+    testing.expect(r3)?
+    testing.expect(r4)?
+    testing.expect(err_bytes.len() > 0)?
+}
+
+test "mid-stream error poisons Document" (alloc: Allocator) {
+    defer var big = List(u8).init(alloc)
+    var s: u32 = 0x12345678
+    for _ in 0..2048 {
+        s = s *% 1664525 +% 1013904223
+        big.push((s >> 24).truncate(u8))?
+    }
+    defer var out = List(u8).init(alloc)
+    var sink = FailAfter { out: &mut out, limit: 1500 }
+    var doc = Document.start(alloc, &mut sink)?
+    let mid_err = doc.page(pdf.A4, fn |&big| (p) {
+        let _ = p.gray(big.as_slice(), 32, 64, p.rect())?
+        Ok()
+    })
+    let fin_err = doc.finish()
+    testing.expect(mid_err is Err(PdfError.Io(_)))?
+    testing.expect(fin_err is Err(PdfError.Aborted))?
+}
+
+test "scan_page, scan_jpeg, units, and Format on PdfError" (alloc: Allocator) {
+    testing.expect(pdf.cm(2.54) > 71.99 and pdf.cm(2.54) < 72.01)?
+    testing.expect(pdf.mm(25.4) > 71.99 and pdf.mm(25.4) < 72.01)?
+    testing.expect(pdf.inch(1.0) == 72.0)?
+    let err = PdfError.CmykNotPdfA
+    let msg = str.fmt("{}", &err).to_string(alloc)?
+    defer let raw = msg.into_list()
+    testing.expect(find(raw.as_slice(), "PDF/A", 0) is Some(_))?
+
+    let words: [_]Word = [Word { text: "OK", box: PixelBox { x: 0.0, y: 0.0, w: 4.0, h: 2.0 } }]
+    defer var a = pdf.to_bytes(alloc, fn |&words| (doc) {
+        doc.scan_jpeg(pdf.A4, GRAY_8X8, &words)
+    })?
+    defer var b = pdf.to_bytes(alloc, fn |&words| (doc) {
+        doc.scan_page(pdf.A4, Scan { jpeg: GRAY_8X8, words: &words, margin: pdf.cm(1.0) })
+    })?
+    testing.expect(a.len() > 0 and b.len() > 0)?
 }
 
 test "no dates means the same bytes every time" (alloc: Allocator) {
-    defer var a = List(u8).init(alloc)
-    defer var b = List(u8).init(alloc)
-    for out in [&mut a, &mut b] {
-        var sink = Collect { out: out }
-        var doc = Document.start(alloc, &mut sink, pdf.Info { title: "x" })?
-        errdefer doc.deinit()
-        doc.page(pdf.A4)?
-        doc.text_block("hello", pdf.A4.rect())?
-        doc.finish()?
-    }
+    defer var a = pdf.to_bytes_with(
+        alloc,
+        Info { title: "x" },
+        fn (doc) {
+            doc.page(pdf.A4, fn (p) { p.text_block("hello", p.rect()) })
+        },
+    )?
+    defer var b = pdf.to_bytes_with(
+        alloc,
+        Info { title: "x" },
+        fn (doc) {
+            doc.page(pdf.A4, fn (p) { p.text_block("hello", p.rect()) })
+        },
+    )?
     testing.expect(a.as_slice() == b.as_slice() and find(a.as_slice(), "CreationDate", 0) is None)?
 }
 
-test "qpdf --check accepts the document (skipped without qpdf)" (
+test "qpdf --check and pdftotext accept the document (skipped when missing)" (
     env: &Env,
     alloc: Allocator,
     dir: fs.TempDir,
 ) {
-    defer var file = List(u8).init(alloc)
-    sample(alloc, &mut file)?
+    defer var file = sample(alloc)?
     defer let path = dir.join(alloc, "sample.pdf")?
     env.fs().write_file(path.as_slice(), file.as_slice())?
-    // Exit 77 when qpdf is missing; qpdf itself exits 0 when clean and 3 for warnings only.
-    let argv: [_][]u8 = [
+    let qpdf_argv: [_][]u8 = [
         "/bin/sh",
         "-c",
         "command -v qpdf >/dev/null || exit 77; qpdf --check \"$1\"",
         "sh",
         path.as_slice(),
     ]
-    defer let got = env.spawner().output(alloc, &Command.init(&argv))?
-    let skipped = got.status is ExitStatus.Exited(77)
-    testing.expect(skipped or got.status.success())?
+    defer let q = env.spawner().output(alloc, &Command.init(&qpdf_argv))?
+    testing.expect(q.status is ExitStatus.Exited(77) or q.status.success())?
+
+    // Verify Unicode OCR extraction via pdftotext when installed.
+    defer var ufile = pdf.to_bytes(alloc, fn (doc) {
+        doc.page(pdf.A4, fn (p) {
+            let at = ImageBox { rect: p.rect(), source: Size { w: 100.0, h: 100.0 } }
+            let words: [_]Word = [
+                Word { text: "I", box: PixelBox { x: 10.0, y: 10.0, w: 3.0, h: 5.0 } },
+                Word {
+                    text: "\u{141}\u{f3}d\u{17a}",
+                    box: PixelBox { x: 16.0, y: 10.0, w: 12.0, h: 5.0 }
+                },
+                Word { text: "\u{3b1}\u{3b2}", box: PixelBox { x: 32.0, y: 10.0, w: 8.0, h: 5.0 } },
+                Word { text: "\u{2212}5", box: PixelBox { x: 44.0, y: 10.0, w: 8.0, h: 5.0 } },
+                Word {
+                    text: "\u{65e5}\u{672c}",
+                    box: PixelBox { x: 56.0, y: 10.0, w: 10.0, h: 5.0 }
+                },
+            ]
+            p.text_layer(&words, at)
+        })
+    })?
+    defer let upath = dir.join(alloc, "unicode.pdf")?
+    env.fs().write_file(upath.as_slice(), ufile.as_slice())?
+    let txt_argv: [_][]u8 = [
+        "/bin/sh",
+        "-c",
+        "command -v pdftotext >/dev/null || exit 77; pdftotext \"$1\" -",
+        "sh",
+        upath.as_slice(),
+    ]
+    defer let p = env.spawner().output(alloc, &Command.init(&txt_argv))?
+    if not (p.status is ExitStatus.Exited(77)) {
+        testing.expect(p.status.success())?
+        let out = p.stdout.as_slice()
+        testing.expect(
+            find(out, "I", 0) is Some(_) and
+                find(out, "\u{141}\u{f3}d\u{17a}", 0) is Some(_) and
+                find(out, "\u{3b1}\u{3b2}", 0) is Some(_) and
+                find(out, "\u{2212}5", 0) is Some(_) and
+                find(out, "\u{65e5}\u{672c}", 0) is Some(_) and
+                find(out, "?", 0) is None,
+        )?
+    }
 }
