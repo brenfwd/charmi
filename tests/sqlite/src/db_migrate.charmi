@@ -289,6 +289,7 @@ fn rolls_back(alloc: Allocator) !void {
             Step.rebuild_with(
                 "products",
                 "CREATE TABLE products (id INTEGER PRIMARY KEY, upc TEXT UNIQUE, name TEXT NOT NULL)",
+                "id, upc, name",
                 "SELECT id, upc, name FROM products_old WHERE 0",
             ),
         ],
@@ -678,6 +679,10 @@ fn formats(alloc: Allocator) !void {
             name: migrate.Detail.init("typo"),
             error: db.Error.Busy
         }), "migration step 2 (typo) failed: database is busy")?
+    says(alloc, migrate.MigrateError.ChangedStep(migrate.ChangedStep {
+            version: 2,
+            name: migrate.Detail.init("rebuild"),
+        }), "migration step 2 (rebuild) changed after it was applied: shipped steps must be immutable; add a new step instead")?
     says(
         alloc,
         migrate.MigrateError.ForeignKey(migrate.BrokenKey { table: migrate.Detail.init("items") }),
@@ -893,4 +898,160 @@ fn enum_check(alloc: Allocator) !void {
 
 test "a hand-written enum CHECK on a bare column adopts the orm's quoted one" {
     enum_check(heap.page())?
+}
+
+// ---- rebuild_with explicit columns + immutable shipped step fingerprinting --------------------------------------
+
+const DocV1 = struct {
+    @orm.primary_key pub id: i64,
+    pub title: []u8,
+}
+
+const DocV2 = struct {
+    @orm.primary_key pub id: i64,
+    pub title: []u8,
+    @orm.default("'note'") pub kind: []u8,
+}
+
+const DocV3 = struct {
+    @orm.primary_key pub id: i64,
+    pub title: []u8,
+    @orm.default("'note'") pub kind: []u8,
+    @orm.default("0") pub color_set: i64,
+    pub paper_tint: ?[]u8,
+}
+
+const DocSchemaV3 = struct { pub documents: DocV3 }
+
+fn rebuild_with_and_later_add_column(alloc: Allocator) !void {
+    let step1 = Step.create_table("documents", DocV1)
+    let step2 = Step.rebuild_with(
+        "documents",
+        orm.table_ddl(DocSchemaV3, "documents"),
+        "id, title, kind",
+        "SELECT id, title, 'scan' FROM documents_old",
+    )
+    let step3 = Step.add_field("documents", DocV3, "color_set")
+    let step4 = Step.add_field("documents", DocV3, "paper_tint")
+    let plan = migrate.Plan { steps: &[step1, step2, step3, step4], objects: "" }
+
+    // 1. Migrating from scratch (0 -> 4): rebuild_with inserts only ("id", "title", "kind");
+    //    color_set gets its DEFAULT 0, paper_tint gets NULL, and steps 3-4 skip.
+    defer var fresh = open(alloc)?
+    let r_fresh = plan.run(&mut fresh)?
+    testing.expect(r_fresh.from == 0 and r_fresh.to == 4)?
+    fresh.exec("INSERT INTO documents (title) VALUES ('A')")?
+    testing.expect(
+        fresh.scalar(i64, "SELECT color_set FROM documents WHERE title = 'A'", &[])? == 0,
+    )?
+
+    // 2. Migrating from N-1 (step 1 already shipped -> step 2 rebuild_with -> steps 3-4 add_field):
+    let plan_v1 = migrate.Plan { steps: &[step1], objects: "" }
+    defer var from_prev = open(alloc)?
+    let _ = plan_v1.run(&mut from_prev)?
+    from_prev.exec("INSERT INTO documents (title) VALUES ('Receipt')")?
+    let r_up = plan.run(&mut from_prev)?
+    testing.expect(r_up.from == 1 and r_up.to == 4)?
+    defer var kind_up = from_prev.scalar(
+        String,
+        "SELECT kind FROM documents WHERE title = 'Receipt'",
+        &[],
+    )?
+    testing.expect_eq([]u8, "scan", kind_up.as_bytes())?
+    testing.expect(
+        from_prev.scalar(i64, "SELECT color_set FROM documents WHERE title = 'Receipt'", &[])? == 0,
+    )?
+    testing.expect(
+        from_prev.scalar(i64, "SELECT count(*) FROM documents WHERE paper_tint IS NULL", &[])? == 1,
+    )?
+
+    // 3. Frozen create DDL at step N also upgrades cleanly from N -> N+1 and passes check_upgrades.
+    let frozen_n = migrate.Plan {
+        steps: &[
+            step1,
+            Step.rebuild_with(
+                "documents",
+                orm.table_ddl(struct { pub documents: DocV2 }, "documents"),
+                "id, title, kind",
+                "SELECT id, title, 'scan' FROM documents_old",
+            ),
+            step3,
+            step4,
+        ],
+        objects: "",
+    }
+    let seeds: [_]migrate.Seed = [
+        migrate.Seed { version: 1, sql: "INSERT INTO documents (title) VALUES ('Old')" },
+    ]
+    let invariants: [_][]u8 = [
+        "SELECT NOT EXISTS (SELECT 1 FROM documents) OR EXISTS (SELECT 1 FROM documents WHERE kind = 'scan' AND color_set = 0 AND paper_tint IS NULL)",
+    ]
+    explained(
+        alloc,
+        frozen_n.check_upgrades_with(
+            alloc,
+            &migrate.Upgrades {
+                fresh: orm.tables_sql(DocSchemaV3),
+                seeds: &seeds,
+                invariants: &invariants,
+            },
+        ),
+    )?
+    Ok()
+}
+
+test "Step.rebuild_with at N with add_field at N+1 works from scratch and from N-1" {
+    rebuild_with_and_later_add_column(heap.page())?
+}
+
+fn edited_shipped_step_detected(alloc: Allocator) !void {
+    let v1 = migrate.Plan {
+        steps: &[
+            Step.create_table("documents", DocV1),
+            Step.rebuild_with(
+                "documents",
+                orm.table_ddl(struct { pub documents: DocV2 }, "documents"),
+                "id, title, kind",
+                "SELECT id, title, 'scan' FROM documents_old",
+            ),
+        ],
+        objects: "",
+    }
+    defer var conn = open(alloc)?
+    let _ = v1.run(&mut conn)?
+    conn.exec("INSERT INTO documents (title, kind) VALUES ('Keep', 'scan')")?
+
+    // Editing a shipped step (even while appending a new step) is detected and rolled back.
+    let edited = migrate.Plan {
+        steps: &[
+            Step.create_table("documents", DocV1),
+            Step.rebuild_with(
+                "documents",
+                orm.table_ddl(struct { pub documents: DocV2 }, "documents"),
+                "id, title, kind",
+                "SELECT id, title, 'edited' FROM documents_old",
+            ),
+            Step.add_field("documents", DocV3, "color_set"),
+        ],
+        objects: "",
+    }
+    match edited.run(&mut conn) {
+        Err(migrate.MigrateError.ChangedStep(c)) => {
+            testing.expect(c.version == 2)?
+            testing.expect_eq([]u8, "rebuild", c.name.as_bytes())?
+        },
+        _ => return Err(testing.fail("expected ChangedStep")),
+    }
+    testing.expect(version(&mut conn)? == 2)?
+    defer var kind_kept = conn.scalar(
+        String,
+        "SELECT kind FROM documents WHERE title = 'Keep'",
+        &[],
+    )?
+    testing.expect_eq([]u8, "scan", kind_kept.as_bytes())?
+    Ok()
+}
+
+test "editing a shipped migration step is detected with ChangedStep" {
+    edited_shipped_step_detected(heap.page())?
 }

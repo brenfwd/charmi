@@ -24,6 +24,7 @@
 import std.collections.List
 import std.db
 import std.db.migrate.backup
+import std.db.migrate.fingerprint
 import std.db.orm
 import std.db.sqlite
 import std.io
@@ -49,9 +50,15 @@ pub const AddColumn = struct { pub table: []u8, pub def: []u8, pub index: []u8 =
 /// An index on one or more columns of a table (`columns`: `"name"`, `"a, b"`, `"name COLLATE NOCASE"`).
 pub const AddIndex = struct { pub table: []u8, pub columns: []u8, pub unique: bool }
 
-/// A table rebuilt from a new definition: `create` is its `CREATE TABLE`; `copy`, when given, is the
-/// `SELECT` (reading the old rows from `<table>_old`) whose rows fill it, else the columns both have are copied.
-pub const Rebuild = struct { pub table: []u8, pub create: []u8, pub copy: ?[]u8 }
+/// A table rebuilt from a new definition: `create` is its `CREATE TABLE`; `columns`, when given, is the
+/// comma-separated target column list; `copy`, when given, is the `SELECT` (reading the old rows from
+/// `<table>_old`) whose rows fill those columns, else the columns both tables have are copied.
+pub const Rebuild = struct {
+    pub table: []u8,
+    pub create: []u8,
+    pub columns: ?[]u8 = None,
+    pub copy: ?[]u8,
+}
 
 /// What a step does.
 pub const Action = enum {
@@ -100,16 +107,28 @@ pub const Step = struct {
     pub fn rebuild(table: []u8, create: []u8) Step {
         Step {
             name: "rebuild",
-            action: Action.Rebuild(Rebuild { table: table, create: create, copy: None }),
+            action: Action.Rebuild(Rebuild {
+                table: table,
+                create: create,
+                columns: None,
+                copy: None,
+            }),
         }
     }
 
-    /// `rebuild`, filling the new table with the rows of `copy`: a `SELECT` that reads `<table>_old`
-    /// (`"SELECT id, name, round(price * 100) FROM items_old"`), in the new table's column order.
-    pub fn rebuild_with(table: []u8, create: []u8, copy: []u8) Step {
+    /// `rebuild`, filling `columns` (comma-separated target column names, e.g. `"id, name, price_cents"`) of
+    /// the new table with the rows of `copy`: a `SELECT` that reads `<table>_old`
+    /// (`"SELECT id, name, round(price * 100) FROM items_old"`), in `columns` order.  Listing `columns` explicitly
+    /// keeps shipped rebuild steps working when later steps add columns to the table.
+    pub fn rebuild_with(table: []u8, create: []u8, columns: []u8, copy: []u8) Step {
         Step {
             name: "rebuild",
-            action: Action.Rebuild(Rebuild { table: table, create: create, copy: Some(copy) }),
+            action: Action.Rebuild(Rebuild {
+                table: table,
+                create: create,
+                columns: Some(columns),
+                copy: Some(copy),
+            }),
         }
     }
 
@@ -245,7 +264,7 @@ pub const Plan = struct {
 /// `ADD COLUMN` appends), foreign keys and indexes, and the text of each view and trigger.  Not `NOT NULL` on an
 /// `INTEGER PRIMARY KEY` (the rowid, never NULL: hand-written DDL leaves it out, std.db.orm once wrote it).
 const SCHEMA_SQL =
-    \\WITH t AS (SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'),
+    \\WITH t AS (SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_charmi_migrations'),
     \\lines AS (
     \\  SELECT 'column ' || t.name || '.' || c.name || ' ' || c.type || ' notnull='
     \\         || (c."notnull" AND NOT (c.pk = 1 AND upper(c.type) = 'INTEGER'
@@ -620,12 +639,28 @@ pub const BackupFailed = @satisfies(Format) struct {
     }
 }
 
+/// A shipped step whose definition changed after it was applied to this database.
+pub const ChangedStep = @satisfies(Format) struct {
+    pub version: i64,
+    pub name: Detail,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print(
+            "migration step {} ({}) changed after it was applied: shipped steps must be immutable; add a new step instead",
+            self.version,
+            &self.name,
+        )
+    }
+}
+
 /// Why a migration failed.  `{}` prints a sentence for the operator.
 pub const MigrateError = @satisfies(Format) enum {
     /// The database is at a version newer than the program's plan: an older binary on a newer database.
     TooNew(Versions),
     /// A step failed; nothing was written.
     Step(StepFailed),
+    /// A shipped step was edited after it had already been applied to this database; nothing was written.
+    ChangedStep(ChangedStep),
     /// After the steps a foreign key points nowhere (in the named table); nothing was written.
     ForeignKey(BrokenKey),
     /// A rebuild step ran with foreign keys on (a step switched them on mid-run); nothing was written.
@@ -648,6 +683,7 @@ pub const MigrateError = @satisfies(Format) enum {
         match self {
             MigrateError.TooNew(v) => v.format(w),
             MigrateError.Step(s) => s.format(w),
+            MigrateError.ChangedStep(c) => c.format(w),
             MigrateError.ForeignKey(k) => k.format(w),
             MigrateError.InTransaction => w.print(
                 "`run` was called inside a transaction: migrations run in their own, so call it outside one.",
@@ -739,12 +775,12 @@ fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
 }
 
 const TABLES_SQL =
-    \\SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL
+    \\SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_charmi_migrations' AND sql IS NOT NULL
 
 const DEFAULTS_SQL =
     \\SELECT t.name, c.name, c.dflt_value
     \\FROM sqlite_master t, pragma_table_info(t.name) c
-    \\WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%' AND c.dflt_value IS NOT NULL
+    \\WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%' AND t.name <> '_charmi_migrations' AND c.dflt_value IS NOT NULL
 
 /// A new line `<kind><table>[.<column>]: `.
 fn put_line_start(out: &mut String, kind: []u8, table: []u8, column: []u8) db.Error!void {
@@ -1049,6 +1085,59 @@ fn apply_in_tx(
     }
 }
 
+/// A stable 128-bit hex fingerprint of `step`'s name and action.
+fn step_fingerprint(step: &Step) [32]u8 {
+    var h = fingerprint.Builder.init()
+    h.put_bytes(step.name)
+    match step.action {
+        Action.Sql(sql) => {
+            h.put_u8(0)
+            h.put_bytes(sql)
+        },
+        Action.AddColumn(col) => {
+            h.put_u8(1)
+            h.put_bytes(col.table)
+            h.put_bytes(col.def)
+            h.put_bytes(col.index)
+        },
+        Action.AddIndex(ix) => {
+            h.put_u8(2)
+            h.put_bytes(ix.table)
+            h.put_bytes(ix.columns)
+            h.put_u8(if ix.unique { 1u8 } else { 0u8 })
+        },
+        Action.Rebuild(r) => {
+            h.put_u8(3)
+            h.put_bytes(r.table)
+            h.put_bytes(r.create)
+            h.put_opt_bytes(r.columns)
+            h.put_opt_bytes(r.copy)
+        },
+    }
+    h.finish()
+}
+
+fn check_applied_steps(plan: &Plan, conn: &mut sqlite.Conn, from: i64) MigrateError!void {
+    if from <= 0 or not fingerprint.has_table(conn)? { return Ok() }
+    for (i, step) in plan.steps.enumerate() {
+        let version = i64.try_from(i +% 1) ?? i64.MAX
+        if version > from { break }
+        let fp = step_fingerprint(&step)
+        if fingerprint.is_changed(conn, version, fp[0..32])? {
+            return Err(MigrateError.ChangedStep(ChangedStep {
+                version: version,
+                name: Detail.init(step.name),
+            }))
+        }
+    }
+    Ok()
+}
+
+fn record_step(conn: &mut sqlite.Conn, version: i64, step: &Step) db.Error!void {
+    let fp = step_fingerprint(step)
+    fingerprint.record(conn, version, step.name, fp[0..32])
+}
+
 fn steps_in_tx(
     plan: &Plan,
     conn: &mut sqlite.Conn,
@@ -1060,12 +1149,17 @@ fn steps_in_tx(
         return Err(MigrateError.TooNew(Versions { database: from, program: target }))
     }
     let marked = mark(plan, conn, log, from)?
+    check_applied_steps(plan, conn, from)?
     defer var before = text_of(conn, OBJECTS_SQL, &[])?
     defer var drops = text_of(conn, DROP_OBJECTS_SQL, &[])?
     if drops.as_bytes().len > 0 { exec(conn, log, drops.as_bytes())? }
+    if plan.steps.len > 0 { fingerprint.ensure_table(conn)? }
     for (i, step) in plan.steps.enumerate() {
         let version = i64.try_from(i +% 1) ?? i64.MAX
-        if version <= from { continue }
+        if version <= from {
+            record_step(conn, version, &step)?
+            continue
+        }
         require_keys_off(conn, version, &step)?
         if log.on { log_step(log, version, &step)? }
         if run_step(conn, log, &step) is Err(e) {
@@ -1075,6 +1169,7 @@ fn steps_in_tx(
                 error: e
             }))
         }
+        record_step(conn, version, &step)?
     }
     if plan.objects.len > 0 { exec(conn, log, plan.objects)? }
     defer var after = text_of(conn, OBJECTS_SQL, &[])?
@@ -1206,6 +1301,55 @@ const COMMON_COLUMNS_SQL =
     \\SELECT group_concat('"' || replace(n.name, '"', '""') || '"', ', ' ORDER BY n.cid)
     \\FROM pragma_table_info(?1) n JOIN pragma_table_info(?2) o ON o.name = n.name
 
+fn unquote_ident(raw: []u8) []u8 {
+    let s = trim_space(raw)
+    if s.len >= 2 {
+        let last = s.len -% 1
+        if s.get(last) is Some(bp) {
+            let a = s[0]
+            let b = *bp
+            if (a == b'"' and b == b'"') or (a == b'`' and b == b'`') or (a == b'[' and b == b']') {
+                return s.slice(1, last) ?? ""
+            }
+        }
+    }
+    s
+}
+
+fn emit_column_part(
+    out: &mut String,
+    cols: []u8,
+    start: usize,
+    end: usize,
+    count: usize,
+) db.Error!void {
+    let part = unquote_ident(cols.slice(start, end) ?? "")
+    if part.len == 0 { return Err(db.Error.Invalid) }
+    if count > 0 { put(out, ", ")? }
+    put_ident(out, part)
+}
+
+fn put_column_list(out: &mut String, cols: []u8) db.Error!void {
+    var start: usize = 0
+    var count: usize = 0
+    var close: u8 = 0
+    for i in 0..cols.len {
+        let b = cols[i]
+        if close != 0 {
+            if b == close { close = 0 }
+        } else if b == b'"' or b == b'`' or b == b'[' {
+            close = if b == b'[' { b']' } else { b }
+        } else if b == b',' {
+            emit_column_part(out, cols, start, i, count)?
+            count +%= 1
+            start = i +% 1
+        }
+    }
+    if close != 0 { return Err(db.Error.Invalid) }
+    emit_column_part(out, cols, start, cols.len, count)?
+    Ok()
+}
+
 /// SQLite's twelve-step table change (sqlite.org/lang_altertable.html#otheralter), with foreign keys already
 /// off: save and drop the table's indexes and triggers and every view, rename the table to `<table>_old`
 /// (legacy rename: other tables' foreign keys keep naming `table`), create the new one, copy the rows, drop the
@@ -1236,7 +1380,10 @@ fn rebuild(conn: &mut sqlite.Conn, log: &mut Log, r: Rebuild) db.Error!void {
     put_ident(&mut sql, r.table)?
     match r.copy {
         Some(select) => {
-            put(&mut sql, " ")?
+            let cols = r.columns ?? return Err(db.Error.Invalid)
+            put(&mut sql, " (")?
+            put_column_list(&mut sql, cols)?
+            put(&mut sql, ") ")?
             put(&mut sql, select)?
         },
         None => {

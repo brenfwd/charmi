@@ -1,0 +1,130 @@
+// std.db.migrate.fingerprint: stable 128-bit fingerprints of shipped migration steps and the
+// `_charmi_migrations` table helpers.
+
+import std.db
+import std.db.sqlite
+import std.hash.SipHash24
+import std.str.String
+import std.testing
+
+const MIGRATIONS_TABLE_SQL =
+    \\CREATE TABLE IF NOT EXISTS "_charmi_migrations" (
+    \\    version INTEGER PRIMARY KEY,
+    \\    name TEXT NOT NULL,
+    \\    fingerprint TEXT NOT NULL
+    \\)
+
+/// Ensures `_charmi_migrations` exists.
+pub fn ensure_table(conn: &mut sqlite.Conn) db.Error!void { conn.exec(MIGRATIONS_TABLE_SQL) }
+
+/// Whether `_charmi_migrations` already exists in `conn`.
+pub fn has_table(conn: &mut sqlite.Conn) db.Error!bool {
+    Ok(
+        conn.scalar(
+            i64,
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_charmi_migrations'",
+            &[],
+        )? >
+            0,
+    )
+}
+
+/// True when `_charmi_migrations` already has a row for `version` whose fingerprint differs from `fp`.
+pub fn is_changed(conn: &mut sqlite.Conn, version: i64, fp: []u8) db.Error!bool {
+    defer var st = conn.statement(
+        "SELECT fingerprint FROM \"_charmi_migrations\" WHERE version = ?1",
+    )?
+    db.bind_value(sqlite.Stmt, &mut st, 1, db.Value.Int(version))?
+    if not st.step()? or st.is_null(0) { return Ok(false) }
+    defer var stored = String.init(conn.alloc)
+    if stored.push_bytes(st.column_text(0)?) is Err(_) { return Err(db.Error.OutOfMemory) }
+    Ok(stored.as_bytes() != fp)
+}
+
+/// Inserts `(version, name, fp)` into `_charmi_migrations` if not already recorded.
+pub fn record(conn: &mut sqlite.Conn, version: i64, name: []u8, fp: []u8) db.Error!void {
+    defer var st = conn.statement(
+        "INSERT OR IGNORE INTO \"_charmi_migrations\" (version, name, fingerprint) VALUES (?1, ?2, ?3)",
+    )?
+    db.bind_value(sqlite.Stmt, &mut st, 1, db.Value.Int(version))?
+    db.bind_value(sqlite.Stmt, &mut st, 2, db.Value.Text(name))?
+    db.bind_value(sqlite.Stmt, &mut st, 3, db.Value.Text(fp))?
+    let _ = st.step()?
+    Ok()
+}
+
+/// Incremental 128-bit fingerprint builder for one migration step.
+pub const Builder = struct {
+    a: SipHash24,
+    b: SipHash24,
+
+    const Self = @This()
+
+    /// Starts a fingerprint with fixed domain keys.
+    pub fn init() Self {
+        Self {
+            a: SipHash24.init(0x736f6d6570736575, 0x646f72616e646f6d),
+            b: SipHash24.init(0x6c7967656e657261, 0x7465646279746573),
+        }
+    }
+
+    /// Feeds one byte tag.
+    pub fn put_u8(self: &mut Self, v: u8) void {
+        let buf: [1]u8 = [v]
+        self.a.update(&buf)
+        self.b.update(&buf)
+    }
+
+    /// Feeds a length-prefixed byte slice so field boundaries cannot collide.
+    pub fn put_bytes(self: &mut Self, data: []u8) void {
+        let n = data.len as u64
+        self.a.update_u64(n)
+        self.a.update(data)
+        self.b.update_u64(n)
+        self.b.update(data)
+    }
+
+    /// Feeds an optional byte slice with a presence tag.
+    pub fn put_opt_bytes(self: &mut Self, opt: ?[]u8) void {
+        match opt {
+            Some(data) => {
+                self.put_u8(1)
+                self.put_bytes(data)
+            },
+            None => self.put_u8(0),
+        }
+    }
+
+    /// Finishes the fingerprint as 32 lowercase hex digits.
+    pub fn finish(self: &Self) [32]u8 {
+        var out = [0u8] ** 32
+        write_hex_u64(&mut out, 0, self.a.finish())
+        write_hex_u64(&mut out, 16, self.b.finish())
+        out
+    }
+}
+
+fn write_hex_u64(out: &mut [32]u8, start: usize, v: u64) void {
+    for i in 0u32..16 {
+        let shift = (15 -% i) * 4
+        let nib = ((v >> shift) & 15) as usize
+        let idx = start +% (i as usize)
+        if idx < out.len { out[idx] = "0123456789abcdef"[nib] }
+    }
+}
+
+test "Builder distinguishes field boundaries and None vs Some empty" {
+    var x = Builder.init()
+    x.put_bytes("ab")
+    x.put_bytes("c")
+    var y = Builder.init()
+    y.put_bytes("a")
+    y.put_bytes("bc")
+    testing.expect(x.finish() != y.finish())?
+
+    var n = Builder.init()
+    n.put_opt_bytes(None)
+    var s = Builder.init()
+    s.put_opt_bytes(Some(""))
+    testing.expect(n.finish() != s.finish())
+}
