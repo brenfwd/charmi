@@ -26,6 +26,9 @@ spec = importlib.util.spec_from_file_location("queue_runner", os.path.join(COORD
 qr = importlib.util.module_from_spec(spec)
 sys.modules["queue_runner"] = qr  # fast_lane imports it by name: the same module, so the tests' patches reach it
 spec.loader.exec_module(qr)
+# These tests drive the gated machinery (prechecks, smoke, bootstrap) that waves skip; tests/unit/test_queue_wave.py
+# covers the wave mode the live runner uses.
+qr.WAVE, qr.PRECHECK = False, True
 import fast_lane  # noqa: E402
 import lane_class  # noqa: E402
 classify_real = lane_class.classify

@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import fcntl
 import glob
 import json
@@ -81,6 +82,7 @@ import re
 import shlex
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -156,10 +158,23 @@ GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
 
 # A red train bisects its lanes and evicts the culprit; False: every red waits for a fixer.
 EVICT = True
+# Waves (2026-12-07, user: "throughput and time-to-first-compiler at all costs; eventual correctness over always
+# correct"): every pending lane, whatever its path, rides the next wave, one merge of the trunk and all of them;
+# the wave runs preflight, regen and the lanes' --tests (WAVE_SPOT_TIMEOUT a run) and lands.  No precheck, smoke,
+# bootstrap or full gate: master-ci's full tier after the landing is the net (a RED dispatches a fixer).  A lane
+# that conflicts with the trunk is not sent to its author: one resolver per wave gets the bug queue entry
+# (dispatch_resolver) and the lane rides the wave after its resolution is pushed.
+WAVE = True
+WAVE_SPOT_TIMEOUT = 600  # seconds per `./x test` run of a wave's spot checks
+RESOLVE_SECONDS = 1800  # a conflicted lane's resolver is dispatched again after this long without a push
+BUGS_JSONL = "~/.local/share/charmi-coord/bugs.jsonl"  # the bug queue: its dispatcher starts a fixer per entry
+AUTOPILOT_SERVICE = "charmi-autopilot.service"  # installs the trunk's compiler (tools/coord/autopilot.py)
+AUTOPILOT_STATE = "~/.local/share/charmi-coord/autopilot-state.json"  # {"installed": <sha>, ...}
+TTFC_WINDOW = 10  # `./x queue list` shows the median TTFC of this many newest landings
 # The fast path's worker checks each gated lane alone (merge, preflight, its tests) while it has nothing to land: a
 # lane that is red alone is held then, with no bisect, instead of costing a batch its stage (2026-11-26..28: 38
 # evictions and 127 probes for 80 gated lanes).  A batch never waits for it: unchecked lanes ride as before.
-PRECHECK = True
+PRECHECK = not WAVE
 # A lane that does not merge leaves the batch (set_aside_conflict); False: the batch waits for a fixer's merge.
 CONFLICTS_TO_AUTHOR = True
 
@@ -263,6 +278,9 @@ class Entry:
         self.revert: str = data.get("revert", "")  # the trunk commit that reverted the lane's last fast landing
         self.merged_tip: str = data.get("merged_tip", "")  # train: the lane tip the batch merged and tests
         self.landing_merge: str = data.get("landing_merge", "")  # the lane's merge commit, written before the trunk push
+        self.resolve_tip: str = data.get("resolve_tip", "")  # the lane tip a wave's resolver was dispatched for
+        self.resolve_since: float = float(data.get("resolve_since", 0))  # ... and when
+        self.added: str = data.get("added", "")
         self.ref = f"origin/{self.lane}"
 
     @property
@@ -655,8 +673,12 @@ def cmd_list(args: argparse.Namespace) -> int:
     path = os.path.join(queue_dir(), "log")
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
-            for line in f.read().splitlines()[-args.n:]:
-                print(f"  {line[:220]}")
+            lines = f.read().splitlines()
+        median = ttfc_median(lines)
+        if median:
+            print(f"TTFC median {median[0] // 60} min {median[0] % 60} s (last {median[1]} installs; queue add -> installed charmc)")
+        for line in lines[-args.n:]:
+            print(f"  {line[:220]}")
     return 0
 
 
@@ -1038,7 +1060,7 @@ class Steps:
                     results.append((True, "(green earlier on this tree: skipped)"))
                     continue
                 ok, text = self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
-                                   timeout=SPOT_CHUNK_TIMEOUT, write_log=False)
+                                   timeout=WAVE_SPOT_TIMEOUT if WAVE else SPOT_CHUNK_TIMEOUT, write_log=False)
                 results.append((ok, text))
                 if ok and tree:
                     done.append(key)
@@ -1712,7 +1734,11 @@ def set_aside_conflict(worktree: str, train: list[Entry], ref: str, why: list[st
     entry = next(e for e in train if e.ref == ref)
     train.remove(entry)
     files = ", ".join(why)[:300]
-    if merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, ref):
+    files_vs_trunk = merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, ref)
+    if files_vs_trunk and WAVE:
+        entry.move("pending")
+        dispatch_resolver(worktree, [(entry, files_vs_trunk)])
+    elif files_vs_trunk:
         hold_for_author(entry, "CONFLICT", f"with {ORIGIN_TRUNK}: {files}{resolve_task(entry.lane)}", worktree)
     else:
         entry.move("pending")
@@ -1828,11 +1854,13 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
     generated files of the merged tree, always runs."""
     if resume_at == LAND:
         return "", ""
-    full = needs_full_gate(worktree)
-    log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, smoke, bootstrap'})")
-    stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))),
-              ("smoke", steps.smoke),
-              ("full gate", steps.gate) if full else ("bootstrap", steps.bootstrap_gate))
+    full = not WAVE and needs_full_gate(worktree)
+    stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))))
+    if WAVE:
+        log("GATE wave (preflight, regen, the lanes' tests; master-ci runs the full tier after the landing)")
+    else:
+        log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, smoke, bootstrap'})")
+        stages += (("smoke", steps.smoke), ("full gate", steps.gate) if full else ("bootstrap", steps.bootstrap_gate))
     names = [name for name, _ in stages]
     resume_at = names[-1] if resume_at == GATE_STAGE else resume_at
     first = names.index(resume_at) if resume_at in names else 0
@@ -1886,6 +1914,17 @@ def settle_landed(worktree: str, train: list[Entry]) -> list[Entry]:
     return rest
 
 
+def unresolved_conflicts(worktree: str) -> list[str]:
+    """The conflicted changes (jj) or unmerged paths (git) in HEAD's history: what must never be pushed."""
+    if merge_queue._is_jj(worktree):
+        out = subprocess.run(["jj", "log", "--no-graph", "-r", "conflicts() & ::@",
+                              "-T", 'change_id.short() ++ "\\n"'], cwd=worktree, capture_output=True, text=True)
+        if out.returncode != 0:
+            return [f"(jj log failed: {out.stderr.strip()[-200:]})"]  # unknown is not clean
+        return out.stdout.split()
+    return sorted(set(git(worktree, "diff", "--name-only", "--diff-filter=U").stdout.split()))
+
+
 def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
     """Fast-forward master to the green train; ("", "") when it landed.  If master moved, origin/<trunk> is merged
     into integ (generated-file conflicts resolved and regenerated) and only the spot checks run again."""
@@ -1894,6 +1933,9 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
             return "fetch", "git fetch origin failed: cannot tell whether master or integ moved"
         if not EVICT and rev(worktree, f"origin/{INTEG}") != rev(worktree, "HEAD"):
             return "moved", f"origin/{INTEG} moved during the train"
+        bad = unresolved_conflicts(worktree)
+        if bad:  # never push a conflicted tree (QueueLife NoConflictedPush): the batch is merged again
+            return "conflict", f"CONFLICT unresolved in the candidate: {' '.join(bad)[:300]}"
         record_landing(worktree, train)
         with push_lock():
             pushed = git(worktree, "push", "-q", "origin", f"HEAD:{TRUNK}")
@@ -2847,6 +2889,9 @@ def pick_batch(waiting: list[Entry], clash) -> list[Entry]:
     Priority lanes go first and batch among themselves (a quiet one alone, else up to MAX_BATCH that are not quiet,
     clash-aware); non-priority lanes never join a priority batch.  With no priority lane: a quiet lane alone when
     it is the oldest, else the oldest MAX_BATCH lanes that are not quiet."""
+    if WAVE:  # every lane: priority ones first; a quiet lane still rides alone
+        lanes = sorted(waiting, key=lambda e: not e.priority)
+        return lanes[:1] if lanes and lanes[0].quiet else [e for e in lanes if not e.quiet]
     gated = [e for e in waiting if e.lane_path not in LANDS_ALONE]
     prio = [e for e in gated if e.priority]
     pool = prio or gated
@@ -2889,6 +2934,60 @@ def premerge_check(worktree: str, e: Entry) -> bool:
     return True
 
 
+def wave_premerge(worktree: str, e: Entry) -> list[str]:
+    """The files the lane conflicts in with origin/<trunk> outside the generated ones ([] when it merges)."""
+    try:
+        files = merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, e.ref)
+        auto = merge_queue.auto_resolved_files(worktree, ORIGIN_TRUNK, e.ref)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if auto and not files:
+        log(f"AUTO-RESOLVED {e.lane} {', '.join(auto)[:300]}")
+    return files
+
+
+def resolver_due(e: Entry, tip: str, at: float) -> bool:
+    """A conflicted lane needs a resolver: none was sent for this tip, or the last one pushed nothing in RESOLVE_SECONDS."""
+    return e.resolve_tip != tip or at - e.resolve_since >= RESOLVE_SECONDS
+
+
+def append_bug(item: dict) -> bool:
+    """Append one entry to the bug queue (its dispatcher starts the fixer); False when its id is there already."""
+    path = os.path.expanduser(BUGS_JSONL)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with file_lock("bugs"):
+        with contextlib.suppress(FileNotFoundError), open(path, encoding="utf-8") as f:
+            if any(json.loads(line).get("id") == item["id"] for line in f if line.strip().startswith("{")):
+                return False
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(item) + "\n")
+    return True
+
+
+def dispatch_resolver(worktree: str, conflicted: list[tuple[Entry, list[str]]], at: float | None = None) -> str:
+    """ONE resolver for the wave's lanes that conflict with the trunk: each gets its conflicted merge as a jj change
+    (resolve_task) and one bug queue entry names them all.  The lanes stay pending (never needs-author): a pushed
+    resolution moves the lane and it rides the next wave; one not pushed in RESOLVE_SECONDS is dispatched again.
+    The entry's id, "" when nothing was due."""
+    at = time.time() if at is None else at
+    due = [(e, files) for e, files in conflicted if resolver_due(e, rev(worktree, e.ref), at)]
+    if not due:
+        return ""
+    tasks = []
+    for e, files in due:
+        tip = rev(worktree, e.ref)
+        update_entry(e.path, resolve_tip=tip, resolve_since=at)
+        tasks.append(f"{e.lane} at {tip[:9]}: {', '.join(files)[:300]}{resolve_task(e.lane)}")
+    lanes = [e.lane for e, _ in due]
+    bug = f"wave-conflict-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(at))}"
+    append_bug({"id": bug, "area": "queue: wave merge conflict", "severity": "blocks-landing", "lanes": lanes,
+                "summary": f"Resolve in ONE pass the conflicts of {' '.join(lanes)} with {ORIGIN_TRUNK} and push each "
+                           "lane's resolution to its branch (the queue lands it in the next wave).",
+                "repro": "; ".join(tasks)})
+    log(f"RESOLVE {' '.join(lanes)}: one resolver dispatched (bug queue {bug}); the wave goes on without them")
+    return bug
+
+
 def next_train(worktree: str, steps) -> list[Entry]:
     """The batch to run: the one a stopped runner left (resumed on origin/integ), else a new one of the pending
     gated lanes that are not on master yet (pick_batch).  It can come back empty when every lane conflicted."""
@@ -2906,16 +3005,24 @@ def next_train(worktree: str, steps) -> list[Entry]:
                 await_fix(worktree, steps, train)
         return train
     waiting = []
+    conflicted: list[tuple[Entry, list[str]]] = []
     for e in pending():
-        if e.lane_path in LANDS_ALONE:  # the fast path's (fast_lane.land records its landing with the merge)
+        if e.lane_path in LANDS_ALONE and not WAVE:  # the fast path's (fast_lane.land records its landing with the merge)
             continue
         if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
             e.move("landed", commit="already on master")  # landed some other way since it was queued
             log(f"LANDED {e.lane} (already on master)")
         elif backed_off(e):
             continue
+        elif WAVE and not held(worktree, e):
+            files = wave_premerge(worktree, e)
+            if files:
+                conflicted.append((e, files))
+            else:
+                waiting.append(e)
         elif not held(worktree, e) and (not CONFLICTS_TO_AUTHOR or premerge_check(worktree, e)):
             waiting.append(e)
+    dispatch_resolver(worktree, conflicted)
     if PRECHECK:  # a gated lane joins a batch only with its solo check green at this tip (fast_lane.precheck); priority lanes are exempt
         waiting = [e for e in waiting if e.priority or e.checked_at == rev(worktree, e.ref)]
     train += pick_batch(waiting, clashes_with(worktree))
@@ -2979,11 +3086,12 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
     log(f"RUNNER started pid={os.getpid()} worktree={worktree} code={code}")
     if fetch_or_log(worktree):
         migrate(worktree)
-    if args.forever:
+    if args.forever and not WAVE:
         threading.Thread(target=fast_lane.loop, args=(fast_worktree, fast_steps, main, pause), daemon=True,
                          name="fast-lanes").start()
         threading.Thread(target=fast_lane.precheck_loop, args=(precheck_worktree, precheck_steps, pause), daemon=True,
                          name="prechecks").start()
+    if args.forever:
         threading.Thread(target=fast_lane.release_loop, args=(main, time.sleep), daemon=True,
                          name="releases").start()
     idle_since = time.time()
@@ -2993,7 +3101,10 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
                 break
             pause(60.0)
             continue
-        if not args.forever and (fast_lane.run_pass(fast_worktree, fast_steps, main)
+        if WAVE:  # what the fast path's thread did besides landing: master-ci's verdicts, and the TTFC of installs
+            fast_lane.check_master_ci(worktree, steps)
+            ttfc_pass(worktree)
+        elif not args.forever and (fast_lane.run_pass(fast_worktree, fast_steps, main)
                                  or PRECHECK and fast_lane.precheck_one(fast_worktree, fast_steps)):
             idle_since = time.time()
         if args.forever and code_stamp(main) != stamp and fast_lane.take_idle():
@@ -3005,6 +3116,8 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
         if train:
             run_train(worktree, train, steps)
             after_landing(main)
+            if WAVE:  # TTFC: the autopilot installs the new compiler now (smoke only), not at its next timer tick
+                kick_autopilot()
             steps.publish()
             steps.candidate_seed()
             idle_since = time.time()
@@ -3016,6 +3129,67 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
         pause(min(60.0, args.idle) if args.idle else 60.0)
     log("RUNNER idle, exiting")
     return 0
+
+
+def kick_autopilot() -> None:
+    """Start the autopilot's install pass now (publish_o2, bootstrap, smoke); never waits."""
+    done = systemctl("start", "--no-block", AUTOPILOT_SERVICE)
+    if done.returncode != 0:
+        log(f"NOTE could not start {AUTOPILOT_SERVICE}: {last_lines(done.stderr, 2)}")
+
+
+def installed_sha() -> str:
+    """The trunk commit whose compiler the autopilot installed last ("" when unknown)."""
+    with contextlib.suppress(OSError, ValueError), open(os.path.expanduser(AUTOPILOT_STATE), encoding="utf-8") as f:
+        return str(json.load(f).get("installed", ""))
+    return ""
+
+
+def iso_seconds(stamp: str) -> float | None:
+    with contextlib.suppress(ValueError):
+        return datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    return None
+
+
+TTFC_RECENT = 2 * 86400  # landed entries older than this (file mtime) are not looked at again
+
+
+def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
+    """Log `TTFC <lane> <seconds>` once for each landed lane whose merge the installed compiler contains: the time
+    from its `queue add` to now (the pass runs within a minute of the install).  The (lane, seconds) logged."""
+    installed = installed_sha()
+    if not installed:
+        return []
+    at = time.time() if at is None else at
+    done = []
+    for e in entries("landed"):
+        with contextlib.suppress(OSError, ValueError):
+            if at - os.path.getmtime(e.path) > TTFC_RECENT:
+                continue
+            with open(e.path, encoding="utf-8") as f:
+                data = json.load(f)
+            added = iso_seconds(data.get("added", ""))
+            merge = data.get("merge", "")
+            if "ttfc" in data or added is None or not merge:
+                continue
+            if git(worktree, "merge-base", "--is-ancestor", merge, installed).returncode != 0:
+                continue
+            seconds = int(at - added)
+            update_entry(e.path, ttfc=seconds)
+            log(f"TTFC {e.lane} {seconds}")
+            done.append((e.lane, seconds))
+    return done
+
+
+TTFC_LINE = re.compile(r"\bTTFC (\S+) (\d+)$")
+
+
+def ttfc_median(lines: list[str], window: int = TTFC_WINDOW) -> tuple[int, int] | None:
+    """(median seconds, count) of the newest `window` TTFC lines of the queue log; None when there are none."""
+    values = [int(m.group(2)) for line in lines if (m := TTFC_LINE.search(line))][-window:]
+    if not values:
+        return None
+    return int(statistics.median(values)), len(values)
 
 
 def code_stamp(main: str) -> str:

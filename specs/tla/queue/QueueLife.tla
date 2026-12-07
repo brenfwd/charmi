@@ -30,11 +30,20 @@
 (*               tested; FALSE: the code: at their branches' tips now     *)
 (*   RecordAtomic      the push and the landed record are one step        *)
 (*               (FALSE: the code: a crash can fall between them)         *)
+(*   Wave        queue_runner.WAVE (2026-12-07): every pending lane rides *)
+(*               the batch, no precheck and no smoke before the push;     *)
+(*               master-ci after the landing reverts a smoke-breaking     *)
+(*               lane (MasterCI); a lane that conflicts gets a resolver   *)
+(*               (Resolve), it is never held for its author               *)
+(*   Guard       land() refuses a conflicted tree (unresolved_conflicts)  *)
+(* Conflicts: Clash holds lane versions that conflict with any other      *)
+(* lane's work (the trunk's or the batch's).                              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Lanes, FastLanes, MaxV, MaxCrash, MaxSplit, NeedsAB,
-          SpotScope, HoldAtChecked, EvictKeepsTips, DevStamp, ProgressPersist, ReleaseRecheck, RecordAtomic
+          SpotScope, HoldAtChecked, EvictKeepsTips, DevStamp, ProgressPersist, ReleaseRecheck, RecordAtomic,
+          Wave, Guard, Clash
 
 Gated == Lanes \ FastLanes
 Releasers == {"thread", "pass"}   \* fast_lane.release_loop; fast_lane.run_pass
@@ -60,11 +69,13 @@ VARIABLES
     lastGreen,  \* ghost: <<tree, lane>> chunks of the last spot run that ran green (what the record held)
     innocent,   \* ghost: a lane held for smoke at a version that breaks nothing
     noMerge,    \* ghost: lanes recorded landed without their merge (revert_culprit cannot find them)
-    badRelease  \* ghost: a lane released while its branch is still at its held_at
+    badRelease, \* ghost: a lane released while its branch is still at its held_at
+    resolving,  \* lane -> a resolver was dispatched for its conflict (dispatch_resolver)
+    conflictPushed  \* ghost: the trunk was pushed with a conflict in it
 
 vars == <<spotBad, smokeBad, tip, loc, heldAt, checkedV, trunk, B, mt, bbase, bpc, landing, runId,
           prog, dev, fpc, fl, fv, fbase, rs, crashes, splits, hiddenRed, rerunGreen, lastGreen,
-          innocent, noMerge, badRelease>>
+          innocent, noMerge, badRelease, resolving, conflictPushed>>
 
 Pairs(S, f) == {<<l, f[l]>> : l \in S}
 LanesOf(T) == {p[1] : p \in T}
@@ -74,6 +85,11 @@ ChunkRed(l, T) == \E p \in T : p[1] = l /\ (p \in spotBad \/ ~(Needs(l) \subsete
 TreeRed(T) == \E l \in LanesOf(T) : ChunkRed(l, T)
 SmokeRed(T) == T \cap smokeBad # {}
 Tree == bbase \cup Pairs(B, mt)
+NoClash == {}
+ClashA == {<<"a", 1>>}   \* lane a's first version conflicts with any other lane's work
+\* merging the lane versions `new` onto tree T conflicts: a clashing version meets another lane's work (its
+\* resolver's next version does not clash)
+Conflicted(T, new) == \E p \in new \cap Clash : \E q \in T \cup new : q[1] # p[1]
 
 Init ==
     /\ spotBad \in SUBSET {<<l, v>> : l \in Lanes, v \in 1..(MaxV - 1)}
@@ -90,9 +106,10 @@ Init ==
     /\ crashes = 0 /\ splits = 0
     /\ hiddenRed = FALSE /\ rerunGreen = FALSE /\ lastGreen = {} /\ innocent = FALSE
     /\ noMerge = {} /\ badRelease = FALSE
+    /\ resolving = [l \in Lanes |-> FALSE] /\ conflictPushed = FALSE
 
 Rigid == UNCHANGED <<spotBad, smokeBad>>
-Ghosts == UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, noMerge, badRelease>>
+Ghosts == UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, noMerge, badRelease, resolving, conflictPushed>>
 BatchVars == <<B, mt, bbase, bpc, landing, runId, prog, dev>>
 FastVars == <<fpc, fl, fv, fbase>>
 
@@ -106,13 +123,45 @@ Hold(l, v) ==
 Push(l) ==
     /\ loc[l] # "landed" /\ tip[l] < MaxV
     /\ tip' = [tip EXCEPT ![l] = @ + 1]
+    /\ resolving' = [resolving EXCEPT ![l] = FALSE]   \* a new tip: its own resolution, or a new dispatch (resolver_due)
     /\ UNCHANGED <<loc, heldAt, checkedV, trunk, rs, crashes, splits>> /\ UNCHANGED BatchVars
+    /\ UNCHANGED FastVars /\ Rigid
+    /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, noMerge, badRelease, conflictPushed>>
+
+(* A pending lane that conflicts with the trunk gets the wave's one resolver (dispatch_resolver: a bug queue
+   entry); it stays pending.  The resolver pushes the resolution (Resolve, fair: the dispatcher re-sends it after
+   RESOLVE_SECONDS) and the lane rides a later wave. *)
+Dispatch(l) ==
+    /\ Wave /\ loc[l] = "pending" /\ ~resolving[l] /\ Conflicted(trunk, {<<l, tip[l]>>})
+    /\ resolving' = [resolving EXCEPT ![l] = TRUE]
+    /\ UNCHANGED <<tip, loc, heldAt, checkedV, trunk, rs, crashes, splits>> /\ UNCHANGED BatchVars
+    /\ UNCHANGED FastVars /\ Rigid
+    /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, noMerge, badRelease, conflictPushed>>
+
+Resolve(l) ==
+    /\ resolving[l] /\ tip[l] < MaxV
+    /\ tip' = [tip EXCEPT ![l] = @ + 1] /\ resolving' = [resolving EXCEPT ![l] = FALSE]
+    /\ UNCHANGED <<loc, heldAt, checkedV, trunk, rs, crashes, splits>> /\ UNCHANGED BatchVars
+    /\ UNCHANGED FastVars /\ Rigid
+    /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, noMerge, badRelease, conflictPushed>>
+
+(* master-ci after a landing (Wave: nothing ran smoke before the push): a smoke-breaking lane on the trunk is
+   reverted and held for its author (fast_lane.act_on_verdict, revert_culprit; the bug queue's fixer). *)
+MasterCI ==
+    /\ Wave
+    /\ \E p \in trunk \cap smokeBad :
+        /\ loc[p[1]] = "landed"
+        /\ trunk' = trunk \ {p}
+        /\ loc' = [loc EXCEPT ![p[1]] = "na"]
+        /\ heldAt' = [heldAt EXCEPT ![p[1]] = p[2]]
+        /\ checkedV' = [checkedV EXCEPT ![p[1]] = p[2]]
+    /\ UNCHANGED <<tip, rs, crashes, splits>> /\ UNCHANGED BatchVars
     /\ UNCHANGED FastVars /\ Rigid /\ Ghosts
 
 (* fast_lane.precheck: a pending gated lane alone on the trunk (preflight, its tests, its smoke): green sets
    checkedV to its tip (`checked_at`); a lane-local failure holds it for its author now.  Concurrent with the batch. *)
 Precheck(l) ==
-    /\ l \in Gated /\ loc[l] = "pending" /\ checkedV[l] # tip[l]
+    /\ ~Wave /\ l \in Gated /\ loc[l] = "pending" /\ checkedV[l] # tip[l]
     /\ IF <<l, tip[l]>> \in spotBad \cup smokeBad
           THEN Hold(l, tip[l])
           ELSE checkedV' = [checkedV EXCEPT ![l] = tip[l]] /\ UNCHANGED <<loc, heldAt>>
@@ -123,7 +172,8 @@ Precheck(l) ==
    their tips (`Prechecked`: next_train drops the others). *)
 Pick ==
     /\ bpc = "idle" /\ \A l \in Lanes : loc[l] # "train"
-    /\ \E S \in SUBSET {l \in Gated : loc[l] = "pending" /\ checkedV[l] = tip[l] /\ <<l, tip[l]>> \notin trunk} :
+    /\ \E S \in SUBSET {l \in Gated : loc[l] = "pending" /\ (Wave \/ checkedV[l] = tip[l]) /\ <<l, tip[l]>> \notin trunk
+                                     /\ ~(Wave /\ Conflicted(trunk, {<<l, tip[l]>>}))} :   \* wave_premerge
         /\ S # {}
         /\ B' = S /\ mt' = [l \in Lanes |-> IF l \in S THEN tip[l] ELSE mt[l]]
         /\ loc' = [l \in Lanes |-> IF l \in S THEN "train" ELSE loc[l]]
@@ -150,7 +200,7 @@ ResumeLanded ==
         /\ noMerge' = noMerge \cup T
     /\ UNCHANGED <<tip, heldAt, checkedV, trunk, rs, crashes, splits>> /\ UNCHANGED BatchVars
     /\ UNCHANGED FastVars /\ Rigid
-    /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, badRelease>>
+    /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, badRelease, resolving, conflictPushed>>
 
 ReuseOK ==
     \/ prog.tree = Tree
@@ -179,14 +229,14 @@ Spot ==
                      ELSE [tree |-> Tree, base |-> bbase, lanes |-> Pairs(B, mt), run |-> runId,
                            done |-> reused \cup green]
           /\ IF red = {}
-               THEN /\ bpc' = IF landing THEN "land" ELSE "smoke"
+               THEN /\ bpc' = IF landing \/ Wave THEN "land" ELSE "smoke"
                     /\ UNCHANGED <<loc, heldAt, checkedV, B, mt, bbase, landing>>
              ELSE IF Cardinality(B) = 1
                THEN /\ Hold(CHOOSE l \in B : TRUE, mt[CHOOSE l \in B : TRUE])
                     /\ B' = {} /\ bpc' = "idle" /\ landing' = FALSE /\ UNCHANGED <<mt, bbase>>
              ELSE \E l \in red : Evict(l, "spot")
     /\ UNCHANGED <<tip, trunk, runId, dev, rs, crashes, splits>>
-    /\ UNCHANGED FastVars /\ Rigid /\ UNCHANGED <<innocent, noMerge, badRelease>>
+    /\ UNCHANGED FastVars /\ Rigid /\ UNCHANGED <<innocent, noMerge, badRelease, resolving, conflictPushed>>
 
 (* Steps.smoke on ensure_dev_charmc's compiler; red -> base probe, hold, bisect (probe_smoke) or split. *)
 Smoke ==
@@ -213,22 +263,30 @@ Smoke ==
                      /\ B' = {} /\ bpc' = "idle" /\ landing' = FALSE
                      /\ UNCHANGED <<heldAt, checkedV, mt, bbase, innocent>>
     /\ UNCHANGED <<tip, trunk, runId, prog, rs, crashes>>
-    /\ UNCHANGED FastVars /\ Rigid /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, noMerge, badRelease>>
+    /\ UNCHANGED FastVars /\ Rigid /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, noMerge, badRelease, resolving, conflictPushed>>
 
 (* land(): push under push_lock when the trunk has not moved; else merge the trunk in, spot checks again. *)
 Land ==
     /\ bpc = "land"
-    /\ IF trunk = bbase
-         THEN /\ trunk' = Tree
-              /\ IF RecordAtomic
-                   THEN /\ loc' = [l \in Lanes |-> IF l \in B THEN "landed" ELSE loc[l]]
-                        /\ B' = {} /\ bpc' = "idle"
-                   ELSE /\ bpc' = "record" /\ UNCHANGED <<loc, B>>
-              /\ UNCHANGED <<bbase, landing>>
-         ELSE /\ bbase' = trunk /\ bpc' = "spot" /\ landing' = TRUE
-              /\ UNCHANGED <<trunk, loc, B>>
+    /\ IF trunk # bbase
+         THEN /\ bbase' = trunk /\ bpc' = "spot" /\ landing' = TRUE
+              /\ UNCHANGED <<trunk, loc, B, conflictPushed, resolving>>
+       ELSE IF Guard /\ Conflicted(bbase, Pairs(B, mt))   \* unresolved_conflicts: merged again; the clashing lanes get a resolver
+         THEN LET out == {l \in B : <<l, mt[l]>> \in Clash} IN
+              /\ B' = B \ out /\ bpc' = IF B \ out = {} THEN "idle" ELSE "spot"
+              /\ loc' = [l \in Lanes |-> IF l \in out THEN "pending" ELSE loc[l]]
+              /\ resolving' = [l \in Lanes |-> resolving[l] \/ (l \in out /\ tip[l] = mt[l])]   \* a lane pushed meanwhile is merged afresh
+              /\ UNCHANGED <<trunk, bbase, landing, conflictPushed>>
+       ELSE /\ trunk' = Tree
+            /\ conflictPushed' = (conflictPushed \/ Conflicted(bbase, Pairs(B, mt)))
+            /\ IF RecordAtomic
+                 THEN /\ loc' = [l \in Lanes |-> IF l \in B THEN "landed" ELSE loc[l]]
+                      /\ B' = {} /\ bpc' = "idle"
+                 ELSE /\ bpc' = "record" /\ UNCHANGED <<loc, B>>
+            /\ UNCHANGED <<bbase, landing, resolving>>
     /\ UNCHANGED <<tip, heldAt, checkedV, mt, runId, prog, dev, rs, crashes, splits>>
-    /\ UNCHANGED FastVars /\ Rigid /\ Ghosts
+    /\ UNCHANGED FastVars /\ Rigid
+    /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, noMerge, badRelease>>
 
 (* run_batch's last loop: e.move("landed", merge=merge_of(...)). *)
 Record ==
@@ -286,7 +344,7 @@ RMove(r, l) ==
     /\ rs' = [rs EXCEPT ![r][l] = 0]
     /\ UNCHANGED <<tip, heldAt, checkedV, trunk, crashes, splits>> /\ UNCHANGED BatchVars
     /\ UNCHANGED FastVars /\ Rigid
-    /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, noMerge>>
+    /\ UNCHANGED <<hiddenRed, rerunGreen, lastGreen, innocent, noMerge, resolving, conflictPushed>>
 
 (* The runner dies (systemd restarts it): threads' memory lost; files, origin and build/dev stay. *)
 Crash ==
@@ -299,7 +357,8 @@ Crash ==
 
 Runner == Pick \/ (\E l \in Lanes : Precheck(l)) \/ Resume \/ ResumeLanded \/ Spot \/ Smoke \/ Land \/ Record
           \/ (\E l \in Lanes : FPrepare(l)) \/ FCheck \/ FPush \/ FRecord
-          \/ \E r \in Releasers, l \in Lanes : RList(r, l) \/ RMove(r, l)
+          \/ (\E r \in Releasers, l \in Lanes : RList(r, l) \/ RMove(r, l))
+          \/ MasterCI \/ (\E l \in Lanes : Dispatch(l) \/ Resolve(l))
 
 Next == Runner \/ Crash \/ \E l \in Lanes : Push(l)
 
@@ -308,6 +367,7 @@ Fairness ==
     /\ WF_vars(Land) /\ WF_vars(Record) /\ WF_vars(FCheck) /\ WF_vars(FPush) /\ WF_vars(FRecord)
     /\ \A l \in Lanes : WF_vars(FPrepare(l)) /\ WF_vars(Precheck(l))
     /\ \A r \in Releasers, l \in Lanes : WF_vars(RList(r, l)) /\ WF_vars(RMove(r, l))
+    /\ WF_vars(MasterCI) /\ \A l \in Lanes : WF_vars(Dispatch(l)) /\ WF_vars(Resolve(l))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -315,10 +375,18 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK ==
     /\ tip \in [Lanes -> Versions] /\ loc \in [Lanes -> Locs]
     /\ heldAt \in [Lanes -> 0..MaxV] /\ bpc \in {"idle", "spot", "smoke", "land", "record"}
-    /\ fpc \in {"idle", "check", "push", "record"} /\ B \subseteq Gated
+    /\ fpc \in {"idle", "check", "push", "record"} /\ B \subseteq Gated /\ resolving \in [Lanes -> BOOLEAN]
 
 \* The trunk only fast-forwards to trees whose checks the code ran: it is never red on a lane's tests.
+\* (Before the waves; Wave cfgs check EventuallyGreen instead.)
 TrunkGreen == ~TreeRed(trunk)
+\* A red trunk (a lane's tests, or the smoke nothing ran before a wave's push) is eventually green again.
+TrunkRed == TreeRed(trunk) \/ SmokeRed(trunk)
+EventuallyGreen == TrunkRed ~> ~TrunkRed
+\* land() never pushes a tree with an unresolved conflict
+NoConflictedPush == ~conflictPushed
+\* a wave never sends a conflicting lane to its author: it is resolved and lands
+ConflictLands == \A l \in Lanes : resolving[l] ~> ~resolving[l]
 \* spot progress stands in for a run only where the run would be green
 NoHiddenRed == ~hiddenRed
 \* a chunk the record shows green on this exact tree never runs again (a restart keeps the record)

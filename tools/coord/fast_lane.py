@@ -361,9 +361,27 @@ def act_on_verdict(worktree: str, steps, words: list[str]) -> bool:
     stages = " ".join(words[2:words.index("culprit")] if culprit else words[2:])
     who = culprit_detail(steps, culprit)
     qr.log(f"TRUNK RED {sha[:9]} {stages} " + (f"culprit {culprit[:9]} {who or 'unknown'} (fixer)" if culprit else "no culprit (fixer)"))
+    dispatch_trunk_fixer(worktree, sha, stages, culprit, who)
     if not culprit or not set(stages.split()) & set(REVERT_STAGES):
         return True
     return revert_culprit(worktree, steps, culprit, f"master-ci RED {stages} at {sha[:9]}")
+
+
+def dispatch_trunk_fixer(worktree: str, sha: str, stages: str, culprit: str, who: str) -> str:
+    """A master-ci RED is fixed forward: one bug queue entry per red trunk commit names the stages and the lane
+    whose merge master-ci's bisect blamed, and the bug dispatcher starts its fixer.  Landings go on meanwhile.
+    The entry's id, "" when it was there already."""
+    entry = landed_by_merge(worktree, culprit) if culprit else None
+    lane = entry.lane if entry else ""
+    bug = f"trunk-red-{sha[:9]}"
+    blame = f"culprit merge {culprit[:9]} ({lane or who or 'not a lane'})" if culprit else "no culprit named"
+    if not qr.append_bug({"id": bug, "area": "trunk: master-ci RED", "severity": "red-trunk", "lane": lane,
+                          "summary": f"master-ci RED at {sha[:9]}: {stages}; {blame}. Fix forward on {qr.ORIGIN_TRUNK} "
+                                     "and `./x queue add --priority` the fix (logs: ./x why master-ci).",
+                          "repro": f"./x why master-ci; git show {culprit or sha}"}):
+        return ""
+    qr.log(f"FIXER dispatched for the red trunk {sha[:9]} (bug queue {bug}; {blame})")
+    return bug
 
 
 def culprit_detail(steps, culprit: str) -> str:

@@ -52,7 +52,10 @@ def check_scratch_tracked(root: str = ROOT) -> list[str]:
 def recipes_stale(root: str = ROOT) -> bool:
     """Is the generated vendored-recipe table (charmc's recipes.charmi) out of date with tools/cdep_build.py's inputs?"""
     import cdep_build
-    with open(os.path.join(root, os.path.relpath(cdep_build.RECIPES_PATH, cdep_build.ROOT)), encoding="utf-8") as f:
+    path = os.path.join(root, os.path.relpath(cdep_build.RECIPES_PATH, cdep_build.ROOT))
+    if not os.path.isfile(path):  # a tree without charmc's backend (a test's scratch repo) has no table to be stale
+        return False
+    with open(path, encoding="utf-8") as f:
         return f.read() != cdep_build.recipes_charmi()
 
 

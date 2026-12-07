@@ -104,3 +104,13 @@ Found (2026-12-06):
   it after that lane's eviction (`resume_at` skips the earlier stages; spot progress carries over).  `spot_progress`
   also carries over after SPLIT, REQUEUE and DEFERRED, not only the eviction its docstring names (`_subset` vs a
   scope "evict").  master-ci's full tier is the backstop the docstring cites.
+
+## Waves (2026-12-07)
+
+`Wave=TRUE` models `queue_runner.WAVE`: every pending lane rides the batch (no precheck), nothing runs smoke before
+the push, and `MasterCI` reverts a smoke-breaking lane after the landing.  `Clash` names lane versions that conflict
+with other lanes' work: `Dispatch` (`dispatch_resolver`, one bug queue entry per wave) and `Resolve` (the resolver's
+push) replace the hold for the author; `Guard` is `land()`'s `unresolved_conflicts` check.  `TrunkGreen` (an
+invariant of the gated cfgs) becomes `EventuallyGreen` (a red trunk is eventually green), plus `NoConflictedPush`
+and `ConflictLands`.  `QueueLife_wave.cfg`: green with liveness (48,659 states).  `QueueLife_wave-noguard.cfg`:
+`NoConflictedPush` fails (two clashing lanes merged in one wave, pushed), which the guard prevents.

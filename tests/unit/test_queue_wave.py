@@ -1,0 +1,177 @@
+"""The queue's wave mode (queue_runner.WAVE, 2026-12-07 throughput directive): every pending lane rides one wave,
+a lane that conflicts with the trunk gets one resolver per wave through the bug queue (never its author), a
+conflicted tree is never pushed, master-ci RED dispatches a fixer, and TTFC is logged and summarized."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.join(os.path.dirname(os.path.dirname(HERE)), "tools")
+sys.path[:0] = [TOOLS, os.path.join(TOOLS, "coord")]
+# The runner module the other queue tests load (one module object: fast_lane binds to it); WAVE is patched per test.
+from tests.unit.test_queue_runner import fast_lane, qr  # noqa: E402
+import vcs  # noqa: E402
+
+
+def run(cwd, *argv):
+    done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise AssertionError(f"{' '.join(argv)}: {done.stderr}")
+    return done.stdout
+
+
+def lane(name, priority=False, quiet=False, path="gated"):
+    return SimpleNamespace(lane=name, priority=priority, quiet=quiet, lane_path=path)
+
+
+class QueueDirTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = tmp.name
+        env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.bugs = os.path.join(self.top, "bugs.jsonl")
+        for target, value in (("BUGS_JSONL", self.bugs), ("WAVE", True)):
+            patch = mock.patch.object(qr, target, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def bug_ids(self):
+        with open(self.bugs, encoding="utf-8") as f:
+            return [json.loads(line)["id"] for line in f]
+
+
+class WavePickTest(unittest.TestCase):
+    def test_every_lane_rides_the_wave_whatever_its_path_priority_first(self):
+        with mock.patch.object(qr, "WAVE", True):
+            lanes = [lane("a", path="fast"), lane("b", path="optimistic"), lane("c"), lane("d", priority=True)]
+            self.assertEqual([e.lane for e in qr.pick_batch(lanes, lambda *_: True)], ["d", "a", "b", "c"])
+
+    def test_a_quiet_lane_still_rides_alone(self):
+        with mock.patch.object(qr, "WAVE", True):
+            self.assertEqual([e.lane for e in qr.pick_batch([lane("q", quiet=True), lane("a")], None)], ["q"])
+            self.assertEqual([e.lane for e in qr.pick_batch([lane("a"), lane("q", quiet=True)], None)], ["a"])
+
+
+
+class ResolverTest(QueueDirTest):
+    def entry(self, name, **data):
+        path = os.path.join(qr.state("pending"), f"0001-{name}.json")
+        qr.write_entry(path, {"lane": name, "tests": "", **data})
+        return qr.Entry(path)
+
+    def dispatch(self, conflicted, at, tips):
+        with mock.patch.object(qr, "rev", lambda _w, ref: tips[ref]), \
+             mock.patch.object(qr, "resolve_task", lambda name: f"; resolve task: jj change ch-{name}"):
+            return qr.dispatch_resolver("wt", conflicted, at=at)
+
+    def test_one_resolver_for_all_the_waves_conflicts_and_the_lanes_stay_pending(self):
+        a, b = self.entry("a"), self.entry("b")
+        tips = {"origin/a": "a1" * 20, "origin/b": "b1" * 20}
+        bug = self.dispatch([(a, ["x.charmi"]), (b, ["y.py"])], 1000.0, tips)
+        self.assertEqual(self.bug_ids(), [bug])
+        with open(self.bugs, encoding="utf-8") as f:
+            item = json.loads(f.read())
+        self.assertEqual(item["lanes"], ["a", "b"])
+        self.assertIn("jj change ch-a", item["repro"])
+        self.assertIn("y.py", item["repro"])
+        self.assertEqual(sorted(os.listdir(qr.state("pending"))), ["0001-a.json", "0001-b.json"])
+        self.assertEqual(os.listdir(qr.state(qr.NEEDS_AUTHOR)), [])
+
+    def test_a_resolver_is_sent_again_only_for_a_new_tip_or_after_the_timeout(self):
+        a = self.entry("a")
+        tips = {"origin/a": "a1" * 20}
+        self.assertTrue(self.dispatch([(a, ["x"])], 1000.0, tips))
+        a = qr.Entry(a.path)
+        self.assertEqual(self.dispatch([(a, ["x"])], 1000.0 + qr.RESOLVE_SECONDS - 1, tips), "")
+        self.assertTrue(self.dispatch([(a, ["x"])], 1000.0 + qr.RESOLVE_SECONDS, tips))
+        a = qr.Entry(a.path)
+        tips["origin/a"] = "a2" * 20  # the resolver pushed, and the new tip conflicts again (the trunk moved)
+        self.assertTrue(self.dispatch([(a, ["x"])], 1000.0 + qr.RESOLVE_SECONDS + 5, tips))
+
+    def test_the_bug_queue_takes_an_id_once(self):
+        self.assertTrue(qr.append_bug({"id": "x"}))
+        self.assertFalse(qr.append_bug({"id": "x"}))
+        self.assertEqual(self.bug_ids(), ["x"])
+
+
+class TrunkFixerTest(QueueDirTest):
+    def test_a_red_verdict_dispatches_one_fixer_and_names_the_culprit_lane(self):
+        steps = SimpleNamespace(master_ci_dir=self.top)
+        culprit = SimpleNamespace(lane="ergo-ops")
+        with mock.patch.object(fast_lane, "landed_by_merge", lambda _w, _m: culprit), \
+             mock.patch.object(fast_lane, "revert_culprit", lambda *_: True):
+            fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
+            fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
+        self.assertEqual(self.bug_ids(), ["trunk-red-abc123def"])
+        with open(self.bugs, encoding="utf-8") as f:
+            self.assertEqual(json.loads(f.read())["lane"], "ergo-ops")
+
+
+class TtfcTest(QueueDirTest):
+    def test_the_median_of_the_newest_ten(self):
+        lines = [f"2026-12-07T00:00:00Z TTFC l{i} {i * 60}" for i in range(1, 13)] + ["x TTFC bad"]
+        self.assertEqual(qr.ttfc_median(lines), (450, 10))
+        self.assertIsNone(qr.ttfc_median(["nothing"]))
+
+    def test_a_landed_lane_is_timed_once_when_the_installed_compiler_contains_it(self):
+        path = os.path.join(qr.state("landed"), "0001-a.json")
+        qr.write_entry(path, {"lane": "a", "added": "2026-12-07T00:00:00Z", "merge": "m" * 40})
+        added = qr.iso_seconds("2026-12-07T00:00:00Z")
+        ancestor = SimpleNamespace(returncode=0)
+        with mock.patch.object(qr, "installed_sha", lambda: "i" * 40), \
+             mock.patch.object(qr, "git", lambda *_: ancestor):
+            os.utime(path, (added + 100, added + 100))
+            self.assertEqual(qr.ttfc_pass("wt", at=added + 125), [("a", 125)])
+            self.assertEqual(qr.ttfc_pass("wt", at=added + 130), [])
+
+
+@unittest.skipUnless(shutil.which("jj"), "jj is not installed")
+class NoConflictedPushTest(unittest.TestCase):
+    """The guard of land(): a candidate with a conflicted change in its history is never pushed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        top = os.path.realpath(tmp.name)
+        origin, main = os.path.join(top, "origin.git"), os.path.join(top, "main")
+        run(top, "git", "init", "-q", "--bare", "-b", "master", origin)
+        run(top, "git", "clone", "-q", origin, main)
+        for key, value in (("user.name", "t"), ("user.email", "t@example.com")):
+            run(main, "git", "config", key, value)
+        self.commit(main, "f.txt", "base\n", "base")
+        run(main, "git", "push", "-q", "origin", "HEAD:master")
+        for name in ("a", "b"):
+            run(main, "git", "checkout", "-q", "-B", name, "origin/master")
+            self.commit(main, "f.txt", f"{name}\n", name)
+            run(main, "git", "push", "-q", "origin", name)
+        self.queue = os.path.join(top, "charmi-queue")
+        self.assertTrue(vcs.runner_clone(self.queue, "origin/master", main))
+        run(self.queue, "git", "fetch", "-q", "origin")
+
+    @staticmethod
+    def commit(root, path, text, message):
+        with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+            f.write(text)
+        run(root, "git", "add", "-A")
+        run(root, "git", "commit", "-q", "-m", message)
+
+    def test_a_conflicted_merge_is_refused_a_clean_one_is_not(self):
+        run(self.queue, "jj", "new", "a@origin")
+        self.assertEqual(qr.unresolved_conflicts(self.queue), [])
+        run(self.queue, "jj", "new", "a@origin", "b@origin")
+        self.assertEqual(len(qr.unresolved_conflicts(self.queue)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
