@@ -104,6 +104,18 @@ class ResolverTest(QueueDirTest):
         self.assertFalse(qr.append_bug({"id": "x"}))
         self.assertEqual(self.bug_ids(), ["x"])
 
+    def test_the_bug_queue_does_not_re_append_an_open_bug_of_the_same_kind_and_lane(self):
+        self.assertTrue(qr.append_bug({"id": "w1", "area": "queue: wave merge conflict", "lanes": ["a", "b"]}))
+        self.assertFalse(qr.append_bug({"id": "w2", "area": "queue: wave merge conflict", "lanes": ["b", "a"]}))
+        self.assertTrue(qr.append_bug({"id": "w3", "area": "queue: wave merge conflict", "lanes": ["c"]}))
+        self.assertTrue(qr.append_bug({"id": "t1", "area": "trunk", "lane": "a", "stages": "corpus"}))
+        self.assertFalse(qr.append_bug({"id": "t2", "area": "trunk", "lane": "a", "stages": "corpus"}))
+        self.assertTrue(qr.append_bug({"id": "t3", "area": "trunk", "lane": "a", "stages": "perf"}))
+        with open(os.path.join(os.path.dirname(self.bugs), "bugs-dispatched.txt"), "w", encoding="utf-8") as f:
+            f.write("w1\n")  # the fixer for w1 was started: the bug is no longer open
+        self.assertTrue(qr.append_bug({"id": "w4", "area": "queue: wave merge conflict", "lanes": ["a", "b"]}))
+        self.assertEqual(self.bug_ids(), ["w1", "w3", "t1", "t3", "w4"])
+
     def test_the_bug_queue_path_never_is_the_live_file_in_a_test(self):
         with mock.patch.object(qr, "BUGS_JSONL", ""):
             self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
@@ -128,6 +140,11 @@ class TrunkFixerTest(QueueDirTest):
         self.assertEqual(self.bug_ids(), ["mci-red-corpus-ergo-ops"])
         with open(self.bugs, encoding="utf-8") as f:
             self.assertEqual(json.loads(f.read())["lane"], "ergo-ops")
+        with mock.patch.object(fast_lane, "landed_by_merge", lambda _w, _m: culprit), \
+             mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True), \
+             mock.patch.object(fast_lane, "revert_culprit", lambda *_: True):
+            fast_lane.act_on_verdict("wt", steps, ["bbb123def456", "RED", "corpus", "culprit", "fee1dead0000"])
+        self.assertEqual(self.bug_ids(), ["mci-red-corpus-ergo-ops"])  # the same open red on another master (id and bug_key)
 
     def test_a_sha_that_is_not_a_commit_dispatches_no_fixer(self):
         self.assertEqual(fast_lane.dispatch_trunk_fixer(os.path.dirname(__file__), "1281dafc0" + "0" * 31, "bootstrap", "", ""), "")
@@ -252,18 +269,22 @@ class TtfcTest(QueueDirTest):
 
     def test_a_landed_lane_is_timed_once_when_the_installed_compiler_contains_it(self):
         path = os.path.join(qr.state("landed"), "0001-a.json")
-        qr.write_entry(path, {"lane": "a", "added": "2026-12-07T00:00:00Z", "merge": "m" * 40})
-        added = qr.iso_seconds("2026-12-07T00:00:00Z")
+        qr.write_entry(path, {"lane": "a", "added": "2026-12-07T05:00:00Z", "merge": "m" * 40})
+        added = qr.iso_seconds("2026-12-07T05:00:00Z")
         ancestor = SimpleNamespace(returncode=0)
         log = os.path.join(self.top, "autopilot.log")
         with open(log, "w", encoding="utf-8") as f:
-            f.write("2026-12-07T00:01:00Z INSTALLED iiiiiiiii (trunk moved), smoke ok\n")
+            f.write("2026-12-07T05:01:00Z INSTALLED iiiiiiiii (trunk moved), smoke ok\n")
         with mock.patch.object(qr, "installed_sha", lambda: "i" * 40), \
              mock.patch.object(qr, "AUTOPILOT_LOG", log), \
              mock.patch.object(qr, "git", lambda *_: ancestor):
             os.utime(path, (added + 100, added + 100))
             self.assertEqual(qr.ttfc_pass("wt", at=added + 125), [("a", 60)])  # timed to the install's log line
             self.assertEqual(qr.ttfc_pass("wt", at=added + 130), [])
+            old = os.path.join(qr.state("landed"), "0000-old.json")  # queued before the waves: no backfill
+            qr.write_entry(old, {"lane": "old", "added": "2026-12-07T01:00:00Z", "merge": "m" * 40})
+            os.utime(old, (added + 100, added + 100))
+            self.assertEqual(qr.ttfc_pass("wt", at=added + 131), [])
 
 
     def test_a_wave_entry_without_a_merge_is_timed_by_its_landing_commit(self):

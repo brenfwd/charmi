@@ -358,7 +358,7 @@ def log_t2_verdict(worktree: str, steps, words: list[str]) -> bool:
 def dispatch_t2_fixer(sha: str, stage: str) -> str:
     """One bug queue entry for a T2 stage master-ci found red; its id, "" when the stage has one already."""
     bug = f"t2-red-{re.sub(r'[^A-Za-z0-9_.-]+', '-', stage)}"
-    if not qr.append_bug({"id": bug, "area": "trunk: master-ci T2 RED", "severity": "red-trunk",
+    if not qr.append_bug({"id": bug, "area": "trunk: master-ci T2 RED", "severity": "red-trunk", "stages": stage,
                           "summary": f"master-ci T2 stage {stage} RED at {sha[:9]}. Fix forward on {qr.ORIGIN_TRUNK} "
                                      "and `./x queue add --priority` the fix (logs: ./x why master-ci).",
                           "repro": f"./ci.sh --only={stage}; ./x why master-ci"}):
@@ -403,7 +403,7 @@ def dispatch_trunk_fixer(worktree: str, sha: str, stages: str, culprit: str, who
     stage = stages.split()[0] if stages.split() else "unknown"
     bug = f"mci-red-{re.sub(r'[^A-Za-z0-9_.-]+', '-', stage)}-{lane}" if lane else f"trunk-red-{sha[:9]}"
     blame = f"culprit merge {culprit[:9]} ({lane or who or 'not a lane'})" if culprit else "no culprit named"
-    if not qr.append_bug({"id": bug, "area": "trunk: master-ci RED", "severity": "red-trunk", "lane": lane,
+    if not qr.append_bug({"id": bug, "area": "trunk: master-ci RED", "severity": "red-trunk", "lane": lane, "stages": stages,
                           "summary": f"master-ci RED at {sha[:9]}: {stages}; {blame}. Fix forward on {qr.ORIGIN_TRUNK} "
                                      "and `./x queue add --priority` the fix (logs: ./x why master-ci).",
                           "repro": f"./x why master-ci; git show {culprit or sha}"}):

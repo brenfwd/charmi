@@ -26,6 +26,8 @@ Python: `import vcs` (tools/ on sys.path).  Shell: `. tools/coord/vcs.sh` for th
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import json
 import os
 import re
 import shutil
@@ -354,6 +356,76 @@ def worktree_add(path: str, branch_name: str, base: str = "", cwd: str = ".", de
         _jj(path, "describe", "--quiet", "-m", intent)
 
 
+OWNERS_FILE = "charmi-workspace-owners.json"  # in the shared git dir: {checkout realpath: owner}
+
+
+def default_owner() -> str:
+    """Who is adding a workspace when `--owner` names no agent id: the caller's pid."""
+    return str(os.getppid())
+
+
+def _owner_live(owner: str) -> bool:
+    """A pid owner is live while the process exists; an agent id until workspace-remove clears it."""
+    if not owner.isdigit():
+        return True
+    try:
+        os.kill(int(owner), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+@contextlib.contextmanager
+def _owners(cwd: str):
+    """The owner registry (a dict, saved on exit) under an exclusive lock."""
+    path = os.path.join(git_dir(cwd), OWNERS_FILE)
+    with open(path + ".lock", "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path, encoding="utf-8") as f:
+                table = json.load(f)
+        except (FileNotFoundError, ValueError):
+            table = {}
+        yield table
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(table, f, indent=1, sort_keys=True)
+
+
+def _clear_owner(path: str, cwd: str) -> None:
+    with _owners(cwd) as table:
+        table.pop(os.path.realpath(path), None)
+
+
+def workspace_owner(path: str, cwd: str = ".") -> str:
+    """The live owner recorded for the checkout at `path`, "" when none or its process is gone."""
+    with _owners(cwd) as table:
+        owner = table.get(os.path.realpath(path), "")
+    return owner if owner and _owner_live(owner) else ""
+
+
+def workspace_add(path: str, branch_name: str, base: str = "", owner: str = "", cwd: str = ".",
+                  intent: str = "") -> str:
+    """`worktree_add` that records `owner` (default_owner()) for the checkout; refused while another LIVE owner holds
+    it (two agents in one workspace overwrite each other's work).  Returns the owner."""
+    owner = owner or default_owner()
+    key = os.path.realpath(path)
+    with _owners(cwd) as table:
+        held = table.get(key, "")
+        if held and held != owner and _owner_live(held):
+            raise VcsError(f"workspace {path} is owned by {held}; pick another name or wait for `workspace-remove`")
+        table[key] = owner
+    try:
+        if not os.path.isdir(path):
+            worktree_add(path, branch_name, base, cwd, intent=intent)
+    except VcsError:
+        with _owners(cwd) as table:
+            table.pop(key, None)
+        raise
+    return owner
+
+
 def worktree_remove(path: str, cwd: str = ".", force: bool = False) -> None:
     """Remove the checkout at `path`; refused with uncommitted changes unless `force`."""
     main = main_checkout(cwd)
@@ -446,6 +518,7 @@ def workspace_remove(name: str, cwd: str = ".", force: bool = False) -> str:
             raise VcsError(f"worktree {name} has unsaved work ({'; '.join(problems)}); commit and "
                            f"`git push -u origin <branch>`, or pass --force")
         git(main, "worktree", "remove", "--force", path, check=True)
+        _clear_owner(path, cwd)
         return path
     snapshot(path)
     lost = _jj(path, "log", "--no-graph", "-r", f"(::{name}@ ~ ::remote_bookmarks()) ~ empty()", "-T",
@@ -459,6 +532,7 @@ def workspace_remove(name: str, cwd: str = ".", force: bool = False) -> str:
                        f"(describe the change first), or pass --force")
     _jj(main, "workspace", "forget", name, read_only=True)
     shutil.rmtree(path, ignore_errors=True)
+    _clear_owner(path, cwd)
     return path
 
 
@@ -626,7 +700,7 @@ OPS = {  # CLI: op -> (function, number of positional args it takes at least, pr
     "branch-delete": branch_delete, "worktree-add": worktree_add, "worktree-remove": worktree_remove,
     "git-worktree-add": git_worktree_add, "git-worktree-remove": git_worktree_remove, "merge": merge,
     "fast-forward": fast_forward, "resolve": resolve, "conflicts": conflicts, "undo": undo, "op-log": op_log,
-    "rebase": rebase, "workspace-remove": workspace_remove, "workspace-path": workspace_path, "blocking-changes": blocking_changes,
+    "rebase": rebase, "workspace-remove": workspace_remove, "workspace-owner": workspace_owner, "workspace-path": workspace_path, "blocking-changes": blocking_changes,
 }
 USAGE = """usage: vcs.py [-C DIR] OP [ARGS]
   kind | root | main | git-dir | head | branch        detected VCS, checkout top, main checkout, shared .git, ...
@@ -636,6 +710,8 @@ USAGE = """usage: vcs.py [-C DIR] OP [ARGS]
   commit MSG [PATH...] | fetch [REMOTE [REF...]] | push BRANCH [SRC] [--force] | branch-delete NAME [--force]
   worktree-add PATH BRANCH [BASE] | worktree-remove PATH [--force]
   git-worktree-add PATH REF | git-worktree-remove PATH
+  workspace-add PATH BRANCH [BASE] [--owner ID]       worktree-add that records an owner; a second live owner is refused
+  workspace-owner PATH                                the live owner of a checkout
   workspace-remove NAME [--force]                     snapshot, refuse unpushed work, forget and delete
   merge BASE OTHER MSG [BRANCH] | fast-forward TO | rebase SOURCE ONTO
   conflicts [REVSET] | undo | op-log | workspace-path NAME   recovery and jj conflict reports
@@ -673,6 +749,11 @@ def cli(argv: list[str]) -> int:
             result = True
         elif op == "workspace-remove":
             print(f"removed {workspace_remove(args[0], cwd, force)}")
+            return 0
+        elif op == "workspace-add":
+            owner = args[args.index("--owner") + 1] if "--owner" in args else ""
+            pos = [a for i, a in enumerate(args) if a != "--owner" and (i == 0 or args[i - 1] != "--owner")]
+            print(f"owner {workspace_add(pos[0], pos[1], pos[2] if len(pos) > 2 else '', owner, cwd)}")
             return 0
         elif op == "worktree-add":
             worktree_add(args[0], args[1], args[2] if len(args) > 2 else "", cwd)
