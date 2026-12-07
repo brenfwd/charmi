@@ -6,7 +6,8 @@
 \* connection gets 503 and is closed at once (`wire.turn_away`) instead of being served inline by the accept loop.
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Conns, Reqs, SpawnFails, TurnAway   \* Conns: connection ids; Reqs: pipelined requests per connection
+CONSTANTS Conns, Reqs, SpawnFails, TurnAway,  \* Conns: connection ids; Reqs: pipelined requests per connection
+          FirstServed  \* the fix: a connection's first request is read even after the seal (serve_conn `first`)
 VARIABLES acc,       \* accept loop: "loop" | "inline" | "joining" | "done"
           stopSig,   \* the server's stop signal arrived (`stops` receiver)
           sealed,    \* stop_all sealed (broadcast to every connection and the task)
@@ -31,9 +32,12 @@ Accept(c) == /\ acc = "loop" /\ cst[c] = "queued"
     /\ UNCHANGED <<stopSig, sealed, next, log>>
 
 \* wait_request: a readable connection (a request waits) is served; a sealed stop closes it; an idle timeout closes it.
+\* With FirstServed the first request is not waited for there: a client that connected has sent it (a socket-activated
+\* restart accepted it just before the stop), so it cannot be closed unanswered.
 ConnStart(c) == /\ cst[c] = "idle" /\ next[c] <= Reqs /\ cst' = [cst EXCEPT ![c] = "serving"]
                 /\ UNCHANGED <<acc, stopSig, sealed, next, log, inl>>
-ConnClose(c) == /\ cst[c] = "idle" /\ (sealed \/ TRUE) /\ cst' = [cst EXCEPT ![c] = "closed"]
+ConnClose(c) == /\ cst[c] = "idle" /\ (sealed \/ TRUE) /\ (next[c] > 1 \/ ~FirstServed)
+                /\ cst' = [cst EXCEPT ![c] = "closed"]
                 /\ UNCHANGED <<acc, stopSig, sealed, next, log, inl>>
 \* The handler answers at once, or starts a stream.  keep_alive is fixed when the response is built: not stopped then.
 Respond(c) == /\ cst[c] = "serving"
@@ -62,6 +66,8 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Seal) /\ WF_vars(Joined) /\ WF_vars(Inl
 
 \* Responses go out in request order, once each.
 InOrder == \A c \in Conns : \A i \in DOMAIN log[c] : log[c][i][1] = i
+\* Every accepted connection (spawned) gets its first request answered, shutdown or not: a restart drops no request.
+FirstAnswered == ~SpawnFails => \A c \in Conns : cst[c] = "closed" => next[c] > 1
 \* The shutdown ends once it is asked for.
 ShutdownEnds == stopSig ~> acc = "done"
 ====
