@@ -26,6 +26,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
+import preflight_incr  # noqa: E402
 import session_trailer  # noqa: E402
 import vcs  # noqa: E402  (tools/vcs.py: git or jj checkouts)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "codemods"))
@@ -227,6 +228,35 @@ class Lap:
         self.last = now
 
 
+def run_fmt_check(cc: str, paths: list[str], root: str) -> bool:
+    """`charmc fmt --check PATHS`: True when it found a file to fix (its report is printed)."""
+    r = subprocess.run([cc, "fmt", "--check", *paths], cwd=root, capture_output=True, text=True)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(without_skipped_lines(r.stderr))
+    return r.returncode != 0
+
+
+def fmt_check(root: str, changed: list[str], skipped: list[str]) -> bool:
+    """The fmt step; True when a file needs formatting.  Incremental when nothing the formatter depends on changed
+    (preflight_incr): the trunk's compiler over the changed files not yet known good; else this tree's compiler over
+    every tree."""
+    incr = preflight_incr.fmt_incremental(changed, FMT_TREES, root)
+    if incr:
+        cc, sha, files = incr
+        good = preflight_incr.PassedFiles("fmt", sha, root)
+        todo = good.unchecked(files)
+        if todo and run_fmt_check(cc, todo, root):
+            return True
+        good.record(todo)
+        return False
+    cc, _ = fmt_compiler(root)
+    if not cc:
+        skipped.append("fmt (no compiler of this tree and `./x dev` failed)")
+        return False
+    trees = [t for t in FMT_TREES if os.path.exists(os.path.join(root, t))]
+    return bool(trees) and run_fmt_check(cc, trees, root)
+
+
 def run_preflight(
     root: str = ROOT,
     base: str = "",
@@ -298,20 +328,11 @@ def run_preflight(
     # 2. Fast formatting check using cached compiler (~6s across repo).
     run_fmt = wanted("fmt") and not skip_fmt
     if run_fmt:
-        cc, _ = fmt_compiler(root)
-    if run_fmt and not cc:
-        skipped.append("fmt (no compiler of this tree and `./x dev` failed)")
-    if run_fmt and cc:
-        existing_trees = [t for t in FMT_TREES if os.path.exists(os.path.join(root, t))]
-        if existing_trees:
-            r = subprocess.run([cc, "fmt", "--check", *existing_trees], cwd=root, capture_output=True, text=True)
-            sys.stdout.write(r.stdout)
-            sys.stderr.write(without_skipped_lines(r.stderr))
-            if r.returncode != 0:
-                print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
-                return 1
-    if run_fmt:
+        failed = fmt_check(root, changed, skipped)
         lap.done("fmt")
+        if failed:
+            print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
+            return 1
 
     # 3. Frozen Wasm seed compatibility check when charmc/ or std/ changed without refreshing the seed.
     charmc_or_std_changed = any(p.startswith(("charmc/", "std/")) for p in changed)
@@ -328,11 +349,13 @@ def run_preflight(
                 print(f"preflight: checking wasm-seed compatibility with {stage1} ...")
             # From the root, not charmc/: the seed would build charmc/charmi.toml's [fmt] plugins with a std lookup
             # that fails there; this check is about the seed's language, not the style rules.
-            r = subprocess.run(
-                [stage1, "check", "charmc/src/main.charmi", "--stdlib", os.path.join(root, "std")],
-                cwd=root,
-            )
-            if r.returncode != 0:
+            good = preflight_incr.PassedFiles("seed", stage1, root)
+            todo = good.unchecked(preflight_incr.seed_entries(changed, root))
+            failing = [e for e in todo if subprocess.run(
+                [stage1, "check", e, "--stdlib", os.path.join(root, "std")], cwd=root).returncode != 0]
+            if not failing:
+                good.record([e for e in todo if e != preflight_incr.SEED_MAIN])
+            if failing:
                 print(
                     "preflight: FAIL: charmc/ or std/ uses a construct newer than the frozen Wasm seed "
                     "(bootstrap/charmc.wasm.txt); refresh the seed with `./x seed-step` or keep Phase A "
