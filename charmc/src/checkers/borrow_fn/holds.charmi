@@ -71,6 +71,7 @@ import middle.cir.Operand
 import middle.cir.Place
 import middle.cir.Proj
 import middle.cir.Rvalue
+import sema.core.is_opaque
 import sema.types
 import sema.types.Ty
 import sema.types.Types
@@ -1080,7 +1081,15 @@ fn owner_hands_back(k: &mut Fc, c: &Cir, ts: &mut Types, call: &cir.Call, rty: T
     }
     let g = c.func(fid) ?? return Ok(false)
     if not g.owner_method or g.thread_spawn.len > 0 { return Ok(false) }
-    if not points_only_sealed(k, ts, rty)? { return Ok(false) }
+    // A result holding a non-std raw pointer (a handle) is handed back too
+    // when no pointer in it can point into the receiver's blocks.
+    let apart_raw = if points_only_sealed(k, ts, rty)? {
+        false
+    } else if borrow.reaches_open_raw(ts, rty)? {
+        true
+    } else {
+        return Ok(false)
+    }
     var pi: usize = 0
     for lid in c.params(g) {
         let pty = (c.local(g, cir.LocalId.try_from(lid)?) ?? return Ok(false)).ty
@@ -1090,6 +1099,7 @@ fn owner_hands_back(k: &mut Fc, c: &Cir, ts: &mut Types, call: &cir.Call, rty: T
                 _ => return Ok(false),
             }
             if not borrow.struct_flag_owner(ts, recv) { return Ok(false) }
+            if apart_raw and raw_into(k, ts, rty, recv)? { return Ok(false) }
         } else if runs_code(ts, pty) {
             return Ok(false)
         }
@@ -1106,6 +1116,55 @@ fn owner_hands_back(k: &mut Fc, c: &Cir, ts: &mut Types, call: &cir.Call, rty: T
 fn points_only_sealed(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
     if borrow.reaches_open_raw(ts, ty)? { return Ok(false) }
     Ok(not refs_unsealed(k, ts, ty)?)
+}
+
+// A value of `ty` (a result) may point into the blocks of `owner`: one of
+// its pointees, through references or raw pointers, could lie in or hold an
+// element type of the blocks, or either is opaque.  A `Cell { p: *mut i32 }`
+// read out of a `List(Shard)` cannot point into its `Shard`s.
+fn raw_into(k: &mut Fc, ts: &mut Types, ty: TypeId, owner: TypeId) Abort!bool {
+    if ts.struct_of(owner).is_none() { return Ok(true) }
+    defer var blocks = List(TypeId).init(k.alloc)
+    if not block_types(ts, owner, &mut blocks, 0)? { return Ok(true) }
+    // What the result points at: its references' referents and its own raw
+    // pointers' pointees.
+    defer var pts = List(TypeId).init(k.alloc)
+    if not block_types(ts, ty, &mut pts, 0)? { return Ok(true) }
+    let refs = pointees(k, ts, ty)?
+    var i: u32 = 0
+    while i < refs.len {
+        pts.push(memo_ty(k, refs, i))?
+        i +%= 1
+    }
+    for pt in pts.as_slice() {
+        // An allocator object is no block's element.
+        if sealed_erased(ts, pt) { continue }
+        if is_opaque(ts, pt) { return Ok(true) }
+        for b in blocks.as_slice() {
+            if is_opaque(ts, b) or compatible(k, ts, pt, b)? { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
+/// How deep `block_types` looks through inline struct fields.
+const BLOCK_DEPTH: u32 = 4
+
+// The element types of the blocks owner `ty` holds: what the raw pointers
+// in it (its fields, inline, not behind a pointer) reach.  False when the
+// owner nests deeper than `BLOCK_DEPTH`.
+@recursive(max_depth = BLOCK_DEPTH)
+fn block_types(ts: &Types, ty: TypeId, out: &mut List(TypeId), depth: u32) Abort!bool {
+    if depth > BLOCK_DEPTH { return Ok(false) }
+    let st = ts.struct_of(ty) ?? return Ok(true)
+    for f in st.fields.as_slice() {
+        match ts.kind(f.ty) {
+            Ty.RawPtr(b) => out.push(b.pointee)?,
+            Ty.Struct(_) => if not block_types(ts, f.ty, out, depth +% 1)? { return Ok(false) },
+            _ => {},
+        }
+    }
+    Ok(true)
 }
 
 /// Every pointee in `res` is the erased object of a sealed view (an `Allocator`'s).
