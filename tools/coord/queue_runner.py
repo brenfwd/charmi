@@ -1092,7 +1092,7 @@ class Steps:
         if not ok:
             self.write_stage_log("smoke", ok, out)
             return ok, out
-        with heavy_stage() if heavy else contextlib.nullcontext():
+        with self.heavy_scope() if heavy else contextlib.nullcontext():  # a precheck's probes too (2026-12-07)
             ok, out = self.sh("smoke", os.path.join(self.worktree, "x"), "run", "--", "sh",
                               os.path.join(self.worktree, "tools", "coord", "smoke.sh"), *(checks or []),
                               env=self.dev_env(), timeout=600)
