@@ -1,0 +1,814 @@
+// The `pdf` package: a streaming PDF 1.7 writer, PDF/A-2b-friendly.
+//
+//     var doc = pdf.Document.start(alloc, &mut file, pdf.Info { title: "Receipt", author: "Scanner" })?
+//     errdefer doc.deinit()
+//     doc.page(pdf.A4)?
+//     let place = pdf.A4.rect().fit(photo_w, photo_h)
+//     doc.jpeg(jpeg_bytes, place)?                                     // embedded as is (DCTDecode)
+//     doc.text_layer(words, pdf.Size { w: photo_w, h: photo_h }, place)?  // invisible, searchable OCR text
+//     doc.finish()?                                                     // page tree, catalog, xref, trailer
+//
+// Every object is written as soon as it is complete: images go straight to the writer (a Flate or G4 image is
+// compressed in chunks), and only the open page's content stream and each object's byte offset stay in memory.
+// Pages, images and the text layer use PDF's own coordinates: points (1/72 inch) from the bottom-left corner.
+//
+// - `g4`: the CCITT Group 4 encoder behind `Document.bilevel`;
+// - `jpeg`: a JPEG's frame header (`jpeg_info`), all `Document.jpeg` reads of it;
+// - `text`: PDF number and string syntax, WinAnsi and Helvetica metrics.
+//
+// Reading PDFs is not here yet (a later slice).
+
+pub import g4
+pub import jpeg
+pub import text
+
+import g4.G4Error
+import std.collections.List
+import std.compress.adler32
+import std.compress.deflate
+import std.compress.zlib
+import std.crypto.hash
+import std.io
+import std.io.IoError
+import std.mem.AllocError
+import std.mem.Allocator
+import std.time.civil.DateTime
+
+/// What writing a document can fail with.
+pub const PdfError = enum {
+    /// The writer failed.
+    @from(IoError) Io(IoError),
+    /// Bookkeeping or a compressor's state could not be allocated.
+    @from(AllocError) OutOfMemory,
+    /// `Document.jpeg` was given bytes without a readable JPEG frame header (or with 2 or more than 4
+    /// components).
+    BadJpeg,
+    /// The pixels do not match the size given (`width * height * channels` bytes, or `height` packed rows), or a
+    /// side is 0.
+    BadImage,
+    /// Something was drawn before the first `Document.page`.
+    NoPage,
+}
+
+/// A width and height in points (1/72 inch), or in a source image's units for `Document.text_layer`.
+pub const Size = struct {
+    pub w: f32,
+    pub h: f32,
+
+    /// The same size turned a quarter (`pdf.A4.landscape()`).
+    pub fn landscape(self: &Self) Size { Size { w: self.h, h: self.w } }
+
+    /// The rectangle of this size at the origin: a whole page.
+    pub fn rect(self: &Self) Rect { Rect { x: 0.0, y: 0.0, w: self.w, h: self.h } }
+}
+
+/// ISO 216 A4, 210 x 297 mm.
+pub const A4: Size = Size { w: 595.28, h: 841.89 }
+/// ISO 216 A5, 148 x 210 mm.
+pub const A5: Size = Size { w: 419.53, h: 595.28 }
+/// US Letter, 8.5 x 11 in.
+pub const LETTER: Size = Size { w: 612.0, h: 792.0 }
+/// US Legal, 8.5 x 14 in.
+pub const LEGAL: Size = Size { w: 612.0, h: 1008.0 }
+
+/// A rectangle: its lower-left corner and its size, in points on a page.  A `Word`'s box is the exception: it
+/// is in its source image's units, from the image's top-left corner, as OCR engines report it.
+pub const Rect = struct {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+
+    /// The largest rectangle with the proportions `w : h` that fits inside this one, centred: where an image of
+    /// that size goes without distortion.
+    pub fn fit(self: &Self, w: f32, h: f32) Rect {
+        if not (w > 0.0 and h > 0.0) { return *self }
+        let scale = if self.w * h <= self.h * w { self.w / w } else { self.h / h }
+        let fw = w * scale
+        let fh = h * scale
+        Rect { x: self.x + (self.w - fw) / 2.0, y: self.y + (self.h - fh) / 2.0, w: fw, h: fh }
+    }
+
+    /// This rectangle shrunk by `margin` on every side.
+    pub fn inset(self: &Self, margin: f32) Rect {
+        Rect {
+            x: self.x + margin,
+            y: self.y + margin,
+            w: self.w - 2.0 * margin,
+            h: self.h - 2.0 * margin
+        }
+    }
+}
+
+/// One recognised word: its text (UTF-8) and its box in the source image (top-left origin).
+pub const Word = struct {
+    pub text: []u8,
+    pub box: Rect,
+}
+
+/// The document's metadata: the Info dictionary and the XMP packet PDF/A reads (an empty field is left out).
+pub const Info = struct {
+    pub title: []u8 = "",
+    pub author: []u8 = "",
+    pub subject: []u8 = "",
+    /// The application that made the document.
+    pub creator: []u8 = "",
+    /// When the document was made, in Unix seconds (UTC); `None` writes no dates, so the same input always gives
+    /// the same bytes.
+    pub created: ?i64 = None,
+}
+
+const PRODUCER: []u8 = "Charmi pdf"
+const CATALOG: u32 = 1
+const PAGES: u32 = 2
+/// The share of Helvetica's em below the baseline: a word's box bottom is its descender line.
+const DESCENT: f32 = 0.21
+/// The sRGB profile of the output intent (Compact-ICC-Profiles' sRGB-v2-micro, CC0-1.0).
+const SRGB_ICC: []u8 = @embed_file("srgb.icc")
+/// Uncompressed pixels handed to the compressor at a time.
+const PIXEL_CHUNK: usize = 64 * 1024
+
+/// The writer a document writes through, counting bytes so every object's offset is known.
+const Counted = struct {
+    inner: dyn io.Writer,
+    at: u64,
+
+    pub fn flush(self: &mut Self) IoError!void { self.inner.flush() }
+
+    pub fn write_all(self: &mut Self, @noescape buf: []u8) IoError!void {
+        self.inner.write_all(buf)?
+        self.at +%= buf.len as u64
+        Ok()
+    }
+}
+
+/// The output and the byte offset of every object written to it (index `n - 1` for object `n`; 0 until
+/// written).
+const Objects = linear struct {
+    out: Counted,
+    offsets: List(u64),
+
+    /// A new object number, written later.
+    fn reserve(self: &mut Self) AllocError!u32 {
+        self.offsets.push(0)?
+        Ok(self.offsets.len().truncate(u32))
+    }
+
+    /// Writes `n` in decimal.
+    fn decimal(self: &mut Self, n: u64) IoError!void {
+        var digits: [20]u8 = [0u8] ** 20
+        var k = digits.len
+        var v = n
+        loop {
+            k -%= 1
+            if k < digits.len { digits[k] = 0x30 +% (v % 10).truncate(u8) }
+            v /= 10
+            if v == 0 or k == 0 { break }
+        }
+        self.out.write_all(digits.slice(k, digits.len) ?? "")
+    }
+
+    /// Starts object `num` here.
+    fn begin(self: &mut Self, num: u32) IoError!void {
+        if self.offsets.get_mut((num as usize) -% 1) is Some(slot) { *slot = self.out.at }
+        self.decimal(num as u64)?
+        self.out.write_all(" 0 obj\n")
+    }
+
+    /// Writes object `num` as the dictionary `<< body >>`.
+    fn dict(self: &mut Self, num: u32, @noescape body: []u8) IoError!void {
+        self.begin(num)?
+        self.out.write_all("<<")?
+        self.out.write_all(body)?
+        self.out.write_all(">>\nendobj\n")
+    }
+
+    /// Writes object `num` as a stream of `data` whose dictionary holds `body` and the length.
+    fn stream(self: &mut Self, num: u32, @noescape body: []u8, @noescape data: []u8) IoError!void {
+        self.begin(num)?
+        self.out.write_all("<<")?
+        self.out.write_all(body)?
+        self.out.write_all("/Length ")?
+        self.decimal(data.len as u64)?
+        self.out.write_all(">>\nstream\n")?
+        self.out.write_all(data)?
+        self.out.write_all("\nendstream\nendobj\n")
+    }
+
+    /// Starts object `num` as a stream whose length object `length` is written by `end_stream`; returns where the
+    /// data starts.
+    fn begin_stream(self: &mut Self, num: u32, @noescape body: []u8, length: u32) IoError!u64 {
+        self.begin(num)?
+        self.out.write_all("<<")?
+        self.out.write_all(body)?
+        self.out.write_all("/Length ")?
+        self.decimal(length as u64)?
+        self.out.write_all(" 0 R>>\nstream\n")?
+        Ok(self.out.at)
+    }
+
+    /// Ends the stream whose data started at `start`, then writes its length as object `length`.
+    fn end_stream(self: &mut Self, start: u64, length: u32) IoError!void {
+        let n = self.out.at -% start
+        self.out.write_all("\nendstream\nendobj\n")?
+        self.begin(length)?
+        self.decimal(n)?
+        self.out.write_all("\nendobj\n")
+    }
+
+    /// Writes `data` as a zlib stream (the `/FlateDecode` format), compressing a chunk at a time so the
+    /// compressed form never builds up in memory; the encoder's state comes from `alloc`.
+    fn zlib(self: &mut Self, alloc: Allocator, data: []u8) PdfError!void {
+        // CMF 0x78 (deflate, 32 KiB window) and FLG 0x9c (default level, check bits).
+        self.out.write_all(x"789c")?
+        var def = deflate.Deflater.init(alloc, 6)?
+        defer var stage = List(u8).init(alloc)
+        var check: u32 = 1
+        var at: usize = 0
+        while at < data.len {
+            let end = if data.len -% at > PIXEL_CHUNK { at +% PIXEL_CHUNK } else { data.len }
+            let chunk = data.slice(at, end) ?? ""
+            check = adler32.adler32_update(check, chunk)
+            if def.write(chunk, &mut stage) is Err(_) {
+                def.deinit()
+                return Err(PdfError.OutOfMemory)
+            }
+            if self.out.write_all(stage.as_slice()) is Err(e) {
+                def.deinit()
+                return Err(PdfError.Io(e))
+            }
+            stage.clear()
+            at = end
+        }
+        if def.finish(&mut stage) is Err((_, back)) {
+            back.deinit()
+            return Err(PdfError.OutOfMemory)
+        }
+        self.out.write_all(stage.as_slice())?
+        let trailer: [_]u8 = [
+            (check >> 24).truncate(u8),
+            (check >> 16).truncate(u8),
+            (check >> 8).truncate(u8),
+            check.truncate(u8),
+        ]
+        self.out.write_all(&trailer)?
+        Ok()
+    }
+
+    fn deinit(self: Self) void {
+        let Objects { out: _, offsets } = self
+        offsets.deinit()
+    }
+}
+
+/// A PDF being written.  `start` writes the header and metadata; `page` opens a page (closing the one before);
+/// the drawing methods add to the open page; `finish` closes the last page and writes the page tree, catalog,
+/// cross-reference table and trailer.  A document that fails part way is released with `deinit`.
+pub const Document = linear struct {
+    objs: Objects,
+    alloc: Allocator,
+    /// Object numbers of the finished pages.
+    pages: List(u32),
+    /// Object numbers of the open page's images (`/Im0`, `/Im1`, ...).
+    images: List(u32),
+    /// The open page's content stream.
+    content: List(u8),
+    size: Size,
+    open: bool,
+    used_font: bool,
+    /// The Helvetica font object, 0 until text is first drawn.
+    font: u32,
+    info: u32,
+    metadata: u32,
+    icc: u32,
+    /// The hexadecimal digest of the metadata, the start of the file identifier.
+    seed: [64]u8,
+
+    /// Starts a document on `out` with the metadata `info`; the bookkeeping memory comes from `alloc`.
+    pub fn start(alloc: Allocator, out: dyn io.Writer, info: Info) PdfError!Document {
+        errdefer var doc = Document {
+            objs: Objects { out: Counted { inner: out, at: 0 }, offsets: List(u64).init(alloc) },
+            alloc: alloc,
+            pages: List(u32).init(alloc),
+            images: List(u32).init(alloc),
+            content: List(u8).init(alloc),
+            size: A4,
+            open: false,
+            used_font: false,
+            font: 0,
+            info: 0,
+            metadata: 0,
+            icc: 0,
+            seed: [0u8] ** 64,
+        }
+        // The header, then a comment of four bytes above 127 that marks the file as binary.
+        doc.objs.out.write_all("%PDF-1.7\n%")?
+        doc.objs.out.write_all(x"e2e3cfd30a")?
+        let catalog = doc.objs.reserve()?
+        let pages = doc.objs.reserve()?
+        if catalog != CATALOG or pages != PAGES { return Err(PdfError.NoPage) }
+        doc.write_metadata(&info)?
+        doc.icc = doc.objs.reserve()?
+        doc.objs.stream(doc.icc, "/N 3", SRGB_ICC)?
+        Ok(doc)
+    }
+
+    /// Writes the Info dictionary and the XMP packet.
+    fn write_metadata(self: &mut Self, info: &Info) PdfError!void {
+        defer var date = List(u8).init(self.alloc)
+        defer var iso = List(u8).init(self.alloc)
+        if info.created is Some(secs) {
+            let t = DateTime.from_unix_secs_utc(secs, 0)
+            pdf_date(&mut date, &t)?
+            iso_date(&mut iso, &t)?
+        }
+        defer var d = List(u8).init(self.alloc)
+        info_entry(&mut d, "/Title ", info.title)?
+        info_entry(&mut d, "/Author ", info.author)?
+        info_entry(&mut d, "/Subject ", info.subject)?
+        info_entry(&mut d, "/Creator ", info.creator)?
+        info_entry(&mut d, "/Producer ", PRODUCER)?
+        if date.len() > 0 {
+            info_entry(&mut d, "/CreationDate ", date.as_slice())?
+            info_entry(&mut d, "/ModDate ", date.as_slice())?
+        }
+        self.info = self.objs.reserve()?
+        self.objs.dict(self.info, d.as_slice())?
+        d.clear()
+        xmp(&mut d, info, iso.as_slice())?
+        self.metadata = self.objs.reserve()?
+        self.objs.stream(self.metadata, "/Type /Metadata /Subtype /XML", d.as_slice())?
+        self.seed = hash.sha256(d.as_slice()).hex()
+        Ok()
+    }
+
+    /// Opens a new page of `size` (`pdf.A4`, `pdf.LETTER`, `pdf.A4.landscape()`, ...), closing the open one.
+    pub fn page(self: &mut Self, size: Size) PdfError!void {
+        self.end_page()?
+        self.size = size
+        self.open = true
+        Ok()
+    }
+
+    /// The open page's size (A4 before the first page).
+    pub fn page_size(self: &Self) Size { self.size }
+
+    /// The number of pages so far, the open one included.
+    pub fn page_count(self: &Self) usize { self.pages.len() +% (if self.open { 1 } else { 0 }) }
+
+    fn need_page(self: &Self) PdfError!void {
+        if self.open { Ok() } else { Err(PdfError.NoPage) }
+    }
+
+    /// Draws the JPEG `bytes` into `at`, embedded unchanged (`/DCTDecode`): gray, YCbCr and CMYK JPEGs.
+    pub fn jpeg(self: &mut Self, bytes: []u8, at: Rect) PdfError!void {
+        self.need_page()?
+        let info = jpeg.jpeg_info(bytes) ?? return Err(PdfError.BadJpeg)
+        defer var d = List(u8).init(self.alloc)
+        image_dict(&mut d, info.width, info.height, color_space(info.components), info.bits)?
+        if info.components == 4 and info.adobe { d.extend_from_slice("/Decode [1 0 1 0 1 0 1 0]")? }
+        d.extend_from_slice("/Filter /DCTDecode")?
+        let num = self.objs.reserve()?
+        self.objs.stream(num, d.as_slice(), bytes)?
+        self.place(num, at)
+    }
+
+    /// Draws 8-bit gray `pixels` (`width * height` bytes, rows top to bottom) into `at`, Flate-compressed.
+    pub fn gray(self: &mut Self, pixels: []u8, width: u32, height: u32, at: Rect) PdfError!void {
+        self.flate_image(pixels, width, height, 1, at)
+    }
+
+    /// Draws 8-bit RGB `pixels` (`width * height * 3` bytes, rows top to bottom) into `at`, Flate-compressed.
+    pub fn rgb(self: &mut Self, pixels: []u8, width: u32, height: u32, at: Rect) PdfError!void {
+        self.flate_image(pixels, width, height, 3, at)
+    }
+
+    fn flate_image(
+        self: &mut Self,
+        pixels: []u8,
+        width: u32,
+        height: u32,
+        channels: u8,
+        at: Rect,
+    ) PdfError!void {
+        self.need_page()?
+        let want = (width as u64) * (height as u64) * (channels as u64)
+        if want == 0 or (pixels.len as u64) != want { return Err(PdfError.BadImage) }
+        defer var d = List(u8).init(self.alloc)
+        image_dict(&mut d, width, height, color_space(channels), 8)?
+        d.extend_from_slice("/Filter /FlateDecode")?
+        let num = self.objs.reserve()?
+        let length = self.objs.reserve()?
+        let start = self.objs.begin_stream(num, d.as_slice(), length)?
+        self.objs.zlib(self.alloc, pixels)?
+        self.objs.end_stream(start, length)?
+        self.place(num, at)
+    }
+
+    /// Draws the bilevel image `bits` into `at`, CCITT Group 4 compressed: `height` rows of `(width + 7) / 8`
+    /// bytes, most significant bit first, a 1 bit black.  The smallest form of a scanned text page.
+    pub fn bilevel(self: &mut Self, bits: []u8, width: u32, height: u32, at: Rect) PdfError!void {
+        self.need_page()?
+        let stride = ((width as u64) +% 7) / 8
+        if width == 0 or height == 0 or (bits.len as u64) < stride * (height as u64) {
+            return Err(PdfError.BadImage)
+        }
+        defer var d = List(u8).init(self.alloc)
+        image_dict(&mut d, width, height, "/DeviceGray", 1)?
+        // BlackIs1 stays false: the decoder gives 0 for black, which is black in DeviceGray.
+        d.extend_from_slice("/Filter /CCITTFaxDecode /DecodeParms <</K -1 /Columns ")?
+        text.uint(&mut d, width as u64)?
+        d.extend_from_slice(" /Rows ")?
+        text.uint(&mut d, height as u64)?
+        d.extend_from_slice(">>")?
+        let num = self.objs.reserve()?
+        let length = self.objs.reserve()?
+        let start = self.objs.begin_stream(num, d.as_slice(), length)?
+        match g4.encode(self.alloc, bits, width, height, self.objs.out.inner) {
+            Ok(n) => { self.objs.out.at +%= n },
+            Err(G4Error.Io(e)) => return Err(PdfError.Io(e)),
+            Err(G4Error.OutOfMemory) => return Err(PdfError.OutOfMemory),
+            Err(G4Error.BadSize) => return Err(PdfError.BadImage),
+        }
+        self.objs.end_stream(start, length)?
+        self.place(num, at)
+    }
+
+    /// Paints image object `num` into `at` on the open page.
+    fn place(self: &mut Self, num: u32, at: Rect) PdfError!void {
+        let index = self.images.len()
+        self.images.push(num)?
+        let c = &mut self.content
+        c.extend_from_slice("q ")?
+        text.real(c, at.w)?
+        c.extend_from_slice(" 0 0 ")?
+        text.real(c, at.h)?
+        c.push(0x20)?
+        text.real(c, at.x)?
+        c.push(0x20)?
+        text.real(c, at.y)?
+        c.extend_from_slice(" cm /Im")?
+        text.uint(c, index as u64)?
+        c.extend_from_slice(" Do Q\n")?
+        Ok()
+    }
+
+    /// Adds an invisible text layer (render mode 3) over `at`: each word is stretched to fill its box, mapped from
+    /// the source image of `source` size (top-left origin, as OCR reports it) to the rectangle `at` the image was
+    /// drawn into.  Viewers then find, select and copy the words where they appear in the image.  The font is the
+    /// standard Helvetica with WinAnsi (Latin-1 and a few more): other characters become `?`.
+    pub fn text_layer(self: &mut Self, words: []Word, source: Size, at: Rect) PdfError!void {
+        self.need_page()?
+        if not (source.w > 0.0 and source.h > 0.0) { return Ok() }
+        self.use_font()?
+        defer var codes = List(u8).init(self.alloc)
+        self.content.extend_from_slice("BT 3 Tr\n")?
+        for word in words {
+            codes.clear()
+            text.to_win_ansi(&mut codes, word.text)?
+            let b = word.box
+            let box = Rect {
+                x: at.x + b.x * at.w / source.w,
+                y: at.y + at.h - (b.y + b.h) * at.h / source.h,
+                w: b.w * at.w / source.w,
+                h: b.h * at.h / source.h,
+            }
+            self.show(codes.as_slice(), box)?
+        }
+        self.content.extend_from_slice("ET\n")?
+        Ok()
+    }
+
+    /// Adds `text` (UTF-8) as an invisible text layer spread over `at`, one line of it per text line, each
+    /// stretched to the rectangle's width: page-level search when there are no word boxes.
+    pub fn text_block(self: &mut Self, text_utf8: []u8, at: Rect) PdfError!void {
+        self.need_page()?
+        var lines: f32 = 1.0
+        for b in text_utf8 {
+            if b == 0x0a { lines += 1.0 }
+        }
+        let line_h = at.h / lines
+        self.use_font()?
+        defer var codes = List(u8).init(self.alloc)
+        self.content.extend_from_slice("BT 3 Tr\n")?
+        var row: f32 = 0.0
+        var from: usize = 0
+        for i in 0..(text_utf8.len +% 1) {
+            if i < text_utf8.len and text_utf8[i] != 0x0a { continue }
+            codes.clear()
+            text.to_win_ansi(&mut codes, text_utf8.slice(from, i) ?? "")?
+            row += 1.0
+            let box = Rect { x: at.x, y: at.y + at.h - line_h * row, w: at.w, h: line_h }
+            self.show(codes.as_slice(), box)?
+            from = i +% 1
+        }
+        self.content.extend_from_slice("ET\n")?
+        Ok()
+    }
+
+    /// Shows the WinAnsi string `codes` (and a space after it, so copied words stay apart) stretched to `box`.
+    fn show(self: &mut Self, @noescape codes: []u8, box: Rect) PdfError!void {
+        if codes.len == 0 or not (box.h > 0.0 and box.w > 0.0) { return Ok() }
+        let size = box.h
+        let advance = text.helvetica_advance(codes) * size / 1000.0
+        let stretch = if advance > 0.0 { 100.0 * box.w / advance } else { 100.0 }
+        let c = &mut self.content
+        c.extend_from_slice("/F1 ")?
+        text.real(c, size)?
+        c.extend_from_slice(" Tf ")?
+        text.real(c, stretch)?
+        c.extend_from_slice(" Tz 1 0 0 1 ")?
+        text.real(c, box.x)?
+        c.push(0x20)?
+        text.real(c, box.y + size * DESCENT)?
+        c.extend_from_slice(" Tm <")?
+        for b in codes { hex_pair(c, b)? }
+        c.extend_from_slice("20> Tj\n")?
+        Ok()
+    }
+
+    /// Writes the font and its ToUnicode CMap the first time text is drawn, and marks the page as using it.
+    fn use_font(self: &mut Self) PdfError!void {
+        self.used_font = true
+        if self.font != 0 { return Ok() }
+        defer var cmap = List(u8).init(self.alloc)
+        text.win_ansi_to_unicode(&mut cmap)?
+        let unicode = self.objs.reserve()?
+        self.objs.stream(unicode, "", cmap.as_slice())?
+        cmap.clear()
+        cmap.extend_from_slice(
+            "/Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode ",
+        )?
+        ref_to(&mut cmap, unicode)?
+        self.font = self.objs.reserve()?
+        self.objs.dict(self.font, cmap.as_slice())?
+        Ok()
+    }
+
+    /// Writes the open page's content stream and page object.
+    fn end_page(self: &mut Self) PdfError!void {
+        if not self.open { return Ok() }
+        defer var d = List(u8).init(self.alloc)
+        zlib.compress(self.alloc, self.content.as_slice(), 6, &mut d)?
+        let contents = self.objs.reserve()?
+        self.objs.stream(contents, "/Filter /FlateDecode", d.as_slice())?
+        d.clear()
+        d.extend_from_slice("/Type /Page /Parent ")?
+        ref_to(&mut d, PAGES)?
+        d.extend_from_slice(" /MediaBox [0 0 ")?
+        text.real(&mut d, self.size.w)?
+        d.push(0x20)?
+        text.real(&mut d, self.size.h)?
+        d.extend_from_slice("] /Resources <</XObject <<")?
+        for i in 0..self.images.len() {
+            d.extend_from_slice("/Im")?
+            text.uint(&mut d, i as u64)?
+            d.push(0x20)?
+            ref_to(&mut d, item(&self.images, i))?
+        }
+        d.extend_from_slice(">>")?
+        if self.used_font {
+            d.extend_from_slice(" /Font <</F1 ")?
+            ref_to(&mut d, self.font)?
+            d.extend_from_slice(">>")?
+        }
+        d.extend_from_slice(">> /Contents ")?
+        ref_to(&mut d, contents)?
+        let num = self.objs.reserve()?
+        self.objs.dict(num, d.as_slice())?
+        self.pages.push(num)?
+        self.content.clear()
+        self.images.clear()
+        self.open = false
+        self.used_font = false
+        Ok()
+    }
+
+    /// Closes the last page and writes the page tree, the catalog (with the XMP metadata and the sRGB output
+    /// intent), the cross-reference table and the trailer, then releases the document (also when it fails).
+    pub fn finish(self: Self) PdfError!void {
+        var doc = self
+        let r = doc.write_end()
+        doc.deinit()
+        r
+    }
+
+    fn write_end(self: &mut Self) PdfError!void {
+        self.end_page()?
+        defer var d = List(u8).init(self.alloc)
+        d.extend_from_slice("/Type /Pages /Kids [")?
+        for i in 0..self.pages.len() {
+            if i > 0 { d.push(0x20)? }
+            ref_to(&mut d, item(&self.pages, i))?
+        }
+        d.extend_from_slice("] /Count ")?
+        text.uint(&mut d, self.pages.len() as u64)?
+        self.objs.dict(PAGES, d.as_slice())?
+        d.clear()
+        d.extend_from_slice("/Type /Catalog /Pages ")?
+        ref_to(&mut d, PAGES)?
+        d.extend_from_slice(" /Metadata ")?
+        ref_to(&mut d, self.metadata)?
+        d.extend_from_slice(
+            " /OutputIntents [<</Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /Info (sRGB IEC61966-2.1) /DestOutputProfile ",
+        )?
+        ref_to(&mut d, self.icc)?
+        d.extend_from_slice(">>]")?
+        self.objs.dict(CATALOG, d.as_slice())?
+        // The cross-reference table: one 20-byte line per object (ISO 32000-1 7.5.4).
+        let xref_at = self.objs.out.at
+        d.clear()
+        d.extend_from_slice("xref\n0 ")?
+        text.uint(&mut d, (self.objs.offsets.len() as u64) + 1)?
+        d.extend_from_slice("\n0000000000 65535 f \n")?
+        for off in self.objs.offsets.iter() {
+            padded(&mut d, *off, 10)?
+            d.extend_from_slice(" 00000 n \n")?
+        }
+        self.objs.out.write_all(d.as_slice())?
+        // The file identifier: a digest of the metadata and of where every object landed.
+        defer var both = List(u8).init(self.alloc)
+        both.extend_from_slice(&self.seed)?
+        both.extend_from_slice(d.as_slice())?
+        let id = hash.sha256(both.as_slice()).hex()
+        d.clear()
+        d.extend_from_slice("trailer\n<</Size ")?
+        text.uint(&mut d, (self.objs.offsets.len() as u64) + 1)?
+        d.extend_from_slice(" /Root ")?
+        ref_to(&mut d, CATALOG)?
+        d.extend_from_slice(" /Info ")?
+        ref_to(&mut d, self.info)?
+        d.extend_from_slice(" /ID [")?
+        let first = id.slice(0, 32) ?? ""  // 16 bytes, in hexadecimal
+        for _ in 0..2 {
+            d.push(0x3c)?
+            d.extend_from_slice(first)?
+            d.push(0x3e)?
+        }
+        d.extend_from_slice("]>>\nstartxref\n")?
+        text.uint(&mut d, xref_at as u64)?
+        d.extend_from_slice("\n%%EOF\n")?
+        self.objs.out.write_all(d.as_slice())?
+        self.objs.out.flush()?
+        Ok()
+    }
+
+    /// Releases the document's memory without finishing the file.
+    pub fn deinit(self: Self) void {
+        let Document {
+            objs,
+            alloc: _,
+            pages,
+            images,
+            content,
+            size: _,
+            open: _,
+            used_font: _,
+            font: _,
+            info: _,
+            metadata: _,
+            icc: _,
+            seed: _,
+        } = self
+        objs.deinit()
+        pages.deinit()
+        images.deinit()
+        content.deinit()
+    }
+}
+
+/// The device color space of `components` samples per pixel.
+fn color_space(components: u8) []u8 {
+    match components {
+        1 => "/DeviceGray",
+        4 => "/DeviceCMYK",
+        _ => "/DeviceRGB",
+    }
+}
+
+/// The image XObject entries common to every image.
+fn image_dict(d: &mut List(u8), width: u32, height: u32, space: []u8, bits: u8) AllocError!void {
+    d.extend_from_slice("/Type /XObject /Subtype /Image /Width ")?
+    text.uint(d, width as u64)?
+    d.extend_from_slice(" /Height ")?
+    text.uint(d, height as u64)?
+    d.extend_from_slice(" /ColorSpace ")?
+    d.extend_from_slice(space)?
+    d.extend_from_slice(" /BitsPerComponent ")?
+    text.uint(d, bits as u64)?
+    d.push(0x20)
+}
+
+/// `list[i]`, or 0 past the end.
+fn item(list: &List(u32), i: usize) u32 {
+    match list.get(i) {
+        Some(n) => *n,
+        None => 0,
+    }
+}
+
+/// Appends the indirect reference `num 0 R`.
+fn ref_to(d: &mut List(u8), num: u32) AllocError!void {
+    text.uint(d, num as u64)?
+    d.extend_from_slice(" 0 R")
+}
+
+fn hex_pair(d: &mut List(u8), b: u8) AllocError!void {
+    let digits: []u8 = "0123456789ABCDEF"
+    d.push(digits[(b >> 4) as usize])?
+    d.push(digits[(b & 15) as usize])
+}
+
+/// Appends `v` in decimal, zero-padded to `width` digits.
+fn padded(d: &mut List(u8), v: u64, width: usize) AllocError!void {
+    var digits: [20]u8 = [0x30u8] ** 20
+    var rest = v
+    var k: usize = 0
+    while k < digits.len and (rest > 0 or k < width) {
+        digits[digits.len -% 1 -% k] = 0x30 +% (rest % 10).truncate(u8)
+        rest /= 10
+        k +%= 1
+    }
+    d.extend_from_slice(digits.slice(digits.len -% k, digits.len) ?? "")
+}
+
+/// Appends `key` and `value` as a text string, unless `value` is empty.
+fn info_entry(d: &mut List(u8), key: []u8, value: []u8) AllocError!void {
+    if value.len == 0 { return Ok() }
+    d.extend_from_slice(key)?
+    text.text_string(d, value)
+}
+
+/// `D:YYYYMMDDHHmmSSZ`, the PDF date (ISO 32000-1 7.9.4), in UTC.
+fn pdf_date(d: &mut List(u8), t: &DateTime) AllocError!void {
+    d.extend_from_slice("D:")?
+    padded(d, u64.try_from(t.year) ?? 0, 4)?
+    padded(d, t.month as u64, 2)?
+    padded(d, t.day as u64, 2)?
+    padded(d, t.hour as u64, 2)?
+    padded(d, t.minute as u64, 2)?
+    padded(d, t.second as u64, 2)?
+    d.push(0x5a)
+}
+
+/// `YYYY-MM-DDTHH:mm:SSZ`, the XMP date, in UTC.
+fn iso_date(d: &mut List(u8), t: &DateTime) AllocError!void {
+    padded(d, u64.try_from(t.year) ?? 0, 4)?
+    d.push(0x2d)?
+    padded(d, t.month as u64, 2)?
+    d.push(0x2d)?
+    padded(d, t.day as u64, 2)?
+    d.push(0x54)?
+    padded(d, t.hour as u64, 2)?
+    d.push(0x3a)?
+    padded(d, t.minute as u64, 2)?
+    d.push(0x3a)?
+    padded(d, t.second as u64, 2)?
+    d.push(0x5a)
+}
+
+/// Appends `<open>value</close>` with `value` XML-escaped, unless `value` is empty.
+fn xml_element(d: &mut List(u8), open: []u8, value: []u8, close: []u8) AllocError!void {
+    if value.len == 0 { return Ok() }
+    d.extend_from_slice(open)?
+    text.xml_escaped(d, value)?
+    d.extend_from_slice(close)
+}
+
+/// The XMP packet: PDF/A-2b identification and the same metadata as the Info dictionary.
+fn xmp(d: &mut List(u8), info: &Info, iso: []u8) AllocError!void {
+    d.extend_from_slice("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n")?
+    d.extend_from_slice("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n")?
+    d.extend_from_slice("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n")?
+    d.extend_from_slice(
+        "<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"",
+    )?
+    d.extend_from_slice(
+        " xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"",
+    )?
+    d.extend_from_slice(" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\n")?
+    d.extend_from_slice("<pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance>\n")?
+    xml_element(
+        d,
+        "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">",
+        info.title,
+        "</rdf:li></rdf:Alt></dc:title>\n",
+    )?
+    xml_element(
+        d,
+        "<dc:creator><rdf:Seq><rdf:li>",
+        info.author,
+        "</rdf:li></rdf:Seq></dc:creator>\n",
+    )?
+    xml_element(
+        d,
+        "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">",
+        info.subject,
+        "</rdf:li></rdf:Alt></dc:description>\n",
+    )?
+    xml_element(d, "<xmp:CreatorTool>", info.creator, "</xmp:CreatorTool>\n")?
+    xml_element(d, "<xmp:CreateDate>", iso, "</xmp:CreateDate>\n")?
+    xml_element(d, "<xmp:ModifyDate>", iso, "</xmp:ModifyDate>\n")?
+    xml_element(d, "<pdf:Producer>", PRODUCER, "</pdf:Producer>\n")?
+    d.extend_from_slice("</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>")
+}

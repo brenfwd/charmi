@@ -1,0 +1,258 @@
+// Tests of the whole writer: a two-page document with every image kind and both text layers is read back
+// through its own cross-reference table, and checked with `qpdf --check` when qpdf is installed.
+
+import pdf
+import pdf.Document
+import pdf.PdfError
+import pdf.Rect
+import pdf.Size
+import pdf.Word
+import std.collections.List
+import std.compress.zlib
+import std.env.Env
+import std.fs
+import std.io
+import std.io.IoError
+import std.mem
+import std.mem.Allocator
+import std.process.Command
+import std.process.ExitStatus
+import std.str
+import std.testing
+
+const GRAY_8X8: []u8 = @embed_file("testdata/gray_8x8.jpg")
+
+/// A writer collecting into a list.
+const Collect = @satisfies(io.Writer) struct {
+    out: &mut List(u8),
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+        if self.out.extend_from_slice(buf) is Err(_) { return Err(IoError.Short) }
+        Ok(buf.len)
+    }
+
+    pub fn flush(self: &mut Self) IoError!void { Ok() }
+}
+
+const RGB_2X2: []u8 = x"ff000000ff000000ffffffff"
+/// 10 x 2 bilevel: a black bar in the middle of each row.
+const BARS: []u8 = x"1e003f00"
+
+/// Writes the test document into `out`.
+fn sample(alloc: Allocator, out: &mut List(u8)) PdfError!void {
+    var sink = Collect { out: out }
+    let info = pdf.Info {
+        title: "Kassenbon \u{e9}t\u{e9}",
+        author: "Test & Co",
+        creator: "pdf_test",
+        created: Some(1700000000)
+    }
+    var doc = Document.start(alloc, &mut sink, info)?
+    errdefer doc.deinit()
+    doc.page(pdf.A4)?
+    let place = pdf.A4.rect().inset(36.0).fit(8.0, 8.0)
+    doc.jpeg(GRAY_8X8, place)?
+    let words: [_]Word = [
+        Word { text: "Total", box: Rect { x: 0.0, y: 0.0, w: 4.0, h: 1.0 } },
+        Word { text: "12,50\u{20ac}", box: Rect { x: 4.5, y: 0.0, w: 3.5, h: 1.0 } },
+    ]
+    doc.text_layer(&words, Size { w: 8.0, h: 8.0 }, place)?
+    doc.page(pdf.LETTER.landscape())?
+    doc.rgb(RGB_2X2, 2, 2, Rect { x: 10.0, y: 10.0, w: 100.0, h: 100.0 })?
+    doc.bilevel(BARS, 10, 2, Rect { x: 120.0, y: 10.0, w: 100.0, h: 20.0 })?
+    doc.text_block("first line\nsecond line", pdf.LETTER.landscape().rect())?
+    doc.finish()
+}
+
+/// Where `needle` first appears in `hay` at or after `from`.
+fn find(hay: []u8, needle: []u8, from: usize) ?usize {
+    let rest = hay.slice(from, hay.len)?
+    Some(from +% mem.find_bytes(rest, needle)?)
+}
+
+/// The decimal number at `at` (up to the next byte that is not a digit).
+fn number_at(s: []u8, at: usize) ?u64 {
+    var end = at
+    while end < s.len and s[end] >= 0x30 and s[end] <= 0x39 { end +%= 1 }
+    u64.try_from(str.parse_int(s.slice(at, end)?, 10)?)
+}
+
+/// The cross-reference table read back: the offset of every object.
+fn read_xref(file: []u8, offsets: &mut List(u64)) bool {
+    let tail = find(file, "startxref\n", file.len -% 40) ?? return false
+    let xref = (number_at(file, tail +% 10) ?? return false) as usize
+    let count = number_at(file, (find(file, "xref\n0 ", xref) ?? return false) +% 7) ?? return false
+    var line = (find(file, "\n", xref +% 7) ?? return false) +% 1 +% 20  // past the free entry of object 0
+    for _ in 1..count {
+        if offsets.push(number_at(file, line) ?? return false).is_err() { return false }
+        line +%= 20
+    }
+    true
+}
+
+/// The text of object `num`, from its header to `endobj`.
+fn object(file: []u8, offsets: &List(u64), num: usize) ?[]u8 {
+    let at = *offsets.get(num -% 1)? as usize
+    let end = find(file, "endobj", at)?
+    file.slice(at, end)
+}
+
+/// The data of the stream object `num` whose length is a direct number or `L 0 R`.
+fn stream_data(file: []u8, offsets: &List(u64), num: usize) ?[]u8 {
+    let obj = object(file, offsets, num)?
+    let len_at = find(obj, "/Length ", 0)? +% 8
+    var len = number_at(obj, len_at)?
+    if find(obj, " 0 R>>", len_at) is Some(_) {
+        let len_obj = object(file, offsets, len as usize)?
+        len = number_at(len_obj, find(len_obj, "obj\n", 0)? +% 4)?
+    }
+    let start = find(obj, "stream\n", 0)? +% 7
+    obj.slice(start, start +% (len as usize))
+}
+
+/// The first object whose text contains `needle`.
+fn object_with(file: []u8, offsets: &List(u64), needle: []u8) ?usize {
+    for num in 1..(offsets.len() +% 1) {
+        if find(object(file, offsets, num)?, needle, 0) is Some(_) { return Some(num) }
+    }
+    None
+}
+
+fn inflated(alloc: Allocator, data: []u8, out: &mut List(u8)) bool {
+    zlib.decompress(data, out, 1 << 20).is_ok()
+}
+
+test "a document reads back through its own xref" (alloc: Allocator) {
+    defer var file = List(u8).init(alloc)
+    sample(alloc, &mut file)?
+    let f = file.as_slice()
+    testing.expect(mem.starts_with(u8, f, "%PDF-1.7\n%") and mem.ends_with(u8, f, "%%EOF\n"))?
+    defer var offsets = List(u64).init(alloc)
+    testing.expect(read_xref(f, &mut offsets))?
+    // Every entry points at its own object header.
+    var headers_ok = true
+    for num in 1..(offsets.len() +% 1) {
+        let obj = object(f, &offsets, num) ?? ""
+        var head = List(u8).init(alloc)
+        let made = pdf.text.uint(&mut head, num as u64).is_ok() and
+            head.extend_from_slice(" 0 obj\n").is_ok()
+        headers_ok = headers_ok and made and mem.starts_with(u8, obj, head.as_slice())
+        head.deinit()
+    }
+    testing.expect(headers_ok)?
+    let trailer = f.slice(find(f, "trailer", 0) ?? 0, f.len) ?? ""
+    testing.expect(
+        find(trailer, "/Root 1 0 R", 0) is Some(_) and find(trailer, "/ID [<", 0) is Some(_),
+    )?
+    let catalog = object(f, &offsets, 1) ?? ""
+    testing.expect(
+        find(catalog, "/Metadata ", 0) is Some(_) and find(catalog, "/GTS_PDFA1", 0) is Some(_),
+    )?
+    testing.expect(find(object(f, &offsets, 2) ?? "", "/Count 2", 0) is Some(_))?
+    // Metadata: the title as UTF-16 in Info and as UTF-8 in XMP, the date in both forms.
+    let info = object(f, &offsets, object_with(f, &offsets, "/Producer") ?? 0) ?? ""
+    testing.expect(
+        find(info, "/Title <FEFF004B", 0) is Some(_) and
+            find(info, "(D:20231114221320Z)", 0) is Some(_),
+    )?
+    let xmp = stream_data(f, &offsets, object_with(f, &offsets, "/Subtype /XML") ?? 0) ?? ""
+    testing.expect(
+        find(xmp, "Kassenbon \u{e9}t\u{e9}", 0) is Some(_) and
+            find(xmp, "Test &amp; Co", 0) is Some(_),
+    )?
+    testing.expect(
+        find(xmp, "2023-11-14T22:13:20Z", 0) is Some(_) and
+            find(xmp, "<pdfaid:part>2", 0) is Some(_),
+    )?
+    // The JPEG is embedded byte for byte.
+    let jpeg = stream_data(f, &offsets, object_with(f, &offsets, "/DCTDecode") ?? 0) ?? ""
+    testing.expect(jpeg == GRAY_8X8)?
+    testing.expect(
+        find(
+            object(f, &offsets, object_with(f, &offsets, "/DCTDecode") ?? 0) ?? "",
+            "/Width 8 /Height 8 /ColorSpace /DeviceGray",
+            0,
+        ) is Some(_),
+    )?
+    // The RGB image inflates back to its pixels.
+    defer var back = List(u8).init(alloc)
+    let flate = stream_data(
+        f,
+        &offsets,
+        object_with(f, &offsets, "/DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode") ?? 0,
+    )
+        ?? ""
+    testing.expect(inflated(alloc, flate, &mut back) and back.as_slice() == RGB_2X2)?
+    // The bilevel image is the G4 encoder's output.
+    defer var g4 = List(u8).init(alloc)
+    var g4_sink = Collect { out: &mut g4 }
+    let _ = pdf.g4.encode(alloc, BARS, 10, 2, &mut g4_sink)?
+    testing.expect(
+        (stream_data(f, &offsets, object_with(f, &offsets, "/CCITTFaxDecode") ?? 0) ?? "") ==
+            g4.as_slice(),
+    )?
+    // The first page's content paints the image and shows the invisible words (WinAnsi, with the euro as 0x80).
+    let page = object(f, &offsets, object_with(f, &offsets, "/Type /Page /Parent") ?? 0) ?? ""
+    let contents = number_at(page, (find(page, "/Contents ", 0) ?? 0) +% 10) ?? 0
+    back.clear()
+    testing.expect(inflated(alloc, stream_data(f, &offsets, contents as usize) ?? "", &mut back))?
+    let ops = back.as_slice()
+    testing.expect(find(ops, "/Im0 Do Q", 0) is Some(_) and find(ops, "BT 3 Tr", 0) is Some(_))?
+    testing.expect(
+        find(ops, "<546F74616C20> Tj", 0) is Some(_) and find(ops, "<31322C353080", 0) is Some(_),
+    )?
+    testing.expect(find(page, "/Font <</F1 ", 0) is Some(_))?
+}
+
+test "drawing needs a page and well-formed images" (alloc: Allocator) {
+    defer var file = List(u8).init(alloc)
+    var sink = Collect { out: &mut file }
+    var doc = Document.start(alloc, &mut sink, pdf.Info {})?
+    let no_page = doc.jpeg(GRAY_8X8, pdf.A4.rect())
+    let _ = doc.page(pdf.A5)
+    let bad_jpeg = doc.jpeg("not a jpeg", pdf.A4.rect())
+    let short = doc.rgb(RGB_2X2, 3, 3, pdf.A4.rect())
+    let bits = doc.bilevel(BARS, 10, 3, pdf.A4.rect())
+    let count = doc.page_count()
+    doc.deinit()
+    testing.expect(no_page is Err(PdfError.NoPage) and bad_jpeg is Err(PdfError.BadJpeg))?
+    testing.expect(
+        short is Err(PdfError.BadImage) and bits is Err(PdfError.BadImage) and count == 1,
+    )?
+}
+
+test "no dates means the same bytes every time" (alloc: Allocator) {
+    defer var a = List(u8).init(alloc)
+    defer var b = List(u8).init(alloc)
+    for out in [&mut a, &mut b] {
+        var sink = Collect { out: out }
+        var doc = Document.start(alloc, &mut sink, pdf.Info { title: "x" })?
+        errdefer doc.deinit()
+        doc.page(pdf.A4)?
+        doc.text_block("hello", pdf.A4.rect())?
+        doc.finish()?
+    }
+    testing.expect(a.as_slice() == b.as_slice() and find(a.as_slice(), "CreationDate", 0) is None)?
+}
+
+test "qpdf --check accepts the document (skipped without qpdf)" (
+    env: &Env,
+    alloc: Allocator,
+    dir: fs.TempDir,
+) {
+    defer var file = List(u8).init(alloc)
+    sample(alloc, &mut file)?
+    defer let path = dir.join(alloc, "sample.pdf")?
+    env.fs().write_file(path.as_slice(), file.as_slice())?
+    // Exit 77 when qpdf is missing; qpdf itself exits 0 when clean and 3 for warnings only.
+    let argv: [_][]u8 = [
+        "/bin/sh",
+        "-c",
+        "command -v qpdf >/dev/null || exit 77; qpdf --check \"$1\"",
+        "sh",
+        path.as_slice(),
+    ]
+    defer let got = env.spawner().output(alloc, &Command.init(&argv))?
+    let skipped = got.status is ExitStatus.Exited(77)
+    testing.expect(skipped or got.status.success())?
+}

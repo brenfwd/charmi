@@ -1,0 +1,359 @@
+// pdf.text: the text pieces of a PDF file: number and string syntax, UTF-8 to WinAnsi for the standard Helvetica
+// font, Helvetica's glyph widths, the ToUnicode CMap that makes the invisible OCR layer searchable, and XML
+// escaping for the XMP packet.
+
+import std.collections.List
+import std.math
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.utf8
+import std.testing
+
+const HEX: []u8 = "0123456789ABCDEF"
+
+/// The character WinAnsi has no code for is shown as.
+const UNMAPPED: u8 = 0x3f  // '?'
+
+/// Appends `n` in decimal.
+pub fn int(out: &mut List(u8), n: i64) AllocError!void {
+    if n < 0 { out.push(0x2d)? }
+    uint(out, u64.try_from(if n < 0 { 0i64 -% n } else { n }) ?? 0)
+}
+
+/// Appends `n` in decimal.
+pub fn uint(out: &mut List(u8), n: u64) AllocError!void {
+    var digits: [20]u8 = [0u8] ** 20
+    var k: usize = 0
+    var v = n
+    loop {
+        if k < digits.len { digits[k] = 0x30 +% (v % 10).truncate(u8) }
+        k +%= 1
+        v /= 10
+        if v == 0 or k >= digits.len { break }
+    }
+    while k > 0 {
+        k -%= 1
+        out.push(digits[k])?
+    }
+    Ok()
+}
+
+/// Appends `v` with at most two decimals and no trailing zeros (`12.5`, `-3`, `0.07`): a point is 1/72 inch,
+/// so a hundredth of one is finer than any printer.
+pub fn real(out: &mut List(u8), v: f32) AllocError!void {
+    let hundredths = i64.try_from(math.floor((v as f64) * 100.0 + 0.5)) ?? 0
+    let neg = hundredths < 0
+    let mag = if neg { 0i64 -% hundredths } else { hundredths }
+    if neg { out.push(0x2d)? }
+    int(out, mag / 100)?
+    let frac = mag % 100
+    if frac != 0 {
+        out.push(0x2e)?
+        out.push(0x30 +% (frac / 10).truncate(u8))?
+        if frac % 10 != 0 { out.push(0x30 +% (frac % 10).truncate(u8))? }
+    }
+    Ok()
+}
+
+/// Appends `bytes` as a hexadecimal string `<...>`.
+pub fn hex_string(out: &mut List(u8), @noescape bytes: []u8) AllocError!void {
+    out.push(0x3c)?
+    for b in bytes { hex_byte(out, b)? }
+    out.push(0x3e)
+}
+
+fn hex_byte(out: &mut List(u8), b: u8) AllocError!void {
+    out.push(HEX[(b >> 4) as usize])?
+    out.push(HEX[(b & 15) as usize])
+}
+
+/// The Unicode scalar at `i` of `s` and its length in bytes; a byte that does not start valid UTF-8 is U+FFFD.
+fn scalar_at(s: []u8, i: usize) (u32, usize) { utf8.decode(s, i) ?? (0xFFFD, 1) }
+
+/// Appends `s` (UTF-8) as a PDF text string (ISO 32000-1 7.9.2.2): a literal `(...)` when it is printable ASCII,
+/// else UTF-16BE with a byte-order mark in hexadecimal.
+pub fn text_string(out: &mut List(u8), s: []u8) AllocError!void {
+    var ascii = true
+    for b in s {
+        if b < 0x20 or b > 0x7e { ascii = false }
+    }
+    if ascii {
+        out.push(0x28)?
+        for b in s {
+            if b == 0x28 or b == 0x29 or b == 0x5c { out.push(0x5c)? }
+            out.push(b)?
+        }
+        return out.push(0x29)
+    }
+    out.extend_from_slice("<FEFF")?
+    var i: usize = 0
+    while i < s.len {
+        let (c, n) = scalar_at(s, i)
+        i +%= n
+        if c >= 0x10000 {
+            let v = c -% 0x10000
+            utf16_unit(out, 0xD800 +% (v >> 10))?
+            utf16_unit(out, 0xDC00 +% (v & 0x3ff))?
+        } else {
+            utf16_unit(out, c)?
+        }
+    }
+    out.push(0x3e)
+}
+
+fn utf16_unit(out: &mut List(u8), u: u32) AllocError!void {
+    hex_byte(out, (u >> 8).truncate(u8))?
+    hex_byte(out, (u & 0xff).truncate(u8))
+}
+
+/// Appends `s` with `&`, `<`, `>` and `"` escaped for XML; control characters other than tab and newline are
+/// dropped (XML 1.0 has no way to write them).
+pub fn xml_escaped(out: &mut List(u8), s: []u8) AllocError!void {
+    for b in s {
+        match b {
+            0x26 => out.extend_from_slice("&amp;")?,
+            0x3c => out.extend_from_slice("&lt;")?,
+            0x3e => out.extend_from_slice("&gt;")?,
+            0x22 => out.extend_from_slice("&quot;")?,
+            0x09 | 0x0a => out.push(b)?,
+            _ => if b >= 0x20 { out.push(b)? },
+        }
+    }
+    Ok()
+}
+
+/// WinAnsiEncoding's codes 0x80 to 0x9F, as Unicode (0 where the code is unused).
+const WIN_ANSI_HIGH: [32]u16 = [
+    0x20AC,
+    0,
+    0x201A,
+    0x0192,
+    0x201E,
+    0x2026,
+    0x2020,
+    0x2021,
+    0x02C6,
+    0x2030,
+    0x0160,
+    0x2039,
+    0x0152,
+    0,
+    0x017D,
+    0,
+    0,
+    0x2018,
+    0x2019,
+    0x201C,
+    0x201D,
+    0x2022,
+    0x2013,
+    0x2014,
+    0x02DC,
+    0x2122,
+    0x0161,
+    0x203A,
+    0x0153,
+    0,
+    0x017E,
+    0x0178,
+]
+
+/// The WinAnsi code of the Unicode scalar `c`, or `?` for one WinAnsi lacks.
+pub fn win_ansi(c: u32) u8 {
+    if (c >= 0x20 and c <= 0x7e) or (c >= 0xa0 and c <= 0xff) { return c.truncate(u8) }
+    for i in 0..WIN_ANSI_HIGH.len {
+        if WIN_ANSI_HIGH[i] != 0 and (WIN_ANSI_HIGH[i] as u32) == c {
+            return 0x80 +% i.truncate(u8)
+        }
+    }
+    UNMAPPED
+}
+
+/// Appends `s` (UTF-8) as WinAnsi codes; tabs and line breaks become spaces.
+pub fn to_win_ansi(out: &mut List(u8), @noescape s: []u8) AllocError!void {
+    var i: usize = 0
+    while i < s.len {
+        let (c, n) = scalar_at(s, i)
+        i +%= n
+        out.push(if c == 0x09 or c == 0x0a or c == 0x0d { 0x20 } else { win_ansi(c) })?
+    }
+    Ok()
+}
+
+/// Helvetica's advance widths (1/1000 em) of the printable ASCII codes 0x20 to 0x7E (Adobe's core font
+/// metrics); WinAnsi's other codes use `OTHER_WIDTH`, close enough for an invisible layer stretched to its box.
+const ASCII_WIDTHS: [95]u16 = [
+    278,
+    278,
+    355,
+    556,
+    556,
+    889,
+    667,
+    191,
+    333,
+    333,
+    389,
+    584,
+    278,
+    333,
+    278,
+    278,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    556,
+    278,
+    278,
+    584,
+    584,
+    584,
+    556,
+    1015,
+    667,
+    667,
+    722,
+    722,
+    667,
+    611,
+    778,
+    722,
+    278,
+    500,
+    667,
+    556,
+    833,
+    722,
+    778,
+    667,
+    778,
+    722,
+    667,
+    611,
+    722,
+    667,
+    944,
+    667,
+    667,
+    611,
+    278,
+    278,
+    278,
+    469,
+    556,
+    333,
+    556,
+    556,
+    500,
+    556,
+    556,
+    278,
+    556,
+    556,
+    222,
+    222,
+    500,
+    222,
+    833,
+    556,
+    556,
+    556,
+    556,
+    333,
+    500,
+    278,
+    556,
+    500,
+    722,
+    500,
+    500,
+    500,
+    334,
+    260,
+    334,
+    584,
+]
+const OTHER_WIDTH: u16 = 556
+
+/// The advance width of WinAnsi code `b` in Helvetica, in 1/1000 em.
+pub fn helvetica_width(b: u8) u16 {
+    if b >= 0x20 and b <= 0x7e { ASCII_WIDTHS[(b -% 0x20) as usize] } else { OTHER_WIDTH }
+}
+
+/// The width of the WinAnsi string `codes` in Helvetica, in 1/1000 em.
+pub fn helvetica_advance(codes: []u8) f32 {
+    var sum: f32 = 0.0
+    for b in codes { sum += helvetica_width(b) as f32 }
+    sum
+}
+
+/// The fixed part of the ToUnicode CMap: header, code space and the ranges that map to themselves.
+const CMAP_HEAD: [6][]u8 = [
+    "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n",
+    "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+    "/CMapName /WinAnsi-UCS def\n/CMapType 2 def\n",
+    "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+    "2 beginbfrange\n<20> <7E> <0020>\n<A0> <FF> <00A0>\nendbfrange\n",
+    "",
+]
+
+/// Appends the ToUnicode CMap of WinAnsi (ISO 32000-1 9.10.3): copying or searching the text layer gives the
+/// Unicode text even in viewers that ignore the font's encoding.
+pub fn win_ansi_to_unicode(out: &mut List(u8)) AllocError!void {
+    for line in CMAP_HEAD { out.extend_from_slice(line)? }
+    var count: i64 = 0
+    for u in WIN_ANSI_HIGH {
+        if u != 0 { count +%= 1 }
+    }
+    int(out, count)?
+    out.extend_from_slice(" beginbfchar\n")?
+    for i in 0..WIN_ANSI_HIGH.len {
+        let u = WIN_ANSI_HIGH[i]
+        if u == 0 { continue }
+        out.push(0x3c)?
+        hex_byte(out, 0x80 +% i.truncate(u8))?
+        out.extend_from_slice("> <")?
+        utf16_unit(out, u as u32)?
+        out.extend_from_slice(">\n")?
+    }
+    out.extend_from_slice(
+        "endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n",
+    )
+}
+
+test "numbers and strings" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    int(&mut out, -1203)?
+    out.push(0x20)?
+    real(&mut out, 12.345)?
+    out.push(0x20)?
+    real(&mut out, -0.5)?
+    out.push(0x20)?
+    real(&mut out, 595.0)?
+    out.push(0x20)?
+    real(&mut out, 0.07)?
+    out.push(0x20)?
+    text_string(&mut out, "a (b) \\")?
+    text_string(&mut out, "\u{e9}\u{1f600}")?
+    testing.expect_eq(
+        []u8,
+        "-1203 12.35 -0.5 595 0.07 (a \\(b\\) \\\\)<FEFF00E9D83DDE00>",
+        out.as_slice(),
+    )?
+}
+
+test "win ansi, widths and xml" (alloc: Allocator) {
+    defer var out = List(u8).init(alloc)
+    to_win_ansi(&mut out, "A\u{e9}\u{20ac}\u{2014}\u{4e00}\n")?
+    testing.expect_eq([]u8, x"41e980973f20", out.as_slice())?
+    testing.expect(helvetica_advance("Hi") == 944.0)?
+    out.clear()
+    xml_escaped(&mut out, "a<b & \"c\"\x01")?
+    testing.expect_eq([]u8, "a&lt;b &amp; &quot;c&quot;", out.as_slice())?
+}

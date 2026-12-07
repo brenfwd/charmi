@@ -1,0 +1,480 @@
+// pdf.g4: a CCITT Group 4 (ITU-T T.6) encoder for bilevel images, the `/CCITTFaxDecode` filter with `/K -1`.
+//
+// Input rows are packed 1 bit per pixel, most significant bit first, each row starting on a byte, and a 1 bit is
+// black (PDF's `/BlackIs1 true`).  Every row is coded two-dimensionally against the row above it (an all-white
+// row above the first); the stream ends with EOFB and is padded to a byte.  Output goes to an `io.Writer` in
+// chunks, so a page-sized image never needs its whole compressed form in memory.
+
+import std.collections.List
+import std.io
+import std.io.IoError
+import std.mem.AllocError
+import std.mem.Allocator
+import std.testing
+
+/// What encoding can fail with.
+pub const G4Error = enum {
+    /// The writer failed.
+    @from(IoError) Io(IoError),
+    /// The scratch rows or the output chunk could not be allocated.
+    @from(AllocError) OutOfMemory,
+    /// `bits` is shorter than `height` rows of `(width + 7) / 8` bytes, or a side is 0.
+    BadSize,
+}
+
+/// One Modified Huffman code: its bit length and its bits (right-aligned).
+const Code = struct {
+    len: u8,
+    bits: u16,
+}
+
+/// Compressed bytes held before they are written out.
+const CHUNK: usize = 64 * 1024
+
+/// The longest run one makeup code covers (T.4 table 3, the extended codes).
+const MAX_MAKEUP: u32 = 2560
+
+/// Mode codes of T.6 table 1: pass, horizontal, and vertical with `a1 - b1` from -3 to 3.
+const PASS: Code = Code { len: 4, bits: 0x1 }
+const HORIZONTAL: Code = Code { len: 3, bits: 0x1 }
+const VERTICAL: [7]Code = [
+    Code { len: 7, bits: 0x2 },
+    Code { len: 6, bits: 0x2 },
+    Code { len: 3, bits: 0x2 },
+    Code { len: 1, bits: 0x1 },
+    Code { len: 3, bits: 0x3 },
+    Code { len: 6, bits: 0x3 },
+    Code { len: 7, bits: 0x3 },
+]
+
+/// End of facsimile block: two EOL codes.
+const EOL: Code = Code { len: 12, bits: 0x1 }
+
+/// Bits waiting to fill a byte, and the bytes waiting to be written.
+const BitSink = struct {
+    acc: u32,
+    n: u32,
+    out: List(u8),
+
+    fn put(self: &mut Self, c: Code) AllocError!void {
+        self.acc = (self.acc << ((c.len as u32) & 31)) | (c.bits as u32)
+        self.n +%= c.len as u32
+        while self.n >= 8 {
+            self.n -%= 8
+            self.out.push(((self.acc >> (self.n & 31)) & 0xff).truncate(u8))?
+        }
+        self.acc &= (1u32 << (self.n & 31)) -% 1
+        Ok()
+    }
+
+    /// Pads the last byte with zero bits.
+    fn pad(self: &mut Self) AllocError!void {
+        if self.n > 0 { self.put(Code { len: (8 -% self.n).truncate(u8), bits: 0 })? }
+        Ok()
+    }
+
+    /// Writes out what is held once it reaches `at_least` bytes; returns how many bytes that was.
+    fn drain(self: &mut Self, w: dyn io.Writer, at_least: usize) IoError!u64 {
+        let n = self.out.len()
+        if n == 0 or n < at_least { return Ok(0) }
+        w.write_all(self.out.as_slice())?
+        self.out.clear()
+        Ok(n as u64)
+    }
+}
+
+/// Emits the Modified Huffman codes of a run of `run` pixels of one color.
+fn put_run(sink: &mut BitSink, run: u32, black: bool) AllocError!void {
+    let term = if black { &BLACK_TERM } else { &WHITE_TERM }
+    let makeup = if black { &BLACK_MAKEUP } else { &WHITE_MAKEUP }
+    var rest = run
+    while rest >= MAX_MAKEUP {
+        sink.put(makeup[makeup.len -% 1])?
+        rest -%= MAX_MAKEUP
+    }
+    if rest >= 64 {
+        sink.put(makeup[(rest / 64 -% 1) as usize])?
+    }
+    sink.put(term[(rest % 64) as usize])
+}
+
+/// The pixel at `x` of a packed row (1 is black).
+fn pixel(row: []u8, x: u32) bool {
+    let i = (x / 8) as usize
+    let byte = if i < row.len { row[i] } else { 0 }
+    (byte >> (7 -% (x % 8)).truncate(u8)) & 1 == 1
+}
+
+/// Fills `changes` with the changing elements of `row` (the positions whose pixel differs from the one before
+/// it, an imaginary white pixel before the first), then two copies of `width` as the end markers.  An even
+/// index is a change to black.
+fn changes_of(row: []u8, width: u32, changes: &mut List(u32)) AllocError!void {
+    changes.clear()
+    var color = false
+    for x in 0..width {
+        if pixel(row, x) != color {
+            changes.push(x)?
+            color = not color
+        }
+    }
+    changes.push(width)?
+    changes.push(width)
+}
+
+/// The change at `i`, or `width` past the end markers.
+fn at(changes: &List(u32), i: usize, width: u32) u32 {
+    match changes.get(i) {
+        Some(v) => *v,
+        None => width,
+    }
+}
+
+/// The index of the first change in `changes` right of `a0` (offset by one, as in `code_row`), searching from
+/// `from`, which is at most one past it: `a0` only moves right, and b1 may have stepped one past its colour.
+fn first_right_of(changes: &List(u32), from: usize, a0: u32, width: u32) usize {
+    var i = if from > 0 { from -% 1 } else { 0 }
+    while i < changes.len() and at(changes, i, width) +% 1 <= a0 { i +%= 1 }
+    i
+}
+
+/// Codes one row against the reference row's changes.  Positions are offset by one so that `a0` can start
+/// before the first pixel (0 here is T.6's imaginary position -1).
+fn code_row(
+    sink: &mut BitSink,
+    cur: &List(u32),
+    reference: &List(u32),
+    width: u32,
+) AllocError!void {
+    var a0: u32 = 0  // T.6's a0 plus one
+    var black = false
+    var ai: usize = 0  // index in `cur` of the first change right of a0
+    var bj: usize = 0  // b1's index in `reference`
+    while a0 <= width {
+        // a1, a2: the next two changes of this row right of a0.
+        ai = first_right_of(cur, ai, a0, width)
+        let a1 = at(cur, ai, width) +% 1
+        let a2 = at(cur, ai +% 1, width) +% 1
+        // b1: the first change of the reference row right of a0 to the color opposite a0's; b2 the next.
+        bj = first_right_of(reference, bj, a0, width)
+        if (bj % 2 == 0) == black { bj +%= 1 }  // an even index is a change to black
+        let b1 = at(reference, bj, width) +% 1
+        let b2 = at(reference, bj +% 1, width) +% 1
+        if b2 < a1 {
+            sink.put(PASS)?
+            a0 = b2
+        } else if a1 +% 3 >= b1 and b1 +% 3 >= a1 {
+            let k = (a1 +% 3 -% b1) as usize
+            if k < VERTICAL.len { sink.put(VERTICAL[k])? }
+            a0 = a1
+            black = not black
+        } else {
+            sink.put(HORIZONTAL)?
+            let start = if a0 == 0 { 1 } else { a0 }
+            put_run(sink, a1 -% start, black)?
+            put_run(sink, a2 -% a1, not black)?
+            a0 = a2
+        }
+        if a0 > width { break }
+    }
+    Ok()
+}
+
+/// Writes the G4 stream of the `width` x `height` bilevel image `bits` (rows packed MSB first, 1 = black) to
+/// `w`, holding at most about 64 KiB of compressed output at a time; returns the number of bytes written.
+pub fn encode(alloc: Allocator, bits: []u8, width: u32, height: u32, w: dyn io.Writer) G4Error!u64 {
+    let stride = ((width as usize) +% 7) / 8
+    if stride == 0 or height == 0 { return Err(G4Error.BadSize) }
+    if bits.len / stride < (height as usize) { return Err(G4Error.BadSize) }
+    defer var sink = BitSink { acc: 0, n: 0, out: List(u8).init(alloc) }
+    defer var reference = List(u32).init(alloc)
+    defer var cur = List(u32).init(alloc)
+    reference.push(width)?
+    reference.push(width)?
+    var written: u64 = 0
+    for y in 0..(height as usize) {
+        let row = bits.slice(y *% stride, (y +% 1) *% stride) ?? return Err(G4Error.BadSize)
+        changes_of(row, width, &mut cur)?
+        code_row(&mut sink, &cur, &reference, width)?
+        reference.clear()
+        reference.extend_from_slice(cur.as_slice())?
+        written +%= sink.drain(w, CHUNK)?
+    }
+    sink.put(EOL)?
+    sink.put(EOL)?
+    sink.pad()?
+    written +%= sink.drain(w, 0)?
+    Ok(written)
+}
+
+// The Modified Huffman tables of ITU-T T.4 (tables 2 and 3): terminating codes for runs 0 to 63, makeup codes
+// for 64, 128, ... 2560 (from 1792 on shared by both colors).
+const WHITE_TERM: [64]Code = [
+    Code { len: 8, bits: 0x35 },
+    Code { len: 6, bits: 0x7 },
+    Code { len: 4, bits: 0x7 },
+    Code { len: 4, bits: 0x8 },
+    Code { len: 4, bits: 0xb },
+    Code { len: 4, bits: 0xc },
+    Code { len: 4, bits: 0xe },
+    Code { len: 4, bits: 0xf },
+    Code { len: 5, bits: 0x13 },
+    Code { len: 5, bits: 0x14 },
+    Code { len: 5, bits: 0x7 },
+    Code { len: 5, bits: 0x8 },
+    Code { len: 6, bits: 0x8 },
+    Code { len: 6, bits: 0x3 },
+    Code { len: 6, bits: 0x34 },
+    Code { len: 6, bits: 0x35 },
+    Code { len: 6, bits: 0x2a },
+    Code { len: 6, bits: 0x2b },
+    Code { len: 7, bits: 0x27 },
+    Code { len: 7, bits: 0xc },
+    Code { len: 7, bits: 0x8 },
+    Code { len: 7, bits: 0x17 },
+    Code { len: 7, bits: 0x3 },
+    Code { len: 7, bits: 0x4 },
+    Code { len: 7, bits: 0x28 },
+    Code { len: 7, bits: 0x2b },
+    Code { len: 7, bits: 0x13 },
+    Code { len: 7, bits: 0x24 },
+    Code { len: 7, bits: 0x18 },
+    Code { len: 8, bits: 0x2 },
+    Code { len: 8, bits: 0x3 },
+    Code { len: 8, bits: 0x1a },
+    Code { len: 8, bits: 0x1b },
+    Code { len: 8, bits: 0x12 },
+    Code { len: 8, bits: 0x13 },
+    Code { len: 8, bits: 0x14 },
+    Code { len: 8, bits: 0x15 },
+    Code { len: 8, bits: 0x16 },
+    Code { len: 8, bits: 0x17 },
+    Code { len: 8, bits: 0x28 },
+    Code { len: 8, bits: 0x29 },
+    Code { len: 8, bits: 0x2a },
+    Code { len: 8, bits: 0x2b },
+    Code { len: 8, bits: 0x2c },
+    Code { len: 8, bits: 0x2d },
+    Code { len: 8, bits: 0x4 },
+    Code { len: 8, bits: 0x5 },
+    Code { len: 8, bits: 0xa },
+    Code { len: 8, bits: 0xb },
+    Code { len: 8, bits: 0x52 },
+    Code { len: 8, bits: 0x53 },
+    Code { len: 8, bits: 0x54 },
+    Code { len: 8, bits: 0x55 },
+    Code { len: 8, bits: 0x24 },
+    Code { len: 8, bits: 0x25 },
+    Code { len: 8, bits: 0x58 },
+    Code { len: 8, bits: 0x59 },
+    Code { len: 8, bits: 0x5a },
+    Code { len: 8, bits: 0x5b },
+    Code { len: 8, bits: 0x4a },
+    Code { len: 8, bits: 0x4b },
+    Code { len: 8, bits: 0x32 },
+    Code { len: 8, bits: 0x33 },
+    Code { len: 8, bits: 0x34 },
+]
+const WHITE_MAKEUP: [40]Code = [
+    Code { len: 5, bits: 0x1b },
+    Code { len: 5, bits: 0x12 },
+    Code { len: 6, bits: 0x17 },
+    Code { len: 7, bits: 0x37 },
+    Code { len: 8, bits: 0x36 },
+    Code { len: 8, bits: 0x37 },
+    Code { len: 8, bits: 0x64 },
+    Code { len: 8, bits: 0x65 },
+    Code { len: 8, bits: 0x68 },
+    Code { len: 8, bits: 0x67 },
+    Code { len: 9, bits: 0xcc },
+    Code { len: 9, bits: 0xcd },
+    Code { len: 9, bits: 0xd2 },
+    Code { len: 9, bits: 0xd3 },
+    Code { len: 9, bits: 0xd4 },
+    Code { len: 9, bits: 0xd5 },
+    Code { len: 9, bits: 0xd6 },
+    Code { len: 9, bits: 0xd7 },
+    Code { len: 9, bits: 0xd8 },
+    Code { len: 9, bits: 0xd9 },
+    Code { len: 9, bits: 0xda },
+    Code { len: 9, bits: 0xdb },
+    Code { len: 9, bits: 0x98 },
+    Code { len: 9, bits: 0x99 },
+    Code { len: 9, bits: 0x9a },
+    Code { len: 6, bits: 0x18 },
+    Code { len: 9, bits: 0x9b },
+    Code { len: 11, bits: 0x8 },
+    Code { len: 11, bits: 0xc },
+    Code { len: 11, bits: 0xd },
+    Code { len: 12, bits: 0x12 },
+    Code { len: 12, bits: 0x13 },
+    Code { len: 12, bits: 0x14 },
+    Code { len: 12, bits: 0x15 },
+    Code { len: 12, bits: 0x16 },
+    Code { len: 12, bits: 0x17 },
+    Code { len: 12, bits: 0x1c },
+    Code { len: 12, bits: 0x1d },
+    Code { len: 12, bits: 0x1e },
+    Code { len: 12, bits: 0x1f },
+]
+const BLACK_TERM: [64]Code = [
+    Code { len: 10, bits: 0x37 },
+    Code { len: 3, bits: 0x2 },
+    Code { len: 2, bits: 0x3 },
+    Code { len: 2, bits: 0x2 },
+    Code { len: 3, bits: 0x3 },
+    Code { len: 4, bits: 0x3 },
+    Code { len: 4, bits: 0x2 },
+    Code { len: 5, bits: 0x3 },
+    Code { len: 6, bits: 0x5 },
+    Code { len: 6, bits: 0x4 },
+    Code { len: 7, bits: 0x4 },
+    Code { len: 7, bits: 0x5 },
+    Code { len: 7, bits: 0x7 },
+    Code { len: 8, bits: 0x4 },
+    Code { len: 8, bits: 0x7 },
+    Code { len: 9, bits: 0x18 },
+    Code { len: 10, bits: 0x17 },
+    Code { len: 10, bits: 0x18 },
+    Code { len: 10, bits: 0x8 },
+    Code { len: 11, bits: 0x67 },
+    Code { len: 11, bits: 0x68 },
+    Code { len: 11, bits: 0x6c },
+    Code { len: 11, bits: 0x37 },
+    Code { len: 11, bits: 0x28 },
+    Code { len: 11, bits: 0x17 },
+    Code { len: 11, bits: 0x18 },
+    Code { len: 12, bits: 0xca },
+    Code { len: 12, bits: 0xcb },
+    Code { len: 12, bits: 0xcc },
+    Code { len: 12, bits: 0xcd },
+    Code { len: 12, bits: 0x68 },
+    Code { len: 12, bits: 0x69 },
+    Code { len: 12, bits: 0x6a },
+    Code { len: 12, bits: 0x6b },
+    Code { len: 12, bits: 0xd2 },
+    Code { len: 12, bits: 0xd3 },
+    Code { len: 12, bits: 0xd4 },
+    Code { len: 12, bits: 0xd5 },
+    Code { len: 12, bits: 0xd6 },
+    Code { len: 12, bits: 0xd7 },
+    Code { len: 12, bits: 0x6c },
+    Code { len: 12, bits: 0x6d },
+    Code { len: 12, bits: 0xda },
+    Code { len: 12, bits: 0xdb },
+    Code { len: 12, bits: 0x54 },
+    Code { len: 12, bits: 0x55 },
+    Code { len: 12, bits: 0x56 },
+    Code { len: 12, bits: 0x57 },
+    Code { len: 12, bits: 0x64 },
+    Code { len: 12, bits: 0x65 },
+    Code { len: 12, bits: 0x52 },
+    Code { len: 12, bits: 0x53 },
+    Code { len: 12, bits: 0x24 },
+    Code { len: 12, bits: 0x37 },
+    Code { len: 12, bits: 0x38 },
+    Code { len: 12, bits: 0x27 },
+    Code { len: 12, bits: 0x28 },
+    Code { len: 12, bits: 0x58 },
+    Code { len: 12, bits: 0x59 },
+    Code { len: 12, bits: 0x2b },
+    Code { len: 12, bits: 0x2c },
+    Code { len: 12, bits: 0x5a },
+    Code { len: 12, bits: 0x66 },
+    Code { len: 12, bits: 0x67 },
+]
+const BLACK_MAKEUP: [40]Code = [
+    Code { len: 10, bits: 0xf },
+    Code { len: 12, bits: 0xc8 },
+    Code { len: 12, bits: 0xc9 },
+    Code { len: 12, bits: 0x5b },
+    Code { len: 12, bits: 0x33 },
+    Code { len: 12, bits: 0x34 },
+    Code { len: 12, bits: 0x35 },
+    Code { len: 13, bits: 0x6c },
+    Code { len: 13, bits: 0x6d },
+    Code { len: 13, bits: 0x4a },
+    Code { len: 13, bits: 0x4b },
+    Code { len: 13, bits: 0x4c },
+    Code { len: 13, bits: 0x4d },
+    Code { len: 13, bits: 0x72 },
+    Code { len: 13, bits: 0x73 },
+    Code { len: 13, bits: 0x74 },
+    Code { len: 13, bits: 0x75 },
+    Code { len: 13, bits: 0x76 },
+    Code { len: 13, bits: 0x77 },
+    Code { len: 13, bits: 0x52 },
+    Code { len: 13, bits: 0x53 },
+    Code { len: 13, bits: 0x54 },
+    Code { len: 13, bits: 0x55 },
+    Code { len: 13, bits: 0x5a },
+    Code { len: 13, bits: 0x5b },
+    Code { len: 13, bits: 0x64 },
+    Code { len: 13, bits: 0x65 },
+    Code { len: 11, bits: 0x8 },
+    Code { len: 11, bits: 0xc },
+    Code { len: 11, bits: 0xd },
+    Code { len: 12, bits: 0x12 },
+    Code { len: 12, bits: 0x13 },
+    Code { len: 12, bits: 0x14 },
+    Code { len: 12, bits: 0x15 },
+    Code { len: 12, bits: 0x16 },
+    Code { len: 12, bits: 0x17 },
+    Code { len: 12, bits: 0x1c },
+    Code { len: 12, bits: 0x1d },
+    Code { len: 12, bits: 0x1e },
+    Code { len: 12, bits: 0x1f },
+]
+
+// -- tests -------------------------------------------------------------------------------------------------------
+
+/// A writer collecting into a list.
+const Collect = @satisfies(io.Writer) struct {
+    out: &mut List(u8),
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+        if self.out.extend_from_slice(buf) is Err(_) { return Err(IoError.Short) }
+        Ok(buf.len)
+    }
+
+    pub fn flush(self: &mut Self) IoError!void { Ok() }
+}
+
+fn encoded_is(alloc: Allocator, bits: []u8, width: u32, height: u32, want: []u8) G4Error!bool {
+    defer var got = List(u8).init(alloc)
+    var c = Collect { out: &mut got }
+    let n = encode(alloc, bits, width, height, &mut c)?
+    Ok(got.as_slice() == want and n == (want.len as u64))
+}
+
+// Known vectors: the same pixels encoded by libtiff's Group 4 encoder (Pillow, `compression="group4"`).
+// WHITE_8X2: 8 x 2
+const WHITE_8X2_BITS: []u8 = x"0000"
+const WHITE_8X2_G4: []u8 = x"c0040040"
+// BLACK_8X2: 8 x 2
+const BLACK_8X2_BITS: []u8 = x"ffff"
+const BLACK_8X2_G4: []u8 = x"26a2e0020020"
+// RANDOM_37X5: 37 x 5
+const RANDOM_37X5_BITS: []u8 = x"d6b315e970490a5080406bba0a79a00877ff3e18d9438c0be0"
+const RANDOM_37X5_G4: []u8 =
+    x"26b91d11f23a23e5f3088e88ec8e8ba23d76124182a082c584230b7a6171650e132dd020a3834845b0dc9aea114384cd0106111ce0020020"
+// STRIPES_29X6: 29 x 6
+const STRIPES_29X6_BITS: []u8 = x"1c71c718e38e38e01c71c718e38e38e01c71c718e38e38e0"
+const STRIPES_29X6_G4: []u8 =
+    x"31188c4620a08102040810204082830408102040810504081020408102041418204081020408282040810204081020a0020020"
+// WIDE_3000X2: 3000 x 2
+const WIDE_3000X2_BITS: []u8 =
+    x"07fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000000000000000000000000007fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000000000000"
+const WIDE_3000X2_G4: []u8 = x"3803e06618f0010010"
+
+test "g4 matches libtiff on known vectors" (alloc: Allocator) {
+    testing.expect(encoded_is(alloc, WHITE_8X2_BITS, 8, 2, WHITE_8X2_G4)?)?
+    testing.expect(encoded_is(alloc, BLACK_8X2_BITS, 8, 2, BLACK_8X2_G4)?)?
+    testing.expect(encoded_is(alloc, STRIPES_29X6_BITS, 29, 6, STRIPES_29X6_G4)?)?
+    testing.expect(encoded_is(alloc, RANDOM_37X5_BITS, 37, 5, RANDOM_37X5_G4)?)?
+    testing.expect(encoded_is(alloc, WIDE_3000X2_BITS, 3000, 2, WIDE_3000X2_G4)?)?
+}
+
+test "g4 refuses a short buffer" (alloc: Allocator) {
+    let r = encoded_is(alloc, x"00", 8, 2, "")
+    testing.expect(r is Err(G4Error.BadSize))?
+}
