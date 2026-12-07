@@ -126,6 +126,7 @@ import std.str.String
 import std.str.fmt_u64
 import std.str.utf8
 import std.testing
+import std.time
 import support.ids.ModId
 import support.sys
 import tools.doctest
@@ -252,7 +253,7 @@ fn compile_stages_file(
 ) Abort!bool {
     errdefer var res = Result.init(ds.alloc())
     res.file = file
-    start_phases(env, &mut res)?
+    start_phases(env, &mut res, opts.timings)?
     ds.artifacts_from = ds.artifacts.len()
     var ok = compile_file_stages(env, path, opts, &mut res, ds)
     if (&mut res.phases) is Some(ph) { phases.flush(ph, env)? }
@@ -278,7 +279,7 @@ fn compile_cached(
     tests: &mut List(TestEntry),
 ) Abort!bool {
     defer var res = Result.init(ds.alloc())
-    start_phases(env, &mut res)?
+    start_phases(env, &mut res, opts.timings)?
     ds.artifacts_from = ds.artifacts.len()
     let c0 = ds.log.counts
     phase_begin(env, &mut res, "cache_replay")?
@@ -1490,9 +1491,10 @@ fn dump_check_keys(
     r
 }
 
-/// `CHARMI_PHASE_TIMES=<file>`: time this compile's stages into `res.phases` (docs/internals/12-driver-and-cli.md "Phase times").
-fn start_phases(env: &Env, res: &mut Result) Abort!void {
-    if env.vars().get("CHARMI_PHASE_TIMES").is_none() { return Ok() }
+/// `CHARMI_PHASE_TIMES=<file>`: time this compile's stages into `res.phases` (docs/internals/12-driver-and-cli.md "Phase times");
+/// `--timings` (`timings`): the same, as a table on stderr.
+fn start_phases(env: &Env, res: &mut Result, timings: bool) Abort!void {
+    if env.vars().get("CHARMI_PHASE_TIMES").is_none() and not timings { return Ok() }
     let args = env.args()
     var argv = List([]u8).init(env.allocator())
     for i in 1..args.len() {
@@ -1503,7 +1505,8 @@ fn start_phases(env: &Env, res: &mut Result) Abort!void {
         }
     }
     var ph = phases.Phases.init(env.allocator(), env.clock().now())
-    let r = phases.init(&mut ph, env, &argv)
+    var r = phases.init(&mut ph, env, &argv)
+    if r.is_ok() and timings { r = phases.enable_table(&mut ph, env) }
     argv.deinit()
     if r is Err(e) {
         ph.deinit()
@@ -1511,6 +1514,22 @@ fn start_phases(env: &Env, res: &mut Result) Abort!void {
     }
     if mem.replace(&mut res.phases, Some(ph)) is Some(old) { old.deinit() }
     Ok()
+}
+
+// Keeps the checked program in `res.sema`, its `sema` times in `res.phases` (`--timings`).
+fn keep_sema(res: &mut Result, prog: sema.run.Program) Abort!void {
+    let added = match &mut res.phases {
+        Some(ph) => phases.add_sema_times(ph, &prog.times),
+        None => Ok(),
+    }
+    if mem.replace(&mut res.sema, Some(prog)) is Some(o) { o.deinit() }
+    added
+}
+
+// The clock that times `sema` when this compile's stages are timed (`CHARMI_PHASE_TIMES`, `--timings`).
+fn sema_clock(env: &Env, res: &Result) ?&time.Clock {
+    let ph = (&res.phases) ?? return None
+    if ph.enabled { Some(env.clock()) } else { None }
 }
 
 /// Starts the `CHARMI_PHASE_TIMES` timer `stage_<name>`.
@@ -1664,6 +1683,7 @@ pub fn do_stage(
                 leak_check: leak,
                 opt_level: opts.opt_level,
                 target: tinfo,
+                clock: sema_clock(env, res),
             }
             let r = match rr {
                 Ok(_) => sema.run.check_program(
@@ -1679,10 +1699,9 @@ pub fn do_stage(
                 Err(e) => Err(e),
             }
             roots.deinit()
-            if mem.replace(&mut res.sema, Some(prog)) is Some(o) {
-                o.deinit()
-            }
+            let added = keep_sema(res, prog)
             r?
+            added?
             check_reserved_exports(env, res, ds, tinfo)?
             return Ok(true)
         },

@@ -653,6 +653,35 @@ variables decide whether it runs again.  Undeclared dependencies (a global tool 
 `env`.  A step is stopped after
 30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
 
+## Where the time goes: `--timings`
+
+`charmi check --timings` (also `build`, `run`, `test`) prints, on stderr, where each compile's time went: the
+stages slowest first, in seconds and percent of the whole, then `sema`'s steps, its ten slowest function bodies
+and its ten slowest modules.  A body's time includes what it checks on demand: the generic instances it makes,
+the comptime calls it evaluates and the callee bodies sema needs first.
+
+```
+$ charmi check --timings --no-cache
+timings (wall clock):
+  sema                                                80.540 s  75.9 %
+  borrow                                               2.583 s   2.4 %
+  parse                                                1.235 s   1.2 %
+  ...
+  total                                              106.122 s 100.0 %
+  sema, by step:
+    bodies                                            71.902 s  67.8 %
+    ...
+  sema, the slowest function bodies (with what they check on demand):
+    api.handle                                         9.120 s   8.6 %
+  sema, the slowest modules (their functions' bodies):
+    api                                               20.311 s  19.1 %
+```
+
+A cache hit compiles nothing, so its table is the replay alone: add `--no-cache` to time a compile.  The times are
+wall clock, so a loaded machine inflates them; compare runs on the same machine.  `CHARMI_PHASE_TIMES=FILE` is the
+machine-readable form (a JSON line per compile with the stage times and the cache and work counters, `=-` a raw
+table), for scripts and the compiler's own tests (docs/internals/12-driver-and-cli.md "Phase times").
+
 ## charmi explain
 
 `charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
