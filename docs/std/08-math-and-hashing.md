@@ -6,10 +6,13 @@
 explicitly, and a wrong type is a compile-time error that names the right
 function.  `math.clamp(T, x, lo, hi)` returns a `Range`, so the result can
 index a table of `hi + 1` entries without a test.  The float functions are in
-`std.math.float` (`float.sqrt`, `float.floor`, ... are IEEE-exact and also
-work in a `const`; `float.sin` and the other transcendentals call libm and
-do not).  `x.bit_cast(u64)`, `i32.try_from(float.floor(x))` and
-`f32.round_from(n)` convert between numbers without `unsafe`.
+`std.math.float` (`float.sqrt`, `float.floor`, `float.fma`, `float.fmod`,
+`float.remainder`, `float.frexp`, `float.ldexp`, `float.pow`, `float.sin`,
+`float.asinh`, and the rest, each with an `_f32` twin); every one of them
+evaluates at compile time by default with results bit-identical to run time,
+backed by LLVM-libc's correctly rounded libm.  `x.bit_cast(u64)`,
+`i32.try_from(float.floor(x))` and `f32.round_from(n)` convert between numbers
+without `unsafe`.
 
 `import std.hash` gives CRC-32, SipHash and FxHash with one shape:
 `var h = hash.Crc32.init()`, `h.update(bytes)` any number of times,
