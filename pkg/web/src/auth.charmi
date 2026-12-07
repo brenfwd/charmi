@@ -1,0 +1,714 @@
+// web.auth: who a request comes from and what each route requires of them (pkg/web/docs/auth.md).
+//
+// Identity: the app's `web.Auth` (a field `auth` of the server's state) tries its providers in order (a proxy's
+// identity headers, the session cookie, a bearer API token, localhost) and the first that knows the request names
+// its `web.Principal`.  Authorization: `web.secure(ROUTES)` denies every route that does not say otherwise
+// (`web.public(..)`, `web.require(need, ..)`), and a handler that takes a `&web.Principal` (routes made by
+// `web.get`, `web.post`, ..., and `web.socket`) is only called with one: no `?? return Unauthorized` in handlers.
+// `web.route_table(ROUTES)` lists every route with what it requires, for review.
+//
+//     const App = struct { auth: web.Auth, ... }
+//
+//     fn items(app: &App, who: &web.Principal, req: &http.Request, res: &mut http.Response) !void { ... }
+//
+//     const ROUTES = web.secure((
+//         web.public(http.get("/healthz", health)),
+//         web.get("/api/items", items),
+//         web.require(web.operator, http.get("/statusz", statusz)),
+//     ))
+
+import session.Session
+import session.SessionCookie
+import std.crypto.ct
+import std.http
+import std.meta.text
+import std.net
+import std.testing
+import std.time
+import tailscale
+
+/// One extra fact about a principal (a group, a tenant, a scope), as its provider or the app's token list says.
+pub const Attr = struct {
+    pub name: []u8,
+    pub value: []u8,
+}
+
+/// Who a request comes from: `id` is stable and unique within its `provider` (a login, an email, a token's
+/// name); `display` is for people; `attrs` are what the provider adds.  Borrowed from the request, the session or
+/// the app's configuration: valid while the handler runs.
+pub const Principal = struct {
+    pub id: []u8,
+    pub display: ?[]u8 = None,
+    /// The provider that named it: `"tailscale"`, `"session"`, `"token"`, `"localhost"`, `"test"`.
+    pub provider: []u8,
+    /// An avatar URL, when the provider has a safe one.
+    pub pic: ?[]u8 = None,
+    pub attrs: []Attr = &[],
+
+    /// The value of attribute `name`, if the principal has it.
+    pub fn attr(self: &Self, name: []u8) ?[]u8 {
+        for a in self.attrs {
+            if a.name == name { return Some(a.value) }
+        }
+        None
+    }
+
+    /// `display`, else `id`: what to show a person.
+    pub fn name(self: &Self) []u8 { self.display ?? self.id }
+}
+
+/// A bearer API token the app accepts (`Authorization: Bearer <token>`), and the principal it stands for.
+/// Compared in constant time.  Keep the token itself out of source: read it from the environment or a secret file.
+pub const ApiToken = struct {
+    pub token: []u8,
+    pub id: []u8,
+    pub display: ?[]u8 = None,
+    pub attrs: []Attr = &[],
+}
+
+/// One way to learn who a request comes from, tried in the order the app lists them (`Auth.chain`).
+pub const Provider = enum {
+    /// `tailscale serve`'s identity headers, trusted only from a loopback peer and a `*.ts.net` Host (web.tailscale).
+    Tailscale,
+    /// The signed session cookie of `Auth.sessions` (web.session): what a login page issued.
+    Session,
+    /// `Authorization: Bearer <token>` matched against `Auth.tokens`.
+    Bearer,
+    /// A request made on this machine to a `localhost` Host with no proxy's forwarding headers: an operator at the
+    /// console.  Its principal is `localhost` (provider `"localhost"`).
+    Localhost,
+    /// Always this principal: tests (`web.as_principal`), or a single-user tool.
+    Fixed(Principal),
+}
+
+/// The app's identity chain and its operators: a field `auth` of the server's state, read by `web.secure`,
+/// `web.require`, principal routes and `web.socket` handlers that take a principal.
+///
+///     app.auth = web.Auth.chain(&[.Tailscale, .Session, .Bearer, .Localhost])
+///         .sessions(&cookie, env.clock())
+///         .tokens(&tokens)
+///         .operators(&["ada@example.com"])
+pub const Auth = struct {
+    providers: []Provider,
+    cookie: ?&SessionCookie,
+    clock: ?&time.Clock,
+    api_tokens: []ApiToken,
+    operator_ids: [][]u8,
+    // Set by `as_principal`: every request is this principal.
+    fixed: ?Principal,
+
+    /// The providers to try, first to last; the first that knows a request names it.
+    pub fn chain(providers: []Provider) Auth {
+        Auth {
+            providers: providers,
+            cookie: None,
+            clock: None,
+            api_tokens: &[],
+            operator_ids: &[],
+            fixed: None,
+        }
+    }
+
+    /// No identity at all: every protected route answers 401 (the state of an app that has not configured auth).
+    pub fn none() Auth { Auth.chain(&[]) }
+
+    /// The session cookie `Provider.Session` verifies, at `clock`'s wall time.
+    pub fn sessions(self: Self, cookie: &SessionCookie, clock: &time.Clock) Auth {
+        var a = self
+        a.cookie = Some(cookie)
+        a.clock = Some(clock)
+        a
+    }
+
+    /// The API tokens `Provider.Bearer` accepts.
+    pub fn tokens(self: Self, tokens: []ApiToken) Auth {
+        var a = self
+        a.api_tokens = tokens
+        a
+    }
+
+    /// The principals (by `id`) that `web.operator` admits besides localhost.
+    pub fn operators(self: Self, ids: [][]u8) Auth {
+        var a = self
+        a.operator_ids = ids
+        a
+    }
+
+    /// Who `req` comes from: the first provider that knows; None when none does.  `deinit` it.
+    pub fn identify(self: &Self, req: &http.Request) ?Identity {
+        if self.fixed is Some(p) { return Some(Identity.of(p)) }
+        for p in self.providers {
+            if self.try_provider(p, req) is Some(who) { return Some(who) }
+        }
+        None
+    }
+
+    fn try_provider(self: &Self, p: Provider, req: &http.Request) ?Identity {
+        match p {
+            Provider.Tailscale => {
+                let u = tailscale.user(req)?
+                Some(Identity.of(Principal {
+                    id: u.login,
+                    display: u.name,
+                    provider: "tailscale",
+                    pic: u.pic
+                }))
+            },
+            Provider.Session => {
+                let cookie = self.cookie?
+                let clock = self.clock?
+                let s = cookie.verify(req, clock.wall())?
+                Some(Identity { fixed: None, session: Some(s) })
+            },
+            Provider.Bearer => {
+                let token = bearer_token(req.header("authorization"))?
+                let t = find_token(self.api_tokens, token)?
+                Some(Identity.of(Principal {
+                    id: t.id,
+                    display: t.display,
+                    provider: "token",
+                    attrs: t.attrs
+                }))
+            },
+            Provider.Localhost => {
+                if not is_console(req) { return None }
+                Some(Identity.of(LOCALHOST))
+            },
+            Provider.Fixed(principal) => Some(Identity.of(principal)),
+        }
+    }
+
+    /// Whether `p` may use operator surfaces: it came from localhost, or the app named it an operator.
+    pub fn is_operator(self: &Self, p: &Principal) bool {
+        if p.provider == "localhost" { return true }
+        for id in self.operator_ids {
+            if id == p.id { return true }
+        }
+        false
+    }
+}
+
+/// An `Auth` whose every request comes from `p`: the testing helper.  A test's state sets
+/// `auth: web.as_principal(Principal { id: "ada", provider: "test" })` and calls protected routes as Ada.
+pub fn as_principal(p: Principal) Auth {
+    var a = Auth.none()
+    a.fixed = Some(p)
+    a
+}
+
+/// A request's identity, as `Auth.identify` found it: owns the session it came from, if any.
+pub const Identity = linear struct {
+    pub const DISPOSABLE: bool = true
+    fixed: ?Principal,
+    session: ?Session,
+
+    fn of(p: Principal) Identity { Identity { fixed: Some(p), session: None } }
+
+    /// The principal, borrowed from this identity.
+    pub fn principal(self: &Self) Principal {
+        match &self.session {
+            Some(s) => {
+                let u = s.user()
+                Principal { id: u.email, display: u.name, provider: "session", pic: u.pic }
+            },
+            None => self.fixed ?? LOCALHOST,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Identity { fixed: _, session } = self
+        if session is Some(s) { s.deinit() }
+    }
+}
+
+// The principal a library passes where its handler takes none (never shown to a handler).
+pub const NOBODY = Principal { id: "", provider: "" }
+
+const LOCALHOST = Principal { id: "localhost", display: Some("localhost"), provider: "localhost" }
+
+// The token of an `Authorization: Bearer <token>` value (scheme case-insensitive, one space).
+fn bearer_token(v: ?[]u8) ?[]u8 {
+    let h = v ?? return None
+    if h.len <= 7 { return None }
+    let scheme = h.slice(0, 7) ?? return None
+    if not ascii_eq_lower(scheme, "bearer ") { return None }
+    h.slice(7, h.len)
+}
+
+fn ascii_eq_lower(a: []u8, lower: []u8) bool {
+    if a.len != lower.len { return false }
+    for i in 0usize..a.len {
+        let c = a[i]
+        let l = if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
+        if l != lower[i] { return false }
+    }
+    true
+}
+
+// The token equal to `token`, compared in constant time per entry; every entry is compared.
+fn find_token(tokens: []ApiToken, token: []u8) ?ApiToken {
+    var found: ?ApiToken = None
+    for t in tokens {
+        if ct.eq(t.token, token) and found is None { found = Some(t) }
+    }
+    found
+}
+
+// Headers a reverse proxy adds: a request carrying one did not come from a person at this machine.
+const FORWARDING_HEADERS: [][]u8 = &[
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-real-ip",
+    "tailscale-user-login",
+]
+
+// A request from a loopback peer to a loopback Host, with no forwarding header: made on this machine, not relayed.
+fn is_console(req: &http.Request) bool {
+    let peer = req.peer() ?? return false
+    console_request(&peer, req.header("host"), req)
+}
+
+fn console_request(peer: &net.SocketAddr, host: ?[]u8, req: &http.Request) bool {
+    if not peer.is_loopback() or not is_loopback_host(host) { return false }
+    for h in FORWARDING_HEADERS {
+        if req.header(h) is Some(_) { return false }
+    }
+    true
+}
+
+// `localhost`, `127.0.0.1` or `[::1]`, with any port.
+fn is_loopback_host(host: ?[]u8) bool {
+    let h = host ?? return false
+    let name = if h.len > 0 and h[0] == b'[' {
+        let end = match index_of(h, b']') {
+            Some(e) => e +% 1,
+            None => return false,
+        }
+        h.slice(0, end) ?? return false
+    } else {
+        h.slice(0, index_of(h, b':') ?? h.len) ?? return false
+    }
+    ascii_eq_lower(name, "localhost") or name == "127.0.0.1" or name == "[::1]"
+}
+
+fn index_of(s: []u8, b: u8) ?usize {
+    for i in 0usize..s.len {
+        if s[i] == b { return Some(i) }
+    }
+    None
+}
+
+test "is_loopback_host names this machine only" {
+    testing.expect(is_loopback_host(Some("localhost:8080")))?
+    testing.expect(is_loopback_host(Some("LocalHost")))?
+    testing.expect(is_loopback_host(Some("127.0.0.1:80")))?
+    testing.expect(is_loopback_host(Some("[::1]:80")))?
+    testing.expect(not is_loopback_host(Some("localhost.evil.com")))?
+    testing.expect(not is_loopback_host(Some("x.example.com")))?
+    testing.expect(not is_loopback_host(None))?
+}
+
+test "bearer tokens: scheme, constant-time match" {
+    testing.expect_eq(?[]u8, Some("abc"), bearer_token(Some("Bearer abc")))?
+    testing.expect_eq(?[]u8, Some("abc"), bearer_token(Some("bearer abc")))?
+    testing.expect(bearer_token(Some("Basic abc")) is None)?
+    testing.expect(bearer_token(Some("Bearer ")) is None)?
+    testing.expect(bearer_token(None) is None)?
+    const TOKENS = [
+        ApiToken { token: "s3cret-one", id: "ci" },
+        ApiToken { token: "s3cret-two", id: "backup", display: Some("Backups") },
+    ]
+    let t = find_token(&TOKENS, "s3cret-two") ?? return Err(testing.fail("expected a token"))
+    testing.expect_eq([]u8, "backup", t.id)?
+    testing.expect(find_token(&TOKENS, "s3cret-on") is None)?
+    testing.expect(find_token(&TOKENS, "") is None)?
+}
+
+// ---- requirements ----------------------------------------------------------------------------------------------
+
+/// What a route requires of its principal (`web.require`): `web.AUTHENTICATED`, `web.OPERATOR`,
+/// `web.any_of(ids)`, `web.via(provider)`.  A requirement can also be a predicate `fn(p: &web.Principal) bool`.
+pub const Need = struct {
+    pub kind: NeedKind,
+    /// `AnyOf`'s principal ids.
+    pub ids: [][]u8 = &[],
+    /// `Via`'s provider.
+    pub provider: []u8 = "",
+}
+
+/// The kinds of `Need`.
+pub const NeedKind = enum {
+    /// Any principal.
+    Authenticated,
+    /// Localhost, or a principal the app named in `Auth.operators`: operator surfaces (`/statusz`).
+    Operator,
+    /// One of `Need.ids`.
+    AnyOf,
+    /// A principal named by `Need.provider` (`"token"` for machine clients, `"session"` for people).
+    Via,
+}
+
+/// `web.require(web.AUTHENTICATED, ..)`: any principal (what `web.secure` requires by default).
+pub const AUTHENTICATED: Need = Need { kind: NeedKind.Authenticated }
+
+/// `web.require(web.OPERATOR, ..)`: localhost or one of `Auth.operators`.
+pub const OPERATOR: Need = Need { kind: NeedKind.Operator }
+
+/// `web.require(web.any_of(&["ada@example.com"]), ..)`: one of these principal ids.
+pub fn any_of(comptime ids: [][]u8) Need { Need { kind: NeedKind.AnyOf, ids: ids } }
+
+/// `web.require(web.via("token"), ..)`: a principal named by this provider.
+pub fn via(comptime provider: []u8) Need { Need { kind: NeedKind.Via, provider: provider } }
+
+// The route table's name for a requirement.
+fn need_label(comptime N: type, comptime need: N) []u8 {
+    comptime if N != Need { return "check" }
+    comptime if need.kind == NeedKind.AnyOf { return text.fmt("any_of({})", (joined(need.ids),)) }
+    comptime if need.kind == NeedKind.Via { return text.fmt("via({})", (need.provider,)) }
+    comptime if need.kind == NeedKind.Operator { "operator" } else { "authenticated" }
+}
+
+// `ids` joined by commas.
+fn joined(comptime ids: [][]u8) []u8 {
+    comptime if ids.len == 0 { return "" }
+    comptime if ids.len == 1 { return ids[0] }
+    comptime text.fmt("{},{}", (ids[0], joined(ids.slice(1, ids.len) ?? &[])))
+}
+
+fn satisfies(comptime N: type, comptime need: N, auth: &Auth, p: &Principal) bool {
+    comptime if N == Need {
+        match need.kind {
+            NeedKind.Authenticated => true,
+            NeedKind.Operator => auth.is_operator(p),
+            NeedKind.AnyOf => {
+                for id in need.ids {
+                    if id == p.id { return true }
+                }
+                false
+            },
+            NeedKind.Via => p.provider == need.provider,
+        }
+    } else {
+        need(p)
+    }
+}
+
+// The server state's `auth`, or a compile error naming the field to add.
+fn auth_of(comptime S: type, state: &S) &Auth {
+    comptime if not has_auth(S) {
+        comptime @compile_error_at(
+            @caller_span(),
+            "web: the server's state has no field `auth: web.Auth`, which protected routes read.  help: add `pub auth: web.Auth` to it and set it to `web.Auth.chain(&[...])`",
+            "pub auth: web.Auth",
+        )
+    }
+    &state.auth
+}
+
+fn has_auth(comptime S: type) bool {
+    comptime if S.kind_of != .Struct { return false }
+    comptime for f in S.fields {
+        if f.name == "auth" { return true }
+    }
+    false
+}
+
+// Answers `code` with a one-line body; the route's handler is not called.
+fn deny(res: &mut http.Response, code: u16) void {
+    let _ = res.status(code).text(if code == 401 { "unauthorized\n" } else { "forbidden\n" })
+}
+
+// 401 without a principal, 403 when it does not meet `need`; Ok when it does.
+fn demand(
+    comptime S: type,
+    state: &S,
+    comptime N: type,
+    comptime need: N,
+    req: &http.Request,
+    res: &mut http.Response,
+) void {
+    let auth = auth_of(S, state)
+    let who = auth.identify(req) ?? return deny(res, 401)
+    let p = who.principal()
+    let ok = satisfies(N, need, auth, &p)
+    who.deinit()
+    if not ok { deny(res, 403) }
+}
+
+/// The guard of `web.require(need, routes)`.
+pub fn Require(comptime N: type, comptime need: N) type {
+    return struct {
+        pub const REQUIREMENT: []u8 = need_label(N, need)
+
+        const Self = @This()
+
+        pub fn make() Self { Self {} }
+
+        pub fn check(
+            comptime S: type,
+            state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) http.HttpError!void {
+            demand(S, state, N, need, req, res)
+            Ok()
+        }
+    }
+}
+
+/// The marker of `web.public(routes)`: no principal needed.
+pub const Public = struct {
+    pub const REQUIREMENT: []u8 = "public"
+
+    pub fn check(
+        comptime S: type,
+        state: &S,
+        req: &http.Request,
+        res: &mut http.Response,
+    ) http.HttpError!void {
+        Ok()
+    }
+}
+
+/// The guard of `web.secure(routes)`: a route no `require`, `public` or principal handler speaks for needs a
+/// principal.
+pub fn Secure(comptime R: type, comptime routes: R) type {
+    return struct {
+        pub const SECURE: bool = true
+
+        const Self = @This()
+
+        pub fn make() Self { Self {} }
+
+        pub fn check(
+            comptime S: type,
+            state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) http.HttpError!void {
+            if not decided(R, routes, req.head.method, req.path) {
+                demand(S, state, Need, AUTHENTICATED, req, res)
+            }
+            Ok()
+        }
+    }
+}
+
+/// `routes`, each requiring `need` (a `web.Need` such as `web.OPERATOR`, or `fn(p: &web.Principal) bool`): 401
+/// without a principal, 403 when it falls short.  Nested requirements all apply.
+pub fn require(
+    comptime N: type,
+    comptime need: N,
+    comptime R: type,
+    comptime routes: R,
+) http.Guarded(Require(N, need), R) {
+    http.guard(Require(N, need).make(), routes)
+}
+
+/// `routes` open to everyone inside `web.secure` (a health check, the login page, the front end).
+pub fn public(comptime R: type, comptime routes: R) http.Guarded(Public, R) {
+    http.guard(Public {}, routes)
+}
+
+/// Deny by default: every route of `routes` needs a principal (`Auth.identify`) unless `web.public` or
+/// `web.require` says otherwise.  Wrap the app's whole route tuple.
+pub fn secure(comptime R: type, comptime routes: R) http.Guarded(Secure(R, routes), R) {
+    http.guard(Secure(R, routes).make(), routes)
+}
+
+fn is_guarded(comptime T: type) bool {
+    comptime if T.kind_of == .Struct { T.has("IS_GUARDED") } else { false }
+}
+
+fn has_requirement(comptime T: type) bool {
+    comptime if T.kind_of == .Struct and T.has("REQUIREMENT") {
+        T.REQUIREMENT.len > 0
+    } else {
+        false
+    }
+}
+
+/// Who `req` comes from by the server state's `auth` (a field `auth: web.Auth`): what a library route that takes
+/// the principal calls (`web.socket`).
+pub fn identify_in(comptime S: type, state: &S, req: &http.Request) ?Identity {
+    auth_of(S, state).identify(req)
+}
+
+// Whether the route a request reaches has a requirement of its own (`require`, `public`, a principal handler).
+fn decided(comptime R: type, comptime routes: R, method: []u8, path: []u8) bool {
+    comptime if is_guarded(R) {
+        if not http.server.matches(@type_of(routes.routes), routes.routes, method, path) {
+            return false
+        }
+        comptime if has_requirement(@type_of(routes.check)) { return true }
+        return decided(@type_of(routes.routes), routes.routes, method, path)
+    } else comptime if R.kind_of != .Tuple {
+        comptime if has_requirement(@type_of(routes.handler)) {
+            return http.server.matches(R, routes, method, path)
+        }
+        return false
+    }
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        if http.server.matches(@type_of(r), r, method, path) {
+            return decided(@type_of(r), r, method, path)
+        }
+    }
+    false
+}
+
+// ---- routes whose handler takes the principal ------------------------------------------------------------------
+
+/// The handler of a principal route: identifies the request (401 without a principal), then calls `handler`
+/// with it.
+pub fn Authed(comptime H: type, comptime handler: H) type {
+    return struct {
+        pub const REQUIREMENT: []u8 = "authenticated"
+
+        const Self = @This()
+
+        pub fn make() Self { Self {} }
+
+        pub fn serve(
+            comptime S: type,
+            state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) H.result {
+            let auth = auth_of(S, state)
+            let who = auth.identify(req) ?? {
+                deny(res, 401)
+                return Ok()
+            }
+            let p = who.principal()
+            const n = H.params.fields.len
+            let r = comptime if n == 3 {
+                handler(&p, req, res)
+            } else {
+                handler(state, &p, req, res)
+            }
+            who.deinit()
+            r
+        }
+    }
+}
+
+fn check_principal_handler(comptime H: type, comptime pattern: []u8) void {
+    comptime if H.kind_of != .Fn or (H.params.fields.len != 3 and H.params.fields.len != 4) {
+        @compile_error_at(
+            @caller_span(),
+            text.fmt(
+                "web: the handler of `{}` takes the wrong parameters: a principal route's handler takes the principal before the request",
+                (pattern,),
+            ),
+            "fn(app: &App, who: &web.Principal, req: &http.Request, res: &mut http.Response) !void",
+        )
+    }
+}
+
+/// A GET route whose handler takes the principal:
+/// `fn(app: &App, who: &web.Principal, req: &http.Request, res: &mut http.Response) !void` (or without `app`).
+/// The handler runs only with a principal (401 otherwise).
+pub fn get(comptime H: type, comptime pattern: []u8, comptime handler: H) http.server.Route(
+    Authed(H, handler),
+) {
+    comptime check_principal_handler(H, pattern)
+    http.get(pattern, Authed(H, handler).make())
+}
+
+/// As `get`, for POST.
+pub fn post(comptime H: type, comptime pattern: []u8, comptime handler: H) http.server.Route(
+    Authed(H, handler),
+) {
+    comptime check_principal_handler(H, pattern)
+    http.post(pattern, Authed(H, handler).make())
+}
+
+/// As `get`, for PUT.
+pub fn put(comptime H: type, comptime pattern: []u8, comptime handler: H) http.server.Route(
+    Authed(H, handler),
+) {
+    comptime check_principal_handler(H, pattern)
+    http.put(pattern, Authed(H, handler).make())
+}
+
+/// As `get`, for PATCH.
+pub fn patch(comptime H: type, comptime pattern: []u8, comptime handler: H) http.server.Route(
+    Authed(H, handler),
+) {
+    comptime check_principal_handler(H, pattern)
+    http.patch(pattern, Authed(H, handler).make())
+}
+
+/// As `get`, for DELETE.
+pub fn delete(comptime H: type, comptime pattern: []u8, comptime handler: H) http.server.Route(
+    Authed(H, handler),
+) {
+    comptime check_principal_handler(H, pattern)
+    http.delete(pattern, Authed(H, handler).make())
+}
+
+// ---- the route table -------------------------------------------------------------------------------------------
+
+/// Every route of `routes` with what it requires, one per line: `GET /api/items  authenticated`.  `none` marks a
+/// route outside `web.secure` with no requirement.  For a review, a startup log, or a test that pins it.
+pub fn route_table(comptime R: type, comptime routes: R) []u8 { table(R, routes, "none") }
+
+// `outer` is the requirement around these routes; a default (`none`, the `secure` default) gives way to an inner
+// one, and requirements add up (`operator & any_of(..)`).
+fn table(comptime R: type, comptime routes: R, comptime outer: []u8) []u8 {
+    comptime if is_guarded(R) {
+        return table(
+            @type_of(routes.routes),
+            routes.routes,
+            guard_label(@type_of(routes.check), outer),
+        )
+    } else comptime if R.kind_of != .Tuple {
+        return text.fmt(
+            "{} {}  {}\n",
+            (routes.method, routes.pattern, handler_label(@type_of(routes.handler), outer)),
+        )
+    }
+    fields_table(R, routes, outer, 0)
+}
+
+// The table of a route tuple's fields from the `i`th on.
+fn fields_table(
+    comptime R: type,
+    comptime routes: R,
+    comptime outer: []u8,
+    comptime i: usize,
+) []u8 {
+    comptime if i >= R.fields.len { return "" }
+    const r = @field(routes, R.fields[i].name)
+    comptime text.concat(table(@type_of(r), r, outer), fields_table(R, routes, outer, i + 1))
+}
+
+// The requirement inside a guard of type `C` within `outer`.
+fn guard_label(comptime C: type, comptime outer: []u8) []u8 {
+    comptime if has_requirement(C) {
+        within(outer, C.REQUIREMENT)
+    } else comptime if C.kind_of == .Struct and C.has("SECURE") {
+        if outer == "none" { SECURE_DEFAULT } else { outer }
+    } else {
+        within(outer, "guard")
+    }
+}
+
+// A route's requirement: its handler's own (a principal handler), within `outer`.
+fn handler_label(comptime H: type, comptime outer: []u8) []u8 {
+    const need = comptime if has_requirement(H) { within(outer, H.REQUIREMENT) } else { outer }
+    comptime if need == SECURE_DEFAULT { "authenticated" } else { need }
+}
+
+// `secure`'s default requirement in the table walk: printed `authenticated`, but any inner one replaces it.
+const SECURE_DEFAULT: []u8 = "secure"
+
+fn within(comptime outer: []u8, comptime inner: []u8) []u8 {
+    comptime {
+        if outer == "none" or outer == SECURE_DEFAULT { return inner }
+        if inner == "authenticated" or inner == "public" { return outer }
+        text.fmt("{} & {}", (outer, inner))
+    }
+}

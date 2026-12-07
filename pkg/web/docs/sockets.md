@@ -189,13 +189,13 @@ write instead.
 ## Behind a proxy
 
 Behind `tailscale serve`, nginx or a load balancer the origin check still holds (the proxy passes `Host`), and
-`ping_every` keeps a quiet connection inside the proxy's idle timeout.  Behind `tailscale serve`, who the client is
-comes from `web.tailscale_login(req)`:
+`ping_every` keeps a quiet connection inside the proxy's idle timeout.  Who the client is comes from the app's
+`auth: web.Auth` chain (auth.md): a handler that takes the principal is identified before the upgrade (401 without
+one) and keeps it for the connection's life:
 
 ```charmi
-fn chat(app: &App, req: &http.Request, ws: &mut ChatSocket) !void {
-    let who = web.tailscale_login(req) ?? return Err(http.HttpError.Unauthorized)
-    ..
+fn chat(app: &App, who: &web.Principal, req: &http.Request, ws: &mut ChatSocket) !void {
+    ..  // who.id, who.name()
 }
 ```
 
