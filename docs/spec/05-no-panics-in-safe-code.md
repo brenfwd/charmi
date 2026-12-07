@@ -21,14 +21,14 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 
 | Operation | Rule |
 | --- | --- |
-| `a + b`, `a - b`, `a * b` | Allowed only when the range analysis proves no overflow. Otherwise compile error `P0101` suggesting `checked_*`, `wrapping` (`+%`), or `saturating_*`. |
+| `a + b`, `a - b`, `a * b` | Allowed only when the range analysis proves no overflow. Otherwise compile error `P0101` suggesting `checked_*`, `wrapping` (`+%`), or `saturating_*`.  An unsigned `a * b` or `a + b` that is an operand of `==` / `!=` is exact instead (`m.len == rows * cols` is false when the product overflows; decision prover-slice-product). |
 | `a +% b`, `-%`, `*%` | Wrapping; always allowed.  `x +%= y`, `-%=`, `*%=` are `x = x +% y` (`hits +%= 1` for a counter that may wrap). |
 | `a.checked_add(b)` | Returns `?T`. |
 | `a / b`, `a % b` | `b` must have a range excluding 0 (`P0102`); for signed `a`, additionally `a` excludes `MIN` or `b` excludes `-1` (`P0103`). `checked_div` returns `?T`.  `x /= b`, `x %= b` are `x = x / b`, `x = x % b` with the same obligations. |
 | `a << b`, `a >> b` | `b` must be in `Range(u32, 0, bits)` (`P0104`); or use `a.shl_wrapping(b)` which masks.  `x <<= b`, `x >>= b` are `x = x << b`, `x = x >> b`. |
 | `x as U` | Only lossless widening, and a signed `x` into an unsigned `U` at least as wide when range analysis proves `x >= 0` (`if i >= 0 { xs[i as usize] }`; P0002 otherwise). Narrowing uses `U.try_from(x)` (`?U`) or `x.truncate(U)` (explicit wrap). |
 
-**Range analysis** (simple, intraprocedural): each integer value has an interval. Sources: literals, `Range` types, comparisons in `if`/`while` conditions (narrowing in the taken branch), `len()` of arrays (comptime) and slices (`[0, isize.MAX]`), loop counters from `for i in 0..n`, and results of `min`, `max`, `clamp`, `%` by a positive constant, `&` with a mask. Intervals widen to the type bounds at loop heads after 2 iterations (standard widening). Function parameters and returns use their declared types; `Range` types let users carry facts across calls.
+**Range analysis** (simple, intraprocedural): each integer value has an interval. Sources: literals, `Range` types, comparisons in `if`/`while` conditions (narrowing in the taken branch), `len()` of arrays (comptime) and slices (`[0, isize.MAX]`), loop counters from `for i in 0..n` and `0..=n`, and results of `min`, `max`, `clamp`, `%` by a positive constant, `&` with a mask. Intervals widen to the type bounds at loop heads after 2 iterations (standard widening). Function parameters and returns use their declared types; `Range` types let users carry facts across calls.
 
 ### 5.3 Indexing
 
@@ -49,8 +49,8 @@ fn total(xs: &List(u32)) u32 {
     sum
 }
 ```
-- `xs[a..b]` slicing requires `a <= b <= xs.len`; `xs.slice(a, b)` returns `?[]T`.  Slicing an array place (`b[a..]`, also through a reference) is a shared `[]T`; slicing a mutable borrow, `(&mut b)[a..]`, is a `[]mut T` (as is a subslice of a `[]mut T`), and writing an element of a shared `[]T` is `T0601` whose help and quick fix make it a `[]mut T` (decision slice-mut-borrow).
-- `dst.copy_from(src)` on a unique `[]mut T` copies the `[]T` (or `[]mut T`, `&[N]T`) `src` into `dst`; the element type must be copyable (`T0001`).  It requires `dst.len == src.len` proven, as two slice bounds (`P0001` at the call otherwise; never a trap): `if dst.len == src.len { dst.copy_from(src) }` (range analysis does not yet relate a fresh subslice's length to its bounds, so `out[0..row.len].copy_from(row)` is still `P0001`).  `mem.copy(T, dst, src)` copies into a longer `dst` and returns `TooShort` instead (decision slice-copy-from).
+- `xs[a..b]` slicing requires `a <= b <= xs.len`; `xs.slice(a, b)` returns `?[]T`.  The new slice's `len` is `b - a` to the range analysis, so `out[0..row.len].copy_from(row)` is proven (decision prover-slice-product).  **Inclusive ranges** (decision inclusive-range): `xs[a..=b]` is `xs[a..b + 1]` and needs `a <= b + 1 <= xs.len` (so `b < xs.len`; `xs[a..=]` is S0001); `for i in lo..=hi` runs for `lo <= i <= hi` and stops after `hi` without computing `hi + 1`, so `for b in 0..=u8.MAX` runs 256 times; with constant bounds `i` is a `Range(T, lo, hi + 1)`.  `a..=b` has the precedence of `..`.  Slicing an array place (`b[a..]`, also through a reference) is a shared `[]T`; slicing a mutable borrow, `(&mut b)[a..]`, is a `[]mut T` (as is a subslice of a `[]mut T`), and writing an element of a shared `[]T` is `T0601` whose help and quick fix make it a `[]mut T` (decision slice-mut-borrow).
+- `dst.copy_from(src)` on a unique `[]mut T` copies the `[]T` (or `[]mut T`, `&[N]T`) `src` into `dst`; the element type must be copyable (`T0001`).  It requires `dst.len == src.len` proven, as two slice bounds (`P0001` at the call otherwise; never a trap): `if dst.len == src.len { dst.copy_from(src) }` (a fresh subslice's length is its bounds' difference, so `out[0..row.len].copy_from(row)` is proven).  `mem.copy(T, dst, src)` copies into a longer `dst` and returns `TooShort` instead (decision slice-copy-from).
 
 ### 5.4 Allocation
 
