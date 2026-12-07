@@ -1,0 +1,99 @@
+// B0101: a value stored into a counted handle (a channel's `Tx`, `Shared`)
+// after the handle was made may hold only loans the handle held when it was
+// made.  The other handles of the cell (`rx`, clones) reach the value without
+// its borrow: an `Arena`'s allocator sent to `rx` outlived the arena (a use
+// after free on one thread), or raced it on a thread spawned with `rx` (decision allocator-sync-soundness).
+// expect-error: B0101 at line 25
+// expect-error: B0101 at line 43
+// expect-error: B0101 at line 71
+// expect-error: B0101 at line 95
+import std.heap
+import std.mem.Allocator
+import std.sync
+import std.sync.Mutex
+import std.sync.Shared
+import std.thread
+
+const STACK: usize = 64 * 1024
+
+fn dangling_allocator() !void {
+    var ar = heap.Arena.init(heap.page())?
+    let Ok((tx, rx)) = sync.channel(Allocator, heap.page(), 4) else {
+        ar.deinit()
+        return Ok()
+    }
+    let _ = tx.send(ar.allocator())     // <- B0101
+    tx.deinit()
+    ar.deinit()
+    var r = rx
+    match r.recv() {
+        Ok(a) => { let _ = a.alloc_one(u64) },
+        Err(_) => {},
+    }
+    r.deinit()
+    Ok()
+}
+
+fn dangling_slice() !void {
+    let (tx, rx) = sync.channel([]u8, heap.page(), 4)?
+    var r = rx
+    defer r.deinit()
+    {
+        var buf: [4]u8 = [1, 2, 3, 4]
+        let _ = tx.send(buf[..])        // <- B0101
+        tx.deinit()
+    }
+    let _ = r.recv()
+    Ok()
+}
+
+fn count_blocks(a: Allocator) u32 {
+    var n: u32 = 0
+    for _ in 0..1000 {
+        if a.alloc_one(u64).is_ok() { n +%= 1 }
+    }
+    n
+}
+
+// The arena's allocator reached another thread through `rx` while this
+// thread allocated from the arena too: a data race on the arena.
+fn racing_arena() !u32 {
+    var ar = heap.Arena.init(heap.page())?
+    defer ar.deinit()
+    let Ok((tx, rx)) = sync.channel(Allocator, heap.page(), 4) else { return Ok(0) }
+    let h = thread.spawn_or_defer(heap.page(), STACK, fn |rx| () u32 {
+        var r = rx
+        var n: u32 = 0
+        if r.recv() is Ok(a) { n = count_blocks(a) }
+        r.deinit()
+        n
+    })
+    let _ = tx.send(ar.allocator())     // <- B0101
+    tx.deinit()
+    let m = count_blocks(ar.allocator())
+    Ok(h.join() +% m)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    dangling_allocator()?
+    dangling_slice()?
+    let _ = racing_arena()?
+    shared_mutex_store()?
+    Ok()
+}
+
+// The same through a `Shared(Mutex(T))`: the clone `c` reaches the stored
+// allocator after the arena is gone.
+fn shared_mutex_store() !void {
+    var ar = heap.Arena.init(heap.page())?
+    defer ar.deinit()
+    let s = Shared(Mutex(?Allocator)).init(heap.page(), Mutex(?Allocator).init(None))?
+    let c = s.clone()
+    defer c.deinit()
+    var g = s.get().lock()
+    *g.get_mut() = Some(ar.allocator())  // <- B0101
+    g.unlock()
+    s.deinit()
+    Ok()
+}

@@ -16,6 +16,8 @@
 import checkers.borrow
 import checkers.borrow.Loan
 import checkers.borrow.TypeMemos
+import checkers.borrow_fn.counted.check_counted_stores
+import checkers.borrow_fn.counted.counted_locals
 import checkers.borrow_fn.escape.SETUP_CACHE_MAX
 import checkers.borrow_fn.escape.SetupCache
 import checkers.borrow_fn.escape.holds_in
@@ -1351,6 +1353,43 @@ pub fn make_cfg(k: &mut Fc, c: &Cir) Abort!void {
     Ok()
 }
 
+/// The values a call or assignment stores into memory a running scoped thread
+/// borrows (`check_thread_inflow`), reported once per function.
+fn check_inflows(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
+    defer var h = List(u64).init(k.alloc)
+    defer var lo = List(u32).init(k.alloc)
+    defer var lp = List(u32).init(k.alloc)
+    defer var before = List(Range).init(k.alloc)
+    defer var after = List(Range).init(k.alloc)
+    defer var shared = List(u32).init(k.alloc)
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = k.order[oi]
+        oi +%= 1
+        holds_in(k, c, bid, &mut h)?
+        block_live_out(k, c, bid, &mut lo)?
+        let _ = inst_liveness(k, c, bid, &lo, &mut lp, &mut before, &mut after)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            let call_or_assign = match inst {
+                Inst.Call(_) => true,
+                Inst.Assign(_) => true,
+                _ => false,
+            }
+            if call_or_assign {
+                let br = *before.get(i as usize)?
+                thread_shared(k, &h, run_of(&lp, br), &mut shared)?
+                check_thread_inflow(k, c, ts, ds, h.as_slice(), shared.as_slice(), bid, i, &inst)?
+            }
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i +%= 1
+        }
+    }
+    report_inflows(k, c, ds)?
+    Ok()
+}
+
 /// The check of `k.f`; `reused`: its CFG, loans and liveness are the ones
 /// its summary run built (`SetupCache.take`).
 fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, reused: bool) Abort!void {
@@ -1368,44 +1407,11 @@ fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, reused: bool) 
     defer var lp = List(u32).init(k.alloc)
     defer var before = List(Range).init(k.alloc)
     defer var after = List(Range).init(k.alloc)
-    defer var shared = List(u32).init(k.alloc)
-    if k.thread_loans.len() > 0 {
-        var oi: usize = 0
-        while oi < k.order.len() {
-            let bid = k.order[oi]
-            oi +%= 1
-            holds_in(k, c, bid, &mut h)?
-            block_live_out(k, c, bid, &mut lo)?
-            let _ = inst_liveness(k, c, bid, &lo, &mut lp, &mut before, &mut after)?
-            let bb = block_of(k, c, bid)?
-            var i: u32 = 0
-            for inst in c.inst_list(&bb) {
-                let call_or_assign = match inst {
-                    Inst.Call(_) => true,
-                    Inst.Assign(_) => true,
-                    _ => false,
-                }
-                if call_or_assign {
-                    let br = *before.get(i as usize)?
-                    thread_shared(k, &h, run_of(&lp, br), &mut shared)?
-                    check_thread_inflow(
-                        k,
-                        c,
-                        ts,
-                        ds,
-                        h.as_slice(),
-                        shared.as_slice(),
-                        bid,
-                        i,
-                        &inst,
-                    )?
-                }
-                transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
-                i +%= 1
-            }
-        }
-        report_inflows(k, c, ds)?
-    }
+    if k.thread_loans.len() > 0 { check_inflows(k, c, ts, ds)? }
+    defer var counted = List(u32).init(k.alloc)
+    counted_locals(k, c, ts, &mut counted)?
+    defer var counted_reported = List(LoanId).init(k.alloc)
+    defer var counted_before = List(u64).init(k.alloc)
     var oi: usize = 0
     while oi < k.order.len() {
         let bid = k.order[oi]
@@ -1425,6 +1431,21 @@ fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, reused: bool) 
             k.cur_live.extend_from_slice(run_of(&lp, br))?
             check_inst(k, c, ts, ds, h.as_slice(), &inst, run_of(&lp, br), run_of(&lp, ar))?
             transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            if counted.len() > 0 {
+                check_counted_stores(
+                    k,
+                    c,
+                    ts,
+                    ds,
+                    counted.as_slice(),
+                    run_of(&lp, ar),
+                    &mut counted_before,
+                    h.as_slice(),
+                    &inst,
+                    paths.inst_span(&inst),
+                    &mut counted_reported,
+                )?
+            }
             if fiber_recv != NONE {
                 check_fiber_store(k, c, ts, ds, &h, paths.inst_span(&inst))?
             }
