@@ -232,6 +232,35 @@ class EmbedStepTests(BuildStepsTest):
                       "literals", err)
         self.assertEqual(self.runs(os.path.join(self.work, "app")), 0)
 
+    def test_charmi_test_caches_unchanged_step(self) -> None:
+        pkg = self.app()
+        test_src = (
+            'import std.testing\n'
+            'const WEB = @embed_dir("../web/dist", build = "./build.sh")\n'
+            'pub fn main() void {}\n'
+            'test "serves web asset" {\n'
+            '    testing.expect_eq([]u8, "hello", WEB.get("index.html") ?? "")?\n'
+            '}\n'
+        )
+        self.write("app/src/main.charmi", test_src)
+        r1 = self.charmi("test", cwd=pkg)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual(self.runs(pkg), 1)
+        # Re-running `charmi test` or changing only Charmi code skips the web build step.
+        r2 = self.charmi("test", cwd=pkg)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(self.runs(pkg), 1)
+        self.write("app/src/main.charmi", test_src.replace("serves web asset", "serves cached asset"))
+        r3 = self.charmi("test", cwd=pkg)
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        self.assertEqual(self.runs(pkg), 1)
+        # Editing a web/ input invalidates the content hash and re-runs the step once.
+        self.write("app/web/src/msg.txt", "updated")
+        self.write("app/src/main.charmi", test_src.replace('"hello"', '"updated"'))
+        r4 = self.charmi("test", cwd=pkg)
+        self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+        self.assertEqual(self.runs(pkg), 2)
+
 
 class ManifestStepTests(BuildStepsTest):
     def test_a_manifest_step_runs_once_and_again_on_change(self) -> None:
