@@ -10,8 +10,10 @@ extern "c" {
 }
 
 import std.collections.List
+import std.compress.gzip
 import std.compress.inflate
 import std.compress.zip
+import std.compress.zlib
 import std.hash.crc32
 import std.heap
 import std.mem
@@ -137,6 +139,276 @@ fn zip_both(comptime N: usize, s: []u8) bool {
     opened(s) == opened(&buf) and opened(s) == opened(&boxed.data)
 }
 
+/// A `void`-returning decompress as one number: 0 on `Ok`, or -1 - the error.
+fn void_code(r: inflate.InflateError!void) i64 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => -1 - (e as i64),
+    }
+}
+
+// Known gzip stream: gzip.compress(b"abc", mtime=0)
+const GZIP_ABC: [23]u8 = [
+    0x1f,
+    0x8b,
+    0x08,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x02,
+    0xff,
+    0x4b,
+    0x4c,
+    0x4a,
+    0x06,
+    0x00,
+    0xc2,
+    0x41,
+    0x24,
+    0x35,
+    0x03,
+    0x00,
+    0x00,
+    0x00,
+]
+
+// Two concatenated gzip members of "abc" followed by 4 trailing zero padding bytes.
+const GZIP_TWO_PADDED: [50]u8 = [
+    0x1f,
+    0x8b,
+    0x08,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x02,
+    0xff,
+    0x4b,
+    0x4c,
+    0x4a,
+    0x06,
+    0x00,
+    0xc2,
+    0x41,
+    0x24,
+    0x35,
+    0x03,
+    0x00,
+    0x00,
+    0x00,
+    0x1f,
+    0x8b,
+    0x08,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x02,
+    0xff,
+    0x4b,
+    0x4c,
+    0x4a,
+    0x06,
+    0x00,
+    0xc2,
+    0x41,
+    0x24,
+    0x35,
+    0x03,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+]
+
+// GZIP_ABC with wrong ISIZE (4 instead of 3): ChecksumMismatch.
+const GZIP_BAD_ISIZE: [23]u8 = [
+    0x1f,
+    0x8b,
+    0x08,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x02,
+    0xff,
+    0x4b,
+    0x4c,
+    0x4a,
+    0x06,
+    0x00,
+    0xc2,
+    0x41,
+    0x24,
+    0x35,
+    0x04,
+    0x00,
+    0x00,
+    0x00,
+]
+
+// Known zlib stream: zlib.compress(b"abc")
+const ZLIB_ABC: [11]u8 = [0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27]
+
+// ZLIB_ABC with trailing byte: BadHeader for zlib.decompress.
+const ZLIB_TRAILING: [12]u8 = [
+    0x78,
+    0x9c,
+    0x4b,
+    0x4c,
+    0x4a,
+    0x06,
+    0x00,
+    0x02,
+    0x4d,
+    0x01,
+    0x27,
+    0xff,
+]
+
+// ZLIB_ABC with bad Adler-32: ChecksumMismatch.
+const ZLIB_BAD_ADLER: [11]u8 = [0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x28]
+
+/// `gzip.decompress` compared three ways: static (native zero-copy), local
+/// array (native gathered) and struct-field array (interpreted).
+fn gzip_both(comptime N: usize, s: []u8, limit: usize) bool {
+    let buf = local_copy(N, s)
+    let boxed = boxed_copy(N, s)
+    var a = List(u8).init(heap.page())
+    var b = List(u8).init(heap.page())
+    var c = List(u8).init(heap.page())
+    let ra = void_code(gzip.decompress(s, &mut a, limit))
+    let rb = void_code(gzip.decompress(&buf, &mut b, limit))
+    let rc = void_code(gzip.decompress(&boxed.data, &mut c, limit))
+    let same = ra == rb and
+        ra == rc and
+        a.as_slice() == b.as_slice() and
+        a.as_slice() == c.as_slice()
+    a.deinit()
+    b.deinit()
+    c.deinit()
+    same
+}
+
+/// `zlib.decompress` and `zlib.decompress_with` (through `Inflater.decompress`
+/// with `Format.Zlib`) compared across native and interpreted inputs.
+fn zlib_both(comptime N: usize, s: []u8, limit: usize) bool {
+    let buf = local_copy(N, s)
+    let boxed = boxed_copy(N, s)
+    var a = List(u8).init(heap.page())
+    var b = List(u8).init(heap.page())
+    var c = List(u8).init(heap.page())
+    let ra = void_code(zlib.decompress(s, &mut a, limit))
+    let rb = void_code(zlib.decompress(&buf, &mut b, limit))
+    let rc = void_code(zlib.decompress(&boxed.data, &mut c, limit))
+    var rd: i64 = -200
+    var state_same = false
+    if zlib.decoder(heap.page()) is Ok(d0) {
+        var d = d0
+        var out_d = List(u8).init(heap.page())
+        rd = void_code(zlib.decompress_with(&mut d, s, &mut out_d, limit))
+        if zlib.decoder(heap.page()) is Ok(e0) {
+            var e = e0
+            var out_e = List(u8).init(heap.page())
+            let re = void_code(zlib.decompress_with(&mut e, &boxed.data, &mut out_e, limit))
+            state_same = rd == re and
+                d.total_out() == e.total_out() and
+                d.format() == e.format() and
+                out_d.as_slice() == out_e.as_slice()
+            out_e.deinit()
+            e.deinit()
+        }
+        out_d.deinit()
+        d.deinit()
+    }
+    let same = ra == rb and
+        ra == rc and
+        ra == rd and
+        state_same and
+        a.as_slice() == b.as_slice() and
+        a.as_slice() == c.as_slice()
+    a.deinit()
+    b.deinit()
+    c.deinit()
+    same
+}
+
+/// `Inflater.decompress` in `Format.Gzip` compared natively vs interpreted.
+fn inflater_gzip_both(comptime N: usize, s: []u8, limit: usize) bool {
+    let boxed = boxed_copy(N, s)
+    var ok = false
+    if inflate.Inflater.init_format(heap.page(), inflate.Format.Gzip) is Ok(d0) {
+        var d = d0
+        var a = List(u8).init(heap.page())
+        let ra = code(d.decompress(s, &mut a, limit))
+        if inflate.Inflater.init_format(heap.page(), inflate.Format.Gzip) is Ok(e0) {
+            var e = e0
+            var b = List(u8).init(heap.page())
+            let rb = code(e.decompress(&boxed.data, &mut b, limit))
+            ok = ra == rb and
+                d.total_out() == e.total_out() and
+                d.format() == e.format() and
+                a.as_slice() == b.as_slice()
+            b.deinit()
+            e.deinit()
+        }
+        a.deinit()
+        d.deinit()
+    }
+    ok
+}
+
+/// Exercises comptime `byte_heap` alloc, grow, shrink, coalesce and reuse
+/// across 120 iterations (verifying exact bytes and zero-fill on reuse).
+fn byte_heap_reuse_check() bool {
+    var total: usize = 0
+    for round in 0usize..120usize {
+        var a = List(u8).init(heap.page())
+        var b = List(u8).init(heap.page())
+        let want_a: usize = 128 +% (round % 5) *% 64
+        let want_b: usize = 64 +% (round % 3) *% 32
+        if a.resize(want_a, 0x5au8).is_err() {
+            a.deinit()
+            b.deinit()
+            return false
+        }
+        if b.resize(want_b, 0xa5u8).is_err() {
+            a.deinit()
+            b.deinit()
+            return false
+        }
+        if gzip.decompress(&GZIP_TWO_PADDED, &mut a, 100).is_err() {
+            a.deinit()
+            b.deinit()
+            return false
+        }
+        if a.len() != want_a +% 6 {
+            a.deinit()
+            b.deinit()
+            return false
+        }
+        let tail = a.as_slice().slice(want_a, want_a +% 6) ?? ""
+        if tail != "abcabc" {
+            a.deinit()
+            b.deinit()
+            return false
+        }
+        // Free `a` first so `b` leaves a hole before it, then free `b` to coalesce and trim tail.
+        a.deinit()
+        total +%= b.len()
+        b.deinit()
+    }
+    total == 120 *% 64 +% 40 *% (0 +% 32 +% 64)
+}
+
 /// The length and CRC-32 of the stream `s` decoded natively.
 fn inflated_crc(s: []u8) u64 {
     var out = List(u8).init(heap.page())
@@ -169,6 +441,28 @@ comptime {
     }
     if not inflate_both(1, "\x07", 100) { @compile_error("inflate differs on a bad block type") }
     if not inflate_both(0, "", 100) { @compile_error("inflate differs on empty input") }
+    // Gzip: native vs interpreted, on single/multi-member streams, errors and limits.
+    if not gzip_both(23, &GZIP_ABC, 100) { @compile_error("gzip differs on GZIP_ABC") }
+    if not gzip_both(50, &GZIP_TWO_PADDED, 100) { @compile_error("gzip differs on two members") }
+    if not gzip_both(23, &GZIP_ABC, 2) { @compile_error("gzip differs on a limit hit") }
+    if not gzip_both(23, &GZIP_BAD_ISIZE, 100) { @compile_error("gzip differs on bad ISIZE") }
+    if not gzip_both(10, GZIP_ABC[0..10], 100) { @compile_error("gzip differs when truncated") }
+    if not gzip_both(2, "\x00\x00", 100) { @compile_error("gzip differs on bad header") }
+    if not gzip_both(0, "", 100) { @compile_error("gzip differs on empty input") }
+    if not inflater_gzip_both(23, &GZIP_ABC, 100) {
+        @compile_error("Inflater(Gzip) differs on GZIP_ABC")
+    }
+    if not inflater_gzip_both(50, &GZIP_TWO_PADDED, 100) {
+        @compile_error("Inflater(Gzip) differs on first member of two")
+    }
+    // Zlib: native vs interpreted, on valid streams, trailing garbage, bad checksum and limits.
+    if not zlib_both(11, &ZLIB_ABC, 100) { @compile_error("zlib differs on ZLIB_ABC") }
+    if not zlib_both(11, &ZLIB_ABC, 2) { @compile_error("zlib differs on a limit hit") }
+    if not zlib_both(12, &ZLIB_TRAILING, 100) { @compile_error("zlib differs on trailing byte") }
+    if not zlib_both(11, &ZLIB_BAD_ADLER, 100) { @compile_error("zlib differs on bad Adler-32") }
+    if not zlib_both(5, ZLIB_ABC[0..5], 100) { @compile_error("zlib differs when truncated") }
+    if not zlib_both(0, "", 100) { @compile_error("zlib differs on empty input") }
+    if not byte_heap_reuse_check() { @compile_error("byte_heap reuse failed") }
     // zip's central-directory helpers: native vs interpreted, on names, an order and the name errors.
     if not zip_both(NAMES_ZIP.len, NAMES_ZIP) or opened(NAMES_ZIP) >= BAD {
         @compile_error("zip differs on names.zip")
@@ -192,9 +486,33 @@ comptime {
 
 const CRC: u32 = crc32.crc32(ZEROS)
 
+fn gzip_crc(s: []u8) u64 {
+    var out = List(u8).init(heap.page())
+    let ok = gzip.decompress(s, &mut out, 1 << 20).is_ok()
+    let r = (out.len() as u64) << 32 | crc32.crc32(out.as_slice()) as u64
+    out.deinit()
+    if not ok { return 0 }
+    r
+}
+
+fn zlib_crc(s: []u8) u64 {
+    var out = List(u8).init(heap.page())
+    let ok = zlib.decompress(s, &mut out, 1 << 20).is_ok()
+    let r = (out.len() as u64) << 32 | crc32.crc32(out.as_slice()) as u64
+    out.deinit()
+    if not ok { return 0 }
+    r
+}
+
+const CT_GZIP_TWO: u64 = gzip_crc(&GZIP_TWO_PADDED)
+const CT_ZLIB_ABC: u64 = zlib_crc(&ZLIB_ABC)
+
 pub fn main() i32 {
     // The same functions at run time agree with their comptime results.
-    let same = crc32.crc32(ZEROS) == CRC and mem.find_bytes(ZEROS, "NEEDL") == Some(1199995)
+    let same = crc32.crc32(ZEROS) == CRC and
+        mem.find_bytes(ZEROS, "NEEDL") == Some(1199995) and
+        gzip_crc(&GZIP_TWO_PADDED) == CT_GZIP_TWO and
+        zlib_crc(&ZLIB_ABC) == CT_ZLIB_ABC
     unsafe { printf("crc %08x same %d\n".ptr, CRC, if same { 1 } else { 0 }) }
     0
 }

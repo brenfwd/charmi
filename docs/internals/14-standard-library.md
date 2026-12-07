@@ -407,6 +407,17 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   `zlib.ZlibWriter` stages a `Deflater`'s output and writes it to the inner
   writer after each call.  The constructors take the `Inflater` /
   `Deflater` by value (B0102's single-parameter rule; lifted by decisions view-many-params).
+* **Comptime acceleration and byte-heap reuse.** `charmc/src/sema/ct/native.charmi`
+  intercepts `std.compress.inflate.{decompress,decompress_format}`,
+  `std.compress.gzip.decompress` and `std.compress.zlib.decompress` over static or
+  gathered bytes and `heap.page()` `List(u8)` outputs, running the same std functions
+  compiled into `charmc` for bit-identical output and errors. `Inflater.decompress`
+  dispatches through `decompress_format` under `if @in_comptime()` while reusing
+  `self.st` in place at run time. `charmc/src/sema/ct/value.charmi` and `byte_heap.charmi`
+  reclaim freed byte blocks via a sorted coalescing free list with tail truncation and
+  store single-step `Path`s inline in `Path.start`, keeping looped inflate and buffer
+  allocations bounded in memory (`tests/run/ct_native.charmi`,
+  `tests/unit/test_ct_inflate_perf.py`).
 
 ### std.json
 

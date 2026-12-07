@@ -168,9 +168,8 @@ fn cells_for(size: i64) i64 { (size +% BYTES_PER_CELL -% 1) / BYTES_PER_CELL }
 /// A new byte block of `size` zero bytes; None after an error.
 pub fn init_block(cx: &mut Cx, size: i64, span: Span) Abort!?ObjId {
     if not reserve_bytes(cx, size, span)? { return Ok(None) }
-    let start = u32.try_from(cx.ev.vals.bytes.len()) ?? return Err(Abort.Internal)
     let n = u32.try_from(size) ?? return Err(Abort.Internal)
-    for _ in 0..n { cx.ev.vals.push_byte(0)? }
+    let start = cx.ev.vals.alloc_byte_range(n)?
     let ty = cx.ts.array(types.U8, n as u64)?
     let name = object_name(cx, value.NAME_HEAP_BLOCK)?
     let cells = cells_for(size)
@@ -269,11 +268,16 @@ fn to_cells(cx: &mut Cx, o: ObjId, elem: TypeId) Abort!bool {
         // A type with no byte form here (an enum): a fresh, unwritten cell.
         if not (v is Value.Void) { cx.ev.vals.set_elem(a, i as i64, v) }
     }
+    let old_start = r.data_start
+    let old_len = r.data_len
     let Some(x) = cx.ev.vals.obj_mut(o) else { return Err(Abort.Internal) }
     x.ty = ty
     x.value = out
     x.has_data = false
+    x.data_start = 0
     x.data_len = 0
+    cx.ev.vals.free_byte_range(old_start, old_len)
+    cx.ev.vals.adopt_heap(o, a)
     Ok(true)
 }
 
@@ -293,27 +297,32 @@ fn to_bytes(cx: &mut Cx, o: ObjId, span: ?Span) Abort!bool {
     }
     let Value.Agg(a) = r.value else { return Ok(true) }
     let size = i64.try_from(size_of(cx.ts, elem)?) ?? 0
+    let step_bytes = usize.try_from(size) ?? 0
     let n = cx.ev.vals.agg_of(a).len
-    let start = u32.try_from(cx.ev.vals.bytes.len()) ?? return Err(Abort.Internal)
+    let total = u32.try_from((n as i64) *% size) ?? return Err(Abort.Internal)
+    let start = cx.ev.vals.alloc_byte_range(total)?
     defer var chunk = List(u8).init(cx.ds.alloc())
+    var offset: usize = 0
     for i in 0..n {
         chunk.clear()
         let v = cx.ev.vals.elem(a, i as i64)
         if v is Value.Uninit {
-            for _ in 0..size { chunk.push(0)? }
+            offset +%= step_bytes
         } else {
             memory.value_bytes(&mut cx.ev.vals, cx.ts, v, elem, &mut chunk)?
+            let src = chunk.as_slice()
+            _ = cx.ev.vals.write_bytes_at(start, offset, src)
+            offset +%= src.len
         }
-        for b in chunk.as_slice() { cx.ev.vals.push_byte(b)? }
     }
-    let len = u32.try_from(cx.ev.vals.bytes.len()) ?? return Err(Abort.Internal)
-    let ty = cx.ts.array(types.U8, (len -% start) as u64)?
+    let ty = cx.ts.array(types.U8, total as u64)?
+    cx.ev.vals.free_owned(o)
     let Some(x) = cx.ev.vals.obj_mut(o) else { return Err(Abort.Internal) }
     x.ty = ty
     x.value = Value.Uninit
     x.has_data = true
     x.data_start = start
-    x.data_len = len -% start
+    x.data_len = total
     Ok(true)
 }
 
@@ -341,27 +350,44 @@ fn memory_elem(cx: &Cx, ty: TypeId) TypeId {
     }
 }
 
-/// `resize_bytes`: shrinking always succeeds (the block keeps its storage);
-/// growing succeeds when the block's storage is the last of its arena.
+/// `resize_bytes`: shrinking always succeeds (and returns trailing bytes to
+/// `Values.bytes`'s free list); growing succeeds in place at the arena tail
+/// or into an adjacent free range.
 fn resize(cx: &mut Cx, o: ObjId, new_size: i64, span: Span) Abort!bool {
     let r = cx.ev.vals.obj(o)
     let es = elem_size(cx, &r)?
     let old_n = block_len(cx, &r)
     if es <= 0 { return Ok(false) }
     let new_n = new_size / es
-    if new_n <= old_n { return Ok(true) }
+    if new_n <= old_n {
+        if r.has_data and new_n < old_n and new_n >= 0 {
+            let keep = u32.try_from(new_n) ?? return Ok(true)
+            let drop_len = r.data_len -% keep
+            let new_cells = cells_for(new_n)
+            let freed_cells = r.cells -% new_cells
+            let ty = cx.ts.array(types.U8, keep as u64)?
+            let Some(x) = cx.ev.vals.obj_mut(o) else { return Err(Abort.Internal) }
+            x.data_len = keep
+            x.ty = ty
+            x.cells = new_cells
+            cx.ev.memory.cells -%= freed_cells
+            cx.ev.vals.free_byte_range(r.data_start +% keep, drop_len)
+        }
+        return Ok(true)
+    }
     if r.has_data {
-        if r.data_start as usize +% r.data_len as usize != cx.ev.vals.bytes.len() {
+        let grow = u32.try_from(new_n -% old_n) ?? return Ok(false)
+        let add_cells = cells_for(new_n) -% r.cells
+        if not reserve(cx, add_cells, Some(span))? { return Ok(false) }
+        if not cx.ev.vals.grow_byte_range(r.data_start, r.data_len, grow)? {
             return Ok(false)
         }
-        if not reserve_bytes(cx, new_size -% old_n, span)? { return Ok(false) }
-        let grow = u32.try_from(new_n -% old_n) ?? return Ok(false)
-        for _ in 0..grow { cx.ev.vals.push_byte(0)? }
         let ty = cx.ts.array(types.U8, u64.try_from(new_n) ?? return Ok(false))?
         let Some(x) = cx.ev.vals.obj_mut(o) else { return Err(Abort.Internal) }
         x.data_len +%= grow
         x.ty = ty
-        x.cells +%= cells_for(new_size -% old_n)
+        x.cells +%= add_cells
+        cx.ev.memory.cells +%= add_cells
         return Ok(true)
     }
     let Value.Agg(a) = r.value else { return Ok(false) }
