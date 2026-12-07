@@ -286,6 +286,28 @@ EOF
 Drop `--diff` to write.  For one pattern, no plugin: `charmi fix -e 'InboxSender($t) => Sender($t)' --diff`.  The
 example is the `std.fiber.Inbox` to `std.sync.Channel` rename, run by `tests/lsp/test_fix_inline_rule.py`.
 
+After a rename the code no longer type-checks (`N0004 no associated function named `new``): that is the case these
+rules exist for.  `charmi fix` then matches the rules by syntax, without types, keeps each rewrite that adds no
+error, and says whether the program type-checks afterwards; `--typed` refuses instead.  Every module of the package
+is matched, also those only tests reach (`*_test_support` files).  A rename of an associated function takes two
+rules per type, the bare and the qualified name:
+
+```
+charmi fix --rule - --diff <<'EOF'
+import std.syntax.Rule
+
+pub const rules = [
+    Rule { name: "zlib", on: .Code("Zlib($t).new($..a)"), action: .Rewrite, message: "now init", rewrite: "Zlib($t).init($..a)" },
+    Rule { name: "zlib-m", on: .Code("$m.Zlib($t).new($..a)"), action: .Rewrite, message: "now init", rewrite: "$m.Zlib($t).init($..a)" },
+    // A call through a local alias (`const Zlib = pipe.Zlib(pipe.Leb128)`) is matched by the alias's name.
+    Rule { name: "zlib-alias", on: .Code("Zlib.new($..a)"), action: .Rewrite, message: "now init", rewrite: "Zlib.init($..a)" },
+]
+EOF
+```
+
+Syntax matching does not follow an alias: a call left behind shows as the same `N0004` in `charmi check`, and the
+note says so.  `tests/lsp/test_fix_migrate.py` runs this case.
+
 ### Migrating to a new charmc
 
 1. Commit or stash your work: `charmi fix` refuses a dirty tree unless `--allow-dirty`.
