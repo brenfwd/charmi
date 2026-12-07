@@ -30,6 +30,23 @@ target_sha=$(vcs git rev-parse --verify "$target^{commit}") || { echo "rebase_au
 if [ "$(vcs git merge-base HEAD "$target_sha")" = "$target_sha" ]; then
     exit 0
 fi
+if [ "$(vcs kind)" = jj ] && [ -n "$(vcs git rev-list --merges "$target_sha..HEAD")" ]; then
+    # jj, a batch (merge changes above the target; the queue runner's checkout): the target is merged in as one more
+    # merge change, generated files settled, never a rebase (the lanes' commits are immutable remote bookmarks).
+    python3 - "$S" "$(vcs root)" "$(vcs git rev-parse HEAD)" "$target_sha" "$target" <<'PY' || exit 1
+import sys
+coord, root, head, target, name = sys.argv[1:6]
+sys.path.insert(0, coord)
+import merge_queue
+commit, change, bad, _ = merge_queue.jj_merge(root, head, target, f"Merge {name}")
+if bad:
+    merge_queue.jj_abandon(root, change)
+    sys.exit(f"rebase_auto: real conflict in {' '.join(bad)}")
+merge_queue.jj_checkout(root, commit)
+print(f"rebase_auto: merged {target[:9]}")
+PY
+    exit 0
+fi
 if [ "$(vcs kind)" = jj ]; then
     # jj: the lane's commits move onto the target and the rebase always succeeds; a conflicted change is recorded,
     # not aborted, and listed for a resolve (`jj new <change>`, fix, `jj squash`; the jj skill).

@@ -148,7 +148,9 @@ def head(cwd: str = ".") -> str:
     if kind(cwd) == "git":
         return _run(["git", "rev-parse", "HEAD"], cwd=cwd).stdout.strip()
     template = 'if(description, commit_id, parents.map(|c| c.commit_id()).join("\\n")) ++ "\\n"'
-    return _jj(cwd, "log", "--no-graph", "-r", "@", "-T", template, read_only=True).stdout.split()[0]
+    # not read-only: in a colocated checkout a plain git command (the runner's `git reset --hard`) may have moved HEAD,
+    # and jj sees that only when it imports, which --ignore-working-copy skips (2026-12-07: a stale head refused a gate)
+    return _jj(cwd, "log", "--no-graph", "-r", "@", "-T", template).stdout.split()[0]
 
 
 def resolve(ref: str, cwd: str = ".") -> str:

@@ -239,6 +239,14 @@ class Cases:
         self.assertTrue(vcs.fast_forward(f"origin/{self.trunk}", self.main))
         self.assertTrue(os.path.exists(os.path.join(self.main, "new.txt")))
 
+    def test_head_follows_a_plain_git_reset(self) -> None:
+        # 2026-12-07: the runner resets its colocated checkout with git; head() must not report jj's stale @
+        tip = vcs.head(self.lane())
+        self.sh(self.main, "git", "reset", "-q", "--hard", tip)
+        self.assertEqual(vcs.head(self.main), tip)
+        self.sh(self.main, "git", "reset", "-q", "--hard", self.base)
+        self.assertEqual(vcs.head(self.main), self.base)
+
     def test_fast_forward(self) -> None:
         path = self.lane()
         tip = vcs.head(path)

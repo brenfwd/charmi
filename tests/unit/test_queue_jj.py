@@ -124,6 +124,18 @@ class JjQueueTest(unittest.TestCase):
         self.assertEqual(run(self.queue, "git", "rev-parse", "HEAD^1", "HEAD^2").split(), [before, trunk])
         self.assertTrue(os.path.exists(os.path.join(self.queue, "m.txt")))
 
+    def test_the_gate_merges_a_moved_master_into_a_jj_batch(self):
+        # 2026-12-07: rebase_auto tried `jj rebase` on a batch (immutable lane commits) and the gate refused it
+        self.lane("a", {"a.txt": "a\n"})
+        self.merge("a")
+        self.lane("master", {"m.txt": "m\n"})
+        script = os.path.join(TOOLS, "coord", "rebase_auto.sh")
+        done = subprocess.run(["sh", script, "origin/master"], cwd=self.queue, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        trunk = run(self.queue, "git", "rev-parse", "origin/master").strip()
+        self.assertEqual(run(self.queue, "git", "merge-base", "HEAD", trunk).strip(), trunk)
+        self.assertEqual(run(self.queue, "git", "log", "-1", "--format=%s").strip(), "Merge origin/master")
+
     def test_master_is_pushed_only_as_a_fast_forward(self):
         self.lane("a", {"a.txt": "a\n"})
         self.merge("a")
