@@ -9,10 +9,12 @@
 
 import diagnostics.Abort
 import diagnostics.oom
+import sema.timings
 import std.collections.List
 import std.env.Env
 import std.fs
 import std.heap
+import std.math
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
@@ -50,6 +52,23 @@ const Code = struct {
 
 const NOT_STAGES: [_][]u8 = ["check_store"]
 
+// The groups of `Phases.details` (`--timings`), in the order the table prints them.
+const SEMA_STEP: u8 = 0
+const SEMA_FN: u8 = 1
+const SEMA_MOD: u8 = 2
+const DETAIL_TITLES: [3][]u8 = [
+    "sema, by step",
+    "sema, the slowest function bodies (with what they check on demand)",
+    "sema, the slowest modules (their functions' bodies)",
+]
+
+// A row under a stage of the `--timings` table.
+const Detail = struct {
+    group: u8,
+    name: Name,
+    secs: f64,
+}
+
 /// Every module-level variable of the bootstrap's phases.py, as one struct.
 pub const Phases = linear struct {
     buf: List(u8),
@@ -65,6 +84,9 @@ pub const Phases = linear struct {
     counters: List(Slot),
     stack: List(Open),
     t0: time.Instant,
+    /// `--timings`: `flush` prints `timings_text` on stderr.
+    pretty: bool,
+    details: List(Detail),
 
     pub fn init(alloc: Allocator, now: time.Instant) Phases {
         Phases {
@@ -81,6 +103,8 @@ pub const Phases = linear struct {
             counters: List(Slot).init(alloc),
             stack: List(Open).init(alloc),
             t0: now,
+            pretty: false,
+            details: List(Detail).init(alloc),
         }
     }
 
@@ -99,7 +123,10 @@ pub const Phases = linear struct {
             counters,
             stack,
             t0: _,
+            pretty: _,
+            details,
         } = self
+        details.deinit()
         buf.deinit()
         reached.deinit()
         codes.deinit()
@@ -202,8 +229,20 @@ pub fn init(ph: &mut Phases, env: &Env, argv: [][]u8) Abort!void {
         ph.enabled = false
         return Ok()
     }
+    start_timing(ph, env, path)
+}
+
+/// `--timings`: time this command's stages and print the table on stderr at `flush`.
+pub fn enable_table(ph: &mut Phases, env: &Env) Abort!void {
+    if ph.enabled { return Ok() }  // `CHARMI_PHASE_TIMES` wins
+    ph.pretty = true
+    start_timing(ph, env, "-")
+}
+
+fn start_timing(ph: &mut Phases, env: &Env, path: []u8) Abort!void {
     ph.enabled = true
     ph.path = ph.intern(path)?
+    ph.details.clear()
     ph.times.clear()
     ph.counters.clear()
     ph.stack.clear()
@@ -432,6 +471,84 @@ fn table_text(ph: &Phases, out: &mut List(u8)) AllocError!void {
     Ok()
 }
 
+/// Records what `sema` measured (`sema.timings`) for the `--timings` table.
+pub fn add_sema_times(ph: &mut Phases, t: &timings.Times) Abort!void {
+    if not ph.pretty { return Ok() }
+    add_details(ph, SEMA_STEP, t, &t.steps)?
+    add_details(ph, SEMA_FN, t, &t.fns)?
+    add_details(ph, SEMA_MOD, t, &t.mods)
+}
+
+fn add_details(ph: &mut Phases, group: u8, t: &timings.Times, es: &List(timings.Entry)) Abort!void {
+    for e in es.as_slice() {
+        let name = ph.intern(t.text(e))?
+        oom(ph.details.push(Detail { group: group, name: name, secs: secs_of(e.ns) }))?
+    }
+    Ok()
+}
+
+/// `--timings`: the stages, slowest first, in seconds and percent of the total, then
+/// `sema`'s steps, slowest functions and modules (docs/tooling.md "Where the time goes").
+fn timings_text(ph: &Phases, out: &mut List(u8)) AllocError!void {
+    var total = 0.0
+    defer var stages = List(Slot).init(out.alloc)
+    for s in ph.times.as_slice() {
+        let n = ph.text(s.name)
+        if n == "total" { total = s.secs }
+        if mem.starts_with(n, "stage_") and s.secs > 0.0 { stages.push(s)? }
+    }
+    stages.sort_by_key(fn (s: &Slot) i64 {
+        0 -% (i64.try_from(math.round(s.secs * 1000000.0)) ?? 0)
+    })?
+    out.extend_from_slice("timings (wall clock):\n")?
+    for s in stages.as_slice() {
+        timing_row(out, 2, stage_name(ph.text(s.name)), s.secs, total)?
+    }
+    timing_row(out, 2, "total", total, total)?
+    for g in 0..DETAIL_TITLES.len {
+        var first = true
+        for d in ph.details.as_slice() {
+            if d.group as usize != g { continue }
+            if first {
+                out.extend_from_slice("  ")?
+                out.extend_from_slice(DETAIL_TITLES[g])?
+                out.extend_from_slice(":\n")?
+                first = false
+            }
+            timing_row(out, 4, ph.text(d.name), d.secs, total)?
+        }
+    }
+    Ok()
+}
+
+// `name` indented by `indent`, padded to 48 columns, then its seconds and its percent of `total`.
+fn timing_row(
+    out: &mut List(u8),
+    indent: usize,
+    name: []u8,
+    secs: f64,
+    total: f64,
+) AllocError!void {
+    for _ in 0..indent { out.extend_from_slice(" ")? }
+    out.extend_from_slice(name)?
+    for _ in (indent +% name.len)..48 { out.extend_from_slice(" ")? }
+    out.extend_from_slice(" ")?
+    fixed(out, secs, 1000, 3, 8)?
+    out.extend_from_slice(" s ")?
+    let pct = if total > 0.0 { secs * 100.0 / total } else { 0.0 }
+    fixed(out, pct, 10, 1, 5)?
+    out.extend_from_slice(" %\n")
+}
+
+// `v` with `digits` decimals (`scale` = 10^digits), its whole part padded to `width` columns.
+fn fixed(out: &mut List(u8), v: f64, scale: i64, digits: usize, width: usize) AllocError!void {
+    if scale <= 0 { return Ok() }
+    let n = i64.try_from(math.round(v * f64.round_from(scale))) ?? 0
+    numfmt.fmt_i64(out, n / scale, 10, false, width, false)?
+    out.extend_from_slice(".")?
+    numfmt.fmt_i64(out, n % scale, 10, false, digits, true)
+}
+
 // `  name` padded to 14 columns.
 fn table_row(ph: &Phases, out: &mut List(u8), name: Name) AllocError!void {
     let text = ph.text(name)
@@ -493,7 +610,8 @@ pub fn flush(ph: &mut Phases, env: &Env) Abort!void {
     ph.add_time(total, secs_of(ph.now_ns(env)))?
     defer var line = List(u8).init(env.allocator())
     if ph.text(ph.path) == "-" {
-        if table_text(ph, &mut line) is Err(_) {
+        let r = if ph.pretty { timings_text(ph, &mut line) } else { table_text(ph, &mut line) }
+        if r is Err(_) {
             return Err(Abort.Internal)
         }
         var e = env.stderr()
