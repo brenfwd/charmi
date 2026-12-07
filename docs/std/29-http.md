@@ -188,19 +188,13 @@ const ROUTES = (
 with `status_of(&e)`; writing a response (such as `res.redirect("/login")`) and returning `Ok()` also stops
 dispatch.
 
-### Who is asking: Tailscale
+### Who is asking: a local reverse proxy
 
-Behind `tailscale serve`, `web.tailscale_user(req)` (the package `web`, `charmi add web`) returns
-`?web.TailscaleUser { login, name, pic }` from `Tailscale-User-Login`, `Tailscale-User-Name`, and
-`Tailscale-User-Profile-Pic` (`web.tailscale_login(req)` returns just the login).  Headers are trusted only when
-the connection comes from a loopback address (where `tailscale serve` connects from), so a client that reaches the
-port over the network and sends the headers itself gets `None`.  Trusting loopback trusts every process on the
-machine as much as `tailscale serve`: listen on 127.0.0.1, so the only way in from the network is through it.
-`req.peer()` is the connection's address.
-
-```charmi
-fn who(req: &http.Request) ?[]u8 { web.tailscale_login(req) }   // None: 401 in web.Push(A).routes
-```
+A reverse proxy on the same machine (Caddy, nginx) can authenticate users and pass their identity on in request
+headers.  Trust those headers only when `req.peer()` is a loopback address, so a client that reaches the port over
+the network and sends the headers itself is ignored.  Trusting loopback trusts every process on the machine as much
+as the proxy: listen on 127.0.0.1, so the only way in from the network is through it.  Packages build on this
+(`pkg/web` has ready-made identity helpers).
 
 ### Host names and cross-origin writes
 
@@ -217,7 +211,7 @@ Every server checks two things before any handler runs, so that no handler can f
   a CLI) and passes, as in Go's `http.CrossOriginProtection`.
 
 ```charmi
-let opts = http.Options.default().host("*.ts.net").hosts(settings.hosts)   // each call adds names
+let opts = http.Options.default().host("*.example.com").hosts(settings.hosts)   // each call adds names
 http.serve_with_options(&env, "0.0.0.0:8737", opts, &app, ROUTES, http.NoTask(App).run)?
 
 const ROUTES = (
@@ -227,7 +221,7 @@ const ROUTES = (
 ```
 
 `Options.any_host()` and `Options.cross_origin()` turn either check off for the whole server.  Behind a reverse
-proxy, list the public names: the proxy passes the browser's Host on (Caddy and `tailscale serve` do; nginx needs
+proxy, list the public names: the proxy passes the browser's Host on (Caddy does; nginx needs
 `proxy_set_header Host $host`).  `X-Forwarded-Host` is never read: anyone can send it.
 
 Before, every app wrote this guard itself and every handler had to call it (fridgie's `check`, about 40 lines):
