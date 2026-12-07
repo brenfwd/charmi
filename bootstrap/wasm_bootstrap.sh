@@ -86,7 +86,7 @@ die() { say "$*"; exit 1; }
 now() { date +%s; }
 
 # -- the host --------------------------------------------------------------------
-# Linux: `-llvm`, the fully static LLVM-libc target (charmc refuses `-gnu`, a dynamic glibc executable).
+# Linux: `-llvm`, the fully static LLVM-libc target (charmc refuses every other Linux environment).
 case "$(uname -s)-$(uname -m)" in
 Linux-x86_64) triple=x86_64-unknown-linux-llvm ;;
 Linux-aarch64|Linux-arm64) triple=aarch64-unknown-linux-llvm ;;
@@ -119,6 +119,9 @@ if [ "$(uname -s)" = Linux ] && command -v python3 > /dev/null 2>&1 \
     probe_cc="${CLANG:-clang} $probe_head"
     static_libc=1
 fi
+# Never the host's C library on Linux: LLVM-libc only (CLAUDE.md).
+[ "$(uname -s)" = Linux ] && [ -z "$static_libc" ] \
+    && die "a Linux bootstrap needs python3 and the vendored LLVM-libc (./x deps build llvm-libc): Charmi never builds against the host's C library"
 # Stage 0 builds for the static `-llvm` target, which names an LLVM-libc even when it only writes IR: the seed
 # gets it as $CHARMI_LLVM_LIBC in a preopened directory (WASI sees no other path, and cannot build one).
 stage0_libc=""
@@ -140,11 +143,10 @@ fi
 errno_fn=$(printf '#include <errno.h>\ncharmi_errno errno\n' | $probe_cc -E -P - 2>/dev/null \
     | sed -n 's/^charmi_errno[^A-Za-z_]*\([A-Za-z_][A-Za-z_0-9]*\).*/\1/p' | tail -1)
 [ -n "$errno_fn" ] || die "cannot find what <errno.h> makes of errno"
-# The rules of charmc's cheaders.charmi: glibc's name is the _np one; elsewhere (LLVM-libc, macOS)
-# the standard name when <spawn.h> declares it.
+# The rules of charmc's cheaders.charmi: the standard name when <spawn.h> declares it (LLVM-libc), else
+# the _np one (macOS).
 spawn_h=$(printf '#define _GNU_SOURCE 1\n#include <spawn.h>\n' | $probe_cc -E - 2>/dev/null)
-if { [ "$(uname -s)" = Linux ] && [ -z "$static_libc" ]; } \
-        || ! printf '%s' "$spawn_h" | grep -q 'posix_spawn_file_actions_addchdir *('; then
+if ! printf '%s' "$spawn_h" | grep -q 'posix_spawn_file_actions_addchdir *('; then
     chdir_fn=posix_spawn_file_actions_addchdir_np
 else
     chdir_fn=posix_spawn_file_actions_addchdir
@@ -241,7 +243,7 @@ elif command -v python3 > /dev/null 2>&1; then
         || die "tools/llvm_config.py failed"
 else
     # shellcheck disable=SC2086
-    llvm_link="$($LLVM_CONFIG --ldflags) $($LLVM_CONFIG --link-static --libs $components) $($LLVM_CONFIG --link-static --system-libs) -lstdc++"
+    llvm_link="$($LLVM_CONFIG --ldflags) $($LLVM_CONFIG --link-static --libs $components) $($LLVM_CONFIG --link-static --system-libs) -lc++"  # macOS without python3: libSystem's libc++
 fi
 link_os="-pthread -lm"  # the host's C library: only where Linux's LLVM-libc archives (in $llvm_link) are not used
 [ "$(uname -s)" = Linux ] && link_os="-Wl,-z,now -Wl,--build-id=none"

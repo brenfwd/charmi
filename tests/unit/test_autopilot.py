@@ -60,7 +60,7 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(out, ["b-phaseb", "c-phaseb-x"])
 
     def test_parse_skip(self):
-        text = "# c\ndet-math-phaseb # musl\n\n  x-phaseb  \n"
+        text = "# c\ndet-math-phaseb # note\n\n  x-phaseb  \n"
         self.assertEqual(ap.parse_skip(text), {"det-math-phaseb", "x-phaseb"})
 
     def test_red_branch_retried_when_seed_or_tip_moves(self):
