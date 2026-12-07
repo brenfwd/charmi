@@ -1,0 +1,117 @@
+// Soundness counterpart to tests/run/borrow_local_shards_dissolve.charmi:
+// real retained borrows through dissolve, List.push, raw pointer params,
+// Allocator.realloc, Shared.into_inner, and raw cast reads still error.
+// expect-error: B0002 at line 33
+// expect-error: B0002 at line 47
+// expect-error: B0002 at line 63
+// expect-error: B0002 at line 75
+// expect-error: L0104 at line 89
+// expect-error: L0104 at line 104
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.sync.Shared
+
+const World = struct { x: i32 }
+const PartsBad = struct { level: &World }
+fn mutate(w: &mut World) { w.x += 1 }
+
+fn retain_dissolve(level: &World, alloc: Allocator, parts: &mut List(PartsBad)) {
+    var shards = List(PartsBad).init(alloc)
+    _ = shards.push(PartsBad { level: level })
+    while shards.pop() is Some(s) { _ = parts.push(s) }
+    shards.deinit()
+}
+fn check_dissolve(w: &mut World, alloc: Allocator) {
+    var parts = List(PartsBad).init(alloc)
+    defer parts.deinit()
+    {
+        let l: &World = w
+        retain_dissolve(l, alloc, &mut parts)
+    }
+    mutate(w)  // <- B0002
+    _ = parts.len()
+}
+
+fn retain_ptr(p: *mut &World, out: &mut ?*mut &World) { *out = Some(p) }
+fn check_ptr(w: &mut World, alloc: Allocator) {
+    var out: ?*mut &World = None
+    {
+        let l: &World = w
+        if alloc.alloc_one(&World) is Ok(p) {
+            unsafe { p.write(l) }
+            retain_ptr(p, &mut out)
+        }
+    }
+    mutate(w)  // <- B0002
+    if out is Some(p) { unsafe { alloc.destroy(&World, p) } }
+}
+
+fn retain_realloc(level: &World, alloc: Allocator) ?*mut &World {
+    let p = alloc.alloc(&World, 1).ok() ?? return None
+    unsafe {
+        p.write(level)
+        alloc.realloc(&World, p, 1, 2).ok()
+    }
+}
+fn check_realloc(w: &mut World, alloc: Allocator) {
+    let q = {
+        let l: &World = w
+        retain_realloc(l, alloc)
+    }
+    mutate(w)  // <- B0002
+    if q is Some(p) { unsafe { alloc.free(&World, p, 2) } }
+}
+
+fn retain_list(level: &World, out: &mut List(&World)) { _ = out.push(level) }
+fn check_list(w: &mut World, alloc: Allocator) {
+    var out = List(&World).init(alloc)
+    defer out.deinit()
+    {
+        let l: &World = w
+        retain_list(l, &mut out)
+    }
+    mutate(w)  // <- B0002
+    _ = out.len()
+}
+
+fn check_shared_arena(env: &Env) {
+    var ar = heap.Arena.init(env.allocator()).ok() ?? return
+    let s = Shared(List(u8)).init(ar.allocator(), List(u8).init(ar.allocator())).ok() ?? {
+        ar.deinit()
+        return
+    }
+    let xs = s.into_inner() ?? {
+        ar.deinit()
+        return
+    }
+    ar.deinit()  // <- L0104
+    xs.deinit()
+}
+
+fn sneaky_read(a: Allocator, out: &mut List(u8)) {
+    var local = List(u8).init(a)
+    let v = unsafe { ((&mut local) as *mut List(u8)).read() }
+    mem.replace(List(u8), out, v).deinit()
+    unsafe { mem.leak(List(u8), local) }
+}
+fn check_sneaky(env: &Env) {
+    var ar = heap.Arena.init(env.allocator()).ok() ?? return
+    var out = List(u8).init(env.allocator())
+    defer out.deinit()
+    sneaky_read(ar.allocator(), &mut out)
+    ar.deinit()  // <- L0104
+    _ = out.len()
+}
+
+pub fn main(env: &Env) {
+    var w = World { x: 0 }
+    let a = env.allocator()
+    check_dissolve(&mut w, a)
+    check_ptr(&mut w, a)
+    check_realloc(&mut w, a)
+    check_list(&mut w, a)
+    check_shared_arena(env)
+    check_sneaky(env)
+}
