@@ -773,6 +773,40 @@ class HelpTextTests(MessageTestCase):
         d = self.diag(TICKET + "fn twice() u32 {\n    let t = Ticket.new(7)\n    let a = t.redeem()\n    a +% t.redeem()\n}\n", "L0101")
         self.assertIn("was consumed on line 13", d.help)
 
+    def test_l0205_retire_fn_help(self):
+        same_mod = (
+            "const Handle = linear struct { fd: i32 }\n"
+            "fn retire_handle(h: Handle) void { let Handle { fd: _ } = h }\n"
+            "fn f() void {\n"
+            "    defer let h = Handle { fd: 1 }\n"
+            "}\n"
+        )
+        d_same = self.diag(same_mod, "L0205")
+        self.assertIn("defer retire_handle(h)", d_same.help)
+
+        # Cross-module linear type with a public retire fn: help qualifies with the module alias.
+        pkg_dir = os.path.join(self.tmp, "pkg")
+        os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
+        with open(os.path.join(pkg_dir, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "demo"\n')
+        with open(os.path.join(pkg_dir, "src", "res.charmi"), "w", encoding="utf-8") as f:
+            f.write(
+                "pub const Token = linear struct { id: u32 }\n"
+                "pub fn make_token() Token { Token { id: 1 } }\n"
+                "pub fn retire_token(t: Token) void { let Token { id: _ } = t }\n"
+            )
+        main_p = os.path.join(pkg_dir, "src", "main.charmi")
+        with open(main_p, "w", encoding="utf-8") as f:
+            f.write(
+                "import res\n"
+                "pub fn main() void {\n"
+                "    defer let tok = res.make_token()\n"
+                "}\n"
+            )
+        ds = check_file(main_p)
+        self.assertEqual([d.code for d in ds], ["L0205"], [d.message for d in ds])
+        self.assertIn("defer res.retire_token(tok)", ds[0].help)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,8 @@ import frontend.ast.Kind
 import frontend.ast.Op
 import frontend.release_form.ReleaseForm
 import frontend.release_form.option_release_form
+import frontend.resolve
+import frontend.resolve.SymKind
 import sema.body.BodyChecker
 import sema.closures
 import sema.coerce as rc
@@ -18,16 +20,19 @@ import sema.fnbody
 import sema.helpers
 import sema.hir
 import sema.hir.ExprId as HId
+import sema.hir.LocalId
 import sema.hir_walk
 import sema.hirq
 import sema.matching
 import sema.paths
+import sema.signatures
 import sema.state
 // stmts_defer: part of the former stmts split (see docs/checklists/w23-r-split-2.md).
 import sema.state.Checker
 import sema.state_say.say
 import sema.state_say.say_source
 import sema.state_say.say_sym
+import sema.state_say.say_text
 import sema.state_say.say_ts_text
 import sema.state_say.say_ty
 import sema.stmts.HStmtId
@@ -66,7 +71,11 @@ import sema.types_preds.is_result
 import sema.untaken
 import sema.untaken_hooks.node_kind
 import sema.vectors
+import sema.visibility
 import std.collections.List
+import std.mem
+import support.ids.ModId
+import support.ids.SymId
 import support.ids.TypeId
 
 /// `defer { ... }`: a void block checked where it is written; it may not
@@ -217,6 +226,139 @@ pub fn sole_release_candidate(ck: &Checker, t: TypeId) ?Text {
     found
 }
 
+fn nominal_module(ts: &types.Types, t: TypeId) ?ModId {
+    match ts.struct_of(t) {
+        Some(st) => st.module,
+        None => (ts.enum_of(t) ?? return None).module,
+    }
+}
+
+fn is_retire_fn_name(name: []u8) bool {
+    mem.starts_with(u8, name, "retire") or
+        mem.starts_with(u8, name, "release") or
+        mem.starts_with(u8, name, "free") or
+        mem.starts_with(u8, name, "close") or
+        mem.starts_with(u8, name, "deinit")
+}
+
+fn result_ok_is_void(ts: &types.Types, t: TypeId) bool {
+    let en = ts.enum_of(t) ?? return false
+    if en.args.len == 0 { return false }
+    ts.elem(en.args, 0) == control_support.void_t()
+}
+
+/// A visible module-level release function `fn f(x: T) void` (or `E!void` for `errdefer`) in `t`'s defining
+/// module, used to name `defer mod.retire_foo(x)` in L0205's help when `t` has no release method.
+fn sole_module_retire_fn(ck: &mut Checker, t: TypeId, every: bool) Abort!?SymId {
+    let m = nominal_module(&ck.ts, t) ?? return Ok(None)
+    defer var syms = List(SymId).init(ck.alloc)
+    ck.res.order_of(m, &mut syms)?
+    var pref: ?SymId = None
+    var pref_count: u32 = 0
+    var any: ?SymId = None
+    var any_count: u32 = 0
+    for s in syms.as_slice() {
+        let sym0 = ck.res.sym(s) ?? continue
+        if not (sym0.kind is SymKind.Fn(_)) { continue }
+        if not visibility.visible(ck, s) { continue }
+        if not signatures.ensure_declared(ck, s, None)? { continue }
+        let sym = ck.res.sym(s) ?? continue
+        let f = match sym.kind {
+            SymKind.Fn(f) => f,
+            _ => continue,
+        }
+        let hfn = f.hfn ?? continue
+        let hf = ck.hir.fn_of(hfn) ?? continue
+        if hf.params.len != 1 { continue }
+        let pid = ck.hir.typed_at(LocalId, hf.params, 0) ?? continue
+        let pty = (ck.hir.local(pid) ?? continue).ty
+        if pty != t { continue }
+        let ret_ok = hf.ret == control_support.void_t() or
+            (not every and is_result(&ck.ts, hf.ret) and result_ok_is_void(&ck.ts, hf.ret))
+        if not ret_ok { continue }
+        any = Some(s)
+        any_count +%= 1
+        if is_retire_fn_name(ck.ds.get_text(sym.name)) {
+            pref = Some(s)
+            pref_count +%= 1
+        }
+    }
+    if pref_count == 1 { return Ok(pref) }
+    if any_count == 1 { return Ok(any) }
+    Ok(None)
+}
+
+fn last_dot_segment(path: []u8) []u8 {
+    var i = path.len
+    while i > 0 {
+        i -%= 1
+        if *(path.get(i) ?? &0) == b'.' { return path.slice(i +% 1, path.len) ?? path }
+    }
+    path
+}
+
+fn say_module_retire_call(
+    ck: &mut Checker,
+    t: TypeId,
+    fn_sym: SymId,
+    var_name: ast.Sym,
+) Abort!void {
+    let m = nominal_module(&ck.ts, t) ?? return Ok()
+    let fn_name = (ck.res.sym(fn_sym)?).name
+    if m == ck.v.scope {
+        say_text(ck, fn_name)?
+        say(ck, "(")?
+        say_sym(ck, var_name)?
+        return say(ck, ")")
+    }
+    // Prefer an in-scope item import (`retire_x(x)`) or module import alias (`time.retire_x(x)`).
+    var item_alias: ?Text = None
+    for x in ck.res.syms.as_slice() {
+        if x.module == Some(ck.v.scope) and
+            x.kind is SymKind.ItemImport(ii) and
+            ii.target == Some(fn_sym) {
+            item_alias = Some(x.name)
+            break
+        }
+    }
+    if item_alias is Some(alias) {
+        say_text(ck, alias)?
+        say(ck, "(")?
+        say_sym(ck, var_name)?
+        return say(ck, ")")
+    }
+    defer var imps = List(SymId).init(ck.alloc)
+    ck.res.imports_of(ck.v.scope, &mut imps)?
+    var mod_alias: ?Text = None
+    for s in imps.as_slice() {
+        let sym = ck.res.sym(s) ?? continue
+        if sym.kind is SymKind.Import(im) and im.target == Some(m) {
+            mod_alias = Some(sym.name)
+            break
+        }
+    }
+    if mod_alias is Some(alias) {
+        say_text(ck, alias)?
+        say(ck, ".")?
+        say_text(ck, fn_name)?
+        say(ck, "(")?
+        say_sym(ck, var_name)?
+        return say(ck, ")")
+    }
+    defer var seg_buf = List(u8).init(ck.alloc)
+    if ck.res.module(m) is Some(ms) {
+        seg_buf.extend_from_slice(last_dot_segment(ck.ds.get_text(ms.module_path)))?
+    }
+    if seg_buf.len() > 0 {
+        say(ck, seg_buf.as_slice())?
+        say(ck, ".")?
+    }
+    say_text(ck, fn_name)?
+    say(ck, "(")?
+    say_sym(ck, var_name)?
+    say(ck, ")")
+}
+
 pub fn deferred_binding_error(ck: &mut Checker, every: bool, sp: Span, what: []u8) Abort!void {
     let kwt: []u8 = if every { "defer" } else { "errdefer" }
     let mk = vectors.buf_mark(ck)
@@ -273,6 +415,19 @@ pub fn no_release_method(
         say(ck, ".")?
         say_ts_text(ck, m)?
         say(ck, "` with `@release` (decisions D-defer-let)")?
+    } else if sole_module_retire_fn(ck, t, every)? is Some(fn_sym) {
+        say(ck, "write `let ")?
+        say_sym(ck, name)?
+        say(ck, " = ..` and name the release, `")?
+        say(ck, kwt)?
+        say(ck, " ")?
+        say_module_retire_call(ck, t, fn_sym, name)?
+        if nominal_module(&ck.ts, t) is Some(m) and
+            resolve.same_package(&ck.res, &ck.ds, m, ck.v.scope) {
+            say(ck, "`; or, if you own the type, add a `@release` method (decisions D-defer-let)")?
+        } else {
+            say(ck, "` (decisions D-defer-let)")?
+        }
     } else {
         say(ck, "write `let ")?
         say_sym(ck, name)?
