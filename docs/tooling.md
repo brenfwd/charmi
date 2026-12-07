@@ -675,6 +675,16 @@ variables decide whether it runs again.  Undeclared dependencies (a global tool 
 `env`.  A step is stopped after
 30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
 
+## `charmi.lock` and the toolchain
+
+`web = "toolchain"` means "follow the toolchain's copy".  After a compiler install the lock names the old
+toolchain; every command (`check`, `build`, `run`, `test`, `package`, ...) re-records the entry's `toolchain`
+(the compiler's first 12 digits) and prints `note: charmi.lock: web now follows toolchain <id>`.  Commit the
+changed lock.  Nothing else in the lock changes, so it stays deterministic.  `charmi package --locked` (what CI
+uses, like Cargo's `--locked`) refuses instead: `K0101`, naming the recorded and the running toolchain, lock
+untouched.  Pinned git and path dependencies are never re-recorded: `charmi fetch --locked` fails with `K0202`
+when the lock would change.
+
 ## Where the time goes: `--timings`
 
 `charmi check --timings` (also `build`, `run`, `test`) prints, on stderr, where each compile's time went: the
