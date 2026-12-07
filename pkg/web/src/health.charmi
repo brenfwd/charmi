@@ -1,0 +1,723 @@
+// web.health: the operator endpoints every pkg/web app has (pkg/web/docs/health.md).
+//
+//     const App = struct {
+//         pub auth: web.Auth,
+//         pub ops: web.Ops,                                       // start time, per-route metrics, open sockets
+//
+//         pub fn health(self: &App, h: &mut web.Health) void { h.check("printer", self.printer.answers()) }
+//         pub fn status(self: &App, s: &mut web.Status) void { _ = s.section("Printer").number("queue", 3) }
+//     }
+//
+// * `GET /healthz`: `ok` (200), or 503 with the failing checks' names, one per line.  The checks are one per
+//   `orm.Database` in the state (`SELECT 1`) and the app's `health` method's, each failing when false or when it
+//   took longer than its timeout.  Public: it says up or down, nothing more.
+// * `GET /statusz`: an HTML page, or JSON with `?format=json`: per-route request counts, 5xx errors and latency
+//   percentiles, then sections: the process (version, start time, uptime, fibers, open WebSockets), each
+//   database's size and migration level, and the app's `status` sections.  Operators only (`web.OPERATOR`:
+//   localhost, or `Auth.operators`; without an `auth` field, only a request made on this machine).
+// * `web.spa` answers both before its fallback (`SpaOptions.ops_at`, `without_ops`), so a monitor never gets the
+//   page's HTML; `web.ops_routes(paths)` puts them in an app without `web.spa`.
+// * Per-route metrics are std.http's request observer (`http.server.observer_field`): the `web.Ops` field hears of
+//   every routed request and counts it with relaxed atomic adds into fixed latency buckets; no lock on that path.
+
+import auth
+import std.build as build_info
+import std.collections.List
+import std.env.Env
+import std.fiber
+import std.http
+import std.metrics.Counter
+import std.metrics.Gauge
+import std.str
+import std.sync.Mutex
+import std.testing
+import std.time.Clock
+import std.time.ClockRef
+import std.time.Duration
+import std.time.Instant
+
+/// Where the two endpoints are (`SpaOptions.ops_at`, `ops_routes`).
+pub const OpsPaths = struct {
+    /// Up or down, public.
+    pub health: []u8 = "/healthz",
+    /// The operator's page.
+    pub status: []u8 = "/statusz",
+
+    /// `/healthz` and `/statusz`.
+    pub fn default() OpsPaths { OpsPaths {} }
+}
+
+/// This many distinct routes get a row each in `/statusz`; requests of later ones are counted together.
+pub const MAX_ROUTES: usize = 64
+
+/// How long a health check may take before it counts as failing (`Health.check`; `check_within` for another).
+pub const CHECK_TIMEOUT: Duration = Duration.from_secs(2)
+
+/// The upper bounds of the latency buckets, in microseconds (one more bucket takes everything slower).
+pub const LATENCY_BOUNDS_US: [12]u64 = [
+    1000,
+    2500,
+    5000,
+    10000,
+    25000,
+    50000,
+    100000,
+    250000,
+    500000,
+    1000000,
+    2500000,
+    10000000,
+]
+
+const BUCKETS: usize = 13
+
+const NANOS_PER_SEC: u64 = 1000000000
+
+// What `/statusz` shows for the slowest bucket, in ms.
+const SLOWEST_MS: u64 = 60000
+
+// One route's counters, found by its key (a hash of method and pattern; 0: free).  Read and bumped atomically.
+const Slot = struct {
+    key: Counter,
+    count: Counter,
+    errors: Counter,
+    buckets: [BUCKETS]Counter,
+
+    fn empty() Slot {
+        Slot {
+            key: Counter.init(),
+            count: Counter.init(),
+            errors: Counter.init(),
+            buckets: [Counter.init()] ** BUCKETS,
+        }
+    }
+}
+
+/// The longest `METHOD /pattern` a `/statusz` row shows.
+pub const ROUTE_NAME_MAX: usize = 120
+
+// `METHOD /pattern` of a claimed slot (read only by `/statusz`, under the lock).  A copy, not the route's own
+// strings: a state that keeps borrowed strings behind a lock would hold every request's borrows.
+const RouteName = struct {
+    key: u64,
+    text: [ROUTE_NAME_MAX]u8,
+    len: usize,
+
+    fn of(key: u64, method: []u8, pattern: []u8) RouteName {
+        var n = RouteName { key: key, text: [0u8] ** ROUTE_NAME_MAX, len: 0 }
+        n.put(method)
+        n.put(" ")
+        n.put(pattern)
+        n
+    }
+
+    fn put(self: &mut Self, bytes: []u8) void {
+        for b in bytes {
+            if self.text.get_mut(self.len) is Some(slot) {
+                *slot = b
+                self.len +%= 1
+            }
+        }
+    }
+
+    fn name(self: &Self) []u8 {
+        let all: []u8 = &self.text
+        all.slice(0, self.len) ?? ""
+    }
+}
+
+/// The operator endpoints' part of an app's state: a field `ops: web.Ops` (any name), `web.Ops.init(&env)`.  It
+/// keeps the start time, the per-route metrics (as std.http's request observer) and the open WebSockets, and
+/// times the health checks.
+pub const Ops = struct {
+    /// std.http calls `began` and `ended` around every routed request (`http.server.observer_field`).
+    pub const HTTP_OBSERVER: bool = true
+    /// What `ops_of` looks for in a state.
+    pub const IS_WEB_OPS: bool = true
+
+    clock: ClockRef,
+    started: Instant,
+    started_unix: i64,
+    slots: [MAX_ROUTES]Slot,
+    names: Mutex(List(RouteName)),
+    // Requests of routes past `MAX_ROUTES`.
+    unlisted: Counter,
+    sockets: Gauge,
+
+    /// Started now.
+    pub fn init(env: &Env) Ops { Ops.init_with(env, env.clock()) }
+
+    /// As `init`, timed by `clock` (a test's `time.manual_clock()`).
+    pub fn init_with(env: &Env, clock: &Clock) Ops {
+        Ops {
+            clock: clock.share(),
+            started: clock.now(),
+            started_unix: clock.wall().unix_secs(),
+            slots: [Slot.empty()] ** MAX_ROUTES,
+            names: Mutex(List(RouteName)).init(List(RouteName).init(env.allocator())),
+            unlisted: Counter.init(),
+            sockets: Gauge.init(),
+        }
+    }
+
+    /// The observer's start of a request: nanoseconds since the start.
+    pub fn began(self: &Self) u64 { self.uptime_ns() }
+
+    /// The observer's end of a request: one more for its route, in the bucket of its latency.
+    pub fn ended(self: &Self, method: []u8, pattern: []u8, status: u16, began: u64) void {
+        let slot = self.slot_of(method, pattern) ?? return self.unlisted.inc()
+        slot.count.inc()
+        if status >= 500 { slot.errors.inc() }
+        if slot.buckets.get(bucket_of((self.uptime_ns() -% began) / 1000)) is Some(b) { b.inc() }
+    }
+
+    /// One more open WebSocket (web.sockets counts them here).
+    pub fn socket_opened(self: &Self) void { self.sockets.inc() }
+
+    /// One fewer open WebSocket.
+    pub fn socket_closed(self: &Self) void { self.sockets.dec() }
+
+    fn uptime_ns(self: &Self) u64 {
+        u64.try_from(self.clock.now().saturating_since(self.started).as_nanos()) ?? u64.MAX
+    }
+
+    // The route's slot: found without a lock; claimed once, under it.
+    fn slot_of(self: &Self, method: []u8, pattern: []u8) ?&Slot {
+        let key = route_key(method, pattern)
+        for i in 0usize..MAX_ROUTES {
+            let s = &self.slots[i]
+            let k = s.key.get()
+            if k == key { return Some(s) }
+            if k == 0 { return self.claim(key, method, pattern) }
+        }
+        None
+    }
+
+    fn claim(self: &Self, key: u64, method: []u8, pattern: []u8) ?&Slot {
+        var g = self.names.lock()
+        var found: ?&Slot = None
+        for i in 0usize..MAX_ROUTES {
+            let s = &self.slots[i]
+            let k = s.key.get()
+            if k == key {
+                found = Some(s)
+                break
+            }
+            if k == 0 {
+                if g.get_mut().push(RouteName.of(key, method, pattern)).is_ok() {
+                    s.key.add(key)
+                    found = Some(s)
+                }
+                break
+            }
+        }
+        g.unlock()
+        found
+    }
+
+    pub fn deinit(self: Self) void {
+        let Ops { clock, started: _, started_unix: _, slots: _, names, unlisted: _, sockets: _ } =
+            self
+        clock.deinit()
+        names.into_inner().deinit()
+    }
+}
+
+// FNV-1a of method, a space and pattern; never 0 (a free slot).
+fn route_key(method: []u8, pattern: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    for b in method { h = (h ^ b as u64) *% 1099511628211 }
+    h = (h ^ 32) *% 1099511628211
+    for b in pattern { h = (h ^ b as u64) *% 1099511628211 }
+    if h == 0 { 1 } else { h }
+}
+
+fn bucket_of(us: u64) usize {
+    for i in 0usize..LATENCY_BOUNDS_US.len {
+        if us <= LATENCY_BOUNDS_US[i] { return i }
+    }
+    BUCKETS - 1
+}
+
+// The upper bound (ms) of the bucket holding the `per_mille`th fastest request of `slot`; 0 without requests.
+fn percentile_ms(slot: &Slot, per_mille: u64) u64 {
+    let total = slot.count.get()
+    if total == 0 { return 0 }
+    let want = (total *% per_mille +% 999) / 1000
+    var seen: u64 = 0
+    for i in 0usize..BUCKETS {
+        seen +%= (slot.buckets.get(i) ?? return SLOWEST_MS).get()
+        if seen >= want { return *(LATENCY_BOUNDS_US.get(i) ?? return SLOWEST_MS) / 1000 }
+    }
+    SLOWEST_MS
+}
+
+// ---- the state's parts ------------------------------------------------------------------------------------------
+
+// The name of `S`'s `web.Ops` field (`""`: none).
+fn ops_field(comptime S: type) []u8 {
+    comptime if S.kind_of != .Struct { return "" }
+    comptime for f in S.fields {
+        if f.ty.kind_of == .Struct and f.ty.has("IS_WEB_OPS") { return f.name }
+    }
+    ""
+}
+
+/// The state's `web.Ops`, when it has one (web.sockets counts open sockets there).
+pub fn ops_of(comptime S: type, state: &S) ?&Ops {
+    const FIELD = ops_field(S)
+    comptime if FIELD.len == 0 { return None }
+    Some(&@field(state, FIELD))
+}
+
+// Whether `T` is an `orm.Database` (its schema DDL and transactions).
+fn is_database(comptime T: type) bool {
+    comptime if T.kind_of != .Struct { return false }
+    comptime T.has("CREATE") and T.has("transaction") and T.has("exec_sql")
+}
+
+// Whether the app's state has a method `name` (`health`, `status`).
+fn has_method(comptime S: type, comptime name: []u8) bool {
+    comptime if S.kind_of == .Struct { S.has(name) } else { false }
+}
+
+// ---- /healthz -------------------------------------------------------------------------------------------------
+
+/// The longest list of failing check names `/healthz` shows.
+pub const FAILING_MAX: usize = 1024
+
+/// What an app's `health(self, h: &mut web.Health)` method reports: `h.check("printer", self.printer_answers())`.
+/// A check fails when it is false, or (with a `web.Ops` in the state, which times them) when it took longer than
+/// its timeout, counted from the previous check: the argument is evaluated just before the call.
+pub const Health = struct {
+    clock: ?ClockRef,
+    mark: ?Instant,
+    names: [FAILING_MAX]u8,
+    len: usize,
+
+    /// A check named `name`: failing when `ok` is false or it took longer than `CHECK_TIMEOUT`.
+    pub fn check(self: &mut Self, name: []u8, ok: bool) void {
+        self.check_within(name, CHECK_TIMEOUT, ok)
+    }
+
+    /// As `check`, with its own timeout.
+    pub fn check_within(self: &mut Self, name: []u8, timeout: Duration, ok: bool) void {
+        var late = false
+        if self.clock is Some(c) {
+            let now = c.now()
+            if self.mark is Some(m) {
+                late = now.saturating_since(m).as_nanos() > timeout.as_nanos()
+            }
+            self.mark = Some(now)
+        }
+        if not ok or late { self.fail(name) }
+    }
+
+    /// Whether every check so far passed.
+    pub fn healthy(self: &Self) bool { self.len == 0 }
+
+    fn fail(self: &mut Self, name: []u8) void {
+        for b in name { self.put(b) }
+        self.put(b'\n')
+    }
+
+    fn put(self: &mut Self, b: u8) void {
+        if self.names.get_mut(self.len) is Some(slot) {
+            *slot = b
+            self.len +%= 1
+        }
+    }
+
+    fn failing(self: &Self) []u8 {
+        let all: []u8 = &self.names
+        all.slice(0, self.len) ?? ""
+    }
+}
+
+// Runs every check of `state` into `h`: its databases', then its own `health` method's.
+fn run_checks(comptime S: type, state: &S, h: &mut Health) void {
+    comptime if is_database(S) {
+        h.check("db", state.exec_sql("SELECT 1").is_ok())
+    } else comptime if S.kind_of == .Struct {
+        comptime for f in S.fields {
+            comptime if is_database(f.ty) {
+                h.check(f.name, @field(state, f.name).exec_sql("SELECT 1").is_ok())
+            }
+        }
+    }
+    comptime if has_method(S, "health") { state.health(h) }
+}
+
+fn serve_health(
+    comptime S: type,
+    state: &S,
+    req: &http.Request,
+    res: &mut http.Response,
+) http.HttpError!void {
+    var h = Health { clock: None, mark: None, names: [0u8] ** FAILING_MAX, len: 0 }
+    if ops_of(S, state) is Some(ops) {
+        h.mark = Some(ops.clock.now())
+        h.clock = Some(ops.clock.retain())
+    }
+    run_checks(S, state, &mut h)
+    _ = res.header("Cache-Control", "no-store")
+    let r = if h.healthy() { res.text("ok\n") } else { res.status(503).text(h.failing()) }
+    let Health { clock, mark: _, names: _, len: _ } = h
+    if clock is Some(c) { c.deinit() }
+    r
+}
+
+// ---- /statusz -------------------------------------------------------------------------------------------------
+
+/// The most bytes of the sections of one `/statusz` (escaped); rows past it are left out.
+pub const STATUS_MAX: usize = 8192
+
+/// What an app's `status(self, s: &mut web.Status)` method adds to `/statusz`: named sections of rows,
+/// `_ = s.section("Printer").number("queue", 3).text("state", "idle")`.  Written as HTML or JSON as the request
+/// asked, into a buffer of its own (`STATUS_MAX` bytes).
+pub const Status = struct {
+    buf: [STATUS_MAX]u8,
+    len: usize,
+    json: bool,
+    open: bool,
+    rows: usize,
+
+    /// Starts a section named `name` (rows before any section go to one named `app`).
+    pub fn section(self: &mut Self, name: []u8) &mut Self {
+        self.close()
+        if self.json {
+            self.add(",")
+            json_string(Self, self, name)
+            self.add(":{")
+        } else {
+            self.add("<h2>")
+            html_text(Self, self, name)
+            self.add("</h2>\n<table>\n")
+        }
+        self.open = true
+        self.rows = 0
+        self
+    }
+
+    /// A row with a text value.
+    pub fn text(self: &mut Self, key: []u8, value: []u8) &mut Self {
+        self.key(key)
+        if self.json { json_string(Self, self, value) } else { html_text(Self, self, value) }
+        self.end_row()
+        self
+    }
+
+    /// A row with a number.
+    pub fn number(self: &mut Self, key: []u8, n: i64) &mut Self {
+        self.key(key)
+        var digits: [str.INT_BUF]u8 = [0u8] ** str.INT_BUF
+        self.add(str.fmt_int(i64, &mut digits, n, 10, false))
+        self.end_row()
+        self
+    }
+
+    fn fresh(json: bool) Status {
+        Status { buf: [0u8] ** STATUS_MAX, len: 0, json: json, open: false, rows: 0 }
+    }
+
+    // Appends `bytes` when they fit, else nothing.
+    fn add(self: &mut Self, bytes: []u8) void {
+        if self.len +% bytes.len > STATUS_MAX { return }
+        for b in bytes {
+            if self.buf.get_mut(self.len) is Some(slot) {
+                *slot = b
+                self.len +%= 1
+            }
+        }
+    }
+
+    fn key(self: &mut Self, k: []u8) void {
+        if not self.open { _ = self.section("app") }
+        if self.json {
+            if self.rows > 0 { self.add(",") }
+            json_string(Self, self, k)
+            self.add(":")
+        } else {
+            self.add("<tr><th>")
+            html_text(Self, self, k)
+            self.add("</th><td>")
+        }
+        self.rows +%= 1
+    }
+
+    fn end_row(self: &mut Self) void {
+        if not self.json { self.add("</td></tr>\n") }
+    }
+
+    fn close(self: &mut Self) void {
+        if self.open { self.add(if self.json { "}" } else { "</table>\n" }) }
+        self.open = false
+    }
+
+    fn written(self: &mut Self) []u8 {
+        self.close()
+        let all: []u8 = &self.buf
+        all.slice(0, self.len) ?? ""
+    }
+}
+
+// `s` as a JSON string, into `w` (a `Status` or `Page`).
+fn json_string(comptime W: type, w: &mut W, s: []u8) void {
+    w.add("\"")
+    for i in 0usize..s.len {
+        let c = s[i]
+        let one = s.slice(i, i +% 1) ?? ""
+        if c == b'"' or c == b'\\' {
+            w.add("\\")
+            w.add(one)
+        } else if c < 32 {
+            let hi = (c >> 4) as usize
+            let lo = (c & 15) as usize
+            w.add("\\u00")
+            w.add(HEX.slice(hi, hi +% 1) ?? "0")
+            w.add(HEX.slice(lo, lo +% 1) ?? "0")
+        } else {
+            w.add(one)
+        }
+    }
+    w.add("\"")
+}
+
+const HEX: []u8 = "0123456789abcdef"
+
+// `s` as HTML text, into `w`.
+fn html_text(comptime W: type, w: &mut W, s: []u8) void {
+    for i in 0usize..s.len {
+        match s[i] {
+            b'<' => w.add("&lt;"),
+            b'>' => w.add("&gt;"),
+            b'&' => w.add("&amp;"),
+            b'"' => w.add("&quot;"),
+            _ => w.add(s.slice(i, i +% 1) ?? ""),
+        }
+    }
+}
+
+// The `/statusz` document being written.
+const Page = linear struct {
+    out: List(u8),
+    json: bool,
+
+    fn add(self: &mut Self, bytes: []u8) void { _ = self.out.extend_from_slice(bytes) }
+
+    fn number(self: &mut Self, n: u64) void {
+        var digits: [20]u8 = [0u8] ** 20
+        self.add(str.fmt_u64(&mut digits, n))
+    }
+}
+
+/// The whole `/statusz` document of `state`, HTML or JSON, after `out`'s bytes.
+pub fn render_status(comptime S: type, state: &S, json: bool, out: List(u8)) List(u8) {
+    var page = Page { out: out, json: json }
+    page.add(if json { "{\"routes\":[" } else { STATUS_HEAD })
+    if ops_of(S, state) is Some(ops) { routes_table(ops, &mut page) }
+    page.add(if json { "]" } else { "</table>\n" })
+    var s = Status.fresh(json)
+    process_rows(S, state, &mut s)
+    comptime if is_database(S) {
+        db_rows(state, "db", &mut s)
+    } else comptime if S.kind_of == .Struct {
+        comptime for f in S.fields {
+            comptime if is_database(f.ty) { db_rows(&@field(state, f.name), f.name, &mut s) }
+        }
+    }
+    comptime if has_method(S, "status") { state.status(&mut s) }
+    page.add(s.written())
+    page.add(if json { "}\n" } else { "</body></html>\n" })
+    let Page { out: done, json: _ } = page
+    done
+}
+
+// The program: name, version, build profile, fibers; with an `Ops`, start time, uptime and open WebSockets.
+fn process_rows(comptime S: type, state: &S, s: &mut Status) void {
+    _ = s
+        .section("process")
+        .text("program", build_info.program_name())
+        .text("version", build_info.package_version())
+        .text("build", profile_name(build_info.profile()))
+        .number("fibers", i64.try_from(fiber.live()) ?? i64.MAX)
+    if ops_of(S, state) is Some(ops) {
+        _ = s
+            .number("started_unix", ops.started_unix)
+            .number("uptime_s", i64.try_from(ops.uptime_ns() / NANOS_PER_SEC) ?? i64.MAX)
+            .number("websockets", ops.sockets.get())
+    }
+}
+
+fn profile_name(p: build_info.Profile) []u8 {
+    match p {
+        build_info.Profile.Debug => "debug",
+        build_info.Profile.Release => "release",
+        build_info.Profile.Size => "size",
+    }
+}
+
+const STATUS_HEAD: []u8 =
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>status</title><style>body{font:14px system-ui,sans-serif;margin:2em}table{border-collapse:collapse}th,td{text-align:left;padding:2px 12px 2px 0}</style></head><body>\n<h2>routes</h2>\n<table>\n<tr><th>route</th><th>requests</th><th>5xx</th><th>p50 ms</th><th>p90 ms</th><th>p99 ms</th></tr>\n"
+
+// A database's size (`page_count * page_size`) and migration level (`PRAGMA user_version`).
+fn db_rows(comptime D: type, db: &D, name: []u8, s: &mut Status) void {
+    var g = db.lock()
+    let conn = g.get_mut()
+    let level = conn.scalar(i64, "PRAGMA user_version", &[]) ?? -1
+    let pages = conn.scalar(i64, "PRAGMA page_count", &[]) ?? 0
+    let size = conn.scalar(i64, "PRAGMA page_size", &[]) ?? 0
+    g.unlock()
+    _ = s.section(name).number("migration_level", level).number("size_bytes", pages *% size)
+}
+
+// One row per route with requests: method, pattern, count, 5xx errors and p50/p90/p99 (ms, bucket upper bounds).
+fn routes_table(ops: &Ops, page: &mut Page) void {
+    var g = ops.names.lock()
+    var first = true
+    for n in g.get_mut().as_slice() {
+        for i in 0usize..MAX_ROUTES {
+            let slot = &ops.slots[i]
+            if slot.key.get() != n.key { continue }
+            route_row(page, first, &n, slot)
+            first = false
+        }
+    }
+    g.unlock()
+}
+
+fn route_row(page: &mut Page, first: bool, n: &RouteName, slot: &Slot) void {
+    let values = [
+        slot.count.get(),
+        slot.errors.get(),
+        percentile_ms(slot, 500),
+        percentile_ms(slot, 900),
+        percentile_ms(slot, 990),
+    ]
+    if page.json {
+        if not first { page.add(",") }
+        page.add("{\"route\":")
+        json_string(Page, page, n.name())
+    } else {
+        page.add("<tr><td>")
+        html_text(Page, page, n.name())
+        page.add("</td>")
+    }
+    for i in 0usize..ROUTE_COLUMNS.len {
+        page.add(if page.json { ROUTE_COLUMNS[i] } else { "<td>" })
+        page.number(values[i])
+        if not page.json { page.add("</td>") }
+    }
+    page.add(if page.json { "}" } else { "</tr>\n" })
+}
+
+// The JSON keys of `route_row`'s numbers, in order.
+const ROUTE_COLUMNS: [5][]u8 = [
+    ",\"count\":",
+    ",\"errors\":",
+    ",\"p50_ms\":",
+    ",\"p90_ms\":",
+    ",\"p99_ms\":",
+]
+
+fn serve_status(
+    comptime S: type,
+    state: &S,
+    req: &http.Request,
+    res: &mut http.Response,
+) http.HttpError!void {
+    comptime if auth.has_auth(S) {
+        if not auth.demand(S, state, auth.Need, auth.OPERATOR, req, res) { return Ok() }
+    } else {
+        if not auth.is_console(req) { return Err(http.HttpError.Forbidden) }
+    }
+    let json = req.query("format") == Some("json")
+    defer let out = render_status(S, state, json, List(u8).init(req.allocator()))
+    _ = res.header("Cache-Control", "no-store")
+    if json { return res.bytes("application/json", out.as_slice()) }
+    res.html(out.as_slice())
+}
+
+/// Answers `req` when it is a GET or HEAD for one of `paths`; whether it did.  `web.spa` asks before its fallback.
+pub fn serve_ops(
+    comptime S: type,
+    state: &S,
+    comptime paths: OpsPaths,
+    req: &http.Request,
+    res: &mut http.Response,
+) http.HttpError!bool {
+    if req.method() != "GET" and req.method() != "HEAD" { return Ok(false) }
+    if req.path == paths.health {
+        serve_health(S, state, req, res)?
+        return Ok(true)
+    }
+    if req.path == paths.status {
+        serve_status(S, state, req, res)?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+/// The handler of `ops_routes`' two routes.
+pub fn OpsRoute(comptime paths: OpsPaths, comptime status: bool) type {
+    return struct {
+        pub const REQUIREMENT: []u8 = if status { "operator" } else { "public" }
+
+        pub fn serve(
+            comptime S: type,
+            state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) http.HttpError!void {
+            comptime if status {
+                serve_status(S, state, req, res)
+            } else {
+                serve_health(S, state, req, res)
+            }
+        }
+    }
+}
+
+/// `/healthz` and `/statusz` (at `paths`) for an app without `web.spa`, which has them already.
+pub fn ops_routes(comptime paths: OpsPaths) (
+    http.server.Route(OpsRoute(paths, false)),
+    http.server.Route(OpsRoute(paths, true)),
+) {
+    (
+        http.server.route("GET", paths.health, OpsRoute(paths, false) {}),
+        http.server.route("GET", paths.status, OpsRoute(paths, true) {}),
+    )
+}
+
+test "latency buckets and percentiles" {
+    testing.expect(bucket_of(0) == 0)?
+    testing.expect(bucket_of(1000) == 0)?
+    testing.expect(bucket_of(1001) == 1)?
+    testing.expect(bucket_of(99999999) == BUCKETS - 1)?
+    let slot = Slot.empty()
+    testing.expect(percentile_ms(&slot, 500) == 0)?
+    for _ in 0usize..9 { slot.buckets[0].inc() }
+    slot.buckets[6].inc()
+    slot.count.add(10)
+    testing.expect(percentile_ms(&slot, 500) == 1)?
+    testing.expect(percentile_ms(&slot, 990) == 100)?
+}
+
+test "route keys differ by method and pattern and are never 0" {
+    testing.expect(route_key("GET", "/a") != route_key("POST", "/a"))?
+    testing.expect(route_key("GET", "/a") != route_key("GET", "/b"))?
+    testing.expect(route_key("", "") != 0)?
+}
+
+test "status rows: sections, JSON and HTML escaping" {
+    var j = Status.fresh(true)
+    _ = j.text("a", "x\"\\\n").section("P").number("n", -3)
+    testing.expect_eq([]u8, ",\"app\":{\"a\":\"x\\\"\\\\\\u000a\"},\"P\":{\"n\":-3}", j.written())?
+    var h = Status.fresh(false)
+    _ = h.section("<b>").text("k", "a&b")
+    testing.expect_eq(
+        []u8,
+        "<h2>&lt;b&gt;</h2>\n<table>\n<tr><th>k</th><td>a&amp;b</td></tr>\n</table>\n",
+        h.written(),
+    )?
+}
