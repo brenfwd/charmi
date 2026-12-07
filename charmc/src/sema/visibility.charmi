@@ -57,10 +57,40 @@ import sema.types
 import sema.types.Builtin
 import sema.types.Ty
 import sema.types.Types
+import sema.test_visibility
 
-/// `pub` everywhere, `pub(package)` in its package, else its module only
+pub fn in_test_context(ck: &Checker) bool { test_visibility.in_test_context(ck) }
+pub fn type_is_test_only(ck: &Checker, t: TypeId) bool { test_visibility.type_is_test_only(ck, t) }
+pub fn sym_in_test(ck: &Checker, sym: SymId) bool { test_visibility.sym_in_test(ck, sym) }
+pub fn is_test_only_sym(ck: &Checker, sym: SymId) bool { test_visibility.is_test_only_sym(ck, sym) }
+
+pub fn report_test_only_sym(ck: &mut Checker, sym: SymId, owner: ?TypeId, span: Span) Abort!void {
+    test_visibility.report_test_only_sym(ck, sym, owner, span)
+}
+
+pub fn check_variant_construct_visible(
+    ck: &mut Checker,
+    et: TypeId,
+    k: u32,
+    span: Span,
+) Abort!void {
+    test_visibility.check_variant_construct_visible(ck, et, k, span)
+}
+
+/// `pub` everywhere, `pub(package)` in its package, `pub(test)` in test contexts only,
+/// else its module only.
 pub fn visible(ck: &Checker, sym: SymId) bool {
+    if is_test_only_sym(ck, sym) { return in_test_context(ck) }
     resolve.visible_from(&ck.res, &ck.ds, sym, ck.v.scope)
+}
+
+/// Reports N0103 if `sym` is test-only and the checker is not in a test context.
+pub fn check_test_only_sym(ck: &mut Checker, sym: SymId, span: Span) Abort!void {
+    if sym == resolve.ERROR_SYM { return Ok() }
+    if not in_test_context(ck) and is_test_only_sym(ck, sym) {
+        report_test_only_sym(ck, sym, None, span)?
+    }
+    Ok()
 }
 
 /// The module-level symbol the unqualified `name` denotes in the current
@@ -73,7 +103,11 @@ pub fn lookup_name(ck: &mut Checker, name: []u8, span: ?Span, hyg: u32) Abort!?S
     var cands = List(SymId).init(ck.alloc)
     let r = lookup_into(ck, name, span, &mut cands)
     cands.deinit()
-    r
+    let found = r?
+    if found is Some(sym) and span is Some(sp) {
+        check_test_only_sym(ck, sym, sp)?
+    }
+    Ok(found)
 }
 
 fn lookup_into(ck: &mut Checker, name: []u8, span: ?Span, cands: &mut List(SymId)) Abort!?SymId {
@@ -115,9 +149,13 @@ pub fn lookup_hygienic(ck: &mut Checker, name: []u8, span: ?Span, hyg: u32) Abor
     }
     let caller = ck.v.scope
     if ms is None or ms == Some(caller) { return lookup_name(ck, name, span, 0) }
+    let caller_in_test = in_test_context(ck)
+    let saved_in_test = ck.v.in_test
+    ck.v.in_test = caller_in_test
     let prev = enter(ck, ms)
     let r = lookup_name(ck, name, span, 0)
     leave(ck, prev)
+    ck.v.in_test = saved_in_test
     let sym = r? ?? {
         if ck.res.lookup(caller, name) is Some(own) and ck.res.sym(own) is Some(x) and x.generated {
             return Ok(Some(own))
@@ -132,7 +170,11 @@ pub fn lookup_hygienic(ck: &mut Checker, name: []u8, span: ?Span, hyg: u32) Abor
         },
         None => true,
     }
-    if span is Some(sp) and not special and not resolve.visible_from(&ck.res, &ck.ds, sym, caller) {
+    if span is Some(sp) and not special and not visible(ck, sym) {
+        if is_test_only_sym(ck, sym) {
+            report_test_only_sym(ck, sym, None, sp)?
+            return Ok(Some(sym))
+        }
         let pkg = match ck.res.sym(sym) {
             Some(x) => x.pub_package,
             None => false,
@@ -271,11 +313,12 @@ pub fn foreign(ck: &Checker, t: TypeId) bool {
 }
 
 /// Struct fields are private to the defining module unless `pub`,
-/// or `pub(package)` and seen from its package.
+/// `pub(package)` and seen from its package, or `pub(test)` and seen from test code.
 pub fn field_visible(ck: &Checker, st: TypeId, idx: u32) bool {
     let info = ck.ts.struct_of(st) ?? return true
     let f = *(info.fields.get(idx as usize) ?? return true)
     if f.is_pub or not foreign(ck, st) { return true }
+    if f.pub_test { return in_test_context(ck) }
     let m = info.module ?? return false
     f.pub_package and resolve.same_package(&ck.res, &ck.ds, m, ck.v.scope)
 }
@@ -301,7 +344,9 @@ pub fn pub_mut_help(ck: &mut Checker, st: TypeId, idx: u32) Abort!?Text {
     if not resolve.same_package(&ck.res, &ck.ds, module, ck.v.scope) {
         return Ok(None)
     }
-    if f.pub_package and not f.is_pub {
+    if f.pub_test and not f.is_pub {
+        say(ck, "declare it `pub(test) mut ")?
+    } else if f.pub_package and not f.is_pub {
         say(ck, "declare it `pub(package) mut ")?
     } else {
         say(ck, "declare it `pub mut ")?
@@ -344,6 +389,17 @@ pub fn report_private_field_use(
         say(ck, "` declared here")?
         sec_buf[0] = Label { span: fs, message: take(ck)? }
         n_sec = 1
+    }
+    if f.pub_test {
+        return test_visibility.report_test_only_field(
+            ck,
+            st,
+            f,
+            omod,
+            span,
+            sec_buf[0..n_sec],
+            writes,
+        )
     }
     if f.pub_package and omod is Some(module) {
         let pl = package_label(ck, module)?
@@ -514,6 +570,9 @@ fn say_path(ck: &mut Checker, om: ?ModId) Abort!void {
 /// `isym`: the import it was reached through.
 pub fn check_visible(ck: &mut Checker, sym: SymId, isym: SymId, span: Span) Abort!void {
     if visible(ck, sym) { return Ok() }
+    if is_test_only_sym(ck, sym) {
+        return report_test_only_sym(ck, sym, None, span)
+    }
     let x = *ck.res.sym(sym)?
     let ix = *ck.res.sym(isym)?
     let target = match ix.kind {
@@ -565,6 +624,9 @@ pub fn check_visible(ck: &mut Checker, sym: SymId, isym: SymId, span: Span) Abor
 /// N0101 for a private associated fn or const of a type of another module.
 pub fn check_assoc_visible(ck: &mut Checker, owner: TypeId, asym: SymId, span: Span) Abort!void {
     if visible(ck, asym) { return Ok() }
+    if is_test_only_sym(ck, asym) {
+        return report_test_only_sym(ck, asym, Some(owner), span)
+    }
     let x = *ck.res.sym(asym)?
     say(ck, "`")?
     say_text(ck, x.name)?
@@ -708,6 +770,7 @@ pub fn variants_visible(ck: &Checker, et: TypeId) bool {
         Builtin.NoBuiltin => {},
         _ => return true,
     }
+    if info.test_exported { return in_test_context(ck) }
     if info.exported or not foreign(ck, et) { return true }
     match info.module {
         Some(m) => info.package_exported and resolve.same_package(&ck.res, &ck.ds, m, ck.v.scope),
@@ -715,12 +778,12 @@ pub fn variants_visible(ck: &Checker, et: TypeId) bool {
     }
 }
 
-/// N0101 for a `.Variant` shorthand of an enum the current module cannot
+/// N0101 / N0103 for a `.Variant` shorthand of an enum the current module cannot
 /// name.
 pub fn check_variant_visible(ck: &mut Checker, et: TypeId, name: []u8, span: Span) Abort!void {
     if variants_visible(ck, et) { return Ok() }
-    let (omod, esp, pkg) = match ck.ts.enum_of(et) {
-        Some(info) => (info.module, info.span, info.package_exported),
+    let (omod, esp, pkg, test_ex) = match ck.ts.enum_of(et) {
+        Some(info) => (info.module, info.span, info.package_exported, info.test_exported),
         None => return Err(Abort.Internal),
     }
     var sec_buf: [_]Label = [Label { span: span, message: diagnostics_empty() }]
@@ -731,6 +794,16 @@ pub fn check_variant_visible(ck: &mut Checker, et: TypeId, name: []u8, span: Spa
         say(ck, "` defined here")?
         sec_buf[0] = Label { span: s, message: take(ck)? }
         n_sec = 1
+    }
+    if test_ex {
+        return test_visibility.report_test_only_enum_shorthand(
+            ck,
+            et,
+            name,
+            omod,
+            span,
+            sec_buf[0..n_sec],
+        )
     }
     if pkg and omod is Some(module) {
         let pl = package_label(ck, module)?

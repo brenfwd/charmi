@@ -14,6 +14,7 @@ import frontend.parser.accept
 import frontend.parser.advance
 import frontend.parser.at
 import frontend.parser.at_eof
+import frontend.parser.attrs.Vis
 import frontend.parser.attrs.doc_of
 import frontend.parser.attrs.doc_without_item
 import frontend.parser.attrs.first_doc_attr
@@ -21,7 +22,7 @@ import frontend.parser.attrs.head
 import frontend.parser.attrs.is_doc_attr
 import frontend.parser.attrs.parse_head_attrs
 import frontend.parser.attrs.parse_visibility
-import frontend.parser.attrs.set_pub_package
+import frontend.parser.attrs.set_vis
 import frontend.parser.can_start_expr
 import frontend.parser.control.parse_block
 import frontend.parser.cur
@@ -38,6 +39,7 @@ import frontend.parser.diag.report_help
 import frontend.parser.diag.report_pub_mut_not_field
 import frontend.parser.expr.parse_expr
 import frontend.parser.expr.skip_attr_run
+import frontend.parser.ident_is
 import frontend.parser.is_ident
 import frontend.parser.is_kind
 import frontend.parser.is_test_kw
@@ -70,24 +72,34 @@ import frontend.parser.tok_bytes
 import frontend.parser.tok_is
 import std.collections.List
 
-/// `[attrs] [pub destructure | pub(package) destructure] [linear]
+/// `[attrs] [pub destructure | pub(package) destructure | pub(test) destructure] [linear]
 /// struct|enum|union { ... }`, or `[attrs] interface { ... }`.
 pub fn parse_type_decl_expr(p: &mut Parser, start: u32, attrs: Range) PErr!ExprId {
     if at(p, "interface") { return parse_interface_type(p, start, attrs) }
     var pub_destructure = false
     var package_destructure = false
+    var test_destructure = false
     let n = pub_destructure_len(p, p.pos)
     if n > 0 {
+        let is_test_d = n > 2 and ident_is(p, &peek(p, 2), "test")
         for _ in 0..n {
             _ = advance(p)?
         }
-        if n == 2 { pub_destructure = true } else { package_destructure = true }
+        if n == 2 {
+            pub_destructure = true
+        } else if is_test_d {
+            test_destructure = true
+        } else {
+            package_destructure = true
+        }
         if not (at(p, "linear") or at(p, "struct") or at(p, "enum")) {
             return Err(
                 fail_expected(
                     p,
                     if n == 2 {
                         "`struct` or `enum` after `pub destructure`"
+                    } else if is_test_d {
+                        "`struct` or `enum` after `pub(test) destructure`"
                     } else {
                         "`struct` or `enum` after `pub(package) destructure`"
                     },
@@ -105,6 +117,7 @@ pub fn parse_type_decl_expr(p: &mut Parser, start: u32, attrs: Range) PErr!ExprI
             attrs: attrs,
             pub_destructure: pub_destructure,
             package_destructure: package_destructure,
+            test_destructure: test_destructure,
             hygiene: 0,
             is_union: false,
         }))
@@ -128,6 +141,7 @@ pub fn parse_type_decl_expr(p: &mut Parser, start: u32, attrs: Range) PErr!ExprI
             attrs: attrs,
             pub_destructure: pub_destructure,
             package_destructure: package_destructure,
+            test_destructure: test_destructure,
             hygiene: 0,
         }))
     }
@@ -454,14 +468,12 @@ pub fn parse_member(
     let mstart = first.span.start
     let (doc, attrs) = parse_head_attrs(p)?
     if at(p, "}") and first_doc_attr(p, attrs) is Some(d) { return doc_without_item(p, d) }
-    let (vis_pub, vis_pkg) = parse_visibility(p)?
-    var is_pub = vis_pub
-    var pub_package = vis_pkg
+    var vis = parse_visibility(p)?
     var mut_span: ?Span = None
     var mut_reported = false  // one S0001 per misplaced `mut`
     if at(p, "mut") {
         let mt = advance(p)?
-        if is_pub or pub_package {
+        if vis.any() {
             mut_span = Some(mt.span)
         } else if at(p, "pub") {
             // `mut pub x: T`: the order is `pub mut`; parsed as written.
@@ -470,13 +482,11 @@ pub fn parse_member(
             lab(p, "`mut` goes after the visibility")?
             report_help(p, "S0001", mt.span, "swap the two words: `pub mut name: T`")?
             mut_reported = true
-            let (vp, vpkg) = parse_visibility(p)?
-            is_pub = vp
-            pub_package = vpkg
+            vis = parse_visibility(p)?
             mut_span = Some(mt.span)
         } else {
             clear(p)
-            m(p, "`mut` on a field needs `pub` or `pub(package)` before it")?
+            m(p, "`mut` on a field needs `pub`, `pub(package)` or `pub(test)` before it")?
             lab(p, "a field is always writable in its own module")?
             report_help(
                 p,
@@ -515,14 +525,14 @@ pub fn parse_member(
     }
     let is_enum = member_is_enum(kind)
     if at(p, "fn") and tok_is(p, &n1, "[") and not is_enum {
-        parse_method_family(p, mstart, is_pub, pub_package, attrs, doc, decls)?
+        parse_method_family(p, mstart, vis, attrs, doc, decls)?
     } else if at(p, "fn") or (at(p, "unsafe") and tok_is(p, &n1, "fn")) {
-        let f = parse_fn_decl(p, mstart, is_pub, attrs, doc, false, None)?
-        set_pub_package(p, f, pub_package)?
+        let f = parse_fn_decl(p, mstart, vis.is_pub, attrs, doc, false, None)?
+        set_vis(p, f, vis)?
         push_node(decls, f)?
     } else if at(p, "const") {
-        let c = parse_const_decl(p, mstart, is_pub, attrs, doc)?
-        set_pub_package(p, c, pub_package)?
+        let c = parse_const_decl(p, mstart, vis.is_pub, attrs, doc)?
+        set_vis(p, c, vis)?
         push_node(decls, c)?
     } else if is_field {
         _ = advance(p)?
@@ -539,8 +549,9 @@ pub fn parse_member(
             name: name,
             name_span: t.span,
             ty: ty,
-            is_pub: is_pub,
-            pub_package: pub_package,
+            is_pub: vis.is_pub,
+            pub_package: vis.pub_package,
+            pub_test: vis.pub_test,
             is_mut: mut_span.is_some(),
             attrs: attrs,
             doc: doc,
@@ -551,14 +562,14 @@ pub fn parse_member(
     } else if is_enum and is_ident(&t) {
         // Any attribute: `@from`, `@doc` and user annotations,
         // which sema checks like a field's.
-        if is_pub or pub_package {
+        if vis.is_pub or vis.pub_package {
             clear(p)
             m(p, "enum variants cannot be `pub`")?
             report_help(
                 p,
                 "S0001",
                 first.span,
-                "remove `pub`: a variant is as visible as its enum",
+                "remove `pub`: a variant is as visible as its enum (use `pub(test)` to restrict a variant to tests)",
             )?
         }
         _ = advance(p)?
@@ -570,7 +581,7 @@ pub fn parse_member(
             discr = Some(parse_expr(p, 0, false)?)
         }
         let name = intern_tok(p, &t)?
-        let vstart = if attrs.len > 0 { mstart } else { t.span.start }
+        let vstart = if attrs.len > 0 or vis.pub_test { mstart } else { t.span.start }
         let vd = node_from(p, vstart, Kind.VariantDecl(ast.VariantDecl {
             name: name,
             name_span: t.span,
@@ -578,6 +589,7 @@ pub fn parse_member(
             discr: discr,
             attrs: attrs,
             doc: doc,
+            pub_test: vis.pub_test,
         }))?
         push_node(fields, vd)?
         member_separator(p, "`,` or `}` after variant")?
