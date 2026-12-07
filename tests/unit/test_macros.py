@@ -34,6 +34,7 @@ class SpanTests(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as f:
             f.write("""fn bump(comptime v: Tokens) Tokens { quote { $v += 1 } }
 fn get() i32 { 5 }
+@no_trap
 pub fn main() i32 {
     var i: i32 = get()
     bump({ i })

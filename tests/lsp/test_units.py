@@ -362,6 +362,7 @@ class PipelineTest(ServerTest):
         # analysis on CIR, next to a linearity error, and only for what it
         # cannot prove (`b + 1` after `b < 10` is fine).
         text = ("const T = linear struct { id: u32 }\n"
+                "@no_trap\n"
                 "fn f(a: u32, b: u32) u32 {\n"
                 "    let t = T { id: 1 }\n"
                 "    if b < 10 { return b + 1 }\n"
@@ -370,8 +371,8 @@ class PipelineTest(ServerTest):
                 "pub fn main() i32 { 0 }\n")
         d = self.doc(text)
         # One L0001 per value (diag-linear); its primary span is the earliest exit where `t` is live
-        # (diag-misc): the early `return` on line 4, not the tail on line 6.
-        self.assertEqual(sorted(d.codes()), [("L0001", 4), ("P0101", 5)])
+        # (diag-misc): the early `return` on line 5, not the tail on line 7.
+        self.assertEqual(sorted(d.codes()), [("L0001", 5), ("P0101", 6)])
         # (the order of the stages run, `a.stages_run`, has no protocol
         # equivalent: the fault injection below shows `ranges` runs.)
 

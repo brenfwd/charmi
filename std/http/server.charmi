@@ -50,6 +50,7 @@ import std.meta
 import std.meta.text
 import std.net
 import std.os.signal.Signal
+import std.service
 import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Consumer
@@ -57,6 +58,7 @@ import std.sync.Receiver
 import std.sync.RecvError
 import std.sync.WaitError
 import std.sync.watch.Watcher
+import std.target
 import std.time.Duration
 import std.time.Instant
 
@@ -960,16 +962,55 @@ fn allowed_methods(
 
 // ---- connections ---------------------------------------------------------------------------------------------
 
+// The listening socket the service manager passed (`service.listen_fds`) whose port is `addr`'s; None outside
+// socket activation, or when none matches (the unit's address decides the interface, `addr` only the port).
+fn inherited_listener(env: &Env, addr: []u8) ?Listener {
+    comptime if not target.is_linux() { return None }
+    let want = net.SocketAddr.parse(addr) ?? return None
+    let count = i32.try_from(service.listen_fds(env)) ?? 0
+    var next = service.LISTEN_FDS_START
+    while next < service.LISTEN_FDS_START +% count {
+        let fd = next
+        next = next +% 1
+        // SAFETY: systemd passed `fd` to this process as a listening socket; it is owned from here on, and given
+        // back unchanged when its port is another's.
+        let tcp = unsafe { net.TcpListener.from_raw_fd(fd) }
+        let port = match tcp.local_addr() {
+            Ok(a) => a.port(),
+            Err(_) => 0,
+        }
+        if port != want.port() {
+            let _ = tcp.into_raw_fd()
+            continue
+        }
+        return match Listener.from(tcp) {
+            Ok(l) => Some(l),
+            Err((_, back)) => {
+                let _ = back.into_raw_fd()
+                None
+            },
+        }
+    }
+    None
+}
+
 /// A bound listener: `run` serves on it (on a fiber of the caller's `Scheduler`) until a stop.
 pub const Server = linear struct {
     listener: Listener,
     options: Options,
     alloc: Allocator,
+    // Told `STOPPING=1` (std.service) the moment a stop comes, before the requests in flight are finished.
+    env: &Env,
 
-    /// Listens on `addr` (`"127.0.0.1:8080"`; port 0 for any free one).
+    /// Listens on `addr` (`"127.0.0.1:8080"`; port 0 for any free one).  Under socket activation (a systemd
+    /// `.socket` unit, `charmi package`) the passed socket on `addr`'s port is served instead of a new one, so
+    /// a restart drops no connection.
     pub fn bind(env: &Env, addr: []u8, options: Options) IoError!Server {
-        let l = Listener.bind(env.net(), addr)?
-        Ok(Server { listener: l, options: options, alloc: env.allocator() })
+        let l = match inherited_listener(env, addr) {
+            Some(l) => l,
+            None => Listener.bind(env.net(), addr)?,
+        }
+        Ok(Server { listener: l, options: options, alloc: env.allocator(), env: env })
     }
 
     /// The bound address (the port the OS chose for port 0).
@@ -1062,6 +1103,8 @@ pub const Server = linear struct {
                 _ => break,
             }
         }
+        // The service manager hears of the stop now; what is in flight (requests, streams, the task) finishes below.
+        service.stopping(self.env)
         stop_all.seal()
         match background {
             Ok(h) => h.join(),
@@ -1079,7 +1122,7 @@ pub const Server = linear struct {
     }
 
     pub fn deinit(self: Self) void {
-        let Server { listener, options, alloc } = self
+        let Server { listener, options, alloc, env } = self
         listener.close()
     }
 }
@@ -1138,8 +1181,12 @@ fn serve_conn(
     // A head may announce the largest body of any route; `wire.read_body` holds each to its own route's limit.
     var wide = opts.limits
     wide.body = wire.widest_body(R, routes, opts.limits.body)
+    // A connection accepted just before a stop still gets its first request answered: its client has sent it, or
+    // is about to (the bytes may trail the accept), and a restart must not drop it.
+    var first = true
     loop {
-        if buf.len() == 0 and not wire.wait_request(&mut conn, stop, opts) { break }
+        if buf.len() == 0 and not first and not wire.wait_request(&mut conn, stop, opts) { break }
+        first = false
         if not serve_one(
             S,
             state,

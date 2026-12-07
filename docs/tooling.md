@@ -675,6 +675,16 @@ variables decide whether it runs again.  Undeclared dependencies (a global tool 
 `env`.  A step is stopped after
 30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
 
+## `charmi.lock` and the toolchain
+
+`web = "toolchain"` means "follow the toolchain's copy".  After a compiler install the lock names the old
+toolchain; every command (`check`, `build`, `run`, `test`, `package`, ...) re-records the entry's `toolchain`
+(the compiler's first 12 digits) and prints `note: charmi.lock: web now follows toolchain <id>`.  Commit the
+changed lock.  Nothing else in the lock changes, so it stays deterministic.  `charmi package --locked` (what CI
+uses, like Cargo's `--locked`) refuses instead: `K0101`, naming the recorded and the running toolchain, lock
+untouched.  Pinned git and path dependencies are never re-recorded: `charmi fetch --locked` fails with `K0202`
+when the lock would change.
+
 ## Where the time goes: `--timings`
 
 `charmi check --timings` (also `build`, `run`, `test`) prints, on stderr, where each compile's time went: the
@@ -832,3 +842,20 @@ is no `charmi run --profile`: `perf`/`samply` already take the binary as an argu
 which tool and options were used.  Frame pointers cost a register and a push/pop per non-leaf function: not measurable on a call-heavy
 benchmark here (binary +0.5%), 1-2% in the literature, the price Go, Fedora and Ubuntu pay for working profiles by
 default.
+
+## Packaging services: `charmi package`
+
+`[package.service]` in `charmi.toml` makes `charmi package` write a hardened systemd unit (`NAME.service`, a
+dynamic user, systemd credentials; the keys are documented in `charmc/src/tools/sdunit.charmi`).  A service that
+sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
+
+- `NAME.socket` (`ListenStream=` the `listen` address; a bare port is `127.0.0.1:PORT`) owns the listening socket.
+  `NAME.service` has `Requires=`/`After=NAME.socket`; std.http finds the socket systemd passes (`LISTEN_FDS`,
+  `std.service.listen_fds`) and serves on it instead of binding, with no app code.
+- `kind = "notify"`: `http.serve` says `READY=1` once its routes are up (after the startup work that runs before
+  it, migrations included) and `STOPPING=1` when SIGTERM comes; it then stops accepting, finishes the requests in
+  flight, closes pkg/web sockets with 1001 (clients reconnect) and exits 0.  systemd's `TimeoutStopSec=` bounds the
+  drain.
+- An upgrade (`dpkg -i`, `rpm -U`) restarts only the service.  The socket stays up, so connections made during the
+  swap wait in the kernel's backlog and are served by the new version.  The first upgrade from a package without the
+  socket stops the old service (it holds the port), enables and starts the socket, then starts the service.
