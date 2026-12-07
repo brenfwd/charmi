@@ -107,9 +107,9 @@ class SemaMessageTests(MessageTestCase):
 
     def test_p0101_compound_assignment(self):
         # Reported by the range analysis at the operator, with sema's help.
-        d = self.only("fn f(a: u32, b: u32) u32 {\n    var v: u32 = b\n    v += a\n    v\n}\n", "P0101")
+        d = self.only("@no_trap\nfn f(a: u32, b: u32) u32 {\n    var v: u32 = b\n    v += a\n    v\n}\n", "P0101")
         self.assertIn("`+=`", d.message)
-        self.assertEqual((d.span.line, d.span.col), (3, 7))
+        self.assertEqual((d.span.line, d.span.col), (4, 7))
         self.assertIn("`v +%= a`", d.help)  # the wrapping compound assignment
         self.assertIn("saturating_add", d.help)
         self.assertTrue(any("[0, 4294967295]" in n for n in d.notes), d.notes)

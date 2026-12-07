@@ -1,6 +1,6 @@
 ## 5. No panics in safe code
 
-Safe code cannot panic, trap, or invoke undefined behavior. Every operation that could fail at runtime either returns a value describing the failure or requires a static proof. There is no unwinding; there is no `unwrap`, `assert`, or `panic` callable from safe code.
+Safe code cannot panic or invoke undefined behavior. Every operation that could fail at runtime either returns a value describing the failure or requires a static proof, with one exception: plain `+`, `-`, `*` and negation that overflow stop the program with a deterministic trap (5.2; `@no_trap` turns the trap into a proof obligation). There is no unwinding; there is no `unwrap`, `assert`, or `panic` callable from safe code.
 
 ### 5.1 Errors
 
@@ -21,7 +21,7 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 
 | Operation | Rule |
 | --- | --- |
-| `a + b`, `a - b`, `a * b` | Allowed only when the range analysis proves no overflow. Otherwise compile error `P0101` suggesting `checked_*`, `wrapping` (`+%`), or `saturating_*`.  An unsigned `a * b` or `a + b` that is an operand of `==` / `!=` is exact instead (`m.len == rows * cols` is false when the product overflows; decision prover-slice-product). |
+| `a + b`, `a - b`, `a * b`, `-a` | Always allowed. Where the range analysis proves no overflow the operation is emitted with `nsw`/`nuw` and costs nothing; otherwise it traps when it overflows: the program writes `path:line:col: arithmetic overflow in `a + b`` to stderr and exits with status 101, in every build mode (never a silent wrap, never undefined behavior). One `with.overflow` intrinsic and one branch to a cold call; the optimizer removes the branch where it knows the range. Loop counters, indices bounded by a length and other proven operations carry no trap. In a function marked `@no_trap` an unproven operation is compile error `P0101` instead, suggesting `checked_*`, wrapping (`+%`) or `saturating_*` (decision ergo-overflow).  An unsigned `a * b` or `a + b` that is an operand of `==` / `!=` is exact instead (`m.len == rows * cols` is false when the product overflows; decision prover-slice-product). |
 | `a +% b`, `-%`, `*%` | Wrapping; always allowed.  `x +%= y`, `-%=`, `*%=` are `x = x +% y` (`hits +%= 1` for a counter that may wrap). |
 | `a.checked_add(b)` | Returns `?T`. |
 | `a / b`, `a % b` | `b` must have a range excluding 0 (`P0102`); for signed `a`, additionally `a` excludes `MIN` or `b` excludes `-1` (`P0103`). `checked_div` returns `?T`.  `x /= b`, `x %= b` are `x = x / b`, `x = x % b` with the same obligations. |

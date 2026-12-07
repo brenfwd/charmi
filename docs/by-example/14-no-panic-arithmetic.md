@@ -1,8 +1,9 @@
 # 14. No-panic arithmetic
 
-Safe Charmi code has no panics. The compiler proves that `+`, `-`, `*`, division, shifts and indexes cannot fail,
-or it reports an error that shows the range it computed and suggests a fix. You write the explicit form where the proof is
-not possible.
+Safe Charmi code has no panics. The compiler proves that division, shifts and indexes cannot fail, or it reports an
+error that shows the range it computed and suggests a fix. Plain `+`, `-` and `*` need no proof: where the compiler
+proves them they cost nothing, and otherwise an overflow stops the program with its location (exit status 101), in
+every build mode. Write the explicit form (`+%`, `checked_add`, `saturating_add`) where a wrap or a fallback is meant.
 
 ```charmi
 import std.io
@@ -16,7 +17,7 @@ fn to_digit(c: u8) ?Digit {
 fn average(xs: []u32) u32 {
     if xs.len == 0 { return 0 }
     var s: u64 = 0
-    for x in xs { s +%= x as u64 }  // `s +%= v` is `s = s +% v`
+    for x in xs { s += x as u64 }  // traps if it overflows, never wraps
     u32.try_from(s / (xs.len as u64)) ?? u32.MAX  // the divisor is proven non-zero
 }
 
@@ -68,6 +69,8 @@ deep: stack exhausted
 - `Range(T, lo, hi)` carries a bound in the type, so values of that type need no checks later.
 - Recursion must be bounded: `@recursive(max_depth = N)` makes call N+1 return `Err(.StackExhausted)`
   instead of overflowing the stack.
-- Accumulating in a loop with `s += x` cannot be proven; write `s +%= x` (wrapping) or use `checked_add`.
+- `s += x` in a loop needs no proof; it traps rather than wraps if the sum ever overflows.
+- `@no_trap fn f(..)` asks for the proof instead: an unproven `+` there is error `P0101`, for code that must
+  never stop (an interrupt handler, a hot loop you want trap-free).
 
 Previous: [Guards and let-else](13-guards-and-let-else.md) | [Index](README.md) | Next: [Distinct types and units](15-distinct-types-and-units.md)

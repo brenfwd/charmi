@@ -210,7 +210,7 @@ class WarmTests(unittest.TestCase):
 
     def test_a_rejected_program_is_cached_too(self) -> None:
         lab = Lab(self)
-        lab.write({"pkg/src/util.charmi": "pub fn twice(x: i32) i32 { x * 2 }\n"})
+        lab.write({"pkg/src/util.charmi": "@no_trap\npub fn twice(x: i32) i32 { x * 2 }\n"})
         cold, off = lab.same(self)
         self.assertEqual(cold.rc, 1)
         self.assertIn("P0101", cold.err.replace("[", " ").replace("]", " ") or cold.err)
