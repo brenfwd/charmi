@@ -19,10 +19,15 @@
 
 import session.Session
 import session.SessionCookie
+import std.ascii
+import std.collections.List
 import std.crypto.ct
 import std.http
+import std.json
+import std.mem.Allocator
 import std.meta.text
 import std.net
+import std.str.Str
 import std.testing
 import std.time
 import tailscale
@@ -31,6 +36,116 @@ import tailscale
 pub const Attr = struct {
     pub name: []u8,
     pub value: []u8,
+}
+
+/// One grant of a capability: a name (`example.com/cap/fridgie`) and the facts the grant gives (`role = admin`).
+/// A provider fills `Principal.caps` (Tailscale app capability grants; an app's own provider; a test's principal)
+/// and routes ask for one with `web.cap(name)`.
+pub const Cap = struct {
+    pub name: []u8,
+    pub attrs: []Attr = &[],
+}
+
+/// A principal's capability grants: a list (`Caps.from_list(&[web.Cap { .. }])`, for a provider or a test) or the
+/// packed grants of a request (`.Tailscale`).  Borrowed like the principal.
+pub const Caps = struct {
+    list: []Cap,
+    // Grants as `name US fact US value .. RS`, owned by the request's `Identity`.
+    packed: []u8,
+
+    /// No capabilities.
+    pub fn none() Caps { Caps { list: &[], packed: "" } }
+
+    /// These grants.
+    pub fn from_list(list: []Cap) Caps { Caps { list: list, packed: "" } }
+
+    /// Every grant, in order: `for g in who.caps.grants() { .. g.name .. g.attr("role") .. }`.
+    pub fn grants(self: &Self) Grants { Grants { list: self.list, packed: self.packed, at: 0 } }
+
+    /// Whether some grant is of capability `name`.
+    pub fn has(self: &Self, name: []u8) bool { self.find(name) is Some(_) }
+
+    /// Fact `fact` of the first grant of capability `name`: `who.caps.attr(FRIDGIE, "role")`.
+    pub fn attr(self: &Self, name: []u8, fact: []u8) ?[]u8 {
+        let g = self.find(name) ?? return None
+        g.attr(fact)
+    }
+
+    /// The first grant of capability `name`.
+    pub fn find(self: &Self, name: []u8) ?Grant {
+        var it = self.grants()
+        while it.next() is Some(g) {
+            if g.name == name { return Some(g) }
+        }
+        None
+    }
+}
+
+/// One grant, as `Caps.grants` yields it.
+pub const Grant = struct {
+    pub name: []u8,
+    attrs: []Attr,
+    // The packed facts: `fact US value US ..`.
+    facts: []u8,
+
+    /// The value of fact `fact` of this grant, if it has it.
+    pub fn attr(self: &Self, fact: []u8) ?[]u8 {
+        if attr_in(self.attrs, fact) is Some(v) { return Some(v) }
+        var fields = Fields { rest: self.facts }
+        while fields.next() is Some(k) {
+            let v = fields.next() ?? return None
+            if k == fact { return Some(v) }
+        }
+        None
+    }
+}
+
+/// The iterator of `Caps.grants`.
+pub const Grants = struct {
+    list: []Cap,
+    packed: []u8,
+    at: usize,
+
+    pub fn next(self: &mut Self) ?Grant {
+        if self.list.get(self.at) is Some(c) {
+            self.at +%= 1
+            return Some(Grant { name: c.name, attrs: c.attrs, facts: "" })
+        }
+        if self.packed.len == 0 { return None }
+        let end = index_of(self.packed, RECORD_SEP) ?? self.packed.len
+        let record = self.packed.slice(0, end) ?? return None
+        self.packed = self.packed.slice(end +% 1, self.packed.len) ?? ""
+        let name_end = index_of(record, UNIT_SEP) ?? record.len
+        Some(Grant {
+            name: record.slice(0, name_end) ?? "",
+            attrs: &[],
+            facts: record.slice(name_end +% 1, record.len) ?? "",
+        })
+    }
+}
+
+// The separators of `Caps.packed` (ASCII record and unit separators; a grant whose text has one is dropped).
+const RECORD_SEP: u8 = 30
+const UNIT_SEP: u8 = 31
+
+// The fields of `fact US value US ..`.
+const Fields = struct {
+    rest: []u8,
+
+    fn next(self: &mut Self) ?[]u8 {
+        if self.rest.len == 0 { return None }
+        let end = index_of(self.rest, UNIT_SEP) ?? self.rest.len
+        let field = self.rest.slice(0, end) ?? return None
+        self.rest = self.rest.slice(end +% 1, self.rest.len) ?? ""
+        Some(field)
+    }
+}
+
+fn attr_in(attrs: []Attr, name: []u8) ?[]u8 {
+    for a in attrs {
+        if a.name == name { return Some(a.value) }
+    }
+    None
 }
 
 /// Who a request comes from: `id` is stable and unique within its `provider` (a login, an email, a token's
@@ -44,14 +159,11 @@ pub const Principal = struct {
     /// An avatar URL, when the provider has a safe one.
     pub pic: ?[]u8 = None,
     pub attrs: []Attr = &[],
+    /// The capabilities it was granted (`web.cap`).
+    pub caps: Caps = Caps.none(),
 
     /// The value of attribute `name`, if the principal has it.
-    pub fn attr(self: &Self, name: []u8) ?[]u8 {
-        for a in self.attrs {
-            if a.name == name { return Some(a.value) }
-        }
-        None
-    }
+    pub fn attr(self: &Self, name: []u8) ?[]u8 { attr_in(self.attrs, name) }
 
     /// `display`, else `id`: what to show a person.
     pub fn name(self: &Self) []u8 { self.display ?? self.id }
@@ -68,7 +180,8 @@ pub const ApiToken = struct {
 
 /// One way to learn who a request comes from, tried in the order the app lists them (`Auth.chain`).
 pub const Provider = enum {
-    /// `tailscale serve`'s identity headers, trusted only from a loopback peer and a `*.ts.net` Host (web.tailscale).
+    /// `tailscale serve`'s identity headers, trusted only from a loopback peer and a `*.ts.net` Host (web.tailscale),
+    /// with the app capabilities `Auth.caps` names: a tagged device (no user) with one of them is a principal too.
     Tailscale,
     /// The signed session cookie of `Auth.sessions` (web.session): what a login page issued.
     Session,
@@ -94,6 +207,8 @@ pub const Auth = struct {
     clock: ?&time.Clock,
     api_tokens: []ApiToken,
     operator_ids: [][]u8,
+    operator_needs: []Need,
+    accepted_caps: [][]u8,
     // Set by `as_principal`: every request is this principal.
     fixed: ?Principal,
 
@@ -105,6 +220,8 @@ pub const Auth = struct {
             clock: None,
             api_tokens: &[],
             operator_ids: &[],
+            operator_needs: &[],
+            accepted_caps: &[],
             fixed: None,
         }
     }
@@ -134,6 +251,23 @@ pub const Auth = struct {
         a
     }
 
+    /// The app capabilities `.Tailscale` reads (`tailscale serve --accept-app-caps=<the same names>`): a
+    /// request granted one of them is a principal with it in `caps`, a tagged device included (its id is the
+    /// grant's `"id"` value, else the capability's name).  Other capabilities are ignored.
+    pub fn caps(self: Self, names: [][]u8) Auth {
+        var a = self
+        a.accepted_caps = names
+        a
+    }
+
+    /// Principals meeting any of `needs` are operators too: `.operator_caps(&[web.cap(ADMIN).with("role",
+    /// "admin")])`.
+    pub fn operator_caps(self: Self, needs: []Need) Auth {
+        var a = self
+        a.operator_needs = needs
+        a
+    }
+
     /// Who `req` comes from: the first provider that knows; None when none does.  `deinit` it.
     pub fn identify(self: &Self, req: &http.Request) ?Identity {
         if self.fixed is Some(p) { return Some(Identity.of(p)) }
@@ -146,19 +280,31 @@ pub const Auth = struct {
     fn try_provider(self: &Self, p: Provider, req: &http.Request) ?Identity {
         match p {
             Provider.Tailscale => {
-                let u = tailscale.user(req)?
-                Some(Identity.of(Principal {
-                    id: u.login,
-                    display: u.name,
-                    provider: "tailscale",
-                    pic: u.pic
-                }))
+                let store = self.granted_caps(req)
+                match tailscale.user(req) {
+                    Some(u) => Some(Identity {
+                        fixed: Some(Principal {
+                            id: u.login,
+                            display: u.name,
+                            provider: "tailscale",
+                            pic: u.pic
+                        }),
+                        session: None,
+                        caps: store,
+                    }),
+                    // No user: a tagged device, a principal only through a capability the app accepts.
+                    None => Some(Identity {
+                        fixed: None,
+                        session: None,
+                        caps: Some(store ?? return None)
+                    }),
+                }
             },
             Provider.Session => {
                 let cookie = self.cookie?
                 let clock = self.clock?
                 let s = cookie.verify(req, clock.wall())?
-                Some(Identity { fixed: None, session: Some(s) })
+                Some(Identity { fixed: None, session: Some(s), caps: None })
             },
             Provider.Bearer => {
                 let token = bearer_token(req.header("authorization"))?
@@ -178,13 +324,77 @@ pub const Auth = struct {
         }
     }
 
-    /// Whether `p` may use operator surfaces: it came from localhost, or the app named it an operator.
+    // The accepted app capabilities `req` carries, packed for `Caps`; None when it carries none (or `caps` names
+    // none).
+    fn granted_caps(self: &Self, req: &http.Request) ?List(u8) {
+        if self.accepted_caps.len == 0 { return None }
+        defer var raw = List(u8).init(req.allocator())
+        if not tailscale.app_caps(req, &mut raw) { return None }
+        var packed = List(u8).init(req.allocator())
+        if not pack_caps(req.allocator(), raw.as_slice(), self.accepted_caps, &mut packed) or
+            packed.as_slice().len == 0 {
+            packed.deinit()
+            return None
+        }
+        Some(packed)
+    }
+
+    /// Whether `p` may use operator surfaces: it came from localhost, the app named it an operator, or it meets
+    /// one of `operator_caps`.
     pub fn is_operator(self: &Self, p: &Principal) bool {
         if p.provider == "localhost" { return true }
         for id in self.operator_ids {
             if id == p.id { return true }
         }
+        for n in self.operator_needs {
+            if n.met_by(p) is Some(true) { return true }
+        }
         false
+    }
+}
+
+// The accepted grants of a request's capability JSON (`{"<name>": [{<fact>: <value>, ..}, ..], ..}`) packed for
+// `Caps` into `out`: strings as they are, numbers and booleans as their JSON text, nested values skipped.
+fn pack_caps(alloc: Allocator, text: []u8, accepted: [][]u8, out: &mut List(u8)) bool {
+    defer let doc = json.parse(alloc, text).ok() ?? return false
+    let root = doc.root()
+    for name in accepted {
+        let grants = root.get(name) ?? continue
+        var items = grants.items()
+        while items.next() is Some(grant) {
+            if not pack_grant(name, grant, out) { return false }
+        }
+    }
+    true
+}
+
+fn pack_grant(name: []u8, grant: json.JsonRef, out: &mut List(u8)) bool {
+    if not plain_field(name) { return true }
+    if out.extend_from_slice(name).is_err() { return false }
+    var members = grant.entries()
+    while members.next_bytes() is Some((key, v)) {
+        let value = fact_text(v) ?? continue
+        if not plain_field(key) or not plain_field(value) { continue }
+        let ok = out.push(UNIT_SEP).is_ok() and
+            out.extend_from_slice(key).is_ok() and
+            out.push(UNIT_SEP).is_ok() and
+            out.extend_from_slice(value).is_ok()
+        if not ok { return false }
+    }
+    out.push(RECORD_SEP).is_ok()
+}
+
+// Text without the packing's separators.
+fn plain_field(t: []u8) bool { index_of(t, RECORD_SEP) is None and index_of(t, UNIT_SEP) is None }
+
+// A grant fact's value as text: a string's bytes, a number's or boolean's JSON text; None for others.
+fn fact_text(v: json.JsonRef) ?[]u8 {
+    match v.kind() {
+        json.NodeKind.String => v.as_bytes(),
+        json.NodeKind.Number => v.as_number_text(),
+        json.NodeKind.True => Some("true"),
+        json.NodeKind.False => Some("false"),
+        _ => None,
     }
 }
 
@@ -201,24 +411,48 @@ pub const Identity = linear struct {
     pub const DISPOSABLE: bool = true
     fixed: ?Principal,
     session: ?Session,
+    // A tagged device's (or a user's) capability grants, packed for `Caps`.
+    caps: ?List(u8),
 
-    fn of(p: Principal) Identity { Identity { fixed: Some(p), session: None } }
+    fn of(p: Principal) Identity { Identity { fixed: Some(p), session: None, caps: None } }
 
     /// The principal, borrowed from this identity.
     pub fn principal(self: &Self) Principal {
+        let packed = match &self.caps {
+            Some(c) => c.as_slice(),
+            None => "",
+        }
+        let caps = Caps { list: &[], packed: packed }
         match &self.session {
             Some(s) => {
                 let u = s.user()
                 Principal { id: u.email, display: u.name, provider: "session", pic: u.pic }
             },
-            None => self.fixed ?? LOCALHOST,
+            None => match self.fixed {
+                Some(p) => {
+                    var with_caps = p
+                    if packed.len > 0 { with_caps.caps = caps }
+                    with_caps
+                },
+                // A tagged device: its id is its first grant's `"id"` fact, else that capability's name.
+                None => if packed.len == 0 { LOCALHOST } else { device(caps) },
+            },
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Identity { fixed: _, session } = self
+        let Identity { fixed: _, session, caps } = self
         if session is Some(s) { s.deinit() }
+        if caps is Some(c) { c.deinit() }
     }
+}
+
+// The principal of a tagged device known by its capabilities `caps` (at least one grant).
+fn device(caps: Caps) Principal {
+    var it = caps.grants()
+    let first = it.next() ?? return NOBODY
+    let id = first.attr("id") ?? first.name
+    Principal { id: id, display: Some(id), provider: "tailscale", caps: caps }
 }
 
 // The principal a library passes where its handler takes none (never shown to a handler).
@@ -231,18 +465,8 @@ fn bearer_token(v: ?[]u8) ?[]u8 {
     let h = v ?? return None
     if h.len <= 7 { return None }
     let scheme = h.slice(0, 7) ?? return None
-    if not ascii_eq_lower(scheme, "bearer ") { return None }
+    if not ascii.eq_ignore_case(scheme, "bearer ") { return None }
     h.slice(7, h.len)
-}
-
-fn ascii_eq_lower(a: []u8, lower: []u8) bool {
-    if a.len != lower.len { return false }
-    for i in 0usize..a.len {
-        let c = a[i]
-        let l = if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
-        if l != lower[i] { return false }
-    }
-    true
 }
 
 // The token equal to `token`, compared in constant time per entry; every entry is compared.
@@ -261,6 +485,7 @@ const FORWARDING_HEADERS: [][]u8 = &[
     "x-forwarded-host",
     "x-real-ip",
     "tailscale-user-login",
+    "tailscale-app-capabilities",
 ]
 
 // A request from a loopback peer to a loopback Host, with no forwarding header: made on this machine, not relayed.
@@ -289,7 +514,7 @@ fn is_loopback_host(host: ?[]u8) bool {
     } else {
         h.slice(0, index_of(h, b':') ?? h.len) ?? return false
     }
-    ascii_eq_lower(name, "localhost") or name == "127.0.0.1" or name == "[::1]"
+    ascii.eq_ignore_case(name, "localhost") or name == "127.0.0.1" or name == "[::1]"
 }
 
 fn index_of(s: []u8, b: u8) ?usize {
@@ -328,13 +553,62 @@ test "bearer tokens: scheme, constant-time match" {
 // ---- requirements ----------------------------------------------------------------------------------------------
 
 /// What a route requires of its principal (`web.require`): `web.AUTHENTICATED`, `web.OPERATOR`,
-/// `web.any_of(ids)`, `web.via(provider)`.  A requirement can also be a predicate `fn(p: &web.Principal) bool`.
+/// `web.any_of(ids)`, `web.via(provider)`, `web.cap(name)`.  A requirement can also be a predicate
+/// `fn(p: &web.Principal) bool`.
 pub const Need = struct {
     pub kind: NeedKind,
     /// `AnyOf`'s principal ids.
     pub ids: [][]u8 = &[],
-    /// `Via`'s provider.
+    /// `Via`'s provider; `Cap`'s capability.
     pub provider: []u8 = "",
+    /// `Cap`'s fact and the value it must have (`with`); no fact: any grant.
+    pub fact: []u8 = "",
+    pub value: []u8 = "",
+
+    /// This capability requirement, met only by a grant whose fact `fact` is `value`:
+    /// `web.cap("example.com/cap/fridgie").with("role", "admin")`.
+    pub fn with(self: Self, fact: []u8, value: []u8) Need {
+        var n = self
+        n.fact = fact
+        n.value = value
+        n
+    }
+
+    /// Whether `p` meets it, with `auth`'s operators.
+    pub fn met(self: &Self, auth: &Auth, p: &Principal) bool {
+        if self.kind == NeedKind.Operator { return auth.is_operator(p) }
+        self.met_by(p) ?? false
+    }
+
+    // Whether `p` meets it by itself; None for `Operator`, which asks the app's `Auth`.
+    fn met_by(self: &Self, p: &Principal) ?bool {
+        Some(
+            match self.kind {
+                NeedKind.Authenticated => true,
+                NeedKind.Operator => return None,
+                NeedKind.AnyOf => {
+                    for id in self.ids {
+                        if id == p.id { return Some(true) }
+                    }
+                    false
+                },
+                NeedKind.Via => p.provider == self.provider,
+                NeedKind.Cap => self.granted(&p.caps),
+            },
+        )
+    }
+
+    // `Cap`: some grant of the capability, with the fact when one is asked for.
+    fn granted(self: &Self, caps: &Caps) bool {
+        var it = caps.grants()
+        while it.next() is Some(g) {
+            if g.name == self.provider and
+                (self.fact.len == 0 or g.attr(self.fact) == Some(self.value)) {
+                return true
+            }
+        }
+        false
+    }
 }
 
 /// The kinds of `Need`.
@@ -347,6 +621,8 @@ pub const NeedKind = enum {
     AnyOf,
     /// A principal named by `Need.provider` (`"token"` for machine clients, `"session"` for people).
     Via,
+    /// A principal granted capability `Need.provider` (with fact `Need.fact` = `Need.value`, when set).
+    Cap,
 }
 
 /// `web.require(web.AUTHENTICATED, ..)`: any principal (what `web.secure` requires by default).
@@ -361,11 +637,19 @@ pub fn any_of(comptime ids: [][]u8) Need { Need { kind: NeedKind.AnyOf, ids: ids
 /// `web.require(web.via("token"), ..)`: a principal named by this provider.
 pub fn via(comptime provider: []u8) Need { Need { kind: NeedKind.Via, provider: provider } }
 
+/// `web.require(web.cap("example.com/cap/fridgie"), ..)`: a principal granted this capability (`Principal.caps`);
+/// `.with("role", "admin")` also wants that fact of the grant.
+pub fn cap(name: []u8) Need { Need { kind: NeedKind.Cap, provider: name } }
+
 // The route table's name for a requirement.
 fn need_label(comptime N: type, comptime need: N) []u8 {
     comptime if N != Need { return "check" }
     comptime if need.kind == NeedKind.AnyOf { return text.fmt("any_of({})", (joined(need.ids),)) }
     comptime if need.kind == NeedKind.Via { return text.fmt("via({})", (need.provider,)) }
+    comptime if need.kind == NeedKind.Cap and need.fact.len > 0 {
+        return text.fmt("cap({}, {}={})", (need.provider, need.fact, need.value))
+    }
+    comptime if need.kind == NeedKind.Cap { return text.fmt("cap({})", (need.provider,)) }
     comptime if need.kind == NeedKind.Operator { "operator" } else { "authenticated" }
 }
 
@@ -378,17 +662,7 @@ fn joined(comptime ids: [][]u8) []u8 {
 
 fn satisfies(comptime N: type, comptime need: N, auth: &Auth, p: &Principal) bool {
     comptime if N == Need {
-        match need.kind {
-            NeedKind.Authenticated => true,
-            NeedKind.Operator => auth.is_operator(p),
-            NeedKind.AnyOf => {
-                for id in need.ids {
-                    if id == p.id { return true }
-                }
-                false
-            },
-            NeedKind.Via => p.provider == need.provider,
-        }
+        need.met(auth, p)
     } else {
         need(p)
     }
@@ -657,7 +931,7 @@ pub fn delete(comptime H: type, comptime pattern: []u8, comptime handler: H) htt
 
 /// Every route of `routes` with what it requires, one per line: `GET /api/items  authenticated`.  `none` marks a
 /// route outside `web.secure` with no requirement.  For a review, a startup log, or a test that pins it.
-pub fn route_table(comptime R: type, comptime routes: R) []u8 { table(R, routes, "none") }
+pub fn route_table(comptime R: type, comptime routes: R) Str { Str.lit(table(R, routes, "none")) }
 
 // `outer` is the requirement around these routes; a default (`none`, the `secure` default) gives way to an inner
 // one, and requirements add up (`operator & any_of(..)`).

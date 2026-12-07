@@ -13,16 +13,17 @@ import web
 
 // The server state: the hub is its field of type `web.Push(A)`, where the routes find it.
 const App = struct {
-    pub push: web.Push([]u8),                    // the audience: the Tailscale login
+    pub auth: web.Auth,                          // who is asking (auth.md)
+    pub push: web.Push([]u8),                    // the audience: the principal's id
 
     pub fn deinit(self: Self) void {
-        let App { push } = self
+        let App { auth: _, push } = self
         push.deinit()
     }
 }
 
-// `audience_of`: who is asking, from the request alone (the page's `enable()` sends nothing else); None is 401.
-fn login(req: &http.Request) ?[]u8 { http.tailscale_login(req) }   // `tailscale serve`'s header, from loopback only
+// `audience_of`: the audience of the request's principal (none: 401); None is 403.  `(app: &App, who)` also works.
+fn audience(who: &web.Principal) ?[]u8 { Some(who.id) }
 
 fn hello(req: &http.Request, res: &mut http.Response) !void {
     res.text("hello")
@@ -31,7 +32,7 @@ fn hello(req: &http.Request, res: &mut http.Response) !void {
 
 const ROUTES = (
     http.get("/hello", hello),
-    web.Push([]u8).routes("/api/push", login),   // four routes, in place
+    web.Push([]u8).routes("/api/push", audience),   // four routes, in place
 )
 
 // Anywhere with the app: every device of `who`.

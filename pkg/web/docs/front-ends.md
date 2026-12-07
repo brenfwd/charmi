@@ -187,9 +187,9 @@ One mechanism ties these together (auth.md): `auth: web.Auth.chain(&[.Tailscale,
 in the server's state, `web.secure(ROUTES)` to deny by default, and handlers that take `who: &web.Principal`.  The
 pieces below are what the providers use.
 
-* **Tailscale (`web.tailscale_user`, `web.tailscale_login`).** Behind `tailscale serve`, `web.tailscale_user(req)`
-  returns `?web.TailscaleUser { login, name, pic }` from `Tailscale-User-Login`, `Tailscale-User-Name`, and
-  `Tailscale-User-Profile-Pic` only when `req.peer()` is a loopback address.
+* **Tailscale (`.Tailscale`).** Behind `tailscale serve`, the principal comes from `Tailscale-User-Login`,
+  `Tailscale-User-Name`, `Tailscale-User-Profile-Pic` and the app capability grants of
+  `Tailscale-App-Capabilities`, only when `req.peer()` is a loopback address and the Host is `*.ts.net`.
 * **Signed session cookies (`web.SessionCookie`, `web.User`, `web.Session`).** Stateless HMAC-SHA256 cookies
   (`std.crypto.mac` with constant-time `Tag.verify`, `base64.Alphabet.UrlNoPad`, key >= 32 bytes stored in
   `SecretBytes`) issuing `HttpOnly; SameSite=Lax` cookies (`secure = true` by default; pass `secure: false` in

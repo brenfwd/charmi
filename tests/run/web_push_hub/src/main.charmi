@@ -50,20 +50,27 @@ const Db = orm.Database(Schema, sqlite.Driver)
 // A state as an app's: linear, holding references (`env`); the nested routes are dispatched through it
 // (tests/run/web_push_state_refs.charmi adds a database behind a mutex).
 const App = linear struct {
+    pub auth: web.Auth,
     pub push: web.Push([]u8),
     pub env: &Env,
 
     pub fn deinit(self: Self) void {
-        let App { push, env: _ } = self
+        let App { auth: _, push, env: _ } = self
         push.deinit()
     }
 }
 
-// Who is asking: the login a proxy put in front of the app sets; "" or none is nobody.  (With the app's state
-// first, as an app that checks its own things here would write it; `fn login(req: &http.Request)` works too.)
-fn login(app: &App, req: &http.Request) ?[]u8 {
-    let who = req.header("x-login") ?? return None
-    if who.len == 0 { None } else { Some(who) }
+// The audience of the request's principal (a bearer token per person here): its id.  (With the app's state first,
+// as an app that checks its own things here would write it; `fn audience(who: &web.Principal)` works too.)
+fn audience(app: &App, who: &web.Principal) ?[]u8 { Some(who.id) }
+
+const TOKENS = [web.ApiToken { token: "ada", id: "ada" }, web.ApiToken { token: "bob", id: "bob" }]
+
+// `Authorization: Bearer <who>` ("" is no principal).
+fn bearer(who: []u8) StrBuf(64) {
+    var b = StrBuf(64).init()
+    _ = io.print(&mut b, "Bearer {}", who)
+    b
 }
 
 fn hello(req: &http.Request, res: &mut http.Response) !void {
@@ -71,7 +78,7 @@ fn hello(req: &http.Request, res: &mut http.Response) !void {
     Ok()
 }
 
-const ROUTES = (http.get("/hello", hello), web.Push([]u8).routes("/api/push", login))
+const ROUTES = (http.get("/hello", hello), web.Push([]u8).routes("/api/push", audience))
 
 fn url(addr: SocketAddr, path: []u8, u: &mut StrBuf(128)) []u8 {
     _ = io.print(u, "http://{}{}", addr, path)
@@ -81,9 +88,13 @@ fn url(addr: SocketAddr, path: []u8, u: &mut StrBuf(128)) []u8 {
 // The status of a request to the app as `who`, and whether the body names a key.
 fn call(env: &Env, addr: SocketAddr, method: []u8, path: []u8, who: []u8, body: []u8) (u16, bool) {
     var u = StrBuf(128).init()
+    let token = bearer(who)
     let fetch = http.Fetch {
         method: method,
-        headers: &[("x-login", who), ("content-type", "application/json")],
+        headers: &[
+            ("authorization", token.as_str().as_bytes()),
+            ("content-type", "application/json")
+        ],
         body: body,
         allow: http.Policy.loopback_only()
     }
@@ -102,7 +113,11 @@ fn with_field(env: &Env, addr: SocketAddr, path: []u8, name: []u8, value: []u8, 
     var u = StrBuf(128).init()
     let fetch = http.Fetch {
         method: "POST",
-        headers: &[("x-login", "ada"), ("content-type", "application/json"), (name, value)],
+        headers: &[
+            ("authorization", "Bearer ada"),
+            ("content-type", "application/json"),
+            (name, value)
+        ],
         body: body,
         allow: http.Policy.loopback_only()
     }
@@ -120,9 +135,10 @@ fn with_field(env: &Env, addr: SocketAddr, path: []u8, name: []u8, value: []u8, 
 fn status(env: &Env, addr: SocketAddr, who: []u8, body: []u8) StrBuf(64) {
     var u = StrBuf(128).init()
     var out = StrBuf(64).init()
+    let token = bearer(who)
     let fetch = http.Fetch {
         method: "POST",
-        headers: &[("x-login", who)],
+        headers: &[("authorization", token.as_str().as_bytes())],
         body: body,
         allow: http.Policy.loopback_only()
     }
@@ -239,7 +255,7 @@ fn steps(env: &Env, svc: &web.PushTestService, w: Stdout) !void {
         },
     }
     db.close()
-    var app = App { push: push, env: env }
+    var app = App { auth: web.Auth.chain(&[.Bearer]).tokens(&TOKENS), push: push, env: env }
     defer app.deinit()
     var stops = Channel(Signal).init(env.allocator(), 1)?
     defer stops.deinit()

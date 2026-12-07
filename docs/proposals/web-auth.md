@@ -98,6 +98,27 @@ today; it would start at rung 1 below.)
 ## Not in this slice
 
 - mTLS: std.http's server does not expose a TLS peer certificate yet; `Provider` gets a `.ClientCert` arm when it does.
-- std.rpc: rpc methods have their own peer roles (`std.rpc` `Peer(Roles)`); rpc mounted under `web.secure` is
-  gated by it, but the principal is not yet passed into rpc method handlers.
+- std.rpc: rpc runs over its own transport (TLS/Noise, `std.rpc.transport`), not std.http, so there is no HTTP
+  request for `web.Auth` to identify; its handlers already take the peer's proof (`auth: Auth(Roles, level)`).  A
+  principal in rpc handlers needs rpc over HTTP first (its own slice).
 - `/statusz` itself (its own lane) uses `web.require(web.OPERATOR, ..)`.
+
+## web-auth-2: capability grants, the principal in push routes, `web.testing`
+
+- **Capability grants (devices without a login).**  `tailscale serve --accept-app-caps=<cap>,..` (Tailscale v1.92+)
+  forwards the caller's app capabilities as JSON in `Tailscale-App-Capabilities`, RFC 2047-encoded when not ASCII
+  (`=?utf-8?q?{"example.com/cap/monitoring":[{"role":"=F0=9F=90=BF=EF=B8=8F"}]}?=`), for users and tagged devices
+  alike; tagged devices get no `Tailscale-User-*` headers and serve sends no node name
+  (https://tailscale.com/kb/1312/serve).  The grant is an ACL `grants` entry with an `app` map from the capability
+  name to a list of JSON objects (https://tailscale.com/kb/1537/grants-app-capabilities).  `Auth.caps(&[names])`
+  names what the app reads (the same list as the flag); a request with no login and an accepted capability is a
+  principal whose id is the grant's `"id"` fact, else the capability name.  Trusted under the login headers' rule.
+- **Generic in the principal.**  `Principal.caps: web.Caps` (a list from any provider or a test, or the packed
+  grants of a request), `web.cap(name).with(fact, value)` as a `Need`, and `Auth.operator_caps(&[needs])` for the
+  operator role.  Shape chosen over a predicate per app: the route table prints it (`cap(name, role=admin)`).
+- **`web.Push(A).routes(prefix, audience_of)`** takes `audience_of(who: &web.Principal)` (or `(app, who)`): the
+  routes identify the request themselves (401), as principal routes do, and None is 403.  `web.tailscale_login`
+  and `web.tailscale_user` are gone (the provider is the one way to read the headers).
+- **`web.testing.serve(&env, &app, ROUTES, steps)`** (and `serve_with(.., opts, ..)`): the routes on 127.0.0.1 and a
+  raw HTTP/1.1 client; replies are free values a test's steps can return.
+- `web.route_table` returns `Str` (std's UTF-8 view; the table is checked UTF-8 at compile time).
