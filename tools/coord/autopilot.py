@@ -12,6 +12,10 @@ Run every 10 minutes by the user timer `charmi-autopilot.timer` (tools/coord/sys
 3. phaseb: after a new seed (or a moved branch tip), each unmerged `origin/*-phaseb*` branch: trial no-ff merge on the
    trunk in a scratch worktree, bootstrap + `./ci.sh --smoke`; green -> queued; conflict or red -> skipped and logged.
 
+The one installer after a landing (the queue runner only kicks this service): one pass at a time (autopilot.lock; a
+second kick finds BUSY) and one -O2 build at a time around the charmi-o2 checkout (publish_o2.sh's flock), which
+reuses the wave head's prebuild.
+
 Single writer: the autopilot NEVER pushes the trunk.  A seed or phase-B lane is a branch (new branch pushes only,
 never a force) plus `./x queue add --priority`; the queue runner is the only trunk writer (its push lock, its gate,
 its master-ci revert).  The decisions are pure functions (tests/unit/test_autopilot.py); the I/O goes through `Env`.
@@ -74,25 +78,18 @@ def should_install(trunk_sha: str, installed_sha: str, changed: list[str]) -> st
 
 
 def should_seed(green_sha: str, seed_base: str, trunk_sha: str, *, descends: bool, phaseb_waiting: bool, trigger: bool,
-                attempted: list[str], seed_queued: bool, moved_under_seed_paths: bool) -> str:
-    """"" when no seed is cut now, else why.  `descends`: green_sha is a strict descendant of the seed's base;
-    `moved_under_seed_paths`: charmc/ or std/ changed between green_sha and the trunk tip (the gate would refuse)."""
+                attempted: list[str], seed_queued: bool) -> str:
+    """"" when no seed is cut now, else why.  `descends`: green_sha is a strict descendant of the seed's base.  The seed
+    is cut from green_sha itself, an ancestor of the trunk: charmc/ or std/ moving after it does not hold the cut back
+    (with master-ci slower than the waves they always moved, and no seed was ever cut: 2026-12-07); its branch is
+    queued like any lane and merged onto the trunk."""
     if not green_sha or green_sha == seed_base or not descends:
         return ""
     if seed_queued or green_sha in attempted:
         return ""
     if not (phaseb_waiting or trigger):
         return ""
-    if moved_under_seed_paths:
-        return ""
     return "manual trigger" if trigger else "phase-B branch waiting"
-
-
-def seed_skip_reason(green_sha: str, seed_base: str, *, descends: bool, moved_under_seed_paths: bool) -> str:
-    """Why a wanted seed cannot be cut yet (logged once), "" when it can."""
-    if green_sha and green_sha != seed_base and descends and moved_under_seed_paths:
-        return f"charmc/std moved after green {green_sha[:9]}; waiting for master-ci on a newer commit"
-    return ""
 
 
 def superseded(name: str, branches: dict[str, str], unmerged: Callable[[str], bool]) -> bool:
@@ -333,18 +330,13 @@ def seed_pass(env: Env, state: dict) -> None:
     base = seed_base(env)
     trunk_sha = env.rev(ORIGIN_TRUNK)
     descends = bool(base) and sha != base and env.is_ancestor(base, sha)
-    moved = bool(trunk_sha) and bool(env.git("diff", "--name-only", sha, trunk_sha, "--", *SEED_PATHS).out.strip())
     trigger = os.path.exists(env.trigger_file)
     waiting = any(unmerged(env, n) for n in phaseb_branches(env))
     queued_branch = state.get("seed_branch", "")
     seed_queued = bool(queued_branch) and bool(env.rev(f"origin/{queued_branch}")) and unmerged(env, queued_branch)
     why = should_seed(sha, base, trunk_sha, descends=descends, phaseb_waiting=waiting, trigger=trigger,
-                      attempted=state.setdefault("seed_attempted", []), seed_queued=seed_queued, moved_under_seed_paths=moved)
+                      attempted=state.setdefault("seed_attempted", []), seed_queued=seed_queued)
     if not why:
-        wait = seed_skip_reason(sha, base, descends=descends, moved_under_seed_paths=moved) if (waiting or trigger) else ""
-        if wait and state.get("seed_wait_logged") != sha:
-            state["seed_wait_logged"] = sha
-            env.log("SKIPPED", "seed: " + wait)
         return
     if env.dry:
         return env.log("DRY", f"would cut a seed on {sha[:9]} ({why})")
@@ -473,9 +465,26 @@ def status(env: Env) -> int:
     return 0
 
 
+def install_wrapper(bin_dir: str, name: str, target: str) -> None:
+    """`bin_dir/name`: a two-line wrapper that execs `target` (a tool of the main checkout), never a copy of it:
+    ~/.local/bin/charmi-master-ci was a Dec 6 copy that outlived the code it ran."""
+    path = os.path.join(bin_dir, name)
+    os.makedirs(bin_dir, exist_ok=True)
+    if os.path.islink(path):
+        os.unlink(path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f'#!/bin/sh\nexec sh "{target}" "$@"\n')
+    os.chmod(path, 0o755)
+
+
+def install_wrappers() -> None:
+    install_wrapper(os.path.join(HOME, ".local", "bin"), "charmi-master-ci", os.path.join(MAIN_CHECKOUT, "tools", "master_ci.sh"))
+
+
 def systemctl_units(enable: bool) -> int:
     unit_dir = os.path.join(HOME, ".config", "systemd", "user")
     if enable:
+        install_wrappers()
         os.makedirs(unit_dir, exist_ok=True)
         for u in UNITS:
             shutil.copy2(os.path.join(HERE, "systemd", u), os.path.join(unit_dir, u))

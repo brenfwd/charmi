@@ -34,7 +34,11 @@ description: >-
    Never `jj workspace forget` + `rm` by hand (unsnapshotted edits vanish with no op-log trace): remove a workspace
    with `python3 tools/vcs.py -C <main> workspace-remove NAME` (snapshots, refuses unpushed work).  Before
    `jj rebase -s X`, check `jj log -r 'X:: & working_copies()'`.
-8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"` (it prints the lane's path).  A **fast** lane (nothing
+8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"` (it prints the lane's path).  `add` is the check: it
+   refuses synchronously (exit 1, with the reason) when the lane merged onto the trunk has a source conflict or fails
+   preflight (lint, ratchet, fmt) or regen drift (`--no-lint` skips), or when GATE_TESTS fail at its tip (`--no-test`
+   skips; a pass is recorded per tip and tests).  The wave then only merges, runs preflight and regen, and pushes.
+   The paths below are the legacy classes.  A **fast** lane (nothing
    charmc compiles: not charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml or a std module charmc imports) is
    merged onto the trunk with its fmt/regen drift, runs preflight and GATE_TESTS, and lands alone in minutes;
    master-ci then runs on the trunk and reverts it if it turns RED.  An **optimistic** lane (its charmc change is

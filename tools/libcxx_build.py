@@ -8,7 +8,7 @@ static charmc (LLVM, clang and lld are C++; decision dlopen, step 3) and of any 
 The sources are the runtimes of the pinned llvm-project commit of tools/llvm_libc_build.py (``LLVM_COMMIT``;
 a sparse fetch of ``RUNTIME_SRC_DIRS`` into the LLVM-libc cache's ``src/runtimes-<commit>``), built by the
 runtimes cmake (``OPTIONS``) with the system clang, cmake and ninja (pyproject.toml's `libcbuild` group, so
-run it with `uv run`), clang's own headers and LLVM-libc's: no system header, no glibc, no libstdc++.  The
+run it with `uv run`), clang's own headers and LLVM-libc's: no system header.  The
 cache entry (in the LLVM-libc cache, as aws-lc's) is::
 
     libcxx-<commit12>-<arch>[-lto]-<recipe hash>/
@@ -52,7 +52,7 @@ LTO_FLAG = "-flto=full"
 # charmc's `--static` link check refuses (libc++abi's exception globals).
 TLS_MODEL_FLAG = "-ftls-model=initial-exec"
 # The runtimes cmake -D options in order (a recipe input): static only, over LLVM-libc and its pthreads,
-# libc++abi and libunwind from this build, compiler-rt instead of libgcc, no locale-dependent or
+# libc++abi and libunwind from this build, compiler-rt's builtins, no locale-dependent or
 # OS-database parts LLVM-libc does not provide.
 OPTIONS = (
     ("CMAKE_BUILD_TYPE", "Release"),

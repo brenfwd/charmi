@@ -64,13 +64,6 @@ class WavePickTest(unittest.TestCase):
 
 
 
-class SpotCapTest(unittest.TestCase):
-    def test_a_timed_out_run_without_failures_is_capped_a_failing_one_is_not(self):
-        self.assertTrue(qr.spot_timed_out("x test a: no result in 600 s; still running: ..."))
-        self.assertFalse(qr.spot_timed_out("FAIL: test_x (m.C.test_x)\nx test a: no result in 600 s"))
-        self.assertFalse(qr.spot_timed_out("FAILED (failures=1)"))
-
-
 class ResolverTest(QueueDirTest):
     def entry(self, name, **data):
         path = os.path.join(qr.state("pending"), f"0001-{name}.json")
@@ -111,11 +104,24 @@ class ResolverTest(QueueDirTest):
         self.assertFalse(qr.append_bug({"id": "x"}))
         self.assertEqual(self.bug_ids(), ["x"])
 
+    def test_the_bug_queue_does_not_re_append_an_open_bug_of_the_same_kind_and_lane(self):
+        self.assertTrue(qr.append_bug({"id": "w1", "area": "queue: wave merge conflict", "lanes": ["a", "b"]}))
+        self.assertFalse(qr.append_bug({"id": "w2", "area": "queue: wave merge conflict", "lanes": ["b", "a"]}))
+        self.assertTrue(qr.append_bug({"id": "w3", "area": "queue: wave merge conflict", "lanes": ["c"]}))
+        self.assertTrue(qr.append_bug({"id": "t1", "area": "trunk", "lane": "a", "stages": "corpus"}))
+        self.assertFalse(qr.append_bug({"id": "t2", "area": "trunk", "lane": "a", "stages": "corpus"}))
+        self.assertTrue(qr.append_bug({"id": "t3", "area": "trunk", "lane": "a", "stages": "perf"}))
+        with open(os.path.join(os.path.dirname(self.bugs), "bugs-dispatched.txt"), "w", encoding="utf-8") as f:
+            f.write("w1\n")  # the fixer for w1 was started: the bug is no longer open
+        self.assertTrue(qr.append_bug({"id": "w4", "area": "queue: wave merge conflict", "lanes": ["a", "b"]}))
+        self.assertEqual(self.bug_ids(), ["w1", "w3", "t1", "t3", "w4"])
+
     def test_the_bug_queue_path_never_is_the_live_file_in_a_test(self):
         with mock.patch.object(qr, "BUGS_JSONL", ""):
             self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
-            with mock.patch.dict(os.environ, {"CHARMI_COORD_DIR": self.top}):
-                self.assertEqual(qr.bugs_path(), os.path.join(self.top, "bugs.jsonl"))
+            with mock.patch.dict(os.environ), mock.patch.dict(sys.modules):
+                sys.modules.pop("unittest")  # a subprocess of a test has the env only
+                self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
             with mock.patch.dict(os.environ):
                 os.environ.pop("CHARMI_QUEUE_DIR")
                 with self.assertRaises(RuntimeError):
@@ -127,34 +133,158 @@ class TrunkFixerTest(QueueDirTest):
         steps = SimpleNamespace(master_ci_dir=self.top)
         culprit = SimpleNamespace(lane="ergo-ops")
         with mock.patch.object(fast_lane, "landed_by_merge", lambda _w, _m: culprit), \
+             mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True), \
              mock.patch.object(fast_lane, "revert_culprit", lambda *_: True):
             fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
             fast_lane.act_on_verdict("wt", steps, ["abc123def456", "RED", "corpus", "culprit", "fee1dead0000"])
-        self.assertEqual(self.bug_ids(), ["trunk-red-abc123def"])
+        self.assertEqual(self.bug_ids(), ["mci-red-corpus-ergo-ops"])
         with open(self.bugs, encoding="utf-8") as f:
             self.assertEqual(json.loads(f.read())["lane"], "ergo-ops")
+        with mock.patch.object(fast_lane, "landed_by_merge", lambda _w, _m: culprit), \
+             mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True), \
+             mock.patch.object(fast_lane, "revert_culprit", lambda *_: True):
+            fast_lane.act_on_verdict("wt", steps, ["bbb123def456", "RED", "corpus", "culprit", "fee1dead0000"])
+        self.assertEqual(self.bug_ids(), ["mci-red-corpus-ergo-ops"])  # the same open red on another master (id and bug_key)
+
+    def test_a_sha_that_is_not_a_commit_dispatches_no_fixer(self):
+        self.assertEqual(fast_lane.dispatch_trunk_fixer(os.path.dirname(__file__), "1281dafc0" + "0" * 31, "bootstrap", "", ""), "")
+        self.assertFalse(os.path.exists(self.bugs))
+
+
+    def test_a_culprit_lane_red_on_two_masters_is_one_bug_and_no_lane_keys_by_sha(self):
+        with mock.patch.object(fast_lane, "landed_by_merge", lambda _w, _m: SimpleNamespace(lane="ergo-ops")), \
+             mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True):
+            self.assertEqual(fast_lane.dispatch_trunk_fixer("wt", "a" * 40, "std corpus", "f" * 40, ""), "mci-red-std-ergo-ops")
+            self.assertEqual(fast_lane.dispatch_trunk_fixer("wt", "b" * 40, "std", "f" * 40, ""), "")
+        with mock.patch.object(fast_lane, "is_commit", lambda _w, _s: True):
+            self.assertEqual(fast_lane.dispatch_trunk_fixer("wt", "c" * 40, "std", "", ""), "trunk-red-ccccccccc")
+        self.assertEqual(self.bug_ids(), ["mci-red-std-ergo-ops", "trunk-red-ccccccccc"])
+
+    def test_a_t2_red_files_one_bug_per_stage_once(self):
+        steps = SimpleNamespace(master_ci_dir=self.top)
+        self.assertTrue(fast_lane.log_t2_verdict("wt", steps, ["a" * 40, "RED", "fmt", "lsp"]))
+        fast_lane.log_t2_verdict("wt", steps, ["b" * 40, "RED", "lsp"])
+        fast_lane.log_t2_verdict("wt", steps, ["c" * 40, "GREEN"])
+        self.assertEqual(self.bug_ids(), ["t2-red-fmt", "t2-red-lsp"])
+
+
+class PrebuildO2Test(QueueDirTest):
+    def test_the_wave_head_is_built_by_sha(self):
+        with tempfile.TemporaryDirectory() as top:
+            subprocess.run(["git", "init", "-q", top], check=True)
+            subprocess.run(["git", "-C", top, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                            "--allow-empty", "-m", "x"], check=True)
+            script = os.path.join(top, "publish.sh")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write(f'echo "$1" > {top}/built\n')
+            qr.prebuild_o2(top, os.path.join(top, "logs"), script)
+            built = os.path.join(top, "built")
+            for _ in range(100):  # the build is never waited for: wait for its mark here, bounded
+                if os.path.exists(built) and os.path.getsize(built):
+                    break
+                time.sleep(0.05)
+            with open(built, encoding="utf-8") as f:
+                self.assertEqual(f.read().strip(), qr.rev(top, "HEAD"))
+
+
+class MergedPrecheckTest(QueueDirTest):
+    """`./x queue add` refuses a lane whose merge onto the trunk conflicts or fails preflight or regen, or whose own
+    tests are red: the check's message, else "" (the wave runs none of these)."""
+
+    def setUp(self):
+        super().setUp()
+        top = os.path.realpath(self.top)
+        self.repo, origin = os.path.join(top, "repo"), os.path.join(top, "origin.git")
+        subprocess.run(["git", "init", "-q", "--bare", origin], check=True)
+        subprocess.run(["git", "clone", "-q", origin, self.repo], check=True, capture_output=True)
+        self.tree = os.path.join(top, "lint")
+        os.makedirs(os.path.join(self.repo, "tools", "coord"))
+        self.write("x", '#!/bin/sh\nif [ "$1" = preflight ] && [ -e too-long ]; then echo "ratchet: FAIL"; exit 1; fi\n'
+                        'if [ "$1" = test ] && [ -e bad-test ]; then echo "FAIL: bad"; exit 1; fi\n', 0o755)
+        self.write("tools/coord/regen.sh", "[ -e stale ] && echo changed > editors_snapshot\nexit 0\n")
+        self.write("f.txt", "base\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "trunk")
+        self.git("push", "-q", "origin", f"HEAD:{qr.TRUNK}")
+        self.git("fetch", "-q", "origin")
+
+    def git(self, *a):
+        subprocess.run(["git", "-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+
+    def write(self, name, text, mode=0o644):
+        with open(os.path.join(self.repo, name), "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(os.path.join(self.repo, name), mode)
+
+    def lane(self, name, **files):
+        self.git("checkout", "-qb", name, f"origin/{qr.TRUNK}")
+        for path, text in files.items():
+            self.write(path, text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", name)
+        return qr.rev(self.repo, "HEAD")
+
+    def test_green_and_red_merges(self):
+        good = self.lane("good", fine="")
+        self.assertEqual(qr.merged_precheck(self.repo, good, self.tree), "")
+        self.assertIn("ratchet: FAIL", qr.merged_precheck(self.repo, self.lane("bad", **{"too-long": ""}), self.tree))
+        self.assertEqual(qr.merged_precheck(self.repo, good, self.tree), "")  # the kept worktree starts clean again
+
+    def test_a_source_conflict_is_refused_naming_the_file(self):
+        lane = self.lane("c", **{"f.txt": "lane\n"})  # forked from the trunk as it is
+        self.git("checkout", "-q", "-B", "advance", f"origin/{qr.TRUNK}")
+        self.write("f.txt", "trunk\n")
+        self.git("commit", "-qam", "t2")
+        self.git("push", "-q", "origin", f"HEAD:{qr.TRUNK}")
+        self.git("fetch", "-q", "origin")
+        self.assertIn("source conflict in f.txt", qr.merged_precheck(self.repo, lane, self.tree))
+
+    def test_regen_drift_is_refused(self):
+        drift = self.lane("d", stale="")
+        self.write("editors_snapshot", "")
+        with mock.patch.object(qr, "GENERATED_OUTPUTS", ("editors_snapshot",)):
+            self.assertIn("regen drift", qr.merged_precheck(self.repo, drift, self.tree))
+
+    def test_a_lane_whose_tests_are_red_is_refused_a_pass_is_recorded_a_timeout_is_red(self):
+        good, bad = self.lane("good", fine=""), self.lane("bad", **{"bad-test": ""})
+        self.assertIn("FAIL: bad", qr.run_lane_tests(self.repo, bad, "tests.unit.test_a", self.tree))
+        self.assertEqual(qr.run_lane_tests(self.repo, good, "tests.unit.test_a", self.tree), "")
+        self.write("x", "#!/bin/sh\nexit 1\n", 0o755)  # a second add of the same tip and tests runs nothing
+        self.assertEqual(qr.run_lane_tests(self.repo, good, "tests.unit.test_a", self.tree), "")
+        self.assertEqual(qr.run_lane_tests(self.repo, bad, "", self.tree), "")  # no tests named, none run
+        with mock.patch.object(qr, "TEST_TIMEOUT", 0.01):
+            self.write("x", "#!/bin/sh\nsleep 5\n", 0o755)
+            self.git("commit", "-qam", "slow")
+            slow = qr.rev(self.repo, "HEAD")
+            self.assertIn("timed out", qr.run_lane_tests(self.repo, slow, "tests.unit.test_a", self.tree))
 
 
 class TtfcTest(QueueDirTest):
     def test_the_median_of_the_newest_ten(self):
-        lines = [f"2026-12-07T00:00:00Z TTFC l{i} {i * 60}" for i in range(1, 13)] + ["x TTFC bad"]
+        lines = [f"2026-12-07T12:00:00Z TTFC l{i} {i * 60}" for i in range(1, 13)] + ["x TTFC bad"]
         self.assertEqual(qr.ttfc_median(lines), (450, 10))
+        # a lane added before the waves (12:00 less 9 h) is not counted
+        self.assertEqual(qr.ttfc_median(lines + ["2026-12-07T12:00:00Z TTFC old 32400"]), (450, 10))
         self.assertIsNone(qr.ttfc_median(["nothing"]))
 
     def test_a_landed_lane_is_timed_once_when_the_installed_compiler_contains_it(self):
         path = os.path.join(qr.state("landed"), "0001-a.json")
-        qr.write_entry(path, {"lane": "a", "added": "2026-12-07T00:00:00Z", "merge": "m" * 40})
-        added = qr.iso_seconds("2026-12-07T00:00:00Z")
+        qr.write_entry(path, {"lane": "a", "added": "2026-12-07T05:00:00Z", "merge": "m" * 40})
+        added = qr.iso_seconds("2026-12-07T05:00:00Z")
         ancestor = SimpleNamespace(returncode=0)
         log = os.path.join(self.top, "autopilot.log")
         with open(log, "w", encoding="utf-8") as f:
-            f.write("2026-12-07T00:01:00Z INSTALLED iiiiiiiii (trunk moved), smoke ok\n")
+            f.write("2026-12-07T05:01:00Z INSTALLED iiiiiiiii (trunk moved), smoke ok\n")
         with mock.patch.object(qr, "installed_sha", lambda: "i" * 40), \
              mock.patch.object(qr, "AUTOPILOT_LOG", log), \
              mock.patch.object(qr, "git", lambda *_: ancestor):
             os.utime(path, (added + 100, added + 100))
             self.assertEqual(qr.ttfc_pass("wt", at=added + 125), [("a", 60)])  # timed to the install's log line
             self.assertEqual(qr.ttfc_pass("wt", at=added + 130), [])
+            old = os.path.join(qr.state("landed"), "0000-old.json")  # queued before the waves: no backfill
+            qr.write_entry(old, {"lane": "old", "added": "2026-12-07T01:00:00Z", "merge": "m" * 40})
+            os.utime(old, (added + 100, added + 100))
+            self.assertEqual(qr.ttfc_pass("wt", at=added + 131), [])
 
 
     def test_a_wave_entry_without_a_merge_is_timed_by_its_landing_commit(self):

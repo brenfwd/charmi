@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import threading
 import time
 
@@ -45,6 +46,10 @@ PRECHECK_BUSY = threading.Lock()  # the same for a precheck
 
 def git(worktree: str, *argv: str):
     return qr.git(worktree, *argv)
+
+
+def is_commit(worktree: str, sha: str) -> bool:
+    return git(worktree, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
 
 def is_ancestor(worktree: str, commit: str, of: str) -> bool:
@@ -341,9 +346,25 @@ def check_master_ci(worktree: str, steps) -> None:
 
 
 def log_t2_verdict(worktree: str, steps, words: list[str]) -> bool:
-    """T2's verdict (`<sha> GREEN|RED|INFRA <stages>`) is logged only: no revert, no trunk-red change."""
+    """T2's verdict (`<sha> GREEN|RED|INFRA <stages>`) is logged; a RED files one bug queue entry per failing stage
+    (`t2-red-<stage>`, once: the dispatcher's fixer owns the stage until it is green).  No revert, no trunk-red change."""
     qr.log(f"TRUNK T2 {words[1]} {words[0][:9]} {' '.join(words[2:])}".rstrip())
+    if words[1] == "RED":
+        for stage in words[2:]:
+            dispatch_t2_fixer(words[0], stage)
     return True
+
+
+def dispatch_t2_fixer(sha: str, stage: str) -> str:
+    """One bug queue entry for a T2 stage master-ci found red; its id, "" when the stage has one already."""
+    bug = f"t2-red-{re.sub(r'[^A-Za-z0-9_.-]+', '-', stage)}"
+    if not qr.append_bug({"id": bug, "area": "trunk: master-ci T2 RED", "severity": "red-trunk", "stages": stage,
+                          "summary": f"master-ci T2 stage {stage} RED at {sha[:9]}. Fix forward on {qr.ORIGIN_TRUNK} "
+                                     "and `./x queue add --priority` the fix (logs: ./x why master-ci).",
+                          "repro": f"./ci.sh --only={stage}; ./x why master-ci"}):
+        return ""
+    qr.log(f"FIXER dispatched for T2 {stage} red at {sha[:9]} (bug queue {bug})")
+    return bug
 
 
 def act_on_verdict(worktree: str, steps, words: list[str]) -> bool:
@@ -373,11 +394,16 @@ def dispatch_trunk_fixer(worktree: str, sha: str, stages: str, culprit: str, who
     """A master-ci RED is fixed forward: one bug queue entry per red trunk commit names the stages and the lane
     whose merge master-ci's bisect blamed, and the bug dispatcher starts its fixer.  Landings go on meanwhile.
     The entry's id, "" when it was there already."""
+    if not is_commit(worktree, sha):
+        qr.log(f"FIXER not dispatched: {sha[:9]} is not a commit of {worktree}")
+        return ""
     entry = landed_by_merge(worktree, culprit) if culprit else None
     lane = entry.lane if entry else ""
-    bug = f"trunk-red-{sha[:9]}"
+    # one entry per (stage, lane): a culprit lane red in one stage on several masters is one bug
+    stage = stages.split()[0] if stages.split() else "unknown"
+    bug = f"mci-red-{re.sub(r'[^A-Za-z0-9_.-]+', '-', stage)}-{lane}" if lane else f"trunk-red-{sha[:9]}"
     blame = f"culprit merge {culprit[:9]} ({lane or who or 'not a lane'})" if culprit else "no culprit named"
-    if not qr.append_bug({"id": bug, "area": "trunk: master-ci RED", "severity": "red-trunk", "lane": lane,
+    if not qr.append_bug({"id": bug, "area": "trunk: master-ci RED", "severity": "red-trunk", "lane": lane, "stages": stages,
                           "summary": f"master-ci RED at {sha[:9]}: {stages}; {blame}. Fix forward on {qr.ORIGIN_TRUNK} "
                                      "and `./x queue add --priority` the fix (logs: ./x why master-ci).",
                           "repro": f"./x why master-ci; git show {culprit or sha}"}):

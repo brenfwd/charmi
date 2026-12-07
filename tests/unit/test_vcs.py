@@ -286,6 +286,24 @@ class Cases:
         write(other, "o.txt", "o\n")
         self.assertFalse(vcs.fast_forward(vcs.commit("diverge", cwd=other), self.main))  # not a fast-forward
 
+    def test_fast_forward_takes_a_detached_checkout_onto_the_branch(self) -> None:
+        # 2026-12-07: a detached main checkout made `./x queue restart` refuse; clean, it is taken onto the trunk
+        other = os.path.join(self.tmp, "pusher")
+        self.sh(self.tmp, "git", "clone", "-q", self.remote, other)
+        write(other, "new.txt", "n\n")
+        self.sh(other, "git", "add", "-A")
+        self.sh(other, "git", "commit", "-qm", "new")
+        self.sh(other, "git", "push", "-q", "origin", f"HEAD:{self.trunk}")
+        self.sh(self.main, "git", "fetch", "-q", "origin")
+        self.sh(self.main, "git", "checkout", "-q", "--detach")
+        if self.MODE == "jj":
+            self.sh(self.main, "jj", "bookmark", "delete", self.trunk)
+        self.assertEqual(vcs.branch(self.main), "")
+        self.assertTrue(vcs.fast_forward(f"origin/{self.trunk}", self.main, self.trunk))
+        self.assertEqual(vcs.branch(self.main), self.trunk)
+        self.assertEqual(vcs.rev(self.trunk, self.main), vcs.rev(f"origin/{self.trunk}", self.main))
+        self.assertTrue(os.path.exists(os.path.join(self.main, "new.txt")))
+
     def test_branch_delete(self) -> None:
         path = self.lane()
         vcs.worktree_remove(path, self.main)
@@ -347,6 +365,35 @@ class Cases:
         vcs.workspace_remove("lane", self.main)
         self.assertFalse(os.path.exists(path))
         self.assertEqual(vcs.show("lane", "new.txt", self.main), "work\n")  # kept on the branch
+
+    def test_workspace_add_records_an_owner_and_refuses_a_second_live_one(self) -> None:
+        path = os.path.join(self.tmp, "owned")
+        self.assertEqual(vcs.workspace_add(path, "owned", self.trunk, "agent-a", self.main), "agent-a")
+        self.assertTrue(os.path.isdir(path))
+        self.assertEqual(vcs.workspace_owner(path, self.main), "agent-a")
+        vcs.workspace_add(path, "owned", self.trunk, "agent-a", self.main)  # the owner again: idempotent
+        with self.assertRaises(vcs.VcsError) as cm:
+            vcs.workspace_add(path, "owned", self.trunk, "agent-b", self.main)
+        self.assertIn("agent-a", str(cm.exception))
+
+    def test_workspace_remove_clears_the_owner(self) -> None:
+        path = os.path.join(self.tmp, "owned")
+        vcs.workspace_add(path, "owned", self.trunk, "agent-a", self.main)
+        vcs.workspace_remove("owned", self.main, force=True)
+        self.assertEqual(vcs.workspace_owner(path, self.main), "")
+        vcs.workspace_add(path, "owned", self.trunk, "agent-b", self.main)
+        self.assertEqual(vcs.workspace_owner(path, self.main), "agent-b")
+
+    def test_a_dead_pid_owner_does_not_block(self) -> None:
+        path = os.path.join(self.tmp, "owned")
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        vcs.workspace_add(path, "owned", self.trunk, str(gone.pid), self.main)
+        vcs.workspace_remove("owned", self.main, force=True)
+        with vcs._owners(self.main) as table:
+            table[os.path.realpath(path)] = str(gone.pid)  # a crashed owner left its claim
+        self.assertEqual(vcs.workspace_owner(path, self.main), "")
+        self.assertEqual(vcs.workspace_add(path, "owned", self.trunk, "agent-b", self.main), "agent-b")
 
 
 class GitTests(Cases, unittest.TestCase):

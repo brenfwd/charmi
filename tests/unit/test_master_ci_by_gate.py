@@ -10,16 +10,15 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PLAN_PY = os.path.join(ROOT, "tools", "coord", "master_ci_plan.py")
 SCRIPT = os.path.join(ROOT, "tools", "master_ci.sh")
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com"}
 
-
-def today() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
 class ByGateTest(unittest.TestCase):
@@ -57,9 +56,12 @@ class ByGateTest(unittest.TestCase):
         with open(os.path.join(self.queue, "gated", tree), "w", encoding="utf-8") as f:
             f.write(f"{self.sha} gate 2026-11-21T04:49:40Z (./x why queue)\nVERIFY full=0 bootstrap=0 1300 s\n")
 
-    def full_run_on(self, day):
-        with open(os.path.join(self.out, "full.day"), "w", encoding="utf-8") as f:
-            f.write(day + "\n")
+    def full_run_ago(self, sha, seconds):
+        path = os.path.join(self.out, "full.stamp")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(sha + "\n")
+        t = time.time() - seconds
+        os.utime(path, (t, t))
 
     def master_ci(self, *args):
         env = {**os.environ, **GIT_ENV, "HOME": self.home, "CHARMI_QUEUE_DIR": self.queue,
@@ -73,7 +75,7 @@ class ByGateTest(unittest.TestCase):
 
     def test_a_gated_master_is_green_by_gate_without_the_slots(self):
         self.gate_passed(self.tree)
-        self.full_run_on(today())
+        self.full_run_ago(self.sha, 60)  # the full tier is not due
         done = self.master_ci()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(self.read("latest"), f"{self.sha} GREEN\n")  # `./x wait --master-ci` reads this line
@@ -95,21 +97,22 @@ class ByGateTest(unittest.TestCase):
     def skip_run(self, sha):
         with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
-        functions = re.search(r"^# full_due:.*?^skip_run\(\) .*?$", text, re.M | re.S).group(0)
-        script = f'O="{self.out}"\n{functions}\nskip_run {sha}'
-        return subprocess.run(["sh", "-c", script], check=False, timeout=30).returncode == 0
+        functions = re.search(r"^# full_due SHA:.*?^skip_run\(\) .*?$", text, re.M | re.S).group(0)
+        script = f'O="{self.out}"\nPLAN="python3 -I {PLAN_PY}"\n{functions}\nskip_run {sha}'
+        env = {**os.environ, "CHARMI_QUEUE_DIR": self.queue}
+        return subprocess.run(["sh", "-c", script], env=env, check=False, timeout=30).returncode == 0
 
-    def test_the_daily_full_run_is_not_skipped_for_a_by_gate_verdict(self):
+    def test_the_due_full_run_is_not_skipped_for_a_by_gate_verdict(self):
         self.gate_passed(self.tree)
-        self.full_run_on("2026-01-01")
+        self.full_run_ago("old", 3 * 3600)
         self.assertEqual(self.master_ci("--record-only").returncode, 0)
         self.assertIn("green-by-gate", self.read(f"{self.sha}.out"))
-        self.assertFalse(self.skip_run(self.sha))  # the full run is due today: it runs on this master
-        self.full_run_on(today())
+        self.assertFalse(self.skip_run(self.sha))  # the 2 h cadence is due: the full tier runs on this master
+        self.full_run_ago(self.sha, 60)
         self.assertTrue(self.skip_run(self.sha))
         with open(os.path.join(self.out, "run.out"), "w", encoding="utf-8") as f:
-            f.write("master-ci run, 1900 s\nrun GREEN\n")
-        self.full_run_on("2026-01-01")
+            f.write("master-ci run, 1900 s\ntier: full\nrun GREEN\n")
+        self.full_run_ago("old", 3 * 3600)
         self.assertTrue(self.skip_run("run"))  # a master that had its full run is not run again
         self.assertFalse(self.skip_run("none"))  # nor is one with no verdict skipped
 

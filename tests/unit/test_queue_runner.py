@@ -30,6 +30,7 @@ spec.loader.exec_module(qr)
 # covers the wave mode the live runner uses.
 qr.WAVE, qr.PRECHECK = False, True
 import fast_lane  # noqa: E402
+fast_lane.qr = qr  # an earlier test module (test_affected, ...) may have imported fast_lane against another queue_runner object
 import lane_class  # noqa: E402
 classify_real = lane_class.classify
 import queue_stats  # noqa: E402
@@ -235,9 +236,6 @@ class FakeSteps:
         new = git(self.worktree, "rev-parse", "origin/integ")
         return "" if new == tip and other_fix() else new
 
-    def publish(self):
-        self.calls.append("publish")
-
     def kick_master_ci(self):
         self.kicks += 1
 
@@ -245,12 +243,12 @@ class FakeSteps:
         self.calls.append("fix_drift")
         return self.regen()
 
-    def candidate_seed(self):
-        self.calls.append("candidate_seed")
-
 
 class QueueRepo:
     """A bare origin, a clone with master, the queue directory and the runner's worktrees in a temporary directory."""
+
+    def count_autopilot_kick(self):
+        self.autopilot_kicks += 1
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -285,6 +283,8 @@ class QueueRepo:
         os.makedirs(self.master_ci)
         self.steps = FakeSteps(self.worktree, self.master_ci)
         self.fast_steps = FakeSteps(qr.ensure_worktree(self.main, fast_lane.FAST_LANE), self.master_ci)
+        self.autopilot_kicks = 0
+        self.patch(qr, "kick_autopilot", self.count_autopilot_kick)  # no systemctl from a test
         self.patch(qr, "PRECHECK", False)  # the per-lane check of gated lanes has its own tests (test_queue_v2)
         self.set_evict(False)  # the fixer path; the eviction tests turn it on
         # Every lane of these tests would be fast (none touches charmc): the batch tests take them all as gated,
@@ -451,7 +451,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         for lane in "de":
             self.add(lane)
         self.assertEqual(self.run_queue(once=True), 0)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap"])
         # a's plain target runs whole; each lane's -k filters apply only to its own targets (one run for all applied
         # b's `-k x` to a's test_a too).
         self.assertEqual(self.steps.spot_tests, [["tests.unit.test_a"], ["tests.unit.test_b", "-k", "x"],
@@ -465,6 +465,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
             self.assertIn(line, self.events())
         self.assertRegex(self.events(), r" LANDED a b c d at [0-9a-f]{7,}")
         self.assertEqual(self.steps.kicks, 1)  # master-ci starts at once on the new trunk
+        self.assertEqual(self.autopilot_kicks, 1)  # the autopilot is the one installer: no publish, no candidate seed
 
     def test_a_conflict_only_in_generated_files_takes_a_side_and_is_regenerated(self):
         self.commit("a", GOLDENS, "a's goldens\n")
@@ -491,7 +492,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.calls, self.steps.fixes = [], [self.fixer(merge="b")]
         self.run_queue(once=True)  # a new runner resumes the train on origin/integ and goes on waiting
         self.assertIn(" RESUMED train a b c ", self.events())
-        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "smoke", "bootstrap"])
         self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
@@ -504,7 +505,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.fixes = [self.fixer(touch="other.txt"), self.fixer(merge="b")]
         self.run_queue(once=True)
         self.assertIn(" CONFLICT b: not merged into origin/integ (a fixer merges origin/b into origin/integ", self.events())
-        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "smoke", "bootstrap"])
         self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
@@ -547,7 +548,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.fixes = [self.fixer("gate-bad")]
         self.run_queue(once=True)
         self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "wait",
-                                            "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
+                                            "preflight", "regen", "spot", "smoke", "bootstrap"])
         self.assertRegex(self.events(), r" RED bootstrap at [0-9a-f]{7,} \(\./x why queue\): VERIFY full=1 bootstrap=0"
                                         r" \| FAIL: test_x; a fixer pushes the fix to origin/integ")
         self.assertIn(" PUSHED origin/integ ", self.events())
@@ -946,7 +947,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         first_landing = self.events().index(" LANDED a ")
         self.assertLess(first_landing, self.events().index(" TRAIN 1 lane(s): d\n"))
         self.assertEqual(self.lanes("landed"), ["a", "d"])
-        self.assertEqual(self.steps.calls.count("publish"), 2)
+        self.assertEqual(self.autopilot_kicks, 2)  # one install per landing
         self.assertFalse(qr.runner_alive())
 
     def master_moves_during_the_gate(self, path: str) -> None:
@@ -964,7 +965,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.master_moves_during_the_gate("tools/m.py")
         self.patch(qr.lane_class, "classify", classify_real)  # the master move is classified for real: FAST
         self.run_queue(once=True)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap"])
         self.assertIn("changes nothing charmc compiles", self.events())
         self.assertEqual(self.lanes("landed"), ["a"])
 
@@ -979,7 +980,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
             return gate()
         self.steps.bootstrap_gate = gate_then_master_moves
         self.run_queue(once=True)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "spot", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "smoke", "bootstrap", "spot"])
         self.assertIn(" MASTER moved: merging origin/master into integ", self.events())
         self.assertTrue({"a.txt", "charmc/m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
@@ -1041,7 +1042,7 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.steps.calls, self.steps.bootstrap_gate = [], gate_merging_master
         self.run_queue(once=True)
         self.assertIn(" RESUMED train a ", self.events())
-        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "smoke", "bootstrap", "publish", "candidate_seed"])
+        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "smoke", "bootstrap"])
         self.assertEqual(self.events().count(" PUSHED origin/integ "), 0)
         self.assertEqual(self.lanes("landed"), ["a"])
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
@@ -1419,8 +1420,8 @@ class SpotRunsTest(unittest.TestCase):
                 self.assertIn("test_ok -k y", logged)
                 self.assertTrue(steps.spot([["tests.unit.test_ok"]])[0])
             with open(seen, encoding="utf-8") as f:
-                self.assertEqual(f.read().splitlines(), ["test test tests.unit.test_bad",
-                                                         "test test tests.unit.test_ok -k y", "test tests.unit.test_ok"])
+                self.assertEqual(sorted(f.read().splitlines()), ["test test tests.unit.test_bad",
+                                                                 "test test tests.unit.test_ok -k y", "test tests.unit.test_ok"])
         self.assertFalse(ok)
         self.assertIn("$ ./x test test tests.unit.test_ok -k y", out)
 
@@ -1446,8 +1447,8 @@ class SpotResumeTest(unittest.TestCase):
             open(os.path.join(top, "fixed"), "w").close()
             self.assertTrue(steps.spot(runs)[0])
             with open(os.path.join(top, "seen"), encoding="utf-8") as f:
-                self.assertEqual(f.read().splitlines(), ["test tests.unit.test_a", "test tests.unit.test_bad",
-                                                         "test tests.unit.test_bad"])
+                self.assertEqual(sorted(f.read().splitlines()), ["test tests.unit.test_a", "test tests.unit.test_bad",
+                                                                 "test tests.unit.test_bad"])
 
     def test_progress_of_another_tree_is_ignored(self):
         with tempfile.TemporaryDirectory() as top:
@@ -1613,49 +1614,6 @@ class CandidateSeedTest(unittest.TestCase):
         self.assertEqual(qr.seed_step.expired_seeds(releases, "seed-pinned", now), ["seed-old1"])
 
 
-class PublishTest(unittest.TestCase):
-    """Steps.publish starts publish_o2.sh in the background (the next train does not wait for the -O2 build), from a
-    copy of tools/coord (it sources lib.sh beside it), and starts no second one while one runs."""
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.top = tmp.name
-        coord = os.path.join(self.top, "worktree", "tools", "coord")
-        os.makedirs(coord)
-        self.release, self.done = os.path.join(self.top, "release"), os.path.join(self.top, "done")
-        with open(os.path.join(coord, "lib.sh"), "w", encoding="utf-8") as f:
-            f.write("FROM_LIB=yes\n")
-        with open(os.path.join(coord, "publish_o2.sh"), "w", encoding="utf-8") as f:
-            f.write('S=$(cd -- "$(dirname -- "$0")" && pwd)\n. "$S/lib.sh"\n'
-                    f'while [ ! -e {self.release} ]; do sleep 0.05; done\n'
-                    f'echo "$FROM_LIB" > {self.done}\n')
-        for env in ({"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue")}, {"HOME": self.top}):
-            patch = mock.patch.dict(os.environ, env)
-            patch.start()
-            self.addCleanup(patch.stop)
-        os.makedirs(os.path.join(self.top, "queue"))
-        self.steps = qr.Steps(os.path.join(self.top, "worktree"))
-
-    def wait_done(self):
-        with open(os.path.join(qr.queue_dir(), "publish.pid"), encoding="utf-8") as f:
-            pid = int(f.read())
-        with contextlib.suppress(ChildProcessError):
-            os.waitpid(pid, 0)  # it is this process's child: wait for its exit, not for a time
-
-    def test_publish_returns_while_the_build_runs_and_does_not_start_a_second(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.steps.publish()
-            self.assertFalse(os.path.exists(self.done))  # still blocked on `release`: publish did not wait
-            self.steps.publish()
-        with open(os.path.join(qr.queue_dir(), "log"), encoding="utf-8") as f:
-            self.assertIn("NOTE publish_o2.sh still running from an earlier landing", f.read())
-        open(self.release, "w").close()
-        self.wait_done()
-        with open(self.done, encoding="utf-8") as f:
-            self.assertEqual(f.read(), "yes\n")  # the copy found lib.sh beside it
-
-
 class RobustnessTest(unittest.TestCase):
     """Atomic entry files, unreadable entries, refused master pushes, checked fetches, the probe, publish pids."""
 
@@ -1724,15 +1682,6 @@ class RobustnessTest(unittest.TestCase):
         finally:
             sys.path.remove(os.path.join(ROOT, "tools"))
         self.assertTrue(callable(build.unmatched_targets))
-
-    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc (is_process_of is true without it)")
-    def test_a_publish_pid_of_another_process_is_not_a_running_publish(self):
-        self.assertFalse(qr.is_publish_process(os.getpid()))
-        child = subprocess.Popen(["sh", "-c", "echo up; sleep 30; :", "publish_o2.sh"], stdout=subprocess.PIPE)
-        self.addCleanup(child.kill)
-        self.addCleanup(child.stdout.close)
-        child.stdout.readline()  # it has exec-ed sh: /proc shows its command line, not the forking parent's
-        self.assertTrue(qr.is_publish_process(child.pid))
 
     def test_no_fork_is_not_advertised(self):
         spec = importlib.util.spec_from_file_location("run_tests", os.path.join(ROOT, "tests", "run_tests.py"))

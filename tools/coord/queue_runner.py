@@ -7,7 +7,9 @@ touches nothing of charmc/, bootstrap/, ci.sh, tests/charmc/, third_party/deps.t
 `optimistic` when what it touches there is in lane_class's optimistic table (diagnostics, lsp, fmt, tools, cli,
 tests; small sema changes) and the category is not demoted; else `gated`.  It test-merges
 the tip onto origin/<trunk> and next to each queued lane and WARNS with the clashing files (log `CLASH`); it never
-refuses.  `add` never waits for a smoke (the batch's preflight, spot checks and gate are the check);
+refuses.  `add` refuses (exit 1, no entry) a lane whose merge onto origin/<trunk> has a source conflict or fails preflight or
+regen drift (`--no-lint` skips) or whose own --tests fail at its tip (`--no-test` skips; passes are recorded per tip), so the
+wave (WAVE) is only merge, preflight, regen and push.  `add` never waits for a smoke (the batch's preflight, spot checks and gate are the check);
 `--smoke` opts in to `./ci.sh --smoke --affected` first (gated lanes only).  `--priority` puts the lane first on its path, alone.
 
 Fast path (tools/coord/fast_lane.py, a thread of the runner, never behind a batch): the lane is merged onto
@@ -72,9 +74,11 @@ runner of before the hybrid model.  Standard library only.
 from __future__ import annotations
 
 import argparse
+import calendar
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import glob
 import json
 import os
@@ -96,6 +100,7 @@ sys.path.insert(0, COORD_DIR)
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import lane_class
+import master_ci_plan
 import merge_drivers
 import merge_queue
 import base_results
@@ -160,12 +165,12 @@ GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
 EVICT = True
 # Waves (2026-12-07, user: "throughput and time-to-first-compiler at all costs; eventual correctness over always
 # correct"): every pending lane, whatever its path, rides the next wave, one merge of the trunk and all of them;
-# the wave runs preflight, regen and the lanes' --tests (WAVE_SPOT_TIMEOUT a run) and lands.  No precheck, smoke,
+# the wave is the merge, preflight, regen and the push.  The lane's own tests, lint, fmt and regen drift ran at
+# `queue add` (merged_precheck, run_lane_tests), so the wave runs none of them.  No precheck, smoke,
 # bootstrap or full gate: master-ci's full tier after the landing is the net (a RED dispatches a fixer).  A lane
 # that conflicts with the trunk is not sent to its author: one resolver per wave gets the bug queue entry
 # (dispatch_resolver) and the lane rides the wave after its resolution is pushed.
 WAVE = True
-WAVE_SPOT_TIMEOUT = 600  # seconds per `./x test` run of a wave's spot checks
 RESOLVE_SECONDS = 1800  # a conflicted lane's resolver is dispatched again after this long without a push
 LIVE_COORD_DIR = "~/.local/share/charmi-coord"
 BUGS_JSONL = ""  # tests may set a path; else bugs_path()
@@ -193,14 +198,13 @@ def queue_dir() -> str:
 
 
 def bugs_path() -> str:
-    """The bug queue (its dispatcher starts a fixer per entry): BUGS_JSONL, else $CHARMI_COORD_DIR/bugs.jsonl, else
-    in a test the queue dir (a temporary one), else the live file.  Under unittest the live file is refused: tests
+    """The bug queue (its dispatcher starts a fixer per entry): BUGS_JSONL, else in a test the queue dir (a temporary one), else the live file.  Under unittest the live file is refused: tests
     once appended 34 fake trunk-red entries to it (2026-12-07)."""
     if BUGS_JSONL:
         return os.path.expanduser(BUGS_JSONL)
-    coord = os.environ.get("CHARMI_COORD_DIR")
-    if not coord and "unittest" in sys.modules:
-        coord = queue_dir()  # raises when CHARMI_QUEUE_DIR is unset
+    coord = ""
+    if "unittest" in sys.modules or os.environ.get("CHARMI_QUEUE_DIR"):
+        coord = queue_dir()  # a test's temporary dir; a subprocess of a test has the env but not unittest (2026-12-07)
     return os.path.join(os.path.expanduser(coord or LIVE_COORD_DIR), "bugs.jsonl")
 
 
@@ -603,6 +607,15 @@ def cmd_add(args: argparse.Namespace) -> int:
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
     if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
         print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
+    if "unittest" not in sys.modules:  # tests call the checks directly
+        checks = ((args.no_lint, "--no-lint", lambda: merged_precheck(top, tip)),
+                  (args.no_test, "--no-test", lambda: run_lane_tests(top, tip, args.tests or "")))
+        for skip, flag, check in checks:
+            red = "" if skip else check()
+            if red:
+                print(f"queue: {lane} ({tip[:8]}) merged onto {ORIGIN_TRUNK} {red}\n"
+                      f"queue: not queued; fix, push and add again ({flag} skips this check)", file=sys.stderr)
+                return 1
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
     # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
@@ -629,6 +642,85 @@ def cmd_add(args: argparse.Namespace) -> int:
     if not args.no_start:
         ensure_service()
     return 0
+
+
+PRECHECK_TREE = "~/.cache/charmi-tmp/queue-add-lint"  # the worktree `add` merges a lane in to check it
+PRECHECK_TIMEOUT = 300  # seconds per precheck command (preflight and regen take seconds; a timeout is red)
+TEST_TIMEOUT = 3600  # seconds for the lane's own `./x test` at `add`
+GENERATED_OUTPUTS = ("editors/vscode/test/grammar/spec", "charmc/src/backend/staticlink/recipes.charmi")
+
+
+def run_in(tree: str, argv: list[str], timeout: int) -> tuple[bool, str]:
+    """(green, output) of a command in `tree`; a timeout is red."""
+    try:
+        done = subprocess.run(argv, cwd=tree, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {timeout} s"
+    return done.returncode == 0, done.stdout + done.stderr
+
+
+def merged_tree(top: str, tip: str, tree: str) -> str:
+    """Make `tree` (a worktree kept for it) the trunk with `tip` merged in; "" when clean, else why not."""
+    if not os.path.isdir(tree):
+        os.makedirs(os.path.dirname(tree), exist_ok=True)
+        if git(top, "worktree", "add", "-q", "--detach", tree, ORIGIN_TRUNK).returncode != 0:
+            return "cannot be checked: the precheck worktree cannot be created"
+    git(tree, "reset", "-q", "--hard")
+    git(tree, "clean", "-qfd")
+    if git(tree, "checkout", "-q", "--detach", rev(top, ORIGIN_TRUNK)).returncode != 0:
+        return "cannot be checked: the trunk does not check out in the precheck worktree"
+    merged = git(tree, "-c", "user.name=queue", "-c", "user.email=queue@localhost", "merge", "-q", "--no-edit", tip)
+    if merged.returncode != 0:
+        files = git(tree, "diff", "--name-only", "--diff-filter=U").stdout.split()
+        git(tree, "merge", "--abort")
+        return (f"has a source conflict in {' '.join(files[:8]) or 'the merge'}: merge {ORIGIN_TRUNK} into the lane, "
+                f"resolve, push")
+    return ""
+
+
+def merged_precheck(top: str, tip: str, tree: str = "") -> str:
+    """Why `tip` merged onto the trunk would be evicted by the wave: "" when green, else the refusal.  A source
+    conflict, `./x preflight` (lint, ratchet, fmt --check of the changed files, scratch files, seed) or regen drift
+    (VS Code snapshots, the recipe table).  Seconds (2026-12-07: two of eight lanes were evicted by a ratchet the wave
+    found, 20-40 min each; the author sees it here)."""
+    tree = tree or os.path.expanduser(PRECHECK_TREE)
+    with file_lock("add-lint.lock"):
+        why = merged_tree(top, tip, tree)
+        if why:
+            return why
+        ok, out = run_in(tree, [os.path.join(tree, "x"), "preflight"], PRECHECK_TIMEOUT)
+        if not ok:
+            return (f"fails `./x preflight` (`./x ratchet --update`, `./x fmt`, split a long file):\n"
+                    f"{last_lines(out, 12)}")
+        ok, out = run_in(tree, ["sh", os.path.join(tree, "tools", "coord", "regen.sh"), "--no-commit"], PRECHECK_TIMEOUT)
+        drift = [line[3:] for line in git(tree, "status", "--porcelain", "--", *GENERATED_OUTPUTS).stdout.splitlines()]
+        if not ok or drift:
+            return ("has regen drift (`./x regen`, commit the generated files, push):\n"
+                    + (last_lines(out, 12) if not ok else "\n".join(drift[:12])))
+    return ""
+
+
+def run_lane_tests(top: str, tip: str, tests: str, tree: str = "") -> str:
+    """The lane's own tests (`--tests`) on `tip` merged onto the trunk, before it queues: "" when they pass (a
+    pass is recorded for the tip and the tests, so a second `add` of it does not run them again), else the failing
+    output; a timeout is red.  The wave does not run them."""
+    words = tests.split()
+    if not words:
+        return ""
+    tree = tree or os.path.expanduser(PRECHECK_TREE)
+    mark = os.path.join(state("tested"), f"{tip}-{hashlib.sha1(tests.encode()).hexdigest()[:12]}")
+    if os.path.exists(mark):
+        return ""
+    with file_lock("add-lint.lock"):
+        why = merged_tree(top, tip, tree)
+        if why:
+            return why
+        ok, out = run_in(tree, [os.path.join(tree, "x"), "test", *words], TEST_TIMEOUT)
+    if not ok:
+        return f"fails its own tests (`./x test {tests}`):\n{last_lines(out, 20)}"
+    with open(mark, "w", encoding="utf-8") as f:
+        f.write(now() + "\n")
+    return ""
 
 
 def cmd_edit(args: argparse.Namespace) -> int:
@@ -683,6 +775,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     if red:
         print(f"trunk red since {red['since']}, last at {red['trunk'][:9]} (waived, not blocking; the fix is a --priority lane): "
               + "; ".join(f"{stage}: {' '.join(items)[:120]}" for stage, items in red["stages"].items()))
+    for row in master_ci_plan.summary(os.path.expanduser(MASTER_CI_DIR)):
+        print(f"master-ci {row[:200]}")
     path = os.path.join(queue_dir(), "log")
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
@@ -813,11 +907,11 @@ def update_checkout(main: str) -> None:
     from a worktree leaves this checkout behind.  A checkout off the trunk or with local commits is left alone."""
     if not fetch_or_log(main, TRUNK):
         return
-    branch = vcs.branch(main) or "HEAD"
-    if branch != TRUNK:
-        print(f"queue: {main} is on {branch}, not {TRUNK}: the runner runs its code", file=sys.stderr)
+    branch = vcs.branch(main)
+    if branch != TRUNK and (branch or vcs.status(main, untracked=False)):  # a clean detached HEAD is taken onto the trunk
+        print(f"queue: {main} is on {branch or 'a detached HEAD'}, not {TRUNK}: the runner runs its code", file=sys.stderr)
         return
-    if not vcs.fast_forward(ORIGIN_TRUNK, main):
+    if not vcs.fast_forward(ORIGIN_TRUNK, main, TRUNK):
         print(f"queue: {main} cannot fast-forward to {ORIGIN_TRUNK}: the runner runs its code", file=sys.stderr)
 
 
@@ -854,14 +948,6 @@ def kill_group(proc: subprocess.Popen) -> None:
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
     proc.communicate()
-
-
-SPOT_TIMEOUT_LINE = re.compile(r"no result in \d+ s")
-
-
-def spot_timed_out(text: str) -> bool:
-    """A spot run stopped by its timeout with no failure of its own in the output."""
-    return bool(SPOT_TIMEOUT_LINE.search(text)) and not re.search(r"^(FAIL|ERROR):|FAILED \(", text, re.MULTILINE)
 
 
 def spot_progress(path: str, tree: str, base: str = "", lanes: list[str] | None = None) -> list[str]:
@@ -1073,23 +1159,20 @@ class Steps:
         base = rev(self.worktree, ORIGIN_TRUNK)
         lanes = merged_lane_tips(self.worktree)
         done = spot_progress(progress, tree, base, lanes)
-        results = []
+        def one(run: list[str]) -> tuple[bool, str]:
+            if " ".join(run) in done:
+                return True, "(green earlier on this tree: skipped)"
+            return self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
+                           timeout=SPOT_CHUNK_TIMEOUT, write_log=False)
+
         with self.heavy_scope():
-            for run in runs:
-                key = " ".join(run)
-                if key in done:
-                    results.append((True, "(green earlier on this tree: skipped)"))
-                    continue
-                ok, text = self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run,
-                                   timeout=WAVE_SPOT_TIMEOUT if WAVE else SPOT_CHUNK_TIMEOUT, write_log=False)
-                if not ok and WAVE and spot_timed_out(text):
-                    # The cap, not a verdict: the wave lands and master-ci's full tier runs these tests after it.
-                    log(f"SPOT-CAPPED ./x test {key[:200]}: no result in {WAVE_SPOT_TIMEOUT} s; left to master-ci")
-                    ok, text = True, text + f"\n(spot cap: no result in {WAVE_SPOT_TIMEOUT} s; counted green, master-ci runs it)"
-                results.append((ok, text))
-                if ok and tree:
-                    done.append(key)
-                    write_json(progress, {"tree": tree, "base": base, "lanes": lanes, "done": done})
+            results = [one(run) for run in runs]  # a timeout is red (INFRA), never green
+        for run, (ok, _) in zip(runs, results):
+            key = " ".join(run)
+            if ok and tree and key not in done:
+                done.append(key)
+        if tree:
+            write_json(progress, {"tree": tree, "base": base, "lanes": lanes, "done": done})
         out = "\n".join(f"$ ./x test {' '.join(run)}\n{text}" for run, (_, text) in zip(runs, results))
         ok = all(passed for passed, _ in results)
         self.write_stage_log("spot checks", ok, out)  # every run's output, once
@@ -1200,20 +1283,6 @@ class Steps:
             if other_fix():
                 return ""
 
-    def publish(self) -> None:
-        """After a landing: build the -O2 compiler of the new master for the agents, in the background, so the next
-        train starts at once (in the foreground the -O2 build held 24 pending lanes for 10+ min after a landing,
-        2026-11-16).  A publish still running is left alone: the next landing's publishes the newer master.  Its
-        output goes to log_dir/train-publish.out; a failure is not fatal and nothing waits on it."""
-        self.background("publish", "tools/coord", "publish_o2.sh", ["sh"], "train-publish.out")
-
-    def candidate_seed(self) -> None:
-        """After a landing: build the new master's seed in the background (candidate_seed_args), named by its source
-        tree hash; the next train pins it once it is uploaded.  Uploading is off unless the queue directory has a
-        `seed-upload` file (a GitHub release is outward-facing).  Logs to log_dir/train-seed.out; a failure is not fatal."""
-        self.background("candidate", "tools", "coord/seed_step.py", [sys.executable, "-I"], "train-seed.out",
-                        args=candidate_seed_args(rev(self.worktree, "HEAD")))
-
     def fix_drift(self, paths: list[str]) -> tuple[bool, str]:
         """A fast lane's fmt and regen drift, committed (preflight would fail on it, and nothing in it is the
         author's to decide): `./x fmt` of the lane's changed Charmi files that preflight formats, then regen.
@@ -1243,59 +1312,6 @@ class Steps:
         done = systemctl("start", "--no-block", MASTER_CI_SERVICE)
         if done.returncode != 0:
             log(f"NOTE could not start {MASTER_CI_SERVICE}: {last_lines(done.stderr, 2)}")
-
-    def background(self, name: str, source_dir: str, script: str, interpreter: list[str], out_name: str,
-                   args: list[str] = ()) -> None:
-        """Runs `script` of a copy of the worktree's `source_dir` (the next train resets the worktree under it, and sh
-        reads a script as it runs) in the background; not again while an earlier run of it is alive."""
-        if not os.path.isfile(os.path.join(self.worktree, source_dir, script)):
-            return
-        script_name = os.path.basename(script)
-        pid_file = os.path.join(queue_dir(), f"{name}.pid")
-        with contextlib.suppress(FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
-            with open(pid_file, encoding="utf-8") as f:
-                pid = int(f.read().strip())
-            os.kill(pid, 0)
-            if not is_process_of(pid, script_name):  # the pid was reused by another process
-                raise ProcessLookupError(pid)
-            log(f"NOTE {script_name} still running from an earlier landing; not started again")
-            return
-        tools = os.path.join(queue_dir(), f"{name}-tools")
-        shutil.rmtree(tools, ignore_errors=True)
-        shutil.copytree(os.path.join(self.worktree, source_dir), tools)
-        os.makedirs(self.log_dir, exist_ok=True)
-        with open(os.path.join(self.log_dir, out_name), "w", encoding="utf-8") as out:
-            proc = subprocess.Popen([*interpreter, os.path.join(tools, script), *args], cwd=self.worktree,
-                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    start_new_session=True)
-        with open(pid_file, "w", encoding="utf-8") as f:
-            f.write(f"{proc.pid}\n")
-
-
-def is_publish_process(pid: int) -> bool:
-    return is_process_of(pid, "publish_o2.sh")
-
-
-def is_process_of(pid: int, script: str) -> bool:
-    """Whether `pid` runs `script` (its command line says so); true where nothing can tell."""
-    if not os.path.isdir("/proc"):
-        return ps_command_has(pid, script)
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return script.encode() in f.read()
-    except FileNotFoundError:
-        return False  # no such process
-    except OSError:
-        return True
-
-
-def ps_command_has(pid: int, script: str) -> bool:
-    """`is_process_of` without /proc (macOS): the command line from `ps`."""
-    try:
-        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return True
-    return script in p.stdout
 
 
 def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
@@ -1880,10 +1896,11 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
     if resume_at == LAND:
         return "", ""
     full = not WAVE and needs_full_gate(worktree)
-    stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))))
+    stages = (("preflight", steps.preflight), ("regen", steps.regen))
     if WAVE:
-        log("GATE wave (preflight, regen, the lanes' tests; master-ci runs the full tier after the landing)")
+        log("GATE wave (preflight, regen; the lanes' tests ran at `queue add`, master-ci runs the full tier after the landing)")
     else:
+        stages += (("spot checks", lambda: steps.spot(spot_tests(worktree, train))),)
         log(f"GATE {'full' if full else 'fast'} ({'seed/toolchain change' if full else 'preflight, regen, spot checks, smoke, bootstrap'})")
         stages += (("smoke", steps.smoke), ("full gate", steps.gate) if full else ("bootstrap", steps.bootstrap_gate))
     names = [name for name, _ in stages]
@@ -1915,7 +1932,24 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
             record_gated(worktree, out)
         log(f"PASS {name} at {short(worktree)}")
         clear_trunk_red(name)
+        if WAVE and name == "regen" and "unittest" not in sys.modules:  # a test's wave builds nothing
+            prebuild_o2(worktree, steps.log_dir)
     return "", ""
+
+
+def prebuild_o2(worktree: str, log_dir: str, script: str = "") -> None:
+    """Start the -O2 build of the wave's head (publish_o2.sh SHA) beside its spot checks and never wait:
+    the head lands as it is, and the autopilot's install then finds the binary published instead of building it
+    (2026-12-07: ~5 min of every lane's TTFC).  A wave that does not land wasted one build."""
+    script = script or os.path.join(main_checkout(), "tools", "coord", "publish_o2.sh")
+    if not os.path.isfile(script):
+        return
+    sha = rev(worktree, "HEAD")
+    os.makedirs(log_dir, exist_ok=True)
+    with open(os.path.join(log_dir, "prebuild-o2.log"), "w", encoding="utf-8") as out:
+        subprocess.Popen(["sh", script, sha], cwd=os.path.dirname(script), stdout=out, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+    log(f"PREBUILD O2 {sha[:9]} (the autopilot's install reuses it)")
 
 
 def record_landing(worktree: str, train: list[Entry]) -> None:
@@ -1998,6 +2032,8 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
                 return "regen", out
         if not push_integ(worktree, force=EVICT) and not EVICT:
             continue  # someone pushed to integ meanwhile: the next look sees it
+        if WAVE:  # the lanes' tests passed at `queue add`; the wave only merges, regenerates and pushes
+            continue
         if trunk_move_is_fast(worktree, old_trunk):
             log(f"PASS spot checks at {short(worktree)} (the new master changes nothing charmc compiles)")
             continue
@@ -2976,14 +3012,25 @@ def resolver_due(e: Entry, tip: str, at: float) -> bool:
     return e.resolve_tip != tip or at - e.resolve_since >= RESOLVE_SECONDS
 
 
+def bug_key(item: dict) -> tuple[str, tuple[str, ...], str]:
+    """What a bug is about: its kind (area), the lane(s) and the stages (a red trunk), not the id (a timestamp or sha)."""
+    return item.get("area", ""), tuple(sorted(item.get("lanes") or [item.get("lane", "")])), item.get("stages", "")
+
+
 def append_bug(item: dict) -> bool:
-    """Append one entry to the bug queue (its dispatcher starts the fixer); False when its id is there already."""
+    """Append one entry to the bug queue (its dispatcher starts the fixer); False when its id is there already or an
+    OPEN entry (its id not yet in bugs-dispatched.txt beside the queue) has the same bug_key: one fixer per bug."""
     path = bugs_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with file_lock("bugs"):
+        dispatched = set()
+        with contextlib.suppress(FileNotFoundError), open(os.path.join(os.path.dirname(path), "bugs-dispatched.txt"),
+                                                          encoding="utf-8") as f:
+            dispatched = set(f.read().split())
         with contextlib.suppress(FileNotFoundError), open(path, encoding="utf-8") as f:
-            if any(json.loads(line).get("id") == item["id"] for line in f if line.strip().startswith("{")):
-                return False
+            for old in (json.loads(line) for line in f if line.strip().startswith("{")):
+                if old.get("id") == item["id"] or (old.get("id") not in dispatched and bug_key(old) == bug_key(item)):
+                    return False
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(item) + "\n")
     return True
@@ -3141,10 +3188,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
         if train:
             run_train(worktree, train, steps)
             after_landing(main)
-            if WAVE:  # TTFC: the autopilot installs the new compiler now (smoke only), not at its next timer tick
-                kick_autopilot()
-            steps.publish()
-            steps.candidate_seed()
+            kick_autopilot()  # the one installer: -O2 build (the wave head's prebuild), install, smoke
             idle_since = time.time()
             if args.once:
                 break
@@ -3157,7 +3201,8 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
 
 
 def kick_autopilot() -> None:
-    """Start the autopilot's install pass now (publish_o2, bootstrap, smoke); never waits."""
+    """Start the autopilot's install pass now (publish_o2, bootstrap, smoke), the only install after a landing: its
+    timer only catches what this misses.  Never waits."""
     done = systemctl("start", "--no-block", AUTOPILOT_SERVICE)
     if done.returncode != 0:
         log(f"NOTE could not start {AUTOPILOT_SERVICE}: {last_lines(done.stderr, 2)}")
@@ -3197,6 +3242,8 @@ def landed_commit(data: dict) -> str:
     return data.get("merge") or data.get("landing_merge") or data.get("commit", "")
 
 
+WAVES_SINCE = "2026-12-07T04:18:00Z"  # the wave policy went live (321f8a9d6)
+WAVES_SINCE_SECONDS = calendar.timegm(time.strptime(WAVES_SINCE, "%Y-%m-%dT%H:%M:%SZ"))
 TTFC_RECENT = 2 * 86400  # landed entries older than this (file mtime) are not looked at again
 
 
@@ -3217,8 +3264,8 @@ def ttfc_pass(worktree: str, at: float | None = None) -> list[tuple[str, int]]:
                 data = json.load(f)
             added = iso_seconds(data.get("added", ""))
             merge = landed_commit(data)
-            if "ttfc" in data or added is None or not merge:
-                continue
+            if "ttfc" in data or added is None or not merge or added < WAVES_SINCE_SECONDS:
+                continue  # no backfill: a lane queued before the waves has no wave-era TTFC
             if git(worktree, "merge-base", "--is-ancestor", merge, installed).returncode != 0:
                 continue
             seconds = int(done_at - added)
@@ -3232,8 +3279,17 @@ TTFC_LINE = re.compile(r"\bTTFC (\S+) (\d+)$")
 
 
 def ttfc_median(lines: list[str], window: int = TTFC_WINDOW) -> tuple[int, int] | None:
-    """(median seconds, count) of the newest `window` TTFC lines of the queue log; None when there are none."""
-    values = [int(m.group(2)) for line in lines if (m := TTFC_LINE.search(line))][-window:]
+    """(median seconds, count) of the newest `window` TTFC lines of the queue log whose lane was added after the wave
+    policy went live (WAVES_SINCE; the line's time less its seconds); None when there are none.  The first TTFC pass
+    backfilled lanes queued days before the waves (2026-12-07: a 575 min median)."""
+    since = WAVES_SINCE_SECONDS
+    values = []
+    for line in lines:
+        m = TTFC_LINE.search(line)
+        with contextlib.suppress(ValueError):
+            if m and calendar.timegm(time.strptime(line[:20], "%Y-%m-%dT%H:%M:%SZ")) - int(m.group(2)) >= since:
+                values.append(int(m.group(2)))
+    values = values[-window:]
     if not values:
         return None
     return int(statistics.median(values)), len(values)
@@ -3264,6 +3320,10 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("lane")
     a.add_argument("--tests", default="", help='the lane\'s spot checks for ./x test, e.g. "tests.unit.test_x -k name"')
     a.add_argument("--no-start", action="store_true", help="do not start a runner")
+    a.add_argument("--no-lint", action="store_true",
+                   help="skip the checks of the lane merged onto the trunk (conflict, preflight, regen drift) that `add` runs first")
+    a.add_argument("--no-test", action="store_true",
+                   help="skip running the lane's --tests at its tip (a recorded pass for the tip is not rerun)")
     a.add_argument("--smoke", dest="smoke", action="store_true",
                    help="opt in: run the affected smoke (./ci.sh --smoke --affected) before queueing a gated lane "
                         "(slow when a batch holds the gate slots; red: not queued).  Off by default: the batch "

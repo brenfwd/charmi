@@ -2,7 +2,7 @@
 undefined-symbol check (spec 8.3, 8.4).
 
 ``--static`` links the program with LLVM-libc built in full-build mode, the
-only static libc charmc supports (no musl, never static glibc).  A libc
+only libc charmc supports on Linux.  A libc
 directory ("LLVM-libc install") holds::
 
     lib/libc.a  lib/libm.a  lib/crt1.o  lib/crti.o  lib/crtn.o

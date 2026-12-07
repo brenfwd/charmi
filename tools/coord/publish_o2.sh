@@ -15,9 +15,15 @@ export PATH
 . "$S/trunk.sh"
 
 cd "$R" && vcs fetch origin || exit 2
-sha=$(vcs git rev-parse $ORIGIN_TRUNK)
+# $1: a commit to build instead of the trunk's (the queue runner prebuilds a wave's head while its tests run, so the
+# autopilot's install after the landing finds the binary published).
+sha=$(vcs git rev-parse "${1:-$ORIGIN_TRUNK}")
+# One build at a time (they share the worktree $W): a second waits, then finds the first's binary.
+mkdir -p "$P"
+exec 9>"$P/.lock"
+flock 9
 if [ -x "$P/$sha/charmc" ]; then
-    ln -sfn "$sha" "$P/latest"
+    [ -n "${1:-}" ] || ln -sfn "$sha" "$P/latest"
     echo "publish_o2: $sha already published"
     exit 0
 fi
@@ -38,7 +44,7 @@ mkdir -p "$P/$sha"
 cp -fL "$head_bin" "$P/$sha/charmc.new"
 chmod +x "$P/$sha/charmc.new"
 mv -f "$P/$sha/charmc.new" "$P/$sha/charmc"
-ln -sfn "$sha" "$P/latest"
+[ -n "${1:-}" ] || ln -sfn "$sha" "$P/latest"  # a prebuild is not the trunk's yet
 echo "publish_o2: $P/$sha/charmc (latest, reused wasm-head -O2 build)"
 
 # keep the newest 5

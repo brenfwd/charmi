@@ -115,6 +115,13 @@ Sources: https://tailscale.com/kb/1312/serve (the `--accept-app-caps` flag and t
 header, Tailscale v1.92+; identity headers are not set for tagged devices),
 https://tailscale.com/kb/1537/grants-app-capabilities (the `app` section of a grant).
 
+## Cross-site requests (CSRF)
+
+Nothing to write: std.http refuses a POST, PUT, PATCH or DELETE that a browser says another site sent (403 with
+the reason) before the provider chain runs.  Cookie principals (`Provider.Session`, and the proxy and localhost
+ones a browser reaches) are covered by it; `Provider.Bearer` requests without a cookie are exempt, since no page
+can forge the header.  A webhook route opts out with `.cross_origin()`; sockets check `Origin` before the upgrade.
+README "Security" and docs/decisions/unassigned/csrf-default.md have the details.
 ## Audit fields
 
 Pass `who.id` to the ORM (`actor = $who.id`, `created_by = $who.id`).
