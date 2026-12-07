@@ -760,3 +760,24 @@ is on PATH, else git; `CHARMI_VCS=git|jj` overrides.
   worktrees for their read-only checkouts of master.
 
 Tests: `tests/unit/test_vcs.py` runs every operation in a temp git repo and a temp colocated jj repo.
+
+## Profiling
+
+Every binary charmc builds is profiler-ready, in `dev` and `release` alike: each function keeps a frame pointer
+(LLVM `"frame-pointer"="all"`, as LLVM-libc is built), carries unwind tables (`uwtable`, `.eh_frame`), and the
+link keeps `.symtab` (readable names such as `charmi.parse` and `charmi.main.{closure#4}`; nothing is stripped
+unless you pass `--strip-all` through the link arguments).  Stacks therefore cross fibers and the libc startup.
+
+```
+perf record -g ./target/release/app && perf report --no-children      # frame-pointer stacks, no flags needed
+samply record ./target/release/app                                    # opens the Firefox Profiler
+charmi build --release -g                                             # add DWARF: source lines in perf/samply
+perf report --no-children -g caller,0.5,callee,function,percent,srcline
+```
+
+`-g` is full DWARF; without it you get function names but no lines.  `perf record --call-graph dwarf` also works
+but is heavy; prefer `-g` (frame pointers).  Inlined functions show as their caller unless `-g` is given.  There
+is no `charmi run --profile`: `perf`/`samply` already take the binary as an argument, and a wrapper would only hide
+which tool and options were used.  Frame pointers cost a register and a push/pop per non-leaf function: not measurable on a call-heavy
+benchmark here (binary +0.5%), 1-2% in the literature, the price Go, Fedora and Ubuntu pay for working profiles by
+default.
