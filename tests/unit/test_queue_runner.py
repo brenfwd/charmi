@@ -2159,6 +2159,8 @@ class RegenInALaneTest(unittest.TestCase):
             shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
             for name in ("TRUNK", "vcs.py", "session_trailer.py"):  # decisions.py commits through tools/vcs.py
                 shutil.copy(os.path.join(ROOT, "tools", name), os.path.join(repo, "tools", name))
+            with open(os.path.join(repo, "tools", "cdep_build.py"), "w", encoding="utf-8") as f:
+                f.write("")  # regen.sh runs `cdep_build.py recipes`; the table is not under test here
             os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
             files = [("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"), ("a.txt", "a\n")]
             if notes:
