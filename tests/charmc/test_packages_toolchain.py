@@ -315,8 +315,8 @@ class LockAndDisplayTests(ToolchainCase):
                 return line.split('"')[1]
         self.fail("charmi.lock records no toolchain")
 
-    def test_the_lock_records_the_toolchain_and_only_update_moves_it(self) -> None:
-        app = self.app('web = "toolchain"\n')
+    def stale_lock(self, app: str) -> str:
+        """The app's lock after `fetch`, with the toolchain of an older charmc; returns this one's id."""
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
         now = self.lock_toolchain(app)
@@ -325,20 +325,33 @@ class LockAndDisplayTests(ToolchainCase):
         self.assertIn('source = "toolchain"', self.read(os.path.join(app, "charmi.lock")))
         lock = os.path.join(app, "charmi.lock")
         self.write(lock, self.read(lock).replace(now, "0123456789ab"))
-        # Another toolchain builds (a note, never a failure) and `fetch` keeps the recorded one.
-        run = self.charmi("run", cwd=app)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn(f"web: toolchain moved 0123456789ab -> {now}", run.stderr)
-        self.assertIn("`charmi update web` records it", run.stderr)
+        return now
+
+    def test_every_command_re_records_a_toolchain_dependency(self) -> None:
+        for command in (["check"], ["run"], ["build"], ["test"]):
+            with self.subTest(command=command):
+                shutil.rmtree(os.path.join(self.tmp, "app"), ignore_errors=True)
+                shutil.rmtree(os.path.join(self.home, ".cache"), ignore_errors=True)  # a cached build skips the lock
+                app = self.app('web = "toolchain"\n')
+                now = self.stale_lock(app)
+                run = self.charmi(*command, cwd=app)
+                self.assertNotIn("K0101", run.stderr)
+                self.assertIn(f"charmi.lock: web now follows toolchain {now}", run.stderr)
+                self.assertEqual(self.lock_toolchain(app), now)
+                # Recorded: the next command is silent.
+                self.assertNotIn("now follows", self.charmi("check", cwd=app).stderr)
+
+    def test_fetch_keeps_the_recorded_toolchain_and_only_update_moves_it(self) -> None:
+        app = self.app('web = "toolchain"\n')
+        now = self.stale_lock(app)
         self.assertEqual(self.charmi("fetch", "--locked", cwd=app).returncode, 0)
         self.assertEqual(self.lock_toolchain(app), "0123456789ab")
         up = self.charmi("update", "web", cwd=app)
         self.assertEqual(up.returncode, 0, up.stderr)
         self.assertEqual(self.lock_toolchain(app), now)
-        self.assertNotIn("toolchain moved", self.charmi("check", cwd=app).stderr)
 
-    def package(self, app: str) -> subprocess.CompletedProcess:
-        return self.charmi("package", "--target", "x86_64-linux", cwd=app)
+    def package(self, app: str, *flags: str) -> subprocess.CompletedProcess:
+        return self.charmi("package", "--target", "x86_64-linux", *flags, cwd=app)
 
     def versioned_app(self) -> str:
         app = self.app('web = "toolchain"\n')
@@ -348,27 +361,28 @@ class LockAndDisplayTests(ToolchainCase):
         self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
         return app
 
-    def test_package_refuses_a_lock_from_another_toolchain_and_build_only_notes_it(self) -> None:
+    def test_package_re_records_and_package_locked_refuses_another_toolchains_lock(self) -> None:
         app = self.versioned_app()
         now = self.lock_toolchain(app)
         lock = os.path.join(app, "charmi.lock")
         self.write(lock, self.read(lock).replace(now, "000000000000"))
-        r = self.package(app)
+        r = self.package(app, "--locked")
         self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertIn("K0101", r.stderr)
         self.assertIn("charmi.lock records `web` from toolchain 000000000000", r.stderr)
         self.assertIn(f"but this charmc is {now}", r.stderr)
-        self.assertIn("`charmi update web` records this toolchain in charmi.lock", r.stderr)
-        self.assertIn("or package with charmc 000000000000", r.stderr)
-        self.assertEqual(self.charmi("build", cwd=app).returncode, 0)
-        self.write(lock, self.read(lock).replace("000000000000", now))
+        self.assertIn("leave out `--locked`", r.stderr)
+        self.assertEqual(self.lock_toolchain(app), "000000000000")
         ok = self.package(app)
         self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn(f"charmi.lock: web now follows toolchain {now}", ok.stderr)
+        self.assertEqual(self.lock_toolchain(app), now)
 
-    def test_package_refuses_a_legacy_path_lock_entry(self) -> None:
+    def test_package_locked_refuses_a_legacy_path_lock_entry(self) -> None:
         app = self.versioned_app()
         lock = os.path.join(app, "charmi.lock")
         self.write(lock, self.read(lock).replace('source = "toolchain"', 'source = "path+../pkg/web"'))
-        r = self.package(app)
+        r = self.package(app, "--locked")
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertIn("`charmi update web` records this toolchain in charmi.lock", r.stderr)
 
@@ -385,15 +399,7 @@ class LockAndDisplayTests(ToolchainCase):
         old = "\n".join(l for l in old.splitlines() if not l.startswith("toolchain = ")) + "\n"
         self.write(lock, old)
         r = self.charmi("check", cwd=app)
-        self.assertIn(f"web now follows the toolchain (charmc {now})", r.stderr)
-        self.assertIn("`charmi update web` records it", r.stderr)
-        self.assertEqual(self.read(lock), old)
-        # `charmi update web` upgrades it, and says so without a version or minimum note.
-        up = self.charmi("update", "web", cwd=app)
-        self.assertEqual(up.returncode, 0, up.stderr)
-        self.assertIn(f"web follows your toolchain (charmc {now}); recorded in charmi.lock", up.stderr)
-        self.assertNotIn("minimum", up.stderr)
-        self.assertNotIn("Updating web", up.stderr)
+        self.assertIn(f"charmi.lock: web now follows toolchain {now}", r.stderr)
         self.assertEqual(self.read(lock), current)
         self.assertNotIn("toolchain", self.charmi("check", cwd=app).stderr)
 
