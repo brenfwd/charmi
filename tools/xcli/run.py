@@ -9,7 +9,6 @@ import subprocess
 import sys
 import time
 
-from coord.master_ci_plan import summary as master_ci_summary
 from trunk import ORIGIN_TRUNK
 from xcli.common import ROOT, dispatch, git, k_pattern, newest_mtime, pick_compiler, read_lines, shorten
 from xcore.q import (  # noqa: F401  (the log-report engine of `x q`, also behind `why`)
@@ -232,6 +231,35 @@ def cmd_why(args: argparse.Namespace) -> int:
             print_failure_blocks(lines, WHY_BLOCKS, WHY_BLOCK_LINES)
     print(f"latest verdict: {last_verdict or 'none'}")
     return 0
+
+
+def _read_first(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+def master_ci_summary(directory: str) -> list[str]:
+    """`T1 (fast|full) <latest>`, `T2 <latest-t2>` and the newest full run age (without importing coord)."""
+    rows = []
+    latest = _read_first(os.path.join(directory, "latest"))
+    if latest:
+        kind = ""
+        try:
+            with open(os.path.join(directory, latest.split()[0] + ".out"), encoding="utf-8") as f:
+                kind = next((line.split()[1] for line in f if line.startswith("tier: ")), "")
+        except OSError:
+            pass
+        rows.append(f"T1{' (' + kind + ')' if kind else ''} {latest}")
+    t2 = _read_first(os.path.join(directory, "latest-t2"))
+    if t2:
+        rows.append(f"T2 {t2}")
+    stamp = os.path.join(directory, "full.stamp")
+    if os.path.exists(stamp):
+        rows.append(f"last full run {_read_first(stamp)[:9]}, {int((time.time() - os.path.getmtime(stamp)) // 60)} min ago")
+    return rows
 
 
 def cmd_st(args: argparse.Namespace) -> int:

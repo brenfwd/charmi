@@ -50,7 +50,7 @@ class BudgetTests(unittest.TestCase):
     def test_script_runs_the_parts_through_the_budget(self):
         src = open(os.path.join(ROOT, "tools", "master_ci.sh")).read()
         self.assertIn("timed_part bootstrap", src)
-        self.assertIn("timed_part ci", src)
+        self.assertIn("t1_shards", src)
         self.assertIn("$VERDICT serial", src)
 
 
