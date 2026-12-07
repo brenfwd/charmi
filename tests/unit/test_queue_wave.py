@@ -115,8 +115,6 @@ class ResolverTest(QueueDirTest):
     def test_the_bug_queue_path_never_is_the_live_file_in_a_test(self):
         with mock.patch.object(qr, "BUGS_JSONL", ""):
             self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
-            with mock.patch.dict(os.environ, {"CHARMI_COORD_DIR": self.top}):
-                self.assertEqual(qr.bugs_path(), os.path.join(self.top, "bugs.jsonl"))
             with mock.patch.dict(os.environ), mock.patch.dict(sys.modules):
                 sys.modules.pop("unittest")  # a subprocess of a test has the env only
                 self.assertEqual(qr.bugs_path(), os.path.join(self.top, "queue", "bugs.jsonl"))
@@ -152,7 +150,7 @@ class PrebuildO2Test(QueueDirTest):
                             "--allow-empty", "-m", "x"], check=True)
             script = os.path.join(top, "publish.sh")
             with open(script, "w", encoding="utf-8") as f:
-                f.write(f'echo "$CHARMI_O2_SHA" > {top}/built\n')
+                f.write(f'echo "$1" > {top}/built\n')
             qr.prebuild_o2(top, os.path.join(top, "logs"), script)
             built = os.path.join(top, "built")
             for _ in range(100):  # the build is never waited for: wait for its mark here, bounded

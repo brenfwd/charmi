@@ -197,13 +197,12 @@ def queue_dir() -> str:
 
 
 def bugs_path() -> str:
-    """The bug queue (its dispatcher starts a fixer per entry): BUGS_JSONL, else $CHARMI_COORD_DIR/bugs.jsonl, else
-    in a test the queue dir (a temporary one), else the live file.  Under unittest the live file is refused: tests
+    """The bug queue (its dispatcher starts a fixer per entry): BUGS_JSONL, else in a test the queue dir (a temporary one), else the live file.  Under unittest the live file is refused: tests
     once appended 34 fake trunk-red entries to it (2026-12-07)."""
     if BUGS_JSONL:
         return os.path.expanduser(BUGS_JSONL)
-    coord = os.environ.get("CHARMI_COORD_DIR")
-    if not coord and ("unittest" in sys.modules or os.environ.get("CHARMI_QUEUE_DIR")):
+    coord = ""
+    if "unittest" in sys.modules or os.environ.get("CHARMI_QUEUE_DIR"):
         coord = queue_dir()  # a test's temporary dir; a subprocess of a test has the env but not unittest (2026-12-07)
     return os.path.join(os.path.expanduser(coord or LIVE_COORD_DIR), "bugs.jsonl")
 
@@ -2008,7 +2007,7 @@ def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish
 
 
 def prebuild_o2(worktree: str, log_dir: str, script: str = "") -> None:
-    """Start the -O2 build of the wave's head (publish_o2.sh, CHARMI_O2_SHA) beside its spot checks and never wait:
+    """Start the -O2 build of the wave's head (publish_o2.sh SHA) beside its spot checks and never wait:
     the head lands as it is, and the autopilot's install then finds the binary published instead of building it
     (2026-12-07: ~5 min of every lane's TTFC).  A wave that does not land wasted one build."""
     script = script or os.path.join(main_checkout(), "tools", "coord", "publish_o2.sh")
@@ -2017,8 +2016,8 @@ def prebuild_o2(worktree: str, log_dir: str, script: str = "") -> None:
     sha = rev(worktree, "HEAD")
     os.makedirs(log_dir, exist_ok=True)
     with open(os.path.join(log_dir, "prebuild-o2.log"), "w", encoding="utf-8") as out:
-        subprocess.Popen(["sh", script], cwd=os.path.dirname(script), stdout=out, stderr=subprocess.STDOUT,
-                         env={**os.environ, "CHARMI_O2_SHA": sha}, start_new_session=True)
+        subprocess.Popen(["sh", script, sha], cwd=os.path.dirname(script), stdout=out, stderr=subprocess.STDOUT,
+                         start_new_session=True)
     log(f"PREBUILD O2 {sha[:9]} (the autopilot's install reuses it)")
 
 
