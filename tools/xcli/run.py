@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 
+from coord.master_ci_plan import summary as master_ci_summary
 from trunk import ORIGIN_TRUNK
 from xcli.common import ROOT, dispatch, git, k_pattern, newest_mtime, pick_compiler, read_lines, shorten
 from xcore.q import (  # noqa: F401  (the log-report engine of `x q`, also behind `why`)
@@ -269,9 +270,8 @@ def cmd_st(args: argparse.Namespace) -> int:
                 verdict = f"{name}: {rows[-1]}"
     failed = "=1" in verdict or "REFUSED" in verdict
     print(f"last gate: {verdict or 'none'}" + (f"  (./x why {lane})" if failed else ""))
-    latest = os.path.expanduser("~/.cache/charmi-tmp/master-ci/latest")
-    if os.path.isfile(latest):
-        print(f"master-ci: {shorten(read_lines(latest)[0])}")
+    for row in master_ci_summary(os.path.expanduser("~/.cache/charmi-tmp/master-ci")):
+        print(f"master-ci {shorten(row)}")
     state = os.path.join(top, "scratch", "STATE.md")
     if os.path.isfile(state):
         print(f"scratch/STATE.md: {len(read_lines(state))} lines (read it before anything else)")

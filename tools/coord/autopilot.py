@@ -74,25 +74,18 @@ def should_install(trunk_sha: str, installed_sha: str, changed: list[str]) -> st
 
 
 def should_seed(green_sha: str, seed_base: str, trunk_sha: str, *, descends: bool, phaseb_waiting: bool, trigger: bool,
-                attempted: list[str], seed_queued: bool, moved_under_seed_paths: bool) -> str:
-    """"" when no seed is cut now, else why.  `descends`: green_sha is a strict descendant of the seed's base;
-    `moved_under_seed_paths`: charmc/ or std/ changed between green_sha and the trunk tip (the gate would refuse)."""
+                attempted: list[str], seed_queued: bool) -> str:
+    """"" when no seed is cut now, else why.  `descends`: green_sha is a strict descendant of the seed's base.  The seed
+    is cut from green_sha itself, an ancestor of the trunk: charmc/ or std/ moving after it does not hold the cut back
+    (with master-ci slower than the waves they always moved, and no seed was ever cut: 2026-12-07); its branch is
+    queued like any lane and merged onto the trunk."""
     if not green_sha or green_sha == seed_base or not descends:
         return ""
     if seed_queued or green_sha in attempted:
         return ""
     if not (phaseb_waiting or trigger):
         return ""
-    if moved_under_seed_paths:
-        return ""
     return "manual trigger" if trigger else "phase-B branch waiting"
-
-
-def seed_skip_reason(green_sha: str, seed_base: str, *, descends: bool, moved_under_seed_paths: bool) -> str:
-    """Why a wanted seed cannot be cut yet (logged once), "" when it can."""
-    if green_sha and green_sha != seed_base and descends and moved_under_seed_paths:
-        return f"charmc/std moved after green {green_sha[:9]}; waiting for master-ci on a newer commit"
-    return ""
 
 
 def superseded(name: str, branches: dict[str, str], unmerged: Callable[[str], bool]) -> bool:
@@ -333,18 +326,13 @@ def seed_pass(env: Env, state: dict) -> None:
     base = seed_base(env)
     trunk_sha = env.rev(ORIGIN_TRUNK)
     descends = bool(base) and sha != base and env.is_ancestor(base, sha)
-    moved = bool(trunk_sha) and bool(env.git("diff", "--name-only", sha, trunk_sha, "--", *SEED_PATHS).out.strip())
     trigger = os.path.exists(env.trigger_file)
     waiting = any(unmerged(env, n) for n in phaseb_branches(env))
     queued_branch = state.get("seed_branch", "")
     seed_queued = bool(queued_branch) and bool(env.rev(f"origin/{queued_branch}")) and unmerged(env, queued_branch)
     why = should_seed(sha, base, trunk_sha, descends=descends, phaseb_waiting=waiting, trigger=trigger,
-                      attempted=state.setdefault("seed_attempted", []), seed_queued=seed_queued, moved_under_seed_paths=moved)
+                      attempted=state.setdefault("seed_attempted", []), seed_queued=seed_queued)
     if not why:
-        wait = seed_skip_reason(sha, base, descends=descends, moved_under_seed_paths=moved) if (waiting or trigger) else ""
-        if wait and state.get("seed_wait_logged") != sha:
-            state["seed_wait_logged"] = sha
-            env.log("SKIPPED", "seed: " + wait)
         return
     if env.dry:
         return env.log("DRY", f"would cut a seed on {sha[:9]} ({why})")

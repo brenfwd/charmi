@@ -2,8 +2,10 @@
 stage it bisects with (the cheapest failing one), the walk itself, and the RED verdict that is written first.  The
 functions are taken out of the script and run alone, with fakes for git, the queue and the build; nothing waits."""
 
+import contextlib
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -119,15 +121,9 @@ class BisectStopTest(TmpCase):
     def test_a_queued_fix_stops_it(self):
         self.assertEqual(self.stop(fake_fix="echo masterci-fix-aaaa"), (True, "stopped: fix queued (masterci-fix-aaaa)"))
 
-    def test_a_newer_master_defers_the_bisect_up_to_the_cap(self):
-        stopped, reason = self.stop(next_sha=self.NEXT)
-        self.assertTrue(stopped)
-        self.assertEqual(reason, "stopped: newer master bbbbbbbbb: running it first")
-        self.assertEqual(self.deferred(), 1)
-        self.assertTrue(self.stop(next_sha=self.NEXT)[0])
-        self.assertEqual(self.deferred(), 2)
-        self.assertEqual(self.stop(next_sha=self.NEXT), (False, ""))  # cap 2: the third time it bisects
-        self.assertEqual(self.deferred(), 2)
+    def test_a_newer_master_never_stops_the_bisect(self):
+        for _ in range(3):  # 10 of 11 REDs named no culprit while a newer master could defer the bisect (2026-12-07)
+            self.assertEqual(self.stop(next_sha=self.NEXT), (False, ""))
 
     def test_a_newer_master_with_a_verdict_is_not_run_first(self):
         self.assertEqual(self.stop(next_sha=self.NEXT, verdict="RED std"), (False, ""))  # `exec $0` would skip it
@@ -148,7 +144,7 @@ class SlotWaitTest(TmpCase):
         if verdict:
             with open(os.path.join(self.verdicts, f"{self.NEXT}.out"), "w", encoding="utf-8") as f:
                 f.write(f"master-ci\n{self.NEXT} {verdict}\n")
-        script = (f'O="{self.verdicts}"\nT="{self.tmp}"\nSLOT_WAIT_MAX={cap or 1800}\nSLOT_NOTE=""\n'
+        script = (f'O="{self.verdicts}"\nT="{self.tmp}"\nSLOT_WAIT_MAX={cap or 1800}\nSLOT_NOTE=""\nmem_wait() {{ :; }}\n'
                   f'newest() {{ echo {next_sha or self.SHA}; }}\nrecord_if_gated() {{ :; }}\nfix_queued() {{ {fix}; }}\n'
                   'blocking() { echo busy; }\nqueue_waiting() { return 0; }\nsleeps=0\nsleep() { sleeps=$((sleeps + 1)); }\n'
                   f"{source('superseded', 'take_slots')}\ntake_slots bisect {self.SHA}\nrc=$?\n"
@@ -156,8 +152,9 @@ class SlotWaitTest(TmpCase):
         rc, note, sleeps = sh(script).stdout.strip().split("|")
         return int(rc), note, int(sleeps)
 
-    def test_a_newer_master_without_a_verdict_ends_the_wait(self):
-        self.assertEqual(self.wait(next_sha=self.NEXT), (1, "newer master bbbbbbbbb: running it first", 1))
+    def test_a_newer_master_without_a_verdict_does_not_end_the_wait(self):
+        self.assertEqual(self.wait(next_sha=self.NEXT, cap=60),
+                         (0, "no idle queue after 60 s: bisecting without the slots", 2))
 
     def test_a_queued_fix_ends_the_wait(self):
         self.assertEqual(self.wait(fix="echo masterci-fix-aaaa"), (1, "fix queued (masterci-fix-aaaa)", 1))
@@ -166,10 +163,11 @@ class SlotWaitTest(TmpCase):
         self.assertEqual(self.wait(next_sha=self.NEXT, verdict="GREEN")[:2], (1, f"master is GREEN again at {self.NEXT}"))
 
     def test_the_wait_is_capped(self):
-        self.assertEqual(self.wait(cap=90), (1, "no idle queue after 90 s", 3))
+        self.assertEqual(self.wait(cap=90), (0, "no idle queue after 90 s: bisecting without the slots", 3))
 
     def test_a_newer_master_with_a_verdict_does_not_end_it(self):
-        self.assertEqual(self.wait(next_sha=self.NEXT, verdict="RED std", cap=60), (1, "no idle queue after 60 s", 2))
+        self.assertEqual(self.wait(next_sha=self.NEXT, verdict="RED std", cap=60),
+                         (0, "no idle queue after 60 s: bisecting without the slots", 2))
 
     def test_the_run_mode_never_waits(self):
         out = sh(f'T="{self.tmp}"\n{source("take_slots")}\ntake_slots run; echo $?')
@@ -205,7 +203,7 @@ class StageChoiceTest(unittest.TestCase):
 
 class WalkTest(TmpCase):
     """bisect_walk over a real first-parent history c1..c6 (green = c0), with a fake bisect_check: every commit from
-    c4 on fails.  The culprit is the first failing commit after the newest passing one."""
+    c4 on fails.  The binary search names the first failing commit after the newest passing one."""
 
     def run_walk(self, first_failing, checks=None, stop_at=None):
         repo = os.path.join(self.tmp, "repo")
@@ -230,19 +228,32 @@ class WalkTest(TmpCase):
             tested = [line.split()[0] for line in f.read().splitlines()]
         return out.stdout.strip().splitlines()[-1], [names.split("\n")[shas.index(t)].split()[1] for t in tested]
 
-    def test_the_walk_goes_newest_first_to_the_first_failing_commit(self):
+    def test_the_search_halves_the_range_to_the_first_failing_commit(self):
         result, tested = self.run_walk(first_failing=4)
-        self.assertEqual(result, "culprit=c4 stopped= steps=3 note=")
-        self.assertEqual(tested, ["c5", "c4", "c3"])  # the red head c6 is not re-run
+        self.assertEqual(result, "culprit=c4 stopped= steps=2 note=")
+        self.assertEqual(tested, ["c3", "c4"])  # the red head c6 is not re-run
 
-    def test_a_stop_inside_a_step_names_no_passing_commit(self):
-        result, _ = self.run_walk(first_failing=2, stop_at=4)
-        self.assertEqual(result, "culprit=c5 stopped=1 steps=2 note=")
+    def test_every_culprit_position_is_found_in_three_steps(self):
+        for first in range(1, 7):
+            with self.subTest(first=first):
+                result, tested = self.run_walk_fresh(first)
+                self.assertTrue(result.startswith(f"culprit=c{first} stopped= "), result)
+                self.assertLessEqual(len(tested), 3)
 
-    def test_the_step_cap_ends_the_walk_with_a_note(self):
-        result, tested = self.run_walk(first_failing=1, checks=2)
-        self.assertEqual(result, "culprit=c4 stopped= steps=2 note=stopped after 2 steps")
-        self.assertEqual(tested, ["c5", "c4"])
+    def run_walk_fresh(self, first):
+        shutil.rmtree(os.path.join(self.tmp, "repo"), ignore_errors=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(os.path.join(self.verdicts, "checks"))
+        return self.run_walk(first_failing=first)
+
+    def test_a_stop_inside_a_step_names_no_culprit(self):
+        result, _ = self.run_walk(first_failing=2, stop_at=3)
+        self.assertEqual(result, "culprit=c6 stopped=1 steps=1 note=")
+
+    def test_the_step_cap_ends_the_search_unnamed(self):
+        result, tested = self.run_walk(first_failing=1, checks=1)
+        self.assertEqual(result, "culprit=c3 stopped=1 steps=1 note=stopped after 1 steps")
+        self.assertEqual(tested, ["c3"])
 
 
 class ScriptShapeTest(unittest.TestCase):
@@ -253,7 +264,7 @@ class ScriptShapeTest(unittest.TestCase):
     def test_a_red_verdict_is_written_to_latest_before_the_bisect_takes_the_slots(self):
         write = self.text.index('echo "$sha RED $fail" > "$O/latest"')
         self.assertLess(write, self.text.index("take_slots bisect \"$sha\""))
-        self.assertLess(self.text.index("date -u +%F > \"$O/full.day\""), write)
+        self.assertLess(self.text.index('echo "$sha" > "$O/full.stamp"'), write)
         self.assertNotIn('RED $fail" > "$O/$sha.out"', self.text)  # <sha>.out is the finished run: skip_run keys on it
 
     def test_bisect_steps_run_at_weight_one_below_the_runs_and_with_two_jobs(self):

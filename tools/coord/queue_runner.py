@@ -98,6 +98,7 @@ sys.path.insert(0, COORD_DIR)
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import lane_class
+import master_ci_plan
 import merge_drivers
 import merge_queue
 import base_results
@@ -722,6 +723,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     if red:
         print(f"trunk red since {red['since']}, last at {red['trunk'][:9]} (waived, not blocking; the fix is a --priority lane): "
               + "; ".join(f"{stage}: {' '.join(items)[:120]}" for stage, items in red["stages"].items()))
+    for row in master_ci_plan.summary(os.path.expanduser(MASTER_CI_DIR)):
+        print(f"master-ci {row[:200]}")
     path = os.path.join(queue_dir(), "log")
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
