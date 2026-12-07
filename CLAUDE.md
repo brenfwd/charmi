@@ -91,7 +91,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   blocked on someone else, not after every small step.
 - **Before the gate, only the cheap checks**: `./x preflight`, `./x regen` if VS Code snapshots or decisions changed, `./x test <your
   tests>`.  Not `./ci.sh --quick` (the gate runs it), not an `-O2` HEAD build.
-- **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`.  A lane that touches
+- **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`.  `add` runs the checks
+  and refuses on red (conflict with the trunk, preflight, regen drift, your tests); the wave runs none of them again.  A lane that touches
   nothing charmc compiles (charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml, charmc's std modules) is `fast`: it
   is merged onto the trunk, runs preflight and its tests, and lands alone; master-ci reverts it if it breaks the
   trunk.  One whose charmc change is confined to diagnostics, lsp, fmt, tools, CLI or tests code (or is a small

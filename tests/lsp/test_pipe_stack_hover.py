@@ -75,7 +75,7 @@ class PipeStackHoverTest(unittest.TestCase):
         text = self.hover("Link =")
         self.assertIn("stack layers, lowest first:", text)
         self.assertIn("`crc`: frames layer `std.pipe.Crc32`", text)
-        self.assertIn("`compress`: frames layer `std.pipe.Zlib`", text)
+        self.assertIn("`compress`: frames layer `std.pipe.Zlib(", text)
         self.assertIn("`framing`: framer layer `std.pipe.Framed(", text)
 
     def test_user_layer_shows_its_level(self) -> None:

@@ -12,6 +12,10 @@ Run every 10 minutes by the user timer `charmi-autopilot.timer` (tools/coord/sys
 3. phaseb: after a new seed (or a moved branch tip), each unmerged `origin/*-phaseb*` branch: trial no-ff merge on the
    trunk in a scratch worktree, bootstrap + `./ci.sh --smoke`; green -> queued; conflict or red -> skipped and logged.
 
+The one installer after a landing (the queue runner only kicks this service): one pass at a time (autopilot.lock; a
+second kick finds BUSY) and one -O2 build at a time around the charmi-o2 checkout (publish_o2.sh's flock), which
+reuses the wave head's prebuild.
+
 Single writer: the autopilot NEVER pushes the trunk.  A seed or phase-B lane is a branch (new branch pushes only,
 never a force) plus `./x queue add --priority`; the queue runner is the only trunk writer (its push lock, its gate,
 its master-ci revert).  The decisions are pure functions (tests/unit/test_autopilot.py); the I/O goes through `Env`.
@@ -461,9 +465,26 @@ def status(env: Env) -> int:
     return 0
 
 
+def install_wrapper(bin_dir: str, name: str, target: str) -> None:
+    """`bin_dir/name`: a two-line wrapper that execs `target` (a tool of the main checkout), never a copy of it:
+    ~/.local/bin/charmi-master-ci was a Dec 6 copy that outlived the code it ran."""
+    path = os.path.join(bin_dir, name)
+    os.makedirs(bin_dir, exist_ok=True)
+    if os.path.islink(path):
+        os.unlink(path)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f'#!/bin/sh\nexec sh "{target}" "$@"\n')
+    os.chmod(path, 0o755)
+
+
+def install_wrappers() -> None:
+    install_wrapper(os.path.join(HOME, ".local", "bin"), "charmi-master-ci", os.path.join(MAIN_CHECKOUT, "tools", "master_ci.sh"))
+
+
 def systemctl_units(enable: bool) -> int:
     unit_dir = os.path.join(HOME, ".config", "systemd", "user")
     if enable:
+        install_wrappers()
         os.makedirs(unit_dir, exist_ok=True)
         for u in UNITS:
             shutil.copy2(os.path.join(HERE, "systemd", u), os.path.join(unit_dir, u))

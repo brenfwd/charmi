@@ -17,6 +17,7 @@ its notes), the stack-pointer test at run time, ``--main-stack`` /
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -171,6 +172,33 @@ class FrameSizeTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "")
 
+    def stack_report(self, text: str) -> str:
+        # `--stack-report`'s stderr for a program built at -O0.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_program(tmp, "app.charmi", text)
+            r = subprocess.run([*compiler.command(), "build", "--stack-report", path, "-o", os.path.join(tmp, "app")],
+                               capture_output=True, text=True, cwd=ROOT, env=dict(os.environ, CHARMI_NO_CACHE="1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stderr
+
+    def test_stack_report_rows_bound_each_entry(self):
+        # One row per entry: `main` reaches `mid` through an indirect call, the thread through its closure; each
+        # bound holds at least `mid`'s and `leaf`'s arrays (8000 + 16000 bytes), and the spawn's explicit size is
+        # the stack it is measured against.
+        err = self.stack_report(STACK_ENTRIES)
+        self.assertIn("stack report: each entry's worst-case stack bound", err)
+        main = re.search(r"main `main`: (\d+) bytes .* of 8388608 bytes \(8 MiB\)\n    path: main -> mid -> leaf\n", err)
+        self.assertIsNotNone(main, err)
+        self.assertGreaterEqual(int(main.group(1)), 24000)
+        spawned = re.search(r"thread `\{closure@app.charmi:(\d+):\d+\}` spawned at \S+app.charmi:\d+:\d+: (\d+) bytes .*"
+                            r" of 65536 bytes \(64 KiB\)\n    path: \{closure@app.charmi:\d+:\d+\} -> mid -> leaf\n", err)
+        self.assertIsNotNone(spawned, err)
+        self.assertGreaterEqual(int(spawned.group(2)), 24000)
+
+    def test_stack_report_names_a_recursion(self):
+        err = self.stack_report(FULL_DEPTH)
+        self.assertRegex(err, r"path: main -> show -> depth \(recursion, bounded by its `@recursive` counts\)")
+
     def test_stack_report_lists_the_whole_path(self):
         # CHARMI_STACK_REPORT: the entry's bound, each recursion's pieces and the largest frames on stderr,
         # also when the bound fits.
@@ -245,6 +273,34 @@ pub fn main() i32 {
     0
 }
 """
+
+STACK_ENTRIES = """
+import std.heap
+import std.thread
+
+fn leaf(salt: u64) u64 {
+    var buf = [0u64] ** 2000
+    for i in 0usize..2000 { buf[i] = salt +% i as u64 }
+    buf[1999]
+}
+fn mid(salt: u64) u64 {
+    var buf = [0u64] ** 1000
+    for i in 0usize..1000 { buf[i] = leaf(salt +% i as u64) }
+    buf[999]
+}
+fn small(salt: u64) u64 { salt +% 1 }
+fn pick(n: u64) fn(u64) u64 { if n == 0 { mid } else { small } }
+pub fn main() i32 {
+    let f = pick(0)
+    let x = f(3)
+    match thread.spawn(heap.page(), 64 * 1024, fn |x| () u64 { mid(x) }) {
+        Ok(h) => { let _ = h.join() },
+        Err(_) => {},
+    }
+    (x % 2).truncate(i32)
+}
+"""
+
 
 FULL_DEPTH = """
 extern "c" {
