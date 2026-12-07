@@ -19,11 +19,13 @@ import middle.lower.branch
 import middle.lower.copy_text
 import middle.lower.dead_operand
 import middle.lower.deep_eq.lower_args
+import middle.lower.emit
 import middle.lower.goto
 import middle.lower.heq
 import middle.lower.hty
 import middle.lower.hx
 import middle.lower.new_temp
+import middle.lower.nothing
 import middle.lower.op_place
 import middle.lower.op_ty
 import middle.lower.place_ty
@@ -37,6 +39,7 @@ import middle.lower.slice_base_tys
 import middle.lower.stabilize
 import middle.lower.to_temp
 import middle.lower.use_of
+import middle.lower.use_place
 import sema.hir
 import sema.hir.HExprKind
 import sema.hir.Hir
@@ -303,6 +306,232 @@ pub fn lower_slice_get(
             site: None
         }), sty, sp)?
     option_end(fl, x.ty, st, v, sp)
+}
+
+/// Element type of a mutable array ref (`&mut [N]T`) or mutable slice (`[]mut T`).
+fn seq_base_elem(ts: &Types, bt: TypeId) Abort!TypeId {
+    match ts.kind(bt) {
+        Ty.Slice(s) => Ok(s.to),
+        Ty.Ref(r) => match ts.kind(r.to) {
+            Ty.Array(a) => Ok(a.elem),
+            _ => Err(LOWER_ERROR),
+        },
+        _ => Err(LOWER_ERROR),
+    }
+}
+
+/// Emit a compiler-trusted raw slot move/write (`Assign { raw: true }`).
+fn emit_raw_assign(fl: &mut Fl, dest: Place, value: Rvalue, span: ?Span) Abort!void {
+    emit(fl, cir.Inst.Assign(cir.Assign {
+        dest: dest,
+        value: value,
+        span: span,
+        proven: false,
+        raw: true
+    }))
+}
+
+/// `xs.take(i)`: `if i < len { let old = xs[i]; xs[i] = None; old } else { None }`.
+@recursive(max_depth = 1024)
+pub fn lower_seq_take(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.SeqTake(g) = x.kind else { return Err(LOWER_ERROR) }
+    let bt = hty(h, g.base)?
+    errdefer var pending = Pending.init(h.alloc)
+    errdefer var pts = List(TypeId).init(h.alloc)
+    errdefer var ops = List(Operand).init(h.alloc)
+    let has = slice_base_tys(fl, h, hp, ts, c, g.base, bt, 1, &mut pts)?
+    let args = [g.base, g.index]
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        &args,
+        opt_list(has, &pts),
+        &[],
+        false,
+        &mut pending,
+        false,
+        &mut ops,
+    )?
+    let base = stabilize(fl, c, ts, *ops.get(0)?, Some((hx(h, g.base)?).span))?
+    let idx = stabilize(fl, c, ts, *ops.get(1)?, Some((hx(h, g.index)?).span))?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    pts.deinit()
+    ops.deinit()
+    let sp = Some(x.span)
+    let (length, _) = base_length(fl, c, ts, base, false)?
+    let ref_ty = ts.ref_to(x.ty, true)?
+    let cond = bin_temp(fl, c, ts, "lt", idx, length, types.USIZE, types.BOOL, sp)?
+    let result = new_temp(fl, c, x.ty, sp)?
+    let res_place = cir.local_place(cir.LocalId.try_from(result)?)
+    let some_bb = fl.b.new_block()?
+    let none_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, sp)
+    branch(fl, cond, some_bb, none_bb, sp)?
+    fl.b.switch_to(some_bb)
+    let r = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.IndexRef(cir.IndexRef { ty: ref_ty, ptr: base, index: idx, site: None }),
+        ref_ty,
+        sp,
+    )?
+    let slot = c.deref(op_place(r)?)?
+    let old_op = use_place(fl, c, ts, slot)?
+    emit_raw_assign(fl, res_place, use_of(old_op), sp)?
+    emit_raw_assign(fl, slot, make_enum_rv(x.ty, types.NONE_VARIANT, None), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(none_bb)
+    assign(fl, res_place, make_enum_rv(x.ty, types.NONE_VARIANT, None), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(join)
+    use_place(fl, c, ts, res_place)
+}
+
+/// Evaluates and stabilizes `(base, a, b)` for `xs.swap(a, b)`.
+@recursive(max_depth = 1024)
+fn lower_seq_swap_args(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    g: hir.HSeqSwap,
+    bt: TypeId,
+    sp: Span,
+) Abort!(Operand, Operand, Operand) {
+    errdefer var pending = Pending.init(h.alloc)
+    errdefer var pts = List(TypeId).init(h.alloc)
+    errdefer var ops = List(Operand).init(h.alloc)
+    let has = slice_base_tys(fl, h, hp, ts, c, g.base, bt, 2, &mut pts)?
+    let args = [g.base, g.a, g.b]
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        &args,
+        opt_list(has, &pts),
+        &[],
+        false,
+        &mut pending,
+        false,
+        &mut ops,
+    )?
+    let base = stabilize(fl, c, ts, *ops.get(0)?, Some((hx(h, g.base)?).span))?
+    let ia = stabilize(fl, c, ts, *ops.get(1)?, Some((hx(h, g.a)?).span))?
+    let ib = stabilize(fl, c, ts, *ops.get(2)?, Some((hx(h, g.b)?).span))?
+    finish_pending(fl, &mut pending, Some(sp))?
+    pending.deinit()
+    pts.deinit()
+    ops.deinit()
+    Ok((base, ia, ib))
+}
+
+/// Emits the in-bounds `ia != ib` three-move swap on `base[ia]` and `base[ib]`.
+fn emit_seq_swap_body(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    elem: TypeId,
+    base: Operand,
+    ia: Operand,
+    ib: Operand,
+    sp: ?Span,
+) Abort!void {
+    let ref_ty = ts.ref_to(elem, true)?
+    let ra_id = new_temp(fl, c, ref_ty, sp)?
+    let ra_place = cir.local_place(cir.LocalId.try_from(ra_id)?)
+    emit_raw_assign(
+        fl,
+        ra_place,
+        Rvalue.IndexRef(cir.IndexRef { ty: ref_ty, ptr: base, index: ia, site: None }),
+        sp,
+    )?
+    let rb = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.IndexRef(cir.IndexRef { ty: ref_ty, ptr: base, index: ib, site: None }),
+        ref_ty,
+        sp,
+    )?
+    let pa = c.deref(ra_place)?
+    let pb = c.deref(op_place(rb)?)?
+    let tmp_id = new_temp(fl, c, elem, sp)?
+    let tmp_place = cir.local_place(cir.LocalId.try_from(tmp_id)?)
+    let op_a = use_place(fl, c, ts, pa)?
+    emit_raw_assign(fl, tmp_place, use_of(op_a), sp)?
+    let op_b = use_place(fl, c, ts, pb)?
+    emit_raw_assign(fl, pa, use_of(op_b), sp)?
+    let op_t = use_place(fl, c, ts, tmp_place)?
+    emit_raw_assign(fl, pb, use_of(op_t), sp)
+}
+
+/// `xs.swap(i, j)`: `if i < len and j < len { if i != j { swap(xs[i], xs[j]) }; Some({}) } else { None }`.
+@recursive(max_depth = 1024)
+pub fn lower_seq_swap(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.SeqSwap(g) = x.kind else { return Err(LOWER_ERROR) }
+    let bt = hty(h, g.base)?
+    let elem = seq_base_elem(ts, bt)?
+    let (base, ia, ib) = lower_seq_swap_args(fl, h, hp, ts, c, g, bt, x.span)?
+    let sp = Some(x.span)
+    let (length, _) = base_length(fl, c, ts, base, false)?
+    let result = new_temp(fl, c, x.ty, sp)?
+    let res_place = cir.local_place(cir.LocalId.try_from(result)?)
+    let check_b_bb = fl.b.new_block()?
+    let in_bounds_bb = fl.b.new_block()?
+    let do_swap_bb = fl.b.new_block()?
+    let ok_bb = fl.b.new_block()?
+    let none_bb = fl.b.new_block()?
+    let join = fl.b.new_block()?
+    set_merge(fl, join, sp)
+    let ca = bin_temp(fl, c, ts, "lt", ia, length, types.USIZE, types.BOOL, sp)?
+    branch(fl, ca, check_b_bb, none_bb, sp)?
+    fl.b.switch_to(check_b_bb)
+    let cb = bin_temp(fl, c, ts, "lt", ib, length, types.USIZE, types.BOOL, sp)?
+    branch(fl, cb, in_bounds_bb, none_bb, sp)?
+    fl.b.switch_to(in_bounds_bb)
+    let cne = bin_temp(fl, c, ts, "ne", ia, ib, types.USIZE, types.BOOL, sp)?
+    branch(fl, cne, do_swap_bb, ok_bb, sp)?
+    fl.b.switch_to(do_swap_bb)
+    emit_seq_swap_body(fl, c, ts, elem, base, ia, ib, sp)?
+    goto(fl, ok_bb, sp)?
+    fl.b.switch_to(ok_bb)
+    assign(
+        fl,
+        res_place,
+        make_enum_rv(x.ty, types.SOME_VARIANT, Some(nothing(c, types.VOID)?)),
+        sp,
+    )?
+    goto(fl, join, sp)?
+    fl.b.switch_to(none_bb)
+    assign(fl, res_place, make_enum_rv(x.ty, types.NONE_VARIANT, None), sp)?
+    goto(fl, join, sp)?
+    fl.b.switch_to(join)
+    Ok(Operand.Copy(res_place))
 }
 
 /// Whether an instruction from link `from` on (this block) may write `local`:
