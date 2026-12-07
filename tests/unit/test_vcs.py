@@ -286,6 +286,24 @@ class Cases:
         write(other, "o.txt", "o\n")
         self.assertFalse(vcs.fast_forward(vcs.commit("diverge", cwd=other), self.main))  # not a fast-forward
 
+    def test_fast_forward_takes_a_detached_checkout_onto_the_branch(self) -> None:
+        # 2026-12-07: a detached main checkout made `./x queue restart` refuse; clean, it is taken onto the trunk
+        other = os.path.join(self.tmp, "pusher")
+        self.sh(self.tmp, "git", "clone", "-q", self.remote, other)
+        write(other, "new.txt", "n\n")
+        self.sh(other, "git", "add", "-A")
+        self.sh(other, "git", "commit", "-qm", "new")
+        self.sh(other, "git", "push", "-q", "origin", f"HEAD:{self.trunk}")
+        self.sh(self.main, "git", "fetch", "-q", "origin")
+        self.sh(self.main, "git", "checkout", "-q", "--detach")
+        if self.MODE == "jj":
+            self.sh(self.main, "jj", "bookmark", "delete", self.trunk)
+        self.assertEqual(vcs.branch(self.main), "")
+        self.assertTrue(vcs.fast_forward(f"origin/{self.trunk}", self.main, self.trunk))
+        self.assertEqual(vcs.branch(self.main), self.trunk)
+        self.assertEqual(vcs.rev(self.trunk, self.main), vcs.rev(f"origin/{self.trunk}", self.main))
+        self.assertTrue(os.path.exists(os.path.join(self.main, "new.txt")))
+
     def test_branch_delete(self) -> None:
         path = self.lane()
         vcs.worktree_remove(path, self.main)

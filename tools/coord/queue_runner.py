@@ -853,11 +853,11 @@ def update_checkout(main: str) -> None:
     from a worktree leaves this checkout behind.  A checkout off the trunk or with local commits is left alone."""
     if not fetch_or_log(main, TRUNK):
         return
-    branch = vcs.branch(main) or "HEAD"
-    if branch != TRUNK:
-        print(f"queue: {main} is on {branch}, not {TRUNK}: the runner runs its code", file=sys.stderr)
+    branch = vcs.branch(main)
+    if branch != TRUNK and (branch or vcs.status(main, untracked=False)):  # a clean detached HEAD is taken onto the trunk
+        print(f"queue: {main} is on {branch or 'a detached HEAD'}, not {TRUNK}: the runner runs its code", file=sys.stderr)
         return
-    if not vcs.fast_forward(ORIGIN_TRUNK, main):
+    if not vcs.fast_forward(ORIGIN_TRUNK, main, TRUNK):
         print(f"queue: {main} cannot fast-forward to {ORIGIN_TRUNK}: the runner runs its code", file=sys.stderr)
 
 
@@ -1287,20 +1287,6 @@ class Steps:
             if other_fix():
                 return ""
 
-    def publish(self) -> None:
-        """After a landing: build the -O2 compiler of the new master for the agents, in the background, so the next
-        train starts at once (in the foreground the -O2 build held 24 pending lanes for 10+ min after a landing,
-        2026-11-16).  A publish still running is left alone: the next landing's publishes the newer master.  Its
-        output goes to log_dir/train-publish.out; a failure is not fatal and nothing waits on it."""
-        self.background("publish", "tools/coord", "publish_o2.sh", ["sh"], "train-publish.out")
-
-    def candidate_seed(self) -> None:
-        """After a landing: build the new master's seed in the background (candidate_seed_args), named by its source
-        tree hash; the next train pins it once it is uploaded.  Uploading is off unless the queue directory has a
-        `seed-upload` file (a GitHub release is outward-facing).  Logs to log_dir/train-seed.out; a failure is not fatal."""
-        self.background("candidate", "tools", "coord/seed_step.py", [sys.executable, "-I"], "train-seed.out",
-                        args=candidate_seed_args(rev(self.worktree, "HEAD")))
-
     def fix_drift(self, paths: list[str]) -> tuple[bool, str]:
         """A fast lane's fmt and regen drift, committed (preflight would fail on it, and nothing in it is the
         author's to decide): `./x fmt` of the lane's changed Charmi files that preflight formats, then regen.
@@ -1330,59 +1316,6 @@ class Steps:
         done = systemctl("start", "--no-block", MASTER_CI_SERVICE)
         if done.returncode != 0:
             log(f"NOTE could not start {MASTER_CI_SERVICE}: {last_lines(done.stderr, 2)}")
-
-    def background(self, name: str, source_dir: str, script: str, interpreter: list[str], out_name: str,
-                   args: list[str] = ()) -> None:
-        """Runs `script` of a copy of the worktree's `source_dir` (the next train resets the worktree under it, and sh
-        reads a script as it runs) in the background; not again while an earlier run of it is alive."""
-        if not os.path.isfile(os.path.join(self.worktree, source_dir, script)):
-            return
-        script_name = os.path.basename(script)
-        pid_file = os.path.join(queue_dir(), f"{name}.pid")
-        with contextlib.suppress(FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
-            with open(pid_file, encoding="utf-8") as f:
-                pid = int(f.read().strip())
-            os.kill(pid, 0)
-            if not is_process_of(pid, script_name):  # the pid was reused by another process
-                raise ProcessLookupError(pid)
-            log(f"NOTE {script_name} still running from an earlier landing; not started again")
-            return
-        tools = os.path.join(queue_dir(), f"{name}-tools")
-        shutil.rmtree(tools, ignore_errors=True)
-        shutil.copytree(os.path.join(self.worktree, source_dir), tools)
-        os.makedirs(self.log_dir, exist_ok=True)
-        with open(os.path.join(self.log_dir, out_name), "w", encoding="utf-8") as out:
-            proc = subprocess.Popen([*interpreter, os.path.join(tools, script), *args], cwd=self.worktree,
-                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    start_new_session=True)
-        with open(pid_file, "w", encoding="utf-8") as f:
-            f.write(f"{proc.pid}\n")
-
-
-def is_publish_process(pid: int) -> bool:
-    return is_process_of(pid, "publish_o2.sh")
-
-
-def is_process_of(pid: int, script: str) -> bool:
-    """Whether `pid` runs `script` (its command line says so); true where nothing can tell."""
-    if not os.path.isdir("/proc"):
-        return ps_command_has(pid, script)
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return script.encode() in f.read()
-    except FileNotFoundError:
-        return False  # no such process
-    except OSError:
-        return True
-
-
-def ps_command_has(pid: int, script: str) -> bool:
-    """`is_process_of` without /proc (macOS): the command line from `ps`."""
-    try:
-        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return True
-    return script in p.stdout
 
 
 def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
@@ -3245,10 +3178,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
         if train:
             run_train(worktree, train, steps)
             after_landing(main)
-            if WAVE:  # TTFC: the autopilot installs the new compiler now (smoke only), not at its next timer tick
-                kick_autopilot()
-            steps.publish()
-            steps.candidate_seed()
+            kick_autopilot()  # the one installer: -O2 build (the wave head's prebuild), install, smoke
             idle_since = time.time()
             if args.once:
                 break
@@ -3261,7 +3191,8 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=N
 
 
 def kick_autopilot() -> None:
-    """Start the autopilot's install pass now (publish_o2, bootstrap, smoke); never waits."""
+    """Start the autopilot's install pass now (publish_o2, bootstrap, smoke), the only install after a landing: its
+    timer only catches what this misses.  Never waits."""
     done = systemctl("start", "--no-block", AUTOPILOT_SERVICE)
     if done.returncode != 0:
         log(f"NOTE could not start {AUTOPILOT_SERVICE}: {last_lines(done.stderr, 2)}")
