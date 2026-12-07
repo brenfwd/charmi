@@ -53,6 +53,14 @@ let app = App { auth: web.Auth.chain(&[.Tailscale, .Localhost]).operators(&["ada
 `web.route_table(ROUTES)` is the policy as text, one route per line (`GET /statusz  operator`): pin it in a test
 so a review sees every change.
 
+## Cross-site requests (CSRF)
+
+Nothing to write: std.http refuses a POST, PUT, PATCH or DELETE that a browser says another site sent (403 with
+the reason) before the provider chain runs.  Cookie principals (`Provider.Session`, and the proxy and localhost
+ones a browser reaches) are covered by it; `Provider.Bearer` requests without a cookie are exempt, since no page
+can forge the header.  A webhook route opts out with `.cross_origin()`; sockets check `Origin` before the upgrade.
+README "Security" and docs/decisions/unassigned/csrf-default.md have the details.
+
 ## Audit fields and tests
 
 Pass `who.id` to the ORM (`actor = $who.id`, `created_by = $who.id`).  A test gives its state

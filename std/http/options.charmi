@@ -6,7 +6,9 @@
 //   pass by default; `Options.hosts` adds the app's own names.  421 otherwise.
 // - Cross-origin writes: a method other than GET, HEAD or OPTIONS from another site's page (CSRF) is 403:
 //   `Sec-Fetch-Site` must be `same-origin` or `none`; without it, an `Origin` must name the request's own Host;
-//   with neither (curl, a server) it passes, as in Go's `http.CrossOriginProtection`.
+//   with neither (curl, a server) it passes, as in Go's `http.CrossOriginProtection`.  A bearer token without a
+//   cookie passes (no browser sends one on its own).  The 403 says why; the first one prints a hint on stderr
+//   (docs/decisions/unassigned/csrf-default.md).
 
 import std.ascii
 import std.http.parse
@@ -188,34 +190,73 @@ fn is_safe_method(method: []u8) bool { method == "GET" or method == "HEAD" or me
 /// literals, or a host the app allowed with `Options.hosts(..)`: a LAN name like `devhost` reached over plain
 /// http is same-origin when the Origin equals the Host; with no allowlist the check stays strict).  Neither header: not a browser's cross-origin request (curl, another server), so it passes.
 pub(package) fn is_cross_origin_write(opts: &Options, head: &Head) bool {
-    if is_safe_method(head.method) { return false }
+    cross_origin_refusal(opts, head) is Some(_)
+}
+
+/// Why `head` is refused as a cross-origin write (the text of its 403), or None when it may run (see
+/// `is_cross_origin_write`).  A request that carries `Authorization: Bearer` and no `Cookie` passes whatever its
+/// headers say: a browser never attaches a bearer token by itself, so another site's page cannot forge one (Basic
+/// credentials are not exempt: a browser does resend those).
+pub(package) fn cross_origin_refusal(opts: &Options, head: &Head) ?[]u8 {
+    if is_safe_method(head.method) { return None }
     if head.header_count("sec-fetch-site") > 1 or head.header_count("origin") > 1 {
-        return true
+        return Some("duplicate Sec-Fetch-Site or Origin header")
     }
+    if is_bearer_only(head) { return None }
     if head.header("sec-fetch-site") is Some(site) {
-        return site != "same-origin" and site != "none"
+        if site == "same-origin" or site == "none" { return None }
+        return Some("Sec-Fetch-Site says another site's page sent it")
     }
-    let origin = head.header("origin") ?? return false
+    let origin = head.header("origin") ?? return None
     let (insecure, authority) = if mem.starts_with(u8, origin, "https://") {
-        (false, origin.slice(8, origin.len) ?? return true)
+        (false, origin.slice(8, origin.len) ?? "")
     } else if mem.starts_with(u8, origin, "http://") {
-        (true, origin.slice(7, origin.len) ?? return true)
+        (true, origin.slice(7, origin.len) ?? "")
     } else {
-        return true  // `null` (sandboxed/file page) or non-HTTP scheme
+        return Some("Origin is not an http(s) origin")  // `null` (sandboxed/file page) or non-HTTP scheme
     }
     if insecure {
         let name = host_name(authority)
-        if not (is_local_name(name) or is_listed_host(opts, name)) { return true }
+        if not (is_local_name(name) or is_listed_host(opts, name)) {
+            return Some("Origin is plain http:// for a host not listed in Options.hosts")
+        }
     }
-    not ascii.eq_ignore_case(authority, head.header("host") ?? "")
+    if ascii.eq_ignore_case(authority, head.header("host") ?? "") { return None }
+    Some("Origin does not match Host")
+}
+
+/// Whether the request's only credential is a bearer token: `Authorization: Bearer ...` and no `Cookie`.
+fn is_bearer_only(head: &Head) bool {
+    if head.header("cookie") is Some(_) { return false }
+    let auth = head.header("authorization") ?? return false
+    let scheme = auth.slice(0, 7) ?? return false
+    ascii.eq_ignore_case(scheme, "bearer ")
 }
 
 /// The server-wide part of the guard its connections share: whether the hint for a refused Host was printed
 /// (once per server, on fd 2, as `pipe.TapStderr` does: a diagnostic, not the program's output).
 pub(package) const Guard = struct {
     warned: Atomic(bool),
+    warned_origin: Atomic(bool),
 
-    pub fn init() Guard { Guard { warned: Atomic(bool).init(false) } }
+    pub fn init() Guard {
+        Guard { warned: Atomic(bool).init(false), warned_origin: Atomic(bool).init(false) }
+    }
+
+    /// Prints, the first time only, that a cross-origin write was refused, why, and how to take it.
+    pub fn refused_origin(self: &Self, method: []u8, path: []u8, why: []u8) void {
+        if self.warned_origin.swap(true, .AcqRel) { return }
+        let parts = [
+            "std.http: refused cross-origin ",
+            method,
+            " ",
+            path,
+            " (403): ",
+            why,
+            ".  help: a webhook or public API takes them with `http.post(..).cross_origin()`; another public name of this app goes in `Options.hosts`\n",
+        ]
+        for part in parts { let _ = os.write_fd(2, part) }
+    }
 
     /// Prints, the first time only, why a Host was refused and how to allow it.
     pub fn refused_host(self: &Self, host: []u8, lists_full: bool) void {
@@ -238,8 +279,9 @@ pub(package) const Guard = struct {
     }
 
     pub fn deinit(self: Self) void {
-        let Guard { warned } = self
+        let Guard { warned, warned_origin } = self
         warned.deinit()
+        warned_origin.deinit()
     }
 }
 
@@ -288,6 +330,61 @@ test "Host: host and hosts add to the names, so a fixed name and a setting combi
     testing.expect(host_allowed(&full, Some("a.example")))?
     testing.expect(not host_allowed(&full, Some("late.example")))?
     testing.expect(full.host_lists_full)?
+}
+
+/// The refusal of the request `raw` (a whole head), for a test.
+fn refusal_of(raw: []u8) ?[]u8 {
+    let opts = Options.default()
+    let lim = opts.limits
+    match parse.parse_head(raw, &lim) {
+        parse.Parsed.Done(h) => cross_origin_refusal(&opts, &h),
+        _ => Some("parse failed"),
+    }
+}
+
+test "cross_origin_refusal: a reason for each refusal; bearer tokens without a cookie pass" {
+    testing.expect_eq(
+        ?[]u8,
+        Some("Sec-Fetch-Site says another site's page sent it"),
+        refusal_of(
+            "POST /api HTTP/1.1\r\nHost: localhost:8080\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        ),
+    )?
+    testing.expect_eq(
+        ?[]u8,
+        Some("Origin does not match Host"),
+        refusal_of(
+            "POST /api HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: https://evil.example\r\n\r\n",
+        ),
+    )?
+    testing.expect_eq(
+        ?[]u8,
+        Some("Origin is not an http(s) origin"),
+        refusal_of("POST /api HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: null\r\n\r\n"),
+    )?
+    testing.expect_eq(
+        ?[]u8,
+        None,
+        refusal_of(
+            "POST /api HTTP/1.1\r\nHost: localhost:8080\r\nSec-Fetch-Site: cross-site\r\nAuthorization: bearer abc\r\n\r\n",
+        ),
+    )?
+    testing.expect(
+        refusal_of(
+            "Sec-Fetch-Site: cross-site\r\nAuthorization: Bearer abc\r\nCookie: s=1\r\n",
+        ) is Some(_),
+    )?
+    testing.expect(
+        refusal_of(
+            "POST /api HTTP/1.1\r\nHost: localhost:8080\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Basic dTpw\r\n\r\n",
+        ) is Some(_),
+    )?
+    // A cookie and neither browser header: not a browser's cross-site request (every current browser sends one).
+    testing.expect_eq(
+        ?[]u8,
+        None,
+        refusal_of("POST /api HTTP/1.1\r\nHost: localhost:8080\r\nCookie: s=1\r\n\r\n"),
+    )?
 }
 
 test "is_cross_origin_write: a cleartext Origin passes only for an allowed host" {
