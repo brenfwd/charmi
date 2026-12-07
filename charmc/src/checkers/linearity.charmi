@@ -23,6 +23,8 @@ import checkers.dataflow.RoundQueue
 import checkers.linearity.defers.Named
 import checkers.linearity.defers.takes
 import checkers.linearity.defers.warn_dead_defers
+import checkers.linearity.optnone
+import checkers.linearity.optnone_state.OptNone
 import checkers.linearity.paths.Path
 import checkers.linearity.paths.block_order
 import checkers.linearity.paths.check_terminators
@@ -1109,13 +1111,16 @@ fn block_in(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
+    opt: &mut OptNone,
     g: &Cfg,
     nb: u32,
     b: cir.BlockId,
     out: u32,
 ) Abort!void {
     var edges = List(Edge).init(k.alloc)
-    let r = block_in_in(k, c, ts, ds, sts, g, nb, b, out, &mut edges)
+    var preds = List(?cir.BlockId).init(k.alloc)
+    let r = block_in_in(k, c, ts, ds, sts, opt, g, nb, b, out, &mut edges, &mut preds)
+    preds.deinit()
     edges.deinit()
     r
 }
@@ -1126,17 +1131,25 @@ fn block_in_in(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
+    opt: &mut OptNone,
     g: &Cfg,
     nb: u32,
     b: cir.BlockId,
     out: u32,
     edges: &mut List(Edge),
+    preds: &mut List(?cir.BlockId),
 ) Abort!void {
-    if b == 0 { edges.push(Edge { slot: slot(nb, S_INIT), back: false })? }
+    if b == 0 {
+        edges.push(Edge { slot: slot(nb, S_INIT), back: false })?
+        preds.push(None)?
+    }
     for p in preds_of(g, b) {
         if not sts.holds(bslot(p)) { continue }
         edges.push(Edge { slot: bslot(p), back: rpo_of(g, p) >= rpo_of(g, b) })?
+        preds.push(Some(p))?
     }
+    let f = c.func(k.fid)?
+    optnone.join_preds(opt, c, f, b, preds.as_slice())?
     if edges.len() == 0 {
         sts.copy(slot(nb, S_INIT), out)
         return Ok()
@@ -1151,12 +1164,13 @@ fn fixpoint(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
+    opt: &mut OptNone,
     g: &Cfg,
     nb: u32,
 ) Abort!void {
     let n = u32.try_from(g.order.len())?
     var q = RoundQueue.init(k.alloc, n)?
-    let r = fixpoint_in(k, c, ts, ds, sts, g, nb, &mut q)
+    let r = fixpoint_in(k, c, ts, ds, sts, opt, g, nb, &mut q)
     // phases counters `linearity_visits` / `linearity_blocks` (item 7).
     q.deinit()
     r
@@ -1168,6 +1182,7 @@ fn fixpoint_in(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
+    opt: &mut OptNone,
     g: &Cfg,
     nb: u32,
     q: &mut RoundQueue,
@@ -1179,9 +1194,10 @@ fn fixpoint_in(
         let pos = q.pop() ?? break
         if q.visits > limit { return Err(Abort.Internal) }
         let b = *g.order.get(pos as usize)?
-        block_in(k, c, ts, ds, sts, g, nb, b, work)?
-        transfer_block(k, c, ts, ds, sts, work, b)?
-        if not sts.holds(bslot(b)) or not sts.equals(bslot(b), work) {
+        block_in(k, c, ts, ds, sts, opt, g, nb, b, work)?
+        transfer_block(k, c, ts, ds, sts, opt, work, b)?
+        let opt_changed = opt.store_block(b)?
+        if not sts.holds(bslot(b)) or not sts.equals(bslot(b), work) or opt_changed {
             sts.copy(work, bslot(b))
             let bb = c.block(f, b)?
             let (cnt, x, y) = cir.successors(&bb.term)
@@ -1212,7 +1228,15 @@ fn run_cfg(k: &mut Checker, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, g: &m
     let nn = u32.try_from(k.nodes.len())?
     let nt = u32.try_from(k.tracked.len())?
     var sts = States.init(k.alloc, nb +% 3, nn, nt)?
-    let r = run_states(k, c, ts, ds, g, &mut sts, nb)
+    var opt = match OptNone.init(k.alloc, c, ts, f, nb) {
+        Ok(o) => o,
+        Err(e) => {
+            sts.deinit()
+            return Err(e)
+        },
+    }
+    let r = run_states(k, c, ts, ds, g, &mut sts, &mut opt, nb)
+    opt.deinit()
     sts.deinit()
     r
 }
@@ -1224,18 +1248,19 @@ fn run_states(
     ds: &mut Diagnostics,
     g: &Cfg,
     sts: &mut States,
+    opt: &mut OptNone,
     nb: u32,
 ) Abort!void {
     initial_state(k, sts, slot(nb, S_INIT))
     k.report = false
-    fixpoint(k, c, ts, ds, sts, g, nb)?
+    fixpoint(k, c, ts, ds, sts, opt, g, nb)?
     sts.check_alloc()?
     k.report = true
     let tmp = slot(nb, S_TMP)
     for b in g.order.as_slice() {
         k.cur_block = Some(b)
-        block_in(k, c, ts, ds, sts, g, nb, b, tmp)?
-        transfer_block(k, c, ts, ds, sts, tmp, b)?
+        block_in(k, c, ts, ds, sts, opt, g, nb, b, tmp)?
+        transfer_block(k, c, ts, ds, sts, opt, tmp, b)?
     }
     sts.check_alloc()?
     note_folded_exits(k, ds)

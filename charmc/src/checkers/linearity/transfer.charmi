@@ -17,6 +17,8 @@ import checkers.linearity.is_deferred_call_at
 import checkers.linearity.live_obligations
 import checkers.linearity.mark_moved
 import checkers.linearity.name_of
+import checkers.linearity.optnone
+import checkers.linearity.optnone_state.OptNone
 import checkers.linearity.paths.Path
 import checkers.linearity.paths.disposable
 import checkers.linearity.paths.empty_path
@@ -56,7 +58,9 @@ import sema.types
 import sema.types.Types
 import sema.types_kind.is_copyable
 import sema.types_kind.is_linear
+import sema.types_preds.is_option
 import std.collections.List
+import support.ids
 
 /// Every node overlapping `path` must be LIVE; else L0101 (L0105 for a
 /// linear closure called twice).  True if the place is usable.
@@ -511,12 +515,96 @@ pub fn part_msg(
     Ok(ds.since(m))
 }
 
+fn report_through_deref_l0003(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &Types,
+    ds: &mut Diagnostics,
+    ty: support.ids.TypeId,
+    span: ?Span,
+) Abort!void {
+    let m = ds.mark()
+    ds.push("assignment through a reference overwrites an unconsumed linear value of type `")?
+    push_type(ds, ts, ty)?
+    ds.push("`")?
+    let msg = ds.since(m)
+    let is_opt = is_option(ts, ty)
+    let label = ds.text(
+        if is_opt {
+            "old value may be `Some` and would be dropped here"
+        } else {
+            "the old value would be dropped here"
+        },
+    )?
+    var x = ex(label)
+    x.help = Some(
+        ds.text(
+            if is_opt {
+                "prove the slot is empty first (e.g. `if slot is None { ... }` or `mem.take`), or use `mem.fill` / `mem.replace` (std.mem)"
+            } else {
+                "use a function that swaps or returns the old value instead"
+            },
+        )?,
+    )
+    error(k, c, ds, "L0003", None, span, msg, x)
+}
+
+fn report_overwrite_l0003(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    n: u32,
+    span: ?Span,
+) Abort!void {
+    // A `defer` naming the whole value releases it only at the exits (lane defer-linear): name its call.
+    let naming_defer: ?Span = if n == 0 and span is Some(at) {
+        pending_defer_naming(k, tr.local.id, at)
+    } else {
+        None
+    }
+    let deferred_call: ?Text = match naming_defer {
+        Some(r) => deferred_call_text(ds, r)?,
+        None => None,
+    }
+    let m = ds.mark()
+    ds.push("assignment overwrites ")?
+    describe(k, ts, ds, tr, n)?
+    ds.push(", which has not been consumed")?
+    let msg = ds.since(m)
+    var x = ex(ds.text("old value would be dropped here")?)
+    let help_mark = ds.mark()
+    let is_opt = is_option(ts, k.node(tr, n)?.ty)
+    if deferred_call is Some(call) {
+        ds.push("the `defer` releases ")?
+        name_of(k, ds, tr, n)?
+        ds.push(" only at the exits, not before an assignment: release the old value first with `")?
+        ds.push_text(call)?
+        ds.push("` (decisions D-1620)")?
+    } else if is_opt {
+        ds.push("consume ")?
+        name_of(k, ds, tr, n)?
+        ds.push(
+            " before assigning a new value, prove it is `None` first (`is None` / `mem.take`), or use `mem.fill` (std.mem)",
+        )?
+    } else {
+        ds.push("consume ")?
+        name_of(k, ds, tr, n)?
+        ds.push(" before assigning a new value")?
+    }
+    x.help = Some(ds.since(help_mark))
+    if naming_defer is Some(r) { x.extra = Some(defer_exits_label(ds, r)?) }
+    error(k, c, ds, "L0003", Some(*tr), span, msg, x)
+}
+
 pub fn assign_place(
     k: &mut Checker,
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
+    opt: &mut OptNone,
     s: u32,
     dest: Place,
     span: ?Span,
@@ -545,17 +633,9 @@ pub fn assign_place(
         let ty = c.place_type(ts, f, dest)?
         if is_linear(ts, ty)? and
             not (k.raw_assign and in_raw_memory(c, ts, f, dest)?) and
+            not optnone.is_place_known_none(opt, c, ts, f, dest)? and
             k.report {
-            let m = ds.mark()
-            ds.push(
-                "assignment through a reference overwrites an unconsumed linear value of type `",
-            )?
-            push_type(ds, ts, ty)?
-            ds.push("`")?
-            let msg = ds.since(m)
-            var x = ex(ds.text("the old value would be dropped here")?)
-            x.help = Some(ds.text("use a function that swaps or returns the old value instead")?)
-            error(k, c, ds, "L0003", None, span, msg, x)?
+            report_through_deref_l0003(k, c, ts, ds, ty, span)?
         }
         return Ok()
     }
@@ -566,10 +646,10 @@ pub fn assign_place(
     if sts.conf(s, ti) { return Ok() }
     let eff = k.effective_path(&tr, &path)
     if eff.len != path.len {
-        return assign_untracked_part(k, c, ts, ds, sts, s, &tr, &eff, dest, span)
+        return assign_untracked_part(k, c, ts, ds, sts, opt, s, &tr, &eff, dest, span)
     }
     var anc = List(u32).init(k.alloc)
-    let r = assign_place_in(k, c, ts, ds, sts, s, &tr, &eff, span, &mut anc)
+    let r = assign_place_in(k, c, ts, ds, sts, opt, s, &tr, &eff, span, &mut anc)
     anc.deinit()
     r
 }
@@ -580,6 +660,7 @@ pub fn assign_place_in(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
+    opt: &mut OptNone,
     s: u32,
     tr: &Tracked,
     eff: &Path,
@@ -603,47 +684,18 @@ pub fn assign_place_in(
     k.nodes_rel(tr, path_slice(eff), 0, list)?
     var live = List(u32).init(k.alloc)
     let r = live_obligations(k, sts, s, tr.index, &list, &mut live)
-    let first = live.get(0)
-    let first_live = match first {
+    let first_live = match live.get(0) {
         Some(x) => Some(*x),
         None => None,
     }
+    let all_none = match r {
+        Ok(_) => optnone.all_nodes_known_none(opt, k, ts, tr, live.as_slice()),
+        Err(e) => Err(e),
+    }
     live.deinit()
-    r?
-    if first_live is Some(n) and k.report {
-        // A `defer` naming the whole value releases it only at the exits (lane defer-linear): name its call.
-        let naming_defer: ?Span = if n == 0 and span is Some(at) {
-            pending_defer_naming(k, tr.local.id, at)
-        } else {
-            None
-        }
-        let deferred_call: ?Text = match naming_defer {
-            Some(r) => deferred_call_text(ds, r)?,
-            None => None,
-        }
-        let m = ds.mark()
-        ds.push("assignment overwrites ")?
-        describe(k, ts, ds, tr, n)?
-        ds.push(", which has not been consumed")?
-        let msg = ds.since(m)
-        var x = ex(ds.text("old value would be dropped here")?)
-        let m2 = ds.mark()
-        if deferred_call is Some(call) {
-            ds.push("the `defer` releases ")?
-            name_of(k, ds, tr, n)?
-            ds.push(
-                " only at the exits, not before an assignment: release the old value first with `",
-            )?
-            ds.push_text(call)?
-            ds.push("` (decisions D-1620)")?
-        } else {
-            ds.push("consume ")?
-            name_of(k, ds, tr, n)?
-            ds.push(" before assigning a new value")?
-        }
-        x.help = Some(ds.since(m2))
-        if naming_defer is Some(r) { x.extra = Some(defer_exits_label(ds, r)?) }
-        error(k, c, ds, "L0003", Some(*tr), span, msg, x)?
+    let known_empty = all_none?
+    if first_live is Some(n) and not known_empty and k.report {
+        report_overwrite_l0003(k, c, ts, ds, tr, n, span)?
     }
     set_nodes(tr, sts, s, &list, LIVE)
     Ok()
@@ -656,6 +708,7 @@ pub fn assign_untracked_part(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &States,
+    opt: &mut OptNone,
     s: u32,
     tr: &Tracked,
     eff: &Path,
@@ -689,7 +742,7 @@ pub fn assign_untracked_part(
     }
     let f = c.func(k.fid)?
     let ty = c.place_type(ts, f, dest)?
-    if is_linear(ts, ty)? and k.report {
+    if is_linear(ts, ty)? and not optnone.is_place_known_none(opt, c, ts, f, dest)? and k.report {
         let pn = place_name(c, ts, ds, f, dest)?
         let m = ds.mark()
         ds.push("assignment overwrites `")?
@@ -702,7 +755,13 @@ pub fn assign_untracked_part(
         let m2 = ds.mark()
         ds.push("consume `")?
         ds.push_text(pn)?
-        ds.push("` before assigning a new value")?
+        if is_option(ts, ty) {
+            ds.push(
+                "` before assigning a new value, prove it is `None` first (`is None` / `mem.take`), or use `mem.fill` (std.mem)",
+            )?
+        } else {
+            ds.push("` before assigning a new value")?
+        }
         x.help = Some(ds.since(m2))
         error(k, c, ds, "L0003", Some(*tr), span, msg, x)?
     }
@@ -726,12 +785,47 @@ pub fn subtree_live(
     r2
 }
 
+fn transfer_optnone_post(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    inst: &Inst,
+) Abort!void {
+    match *inst {
+        Inst.Assign(a) => optnone.after_assign(opt, c, ts, f, &a),
+        Inst.Call(call) => optnone.after_call(opt, c, ts, f, &call),
+        Inst.StorageLive(x) => {
+            optnone.kill_local(opt, x.local.raw())
+            Ok()
+        },
+        Inst.StorageDead(x) => {
+            optnone.kill_local(opt, x.local.raw())
+            Ok()
+        },
+        Inst.Destructure(d) => {
+            optnone.kill_local(opt, d.place.local.raw())
+            Ok()
+        },
+        Inst.IterEnd(x) => {
+            optnone.kill_local(opt, x.place.local.raw())
+            Ok()
+        },
+        Inst.Forget(x) => {
+            optnone.kill_local(opt, x.place.local.raw())
+            Ok()
+        },
+        _ => Ok(),
+    }
+}
+
 pub fn transfer_inst(
     k: &mut Checker,
     c: &Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
+    opt: &mut OptNone,
     s: u32,
     inst: &Inst,
 ) Abort!void {
@@ -740,7 +834,7 @@ pub fn transfer_inst(
         Inst.Assign(a) => {
             k.raw_assign = a.raw
             use_rvalue(k, c, ts, ds, sts, s, &a.value, span)?
-            assign_place(k, c, ts, ds, sts, s, a.dest, span)?
+            assign_place(k, c, ts, ds, sts, opt, s, a.dest, span)?
             k.raw_assign = false
         },
         Inst.Call(call) => {
@@ -759,7 +853,7 @@ pub fn transfer_inst(
                 uo(k, c, ts, ds, sts, s, op, span)?
             }
             if call.dest is Some(d) {
-                assign_place(k, c, ts, ds, sts, s, d, span)?
+                assign_place(k, c, ts, ds, sts, opt, s, d, span)?
             }
         },
         Inst.StorageLive(x) => {
@@ -960,6 +1054,7 @@ pub fn transfer_block(
     ts: &mut Types,
     ds: &mut Diagnostics,
     sts: &mut States,
+    opt: &mut OptNone,
     s: u32,
     bid: cir.BlockId,
 ) Abort!void {
@@ -971,7 +1066,8 @@ pub fn transfer_block(
             if inst is Inst.ErrDeferEnd(e) and (e.id as i64) == sts.skip(s) { sts.set_skip(s, -1) }
             continue
         }
-        transfer_inst(k, c, ts, ds, sts, s, &inst)?
+        transfer_inst(k, c, ts, ds, sts, opt, s, &inst)?
+        transfer_optnone_post(opt, c, ts, f, &inst)?
     }
     if sts.skip(s) < 0 { transfer_term(k, c, ts, ds, sts, s, bid)? }
     Ok()

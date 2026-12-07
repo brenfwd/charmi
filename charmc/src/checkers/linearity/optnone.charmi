@@ -1,0 +1,1157 @@
+// optnone: flow-sensitive `known-None` tracking for `?Linear` slots.
+//
+// Proves when a `?T` place (local, field, array/slice/List element, or behind `&mut`)
+// holds `None` so assigning to it does not overwrite a live linear value (L0003).
+
+import checkers.linearity.Checker
+import checkers.linearity.optnone_state.Alias
+import checkers.linearity.optnone_state.BoolFact
+import checkers.linearity.optnone_state.KeyPool
+import checkers.linearity.optnone_state.MAX_EXPAND_ELEMS
+import checkers.linearity.optnone_state.MAX_KEY_STEPS
+import checkers.linearity.optnone_state.OptNone
+import checkers.linearity.optnone_state.OptState
+import checkers.linearity.optnone_state.Step
+import checkers.linearity.optnone_state.alias_eq
+import checkers.linearity.optnone_state.is_unaliased_local_deref
+import checkers.linearity.optnone_state.key_is_known_none
+import checkers.linearity.optnone_state.key_mentions_local
+import checkers.linearity.optnone_state.keys_overlap
+import checkers.linearity.state.Tracked
+import checkers.linearity.transfer.op_place
+import diagnostics.Abort
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Function
+import middle.cir.Inst
+import middle.cir.Operand
+import middle.cir.Place
+import middle.cir.Proj
+import middle.cir.Rvalue
+import middle.cir.Terminator
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import sema.types_kind.contains_mut_ref
+import sema.types_preds.is_option
+import std.collections.List
+import std.mem
+import support.ids.TypeId
+
+// -- place resolution ---------------------------------------------------------
+
+fn const_u64(c: &Cir, cid: cir.ConstId) ?u64 {
+    let k = c.consts.get(cid) ?? return None
+    match k.value {
+        cir.ConstValue.Int(b) => if b.neg { None } else { u64.try_from(b.mag) },
+        _ => None,
+    }
+}
+
+fn const_bool_val(c: &Cir, cid: cir.ConstId) ?bool {
+    let k = c.consts.get(cid) ?? return None
+    match k.value {
+        cir.ConstValue.Bool(b) => Some(b),
+        cir.ConstValue.Int(b) => if b.neg {
+            None
+        } else if b.mag == 0 {
+            Some(false)
+        } else if b.mag == 1 {
+            Some(true)
+        } else {
+            None
+        },
+        _ => None,
+    }
+}
+
+fn resolve_index_operand(c: &Cir, state: &OptState, op: Operand) ?Step {
+    if op is Operand.Const(cid) {
+        let n = const_u64(c, cid) ?? return None
+        let u = u32.try_from(n) ?? return None
+        return Some(Step.ConstIdx(u))
+    }
+    let (pl, _) = op_place(op) ?? return None
+    if pl.proj.len != 0 { return None }
+    var cur = pl.local.raw()
+    for _ in 0..8 {
+        match state.get_alias(cur) {
+            Some(Alias.CopyLocal(next)) => { cur = next },
+            Some(Alias.ConstInt(n)) => {
+                let u = u32.try_from(n) ?? return None
+                return Some(Step.ConstIdx(u))
+            },
+            _ => return Some(Step.DynIdx(cur)),
+        }
+    }
+    Some(Step.DynIdx(cur))
+}
+
+fn copy_alias_target(pool: &KeyPool, target: u32, buf: &mut [32]Step) ?(u32, usize) {
+    let te = pool.entry(target) ?? return None
+    let tsteps = pool.key_steps(te)
+    if tsteps.len > MAX_KEY_STEPS { return None }
+    for i in 0..tsteps.len {
+        let step = *(tsteps.get(i) ?? return None)
+        if i < 32 { (*buf)[i] = step }
+    }
+    Some((te.root, tsteps.len))
+}
+
+fn proj_to_step(ts: &Types, cur_ty: TypeId, p: Proj) ?Step {
+    match p {
+        Proj.Deref => if ts.kind(cur_ty) is Ty.RawPtr(_) { None } else { Some(Step.Deref) },
+        Proj.Field(fld) => Some(Step.Field(fld.index)),
+        Proj.Index(ix) => Some(Step.ConstIdx(ix.index)),
+        Proj.Variant(_) => None,
+    }
+}
+
+/// Resolve a CIR `Place` to its canonical `KeyId` (`None` if raw pointer, variant payload, or too deep).
+pub fn resolve_place(
+    pool: &mut KeyPool,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    state: &OptState,
+    place: Place,
+) Abort!?u32 {
+    let loc = c.local(f, place.local) ?? return Ok(None)
+    let ps = c.proj_list(place)
+    var root = place.local.raw()
+    var buf: [32]Step = [Step.Deref] ** 32
+    var n: usize = 0
+    var pi: usize = 0
+    var cur_ty = loc.ty
+    if ps.len > 0 and (*ps.get(0)? is Proj.Deref) {
+        if ts.kind(cur_ty) is Ty.RawPtr(_) { return Ok(None) }
+        if state.get_alias(root) is Some(Alias.Ref(target)) {
+            let (troot, tlen) = copy_alias_target(pool, target, &mut buf) ?? return Ok(None)
+            root = troot
+            n = tlen
+            cur_ty = cir.projected_type(ts, cur_ty, *ps.get(0)?)?
+            pi = 1
+        }
+    }
+    while pi < ps.len {
+        let p = *ps.get(pi)?
+        if n >= MAX_KEY_STEPS { return Ok(None) }
+        let step = proj_to_step(ts, cur_ty, p) ?? return Ok(None)
+        if n < 32 { buf[n] = step }
+        n +%= 1
+        cur_ty = cir.projected_type(ts, cur_ty, p)?
+        pi +%= 1
+    }
+    pool.intern(root, buf.slice(0, n) ?? &[])
+}
+
+fn resolve_ref_target(
+    pool: &mut KeyPool,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    state: &OptState,
+    op: Operand,
+) Abort!?u32 {
+    let (pl, _) = op_place(op) ?? return Ok(None)
+    if pl.proj.len == 0 {
+        var cur = pl.local.raw()
+        for _ in 0..8 {
+            match state.get_alias(cur) {
+                Some(Alias.Ref(k)) => return Ok(Some(k)),
+                Some(Alias.CopyLocal(next)) => { cur = next },
+                _ => break,
+            }
+        }
+        let lid = cir.LocalId.try_from(cur) ?? return Ok(None)
+        let loc = c.local(f, lid) ?? return Ok(None)
+        if not (ts.kind(loc.ty) is Ty.Ref(_)) { return Ok(None) }
+        let step: [_]Step = [Step.Deref]
+        return pool.intern(cur, &step)
+    }
+    let ty = c.place_type(ts, f, pl)?
+    if not (ts.kind(ty) is Ty.Ref(_)) { return Ok(None) }
+    let base = resolve_place(pool, c, ts, f, state, pl)? ?? return Ok(None)
+    pool.extend_step(base, Step.Deref)
+}
+
+fn resolve_index_base(
+    pool: &mut KeyPool,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    state: &OptState,
+    op: Operand,
+) Abort!?u32 {
+    let (pl, _) = op_place(op) ?? return Ok(None)
+    if pl.proj.len == 0 {
+        var cur = pl.local.raw()
+        for _ in 0..8 {
+            match state.get_alias(cur) {
+                Some(Alias.Ref(k)) => return Ok(Some(k)),
+                Some(Alias.SliceOf(k)) => return pool.extend_step(k, Step.Slice),
+                Some(Alias.CopyLocal(next)) => { cur = next },
+                _ => break,
+            }
+        }
+        let lid = cir.LocalId.try_from(cur) ?? return Ok(None)
+        let loc = c.local(f, lid) ?? return Ok(None)
+        match ts.kind(loc.ty) {
+            Ty.Slice(_) => {
+                let st: [_]Step = [Step.Slice]
+                return pool.intern(cur, &st)
+            },
+            Ty.Ref(r) => if ts.kind(r.to) is Ty.Array(_) {
+                let st: [_]Step = [Step.Deref]
+                return pool.intern(cur, &st)
+            },
+            _ => {},
+        }
+        return Ok(None)
+    }
+    let ty = c.place_type(ts, f, pl)?
+    let base = resolve_place(pool, c, ts, f, state, pl)? ?? return Ok(None)
+    match ts.kind(ty) {
+        Ty.Slice(_) => pool.extend_step(base, Step.Slice),
+        Ty.Ref(_) => pool.extend_step(base, Step.Deref),
+        _ => Ok(None),
+    }
+}
+
+// -- kill helpers -------------------------------------------------------------
+
+fn kill_all_facts(state: &mut OptState) void {
+    state.known_none.clear()
+    state.bool_facts.clear()
+    state.disc_of.clear()
+}
+
+fn alias_mentions_local(pool: &KeyPool, alias: Alias, local: u32) bool {
+    match alias {
+        Alias.CopyLocal(src) => src == local,
+        Alias.Ref(k) => key_mentions_local(pool, k, local),
+        Alias.SliceOf(k) => key_mentions_local(pool, k, local),
+        Alias.ConstInt(_) => false,
+    }
+}
+
+fn filter_local_known_and_aliases(pool: &KeyPool, state: &mut OptState, local: u32) void {
+    var w: usize = 0
+    for i in 0..state.known_none.len() {
+        let k = *(state.known_none.get(i) ?? break)
+        if key_mentions_local(pool, k, local) { continue }
+        if state.known_none.get_mut(w) is Some(slot) { *slot = k }
+        w +%= 1
+    }
+    state.known_none.truncate(w)
+    w = 0
+    for i in 0..state.aliases.len() {
+        let e = *(state.aliases.get(i) ?? break)
+        if e.local == local or alias_mentions_local(pool, e.val, local) { continue }
+        if state.aliases.get_mut(w) is Some(slot) { *slot = e }
+        w +%= 1
+    }
+    state.aliases.truncate(w)
+}
+
+fn filter_local_bools(pool: &KeyPool, state: &mut OptState, local: u32) void {
+    var w: usize = 0
+    for i in 0..state.disc_of.len() {
+        let e = *(state.disc_of.get(i) ?? break)
+        if e.local == local or key_mentions_local(pool, e.val, local) { continue }
+        if state.disc_of.get_mut(w) is Some(slot) { *slot = e }
+        w +%= 1
+    }
+    state.disc_of.truncate(w)
+    w = 0
+    for i in 0..state.const_bool.len() {
+        let e = *(state.const_bool.get(i) ?? break)
+        if e.local == local { continue }
+        if state.const_bool.get_mut(w) is Some(slot) { *slot = e }
+        w +%= 1
+    }
+    state.const_bool.truncate(w)
+    w = 0
+    for i in 0..state.bool_facts.len() {
+        let e = *(state.bool_facts.get(i) ?? break)
+        if e.local == local or key_mentions_local(pool, e.val.key, local) { continue }
+        if state.bool_facts.get_mut(w) is Some(slot) { *slot = e }
+        w +%= 1
+    }
+    state.bool_facts.truncate(w)
+}
+
+fn kill_local_in(pool: &KeyPool, state: &mut OptState, local: u32) void {
+    filter_local_known_and_aliases(pool, state, local)
+    filter_local_bools(pool, state, local)
+}
+
+fn kill_overlapping(pool: &KeyPool, state: &mut OptState, target: u32) void {
+    var w: usize = 0
+    for i in 0..state.known_none.len() {
+        let k = *(state.known_none.get(i) ?? break)
+        if keys_overlap(pool, k, target) { continue }
+        if state.known_none.get_mut(w) is Some(slot) { *slot = k }
+        w +%= 1
+    }
+    state.known_none.truncate(w)
+    w = 0
+    for i in 0..state.disc_of.len() {
+        let e = *(state.disc_of.get(i) ?? break)
+        if keys_overlap(pool, e.val, target) { continue }
+        if state.disc_of.get_mut(w) is Some(slot) { *slot = e }
+        w +%= 1
+    }
+    state.disc_of.truncate(w)
+    w = 0
+    for i in 0..state.bool_facts.len() {
+        let e = *(state.bool_facts.get(i) ?? break)
+        if keys_overlap(pool, e.val.key, target) { continue }
+        if state.bool_facts.get_mut(w) is Some(slot) { *slot = e }
+        w +%= 1
+    }
+    state.bool_facts.truncate(w)
+}
+
+fn kill_place(opt: &mut OptNone, c: &Cir, ts: &mut Types, f: &Function, dest: Place) Abort!void {
+    if dest.proj.len == 0 {
+        kill_local_in(&opt.pool, &mut opt.work, dest.local.raw())
+        return Ok()
+    }
+    match resolve_place(&mut opt.pool, c, ts, f, &opt.work, dest)? {
+        Some(k) => if is_unaliased_local_deref(c, f, &opt.pool, k) {
+            kill_all_facts(&mut opt.work)
+        } else {
+            kill_overlapping(&opt.pool, &mut opt.work, k)
+        },
+        None => kill_all_facts(&mut opt.work),
+    }
+    Ok()
+}
+
+fn kill_escaping_operand(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    op: Operand,
+) Abort!void {
+    let (pl, _) = op_place(op) ?? return Ok()
+    let ty = c.place_type(ts, f, pl)?
+    match ts.kind(ty) {
+        Ty.RawPtr(p) => {
+            if p.mut_ { kill_all_facts(&mut opt.work) }
+            return Ok()
+        },
+        Ty.Slice(s) => {
+            if not s.mut_ { return Ok() }
+            if pl.proj.len == 0 and opt.work.get_alias(pl.local.raw()) is Some(Alias.SliceOf(k)) {
+                kill_overlapping(&opt.pool, &mut opt.work, k)
+                return Ok()
+            }
+            kill_all_facts(&mut opt.work)
+            return Ok()
+        },
+        Ty.Ref(r) => {
+            if not r.mut_ { return Ok() }
+            if resolve_ref_target(&mut opt.pool, c, ts, f, &opt.work, op)? is Some(k) {
+                if is_unaliased_local_deref(c, f, &opt.pool, k) {
+                    kill_all_facts(&mut opt.work)
+                } else {
+                    kill_overlapping(&opt.pool, &mut opt.work, k)
+                }
+            } else {
+                kill_all_facts(&mut opt.work)
+            }
+            return Ok()
+        },
+        _ => {},
+    }
+    if contains_mut_ref(ts, ty)? { kill_all_facts(&mut opt.work) }
+    Ok()
+}
+
+// -- query API for linearity/transfer.charmi ----------------------------------
+
+/// True iff `dest` is a `?Linear` place proven to hold `None` in `opt.work`.
+pub fn is_place_known_none(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    dest: Place,
+) Abort!bool {
+    if not opt.enabled { return Ok(false) }
+    let ty = c.place_type(ts, f, dest)?
+    if not is_option(ts, ty) { return Ok(false) }
+    let key = resolve_place(&mut opt.pool, c, ts, f, &opt.work, dest)? ?? return Ok(false)
+    Ok(key_is_known_none(&opt.pool, &opt.work, key))
+}
+
+/// True iff every live obligation node in `live` of `tr` is a `?Linear` sub-place proven `None`.
+pub fn all_nodes_known_none(
+    opt: &mut OptNone,
+    k: &Checker,
+    ts: &Types,
+    tr: &Tracked,
+    live: []u32,
+) Abort!bool {
+    if not opt.enabled or live.len == 0 { return Ok(false) }
+    for n in live {
+        let nd = k.node(tr, n)?
+        if not is_option(ts, nd.ty) { return Ok(false) }
+        let np = k.node_path(&nd)
+        if np.len > MAX_KEY_STEPS { return Ok(false) }
+        var buf: [32]Step = [Step.Deref] ** 32
+        var cur_ty = tr.local.ty
+        for i in 0..np.len {
+            let idx = *np.get(i)?
+            let st = match ts.kind(cur_ty) {
+                Ty.Array(a) => {
+                    cur_ty = a.elem
+                    Step.ConstIdx(idx)
+                },
+                Ty.Struct(_) => {
+                    let s = ts.struct_of(cur_ty) ?? return Ok(false)
+                    let fl = s.fields.get(idx as usize) ?? return Ok(false)
+                    cur_ty = fl.ty
+                    Step.Field(idx)
+                },
+                Ty.Tuple(e) => {
+                    cur_ty = ts.elem(e, idx)
+                    Step.Field(idx)
+                },
+                _ => return Ok(false),
+            }
+            if i < 32 { buf[i] = st }
+        }
+        let key = opt.pool.intern(tr.local.id.raw(), buf.slice(0, np.len) ?? &[])?
+            ?? return Ok(false)
+        if not key_is_known_none(&opt.pool, &opt.work, key) { return Ok(false) }
+    }
+    Ok(true)
+}
+
+// -- propagation helpers ------------------------------------------------------
+
+fn collect_rebased(
+    pool: &mut KeyPool,
+    state: &OptState,
+    src_key: u32,
+    dst_key: u32,
+    mid: ?Step,
+    out: &mut List(u32),
+) Abort!void {
+    for i in 0..state.known_none.len() {
+        let k = *state.known_none.get(i)?
+        let rem = pool.strip_prefix(k, src_key) ?? continue
+        let rem_len = rem.len
+        var tail_buf: [32]Step = [Step.Deref] ** 32
+        var tn: usize = 0
+        if mid is Some(ms) {
+            tail_buf[0] = ms
+            tn = 1
+        }
+        if tn +% rem_len > MAX_KEY_STEPS { continue }
+        for j in 0..rem_len {
+            let pos = tn +% j
+            if pos < 32 { tail_buf[pos] = *rem.get(j)? }
+        }
+        if pool.append_steps(dst_key, tail_buf.slice(0, tn +% rem_len) ?? &[])? is Some(nk) {
+            out.push(nk)?
+        }
+    }
+    Ok()
+}
+
+fn push_expanded_repeat(
+    pool: &mut KeyPool,
+    dst_key: u32,
+    tail_buf: &mut [32]Step,
+    rem_len: usize,
+    total_len: u64,
+    out: &mut List(u32),
+) Abort!void {
+    if pool.append_steps(dst_key, (*tail_buf).slice(0, rem_len) ?? &[])? is Some(nk) {
+        out.push(nk)?
+    }
+    if total_len > MAX_EXPAND_ELEMS { return Ok() }
+    var idx: u32 = 0
+    while (idx as u64) < total_len {
+        (*tail_buf)[0] = Step.ConstIdx(idx)
+        if pool.append_steps(dst_key, (*tail_buf).slice(0, rem_len) ?? &[])? is Some(nk) {
+            out.push(nk)?
+        }
+        idx +%= 1
+    }
+    Ok()
+}
+
+fn collect_array_repeat_facts(
+    pool: &mut KeyPool,
+    state: &OptState,
+    src_key: u32,
+    dst_key: u32,
+    total_len: u64,
+    out: &mut List(u32),
+) Abort!void {
+    for i in 0..state.known_none.len() {
+        let k = *state.known_none.get(i)?
+        let rem = pool.strip_prefix(k, src_key) ?? continue
+        if rem.len == 0 or not (*rem.get(0)? is Step.AllElem) { continue }
+        let rem_len = rem.len
+        if rem_len > MAX_KEY_STEPS { continue }
+        var tail_buf: [32]Step = [Step.Deref] ** 32
+        for j in 0..rem_len {
+            if j < 32 { tail_buf[j] = *rem.get(j)? }
+        }
+        push_expanded_repeat(pool, dst_key, &mut tail_buf, rem_len, total_len, out)?
+    }
+    Ok()
+}
+
+// -- transfer functions -------------------------------------------------------
+
+const AssignOut = struct {
+    alias: ?Alias,
+    disc: ?u32,
+    cbool: ?bool,
+    bfact: ?BoolFact,
+}
+
+fn empty_assign_out() AssignOut {
+    AssignOut { alias: None, disc: None, cbool: None, bfact: None }
+}
+
+/// Update `opt.work` AFTER `Inst.Assign(a)` has been checked by linearity.
+pub fn after_assign(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    a: &cir.Assign,
+) Abort!void {
+    if not opt.enabled { return Ok() }
+    let dest_ty = c.place_type(ts, f, a.dest)?
+    let dest_key = resolve_place(&mut opt.pool, c, ts, f, &opt.work, a.dest)?
+    var new_known = List(u32).init(opt.alloc)
+    let r = apply_assign_facts(opt, c, ts, f, a, dest_ty, dest_key, &mut new_known)
+    new_known.deinit()
+    r
+}
+
+fn apply_assign_facts(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    a: &cir.Assign,
+    dest_ty: TypeId,
+    dest_key: ?u32,
+    new_known: &mut List(u32),
+) Abort!void {
+    var out = empty_assign_out()
+    compute_rvalue_facts(opt, c, ts, f, a, dest_ty, dest_key, new_known, &mut out)?
+    kill_place(opt, c, ts, f, a.dest)?
+    for k in new_known.as_slice() { opt.work.add_key(k)? }
+    if a.dest.proj.len == 0 {
+        let dl = a.dest.local.raw()
+        if out.alias is Some(al) { opt.work.set_alias(dl, al)? }
+        if out.disc is Some(dk) { opt.work.set_disc(dl, dk)? }
+        if out.cbool is Some(cv) { opt.work.set_const_bool(dl, cv)? }
+        if out.bfact is Some(bf) { opt.work.set_bool_fact(dl, bf)? }
+    }
+    Ok()
+}
+
+fn compute_rvalue_facts(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    a: &cir.Assign,
+    dest_ty: TypeId,
+    dest_key: ?u32,
+    new_known: &mut List(u32),
+    out: &mut AssignOut,
+) Abort!void {
+    let plain_dest = a.dest.proj.len == 0
+    match a.value {
+        Rvalue.MakeEnum(me) => {
+            if is_option(ts, me.ty) and me.variant == types.NONE_VARIANT {
+                if dest_key is Some(dk) { new_known.push(dk)? }
+            }
+            if me.payload is Some(p) { kill_escaping_operand(opt, c, ts, f, p)? }
+        },
+        Rvalue.Use(u) => compute_use_facts(
+            opt,
+            c,
+            ts,
+            f,
+            a.dest,
+            dest_ty,
+            dest_key,
+            u.operand,
+            new_known,
+            out,
+        )?,
+        Rvalue.Ref(rf) => compute_ref_facts(opt, c, ts, f, plain_dest, &rf, out)?,
+        Rvalue.RawAddr(ra) => kill_place(opt, c, ts, f, ra.place)?,
+        Rvalue.IndexRef(ix) => if plain_dest {
+            out.alias = compute_index_ref_alias(opt, c, ts, f, &ix)?
+        },
+        Rvalue.Discriminant(d) => if plain_dest {
+            out.disc = compute_disc_key(opt, c, ts, f, d.place)?
+        },
+        Rvalue.BinOp(b) => if plain_dest { out.bfact = binop_bool_fact(c, &opt.work, &b) },
+        Rvalue.UnOp(u) => if plain_dest { compute_unop_facts(c, &opt.work, &u, out) },
+        Rvalue.MakeStruct(ms) => compute_struct_facts(opt, c, ts, f, &ms, dest_key, new_known)?,
+        Rvalue.MakeAggregate(ma) => compute_agg_facts(opt, c, ts, f, &ma, dest_key, new_known)?,
+        Rvalue.RepeatArray(ra) => compute_repeat_facts(opt, c, ts, f, &ra, dest_key, new_known)?,
+        Rvalue.MakeView(mv) => kill_escaping_operand(opt, c, ts, f, mv.ref_)?,
+        Rvalue.Upcast(up) => kill_escaping_operand(opt, c, ts, f, up.operand)?,
+        Rvalue.Cast(ca) => kill_escaping_operand(opt, c, ts, f, ca.operand)?,
+        Rvalue.BitCast(bc) => kill_escaping_operand(opt, c, ts, f, bc.operand)?,
+        Rvalue.Intrinsic(it) => for op in c.op_list(it.args) {
+            kill_escaping_operand(opt, c, ts, f, op)?
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+fn compute_ref_facts(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    plain_dest: bool,
+    rf: &cir.Ref,
+    out: &mut AssignOut,
+) Abort!void {
+    if plain_dest {
+        if resolve_place(&mut opt.pool, c, ts, f, &opt.work, rf.place)? is Some(pk) {
+            out.alias = Some(Alias.Ref(pk))
+        }
+    } else if rf.mut_ {
+        kill_place(opt, c, ts, f, rf.place)?
+    }
+    Ok()
+}
+
+fn compute_index_ref_alias(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    ix: &cir.IndexRef,
+) Abort!?Alias {
+    let bk = resolve_index_base(&mut opt.pool, c, ts, f, &opt.work, ix.ptr)? ?? return Ok(None)
+    let istep = resolve_index_operand(c, &opt.work, ix.index) ?? return Ok(None)
+    let ek = opt.pool.extend_step(bk, istep)? ?? return Ok(None)
+    Ok(Some(Alias.Ref(ek)))
+}
+
+fn compute_disc_key(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    place: Place,
+) Abort!?u32 {
+    let pty = c.place_type(ts, f, place)?
+    if not is_option(ts, pty) { return Ok(None) }
+    resolve_place(&mut opt.pool, c, ts, f, &opt.work, place)
+}
+
+fn compute_unop_facts(c: &Cir, state: &OptState, u: &cir.UnOp, out: &mut AssignOut) void {
+    if not mem.eql(u8, c.bytes(u.op), "not") { return }
+    let (sp, _) = op_place(u.operand) ?? return
+    if sp.proj.len != 0 { return }
+    let sl = sp.local.raw()
+    if state.get_bool_fact(sl) is Some(bf) {
+        out.bfact = Some(BoolFact { key: bf.key, none_when_true: not bf.none_when_true })
+    }
+    if state.get_const_bool(sl) is Some(cv) {
+        out.cbool = Some(not cv)
+    }
+}
+
+fn compute_repeat_facts(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    ra: &cir.RepeatArray,
+    dest_key: ?u32,
+    new_known: &mut List(u32),
+) Abort!void {
+    let dk = dest_key ?? return Ok()
+    let (sp, _) = op_place(ra.operand) ?? return Ok()
+    let sk = resolve_place(&mut opt.pool, c, ts, f, &opt.work, sp)? ?? return Ok()
+    let total_len = match ts.kind(ra.ty) {
+        Ty.Array(arr) => arr.length,
+        _ => 0,
+    }
+    collect_array_repeat_facts(&mut opt.pool, &opt.work, sk, dk, total_len, new_known)
+}
+
+fn copy_local_facts(state: &OptState, src_local: u32, out: &mut AssignOut) void {
+    out.alias = match state.get_alias(src_local) {
+        Some(al) => Some(al),
+        None => Some(Alias.CopyLocal(src_local)),
+    }
+    out.disc = state.get_disc(src_local)
+    out.cbool = state.get_const_bool(src_local)
+    out.bfact = state.get_bool_fact(src_local)
+}
+
+fn compute_use_facts(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    dest: Place,
+    dest_ty: TypeId,
+    dest_key: ?u32,
+    operand: Operand,
+    new_known: &mut List(u32),
+    out: &mut AssignOut,
+) Abort!void {
+    if dest.proj.len > 0 { kill_escaping_operand(opt, c, ts, f, operand)? }
+    if operand is Operand.Const(cid) {
+        if dest.proj.len != 0 { return Ok() }
+        if ts.kind(dest_ty) is Ty.Bool {
+            out.cbool = const_bool_val(c, cid)
+        } else if const_u64(c, cid) is Some(n) {
+            out.alias = Some(Alias.ConstInt(n))
+        }
+        return Ok()
+    }
+    let (sp, _) = op_place(operand) ?? return Ok()
+    if dest_key is Some(dk) {
+        if resolve_place(&mut opt.pool, c, ts, f, &opt.work, sp)? is Some(sk) {
+            collect_rebased(&mut opt.pool, &opt.work, sk, dk, None, new_known)?
+        }
+    }
+    if dest.proj.len == 0 and sp.proj.len == 0 {
+        copy_local_facts(&opt.work, sp.local.raw(), out)
+    }
+    Ok()
+}
+
+fn compute_struct_facts(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    ms: &cir.MakeStruct,
+    dest_key: ?u32,
+    new_known: &mut List(u32),
+) Abort!void {
+    let ops = c.op_list(ms.fields)
+    for i in 0..ops.len {
+        let op = *ops.get(i)?
+        kill_escaping_operand(opt, c, ts, f, op)?
+        let dk = dest_key ?? continue
+        let (sp, _) = op_place(op) ?? continue
+        let sk = resolve_place(&mut opt.pool, c, ts, f, &opt.work, sp)? ?? continue
+        let step = Step.Field(u32.try_from(i)?)
+        collect_rebased(&mut opt.pool, &opt.work, sk, dk, Some(step), new_known)?
+    }
+    Ok()
+}
+
+fn collect_agg_elem_fact(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    op: Operand,
+    dest_key: ?u32,
+    step: Step,
+    new_known: &mut List(u32),
+) Abort!bool {
+    kill_escaping_operand(opt, c, ts, f, op)?
+    let (sp, _) = op_place(op) ?? return Ok(false)
+    let sk = resolve_place(&mut opt.pool, c, ts, f, &opt.work, sp)? ?? return Ok(false)
+    let elem_none = key_is_known_none(&opt.pool, &opt.work, sk)
+    if dest_key is Some(dk) {
+        collect_rebased(&mut opt.pool, &opt.work, sk, dk, Some(step), new_known)?
+    }
+    Ok(elem_none)
+}
+
+fn compute_agg_facts(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    ma: &cir.MakeAggregate,
+    dest_key: ?u32,
+    new_known: &mut List(u32),
+) Abort!void {
+    let ops = c.op_list(ma.fields)
+    let is_arr = ts.kind(ma.ty) is Ty.Array(_)
+    var all_elems_none = is_arr and ops.len > 0
+    for i in 0..ops.len {
+        let step = if is_arr {
+            Step.ConstIdx(u32.try_from(i)?)
+        } else {
+            Step.Field(u32.try_from(i)?)
+        }
+        if not collect_agg_elem_fact(opt, c, ts, f, *ops.get(i)?, dest_key, step, new_known)? {
+            all_elems_none = false
+        }
+    }
+    let dk = dest_key ?? return Ok()
+    if all_elems_none {
+        if opt.pool.extend_step(dk, Step.AllElem)? is Some(ak) { new_known.push(ak)? }
+        return Ok()
+    }
+    if is_arr and ops.len == 1 {
+        let (sp, _) = op_place(*ops.get(0)?) ?? return Ok()
+        let sk = resolve_place(&mut opt.pool, c, ts, f, &opt.work, sp)? ?? return Ok()
+        collect_rebased(&mut opt.pool, &opt.work, sk, dk, Some(Step.AllElem), new_known)?
+    }
+    Ok()
+}
+
+fn binop_bool_fact(c: &Cir, state: &OptState, b: &cir.BinOp) ?BoolFact {
+    let op_name = c.bytes(b.op)
+    let is_eq = mem.eql(u8, op_name, "eq")
+    let is_ne = mem.eql(u8, op_name, "ne")
+    if not is_eq and not is_ne { return None }
+    if disc_and_const(c, state, b.lhs, b.rhs) is Some((key, val)) {
+        return make_disc_fact(key, val, is_eq)
+    }
+    if disc_and_const(c, state, b.rhs, b.lhs) is Some((key, val)) {
+        return make_disc_fact(key, val, is_eq)
+    }
+    None
+}
+
+fn disc_and_const(c: &Cir, state: &OptState, a: Operand, b: Operand) ?(u32, u64) {
+    let (pl, _) = op_place(a) ?? return None
+    if pl.proj.len != 0 { return None }
+    let key = state.get_disc(pl.local.raw()) ?? return None
+    let cid = match b {
+        Operand.Const(id) => id,
+        _ => return None,
+    }
+    let val = const_u64(c, cid) ?? return None
+    Some((key, val))
+}
+
+fn make_disc_fact(key: u32, variant: u64, is_eq: bool) ?BoolFact {
+    if variant == (types.NONE_VARIANT as u64) {
+        return Some(BoolFact { key: key, none_when_true: is_eq })
+    }
+    if variant == (types.SOME_VARIANT as u64) {
+        return Some(BoolFact { key: key, none_when_true: not is_eq })
+    }
+    None
+}
+
+fn is_pure_slice_accessor(c: &Cir, ts: &Types, g: &Function) bool {
+    if g.params.len != 1 or g.blocks.len != 1 { return false }
+    if not (ts.kind(g.ret) is Ty.Slice(_)) { return false }
+    let first_param = *(c.params(g).get(0) ?? return false)
+    let pid = cir.LocalId.try_from(first_param) ?? return false
+    let ploc = c.local(g, pid) ?? return false
+    if not (ts.kind(ploc.ty) is Ty.Ref(_)) { return false }
+    let bb = c.block(g, 0) ?? return false
+    for inst in c.inst_list(bb) {
+        match inst {
+            Inst.Call(_) => return false,
+            Inst.Assign(a) => {
+                for pr in c.proj_list(a.dest) {
+                    if pr is Proj.Deref { return false }
+                }
+                if a.value is Rvalue.RawAddr(_) { return false }
+            },
+            _ => {},
+        }
+    }
+    match bb.term {
+        Some(Terminator.Return(ret)) => ret.value.is_some(),
+        _ => false,
+    }
+}
+
+fn handle_mem_take(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    slot_arg: Operand,
+    dest: ?Place,
+) Abort!void {
+    let target = resolve_ref_target(&mut opt.pool, c, ts, f, &opt.work, slot_arg)?
+    kill_escaping_operand(opt, c, ts, f, slot_arg)?
+    if dest is Some(d) { kill_place(opt, c, ts, f, d)? }
+    if target is Some(tk) { opt.work.add_key(tk)? }
+    Ok()
+}
+
+fn handle_mem_replace(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    dst_arg: Operand,
+    val_arg: Operand,
+    dest: ?Place,
+) Abort!void {
+    let val_is_none = match op_place(val_arg) {
+        Some((vp, _)) => match resolve_place(&mut opt.pool, c, ts, f, &opt.work, vp)? {
+            Some(vk) => key_is_known_none(&opt.pool, &opt.work, vk),
+            None => false,
+        },
+        None => false,
+    }
+    let target = resolve_ref_target(&mut opt.pool, c, ts, f, &opt.work, dst_arg)?
+    kill_escaping_operand(opt, c, ts, f, dst_arg)?
+    kill_escaping_operand(opt, c, ts, f, val_arg)?
+    if dest is Some(d) { kill_place(opt, c, ts, f, d)? }
+    if val_is_none and target is Some(tk) { opt.work.add_key(tk)? }
+    Ok()
+}
+
+fn handle_slice_accessor(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    recv_arg: Operand,
+    dest: ?Place,
+) Abort!void {
+    let target = resolve_ref_target(&mut opt.pool, c, ts, f, &opt.work, recv_arg)?
+    let d = dest ?? return Ok()
+    kill_place(opt, c, ts, f, d)?
+    if d.proj.len == 0 and target is Some(tk) {
+        opt.work.set_alias(d.local.raw(), Alias.SliceOf(tk))?
+    }
+    Ok()
+}
+
+fn try_special_call(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    call: &cir.Call,
+    args: []Operand,
+) Abort!bool {
+    let cir.Callee.Fn(fid) = call.callee else { return Ok(false) }
+    let g = c.func(fid) ?? return Ok(false)
+    let sym = c.bytes(g.symbol)
+    if mem.starts_with(u8, sym, "charmi.std.mem:std.mem.take(") and args.len == 1 {
+        handle_mem_take(opt, c, ts, f, *args.get(0)?, call.dest)?
+        return Ok(true)
+    }
+    if mem.starts_with(u8, sym, "charmi.std.mem:std.mem.replace(") and args.len == 2 {
+        handle_mem_replace(opt, c, ts, f, *args.get(0)?, *args.get(1)?, call.dest)?
+        return Ok(true)
+    }
+    if is_pure_slice_accessor(c, ts, g) and args.len == 1 {
+        handle_slice_accessor(opt, c, ts, f, *args.get(0)?, call.dest)?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+/// Update `opt.work` AFTER `Inst.Call(call)`.
+pub fn after_call(
+    opt: &mut OptNone,
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    call: &cir.Call,
+) Abort!void {
+    if not opt.enabled { return Ok() }
+    let args = c.op_list(call.args)
+    if try_special_call(opt, c, ts, f, call, args)? { return Ok() }
+    for op in args { kill_escaping_operand(opt, c, ts, f, op)? }
+    if call.dest is Some(d) { kill_place(opt, c, ts, f, d)? }
+    Ok()
+}
+
+/// Kill facts for a local affected by StorageLive/StorageDead/Destructure/IterEnd/Forget.
+pub fn kill_local(opt: &mut OptNone, local: u32) void {
+    if not opt.enabled { return }
+    kill_local_in(&opt.pool, &mut opt.work, local)
+}
+
+// -- CFG edge narrowing & join ------------------------------------------------
+
+fn apply_branch_edge(
+    c: &Cir,
+    f: &Function,
+    pred: cir.BlockId,
+    succ: cir.BlockId,
+    st: &mut OptState,
+) Abort!void {
+    let bb = c.block(f, pred) ?? return Ok()
+    let term = bb.term ?? return Ok()
+    let Terminator.Branch(br) = term else { return Ok() }
+    if br.then == br.else_ { return Ok() }
+    let (pl, _) = op_place(br.cond) ?? return Ok()
+    if pl.proj.len != 0 { return Ok() }
+    let bf = st.get_bool_fact(pl.local.raw()) ?? return Ok()
+    let take_none = (succ == br.then and bf.none_when_true) or
+        (succ == br.else_ and not bf.none_when_true)
+    if take_none { st.add_key(bf.key)? }
+    Ok()
+}
+
+fn edge_satisfies_bool_fact(st: &OptState, local: u32, key: u32, none_when_true: bool) bool {
+    if st.get_bool_fact(local) is Some(bf) and
+        bf.key == key and
+        bf.none_when_true == none_when_true {
+        return true
+    }
+    if none_when_true {
+        if st.get_const_bool(local) is Some(false) { return true }
+        return st.has_key(key)
+    }
+    if st.get_const_bool(local) is Some(true) { return true }
+    st.has_key(key)
+}
+
+/// Compute `opt.work` as the meet of all incoming CFG edges to `target`.
+pub fn join_preds(
+    opt: &mut OptNone,
+    c: &Cir,
+    f: &Function,
+    target: cir.BlockId,
+    preds: []?cir.BlockId,
+) Abort!void {
+    if not opt.enabled { return Ok() }
+    opt.work.clear()
+    if preds.len == 0 { return Ok() }
+    for p in preds {
+        if p.is_none() { return Ok() }
+    }
+    if preds.len == 1 {
+        let first_pred = (*preds.get(0)?) ?? return Ok()
+        if opt.blocks.get(first_pred as usize) is Some(ps) {
+            opt.work.copy_from(ps)?
+            apply_branch_edge(c, f, first_pred, target, &mut opt.work)?
+        }
+        return Ok()
+    }
+    errdefer var edge_states = List(OptState).init(opt.alloc)
+    edge_states.reserve(preds.len)?
+    for po in preds {
+        let p = po ?? continue
+        errdefer var es = OptState.init(opt.alloc)
+        if opt.blocks.get(p as usize) is Some(ps) {
+            es.copy_from(ps)?
+            apply_branch_edge(c, f, p, target, &mut es)?
+        }
+        edge_states.push(es)?
+    }
+    let r = intersect_edges(&edge_states, &mut opt.work)
+    edge_states.deinit()
+    r
+}
+
+fn all_edges_have_key(edges: &List(OptState), key: u32) bool {
+    for i in 1..edges.len() {
+        let ei = edges.get(i) ?? return false
+        if not ei.has_key(key) { return false }
+    }
+    true
+}
+
+fn all_edges_have_alias(edges: &List(OptState), local: u32, want: Alias) bool {
+    for i in 1..edges.len() {
+        let ei = edges.get(i) ?? return false
+        let got = ei.get_alias(local) ?? return false
+        if not alias_eq(want, got) { return false }
+    }
+    true
+}
+
+fn all_edges_have_disc(edges: &List(OptState), local: u32, want: u32) bool {
+    for i in 1..edges.len() {
+        let ei = edges.get(i) ?? return false
+        let got = ei.get_disc(local) ?? return false
+        if got != want { return false }
+    }
+    true
+}
+
+fn all_edges_have_const_bool(edges: &List(OptState), local: u32, want: bool) bool {
+    for i in 1..edges.len() {
+        let ei = edges.get(i) ?? return false
+        let got = ei.get_const_bool(local) ?? return false
+        if got != want { return false }
+    }
+    true
+}
+
+fn all_edges_satisfy_bool_fact(
+    edges: &List(OptState),
+    local: u32,
+    key: u32,
+    none_when_true: bool,
+) bool {
+    for i in 0..edges.len() {
+        let ei = edges.get(i) ?? return false
+        if not edge_satisfies_bool_fact(ei, local, key, none_when_true) { return false }
+    }
+    true
+}
+
+fn has_opposite_bool(edges: &List(OptState), local: u32, val: bool) bool {
+    for i in 0..edges.len() {
+        let ei = edges.get(i) ?? continue
+        if ei.get_const_bool(local) is Some(ov) and ov != val { return true }
+    }
+    false
+}
+
+fn intersect_edges(edges: &List(OptState), out: &mut OptState) Abort!void {
+    let first_edge = edges.get(0) ?? return Ok()
+    for k in first_edge.known_none.as_slice() {
+        if all_edges_have_key(edges, k) { out.add_key(k)? }
+    }
+    for a in first_edge.aliases.as_slice() {
+        if all_edges_have_alias(edges, a.local, a.val) { out.set_alias(a.local, a.val)? }
+    }
+    for d in first_edge.disc_of.as_slice() {
+        if all_edges_have_disc(edges, d.local, d.val) { out.set_disc(d.local, d.val)? }
+    }
+    for cb in first_edge.const_bool.as_slice() {
+        if all_edges_have_const_bool(edges, cb.local, cb.val) {
+            out.set_const_bool(cb.local, cb.val)?
+        }
+    }
+    for bf in first_edge.bool_facts.as_slice() {
+        if all_edges_satisfy_bool_fact(edges, bf.local, bf.val.key, bf.val.none_when_true) {
+            out.set_bool_fact(bf.local, bf.val)?
+        }
+    }
+    synthesize_diamond_bool_facts(edges, out)
+}
+
+/// Synthesize `bool_facts` across `is_none()` / `is_some()` diamonds where one branch sets a bool
+/// to `true` (or `false`) while `key` is `known_none` and another branch sets the opposite value.
+fn synthesize_diamond_bool_facts(edges: &List(OptState), out: &mut OptState) Abort!void {
+    for ei_idx in 0..edges.len() {
+        let ei = edges.get(ei_idx)?
+        for cb in ei.const_bool.as_slice() {
+            if out.get_bool_fact(cb.local).is_some() { continue }
+            if not has_opposite_bool(edges, cb.local, cb.val) { continue }
+            for k in ei.known_none.as_slice() {
+                if all_edges_satisfy_bool_fact(edges, cb.local, k, cb.val) {
+                    out.set_bool_fact(cb.local, BoolFact { key: k, none_when_true: cb.val })?
+                    break
+                }
+            }
+        }
+    }
+    Ok()
+}
