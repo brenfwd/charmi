@@ -217,6 +217,7 @@ fn conflict_fix_help(
     l: Loan,
     element: bool,
     in_group: bool,
+    thread_holds: bool,
     span: ?Span,
 ) Abort!?Text {
     if element {
@@ -225,11 +226,20 @@ fn conflict_fix_help(
     if code == "L0104" {
         return Ok(Some(ds.text("end every use of the borrow before consuming the value")?))
     }
-    if in_group {
+    if thread_holds {
         return Ok(
             Some(
                 ds.text(
                     "change it after the `scope` call, or give the thread its own copy (capture it by value: `fn |x| () { .. }`)",
+                )?,
+            ),
+        )
+    }
+    if in_group and kind == borrow.BORROW_MUT {
+        return Ok(
+            Some(
+                ds.text(
+                    "use one borrow, or borrow disjoint fields (`&mut s.a` and `&mut s.b`): each thread may hold its own",
                 )?,
             ),
         )
@@ -273,16 +283,18 @@ pub fn report_conflict(
     let element = implied_element_borrow(k, c, l)?
     let lt = ds.text(label)?
     let in_group = shas_loan(&k.group_loans, l.id)
+    // A thread holds the borrow only once its spawn has run: a conflict before it is a plain one.
+    let thread_holds = in_group and spawned_before(k, l.id, span)
     let note = ds.text(
         if element {
             ELEMENT_BORROW_NOTE
-        } else if in_group {
+        } else if thread_holds {
             "a thread of the enclosing `scope` holds the borrow until the `scope` call returns"
         } else {
             "the borrow is used later"
         },
     )?
-    let help = conflict_fix_help(k, c, ds, code, kind, l, element, in_group, span)?
+    let help = conflict_fix_help(k, c, ds, code, kind, l, element, in_group, thread_holds, span)?
     defer var notes = List(Text).init(k.alloc)
     notes.push(note)?
     if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) { notes.push(kn)? }
@@ -301,6 +313,13 @@ pub fn report_conflict(
         notes.as_slice(),
         help,
     )
+}
+
+/// A spawn that keeps loan `lid` comes before `at` in the source (`Fc.group_spawn_at`).
+fn spawned_before(k: &Fc, lid: LoanId, at: ?Span) bool {
+    let sp = *(k.group_spawn_at.get(&lid.raw()) ?? return false)
+    let here = at ?? return true
+    sp.file != here.file or sp.start < here.start
 }
 
 /// The field through which the named local holding borrow `l` may hold it, when only the field's type says so: a
@@ -438,11 +457,24 @@ fn report_reborrow_again(
         ds.push_text(pn)?
         ds.push("` again")?
         notes.push(ds.since(used_start))?
+    } else if shas_loan(&k.group_loans, l.id) {
+        notes.push(
+            ds.text(
+                "a thread of the enclosing `scope` holds the borrow from an earlier iteration until the `scope` call returns",
+            )?,
+        )?
     } else {
         notes.push(ds.text("the borrow from an earlier iteration is used later")?)?
     }
+    let help = ds.text(
+        if shas_loan(&k.group_loans, l.id) {
+            "every element's thread would hold `&mut` of the same place: share it instead, an `Atomic` (`total.fetch_add(x, .Relaxed)`) or a `Mutex` captured by `&`, or have each thread write its result into its own element and combine them after the `scope` (spec 7.4)"
+        } else {
+            "end the earlier iteration's borrow before the next one, or borrow once before the loop and use that borrow in every iteration"
+        },
+    )?
     if unrolled_notes(k, c, ds, code, span, msg, &mut notes)? {
-        let _ = ds.error_full(code, msg, span, label, &secondary, &notes, None)?
+        let _ = ds.error_full(code, msg, span, label, &secondary, &notes, Some(help))?
     }
     Ok()
 }
