@@ -350,6 +350,16 @@ def publish_known_good(env: Env, trunk_sha: str, charmc: str) -> None:
     env.log("KNOWN-GOOD", f"{trunk_sha[:9]} {ident}")
 
 
+def canary_jobs(per_job_gib: int = 8, most: int = 2) -> int:
+    """How many 8 G canary jobs the free memory carries (MemAvailable), 1 at least: 2 run the test pass beside the main check."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            kib = next(int(line.split()[1]) for line in f if line.startswith("MemAvailable:"))
+    except (OSError, StopIteration, ValueError):
+        return 1
+    return max(1, min(most, kib // (per_job_gib * 1024 * 1024)))
+
+
 def canary_held(env: Env, trunk_sha: str, installed: str, charmc: str, backup: str) -> bool:
     """The install gate: the downstream canary (tools/coord/canary.py) of the new compiler against the previous one's
     baseline.  New errors on Tuff or fridgie hold the install: the previous compiler is put back, the bug names the merges
@@ -357,7 +367,7 @@ def canary_held(env: Env, trunk_sha: str, installed: str, charmc: str, backup: s
     canary itself (not exit 1) does not hold."""
     r = env.run(["python3", "-I", os.path.join(HERE, "canary.py"), "--compiler", charmc, "--stdlib", os.path.join(env.main, "std"),
                  "--baseline-compiler", backup, "--test-files", str(GATE_TEST_FILES), "--test-budget", str(GATE_TEST_BUDGET),
-                 "--jobs", "1"], env.main, T_CANARY)
+                 "--jobs", str(canary_jobs())], env.main, T_CANARY)
     for line in r.out.splitlines():
         if line.startswith("CANARY "):
             env.log("CANARY", f"{trunk_sha[:9]} {line[len('CANARY '):]}")

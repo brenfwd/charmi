@@ -197,11 +197,38 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(canary.summary_line("tuff", 252, 6, "2 new"), "CANARY tuff 4m12s main+6 tests 2 new")
         self.assertEqual(canary.new_error_counts(out), [])  # the summary is not an error-count line
 
-    def test_no_chunk_starts_after_the_budget(self):
+    def small_chunks(self) -> None:
+        old = canary.CHUNK
+        canary.CHUNK = 1
+        self.addCleanup(setattr, canary, "CHUNK", old)
+
+    def test_no_chunk_starts_after_the_budget_but_the_first_runs(self):
         self.add_test_files(2)
+        self.small_chunks()
         snap, _ = canary.refresh_snapshot(self.app, self.state)
-        found, skipped = canary.check_test_chunks(self.installed, "", snap, canary.test_files(snap), 60, 2, time.monotonic() - 1)
-        self.assertEqual((found, len(skipped)), ({}, 3))
+        found, skipped = canary.check_test_chunks(self.installed, "", snap, canary.test_files(snap), 60, 1, time.monotonic() - 1)
+        self.assertEqual((len(found), len(skipped)), (1, 2))
+
+    def test_spent_budget_still_checks_one_chunk_in_each_phase(self):
+        self.add_test_files(2)
+        new = fake_compiler(os.path.join(self.tmp.name, "new"), [diag("T0001", 2)])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            canary.run((self.app,), new, "", self.state, 60, False, self.installed, (100, 0, 1))
+        self.assertIn("main+3 tests ok", out.getvalue())
+
+    def test_skipped_files_are_logged(self):
+        self.add_test_files(2)
+        self.small_chunks()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            canary.run((self.app,), self.installed, "", self.state, 60, False, "", (100, 0, 1))
+        self.assertIn("tests skipped: 2 files, budget 0 s", out.getvalue())
+
+    def test_tests_run_beside_main_with_two_jobs(self):
+        self.add_test_files(2)
+        _, out = self.run_with_tests(self.installed)
+        self.assertIn("main+3 tests ok", out)
 
     def test_paths_that_trigger_the_note(self):
 

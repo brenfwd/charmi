@@ -215,11 +215,12 @@ def rotating_window(files: list[str], size: int, offset: int) -> tuple[list[str]
 
 def check_test_chunks(compiler: str, stdlib: str, snap: str, files: list[str], timeout: int, jobs: int, deadline: float) -> tuple[dict[str, list[Err]], set[str]]:
     """({file: its errors} for the files of the chunks that finished, the files not checked): chunks of CHUNK files run
-    `jobs` at a time; a chunk not started before `deadline` (time.monotonic) or not finished is left out."""
+    `jobs` at a time; a chunk not started before `deadline` (time.monotonic) or not finished is left out.  The first
+    chunk always runs: a spent budget never means no test file was checked."""
     from concurrent.futures import ThreadPoolExecutor
 
     def one(chunk: list[str]) -> tuple[list[str], list[Err] | None]:
-        if time.monotonic() > deadline:
+        if time.monotonic() > deadline and chunk is not first:
             return chunk, None
         with tempfile.TemporaryDirectory(prefix="canary-t-", dir=os.path.dirname(os.path.dirname(snap))) as tmp:
             work = os.path.join(tmp, "pkg")
@@ -229,6 +230,7 @@ def check_test_chunks(compiler: str, stdlib: str, snap: str, files: list[str], t
             return chunk, (errors if finished else None)
 
     chunks = [files[i:i + CHUNK] for i in range(0, len(files), CHUNK)]
+    first = chunks[0] if chunks else []
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         results = list(pool.map(one, chunks))
     found: dict[str, list[Err]] = {}
@@ -274,12 +276,14 @@ def canary_tests(app: App, compiler: str, stdlib: str, snap: str, tip: str, stat
     offset_path = os.path.join(root, "tests.offset")
     window, nxt = rotating_window(files, size, int(read(offset_path) or 0))
     t0 = time.monotonic()
-    deadline = t0 + budget
-    base = test_baseline(root, tip, baseline_compiler or INSTALLED, snap, window, timeout, jobs, deadline, rebaseline)
+    # each phase (baseline compiler, compiler under test) has its own budget, counted from its start
+    base = test_baseline(root, tip, baseline_compiler or INSTALLED, snap, window, timeout, jobs, t0 + budget, rebaseline)
+    skipped = [f for f in window if f not in base]
     if os.path.realpath(compiler) == os.path.realpath(baseline_compiler or INSTALLED) and not stdlib:
         found = base
     else:
-        found, _ = check_test_chunks(compiler, stdlib, snap, [f for f in window if f in base], timeout, jobs, deadline)
+        found, more = check_test_chunks(compiler, stdlib, snap, [f for f in window if f in base], timeout, jobs, time.monotonic() + budget)
+        skipped += sorted(more)
     fresh: list[Err] = []
     for f, errs in found.items():
         fresh += new_errors(errs, base[f])
@@ -287,7 +291,8 @@ def canary_tests(app: App, compiler: str, stdlib: str, snap: str, tip: str, stat
     write(offset_path, str(nxt))
     head = (f"canary {app.name} tests: {done}/{len(window)} of {len(files)} test files checked (next window at {nxt}), "
             f"{sum(len(v) for v in found.values())} errors, {len(fresh)} new, {time.monotonic() - t0:.0f} s")
-    return [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else []), len(fresh), done
+    why = [f"canary {app.name} tests skipped: {len(set(skipped))} files, budget {budget} s spent or a chunk did not finish in {timeout} s"] if skipped else []
+    return [head] + why + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else []), len(fresh), done
 
 
 def load_baseline(root: str) -> dict:
@@ -335,6 +340,14 @@ def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, r
     snap, tip = refresh_snapshot(app, state)
     if not has_package(snap):
         return [f"canary {app.name}: no charmi.toml in its package (skipped)"], 0
+    def tests_run() -> tuple[list[str], int, int]:
+        return canary_tests(app, compiler, stdlib, snap, tip, state, timeout, rebaseline, baseline_compiler, *tests)
+
+    # with jobs >= 2 (the caller has 8 G per job) the test pass runs beside the main check
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=1)
+    tests_future = pool.submit(tests_run) if tests[2] >= 2 and tests[0] > 0 else None
+    tests_result = tests_future.result if tests_future else tests_run
     base = ensure_baseline(app, snap, tip, state, timeout, rebaseline, baseline_compiler)
     known = [Err(**e) for e in base["errors"]]
     t0 = time.monotonic()
@@ -348,7 +361,8 @@ def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, r
         fresh.append(Err(INCOMPLETE, "", 0, "", f"{compiler} did not finish `check` within {timeout} s (crash or timeout)"))
     head = f"canary {app.name}: {len(found)} errors (baseline {base['count']}, tip {tip[:9]}), {len(fresh)} new, {secs:.0f} s"
     lines = [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else [])
-    t_lines, t_new, t_done = canary_tests(app, compiler, stdlib, snap, tip, state, timeout, rebaseline, baseline_compiler, *tests)
+    t_lines, t_new, t_done = tests_result()
+    pool.shutdown()
     verdict = "ok" if not fresh and not t_new else f"{len(fresh) + t_new} new"
     return lines + t_lines + [summary_line(app.name, time.monotonic() - t_start, t_done, verdict)], len(fresh) + t_new
 
