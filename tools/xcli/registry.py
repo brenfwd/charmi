@@ -80,6 +80,10 @@ COMMANDS = (
     Command("autopilot", "autopilot status|run|install|seed|phaseb|seed-now|enable|disable [--dry-run]",
             "Install, seed and phase B with no coordinator (timer every 10 min; queues priority lanes, never pushes the\n"
             "trunk): status, one pass, a manual seed trigger, the timer on/off", COORD, "coord"),
+    Command("known-good", "known-good [--set HASH] [--publish CHECKOUT [--charmc PATH] [--sha SHA]]",
+            "The known-good charmc + std at ~/.local/share/charmi/known-good/current (the autopilot refreshes it after each\n"
+            "install whose canary passed; last 3 kept, never cleaned): show it, pin another build, or publish a checkout's",
+            COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
     Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",
