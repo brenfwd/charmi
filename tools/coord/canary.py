@@ -265,11 +265,11 @@ def test_baseline(root: str, tip: str, compiler: str, snap: str, files: list[str
 
 
 def canary_tests(app: App, compiler: str, stdlib: str, snap: str, tip: str, state: str, timeout: int, rebaseline: bool, baseline_compiler: str,
-                 size: int, budget: int, jobs: int) -> tuple[list[str], int]:
-    """(report lines, new errors) of the test-file pass: the next window of the app's test files, against the baseline compiler."""
+                 size: int, budget: int, jobs: int) -> tuple[list[str], int, int]:
+    """(report lines, new errors, files checked) of the test-file pass: the next window of the app's test files, against the baseline compiler."""
     files = test_files(snap)
     if not files or size == 0:
-        return [], 0
+        return [], 0, 0
     root = os.path.join(state, app.name)
     offset_path = os.path.join(root, "tests.offset")
     window, nxt = rotating_window(files, size, int(read(offset_path) or 0))
@@ -287,7 +287,7 @@ def canary_tests(app: App, compiler: str, stdlib: str, snap: str, tip: str, stat
     write(offset_path, str(nxt))
     head = (f"canary {app.name} tests: {done}/{len(window)} of {len(files)} test files checked (next window at {nxt}), "
             f"{sum(len(v) for v in found.values())} errors, {len(fresh)} new, {time.monotonic() - t0:.0f} s")
-    return [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else []), len(fresh)
+    return [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else []), len(fresh), done
 
 
 def load_baseline(root: str) -> dict:
@@ -328,6 +328,7 @@ def new_errors(found: list[Err], baseline: list[Err]) -> list[Err]:
 def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool,
                baseline_compiler: str = "", tests: tuple[int, int, int] = (0, 0, 1)) -> tuple[list[str], int]:
     """(report lines, count of new errors) for one app; `tests` = (window size, budget s, jobs) of its test-file pass."""
+    t_start = time.monotonic()
     src = os.path.expanduser(app.source)
     if not os.path.isdir(os.path.join(src, app.subdir)):
         return [f"canary {app.name}: no source at {src}/{app.subdir} (skipped)"], 0
@@ -347,8 +348,14 @@ def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, r
         fresh.append(Err(INCOMPLETE, "", 0, "", f"{compiler} did not finish `check` within {timeout} s (crash or timeout)"))
     head = f"canary {app.name}: {len(found)} errors (baseline {base['count']}, tip {tip[:9]}), {len(fresh)} new, {secs:.0f} s"
     lines = [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else [])
-    t_lines, t_new = canary_tests(app, compiler, stdlib, snap, tip, state, timeout, rebaseline, baseline_compiler, *tests)
-    return lines + t_lines, len(fresh) + t_new
+    t_lines, t_new, t_done = canary_tests(app, compiler, stdlib, snap, tip, state, timeout, rebaseline, baseline_compiler, *tests)
+    verdict = "ok" if not fresh and not t_new else f"{len(fresh) + t_new} new"
+    return lines + t_lines + [summary_line(app.name, time.monotonic() - t_start, t_done, verdict)], len(fresh) + t_new
+
+
+def summary_line(app: str, secs: float, tests_done: int, verdict: str) -> str:
+    """The one line the autopilot copies to its log: `CANARY tuff 4m12s main+6 tests ok`."""
+    return f"CANARY {app} {int(secs) // 60}m{int(secs) % 60:02d}s main+{tests_done} tests {verdict}"
 
 
 def run(apps: tuple[App, ...], compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool = False,

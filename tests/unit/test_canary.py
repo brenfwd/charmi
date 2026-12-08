@@ -190,6 +190,13 @@ class CanaryTest(unittest.TestCase):
         files = canary.test_files(canary.refresh_snapshot(self.app, self.state)[0])
         self.assertEqual(canary.rotating_window(files, 4, 4), (files[4:] + files[:2], 2))
 
+    def test_summary_line_names_time_and_coverage(self):
+        self.add_test_files(5)
+        _, out = self.run_with_tests(self.installed, size=4)
+        self.assertRegex(out, r"(?m)^CANARY app 0m\d\ds main\+4 tests ok$")
+        self.assertEqual(canary.summary_line("tuff", 252, 6, "2 new"), "CANARY tuff 4m12s main+6 tests 2 new")
+        self.assertEqual(canary.new_error_counts(out), [])  # the summary is not an error-count line
+
     def test_no_chunk_starts_after_the_budget(self):
         self.add_test_files(2)
         snap, _ = canary.refresh_snapshot(self.app, self.state)

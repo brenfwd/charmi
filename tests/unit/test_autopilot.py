@@ -264,6 +264,14 @@ class PassTests(PassBase):
         self.assertEqual(self.charmc(), "new")
         self.assertEqual(state["installed"], self.trunk)
 
+    def test_install_gate_runs_a_small_test_window_and_logs_the_canary(self):
+        out = "canary tuff: 1 errors (baseline 1, tip abc), 0 new, 9 s\nCANARY tuff 4m12s main+6 tests ok\n"
+        self.install_with_canary("std/a.charmi\n", 0, out)
+        argv = next(c for c, _ in self.world.calls if "canary.py" in " ".join(c))
+        self.assertEqual(argv[argv.index("--test-files") + 1], str(ap.GATE_TEST_FILES))
+        self.assertEqual(argv[argv.index("--test-budget") + 1], str(ap.GATE_TEST_BUDGET))
+        self.assertIn(f"CANARY {self.trunk[:9]} tuff 4m12s main+6 tests ok", self.log_text())
+
     def test_canary_that_cannot_run_does_not_hold(self):
         state = self.install_with_canary("std/a.charmi\n", 2)
         self.assertEqual(state["installed"], self.trunk)

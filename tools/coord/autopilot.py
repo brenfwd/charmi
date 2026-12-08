@@ -57,6 +57,9 @@ PHASEB_SEPARATOR = "-phaseb"
 SEED_BRANCH_PREFIX = "seed-"
 # Seconds, per step: nothing waits forever.
 T_GIT, T_BUILD, T_SMOKE, T_SEED, T_BOOTSTRAP, T_CANARY = 120, 3600, 900, 7200, 3600, 3000
+# The install gate (time to first compiler) checks the main entries plus a small window of test files; master-ci's
+# canary keeps the full rotating window.
+GATE_TEST_FILES, GATE_TEST_BUDGET = 6, 300
 SMOKE_PROGRAM = """pub fn main(env: Env) !void {
     defer env.finish()
     env.println("smoke ok")
@@ -353,7 +356,11 @@ def canary_held(env: Env, trunk_sha: str, installed: str, charmc: str, backup: s
     since the last install.  Only for installs whose merges touch checkers, sema or std; an infrastructure failure of the
     canary itself (not exit 1) does not hold."""
     r = env.run(["python3", "-I", os.path.join(HERE, "canary.py"), "--compiler", charmc, "--stdlib", os.path.join(env.main, "std"),
-                 "--baseline-compiler", backup], env.main, T_CANARY)
+                 "--baseline-compiler", backup, "--test-files", str(GATE_TEST_FILES), "--test-budget", str(GATE_TEST_BUDGET),
+                 "--jobs", "1"], env.main, T_CANARY)
+    for line in r.out.splitlines():
+        if line.startswith("CANARY "):
+            env.log("CANARY", f"{trunk_sha[:9]} {line[len('CANARY '):]}")
     if r.code != 1:
         return False
     counts = canary.new_error_counts(r.out)
