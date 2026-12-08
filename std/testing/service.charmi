@@ -67,6 +67,7 @@ pub const InstanceHandle = linear struct {
     notify_sock: net.UnixDatagram,
     child: ?Child,
     saw_stopping: bool,
+    test_stop_err: ?ClusterError,
 
     /// The instance's name (`--instance NAME`).
     pub fn name(self: &Self) []u8 { self.name_buf.as_slice() }
@@ -104,6 +105,12 @@ pub const InstanceHandle = linear struct {
                 saw_stopping: self.saw_stopping
             })
         var proc = child
+        if self.test_stop_err is Some(err) {
+            self.test_stop_err = None
+            let _ = proc.kill()
+            let _ = proc.wait()
+            return Err(err)
+        }
         if proc.terminate() is Err(e) {
             let _ = proc.kill()
             let _ = proc.wait()
@@ -134,6 +141,7 @@ pub const InstanceHandle = linear struct {
             notify_sock,
             child,
             saw_stopping: _,
+            test_stop_err: _,
         } = self
         if child is Some(c) {
             var proc = c
@@ -296,6 +304,7 @@ pub const ServiceCluster = linear struct {
             notify_sock: notify_sock,
             child: Some(child),
             saw_stopping: false,
+            test_stop_err: None,
         }
         if self.instances.try_push(handle) is Err((_, h)) {
             h.deinit()
@@ -594,6 +603,7 @@ fn push_test_handle(
     sock_path: []u8,
     argv: [][]u8,
     reap: bool,
+    stop_err: ?ClusterError,
 ) ClusterError!void {
     let alloc = c.alloc
     errdefer var name_buf = copy_bytes(alloc, name)?
@@ -623,6 +633,7 @@ fn push_test_handle(
         notify_sock: notify_sock,
         child: Some(child),
         saw_stopping: false,
+        test_stop_err: stop_err,
     }
     if c.instances.try_push(h) is Err((_, dropped)) {
         dropped.deinit()
@@ -643,16 +654,58 @@ fn spawn_test_cmd(env: &Env, argv: [][]u8) ClusterError!Child {
 }
 
 test "stop_all_clean continues past a failing stop and returns the first error" (env: &Env) {
-    defer var cluster = ServiceCluster.init(env, "stop-err", "/bin/true")?
+    // First failure is Io(ESRCH), second is ReadyTimeout: must return Io(ESRCH).
+    defer var cluster = ServiceCluster.init(env, "stop-err-1", "/bin/true")?
     defer let s0 = cluster.make_sock_path(0)?
     defer let s1 = cluster.make_sock_path(1)?
     defer let s2 = cluster.make_sock_path(2)?
-    push_test_handle(&mut cluster, env, "bad0", s0.as_slice(), &["/bin/true"], true)?
-    push_test_handle(&mut cluster, env, "live1", s1.as_slice(), &["/bin/sleep", "60"], false)?
-    push_test_handle(&mut cluster, env, "bad2", s2.as_slice(), &["/bin/true"], true)?
+    push_test_handle(&mut cluster, env, "bad0", s0.as_slice(), &["/bin/true"], true, None)?
+    push_test_handle(&mut cluster, env, "live1", s1.as_slice(), &["/bin/sleep", "60"], false, None)?
+    push_test_handle(
+        &mut cluster,
+        env,
+        "bad2",
+        s2.as_slice(),
+        &["/bin/sleep", "60"],
+        false,
+        Some(ClusterError.ReadyTimeout),
+    )?
 
     let res = cluster.stop_all_clean(Duration.from_millis(50))
-    testing.expect(res is Err(ClusterError.Io(_)))?
+    match res {
+        Err(ClusterError.Io(e)) => testing.expect(e.errno() == Some(sys.ESRCH))?,
+        _ => return Err(testing.fail("expected first error ClusterError.Io(ESRCH)")),
+    }
     let mid = cluster.instance(1) ?? return Err(testing.fail("missing instance 1"))
     testing.expect(not mid.is_running())?
+
+    // Reverse order: first failure is ReadyTimeout, second is Io(ESRCH): must return ReadyTimeout.
+    defer var cluster2 = ServiceCluster.init(env, "stop-err-2", "/bin/true")?
+    defer let r0 = cluster2.make_sock_path(0)?
+    defer let r1 = cluster2.make_sock_path(1)?
+    defer let r2 = cluster2.make_sock_path(2)?
+    push_test_handle(
+        &mut cluster2,
+        env,
+        "bad0",
+        r0.as_slice(),
+        &["/bin/sleep", "60"],
+        false,
+        Some(ClusterError.ReadyTimeout),
+    )?
+    push_test_handle(
+        &mut cluster2,
+        env,
+        "live1",
+        r1.as_slice(),
+        &["/bin/sleep", "60"],
+        false,
+        None,
+    )?
+    push_test_handle(&mut cluster2, env, "bad2", r2.as_slice(), &["/bin/true"], true, None)?
+
+    let res2 = cluster2.stop_all_clean(Duration.from_millis(50))
+    testing.expect(res2 is Err(ClusterError.ReadyTimeout))?
+    let mid2 = cluster2.instance(1) ?? return Err(testing.fail("missing instance 1"))
+    testing.expect(not mid2.is_running())?
 }

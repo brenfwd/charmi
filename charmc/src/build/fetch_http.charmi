@@ -13,8 +13,15 @@ import std.http.client
 import std.http.client.Fetch
 import std.http.client.FetchError
 import std.io.IoError
+import std.mem
+import std.net
+import std.net.Ipv4Addr
+import std.net.Ipv6Addr
+import std.net.ResolveError
+import std.net.SocketAddr
 import std.net.policy.Policy
 import support.numfmt
+import support.testhooks
 
 const HashFileSink = struct {
     file: &mut File,
@@ -51,10 +58,82 @@ fn parse_allow_hosts(csv: []u8, out: &mut List([]u8)) Abort!void {
     Ok()
 }
 
+fn eq_ascii_nocase(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let ca = if a[i] >= b'A' and a[i] <= b'Z' { a[i] +% 32 } else { a[i] }
+        let cb = if b[i] >= b'A' and b[i] <= b'Z' { b[i] +% 32 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+fn is_ws(c: u8) bool { c == b' ' or c == b'\t' or c == b'\r' }
+
+fn next_token(line: []u8, pos: &mut usize) []u8 {
+    var p = *pos
+    while p < line.len and is_ws(line[p]) { p +%= 1 }
+    let start = p
+    while p < line.len and not is_ws(line[p]) { p +%= 1 }
+    *pos = p
+    line.slice(start, p) ?? ""
+}
+
+fn parse_host_addr(tok: []u8, port: u16) ?SocketAddr {
+    if Ipv4Addr.parse(tok) is Some(v4) { return Some(SocketAddr.new_v4(v4, port)) }
+    if Ipv6Addr.parse(tok) is Some(v6) { return Some(SocketAddr.new_v6(v6, port)) }
+    None
+}
+
+fn parse_hosts_line(
+    raw: []u8,
+    host: []u8,
+    port: u16,
+    out: &mut List(SocketAddr),
+) ResolveError!void {
+    let line = match mem.index_of(u8, raw, b'#') {
+        Some(c) => raw.slice(0, c) ?? "",
+        None => raw,
+    }
+    var p: usize = 0
+    let Some(sa) = parse_host_addr(next_token(line, &mut p), port) else { return Ok() }
+    loop {
+        let tok = next_token(line, &mut p)
+        if tok.len == 0 { return Ok() }
+        if eq_ascii_nocase(tok, host) and out.push(sa).is_err() {
+            return Err(ResolveError.OutOfMemory)
+        }
+    }
+}
+
+fn test_hosts_resolve(env: &Env, alloc: mem.Allocator, host: []u8, port: u16) ResolveError!List(
+    SocketAddr,
+) {
+    let Some(hosts_path) = testhooks.get(env, "fetch-hosts") else {
+        return net.resolve(env.net(), alloc, host, port)
+    }
+    let Ok(data) = env.fs().read_file(alloc, hosts_path) else {
+        return net.resolve(env.net(), alloc, host, port)
+    }
+    defer data.deinit()
+    errdefer var out = List(SocketAddr).init(alloc)
+    let bytes = data.as_slice()
+    var pos: usize = 0
+    while pos < bytes.len {
+        var end = pos
+        while end < bytes.len and bytes[end] != b'\n' { end +%= 1 }
+        parse_hosts_line(bytes.slice(pos, end) ?? "", host, port, &mut out)?
+        pos = end +% 1
+    }
+    if out.len() > 0 { return Ok(out) }
+    out.deinit()
+    net.resolve(env.net(), alloc, host, port)
+}
+
 /// Streams `url` to `tmp_path` (up to `max_bytes`, 0 for unlimited) while computing its lowercase hex
 /// SHA-256 into `sha256_out`, following up to 10 redirects.  Private, loopback and link-local targets are
-/// blocked on every hop unless the hop's host is listed in comma-separated `allow_hosts`.
-/// Writes a short reason into `err` on failure.
+/// blocked on every hop unless allowed by comma-separated `allow_hosts`, which grants only the addresses
+/// each listed host resolves to.  Writes a short reason into `err` on failure.
 pub fn fetch_url(
     env: &Env,
     url: []u8,
@@ -84,6 +163,11 @@ pub fn fetch_url(
         body_limit: if max_bytes == 0 { usize.MAX } else { max_bytes },
         allow: Policy.public_only(),
         local_hosts: hosts.as_slice(),
+        resolve: if testhooks.get(env, "fetch-hosts").is_some() {
+            Some(test_hosts_resolve)
+        } else {
+            None
+        },
         redirects: 10,
     }
     let res = client.fetch_to(env, url, req, HashFileSink, &mut sink)

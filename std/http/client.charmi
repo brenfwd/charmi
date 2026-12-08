@@ -33,6 +33,8 @@ import std.crypto.tls.stream.Stream
 import std.env.Env
 import std.fiber
 import std.fiber.Conn
+import std.fiber.Listener
+import std.fiber.Scheduler
 import std.http.parse
 import std.http.parse.BodyKind
 import std.http.parse.ChunkScan
@@ -47,12 +49,17 @@ import std.json
 import std.mem
 import std.mem.Allocator
 import std.net
+import std.net.Ipv4Addr
 import std.net.SocketAddr
 import std.net.policy.Policy
+import std.str.StrBuf
 import std.testing
 import std.time.Duration
 import std.time.Instant
 import std.url
+
+/// Custom host resolver replacing `net.resolve` (`Fetch.resolve`).
+pub const ResolveFn = fn(&Env, Allocator, []u8, u16) net.ResolveError!List(SocketAddr)
 
 /// What `fetch` sends.
 pub const Fetch = struct {
@@ -75,9 +82,11 @@ pub const Fetch = struct {
     /// default.  A loopback or LAN target is `FetchError.Blocked`: name it, `Policy.loopback_only()` for a local
     /// service, `Policy.lan_only().ports(&[631])` for a LAN printer, `Policy.any()` for no check.
     pub allow: Policy = Policy.public_only(),
-    /// Host names (such as local mirrors) that may resolve to loopback or private addresses on hops to that
-    /// host; cloud metadata endpoints remain blocked.
+    /// Host names (such as local mirrors) whose resolved addresses are allowed in addition to `allow`;
+    /// cloud metadata endpoints remain blocked.
     pub local_hosts: [][]u8 = &[],
+    /// Optional host resolver replacing `net.resolve` (for tests or custom resolution).
+    pub resolve: ?ResolveFn = None,
     /// How many redirects (301, 302, 303, 307, 308) to follow; 0 returns the redirect itself, and one more than
     /// this many is `FetchError.TooManyRedirects`.
     pub redirects: u8 = 0,
@@ -254,9 +263,10 @@ fn advance_redirect(
 fn fetch_on(env: &Env, tls: &ClientConfig, text: []u8, req: Fetch) FetchError!ClientResponse {
     if not valid_request(&req) { return Err(FetchError.InvalidRequest) }
     let alloc = env.allocator()
+    defer var allow_addrs = List(SocketAddr).init(alloc)
+    var hop = effective_hop_req(env, alloc, &req, &mut allow_addrs)?
     var at = url.Url.parse(alloc, text).map_err(invalid_url)?
     let until = deadline_of(env, &req)
-    var hop = req
     var hops: u8 = 0
     var credentials = true
     loop {
@@ -310,9 +320,10 @@ fn fetch_to_on(
 ) FetchError!StreamResponse {
     if not valid_request(&req) { return Err(FetchError.InvalidRequest) }
     let alloc = env.allocator()
+    defer var allow_addrs = List(SocketAddr).init(alloc)
+    var hop = effective_hop_req(env, alloc, &req, &mut allow_addrs)?
     var at = url.Url.parse(alloc, text).map_err(invalid_url)?
     let until = deadline_of(env, &req)
-    var hop = req
     var hops: u8 = 0
     var credentials = true
     loop {
@@ -360,20 +371,43 @@ fn strip_ipv6_brackets(h: []u8) []u8 {
     }
 }
 
-fn host_in_list(host: []u8, list: [][]u8) bool {
-    for raw in list {
-        let entry = strip_ipv6_brackets(raw)
-        if entry.len > 0 and parse.eq_ignore_case(host, entry) { return true }
+fn resolve_host(env: &Env, alloc: Allocator, req: &Fetch, host: []u8, port: u16) FetchError!List(
+    SocketAddr,
+) {
+    let r = match req.resolve {
+        Some(f) => f(env, alloc, host, port),
+        None => net.resolve(env.net(), alloc, host, port),
     }
-    false
+    match r {
+        Ok(a) => Ok(a),
+        Err(_) => Err(FetchError.Resolve),
+    }
 }
 
-fn effective_hop_req(u: &Url, req: &Fetch) Fetch {
+fn effective_hop_req(
+    env: &Env,
+    alloc: Allocator,
+    req: &Fetch,
+    allow_addrs: &mut List(SocketAddr),
+) FetchError!Fetch {
+    allow_addrs.clear()
     var hop = *req
-    if req.local_hosts.len > 0 and host_in_list(u.host, req.local_hosts) {
-        hop.allow = req.allow.allow_loopback().allow_lan()
+    if req.local_hosts.len == 0 { return Ok(hop) }
+    for raw in req.local_hosts {
+        let entry = strip_ipv6_brackets(raw)
+        if entry.len == 0 { continue }
+        if resolve_host(env, alloc, req, entry, 0) is Ok(list) {
+            for a in list.as_slice() {
+                if allow_addrs.push(a).is_err() {
+                    list.deinit()
+                    return Err(FetchError.Io(IoError.OutOfMemory))
+                }
+            }
+            list.deinit()
+        }
     }
-    hop
+    hop.allow = req.allow.allow_addrs(allow_addrs.as_slice())
+    Ok(hop)
 }
 
 fn prepare_hop(
@@ -386,7 +420,7 @@ fn prepare_hop(
     var u = target_of(at) ?? return Err(FetchError.InvalidRequest)
     u.credentials = credentials
     if req.pin.is_some() and not u.tls { return Err(FetchError.InvalidRequest) }
-    let hop = effective_hop_req(&u, req)
+    let hop = *req
     var conn = connect(env, &u, &hop, until)?
     conn.set_timeout(Some(hop.timeout))
     conn.set_deadline(env.clock(), until)
@@ -586,11 +620,7 @@ fn valid_request(req: &Fetch) bool {
 // and the connection made to the address that was checked: a name that resolves differently the next time (DNS
 // rebinding) cannot slip past the policy.
 fn connect(env: &Env, u: &Url, req: &Fetch, until: ?Instant) FetchError!Conn {
-    let addrs = match net.resolve(env.net(), env.allocator(), u.host, u.port) {
-        Ok(a) => a,
-        Err(_) => return Err(FetchError.Resolve),
-    }
-    defer addrs.deinit()
+    defer let addrs = resolve_host(env, env.allocator(), req, u.host, u.port)?
     var last = IoError.Os(113)  // EHOSTUNREACH: no address at all
     var tried = false
     var refused: ?SocketAddr = None
@@ -1153,25 +1183,126 @@ const ListSink = struct {
     }
 }
 
-test "local_hosts widens policy only for listed hosts and never allows metadata" {
-    let hosts: [2][]u8 = ["127.0.0.1", "[::1]"]
-    let req = Fetch { local_hosts: &hosts }
-    let u_local = Url {
-        tls: false,
-        host: "127.0.0.1",
-        port: 80,
-        authority: "127.0.0.1",
-        target: "/"
+fn test_fake_resolve(_env: &Env, alloc: Allocator, host: []u8, port: u16) net.ResolveError!List(
+    SocketAddr,
+) {
+    var out = List(SocketAddr).init(alloc)
+    let ip = if parse.eq_ignore_case(host, "mirror.test") {
+        Ipv4Addr.init(10, 1, 2, 3)
+    } else if parse.eq_ignore_case(host, "private.test") {
+        Ipv4Addr.init(10, 0, 0, 1)
+    } else if parse.eq_ignore_case(host, "loop.test") {
+        Ipv4Addr.init(127, 0, 0, 1)
+    } else if parse.eq_ignore_case(host, "meta.test") {
+        Ipv4Addr.init(169, 254, 169, 254)
+    } else {
+        let Some(v4) = Ipv4Addr.parse(host) else {
+            out.deinit()
+            return Err(net.ResolveError.NotFound)
+        }
+        v4
     }
-    let u_v6 = Url { tls: false, host: "::1", port: 80, authority: "[::1]", target: "/" }
-    let u_lan = Url { tls: false, host: "10.0.0.1", port: 80, authority: "10.0.0.1", target: "/" }
-    let h_local = effective_hop_req(&u_local, &req)
-    let h_v6 = effective_hop_req(&u_v6, &req)
-    let h_lan = effective_hop_req(&u_lan, &req)
-    testing.expect(allowed(&h_local, "127.0.0.1:80"))?
-    testing.expect(not allowed(&h_local, "169.254.169.254:80"))?
-    testing.expect(allowed(&h_v6, "[::1]:80"))?
-    testing.expect(not allowed(&h_lan, "10.0.0.1:80"))?
+    if out.push(SocketAddr.new_v4(ip, port)).is_err() {
+        out.deinit()
+        return Err(net.ResolveError.OutOfMemory)
+    }
+    Ok(out)
+}
+
+test "local_hosts grants only the addresses listed hosts resolve to and never allows metadata" (
+    env: Env,
+) {
+    defer env.finish()
+    let alloc = env.allocator()
+    defer var allow_addrs = List(SocketAddr).init(alloc)
+
+    let literal_hosts: [1][]u8 = ["127.0.0.1"]
+    let req_lit = Fetch { local_hosts: &literal_hosts }
+    let h_lit = effective_hop_req(&env, alloc, &req_lit, &mut allow_addrs)?
+    testing.expect(allowed(&h_lit, "127.0.0.1:80"))?
+    testing.expect(not allowed(&h_lit, "127.0.0.2:80"))?
+    testing.expect(not allowed(&h_lit, "[::1]:80"))?
+    testing.expect(not allowed(&h_lit, "10.0.0.1:80"))?
+    testing.expect(not allowed(&h_lit, "169.254.169.254:80"))?
+
+    let named_hosts: [2][]u8 = ["mirror.test", "meta.test"]
+    let req_named = Fetch { local_hosts: &named_hosts, resolve: Some(test_fake_resolve) }
+    let h_named = effective_hop_req(&env, alloc, &req_named, &mut allow_addrs)?
+    testing.expect(allowed(&h_named, "10.1.2.3:80"))?
+    testing.expect(not allowed(&h_named, "10.0.0.1:80"))?
+    testing.expect(not allowed(&h_named, "127.0.0.1:80"))?
+    testing.expect(not allowed(&h_named, "169.254.169.254:80"))?
+}
+
+fn serve_one_test_http(listener: &mut Listener) bool {
+    let Ok(conn) = listener.accept() else { return false }
+    defer var c = conn
+    var buf: [2048]u8 = [0u8] ** 2048
+    var n: usize = 0
+    loop {
+        let all: []mut u8 = &mut buf
+        let room = all.slice_mut(n, 2048) ?? return false
+        let got = c.read(room).ok() ?? return false
+        if got == 0 { return false }
+        n +%= got
+        let seen: []u8 = &buf
+        if mem.index_of_slice(seen.slice(0, n) ?? "", "\r\n\r\n").is_some() { break }
+    }
+    c.write_all("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok").is_ok()
+}
+
+test "fetch refuses hostname resolving to private address and allows only resolved local_hosts" (
+    env: Env,
+) {
+    defer env.finish()
+    var listener = match Listener.bind(env.net(), "127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return Err(testing.fail("bind")),
+    }
+    defer listener.close()
+    let port = match listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(_) => return Err(testing.fail("local_addr")),
+    }
+    defer let sched = Scheduler.init(env.allocator(), env.clock())?
+
+    var priv_url = StrBuf(64).init()
+    _ = io.print(&mut priv_url, "http://private.test:{}/x", port)
+    match fetch(&env, priv_url.as_str().as_bytes(), Fetch { resolve: Some(test_fake_resolve) }) {
+        Ok(res) => {
+            res.deinit()
+            return Err(testing.fail("expected Blocked for private.test"))
+        },
+        Err(FetchError.Blocked(_)) => {},
+        Err(_) => return Err(testing.fail("expected FetchError.Blocked for private.test")),
+    }
+
+    var loop_url = StrBuf(64).init()
+    _ = io.print(&mut loop_url, "http://loop.test:{}/ok", port)
+    match fetch(&env, loop_url.as_str().as_bytes(), Fetch { resolve: Some(test_fake_resolve) }) {
+        Ok(res) => {
+            res.deinit()
+            return Err(testing.fail("expected Blocked for loop.test"))
+        },
+        Err(FetchError.Blocked(_)) => {},
+        Err(_) => return Err(testing.fail("expected FetchError.Blocked for loop.test")),
+    }
+
+    let srv = sched.spawn_or_defer(262144, fn |&mut listener| () bool {
+        serve_one_test_http(&mut listener)
+    })
+    let allow_loop: [1][]u8 = ["loop.test"]
+    let cli = sched.spawn_or_defer(262144, fn |&env, &loop_url, &allow_loop| () FetchError!bool {
+        let res = fetch(&env, loop_url.as_str().as_bytes(), Fetch {
+            local_hosts: &allow_loop,
+            resolve: Some(test_fake_resolve)
+        })?
+        defer res.deinit()
+        Ok(res.status == 200 and res.text() == "ok")
+    })
+    let served = srv.join()
+    let ok = cli.join()?
+    testing.expect(ok and served)?
 }
 
 test "stream_body decodes chunked, length, close, and catches truncation and limit" (
