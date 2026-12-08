@@ -24,6 +24,7 @@ import build.driver
 import build.driver.path_ops
 import build.driver.static_checks
 import build.embed
+import build.stdvfs
 import build.steps
 import checkers.csyms
 import diagnostics
@@ -118,13 +119,16 @@ pub fn isdir(env: &Env, ds: &mut Diagnostics, path: []u8) bool {
 
 /// `os.path.exists`: `stat` succeeds.
 pub fn exists(env: &Env, ds: &mut Diagnostics, path: []u8) bool {
-    let got = env.fs().stat(path).is_ok()
+    let got = exists_now(env, path)
     note_path(ds, OP_EXISTS, path, bool_answer(got))
     got
 }
 
 /// `exists` not recorded (the tools' own questions).
-pub fn exists_now(env: &Env, path: []u8) bool { env.fs().stat(path).is_ok() }
+pub fn exists_now(env: &Env, path: []u8) bool {
+    if stdvfs.is_virtual(path) { return stdvfs.exists(path) }
+    env.fs().stat(path).is_ok()
+}
 
 /// `os.path.islink`: a symbolic link (one `readlink` can read).
 pub fn islink(ds: &mut Diagnostics, path: []u8) bool {
@@ -134,6 +138,7 @@ pub fn islink(ds: &mut Diagnostics, path: []u8) bool {
 }
 
 pub fn islink_now(path: []u8) bool {
+    if stdvfs.is_virtual(path) { return false }
     // heap.page(): a leaf `[]u8` helper with a small bounded scratch; its callers sit several layers from an allocator, so a parameter would cascade (kept)
     var out = List(u8).init(heap.page())
     let ok = sys.readlink_into(path, &mut out)
@@ -143,6 +148,10 @@ pub fn islink_now(path: []u8) bool {
 
 /// `os.readlink(path)` appended to `out`; false where the bootstrap raises.
 pub fn readlink(ds: &mut Diagnostics, path: []u8, out: &mut List(u8)) bool {
+    if stdvfs.is_virtual(path) {
+        note_path(ds, OP_READLINK, path, "!")
+        return false
+    }
     var got = List(u8).init(ds.alloc())
     let ok = sys.readlink_into(path, &mut got)
     note_path(ds, OP_READLINK, path, if ok { got.as_slice() } else { "!" })
@@ -275,6 +284,7 @@ fn put(out: &mut List(u8), s: []u8) Abort!void {
 // The names of directory `path` in directory order, each followed by a NUL,
 // into `out`; false when it cannot be listed.
 pub fn names_now(env: &Env, path: []u8, out: &mut List(u8)) bool {
+    if stdvfs.is_virtual(path) { return stdvfs.list_dir(path, out) == 0 }
     var d = match Dir.open(env.fs(), path) {
         Ok(d) => d,
         Err(_) => return false,
@@ -336,7 +346,11 @@ fn names_digest(names: []u8, out: &mut List(u8)) Abort!void {
 /// errno).  0, or the errno.
 pub fn list_dir_sys(ds: &mut Diagnostics, path: []u8, out: &mut List(u8)) Abort!i32 {
     let start = out.len()
-    let ec = sys.list_dir(path, out)
+    let ec = if stdvfs.is_virtual(path) {
+        stdvfs.list_dir(path, out)
+    } else {
+        sys.list_dir(path, out)
+    }
     if ds.logging() {
         defer var a = List(u8).init(ds.alloc())
         dirnames_answer(ec, out.as_slice().slice(start, out.len()) ?? "", &mut a)?
@@ -369,6 +383,10 @@ pub fn kind_sys(ds: &mut Diagnostics, path: []u8, probe: &mut List(u8)) Abort!sy
 }
 
 fn kind_now(path: []u8, probe: &mut List(u8)) sys.ReadOutcome {
+    if stdvfs.is_virtual(path) {
+        if stdvfs.is_dir(path) { return sys.ReadOutcome.Dir }
+        return stdvfs.read_file(path, 0, probe)
+    }
     if sys.is_dir(path) { return sys.ReadOutcome.Dir }
     sys.read_regular(path, 0, probe)
 }
@@ -533,6 +551,15 @@ pub fn read_text(env: &Env, ds: &mut Diagnostics, path: []u8) Abort!ReadResult {
 
 // Reads the bytes of `path` into `out`: 0, or the errno of the failure.
 fn read_bytes(env: &Env, path: []u8, out: &mut List(u8)) Abort!i32 {
+    if stdvfs.is_virtual(path) {
+        return match stdvfs.read_file(path, 4294967295, out) {
+            sys.ReadOutcome.Read => Ok(0),
+            sys.ReadOutcome.Dir => Ok(21),
+            sys.ReadOutcome.Errno(e) => Ok(e),
+            sys.ReadOutcome.TooLarge(_) | sys.ReadOutcome.TooLargeRead(_) => Err(Abort.Internal),
+            sys.ReadOutcome.NotRegular => Ok(5),
+        }
+    }
     var f = match File.open(env.fs(), path) {
         Ok(f) => f,
         Err(e) => return Ok(errno_of(e)),
@@ -689,6 +716,7 @@ const SeenLink = struct {
 /// of its recursion) into `out`; false if the working directory is unknown.
 /// Not recorded (`realpath` is).
 pub fn realpath_now(path: []u8, out: &mut List(u8)) bool {
+    if stdvfs.is_virtual(path) { return stdvfs.normpath(path, out) }
     var store = out.init_like()
     var steps = List(Step).init(out.alloc)
     var seen = List(SeenLink).init(out.alloc)
@@ -876,6 +904,19 @@ pub fn embed_answer(ok: bool, what: []u8, out: &mut List(u8)) Abort!void {
 /// The stat facts that say a file is unchanged since it was hashed: device, inode, size, mtime and ctime (5 u64s,
 /// little-endian); false when it cannot be stat'ed.
 pub fn stat_key(path: []u8, out: &mut List(u8)) Abort!bool {
+    if stdvfs.is_virtual(path) {
+        let fm = stdvfs.stat_info(path) ?? return Ok(false)
+        var hash_lo: u64 = 0
+        var hash_hi: u64 = 0
+        for k in 0usize..8 {
+            hash_lo |= (fm.sha256[k] as u64) << ((k as u64) *% 8)
+            hash_hi |= (fm.sha256[8 +% k] as u64) << ((k as u64) *% 8)
+        }
+        for n in [0x5354445646530001u64, fm.index as u64, fm.raw_len, hash_lo, hash_hi] {
+            for k in 0u64..8 { oom(out.push((n >> (k *% 8)).truncate(u8)))? }
+        }
+        return Ok(true)
+    }
     let s = sys.stat_ids(path, false) ?? return Ok(false)
     for n in [s.dev, s.ino, s.size, s.mtime_ns.truncate(u64), s.ctime_ns.truncate(u64)] {
         for k in 0u64..8 { oom(out.push((n >> (k *% 8)).truncate(u8)))? }
@@ -1050,7 +1091,7 @@ pub fn answer_now(
 ) Abort!void {
     if op == OP_ISFILE { return put(out, bool_answer(path_ops.is_file(env, arg))) }
     if op == OP_ISDIR { return put(out, bool_answer(path_ops.is_dir(env, arg))) }
-    if op == OP_EXISTS { return put(out, bool_answer(env.fs().stat(arg).is_ok())) }
+    if op == OP_EXISTS { return put(out, bool_answer(exists_now(env, arg))) }
     if op == OP_ISLINK { return put(out, bool_answer(islink_now(arg))) }
     if op == OP_REALPATH or op == OP_READLINK {
         return link_answer(ds, op == OP_REALPATH, arg, out)
@@ -1203,6 +1244,10 @@ fn change_words(op: u8, existed: bool) ([]u8, []u8) {
 /// `path` as a message shows it: relative to the working directory when
 /// it is below it.
 pub fn shown_path(path: []u8, out: &mut List(u8)) Abort!void {
+    if stdvfs.is_virtual(path) {
+        if not stdvfs.shown(path, out) { return Err(Abort.OutOfMemory) }
+        return Ok()
+    }
     defer var cwd = out.init_like()
     if sys.cwd_into(&mut cwd) and
         cwd.len() > 1 and

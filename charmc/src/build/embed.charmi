@@ -12,6 +12,7 @@
 import build.driver
 import build.driver.path_ops
 import build.inputs
+import build.stdvfs
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -388,7 +389,7 @@ pub fn root_note(ds: &Diagnostics, res: &Resolved, out: &mut List(u8), what: []u
 /// `os.path.normpath` of a path that may be relative (keeps leading `..`
 /// of a relative path), appended to `out`.
 pub fn normpath_any(p: []u8, out: &mut List(u8)) Abort!void {
-    if mem.starts_with(p, "/") {
+    if mem.starts_with(p, "/") or stdvfs.is_virtual(p) {
         var tmp = out.init_like()
         let ok = path_ops.normpath(p, &mut tmp)
         let r = if ok { add(out, &tmp) } else { Err(Abort.Internal) }
@@ -400,27 +401,29 @@ pub fn normpath_any(p: []u8, out: &mut List(u8)) Abort!void {
     while i <= p.len {
         var j = i
         while j < p.len and at(p, j) != 47 { j += 1 }
-        let seg = p.slice(i, j) ?? ""
-        if seg.len == 0 or seg == "." {} else if seg == ".." {
-            // Drop the last segment unless it is itself `..` (or none).
-            var k = out.len()
-            while k > base and at(&out, k - 1) != 47 { k -= 1 }
-            let last = out.as_slice().slice(k, out.len()) ?? ""
-            if out.len() == base or last == ".." {
-                if out.len() > base { add(out, "/")? }
-                add(out, "..")?
-            } else {
-                if k > base { k -= 1 }
-                out.truncate(k)
-            }
-        } else {
-            if out.len() > base { add(out, "/")? }
-            add(out, seg)?
-        }
+        apply_rel_segment(out, base, p.slice(i, j) ?? "")?
         i = j + 1
     }
     if out.len() == base { add(out, ".")? }
     Ok()
+}
+
+fn apply_rel_segment(out: &mut List(u8), base: usize, seg: []u8) Abort!void {
+    if seg.len == 0 or seg == "." { return Ok() }
+    if seg == ".." {
+        var k = out.len()
+        while k > base and at(&out, k - 1) != 47 { k -= 1 }
+        let last = out.as_slice().slice(k, out.len()) ?? ""
+        if out.len() == base or last == ".." {
+            if out.len() > base { add(out, "/")? }
+            return add(out, "..")
+        }
+        if k > base { k -= 1 }
+        out.truncate(k)
+        return Ok()
+    }
+    if out.len() > base { add(out, "/")? }
+    add(out, seg)
 }
 
 /// `os.path.relpath(real, root)` of two absolute normalized paths.
@@ -815,6 +818,7 @@ fn too_large_in(
 /// `O_NOFOLLOW` yet (std is outside the charmc-only lane), so the open is a
 /// plain read-only open; the `stat` before it refuses FIFOs.
 pub fn read_file(env: &Env, ds: &mut Diagnostics, real: []u8, limit: u64) Abort!EmbedRead {
+    if stdvfs.is_virtual(real) { return read_file_sys(ds, real, limit) }
     let st = match env.fs().stat(real) {
         Ok(m) => m,
         Err(e) => return os_failure(ds, e),
@@ -880,6 +884,7 @@ fn read_open(ds: &mut Diagnostics, f: &mut File, limit: u64) Abort!EmbedRead {
 
 /// `os.path.isfile` without the `Env` (sema's): a regular file.
 pub fn is_regular(path: []u8) bool {
+    if stdvfs.is_virtual(path) { return stdvfs.is_file(path) }
     if sys.is_dir(path) { return false }
     // heap.page(): a leaf `[]u8` helper with a small bounded scratch; its callers sit several layers from an allocator, so a parameter would cascade (kept)
     var out = List(u8).init(heap.page())
@@ -894,7 +899,10 @@ pub fn is_regular(path: []u8) bool {
 }
 
 /// `os.path.isdir` without the `Env`: a directory (the language server watches an `@embed_dir` tree).
-pub fn is_dir(path: []u8) bool { sys.is_dir(path) }
+pub fn is_dir(path: []u8) bool {
+    if stdvfs.is_virtual(path) { return stdvfs.is_dir(path) }
+    sys.is_dir(path)
+}
 
 /// `read_file` without the `Env` (sema's): through charmc's C calls
 /// (`sys.read_regular`: `open(O_RDONLY | O_NONBLOCK | O_CLOEXEC)`, `lseek`
@@ -904,7 +912,11 @@ pub fn read_file_sys(ds: &mut Diagnostics, real: []u8, limit: u64) Abort!EmbedRe
     // Read straight into the pool (one resident copy): what the pool can still address is the limit.
     let m = ds.mark()
     let room = limit.min(0xffff_ffff -% m as u64)
-    let r = sys.read_regular(real, room, ds.pool.appender())
+    let r = if stdvfs.is_virtual(real) {
+        stdvfs.read_file(real, room, ds.pool.appender())
+    } else {
+        sys.read_regular(real, room, ds.pool.appender())
+    }
     if not (r is sys.ReadOutcome.Read) { ds.reset(m) }
     match r {
         sys.ReadOutcome.Read => Ok(EmbedRead {

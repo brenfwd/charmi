@@ -28,6 +28,7 @@ import build.cheaders
 import build.cheaders.add_word
 import build.cheaders.at
 import build.cheaders.sub
+import build.vendored_embed
 import std.collections.List
 import std.env.Env
 import std.heap
@@ -236,6 +237,41 @@ pub fn armap_symbols(data: []u8, defined: &mut Syms) AllocError!void {
 /// The size of an `ar` member header (name, date, ids, mode, size, magic).
 pub const AR_HEADER_SIZE: u64 = 60
 
+fn embedded_rel(path: []u8) []u8 {
+    if not vendored_embed.is_embedded(path) { return "" }
+    let rest = path.slice(vendored_embed.EMBED_PREFIX.len, path.len) ?? ""
+    let slash = mem.index_of(rest, b'/') ?? return ""
+    rest.slice(slash +% 1, rest.len) ?? ""
+}
+
+fn read_input_bytes(env: &Env, path: []u8, out: &mut List(u8)) AllocError!bool {
+    if vendored_embed.is_embedded(path) {
+        let rel = embedded_rel(path)
+        if rel.len == 0 { return Ok(false) }
+        return vendored_embed.read_entry_file(env, path, rel, out)
+    }
+    Ok(env.fs().read_into(path, out).is_ok())
+}
+
+fn has_input_file(env: &Env, path: []u8) AllocError!bool {
+    if vendored_embed.is_embedded(path) {
+        let rel = embedded_rel(path)
+        if rel.len == 0 { return Ok(false) }
+        defer var data = List(u8).init(env.allocator())
+        if not vendored_embed.decode_entry(env, path, &mut data)? { return Ok(false) }
+        return Ok(vendored_embed.find_file_in_stream(data.as_slice(), rel).is_some())
+    }
+    Ok(is_file(env, path))
+}
+
+fn bytes_symbols(d: []u8, defined: &mut Syms, undefined: &mut Syms) AllocError!void {
+    if mem.starts_with(d, "!<arch>\n") {
+        archive_symbols(d, defined, undefined)
+    } else {
+        elf_symbols(d, defined, undefined)
+    }
+}
+
 /// (defined, undefined) of an object or archive file (nothing when it
 /// cannot be read).
 pub fn file_symbols(
@@ -245,13 +281,8 @@ pub fn file_symbols(
     undefined: &mut Syms,
 ) AllocError!void {
     defer var data = List(u8).init(env.allocator())
-    if env.fs().read_into(path, &mut data).is_ok() {
-        let d = data.as_slice()
-        if mem.starts_with(d, "!<arch>\n") {
-            archive_symbols(d, defined, undefined)?
-        } else {
-            elf_symbols(d, defined, undefined)?
-        }
+    if read_input_bytes(env, path, &mut data)? {
+        bytes_symbols(data.as_slice(), defined, undefined)?
     }
     Ok()
 }
@@ -271,11 +302,51 @@ pub fn index_count(env: &Env, path: []u8) AllocError!usize {
     Ok(n)
 }
 
+fn check_embedded_archives(
+    env: &Env,
+    libc_dir: []u8,
+    builtins: []u8,
+    why: &mut List(u8),
+) AllocError!void {
+    defer var stream = List(u8).init(env.allocator())
+    if not vendored_embed.decode_entry(env, libc_dir, &mut stream)? {
+        return why_q(why, libc_dir, "` cannot be decoded from embedded pack", "")
+    }
+    defer var rel = why.init_like()
+    for k in 0..2 {
+        rel.clear()
+        rel.extend_from_slice("lib/")?
+        rel.extend_from_slice(if k == 0 { "libc.a" } else { builtins })?
+        let d = vendored_embed.find_file_in_stream(stream.as_slice(), rel.as_slice()) ?? ""
+        defer var syms = Syms.init(env.allocator())
+        defer var und = Syms.init(env.allocator())
+        if d.len > 0 { bytes_symbols(d, &mut syms, &mut und)? }
+        if syms.len() == 0 {
+            return why_q(
+                why,
+                rel.as_slice(),
+                "` is not an archive with symbols (damaged or truncated)",
+                "",
+            )
+        }
+    }
+    match vendored_embed.find_file_in_stream(stream.as_slice(), "lib/libm.a") {
+        Some(d) => if not mem.starts_with(d, "!<arch>\n") {
+            why_q(why, "lib/libm.a", "` is not an archive (damaged or truncated)", "")?
+        },
+        None => why_q(why, "lib/libm.a", "` cannot be read", "")?,
+    }
+    Ok()
+}
+
 /// Why the archives of `libc_dir` cannot be read (nothing when they can).
 pub fn check_archives(env: &Env, libc_dir: []u8, arch: []u8, why: &mut List(u8)) AllocError!void {
-    defer var p = why.init_like()
     defer var b = why.init_like()
     builtins_name(arch, &mut b)?
+    if vendored_embed.is_embedded(libc_dir) {
+        return check_embedded_archives(env, libc_dir, b.as_slice(), why)
+    }
+    defer var p = why.init_like()
     for k in 0..2 {
         p.clear()
         join_plain(&mut p, libc_dir, "lib/")?
@@ -316,7 +387,7 @@ pub fn extra_inputs(
         k +%= 1
         if mem.starts_with(a, "-L") and a.len > 2 {
             add_word(&mut dirs, sub(a, 2, a.len))?
-        } else if not mem.starts_with(a, "-") and is_file(env, a) {
+        } else if not mem.starts_with(a, "-") and has_input_file(env, a)? {
             add_word(files, a)?
         }
     }
@@ -349,7 +420,7 @@ pub fn extra_inputs(
             p.extend_from_slice(n)?
             p.extend_from_slice(".a")?
             j +%= 1
-            if is_file(env, p.as_slice()) {
+            if has_input_file(env, p.as_slice())? {
                 add_word(files, p.as_slice())?
                 break
             }
@@ -393,17 +464,9 @@ pub fn missing_symbols(
         file_symbols(env, cheaders.word_at(files.as_slice(), k), &mut defined, &mut needs)?
     }
     defer var avail = Syms.init(env.allocator())
-    defer var p = out.init_like()
     defer var b = out.init_like()
     builtins_name(arch, &mut b)?
-    for k in 0..3 {
-        p.clear()
-        join_plain(&mut p, libc_dir, "lib/")?
-        p.extend_from_slice(
-            if k == 0 { "libc.a" } else if k == 1 { "libm.a" } else { b.as_slice() },
-        )?
-        archive_index(env, p.as_slice(), &mut avail)?
-    }
+    collect_libc_avail(env, libc_dir, b.as_slice(), &mut avail)?
     defined.finish()?
     needs.finish()?
     avail.finish()?
@@ -412,6 +475,33 @@ pub fn missing_symbols(
         if defined.contains(n) or avail.contains(n) or one_of(n, &LINKER_SYMBOLS) { continue }
         if is_wrapped_real(n, link_args) { continue }
         add_word(out, n)?
+    }
+    Ok()
+}
+
+fn collect_libc_avail(env: &Env, libc_dir: []u8, builtins: []u8, avail: &mut Syms) AllocError!void {
+    defer var p = List(u8).init(env.allocator())
+    if vendored_embed.is_embedded(libc_dir) {
+        defer var stream = List(u8).init(env.allocator())
+        if not vendored_embed.decode_entry(env, libc_dir, &mut stream)? { return Ok() }
+        defer var und = Syms.init(env.allocator())
+        for k in 0..3 {
+            p.clear()
+            p.extend_from_slice("lib/")?
+            p.extend_from_slice(
+                if k == 0 { "libc.a" } else if k == 1 { "libm.a" } else { builtins },
+            )?
+            if vendored_embed.find_file_in_stream(stream.as_slice(), p.as_slice()) is Some(d) {
+                bytes_symbols(d, avail, &mut und)?
+            }
+        }
+        return Ok()
+    }
+    for k in 0..3 {
+        p.clear()
+        join_plain(&mut p, libc_dir, "lib/")?
+        p.extend_from_slice(if k == 0 { "libc.a" } else if k == 1 { "libm.a" } else { builtins })?
+        archive_index(env, p.as_slice(), avail)?
     }
     Ok()
 }
@@ -462,7 +552,7 @@ pub fn libc_malloc_family(env: &Env, libc_dir: []u8, out: &mut Syms) AllocError!
     defer var p = List(u8).init(env.allocator())
     join_plain(&mut p, libc_dir, "lib/libc.a")?
     defer var data = List(u8).init(env.allocator())
-    let _ = env.fs().read_into(p.as_slice(), &mut data)
+    let _ = read_input_bytes(env, p.as_slice(), &mut data)?
     defer var ms = ArMembers.init()
     ar_members(data.as_slice(), &mut ms)?
     defer var w = Syms.init(env.allocator())
@@ -522,7 +612,7 @@ pub fn replaced_libc_members(
     defer var p = List(u8).init(env.allocator())
     join_plain(&mut p, libc_dir, "lib/libc.a")?
     defer var data = List(u8).init(env.allocator())
-    if env.fs().read_into(p.as_slice(), &mut data).is_err() { return Ok() }
+    if not read_input_bytes(env, p.as_slice(), &mut data)? { return Ok() }
     let d = data.as_slice()
     // The archive index first: most programs define no libc symbol at all.
     defer var index = Syms.init(env.allocator())
