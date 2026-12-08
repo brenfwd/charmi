@@ -750,7 +750,10 @@ peaked at 8.3 GB on the 2026-11-28 compiler.
 
 `web = "toolchain"` means "follow the toolchain's copy".  Every first-party package under `pkg/` (`image`, `linalg`,
 `pdf`, `wasm`, `web`) is shipped this way: `pdf = "toolchain"`, `charmi add pdf`.  The list is `project.FIRST_PARTY`, kept equal
-to `pkg/` by `tests/unit/test_first_party_table.py`; any other name is a path or a git dependency (`K0001`).  After a compiler install the lock names the old
+to `pkg/` by `tests/unit/test_first_party_table.py`; any other name is a path or a git dependency (`K0001`).
+Unlike Go's standard library (implicit imports with no manifest entry or lock) or Cargo (crates fetched from a registry),
+toolchain dependencies appear explicitly in `[dependencies]` and resolve from the installed `charmc` without fetching,
+avoiding version skew with `std` while still letting `[patch]` (`charmi dev`) override them locally.  After a compiler install the lock names the old
 toolchain; every command (`check`, `build`, `run`, `test`, `package`, ...) re-records the entry's `toolchain`
 (the compiler's first 12 digits) and prints `note: charmi.lock: web now follows toolchain <id>`.  Commit the
 changed lock.  Nothing else in the lock changes, so it stays deterministic.  `charmi package --locked` (what CI
