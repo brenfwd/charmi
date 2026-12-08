@@ -172,6 +172,39 @@ class ResolvedOnNewestTest(TmpCase):
         self.assertFalse(os.path.exists(os.path.join(self.verdicts, "check")))
 
 
+class StepRunTest(TmpCase):
+    """step_run with a fake runner (a process that never ends), a fake clock (sleep is a no-op; bisect_stop says stop on
+    its Nth look) and a stubbed systemctl: a stop kills the runner and its children, whatever the step is building."""
+
+    def alive(self, path):
+        with open(path, encoding="utf-8") as f:
+            pid = int(f.read())
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def test_a_stop_ends_a_step_in_progress_and_kills_its_process_group(self):
+        script = (f'O="{self.verdicts}"\nBISECT_UNIT=u\nsha=aaaa\nc=""\nbisect_note=""\n'
+                  f"sleep() {{ :; }}\nsystemctl() {{ echo \"$*\" > \"$O/systemctl\"; }}\n"
+                  f'bisect_stop() {{ echo look >> "$O/looks"; [ "$(wc -l < "$O/looks")" -ge 3 ] && echo cap; }}\n'
+                  f"{source('step_run')}\nSTEP_TICK=1\nSTEP_CHECK_TICKS=2\n"
+                  f"step_run sh -c 'sh -c \"echo \\$\\$ > {self.tmp}/child; exec tail -f /dev/null\" & echo $$ > {self.tmp}/runner; wait'\n"
+                  f'echo "rc=$? note=$bisect_note"')
+        out = sh(script)
+        self.assertEqual(out.stdout.strip().splitlines()[-1], "rc=125 note=cap", out.stderr)
+        with open(os.path.join(self.verdicts, "systemctl"), encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "--user stop u.scope")
+        for name in ("runner", "child"):
+            self.assertFalse(self.alive(os.path.join(self.tmp, name)), name)
+
+    def test_a_step_that_ends_by_itself_keeps_its_status(self):
+        script = (f'BISECT_UNIT=u\nsha=aaaa\nc=""\nbisect_stop() {{ return 1; }}\n{source("step_run")}\n'
+                  f"STEP_TICK=1\nSTEP_CHECK_TICKS=2\nstep_run sh -c 'sleep 1; exit 7'\necho \"rc=$?\"")
+        self.assertEqual(sh(script).stdout.strip(), "rc=7")
+
+
 class SlotWaitTest(TmpCase):
     """take_slots bisect SHA while the queue is never idle (blocking always answers): it must give up, not starve."""
     SHA = "aaaaaaaaaaaa"
@@ -318,6 +351,15 @@ class ScriptShapeTest(unittest.TestCase):
 
     def test_a_step_that_is_stopped_stops_its_scope_unit(self):
         self.assertIn('systemctl --user stop "$BISECT_UNIT.scope"', self.text)
+
+    def test_the_restart_into_the_newest_master_runs_the_script_with_sh(self):
+        self.assertIn('exec sh "$0"', self.text)  # the checkout's file is 644: `exec "$0"` was Permission denied
+        self.assertNotRegex(self.text, r'exec "\$0"')
+
+    def test_a_bisects_head_build_is_a_stoppable_step(self):
+        build = self.text[self.text.index("checkout() {"):self.text.index("# interp_audit")]
+        self.assertIn('step_run nice -n 10 "$HOME/.local/bin/charmc-slot"', build)
+        self.assertIn('[ "$rc" -ne 125 ] || return 2', self.text)
 
     def test_the_bootstrap_bisects_alone_only_when_no_ci_stage_failed(self):
         self.assertIn('by=$ci_stages; rest=""; rest_bs=""; walk_bs=$bs', self.text)

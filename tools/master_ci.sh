@@ -201,7 +201,7 @@ queue_waiting() {
 # (no command substitution: the flocks must stay in this shell) With SHA (the red master a bisect is for) the wait ends,
 # returning 1 with SLOT_NOTE set, once SHA is superseded (superseded: a fix is queued, a newer master waits for its
 # run, master is GREEN) or after MASTER_CI_SLOT_WAIT_MAX seconds (2026-11-27: 3.5 h waiting for an idle queue while
-# the fixed masters were never run).  The caller then skips the bisect; the newest master runs next (`exec "$0"`).
+# the fixed masters were never run).  The caller then skips the bisect; the newest master runs next (`exec sh "$0"`).
 SLOT_WAIT_MAX=${MASTER_CI_SLOT_WAIT_MAX:-1800}
 SLOT_NOTE=""
 # heavy_wait: the queue runner writes its pid to $q/heavy while a gated batch runs its spot checks or smoke (CPU-heavy;
@@ -340,7 +340,11 @@ checkout() {
     git reset -q --hard "$1" && git clean -q -fd || return 1
     uv sync -q > /dev/null 2>&1 || return 1
     # shellcheck disable=SC2086
-    nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 7200 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
+    if [ -n "$bisect_t0" ]; then  # a bisect's build is as stoppable as its tests (the cap)
+        step_run nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 7200 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
+    else
+        nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 7200 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
+    fi
 }
 
 # interp_audit SHA: once a UTC day, stage 0 through the C wasm interpreter (above).
@@ -395,21 +399,25 @@ BISECT_UNIT=charmi-masterci-step-$$
 BISECT_SCOPE="systemd-run --user --scope -q --unit=$BISECT_UNIT --slice=charmi.slice -p MemoryMax=8G -p MemorySwapMax=2G -p OOMPolicy=continue -p CPUWeight=$BISECT_WEIGHT -p IOWeight=$BISECT_WEIGHT --"
 BISECT_ENV="CHARMI_CI_JOBS=2 CHARMI_TEST_JOBS=2 CHARMI_CPU_WEIGHT=$BISECT_WEIGHT CHARMI_IO_WEIGHT=$BISECT_WEIGHT"
 
-# step_run CMD...: CMD in the background; every 60 s bisect_stop decides whether it is still worth finishing.  Returns
-# CMD's status, or 125 (stopped: bisect_note set, the scope stopped) when it is not.
+# step_run CMD...: CMD in the background, in its own process group; every STEP_CHECK_TICKS x STEP_TICK (60) s
+# bisect_stop decides whether it is still worth finishing.  Returns CMD's status, or 125 (stopped: bisect_note set,
+# the scope stopped and the group killed) when it is not.
+STEP_TICK=${MASTER_CI_STEP_TICK:-5}
+STEP_CHECK_TICKS=12
 step_run() {
-    "$@" &
+    setsid "$@" &
     spid=$!
-    waited=0
+    ticks=0
     while kill -0 "$spid" 2>/dev/null; do
-        sleep 5
-        waited=$((waited + 5))
-        [ "$waited" -ge 60 ] || continue
-        waited=0
+        sleep "$STEP_TICK"
+        ticks=$((ticks + 1))
+        [ "$ticks" -ge "$STEP_CHECK_TICKS" ] || continue
+        ticks=0
         if reason=$(bisect_stop "$sha"); then
             bisect_note=$reason
-            echo "bisect: stopped mid-step at $c: $reason"
+            echo "bisect: stopped mid-step at ${c:-the newest trunk}: $reason"
             systemctl --user stop "$BISECT_UNIT.scope" 2>/dev/null
+            kill -s TERM -- "-$spid" 2>/dev/null
             wait "$spid" 2>/dev/null
             return 125
         fi
@@ -421,7 +429,10 @@ step_run() {
 # (or the HEAD build did), 2 stopped.  A corpus failure that named its tests (bisect_items, from base-results) re-runs
 # only those tests, as the queue's probes do, not the whole stage.
 bisect_check() {
-    if ! checkout "$1"; then echo "the HEAD build failed" > "$4"; return 1; fi
+    checkout "$1"
+    rc=$?
+    [ "$rc" -ne 125 ] || return 2
+    if [ "$rc" -ne 0 ]; then echo "the HEAD build failed" > "$4"; return 1; fi
     : > "$4"
     if [ "$2" = corpus ] && [ -n "$bisect_items" ]; then
         # shellcheck disable=SC2046,SC2086
@@ -838,7 +849,7 @@ elif [ "$verdict" = GREEN ] && [ "$TIER" = full ]; then
 fi
 # a master that landed during this run (the push's `systemctl start` was a no-op while it ran) gets its run now
 release_slots
-newest_now=$(newest) && [ "$newest_now" != "$sha" ] && exec "$0"
+newest_now=$(newest) && [ "$newest_now" != "$sha" ] && exec sh "$0"  # not "$0": the file is not executable
 # keep the newest 40 runs' files
 ls -1t "$O"/*.out 2>/dev/null | tail -n +41 | while read -r f; do rm -f "${f%.out}".*; done
 ls -1t "$IR"/*.json 2>/dev/null | tail -n +41 | xargs -r rm -f
