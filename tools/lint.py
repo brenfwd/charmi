@@ -44,6 +44,8 @@ LINT_CHECKS = (
               "give the std module the failing test names a `test` block"),
     LintCheck("std.str source", "tests.unit.test_std_str.StdStrSource",
               "add the `///` doc comment (or remove the extern/unsafe) the failing test names in std/str.charmi"),
+    LintCheck("decision numbers", "tests.unit.test_decision_ids",
+              "renumber the later `### D-NNNN` heading in docs/decisions.md (`tools/coord/decisions.py next-id`)"),
 )
 
 
