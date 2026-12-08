@@ -1,0 +1,88 @@
+// Soundness companion to `tests/run/borrow_shared_channel_noescape_deinit.charmi`:
+// 1. An implementation of `@noescape r: Req` that actually stores `r` is B0103.
+// 2. Passing `me.clone()` to a non-`@noescape` `dyn` call breaks `@noescape me`
+//    (because the clone carries `me.alloc` / `me`'s contents) -> B0103.
+// 3. Storing `me.clone()` when `me` uses a local `Arena` keeps the arena
+//    borrowed past its scope -> L0104 + B0101.
+// 4. A type-punning raw pointer cast (`*mut Cell -> *mut u8`) still untracks
+//    and rejects `@noescape` -> B0103.
+// expect-error: B0103 at line 40
+// expect-error: B0103 at line 47
+// expect-error: L0104 at line 63
+// expect-error: B0101 at line 69
+// expect-error: B0103 at line 76
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem.Allocator
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.Shared
+
+const Req = linear struct {
+    reply: Shared(Channel(u8)),
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: Self) void {
+        let Req { reply } = self
+        reply.deinit()
+    }
+}
+
+const Poster = interface { fn post(self: &Self, @noescape r: Req) void }
+const BadKeep = linear struct {
+    q: Mutex(List(Req)),
+    pub fn deinit(self: Self) void {
+        let BadKeep { q } = self
+        q.deinit()
+    }
+    pub fn post(self: &Self, r: Req) void {
+        var g = self.q.lock()
+        if g.get_mut().try_push(r) is Err((_, back)) { back.deinit() }  // <- B0103
+        g.unlock()
+    }
+}
+
+const EscPoster = interface { fn post(self: &mut Self, r: Req) void }
+fn bad_ask(p: dyn EscPoster, @noescape me: &Shared(Channel(u8))) void {
+    p.post(Req { reply: me.clone() })                                    // <- B0103
+}
+
+const Keep = linear struct {
+    q: List(Req),
+    pub fn deinit(self: Self) void {
+        let Keep { q } = self
+        q.deinit()
+    }
+    pub fn post(self: &mut Self, r: Req) void {
+        if self.q.try_push(r) is Err((_, back)) { back.deinit() }
+    }
+}
+
+fn bad_arena(k: &mut Keep) !void {
+    var arena = heap.Arena.init(heap.page())?
+    defer arena.deinit()                                                 // <- L0104
+    defer let me = Shared(Channel(u8)).init(
+        arena.allocator(),
+        Channel(u8).unbounded(arena.allocator()),
+    )?
+    k.post(Req { reply: me.clone() })
+}                                                                        // <- B0101
+
+const Cell = struct { a: Allocator }
+const Holder = linear struct {
+    p: *mut Cell,
+    a: Allocator,
+}
+fn bad_pun(@noescape h: Holder, out: &mut *mut u8) void {                // <- B0103
+    let Holder { p, a: _ } = h
+    *out = unsafe { @bit_cast(*mut u8, p) }
+}
+
+pub fn main(env: &Env) !void {
+    let alloc = env.allocator()
+    defer let bk = BadKeep { q: Mutex(List(Req)).init(List(Req).init(alloc)) }
+    let p = dyn Poster(&bk)
+    _ = p
+    defer var k = Keep { q: List(Req).init(alloc) }
+    bad_arena(&mut k)?
+}
