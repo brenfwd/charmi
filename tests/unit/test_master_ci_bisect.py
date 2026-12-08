@@ -180,10 +180,11 @@ class StepRunTest(TmpCase):
         with open(path, encoding="utf-8") as f:
             pid = int(f.read())
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                # the state follows the last ")" (the name may hold one); an orphan nobody reaped stays Z (dead)
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
             return False
-        return True
 
     def test_a_stop_ends_a_step_in_progress_and_kills_its_process_group(self):
         script = (f'O="{self.verdicts}"\nBISECT_UNIT=u\nsha=aaaa\nc=""\nbisect_note=""\n'

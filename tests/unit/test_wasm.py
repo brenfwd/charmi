@@ -393,7 +393,7 @@ LOCAL_IMPORT = re.compile(r"^\s*(?:pub\s+)?import\s+([\w.]+)", re.M)
 WASM_ALLOWED_STD = frozenset((
     "ascii", "awslc", "base64", "bench", "blake2_raw", "collections", "collections.arena", "collections.base",
     "collections.interner", "collections.map", "collections.seq", "collections.small", "collections.sort", "compress.adler32",
-    "compress.deflate", "compress.gzip", "compress.inflate", "compress.zip", "compress.zlib", "crypto.algo",
+    "compress.deflate", "compress.gzip", "compress.inflate", "compress.zip", "compress.zip.write", "compress.zlib", "crypto.algo",
     "crypto.ct", "crypto.error", "crypto.fips", "crypto.hash", "crypto.kdf", "crypto.mac", "crypto.random",
     "crypto.secret", "crypto.sign.ed25519", "embed", "env", "event", "fs", "hash", "hash.crc32", "hash.fxhash",
     "hash.hasher", "hash.siphash", "heap", "heap.cmalloc", "heap.gpa", "io", "json", "json.ct", "json.derive",
