@@ -119,9 +119,9 @@ pub fn check_defer(
 /// an `errdefer` in a `defer` body, either in the call of another, and an
 /// `errdefer` in a function that has no error exit (it returns neither
 /// `E!T` nor `?T`).
-/// `defer let x = e` / `defer var x = e` (`every`), or `errdefer let x = e` (D-defer-let): the binding `b`, then
-/// `defer x.m()` (`errdefer x.m()`) with `m` the release method of `x`'s type: its `@release` method, else
-/// `deinit`.  L0205 for a pattern or `let .. else`, `_`, or a type with no such method.
+/// `defer let x = e` / `defer var x = e` (`every`), or `errdefer let x = e` (including `.. else { .. }`):
+/// the binding `b`, then `defer x.m()` (`errdefer x.m()`) with `m` the release method of `x`'s type: its
+/// `@release` method, else `deinit`.  L0205 for a compound pattern, `_`, or a type with no such method.
 pub fn check_deferred_binding(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -130,25 +130,21 @@ pub fn check_deferred_binding(
     every: bool,
     out: &mut List(HStmtId),
 ) Abort!void {
-    let (name, hygiene, name_span) = match node_kind(ck, b) {
+    let (name, hygiene, name_span, is_var) = match node_kind(ck, b) {
         Some(Kind.Let(l)) => {
             let st = check_let(ck, bc, b, l)?
             push_stmt(out, st)?
             let psp = expr.node_span(ck, l.pattern)
             let bp = match node_kind(ck, l.pattern) {
-                Some(Kind.BindPat(bp)) => if l.else_.is_none() {
-                    bp
-                } else {
-                    return deferred_binding_error(ck, every, psp, "a `let .. else`")
-                },
+                Some(Kind.BindPat(bp)) => bp,
                 _ => return deferred_binding_error(ck, every, psp, "a pattern"),
             }
-            (bp.name, bp.hygiene, psp)
+            (bp.name, bp.hygiene, psp, bp.mutable)
         },
         Some(Kind.Var(v)) => {
             let st = check_var(ck, bc, b, v)?
             push_stmt(out, st)?
-            (v.name, v.hygiene, v.name_span)
+            (v.name, v.hygiene, v.name_span, true)
         },
         _ => return Err(Abort.Internal),
     }
@@ -158,7 +154,8 @@ pub fn check_deferred_binding(
     let local = fnbody.local_named(ck, &bc.scopes, ck.ast.name(name), hygiene) ?? return Ok()  // reported
     let ty = (ck.hir.local(local) ?? return Err(Abort.Internal)).ty
     if core.is_err(ty) { return Ok() }
-    let method = release_name(ck, ty) ?? return no_release_method(ck, every, name_span, name, ty)
+    let method = release_name(ck, ty)
+        ?? return no_release_method(ck, every, is_var, name_span, name, ty)
     let method_sym = ck.ast.intern(ck.ts.text(method))?
     let base = ck.ast.add(name_span, Kind.Name(ast.Name { ident: name, hygiene: hygiene }))?
     let callee = ck.ast.add(name_span, Kind.Field(ast.Field {
@@ -370,45 +367,36 @@ pub fn deferred_binding_error(ck: &mut Checker, every: bool, sp: Span, what: []u
     let mk2 = vectors.buf_mark(ck)
     say(ck, "not one name")?
     let label = vectors.buf_take_from(ck, mk2)
-    let mk3 = vectors.buf_mark(ck)
+    let help_mark = vectors.buf_mark(ck)
     say(ck, "bind the value to a name, `")?
     say(ck, kwt)?
     say(ck, " let x = ..`, and take it apart after; or write the binding and a `")?
     say(ck, kwt)?
     say(ck, " <call>` for each part (decisions D-defer-let)")?
-    let help = vectors.buf_take_from(ck, mk3)
+    let help = vectors.buf_take_from(ck, help_mark)
     control.error(ck, "L0205", msg, sp, label, help)
 }
 
-/// L0205 at the name: `t` has neither a `@release` method nor `deinit` (D-defer-let).
-pub fn no_release_method(
+fn no_release_help(
     ck: &mut Checker,
     every: bool,
-    sp: Span,
     name: ast.Sym,
     t: TypeId,
-) Abort!void {
-    let kwt: []u8 = if every { "defer" } else { "errdefer" }
-    let owned = vectors.is_linear(ck, t)
-    let mk = vectors.buf_mark(ck)
-    say(ck, "`")?
-    say(ck, kwt)?
-    say(ck, " let` cannot release `")?
-    say_ty(ck, t)?
-    if owned {
-        say(ck, "`: it has no `@release` or `deinit` method")?
-    } else {
-        say(ck, "`: it is a plain value with nothing to release")?
-    }
-    let msg = vectors.buf_take_from(ck, mk)
-    let mk2 = vectors.buf_mark(ck)
-    say(ck, if owned { "no release method" } else { "nothing to release" })?
-    let label = vectors.buf_take_from(ck, mk2)
-    let mk3 = vectors.buf_mark(ck)
+    kwt: []u8,
+    bind_kw: []u8,
+    owned: bool,
+) Abort!Text {
+    let help_mark = vectors.buf_mark(ck)
     if not owned {
-        say(ck, "write `let ")?
+        say(ck, "write `")?
+        say(ck, bind_kw)?
+        say(ck, " ")?
         say_sym(ck, name)?
-        say(ck, " = ..` (`defer let` is for owned linear values)")?
+        say(ck, " = ..` (`")?
+        say(ck, kwt)?
+        say(ck, " ")?
+        say(ck, bind_kw)?
+        say(ck, "` is for owned linear values)")?
     } else if sole_release_candidate(ck, t) is Some(m) {
         say(ck, "mark `")?
         say_ty(ck, t)?
@@ -416,7 +404,9 @@ pub fn no_release_method(
         say_ts_text(ck, m)?
         say(ck, "` with `@release` (decisions D-defer-let)")?
     } else if sole_module_retire_fn(ck, t, every)? is Some(fn_sym) {
-        say(ck, "write `let ")?
+        say(ck, "write `")?
+        say(ck, bind_kw)?
+        say(ck, " ")?
         say_sym(ck, name)?
         say(ck, " = ..` and name the release, `")?
         say(ck, kwt)?
@@ -429,7 +419,9 @@ pub fn no_release_method(
             say(ck, "` (decisions D-defer-let)")?
         }
     } else {
-        say(ck, "write `let ")?
+        say(ck, "write `")?
+        say(ck, bind_kw)?
+        say(ck, " ")?
         say_sym(ck, name)?
         say(ck, " = ..` and name the release, `")?
         say(ck, kwt)?
@@ -440,7 +432,38 @@ pub fn no_release_method(
             ".close()`; or, if you own the type, mark its release method `@release` (decisions D-defer-let)",
         )?
     }
-    let help = vectors.buf_take_from(ck, mk3)
+    Ok(vectors.buf_take_from(ck, help_mark))
+}
+
+/// L0205 at the name: `t` has neither a `@release` method nor `deinit` (D-defer-let).
+pub fn no_release_method(
+    ck: &mut Checker,
+    every: bool,
+    is_var: bool,
+    sp: Span,
+    name: ast.Sym,
+    t: TypeId,
+) Abort!void {
+    let kwt: []u8 = if every { "defer" } else { "errdefer" }
+    let bind_kw: []u8 = if is_var { "var" } else { "let" }
+    let owned = vectors.is_linear(ck, t)
+    let mk = vectors.buf_mark(ck)
+    say(ck, "`")?
+    say(ck, kwt)?
+    say(ck, " ")?
+    say(ck, bind_kw)?
+    say(ck, "` cannot release `")?
+    say_ty(ck, t)?
+    if owned {
+        say(ck, "`: it has no `@release` or `deinit` method")?
+    } else {
+        say(ck, "`: it is a plain value with nothing to release")?
+    }
+    let msg = vectors.buf_take_from(ck, mk)
+    let mk2 = vectors.buf_mark(ck)
+    say(ck, if owned { "no release method" } else { "nothing to release" })?
+    let label = vectors.buf_take_from(ck, mk2)
+    let help = no_release_help(ck, every, name, t, kwt, bind_kw, owned)?
     control.error(ck, "L0205", msg, sp, label, help)
 }
 
@@ -481,7 +504,7 @@ pub fn check_deferred_call(
         let mk2 = vectors.buf_mark(ck)
         say(ck, "not allowed here")?
         let label = vectors.buf_take_from(ck, mk2)
-        let mk3 = vectors.buf_mark(ck)
+        let help_mark = vectors.buf_mark(ck)
         if every {
             // A value made inside a block argument is released there by a plain call.
             say(
@@ -508,7 +531,7 @@ pub fn check_deferred_call(
             )?
             say(ck, "of its own; write the cleanup call directly (decisions D-290)")?
         }
-        let help = vectors.buf_take_from(ck, mk3)
+        let help = vectors.buf_take_from(ck, help_mark)
         control.error(ck, "T0806", msg, kw, label, help)?
         vectors.expr_infer(ck, bc, call)?
         return Ok()
@@ -522,10 +545,10 @@ pub fn check_deferred_call(
         let mk2 = vectors.buf_mark(ck)
         say(ck, "no error exit here")?
         let label = vectors.buf_take_from(ck, mk2)
-        let mk3 = vectors.buf_mark(ck)
+        let help_mark = vectors.buf_mark(ck)
         say(ck, "a `comptime` block cannot return an error (decisions D-137), so an `errdefer` ")?
         say(ck, "in it would never run; use `defer` (decisions D-290)")?
-        let help = vectors.buf_take_from(ck, mk3)
+        let help = vectors.buf_take_from(ck, help_mark)
         control.error(ck, "T0806", msg, kw, label, help)?
         vectors.expr_infer(ck, bc, call)?
         return Ok()
@@ -543,7 +566,7 @@ pub fn check_deferred_call(
         let mk2 = vectors.buf_mark(ck)
         say(ck, "no error exit here")?
         let label = vectors.buf_take_from(ck, mk2)
-        let mk3 = vectors.buf_mark(ck)
+        let help_mark = vectors.buf_mark(ck)
         say(ck, "an `errdefer` runs only when ")?
         if hfn_is_closure(&mut ck.hir, &mut bc.v) {
             say(ck, "this closure")?
@@ -556,7 +579,7 @@ pub fn check_deferred_call(
             ck,
             " returns an error (`E!T`) or `None` (`?T`); use `defer` for cleanup on every exit: it is skipped where the value it names was consumed already (decisions D-1620)",
         )?
-        let help = vectors.buf_take_from(ck, mk3)
+        let help = vectors.buf_take_from(ck, help_mark)
         control.error(ck, "T0806", msg, kw, label, help)?
         vectors.expr_infer(ck, bc, call)?
         return Ok()
@@ -588,7 +611,7 @@ pub fn check_deferred_call(
         let mk2 = vectors.buf_mark(ck)
         say(ck, "not a call")?
         let label = vectors.buf_take_from(ck, mk2)
-        let mk3 = vectors.buf_mark(ck)
+        let help_mark = vectors.buf_mark(ck)
         // `defer t.redeem`: the call's parentheses are missing; say so once (no N0003 for the
         // method read as a field; review).
         let is_field = node_kind(ck, inner) is Some(Kind.Field(_))
@@ -615,7 +638,7 @@ pub fn check_deferred_call(
             )?
             say(ck, "takes no block (decisions D-290)")?
         }
-        let help = vectors.buf_take_from(ck, mk3)
+        let help = vectors.buf_take_from(ck, help_mark)
         let h8_22 = expr.node_span(ck, call)
         control.error(ck, "T0806", msg, h8_22, label, help)?
         if not is_field { vectors.expr_infer(ck, bc, call)? }
@@ -653,13 +676,13 @@ pub fn check_deferred_call(
         say(ck, "in this ")?
         say(ck, kwt)?
         let sec = vectors.buf_take_from(ck, mk4)
-        let mk3 = vectors.buf_mark(ck)
+        let help_mark = vectors.buf_mark(ck)
         say(ck, if every { "a `defer`" } else { "an `errdefer`" })?
         say(
             ck,
             " discards its call's result; call a cleanup function that consumes everything it is given (decisions D-290)",
         )?
-        let help = vectors.buf_take_from(ck, mk3)
+        let help = vectors.buf_take_from(ck, help_mark)
         let h8_23 = expr.node_span(ck, call)
         trycoalesce.error2(ck, "L0004", msg, h8_23, label, kw, sec, help)?
     }
@@ -812,7 +835,7 @@ pub fn report_linear_mention(ck: &mut Checker, h: HId, defer_kw: Span) Abort!voi
     let mk4 = vectors.buf_mark(ck)
     say(ck, "in this `defer`")?
     let sec = vectors.buf_take_from(ck, mk4)
-    let mk3 = vectors.buf_mark(ck)
+    let help_mark = vectors.buf_mark(ck)
     say(ck, "a `defer` block may only mention free values (spec 4.6); ")?
     if declared_before(ck, h, defer_kw) {
         say(ck, "name the linear value in a deferred call instead, such as `defer ")?
@@ -825,7 +848,7 @@ pub fn report_linear_mention(ck: &mut Checker, h: HId, defer_kw: Span) Abort!voi
             "move the code that uses linear values into a function and defer a call to it, `defer cleanup(..)` (decisions D-1620)",
         )?
     }
-    let help = vectors.buf_take_from(ck, mk3)
+    let help = vectors.buf_take_from(ck, help_mark)
     let h8_25 = hspan(ck, h)
     trycoalesce.error2(ck, "L0201", msg, h8_25, label, defer_kw, sec, help)
 }

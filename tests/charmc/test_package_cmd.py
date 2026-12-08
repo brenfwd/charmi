@@ -1174,20 +1174,98 @@ class PlanAndEventsTest(PackageCase):
         self.assertFalse(os.path.exists(self.archive(root)))
         self.assertFalse(os.path.exists(os.path.join(root, "target/package/SHA256SUMS")))
 
-    def test_dry_run_and_json_exclude_each_other(self) -> None:
-        r = self.package(self.project("both"), "--dry-run", "--json")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("--dry-run prints the plan as text", r.stderr)
-        self.assertEqual(json.loads(r.stdout.splitlines()[-1]), {"type": "finished", "status": "failed", "exit": 2,
-                                                                  "profile": "release"})
+    def test_dry_run_json_emits_staged_manifest(self) -> None:
+        root = self.project("both", MANIFEST + '[package.dist]\nlinks = { "bin/hi" = "greet" }\n')
+        r = self.package(root, "--dry-run", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        events = [json.loads(ln) for ln in r.stdout.splitlines()]
+        staged = [e for e in events if e["type"] == "staged"]
+        self.assertTrue(staged, events)
+        by_path = {e["path"]: e for e in staged}
+        self.assertEqual(by_path["bin/greet"]["kind"], "binary")
+        self.assertEqual(by_path["bin/greet"]["size"], len(static_elf()))
+        self.assertEqual(by_path["bin/greet"]["source"], self.elf)
+        self.assertEqual(by_path["share/man/man1/greet.1"]["kind"], "man")
+        self.assertEqual(by_path["share/doc/greet/LICENSE"]["kind"], "doc")
+        self.assertEqual(by_path["bin/hi"]["kind"], "symlink")
+        self.assertEqual(by_path["bin/hi"]["size"], 0)
+        self.assertEqual(by_path["bin/hi"]["link_target"], "greet")
+        self.assertEqual(events[-1], {"type": "finished", "status": "ok", "exit": 0, "profile": "release"})
+        self.assertFalse(os.path.exists(self.archive(root)))
+
+    def test_show_prints_generated_unit_without_building(self) -> None:
+        root = self.project("show", MANIFEST + '[package.service]\nkind = "notify"\n')
+        # Remove source/binary requirement: --show runs with no build at all.
+        r = subprocess.run([*_compiler.command(), "package", "--target", "x86_64-linux", "--show",
+                            "lib/systemd/system/greet.service"],
+                           cwd=root, env={**os.environ, "HOME": self.tmp},
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("[Service]\nType=notify\n", r.stdout)
+        self.assertIn("ExecStart=/usr/bin/greet\n", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(root, "target/package")))
+
+        missing = subprocess.run([*_compiler.command(), "package", "--target", "x86_64-linux", "--show",
+                                  "lib/systemd/system/missing.service"],
+                                 cwd=root, env={**os.environ, "HOME": self.tmp},
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("no staged file at `lib/systemd/system/missing.service`", missing.stderr)
+
+    def test_etc_stages_by_basename_and_explicit_dst(self) -> None:
+        extra = (
+            '[package.dist]\n'
+            'etc = ["data/dist/greet.toml", { src = "data/dist/prod.toml", dst = "conf.d/override.toml" }]\n'
+        )
+        root = self.project("etc-base", MANIFEST + extra)
+        os.makedirs(os.path.join(root, "data/dist"), exist_ok=True)
+        with open(os.path.join(root, "data/dist/greet.toml"), "w") as f:
+            f.write("port = 7777\n")
+        with open(os.path.join(root, "data/dist/prod.toml"), "w") as f:
+            f.write("prod = true\n")
+        r = self.package(root, "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        staged = {e["path"]: e for e in (json.loads(ln) for ln in r.stdout.splitlines()) if e["type"] == "staged"}
+        self.assertEqual(staged["etc/greet/greet.toml"]["source"], "data/dist/greet.toml")
+        self.assertEqual(staged["etc/greet/greet.toml"]["kind"], "config")
+        self.assertEqual(staged["etc/greet/conf.d/override.toml"]["source"], "data/dist/prod.toml")
+        with tarfile.open(self.archive(root)) as t:
+            names = t.getnames()
+            self.assertNotIn(TOP + "/etc/greet/data/dist/greet.toml", names)
+            self.assertEqual(t.extractfile(TOP + "/etc/greet/greet.toml").read(), b"port = 7777\n")
+            self.assertEqual(t.extractfile(TOP + "/etc/greet/conf.d/override.toml").read(), b"prod = true\n")
+
+    def test_etc_lints_bad_entries_duplicates_and_handwritten_units(self) -> None:
+        bad_cases = (
+            ('[package.dist]\netc = [123]\n', "must be strings or `{ src = \"...\", dst = \"...\" }` tables"),
+            ('[package.dist]\netc = [{ src = "a.toml", dst = "../evil" }]\n', "is not clean"),
+            ('[package.dist]\netc = [{ src = "a.toml", bogus = "x" }]\n', "unknown key `bogus`"),
+            ('[package.dist]\netc = ["missing.toml"]\n', "does not exist"),
+            ('[package.dist]\netc = ["a/same.toml", "b/same.toml"]\n', "two `[package.dist] etc` entries stage to"),
+        )
+        for i, (extra, want) in enumerate(bad_cases):
+            root = self.project(f"etc-bad-{i}", MANIFEST + extra)
+            os.makedirs(os.path.join(root, "a"), exist_ok=True)
+            os.makedirs(os.path.join(root, "b"), exist_ok=True)
+            for p in ("a.toml", "a/same.toml", "b/same.toml"):
+                with open(os.path.join(root, p), "w") as f:
+                    f.write("ok = true\n")
+            r = self.package(root)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn(want, r.stderr, extra)
 
     def test_json_artifact_events(self) -> None:
         root = self.project("json")
         r = self.package(root, "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         events = [json.loads(ln) for ln in r.stdout.splitlines()]
-        self.assertEqual([e["type"] for e in events], ["artifact", "artifact", "finished"])
-        archive, sums, finished = events
+        staged = [e for e in events if e["type"] == "staged"]
+        self.assertTrue(staged, events)
+        for e in staged:
+            self.assertTrue({"path", "size", "source", "kind"} <= set(e.keys()), e)
+        tail = [e for e in events if e["type"] != "staged"]
+        self.assertEqual([e["type"] for e in tail], ["artifact", "artifact", "finished"])
+        archive, sums, finished = tail
         self.assertEqual(archive["path"], f"target/package/{TOP}.tar.gz")
         data = slurp(self.archive(root), "rb")
         self.assertEqual((archive["size"], archive["sha256"]), (len(data), hashlib.sha256(data).hexdigest()))

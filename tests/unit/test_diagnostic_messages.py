@@ -807,6 +807,36 @@ class HelpTextTests(MessageTestCase):
         self.assertEqual([d.code for d in ds], ["L0205"], [d.message for d in ds])
         self.assertIn("defer res.retire_token(tok)", ds[0].help)
 
+    def test_k0205_names_both_sources_across_cli_app_structs(self):
+        pkg_dir = os.path.join(self.tmp, "cli_k0205")
+        os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
+        with open(os.path.join(pkg_dir, "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "tuff"\n')
+        main_p = os.path.join(pkg_dir, "src", "main.charmi")
+        with open(main_p, "w", encoding="utf-8") as f:
+            f.write(
+                "import std.cli\n"
+                "@cli.app(\"App A\", name = \"tuff\")\n"
+                "const AppA = struct { @cli.arg(\"Port\", default = \"8080\") pub port: u16 }\n"
+                "@cli.app(\"App B\", name = \"tuff\")\n"
+                "const AppB = struct { @cli.arg(\"Host\", default = \"localhost\") pub host: []u8 }\n"
+                "pub fn main(env: Env) void {\n"
+                "    defer env.finish()\n"
+                "    let a = cli.parse(AppA, &env)\n"
+                "    defer a.deinit()\n"
+                "    let b = cli.parse(AppB, &env)\n"
+                "    defer b.deinit()\n"
+                "}\n"
+            )
+        ds = check_file(main_p)
+        k_diags = [d for d in ds if d.code == "K0205"]
+        self.assertTrue(k_diags, [d.message for d in ds])
+        msg = k_diags[0].message
+        self.assertIn("AppA", msg)
+        self.assertIn("AppB", msg)
+        self.assertIn("first from", msg)
+        self.assertIn("second from", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -102,6 +102,6 @@ test "two instances are isolated" (env: &Env) {
     let a = cluster.start_instance("alpha", "listen = \"127.0.0.1:{PORT}\"\n", Duration.from_secs(10))?
     let b = cluster.start_instance("beta", "listen = \"127.0.0.1:{PORT}\"\n", Duration.from_secs(10))?
     // ... connect to cluster.instance(a) and cluster.instance(b) ...
-    testing.expect(cluster.stop_all(Duration.from_secs(10))?)?
+    testing.expect(cluster.stop_all_clean(Duration.from_secs(10))?)?
 }
 ```

@@ -904,8 +904,13 @@ default.
   `share/man/man1/NAME.1` (flags, environment variables, config layering and instances; referenced by
   `Documentation=man:NAME(1)`), `etc/NAME/FILE.toml` (every config field with its doc comment and commented-out
   default, installed as a conffile in `.deb`/`.rpm` and via `pkgetc.install` in Homebrew), and bash/zsh/fish
-  completions.  `[package.dist] etc = [...]` stages additional conffiles under `etc/NAME/` (overriding the generated
-  file at the same path when desired).
+  completions.  `[package.dist] etc = [...]` stages additional conffiles under `etc/NAME/`, staging each string
+  entry by its basename (e.g. `"data/dist/app.toml"` -> `etc/NAME/app.toml`) and accepting `{ src = "...", dst = "..." }`
+  for an explicit destination below `etc/NAME/` (overriding a generated file at the same path when desired).
+- **Inspecting staged files (`--show`, `--json`)**: `charmi package --show PATH` prints one staged manifest/generated
+  file (such as `lib/systemd/system/NAME.service`) to stdout without building the binary; `charmi package --json`
+  (also with `--dry-run`) emits NDJSON `staged` events (`target`, `path`, `size`, `source`, `kind`) for every staged
+  file before `artifact` and `finished` events.
 - **No hand-written service files**: `charmi package` refuses hand-written `.service`, `.socket`, `.target`, launchd
   `.plist`/`.plist.in`, and Windows `*-service.cmd` files in `[package.dist] include` or staged artifacts, and warns on
   checked-in copies under `deploy/`, `packaging/`, `systemd/`, etc., printing the equivalent `[package.service]` TOML.

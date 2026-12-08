@@ -52,36 +52,46 @@ fn byte_at(s: []u8, i: usize) u8 {
 
 fn part(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
 
-/// One staged entry: where its path and bytes (or symlink target when `is_symlink`) sit in the `Staging` arenas,
-/// and its mode (`MODE_*`).
+/// One staged entry: where its path, bytes (or symlink target when `is_symlink`), source and kind sit in the
+/// `Staging` arenas, and its mode (`MODE_*`).
 pub const Item = struct {
     pub path_at: usize,
     pub path_len: usize,
     pub data_at: usize,
     pub data_len: usize,
+    pub source_at: usize,
+    pub source_len: usize,
+    pub kind_at: usize,
+    pub kind_len: usize,
     pub mode: u64,
     pub is_symlink: bool,
 }
 
-/// The files of one archive, in any order (`write_tar` sorts them); paths and bytes live in two arenas.
+/// The files of one archive, in any order (`write_tar` sorts them); paths, bytes, sources and kinds live in arenas.
 pub const Staging = linear struct {
     pub items: List(Item),
     pub names: List(u8),
     pub blobs: List(u8),
+    pub sources: List(u8),
+    pub kinds: List(u8),
 
     pub fn init(alloc: mem.Allocator) Staging {
         Staging {
             items: List(Item).init(alloc),
             names: List(u8).init(alloc),
-            blobs: List(u8).init(alloc)
+            blobs: List(u8).init(alloc),
+            sources: List(u8).init(alloc),
+            kinds: List(u8).init(alloc),
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Staging { items, names, blobs } = self
+        let Staging { items, names, blobs, sources, kinds } = self
         items.deinit()
         names.deinit()
         blobs.deinit()
+        sources.deinit()
+        kinds.deinit()
     }
 
     /// Stages a copy of `data` at `path` (relative, `/`-separated).  False: the path cannot be written in a ustar
@@ -92,18 +102,37 @@ pub const Staging = linear struct {
 
     /// `put` with the file's mode (`MODE_PRIVATE` for a file of secrets).
     pub fn put_mode(self: &mut Self, path: []u8, data: []u8, mode: u64) Abort!bool {
+        self.put_origin(path, data, mode, "", infer_kind(path))
+    }
+
+    /// Stages a regular file with explicit `source` and `kind` metadata for `--dry-run` and `--json`.
+    pub fn put_origin(
+        self: &mut Self,
+        path: []u8,
+        data: []u8,
+        mode: u64,
+        source: []u8,
+        kind: []u8,
+    ) Abort!bool {
         if not is_clean_path(path) or not splits(path) { return Ok(false) }
         if self.has_symlink_conflict(path, false) { return Ok(false) }
+        let k = if kind.len > 0 { kind } else { infer_kind(path) }
         let item = Item {
             path_at: self.names.len(),
             path_len: path.len,
             data_at: self.blobs.len(),
             data_len: data.len,
+            source_at: self.sources.len(),
+            source_len: source.len,
+            kind_at: self.kinds.len(),
+            kind_len: k.len,
             mode: mode,
             is_symlink: false,
         }
         self.names.extend_from_slice(path)?
         self.blobs.extend_from_slice(data)?
+        self.sources.extend_from_slice(source)?
+        self.kinds.extend_from_slice(k)?
         self.items.push(item)?
         Ok(true)
     }
@@ -111,18 +140,30 @@ pub const Staging = linear struct {
     /// Stages a symbolic link at `path` pointing to `target`.  False: `path` or `target` is unsafe, cannot be
     /// written in a ustar header, or collides with an existing entry or parent directory.
     pub fn put_symlink(self: &mut Self, path: []u8, target: []u8) Abort!bool {
+        self.put_symlink_origin(path, target, "[package.dist] links")
+    }
+
+    /// Stages a symbolic link with explicit `source` metadata.
+    pub fn put_symlink_origin(self: &mut Self, path: []u8, target: []u8, source: []u8) Abort!bool {
         if not is_safe_symlink(path, target) or not splits(path) { return Ok(false) }
         if self.has_symlink_conflict(path, true) { return Ok(false) }
+        let k = "symlink"
         let item = Item {
             path_at: self.names.len(),
             path_len: path.len,
             data_at: self.blobs.len(),
             data_len: target.len,
+            source_at: self.sources.len(),
+            source_len: source.len,
+            kind_at: self.kinds.len(),
+            kind_len: k.len,
             mode: MODE_SYMLINK,
             is_symlink: true,
         }
         self.names.extend_from_slice(path)?
         self.blobs.extend_from_slice(target)?
+        self.sources.extend_from_slice(source)?
+        self.kinds.extend_from_slice(k)?
         self.items.push(item)?
         Ok(true)
     }
@@ -140,18 +181,37 @@ pub const Staging = linear struct {
 
     /// Replaces an already-staged regular file's contents at `path`, or stages a new file if absent.
     pub fn put_or_replace(self: &mut Self, path: []u8, data: []u8, mode: u64) Abort!bool {
+        self.put_or_replace_origin(path, data, mode, "", infer_kind(path))
+    }
+
+    /// Replaces an already-staged regular file's contents, mode, source and kind, or stages a new file.
+    pub fn put_or_replace_origin(
+        self: &mut Self,
+        path: []u8,
+        data: []u8,
+        mode: u64,
+        source: []u8,
+        kind: []u8,
+    ) Abort!bool {
+        let k = if kind.len > 0 { kind } else { infer_kind(path) }
         let names = self.names.as_slice()
         for it in self.items.iter_mut() {
             if it.is_symlink { continue }
             if mem.eql(part(names, it.path_at, it.path_at +% it.path_len), path) {
                 it.data_at = self.blobs.len()
                 it.data_len = data.len
+                it.source_at = self.sources.len()
+                it.source_len = source.len
+                it.kind_at = self.kinds.len()
+                it.kind_len = k.len
                 it.mode = mode
                 self.blobs.extend_from_slice(data)?
+                self.sources.extend_from_slice(source)?
+                self.kinds.extend_from_slice(k)?
                 return Ok(true)
             }
         }
-        self.put_mode(path, data, mode)
+        self.put_origin(path, data, mode, source, k)
     }
 
     /// Updates the mode of an already-staged regular file at `path`; false when no regular file is staged there.
@@ -174,6 +234,34 @@ pub const Staging = linear struct {
     pub fn data_of(self: &Self, it: &Item) []u8 {
         part(self.blobs.as_slice(), it.data_at, it.data_at +% it.data_len)
     }
+
+    pub fn source_of(self: &Self, it: &Item) []u8 {
+        part(self.sources.as_slice(), it.source_at, it.source_at +% it.source_len)
+    }
+
+    pub fn kind_of(self: &Self, it: &Item) []u8 {
+        part(self.kinds.as_slice(), it.kind_at, it.kind_at +% it.kind_len)
+    }
+}
+
+/// Infers a staged item's manifest `kind` from its archive path.
+pub fn infer_kind(path: []u8) []u8 {
+    if mem.starts_with(path, "bin/") { return "binary" }
+    if mem.starts_with(path, "etc/") { return "config" }
+    if mem.starts_with(path, "share/man/") { return "man" }
+    if mem.starts_with(path, "share/bash-completion/") or
+        mem.starts_with(path, "share/zsh/") or
+        mem.starts_with(path, "share/fish/") {
+        return "completion"
+    }
+    if mem.starts_with(path, "share/doc/") { return "doc" }
+    if mem.starts_with(path, "lib/systemd/") or
+        mem.ends_with(path, ".plist") or
+        mem.ends_with(path, ".plist.in") or
+        mem.ends_with(path, "-service.cmd") {
+        return "service"
+    }
+    "file"
 }
 
 /// Whether a file is staged at `path`.
