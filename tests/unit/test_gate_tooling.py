@@ -587,10 +587,9 @@ class Stage1SeedTests(unittest.TestCase):
             self.assertRegex(r.stdout.strip(), re.escape(cache) + r"/[0-9a-f]{16}/charmc$")
 
     def test_seed_check_runs_check_with_that_compiler(self) -> None:
-        for changed, want_entry in (
-            (["charmc/src/main.charmi"], "charmc/src/main.charmi"),
-            (["std/io.charmi"], "std/io.charmi"),
-        ):
+        # A std change is checked through the compiler entry point, not file by file.
+        entry = "charmc/src/main.charmi"
+        for changed in (["charmc/src/main.charmi"], ["std/io.charmi"]):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as cache:
                 calls: list[list[str]] = []
                 out, err = io.StringIO(), io.StringIO()
@@ -606,7 +605,7 @@ class Stage1SeedTests(unittest.TestCase):
                         contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     rc = preflight.run_preflight(ROOT, base="HEAD", skip_fmt=True)
                 self.assertEqual(rc, 1)
-                self.assertEqual(calls[0][:3], ["/x/stage1/charmc", "check", want_entry])
+                self.assertEqual(calls[0][:3], ["/x/stage1/charmc", "check", entry])
 
 
 class RebaseMarkerTests(unittest.TestCase):
