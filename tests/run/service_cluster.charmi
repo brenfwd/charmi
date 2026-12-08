@@ -1,0 +1,170 @@
+// Multi-instance service lifecycle test using `std.testing.service.ServiceCluster`
+// and `std.service.Lifecycle`: starts 3 instances of itself, waits for `READY=1`,
+// verifies per-instance port/state/logs isolation and shared+instance config,
+// stops instances via `SIGTERM` asserting `STOPPING=1` and exit 0.
+// expect-output:
+// started 3 instances
+// isolated: true
+// alpha stopped: stopping=true exit=0
+// rest stopped cleanly: true
+// markers written: true
+
+import std.cli
+import std.collections.List
+import std.env.Env
+import std.io
+import std.mem
+import std.net
+import std.service
+import std.testing.service as svc_test
+import std.time.Duration
+
+@cli.app("Run-test multi-instance daemon", instances, service, name = "svc-run-test")
+pub const Config = struct {
+    @cli.arg("TCP listen address", per_instance, default = "127.0.0.1:0") pub listen: []u8,
+    @cli.arg("Shared cluster tag", default = "none") pub tag: []u8,
+}
+
+fn has_instance_flag(env: &Env) bool {
+    var i: usize = 0
+    while i < env.args().len {
+        let a = env.args().get(i) ?? break
+        if a == "--instance" { return true }
+        i +%= 1
+    }
+    false
+}
+
+fn write_marker(env: &Env, dir: ?[]u8, file: []u8, content: []u8) void {
+    let base = dir ?? return
+    defer var p = List(u8).init(env.allocator())
+    let _ = p.extend_from_slice(base)
+    let _ = p.push(b'/')
+    let _ = p.extend_from_slice(file)
+    let _ = env.fs().write_file(p.as_slice(), content)
+}
+
+fn run_daemon(env: &Env) !void {
+    defer var app = cli.parse(Config, env)
+    let cfg = app.get()
+    let inst = app.instance_name() ?? "plain"
+    let dirs = app.dirs(env)
+    defer var svc = app.service(env)?
+    defer var tcp = svc.listen_tcp(cfg.listen)?
+    let _ = tcp.set_nonblocking(true)
+
+    write_marker(env, dirs.state, "started.txt", inst)
+    write_marker(env, dirs.logs, "log.txt", inst)
+    svc.ready()
+
+    loop {
+        if svc.is_stopping() { break }
+        match tcp.accept() {
+            Ok(stream) => {
+                var conn = stream
+                defer var reply = List(u8).init(env.allocator())
+                let _ = reply.extend_from_slice(inst)
+                let _ = reply.push(b'|')
+                let _ = reply.extend_from_slice(cfg.tag)
+                let _ = reply.push(b'\n')
+                let _ = conn.write_all(reply.as_slice())
+                conn.close()
+            },
+            Err(_) => {
+                if svc.wait_timeout(Duration.from_millis(20)).is_some() { break }
+            },
+        }
+    }
+    write_marker(env, dirs.state, "stopped.txt", inst)
+    Ok()
+}
+
+fn fetch_line(env: &Env, addr: []u8) !List(u8) {
+    errdefer var out = List(u8).init(env.allocator())
+    let sa = net.SocketAddr.parse(addr) ?? return Ok(out)
+    defer var conn = net.TcpStream.connect(env.net(), sa)?
+    var buf: [128]u8 = [0u8] ** 128
+    loop {
+        let n = conn.read(&mut buf)?
+        if n == 0 { break }
+        out.extend_from_slice(buf.slice(0, n) ?? "")?
+    }
+    Ok(out)
+}
+
+fn read_marker(env: &Env, dir: []u8, file: []u8) !List(u8) {
+    defer var p = List(u8).init(env.allocator())
+    p.extend_from_slice(dir)?
+    p.push(b'/')?
+    p.extend_from_slice(file)?
+    env.fs().read_file(env.allocator(), p.as_slice())
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    if has_instance_flag(&env) {
+        return run_daemon(&env)
+    }
+    let alloc = env.allocator()
+    defer let exe = env.current_exe(alloc)?
+    defer var cluster = svc_test.ServiceCluster.init(&env, "svc-run-test", exe.as_slice())?
+    cluster.write_shared_config("tag = \"cluster-7\"\n")?
+
+    let a_idx = cluster.start_instance(
+        "alpha",
+        "listen = \"127.0.0.1:{PORT}\"\n",
+        Duration.from_secs(15),
+    )?
+    let b_idx = cluster.start_instance(
+        "beta",
+        "listen = \"127.0.0.1:{PORT}\"\n",
+        Duration.from_secs(15),
+    )?
+    let c_idx = cluster.start_instance(
+        "gamma",
+        "listen = \"127.0.0.1:{PORT}\"\n",
+        Duration.from_secs(15),
+    )?
+
+    var out = env.stdout()
+    out.print("started {} instances\n", cluster.len())?
+
+    let a = cluster.instance(a_idx) ?? return Ok()
+    let b = cluster.instance(b_idx) ?? return Ok()
+    let c = cluster.instance(c_idx) ?? return Ok()
+
+    defer let a_resp = fetch_line(&env, a.addr())?
+    defer let b_resp = fetch_line(&env, b.addr())?
+    defer let c_resp = fetch_line(&env, c.addr())?
+
+    let ports_ok = a.port() != b.port() and b.port() != c.port() and a.port() != c.port()
+    let dirs_ok = not mem.eql(a.state_dir(), b.state_dir()) and
+        not mem.eql(b.state_dir(), c.state_dir()) and
+        not mem.eql(a.logs_dir(), b.logs_dir())
+    let resp_ok = mem.eql(a_resp.as_slice(), "alpha|cluster-7\n") and
+        mem.eql(b_resp.as_slice(), "beta|cluster-7\n") and
+        mem.eql(c_resp.as_slice(), "gamma|cluster-7\n")
+    out.print("isolated: {}\n", ports_ok and dirs_ok and resp_ok)?
+
+    let a_stop = cluster.stop_instance(a_idx, Duration.from_secs(10))?
+    out.print(
+        "alpha stopped: stopping={} exit={}\n",
+        a_stop.saw_stopping,
+        if a_stop.status.success() { 0 } else { 1 },
+    )?
+
+    let rest_ok = cluster.stop_all_clean(Duration.from_secs(10))?
+    out.print("rest stopped cleanly: {}\n", rest_ok)?
+
+    let a2 = cluster.instance(a_idx) ?? return Ok()
+    let b2 = cluster.instance(b_idx) ?? return Ok()
+    let c2 = cluster.instance(c_idx) ?? return Ok()
+    defer let am = read_marker(&env, a2.state_dir(), "stopped.txt")?
+    defer let bm = read_marker(&env, b2.state_dir(), "stopped.txt")?
+    defer let cm = read_marker(&env, c2.state_dir(), "stopped.txt")?
+    let markers_ok = mem.eql(am.as_slice(), "alpha") and
+        mem.eql(bm.as_slice(), "beta") and
+        mem.eql(cm.as_slice(), "gamma")
+    out.print("markers written: {}\n", markers_ok)?
+    Ok()
+}

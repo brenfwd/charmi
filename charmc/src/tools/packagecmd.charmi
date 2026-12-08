@@ -62,7 +62,6 @@ const HOOK_PATH: [_][]u8 = ["package", "dist", "hooks"]
 const COMPLETIONS_PATH: [_][]u8 = ["package", "dist", "completions"]
 const MAX_SYNOPSIS: usize = 80
 const STRIP_PATH: [_][]u8 = ["package", "dist", "strip"]
-const LINKS_PATH: [_][]u8 = ["package", "dist", "links"]
 
 // What every target of one run shares.
 const Run = struct {
@@ -84,6 +83,10 @@ const Run = struct {
     bins: &packagebins.Bins,
     /// `--dry-run`: stage and print, write nothing.
     dry_run: bool,
+    /// `--json`: emit staged-file manifest events (and artifact events when writing archives).
+    json: bool,
+    /// `--show PATH`: stage without building and print the file at PATH to stdout.
+    show: ?[]u8,
     /// False (`--unsigned`): no post-link or post-archive hook runs and nothing is signed.
     hooks: bool,
     /// `--locked`: the build refuses a `charmi.lock` that names another toolchain (CHARMI_LOCKED_TOOLCHAIN=1).
@@ -216,7 +219,13 @@ fn stage_docs(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!
             join(&mut rel, "share/doc/", run.dist_name, "/")?
             rel.extend_from_slice(*n)?
             if not packager.is_staged(st, rel.as_slice()) and
-                not st.put(rel.as_slice(), data.as_slice(), false)? {
+                not st.put_origin(
+                    rel.as_slice(),
+                    data.as_slice(),
+                    packager.MODE_PLAIN,
+                    *n,
+                    "doc",
+                )? {
                 return fail(env, "a file path is too long for a tar header in ", tgt)
             }
         }
@@ -288,96 +297,13 @@ fn stage_third_party(run: &Run, st: &mut packager.Staging) Abort!bool {
     if packager.is_staged(st, rel.as_slice()) { return Ok(true) }
     defer var text = List(u8).init(alloc)
     licenses.third_party_md(&mut text)?
-    st.put(rel.as_slice(), text.as_slice(), false)
-}
-
-/// Symbolic links from `[package.dist] links` (`{ "bin/charmi" = "charmc" }`).  Exit status: 0 staged, 1 refused.
-fn stage_links(env: &Env, run: &Run, tgt: []u8, st: &mut packager.Staging) Abort!u8 {
-    let alloc = env.allocator()
-    defer var raw = List(u8).init(alloc)
-    if not packagemeta.pairs_at(run.manifest, &LINKS_PATH, &mut raw)? {
-        return Ok(
-            pkgcmd.refuse(
-                env,
-                "`[package.dist] links` must be a table of string targets",
-                "write `links = { \"bin/alias\" = \"binary\" }` under `[package.dist]`",
-            ),
-        )
-    }
-    defer var parts = List([]u8).init(alloc)
-    packagemeta.split_nul(raw.as_slice(), &mut parts)?
-    var i: usize = 0
-    while i +% 1 < parts.len() {
-        let link_path = *(parts.get(i) ?? break)
-        let link_target = *(parts.get(i +% 1) ?? break)
-        i +%= 2
-        if not packager.is_clean_path(link_path) {
-            defer var m = List(u8).init(alloc)
-            join(
-                &mut m,
-                "`[package.dist] links` path `",
-                link_path,
-                "` is not a clean archive path",
-            )?
-            return Ok(
-                pkgcmd.refuse(
-                    env,
-                    m.as_slice(),
-                    "write a relative archive path like `bin/charmi`, without leading `/`, trailing `/` or `..`",
-                ),
-            )
-        }
-        if link_target.len == 0 or link_target.len > 100 {
-            defer var m = List(u8).init(alloc)
-            join(
-                &mut m,
-                "`[package.dist] links` target for `",
-                link_path,
-                "` must be 1..100 bytes",
-            )?
-            return Ok(pkgcmd.refuse(env, m.as_slice(), "ustar symlink targets are 1 to 100 bytes"))
-        }
-        let link_bad = check_link(env, st, link_path, link_target)?
-        if link_bad != 0 { return Ok(link_bad) }
-        if not st.put_symlink(link_path, link_target)? {
-            return fail(env, "a symlink path is too long for a tar header in ", tgt)
-        }
-    }
-    Ok(0)
-}
-
-// Refuses a link whose target escapes the archive root or whose path collides with a staged entry.
-// Exit status: 0 fine, 1 refused.
-fn check_link(env: &Env, st: &packager.Staging, link_path: []u8, link_target: []u8) Abort!u8 {
-    let alloc = env.allocator()
-    defer var m = List(u8).init(alloc)
-    if not packager.is_safe_symlink(link_path, link_target) {
-        join(
-            &mut m,
-            "`[package.dist] links` target `",
-            link_target,
-            "` escapes the package prefix",
-        )?
-        return Ok(
-            pkgcmd.refuse(
-                env,
-                m.as_slice(),
-                "write a relative symlink target that stays inside the archive root",
-            ),
-        )
-    }
-    if st.has_symlink_conflict(link_path, true) {
-        join(
-            &mut m,
-            "`[package.dist] links` path `",
-            link_path,
-            "` collides with a staged file or directory",
-        )?
-        return Ok(
-            pkgcmd.refuse(env, m.as_slice(), "a symlink may not overwrite or shadow a staged path"),
-        )
-    }
-    Ok(0)
+    st.put_origin(
+        rel.as_slice(),
+        text.as_slice(),
+        packager.MODE_PLAIN,
+        "generated: third-party licenses",
+        "doc",
+    )
 }
 
 fn is_macos(tgt: []u8) bool {
@@ -610,7 +536,7 @@ fn stage_target(
     ends.push(st.items.len())?
     let files_st = stage_files(env, run, tgt, st, art_dir.as_slice(), work.as_slice(), ends)?
     if files_st != 0 { return Ok(files_st) }
-    let links_st = stage_links(env, run, tgt, st)?
+    let links_st = packageinclude.stage_links(env, run.manifest, tgt, st)?
     if links_st != 0 { return Ok(links_st) }
     if (run.formats.deb or run.formats.rpm) and debpkg.arch_of(tgt).is_some() {
         long_description(env, run, art_dir.as_slice(), long)?
@@ -667,7 +593,8 @@ fn stage_program(
     }
     defer var rel = List(u8).init(alloc)
     join(&mut rel, "bin/", program, "")?
-    if not st.put(rel.as_slice(), bin.as_slice(), true)? {
+    let src = run.bins.prebuilt_of(run.prebuilt, program) ?? "build"
+    if not st.put_origin(rel.as_slice(), bin.as_slice(), packager.MODE_EXEC, src, "binary")? {
         return fail(env, "a file path is too long for a tar header in ", tgt)
     }
     Ok(0)
@@ -754,6 +681,8 @@ fn unhooked(run: &Run) Run {
         strip: run.strip,
         bins: run.bins,
         dry_run: run.dry_run,
+        json: run.json,
+        show: run.show,
         hooks: false,
         locked: run.locked,
     }
@@ -994,6 +923,51 @@ fn write_deb(
     write_artifact(env, run, tgt, file.as_slice(), deb.as_slice(), archives)
 }
 
+/// Stages generated and manifest files for `tgt` without building the binary, then prints `show_path`
+/// to stdout.  Exit status: 0 printed, 1 refused (missing path or staging error).
+fn show_staged(env: &Env, run: &Run, tgt: []u8, show_path: []u8) Abort!u8 {
+    let alloc = env.allocator()
+    defer var st = packager.Staging.init(alloc)
+    defer var work = List(u8).init(alloc)
+    join(&mut work, OUT_DIR, "/work/", tgt)?
+    defer var art_dir = List(u8).init(alloc)
+    artifacts_dir(env, triple_of(tgt), &mut art_dir)?
+    if not inputs.isdir_now(env, art_dir.as_slice()) { art_dir.clear() }
+    if art_dir.len() > 0 {
+        if not stage_tree(env, &mut st, art_dir.as_slice(), "", not run.completions)? {
+            return fail(env, "a file path is too long for a tar header in ", tgt)
+        }
+    } else if multi_program(run) {
+        let status = packageprograms.stage_artifacts(
+            env,
+            run.manifest,
+            run.bins,
+            run.dist_name,
+            run.meta.description.as_slice(),
+            work.as_slice(),
+            not run.completions,
+            &mut st,
+        )?
+        if status != 0 { return Ok(status) }
+    }
+    if not run.bins.stage_services(
+        run.manifest,
+        run.meta.description.as_slice(),
+        service_os(tgt),
+        &mut st,
+    )? {
+        return fail(env, "a file path is too long for a tar header in ", tgt)
+    }
+    let docs_st = stage_docs(env, run, tgt, &mut st)?
+    if docs_st != 0 { return Ok(docs_st) }
+    if not stage_third_party(run, &mut st)? {
+        return fail(env, "a file path is too long for a tar header in ", tgt)
+    }
+    let links_st = packageinclude.stage_links(env, run.manifest, tgt, &mut st)?
+    if links_st != 0 { return Ok(links_st) }
+    packageplan.write_staged_match(env, &st, show_path, tgt)
+}
+
 /// Packages one target in every asked format; appends each artifact's path and a NUL to `archives`, and adds the
 /// target's image to `image` (written after every target).
 fn package_target(
@@ -1005,21 +979,25 @@ fn package_target(
     archives: &mut List(u8),
     unsigned: &mut List(u8),
 ) Abort!u8 {
+    if run.show is Some(show_path) { return show_staged(env, run, tgt, show_path) }
     defer var st = packager.Staging.init(env.allocator())
     defer var long = List(u8).init(env.allocator())
     defer var ends = List(usize).init(env.allocator())
     let staged = stage_target(env, run, tgt, &mut st, &mut long, &mut ends)?
     if staged != 0 { return Ok(staged) }
+    if run.json { packageplan.put_staged_events(env, tgt, &st)? }
     if run.dry_run {
-        packageplan.print_plan(
-            env,
-            run.dist_name,
-            run.version,
-            run.bins.prebuilt_of(run.prebuilt, run.bins.name_at(run.bins.primary)),
-            tgt,
-            &st,
-            ends.as_slice(),
-        )
+        if not run.json {
+            packageplan.print_plan(
+                env,
+                run.dist_name,
+                run.version,
+                run.bins.prebuilt_of(run.prebuilt, run.bins.name_at(run.bins.primary)),
+                tgt,
+                &st,
+                ends.as_slice(),
+            )
+        }
         return Ok(0)
     }
     let tarball = write_archive(env, run, tgt, &st, false, archives)?
@@ -1268,6 +1246,9 @@ fn check_targets(env: &Env, opts: &Options, wanted: [][]u8) Abort!u8 {
     if opts.prebuilt.len() > 0 and wanted.len != 1 {
         return fail(env, "--prebuilt names one executable: give it one target", "")
     }
+    if opts.show.is_some() and wanted.len != 1 {
+        return fail(env, "--show prints one target's staged file: give one target", "")
+    }
     Ok(0)
 }
 
@@ -1285,7 +1266,7 @@ fn package_all(
         let st = package_target(env, run, t, image, brew, archives, unsigned)?
         if st != 0 { return Ok(st) }
     }
-    if not run.formats.oci or run.dry_run { return Ok(0) }
+    if not run.formats.oci or run.dry_run or run.show.is_some() { return Ok(0) }
     ocicmd.write(env, &mut image.layout, &image.config, run.epoch, archives)
 }
 
@@ -1320,8 +1301,17 @@ fn parse_and_gate(
     formats: &mut List(u8),
 ) Abort!?u8 {
     if parse_args(env, argv, opts, wanted, formats)? is Some(status) { return Ok(Some(status)) }
-    if opts.dry_run and opts.json {
-        return Ok(Some(usage_error(env, "--dry-run prints the plan as text; ", "drop --json", "")))
+    if opts.show.is_some() and (opts.dry_run or opts.json) {
+        return Ok(
+            Some(
+                usage_error(
+                    env,
+                    "--show prints one staged file; ",
+                    "drop --dry-run and --json",
+                    "",
+                ),
+            ),
+        )
     }
     toolchain.package_gate(env, opts.allow_toolchain_mismatch)
 }
@@ -1375,6 +1365,8 @@ fn run_of(
         strip: packagemeta.bool_at(env.allocator(), manifest, &STRIP_PATH) ?? true,
         bins: bins,
         dry_run: opts.dry_run,
+        json: opts.json,
+        show: opts.show,
         hooks: not opts.unsigned,
         locked: opts.locked,
     })
@@ -1414,7 +1406,7 @@ fn package_main(env: &Env, argv: [][]u8) Abort!u8 {
     defer var bins = packagebins.Bins.init(alloc)
     if not load_bins(env, manifest.as_slice(), meta.name.as_slice(), &mut bins)? { return Ok(1) }
     packageprograms.discover(env, manifest.as_slice(), meta.name.as_slice(), &mut bins)?
-    servicelint.warn_workspace_files(env)?
+    if opts.show.is_none() { servicelint.warn_workspace_files(env)? }
     run_package(env, &opts, manifest.as_slice(), &meta, formats, &bins, wanted.as_slice())
 }
 
@@ -1447,7 +1439,7 @@ fn run_package(
         &mut archives,
         &mut unsigned,
     )?
-    if packaged != 0 or opts.dry_run { return Ok(packaged) }
+    if packaged != 0 or opts.dry_run or opts.show.is_some() { return Ok(packaged) }
     let brewed = packagebrew.write(
         env,
         meta,

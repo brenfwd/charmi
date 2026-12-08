@@ -3,12 +3,15 @@
 
 import build.events
 import diagnostics.Abort
+import lsp.jsonrpc
 import std.collections.List
 import std.crypto.hash
 import std.env.Env
 import std.io
+import std.mem
 import tools.packagemeta
 import tools.packager
+import tools.pkgcmd
 
 /// What staged a file, in the order `stage_target` stages them (`stage_target` records where each phase ends).
 const ORIGINS: [_][]u8 = [
@@ -53,6 +56,10 @@ pub fn print_plan(
         var origin = *(ORIGINS.get(phase) ?? &"")
         if phase == BINARY_ORIGIN and prebuilt is Some(file) {
             origin = file
+        } else if phase == 1 and
+            st.source_of(it).len > 0 and
+            not mem.eql(st.source_of(it), "build artifacts") {
+            origin = st.source_of(it)
         }
         index +%= 1
         let path = st.path_of(it)
@@ -62,6 +69,62 @@ pub fn print_plan(
             let _ = io.println(&mut out, "{:>10}  {}  <- {}", it.data_len, path, origin)
         }
     }
+}
+
+/// `--json`: one `staged` event per staged item in `st` for target `tgt` (path, size, source, kind).
+pub fn put_staged_events(env: &Env, tgt: []u8, st: &packager.Staging) Abort!void {
+    defer var out = List(u8).init(env.allocator())
+    for it in st.items.iter() {
+        out.extend_from_slice("{\"type\":\"staged\",\"target\":")?
+        jsonrpc.put_str(&mut out, tgt)?
+        out.extend_from_slice(",\"path\":")?
+        jsonrpc.put_str(&mut out, st.path_of(it))?
+        out.extend_from_slice(",\"size\":")?
+        let sz: u64 = if it.is_symlink { 0 } else { it.data_len as u64 }
+        jsonrpc.put_u64(&mut out, sz)?
+        out.extend_from_slice(",\"source\":")?
+        let src = st.source_of(it)
+        jsonrpc.put_str(&mut out, if src.len > 0 { src } else { "unknown" })?
+        out.extend_from_slice(",\"kind\":")?
+        let kind = st.kind_of(it)
+        jsonrpc.put_str(&mut out, if kind.len > 0 { kind } else { "file" })?
+        if it.is_symlink {
+            out.extend_from_slice(",\"link_target\":")?
+            jsonrpc.put_str(&mut out, st.data_of(it))?
+        }
+        out.extend_from_slice("}\n")?
+    }
+    let _ = env.stdout().write_all(out.as_slice())
+    Ok()
+}
+
+/// `--show PATH`: finds `show_path` in `st` and writes its bytes to stdout (1 if not staged).
+pub fn write_staged_match(env: &Env, st: &packager.Staging, show_path: []u8, tgt: []u8) Abort!u8 {
+    let want = if mem.starts_with(show_path, "./") {
+        show_path.slice(2, show_path.len) ?? show_path
+    } else {
+        show_path
+    }
+    for it in st.items.iter() {
+        if mem.eql(st.path_of(it), want) {
+            var out = env.stdout()
+            let _ = out.write_all(st.data_of(it))
+            if it.is_symlink { let _ = out.write_all("\n") }
+            return Ok(0)
+        }
+    }
+    defer var m = List(u8).init(env.allocator())
+    m.extend_from_slice("no staged file at `")?
+    m.extend_from_slice(want)?
+    m.extend_from_slice("` for target ")?
+    m.extend_from_slice(tgt)?
+    Ok(
+        pkgcmd.refuse(
+            env,
+            m.as_slice(),
+            "run `charmc package --dry-run` to list staged paths (binaries and build-time artifacts require a build)",
+        ),
+    )
 }
 
 /// `--json`: one `artifact` event per file the run wrote (the archives, then SHA256SUMS), each with its size and

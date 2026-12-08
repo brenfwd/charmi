@@ -8,6 +8,7 @@ import std.collections.List
 import std.env.Env
 import std.mem
 import std.testing
+import std.toml
 import tools.packagemeta
 import tools.packager
 import tools.packagestage
@@ -122,21 +123,238 @@ pub fn stage_include_files(
     confine_root: []u8,
     st: &mut packager.Staging,
 ) Abort!u8 {
-    stage_dist_list(
-        env,
-        manifest,
-        dist_name,
-        max_up,
-        confine_root,
-        st,
-        "include",
-        "share/doc/",
-        false,
+    let alloc = env.allocator()
+    defer var listed = List(u8).init(alloc)
+    let key: [_][]u8 = ["package", "dist", "include"]
+    packagemeta.strings_at(manifest, &key, &mut listed)?
+    defer var files = List([]u8).init(alloc)
+    packagemeta.split_nul(listed.as_slice(), &mut files)?
+    for f in files.iter() {
+        let dest = doc_rel_path(*f) ?? return refuse_rel_path(env, "include", *f)
+        if include_escapes(alloc, *f, max_up, confine_root) {
+            return refuse_escape(env, "include", *f)
+        }
+        defer let data = packagestage.read_bytes(env, *f) ?? continue
+        let svc_st = servicelint.check_included_file(env, *f, data.as_slice())?
+        if svc_st != 0 { return Ok(svc_st) }
+        defer var rel = List(u8).init(alloc)
+        packagestage.join(&mut rel, "share/doc/", dist_name, "/")?
+        rel.extend_from_slice(dest)?
+        if not packager.is_staged(st, rel.as_slice()) and
+            not st.put_origin(rel.as_slice(), data.as_slice(), packager.MODE_PLAIN, *f, "doc")? {
+            return Ok(pkgcmd.refuse(env, "a packaged file path is too long for a tar header", ""))
+        }
+    }
+    Ok(0)
+}
+
+/// The final path segment of `path` (`"data/dist/app.toml"` -> `"app.toml"`).
+pub fn basename_of(path: []u8) []u8 {
+    var slash: ?usize = None
+    for i in 0..path.len {
+        if path[i] == b'/' { slash = Some(i) }
+    }
+    match slash {
+        Some(at) => path.slice(at +% 1, path.len) ?? path,
+        None => path,
+    }
+}
+
+fn refuse_rel_path(env: &Env, key_name: []u8, f: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    packagestage.join(&mut m, "`[package.dist] ", key_name, "` path `")?
+    packagestage.join(&mut m, f, "` is not a relative file path", "")?
+    Ok(
+        pkgcmd.refuse(
+            env,
+            m.as_slice(),
+            "write a relative path like `README.md` or `../LICENSE`, without leading `/` or inner `..`",
+        ),
     )
 }
 
-/// Stages `[package.dist] etc = [...]` conffiles under `etc/<dist_name>/` (confined to the package or
-/// workspace root, refusing hand-written service files, overriding an auto-generated file at the same path).
+fn refuse_escape(env: &Env, key_name: []u8, f: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    packagestage.join(&mut m, "`[package.dist] ", key_name, "` path `")?
+    packagestage.join(&mut m, f, "` escapes the package or workspace root", "")?
+    Ok(pkgcmd.refuse(env, m.as_slice(), "keep packaged files inside the package or workspace root"))
+}
+
+const ETC_HELP: []u8 =
+    "write `etc = [\"path/to/app.toml\"]` or `{ src = \"path/to/src.toml\", dst = \"app.toml\" }` under `[package.dist]`"
+
+/// Parses one `{ src = "...", dst = "..." }` table element of `[package.dist] etc`.
+fn parse_etc_table(
+    env: &Env,
+    doc: &toml.Doc,
+    pool: &toml.Strings,
+    v: toml.Node,
+    out: &mut List(u8),
+) Abort!u8 {
+    var src: ?[]u8 = None
+    var dst: ?[]u8 = None
+    var te = v.first
+    while true {
+        let en = doc.entry(te) ?? break
+        let k = toml.bytes_of(pool, en.key)
+        let ev = doc.node(en.val)
+        if mem.eql(k, "src") {
+            if (ev.kind as u8) != (toml.Kind.Str as u8) {
+                return Ok(
+                    pkgcmd.refuse(env, "`[package.dist] etc` `src` must be a string", ETC_HELP),
+                )
+            }
+            src = Some(toml.bytes_of(pool, ev.text))
+        } else if mem.eql(k, "dst") {
+            if (ev.kind as u8) != (toml.Kind.Str as u8) {
+                return Ok(
+                    pkgcmd.refuse(env, "`[package.dist] etc` `dst` must be a string", ETC_HELP),
+                )
+            }
+            dst = Some(toml.bytes_of(pool, ev.text))
+        } else {
+            defer var m = List(u8).init(env.allocator())
+            packagestage.join(&mut m, "unknown key `", k, "` in `[package.dist] etc` entry")?
+            return Ok(pkgcmd.refuse(env, m.as_slice(), ETC_HELP))
+        }
+        te = en.next
+    }
+    let s = src
+        ?? return Ok(
+            pkgcmd.refuse(env, "`[package.dist] etc` table entry is missing `src`", ETC_HELP),
+        )
+    let d = dst
+        ?? return Ok(
+            pkgcmd.refuse(env, "`[package.dist] etc` table entry is missing `dst`", ETC_HELP),
+        )
+    let _ = doc_rel_path(s) ?? return refuse_rel_path(env, "etc", s)
+    if not packager.is_clean_path(d) {
+        defer var m = List(u8).init(env.allocator())
+        packagestage.join(&mut m, "`[package.dist] etc` `dst` path `", d, "` is not clean")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "write a relative path under `etc/<pkg>/` like `app.toml` or `conf.d/app.toml`, without leading `/`, trailing `/` or `..`",
+            ),
+        )
+    }
+    out.extend_from_slice(s)?
+    out.push(0)?
+    out.extend_from_slice(d)?
+    out.push(0)?
+    Ok(0)
+}
+
+/// Parses one `[package.dist] etc` array element (either `"path"` or `{ src = "...", dst = "..." }`),
+/// appending NUL-terminated `src` then `dst` to `out`.  0: ok, 1: refused (reported).
+fn parse_etc_item(
+    env: &Env,
+    doc: &toml.Doc,
+    pool: &toml.Strings,
+    node_id: u32,
+    out: &mut List(u8),
+) Abort!u8 {
+    let v = doc.node(node_id)
+    if (v.kind as u8) == (toml.Kind.Str as u8) {
+        let src = toml.bytes_of(pool, v.text)
+        let _ = doc_rel_path(src) ?? return refuse_rel_path(env, "etc", src)
+        out.extend_from_slice(src)?
+        out.push(0)?
+        out.extend_from_slice(basename_of(src))?
+        out.push(0)?
+        return Ok(0)
+    }
+    if (v.kind as u8) != (toml.Kind.Table as u8) {
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                "`[package.dist] etc` entries must be strings or `{ src = \"...\", dst = \"...\" }` tables",
+                ETC_HELP,
+            ),
+        )
+    }
+    parse_etc_table(env, doc, pool, v, out)
+}
+
+/// Checks if `dst` already appears in `seen` (NUL-separated `dst`, `src` pairs).
+fn find_seen_dst(seen: []u8, dst: []u8, alloc: mem.Allocator) Abort!?[]u8 {
+    defer var parts = List([]u8).init(alloc)
+    packagemeta.split_nul(seen, &mut parts)?
+    var i: usize = 0
+    while i +% 1 < parts.len() {
+        let prev_dst = *(parts.get(i) ?? break)
+        let prev_src = *(parts.get(i +% 1) ?? break)
+        i +%= 2
+        if mem.eql(prev_dst, dst) { return Ok(Some(prev_src)) }
+    }
+    Ok(None)
+}
+
+fn stage_one_etc(
+    env: &Env,
+    dist_name: []u8,
+    max_up: usize,
+    confine_root: []u8,
+    st: &mut packager.Staging,
+    seen: &mut List(u8),
+    src: []u8,
+    dst: []u8,
+) Abort!u8 {
+    let alloc = env.allocator()
+    if include_escapes(alloc, src, max_up, confine_root) {
+        return refuse_escape(env, "etc", src)
+    }
+    defer let data = packagestage.read_bytes(env, src) ?? {
+        defer var m = List(u8).init(alloc)
+        packagestage.join(&mut m, "`[package.dist] etc` file `", src, "` does not exist")?
+        return Ok(pkgcmd.refuse(env, m.as_slice(), "check the path relative to the package root"))
+    }
+    let svc_src = servicelint.check_included_file(env, src, data.as_slice())?
+    if svc_src != 0 { return Ok(svc_src) }
+    let svc_dst = servicelint.check_included_file(env, dst, data.as_slice())?
+    if svc_dst != 0 { return Ok(svc_dst) }
+    if find_seen_dst(seen.as_slice(), dst, alloc)? is Some(prev_src) {
+        defer var m = List(u8).init(alloc)
+        packagestage.join(
+            &mut m,
+            "two `[package.dist] etc` entries stage to `etc/",
+            dist_name,
+            "/",
+        )?
+        packagestage.join(&mut m, dst, "`: `", prev_src)?
+        packagestage.join(&mut m, "` and `", src, "`")?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "give one of them its own destination with `{ src = \"...\", dst = \"...\" }`",
+            ),
+        )
+    }
+    seen.extend_from_slice(dst)?
+    seen.push(0)?
+    seen.extend_from_slice(src)?
+    seen.push(0)?
+    defer var rel = List(u8).init(alloc)
+    packagestage.join(&mut rel, "etc/", dist_name, "/")?
+    rel.extend_from_slice(dst)?
+    if not st.put_or_replace_origin(
+        rel.as_slice(),
+        data.as_slice(),
+        packager.MODE_PLAIN,
+        src,
+        "config",
+    )? {
+        return Ok(pkgcmd.refuse(env, "a packaged file path is too long for a tar header", ""))
+    }
+    Ok(0)
+}
+
+/// Stages `[package.dist] etc = [...]` conffiles under `etc/<dist_name>/` (each string staged by its
+/// basename, or `{ src = "...", dst = "..." }` for an explicit destination below `etc/<dist_name>/`;
+/// confined to the package or workspace root, refusing hand-written service files and duplicate targets,
+/// overriding an auto-generated file at the same path).
 pub fn stage_etc_files(
     env: &Env,
     manifest: []u8,
@@ -145,67 +363,129 @@ pub fn stage_etc_files(
     confine_root: []u8,
     st: &mut packager.Staging,
 ) Abort!u8 {
-    stage_dist_list(env, manifest, dist_name, max_up, confine_root, st, "etc", "etc/", true)
+    let alloc = env.allocator()
+    defer var pool = toml.Strings.init(alloc)
+    defer var doc = toml.Doc.init(alloc)
+    let key: [_][]u8 = ["package", "dist", "etc"]
+    let n = packagemeta.node_at(&mut doc, &mut pool, manifest, &key) ?? return Ok(0)
+    if (doc.node(n).kind as u8) != (toml.Kind.Array as u8) {
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                "`[package.dist] etc` must be an array of paths or `{ src = \"...\", dst = \"...\" }` tables",
+                ETC_HELP,
+            ),
+        )
+    }
+    defer var pairs = List(u8).init(alloc)
+    var e = doc.node(n).first
+    while true {
+        let en = doc.entry(e) ?? break
+        let st_item = parse_etc_item(env, &doc, &pool, en.val, &mut pairs)?
+        if st_item != 0 { return Ok(st_item) }
+        e = en.next
+    }
+    defer var items = List([]u8).init(alloc)
+    packagemeta.split_nul(pairs.as_slice(), &mut items)?
+    defer var seen = List(u8).init(alloc)
+    var i: usize = 0
+    while i +% 1 < items.len() {
+        let src = *(items.get(i) ?? break)
+        let dst = *(items.get(i +% 1) ?? break)
+        i +%= 2
+        let rc = stage_one_etc(env, dist_name, max_up, confine_root, st, &mut seen, src, dst)?
+        if rc != 0 { return Ok(rc) }
+    }
+    Ok(0)
 }
 
-fn stage_dist_list(
-    env: &Env,
-    manifest: []u8,
-    dist_name: []u8,
-    max_up: usize,
-    confine_root: []u8,
-    st: &mut packager.Staging,
-    key_name: []u8,
-    prefix: []u8,
-    replace: bool,
-) Abort!u8 {
+const LINKS_PATH: [_][]u8 = ["package", "dist", "links"]
+
+/// Symbolic links from `[package.dist] links` (`{ "bin/charmi" = "charmc" }`).  Exit status: 0 staged, 1 refused.
+pub fn stage_links(env: &Env, manifest: []u8, tgt: []u8, st: &mut packager.Staging) Abort!u8 {
     let alloc = env.allocator()
-    defer var listed = List(u8).init(alloc)
-    let key: [_][]u8 = ["package", "dist", key_name]
-    packagemeta.strings_at(manifest, &key, &mut listed)?
-    defer var files = List([]u8).init(alloc)
-    packagemeta.split_nul(listed.as_slice(), &mut files)?
-    for f in files.iter() {
-        let dest = doc_rel_path(*f) ?? {
+    defer var raw = List(u8).init(alloc)
+    if not packagemeta.pairs_at(manifest, &LINKS_PATH, &mut raw)? {
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                "`[package.dist] links` must be a table of string targets",
+                "write `links = { \"bin/alias\" = \"binary\" }` under `[package.dist]`",
+            ),
+        )
+    }
+    defer var parts = List([]u8).init(alloc)
+    packagemeta.split_nul(raw.as_slice(), &mut parts)?
+    var i: usize = 0
+    while i +% 1 < parts.len() {
+        let link_path = *(parts.get(i) ?? break)
+        let link_target = *(parts.get(i +% 1) ?? break)
+        i +%= 2
+        if not packager.is_clean_path(link_path) {
             defer var m = List(u8).init(alloc)
-            packagestage.join(&mut m, "`[package.dist] ", key_name, "` path `")?
-            packagestage.join(&mut m, *f, "` is not a relative file path", "")?
+            packagestage.join(
+                &mut m,
+                "`[package.dist] links` path `",
+                link_path,
+                "` is not a clean archive path",
+            )?
             return Ok(
                 pkgcmd.refuse(
                     env,
                     m.as_slice(),
-                    "write a relative path like `README.md` or `../LICENSE`, without leading `/` or inner `..`",
+                    "write a relative archive path like `bin/charmi`, without leading `/`, trailing `/` or `..`",
                 ),
             )
         }
-        if include_escapes(alloc, *f, max_up, confine_root) {
+        if link_target.len == 0 or link_target.len > 100 {
             defer var m = List(u8).init(alloc)
-            packagestage.join(&mut m, "`[package.dist] ", key_name, "` path `")?
-            packagestage.join(&mut m, *f, "` escapes the package or workspace root", "")?
-            return Ok(
-                pkgcmd.refuse(
-                    env,
-                    m.as_slice(),
-                    "keep packaged files inside the package or workspace root",
-                ),
-            )
+            packagestage.join(
+                &mut m,
+                "`[package.dist] links` target for `",
+                link_path,
+                "` must be 1..100 bytes",
+            )?
+            return Ok(pkgcmd.refuse(env, m.as_slice(), "ustar symlink targets are 1 to 100 bytes"))
         }
-        defer let data = packagestage.read_bytes(env, *f) ?? continue
-        let svc_st = servicelint.check_included_file(env, *f, data.as_slice())?
-        if svc_st != 0 { return Ok(svc_st) }
-        defer var rel = List(u8).init(alloc)
-        packagestage.join(&mut rel, prefix, dist_name, "/")?
-        rel.extend_from_slice(dest)?
-        let ok = if replace {
-            st.put_or_replace(rel.as_slice(), data.as_slice(), packager.MODE_PLAIN)?
-        } else if not packager.is_staged(st, rel.as_slice()) {
-            st.put(rel.as_slice(), data.as_slice(), false)?
-        } else {
-            true
+        let link_bad = check_link(env, st, link_path, link_target)?
+        if link_bad != 0 { return Ok(link_bad) }
+        if not st.put_symlink_origin(link_path, link_target, "[package.dist] links")? {
+            defer var m = List(u8).init(alloc)
+            packagestage.join(&mut m, "a symlink path is too long for a tar header in ", tgt, "")?
+            return Ok(pkgcmd.refuse(env, m.as_slice(), ""))
         }
-        if not ok {
-            return Ok(pkgcmd.refuse(env, "a packaged file path is too long for a tar header", ""))
-        }
+    }
+    Ok(0)
+}
+
+fn check_link(env: &Env, st: &packager.Staging, link_path: []u8, link_target: []u8) Abort!u8 {
+    let alloc = env.allocator()
+    defer var m = List(u8).init(alloc)
+    if not packager.is_safe_symlink(link_path, link_target) {
+        packagestage.join(
+            &mut m,
+            "`[package.dist] links` target `",
+            link_target,
+            "` escapes the package prefix",
+        )?
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                m.as_slice(),
+                "write a relative symlink target that stays inside the archive root",
+            ),
+        )
+    }
+    if st.has_symlink_conflict(link_path, true) {
+        packagestage.join(
+            &mut m,
+            "`[package.dist] links` path `",
+            link_path,
+            "` collides with a staged file or directory",
+        )?
+        return Ok(
+            pkgcmd.refuse(env, m.as_slice(), "a symlink may not overwrite or shadow a staged path"),
+        )
     }
     Ok(0)
 }
@@ -217,4 +497,6 @@ test "include destinations" {
     testing.expect(doc_rel_path("/etc/passwd").is_none())?
     testing.expect(doc_rel_path("a/../b").is_none())?
     testing.expect(doc_rel_path("..").is_none())?
+    testing.expect_eq([]u8, "tuff.toml", basename_of("data/dist/tuff.toml"))?
+    testing.expect_eq([]u8, "extra.toml", basename_of("extra.toml"))?
 }
