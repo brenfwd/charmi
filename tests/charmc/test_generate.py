@@ -249,6 +249,28 @@ pub fn generate(comptime input: gen.GenInput) void {
 """
 
 
+# The same generator with `json.decode_const` into typed structs: `f.data` is computed by the comptime loop, so
+# each call is made when the loop runs (spec 6.1); Tuff wrote its own json tape for want of this.
+DECODE_GENERATOR = """import std.build.gen
+import std.json
+import std.meta.text
+
+const Entry = struct { pub name: []u8, pub weight: i64 }
+const Table = struct { pub pool: []u8, pub rolls: i64, pub entries: []Entry }
+
+pub fn generate(comptime input: gen.GenInput) void {
+    comptime {
+        var total: i64 = 0
+        for f in input.files {
+            let t = json.decode_const(Table, f.data)
+            for e in t.entries { total += e.weight * t.rolls }
+        }
+        gen.write("tables.charmi", text.fmt("pub const NAMES: []u8 = \\"{}\\"\\n", total))
+    }
+}
+"""
+
+
 def loot_json(i: int) -> str:
     entries = ",".join(
         '{"name": "minecraft:item_%d_%d", "weight": %d, "tags": ["a%d", "b%d", "c%d"]}' % (i, k, k + 1, k, k, k)
@@ -280,6 +302,15 @@ class MemoryBudgetTests(GenerateTest):
         self.assertEqual(code, 0, r.stderr)
         self.assertIn("%d\n" % expect, r.stderr)
         self.assertLess(peak_kb, self.BUDGET_KB, "peak RSS of the compile")
+
+
+class DecodeConstTests(GenerateTest):
+    def test_decode_const_over_every_input_file(self) -> None:
+        toml = TOML.replace('"data/*.csv"', '"data/loot/*.json"')
+        pkg = self.app(toml=toml, generator=DECODE_GENERATOR)
+        for i in range(5):
+            self.write("app/data/loot/t%04d.json" % i, loot_json(i))
+        self.assertIn("%d\n" % (5 * sum(k + 1 for k in range(20)) * 2), self.run_ok(pkg))
 
 
 class SandboxTests(GenerateTest):
