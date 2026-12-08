@@ -37,6 +37,7 @@ import sema.hir.ExprId
 import sema.hir.HExprKind
 import sema.state
 import sema.state.Checker
+import sema.state.EmbedFetch
 import sema.state.EmbedPkg
 import sema.state.EmbedRoot
 import sema.state.OnceKey
@@ -50,6 +51,7 @@ import std.mem
 import std.mem.Allocator
 import support.ids
 import support.ids.ModId
+import support.paths.join_plain
 
 /// The bytes of a pool text copied into `out` (so the pool may grow).
 fn copy(ds: &Diagnostics, t: Text, out: &mut List(u8)) Abort!void {
@@ -283,6 +285,81 @@ fn gen_read_in(ck: &mut Checker, name: Text, span: Span, bufs: &mut Bufs) Abort!
     note_embedded(ck, res.printed, res.real, u64.try_from(rd.data.len) ?? 0)?
     ct_cache.note_embed(&mut ck.ds, res.real, res.printed, rd.data)?
     Ok(Some(rd.data))
+}
+
+/// `build.gen_fetched(name)` (`GenInput.fetched`): the bytes of a declared `[[build.fetch]]` input from
+/// `$XDG_CACHE_HOME/charmi/fetch/<sha256>`, recorded as an input of the running generator; None after K0203.
+pub fn gen_fetched(ck: &mut Checker, name: Text, span: Span) Abort!?Text {
+    if ck.ds.gen_inputs.len() == 0 or ck.embed_manifest_dir.is_none() {
+        let msg = ck.ds.text(
+            "`std.build.gen` reads fetched inputs only while a `[[build.generate]]` generator runs",
+        )?
+        let help = ck.ds.text(
+            "call `input.fetched` in a generator's `generate`, or use `@embed_file(fetch = \"...\")` here",
+        )?
+        embed_report(ck, "K0203", msg, span, &[], Some(help))?
+        return Ok(None)
+    }
+    let Some(ef) = find_fetch(ck, None, ck.ds.get_text(name)) else {
+        let m = ck.ds.mark()
+        ck.ds.push("generator requested unknown fetch input `")?
+        ck.ds.push_text(name)?
+        ck.ds.push("`")?
+        let msg = ck.ds.since(m)
+        let help = ck.ds.text("declare it under `[[build.fetch]]` in charmi.toml")?
+        embed_report(ck, "K0203", msg, span, &[], Some(help))?
+        return Ok(None)
+    }
+    if ef.cache_path.len == 0 {
+        return report_missing_fetch(ck, "K0203", ef, span)
+    }
+    let rd = read_real_path(ck, ef.cache_path)?
+    if not rd.ok {
+        return report_missing_fetch(ck, "K0203", ef, span)
+    }
+    note_embedded(ck, ef.cache_path, ef.cache_path, u64.try_from(rd.data.len) ?? 0)?
+    ct_cache.note_embed(&mut ck.ds, ef.cache_path, ef.cache_path, rd.data)?
+    ct_cache.note_fetch(&mut ck.ds, None, ef.name, ef.sha256)?
+    Ok(Some(rd.data))
+}
+
+fn report_missing_fetch(ck: &mut Checker, code: []u8, ef: EmbedFetch, span: Span) Abort!?Text {
+    let m = ck.ds.mark()
+    ck.ds.push("fetched input `")?
+    ck.ds.push_text(ef.name)?
+    ck.ds.push("` (")?
+    ck.ds.push_text(ef.sha256)?
+    ck.ds.push(") is not in the cache")?
+    let msg = ck.ds.since(m)
+    let help = ck.ds.text("run `charmi build` without `--offline` to download it")?
+    embed_report(ck, code, msg, span, &[], Some(help))?
+    Ok(None)
+}
+
+/// Looks up `[[build.fetch]]` entry `name` in package `pkg_idx` (`None` = root package).
+pub fn find_fetch(ck: &Checker, pkg_idx: ?u32, name: []u8) ?EmbedFetch {
+    let (first, count) = match pkg_idx {
+        Some(p) => match ck.emb.embed_pkgs.get(p as usize) {
+            Some(pkg) => (pkg.first_fetch, pkg.n_fetches),
+            None => return None,
+        },
+        None => (ck.emb.root_first_fetch, ck.emb.root_n_fetches),
+    }
+    for k in 0..count {
+        if ck.emb.embed_fetches.get(first +% k) is Some(ef) {
+            if mem.eql(ck.ds.get_text(ef.name), name) { return Some(*ef) }
+        }
+    }
+    None
+}
+
+fn pkg_index_of_span(ck: &Checker, span: Span) ?u32 {
+    let m = module_of_file(ck, span.file)
+    let ms = *ck.res.mods.get(m)?
+    if ms.root == ids.NONE { return None }
+    let r = *ck.emb.embed_roots.get(ms.root as usize)?
+    if search.root_kind_name(r.kind) == "dep" { return r.pkg }
+    None
 }
 
 /// The bytes of the file at the resolved path `real` read again (shown as `printed`), as an evaluation that embeds
@@ -619,13 +696,15 @@ pub fn embedded_list(ck: &mut Checker) Abort!List(hir.EmbeddedFile) {
     Ok(out)
 }
 
-/// `@embed_file`'s `missing = "..."` option into `hint` (None without it); false after T0101 for another
-/// keyword argument, a second `missing`, or a value that is not a string literal.
-fn missing_option(
+/// `@embed_file`'s `missing = "..."` and `fetch = "..."` options; false after T0101 for another
+/// keyword argument, a duplicate, or a value that is not a string literal.
+fn embed_file_opts(
     ck: &mut Checker,
     call: ast.BuiltinCall,
     fallback: Span,
     hint: &mut ?Text,
+    fetch_name: &mut ?Text,
+    fetch_span: &mut Span,
 ) Abort!bool {
     var kws = List(ast.NodeId).init(ck.alloc)
     for x in ck.ast.list(call.kwargs) {
@@ -634,79 +713,132 @@ fn missing_option(
             return Err(Abort.OutOfMemory)
         }
     }
-    let r = missing_option_in(ck, &kws, fallback, hint)
+    let r = embed_file_opts_in(ck, &kws, fallback, hint, fetch_name, fetch_span)
     kws.deinit()
     r
 }
 
-fn missing_option_in(
+fn embed_file_opt_lit(ck: &Checker, value: ast.NodeId) ?(ast.StrLit, Span) {
+    let v = ck.ast.get(value) ?? return None
+    match v.kind {
+        Kind.StrLit(s) => Some((s, v.span)),
+        _ => None,
+    }
+}
+
+fn report_embed_file_opt_err(
+    ck: &mut Checker,
+    kspan: Span,
+    is_missing: bool,
+    is_fetch: bool,
+    dup: bool,
+) Abort!bool {
+    let known = is_missing or is_fetch
+    let msg_text: []u8 = if not known {
+        "`@embed_file` has no such option"
+    } else if dup {
+        if is_fetch { "`fetch` is given twice" } else { "`missing` is given twice" }
+    } else if is_fetch {
+        "`fetch` must be a string literal"
+    } else {
+        "`missing` must be a string literal"
+    }
+    let msg = ck.ds.text(msg_text)?
+    let label = ck.ds.text(if known { "here" } else { "unknown option" })?
+    let help = ck.ds.text(
+        "write `@embed_file(\"staged/server.jar\", missing = \"run tools/stage.sh\")` or `@embed_file(fetch = \"name\")` (spec 6.1)",
+    )?
+    error_full(ck, "T0101", msg, Some(kspan), label, &[], &[], Some(help))?
+    Ok(false)
+}
+
+fn embed_file_opts_in(
     ck: &mut Checker,
     kws: &List(ast.NodeId),
     fallback: Span,
     hint: &mut ?Text,
+    fetch_name: &mut ?Text,
+    fetch_span: &mut Span,
 ) Abort!bool {
     for kn in kws.as_slice() {
         let Some(node) = ck.ast.get(kn) else { continue }
         let Kind.KwArg(kw) = node.kind else { continue }
         let kspan = ck.ast.span(kn) ?? fallback
-        let value = core_unparen(ck, kw.value)
-        let lit = match ck.ast.get(value) {
-            Some(v) => match v.kind {
-                Kind.StrLit(s) => Some(s),
-                _ => None,
-            },
-            None => None,
+        let lit = embed_file_opt_lit(ck, core_unparen(ck, kw.value))
+        let kname = ck.ast.name(kw.name)
+        let is_missing = kname == "missing"
+        let is_fetch = kname == "fetch"
+        let dup = (is_missing and hint.is_some()) or (is_fetch and fetch_name.is_some())
+        if (not is_missing and not is_fetch) or dup or lit.is_none() {
+            return report_embed_file_opt_err(ck, kspan, is_missing, is_fetch, dup)
         }
-        let known = ck.ast.name(kw.name) == "missing"
-        if not known or hint.is_some() or lit.is_none() {
-            let msg = ck.ds.text(
-                if not known {
-                    "`@embed_file` has no such option"
-                } else if hint.is_some() {
-                    "`missing` is given twice"
-                } else {
-                    "`missing` must be a string literal"
-                },
-            )?
-            let label = ck.ds.text(if known { "here" } else { "unknown option" })?
-            let help = ck.ds.text(
-                "the one option is the help a missing file's error shows: `@embed_file(\"staged/server.jar\", missing = \"run tools/stage.sh\")` (spec 6.1)",
-            )?
-            error_full(ck, "T0101", msg, Some(kspan), label, &[], &[], Some(help))?
-            return Ok(false)
+        let Some((s, vspan)) = lit else { return Ok(false) }
+        let txt = ck.ds.text(ck.ast.text.get(s.value))?
+        if is_fetch {
+            *fetch_name = Some(txt)
+            *fetch_span = vspan
+        } else {
+            *hint = Some(txt)
         }
-        let Some(s) = lit else { return Ok(false) }
-        *hint = Some(ck.ds.text(ck.ast.text.get(s.value))?)
     }
     Ok(true)
 }
 
-/// `@embed_file("path", missing = "how to make it")` (spec 6.1): the bytes of the file as
-/// an `HStrLit` of type `&[N]u8` carrying the printed path as its origin.
-/// T0101 for another number of arguments or an unknown keyword argument, C0201 for an
-/// argument that is not a string literal; a missing file's C0201 shows `missing` as its help.
+fn check_embed_fetch_call(
+    ck: &mut Checker,
+    call: ast.BuiltinCall,
+    call_span: Span,
+    missing: ?Text,
+    fname: Text,
+    fspan: Span,
+) Abort!ExprId {
+    if call.args.len != 0 or missing.is_some() {
+        let msg = ck.ds.text(
+            if call.args.len != 0 {
+                "`@embed_file(fetch = ...)` takes no path argument"
+            } else {
+                "`@embed_file(fetch = ...)` does not take `missing`"
+            },
+        )?
+        let help = ck.ds.text("write `@embed_file(fetch = \"vanilla\")`")?
+        error_full(ck, "T0101", msg, Some(call_span), msg, &[], &[], Some(help))?
+        return expr.err_expr(&mut ck.hir, call_span)
+    }
+    check_embed_fetch(ck, call_span, fname, fspan)
+}
+
+fn report_embed_file_bad_args(ck: &mut Checker, e: ast.NodeId, span: Span) Abort!ExprId {
+    let msg = ck.ds.text("`@embed_file` takes one argument: the path, as a string literal")?
+    var lab = List(u8).init(ck.alloc)
+    let r = embed_tests.builtin_args_label(&ck.ast, e, &mut lab)
+    let label = match r {
+        Ok(_) => ck.ds.text(&lab),
+        Err(x) => Err(x),
+    }
+    lab.deinit()
+    let help = ck.ds.text(
+        "write `@embed_file(\"data/table.txt\")`, relative to this file's directory (spec 6.1)",
+    )?
+    error_full(ck, "T0101", msg, Some(span), label?, &[], &[], Some(help))?
+    expr.err_expr(&mut ck.hir, span)
+}
+
+/// `@embed_file("path", missing = "how to make it")` or `@embed_file(fetch = "name")` (spec 6.1): the bytes
+/// of the file as an `HStrLit` of type `&[N]u8` carrying the printed path as its origin.
+/// T0101 for invalid argument count or keyword options, C0201 for an invalid path or unknown/missing fetch.
 pub fn check_embed_file(ck: &mut Checker, e: ast.NodeId) Abort!ExprId {
     let node = *ck.ast.get(e)?
     let Kind.BuiltinCall(call) = node.kind else { return Err(Abort.Internal) }
     var missing: ?Text = None
-    if not missing_option(ck, call, node.span, &mut missing)? {
+    var fetch_name: ?Text = None
+    var fetch_span = node.span
+    if not embed_file_opts(ck, call, node.span, &mut missing, &mut fetch_name, &mut fetch_span)? {
         return expr.err_expr(&mut ck.hir, node.span)
     }
-    if call.args.len != 1 {
-        let msg = ck.ds.text("`@embed_file` takes one argument: the path, as a string literal")?
-        var lab = List(u8).init(ck.alloc)
-        let r = embed_tests.builtin_args_label(&ck.ast, e, &mut lab)
-        let label = match r {
-            Ok(_) => ck.ds.text(&lab),
-            Err(x) => Err(x),
-        }
-        lab.deinit()
-        let help = ck.ds.text(
-            "write `@embed_file(\"data/table.txt\")`, relative to this file's directory (spec 6.1)",
-        )?
-        error_full(ck, "T0101", msg, Some(node.span), label?, &[], &[], Some(help))?
-        return expr.err_expr(&mut ck.hir, node.span)
+    if fetch_name is Some(fname) {
+        return check_embed_fetch_call(ck, call, node.span, missing, fname, fetch_span)
     }
+    if call.args.len != 1 { return report_embed_file_bad_args(ck, e, node.span) }
     let arg = *ck.ast.list(call.args).get(0)?
     let arg_span = ck.ast.span(arg) ?? node.span
     let lit = core_unparen(ck, arg)
@@ -778,6 +910,49 @@ pub fn read_resolved(ck: &mut Checker, res: &Resolved) Abort!embed.EmbedRead {
     r
 }
 
+fn read_real_path(ck: &mut Checker, real: Text) Abort!embed.EmbedRead {
+    var es = mem.replace(&mut ck.emb.embeds, embed.EmbedSession.init(ck.alloc))
+    let r = es.read_real_sys(&mut ck.ds, real)
+    mem.replace(&mut ck.emb.embeds, es).deinit()
+    r
+}
+
+fn check_embed_fetch(ck: &mut Checker, call_span: Span, fname: Text, fspan: Span) Abort!ExprId {
+    let pkg_idx = pkg_index_of_span(ck, call_span)
+    let Some(ef) = find_fetch(ck, pkg_idx, ck.ds.get_text(fname)) else {
+        let m = ck.ds.mark()
+        ck.ds.push("no `[[build.fetch]]` entry named `")?
+        ck.ds.push_text(fname)?
+        ck.ds.push("` in `charmi.toml`")?
+        let msg = ck.ds.since(m)
+        let hm = ck.ds.mark()
+        ck.ds.push("add `[[build.fetch]]` with `name = \"")?
+        ck.ds.push_text(fname)?
+        ck.ds.push("`\", `url = \"...\"` and `sha256 = \"...\"` in `charmi.toml`")?
+        let help = ck.ds.since(hm)
+        embed_report(ck, "C0201", msg, fspan, &[], Some(help))?
+        return expr.err_expr(&mut ck.hir, call_span)
+    }
+    if ef.cache_path.len == 0 {
+        let _ = report_missing_fetch(ck, "C0201", ef, fspan)?
+        return expr.err_expr(&mut ck.hir, call_span)
+    }
+    let rd = read_real_path(ck, ef.cache_path)?
+    if not rd.ok {
+        let _ = report_missing_fetch(ck, "C0201", ef, fspan)?
+        return expr.err_expr(&mut ck.hir, call_span)
+    }
+    note_embedded(ck, ef.cache_path, ef.cache_path, u64.try_from(rd.data.len) ?? 0)?
+    ct_cache.note_embed(&mut ck.ds, ef.cache_path, ef.cache_path, rd.data)?
+    ct_cache.note_fetch(&mut ck.ds, pkg_idx, ef.name, ef.sha256)?
+    let ty = core.str_lit_type(&mut ck.ts, u64.try_from(rd.data.len) ?? 0)?
+    ck.hir.add_expr(ty, call_span, HExprKind.StrLit(hir.HStrLit {
+        value: rd.data,
+        origin: ef.cache_path,
+        shared: hir.NO_TEXTS
+    }))
+}
+
 /// Copies what `embed_boundary` reads of the search path into the
 /// `Checker`; the driver calls it before sema runs.
 pub fn set_search_path(ck: &mut Checker, sp: &search.SearchPath) Abort!void {
@@ -796,9 +971,14 @@ pub fn set_search_path(ck: &mut Checker, sp: &search.SearchPath) Abort!void {
             Some(mi) => sp.manifests.get(mi as usize),
             None => None,
         }
+        var first_fetch: usize = 0
+        var n_fetches: usize = 0
         if m is Some(mf) {
             if mf.name is Some(n) { name = n }
             if version.len == 0 and mf.version is Some(v) { version = v }
+            first_fetch = ck.emb.embed_fetches.len()
+            push_manifest_fetches(ck, sp.fetch_cache_dir, mf)?
+            n_fetches = ck.emb.embed_fetches.len() -% first_fetch
         }
         ck.emb.embed_pkgs.push(state.EmbedPkg {
             dir: p.dir,
@@ -810,7 +990,9 @@ pub fn set_search_path(ck: &mut Checker, sp: &search.SearchPath) Abort!void {
             has_manifest: m.is_some(),
             off: p.off,
             off_feature: p.off_feature,
-            options: p.options_on
+            options: p.options_on,
+            first_fetch: first_fetch,
+            n_fetches: n_fetches,
         })?
     }
     if sp.manifest is Some(mi) and sp.manifests.get(mi as usize) is Some(m) {
@@ -818,6 +1000,28 @@ pub fn set_search_path(ck: &mut Checker, sp: &search.SearchPath) Abort!void {
         if m.name is Some(n) { ck.emb.root_pkg_name = n }
         // `--bin NAME`: the program's name, for its man page and completions.
         if sp.bin is Some(b) { ck.emb.root_pkg_name = b }
+        ck.emb.root_first_fetch = ck.emb.embed_fetches.len()
+        push_manifest_fetches(ck, sp.fetch_cache_dir, m)?
+        ck.emb.root_n_fetches = ck.emb.embed_fetches.len() -% ck.emb.root_first_fetch
+    }
+    Ok()
+}
+
+fn push_manifest_fetches(ck: &mut Checker, fdir: Text, m: &project.Manifest) Abort!void {
+    defer var dir_buf = List(u8).init(ck.alloc)
+    dir_buf.extend_from_slice(ck.ds.get_text(fdir))?
+    for f in m.fetches.as_slice() {
+        var cp = EMPTY
+        if dir_buf.len() > 0 {
+            defer var buf = List(u8).init(ck.alloc)
+            join_plain(&mut buf, &dir_buf, ck.ds.get_text(f.sha256))?
+            cp = ck.ds.text(&buf)?
+        }
+        ck.emb.embed_fetches.push(EmbedFetch {
+            name: f.name,
+            sha256: f.sha256,
+            cache_path: cp,
+        })?
     }
     Ok()
 }
@@ -833,6 +1037,10 @@ pub const Embeds = linear struct {
     /// without a `charmi.toml`).
     pub mut embed_roots: List(EmbedRoot),
     pub mut embed_pkgs: List(EmbedPkg),
+    /// Declared `[[build.fetch]]` inputs of the packages and root (`EmbedPkg.first_fetch`, `root_first_fetch`).
+    pub mut embed_fetches: List(EmbedFetch),
+    pub mut root_first_fetch: usize,
+    pub mut root_n_fetches: usize,
     /// The root package's `[package] name` (EMPTY outside a package; `std.build.program_name`).
     pub mut root_pkg_name: Text,
 
@@ -844,18 +1052,30 @@ pub const Embeds = linear struct {
             embeds: embed.EmbedSession.init(alloc),
             embed_roots: List(EmbedRoot).init(alloc),
             embed_pkgs: List(EmbedPkg).init(alloc),
+            embed_fetches: List(EmbedFetch).init(alloc),
+            root_first_fetch: 0,
+            root_n_fetches: 0,
             root_pkg_name: EMPTY,
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Embeds { embedded, embed_uses, embed_reported, embeds, embed_roots, embed_pkgs, .. } =
-            self
+        let Embeds {
+            embedded,
+            embed_uses,
+            embed_reported,
+            embeds,
+            embed_roots,
+            embed_pkgs,
+            embed_fetches,
+            ..
+        } = self
         embedded.deinit()
         embed_uses.deinit()
         embed_reported.deinit()
         embeds.deinit()
         embed_roots.deinit()
         embed_pkgs.deinit()
+        embed_fetches.deinit()
     }
 }

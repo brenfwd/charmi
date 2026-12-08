@@ -1,0 +1,240 @@
+// fetch_inputs: `[[build.fetch]]` resolution and caching into `$XDG_CACHE_HOME/charmi/fetch/<sha256>`.
+//
+// Every compiling command fetches missing declared inputs once, verifies SHA-256 via `std.crypto.hash`
+// (aws-lc), and stores them atomically in `$XDG_CACHE_HOME/charmi/fetch/<sha256>`.  With `--offline` (and in
+// the language server), no network request is made and a missing entry fails with K0207.
+
+import build.buildcache
+import build.deps.fetch
+import build.driver.options.Options
+import build.driver.path_ops
+import build.embed
+import build.project.FetchSpec
+import build.project.search.SearchPath
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.oom
+import std.collections.List
+import std.crypto.hash
+import std.env.Env
+import std.mem
+import support.numfmt
+import support.paths.join_plain
+
+pub const CODE: []u8 = "K0207"
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    oom(out.extend_from_slice(s))
+}
+
+/// Ensures every `[[build.fetch]]` entry of every package in `sp` is present and verified in
+/// `$XDG_CACHE_HOME/charmi/fetch/<sha256>`.  Sets `sp.fetch_cache_dir`.  False after reporting K0207.
+pub fn run_all(env: &Env, opts: &Options, ds: &mut Diagnostics, sp: &mut SearchPath) Abort!bool {
+    defer var fdir = List(u8).init(ds.alloc())
+    buildcache.ns_dir(env, "fetch", &mut fdir)?
+    sp.fetch_cache_dir = ds.text(&fdir)?
+    let max_bytes = fetch_limit_bytes(env, sp)
+    defer var mis = List(u32).init(ds.alloc())
+    for k in sp.deps.as_slice() {
+        let info = sp.pkg_info(k) ?? continue
+        if info.manifest is Some(mi) { oom(mis.push(mi))? }
+    }
+    if sp.manifest is Some(root_mi) { oom(mis.push(root_mi))? }
+    for mi in mis.as_slice() {
+        let m = sp.manifests.get(mi as usize) ?? continue
+        if m.fetches.len() == 0 { continue }
+        defer var list = List(FetchSpec).init(ds.alloc())
+        for f in m.fetches.as_slice() { oom(list.push(f))? }
+        for spec in list.as_slice() {
+            if not ensure_one(env, opts, ds, &fdir, max_bytes, spec)? { return Ok(false) }
+        }
+    }
+    Ok(true)
+}
+
+fn fetch_limit_bytes(env: &Env, sp: &SearchPath) usize {
+    let lim = match sp.the_manifest() {
+        Some(m) => match m.fetch_limit {
+            Some(mib) => if mib == 0 { 0u64 } else { mib *% 1024 *% 1024 },
+            None => fetch.fetch_max(env),
+        },
+        None => fetch.fetch_max(env),
+    }
+    if lim == 0 { return 0x7fff_ffff }
+    usize.try_from(lim) ?? 0x7fff_ffff
+}
+
+fn ensure_one(
+    env: &Env,
+    opts: &Options,
+    ds: &mut Diagnostics,
+    fdir: []u8,
+    max_bytes: usize,
+    spec: FetchSpec,
+) Abort!bool {
+    defer var name = List(u8).init(ds.alloc())
+    defer var url = List(u8).init(ds.alloc())
+    defer var expected = List(u8).init(ds.alloc())
+    put(&mut name, ds.get_text(spec.name))?
+    put(&mut url, ds.get_text(spec.url))?
+    put(&mut expected, ds.get_text(spec.sha256))?
+    defer var path = List(u8).init(ds.alloc())
+    join_plain(&mut path, fdir, &expected)?
+    if path_ops.is_file(env, &path) {
+        defer var actual = List(u8).init(ds.alloc())
+        if buildcache.hash_file(env, &path, &mut actual) and
+            mem.eql(actual.as_slice(), expected.as_slice()) {
+            return Ok(true)
+        }
+        if opts.offline {
+            if actual.len() == 64 {
+                return report_mismatch(ds, &name, &expected, &actual, spec.span)
+            }
+            return report_missing(ds, &name, &expected, &path, spec.span)
+        }
+    } else if opts.offline {
+        return report_missing(ds, &name, &expected, &path, spec.span)
+    }
+    let Some(do_fetch) = opts.http_fetch else {
+        return report_unavailable(ds, &name, &expected, spec.span)
+    }
+    defer var body = List(u8).init(ds.alloc())
+    defer var why = List(u8).init(ds.alloc())
+    if not do_fetch(env, &url, max_bytes, &mut body, &mut why)? {
+        return report_fetch_failed(ds, &name, &url, &why, spec.span)
+    }
+    defer var actual = List(u8).init(ds.alloc())
+    oom(numfmt.push_hex_bytes(&mut actual, hash.sha256(&body).as_bytes()))?
+    if not mem.eql(actual.as_slice(), expected.as_slice()) {
+        return report_mismatch(ds, &name, &expected, &actual, spec.span)
+    }
+    if not make_dirs(env, fdir) {
+        return report_write_failed(ds, &name, &path, spec.span)
+    }
+    if embed.write_atomic(env, &path, &body).is_err() {
+        return report_write_failed(ds, &name, &path, spec.span)
+    }
+    Ok(true)
+}
+
+fn make_dirs(env: &Env, path: []u8) bool {
+    var k: usize = 1
+    while k <= path.len {
+        if k == path.len or *(path.get(k) ?? &0) == 47 {
+            let pre = path.slice(0, k) ?? path
+            if pre.len > 0 and
+                not path_ops.is_dir(env, pre) and
+                env.fs().create_dir(pre) is Err(_) {
+                return false
+            }
+        }
+        k += 1
+    }
+    true
+}
+
+fn report_k0207(ds: &mut Diagnostics, msg: []u8, span: ?Span, label: []u8, help: []u8) Abort!bool {
+    let m = ds.text(msg)?
+    let l = ds.text(label)?
+    let h = ds.text(help)?
+    let _ = ds.error_full(CODE, m, span, l, &[], &[], Some(h))?
+    Ok(false)
+}
+
+fn report_missing(ds: &mut Diagnostics, name: []u8, sha: []u8, path: []u8, span: ?Span) Abort!bool {
+    defer var msg = List(u8).init(ds.alloc())
+    put(&mut msg, "fetched input `")?
+    put(&mut msg, name)?
+    put(&mut msg, "` (")?
+    put(&mut msg, sha)?
+    put(&mut msg, ") is not in the cache (`")?
+    put(&mut msg, path)?
+    put(&mut msg, "`)")?
+    report_k0207(
+        ds,
+        &msg,
+        span,
+        "missing under `--offline`",
+        "run `charmi build` without `--offline` to download it",
+    )
+}
+
+fn report_unavailable(ds: &mut Diagnostics, name: []u8, sha: []u8, span: ?Span) Abort!bool {
+    defer var msg = List(u8).init(ds.alloc())
+    put(&mut msg, "fetched input `")?
+    put(&mut msg, name)?
+    put(&mut msg, "` (")?
+    put(&mut msg, sha)?
+    put(&mut msg, ") is not in the cache and HTTP download is unavailable in this compiler build")?
+    report_k0207(
+        ds,
+        &msg,
+        span,
+        "not in the cache",
+        "run `charmi build` with a native compiler first to populate the fetch cache",
+    )
+}
+
+fn report_fetch_failed(
+    ds: &mut Diagnostics,
+    name: []u8,
+    url: []u8,
+    why: []u8,
+    span: ?Span,
+) Abort!bool {
+    defer var msg = List(u8).init(ds.alloc())
+    put(&mut msg, "cannot fetch `")?
+    put(&mut msg, name)?
+    put(&mut msg, "` from `")?
+    put(&mut msg, url)?
+    put(&mut msg, "`: ")?
+    put(&mut msg, why)?
+    report_k0207(
+        ds,
+        &msg,
+        span,
+        "fetch failed",
+        "check `url` in `[[build.fetch]]` or pass `--offline` if it is already cached",
+    )
+}
+
+fn report_mismatch(
+    ds: &mut Diagnostics,
+    name: []u8,
+    expected: []u8,
+    actual: []u8,
+    span: ?Span,
+) Abort!bool {
+    defer var msg = List(u8).init(ds.alloc())
+    put(&mut msg, "sha256 mismatch for `[[build.fetch]]` `")?
+    put(&mut msg, name)?
+    put(&mut msg, "`: expected ")?
+    put(&mut msg, expected)?
+    put(&mut msg, ", got ")?
+    put(&mut msg, actual)?
+    report_k0207(
+        ds,
+        &msg,
+        span,
+        "sha256 mismatch",
+        "check `sha256` and `url` in `[[build.fetch]]` in charmi.toml",
+    )
+}
+
+fn report_write_failed(ds: &mut Diagnostics, name: []u8, path: []u8, span: ?Span) Abort!bool {
+    defer var msg = List(u8).init(ds.alloc())
+    put(&mut msg, "cannot write fetched input `")?
+    put(&mut msg, name)?
+    put(&mut msg, "` to `")?
+    put(&mut msg, path)?
+    put(&mut msg, "`")?
+    report_k0207(
+        ds,
+        &msg,
+        span,
+        "cannot write cache entry",
+        "check that `$XDG_CACHE_HOME/charmi/fetch` is writable and has space",
+    )
+}
