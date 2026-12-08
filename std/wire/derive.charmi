@@ -14,8 +14,10 @@ import std.wire.field
 import std.wire.from_bits
 import std.wire.invalid_because
 import std.wire.is_int
+import std.wire.linked.current_tag
 import std.wire.linked.derived_value
 import std.wire.linked.derives
+import std.wire.linked.derives_nested
 import std.wire.linked.has_tag
 import std.wire.linked.holds_other
 import std.wire.linked.is_linked
@@ -25,7 +27,10 @@ import std.wire.linked.read_linked
 import std.wire.linked.size_plus
 import std.wire.linked.size_source
 import std.wire.linked.size_source_of
+import std.wire.linked.tag_from_i64
+import std.wire.linked.tag_root
 import std.wire.linked.tag_source
+import std.wire.linked.tag_tail
 import std.wire.linked.write_field
 import std.wire.linked.write_linked
 import std.wire.missing
@@ -65,6 +70,32 @@ pub(package) fn read_struct(
         Err(Error.OutOfMemory)
     } else {
         read_fields(proto, P, data, r, cx, path)
+    }
+}
+
+fn record_field_links(
+    comptime P: type,
+    comptime T: type,
+    comptime fname: []u8,
+    v: &T,
+    flags: &mut [P.fields.len]i64,
+    lens: &mut [P.fields.len]i64,
+    tags: &mut [P.fields.len]i64,
+) void {
+    comptime for g in P.fields {
+        comptime if flag_root(g.annotation(present_if)) == fname {
+            flags[comptime field_index(P, g.name) ?? 0] = flag_value_at(T, v, comptime flag_tail(
+                g.annotation(present_if),
+            ))
+        }
+        comptime if size_source(g.annotation(sized_by), g.annotation(counted_by)) == fname {
+            lens[comptime field_index(P, g.name) ?? 0] = flag_value(T, v)
+        }
+        comptime if tag_root(g.annotation(tagged_by)) == fname {
+            tags[comptime field_index(P, g.name) ?? 0] = flag_value_at(T, v, comptime tag_tail(
+                g.annotation(tagged_by),
+            ))
+        }
     }
 }
 
@@ -129,20 +160,7 @@ fn read_fields(
                 comptime field_path(path, f.name),
             )?
         }
-        // Each field that is `@wire.present_if` this one (or a field of it) learns its flag.
-        comptime for g in P.fields {
-            comptime if flag_root(g.annotation(present_if)) == f.name {
-                flags[comptime field_index(P, g.name)
-                    ?? 0] = flag_value_at(f.ty, &v, comptime flag_tail(g.annotation(present_if)))
-            }
-            // Each field sized, counted or tagged by this one learns its size, count or tag.
-            comptime if size_source(g.annotation(sized_by), g.annotation(counted_by)) == f.name {
-                lens[comptime field_index(P, g.name) ?? 0] = flag_value(f.ty, &v)
-            }
-            comptime if tag_source(g.annotation(tagged_by)) == f.name {
-                tags[comptime field_index(P, g.name) ?? 0] = flag_value(f.ty, &v)
-            }
-        }
+        record_field_links(P, f.ty, comptime f.name, &v, &mut flags, &mut lens, &mut tags)
         v
     }))
 }
@@ -188,36 +206,29 @@ fn write_fields(
                 comptime field_path(path, f.name),
             )?
         } else if derives(P, f.name) {
-            // A count or tag: from the field that depends on it, not from the struct.
-            let n = derived_value(P, f.ty, comptime f.name, p)
-            comptime for g in P.fields {
-                comptime if tag_source(g.annotation(tagged_by)) == f.name {
-                    if holds_other(g.ty, &@field(*p, g.name)) and has_tag(g.ty, n) {
-                        return Err(invalid_because(
-                            out.mark(),
-                            n,
-                            "an `@wire.otherwise` tag that another variant has: store that variant instead",
-                        ).under(comptime field_path(path, f.name)))
-                    }
-                }
-            }
-            let v = f.ty.try_from(n)
-                ?? return Err(
-                    out_of_range(
-                        comptime field_path(path, f.name),
-                        out.mark(),
-                        n,
-                        width(f.ty),
-                        signed_int(f.ty),
-                    ),
-                )
-            write_field(
+            write_derived_field(
                 proto,
+                P,
                 f.ty,
+                comptime f.name,
                 comptime f.annotation(field),
-                &v,
+                p,
                 out,
                 cx,
+                comptime field_path(path, f.name),
+            )?
+        } else if derives_nested(P, f.name) {
+            write_derived_nested(
+                proto,
+                P,
+                f.ty,
+                comptime f.name,
+                comptime f.annotation(field),
+                comptime versions(f.annotation(since), f.annotation(until)),
+                p,
+                out,
+                cx,
+                path,
                 comptime field_path(path, f.name),
             )?
         } else if is_linked(P, f.name) {
@@ -292,6 +303,104 @@ fn write_fields(
 
 // A struct field: a versioned `?T` is present (with no presence byte)
 // exactly in its version range.
+fn write_derived_field(
+    comptime proto: Protocol,
+    comptime P: type,
+    comptime T: type,
+    comptime name: []u8,
+    comptime a: ?field,
+    p: &P,
+    out: &mut Out,
+    cx: Ctx,
+    comptime at: []u8,
+) Error!void {
+    let n = derived_value(P, T, name, p)
+    comptime for g in P.fields {
+        comptime if tag_tail(g.annotation(tagged_by)).len == 0 and
+            tag_root(g.annotation(tagged_by)) == name {
+            if holds_other(g.ty, &@field(*p, g.name)) and has_tag(g.ty, n) {
+                return Err(
+                    invalid_because(
+                        out.mark(),
+                        n,
+                        "an `@wire.otherwise` tag that another variant has: store that variant instead",
+                    ).under(at),
+                )
+            }
+        }
+    }
+    let bits_w: u64 = comptime if bit_slot(P, name).is_some() {
+        (bit_slot(P, name) ?? NO_SLOT).width as u64
+    } else {
+        width(T)
+    }
+    let v = tag_from_i64(T, n)
+        ?? return Err(out_of_range(at, out.mark(), n, bits_w, comptime signed_int(T)))
+    comptime if bit_slot(P, name).is_some() {
+        write_bits(T, comptime bit_slot(P, name) ?? NO_SLOT, &v, out, at)
+    } else {
+        write_field(proto, T, a, &v, out, cx, at)
+    }
+}
+
+fn derived_nested_field(
+    comptime P: type,
+    comptime H: type,
+    comptime root: []u8,
+    comptime FT: type,
+    comptime fname: []u8,
+    p: &P,
+    out: &Out,
+    comptime at: []u8,
+) Error!FT {
+    comptime for g in P.fields {
+        comptime if tag_root(g.annotation(tagged_by)) == root and
+            tag_tail(g.annotation(tagged_by)) == fname {
+            let cur = flag_value(FT, &@field(@field(*p, root), fname))
+            let n = current_tag(g.ty, &@field(*p, g.name), cur)
+            if holds_other(g.ty, &@field(*p, g.name)) and has_tag(g.ty, n) {
+                return Err(
+                    invalid_because(
+                        out.mark(),
+                        n,
+                        "an `@wire.otherwise` tag that another variant has: store that variant instead",
+                    ).under(at),
+                )
+            }
+            let bits_w: u64 = comptime if bit_slot(H, fname).is_some() {
+                (bit_slot(H, fname) ?? NO_SLOT).width as u64
+            } else {
+                width(FT)
+            }
+            return Ok(
+                tag_from_i64(FT, n)
+                    ?? return Err(out_of_range(at, out.mark(), n, bits_w, comptime signed_int(FT))),
+            )
+        }
+    }
+    Ok(@field(@field(*p, root), fname))
+}
+
+fn write_derived_nested(
+    comptime proto: Protocol,
+    comptime P: type,
+    comptime H: type,
+    comptime root: []u8,
+    comptime a: ?field,
+    comptime ver: Versions,
+    p: &P,
+    out: &mut Out,
+    cx: Ctx,
+    comptime path: []u8,
+    comptime at: []u8,
+) Error!void {
+    let _ = path
+    let h = build(H, fn (comptime hf) {
+        derived_nested_field(P, H, root, hf.ty, hf.name, p, out, comptime field_path(at, hf.name))?
+    })
+    write_member(proto, H, a, ver, &h, out, cx, at)
+}
+
 fn read_member(
     comptime proto: Protocol,
     comptime T: type,
@@ -428,7 +537,7 @@ fn slot_shift(comptime s: BitSlot) u64 {
 }
 
 // The low `width` bits set.
-fn low_mask(comptime width: usize) u64 {
+pub(package) fn low_mask(comptime width: usize) u64 {
     comptime if width >= 64 { u64.MAX } else { (1u64 << (width as u64)) -% 1 }
 }
 
@@ -580,8 +689,10 @@ pub(package) fn member_type(comptime T: type, comptime name: []u8) type {
 fn flag_value_at(comptime T: type, x: &T, comptime tail: []u8) i64 {
     comptime if tail.len == 0 {
         flag_value(T, x)
-    } else {
+    } else if T.kind_of == TypeKind.Struct and field_index(T, tail).is_some() {
         flag_value(member_type(T, tail), &@field(*x, tail))
+    } else {
+        0
     }
 }
 

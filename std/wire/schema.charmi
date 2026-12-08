@@ -25,6 +25,7 @@ import std.wire.derive.flag_name
 import std.wire.derive.flag_type
 import std.wire.derive.holder_type
 import std.wire.derive.is_flag_type
+import std.wire.derive.low_mask
 import std.wire.derive.member_type
 import std.wire.derive.root_of
 import std.wire.derive.tail_of
@@ -33,10 +34,13 @@ import std.wire.is_float
 import std.wire.is_int
 import std.wire.is_linked
 import std.wire.linked.is_other
+import std.wire.linked.tag_from_i64
 import std.wire.linked.variant_tag
 import std.wire.otherwise
 import std.wire.packet
 import std.wire.present_if
+import std.wire.sign_extend
+import std.wire.signed_int
 import std.wire.since
 import std.wire.size_source
 import std.wire.sized_by
@@ -853,8 +857,8 @@ fn link_problem(
         }
     }
     comptime if tag_source(t).len > 0 {
-        comptime if source_problem(P, name, tag_source(t), path).len > 0 {
-            return source_problem(P, name, tag_source(t), path)
+        comptime if tag_source_problem(P, name, tag_source(t), path).len > 0 {
+            return tag_source_problem(P, name, tag_source(t), path)
         }
     }
     comptime if s.is_some() and is_var(kind(annotation.of_field(P, size_source(s, c), field))) {
@@ -927,6 +931,56 @@ fn shared_source(comptime P: type, comptime src: []u8) bool {
     false
 }
 
+// The bit slot of the tag source `src` in `P` (directly or in an earlier struct field), or None.
+fn tag_bit_slot(comptime P: type, comptime src: []u8) ?BitSlot {
+    comptime if tail_of(src).len > 0 {
+        bit_slot(holder_type(P, src), tail_of(src))
+    } else {
+        bit_slot(P, src)
+    }
+}
+
+// Whether tag value `n` fits in a field of type `T` and optional bit slot `slot`.
+fn tag_fits_slot(comptime T: type, comptime slot: ?BitSlot, comptime n: i64) bool {
+    comptime if tag_from_i64(T, n).is_none() { return false }
+    comptime if slot.is_some() {
+        const s = slot ?? NO_SLOT
+        let signed_fits = sign_extend(n, s.width as u64) == n
+        let unsigned_fits = n >= 0 and (n.bit_cast(u64) & low_mask(s.width)) == n.bit_cast(u64)
+        comptime if signed_int(T) {
+            signed_fits
+        } else if T.kind_of == TypeKind.Enum {
+            unsigned_fits or signed_fits
+        } else {
+            unsigned_fits
+        }
+    } else {
+        true
+    }
+}
+
+fn tag_fit_problem(
+    comptime E: type,
+    comptime P: type,
+    comptime src: []u8,
+    comptime vname: []u8,
+    comptime n: i64,
+) []u8 {
+    comptime if tag_fits_slot(flag_type(P, src), tag_bit_slot(P, src), n) { return "" }
+    comptime if tag_bit_slot(P, src).is_some() {
+        const s = tag_bit_slot(P, src) ?? NO_SLOT
+        text.fmt(
+            "`{}.{}` is `@wire.when({})`, which does not fit `{}`, a {}-bit `{}`: use a tag in its range, or widen `@wire.bits({})`",
+            (short_name(E), vname, n, src, s.width, flag_type(P, src), s.width),
+        )
+    } else {
+        text.fmt(
+            "`{}.{}` is `@wire.when({})`, which does not fit `{}`, a `{}`: use a tag in its range, or widen the field",
+            (short_name(E), vname, n, src, flag_type(P, src)),
+        )
+    }
+}
+
 // What is wrong with the `@wire.when` values of the tagged enum `E` read from `src` of `P`, or "".
 fn tag_clash(comptime E: type, comptime P: type, comptime src: []u8) []u8 {
     comptime for v in E.variants {
@@ -938,11 +992,8 @@ fn tag_clash(comptime E: type, comptime P: type, comptime src: []u8) []u8 {
     }
     comptime for v in E.variants {
         comptime if not is_other(E, v.name) and variant_tag(E, v.name).is_some() {
-            comptime if member_type(P, src).try_from(variant_tag(E, v.name) ?? 0).is_none() {
-                return text.fmt(
-                    "`{}.{}` is `@wire.when({})`, which does not fit `{}`, a `{}`: use a tag in its range, or widen the field",
-                    (short_name(E), v.name, variant_tag(E, v.name) ?? 0, src, member_type(P, src)),
-                )
+            comptime if tag_fit_problem(E, P, src, v.name, variant_tag(E, v.name) ?? 0).len > 0 {
+                return tag_fit_problem(E, P, src, v.name, variant_tag(E, v.name) ?? 0)
             }
             comptime for w in E.variants {
                 comptime if w.name != v.name and
@@ -955,6 +1006,73 @@ fn tag_clash(comptime E: type, comptime P: type, comptime src: []u8) []u8 {
                 }
             }
         }
+    }
+    ""
+}
+
+// Some field of `P` is already sized, counted or tagged by `src`.
+fn source_used_in(comptime P: type, comptime src: []u8) bool {
+    comptime for g in P.fields {
+        comptime if size_source(g.annotation(sized_by), g.annotation(counted_by)) == src or
+            tag_source(g.annotation(tagged_by)) == src {
+            return true
+        }
+    }
+    false
+}
+
+// Why `src` cannot hold the tag of `@wire.tagged_by` field `name` of `P`, or "".
+fn tag_source_problem(
+    comptime P: type,
+    comptime name: []u8,
+    comptime src: []u8,
+    comptime path: []u8,
+) []u8 {
+    comptime if field_index(P, root_of(src)).is_none() {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, but `{}` has no field `{}` (a tag is an earlier field of the same struct, or `\"outer.tag\"`: a field of an earlier struct field)",
+            (field_path(path, name), src, short_name(P), root_of(src)),
+        )
+    }
+    comptime if (field_index(P, root_of(src)) ?? 0) >= (field_index(P, name) ?? 0) {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, which is not an earlier field: decode reads the tag first",
+            (field_path(path, name), src),
+        )
+    }
+    comptime if tail_of(src).len > 0 {
+        comptime if holder_type(P, src).kind_of != TypeKind.Struct or
+            has_codec(holder_type(P, src)) or
+            field_index(holder_type(P, src), tail_of(src)).is_none() {
+            return text.fmt(
+                "std.wire: `{}` is `@wire.tagged_by(\"{}\")`, but `{}` is a `{}`, not a message struct with a field `{}`",
+                (field_path(path, name), src, root_of(src), holder_type(P, src), tail_of(src)),
+            )
+        }
+        comptime if holder_type(P, src).linear {
+            return text.fmt(
+                "std.wire: `{}` is `@wire.tagged_by(\"{}\")`, but `{}` is a linear `{}`: keep the header struct free, or move the tag to a direct field",
+                (field_path(path, name), src, root_of(src), holder_type(P, src)),
+            )
+        }
+        comptime if source_used_in(holder_type(P, src), tail_of(src)) {
+            return text.fmt(
+                "std.wire: more than one field is sized, counted or tagged by `{}`, which can hold only one value: give each its own earlier field",
+                field_path(path, src),
+            )
+        }
+    }
+    comptime if not is_flag_type(flag_type(P, src)) {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, a `{}`; a tag is an integer, `bool` or plain enum",
+            (field_path(path, name), src, flag_type(P, src)),
+        )
+    }
+    comptime if shared_source(P, src) {
+        return text.fmt(
+            "std.wire: more than one field is sized, counted or tagged by `{}`, which can hold only one value: give each its own earlier field",
+            field_path(path, src),
+        )
     }
     ""
 }
@@ -992,7 +1110,7 @@ fn source_problem(
     }
     comptime if bit_slot(P, src).is_some() {
         return text.fmt(
-            "std.wire: `{}` names `{}`, a `@wire.bits` field; a size, count or tag in a bit field is not supported yet: read it with a custom codec",
+            "std.wire: `{}` names `{}`, a `@wire.bits` field; a size or count in a bit field is not supported yet: read it with a custom codec",
             (field_path(path, name), src),
         )
     }
