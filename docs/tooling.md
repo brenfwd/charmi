@@ -714,8 +714,8 @@ inputs = ["src/tuff/registry/data/vanilla/tags/block/**/*.json"]
 
 (A generator's `.charmi` imports never needed listing: the key has always covered the package's `.charmi` files.)
 
-**Fetched inputs: `[[build.fetch]]` (planned).**  Tuff downloads the 62 MB vanilla server jar with Java
-(`tools/regen-vanilla.sh`).  The plan:
+**Fetched inputs: `[[build.fetch]]` (landed).**  Tuff downloads the 62 MB vanilla server jar with Java
+(`tools/regen-vanilla.sh`).  With `[[build.fetch]]`:
 
 ```toml
 [[build.fetch]]
@@ -725,12 +725,12 @@ sha256 = "..."
 ```
 
 - Every compiling command downloads it once into the content-addressed cache
-  (`$XDG_CACHE_HOME/charmi/fetch/<sha256>`), checks the hash, and never uses the network for it again; a mismatch
-  is an error naming both hashes.  `--offline` and the language server never download: a missing entry is an
-  error naming the command that fetches it.
+  (`$XDG_CACHE_HOME/charmi/fetch/<sha256>`), checks the SHA-256 hash (`std.crypto.hash`), and never uses the
+  network for it again; a mismatch is an error (`K0207`) naming both hashes.  `--offline` and the language
+  server never download: a missing entry is an error naming the command that fetches it.
 - A generator reads it with `input.fetched("vanilla")`; `@embed_file(fetch = "vanilla")` embeds it.  The hash is
-  the key, so a cached build is deterministic and offline.
-- Downloads go through `curl`, as the remote build cache's do (`https` only, a size cap).
+  the key, so a cached build is deterministic and offline, and changing `sha256` re-runs the generator.
+- Downloads use `std.http.client` (`http://` and `https://`, capped by `CHARMI_FETCH_MAX` / `[workspace] fetch-limit`).
 
 **Large embeds (landed).**  `@embed_file` has no size cap (the bytes are streamed into the pool once and indexing
 does not copy them), so a generator can read the jar itself instead of a staged subset.

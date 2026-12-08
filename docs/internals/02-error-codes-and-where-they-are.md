@@ -175,6 +175,7 @@ listed there may be emitted. The **line** of the primary span is part of the tes
 | K0205 (build artifacts) | `sema/reflect_body.build_emit` (run-time position), `ct/eval/allocator.ev_build_emit` (a `comptime` block); messages in `build/artifacts.charmi` | a bad `std.build.emit` path: the path argument; a second, different artifact at one path: the second call, with a label "first emitted here" at the first (none when it is the same call: a loop round or another instance) (decision comptime-artifacts) |
 | K0006, K0007 (programs of a package) | `cli/programs.choose` (before the entry module of `build`, `run`, `check`) | several programs (`[[bin]]`, `src/bin/`) and no `--bin NAME` (K0006); `--bin NAME` names none (K0007); both list the programs, no span |
 | K0206 (build steps) | `build/steps` (`missing_tool`, `failed`, `no_output`), at the `@embed_dir` call or the `[[build.step]]` entry |
+| K0207 (remote fetch inputs) | `build/fetch_inputs` (`run_all`), at the `[[build.fetch]]` entry | missing from cache under `--offline`, HTTP download failed, or SHA-256 mismatch |
 
 Each linearity error names the value (``linear value `t` ...``) and carries a
 secondary label at the local's declaration (``created here``); L0101 and L0002
