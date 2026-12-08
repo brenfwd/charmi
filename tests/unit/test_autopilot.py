@@ -447,3 +447,19 @@ class PassTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SnapshotImportTests(unittest.TestCase):
+    def test_imports_from_git_archive_snapshot(self):
+        """The unit runs `python3 -I` on a `git archive` copy of tools/: every sibling import must resolve there."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as snap:
+            subprocess.run(f"git archive HEAD tools | tar -x -C {snap}", shell=True, cwd=ROOT, check=True)
+            script = os.path.join(snap, "tools", "coord", "autopilot.py")
+            r = subprocess.run([sys.executable, "-I", script, "status", "--help"], capture_output=True, text=True,
+                               cwd=snap)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_unit_logs_a_crash(self):
+        unit = open(os.path.join(ROOT, "tools", "coord", "systemd", "charmi-autopilot.service")).read()
+        self.assertIn("AUTOPILOT CRASH", unit)
