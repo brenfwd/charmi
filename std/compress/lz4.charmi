@@ -27,6 +27,7 @@ import std.testing
 
 const AllocError = mem.AllocError
 
+/// Why an LZ4 call failed.
 pub const Lz4Error = enum {
     /// The data is not a valid block or frame (or the size given for a block is wrong).
     Corrupt,
@@ -47,6 +48,7 @@ const HC_MAX_LEVEL: u8 = 12
 /// The most bytes `compress_block` can append for `n` input bytes; None when LZ4 cannot take `n`.
 pub fn compress_bound(n: usize) ?usize {
     let m = i32.try_from(n) ?? return None
+    // SAFETY: `m` is a valid i32; LZ4_compressBound reads no memory.
     let b = unsafe { raw.LZ4_compressBound(m) }
     if b <= 0 { return None }
     usize.try_from(b)
@@ -64,11 +66,13 @@ pub fn compress_block_hc(data: []u8, level: u8, out: &mut List(u8)) Lz4Error!voi
 
 fn compress_with(data: []u8, level: u8, out: &mut List(u8)) Lz4Error!void {
     let n = i32.try_from(data.len) ?? return Err(Lz4Error.TooLarge)
+    // SAFETY: `n` is a valid i32; LZ4_compressBound reads no memory.
     let room = unsafe { raw.LZ4_compressBound(n) }
     let bound = usize.try_from(room) ?? return Err(Lz4Error.TooLarge)
     if room <= 0 { return Err(Lz4Error.TooLarge) }
     let start = out.len()
     out.resize(start +% bound, 0)?
+    // SAFETY: `out` was resized to `start + bound` bytes, and `room` is that bound, so the encoder writes inside `out`.
     let written = unsafe { block_encode(data, out.as_mut_slice(), start, n, room, level) }
     if written <= 0 {
         out.truncate(start)
@@ -79,6 +83,7 @@ fn compress_with(data: []u8, level: u8, out: &mut List(u8)) Lz4Error!void {
 }
 
 // Encodes `data` into `dst` from `at`; the C result (0 on failure).
+// SAFETY: callers pass `dst` with at least `room` bytes from `at`; `data` is read for `n` bytes.
 unsafe fn block_encode(
     @noescape data: []u8,
     dst: []mut u8,
@@ -102,6 +107,7 @@ pub fn decompress_block(block: []u8, size: usize, out: &mut List(u8)) Lz4Error!v
     let n = i32.try_from(block.len) ?? return Err(Lz4Error.TooLarge)
     let start = out.len()
     out.resize(start +% size, 0)?
+    // SAFETY: `out` was resized to `start + size`, and `cap` is `size`, so the decoder writes inside `out`.
     let got = unsafe { block_decode(block, out.as_mut_slice(), start, n, cap) }
     if got != cap {
         out.truncate(start)
@@ -110,6 +116,7 @@ pub fn decompress_block(block: []u8, size: usize, out: &mut List(u8)) Lz4Error!v
     Ok()
 }
 
+// SAFETY: callers pass `dst` with at least `cap` bytes from `at`; the decoder reads `n` bytes of `block`.
 unsafe fn block_decode(@noescape block: []u8, dst: []mut u8, at: usize, n: i32, cap: i32) i32 {
     raw.LZ4_decompress_safe(@bit_cast(*i8, block.ptr), @bit_cast(*mut i8, dst.ptr.add(at)), n, cap)
 }
@@ -157,13 +164,17 @@ pub fn compress_frame(data: []u8, level: u8, out: &mut List(u8)) Lz4Error!void {
         favorDecSpeed: 0,
         reserved: [0u32] ** 3,
     }
+    // SAFETY: `prefs` is a live, fully initialized struct; the call reads no other memory.
     let bound = unsafe { raw.LZ4F_compressFrameBound(data.len, &prefs as *raw.LZ4F_preferences_t) }
+    // SAFETY: LZ4F_isError only inspects the integer result.
     if unsafe { raw.LZ4F_isError(bound) } != 0 { return Err(Lz4Error.TooLarge) }
     let start = out.len()
     out.resize(start +% bound, 0)?
+    // SAFETY: `out` was resized to `start + bound`, and `bound` is the capacity given to the encoder.
     let written = unsafe {
         frame_encode(data, out.as_mut_slice(), start, bound, &prefs as *raw.LZ4F_preferences_t)
     }
+    // SAFETY: LZ4F_isError only inspects the integer result.
     if unsafe { raw.LZ4F_isError(written) } != 0 {
         out.truncate(start)
         return Err(Lz4Error.Corrupt)
@@ -172,6 +183,7 @@ pub fn compress_frame(data: []u8, level: u8, out: &mut List(u8)) Lz4Error!void {
     Ok()
 }
 
+// SAFETY: callers pass `dst` with at least `room` bytes from `at`; `data` is read for `data.len` bytes.
 unsafe fn frame_encode(
     @noescape data: []u8,
     dst: []mut u8,
@@ -186,16 +198,19 @@ unsafe fn frame_encode(
 /// bytes: more is `TooLarge`.  A cut-off frame is `EndOfInput`.
 pub fn decompress_frame(src: []u8, limit: usize, out: &mut List(u8)) Lz4Error!void {
     var ctx: ?*mut raw.LZ4F_dctx = None
+    // SAFETY: `ctx` is a live out-pointer; on success it holds a context freed below.
     let made = unsafe {
         raw.LZ4F_createDecompressionContext(
             &mut ctx as *mut ?*mut raw.LZ4F_dctx,
             raw.LZ4F_VERSION as u32,
         )
     }
+    // SAFETY: LZ4F_isError only inspects the integer result.
     if unsafe { raw.LZ4F_isError(made) } != 0 { return Err(Lz4Error.OutOfMemory) }
     let c = ctx ?? return Err(Lz4Error.OutOfMemory)
     let start = out.len()
     let r = frames(c, src, limit, out)
+    // SAFETY: `c` came from a successful createDecompressionContext and is freed exactly once.
     unsafe { raw.LZ4F_freeDecompressionContext(c) }
     if r is Err(e) {
         out.truncate(start)
@@ -216,6 +231,7 @@ fn frames(ctx: *mut raw.LZ4F_dctx, src: []u8, limit: usize, out: &mut List(u8)) 
         let room = (limit -% total).saturating_add(1).min(FRAME_CHUNK)
         let at = out.len()
         out.resize(at +% room, 0)?
+        // SAFETY: `out` has `room` writable bytes from `at`; `ctx` is the live context.
         let step = unsafe { frame_step(ctx, out.as_mut_slice(), at, room, src, used) }
         out.truncate(at +% step.produced)
         if step.hint_error { return Err(Lz4Error.Corrupt) }
@@ -240,6 +256,7 @@ const FrameStep = struct {
     hint_error: bool,
 }
 
+// SAFETY: callers pass `dst` with `room` bytes from `at`; `src` is read from `used` for at most `src.len - used` bytes.
 unsafe fn frame_step(
     ctx: *mut raw.LZ4F_dctx,
     dst: []mut u8,
