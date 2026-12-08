@@ -398,12 +398,16 @@ class GrowFrontEndTests(unittest.TestCase):
                  "--stack-report", "-o", out],
                 capture_output=True, text=True, cwd=ROOT,
             )
-            self.assertEqual(r.returncode, 0, r.stderr)
+            # P0202 accepts the segment cut (no P0202, `--stack-report` shows grow rows),
+            # while codegen refuses to emit an executable until the runtime slice lands.
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertNotIn("error[P0202]", r.stderr)
+            self.assertIn("error[F0204]", r.stderr)
+            self.assertIn("not yet implemented on this target", r.stderr)
             self.assertIn("  grow `down`:", r.stderr)
             self.assertIn("  grow `bounded`:", r.stderr)
             self.assertIn("-> grow ", r.stderr)
-            run = subprocess.run([out], capture_output=True, text=True, timeout=30)
-            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertFalse(os.path.exists(out))
 
     def test_p0202_rejects_grow_segment_over_max_grow_stack(self):
         # A single segment whose frame + reserves exceeds `--max-grow-stack`
