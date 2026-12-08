@@ -128,29 +128,60 @@ fn wrong_pool() never {
 /// arena with u32 ids).  Its allocator is the compile's `heap.Arena`.
 pub const Pool = linear struct {
     pub alloc: Allocator,
-    /// The bytes; std.toml parses straight into them.
+    /// The bytes after `base`; std.toml parses straight into them.
     pub bytes: List(u8),
+    /// Another pool's bytes this one reads in place (`Diagnostics.reading_copy`: a worker's sink shares the
+    /// sources, which hold every embedded file, instead of copying them); its texts are those starting below
+    /// `base_len`.  Empty in a pool of its own.  The other pool is not written while this one lives.  An address
+    /// and length, not a slice field: a slice would make every `Diagnostics` a borrowing value.
+    base_addr: usize,
+    base_len: usize,
     /// `POOL_TAG` in every text of a tagged pool (the types pool), 0 in
     /// the others: a text read from the wrong pool stops the compiler
     /// (8zb item 4).
     tag: u32,
 
     pub fn init(alloc: Allocator) Pool {
-        Pool { alloc: alloc, bytes: List(u8).init(alloc), tag: 0 }
+        Pool { alloc: alloc, bytes: List(u8).init(alloc), base_addr: 0, base_len: 0, tag: 0 }
     }
 
     /// A pool whose texts carry `POOL_TAG` (the types pool).
     pub fn init_tagged(alloc: Allocator) Pool {
-        Pool { alloc: alloc, bytes: List(u8).init(alloc), tag: POOL_TAG }
+        Pool { alloc: alloc, bytes: List(u8).init(alloc), base_addr: 0, base_len: 0, tag: POOL_TAG }
     }
 
     pub fn deinit(self: Self) void {
-        let Pool { alloc: _, bytes, tag: _ } = self
+        let Pool { alloc: _, bytes, base_addr: _, base_len: _, tag: _ } = self
         bytes.deinit()
     }
 
+    /// The bytes a reading copy of this pool shares (`base`), or None when this pool itself reads another's.
+    pub fn shareable(self: &Self) ?[]u8 {
+        if self.base_len != 0 { return None }
+        Some(self.bytes.as_slice())
+    }
+
+    /// Reads `shared` (another pool's `shareable` bytes) in place as its first texts; the pool must be empty.
+    pub fn share(self: &mut Self, shared: []u8) void {
+        if self.bytes.len() == 0 {
+            // SAFETY: an address only; `base` reads it while the other pool lives.
+            self.base_addr = unsafe { @bit_cast(usize, shared.ptr) }
+            self.base_len = shared.len
+        }
+    }
+
+    /// The shared bytes this pool reads in place ("" in a pool of its own).
+    fn base(self: &Self) []u8 {
+        if self.base_len == 0 { return "" }
+        // SAFETY: `share` took them from a live slice of another pool, which is not written while this one lives.
+        unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, self.base_addr), self.base_len) }
+    }
+
+    /// The number of bytes in the pool, `base` included.
+    fn size(self: &Self) usize { self.base_len + self.bytes.len() }
+
     /// Where the next pushed byte goes (`since(m)` is the text from there).
-    pub fn mark(self: &Self) u32 { u32.try_from(self.bytes.len()) ?? 0 }
+    pub fn mark(self: &Self) u32 { u32.try_from(self.size()) ?? 0 }
 
     /// The text from mark `m` to the end.
     pub fn since(self: &Self, m: u32) Text {
@@ -162,12 +193,13 @@ pub const Pool = linear struct {
     /// Drops the bytes from mark `m` on (a text being built that is not
     /// wanted after all).
     pub fn reset(self: &mut Self, m: u32) void {
-        if (m as usize) < self.bytes.len() { self.bytes.truncate(m as usize) }
+        let at = m as usize
+        if at >= self.base_len and at < self.size() { self.bytes.truncate(at - self.base_len) }
     }
 
     /// Appends `s`; `Internal` when out of memory or past 4 GiB of text.
     pub fn push(self: &mut Self, s: []u8) Abort!void {
-        if self.bytes.len() > 4294967295 or s.len > 4294967295 -% self.bytes.len() {
+        if self.size() > 4294967295 or s.len > 4294967295 -% self.size() {
             return Err(Abort.Internal)
         }
         match self.bytes.extend_from_slice(s) {
@@ -188,18 +220,24 @@ pub const Pool = linear struct {
 
     /// Appends a copy of text `t` of this pool.
     pub fn push_text(self: &mut Self, t: Text) Abort!void {
-        if self.bytes.len() > 4294967295 -% (t.len as usize) { return Err(Abort.Internal) }
+        if self.size() > 4294967295 -% (t.len as usize) { return Err(Abort.Internal) }
         self.check_tag(t)
         var i: usize = (t.start & ~POOL_TAG) as usize
         let end = i + (t.len as usize)
         while i < end {
-            let b = *self.bytes.get(i)?
+            let b = self.byte_at(i) ?? return Err(Abort.Internal)
             if self.bytes.push(b) is Err(_) {
                 return Err(Abort.Internal)
             }
             i += 1
         }
         Ok()
+    }
+
+    /// The byte at offset `i` (of `base`, then of `bytes`).
+    fn byte_at(self: &Self, i: usize) ?u8 {
+        if i < self.base_len { return Some(*self.base().get(i)?) }
+        Some(*self.bytes.get(i - self.base_len)?)
     }
 
     /// Appends the decimal digits of `n`.
@@ -212,6 +250,17 @@ pub const Pool = linear struct {
     /// Parses TOML `text` into `doc`, its keys and strings becoming texts of
     /// this pool; the root table, or `Decode` with the message in `doc.err`.
     pub fn loads_toml(self: &mut Self, doc: &mut toml.Doc, text: []u8) toml.TomlError!u32 {
+        // std.toml's texts are offsets into `bytes`: a pool reading a shared `base` owns a copy of it first
+        if self.base_len != 0 {
+            var own = List(u8).init(self.alloc)
+            if own.extend_from_slice(self.base()) is Err(_) or
+                own.extend_from_slice(&self.bytes) is Err(_) {
+                own.deinit()
+                return Err(toml.TomlError.Decode)
+            }
+            mem.replace(&mut self.bytes, own).deinit()
+            self.base_len = 0
+        }
         toml.loads(doc, &mut self.bytes, text)
     }
 
@@ -219,7 +268,10 @@ pub const Pool = linear struct {
     pub fn get(self: &Self, t: Text) []u8 {
         self.check_tag(t)
         let a = (t.start & ~POOL_TAG) as usize
-        self.bytes.as_slice().slice(a, a + (t.len as usize)) ?? ""
+        let end = a + (t.len as usize)
+        if end <= self.base_len { return self.base().slice(a, end) ?? "" }
+        if a < self.base_len { return "" }  // no text spans both
+        self.bytes.as_slice().slice(a - self.base_len, end - self.base_len) ?? ""
     }
 
     fn check_tag(self: &Self, t: Text) void {
@@ -966,7 +1018,7 @@ pub const Diagnostics = linear struct {
         let ls_start = u32.try_from(self.line_starts.len())?
         self.add_line_start(0)?
         for i in 0..text.len {
-            let b = *self.pool.bytes.get((text.start +% i) as usize)?
+            let b = self.pool.byte_at((text.start +% i) as usize)?
             if b == 10 { self.add_line_start(i + 1)? }
         }
         let n = u32.try_from(self.line_starts.len())?
@@ -1551,7 +1603,13 @@ pub const Diagnostics = linear struct {
     }
 
     fn copy_sources(self: &mut Self, from: &Diagnostics) Abort!void {
-        self.pool.bytes.extend_from_slice(&from.pool.bytes)?
+        match from.pool.shareable() {
+            Some(shared) => self.pool.share(shared),  // read in place: `from` is not written meanwhile
+            None => {
+                self.pool.bytes.extend_from_slice(from.pool.base())?
+                self.pool.bytes.extend_from_slice(&from.pool.bytes)?
+            },
+        }
         self.files.extend_from_slice(&from.files)?
         self.line_starts.extend_from_slice(&from.line_starts)?
         self.links.extend_from_slice(&from.links)?
