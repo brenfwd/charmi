@@ -31,6 +31,7 @@ import checkers.borrow_fn.holds.carries_loans
 import checkers.borrow_fn.holds.deref_shape
 import checkers.borrow_fn.holds.holding_params_mask
 import checkers.borrow_fn.holds.reaches_raw
+import checkers.borrow_fn.holds.same_pointee_raw_cast
 import checkers.borrow_fn.holds.transfer_holds
 import checkers.borrow_fn.is_ext
 import checkers.borrow_fn.is_outside
@@ -339,19 +340,26 @@ pub fn note_stored_except(
     if not k.summarizing { return Ok() }
     // A reborrow through a parameter (`bump(s, x)` lends `*x`) enters through it too.
     var sources = mask_of(k, c, stored)?
+    var own_sources = own_mask_of(k, c, stored)?
     for lid in stored {
         let l = loan(k, lid)?
         if not l.external() and c.has_deref(l.place) {
-            sources |= param_mask_of_local(k, c, l.place.local)
+            let pm = param_mask_of_local(k, c, l.place.local)
+            sources |= pm
+            own_sources |= pm
         }
     }
     sources &= ~skip
+    own_sources &= ~skip
     if sources == 0 { return Ok() }
     let targets = target_params(k, c, ts, h, base)? & ~skip
     for j in 0..SUMMARY_PARAMS {
         if targets & param_bit(j) != 0 {
             let row = store_row(j)
-            if row < k.into.len { k.into[row] |= sources & ~param_bit(j) }
+            if row < k.into.len {
+                k.into[row] |= sources & ~param_bit(j)
+                k.into_own |= own_sources & ~param_bit(j)
+            }
         }
     }
     Ok()
@@ -1344,18 +1352,6 @@ fn traced_or_plain(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
     Ok(carries_loans(k, ts, ty)? or not reaches_raw(k, ts, ty)?)
 }
 
-/// `x` casts a raw pointer into another raw pointer of the same pointee
-/// (`*mut T -> ?*mut T`, `*mut T -> *const T`) whose loans `rvalue_loans`
-/// keeps tracking.
-fn tracked_raw_cast(k: &mut Fc, c: &Cir, ts: &mut Types, x: cir.Cast) Abort!bool {
-    if not carries_loans(k, ts, x.to_ty)? { return Ok(false) }
-    let fty = otype(k, c, ts, x.operand)?
-    match (ts.kind(fty), ts.kind(x.to_ty)) {
-        (Ty.RawPtr(from), Ty.RawPtr(to)) => Ok(from.pointee == to.pointee),
-        _ => Ok(false),
-    }
-}
-
 /// `untrack_operand` for every value `rv` reads.
 pub fn escape_untracked(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rvalue) Abort!void {
     match *rv {
@@ -1366,7 +1362,8 @@ pub fn escape_untracked(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rval
         },
         Rvalue.UnOp(u) => untrack_operand(k, c, ts, h, u.operand, false),
         Rvalue.Cast(x) => {
-            let tracked = contains_ref(ts, x.to_ty)? or tracked_raw_cast(k, c, ts, x)?
+            let tracked = contains_ref(ts, x.to_ty)? or
+                same_pointee_raw_cast(k, c, ts, x.operand, x.to_ty)?
             untrack_operand(k, c, ts, h, x.operand, not tracked)
         },
         Rvalue.BitCast(x) => untrack_operand(k, c, ts, h, x.operand, true),
@@ -1827,8 +1824,7 @@ pub fn summarize_in(
     let untracked_ret = mask_of(k, c, k.untracked_ret.as_slice())?
     // `@escapes` reserves the right to keep the argument.
     let reserved = k.f.escapes
-    var stored_own = outside_own | untracked | reserved
-    for row in k.into { stored_own |= row }
+    let stored_own = outside_own | k.into_own | untracked | reserved
     escapes = escapes | untracked | untracked_held | reserved
     var stored = escapes
     for row in behind { stored |= row }
@@ -1855,8 +1851,8 @@ pub fn summarize_in(
 /// The parameters `outs` holds outside the function: in SINK (the first
 /// result) and behind each reference parameter (added to `behind`); the second
 /// result: those whose own memory is held there.  `forged`: a made-up
-/// reference is stored, or a moved-out value in SINK.  `moved_from`: the
-/// parameters moved-out values came from (`moved_sources`).
+/// reference is stored.  `moved_from`: the parameters moved-out values came
+/// from (`moved_sources`).
 fn outside_rows(
     k: &Fc,
     c: &Cir,
@@ -1866,9 +1862,12 @@ fn outside_rows(
     forged: &mut bool,
     behind: &mut [STORE_TARGETS]u64,
 ) Abort!(u64, u64) {
-    let sunk = outside_params(k, c, outs, SINK_HOLDER, hl)?
+    var sunk = outside_params(k, c, outs, SINK_HOLDER, hl)?
     let (sunk_made_up, sunk_moved) = stored_pseudo(k, hl.as_slice())
-    if sunk_made_up or sunk_moved { *forged = true }
+    if sunk_made_up { *forged = true }
+    // A moved-out value escaping to SINK holds at most what its sources' referents
+    // held (`moved_contents`), never their own memory (`own`).
+    if sunk_moved { sunk |= moved_from }
     var own = own_mask_of(k, c, hl.as_slice())?
     for row in 0..STORE_TARGETS {
         behind[row] |= outside_params(k, c, outs, behind_holder(row), hl)?
@@ -1922,6 +1921,50 @@ fn ext_params_mask(k: &Fc, c: &Cir) u64 {
     m
 }
 
+/// `ty` is a reference, or a struct / enum whose every loan-carrying field or
+/// variant payload is a reference (`Consumer(T)`, `Sender(T)`, `?&Channel(T)`):
+/// every loan a value of `ty` holds is a reference to its referent, never an
+/// owned allocator loan directly.
+fn is_ref_wrapper(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    if ts.is_ref(ty) { return Ok(true) }
+    match ts.kind(ty) {
+        Ty.Struct(_) => {
+            var any_ref = false
+            for i in 0..ts.field_count(ty) {
+                let fty = ts.field_ty(ty, i)
+                if not carries_loans(k, ts, fty)? { continue }
+                if not ts.is_ref(fty) { return Ok(false) }
+                any_ref = true
+            }
+            Ok(any_ref)
+        },
+        Ty.Enum(_) => {
+            var any_ref = false
+            for i in 0..ts.enum_variant_count(ty) {
+                let pty = ts.enum_payload(ty, i) ?? continue
+                if not carries_loans(k, ts, pty)? { continue }
+                if not ts.is_ref(pty) { return Ok(false) }
+                any_ref = true
+            }
+            Ok(any_ref)
+        },
+        _ => Ok(false),
+    }
+}
+
+/// The parameters that are references or ref-only wrappers (`is_ref_wrapper`).
+fn ref_wrapper_params_mask(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
+    var m: u64 = 0
+    var i: usize = 0
+    let f = k.f
+    for pid in c.params(&f) {
+        let pty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
+        if is_ref_wrapper(k, ts, pty)? { m |= param_bit(i) }
+        i +%= 1
+    }
+    Ok(m)
+}
+
 fn returned_pseudo(k: &mut Fc, c: &Cir, ts: &mut Types, hl: []LoanId) Abort!(bool, u64, u64) {
     var forged = false
     if k.forged_loan is Some(fl) and shas_loan(hl, fl) { forged = true }
@@ -1931,7 +1974,7 @@ fn returned_pseudo(k: &mut Fc, c: &Cir, ts: &mut Types, hl: []LoanId) Abort!(boo
     var moved: u64 = 0
     var moved_vals: u64 = 0
     if moved_loan(k) is Some(ml) and shas_loan(hl, ml) {
-        let refs = reference_params_mask(k, c, ts, false)?
+        let refs = ref_wrapper_params_mask(k, c, ts)?
         let from_forged = if k.forged_loan is Some(fl) {
             shas_loan(k.moved_from.as_slice(), fl)
         } else {

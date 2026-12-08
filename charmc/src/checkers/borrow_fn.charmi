@@ -25,7 +25,9 @@ import checkers.borrow_fn.escape.may_hold
 import checkers.borrow_fn.escape.points_behind_params
 import checkers.borrow_fn.holds.carries_loans
 import checkers.borrow_fn.holds.deref_shape
+import checkers.borrow_fn.holds.holds_allocator_object
 import checkers.borrow_fn.holds.pointees
+import checkers.borrow_fn.holds.points_only_sealed
 import checkers.borrow_fn.holds.reaches_raw
 import checkers.borrow_fn.holds.transfer_holds
 import checkers.borrow_fn.holds.value_loans
@@ -615,12 +617,14 @@ pub const Fc = linear struct {
     pub mut const_ptrs: List(u32),
     /// Summary mode: `Summary.into` as the dataflow found it so far.
     pub mut into: [STORE_TARGETS]u64,
+    /// Summary mode: parameters whose own borrow (not only contents) entered `into`.
+    pub mut into_own: u64 = 0,
     /// Summary mode: the parameters passed on to a callee's `Summary.moves`.
-    pub mut moves: u64,
+    pub mut moves: u64 = 0,
     /// Summary mode: `Summary.cells` so far; `cells_possible`: a parameter
     /// reaches a counted handle (else `cells` stays 0 and calls are not looked at).
-    pub mut cells: u64,
-    pub mut cells_possible: bool,
+    pub mut cells: u64 = 0,
+    pub mut cells_possible: bool = false,
     /// Loans summarised calls kept (`note_kept`).
     pub mut kept: List(Kept),
     pub mut loans: TypedArena(Loan, LoanId),
@@ -698,9 +702,6 @@ pub const Fc = linear struct {
             static_loan: None,
             const_ptrs: List(u32).init(alloc),
             into: NO_STORE_TARGETS,
-            moves: 0,
-            cells: 0,
-            cells_possible: false,
             kept: List(Kept).init(alloc),
             loans: TypedArena(Loan, LoanId).init(alloc),
             loan_at: Map((cir.BlockId, u32), LoanId).init(alloc),
@@ -758,6 +759,7 @@ pub const Fc = linear struct {
         self.static_loan = None
         self.const_ptrs.clear()
         self.into = NO_STORE_TARGETS
+        self.into_own = 0
         self.moves = 0
         self.cells = 0
         self.cells_possible = false
@@ -820,6 +822,7 @@ pub const Fc = linear struct {
             static_loan: _,
             const_ptrs,
             into: _,
+            into_own: _,
             moves: _,
             kept,
             loans,
@@ -1365,16 +1368,44 @@ fn deref_read_loans(
         for lid in hl { sadd_loan(&mut read, contents_loan(k, lid)?)? }
         return value_loans(k, c, ts, h, &read, res, &mut seen, out)
     }
-    if k.summarizing and
-        not borrow.reaches_owned_raw(ts, ty)? and
-        deref_shape(c, p).1 and
-        points_behind_params(k, c, ts, h, p.local)? {
-        // A shared reference, slice or view read out of a parameter's referent cannot point into
-        // that referent's own memory even when its target holds a raw pointer (`level.env` -> `&Env`).
-        for lid in hl { sadd_loan(out, contents_loan(k, lid)?)? }
-        return Ok()
+    if k.summarizing and deref_shape(c, p).1 {
+        let shared_ref = not borrow.reaches_owned_raw(ts, ty)? and
+            points_behind_params(k, c, ts, h, p.local)?
+        if shared_ref or sealed_param_deref_read(k, c, ts, ty, hl)? {
+            // Read out of a parameter's referent whose value cannot point into that
+            // referent's own memory (`level.env`, or a sealed-only owner read via
+            // `*pa` in `mem.swap` / `mem.replace`): only its contents come out.
+            for lid in hl { sadd_loan(out, contents_loan(k, lid)?)? }
+            return Ok()
+        }
     }
     sunion_loan(out, hl)
+}
+
+/// Summary mode: `hl` holds only external parameter loans (none pointing at an
+/// allocator object `ty`'s sealed views could borrow) and `ty` points only at
+/// sealed objects (e.g. `Deque(JoinHandle)`, `Buf(T)` in `mem.swap`/`replace`).
+fn sealed_param_deref_read(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ty: TypeId,
+    hl: []LoanId,
+) Abort!bool {
+    if not points_only_sealed(k, ts, ty)? { return Ok(false) }
+    let res = pointees(k, ts, ty)?
+    for lid in hl {
+        if not is_ext(k, lid) { return Ok(false) }
+        let l = loan(k, lid)?
+        if l.param == NONE { return Ok(false) }
+        let pty = local_of(k, c, cir.LocalId.try_from(l.param)?)?.ty
+        let target = match ts.kind(pty) {
+            Ty.Ref(r) => r.to,
+            _ => pty,
+        }
+        if holds_allocator_object(k, ts, res, target)? { return Ok(false) }
+    }
+    Ok(true)
 }
 
 // --- driver ----------------------------------------------------------------------------

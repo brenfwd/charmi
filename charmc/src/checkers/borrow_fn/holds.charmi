@@ -266,7 +266,12 @@ fn viewed_object_loans(
 
 /// One of `res` is the erased pointee of a sealed view and memory of type
 /// `pty` may hold such a pointee.
-fn holds_allocator_object(k: &mut Fc, ts: &mut Types, res: types.Elems, pty: TypeId) Abort!bool {
+pub fn holds_allocator_object(
+    k: &mut Fc,
+    ts: &mut Types,
+    res: types.Elems,
+    pty: TypeId,
+) Abort!bool {
     var i: u32 = 0
     while i < res.len {
         let pt = memo_ty(k, res, i)
@@ -298,7 +303,13 @@ pub fn rvalue_loans(
             Ok()
         },
         Rvalue.Cast(x) => {
-            if contains_ref(ts, x.to_ty)? or same_pointee_raw_cast(k, c, ts, x)? {
+            if contains_ref(ts, x.to_ty)? or same_pointee_raw_cast(k, c, ts, x.operand, x.to_ty)? {
+                return operand_loans(k, c, ts, h, x.operand, out)
+            }
+            Ok()
+        },
+        Rvalue.BitCast(x) => {
+            if same_pointee_raw_cast(k, c, ts, x.operand, x.to_ty)? {
                 return operand_loans(k, c, ts, h, x.operand, out)
             }
             Ok()
@@ -337,11 +348,21 @@ pub fn rvalue_loans(
     }
 }
 
-fn same_pointee_raw_cast(k: &mut Fc, c: &Cir, ts: &mut Types, x: cir.Cast) Abort!bool {
-    if not carries_loans(k, ts, x.to_ty)? { return Ok(false) }
-    let fty = otype(k, c, ts, x.operand)?
-    match (ts.kind(fty), ts.kind(x.to_ty)) {
+/// `x` casts a raw pointer or reference into a raw pointer of the same pointee
+/// (`*mut T -> ?*mut T`, `*mut T -> *T`, `&mut T -> *mut T`) whose loans
+/// `rvalue_loans` keeps tracking.
+pub fn same_pointee_raw_cast(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    operand: Operand,
+    to_ty: TypeId,
+) Abort!bool {
+    if not carries_loans(k, ts, to_ty)? { return Ok(false) }
+    let fty = otype(k, c, ts, operand)?
+    match (ts.kind(fty), ts.kind(to_ty)) {
         (Ty.RawPtr(from), Ty.RawPtr(to)) => Ok(from.pointee == to.pointee),
+        (Ty.Ref(from), Ty.RawPtr(to)) => Ok(from.to == to.pointee),
         _ => Ok(false),
     }
 }
@@ -502,7 +523,7 @@ fn exchange_moved(
     while ti < args.len {
         tbounds.push(targets.len())?
         if moved_arg(k, c, ts, args, moves, ti)? is Some(ap) {
-            own_targets(k, c, ts, &h, ap.0, ap.1, &mut targets)?
+            own_targets(k, c, ts, &h, ap.0, ap.1, true, &mut targets)?
         }
         ti +%= 1
     }
@@ -514,7 +535,7 @@ fn exchange_moved(
         bounds.push(pool.len())?
         let mine = arg_run(&targets, &tbounds, ai)
         one.clear()
-        moved_content(k, &h, mine, &mut one)?
+        moved_content(k, c, &h, mine, &mut one)?
         let own = target_params(k, c, ts, &h, mine)?
         if k.summarizing { k.moves |= own }
         for l in one.as_slice() {
@@ -569,6 +590,7 @@ fn own_targets(
     h: []u64,
     ap: Place,
     pointee: TypeId,
+    mut_only: bool,
     out: &mut List(LoanId),
 ) Abort!void {
     defer var all = List(LoanId).init(k.alloc)
@@ -576,6 +598,7 @@ fn own_targets(
     let start = out.len()
     for tl in all.as_slice() {
         let l = loan(k, tl)?
+        if mut_only and not l.mut_ { continue }
         let own = if not l.external() {
             ptype(k, c, ts, l.place)? == pointee
         } else if l.param != NONE {
@@ -623,15 +646,14 @@ fn moved_args(k: &mut Fc, c: &Cir, ts: &mut Types, args: []Operand, moves: u64) 
 /// What is behind a reference whose own borrows are `targets`: the loans the
 /// borrowed locals hold; a parameter's pseudo-loan stands for what is behind
 /// that parameter.
-fn moved_content(k: &mut Fc, h: []u64, targets: []LoanId, out: &mut List(LoanId)) Abort!void {
-    for tl in targets {
-        let l = loan(k, tl)?
-        if l.external() {
-            sadd_loan(out, tl)?
-        } else {
-            held(h, holder(l.place.local), out)?
-        }
-    }
+fn moved_content(
+    k: &mut Fc,
+    c: &Cir,
+    h: []u64,
+    targets: []LoanId,
+    out: &mut List(LoanId),
+) Abort!void {
+    for tl in targets { loan_contents(k, c, h, tl, out)? }
     Ok()
 }
 
@@ -933,7 +955,7 @@ fn call_result_loans(
         ai +%= 1
         if op_place(a).is_none() { continue }
         if moved and not returned {
-            moved_contents(k, c, ts, h, a, out)?
+            moved_contents(k, c, ts, h, a, res, unfiltered, out)?
             continue
         }
         if not returned { continue }
@@ -1168,7 +1190,7 @@ fn owner_hands_back(k: &mut Fc, c: &Cir, ts: &mut Types, call: &cir.Call, rty: T
 // pointers reach only sealed std structs (the anchors) or are a std
 // owner's own blocks.  Such a value cannot point into the memory it
 // was read from, only at allocator objects or anchors elsewhere.
-fn points_only_sealed(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+pub fn points_only_sealed(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
     if borrow.reaches_open_raw(ts, ty)? { return Ok(false) }
     Ok(not refs_unsealed(k, ts, ty)?)
 }
@@ -1383,20 +1405,24 @@ fn moved_contents(
     ts: &mut Types,
     h: []u64,
     a: Operand,
+    res: types.Elems,
+    unfiltered: bool,
     out: &mut List(LoanId),
 ) Abort!void {
     defer var todo = List(LoanId).init(k.alloc)
     referent_contents(k, c, ts, h, a, &mut todo)?
+    defer var cand = List(LoanId).init(k.alloc)
     var i: usize = 0
     while i < todo.len() {
         let lid = *(todo.get(i) ?? break)
         i +%= 1
         if i > MOVED_CONTENTS_MAX { return operand_loans(k, c, ts, h, a, out) }
         if is_ext(k, lid) and k.summarizing {
+            sadd_loan(&mut k.moved_from, lid)?
             if moved_loan(k) is Some(ml) { sadd_loan(out, ml)? }
             continue
         }
-        sadd_loan(out, lid)?
+        sadd_loan(&mut cand, lid)?
         let l = loan(k, lid)?
         if l.place.local == borrow.SINK_LOCAL { continue }
         defer var more = List(LoanId).init(k.alloc)
@@ -1405,7 +1431,9 @@ fn moved_contents(
             if not contains_loan(todo.as_slice(), m) { todo.push(m)? }
         }
     }
-    Ok()
+    if unfiltered { return sunion_loan(out, &cand) }
+    defer var seen = List(LoanId).init(k.alloc)
+    value_loans(k, c, ts, h, &cand, res, &mut seen, out)
 }
 
 fn contains_loan(xs: []LoanId, x: LoanId) bool {
@@ -1867,7 +1895,12 @@ fn arg_reaches_target(
         if pty == aty or ts.kind(pty) is Ty.RawPtr(_) { return Ok(true) }
         let w_param = writable_of(k, ts, pty, false)?
         if w_param.len == 0 {
-            return Ok(contains_mut_ref(ts, pty)? or reaches_raw(k, ts, pty)?)
+            if not (contains_mut_ref(ts, pty)? or reaches_raw(k, ts, pty)?) { return Ok(false) }
+            let target = match ts.kind(pty) {
+                Ty.Ref(p) => p.to,
+                _ => pty,
+            }
+            return point_into(k, ts, aty, target, true, true)
         }
         if ts.kind(aty) is Ty.RawPtr(_) { return Ok(true) }
         let w_arg = writable_of(k, ts, aty, false)?
@@ -1964,9 +1997,12 @@ fn keep_behind(
     outside: &mut List(Holder),
 ) Abort!void {
     targets.clear()
-    held(&h, holder(ap.local), targets)?
-    if k.summarizing and targets.len() == 0 { escape_loans(k, h, kept)? }
     let aty = ptype(k, c, ts, ap)?
+    match ts.kind(aty) {
+        Ty.Ref(p) => own_targets(k, c, ts, &h, ap, p.to, p.mut_, targets)?,
+        _ => held(&h, holder(ap.local), targets)?,
+    }
+    if k.summarizing and targets.len() == 0 { escape_loans(k, h, kept)? }
     for tl in targets.as_slice() {
         let tloan = loan(k, tl)?
         if tloan.external() {

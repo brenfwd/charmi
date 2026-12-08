@@ -1,0 +1,199 @@
+// Regression (borrow-precision-8, minimized from Tuff portals_tests.charmi:175):
+// `Channel(T).send` on a sealed channel hands back the caller's owned `T` without
+// borrowing the channel or its owning `Hub`, so storing the returned `T` back into
+// a `World` whose shared cell is also touched is not B0101 (even when `T` contains
+// interior-mutable state like `Mutex(List(u8))`).
+// Three summary-precision fixes make this clean:
+// 1. `Channel.enlist_locked` does not launder `self` into `Waiter.lock_at`/`list_at`
+//    for non-select waits (`select_enlist` sets them itself).
+// 2. `same_pointee_raw_cast` tracks `&mut T -> *mut T` casts and `Rvalue.BitCast`
+//    (used by `mem.replace` in `Deque.reserve` and `Channel.state`'s `@bit_cast`).
+// 3. `outside_rows` propagates `moved_from`'s contents (not `*forged`) when a
+//    moved-out value reaches `SINK_HOLDER`, with `moved_contents` recording `k.moved_from`
+//    and `returned_pseudo` preserving `result_moved` for ref-only wrappers (`Consumer`/`Sender`).
+// expect-output:
+// ok
+import std.collections.Deque
+import std.collections.List
+import std.heap
+import std.mem
+import std.sync
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.Shared
+
+const Item = linear struct {
+    id: u64,
+    data: List(u8),
+    lock: Mutex(List(u8)),
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Self { id: _, data, lock } = self
+        data.deinit()
+        lock.deinit()
+    }
+}
+
+const Hub = linear struct {
+    mail: Channel(Item),
+
+    pub fn send_item(self: &Self, it: Item) ?Item {
+        match self.mail.sender().send(it) {
+            Ok(_) => None,
+            Err((_, back)) => Some(back),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Self { mail } = self
+        mail.deinit()
+    }
+}
+
+const World = linear struct {
+    tag: &u32,
+    writer: sync.Tx(List(u8)),
+    writer_rx: sync.Rx(List(u8)),
+    things: List(Item),
+
+    pub fn store_item(self: &mut Self, it: Item) void {
+        if self.writer.try_send(List(u8).init(heap.page())) is Err((_, b)) { b.deinit() }
+        if self.things.try_push(it) is Err((_, back)) { back.deinit() }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Self { tag: _, writer, writer_rx, things } = self
+        writer.deinit()
+        writer_rx.deinit()
+        things.deinit()
+    }
+}
+
+fn departures(w: &mut World, hub: &Hub) void {
+    let it = w.things.pop() ?? return
+    if hub.send_item(it) is Some(kept) {
+        w.store_item(kept)
+    }
+}
+
+fn store_sinking(w: &mut World, @escapes it: Item) void { w.store_item(it) }
+
+fn departures_sinking(w: &mut World, hub: &Hub) void {
+    let it = w.things.pop() ?? return
+    if hub.send_item(it) is Some(kept) {
+        store_sinking(w, kept)
+    }
+}
+
+fn test_sealed_and_open() !bool {
+    let alloc = heap.page()
+    let k: u32 = 7
+    for sealed in [false, true] {
+        let ch = Channel(Item).init(alloc, 4)?
+        var hub = Hub { mail: ch }
+        defer hub.deinit()
+        let (wtx, wrx) = sync.channel(List(u8), alloc, 4)?
+        var w = World { tag: &k, writer: wtx, writer_rx: wrx, things: List(Item).init(alloc) }
+        defer w.deinit()
+        if w.things.try_push(Item {
+            id: 99,
+            data: List(u8).init(alloc),
+            lock: Mutex(List(u8)).init(List(u8).init(alloc)),
+        }) is Err((_, b)) {
+            b.deinit()
+            return Ok(false)
+        }
+        if sealed { hub.mail.seal() }
+        departures(&mut w, &hub)
+        if sealed {
+            let back = w.things.pop() ?? return Ok(false)
+            let got = back.id
+            back.deinit()
+            if got != 99 { return Ok(false) }
+        } else {
+            let sent = hub.mail.consumer().try_recv()
+            match sent {
+                Ok(it) => {
+                    let got = it.id
+                    it.deinit()
+                    if got != 99 { return Ok(false) }
+                },
+                Err(_) => return Ok(false),
+            }
+        }
+    }
+    let (wtx, wrx) = sync.channel(List(u8), alloc, 4)?
+    var w = World { tag: &k, writer: wtx, writer_rx: wrx, things: List(Item).init(alloc) }
+    defer w.deinit()
+    if w.things.try_push(Item {
+        id: 77,
+        data: List(u8).init(alloc),
+        lock: Mutex(List(u8)).init(List(u8).init(alloc)),
+    }) is Err((_, b)) {
+        b.deinit()
+        return Ok(false)
+    }
+    var short_hub = Hub { mail: Channel(Item).init(alloc, 4)? }
+    short_hub.mail.seal()
+    departures_sinking(&mut w, &short_hub)
+    short_hub.deinit()
+    let back = w.things.pop() ?? return Ok(false)
+    let ok = back.id == 77
+    back.deinit()
+    Ok(ok)
+}
+
+fn test_deque_growth_and_replace() !bool {
+    let alloc = heap.page()
+    var q = Deque(List(u8)).init(alloc)
+    defer q.deinit()
+    for i in 0..8 {
+        var xs = List(u8).init(alloc)
+        if xs.push(i.truncate(u8)) is Err(_) {
+            xs.deinit()
+            return Ok(false)
+        }
+        if q.try_push_back(xs) is Err((_, back)) {
+            back.deinit()
+            return Ok(false)
+        }
+    }
+    let ok = q.len() == 8
+    var a = List(u8).init(alloc)
+    let b = List(u8).init(alloc)
+    let old = mem.replace(&mut a, b)
+    a.deinit()
+    old.deinit()
+    Ok(ok)
+}
+
+fn recv_through_shared_channel(alloc: mem.Allocator) ?List(u8) {
+    let reply = Shared(Channel(List(u8))).init(alloc, Channel(List(u8)).unbounded(alloc)).ok()
+        ?? return None
+    defer reply.deinit()
+    var v = List(u8).init(alloc)
+    if v.push(42) is Err(_) {
+        v.deinit()
+        return None
+    }
+    if reply.get().sender().send(v) is Err((_, back)) {
+        back.deinit()
+        return None
+    }
+    reply.get().consumer().recv().ok()
+}
+
+pub fn main(env: &Env) void {
+    let ok1 = test_sealed_and_open().ok() ?? false
+    let ok2 = test_deque_growth_and_replace().ok() ?? false
+    let ok3 = match recv_through_shared_channel(heap.page()) {
+        Some(xs) => {
+            let good = xs.len() == 1
+            xs.deinit()
+            good
+        },
+        None => false,
+    }
+    if ok1 and ok2 and ok3 { env.println("ok") }
+}
