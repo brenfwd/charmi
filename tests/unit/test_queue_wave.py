@@ -278,7 +278,7 @@ class MergedPrecheckTest(QueueDirTest):
             self.write("x", "#!/bin/sh\nsleep 5\n", 0o755)
             self.git("commit", "-qam", "slow")
             slow = qr.rev(self.repo, "HEAD")
-            self.assertIn("timed out", qr.run_lane_tests(self.repo, slow, "tests.unit.test_a", self.tree))
+            self.assertIn("min cap", qr.run_lane_tests(self.repo, slow, "tests.unit.test_a", self.tree))
 
 
 class TtfcTest(QueueDirTest):

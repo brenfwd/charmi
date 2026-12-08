@@ -105,6 +105,7 @@ import lane_class
 import master_ci_plan
 import merge_drivers
 import merge_queue
+import precheck_slots
 import base_results
 import queue_policy as policy
 import seed_step
@@ -624,14 +625,21 @@ def cmd_add(args: argparse.Namespace) -> int:
     if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
         print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
     if "unittest" not in sys.modules:  # tests call the checks directly
-        checks = ((args.no_lint, "--no-lint", lambda: merged_precheck(top, tip)),
-                  (args.no_test, "--no-test", lambda: run_lane_tests(top, tip, args.tests or "")))
-        for skip, flag, check in checks:
-            red = "" if skip else check()
-            if red:
-                print(f"queue: {lane} ({tip[:8]}) merged onto {ORIGIN_TRUNK} {red}\n"
-                      f"queue: not queued; fix, push and add again ({flag} skips this check)", file=sys.stderr)
-                return 1
+        if not (args.no_lint and args.no_test):
+            with precheck_slots.acquire(precheck_dir(), lane, bool(args.priority), master_ci_plan.mem_available_gib,
+                                        note=lambda why: print(f"queue: {lane}: {why}", flush=True)) as slot:
+                tree = precheck_tree(slot.index)
+                checks = ((args.no_lint, "--no-lint", "preflight", lambda: merged_precheck(top, tip, tree)),
+                          (args.no_test, "--no-test", "tests", lambda: run_lane_tests(top, tip, args.tests or "", tree)))
+                for skip, flag, stage, check in checks:
+                    if skip:
+                        continue
+                    slot.stage(stage)
+                    red = check()
+                    if red:
+                        print(f"queue: {lane} ({tip[:8]}) merged onto {ORIGIN_TRUNK} {red}\n"
+                              f"queue: not queued; fix, push and add again ({flag} skips this check)", file=sys.stderr)
+                        return 1
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
     canary_note(top, lane, tip)
@@ -661,10 +669,22 @@ def cmd_add(args: argparse.Namespace) -> int:
     return 0
 
 
-PRECHECK_TREE = "~/.cache/charmi-tmp/queue-add-lint"  # the worktree `add` merges a lane in to check it
+PRECHECK_TREE = "~/.cache/charmi-tmp/queue-add-lint-{}"  # the worktree of precheck slot N, kept between adds (build caches)
 PRECHECK_TIMEOUT = 300  # seconds per precheck command (preflight and regen take seconds; a timeout is red)
-TEST_TIMEOUT = 3600  # seconds for the lane's own `./x test` at `add`
+TEST_TIMEOUT = 2700  # seconds for the lane's own `./x test` at `add` (the full test_wasm took 59 min under load, 2026-12-08)
 GENERATED_OUTPUTS = ("editors/vscode/test/grammar/spec", "charmc/src/backend/staticlink/recipes.charmi")
+
+
+def precheck_dir() -> str:
+    return os.path.join(queue_dir(), "prechecks")
+
+
+def precheck_tree(index: int) -> str:
+    return os.path.expanduser(PRECHECK_TREE.format(index))
+
+
+def timed_out(timeout: float) -> str:
+    return f"timed out after {timeout} s"
 
 
 def run_in(tree: str, argv: list[str], timeout: int) -> tuple[bool, str]:
@@ -672,7 +692,7 @@ def run_in(tree: str, argv: list[str], timeout: int) -> tuple[bool, str]:
     try:
         done = subprocess.run(argv, cwd=tree, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
-        return False, f"timed out after {timeout} s"
+        return False, timed_out(timeout)
     return done.returncode == 0, done.stdout + done.stderr
 
 
@@ -680,8 +700,9 @@ def merged_tree(top: str, tip: str, tree: str) -> str:
     """Make `tree` (a worktree kept for it) the trunk with `tip` merged in; "" when clean, else why not."""
     if not os.path.isdir(tree):
         os.makedirs(os.path.dirname(tree), exist_ok=True)
-        if git(top, "worktree", "add", "-q", "--detach", tree, ORIGIN_TRUNK).returncode != 0:
-            return "cannot be checked: the precheck worktree cannot be created"
+        with file_lock("add-worktree.lock"):  # git's own locks do not cover two `worktree add`s at once
+            if git(top, "worktree", "add", "-q", "--detach", tree, ORIGIN_TRUNK).returncode != 0:
+                return "cannot be checked: the precheck worktree cannot be created"
     git(tree, "reset", "-q", "--hard")
     git(tree, "clean", "-qfd")
     if git(tree, "checkout", "-q", "--detach", rev(top, ORIGIN_TRUNK)).returncode != 0:
@@ -695,44 +716,43 @@ def merged_tree(top: str, tip: str, tree: str) -> str:
     return ""
 
 
-def merged_precheck(top: str, tip: str, tree: str = "") -> str:
+def merged_precheck(top: str, tip: str, tree: str) -> str:
     """Why `tip` merged onto the trunk would be evicted by the wave: "" when green, else the refusal.  A source
     conflict, `./x preflight` (lint, ratchet, fmt --check of the changed files, scratch files, seed) or regen drift
     (VS Code snapshots, the recipe table).  Seconds (2026-12-07: two of eight lanes were evicted by a ratchet the wave
     found, 20-40 min each; the author sees it here)."""
-    tree = tree or os.path.expanduser(PRECHECK_TREE)
-    with file_lock("add-lint.lock"):
-        why = merged_tree(top, tip, tree)
-        if why:
-            return why
-        ok, out = run_in(tree, [os.path.join(tree, "x"), "preflight"], PRECHECK_TIMEOUT)
-        if not ok:
-            return (f"fails `./x preflight` (`./x ratchet --update`, `./x fmt`, split a long file):\n"
-                    f"{last_lines(out, 12)}")
-        ok, out = run_in(tree, ["sh", os.path.join(tree, "tools", "coord", "regen.sh"), "--no-commit"], PRECHECK_TIMEOUT)
-        drift = [line[3:] for line in git(tree, "status", "--porcelain", "--", *GENERATED_OUTPUTS).stdout.splitlines()]
-        if not ok or drift:
-            return ("has regen drift (`./x regen`, commit the generated files, push):\n"
-                    + (last_lines(out, 12) if not ok else "\n".join(drift[:12])))
+    why = merged_tree(top, tip, tree)
+    if why:
+        return why
+    ok, out = run_in(tree, [os.path.join(tree, "x"), "preflight"], PRECHECK_TIMEOUT)
+    if not ok:
+        return (f"fails `./x preflight` (`./x ratchet --update`, `./x fmt`, split a long file):\n"
+                f"{last_lines(out, 12)}")
+    ok, out = run_in(tree, ["sh", os.path.join(tree, "tools", "coord", "regen.sh"), "--no-commit"], PRECHECK_TIMEOUT)
+    drift = [line[3:] for line in git(tree, "status", "--porcelain", "--", *GENERATED_OUTPUTS).stdout.splitlines()]
+    if not ok or drift:
+        return ("has regen drift (`./x regen`, commit the generated files, push):\n"
+                + (last_lines(out, 12) if not ok else "\n".join(drift[:12])))
     return ""
 
 
-def run_lane_tests(top: str, tip: str, tests: str, tree: str = "") -> str:
+def run_lane_tests(top: str, tip: str, tests: str, tree: str) -> str:
     """The lane's own tests (`--tests`) on `tip` merged onto the trunk, before it queues: "" when they pass (a
     pass is recorded for the tip and the tests, so a second `add` of it does not run them again), else the failing
     output; a timeout is red.  The wave does not run them."""
     words = tests.split()
     if not words:
         return ""
-    tree = tree or os.path.expanduser(PRECHECK_TREE)
     mark = os.path.join(state("tested"), f"{tip}-{hashlib.sha1(tests.encode()).hexdigest()[:12]}")
     if os.path.exists(mark):
         return ""
-    with file_lock("add-lint.lock"):
-        why = merged_tree(top, tip, tree)
-        if why:
-            return why
-        ok, out = run_in(tree, [os.path.join(tree, "x"), "test", *words], TEST_TIMEOUT)
+    why = merged_tree(top, tip, tree)
+    if why:
+        return why
+    ok, out = run_in(tree, [os.path.join(tree, "x"), "test", *words], TEST_TIMEOUT)
+    if out == timed_out(TEST_TIMEOUT):
+        return (f"exceeded the {TEST_TIMEOUT // 60} min cap for its own tests (`./x test {tests}`): name fewer or narrower "
+                f"--tests (one file, `-k NAME`) and leave the rest to master-ci")
     if not ok:
         return f"fails its own tests (`./x test {tests}`):\n{last_lines(out, 20)}"
     with open(mark, "w", encoding="utf-8") as f:
@@ -788,6 +808,9 @@ def cmd_list(args: argparse.Namespace) -> int:
             with open(e.path, encoding="utf-8") as f:
                 reason = json.load(f).get("reason", "")
             print(f"needs-author: {e.lane} {reason} (held at {e.held_at[:9]}; pending again once origin/{e.lane} moves)")
+    checking = precheck_slots.describe(precheck_dir())
+    if checking:
+        print(f"prechecks: {checking}")
     red = trunk_red()
     if red:
         print(f"trunk red since {red['since']}, last at {red['trunk'][:9]} (waived, not blocking; the fix is a --priority lane): "
