@@ -1,6 +1,6 @@
 ## 5. No panics in safe code
 
-Safe code cannot panic or invoke undefined behavior. Every operation that could fail at runtime either returns a value describing the failure or requires a static proof, with one exception: plain `+`, `-`, `*` and negation that overflow stop the program with a deterministic trap (5.2; `@no_trap` turns the trap into a proof obligation). There is no unwinding; there is no `unwrap`, `assert`, or `panic` callable from safe code.
+Safe code cannot panic or invoke undefined behavior. Every operation that could fail at runtime either returns a value describing the failure or requires a static proof, with one exception: plain `+`, `-`, `*` and negation that overflow stop the program with a deterministic trap (5.2; `@no_trap` turns the trap into a proof obligation). There is no unwinding; there is no `unwrap`, `assert`, or `panic` callable from safe code: a path the program holds impossible ends the process explicitly with `std.process.fatal` (5.6).
 
 ### 5.1 Errors
 
@@ -67,7 +67,7 @@ All allocation goes through an explicit `Allocator` value (a free view of a `Raw
 
 ### 5.6 Unrecoverable conditions
 
-In safe code the only process-ending operation is `std.process.exit(code)` (returns `never`). `std.process.exit` runs no atexit handlers and flushes nothing (it is `_exit` / exit_group), so it is safe from any thread. Inside `unsafe`, `std.process.abort()` exists. Hardware faults, OOM-kill, and signals are outside the language's guarantees.
+In safe code the process-ending operations are `std.process.exit(code)` and `std.process.fatal(fmt, args..)` (both return `never`). `fatal` is for a path the program holds impossible: it writes `path:line:col: fatal: <message>` (the call's location, the message formatted as `std.str.fmt`) to standard error and exits with status 101, as an overflow trap does (5.2). Like `exit`, it runs no destructor, `defer` or atexit handler, so a linear value live at the call needs no consuming (4.3) and no cleanup observes it (decision safe-fatal). `std.process.exit` runs no atexit handlers and flushes nothing (it is `_exit` / exit_group), so it is safe from any thread. Inside `unsafe`, `std.process.abort()` exists. Hardware faults, OOM-kill, and signals are outside the language's guarantees.
 
 ### 5.7 Other UB sources ruled out
 
