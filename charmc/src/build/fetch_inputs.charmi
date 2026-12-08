@@ -6,9 +6,9 @@
 
 import build.buildcache
 import build.deps.fetch
+import build.driver.options.FetchOutcome
 import build.driver.options.Options
 import build.driver.path_ops
-import build.embed
 import build.project.FetchSpec
 import build.project.search.SearchPath
 import diagnostics
@@ -16,12 +16,12 @@ import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Span
 import diagnostics.oom
+import diagnostics.render
 import std.collections.List
-import std.crypto.hash
 import std.env.Env
 import std.mem
-import support.numfmt
 import support.paths.join_plain
+import support.sys
 
 pub const CODE: []u8 = "K0207"
 
@@ -35,7 +35,7 @@ pub fn run_all(env: &Env, opts: &Options, ds: &mut Diagnostics, sp: &mut SearchP
     defer var fdir = List(u8).init(ds.alloc())
     buildcache.ns_dir(env, "fetch", &mut fdir)?
     sp.fetch_cache_dir = ds.text(&fdir)?
-    let max_bytes = fetch_limit_bytes(env, sp)
+    let Some(max_bytes) = fetch_limit_bytes(env, ds, sp)? else { return Ok(false) }
     defer var mis = List(u32).init(ds.alloc())
     for k in sp.deps.as_slice() {
         let info = sp.pkg_info(k) ?? continue
@@ -54,16 +54,58 @@ pub fn run_all(env: &Env, opts: &Options, ds: &mut Diagnostics, sp: &mut SearchP
     Ok(true)
 }
 
-fn fetch_limit_bytes(env: &Env, sp: &SearchPath) usize {
-    let lim = match sp.the_manifest() {
-        Some(m) => match m.fetch_limit {
-            Some(mib) => if mib == 0 { 0u64 } else { mib *% 1024 *% 1024 },
-            None => fetch.fetch_max(env),
-        },
-        None => fetch.fetch_max(env),
+fn fetch_limit_bytes(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!?usize {
+    let ev = env.vars().get("CHARMI_FETCH_MAX") ?? ""
+    if ev.len > 0 {
+        let Some(mib) = fetch.parse_secs(ev) else {
+            defer var msg = List(u8).init(ds.alloc())
+            put(&mut msg, "invalid `CHARMI_FETCH_MAX` value `")?
+            put(&mut msg, ev)?
+            put(&mut msg, "` (expected a non-negative integer in MiB, 0 for no limit)")?
+            let _ = report_k0207(
+                ds,
+                &msg,
+                None,
+                "invalid fetch limit",
+                "set `CHARMI_FETCH_MAX` to a whole number of MiB (or 0 for unlimited)",
+            )?
+            return Ok(None)
+        }
+        return Ok(Some(mib_limit_usize(mib)))
     }
-    if lim == 0 { return 0x7fff_ffff }
-    usize.try_from(lim) ?? 0x7fff_ffff
+    if sp.the_manifest() is Some(m) {
+        if m.fetch_limit is Some(mib) { return Ok(Some(mib_limit_usize(mib))) }
+    }
+    if fetch.workspace_fetch_limit(env) is Some(mib) {
+        return Ok(Some(mib_limit_usize(mib)))
+    }
+    Ok(Some(mib_limit_usize(fetch.FETCH_MAX_DEFAULT_MIB)))
+}
+
+fn mib_limit_usize(mib: u64) usize {
+    if mib == 0 { return 0 }
+    let bytes = fetch.mib_to_bytes(mib)
+    usize.try_from(bytes) ?? usize.MAX
+}
+
+fn make_temp_path(fdir: []u8, expected: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    put(out, fdir)?
+    put(out, "/.")?
+    put(out, expected)?
+    put(out, ".tmp.")?
+    render.add_u64(out, u64.try_from(sys.pid()) ?? 0)
+}
+
+fn collect_allow_hosts(env: &Env, opts: &Options, out: &mut List(u8)) Abort!void {
+    out.clear()
+    if opts.allow_hosts.len > 0 { put(out, opts.allow_hosts)? }
+    let ev = env.vars().get("CHARMI_ALLOW_HOSTS") ?? ""
+    if ev.len > 0 {
+        if out.len() > 0 { oom(out.push(b','))? }
+        put(out, ev)?
+    }
+    Ok()
 }
 
 fn ensure_one(
@@ -100,20 +142,32 @@ fn ensure_one(
     let Some(do_fetch) = opts.http_fetch else {
         return report_unavailable(ds, &name, &expected, spec.span)
     }
-    defer var body = List(u8).init(ds.alloc())
-    defer var why = List(u8).init(ds.alloc())
-    if not do_fetch(env, &url, max_bytes, &mut body, &mut why)? {
-        return report_fetch_failed(ds, &name, &url, &why, spec.span)
-    }
-    defer var actual = List(u8).init(ds.alloc())
-    oom(numfmt.push_hex_bytes(&mut actual, hash.sha256(&body).as_bytes()))?
-    if not mem.eql(actual.as_slice(), expected.as_slice()) {
-        return report_mismatch(ds, &name, &expected, &actual, spec.span)
-    }
     if not make_dirs(env, fdir) {
         return report_write_failed(ds, &name, &path, spec.span)
     }
-    if embed.write_atomic(env, &path, &body).is_err() {
+    defer var tmp_path = List(u8).init(ds.alloc())
+    make_temp_path(fdir, &expected, &mut tmp_path)?
+    defer var allow_hosts = List(u8).init(ds.alloc())
+    collect_allow_hosts(env, opts, &mut allow_hosts)?
+    defer var actual = List(u8).init(ds.alloc())
+    defer var why = List(u8).init(ds.alloc())
+    match do_fetch(env, &url, &tmp_path, max_bytes, &allow_hosts, &mut actual, &mut why)? {
+        FetchOutcome.Blocked => {
+            let _ = env.fs().remove_file(&tmp_path)
+            return report_blocked(ds, &name, &url, &why, spec.span)
+        },
+        FetchOutcome.Failed => {
+            let _ = env.fs().remove_file(&tmp_path)
+            return report_fetch_failed(ds, &name, &url, &why, spec.span)
+        },
+        FetchOutcome.Ok => {},
+    }
+    if not mem.eql(actual.as_slice(), expected.as_slice()) {
+        let _ = env.fs().remove_file(&tmp_path)
+        return report_mismatch(ds, &name, &expected, &actual, spec.span)
+    }
+    if env.fs().rename(&tmp_path, &path).is_err() {
+        let _ = env.fs().remove_file(&tmp_path)
         return report_write_failed(ds, &name, &path, spec.span)
     }
     Ok(true)
@@ -174,6 +228,23 @@ fn report_unavailable(ds: &mut Diagnostics, name: []u8, sha: []u8, span: ?Span) 
         span,
         "not in the cache",
         "run `charmi build` with a native compiler first to populate the fetch cache",
+    )
+}
+
+fn report_blocked(ds: &mut Diagnostics, name: []u8, url: []u8, why: []u8, span: ?Span) Abort!bool {
+    defer var msg = List(u8).init(ds.alloc())
+    put(&mut msg, "cannot fetch `")?
+    put(&mut msg, name)?
+    put(&mut msg, "` from `")?
+    put(&mut msg, url)?
+    put(&mut msg, "`: ")?
+    put(&mut msg, why)?
+    report_k0207(
+        ds,
+        &msg,
+        span,
+        "blocked by network policy",
+        "pass `--allow-host HOST` or set `CHARMI_ALLOW_HOSTS` to allow a local mirror",
     )
 }
 

@@ -39,6 +39,7 @@ import std.http.parse.ChunkScan
 import std.http.parse.Chunked
 import std.http.parse.Head
 import std.http.parse.Limits
+import std.http.parse.Line
 import std.http.parse.Parsed
 import std.io
 import std.io.IoError
@@ -74,6 +75,9 @@ pub const Fetch = struct {
     /// default.  A loopback or LAN target is `FetchError.Blocked`: name it, `Policy.loopback_only()` for a local
     /// service, `Policy.lan_only().ports(&[631])` for a LAN printer, `Policy.any()` for no check.
     pub allow: Policy = Policy.public_only(),
+    /// Host names (such as local mirrors) that may resolve to loopback or private addresses on hops to that
+    /// host; cloud metadata endpoints remain blocked.
+    pub local_hosts: [][]u8 = &[],
     /// How many redirects (301, 302, 303, 307, 308) to follow; 0 returns the redirect itself, and one more than
     /// this many is `FetchError.TooManyRedirects`.
     pub redirects: u8 = 0,
@@ -154,6 +158,12 @@ pub const ClientResponse = linear struct {
     }
 }
 
+/// Summary of a streamed HTTP response (`fetch_to` / `Client.fetch_to`).
+pub const StreamResponse = struct {
+    pub status: u16,
+    pub bytes: u64,
+}
+
 /// A client: the environment and the TLS configuration, reused across fetches.
 pub const Client = linear struct {
     env: &Env,
@@ -172,6 +182,17 @@ pub const Client = linear struct {
         fetch_on(self.env, &self.tls, url, req)
     }
 
+    /// Sends one request to `url` and streams the final response body into `sink`.
+    pub fn fetch_to(
+        self: &Self,
+        url: []u8,
+        req: Fetch,
+        comptime W: type,
+        sink: &mut W,
+    ) FetchError!StreamResponse {
+        fetch_to_on(self.env, &self.tls, url, req, W, sink)
+    }
+
     pub fn deinit(self: Self) void {
         let Client { env, tls } = self
         tls.deinit()
@@ -186,18 +207,55 @@ pub fn fetch(env: &Env, url: []u8, req: Fetch) FetchError!ClientResponse {
     r
 }
 
+/// One streaming request with a client made for it (`Client.init`, then `fetch_to`).
+pub fn fetch_to(
+    env: &Env,
+    url: []u8,
+    req: Fetch,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!StreamResponse {
+    let cfg = default_tls(env.allocator())?
+    let r = fetch_to_on(env, &cfg, url, req, W, sink)
+    cfg.deinit()
+    r
+}
+
 fn default_tls(alloc: Allocator) FetchError!ClientConfig {
     ClientConfig.builder(alloc).min_version(Version.Tls12).build().map_err(FetchError.Crypto)
+}
+
+fn deadline_of(env: &Env, req: &Fetch) ?Instant {
+    match req.deadline {
+        Some(d) => env.clock().now().checked_add(d),
+        None => None,
+    }
+}
+
+fn advance_redirect(
+    at: &url.Url,
+    location: &url.Url,
+    hop: &mut Fetch,
+    hops: &mut u8,
+    max_redirects: u8,
+    status: u16,
+    credentials: &mut bool,
+) FetchError!void {
+    if *hops >= max_redirects { return Err(FetchError.TooManyRedirects) }
+    // Never follow an automatic downgrade from TLS (`https`/`ipps`) to plaintext (`http`/`ipp`).
+    if is_tls_scheme(at) and not is_tls_scheme(location) { return Err(FetchError.InvalidResponse) }
+    *hops +%= 1
+    let cross_origin = not same_origin(at, location)
+    *hop = after_redirect(hop, status, cross_origin)
+    *credentials = *credentials and not cross_origin
+    Ok()
 }
 
 fn fetch_on(env: &Env, tls: &ClientConfig, text: []u8, req: Fetch) FetchError!ClientResponse {
     if not valid_request(&req) { return Err(FetchError.InvalidRequest) }
     let alloc = env.allocator()
     var at = url.Url.parse(alloc, text).map_err(invalid_url)?
-    let until = match req.deadline {
-        Some(d) => env.clock().now().checked_add(d),
-        None => None,
-    }
+    let until = deadline_of(env, &req)
     var hop = req
     var hops: u8 = 0
     var credentials = true
@@ -217,30 +275,131 @@ fn fetch_on(env: &Env, tls: &ClientConfig, text: []u8, req: Fetch) FetchError!Cl
                 res.deinit()
                 s
             },
-            Err(e) => {  // not reached: only a response has a redirect target
+            Err(e) => {
                 at.deinit()
                 location.deinit()
                 return Err(e)
             },
         }
-        if hops >= req.redirects {
+        let adv = advance_redirect(
+            &at,
+            &location,
+            &mut hop,
+            &mut hops,
+            req.redirects,
+            status,
+            &mut credentials,
+        )
+        if adv is Err(e) {
             at.deinit()
             location.deinit()
-            return Err(FetchError.TooManyRedirects)
+            return Err(e)
         }
-        // Never follow an automatic downgrade from TLS (`https`/`ipps`) to plaintext (`http`/`ipp`).
-        if is_tls_scheme(&at) and not is_tls_scheme(&location) {
-            at.deinit()
-            location.deinit()
-            return Err(FetchError.InvalidResponse)
-        }
-        hops +%= 1
-        let cross_origin = not same_origin(&at, &location)
-        hop = after_redirect(&hop, status, cross_origin)
-        credentials = credentials and not cross_origin
         at.deinit()
         at = location
     }
+}
+
+fn fetch_to_on(
+    env: &Env,
+    tls: &ClientConfig,
+    text: []u8,
+    req: Fetch,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!StreamResponse {
+    if not valid_request(&req) { return Err(FetchError.InvalidRequest) }
+    let alloc = env.allocator()
+    var at = url.Url.parse(alloc, text).map_err(invalid_url)?
+    let until = deadline_of(env, &req)
+    var hop = req
+    var hops: u8 = 0
+    var credentials = true
+    loop {
+        match fetch_one_to(env, tls, &at, &hop, credentials, until, W, sink) {
+            Ok(HopStream.Done(sr)) => {
+                at.deinit()
+                return Ok(sr)
+            },
+            Ok(HopStream.Redirect(status, location)) => {
+                let adv = advance_redirect(
+                    &at,
+                    &location,
+                    &mut hop,
+                    &mut hops,
+                    req.redirects,
+                    status,
+                    &mut credentials,
+                )
+                if adv is Err(e) {
+                    at.deinit()
+                    location.deinit()
+                    return Err(e)
+                }
+                at.deinit()
+                at = location
+            },
+            Err(e) => {
+                at.deinit()
+                return Err(e)
+            },
+        }
+    }
+}
+
+const HopStream = enum {
+    Done(StreamResponse),
+    Redirect(u16, url.Url),
+}
+
+fn strip_ipv6_brackets(h: []u8) []u8 {
+    if h.len > 2 and mem.starts_with(h, "[") and mem.ends_with(h, "]") {
+        h.slice(1, h.len -% 1) ?? h
+    } else {
+        h
+    }
+}
+
+fn host_in_list(host: []u8, list: [][]u8) bool {
+    for raw in list {
+        let entry = strip_ipv6_brackets(raw)
+        if entry.len > 0 and parse.eq_ignore_case(host, entry) { return true }
+    }
+    false
+}
+
+fn effective_hop_req(u: &Url, req: &Fetch) Fetch {
+    var hop = *req
+    if req.local_hosts.len > 0 and host_in_list(u.host, req.local_hosts) {
+        hop.allow = req.allow.allow_loopback().allow_lan()
+    }
+    hop
+}
+
+fn prepare_hop(
+    env: &Env,
+    at: &url.Url,
+    req: &Fetch,
+    credentials: bool,
+    until: ?Instant,
+) FetchError!(Url, Fetch, Conn) {
+    var u = target_of(at) ?? return Err(FetchError.InvalidRequest)
+    u.credentials = credentials
+    if req.pin.is_some() and not u.tls { return Err(FetchError.InvalidRequest) }
+    let hop = effective_hop_req(&u, req)
+    var conn = connect(env, &u, &hop, until)?
+    conn.set_timeout(Some(hop.timeout))
+    conn.set_deadline(env.clock(), until)
+    Ok((u, hop, conn))
+}
+
+fn pinned_tls(alloc: Allocator, pinned: Pin) FetchError!ClientConfig {
+    ClientConfig
+        .builder(alloc)
+        .min_version(Version.Tls12)
+        .trust_pinned(pinned)
+        .build()
+        .map_err(FetchError.Crypto)
 }
 
 // One request to `at`, under `req.allow` and `req.pin`, given up at `until`; without the credential headers unless
@@ -253,24 +412,44 @@ fn fetch_one(
     credentials: bool,
     until: ?Instant,
 ) FetchError!ClientResponse {
-    var u = target_of(at) ?? return Err(FetchError.InvalidRequest)
-    u.credentials = credentials
-    if req.pin.is_some() and not u.tls { return Err(FetchError.InvalidRequest) }
+    let (u, hop, conn) = prepare_hop(env, at, req, credentials, until)?
     let alloc = env.allocator()
-    var conn = connect(env, &u, req, until)?
-    conn.set_timeout(Some(req.timeout))
-    conn.set_deadline(env.clock(), until)
-    if not u.tls { return exchange(Conn, conn, &u, req, alloc) }
-    let Some(pinned) = req.pin else { return handshake(tls, conn, &u, req, alloc) }
-    let built = ClientConfig.builder(alloc).min_version(Version.Tls12).trust_pinned(pinned).build()
-    let cfg = match built {
+    if not u.tls { return exchange(Conn, conn, &u, &hop, alloc) }
+    let Some(pinned) = hop.pin else { return handshake(tls, conn, &u, &hop, alloc) }
+    let cfg = match pinned_tls(alloc, pinned) {
         Ok(c) => c,
         Err(e) => {
             conn.close()
-            return Err(FetchError.Crypto(e))
+            return Err(e)
         },
     }
-    let r = handshake(&cfg, conn, &u, req, alloc)
+    let r = handshake(&cfg, conn, &u, &hop, alloc)
+    cfg.deinit()
+    r
+}
+
+fn fetch_one_to(
+    env: &Env,
+    tls: &ClientConfig,
+    at: &url.Url,
+    req: &Fetch,
+    credentials: bool,
+    until: ?Instant,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!HopStream {
+    let (u, hop, conn) = prepare_hop(env, at, req, credentials, until)?
+    let alloc = env.allocator()
+    if not u.tls { return exchange_to(Conn, conn, at, &u, &hop, alloc, W, sink) }
+    let Some(pinned) = hop.pin else { return handshake_to(tls, conn, at, &u, &hop, alloc, W, sink) }
+    let cfg = match pinned_tls(alloc, pinned) {
+        Ok(c) => c,
+        Err(e) => {
+            conn.close()
+            return Err(e)
+        },
+    }
+    let r = handshake_to(&cfg, conn, at, &u, &hop, alloc, W, sink)
     cfg.deinit()
     r
 }
@@ -288,13 +467,43 @@ fn handshake(
     }
 }
 
+fn handshake_to(
+    tls: &ClientConfig,
+    conn: Conn,
+    at: &url.Url,
+    u: &Url,
+    req: &Fetch,
+    alloc: Allocator,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!HopStream {
+    match tls.connect(Conn, conn, u.host) {
+        Ok(s) => exchange_to(Stream(Conn), s, at, u, req, alloc, W, sink),
+        Err(e) => Err(FetchError.Tls(e)),
+    }
+}
+
 fn invalid_url(_e: url.UrlError) FetchError { FetchError.InvalidRequest }
+
+fn is_redirect_status(s: u16) bool {
+    s == 301 or s == 302 or s == 303 or s == 307 or s == 308
+}
 
 // The URL a redirect response points to (resolved against `at`), or None when `res` is not a redirect.
 fn redirect_target(res: &ClientResponse, at: &url.Url, alloc: Allocator) ?url.Url {
-    let s = res.status
-    if s != 301 and s != 302 and s != 303 and s != 307 and s != 308 { return None }
+    if not is_redirect_status(res.status) { return None }
     let location = res.header("location") ?? return None
+    at.join(alloc, location).ok()
+}
+
+fn redirect_target_head(head: []u8, status: u16, at: &url.Url, alloc: Allocator) ?url.Url {
+    if not is_redirect_status(status) { return None }
+    var lim = Limits.standard()
+    lim.body = BODY_UNCHECKED
+    let location = match parse.parse_response_head(head, &lim, false) {
+        Parsed.Done(h) => h.header("location") ?? return None,
+        _ => return None,
+    }
     at.join(alloc, location).ok()
 }
 
@@ -422,13 +631,29 @@ fn exchange(
     r
 }
 
-fn round_trip(
+fn exchange_to(
+    comptime T: type,
+    io_in: T,
+    at: &url.Url,
+    u: &Url,
+    req: &Fetch,
+    alloc: Allocator,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!HopStream {
+    var t = io_in
+    let r = round_trip_to(T, &mut t, at, u, req, alloc, W, sink)
+    t.close()
+    r
+}
+
+fn write_request(
     comptime T: type,
     t: &mut T,
     u: &Url,
     req: &Fetch,
     alloc: Allocator,
-) FetchError!ClientResponse {
+) FetchError!void {
     defer var out = List(u8).init(alloc)
     if render_request(&mut out, u, req).is_err() { return Err(FetchError.Io(IoError.Os(12))) }
     var rest = out.as_slice()
@@ -440,7 +665,32 @@ fn round_trip(
         }
         rest = rest.slice(n, rest.len) ?? ""
     }
+    Ok()
+}
+
+fn round_trip(
+    comptime T: type,
+    t: &mut T,
+    u: &Url,
+    req: &Fetch,
+    alloc: Allocator,
+) FetchError!ClientResponse {
+    write_request(T, t, u, req, alloc)?
     read_response(T, t, req, alloc)
+}
+
+fn round_trip_to(
+    comptime T: type,
+    t: &mut T,
+    at: &url.Url,
+    u: &Url,
+    req: &Fetch,
+    alloc: Allocator,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!HopStream {
+    write_request(T, t, u, req, alloc)?
+    read_response_to(T, t, at, req, alloc, W, sink)
 }
 
 fn render_request(out: &mut List(u8), u: &Url, req: &Fetch) mem.AllocError!void {
@@ -500,26 +750,23 @@ fn read_into(comptime T: type, t: &mut T, buf: &mut List(u8)) FetchError!bool {
     Ok(true)
 }
 
-fn read_response(
+fn read_response_head(
     comptime T: type,
     t: &mut T,
-    req: &Fetch,
-    alloc: Allocator,
-) FetchError!ClientResponse {
-    var lim = Limits.standard()
-    lim.body = req.body_limit
-    let head_request = req.method == "HEAD"
-    defer var buf = List(u8).init(alloc)
+    buf: &mut List(u8),
+    lim: &Limits,
+    head_request: bool,
+) FetchError!(u16, usize, BodyKind) {
     // the head, skipping interim (1xx) responses, at most MAX_INTERIM of them
     var interim: usize = 0
-    let (status, head_len, kind) = loop {
-        match parse.parse_response_head(buf.as_slice(), &lim, head_request) {
+    loop {
+        match parse.parse_response_head(buf.as_slice(), lim, head_request) {
             Parsed.Done(h) => {
-                if h.status >= 200 { break (h.status, h.len, h.body) }
+                if h.status >= 200 { return Ok((h.status, h.len, h.body)) }
                 interim +%= 1
                 if interim > MAX_INTERIM { return Err(FetchError.InvalidResponse) }
                 let n = h.len
-                parse.drop_front(&mut buf, n)
+                parse.drop_front(buf, n)
                 continue
             },
             Parsed.Reject(code) => {
@@ -534,8 +781,21 @@ fn read_response(
             Parsed.Incomplete => {},
         }
         if buf.len() > lim.request_line +% lim.header_bytes +% 4 { return Err(FetchError.TooLarge) }
-        if not read_into(T, t, &mut buf)? { return Err(FetchError.InvalidResponse) }
+        if not read_into(T, t, buf)? { return Err(FetchError.InvalidResponse) }
     }
+}
+
+fn read_response(
+    comptime T: type,
+    t: &mut T,
+    req: &Fetch,
+    alloc: Allocator,
+) FetchError!ClientResponse {
+    var lim = Limits.standard()
+    lim.body = req.body_limit
+    let head_request = req.method == "HEAD"
+    defer var buf = List(u8).init(alloc)
+    let (status, head_len, kind) = read_response_head(T, t, &mut buf, &lim, head_request)?
     var head = List(u8).init(alloc)
     var data = List(u8).init(alloc)
     let r = read_body(T, t, &mut buf, head_len, kind, &lim, &mut data)
@@ -551,6 +811,203 @@ fn read_response(
         return Err(FetchError.Io(IoError.Os(12)))
     }
     Ok(ClientResponse { status: status, head: head, data: data })
+}
+
+fn read_response_to(
+    comptime T: type,
+    t: &mut T,
+    at: &url.Url,
+    req: &Fetch,
+    alloc: Allocator,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!HopStream {
+    var lim = Limits.standard()
+    lim.body = req.body_limit
+    let head_request = req.method == "HEAD"
+    defer var buf = List(u8).init(alloc)
+    let (status, head_len, kind) = read_response_head(T, t, &mut buf, &lim, head_request)?
+    if req.redirects > 0 {
+        let head_slice = buf.as_slice().slice(0, head_len) ?? ""
+        if redirect_target_head(head_slice, status, at, alloc) is Some(location) {
+            return Ok(HopStream.Redirect(status, location))
+        }
+    }
+    parse.drop_front(&mut buf, head_len)
+    let bytes = stream_body(T, t, &mut buf, kind, &lim, W, sink)?
+    Ok(HopStream.Done(StreamResponse { status: status, bytes: bytes }))
+}
+
+fn write_sink(comptime W: type, sink: &mut W, bytes: []u8) FetchError!void {
+    var rest = bytes
+    while rest.len > 0 {
+        let n = match sink.write(rest) {
+            Ok(0) => return Err(FetchError.Io(IoError.WriteZero)),
+            Ok(n) => n,
+            Err(e) => return Err(FetchError.Io(e)),
+        }
+        rest = rest.slice(n, rest.len) ?? ""
+    }
+    Ok()
+}
+
+fn stream_exact(
+    comptime T: type,
+    t: &mut T,
+    buf: &mut List(u8),
+    want_in: usize,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!void {
+    var rem = want_in
+    if buf.len() > 0 {
+        let take = if buf.len() < rem { buf.len() } else { rem }
+        write_sink(W, sink, buf.as_slice().slice(0, take) ?? "")?
+        parse.drop_front(buf, take)
+        rem -%= take
+    }
+    var chunk: [16384]u8 = [0u8] ** 16384
+    while rem > 0 {
+        let want = if rem < 16384 { rem } else { 16384 }
+        let view: []mut u8 = &mut chunk
+        let n = match t.read(view.slice_mut(0, want) ?? view) {
+            Ok(0) => return Err(FetchError.InvalidResponse),
+            Ok(n) => n,
+            Err(e) => return Err(FetchError.Io(e)),
+        }
+        let ro: []u8 = &chunk
+        write_sink(W, sink, ro.slice(0, n) ?? "")?
+        rem -%= n
+    }
+    Ok()
+}
+
+fn stream_close(
+    comptime T: type,
+    t: &mut T,
+    buf: &mut List(u8),
+    lim: &Limits,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!u64 {
+    var total: usize = 0
+    if buf.len() > 0 {
+        if buf.len() > lim.body { return Err(FetchError.TooLarge) }
+        write_sink(W, sink, buf.as_slice())?
+        total = buf.len()
+        buf.clear()
+    }
+    var chunk: [16384]u8 = [0u8] ** 16384
+    loop {
+        let view: []mut u8 = &mut chunk
+        let n = match t.read(view) {
+            Ok(0) => return Ok(total as u64),
+            Ok(n) => n,
+            Err(e) => return Err(FetchError.Io(e)),
+        }
+        if n > lim.body or total > lim.body -% n { return Err(FetchError.TooLarge) }
+        let ro: []u8 = &chunk
+        write_sink(W, sink, ro.slice(0, n) ?? "")?
+        total +%= n
+    }
+}
+
+fn ensure_line(comptime T: type, t: &mut T, buf: &mut List(u8), max: usize) FetchError!usize {
+    loop {
+        match parse.find_line(buf.as_slice(), 0, max) {
+            Line.At(i) => return Ok(i),
+            Line.Bad(too_long) => {
+                return Err(if too_long { FetchError.TooLarge } else { FetchError.InvalidResponse })
+            },
+            Line.Need => {},
+        }
+        if not read_into(T, t, buf)? { return Err(FetchError.InvalidResponse) }
+    }
+}
+
+fn check_framing(framing: &mut usize, add: usize, allow: usize) FetchError!void {
+    if add > allow or *framing > allow -% add { return Err(FetchError.TooLarge) }
+    *framing +%= add
+    Ok()
+}
+
+fn skip_chunk_trailers(
+    comptime T: type,
+    t: &mut T,
+    buf: &mut List(u8),
+    lim: &Limits,
+) FetchError!void {
+    var trailers: usize = 0
+    loop {
+        if trailers > lim.header_bytes { return Err(FetchError.TooLarge) }
+        let te = ensure_line(T, t, buf, lim.header_bytes -% trailers)?
+        parse.drop_front(buf, te +% 2)
+        if te == 0 { return Ok() }
+        trailers +%= te +% 2
+    }
+}
+
+fn consume_crlf(comptime T: type, t: &mut T, buf: &mut List(u8)) FetchError!void {
+    while buf.len() < 2 {
+        if not read_into(T, t, buf)? { return Err(FetchError.InvalidResponse) }
+    }
+    let s = buf.as_slice()
+    if s[0] != b'\r' or s[1] != b'\n' { return Err(FetchError.InvalidResponse) }
+    parse.drop_front(buf, 2)
+    Ok()
+}
+
+fn stream_chunked(
+    comptime T: type,
+    t: &mut T,
+    buf: &mut List(u8),
+    lim: &Limits,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!u64 {
+    var total: usize = 0
+    var framing: usize = 0
+    let allow = parse.framing_allowance(lim.body)
+    loop {
+        let end = ensure_line(T, t, buf, parse.MAX_CHUNK_LINE)?
+        let line = buf.as_slice().slice(0, end) ?? return Err(FetchError.InvalidResponse)
+        let size_text = match mem.index_of(u8, line, b';') {
+            Some(i) => line.slice(0, i) ?? "",
+            None => line,
+        }
+        let size = parse.parse_hex(size_text) ?? return Err(FetchError.InvalidResponse)
+        parse.drop_front(buf, end +% 2)
+        check_framing(&mut framing, end +% 2, allow)?
+        if size == 0 {
+            skip_chunk_trailers(T, t, buf, lim)?
+            return Ok(total as u64)
+        }
+        if size > lim.body or total > lim.body -% size { return Err(FetchError.TooLarge) }
+        stream_exact(T, t, buf, size, W, sink)?
+        total +%= size
+        consume_crlf(T, t, buf)?
+        check_framing(&mut framing, 2, allow)?
+    }
+}
+
+fn stream_body(
+    comptime T: type,
+    t: &mut T,
+    buf: &mut List(u8),
+    kind: BodyKind,
+    lim: &Limits,
+    comptime W: type,
+    sink: &mut W,
+) FetchError!u64 {
+    match kind {
+        BodyKind.None => Ok(0),
+        BodyKind.Length(n) => {
+            stream_exact(T, t, buf, n, W, sink)?
+            Ok(n as u64)
+        },
+        BodyKind.Close => stream_close(T, t, buf, lim, W, sink),
+        BodyKind.Chunked => stream_chunked(T, t, buf, lim, W, sink),
+    }
 }
 
 fn read_body(
@@ -667,4 +1124,98 @@ test "a redirect turns a POST into a GET only where browsers do and strips cross
     testing.expect(
         credential("Authorization") and credential("COOKIE") and not credential("Accept"),
     )?
+}
+
+const MemReader = struct {
+    data: []u8,
+    pos: usize,
+    step: usize,
+
+    pub fn read(self: &mut Self, out: []mut u8) IoError!usize {
+        if self.pos >= self.data.len { return Ok(0) }
+        let rem = self.data.len - self.pos
+        var n = if rem < out.len { rem } else { out.len }
+        if self.step > 0 and n > self.step { n = self.step }
+        let src = self.data.slice(self.pos, self.pos +% n) ?? ""
+        let dst = out.slice_mut(0, n) ?? out
+        let _ = mem.copy(u8, dst, src)
+        self.pos +%= n
+        Ok(n)
+    }
+}
+
+const ListSink = struct {
+    out: &mut List(u8),
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+        if self.out.extend_from_slice(buf).is_err() { return Err(IoError.Os(12)) }
+        Ok(buf.len)
+    }
+}
+
+test "local_hosts widens policy only for listed hosts and never allows metadata" {
+    let hosts: [2][]u8 = ["127.0.0.1", "[::1]"]
+    let req = Fetch { local_hosts: &hosts }
+    let u_local = Url {
+        tls: false,
+        host: "127.0.0.1",
+        port: 80,
+        authority: "127.0.0.1",
+        target: "/"
+    }
+    let u_v6 = Url { tls: false, host: "::1", port: 80, authority: "[::1]", target: "/" }
+    let u_lan = Url { tls: false, host: "10.0.0.1", port: 80, authority: "10.0.0.1", target: "/" }
+    let h_local = effective_hop_req(&u_local, &req)
+    let h_v6 = effective_hop_req(&u_v6, &req)
+    let h_lan = effective_hop_req(&u_lan, &req)
+    testing.expect(allowed(&h_local, "127.0.0.1:80"))?
+    testing.expect(not allowed(&h_local, "169.254.169.254:80"))?
+    testing.expect(allowed(&h_v6, "[::1]:80"))?
+    testing.expect(not allowed(&h_lan, "10.0.0.1:80"))?
+}
+
+test "stream_body decodes chunked, length, close, and catches truncation and limit" (
+    alloc: Allocator,
+) {
+    var lim = Limits.standard()
+    lim.body = 16
+    // Chunked across 3-byte reads
+    var mr = MemReader {
+        data: "5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Tr: 1\r\n\r\n",
+        pos: 0,
+        step: 3
+    }
+    defer var buf = List(u8).init(alloc)
+    defer var out = List(u8).init(alloc)
+    var sink = ListSink { out: &mut out }
+    let n = stream_body(MemReader, &mut mr, &mut buf, BodyKind.Chunked, &lim, ListSink, &mut sink)?
+    testing.expect(n == 11 and sink.out.as_slice() == "hello world")?
+    // Truncated length body fails with InvalidResponse
+    var mr_short = MemReader { data: "abc", pos: 0, step: 2 }
+    buf.clear()
+    sink.out.clear()
+    let r_short = stream_body(
+        MemReader,
+        &mut mr_short,
+        &mut buf,
+        BodyKind.Length(5),
+        &lim,
+        ListSink,
+        &mut sink,
+    )
+    testing.expect(r_short is Err(FetchError.InvalidResponse))?
+    // Body exceeding lim.body fails with TooLarge
+    var mr_big = MemReader { data: "12345678901234567", pos: 0, step: 5 }
+    buf.clear()
+    sink.out.clear()
+    let r_big = stream_body(
+        MemReader,
+        &mut mr_big,
+        &mut buf,
+        BodyKind.Close,
+        &lim,
+        ListSink,
+        &mut sink,
+    )
+    testing.expect(r_big is Err(FetchError.TooLarge))?
 }
