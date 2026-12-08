@@ -522,6 +522,39 @@ class KnownGoodTests(PassBase):
         self.assertEqual(len(kg.entries(self.kg)), 1)
 
 
+class CopyAtomicTests(unittest.TestCase):
+    def test_replaces_a_binary_a_child_is_executing(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            busy, src = os.path.join(d, "charmc"), os.path.join(d, "new")
+            shutil.copy2(shutil.which("sleep"), busy)
+            with open(src, "wb") as f:
+                f.write(b"new")
+            child = subprocess.Popen([busy, "60"])  # the old binary is mapped: an in-place write is ETXTBSY
+            try:
+                with self.assertRaises(OSError):
+                    open(busy, "r+b").close()
+                ap.copy_atomic(src, busy)
+                with open(busy, "rb") as f:
+                    self.assertEqual(f.read(), b"new")
+                self.assertEqual(os.listdir(d).count("charmc.tmp%d" % os.getpid()), 0)
+            finally:
+                child.kill()
+                child.wait()
+
+    def test_replaces_a_symlink_without_writing_through(self):
+        with tempfile.TemporaryDirectory() as d:
+            target, link, src = (os.path.join(d, n) for n in ("target", "charmc", "new"))
+            for path, text in ((target, "t"), (src, "n")):
+                with open(path, "w") as f:
+                    f.write(text)
+            os.symlink(target, link)
+            ap.copy_atomic(src, link)
+            self.assertFalse(os.path.islink(link))
+            with open(target) as f:
+                self.assertEqual(f.read(), "t")
+
+
 if __name__ == "__main__":
     unittest.main()
 
