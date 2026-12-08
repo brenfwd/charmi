@@ -6,7 +6,7 @@ and a whole-tree fmt before every wave (2026-12-07: fmt 236 s, seed 53 s).  Inst
 * fmt: when no changed file is in `charmc/` or `bootstrap/` or a `charmi.toml`, the trunk's compiler (master-ci's
   `charmc-O2/latest`, whose sha is compared with the tree's `charmc/`) formats exactly like this tree's, and the
   unchanged files were formatted on the trunk.  Only the changed `.charmi` files are checked.
-* seed: the changed `std/` files are checked one by one with the seed's stage 1 (unchanged ones passed before); a `charmc/` change or a bulk one (`MAX_SEED_ENTRIES`) checks `charmc/src/main.charmi` as before.
+* seed: a `charmc/` or `std/` change checks `charmc/src/main.charmi` with the seed's stage 1: the seed only has to build charmc and the non-test std code it imports.  A std file is never checked alone: that includes its `test` blocks, which HEAD's compiler always compiles and a stale seed may reject (2026-12-08: Pool tests, C0005).
 * Both skip a file whose content hash passed before: results live in `$XDG_CACHE_HOME/charmi-preflight/`, outside the clones, so every runner clone and workspace shares them.
 * master-ci's full fmt stage and the gate's builds still check everything."""
 
@@ -15,7 +15,6 @@ import os
 
 import vcs
 
-MAX_SEED_ENTRIES = 12
 FORMATTER_INPUTS = ("charmc/", "bootstrap/")  # a change here can change what the formatter says about every file
 
 
@@ -75,11 +74,10 @@ SEED_MAIN = "charmc/src/main.charmi"
 
 
 def seed_entries(changed: list[str], root: str) -> list[str]:
-    """What the seed's stage 1 must check: each changed `std/` source alone (its import closure is small), and
-    `charmc/src/main.charmi` (the whole compiler, ~1 min) when `charmc/` changed or `std/` changed in bulk."""
+    """What the seed's stage 1 must check: `charmc/src/main.charmi` (the whole compiler, ~1 min) when `charmc/` or
+    an existing `std/` source changed.  Never a `std/` file alone: that would compile its test blocks, which only
+    HEAD's compiler builds, so a seed older than the syntax in a test would refuse an unrelated edit."""
     def exists(p: str) -> bool:
         return p.endswith(".charmi") and os.path.isfile(os.path.join(root, p))
-    std = [p for p in changed if p.startswith("std/") and exists(p)]
-    bulk = len(std) > MAX_SEED_ENTRIES
-    whole = bulk or any(p.startswith("charmc/") for p in changed)
-    return ([SEED_MAIN] if whole else []) + ([] if bulk else std)
+    std_changed = any(p.startswith("std/") and exists(p) for p in changed)
+    return [SEED_MAIN] if std_changed or any(p.startswith("charmc/") for p in changed) else []

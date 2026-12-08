@@ -85,15 +85,17 @@ class SeedEntriesTest(unittest.TestCase):
         os.makedirs(os.path.join(self.root, "charmc/src"))
         open(os.path.join(self.root, "charmc/src/x.charmi"), "w").close()
 
-    def test_a_std_change_checks_that_file_only(self):
-        self.assertEqual(preflight_incr.seed_entries(["std/m1.charmi"], self.root), ["std/m1.charmi"])
+    def test_a_std_change_checks_charmc_not_the_file_alone(self):
+        # A file alone would compile its test blocks, which the seed need not accept (only HEAD builds them).
+        self.assertEqual(preflight_incr.seed_entries(["std/m1.charmi"], self.root), [preflight_incr.SEED_MAIN])
+        self.assertEqual(preflight_incr.seed_entries(["std/gone.charmi"], self.root), [])
 
     def test_a_charmc_change_checks_the_whole_compiler(self):
         self.assertEqual(preflight_incr.seed_entries(["charmc/src/x.charmi"], self.root), [preflight_incr.SEED_MAIN])
 
-    def test_a_bulk_std_change_checks_the_whole_compiler(self):
-        bulk = [f"std/m{i}.charmi" for i in range(20)]
-        self.assertEqual(preflight_incr.seed_entries(bulk, self.root), [preflight_incr.SEED_MAIN])
+    def test_many_changes_check_the_compiler_once(self):
+        many = [f"std/m{i}.charmi" for i in range(20)] + ["charmc/src/x.charmi"]
+        self.assertEqual(preflight_incr.seed_entries(many, self.root), [preflight_incr.SEED_MAIN])
 
 
 if __name__ == "__main__":
