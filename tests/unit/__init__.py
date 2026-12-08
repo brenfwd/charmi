@@ -6,8 +6,7 @@ removed at exit, so no test reads (or writes) the user's cache.  The
 compiler processes the tests start inherit it.  The LLVM-libc cache of
 static builds is the exception: it is a build tool, not a compile
 cache, so ``CHARMI_LLVM_LIBC_CACHE`` keeps naming the caller's
-(``$XDG_CACHE_HOME/charmc/llvm-libc`` before the override), as ci.sh does;
-so does ``CHARMI_WASI_SDK`` (the WASI SDK).
+(``$XDG_CACHE_HOME/charmc/llvm-libc`` before the override), as ci.sh does.
 """
 
 import os

@@ -49,7 +49,7 @@ PKG_SRC = os.path.join(ROOT, "pkg")
 EMBEDDED_PKG_DIR = ".pkg"
 # The targets charmc embeds, one `@embed_dir` each (charmc/src/build/vendored_embed.charmi PACKS).
 PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
-# The builders whose entries a program's link reads; charmc's own LLVM, the wasi-sdk and the seed are not embedded.
+# The builders whose entries a program's link reads; charmc's own LLVM and the seed are not embedded.
 EMBEDDED_TOOLS = ("llvm_libc_build.py", "awslc_build.py", "cdep_build.py", "libcxx_build.py")
 
 

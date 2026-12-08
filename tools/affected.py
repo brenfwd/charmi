@@ -44,7 +44,7 @@ UNKNOWN = ALL
 # HEAD's charmc from the wasm seed anyway); tools/master_ci.sh runs the bootstrap on every master.
 BOOTSTRAP_INPUTS = (
     "ci.sh", "bootstrap/*", "third_party/*", "tests/charmc/wasm_build.py", "tools/wasm_seed.py",
-    "tools/wasi_sdk.py", "tools/vendored.py", "tools/cache_entry.py", "tools/cbuild.py", "tools/cdep_build.py",
+    "tools/llvm_libc_wasm_build.py", "tools/wasi_shim/*", "tools/vendored.py", "tools/cache_entry.py", "tools/cbuild.py", "tools/cdep_build.py",
     "tools/deps.py", "tools/dep_patches.py", "tools/cheaders.py", "tools/embed_vendored.py", "tools/staticlink.py",
     "tools/targets.py", "tools/toolchain_index.py", "tools/llvm_*.py", "tools/*_build.py", "tools/bootstrap_diff.py",
     "tools/_common.py",

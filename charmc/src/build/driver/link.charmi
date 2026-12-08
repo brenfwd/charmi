@@ -316,19 +316,11 @@ pub fn needs_libm_in(ir: []u8, pat: &mut List(u8)) bool {
 /// Python whitespace for `str.split()` / `str.strip()` on ASCII.
 pub fn is_ws(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
 
-/// The WASI SDK a `wasm32-wasi` build links with:
-/// `$CHARMI_WASI_SDK`, else `$XDG_CACHE_HOME/charmc/wasi-sdk`, else
-/// `~/.cache/charmc/wasi-sdk` (where `tools/wasi_sdk.py` installs wasi-sdk
-/// 34); false when it has no `bin/clang`.
-pub fn wasi_sdk(env: &Env, out: &mut List(u8)) Abort!bool {
-    targetcmd.wasi_sdk_path(env, out)
-}
-
-// Links a wasm32-wasi module with the WASI SDK's clang (which runs its
-// wasm-ld against its wasi-libc), the stack sized for `main`.
 /// The architecture name of the wasm32-wasi entries of the vendored libraries in the cache.
 pub const WASI_VENDORED_TARGET: []u8 = "wasm32"
 
+// Links a wasm32-wasi module in process with lld.WASM against LLVM-libc for wasm32
+// (tools/llvm_libc_wasm_build.py), the stack sized for `main`.
 pub fn wasi_link(
     env: &Env,
     res: &Result,
@@ -337,32 +329,24 @@ pub fn wasi_link(
     link_args: []u8,
     ds: &mut Diagnostics,
 ) Abort!bool {
-    defer var sdk = List(u8).init(ds.alloc())
-    if not wasi_sdk(env, &mut sdk)? {
-        if not targetcmd.ensure_wasi_sdk(env, ds)? {
+    defer var wasm_libc = List(u8).init(ds.alloc())
+    if not dirs.find_wasm_libc(env, &mut wasm_libc)? {
+        if not targetcmd.ensure_wasm_libc(env, ds)? {
             return Ok(false)
         }
+        let _ = dirs.find_wasm_libc(env, &mut wasm_libc)?
     }
-    if not wasi_sdk(env, &mut sdk)? {
-        let m = ds.mark()
-        ds.push("no WASI SDK to link `wasm32-wasi` with: `")?
-        ds.push(&sdk)?
-        ds.push("/bin/clang` does not exist")?
-        let msg = ds.since(m)
-        let id = ds.error("F0201", msg, None, diagnostics.EMPTY)?
-        let h = ds.text(
-            "install it once with `uv run python tools/wasi_sdk.py` (wasi-sdk 34, about 190 MB, into ~/.cache/charmc/wasi-sdk), or name one with `$CHARMI_WASI_SDK`",
-        )?
-        ds.set_help(id, h)
+    if wasm_libc.len() == 0 {
+        missing_vendored(env, ds, "c", "tools/llvm_libc_wasm_build.py", WASI_VENDORED_TARGET)?
         return Ok(false)
     }
     defer var tmp = List(u8).init(ds.alloc())
     if not temp_dir_or_f0201(env, "charmc-", "linking", &mut tmp, ds)? {
         return Ok(false)
     }
-    // `-L` of the wasm32 entries of the vendored libraries (aws-lc: `awslc_build.py --arch wasm32`)
+    // `-L` of the wasm32 entries of the vendored libraries built against this LLVM-libc (aws-lc, blake2)
     defer var vendored = List(u8).init(ds.alloc())
-    if not vendored_dirs(env, ds, libs, WASI_VENDORED_TARGET, "", &mut vendored)? {
+    if not vendored_dirs(env, ds, libs, WASI_VENDORED_TARGET, &wasm_libc, &mut vendored)? {
         return Ok(false)
     }
     defer var obj = List(u8).init(ds.alloc())
@@ -370,46 +354,35 @@ pub fn wasi_link(
     put(&mut obj, "/main.o")?
     var ok = write_object(env, &res.object, &obj, ds)?
     if ok {
-        errdefer var words = List(u8).init(ds.alloc())
-        word2(&mut words, &sdk, "/bin/clang")?
-        word2(&mut words, "--target=", targets.WASI_LLVM_TRIPLE)?
-        word(&mut words, &obj)?
-        word(&mut words, "-o")?
-        if mem.starts_with(output, "-") {
-            word2(&mut words, "./", output)?
-        } else {
-            word(&mut words, output)?
-        }
-        word(&mut words, staticlink.GC_SECTIONS_CC)?  // wasm-ld's default, said for the output's size
-        put(&mut words, "-Wl,-z,stack-size=")?
+        defer var outp = List(u8).init(ds.alloc())
+        if mem.starts_with(output, "-") { put(&mut outp, "./")? }
+        put(&mut outp, output)?
+        make_parents(env, outp.as_slice())
+        defer var words = List(u8).init(ds.alloc())
         let ss = wasi_stack_size(res.main_stack.bit_cast(i64))
-        push_dec(&mut words, ss.bit_cast(u64))?
-        words.push(0)?
-        put(&mut words, link_args)?
-        put(&mut words, &vendored)?
-        for lib in cheaders.words(libs) {
-            // aws-lc's wasm32 entry builds no libssl (C++): std.awslc's `@link("ssl")` block asks wasm-ld for nothing.
-            if mem.eql(lib, "ssl") { continue }
-            word2(&mut words, "-l", lib)?
+        staticlink.wasm_lld_link_command(
+            &wasm_libc,
+            &obj,
+            &outp,
+            ss.bit_cast(u64),
+            link_args,
+            &vendored,
+            libs,
+            &mut words,
+        )?
+        defer var text = List(u8).init(ds.alloc())
+        let code = lld.link(ds.alloc(), lld.WASM, &words, &mut text)?
+        if code != 0 {
+            let _ = link_failed(
+                env,
+                ds,
+                code,
+                words.as_slice(),
+                text.as_slice(),
+                Some("wasm32-wasi"),
+            )?
+            ok = false
         }
-        errdefer var text = List(u8).init(ds.alloc())
-        match run_capture(env, &words, &mut text, ds)? {
-            Some(0) => {},
-            Some(code) => {
-                let _ = link_failed(
-                    env,
-                    ds,
-                    code,
-                    words.as_slice(),
-                    text.as_slice(),
-                    Some("wasm32-wasi"),
-                )?
-                ok = false
-            },
-            None => { ok = false },
-        }
-        text.deinit()
-        words.deinit()
     }
     _ = env.fs().remove_file(&obj)
     _ = env.fs().remove_dir(&tmp)

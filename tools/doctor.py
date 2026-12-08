@@ -217,11 +217,15 @@ def collect_checks() -> list[dict]:
         else:
             add(tool_name, "opt", f"not installed ({desc} will skip)")
 
-    wasi = os.environ.get("CHARMI_WASI_SDK") or os.path.join(home, ".cache", "charmc", "wasi-sdk")
-    if os.path.isfile(os.path.join(wasi, "bin", "clang")):
-        add("wasi-sdk", "ok", wasi)
+    try:
+        import llvm_libc_wasm_build  # noqa: E402
+        wasi = llvm_libc_wasm_build.find_wasm_libc()
+    except Exception:
+        wasi = ""
+    if wasi:
+        add("llvm-libc-wasm", "ok", wasi)
     else:
-        add("wasi-sdk", "opt", "not installed (run `make wasi-sdk` for wasm32-wasi / bundled LSP)")
+        add("llvm-libc-wasm", "opt", "not built (run `make vendored TARGETS=wasm32-wasi` for wasm32-wasi / bundled LSP)")
 
     # 4b. The vendored C libraries (LLVM-libc, aws-lc, SQLite) of the build host: `make vendored` builds them.
     try:

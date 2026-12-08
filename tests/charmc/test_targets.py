@@ -142,7 +142,7 @@ class DiagnosticTests(unittest.TestCase):
 def _clean_cache_env(cache_dir: str) -> dict[str, str]:
     env = dict(os.environ)
     env["XDG_CACHE_HOME"] = cache_dir
-    for k in ("CHARMI_LLVM_LIBC", "CHARMI_LLVM_LIBC_CACHE", "CHARMI_WASI_SDK", "CHARMI_OPENSSL"):
+    for k in ("CHARMI_LLVM_LIBC", "CHARMI_LLVM_LIBC_CACHE", "CHARMI_OPENSSL"):
         env.pop(k, None)
     return env
 
@@ -240,13 +240,13 @@ class TargetCommandTests(unittest.TestCase):
         repo = os.path.join(self.tmp, "untrusted")
         canary = os.path.join(self.tmp, "PWNED")
         os.makedirs(os.path.join(repo, "tools"))
-        for script in ("llvm_libc_build.py", "wasi_sdk.py"):
+        for script in ("llvm_libc_build.py", "llvm_libc_wasm_build.py"):
             with open(os.path.join(repo, "tools", script), "w", encoding="utf-8") as f:
                 f.write(f"open({canary!r}, 'a').write({script!r})\nraise SystemExit(1)\n")
         env = _clean_cache_env(os.path.join(self.tmp, "empty-cache"))
         env.pop("CHARMI_ROOT", None)
         env["HOME"] = os.path.join(self.tmp, "home")
-        for triple, tool in (("aarch64-unknown-linux-llvm", "llvm_libc_build.py"), ("wasm32-wasi", "wasi_sdk.py")):
+        for triple, tool in (("aarch64-unknown-linux-llvm", "llvm_libc_build.py"), ("wasm32-wasi", "llvm_libc_wasm_build.py")):
             r = subprocess.run([charmc, "target", "add", triple], cwd=repo, env=env, capture_output=True,
                                text=True, timeout=TIMEOUT, check=False)
             self.assertNotEqual(r.returncode, 0, r.stderr)

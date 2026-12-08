@@ -16,22 +16,25 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
-FORBIDDEN = re.compile(r"musl|glibc|libstdc\+\+|-lstdc\+\+|libgcc_s|libgcc|-lgcc", re.IGNORECASE)
+FORBIDDEN = re.compile(r"musl|glibc|libstdc\+\+|-lstdc\+\+|libgcc_s|libgcc|-lgcc|wasi-libc|wasi-sdk", re.IGNORECASE)
 
 # The files that produce link lines or build the vendored archives: none may name a forbidden library at all.
 LINK_FILES = [
     "ci.sh",
     "charmc/src/backend/staticlink.charmi",
     "charmc/src/build/driver/ld.charmi",
+    "charmc/src/build/driver/link.charmi",
     "tools/staticlink.py",
     "tools/llvm_config.py",
     "tools/cdep_build.py",
     "tools/llvm_libc_build.py",
     "tools/llvm_libc_overlay_build.py",
+    "tools/llvm_libc_wasm_build.py",
     "tools/libcxx_build.py",
     "tools/awslc_build.py",
     "tools/llvm_static_build.py",
     "tools/third_party_licenses.py",
+    "tools/vendored.py",
 ] + sorted(os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(ROOT, "bootstrap", "*.sh")))
 
 
@@ -96,7 +99,7 @@ class NoForeignLibcTests(unittest.TestCase):
                          "reword it, or allowlist a file that must state the rule or reject a `-musl` triple")
 
     def test_the_pattern_catches_each_name(self) -> None:
-        for word in ("musl", "libmuslm.a", "glibc", "-lstdc++", "libgcc_s.so", "-lgcc"):
+        for word in ("musl", "libmuslm.a", "glibc", "-lstdc++", "libgcc_s.so", "-lgcc", "wasi-libc", "wasi-sdk"):
             self.assertIsNotNone(FORBIDDEN.search(word), word)
 
 

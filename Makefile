@@ -2,7 +2,7 @@
 #
 #   make            build the compiler (from the wasm seed; cached)
 #   make doctor     check required & optional tools, lld/wasmtime, memory slice, disk
-#   make vscode     build the VS Code extension (.vsix; needs bun + wasi-sdk)
+#   make vscode     build the VS Code extension (.vsix; needs bun)
 #   make install    build the vendored libraries (LLVM-libc, aws-lc, SQLite, libc++) and link `charmi`/`charmc` into $(PREFIX)/bin
 #   make vendored   fetch and build the vendored libraries for this host (cached; `vendored-all`: every target)
 #   make hello      create and run a hello-world project in scratch/hello
@@ -19,7 +19,7 @@ LINKED     := charmi charmc
 # time: `make vendored` may build tools/llvm_static_build.py's entry first, and charmc links its clang and lld archives,
 # which no packaged LLVM ships), then llvm-config-22, llvm-config 22.x, ~/.local/opt/llvm-22, Homebrew's llvm@22.
 
-.PHONY: all help doctor deps vendored vendored-all compiler wasi-sdk vscode install install-compiler link-compiler install-vscode uninstall hello check test clean
+.PHONY: all help doctor deps vendored vendored-all compiler vscode install install-compiler link-compiler install-vscode uninstall hello check test clean
 
 all: compiler ## Build the compiler (run `make vscode` for the VS Code extension)
 
@@ -50,13 +50,9 @@ vendored: deps ## Fetch and build LLVM-libc, aws-lc, SQLite, libc++ and (host) c
 vendored-all: ## The vendored libraries for every target this host can build (Linux: both Linux arches + wasm32)
 	@$(MAKE) --no-print-directory vendored TARGETS=all
 
-wasi-sdk: ## Install the WASI SDK the extension's bundled server links with (~190 MB, once)
-	@if [ -n "$$CHARMI_WASI_SDK" ] || [ -x $(HOME)/.cache/charmc/wasi-sdk/bin/clang ]; then \
-		echo "wasi-sdk: present"; else uv run python tools/wasi_sdk.py; fi
-
 vscode: ## Build the VS Code extension (.vsix); needs bun
 	@command -v bun >/dev/null || { echo "missing: bun (https://bun.sh)"; exit 1; }
-	@# the bundled server is a wasm32-wasi charmi: the wasi-sdk and the wasm32 vendored entries (aws-lc, BLAKE2, ...)
+	@# the bundled server is a wasm32-wasi charmi: LLVM-libc for wasm32 and the wasm32 vendored entries (aws-lc, BLAKE2, ...)
 	@$(MAKE) --no-print-directory vendored TARGETS=wasm32-wasi
 	cd $(VSCODE_DIR) && bun install && bun run package
 

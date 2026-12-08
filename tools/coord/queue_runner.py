@@ -125,7 +125,7 @@ def formattable(paths: list[str]) -> list[str]:
 # A batch changing the seed or toolchain pins keeps the full gate; every other batch gets the fast gate (bootstrap
 # runs in it anyway and catches changes to bootstrap/, ci.sh, gate.sh and the other dependencies).
 FULL_GATE_PATHS = ("tools/wasm_seed.py",)  # the seed-cut logic
-FULL_GATE_DEPS = ("seed", "llvm", "llvm-libc", "llvm-libc-macos", "libcxx", "llvm-static")  # third_party/deps.toml tables
+FULL_GATE_DEPS = ("seed", "llvm", "llvm-libc", "llvm-libc-macos", "llvm-libc-wasm", "libcxx", "llvm-static")  # third_party/deps.toml tables
 DEPS_TOML = "third_party/deps.toml"
 # At most this many targets per `./x test` of the spot checks: one call of 31 modules ran past its 3600 s at load 55
 # (2026-11-28), a timeout that says nothing about the tests.  A `-k` filter counts as one target.

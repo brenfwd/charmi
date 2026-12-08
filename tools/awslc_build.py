@@ -39,9 +39,9 @@ need must come from libcrypto, the libc entry or the compiler-rt builtins.  Run 
 (``./x run -- uv run python tools/awslc_build.py``).
 
 ``--arch wasm32`` builds the wasm32-wasi entry (decision awslc-safe, slice M4a: charmc's wasm
-seed hashes with aws-lc) with the pinned wasi-sdk (tools/wasi_sdk.py) instead of LLVM-libc:
-its CMake toolchain file, wasi-libc, ``OPENSSL_NO_ASM`` and no threads (aws-lc's target.h
-selects ``OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED`` for WASI; the seed
+seed hashes with aws-lc) against LLVM-libc for wasm32 (`tools/llvm_libc_wasm_build.py`):
+``OPENSSL_NO_ASM`` and no threads (aws-lc's target.h selects
+``OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED`` for WASI; the seed
 is single-threaded).  ``all`` is still x86_64 and aarch64.
 """
 
@@ -61,11 +61,11 @@ sys.path.insert(0, HERE)
 
 import deps  # noqa: E402  (tools/deps.py: the pin lives in third_party/deps.toml)
 import llvm_libc_build  # noqa: E402  (the pinned llvm-project commit and its sparse fetch)
+import llvm_libc_wasm_build  # noqa: E402  (LLVM-libc for wasm32-wasi)
 import _common  # noqa: E402
 import cache_entry  # noqa: E402  (atomic entries: stage, lock, rename)
 import cbuild as ob  # noqa: E402  (the shared helpers: lock, audit, clang)
 import staticlink  # noqa: E402
-import wasi_sdk  # noqa: E402
 
 _PIN = deps.manifest()["aws-lc"]
 AWSLC_VERSION = _PIN["version"]
@@ -76,11 +76,10 @@ PROCESSOR = {"x86_64": "x86_64", "aarch64": "aarch64"}
 # The target of an entry built with the system compiler and C library, for programs linked dynamically
 # (`charmc run`, `charmc test` without `--static`): charmc links `<cache>/awslc-*-host-*/lib`.
 HOST = "host"
-# The wasm32-wasi entry: built with the wasi-sdk (no LLVM-libc), linked by charmc's wasi link.
+# The wasm32-wasi entry: built against LLVM-libc for wasm32 (`tools/llvm_libc_wasm_build.py`).
 WASM32 = "wasm32"
-WASM32_TRIPLE = "wasm32-wasip1"
-# wasi-libc's emulations aws-lc's portable C reaches for (signal.h, clock(), mman.h).
-WASM32_C_FLAGS = "-D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_MMAN"
+WASM32_TRIPLE = "wasm32-unknown-wasip1"
+WASM32_C_FLAGS = "-mbulk-memory"
 SOURCE_DATE_EPOCH = ob.SOURCE_DATE_EPOCH
 
 # cmake -D options in order (a recipe input).
@@ -223,12 +222,15 @@ def option_args(arch: str) -> list[str]:
 def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str, cxx_include: str) -> list[str]:
     args = ["-S", src, "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja]
     if arch == WASM32:
-        # the wasi-sdk toolchain file names the system (WASI), the compiler and the sysroot
-        sdk = wasm32_sdk()
+        flags = ("--target=" + WASM32_TRIPLE + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
+                 + " -isystem" + os.path.join(libc_dir, "include") + " " + WASM32_C_FLAGS + " " + size_flags(arch))
+        ar = llvm_libc_wasm_build.find_archiver("llvm-ar")
+        ranlib = llvm_libc_wasm_build.find_archiver("llvm-ranlib")
         args += option_args(arch)
-        return args + ["-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(sdk, "share", "cmake", "wasi-sdk-p1.cmake"),
-                       "-DWASI_SDK_PREFIX=" + sdk, "-DCMAKE_SYSTEM_PROCESSOR=wasm32", "-DOPENSSL_NO_ASM=1",
-                       "-DDISABLE_PERL=ON", "-DCMAKE_C_FLAGS=" + WASM32_C_FLAGS + " " + size_flags(arch)]
+        return args + ["-DCMAKE_SYSTEM_NAME=Generic", "-DCMAKE_SYSTEM_PROCESSOR=wasm32",
+                       "-DCMAKE_AR=" + ar, "-DCMAKE_RANLIB=" + ranlib,
+                       "-DOPENSSL_NO_ASM=1", "-DDISABLE_PERL=ON", "-DBUILD_LIBSSL=OFF",
+                       "-DCMAKE_C_FLAGS=" + flags]
     args += option_args(arch)
     if not perl_available():
         args.append("-DDISABLE_PERL=ON")
@@ -248,18 +250,19 @@ def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str
     return args
 
 
-def wasm32_sdk() -> str:
-    """The installed pinned wasi-sdk (tools/wasi_sdk.py), or a stop naming the command that installs it."""
-    sdk = wasi_sdk.sdk_dir(wasi_sdk.cache_dir())
-    if not wasi_sdk.installed(sdk):
-        die("no wasi-sdk " + wasi_sdk.VERSION + " in " + sdk + "; install it with `uv run python tools/wasi_sdk.py`")
-    return sdk
+def wasm32_libc(explicit: str = "") -> str:
+    """The installed LLVM-libc for wasm32 (tools/llvm_libc_wasm_build.py), or a stop naming the build command."""
+    d = explicit or llvm_libc_wasm_build.find_wasm_libc()
+    why = llvm_libc_wasm_build.check_entry(d) if d else "not built"
+    if why != "":
+        die("no LLVM-libc for wasm32 (" + why + "); build it with `uv run --group libcbuild python tools/deps.py build llvm-libc-wasm`")
+    return d
 
 
 def recipe_of(arch: str, libc_dir: str) -> tuple[str, str, str]:
     """(the clang, the libc recipe, the recipe hash) of ``arch``'s entry."""
-    clang = os.path.join(wasm32_sdk(), "bin", "clang") if arch == WASM32 else ob.find_clang()
-    lrecipe = {HOST: "system", WASM32: wasi_sdk.TAG}.get(arch) or ob.libc_recipe(libc_dir)
+    clang = ob.find_clang()
+    lrecipe = "system" if arch == HOST else ob.libc_recipe(libc_dir)
     return clang, lrecipe, recipe_hash(arch, lrecipe, ob.clang_version_line(clang))
 
 
@@ -269,7 +272,12 @@ def entry_path(arch: str, cache: str, libc_dir: str) -> str:
 
 
 def build(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str) -> str:
-    why = "" if arch in (HOST, WASM32) else staticlink.check_dir(libc_dir, arch)
+    if arch == WASM32:
+        why = llvm_libc_wasm_build.check_entry(libc_dir)
+    elif arch == HOST:
+        why = ""
+    else:
+        why = staticlink.check_dir(libc_dir, arch)
     if why != "":
         die("no usable LLVM-libc for " + arch + ": " + why)
     clang, lrecipe, rhash = recipe_of(arch, libc_dir)
@@ -295,7 +303,7 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
     env = dict(os.environ)
     env.update(CC=clang, CXX=shutil.which("clang++") or clang + "++", SOURCE_DATE_EPOCH=SOURCE_DATE_EPOCH, LC_ALL="C")
     env["PATH"] = os.path.dirname(ninja) + os.pathsep + env.get("PATH", "")
-    resource_dir = "" if arch in (HOST, WASM32) else ob.clang_resource_dir(clang)
+    resource_dir = "" if arch == HOST else ob.clang_resource_dir(clang)
     # libssl is C++ (BoringSSL's ssl/*.cc): the wasm32 entry has no libc++ for it, so it builds libcrypto
     # only and ships an EMPTY libssl.a (the entry layout wants one); SSL_* calls do not link for WASI.
     with_ssl = arch != WASM32
@@ -318,8 +326,8 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
         if not os.path.isfile(built):
             die("the build produced no " + sub + "/" + name)
         shutil.copy2(built, os.path.join(lib, name))
-    # libssl's needs that libcrypto does not define must all be libc (no C++ runtime symbol); wasi-libc is the
-    # wasi-sdk's own, not an LLVM-libc entry: wasm-ld reports what it lacks at link time.
+    # libssl's needs that libcrypto does not define must all be libc (no C++ runtime symbol); wasm32 archives are
+    # wasm objects (not ELF64): wasm-ld reports any unresolved symbol at link time.
     needed, missing = ([], []) if arch in (HOST, WASM32) else ob.archives_audit(lib, libc_dir, arch)
     if missing:
         die("libcrypto.a / libssl.a need symbols the libc " + libc_dir + " does not define:\n  " + "\n  ".join(missing))
@@ -381,7 +389,9 @@ def main(argv: list[str]) -> int:
     root = cache_root(cache)
     for arch in arches:
         libc_dir = libc
-        if libc_dir == "" and arch not in (HOST, WASM32):
+        if libc_dir == "" and arch == WASM32:
+            libc_dir = wasm32_libc()
+        elif libc_dir == "" and arch != HOST:
             libc_dir, why = staticlink.find_libc(arch, None)
             if libc_dir == "":
                 die("no LLVM-libc for " + arch + " (" + why + "); build it with "

@@ -1,7 +1,7 @@
 """WebAssembly: the wasm32-wasi target and the wasm bootstrap (docs/checklists/wasm.md)
 .
 
-Everything here needs the WASI SDK (``tools/wasi_sdk.py``; a test without it
+Everything here needs LLVM-libc for wasm32 (``tools/llvm_libc_wasm_build.py``; a test without it
 is skipped with a printed reason).  A module runs under ``$CHARMI_WASM_RUNNER``
 (a command prefix, e.g. ``wasmtime run --dir . --dir /``), else wasmtime on
 PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
@@ -42,6 +42,8 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
+import cbuild
+import llvm_libc_wasm_build
 import staticlink
 import targets
 import wasm_seed
@@ -54,14 +56,19 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 TRIPLE = "wasm32-wasi"
 
 
-def sdk() -> str | None:
-    given = os.environ.get("CHARMI_WASI_SDK", "")
-    if given:
-        d = given
-    else:
-        base = os.environ.get("XDG_CACHE_HOME", "") or os.path.join(os.path.expanduser("~"), ".cache")
-        d = os.path.join(base, "charmc", "wasi-sdk")
-    return d if os.path.isfile(os.path.join(d, "bin", "clang")) else None
+def wasm_libc() -> str | None:
+    d = llvm_libc_wasm_build.find_wasm_libc()
+    return d if d else None
+
+
+def find_wasm_ld() -> list[str] | None:
+    wld = shutil.which("wasm-ld")
+    if wld:
+        return [wld]
+    zig = shutil.which("zig")
+    if zig:
+        return [zig, "wasm-ld"]
+    return None
 
 
 _interp_lock = threading.Lock()
@@ -128,10 +135,11 @@ def run_module(wasm: str, args: list[str], cwd: str, env: dict[str, str] | None 
                           timeout=scaled(timeout))
 
 
-def need_sdk(t: unittest.TestCase) -> None:
-    if sdk() is None:
-        print("skip: no WASI SDK (install it with `uv run python tools/wasi_sdk.py`)", file=sys.stderr)
-        t.skipTest("no WASI SDK")
+def need_wasm_libc(t: unittest.TestCase) -> None:
+    if wasm_libc() is None:
+        print("skip: no LLVM-libc for wasm32 (build with `uv run --group libcbuild python tools/deps.py build llvm-libc-wasm`)",
+              file=sys.stderr)
+        t.skipTest("no LLVM-libc for wasm32")
 
 
 class TripleTests(unittest.TestCase):
@@ -177,8 +185,7 @@ def clang22() -> str | None:
             m = re.search(r"clang version (\d+)", v)
             if m and int(m.group(1)) >= 22:
                 return c
-    s = sdk()
-    return os.path.join(s, "bin", "clang") if s else None
+    return None
 
 
 class LayoutTests(unittest.TestCase):
@@ -231,8 +238,14 @@ int main(void) {
 
 
 class FactsTests(unittest.TestCase):
-    def test_wasi_constants_are_the_sdks(self):
-        need_sdk(self)
+    def test_wasi_constants_match_llvm_libc_wasm_headers(self):
+        need_wasm_libc(self)
+        wld = find_wasm_ld()
+        if wld is None:
+            self.skipTest("no wasm-ld or zig on PATH")
+        libc = wasm_libc()
+        clang = cbuild.find_clang()
+        res_inc = os.path.join(cbuild.clang_resource_dir(clang), "include")
         with open(os.path.join(REPO, "std", "sys", "wasi.charmi"), encoding="utf-8") as f:
             std = {m.group(1): int(m.group(2), 0) for m in
                    re.finditer(r"^pub\(package\) const ([A-Z_0-9]+): [a-z0-9]+ = (0x[0-9a-f]+|-?[0-9]+)$", f.read(),
@@ -244,12 +257,23 @@ class FactsTests(unittest.TestCase):
             std[f"layout{k}"] = int(v)
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "facts.c")
+            obj = os.path.join(tmp, "facts.o")
             with open(src, "w", encoding="utf-8") as f:
                 f.write(FACTS_C)
             wasm = os.path.join(tmp, "facts.wasm")
-            p = subprocess.run([os.path.join(sdk(), "bin", "clang"), "--target=wasm32-wasip1", src, "-o", wasm],
+            p = subprocess.run([clang, "--target=wasm32-unknown-wasip1", "-O2", "-mbulk-memory",
+                                "-nostdinc", "-isystem", res_inc, "-isystem", os.path.join(libc, "include"),
+                                "-c", src, "-o", obj],
                                capture_output=True, text=True, timeout=scaled(120))
             self.assertEqual(p.returncode, 0, p.stderr)
+            p2 = subprocess.run(wld + ["-m", "wasm32", "--gc-sections",
+                                       os.path.join(libc, "lib", "crt1.o"), obj,
+                                       os.path.join(libc, "lib", "libc.a"),
+                                       os.path.join(libc, "lib", "libm.a"),
+                                       os.path.join(libc, "lib", "libclang_rt.builtins-wasm32.a"),
+                                       "-o", wasm],
+                                capture_output=True, text=True, timeout=scaled(120))
+            self.assertEqual(p2.returncode, 0, p2.stderr)
             r = run_module(wasm, [], tmp)
             self.assertEqual(r.returncode, 0, r.stderr)
         seen = 0
@@ -444,7 +468,7 @@ class BuildTests(unittest.TestCase):
     def test_cached_build_keeps_the_main_stack(self):
         # A build-cache hit links like the compile that stored it: `--main-stack` reaches wasm-ld's
         # `-z stack-size` (it once fell back to the 8 MiB default on a hit, so the wasm seed built warm differed).
-        need_sdk(self)
+        need_wasm_libc(self)
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "hello.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -462,7 +486,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(outs[0], outs[3])
 
     def test_hello_runs(self):
-        need_sdk(self)
+        need_wasm_libc(self)
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "hello.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -479,7 +503,7 @@ class BuildTests(unittest.TestCase):
     def test_charmc_test_runs_the_tests_under_the_wasi_runner(self):
         # `charmc test --target wasm32-wasi`: each test in its own process under the runtime, its
         # verdict through a file (a WASI module has no descriptor 3).
-        need_sdk(self)
+        need_wasm_libc(self)
         if shutil.which("wasmtime") is None and not os.environ.get("CHARMI_WASM_RUNNER"):
             self.skipTest("no WASI runtime (wasmtime or $CHARMI_WASM_RUNNER)")
         src = 'import std.testing\n\ntest "passes" {\n    testing.expect(1 + 1 == 2)?\n}\n\n' \
@@ -529,7 +553,7 @@ class BuildTests(unittest.TestCase):
     def test_awslc_hashes_link_and_run(self):
         # awslc-safe M4a: std.crypto.hash is aws-lc's, linked from the wasm32 entry
         # (`tools/awslc_build.py --arch wasm32`); charmc's own build cache hashes this way in the seed.
-        need_sdk(self)
+        need_wasm_libc(self)
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "h.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -548,7 +572,7 @@ class BuildTests(unittest.TestCase):
                 f.write(AEAD_CIPHERS)
             r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            if sdk() is None:
+            if wasm_libc() is None:
                 return  # check-only without the SDK
             wasm = os.path.join(tmp, "c.wasm")
             r = build(src, wasm)
@@ -577,7 +601,7 @@ class BuildTests(unittest.TestCase):
                 f.write(THREADS)
             r = charmc(["check", src, "--target", TRIPLE, "--error-format=short"], cwd=tmp)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            if sdk() is None:
+            if wasm_libc() is None:
                 return  # check-only without the SDK
             r = build(src, os.path.join(tmp, "t.wasm"))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -603,7 +627,7 @@ class InterpTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_runs_a_charmi_program(self):
-        need_sdk(self)
+        need_wasm_libc(self)
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "hello.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -617,7 +641,7 @@ class InterpTests(unittest.TestCase):
             self.assertEqual(p.stdout, "hello from wasm\none\ntwo\nhi\nwritten by wasm\n")
 
     def test_exit_status_and_trap(self):
-        need_sdk(self)
+        need_wasm_libc(self)
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "x.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -816,7 +840,7 @@ class SeedTests(unittest.TestCase):
     def test_check_reproduces_the_seed(self):
         # the seed rebuilds bit for bit from the commit it records.  Here only when this tree's charmc/ and
         # std/ are that commit's (right after a refresh); later `git checkout COMMIT && tools/wasm_seed.py --check`.
-        need_sdk(self)
+        need_wasm_libc(self)
         if not self._seed_is_heads():
             self.skipTest("charmc/ or std/ changed since the seed's commit")
         p = subprocess.run([sys.executable, os.path.join(REPO, "tools", "wasm_seed.py"), "--check"],
@@ -851,7 +875,7 @@ class SeedStackTests(unittest.TestCase):
         # A count, not a time: P0202's bound of `charmi:env_start` against STACK_BUDGET.  The bound needs LLVM's frame
         # sizes, so this is the seed's whole -O2 build (about 6 min, 3 GB): full tier only (the quick tier's lanes would be
         # held red by a memory kill), and through charmc-slot like every direct -O2 HEAD build (CLAUDE.md).
-        need_sdk(self)
+        need_wasm_libc(self)
         sys.path.insert(0, os.path.join(REPO, "tools"))
         import wasm_seed  # noqa: E402
         flags = list(wasm_seed.FLAGS)
@@ -935,7 +959,7 @@ def corpus_one(path: str) -> tuple[str, str]:
 class WasmCorpusTests(unittest.TestCase):
     @corpus_wide
     def test_corpus_runs_on_wasm(self):
-        need_sdk(self)
+        need_wasm_libc(self)
         items = corpus_slice(corpus_programs())
         with ThreadPoolExecutor(max_workers=max(1, workers())) as pool:
             results = list(zip(items, pool.map(corpus_one, items)))

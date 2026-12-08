@@ -72,7 +72,7 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(self.labels("aarch64-macos", "aarch64-macos"),
                          ["llvm+clang+lld aarch64", "llvm-libc overlay aarch64-macos",
                           "aws-lc host", "sqlite host", "blake2 host", "wasm seed"])
-        self.assertEqual(self.labels("wasm32-wasi", "x86_64-linux"), ["wasi-sdk 34.0", "aws-lc wasm32", "blake2 wasm32"])
+        self.assertEqual(self.labels("wasm32-wasi", "x86_64-linux"), ["llvm-libc wasm32", "aws-lc wasm32", "blake2 wasm32"])
 
 
 class WorkflowTests(unittest.TestCase):

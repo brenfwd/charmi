@@ -480,14 +480,13 @@ class CachedCompilerTests(unittest.TestCase):
 
 
 class CiCacheTests(unittest.TestCase):
-    def test_the_wasi_sdk_stays_visible_after_ci_isolates_its_cache(self):
-        # ci.sh gives each run an empty $XDG_CACHE_HOME; the WASI SDK lives in the caller's, so ci.sh must name it in
-        # CHARMI_WASI_SDK first (the cross stage's wasm corpus skipped silently in every gate until 2026-11-15)
+    def test_the_llvm_libc_cache_stays_visible_after_ci_isolates_its_cache(self):
+        # ci.sh gives each run an empty $XDG_CACHE_HOME; the LLVM-libc cache (including llvm-libc-wasm) lives
+        # in the caller's, so ci.sh must export CHARMI_LLVM_LIBC_CACHE from caller_xdg_cache.
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
             text = f.read()
-        export_sdk = text.index("export CHARMI_WASI_SDK")
-        isolate = text.index("XDG_CACHE_HOME=$logs/cache")
-        self.assertLess(export_sdk, isolate)
+        self.assertIn("CHARMI_LLVM_LIBC_CACHE=${caller_xdg_cache:-$HOME/.cache}/charmc/llvm-libc", text)
+        self.assertIn("export CHARMI_LLVM_LIBC_CACHE", text)
 
 
 class PreflightFmtOutputTests(unittest.TestCase):

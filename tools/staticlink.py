@@ -125,7 +125,7 @@ def cache_entries(arch: str) -> list[str]:
     for name in names:
         d = os.path.join(root, name)
         marker = os.path.join(d, "COMPLETE")
-        if name.startswith(("openssl-", "awslc-", "sqlite-")):
+        if name.startswith(("openssl-", "awslc-", "sqlite-", "llvm-libc-overlay-", "llvm-libc-wasm-")):
             continue
         if ("-" + arch + "-") in name and os.path.isfile(marker) and check_dir(d, arch) == "":
             found.append((os.path.getmtime(marker), d))
