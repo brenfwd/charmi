@@ -671,6 +671,8 @@ def cmd_add(args: argparse.Namespace) -> int:
 
 PRECHECK_TREE = "~/.cache/charmi-tmp/queue-add-lint-{}"  # the worktree of precheck slot N, kept between adds (build caches)
 PRECHECK_TIMEOUT = 300  # seconds per precheck command (preflight and regen take seconds; a timeout is red)
+COLD_PRECHECK_TIMEOUT = 1200  # the first run in a slot that never went green: caches may be cold
+WARM_MARK = os.path.join("build", ".precheck-warm")  # in a slot worktree once a precheck went green there
 TEST_TIMEOUT = 2700  # seconds for the lane's own `./x test` at `add` (the full test_wasm took 59 min under load, 2026-12-08)
 GENERATED_OUTPUTS = ("editors/vscode/test/grammar/spec", "charmc/src/backend/staticlink/recipes.charmi")
 
@@ -681,6 +683,36 @@ def precheck_dir() -> str:
 
 def precheck_tree(index: int) -> str:
     return os.path.expanduser(PRECHECK_TREE.format(index))
+
+
+def seed_from_sibling(tree: str) -> str:
+    """Copy (reflink when the filesystem can) the build cache of the warmest other precheck worktree, the old
+    shared `queue-add-lint` included, into the new `tree`, so a cold slot is no slower than a kept one.
+    The donor, "" when there is none."""
+    stem = os.path.expanduser(PRECHECK_TREE.format("")).rstrip("-")
+    donors = [d for d in glob.glob(stem) + glob.glob(stem + "-*") if d != tree and os.path.isdir(os.path.join(d, "build"))]
+    if not donors:
+        return ""
+    donor = max(donors, key=lambda d: os.path.getmtime(os.path.join(d, "build")))
+    copied = subprocess.run(["cp", "-a", "--reflink=auto", os.path.join(donor, "build"), os.path.join(tree, "build")],
+                            check=False, capture_output=True)
+    return donor if copied.returncode == 0 else ""
+
+
+def precheck_timeout(tree: str) -> int:
+    """`PRECHECK_TIMEOUT` in a warm slot; a longer one (said once) while this slot has never been green."""
+    if os.path.exists(os.path.join(tree, WARM_MARK)):
+        return PRECHECK_TIMEOUT
+    print(f"queue: first precheck in a new slot ({tree}): caches are cold, allowing {COLD_PRECHECK_TIMEOUT // 60} min",
+          flush=True)
+    return COLD_PRECHECK_TIMEOUT
+
+
+def mark_warm(tree: str) -> None:
+    mark = os.path.join(tree, WARM_MARK)
+    os.makedirs(os.path.dirname(mark), exist_ok=True)
+    with open(mark, "w", encoding="utf-8") as f:
+        f.write(now() + "\n")
 
 
 def timed_out(timeout: float) -> str:
@@ -703,6 +735,7 @@ def merged_tree(top: str, tip: str, tree: str) -> str:
         with file_lock("add-worktree.lock"):  # git's own locks do not cover two `worktree add`s at once
             if git(top, "worktree", "add", "-q", "--detach", tree, ORIGIN_TRUNK).returncode != 0:
                 return "cannot be checked: the precheck worktree cannot be created"
+        seed_from_sibling(tree)
     git(tree, "reset", "-q", "--hard")
     git(tree, "clean", "-qfd")
     if git(tree, "checkout", "-q", "--detach", rev(top, ORIGIN_TRUNK)).returncode != 0:
@@ -724,15 +757,17 @@ def merged_precheck(top: str, tip: str, tree: str) -> str:
     why = merged_tree(top, tip, tree)
     if why:
         return why
-    ok, out = run_in(tree, [os.path.join(tree, "x"), "preflight"], PRECHECK_TIMEOUT)
+    timeout = precheck_timeout(tree)
+    ok, out = run_in(tree, [os.path.join(tree, "x"), "preflight"], timeout)
     if not ok:
         return (f"fails `./x preflight` (`./x ratchet --update`, `./x fmt`, split a long file):\n"
                 f"{last_lines(out, 12)}")
-    ok, out = run_in(tree, ["sh", os.path.join(tree, "tools", "coord", "regen.sh"), "--no-commit"], PRECHECK_TIMEOUT)
+    ok, out = run_in(tree, ["sh", os.path.join(tree, "tools", "coord", "regen.sh"), "--no-commit"], timeout)
     drift = [line[3:] for line in git(tree, "status", "--porcelain", "--", *GENERATED_OUTPUTS).stdout.splitlines()]
     if not ok or drift:
         return ("has regen drift (`./x regen`, commit the generated files, push):\n"
                 + (last_lines(out, 12) if not ok else "\n".join(drift[:12])))
+    mark_warm(tree)
     return ""
 
 

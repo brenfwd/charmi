@@ -1,12 +1,16 @@
 """tools/coord/precheck_slots.py: parallel `queue add` prechecks, admission by line, slots and memory."""
+import contextlib
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools", "coord"))
 import precheck_slots as ps  # noqa: E402
+import queue_runner as qr  # noqa: E402
 
 OTHER = 1  # a pid that is alive and not ours
 
@@ -91,6 +95,53 @@ class SlotsTest(unittest.TestCase):
         self.other("trunk-green-4", ps.WAITING, priority=True, since=2.0, pid=os.getpid())
         self.assertEqual(ps.describe(self.dir, now=34 * 60 + 5.0),
                          "wasm-libc (tests, 34m), trunk-green-4 (waiting, 34m, priority)")
+
+
+class WarmSlotTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        patch = mock.patch.object(qr, "PRECHECK_TREE", os.path.join(self.root, "queue-add-lint-{}"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def tree(self, name, cache=None):
+        path = os.path.join(self.root, name)
+        os.makedirs(os.path.join(path, "build"))
+        if cache:
+            with open(os.path.join(path, "build", "cache"), "w", encoding="utf-8") as f:
+                f.write(cache)
+        return path
+
+    def test_a_new_slot_copies_the_build_cache_of_the_old_shared_dir(self):
+        self.tree("queue-add-lint", cache="old")
+        new = os.path.join(self.root, "queue-add-lint-1")
+        os.makedirs(new)
+        self.assertEqual(qr.seed_from_sibling(new), os.path.join(self.root, "queue-add-lint"))
+        with open(os.path.join(new, "build", "cache"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "old")
+
+    def test_the_warmest_sibling_seeds_and_the_slot_itself_does_not(self):
+        old = self.tree("queue-add-lint", cache="old")
+        warm = self.tree("queue-add-lint-0", cache="warm")
+        os.utime(os.path.join(old, "build"), (1, 1))
+        new = self.tree("queue-add-lint-1")
+        os.rmdir(os.path.join(new, "build"))
+        self.assertEqual(qr.seed_from_sibling(new), warm)
+
+    def test_no_donor_gives_no_seed(self):
+        new = os.path.join(self.root, "queue-add-lint-2")
+        os.makedirs(new)
+        self.assertEqual(qr.seed_from_sibling(new), "")
+
+    def test_a_slot_never_green_gets_the_long_timeout_until_marked(self):
+        new = self.tree("queue-add-lint-3")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(qr.precheck_timeout(new), qr.COLD_PRECHECK_TIMEOUT)
+        self.assertIn("caches are cold", out.getvalue())
+        qr.mark_warm(new)
+        self.assertEqual(qr.precheck_timeout(new), qr.PRECHECK_TIMEOUT)
 
 
 if __name__ == "__main__":
