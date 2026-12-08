@@ -609,6 +609,16 @@ T2_STAGES=$($VERDICT tiers | sed -n 's/^t2 //p')
 TIER=full
 full_due "$sha" || TIER=fast
 echo "master-ci: $sha $TIER tier"
+# The downstream canary (tools/coord/canary.py), both tiers: HEAD's -O2 charmc (the build above, shared) checks Tuff's and
+# fridgie's current trees (~5 min, 3 GB) beside the tier.  It never changes the verdict (a bisect cannot rerun it); red
+# files a bug naming the merges since the last canary-green trunk.
+canary_pid=""
+if [ "$c" -eq 0 ] && [ -f tools/coord/canary.py ]; then
+    head_charmc=$(uv run python -c 'from tests import compiler; print(compiler.wasm_local_binary())' 2>/dev/null)
+    ( mem_wait && timeout 3000 python3 -I tools/coord/canary.py --compiler "$head_charmc" --stdlib "$PWD/std" ) \
+        > "$O/$sha.canary.log" 2>&1 &
+    canary_pid=$!
+fi
 if [ "$c" -ne 0 ]; then
     line=$($VERDICT judge "$sha" --record "build:$c:$O/$sha.build.log")
 elif [ "$TIER" = fast ]; then
@@ -652,6 +662,17 @@ release_slots
 verdict=$(echo "$line" | cut -d' ' -f2)
 fail=""
 [ "$verdict" != RED ] || fail=$(echo "$line" | cut -d' ' -f3-)
+# canary_join: the canary's result, a line of <sha>.out; red files the bug (before a bisect moves the worktree)
+canary_note=""
+if [ -n "$canary_pid" ]; then
+    wait "$canary_pid"
+    case $? in
+        0) echo "$sha" > "$O/canary-green"; canary_note="canary: green" ;;
+        1) canary_note="canary: RED (new errors on a downstream app: $O/$sha.canary.log)"
+           python3 -I tools/coord/canary.py bug "$sha" --since "$(cat "$O/canary-green" 2>/dev/null)" --log "$O/$sha.canary.log" ;;
+        *) canary_note="canary: not run (see $O/$sha.canary.log)" ;;
+    esac
+fi
 # the full tier's cadence starts again from this run (master_ci_plan.py tier)
 [ "$TIER" != full ] || echo "$sha" > "$O/full.stamp"
 # A RED verdict is `latest` at once, not after the bisect (hours): queue_waiting's age and `./x st` see it.  Not
@@ -748,6 +769,7 @@ fi
     grep -E '^irhash|IR keys' "$O/$sha.main.log" 2>/dev/null | tail -2
     grep '^interp-audit' "$O/$sha.audit.log" 2>/dev/null | tail -1
     [ -z "$vsix_note" ] || echo "$vsix_note"
+    [ -z "$canary_note" ] || echo "$canary_note"
     [ -z "$culprit" ] || echo "culprit: $(cat "$O/culprit")"
     [ -z "$bisect_note" ] || echo "note: $bisect_note"
     echo "$line"

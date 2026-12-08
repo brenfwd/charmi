@@ -100,6 +100,7 @@ ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
+import canary
 import lane_class
 import master_ci_plan
 import merge_drivers
@@ -465,7 +466,21 @@ def push_lock():
     return file_lock(PUSH_LOCK)
 
 
+def canary_note(worktree: str, lane: str, tip: str) -> None:
+    """Say, for a lane that can change what charmc accepts of the downstream apps (checkers, sema, std), that master-ci's
+    canary checks them after it lands, and how to run it first.  Not a check here: it needs an -O2 build of the merged tree
+    (minutes and GBs per lane); master-ci builds that tree anyway (tools/coord/canary.py)."""
+    try:
+        paths = list(lane_class.changed_lines(worktree, ORIGIN_TRUNK, tip))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    if canary.touches_canary_paths(paths):
+        print(f"queue: {lane} touches checkers/sema/std: master-ci runs the downstream canary (Tuff, fridgie) once it lands; "
+              f"run it first with your -O2 charmc: ./x canary --compiler build/wasm-bin/charmc --stdlib std", file=sys.stderr)
+
+
 def classified(worktree: str, lane: str, tip: str) -> tuple[str, list[str]]:
+
     """lane_class.classify of the lane: (FAST, OPTIMISTIC or GATED, why); GATED, logged, when it fails."""
     try:
         return lane_class.classify(worktree, ORIGIN_TRUNK, tip, queue_dir())
@@ -619,6 +634,7 @@ def cmd_add(args: argparse.Namespace) -> int:
                 return 1
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
+    canary_note(top, lane, tip)
     # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
     smoke = args.smoke and lane_path == GATED
     if smoke and not run_smoke(lane, tip, args.tests):

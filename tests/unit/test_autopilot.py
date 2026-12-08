@@ -12,6 +12,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools", "coord"))
 import autopilot as ap  # noqa: E402
+import queue_runner  # noqa: E402
 
 TRUNK_REF = ap.ORIGIN_TRUNK
 OK = ap.Result(0, "")
@@ -225,6 +226,47 @@ class PassTests(unittest.TestCase):
         self.assertEqual(self.charmc(), "old")
         self.assertEqual(state["installed"], "a" * 40)
         self.assertIn("previous compiler kept", self.log_text())
+
+    def install_with_canary(self, changed: str, code: int, out: str = "") -> dict:
+        """An install whose bootstrap leaves a "new" compiler and whose canary run exits `code`."""
+        self.world.when("diff --name-only", out=changed)
+        self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
+        self.world.when("canary.py", code, out)
+        self.world.when("try run", 0, "smoke ok\n")
+
+        def bootstrap_replaces(cmd, cwd, timeout, stdin=""):
+            if cmd[-2:] == ["./x", "bootstrap"]:
+                with open(os.path.join(self.main, "build", "bin", "charmc"), "w") as f:
+                    f.write("new")
+            return self.world.run(cmd, cwd, timeout, stdin)
+
+        self.env.run = bootstrap_replaces
+        state = {"installed": "a" * 40}
+        ap.install_pass(self.env, state)
+        return state
+
+    def test_new_canary_errors_hold_the_install(self):
+        report = "canary tuff: 51 errors (baseline 1, tip abc), 50 new, 140 s\n  src/a.charmi:3: B0103 bad\n"
+        state = self.install_with_canary("charmc/src/checkers/borrow.charmi\n", 1, report)
+        self.assertEqual(self.charmc(), "old")
+        self.assertEqual(state["installed"], "a" * 40)
+        self.assertIn(f"INSTALL HELD {self.trunk[:9]} canary: 50 new errors (tuff)", self.log_text())
+        with open(queue_runner.bugs_path()) as f:
+            self.assertIn("canary-held-" + self.trunk[:9], f.read())
+
+    def test_clean_canary_installs(self):
+        state = self.install_with_canary("std/a.charmi\n", 0, "canary tuff: 1 errors (baseline 1, tip abc), 0 new, 140 s\n")
+        self.assertEqual(self.charmc(), "new")
+        self.assertEqual(state["installed"], self.trunk)
+
+    def test_canary_that_cannot_run_does_not_hold(self):
+        state = self.install_with_canary("std/a.charmi\n", 2)
+        self.assertEqual(state["installed"], self.trunk)
+
+    def test_canary_is_skipped_when_no_checker_sema_or_std_changed(self):
+        state = self.install_with_canary("charmc/src/lsp/a.charmi\n", 1, "canary tuff: 9 errors (baseline 1, tip a), 8 new, 1 s\n")
+        self.assertEqual(state["installed"], self.trunk)
+        self.assertFalse(self.world.ran("canary.py"))
 
     def test_install_ignores_a_move_without_compiler_inputs(self):
         self.world.when("diff --name-only", out="docs/a.md\n")

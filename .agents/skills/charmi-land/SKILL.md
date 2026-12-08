@@ -13,6 +13,11 @@ description: >-
 1. `./x fmt <paths you touched>`
 2. `./x q regen` only if VS Code spec snapshots or decisions changed.  A change to what charmc dumps for a curated
    case: `./x run -- uv run python tests/charmc/golden.py --update` and commit the readable diff.
+   Downstream canary: a lane in `charmc/src/checkers/`, `sema/` or `std/` (`./x queue add` says so) can break Tuff or
+   fridgie while its unit tests pass (alloc-sync-2, bt5-neon: 40 and 50 false errors).  master-ci runs `./x canary` on every
+   trunk (~5 min, beside its tier; red files a bug naming the merges since the last green).  Run it first, with your -O2
+   build, when the lane changes borrow, move or type rules: `./x canary --compiler build/wasm-bin/*/charmc --stdlib std`
+   (exit 1 and the first 10 new errors; baseline = the installed charmc on the app's current tip).
 3. `./x q test <the tests you added or touched>` -- these names become `GATE_TESTS` -- and, for a compiler or std
    change, the corpus it can affect (`./x q test -k run/ -k reject/`).  **The last such run must come after your
    last code commit.**  If it did not, the report's first line says so in bold.
