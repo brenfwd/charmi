@@ -143,6 +143,27 @@ class WarmSlotTest(unittest.TestCase):
         qr.mark_warm(new)
         self.assertEqual(qr.precheck_timeout(new), qr.PRECHECK_TIMEOUT)
 
+    def test_the_seed_step_raises_the_timeout_and_load_scales_it(self):
+        new = self.tree("queue-add-lint-4")
+        qr.mark_warm(new)
+        with mock.patch.object(qr, "load_factor", return_value=1.0):
+            self.assertEqual(qr.precheck_timeout(new, seed_step=True), qr.SEED_PRECHECK_TIMEOUT)
+        with mock.patch.object(qr, "load_factor", return_value=2.0):
+            self.assertEqual(qr.precheck_timeout(new, seed_step=True), 2 * qr.SEED_PRECHECK_TIMEOUT)
+        with mock.patch.object(qr, "load_factor", return_value=100.0):
+            self.assertEqual(qr.precheck_timeout(new, seed_step=True), qr.MAX_PRECHECK_TIMEOUT)
+
+    def test_a_timeout_names_its_step_and_is_not_a_lane_failure(self):
+        why = qr.precheck_timeout_why("./x preflight", 900)
+        self.assertTrue(why.startswith(qr.PRECHECK_TIMED_OUT))
+        self.assertIn("./x preflight", why)
+        self.assertIn("add again", why)
+        with mock.patch.object(qr, "merged_tree", return_value=""), \
+                mock.patch.object(qr, "seed_step_changed", return_value=True), \
+                mock.patch.object(qr, "run_in", return_value=(False, qr.timed_out(900))), \
+                mock.patch.object(qr, "precheck_timeout", return_value=900):
+            self.assertTrue(qr.merged_precheck("top", "tip", "tree").startswith(qr.PRECHECK_TIMED_OUT))
+
 
 if __name__ == "__main__":
     unittest.main()

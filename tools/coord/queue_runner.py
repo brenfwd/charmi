@@ -106,6 +106,7 @@ import master_ci_plan
 import merge_drivers
 import merge_queue
 import precheck_slots
+import preflight_incr
 import base_results
 import queue_policy as policy
 import seed_step
@@ -637,6 +638,9 @@ def cmd_add(args: argparse.Namespace) -> int:
                         continue
                     slot.stage(stage)
                     red = check()
+                    if red.startswith(PRECHECK_TIMED_OUT):
+                        print(f"queue: {lane} ({tip[:8]}): {red}", file=sys.stderr)
+                        return RETRY_EXIT
                     if red:
                         print(f"queue: {lane} ({tip[:8]}) merged onto {ORIGIN_TRUNK} {red}\n"
                               f"queue: not queued; fix, push and add again ({flag} skips this check)", file=sys.stderr)
@@ -672,6 +676,10 @@ def cmd_add(args: argparse.Namespace) -> int:
 
 PRECHECK_TREE = "~/.cache/charmi-tmp/queue-add-lint-{}"  # the worktree of precheck slot N, kept between adds (build caches)
 PRECHECK_TIMEOUT = 300  # seconds per precheck command (preflight and regen take seconds; a timeout is red)
+SEED_PRECHECK_TIMEOUT = 900  # preflight also stage-1-checks the whole compiler (charmc/src/main.charmi): ~1 min idle, minutes loaded
+MAX_PRECHECK_TIMEOUT = 2400  # the cap of the load scaling
+PRECHECK_TIMED_OUT = "precheck timed out"  # starts the text of a timeout: not the lane's failure
+RETRY_EXIT = 75  # EX_TEMPFAIL: `add` gave no verdict
 COLD_PRECHECK_TIMEOUT = 1200  # the first run in a slot that never went green: caches may be cold
 WARM_MARK = os.path.join("build", ".precheck-warm")  # in a slot worktree once a precheck went green there
 TEST_TIMEOUT = 2700  # seconds for the lane's own `./x test` at `add` (the full test_wasm took 59 min under load, 2026-12-08)
@@ -700,13 +708,32 @@ def seed_from_sibling(tree: str) -> str:
     return donor if copied.returncode == 0 else ""
 
 
-def precheck_timeout(tree: str) -> int:
-    """`PRECHECK_TIMEOUT` in a warm slot; a longer one (said once) while this slot has never been green."""
+def load_factor() -> float:
+    """1.0 on an idle host, more as the 1-minute load average passes the CPU count."""
+    try:
+        return max(1.0, os.getloadavg()[0] / (os.cpu_count() or 1))
+    except OSError:
+        return 1.0
+
+
+def precheck_timeout(tree: str, seed_step: bool = False) -> int:
+    """`PRECHECK_TIMEOUT` in a warm slot; a longer one (said once) while this slot has never been green.  With the
+    seed whole-compiler step (`seed_step`) at least `SEED_PRECHECK_TIMEOUT`, scaled by the host load, capped."""
     if os.path.exists(os.path.join(tree, WARM_MARK)):
-        return PRECHECK_TIMEOUT
-    print(f"queue: first precheck in a new slot ({tree}): caches are cold, allowing {COLD_PRECHECK_TIMEOUT // 60} min",
-          flush=True)
-    return COLD_PRECHECK_TIMEOUT
+        base = PRECHECK_TIMEOUT
+    else:
+        print(f"queue: first precheck in a new slot ({tree}): caches are cold, allowing {COLD_PRECHECK_TIMEOUT // 60} min",
+              flush=True)
+        base = COLD_PRECHECK_TIMEOUT
+    if not seed_step:
+        return base
+    return min(MAX_PRECHECK_TIMEOUT, int(max(base, SEED_PRECHECK_TIMEOUT) * load_factor()))
+
+
+def seed_step_changed(top: str, tree: str) -> bool:
+    """Whether the lane (merged in `tree`) changes what the seed's whole-compiler check covers."""
+    changed = git(tree, "diff", "--name-only", rev(top, ORIGIN_TRUNK), "HEAD").stdout.split()
+    return bool(preflight_incr.seed_entries(changed, tree))
 
 
 def mark_warm(tree: str) -> None:
@@ -718,6 +745,11 @@ def mark_warm(tree: str) -> None:
 
 def timed_out(timeout: float) -> str:
     return f"timed out after {timeout} s"
+
+
+def precheck_timeout_why(step: str, timeout: int) -> str:
+    return (f"{PRECHECK_TIMED_OUT}: `{step}` was still running after {timeout} s (the host is loaded); this is not a "
+            f"failure of the lane, add again")
 
 
 def run_in(tree: str, argv: list[str], timeout: int) -> tuple[bool, str]:
@@ -758,12 +790,16 @@ def merged_precheck(top: str, tip: str, tree: str) -> str:
     why = merged_tree(top, tip, tree)
     if why:
         return why
-    timeout = precheck_timeout(tree)
+    timeout = precheck_timeout(tree, seed_step_changed(top, tree))
     ok, out = run_in(tree, [os.path.join(tree, "x"), "preflight"], timeout)
+    if out == timed_out(timeout):
+        return precheck_timeout_why("./x preflight", timeout)
     if not ok:
         return (f"fails `./x preflight` (`./x ratchet --update`, `./x fmt`, split a long file):\n"
                 f"{last_lines(out, 12)}")
     ok, out = run_in(tree, ["sh", os.path.join(tree, "tools", "coord", "regen.sh"), "--no-commit"], timeout)
+    if out == timed_out(timeout):
+        return precheck_timeout_why("regen.sh", timeout)
     drift = [line[3:] for line in git(tree, "status", "--porcelain", "--", *GENERATED_OUTPUTS).stdout.splitlines()]
     if not ok or drift:
         return ("has regen drift (`./x regen`, commit the generated files, push):\n"
