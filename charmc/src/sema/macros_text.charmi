@@ -6,6 +6,9 @@ import diagnostics.Text
 import diagnostics.oom
 import frontend.lexer.Kind
 import frontend.lexer.token_list.TokenArena
+import frontend.parser.CAST_BP
+import frontend.parser.COMPARE_BP
+import frontend.parser.binary_bp
 import sema.macros.Code
 import sema.macros.KEY_HASH_MIN
 import sema.macros.MGroup
@@ -83,14 +86,140 @@ pub fn text_walk(
                 let g = c.group(w.g)?
                 let (_, cl) = delim_text(g.delim)
                 if cl.len > 0 { part(out, first, cl)? }
+                if g.delim == INVISIBLE {
+                    let up = st.last()?
+                    if needs_parens(ds, tk, c, up.v, up.k -% 1) { part(out, first, ")")? }
+                }
             }
             continue
         }
         push_walk(st, Walk { v: w.v, k: w.k +% 1, g: w.g })?
         let t = c.tree(w.v, w.k)?
+        if needs_parens(ds, tk, c, w.v, w.k) { part(out, first, "(")? }
         tree_text_into_step(ds, tk, c, t, out, first, st)?
     }
     Ok()
+}
+
+const INVISIBLE: u8 = 3
+/// Binding power of a prefix operator's result: tighter than `as`.
+const PREFIX_BP: u8 = 14
+const ATOM_BP: u8 = 255
+/// `..`: the loosest operator, not associative.
+const RANGE_BP: u8 = 1
+
+/// The binary binding power of operator text `s` (0 if it is not one): the
+/// parser's own table plus `as` and `is`.
+fn op_bp(s: []u8) u8 {
+    if s == "as" { return CAST_BP }
+    if s == "is" { return COMPARE_BP }
+    binary_bp(s)
+}
+
+fn is_prefix_text(s: []u8) bool {
+    s == "-" or
+        s == "~" or
+        s == "not" or
+        s == "try" or
+        s == "&" or
+        s == "*" or
+        s == "**" or
+        s == "?" or
+        s == "??"
+}
+
+/// Keywords that open a loosely binding expression (nothing outside binds to
+/// their right end).
+fn is_loose_kw(s: []u8) bool {
+    s == "if" or
+        s == "match" or
+        s == "for" or
+        s == "while" or
+        s == "loop" or
+        s == "return" or
+        s == "break" or
+        s == "fn" or
+        s == "|"
+}
+
+fn is_word_start(ch: u8) bool {
+    ch == 95 or
+        ch == 34 or
+        ch == 39 or
+        (ch >= 48 and ch <= 57) or
+        (ch >= 65 and ch <= 90) or
+        (ch >= 97 and ch <= 122)
+}
+
+/// Whether tree `i` of list `v` ends an operand (a group, identifier or
+/// literal), so that an operator after it is binary.
+fn ends_operand(ds: &Diagnostics, tk: &TokenArena, c: &Code, v: u32, i: u32) bool {
+    let t = c.tree(v, i) ?? return false
+    if t.group { return true }
+    let s = tok_text(ds, tk, c, t.id)
+    if s.len == 0 or op_bp(s) > 0 or is_prefix_text(s) { return false }
+    is_word_start(s[0])
+}
+
+/// The binding power of the expression tokens `v`: that of its loosest
+/// top-level binary operator, `PREFIX_BP` for a prefix form, 0 for a loose
+/// keyword form, else `ATOM_BP`.
+fn expr_bp(ds: &Diagnostics, tk: &TokenArena, c: &Code, v: u32) u8 {
+    var bp = ATOM_BP
+    let n = c.length(v)
+    for i in 0..n {
+        let t = c.tree(v, i) ?? continue
+        if t.group { continue }
+        let s = tok_text(ds, tk, c, t.id)
+        if i == 0 and is_loose_kw(s) { return 0 }
+        let b = op_bp(s)
+        if b > 0 and i > 0 and ends_operand(ds, tk, c, v, i -% 1) and b < bp { bp = b }
+    }
+    if bp == ATOM_BP and n > 0 {
+        let f = c.tree(v, 0) ?? return bp
+        if not f.group and is_prefix_text(tok_text(ds, tk, c, f.id)) { return PREFIX_BP }
+    }
+    bp
+}
+
+/// Whether an operand of binding power `bp` after tree `k - 1` of `pv` binds
+/// looser than the operator before it.
+fn clashes_before(ds: &Diagnostics, tk: &TokenArena, c: &Code, pv: u32, k: u32, bp: u8) bool {
+    if k == 0 { return false }
+    let p = c.tree(pv, k -% 1) ?? return false
+    if p.group { return false }
+    let s = tok_text(ds, tk, c, p.id)
+    let b = op_bp(s)
+    if b > 0 and k >= 2 and ends_operand(ds, tk, c, pv, k -% 2) {
+        return bp < b or (bp == b and s != "??")
+    }
+    is_prefix_text(s) and bp < PREFIX_BP
+}
+
+/// Whether an operand of binding power `bp` before tree `k + 1` of `pv` binds
+/// looser than the operator, postfix or call group after it.
+fn clashes_after(ds: &Diagnostics, tk: &TokenArena, c: &Code, pv: u32, k: u32, bp: u8) bool {
+    if k +% 1 >= c.length(pv) { return false }
+    let nx = c.tree(pv, k +% 1) ?? return false
+    if nx.group { return true }
+    let s = tok_text(ds, tk, c, nx.id)
+    let b = op_bp(s)
+    if b == 0 { return s == "." or s == "?" }
+    let chains = b == COMPARE_BP or b == RANGE_BP or s == "??"
+    bp < b or (bp == b and chains)
+}
+
+/// Whether the invisible expression group at tree `k` of `pv` needs
+/// parentheses in text to keep its tree shape when reparsed: it binds looser
+/// than a neighbouring operator (`binary_bp`, the parser's associativity:
+/// left, except `??`; `..` and comparisons do not chain).
+fn needs_parens(ds: &Diagnostics, tk: &TokenArena, c: &Code, pv: u32, k: u32) bool {
+    let t = c.tree(pv, k) ?? return false
+    if not t.group { return false }
+    let g = c.group(t.id) ?? return false
+    if g.delim != INVISIBLE or ds.get_text(g.ast_kind) != "Expr" { return false }
+    let bp = expr_bp(ds, tk, c, g.tokens)
+    bp != ATOM_BP and (clashes_before(ds, tk, c, pv, k, bp) or clashes_after(ds, tk, c, pv, k, bp))
 }
 
 /// One tree's parts: a token's text, or a group's opener with its inside
