@@ -11,7 +11,7 @@
 # GREEN (both tiers): the tag `green` moves to the commit (pushed to origin, `git push -f origin green`); checkpoint-N tags and
 # wasm seed refreshes (docs/bootstrap.md) are cut only from green commits.
 # A RED is first re-run on the newest trunk (resolved_on_newest): when the failing stages pass there, the .out says
-# `resolved-by <sha>`, no bisect runs and the newest trunk is tested next.  A bisect is capped at CHARMI_BISECT_SECONDS
+# `resolved-by <sha>`, no bisect runs and the newest trunk is tested next.  A bisect is capped at MASTER_CI_BISECT_SECONDS
 # (1800) of wall time (bisect_stop, also mid-step); the capped note names the range for the bug.
 # RED: `latest` says `<sha> RED <stages>` at once, then the run bisects between `green` and the red commit, newest
 # first along the first parents, with only the cheapest failing stage (`./ci.sh --only=...`; the bootstrap only when it
@@ -91,7 +91,7 @@ T=$HOME/.cache/charmi-tmp
 O=$T/master-ci
 IR=${CHARMI_IRHASH_DIR:-$HOME/.cache/charmi-ci/irhash}
 STEPS=${CHARMI_BISECT_STEPS:-8}
-BISECT_SECONDS=${CHARMI_BISECT_SECONDS:-1800}  # a bisect never holds the newest trunk's T1 back longer than this
+BISECT_SECONDS=${MASTER_CI_BISECT_SECONDS:-1800}  # a bisect never holds the newest trunk's T1 back longer than this
 bisect_t0=""  # epoch seconds when the running bisect started (the cap's clock); empty outside a bisect
 mkdir -p "$O" "$IR" || exit 2
 # One run at a time: run.lock is flocked on fd 8 and run.pid names the run holding it.  A child of a killed run (a
