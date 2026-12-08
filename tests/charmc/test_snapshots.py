@@ -68,7 +68,7 @@ class TestSnapshots(unittest.TestCase):
         os.makedirs(os.path.join(self.pkg, "src"))
         with open(os.path.join(self.pkg, "charmi.toml"), "w", encoding="utf-8") as f:
             f.write('[package]\nname = "snap"\n')
-        self.env = dict(os.environ, HOME=self.tmp, XDG_CACHE_HOME=os.path.join(self.tmp, ".cache"))
+        self.env = dict(os.environ, HOME=self.tmp, XDG_CACHE_HOME=os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
         self.snaps = os.path.join(self.pkg, "src", "snapshots", "main")
 
     def tearDown(self) -> None:
