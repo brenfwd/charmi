@@ -10,6 +10,9 @@
 #
 # GREEN (both tiers): the tag `green` moves to the commit (pushed to origin, `git push -f origin green`); checkpoint-N tags and
 # wasm seed refreshes (docs/bootstrap.md) are cut only from green commits.
+# A RED is first re-run on the newest trunk (resolved_on_newest): when the failing stages pass there, the .out says
+# `resolved-by <sha>`, no bisect runs and the newest trunk is tested next.  A bisect is capped at CHARMI_BISECT_SECONDS
+# (1800) of wall time (bisect_stop, also mid-step); the capped note names the range for the bug.
 # RED: `latest` says `<sha> RED <stages>` at once, then the run bisects between `green` and the red commit, newest
 # first along the first parents, with only the cheapest failing stage (`./ci.sh --only=...`; the bootstrap only when it
 # is the only failure), at most CHARMI_BISECT_STEPS (8) commits; the first commit after the newest passing one is the
@@ -88,6 +91,8 @@ T=$HOME/.cache/charmi-tmp
 O=$T/master-ci
 IR=${CHARMI_IRHASH_DIR:-$HOME/.cache/charmi-ci/irhash}
 STEPS=${CHARMI_BISECT_STEPS:-8}
+BISECT_SECONDS=${CHARMI_BISECT_SECONDS:-1800}  # a bisect never holds the newest trunk's T1 back longer than this
+bisect_t0=""  # epoch seconds when the running bisect started (the cap's clock); empty outside a bisect
 mkdir -p "$O" "$IR" || exit 2
 # One run at a time: run.lock is flocked on fd 8 and run.pid names the run holding it.  A child of a killed run (a
 # service restart) can keep fd 8 open and the lock held for ever (2026-12-07: 1.5 h of "a run is in progress"):
@@ -277,6 +282,10 @@ superseded() {
 # master ends it: a newer master never does (master moves every ~20 min and a full tier takes 80+, so deferring to it
 # aborted 10 of 11 bisects, 2026-12-07; the newer master runs once this bisect has named its culprit).
 bisect_stop() {
+    if [ -n "$bisect_t0" ] && [ $(( $(date +%s) - bisect_t0 )) -ge "$BISECT_SECONDS" ]; then
+        echo "stopped: wall-time cap of $BISECT_SECONDS s"
+        return 0
+    fi
     reason=$(superseded "$1") || return 1
     echo "stopped: $reason"
 }
@@ -435,6 +444,14 @@ bisect_check() {
         [ "$rc" -eq 0 ] || return 1
     fi
     return 0
+}
+
+# resolved_on_newest SHA STAGES BS: the failing STAGES (BS: and the bootstrap) pass on the newest trunk, which is not
+# SHA: prints that commit (a later landing fixed it: no bisect, the newest trunk gets its verdict next).  1 otherwise.
+resolved_on_newest() {
+    rn_next=$(newest) && [ "$rn_next" != "$1" ] || return 1
+    bisect_check "$rn_next" "$2" "$3" "$O/$1.bisect-$rn_next.log" || return 1
+    echo "$rn_next"
 }
 
 # bisect_walk TOP STAGES BS: TOP is known to fail and GOOD to pass; a binary search over the first-parent commits
@@ -712,6 +729,12 @@ else
         echo "$sha bisect $(date -u +%FT%TZ)" > "$O/running"
         steps=0
         stopped=""
+        bisect_t0=$(date +%s)
+        if newer=$(resolved_on_newest "$sha" "$ci_stages" "$bs"); then
+            bisect_note="${bisect_note:+$bisect_note; }resolved-by $newer: the failing tests pass on the newest trunk; no bisect"
+            echo "master-ci: $bisect_note"
+            release_slots
+        else
         # Only the cheapest failing ci stage bisects (2676fa4b4: `std` 28 s, not seven stages and the bootstrap, ~50 min
         # a step); the other failures are confirmed once at the culprit's parent, and the walk goes on from there when
         # they still fail.  The bootstrap bisects alone only when it is the only failure.
@@ -757,6 +780,11 @@ else
             stage=$(echo "$fail" | awk '{print $1}')
             echo "$culprit $who $stage $(first_test "$cl")" > "$O/culprit"
         fi
+        case "$bisect_note" in
+            *"wall-time cap"*) bisect_note="$bisect_note; the culprit is in $(echo "$good" | cut -c1-9)..$(echo "$sha" | cut -c1-9) (file the bug with this range)" ;;
+        esac
+        fi
+        bisect_t0=""
         fi
     fi
     line="$sha RED $fail${culprit:+ culprit $culprit}"

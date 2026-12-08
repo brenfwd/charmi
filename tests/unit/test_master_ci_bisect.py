@@ -128,10 +128,48 @@ class BisectStopTest(TmpCase):
     def test_a_newer_master_with_a_verdict_is_not_run_first(self):
         self.assertEqual(self.stop(next_sha=self.NEXT, verdict="RED std"), (False, ""))  # `exec $0` would skip it
 
+    def test_the_wall_time_cap_stops_it_even_with_nothing_else_to_stop_for(self):
+        script = (f'O="{self.verdicts}"\nBISECT_SECONDS=60\nbisect_t0=$(( $(date +%s) - 61 ))\n'
+                  f"superseded() {{ return 1; }}\n{source('bisect_stop')}\nbisect_stop {self.SHA}")
+        out = sh(script)
+        self.assertEqual(out.returncode, 0)
+        self.assertIn("wall-time cap of 60 s", out.stdout)
+
+    def test_inside_the_wall_time_cap_it_goes_on(self):
+        script = (f'O="{self.verdicts}"\nBISECT_SECONDS=600\nbisect_t0=$(date +%s)\n'
+                  f"superseded() {{ return 1; }}\n{source('bisect_stop')}\nbisect_stop {self.SHA}")
+        self.assertEqual(sh(script).returncode, 1)
+
     def test_a_newer_green_master_ends_it_without_counting(self):
         self.assertEqual(self.stop(next_sha=self.NEXT, verdict="GREEN"),
                          (True, f"stopped: master is GREEN again at {self.NEXT}"))
         self.assertFalse(os.path.exists(os.path.join(self.verdicts, "deferred")))
+
+
+class ResolvedOnNewestTest(TmpCase):
+    """resolved_on_newest with a fake `newest` and bisect_check: a failure that passes on a newer trunk is resolved."""
+
+    def resolved(self, newest, check_rc):
+        script = (f'O="{self.verdicts}"\nnewest() {{ echo {newest}; }}\n'
+                  f'bisect_check() {{ echo "$1 $2 $3" > "$O/check"; return {check_rc}; }}\n'
+                  f"{source('resolved_on_newest')}\nresolved_on_newest aaaa \"corpus std\" 1")
+        out = sh(script)
+        return out.returncode == 0, out.stdout.strip()
+
+    def test_a_pass_on_the_newest_trunk_resolves_it(self):
+        ok, out = self.resolved("bbbb", 0)
+        self.assertEqual((ok, out), (True, "bbbb"))
+        with open(os.path.join(self.verdicts, "check"), encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "bbbb corpus std 1")
+
+    def test_a_failure_or_a_stopped_check_on_the_newest_trunk_does_not(self):
+        for rc in (1, 2):
+            self.assertFalse(self.resolved("bbbb", rc)[0])
+
+    def test_the_failing_sha_being_the_newest_is_not_re_run(self):
+        ok, _ = self.resolved("aaaa", 0)
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(os.path.join(self.verdicts, "check")))
 
 
 class SlotWaitTest(TmpCase):
