@@ -14,9 +14,9 @@ The compiler never inserts destruction. A linear value must, on every control-fl
 
 | Code | Rule |
 | --- | --- |
-| `L0001` | Linear value not consumed on some path (report the path: the line where it goes out of scope). |
+| `L0001` | Linear value not consumed on some path (report the path: the line where it goes out of scope; help names visible consuming methods with parameters or same-module consumers, omitting destructuring/defer advice where not legal). |
 | `L0101` | Linear value used after being consumed. |
-| `L0002` | Branches disagree: consumed in one arm of `if`/`match`, not in another. |
+| `L0002` | Branches disagree: consumed in one arm of `if`/`match`, not in another (help names a visible consuming method when one exists). |
 | `L0102` | Loop consumes a value defined outside the loop without re-initializing it before the next iteration. |
 | `L0003` | Assignment would overwrite an unconsumed linear value. |
 | `L0004` | Linear value discarded with `_` or as an expression statement result. |
