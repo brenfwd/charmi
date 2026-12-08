@@ -32,6 +32,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import traceback
 from typing import Callable
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -552,7 +553,7 @@ def run_passes(env: Env, names: list[str]) -> int:
             try:
                 PASSES[name](env, state)
             except Exception as e:  # noqa: BLE001  one step's bug never stops the others
-                env.log("ERROR", f"{name}: {type(e).__name__}: {e}")
+                env.log("ERROR", f"{name}: {type(e).__name__}: {e}\n{traceback.format_exc().rstrip()}")
             if not env.dry:
                 env.save_state(state)
     return 0

@@ -559,6 +559,36 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class InstallBusyCompilerTests(PassBase):
+    """The install entry point while a child process executes build/bin/charmc (a symlink to the cached binary)."""
+
+    def test_failed_step_restores_over_a_running_compiler(self):
+        import subprocess
+        target = os.path.join(self.tmp.name, "wasm-bin-charmc")
+        shutil.copy2(shutil.which("sleep"), target)
+        link = os.path.join(self.main, "build", "bin", "charmc")
+        os.unlink(link)
+        os.symlink(target, link)
+        self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
+        self.world.when("publish_o2", 1, "boom")
+        child = subprocess.Popen([link, "60"])
+        try:
+            ap.install_pass(self.env, {"installed": "a" * 40})
+        finally:
+            child.kill()
+            child.wait()
+        self.assertIn("previous compiler kept", self.log_text())
+        self.assertFalse(os.path.islink(link))
+        self.assertTrue(os.path.exists(target))  # the running binary was never written
+
+
+class RunPassesLogTests(PassBase):
+    def test_a_crashing_pass_logs_its_traceback(self):
+        with mock.patch.dict(ap.PASSES, {"install": mock.Mock(side_effect=OSError(26, "Text file busy"))}):
+            ap.run_passes(self.env, ["install"])
+        self.assertIn("Traceback", self.log_text())
+
+
 class SnapshotImportTests(unittest.TestCase):
     def test_imports_from_git_archive_snapshot(self):
         """The unit runs `python3 -I` on a `git archive` copy of tools/: every sibling import must resolve there."""
