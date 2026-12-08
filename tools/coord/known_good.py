@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import install as install_tool  # noqa: E402  (tools/install.py: compiler_id)
 
 BASE = os.path.expanduser("~/.local/share/charmi/known-good")
+BIN_LINK = os.path.expanduser("~/.local/bin/charmc")
 CURRENT = "current"
 README = "README"
 KEEP = 3
@@ -49,6 +50,20 @@ def set_current(base: str, ident: str) -> None:
         os.unlink(fresh)
     os.symlink(ident, fresh)
     os.replace(fresh, os.path.join(base, CURRENT))
+
+
+def link_bin(bin_link: str, base: str = BASE) -> None:
+    """Make `bin_link` (~/.local/bin/charmc) a symlink to `<base>/current/bin/charmc`, atomically.  Through `current`, the
+    binary and its std (found above the binary's real path) always come from one published directory, never a live
+    checkout whose std moves before its charmc is rebuilt."""
+    target = os.path.join(base, CURRENT, "bin", "charmc")
+    if os.path.islink(bin_link) and os.readlink(bin_link) == target:
+        return
+    fresh = f"{bin_link}.new{os.getpid()}"
+    if os.path.lexists(fresh):
+        os.unlink(fresh)
+    os.symlink(target, fresh)
+    os.replace(fresh, bin_link)
 
 
 def resolve(base: str, prefix: str) -> str:
