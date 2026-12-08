@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -783,6 +784,112 @@ class FetchTest(CharmiTest):
         r_gen = self.charmi("check", cwd=os.path.join(self.work, "outside_gen"))
         self.assertNotEqual(r_gen.returncode, 0)
         self.assertIn("error[K0203]:", r_gen.stderr)
+
+    def test_sweeps_stale_temp_files_on_fetch(self) -> None:
+        payload = b"sweep-ok\n"
+        url, sha = self.serve("sweep.txt", payload)
+        app = os.path.join(self.work, "app")
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "sweep"\nurl = "{url}"\nsha256 = "{sha}"\n',
+        )
+        self.write(
+            "app/src/main.charmi",
+            'const DATA: []u8 = @embed_file(fetch = "sweep")\n'
+            "pub fn main(env: Env) !void {\n    let _ = DATA\n    env.finish()\n    Ok()\n}\n",
+        )
+        fdir = self.fetch_cache_dir()
+        os.makedirs(fdir, exist_ok=True)
+        # Obtain a guaranteed-dead PID by spawning and waiting a short-lived process.
+        dead = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL)
+        dead_pid = dead.pid
+        dead.wait()
+        live_pid = os.getpid()
+        other_sha = "b" * 64
+        stale_dead = os.path.join(fdir, f".{other_sha}.tmp.{dead_pid}")
+        stale_old = os.path.join(fdir, f".{'c' * 64}.tmp.{live_pid}")
+        fresh_live = os.path.join(fdir, f".{'d' * 64}.tmp.{live_pid}")
+        unrelated = os.path.join(fdir, ".keep_unrelated")
+        for p in (stale_dead, stale_old, fresh_live, unrelated):
+            with open(p, "wb") as f:
+                f.write(b"partial")
+        old_time = time.time() - 3700
+        os.utime(stale_old, (old_time, old_time))
+
+        r = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(stale_dead))
+        self.assertFalse(os.path.exists(stale_old))
+        self.assertTrue(os.path.exists(fresh_live))
+        self.assertTrue(os.path.exists(unrelated))
+
+    def test_hostname_resolving_to_private_and_allow_host_only_grants_resolved_ips(self) -> None:
+        payload = b"named-mirror-ok\n"
+        _, sha = self.serve("named.txt", payload)
+        hosts_path = os.path.join(self.tmp, "test_hosts")
+        with open(hosts_path, "w", encoding="utf-8") as f:
+            f.write("10.0.0.1 private.test\n127.0.0.1 mirror.test\n")
+        hook_env = {"CHARMI_TEST_HOOKS": f"fetch-hosts={hosts_path}"}
+        app = os.path.join(self.work, "app")
+        self.write(
+            "app/src/main.charmi",
+            'const DATA: []u8 = @embed_file(fetch = "item")\n'
+            "pub fn main(env: Env) !void {\n"
+            "    errdefer env.finish()\n"
+            "    var out = env.stdout()\n"
+            "    out.print(DATA)?\n"
+            "    env.finish()\n"
+            "    Ok()\n"
+            "}\n",
+        )
+        # 1. Hostname resolving to a private address (10.0.0.1) is refused without real DNS.
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://private.test:{self.port}/named.txt"\nsha256 = "{sha}"\n',
+        )
+        r_priv = self.charmi("build", cwd=app, env_extra=hook_env)
+        self.assertNotEqual(r_priv.returncode, 0)
+        self.assertIn("error[K0207]:", r_priv.stderr)
+        self.assertIn("network policy", r_priv.stderr)
+        self.assertEqual(self.hit_count(), 0)
+
+        # 2. --allow-host private.test (10.0.0.1) does NOT grant loopback (127.0.0.1).
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://mirror.test:{self.port}/named.txt"\nsha256 = "{sha}"\n',
+        )
+        r_other = self.charmi("build", "--allow-host", "private.test", cwd=app, env_extra=hook_env)
+        self.assertNotEqual(r_other.returncode, 0)
+        self.assertIn("error[K0207]:", r_other.stderr)
+        self.assertIn("network policy", r_other.stderr)
+        self.assertEqual(self.hit_count(), 0)
+
+        # 3. --allow-host mirror.test (127.0.0.1) does NOT grant the whole LAN (redirect to 10.0.0.1 fails).
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://mirror.test:{self.port}/redir-private"\nsha256 = "{sha}"\n',
+        )
+        r_redir = self.charmi("build", "--allow-host", "mirror.test", cwd=app, env_extra=hook_env)
+        self.assertNotEqual(r_redir.returncode, 0)
+        self.assertIn("error[K0207]:", r_redir.stderr)
+        self.assertIn("network policy", r_redir.stderr)
+        self.assertEqual(self.hit_count(), 1)
+
+        # 4. --allow-host mirror.test allows mirror.test (127.0.0.1) and builds cleanly.
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://mirror.test:{self.port}/named.txt"\nsha256 = "{sha}"\n',
+        )
+        r_ok = self.charmi("build", "--allow-host", "mirror.test", cwd=app, env_extra=hook_env)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        exe = os.path.join(app, "target", "dev", "app")
+        run = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "named-mirror-ok\n")
 
 
 if __name__ == "__main__":

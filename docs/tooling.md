@@ -736,7 +736,7 @@ sha256 = "..."
   `CHARMI_FETCH_MAX`, `[build] fetch-limit`, or `[workspace] fetch-limit` in MiB; `0` disables the limit).
 - By default, private, loopback, and link-local addresses are denied for the initial URL and every redirect (SSRF
   protection).  For a local mirror, pass `--allow-host HOST` (repeatable) or set `CHARMI_ALLOW_HOSTS=HOST,...`;
-  only hops targeting an explicitly listed host may resolve to loopback or private addresses (cloud metadata
+  this grants only the IP addresses that `HOST` resolves to (not loopback plus the whole LAN; cloud metadata
   endpoints remain blocked).
 
 **Large embeds (landed).**  `@embed_file` has no size cap (the bytes are streamed into the pool once and indexing

@@ -19,11 +19,14 @@ import diagnostics.oom
 import diagnostics.render
 import std.collections.List
 import std.env.Env
+import std.fs.FileKind
 import std.mem
 import support.paths.join_plain
 import support.sys
 
 pub const CODE: []u8 = "K0207"
+
+const STALE_TEMP_SECS: i64 = 3600
 
 fn put(out: &mut List(u8), s: []u8) Abort!void {
     oom(out.extend_from_slice(s))
@@ -42,9 +45,14 @@ pub fn run_all(env: &Env, opts: &Options, ds: &mut Diagnostics, sp: &mut SearchP
         if info.manifest is Some(mi) { oom(mis.push(mi))? }
     }
     if sp.manifest is Some(root_mi) { oom(mis.push(root_mi))? }
+    var swept = false
     for mi in mis.as_slice() {
         let m = sp.manifests.get(mi as usize) ?? continue
         if m.fetches.len() == 0 { continue }
+        if not swept and not opts.offline {
+            swept = true
+            sweep_stale_temps(env, ds.alloc(), &fdir)?
+        }
         defer var list = List(FetchSpec).init(ds.alloc())
         for f in m.fetches.as_slice() { oom(list.push(f))? }
         for spec in list.as_slice() {
@@ -86,6 +94,89 @@ fn mib_limit_usize(mib: u64) usize {
     if mib == 0 { return 0 }
     let bytes = fetch.mib_to_bytes(mib)
     usize.try_from(bytes) ?? usize.MAX
+}
+
+fn is_hex_byte(c: u8) bool {
+    (c >= b'0' and c <= b'9') or (c >= b'a' and c <= b'f') or (c >= b'A' and c <= b'F')
+}
+
+fn parse_temp_pid(name: []u8) ?i32 {
+    if name.len < 8 or name[0] != b'.' { return None }
+    var i: usize = 1
+    while i < name.len and is_hex_byte(name[i]) { i +%= 1 }
+    if i == 1 or i +% 5 >= name.len { return None }
+    if (name.slice(i, i +% 5) ?? "") != ".tmp." { return None }
+    let pid_text = name.slice(i +% 5, name.len) ?? return None
+    var acc: u64 = 0
+    for c in pid_text {
+        if c < b'0' or c > b'9' { return None }
+        acc = acc *% 10 +% ((c -% b'0') as u64)
+        if acc > (i32.MAX as u64) { return None }
+    }
+    i32.try_from(acc)
+}
+
+fn is_stale_temp(env: &Env, fdir: []u8, name: []u8, now_secs: i64, full: &mut List(u8)) Abort!bool {
+    let Some(pid) = parse_temp_pid(name) else { return Ok(false) }
+    if not sys.pid_exists(pid) { return Ok(true) }
+    full.clear()
+    join_plain(full, fdir, name)?
+    let Ok(m) = env.fs().stat(full) else { return Ok(false) }
+    let Some(d) = m.modified().since_epoch() else { return Ok(false) }
+    let mtime_secs = i64.try_from(d.as_secs()) ?? 0
+    Ok((now_secs -% mtime_secs) > STALE_TEMP_SECS)
+}
+
+fn collect_stale_temps(
+    env: &Env,
+    fdir: []u8,
+    now_secs: i64,
+    stale: &mut List(u8),
+    full: &mut List(u8),
+) Abort!void {
+    errdefer var dir = match env.fs().read_dir(fdir) {
+        Ok(d) => d,
+        Err(_) => return Ok(),
+    }
+    loop {
+        let next = match dir.next() {
+            Ok(Some(ent)) => ent,
+            Ok(None) | Err(_) => break,
+        }
+        if next.kind() != FileKind.File and next.kind() != FileKind.Other { continue }
+        let name = next.name()
+        if is_stale_temp(env, fdir, name, now_secs, full)? {
+            put(stale, name)?
+            oom(stale.push(0))?
+        }
+    }
+    let _ = dir.close()
+    Ok()
+}
+
+fn sweep_stale_temps(env: &Env, alloc: std.mem.Allocator, fdir: []u8) Abort!void {
+    if not path_ops.is_dir(env, fdir) { return Ok() }
+    let now_secs = match env.clock().wall().since_epoch() {
+        Some(d) => i64.try_from(d.as_secs()) ?? 0,
+        None => 0,
+    }
+    defer var stale = List(u8).init(alloc)
+    defer var full = List(u8).init(alloc)
+    collect_stale_temps(env, fdir, now_secs, &mut stale, &mut full)?
+    let raw = stale.as_slice()
+    var start: usize = 0
+    for idx in 0..raw.len {
+        if raw[idx] == 0 {
+            let name = raw.slice(start, idx) ?? ""
+            if name.len > 0 {
+                full.clear()
+                join_plain(&mut full, fdir, name)?
+                let _ = env.fs().remove_file(&full)
+            }
+            start = idx +% 1
+        }
+    }
+    Ok()
 }
 
 fn make_temp_path(fdir: []u8, expected: []u8, out: &mut List(u8)) Abort!void {
