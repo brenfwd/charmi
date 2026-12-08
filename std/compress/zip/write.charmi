@@ -1,0 +1,311 @@
+// std.compress.zip.write: `zip.Writer`, which builds zip archives in memory (re-exported by std.compress.zip).
+
+import std.collections.List
+import std.compress.deflate
+import std.compress.zip
+import std.hash.crc32
+import std.mem
+import std.testing
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+const ZipError = zip.ZipError
+
+const VERSION_NEEDED: u64 = 20  // deflate, directories
+const MADE_BY_UNIX: u64 = 0x0314  // Unix, spec version 2.0
+const FLAG_UTF8: u64 = 0x0800
+const MAX_U32: u64 = 0xffffffff
+const MAX_U16: usize = 65535
+const DOS_EPOCH: u64 = 315532800  // 1980-01-01T00:00:00Z, the earliest DOS time
+const DOS_LATEST: u64 = 4354819198  // 2107-12-31T23:59:58Z
+const SECONDS_PER_DAY: u64 = 86400
+const DOS_DIR_FLAG: u64 = 0x10
+const UNIX_SYMLINK: u32 = 0o120000
+
+/// What an entry is, for its Unix type bits.
+pub const Kind = enum {
+    File,
+    /// A directory: no data, a name ending in `/`.
+    Dir,
+    /// A symbolic link: the data is its target.  `zip.Archive.open` refuses these (`SpecialFile`).
+    Symlink,
+}
+
+/// How a `Writer` encodes.
+pub const WriteOptions = struct {
+    /// Deflate level 1-9; 0 stores every entry.  An entry deflate does not shrink is stored.
+    pub level: u8 = 6,
+    /// Modification time of every entry, UTC seconds; clamped to what DOS can say (1980 to 2107).  The default
+    /// makes the same entries give the same archive.
+    pub mtime: u64 = 0,
+}
+
+/// Builds a zip archive in memory: `put` entries, `finish`, take `as_slice`.  Names must pass `is_safe_name` and
+/// not repeat an earlier one (ASCII case folded), so `zip.Archive.open` accepts what a `Writer` makes.  No ZIP64: an
+/// archive of 4 GiB or 65535 entries is refused.
+///
+///     var w = zip.Writer.init(alloc, zip.WriteOptions {})
+///     defer w.deinit()
+///     w.put("a/b.txt", "hello")?
+///     w.finish()?
+///     let archive_bytes = w.as_slice()
+pub const Writer = struct {
+    opts: WriteOptions,
+    out: List(u8),
+    central: List(u8),
+    count: usize,
+    finished: bool,
+    stamp: u64,
+    alloc: Allocator,
+
+    pub fn init(alloc: Allocator, opts: WriteOptions) Writer {
+        Writer {
+            opts: opts,
+            out: List(u8).init(alloc),
+            central: List(u8).init(alloc),
+            count: 0,
+            finished: false,
+            stamp: dos_stamp(opts.mtime),
+            alloc: alloc,
+        }
+    }
+
+    /// A file entry (mode 0644).
+    pub fn put(self: &mut Self, name: []u8, data: []u8) ZipError!void {
+        self.put_with(name, data, Kind.File, 0o644)
+    }
+
+    /// A directory entry (mode 0755); a trailing `/` is added to `name` when it has none.
+    pub fn put_dir(self: &mut Self, name: []u8) ZipError!void {
+        defer var dir = List(u8).init(self.alloc)
+        dir.extend_from_slice(name)?
+        if not zip.ends_with_slash(name) { dir.push(b'/')? }
+        self.put_with(dir.as_slice(), "", Kind.Dir, 0o755)
+    }
+
+    /// An entry of any `kind` with Unix permission bits `mode`.
+    pub fn put_with(self: &mut Self, name: []u8, data: []u8, kind: Kind, mode: u32) ZipError!void {
+        let index = self.count
+        if self.finished or index >= MAX_U16 { return Err(zip.ZipError.TooManyEntries) }
+        if not zip.is_safe_name(name) or name.len > MAX_U16 {
+            return Err(zip.ZipError.UnsafePath(index))
+        }
+        if self.has_name(name) { return Err(zip.ZipError.DuplicateName(index)) }
+        let offset = self.out.len() as u64
+        if offset > MAX_U32 or data.len as u64 > MAX_U32 {
+            return Err(zip.ZipError.EntryTooLarge(index))
+        }
+        defer var packed = List(u8).init(self.alloc)
+        if self.opts.level > 0 and data.len > 0 {
+            deflate.compress(self.alloc, data, self.opts.level.min(9), &mut packed)?
+        }
+        let deflated = packed.len() > 0 and packed.len() < data.len
+        let body = if deflated { packed.as_slice() } else { data }
+        let method: u64 = if deflated { 8 } else { 0 }
+        let crc = crc32.crc32(data) as u64
+        let attrs = attrs_of(kind, mode)
+        put_record(
+            &mut self.out,
+            zip.LOCAL_SIG as u64,
+            method,
+            self.stamp,
+            crc,
+            body.len,
+            data.len,
+            name,
+        )?
+        self.out.extend_from_slice(name)?
+        self.out.extend_from_slice(body)?
+        put_record(
+            &mut self.central,
+            zip.CENTRAL_SIG as u64,
+            method,
+            self.stamp,
+            crc,
+            body.len,
+            data.len,
+            name,
+        )?
+        // the central record's tail: extra, comment, disk, internal attributes, external attributes, offset
+        put_le(&mut self.central, 0, 8)?
+        put_le(&mut self.central, attrs, 4)?
+        put_le(&mut self.central, offset, 4)?
+        self.central.extend_from_slice(name)?
+        self.count +%= 1
+        Ok()
+    }
+
+    /// Appends the central directory and the end record.  A second call does nothing.
+    pub fn finish(self: &mut Self) ZipError!void {
+        if self.finished { return Ok() }
+        let at = self.out.len() as u64
+        if at +% self.central.len() as u64 > MAX_U32 { return Err(zip.ZipError.ArchiveTooLarge) }
+        self.out.extend_from_slice(self.central.as_slice())?
+        put_le(&mut self.out, zip.END_SIG as u64, 4)?
+        put_le(&mut self.out, 0, 4)?  // this disk, the directory's disk
+        put_le(&mut self.out, self.count as u64, 2)?
+        put_le(&mut self.out, self.count as u64, 2)?
+        put_le(&mut self.out, self.central.len() as u64, 4)?
+        put_le(&mut self.out, at, 4)?
+        put_le(&mut self.out, 0, 2)?  // comment
+        self.finished = true
+        Ok()
+    }
+
+    /// The archive so far (complete after `finish`).
+    pub fn as_slice(self: &Self) []u8 { self.out.as_slice() }
+
+    /// The bytes as a list the caller owns, dropping the rest.
+    pub fn into_list(self: Self) List(u8) {
+        let Writer { opts: _, out, central, count: _, finished: _, stamp: _, alloc: _ } = self
+        central.deinit()
+        out
+    }
+
+    pub fn deinit(self: Self) void {
+        self.into_list().deinit()
+    }
+
+    // True when an entry already has this name (folded; a directory's `/` ignored).
+    fn has_name(self: &Self, name: []u8) bool {
+        let want = zip.body_of(name)
+        var at: usize = 0
+        for _ in 0..self.count {
+            let len = zip.u16_at(self.central.as_slice(), at +% 28) ?? return false
+            let have = self.central.as_slice().slice(at +% 46, at +% 46 +% len as usize)
+                ?? return false
+            if zip.same_folded(zip.body_of(have), want) { return true }
+            at +%= 46 +% len as usize
+        }
+        false
+    }
+}
+
+fn attrs_of(kind: Kind, mode: u32) u64 {
+    let unix = match kind {
+        Kind.File => zip.UNIX_FILE,
+        Kind.Dir => zip.UNIX_DIR,
+        Kind.Symlink => UNIX_SYMLINK,
+    }
+    let dos = if kind == Kind.Dir { DOS_DIR_FLAG } else { 0 }
+    (((unix | (mode & 0o7777)) as u64) << 16) | dos
+}
+
+// The fields a local header and a central record share, up to the name length.
+fn put_record(
+    out: &mut List(u8),
+    sig: u64,
+    method: u64,
+    stamp: u64,
+    crc: u64,
+    packed: usize,
+    size: usize,
+    name: []u8,
+) AllocError!void {
+    put_le(out, sig, 4)?
+    if sig == zip.CENTRAL_SIG as u64 { put_le(out, MADE_BY_UNIX, 2)? }
+    put_le(out, VERSION_NEEDED, 2)?
+    put_le(out, FLAG_UTF8, 2)?
+    put_le(out, method, 2)?
+    put_le(out, stamp & 0xffff, 2)?
+    put_le(out, stamp >> 16, 2)?
+    put_le(out, crc, 4)?
+    put_le(out, packed as u64, 4)?
+    put_le(out, size as u64, 4)?
+    put_le(out, name.len as u64, 2)?
+    if sig == zip.LOCAL_SIG as u64 { put_le(out, 0, 2)? }  // extra length (a central record's follows in `put_with`)
+    Ok()
+}
+
+fn put_le(out: &mut List(u8), v: u64, n: usize) AllocError!void {
+    for i in 0..n {
+        let shift = ((8 *% i) & 63) as u64
+        out.push(((v >> shift) & 255).truncate(u8))?
+    }
+    Ok()
+}
+
+/// `epoch` (UTC seconds) as the DOS date in the high half and time in the low half of a u32, clamped to the
+/// range DOS can say (1980 to 2107).  Seconds have a granularity of 2.
+pub fn dos_stamp(epoch: u64) u64 {
+    let t = if epoch < DOS_EPOCH {
+        DOS_EPOCH
+    } else if epoch > DOS_LATEST {
+        DOS_LATEST
+    } else {
+        epoch
+    }
+    let days = t / SECONDS_PER_DAY
+    let secs = t % SECONDS_PER_DAY
+    // civil date from days since 1970-01-01 (Hinnant's algorithm)
+    let z = days +% 719468
+    let era = z / 146097
+    let doe = z -% era *% 146097
+    let yoe = (doe -% doe / 1460 +% doe / 36524 -% doe / 146096) / 365
+    let doy = doe -% (365 *% yoe +% yoe / 4 -% yoe / 100)
+    let mp = (5 *% doy +% 2) / 153
+    let day = doy -% (153 *% mp +% 2) / 5 +% 1
+    let month = if mp < 10 { mp +% 3 } else { mp -% 9 }
+    let year = yoe +% era *% 400 +% (if month <= 2 { 1 } else { 0 })
+    let date = ((year -% 1980) << 9) | (month << 5) | day
+    let time = ((secs / 3600) << 11) | (((secs % 3600) / 60) << 5) | ((secs % 60) / 2)
+    (date << 16) | time
+}
+
+test "a Writer's archive opens and reads back" (alloc: Allocator) {
+    defer var w = Writer.init(alloc, WriteOptions { mtime: 1700000000 })
+    w.put_dir("d")?
+    w.put("d/a.txt", "hello, zip")?
+    w.put("rep.txt", "abcabcabcabcabcabcabcabcabcabc")?
+    w.put("empty", "")?
+    w.finish()?
+    w.finish()?
+    defer var a = zip.Archive.open(alloc, w.as_slice(), zip.Limits {})?
+    testing.expect(a.entries().len == 4 and a.entries()[0].is_dir())?
+    defer var out = List(u8).init(alloc)
+    let txt = a.find("d/a.txt") ?? return Err(zip.ZipError.Invalid)
+    a.read(txt, &mut out)?
+    testing.expect(out.as_slice() == "hello, zip" and txt.method is .Stored)?
+    out.clear()
+    let rep = a.find("rep.txt") ?? return Err(zip.ZipError.Invalid)
+    a.read(rep, &mut out)?
+    testing.expect(rep.method is .Deflate and rep.compressed_size < rep.size)?
+    testing.expect(out.as_slice() == "abcabcabcabcabcabcabcabcabcabc")?
+}
+
+test "level 0 stores, and the same entries give the same bytes" (alloc: Allocator) {
+    defer var a = Writer.init(alloc, WriteOptions { level: 0 })
+    defer var b = Writer.init(alloc, WriteOptions { level: 0 })
+    a.put("x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    a.finish()?
+    b.put("x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    b.finish()?
+    testing.expect(a.as_slice() == b.as_slice())?
+    defer var z = zip.Archive.open(alloc, a.as_slice(), zip.Limits {})?
+    let e = z.find("x") ?? return Err(zip.ZipError.Invalid)
+    testing.expect(e.method is .Stored and e.compressed_size == e.size)?
+}
+
+test "the DOS time is the entry's mtime, clamped" {
+    testing.expect_eq((1 << 5 | 1) << 16, dos_stamp(0))?
+    testing.expect_eq(dos_stamp(DOS_EPOCH), dos_stamp(0))?
+    // 2023-11-14 22:13:23 UTC
+    testing.expect_eq(
+        ((43 << 9 | 11 << 5 | 14) << 16) | (22 << 11 | 13 << 5 | 11),
+        dos_stamp(1700000003),
+    )?
+}
+
+test "unsafe, duplicate and late entries are refused" (alloc: Allocator) {
+    defer var w = Writer.init(alloc, WriteOptions {})
+    w.put("a/b", "x")?
+    testing.expect(w.put("../x", "") is Err(zip.ZipError.UnsafePath(1)))?
+    testing.expect(w.put("/x", "") is Err(zip.ZipError.UnsafePath(1)))?
+    testing.expect(w.put("A/B", "") is Err(zip.ZipError.DuplicateName(1)))?
+    testing.expect(w.put_dir("a/b") is Err(zip.ZipError.DuplicateName(1)))?
+    w.put("c", "y")?
+    w.finish()?
+    testing.expect(w.put("late", "") is Err(zip.ZipError.TooManyEntries))?
+    defer var z = zip.Archive.open(alloc, w.as_slice(), zip.Limits {})?
+    testing.expect(z.entries().len == 2)?
+}

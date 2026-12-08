@@ -81,6 +81,29 @@ pub fn compress(
     }
 }
 
+/// An encoder of zlib data at `level` for `compress_with`, from `alloc`.
+pub fn encoder(alloc: Allocator, level: Range(u8, 0, 10)) AllocError!deflate.Deflater {
+    deflate.Deflater.init(alloc, level)
+}
+
+/// `compress` with the memory of `e` (an `encoder`), which is fresh again afterwards: a service compressing
+/// every message keeps one encoder instead of allocating a 340 KiB state per message.  On `Err` `out` is as it was.
+pub fn compress_with(e: &mut deflate.Deflater, data: []u8, out: &mut List(u8)) AllocError!void {
+    let start = out.len()
+    let h = header(e.level())
+    if out.extend_from_slice(&h) is Err(err) { return Err(err) }
+    if deflate.compress_with(e, data, out) is Err(err) {
+        out.truncate(start)
+        return Err(err)
+    }
+    let t = be32(adler32.adler32(data))
+    if out.extend_from_slice(&t) is Err(err) {
+        out.truncate(start)
+        return Err(err)
+    }
+    Ok()
+}
+
 fn compress_body(
     alloc: Allocator,
     data: []u8,
@@ -527,6 +550,50 @@ test "zlib reader and writer" (alloc: Allocator) {
     reader.deinit()
     testing.expect(ok)?
     testing.expect(rd_ok and n == 12 and (got.slice(0, 12) ?? "") == "hello, world")?
+}
+
+// One encoder serves many messages and gives the same bytes as the one-shot `compress`, whatever came before.
+test "one encoder for many small messages" (a: Allocator) {
+    defer var e = encoder(a, 6)?
+    defer var out = List(u8).init(a)
+    defer var want = List(u8).init(a)
+    defer var back = List(u8).init(a)
+    defer var big = List(u8).init(a)
+    for i in 0..40000usize { big.push((i * 7 % 251).truncate(u8))? }
+    let msgs = ["", "a", "abcabcabcabcabcabc", "hello, hello, hello", big.as_slice(), "xyz"]
+    for _ in 0..10 {
+        for m in msgs {
+            out.clear()
+            want.clear()
+            back.clear()
+            compress_with(&mut e, m, &mut out)?
+            compress(a, m, 6, &mut want)?
+            testing.expect(out.as_slice() == want.as_slice())?
+            decompress(out.as_slice(), &mut back, 100000)?
+            testing.expect(back.as_slice() == m)?
+        }
+    }
+}
+
+// Allocations `compress_with` makes for 100 small messages after a warm-up call.
+fn small_message_allocations(gpa: &heap.Gpa) AllocError!usize {
+    let a = gpa.allocator()
+    defer var e = encoder(a, 6)?
+    defer var out = List(u8).init(a)
+    compress_with(&mut e, "warm up the output buffer, warm up the output buffer", &mut out)?
+    let before = gpa.stats().total_allocations
+    for _ in 0..100 {
+        out.clear()
+        compress_with(&mut e, "a tiny payload, a tiny payload", &mut out)?
+    }
+    Ok(gpa.stats().total_allocations -% before)
+}
+
+test "compress_with allocates nothing per small message once the buffers are warm" {
+    var gpa = heap.Gpa.init(heap.page())?
+    let n = small_message_allocations(&gpa)
+    testing.expect(gpa.deinit().is_ok())?
+    testing.expect(n is Ok(0))?
 }
 
 test "one decoder for many zlib messages" (alloc: Allocator) {

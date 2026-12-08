@@ -997,21 +997,32 @@ pub const Deflater = linear struct {
     /// unchanged with the error (spec 4.7).
     pub fn finish(self: Self, out: &mut List(u8)) (AllocError, Self)!void {
         var me = self
-        let st = me.st.get_mut()
-        if st.oom { return Err((OOM, me)) }
-        if reserve_for(st, out, 0) is Err(e) {
+        if me.finish_keep(out) is Err(e) {
             return Err((e, me))
         }
+        me.deinit()
+        Ok()
+    }
+
+    /// `finish`, but the encoder stays: afterwards it is fresh again at its level (as after `reset`), so one
+    /// encoder, and its allocation, serves many streams.  On `Err` the stream cannot go on; `reset` or `deinit`.
+    pub fn finish_keep(self: &mut Self, out: &mut List(u8)) AllocError!void {
+        let st = self.st.get_mut()
+        if st.oom { return Err(OOM) }
+        reserve_for(st, out, 0)?
         compress_window(st, out, true)
         end_block(st, out, true)
         align_bits(st, out)
         flush_obuf(st, out)
-        // the room was reserved, so this does not happen; if it did, the
-        // encoder comes back (its output is incomplete)
-        if st.oom { return Err((OOM, me)) }
-        me.deinit()
+        // the room was reserved, so this does not happen; if it did, the output is incomplete
+        if st.oom { return Err(OOM) }
+        rewind(st)
         Ok()
     }
+
+    /// Drops the stream in progress (its buffered input and its error state): the encoder is fresh again at its
+    /// level, for the cost of clearing the hash heads instead of a new allocation.
+    pub fn reset(self: &mut Self) void { rewind(self.st.get_mut()) }
 
     /// The level the encoder was made with (0-9).
     pub fn level(self: &Self) usize { self.st.get().level }
@@ -1023,8 +1034,48 @@ pub const Deflater = linear struct {
     }
 }
 
+// Makes `st` the state of a new stream at its level.  The window, the chains and the work trees need no
+// clearing: a chain is only followed from a head, and every position a head names was inserted by this stream.
+fn rewind(st: &mut DState) void {
+    for i in 0..st.head.len { st.head[i] = 0 }
+    for i in 0..st.lit_freq.len { st.lit_freq[i] = 0 }
+    for i in 0..st.dist_freq.len { st.dist_freq[i] = 0 }
+    st.sym_n = 0
+    st.strstart = 0
+    st.lookahead = 0
+    st.block_start = 0
+    st.block_bytes = 0
+    st.match_len = MIN_MATCH - 1
+    st.match_start = 0
+    st.prev_len = MIN_MATCH - 1
+    st.prev_match = 0
+    st.match_available = false
+    st.olen = 0
+    st.bits = 0
+    st.cnt = 0
+    st.oom = false
+}
+
+/// `compress` with the memory of `d`, which is fresh again afterwards: a caller compressing many small messages
+/// keeps one `Deflater` instead of allocating its 340 KiB state per message.  On `Err` `out` is as it was.
+pub fn compress_with(d: &mut Deflater, data: []u8, out: &mut List(u8)) AllocError!void {
+    let start = out.len()
+    d.reset()
+    let r = match d.write(data, out) {
+        Ok(_) => d.finish_keep(out),
+        Err(e) => Err(e),
+    }
+    if r is Err(e) {
+        out.truncate(start)
+        d.reset()
+        return Err(e)
+    }
+    Ok()
+}
+
 /// Encodes `data` as one raw DEFLATE stream at `level`, appending it to
-/// `out`; the encoder's state comes from `alloc`.
+/// `out`; the encoder's state comes from `alloc`.  Many small inputs: keep a
+/// `Deflater` and use `compress_with`.
 pub fn compress(
     alloc: Allocator,
     data: []u8,

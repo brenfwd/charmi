@@ -419,3 +419,10 @@ a game-server example.  Their findings against std.wire are in docs/backlog.md "
 
 **Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` and `examples/http` use the scanning framers `pipe.WebSocket` (a length inside the header) and `pipe.Http` (a header block, then a `Content-Length` or chunked body).
 
+### Plain byte cursors: `std.bytes`
+
+For a hand-framed format that has no schema, `std.bytes.Reader.init(data)` reads big- and little-endian ints
+(`u16_be`, `u32_le`, `u64_be`, ...), `byte`, LEB128 `uvarint`, `take(n)` (a slice of `data`), `skip`, `rest` and
+`peek`; a read past the end is `BytesError.EndOfInput(offset)` and moves nothing, an over-long or padded varint is
+`Overlong(offset)`.  `std.bytes.Writer.init(alloc)` is the mirror (`byte`, `bytes`, `u16_be` ... `uvarint`,
+`as_slice`, `into_list`).  Typed messages with versions, tags and limits are what `std.wire` is for; use it first.
