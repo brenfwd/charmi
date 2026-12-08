@@ -13,7 +13,8 @@
 // whitespace or a comment (`///` but not `////` a documentation comment), and
 // nothing may be scoped `invalid.*`. Files the lexer rejects (S0003-S0006) are
 // skipped: those are covered by the invalid-token unit test instead.
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { extractSpecBlocks, renderSpecFile, SPEC_OUT_DIR } from "./extract-spec-examples";
@@ -85,18 +86,44 @@ function lexBatches(files: string[]): string[][] {
   return batches;
 }
 
-function lexAll(files: string[]): Record<string, LexResult> {
+/** The lexer driver's argv (before the files); `CROSSCHECK_LEX_CMD` (a JSON array) replaces it in tests. */
+function lexCommand(): string[] {
+  const o = process.env.CROSSCHECK_LEX_CMD;
+  return o ? JSON.parse(o) : ["uv", "run", "--project", REPO, "python", path.join(ROOT, "test", "lex_json.py")];
+}
+
+/** Milliseconds one lex batch may run before it is killed and reported (`CROSSCHECK_BATCH_TIMEOUT_S`). */
+const batchTimeoutMs = () => Number(process.env.CROSSCHECK_BATCH_TIMEOUT_S ?? "900") * 1000;
+
+/**
+ * Lexes one batch.  The child's stderr is forwarded live (a `uv` lock wait or a charmc diagnostic shows up
+ * instead of a silent hang), and a batch that outlives the timeout is killed with its files named.
+ */
+async function lexBatch(batch: string[], label: string): Promise<Record<string, LexResult>> {
+  const [cmd, ...args] = lexCommand();
+  console.error(`crosscheck: lexing ${label}: ${batch.length} files, first ${path.relative(REPO, batch[0])}`);
+  const child = spawn(cmd, [...args, ...batch], { cwd: REPO, stdio: ["ignore", "pipe", "inherit"], detached: true });
+  const chunks: Buffer[] = [];
+  child.stdout.on("data", (c: Buffer) => chunks.push(c));
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    process.kill(-child.pid!, "SIGKILL"); // the whole group: uv, python, charmc
+  }, batchTimeoutMs());
+  const [code] = (await once(child, "close")) as [number | null];
+  clearTimeout(timer);
+  if (timedOut) {
+    throw new Error(`lexing ${label} timed out after ${batchTimeoutMs() / 1000}s; files: ${batch.join(" ")}`);
+  }
+  if (code !== 0) throw new Error(`lex_json.py failed (${code}) on ${label}`);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+async function lexAll(files: string[]): Promise<Record<string, LexResult>> {
   const all: Record<string, LexResult> = {};
-  for (const batch of lexBatches(files)) {
-    const r = spawnSync("uv", ["run", "--project", REPO, "python", path.join(ROOT, "test", "lex_json.py"), ...batch], {
-      cwd: REPO,
-      encoding: "utf8",
-      maxBuffer: 256 * 1024 * 1024,
-    });
-    if (r.status !== 0) {
-      throw new Error(`lex_json.py failed (${r.status}): ${r.error ?? ""}\n${r.stderr}`);
-    }
-    Object.assign(all, JSON.parse(r.stdout));
+  const batches = lexBatches(files);
+  for (const [i, batch] of batches.entries()) {
+    Object.assign(all, await lexBatch(batch, `batch ${i + 1}/${batches.length}`));
   }
   return all;
 }
@@ -231,7 +258,7 @@ async function main(): Promise<number> {
     }
   }
   const files = (args.length > 0 ? args : defaultFiles()).map((f) => path.resolve(f));
-  const lexed = lexAll(files);
+  const lexed = await lexAll(files);
   let checked = 0;
   let skipped = 0;
   let failures = 0;
