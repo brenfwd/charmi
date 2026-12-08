@@ -211,13 +211,25 @@ static int resolve_path(const char *path, wasi_fd_t *out_fd, wasi_rights_t *out_
     }
   }
 
-  // Fallback: if relative path and no "." preopen, try "/" preopen if cwd is "/".
+  // Fallback: a relative path with no "." preopen tries the "/" preopen.
   if (best == (size_t)-1 && norm[0] != '/') {
     for (size_t i = 0; i < num_preopens; i++) {
       if (preopens[i].prefix_len == 1 && preopens[i].prefix[0] == '/') {
         best = i;
         best_match_len = 0;
         best_is_dot = 1;
+        break;
+      }
+    }
+  }
+
+  // An absolute path under no preopen resolves inside the "." preopen (the host's root view is the module's
+  // working directory), so `stat("/")` names it instead of failing with ENOENT.
+  if (best == (size_t)-1 && norm[0] == '/') {
+    for (size_t i = 0; i < num_preopens; i++) {
+      if (preopens[i].prefix_len == 1 && preopens[i].prefix[0] == '.') {
+        best = i;
+        best_match_len = 0;
         break;
       }
     }
