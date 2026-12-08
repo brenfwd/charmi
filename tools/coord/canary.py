@@ -1,0 +1,291 @@
+"""The downstream canary: does a charmc still accept the apps that build with Charmi?  (alloc-sync-2 and bt5-neon,
+2026-12-08: borrow-checker lanes passed their unit tests, landed, and gave Tuff 40 and then 50 false errors.)
+
+    ./x canary [--app tuff|fridgie|all] [--compiler PATH] [--stdlib DIR] [--rebaseline] [--timeout S]
+    canary.py bug SHA [--since SHA]      file the bug for a red canary of trunk commit SHA, naming the merges since
+
+Each app's tree (its Charmi package) is snapshotted read-only from its source repository into the state directory
+(`git archive` of the current tip; an app without a repository is copied), only when its tip changed.  The baseline of
+an app is what the installed charmc (the last known good) reports on that snapshot: the error count and the error
+keys.  A run checks a scratch copy of the snapshot with the compiler under test (an -O2 charmc; the dev build is far
+too slow) in a capped scope under a timeout, and reports the errors whose key is not in the baseline: exit 1 when
+there are any, or when the compiler dies without finishing.  An app's own new errors are not new ones: the baseline is
+taken again, with the installed charmc, whenever the app's tip moved.
+
+An error's key is (code, file, text of its source line): stable when the app's lines shift, unlike its line number.
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import NamedTuple
+
+COORD_DIR = os.path.dirname(os.path.abspath(__file__))
+TOOLS_DIR = os.path.dirname(COORD_DIR)
+ROOT = os.path.dirname(TOOLS_DIR)
+sys.path.insert(0, COORD_DIR)
+sys.path.insert(0, TOOLS_DIR)
+
+INSTALLED = os.path.expanduser("~/.local/bin/charmc")  # the last known good compiler: the baseline's
+TIMEOUT = 1500  # seconds per `charmc check` (an -O2 charmc needs minutes on Tuff); timeout(1)'s 124 when exceeded
+MAX_SHOWN = 10  # new errors printed
+SCOPE = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G",
+         "-p", "OOMPolicy=continue", "-p", "CPUWeight=100", "-p", "IOWeight=100", "--"]
+INCOMPLETE = "(incomplete)"  # the key of the pseudo-error for a compiler that died or ran out of time
+
+
+class App(NamedTuple):
+    name: str
+    source: str  # the app's repository (read only: git archive) or plain directory
+    subdir: str  # its Charmi package inside it
+
+
+APPS = (App("tuff", "~/source/tuff", "charmi"), App("fridgie", "~/source/fridgie", "charmi"))
+
+
+class Err(NamedTuple):
+    code: str
+    file: str
+    line: int
+    text: str  # the source line, stripped
+    message: str
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.code, self.file, self.text)
+
+    def show(self) -> str:
+        return f"{self.file}:{self.line}: {self.code} {self.message}"
+
+
+def state_dir() -> str:
+    return os.path.expanduser("~/.local/share/charmi-coord/canary")
+
+
+def run_out(argv: list[str], **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, check=False, **kw)
+
+
+def tip_id(app: App) -> str:
+    """What identifies the app's package right now: the git tree id of the package, else a hash of its files."""
+    src = os.path.expanduser(app.source)
+    if os.path.exists(os.path.join(src, ".git")) or os.path.exists(os.path.join(src, ".jj")):
+        done = run_out(["git", "-C", src, "rev-parse", f"HEAD:{app.subdir}"])
+        if done.returncode == 0:
+            return done.stdout.strip()
+    import hashlib
+    h = hashlib.sha256()
+    top = os.path.join(src, app.subdir)
+    for base, dirs, files in sorted(os.walk(top)):
+        dirs[:] = sorted(d for d in dirs if d not in ("target", ".git"))
+        for name in sorted(files):
+            path = os.path.join(base, name)
+            h.update(os.path.relpath(path, top).encode())
+            with open(path, "rb") as f:
+                h.update(f.read())
+    return "files-" + h.hexdigest()[:40]
+
+
+def has_package(tree: str) -> bool:
+    return os.path.isfile(os.path.join(tree, "charmi.toml"))
+
+
+def refresh_snapshot(app: App, state: str) -> tuple[str, str]:
+    """(snapshot directory, tip id) of `app`: copied from its source when the tip moved since the last snapshot."""
+    tip = tip_id(app)
+    root = os.path.join(state, app.name)
+    snap, stamp = os.path.join(root, "snap"), os.path.join(root, "snap.tip")
+    if read(stamp) == tip and os.path.isdir(snap):
+        return snap, tip
+    os.makedirs(root, exist_ok=True)
+    new = snap + ".new"
+    shutil.rmtree(new, ignore_errors=True)
+    os.makedirs(new)
+    src = os.path.expanduser(app.source)
+    if tip.startswith("files-"):
+        shutil.copytree(os.path.join(src, app.subdir), new, dirs_exist_ok=True, ignore=shutil.ignore_patterns("target", ".git"))
+    else:
+        with subprocess.Popen(["git", "-C", src, "archive", f"HEAD:{app.subdir}"], stdout=subprocess.PIPE) as arc:
+            subprocess.run(["tar", "-x", "-C", new], stdin=arc.stdout, check=True)
+    shutil.rmtree(snap, ignore_errors=True)
+    os.rename(new, snap)
+    write(stamp, tip)
+    return snap, tip
+
+
+def read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write(path: str, text: str) -> None:
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    os.replace(path + ".tmp", path)
+
+
+def parse_errors(ndjson: str, tree: str) -> tuple[list[Err], bool]:
+    """(the error diagnostics of `charmc check --json` output, whether its `finished` event arrived)."""
+    errors, finished = [], False
+    lines_of: dict[str, list[str]] = {}
+    for raw in ndjson.splitlines():
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if ev.get("type") == "finished":
+            finished = True
+        elif ev.get("type") == "diagnostic" and ev.get("level") == "error":
+            file, line = ev.get("file") or "", int(ev.get("line") or 0)
+            if file not in lines_of:
+                lines_of[file] = source_lines(os.path.join(tree, file))
+            at = lines_of[file]
+            text = at[line - 1].strip() if 0 < line <= len(at) else ""
+            errors.append(Err(ev.get("code") or "", file, line, text, ev.get("message") or ""))
+    return errors, finished
+
+
+def source_lines(path: str) -> list[str]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def check(compiler: str, stdlib: str, snap: str, timeout: int) -> tuple[list[Err], bool]:
+    """Errors of `charmc check` of a scratch copy of `snap` (it writes target/), in a capped scope under `timeout`;
+    False when the compiler did not finish."""
+    with tempfile.TemporaryDirectory(prefix="canary-", dir=os.path.dirname(os.path.dirname(snap))) as tmp:
+        work = os.path.join(tmp, "pkg")
+        shutil.copytree(snap, work)
+        argv = ["timeout", str(timeout), compiler, "check", "--json"] + (["--stdlib", stdlib] if stdlib else [])
+        done = run_out(SCOPE + argv, cwd=work)
+        return parse_errors(done.stdout, work)
+
+
+def load_baseline(root: str) -> dict:
+    try:
+        with open(os.path.join(root, "baseline.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def ensure_baseline(app: App, snap: str, tip: str, state: str, timeout: int, force: bool = False) -> dict:
+    """The installed charmc's errors on `snap` (the last known good), taken again when the tip moved."""
+    root = os.path.join(state, app.name)
+    base = load_baseline(root)
+    if base.get("tip") == tip and not force:
+        return base
+    errors, finished = check(INSTALLED, "", snap, timeout)
+    base = {"tip": tip, "at": time.strftime("%FT%TZ", time.gmtime()), "finished": finished, "count": len(errors),
+            "errors": [e._asdict() for e in errors]}
+    with open(os.path.join(root, "baseline.json.tmp"), "w", encoding="utf-8") as f:
+        json.dump(base, f, indent=1)
+    os.replace(os.path.join(root, "baseline.json.tmp"), os.path.join(root, "baseline.json"))
+    return base
+
+
+def new_errors(found: list[Err], baseline: list[Err]) -> list[Err]:
+    """The errors of `found` beyond the baseline, matched by key as a multiset (a second copy of a known error is new)."""
+    known = collections.Counter(e.key for e in baseline)
+    fresh = []
+    for e in found:
+        if known[e.key] > 0:
+            known[e.key] -= 1
+        else:
+            fresh.append(e)
+    return fresh
+
+
+def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool) -> tuple[list[str], int]:
+    """(report lines, count of new errors) for one app."""
+    src = os.path.expanduser(app.source)
+    if not os.path.isdir(os.path.join(src, app.subdir)):
+        return [f"canary {app.name}: no source at {src}/{app.subdir} (skipped)"], 0
+    snap, tip = refresh_snapshot(app, state)
+    if not has_package(snap):
+        return [f"canary {app.name}: no charmi.toml in its package (skipped)"], 0
+    base = ensure_baseline(app, snap, tip, state, timeout, rebaseline)
+    known = [Err(**e) for e in base["errors"]]
+    t0 = time.monotonic()
+    if os.path.realpath(compiler) == os.path.realpath(INSTALLED) and not stdlib:
+        found, finished = known, base.get("finished", True)  # the baseline is this compiler's own result
+    else:
+        found, finished = check(compiler, stdlib, snap, timeout)
+    secs = time.monotonic() - t0
+    fresh = new_errors(found, known)
+    if not finished and base.get("finished", True):
+        fresh.append(Err(INCOMPLETE, "", 0, "", f"{compiler} did not finish `check` within {timeout} s (crash or timeout)"))
+    head = f"canary {app.name}: {len(found)} errors (baseline {base['count']}, tip {tip[:9]}), {len(fresh)} new, {secs:.0f} s"
+    return [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else []), len(fresh)
+
+
+def run(apps: tuple[App, ...], compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool = False) -> int:
+    """Print each app's report; 1 when any has a new error."""
+    os.makedirs(state, exist_ok=True)
+    total = 0
+    for app in apps:
+        lines, n = canary_app(app, compiler, stdlib, state, timeout, rebaseline)
+        print("\n".join(lines))
+        total += n
+    return 1 if total else 0
+
+
+def touches_canary_paths(paths: list[str]) -> bool:
+    """Whether a diff can change what charmc accepts of a downstream app: the checkers, sema and std."""
+    return any(p.startswith(("charmc/src/checkers/", "charmc/src/sema/", "std/")) for p in paths)
+
+
+def file_bug(sha: str, since: str, log: str) -> None:
+    """Tell the bug queue the canary of trunk commit `sha` is red, naming the merges since `since` (the culprits)."""
+    import queue_runner as qr
+    span = f"{since}..{sha}" if since else f"{sha}~8..{sha}"
+    merges = run_out(["git", "-C", ROOT, "log", "--first-parent", "--format=%h %s", span]).stdout.strip().splitlines()
+    qr.append_bug({"id": f"canary-red-{sha[:9]}", "area": "downstream canary: new errors on Tuff/fridgie",
+                   "severity": "blocks-landing", "lane": "downstream-canary",
+                   "detail": f"charmc at {sha[:9]} reports errors on a downstream app that the installed charmc does not (log {log}). "
+                             f"Culprit is one of the first-parent commits since {since[:9] or 'the last canary-green'}: "
+                             + "; ".join(merges[:12])})
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    r = sub.add_parser("check", help="the default")
+    for p in (ap, r):
+        p.add_argument("--compiler", default=INSTALLED, help="the charmc under test (an -O2 build; default: the installed one)")
+        p.add_argument("--stdlib", default="", help="its std directory (default: the compiler's own)")
+        p.add_argument("--app", default="all", choices=[a.name for a in APPS] + ["all"])
+        p.add_argument("--timeout", type=int, default=TIMEOUT)
+        p.add_argument("--rebaseline", action="store_true", help="take the baselines again with the installed charmc")
+    b = sub.add_parser("bug")
+    b.add_argument("sha")
+    b.add_argument("--since", default="")
+    b.add_argument("--log", default="")
+    a = ap.parse_args(argv)
+    if a.cmd == "bug":
+        file_bug(a.sha, a.since, a.log)
+        return 0
+    if not os.access(a.compiler, os.X_OK):
+        print(f"canary: {a.compiler} is not an executable compiler", file=sys.stderr)
+        return 2
+    apps = tuple(x for x in APPS if a.app in ("all", x.name))
+    return run(apps, os.path.abspath(a.compiler), a.stdlib, state_dir(), a.timeout, a.rebaseline)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -29,6 +29,7 @@ SCRIPTS = {
     "gate": Script([SH, os.path.join(COORD, "gate.sh")], chdir_root=True),
     "land": Script([SH, os.path.join(COORD, "gatepush.sh")], chdir_root=True),
     "queue": Script([*PY, os.path.join(COORD, "merge_queue.py"), "--root", ROOT], chdir_root=True),
+    "canary": Script([*PY, os.path.join(COORD, "canary.py")], chdir_root=True),
     "preflight": Script([*PY, os.path.join(ROOT, "tools", "preflight.py")], chdir_root=True),
     "ratchet": Script([*PY, os.path.join(ROOT, "tools", "ratchet.py")], chdir_root=True),
     "style-lint": Script([*PY, os.path.join(ROOT, "tools", "style_lint.py")], chdir_root=True),

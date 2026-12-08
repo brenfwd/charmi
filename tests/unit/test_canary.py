@@ -1,0 +1,127 @@
+"""tools/coord/canary.py: the downstream canary's snapshots, baselines, error keys and exit status, with fake compilers."""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tools", "coord"))
+import canary  # noqa: E402
+
+APP_SRC = 'fn a() {}\n    let x: i32 = "a"\nfn b() {}\n'
+
+
+def diag(code: str, line: int, msg: str = "bad") -> str:
+    return json.dumps({"type": "diagnostic", "level": "error", "code": code, "message": msg, "file": "src/m.charmi", "line": line})
+
+
+def fake_compiler(path: str, diags: list[str], finish: bool = True) -> str:
+    """A `charmc` that prints `diags` (and `finished` when `finish`) whatever it is asked."""
+    lines = diags + ([json.dumps({"type": "finished", "status": "failed", "exit": 1})] if finish else [])
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\ncat <<'END'\n" + "\n".join(lines) + "\nEND\n")
+    os.chmod(path, 0o755)
+    return path
+
+
+class CanaryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = self.tmp.name
+        self.src = os.path.join(t, "app")
+        os.makedirs(os.path.join(self.src, "charmi", "src"))
+        self.write_app(APP_SRC)
+        for argv in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
+            subprocess.run(["git", "-C", self.src, *argv], check=True)
+        self.app = canary.App("app", self.src, "charmi")
+        self.state = os.path.join(t, "state")
+        self.installed = fake_compiler(os.path.join(t, "installed"), [diag("T0001", 2)])
+        for name, value in (("INSTALLED", self.installed), ("SCOPE", [])):
+            old = getattr(canary, name)
+            setattr(canary, name, value)
+            self.addCleanup(setattr, canary, name, old)
+
+    def write_app(self, text: str) -> None:
+        with open(os.path.join(self.src, "charmi", "charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "app"\n')
+        with open(os.path.join(self.src, "charmi", "src", "m.charmi"), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def run_canary(self, compiler: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = canary.run((self.app,), compiler, "", self.state, 60)
+        return code, out.getvalue()
+
+    def test_same_errors_as_baseline_are_not_new(self):
+        code, out = self.run_canary(fake_compiler(os.path.join(self.tmp.name, "c"), [diag("T0001", 2)]))
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 errors (baseline 1", out)
+
+    def test_new_error_exits_1_and_lists_it(self):
+        code, out = self.run_canary(fake_compiler(os.path.join(self.tmp.name, "c"), [diag("T0001", 2), diag("B0002", 1, "false borrow")]))
+        self.assertEqual(code, 1)
+        self.assertIn("1 new", out)
+        self.assertIn("src/m.charmi:1: B0002 false borrow", out)
+
+    def test_at_most_ten_new_errors_are_shown(self):
+        code, out = self.run_canary(fake_compiler(os.path.join(self.tmp.name, "c"), [diag("B0002", 1, f"m{i}") for i in range(14)]))
+        self.assertEqual(code, 1)
+        self.assertEqual(out.count("B0002"), canary.MAX_SHOWN)
+        self.assertIn("and 4 more", out)
+
+    def test_error_key_survives_line_shifts(self):
+        errors, finished = canary.parse_errors(diag("T0001", 2) + "\n", os.path.join(self.src, "charmi"))
+        self.assertFalse(finished)
+        self.assertEqual(errors[0].key, ("T0001", "src/m.charmi", 'let x: i32 = "a"'))
+        shifted, _ = canary.parse_errors(diag("T0001", 9) + "\n", os.path.join(self.src, "charmi"))
+        self.assertEqual(len(canary.new_errors(errors, errors)), 0)
+        self.assertEqual(shifted[0].key[:2], errors[0].key[:2])
+
+    def test_second_copy_of_a_known_error_is_new(self):
+        err = canary.Err("T1", "f", 1, "x", "m")
+        self.assertEqual(canary.new_errors([err, err], [err]), [err])
+
+    def test_compiler_that_does_not_finish_is_red(self):
+        code, out = self.run_canary(fake_compiler(os.path.join(self.tmp.name, "c"), [diag("T0001", 2)], finish=False))
+        self.assertEqual(code, 1)
+        self.assertIn(canary.INCOMPLETE, out)
+
+    def test_baseline_is_retaken_when_the_app_tip_moves(self):
+        self.run_canary(self.installed)
+        base = canary.load_baseline(os.path.join(self.state, "app"))
+        self.assertEqual(base["count"], 1)
+        fake_compiler(self.installed, [diag("T0001", 2), diag("T0001", 1)])  # the app now has one more error of its own
+        self.write_app("fn a() { let y: i32 = 1 }\n" + APP_SRC)
+        subprocess.run(["git", "-C", self.src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "y"], check=True)
+        code, out = self.run_canary(self.installed)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(canary.load_baseline(os.path.join(self.state, "app"))["count"], 2)
+
+    def test_snapshot_is_only_taken_when_the_tip_moves(self):
+        snap, tip = canary.refresh_snapshot(self.app, self.state)
+        marker = os.path.join(snap, "marker")
+        open(marker, "w").close()
+        self.assertEqual(canary.refresh_snapshot(self.app, self.state), (snap, tip))
+        self.assertTrue(os.path.exists(marker))
+
+    def test_app_without_a_package_is_skipped(self):
+        os.remove(os.path.join(self.src, "charmi", "charmi.toml"))
+        subprocess.run(["git", "-C", self.src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "z"], check=True)
+        code, out = self.run_canary(self.installed)
+        self.assertEqual(code, 0)
+        self.assertIn("skipped", out)
+
+    def test_paths_that_trigger_the_note(self):
+        self.assertTrue(canary.touches_canary_paths(["charmc/src/checkers/borrow.charmi"]))
+        self.assertTrue(canary.touches_canary_paths(["std/mem.charmi"]))
+        self.assertFalse(canary.touches_canary_paths(["docs/x.md", "charmc/src/lsp/a.charmi"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
