@@ -800,7 +800,8 @@ fn find_byte_ptrs(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
         }
     }
     total.sort_unstable()
-    find_harmless_ints(k, total.as_slice(), &mut ints, &mut reborrows, &mut safe)?
+    defs.sort_unstable()
+    find_harmless_ints(k, total.as_slice(), defs.as_slice(), &mut ints, &mut reborrows, &mut safe)?
     if k.summarizing {
         defer var ret_all = List(u32).init(k.alloc)
         ret_all.extend_from_slice(safe.as_slice())?
@@ -836,15 +837,15 @@ fn assign_byte_ptrs(
     safe: &mut List(u32),
 ) Abort!void {
     assign_candidate(k, c, ts, a, cands, flows)?
-    if a.value is Rvalue.Intrinsic(x) and
-        (copies_bytes(k, c, ts, &x)? or plain_atomic(k, c, ts, &x)?) {
-        plain_locals(c.op_list(x.args), safe)?
-    } else if a.value is Rvalue.MakeSlice(m) {
-        plain_locals(&[m.ptr], safe)?
-    } else if a.value is Rvalue.Ref(r) and c.has_deref(r.place) {
-        safe.push(r.place.local.raw())?
-    } else if a.value is Rvalue.IndexRef(x) {
-        plain_locals(&[x.ptr], safe)?
+    match a.value {
+        Rvalue.Intrinsic(x) => if copies_bytes(k, c, ts, &x)? or plain_atomic(k, c, ts, &x)? {
+            plain_locals(c.op_list(x.args), safe)?
+        },
+        Rvalue.MakeSlice(m) => plain_locals(&[m.ptr], safe)?,
+        Rvalue.Ref(r) => if c.has_deref(r.place) { safe.push(r.place.local.raw())? },
+        Rvalue.IndexRef(x) => plain_locals(&[x.ptr], safe)?,
+        Rvalue.Discriminant(d) => safe.push(d.place.local.raw())?,
+        _ => {},
     }
     accesses_through(k, c, ts, a, safe)?
     Ok()
@@ -864,7 +865,12 @@ fn assign_candidate(
     let src = byte_ptr_place(c, &a.value) ?? return Ok()
     let dest = a.dest.local.raw()
     if src.proj.len > 0 {
-        if is_plain_raw_ptr(k, c, ts, a.dest)? and is_plain_raw_ptr(k, c, ts, src)? {
+        if not c.has_deref(src) and
+            holds_byte_ptr(k, c, ts, a.dest)? and
+            holds_byte_ptr(k, c, ts, src)? {
+            flows.push((src.local.raw(), dest))?
+            sadd(cands, dest)?
+        } else if is_plain_raw_ptr(k, c, ts, a.dest)? and is_plain_raw_ptr(k, c, ts, src)? {
             sadd(cands, dest)?
         }
     } else if holds_byte_ptr(k, c, ts, a.dest)? {
@@ -880,6 +886,7 @@ fn assign_candidate(
 fn find_harmless_ints(
     k: &mut Fc,
     total: []u32,
+    defs: []u32,
     ints: &mut AddrInts,
     reborrows: &mut Reborrows,
     safe: &mut List(u32),
@@ -892,6 +899,16 @@ fn find_harmless_ints(
         ints.flows.as_slice(),
         &mut k.harmless.addr_ints,
     )?
+    for q in reborrows.raw_reads.as_slice() {
+        if count_of(defs, q) != 1 { continue }
+        for pair in reborrows.from_raw_ref.as_slice() {
+            if pair.0 == q {
+                reborrows.safe.push(q)?
+                k.harmless.raw_read_src.push(pair)?
+                break
+            }
+        }
+    }
     reborrows.safe.sort_unstable()
     harmless_ptrs(
         reborrows.cands.as_slice(),
@@ -976,26 +993,84 @@ const Reborrows = linear struct {
     cands: List(u32),
     flows: List((u32, u32)),
     safe: List(u32),
+    raw_refs: List((u32, u32)),
+    from_raw_ref: List((u32, u32)),
+    raw_reads: List(u32),
 
     fn init(alloc: Allocator) Reborrows {
         Reborrows {
             cands: List(u32).init(alloc),
             flows: List((u32, u32)).init(alloc),
             safe: List(u32).init(alloc),
+            raw_refs: List((u32, u32)).init(alloc),
+            from_raw_ref: List((u32, u32)).init(alloc),
+            raw_reads: List(u32).init(alloc),
         }
     }
 
     fn deinit(self: Self) void {
-        let Reborrows { cands, flows, safe } = self
+        let Reborrows { cands, flows, safe, raw_refs, from_raw_ref, raw_reads } = self
         cands.deinit()
         flows.deinit()
         safe.deinit()
+        raw_refs.deinit()
+        from_raw_ref.deinit()
+        raw_reads.deinit()
+    }
+
+    fn note_raw_ref(
+        self: &mut Self,
+        k: &mut Fc,
+        c: &Cir,
+        ts: &mut Types,
+        a: &cir.Assign,
+        r: cir.Ref,
+    ) Abort!void {
+        self.safe.push(r.place.local.raw())?
+        if a.dest.proj.len != 0 { return Ok() }
+        let base = Place { local: r.place.local, proj: cir.EMPTY }
+        if is_raw_ptr(k, c, ts, base)? {
+            self.raw_refs.push((a.dest.local.raw(), r.place.local.raw()))?
+        }
+        Ok()
+    }
+
+    fn note_raw_read(
+        self: &mut Self,
+        k: &mut Fc,
+        c: &Cir,
+        ts: &mut Types,
+        a: &cir.Assign,
+    ) Abort!void {
+        if a.dest.proj.len != 0 { return Ok() }
+        let u = match a.value {
+            Rvalue.Use(u) => u,
+            _ => return Ok(),
+        }
+        let p = op_place(u.operand) ?? return Ok()
+        if p.proj.len == 1 and
+            deref_shape(c, p).1 and
+            traced_or_plain(k, ts, ptype(k, c, ts, a.dest)?)? {
+            self.raw_reads.push(p.local.raw())?
+        }
+        Ok()
+    }
+
+    fn note_from_raw_ref(self: &mut Self, src_local: u32, dest: u32) Abort!void {
+        for pair in self.raw_refs.as_slice() {
+            if pair.0 == src_local {
+                self.from_raw_ref.push((dest, pair.1))?
+                return Ok()
+            }
+        }
+        Ok()
     }
 
     fn assign(self: &mut Self, k: &mut Fc, c: &Cir, ts: &mut Types, a: &cir.Assign) Abort!void {
         if a.value is Rvalue.Ref(r) and deref_shape(c, r.place).1 {
-            return Ok(self.safe.push(r.place.local.raw())?)
+            return self.note_raw_ref(k, c, ts, a, r)
         }
+        self.note_raw_read(k, c, ts, a)?
         if a.dest.proj.len != 0 or not is_raw_ptr(k, c, ts, a.dest)? { return Ok() }
         let op = match a.value {
             Rvalue.Use(u) => u.operand,
@@ -1011,6 +1086,7 @@ const Reborrows = linear struct {
         } else {
             let sty = ptype(k, c, ts, src)?
             if not ts.is_ref(sty) { return Ok() }
+            if a.value is Rvalue.Cast(_) { self.note_from_raw_ref(src.local.raw(), dest)? }
         }
         sadd(&mut self.cands, dest)?
         Ok()
@@ -1035,7 +1111,7 @@ fn call_byte_ptrs(
 ) Abort!void {
     if call.dest is Some(d) and
         d.proj.len == 0 and
-        is_plain_raw_ptr(k, c, ts, d)? and
+        holds_byte_ptr(k, c, ts, d)? and
         callee_summary(k, c, call) is Some(sm) and
         sm.known and
         sm.stored == 0 {
@@ -1221,7 +1297,7 @@ pub fn escape_untracked(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rval
         Rvalue.MakeView(m) => untrack_operand(k, c, ts, h, m.ref_, false),
         Rvalue.Upcast(u) => untrack_operand(k, c, ts, h, u.operand, false),
         Rvalue.Intrinsic(x) => {
-            if plain_atomic(k, c, ts, &x)? { return Ok() }
+            if plain_atomic(k, c, ts, &x)? or c.eq(x.name, "mem.leak") { return Ok() }
             untrack_operands(k, c, ts, h, c.op_list(x.args), true)
         },
         Rvalue.VectorOp(x) => untrack_operands(k, c, ts, h, c.op_list(x.args), true),
@@ -1539,6 +1615,39 @@ fn push_pseudo_loans(k: &mut Fc) Abort!void {
     Ok()
 }
 
+/// `std.mem.Allocator`'s raw-block primitives (`free`, `resize`, `realloc`): their
+/// `RawAllocator` vtable calls (`free_bytes`, `resize_bytes`, `remap_bytes`) and
+/// `mem.copy` move or release untyped blocks without retaining any loan held in
+/// the elements, while `realloc` returns a block that carries both the allocator's
+/// and the moved elements' loans.
+fn early_summary(c: &Cir, f: &cir.Function) ?Summary {
+    if (c.params(f).len as usize) > SUMMARY_PARAMS or f.blocks.len == 0 {
+        return Some(UNKNOWN_SUMMARY)
+    }
+    let nb = c.bytes(f.name)
+    if mem.starts_with(nb, "std.mem.Allocator.free(") or
+        mem.starts_with(nb, "std.mem.Allocator.resize(") {
+        return Some(NOTHING_ESCAPES)
+    }
+    if mem.starts_with(nb, "std.mem.Allocator.realloc(") {
+        return Some(Summary {
+            known: true,
+            result: 3,
+            result_own: 3,
+            stored: 0,
+            escapes: 0,
+            stored_own: 0,
+            behind: NO_STORE_TARGETS,
+            into: NO_STORE_TARGETS,
+            fabricates: false,
+            laundered: 0,
+            moves: 0,
+            result_moved: 0,
+            cells: 0,
+        })
+    }
+    None
+}
 pub fn summarize_in(
     k: &mut Fc,
     c: &Cir,
@@ -1546,9 +1655,7 @@ pub fn summarize_in(
     ds: &mut Diagnostics,
     cache: &mut SetupCache,
 ) Abort!Summary {
-    if (c.params(&k.f).len as usize) > SUMMARY_PARAMS or k.f.blocks.len == 0 {
-        return Ok(UNKNOWN_SUMMARY)
-    }
+    if early_summary(c, &k.f) is Some(sm) { return Ok(sm) }
     if not carries_any_loan(k, c, ts)? { return Ok(NOTHING_ESCAPES) }
     k.summarizing = true
     ds.count(counters.BORROW_SUMMARIES)
@@ -1698,13 +1805,38 @@ fn moved_sources(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!u64 {
     Ok(mask_of(k, c, k.moved_from.as_slice())? & holding)
 }
 
+fn ext_params_mask(k: &Fc, c: &Cir) u64 {
+    var m: u64 = 0
+    var i: usize = 0
+    for pid in c.params(&k.f) {
+        if k.ext_loan.contains(&pid) { m |= param_bit(i) }
+        i +%= 1
+    }
+    m
+}
+
 fn returned_pseudo(k: &mut Fc, c: &Cir, ts: &mut Types, hl: []LoanId) Abort!(bool, u64, u64) {
     var forged = false
     if k.forged_loan is Some(fl) and shas_loan(hl, fl) { forged = true }
     let made_up = if forged { made_up_targets(k, c, ts)? } else { 0 }
     var moved: u64 = 0
-    if moved_loan(k) is Some(ml) and shas_loan(hl, ml) { moved = ref_params_mask(k, c, ts)? }
-    Ok((forged, made_up, moved))
+    var moved_vals: u64 = 0
+    if moved_loan(k) is Some(ml) and shas_loan(hl, ml) {
+        let refs = reference_params_mask(k, c, ts, false)?
+        let from_forged = if k.forged_loan is Some(fl) {
+            shas_loan(k.moved_from.as_slice(), fl)
+        } else {
+            false
+        }
+        let srcs = if from_forged {
+            ext_params_mask(k, c)
+        } else {
+            mask_of(k, c, k.moved_from.as_slice())?
+        }
+        moved = refs
+        moved_vals = srcs & ~refs
+    }
+    Ok((forged, made_up | moved_vals, moved))
 }
 
 /// The parameters a made-up reference the function returns may point into:
