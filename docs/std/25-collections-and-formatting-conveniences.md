@@ -11,6 +11,14 @@ b) { .. })`, `sort_by_key(fn (x) { key })` (stable), and `sort_with_ctx(&ctx, fn
 comparison reads other state; the `unstable` forms allocate nothing.  `sort_with` and `sort_by_key` take closures that may
 capture; `sort_with_ctx` passes shared state as the context.
 
+`collections.SmallList(T, N)` keeps up to `N` elements inline and spills to `alloc` past `N` (`is_inline()`), with
+the same `List` operations (`push`, `pop`, `as_slice`, `sort`, `dedup`, `drain`, `deinit`).
+
+`List.dedup` / `SmallList.dedup` compare with `==` (including floats and `[N]f64`, not only `Map` keys);
+`dedup_by` and `dedup_by_key` take custom predicates or keys.  For mutable slices (`[]mut T`),
+`collections.dedup(T, s)`, `collections.dedup_by(T, s, fn (a, b) { .. })` and `collections.dedup_by_key` compact in
+place and return the deduplicated prefix slice.
+
 A key path, `.field`, names a field of the element type where a closure would only read it: `sort_by(.f)` (stable),
 `min_by(.f)` / `max_by(.f)` (`?&T`), `index_by(.f)` (`Map(F, &T)`, last of equal keys wins) and `group_by(.f)`
 (`Map(F, List(&T))`).  `F` must be ordered (`sort_by`, `min_by`, `max_by`) or hashable (`index_by`, `group_by`) and

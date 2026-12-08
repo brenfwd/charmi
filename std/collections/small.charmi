@@ -1,0 +1,1002 @@
+// std.collections.small: `SmallList(T, N)`, an inline-buffered list that spills to the heap past `N` elements.
+//
+//     var xs = collections.SmallList(u16, 256).init(alloc)
+//     defer xs.deinit()
+//     xs.push(42)?   // zero heap allocations for <= 256 elements
+
+import std.collections.base.AllocError
+import std.collections.base.Allocator
+import std.collections.base.Buf
+import std.collections.base.CollectionError
+import std.collections.base.DrainOf
+import std.collections.base.EmptyOf
+import std.collections.base.OOM
+import std.collections.base.Search
+import std.collections.base.StepOf
+import std.collections.base.drain_each_into
+import std.collections.base.elem_message
+import std.collections.base.grown
+import std.collections.base.keys_equal
+import std.collections.base.orderable
+import std.collections.base.run_time_elem
+import std.collections.sort.ByCmp
+import std.collections.sort.ByCtx
+import std.collections.sort.ByFn
+import std.collections.sort.ByKey
+import std.collections.sort.ByKeyTarget
+import std.collections.sort.ByOrder
+import std.collections.sort.SameBy
+import std.collections.sort.SameEq
+import std.collections.sort.SameKey
+import std.collections.sort.by_order
+import std.collections.sort.heap_sort
+import std.collections.sort.merge_sort
+import std.collections.sort.same_eq
+import std.collections.sort.search_sorted
+import std.collections.sort.search_with
+import std.heap
+import std.mem
+import std.testing
+
+/// A growable list holding up to `N` elements inline and spilling to `alloc` past `N`.
+/// Linear, with the same ownership and disposal rules as `List(T)`.
+pub fn SmallList(comptime T: type, comptime N: usize) type {
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    return @send(T.send) @sync(T.sync) linear struct {
+        inline: [N]T,
+        heap: Buf(T),
+        len: usize,
+        spilled: bool,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+        /// What it owns, for `mem.borrows`.
+        pub const OWNS: type = T
+        /// A small list of disposable elements is disposable itself.
+        pub const DISPOSABLE: bool = mem.disposable(T)
+
+        pub const Iter = SmallListIter(T, N)
+        pub const IterMut = SmallListIterMut(T, N)
+        pub const Drain = DrainOf(SmallList(T, N), T)
+        pub const Step = StepOf(SmallList(T, N), T)
+        pub const Empty = EmptyOf(SmallList(T, N))
+
+        pub fn init(alloc: Allocator) Self { sl_init(T, N, alloc) }
+        pub fn init_like(self: &Self) Self { sl_init(T, N, self.alloc) }
+        pub fn init_capacity(alloc: Allocator, n: usize) AllocError!Self { s_cap(T, N, alloc, n) }
+        pub fn from_slice(alloc: Allocator, xs: []T) AllocError!Self { s_from(T, N, alloc, xs) }
+
+        pub fn len(self: &Self) usize { self.len }
+        pub fn capacity(self: &Self) usize { sl_capacity(T, N, self) }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+        /// True while elements still live in the inline buffer.
+        pub fn is_inline(self: &Self) bool { not self.spilled }
+        /// Ensures room for `n` more elements; on `Err` nothing changed.
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void { sl_reserve(T, N, self, n) }
+
+        pub fn try_push(self: &mut Self, x: T) (AllocError, T)!void { sl_try_push(T, N, self, x) }
+        pub fn push(self: &mut Self, x: T) AllocError!void { sl_push(T, N, self, x) }
+        pub fn pop(self: &mut Self) ?T { sl_pop(T, N, self) }
+        pub fn get(self: &Self, i: usize) ?&T { sl_get(T, N, self, i) }
+        pub fn get_mut(self: &mut Self, i: usize) ?&mut T { sl_get_mut(T, N, self, i) }
+        pub fn first(self: &Self) ?&T { self.get(0) }
+        pub fn last(self: &Self) ?&T { sl_last(T, N, self) }
+        pub fn first_mut(self: &mut Self) ?&mut T { self.get_mut(0) }
+        pub fn last_mut(self: &mut Self) ?&mut T { sl_last_mut(T, N, self) }
+        // SAFETY: `i < self.len()`
+        pub unsafe fn get_unchecked(self: &Self, i: usize) &T {
+            unsafe { &*sl_const_slot_at(T, N, self, i) }
+        }
+        pub fn as_slice(self: &Self) []T { sl_as_slice(T, N, self) }
+        pub fn as_mut_slice(self: &mut Self) []mut T { sl_as_mut_slice(T, N, self) }
+        pub fn split_at_mut(self: &mut Self, i: usize) ?([]mut T, []mut T) {
+            mem.split_at_mut(T, self.as_mut_slice(), i)
+        }
+        pub fn try_insert(self: &mut Self, i: usize, x: T) (CollectionError, T)!void {
+            sl_try_insert(T, N, self, i, x)
+        }
+        pub fn insert(self: &mut Self, i: usize, x: T) CollectionError!void {
+            s_ins(T, N, self, i, x)
+        }
+        pub fn remove(self: &mut Self, i: usize) ?T { sl_remove(T, N, self, i) }
+        pub fn swap_remove(self: &mut Self, i: usize) ?T { sl_swap_remove(T, N, self, i) }
+        pub fn replace(self: &mut Self, i: usize, x: T) T!T { sl_replace(T, N, self, i, x) }
+        pub fn swap(self: &mut Self, i: usize, j: usize) ?void { sl_swap(T, N, self, i, j) }
+        pub fn retain(self: &mut Self, comptime F: type, keep: F) void {
+            s_ret(T, N, self, F, keep)
+        }
+        pub fn append(self: &mut Self, other: &mut Self) AllocError!void {
+            s_cat(T, N, self, other)
+        }
+        pub fn reverse(self: &mut Self) void { sl_reverse(T, N, self) }
+        pub fn clear(self: &mut Self) void { sl_clear(T, N, self) }
+        pub fn truncate(self: &mut Self, n: usize) void { sl_truncate(T, N, self, n) }
+        pub fn deinit(self: Self) void { sl_deinit(T, N, self) }
+        pub(package) fn release(self: Self) void {
+            let Self { inline, heap, len: _, spilled: _, alloc } = self
+            heap.free(alloc)
+            // SAFETY: live inline elements were moved out or disposed above.
+            unsafe { mem.leak([N]T, inline) }
+        }
+        pub(package) fn drain_take(self: &mut Self, at: usize) ?(T, usize) {
+            sl_drain_take(T, N, self, at)
+        }
+        pub fn drain(self: Self) Self.Drain { Self.Drain { c: self, at: 0 } }
+        pub fn drain_each(self: Self, f: fn(T) void) Self.Empty { sl_drain_each(T, N, self, f) }
+        pub fn drain_into(self: Self, comptime F: fn(T) void, f: F) void {
+            drain_each_into(Self, T, F, self.drain(), f)
+        }
+        pub fn extend_from_slice(self: &mut Self, xs: []T) AllocError!void { s_ext(T, N, self, xs) }
+        pub fn push_n(self: &mut Self, n: usize, v: T) AllocError!void { s_rep(T, N, self, n, v) }
+        pub fn resize(self: &mut Self, n: usize, v: T) AllocError!void { s_rsz(T, N, self, n, v) }
+        pub fn sort(self: &mut Self) AllocError!void { sl_sort(T, N, self) }
+        pub fn sort_with(self: &mut Self, comptime F: fn(&T, &T) bool, less: F) AllocError!void {
+            sl_sort_with(T, N, self, F, less)
+        }
+        pub fn sort_with_ctx(
+            self: &mut Self,
+            comptime C: type,
+            ctx: &C,
+            less: fn(&C, &T, &T) bool,
+        ) AllocError!void {
+            sl_sort_with_ctx(T, N, self, C, ctx, less)
+        }
+        pub fn sort_by_key(self: &mut Self, comptime F: fn(&T) _, key: F) AllocError!void {
+            sl_sort_by_key(T, N, self, F, key)
+        }
+        pub fn sort_unstable(self: &mut Self) void { sl_sort_unstable(T, N, self) }
+        pub fn sort_unstable_with(self: &mut Self, comptime F: fn(&T, &T) bool, less: F) void {
+            sl_sort_unstable_with(T, N, self, F, less)
+        }
+        pub fn dedup(self: &mut Self) void { sl_dedup(T, N, self) }
+        pub fn dedup_by(self: &mut Self, comptime F: fn(&T, &T) bool, same: F) void {
+            sl_dedup_by(T, N, self, F, same)
+        }
+        pub fn dedup_by_key(self: &mut Self, comptime F: fn(&T) _, key: F) void {
+            sl_dedup_by_key(T, N, self, F, key)
+        }
+        pub fn binary_search(self: &Self, x: &T) Search { search_sorted(T, self.as_slice(), x) }
+        pub fn binary_search_by(self: &Self, comptime F: fn(&T) mem.Order, cmp: F) Search {
+            sl_binary_search_by(T, N, self, F, cmp)
+        }
+        pub fn binary_search_by_key(
+            self: &Self,
+            comptime F: fn(&T) _,
+            key: F,
+            k: &F.result,
+        ) Search {
+            sl_binary_search_by_key(T, N, self, F, key, k)
+        }
+        pub fn contains(self: &Self, x: &T) bool { sl_contains(T, N, self, x) }
+        pub fn find(self: &Self, comptime F: type, pred: F) ?&T { sl_find(T, N, self, F, pred) }
+        pub fn position(self: &Self, comptime F: type, pred: F) ?usize {
+            s_pos(T, N, self, F, pred)
+        }
+        pub fn clone(self: &Self) AllocError!Self { sl_clone(T, N, self) }
+        pub fn iter(self: &Self) Self.Iter { Self.Iter { list: self, i: 0 } }
+        pub fn iter_mut(self: &mut Self) Self.IterMut { Self.IterMut { list: self, i: 0 } }
+    }
+}
+
+fn sl_init(comptime T: type, comptime N: usize, alloc: Allocator) SmallList(T, N) {
+    SmallList(T, N) {
+        // SAFETY: slots `0..len` (initially 0) are never read before being written.
+        inline: unsafe { mem.uninit([N]T) },
+        heap: Buf(T).empty(),
+        len: 0,
+        spilled: false,
+        alloc: alloc,
+    }
+}
+
+fn s_cap(comptime T: type, comptime N: usize, alloc: Allocator, n: usize) AllocError!SmallList(
+    T,
+    N,
+) {
+    var xs = SmallList(T, N).init(alloc)
+    match xs.reserve(n) {
+        Ok(_) => Ok(xs),
+        Err(e) => {
+            xs.release()
+            Err(e)
+        },
+    }
+}
+
+fn s_from(comptime T: type, comptime N: usize, alloc: Allocator, xs: []T) AllocError!SmallList(
+    T,
+    N,
+) {
+    comptime if not T.copyable {
+        @compile_error("from_slice() copies its elements; T must be copyable (T.copyable)")
+    } else {
+        var out = SmallList(T, N).init_capacity(alloc, xs.len)?
+        if xs.len > 0 {
+            // SAFETY: `out.capacity() >= xs.len` after `init_capacity`, and `xs` cannot alias `out`.
+            unsafe { mem.copy_raw(T, sl_raw_mut_ptr(T, N, &mut out), xs.ptr, xs.len) }
+            out.len = xs.len
+        }
+        Ok(out)
+    }
+}
+
+fn sl_raw_ptr(comptime T: type, comptime N: usize, s: &SmallList(T, N)) *T {
+    if s.spilled {
+        s.heap.ptr as *T
+    } else {
+        // SAFETY: `&s.inline` points to `N` `T`s; computed dynamically so moves stay valid.
+        unsafe { @bit_cast(*T, &s.inline as *[N]T) }
+    }
+}
+
+fn sl_raw_mut_ptr(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) *mut T {
+    if s.spilled {
+        s.heap.ptr
+    } else {
+        // SAFETY: `&mut s.inline` points to `N` `T`s; computed dynamically so moves stay valid.
+        unsafe { @bit_cast(*mut T, &mut s.inline as *mut [N]T) }
+    }
+}
+
+fn sl_slot_at(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), i: usize) *mut T {
+    // SAFETY: callers check `i <= capacity()`.
+    unsafe { sl_raw_mut_ptr(T, N, s).add(i) }
+}
+
+fn sl_const_slot_at(comptime T: type, comptime N: usize, s: &SmallList(T, N), i: usize) *T {
+    // SAFETY: callers check `i < len <= capacity()`.
+    unsafe { sl_raw_ptr(T, N, s).add(i) }
+}
+
+fn sl_capacity(comptime T: type, comptime N: usize, s: &SmallList(T, N)) usize {
+    if s.spilled {
+        s.heap.cap
+    } else if T.size == 0 {
+        usize.MAX
+    } else {
+        N
+    }
+}
+
+fn sl_reserve(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    n: usize,
+) AllocError!void {
+    let need = s.len.checked_add(n) ?? return Err(OOM)
+    if need <= s.capacity() { return Ok() }
+    sl_grow_to(T, N, s, need)
+}
+
+fn sl_grow_to(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    need: usize,
+) AllocError!void {
+    if not s.spilled {
+        let c = grown(N, need) ?? return Err(OOM)
+        let fresh = Buf(T).with_cap(s.alloc, c)?
+        if T.size > 0 and s.len > 0 {
+            // Move inline bytes out without reading `T` directly (keeps borrow paths clean for linear `T`).
+            // SAFETY: `s.len <= N < c`, and `fresh` does not overlap `&s.inline`.
+            unsafe {
+                mem.copy_raw(
+                    u8,
+                    @bit_cast(*mut u8, fresh.at(0)),
+                    @bit_cast(*u8, sl_raw_ptr(T, N, s)),
+                    s.len *% T.size,
+                )
+            }
+        }
+        let old = mem.replace(Buf(T), &mut s.heap, fresh)
+        old.free(s.alloc)
+        s.spilled = true
+        return Ok()
+    }
+    let c = grown(s.heap.cap, need) ?? return Err(OOM)
+    let a = s.alloc
+    s.heap.resize(a, s.len, c)
+}
+
+fn sl_try_push(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), x: T) (
+    AllocError,
+    T,
+)!void {
+    if s.reserve(1) is Err(e) { return Err((e, x)) }
+    let n = s.len
+    // SAFETY: `n < capacity()` after `reserve(1)`.
+    unsafe { sl_slot_at(T, N, s, n).write(x) }
+    s.len = n +% 1
+    Ok()
+}
+
+fn sl_push(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), x: T) AllocError!void {
+    comptime if not mem.disposable(T) {
+        @compile_error(
+            "push() cannot destroy a T it fails to store; use try_push(), which hands it back",
+        )
+    }
+    match s.try_push(x) {
+        Ok(_) => Ok(),
+        Err((e, back)) => {
+            mem.dispose(back)
+            Err(e)
+        },
+    }
+}
+
+fn sl_pop(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) ?T {
+    let n = s.len
+    if n == 0 { return None }
+    s.len = n - 1
+    // SAFETY: slot `n - 1` holds an element, now moved out.
+    Some(unsafe { sl_slot_at(T, N, s, n - 1).read() })
+}
+
+fn sl_get(comptime T: type, comptime N: usize, s: &SmallList(T, N), i: usize) ?&T {
+    if i >= s.len { return None }
+    // SAFETY: `i < len`: slot `i` holds an element.
+    Some(unsafe { &*sl_const_slot_at(T, N, s, i) })
+}
+
+fn sl_get_mut(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), i: usize) ?&mut T {
+    if i >= s.len { return None }
+    // SAFETY: `i < len`, reached only through this `&mut`.
+    Some(unsafe { &mut *sl_slot_at(T, N, s, i) })
+}
+
+fn sl_last(comptime T: type, comptime N: usize, s: &SmallList(T, N)) ?&T {
+    if s.len == 0 { return None }
+    s.get(s.len - 1)
+}
+
+fn sl_last_mut(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) ?&mut T {
+    let n = s.len
+    if n == 0 { return None }
+    s.get_mut(n - 1)
+}
+
+fn sl_as_slice(comptime T: type, comptime N: usize, s: &SmallList(T, N)) []T {
+    // SAFETY: the first `len` slots hold elements, unchanged while the slice borrows `s`.
+    unsafe { mem.from_raw_parts(T, sl_raw_ptr(T, N, s), s.len) }
+}
+
+fn sl_as_mut_slice(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) []mut T {
+    let n = s.len
+    // SAFETY: as `sl_as_slice`; the slice borrows `s` mutably.
+    unsafe { mem.from_raw_parts_mut(T, sl_raw_mut_ptr(T, N, s), n) }
+}
+
+fn sl_try_insert(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), i: usize, x: T) (
+    CollectionError,
+    T,
+)!void {
+    if i > s.len { return Err((CollectionError.OutOfRange, x)) }
+    if s.reserve(1) is Err(_) { return Err((CollectionError.OutOfMemory, x)) }
+    var j = s.len
+    while j > i {
+        // SAFETY: `i < j <= len < capacity()`: slot `j - 1` moves to the free slot `j`.
+        unsafe { sl_slot_at(T, N, s, j).write(sl_slot_at(T, N, s, j - 1).read()) }
+        j -= 1
+    }
+    // SAFETY: slot `i` was moved out above (or is `len`).
+    unsafe { sl_slot_at(T, N, s, i).write(x) }
+    s.len +%= 1
+    Ok()
+}
+
+fn s_ins(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    i: usize,
+    x: T,
+) CollectionError!void {
+    comptime if not mem.disposable(T) {
+        @compile_error(
+            "insert() cannot destroy a T it fails to store; use try_insert(), which hands it back",
+        )
+    }
+    match s.try_insert(i, x) {
+        Ok(_) => Ok(),
+        Err((e, back)) => {
+            mem.dispose(back)
+            Err(e)
+        },
+    }
+}
+
+fn sl_remove(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), i: usize) ?T {
+    let n = s.len
+    if i >= n { return None }
+    // SAFETY: `i < len`: slot `i` holds an element.
+    let x = unsafe { sl_slot_at(T, N, s, i).read() }
+    let last = n - 1
+    for j in i..last {
+        // SAFETY: `j + 1 < len`: moves slot `j + 1` into the emptied slot `j`.
+        unsafe { sl_slot_at(T, N, s, j).write(sl_slot_at(T, N, s, j + 1).read()) }
+    }
+    s.len = last
+    Some(x)
+}
+
+fn sl_swap_remove(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), i: usize) ?T {
+    let n = s.len
+    if i >= n { return None }
+    let last = n - 1
+    // SAFETY: `i <= last < len`: both slots hold elements.
+    let x = unsafe { sl_slot_at(T, N, s, i).read() }
+    if i != last {
+        // SAFETY: as above.
+        unsafe { sl_slot_at(T, N, s, i).write(sl_slot_at(T, N, s, last).read()) }
+    }
+    s.len = last
+    Some(x)
+}
+
+fn sl_replace(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), i: usize, x: T) T!T {
+    match s.get_mut(i) {
+        Some(slot) => Ok(mem.replace(slot, x)),
+        None => Err(x),
+    }
+}
+
+fn sl_swap(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), i: usize, j: usize) ?void {
+    if i >= s.len or j >= s.len { return None }
+    if i != j {
+        // SAFETY: both slots hold elements; distinct slots do not overlap.
+        unsafe { mem.swap(&mut *sl_slot_at(T, N, s, i), &mut *sl_slot_at(T, N, s, j)) }
+    }
+    Some({})
+}
+
+fn s_ret(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime F: type,
+    keep: F,
+) void {
+    comptime if not mem.disposable(T) {
+        @compile_error("retain() would discard linear elements; pop() them or drain() the list")
+    }
+    let n = s.len
+    var w: usize = 0
+    for r in 0..n {
+        // SAFETY: `r < n <= len`: slot `r` holds an element.
+        let x = unsafe { sl_slot_at(T, N, s, r).read() }
+        if keep(&x) {
+            // SAFETY: `w <= r`: slot `w` is empty.
+            unsafe { sl_slot_at(T, N, s, w).write(x) }
+            w +%= 1
+        } else {
+            mem.dispose(x)
+        }
+    }
+    s.len = w
+}
+
+fn s_cat(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    other: &mut SmallList(T, N),
+) AllocError!void {
+    s.reserve(other.len)?
+    for i in 0..other.len {
+        // SAFETY: `len + i < capacity()` after `reserve`; slot `i` of `other` moves out once.
+        unsafe { sl_slot_at(T, N, s, s.len +% i).write(sl_slot_at(T, N, other, i).read()) }
+    }
+    s.len +%= other.len
+    other.len = 0
+    Ok()
+}
+
+fn sl_reverse(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) void {
+    let n = s.len
+    for i in 0..n / 2 { _ = s.swap(i, n -% 1 -% i) }
+}
+
+fn sl_clear(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) void {
+    comptime if not mem.disposable(T) {
+        @compile_error("clear() would discard linear elements; pop() them or drain() the list")
+    }
+    s.truncate(0)
+}
+
+fn sl_truncate(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), n: usize) void {
+    comptime if not mem.disposable(T) {
+        @compile_error("truncate() would discard linear elements; pop() them or drain() the list")
+    }
+    while s.len > n {
+        match s.pop() {
+            Some(x) => mem.dispose(x),
+            None => return,
+        }
+    }
+}
+
+fn sl_deinit(comptime T: type, comptime N: usize, s: SmallList(T, N)) void {
+    comptime if not mem.disposable(T) {
+        @compile_error(
+            "SmallList.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain it with drain_into() or drain()",
+        )
+    }
+    var me = s
+    comptime if T.linear {
+        for i in 0..me.len {
+            // SAFETY: `i < len`: each element is moved out once.
+            mem.dispose(unsafe { sl_slot_at(T, N, &mut me, i).read() })
+        }
+    }
+    me.len = 0
+    me.release()
+}
+
+fn sl_drain_take(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), at: usize) ?(
+    T,
+    usize,
+) {
+    let i = at
+    if i >= s.len {
+        s.len = 0
+        return None
+    }
+    // SAFETY: `i < len`: slot `i` holds an element, moved out once.
+    Some((unsafe { sl_slot_at(T, N, s, i).read() }, i +% 1))
+}
+
+fn sl_drain_each(comptime T: type, comptime N: usize, s: SmallList(T, N), f: fn(T) void) EmptyOf(
+    SmallList(T, N),
+) {
+    const S = StepOf(SmallList(T, N), T)
+    var d = s.drain()
+    loop {
+        match d.next() {
+            S.Item(x, rest) => {
+                f(x)
+                d = rest
+            },
+            S.Done(e) => return e,
+        }
+    }
+}
+
+fn s_ext(comptime T: type, comptime N: usize, s: &mut SmallList(T, N), xs: []T) AllocError!void {
+    comptime if not T.copyable {
+        @compile_error("extend_from_slice() copies its elements; T must be copyable (T.copyable)")
+    } else {
+        if xs.len == 0 { return Ok() }
+        s.reserve(xs.len)?
+        let n = s.len
+        // SAFETY: `n + xs.len <= capacity()` after `reserve`, and `xs` cannot overlap spare slots.
+        unsafe { mem.copy_raw(T, sl_slot_at(T, N, s, n), xs.ptr, xs.len) }
+        s.len = n +% xs.len
+        Ok()
+    }
+}
+
+fn s_rep(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    n: usize,
+    v: T,
+) AllocError!void {
+    comptime if not T.copyable {
+        @compile_error("push_n() copies `v`; T must be copyable (T.copyable)")
+    } else {
+        s.reserve(n)?
+        let start = s.len
+        for i in 0..n {
+            // SAFETY: `start + i < capacity()` after `reserve(n)`.
+            unsafe { sl_slot_at(T, N, s, start +% i).write(v) }
+        }
+        s.len = start +% n
+        Ok()
+    }
+}
+
+fn s_rsz(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    n: usize,
+    v: T,
+) AllocError!void {
+    comptime if not T.copyable {
+        @compile_error("resize() copies `v`; T must be copyable (T.copyable)")
+    } else {
+        if n <= s.len {
+            s.truncate(n)
+            return Ok()
+        }
+        s.push_n(n -% s.len, v)
+    }
+}
+
+fn sl_sort(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) AllocError!void {
+    comptime if not orderable(T) {
+        @compile_error(
+            "sort() needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool), or use sort_with() or sort_by_key(); floats are not ordered (NaN)",
+        )
+    } else {
+        sl_merge_sorted(T, N, s, ByOrder(T), &mut by_order(T))
+    }
+}
+
+fn sl_sort_with(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime F: fn(&T, &T) bool,
+    less: F,
+) AllocError!void {
+    sl_merge_sorted(T, N, s, ByFn(T, F), &mut ByFn(T, F) { less })
+}
+
+fn sl_sort_with_ctx(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime C: type,
+    ctx: &C,
+    less: fn(&C, &T, &T) bool,
+) AllocError!void {
+    sl_merge_sorted(T, N, s, ByCtx(T, C), &mut ByCtx(T, C) { ctx, less })
+}
+
+fn sl_sort_unstable_with(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime F: fn(&T, &T) bool,
+    less: F,
+) void {
+    heap_sort(T, sl_raw_mut_ptr(T, N, s), s.len, ByFn(T, F), &mut ByFn(T, F) { less })
+}
+
+fn sl_dedup(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) void {
+    sl_dedup_with(T, N, s, SameEq(T), &mut same_eq(T))
+}
+
+fn sl_dedup_by(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime F: fn(&T, &T) bool,
+    same: F,
+) void {
+    sl_dedup_with(T, N, s, SameBy(T, F), &mut SameBy(T, F) { eq: same })
+}
+
+fn sl_dedup_by_key(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime F: fn(&T) _,
+    key: F,
+) void {
+    sl_dedup_with(T, N, s, SameKey(T, F.result, F), &mut SameKey(T, F.result, F) { key })
+}
+
+fn sl_binary_search_by(
+    comptime T: type,
+    comptime N: usize,
+    s: &SmallList(T, N),
+    comptime F: fn(&T) mem.Order,
+    cmp: F,
+) Search {
+    search_with(T, ByCmp(T, F), s.as_slice(), &mut ByCmp(T, F) { cmp })
+}
+
+fn sl_binary_search_by_key(
+    comptime T: type,
+    comptime N: usize,
+    s: &SmallList(T, N),
+    comptime F: fn(&T) _,
+    key: F,
+    k: &F.result,
+) Search {
+    search_with(
+        T,
+        ByKeyTarget(T, F.result, F),
+        s.as_slice(),
+        &mut ByKeyTarget(T, F.result, F) { key, k },
+    )
+}
+
+fn sl_sort_by_key(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime F: fn(&T) _,
+    key: F,
+) AllocError!void {
+    comptime if not orderable(F.result) {
+        @compile_error(
+            "sort_by_key() needs an ordered key type (implement std.collections.Ordered); floats are not ordered (NaN)",
+        )
+    } else {
+        sl_merge_sorted(T, N, s, ByKey(T, F.result, F), &mut ByKey(T, F.result, F) { key })
+    }
+}
+
+fn sl_merge_sorted(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime L: type,
+    less: &mut L,
+) AllocError!void {
+    let n = s.len
+    if n < 2 or T.size == 0 { return Ok() }
+    let scratch = Buf(T).with_cap(s.alloc, n)?
+    merge_sort(T, sl_raw_mut_ptr(T, N, s), scratch.ptr, n, L, less)
+    scratch.free(s.alloc)
+    Ok()
+}
+
+fn sl_sort_unstable(comptime T: type, comptime N: usize, s: &mut SmallList(T, N)) void {
+    comptime if not orderable(T) {
+        @compile_error(
+            "sort_unstable() needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool), or use sort_unstable_with(); floats are not ordered (NaN)",
+        )
+    } else {
+        heap_sort(T, sl_raw_mut_ptr(T, N, s), s.len, ByOrder(T), &mut by_order(T))
+    }
+}
+
+fn sl_dedup_with(
+    comptime T: type,
+    comptime N: usize,
+    s: &mut SmallList(T, N),
+    comptime L: type,
+    same: &mut L,
+) void {
+    comptime if not mem.disposable(T) {
+        @compile_error("dedup() would discard linear elements; pop() them or drain() the list")
+    }
+    if s.len < 2 { return }
+    let n = s.len
+    var w: usize = 1
+    for r in 1..n {
+        // SAFETY: `1 <= r < n <= len`: slot `r` holds an element, moved out or disposed.
+        let x = unsafe { sl_slot_at(T, N, s, r).read() }
+        // SAFETY: `w >= 1`, and slot `w - 1 < r` holds the last kept element.
+        let kept = unsafe { &*sl_slot_at(T, N, s, w -% 1) }
+        if same.same(kept, &x) {
+            mem.dispose(x)
+        } else {
+            // SAFETY: `w <= r`: slot `w` is empty.
+            unsafe { sl_slot_at(T, N, s, w).write(x) }
+            w +%= 1
+        }
+    }
+    s.len = w
+}
+
+fn sl_contains(comptime T: type, comptime N: usize, s: &SmallList(T, N), x: &T) bool {
+    for i in 0..s.len {
+        // SAFETY: `i < len`: slot `i` holds an element.
+        if keys_equal(T, unsafe { &*sl_const_slot_at(T, N, s, i) }, x) { return true }
+    }
+    false
+}
+
+fn sl_find(
+    comptime T: type,
+    comptime N: usize,
+    s: &SmallList(T, N),
+    comptime F: type,
+    pred: F,
+) ?&T {
+    for i in 0..s.len {
+        // SAFETY: `i < len`: slot `i` holds an element.
+        let x = unsafe { &*sl_const_slot_at(T, N, s, i) }
+        if pred(x) { return Some(x) }
+    }
+    None
+}
+
+fn s_pos(
+    comptime T: type,
+    comptime N: usize,
+    s: &SmallList(T, N),
+    comptime F: type,
+    pred: F,
+) ?usize {
+    for i in 0..s.len {
+        // SAFETY: `i < len`: slot `i` holds an element.
+        if pred(unsafe { &*sl_const_slot_at(T, N, s, i) }) { return Some(i) }
+    }
+    None
+}
+
+fn sl_clone(comptime T: type, comptime N: usize, s: &SmallList(T, N)) AllocError!SmallList(T, N) {
+    comptime if not T.copyable {
+        @compile_error("clone() copies its elements; T must be copyable (T.copyable)")
+    } else {
+        SmallList(T, N).from_slice(s.alloc, s.as_slice())
+    }
+}
+
+fn SmallListIter(comptime T: type, comptime N: usize) type {
+    return struct {
+        list: &SmallList(T, N),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&T {
+            let i = self.i
+            if i >= self.list.len { return None }
+            self.i = i +% 1
+            // SAFETY: `i < len`: slot `i` holds an element.
+            Some(unsafe { &*sl_const_slot_at(T, N, self.list, i) })
+        }
+    }
+}
+
+fn SmallListIterMut(comptime T: type, comptime N: usize) type {
+    return struct {
+        list: &mut SmallList(T, N),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&mut T {
+            let i = self.i
+            if i >= self.list.len { return None }
+            self.i = i +% 1
+            // SAFETY: `i < len`; each slot is handed out once.
+            Some(unsafe { &mut *sl_slot_at(T, N, self.list, i) })
+        }
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+const LinearItem = linear struct {
+    id: u32,
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: Self) void { let LinearItem { id: _ } = self }
+}
+
+const RefusingAlloc = struct {
+    dummy: u8,
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 {
+        Err(OOM)
+    }
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {}
+}
+
+fn check_inline_and_spill(xs: &mut SmallList(u16, 4)) !void {
+    testing.expect(xs.is_inline() and xs.is_empty() and xs.capacity() == 4)?
+    for v in [10u16, 20, 30, 40] { xs.push(v)? }
+    testing.expect(xs.is_inline() and xs.len() == 4)?
+    xs.push(50)?
+    testing.expect(not xs.is_inline() and xs.len() == 5 and xs.capacity() >= 5)?
+    testing.expect_eq(u16, 10, *(xs.get(0) ?? &0))?
+    testing.expect_eq(u16, 50, *(xs.last() ?? &0))?
+    xs.reverse()
+    testing.expect_eq(u16, 50, *(xs.first() ?? &0))?
+    testing.expect_eq(u16, 10, *(xs.last() ?? &0))?
+    xs.sort()?
+    testing.expect_eq(u16, 10, *(xs.get(0) ?? &0))?
+    testing.expect_eq(u16, 50, *(xs.get(4) ?? &0))?
+    testing.expect_eq(u16, 30, xs.remove(2) ?? 0)?
+    testing.expect_eq(usize, 4, xs.len())?
+    Ok()
+}
+
+test "SmallList stays inline up to N without allocating, then spills cleanly" {
+    const REFUSE = RefusingAlloc { dummy: 0 }
+    defer var no_alloc = SmallList(u32, 4).init(Allocator.trusted(&REFUSE))
+    no_alloc.push(1)?
+    no_alloc.push(2)?
+    no_alloc.push(3)?
+    no_alloc.push(4)?
+    testing.expect(no_alloc.is_inline())?
+    testing.expect(no_alloc.push(5).is_err())?
+    testing.expect(no_alloc.is_inline() and no_alloc.len() == 4)?
+
+    let alloc = heap.page()
+    defer var xs = SmallList(u16, 4).init(alloc)
+    check_inline_and_spill(&mut xs)?
+
+    var iter_sum: u16 = 0
+    for item in xs.iter() { iter_sum +%= *item }
+    testing.expect_eq(u16, 120, iter_sum)?
+    Ok()
+}
+
+test "SmallList moves cleanly by value and supports linear elements and drain" {
+    let alloc = heap.page()
+    check_small_linear(alloc)?
+    Ok()
+}
+
+fn push_linear_item(xs: &mut SmallList(LinearItem, 4), id: u32) AllocError!void {
+    xs.push(LinearItem { id: id })
+}
+
+fn check_small_linear(alloc: Allocator) !void {
+    var a = SmallList(LinearItem, 4).init(alloc)
+    if a.try_push(LinearItem { id: 1 }) is Err((e, item)) {
+        item.deinit()
+        a.deinit()
+        return Err(e)
+    }
+    if push_linear_item(&mut a, 2) is Err(e) {
+        a.deinit()
+        return Err(e)
+    }
+    if push_linear_item(&mut a, 3) is Err(e) {
+        a.deinit()
+        return Err(e)
+    }
+    var b = a  // move while inline: self-referential inline buffer stays valid
+    let b_inline_move = b.is_inline()
+    if push_linear_item(&mut b, 4) is Err(e) {
+        b.deinit()
+        return Err(e)
+    }
+    let b_inline_4 = b.is_inline()
+    if push_linear_item(&mut b, 5) is Err(e) {
+        b.deinit()
+        return Err(e)
+    }
+    let b_spilled_5 = not b.is_inline()
+    b.truncate(3)
+    var sum: u32 = 0
+    const S = StepOf(SmallList(LinearItem, 4), LinearItem)
+    var d = b.drain()
+    loop {
+        match d.next() {
+            S.Item(item, rest) => {
+                let LinearItem { id } = item
+                sum +%= id
+                d = rest
+            },
+            S.Done(e) => {
+                e.free_empty()
+                break
+            },
+        }
+    }
+    testing.expect(b_inline_move and b_inline_4 and b_spilled_5)?
+    testing.expect_eq(u32, 6, sum)?
+    var c = SmallList(LinearItem, 2).init(alloc)
+    if c.push(LinearItem { id: 9 }) is Err(e) {
+        c.deinit()
+        return Err(e)
+    }
+    c.drain_into(fn (item: LinearItem) void { let LinearItem { id: _ } = item })
+
+    defer var zero = SmallList(u32, 0).init(alloc)
+    zero.push(7)?
+    testing.expect(not zero.is_inline() and *(zero.get(0) ?? &0) == 7)?
+    Ok()
+}
+
+test "SmallList insert, swap_remove, dedup, append, and clone" {
+    let alloc = heap.page()
+    check_small_ops(alloc)?
+    Ok()
+}
+
+fn check_small_ops(alloc: Allocator) !void {
+    defer var xs = SmallList(u32, 3).from_slice(alloc, &[1, 1, 2, 2, 1])?
+    testing.expect(not xs.is_inline())?
+    xs.dedup()
+    testing.expect_eq(usize, 3, xs.len())?
+    testing.expect_eq(u32, 2, *(xs.get(1) ?? &0))?
+    xs.insert(1, 9)?
+    testing.expect_eq(u32, 9, *(xs.get(1) ?? &0))?
+    defer var other = xs.clone()?
+    testing.expect_eq(usize, 4, other.len())?
+    defer var extra = SmallList(u32, 3).from_slice(alloc, &[7, 8])?
+    xs.append(&mut extra)?
+    testing.expect(extra.is_empty() and xs.len() == 6)?
+    Ok()
+}

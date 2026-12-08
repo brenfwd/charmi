@@ -202,15 +202,17 @@ pub const Document = @satisfies(mem.Deinit) linear struct {
     }
 
     // Converts a comptime-parsed document to `.Static` so it freezes cleanly into `.rodata`.
-    fn into_static(self: Self) Document {
+    pub(package) fn into_static(self: Self) Document {
+        let (ns, bs) = self.into_static_parts()
+        Document { storage: DocStorage.Static((ns, bs)) }
+    }
+
+    // Consumes a comptime-parsed document and returns leaked static `(nodes, bytes)` slices.
+    pub(package) fn into_static_parts(self: Self) ([]Node, []u8) {
         let Document { storage } = self
         match storage {
-            .Owned((nodes, bytes)) => {
-                let ns: []Node = nodes.leak()
-                let bs: []u8 = bytes.leak()
-                Document { storage: DocStorage.Static((ns, bs)) }
-            },
-            .Static((ns, bs)) => Document { storage: DocStorage.Static((ns, bs)) },
+            .Owned((nodes, bytes)) => (nodes.leak(), bytes.leak()),
+            .Static((ns, bs)) => (ns, bs),
         }
     }
 
@@ -285,6 +287,21 @@ pub const Document = @satisfies(mem.Deinit) linear struct {
     pub fn ref_at(self: &Self, id: NodeId) ?JsonRef {
         if id.i >= self.nodes_view().len { return None }
         Some(JsonRef { doc: self, id: id.i })
+    }
+
+    /// Borrows the underlying flat preorder node slice and string/number byte slice.
+    pub fn parts(self: &Self) ([]Node, []u8) { (self.nodes_view(), self.bytes_view()) }
+
+    /// Builds an owned `Document` by copying `nodes` and `bytes` into `alloc` without parsing.
+    pub fn from_parts(alloc: Allocator, nodes: []Node, bytes: []u8) AllocError!Document {
+        var ns = List(Node).from_slice(alloc, nodes)?
+        match List(u8).from_slice(alloc, bytes) {
+            Ok(bs) => Ok(Document { storage: DocStorage.Owned((ns, bs)) }),
+            Err(e) => {
+                ns.deinit()
+                Err(e)
+            },
+        }
     }
 
     pub(package) fn from_lists(nodes: List(Node), bytes: List(u8)) Document {
@@ -1243,6 +1260,26 @@ test "line and column" (alloc: Allocator) {
             testing.expect(l == 2 and c == 11)
         },
     }
+}
+
+test "Document parts and from_parts round-trip" (alloc: Allocator) {
+    let doc = testing.expect_ok(
+        Document,
+        ParseError,
+        parse(alloc, "{\"k\":[10,true,\"hi\\u0021\"]}"),
+    )?
+    let copy = {
+        defer doc.deinit()
+        let (nodes, bytes) = doc.parts()
+        Document.from_parts(alloc, nodes, bytes)?
+    }
+    defer copy.deinit()
+    let k0 = (copy.root().path("k[0]") ?? return Err(testing.fail("k0"))).as_i64() ?? 0
+    let k1 = (copy.root().path("k[1]") ?? return Err(testing.fail("k1"))).as_bool() ?? false
+    let k2 = (copy.root().path("k[2]") ?? return Err(testing.fail("k2"))).as_bytes() ?? ""
+    let ok = copy.node_count() == 6 and k0 == 10 and k1 and k2 == "hi!"
+    testing.expect(ok)?
+    Ok()
 }
 
 bench "parse 200 KB of records" (alloc: Allocator) {

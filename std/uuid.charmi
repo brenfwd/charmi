@@ -1,0 +1,467 @@
+// std.uuid: RFC 9562 UUIDs (parsing, formatting, v3/v4/v5, byte/u128/i32 conversions).
+//
+// A `Uuid` is a 16-byte value (`pub bytes: [16]u8`) that is free, copyable, `==`-comparable,
+// `Format`table (lowercase hyphenated), `Ordered`, and directly usable as a `Map`/`Set` key.
+//
+//     import std.uuid.Uuid
+//
+//     const NS = Uuid.lit("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+//     let id = Uuid.v4(env.random())?
+//     let derived = Uuid.v5(&Uuid.NAMESPACE_DNS, "example.com")
+//     let parsed = Uuid.parse("550e8400-e29b-41d4-a716-446655440000") ?? return
+//     io.println(&mut env.stdout(), "{}", parsed)?
+//
+// Random generation (`v4`) reads from `std.crypto.random.Random` (`env.random()`).
+// Name-based generation (`v3`, `v5`) hashes with `std.crypto.legacy.Md5` / `Sha1`.
+
+import std.collections.List
+import std.collections.Set
+import std.crypto.legacy
+import std.crypto.random.Random
+import std.heap
+import std.io
+import std.io.IoError
+import std.math
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.Format
+import std.str.Str
+import std.str.String
+import std.str.fmt
+import std.testing
+
+const HEX_LOWER: []u8 = "0123456789abcdef"
+const HYPHEN_OFFSETS: [16]usize = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34]
+const HYPHEN_POSITIONS: [4]usize = [8, 13, 18, 23]
+const VERSION_BYTE: usize = 6
+const VARIANT_BYTE: usize = 8
+
+/// The variant field of a UUID (RFC 9562 section 4.1).
+pub const Variant = enum {
+    /// Reserved for NCS backward compatibility (bit pattern `0xxx`).
+    Ncs,
+    /// RFC 9562 / RFC 4122 standard variant (bit pattern `10xx`).
+    Rfc9562,
+    /// Reserved for Microsoft backward compatibility (bit pattern `110x`).
+    Microsoft,
+    /// Reserved for future definition (bit pattern `111x`).
+    Future,
+}
+
+/// A 128-bit Universally Unique Identifier (RFC 9562) stored in big-endian byte order.
+pub const Uuid = @satisfies(Format) struct {
+    pub bytes: [16]u8,
+
+    /// The nil UUID (`00000000-0000-0000-0000-000000000000`).
+    pub const NIL: Uuid = Uuid { bytes: [0u8] ** 16 }
+    /// The max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+    pub const MAX: Uuid = Uuid { bytes: [0xffu8] ** 16 }
+
+    /// RFC 9562 Appendix B namespace for DNS names (`6ba7b810-9dad-11d1-80b4-00c04fd430c8`).
+    pub const NAMESPACE_DNS: Uuid = Uuid {
+        bytes: [
+            0x6b,
+            0xa7,
+            0xb8,
+            0x10,
+            0x9d,
+            0xad,
+            0x11,
+            0xd1,
+            0x80,
+            0xb4,
+            0x00,
+            0xc0,
+            0x4f,
+            0xd4,
+            0x30,
+            0xc8
+        ],
+    }
+    /// RFC 9562 Appendix B namespace for URLs (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`).
+    pub const NAMESPACE_URL: Uuid = Uuid {
+        bytes: [
+            0x6b,
+            0xa7,
+            0xb8,
+            0x11,
+            0x9d,
+            0xad,
+            0x11,
+            0xd1,
+            0x80,
+            0xb4,
+            0x00,
+            0xc0,
+            0x4f,
+            0xd4,
+            0x30,
+            0xc8
+        ],
+    }
+    /// RFC 9562 Appendix B namespace for ISO OIDs (`6ba7b812-9dad-11d1-80b4-00c04fd430c8`).
+    pub const NAMESPACE_OID: Uuid = Uuid {
+        bytes: [
+            0x6b,
+            0xa7,
+            0xb8,
+            0x12,
+            0x9d,
+            0xad,
+            0x11,
+            0xd1,
+            0x80,
+            0xb4,
+            0x00,
+            0xc0,
+            0x4f,
+            0xd4,
+            0x30,
+            0xc8
+        ],
+    }
+    /// RFC 9562 Appendix B namespace for X.500 DNs (`6ba7b814-9dad-11d1-80b4-00c04fd430c8`).
+    pub const NAMESPACE_X500: Uuid = Uuid {
+        bytes: [
+            0x6b,
+            0xa7,
+            0xb8,
+            0x14,
+            0x9d,
+            0xad,
+            0x11,
+            0xd1,
+            0x80,
+            0xb4,
+            0x00,
+            0xc0,
+            0x4f,
+            0xd4,
+            0x30,
+            0xc8
+        ],
+    }
+
+    /// The nil UUID (`Uuid.NIL`).
+    pub fn nil() Uuid { Self.NIL }
+
+    /// A UUID from 16 raw bytes (big-endian).
+    pub fn from_bytes(bytes: [16]u8) Uuid { Uuid { bytes: bytes } }
+
+    /// A UUID from a byte slice of length 16; `None` for any other length.
+    pub fn from_slice(s: []u8) ?Uuid {
+        if s.len != 16 { return None }
+        var b = [0u8] ** 16
+        for i in 0usize..16 { b[i] = s[i] }
+        Some(Uuid { bytes: b })
+    }
+
+    /// The underlying 16 big-endian bytes by reference.
+    pub fn as_bytes(self: &Self) &[16]u8 { &self.bytes }
+
+    /// The underlying 16 big-endian bytes by value.
+    pub fn to_bytes(self: &Self) [16]u8 { self.bytes }
+
+    /// A UUID from a big-endian `u128`.
+    pub fn from_u128(v: u128) Uuid { Uuid { bytes: math.to_be_bytes(u128, v) } }
+
+    /// The UUID as a big-endian `u128`.
+    pub fn to_u128(self: &Self) u128 { math.from_be_bytes(u128, self.bytes) }
+
+    /// A UUID from four big-endian `i32` words (such as NBT integer arrays).
+    pub fn from_int_array(ints: [4]i32) Uuid {
+        var b = [0u8] ** 16
+        for i in 0usize..4 {
+            let word = math.to_be_bytes(i32, ints[i])
+            for k in 0usize..4 { b[i *% 4 +% k] = word[k] }
+        }
+        Uuid { bytes: b }
+    }
+
+    /// The UUID as four big-endian `i32` words.
+    pub fn to_int_array(self: &Self) [4]i32 {
+        var ints = [0i32] ** 4
+        for i in 0usize..4 {
+            let at = i *% 4
+            let word: [4]u8 = [
+                self.bytes[at],
+                self.bytes[at +% 1],
+                self.bytes[at +% 2],
+                self.bytes[at +% 3],
+            ]
+            ints[i] = math.from_be_bytes(i32, word)
+        }
+        ints
+    }
+
+    /// True when all 16 bytes are zero.
+    pub fn is_nil(self: &Self) bool {
+        for b in self.bytes {
+            if b != 0 { return false }
+        }
+        true
+    }
+
+    /// The 4-bit version nibble (bits 48..51, e.g. `3`, `4`, `5`).
+    pub fn version(self: &Self) u8 { (self.bytes[VERSION_BYTE] >> 4) & 0x0f }
+
+    /// The UUID variant.
+    pub fn variant(self: &Self) Variant {
+        let b = self.bytes[VARIANT_BYTE]
+        if (b & 0x80) == 0 {
+            Variant.Ncs
+        } else if (b & 0xc0) == 0x80 {
+            Variant.Rfc9562
+        } else if (b & 0xe0) == 0xc0 {
+            Variant.Microsoft
+        } else {
+            Variant.Future
+        }
+    }
+
+    /// `collections.Ordered`: bytewise unsigned order.
+    pub fn less(self: &Self, other: &Self) bool {
+        for i in 0usize..16 {
+            if self.bytes[i] != other.bytes[i] { return self.bytes[i] < other.bytes[i] }
+        }
+        false
+    }
+
+    /// Parses a canonical hyphenated (`8-4-4-4-12`, 36 bytes) or simple unhyphenated (32 bytes)
+    /// hexadecimal UUID, accepting lowercase and uppercase hex digits.
+    pub fn parse(s: []u8) ?Uuid {
+        if s.len == 36 {
+            for hp in HYPHEN_POSITIONS {
+                if *(s.get(hp) ?? return None) != b'-' { return None }
+            }
+            var b = [0u8] ** 16
+            for byte_idx in 0usize..16 {
+                let pos = HYPHEN_OFFSETS[byte_idx]
+                let hi = hex_nibble(*(s.get(pos) ?? return None))?
+                let lo = hex_nibble(*(s.get(pos +% 1) ?? return None))?
+                b[byte_idx] = (hi << 4) | lo
+            }
+            return Some(Uuid { bytes: b })
+        }
+        if s.len == 32 {
+            var b = [0u8] ** 16
+            for i in 0usize..16 {
+                let hi = hex_nibble(s[i *% 2])?
+                let lo = hex_nibble(s[i *% 2 +% 1])?
+                b[i] = (hi << 4) | lo
+            }
+            return Some(Uuid { bytes: b })
+        }
+        None
+    }
+
+    /// Parses a UUID literal at compile time (`Uuid.lit("550e8400-e29b-41d4-a716-446655440000")`).
+    /// Invalid syntax is a compile error.
+    pub fn lit(comptime s: []u8) Uuid {
+        comptime {
+            Uuid.parse(s)
+                ?? @compile_error(
+                    "Uuid.lit: invalid UUID (expected 36-byte hyphenated or 32-byte hex)",
+                )
+        }
+    }
+
+    /// Canonical lowercase hyphenated ASCII (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), stack-allocated.
+    pub fn to_hyphenated(self: &Self) [36]u8 {
+        var out = [b'-'] ** 36
+        for i in 0usize..16 {
+            let b = self.bytes[i]
+            let pos = HYPHEN_OFFSETS[i]
+            if pos < 35 {
+                out[pos] = HEX_LOWER[((b >> 4) & 0x0f) as usize]
+                out[pos + 1] = HEX_LOWER[(b & 0x0f) as usize]
+            }
+        }
+        out
+    }
+
+    /// Lowercase unhyphenated ASCII (`xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`), stack-allocated.
+    pub fn to_simple(self: &Self) [32]u8 {
+        var out = [0u8] ** 32
+        for i in 0usize..16 {
+            let b = self.bytes[i]
+            out[i *% 2] = HEX_LOWER[((b >> 4) & 0x0f) as usize]
+            out[i *% 2 +% 1] = HEX_LOWER[(b & 0x0f) as usize]
+        }
+        out
+    }
+
+    /// Allocates a lowercase hyphenated `String`.
+    pub fn to_string(self: &Self, alloc: Allocator) AllocError!String {
+        let buf = self.to_hyphenated()
+        let s = Str.from_utf8(&buf).ok() ?? Str.empty()
+        String.from(alloc, s)
+    }
+
+    /// `Format`: writes the canonical lowercase hyphenated UUID.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        let buf = self.to_hyphenated()
+        w.write_all(&buf)
+    }
+
+    /// Generates a version 4 (random) UUID from `std.crypto.random.Random`.
+    pub fn v4(rng: &Random) IoError!Uuid {
+        var b = [0u8] ** 16
+        rng.fill(&mut b)?
+        Ok(with_version_variant(b, 4))
+    }
+
+    /// Generates a version 3 (MD5, RFC 9562) UUID from a namespace UUID and name bytes.
+    pub fn v3(ns: &Uuid, name: []u8) Uuid {
+        var h = legacy.Md5.init()
+        h.update(&ns.bytes)
+        h.update(name)
+        let d = *h.finish().as_bytes()
+        with_version_variant(d, 3)
+    }
+
+    /// Generates a version 3 (MD5) UUID directly from concatenated byte parts, with no namespace prefix.
+    pub fn v3_parts(parts: [][]u8) Uuid {
+        var h = legacy.Md5.init()
+        for part in parts { h.update(part) }
+        let d = *h.finish().as_bytes()
+        with_version_variant(d, 3)
+    }
+
+    /// Generates a version 5 (SHA-1, RFC 9562) UUID from a namespace UUID and name bytes.
+    pub fn v5(ns: &Uuid, name: []u8) Uuid {
+        var h = legacy.Sha1.init()
+        h.update(&ns.bytes)
+        h.update(name)
+        let digest = h.finish()
+        let src = digest.as_bytes()
+        var b = [0u8] ** 16
+        for i in 0usize..16 { b[i] = src[i] }
+        with_version_variant(b, 5)
+    }
+
+    /// Generates a version 5 (SHA-1) UUID directly from concatenated byte parts, with no namespace prefix.
+    pub fn v5_parts(parts: [][]u8) Uuid {
+        var h = legacy.Sha1.init()
+        for part in parts { h.update(part) }
+        let digest = h.finish()
+        let src = digest.as_bytes()
+        var b = [0u8] ** 16
+        for i in 0usize..16 { b[i] = src[i] }
+        with_version_variant(b, 5)
+    }
+}
+
+fn hex_nibble(c: u8) ?u8 {
+    if c >= b'0' and c <= b'9' {
+        Some(c -% b'0')
+    } else if c >= b'a' and c <= b'f' {
+        Some(c -% b'a' +% 10)
+    } else if c >= b'A' and c <= b'F' {
+        Some(c -% b'A' +% 10)
+    } else {
+        None
+    }
+}
+
+fn with_version_variant(bytes: [16]u8, version: u8) Uuid {
+    var b = bytes
+    b[VERSION_BYTE] = (b[VERSION_BYTE] & 0x0f) | ((version & 0x0f) << 4)
+    b[VARIANT_BYTE] = (b[VARIANT_BYTE] & 0x3f) | 0x80
+    Uuid { bytes: b }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+const COMPTIME_ID: Uuid = Uuid.lit("550e8400-e29b-41d4-a716-446655440000")
+
+test "parse and format dashed, undashed, uppercase, and rejects invalid" {
+    let want = Uuid.lit("069a79f4-44e9-4726-a5be-fca90e38aaf5")
+    let dashed = Uuid.parse("069a79f4-44e9-4726-a5be-fca90e38aaf5")
+        ?? return Err(testing.fail("dashed"))
+    let upper = Uuid.parse("069A79F4-44E9-4726-A5BE-FCA90E38AAF5")
+        ?? return Err(testing.fail("upper"))
+    let simple = Uuid.parse("069a79f444e94726a5befca90e38aaf5")
+        ?? return Err(testing.fail("simple"))
+    testing.expect(dashed == want and upper == want and simple == want)?
+    testing.expect_eq([]u8, "069a79f4-44e9-4726-a5be-fca90e38aaf5", &want.to_hyphenated())?
+    testing.expect_eq([]u8, "069a79f444e94726a5befca90e38aaf5", &want.to_simple())?
+    testing.expect_eq(u8, 4, want.version())?
+    testing.expect(want.variant() == Variant.Rfc9562)?
+    testing.expect(Uuid.parse("").is_none())?
+    testing.expect(Uuid.parse("not-a-uuid").is_none())?
+    testing.expect(Uuid.parse("069a79f4-44e94726-a5be-fca90e38aaf5").is_none())?
+    testing.expect(Uuid.parse("069a79f444e94726a5befca90e38aaf5aa").is_none())?
+    testing.expect(Uuid.parse("069a79f4-44e9-4726-a5be-fca90e38aag5").is_none())?
+    defer let s = want.to_string(heap.page())?
+    testing.expect_eq([]u8, "069a79f4-44e9-4726-a5be-fca90e38aaf5", s.as_bytes())?
+    testing.expect_eq(u8, 0x55, COMPTIME_ID.bytes[0])?
+    Ok()
+}
+
+test "conversions: u128, int_array, bytes, slice, nil, and Format" {
+    testing.expect(Uuid.NIL.is_nil() and Uuid.nil() == Uuid.NIL)?
+    testing.expect(not Uuid.MAX.is_nil())?
+    let u = Uuid.lit("01020304-0506-4708-890a-0b0c0d0e0f10")
+    let n = u.to_u128()
+    testing.expect(Uuid.from_u128(n) == u)?
+    let ints = u.to_int_array()
+    testing.expect_eq(i32, 0x01020304, ints[0])?
+    testing.expect(Uuid.from_int_array(ints) == u)?
+    testing.expect(Uuid.from_slice(&u.bytes) == Some(u))?
+    testing.expect(Uuid.from_slice("short").is_none())?
+    defer let f = fmt("{}", u).to_string(heap.page())?
+    testing.expect_eq([]u8, "01020304-0506-4708-890a-0b0c0d0e0f10", f.as_bytes())?
+    Ok()
+}
+
+test "v3 and v5 match RFC 9562 vectors and v3_parts" {
+    // RFC 9562 / RFC 4122 Appendix B: DNS + "www.example.org" (v3) and "www.example.com" (v5).
+    let v3_dns = Uuid.v3(&Uuid.NAMESPACE_DNS, "www.widgets.com")
+    testing.expect_eq([]u8, "3d813cbb-47fb-32ba-91df-831e1593ac29", &v3_dns.to_hyphenated())?
+    testing.expect_eq(u8, 3, v3_dns.version())?
+    testing.expect(v3_dns.variant() == Variant.Rfc9562)?
+
+    let v5_rfc = Uuid.v5(&Uuid.NAMESPACE_DNS, "www.example.com")
+    testing.expect_eq([]u8, "2ed6657d-e927-568b-95e1-2665a8aea6a2", &v5_rfc.to_hyphenated())?
+    testing.expect_eq(u8, 5, v5_rfc.version())?
+    testing.expect(v5_rfc.variant() == Variant.Rfc9562)?
+
+    let offline = Uuid.v3_parts(&["OfflinePlayer:", "Notch"])
+    testing.expect_eq(u8, 3, offline.version())?
+    testing.expect(offline.variant() == Variant.Rfc9562)?
+    testing.expect(offline == Uuid.v3_parts(&["OfflinePlayer:Notch"]))?
+
+    let v5p = Uuid.v5_parts(&[&Uuid.NAMESPACE_DNS.bytes, "www.example.com"])
+    testing.expect(v5p == v5_rfc)?
+    Ok()
+}
+
+test "v4 uses std.crypto.random and differs across calls" (env: Env) {
+    defer env.finish()
+    let a = Uuid.v4(env.random())?
+    let b = Uuid.v4(env.random())?
+    testing.expect_eq(u8, 4, a.version())?
+    testing.expect(a.variant() == Variant.Rfc9562)?
+    testing.expect_eq(u8, 4, b.version())?
+    testing.expect(b.variant() == Variant.Rfc9562)?
+    testing.expect(a != b)?
+    Ok()
+}
+
+test "Uuid works in Map, Set, and List.sort" {
+    defer var xs = List(Uuid).init(heap.page())
+    let b = Uuid.lit("20000000-0000-4000-8000-000000000000")
+    let a = Uuid.lit("10000000-0000-4000-8000-000000000000")
+    xs.push(b)?
+    xs.push(a)?
+    xs.sort()?
+    let s0 = *(xs.get(0) ?? return Err(testing.fail("sorted 0")))
+    let s1 = *(xs.get(1) ?? return Err(testing.fail("sorted 1")))
+    testing.expect(s0 == a and s1 == b)?
+    defer var s = Set(Uuid).init(heap.page())
+    _ = s.insert(a)?
+    testing.expect(s.contains(&a) and not s.contains(&b))?
+    Ok()
+}

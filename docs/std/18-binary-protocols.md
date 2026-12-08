@@ -23,7 +23,7 @@ pub const Handshake = struct {
 }
 
 let h = decode(MC, Handshake, payload)?        // Error!Handshake; bytes left over are TrailingBytes
-var out = Out.init(env.allocator())            // any allocator; only encode allocates
+var out = Out.init(env.allocator())            // any allocator; `Out.init_capacity(alloc, n)?` and `out.reserve(n)?` pre-allocate
 defer out.deinit()
 encode(MC, &h, &mut out)?                      // `encode(MC, Handshake, &h, &mut out)` also works
 let bytes = out.as_slice()                     // the message

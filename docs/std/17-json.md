@@ -18,12 +18,15 @@ doc.deinit()                                                       // after the 
   `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
   `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
   `items()`, `entries()`.  A `JsonRef` borrows its `Document`: `doc.deinit()` while one is used later is `L0104`.
-* **Comptime documents.** `const DOC = json.parse_const(@embed_file("data.json"))` parses at compile time into a
+* **Comptime documents and decoding.** `const DOC = json.parse_const(@embed_file("data.json"))` parses at compile time into a
   `Document` whose nodes and bytes live in `.rodata` with no run-time allocation or `deinit` (`DOC.deinit()` is
   `L0106`), and uses the identical `&Document` / `root()` / `JsonRef` / `json.decode` / `write.stringify` /
   `DecodeError.explain` API. Inside a function, `let doc = comptime json.parse_const(src)` yields an owned
-  `.rodata`-backed `Document` whose `deinit()` is a no-op, so it unifies with `json.parse(alloc, text)`. Invalid JSON
-  in `parse_const` is `C0005` with the line and column.
+  `.rodata`-backed `Document` whose `deinit()` is a no-op, so it unifies with `json.parse(alloc, text)`.
+  `doc.parts()` returns `([]Node, []u8)` and `Document.from_parts(alloc, nodes, bytes)` builds an owned `Document`
+  without re-parsing. `json.decode_const(T, text)` decodes JSON directly into a `const` `T` (bool, integers, floats,
+  `[]u8`, slices, `?T`, structs with `@json.field`) at compile time with no allocator; invalid JSON or mismatched shapes
+  are `C0005` naming the JSON line and column.
 * **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
   `line_col(text)`); `{}` prints `unexpected byte at byte 13`.  A `DecodeError` prints with `{}` too, and
