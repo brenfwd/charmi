@@ -2,6 +2,7 @@
 2026-12-08: borrow-checker lanes passed their unit tests, landed, and gave Tuff 40 and then 50 false errors.)
 
     ./x canary [--app tuff|fridgie|all] [--compiler PATH] [--stdlib DIR] [--rebaseline] [--timeout S]
+               [--test-files N] [--test-budget S] [--jobs J]
     canary.py bug SHA [--since SHA]      file the bug for a red canary of trunk commit SHA, naming the merges since
 
 Each app's tree (its Charmi package) is snapshotted read-only from its source repository into the state directory
@@ -11,6 +12,15 @@ keys.  A run checks a scratch copy of the snapshot with the compiler under test 
 too slow) in a capped scope under a timeout, and reports the errors whose key is not in the baseline: exit 1 when
 there are any, or when the compiler dies without finishing.  An app's own new errors are not new ones: the baseline is
 taken again, with the installed charmc, whenever the app's tip moved.
+
+Test files (`*_tests.charmi`, and every .charmi under a `tests/` directory) are not reached from the main entry, and
+only `charmc test` compiled them, so a false error there (B0101 in Tuff's portals_tests) went unseen.  `charmc check
+FILE...` type- and borrow-checks the test blocks of the files it is given, so the canary also runs it over the test files
+(the snapshot holds the whole package), in chunks of CHUNK files, J chunks at a time, each in its own scratch copy and
+capped scope.  A chunk costs about one package compile (minutes on Tuff), so a run checks a window of at most N files
+(--test-files) that rotates by N on each run (the offset is kept in the state directory), starts no chunk after
+--test-budget seconds, and reports the coverage (`tests: 40/81 files checked`).  Their baselines are per file, taken
+lazily with the baseline compiler for the files a run checks, and dropped when the app's tip moves.
 
 An error's key is (code, file, text of its source line): stable when the app's lines shift, unlike its line number.
 Standard library only.
@@ -41,6 +51,10 @@ TIMEOUT = 1500  # seconds per `charmc check` (an -O2 charmc needs minutes on Tuf
 MAX_SHOWN = 10  # new errors printed
 SCOPE = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G",
          "-p", "OOMPolicy=continue", "-p", "CPUWeight=100", "-p", "IOWeight=100", "--"]
+TEST_FILES = 40  # test files checked per run (a rotating window)
+TEST_BUDGET = 1800  # seconds after which no new chunk of test files is started
+TEST_JOBS = 3  # chunks of test files checked at once
+CHUNK = 10  # test files per `charmc check` (each chunk pays one package compile)
 INCOMPLETE = "(incomplete)"  # the key of the pseudo-error for a compiler that died or ran out of time
 
 
@@ -177,6 +191,105 @@ def check(compiler: str, stdlib: str, snap: str, timeout: int) -> tuple[list[Err
         return parse_errors(done.stdout, work)
 
 
+def is_test_file(rel: str) -> bool:
+    parts = rel.split("/")
+    return rel.endswith(".charmi") and (parts[-1].endswith("_tests.charmi") or "tests" in parts[:-1])
+
+
+def test_files(snap: str) -> list[str]:
+    """The package-relative paths of the snapshot's test files, sorted (not under target/ or vendor/)."""
+    found = []
+    for base, dirs, files in os.walk(snap):
+        dirs[:] = [d for d in dirs if d not in ("target", "vendor", ".git")]
+        found += [rel for rel in (os.path.relpath(os.path.join(base, f), snap).replace(os.sep, "/") for f in files) if is_test_file(rel)]
+    return sorted(found)
+
+
+def rotating_window(files: list[str], size: int, offset: int) -> tuple[list[str], int]:
+    """(`size` files starting at `offset`, wrapping; the next offset): every file comes up within len/size runs."""
+    if size <= 0 or size >= len(files):
+        return files, 0
+    offset %= len(files)
+    return [files[(offset + i) % len(files)] for i in range(size)], (offset + size) % len(files)
+
+
+def check_test_chunks(compiler: str, stdlib: str, snap: str, files: list[str], timeout: int, jobs: int, deadline: float) -> tuple[dict[str, list[Err]], set[str]]:
+    """({file: its errors} for the files of the chunks that finished, the files not checked): chunks of CHUNK files run
+    `jobs` at a time; a chunk not started before `deadline` (time.monotonic) or not finished is left out."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(chunk: list[str]) -> tuple[list[str], list[Err] | None]:
+        if time.monotonic() > deadline:
+            return chunk, None
+        with tempfile.TemporaryDirectory(prefix="canary-t-", dir=os.path.dirname(os.path.dirname(snap))) as tmp:
+            work = os.path.join(tmp, "pkg")
+            shutil.copytree(snap, work)
+            argv = ["timeout", str(timeout), compiler, "check", "--json"] + (["--stdlib", stdlib] if stdlib else []) + chunk
+            errors, finished = parse_errors(run_out(SCOPE + argv, cwd=work).stdout, work)
+            return chunk, (errors if finished else None)
+
+    chunks = [files[i:i + CHUNK] for i in range(0, len(files), CHUNK)]
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        results = list(pool.map(one, chunks))
+    found: dict[str, list[Err]] = {}
+    skipped: set[str] = set()
+    for chunk, errors in results:
+        if errors is None:
+            skipped.update(chunk)
+            continue
+        found.update({f: [] for f in chunk})
+        for e in errors:
+            if e.file in found:
+                found[e.file].append(e)
+    return found, skipped
+
+
+def test_baseline(root: str, tip: str, compiler: str, snap: str, files: list[str], timeout: int, jobs: int, deadline: float,
+                  force: bool) -> dict[str, list[Err]]:
+    """Baseline errors per test file, kept in tests-baseline.json for this tip; the files not in it yet are checked now."""
+    path = os.path.join(root, "tests-baseline.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = {}
+    stored = {} if force or saved.get("tip") != tip else saved.get("files", {})
+    todo = [f for f in files if f not in stored]
+    if todo:
+        got, _ = check_test_chunks(compiler, "", snap, todo, timeout, jobs, deadline)
+        stored.update({f: [e._asdict() for e in errs] for f, errs in got.items()})
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"tip": tip, "files": stored}, f, indent=1)
+        os.replace(path + ".tmp", path)
+    return {f: [Err(**e) for e in stored[f]] for f in files if f in stored}
+
+
+def canary_tests(app: App, compiler: str, stdlib: str, snap: str, tip: str, state: str, timeout: int, rebaseline: bool, baseline_compiler: str,
+                 size: int, budget: int, jobs: int) -> tuple[list[str], int]:
+    """(report lines, new errors) of the test-file pass: the next window of the app's test files, against the baseline compiler."""
+    files = test_files(snap)
+    if not files or size == 0:
+        return [], 0
+    root = os.path.join(state, app.name)
+    offset_path = os.path.join(root, "tests.offset")
+    window, nxt = rotating_window(files, size, int(read(offset_path) or 0))
+    t0 = time.monotonic()
+    deadline = t0 + budget
+    base = test_baseline(root, tip, baseline_compiler or INSTALLED, snap, window, timeout, jobs, deadline, rebaseline)
+    if os.path.realpath(compiler) == os.path.realpath(baseline_compiler or INSTALLED) and not stdlib:
+        found = base
+    else:
+        found, _ = check_test_chunks(compiler, stdlib, snap, [f for f in window if f in base], timeout, jobs, deadline)
+    fresh: list[Err] = []
+    for f, errs in found.items():
+        fresh += new_errors(errs, base[f])
+    done = len(found)  # files whose chunk finished under both compilers
+    write(offset_path, str(nxt))
+    head = (f"canary {app.name} tests: {done}/{len(window)} of {len(files)} test files checked (next window at {nxt}), "
+            f"{sum(len(v) for v in found.values())} errors, {len(fresh)} new, {time.monotonic() - t0:.0f} s")
+    return [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else []), len(fresh)
+
+
 def load_baseline(root: str) -> dict:
     try:
         with open(os.path.join(root, "baseline.json"), encoding="utf-8") as f:
@@ -213,8 +326,8 @@ def new_errors(found: list[Err], baseline: list[Err]) -> list[Err]:
 
 
 def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool,
-               baseline_compiler: str = "") -> tuple[list[str], int]:
-    """(report lines, count of new errors) for one app."""
+               baseline_compiler: str = "", tests: tuple[int, int, int] = (0, 0, 1)) -> tuple[list[str], int]:
+    """(report lines, count of new errors) for one app; `tests` = (window size, budget s, jobs) of its test-file pass."""
     src = os.path.expanduser(app.source)
     if not os.path.isdir(os.path.join(src, app.subdir)):
         return [f"canary {app.name}: no source at {src}/{app.subdir} (skipped)"], 0
@@ -233,16 +346,18 @@ def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, r
     if not finished and base.get("finished", True):
         fresh.append(Err(INCOMPLETE, "", 0, "", f"{compiler} did not finish `check` within {timeout} s (crash or timeout)"))
     head = f"canary {app.name}: {len(found)} errors (baseline {base['count']}, tip {tip[:9]}), {len(fresh)} new, {secs:.0f} s"
-    return [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else []), len(fresh)
+    lines = [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else [])
+    t_lines, t_new = canary_tests(app, compiler, stdlib, snap, tip, state, timeout, rebaseline, baseline_compiler, *tests)
+    return lines + t_lines, len(fresh) + t_new
 
 
 def run(apps: tuple[App, ...], compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool = False,
-        baseline_compiler: str = "") -> int:
+        baseline_compiler: str = "", tests: tuple[int, int, int] = (0, 0, 1)) -> int:
     """Print each app's report; 1 when any has a new error."""
     os.makedirs(state, exist_ok=True)
     total = 0
     for app in apps:
-        lines, n = canary_app(app, compiler, stdlib, state, timeout, rebaseline, baseline_compiler)
+        lines, n = canary_app(app, compiler, stdlib, state, timeout, rebaseline, baseline_compiler, tests)
         print("\n".join(lines))
         total += n
     return 1 if total else 0
@@ -255,7 +370,7 @@ def touches_canary_paths(paths: list[str]) -> bool:
 
 def new_error_counts(report: str) -> list[tuple[str, int]]:
     """(app, new errors) of each app in `report`, the output of `run` (`canary APP: ..., N new, S s`), those with some."""
-    found = [(m.group(1), int(m.group(2))) for m in re.finditer(r"^canary (\w+): .*, (\d+) new, \d+ s$", report, re.M)]
+    found = [(m.group(1), int(m.group(2))) for m in re.finditer(r"^canary (\w+)(?: tests)?: .*, (\d+) new, \d+ s$", report, re.M)]
     return [(app, n) for app, n in found if n]
 
 
@@ -282,6 +397,9 @@ def main(argv: list[str]) -> int:
         p.add_argument("--app", default="all", choices=[a.name for a in APPS] + ["all"])
         p.add_argument("--timeout", type=int, default=TIMEOUT)
         p.add_argument("--baseline-compiler", default="", help="the last known good charmc that takes the baselines (default: the installed one)")
+        p.add_argument("--test-files", type=int, default=TEST_FILES, help="test files checked per run, a rotating window (0: none)")
+        p.add_argument("--test-budget", type=int, default=TEST_BUDGET, help="seconds after which no new chunk of test files starts")
+        p.add_argument("--jobs", type=int, default=TEST_JOBS, help="chunks of test files checked at once")
         p.add_argument("--rebaseline", action="store_true", help="take the baselines again with the installed charmc")
     b = sub.add_parser("bug")
     b.add_argument("sha")
@@ -295,7 +413,8 @@ def main(argv: list[str]) -> int:
         print(f"canary: {a.compiler} is not an executable compiler", file=sys.stderr)
         return 2
     apps = tuple(x for x in APPS if a.app in ("all", x.name))
-    return run(apps, os.path.abspath(a.compiler), a.stdlib, state_dir(), a.timeout, a.rebaseline, os.path.abspath(a.baseline_compiler) if a.baseline_compiler else "")
+    return run(apps, os.path.abspath(a.compiler), a.stdlib, state_dir(), a.timeout, a.rebaseline,
+               os.path.abspath(a.baseline_compiler) if a.baseline_compiler else "", (a.test_files, a.test_budget, a.jobs))
 
 
 if __name__ == "__main__":

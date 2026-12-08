@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tools", "coord"))
@@ -142,6 +143,58 @@ class CanaryTest(unittest.TestCase):
             code = canary.run((self.app,), new, "", self.state, 60, False, prev)
         self.assertEqual(code, 1, out.getvalue())
         self.assertEqual(canary.load_baseline(os.path.join(self.state, "app"))["count"], 1)
+
+    def add_test_files(self, n: int) -> None:
+        for i in range(n):
+            with open(os.path.join(self.src, "charmi", "src", f"f{i:02}_tests.charmi"), "w", encoding="utf-8") as f:
+                f.write('test "t" {\n    let x = 1\n}\n')
+        os.makedirs(os.path.join(self.src, "charmi", "tests"))
+        with open(os.path.join(self.src, "charmi", "tests", "it.charmi"), "w", encoding="utf-8") as f:
+            f.write("fn it() {}\n")
+        subprocess.run(["git", "-C", self.src, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", self.src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "tests"], check=True)
+
+    def run_with_tests(self, compiler: str, size: int = 100) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = canary.run((self.app,), compiler, "", self.state, 60, False, "", (size, 600, 2))
+        return code, out.getvalue()
+
+    def test_snapshot_holds_the_test_files_and_finds_them(self):
+        self.add_test_files(3)
+        snap, _ = canary.refresh_snapshot(self.app, self.state)
+        self.assertEqual(canary.test_files(snap), ["src/f00_tests.charmi", "src/f01_tests.charmi", "src/f02_tests.charmi", "tests/it.charmi"])
+
+    def test_new_error_in_a_test_file_is_found(self):
+        self.add_test_files(25)  # three chunks
+        bad = json.dumps({"type": "diagnostic", "level": "error", "code": "B0101", "message": "false", "file": "src/f03_tests.charmi", "line": 2})
+        code, out = self.run_with_tests(fake_compiler(os.path.join(self.tmp.name, "c"), [diag("T0001", 2), bad]))
+        self.assertEqual(code, 1, out)
+        self.assertIn("src/f03_tests.charmi:2: B0101 false", out)
+        self.assertIn("26/26 of 26 test files checked", out)
+        self.assertTrue(canary.new_error_counts(out))  # the fake prints it in every chunk, so the count is per chunk
+
+    def test_test_file_errors_of_the_baseline_are_not_new(self):
+        self.add_test_files(2)
+        bad = json.dumps({"type": "diagnostic", "level": "error", "code": "B0101", "message": "false", "file": "src/f00_tests.charmi", "line": 2})
+        fake_compiler(self.installed, [diag("T0001", 2), bad])
+        code, out = self.run_with_tests(fake_compiler(os.path.join(self.tmp.name, "c"), [diag("T0001", 2), bad]))
+        self.assertEqual(code, 0, out)
+
+    def test_window_rotates_and_reports_coverage(self):
+        self.add_test_files(5)  # 6 test files
+        _, out = self.run_with_tests(self.installed, size=4)
+        self.assertIn("4/4 of 6 test files checked (next window at 4)", out)
+        _, out = self.run_with_tests(self.installed, size=4)
+        self.assertIn("next window at 2", out)
+        files = canary.test_files(canary.refresh_snapshot(self.app, self.state)[0])
+        self.assertEqual(canary.rotating_window(files, 4, 4), (files[4:] + files[:2], 2))
+
+    def test_no_chunk_starts_after_the_budget(self):
+        self.add_test_files(2)
+        snap, _ = canary.refresh_snapshot(self.app, self.state)
+        found, skipped = canary.check_test_chunks(self.installed, "", snap, canary.test_files(snap), 60, 2, time.monotonic() - 1)
+        self.assertEqual((found, len(skipped)), ({}, 3))
 
     def test_paths_that_trigger_the_note(self):
 
