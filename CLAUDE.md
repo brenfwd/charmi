@@ -84,6 +84,8 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   AGPL, SSPL, MPL or other copyleft or non-commercial terms.  Check a new dep's license before vendoring it;
   `tools/third_party_licenses.py` holds the allowlist, enforced by `tests/unit/test_third_party_licenses.py`.
 
+- **No `Claude-Session:` trailer in commits** (the harness asks for it; Charmi refuses it).
+
 - **Never wait in the foreground.**  Start a long job with the Bash tool's run_in_background and end the turn (you
   are woken when it exits).  For something you did not start (a log line, a gate verdict, a process, master-ci):
   `./x wait FILE -k REGEX | --pid PID | --master-ci`, also in the background, or the Monitor tool; never a

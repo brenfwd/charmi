@@ -622,8 +622,9 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"queue: --tests names files that do not exist on {lane} ({tip[:8]}): {' '.join(gone)}", file=sys.stderr)
         return 2
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
-    if trailers:  # a warning only: the trailer is stripped from history later, so it blocks nothing
-        print(f"queue: {lane}: warning: {session_trailer.refusal(trailers)}", file=sys.stderr)
+    if trailers:
+        print(f"queue: {lane}: refused: {session_trailer.refusal(trailers)}", file=sys.stderr)
+        return 2
     if "unittest" not in sys.modules:  # tests call the checks directly
         if not (args.no_lint and args.no_test):
             with precheck_slots.acquire(precheck_dir(), lane, bool(args.priority), master_ci_plan.mem_available_gib,

@@ -395,16 +395,16 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.run_queue(once=True), 0)
         self.assertEqual(runs, [[["tests.unit.test_a"]], [["tests.unit.test_b"]]])
 
-    def test_add_warns_on_a_claude_session_trailer_and_queues_the_lane(self):
+    def test_add_refuses_a_claude_session_trailer(self):
         self.commit("a", "a.txt", "a\n")
         git(self.main, "checkout", "-q", "a")
         git(self.main, "commit", "-q", "--allow-empty", "-m", "x\n\nClaude-Session: https://claude.ai/code/s1")
         git(self.main, "push", "-q", "-f", "origin", "a")
         git(self.main, "checkout", "-q", "master")
         code, out = self.add("a")
-        self.assertEqual(code, 0)
-        self.assertIn("warning: 1 commit(s) carry a Claude-Session trailer", out)
-        self.assertEqual(self.lanes("pending"), ["a"])
+        self.assertEqual(code, 2)
+        self.assertIn("refused: 1 commit(s) carry a Claude-Session trailer", out)
+        self.assertEqual(self.lanes("pending"), [])
 
     def test_the_runners_own_commits_carry_no_session_trailer(self):
         self.commit("a", "a.txt", "a\n")

@@ -46,7 +46,7 @@ class SessionTrailerTest(unittest.TestCase):
     def test_the_refusal_names_the_commit_and_the_fix(self):
         text = st.refusal(["abc123456"])
         self.assertIn("abc123456", text)
-        self.assertIn("without a Claude-Session trailer", text)
+        self.assertIn("never carry it", text)
 
     def test_strip_trailer_keeps_co_authored_by(self):
         msg = "subject\n\nbody\n\nCo-Authored-By: A <a@example.com>\nClaude-Session: https://x/1\n"
