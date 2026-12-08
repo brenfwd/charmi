@@ -1,0 +1,352 @@
+// borrow_fn.counted: values stored into a counted std handle's shared cell (a channel's `Tx` / `Rx`, `Shared`).
+//
+// The handles of one cell share it through a raw pointer: a value sent with
+// `tx.send(x)` gives `x`'s loans to `tx` only, while the receiving end `rx`
+// (and every clone) reaches the same value without them.  So a value stored
+// into a cell may not borrow short-lived storage of this frame (a stack
+// buffer, a local `Arena`): another handle could outlive it or take it to
+// another thread.  Loans through a parameter are the caller's: the summary
+// says which parameters reach a cell that is stored into (`Summary.cells`), so
+// the caller checks what its argument gains where its own storage is known.
+// Decision allocator-sync-soundness.
+
+import checkers.borrow.Loan
+import checkers.borrow.LoanId
+import checkers.borrow_fn.Fc
+import checkers.borrow_fn.NONE
+import checkers.borrow_fn.STORE_TARGETS
+import checkers.borrow_fn.copy_state
+import checkers.borrow_fn.escape.callee_summary
+import checkers.borrow_fn.escape.const_locals
+import checkers.borrow_fn.escape.mask_of
+import checkers.borrow_fn.held
+import checkers.borrow_fn.holder
+import checkers.borrow_fn.liveness.error
+import checkers.borrow_fn.liveness.local_name
+import checkers.borrow_fn.loan
+import checkers.borrow_fn.local_of
+import checkers.borrow_fn.op_place
+import checkers.borrow_fn.param_bit
+import checkers.borrow_fn.ptype
+import checkers.borrow_fn.sadd
+import checkers.borrow_fn.sadd_loan
+import checkers.borrow_fn.shas
+import checkers.borrow_fn.shas_loan
+import checkers.borrow_fn.store_row
+import checkers.borrow_fn.threads.loan_text
+import checkers.borrow_fn.threads.spawn_kind
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Inst
+import sema.types.Ty
+import sema.types.Types
+import sema.types_kind.counted_part
+import std.collections.List
+import support.ids.TypeId
+
+/// The per-function state of the cell-store check (B0101) in `borrow_fn.run`:
+/// `start` before an instruction's transfer, `finish` after it.
+pub const CellCheck = linear struct {
+    /// The function has a local holding a counted handle (else nothing to do).
+    on: bool,
+    /// The locals the current instruction stores into a cell through.
+    cells: List(u32),
+    /// The may-hold state before the current instruction.
+    before: List(u64),
+    reported: List(LoanId),
+
+    pub fn init(k: &Fc, c: &Cir, ts: &Types) Abort!CellCheck {
+        defer var counted = List(u32).init(k.alloc)
+        counted_locals(k, c, ts, &mut counted)?
+        Ok(CellCheck {
+            on: counted.len() > 0,
+            cells: List(u32).init(k.alloc),
+            before: List(u64).init(k.alloc),
+            reported: List(LoanId).init(k.alloc),
+        })
+    }
+
+    pub fn deinit(self: Self) void {
+        let CellCheck { on: _, cells, before, reported } = self
+        cells.deinit()
+        before.deinit()
+        reported.deinit()
+    }
+
+    pub fn start(
+        self: &mut Self,
+        k: &mut Fc,
+        c: &Cir,
+        ts: &mut Types,
+        h: []u64,
+        inst: &Inst,
+    ) Abort!void {
+        self.cells.clear()
+        if not self.on { return Ok() }
+        let _ = cell_targets(k, c, ts, h, inst, &mut self.cells)?
+        if self.cells.len() > 0 { copy_state(h, &mut self.before)? }
+        Ok()
+    }
+
+    pub fn finish(
+        self: &mut Self,
+        k: &mut Fc,
+        c: &Cir,
+        ts: &mut Types,
+        ds: &mut Diagnostics,
+        h: []u64,
+        span: ?Span,
+    ) Abort!void {
+        if self.cells.len() == 0 { return Ok() }
+        check_cell_stores(k, c, ts, ds, &self.cells, &self.before, h, span, &mut self.reported)
+    }
+}
+
+/// The locals of the function being checked whose type is or holds a counted
+/// handle by value: only a function with one can store into a cell of its own.
+pub fn counted_locals(k: &Fc, c: &Cir, ts: &Types, out: &mut List(u32)) Abort!void {
+    out.clear()
+    for i in 0..k.f.locals.len {
+        let l = *(c.local(&k.f, cir.LocalId.try_from(i)?) ?? break)
+        if counted_part(ts, l.ty)?.is_some() { out.push(i)? }
+    }
+    Ok()
+}
+
+// `t` without its reference layers (`&&Tx` -> `Tx`).
+fn referent(ts: &Types, t: TypeId) TypeId {
+    var cur = t
+    while ts.kind(cur) is Ty.Ref(p) { cur = p.to }
+    cur
+}
+
+// `t` is a counted handle itself (not a type holding one).
+fn is_counted(ts: &Types, t: TypeId) bool {
+    if ts.struct_of(t) is Some(st) { st.counted } else { false }
+}
+
+/// A parameter of the function being summarised is or reaches a counted
+/// handle: only then can its body store into a cell its caller sees.
+pub fn params_reach_counted(k: &Fc, c: &Cir, ts: &Types) Abort!bool {
+    for pid in c.params(&k.f) {
+        let pl = *(c.local(&k.f, cir.LocalId.try_from(pid)?) ?? continue)
+        if counted_part(ts, referent(ts, pl.ty))?.is_some() { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// Loan `l` names a counted handle's memory: a place of a counted type, or
+// memory through a parameter whose referent is one.
+fn names_cell(k: &Fc, c: &Cir, ts: &mut Types, l: &Loan) Abort!bool {
+    if l.external() {
+        if l.param == NONE { return Ok(false) }
+        let pl = local_of(k, c, cir.LocalId.try_from(l.param)?)?
+        return Ok(is_counted(ts, referent(ts, pl.ty)))
+    }
+    let t = ptype(k, c, ts, l.place)?
+    Ok(is_counted(ts, referent(ts, t)))
+}
+
+// How far `reaches_cell` follows references held by references (`*g.get_mut()`
+// borrows the guard `g`, which borrows the `Shared` it was locked through).
+const CELL_HOPS: u32 = 3
+
+// Memory behind `p` is a counted handle's cell: its referent is a counted
+// handle (`by_summary`: the callee says so), or a loan it holds, directly or
+// through up to CELL_HOPS references, names one.  The locals of those loans
+// go to `locals` and their external loans to `ext`.
+fn reaches_cell(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    p: cir.Place,
+    by_summary: bool,
+    locals: &mut List(u32),
+    ext: &mut List(LoanId),
+) Abort!bool {
+    let pty = ptype(k, c, ts, p)?
+    var cell = by_summary or is_counted(ts, referent(ts, pty))
+    defer var seen = List(u32).init(k.alloc)
+    defer var ls = List(LoanId).init(k.alloc)
+    held(h, holder(p.local), &mut ls)?
+    var start: usize = 0
+    for _ in 0..CELL_HOPS {
+        let end = ls.len()
+        for x in start..end {
+            let l = loan(k, *ls.get(x)?)?
+            if not cell { cell = names_cell(k, c, ts, &l)? }
+            if l.external() { continue }
+            let owner = l.place.local.raw()
+            if shas(seen.as_slice(), owner) { continue }
+            sadd(&mut seen, owner)?
+            held(h, holder(l.place.local), &mut ls)?
+        }
+        start = end
+    }
+    if not cell { return Ok(false) }
+    for lid in ls.as_slice() {
+        if loan(k, lid)?.external() { ext.push(lid)? }
+    }
+    for owner in seen.as_slice() { sadd(locals, owner)? }
+    Ok(true)
+}
+
+/// The places instruction `inst` stores into a counted cell through: an
+/// assignment through a reference (`*g.get_mut() = x`), or a call's argument
+/// the callee stores something behind (`Summary.behind` / `into`; any, when
+/// it was not summarised).  Where that memory is a cell (`reaches_cell`), the
+/// locals of the loans that reach it go to `locals` and the parameters it is
+/// reached through to the returned mask.  `h`: the may-hold state before `inst`.
+pub fn cell_targets(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    inst: &Inst,
+    locals: &mut List(u32),
+) Abort!u64 {
+    defer var ext = List(LoanId).init(k.alloc)
+    match *inst {
+        Inst.Assign(a) => if c.has_deref(a.dest) {
+            let _ = reaches_cell(k, c, ts, h, a.dest, false, locals, &mut ext)?
+        },
+        Inst.Call(call) => call_cell_targets(k, c, ts, h, &call, locals, &mut ext)?,
+        _ => {},
+    }
+    mask_of(k, c, ext.as_slice())
+}
+
+fn call_cell_targets(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    call: &cir.Call,
+    locals: &mut List(u32),
+    ext: &mut List(LoanId),
+) Abort!void {
+    // A spawn hands its arguments to the closure, whose own stores are
+    // checked in its body.
+    if spawn_kind(c, call) != 0 { return Ok() }
+    let sum = callee_summary(k, c, call)
+    var ai: usize = 0
+    for a in c.op_list(call.args) {
+        let j = ai
+        ai +%= 1
+        let p = op_place(a) ?? continue
+        let (stores, by_summary) = match sum {
+            Some(sm) => {
+                let row = store_row(j)
+                let stored = if row < STORE_TARGETS {
+                    (sm.behind[row] | sm.into[row]) != 0
+                } else {
+                    true
+                }
+                (stored, (sm.cells & param_bit(j)) != 0)
+            },
+            None => (true, false),
+        }
+        if stores { let _ = reaches_cell(k, c, ts, h, p, by_summary, locals, ext)? }
+    }
+    Ok()
+}
+
+/// Summary mode: the parameters `inst` stores into a counted cell through
+/// join `k.cells` (`h`: the may-hold state before it).
+pub fn note_cell_stores(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, inst: &Inst) Abort!void {
+    if not k.summarizing or not k.cells_possible { return Ok() }
+    defer var locals = List(u32).init(k.alloc)
+    k.cells |= cell_targets(k, c, ts, h, inst, &mut locals)?
+    Ok()
+}
+
+// `l` is covered by a loan in `had`: of the same owner, at least as strong;
+// or it is of static data (read through a module-level `const`'s address,
+// one of `statics`).
+fn covered(k: &Fc, c: &Cir, l: &Loan, had: []LoanId, statics: []u32) Abort!bool {
+    if c.has_deref(l.place) and shas(statics, l.place.local.raw()) { return Ok(true) }
+    for lid in had {
+        let o = loan(k, lid)?
+        if not o.external() and o.place.local == l.place.local and (o.mut_ or not l.mut_) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// B0101 for each loan of this frame's storage that a call stored into the
+/// cell of a handle in `cells` (from `cell_targets`): a loan the handle
+/// gained (`before`: its may-hold state before the call, `after`: after it)
+/// that is not through a parameter (the caller checks those), of static data
+/// or of an owner the handle already borrowed.  `reported` keeps one report
+/// per loan.
+pub fn check_cell_stores(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    cells: []u32,
+    before: []u64,
+    after: []u64,
+    span: ?Span,
+    reported: &mut List(LoanId),
+) Abort!void {
+    if span.is_none() { return Ok() }
+    defer var statics = List(u32).init(k.alloc)
+    var statics_found = false  // found on the first new loan: rare
+    defer var had = List(LoanId).init(k.alloc)
+    defer var has = List(LoanId).init(k.alloc)
+    for local in cells {
+        let hl = holder(cir.LocalId.try_from(local)?)
+        had.clear()
+        has.clear()
+        held(before, hl, &mut had)?
+        held(after, hl, &mut has)?
+        for lid in has.as_slice() {
+            if shas_loan(had.as_slice(), lid) or shas_loan(reported.as_slice(), lid) { continue }
+            let l = loan(k, lid)?
+            if l.external() or l.place.local.raw() == local { continue }
+            if not statics_found {
+                const_locals(k, c, &mut statics)?
+                statics_found = true
+            }
+            if covered(k, c, &l, had.as_slice(), statics.as_slice())? { continue }
+            sadd_loan(reported, lid)?
+            report(k, c, ts, ds, local, &l, span)?
+        }
+    }
+    Ok()
+}
+
+fn report(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    local: u32,
+    l: &Loan,
+    span: ?Span,
+) Abort!void {
+    let what = loan_text(k, c, ts, ds, l)?
+    let hn = local_name(k, c, ds, cir.LocalId.try_from(local)?, "a handle")?
+    let m = ds.mark()
+    ds.push("a value stored into the shared cell of `")?
+    ds.push_text(hn)?
+    ds.push("` cannot hold ")?
+    ds.push_text(what)?
+    let msg = ds.since(m)
+    let label = ds.text("stored into a shared cell here")?
+    let ll = ds.text("borrowed here")?
+    let note = ds.text(
+        "a channel's `Tx` and `Rx` and a `Shared`'s clones share one cell: the other handles reach the value without its borrow, so they may outlive what it borrows or take it to another thread (spec 4.8)",
+    )?
+    let help = ds.text(
+        "own the data (build it with a long-lived allocator such as `heap.page()`, `env.allocator()` or one the caller passes in), or make the channel or `Shared` with the allocator the value borrows; a scoped thread can take borrowed values through a `Channel` it borrows (`&ch`)",
+    )?
+    let notes = [note]
+    error(k, c, ds, "B0101", -3, span, msg, label, Some(*l), ll, &notes, Some(help))
+}

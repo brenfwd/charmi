@@ -16,6 +16,7 @@
 import checkers.borrow
 import checkers.borrow.Loan
 import checkers.borrow.TypeMemos
+import checkers.borrow_fn.counted.CellCheck
 import checkers.borrow_fn.escape.SETUP_CACHE_MAX
 import checkers.borrow_fn.escape.SetupCache
 import checkers.borrow_fn.escape.holds_in
@@ -399,6 +400,10 @@ pub const Summary = struct {
     /// argument's contents (`moved_contents`), never to the argument's own borrow.
     /// Not in `result`: a `@noescape` promise holds (`check_promises`).
     pub mut result_moved: u64,
+    /// The reference parameters through which the body may store a value
+    /// into a counted handle's shared cell (`Shared`, a channel's `Tx` /
+    /// `Rx`): a caller checks what its argument there gains (`counted`).
+    pub mut cells: u64,
 }
 
 /// The summary of a function the summary pass has not reached.
@@ -415,6 +420,7 @@ pub const UNKNOWN_SUMMARY: Summary = Summary {
     laundered: 0,
     moves: 0,
     result_moved: 0,
+    cells: 0,
 }
 
 /// The rows of `Summary.into`: one per parameter below LATER_PARAMS_ROW, and
@@ -581,6 +587,10 @@ pub const Fc = linear struct {
     pub mut into: [STORE_TARGETS]u64,
     /// Summary mode: the parameters passed on to a callee's `Summary.moves`.
     pub mut moves: u64,
+    /// Summary mode: `Summary.cells` so far; `cells_possible`: a parameter
+    /// reaches a counted handle (else `cells` stays 0 and calls are not looked at).
+    pub mut cells: u64,
+    pub mut cells_possible: bool,
     /// Loans summarised calls kept (`note_kept`).
     pub mut kept: List(Kept),
     pub mut loans: TypedArena(Loan, LoanId),
@@ -656,6 +666,8 @@ pub const Fc = linear struct {
             const_ptrs: List(u32).init(alloc),
             into: NO_STORE_TARGETS,
             moves: 0,
+            cells: 0,
+            cells_possible: false,
             kept: List(Kept).init(alloc),
             loans: TypedArena(Loan, LoanId).init(alloc),
             loan_at: Map((cir.BlockId, u32), LoanId).init(alloc),
@@ -713,6 +725,8 @@ pub const Fc = linear struct {
         self.const_ptrs.clear()
         self.into = NO_STORE_TARGETS
         self.moves = 0
+        self.cells = 0
+        self.cells_possible = false
         self.kept.clear()
         self.loans.clear()
         self.loan_at.clear()
@@ -1351,6 +1365,43 @@ pub fn make_cfg(k: &mut Fc, c: &Cir) Abort!void {
     Ok()
 }
 
+/// The values a call or assignment stores into memory a running scoped thread
+/// borrows (`check_thread_inflow`), reported once per function.
+fn check_inflows(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
+    defer var h = List(u64).init(k.alloc)
+    defer var lo = List(u32).init(k.alloc)
+    defer var lp = List(u32).init(k.alloc)
+    defer var before = List(Range).init(k.alloc)
+    defer var after = List(Range).init(k.alloc)
+    defer var shared = List(u32).init(k.alloc)
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = k.order[oi]
+        oi +%= 1
+        holds_in(k, c, bid, &mut h)?
+        block_live_out(k, c, bid, &mut lo)?
+        let _ = inst_liveness(k, c, bid, &lo, &mut lp, &mut before, &mut after)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            let call_or_assign = match inst {
+                Inst.Call(_) => true,
+                Inst.Assign(_) => true,
+                _ => false,
+            }
+            if call_or_assign {
+                let br = *before.get(i as usize)?
+                thread_shared(k, &h, run_of(&lp, br), &mut shared)?
+                check_thread_inflow(k, c, ts, ds, h.as_slice(), shared.as_slice(), bid, i, &inst)?
+            }
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i +%= 1
+        }
+    }
+    report_inflows(k, c, ds)?
+    Ok()
+}
+
 /// The check of `k.f`; `reused`: its CFG, loans and liveness are the ones
 /// its summary run built (`SetupCache.take`).
 fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, reused: bool) Abort!void {
@@ -1368,44 +1419,8 @@ fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, reused: bool) 
     defer var lp = List(u32).init(k.alloc)
     defer var before = List(Range).init(k.alloc)
     defer var after = List(Range).init(k.alloc)
-    defer var shared = List(u32).init(k.alloc)
-    if k.thread_loans.len() > 0 {
-        var oi: usize = 0
-        while oi < k.order.len() {
-            let bid = k.order[oi]
-            oi +%= 1
-            holds_in(k, c, bid, &mut h)?
-            block_live_out(k, c, bid, &mut lo)?
-            let _ = inst_liveness(k, c, bid, &lo, &mut lp, &mut before, &mut after)?
-            let bb = block_of(k, c, bid)?
-            var i: u32 = 0
-            for inst in c.inst_list(&bb) {
-                let call_or_assign = match inst {
-                    Inst.Call(_) => true,
-                    Inst.Assign(_) => true,
-                    _ => false,
-                }
-                if call_or_assign {
-                    let br = *before.get(i as usize)?
-                    thread_shared(k, &h, run_of(&lp, br), &mut shared)?
-                    check_thread_inflow(
-                        k,
-                        c,
-                        ts,
-                        ds,
-                        h.as_slice(),
-                        shared.as_slice(),
-                        bid,
-                        i,
-                        &inst,
-                    )?
-                }
-                transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
-                i +%= 1
-            }
-        }
-        report_inflows(k, c, ds)?
-    }
+    if k.thread_loans.len() > 0 { check_inflows(k, c, ts, ds)? }
+    defer var cells = CellCheck.init(k, c, ts)?
     var oi: usize = 0
     while oi < k.order.len() {
         let bid = k.order[oi]
@@ -1424,7 +1439,9 @@ fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, reused: bool) 
             k.cur_live.clear()
             k.cur_live.extend_from_slice(run_of(&lp, br))?
             check_inst(k, c, ts, ds, h.as_slice(), &inst, run_of(&lp, br), run_of(&lp, ar))?
+            cells.start(k, c, ts, h.as_slice(), &inst)?
             transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            cells.finish(k, c, ts, ds, h.as_slice(), paths.inst_span(&inst))?
             if fiber_recv != NONE {
                 check_fiber_store(k, c, ts, ds, &h, paths.inst_span(&inst))?
             }
