@@ -22,6 +22,7 @@ import argparse
 import collections
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,7 +50,7 @@ class App(NamedTuple):
     subdir: str  # its Charmi package inside it
 
 
-APPS = (App("tuff", "~/source/tuff", "charmi"), App("fridgie", "~/source/fridgie", "charmi"))
+APPS = (App("tuff", "~/source/tuff", "charmi"), App("fridgie", "~/projects/fridgie", ""))  # fridgie: the package is the repository root
 
 
 class Err(NamedTuple):
@@ -184,13 +185,13 @@ def load_baseline(root: str) -> dict:
         return {}
 
 
-def ensure_baseline(app: App, snap: str, tip: str, state: str, timeout: int, force: bool = False) -> dict:
-    """The installed charmc's errors on `snap` (the last known good), taken again when the tip moved."""
+def ensure_baseline(app: App, snap: str, tip: str, state: str, timeout: int, force: bool = False, baseline_compiler: str = "") -> dict:
+    """The last known good charmc's (the installed one, or `baseline_compiler`) errors on `snap`, taken again when the tip moved."""
     root = os.path.join(state, app.name)
     base = load_baseline(root)
     if base.get("tip") == tip and not force:
         return base
-    errors, finished = check(INSTALLED, "", snap, timeout)
+    errors, finished = check(baseline_compiler or INSTALLED, "", snap, timeout)
     base = {"tip": tip, "at": time.strftime("%FT%TZ", time.gmtime()), "finished": finished, "count": len(errors),
             "errors": [e._asdict() for e in errors]}
     with open(os.path.join(root, "baseline.json.tmp"), "w", encoding="utf-8") as f:
@@ -211,7 +212,8 @@ def new_errors(found: list[Err], baseline: list[Err]) -> list[Err]:
     return fresh
 
 
-def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool) -> tuple[list[str], int]:
+def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool,
+               baseline_compiler: str = "") -> tuple[list[str], int]:
     """(report lines, count of new errors) for one app."""
     src = os.path.expanduser(app.source)
     if not os.path.isdir(os.path.join(src, app.subdir)):
@@ -219,10 +221,10 @@ def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, r
     snap, tip = refresh_snapshot(app, state)
     if not has_package(snap):
         return [f"canary {app.name}: no charmi.toml in its package (skipped)"], 0
-    base = ensure_baseline(app, snap, tip, state, timeout, rebaseline)
+    base = ensure_baseline(app, snap, tip, state, timeout, rebaseline, baseline_compiler)
     known = [Err(**e) for e in base["errors"]]
     t0 = time.monotonic()
-    if os.path.realpath(compiler) == os.path.realpath(INSTALLED) and not stdlib:
+    if os.path.realpath(compiler) == os.path.realpath(baseline_compiler or INSTALLED) and not stdlib:
         found, finished = known, base.get("finished", True)  # the baseline is this compiler's own result
     else:
         found, finished = check(compiler, stdlib, snap, timeout)
@@ -234,12 +236,13 @@ def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, r
     return [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else []), len(fresh)
 
 
-def run(apps: tuple[App, ...], compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool = False) -> int:
+def run(apps: tuple[App, ...], compiler: str, stdlib: str, state: str, timeout: int, rebaseline: bool = False,
+        baseline_compiler: str = "") -> int:
     """Print each app's report; 1 when any has a new error."""
     os.makedirs(state, exist_ok=True)
     total = 0
     for app in apps:
-        lines, n = canary_app(app, compiler, stdlib, state, timeout, rebaseline)
+        lines, n = canary_app(app, compiler, stdlib, state, timeout, rebaseline, baseline_compiler)
         print("\n".join(lines))
         total += n
     return 1 if total else 0
@@ -250,12 +253,19 @@ def touches_canary_paths(paths: list[str]) -> bool:
     return any(p.startswith(("charmc/src/checkers/", "charmc/src/sema/", "std/")) for p in paths)
 
 
-def file_bug(sha: str, since: str, log: str) -> None:
-    """Tell the bug queue the canary of trunk commit `sha` is red, naming the merges since `since` (the culprits)."""
+def new_error_counts(report: str) -> list[tuple[str, int]]:
+    """(app, new errors) of each app in `report`, the output of `run` (`canary APP: ..., N new, S s`), those with some."""
+    found = [(m.group(1), int(m.group(2))) for m in re.finditer(r"^canary (\w+): .*, (\d+) new, \d+ s$", report, re.M)]
+    return [(app, n) for app, n in found if n]
+
+
+def file_bug(sha: str, since: str, log: str, repo: str = ROOT, held: bool = False) -> None:
+    """Tell the bug queue the canary of trunk commit `sha` is red (`held`: its install was held), naming the merges
+    since `since` (the culprits), read in `repo`."""
     import queue_runner as qr
     span = f"{since}..{sha}" if since else f"{sha}~8..{sha}"
-    merges = run_out(["git", "-C", ROOT, "log", "--first-parent", "--format=%h %s", span]).stdout.strip().splitlines()
-    qr.append_bug({"id": f"canary-red-{sha[:9]}", "area": "downstream canary: new errors on Tuff/fridgie",
+    merges = run_out(["git", "-C", repo, "log", "--first-parent", "--format=%h %s", span]).stdout.strip().splitlines()
+    qr.append_bug({"id": f"canary-{'held' if held else 'red'}-{sha[:9]}", "area": "downstream canary: new errors on Tuff/fridgie",
                    "severity": "blocks-landing", "lane": "downstream-canary",
                    "detail": f"charmc at {sha[:9]} reports errors on a downstream app that the installed charmc does not (log {log}). "
                              f"Culprit is one of the first-parent commits since {since[:9] or 'the last canary-green'}: "
@@ -271,6 +281,7 @@ def main(argv: list[str]) -> int:
         p.add_argument("--stdlib", default="", help="its std directory (default: the compiler's own)")
         p.add_argument("--app", default="all", choices=[a.name for a in APPS] + ["all"])
         p.add_argument("--timeout", type=int, default=TIMEOUT)
+        p.add_argument("--baseline-compiler", default="", help="the last known good charmc that takes the baselines (default: the installed one)")
         p.add_argument("--rebaseline", action="store_true", help="take the baselines again with the installed charmc")
     b = sub.add_parser("bug")
     b.add_argument("sha")
@@ -284,7 +295,7 @@ def main(argv: list[str]) -> int:
         print(f"canary: {a.compiler} is not an executable compiler", file=sys.stderr)
         return 2
     apps = tuple(x for x in APPS if a.app in ("all", x.name))
-    return run(apps, os.path.abspath(a.compiler), a.stdlib, state_dir(), a.timeout, a.rebaseline)
+    return run(apps, os.path.abspath(a.compiler), a.stdlib, state_dir(), a.timeout, a.rebaseline, os.path.abspath(a.baseline_compiler) if a.baseline_compiler else "")
 
 
 if __name__ == "__main__":

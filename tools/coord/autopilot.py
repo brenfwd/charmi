@@ -38,6 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import vcs  # noqa: E402
+import canary  # noqa: E402
 
 VCS_PY = os.path.join(os.path.dirname(HERE), "vcs.py")  # git or jj; the main checkout's mutations go through it
 
@@ -52,7 +53,7 @@ PHASEB_GLOB = "origin/*-phaseb*"
 PHASEB_SEPARATOR = "-phaseb"
 SEED_BRANCH_PREFIX = "seed-"
 # Seconds, per step: nothing waits forever.
-T_GIT, T_BUILD, T_SMOKE, T_SEED, T_BOOTSTRAP = 120, 3600, 900, 7200, 3600
+T_GIT, T_BUILD, T_SMOKE, T_SEED, T_BOOTSTRAP, T_CANARY = 120, 3600, 900, 7200, 3600, 3000
 SMOKE_PROGRAM = """pub fn main(env: Env) !void {
     defer env.finish()
     env.println("smoke ok")
@@ -314,8 +315,30 @@ def install_pass(env: Env, state: dict) -> None:
     s = env.smoke(env.main)
     if not s.ok:
         return restore(env, charmc, backup, had, f"install {trunk_sha[:9]}: smoke failed ({tail(s)})")
+    if installed and had and canary.touches_canary_paths(env.changed_paths(installed, trunk_sha)) and canary_held(env, trunk_sha, installed, charmc, backup):
+        return None
     state["installed"] = trunk_sha
     env.log("INSTALLED", f"{trunk_sha[:9]} ({reason}), smoke ok", waves=True)
+
+
+def canary_held(env: Env, trunk_sha: str, installed: str, charmc: str, backup: str) -> bool:
+    """The install gate: the downstream canary (tools/coord/canary.py) of the new compiler against the previous one's
+    baseline.  New errors on Tuff or fridgie hold the install: the previous compiler is put back, the bug names the merges
+    since the last install.  Only for installs whose merges touch checkers, sema or std; an infrastructure failure of the
+    canary itself (not exit 1) does not hold."""
+    r = env.run(["python3", "-I", os.path.join(HERE, "canary.py"), "--compiler", charmc, "--stdlib", os.path.join(env.main, "std"),
+                 "--baseline-compiler", backup], env.main, T_CANARY)
+    if r.code != 1:
+        return False
+    counts = canary.new_error_counts(r.out)
+    shown = ", ".join(f"{n} new errors ({app})" for app, n in counts) or "new errors"
+    log = os.path.join(env.coord_home, "autopilot-canary.log")
+    with open(log, "w", encoding="utf-8") as f:
+        f.write(r.out)
+    canary.file_bug(trunk_sha, installed, log, repo=env.main, held=True)
+    shutil.copy2(backup, charmc)
+    env.log("INSTALL HELD", f"{trunk_sha[:9]} canary: {shown}; previous compiler kept ({log})", waves=True)
+    return True
 
 
 def restore(env: Env, charmc: str, backup: str, had: bool, why: str) -> None:

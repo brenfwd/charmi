@@ -117,7 +117,34 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("skipped", out)
 
+    def test_fridgie_package_is_the_repository_root(self):
+        fridgie = next(a for a in canary.APPS if a.name == "fridgie")
+        self.assertEqual(fridgie.subdir, "")
+        self.assertTrue(os.path.isfile(os.path.join(os.path.expanduser(fridgie.source), "charmi.toml")) or not os.path.isdir(os.path.expanduser(fridgie.source)))
+
+    def test_root_package_snapshot(self):
+        os.rename(os.path.join(self.src, "charmi", "charmi.toml"), os.path.join(self.src, "charmi.toml"))
+        subprocess.run(["git", "-C", self.src, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", self.src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "root"], check=True)
+        snap, _ = canary.refresh_snapshot(canary.App("root", self.src, ""), self.state)
+        self.assertTrue(canary.has_package(snap))
+
+    def test_new_error_counts_read_the_report(self):
+        report = "canary tuff: 51 errors (baseline 1, tip abc), 50 new, 140 s\n  x\ncanary fridgie: 0 errors (baseline 0, tip d), 0 new, 9 s\n"
+        self.assertEqual(canary.new_error_counts(report), [("tuff", 50)])
+
+    def test_baseline_compiler_takes_the_baseline(self):
+        prev = fake_compiler(os.path.join(self.tmp.name, "prev"), [diag("T0001", 2)])
+        new = fake_compiler(os.path.join(self.tmp.name, "new"), [diag("T0001", 2), diag("B0002", 1)])
+        fake_compiler(self.installed, [])  # the installed compiler (already the new one) must not take it
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = canary.run((self.app,), new, "", self.state, 60, False, prev)
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertEqual(canary.load_baseline(os.path.join(self.state, "app"))["count"], 1)
+
     def test_paths_that_trigger_the_note(self):
+
         self.assertTrue(canary.touches_canary_paths(["charmc/src/checkers/borrow.charmi"]))
         self.assertTrue(canary.touches_canary_paths(["std/mem.charmi"]))
         self.assertFalse(canary.touches_canary_paths(["docs/x.md", "charmc/src/lsp/a.charmi"]))
