@@ -57,6 +57,11 @@ zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes o
   smaller, else stored), `w.put_dir(name)?`, `w.put_with(name, data, kind, mode)?`, `w.finish()?`, then
   `w.as_slice()`.  Names must pass `zip.is_safe_name` and not repeat (ASCII case folded), so what a `Writer` makes
   `Archive.open` accepts; the same input gives the same bytes.  No ZIP64: 4 GiB or 65535 entries are refused.
+* `std.compress.lz4` is LZ4 over the vendored reference C (BSD-2-Clause, static): `compress_block` /
+  `compress_block_hc(data, level, out)` and `decompress_block(block, size, out)` (a block does not carry its size;
+  `compress_prefixed` / `decompress_prefixed(data, limit, out)` do), and the `.lz4` frame format with
+  `compress_frame(data, level, out)` and `decompress_frame(src, limit, out)` (concatenated frames, total output
+  capped by `limit`).  Errors are `Lz4Error`: `Corrupt`, `EndOfInput`, `TooLarge`, `OutOfMemory`.
 * `adler32.adler32(data)` (and the streaming `Adler32`) is zlib's
   checksum; gzip's CRC-32 is `std.hash.crc32`.  Both run at compile time
   too.

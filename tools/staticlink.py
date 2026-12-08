@@ -53,7 +53,7 @@ class Vendored(NamedTuple):
     prefix: str
 
 
-VENDORED = (Vendored("crypto", "awslc-"), Vendored("sqlite3", "sqlite-"), Vendored("blake2", "blake2-"))
+VENDORED = (Vendored("crypto", "awslc-"), Vendored("sqlite3", "sqlite-"), Vendored("blake2", "blake2-"), Vendored("lz4", "lz4-"))
 # AddressSanitizer's static runtime (``tools/asan_rt_build.py``), which ``--sanitize=address`` links (charmc's
 # ``staticlink.ASAN_RT``).
 ASAN_RT = Vendored("clang_rt.asan", "asan-rt-")
