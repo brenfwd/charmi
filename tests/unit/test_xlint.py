@@ -42,12 +42,14 @@ class LintTests(unittest.TestCase):
         self.assertEqual(targets, ["tests.unit.test_codes", "tests.charmc.test_checkkey.FieldListTests",
                                    "tests.unit.test_harness.CorpusLintTests", "tests.unit.test_cli_flags",
                                    "tests.unit.test_by_example.ByExample.test_every_page_shows_its_program",
-                                   "tests.unit.test_std_tests", "tests.unit.test_std_str.StdStrSource"])
+                                   "tests.unit.test_std_tests", "tests.unit.test_std_str.StdStrSource",
+                                   "tests.unit.test_decision_ids"])
 
     def test_all_passing_is_exit_0_with_the_skip_count(self):
         rc, out, err = self.run_lint([completed(0, PASSING)] * len(lint.LINT_CHECKS))
         self.assertEqual((rc, err), (0, ""))
-        self.assertIn("lint: ok (7 checks, 14 test(s) skipped)", out)
+        checks = len(lint.LINT_CHECKS)
+        self.assertIn(f"lint: ok ({checks} checks, {2 * checks} test(s) skipped)", out)
 
     def test_each_failing_check_is_one_line_naming_the_test_and_the_fix(self):
         results = [completed(1, FAILING), completed(0, PASSING), completed(1, FAILING)]
