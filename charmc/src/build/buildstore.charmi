@@ -702,22 +702,68 @@ fn store_in(
         got?
     }
     if ds.log.tainted { return put(why, NOT_STORED_GIT) }
-    defer var payload = List(u8).init(ds.alloc())
     defer var log = List(u8).init(ds.alloc())
     if not dedupe(&ds.log.bytes, &mut log)? {
         return put(why, "not stored: a question of its input log had two answers")
     }
+    store_finalize(env, ds, key, start, path, opts, res, ok, codegen_ran, &deps, &log, why)
+}
+
+fn store_finalize(
+    env: &Env,
+    ds: &mut Diagnostics,
+    key: []u8,
+    start: u32,
+    path: []u8,
+    opts: &Options,
+    res: &Result,
+    ok: bool,
+    codegen_ran: bool,
+    deps: &List(Text),
+    log: &List(u8),
+    why: &mut List(u8),
+) Abort!void {
     // Relocated: the log's paths and the `--emit-deps` list hang
     // from the anchors as tokens.
     defer var an = List(u8).init(ds.alloc())
     anchors_of(env, path, opts, &mut an)?
     let a = an.as_slice()
     defer var rel = List(u8).init(ds.alloc())
-    if not relocate_log(a, &log, &mut rel)? {
+    if not relocate_log(a, log, &mut rel)? {
         return put(why, "not stored: its input log is malformed")
     }
+    defer var payload = List(u8).init(ds.alloc())
     buildcache.w_bytes(&mut payload, &rel)?
-    log.deinit()
+    defer var pin = List(u8).init(ds.alloc())
+    write_store_payload(ds, opts, res, ok, codegen_ran, start, a, deps, &mut pin, &mut payload)?
+    publish_store_entry(
+        env,
+        ds,
+        key,
+        path,
+        start,
+        opts,
+        ok,
+        a,
+        rel.as_slice(),
+        pin.as_slice(),
+        payload.as_slice(),
+        why,
+    )
+}
+
+fn write_store_payload(
+    ds: &mut Diagnostics,
+    opts: &Options,
+    res: &Result,
+    ok: bool,
+    codegen_ran: bool,
+    start: u32,
+    a: []u8,
+    deps: &List(Text),
+    pin: &mut List(u8),
+    payload: &mut List(u8),
+) Abort!void {
     errdefer var dx = List(u8).init(ds.alloc())
     ds.export_from(start, &mut dx)?
     errdefer var la = List(u8).init(ds.alloc())
@@ -728,66 +774,79 @@ fn store_in(
     // digest, so the entry still holds no path).
     // Only to the anchors it names: a path below the package root
     // does not pin `$HOME`.
-    errdefer var pin = List(u8).init(ds.alloc())
-    pin_for(ds, a, &dx, &la, res, &mut pin)?
-    buildcache.w_bytes(&mut payload, &pin)?
-    buildcache.w_bytes(&mut payload, &dx)?
+    pin_for(ds, a, &dx, &la, res, pin)?
+    buildcache.w_bytes(payload, pin.as_slice())?
+    buildcache.w_bytes(payload, &dx)?
     dx.deinit()
-    buildcache.w_bool(&mut payload, ok)?
+    buildcache.w_bool(payload, ok)?
     buildcache.w_bytes(
-        &mut payload,
+        payload,
         if codegen_ran or (ok and not opts.check_only) { res.obj_key.as_slice() } else { "" },
     )?
-    buildcache.w_bytes(&mut payload, &res.libs)?
-    buildcache.w_bool(&mut payload, res.needs_libm)?
-    buildcache.w_u64(&mut payload, res.main_stack)?
-    buildcache.w_bytes(&mut payload, &la)?
+    buildcache.w_bytes(payload, &res.libs)?
+    buildcache.w_bool(payload, res.needs_libm)?
+    buildcache.w_bool(payload, ds.uses_package_binary)?
+    buildcache.w_u64(payload, res.main_stack)?
+    buildcache.w_bytes(payload, &la)?
     la.deinit()
-    buildcache.w_u32(&mut payload, u32.try_from(deps.len()) ?? 0)?
-    errdefer var t1 = List(u8).init(ds.alloc())
+    buildcache.w_u32(payload, u32.try_from(deps.len()) ?? 0)?
+    errdefer var tok = List(u8).init(ds.alloc())
     for t in deps.iter() {
-        t1.clear()
-        buildcache.tokenize(a, ds.get_text(*t), &mut t1)?
-        buildcache.w_bytes(&mut payload, &t1)?
+        tok.clear()
+        buildcache.tokenize(a, ds.get_text(*t), &mut tok)?
+        buildcache.w_bytes(payload, &tok)?
     }
-    t1.deinit()
-    deps.deinit()
+    tok.deinit()
     errdefer var tests = List(TestEntry).init(ds.alloc())
     if ok { driver.collect_tests(res, &mut tests)? }
-    buildcache.w_u32(&mut payload, u32.try_from(tests.len()) ?? 0)?
+    buildcache.w_u32(payload, u32.try_from(tests.len()) ?? 0)?
     for t in tests.iter() {
-        buildcache.w_bytes(&mut payload, ds.get_text(t.module))?
-        buildcache.w_bytes(&mut payload, ds.get_text(t.name))?
-        buildcache.w_u32(&mut payload, test_kind_word(t))?
+        buildcache.w_bytes(payload, ds.get_text(t.module))?
+        buildcache.w_bytes(payload, ds.get_text(t.name))?
+        buildcache.w_u32(payload, test_kind_word(t))?
     }
     tests.deinit()
-    put_artifacts(&mut payload, ds, ok)?
+    put_artifacts(payload, ds, ok)
+}
+
+fn publish_store_entry(
+    env: &Env,
+    ds: &mut Diagnostics,
+    key: []u8,
+    path: []u8,
+    start: u32,
+    opts: &Options,
+    ok: bool,
+    a: []u8,
+    rel: []u8,
+    pin: []u8,
+    payload: []u8,
+    why: &mut List(u8),
+) Abort!void {
     defer var spelled = List(u8).init(ds.alloc())
     if ds.len() > start { spelled_key(key, path, &mut spelled)? }
     let entry_key: []u8 = if spelled.len() > 0 { spelled.as_slice() } else { key }
     errdefer var local = List(u8).init(ds.alloc())
     local_key(a, entry_key, &mut local)?
-    let stored = buildcache.store_here(env, "build", &local, &payload)
+    let stored = buildcache.store_here(env, "build", &local, payload)
     if not stored {
         put(why, "not stored: the entry could not be written")?
-    } else if pin.len() > 0 {
+    } else if pin.len > 0 {
         put(why, "stored, pinned to ")?
-        pin_names(&pin, why)?
+        pin_names(pin, why)?
         put(why, " (what it wrote or read names them)")?
     } else {
         put(why, "stored")?
     }
-    pin.deinit()
     if stored and ds.log.want_fast and opts.check_only and ok and ds.len() == start {
-        record_fast_log(ds, &local, a, &rel)?
+        record_fast_log(ds, &local, a, rel)?
     }
     local.deinit()
-    an.deinit()
     // Only a compile that succeeded goes to the remote cache.
     let shared = if ok {
-        buildcache.store(env, &opts.remote, "build", entry_key, &payload)
+        buildcache.store(env, &opts.remote, "build", entry_key, payload)
     } else {
-        buildcache.store_here(env, "build", entry_key, &payload)
+        buildcache.store_here(env, "build", entry_key, payload)
     }
     if shared or stored {
         buildcache.maybe_evict(env)
@@ -962,16 +1021,25 @@ fn local_key(anchors: []u8, key: []u8, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
-fn replay_in(
-    env: &Env,
-    ds: &mut Diagnostics,
-    path: []u8,
-    opts: &Options,
-    entry_key: []u8,
-    d: []u8,
-    tests: &mut List(TestEntry),
-    why: &mut List(u8),
-) Abort!?bool {
+const SavedMeta = struct {
+    log: []u8,
+    pin: []u8,
+    dx: []u8,
+    ok: bool,
+    obj_key: []u8,
+    libs: []u8,
+    needs_libm: bool,
+    uses_pkg_bin: bool,
+    main_stack: u64,
+    link_args: []u8,
+    ndeps: u32,
+    deps_at: usize,
+    ntests: u32,
+    tests_at: usize,
+    arts: Saved,
+}
+
+fn scan_saved_meta(d: []u8) ?SavedMeta {
     var rd = Rd.init()
     let log = buildcache.at(d, rd.bytes(d))
     let pin = buildcache.at(d, rd.bytes(d))
@@ -980,6 +1048,7 @@ fn replay_in(
     let obj_key = buildcache.at(d, rd.bytes(d))
     let libs = buildcache.at(d, rd.bytes(d))
     let needs_libm = rd.r_bool(d)
+    let uses_pkg_bin = rd.r_bool(d)
     let main_stack = rd.r_u64(d)
     let link_args = buildcache.at(d, rd.bytes(d))
     let ndeps = rd.r_u32(d)
@@ -1006,7 +1075,51 @@ fn replay_in(
         let _ = rd.bytes(d)
         k +%= 1
     }
-    if not rd.done(d) {
+    if not rd.done(d) { return None }
+    Some(SavedMeta {
+        log: log,
+        pin: pin,
+        dx: dx,
+        ok: ok,
+        obj_key: obj_key,
+        libs: libs,
+        needs_libm: needs_libm,
+        uses_pkg_bin: uses_pkg_bin,
+        main_stack: main_stack,
+        link_args: link_args,
+        ndeps: ndeps,
+        deps_at: deps_at,
+        ntests: ntests,
+        tests_at: tests_at,
+        arts: Saved { count: narts, at: arts_at },
+    })
+}
+
+fn check_replay_deps(ds: &Diagnostics, an: []u8, d: []u8, ndeps: u32, deps_at: usize) Abort!bool {
+    var hit = true
+    var dr = Rd { at: deps_at, bad: false }
+    errdefer var x = List(u8).init(ds.alloc())
+    var k: u32 = 0
+    while k < ndeps and hit {
+        x.clear()
+        hit = buildcache.expand(an, buildcache.at(d, dr.bytes(d)), &mut x)?
+        k +%= 1
+    }
+    x.deinit()
+    Ok(hit)
+}
+
+fn replay_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    opts: &Options,
+    entry_key: []u8,
+    d: []u8,
+    tests: &mut List(TestEntry),
+    why: &mut List(u8),
+) Abort!?bool {
+    let meta = scan_saved_meta(d) ?? {
         put(why, "the entry is damaged or of another format")?
         return Ok(None)
     }
@@ -1017,45 +1130,14 @@ fn replay_in(
     defer var an = List(u8).init(ds.alloc())
     anchors_of(env, path, opts, &mut an)?
     // Every `--emit-deps` path must name only this compile's anchors.
-    var hit = true
-    var dr = Rd { at: deps_at, bad: false }
-    errdefer var x = List(u8).init(ds.alloc())
-    k = 0
-    while k < ndeps and hit {
-        x.clear()
-        hit = buildcache.expand(&an, buildcache.at(d, dr.bytes(d)), &mut x)?
-        k +%= 1
-    }
-    x.deinit()
+    var hit = check_replay_deps(ds, an.as_slice(), d, meta.ndeps, meta.deps_at)?
     if not hit {
         put(why, "the entry's `--emit-deps` list names a directory this compile does not have")?
     }
-    if hit { hit = replay_check(env, ds, &an, log, pin, why)? }
-    if not hit {
-        return Ok(None)
-    }
+    if hit { hit = replay_check(env, ds, &an, meta.log, meta.pin, why)? }
+    if not hit { return Ok(None) }
     let ds_before = ds.len()
-    let got = replay_hit(
-        env,
-        ds,
-        path,
-        opts,
-        d,
-        tests,
-        an.as_slice(),
-        dx,
-        ok,
-        obj_key,
-        libs,
-        needs_libm,
-        main_stack,
-        link_args,
-        ndeps,
-        deps_at,
-        ntests,
-        tests_at,
-        Saved { count: narts, at: arts_at },
-    )?
+    let got = replay_hit(env, ds, path, opts, d, tests, an.as_slice(), &meta)?
     if got.is_none() {
         put(
             why,
@@ -1063,7 +1145,7 @@ fn replay_in(
         )?
     }
     if got is Some(true) and ds.log.want_fast and opts.check_only and ds.len() == ds_before {
-        record_fast_log(ds, entry_key, &an, log)?
+        record_fast_log(ds, entry_key, &an, meta.log)?
     }
     Ok(got)
 }
@@ -1143,6 +1225,43 @@ fn anchor_name(letter: u8) []u8 {
     "a directory"
 }
 
+fn replay_extra_outputs(
+    env: &Env,
+    ds: &mut Diagnostics,
+    path: []u8,
+    opts: &Options,
+    d: []u8,
+    anchors: []u8,
+    meta: &SavedMeta,
+) Abort!bool {
+    var fine = true
+    if opts.emit_deps_path.is_some() {
+        defer var deps = List(Text).init(ds.alloc())
+        var dr = Rd { at: meta.deps_at, bad: false }
+        errdefer var x = List(u8).init(ds.alloc())
+        var k: u32 = 0
+        while k < meta.ndeps {
+            x.clear()
+            // (replay_in checked that each expands.)
+            if not buildcache.expand(anchors, buildcache.at(d, dr.bytes(d)), &mut x)? { break }
+            deps.push(ds.text(&x)?)?
+            k +%= 1
+        }
+        x.deinit()
+        fine = driver.write_depfile_of(env, path, &deps, opts, ds)?
+    }
+    if fine and opts.emit_artifacts {
+        var ar = Rd { at: meta.arts.at, bad: false }
+        var k: u32 = 0
+        while k < meta.arts.count {
+            artifacts.replay(ds, buildcache.at(d, ar.bytes(d)), buildcache.at(d, ar.bytes(d)))?
+            k +%= 1
+        }
+        fine = driver.write_artifacts(env, opts, ds)?
+    }
+    Ok(fine)
+}
+
 fn replay_hit(
     env: &Env,
     ds: &mut Diagnostics,
@@ -1151,26 +1270,13 @@ fn replay_hit(
     d: []u8,
     tests: &mut List(TestEntry),
     anchors: []u8,
-    dx: []u8,
-    ok: bool,
-    obj_key: []u8,
-    libs: []u8,
-    needs_libm: bool,
-    main_stack: u64,
-    link_args: []u8,
-    ndeps: u32,
-    deps_at: usize,
-    ntests: u32,
-    tests_at: usize,
-    arts: Saved,
+    meta: &SavedMeta,
 ) Abort!?bool {
-    var k: u32 = 0
-    let alloc = ds.alloc()
-    defer var res = Result.init(alloc)
-    let wants_obj = obj_key.len > 0 and
+    defer var res = Result.init(ds.alloc())
+    let wants_obj = meta.obj_key.len > 0 and
         not opts.check_only and
         (opts.output.is_some() or opts.emit_obj_path.is_some() or opts.emit_llvm_path.is_some())
-    if wants_obj and not driver.result_load_object(env, &opts.remote, &mut res, obj_key)? {
+    if wants_obj and not driver.result_load_object(env, &opts.remote, &mut res, meta.obj_key)? {
         return Ok(None)
     }
     // An entry stored by a compile without `--emit-llvm` points at an `obj`
@@ -1181,13 +1287,13 @@ fn replay_hit(
     }
     // A hit: from here on it is the compile's output.
     let n0 = ds.len()
-    if not ds.import_from(dx)? {
+    if not ds.import_from(meta.dx)? {
         ds.truncate_items(n0)
         return Ok(None)
     }
-    var tr = Rd { at: tests_at, bad: false }
-    k = 0
-    while k < ntests {
+    var tr = Rd { at: meta.tests_at, bad: false }
+    var k: u32 = 0
+    while k < meta.ntests {
         let m = ds.text(buildcache.at(d, tr.bytes(d)))?
         let nm = ds.text(buildcache.at(d, tr.bytes(d)))?
         let kind = tr.r_u32(d)
@@ -1201,36 +1307,14 @@ fn replay_hit(
         })?
         k +%= 1
     }
-    if not ok {
+    if not meta.ok {
         // A compile that failed after code generation wrote `--emit-llvm`.
-        if obj_key.len > 0 { let _ = driver.write_cached_ir(env, opts, &res, ds)? }
+        if meta.obj_key.len > 0 { let _ = driver.write_cached_ir(env, opts, &res, ds)? }
         return Ok(Some(false))
     }
-    driver.result_set_cached(&mut res, libs, needs_libm, main_stack, link_args)?
-    var fine = driver.finish_cached(env, path, opts, &mut res, ds)?
-    if fine and opts.emit_deps_path.is_some() {
-        defer var deps = List(Text).init(ds.alloc())
-        var dr = Rd { at: deps_at, bad: false }
-        errdefer var x = List(u8).init(ds.alloc())
-        k = 0
-        while k < ndeps {
-            x.clear()
-            // (replay_in checked that each expands.)
-            if not buildcache.expand(anchors, buildcache.at(d, dr.bytes(d)), &mut x)? { break }
-            deps.push(ds.text(&x)?)?
-            k +%= 1
-        }
-        x.deinit()
-        fine = driver.write_depfile_of(env, path, &deps, opts, ds)?
-    }
-    if fine and opts.emit_artifacts {
-        var ar = Rd { at: arts.at, bad: false }
-        k = 0
-        while k < arts.count {
-            artifacts.replay(ds, buildcache.at(d, ar.bytes(d)), buildcache.at(d, ar.bytes(d)))?
-            k +%= 1
-        }
-        fine = driver.write_artifacts(env, opts, ds)?
-    }
+    if meta.uses_pkg_bin { ds.uses_package_binary = true }
+    driver.result_set_cached(&mut res, meta.libs, meta.needs_libm, meta.main_stack, meta.link_args)?
+    if not driver.finish_cached(env, path, opts, &mut res, ds)? { return Ok(Some(false)) }
+    let fine = replay_extra_outputs(env, ds, path, opts, d, anchors, meta)?
     Ok(Some(fine))
 }

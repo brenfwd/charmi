@@ -36,10 +36,20 @@ import diagnostics.Abort
 import std.ascii
 import std.collections.List
 import std.mem
+import std.str
 import std.testing
 import std.toml
 import tools.packagemeta
 import tools.sdunit_parse
+import tools.sdunit_parse.is_label_prefix
+import tools.sdunit_parse.is_one_of
+import tools.sdunit_parse.is_safe_unit_value
+import tools.sdunit_parse.is_user_name
+import tools.sdunit_parse.is_valid_credential_id
+import tools.sdunit_parse.key_path
+import tools.sdunit_parse.present_but
+import tools.sdunit_parse.put_unit_value
+import tools.sdunit_parse.refuse
 
 /// The first systemd with `ImportCredential=` (Debian 13, Ubuntu 24.04); the default `systemd`.
 pub const IMPORT_CREDENTIAL_SINCE: u64 = 254
@@ -129,6 +139,12 @@ pub const Service = linear struct {
     pub instances: bool,
     /// `label`: the reverse-DNS prefix of a launchd instance's `Label` (`com.example`); empty: none.
     pub label: List(u8),
+    /// Whether `[package.dist] etc` is a non-empty array (`ConfigurationDirectory=<pkg>`).
+    pub has_etc: bool,
+    /// `<pkg>` for `ConfigurationDirectory=` (`[package.dist] name`, else `[package] name`).
+    pub config_dir: List(u8),
+    /// `[package] homepage` URL appended after `man:NAME(1)` in `Documentation=`.
+    pub doc_url: List(u8),
 
     pub fn init(alloc: mem.Allocator) Service {
         Service {
@@ -155,7 +171,10 @@ pub const Service = linear struct {
             credentials: List(u8).init(alloc),
             network: List(u8).init(alloc),
             instances: false,
-            label: List(u8).init(alloc)
+            label: List(u8).init(alloc),
+            has_etc: false,
+            config_dir: List(u8).init(alloc),
+            doc_url: List(u8).init(alloc)
         }
     }
 
@@ -171,6 +190,8 @@ pub const Service = linear struct {
             credentials,
             network,
             label,
+            config_dir,
+            doc_url,
             ..
         } = self
         kind.deinit()
@@ -183,6 +204,8 @@ pub const Service = linear struct {
         credentials.deinit()
         network.deinit()
         label.deinit()
+        config_dir.deinit()
+        doc_url.deinit()
     }
 
     /// Reads the service table at `base` of `manifest` (`PACKAGE_SERVICE`, or a program's `["bin", "#N", "service"]`).
@@ -227,7 +250,19 @@ pub const Service = linear struct {
         if not self.load_network(manifest, base, msg, help)? { return Ok(false) }
         if not self.load_timeouts(manifest, base, msg, help)? { return Ok(false) }
         if not self.load_hardening(manifest, base, msg, help)? { return Ok(false) }
+        if not self.load_package_unit_meta(manifest)? { return Ok(false) }
         self.load_instances(manifest, base, msg, help)
+    }
+
+    fn load_package_unit_meta(self: &mut Self, manifest: []u8) Abort!bool {
+        sdunit_parse.load_package_meta(
+            self.kind.alloc,
+            manifest,
+            &mut self.has_etc,
+            &mut self.config_dir,
+            &mut self.doc_url,
+        )?
+        Ok(true)
     }
 
     // `stop_timeout`, `watchdog`, `restart_delay`, `open_files` and `socket`.
@@ -621,7 +656,7 @@ pub const Service = linear struct {
         self.load_optional_strings(manifest, base, msg, help)
     }
 
-    // `[package] description` and `[package.service] group` / `after`, when present, must be valid.
+    // `[package] description`, `[package] homepage`, and `[package.service] group` / `after`, when present, must be valid.
     fn load_optional_strings(
         self: &Self,
         manifest: []u8,
@@ -637,6 +672,15 @@ pub const Service = linear struct {
                 help,
                 "`[package] description` contains a control character or trailing backslash",
                 "write a single-line description without newlines, control characters, or a trailing `\\`",
+            )
+        }
+        let home_key: [_][]u8 = ["package", "homepage"]
+        if present_but(alloc, manifest, &home_key, false)? {
+            return refuse(
+                msg,
+                help,
+                "`[package] homepage` contains a control character or trailing backslash",
+                "write a single-line URL such as `homepage = \"https://example.com/app\"`",
             )
         }
         defer var keys = List([]u8).init(alloc)
@@ -665,105 +709,8 @@ pub const Service = linear struct {
     pub fn imports_credentials(self: &Self) bool { self.systemd >= IMPORT_CREDENTIAL_SINCE }
 }
 
-// Whether the string at `key` exists and is invalid: not a user name (`as_name`) or not a safe unit value.
 /// The table of a single-program package's service.
 pub const PACKAGE_SERVICE: [_][]u8 = ["package", "service"]
-
-/// `base` followed by `key`, in `keys` (which backs the returned path).
-fn key_path(keys: &mut List([]u8), base: [][]u8, key: []u8) Abort![][]u8 {
-    keys.clear()
-    for b in base { keys.push(b)? }
-    keys.push(key)?
-    Ok(keys.as_slice())
-}
-
-fn present_but(alloc: mem.Allocator, manifest: []u8, key: [][]u8, as_name: bool) Abort!bool {
-    defer var value = List(u8).init(alloc)
-    if not packagemeta.str_at(manifest, key, &mut value)? { return Ok(false) }
-    let ok = if as_name {
-        is_user_name(value.as_slice())
-    } else {
-        is_safe_unit_value(value.as_slice())
-    }
-    Ok(not ok)
-}
-
-fn refuse(msg: &mut List(u8), help: &mut List(u8), m: []u8, h: []u8) Abort!bool {
-    msg.extend_from_slice(m)?
-    help.extend_from_slice(h)?
-    Ok(false)
-}
-
-fn is_one_of(word: []u8, names: [][]u8) bool {
-    for n in names {
-        if mem.eql(word, n) { return true }
-    }
-    false
-}
-
-// A POSIX user name: letters, digits, `_`, `-` and `.`, not starting with `-` and containing no `..`.
-fn is_user_name(s: []u8) bool {
-    if s.len == 0 or s.len > 32 or mem.starts_with(s, "-") { return false }
-    if mem.index_of_slice(u8, s, "..").is_some() { return false }
-    for c in s {
-        let ok = ascii.is_alnum(c) or c == b'_' or c == b'-' or c == b'.'
-        if not ok { return false }
-    }
-    true
-}
-
-/// Whether `s` is safe for a single-line systemd unit directive: no `\r`, `\n`, NUL, other ASCII control
-/// characters, and no trailing `\` (systemd line continuation).
-pub fn is_safe_unit_value(s: []u8) bool {
-    for c in s {
-        if c < 32 or c == 127 { return false }
-    }
-    not mem.ends_with(s, "\\")
-}
-
-/// Whether `s` is a valid systemd credential ID (`[A-Za-z0-9_.-]+`, 1..=128 bytes, no `:`, `/`, `..`,
-/// leading `.` or `-`, or control characters).
-/// A launchd label prefix: empty, or dot-separated parts of letters, digits and `-`.
-pub fn is_label_prefix(s: []u8) bool {
-    if s.len == 0 { return true }
-    var prev_dot = true
-    for c in s {
-        if c == b'.' {
-            if prev_dot { return false }
-            prev_dot = true
-        } else if ascii.is_alnum(c) or c == b'-' {
-            prev_dot = false
-        } else {
-            return false
-        }
-    }
-    not prev_dot
-}
-
-pub fn is_valid_credential_id(s: []u8) bool {
-    if s.len == 0 or s.len > 128 or s[0] == b'.' or s[0] == b'-' { return false }
-    if mem.index_of_slice(u8, s, "..").is_some() { return false }
-    for c in s {
-        let ok = ascii.is_alnum(c) or c == b'_' or c == b'.' or c == b'-'
-        if not ok { return false }
-    }
-    true
-}
-
-// Appends `s` sanitized for a single-line systemd value (control bytes folded/stripped, trailing `\` trimmed).
-pub fn put_unit_value(out: &mut List(u8), s: []u8) Abort!void {
-    var end = s.len
-    while end > 0 and *(s.get(end -% 1) ?? &0u8) == b'\\' { end -%= 1 }
-    let trimmed = s.slice(0, end) ?? ""
-    for c in trimmed {
-        if c == b'\n' or c == b'\r' {
-            out.push(b' ')?
-        } else if c >= 32 and c != 127 {
-            out.push(c)?
-        }
-    }
-    Ok()
-}
 
 // Appends `s` XML-escaped for a plist `<string>` element, stripping ASCII control characters.
 pub fn xml_escape(s: []u8, out: &mut List(u8)) Abort!void {
@@ -851,11 +798,12 @@ pub fn unit_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8))
     out.extend_from_slice("[Unit]\nDescription=")?
     put_unit_value(out, description)?
     if s.instances { out.extend_from_slice(", instance %i")? }
-    put_all(out, &[
-        "\nDocumentation=man:",
-        name,
-        "(1)\nWants=network-online.target\nAfter=network-online.target\n",
-    ])?
+    put_all(out, &["\nDocumentation=man:", name, "(1)"])?
+    if s.doc_url.len() > 0 {
+        out.push(b' ')?
+        put_unit_value(out, s.doc_url.as_slice())?
+    }
+    out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n")?
     if not mem.eql(s.kind.as_slice(), "oneshot") and s.restart_delay_secs > 0 {
         out.extend_from_slice("StartLimitIntervalSec=")?
         sdunit_parse.put_u64(out, DEFAULT_START_LIMIT_INTERVAL_SECS)?
@@ -899,6 +847,12 @@ fn unit_service_section(s: &Service, name: []u8, out: &mut List(u8)) Abort!void 
         out.push(b'\n')?
     }
     identity_lines(s, name, out)?
+    if s.has_etc {
+        let dir = if s.config_dir.len() > 0 { s.config_dir.as_slice() } else { name }
+        out.extend_from_slice("ConfigurationDirectory=")?
+        put_unit_value(out, dir)?
+        out.push(b'\n')?
+    }
     put_all(out, &["EnvironmentFile=-/etc/", name, "/", name, ".env\n"])?
     if s.instances { put_all(out, &["EnvironmentFile=-/etc/", name, "/%i.env\n"])? }
     credential_lines(s, name, out)?
@@ -1488,4 +1442,45 @@ test "stop_timeout, watchdog, restart_delay, open_files, socket=false and harden
     testing.expect(mem.index_of_slice(u8, v.as_slice(), "ProtectSystem=").is_none())?
     testing.expect(mem.index_of_slice(u8, v.as_slice(), "NoNewPrivileges=").is_none())?
     testing.expect(mem.index_of_slice(u8, v.as_slice(), "RestartSec=").is_none())?
+}
+
+test "Documentation appends homepage after man page, ConfigurationDirectory follows [package.dist] etc" (
+    alloc: mem.Allocator,
+) {
+    let manifest =
+        \\[package]
+        \\name = "tuff"
+        \\homepage = "https://example.com/tuff"
+        \\[package.dist]
+        \\name = "tuff-pkg"
+        \\etc = ["tuff.toml"]
+        \\[package.service]
+        \\
+    defer let s = loaded(alloc, manifest)?
+    defer var u = List(u8).init(alloc)
+    unit_text(&s, "tuff", "Tuff daemon", &mut u)?
+    let t = u.as_slice()
+    testing.expect(
+        mem.index_of_slice(u8, t, "Documentation=man:tuff(1) https://example.com/tuff\n").is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, t, "ConfigurationDirectory=tuff-pkg\n").is_some())?
+
+    // Empty `etc = []` and missing `homepage` omit both extras.
+    defer let empty_etc = loaded(
+        alloc,
+        "[package]\nname = \"tuff\"\n[package.dist]\netc = []\n[package.service]\n",
+    )?
+    defer var v = List(u8).init(alloc)
+    unit_text(&empty_etc, "tuff", "Tuff daemon", &mut v)?
+    testing.expect(mem.index_of_slice(u8, v.as_slice(), "Documentation=man:tuff(1)\n").is_some())?
+    testing.expect(mem.index_of_slice(u8, v.as_slice(), "ConfigurationDirectory=").is_none())?
+
+    // Control characters in `[package] homepage` are refused.
+    defer var bad = Service.init(alloc)
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    let bad_manifest =
+        "[package]\nname = \"tuff\"\nhomepage = \"https://a\\n[Service]\"\n[package.service]\n"
+    testing.expect(not bad.load(bad_manifest, &PACKAGE_SERVICE, &mut msg, &mut help)?)?
+    testing.expect(mem.index_of_slice(u8, msg.as_slice(), "homepage").is_some())?
 }

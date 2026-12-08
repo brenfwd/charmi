@@ -85,6 +85,12 @@ test "home page renders" (alloc: Allocator) {
 
 ### Multi-instance services: `std.testing.service`
 
+`testing.package_binary()` returns the path to the current package's built entry binary
+(`src/main.charmi`), which `charmc test` compiles once per test session (using the build cache)
+when a test references it.  When unavailable (a standalone file outside a package, a library
+package with no entry binary, or a manual test run), `testing.package_binary()?` reports `SKIPPED`
+rather than passing silently.
+
 `std.testing.service.ServiceCluster` starts N instances of a compiled Charmi binary under one
 isolated temporary root (separate `STATE_DIRECTORY`, `LOGS_DIRECTORY`, `CACHE_DIRECTORY`,
 `HOME`, and `XDG_CONFIG_HOME` config directory, fresh loopback ports substituted for `{PORT}`,
@@ -97,6 +103,7 @@ import std.testing.service
 import std.time.Duration
 
 test "two instances are isolated" (env: &Env) {
+    let bin_path = testing.package_binary()?
     defer var cluster = service.ServiceCluster.init(env, "my-app", bin_path)?
     cluster.write_shared_config("shared = true\n")?
     let a = cluster.start_instance("alpha", "listen = \"127.0.0.1:{PORT}\"\n", Duration.from_secs(10))?

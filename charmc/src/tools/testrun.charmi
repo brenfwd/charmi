@@ -55,10 +55,13 @@ import tools.testrun_fuzz.push_kv_hex
 import tools.testrun_select.Selected
 import tools.testrun_select.Target
 import tools.testrun_select.select_targets
+import tools.testrun_select.stdlib_dir
 import tools.testrun_snapshots
 import tools.testrun_variants.ChildPlace
 import tools.testrun_variants.TestArgs
+import tools.testrun_variants.TmpPaths
 import tools.testrun_variants.byte
+import tools.testrun_variants.compile_and_run_tmp
 import tools.testrun_variants.is_ws
 import tools.testrun_variants.target_files
 import tools.testrun_variants.test_target_variants
@@ -481,7 +484,7 @@ pub fn run_one(
         tmp,
         None,
         "",
-        ChildPlace { runner: None, cwd: None },
+        ChildPlace { runner: None, cwd: None, pkg_bin: None },
         text,
         &mut none,
     )
@@ -762,7 +765,7 @@ pub fn add_label(out: &mut List(u8), module: []u8, name: []u8) Abort!void {
 }
 
 // The `bench` blocks `charmi test` left out, listed after the tests: cut from `tests`, counted.
-fn take_skipped_benches(tests: &mut List(driver.TestEntry)) usize {
+pub fn take_skipped_benches(tests: &mut List(driver.TestEntry)) usize {
     var n = tests.len()
     while n > 0 and tests.as_slice()[n -% 1].skipped { n -%= 1 }
     let left_out = tests.len() -% n
@@ -1196,6 +1199,22 @@ fn file_package_root(env: &Env, t: &Target, path: []u8, out: &mut List(u8)) Abor
     package_root_of(env, path, out)
 }
 
+fn prepare_test_paths(
+    env: &Env,
+    t: &Target,
+    path: []u8,
+    args: &TestArgs,
+    corpus_buf: &mut List(u8),
+    root_buf: &mut List(u8),
+    emit_buf: &mut List(u8),
+) Abort!(bool, bool, bool) {
+    let emit_on = emit_ll_name(args, path, emit_buf)?
+    let corpus_on = args.fuzz_corpus.is_none() and
+        wants_auto_corpus(env, t, path, args, corpus_buf)?
+    let has_pkg_root = file_package_root(env, t, path, root_buf)?
+    Ok((emit_on, corpus_on, has_pkg_root))
+}
+
 fn test_in_tmp(
     env: &Env,
     args: &TestArgs,
@@ -1210,57 +1229,34 @@ fn test_in_tmp(
     counts: &mut [counters.COUNTERS]u32,
 ) Abort!u8 {
     errdefer var emit_buf = List(u8).init(alloc)
-    let emit_on = emit_ll_name(args, path, &mut emit_buf)?
-    let emit: ?[]u8 = if emit_on { Some(emit_buf.as_slice()) } else { None }
     defer var corpus_buf = List(u8).init(alloc)
+    defer var root_buf = List(u8).init(alloc)
+    let (emit_on, corpus_on, has_pkg_root) = prepare_test_paths(
+        env,
+        t,
+        path,
+        args,
+        &mut corpus_buf,
+        &mut root_buf,
+        &mut emit_buf,
+    )?
     var eff_args = *args
-    let corpus_on = eff_args.fuzz_corpus.is_none() and
-        wants_auto_corpus(env, t, path, args, &mut corpus_buf)?
     if corpus_on { eff_args.fuzz_corpus = Some(corpus_buf.as_slice()) }
     // A file inside a package runs its tests in the package root, as the package's tests do.
-    defer var root_buf = List(u8).init(alloc)
-    let in_root = eff_args.cwd.is_none() and file_package_root(env, t, path, &mut root_buf)?
-    if in_root { eff_args.cwd = Some(root_buf.as_slice()) }
+    if eff_args.cwd.is_none() and has_pkg_root { eff_args.cwd = Some(root_buf.as_slice()) }
     var opts = test_options(&eff_args, t)
     opts.test_files = files
     opts.output = Some(exe)
-    opts.emit_llvm_path = emit
-    errdefer var tds = Diagnostics.init(alloc)
-    errdefer var dumped = List(u8).init(alloc)
-    errdefer var tests = List(driver.TestEntry).init(alloc)
-    let r = driver.compile_file_tests(
-        env,
-        path,
-        driver.Dump.None,
-        &opts,
-        &mut tds,
-        &mut dumped,
-        &mut tests,
-    )
-    var built = false
-    var res: Abort!void = Ok()
-    match r {
-        Ok(b) => { built = b },
-        Err(Abort.TooManyErrors) => {},
-        Err(e) => { res = Err(e) },
+    opts.emit_llvm_path = if emit_on { Some(emit_buf.as_slice()) } else { None }
+    let paths = TmpPaths {
+        path: path,
+        root_dir: root_buf.as_slice(),
+        has_pkg_root: has_pkg_root,
+        exe: exe,
+        tmp: tmp,
     }
-    let left_out = take_skipped_benches(&mut tests)
-    var status: u8 = 2
-    if res.is_ok() {
-        match run_built(env, &eff_args, built, exe, tmp, &tests, &tds, stdout, stderr) {
-            Ok(st) => { status = st },
-            Err(e) => { res = Err(e) },
-        }
-    }
-    if res.is_ok() and status == 0 and built and tests.len() == 0 and left_out > 0 {
-        res = name_charmi_bench(env, &eff_args, left_out, stdout, stderr)
-    }
-    tests.deinit()
-    dumped.deinit()
-    counters.add_counts(counts, &tds.log.counts)
-    tds.deinit()
+    let status = compile_and_run_tmp(env, alloc, eff_args, t, &opts, paths, stdout, stderr, counts)?
     emit_buf.deinit()
-    res?
     Ok(status)
 }
 

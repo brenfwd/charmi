@@ -5,6 +5,8 @@ import build.driver.options
 import build.driver.path_ops
 import build.events
 import build.project
+import build.project.manifest_read
+import build.project.root_search
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Text
@@ -14,10 +16,17 @@ import std.mem
 import std.process
 import std.sim
 import tools.testrun.DEFAULT_TIMEOUT
+import tools.testrun.TargetScope
 import tools.testrun.add
 import tools.testrun.add_dec
+import tools.testrun.report_diagnostics
+import tools.testrun.selected
+import tools.testrun.take_skipped_benches
 import tools.testrun.test_target
+import tools.testrun_bench.name_charmi_bench
+import tools.testrun_bench.run_built
 import tools.testrun_select.Target
+import tools.testrun_select.stdlib_dir
 
 /// The flag set of one `--variants` entry: `-O` level (0, 2, 4 for `-Os`),
 /// `-g`, and its `--link-arg`s (`[link_from, link_to)` of `TestArgs.variant_links`).
@@ -89,13 +98,18 @@ pub const TestArgs = struct {
     /// The test process's working directory: the package root for a package target (decisions test-ergonomics);
     /// None keeps the scratch directory.
     pub cwd: ?[]u8,
+    /// Path to the package's built entry binary (`CHARMC_PACKAGE_BIN`), when built for this test session.
+    pub pkg_bin: ?[]u8,
 
     /// Where this run's test processes run.
-    pub fn place(self: &TestArgs) ChildPlace { ChildPlace { runner: self.runner, cwd: self.cwd } }
+    pub fn place(self: &TestArgs) ChildPlace {
+        ChildPlace { runner: self.runner, cwd: self.cwd, pkg_bin: self.pkg_bin }
+    }
 }
 
-/// Where a test process runs: the `--runner` wrapping it, and its working directory (None: the scratch one).
-pub const ChildPlace = struct { pub runner: ?[]u8, pub cwd: ?[]u8 }
+/// Where a test process runs: the `--runner` wrapping it, its working directory (None: the scratch one),
+/// and the optional built package binary (`CHARMC_PACKAGE_BIN`).
+pub const ChildPlace = struct { pub runner: ?[]u8, pub cwd: ?[]u8, pub pkg_bin: ?[]u8 }
 
 pub fn is_ws(c: u8) bool { c == 32 or (c >= 9 and c <= 13) }
 
@@ -344,4 +358,285 @@ pub fn target_files(
         out.push(ds.get_text(f))?
     }
     Ok()
+}
+
+fn has_selected_tests(
+    tests: &List(driver.TestEntry),
+    ds: &Diagnostics,
+    args: &TestArgs,
+) Abort!bool {
+    for te in tests {
+        if selected(ds.get_text(te.module), ds.get_text(te.name), args.filters, args.exact)? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn package_entry_file(env: &Env, pkg_dir: []u8, stdlib: ?[]u8, out: &mut List(u8)) Abort!bool {
+    defer var ds = Diagnostics.init(out.alloc)
+    defer var std_dir = List(u8).init(out.alloc)
+    stdlib_dir(env, stdlib, &mut std_dir)?
+    defer var sp = root_search.search_path_init(&mut ds, std_dir.as_slice())?
+    let mt = root_search.find_manifest(env, &mut ds, pkg_dir)? ?? return Ok(false)
+    defer var mp = List(u8).init(out.alloc)
+    add(&mut mp, ds.get_text(mt))?
+    let mi = manifest_read.read_manifest(env, &mut ds, &mut sp, mp.as_slice(), false)?
+        ?? return Ok(false)
+    let none: [_]Text = []
+    root_search.make_search_path(&mut ds, Some(mi), &mut sp, "", &none)?
+    let (has_entry, entry) = root_search.entry_module_file(env, &mut ds, &sp)?
+    if not has_entry { return Ok(false) }
+    out.clear()
+    add(out, ds.get_text(entry))?
+    Ok(true)
+}
+
+fn build_package_binary(
+    env: &Env,
+    alloc: mem.Allocator,
+    args: &TestArgs,
+    t: &Target,
+    path: []u8,
+    pkg_root: []u8,
+    has_pkg_root: bool,
+    tmp: []u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+    counts: &mut [counters.COUNTERS]u32,
+    out_bin: &mut List(u8),
+) Abort!u8 {
+    defer var entry = List(u8).init(alloc)
+    if t.scope is TargetScope.Package {
+        if not t.entry_main { return Ok(0) }
+        add(&mut entry, path)?
+    } else if t.scope is TargetScope.File and has_pkg_root {
+        if not package_entry_file(env, pkg_root, args.base.stdlib, &mut entry)? { return Ok(0) }
+    } else {
+        return Ok(0)
+    }
+    out_bin.clear()
+    add(out_bin, tmp)?
+    add(out_bin, "/package-bin")?
+    var bopts = args.base
+    bopts.check_only = false
+    bopts.tests = false
+    bopts.test_runner = false
+    bopts.bench = false
+    bopts.fuzz = false
+    bopts.test_scope = options.TestScope.Package
+    bopts.entry_main = true
+    bopts.output = Some(out_bin.as_slice())
+    bopts.emit_llvm_path = None
+    defer var bds = Diagnostics.init(alloc)
+    defer var bdumped = List(u8).init(alloc)
+    let ok = match driver.compile_file(
+        env,
+        entry.as_slice(),
+        driver.Dump.None,
+        &bopts,
+        &mut bds,
+        &mut bdumped,
+    ) {
+        Ok(b) => b,
+        Err(Abort.TooManyErrors) => false,
+        Err(e) => {
+            counters.add_counts(counts, &bds.log.counts)
+            return Err(e)
+        },
+    }
+    counters.add_counts(counts, &bds.log.counts)
+    report_diagnostics(&bds, args, stdout, stderr)?
+    let st = bds.exit_status()
+    if st != 0 {
+        out_bin.clear()
+        return Ok(st)
+    }
+    if not ok {
+        out_bin.clear()
+        return Ok(2)
+    }
+    Ok(0)
+}
+
+/// Builds the package entry binary once when `tds.uses_package_binary` and tests will run.
+pub fn maybe_build_package_binary(
+    env: &Env,
+    alloc: mem.Allocator,
+    args: &mut TestArgs,
+    t: &Target,
+    path: []u8,
+    pkg_root: []u8,
+    has_pkg_root: bool,
+    tmp: []u8,
+    tests: &List(driver.TestEntry),
+    tds: &Diagnostics,
+    built: &mut bool,
+    status: &mut u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+    counts: &mut [counters.COUNTERS]u32,
+    pkg_bin_buf: &mut List(u8),
+) Abort!void {
+    if not *built or not tds.uses_package_binary or args.no_run or args.list or tests.len() == 0 {
+        return Ok()
+    }
+    if not has_selected_tests(tests, tds, args)? { return Ok() }
+    let st = build_package_binary(
+        env,
+        alloc,
+        args,
+        t,
+        path,
+        pkg_root,
+        has_pkg_root,
+        tmp,
+        stdout,
+        stderr,
+        counts,
+        pkg_bin_buf,
+    )?
+    if st == 0 {
+        if pkg_bin_buf.len() > 0 { args.pkg_bin = Some(pkg_bin_buf.as_slice()) }
+        return Ok()
+    }
+    *status = st
+    *built = false
+    Ok()
+}
+
+pub const TmpPaths = struct {
+    pub path: []u8,
+    pub root_dir: []u8,
+    pub has_pkg_root: bool,
+    pub exe: []u8,
+    pub tmp: []u8,
+}
+
+pub fn compile_tmp_target(
+    env: &Env,
+    path: []u8,
+    opts: &options.Options,
+    tds: &mut Diagnostics,
+    dumped: &mut List(u8),
+    tests: &mut List(driver.TestEntry),
+    built: &mut bool,
+) Abort!void {
+    match driver.compile_file_tests(env, path, driver.Dump.None, opts, tds, dumped, tests) {
+        Ok(b) => {
+            *built = b
+            Ok()
+        },
+        Err(Abort.TooManyErrors) => Ok(),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn run_compiled_tests(
+    env: &Env,
+    alloc: mem.Allocator,
+    args_in: TestArgs,
+    t: &Target,
+    paths: TmpPaths,
+    tests: &List(driver.TestEntry),
+    tds: &Diagnostics,
+    built: &mut bool,
+    left_out: usize,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+    counts: &mut [counters.COUNTERS]u32,
+    pkg_bin_buf: &mut List(u8),
+) Abort!u8 {
+    var eff_args = args_in
+    var status: u8 = 2
+    maybe_build_package_binary(
+        env,
+        alloc,
+        &mut eff_args,
+        t,
+        paths.path,
+        paths.root_dir,
+        paths.has_pkg_root,
+        paths.tmp,
+        tests,
+        tds,
+        built,
+        &mut status,
+        stdout,
+        stderr,
+        counts,
+        pkg_bin_buf,
+    )?
+    if *built or status == 2 or not tds.uses_package_binary {
+        status = run_built(
+            env,
+            &eff_args,
+            *built,
+            paths.exe,
+            paths.tmp,
+            tests,
+            tds,
+            stdout,
+            stderr,
+        )?
+    }
+    if status == 0 and *built and tests.len() == 0 and left_out > 0 {
+        name_charmi_bench(env, &eff_args, left_out, stdout, stderr)?
+    }
+    Ok(status)
+}
+
+pub fn compile_and_run_tmp(
+    env: &Env,
+    alloc: mem.Allocator,
+    eff_args: TestArgs,
+    t: &Target,
+    opts: &options.Options,
+    paths: TmpPaths,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+    counts: &mut [counters.COUNTERS]u32,
+) Abort!u8 {
+    errdefer var tds = Diagnostics.init(alloc)
+    errdefer var dumped = List(u8).init(alloc)
+    errdefer var tests = List(driver.TestEntry).init(alloc)
+    var built = false
+    var res = compile_tmp_target(
+        env,
+        paths.path,
+        opts,
+        &mut tds,
+        &mut dumped,
+        &mut tests,
+        &mut built,
+    )
+    let left_out = take_skipped_benches(&mut tests)
+    var status: u8 = 2
+    defer var pkg_bin_buf = List(u8).init(alloc)
+    if res.is_ok() {
+        match run_compiled_tests(
+            env,
+            alloc,
+            eff_args,
+            t,
+            paths,
+            &tests,
+            &tds,
+            &mut built,
+            left_out,
+            stdout,
+            stderr,
+            counts,
+            &mut pkg_bin_buf,
+        ) {
+            Ok(st) => { status = st },
+            Err(e) => { res = Err(e) },
+        }
+    }
+    tests.deinit()
+    dumped.deinit()
+    counters.add_counts(counts, &tds.log.counts)
+    tds.deinit()
+    res?
+    Ok(status)
 }

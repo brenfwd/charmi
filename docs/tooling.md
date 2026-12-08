@@ -936,7 +936,7 @@ default.
 
 ## Packaging services: `charmi package`
 
-`[package.service]` in `charmi.toml` makes `charmi package` write a hardened `Type=notify` systemd unit (`NAME.service`, `Documentation=man:NAME(1)`, `TimeoutStopSec=90s`, a dynamic user, `StateDirectory=` and `LogsDirectory=`, systemd credentials; the full key table is in `charmc/src/tools/sdunit.charmi`).  A service that sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
+`[package.service]` in `charmi.toml` makes `charmi package` write a hardened `Type=notify` systemd unit (`NAME.service`, `Documentation=man:NAME(1)` followed by `[package] homepage` when set, `TimeoutStopSec=90s`, a dynamic user, `StateDirectory=` and `LogsDirectory=`, `ConfigurationDirectory=<pkg>` when `[package.dist] etc` is non-empty, systemd credentials; the full key table is in `charmc/src/tools/sdunit.charmi`).  A service that sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
 
 - `NAME.socket` (`ListenStream=` the `listen` address; a bare port is `127.0.0.1:PORT`) owns the listening socket.
   `NAME.service` has `Requires=`/`After=NAME.socket`.  On macOS, `share/NAME/NAME.plist` emits `<key>Sockets</key>`
@@ -969,7 +969,8 @@ default.
   default, installed as a conffile in `.deb`/`.rpm` and via `pkgetc.install` in Homebrew), and bash/zsh/fish
   completions.  `[package.dist] etc = [...]` stages additional conffiles under `etc/NAME/`, staging each string
   entry by its basename (e.g. `"data/dist/app.toml"` -> `etc/NAME/app.toml`) and accepting `{ src = "...", dst = "..." }`
-  for an explicit destination below `etc/NAME/` (overriding a generated file at the same path when desired).
+  for an explicit destination below `etc/NAME/` (overriding a generated file at the same path when desired),
+  and adds `ConfigurationDirectory=NAME` (or `[package.dist] name`) to the generated systemd unit when non-empty.
 - **Inspecting staged files (`--show`, `--json`)**: `charmi package --show PATH` prints one staged manifest/generated
   file (such as `lib/systemd/system/NAME.service`) to stdout without building the binary; `charmi package --json`
   (also with `--dry-run`) emits NDJSON `staged` events (`target`, `path`, `size`, `source`, `kind`) for every staged

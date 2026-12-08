@@ -309,6 +309,7 @@ read_write_paths = ["/var/cache/iso-srv"]
 
             # Unit assertions
             self.assertIn("Documentation=man:iso-srv(1)\n", unit)
+            self.assertIn("ConfigurationDirectory=iso-srv\n", unit)
             self.assertIn("StartLimitIntervalSec=60s\nStartLimitBurst=5\n", unit)
             self.assertNotIn("After=iso-srv@%i.socket", unit)
             self.assertIn("Type=notify\n", unit)
@@ -351,6 +352,122 @@ read_write_paths = ["/var/cache/iso-srv"]
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("hand-written systemd unit `deploy/iso-srv@.service`", refused.stderr)
             self.assertIn("[package.service]", refused.stderr)
+
+    def test_unit_documentation_url_and_configuration_directory_rules(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="charmi-pkg-s8-unit-") as pkg_dir:
+            os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
+            with open(os.path.join(pkg_dir, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn main() void {}\n")
+            with open(os.path.join(pkg_dir, "extra.toml"), "w", encoding="utf-8") as f:
+                f.write("port = 8080\n")
+
+            # 1. With homepage and [package.dist] etc (and [package.dist] name override):
+            with open(os.path.join(pkg_dir, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '[package]\n'
+                    'name = "demo"\n'
+                    'version = "0.1.0"\n'
+                    'homepage = "https://example.com/demo"\n'
+                    '[package.dist]\n'
+                    'name = "demo-cfg"\n'
+                    'etc = ["extra.toml"]\n'
+                    '[package.service]\n'
+                )
+            res = subprocess.run(
+                compiler.command() + ["package", "--show", "lib/systemd/system/demo.service"],
+                cwd=pkg_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=BUILD_TIMEOUT,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Documentation=man:demo(1) https://example.com/demo\n", res.stdout)
+            self.assertIn("ConfigurationDirectory=demo-cfg\n", res.stdout)
+
+            # 2. Empty `etc = []` and no homepage omit both extras.
+            with open(os.path.join(pkg_dir, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '[package]\n'
+                    'name = "demo"\n'
+                    'version = "0.1.0"\n'
+                    '[package.dist]\n'
+                    'etc = []\n'
+                    '[package.service]\n'
+                )
+            res2 = subprocess.run(
+                compiler.command() + ["package", "--show", "lib/systemd/system/demo.service"],
+                cwd=pkg_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=BUILD_TIMEOUT,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertIn("Documentation=man:demo(1)\n", res2.stdout)
+            self.assertNotIn("ConfigurationDirectory=", res2.stdout)
+
+    def test_package_binary_in_package_and_skipped_when_unavailable(self) -> None:
+        pkg_test_src = CLUSTER_DRIVER_SRC.replace(
+            'let bin = env.vars().get("ISO_SRV_BIN") ?? return Err(testing.fail("ISO_SRV_BIN unset"))',
+            'let bin = testing.package_binary()?',
+        )
+        # 1. Package with src/main.charmi + tests/cluster_test.charmi: `charmc test` builds main once & passes it.
+        with tempfile.TemporaryDirectory(prefix="charmi-pkg-bin-") as pkg_dir:
+            os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
+            os.makedirs(os.path.join(pkg_dir, "tests"), exist_ok=True)
+            with open(os.path.join(pkg_dir, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write('[package]\nname = "iso-srv"\nversion = "0.1.0"\n')
+            with open(os.path.join(pkg_dir, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write(DAEMON_SRC)
+            with open(os.path.join(pkg_dir, "tests", "cluster_test.charmi"), "w", encoding="utf-8") as f:
+                f.write(pkg_test_src)
+
+            run = subprocess.run(
+                compiler.command() + ["test"],
+                cwd=pkg_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=BUILD_TIMEOUT,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("1 passed; 0 failed", run.stdout)
+
+            # Single-file test inside the package also receives the package binary.
+            run_file = subprocess.run(
+                compiler.command() + ["test", os.path.join(pkg_dir, "tests", "cluster_test.charmi")],
+                cwd=pkg_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=BUILD_TIMEOUT,
+            )
+            self.assertEqual(run_file.returncode, 0, run_file.stdout + run_file.stderr)
+            self.assertIn("1 passed; 0 failed", run_file.stdout)
+
+        # 2. Library package (no src/main.charmi): `testing.package_binary()` reports SKIPPED, not ok.
+        with tempfile.TemporaryDirectory(prefix="charmi-lib-skip-") as lib_dir:
+            os.makedirs(os.path.join(lib_dir, "src"), exist_ok=True)
+            os.makedirs(os.path.join(lib_dir, "tests"), exist_ok=True)
+            with open(os.path.join(lib_dir, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write('[package]\nname = "iso-lib"\nversion = "0.1.0"\n')
+            with open(os.path.join(lib_dir, "src", "iso_lib.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn ok() bool { true }\n")
+            with open(os.path.join(lib_dir, "tests", "cluster_test.charmi"), "w", encoding="utf-8") as f:
+                f.write(pkg_test_src)
+
+            skip_run = subprocess.run(
+                compiler.command() + ["test"],
+                cwd=lib_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=BUILD_TIMEOUT,
+            )
+            self.assertEqual(skip_run.returncode, 0, skip_run.stdout + skip_run.stderr)
+            self.assertIn("... SKIPPED (package binary not available)", skip_run.stdout)
+            self.assertIn("0 passed; 0 failed; 1 skipped", skip_run.stdout)
 
 
 if __name__ == "__main__":

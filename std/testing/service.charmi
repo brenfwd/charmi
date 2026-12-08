@@ -15,6 +15,7 @@
 import std.collections.List
 import std.env.Env
 import std.fs
+import std.heap.gpa
 import std.io.IoError
 import std.mem
 import std.mem.AllocError
@@ -29,23 +30,11 @@ import std.sys
 import std.testing
 import std.time.Duration
 
-@intrinsic("heap.process_state")
-fn process_state() *mut u8
-
-// 8-byte atomic counter in the free 9264..10176 range of `heap.process_state()`
-// (after `std.db.sqlite.handles`'s 9224..9264 and before `std.heap.gpa`'s `NEXT_STRIPE_AT` at 10176).
-const CLUSTER_SEQ_AT: usize = 9264
-
 fn next_cluster_seq() u64 {
-    // SAFETY: byte 9264 is 8-aligned inside the 16 KiB `heap.process_state()` global and reserved
-    // exclusively for `ServiceCluster` temp-dir seed sequence numbers.
+    // SAFETY: `gpa.aux_slots().service_cluster_seq` is a compiler-checked 8-aligned `u64` field
+    // inside `heap.process_state()`.
     unsafe {
-        sys.atomic_add(
-            u64,
-            @bit_cast(*mut u64, process_state().add(CLUSTER_SEQ_AT)),
-            1,
-            sys.RELAXED,
-        )
+        sys.atomic_add(u64, &mut (*gpa.aux_slots()).service_cluster_seq as *mut u64, 1, sys.RELAXED)
     }
 }
 
@@ -584,4 +573,86 @@ test "contains_line and expand_port" (alloc: Allocator) {
     testing.expect(not contains_line("READY=10", "READY=1"))?
     defer let cfg = expand_port(alloc, "listen = \"127.0.0.1:{PORT}\"\nport = {PORT}\n", 12345)?
     testing.expect_eq([]u8, "listen = \"127.0.0.1:12345\"\nport = 12345\n", cfg.as_slice())?
+}
+
+test "ServiceCluster seeds are unique per cluster and socket paths fit UNIX_PATH_MAX" (env: &Env) {
+    defer var c1 = ServiceCluster.init(env, "my-app", "/bin/true")?
+    defer var c2 = ServiceCluster.init(env, "my-app", "/bin/true")?
+    testing.expect(not mem.eql(c1.root(), c2.root()))?
+
+    let long_name =
+        "very-long-application-name-that-would-exceed-unix-path-max-if-embedded-directly-in-the-temp-directory-name-0123456789"
+    defer var c_long = ServiceCluster.init(env, long_name, "/bin/true")?
+    defer let sock = c_long.make_sock_path(0)?
+    testing.expect(sock.len() <= net.UNIX_PATH_MAX)?
+}
+
+fn push_test_handle(
+    c: &mut ServiceCluster,
+    env: &Env,
+    name: []u8,
+    sock_path: []u8,
+    argv: [][]u8,
+    reap: bool,
+) ClusterError!void {
+    let alloc = c.alloc
+    errdefer var name_buf = copy_bytes(alloc, name)?
+    errdefer var addr_buf = copy_bytes(alloc, "127.0.0.1:0")?
+    errdefer var state_buf = copy_bytes(alloc, c.temp.path())?
+    errdefer var logs_buf = copy_bytes(alloc, c.temp.path())?
+    errdefer var cache_buf = copy_bytes(alloc, c.temp.path())?
+    errdefer var cfg_file_buf = copy_bytes(alloc, c.temp.path())?
+    errdefer let notify_sock = c.bind_notify(sock_path)?
+    let child = spawn_test_cmd(env, argv)?
+    if reap {
+        var st: i32 = 0
+        // Reap before `stop_all_clean` so `terminate()` fails with ESRCH (`ClusterError.Io`).
+        // SAFETY: `child.pid()` is a child we just spawned; `st` is writable.
+        if i32.try_from(child.pid()) is Some(pid) {
+            let _ = unsafe { sys.waitpid(pid, &mut st as *mut i32, 0) }
+        }
+    }
+    let h = InstanceHandle {
+        name_buf: name_buf,
+        port_num: 0,
+        addr_buf: addr_buf,
+        state_buf: state_buf,
+        logs_buf: logs_buf,
+        cache_buf: cache_buf,
+        cfg_file_buf: cfg_file_buf,
+        notify_sock: notify_sock,
+        child: Some(child),
+        saw_stopping: false,
+    }
+    if c.instances.try_push(h) is Err((_, dropped)) {
+        dropped.deinit()
+        return Err(ClusterError.OutOfMemory)
+    }
+    Ok()
+}
+
+fn spawn_test_cmd(env: &Env, argv: [][]u8) ClusterError!Child {
+    var cmd = Command.init(argv)
+    cmd.stdin = Stdio.Null
+    cmd.stdout = Stdio.Null
+    cmd.stderr = Stdio.Null
+    match env.spawner().spawn(env.allocator(), &cmd) {
+        Ok(c) => Ok(c),
+        Err(_) => Err(ClusterError.SpawnFailed),
+    }
+}
+
+test "stop_all_clean continues past a failing stop and returns the first error" (env: &Env) {
+    defer var cluster = ServiceCluster.init(env, "stop-err", "/bin/true")?
+    defer let s0 = cluster.make_sock_path(0)?
+    defer let s1 = cluster.make_sock_path(1)?
+    defer let s2 = cluster.make_sock_path(2)?
+    push_test_handle(&mut cluster, env, "bad0", s0.as_slice(), &["/bin/true"], true)?
+    push_test_handle(&mut cluster, env, "live1", s1.as_slice(), &["/bin/sleep", "60"], false)?
+    push_test_handle(&mut cluster, env, "bad2", s2.as_slice(), &["/bin/true"], true)?
+
+    let res = cluster.stop_all_clean(Duration.from_millis(50))
+    testing.expect(res is Err(ClusterError.Io(_)))?
+    let mid = cluster.instance(1) ?? return Err(testing.fail("missing instance 1"))
+    testing.expect(not mid.is_running())?
 }
