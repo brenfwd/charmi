@@ -683,7 +683,7 @@ Tuff (a Minecraft server) has 14 of them over the vanilla server's data; this se
 still work around, with Tuff's generators as the before/after.  Each part says **landed** or **planned**.
 
 **Reads are tracked, not listed (landed).**  `input.read("data/x.json")` reads any file of the package (below
-`charmi.toml`'s directory, never outside it), and every file a run reads is recorded with its hash in the cache
+`charmi.toml`'s directory, never outside it), as does a plain `@embed_file` in the generator's modules, and every file a run reads is recorded with its hash in the cache
 entry, as every `.charmi` file it imports is: an edit to one runs the generator again, an edit to anything else
 does not.  `inputs` is needed only for the files a generator enumerates (`for f in input.files`, globs such as
 `tags/**/*.json`).

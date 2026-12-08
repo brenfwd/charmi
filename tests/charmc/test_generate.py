@@ -314,15 +314,18 @@ class DecodeConstTests(GenerateTest):
 
 
 class SandboxTests(GenerateTest):
-    def test_a_read_outside_the_inputs(self) -> None:
-        pkg = self.app(generator=GENERATOR.replace(LET, '        let other = @embed_file("../../data/other.txt")\n' + LET))
-        self.write("app/data/other.txt", "secret")
-        err = self.check_fails(pkg)
-        self.assertIn("error[K0203]: generator `tables` failed: generator read `", err)
-        self.assertIn("data/other.txt`, which is not in its inputs", err)
-        self.assertIn("--> src/tools/tables.charmi:", err)
-        self.assertNotIn("/work/app/", err)
-        self.assertIn("= help: add it to `inputs` of the generator's `[[build.generate]]` in charmi.toml", err)
+    def test_an_embed_outside_the_inputs_is_tracked(self) -> None:
+        # `@embed_file` of a package file `inputs` does not list works and is an input of the run, as
+        # `input.read`'s is: an edit to it runs the generator again.
+        gen = GENERATOR.replace(LET, '        let other = @embed_file("../../data/other.txt")\n' + LET)
+        gen = gen.replace("text.concat(csv, ", "text.concat(text.concat(csv, other), ")
+        pkg = self.app(generator=gen)
+        self.write("app/data/other.txt", "-one")
+        self.assertEqual(self.run_ok(pkg), "alpha-one\n")
+        self.assertEqual(self.counters().get("gen_runs"), 1)
+        self.write("app/data/other.txt", "-two")
+        self.assertEqual(self.run_ok(pkg), "alpha-two\n")
+        self.assertEqual(self.counters().get("gen_runs"), 1)
 
     def test_input_read_outside_the_package(self) -> None:
         pkg = self.app(generator=GENERATOR.replace('"data/names.csv"', '"../outside.txt"'))
