@@ -32,6 +32,7 @@ import checkers.borrow_fn.escape.stores_outside
 import checkers.borrow_fn.escape.target_params
 import checkers.borrow_fn.escape.untrack_call_args
 import checkers.borrow_fn.escape.untracks_at
+import checkers.borrow_fn.fab_loan
 import checkers.borrow_fn.held
 import checkers.borrow_fn.hholder
 import checkers.borrow_fn.hkey
@@ -835,9 +836,10 @@ pub fn transfer_holds(
                 let rty = ptype(k, c, ts, d)?
                 if carries_loans(k, ts, rty)? {
                     call_result_loans(k, c, ts, &h, &call, keeps, rty, &mut new)?
-                    // A made-up result tied to no argument (`mem.from_raw_parts`).
-                    if k.summarizing and call_fabricates(k, c, &call) and new.len() == 0 {
-                        if k.forged_loan is Some(fl) { sadd_loan(&mut new, fl)? }
+                    // A made-up result tied to no argument (`mem.from_raw_parts`), or a
+                    // `fabricates` raw-ptr/unsealed-ref call whose source is already tracked.
+                    if k.summarizing and call_fabricates(k, c, &call) {
+                        add_call_fab_loan(k, ts, rty, &mut new)?
                     }
                 }
             }
@@ -859,6 +861,17 @@ pub fn transfer_holds(
             kill_deref_loans(k, h, s.local)
         },
         _ => {},
+    }
+    Ok()
+}
+
+fn add_call_fab_loan(k: &mut Fc, ts: &mut Types, rty: TypeId, new: &mut List(LoanId)) Abort!void {
+    if new.len() == 0 {
+        if k.forged_loan is Some(fl) { sadd_loan(new, fl)? }
+        return Ok()
+    }
+    if ts.kind(rty) is Ty.RawPtr(_) or refs_unsealed(k, ts, rty)? {
+        if fab_loan(k) is Some(fl) { sadd_loan(new, fl)? }
     }
     Ok()
 }
@@ -976,30 +989,34 @@ fn arg_result_loans(
         operand_loans(k, c, ts, h, a, &mut ol)?
     }
     if how.whole { return sunion_loan(out, &ol) }
-    if not reaches_raw(k, ts, aty)? {
-        let reach = pointees(k, ts, aty)?
-        var related = false
-        var i: u32 = 0
-        while i < res.len and not related {
-            let pt = memo_ty(k, res, i)
-            var j: u32 = 0
-            while j < reach.len {
-                let mt = memo_ty(k, reach, j)
-                if compatible(k, ts, pt, mt)? {
-                    related = true
-                    break
-                }
-                j +%= 1
-            }
-            i +%= 1
-        }
-        if not related {
-            if how.made_up { return sunion_loan(out, &ol) }
-            return Ok()
-        }
+    if not reaches_raw(k, ts, aty)? and not result_related(k, ts, aty, res, how.made_up)? {
+        if how.made_up { return sunion_loan(out, &ol) }
+        return Ok()
     }
     defer var seen = List(LoanId).init(k.alloc)
     value_loans(k, c, ts, h, &ol, res, &mut seen, out)
+}
+
+fn result_related(
+    k: &mut Fc,
+    ts: &mut Types,
+    aty: TypeId,
+    res: types.Elems,
+    skip_sealed: bool,
+) Abort!bool {
+    let reach = pointees(k, ts, aty)?
+    var i: u32 = 0
+    while i < res.len {
+        let pt = memo_ty(k, res, i)
+        i +%= 1
+        if skip_sealed and sealed_erased(ts, pt) { continue }
+        var j: u32 = 0
+        while j < reach.len {
+            if compatible(k, ts, pt, memo_ty(k, reach, j))? { return Ok(true) }
+            j +%= 1
+        }
+    }
+    Ok(false)
 }
 
 /// What the referent of reference argument `a` holds: `loan_contents` of each
@@ -1960,7 +1977,7 @@ fn keep_behind(
             continue
         }
         let tty = ptype(k, c, ts, tloan.place)?
-        if not point_into(k, ts, aty, tty, true, false)? { continue }
+        if not point_into(k, ts, aty, tty, true, true)? { continue }
         if k.summarizing and stores_outside(k, c, &h, &[tl])? {
             escape_behind(k, c, ts, h, &[tl], kept)?
             note_stored_except(k, c, ts, &h, &[tl], kept, skip)?
@@ -2497,8 +2514,12 @@ fn view_receives(k: &mut Fc, ts: &mut Types, ty: TypeId, place_ty: TypeId) Abort
 }
 
 /// A value of type `ty` may hold loans (a reference, or raw-owned memory
-/// that can hold one).
+/// that can hold one).  Raw pointers themselves carry no lifetime (spec 7.1),
+/// so outside summary mode a bare raw pointer holds no loan; summary mode
+/// still follows raw pointers to reference-holding memory so container
+/// internals (`List.pop`, `Shared.release`) remain tracked.
 pub fn carries_loans(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    if not k.summarizing and ts.kind(ty) is Ty.RawPtr(_) { return Ok(false) }
     Ok(contains_ref(ts, ty)? or holds_raw_ref_memory(k, ts, ty)?)
 }
 
