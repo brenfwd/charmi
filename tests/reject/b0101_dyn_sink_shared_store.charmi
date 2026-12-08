@@ -1,0 +1,115 @@
+// Soundness companion to `tests/run/borrow_dyn_sink_mut_ref_field.charmi`:
+// when a viewed implementation CAN store a borrow of the local argument, the
+// call must still reject with L0104 + B0101:
+// 1. A shared `&List(u8)` field can store `&d.text`.
+// 2. A `&mut Doc` parameter can be stored into a `&mut List(u8)` field.
+// 3. A `&mut Inner` field whose `Inner` holds a shared `&List(u8)` can store `&d.text`.
+// 4. An interior-mutable `Mutex(List(u8))` in `&DocMut` is not shared-only.
+// 5. A local `Arena` backing `d.text` can still escape into `self.out.alloc`.
+// expect-error: L0104 at line 40
+// expect-error: B0101 at line 42
+// expect-error: L0104 at line 51
+// expect-error: B0101 at line 53
+// expect-error: L0104 at line 63
+// expect-error: B0101 at line 65
+// expect-error: L0104 at line 81
+// expect-error: B0101 at line 83
+// expect-error: L0104 at line 95
+// expect-error: B0101 at line 98
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.sync.Mutex
+
+const Doc = linear struct {
+    text: List(u8),
+    pub fn deinit(self: Self) void {
+        let Doc { text } = self
+        text.deinit()
+    }
+}
+
+// 1. Shared `&List(u8)` field can store `&d.text`.
+const SharedSink = interface { fn reply(self: &mut Self, d: &Doc) void }
+const KeepShared = @satisfies(SharedSink) struct {
+    out: &List(u8),
+    pub fn reply(self: &mut Self, d: &Doc) void { self.out = &d.text }
+}
+fn say_shared(alloc: mem.Allocator, sink: dyn SharedSink) void {
+    defer let d = Doc { text: List(u8).init(alloc) }  // <- L0104
+    sink.reply(&d)
+}                                                     // <- B0101
+
+// 2. Mutable `&mut Doc` parameter can be stored into `&mut List(u8)` field.
+const MutSink = interface { fn reply(self: &mut Self, d: &mut Doc) void }
+const KeepMut = @satisfies(MutSink) struct {
+    out: &mut List(u8),
+    pub fn reply(self: &mut Self, d: &mut Doc) void { self.out = &mut d.text }
+}
+fn say_mut(alloc: mem.Allocator, sink: dyn MutSink) void {
+    defer var d = Doc { text: List(u8).init(alloc) }  // <- L0104
+    sink.reply(&mut d)
+}                                                     // <- B0101
+
+// 3. Shared `&List(u8)` nested behind a `&mut Inner` field.
+const Inner = struct { r: &List(u8) }
+const NestedSink = interface { fn reply(self: &mut Self, d: &Doc) void }
+const KeepNested = @satisfies(NestedSink) struct {
+    out: &mut Inner,
+    pub fn reply(self: &mut Self, d: &Doc) void { self.out.r = &d.text }
+}
+fn say_nested(alloc: mem.Allocator, sink: dyn NestedSink) void {
+    defer let d = Doc { text: List(u8).init(alloc) }  // <- L0104
+    sink.reply(&d)
+}                                                     // <- B0101
+
+// 4. Interior-mutable `Mutex(List(u8))` behind `&DocMut`.
+const DocMut = linear struct {
+    text: Mutex(List(u8)),
+    pub fn deinit(self: Self) void {
+        let DocMut { text } = self
+        text.deinit()
+    }
+}
+const MutCellSink = interface { fn reply(self: &mut Self, d: &DocMut) void }
+const KeepMutCell = @satisfies(MutCellSink) struct {
+    out: &mut List(u8),
+    pub fn reply(self: &mut Self, d: &DocMut) void { _ = d }
+}
+fn say_mut_cell(alloc: mem.Allocator, sink: dyn MutCellSink) void {
+    defer let d = DocMut { text: Mutex(List(u8)).init(List(u8).init(alloc)) }  // <- L0104
+    sink.reply(&d)
+}                                                                               // <- B0101
+
+// 5. Local `Arena` backing `d.text` can escape into `*self.out` (`Allocator` field).
+const AllocSink = interface { fn reply(self: &mut Self, d: &Doc) void }
+const ToText = @satisfies(AllocSink) struct {
+    out: &mut List(u8),
+    pub fn reply(self: &mut Self, d: &Doc) void {
+        let _ = self.out.extend_from_slice(d.text.as_slice())
+    }
+}
+fn say_local_arena(sink: dyn AllocSink) !void {
+    var arena = heap.Arena.init(heap.page())?
+    defer arena.deinit()                               // <- L0104
+    defer let d = Doc { text: List(u8).init(arena.allocator()) }
+    sink.reply(&d)
+}                                                      // <- B0101
+
+pub fn main(env: &Env) !void {
+    let alloc = env.allocator()
+    var base = List(u8).init(alloc)
+    defer base.deinit()
+    var ks = KeepShared { out: &base }
+    say_shared(alloc, &mut ks)
+    var km = KeepMut { out: &mut base }
+    say_mut(alloc, &mut km)
+    var inn = Inner { r: &base }
+    var kn = KeepNested { out: &mut inn }
+    say_nested(alloc, &mut kn)
+    var kmc = KeepMutCell { out: &mut base }
+    say_mut_cell(alloc, &mut kmc)
+    var tt = ToText { out: &mut base }
+    say_local_arena(&mut tt)?
+}

@@ -395,9 +395,32 @@ pub fn pointees_of(
     raw: bool,
     store: bool,
 ) Abort!void {
+    pointees_of_in(ts, ty, out, raw, store, false)
+}
+
+/// `pointees_of` keeping only slots that can store a shared borrow (skips
+/// `&mut T`, `[]mut T`, and mutable `dyn I`, while still walking behind them).
+pub fn pointees_of_shared(
+    ts: &mut Types,
+    ty: TypeId,
+    out: &mut List(TypeId),
+    raw: bool,
+    store: bool,
+) Abort!void {
+    pointees_of_in(ts, ty, out, raw, store, true)
+}
+
+fn pointees_of_in(
+    ts: &mut Types,
+    ty: TypeId,
+    out: &mut List(TypeId),
+    raw: bool,
+    store: bool,
+    shared_only: bool,
+) Abort!void {
     let ptrs = if raw { RawPtrs.Pointees } else { RawPtrs.Skip }
     var visiting = Set(u64).init(ts.alloc)
-    let r = ref_pointees(ts, ty, out, &mut visiting, ptrs, store)
+    let r = ref_pointees_in(ts, ty, out, &mut visiting, ptrs, store, shared_only)
     visiting.deinit()
     r
 }
@@ -406,8 +429,22 @@ pub fn pointees_of(
 /// (a list's elements), but not those raw pointers' own pointees: the types a reference stored in the value can
 /// point to.
 pub fn held_ref_pointees(ts: &mut Types, ty: TypeId, out: &mut List(TypeId)) Abort!void {
+    held_ref_pointees_in(ts, ty, out, false)
+}
+
+/// `held_ref_pointees` restricted to slots that can store a shared borrow.
+pub fn held_ref_pointees_shared(ts: &mut Types, ty: TypeId, out: &mut List(TypeId)) Abort!void {
+    held_ref_pointees_in(ts, ty, out, true)
+}
+
+fn held_ref_pointees_in(
+    ts: &mut Types,
+    ty: TypeId,
+    out: &mut List(TypeId),
+    shared_only: bool,
+) Abort!void {
     var visiting = Set(u64).init(ts.alloc)
-    let r = ref_pointees(ts, ty, out, &mut visiting, RawPtrs.Through, false)
+    let r = ref_pointees_in(ts, ty, out, &mut visiting, RawPtrs.Through, false, shared_only)
     visiting.deinit()
     r
 }
@@ -469,10 +506,11 @@ fn raw_ptr_pointees(
     visiting: &mut Set(u64),
     raw: RawPtrs,
     store: bool,
+    shared_only: bool,
 ) Abort!void {
     if raw is RawPtrs.Skip { return Ok() }
     if raw is RawPtrs.Pointees { push(out, pointee)? }
-    ref_pointees(ts, pointee, out, visiting, raw, store)
+    ref_pointees_in(ts, pointee, out, visiting, raw, store, shared_only)
 }
 
 /// What `ref_pointees` does at a raw pointer.
@@ -493,6 +531,7 @@ fn struct_ref_pointees(
     visiting: &mut Set(u64),
     raw: RawPtrs,
     store: bool,
+    shared_only: bool,
 ) Abort!void {
     // A sealed std struct (a handle's start record) is read
     // whole: its raw pointers (the `*mut u8` packet) are no typed
@@ -508,7 +547,7 @@ fn struct_ref_pointees(
     for i in 0..n {
         let f = owned_field(ts, ty, ts.field_ty(ty, i))
         if not (skip_raw and ts.kind(f) is Ty.RawPtr(_)) {
-            ref_pointees(ts, f, out, visiting, raw, store)?
+            ref_pointees_in(ts, f, out, visiting, raw, store, shared_only)?
         }
     }
     Ok()
@@ -517,7 +556,6 @@ fn struct_ref_pointees(
 /// Pointee types of every reference reachable in a value of type `ty`
 /// (with `RawPtrs.Pointees`, of every raw pointer too).  `visiting` holds every
 /// struct / enum / interface explored and is never emptied.
-@recursive(max_depth = WALK_DEPTH)
 pub fn ref_pointees(
     ts: &mut Types,
     ty: TypeId,
@@ -526,58 +564,95 @@ pub fn ref_pointees(
     raw: RawPtrs,
     store: bool,
 ) Abort!void {
+    ref_pointees_in(ts, ty, out, visiting, raw, store, false)
+}
+
+fn push_slot(out: &mut List(TypeId), ty: TypeId, mut_: bool, shared_only: bool) Abort!void {
+    if shared_only and mut_ { return Ok() }
+    push(out, ty)
+}
+
+@recursive(max_depth = WALK_DEPTH)
+fn ref_pointees_erased(
+    ts: &mut Types,
+    iface: TypeId,
+    out: &mut List(TypeId),
+    visiting: &mut Set(u64),
+    raw: RawPtrs,
+    store: bool,
+    shared_only: bool,
+) Abort!void {
+    if not mark(visiting, iface as u64)? { return Ok() }
+    let n = view_type_count(ts, iface)
+    for i in 0..n {
+        let ct = view_type(ts, iface, i)
+        ref_pointees_in(ts, ct, out, visiting, raw, store, shared_only)?
+    }
+    Ok()
+}
+
+@recursive(max_depth = WALK_DEPTH)
+fn ref_pointees_enum(
+    ts: &mut Types,
+    ty: TypeId,
+    out: &mut List(TypeId),
+    visiting: &mut Set(u64),
+    raw: RawPtrs,
+    store: bool,
+    shared_only: bool,
+) Abort!void {
+    if not mark(visiting, ty as u64)? { return Ok() }
+    let n = ts.enum_variant_count(ty)
+    for i in 0..n {
+        if ts.enum_payload(ty, i) is Some(p) {
+            ref_pointees_in(ts, p, out, visiting, raw, store, shared_only)?
+        }
+    }
+    Ok()
+}
+
+@recursive(max_depth = WALK_DEPTH)
+fn ref_pointees_in(
+    ts: &mut Types,
+    ty: TypeId,
+    out: &mut List(TypeId),
+    visiting: &mut Set(u64),
+    raw: RawPtrs,
+    store: bool,
+    shared_only: bool,
+) Abort!void {
     match ts.kind(ty) {
         Ty.Ref(p) => {
-            push(out, p.to)?
-            ref_pointees(ts, p.to, out, visiting, raw, store)?
+            push_slot(out, p.to, p.mut_, shared_only)?
+            ref_pointees_in(ts, p.to, out, visiting, raw, store, shared_only)?
         },
-        Ty.RawPtr(p) => raw_ptr_pointees(ts, p.pointee, out, visiting, raw, store)?,
+        Ty.RawPtr(p) => raw_ptr_pointees(ts, p.pointee, out, visiting, raw, store, shared_only)?,
         Ty.LinearDyn(d) => {
             if not (raw is RawPtrs.Skip) {
                 let et = ts.erased(d.iface)?
-                ref_pointees(ts, et, out, visiting, raw, store)?
+                ref_pointees_in(ts, et, out, visiting, raw, store, shared_only)?
             }
             if d.alloc is Some(a) {
-                ref_pointees(ts, a, out, visiting, raw, store)?
+                ref_pointees_in(ts, a, out, visiting, raw, store, shared_only)?
             }
         },
         Ty.Dyn(d) => {
             let et = ts.erased(d.to)?
-            push(out, et)?
+            push_slot(out, et, d.mut_, shared_only)?
             if store and sealed_view(ts, ty) { return Ok() }
-            ref_pointees(ts, et, out, visiting, raw, store)?
+            ref_pointees_in(ts, et, out, visiting, raw, store, shared_only)?
         },
-        Ty.Erased(iface) => {
-            if not mark(visiting, iface as u64)? { return Ok() }
-            let n = view_type_count(ts, iface)
-            for i in 0..n {
-                let ct = view_type(ts, iface, i)
-                ref_pointees(ts, ct, out, visiting, raw, store)?
-            }
-        },
+        Ty.Erased(iface) => ref_pointees_erased(ts, iface, out, visiting, raw, store, shared_only)?,
         Ty.Slice(p) => {
-            push(out, p.to)?
-            ref_pointees(ts, p.to, out, visiting, raw, store)?
+            push_slot(out, p.to, p.mut_, shared_only)?
+            ref_pointees_in(ts, p.to, out, visiting, raw, store, shared_only)?
         },
-        Ty.Struct(_) => struct_ref_pointees(ts, ty, out, visiting, raw, store)?,
-        Ty.Tuple(e) => {
-            var i: u32 = 0
-            while i < e.len {
-                let x = ts.elem(e, i)
-                ref_pointees(ts, x, out, visiting, raw, store)?
-                i +%= 1
-            }
+        Ty.Struct(_) => struct_ref_pointees(ts, ty, out, visiting, raw, store, shared_only)?,
+        Ty.Tuple(e) => for i in 0..e.len {
+            ref_pointees_in(ts, ts.elem(e, i), out, visiting, raw, store, shared_only)?
         },
-        Ty.Array(a) => ref_pointees(ts, a.elem, out, visiting, raw, store)?,
-        Ty.Enum(_) => {
-            if not mark(visiting, ty as u64)? { return Ok() }
-            let n = ts.enum_variant_count(ty)
-            for i in 0..n {
-                if ts.enum_payload(ty, i) is Some(p) {
-                    ref_pointees(ts, p, out, visiting, raw, store)?
-                }
-            }
-        },
+        Ty.Array(a) => ref_pointees_in(ts, a.elem, out, visiting, raw, store, shared_only)?,
+        Ty.Enum(_) => ref_pointees_enum(ts, ty, out, visiting, raw, store, shared_only)?,
         _ => {},
     }
     Ok()
@@ -755,7 +830,21 @@ pub fn can_point_into(
     store: bool,
 ) Abort!bool {
     var pointees = List(TypeId).init(ts.alloc)
-    let r = can_point_into_in(ts, holder, place_ty, raw, store, &mut pointees)
+    let r = can_point_into_in(ts, holder, place_ty, raw, store, false, &mut pointees)
+    pointees.deinit()
+    r
+}
+
+/// `can_point_into` restricted to slots that can store a shared borrow.
+pub fn can_point_into_shared(
+    ts: &mut Types,
+    holder: TypeId,
+    place_ty: TypeId,
+    raw: bool,
+    store: bool,
+) Abort!bool {
+    var pointees = List(TypeId).init(ts.alloc)
+    let r = can_point_into_in(ts, holder, place_ty, raw, store, true, &mut pointees)
     pointees.deinit()
     r
 }
@@ -766,9 +855,10 @@ fn can_point_into_in(
     place_ty: TypeId,
     raw: bool,
     store: bool,
+    shared_only: bool,
     pointees: &mut List(TypeId),
 ) Abort!bool {
-    pointees_of(ts, holder, pointees, raw, store)?
+    pointees_of_in(ts, holder, pointees, raw, store, shared_only)?
     for i in 0..pointees.len() {
         let pt = match pointees.get(i) {
             Some(p) => *p,
@@ -801,6 +891,8 @@ pub fn types_overlap(ts: &mut Types, pointees: &List(TypeId), memory: &List(Type
 const Reach = enum {
     /// A `&mut`, a `mut` slice or a `mut` view; raw pointers do not count.
     MutRef,
+    /// A struct with `INTERIOR_MUT` (`Mutex`, `Channel`, `Atomic`, ...).
+    InteriorMut,
     /// A raw pointer.
     Raw,
     /// A raw pointer, but not one to a sealed std struct.
@@ -833,6 +925,11 @@ fn reaches_with(ts: &mut Types, ty: TypeId, mode: Reach) Abort!bool {
 /// A value of type `ty` holds a `&mut`, inline or behind its references.
 pub fn reaches_mut_ref(ts: &mut Types, ty: TypeId) Abort!bool { reaches_with(ts, ty, Reach.MutRef) }
 
+/// A value of type `ty` reaches an interior-mutable struct (`Mutex`, `Channel`, ...).
+pub fn reaches_interior_mut(ts: &mut Types, ty: TypeId) Abort!bool {
+    reaches_with(ts, ty, Reach.InteriorMut)
+}
+
 /// A value of type `ty` holds a raw pointer, inline or behind its
 /// references; a foreign object's handle (`is_foreign_handle`) does
 /// not count.
@@ -854,8 +951,8 @@ pub fn reaches_open_raw(ts: &mut Types, ty: TypeId) Abort!bool {
     reaches_with(ts, ty, Reach.OpenRaw)
 }
 
-/// The mode only looks for raw pointers, not `&mut`s.
-fn wants_raw(mode: Reach) bool { not (mode is Reach.MutRef) }
+/// The mode only looks for raw pointers, not `&mut`s or interior mutability.
+fn wants_raw(mode: Reach) bool { not (mode is Reach.MutRef or mode is Reach.InteriorMut) }
 
 /// The mode stops at shared references, slices and views: what lies behind them is their referent's.
 fn owned_only(mode: Reach) bool { mode is Reach.OwnedRaw or mode is Reach.OwnedOpenRaw }
@@ -871,7 +968,7 @@ fn reaches(ts: &mut Types, ty: TypeId, mode: Reach, visiting: &mut Set(u64)) Abo
         Ty.Ref(p) => reaches_behind(ts, p.mut_, p.to, mode, visiting),
         Ty.Slice(p) => reaches_behind(ts, p.mut_, p.to, mode, visiting),
         Ty.Dyn(d) => {
-            if sealed_view(ts, ty) and not (d.mut_ and not wants_raw(mode)) { return Ok(false) }
+            if sealed_view(ts, ty) and not (d.mut_ and mode is Reach.MutRef) { return Ok(false) }
             let et = ts.erased(d.to)?
             reaches_behind(ts, d.mut_, et, mode, visiting)
         },
@@ -901,7 +998,7 @@ fn raw_ptr_counts(ts: &mut Types, pointee: TypeId, mode: Reach) bool {
     if is_foreign_handle(ts, pointee) { return false }
     let sealed = is_struct(ts, pointee) and struct_sealed(ts, pointee)
     match mode {
-        Reach.MutRef => false,
+        Reach.MutRef | Reach.InteriorMut => false,
         Reach.Raw | Reach.OwnedRaw => true,
         Reach.OpenRaw | Reach.OwnedOpenRaw => not sealed,
     }
@@ -917,13 +1014,14 @@ fn reaches_behind(
     mode: Reach,
     visiting: &mut Set(u64),
 ) Abort!bool {
-    if mut_ and not wants_raw(mode) { return Ok(true) }
+    if mut_ and mode is Reach.MutRef { return Ok(true) }
     if owned_only(mode) and not mut_ { return Ok(false) }
     reaches(ts, to, mode, visiting)
 }
 
 @recursive(max_depth = WALK_DEPTH)
 fn reaches_fields(ts: &mut Types, ty: TypeId, mode: Reach, visiting: &mut Set(u64)) Abort!bool {
+    if mode is Reach.InteriorMut and interior_mut(ts, ty) { return Ok(true) }
     if not mark(visiting, ty as u64)? { return Ok(false) }
     for i in 0..ts.field_count(ty) {
         let f = owned_field(ts, ty, ts.field_ty(ty, i))
