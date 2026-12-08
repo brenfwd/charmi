@@ -10,6 +10,9 @@ import std.mem
 import std.testing
 import tools.packagemeta
 import tools.packager
+import tools.packagestage
+import tools.pkgcmd
+import tools.servicelint
 
 // The number of leading `../` segments in `path` (ignoring leading `./`).
 fn leading_parent_count(path: []u8) usize {
@@ -108,6 +111,103 @@ pub fn include_escapes(alloc: mem.Allocator, file: []u8, max_up: usize, root: []
     if leading_parent_count(file) > max_up { return true }
     defer var resolved = List(u8).init(alloc)
     inputs.realpath_now(file, &mut resolved) and not is_within_root(resolved.as_slice(), root)
+}
+
+/// Stages `[package.dist] include = [...]` files under `share/doc/<dist_name>/`.
+pub fn stage_include_files(
+    env: &Env,
+    manifest: []u8,
+    dist_name: []u8,
+    max_up: usize,
+    confine_root: []u8,
+    st: &mut packager.Staging,
+) Abort!u8 {
+    stage_dist_list(
+        env,
+        manifest,
+        dist_name,
+        max_up,
+        confine_root,
+        st,
+        "include",
+        "share/doc/",
+        false,
+    )
+}
+
+/// Stages `[package.dist] etc = [...]` conffiles under `etc/<dist_name>/` (confined to the package or
+/// workspace root, refusing hand-written service files, overriding an auto-generated file at the same path).
+pub fn stage_etc_files(
+    env: &Env,
+    manifest: []u8,
+    dist_name: []u8,
+    max_up: usize,
+    confine_root: []u8,
+    st: &mut packager.Staging,
+) Abort!u8 {
+    stage_dist_list(env, manifest, dist_name, max_up, confine_root, st, "etc", "etc/", true)
+}
+
+fn stage_dist_list(
+    env: &Env,
+    manifest: []u8,
+    dist_name: []u8,
+    max_up: usize,
+    confine_root: []u8,
+    st: &mut packager.Staging,
+    key_name: []u8,
+    prefix: []u8,
+    replace: bool,
+) Abort!u8 {
+    let alloc = env.allocator()
+    defer var listed = List(u8).init(alloc)
+    let key: [_][]u8 = ["package", "dist", key_name]
+    packagemeta.strings_at(manifest, &key, &mut listed)?
+    defer var files = List([]u8).init(alloc)
+    packagemeta.split_nul(listed.as_slice(), &mut files)?
+    for f in files.iter() {
+        let dest = doc_rel_path(*f) ?? {
+            defer var m = List(u8).init(alloc)
+            packagestage.join(&mut m, "`[package.dist] ", key_name, "` path `")?
+            packagestage.join(&mut m, *f, "` is not a relative file path", "")?
+            return Ok(
+                pkgcmd.refuse(
+                    env,
+                    m.as_slice(),
+                    "write a relative path like `README.md` or `../LICENSE`, without leading `/` or inner `..`",
+                ),
+            )
+        }
+        if include_escapes(alloc, *f, max_up, confine_root) {
+            defer var m = List(u8).init(alloc)
+            packagestage.join(&mut m, "`[package.dist] ", key_name, "` path `")?
+            packagestage.join(&mut m, *f, "` escapes the package or workspace root", "")?
+            return Ok(
+                pkgcmd.refuse(
+                    env,
+                    m.as_slice(),
+                    "keep packaged files inside the package or workspace root",
+                ),
+            )
+        }
+        defer let data = packagestage.read_bytes(env, *f) ?? continue
+        let svc_st = servicelint.check_included_file(env, *f, data.as_slice())?
+        if svc_st != 0 { return Ok(svc_st) }
+        defer var rel = List(u8).init(alloc)
+        packagestage.join(&mut rel, prefix, dist_name, "/")?
+        rel.extend_from_slice(dest)?
+        let ok = if replace {
+            st.put_or_replace(rel.as_slice(), data.as_slice(), packager.MODE_PLAIN)?
+        } else if not packager.is_staged(st, rel.as_slice()) {
+            st.put(rel.as_slice(), data.as_slice(), false)?
+        } else {
+            true
+        }
+        if not ok {
+            return Ok(pkgcmd.refuse(env, "a packaged file path is too long for a tar header", ""))
+        }
+    }
+    Ok(0)
 }
 
 test "include destinations" {

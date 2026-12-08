@@ -3,13 +3,24 @@
 // it reads; with `instances = true` the template `NAME@.service` and `NAME.target` instead (launchd and Windows:
 // launchd.charmi, winsvc.charmi).
 //
-// Every key is optional; an empty `[package.service]` is a hardened service under a dynamic user with
+// Every key is optional; an empty `[package.service]` is a hardened `Type=notify` service under a dynamic user with
 // `/var/lib/NAME` as its state and working directory, so a relative `--db fridgie.db` default lands there:
 //
 //     [package.service]
-//     kind = "notify"          # simple (default) | notify (the program calls std.service.ready) | oneshot
+//     kind = "notify"          # notify (default: std.service.ready) | simple | oneshot
 //     user = "dynamic"         # dynamic (DynamicUser=yes, the default) | root | an existing user's name
 //     state = true             # StateDirectory=NAME, WorkingDirectory=/var/lib/NAME (default true)
+//     logs = true              # LogsDirectory=NAME (or NAME/%i for instances; default true when state = true)
+//     stop_timeout = "90s"     # TimeoutStopSec= (default 90s; ExitTimeOut on macOS launchd)
+//     watchdog = "30s"         # WatchdogSec= (optional; std.service pings WATCHDOG=1 automatically)
+//     hardening = true         # default sandbox; false omits it; individual opt-outs below:
+//     protect_system = "strict"# strict (default) | full | yes | no
+//     protect_home = "yes"     # yes (default) | read-only | tmpfs | no
+//     private_tmp = true       # PrivateTmp=yes (default true)
+//     private_devices = true   # PrivateDevices=yes (default true)
+//     no_new_privileges = true # NoNewPrivileges=yes (default true)
+//     capabilities = ["CAP_NET_BIND_SERVICE"]  # AmbientCapabilities + CapabilityBoundingSet (default empty)
+//     read_write_paths = ["/var/cache/app"]    # ReadWritePaths= under ProtectSystem=strict
 //     listen = "127.0.0.1:8737"   # a NAME.socket unit holds it (socket activation: std.http serves on it), so a
 //                              # restart drops no connection; a bare port is 127.0.0.1:PORT
 //     systemd = 252            # the oldest systemd it must run on (default 254: ImportCredential=)
@@ -28,12 +39,22 @@ import std.mem
 import std.testing
 import std.toml
 import tools.packagemeta
+import tools.sdunit_parse
 
 /// The first systemd with `ImportCredential=` (Debian 13, Ubuntu 24.04); the default `systemd`.
 pub const IMPORT_CREDENTIAL_SINCE: u64 = 254
-const KINDS: [_][]u8 = ["simple", "notify", "oneshot"]
+/// Default `TimeoutStopSec=` in seconds (matches systemd's default and gives long saves time to finish).
+pub const DEFAULT_STOP_TIMEOUT_SECS: u64 = 90
+/// Default `RestartSec=` in seconds so a bad config does not crash-loop fast.
+pub const DEFAULT_RESTART_DELAY_SECS: u64 = 5
+pub const DEFAULT_START_LIMIT_INTERVAL_SECS: u64 = 60
+pub const DEFAULT_START_LIMIT_BURST: u64 = 5
+const MAX_OPEN_FILES: u64 = 104857600
+const KINDS: [_][]u8 = ["notify", "simple", "oneshot"]
 const KINDS_HELP: []u8 =
-    "write `kind = \"simple\"`, `\"notify\"` (the program calls `service.ready(&env)`) or `\"oneshot\"`"
+    "write `kind = \"notify\"` (the default; the program calls `service.ready(&env)`), `\"simple\"` or `\"oneshot\"`"
+const PROTECT_SYSTEM_VALUES: [_][]u8 = ["strict", "full", "yes", "no"]
+const PROTECT_HOME_VALUES: [_][]u8 = ["yes", "read-only", "tmpfs", "no"]
 const DYNAMIC: []u8 = "dynamic"
 const ROOT: []u8 = "root"
 /// `network` names and the `RestrictAddressFamilies=` values they stand for, index for index.
@@ -53,13 +74,8 @@ const INSTANCE_LISTEN_HELP: []u8 =
 const NETWORK_HELP: []u8 =
     "write `network = [\"unix\", \"inet\", \"inet6\", \"bluetooth\", \"netlink\", \"packet\"]` (any subset), or leave it out for no limit"
 
-/// The sandbox every unit gets.  `ProtectSystem=strict` leaves only the state directory writable.
-const HARDENING: []u8 =
-    \\NoNewPrivileges=yes
-    \\ProtectSystem=strict
-    \\ProtectHome=yes
-    \\PrivateTmp=yes
-    \\PrivateDevices=yes
+/// Kernel and privilege restrictions emitted whenever `hardening = true`.
+const KERNEL_HARDENING: []u8 =
     \\ProtectKernelTunables=yes
     \\ProtectKernelModules=yes
     \\ProtectKernelLogs=yes
@@ -70,17 +86,39 @@ const HARDENING: []u8 =
     \\RestrictRealtime=yes
     \\RestrictSUIDSGID=yes
     \\LockPersonality=yes
+    \\SystemCallArchitectures=native
     \\
 
 /// `[package.service]`.  `present` is false when the table is missing (no service is written).
 pub const Service = linear struct {
     pub present: bool,
-    /// `Type=`: one of `KINDS`.
+    /// `Type=`: one of `KINDS` (default `"notify"`).
     pub kind: List(u8),
     /// `dynamic`, `root` or a user's name.
     pub user: List(u8),
     pub state: bool,
+    pub logs: bool,
     pub systemd: u64,
+    /// `TimeoutStopSec=` in seconds (default 90; also `ExitTimeOut` on macOS launchd).
+    pub stop_timeout_secs: u64,
+    /// `WatchdogSec=` in seconds (0: unset).
+    pub watchdog_secs: u64,
+    /// `RestartSec=` in seconds (default 5; `ThrottleInterval` on launchd; `sc.exe failure` on Windows).
+    pub restart_delay_secs: u64,
+    /// `LimitNOFILE=` (0: unset; `NumberOfFiles` on launchd).
+    pub open_files: u64,
+    /// Whether to emit socket units (`socket = false` omits `NAME@.socket` and its `After=` ordering).
+    pub socket: bool,
+    pub hardening: bool,
+    pub no_new_privileges: bool,
+    pub private_tmp: bool,
+    pub private_devices: bool,
+    pub protect_system: List(u8),
+    pub protect_home: List(u8),
+    /// Capability names (`CAP_NET_BIND_SERVICE`), NUL-separated; empty drops all capabilities.
+    pub capabilities: List(u8),
+    /// Extra writable paths (`ReadWritePaths=`), NUL-separated.
+    pub read_write_paths: List(u8),
     pub listen: List(u8),
     /// The credential IDs (without `NAME.`), each followed by a NUL.
     pub credentials: List(u8),
@@ -98,7 +136,21 @@ pub const Service = linear struct {
             kind: List(u8).init(alloc),
             user: List(u8).init(alloc),
             state: true,
+            logs: true,
             systemd: IMPORT_CREDENTIAL_SINCE,
+            stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+            watchdog_secs: 0,
+            restart_delay_secs: DEFAULT_RESTART_DELAY_SECS,
+            open_files: 0,
+            socket: true,
+            hardening: true,
+            no_new_privileges: true,
+            private_tmp: true,
+            private_devices: true,
+            protect_system: List(u8).init(alloc),
+            protect_home: List(u8).init(alloc),
+            capabilities: List(u8).init(alloc),
+            read_write_paths: List(u8).init(alloc),
             listen: List(u8).init(alloc),
             credentials: List(u8).init(alloc),
             network: List(u8).init(alloc),
@@ -108,9 +160,25 @@ pub const Service = linear struct {
     }
 
     pub fn deinit(self: Self) void {
-        let Service { kind, user, listen, credentials, network, label, .. } = self
+        let Service {
+            kind,
+            user,
+            protect_system,
+            protect_home,
+            capabilities,
+            read_write_paths,
+            listen,
+            credentials,
+            network,
+            label,
+            ..
+        } = self
         kind.deinit()
         user.deinit()
+        protect_system.deinit()
+        protect_home.deinit()
+        capabilities.deinit()
+        read_write_paths.deinit()
         listen.deinit()
         credentials.deinit()
         network.deinit()
@@ -157,7 +225,230 @@ pub const Service = linear struct {
         }
         if not self.load_credentials(manifest, base, msg, help)? { return Ok(false) }
         if not self.load_network(manifest, base, msg, help)? { return Ok(false) }
+        if not self.load_timeouts(manifest, base, msg, help)? { return Ok(false) }
+        if not self.load_hardening(manifest, base, msg, help)? { return Ok(false) }
         self.load_instances(manifest, base, msg, help)
+    }
+
+    // `stop_timeout`, `watchdog`, `restart_delay`, `open_files` and `socket`.
+    fn load_timeouts(
+        self: &mut Self,
+        manifest: []u8,
+        base: [][]u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let a = self.kind.alloc
+        defer var k = List([]u8).init(a)
+        if not sdunit_parse.load_dur(
+            a,
+            manifest,
+            key_path(&mut k, base, "stop_timeout")?,
+            1,
+            &mut self.stop_timeout_secs,
+            msg,
+            help,
+            "stop_timeout",
+            "`stop_timeout = \"90s\"` (1s..24h)",
+        )? {
+            return Ok(false)
+        }
+        if not sdunit_parse.load_dur(
+            a,
+            manifest,
+            key_path(&mut k, base, "watchdog")?,
+            1,
+            &mut self.watchdog_secs,
+            msg,
+            help,
+            "watchdog",
+            "`watchdog = \"30s\"` (1s..24h)",
+        )? {
+            return Ok(false)
+        }
+        if not sdunit_parse.load_dur(
+            a,
+            manifest,
+            key_path(&mut k, base, "restart_delay")?,
+            0,
+            &mut self.restart_delay_secs,
+            msg,
+            help,
+            "restart_delay",
+            "`restart_delay = \"5s\"` (0s..24h)",
+        )? {
+            return Ok(false)
+        }
+        self.load_open_files_and_socket(manifest, base, msg, help)
+    }
+
+    fn load_open_files_and_socket(
+        self: &mut Self,
+        manifest: []u8,
+        base: [][]u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.kind.alloc
+        defer var keys = List([]u8).init(alloc)
+        let of_key = key_path(&mut keys, base, "open_files")?
+        if packagemeta.kind_at(alloc, manifest, of_key).is_some() {
+            let v = packagemeta.int_at(alloc, manifest, of_key) ?? 0
+            if v < 1 or v > (MAX_OPEN_FILES as i128) {
+                return refuse(
+                    msg,
+                    help,
+                    "`[package.service] open_files` is invalid",
+                    "write e.g. `open_files = 65536`",
+                )
+            }
+            self.open_files = v.truncate(u64)
+        }
+        if not sdunit_parse.load_opt_bool(
+            alloc,
+            manifest,
+            key_path(&mut keys, base, "socket")?,
+            &mut self.socket,
+            msg,
+            help,
+            "socket",
+        )? {
+            return Ok(false)
+        }
+        if not self.socket and self.listen.len() > 0 {
+            return refuse(
+                msg,
+                help,
+                "`[package.service] socket = false` cannot be combined with `listen`",
+                "remove `listen` or set `socket = true`",
+            )
+        }
+        Ok(true)
+    }
+
+    // Hardening defaults and opt-outs.
+    fn load_hardening(
+        self: &mut Self,
+        manifest: []u8,
+        base: [][]u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let a = self.kind.alloc
+        defer var k = List([]u8).init(a)
+        if not self.load_hardening_bools(manifest, base, msg, help)? { return Ok(false) }
+        if not self.load_protect_modes(manifest, base, msg, help)? { return Ok(false) }
+        if not sdunit_parse.load_capabilities(
+            a,
+            manifest,
+            key_path(&mut k, base, "capabilities")?,
+            &mut self.capabilities,
+            msg,
+            help,
+        )? {
+            return Ok(false)
+        }
+        sdunit_parse.load_read_write_paths(
+            a,
+            manifest,
+            key_path(&mut k, base, "read_write_paths")?,
+            &mut self.read_write_paths,
+            msg,
+            help,
+        )
+    }
+
+    fn load_hardening_bools(
+        self: &mut Self,
+        manifest: []u8,
+        base: [][]u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let a = self.kind.alloc
+        defer var k = List([]u8).init(a)
+        let ok = sdunit_parse.load_opt_bool(
+            a,
+            manifest,
+            key_path(&mut k, base, "logs")?,
+            &mut self.logs,
+            msg,
+            help,
+            "logs",
+        )? and
+            sdunit_parse.load_opt_bool(
+                a,
+                manifest,
+                key_path(&mut k, base, "hardening")?,
+                &mut self.hardening,
+                msg,
+                help,
+                "hardening",
+            )? and
+            sdunit_parse.load_opt_bool(
+                a,
+                manifest,
+                key_path(&mut k, base, "no_new_privileges")?,
+                &mut self.no_new_privileges,
+                msg,
+                help,
+                "no_new_privileges",
+            )? and
+            sdunit_parse.load_opt_bool(
+                a,
+                manifest,
+                key_path(&mut k, base, "private_tmp")?,
+                &mut self.private_tmp,
+                msg,
+                help,
+                "private_tmp",
+            )? and
+            sdunit_parse.load_opt_bool(
+                a,
+                manifest,
+                key_path(&mut k, base, "private_devices")?,
+                &mut self.private_devices,
+                msg,
+                help,
+                "private_devices",
+            )?
+        Ok(ok)
+    }
+
+    fn load_protect_modes(
+        self: &mut Self,
+        manifest: []u8,
+        base: [][]u8,
+        msg: &mut List(u8),
+        help: &mut List(u8),
+    ) Abort!bool {
+        let alloc = self.kind.alloc
+        defer var keys = List([]u8).init(alloc)
+        let ps_key = key_path(&mut keys, base, "protect_system")?
+        if not packagemeta.str_at(manifest, ps_key, &mut self.protect_system)? {
+            self.protect_system.extend_from_slice("strict")?
+        }
+        if not is_one_of(self.protect_system.as_slice(), &PROTECT_SYSTEM_VALUES) {
+            return refuse(
+                msg,
+                help,
+                "unknown `[package.service] protect_system` value",
+                "write `\"strict\"`, `\"full\"`, `\"yes\"` or `\"no\"`",
+            )
+        }
+        let ph_key = key_path(&mut keys, base, "protect_home")?
+        if not packagemeta.str_at(manifest, ph_key, &mut self.protect_home)? {
+            self.protect_home.extend_from_slice("yes")?
+        }
+        if not is_one_of(self.protect_home.as_slice(), &PROTECT_HOME_VALUES) {
+            return refuse(
+                msg,
+                help,
+                "unknown `[package.service] protect_home` value",
+                "write `\"yes\"`, `\"read-only\"`, `\"tmpfs\"` or `\"no\"`",
+            )
+        }
+        Ok(true)
     }
 
     // `instances = true`: one value cannot be every instance's, so `listen` and `ports` are refused.
@@ -287,7 +578,7 @@ pub const Service = linear struct {
         defer var keys = List([]u8).init(self.kind.alloc)
         let kind = key_path(&mut keys, base, "kind")?
         if not packagemeta.str_at(manifest, kind, &mut self.kind)? {
-            self.kind.extend_from_slice("simple")?
+            self.kind.extend_from_slice("notify")?
         }
         if not is_one_of(self.kind.as_slice(), &KINDS) {
             msg.extend_from_slice("unknown `[package.service] kind`: ")?
@@ -535,9 +826,9 @@ pub fn has_socket(s: &Service) bool {
     s.listen.len() > 0 and not mem.eql(s.kind.as_slice(), "oneshot")
 }
 
-/// Whether an instance service gets a `NAME@.socket` template (every non-oneshot `instances` service).
+/// Whether an instance service gets a `NAME@.socket` template (`instances = true`, `socket = true`, non-oneshot).
 pub fn has_template_socket(s: &Service) bool {
-    s.instances and not mem.eql(s.kind.as_slice(), "oneshot")
+    s.instances and s.socket and not mem.eql(s.kind.as_slice(), "oneshot")
 }
 
 /// Where the secrets file is staged: `etc/NAME/NAME.env`, empty, mode 0600.
@@ -560,23 +851,59 @@ pub fn unit_text(s: &Service, name: []u8, description: []u8, out: &mut List(u8))
     out.extend_from_slice("[Unit]\nDescription=")?
     put_unit_value(out, description)?
     if s.instances { out.extend_from_slice(", instance %i")? }
-    out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n")?
+    put_all(out, &[
+        "\nDocumentation=man:",
+        name,
+        "(1)\nWants=network-online.target\nAfter=network-online.target\n",
+    ])?
+    if not mem.eql(s.kind.as_slice(), "oneshot") and s.restart_delay_secs > 0 {
+        out.extend_from_slice("StartLimitIntervalSec=")?
+        sdunit_parse.put_u64(out, DEFAULT_START_LIMIT_INTERVAL_SECS)?
+        out.extend_from_slice("s\nStartLimitBurst=")?
+        sdunit_parse.put_u64(out, DEFAULT_START_LIMIT_BURST)?
+        out.push(b'\n')?
+    }
     if s.instances { put_all(out, &["PartOf=", name, ".target\n"])? }
     if has_template_socket(s) { put_all(out, &["After=", name, "@%i.socket\n"])? }
     if has_socket(s) { put_all(out, &["Requires=", name, ".socket\nAfter=", name, ".socket\n"])? }
-    out.push(b'\n')?
-    put_all(out, &["[Service]\nType=", s.kind.as_slice(), "\nExecStart=/usr/bin/", name])?
+    unit_service_section(s, name, out)?
+    if s.instances {
+        return Ok(put_all(out, &["\n[Install]\nWantedBy=", name, ".target multi-user.target\n"])?)
+    }
+    Ok(out.extend_from_slice("\n[Install]\nWantedBy=multi-user.target\n")?)
+}
+
+fn unit_service_section(s: &Service, name: []u8, out: &mut List(u8)) Abort!void {
+    put_all(out, &["\n[Service]\nType=", s.kind.as_slice(), "\nExecStart=/usr/bin/", name])?
     if s.instances { out.extend_from_slice(" --instance %i")? }
     out.push(b'\n')?
-    if not mem.eql(s.kind.as_slice(), "oneshot") { out.extend_from_slice("Restart=on-failure\n")? }
+    if not mem.eql(s.kind.as_slice(), "oneshot") {
+        out.extend_from_slice("Restart=on-failure\n")?
+        if s.restart_delay_secs > 0 {
+            out.extend_from_slice("RestartSec=")?
+            sdunit_parse.put_u64(out, s.restart_delay_secs)?
+            out.extend_from_slice("s\n")?
+        }
+        out.extend_from_slice("TimeoutStopSec=")?
+        sdunit_parse.put_u64(out, s.stop_timeout_secs)?
+        out.extend_from_slice("s\n")?
+        if s.watchdog_secs > 0 {
+            out.extend_from_slice("WatchdogSec=")?
+            sdunit_parse.put_u64(out, s.watchdog_secs)?
+            out.extend_from_slice("s\n")?
+        }
+    }
+    if s.open_files > 0 {
+        out.extend_from_slice("LimitNOFILE=")?
+        sdunit_parse.put_u64(out, s.open_files)?
+        out.push(b'\n')?
+    }
     identity_lines(s, name, out)?
     put_all(out, &["EnvironmentFile=-/etc/", name, "/", name, ".env\n"])?
     if s.instances { put_all(out, &["EnvironmentFile=-/etc/", name, "/%i.env\n"])? }
     credential_lines(s, name, out)?
-    out.extend_from_slice(HARDENING)?
-    address_family_line(s, out)?
-    if s.instances { return Ok(put_all(out, &["\n[Install]\nWantedBy=", name, ".target\n"])?) }
-    Ok(out.extend_from_slice("\n[Install]\nWantedBy=multi-user.target\n")?)
+    hardening_lines(s, out)?
+    address_family_line(s, out)
 }
 
 /// `NAME.target`, which groups the instances: `systemctl restart NAME.target` acts on all of them (each instance
@@ -642,7 +969,7 @@ pub fn is_port(s: []u8) bool {
     true
 }
 
-// As whom the service runs, and its state directory.
+// As whom the service runs, and its state/log directories.
 fn identity_lines(s: &Service, name: []u8, out: &mut List(u8)) Abort!void {
     let user = s.user.as_slice()
     if mem.eql(user, DYNAMIC) {
@@ -652,18 +979,54 @@ fn identity_lines(s: &Service, name: []u8, out: &mut List(u8)) Abort!void {
     }
     if not s.state { return Ok() }
     if s.instances {
-        return put_all(out, &[
-            "StateDirectory=",
-            name,
-            "/%i\nLogsDirectory=",
-            name,
-            "/%i\nWorkingDirectory=/var/lib/",
-            name,
-            "/%i\n",
-        ])
+        put_all(out, &["StateDirectory=", name, "/%i\n"])?
+        if s.logs { put_all(out, &["LogsDirectory=", name, "/%i\n"])? }
+        return put_all(out, &["WorkingDirectory=/var/lib/", name, "/%i\n"])
     }
-    put_all(out, &["StateDirectory=", name, "\nWorkingDirectory=/var/lib/", name, "\n"])
+    put_all(out, &["StateDirectory=", name, "\n"])?
+    if s.logs { put_all(out, &["LogsDirectory=", name, "\n"])? }
+    put_all(out, &["WorkingDirectory=/var/lib/", name, "\n"])
 }
+
+fn hardening_lines(s: &Service, out: &mut List(u8)) Abort!void {
+    if s.hardening {
+        if s.no_new_privileges { out.extend_from_slice("NoNewPrivileges=yes\n")? }
+        if not mem.eql(s.protect_system.as_slice(), "no") {
+            put_all(out, &["ProtectSystem=", s.protect_system.as_slice(), "\n"])?
+        }
+        if not mem.eql(s.protect_home.as_slice(), "no") {
+            put_all(out, &["ProtectHome=", s.protect_home.as_slice(), "\n"])?
+        }
+        if s.private_tmp { out.extend_from_slice("PrivateTmp=yes\n")? }
+        if s.private_devices { out.extend_from_slice("PrivateDevices=yes\n")? }
+        out.extend_from_slice(KERNEL_HARDENING)?
+    }
+    if s.capabilities.len() > 0 {
+        put_nul_list(out, "AmbientCapabilities=", s.capabilities.as_slice())?
+        put_nul_list(out, "CapabilityBoundingSet=", s.capabilities.as_slice())?
+    } else if s.hardening {
+        out.extend_from_slice("CapabilityBoundingSet=\n")?
+    }
+    if s.read_write_paths.len() > 0 {
+        put_nul_list(out, "ReadWritePaths=", s.read_write_paths.as_slice())?
+    }
+    Ok()
+}
+
+fn put_nul_list(out: &mut List(u8), directive: []u8, raw: []u8) Abort!void {
+    defer var items = List([]u8).init(out.alloc)
+    packagemeta.split_nul(raw, &mut items)?
+    out.extend_from_slice(directive)?
+    var first = true
+    for item in items.iter() {
+        if not first { out.push(b' ')? }
+        first = false
+        out.extend_from_slice(*item)?
+    }
+    Ok(out.push(b'\n')?)
+}
+
+pub fn put_u64(out: &mut List(u8), val: u64) Abort!void { sdunit_parse.put_u64(out, val) }
 
 // `RestrictAddressFamilies=` when `network` is set.
 fn address_family_line(s: &Service, out: &mut List(u8)) Abort!void {
@@ -713,30 +1076,50 @@ fn loaded(alloc: mem.Allocator, manifest: []u8) Abort!Service {
     Ok(s)
 }
 
-test "an empty [package.service] is a hardened dynamic-user service" (alloc: mem.Allocator) {
+test "an empty [package.service] is a hardened dynamic-user notify service" (alloc: mem.Allocator) {
     defer let s = loaded(alloc, "[package]\nname = \"greet\"\n[package.service]\n")?
-    testing.expect(s.present and s.state and s.imports_credentials())?
+    testing.expect(s.present and s.state and s.logs and s.hardening and s.imports_credentials())?
+    testing.expect_eq(u64, 90, s.stop_timeout_secs)?
     defer var u = List(u8).init(alloc)
     unit_text(&s, "greet", "Say hello", &mut u)?
     let want =
         \\[Unit]
         \\Description=Say hello
+        \\Documentation=man:greet(1)
         \\Wants=network-online.target
         \\After=network-online.target
+        \\StartLimitIntervalSec=60s
+        \\StartLimitBurst=5
         \\
         \\[Service]
-        \\Type=simple
+        \\Type=notify
         \\ExecStart=/usr/bin/greet
         \\Restart=on-failure
+        \\RestartSec=5s
+        \\TimeoutStopSec=90s
         \\DynamicUser=yes
         \\StateDirectory=greet
+        \\LogsDirectory=greet
         \\WorkingDirectory=/var/lib/greet
         \\EnvironmentFile=-/etc/greet/greet.env
         \\ImportCredential=greet.*
         \\NoNewPrivileges=yes
+        \\ProtectSystem=strict
+        \\ProtectHome=yes
+        \\PrivateTmp=yes
+        \\PrivateDevices=yes
         \\
     let at = mem.index_of_slice(u8, u.as_slice(), "[Unit]") ?? 0
     testing.expect(mem.starts_with(u.as_slice().slice(at, u.len()) ?? "", want))?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                u.as_slice(),
+                "SystemCallArchitectures=native\nCapabilityBoundingSet=\n",
+            )
+            .is_some(),
+    )?
     testing.expect(mem.ends_with(u8, u.as_slice(), "\n[Install]\nWantedBy=multi-user.target\n"))?
     defer let none = loaded(alloc, "[package]\nname = \"greet\"\n")?
     testing.expect(not none.present)?
@@ -819,8 +1202,11 @@ test "instances = true writes a template and a target, not a service" (alloc: me
     let want =
         \\[Unit]
         \\Description=A server, instance %i
+        \\Documentation=man:tuff(1)
         \\Wants=network-online.target
         \\After=network-online.target
+        \\StartLimitIntervalSec=60s
+        \\StartLimitBurst=5
         \\PartOf=tuff.target
         \\After=tuff@%i.socket
         \\
@@ -828,6 +1214,8 @@ test "instances = true writes a template and a target, not a service" (alloc: me
         \\Type=notify
         \\ExecStart=/usr/bin/tuff --instance %i
         \\Restart=on-failure
+        \\RestartSec=5s
+        \\TimeoutStopSec=90s
         \\DynamicUser=yes
         \\StateDirectory=tuff/%i
         \\LogsDirectory=tuff/%i
@@ -839,7 +1227,9 @@ test "instances = true writes a template and a target, not a service" (alloc: me
         \\
     let at = mem.index_of_slice(u8, u.as_slice(), "[Unit]") ?? 0
     testing.expect(mem.starts_with(u.as_slice().slice(at, u.len()) ?? "", want))?
-    testing.expect(mem.ends_with(u8, u.as_slice(), "\n[Install]\nWantedBy=tuff.target\n"))?
+    testing.expect(
+        mem.ends_with(u8, u.as_slice(), "\n[Install]\nWantedBy=tuff.target multi-user.target\n"),
+    )?
     testing.expect(mem.index_of_slice(u8, u.as_slice(), "ConditionPathExists").is_none())?
     defer var t = List(u8).init(alloc)
     target_text("tuff", "A server", &mut t)?
@@ -1032,10 +1422,70 @@ test "rejects control chars and bad credential IDs" (alloc: mem.Allocator) {
         "[package.service]\nsystemd = 252\ncredentials = [\"k:/etc/shadow\"]\n",
         "[package.service]\nsystemd = 252\ncredentials = [\"../shadow\"]\n",
         "[package.service]\nsystemd = 252\ncredentials = [\"ok\\u0000bad\"]\n",
+        "[package.service]\nstop_timeout = \"0s\"\n",
+        "[package.service]\nwatchdog = \"forever\"\n",
+        "[package.service]\nprotect_system = \"bogus\"\n",
+        "[package.service]\ncapabilities = [\"not_a_cap\"]\n",
+        "[package.service]\nread_write_paths = [\"relative/path\"]\n",
     ] {
         defer var s = Service.init(alloc)
         defer var msg = List(u8).init(alloc)
         defer var help = List(u8).init(alloc)
         testing.expect(not s.load(bad, &PACKAGE_SERVICE, &mut msg, &mut help)? and msg.len() > 0)?
     }
+}
+
+test "stop_timeout, watchdog, restart_delay, open_files, socket=false and hardening opt-outs" (
+    alloc: mem.Allocator,
+) {
+    let manifest =
+        \\[package.service]
+        \\instances = true
+        \\socket = false
+        \\stop_timeout = "2m"
+        \\watchdog = "30s"
+        \\restart_delay = "10s"
+        \\open_files = 65536
+        \\protect_system = "full"
+        \\protect_home = "no"
+        \\private_devices = false
+        \\logs = false
+        \\capabilities = ["CAP_NET_BIND_SERVICE"]
+        \\read_write_paths = ["/var/cache/tuff"]
+        \\
+    defer let s = loaded(alloc, manifest)?
+    testing.expect(not has_template_socket(&s))?
+    defer var u = List(u8).init(alloc)
+    unit_text(&s, "tuff", "Server", &mut u)?
+    let t = u.as_slice()
+    testing.expect(mem.index_of_slice(u8, t, "After=tuff@%i.socket").is_none())?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                t,
+                "RestartSec=10s\nTimeoutStopSec=120s\nWatchdogSec=30s\nLimitNOFILE=65536\n",
+            )
+            .is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, t, "ProtectSystem=full\n").is_some())?
+    testing.expect(mem.index_of_slice(u8, t, "ProtectHome=").is_none())?
+    testing.expect(mem.index_of_slice(u8, t, "PrivateDevices=").is_none())?
+    testing.expect(mem.index_of_slice(u8, t, "LogsDirectory=").is_none())?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                t,
+                "AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n",
+            )
+            .is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, t, "ReadWritePaths=/var/cache/tuff\n").is_some())?
+    defer let off = loaded(alloc, "[package.service]\nhardening = false\nrestart_delay = 0\n")?
+    defer var v = List(u8).init(alloc)
+    unit_text(&off, "tuff", "Server", &mut v)?
+    testing.expect(mem.index_of_slice(u8, v.as_slice(), "ProtectSystem=").is_none())?
+    testing.expect(mem.index_of_slice(u8, v.as_slice(), "NoNewPrivileges=").is_none())?
+    testing.expect(mem.index_of_slice(u8, v.as_slice(), "RestartSec=").is_none())?
 }

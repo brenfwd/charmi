@@ -1,0 +1,406 @@
+// std.service.lifecycle: linear service lifecycle (`Lifecycle`) and automatic
+// systemd watchdog pinger (`Watchdog`).
+//
+//     defer var app = cli.parse(Config, &env)
+//     defer var svc = app.service(&env)?
+//     defer var tcp = svc.listen_tcp(app.get().listen)?
+//     svc.ready()                                 // READY=1 once listeners are bound
+//     while not svc.is_stopping() { tick() }      // SIGTERM/SIGINT -> STOPPING=1
+//     svc.extend_stop(Duration.from_secs(30))     // EXTEND_TIMEOUT_USEC while saving
+//     save_world()?
+//
+// Outside systemd (`$NOTIFY_SOCKET` unset: terminal, macOS launchd, Windows),
+// readiness, watchdog and timeout-extension calls are no-ops while SIGTERM and
+// SIGINT still drive graceful shutdown.
+
+import std.collections.List
+import std.env.Env
+import std.io.IoError
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.net
+import std.netcap
+import std.os.signal
+import std.os.signal.ListenError
+import std.os.signal.Signal
+import std.service
+import std.sync
+import std.sync.Cancel
+import std.sync.Channel
+import std.target
+import std.testing
+import std.thread
+import std.time.Duration
+
+const WATCHDOG_STACK: usize = 65536
+const MIN_WATCHDOG_INTERVAL_US: u64 = 1000
+
+/// Errors returned when starting a service lifecycle or watchdog.
+pub const LifecycleError = enum {
+    OutOfMemory,
+    /// Another `signal.listen` or `service.start` is already active in this process.
+    AlreadyListening,
+    /// Signal handling is unavailable on this target (WebAssembly).
+    Unsupported,
+    Os(i32),
+}
+
+// Heap state shared between a `Watchdog` handle and its pinger thread.
+// `Watchdog.stop` seals `stop_ch` and joins the thread before freeing this block.
+const WatchdogState = linear struct {
+    stop_ch: Channel(u8),
+    notify_path: List(u8),
+    interval_us: u64,
+
+    fn deinit(self: Self) void {
+        let WatchdogState { stop_ch, notify_path, interval_us: _ } = self
+        stop_ch.deinit()
+        notify_path.deinit()
+    }
+}
+
+/// An active systemd watchdog pinger (`WatchdogSec=` / `$WATCHDOG_USEC`).
+/// Sends `WATCHDOG=1` every half-interval until `stop` is called.  Linear so
+/// the background thread is always joined cleanly on shutdown.
+pub const Watchdog = linear struct {
+    alloc: Allocator,
+    state: *mut WatchdogState,
+    worker: thread.JoinHandle(void),
+
+    /// Starts a watchdog pinger when `$WATCHDOG_USEC` (matching `$WATCHDOG_PID`
+    /// if set) and a valid `$NOTIFY_SOCKET` are present; returns `Ok(None)`
+    /// otherwise (outside systemd, macOS, Windows, or units without `WatchdogSec=`).
+    pub fn start(env: &Env) LifecycleError!?Watchdog {
+        comptime if target.is_wasi() { return Ok(None) }
+        let timeout = service.watchdog_timeout(env) ?? return Ok(None)
+        let path = env.vars().get("NOTIFY_SOCKET") ?? return Ok(None)
+        if not (mem.starts_with(path, "/") or mem.starts_with(path, "@")) { return Ok(None) }
+        let alloc = env.allocator()
+        var path_copy = List(u8).init(alloc)
+        if path_copy.extend_from_slice(path).is_err() {
+            path_copy.deinit()
+            return Err(LifecycleError.OutOfMemory)
+        }
+        let half = timeout.as_micros() / 2
+        let interval_us = if half < MIN_WATCHDOG_INTERVAL_US {
+            MIN_WATCHDOG_INTERVAL_US
+        } else {
+            half
+        }
+        let ptr = match alloc.alloc_one(WatchdogState) {
+            Ok(p) => p,
+            Err(_) => {
+                path_copy.deinit()
+                return Err(LifecycleError.OutOfMemory)
+            },
+        }
+        // SAFETY: `ptr` is freshly allocated for one `WatchdogState`.
+        unsafe {
+            ptr.write(WatchdogState {
+                stop_ch: Channel(u8).unbounded(alloc),
+                notify_path: path_copy,
+                interval_us: interval_us,
+            })
+        }
+        // SAFETY: `ptr` lives on the heap until `Watchdog.stop` joins the thread.
+        let state_at = unsafe { @bit_cast(usize, ptr) }
+        let worker = match thread.spawn(alloc, WATCHDOG_STACK, fn |state_at| () void {
+            watchdog_loop(state_at)
+        }) {
+            Ok(h) => h,
+            Err((why, _)) => {
+                // SAFETY: thread did not start; reclaim `ptr` now.
+                unsafe {
+                    let st = ptr.read()
+                    st.deinit()
+                    alloc.destroy(WatchdogState, ptr)
+                }
+                return Err(
+                    match why {
+                        thread.SpawnError.OutOfMemory => LifecycleError.OutOfMemory,
+                        thread.SpawnError.Os(e) => LifecycleError.Os(e),
+                    },
+                )
+            },
+        }
+        Ok(Some(Watchdog { alloc: alloc, state: ptr, worker: worker }))
+    }
+
+    /// Stops the watchdog thread immediately and joins it.
+    @release
+    pub fn stop(self: Self) void {
+        let Watchdog { alloc, state, worker } = self
+        // SAFETY: `state` is alive until after `worker.join()`.
+        unsafe { (&(*state).stop_ch).seal() }
+        worker.join()
+        // SAFETY: `worker` has exited; no other reference to `state` remains.
+        unsafe {
+            let st = state.read()
+            st.deinit()
+            alloc.destroy(WatchdogState, state)
+        }
+    }
+}
+
+fn watchdog_loop(state_at: usize) void {
+    // SAFETY: `Watchdog.stop` seals `stop_ch` and joins this thread before freeing `state`.
+    let st = unsafe { @bit_cast(*mut WatchdogState, state_at) }
+    let cancel = unsafe { Cancel.from(&(*st).stop_ch) }
+    let interval = unsafe { Duration.from_micros((*st).interval_us) }
+    let n = netcap.make_net()
+    defer netcap.retire_net(n)
+    while cancel.sleep(interval) {
+        // SAFETY: `notify_path` is immutable while the thread runs.
+        let path = unsafe { (*st).notify_path.as_slice() }
+        let _ = net.send_unix_datagram(&n, path, "WATCHDOG=1")
+    }
+}
+
+// Heap state holding the signal channel and broadcast cancel channel at stable addresses.
+const LifecycleState = linear struct {
+    signals: Channel(Signal),
+    cancel_ch: Channel(u8),
+
+    fn deinit(self: Self) void {
+        let LifecycleState { signals, cancel_ch } = self
+        signals.deinit()
+        cancel_ch.deinit()
+    }
+}
+
+/// Manages a service's readiness (`READY=1`), watchdog pings (`WATCHDOG=1`),
+/// graceful shutdown (`SIGTERM`/`SIGINT` -> `STOPPING=1`), and stop-timeout
+/// extensions (`EXTEND_TIMEOUT_USEC`).  Linear so signal handlers and the
+/// watchdog thread are always cleaned up on exit.
+pub const Lifecycle = linear struct {
+    env: &Env,
+    alloc: Allocator,
+    state: *mut LifecycleState,
+    listener: signal.Listener,
+    watchdog: ?Watchdog,
+    ready_sent: bool,
+    stopping_sent: bool,
+    received: ?Signal,
+
+    /// Installs `SIGINT`/`SIGTERM` handlers and starts the watchdog pinger when
+    /// `WatchdogSec=` (`$WATCHDOG_USEC`) is configured.
+    pub fn start(env: &Env) LifecycleError!Lifecycle {
+        let alloc = env.allocator()
+        let signals = match Channel(Signal).init(alloc, signal.DEFAULT_CAP) {
+            Ok(ch) => ch,
+            Err(_) => return Err(LifecycleError.OutOfMemory),
+        }
+        let ptr = match alloc.alloc_one(LifecycleState) {
+            Ok(p) => p,
+            Err(_) => {
+                signals.deinit()
+                return Err(LifecycleError.OutOfMemory)
+            },
+        }
+        // SAFETY: `ptr` is freshly allocated for one `LifecycleState`.
+        unsafe {
+            ptr.write(LifecycleState {
+                signals: signals,
+                cancel_ch: Channel(u8).unbounded(alloc),
+            })
+        }
+        // SAFETY: `ptr` lives on the heap at a stable address until `Lifecycle.deinit`
+        // stops `listener` first.
+        let sig_ref = unsafe { &(*ptr).signals }
+        let listener = match signal.listen(env.signals(), sig_ref, &[.Interrupt, .Terminate]) {
+            Ok(l) => l,
+            Err(e) => {
+                unsafe {
+                    let st = ptr.read()
+                    st.deinit()
+                    alloc.destroy(LifecycleState, ptr)
+                }
+                return Err(from_listen_err(e))
+            },
+        }
+        let wd = match Watchdog.start(env) {
+            Ok(w) => w,
+            Err(e) => {
+                listener.stop()
+                unsafe {
+                    let st = ptr.read()
+                    st.deinit()
+                    alloc.destroy(LifecycleState, ptr)
+                }
+                return Err(e)
+            },
+        }
+        Ok(Lifecycle {
+            env: env,
+            alloc: alloc,
+            state: ptr,
+            listener: listener,
+            watchdog: wd,
+            ready_sent: false,
+            stopping_sent: false,
+            received: None,
+        })
+    }
+
+    /// Tells the service manager the service is ready (`READY=1`).  Idempotent:
+    /// calling `ready` more than once sends `READY=1` only the first time.
+    pub fn ready(self: &mut Self) void {
+        if self.ready_sent { return }
+        self.ready_sent = true
+        service.ready(self.env)
+    }
+
+    /// Binds a TCP listener on `addr`, adopting an inherited socket from
+    /// systemd (`LISTEN_FDS`) or launchd (`launch_activate_socket`) when present.
+    pub fn listen_tcp(self: &Self, addr: []u8) IoError!net.TcpListener {
+        service.bind_tcp(self.env, addr)
+    }
+
+    /// Binds a UDP socket on `addr`.
+    pub fn listen_udp(self: &Self, addr: net.SocketAddr) IoError!net.UdpSocket {
+        net.UdpSocket.bind(self.env.net(), addr)
+    }
+
+    /// Blocks (or parks the fiber) until `SIGTERM` or `SIGINT` arrives, then
+    /// sends `STOPPING=1`, cancels all `cancel()` tokens, and returns the signal.
+    pub fn wait(self: &mut Self) Signal {
+        if self.received is Some(sig) { return sig }
+        // SAFETY: `self.state` is alive for the lifetime of `self`.
+        let ch = unsafe { &mut (*self.state).signals }
+        let sig = match ch.recv() {
+            Ok(s) => s,
+            Err(_) => Signal.Terminate,
+        }
+        self.record_stop(sig)
+        sig
+    }
+
+    /// Waits up to `d` for `SIGTERM` or `SIGINT`; returns `Some(sig)` and sends
+    /// `STOPPING=1` when one arrives, or `None` if `d` elapses first.
+    pub fn wait_timeout(self: &mut Self, d: Duration) ?Signal {
+        if self.received is Some(sig) { return Some(sig) }
+        // SAFETY: `self.state` is alive for the lifetime of `self`.
+        let ch = unsafe { &mut (*self.state).signals }
+        match ch.recv_timeout(d) {
+            Ok(sig) => {
+                self.record_stop(sig)
+                Some(sig)
+            },
+            Err(_) => None,
+        }
+    }
+
+    /// Non-blocking check for a shutdown signal (for tick loops).  Once a signal
+    /// arrives, sends `STOPPING=1`, cancels all `cancel()` tokens, and keeps
+    /// returning `Some(sig)`.
+    pub fn poll(self: &mut Self) ?Signal {
+        if self.received is Some(sig) { return Some(sig) }
+        // SAFETY: `self.state` is alive for the lifetime of `self`.
+        let ch = unsafe { &mut (*self.state).signals }
+        match ch.try_recv() {
+            Ok(sig) => {
+                self.record_stop(sig)
+                Some(sig)
+            },
+            Err(_) => None,
+        }
+    }
+
+    /// True once a shutdown signal has been received (or `stopping()` called).
+    pub fn is_stopping(self: &mut Self) bool {
+        self.stopping_sent or self.poll().is_some()
+    }
+
+    /// A copyable broadcast stop token for worker threads and fibers.
+    /// Cancelled automatically when shutdown begins.
+    pub fn cancel(self: &Self) Cancel {
+        // SAFETY: `self.state` is alive for the lifetime of `self`.
+        unsafe { Cancel.from(&(*self.state).cancel_ch) }
+    }
+
+    /// The underlying signal channel (for `fiber.select` or `Receiver`).
+    pub fn shutdown_channel(self: &Self) &Channel(Signal) {
+        // SAFETY: `self.state` is alive for the lifetime of `self`.
+        unsafe { &(*self.state).signals }
+    }
+
+    /// Explicitly marks the service as stopping: sends `STOPPING=1` (once) and
+    /// cancels all `cancel()` tokens.
+    pub fn stopping(self: &mut Self) void {
+        if not self.stopping_sent {
+            self.stopping_sent = true
+            service.stopping(self.env)
+        }
+        // SAFETY: `self.state` is alive for the lifetime of `self`.
+        unsafe { (&(*self.state).cancel_ch).seal() }
+    }
+
+    /// Asks the service manager for `by` more time to finish stopping
+    /// (`EXTEND_TIMEOUT_USEC`).  No-op outside systemd.
+    pub fn extend_stop(self: &Self, by: Duration) void {
+        service.extend_stop(self.env, by)
+    }
+
+    /// Sends a human-readable status line (`STATUS=...`) to the service manager.
+    pub fn status(self: &Self, text: []u8) void {
+        service.status(self.env, text)
+    }
+
+    /// Sends `STOPPING=1` if `ready` was sent without a prior stop, stops the
+    /// watchdog thread, restores signal handlers, and frees lifecycle state.
+    @release
+    pub fn deinit(self: Self) void {
+        let Lifecycle {
+            env,
+            alloc,
+            state,
+            listener,
+            watchdog,
+            ready_sent,
+            stopping_sent,
+            received: _,
+        } = self
+        if ready_sent and not stopping_sent { service.stopping(env) }
+        if watchdog is Some(w) { w.stop() }
+        // SAFETY: `state` is alive; seal before tearing down listeners.
+        unsafe { (&(*state).cancel_ch).seal() }
+        listener.stop()
+        // SAFETY: `listener` and `watchdog` have joined; no other reference to `state`.
+        unsafe {
+            let st = state.read()
+            st.deinit()
+            alloc.destroy(LifecycleState, state)
+        }
+    }
+
+    fn record_stop(self: &mut Self, sig: Signal) void {
+        self.received = Some(sig)
+        self.stopping()
+    }
+}
+
+/// Convenience entry point for `Lifecycle.start(env)`.
+pub fn start(env: &Env) LifecycleError!Lifecycle { Lifecycle.start(env) }
+
+/// Convenience entry point for `Watchdog.start(env)`.
+pub fn start_watchdog(env: &Env) LifecycleError!?Watchdog { Watchdog.start(env) }
+
+fn from_listen_err(e: ListenError) LifecycleError {
+    match e {
+        ListenError.OutOfMemory => LifecycleError.OutOfMemory,
+        ListenError.AlreadyListening => LifecycleError.AlreadyListening,
+        ListenError.Unsupported => LifecycleError.Unsupported,
+        ListenError.Os(n) => LifecycleError.Os(n),
+    }
+}
+
+test "Lifecycle starts, marks ready and stopping, and cleans up cleanly" (env: &Env) {
+    defer var svc = start(env)?
+    testing.expect(not svc.is_stopping())?
+    testing.expect(not svc.cancel().is_cancelled())?
+    svc.ready()
+    svc.stopping()
+    testing.expect(svc.is_stopping())?
+    testing.expect(svc.cancel().is_cancelled())?
+}

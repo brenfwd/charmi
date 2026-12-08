@@ -46,6 +46,8 @@ pub const Request = struct {
     pub program_data: []u8,
     pub label: []u8,
     pub listen: []u8,
+    pub memory_max: []u8 = "",
+    pub tasks_max: []u8 = "",
     pub params: PackagedParams,
 }
 
@@ -143,7 +145,7 @@ pub fn default_params() PackagedParams {
         description: "",
         label: "",
         listen: "",
-        kind: "simple",
+        kind: "notify",
         user: "dynamic",
         failure_actions: "reset= 86400 actions= restart/5000/restart/5000/restart/60000",
         packaged_system_unit: false,
@@ -329,7 +331,7 @@ fn effective_listen(req: &Request) []u8 {
 }
 
 fn effective_kind(req: &Request) []u8 {
-    if req.params.kind.len > 0 { req.params.kind } else { "simple" }
+    if req.params.kind.len > 0 { req.params.kind } else { "notify" }
 }
 
 fn is_port(s: []u8) bool {
@@ -399,6 +401,7 @@ fn linux_install(
     plan: &mut Plan,
     alloc: Allocator,
 ) AllocError!void {
+    let has_limits = req.memory_max.len > 0 or req.tasks_max.len > 0
     if not (system and req.params.packaged_system_unit) {
         add_mkdir(plan, unit_dir, alloc)?
         write_systemd_units(req, system, unit_dir, listen, plan, alloc)?
@@ -411,8 +414,22 @@ fn linux_install(
         put_socket_dropin(listen, &mut drop_text)?
         push_write(plan, drop_path, drop_text)?
     }
-    if not (system and req.params.packaged_system_unit) or (req.instances and listen.len > 0) {
+    if has_limits {
+        defer let lim_dir = join_parts(alloc, &[unit_dir, "/", unit_name, ".d"])?
+        add_mkdir(plan, lim_dir.as_slice(), alloc)?
+        errdefer let lim_path = join_parts(alloc, &[lim_dir.as_slice(), "/limits.conf"])?
+        errdefer var lim_text = List(u8).init(alloc)
+        put_limits_dropin(req.memory_max, req.tasks_max, &mut lim_text)?
+        push_write(plan, lim_path, lim_text)?
+    }
+    if not (system and req.params.packaged_system_unit) or
+        (req.instances and listen.len > 0) or
+        has_limits {
         add_systemctl(plan, system, &["daemon-reload"], false, alloc)?
+    }
+    if req.instances {
+        defer let tgt_name = join_parts(alloc, &[req.name, ".target"])?
+        add_systemctl(plan, system, &["enable", tgt_name.as_slice()], false, alloc)?
     }
     if listen.len > 0 and effective_kind(req) != "oneshot" {
         add_systemctl(plan, system, &["enable", "--now", sock_name], false, alloc)?
@@ -434,6 +451,7 @@ fn linux_uninstall(
     if effective_kind(req) != "oneshot" {
         add_systemctl(plan, system, &["disable", "--now", sock_name], true, alloc)?
     }
+    push_list(&mut plan.removes, join_parts(alloc, &[unit_dir, "/", unit_name, ".d/limits.conf"])?)?
     if req.instances {
         defer let drop_dir = systemd_dropin_dir(unit_dir, req.name, req.instance ?? "", alloc)?
         push_list(&mut plan.removes, join_parts(alloc, &[drop_dir.as_slice(), "/listen.conf"])?)?
@@ -500,7 +518,7 @@ fn write_systemd_units(
             return Err(e)
         }
         push_write(plan, tgt_path, tgt_text)?
-        if not is_oneshot {
+        if listen.len > 0 and not is_oneshot {
             let ts_path = join_parts(alloc, &[unit_dir, "/", req.name, "@.socket"])?
             var ts_text = List(u8).init(alloc)
             if render_systemd_template_socket(req.name, desc, &mut ts_text) is Err(e) {
@@ -532,6 +550,22 @@ fn render_systemd_service(
     out: &mut List(u8),
 ) AllocError!void {
     let is_oneshot = kind == "oneshot"
+    render_systemd_unit_section(req, desc, is_oneshot, listen, out)?
+    render_systemd_service_section(req, system, kind, is_oneshot, out)?
+    let boot: []u8 = if system { "multi-user.target" } else { "default.target" }
+    if req.instances {
+        return put_slices(out, &["\n[Install]\nWantedBy=", req.name, ".target ", boot, "\n"])
+    }
+    put_slices(out, &["\n[Install]\nWantedBy=", boot, "\n"])
+}
+
+fn render_systemd_unit_section(
+    req: &Request,
+    desc: []u8,
+    is_oneshot: bool,
+    listen: []u8,
+    out: &mut List(u8),
+) AllocError!void {
     put_slices(out, &[
         "# Written by `",
         req.name,
@@ -539,17 +573,38 @@ fn render_systemd_service(
         desc,
     ])?
     if req.instances { out.extend_from_slice(", instance %i")? }
-    out.extend_from_slice("\nWants=network-online.target\nAfter=network-online.target\n")?
+    put_slices(out, &[
+        "\nDocumentation=man:",
+        req.name,
+        "(1)\nWants=network-online.target\nAfter=network-online.target\n",
+    ])?
+    if not is_oneshot { out.extend_from_slice("StartLimitIntervalSec=60s\nStartLimitBurst=5\n")? }
     if req.instances {
         put_slices(out, &["PartOf=", req.name, ".target\n"])?
-        if not is_oneshot { put_slices(out, &["After=", req.name, "@%i.socket\n"])? }
-    } else if listen.len > 0 and not is_oneshot {
+        if listen.len > 0 and not is_oneshot {
+            put_slices(out, &["After=", req.name, "@%i.socket\n"])?
+        }
+        return Ok()
+    }
+    if listen.len > 0 and not is_oneshot {
         put_slices(out, &["Requires=", req.name, ".socket\nAfter=", req.name, ".socket\n"])?
     }
+    Ok()
+}
+
+fn render_systemd_service_section(
+    req: &Request,
+    system: bool,
+    kind: []u8,
+    is_oneshot: bool,
+    out: &mut List(u8),
+) AllocError!void {
     put_slices(out, &["\n[Service]\nType=", kind, "\nExecStart=", req.exe])?
     if req.instances { out.extend_from_slice(" --instance %i")? }
     out.push(b'\n')?
-    if not is_oneshot { out.extend_from_slice("Restart=on-failure\n")? }
+    if not is_oneshot {
+        out.extend_from_slice("Restart=on-failure\nRestartSec=5s\nTimeoutStopSec=90s\n")?
+    }
     if system {
         let u = req.params.user
         if u == "dynamic" {
@@ -558,23 +613,30 @@ fn render_systemd_service(
             put_slices(out, &["User=", u, "\n"])?
         }
     }
-    if req.instances {
-        put_slices(out, &["StateDirectory=", req.name, "/%i\nLogsDirectory=", req.name, "/%i\n"])?
-    } else {
-        put_slices(out, &["StateDirectory=", req.name, "\n"])?
-    }
+    let dir_suffix: []u8 = if req.instances { "/%i" } else { "" }
+    put_slices(out, &[
+        "StateDirectory=",
+        req.name,
+        dir_suffix,
+        "\nLogsDirectory=",
+        req.name,
+        dir_suffix,
+        "\n",
+    ])?
     let env_dir: []u8 = if system { "/etc/" } else { "%E/" }
     put_slices(out, &["EnvironmentFile=-", env_dir, req.name, "/", req.name, ".env\n"])?
-    if req.instances {
-        put_slices(out, &["EnvironmentFile=-", env_dir, req.name, "/%i.env\n"])?
-    }
-    if req.instances {
-        put_slices(out, &["\n[Install]\nWantedBy=", req.name, ".target\n"])
-    } else if system {
-        out.extend_from_slice("\n[Install]\nWantedBy=multi-user.target\n")
-    } else {
-        out.extend_from_slice("\n[Install]\nWantedBy=default.target\n")
-    }
+    if req.instances { put_slices(out, &["EnvironmentFile=-", env_dir, req.name, "/%i.env\n"])? }
+    if not system { return Ok() }
+    out.extend_from_slice(
+        "NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nProtectClock=yes\nProtectHostname=yes\nRestrictNamespaces=yes\nRestrictRealtime=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\nSystemCallArchitectures=native\nCapabilityBoundingSet=\n",
+    )
+}
+
+fn put_limits_dropin(memory_max: []u8, tasks_max: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("[Service]\n")?
+    if memory_max.len > 0 { put_slices(out, &["MemoryMax=", memory_max, "\n"])? }
+    if tasks_max.len > 0 { put_slices(out, &["TasksMax=", tasks_max, "\n"])? }
+    Ok()
 }
 
 fn render_systemd_target(name: []u8, desc: []u8, system: bool, out: &mut List(u8)) AllocError!void {
@@ -808,8 +870,15 @@ fn render_launchd_plist(
         out.extend_from_slice("</string>\n")?
     }
     out.extend_from_slice(
-        "  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n",
+        "  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n  <key>ThrottleInterval</key>\n  <integer>5</integer>\n  <key>ExitTimeOut</key>\n  <integer>90</integer>\n",
     )?
+    if req.tasks_max.len > 0 {
+        put_slices(out, &[
+            "  <key>SoftResourceLimits</key>\n  <dict>\n    <key>NumberOfProcesses</key>\n    <integer>",
+            req.tasks_max,
+            "</integer>\n  </dict>\n",
+        ])?
+    }
     put_plist_str(out, "WorkingDirectory", &[state_dir])?
     put_plist_str(out, "StandardOutPath", &[log_dir, "/", req.name, ".log"])?
     put_plist_str(out, "StandardErrorPath", &[log_dir, "/", req.name, ".err.log"])?
@@ -1115,8 +1184,44 @@ test "build_plan generates systemd user unit and per-instance socket drop-in" (a
     testing.expect(has(s, "write /home/ada/.config/systemd/user/bell@eu.socket.d/listen.conf"))?
     testing.expect(has(s, "[Socket]\nListenStream=127.0.0.1:8081\n"))?
     testing.expect(has(s, "run systemctl --user daemon-reload"))?
+    testing.expect(has(s, "run systemctl --user enable bell.target"))?
     testing.expect(has(s, "run systemctl --user enable --now bell@eu.socket"))?
     testing.expect(has(s, "run systemctl --user enable --now bell@eu.service"))?
+}
+
+test "build_plan writes limits.conf drop-in and omits empty template socket when listen is empty" (
+    alloc: Allocator,
+) {
+    let req = Request {
+        name: "tuff",
+        description: "Game server",
+        instances: true,
+        exe: "/usr/bin/tuff",
+        action: Action.Install,
+        instance: Some("eu"),
+        scope: Scope.System,
+        uid: 0,
+        home: "/root",
+        xdg_config_home: "",
+        program_data: "",
+        label: "",
+        listen: "",
+        memory_max: "4G",
+        tasks_max: "512",
+        params: default_params(),
+    }
+    defer let plan = build_plan(alloc, Backend.Linux, &req)?
+    defer var out = List(u8).init(alloc)
+    format_plan(&plan, &mut out)?
+    let s = out.as_slice()
+    testing.expect(not has(s, "tuff@.socket"))?
+    testing.expect(not has(s, "After=tuff@%i.socket"))?
+    testing.expect(has(s, "WantedBy=tuff.target multi-user.target"))?
+    testing.expect(has(s, "StartLimitIntervalSec=60s"))?
+    testing.expect(has(s, "RestartSec=5s"))?
+    testing.expect(has(s, "write /etc/systemd/system/tuff@eu.service.d/limits.conf"))?
+    testing.expect(has(s, "[Service]\nMemoryMax=4G\nTasksMax=512\n"))?
+    testing.expect(has(s, "run systemctl enable tuff.target"))?
 }
 
 test "build_plan generates launchd plist and bootstrap/bootout" (alloc: Allocator) {

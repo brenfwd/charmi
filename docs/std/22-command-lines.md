@@ -382,32 +382,35 @@ pub fn main(env: &Env) !void {
 
 ### Running as a service: `std.service` and `[package.service]`
 
-`charmi package` turns a program into a systemd service with one table in `charmi.toml`; every key is optional:
+`charmi package` turns a program into a hardened `Type=notify` service with one table in `charmi.toml`; every key is optional:
 
 ```toml
 [package.service]
-kind = "notify"            # simple (default) | notify (the program calls service.ready) | oneshot
-listen = "127.0.0.1:8737"  # said in the unit; the program's own default decides
+stop_timeout = "90s"       # TimeoutStopSec= (default 90s; ExitTimeOut on macOS launchd)
+watchdog = "30s"           # optional WatchdogSec=; std.service pings WATCHDOG=1 automatically
+listen = "127.0.0.1:8737"  # socket activation (refused with instances = true)
 ```
+
+`http.serve` (and `serve_with`, `serve_with_task`, `serve_with_options`) sends `READY=1` after binding, pings `WATCHDOG=1` when `WatchdogSec=` is set, and sends `STOPPING=1` on `SIGTERM`/`SIGINT` automatically, so an HTTP server needs no `std.service` calls.
+
+Custom servers (TCP/UDP, game servers, RPC daemons) use the linear `std.service.Lifecycle` via `app.service(&env)` (or `service.start(&env)`):
 
 ```charmi
-let server = try http.listen(app.get().listen)
-try store.migrate(&db)
-service.ready(&env)        // std.service: sd_notify READY=1; a no-op outside systemd
+defer var app = cli.parse(Config, &env)
+defer var svc = app.service(&env)?              // SIGTERM/SIGINT handler + automatic WATCHDOG=1
+defer var tcp = svc.listen_tcp(app.get().listen)?  // inherits LISTEN_FDS/launchd socket, else binds
+svc.ready()                                     // READY=1 once all listeners are bound
+while not svc.is_stopping() {                   // or `svc.wait()`, `svc.poll()`, `svc.cancel()`
+    tick(&tcp)?
+}
+svc.extend_stop(Duration.from_secs(30))         // EXTEND_TIMEOUT_USEC during long saves
+save_state()?
+// `defer svc.deinit()` stops the watchdog, sends STOPPING=1 if needed, and restores signal handlers
 ```
 
-`http.serve` (and `serve_with`, `serve_with_task`, `serve_with_options`) call `service.ready(&env)` after binding and
-`service.stopping(&env)` on shutdown automatically, so an HTTP server needs no `std.service` calls for
-`kind = "notify"`.
+Outside systemd (`$NOTIFY_SOCKET` unset: terminals, macOS launchd, Windows), `ready`, `stopping`, `watchdog`, and `extend_stop` are no-ops while `SIGTERM`/`SIGINT` still trigger graceful shutdown (macOS and Windows live service manager runs are verified manually).
 
-A Linux target gets `lib/systemd/system/NAME.service` and an empty `etc/NAME/NAME.env` (0600, a conffile); the .deb
-enables and starts the unit on the first install, restarts it on an upgrade and stops it on removal.  The unit:
-`ExecStart=/usr/bin/NAME`, `Type=` from `kind`, `Restart=on-failure`, `After=`/`Wants=network-online.target`,
-`DynamicUser=yes` (`user = "root"` or a user's name instead), `StateDirectory=NAME` and `WorkingDirectory=/var/lib/NAME`
-(`state = false` drops both: a relative default such as `--db fridgie.db` lands in `/var/lib/NAME`),
-`EnvironmentFile=-/etc/NAME/NAME.env`, `ImportCredential=NAME.*`, and a sandbox (`ProtectSystem=strict`,
-`ProtectHome`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`, ..).  The config file is `/etc/NAME/NAME.toml`,
-where `@cli.app` already looks.  A macOS target gets the launchd agent `share/NAME/NAME.plist` instead.
+A Linux target gets `lib/systemd/system/NAME.service` (`Documentation=man:NAME(1)`, `Type=notify`, `TimeoutStopSec=90s`, `Restart=on-failure`, `DynamicUser=yes`, `StateDirectory=NAME`, `LogsDirectory=NAME`, `WorkingDirectory=/var/lib/NAME`, `EnvironmentFile=-/etc/NAME/NAME.env`, `ImportCredential=NAME.*`, and the default hardening sandbox with per-key opt-outs in `[package.service]`), an empty `etc/NAME/NAME.env` (0600), and the generated defaults file `etc/NAME/FILE.toml` (`cli.default_config(T)`) plus `share/man/man1/NAME.1` and shell completions.  A macOS target gets `share/NAME/NAME.plist` (with `ExitTimeOut`) and Windows gets `share/NAME/NAME-service.cmd`.
 
 **Secrets** go into systemd's credential store, encrypted at rest; one line per secret, then a restart:
 
@@ -435,6 +438,4 @@ sudo systemctl start fridgie
 
 With `DynamicUser=yes`, `/var/lib/fridgie` is a link into `/var/lib/private/`, owned by the service's user.  Secrets that were in the user unit's environment move to the credential store as above.
 
-Not yet (later slices of docs/proposals/app-packager.md): the generated defaults file `etc/NAME/NAME.toml`, the
-`NAME.toml(5)` page, completions of the file's keys, a cross-field `check` method,
-`cli.reload`, `charmi run --env-file`; arrays of tables (`[]Rule`); per-option `[file: key]` notes in `--help`.
+Not yet (later slices of docs/proposals/app-packager.md): the `NAME.toml(5)` page, completions of the file's keys, a cross-field `check` method, `cli.reload`, `charmi run --env-file`; arrays of tables (`[]Rule`); per-option `[file: key]` notes in `--help`.

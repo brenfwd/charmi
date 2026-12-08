@@ -1,0 +1,259 @@
+// servicelint: detects hand-written systemd units, launchd plists and Windows
+// service scripts that `charmi package` generates from `[package.service]`.
+//
+// Shipping hand-written service files defeats the cross-platform packager and
+// skips the default hardening set.  `charmi package` refuses hand-written
+// service files in staged artifacts or `[package.dist] include`, and warns on
+// checked-in ones under standard packaging directories, showing the exact
+// `[package.service]` TOML declaration to use instead.
+
+import build.inputs
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.io
+import std.mem
+import std.testing
+import tools.packagemeta
+import tools.packager
+import tools.packagestage
+import tools.pkgcmd
+
+/// Which hand-written service file format was detected.
+pub const Kind = enum {
+    SystemdUnit,
+    SystemdSocket,
+    SystemdTarget,
+    LaunchdPlist,
+    WindowsScript,
+}
+
+const SCAN_DIRS: [_][]u8 = [
+    ".",
+    "deploy",
+    "packaging",
+    "dist",
+    "systemd",
+    "launchd",
+    "contrib",
+    "service",
+    "services",
+]
+
+/// Classifies `path` (with `content`) as a hand-written service file `charmi package`
+/// would generate; None for unrelated files (such as `Info.plist` or general scripts).
+pub fn classify(path: []u8, content: []u8) ?Kind {
+    if mem.ends_with(path, ".service") {
+        if content.len == 0 or has(content, "[Unit]") or has(content, "[Service]") {
+            return Some(Kind.SystemdUnit)
+        }
+        return None
+    }
+    if mem.ends_with(path, ".socket") {
+        if content.len == 0 or has(content, "[Socket]") or has(content, "[Unit]") {
+            return Some(Kind.SystemdSocket)
+        }
+        return None
+    }
+    if mem.ends_with(path, ".target") {
+        if content.len == 0 or has(content, "[Unit]") { return Some(Kind.SystemdTarget) }
+        return None
+    }
+    if mem.ends_with(path, ".plist") or mem.ends_with(path, ".plist.in") {
+        if has(content, "<key>ProgramArguments</key>") or
+            has(content, "<key>KeepAlive</key>") or
+            mem.ends_with(path, "@.plist.in") {
+            return Some(Kind.LaunchdPlist)
+        }
+        return None
+    }
+    if mem.ends_with(path, "-service.cmd") or
+        mem.ends_with(path, "-service.bat") or
+        mem.ends_with(path, "-service.ps1") or
+        mem.ends_with(path, "_service.cmd") {
+        return Some(Kind.WindowsScript)
+    }
+    if (mem.ends_with(path, ".cmd") or mem.ends_with(path, ".bat")) and
+        (has(content, "sc.exe create") or has(content, "sc create")) {
+        return Some(Kind.WindowsScript)
+    }
+    None
+}
+
+/// Human-readable label for a detected service file kind.
+pub fn kind_label(k: Kind) []u8 {
+    match k {
+        Kind.SystemdUnit => "systemd unit",
+        Kind.SystemdSocket => "systemd socket unit",
+        Kind.SystemdTarget => "systemd target unit",
+        Kind.LaunchdPlist => "launchd plist",
+        Kind.WindowsScript => "Windows service script",
+    }
+}
+
+/// Formats a refusal/warning message and tailored `[package.service]` TOML help for `path`.
+pub fn format_diagnostic(
+    kind: Kind,
+    path: []u8,
+    content: []u8,
+    msg: &mut List(u8),
+    help: &mut List(u8),
+) Abort!void {
+    msg.extend_from_slice("hand-written ")?
+    msg.extend_from_slice(kind_label(kind))?
+    msg.extend_from_slice(" `")?
+    msg.extend_from_slice(path)?
+    msg.extend_from_slice("` duplicates what `charmi package` generates")?
+
+    help.extend_from_slice("remove `")?
+    help.extend_from_slice(path)?
+    help.extend_from_slice("` and declare the service in charmi.toml:\n  [package.service]")?
+    let is_inst = has(path, "@.") or has(content, "--instance") or has(content, "INSTANCE")
+    if is_inst { help.extend_from_slice("\n  instances = true")? }
+    if unit_field(content, "Type=") is Some(t) {
+        if mem.eql(t, "simple") or mem.eql(t, "oneshot") {
+            help.extend_from_slice("\n  kind = \"")?
+            help.extend_from_slice(t)?
+            help.push(b'"')?
+        }
+    }
+    if not is_inst {
+        if unit_field(content, "ListenStream=") is Some(l) {
+            help.extend_from_slice("\n  listen = \"")?
+            help.extend_from_slice(l)?
+            help.push(b'"')?
+        }
+    }
+    if unit_field(content, "TimeoutStopSec=") is Some(ts) {
+        help.extend_from_slice("\n  stop_timeout = \"")?
+        help.extend_from_slice(ts)?
+        help.push(b'"')?
+    }
+    if unit_field(content, "WatchdogSec=") is Some(wd) {
+        help.extend_from_slice("\n  watchdog = \"")?
+        help.extend_from_slice(wd)?
+        help.push(b'"')?
+    }
+    if unit_field(content, "User=") is Some(u) {
+        help.extend_from_slice("\n  user = \"")?
+        help.extend_from_slice(u)?
+        help.push(b'"')?
+    }
+    help.extend_from_slice(
+        "\n`charmi package` generates hardened systemd units, launchd plists and Windows service scripts automatically",
+    )?
+    Ok()
+}
+
+/// Checks one `[package.dist] include` file; refuses (non-zero status) if it is a hand-written service file.
+pub fn check_included_file(env: &Env, path: []u8, content: []u8) Abort!u8 {
+    let kind = classify(path, content) ?? return Ok(0)
+    defer var msg = List(u8).init(env.allocator())
+    defer var help = List(u8).init(env.allocator())
+    format_diagnostic(kind, path, content, &mut msg, &mut help)?
+    Ok(pkgcmd.refuse(env, msg.as_slice(), help.as_slice()))
+}
+
+/// Checks staged build artifacts (before `stage_services` runs); refuses any hand-written service file.
+pub fn check_staged_artifacts(env: &Env, st: &packager.Staging) Abort!u8 {
+    for it in st.items.iter() {
+        if it.is_symlink { continue }
+        let path = st.path_of(it)
+        let data = st.data_of(it)
+        let st_code = check_included_file(env, path, data)?
+        if st_code != 0 { return Ok(st_code) }
+    }
+    Ok(0)
+}
+
+/// Scans standard packaging directories under the package root and warns on stderr if checked-in
+/// hand-written service files are present.
+pub fn warn_workspace_files(env: &Env) Abort!void {
+    let alloc = env.allocator()
+    for dir in SCAN_DIRS {
+        defer var names = List(u8).init(alloc)
+        if not inputs.names_now(env, dir, &mut names) { continue }
+        defer var entries = List([]u8).init(alloc)
+        packagemeta.split_nul(names.as_slice(), &mut entries)?
+        for name in entries.iter() {
+            defer var rel = List(u8).init(alloc)
+            if mem.eql(dir, ".") {
+                rel.extend_from_slice(*name)?
+            } else {
+                packagestage.join(&mut rel, dir, "/", *name)?
+            }
+            if inputs.isdir_now(env, rel.as_slice()) { continue }
+            defer let data = packagestage.read_bytes(env, rel.as_slice()) ?? continue
+            if classify(rel.as_slice(), data.as_slice()) is Some(kind) {
+                defer var msg = List(u8).init(alloc)
+                defer var help = List(u8).init(alloc)
+                format_diagnostic(kind, rel.as_slice(), data.as_slice(), &mut msg, &mut help)?
+                io.println(&mut env.stderr(), "warning: {}", msg.as_slice())
+                io.println(&mut env.stderr(), "  = help: {}", help.as_slice())
+            }
+        }
+    }
+    Ok()
+}
+
+fn has(haystack: []u8, needle: []u8) bool {
+    mem.index_of_slice(u8, haystack, needle).is_some()
+}
+
+fn unit_field(text: []u8, prefix: []u8) ?[]u8 {
+    var pos: usize = 0
+    while pos < text.len {
+        let end = match mem.index_of(u8, text.slice(pos, text.len) ?? "", b'\n') {
+            Some(off) => pos +% off,
+            None => text.len,
+        }
+        let line = text.slice(pos, end) ?? ""
+        if mem.starts_with(line, prefix) {
+            return Some(line.slice(prefix.len, line.len) ?? "")
+        }
+        pos = end +% 1
+    }
+    None
+}
+
+test "classify recognizes systemd, launchd and Windows service files and ignores unrelated ones" {
+    testing.expect(classify("deploy/tuff@.service", "[Unit]\n[Service]\n") is Some(.SystemdUnit))?
+    testing.expect(
+        classify("deploy/tuff@.socket", "[Socket]\nListenStream=25565\n") is Some(.SystemdSocket),
+    )?
+    testing.expect(
+        classify("deploy/tuff.target", "[Unit]\nDescription=all\n") is Some(.SystemdTarget),
+    )?
+    testing.expect(
+        classify(
+            "packaging/tuff.plist",
+            "<plist><dict><key>ProgramArguments</key></dict></plist>",
+        ) is Some(.LaunchdPlist),
+    )?
+    testing.expect(
+        classify(
+            "packaging/Info.plist",
+            "<plist><dict><key>CFBundleName</key></dict></plist>",
+        ).is_none(),
+    )?
+    testing.expect(classify("scripts/tuff-service.cmd", "@echo off\n") is Some(.WindowsScript))?
+    testing.expect(
+        classify("scripts/install.cmd", "sc.exe create tuff binPath= x") is Some(.WindowsScript),
+    )?
+    testing.expect(classify("scripts/build.cmd", "@echo off\necho hi\n").is_none())?
+}
+
+test "format_diagnostic tailors [package.service] help from the hand-written unit" (
+    alloc: mem.Allocator,
+) {
+    let unit =
+        "[Unit]\nDescription=Tuff\n[Service]\nExecStart=/usr/bin/tuff --instance %i\nTimeoutStopSec=120s\nWatchdogSec=30s\n"
+    defer var msg = List(u8).init(alloc)
+    defer var help = List(u8).init(alloc)
+    format_diagnostic(Kind.SystemdUnit, "deploy/tuff@.service", unit, &mut msg, &mut help)?
+    testing.expect(has(msg.as_slice(), "hand-written systemd unit `deploy/tuff@.service`"))?
+    testing.expect(has(help.as_slice(), "[package.service]"))?
+    testing.expect(has(help.as_slice(), "instances = true"))?
+    testing.expect(has(help.as_slice(), "stop_timeout = \"120s\""))?
+    testing.expect(has(help.as_slice(), "watchdog = \"30s\""))?
+}

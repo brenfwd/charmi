@@ -550,7 +550,7 @@ class ServiceTest(PackageCase):
             if SOCKET in units:  # verify loads the units a service requires
                 with open(os.path.join(self.tmp, "greet.socket"), "w") as f:
                     f.write(units[SOCKET])
-            r = subprocess.run(["systemd-analyze", "verify", path], capture_output=True, text=True, timeout=TIMEOUT)
+            r = subprocess.run(["systemd-analyze", "verify", "--man=no", path], capture_output=True, text=True, timeout=TIMEOUT)
             problems = [line for line in r.stderr.splitlines() if "greet.service" in line]
             self.assertEqual((r.returncode, problems), (0, []), r.stderr)
 
@@ -559,7 +559,7 @@ class ServiceTest(PackageCase):
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
         self.assertIn("unknown `[package.service] kind`: forking", r.stderr)
-        self.assertIn("help: write `kind = \"simple\"`", r.stderr)
+        self.assertIn("help: write `kind = \"notify\"`", r.stderr)
 
     def test_a_macos_target_gets_a_launchd_plist(self) -> None:
         root = self.project("mac", MANIFEST + "[package.service]\n")
@@ -604,7 +604,8 @@ class ServiceTest(PackageCase):
         self.assertIn(f"{TOP}/lib/systemd/system/greet@.socket", names)
         for line in ("ExecStart=/usr/bin/greet --instance %i", "PartOf=greet.target",
                      "After=greet@%i.socket", "StateDirectory=greet/%i",
-                     "LogsDirectory=greet/%i", "EnvironmentFile=-/etc/greet/%i.env", "WantedBy=greet.target"):
+                     "LogsDirectory=greet/%i", "EnvironmentFile=-/etc/greet/%i.env",
+                     "WantedBy=greet.target multi-user.target"):
             self.assertIn(line + "\n", template)
         self.assertIn("WantedBy=multi-user.target\n", target)
         self.assertIn("Service=greet@%i.service\n", tsock)
