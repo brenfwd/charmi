@@ -194,6 +194,94 @@ pub fn generate(comptime input: gen.GenInput) void {
         self.assertEqual(self.counters().get("gen_runs"), 2)
 
 
+class TrackedReadTests(GenerateTest):
+    """`input.read` of a file `inputs` does not match: read on demand and recorded as an input of the run."""
+
+    NO_INPUTS = TOML.replace('inputs = ["data/*.csv"]\n', "")
+
+    def test_an_undeclared_read_works_and_its_edit_reruns(self) -> None:
+        pkg = self.app(toml=self.NO_INPUTS)
+        self.assertEqual(self.run_ok(pkg), "alpha\n")
+        self.assertEqual(self.counters().get("gen_runs"), 1)
+        self.write("app/data/names.csv", "beta")
+        self.assertEqual(self.run_ok(pkg), "beta\n")
+        self.assertEqual(self.counters().get("gen_runs"), 1)
+
+    def test_an_edit_to_a_file_it_did_not_read_runs_nothing(self) -> None:
+        pkg = self.app(toml=self.NO_INPUTS)
+        self.write("app/data/other.csv", "one")
+        self.run_ok(pkg)
+        self.counters()
+        self.write("app/data/other.csv", "two")
+        self.assertEqual(self.run_ok(pkg), "alpha\n")
+        self.assertIsNone(self.counters().get("gen_runs"))
+
+    def test_a_missing_file(self) -> None:
+        pkg = self.app(toml=self.NO_INPUTS, generator=GENERATOR.replace('"data/names.csv"', '"data/typo.csv"'))
+        err = self.check_fails(pkg)
+        self.assertIn("error[K0203]: generator `tables` failed: ", err)
+        self.assertIn("generator read `data/typo.csv`, which does not exist", err)
+
+
+# A loot-table-shaped generator (Tuff's `loot_table` decodes 1201 such files): every file of `inputs` decoded with
+# `json.parse` (comptime-native), summing a field.
+JSON_GENERATOR = """import std.build.gen
+import std.heap
+import std.json
+import std.meta.text
+
+pub fn generate(comptime input: gen.GenInput) void {
+    comptime {
+        var total: i64 = 0
+        for f in input.files {
+            defer let doc = json.parse(heap.page(), f.data).ok() ?? return gen.fail(f.name)
+            let root = doc.root()
+            let rolls = (root.get("rolls") ?? return gen.fail(f.name)).as_i64() ?? 0
+            let entries = root.get("entries") ?? return gen.fail(f.name)
+            for i in 0..entries.len() {
+                let e = entries.at(i) ?? return gen.fail(f.name)
+                total += ((e.get("weight") ?? return gen.fail(f.name)).as_i64() ?? 0) * rolls
+            }
+        }
+        gen.write("tables.charmi", text.fmt("pub const NAMES: []u8 = \\"{}\\"\\n", total))
+    }
+}
+"""
+
+
+def loot_json(i: int) -> str:
+    entries = ",".join(
+        '{"name": "minecraft:item_%d_%d", "weight": %d, "tags": ["a%d", "b%d", "c%d"]}' % (i, k, k + 1, k, k, k)
+        for k in range(20))
+    return '{"pool": "minecraft:blocks/b%d", "rolls": 2, "entries": [%s]}' % (i, entries)
+
+
+class MemoryBudgetTests(GenerateTest):
+    """The comptime json pipeline stays within a memory budget: peak RSS of the compile, a count, not a time."""
+
+    FILES = 400
+    BUDGET_KB = 1_500_000  # Tuff's 1201-file loot generator took 8.3 GB on the 2026-11-28 compiler.
+
+    def test_many_json_files_decode_within_budget(self) -> None:
+        toml = TOML.replace('"data/*.csv"', '"data/loot/*.json"')
+        pkg = self.app(toml=toml, generator=JSON_GENERATOR)
+        expect = 0
+        for i in range(self.FILES):
+            self.write("app/data/loot/t%04d.json" % i, loot_json(i))
+            expect += sum(k + 1 for k in range(20)) * 2
+        probe = ("import resource, subprocess, sys; "
+                 "r = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True, text=True); "
+                 "sys.stderr.write(r.stdout + r.stderr); "
+                 "print(r.returncode, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)")
+        env = dict(os.environ, HOME=self.home, XDG_CACHE_HOME=os.path.join(self.home, ".cache"))
+        r = subprocess.run([sys.executable, "-c", probe, *_compiler.command(), "run"], cwd=pkg, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        code, peak_kb = (int(x) for x in r.stdout.split()[-2:])
+        self.assertEqual(code, 0, r.stderr)
+        self.assertIn("%d\n" % expect, r.stderr)
+        self.assertLess(peak_kb, self.BUDGET_KB, "peak RSS of the compile")
+
+
 class SandboxTests(GenerateTest):
     def test_a_read_outside_the_inputs(self) -> None:
         pkg = self.app(generator=GENERATOR.replace(LET, '        let other = @embed_file("../../data/other.txt")\n' + LET))
@@ -204,6 +292,14 @@ class SandboxTests(GenerateTest):
         self.assertIn("--> src/tools/tables.charmi:", err)
         self.assertNotIn("/work/app/", err)
         self.assertIn("= help: add it to `inputs` of the generator's `[[build.generate]]` in charmi.toml", err)
+
+    def test_input_read_outside_the_package(self) -> None:
+        pkg = self.app(generator=GENERATOR.replace('"data/names.csv"', '"../outside.txt"'))
+        self.write("outside.txt", "secret")
+        err = self.check_fails(pkg)
+        self.assertIn("error[K0203]: generator `tables` failed: ", err)
+        self.assertIn("../outside.txt", err)
+        self.assertNotIn("secret", err)
 
     def test_a_read_outside_the_package(self) -> None:
         pkg = self.app(generator=GENERATOR.replace(LET, '        let other = @embed_file("/etc/passwd")\n' + LET))
@@ -273,11 +369,11 @@ class ErrorTests(GenerateTest):
         self.assertIn("error[K0203]: generator `tables` failed: the table is empty", err)
         self.assertIn("= help: fix the generator or its inputs", err)
 
-    def test_read_typo_lists_declared_inputs(self) -> None:
+    def test_read_typo_names_the_file_at_the_call(self) -> None:
         pkg = self.app(generator=GENERATOR.replace('"data/names.csv"', '"data/typo.csv"'))
         err = self.check_fails(pkg)
-        self.assertIn("data/typo.csv", err)
-        self.assertIn("data/names.csv", err)
+        self.assertIn("generator read `data/typo.csv`, which does not exist", err)
+        self.assertIn("in the instance `tools.tables.generate(", err)
 
     def test_no_output(self) -> None:
         pkg = self.app(generator="import std.build.gen\n\npub fn generate(comptime input: gen.GenInput) void {\n    comptime { }\n}\n")

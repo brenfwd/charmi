@@ -676,6 +676,69 @@ variables decide whether it runs again.  Undeclared dependencies (a global tool 
 `env`.  A step is stopped after
 30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
 
+## The comptime data pipeline: generators, fetched inputs, large data
+
+A `[[build.generate]]` generator turns data files into Charmi modules at build time, in the comptime evaluator.
+Tuff (a Minecraft server) has 14 of them over the vanilla server's data; this section is the plan for what they
+still work around, with Tuff's generators as the before/after.  Each part says **landed** or **planned**.
+
+**Reads are tracked, not listed (landed).**  `input.read("data/x.json")` reads any file of the package (below
+`charmi.toml`'s directory, never outside it), and every file a run reads is recorded with its hash in the cache
+entry, as every `.charmi` file it imports is: an edit to one runs the generator again, an edit to anything else
+does not.  `inputs` is needed only for the files a generator enumerates (`for f in input.files`, globs such as
+`tags/**/*.json`).
+
+Before (Tuff's charmi.toml, `tool_table`; 14 entries, about 170 lines, most listing a helper module too):
+
+```toml
+[[build.generate]]
+name = "tool_table"
+module = "tuff.gen.tools"
+inputs = [
+    "src/tuff/registry/data/vanilla/tools.json",
+    "src/tuff/registry/data/vanilla/tags/block/**/*.json",
+    "src/tuff/registry/data/vanilla/ids/block.txt",
+    "src/tuff/registry/data/vanilla/ids/item.txt",
+    "src/tuff/gen/table.charmi",
+]
+```
+
+After: the files it reads by name and the helper module drop out; the enumerated glob stays.
+
+```toml
+[[build.generate]]
+name = "tool_table"
+module = "tuff.gen.tools"
+inputs = ["src/tuff/registry/data/vanilla/tags/block/**/*.json"]
+```
+
+(A generator's `.charmi` imports never needed listing: the key has always covered the package's `.charmi` files.)
+
+**Fetched inputs: `[[build.fetch]]` (planned).**  Tuff downloads the 62 MB vanilla server jar with Java
+(`tools/regen-vanilla.sh`).  The plan:
+
+```toml
+[[build.fetch]]
+name = "vanilla"
+url = "https://piston-data.mojang.com/v1/objects/<sha1>/server.jar"
+sha256 = "..."
+```
+
+- Every compiling command downloads it once into the content-addressed cache
+  (`$XDG_CACHE_HOME/charmi/fetch/<sha256>`), checks the hash, and never uses the network for it again; a mismatch
+  is an error naming both hashes.  `--offline` and the language server never download: a missing entry is an
+  error naming the command that fetches it.
+- A generator reads it with `input.fetched("vanilla")`; `@embed_file(fetch = "vanilla")` embeds it.  The hash is
+  the key, so a cached build is deterministic and offline.
+- Downloads go through `curl`, as the remote build cache's do (`https` only, a size cap).
+
+**Large embeds (landed).**  `@embed_file` has no size cap (the bytes are streamed into the pool once and indexing
+does not copy them), so a generator can read the jar itself instead of a staged subset.
+
+**Comptime json and zip memory (landed in part).**  The evaluator has a 4 GiB memory cap (C0002), native
+`json.parse`, native inflate and native zip central-directory helpers.  Tuff's loot generator (1201 json files)
+peaked at 8.3 GB on the 2026-11-28 compiler.
+
 ## `charmi.lock` and the toolchain
 
 `web = "toolchain"` means "follow the toolchain's copy".  Every first-party package under `pkg/` (`image`, `linalg`,
