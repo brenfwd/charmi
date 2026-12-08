@@ -1,0 +1,335 @@
+// std.wire `@wire.tagged_by` from `@wire.bits` fields and dotted `"header.kind"` nested headers:
+// direct bit fields (end and start of byte, 16-bit run, signed, bool, plain enum), nested header
+// structs composing with `@wire.present_if`, multiple tags in one header, `@wire.otherwise`
+// round-trip / collision / out-of-bit-range, and `UnknownId`.
+// expect-output:
+// direct: byte=15 flags=5 kind=1 lit=7
+// direct_root: byte=28 flags=10 kind=0
+// first_slot: byte=83 kind=2 tail=3 arg=42
+// wide_run: bytes=15,55 hi=1 kind=5 lo=55 lit=9
+// nested: byte=0d kind=1 redir=42 lit=9
+// two_tags: byte=69 a=1 b=2
+// enum_tag: byte=12 kind=2 val=99
+// bool_tag: byte=81 flag=true val=55
+// signed_tag: byte=c3 kind=-1 val=11
+// otherwise_ok: byte=17 kind=3 len=2
+// otherwise_dup: Invalid
+// otherwise_oor: OutOfRange
+// unknown: UnknownId
+import std.env.Env
+import std.wire
+import std.wire.*
+
+const P = Protocol {
+    endian: .Big,
+    varint: VarKind.LEB_LENIENT,
+    bools: .Strict,
+    prefix: .Varint,
+    max_len: 32767,
+}
+
+const Body = enum {
+    @wire.when(0) Root,
+    @wire.when(1) Literal(u8),
+    @wire.when(2) Arg(u16),
+}
+
+// Repro shape: 6-bit flags + 2-bit kind tagging body.
+const Node = struct {
+    @wire.bits(6) pub flags: u8,
+    @wire.bits(2) pub kind: u8 = 0,
+    @wire.tagged_by("kind") pub body: Body,
+}
+
+// Tag at offset 0 (first bit field in the run).
+const TagFirst = struct {
+    @wire.bits(2) pub kind: u8 = 0,
+    @wire.bits(6) pub tail: u8,
+    @wire.tagged_by("kind") pub body: Body,
+}
+
+// 16-bit run with a 3-bit tag in the middle.
+const WideBody = enum {
+    @wire.when(5) Five(u8),
+    @wire.when(7) Seven,
+}
+
+const WideNode = struct {
+    @wire.bits(5) pub hi: u8,
+    @wire.bits(3) pub kind: u8 = 0,
+    @wire.bits(8) pub lo: u8,
+    @wire.tagged_by("kind") pub body: WideBody,
+}
+
+// Nested header struct composing `@wire.present_if` and `@wire.tagged_by`.
+const NodeFlags = struct {
+    @wire.bits(4) pub extra: u8 = 0,
+    @wire.bits(1) pub has_redirect: bool = false,
+    @wire.bits(1) pub executable: bool = false,
+    @wire.bits(2) pub kind: u8 = 0,
+}
+
+const CommandNode = struct {
+    pub flags: NodeFlags,
+    @wire.present_if("flags.has_redirect") pub redirect: ?u16,
+    @wire.tagged_by("flags.kind") pub body: Body,
+}
+
+// Two tagged fields sharing one nested header struct via distinct bit fields.
+const DualHeader = struct {
+    @wire.bits(2) pub a_kind: u8 = 0,
+    @wire.bits(2) pub b_kind: u8 = 0,
+    @wire.bits(4) pub version: u8,
+}
+
+const DualBody = enum {
+    @wire.when(1) One(u8),
+    @wire.when(2) Two(u8),
+}
+
+const DualPacket = struct {
+    pub hdr: DualHeader,
+    @wire.tagged_by("hdr.a_kind") pub a: DualBody,
+    @wire.tagged_by("hdr.b_kind") pub b: DualBody,
+}
+
+// Plain enum tag in a bit field.
+const KindEnum = enum(u8) {
+    Root = 0,
+    Lit = 1,
+    Arg = 2,
+}
+
+const EnumTagged = struct {
+    @wire.bits(6) pub flags: u8,
+    @wire.bits(2) pub kind: KindEnum = .Root,
+    @wire.tagged_by("kind") pub body: Body,
+}
+
+// 1-bit bool tag.
+const BoolBody = enum {
+    @wire.when(0) Empty,
+    @wire.when(1) Byte(u8),
+}
+
+const BoolTagged = struct {
+    @wire.bits(1) pub is_byte: bool = false,
+    @wire.bits(7) pub rest: u8,
+    @wire.tagged_by("is_byte") pub body: BoolBody,
+}
+
+// Signed 2-bit tag (-2..1).
+const SignedBody = enum {
+    @wire.when(-1) Neg(u8),
+    @wire.when(1) Pos(u8),
+}
+
+const SignedTagged = struct {
+    @wire.bits(2) pub kind: i8 = 0,
+    @wire.bits(6) pub rest: u8,
+    @wire.tagged_by("kind") pub body: SignedBody,
+}
+
+// `@wire.otherwise` on a 2-bit tag.
+const OpenBody = enum {
+    @wire.when(0) Root,
+    @wire.when(1) Lit(u8),
+    @wire.otherwise Unknown([]u8),
+}
+
+const OpenNode = struct {
+    @wire.bits(6) pub flags: u8,
+    @wire.bits(2) pub kind: u8 = 0,
+    @wire.tagged_by("kind") pub body: OpenBody,
+}
+
+fn byte_at(s: []u8, i: usize) u8 { *(s.get(i) ?? &0u8) }
+
+fn body_val(b: Body) u16 {
+    match b {
+        .Root => 0,
+        .Literal(v) => v as u16,
+        .Arg(v) => v,
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = Out.init(env.allocator())
+    defer out.deinit()
+
+    // Direct bit field (kind at end of byte; stale kind=0 overridden to 1).
+    wire.encode(P, Node, &Node { flags: 5, kind: 0, body: Body.Literal(7) }, &mut out)?
+    let d = wire.decode(P, Node, out.as_slice())?
+    env.println(
+        "direct: byte={:02x} flags={} kind={} lit={}",
+        byte_at(out.as_slice(), 0),
+        d.flags,
+        d.kind,
+        body_val(d.body),
+    )
+
+    // Direct unit variant (stale kind=2 overridden to 0).
+    out.clear()
+    wire.encode(P, Node, &Node { flags: 10, kind: 2, body: Body.Root }, &mut out)?
+    let d0 = wire.decode(P, Node, out.as_slice())?
+    env.println(
+        "direct_root: byte={:02x} flags={} kind={}",
+        byte_at(out.as_slice(), 0),
+        d0.flags,
+        d0.kind,
+    )
+
+    // Tag at offset 0.
+    out.clear()
+    wire.encode(P, TagFirst, &TagFirst { kind: 0, tail: 3, body: Body.Arg(42) }, &mut out)?
+    let df = wire.decode(P, TagFirst, out.as_slice())?
+    env.println(
+        "first_slot: byte={:02x} kind={} tail={} arg={}",
+        byte_at(out.as_slice(), 0),
+        df.kind,
+        df.tail,
+        body_val(df.body),
+    )
+
+    // 16-bit run.
+    out.clear()
+    wire.encode(
+        P,
+        WideNode,
+        &WideNode { hi: 2, kind: 0, lo: 0x55, body: WideBody.Five(9) },
+        &mut out,
+    )?
+    let dw = wire.decode(P, WideNode, out.as_slice())?
+    let wv: u8 = match dw.body { .Five(v) => v, .Seven => 0 }
+    env.println(
+        "wide_run: bytes={:02x},{:02x} hi={} kind={} lo={:02x} lit={}",
+        byte_at(out.as_slice(), 0),
+        byte_at(out.as_slice(), 1),
+        dw.hi -% 1,
+        dw.kind,
+        dw.lo,
+        wv,
+    )
+
+    // Nested header struct + present_if.
+    out.clear()
+    wire.encode(
+        P,
+        CommandNode,
+        &CommandNode {
+            flags: NodeFlags { extra: 0, has_redirect: true, executable: true, kind: 0 },
+            redirect: Some(42),
+            body: Body.Literal(9),
+        },
+        &mut out,
+    )?
+    let cn = wire.decode(P, CommandNode, out.as_slice())?
+    env.println(
+        "nested: byte={:02x} kind={} redir={} lit={}",
+        byte_at(out.as_slice(), 0),
+        cn.flags.kind,
+        cn.redirect ?? 0,
+        body_val(cn.body),
+    )
+
+    // Two distinct tags in one nested header struct.
+    out.clear()
+    wire.encode(
+        P,
+        DualPacket,
+        &DualPacket {
+            hdr: DualHeader { a_kind: 0, b_kind: 0, version: 9 },
+            a: DualBody.One(10),
+            b: DualBody.Two(20),
+        },
+        &mut out,
+    )?
+    let dp = wire.decode(P, DualPacket, out.as_slice())?
+    env.println(
+        "two_tags: byte={:02x} a={} b={}",
+        byte_at(out.as_slice(), 0),
+        dp.hdr.a_kind,
+        dp.hdr.b_kind,
+    )
+
+    // Plain enum bit-field tag.
+    out.clear()
+    wire.encode(P, EnumTagged, &EnumTagged { flags: 4, kind: .Root, body: Body.Arg(99) }, &mut out)?
+    let de = wire.decode(P, EnumTagged, out.as_slice())?
+    env.println(
+        "enum_tag: byte={:02x} kind={} val={}",
+        byte_at(out.as_slice(), 0),
+        de.kind as u8,
+        body_val(de.body),
+    )
+
+    // 1-bit bool tag.
+    out.clear()
+    wire.encode(
+        P,
+        BoolTagged,
+        &BoolTagged { is_byte: false, rest: 1, body: BoolBody.Byte(55) },
+        &mut out,
+    )?
+    let db = wire.decode(P, BoolTagged, out.as_slice())?
+    let bv: u8 = match db.body { .Empty => 0, .Byte(v) => v }
+    env.println("bool_tag: byte={:02x} flag={} val={}", byte_at(out.as_slice(), 0), db.is_byte, bv)
+
+    // Signed 2-bit tag (-1 -> 0b11, rest = 3 -> 0xc3).
+    out.clear()
+    wire.encode(
+        P,
+        SignedTagged,
+        &SignedTagged { kind: 0, rest: 3, body: SignedBody.Neg(11) },
+        &mut out,
+    )?
+    let ds = wire.decode(P, SignedTagged, out.as_slice())?
+    let sv: u8 = match ds.body { .Neg(v) => v, .Pos(v) => v }
+    env.println("signed_tag: byte={:02x} kind={} val={}", byte_at(out.as_slice(), 0), ds.kind, sv)
+
+    // `@wire.otherwise` keeps unknown tag 3, re-encodes byte-exact.
+    out.clear()
+    let raw_open: [3]u8 = [0x17, 0xaa, 0xbb]
+    let d_open = wire.decode(P, OpenNode, &raw_open)?
+    wire.encode(P, OpenNode, &d_open, &mut out)?
+    let olen: usize = match d_open.body { .Unknown(bs) => bs.len, _ => 0 }
+    env.println(
+        "otherwise_ok: byte={:02x} kind={} len={}",
+        byte_at(out.as_slice(), 0),
+        d_open.kind,
+        olen,
+    )
+
+    // `@wire.otherwise` with tag 1 (collides with Lit) -> Invalid.
+    out.clear()
+    match wire.encode(
+        P,
+        OpenNode,
+        &OpenNode { flags: 0, kind: 1, body: OpenBody.Unknown(&[1u8]) },
+        &mut out,
+    ) {
+        Ok(_) => env.println("otherwise_dup: ok"),
+        Err(e) => env.println("otherwise_dup: {}", e.name()),
+    }
+
+    // `@wire.otherwise` with tag 5 (out of 2-bit range) -> OutOfRange.
+    out.clear()
+    match wire.encode(
+        P,
+        OpenNode,
+        &OpenNode { flags: 0, kind: 5, body: OpenBody.Unknown(&[1u8]) },
+        &mut out,
+    ) {
+        Ok(_) => env.println("otherwise_oor: ok"),
+        Err(e) => env.println("otherwise_oor: {}", e.name()),
+    }
+
+    // Unknown tag 3 without `@wire.otherwise` -> UnknownId.
+    let bad: [1]u8 = [0x03]
+    match wire.decode(P, Node, &bad) {
+        Ok(_) => env.println("unknown: ok"),
+        Err(e) => env.println("unknown: {}", e.name()),
+    }
+    Ok()
+}

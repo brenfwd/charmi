@@ -64,7 +64,7 @@ annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`
 | `[]u8` | `.Bytes, max = N, prefix = ..` | a length prefix, then at most `N` bytes |
 | `[]u8` | `.Rest` (last field only), `max = N` optional | every remaining byte of the message (at most `N`: `TooLong`) |
 | `[]u8` | `.CStr, max = N` | at most `N` bytes, then a NUL (C strings: Postgres, SOCKS); a NUL inside is `Invalid` on encode |
-| an enum with payloads, `@wire.tagged_by("kind")` | variants: `@wire.when(n)`, `@wire.otherwise` | the variant whose tag the earlier integer `kind` holds (below) |
+| an enum with payloads, `@wire.tagged_by("kind")` or `"header.kind"` | variants: `@wire.when(n)`, `@wire.otherwise` | the variant whose tag the earlier field (or bit field / nested header field) holds (below) |
 | any of the above with `@wire.sized_by("len", plus = N)` | as the type takes | exactly the earlier fixed-width `len` minus `N` bytes (a `[]u8`: all of them) |
 | `wire.Seq` (decode) / `[]T` (encode) with `@wire.counted_by("n")` | `.List, item = ..` optional | the earlier integer `n` items, no prefix |
 | a struct | none | its fields in order (paths `Outer.inner.x`) |
@@ -160,9 +160,29 @@ A variant's tag is `@wire.when(n)` or its payload struct's `@wire.packet(id)`; a
 the variant, and a plain `[]u8` payload takes the rest of the field's bytes.  An unknown tag is `UnknownId` ("`Startup.req`:
 unknown tag 122 (at byte 8)") unless one `[]u8` variant is `@wire.otherwise`, which keeps it (encode writes the struct's
 tag for it).  A sized field must fill its size exactly (`TrailingBytes`); a size under `plus` is `TooShort`; a derived
-size or count that does not fit its source is `OutOfRange`.  Compile errors at the field, each with its fix: a source
-that is missing, later, not an integer, a bit field, or (for `sized_by`, patched in place) a varint; a variant without a
-tag; an `@wire.otherwise` that is not `[]u8`.  A `counted_by` count is still capped by the `Seq`'s `max` (`TooLong`).
+size or count that does not fit its source is `OutOfRange`.  `@wire.tagged_by` also accepts a `@wire.bits` field (`@wire.tagged_by("kind")`), a `bool` or plain-enum tag, or a
+dotted `"header.kind"` field inside an earlier free struct (matching `@wire.present_if`): encode derives the tag into
+its bit slot (or a copy of the nested header) and checks every `@wire.when(n)` fits the bit width at compile time
+(e.g. a Minecraft command node packing its 2-bit kind alongside flags in one byte, tests/run/wire_tagged_bits.charmi):
+
+```
+pub const NodeFlags = struct {
+    @wire.bits(4) pub extra: u8 = 0,
+    @wire.bits(1) pub has_redirect: bool = false,
+    @wire.bits(1) pub executable: bool = false,
+    @wire.bits(2) pub kind: u8 = 0,
+}
+pub const CommandNode = struct {
+    pub flags: NodeFlags,
+    @wire.present_if("flags.has_redirect") pub redirect: ?u16,
+    @wire.tagged_by("flags.kind") pub body: Body,
+}
+```
+
+Compile errors at the field, each with its fix: a source
+that is missing, later, the wrong type, a `@wire.bits` field under `sized_by` / `counted_by`, or (for `sized_by`,
+patched in place) a varint; a `@wire.when(n)` outside its source's type or bit width; a variant without a tag; an
+`@wire.otherwise` that is not `[]u8`.  A `counted_by` count is still capped by the `Seq`'s `max` (`TooLong`).
 tests/run/wire_tagged.charmi decodes captured Postgres and DNS EDNS(0) bytes and re-encodes them byte-exact.
 
 **Varints**.  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
