@@ -3,12 +3,20 @@
 //     const BLOCKS: []Block = json.decode_const([]Block, @embed_file("blocks.json"))
 //
 // `json.decode_const(T, text)` parses `text` in the compiler into a
-// `T`: bool, integers, floats, strings, slices, `?T` (null or absent) and
+// `T`: bool, integers, floats, strings, slices, `?T` (null or absent),
 // structs (keys by field name or `@json.field(name = ..)`; unknown keys are
-// ignored).  Parsing uses `std.json.parse` (natively accelerated in `charmc`
-// for static/array inputs), and structs decode in one pass over their JSON
-// members.  A malformed document or a value of the wrong shape is a compile
-// error (C0005) naming the JSON line and column.
+// ignored; a struct may hold itself through a slice), tuples (an array of as
+// many values), `[]([]u8, V)` (an object's members as key / value pairs, in
+// order: a map with keys only known in the data), `void` (any object: a `{}`
+// marker, `?void` when it may be absent) and enums: `"Name"` and
+// `{"Name": payload}` as `json.decode` reads them, or with `@json.untagged`
+// the payload itself, of the variant that accepts its JSON kind.  Parsing
+// uses `std.json.parse` (natively accelerated in `charmc` for static/array
+// inputs), and structs decode in one pass over their JSON members.  A
+// malformed document or a value of the wrong shape is a compile error (C0005)
+// naming the JSON line and column.  Comptime code calls it with text it
+// computes (`json.decode_const(Recipe, f.data)` in a generator's
+// `for f in input.files`).
 
 import std.heap
 import std.json
@@ -16,6 +24,9 @@ import std.json.Node
 import std.json.NodeKind
 import std.json.derive
 import std.meta
+import std.meta.annotation
+import std.meta.build.build
+import std.meta.build.build_variant
 import std.meta.text
 import std.str.parse as sparse
 
@@ -188,18 +199,18 @@ const Dec = struct {
     bytes: []u8,
     comptime_only: Tokens,
 
-    fn want(self: &Self, id: usize, kind: NodeKind, what: []u8) void {
+    fn want(self: Self, id: usize, kind: NodeKind, what: []u8) void {
         if self.nodes[id].kind != kind {
             fail(self.t, self.nodes[id].start, cat("expected ", what))
         }
     }
 
-    fn text(self: &Self, id: usize) []u8 {
+    fn text(self: Self, id: usize) []u8 {
         let n = self.nodes[id]
         self.bytes.slice(n.start, n.end) ?? ""
     }
 
-    fn boolean(self: &Self, id: usize) bool {
+    fn boolean(self: Self, id: usize) bool {
         let k = self.nodes[id].kind
         if k == NodeKind.True {
             true
@@ -210,7 +221,7 @@ const Dec = struct {
         }
     }
 
-    fn int(self: &Self, comptime T: type, id: usize) T {
+    fn int(self: Self, comptime T: type, id: usize) T {
         self.want(id, NodeKind.Number, "an integer")
         let s = self.text(id)
         if s.len == 1 and s[0] >= 48 and s[0] <= 57 {
@@ -241,7 +252,7 @@ const Dec = struct {
         T.try_from(acc) ?? fail(self.t, self.nodes[id].start, "integer out of range")
     }
 
-    fn float(self: &Self, comptime T: type, id: usize) T {
+    fn float(self: Self, comptime T: type, id: usize) T {
         self.want(id, NodeKind.Number, "a number")
         let s = self.text(id)
         comptime if T.size == 4 {
@@ -252,12 +263,12 @@ const Dec = struct {
         }
     }
 
-    fn string(self: &Self, id: usize) []u8 {
+    fn string(self: Self, id: usize) []u8 {
         self.want(id, NodeKind.String, "a string")
         self.text(id)
     }
 
-    fn array(self: &Self, comptime E: type, id: usize) []E {
+    fn array(self: Self, comptime E: type, id: usize) []E {
         self.want(id, NodeKind.Array, "an array")
         let n = self.nodes[id].count
         if n == 0 { return &[] }
@@ -274,7 +285,7 @@ const Dec = struct {
         unsafe { @comptime_slice(buf, n) }
     }
 
-    fn match_field(self: &Self, comptime T: type, key: []u8) ?usize {
+    fn match_field(self: Self, comptime T: type, key: []u8) ?usize {
         var fi: usize = 0
         comptime for f in T.fields {
             if key == derive.key_of(T, f.name) { return Some(fi) }
@@ -283,7 +294,7 @@ const Dec = struct {
         None
     }
 
-    fn field_value(self: &Self, comptime F: type, obj: usize, slot: usize, comptime key: []u8) F {
+    fn field_value(self: Self, comptime F: type, obj: usize, slot: usize, comptime key: []u8) F {
         if slot > 0 { return self.at(F, slot) }
         comptime if derive.is_option(F) {
             None
@@ -292,8 +303,17 @@ const Dec = struct {
         }
     }
 
-    fn object(self: &Self, comptime T: type, id: usize) T {
+    fn object(self: Self, comptime T: type, id: usize) T {
         self.want(id, NodeKind.Object, "an object")
+        comptime if fieldless(T) {
+            @compile_error_at(
+                T,
+                text.fmt(
+                    "json.decode_const cannot build `{}`: a struct without fields is built only by its own module (D-089); read the marker `{{}}` as `void` (`?void` when it may be absent)",
+                    T,
+                ),
+            )
+        }
         var slots: [T.fields.len]usize = [0usize] ** T.fields.len
         let n = self.nodes[id].count
         var c = id + 1
@@ -321,7 +341,7 @@ const Dec = struct {
         }
     }
 
-    fn option(self: &Self, comptime T: type, id: usize) T {
+    fn option(self: Self, comptime T: type, id: usize) T {
         if self.nodes[id].kind == NodeKind.Null {
             None
         } else {
@@ -329,8 +349,10 @@ const Dec = struct {
         }
     }
 
-    fn at(self: &Self, comptime T: type, id: usize) T {
-        comptime if T.kind_of == .Bool {
+    fn at(self: Self, comptime T: type, id: usize) T {
+        comptime if T == void {
+            self.want(id, NodeKind.Object, "an object")
+        } else if T.kind_of == .Bool {
             self.boolean(id)
         } else if T.kind_of == .Int {
             self.int(T, id)
@@ -339,54 +361,250 @@ const Dec = struct {
         } else if T == []u8 {
             self.string(id)
         } else if T.kind_of == .Slice {
+            comptime if is_pairs(T) {
+                if self.nodes[id].kind == NodeKind.Object { return self.pairs(T.child, id) }
+            }
             self.array(T.child, id)
         } else if derive.is_option(T) {
             self.option(T, id)
         } else if T.kind_of == .Struct {
             self.object(T, id)
+        } else if T.kind_of == .Tuple {
+            self.tuple(T, id)
+        } else if T.kind_of == .Enum {
+            self.variant(T, id)
         } else {
             @compile_error_at(
                 T,
                 cat(
                     "json.decode at compile time cannot decode `",
-                    cat(T.name, "`: use bool, integers, floats, []u8, slices, ?T and structs"),
+                    cat(T.name, "`: use bool, integers, floats, []u8, slices, tuples, ?T, structs and enums"),
+                ),
+            )
+        }
+    }
+
+    // An object's members as `(key, value)` pairs, in document order (a
+    // repeated key gives two pairs).
+    fn pairs(self: Self, comptime E: type, id: usize) []E {
+        let n = self.nodes[id].count
+        if n == 0 { return &[] }
+        let buf = @comptime_alloc(E, n)
+        var c = id + 1
+        var k: usize = 0
+        while k < n {
+            let value = self.at(E.fields[1].ty, c + 1)
+            // SAFETY: `k < n`, each slot of `buf` is written once.
+            unsafe { *buf.add(k) = (self.text(c), value) }
+            c = self.nodes[c + 1].next
+            k += 1
+        }
+        // SAFETY: all `n` slots of `buf` are initialized.
+        unsafe { @comptime_slice(buf, n) }
+    }
+
+    // A tuple from an array of exactly as many values.
+    fn tuple(self: Self, comptime T: type, id: usize) T {
+        self.want(id, NodeKind.Array, "an array")
+        if self.nodes[id].count != T.fields.len {
+            fail(self.t, self.nodes[id].start, text.fmt("expected an array of {} values", T.fields.len))
+        }
+        var c = id + 1
+        build(T, fn (comptime f) {
+            let x = self.at(f.ty, c)
+            c = self.nodes[c].next
+            x
+        })
+    }
+
+    // An enum: `"Variant"` / `{"Variant": payload}` as `json.decode` reads
+    // them, or for a `@json.untagged` enum the payload itself, of the first
+    // variant that accepts its JSON kind; a payload-free variant is always
+    // the string of its name.
+    fn variant(self: Self, comptime T: type, id: usize) T {
+        comptime if is_untagged(T) { comptime { check_untagged(T) } }
+        let node = self.nodes[id]
+        if node.kind == NodeKind.String {
+            let word = self.text(id)
+            comptime for v in T.variants {
+                comptime if not v.has_payload {
+                    if word == derive.key_of(T, v.name) { return build_variant(v) }
+                }
+            }
+        }
+        comptime if is_untagged(T) {
+            let bit = kind_bit(node.kind)
+            comptime for (k, v) in T.variants.enumerate() {
+                comptime if v.has_payload {
+                    if bit & accepts(v.payload) != 0 { return self.with_payload(T, k, id) }
+                }
+            }
+            fail(self.t, node.start, text.fmt("expected {} (a `{}`)", (describe(variants_accept(T)), T)))
+        } else {
+            if node.kind == NodeKind.Object and node.count == 1 {
+                let key = self.text(id + 1)
+                comptime for (k, v) in T.variants.enumerate() {
+                    comptime if v.has_payload {
+                        if key == derive.key_of(T, v.name) { return self.with_payload(T, k, id + 2) }
+                    }
+                }
+            }
+            fail(
+                self.t,
+                node.start,
+                text.fmt("expected a variant of `{}`: \"Name\" or {{\"Name\": value}}", T),
+            )
+        }
+    }
+
+    // The variant `k` of `T` with its payload read from `pid`; a payload of
+    // several values is read from an array (`build_variant` takes them one by one).
+    fn with_payload(self: Self, comptime T: type, comptime k: usize, pid: usize) T {
+        comptime if T.variants[k].payload.kind_of != .Tuple {
+            build_variant(T.variants[k], self.at(T.variants[k].payload, pid))
+        } else if T.variants[k].payload.fields.len == 2 {
+            let p = self.tuple(T.variants[k].payload, pid)
+            build_variant(T.variants[k], p.0, p.1)
+        } else if T.variants[k].payload.fields.len == 3 {
+            let p = self.tuple(T.variants[k].payload, pid)
+            build_variant(T.variants[k], p.0, p.1, p.2)
+        } else if T.variants[k].payload.fields.len == 4 {
+            let p = self.tuple(T.variants[k].payload, pid)
+            build_variant(T.variants[k], p.0, p.1, p.2, p.3)
+        } else {
+            @compile_error_at(
+                T,
+                text.fmt(
+                    "json.decode_const reads a variant of at most 4 values; `{}.{}` has {} (help: give it one struct payload)",
+                    (T, T.variants[k].name, T.variants[k].payload.fields.len),
                 ),
             )
         }
     }
 }
 
-// Correctly-rounded fast path for short `[-]digits[.digits]` JSON floats (<= 15 digits).
-fn fast_f64(s: []u8) ?f64 {
-    if s.len == 0 or s.len > 17 { return None }
-    var i: usize = 0
-    var neg = false
-    if s[0] == 45 {
-        neg = true
-        i = 1
+// The JSON kinds a type accepts, one bit per `NodeKind`.
+const K_NULL: u32 = 1
+const K_BOOL: u32 = 6
+const K_NUMBER: u32 = 8
+const K_STRING: u32 = 16
+const K_ARRAY: u32 = 32
+const K_OBJECT: u32 = 64
+
+fn kind_bit(k: NodeKind) u32 {
+    match k {
+        .Null => K_NULL,
+        .False | .True => K_BOOL,
+        .Number => K_NUMBER,
+        .String => K_STRING,
+        .Array => K_ARRAY,
+        .Object => K_OBJECT,
     }
-    if i >= s.len { return None }
-    var mantissa: u64 = 0
-    var digits: usize = 0
-    var frac: usize = 0
-    var seen_dot = false
-    while i < s.len {
-        let c = s[i]
-        if c >= 48 and c <= 57 {
-            digits +%= 1
-            if digits > 15 { return None }
-            mantissa = mantissa *% 10 +% ((c -% 48) as u64)
-            if seen_dot { frac +%= 1 }
-        } else if c == 46 and not seen_dot {
-            seen_dot = true
-        } else {
-            return None
+}
+
+fn accepts(comptime T: type) u32 {
+    comptime if T == void {
+        K_OBJECT
+    } else if T.kind_of == .Bool {
+        K_BOOL
+    } else if T.kind_of == .Int or T.kind_of == .Float {
+        K_NUMBER
+    } else if T == []u8 {
+        K_STRING
+    } else if is_pairs(T) {
+        K_OBJECT | K_ARRAY
+    } else if T.kind_of == .Slice or T.kind_of == .Tuple {
+        K_ARRAY
+    } else if derive.is_option(T) {
+        K_NULL | accepts(T.variants[0].payload)
+    } else if T.kind_of == .Struct {
+        K_OBJECT
+    } else if T.kind_of == .Enum {
+        comptime if is_untagged(T) { variants_accept(T) } else { K_STRING | K_OBJECT }
+    } else {
+        0
+    }
+}
+
+fn variants_accept(comptime T: type) u32 {
+    var m: u32 = 0
+    comptime for v in T.variants {
+        comptime if v.has_payload { m = m | accepts(v.payload) } else { m = m | K_STRING }
+    }
+    m
+}
+
+// "a string, a number or an object": the kinds of `m` in words.
+fn describe(comptime m: u32) []u8 {
+    comptime {
+        let names: [6]([]u8, u32) = [
+            ("null", K_NULL),
+            ("a boolean", K_BOOL),
+            ("a number", K_NUMBER),
+            ("a string", K_STRING),
+            ("an array", K_ARRAY),
+            ("an object", K_OBJECT),
+        ]
+        var total: usize = 0
+        for (_, bit) in names { if m & bit != 0 { total += 1 } }
+        var out: []u8 = ""
+        var k: usize = 0
+        for (name, bit) in names {
+            if m & bit == 0 { continue }
+            let sep = if k == 0 { "" } else if k + 1 == total { " or " } else { ", " }
+            out = text.concat(out, text.concat(sep, name))
+            k += 1
         }
-        i +%= 1
+        out
     }
-    if digits == 0 or frac > 15 { return None }
-    let v = f64.round_from(mantissa) / POW10_F64[frac]
-    Some(if neg { 0.0 - v } else { v })
+}
+
+// `@json.untagged` on the enum `T`.
+fn is_untagged(comptime T: type) bool {
+    comptime { annotation.of_type(T, json.untagged).is_some() }
+}
+
+// `[]([]u8, V)`: a JSON object's members as key / value pairs.
+fn is_pairs(comptime T: type) bool {
+    comptime if T.kind_of == .Slice {
+        comptime if T.child.kind_of == .Tuple {
+            comptime if T.child.fields.len == 2 {
+                comptime if T.child.fields[0].ty == []u8 { return true }
+            }
+        }
+    }
+    false
+}
+
+// A struct with no fields at all (a capability token, D-089).
+fn fieldless(comptime T: type) bool {
+    comptime if T.kind_of == .Struct {
+        comptime if T.fields.len == 0 { return T.private_fields == 0 }
+    }
+    false
+}
+
+// Compile error when two payload variants of the `@json.untagged` enum `T`
+// accept one JSON kind: which one a value is would depend on its contents.
+fn check_untagged(comptime T: type) void {
+    var seen: u32 = 0
+    var first: []u8 = ""
+    comptime for v in T.variants {
+        comptime if v.has_payload {
+            let m = accepts(v.payload)
+            if m & seen != 0 {
+                @compile_error_at(
+                    T,
+                    text.fmt(
+                        "json.untagged: the variants of `{}` must accept different JSON kinds, but `{}` and an earlier variant (`{}`) both accept {} (help: make one variant a struct of both shapes, or remove @json.untagged to read `{{\"Name\": value}}`)",
+                        (T, v.name, first, describe(m & seen)),
+                    ),
+                )
+            }
+            if seen == 0 { first = v.name }
+            seen = seen | m
+        }
+    }
 }
 
 // A placeholder `T` for the cell `object` fills in.
@@ -403,8 +621,48 @@ fn zero(comptime T: type) T {
         &[]
     } else if derive.is_option(T) {
         None
+    } else if T.kind_of == .Enum {
+        zero_enum(T)
+    } else if T.kind_of == .Tuple {
+        zero_tuple(T)
+    } else if T == void {
+        {}
+    } else if fieldless(T) {
+        @compile_error_at(T, "json.decode_const cannot build a struct without fields")
     } else {
         zero_struct(T)
+    }
+}
+
+// `zero` of each of the `n` field types of the tuple type `OF` (a tuple, a variant's payload), as call arguments.
+fn zero_args(n: usize, OF: Tokens) Tokens {
+    var args = quote {}
+    var k: usize = 0
+    while k < n {
+        let ki = meta.lit(k)
+        args = args.concat(quote { zero(($OF).fields[$ki].ty), })
+        k += 1
+    }
+    args
+}
+
+fn zero_tuple(comptime T: type) Tokens {
+    let TT = meta.ident("T")
+    let args = zero_args(T.fields.len, quote { $TT })
+    quote { ( $args ) }
+}
+
+// The first variant, with a `zero` payload.
+fn zero_enum(comptime T: type) Tokens {
+    let TT = meta.ident("T")
+    let vname = meta.ident(T.variants[0].name)
+    comptime if not T.variants[0].has_payload {
+        quote { ($TT).$vname }
+    } else if T.variants[0].payload.kind_of == .Tuple {
+        let args = zero_args(T.variants[0].payload.fields.len, quote { ($TT).variants[0].payload })
+        quote { ($TT).$vname($args) }
+    } else {
+        quote { ($TT).$vname(zero(($TT).variants[0].payload)) }
     }
 }
 
