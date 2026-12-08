@@ -55,11 +55,6 @@ COMMANDS = (
     Command("regen", "regen [--no-commit]", "Regenerate VS Code spec snapshots and decision numbers (no charmc needed)", INNER,
             "coord",
             needs_slice=True),
-    Command("canary", "canary [--app tuff|fridgie|all] [--compiler PATH] [--stdlib DIR] [--rebaseline]",
-            "Downstream canary: `charmc check` of Tuff's and fridgie's current tree with an -O2 charmc (default: the installed one);\n"
-            "exit 1 on errors the installed charmc does not report.  master-ci runs it on every trunk; before a checkers/sema/std\n"
-            "lane run it with your -O2 charmc: ./x canary --compiler build/wasm-bin/charmc --stdlib std", COORD,
-            "coord"),
     Command("run", "run [--] <cmd...>", "Run any command inside PATH + idempotent charmi.slice 8G scope", INNER, "coord",
             needs_slice=True),
     Command("bootstrap", "bootstrap [--verify]",
@@ -84,6 +79,11 @@ COMMANDS = (
             "The known-good charmc + std at ~/.local/share/charmi/known-good/current (the autopilot refreshes it after each\n"
             "install whose canary passed; last 3 kept, never cleaned): show it, pin another build, or publish a checkout's",
             COORD, "coord"),
+    Command("canary", "canary [--app tuff|fridgie|all] [--compiler PATH] [--stdlib DIR] [--rebaseline]",
+            "Downstream canary: `charmc check` of Tuff's and fridgie's current tree with an -O2 charmc (default: the installed one);\n"
+            "exit 1 on errors the installed charmc does not report.  master-ci runs it on every trunk; before a checkers/sema/std\n"
+            "lane run it with your -O2 charmc: ./x canary --compiler build/wasm-bin/charmc --stdlib std", COORD,
+            "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
     Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",

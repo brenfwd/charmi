@@ -32,6 +32,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import traceback
 from typing import Callable
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -288,6 +289,18 @@ def file_checkout_bug(env: Env, what: str) -> None:
                    "detail": f"{env.main} is {what}; the autopilot skips every install until it is clean and on {TRUNK}"})
 
 
+def copy_atomic(src: str, dest: str) -> None:
+    """Copy `src` (symlinks followed) over `dest` via a temp file in dest's directory and os.replace: safe while a process
+    runs the old `dest` (an in-place write fails with ETXTBSY), and a symlink at `dest` is replaced, not written through."""
+    tmp = f"{dest}.tmp{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
 def install_pass(env: Env, state: dict) -> None:
     git = env.git
     if not git("fetch", "-q", "origin").ok:
@@ -309,7 +322,7 @@ def install_pass(env: Env, state: dict) -> None:
     backup = charmc + ".autopilot-prev"
     had = os.path.exists(charmc)
     if had:
-        shutil.copy2(charmc, backup)
+        copy_atomic(charmc, backup)
     for step, cmd, t in (("publish_o2", ["sh", os.path.join(env.coord_home, "publish_o2.sh")], T_BUILD),
                          ("bootstrap", ["./x", "bootstrap"], T_BOOTSTRAP)):
         r = env.heavy(cmd, env.main, t)
@@ -349,14 +362,14 @@ def canary_held(env: Env, trunk_sha: str, installed: str, charmc: str, backup: s
     with open(log, "w", encoding="utf-8") as f:
         f.write(r.out)
     canary.file_bug(trunk_sha, installed, log, repo=env.main, held=True)
-    shutil.copy2(backup, charmc)
+    copy_atomic(backup, charmc)
     env.log("INSTALL HELD", f"{trunk_sha[:9]} canary: {shown}; previous compiler kept ({log})", waves=True)
     return True
 
 
 def restore(env: Env, charmc: str, backup: str, had: bool, why: str) -> None:
     if had and os.path.exists(backup):
-        shutil.copy2(backup, charmc)
+        copy_atomic(backup, charmc)
     env.log("SKIPPED", why + "; previous compiler kept", waves=True)
 
 
@@ -540,7 +553,7 @@ def run_passes(env: Env, names: list[str]) -> int:
             try:
                 PASSES[name](env, state)
             except Exception as e:  # noqa: BLE001  one step's bug never stops the others
-                env.log("ERROR", f"{name}: {type(e).__name__}: {e}")
+                env.log("ERROR", f"{name}: {type(e).__name__}: {e}\n{traceback.format_exc().rstrip()}")
             if not env.dry:
                 env.save_state(state)
     return 0

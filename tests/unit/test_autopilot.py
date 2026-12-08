@@ -522,8 +522,71 @@ class KnownGoodTests(PassBase):
         self.assertEqual(len(kg.entries(self.kg)), 1)
 
 
+class CopyAtomicTests(unittest.TestCase):
+    def test_replaces_a_binary_a_child_is_executing(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            busy, src = os.path.join(d, "charmc"), os.path.join(d, "new")
+            shutil.copy2(shutil.which("sleep"), busy)
+            with open(src, "wb") as f:
+                f.write(b"new")
+            child = subprocess.Popen([busy, "60"])  # the old binary is mapped: an in-place write is ETXTBSY
+            try:
+                with self.assertRaises(OSError):
+                    open(busy, "r+b").close()
+                ap.copy_atomic(src, busy)
+                with open(busy, "rb") as f:
+                    self.assertEqual(f.read(), b"new")
+                self.assertEqual(os.listdir(d).count("charmc.tmp%d" % os.getpid()), 0)
+            finally:
+                child.kill()
+                child.wait()
+
+    def test_replaces_a_symlink_without_writing_through(self):
+        with tempfile.TemporaryDirectory() as d:
+            target, link, src = (os.path.join(d, n) for n in ("target", "charmc", "new"))
+            for path, text in ((target, "t"), (src, "n")):
+                with open(path, "w") as f:
+                    f.write(text)
+            os.symlink(target, link)
+            ap.copy_atomic(src, link)
+            self.assertFalse(os.path.islink(link))
+            with open(target) as f:
+                self.assertEqual(f.read(), "t")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class InstallBusyCompilerTests(PassBase):
+    """The install entry point while a child process executes build/bin/charmc (a symlink to the cached binary)."""
+
+    def test_failed_step_restores_over_a_running_compiler(self):
+        import subprocess
+        target = os.path.join(self.tmp.name, "wasm-bin-charmc")
+        shutil.copy2(shutil.which("sleep"), target)
+        link = os.path.join(self.main, "build", "bin", "charmc")
+        os.unlink(link)
+        os.symlink(target, link)
+        self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
+        self.world.when("publish_o2", 1, "boom")
+        child = subprocess.Popen([link, "60"])
+        try:
+            ap.install_pass(self.env, {"installed": "a" * 40})
+        finally:
+            child.kill()
+            child.wait()
+        self.assertIn("previous compiler kept", self.log_text())
+        self.assertFalse(os.path.islink(link))
+        self.assertTrue(os.path.exists(target))  # the running binary was never written
+
+
+class RunPassesLogTests(PassBase):
+    def test_a_crashing_pass_logs_its_traceback(self):
+        with mock.patch.dict(ap.PASSES, {"install": mock.Mock(side_effect=OSError(26, "Text file busy"))}):
+            ap.run_passes(self.env, ["install"])
+        self.assertIn("Traceback", self.log_text())
 
 
 class SnapshotImportTests(unittest.TestCase):

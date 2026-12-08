@@ -297,14 +297,8 @@ pub fn rvalue_loans(
             Ok()
         },
         Rvalue.Cast(x) => {
-            if contains_ref(ts, x.to_ty)? {
+            if contains_ref(ts, x.to_ty)? or same_pointee_raw_cast(k, c, ts, x)? {
                 return operand_loans(k, c, ts, h, x.operand, out)
-            }
-            if carries_loans(k, ts, x.to_ty)? {
-                let fty = otype(k, c, ts, x.operand)?
-                if ts.kind(fty) is Ty.RawPtr(_) {
-                    return operand_loans(k, c, ts, h, x.operand, out)
-                }
             }
             Ok()
         },
@@ -339,6 +333,15 @@ pub fn rvalue_loans(
         Rvalue.MakeView(m) => ptr_loans(h, m.ref_, out),
         Rvalue.Upcast(u) => ptr_loans(h, u.operand, out),
         _ => Ok(),
+    }
+}
+
+fn same_pointee_raw_cast(k: &mut Fc, c: &Cir, ts: &mut Types, x: cir.Cast) Abort!bool {
+    if not carries_loans(k, ts, x.to_ty)? { return Ok(false) }
+    let fty = otype(k, c, ts, x.operand)?
+    match (ts.kind(fty), ts.kind(x.to_ty)) {
+        (Ty.RawPtr(from), Ty.RawPtr(to)) => Ok(from.pointee == to.pointee),
+        _ => Ok(false),
     }
 }
 
@@ -1676,27 +1679,7 @@ fn call_stores_in(
         } else {
             s.holders.extend_from_slice(&s.reachable)?
         }
-        s.stored.clear()
-        placed_loans(k, c, ts, &h, args, here, sum, arg_loans, &mut s.placed)?
-        for lid in s.placed.as_slice() {
-            if is_ext(k, lid) {
-                s.stored.push(lid)?
-                continue
-            }
-            let lty = ptype(k, c, ts, loan(k, lid)?.place)?
-            if can_be_given(ts, aty, lty)? {
-                s.stored.push(lid)?
-            } else if opaque_fits(
-                k,
-                ts,
-                &s.opaque,
-                s.opool.as_slice(),
-                lid,
-                s.reachable.as_slice(),
-            )? {
-                s.stored.push(lid)?
-            }
-        }
+        collect_stored_loans(k, c, ts, &h, args, here, sum, arg_loans, aty, s)?
         if s.stored.len() == 0 { continue }
         s.own_path.clear()
         held(&h, holder(ap.local), &mut s.own_path)?
@@ -1778,14 +1761,59 @@ fn has_inner_writable(k: &mut Fc, ts: &mut Types, mut_local_ref: bool, aty: Type
 // into the place: into the place itself or into raw memory the place owns, not one behind a shared reference,
 // slice or view, which is that reference's referent's.  So `fn f(e: &mut Entity, kit: &mut Kit)` with a `Kit` of
 // plain values and lists stores nothing of `e` in `kit`.
-fn can_be_given(ts: &mut Types, aty: TypeId, lty: TypeId) Abort!bool {
+/// Fills `s.stored` with the placed loans from `args` that argument `here`
+/// (type `aty`) can hold.
+fn collect_stored_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    args: []Operand,
+    here: usize,
+    sum: ?Summary,
+    arg_loans: []LoanId,
+    aty: TypeId,
+    s: &mut Stores,
+) Abort!void {
+    s.stored.clear()
+    placed_loans(k, c, ts, h, args, here, sum, arg_loans, &mut s.placed)?
+    for lid in s.placed.as_slice() {
+        if is_ext(k, lid) {
+            s.stored.push(lid)?
+            continue
+        }
+        let ln = loan(k, lid)?
+        let lty = ptype(k, c, ts, ln.place)?
+        let shared_src = shared_only_loan(ts, ln.mut_, lty)?
+        if can_be_given(ts, aty, lty, shared_src)? or
+            opaque_fits(k, ts, &s.opaque, s.opool.as_slice(), lid, s.reachable.as_slice())? {
+            s.stored.push(lid)?
+        }
+    }
+    Ok()
+}
+
+/// `mut_` is false and `lty` reaches neither interior mutability nor an open
+/// raw pointer, so nothing derived from this borrow can be stored into a
+/// `&mut`, `[]mut`, or mutable `dyn` slot.
+fn shared_only_loan(ts: &mut Types, mut_: bool, lty: TypeId) Abort!bool {
+    if mut_ { return Ok(false) }
+    if borrow.reaches_interior_mut(ts, lty)? { return Ok(false) }
+    Ok(not borrow.reaches_open_raw(ts, lty)?)
+}
+
+fn can_be_given(ts: &mut Types, aty: TypeId, lty: TypeId, shared_only: bool) Abort!bool {
     defer var refs = List(TypeId).init(ts.alloc)
     // The argument's own reference points at the slot the callee writes, not at memory a store keeps.
     let slot = match ts.kind(aty) {
         Ty.Ref(p) => p.to,
         _ => aty,
     }
-    borrow.held_ref_pointees(ts, slot, &mut refs)?
+    if shared_only {
+        borrow.held_ref_pointees_shared(ts, slot, &mut refs)?
+    } else {
+        borrow.held_ref_pointees(ts, slot, &mut refs)?
+    }
     if refs.len() == 0 { return Ok(false) }
     for pt in refs.as_slice() {
         if borrow.has_component_of(ts, lty, pt)? or borrow.encloses(ts, pt, lty)? {
@@ -1995,7 +2023,7 @@ fn store_into(
             if is_ext(k, sl) {
                 if dyn_arg and s.holders.len() == 0 { continue }
                 hold_in(h, &s.outside, sl)?
-            } else if any_can_point(k, c, ts, &s.holders, sp)? {
+            } else if any_can_point(k, c, ts, &s.holders, sp, sl)? {
                 hold_in(h, &s.outside, sl)?
             } else if opaque_fits(
                 k,
@@ -2069,14 +2097,14 @@ fn store_into(
                 hold_stored(k, c, ts, h, target, sl)?
             }
         } else if shared_only {
-            if any_can_point(k, c, ts, &s.inner, sp)? {
+            if any_can_point(k, c, ts, &s.inner, sp, sl)? {
                 hold_stored(k, c, ts, h, target, sl)?
             } else if opaque_fits(k, ts, &s.opaque, &s.opool, sl, &s.inner)? {
                 hold_stored(k, c, ts, h, target, sl)?
             }
         } else if opaque_fits(k, ts, &s.opaque, &s.opool, sl, &s.one)? {
             hold_stored(k, c, ts, h, target, sl)?
-        } else if any_can_point(k, c, ts, &s.one, sp)? {
+        } else if any_can_point(k, c, ts, &s.one, sp, sl)? {
             hold_stored(k, c, ts, h, target, sl)?
         } else if contains_ref(ts, tty)? and open_raw_store(k, c, ts, &h, call, sl, tty)? {
             hold_stored(k, c, ts, h, target, sl)?
@@ -2475,9 +2503,18 @@ pub fn carries_loans(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
 }
 
 /// Memory of one of `holders` could contain a reference to (a part of)
-/// `place`.
-fn any_can_point(k: &mut Fc, c: &Cir, ts: &mut Types, holders: []TypeId, place: Place) Abort!bool {
+/// `place` (derived from loan `sl`).
+fn any_can_point(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    holders: []TypeId,
+    place: Place,
+    sl: LoanId,
+) Abort!bool {
     let pty = ptype(k, c, ts, place)?
+    let shared_src = shared_only_loan(ts, loan(k, sl)?.mut_, pty)?
+    if shared_src { return any_can_point_shared(k, c, ts, holders, place, pty) }
     if not c.has_deref(place) and place.local != borrow.SINK_LOCAL {
         let root = local_of(k, c, place.local)?.ty
         for ht in holders {
@@ -2495,6 +2532,34 @@ fn any_can_point(k: &mut Fc, c: &Cir, ts: &mut Types, holders: []TypeId, place: 
     }
     for ht in holders {
         if point_into(k, ts, ht, pty, true, true)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+fn any_can_point_shared(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    holders: []TypeId,
+    place: Place,
+    pty: TypeId,
+) Abort!bool {
+    if not c.has_deref(place) and place.local != borrow.SINK_LOCAL {
+        let root = local_of(k, c, place.local)?.ty
+        defer var pts = List(TypeId).init(k.alloc)
+        for ht in holders {
+            pts.clear()
+            borrow.pointees_of_shared(ts, ht, &mut pts, true, true)?
+            for pt in pts.as_slice() {
+                if has_part(k, ts, root, pt)? {
+                    if borrow.can_point_into_shared(ts, ht, pty, true, true)? { return Ok(true) }
+                }
+            }
+        }
+        return Ok(false)
+    }
+    for ht in holders {
+        if borrow.can_point_into_shared(ts, ht, pty, true, true)? { return Ok(true) }
     }
     Ok(false)
 }
