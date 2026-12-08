@@ -1,0 +1,59 @@
+// Regression: returning a raw pointer (`?*mut Signals`, where `Signals` holds a
+// `Channel`) from a helper or field while a lock guard is held carries no loan
+// on the guard (spec 7.1: raw pointers carry no lifetime).
+// expect-output:
+// 42
+import std.io
+import std.mem.Allocator
+import std.sync.Channel
+import std.sync.Mutex
+
+const Signals = struct { bell: Channel(u8) }
+const Slot = struct { addr: usize, raw: ?*mut Signals }
+
+fn signals_ptr(s: &Slot) *mut Signals { unsafe { @bit_cast(*mut Signals, s.addr) } }
+
+const Table = linear struct {
+    alloc: Allocator,
+    slot: Mutex(Slot),
+    fn init(alloc: Allocator) !Table {
+        let p = alloc.alloc_one(Signals)?
+        unsafe { p.write(Signals { bell: Channel(u8).unbounded(alloc) }) }
+        let addr = unsafe { @bit_cast(usize, p) }
+        Ok(Table { alloc: alloc, slot: Mutex(Slot).init(Slot { addr: addr, raw: Some(p) }) })
+    }
+    fn signals_at(self: &Self) ?*mut Signals {
+        defer let g = self.slot.lock()
+        Some(signals_ptr(g.get()))
+    }
+    fn direct_at(self: &Self) ?*mut Signals {
+        defer let g = self.slot.lock()
+        g.get().raw
+    }
+    fn signals(self: &Self) ?&Signals {
+        let p = self.signals_at() ?? return None
+        Some(unsafe { &*p })
+    }
+    fn deinit(self: Self) void {
+        let Table { alloc, slot } = self
+        let s = slot.into_inner()
+        let p = unsafe { @bit_cast(*mut Signals, s.addr) }
+        let Signals { bell } = unsafe { p.read() }
+        bell.deinit()
+        unsafe { alloc.destroy(Signals, p) }
+    }
+}
+
+pub fn main(env: &Env) !void {
+    let t = Table.init(env.allocator())?
+    defer t.deinit()
+    let _ = t.direct_at()
+    if t.signals() is Some(sig) {
+        let _ = sig.bell.sender().try_send(42)
+        if sig.bell.receiver() is Some(rx0) {
+            var rx = rx0
+            if rx.try_recv() is Ok(v) { _ = io.println(&mut env.stdout(), "{}", v) }
+            rx.close()
+        }
+    }
+}

@@ -1,0 +1,89 @@
+// Regression: an immutable `&Env` field (`Env.gpa: ?*mut u8`) on a struct with a
+// `Shared` cell must not make `can_point_into(..., store=true)` treat `w` as able
+// to store a borrow of `hub` (B0101 on `portals.departures(&mut w, &hub)`).
+// expect-output:
+// ok
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.io
+import std.mem.Allocator
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.Shared
+
+const Sets = struct { x: i32 }
+const Dep = linear struct {
+    items: List(u8),
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: Self) void {
+        let Dep { items } = self
+        items.deinit()
+    }
+}
+const Req = linear enum {
+    Adopt(Dep),
+    Other(&Sets),
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: Self) void {
+        match self {
+            Req.Adopt(d) => d.deinit(),
+            Req.Other(_) => {},
+        }
+    }
+}
+const Hub = linear struct {
+    ch: Channel(Req),
+    sets: &Sets,
+    fn send_adopt(self: &Self, d: Dep) ?Dep {
+        match self.ch.sender().send(Req.Adopt(d)) {
+            Ok(_) => None,
+            Err((_, back)) => match back {
+                Req.Adopt(ret) => Some(ret),
+                other => {
+                    other.deinit()
+                    None
+                },
+            },
+        }
+    }
+    fn deinit(self: Self) void {
+        let Hub { ch, sets: _ } = self
+        ch.deinit()
+    }
+}
+const World = linear struct {
+    env: &Env,
+    alloc: Allocator,
+    sets: &Sets,
+    cell: Shared(Mutex(List(Dep))),
+    fn deinit(self: Self) void {
+        let World { env: _, alloc: _, sets: _, cell } = self
+        cell.deinit()
+    }
+}
+fn departures(w: &mut World, hub: &Hub) void {
+    let dep = Dep { items: List(u8).init(w.alloc) }
+    if hub.send_adopt(dep) is Some(kept) {
+        var g = w.cell.get().lock()
+        if g.get_mut().try_push(kept) is Err((_, back)) { back.deinit() }
+        g.unlock()
+    }
+}
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let a = env.allocator()
+    let sets = Sets { x: 1 }
+    var hub = Hub { ch: Channel(Req).unbounded(heap.page()), sets: &sets }
+    defer hub.deinit()
+    var w = World {
+        env: &env,
+        alloc: a,
+        sets: &sets,
+        cell: Shared(Mutex(List(Dep))).init(a, Mutex(List(Dep)).init(List(Dep).init(a)))?,
+    }
+    defer w.deinit()
+    hub.ch.seal()
+    departures(&mut w, &hub)
+    _ = io.println(&mut env.stdout(), "ok")
+}
