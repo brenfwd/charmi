@@ -1,0 +1,145 @@
+// Stores the counted-handle rule (B0101, decision allocator-sync-soundness)
+// accepts, one per shape found in a downstream app:
+// (a) an owned list made with an allocator the caller passed in, sent to a
+//     reply channel (`reply.get().sender().send(list)`): its loans are the
+//     caller's, checked where the allocator is known;
+// (b) a `Shared` clone stored into a struct reached through another;
+// (c) a plain call storing a local borrow into a struct that also holds a
+//     `Shared`: nothing reaches the shared cell;
+// (d) pushing into a fresh local list whose element holds a `Shared` clone.
+// expect-output:
+// replies: 3 bytes
+// writer: 7
+// gate: 5
+// shards: 2
+import std.collections.List
+import std.heap
+import std.io
+import std.mem
+import std.mem.Allocator
+import std.sync.Channel
+import std.sync.Shared
+
+// (a)
+const Roster = struct { alloc: Allocator }
+
+fn answer(r: &Roster, reply: Shared(Channel(List(u8)))) !void {
+    defer reply.deinit()
+    var list = List(u8).init(r.alloc)
+    for _ in 0..3 { let _ = list.try_push(1) }
+    if reply.get().sender().send(list) is Err((_, back)) { back.deinit() }
+    Ok()
+}
+
+fn replies(w: dyn io.Writer) !void {
+    let r = Roster { alloc: heap.page() }
+    let ch = Shared(Channel(List(u8))).init(heap.page(), Channel(List(u8)).init(heap.page(), 4)?)?
+    defer ch.deinit()
+    answer(&r, ch.clone())?
+    var n: usize = 0
+    if ch.get().receiver() is Some(rcv) {
+        var got = rcv
+        if got.try_recv() is Ok(l) {
+            n = l.len()
+            l.deinit()
+        }
+        got.close()
+    }
+    w.print("replies: {} bytes\n", n)?
+    Ok()
+}
+
+// (b)
+const Hub = struct { journal: Shared(i32) }
+const World = struct { writer: ?Shared(i32), led: Shared(i32) }
+
+fn attach(w: &mut World, hub: &Hub) {
+    if mem.replace(&mut w.writer, Some(hub.journal.clone())) is Some(old) { old.deinit() }
+}
+
+fn writer(w: dyn io.Writer) !void {
+    let led0 = Shared(i32).init(heap.page(), 1)?
+    var world = World { writer: None, led: led0 }
+    let Ok(journal0) = Shared(i32).init(heap.page(), 7) else {
+        let World { writer: wr, led } = world
+        if wr is Some(x) { x.deinit() }
+        led.deinit()
+        return Ok()
+    }
+    let hub = Hub { journal: journal0 }
+    attach(&mut world, &hub)
+    let v = if &world.writer is Some(s) { *s.get() } else { 0 }
+    let World { writer: wr, led } = world
+    if wr is Some(s) { s.deinit() }
+    led.deinit()
+    let Hub { journal } = hub
+    journal.deinit()
+    w.print("writer: {}\n", v)?
+    Ok()
+}
+
+// (c)
+const Gate = struct { seed: i32 }
+const Level = struct { gen: ?&Gate, led: Shared(i32) }
+
+fn generate_with(l: &mut Level, g: &Gate) { l.gen = Some(g) }
+
+fn gate(w: dyn io.Writer) !void {
+    let g = Gate { seed: 5 }
+    var level = Level { gen: None, led: Shared(i32).init(heap.page(), 0)? }
+    generate_with(&mut level, &g)
+    let seed = if level.gen is Some(x) { x.seed } else { 0 }
+    let Level { gen: _, led } = level
+    led.deinit()
+    w.print("gate: {}\n", seed)?
+    Ok()
+}
+
+// (d)
+const Env2 = struct { n: i32 }
+const Lv = struct { env: &Env2, led: Shared(i32), chunks: List(i32) }
+const Shard = struct { w: Lv }
+
+fn shard(level: &Lv, c: List(i32)) Lv { Lv { env: level.env, led: level.led.clone(), chunks: c } }
+
+fn run(level: &Lv, parts: &mut List(List(i32)), alloc: Allocator) {
+    var shards = List(Shard).init(alloc)
+    _ = shards.push(Shard { w: shard(level, List(i32).init(alloc)) })
+    _ = shards.push(Shard { w: shard(level, List(i32).init(alloc)) })
+    while shards.pop() is Some(sh) {
+        let Shard { w } = sh
+        let Lv { env: _, led, chunks } = w
+        led.deinit()
+        _ = parts.push(chunks)
+    }
+    shards.deinit()
+}
+
+fn shards(w: dyn io.Writer) !void {
+    let env = Env2 { n: 1 }
+    var l = Lv {
+        env: &env,
+        led: Shared(i32).init(heap.page(), 0)?,
+        chunks: List(i32).init(heap.page())
+    }
+    var parts = List(List(i32)).init(heap.page())
+    run(&l, &mut parts, heap.page())
+    let n = parts.len()
+    while parts.pop() is Some(c) { c.deinit() }
+    parts.deinit()
+    let Lv { env: _, led, chunks } = l
+    led.deinit()
+    chunks.deinit()
+    w.print("shards: {}\n", n)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    replies(dyn io.Writer(&mut out))?
+    writer(dyn io.Writer(&mut out))?
+    gate(dyn io.Writer(&mut out))?
+    shards(dyn io.Writer(&mut out))?
+    Ok()
+}
