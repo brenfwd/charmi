@@ -1,0 +1,394 @@
+// std.compress.lz4: LZ4 (Yann Collet's reference implementation, BSD-2-Clause, vendored and linked statically) as
+// raw blocks and as frames, with every size checked and every output capped.
+//
+//     import std.compress.lz4
+//
+//     var packed = List(u8).init(alloc)
+//     lz4.compress_block(data, &mut packed)?                    // fast; `compress_block_hc(data, 9, ..)` for ratio
+//     var back = List(u8).init(alloc)
+//     lz4.decompress_block(packed.as_slice(), data.len, &mut back)?   // the block does not say its size: you do
+//
+//     lz4.compress_frame(data, 0, &mut packed)?                 // the .lz4 file format: magic, sizes, xxHash32
+//     lz4.decompress_frame(packed.as_slice(), 1 << 20, &mut back)?    // at most 1 MiB out, else `TooLarge`
+//
+// A block is LZ4's compressed unit and carries no length: `decompress_block` takes the exact decoded size and
+// refuses a block that decodes to any other (the usual wire form prepends it: `compress_prefixed` writes the size as
+// 4 little-endian bytes before the block, `decompress_prefixed` reads it and refuses one above `limit`).  A frame is
+// self-describing, checksummed and may hold many blocks; `decompress_frame` decodes concatenated frames and skips
+// skippable ones, and `limit` caps the total output so a hostile frame cannot grow memory past it.  Levels: 0 is the
+// fast encoder; 3 to 12 are the high-compression (HC) encoder, slower and smaller (values above 12 act as 12).
+//
+// Each function appends to `out`, which is as it was on `Err`.  The C library is `std.lz4_raw`.
+
+import std.collections.List
+import std.lz4_raw as raw
+import std.mem
+import std.testing
+
+const AllocError = mem.AllocError
+
+pub const Lz4Error = enum {
+    /// The data is not a valid block or frame (or the size given for a block is wrong).
+    Corrupt,
+    /// The data ends before the block or frame does.
+    EndOfInput,
+    /// The input is too large for LZ4 (blocks are limited to about 1.9 GB), or the output would pass `limit`.
+    TooLarge,
+    @from(AllocError) OutOfMemory,
+}
+
+// Most output one `LZ4F_decompress` call is asked for.
+const FRAME_CHUNK: usize = 64 * 1024
+// The size of a `compress_prefixed` header.
+const PREFIX_LEN: usize = 4
+const HC_MIN_LEVEL: u8 = 3
+const HC_MAX_LEVEL: u8 = 12
+
+/// The most bytes `compress_block` can append for `n` input bytes; None when LZ4 cannot take `n`.
+pub fn compress_bound(n: usize) ?usize {
+    let m = i32.try_from(n) ?? return None
+    let b = unsafe { raw.LZ4_compressBound(m) }
+    if b <= 0 { return None }
+    usize.try_from(b)
+}
+
+/// Appends the LZ4 block of `data` (fast encoder).
+pub fn compress_block(data: []u8, out: &mut List(u8)) Lz4Error!void {
+    compress_with(data, 0, out)
+}
+
+/// Appends the LZ4 block of `data` from the HC encoder at `level` (3 to 12; more is slower and smaller).
+pub fn compress_block_hc(data: []u8, level: u8, out: &mut List(u8)) Lz4Error!void {
+    compress_with(data, level.clamp(HC_MIN_LEVEL, HC_MAX_LEVEL), out)
+}
+
+fn compress_with(data: []u8, level: u8, out: &mut List(u8)) Lz4Error!void {
+    let n = i32.try_from(data.len) ?? return Err(Lz4Error.TooLarge)
+    let room = unsafe { raw.LZ4_compressBound(n) }
+    let bound = usize.try_from(room) ?? return Err(Lz4Error.TooLarge)
+    if room <= 0 { return Err(Lz4Error.TooLarge) }
+    let start = out.len()
+    out.resize(start +% bound, 0)?
+    let written = unsafe { block_encode(data, out.as_mut_slice(), start, n, room, level) }
+    if written <= 0 {
+        out.truncate(start)
+        return Err(Lz4Error.Corrupt)
+    }
+    out.truncate(start +% (written as usize))
+    Ok()
+}
+
+// Encodes `data` into `dst` from `at`; the C result (0 on failure).
+unsafe fn block_encode(
+    @noescape data: []u8,
+    dst: []mut u8,
+    at: usize,
+    n: i32,
+    room: i32,
+    level: u8,
+) i32 {
+    let src = @bit_cast(*i8, data.ptr)
+    let to = @bit_cast(*mut i8, dst.ptr.add(at))
+    if level == 0 {
+        raw.LZ4_compress_default(src, to, n, room)
+    } else {
+        raw.LZ4_compress_HC(src, to, n, room, level as i32)
+    }
+}
+
+/// Appends the `size` bytes `block` decodes to.  A block that decodes to more, fewer, or is malformed is `Corrupt`.
+pub fn decompress_block(block: []u8, size: usize, out: &mut List(u8)) Lz4Error!void {
+    let cap = i32.try_from(size) ?? return Err(Lz4Error.TooLarge)
+    let n = i32.try_from(block.len) ?? return Err(Lz4Error.TooLarge)
+    let start = out.len()
+    out.resize(start +% size, 0)?
+    let got = unsafe { block_decode(block, out.as_mut_slice(), start, n, cap) }
+    if got != cap {
+        out.truncate(start)
+        return Err(Lz4Error.Corrupt)
+    }
+    Ok()
+}
+
+unsafe fn block_decode(@noescape block: []u8, dst: []mut u8, at: usize, n: i32, cap: i32) i32 {
+    raw.LZ4_decompress_safe(@bit_cast(*i8, block.ptr), @bit_cast(*mut i8, dst.ptr.add(at)), n, cap)
+}
+
+/// Appends `data`'s size as 4 little-endian bytes and then its block.
+pub fn compress_prefixed(data: []u8, out: &mut List(u8)) Lz4Error!void {
+    let n = u32.try_from(data.len) ?? return Err(Lz4Error.TooLarge)
+    let start = out.len()
+    for i in 0..PREFIX_LEN {
+        out.push(n.shr_wrapping((8 *% i).truncate(u32)).truncate(u8))?
+    }
+    if compress_block(data, out) is Err(e) {
+        out.truncate(start)
+        return Err(e)
+    }
+    Ok()
+}
+
+/// Decodes what `compress_prefixed` wrote; a size above `limit` is `TooLarge` (nothing is allocated for it).
+pub fn decompress_prefixed(data: []u8, limit: usize, out: &mut List(u8)) Lz4Error!void {
+    var size: usize = 0
+    for i in 0..PREFIX_LEN {
+        let b = *(data.get(i) ?? return Err(Lz4Error.EndOfInput))
+        size |= (b as usize).shl_wrapping((8 *% i) as usize)
+    }
+    if size > limit { return Err(Lz4Error.TooLarge) }
+    decompress_block(data.slice(PREFIX_LEN, data.len) ?? "", size, out)
+}
+
+/// Appends the LZ4 frame of `data` at `level` (0 fast, 3 to 12 HC): the size and an xxHash32 of the content are in
+/// the frame.
+pub fn compress_frame(data: []u8, level: u8, out: &mut List(u8)) Lz4Error!void {
+    let prefs = raw.LZ4F_preferences_t {
+        frameInfo: raw.LZ4F_frameInfo_t {
+            blockSizeID: raw.LZ4F_default,
+            blockMode: 0,
+            contentChecksumFlag: raw.LZ4F_contentChecksumEnabled,
+            frameType: raw.LZ4F_frame,
+            contentSize: data.len as u64,
+            dictID: 0,
+            blockChecksumFlag: 0,
+        },
+        compressionLevel: level.min(HC_MAX_LEVEL) as i32,
+        autoFlush: 0,
+        favorDecSpeed: 0,
+        reserved: [0u32] ** 3,
+    }
+    let bound = unsafe { raw.LZ4F_compressFrameBound(data.len, &prefs as *raw.LZ4F_preferences_t) }
+    if unsafe { raw.LZ4F_isError(bound) } != 0 { return Err(Lz4Error.TooLarge) }
+    let start = out.len()
+    out.resize(start +% bound, 0)?
+    let written = unsafe {
+        frame_encode(data, out.as_mut_slice(), start, bound, &prefs as *raw.LZ4F_preferences_t)
+    }
+    if unsafe { raw.LZ4F_isError(written) } != 0 {
+        out.truncate(start)
+        return Err(Lz4Error.Corrupt)
+    }
+    out.truncate(start +% written)
+    Ok()
+}
+
+unsafe fn frame_encode(
+    @noescape data: []u8,
+    dst: []mut u8,
+    at: usize,
+    room: usize,
+    prefs: *raw.LZ4F_preferences_t,
+) usize {
+    raw.LZ4F_compressFrame(dst.ptr.add(at), room, data.ptr, data.len, prefs)
+}
+
+/// Appends everything the frames in `src` decode to (concatenated frames are decoded in turn), at most `limit`
+/// bytes: more is `TooLarge`.  A cut-off frame is `EndOfInput`.
+pub fn decompress_frame(src: []u8, limit: usize, out: &mut List(u8)) Lz4Error!void {
+    var ctx: ?*mut raw.LZ4F_dctx = None
+    let made = unsafe {
+        raw.LZ4F_createDecompressionContext(
+            &mut ctx as *mut ?*mut raw.LZ4F_dctx,
+            raw.LZ4F_VERSION as u32,
+        )
+    }
+    if unsafe { raw.LZ4F_isError(made) } != 0 { return Err(Lz4Error.OutOfMemory) }
+    let c = ctx ?? return Err(Lz4Error.OutOfMemory)
+    let start = out.len()
+    let r = frames(c, src, limit, out)
+    unsafe { raw.LZ4F_freeDecompressionContext(c) }
+    if r is Err(e) {
+        out.truncate(start)
+        return Err(e)
+    }
+    Ok()
+}
+
+// Feeds `src` to `ctx` until it is consumed and the last frame is whole.
+fn frames(ctx: *mut raw.LZ4F_dctx, src: []u8, limit: usize, out: &mut List(u8)) Lz4Error!void {
+    let start = out.len()
+    var used: usize = 0
+    var total: usize = 0
+    // true while the decoder wants more input (nonzero hint): the data may not end here
+    var unfinished = true
+    while true {
+        // room for one more byte than the cap allows, so an overflow is seen but never produced in bulk
+        let room = (limit -% total).saturating_add(1).min(FRAME_CHUNK)
+        let at = out.len()
+        out.resize(at +% room, 0)?
+        let step = unsafe { frame_step(ctx, out.as_mut_slice(), at, room, src, used) }
+        out.truncate(at +% step.produced)
+        if step.hint_error { return Err(Lz4Error.Corrupt) }
+        used +%= step.consumed
+        total +%= step.produced
+        if total > limit { return Err(Lz4Error.TooLarge) }
+        // a call that did nothing only reports the header a next frame would need
+        if step.consumed > 0 or step.produced > 0 { unfinished = step.hint != 0 }
+        let more_output = step.produced == room
+        if used >= src.len and not more_output { break }
+        if step.consumed == 0 and step.produced == 0 { break }
+    }
+    if unfinished or start == out.len() and src.len == 0 { return Err(Lz4Error.EndOfInput) }
+    Ok()
+}
+
+const FrameStep = struct {
+    consumed: usize,
+    produced: usize,
+    // what the decoder expects next (0: the frame ends here)
+    hint: usize,
+    hint_error: bool,
+}
+
+unsafe fn frame_step(
+    ctx: *mut raw.LZ4F_dctx,
+    dst: []mut u8,
+    at: usize,
+    room: usize,
+    @noescape src: []u8,
+    used: usize,
+) FrameStep {
+    var produced = room
+    var consumed = src.len -% used
+    let opts = raw.LZ4F_decompressOptions_t {
+        stableDst: 0,
+        skipChecksums: 0,
+        reserved1: 0,
+        reserved0: 0
+    }
+    let hint = raw.LZ4F_decompress(
+        ctx,
+        dst.ptr.add(at),
+        &mut produced as *mut usize,
+        src.ptr.add(used),
+        &mut consumed as *mut usize,
+        &opts as *raw.LZ4F_decompressOptions_t,
+    )
+    FrameStep {
+        consumed: consumed,
+        produced: produced,
+        hint: hint,
+        hint_error: raw.LZ4F_isError(hint) != 0,
+    }
+}
+
+test "a block decodes known bytes" (alloc: mem.Allocator) {
+    defer var out = List(u8).init(alloc)
+    // literals only
+    decompress_block(x"50 68 65 6c 6c 6f", 5, &mut out)?
+    testing.expect(out.as_slice() == "hello")?
+    // 3 literals, a match of 4 at offset 3, 11 literals (a match may not start in a block's last 12 bytes)
+    decompress_block(x"30 61 62 63 03 00 b0 62 63 61 62 63 61 62 63 61 62 63", 18, &mut out)?
+    testing.expect(out.as_slice() == "helloabcabcabcabcabcabc")?
+}
+
+test "blocks round-trip at every level, and a wrong size or cut data is Corrupt" (
+    alloc: mem.Allocator,
+) {
+    defer var text = List(u8).init(alloc)
+    for i in 0..300usize {
+        text.extend_from_slice("the quick brown fox, ")?
+        text.push((i % 251).truncate(u8))?
+    }
+    defer var packed = List(u8).init(alloc)
+    defer var back = List(u8).init(alloc)
+    for level in [0u8, 3, 9, 12] {
+        packed.clear()
+        back.clear()
+        if level == 0 {
+            compress_block(text.as_slice(), &mut packed)?
+        } else {
+            compress_block_hc(text.as_slice(), level, &mut packed)?
+        }
+        testing.expect(packed.len() < text.len())?
+        decompress_block(packed.as_slice(), text.len(), &mut back)?
+        testing.expect(back.as_slice() == text.as_slice())?
+    }
+    back.clear()
+    testing.expect(
+        decompress_block(packed.as_slice(), text.len() +% 1, &mut back) is Err(Lz4Error.Corrupt),
+    )?
+    testing.expect(
+        decompress_block(packed.as_slice(), text.len() -% 1, &mut back) is Err(Lz4Error.Corrupt),
+    )?
+    testing.expect(
+        decompress_block(packed.as_slice().slice(0, 9) ?? "", text.len(), &mut back) is Err(
+            Lz4Error.Corrupt
+        ),
+    )?
+    testing.expect(back.len() == 0)?
+    // the empty input
+    packed.clear()
+    compress_block("", &mut packed)?
+    decompress_block(packed.as_slice(), 0, &mut back)?
+    testing.expect(back.len() == 0)?
+}
+
+test "the prefixed form carries its size and honors the limit" (alloc: mem.Allocator) {
+    defer var packed = List(u8).init(alloc)
+    defer var back = List(u8).init(alloc)
+    compress_prefixed("abababababababababababababab", &mut packed)?
+    testing.expect((packed.as_slice().slice(0, 4) ?? "") == x"1c 00 00 00")?
+    decompress_prefixed(packed.as_slice(), 100, &mut back)?
+    testing.expect(back.as_slice() == "abababababababababababababab")?
+    back.clear()
+    testing.expect(decompress_prefixed(packed.as_slice(), 27, &mut back) is Err(Lz4Error.TooLarge))?
+    testing.expect(decompress_prefixed(x"01 00", 27, &mut back) is Err(Lz4Error.EndOfInput))?
+    testing.expect(back.len() == 0)?
+}
+
+test "frames round-trip, concatenate, and refuse junk, cuts and bombs" (alloc: mem.Allocator) {
+    defer var text = List(u8).init(alloc)
+    for i in 0..5000usize { text.push((i * i % 7 + 97).truncate(u8))? }
+    defer var packed = List(u8).init(alloc)
+    defer var back = List(u8).init(alloc)
+    for level in [0u8, 9] {
+        packed.clear()
+        back.clear()
+        compress_frame(text.as_slice(), level, &mut packed)?
+        testing.expect((packed.as_slice().slice(0, 4) ?? "") == x"04 22 4d 18")?
+        decompress_frame(packed.as_slice(), text.len(), &mut back)?
+        testing.expect(back.as_slice() == text.as_slice())?
+    }
+    // two frames in a row decode to their concatenation
+    let one = packed.len()
+    compress_frame("tail", 0, &mut packed)?
+    back.clear()
+    decompress_frame(packed.as_slice(), 1 << 20, &mut back)?
+    testing.expect(back.len() == text.len() +% 4)?
+    testing.expect(one < packed.len())?
+    // junk, a cut frame, and a limit
+    back.clear()
+    testing.expect(
+        decompress_frame("not an lz4 frame at all", 100, &mut back) is Err(Lz4Error.Corrupt),
+    )?
+    testing.expect(
+        decompress_frame(packed.as_slice().slice(0, one -% 3) ?? "", 1 << 20, &mut back) is Err(
+            Lz4Error.EndOfInput
+        ),
+    )?
+    testing.expect(decompress_frame("", 100, &mut back) is Err(Lz4Error.EndOfInput))?
+    testing.expect(
+        decompress_frame(packed.as_slice(), text.len(), &mut back) is Err(Lz4Error.TooLarge),
+    )?
+    testing.expect(back.len() == 0)?
+    // a megabyte of zeros packs small and does not decode past the cap
+    defer var zeros = List(u8).init(alloc)
+    zeros.resize(1 << 20, 0)?
+    packed.clear()
+    compress_frame(zeros.as_slice(), 0, &mut packed)?
+    testing.expect(packed.len() < 8192)?
+    testing.expect(decompress_frame(packed.as_slice(), 1000, &mut back) is Err(Lz4Error.TooLarge))?
+    decompress_frame(packed.as_slice(), 1 << 20, &mut back)?
+    testing.expect(back.len() == 1 << 20)?
+}
+
+test "a corrupted frame fails its checksum" (alloc: mem.Allocator) {
+    defer var packed = List(u8).init(alloc)
+    defer var back = List(u8).init(alloc)
+    compress_frame("checksummed content, checksummed content", 0, &mut packed)?
+    let at = packed.len() -% 6
+    if packed.get_mut(at) is Some(b) { *b = *b ^ 0x55 }
+    testing.expect(decompress_frame(packed.as_slice(), 1000, &mut back).is_err())?
+    testing.expect(back.len() == 0)?
+}
