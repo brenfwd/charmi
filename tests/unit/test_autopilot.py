@@ -4,6 +4,7 @@
 import datetime
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "tools", "coord"))
 import autopilot as ap  # noqa: E402
 import queue_runner  # noqa: E402
+import known_good as kg  # noqa: E402
 
 TRUNK_REF = ap.ORIGIN_TRUNK
 OK = ap.Result(0, "")
@@ -102,7 +104,9 @@ class FakeWorld:
         return any(needle in " ".join(c) for c, _ in self.calls)
 
 
-class PassTests(unittest.TestCase):
+class PassBase(unittest.TestCase):
+    """The scripted world (fake git and ./x, a temp main checkout) the install tests run against."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -121,7 +125,7 @@ class PassTests(unittest.TestCase):
         self.master_ci = os.path.join(self.tmp.name, "latest")
         self.free_gb = 64.0
         self.env = ap.Env(home, self.main, self.master_ci, run=self.world.run, now=lambda: self.clock,
-                          free_gb=lambda: self.free_gb)
+                          free_gb=lambda: self.free_gb, known_good_dir=os.path.join(self.tmp.name, "known-good"))
         self.trunk = "t" * 40
 
     def log_text(self) -> str:
@@ -132,6 +136,7 @@ class PassTests(unittest.TestCase):
         with open(os.path.join(self.main, "build", "bin", "charmc")) as f:
             return f.read()
 
+class PassTests(PassBase):
     def test_install_skipped_when_checkout_dirty(self):
         self.world.when("diff --name-only", out="std/a.charmi\n")
         self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
@@ -443,6 +448,78 @@ class PassTests(unittest.TestCase):
             ap.run_passes(self.env, ["install"])
         self.assertIn("BUSY", self.log_text())
         self.assertFalse(self.world.ran("fetch"))
+
+
+class KnownGoodTests(PassBase):
+    """The known-good copy after an install (tools/coord/known_good.py); inherits PassTests' fake world."""
+
+    def setUp(self):
+        super().setUp()
+        self.kg = self.env.known_good_dir
+        os.makedirs(os.path.join(self.main, "std"))
+        with open(os.path.join(self.main, "std", "mem.charmi"), "w") as f:
+            f.write("std")
+
+    def install(self, compiler: str = "new") -> None:
+        with open(os.path.join(self.main, "build", "bin", "charmc"), "w") as f:
+            f.write(compiler)
+        self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
+        self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
+        self.world.when("try run", 0, "smoke ok\n")
+        ap.install_pass(self.env, {"installed": "a" * 40})
+
+    def test_install_publishes_charmc_and_std_and_points_current(self):
+        self.install()
+        ident = kg.current(self.kg)
+        self.assertEqual(len(ident), 12)
+        self.assertEqual(open(os.path.join(self.kg, "current", "bin", "charmc")).read(), "new")
+        self.assertTrue(os.path.isfile(os.path.join(self.kg, "current", "std", "mem.charmi")))
+        self.assertEqual(open(os.path.join(self.kg, "current", "INSTALL")).read(), f"charmc={ident} std={self.trunk}\n")
+        self.assertTrue(os.path.isfile(os.path.join(self.kg, "README")))
+        self.assertIn(f"KNOWN-GOOD {self.trunk[:9]} {ident}", self.log_text())
+
+    def test_failed_smoke_publishes_nothing(self):
+        self.world.when("diff --name-only", out="std/a.charmi\n")
+        self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
+        self.world.when("try run", 1, "boom")
+        ap.install_pass(self.env, {"installed": "a" * 40})
+        self.assertEqual(kg.entries(self.kg), [])
+
+    def test_keeps_the_last_three_and_current_even_when_older(self):
+        for n in range(5):
+            self.install(f"compiler {n}")
+            os.utime(os.path.join(self.kg, kg.current(self.kg), "INSTALL"), (1000 + n, 1000 + n))
+        self.assertEqual(len(kg.entries(self.kg)), 3)
+        newest, pinned = kg.entries(self.kg)[0], kg.entries(self.kg)[-1]
+        kg.set_current(self.kg, pinned)
+        kg.prune(self.kg, keep=1)
+        self.assertEqual(set(kg.entries(self.kg)), {newest, pinned})
+        self.assertEqual(kg.current(self.kg), pinned)
+
+    def test_set_pins_by_prefix_and_rejects_unknown(self):
+        self.install("one")
+        first = kg.current(self.kg)
+        self.install("two")
+        self.assertNotEqual(kg.current(self.kg), first)
+        self.assertEqual(kg.main(["--set", first[:6]], self.kg), 0)
+        self.assertEqual(kg.current(self.kg), first)
+        self.assertEqual(kg.main(["--set", "zzzz"], self.kg), 1)
+        self.assertEqual(kg.current(self.kg), first)
+
+    def test_publish_failure_is_logged_not_fatal(self):
+        shutil.rmtree(os.path.join(self.main, "std"))
+        self.install()
+        self.assertIn("KNOWN-GOOD FAILED", self.log_text())
+
+    def test_install_tool_prune_ignores_known_good(self):
+        """tools/install.py prune looks at `<share>/*/INSTALL`: `known-good` has none of its own."""
+        import install as install_tool
+        self.install()
+        share = os.path.dirname(self.kg)
+        os.makedirs(os.path.join(share, "sha1"))
+        open(os.path.join(share, "sha1", "INSTALL"), "w").close()
+        install_tool.prune(share, 0, current="sha1")
+        self.assertEqual(len(kg.entries(self.kg)), 1)
 
 
 if __name__ == "__main__":

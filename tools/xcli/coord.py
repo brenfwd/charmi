@@ -35,6 +35,7 @@ SCRIPTS = {
     "style-lint": Script([*PY, os.path.join(ROOT, "tools", "style_lint.py")], chdir_root=True),
     "lint": Script([*PY, os.path.join(ROOT, "tools", "lint.py")], chdir_root=True),
     "regen": Script([SH, os.path.join(COORD, "regen.sh")], chdir_root=True),
+    "known-good": Script([*PY, os.path.join(COORD, "known_good.py")]),
     "autopilot": Script([*PY, os.path.join(COORD, "autopilot.py")], chdir_root=True),
     "seed-step": Script([*PY, os.path.join(COORD, "seed_step.py"), "--root", ROOT], chdir_root=True),
     "dev": Script([SH, os.path.join(COORD, "devbuild.sh")], chdir_root=True),

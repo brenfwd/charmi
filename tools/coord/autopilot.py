@@ -40,6 +40,7 @@ sys.path.insert(0, HERE)  # python -I adds no script dir: siblings (canary, ...)
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import vcs  # noqa: E402
 import canary  # noqa: E402
+import known_good  # noqa: E402
 
 VCS_PY = os.path.join(os.path.dirname(HERE), "vcs.py")  # git or jj; the main checkout's mutations go through it
 
@@ -164,7 +165,7 @@ class Env:
 
     def __init__(self, coord_home: str = COORD_HOME, main: str = MAIN_CHECKOUT, master_ci: str = MASTER_CI_LATEST,
                  run: Callable[..., Result] = run_cmd, now: Callable[[], datetime.datetime] | None = None,
-                 free_gb: Callable[[], float] = available_gb):
+                 free_gb: Callable[[], float] = available_gb, known_good_dir: str = known_good.BASE):
         self.coord_home, self.main, self.master_ci_file, self.run = coord_home, main, master_ci, run
         self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.scratch_root = os.path.dirname(main)
@@ -174,6 +175,7 @@ class Env:
         self.trigger_file = os.path.join(coord_home, "autopilot-seed-now")
         self.dry = False
         self.free_gb = free_gb
+        self.known_good_dir = known_good_dir
 
     def heavy(self, cmd: list[str], cwd: str, timeout: int, stdin: str = "") -> Result:
         """`cmd` in its own memory-capped scope: a build must not run inside the service's 1G cgroup."""
@@ -320,6 +322,16 @@ def install_pass(env: Env, state: dict) -> None:
         return None
     state["installed"] = trunk_sha
     env.log("INSTALLED", f"{trunk_sha[:9]} ({reason}), smoke ok", waves=True)
+    publish_known_good(env, trunk_sha, charmc)
+
+
+def publish_known_good(env: Env, trunk_sha: str, charmc: str) -> None:
+    """The install passed smoke and the canary: keep its charmc + std at the stable known-good path (known_good.py)."""
+    try:
+        ident = known_good.publish(env.main, charmc, trunk_sha, env.known_good_dir)
+    except (OSError, ValueError) as e:
+        return env.log("KNOWN-GOOD FAILED", f"{trunk_sha[:9]}: {e}")
+    env.log("KNOWN-GOOD", f"{trunk_sha[:9]} {ident}")
 
 
 def canary_held(env: Env, trunk_sha: str, installed: str, charmc: str, backup: str) -> bool:
