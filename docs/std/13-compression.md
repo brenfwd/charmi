@@ -53,8 +53,8 @@ zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes o
   msg, &mut out)?` per message (raw: `deflate.compress_with`).  The encoder's 340 KiB state is allocated once and
   is fresh again after every call (a hash-head clear, no allocation); the output is the bytes `compress` gives.
 * `zip.Archive` reads zip archives (safe by default, `zip.Limits`); `zip.Writer` builds them: `var w =
-  zip.Writer.init(alloc, zip.WriteOptions { level: 6, mtime: t })`, `w.add(name, data)?` (deflated when that is
-  smaller, else stored), `w.add_dir(name)?`, `w.add_with(name, data, kind, mode)?`, `w.finish()?`, then
+  zip.Writer.init(alloc, zip.WriteOptions { level: 6, mtime: t })`, `w.put(name, data)?` (deflated when that is
+  smaller, else stored), `w.put_dir(name)?`, `w.put_with(name, data, kind, mode)?`, `w.finish()?`, then
   `w.as_slice()`.  Names must pass `zip.is_safe_name` and not repeat (ASCII case folded), so what a `Writer` makes
   `Archive.open` accepts; the same input gives the same bytes.  No ZIP64: 4 GiB or 65535 entries are refused.
 * `adler32.adler32(data)` (and the streaming `Adler32`) is zlib's

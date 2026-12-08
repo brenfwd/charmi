@@ -423,6 +423,6 @@ a game-server example.  Their findings against std.wire are in docs/backlog.md "
 
 For a hand-framed format that has no schema, `std.bytes.Reader.init(data)` reads big- and little-endian ints
 (`u16_be`, `u32_le`, `u64_be`, ...), `byte`, LEB128 `uvarint`, `take(n)` (a slice of `data`), `skip`, `rest` and
-`peek`; a read past the end is `BytesError.Truncated(offset)` and moves nothing, an over-long or padded varint is
+`peek`; a read past the end is `BytesError.EndOfInput(offset)` and moves nothing, an over-long or padded varint is
 `Overlong(offset)`.  `std.bytes.Writer.init(alloc)` is the mirror (`byte`, `bytes`, `u16_be` ... `uvarint`,
 `as_slice`, `into_list`).  Typed messages with versions, tags and limits are what `std.wire` is for; use it first.
