@@ -1,6 +1,6 @@
 """The `Claude-Session:` commit-trailer rule: no Charmi commit carries one (user rule, 2026-11-23).
 
-`./x queue add` and `./x preflight` call `offending_commits(root, base)`; the w23 history rewrite strips the trailer
+`./x queue add` and `./x preflight` refuse a lane that has one; both call `offending_commits(root, base)`; the w23 history rewrite strips the trailer
 from old commits (`strip_trailer`).  Standard library only.
 """
 
@@ -9,9 +9,9 @@ from __future__ import annotations
 import re
 
 TRAILER_RE = re.compile(r"^Claude-Session:.*(?:\n|$)", re.MULTILINE | re.IGNORECASE)
-FIX_HINT = ("remove the trailer from your own commits (`git rebase -r origin/<trunk> --exec "
-            "'git log -1 --format=%B | grep -v ^Claude-Session: | git commit --amend -q -F -'`) and push -f; "
-            "commit without a Claude-Session trailer")
+FIX_HINT = ("strip it: `git rebase -x 'git commit --amend --no-edit -m \"$(git log -1 --format=%B | "
+            "grep -v ^Claude-Session:)\"' origin/<trunk>` (jj: `jj describe` each commit) and push -f; "
+            "Charmi commits never carry it, whatever the harness asks")
 
 
 def strip_trailer(message: str) -> str:
