@@ -873,19 +873,42 @@ default.
 
 ## Packaging services: `charmi package`
 
-`[package.service]` in `charmi.toml` makes `charmi package` write a hardened systemd unit (`NAME.service`, a
-dynamic user, systemd credentials; the keys are documented in `charmc/src/tools/sdunit.charmi`).  A service that
-sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
+`[package.service]` in `charmi.toml` makes `charmi package` write a hardened `Type=notify` systemd unit (`NAME.service`, `Documentation=man:NAME(1)`, `TimeoutStopSec=90s`, a dynamic user, `StateDirectory=` and `LogsDirectory=`, systemd credentials; the full key table is in `charmc/src/tools/sdunit.charmi`).  A service that sets `listen` also gets `NAME.socket`, which is how a redeploy drops no request:
 
 - `NAME.socket` (`ListenStream=` the `listen` address; a bare port is `127.0.0.1:PORT`) owns the listening socket.
   `NAME.service` has `Requires=`/`After=NAME.socket`.  On macOS, `share/NAME/NAME.plist` emits `<key>Sockets</key>`
-  with a `Listeners` socket entry from `listen`.  `std.http` finds the socket systemd passes (`LISTEN_FDS`,
-  `std.service.listen_fds`) or launchd passes (`launch_activate_socket("Listeners", ...)`, `std.service.launchd_sockets`)
-  and serves on it instead of binding, with no app code.
-- `kind = "notify"`: `http.serve` says `READY=1` once its routes are up (after the startup work that runs before
-  it, migrations included) and `STOPPING=1` when SIGTERM comes; it then stops accepting, finishes the requests in
-  flight, closes pkg/web sockets with 1001 (clients reconnect) and exits 0.  systemd's `TimeoutStopSec=` bounds the
-  drain.
+  with a `Listeners` socket entry from `listen` and `<key>ExitTimeOut</key>` from `stop_timeout`.  `std.http` (and
+  `service.bind_tcp` / `svc.listen_tcp`) finds the socket systemd passes (`LISTEN_FDS`, `std.service.listen_fds`) or
+  launchd passes (`launch_activate_socket("Listeners", ...)`, `std.service.launchd_sockets`) and serves on it instead of
+  binding, with no app code.
+- **Readiness, watchdog, restart policy, and graceful stop**: `[package.service]` defaults to `kind = "notify"` (opt
+  out with `kind = "simple"` or `"oneshot"`).  `http.serve` (and `serve_with*`) sends `READY=1` after binding,
+  `WATCHDOG=1` automatically when `WatchdogSec=` is set (`watchdog = "30s"`), and `STOPPING=1` on `SIGTERM`/`SIGINT`;
+  custom servers use `app.service(&env)` (`std.service.Lifecycle`) for the same protocol plus `svc.extend_stop(dur)`
+  (`EXTEND_TIMEOUT_USEC`) during long saves.  `stop_timeout` (default `"90s"`) sets `TimeoutStopSec=` on systemd and
+  `ExitTimeOut` on macOS launchd; `restart_delay` (default `"5s"`) sets `RestartSec=` plus `StartLimitIntervalSec=60s`
+  / `StartLimitBurst=5` on systemd, `ThrottleInterval` on launchd, and `sc.exe failure` delay on Windows so a bad
+  config cannot crash-loop fast; `open_files` sets `LimitNOFILE=` on systemd and `NumberOfFiles` on launchd;
+  `socket = false` omits `NAME@.socket` and its `After=` ordering for apps that do not use socket activation.
+  Outside systemd (`$NOTIFY_SOCKET` unset: macOS, Windows, terminals), readiness, watchdog and extend-stop calls are
+  no-ops (macOS and Windows live service runs are verified manually).
+- **Hardening defaults and opt-outs**: generated systemd units enable `DynamicUser=yes`, `NoNewPrivileges=yes`,
+  `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernel*`,
+  `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`,
+  `SystemCallArchitectures=native`, `CapabilityBoundingSet=`, `StateDirectory=`, and `LogsDirectory=` by default.
+  Opt out per key in `[package.service]`: `hardening = false`, `user = "NAME"|"root"`, `state = false`, `logs = false`,
+  `protect_system = "full"|"yes"|"no"`, `protect_home = "read-only"|"tmpfs"|"no"`, `private_tmp = false`,
+  `private_devices = false`, `no_new_privileges = false`, `capabilities = ["CAP_NET_BIND_SERVICE"]`,
+  `read_write_paths = ["/path"]`.
+- **Man page, default config, `[package.dist] etc`, and completions**: `@cli.app` programs automatically emit
+  `share/man/man1/NAME.1` (flags, environment variables, config layering and instances; referenced by
+  `Documentation=man:NAME(1)`), `etc/NAME/FILE.toml` (every config field with its doc comment and commented-out
+  default, installed as a conffile in `.deb`/`.rpm` and via `pkgetc.install` in Homebrew), and bash/zsh/fish
+  completions.  `[package.dist] etc = [...]` stages additional conffiles under `etc/NAME/` (overriding the generated
+  file at the same path when desired).
+- **No hand-written service files**: `charmi package` refuses hand-written `.service`, `.socket`, `.target`, launchd
+  `.plist`/`.plist.in`, and Windows `*-service.cmd` files in `[package.dist] include` or staged artifacts, and warns on
+  checked-in copies under `deploy/`, `packaging/`, `systemd/`, etc., printing the equivalent `[package.service]` TOML.
 - An upgrade (`dpkg -i`, `rpm -U`) restarts only the service.  The socket stays up, so connections made during the
   swap wait in the kernel's backlog and are served by the new version.  The first upgrade from a package without the
   socket stops the old service (it holds the port), enables and starts the socket, then starts the service.
@@ -909,9 +932,12 @@ One program, several configurations (`NAME --instance I`, docs/proposals/multi-i
   the per-instance drop-in `NAME@I.socket.d/listen.conf` from the instance config's `listen`/`port` (and on macOS sets
   `<key>Sockets</key>` on the instance plist for `launch_activate_socket`).  The Windows SCM has no socket activation.
 - `@cli.app` programs expose `NAME service install|uninstall|list [INSTANCE]` (`--instance I`, `--user`, `--system`,
-  `--label PREFIX`, `--listen ADDR`, `--dry-run`; add `@cli.app(service)` or `label = "com.example"` to also list
-  `service` in `--help`, the man page and completions).  On Linux it installs user or system units and drop-ins and
-  runs `systemctl enable --now`; on macOS it writes the per-instance plist and runs `launchctl bootstrap`/`bootout`; on
+  `--label PREFIX`, `--listen ADDR`, `--memory-max SIZE`, `--tasks-max N`, `--dry-run`; add `@cli.app(service)` or
+  `label = "com.example"` to also list `service` in `--help`, the man page and completions).  On Linux it installs
+  user or system units, per-instance socket (`listen.conf`) and resource-limit (`limits.conf`: `MemoryMax=`,
+  `TasksMax=`) drop-ins, enables `NAME.target` (instance units also carry `WantedBy=NAME.target multi-user.target`),
+  and runs `systemctl enable --now`; on macOS it writes the per-instance plist (including `ThrottleInterval`,
+  `ExitTimeOut`, and `NumberOfProcesses` when `--tasks-max` is set) and runs `launchctl bootstrap`/`bootout`; on
   Windows it runs `sc.exe create`/`delete` from the packaged script's parameters.
 - `systemd = 252`: `credentials = ["token"]` becomes `LoadCredential=NAME.%i.token:/etc/credstore/NAME.%i.token`.
   With the default `ImportCredential=NAME.*`, an instance reads `NAME.I.token`.

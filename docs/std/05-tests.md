@@ -82,3 +82,26 @@ test "home page renders" (alloc: Allocator) {
 - The test's process reads and writes no file: it sends the text to `charmi test`, which compares
   it after the test ends (so one run reports every snapshot) and writes it only under
   `--update-snapshots`.  Keep paths, times and addresses out of the text.
+
+### Multi-instance services: `std.testing.service`
+
+`std.testing.service.ServiceCluster` starts N instances of a compiled Charmi binary under one
+isolated temporary root (separate `STATE_DIRECTORY`, `LOGS_DIRECTORY`, `CACHE_DIRECTORY`,
+`HOME`, and `XDG_CONFIG_HOME` config directory, fresh loopback ports substituted for `{PORT}`,
+and a per-instance `$NOTIFY_SOCKET`), waits for `READY=1` with no `sleep`, and stops every
+instance gracefully via `SIGTERM`:
+
+```charmi
+import std.testing
+import std.testing.service
+import std.time.Duration
+
+test "two instances are isolated" (env: &Env) {
+    defer var cluster = service.ServiceCluster.init(env, "my-app", bin_path)?
+    cluster.write_shared_config("shared = true\n")?
+    let a = cluster.start_instance("alpha", "listen = \"127.0.0.1:{PORT}\"\n", Duration.from_secs(10))?
+    let b = cluster.start_instance("beta", "listen = \"127.0.0.1:{PORT}\"\n", Duration.from_secs(10))?
+    // ... connect to cluster.instance(a) and cluster.instance(b) ...
+    testing.expect(cluster.stop_all(Duration.from_secs(10))?)?
+}
+```

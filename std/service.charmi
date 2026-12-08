@@ -24,14 +24,28 @@ import std.mem.Allocator
 import std.net
 import std.os
 import std.process
+pub import std.service.lifecycle
 pub import std.service.manage
 pub import std.service.plan
 import std.sys.macos
 import std.target
 import std.testing
+import std.time.Duration
+
+pub const Lifecycle = lifecycle.Lifecycle
+pub const Watchdog = lifecycle.Watchdog
+pub const LifecycleError = lifecycle.LifecycleError
+
+/// Starts a linear `Lifecycle` (SIGTERM/SIGINT shutdown + automatic watchdog pings).
+pub fn start(env: &Env) LifecycleError!Lifecycle { lifecycle.start(env) }
+
+/// Starts the automatic systemd watchdog pinger when `$WATCHDOG_USEC` is set.
+pub fn start_watchdog(env: &Env) LifecycleError!?Watchdog { lifecycle.start_watchdog(env) }
 
 /// The variable systemd sets to the socket a `Type=notify` service reports to.
 const NOTIFY_SOCKET: []u8 = "NOTIFY_SOCKET"
+const WATCHDOG_USEC: []u8 = "WATCHDOG_USEC"
+const WATCHDOG_PID: []u8 = "WATCHDOG_PID"
 
 /// Tells the service manager the program is ready: it listens, its database is
 /// migrated.  A no-op outside systemd.  A failure to send is not reported:
@@ -40,6 +54,98 @@ pub fn ready(env: &Env) void { let _ = notify(env, "READY=1") }
 
 /// Tells the service manager the program is shutting down.
 pub fn stopping(env: &Env) void { let _ = notify(env, "STOPPING=1") }
+
+/// Sends one watchdog keepalive ping (`WATCHDOG=1`, sd_notify(3)).  A no-op outside systemd.
+pub fn watchdog(env: &Env) void { let _ = notify(env, "WATCHDOG=1") }
+
+/// Tells the service manager a human-readable status line (`STATUS=...`, sd_notify(3)).
+/// Newlines are replaced with spaces; a no-op outside systemd.
+pub fn status(env: &Env, text: []u8) void {
+    var buf: [256]u8 = [0u8] ** 256
+    let prefix = "STATUS="
+    var n: usize = 0
+    for b in prefix {
+        if n < buf.len {
+            buf[n] = b
+            n +%= 1
+        }
+    }
+    for b in text {
+        if n >= buf.len { break }
+        buf[n] = if b == b'\n' or b == b'\r' { b' ' } else { b }
+        n +%= 1
+    }
+    let _ = notify(env, buf.slice(0, n) ?? "")
+}
+
+/// Asks the service manager for `by` more time to finish starting or stopping
+/// (`EXTEND_TIMEOUT_USEC=<micros>`, sd_notify(3)).  A no-op outside systemd
+/// (launchd and Windows have no runtime stop-extension IPC).
+pub fn extend_stop(env: &Env, by: Duration) void {
+    var buf: [64]u8 = [0u8] ** 64
+    let msg = format_extend_timeout(by, &mut buf)
+    let _ = notify(env, msg)
+}
+
+/// Formats `EXTEND_TIMEOUT_USEC=<micros>` into `buf` and returns the written slice.
+pub fn format_extend_timeout(by: Duration, buf: &mut [64]u8) []u8 {
+    let prefix = "EXTEND_TIMEOUT_USEC="
+    var n: usize = 0
+    for b in prefix {
+        if n < buf.len {
+            buf[n] = b
+            n +%= 1
+        }
+    }
+    var digits: [24]u8 = [0u8] ** 24
+    var us = by.as_micros()
+    var dlen: usize = 0
+    if us == 0 {
+        digits[0] = b'0'
+        dlen = 1
+    } else {
+        while us > 0 and dlen < digits.len {
+            digits[dlen] = b'0' +% (us % 10).truncate(u8)
+            dlen +%= 1
+            // fmt-allow: compound-assign wasm seed predates /=
+            us = us / 10
+        }
+    }
+    while dlen > 0 {
+        dlen -%= 1
+        if dlen < digits.len and n < buf.len {
+            buf[n] = digits[dlen]
+            n +%= 1
+        }
+    }
+    buf.slice(0, n) ?? ""
+}
+
+/// The watchdog timeout systemd configured for process `pid`: `$WATCHDOG_USEC` when
+/// positive and `$WATCHDOG_PID` is either unset or matches `pid` (`sd_watchdog_enabled(3)`).
+pub fn watchdog_timeout_for(watchdog_pid: ?[]u8, watchdog_usec: ?[]u8, pid: u32) ?Duration {
+    if watchdog_pid is Some(p) {
+        let owner = decimal(p) ?? return None
+        if owner != (pid as u64) { return None }
+    }
+    let usec = decimal(watchdog_usec ?? return None) ?? return None
+    if usec == 0 { return None }
+    Some(Duration.from_micros(usec))
+}
+
+/// The watchdog timeout systemd configured for this process (`WatchdogSec=` / `$WATCHDOG_USEC`);
+/// None outside systemd or when `WatchdogSec=` is unset.
+pub fn watchdog_timeout(env: &Env) ?Duration {
+    let vars = env.vars()
+    watchdog_timeout_for(vars.get(WATCHDOG_PID), vars.get(WATCHDOG_USEC), process.id())
+}
+
+/// Binds a TCP listener on `addr`, adopting an inherited listening socket from systemd
+/// (`LISTEN_FDS`) or launchd (`launch_activate_socket`) when one matches `addr`'s port.
+pub fn bind_tcp(env: &Env, addr: []u8) IoError!net.TcpListener {
+    if inherited_tcp_listener(env, addr) is Some(tcp) { return Ok(tcp) }
+    net.TcpListener.bind(env.net(), addr)
+}
 
 // A path, or `@name` in the abstract namespace; `vsock:` addresses are not reachable.
 fn is_unix_socket(path: []u8) bool { mem.starts_with(path, "/") or mem.starts_with(path, "@") }
@@ -177,15 +283,53 @@ unsafe fn collect_raw_fds(ptr: ?*mut i32, cnt: usize, out: &mut List(i32)) void 
     }
 }
 
-// A non-empty run of ASCII digits; None otherwise or past ten digits.
+// A non-empty run of ASCII digits; None otherwise or past 18 digits (fits in u64).
 fn decimal(s: []u8) ?u64 {
-    if s.len == 0 or s.len > 10 { return None }
+    if s.len == 0 or s.len > 18 { return None }
     var n: u64 = 0
     for c in s {
         if c < b'0' or c > b'9' { return None }
-        n = n *% 10 +% ((c - b'0') as u64)  // ten digits fit
+        n = n *% 10 +% ((c - b'0') as u64)
     }
     Some(n)
+}
+
+test "watchdog_timeout_for parses WATCHDOG_USEC and checks WATCHDOG_PID" {
+    let t = watchdog_timeout_for(None, Some("30000000"), 41)
+    if t is Some(d) {
+        testing.expect_eq(u64, 30000000, d.as_micros())?
+    } else {
+        return Err(testing.fail("expected Some"))
+    }
+    let matched = watchdog_timeout_for(Some("41"), Some("500000"), 41)
+    if matched is Some(d) {
+        testing.expect_eq(u64, 500000, d.as_micros())?
+    } else {
+        return Err(testing.fail("expected Some"))
+    }
+    testing.expect(watchdog_timeout_for(Some("40"), Some("500000"), 41).is_none())?
+    testing.expect(watchdog_timeout_for(None, Some("0"), 41).is_none())?
+    testing.expect(watchdog_timeout_for(None, Some("abc"), 41).is_none())?
+    testing.expect(watchdog_timeout_for(None, None, 41).is_none())?
+}
+
+test "format_extend_timeout formats microseconds for EXTEND_TIMEOUT_USEC" {
+    var buf: [64]u8 = [0u8] ** 64
+    testing.expect_eq(
+        []u8,
+        "EXTEND_TIMEOUT_USEC=30000000",
+        format_extend_timeout(Duration.from_secs(30), &mut buf),
+    )?
+    testing.expect_eq(
+        []u8,
+        "EXTEND_TIMEOUT_USEC=0",
+        format_extend_timeout(Duration.ZERO, &mut buf),
+    )?
+    testing.expect_eq(
+        []u8,
+        "EXTEND_TIMEOUT_USEC=250000",
+        format_extend_timeout(Duration.from_millis(250), &mut buf),
+    )?
 }
 
 test "LISTEN_FDS counts only when LISTEN_PID is this process" {

@@ -1,0 +1,281 @@
+// std.cli.defaults: generates the documented default TOML config file
+// (`etc/NAME/FILE.toml`) from an `@cli.app` struct at compile time.
+
+import std.cli.CtSink
+import std.cli.RtSink
+import std.cli.app.Secret
+import std.cli.app.app
+import std.cli.app.file_of
+import std.cli.app.has_instances
+import std.cli.app.is_app
+import std.cli.app.is_secret
+import std.cli.app.name_of
+import std.cli.app.setting
+import std.cli.arg
+import std.cli.config_key
+import std.cli.group_prefix
+import std.cli.is_list
+import std.cli.spec
+import std.cli.type_spec
+import std.cli.value_type
+import std.io
+import std.io.IoError
+import std.mem
+import std.meta.text
+import std.testing
+
+/// Renders the documented default TOML configuration file for `@cli.app` struct `T` at compile time.
+pub(package) fn default_config_text(comptime T: type) []u8 {
+    comptime {
+        var sink = CtSink.init()
+        let _ = render_defaults(T, CtSink, &mut sink)
+        sink.buf.as_slice()
+    }
+}
+
+/// Writes the documented default TOML configuration file for `@cli.app` struct `T` to `w`.
+pub(package) fn write_default_config(comptime T: type, w: dyn io.Writer) IoError!void {
+    var sink = RtSink { w: w }
+    render_defaults(T, RtSink, &mut sink)
+}
+
+fn render_defaults(comptime T: type, comptime W: type, w: &mut W) IoError!void {
+    w.write(comptime {
+        text.fmt("# Default configuration for {}.\n", name_of(T))
+    })?
+    w.write("# Every setting matches its built-in default; uncomment a line to override it.\n")?
+    comptime if has_instances(T) {
+        w.write(comptime {
+            text.fmt(
+                "# Instance files (INSTANCE.toml) layer over this shared {}; per-instance keys belong there.\n",
+                file_of(T),
+            )
+        })?
+    }
+    render_group_fields(T, T, "", W, w)?
+    render_group_tables(T, T, "", W, w)
+}
+
+// Emits the scalar/list fields belonging directly to table `G` (before any `[subtable]` headers).
+fn render_group_fields(
+    comptime R: type,
+    comptime G: type,
+    comptime prefix: []u8,
+    comptime W: type,
+    w: &mut W,
+) IoError!void {
+    comptime for f in G.fields {
+        comptime if not is_skipped_field(G, f.name) {
+            render_one_field(R, G, prefix, f.name, f.ty, W, w)?
+        }
+    }
+    Ok()
+}
+
+fn is_skipped_field(comptime G: type, comptime name: []u8) bool {
+    comptime {
+        let sp = spec(G, name)
+        sp.flatten or sp.subcommand or sp.no_file or sp.positional
+    }
+}
+
+fn render_one_field(
+    comptime R: type,
+    comptime G: type,
+    comptime prefix: []u8,
+    comptime name: []u8,
+    comptime F: type,
+    comptime W: type,
+    w: &mut W,
+) IoError!void {
+    w.write("\n")?
+    if comptime { setting(R, prefix, G, name).help } is Some(doc) {
+        put_comment_lines(W, w, doc)?
+    }
+    w.write(comptime { text.fmt("# {} = ", config_key("", G, name)) })?
+    comptime if is_secret(F, setting(R, prefix, G, name)) {
+        w.write("\"\"")?
+        w.write(comptime {
+            if setting(R, prefix, G, name).env is Some(v) {
+                text.fmt("  # secret: set via ${} or a systemd credential", v)
+            } else {
+                "  # secret"
+            }
+        })?
+    } else {
+        put_default_value(F, comptime { setting(R, prefix, G, name).default }, W, w)?
+        w.write(comptime { field_suffix(F, setting(R, prefix, G, name)) })?
+    }
+    w.write("\n")
+}
+
+fn field_suffix(comptime F: type, comptime sp: arg) []u8 {
+    comptime {
+        if sp.per_instance { return "  # per-instance: set in INSTANCE.toml" }
+        if sp.default.is_some() or F == bool or is_list(F) { return "" }
+        if F != value_type(F) { "  # optional" } else { "  # required" }
+    }
+}
+
+// Emits `[section]` tables for every `flatten` nested struct field of `G`.
+fn render_group_tables(
+    comptime R: type,
+    comptime G: type,
+    comptime prefix: []u8,
+    comptime W: type,
+    w: &mut W,
+) IoError!void {
+    comptime for f in G.fields {
+        comptime if spec(G, f.name).flatten {
+            comptime if has_direct_file_fields(f.ty) {
+                comptime if section_name(group_prefix(prefix, G, f.name)).len > 0 {
+                    w.write("\n")?
+                    if comptime { type_spec(f.ty).help } is Some(doc) {
+                        put_comment_lines(W, w, doc)?
+                    }
+                    w.write(comptime {
+                        text.fmt("# [{}]\n", section_name(group_prefix(prefix, G, f.name)))
+                    })?
+                }
+                render_group_fields(R, f.ty, group_prefix(prefix, G, f.name), W, w)?
+            }
+            render_group_tables(R, f.ty, group_prefix(prefix, G, f.name), W, w)?
+        }
+    }
+    Ok()
+}
+
+fn section_name(comptime p: []u8) []u8 {
+    comptime {
+        if p.len > 0 and (p[p.len -% 1] == b'.' or p[p.len -% 1] == b'_') {
+            p[0..p.len -% 1]
+        } else {
+            p
+        }
+    }
+}
+
+fn has_direct_file_fields(comptime G: type) bool {
+    comptime {
+        for f in G.fields {
+            let sp = spec(G, f.name)
+            if not (sp.flatten or sp.subcommand or sp.no_file or sp.positional) { return true }
+        }
+        false
+    }
+}
+
+fn put_comment_lines(comptime W: type, w: &mut W, doc: []u8) IoError!void {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= doc.len {
+        if i == doc.len or doc[i] == b'\n' {
+            w.write("# ")?
+            w.write(doc.slice(start, i) ?? "")?
+            w.write("\n")?
+            start = i +% 1
+        }
+        i +%= 1
+    }
+    Ok()
+}
+
+fn put_default_value(
+    comptime F: type,
+    comptime raw: ?[]u8,
+    comptime W: type,
+    w: &mut W,
+) IoError!void {
+    comptime if is_list(F) {
+        w.write("[]")
+    } else if raw.is_some() {
+        let d = comptime { raw ?? "" }
+        comptime if value_type(F).kind_of == .Int or
+            value_type(F).kind_of == .Float or
+            value_type(F).kind_of == .Bool {
+            w.write(d)
+        } else {
+            put_toml_string(W, w, d)
+        }
+    } else if F == bool {
+        w.write("false")
+    } else {
+        comptime if value_type(F).kind_of == .Int {
+            w.write("0")
+        } else if value_type(F).kind_of == .Float {
+            w.write("0.0")
+        } else if value_type(F).kind_of == .Bool {
+            w.write("false")
+        } else {
+            w.write("\"\"")
+        }
+    }
+}
+
+fn put_toml_string(comptime W: type, w: &mut W, s: []u8) IoError!void {
+    w.write("\"")?
+    for c in s {
+        if c == b'"' {
+            w.write("\\\"")?
+        } else if c == b'\\' {
+            w.write("\\\\")?
+        } else if c == b'\n' {
+            w.write("\\n")?
+        } else if c == b'\r' {
+            w.write("\\r")?
+        } else if c == b'\t' {
+            w.write("\\t")?
+        } else {
+            let one = [c]
+            w.write(&one)?
+        }
+    }
+    w.write("\"")
+}
+
+@app("Sample daemon", instances, service, name = "sample")
+const SampleApp = struct {
+    @arg("Bind address", per_instance, default = "127.0.0.1:8080") pub listen: []u8,
+    @arg("Max connections", default = "64") pub max_conns: u32,
+    @arg("API key") pub api_key: ?Secret,
+    @arg("Check config only", no_file) pub check: bool,
+    pub tls: SampleTls,
+}
+
+@arg("TLS settings")
+const SampleTls = struct {
+    @arg("Enable TLS") pub enabled: bool,
+    @arg("Certificate path") pub cert: ?[]u8,
+}
+
+test "default_config_text emits every config field, its doc comment and default" {
+    let text_ = comptime { default_config_text(SampleApp) }
+    testing.expect(mem.index_of_slice(u8, text_, "# Default configuration for sample.").is_some())?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                text_,
+                "# Bind address\n# listen = \"127.0.0.1:8080\"  # per-instance: set in INSTANCE.toml\n",
+            )
+            .is_some(),
+    )?
+    testing.expect(
+        mem.index_of_slice(u8, text_, "# Max connections\n# max-conns = 64\n").is_some(),
+    )?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                text_,
+                "# API key\n# api-key = \"\"  # secret: set via $SAMPLE_API_KEY or a systemd credential\n",
+            )
+            .is_some(),
+    )?
+    testing.expect(mem.index_of_slice(u8, text_, "check").is_none())?
+    testing.expect(mem.index_of_slice(u8, text_, "# TLS settings\n# [tls]\n").is_some())?
+    testing.expect(mem.index_of_slice(u8, text_, "# Enable TLS\n# enabled = false\n").is_some())?
+    testing.expect(
+        mem.index_of_slice(u8, text_, "# Certificate path\n# cert = \"\"  # optional\n").is_some(),
+    )?
+}

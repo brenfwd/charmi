@@ -1462,6 +1462,72 @@ pub const UnixStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source)
 
 // -- Unix domain datagrams --------------------------------------------------------
 
+fn recv_dgram(fd: i32, buf: []mut u8) IoError!usize {
+    loop {
+        // SAFETY: `buf.ptr` points to `buf.len` writable bytes.
+        let n = unsafe { sys.recv(fd, buf.ptr, buf.len, 0) }
+        if n < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(os.err(e))
+        }
+        return Ok(clamp_count(n, buf.len))
+    }
+}
+
+/// A bound Unix domain datagram socket: receives datagrams sent to `path` (such as systemd's
+/// `$NOTIFY_SOCKET` messages).  A linear handle that closes its descriptor and unlinks a
+/// filesystem `path` on `close`.
+pub const UnixDatagram = @sync(true) linear struct {  // `&self` methods are thread-safe syscalls on `fd`
+    fd: i32,
+    path: [108]u8,
+    is_abstract: bool,
+
+    /// Binds a Unix datagram socket at `path` (at most `UNIX_PATH_MAX` bytes; a leading `@` uses
+    /// Linux's abstract namespace).  An existing file is `Err(AddrInUse)`.
+    pub fn bind(net: &Net, path: []u8) IoError!UnixDatagram {
+        let _ = net
+        let (st, len) = unix_datagram_addr(path)?
+        let fd = open_socket(sys.AF_UNIX, sys.SOCK_DGRAM, false)?
+        // SAFETY: `st` holds `len` bytes of a socket address.
+        let r = unsafe { sys.bind(fd, @bit_cast(*u8, &st as *SockaddrUn), len) }
+        if r < 0 {
+            let e = os.last_err()
+            close_raw(fd)
+            return Err(e.at(Op.Bind, path))
+        }
+        Ok(UnixDatagram { fd: fd, path: st.path, is_abstract: mem.starts_with(path, "@") })
+    }
+
+    /// Receives one datagram into `buf` (truncated to `buf.len`).
+    pub fn recv(self: &Self, buf: []mut u8) IoError!usize { recv_dgram(self.fd, buf) }
+
+    /// Waits up to `timeout` for a datagram, then receives it into `buf`: `Ok(Some(n))`, or
+    /// `Ok(None)` when `timeout` elapses before one arrives.
+    pub fn recv_timeout(self: &Self, buf: []mut u8, timeout: Duration) IoError!?usize {
+        match event.wait_readable_timeout(self.fd, timeout) {
+            Ok(_) => {},
+            Err(IoError.WouldBlock) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        Ok(Some(self.recv(buf)?))
+    }
+
+    /// The descriptor (it stays owned by the handle).
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+
+    /// Closes the socket and unlinks its filesystem path (if not abstract).
+    @release
+    pub fn close(self: Self) void {
+        let UnixDatagram { fd, path, is_abstract } = self
+        close_raw(fd)
+        if not is_abstract {
+            // SAFETY: `path` is NUL-terminated (at most 103 bytes in 108).
+            let _ = unsafe { sys.unlink(@bit_cast(*u8, &path as *[108]u8)) }
+        }
+    }
+}
+
 /// Sends the datagram `buf` to the Unix datagram socket `path` from a new
 /// unbound socket, closed again: one message to a daemon (systemd's
 /// `$NOTIFY_SOCKET`).  A path that starts with `@` is in Linux's abstract
@@ -1608,18 +1674,7 @@ pub const UdpSocket = @satisfies(event.Source) @sync(true) linear struct {  // `
     }
 
     /// Receives one datagram from the connected peer (cut to `buf.len`).
-    pub fn recv(self: &mut Self, buf: []mut u8) IoError!usize {
-        loop {
-            // SAFETY: `buf.ptr` points to `buf.len` writable bytes.
-            let n = unsafe { sys.recv(self.fd, buf.ptr, buf.len, 0) }
-            if n < 0 {
-                let e = sys.errno()
-                if e == sys.EINTR { continue }
-                return Err(os.err(e))
-            }
-            return Ok(clamp_count(n, buf.len))
-        }
-    }
+    pub fn recv(self: &mut Self, buf: []mut u8) IoError!usize { recv_dgram(self.fd, buf) }
 
     /// Allows sending to a broadcast address (`SO_BROADCAST`).
     pub fn set_broadcast(self: &mut Self, on: bool) IoError!void {
@@ -2207,4 +2262,17 @@ test "a Unix socket path must fit sun_path" {
     }
     netcap.retire_net(n)
     testing.expect(bad)?
+}
+
+test "UnixDatagram receives a datagram sent by send_unix_datagram" {
+    let n = netcap.make_net()
+    defer netcap.retire_net(n)
+    var pb = StrBuf(80).init()
+    let _ = pb.print("charmi-net-dgram-test-{}.sock", process.id())
+    let sock = pb.as_str().as_bytes()
+    defer let d = UnixDatagram.bind(&n, sock)?
+    let sent = send_unix_datagram(&n, sock, "READY=1")?
+    var buf: [32]u8 = [0u8] ** 32
+    let got = d.recv_timeout(&mut buf, Duration.from_secs(2))? ?? 0
+    testing.expect(sent == 7 and got == 7 and mem.eql(buf.slice(0, got) ?? "", "READY=1"))?
 }

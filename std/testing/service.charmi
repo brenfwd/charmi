@@ -1,0 +1,534 @@
+// std.testing.service: multi-instance service test harness (`ServiceCluster`).
+//
+// Starts N instances of a compiled Charmi binary under one isolated temporary
+// root (separate state, log, cache, home and config directories, free loopback
+// ports, and per-instance `$NOTIFY_SOCKET` datagram sockets), waits for each
+// instance's `READY=1`, and stops them gracefully with `SIGTERM`.
+//
+//     defer var cluster = service.ServiceCluster.init(&env, "my-app", bin_path)?
+//     cluster.write_shared_config("shared = true\n")?
+//     let a = cluster.start_instance("alpha", "listen = \"127.0.0.1:{PORT}\"\n", Duration.from_secs(10))?
+//     let b = cluster.start_instance("beta", "listen = \"127.0.0.1:{PORT}\"\n", Duration.from_secs(10))?
+//     // ... talk to cluster.instance(a) and cluster.instance(b) ...
+//     testing.expect(cluster.stop_all(Duration.from_secs(10))?)?
+
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.io.IoError
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.net
+import std.process
+import std.process.Child
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.testing
+import std.time.Duration
+
+/// Errors returned by `ServiceCluster`.
+pub const ClusterError = enum {
+    OutOfMemory,
+    Io(IoError),
+    SetupFailed,
+    SpawnFailed,
+    ReadyTimeout,
+    ExitedEarly,
+    InvalidIndex,
+}
+
+/// Result of stopping one running instance gracefully.
+pub const StopResult = struct {
+    pub status: ExitStatus,
+    pub saw_stopping: bool,
+}
+
+/// One started service instance inside a `ServiceCluster`.
+pub const InstanceHandle = linear struct {
+    name_buf: List(u8),
+    port_num: u16,
+    addr_buf: List(u8),
+    state_buf: List(u8),
+    logs_buf: List(u8),
+    cache_buf: List(u8),
+    cfg_file_buf: List(u8),
+    notify_sock: net.UnixDatagram,
+    child: ?Child,
+    saw_stopping: bool,
+
+    /// The instance's name (`--instance NAME`).
+    pub fn name(self: &Self) []u8 { self.name_buf.as_slice() }
+
+    /// The free loopback port allocated for this instance (substituted for `{PORT}`).
+    pub fn port(self: &Self) u16 { self.port_num }
+
+    /// `"127.0.0.1:<port>"`.
+    pub fn addr(self: &Self) []u8 { self.addr_buf.as_slice() }
+
+    /// This instance's isolated `$STATE_DIRECTORY`.
+    pub fn state_dir(self: &Self) []u8 { self.state_buf.as_slice() }
+
+    /// This instance's isolated `$LOGS_DIRECTORY`.
+    pub fn logs_dir(self: &Self) []u8 { self.logs_buf.as_slice() }
+
+    /// This instance's isolated `$CACHE_DIRECTORY`.
+    pub fn cache_dir(self: &Self) []u8 { self.cache_buf.as_slice() }
+
+    /// Path of this instance's TOML config file (`<root>/etc/<app>/<name>.toml`).
+    pub fn config_file(self: &Self) []u8 { self.cfg_file_buf.as_slice() }
+
+    /// Whether this instance is still running (not yet stopped).
+    pub fn is_running(self: &Self) bool { self.child.is_some() }
+
+    /// Waits up to `timeout` for a datagram containing `want` (e.g. `"WATCHDOG=1"`, `"STOPPING=1"`).
+    pub fn wait_notify(self: &Self, want: []u8, timeout: Duration) IoError!bool {
+        wait_datagram(&self.notify_sock, want, timeout)
+    }
+
+    /// Sends `SIGTERM`, watches for `STOPPING=1`, and waits for the process to exit.
+    pub fn stop(self: &mut Self, timeout: Duration) ClusterError!StopResult {
+        let child = mem.replace(?Child, &mut self.child, None) ?? return Ok(StopResult {
+                status: ExitStatus.Exited(0),
+                saw_stopping: self.saw_stopping
+            })
+        var proc = child
+        if proc.terminate() is Err(e) {
+            let _ = proc.kill()
+            let _ = proc.wait()
+            return Err(ClusterError.Io(e))
+        }
+        // Check for STOPPING=1 without blocking indefinitely if the app doesn't send one.
+        let saw = match wait_datagram(&self.notify_sock, "STOPPING=1", timeout) {
+            Ok(found) => found,
+            Err(_) => false,
+        }
+        if saw { self.saw_stopping = true }
+        let st = match proc.wait() {
+            Ok(s) => s,
+            Err(e) => return Err(ClusterError.Io(e)),
+        }
+        Ok(StopResult { status: st, saw_stopping: self.saw_stopping })
+    }
+
+    fn deinit(self: Self) void {
+        let InstanceHandle {
+            name_buf,
+            port_num: _,
+            addr_buf,
+            state_buf,
+            logs_buf,
+            cache_buf,
+            cfg_file_buf,
+            notify_sock,
+            child,
+            saw_stopping: _,
+        } = self
+        if child is Some(c) {
+            var proc = c
+            let _ = proc.terminate()
+            let _ = proc.wait()
+        }
+        notify_sock.close()
+        name_buf.deinit()
+        addr_buf.deinit()
+        state_buf.deinit()
+        logs_buf.deinit()
+        cache_buf.deinit()
+        cfg_file_buf.deinit()
+    }
+}
+
+/// Manages N isolated instances of a Charmi service binary under one temp root.
+pub const ServiceCluster = linear struct {
+    env: &Env,
+    alloc: Allocator,
+    temp: fs.TempDir,
+    app_name: List(u8),
+    binary: List(u8),
+    etc_dir: List(u8),
+    cfg_dir: List(u8),
+    instances: List(InstanceHandle),
+
+    /// Creates an isolated temp root for `app_name` and its compiled `binary`.
+    pub fn init(env: &Env, app_name: []u8, binary: []u8) ClusterError!ServiceCluster {
+        let alloc = env.allocator()
+        let stamp = env.clock().now().nanos()
+        defer var seed_name = List(u8).init(alloc)
+        if append_slices(&mut seed_name, &["svc-", app_name, "-"]).is_err() or
+            push_u64(&mut seed_name, process.id() as u64).is_err() or
+            push_u64(&mut seed_name, stamp).is_err() {
+            return Err(ClusterError.OutOfMemory)
+        }
+        var ctx = testing.Context.init(seed_name.as_slice())
+        let temp = match fs.TempDir.test_fixture(&mut ctx) {
+            Ok(d) => d,
+            Err(_) => return Err(ClusterError.SetupFailed),
+        }
+        errdefer temp.deinit()
+        errdefer var app_copy = copy_bytes(alloc, app_name)?
+        errdefer var bin_copy = copy_bytes(alloc, binary)?
+        errdefer var etc_dir = join_path(alloc, &[temp.path(), "/etc"])?
+        errdefer var cfg_dir = join_path(alloc, &[etc_dir.as_slice(), "/", app_name])?
+        if env.fs().create_dir_all(cfg_dir.as_slice()) is Err(e) {
+            return Err(ClusterError.Io(e))
+        }
+        Ok(ServiceCluster {
+            env: env,
+            alloc: alloc,
+            temp: temp,
+            app_name: app_copy,
+            binary: bin_copy,
+            etc_dir: etc_dir,
+            cfg_dir: cfg_dir,
+            instances: List(InstanceHandle).init(alloc),
+        })
+    }
+
+    /// Allocates a free ephemeral loopback TCP port (`127.0.0.1:0`).
+    pub fn free_port(env: &Env) IoError!u16 {
+        defer let listener = net.TcpListener.bind(env.net(), "127.0.0.1:0")?
+        let addr = listener.local_addr()?
+        Ok(addr.port())
+    }
+
+    /// The temp root directory holding all instance directories.
+    pub fn root(self: &Self) []u8 { self.temp.path() }
+
+    /// The shared config directory (`<root>/etc/<app_name>`).
+    pub fn config_dir(self: &Self) []u8 { self.cfg_dir.as_slice() }
+
+    /// Writes the shared `<app_name>.toml` file in `config_dir()`.
+    pub fn write_shared_config(self: &Self, content: []u8) ClusterError!void {
+        defer var path = join_path(self.alloc, &[
+            self.cfg_dir.as_slice(),
+            "/",
+            self.app_name.as_slice(),
+            ".toml",
+        ])?
+        if self.env.fs().write_file(path.as_slice(), content) is Err(e) {
+            return Err(ClusterError.Io(e))
+        }
+        Ok()
+    }
+
+    /// Number of started instances.
+    pub fn len(self: &Self) usize { self.instances.len() }
+
+    /// Whether no instances have been started yet.
+    pub fn is_empty(self: &Self) bool { self.len() == 0 }
+
+    /// Borrows instance `idx`.
+    pub fn instance(self: &Self, idx: usize) ?&InstanceHandle { self.instances.get(idx) }
+
+    /// Mutably borrows instance `idx`.
+    pub fn instance_mut(self: &mut Self, idx: usize) ?&mut InstanceHandle {
+        self.instances.get_mut(idx)
+    }
+
+    /// Starts instance `inst_name` with `config_toml` (every `{PORT}` replaced by a fresh
+    /// loopback port), waits for `READY=1` up to `ready_timeout`, and returns its index.
+    pub fn start_instance(
+        self: &mut Self,
+        inst_name: []u8,
+        config_toml: []u8,
+        ready_timeout: Duration,
+    ) ClusterError!usize {
+        let port = match Self.free_port(self.env) {
+            Ok(p) => p,
+            Err(e) => return Err(ClusterError.Io(e)),
+        }
+        let idx = self.instances.len()
+        errdefer var name_buf = copy_bytes(self.alloc, inst_name)?
+        errdefer var addr_buf = format_addr(self.alloc, port)?
+        errdefer var state_buf = join_path(self.alloc, &[self.temp.path(), "/state/", inst_name])?
+        errdefer var logs_buf = join_path(self.alloc, &[self.temp.path(), "/logs/", inst_name])?
+        errdefer var cache_buf = join_path(self.alloc, &[self.temp.path(), "/cache/", inst_name])?
+        defer var home_buf = join_path(self.alloc, &[self.temp.path(), "/home/", inst_name])?
+        errdefer var cfg_file_buf = join_path(self.alloc, &[
+            self.cfg_dir.as_slice(),
+            "/",
+            inst_name,
+            ".toml",
+        ])?
+        self.ensure_dirs(&[
+            state_buf.as_slice(),
+            logs_buf.as_slice(),
+            cache_buf.as_slice(),
+            home_buf.as_slice(),
+        ])?
+        self.write_instance_config(cfg_file_buf.as_slice(), config_toml, port)?
+        defer var sock_path = self.make_sock_path(idx)?
+        errdefer let notify_sock = self.bind_notify(sock_path.as_slice())?
+        let child = self.spawn_and_await_ready(
+            inst_name,
+            sock_path.as_slice(),
+            state_buf.as_slice(),
+            logs_buf.as_slice(),
+            cache_buf.as_slice(),
+            home_buf.as_slice(),
+            &notify_sock,
+            ready_timeout,
+        )?
+        let handle = InstanceHandle {
+            name_buf: name_buf,
+            port_num: port,
+            addr_buf: addr_buf,
+            state_buf: state_buf,
+            logs_buf: logs_buf,
+            cache_buf: cache_buf,
+            cfg_file_buf: cfg_file_buf,
+            notify_sock: notify_sock,
+            child: Some(child),
+            saw_stopping: false,
+        }
+        if self.instances.try_push(handle) is Err((_, h)) {
+            h.deinit()
+            return Err(ClusterError.OutOfMemory)
+        }
+        Ok(idx)
+    }
+
+    fn ensure_dirs(self: &Self, dirs: [][]u8) ClusterError!void {
+        for dir in dirs {
+            if self.env.fs().create_dir_all(dir) is Err(e) { return Err(ClusterError.Io(e)) }
+        }
+        Ok()
+    }
+
+    fn bind_notify(self: &Self, sock_path: []u8) ClusterError!net.UnixDatagram {
+        match net.UnixDatagram.bind(self.env.net(), sock_path) {
+            Ok(s) => Ok(s),
+            Err(e) => Err(ClusterError.Io(e)),
+        }
+    }
+
+    fn write_instance_config(
+        self: &Self,
+        path: []u8,
+        config_toml: []u8,
+        port: u16,
+    ) ClusterError!void {
+        defer var rendered = expand_port(self.alloc, config_toml, port)?
+        if self.env.fs().write_file(path, rendered.as_slice()) is Err(e) {
+            return Err(ClusterError.Io(e))
+        }
+        Ok()
+    }
+
+    fn make_sock_path(self: &Self, idx: usize) ClusterError!List(u8) {
+        errdefer var sock_path = List(u8).init(self.alloc)
+        if append_slices(&mut sock_path, &[self.temp.path(), "/n-"]).is_err() or
+            push_u64(&mut sock_path, idx as u64).is_err() or
+            sock_path.extend_from_slice(".sock").is_err() {
+            return Err(ClusterError.OutOfMemory)
+        }
+        Ok(sock_path)
+    }
+
+    fn spawn_and_await_ready(
+        self: &Self,
+        inst_name: []u8,
+        sock_path: []u8,
+        state_dir: []u8,
+        logs_dir: []u8,
+        cache_dir: []u8,
+        home_dir: []u8,
+        notify_sock: &net.UnixDatagram,
+        ready_timeout: Duration,
+    ) ClusterError!Child {
+        defer var env_notify = join_path(self.alloc, &["NOTIFY_SOCKET=", sock_path])?
+        defer var env_xdg = join_path(self.alloc, &["XDG_CONFIG_HOME=", self.etc_dir.as_slice()])?
+        defer var env_state = join_path(self.alloc, &["STATE_DIRECTORY=", state_dir])?
+        defer var env_logs = join_path(self.alloc, &["LOGS_DIRECTORY=", logs_dir])?
+        defer var env_cache = join_path(self.alloc, &["CACHE_DIRECTORY=", cache_dir])?
+        defer var env_home = join_path(self.alloc, &["HOME=", home_dir])?
+        let path_val = self.env.vars().get("PATH") ?? "/usr/bin:/bin"
+        defer var env_path = join_path(self.alloc, &["PATH=", path_val])?
+        let env_entries: [_][]u8 = [
+            env_notify.as_slice(),
+            env_xdg.as_slice(),
+            env_state.as_slice(),
+            env_logs.as_slice(),
+            env_cache.as_slice(),
+            env_home.as_slice(),
+            env_path.as_slice(),
+        ]
+        let argv: [_][]u8 = [self.binary.as_slice(), "--instance", inst_name]
+        var cmd = Command.init(&argv)
+        cmd.env = Some(&env_entries)
+        cmd.stdin = Stdio.Null
+        cmd.stdout = Stdio.Null
+        cmd.stderr = Stdio.Null
+        let child = match self.env.spawner().spawn(self.alloc, &cmd) {
+            Ok(c) => c,
+            Err(_) => return Err(ClusterError.SpawnFailed),
+        }
+        let ready = match wait_datagram(notify_sock, "READY=1", ready_timeout) {
+            Ok(r) => r,
+            Err(e) => {
+                var proc = child
+                let _ = proc.kill()
+                let _ = proc.wait()
+                return Err(ClusterError.Io(e))
+            },
+        }
+        if not ready {
+            var proc = child
+            let _ = proc.kill()
+            let _ = proc.wait()
+            return Err(ClusterError.ReadyTimeout)
+        }
+        Ok(child)
+    }
+
+    /// Stops instance `idx` gracefully via `SIGTERM`.
+    pub fn stop_instance(self: &mut Self, idx: usize, timeout: Duration) ClusterError!StopResult {
+        let inst = self.instances.get_mut(idx) ?? return Err(ClusterError.InvalidIndex)
+        inst.stop(timeout)
+    }
+
+    /// Stops every still-running instance gracefully via `SIGTERM`.  True iff all exited 0.
+    pub fn stop_all(self: &mut Self, timeout: Duration) ClusterError!bool {
+        var all_ok = true
+        for i in 0..self.instances.len() {
+            let inst = self.instances.get_mut(i) ?? break
+            if not inst.is_running() { continue }
+            let res = inst.stop(timeout)?
+            if not res.status.success() { all_ok = false }
+        }
+        Ok(all_ok)
+    }
+
+    /// Stops any still-running instances, closes sockets, and removes the temp root.
+    @release
+    pub fn deinit(self: Self) void {
+        let ServiceCluster {
+            env: _,
+            alloc: _,
+            temp,
+            app_name,
+            binary,
+            etc_dir,
+            cfg_dir,
+            instances,
+        } = self
+        var insts = instances
+        let rest = for h in insts.drain() { h.deinit() }
+        rest.free_empty()
+        cfg_dir.deinit()
+        etc_dir.deinit()
+        binary.deinit()
+        app_name.deinit()
+        temp.deinit()
+    }
+}
+
+// Waits for a datagram containing `want` (as a whole message or line) within `timeout`.
+fn wait_datagram(sock: &net.UnixDatagram, want: []u8, timeout: Duration) IoError!bool {
+    var buf: [512]u8 = [0u8] ** 512
+    // Bound loop iterations so a noisy sender cannot spin forever.
+    for _ in 0..64 {
+        let n = match sock.recv_timeout(&mut buf, timeout)? {
+            Some(k) => k,
+            None => return Ok(false),
+        }
+        let msg = buf.slice(0, n) ?? ""
+        if contains_line(msg, want) { return Ok(true) }
+    }
+    Ok(false)
+}
+
+fn contains_line(msg: []u8, want: []u8) bool {
+    var pos: usize = 0
+    while pos <= msg.len {
+        let end = match mem.index_of(u8, msg.slice(pos, msg.len) ?? "", b'\n') {
+            Some(off) => pos +% off,
+            None => msg.len,
+        }
+        let line = msg.slice(pos, end) ?? ""
+        if mem.eql(line, want) { return true }
+        if end == msg.len { break }
+        pos = end +% 1
+    }
+    false
+}
+
+fn copy_bytes(alloc: Allocator, s: []u8) ClusterError!List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    if out.extend_from_slice(s).is_err() { return Err(ClusterError.OutOfMemory) }
+    Ok(out)
+}
+
+fn join_path(alloc: Allocator, parts: [][]u8) ClusterError!List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    if append_slices(&mut out, parts).is_err() { return Err(ClusterError.OutOfMemory) }
+    Ok(out)
+}
+
+fn append_slices(out: &mut List(u8), parts: [][]u8) AllocError!void {
+    for p in parts { out.extend_from_slice(p)? }
+    Ok()
+}
+
+fn push_u64(out: &mut List(u8), val: u64) AllocError!void {
+    var digits: [24]u8 = [0u8] ** 24
+    var n = val
+    var len: usize = 0
+    if n == 0 {
+        digits[0] = b'0'
+        len = 1
+    } else {
+        while n > 0 and len < digits.len {
+            digits[len] = b'0' +% (n % 10).truncate(u8)
+            len +%= 1
+            // fmt-allow: compound-assign wasm seed predates /=
+            n = n / 10
+        }
+    }
+    while len > 0 {
+        len -%= 1
+        if len < digits.len { out.push(digits[len])? }
+    }
+    Ok()
+}
+
+fn format_addr(alloc: Allocator, port: u16) ClusterError!List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    if out.extend_from_slice("127.0.0.1:").is_err() or push_u64(&mut out, port as u64).is_err() {
+        return Err(ClusterError.OutOfMemory)
+    }
+    Ok(out)
+}
+
+fn expand_port(alloc: Allocator, template: []u8, port: u16) ClusterError!List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    let token = "{PORT}"
+    var pos: usize = 0
+    while pos < template.len {
+        let rest = template.slice(pos, template.len) ?? ""
+        match mem.index_of_slice(u8, rest, token) {
+            Some(off) => {
+                if out.extend_from_slice(rest.slice(0, off) ?? "").is_err() or
+                    push_u64(&mut out, port as u64).is_err() {
+                    return Err(ClusterError.OutOfMemory)
+                }
+                pos = pos +% off +% token.len
+            },
+            None => {
+                if out.extend_from_slice(rest).is_err() { return Err(ClusterError.OutOfMemory) }
+                break
+            },
+        }
+    }
+    Ok(out)
+}
+
+test "contains_line and expand_port" (alloc: Allocator) {
+    testing.expect(contains_line("READY=1", "READY=1"))?
+    testing.expect(contains_line("STATUS=ok\nREADY=1\n", "READY=1"))?
+    testing.expect(not contains_line("READY=10", "READY=1"))?
+    defer let cfg = expand_port(alloc, "listen = \"127.0.0.1:{PORT}\"\nport = {PORT}\n", 12345)?
+    testing.expect_eq([]u8, "listen = \"127.0.0.1:12345\"\nport = 12345\n", cfg.as_slice())?
+}
