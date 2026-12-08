@@ -49,6 +49,14 @@ zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes o
   Read a `ZlibReader` with `io.read_to_end(zlib.ZlibReader, &mut r, &mut
   out)` rather than through a `dyn io.Reader`, which the recursion check
   refuses (P0201).
+* Many small messages, one encoder: keep `var e = zlib.encoder(alloc, 6)?` and call `zlib.compress_with(&mut e,
+  msg, &mut out)?` per message (raw: `deflate.compress_with`).  The encoder's 340 KiB state is allocated once and
+  is fresh again after every call (a hash-head clear, no allocation); the output is the bytes `compress` gives.
+* `zip.Archive` reads zip archives (safe by default, `zip.Limits`); `zip.Writer` builds them: `var w =
+  zip.Writer.init(alloc, zip.WriteOptions { level: 6, mtime: t })`, `w.add(name, data)?` (deflated when that is
+  smaller, else stored), `w.add_dir(name)?`, `w.add_with(name, data, kind, mode)?`, `w.finish()?`, then
+  `w.as_slice()`.  Names must pass `zip.is_safe_name` and not repeat (ASCII case folded), so what a `Writer` makes
+  `Archive.open` accepts; the same input gives the same bytes.  No ZIP64: 4 GiB or 65535 entries are refused.
 * `adler32.adler32(data)` (and the streaming `Adler32`) is zlib's
   checksum; gzip's CRC-32 is `std.hash.crc32`.  Both run at compile time
   too.

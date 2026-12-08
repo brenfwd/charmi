@@ -1,0 +1,246 @@
+// std.bytes: a cursor over a byte slice to read from and a growing buffer to write to, for hand-framed formats.
+//
+//     import std.bytes
+//
+//     var r = bytes.Reader.init(packet)
+//     let version = r.byte()?
+//     let len = r.u16_be()?                  // big- and little-endian ints: u16/u32/u64 + _be/_le
+//     let body = r.take(len as usize)?       // a slice of `packet`, bounds-checked
+//     let n = r.uvarint()?                   // LEB128
+//
+//     var w = bytes.Writer.init(alloc)
+//     defer w.deinit()
+//     w.byte(1)?
+//     w.u32_le(7)?
+//     w.uvarint(300)?
+//
+// Every read checks the bytes left and returns `BytesError.Truncated(offset)`; a varint that does not fit 64 bits or
+// is not minimal is `Overlong(offset)`.  A failed read leaves the cursor where it was.  For typed, schema-driven
+// messages use std.wire; this is the plain cursor under it.  Pure safe Charmi.
+
+import std.collections.List
+import std.mem
+import std.testing
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+// A LEB128 u64 is at most ten bytes; the tenth carries one bit.
+const VARINT_MAX_BYTES: usize = 10
+
+pub const BytesError = enum {
+    /// Fewer bytes were left than the read needs; the offset is where the read began.
+    Truncated(usize),
+    /// A varint longer than ten bytes, with a tenth byte above 1 (over 64 bits), or with a trailing zero byte
+    /// (not minimal); the offset is where it began.
+    Overlong(usize),
+}
+
+/// A read position in `data`.  Holds the slice; slices it returns borrow `data`.
+pub const Reader = struct {
+    data: []u8,
+    pos: usize,
+
+    pub fn init(data: []u8) Reader { Reader { data: data, pos: 0 } }
+
+    /// Bytes not yet read.
+    pub fn remaining(self: &Self) usize { self.data.len -% self.pos }
+
+    /// The next `n` bytes, and the cursor moves past them.
+    pub fn take(self: &mut Self, n: usize) BytesError![]u8 {
+        let end = self.pos.checked_add(n) ?? return Err(BytesError.Truncated(self.pos))
+        let s = self.data.slice(self.pos, end) ?? return Err(BytesError.Truncated(self.pos))
+        self.pos = end
+        Ok(s)
+    }
+
+    /// Moves past `n` bytes.
+    pub fn skip(self: &mut Self, n: usize) BytesError!void {
+        self.take(n)?
+        Ok()
+    }
+
+    /// Everything left; the cursor moves to the end.
+    pub fn rest(self: &mut Self) []u8 {
+        let s = self.data.slice(self.pos, self.data.len) ?? ""
+        self.pos = self.data.len
+        s
+    }
+
+    /// Everything left, without moving.
+    pub fn peek(self: &Self) []u8 { self.data.slice(self.pos, self.data.len) ?? "" }
+
+    pub fn byte(self: &mut Self) BytesError!u8 {
+        let s = self.take(1)?
+        Ok(*(s.get(0) ?? return Err(BytesError.Truncated(self.pos))))
+    }
+
+    pub fn u16_be(self: &mut Self) BytesError!u16 { Ok(self.uint(2, true)?.truncate(u16)) }
+    pub fn u16_le(self: &mut Self) BytesError!u16 { Ok(self.uint(2, false)?.truncate(u16)) }
+    pub fn u32_be(self: &mut Self) BytesError!u32 { Ok(self.uint(4, true)?.truncate(u32)) }
+    pub fn u32_le(self: &mut Self) BytesError!u32 { Ok(self.uint(4, false)?.truncate(u32)) }
+    pub fn u64_be(self: &mut Self) BytesError!u64 { self.uint(8, true) }
+    pub fn u64_le(self: &mut Self) BytesError!u64 { self.uint(8, false) }
+
+    /// An unsigned LEB128 integer (at most 64 bits, minimal form).
+    pub fn uvarint(self: &mut Self) BytesError!u64 {
+        let start = self.pos
+        var v: u64 = 0
+        var i: usize = 0
+        while i < VARINT_MAX_BYTES {
+            let b = match self.byte() {
+                Ok(b) => b,
+                Err(e) => {
+                    self.pos = start
+                    return Err(e)
+                },
+            }
+            let low = (b & 0x7f) as u64
+            if i == VARINT_MAX_BYTES - 1 and low > 1 {
+                self.pos = start
+                return Err(BytesError.Overlong(start))
+            }
+            v |= low.shl_wrapping((i * 7) as u64)
+            if b & 0x80 == 0 {
+                if b == 0 and i > 0 {
+                    self.pos = start
+                    return Err(BytesError.Overlong(start))
+                }
+                return Ok(v)
+            }
+            i += 1
+        }
+        self.pos = start
+        Err(BytesError.Overlong(start))
+    }
+
+    // `n` (1..=8) bytes as an integer.
+    fn uint(self: &mut Self, n: usize, big: bool) BytesError!u64 {
+        let b = self.take(n)?
+        var v: u64 = 0
+        var shift: u64 = 0
+        for x in b {
+            if big {
+                v = (v << 8) | (x as u64)
+            } else {
+                v |= (x as u64).shl_wrapping(shift)
+                shift +%= 8
+            }
+        }
+        Ok(v)
+    }
+}
+
+/// A growing byte buffer.
+pub const Writer = struct {
+    buf: List(u8),
+
+    pub fn init(alloc: Allocator) Writer { Writer { buf: List(u8).init(alloc) } }
+
+    pub fn len(self: &Self) usize { self.buf.len() }
+
+    pub fn as_slice(self: &Self) []u8 { self.buf.as_slice() }
+
+    /// The bytes as a list the caller owns.
+    pub fn into_list(self: Self) List(u8) { self.buf }
+
+    pub fn clear(self: &mut Self) void { self.buf.clear() }
+
+    pub fn deinit(self: Self) void {
+        let Writer { buf } = self
+        buf.deinit()
+    }
+
+    pub fn byte(self: &mut Self, b: u8) AllocError!void { self.buf.push(b) }
+
+    /// `b` as is.
+    pub fn bytes(self: &mut Self, b: []u8) AllocError!void { self.buf.extend_from_slice(b) }
+
+    pub fn u16_be(self: &mut Self, v: u16) AllocError!void { self.uint(v as u64, 2, true) }
+    pub fn u16_le(self: &mut Self, v: u16) AllocError!void { self.uint(v as u64, 2, false) }
+    pub fn u32_be(self: &mut Self, v: u32) AllocError!void { self.uint(v as u64, 4, true) }
+    pub fn u32_le(self: &mut Self, v: u32) AllocError!void { self.uint(v as u64, 4, false) }
+    pub fn u64_be(self: &mut Self, v: u64) AllocError!void { self.uint(v, 8, true) }
+    pub fn u64_le(self: &mut Self, v: u64) AllocError!void { self.uint(v, 8, false) }
+
+    /// An unsigned LEB128 integer in its minimal form.
+    pub fn uvarint(self: &mut Self, v: u64) AllocError!void {
+        var rest = v
+        while rest >= 0x80 {
+            self.buf.push(rest.truncate(u8) | 0x80)?
+            rest = rest >> 7
+        }
+        self.buf.push(rest.truncate(u8))
+    }
+
+    // The low `n` bytes of `v`, in byte order `big`.
+    fn uint(self: &mut Self, v: u64, n: usize, big: bool) AllocError!void {
+        var i: usize = 0
+        while i < n {
+            let k = if big { n - 1 - i } else { i }
+            self.buf.push(v.shr_wrapping((k * 8) as u64).truncate(u8))?
+            i += 1
+        }
+        Ok()
+    }
+}
+
+test "ints read back in both byte orders" (alloc: Allocator) {
+    var w = Writer.init(alloc)
+    defer w.deinit()
+    w.byte(7)?
+    w.u16_be(0x0102)?
+    w.u16_le(0x0102)?
+    w.u32_be(0x01020304)?
+    w.u32_le(0x01020304)?
+    w.u64_be(0x0102030405060708)?
+    w.u64_le(0x0102030405060708)?
+    testing.expect(mem.eql(w.as_slice().slice(1, 3) ?? "", &[1u8, 2]))?
+    testing.expect(mem.eql(w.as_slice().slice(3, 5) ?? "", &[2u8, 1]))?
+    var r = Reader.init(w.as_slice())
+    testing.expect(r.byte()? == 7)?
+    testing.expect(r.u16_be()? == 0x0102 and r.u16_le()? == 0x0102)?
+    testing.expect(r.u32_be()? == 0x01020304 and r.u32_le()? == 0x01020304)?
+    testing.expect(r.u64_be()? == 0x0102030405060708 and r.u64_le()? == 0x0102030405060708)?
+    testing.expect(r.remaining() == 0)?
+}
+
+test "a short read is Truncated at its offset and does not move the cursor" {
+    var r = Reader.init(&[1u8, 2, 3])
+    testing.expect(r.u16_be()? == 0x0102)?
+    testing.expect(r.u32_le() is Err(BytesError.Truncated(2)))?
+    testing.expect(r.remaining() == 1 and r.byte()? == 3)?
+    testing.expect(r.take(1) is Err(BytesError.Truncated(3)))?
+    testing.expect(r.take(usize.MAX) is Err(BytesError.Truncated(3)))?
+    testing.expect(r.skip(1) is Err(BytesError.Truncated(3)))?
+}
+
+test "take, peek, rest and skip slice the input" {
+    var r = Reader.init("abcdef")
+    testing.expect(r.take(2)? == "ab")?
+    r.skip(1)?
+    testing.expect(r.peek() == "def" and r.rest() == "def" and r.rest() == "")?
+}
+
+test "varints round-trip and refuse overlong forms" (alloc: Allocator) {
+    var w = Writer.init(alloc)
+    defer w.deinit()
+    w.uvarint(0)?
+    w.uvarint(127)?
+    w.uvarint(128)?
+    w.uvarint(300)?
+    w.uvarint(u64.MAX)?
+    testing.expect(mem.eql(w.as_slice().slice(0, 4) ?? "", &[0u8, 0x7f, 0x80, 1]))?
+    var r = Reader.init(w.as_slice())
+    testing.expect(r.uvarint()? == 0 and r.uvarint()? == 127 and r.uvarint()? == 128)?
+    testing.expect(r.uvarint()? == 300 and r.uvarint()? == u64.MAX and r.remaining() == 0)?
+
+    var cut = Reader.init(&[0x80u8, 0x80])
+    testing.expect(cut.uvarint() is Err(BytesError.Truncated(2)) and cut.remaining() == 2)?
+    var padded = Reader.init(&[0x80u8, 0])
+    testing.expect(padded.uvarint() is Err(BytesError.Overlong(0)))?
+    var wide = Reader.init(&[0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2])
+    testing.expect(wide.uvarint() is Err(BytesError.Overlong(0)))?
+    var long = Reader.init(&[0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 1])
+    testing.expect(long.uvarint() is Err(BytesError.Overlong(0)))?
+}
