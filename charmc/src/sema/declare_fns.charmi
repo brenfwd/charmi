@@ -59,6 +59,7 @@ import sema.type_eval.Scope
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind.is_linear
 import sema.types_names.put_bound
 import sema.types_names.write_type
 import sema.untaken
@@ -67,6 +68,7 @@ import sema.visibility
 import std.collections.List
 import std.mem
 import support.ids
+import support.ids.ModId
 import support.ids.SymId
 import support.ids.TypeId
 
@@ -760,6 +762,189 @@ fn test_index(ck: &Checker, sym: SymId) ?usize {
     None
 }
 
+fn fn_package_key(ck: &mut Checker, module: ModId) Abort!Text {
+    let mod = ck.res.module(module) ?? return Ok(diagnostics.EMPTY)
+    if mod.under_std { return ck.ts.name("<std>") }
+    let dir = ck.ds.get_text(mod.package_dir)
+    if dir.len == 0 { return Ok(diagnostics.EMPTY) }
+    ck.ts.name(dir)
+}
+
+fn nominal_mod(ts: &Types, t: TypeId) ?ModId {
+    if ts.struct_of(t) is Some(s) { return s.module }
+    if ts.enum_of(t) is Some(e) { return e.module }
+    None
+}
+
+fn owner_export_vis(ts: &Types, owner: TypeId) types.AssocVis {
+    if ts.struct_of(owner) is Some(s) {
+        if s.test_exported { return types.AssocVis.PubTest }
+        if s.exported { return types.AssocVis.Pub }
+        if s.package_exported { return types.AssocVis.PubPackage }
+        return types.AssocVis.Private
+    }
+    if ts.enum_of(owner) is Some(e) {
+        if e.test_exported { return types.AssocVis.PubTest }
+        if e.exported { return types.AssocVis.Pub }
+        if e.package_exported { return types.AssocVis.PubPackage }
+        return types.AssocVis.Private
+    }
+    types.AssocVis.Private
+}
+
+fn consumer_vis(ts: &Types, owner: ?TypeId, head: ast.ItemHead) types.AssocVis {
+    let fvis = if head.pub_test {
+        types.AssocVis.PubTest
+    } else if head.is_pub {
+        types.AssocVis.Pub
+    } else if head.pub_package {
+        types.AssocVis.PubPackage
+    } else {
+        types.AssocVis.Private
+    }
+    let Some(o) = owner else { return fvis }
+    let ovis = owner_export_vis(ts, o)
+    match (ovis, fvis) {
+        (types.AssocVis.Private, _) | (_, types.AssocVis.Private) => types.AssocVis.Private,
+        (types.AssocVis.PubTest, _) | (_, types.AssocVis.PubTest) => types.AssocVis.PubTest,
+        (types.AssocVis.PubPackage, _) |
+            (_, types.AssocVis.PubPackage) => types.AssocVis.PubPackage,
+        _ => types.AssocVis.Pub,
+    }
+}
+
+fn is_same_mod_linear_param(
+    ck: &mut Checker,
+    module: ModId,
+    owner: ?TypeId,
+    h: &hir.HFunction,
+    i: usize,
+) Abort!?TypeId {
+    let lid = ck.hir.typed_at(hir.LocalId, h.params, i) ?? return Ok(None)
+    let pty = ck.hir.local(lid)?.ty
+    if owner is Some(o) and o == pty and i == 0 { return Ok(None) }
+    let pm = nominal_mod(&ck.ts, pty) ?? return Ok(None)
+    if pm != module { return Ok(None) }
+    if not is_linear(&mut ck.ts, pty)? { return Ok(None) }
+    Ok(Some(pty))
+}
+
+fn format_consumer_sig(
+    ck: &Checker,
+    owner: ?TypeId,
+    d: &ast.FnDecl,
+    h: &hir.HFunction,
+    callee: &mut List(u8),
+    params: &mut List(u8),
+) Abort!void {
+    if owner is Some(o) {
+        let oname = if ck.ts.struct_of(o) is Some(s) {
+            ck.ts.text(s.name)
+        } else if ck.ts.enum_of(o) is Some(e) {
+            ck.ts.text(e.name)
+        } else {
+            ""
+        }
+        if oname.len > 0 {
+            callee.extend_from_slice(oname)?
+            callee.push(b'.')?
+        }
+    }
+    callee.extend_from_slice(ck.ast.name(d.name))?
+    let nparams = h.params.len as usize
+    for i in 0usize..nparams {
+        if i > 0 { params.extend_from_slice(", ")? }
+        let lid = ck.hir.typed_at(hir.LocalId, h.params, i) ?? continue
+        let nm = ck.ds.get_text(ck.hir.local(lid)?.name)
+        params.extend_from_slice(if nm.len == 0 or nm == "_" { "_" } else { nm })?
+    }
+    Ok()
+}
+
+fn init_fn_vis_ctx(
+    ck: &mut Checker,
+    hfn: &mut hir.HFunction,
+    module: ModId,
+    is_test_item: bool,
+    pub_test: bool,
+) Abort!void {
+    hfn.module = Some(module)
+    hfn.package_key = fn_package_key(ck, module)?
+    hfn.in_test = ck.v.in_test or is_test_item or pub_test
+    Ok()
+}
+
+/// Records same-module non-`self` consumers (such as `Ledger.init(boot: LedgerBoot)` or
+/// `Window.closed_by_world(self, proof: ClosedByWorld)`) on each linear nominal parameter type.
+fn record_same_module_consumers(
+    ck: &mut Checker,
+    fid: FnId,
+    module: ModId,
+    owner: ?TypeId,
+    d: &ast.FnDecl,
+    skip: bool,
+) Abort!void {
+    if skip { return Ok() }
+    let h = *ck.hir.func(fid)?
+    if h.params.len == 0 or h.params.len > 8 { return Ok() }
+    let nparams = h.params.len as usize
+    var has_target = false
+    for i in 0usize..nparams {
+        if is_same_mod_linear_param(ck, module, owner, &h, i)?.is_some() {
+            has_target = true
+            break
+        }
+    }
+    if not has_target { return Ok() }
+    defer var callee = List(u8).init(ck.alloc)
+    defer var params = List(u8).init(ck.alloc)
+    format_consumer_sig(ck, owner, d, &h, &mut callee, &mut params)?
+    let vis = consumer_vis(&ck.ts, owner, d.head)
+    let ret_void = h.ret == types.VOID
+    for i in 0usize..nparams {
+        if is_same_mod_linear_param(ck, module, owner, &h, i)? is Some(pty) {
+            ck.ts.add_consumer(
+                pty,
+                callee.as_slice(),
+                params.as_slice(),
+                i.truncate(u8),
+                vis,
+                ret_void,
+            )?
+        }
+    }
+    Ok()
+}
+
+fn record_self_kind(
+    ck: &mut Checker,
+    sym: SymId,
+    fid: FnId,
+    owner: ?TypeId,
+    d: &ast.FnDecl,
+) Abort!void {
+    let o = owner ?? return Ok()
+    let nm = ps_first_name(&ck.ast, d) ?? return Ok()
+    if ck.ast.name(nm) != "self" { return Ok() }
+    let h = *ck.hir.func(fid)?
+    let first_param = ck.hir.typed_at(hir.LocalId, h.params, 0) ?? return Ok()
+    let first_ty = ck.hir.local(first_param)?.ty
+    var kind: u8 = 0
+    if first_ty == o {
+        kind = 3
+    } else if kind_of(&ck.ts, first_ty) is Some(Ty.Ref(p)) and p.to == o {
+        kind = if p.mut_ { 2 } else { 1 }
+    }
+    if kind == 0 { return Ok() }
+    var fsym = fn_sym(ck, sym)?
+    fsym.self_kind = kind
+    set_fn_sym(&mut ck.res, sym, fsym)?
+    var fs = state.fn_sema(ck, sym)
+    // FnSema's spelling: 1 value, 2 ref, 3 mut.
+    fs.self_kind = if kind == 3 { 1 } else if kind == 1 { 2 } else { 3 }
+    state.set_fn_sema(ck, sym, fs)
+}
+
 pub fn declare_fn_in_module(ck: &mut Checker, sym: SymId) Abort!void {
     let (d, dspan) = fn_decl_of(ck, sym)?
     let f = fn_sym(ck, sym)?
@@ -878,6 +1063,7 @@ pub fn declare_fn_in_module(ck: &mut Checker, sym: SymId) Abort!void {
     hfn.is_pub = d.head.is_pub and not signatures.in_dependency(ck, module)
     hfn.owner = owner
     hfn.name_span = Some(d.name_span)
+    init_fn_vis_ctx(ck, &mut hfn, module, ti.is_some(), d.head.pub_test)?
     hfn.instance_text = fs0.instance_text
     hfn.instance_short = fs0.short_text
     hfn.precheck = fs0.precheck or state.fsema(ck, sym).precheck
@@ -942,6 +1128,14 @@ pub fn declare_fn_in_module(ck: &mut Checker, sym: SymId) Abort!void {
     }
     let fid = finish_hfn(ck, sym, hfn, &locals)?
     locals.deinit()
+    record_same_module_consumers(
+        ck,
+        fid,
+        module,
+        owner,
+        &d,
+        is_inst or ti.is_some() or hfn.precheck,
+    )?
     if items.recursive_attr(ck, d.head.attrs, f.owner)? is Some(rec) {
         signatures.declare_recursive(ck, sym, fid, rec.span, rec.depth, rec.grow)?
     }
@@ -959,33 +1153,7 @@ pub fn declare_fn_in_module(ck: &mut Checker, sym: SymId) Abort!void {
     }
     escape_attrs.declare(ck, fid, &d, is_inst or member_of_made)?  // `@noescape` / `@escapes`
     if not is_inst { consts.check_param_defaults(ck, sym, fid)? }  // `name: T = value`
-    if owner is Some(o) {
-        let first_self = match ps_first_name(&ck.ast, &d) {
-            Some(nm) => ck.ast.name(nm) == "self",
-            None => false,
-        }
-        if first_self {
-            let h = *ck.hir.func(fid)?
-            let l0 = ck.hir.typed_at(hir.LocalId, h.params, 0) ?? return Ok()
-            let t0 = ck.hir.local(l0)?.ty
-            var kind: u8 = 0
-            if t0 == o {
-                kind = 3
-            } else if kind_of(&ck.ts, t0) is Some(Ty.Ref(p)) {
-                if p.to == o { kind = if p.mut_ { 2 } else { 1 } }
-            }
-            if kind != 0 {
-                var f3 = fn_sym(ck, sym)?
-                f3.self_kind = kind
-                set_fn_sym(&mut ck.res, sym, f3)?
-                var fs = state.fn_sema(ck, sym)
-                // FnSema's spelling: 1 value, 2 ref, 3 mut.
-                fs.self_kind = if kind == 3 { 1 } else if kind == 1 { 2 } else { 3 }
-                state.set_fn_sema(ck, sym, fs)?
-            }
-        }
-    }
-    Ok()
+    record_self_kind(ck, sym, fid, owner, &d)
 }
 
 fn ps_first_name(ar: &Ast, d: &ast.FnDecl) ?ast.Sym {

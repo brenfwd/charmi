@@ -259,18 +259,7 @@ pub fn create_struct(ck: &mut Checker, node: ast.NodeId, m: Made) Abort!TypeId {
     set_partial(ck, m.part_of, st)
     ck.syms.structs.push(st)?
     if m.sym is Some(msym) { register_nominal_sym(ck, msym, st)? }
-    items.check_attrs(ck, st_node.attrs, items.NO_ALLOWED, true)?
-    if st_node.is_union {
-        ck.ts.set_flag(st, NominalFlag.IsUnion, true)
-        ck.ts.set_flag(st, NominalFlag.ReprC, true)
-    }
-    repr_attr(ck, st, st_node.attrs)?
-    annotation_marker(
-        ck,
-        st,
-        st_node.attrs,
-        if st_node.is_union { Some("a `union`") } else { None },
-    )?
+    apply_struct_attrs(ck, st, st_node, m.module)?
     finish_struct_body(ck, st, st_node, m, node)?
     Ok(st)
 }
@@ -677,6 +666,65 @@ fn self_release(a: &ast.Ast, n: &ast.Node) types.SelfRelease {
     }
 }
 
+fn append_extra_params(a: &ast.Ast, plist: []ast.NodeId, extra: &mut List(u8)) Abort!void {
+    for i in 1usize..plist.len {
+        let pn = a.get(*plist.get(i)?) ?? continue
+        let Kind.Param(pp) = pn.kind else { continue }
+        if pp.is_comptime { continue }
+        if extra.len() > 0 { extra.extend_from_slice(", ")? }
+        let nm = a.name(pp.name)
+        extra.extend_from_slice(if nm.len == 0 or nm == "_" { "_" } else { nm })?
+    }
+    Ok()
+}
+
+fn consume_ret_kind(a: &ast.Ast, ret: ?ast.NodeId) types.ConsumeKind {
+    let r = ret ?? return types.ConsumeKind.Void
+    if names_type(a, r, "void") { return types.ConsumeKind.Void }
+    if a.get(r) is Some(rn) and rn.kind is Kind.ErrorUnionType(_) {
+        return types.ConsumeKind.Result
+    }
+    types.ConsumeKind.Value
+}
+
+fn self_consume(a: &ast.Ast, n: &ast.Node, extra: &mut List(u8)) Abort!types.ConsumeKind {
+    let Kind.FnDecl(f) = n.kind else { return Ok(types.ConsumeKind.No) }
+    let plist = a.list(f.params)
+    let pid = *(plist.get(0) ?? return Ok(types.ConsumeKind.No))
+    let pn = a.get(pid) ?? return Ok(types.ConsumeKind.No)
+    let Kind.Param(p) = pn.kind else { return Ok(types.ConsumeKind.No) }
+    if a.name(p.name) != "self" or not names_type(a, p.ty, "Self") {
+        return Ok(types.ConsumeKind.No)
+    }
+    append_extra_params(a, plist, extra)?
+    Ok(consume_ret_kind(a, f.ret))
+}
+
+fn register_assoc_entry(
+    ck: &mut Checker,
+    owner: TypeId,
+    n: &ast.Node,
+    head: ast.ItemHead,
+    name: Text,
+    sid: SymId,
+    marked: &mut ?Span,
+) Abort!void {
+    let release = release_of_decl(ck, n, marked)?
+    defer var extra_params = List(u8).init(ck.alloc)
+    let consume = self_consume(&ck.ast, n, &mut extra_params)?
+    let vis = assoc_vis(head)
+    defer var nb = List(u8).init(ck.alloc)
+    nb.extend_from_slice(ck.ds.get_text(name))?
+    ck.ts.add_assoc(owner, &nb, sid, release, vis, consume, extra_params.as_slice())
+}
+
+fn assoc_vis(head: ast.ItemHead) types.AssocVis {
+    if head.pub_test { return types.AssocVis.PubTest }
+    if head.is_pub { return types.AssocVis.Pub }
+    if head.pub_package { return types.AssocVis.PubPackage }
+    types.AssocVis.Private
+}
+
 /// Whether the type expression `e` is the plain name `name`.
 fn names_type(a: &ast.Ast, e: ast.NodeId, name: []u8) bool {
     match a.get(e) {
@@ -812,15 +860,7 @@ pub fn collect_assoc(
         }
         state.set_fn_sema(ck, sid, fs)?
         assoc_push(ck, AssocEntry { owner: owner, sym: sid })?
-        let release = release_of_decl(ck, &n, &mut marked)?
-        var nb = List(u8).init(ck.alloc)
-        let r0 = nb.extend_from_slice(ck.ds.get_text(name))
-        let r = match r0 {
-            Ok(_) => ck.ts.add_assoc(owner, &nb, sid, release),
-            Err(_) => Err(Abort.Internal),
-        }
-        nb.deinit()
-        r?
+        register_assoc_entry(ck, owner, &n, head, name, sid, &mut marked)?
     }
     Ok()
 }
@@ -881,7 +921,7 @@ pub fn create_enum(ck: &mut Checker, node: ast.NodeId, m: Made) Abort!TypeId {
         }
     }
     items.check_attrs(ck, en.attrs, items.NO_ALLOWED, true)?
-    annotation_marker(ck, et, en.attrs, Some("an `enum`"))?
+    type_markers(ck, et, en.attrs, m.module, Some("an `enum`"))?
     finish_enum_body(ck, et, en, m)?
     Ok(et)
 }
@@ -1838,6 +1878,77 @@ fn annotation_marker(ck: &mut Checker, t: TypeId, attrs: ast.Range, not_struct: 
             "not a struct",
             "an annotation is a struct value written `@name(field = value)`: declare `@annotation pub const name = struct { .. }`",
         )?
+    }
+    Ok()
+}
+
+fn apply_struct_attrs(
+    ck: &mut Checker,
+    st: TypeId,
+    st_node: ast.StructType,
+    module: ModId,
+) Abort!void {
+    items.check_attrs(ck, st_node.attrs, items.NO_ALLOWED, true)?
+    if st_node.is_union {
+        ck.ts.set_flag(st, NominalFlag.IsUnion, true)
+        ck.ts.set_flag(st, NominalFlag.ReprC, true)
+    }
+    repr_attr(ck, st, st_node.attrs)?
+    type_markers(
+        ck,
+        st,
+        st_node.attrs,
+        module,
+        if st_node.is_union { Some("a `union`") } else { None },
+    )
+}
+
+fn type_markers(
+    ck: &mut Checker,
+    t: TypeId,
+    attrs: ast.Range,
+    module: ModId,
+    not_struct: ?[]u8,
+) Abort!void {
+    set_nominal_package_key(ck, t, module)?
+    annotation_marker(ck, t, attrs, not_struct)?
+    let not_sealed = match not_struct {
+        Some(w) => if w == "a `union`" { Some(w) } else { None },
+        None => None,
+    }
+    sealed_marker(ck, t, attrs, not_sealed)
+}
+
+fn set_nominal_package_key(ck: &mut Checker, t: TypeId, m: ModId) Abort!void {
+    let mod = ck.res.module(m) ?? return Ok()
+    if mod.under_std { return ck.ts.set_package_key(t, "<std>") }
+    let dir = ck.ds.get_text(mod.package_dir)
+    if dir.len > 0 { ck.ts.set_package_key(t, dir)? }
+    Ok()
+}
+
+fn sealed_marker(ck: &mut Checker, t: TypeId, attrs: ast.Range, not_allowed: ?[]u8) Abort!void {
+    var i: u32 = 0
+    while i < attrs.len {
+        let (_, a, sp) = items.attr_at(&ck.ast, attrs, i) ?? break
+        i +%= 1
+        if ck.ast.name(a.name) != "sealed" { continue }
+        if not_allowed is Some(what) {
+            say(ck, "`@sealed` applies to a `struct` or `enum`, not ")?
+            say(ck, what)?
+            let msg = take(ck)?
+            err(
+                ck,
+                "I0002",
+                msg,
+                sp,
+                "not a struct or enum",
+                "write `@sealed` before a `struct` or `enum` declaration",
+            )?
+            continue
+        }
+        let kind = if a.args.len == 1 { types.Sealed.Package } else { types.Sealed.Module }
+        ck.ts.set_sealed(t, kind)
     }
     Ok()
 }

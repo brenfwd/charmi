@@ -558,6 +558,25 @@ pub const SetLift = struct {
 /// variant of the same name and payload, else the one `@from` whose source has it; `Ambiguous` when two sources do.
 pub const WidenTarget = enum { Missing, ByName(u32), Lifted(SetLift), Ambiguous }
 
+/// Construction seal on a struct or enum (`@sealed`, `@sealed(package)`).
+pub const Sealed = enum(u8) { None, Module, Package }
+
+/// Visibility of an associated or same-module consuming function (for L0001/L0002 help filtering).
+pub const AssocVis = enum(u8) { Private, Pub, PubPackage, PubTest }
+
+/// How an associated method consumes `self: Self` by value (including multi-parameter methods).
+pub const ConsumeKind = enum(u8) { No, Void, Result, Value }
+
+/// A same-module function or method of another type that consumes a linear type `T` by value
+/// (e.g. `Ledger.init(boot: LedgerBoot)` or `Window.closed_by_world(self, proof: ClosedByWorld)`).
+pub const Consumer = struct {
+    pub callee: Text,
+    pub params: Text,
+    pub target_pos: u8,
+    pub vis: AssocVis,
+    pub returns_void: bool,
+}
+
 /// An entry of `assoc`: an associated item's name and its symbol.
 // an insertion-ordered list searched linearly until's
 // `OrderedMap` lands.
@@ -567,6 +586,11 @@ pub const Assoc = struct {
     /// Whether this is a method `fn name(self: Self)` with no other parameter that releases `x` in `x.name()` (the
     /// L0001 help names it).
     pub release: SelfRelease,
+    pub vis: AssocVis,
+    /// Whether this is any method `fn name(self: Self, ...)` taking `self` by value.
+    pub consume: ConsumeKind,
+    /// Comma-separated names of parameters after `self`, for L0001/L0002 help.
+    pub extra_params: Text,
 }
 
 /// How an associated item releases its receiver (`Assoc.release`): not at all (not a `fn name(self: Self)`
@@ -678,6 +702,11 @@ pub const StructInfo = linear struct {
     pub mut not_sync: bool,
     pub mut send_attr: Attr,
     pub mut sync_attr: Attr,
+    pub mut sealed: Sealed,
+    /// Package identity of `module` (`"<std>"` or `package_dir`), for cross-stage visibility checks.
+    pub mut package_key: Text,
+    /// Same-module non-`self` consumers of this type (e.g. `Ledger.init(boot)`), for L0001/L0002 help.
+    pub mut consumers: List(Consumer),
 
     pub fn deinit(self: Self) void {
         let StructInfo {
@@ -716,9 +745,13 @@ pub const StructInfo = linear struct {
             not_sync: _,
             send_attr: _,
             sync_attr: _,
+            sealed: _,
+            package_key: _,
+            consumers,
         } = self
         fields.deinit()
         assoc.deinit()
+        consumers.deinit()
     }
 }
 
@@ -769,6 +802,9 @@ pub const EnumInfo = linear struct {
     /// `@repr(c)`: the stored tag is the variant's discriminant, so the enum
     /// has C's layout and crosses the C ABI as its tag type.
     pub mut repr_c: bool,
+    pub mut sealed: Sealed,
+    pub mut package_key: Text,
+    pub mut consumers: List(Consumer),
 
     pub fn deinit(self: Self) void {
         let EnumInfo {
@@ -805,9 +841,13 @@ pub const EnumInfo = linear struct {
             send_attr: _,
             sync_attr: _,
             repr_c: _,
+            sealed: _,
+            package_key: _,
+            consumers,
         } = self
         variants.deinit()
         assoc.deinit()
+        consumers.deinit()
     }
 }
 
@@ -1525,6 +1565,9 @@ pub const Types = linear struct {
             not_sync: false,
             send_attr: Attr.None,
             sync_attr: Attr.None,
+            sealed: Sealed.None,
+            package_key: diagnostics.EMPTY,
+            consumers: List(Consumer).init(self.alloc),
         })?
         self.push_kind(Ty.Struct(idx))
     }
@@ -1571,6 +1614,9 @@ pub const Types = linear struct {
             send_attr: Attr.None,
             sync_attr: Attr.None,
             repr_c: false,
+            sealed: Sealed.None,
+            package_key: diagnostics.EMPTY,
+            consumers: List(Consumer).init(self.alloc),
         })?
         self.push_kind(Ty.Enum(idx))
     }
@@ -2460,6 +2506,82 @@ pub const Types = linear struct {
         }
     }
 
+    /// Sets `@sealed` / `@sealed(package)` on struct or enum `t`.
+    pub fn set_sealed(self: &mut Self, t: TypeId, sealed: Sealed) void {
+        if self.struct_mut(t) is Some(s) {
+            s.sealed = sealed
+            return
+        }
+        if self.enum_mut(t) is Some(e) {
+            e.sealed = sealed
+        }
+    }
+
+    /// Construction seal of struct or enum `t` (`Sealed.None` for other types).
+    pub fn sealed_of(self: &Self, t: TypeId) Sealed {
+        if self.struct_of(t) is Some(s) { return s.sealed }
+        if self.enum_of(t) is Some(e) { return e.sealed }
+        Sealed.None
+    }
+
+    /// Sets the package identity key of struct or enum `t`.
+    pub fn set_package_key(self: &mut Self, t: TypeId, key: []u8) Abort!void {
+        let k = if key.len == 0 { diagnostics.EMPTY } else { self.name(key)? }
+        if self.struct_mut(t) is Some(s) {
+            s.package_key = k
+            return Ok()
+        }
+        if self.enum_mut(t) is Some(e) {
+            e.package_key = k
+        }
+        Ok()
+    }
+
+    /// Package identity key of struct or enum `t`.
+    pub fn package_key_of(self: &Self, t: TypeId) Text {
+        if self.struct_of(t) is Some(s) { return s.package_key }
+        if self.enum_of(t) is Some(e) { return e.package_key }
+        diagnostics.EMPTY
+    }
+
+    /// Records a same-module non-`self` consumer of nominal type `t` (capped at 8, deduplicated by callee).
+    pub fn add_consumer(
+        self: &mut Self,
+        t: TypeId,
+        callee: []u8,
+        params: []u8,
+        target_pos: u8,
+        vis: AssocVis,
+        returns_void: bool,
+    ) Abort!void {
+        let existing = self.consumers_of(t)
+        if existing.len >= 8 { return Ok() }
+        for c in existing {
+            if self.text(c.callee) == callee { return Ok() }
+        }
+        let entry = Consumer {
+            callee: self.name(callee)?,
+            params: if params.len == 0 { diagnostics.EMPTY } else { self.name(params)? },
+            target_pos: target_pos,
+            vis: vis,
+            returns_void: returns_void,
+        }
+        if self.struct_mut(t) is Some(s) {
+            return Ok(s.consumers.push(entry)?)
+        }
+        if self.enum_mut(t) is Some(e) {
+            return Ok(e.consumers.push(entry)?)
+        }
+        Ok()
+    }
+
+    /// Same-module non-`self` consumers recorded for nominal type `t`.
+    pub fn consumers_of(self: &Self, t: TypeId) []Consumer {
+        if self.struct_of(t) is Some(s) { return s.consumers.as_slice() }
+        if self.enum_of(t) is Some(e) { return e.consumers.as_slice() }
+        &[]
+    }
+
     /// Sets a boolean attribute of struct / enum `t` (phase's
     /// create_struct / create_enum; a flag the kind has not is ignored).
     pub fn set_flag(self: &mut Self, t: TypeId, f: NominalFlag, v: bool) void {
@@ -2568,8 +2690,19 @@ pub const Types = linear struct {
         name: []u8,
         sym: SymId,
         release: SelfRelease,
+        vis: AssocVis,
+        consume: ConsumeKind,
+        extra_params: []u8,
     ) Abort!void {
-        let a = Assoc { name: self.name(name)?, sym: sym, release: release }
+        let ep = if extra_params.len == 0 { diagnostics.EMPTY } else { self.name(extra_params)? }
+        let a = Assoc {
+            name: self.name(name)?,
+            sym: sym,
+            release: release,
+            vis: vis,
+            consume: consume,
+            extra_params: ep,
+        }
         if self.struct_mut(t) is Some(s) {
             return Ok(s.assoc.push(a)?)
         }

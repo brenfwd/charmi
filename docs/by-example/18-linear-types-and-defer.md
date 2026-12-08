@@ -107,5 +107,13 @@ second call failed: true
   field whose release can fail (a `File`) means writing `deinit` by hand, and `@linear(manual)` opts out (spec 4.9).
 - Collections, `String`, `File`, sockets and `Env` itself are linear. Plain values (numbers, slices, references)
   are free and need nothing.
+- **Unforgeable tokens and typestates (`@sealed`):** mark a `struct` or `enum` `@sealed` (or `@sealed(package)`) so
+  only its defining module (or package) can construct it (`N0102` outside), while keeping `pub` fields directly
+  readable (`w.epoch`) and `@sealed` enums exhaustively matchable, with zero dummy seal bytes:
+  `pub const Written = @sealed linear struct { pub epoch: u64, pub fn ack(self: Self) void { let Written { .. } = self } }`.
+  Dropping a linear value automatically names its visible consuming methods (including multi-parameter transitions like
+  `t.land(j)`) or same-module consumers (`Ledger.init(boot)`) in `L0001`/`L0002`.
+- **Draining linear containers:** `c.drain_into(fn (x) { x.burn(led) })` consumes every element and frees the
+  container; `c.try_free_empty()` frees an empty container or hands it back untouched in `Err(c)` if elements remain.
 
 Previous: [Closures](17-closures.md) | [Index](README.md) | Next: [Borrows and views](19-borrows-and-views.md)
