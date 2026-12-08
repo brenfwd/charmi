@@ -14,6 +14,8 @@ import std.cli.app.is_flag
 import std.cli.app.is_secret
 import std.cli.app.line_of
 import std.cli.app.places
+import std.cli.app.set_error
+import std.cli.app.set_split
 import std.cli.app.setting
 import std.cli.arg
 import std.cli.bad_value_why
@@ -295,6 +297,9 @@ pub(package) fn rest_index(comptime T: type) usize {
 /// The id `--config FILE` has in an `Item`, the file as its text.
 pub(package) const CONFIG_FILE: u64 = u64.MAX -% 1
 
+/// The id `--set KEY=VALUE` has in an `Item`, `KEY=VALUE` as its text (an `@cli.app` only).
+const SET_VALUE: u64 = u64.MAX -% 2
+
 /// The id `--print-config` has in an `Item` (no option's id is this large).
 const PRINT_CONFIG: u64 = u64.MAX
 
@@ -324,6 +329,62 @@ pub const Cursor = struct {
         Cursor { i: first, end: end, rest: false, letter: 0 }
     }
 
+    /// The word after the option `w` (at `at`) as its value, or `MissingValue` when `w` is last.
+    fn word_value(
+        self: &mut Self,
+        comptime S: type,
+        src: &S,
+        w: []u8,
+        option: u64,
+        at: usize,
+    ) Error!Item {
+        if self.i >= self.end {
+            return Err(Error {
+                kind: Kind.MissingValue,
+                name: w,
+                text: "",
+                why: "it is the last word",
+                hint: None
+            })
+        }
+        let value = src.at(self.i)
+        self.i +%= 1
+        Ok(Item { option: Some(option), text: value, at: at })
+    }
+
+    /// The program's own options of a configured struct: `--print-config`, `--config`, `--set`.
+    fn config_option(
+        self: &mut Self,
+        comptime T: type,
+        comptime S: type,
+        src: &S,
+        w: []u8,
+        at: usize,
+    ) Error!?Item {
+        if w == "--print-config" {
+            return Ok(Some(Item { option: Some(PRINT_CONFIG), text: "", at: at }))
+        }
+        if w == comptime { config_long(T) } {
+            // the file's name: `parse` reads it (`config_file`)
+            return Ok(Some(self.word_value(S, src, w, CONFIG_FILE, at)?))
+        }
+        comptime if is_app(T) {
+            if w == "--set" { return Ok(Some(self.word_value(S, src, w, SET_VALUE, at)?)) }
+            if head(w, 6) == "--set=" {
+                return Ok(Some(Item { option: Some(SET_VALUE), text: tail(w, 6), at: at }))
+            }
+        }
+        let with_value = comptime { text.concat(config_long(T), "=") }
+        if head(w, with_value.len) == with_value {
+            return Ok(Some(Item {
+                option: Some(CONFIG_FILE),
+                text: tail(w, with_value.len),
+                at: at
+            }))
+        }
+        Ok(None)
+    }
+
     pub(package) fn next(self: &mut Self, comptime T: type, comptime S: type, src: &S) Error!?Item {
         if self.letter > 0 {
             return Ok(Some(self.short(T, S, src, self.i -% 1, self.letter)?))
@@ -341,32 +402,7 @@ pub const Cursor = struct {
                 continue
             }
             comptime if configured(T) {
-                if w == "--print-config" {
-                    return Ok(Some(Item { option: Some(PRINT_CONFIG), text: "", at: at }))
-                }
-                if w == comptime { config_long(T) } {
-                    if self.i >= self.end {
-                        return Err(Error {
-                            kind: Kind.MissingValue,
-                            name: w,
-                            text: "",
-                            why: "it is the last word",
-                            hint: None
-                        })
-                    }
-                    // the file's name: `parse` reads it (`config_file`)
-                    let file = src.at(self.i)
-                    self.i +%= 1
-                    return Ok(Some(Item { option: Some(CONFIG_FILE), text: file, at: at }))
-                }
-                let with_value = comptime { text.concat(config_long(T), "=") }
-                if head(w, with_value.len) == with_value {
-                    return Ok(Some(Item {
-                        option: Some(CONFIG_FILE),
-                        text: tail(w, with_value.len),
-                        at: at,
-                    }))
-                }
+                if self.config_option(T, S, src, w, at)? is Some(item) { return Ok(Some(item)) }
             }
             if byte(w, 1) == b'-' {
                 return Ok(Some(self.long(T, S, src, at)?))
@@ -553,6 +589,11 @@ fn check_words(comptime T: type, comptime S: type, src: &S, first: usize) Error!
     loop {
         let item = cur.next(T, S, src)? ?? break
         if item.option == Some(PRINT_CONFIG) { return Err(stop(Kind.PrintConfig, "")) }
+        comptime if is_app(T) {
+            if item.option == Some(SET_VALUE) {
+                if set_error(T, item.text) is Some(e) { return Err(e) }
+            }
+        }
         if item.option.is_some() { continue }
         if n == positional_count(T) and not has_rest(T) {
             comptime if has_subcommand(T) {
@@ -586,6 +627,26 @@ fn last_value(
     loop {
         let item = cur.next(T, S, src)? ?? break
         if item.option == Some(id) { found = Some(item.text) }
+    }
+    Ok(found)
+}
+
+// The value `--set KEY=VALUE` gives the setting `key` in the words `first..end` of `T` (the last).
+fn set_value(
+    comptime T: type,
+    comptime S: type,
+    src: &S,
+    first: usize,
+    end: usize,
+    key: []u8,
+) Error!?[]u8 {
+    var cur = Cursor.over(first, end)
+    var found: ?[]u8 = None
+    loop {
+        let item = cur.next(T, S, src)? ?? break
+        if item.option != Some(SET_VALUE) { continue }
+        let eq = set_split(item.text)
+        if name_eq(head(item.text, eq), key) { found = Some(tail(item.text, eq +% 1)) }
     }
     Ok(found)
 }
@@ -1171,7 +1232,7 @@ fn plain_name(comptime name: []u8) bool {
 }
 
 // Where a field's value came from.
-const Source = enum { Flag, Credential, Env, Config, Default, Nothing }
+const Source = enum { Flag, Set, Credential, Env, Config, Default, Nothing }
 
 // The text a field takes, where it came from, and what is wrong with a
 // bad value (saying where it came from).
@@ -1210,6 +1271,14 @@ fn pick(
         last_value(T, S, src, first, end, id)?
     }
     if flag.is_some() { return Ok(picked_val(flag, Source.Flag, expected(value_type(F)), None)) }
+    comptime if key.len > 0 and is_app(T) {
+        if set_value(T, S, src, first, end, key)? is Some(v) {
+            let why = comptime {
+                text.fmt("{} (from `--set {}`)", (expected(value_type(F)), key))
+            }
+            return Ok(picked_val(Some(v), Source.Set, why, Some("--set")))
+        }
+    }
     comptime if is_secret(F, a) and a.env is Some(_) {
         if src.credential(comptime { a.env ?? "" }) is Some(c) { return Ok(from_credential(&c)) }
     }
@@ -1313,7 +1382,7 @@ fn setting_name(
     if p.source == Source.Env {
         comptime if a.env is Some(_) { return comptime { a.env ?? "" } }
     }
-    if p.source == Source.Config and key.len > 0 { return key }
+    if (p.source == Source.Config or p.source == Source.Set) and key.len > 0 { return key }
     comptime {
         if key.len > 0 {
             key
@@ -1340,7 +1409,7 @@ fn field_value(
     end: usize,
 ) Error!F {
     let p = pick(F, a, key, id, T, S, src, first, end)?
-    if p.source == Source.Flag { refuse_flag(F, a, name, key)? }
+    if p.source == Source.Flag or p.source == Source.Set { refuse_flag(F, a, name, key)? }
     let shown_name = setting_name(F, name, a, key, &p)
     if p.refused {
         return Err(Error {
@@ -1521,7 +1590,7 @@ const Split = enum { One, Array, Commas }
 
 fn split(p: Picked, app: bool) Split {
     let t = p.text ?? ""
-    if p.source == Source.Config and byte(t, 0) == b'[' {
+    if (p.source == Source.Config or p.source == Source.Set) and byte(t, 0) == b'[' {
         Split.Array
     } else if p.source == Source.Env and app {
         Split.Commas
@@ -1834,6 +1903,7 @@ fn config_scalar(
     put(w, "  (")?
     match p.source {
         .Flag => put(w, "flag")?,
+        .Set => put(w, "--set")?,
         .Credential => put(w, p.from ?? "credential")?,
         .Env => w.print("env {}", comptime { setting(T, prefix, G, fname).env ?? "" })?,
         .Config => put_file(T, S, src, file_key(prefix, G, fname), w)?,
@@ -1891,6 +1961,7 @@ fn config_list(
             put_file(T, S, src, key, w)?
             put(w, ")\n")
         },
+        .Set => w.print("{}]  (--set)\n", t),
         _ => w.print("{}]  (default)\n", t),
     }
 }
