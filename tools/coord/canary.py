@@ -53,7 +53,7 @@ SCOPE = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice", "-p",
          "-p", "OOMPolicy=continue", "-p", "CPUWeight=100", "-p", "IOWeight=100", "--"]
 TEST_FILES = 40  # test files checked per run (a rotating window)
 TEST_BUDGET = 1800  # seconds after which no new chunk of test files is started
-TEST_JOBS = 3  # chunks of test files checked at once
+TEST_JOBS = 2  # chunks of test files checked at once
 CHUNK = 10  # test files per `charmc check` (each chunk pays one package compile)
 INCOMPLETE = "(incomplete)"  # the key of the pseudo-error for a compiler that died or ran out of time
 
