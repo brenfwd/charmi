@@ -1,61 +1,135 @@
 // build.fetch_http: HTTP(S) client wrapper for `[[build.fetch]]`, imported only by main.charmi
 // (`cli.Extra.http_fetch`) because `std.http.client` uses `std.net`, which wasm32-wasi cannot back.
 
+import build.driver.options.FetchOutcome
 import diagnostics.Abort
 import diagnostics.oom
 import diagnostics.render
 import std.collections.List
+import std.crypto.hash
 import std.env.Env
+import std.fs.File
 import std.http.client
 import std.http.client.Fetch
 import std.http.client.FetchError
+import std.io.IoError
 import std.net.policy.Policy
+import support.numfmt
 
-/// Downloads `url` into `out` (up to `max_bytes`), following up to 10 redirects.
-/// Returns false and writes a short error reason into `err` on failure.
+const HashFileSink = struct {
+    file: &mut File,
+    hasher: hash.Sha256,
+    write_err: bool,
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+        if self.file.write_all(buf) is Err(e) {
+            self.write_err = true
+            return Err(e)
+        }
+        self.hasher.update(buf)
+        Ok(buf.len)
+    }
+}
+
+fn parse_allow_hosts(csv: []u8, out: &mut List([]u8)) Abort!void {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= csv.len {
+        if i == csv.len or *(csv.get(i) ?? &0) == b',' {
+            var tok = csv.slice(start, i) ?? ""
+            while tok.len > 0 and *(tok.get(0) ?? &0) <= b' ' {
+                tok = tok.slice(1, tok.len) ?? ""
+            }
+            while tok.len > 0 and *(tok.get(tok.len -% 1) ?? &0) <= b' ' {
+                tok = tok.slice(0, tok.len -% 1) ?? ""
+            }
+            if tok.len > 0 { oom(out.push(tok))? }
+            start = i +% 1
+        }
+        i +%= 1
+    }
+    Ok()
+}
+
+/// Streams `url` to `tmp_path` (up to `max_bytes`, 0 for unlimited) while computing its lowercase hex
+/// SHA-256 into `sha256_out`, following up to 10 redirects.  Private, loopback and link-local targets are
+/// blocked on every hop unless the hop's host is listed in comma-separated `allow_hosts`.
+/// Writes a short reason into `err` on failure.
 pub fn fetch_url(
     env: &Env,
     url: []u8,
+    tmp_path: []u8,
     max_bytes: usize,
-    out: &mut List(u8),
+    allow_hosts: []u8,
+    sha256_out: &mut List(u8),
     err: &mut List(u8),
-) Abort!bool {
-    out.clear()
+) Abort!FetchOutcome {
+    sha256_out.clear()
     err.clear()
-    let req = Fetch {
-        body_limit: max_bytes,
-        allow: Policy.any(),
-        redirects: 10,
-    }
-    let res = match client.fetch(env, url, req) {
-        Ok(r) => r,
-        Err(e) => {
-            describe_error(e, err)?
-            return Ok(false)
+    defer var hosts = List([]u8).init(env.allocator())
+    parse_allow_hosts(allow_hosts, &mut hosts)?
+    var file = match File.create(env.fs(), tmp_path) {
+        Ok(f) => f,
+        Err(_) => {
+            oom(err.extend_from_slice("cannot create cache temp file"))?
+            return Ok(FetchOutcome.Failed)
         },
     }
-    let status = res.status
-    defer var body = res.into_body()
-    if status < 200 or status >= 300 {
-        oom(err.extend_from_slice("HTTP status "))?
-        render.add_u64(err, status as u64)?
-        return Ok(false)
+    var sink = HashFileSink {
+        file: &mut file,
+        hasher: hash.Sha256.init(),
+        write_err: false,
     }
-    oom(out.extend_from_slice(body.as_slice()))?
-    Ok(true)
+    let req = Fetch {
+        body_limit: if max_bytes == 0 { usize.MAX } else { max_bytes },
+        allow: Policy.public_only(),
+        local_hosts: hosts.as_slice(),
+        redirects: 10,
+    }
+    let res = client.fetch_to(env, url, req, HashFileSink, &mut sink)
+    let HashFileSink { file: _, hasher, write_err } = sink
+    let close_r = file.close()
+    match res {
+        Ok(sr) => {
+            if close_r.is_err() {
+                let _ = env.fs().remove_file(tmp_path)
+                oom(err.extend_from_slice("failed closing cache temp file"))?
+                return Ok(FetchOutcome.Failed)
+            }
+            if sr.status < 200 or sr.status >= 300 {
+                let _ = env.fs().remove_file(tmp_path)
+                oom(err.extend_from_slice("HTTP status "))?
+                render.add_u64(err, sr.status as u64)?
+                return Ok(FetchOutcome.Failed)
+            }
+            oom(numfmt.push_hex_bytes(sha256_out, hasher.finish().as_bytes()))?
+            Ok(FetchOutcome.Ok)
+        },
+        Err(e) => {
+            let _ = env.fs().remove_file(tmp_path)
+            if write_err {
+                oom(err.extend_from_slice("failed writing cache temp file"))?
+                return Ok(FetchOutcome.Failed)
+            }
+            describe_error(e, err)?
+            Ok(if e is FetchError.Blocked(_) { FetchOutcome.Blocked } else { FetchOutcome.Failed })
+        },
+    }
 }
 
 fn describe_error(e: FetchError, out: &mut List(u8)) Abort!void {
     let msg: []u8 = match e {
         FetchError.InvalidRequest => "invalid URL or request",
-        FetchError.Blocked(_) => "connection blocked by network policy",
+        FetchError.Blocked(
+            _
+        ) => "connection blocked by network policy (private, loopback, or link-local target)",
         FetchError.TooManyRedirects => "too many redirects",
         FetchError.Resolve => "DNS resolution failed",
         FetchError.Io(_) => "network I/O error",
         FetchError.Tls(_) => "TLS handshake or certificate error",
         FetchError.Crypto(_) => "TLS setup failed",
         FetchError.InvalidResponse => "invalid HTTP response",
-        FetchError.TooLarge => "response exceeded fetch size limit",
+        FetchError.TooLarge => "response exceeded fetch size limit (set `CHARMI_FETCH_MAX` or `fetch-limit` in MiB, 0 for no limit)",
     }
     oom(out.extend_from_slice(msg))
 }

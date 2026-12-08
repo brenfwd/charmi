@@ -724,13 +724,20 @@ url = "https://piston-data.mojang.com/v1/objects/<sha1>/server.jar"
 sha256 = "..."
 ```
 
-- Every compiling command downloads it once into the content-addressed cache
-  (`$XDG_CACHE_HOME/charmi/fetch/<sha256>`), checks the SHA-256 hash (`std.crypto.hash`), and never uses the
-  network for it again; a mismatch is an error (`K0207`) naming both hashes.  `--offline` and the language
-  server never download: a missing entry is an error naming the command that fetches it.
+- Every compiling command streams it to a temporary file in the fetch cache while hashing with
+  `std.crypto.hash` (SHA-256), verifies the digest, and atomically renames it to
+  `$XDG_CACHE_HOME/charmi/fetch/<sha256>`.  Subsequent builds never use the network for it again; a mismatch or
+  interrupted download removes the temporary file and fails (`K0207`) without leaving a cache entry.
+  `--offline` and the language server never download: a missing or corrupt entry fails with `K0207` naming the
+  command that fetches it.
 - A generator reads it with `input.fetched("vanilla")`; `@embed_file(fetch = "vanilla")` embeds it.  The hash is
   the key, so a cached build is deterministic and offline, and changing `sha256` re-runs the generator.
-- Downloads use `std.http.client` (`http://` and `https://`, capped by `CHARMI_FETCH_MAX` / `[workspace] fetch-limit`).
+- Downloads use `std.http.client` (`http://` and `https://`) with a default size limit of 500 MiB (configured via
+  `CHARMI_FETCH_MAX`, `[build] fetch-limit`, or `[workspace] fetch-limit` in MiB; `0` disables the limit).
+- By default, private, loopback, and link-local addresses are denied for the initial URL and every redirect (SSRF
+  protection).  For a local mirror, pass `--allow-host HOST` (repeatable) or set `CHARMI_ALLOW_HOSTS=HOST,...`;
+  only hops targeting an explicitly listed host may resolve to loopback or private addresses (cloud metadata
+  endpoints remain blocked).
 
 **Large embeds (landed).**  `@embed_file` has no size cap (the bytes are streamed into the pool once and indexing
 does not copy them), so a generator can read the jar itself instead of a staged subset.

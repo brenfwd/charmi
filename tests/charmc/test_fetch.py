@@ -27,6 +27,7 @@ HTTP_SERVER_SRC = """import std.collections.List
 import std.fiber.Scheduler
 import std.http
 import std.http.Options
+import std.io.IoError
 import std.mem
 import std.os.signal.Signal
 import std.sync.Atomic
@@ -62,21 +63,28 @@ fn push_dec(out: &mut List(u8), n_in: usize) !void {
     Ok()
 }
 
-fn serve_file(st: &State, req: &http.Request, res: &mut http.Response) !void {
-    let raw = req.path
-    let rel = if mem.starts_with(u8, raw, "/") { raw.slice(1, raw.len) ?? "" } else { raw }
-    if rel.len == 0 or mem.index_of(u8, rel, '/').is_some() or rel == ".." {
-        let _ = res.status(400)
-        res.text("bad path")?
-        return Ok()
-    }
+fn record_hit(st: &State, req: &http.Request, rel: []u8) !void {
     let id = st.seq.fetch_add(1, Ordering.SeqCst)
     defer var hit_path = List(u8).init(req.allocator())
     hit_path.extend_from_slice(st.hits_dir)?
     hit_path.push(47)?
     push_dec(&mut hit_path, id)?
     let _ = st.env.fs().write_file(hit_path.as_slice(), rel)
+}
 
+fn valid_rel(rel: []u8) bool {
+    rel.len > 0 and mem.index_of(u8, rel, '/').is_none() and rel != ".."
+}
+
+fn serve_file(st: &State, req: &http.Request, res: &mut http.Response) !void {
+    let raw = req.path
+    let rel = if mem.starts_with(u8, raw, "/") { raw.slice(1, raw.len) ?? "" } else { raw }
+    if not valid_rel(rel) {
+        let _ = res.status(400)
+        res.text("bad path")?
+        return Ok()
+    }
+    record_hit(st, req, rel)?
     defer var path = List(u8).init(req.allocator())
     path.extend_from_slice(st.dir)?
     path.push(47)?
@@ -94,7 +102,87 @@ fn serve_file(st: &State, req: &http.Request, res: &mut http.Response) !void {
     Ok()
 }
 
-const ROUTES = (http.get("/{*path}", serve_file),)
+fn serve_chunked(st: &State, req: &http.Request, res: &mut http.Response) !void {
+    let rel = req.param("name") ?? ""
+    if not valid_rel(rel) {
+        let _ = res.status(400)
+        res.text("bad path")?
+        return Ok()
+    }
+    record_hit(st, req, rel)?
+    defer var path = List(u8).init(req.allocator())
+    path.extend_from_slice(st.dir)?
+    path.push(47)?
+    path.extend_from_slice(rel)?
+    match st.env.fs().read_file(req.allocator(), path.as_slice()) {
+        Ok(data) => {
+            defer data.deinit()
+            res.stream("application/octet-stream")?
+            let s = data.as_slice()
+            var off: usize = 0
+            while off < s.len {
+                let end = if off +% 4096 < s.len { off +% 4096 } else { s.len }
+                let _ = res.write(s.slice(off, end) ?? "")?
+                off = end
+            }
+        },
+        Err(_) => {
+            let _ = res.status(404)
+            res.text("not found")?
+        },
+    }
+    Ok()
+}
+
+fn serve_redir(st: &State, req: &http.Request, res: &mut http.Response) !void {
+    let name = req.param("name") ?? ""
+    if not valid_rel(name) {
+        let _ = res.status(400)
+        res.text("bad path")?
+        return Ok()
+    }
+    record_hit(st, req, name)?
+    defer var loc = List(u8).init(req.allocator())
+    loc.push(47)?
+    loc.extend_from_slice(name)?
+    res.redirect_with(302, loc.as_slice())
+    Ok()
+}
+
+fn serve_redir_private(st: &State, req: &http.Request, res: &mut http.Response) !void {
+    record_hit(st, req, "redir-private")?
+    res.redirect_with(302, "http://10.0.0.1/secret")
+    Ok()
+}
+
+fn serve_redir_meta(st: &State, req: &http.Request, res: &mut http.Response) !void {
+    record_hit(st, req, "redir-meta")?
+    res.redirect_with(302, "http://169.254.169.254/latest/meta-data/")
+    Ok()
+}
+
+fn serve_redir_loopback(st: &State, req: &http.Request, res: &mut http.Response) !void {
+    record_hit(st, req, "redir-loopback")?
+    res.redirect_with(302, "http://[::1]:1/secret")
+    Ok()
+}
+
+fn serve_partial(st: &State, req: &http.Request, res: &mut http.Response) !void {
+    record_hit(st, req, "partial")?
+    res.stream("application/octet-stream")?
+    let _ = res.write("partial-bytes")?
+    Err(IoError.BrokenPipe)
+}
+
+const ROUTES = (
+    http.get("/redir/{name}", serve_redir),
+    http.get("/redir-private", serve_redir_private),
+    http.get("/redir-meta", serve_redir_meta),
+    http.get("/redir-loopback", serve_redir_loopback),
+    http.get("/partial", serve_partial),
+    http.get("/chunked/{name}", serve_chunked),
+    http.get("/{*path}", serve_file),
+)
 
 pub fn main(env: Env) !void {
     defer env.finish()
@@ -234,8 +322,17 @@ class FetchTest(CharmiTest):
             lines = [ln for ln in f.read().splitlines() if ln.strip()]
         return json.loads(lines[-1]).get("counters", {})
 
+    def fetch_cache_dir(self) -> str:
+        return os.path.join(self.home, ".cache", "charmi", "fetch")
+
     def cache_file(self, sha: str) -> str:
-        return os.path.join(self.home, ".cache", "charmi", "fetch", sha)
+        return os.path.join(self.fetch_cache_dir(), sha)
+
+    def tmp_files(self) -> list[str]:
+        d = self.fetch_cache_dir()
+        if not os.path.isdir(d):
+            return []
+        return [f for f in os.listdir(d) if ".tmp." in f]
 
     def test_fetch_caches_by_sha256_and_embed_file_reads_it(self) -> None:
         payload = b"hello-from-local-http\n"
@@ -256,9 +353,10 @@ class FetchTest(CharmiTest):
             "}\n",
         )
         app = os.path.join(self.work, "app")
-        r1 = self.charmi("build", cwd=app)
+        r1 = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertTrue(os.path.isfile(self.cache_file(sha)))
+        self.assertEqual(self.tmp_files(), [])
         self.assertEqual(self.hit_count(), 1)
 
         exe = os.path.join(app, "target", "dev", "app")
@@ -266,7 +364,7 @@ class FetchTest(CharmiTest):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, "hello-from-local-http\n")
 
-        # Second build (even with --no-cache) uses the fetch cache without hitting the server.
+        # Second build (even with --no-cache and without --allow-host) uses the fetch cache without hitting the server.
         r2 = self.charmi("build", "--no-cache", cwd=app)
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(self.hit_count(), 1)
@@ -289,13 +387,14 @@ class FetchTest(CharmiTest):
             "}\n",
         )
         app = os.path.join(self.work, "app")
-        r = self.charmi("build", cwd=app)
+        r = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("error[K0207]:", r.stderr)
         self.assertIn(wrong, r.stderr)
         self.assertIn(actual, r.stderr)
         self.assertFalse(os.path.exists(self.cache_file(wrong)))
         self.assertFalse(os.path.exists(self.cache_file(actual)))
+        self.assertEqual(self.tmp_files(), [])
 
     def test_offline_with_and_without_cache(self) -> None:
         payload = b"offline-ok"
@@ -324,7 +423,7 @@ class FetchTest(CharmiTest):
         self.assertEqual(self.hit_count(), 0)
 
         # Populate the cache online, then build with --offline --no-cache.
-        r_ok = self.charmi("build", cwd=app)
+        r_ok = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertEqual(self.hit_count(), 1)
 
@@ -366,7 +465,7 @@ class FetchTest(CharmiTest):
         )
         self.write("app/charmi.toml", toml_tmpl.format(url=url1, sha=sha1))
 
-        r1 = self.charmi("build", cwd=app)
+        r1 = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertEqual(self.counters().get("gen_runs"), 1)
         exe = os.path.join(app, "target", "dev", "app")
@@ -381,11 +480,260 @@ class FetchTest(CharmiTest):
 
         # Changed sha256 fetches the new input and re-runs the generator.
         self.write("app/charmi.toml", toml_tmpl.format(url=url2, sha=sha2))
-        r3 = self.charmi("build", cwd=app)
+        r3 = self.charmi("build", cwd=app, env_extra={"CHARMI_ALLOW_HOSTS": "127.0.0.1"})
         self.assertEqual(r3.returncode, 0, r3.stderr)
         self.assertEqual(self.counters().get("gen_runs"), 1)
         out2 = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
         self.assertEqual(out2.stdout, "beta\n")
+
+    def test_ssrf_blocks_local_by_default_and_checks_every_redirect(self) -> None:
+        payload = b"redirect-target-ok\n"
+        _, sha = self.serve("target.txt", payload)
+        app = os.path.join(self.work, "app")
+        self.write(
+            "app/src/main.charmi",
+            'const DATA: []u8 = @embed_file(fetch = "item")\n'
+            "pub fn main(env: Env) !void {\n"
+            "    errdefer env.finish()\n"
+            "    var out = env.stdout()\n"
+            "    out.print(DATA)?\n"
+            "    env.finish()\n"
+            "    Ok()\n"
+            "}\n",
+        )
+        # 1. Initial loopback URL is denied when not opted in (0 server hits).
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://127.0.0.1:{self.port}/target.txt"\nsha256 = "{sha}"\n',
+        )
+        r_deny = self.charmi("build", cwd=app)
+        self.assertNotEqual(r_deny.returncode, 0)
+        self.assertIn("error[K0207]:", r_deny.stderr)
+        self.assertIn("--allow-host", r_deny.stderr)
+        self.assertEqual(self.hit_count(), 0)
+        self.assertFalse(os.path.exists(self.cache_file(sha)))
+
+        # 2. Redirect to unlisted private IPv4 (10.0.0.1) is denied even when 127.0.0.1 is opted in.
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://127.0.0.1:{self.port}/redir-private"\nsha256 = "{sha}"\n',
+        )
+        r_priv = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+        self.assertNotEqual(r_priv.returncode, 0)
+        self.assertIn("error[K0207]:", r_priv.stderr)
+        self.assertIn("network policy", r_priv.stderr)
+        self.assertEqual(self.hit_count(), 1)
+        self.assertFalse(os.path.exists(self.cache_file(sha)))
+
+        # 3. Redirect to unlisted loopback ([::1]) is denied.
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://127.0.0.1:{self.port}/redir-loopback"\nsha256 = "{sha}"\n',
+        )
+        r_v6 = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+        self.assertNotEqual(r_v6.returncode, 0)
+        self.assertIn("error[K0207]:", r_v6.stderr)
+        self.assertIn("network policy", r_v6.stderr)
+        self.assertFalse(os.path.exists(self.cache_file(sha)))
+
+        # 4. Redirect to cloud metadata (169.254.169.254) is denied even if explicitly listed in --allow-host.
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://127.0.0.1:{self.port}/redir-meta"\nsha256 = "{sha}"\n',
+        )
+        r_meta = self.charmi("build", "--allow-host", "127.0.0.1", "--allow-host", "169.254.169.254", cwd=app)
+        self.assertNotEqual(r_meta.returncode, 0)
+        self.assertIn("error[K0207]:", r_meta.stderr)
+        self.assertIn("network policy", r_meta.stderr)
+        self.assertFalse(os.path.exists(self.cache_file(sha)))
+
+        # 5. Redirect to the opted-in local mirror succeeds and caches the target body.
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "item"\n'
+            f'url = "http://127.0.0.1:{self.port}/redir/target.txt"\nsha256 = "{sha}"\n',
+        )
+        r_ok = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue(os.path.isfile(self.cache_file(sha)))
+        self.assertEqual(self.tmp_files(), [])
+
+    def test_size_limit_and_chunked_streaming(self) -> None:
+        # 1 MiB + 32 bytes exceeds a 1 MiB limit, both via CHARMI_FETCH_MAX=1 and [build] fetch-limit = 1.
+        big = b"A" * (1024 * 1024 + 32)
+        _, sha = self.serve("big.bin", big)
+        app = os.path.join(self.work, "app")
+        self.write(
+            "app/src/main.charmi",
+            'const DATA: []u8 = @embed_file(fetch = "big")\n'
+            "pub fn main(env: Env) !void {\n"
+            "    let _ = DATA\n"
+            "    env.finish()\n"
+            "    Ok()\n"
+            "}\n",
+        )
+        chunked_url = f"http://127.0.0.1:{self.port}/chunked/big.bin"
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[build]\nfetch-limit = 1\n\n'
+            f'[[build.fetch]]\nname = "big"\nurl = "{chunked_url}"\nsha256 = "{sha}"\n',
+        )
+        r_manifest_lim = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+        self.assertNotEqual(r_manifest_lim.returncode, 0)
+        self.assertIn("error[K0207]:", r_manifest_lim.stderr)
+        self.assertIn("size limit", r_manifest_lim.stderr)
+        self.assertFalse(os.path.exists(self.cache_file(sha)))
+        self.assertEqual(self.tmp_files(), [])
+
+        # Env var overrides manifest; CHARMI_FETCH_MAX=1 on Content-Length route also fails cleanly.
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "big"\n'
+            f'url = "http://127.0.0.1:{self.port}/big.bin"\nsha256 = "{sha}"\n',
+        )
+        r_env_lim = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app, env_extra={"CHARMI_FETCH_MAX": "1"})
+        self.assertNotEqual(r_env_lim.returncode, 0)
+        self.assertIn("error[K0207]:", r_env_lim.stderr)
+        self.assertIn("size limit", r_env_lim.stderr)
+        self.assertFalse(os.path.exists(self.cache_file(sha)))
+        self.assertEqual(self.tmp_files(), [])
+
+        # Raising limit (or 0 = unlimited) streams the chunked body to cache without temp files left behind.
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "big"\n'
+            f'url = "{chunked_url}"\nsha256 = "{sha}"\n',
+        )
+        r_ok = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app, env_extra={"CHARMI_FETCH_MAX": "0"})
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue(os.path.isfile(self.cache_file(sha)))
+        self.assertEqual(os.path.getsize(self.cache_file(sha)), len(big))
+        self.assertEqual(self.tmp_files(), [])
+
+    def test_interrupted_download_leaves_no_cache_entry_or_temp_file(self) -> None:
+        sha = sha256_hex(b"partial-bytes-never-completed")
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "part"\n'
+            f'url = "http://127.0.0.1:{self.port}/partial"\nsha256 = "{sha}"\n',
+        )
+        self.write(
+            "app/src/main.charmi",
+            'const DATA: []u8 = @embed_file(fetch = "part")\n'
+            "pub fn main(env: Env) !void {\n    let _ = DATA\n    env.finish()\n    Ok()\n}\n",
+        )
+        app = os.path.join(self.work, "app")
+        r = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("error[K0207]:", r.stderr)
+        self.assertEqual(self.hit_count(), 1)
+        self.assertFalse(os.path.exists(self.cache_file(sha)))
+        self.assertEqual(self.tmp_files(), [])
+
+    def test_corrupt_cache_entry_reported_offline_and_refetched_online(self) -> None:
+        payload = b"clean-payload\n"
+        url, sha = self.serve("clean.txt", payload)
+        app = os.path.join(self.work, "app")
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "clean"\nurl = "{url}"\nsha256 = "{sha}"\n',
+        )
+        self.write(
+            "app/src/main.charmi",
+            'const DATA: []u8 = @embed_file(fetch = "clean")\n'
+            "pub fn main(env: Env) !void {\n"
+            "    errdefer env.finish()\n"
+            "    var out = env.stdout()\n"
+            "    out.print(DATA)?\n"
+            "    env.finish()\n"
+            "    Ok()\n"
+            "}\n",
+        )
+        os.makedirs(self.fetch_cache_dir(), exist_ok=True)
+        with open(self.cache_file(sha), "wb") as f:
+            f.write(b"corrupt-bytes")
+
+        # Offline refuses the corrupt cache entry without touching the server.
+        r_off = self.charmi("build", "--offline", cwd=app)
+        self.assertNotEqual(r_off.returncode, 0)
+        self.assertIn("error[K0207]:", r_off.stderr)
+        self.assertIn("sha256 mismatch", r_off.stderr)
+        self.assertEqual(self.hit_count(), 0)
+
+        # Online refetches, replaces the corrupt entry atomically, and builds cleanly.
+        r_on = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+        self.assertEqual(r_on.returncode, 0, r_on.stderr)
+        self.assertEqual(self.hit_count(), 1)
+        self.assertEqual(self.tmp_files(), [])
+        exe = os.path.join(app, "target", "dev", "app")
+        run = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "clean-payload\n")
+
+    def test_lsp_is_always_offline(self) -> None:
+        from tests.lsp.lsp_client import LspClient
+        from tests.lsp.test_packages import uri_of
+
+        payload = b"lsp-ok\n"
+        url, sha = self.serve("lsp.txt", payload)
+        app = os.path.join(self.work, "app")
+        self.write(
+            "app/charmi.toml",
+            f'[package]\nname = "app"\n\n[[build.fetch]]\nname = "lsp"\nurl = "{url}"\nsha256 = "{sha}"\n',
+        )
+        main_src = (
+            'const DATA: []u8 = @embed_file(fetch = "lsp")\n'
+            "pub fn main(env: Env) !void {\n"
+            "    let _ = DATA\n"
+            "    env.finish()\n"
+            "    Ok()\n"
+            "}\n"
+        )
+        self.write("app/src/main.charmi", main_src)
+        main_path = os.path.join(app, "src", "main.charmi")
+        uri = uri_of(main_path)
+        xdg = os.path.join(self.home, ".cache")
+
+        # Missing cache entry: LSP reports K0207 and makes zero HTTP requests.
+        c1 = LspClient(env={"XDG_CACHE_HOME": xdg}, cwd=app)
+        try:
+            c1.initialize()
+            diags1 = c1.open(uri, main_src)
+            self.assertIn("K0207", [d.get("code") for d in diags1])
+            self.assertEqual(self.hit_count(), 0)
+        finally:
+            c1.shutdown_and_exit()
+
+        # Corrupt cache entry: LSP reports K0207 sha256 mismatch and makes zero HTTP requests.
+        os.makedirs(self.fetch_cache_dir(), exist_ok=True)
+        with open(self.cache_file(sha), "wb") as f:
+            f.write(b"tampered")
+        c2 = LspClient(env={"XDG_CACHE_HOME": xdg}, cwd=app)
+        try:
+            c2.initialize()
+            diags2 = c2.open(uri, main_src)
+            self.assertIn("K0207", [d.get("code") for d in diags2])
+            self.assertIn("sha256 mismatch", diags2[0].get("message", ""))
+            self.assertEqual(self.hit_count(), 0)
+        finally:
+            c2.shutdown_and_exit()
+
+        # Populate cache via build, then LSP succeeds offline with zero errors and zero new server hits.
+        r_ok = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual(self.hit_count(), 1)
+        c3 = LspClient(env={"XDG_CACHE_HOME": xdg}, cwd=app)
+        try:
+            c3.initialize()
+            diags3 = c3.open(uri, main_src)
+            self.assertEqual(diags3, [])
+            self.assertEqual(self.hit_count(), 1)
+        finally:
+            c3.shutdown_and_exit()
 
     def test_manifest_and_embed_diagnostics(self) -> None:
         self.write(
