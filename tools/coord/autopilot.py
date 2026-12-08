@@ -36,6 +36,7 @@ from typing import Callable
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)  # python -I adds no script dir: siblings (canary, ...) need it, in a snapshot too
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import vcs  # noqa: E402
 import canary  # noqa: E402
