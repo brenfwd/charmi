@@ -14,7 +14,7 @@ capture; `sort_with_ctx` passes shared state as the context.
 `collections.SmallList(T, N)` keeps up to `N` elements inline and spills to `alloc` past `N` (`is_inline()`), with
 the same `List` operations (`push`, `pop`, `as_slice`, `sort`, `dedup`, `drain`, `deinit`).
 
-`List.dedup` / `SmallList.dedup` compare with `==` (including floats and `[N]f64`, not only `Map` keys);
+`List.dedup` / `SmallList.dedup` compare with `Hashable.eql` when declared, else `==` (including floats and `[N]f64`, not only `Map` keys; for floats, `NaN != NaN` under `==`, so consecutive `NaN`s stay);
 `dedup_by` and `dedup_by_key` take custom predicates or keys.  For mutable slices (`[]mut T`),
 `collections.dedup(T, s)`, `collections.dedup_by(T, s, fn (a, b) { .. })` and `collections.dedup_by_key` compact in
 place and return the deduplicated prefix slice.

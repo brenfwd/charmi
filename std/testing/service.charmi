@@ -25,8 +25,29 @@ import std.process.Child
 import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
+import std.sys
 import std.testing
 import std.time.Duration
+
+@intrinsic("heap.process_state")
+fn process_state() *mut u8
+
+// 8-byte atomic counter in the free 9264..10176 range of `heap.process_state()`
+// (after `std.db.sqlite.handles`'s 9224..9264 and before `std.heap.gpa`'s `NEXT_STRIPE_AT` at 10176).
+const CLUSTER_SEQ_AT: usize = 9264
+
+fn next_cluster_seq() u64 {
+    // SAFETY: byte 9264 is 8-aligned inside the 16 KiB `heap.process_state()` global and reserved
+    // exclusively for `ServiceCluster` temp-dir seed sequence numbers.
+    unsafe {
+        sys.atomic_add(
+            u64,
+            @bit_cast(*mut u64, process_state().add(CLUSTER_SEQ_AT)),
+            1,
+            sys.RELAXED,
+        )
+    }
+}
 
 /// Errors returned by `ServiceCluster`.
 pub const ClusterError = enum {
@@ -154,13 +175,17 @@ pub const ServiceCluster = linear struct {
     /// Creates an isolated temp root for `app_name` and its compiled `binary`.
     pub fn init(env: &Env, app_name: []u8, binary: []u8) ClusterError!ServiceCluster {
         let alloc = env.allocator()
-        let stamp = env.clock().now().nanos()
+        let seq = next_cluster_seq()
         defer var seed_name = List(u8).init(alloc)
-        if append_slices(&mut seed_name, &["s-"]).is_err() or
+        if append_slices(&mut seed_name, &["svcs-", app_name, "-"]).is_err() or
             push_u64(&mut seed_name, process.id() as u64).is_err() or
-            push_u64(&mut seed_name, stamp % 100000).is_err() {
+            seed_name.push(b'-').is_err() or
+            push_u64(&mut seed_name, seq).is_err() {
             return Err(ClusterError.OutOfMemory)
         }
+        // `testing.Context.init` hashes `seed_name` to a `u64`, and `TempDir.test_fixture` creates
+        // `/tmp/charmi-test-<16 hex>` (33 bytes), so `<root>/n-<idx>.sock` (~42 bytes) stays well
+        // within `net.UNIX_PATH_MAX` (103 bytes: 104-byte `sun_path` on macOS, 108 on Linux).
         var ctx = testing.Context.init(seed_name.as_slice())
         let temp = match fs.TempDir.test_fixture(&mut ctx) {
             Ok(d) => d,
@@ -389,29 +414,44 @@ pub const ServiceCluster = linear struct {
         inst.stop(timeout)
     }
 
-    /// Stops every still-running instance gracefully via `SIGTERM`.  True iff all exited 0.
+    /// Stops every still-running instance gracefully via `SIGTERM`.  Stops all instances even if
+    /// one fails (returning the first error); `true` iff all exited 0.
     pub fn stop_all(self: &mut Self, timeout: Duration) ClusterError!bool {
-        var all_ok = true
-        for i in 0..self.instances.len() {
-            let inst = self.instances.get_mut(i) ?? break
-            if not inst.is_running() { continue }
-            let res = inst.stop(timeout)?
-            if not res.status.success() { all_ok = false }
-        }
-        Ok(all_ok)
+        self.stop_all_checking(timeout, false)
     }
 
     /// Stops every still-running instance gracefully via `SIGTERM`, checking that each emitted
-    /// `STOPPING=1` and exited 0.  True iff every stopped instance did both.
+    /// `STOPPING=1` and exited 0.  Stops all instances even if one fails (returning the first
+    /// error); `true` iff every stopped instance did both.
     pub fn stop_all_clean(self: &mut Self, timeout: Duration) ClusterError!bool {
+        self.stop_all_checking(timeout, true)
+    }
+
+    fn stop_all_checking(
+        self: &mut Self,
+        timeout: Duration,
+        require_stopping: bool,
+    ) ClusterError!bool {
         var all_ok = true
+        var first_err: ?ClusterError = None
         for i in 0..self.instances.len() {
             let inst = self.instances.get_mut(i) ?? break
             if not inst.is_running() { continue }
-            let res = inst.stop(timeout)?
-            if not res.status.success() or not res.saw_stopping { all_ok = false }
+            match inst.stop(timeout) {
+                Ok(res) => {
+                    if not res.status.success() or (require_stopping and not res.saw_stopping) {
+                        all_ok = false
+                    }
+                },
+                Err(e) => {
+                    if first_err is None { first_err = Some(e) }
+                },
+            }
         }
-        Ok(all_ok)
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(all_ok),
+        }
     }
 
     /// Stops any still-running instances, closes sockets, and removes the temp root.

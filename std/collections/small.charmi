@@ -149,6 +149,8 @@ pub fn SmallList(comptime T: type, comptime N: usize) type {
         pub fn sort_unstable_with(self: &mut Self, comptime F: fn(&T, &T) bool, less: F) void {
             sl_sort_unstable_with(T, N, self, F, less)
         }
+        /// Drops every element equal to the one before it (`Hashable.eql` when declared, else
+        /// structural `==`).  For floats, `NaN != NaN` under `==`, so consecutive `NaN`s stay.
         pub fn dedup(self: &mut Self) void { sl_dedup(T, N, self) }
         pub fn dedup_by(self: &mut Self, comptime F: fn(&T, &T) bool, same: F) void {
             sl_dedup_by(T, N, self, F, same)
@@ -1000,4 +1002,148 @@ fn check_small_ops(alloc: Allocator) !void {
     xs.append(&mut extra)?
     testing.expect(extra.is_empty() and xs.len() == 6)?
     Ok()
+}
+
+const TrackedLinear = linear struct {
+    id: u32,
+    drops: *mut u32,
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: Self) void {
+        let TrackedLinear { id: _, drops } = self
+        // SAFETY: `drops` points to a local `u32` counter on the test's stack frame.
+        unsafe { *drops = *drops +% 1 }
+    }
+}
+
+test "SmallList reserve after spill, from_slice, clone, and sort" {
+    let alloc = heap.page()
+    // `from_slice` empty and inline (`<= N`) stay inline; `> N` spills.
+    defer var empty = SmallList(u32, 4).from_slice(alloc, &[])?
+    testing.expect(empty.is_inline() and empty.is_empty())?
+    defer var inl = SmallList(u32, 4).from_slice(alloc, &[4, 1, 3, 2])?
+    testing.expect(inl.is_inline() and inl.len() == 4)?
+    inl.sort()?
+    testing.expect(inl.as_slice() == &[1u32, 2, 3, 4])?
+    defer var inl_clone = inl.clone()?
+    testing.expect(inl_clone.is_inline() and inl_clone.as_slice() == &[1u32, 2, 3, 4])?
+    if inl_clone.get_mut(0) is Some(p) { *p = 99 }
+    testing.expect_eq(u32, 1, *(inl.get(0) ?? &0))?
+
+    // Spilled `from_slice`, `clone`, `sort`, `sort_unstable`, `sort_with`, `sort_by_key`, and `reserve` after spill.
+    defer var sp = SmallList(u32, 3).from_slice(alloc, &[50, 10, 40, 20, 30])?
+    testing.expect(not sp.is_inline() and sp.len() == 5)?
+    defer var sp_clone = sp.clone()?
+    testing.expect(not sp_clone.is_inline() and sp_clone.as_slice() == &[50u32, 10, 40, 20, 30])?
+    sp_clone.sort_unstable()
+    testing.expect(sp_clone.as_slice() == &[10u32, 20, 30, 40, 50])?
+    sp.sort()?
+    testing.expect(sp.as_slice() == &[10u32, 20, 30, 40, 50])?
+    sp.sort_with(fn (a: &u32, b: &u32) bool { *a > *b })?
+    testing.expect(sp.as_slice() == &[50u32, 40, 30, 20, 10])?
+    sp.sort_by_key(fn (x: &u32) u32 { *x % 100 })?
+    testing.expect(sp.as_slice() == &[10u32, 20, 30, 40, 50])?
+
+    sp.reserve(32)?
+    testing.expect(not sp.is_inline() and sp.capacity() >= 37)?
+    testing.expect(sp.as_slice() == &[10u32, 20, 30, 40, 50])?
+    for k in 0u32..32 { sp.push(100 +% k)? }
+    testing.expect_eq(usize, 37, sp.len())?
+    testing.expect_eq(u32, 131, *(sp.last() ?? &0))?
+    Ok()
+}
+
+test "SmallList zero-size T never allocates" {
+    const REFUSE = RefusingAlloc { dummy: 0 }
+    let no_alloc = Allocator.trusted(&REFUSE)
+    defer var z = SmallList(void, 4).init(no_alloc)
+    testing.expect_eq(usize, usize.MAX, z.capacity())?
+    for _ in 0..8 { z.push({})? }
+    testing.expect(z.is_inline() and z.len() == 8)?
+    z.sort_with(fn (_: &void, _: &void) bool { false })?
+    z.retain(fn (_: &void) bool { true })
+    z.truncate(3)
+    testing.expect_eq(usize, 3, z.len())?
+    let popped = z.pop()
+    testing.expect(popped.is_some() and z.len() == 2)?
+
+    defer var z0 = SmallList(void, 0).from_slice(no_alloc, &[{}, {}, {}])?
+    testing.expect_eq(usize, 3, z0.len())?
+    defer var z0_clone = z0.clone()?
+    testing.expect_eq(usize, 3, z0_clone.len())?
+    var drained: usize = 0
+    let empty = for _ in z0.drain() { drained +%= 1 }
+    empty.free_empty()
+    testing.expect_eq(usize, 3, drained)?
+    Ok()
+}
+
+fn check_tracked_linear(ga: Allocator) !void {
+    var drops: u32 = 0
+    errdefer var xs = SmallList(TrackedLinear, 2).init(ga)
+    for id in 1u32..7 {
+        match xs.try_push(TrackedLinear { id: id, drops: &mut drops as *mut u32 }) {
+            Ok(_) => {},
+            Err((e, item)) => {
+                item.deinit()
+                return Err(e)
+            },
+        }
+    }
+    // Spilled with [1, 2, 3, 4, 5, 6]; drop 6 via pop, 5 via truncate, odd ones via retain.
+    if xs.pop() is Some(last_item) { last_item.deinit() }
+    xs.truncate(4)
+    xs.retain(fn (t: &TrackedLinear) bool { t.id % 2 == 0 })
+    testing.expect_eq(u32, 4, drops)?
+    testing.expect_eq(usize, 2, xs.len())?
+    var kept_sum: u32 = 0
+    let e = for item in xs.drain() {
+        let TrackedLinear { id, drops: _ } = item
+        kept_sum +%= id
+    }
+    e.free_empty()
+    testing.expect_eq(u32, 6, kept_sum)?
+    testing.expect_eq(u32, 4, drops)?
+    Ok()
+}
+
+fn check_boxed_linear(ga: Allocator) !void {
+    errdefer var boxes = SmallList(mem.Box(u32), 2).init(ga)
+    for v in 1u32..6 {
+        let bx = mem.Box(u32).init(ga, v)?
+        if boxes.try_push(bx) is Err((e, back)) {
+            back.deinit()
+            return Err(e)
+        }
+    }
+    boxes.truncate(3)
+    boxes.retain(fn (b: &mem.Box(u32)) bool { *b.get() != 2 })
+    testing.expect_eq(usize, 2, boxes.len())?
+    boxes.deinit()
+    Ok()
+}
+
+test "SmallList retain, truncate, and partial drop + drain on linear elements" {
+    // Inline and spilled `retain` / `truncate` on copyable elements.
+    let alloc = heap.page()
+    defer var a = SmallList(u32, 4).from_slice(alloc, &[1, 2, 3, 4])?
+    a.retain(fn (x: &u32) bool { *x % 2 == 0 })
+    testing.expect(a.is_inline() and a.as_slice() == &[2u32, 4])?
+    a.truncate(10)
+    testing.expect_eq(usize, 2, a.len())?
+    a.truncate(1)
+    testing.expect(a.as_slice() == &[2u32])?
+    a.truncate(0)
+    testing.expect(a.is_empty())?
+
+    // Linear disposable elements with `retain`, `truncate`, `pop`, `drain`, and `deinit` under Gpa.
+    var gpa = heap.Gpa.init(alloc)?
+    if check_tracked_linear(gpa.allocator()) is Err(e) {
+        let _ = gpa.deinit()
+        return Err(e)
+    }
+    if check_boxed_linear(gpa.allocator()) is Err(e) {
+        let _ = gpa.deinit()
+        return Err(e)
+    }
+    testing.expect_no_leaks(gpa)
 }
