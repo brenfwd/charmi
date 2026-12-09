@@ -39,6 +39,10 @@ Before (`errors` today, five edits): a `charmi.toml` dependency, `pub errors: er
 * **Configuration is a type.**  `errors.Ext` is the defaults; `errors.ExtWith(errors.Config { client: errors.Client {
   release: BUILD } })` sets the page script and the store's retention at compile time.  Nothing is looked up by name
   at run time; the page snippet and the route table are compile-time values.
+* **The page's build.**  An extension may declare `pub fn head(comptime ctx: web.ExtContext) []u8` instead of
+  `HEAD`; `ctx.build_id` is the build id of the tree `web.spa` serves (`web.build_id`).  `errors.Ext` uses it as the
+  client's `data-release` unless `Client.release` is set, so the release needs no name from the app.  The id is part
+  of the injected head, so the page's ETag and the client.js loader carry it too.
 * **The file.**  An extension keeps its files in the directory `open_extensions` is given (`web.data_dir(db_path)`
   is the directory of the app's own database; `""` is the working directory), under a name the extension picks
   (`Config.file`).  A flag overrides one: `app.errors.path = opts.errors_db` (an `?[]u8` field of the extension).

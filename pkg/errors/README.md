@@ -31,6 +31,8 @@ const ROUTES = web.secure((..., web.extensions(App), web.spa(WEB)))      // once
 ```
 
 Settings are the type: `errors.ExtWith(errors.Config { client: errors.Client { release: BUILD }, file: "e.db" })`; a
+`Client.release` defaults to the build id of the tree `web.spa` serves (so `errors.Ext {}` stamps each report with
+its build); set it only to name the release yourself.  A
 flag's path is `app.errors.path = opts.errors_db`.  `pkg/replay` installs the same way.
 
 * **Routes**: `GET /_errors/client.js` and `POST /_errors/report` are public; `GET /_errors/groups` and
