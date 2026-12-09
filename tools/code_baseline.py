@@ -3,7 +3,7 @@
 Per target (a small file, a small package, a std file, a charmc file): process start-up, the phase split of
 `charmc check --timings`, and, from one `charmc lsp` session, the held-analysis RSS and the cold/warm latency of hover,
 references and rename.  Prints one Markdown table; nothing here is a test (no timing assertions).
-Run: ./x run -- uv run python3 tools/code_baseline.py [--charmc PATH] [--std DIR]
+Run: ./x run -- uv run python3 tools/code_baseline.py [--charmc PATH]
 """
 
 from __future__ import annotations
@@ -33,10 +33,8 @@ DECLARATION = re.compile(r"^\s*(?:pub\s+)?(?:fn|const|struct|enum)\s+([A-Za-z_]\
 class Session:
     """One `charmc lsp` over stdio."""
 
-    def __init__(self, charmc: str, std: str | None):
+    def __init__(self, charmc: str):
         env = dict(os.environ)
-        if std:
-            env["CHARMI_STD"] = std
         self.proc = subprocess.Popen(
             [charmc, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=ROOT
         )
@@ -108,12 +106,12 @@ def pick_word(path: Path) -> tuple[int, int, str]:
     return 0, 0, ""
 
 
-def session_numbers(charmc: str, std: str | None, path: str) -> dict[str, float]:
+def session_numbers(charmc: str, path: str) -> dict[str, float]:
     file = ROOT / path
     line, col, _ = pick_word(file)
     uri = file.as_uri()
     at = {"textDocument": {"uri": uri}, "position": {"line": line, "character": col}}
-    session = Session(charmc, std)
+    session = Session(charmc)
     out: dict[str, float] = {}
     try:
         session.request("initialize", {"processId": None, "rootUri": ROOT.as_uri(), "capabilities": {},
@@ -142,7 +140,6 @@ def session_numbers(charmc: str, std: str | None, path: str) -> dict[str, float]
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--charmc", default=str(ROOT / "build/bin/charmc"))
-    parser.add_argument("--std", default=None)
     parser.add_argument("--only", default=None, help="a label substring")
     args = parser.parse_args()
     print(f"charmc start-up (`--version`, median of 5): {start_seconds(args.charmc) * 1000:.0f} ms")
@@ -153,7 +150,7 @@ def main() -> int:
         if args.only and args.only not in label:
             continue
         wall, peak, lines = check_phases(args.charmc, path)
-        n = session_numbers(args.charmc, args.std, path)
+        n = session_numbers(args.charmc, path)
         cells = [f"{n[k]:.2f}" if k in n else "-" for k in ("hover_cold", "hover_warm", "refs", "refs_warm", "rename")]
         print(f"| {label} | {wall:.1f} | {peak:.0f} | " + " | ".join(cells) + f" | {n.get('rss_mib', 0):.0f} |")
         phases.append(f"{label}: {lines}")
