@@ -703,6 +703,11 @@ class ProfileTests(CharmiTest):
 
     def test_leak_check_order(self) -> None:
         pkg = self.package("\n[profile.dev]\nleak-check = true\n", main=LEAKS)
+        manifest = os.path.join(pkg, "charmi.toml")  # `charmi new` denies `unsafe`, which LEAKS uses
+        with open(manifest, encoding="utf-8") as f:
+            text = f.read()
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write(text.replace("deny_unsafe = true", "deny_unsafe = false"))
         r = self.charmi("run", cwd=pkg)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error: 1 allocations (4 bytes) still live at exit", r.stderr)
