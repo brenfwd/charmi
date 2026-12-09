@@ -355,7 +355,7 @@ def run_preflight(
             failing = [e for e in todo if subprocess.run(
                 [stage1, "check", e, "--stdlib", os.path.join(root, "std")], cwd=root).returncode != 0]
             if not failing:
-                good.record([e for e in todo if e != preflight_incr.SEED_MAIN])
+                good.record(todo)
             if failing:
                 print(
                     "preflight: FAIL: charmc/ or std/ uses a construct newer than the frozen Wasm seed "

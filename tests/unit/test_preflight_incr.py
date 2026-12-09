@@ -93,6 +93,18 @@ class SeedEntriesTest(unittest.TestCase):
     def test_a_charmc_change_checks_the_whole_compiler(self):
         self.assertEqual(preflight_incr.seed_entries(["charmc/src/x.charmi"], self.root), [preflight_incr.SEED_MAIN])
 
+    def test_a_passed_whole_compiler_check_is_remembered_until_charmc_or_std_changes(self):
+        cache = mock.patch.dict(os.environ, {"XDG_CACHE_HOME": os.path.join(self.root, "cache")})
+        cache.start()
+        self.addCleanup(cache.stop)
+        passed = preflight_incr.PassedFiles("seed", "stage1", self.root)
+        self.assertEqual(passed.unchecked([preflight_incr.SEED_MAIN]), [preflight_incr.SEED_MAIN])
+        passed.record([preflight_incr.SEED_MAIN])
+        self.assertEqual(passed.unchecked([preflight_incr.SEED_MAIN]), [])
+        with open(os.path.join(self.root, "std/m1.charmi"), "w") as f:
+            f.write("fn main() {}\n")
+        self.assertEqual(passed.unchecked([preflight_incr.SEED_MAIN]), [preflight_incr.SEED_MAIN])
+
     def test_many_changes_check_the_compiler_once(self):
         many = [f"std/m{i}.charmi" for i in range(20)] + ["charmc/src/x.charmi"]
         self.assertEqual(preflight_incr.seed_entries(many, self.root), [preflight_incr.SEED_MAIN])

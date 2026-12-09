@@ -27,6 +27,21 @@ def digest(root: str, rel: str) -> str:
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def compiler_tree_digest(root: str) -> str:
+    """One hash of every file under charmc/ and std/ (what the whole-compiler seed check reads): a retried precheck of
+    the same merge skips that minutes-long check."""
+    h = hashlib.sha256()
+    for top in ("charmc", "std"):
+        for here, dirs, names in os.walk(os.path.join(root, top)):
+            dirs.sort()
+            for name in sorted(names):
+                path = os.path.join(here, name)
+                h.update(os.path.relpath(path, root).encode() + b"\0")
+                with open(path, "rb") as f:
+                    h.update(hashlib.sha256(f.read()).digest())
+    return h.hexdigest()
+
+
 class PassedFiles:
     """Content hashes of files that passed check `kind` under `salt` (the compiler's identity): a marker file each."""
 
@@ -34,13 +49,17 @@ class PassedFiles:
         key = hashlib.sha256(salt.encode()).hexdigest()[:16]
         self.dir, self.root = os.path.join(cache_dir(), kind, key), root
 
+    def key(self, rel: str) -> str:
+        """The file's hash; the whole-compiler entry is keyed by the hash of charmc/ and std/."""
+        return compiler_tree_digest(self.root) if rel == SEED_MAIN else digest(self.root, rel)
+
     def passed(self, rel: str) -> bool:
-        return os.path.exists(os.path.join(self.dir, digest(self.root, rel)))
+        return os.path.exists(os.path.join(self.dir, self.key(rel)))
 
     def record(self, rels: list[str]) -> None:
         os.makedirs(self.dir, exist_ok=True)
         for rel in rels:
-            open(os.path.join(self.dir, digest(self.root, rel)), "w").close()
+            open(os.path.join(self.dir, self.key(rel)), "w").close()
 
     def unchecked(self, rels: list[str]) -> list[str]:
         return [r for r in rels if not self.passed(r)]
