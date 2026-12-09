@@ -84,3 +84,18 @@ class WhyMasterCiTests(unittest.TestCase):
                 run.cmd_why(mock.Mock(lane="master-ci", k=None))
             self.assertIn("new1.out", out.getvalue())
             self.assertNotIn("old0", out.getvalue())
+
+    def test_bootstrap_failure_lines_are_shown(self):
+        with tempfile.TemporaryDirectory() as logs:
+            ci = os.path.join(logs, "master-ci")
+            os.makedirs(ci)
+            with open(os.path.join(ci, "new1.bs.log"), "w") as f:
+                f.write("stage1: /x/charmc\nstage2: FAIL (killed by signal 9) wall 230 s\n"
+                        "bootstrap: FAIL (bootstrap exit 1; 237 s)\n")
+            with open(os.path.join(ci, "latest"), "w") as f:
+                f.write("new1 RED bootstrap\n")
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"CHARMI_GATE_LOG_DIR": logs, "CHARMI_QUEUE_DIR": logs}), redirect_stdout(out):
+                run.cmd_why(mock.Mock(lane="master-ci", stage=None, k=None))
+            self.assertIn("stage2: FAIL (killed by signal 9)", out.getvalue())
+            self.assertIn("-- new1.bs.log", out.getvalue())
