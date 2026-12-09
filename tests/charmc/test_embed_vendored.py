@@ -203,6 +203,17 @@ class PackTests(unittest.TestCase):
             self.assertIn(".pkg/web/charmi.toml", files)
             self.assertNotIn("COMPLETE", files)
 
+    def test_embedded_step_selection_includes_deps_runtimes(self) -> None:
+        import vendored
+        steps = vendored.steps_for("x86_64-linux", "x86_64-linux")
+        kept = [s.label for s in steps if embed_vendored._is_embedded_step(s)]
+        self.assertIn("llvm-libc x86_64", kept)
+        self.assertIn("libc++ x86_64", kept)
+        self.assertIn("aws-lc x86_64", kept)
+        self.assertNotIn("libc++ (llvm) x86_64", kept)
+        self.assertNotIn("llvm+clang+lld x86_64", kept)
+        self.assertNotIn("wasm seed", kept)
+
 
 @unittest.skipUnless(_available(), "no charmc binary")
 @unittest.skipUnless(sys.platform.startswith("linux"), "the fake entries are Linux ones")

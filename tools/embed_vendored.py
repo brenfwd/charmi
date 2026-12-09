@@ -52,6 +52,8 @@ EMBEDDED_PKG_DIR = ".pkg"
 PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
 # The builders whose entries a program's link reads; charmc's own LLVM and the seed are not embedded.
 EMBEDDED_TOOLS = ("llvm_libc_build.py", "awslc_build.py", "cdep_build.py", "libcxx_build.py")
+# `deps.py build <entry>` steps whose entries a program's link reads (vendored.runtimes_step).
+EMBEDDED_DEPS_ENTRIES = ("llvm-libc", "llvm-libc-wasm", "llvm-libc-macos", "libcxx")
 
 
 def read_bytes(path: str) -> bytes:
@@ -108,12 +110,23 @@ def write_entry(entry: str, target_dir: str) -> int:
     return len(data)
 
 
+def _is_embedded_step(step: object) -> bool:
+    """Whether a `vendored.Step` is packed into a release charmc (excludes charmc's own LLVM and seed)."""
+    tool = getattr(step, "tool", "")
+    args = getattr(step, "args", [])
+    if "llvm" in args:  # `libc++ (llvm)` is charmc's own
+        return False
+    if tool in EMBEDDED_TOOLS:
+        return True
+    return tool == "deps.py" and len(args) >= 2 and args[0] == "build" and args[1] in EMBEDDED_DEPS_ENTRIES
+
+
 def target_entries(target: str, host: str) -> list[str]:
     """The cache entries of ``target`` that a release embeds; SystemExit names a missing one."""
     import vendored
     out: list[str] = []
     for step in vendored.steps_for(target, host):
-        if step.tool not in EMBEDDED_TOOLS or "llvm" in step.args:  # `libc++ (llvm)` is charmc's own
+        if not _is_embedded_step(step):
             continue
         found, why = step.where()
         if not found:
