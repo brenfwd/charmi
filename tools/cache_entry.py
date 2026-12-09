@@ -11,6 +11,7 @@ absent or complete, never half-built or half-deleted.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import fcntl
 import os
 import shutil
@@ -43,13 +44,32 @@ def stage_dir(entry: str) -> str:
     return stage
 
 
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+
+
+def _exchange(a: str, b: str) -> bool:
+    """Atomically swaps the directories ``a`` and ``b`` (Linux renameat2 RENAME_EXCHANGE); False when the
+    platform cannot, and nothing changed."""
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        return False
+    return fn(_AT_FDCWD, a.encode(), _AT_FDCWD, b.encode(), _RENAME_EXCHANGE) == 0
+
+
 def publish(stage: str, entry: str, replace: bool = False) -> str:
     """Renames ``stage`` to ``entry``.  A complete entry already there (another process won) is kept and
-    ``stage`` is discarded, unless ``replace``; an incomplete leftover is moved aside, then removed."""
+    ``stage`` is discarded, unless ``replace``.  An entry that is there is swapped out atomically (renameat2), so
+    a reader never finds the name absent; without renameat2 it is moved aside, then the stage renamed in."""
     if os.path.isdir(entry) and is_complete(entry) and not replace:
         shutil.rmtree(stage, ignore_errors=True)
         return entry
     old = f"{entry}.old-{os.getpid()}"
+    if os.path.isdir(entry) and not os.path.islink(entry) and _exchange(stage, entry):
+        # A reader sees the old entry or the new one, never neither: the old one is now ``stage``.
+        shutil.rmtree(stage, ignore_errors=True)
+        return entry
     if os.path.lexists(entry):
         os.rename(entry, old)
     try:
