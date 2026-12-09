@@ -197,10 +197,6 @@ class CodeDaemon(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotEqual(self.daemon_pid(), pid)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_an_unrelated_ancestor_std_is_not_the_standard_library(self):
         want = self.charmi("code", "--no-daemon", "hover", "src/util.charmi:2:helper")
         self.assertEqual(want.returncode, 0, want.stderr)
@@ -236,3 +232,7 @@ if __name__ == "__main__":
         self.assertEqual(client.returncode, 0, err)
         self.assertIn("Doubles", out)
         self.assertIn("served: 1\n", self.charmi("daemon", "status").stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
