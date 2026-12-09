@@ -237,5 +237,89 @@ class CanaryTest(unittest.TestCase):
         self.assertFalse(canary.touches_canary_paths(["docs/x.md", "charmc/src/lsp/a.charmi"]))
 
 
+class AdmissionTest(unittest.TestCase):
+    """The memory admission of heavy checks, with a fake runner, fake MemAvailable and a fake sleep."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.peak = os.path.join(self.tmp.name, "peak")
+        self.ran: list[list[str]] = []
+        self.sleeps = 0
+
+    def admission(self, avail_kb, limit=1, peak_kb=3_000_000):
+        def runner(argv, cwd):
+            self.ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", ""), peak_kb
+
+        def sleep(_secs):
+            self.sleeps += 1
+
+        return canary.Admission(limit, avail=avail_kb, sleep=sleep, runner=runner)
+
+    def test_waits_until_the_default_peak_plus_margin_is_available(self):
+        levels = iter([1_000_000, 5_000_000, canary.DEFAULT_PEAK_KB + canary.MARGIN_KB])
+        adm = self.admission(lambda: next(levels))
+        self.assertIsNotNone(adm.run(["c"], self.tmp.name, self.peak))
+        self.assertEqual((self.sleeps, len(self.ran)), (2, 1))
+
+    def test_measured_peak_is_kept_and_sets_the_next_need(self):
+        adm = self.admission(lambda: 3_000_000 + canary.MARGIN_KB)
+        adm.run(["c"], self.tmp.name, self.peak)  # the default need (4 GB) is above this, so it only runs once memory allows
+        self.assertEqual(self.sleeps, canary.ADMIT_POLLS)
+        adm = self.admission(lambda: canary.DEFAULT_PEAK_KB + canary.MARGIN_KB)
+        adm.run(["c"], self.tmp.name, self.peak)
+        self.assertEqual(canary.Admission.peak_kb(self.peak), 3_000_000)
+        adm = self.admission(lambda: 3_000_000 + canary.MARGIN_KB)  # now exactly the measured peak plus the margin
+        self.assertIsNotNone(adm.run(["c"], self.tmp.name, self.peak))
+        self.assertEqual(self.sleeps, canary.ADMIT_POLLS)
+
+    def test_never_enough_memory_means_no_start(self):
+        adm = self.admission(lambda: 0)
+        self.assertIsNone(adm.run(["c"], self.tmp.name, self.peak))
+        self.assertEqual((self.sleeps, self.ran), (canary.ADMIT_POLLS, []))
+
+    def test_limit_one_never_overlaps(self):
+        from concurrent.futures import ThreadPoolExecutor
+        live = []
+        worst = []
+
+        def runner(argv, cwd):
+            live.append(1)
+            worst.append(len(live))
+            live.pop()
+            return subprocess.CompletedProcess(argv, 0, "", ""), 1
+
+        adm = canary.Admission(1, avail=lambda: 1 << 40, sleep=lambda s: None, runner=runner)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda i: adm.run(["c"], self.tmp.name, self.peak), range(8)))
+        self.assertEqual(max(worst), 1)
+
+    def test_run_measured_reports_output_and_a_peak(self):
+        done, peak = canary.run_measured(["sh", "-c", "echo hi"], self.tmp.name)
+        self.assertEqual((done.returncode, done.stdout), (0, "hi\n"))
+        self.assertGreater(peak, 0)
+
+    def test_scope_runs_at_low_weight(self):
+        self.assertIn("CPUWeight=20", canary.SCOPE)
+        self.assertIn("IOWeight=20", canary.SCOPE)
+
+
+class BaselineCacheTest(CanaryTest):
+    def test_baseline_is_kept_for_the_same_compiler_and_dropped_for_another(self):
+        self.run_canary(self.installed)
+        base_path = os.path.join(self.state, "app")
+        self.assertEqual(canary.load_baseline(base_path)["compiler"], canary.compiler_id(self.installed))
+        calls = []
+        real = canary.check
+        canary.check = lambda *a, **k: (calls.append(a), real(*a, **k))[1]
+        self.addCleanup(setattr, canary, "check", real)
+        self.run_canary(self.installed)
+        self.assertEqual(calls, [])  # same compiler sha and tip: no old-compiler run
+        fake_compiler(self.installed, [diag("T0001", 2), diag("T0002", 1)])  # a new baseline compiler
+        self.run_canary(self.installed)
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

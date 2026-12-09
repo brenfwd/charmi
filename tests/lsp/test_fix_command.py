@@ -110,6 +110,20 @@ class FixCommandTest(unittest.TestCase):
         with open(self.path) as f:
             return f.read()
 
+    def test_fix_sees_more_errors_than_the_compiler_limit(self):
+        # 51 errors in one file (the compile stops at 50): every one is still fixed, never a silent no-op.
+        n = 51
+        src = SINGLE.split("pub fn use_tok")[0]
+        src += "".join(f"fn g{i}() void {{\n    let t = Tok {{ id: {i} }}\n}}\n\n" for i in range(n))
+        src += "pub fn main() void {}\n"
+        with open(self.path, "w") as f:
+            f.write(src)
+        r = run("code", "fix", self.path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"applied {n} fixes to", r.stderr)
+        self.assertEqual(self.text().count("defer t.deinit()"), n)
+        self.assertEqual(run("check", self.path).returncode, 0)
+
     def test_dry_run_prints_the_diff_and_writes_nothing(self):
         r = run("code", "fix", "--dry-run", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
