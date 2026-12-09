@@ -347,6 +347,23 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("error[T0501]", proc.stderr)
 
+    def test_check_takes_a_package_directory(self):
+        """`charmc check DIR` is the package at DIR (as `test DIR`): `.` and a path;
+        a directory without charmi.toml is a clear error with help."""
+        pkg = os.path.dirname(os.path.dirname(self.write("pkg/src/main.charmi", "pub fn main() void {}\n")))
+        self.write("pkg/charmi.toml", "[package]\nname = \"pkg\"\n")
+        proc = run_cli(["check", pkg])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("K0301", proc.stderr)
+        proc = run_cli(["check", "."], cwd=pkg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("K0301", proc.stderr)
+        bare = os.path.dirname(self.write("bare/x.txt", ""))
+        proc = run_cli(["check", bare])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("has no charmi.toml", proc.stderr)
+        self.assertIn("help:", proc.stderr)
+
     def test_timeout(self):
         """Review 5a #3: a test still running after `--timeout SECS` is
         killed and FAILED, and the next test still runs."""
