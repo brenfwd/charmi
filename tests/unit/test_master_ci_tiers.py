@@ -61,7 +61,7 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(j.finished["corpus"], ["run/arrays.charmi"])
 
     def test_a_kill_before_the_table_is_red_not_infra(self):
-        self.assertEqual(mcv.judge([part("ci", 137, "", ["corpus"])]).line(SHA), f"{SHA} RED ci.sh(exit-137,no-table)")
+        self.assertEqual(mcv.judge([part("ci", 137, "", ["corpus"])]).line(SHA), f"{SHA} RED corpus(oom)")  # a second memory kill
 
     def test_a_red_bootstrap_names_its_tests_or_the_whole_stage(self):
         self.assertEqual(mcv.judge([part("bootstrap", 1, "FAIL     run/x.charmi\n")]).finished["bootstrap"], ["run/x.charmi"])
