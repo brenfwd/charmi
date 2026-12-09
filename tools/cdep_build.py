@@ -40,6 +40,7 @@ charmc/src/backend/staticlink.charmi) and adds its ``lib`` directory to a link o
 
 from __future__ import annotations
 
+import copy
 import glob
 import functools
 import hashlib
@@ -112,7 +113,15 @@ class Lib:
 
     def at(self, target: str) -> "Lib":
         """This entry for ``target``: the `<arch>_sources` and `<arch>_defines` of its architecture added."""
-        return Lib(self.name, self.pin, target if target in ob.TRIPLE else "")
+        arch = target if target in ob.TRIPLE else ""
+        if not arch or arch == self.arch:
+            return self
+        # a copy, not a fresh Lib from the pin: edits to this entry's lists stay in the recipe
+        lib = copy.copy(self)
+        lib.arch = arch
+        lib.sources = self.sources + list(self.pin.get(arch + "_sources", []))
+        lib.defines = self.defines + list(self.pin.get(arch + "_defines", []))
+        return lib
 
     def flags(self, relative: bool = False) -> list[str]:
         """The compile options, in order (a recipe input); ``relative`` keeps the prelude's repo-relative path, so
