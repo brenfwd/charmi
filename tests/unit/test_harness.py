@@ -1009,7 +1009,7 @@ class RequiredCharmcSkipTests(unittest.TestCase):
 
     def test_the_known_silent_skippers_carry_the_marker(self):
         unit = os.path.dirname(os.path.abspath(__file__))
-        for name in ("test_xcli_lsp", "test_static_charmc_crypto", "test_irhash"):
+        for name in ("test_static_charmc_crypto", "test_irhash"):
             results = [rt.ShardResult(name, True, "", 1, {"skipped": 1}, 0.0)]
             self.assertEqual(rt.required_charmc_skips(results, unit), [name])
 

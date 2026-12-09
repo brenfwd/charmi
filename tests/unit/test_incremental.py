@@ -396,7 +396,7 @@ class InvalidationTests(unittest.TestCase):
         second = lab.build(["--stdlib", lab.path("std")])
         self.assertEqual(hits(second), (1, 0))
         with open(lab.path("std/math.charmi"), "a", encoding="utf-8") as f:
-            f.write("\npub fn broken() i32 { true }\n")
+            f.write("\npub fn broken() NoSuchType { 0 }\n")  # a signature: std bodies are only checked when used (lazy)
         warm, off = lab.same(self, ["--stdlib", lab.path("std")])
         self.assertEqual(hits(warm), (0, 1))
         self.assertEqual(warm.rc, 1)

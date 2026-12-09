@@ -13,7 +13,7 @@ import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from xcli import common, edit, lsp, py, pyprelude  # noqa: E402
+from xcli import common, edit, py, pylsp, pyprelude  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
 
@@ -230,11 +230,11 @@ class TextEditTests(unittest.TestCase):
     def edit(self, text, *spans):
         edits = [{"range": {"start": {"line": a, "character": b}, "end": {"line": c, "character": d}}, "newText": new}
                  for a, b, c, d, new in spans]
-        return lsp.apply_text_edits(text, edits)
+        return pylsp.apply_text_edits(text, edits)
 
     def test_columns_count_utf16_units_after_non_ascii_text(self):
         text = 'let s = "é\U0001f600"; let is_integer = 1\nis_integer\n'
-        col = lsp.utf16_col(text, text.index("is_integer")) - 1
+        col = pylsp.utf16_col(text, text.index("is_integer")) - 1
         self.assertEqual(col, text.index("is_integer") + 1)  # the emoji is two units but one character
         out = self.edit(text, (0, col, 0, col + 10, "is_int"), (1, 0, 1, 10, "is_int"))
         self.assertEqual(out, 'let s = "é\U0001f600"; let is_int = 1\nis_int\n')
@@ -363,7 +363,7 @@ class LanguageServerTests(PyTestCase):
         main, util = self.package()
         code, text = self.run_py(f'sub("{util}", "n > 0", "n")', check=True)
         self.assertEqual(code, 1, text)
-        self.assertIn("util.charmi:2 T0001", text)
+        self.assertIn("  2 [is_integer 1-3] error T0001", text)  # `charmi code diag` format
         self.assertEqual(self.run_py(f'sub("{util}", "    n\\n", "    n > 0\\n")', check=True)[0], 0)
 
 
