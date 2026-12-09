@@ -43,7 +43,7 @@ const DEFAULT_BUDGET_MIB: u64 = 4096
 const SHED_PERCENT: u64 = 70
 /// Connections accepted in a row before a queued job runs: a stream of new clients cannot starve the queue.
 const ACCEPT_BURST: u32 = 16
-/// Jobs that run at once.  One until the module store is shared between threads (slice 3); the scheduler already
+/// Jobs that run at once.  One until the module store is shared between threads (the shared-store step); the scheduler already
 /// admits by slots.
 const SLOTS: usize = 1
 /// Directories never walked for the fingerprint: VCS metadata and build output.
@@ -327,8 +327,7 @@ fn workspace_for(env: &Env, st: &mut State, root: []u8, fp: u64) Abort!usize {
         }
     }
     st.fresh_states +%= 1
-    var r = List(u8).init(st.alloc)
-    errdefer r.deinit()
+    errdefer var r = List(u8).init(st.alloc)
     add(&mut r, root)?
     let srv = client.start(env, st.alloc)?
     match st.workspaces.try_push(Workspace { root: r, srv: srv, fp: fp, last_used: 0, jobs: 0 }) {
@@ -341,7 +340,13 @@ fn workspace_for(env: &Env, st: &mut State, root: []u8, fp: u64) Abort!usize {
 }
 
 /// Runs a `charmi code` line in the request's directory against the workspace's warm state.
-fn run_query(env: &Env, st: &mut State, req: &Request, out: &mut List(u8), err: &mut List(u8)) Abort!u8 {
+fn run_query(
+    env: &Env,
+    st: &mut State,
+    req: &Request,
+    out: &mut List(u8),
+    err: &mut List(u8),
+) Abort!u8 {
     if env.set_current_dir(req.cwd).is_err() {
         add(err, "charmi code: the daemon cannot enter `")?
         add(err, req.cwd)?
@@ -360,7 +365,16 @@ fn run_query(env: &Env, st: &mut State, req: &Request, out: &mut List(u8), err: 
     let ws = st.workspaces.as_mut_slice().get_mut(i) ?? return Err(Abort.Internal)
     ws.last_used = tick
     ws.jobs +%= 1
-    let status = entry.run(env, req.argv.as_slice(), &mut ds, &mut ws.srv, std.as_slice(), req.stdin, out, err)
+    let status = entry.run(
+        env,
+        req.argv.as_slice(),
+        &mut ds,
+        &mut ws.srv,
+        std.as_slice(),
+        req.stdin,
+        out,
+        err,
+    )
     status
 }
 
@@ -401,6 +415,43 @@ fn reply(stream: &mut UnixStream, status: u8, out: []u8, err: []u8) Abort!void {
     Ok()
 }
 
+/// Reads the request frame of `c`; false when the client sent none, or spoke a foreign protocol (it is told).
+fn receive(alloc: mem.Allocator, c: &mut Conn) Abort!bool {
+    if not proto.read_frame(&mut c.stream, &mut c.body)? { return Ok(false) }
+    match proto.decode_request(alloc, c.body.as_slice())? {
+        Some(req) => {
+            req.deinit()
+            Ok(true)
+        },
+        None => {
+            _ = reply(
+                &mut c.stream,
+                2,
+                "",
+                "charmi: this daemon speaks another protocol; run with --no-daemon\n",
+            )
+            Ok(false)
+        },
+    }
+}
+
+/// Queues `c`'s job.  Fair share by client process: the peer's pid would do, its connection id is as good for one
+/// queue.
+fn enqueue(st: &mut State, c: Conn, class: sched.Class) Abort!void {
+    st.next_conn +%= 1
+    if st.queue.push(c.id, class, c.id as u64) is Err(e) {
+        c.deinit()
+        return Err(e)
+    }
+    match st.conns.try_push(c) {
+        Ok(_) => Ok(),
+        Err((_, c2)) => {
+            c2.deinit()
+            Err(Abort.OutOfMemory)
+        },
+    }
+}
+
 /// Accepts one connection: checks its uid, reads its request; status and stop are answered at once, a query is
 /// queued.
 fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
@@ -413,7 +464,7 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
         return Ok()
     }
     var c = Conn { id: st.next_conn, stream: s, body: List(u8).init(st.alloc) }
-    match proto.read_frame(&mut c.stream, &mut c.body) {
+    match receive(st.alloc, &mut c) {
         Ok(true) => {},
         Ok(false) => {
             c.deinit()
@@ -424,12 +475,12 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
             return Err(e)
         },
     }
+    // Decoded again here, not returned by `receive`: a request borrowing `c` would block replying on `c.stream`.
     var req = match proto.decode_request(st.alloc, c.body.as_slice()) {
         Ok(Some(r)) => r,
         Ok(None) => {
-            _ = reply(&mut c.stream, 2, "", "charmi: this daemon speaks another protocol; run with --no-daemon\n")
             c.deinit()
-            return Ok()
+            return Err(Abort.Internal)
         },
         Err(e) => {
             c.deinit()
@@ -449,19 +500,7 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
         Kind.Query => {
             let class = sched.class_of(req.argv.as_slice())
             req.deinit()
-            st.next_conn +%= 1
-            // Fair share by client process: the peer's pid would do, its connection id is as good for one queue.
-            if st.queue.push(c.id, class, c.id as u64) is Err(e) {
-                c.deinit()
-                return Err(e)
-            }
-            return match st.conns.try_push(c) {
-                Ok(_) => Ok(),
-                Err((_, c2)) => {
-                    c2.deinit()
-                    Err(Abort.OutOfMemory)
-                },
-            }
+            return enqueue(st, c, class)
         },
     }
     req.deinit()
@@ -522,9 +561,8 @@ fn shut_down(env: &Env, p: &dclient.Paths, l: UnixListener) void {
     }
 }
 
-/// `charmc daemon serve [--memory MIB] [--foreground]`: forks the daemon (returning 0 once it listens) unless
-/// `--foreground`, then serves until idle, stopped or replaced.
-pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
+/// (`--memory` MiB, `--foreground`) of `charmc daemon serve`.
+fn parse_args(argv: [][]u8) (u64, bool) {
     var mib = DEFAULT_BUDGET_MIB
     var foreground = false
     var in_memory = false
@@ -541,8 +579,18 @@ pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
             in_memory = true
         }
     }
+    (mib, foreground)
+}
+
+/// `charmc daemon serve [--memory MIB] [--foreground]`: forks the daemon (returning 0 once it listens) unless
+/// `--foreground`, then serves until idle, stopped or replaced.
+pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
+    let (mib, foreground) = parse_args(argv)
     var p = dclient.paths(env)? ?? {
-        add(stderr, "charmi daemon: not supported here (no runtime directory or platform support)\n")?
+        add(
+            stderr,
+            "charmi daemon: not supported here (no runtime directory or platform support)\n",
+        )?
         return Ok(1)
     }
     defer p.deinit()

@@ -511,7 +511,7 @@ slice on, not added later.
 - **Ownership.**  No shared mutable state without an owner: the store's index and the run queues are behind one
   lock (short holds only); a computation owns its arena until it publishes; a published value is read-only and
   shared by `Rc`/refcount.  The LSP engine's `Server` (mutable per-document state) stays per-workspace and is used by
-  one worker at a time (a workspace lock), until its analyses are moved onto the store in slice 3.
+  one worker at a time (a workspace lock), until its analyses are moved onto the store (the shared-store step).
 
 ### Memory
 
