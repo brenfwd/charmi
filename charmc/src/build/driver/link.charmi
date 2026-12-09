@@ -12,10 +12,13 @@ import build.driver.Result
 import build.driver.codegen.push_io_error
 import build.driver.codegen.write_object
 import build.driver.ld.LTO_LINK_ARGS
+import build.driver.ld.MemFds
 import build.driver.ld.arch_text
 import build.driver.ld.cross_zig_cc
+import build.driver.ld.in_process_lld
 import build.driver.ld.link_failed
 import build.driver.ld.link_in
+import build.driver.ld.materialize_embedded_cmd
 import build.driver.ld.run_capture
 import build.driver.ld.strip
 // link: the link stage and the linker command.
@@ -37,6 +40,7 @@ import build.driver.static_checks.targets_host
 import build.driver.static_checks.uses_c_malloc
 import build.driver.static_checks.vendored_dirs
 import build.targets
+import build.vendored_embed
 import checkers.stack
 import diagnostics
 import diagnostics.Abort
@@ -51,6 +55,7 @@ import std.llvm.target
 import std.mem
 import std.process
 import std.str.fmt_u64
+import std.target as host_target
 import support.sys
 import tools.targetcmd
 
@@ -206,11 +211,21 @@ pub fn add_asan_runtime(
         missing_vendored(env, ds, staticlink.ASAN_RT.lib, staticlink.ASAN_RT.builder, arch)?
         return Ok(false)
     }
-    defer var path = List(u8).init(ds.alloc())
-    put(&mut path, &dir)?
-    put(&mut path, staticlink.ASAN_WRAP_LIST)?
     defer var names = List(u8).init(ds.alloc())
-    if env.fs().read_into(&path, &mut names).is_err() {
+    let read_ok = if vendored_embed.is_embedded(&dir) {
+        let rel = if mem.starts_with(staticlink.ASAN_WRAP_LIST, "/") {
+            staticlink.ASAN_WRAP_LIST.slice(1, staticlink.ASAN_WRAP_LIST.len) ?? ""
+        } else {
+            staticlink.ASAN_WRAP_LIST
+        }
+        vendored_embed.read_entry_file(env, &dir, rel, &mut names)?
+    } else {
+        defer var path = List(u8).init(ds.alloc())
+        put(&mut path, &dir)?
+        put(&mut path, staticlink.ASAN_WRAP_LIST)?
+        env.fs().read_into(&path, &mut names).is_ok()
+    }
+    if not read_ok {
         missing_vendored(env, ds, staticlink.ASAN_RT.lib, staticlink.ASAN_RT.builder, arch)?
         return Ok(false)
     }
@@ -340,56 +355,105 @@ pub fn wasi_link(
         missing_vendored(env, ds, "c", "tools/llvm_libc_wasm_build.py", WASI_VENDORED_TARGET)?
         return Ok(false)
     }
+    let use_memfd = comptime if host_target.is_linux() { in_process_lld(env) } else { false }
     defer var tmp = List(u8).init(ds.alloc())
-    if not temp_dir_or_f0201(env, "charmc-", "linking", &mut tmp, ds)? {
-        return Ok(false)
-    }
+    defer var obj = List(u8).init(ds.alloc())
+    if not prepare_temp_obj(env, use_memfd, &mut tmp, &mut obj, ds)? { return Ok(false) }
     // `-L` of the wasm32 entries of the vendored libraries built against this LLVM-libc (aws-lc, blake2)
     defer var vendored = List(u8).init(ds.alloc())
     if not vendored_dirs(env, ds, libs, WASI_VENDORED_TARGET, &wasm_libc, &mut vendored)? {
+        cleanup_temp_link(env, use_memfd, &tmp, &obj, "")
         return Ok(false)
     }
-    defer var obj = List(u8).init(ds.alloc())
-    put(&mut obj, &tmp)?
-    put(&mut obj, "/main.o")?
-    var ok = write_object(env, &res.object, &obj, ds)?
+    defer var mfds = MemFds.init(ds.alloc())
+    var ok = if use_memfd {
+        mfds.add("main.o\x00", &res.object, &mut obj)?
+    } else {
+        write_object(env, &res.object, &obj, ds)?
+    }
     if ok {
-        defer var outp = List(u8).init(ds.alloc())
-        if mem.starts_with(output, "-") { put(&mut outp, "./")? }
-        put(&mut outp, output)?
-        make_parents(env, outp.as_slice())
-        defer var words = List(u8).init(ds.alloc())
         let ss = wasi_stack_size(res.main_stack.bit_cast(i64))
-        staticlink.wasm_lld_link_command(
+        ok = run_wasi_lld(
+            env,
             &wasm_libc,
             &obj,
-            &outp,
+            output,
             ss.bit_cast(u64),
             link_args,
             &vendored,
             libs,
-            &mut words,
+            &mut mfds,
+            ds,
         )?
-        defer var text = List(u8).init(ds.alloc())
-        let code = lld.link(ds.alloc(), lld.WASM, &words, &mut text)?
-        if code != 0 {
-            let _ = link_failed(
-                env,
-                ds,
-                code,
-                words.as_slice(),
-                text.as_slice(),
-                Some("wasm32-wasi"),
-            )?
-            ok = false
-        }
     }
-    _ = env.fs().remove_file(&obj)
-    _ = env.fs().remove_dir(&tmp)
+    cleanup_temp_link(env, use_memfd, &tmp, &obj, "")
     Ok(ok)
 }
 
 /// The linker argv into `out` (words, NUL-separated): `$CC` if set and not
+
+fn run_wasi_lld(
+    env: &Env,
+    wasm_libc: []u8,
+    obj_path: []u8,
+    output: []u8,
+    stack_size: u64,
+    link_args: []u8,
+    vendored: []u8,
+    libs: []u8,
+    mfds: &mut MemFds,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    defer var outp = List(u8).init(ds.alloc())
+    if mem.starts_with(output, "-") { put(&mut outp, "./")? }
+    put(&mut outp, output)?
+    make_parents(env, outp.as_slice())
+    defer var raw_words = List(u8).init(ds.alloc())
+    staticlink.wasm_lld_link_command(
+        wasm_libc,
+        obj_path,
+        &outp,
+        stack_size,
+        link_args,
+        vendored,
+        libs,
+        &mut raw_words,
+    )?
+    defer var words = List(u8).init(ds.alloc())
+    let ready = comptime if host_target.is_linux() {
+        materialize_embedded_cmd(env, raw_words.as_slice(), mfds, &mut words)?
+    } else {
+        put(&mut words, raw_words.as_slice())?
+        true
+    }
+    if not ready { return Ok(false) }
+    defer var text = List(u8).init(ds.alloc())
+    let code = lld.link(ds.alloc(), lld.WASM, &words, &mut text)?
+    if code == 0 { return Ok(true) }
+    let _ = link_failed(env, ds, code, words.as_slice(), text.as_slice(), Some("wasm32-wasi"))?
+    Ok(false)
+}
+
+fn prepare_temp_obj(
+    env: &Env,
+    use_memfd: bool,
+    tmp: &mut List(u8),
+    obj: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if use_memfd { return Ok(true) }
+    if not temp_dir_or_f0201(env, "charmc-", "linking", tmp, ds)? { return Ok(false) }
+    put(obj, tmp)?
+    put(obj, "/main.o")?
+    Ok(true)
+}
+
+fn cleanup_temp_link(env: &Env, use_memfd: bool, tmp: []u8, obj: []u8, stub: []u8) void {
+    if use_memfd { return }
+    _ = env.fs().remove_file(obj)
+    if stub.len > 0 { _ = env.fs().remove_file(stub) }
+    _ = env.fs().remove_dir(tmp)
+}
 /// blank, else `clang` if on PATH, else `cc`.
 pub fn linker_command(env: &Env, out: &mut List([]u8)) Abort!void {
     linker_command_for(env, None, out)
@@ -589,13 +653,14 @@ pub fn link(
     if mem.starts_with(output, "-") { put(&mut outp, "./")? }
     put(&mut outp, output)?
     make_parents(env, outp.as_slice())
-    defer var tmp = List(u8).init(ds.alloc())
-    if not temp_dir_or_f0201(env, "charmc-", "linking", &mut tmp, ds)? {
-        return Ok(false)
+    let use_memfd = comptime if host_target.is_linux() {
+        libc_dir.len > 0 and in_process_lld(env)
+    } else {
+        false
     }
+    defer var tmp = List(u8).init(ds.alloc())
     defer var obj = List(u8).init(ds.alloc())
-    put(&mut obj, &tmp)?
-    put(&mut obj, "/main.o")?
+    if not prepare_temp_obj(env, use_memfd, &mut tmp, &mut obj, ds)? { return Ok(false) }
     defer var stub = List(u8).init(ds.alloc())
     defer var args = List(u8).init(ds.alloc())
     put(&mut args, link_args)?
@@ -623,9 +688,7 @@ pub fn link(
     if debug and libc_dir.len == 0 and ok is Ok(true) {
         macos_dsym(env, triple, &tmp, &outp, ds)?
     }
-    _ = env.fs().remove_file(&obj)
-    if stub.len() > 0 { _ = env.fs().remove_file(&stub) }
-    _ = env.fs().remove_dir(&tmp)
+    cleanup_temp_link(env, use_memfd, &tmp, &obj, &stub)
     ok
 }
 

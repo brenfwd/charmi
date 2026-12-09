@@ -1,3 +1,4 @@
+import backend.lld
 import backend.staticlink.ASAN_RT
 import backend.staticlink.AWSLC_PREFIX
 import backend.staticlink.AWSLC_REQUIRED
@@ -24,7 +25,19 @@ import std.env.Env
 import std.fs
 import std.mem
 import std.mem.AllocError
+import std.target
 import support.paths.join_plain
+
+/// True when embedded vendored archives can be fed straight from memory to in-process lld via Linux memfd
+/// (zero disk writes).  False on macOS or when `CHARMI_LINKER=cc` asks for an external linker driver.
+pub fn can_link_in_memory(env: &Env) bool {
+    comptime if not target.is_linux() {
+        let _ = env
+        false
+    } else {
+        lld.available() and cheaders.strip(env.vars().get("CHARMI_LINKER") ?? "") != "cc"
+    }
+}
 
 /// `$CHARMI_LLVM_LIBC_CACHE`, else `$XDG_CACHE_HOME/charmc/llvm-libc`,
 /// else `~/.cache/charmc/llvm-libc`.
@@ -56,6 +69,24 @@ pub fn why_q(why: &mut List(u8), a: []u8, b: []u8, c: []u8) AllocError!void {
 
 /// Why `path` is no LLVM-libc directory for `arch` (nothing when it is).
 pub fn check_dir(env: &Env, path: []u8, arch: []u8, why: &mut List(u8)) AllocError!void {
+    if vendored_embed.is_embedded(path) {
+        defer var data = why.init_like()
+        if not vendored_embed.decode_entry(env, path, &mut data)? {
+            return why_q(why, path, "` cannot be decoded from embedded pack", "")
+        }
+        defer var b = why.init_like()
+        b.extend_from_slice("lib/")?
+        builtins_name(arch, &mut b)?
+        for k in 0..5usize {
+            let rel = if k < 4 { *(REQUIRED_FILES.get(k) ?? &"") } else { b.as_slice() }
+            if vendored_embed.find_file_in_stream(data.as_slice(), rel).is_none() {
+                why_q(why, path, "` has no `", rel)?
+                why.extend_from_slice("`")?
+                break
+            }
+        }
+        return Ok()
+    }
     if not cheaders.is_dir(env, path) { return why_q(why, path, "` is not a directory", "") }
     defer var p = why.init_like()
     defer var b = why.init_like()
@@ -249,7 +280,15 @@ pub fn find_libc(
     }
     defer var got = out.init_like()
     pinned_entries(env, arch, &mut got)?
-    if got.len() == 0 and extract_embedded(env, arch, "")? { pinned_entries(env, arch, &mut got)? }
+    if got.len() == 0 {
+        if can_link_in_memory(env) {
+            defer var emb = out.init_like()
+            vendored_embed.list_entries(env, arch, "", &mut emb)?
+            keep_of_llvm(emb.as_slice(), pinned_llvm_label(), arch, &mut got)?
+        } else if extract_embedded(env, arch, "")? {
+            pinned_entries(env, arch, &mut got)?
+        }
+    }
     if got.len() > 0 {
         most_vendored(env, arch, got.as_slice(), out)?
         return Ok(true)
@@ -297,7 +336,12 @@ pub fn keep_of_llvm(paths: []u8, label: []u8, arch: []u8, out: &mut List(u8)) Al
     prefix.extend_from_slice(arch)?
     prefix.extend_from_slice("-")?
     for p in cheaders.words(paths) {
-        if label.len == 0 or mem.starts_with(cheaders.basename(p), prefix.as_slice()) {
+        let base = if vendored_embed.is_embedded(p) {
+            vendored_embed.entry_name_of(p)
+        } else {
+            cheaders.basename(p)
+        }
+        if label.len == 0 or mem.starts_with(base, prefix.as_slice()) {
             add_word(out, p)?
         }
     }
@@ -347,20 +391,27 @@ pub fn hex12_after(text: []u8, prefix: []u8) ?[]u8 {
 /// The recipe hash of an LLVM-libc directory (the `recipe HASH` of its
 /// VERSION file, else the 12 hex digits ending its name), or nothing.
 pub fn libc_recipe(env: &Env, libc_dir: []u8, out: &mut List(u8)) AllocError!void {
-    defer var p = out.init_like()
-    join_plain(&mut p, libc_dir, "VERSION")?
     defer var text = out.init_like()
-    if env.fs().read_into(p.as_slice(), &mut text).is_ok() and
-        hex12_after(text.as_slice(), "recipe ") is Some(h) {
+    let read_ok = if vendored_embed.is_embedded(libc_dir) {
+        vendored_embed.read_entry_file(env, libc_dir, "VERSION", &mut text)?
+    } else {
+        defer var p = out.init_like()
+        join_plain(&mut p, libc_dir, "VERSION")?
+        env.fs().read_into(p.as_slice(), &mut text).is_ok()
+    }
+    if read_ok and hex12_after(text.as_slice(), "recipe ") is Some(h) {
         out.extend_from_slice(h)?
         return Ok()
     }
     text.deinit()
-    p.deinit()
     // basename(normpath(dir)): trailing slashes dropped.
     var e = libc_dir.len
     while e > 1 and at(libc_dir, e -% 1) == b'/' { e -%= 1 }
-    let base = cheaders.basename(sub(libc_dir, 0, e))
+    let base = if vendored_embed.is_embedded(libc_dir) {
+        vendored_embed.entry_name_of(libc_dir)
+    } else {
+        cheaders.basename(sub(libc_dir, 0, e))
+    }
     if base.len >= 13 and at(base, base.len -% 13) == b'-' {
         let h = sub(base, base.len -% 12, base.len)
         var ok = true
@@ -485,9 +536,24 @@ pub fn find_wasm_libc(env: &Env, out: &mut List(u8)) AllocError!bool {
             }
         }
     }
-    if best.len() == 0 { return Ok(false) }
+    if best.len() == 0 {
+        return find_embedded_wasm_libc(env, out)
+    }
     out.extend_from_slice(best.as_slice())?
     Ok(true)
+}
+
+fn find_embedded_wasm_libc(env: &Env, out: &mut List(u8)) AllocError!bool {
+    if not can_link_in_memory(env) { return Ok(false) }
+    defer var emb = out.init_like()
+    vendored_embed.list_prefixed_entries(env, WASM_LIBC_PREFIX, &mut emb)?
+    for e in cheaders.words(emb.as_slice()) {
+        if vendored_embed.entry_has_files(env, e, &WASM_LIBC_REQUIRED)? {
+            out.extend_from_slice(e)?
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 /// The newest complete cache entry of `v` for `target` (an architecture, or `HOST_TARGET`) into
@@ -500,26 +566,28 @@ pub fn find_vendored(
     libc_dir: []u8,
     out: &mut List(u8),
 ) AllocError!bool {
-    // The cache's entries may all be for another LLVM-libc: the embedded one for this one is extracted then.
+    // The cache's entries may all be for another LLVM-libc: check embedded entries in memory when linking
+    // in-process on Linux, else extract into the cache.
     if find_cached(env, v, target, libc_dir, out)? { return Ok(true) }
+    if can_link_in_memory(env) {
+        return find_embedded_vendored(env, v, target, libc_dir, out)
+    }
     Ok(extract_embedded(env, target, v.prefix)? and find_cached(env, v, target, libc_dir, out)?)
 }
 
-// `find_vendored` in the cache's entries.
-pub fn find_cached(
+fn find_in_entries(
     env: &Env,
+    ents: []u8,
     v: Vendored,
     target: []u8,
     libc_dir: []u8,
     out: &mut List(u8),
 ) AllocError!bool {
-    defer var ents = out.init_like()
-    entries(env, target, v.prefix, &mut ents)?
     defer var want = out.init_like()
     if libc_dir.len != 0 { libc_recipe(env, libc_dir, &mut want)? }
     defer var have = out.init_like()
     let inputs = recipes.inputs_for(v.prefix, target)
-    for d in cheaders.words(ents.as_slice()) {
+    for d in cheaders.words(ents) {
         if inputs is Some(want_inputs) and not has_inputs(env, d, want_inputs) { continue }
         have.clear()
         built_against(env, d, &mut have)?
@@ -531,13 +599,47 @@ pub fn find_cached(
     Ok(false)
 }
 
+// `find_vendored` in the cache's entries alone (never extracts).
+pub fn find_cached(
+    env: &Env,
+    v: Vendored,
+    target: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!bool {
+    defer var ents = out.init_like()
+    cached_entries(env, target, v.prefix, &mut ents)?
+    find_in_entries(env, ents.as_slice(), v, target, libc_dir, out)
+}
+
+// `find_vendored` in the embedded packs in memory (zero disk writes).
+fn find_embedded_vendored(
+    env: &Env,
+    v: Vendored,
+    target: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!bool {
+    defer var ents = out.init_like()
+    vendored_embed.list_entries(env, target, v.prefix, &mut ents)?
+    find_in_entries(env, ents.as_slice(), v, target, libc_dir, out)
+}
+
 // Whether the entry `dir` records the inputs digest `want` (its `INPUTS` file, tools/cdep_build.py): it was built
 // from the third_party/deps.toml recipe this charmc was made with, not another lane's.
 pub fn has_inputs(env: &Env, dir: []u8, want: []u8) bool {
-    defer var p = List(u8).init(env.allocator())
     defer var text = List(u8).init(env.allocator())
-    if join_plain(&mut p, dir, "INPUTS").is_err() { return false }
-    if env.fs().read_into(p.as_slice(), &mut text).is_err() { return false }
+    let ok = if vendored_embed.is_embedded(dir) {
+        match vendored_embed.read_entry_file(env, dir, "INPUTS", &mut text) {
+            Ok(b) => b,
+            Err(_) => false,
+        }
+    } else {
+        defer var p = List(u8).init(env.allocator())
+        join_plain(&mut p, dir, "INPUTS").is_ok() and
+            env.fs().read_into(p.as_slice(), &mut text).is_ok()
+    }
+    if not ok { return false }
     let got = text.as_slice()
     mem.starts_with(got, want) and (got.len == want.len or is_ws(at(got, want.len)))
 }
@@ -552,10 +654,15 @@ pub fn built_for(libc_dir: []u8, want: []u8, have: []u8) bool {
 }
 
 pub fn built_against(env: &Env, dir: []u8, out: &mut List(u8)) AllocError!void {
-    defer var p = out.init_like()
-    join_plain(&mut p, dir, "VERSION")?
     defer var text = out.init_like()
-    if env.fs().read_into(p.as_slice(), &mut text).is_ok() and
+    let read_ok = if vendored_embed.is_embedded(dir) {
+        vendored_embed.read_entry_file(env, dir, "VERSION", &mut text)?
+    } else {
+        defer var p = out.init_like()
+        join_plain(&mut p, dir, "VERSION")?
+        env.fs().read_into(p.as_slice(), &mut text).is_ok()
+    }
+    if read_ok and
         (hex12_after(text.as_slice(), "built against LLVM-libc ")
             ?? hex12_after(text.as_slice(), "libc ")) is Some(h) {
         out.extend_from_slice(h)?

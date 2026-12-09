@@ -8,8 +8,8 @@
 //
 // `$CHARMI_VENDORED_PACK` names a pack directory on disk read instead of the embedded one (tests).
 
-import build.buildcache
 import build.cheaders
+import build.stdvfs
 import build.targets
 import std.collections.List
 import std.compress.zlib
@@ -39,15 +39,24 @@ const ENTRY_LIMIT: usize = 1024 * 1024 * 1024
 const PATH_LEN_BYTES: usize = 4
 const SIZE_BYTES: usize = 8
 
+/// Virtual path prefix for an embedded vendored entry served straight from memory (`embed:<entry>`).
+pub const EMBED_PREFIX: []u8 = "embed:"
+
+/// True when `path` names an in-memory embedded vendored entry (`embed:<entry>` or `embed:<entry>/...`).
+pub fn is_embedded(path: []u8) bool {
+    mem.starts_with(path, EMBED_PREFIX)
+}
+
+/// The entry name inside `embed:<entry>` or `embed:<entry>/...` (empty if not an embedded path).
+pub fn entry_name_of(path: []u8) []u8 {
+    if not is_embedded(path) { return "" }
+    let rest = path.slice(EMBED_PREFIX.len, path.len) ?? ""
+    let slash = mem.index_of(rest, b'/') ?? rest.len
+    rest.slice(0, slash) ?? ""
+}
+
 /// A pack directory on disk (holding `std.cvp.000`) read instead of the embedded std (tests).
-pub const STD_PACK_ENV: []u8 = "CHARMI_STD_PACK"
-/// The embedded standard library (tools/embed_vendored.py stage_std): one entry `std`, empty in a dev build.
-const STD_ENTRY: []u8 = "std"
-/// The extracted std's directory below the cache root: `std-` and the first hex digits of SHA-256 of the packed
-/// stream, so two releases of one version (or a re-packed std) never share a stale directory.
-const STD_DIR_PREFIX: []u8 = "std-"
-const STD_DIGEST_HEX: usize = 16
-const STD_FILES: embed.Dir = @embed_dir("../../embedded-std")
+pub const STD_PACK_ENV: []u8 = stdvfs.STD_PACK_ENV
 
 /// The entries embedded for one target (tools/embed_vendored.py PACK_TARGETS).
 const Pack = struct {
@@ -342,49 +351,128 @@ pub fn extract(env: &Env, root: []u8, arch: []u8, prefix: []u8) AllocError!usize
     Ok(count)
 }
 
-/// Whether the std pack `src` holds the std entry.
-fn has_std(env: &Env, src: &Source) AllocError!bool {
-    defer var first = List(u8).init(env.allocator())
-    first.extend_from_slice(STD_ENTRY)?
-    first.extend_from_slice(FIRST_CHUNK)?
-    if src.disk.len == 0 { return Ok(src.files.get(&first).is_some()) }
-    defer var p = List(u8).init(env.allocator())
-    join_plain(&mut p, src.disk, &first)?
-    Ok(env.fs().exists(&p))
-}
-
-/// The extracted embedded std (a release charmc) into `out`; false in a dev build or when extraction failed.
-pub fn embedded_std_dir(env: &Env, out: &mut List(u8)) bool {
-    match std_dir(env, out) { Ok(b) => b, Err(_) => false }
-}
-
-/// The directory of the embedded standard library, extracted on first use into
-/// `$XDG_CACHE_HOME/charmi/std-<digest>` (buildcache.root_dir; STD_DIR_PREFIX), into `out`; false (`out`
-/// untouched) when this charmc embeds no std (a dev build) or extraction failed.
-pub fn std_dir(env: &Env, out: &mut List(u8)) AllocError!bool {
-    let over = cheaders.strip(env.vars().get(STD_PACK_ENV) ?? "")
-    let src = Source { files: STD_FILES, disk: over }
-    if not has_std(env, &src)? { return Ok(false) }
-    defer var root = List(u8).init(env.allocator())
-    if buildcache.root_dir(env, &mut root).is_err() { return Err(AllocError.OutOfMemory) }
-    defer var stream = List(u8).init(env.allocator())
-    load(env, &src, STD_ENTRY, &mut stream)?
-    defer var dest = List(u8).init(env.allocator())
-    dest.extend_from_slice(STD_DIR_PREFIX)?
-    numfmt.sha256_hex(&mut dest, &stream, STD_DIGEST_HEX)?
-    defer var dir = List(u8).init(env.allocator())
-    join_plain(&mut dir, &root, &dest)?
-    if not is_complete(env, &dir)? {
-        if not (env.fs().exists(&root) or make_root(env, &root)) {
-            return Ok(false)
-        }
-        if not extract_entry(env, &src, &root, STD_ENTRY, &dest)? {
-            return Ok(false)
+/// Appends NUL-terminated `"embed:<entry>"` names for embedded entries matching `arch` and `prefix`, without
+/// extracting anything to disk.
+pub fn list_entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!void {
+    defer var disk = List(u8).init(env.allocator())
+    let over = cheaders.strip(env.vars().get(PACK_ENV) ?? "")
+    defer var names = List(u8).init(env.allocator())
+    defer var vpath = List(u8).init(env.allocator())
+    for pack in &PACKS {
+        if not pack_serves(pack.target, arch) { continue }
+        disk.clear()
+        if over.len > 0 { join_plain(&mut disk, over, pack.target)? }
+        let src = Source { files: pack.files, disk: disk.as_slice() }
+        names.clear()
+        file_names(env, &src, &mut names)?
+        for n in cheaders.words(&names) {
+            let name = chunk_entry(n)
+            if name.len == 0 or entry_target(name) != arch or not is_kind(name, prefix) { continue }
+            vpath.clear()
+            vpath.extend_from_slice(EMBED_PREFIX)?
+            vpath.extend_from_slice(name)?
+            cheaders.add_word(out, vpath.as_slice())?
         }
     }
-    out.clear()
-    out.extend_from_slice(&dir)?
+    Ok()
+}
+
+/// Appends NUL-terminated `"embed:<entry>"` names for embedded entries whose names start with `prefix`
+/// (e.g. `WASM_LIBC_PREFIX`), regardless of `entry_target`.
+pub fn list_prefixed_entries(env: &Env, prefix: []u8, out: &mut List(u8)) AllocError!void {
+    defer var disk = List(u8).init(env.allocator())
+    let over = cheaders.strip(env.vars().get(PACK_ENV) ?? "")
+    defer var names = List(u8).init(env.allocator())
+    defer var vpath = List(u8).init(env.allocator())
+    for pack in &PACKS {
+        disk.clear()
+        if over.len > 0 { join_plain(&mut disk, over, pack.target)? }
+        let src = Source { files: pack.files, disk: disk.as_slice() }
+        names.clear()
+        file_names(env, &src, &mut names)?
+        for n in cheaders.words(&names) {
+            let name = chunk_entry(n)
+            if name.len == 0 or not mem.starts_with(name, prefix) { continue }
+            vpath.clear()
+            vpath.extend_from_slice(EMBED_PREFIX)?
+            vpath.extend_from_slice(name)?
+            cheaders.add_word(out, vpath.as_slice())?
+        }
+    }
+    Ok()
+}
+
+/// Loads and inflates the CVP1 stream of the embedded entry `entry_name` into `out`; false if not found or corrupt.
+pub fn decode_entry(env: &Env, entry_name: []u8, out: &mut List(u8)) AllocError!bool {
+    let bare = if is_embedded(entry_name) { entry_name_of(entry_name) } else { entry_name }
+    if bare.len == 0 { return Ok(false) }
+    defer var disk = List(u8).init(env.allocator())
+    let over = cheaders.strip(env.vars().get(PACK_ENV) ?? "")
+    defer var first = List(u8).init(env.allocator())
+    first.extend_from_slice(bare)?
+    first.extend_from_slice(FIRST_CHUNK)?
+    for pack in &PACKS {
+        disk.clear()
+        if over.len > 0 { join_plain(&mut disk, over, pack.target)? }
+        let src = Source { files: pack.files, disk: disk.as_slice() }
+        let found = if src.disk.len == 0 {
+            src.files.get(&first).is_some()
+        } else {
+            defer var p = List(u8).init(env.allocator())
+            join_plain(&mut p, src.disk, &first)?
+            env.fs().exists(&p)
+        }
+        if not found { continue }
+        defer var packed = List(u8).init(env.allocator())
+        load(env, &src, bare, &mut packed)?
+        out.clear()
+        return Ok(zlib.decompress(&packed, out, ENTRY_LIMIT).is_ok())
+    }
+    Ok(false)
+}
+
+/// Returns the zero-copy byte slice of file `rel` inside a decoded CVP1 stream `data`, or None if absent.
+pub fn find_file_in_stream(data: []u8, rel: []u8) ?[]u8 {
+    var pos: usize = 0
+    var bad = false
+    while next_file(data, &mut pos, &mut bad) is Some(f) {
+        if f.path == rel { return Some(f.bytes) }
+    }
+    None
+}
+
+/// Decodes embedded entry `entry_name` in memory and appends file `rel`'s bytes into `out`; false if missing.
+pub fn read_entry_file(env: &Env, entry_name: []u8, rel: []u8, out: &mut List(u8)) AllocError!bool {
+    defer var data = List(u8).init(env.allocator())
+    if not decode_entry(env, entry_name, &mut data)? { return Ok(false) }
+    let bytes = find_file_in_stream(data.as_slice(), rel) ?? return Ok(false)
+    out.extend_from_slice(bytes)?
     Ok(true)
+}
+
+/// Whether embedded entry `entry_name` holds every file in `rels` (plus COMPLETE).
+pub fn entry_has_files(env: &Env, entry_name: []u8, rels: [][]u8) AllocError!bool {
+    defer var data = List(u8).init(env.allocator())
+    if not decode_entry(env, entry_name, &mut data)? { return Ok(false) }
+    if find_file_in_stream(data.as_slice(), COMPLETE).is_none() { return Ok(false) }
+    for rel in rels {
+        if find_file_in_stream(data.as_slice(), rel).is_none() { return Ok(false) }
+    }
+    Ok(true)
+}
+
+/// The virtual embedded std root (`std:`) into `out`; false in a dev build with no embedded std.
+/// Writes nothing to disk: std is served straight from memory through `build.stdvfs`.
+pub fn embedded_std_dir(env: &Env, out: &mut List(u8)) bool {
+    let _ = env
+    if not stdvfs.has_std() { return false }
+    out.clear()
+    out.extend_from_slice(stdvfs.ROOT).is_ok()
+}
+
+/// LSP-only lazy extraction of the embedded std into `$XDG_CACHE_HOME/charmi/std-<digest>`.
+pub fn extract_std_for_lsp(env: &Env, out: &mut List(u8)) AllocError!bool {
+    stdvfs.extract_for_lsp(env, out)
 }
 
 // `mkdir -p root`; whether it exists afterwards.

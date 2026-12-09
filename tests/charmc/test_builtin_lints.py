@@ -142,6 +142,30 @@ class SettingsTests(Tmp):
         self.assertEqual(read(path), once)
         self.assertNotIn("rewrite:", second.stderr)
 
+    NESTED = ("pub fn main() void {\n"
+              "    var a: i32 = 0\n"
+              "    while a < 2 {\n"
+              "        var b: i32 = 0\n"
+              "        while b < 3 {\n"
+              "            var c: i32 = 0\n"
+              "            while c < 4 {\n"
+              "                c +%= 1\n"
+              "            }\n"
+              "            b +%= 1\n"
+              "        }\n"
+              "        a +%= 1\n"
+              "    }\n"
+              "}\n")
+
+    def test_one_fix_run_fixes_nested_findings_to_a_fixpoint(self) -> None:
+        # The loops nest, so each round's fix leaves the inner loop for the next (one `--fix` run, no more).
+        pkg = self.package(src=self.NESTED)
+        r = run(["--fix"], pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(finding_rules(run(["--check"], pkg).stderr), [])
+        self.assertNotIn("while", read(os.path.join(pkg, "src/main.charmi")))
+        self.assertNotIn("rewrite:", run(["--fix"], pkg).stderr)
+
     def test_fix_with_one_rule_leaves_the_other_findings(self) -> None:
         pkg = self.package()
         r = run(["--rule=builtin:compound-assign", "--fix"], pkg)
