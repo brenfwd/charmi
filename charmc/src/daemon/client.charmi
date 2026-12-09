@@ -1,0 +1,252 @@
+// daemon.client: finding, starting, calling and stopping the machine-wide build daemon (docs/design/agent-lsp-cli.md
+// "Build daemon"; the start/stop protocol is specs/tla/daemon/Lifecycle.tla).
+//
+// One daemon per user and compiler: its socket is `$XDG_RUNTIME_DIR/charmi/daemon-<id>.sock` (no runtime dir:
+// `/tmp/charmi-<uid>/`), `<id>` naming this charmc binary (device, inode, size, mtime), so a rebuilt compiler never
+// talks to an old daemon.  A client connects; on a refusal it takes `<sock>.lock`, connects again (another client may
+// have started one), removes a stale socket file and runs `charmc daemon serve`, which forks the daemon and returns
+// once it is listening.
+
+import daemon.proto
+import daemon.proto.Kind
+import daemon.sys
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.fs.File
+import std.mem
+import std.net.UnixStream
+import std.process
+import std.str
+import std.testing
+import support.sys as csys
+
+const MAX_RUNTIME_DIR: usize = 60
+
+/// The daemon's files: the socket, the start lock, the log.
+pub const Paths = struct {
+    pub sock: List(u8),
+    pub lock: List(u8),
+    pub log: List(u8),
+
+    pub fn deinit(self: Self) void {
+        let Paths { sock, lock, log } = self
+        sock.deinit()
+        lock.deinit()
+        log.deinit()
+    }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn put_hex(out: &mut List(u8), v: u64) Abort!void {
+    let digits: []u8 = "0123456789abcdef"
+    var i: u32 = 16
+    while i > 0 {
+        i -= 1
+        out.push(digits[((v >> (i * 4)) & 0xf) as usize])?
+    }
+    Ok()
+}
+
+/// FNV-1a over one 64-bit word.
+fn mix(h: u64, v: u64) u64 {
+    var x = h
+    for i in 0..8 {
+        x = (x ^ ((v >> ((i as u32) * 8)) & 0xff)) *% 0x100000001b3
+    }
+    x
+}
+
+/// This compiler's identity for the socket name: its binary's device, inode, size and mtime.  0 when the binary
+/// cannot be found.
+pub fn build_id(env: &Env) u64 {
+    defer var exe = match env.current_exe(env.allocator()) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    }
+    let ids = csys.stat_ids(exe.as_slice(), false) ?? return 0
+    mix(mix(mix(mix(0xcbf29ce484222325, ids.dev), ids.ino), ids.size), ids.mtime_ns.truncate(u64))
+}
+
+/// The daemon's files for this compiler; None where there is no daemon (unsupported platform, no binary id).
+pub fn paths(env: &Env) Abort!?Paths {
+    if not sys.supported() { return Ok(None) }
+    let id = build_id(env)
+    if id == 0 { return Ok(None) }
+    defer var dir = List(u8).init(env.allocator())
+    let runtime = env.vars().get("XDG_RUNTIME_DIR") ?? ""
+    // A unix socket path holds about 104 bytes: "/charmi/daemon-<16 hex>.sock" takes 36 of them.
+    if runtime.len > 0 and
+        runtime.len <= MAX_RUNTIME_DIR and
+        csys.stat_ids(runtime, false).is_some() {
+        add(&mut dir, runtime)?
+        add(&mut dir, "/charmi")?
+    }
+    if dir.len() == 0 {
+        add(&mut dir, "/tmp/charmi-")?
+        put_hex(&mut dir, csys.euid() as u64)?
+    }
+    // 0700: only this user reaches the socket (the daemon also checks every peer's uid).
+    _ = csys.mkdir_mode(dir.as_slice(), 0o700)
+    match csys.stat_ids(dir.as_slice(), true) {
+        Some(st) => if st.uid != csys.euid() or st.mode & 0o077 != 0 { return Ok(None) },
+        None => return Ok(None),
+    }
+    errdefer var sock = List(u8).init(env.allocator())
+    add(&mut sock, dir.as_slice())?
+    add(&mut sock, "/daemon-")?
+    put_hex(&mut sock, id)?
+    errdefer var lock = List(u8).init(env.allocator())
+    add(&mut lock, sock.as_slice())?
+    add(&mut lock, ".lock")?
+    errdefer var log = List(u8).init(env.allocator())
+    add(&mut log, sock.as_slice())?
+    add(&mut log, ".log")?
+    add(&mut sock, ".sock")?
+    Ok(Some(Paths { sock: sock, lock: lock, log: log }))
+}
+
+/// A connection to the running daemon, or None.
+pub fn connect(env: &Env, p: &Paths) ?UnixStream {
+    match UnixStream.connect(env.net(), p.sock.as_slice()) {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+/// Sends one request on `s` (consumed) and puts the reply frame into `body`; false when the daemon went away.
+pub fn call(
+    env: &Env,
+    s: UnixStream,
+    kind: Kind,
+    argv: [][]u8,
+    stdin: []u8,
+    body: &mut List(u8),
+) Abort!bool {
+    defer var conn = s
+    defer var cwd = List(u8).init(env.allocator())
+    _ = csys.cwd_into(&mut cwd)
+    defer var req = List(u8).init(env.allocator())
+    proto.encode_request(kind, cwd.as_slice(), argv, stdin, &mut req)?
+    if not proto.write_frame(&mut conn, req.as_slice()) { return Ok(false) }
+    proto.read_frame(&mut conn, body)
+}
+
+/// Connects to the daemon, starting it under the lock when none answers.  None when it cannot be started.
+pub fn connect_or_start(env: &Env, p: &Paths) Abort!?UnixStream {
+    if connect(env, p) is Some(s) { return Ok(Some(s)) }
+    var lockf = match File.create(env.fs(), p.lock.as_slice()) {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    }
+    if lockf.lock().is_err() {
+        _ = lockf.close()
+        return Ok(None)
+    }
+    // Another client may have started it while we waited for the lock.
+    let got = match connect(env, p) {
+        Some(s) => Some(s),
+        None => {
+            // A socket file nobody answers is stale (a crashed daemon): the lock makes this the only remover.
+            _ = env.fs().remove_file(p.sock.as_slice())
+            if spawn_serve(env) { connect(env, p) } else { None }
+        },
+    }
+    _ = lockf.unlock()
+    _ = lockf.close()
+    Ok(got)
+}
+
+/// Runs `charmc daemon serve`, which forks the daemon and exits 0 once it listens.
+fn spawn_serve(env: &Env) bool {
+    defer var exe = match env.current_exe(env.allocator()) {
+        Ok(e) => e,
+        Err(_) => return false,
+    }
+    let argv: [_][]u8 = [exe.as_slice(), "daemon", "serve"]
+    var cmd = process.Command.init(&argv)
+    cmd.stdin = process.Stdio.Null
+    cmd.stdout = process.Stdio.Null
+    cmd.stderr = process.Stdio.Null
+    match env.spawner().status(env.allocator(), &cmd) {
+        Ok(st) => st.success(),
+        Err(_) => false,
+    }
+}
+
+/// Whether the user's config asks for the daemon to start on the first `charmi code`: `[daemon]` with
+/// `enabled = true` in `$XDG_CONFIG_HOME/charmi/config.toml` (default `~/.config`).
+pub fn auto_start(env: &Env) Abort!bool {
+    defer var path = List(u8).init(env.allocator())
+    add(&mut path, env.vars().get("XDG_CONFIG_HOME") ?? "")?
+    if path.len() == 0 {
+        add(&mut path, env.vars().get("HOME") ?? return Ok(false))?
+        add(&mut path, "/.config")?
+    }
+    add(&mut path, "/charmi/config.toml")?
+    defer var text = match env.fs().read_file(env.allocator(), path.as_slice()) {
+        Ok(t) => t,
+        Err(_) => return Ok(false),
+    }
+    Ok(daemon_enabled(text.as_slice()))
+}
+
+/// `enabled = true` inside the `[daemon]` table of a config file's text.
+pub fn daemon_enabled(text: []u8) bool {
+    var in_daemon = false
+    var rest = text
+    while rest.len > 0 {
+        let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let line = str.trim(rest.slice(0, nl) ?? "")
+        rest = rest.slice(nl +% 1, rest.len) ?? ""
+        if mem.starts_with(line, "[") {
+            in_daemon = line == "[daemon]"
+            continue
+        }
+        if in_daemon and mem.starts_with(line, "enabled") {
+            let eq = mem.index_of(u8, line, b'=') ?? continue
+            return str.trim(line.slice(eq + 1, line.len) ?? "") == "true"
+        }
+    }
+    false
+}
+
+/// How `charmi code` should run, from its flags and the config.
+pub const Mode = enum {
+    /// `--no-daemon`, or no daemon running and none to start: in process.
+    OneShot,
+    /// Forward when one is running (the default).
+    IfRunning,
+    /// `--daemon` or the config's `enabled = true`: start one when none answers.
+    Start,
+}
+
+/// Forwards `argv` (a `charmi code` command line) to the daemon; None when it ran nowhere, and the caller runs it
+/// one-shot.  The reply's output is appended to `stdout`/`stderr`, exactly as one-shot would have written it.
+pub fn forward(
+    env: &Env,
+    mode: Mode,
+    kind: Kind,
+    argv: [][]u8,
+    stdin: []u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!?u8 {
+    if mode == Mode.OneShot { return Ok(None) }
+    defer var p = paths(env)? ?? return Ok(None)
+    let conn = if mode == Mode.Start { connect_or_start(env, &p)? } else { connect(env, &p) }
+    let s = conn ?? return Ok(None)
+    defer var body = List(u8).init(env.allocator())
+    if not call(env, s, kind, argv, stdin, &mut body)? { return Ok(None) }
+    let r = proto.decode_reply(body.as_slice()) ?? return Ok(None)
+    add(stdout, r.stdout)?
+    add(stderr, r.stderr)?
+    Ok(Some(r.status))
+}
+
+test "the config turns the daemon on only inside [daemon]" {
+    std.testing.expect(daemon_enabled("[daemon]\nenabled = true\n"))?
+    std.testing.expect(not daemon_enabled("[other]\nenabled = true\n[daemon]\nmemory = 4\n"))?
+    std.testing.expect(not daemon_enabled("[daemon]\nenabled = false\n"))?
+}
