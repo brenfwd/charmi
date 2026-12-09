@@ -33,7 +33,9 @@ import std.mem
 import std.net.UnixListener
 import std.net.UnixStream
 import std.testing
+import std.time.Duration
 import support.sys as csys
+import support.testhooks
 
 /// Exit after this long without a request (10 minutes).
 const IDLE_MS: i32 = 600000
@@ -133,6 +135,8 @@ const State = struct {
     pub budget: u64,
     pub stopping: bool,
     pub exe_id: u64,
+    /// Where `write_status` puts the status text (`dclient.Paths.status`).
+    pub status_path: List(u8),
 
     fn deinit(self: Self) void {
         let State {
@@ -153,7 +157,9 @@ const State = struct {
             budget: _,
             stopping: _,
             exe_id: _,
+            status_path,
         } = self
+        status_path.deinit()
         workspaces.deinit()
         conns.deinit()
         runs.deinit()
@@ -450,6 +456,34 @@ fn status_text(env: &Env, st: &State, out: &mut List(u8)) Abort!void {
     Ok()
 }
 
+/// The `daemon-hold=PATH` test hook: a query is served only once PATH exists, so a test knows one is in progress
+/// (a status asked meanwhile must not wait for it).
+fn hold(env: &Env) void {
+    let path = testhooks.get(env, "daemon-hold") ?? return
+    while csys.stat_ids(path, false).is_none() { env.clock().sleep(Duration.from_millis(HOLD_POLL_MS)) }
+}
+
+const HOLD_POLL_MS: u64 = 10
+
+/// Rewrites the status file (write, then rename: a reader sees the old text or the new); `busy` names the query
+/// being served in-process ("": none).
+fn write_status(env: &Env, st: &State, busy: []u8) Abort!void {
+    defer var t = List(u8).init(st.alloc)
+    status_text(env, st, &mut t)?
+    if busy.len > 0 {
+        add(&mut t, "serving: ")?
+        add(&mut t, busy)?
+        add(&mut t, "\n")?
+    }
+    defer var tmp = List(u8).init(st.alloc)
+    add(&mut tmp, st.status_path.as_slice())?
+    add(&mut tmp, ".tmp")?
+    if env.fs().write_file(tmp.as_slice(), t.as_slice()).is_ok() {
+        _ = env.fs().rename(tmp.as_slice(), st.status_path.as_slice())
+    }
+    Ok()
+}
+
 fn reply(stream: &mut UnixStream, status: u8, out: []u8, err: []u8) Abort!void {
     defer var body = List(u8).init(heap.page())
     proto.encode_reply(status, out, err, &mut body)?
@@ -612,11 +646,15 @@ fn serve_conn(env: &Env, st: &mut State, c: &mut Conn) Abort!void {
         None => return Ok(),
     }
     defer req.deinit()
+    write_status(env, st, *(req.argv.as_slice().get(0) ?? &""))?
+    hold(env)
     defer var out = List(u8).init(st.alloc)
     defer var err = List(u8).init(st.alloc)
     let status = run_query(env, st, &req, &mut out, &mut err)?
-    reply(&mut c.stream, status, out.as_slice(), err.as_slice())?
+    // Counted and written before the reply: a status its client asks next sees this query served.
     st.served +%= 1
+    write_status(env, st, "")?
+    reply(&mut c.stream, status, out.as_slice(), err.as_slice())?
     enforce_memory(env, st)
 }
 
@@ -762,7 +800,7 @@ fn build_exec(
 }
 
 /// Reaps the runs that ended (their clients get the exit status) and kills those whose client went away.
-fn check_runs(st: &mut State) Abort!void {
+fn check_runs(env: &Env, st: &mut State) Abort!void {
     var i: usize = 0
     while i < st.runs.len() {
         let r = st.runs.as_mut_slice().get_mut(i) ?? break
@@ -778,6 +816,7 @@ fn check_runs(st: &mut State) Abort!void {
                     sys.kill_group(r.pid)
                     r.killed = true
                     st.cancelled_runs +%= 1
+                    write_status(env, st, "")?
                 }
             },
         }
@@ -839,7 +878,7 @@ fn parse_args(argv: [][]u8) (u64, bool) {
 }
 
 /// The daemon's state before its first request.
-fn new_state(env: &Env, exe: List(u8), budget: u64) State {
+fn new_state(env: &Env, exe: List(u8), budget: u64, status_path: List(u8)) State {
     State {
         alloc: env.allocator(),
         workspaces: List(Workspace).init(env.allocator()),
@@ -858,6 +897,7 @@ fn new_state(env: &Env, exe: List(u8), budget: u64) State {
         budget: budget,
         stopping: false,
         exe_id: dclient.build_id(env),
+        status_path: status_path,
     }
 }
 
@@ -916,10 +956,18 @@ pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
     _ = csys.chmod_to(p.sock.as_slice(), 0o600)
     // A cache dies first: if the cgroup must kill something, it is this.
     _ = env.fs().write_file("/proc/self/oom_score_adj", "1000")
+    var status_path = List(u8).init(env.allocator())
+    _ = status_path.extend_from_slice(p.status.as_slice())
+    var st = new_state(env, exe, budget, status_path)
+    // Written before the starter is told: `charmi daemon status` right after `start` finds it.
+    let wrote = write_status(env, &st, "")
     if ready_fd >= 0 { sys.ready(ready_fd) }
-    var st = new_state(env, exe, budget)
-    let r = serve_loop(env, &mut st, &mut l)
+    let r = match wrote {
+        Ok(_) => serve_loop(env, &mut st, &mut l),
+        Err(e) => Err(e),
+    }
     st.deinit()
+    _ = env.fs().remove_file(p.status.as_slice())
     shut_down(env, &p, l)
     r?
     Ok(0)
@@ -941,9 +989,10 @@ fn serve_loop(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
         // Idle past the timeout: nothing queued or running, and the wait for a connection ran out.
         let idle = ready == 0 and timeout == IDLE_MS
         burst = 0
-        check_runs(st)?
+        check_runs(env, st)?
         var ran = false
         while run_next(env, st)? { ran = true }
+        write_status(env, st, "")?
         // A rebuilt compiler: finish what is queued and running, then exit (its clients start their own daemon).
         if dclient.build_id(env) != st.exe_id { st.stopping = true }
         let drained = st.queue.jobs.len() == 0 and st.runs.len() == 0

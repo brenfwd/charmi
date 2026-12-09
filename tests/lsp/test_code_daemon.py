@@ -200,3 +200,39 @@ class CodeDaemon(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_an_unrelated_ancestor_std_is_not_the_standard_library(self):
+        want = self.charmi("code", "--no-daemon", "hover", "src/util.charmi:2:helper")
+        self.assertEqual(want.returncode, 0, want.stderr)
+        # A `std/` above the project that is not a Charmi checkout's (no charmc/src beside it).
+        os.makedirs(os.path.join(self.tmp.name, "std"))
+        with open(os.path.join(self.tmp.name, "std", "env.charmi"), "w", encoding="utf-8") as f:
+            f.write("this is not the standard library\n")
+        got = self.charmi("code", "--no-daemon", "hover", "src/util.charmi:2:helper")
+        self.assertEqual((got.returncode, got.stdout), (0, want.stdout), got.stderr)
+
+    def test_status_answers_while_a_query_is_served(self):
+        go = os.path.join(self.tmp.name, "go")
+        self.env["CHARMI_TEST_HOOKS"] = "daemon-hold=" + go
+        self.charmi("daemon", "start")
+        argv = server_argv()[:-1] + ["code", "hover", "src/util.charmi:2:helper"]
+        client = subprocess.Popen(argv, cwd=self.work, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True)
+        try:
+            # The daemon holds the query until `go` exists: every status asked meanwhile is answered.  Bounded by
+            # attempts, not time: the status file names the query once the daemon has taken it.
+            status = ""
+            for _ in range(10000):
+                r = self.charmi("daemon", "status")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                status = r.stdout
+                if "serving: hover\n" in status:
+                    break
+            self.assertIn("serving: hover\n", status)
+            self.assertIn("served: 0\n", status)
+        finally:
+            open(go, "w").close()
+            out, err = client.communicate(timeout=TIMEOUT)
+        self.assertEqual(client.returncode, 0, err)
+        self.assertIn("Doubles", out)
+        self.assertIn("served: 1\n", self.charmi("daemon", "status").stdout)
