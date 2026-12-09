@@ -1176,7 +1176,8 @@ fn bool_compare(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
 
 // `needless-ok`: `Ok()` (or `Ok({})`) as the tail of a test or of a function written `-> E!void` / `!void`:
 // such a body may end in a statement (magic plan §3).  Kept when the statement before it is an expression whose
-// value is not known to be `void` (a call): without `Ok()` it would become the tail.
+// value is not known to be `void` (a call, a `?` on anything but a local `E!void` fn): without `Ok()` it would
+// become the tail.
 fn needless_ok(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
     let body = match k {
         Kind.FnDecl(f) => {
@@ -1231,7 +1232,7 @@ fn ends_as_statement(cx: &Cx, s: NodeId) bool {
         Some(Kind.Match(_)) => false,
         Some(Kind.Block(_)) => false,
         Some(Kind.If(i)) => i.else_.is_none(),
-        Some(Kind.Try(_)) => true,
+        Some(Kind.Try(t)) => try_is_void(cx, t.operand),
         Some(Kind.Binary(_)) => false,
         Some(Kind.Unary(_)) => false,
         Some(Kind.Paren(_)) => false,
@@ -1276,6 +1277,39 @@ fn lent_env(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
     if a == rs.start { return Ok() }
     let ts = span(cx, ty)
     out.fix_parts(ty, ts.start, e, ts.start, &["&", text_of(cx, ts.start, a)])
+}
+
+// Whether `callee(..)?` is known to be `void`: the lint sees no types, so the callee (a name, or a method name,
+// also in the brace form `x.m { .. }?`) must name functions of this file only, all written `E!void`.  Anything
+// else (an imported or unresolved callee, a value) may leave a value behind, so the `Ok()` stays.
+fn try_is_void(cx: &Cx, operand: NodeId) bool {
+    let callee = match kind(cx, operand) {
+        Some(Kind.Call(c)) => c.callee,
+        _ => return false,
+    }
+    let want = match kind(cx, callee) {
+        Some(Kind.Name(n)) => cx.a.name(n.ident),
+        Some(Kind.Field(f)) => cx.a.name(f.name),
+        _ => return false,
+    }
+    var found = false
+    var i: u32 = 0
+    while i < cx.node_count() {
+        let id = node_at(i) ?? break
+        i +%= 1
+        let f = match kind(cx, id) {
+            Some(Kind.FnDecl(f)) => f,
+            _ => continue,
+        }
+        if cx.a.name(f.name) != want { continue }
+        let r = f.ret ?? return false
+        match kind(cx, r) {
+            Some(Kind.ErrorUnionType(u)) => if not is_name(cx, u.ok, "void") { return false },
+            _ => return false,
+        }
+        found = true
+    }
+    found
 }
 
 // `ok-unit`: `Ok({})` -> `Ok()`.
@@ -2433,20 +2467,44 @@ fn allocator_first(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
         _ => return Ok(),
     }
     var pos: usize = 0
-    var first: usize = 0
     for p in cx.a.list(f.params) {
         let pk = match kind(cx, p) {
             Some(Kind.Param(pk)) => pk,
             _ => return Ok(),
         }
-        if pos == 0 and cx.a.name(pk.name) == "self" { first = 1 }
         if last_segment(src(cx, pk.ty)) == "Allocator" {
-            if pos > first { return out.flag(p, pk.name_span.start, pk.name_span.end) }
+            if pos > leading_params(cx, f.params) { return out.flag(p, pk.name_span.start, pk.name_span.end) }
             return Ok()
         }
         pos +%= 1
     }
     Ok()
+}
+
+// How many leading parameters style.md P1 puts before the allocator: a receiver or state handle (`self`, or a
+// first borrowed `&T` / `&mut T`), `comptime` parameters and capabilities (`&Env`, `&Fs`, `&Net`).
+fn leading_params(cx: &Cx, params: Range) usize {
+    var n: usize = 0
+    for p in cx.a.list(params) {
+        let pk = match kind(cx, p) {
+            Some(Kind.Param(pk)) => pk,
+            _ => break,
+        }
+        let ty = src(cx, pk.ty)
+        let handle = n == 0 and (cx.a.name(pk.name) == "self" or mem.starts_with(u8, ty, "&"))
+        if not (handle or pk.is_comptime or is_capability(ty)) { break }
+        n +%= 1
+    }
+    n
+}
+
+// `&Env`, `&mut Fs`, `&std.net.Net`, ..: a borrowed capability.
+fn is_capability(ty: []u8) bool {
+    if not mem.starts_with(u8, ty, "&") { return false }
+    var t = trimmed(ty.slice(1, ty.len) ?? "")
+    if mem.starts_with(u8, t, "mut ") { t = trimmed(t.slice(4, t.len) ?? "") }
+    let name = last_segment(t)
+    name == "Env" or name == "Fs" or name == "Net"
 }
 
 // The full path of call `c`'s callee, its first name replaced by the import
