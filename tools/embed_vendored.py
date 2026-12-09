@@ -32,6 +32,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 MAGIC = b"CVP1\n"
+MAGIC_INDEXED = b"CVP2\n"
 SUFFIX = ".cvp."
 CHUNK = 15 * 1024 * 1024  # under charmc's embed.EMBED_LIMIT (16 MiB a file)
 DIR_LIMIT = 64 * 1024 * 1024  # embed_dir_check.DIR_LIMIT
@@ -51,6 +52,8 @@ EMBEDDED_PKG_DIR = ".pkg"
 PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
 # The builders whose entries a program's link reads; charmc's own LLVM and the seed are not embedded.
 EMBEDDED_TOOLS = ("llvm_libc_build.py", "awslc_build.py", "cdep_build.py", "libcxx_build.py")
+# `deps.py build <entry>` steps whose entries a program's link reads (vendored.runtimes_step).
+EMBEDDED_DEPS_ENTRIES = ("llvm-libc", "llvm-libc-wasm", "llvm-libc-macos", "libcxx")
 
 
 def read_bytes(path: str) -> bytes:
@@ -107,12 +110,23 @@ def write_entry(entry: str, target_dir: str) -> int:
     return len(data)
 
 
+def _is_embedded_step(step: object) -> bool:
+    """Whether a `vendored.Step` is packed into a release charmc (excludes charmc's own LLVM and seed)."""
+    tool = getattr(step, "tool", "")
+    args = getattr(step, "args", [])
+    if "llvm" in args:  # `libc++ (llvm)` is charmc's own
+        return False
+    if tool in EMBEDDED_TOOLS:
+        return True
+    return tool == "deps.py" and len(args) >= 2 and args[0] == "build" and args[1] in EMBEDDED_DEPS_ENTRIES
+
+
 def target_entries(target: str, host: str) -> list[str]:
     """The cache entries of ``target`` that a release embeds; SystemExit names a missing one."""
     import vendored
     out: list[str] = []
     for step in vendored.steps_for(target, host):
-        if step.tool not in EMBEDDED_TOOLS or "llvm" in step.args:  # `libc++ (llvm)` is charmc's own
+        if not _is_embedded_step(step):
             continue
         found, why = step.where()
         if not found:
@@ -137,9 +151,74 @@ def pack(out: str, spec: str) -> int:
     return 0
 
 
+def encode_indexed(entry: str) -> bytes:
+    """Indexed per-file zlib pack (``CVP2\\n``) for O(log N) in-memory std lookups without extraction.
+
+    Layout: ``CVP2\\n`` (5B), ``count: u32le``, ``names_len: u32le``, ``count`` x 64B records
+    (``path_off: u32le``, ``path_len: u32le``, ``data_off: u64le``, ``comp_len: u64le``, ``raw_len: u64le``,
+    ``sha256: 32B``) sorted by UTF-8 path, then concatenated path bytes, then per-file zlib payloads.
+    """
+    rels: list[str] = []
+    for d, dirs, files in os.walk(entry, followlinks=True):
+        dirs.sort()
+        for f in files:
+            rel = os.path.relpath(os.path.join(d, f), entry).replace(os.sep, "/")
+            if rel != COMPLETE:
+                rels.append(rel)
+    rels.sort(key=lambda p: p.encode("utf-8"))
+    names_parts: list[bytes] = []
+    payloads: list[bytes] = []
+    meta: list[tuple[int, int, int, int, bytes]] = []
+    names_off = 0
+    for rel in rels:
+        nb = rel.encode("utf-8")
+        raw = read_bytes(os.path.join(entry, rel))
+        comp = zlib.compress(raw, 9)
+        digest = hashlib.sha256(raw).digest()
+        meta.append((names_off, len(nb), len(comp), len(raw), digest))
+        names_parts.append(nb)
+        payloads.append(comp)
+        names_off += len(nb)
+    header_size = len(MAGIC_INDEXED) + 8 + len(rels) * 64 + names_off
+    records: list[bytes] = []
+    data_off = header_size
+    for path_off, path_len, comp_len, raw_len, digest in meta:
+        records.append(struct.pack("<IIQQQ32s", path_off, path_len, data_off, comp_len, raw_len, digest))
+        data_off += comp_len
+    return b"".join([
+        MAGIC_INDEXED,
+        struct.pack("<II", len(rels), names_off),
+        *records,
+        *names_parts,
+        *payloads,
+    ])
+
+
+def decode_indexed(stream: bytes) -> list[tuple[str, bytes]]:
+    """The files of a ``CVP2\\n`` indexed pack; ValueError when corrupt."""
+    if not stream.startswith(MAGIC_INDEXED) or len(stream) < len(MAGIC_INDEXED) + 8:
+        raise ValueError("not an indexed vendored pack stream")
+    count, names_len = struct.unpack_from("<II", stream, len(MAGIC_INDEXED))
+    table_off = len(MAGIC_INDEXED) + 8
+    names_off = table_off + count * 64
+    if names_off + names_len > len(stream):
+        raise ValueError("truncated indexed vendored pack header")
+    out: list[tuple[str, bytes]] = []
+    for i in range(count):
+        p_off, p_len, d_off, c_len, r_len, digest = struct.unpack_from("<IIQQQ32s", stream, table_off + i * 64)
+        if p_off + p_len > names_len or d_off + c_len > len(stream):
+            raise ValueError("truncated indexed vendored pack entry")
+        name = stream[names_off + p_off:names_off + p_off + p_len].decode("utf-8")
+        raw = zlib.decompress(stream[d_off:d_off + c_len])
+        if len(raw) != r_len or hashlib.sha256(raw).digest() != digest:
+            raise ValueError(f"corrupt indexed vendored pack entry: {name}")
+        out.append((name, raw))
+    return out
+
+
 def pack_std(out: str, src: str = STD_SRC, pkg_src: str = PKG_SRC) -> None:
-    """The standard library tree ``src``, with the first-party packages ``pkg_src`` as its ``.pkg``, as the one
-    entry ``std.cvp.NNN`` in ``out`` (``COMPLETE`` last)."""
+    """The standard library tree ``src``, with the first-party packages ``pkg_src`` as its ``.pkg``, as the
+    indexed pack ``std.cvp.000`` in ``out``."""
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         entry = os.path.join(tmp, STD_ENTRY)
@@ -147,9 +226,11 @@ def pack_std(out: str, src: str = STD_SRC, pkg_src: str = PKG_SRC) -> None:
         shutil.copytree(src, entry, ignore=ignore)
         if os.path.isdir(pkg_src):
             shutil.copytree(pkg_src, os.path.join(entry, EMBEDDED_PKG_DIR), ignore=ignore)
-        open(os.path.join(entry, COMPLETE), "w").close()
         os.makedirs(out, exist_ok=True)
-        write_entry(entry, out)
+        data = encode_indexed(entry)
+        for k in range(0, max(1, (len(data) + CHUNK - 1) // CHUNK)):
+            with open(os.path.join(out, f"{STD_ENTRY}{SUFFIX}{k:03d}"), "wb") as f:
+                f.write(data[k * CHUNK:(k + 1) * CHUNK])
 
 
 # charmc's vendored_embed.STD_DIR_PREFIX and STD_DIGEST_HEX.

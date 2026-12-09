@@ -377,12 +377,143 @@ extern "c" {
     fn getentropy(buf: *mut u8, n: usize) i32
     @stack_hint(1024)
     fn write(fd: i32, buf: *u8, n: usize) isize
+    @stack_hint(1024)
+    fn access(path: *u8, mode: i32) i32
+    @stack_hint(2048)
+    fn syscall(n: i64, ...) i64
+}
+
+/// True when `path` is writable by the current process (`access(path, W_OK) == 0`), without creating any file.
+pub fn is_writable(path: []u8) bool {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return false }
+    let cview: []u8 = &cpath
+    // SAFETY: `cpath` is NUL-terminated; W_OK is 2 on Linux/macOS/WASI.
+    unsafe { access(cview.ptr, 2) } == 0
 }
 
 /// Whether the environment variable `name` (NUL-terminated) is set.
 pub fn env_set(name: []u8) bool {
     // SAFETY: the caller passes a NUL-terminated name.
     unsafe { getenv(name.ptr) }.is_some()
+}
+
+/// Appends the value of environment variable `name` (NUL-terminated) to `out`; false when unset or empty.
+pub fn env_into(name: []u8, out: &mut List(u8)) bool {
+    // SAFETY: `name` is NUL-terminated.
+    let p = unsafe { getenv(name.ptr) } ?? return false
+    var k: usize = 0
+    loop {
+        // SAFETY: `p` is a NUL-terminated string from getenv; `k` stops at its NUL.
+        let c = unsafe { p.add(k).read() }
+        if c == 0 { break }
+        if out.push(c).is_err() { return false }
+        k +%= 1
+    }
+    k > 0
+}
+
+/// The byte size of regular file `path`; None on error or non-seekable file.
+pub fn file_size(path: []u8) ?u64 {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return None }
+    let cview: []u8 = &cpath
+    // SAFETY: `cpath` is NUL-terminated.
+    let fd = unsafe { open(cview.ptr, O_RDONLY | O_NONBLOCK | O_CLOEXEC) }
+    if fd < 0 { return None }
+    // SAFETY: lseek on an open descriptor.
+    let end = unsafe { lseek(fd, 0, 2) }
+    // SAFETY: `fd` was opened above and is closed once.
+    let _ = unsafe { close(fd) }
+    if end < 0 { return None }
+    u64.try_from(end)
+}
+
+/// Reads exact `len` bytes of `path` starting at `offset` into `out`; false on error or short read.
+pub fn read_range(path: []u8, offset: u64, len: usize, out: &mut List(u8)) bool {
+    if len == 0 { return true }
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if not c_path(path, &mut cpath) { return false }
+    let cview: []u8 = &cpath
+    // SAFETY: `cpath` is NUL-terminated.
+    let fd = unsafe { open(cview.ptr, O_RDONLY | O_NONBLOCK | O_CLOEXEC) }
+    if fd < 0 { return false }
+    let off = i64.try_from(offset) ?? {
+        // SAFETY: `fd` was opened above.
+        let _ = unsafe { close(fd) }
+        return false
+    }
+    // SAFETY: lseek on an open descriptor.
+    if unsafe { lseek(fd, off, 0) } < 0 {
+        let _ = unsafe { close(fd) }
+        return false
+    }
+    let start = out.len()
+    if out.resize(start +% len, 0).is_err() {
+        let _ = unsafe { close(fd) }
+        return false
+    }
+    var got: usize = 0
+    while got < len {
+        let dst = out.as_mut_slice().slice_mut(start +% got, start +% len) ?? break
+        // SAFETY: `dst` is writable for `dst.len` bytes.
+        let n = unsafe { read(fd, dst.ptr, dst.len) }
+        if n < 0 {
+            if errno() == EINTR { continue }
+            out.truncate(start)
+            let _ = unsafe { close(fd) }
+            return false
+        }
+        if n == 0 {
+            out.truncate(start)
+            let _ = unsafe { close(fd) }
+            return false
+        }
+        got +%= n as usize
+    }
+    // SAFETY: `fd` was opened above and is closed once.
+    let _ = unsafe { close(fd) }
+    got == len
+}
+
+const SYS_MEMFD_CREATE: i64 = comptime if target.is_aarch64() { 279 } else { 319 }
+const MFD_CLOEXEC: u64 = 1
+
+/// Creates a Linux anonymous in-memory file (`memfd_create` with `MFD_CLOEXEC`) holding `data`,
+/// rewound to offset 0; -1 on non-Linux targets or on failure.  Close with `close_fd`.
+pub fn memfd_from_bytes(name_nul: []u8, data: []u8) i32 {
+    comptime if not target.is_linux() {
+        let _ = name_nul
+        let _ = data
+        -1
+    } else {
+        // SAFETY: `name_nul` is NUL-terminated; `memfd_create(name, MFD_CLOEXEC)` returns an fd or -1.
+        let raw = unsafe { syscall(SYS_MEMFD_CREATE, name_nul.ptr, MFD_CLOEXEC) }
+        if raw < 0 { return -1 }
+        let fd = i32.try_from(raw) ?? return -1
+        var off: usize = 0
+        while off < data.len {
+            let rem = data.slice(off, data.len) ?? break
+            // SAFETY: `rem` is a live slice of `rem.len` bytes.
+            let n = unsafe { write(fd, rem.ptr, rem.len) }
+            if n < 0 {
+                if errno() == EINTR { continue }
+                let _ = unsafe { close(fd) }
+                return -1
+            }
+            if n == 0 {
+                let _ = unsafe { close(fd) }
+                return -1
+            }
+            off +%= n as usize
+        }
+        // SAFETY: rewind `fd` to offset 0 for readers opening `/proc/self/fd/<fd>`.
+        if unsafe { lseek(fd, 0, 0) } < 0 {
+            let _ = unsafe { close(fd) }
+            return -1
+        }
+        fd
+    }
 }
 
 /// Writes `b` to stderr, best effort (a diagnostic line of the compiler's own).
