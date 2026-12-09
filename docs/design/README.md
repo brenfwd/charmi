@@ -30,5 +30,6 @@ in place when a rule changes; it is not appended to.
 | 23 | Fixes and `charmi fix` | `fixes.md` |
 | 24 | Diagnostics | `diagnostics.md` |
 | 25 | The SQL compiler of std.db.orm (dialects, conformance, units) | `sql-compiler.md` |
+| 26 | C interoperability (`@c_import`, `[c]`, linear handles) | `c-interop.md` |
 
 Each lane adds its own files; the index lists them all.
