@@ -108,7 +108,7 @@ Each id links to its rule.  *Lint*: the built-in rule that reports it (group, an
 | [A8](#A8) | wire protocol = declared `pipe.Stack`; protocol switch = `upgrade_to` | none |  |
 | [N1](#N1) | plain operators where proven; `+%` / `+%=` with a reason, `checked_add` on input | `compound-assign` (fix) | flow-sensitive proof of guards in another function |
 | [N2](#N2) | prove indexes by structure | none |  |
-| [T1](#T1) | test blocks with `expect_eq` / `expect_err` | none |  |
+| [T1](#T1) | test blocks with `expect a == b` / `expect_err` | none |  |
 | [T2](#T2) | tests take `(alloc: Allocator)` | none |  |
 | [T3](#T3) | test the edges | none |  |
 | [P1](#P1) | reserve when the size is known | none |  |
@@ -1610,12 +1610,26 @@ under the test: the length fact holds until something may change the list.
 
 ### T1. Test blocks next to the code, with `std.testing`
 
-*Write:* `test "what it checks" { .. }` in the module it tests; `testing.expect_eq(T, want, got)?` (it prints both
-values), `testing.expect_err(T, E, r)?` for failure paths, `testing.expect_some`.  Every failure value is linear,
-so each call ends in `?`.
+*Write:* `test "what it checks" { .. }` in the module it tests, and `expect COND` (`import std.testing`) for every
+comparison and predicate: `expect got == want`, `expect n < 8 and ok`, `expect xs.is_empty()`.  A comparison prints the
+expression and both values on failure (`expect failed: a == 2 (left 1, right 2), line 4`), a literal side takes the other
+side's type, the sides are borrowed (nothing moves), and a failure returns from the test, so there is no `?`.  Strings
+and slices print both values too (no diff).  For results and options, `testing.expect_ok(T, E, r)?` and
+`testing.expect_err(T, E, r)?` (failure paths) and `testing.expect_some(T, x)?` return the payload to keep checking;
+`==` on a result is T0006.  Keep `testing.expect_eq(T, want, got)?` for generic helpers that take the type as a
+parameter.
+
+```
+// before                                        // after
+testing.expect(a == b)?                          expect a == b
+testing.expect(r.len > 0 and ok)?                expect r.len > 0 and ok
+testing.expect_eq(i32, 2, a)?                    expect a == 2
+```
 
 *Look for:* `testing.expect(a == b)?` (no values printed on failure: 174 `testing.expect` in charmc against 2
-`expect_eq`); `expect_msg(cond, "v1")` labels instead of distinct expectations.
+`expect_eq`), and `expect_eq` on plain values; `expect_msg(cond, "v1")` labels instead of distinct expectations.
+`expect` is a statement of `test` and `fuzz` bodies only (S0101 in a helper `fn`, which returns
+`testing.expect(cond)?`), and takes no message.
 
 <a id="T2"></a>
 
