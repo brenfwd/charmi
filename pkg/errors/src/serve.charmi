@@ -1,0 +1,306 @@
+// errors.serve: the routes.  The browser script and the ingest route are public (anyone's page reports its own
+// errors), the pages are for operators.  Every handler finds the app's `errors.Store` by its type in the server
+// state.
+import std.collections.List
+import std.http
+import std.mem
+import std.mem.AllocError
+import std.testing
+import store
+import web
+import wire
+
+/// Where the routes are.
+pub const PREFIX: []u8 = "/_errors"
+pub const SCRIPT_PATH: []u8 = "/_errors/client.js"
+pub const REPORT_PATH: []u8 = "/_errors/report"
+pub const GROUPS_PATH: []u8 = "/_errors/groups"
+
+/// The most bytes of a report batch: a bigger body is 413 before it is read.
+pub const BODY_MAX: usize = 65536
+
+/// The browser script, as `web/client.js` has it.
+pub const CLIENT_JS: []u8 = @embed_file("../web/client.js")
+
+/// How many groups the list shows, and how many events the detail page.
+const LIST_MAX: i64 = 200
+const EVENTS_MAX: i64 = 25
+
+/// How long a client waits after a 429.
+const RETRY_AFTER: []u8 = "10"
+
+fn internal(_: store.StoreError) http.HttpError { http.HttpError.Internal }
+fn no_memory(_: AllocError) http.HttpError { http.HttpError.Internal }
+fn not_encodable(_: http.HttpError) http.HttpError { http.HttpError.Internal }
+
+// The name of the field of type `Store` in the server state `S`; a compile error without one.
+fn store_field(comptime S: type) []u8 {
+    const name = find_store(S)
+    comptime if name.len == 0 {
+        comptime @compile_error_at(
+            @caller_span(),
+            "errors: the server state has no field of type `errors.Store`, which the error routes use",
+            "add `pub errors: errors.Store` to it, made by `errors.Store.open(&env, \"errors.db\", errors.Options {})`",
+        )
+    }
+    name
+}
+
+fn find_store(comptime S: type) []u8 {
+    comptime if S.kind_of != .Struct { return "" }
+    comptime for f in S.fields { if f.ty == store.Store { return f.name } }
+    ""
+}
+
+/// `GET /_errors/client.js`.
+pub const Script = struct {
+    pub const REQUIREMENT: []u8 = "public"
+
+    pub fn make() Script { Script {} }
+
+    pub fn serve(
+        comptime S: type,
+        state: &S,
+        req: &http.Request,
+        res: &mut http.Response,
+    ) http.HttpError!void {
+        _ = res.header("Cache-Control", "no-cache").header("X-Content-Type-Options", "nosniff")
+        res.bytes("text/javascript; charset=utf-8", CLIENT_JS)
+    }
+}
+
+/// `POST /_errors/report`: a batch of reports from a page of the app's own origin (a cross-site request is 403;
+/// the body is a JSON text, sent as `text/plain` so a beacon needs no CORS preflight), at most `BODY_MAX` bytes
+/// and `store.MAX_REPORTS` reports, within the rate limit (429 with `Retry-After`).  204 when stored.
+pub const Ingest = struct {
+    pub const REQUIREMENT: []u8 = "public"
+
+    pub fn make() Ingest { Ingest {} }
+
+    pub fn serve(
+        comptime S: type,
+        state: &S,
+        req: &http.Request,
+        res: &mut http.Response,
+    ) http.HttpError!void {
+        const field = store_field(S)
+        let errors: &store.Store = &@field(*state, field)
+        if not web.same_origin(req) { return Err(http.HttpError.Forbidden) }
+        // One token before the body is decoded, the rest once its size is known.
+        if not errors.allow(1) { return Err(rate_limited(res)) }
+        defer let batch = req.json(wire.Batch)?
+        let n = batch.reports.len()
+        if n > store.MAX_REPORTS { return Err(http.HttpError.BadRequest) }
+        if n > 1 and not errors.allow(n - 1) { return Err(rate_limited(res)) }
+        let source = store.Source {
+            user_agent: req.header("user-agent") ?? "",
+            request_id: req.header(store.REQUEST_ID_HEADER),
+            session: req.header(store.SESSION_HEADER)
+        }
+        _ = errors.ingest(&batch, &source).map_err(internal)?
+        _ = res.status(204)
+        Ok()
+    }
+}
+
+fn rate_limited(res: &mut http.Response) http.HttpError {
+    _ = res.header("Retry-After", RETRY_AFTER)
+    http.HttpError.TooManyRequests
+}
+
+/// `GET /_errors/groups`: the groups, most recently seen first.
+pub const GroupsPage = struct {
+    pub fn make() GroupsPage { GroupsPage {} }
+
+    pub fn serve(
+        comptime S: type,
+        state: &S,
+        req: &http.Request,
+        res: &mut http.Response,
+    ) http.HttpError!void {
+        const field = store_field(S)
+        let errors: &store.Store = &@field(*state, field)
+        defer let groups = errors.groups(LIST_MAX).map_err(internal)?
+        defer var page = List(u8).init(req.allocator())
+        let now = errors.now()
+        page_head("Errors", &mut page).map_err(no_memory)?
+        write_groups(groups.as_slice(), now, &mut page).map_err(no_memory)?
+        page.extend_from_slice("</body></html>").map_err(no_memory)?
+        send_page(res, page.as_slice())
+    }
+}
+
+/// `GET /_errors/groups/{id}`: one group and its newest events: URL, agent, build, request and visit ids, stack
+/// and breadcrumbs.
+pub const GroupPage = struct {
+    pub fn make() GroupPage { GroupPage {} }
+
+    pub fn serve(
+        comptime S: type,
+        state: &S,
+        req: &http.Request,
+        res: &mut http.Response,
+    ) http.HttpError!void {
+        const field = store_field(S)
+        let errors: &store.Store = &@field(*state, field)
+        let id = req.param_as(i64, "id")?
+        let found = errors.detail(id, EVENTS_MAX).map_err(internal)?
+        let Some(d) = found else { return Err(http.HttpError.NotFound) }
+        defer mem.dispose(store.Detail, d)
+        defer var page = List(u8).init(req.allocator())
+        let now = errors.now()
+        page_head("Error", &mut page).map_err(no_memory)?
+        write_detail(&d, now, &mut page).map_err(no_memory)?
+        page.extend_from_slice("</body></html>").map_err(no_memory)?
+        send_page(res, page.as_slice())
+    }
+}
+
+// A page that runs no script, caches nowhere and is no one else's frame.
+fn send_page(res: &mut http.Response, html: []u8) http.HttpError!void {
+    _ = res
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        )
+    res.html(html)
+}
+
+const STYLE: []u8 =
+    "body{font:14px system-ui,sans-serif;margin:1.5rem;color:#222}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .6rem;border-bottom:1px solid #ddd;vertical-align:top}pre{background:#f6f6f6;padding:.6rem;overflow:auto;white-space:pre-wrap}.n{text-align:right}.dim{color:#777}"
+
+fn page_head(title: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex\"><title>",
+    )?
+    escaped(title, out)?
+    out.extend_from_slice("</title><style>")?
+    out.extend_from_slice(STYLE)?
+    out.extend_from_slice("</style></head><body><h1>")?
+    escaped(title, out)?
+    out.extend_from_slice("</h1>")
+}
+
+fn write_groups(groups: []store.Group, now: i64, out: &mut List(u8)) AllocError!void {
+    if groups.len == 0 { return out.extend_from_slice("<p class=\"dim\">No errors.</p>") }
+    out.extend_from_slice(
+        "<table><tr><th>Error</th><th>Kind</th><th class=\"n\">Count</th><th>Last seen</th><th>Build</th><th>Where</th></tr>",
+    )?
+    for g in groups {
+        out.extend_from_slice("<tr><td><a href=\"")?
+        out.extend_from_slice(GROUPS_PATH)?
+        out.push(b'/')?
+        number(g.id, out)?
+        out.extend_from_slice("\">")?
+        escaped(g.message.as_bytes(), out)?
+        out.extend_from_slice("</a></td><td>")?
+        escaped(g.kind.as_bytes(), out)?
+        out.extend_from_slice("</td><td class=\"n\">")?
+        number(g.occurrences, out)?
+        out.extend_from_slice("</td><td>")?
+        age(now - g.last_seen, out)?
+        out.extend_from_slice("</td><td>")?
+        escaped(g.release.as_bytes(), out)?
+        out.extend_from_slice("</td><td>")?
+        escaped(g.url.as_bytes(), out)?
+        out.extend_from_slice("</td></tr>")?
+    }
+    out.extend_from_slice("</table>")
+}
+
+fn write_detail(d: &store.Detail, now: i64, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("<p><a href=\"")?
+    out.extend_from_slice(GROUPS_PATH)?
+    out.extend_from_slice("\">All errors</a></p><h2>")?
+    escaped(d.group.message.as_bytes(), out)?
+    out.extend_from_slice("</h2><p class=\"dim\">")?
+    escaped(d.group.kind.as_bytes(), out)?
+    out.extend_from_slice(", ")?
+    number(d.group.occurrences, out)?
+    out.extend_from_slice(" times, first ")?
+    age(now - d.group.first_seen, out)?
+    out.extend_from_slice(", last ")?
+    age(now - d.group.last_seen, out)?
+    out.extend_from_slice("</p>")?
+    for e in d.events.as_slice() {
+        out.extend_from_slice("<hr><table>")?
+        row("URL", e.url.as_bytes(), out)?
+        row("Build", e.release.as_bytes(), out)?
+        row("Agent", e.user_agent.as_bytes(), out)?
+        if &e.request_id is Some(r) { row("Request", r.as_bytes(), out)? }
+        if &e.session is Some(s) { row("Visit", s.as_bytes(), out)? }
+        out.extend_from_slice("</table>")?
+        out.extend_from_slice("<p class=\"dim\">")?
+        age(now - e.at, out)?
+        out.extend_from_slice("</p>")?
+        block("Stack", e.stack.as_bytes(), out)?
+        block("Breadcrumbs", e.crumbs.as_bytes(), out)?
+    }
+    Ok()
+}
+
+fn row(label: []u8, value: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("<tr><th>")?
+    escaped(label, out)?
+    out.extend_from_slice("</th><td>")?
+    escaped(value, out)?
+    out.extend_from_slice("</td></tr>")
+}
+
+fn block(title: []u8, text: []u8, out: &mut List(u8)) AllocError!void {
+    if text.len == 0 { return Ok() }
+    out.extend_from_slice("<h3>")?
+    escaped(title, out)?
+    out.extend_from_slice("</h3><pre>")?
+    escaped(text, out)?
+    out.extend_from_slice("</pre>")
+}
+
+// `3 h ago`: the largest whole unit.
+fn age(secs: i64, out: &mut List(u8)) AllocError!void {
+    let (n, unit): (i64, []u8) = if secs < 60 {
+        (if secs < 0 { 0 } else { secs }, "s")
+    } else if secs < 3600 {
+        (secs / 60, "min")
+    } else if secs < 86400 {
+        (secs / 3600, "h")
+    } else {
+        (secs / 86400, "d")
+    }
+    number(n, out)?
+    out.push(b' ')?
+    out.extend_from_slice(unit)?
+    out.extend_from_slice(" ago")
+}
+
+// `n` in decimal.
+fn number(n: i64, out: &mut List(u8)) AllocError!void {
+    if n < 0 { out.push(b'-')? }
+    var rest: u64 = if n < 0 { (0 - n) as u64 } else { n as u64 }
+    var digits: [20]u8 = [b'0'] ** 20
+    var at: usize = digits.len
+    loop {
+        at -= 1
+        digits[at] = b'0' + (rest % 10).truncate(u8)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    out.extend_from_slice((&digits).slice(at, digits.len) ?? "")
+}
+
+/// Appends `s` as HTML text: `& < > " '` as entities.
+pub fn escaped(s: []u8, out: &mut List(u8)) AllocError!void {
+    for c in s {
+        match c {
+            b'&' => out.extend_from_slice("&amp;")?,
+            b'<' => out.extend_from_slice("&lt;")?,
+            b'>' => out.extend_from_slice("&gt;")?,
+            b'"' => out.extend_from_slice("&quot;")?,
+            b'\'' => out.extend_from_slice("&#39;")?,
+            _ => out.push(c)?,
+        }
+    }
+    Ok()
+}

@@ -1,0 +1,203 @@
+// errors.fingerprint: which events are the same error.  The key is a hash of the error's kind, its message with
+// numbers removed and its top stack frames with everything that changes between builds and sessions removed: the
+// site's origin, line and column numbers, query strings and content hashes in file names.  Two deploys, two
+// users and two tabs of one bug give one key.  It is a grouping key, not a security measure (FNV-1a).
+import scrub
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.testing
+
+/// The frames of a stack that count: the top of it.
+pub const FRAMES: usize = 6
+
+/// The longest message that counts (a longer one is cut; the cut part never changes the group).
+const MESSAGE_MAX: usize = 200
+
+/// The shortest run of letters and digits, with a digit in it, taken for a content hash in a file name.
+const HASH_MIN: usize = 8
+
+const FNV_OFFSET: u64 = 14695981039346656037
+const FNV_PRIME: u64 = 1099511628211
+const HEX: []u8 = "0123456789abcdef"
+
+/// The key of an event: 16 lowercase hex digits.
+pub fn key(kind: []u8, message: []u8, stack: []u8, alloc: mem.Allocator) AllocError![16]u8 {
+    var norm = List(u8).init(alloc)
+    errdefer norm.deinit()
+    norm.extend_from_slice(kind)?
+    norm.push(b'|')?
+    message_key(message, &mut norm)?
+    var frames: usize = 0
+    var start: usize = 0
+    for i in 0usize..stack.len + 1 {
+        if i < stack.len and stack[i] != b'\n' { continue }
+        let line = stack.slice(start, i) ?? ""
+        start = i + 1
+        if frames < FRAMES and is_frame(line) and frame_key(line, &mut norm)? { frames += 1 }
+    }
+    let h = hash(norm.as_slice())
+    norm.deinit()
+    Ok(hex16(h))
+}
+
+/// Appends `message` as the key sees it: its first line, the first `MESSAGE_MAX` bytes, each run of digits one `#`.
+pub fn message_key(message: []u8, out: &mut List(u8)) AllocError!void {
+    var n: usize = 0
+    var in_digits = false
+    for c in message {
+        if c == b'\n' or n >= MESSAGE_MAX { break }
+        n += 1
+        if c >= b'0' and c <= b'9' {
+            if not in_digits { out.push(b'#')? }
+            in_digits = true
+        } else {
+            in_digits = false
+            out.push(c)?
+        }
+    }
+    Ok()
+}
+
+// A stack line that is a frame: Chrome's `at f (url:1:2)` or Firefox's and Safari's `f@url:1:2`.
+fn is_frame(line: []u8) bool {
+    let t = trim(line)
+    mem.starts_with(u8, t, "at ") or mem.index_of(t, b'@').is_some()
+}
+
+fn trim(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b and (s[a] == b' ' or s[a] == b'\t' or s[a] == b'\r') { a += 1 }
+    while b > a and (s[b - 1] == b' ' or s[b - 1] == b'\t' or s[b - 1] == b'\r') { b -= 1 }
+    s.slice(a, b) ?? ""
+}
+
+/// Appends one frame as the key sees it, then a newline; false (nothing appended) for a frame of the browser's
+/// own or an extension's, which says nothing about the app.
+pub fn frame_key(line: []u8, out: &mut List(u8)) AllocError!bool {
+    let t = trim(line)
+    if mem.index_of_slice(u8, t, "-extension://").is_some() or
+        mem.starts_with(u8, t, "at <anonymous>") {
+        return Ok(false)
+    }
+    var i: usize = 0
+    while i < t.len {
+        let c = scrub.byte_at(t, i)
+        if c == b':' and mem.starts_with(u8, t.slice(i, t.len) ?? "", "://") {
+            // `scheme://authority/` is dropped, its path kept.
+            drop_scheme(out)
+            i = after_authority(t, i + 3)
+        } else if c == b':' and scrub.is_digit(scrub.byte_at(t, i + 1)) {
+            // `:1:2` (a line and a column) is dropped.
+            i = after_position(t, i + 1)
+        } else if c == b'?' {
+            i = scrub.after_query(t, i)
+        } else if (c == b'-' or c == b'.') and hash_run(t.slice(i + 1, t.len) ?? "") > 0 {
+            // `app-3f9a1c2e.js`: a content hash after `-` or `.` is one `*`.
+            out.push(c)?
+            out.push(b'*')?
+            i += 1 + hash_run(t.slice(i + 1, t.len) ?? "")
+        } else {
+            out.push(c)?
+            i += 1
+        }
+    }
+    out.push(b'\n')?
+    Ok(true)
+}
+
+fn after_authority(t: []u8, from: usize) usize {
+    var i = from
+    while i < t.len and t[i] != b'/' and t[i] != b')' and t[i] != b' ' { i += 1 }
+    i
+}
+
+fn after_position(t: []u8, from: usize) usize {
+    var i = from
+    while i < t.len and (scrub.is_digit(t[i]) or t[i] == b':') { i += 1 }
+    i
+}
+
+// Removes the scheme just copied (`https` of `https://`) from the end of `out`.
+fn drop_scheme(out: &mut List(u8)) void {
+    while out.len() > 0 {
+        let last = out.as_slice()[out.len() - 1]
+        let letter = (last >= b'a' and last <= b'z') or
+            (last >= b'A' and last <= b'Z') or
+            last == b'-' or
+            last == b'+'
+        if not letter { break }
+        _ = out.pop()
+    }
+}
+
+// The length of the content hash that starts `s` (letters and digits, at least `HASH_MIN` long with a digit in
+// it, and ending where a file name's next part, a `)` or the end begins); 0: `s` starts no hash.
+fn hash_run(s: []u8) usize {
+    var n: usize = 0
+    var digit = false
+    while n < s.len {
+        let c = s[n]
+        let alnum = scrub.is_digit(c) or (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
+        if not alnum { break }
+        if scrub.is_digit(c) { digit = true }
+        n += 1
+    }
+    if n >= HASH_MIN and digit { n } else { 0 }
+}
+
+fn hash(bytes: []u8) u64 {
+    var h = FNV_OFFSET
+    for b in bytes { h = (h ^ b as u64) *% FNV_PRIME }
+    h
+}
+
+fn hex16(h: u64) [16]u8 {
+    var out: [16]u8 = [b'0'] ** 16
+    for i in 0usize..16 {
+        let nibble = (h >> (((15 - i) * 4) as u64)) & 15
+        out[i] = scrub.byte_at(HEX, nibble as usize)
+    }
+    out
+}
+
+test "one bug on two builds, pages and users is one key" (alloc: mem.Allocator) {
+    let one =
+        "TypeError: x is undefined\n    at render (https://a.example.com/assets/app-3f9a1c2e.js:10:20)\n    at go (https://a.example.com/assets/app-3f9a1c2e.js:30:4)"
+    let two =
+        "TypeError: x is undefined\n    at render (https://b.example.org/assets/app-9d8c7b6a5.js:99:1?v=2)\n    at go (https://b.example.org/assets/app-9d8c7b6a5.js:12:7)"
+    let a = key("browser", "Cannot read 12 of x", one, alloc)?
+    let b = key("browser", "Cannot read 7 of x", two, alloc)?
+    testing.expect_eq([]u8, &a, &b)?
+}
+
+test "another frame or another message is another key" (alloc: mem.Allocator) {
+    let one = "Error: boom\n    at render (https://e.com/app.js:1:1)"
+    let two = "Error: boom\n    at paint (https://e.com/app.js:1:1)"
+    let a = key("browser", "boom", one, alloc)?
+    let b = key("browser", "boom", two, alloc)?
+    let c = key("browser", "bang", one, alloc)?
+    let d = key("server", "boom", one, alloc)?
+    testing.expect(not (&a == &b))?
+    testing.expect(not (&a == &c))?
+    testing.expect(not (&a == &d))?
+}
+
+test "Firefox and Safari frames group like Chrome's" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let kept = frame_key("render@https://e.com/assets/app-3f9a1c2e.js:10:20", &mut out)?
+    testing.expect(kept)?
+    testing.expect_eq([]u8, "render@/assets/app-*.js\n", out.as_slice())?
+    var ext = List(u8).init(alloc)
+    defer ext.deinit()
+    testing.expect(not frame_key("at f (chrome-extension://abc/inject.js:1:1)", &mut ext)?)?
+    testing.expect_eq(usize, 0, ext.len())?
+}
+
+test "a message without a stack still groups" (alloc: mem.Allocator) {
+    let a = key("server", "GET /x -> 500", "", alloc)?
+    let b = key("server", "GET /x -> 500", "", alloc)?
+    testing.expect_eq([]u8, &a, &b)?
+}
