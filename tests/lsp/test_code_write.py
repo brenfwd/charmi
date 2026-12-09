@@ -84,15 +84,17 @@ class CodeWriteTest(unittest.TestCase):
         self.assertIn("// edited after", self.text())
 
     def test_a_dry_run_diff_is_capped_and_full_prints_everything(self) -> None:
-        self.put(source(400))
-        short = charmi("code", "fix", "--dry-run", "tok.charmi", cwd=self.root)
+        # 400 rewrites of one file (a rule, not a compiler fix: those stop past the error limit of one analysis).
+        self.put("".join(f"pub fn f{i}(n: i32) i32 {{ n + 0 }}\n\n" for i in range(400)) + MAIN)
+        rule = ["-e", "$a + 0 => $a"]
+        short = charmi("code", "fix", "--dry-run", *rule, "tok.charmi", cwd=self.root)
         self.assertEqual(short.returncode, 0, short.stderr)
         self.assertLessEqual(len(short.stdout), 13000)
         self.assertIn("more bytes (--full)", short.stdout)
-        full = charmi("code", "fix", "--dry-run", "--full", "tok.charmi", cwd=self.root)
+        full = charmi("code", "fix", "--dry-run", "--full", *rule, "tok.charmi", cwd=self.root)
         self.assertNotIn("more bytes", full.stdout)
         self.assertGreater(len(full.stdout), len(short.stdout))
-        self.assertEqual(self.text(), source(400))
+        self.assertIn("n + 0", self.text())
 
     def test_check_exits_1_when_edits_are_pending_and_writes_nothing(self) -> None:
         r = charmi("code", "fix", "--check", "tok.charmi", cwd=self.root)
@@ -130,6 +132,43 @@ class CodeWriteTest(unittest.TestCase):
         self.assertEqual(u.returncode, 0, u.stderr)
         self.assertIn("util.helper(1)", open(os.path.join(self.root, "main.charmi")).read())
         self.assertIn("pub fn helper", open(os.path.join(self.root, "util.charmi")).read())
+
+    def write_util_and_main(self) -> None:
+        with open(os.path.join(self.root, "util.charmi"), "w") as f:
+            f.write("pub fn helper(n: i32) i32 { n }\n")
+        with open(os.path.join(self.root, "main.charmi"), "w") as f:
+            f.write("import util\n\npub fn main() void {\n    let x = util.helper(1)\n}\n")
+
+    def test_a_failed_move_leaves_no_destination_file_behind(self) -> None:
+        self.write_util_and_main()
+        r = charmi("code", "move", "util.nosuch", "fresh.charmi", cwd=self.root)
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "fresh.charmi")))
+        d = charmi("code", "move", "--dry-run", "util.helper", "fresh.charmi", cwd=self.root)
+        self.assertEqual(d.returncode, 0, d.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "fresh.charmi")))
+
+    def test_the_ledger_of_a_killed_move_is_swept_by_the_next_command(self) -> None:
+        orphan = os.path.join(self.root, "orphan.charmi")
+        kept = os.path.join(self.root, "kept.charmi")
+        open(orphan, "w").close()
+        with open(kept, "w") as f:
+            f.write("pub fn f() void {}\n")
+        store = os.path.join(self.root, "target", "charmi-code", "txn")
+        os.makedirs(store)
+        with open(os.path.join(store, "ph-2147483646"), "w") as f:  # a pid that is gone
+            f.write(f"{orphan}\n{kept}\n")
+        charmi("code", "undo", cwd=self.root)
+        self.assertFalse(os.path.exists(orphan))
+        self.assertTrue(os.path.exists(kept))
+        self.assertFalse(os.path.exists(os.path.join(store, "ph-2147483646")))
+
+    def test_a_long_run_prints_progress_on_stderr_unless_json(self) -> None:
+        self.write_util_and_main()
+        r = charmi("code", "move", "--dry-run", "util.helper", "fresh.charmi", cwd=self.root)
+        self.assertIn("charmi: analyzing ", r.stderr)
+        j = charmi("code", "move", "--dry-run", "--json", "util.helper", "fresh.charmi", cwd=self.root)
+        self.assertNotIn("charmi: analyzing", j.stderr)
 
 
 if __name__ == "__main__":

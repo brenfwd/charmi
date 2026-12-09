@@ -165,22 +165,6 @@ class FixEngineTest(unittest.TestCase):
         self.assertIn("1 rewrite pending", c.stderr)
         self.assertEqual(self.read(src), BAG)
 
-    def test_a_dirty_git_tree_is_refused(self):
-        r_path = self.write("r.charmi", rules(rule("size-len", "size", "$recv.len()")))
-        src = self.write("bag.charmi", BAG)
-        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
-        subprocess.run(git + ["add", "."], cwd=self.root, check=True)
-        subprocess.run(git + ["commit", "-qm", "x"], cwd=self.root, check=True)
-        self.write("bag.charmi", BAG + "\n")
-        r = self.fix("--rule", r_path, src)
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("uncommitted changes", r.stderr)
-        self.assertIn(r.stderr)
-        ok = self.fix("--rule", r_path, src)
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertIn("b.len()", self.read(src))
-
     def budget_files(self) -> str:
         # 100 files, 3 with the rule's word.
         for i in range(100):

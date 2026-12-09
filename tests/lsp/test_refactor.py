@@ -82,7 +82,8 @@ class RefactorTest(unittest.TestCase):
 
     def snapshot(self) -> dict[str, str]:
         out = {}
-        for d, _, names in os.walk(self.tmp):
+        for d, dirs, names in os.walk(self.tmp):
+            dirs[:] = [x for x in dirs if x != "target"]  # the transaction journal is not the tree
             for n in names:
                 p = os.path.join(d, n)
                 with open(p, encoding="utf-8") as f:

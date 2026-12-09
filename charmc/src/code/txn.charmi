@@ -489,7 +489,7 @@ fn writer_alive(env: &Env, dir: []u8) Abort!bool {
     add(&mut name, "/pid")?
     defer var text = List(u8).init(env.allocator())
     if env.fs().read_into(name.as_slice(), &mut text).is_err() { return Ok(false) }
-    Ok(sys.pid_alive((number(text.as_slice()) ?? 0) as i32))
+    Ok(sys.pid_alive(i32.try_from(number(text.as_slice()) ?? 0) ?? 0))
 }
 
 fn set_state(env: &Env, dir: []u8, state: []u8) Abort!void {
@@ -549,7 +549,98 @@ fn load(env: &Env, dir: []u8, tx: &mut Txn) Abort!bool {
 }
 
 // Rolls back every journal still pending (a crash before it finished).
+// -- placeholders --
+// A move plans against a new module that must exist on disk, so the planner writes it empty.  Each is noted in a
+// ledger `<root>/ph-PID` first, so a failed or killed move leaves no file behind: the command drops its ledger on
+// every exit, and the next invocation sweeps the ledger of a dead process.  Only a still-empty file is removed.
+
+const LEDGER: []u8 = "ph-"
+
+fn ledger_path(root: []u8, pid: u64, out: &mut List(u8)) Abort!void {
+    add(out, root)?
+    add(out, "/")?
+    add(out, LEDGER)?
+    jsonrpc.put_u64(out, pid)?
+}
+
+/// Notes `path`, about to be created empty, in this process's ledger under `root`.
+fn note_in(env: &Env, root: []u8, path: []u8) Abort!void {
+    let _ = env.fs().create_dir_all(root)
+    defer var ledger = List(u8).init(env.allocator())
+    ledger_path(root, process.id() as u64, &mut ledger)?
+    defer var text = List(u8).init(env.allocator())
+    let _ = env.fs().read_into(ledger.as_slice(), &mut text)
+    add(&mut text, path)?
+    add(&mut text, "\n")?
+    let _ = env.fs().write_file(ledger.as_slice(), text.as_slice())
+    Ok()
+}
+
+/// Removes the empty files `ledger` lists, then the ledger.
+fn sweep(env: &Env, ledger: []u8) Abort!void {
+    defer var text = List(u8).init(env.allocator())
+    if env.fs().read_into(ledger, &mut text).is_err() { return Ok() }
+    var at: usize = 0
+    defer var body = List(u8).init(env.allocator())
+    while next_line(text.as_slice(), &mut at) is Some(path) {
+        body.clear()
+        let _ = env.fs().read_into(path, &mut body)
+        if body.len() == 0 { let _ = env.fs().remove_file(path) }
+    }
+    let _ = env.fs().remove_file(ledger)
+    Ok()
+}
+
+/// Sweeps the ledgers of processes that are gone.
+fn sweep_dead(env: &Env, root: []u8) Abort!void {
+    defer var dead = List(u8).init(env.allocator())
+    var d = match env.fs().read_dir(root) {
+        Ok(d) => d,
+        Err(_) => return Ok(),
+    }
+    defer _ = d.close()
+    loop {
+        let ent = match d.next() {
+            Ok(Some(ent)) => ent,
+            _ => break,
+        }
+        let name = ent.name()
+        if not mem.starts_with(u8, name, LEDGER) { continue }
+        let pid = number(name.slice(LEDGER.len, name.len) ?? "") ?? 0
+        if sys.pid_alive(i32.try_from(pid) ?? 0) { continue }
+        add(&mut dead, name)?
+        add(&mut dead, "\n")?
+    }
+    var at: usize = 0
+    defer var ledger = List(u8).init(env.allocator())
+    while next_line(dead.as_slice(), &mut at) is Some(name) {
+        ledger.clear()
+        add(&mut ledger, root)?
+        add(&mut ledger, "/")?
+        add(&mut ledger, name)?
+        sweep(env, ledger.as_slice())?
+    }
+    Ok()
+}
+
+/// A placeholder module the planner is about to create empty.
+pub fn note_placeholder(env: &Env, path: []u8) Abort!void {
+    defer var root = List(u8).init(env.allocator())
+    root_of(env, &mut root)?
+    note_in(env, root.as_slice(), path)
+}
+
+/// Removes the empty placeholders of this process (a move that failed or planned only); call on every exit.
+pub fn drop_placeholders(env: &Env) Abort!void {
+    defer var root = List(u8).init(env.allocator())
+    root_of(env, &mut root)?
+    defer var ledger = List(u8).init(env.allocator())
+    ledger_path(root.as_slice(), process.id() as u64, &mut ledger)?
+    sweep(env, ledger.as_slice())
+}
+
 fn recover(env: &Env, root: []u8, stderr: &mut List(u8)) Abort!void {
+    sweep_dead(env, root)?
     let top = newest(env, root)?
     defer var dir = List(u8).init(stderr.alloc)
     defer var state = List(u8).init(stderr.alloc)
@@ -662,6 +753,43 @@ fn file_is(env: &Env, path: []u8, want: []u8) bool {
     let same = got.as_slice() == want
     got.deinit()
     same
+}
+
+test "a placeholder is removed when its process ends, or its ledger is swept after a crash" (env: Env) {
+    defer env.finish()
+    defer var dir = List(u8).init(env.allocator())
+    scratch_dir(&env, "ph", &mut dir)?
+    defer var mine = List(u8).init(env.allocator())
+    add(&mut mine, dir.as_slice())?
+    add(&mut mine, "/mine.charmi")?
+    let _ = env.fs().write_file(mine.as_slice(), "")
+    note_in(&env, dir.as_slice(), mine.as_slice())?
+    // A killed process: a ledger of a pid that is gone lists an empty file and one that has since got content.
+    defer var empty = List(u8).init(env.allocator())
+    defer var kept = List(u8).init(env.allocator())
+    add(&mut empty, dir.as_slice())?
+    add(&mut empty, "/empty.charmi")?
+    add(&mut kept, dir.as_slice())?
+    add(&mut kept, "/kept.charmi")?
+    let _ = env.fs().write_file(empty.as_slice(), "")
+    let _ = env.fs().write_file(kept.as_slice(), "fn f() void {}\n")
+    defer var dead = List(u8).init(env.allocator())
+    ledger_path(dir.as_slice(), 2147483646, &mut dead)?
+    defer var lines = List(u8).init(env.allocator())
+    add(&mut lines, empty.as_slice())?
+    add(&mut lines, "\n")?
+    add(&mut lines, kept.as_slice())?
+    add(&mut lines, "\n")?
+    let _ = env.fs().write_file(dead.as_slice(), lines.as_slice())
+    sweep_dead(&env, dir.as_slice())?
+    testing.expect(not env.fs().exists(empty.as_slice()))?
+    testing.expect(file_is(&env, kept.as_slice(), "fn f() void {}\n"))?
+    testing.expect(not env.fs().exists(dead.as_slice()))?
+    testing.expect(env.fs().exists(mine.as_slice()))?
+    defer var ledger = List(u8).init(env.allocator())
+    ledger_path(dir.as_slice(), process.id() as u64, &mut ledger)?
+    sweep(&env, ledger.as_slice())?
+    testing.expect(not env.fs().exists(mine.as_slice()))?
 }
 
 test "a file changed since the plan refuses the commit and nothing is written" (env: Env) {
