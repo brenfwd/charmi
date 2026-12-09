@@ -976,7 +976,7 @@ default.
 - **Man page, default config, `[package.dist] etc`, and completions**: `@cli.app` programs automatically emit
   `share/man/man1/NAME.1` (flags, environment variables, config layering and instances; referenced by
   `Documentation=man:NAME(1)`), `etc/NAME/FILE.toml` (every config field with its doc comment and commented-out
-  default, installed as a conffile in `.deb`/`.rpm` and via `pkgetc.install` in Homebrew), and bash/zsh/fish
+  default, a `%config(noreplace)` file in `.rpm`, in `.deb` a default under `usr/share/NAME/etc-defaults/` that `postinst` copies to `/etc` only when absent (never a dpkg conffile: an upgrade over an edited file must not prompt; `purge` removes it), and via `pkgetc.install` in Homebrew), and bash/zsh/fish
   completions.  `[package.dist] etc = [...]` stages additional conffiles under `etc/NAME/`, staging each string
   entry by its basename (e.g. `"data/dist/app.toml"` -> `etc/NAME/app.toml`) and accepting `{ src = "...", dst = "..." }`
   for an explicit destination below `etc/NAME/` (overriding a generated file at the same path when desired),
