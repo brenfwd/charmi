@@ -623,6 +623,19 @@ child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), 
 `tests/unit/test_fuzz_front.py` runs a fixed-seed campaign of 100 inputs; a regression it finds replays with
 `--seed 20261116 --print INDEX`.
 
+## Fuzzing the SQL parser
+
+The SQL parser and checker of `std.db.orm` run at compile time on macro tokens, so `tools/fuzz/sql.py` feeds them
+through the conformance runner (`tools/sqlconf`): a seeded grammar generator of valid SQLite (CTEs, windows, upsert,
+RETURNING, every join, CASE, collations, deep nesting), token soup, and mutations of the generated and
+`tests/sql` statements (delete, swap, duplicate, truncate, unbalanced quotes, huge literals).  Each statement is
+checked against Python's sqlite3: a false accept is a bug, a false reject a gap (`--gaps`); an internal error or a
+hung compile is a bug too.  Findings are minimized into `build/fuzz/sql/*.test`, ready for `tests/sql`.
+
+```
+./x run -- uv run python -u tools/fuzz/sql.py --seed 1 --count 200 --kind all     # input N of seed S replays
+```
+
 ## Build steps: making what the program embeds
 
 A program that embeds a directory another tool makes (a Vite or esbuild front end, generated assets) says how it
