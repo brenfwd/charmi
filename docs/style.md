@@ -9,7 +9,7 @@ settings. The formatter is syntax only (lexer and parser): it never changes
 what a program means, keeps every comment, and refuses a file that does not
 parse.
 
-The examples below are `charmc fmt` output (re-checked 2026-11-28; no test reads this file):
+The examples below are `charmc fmt` output (re-checked 2026-12-09; no test reads this file):
 each block marked "before" formats to the block that follows it, and every
 other block is already formatted.
 
@@ -364,12 +364,40 @@ source (so formatting is idempotent): blank lines between statements,
 whether a one-statement block or a struct literal starts with a line break,
 and where own-line comments are.
 
+## Lints
+
+Layout is the formatter's; the rest of the style is lints, never docs alone.  charmc's built-in rules
+(`charmc/src/fmt/builtin.charmi`) are reported by `charmc fmt`, `charmc check` (X0102) and the editor, in every
+package (a directory with a `charmi.toml`); code outside a package is not linted.  Groups as clippy's:
+`correctness`, `style` and `complexity` are on, `pedantic` and `restriction` opt in (`[fmt] groups = [..]`, or a
+rule by name in `[fmt.rules]`).  `charmc fmt --fix` (and the editor's quick fix) applies every rule marked "fix".
+The manifest's `[lints] max_file_lines` (X0103) and `[audit] deny_unsafe` are checked on every compile.
+
+| Rule | Group | Fix | Rule it enforces |
+|---|---|---|---|
+| `self-assign`, `option-release`, `sort-with` | correctness | fix | idioms E5, I5 |
+| `compound-assign`, `bool-compare`, `needless-return`, `collapsible-else-if`, `empty-else`, `needless-parens`, `explicit-array-length`, `let-and-return`, `ok-unit`, `errdefer-discard`, `abort-for-fatal`, `lent-env` | style | fix | idioms N1, A2, E5 |
+| `naming-verbs` | style | -- | C1-C3, D1-D2 below |
+| `needless-bool`, `manual-unwrap-or`, `single-arm-match`, `manual-try`, `manual-range-loop` | complexity | fix | idioms O1, O5, E3, I2 |
+| `too-long-fn` (60 lines), `cognitive-complexity` (25) | complexity | -- | split into helpers |
+| `manual-let-else`, `if-not-else`, `needless-ok` | pedantic | fix | idioms O2 |
+| `missing-docs`, `throwaway-name` | pedantic | -- | idioms C1, C4 |
+| `allocator-first` | pedantic | -- | stricter than P1 below (flags capabilities and `comptime` parameters before the allocator); P1 governs |
+| `undocumented-unsafe-deref` | restriction | fix | `// SAFETY:` above `unsafe` |
+| `too-long-file`, `heap-page`, `todo-owner`, `process-in-library` | restriction | -- | Modules below; idioms L6, A2 |
+
+A rule with no fix needs a person's decision (a name, a sentence, a split); its help says what to write.
+
 ## Naming in the standard library
 
 `charmc fmt` fixes the layout; these rules fix the names, so that an API can
 be guessed before it is looked up.  They bind `std/` and are the default for
 packages.  The rules are numbered (C1, A2, ...): `tools/std-renames.tsv` and
 the style lint (`./x style-lint`: tools/lint-plugin/rules.charmi and tools/style_lint.py, decision style-lint) cite them.
+Every rule has a lint there (`c1-new`, `c1-new-prefix`, `c2-with-init`, `c3-create`, `d1-deinit-void`,
+`d1-release-verb`, `d2-close-error`, `a1-len-is-empty`, `a2-count-operand`, `a4-add-operand`, `a4-add-str`,
+`a6-copy`, `p1-allocator-order`, `e1-invalid-word` .. `e8-bare-error`); renames are fixed automatically
+(`./x style-lint --fix-script`), signature changes are report-only.  In packages the built-in `naming-verbs` rule covers C1-C3.
 
 **Constructors**
 
