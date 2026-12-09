@@ -178,10 +178,25 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
             opts.head,
         )
 
+        // `/_web/client.js`: the client, and the loader of the page's extension tags (`opts.head`) after it, for a page
+        // whose cached shell the server never injected into.
+        const CLIENT_BODY: []u8 = comptime if opts.head.len > 0 {
+            text.concat(CLIENT_JS, heads_loader(opts.head))
+        } else {
+            CLIENT_JS
+        }
+
         /// Serves `req.param("path")` (or the whole path) from the tree, as the module doc says.
         pub fn serve(req: &http.Request, res: &mut http.Response) !void {
+            // A snippet the page cannot carry is no silent drop.
+            comptime if drops_head(d, opts.index, opts.head) {
+                @compile_warning(text.fmt(
+                    "`{}` has no `</head>`: the tags of the app's extensions are not added to the page",
+                    opts.index,
+                ))
+            }
             let path = site_path(req)
-            if path == "_web/client.js" { return serve_client(req, res) }
+            if path == "_web/client.js" { return serve_script(res, Self.CLIENT_BODY) }
             if path == "_web/push-sw.js" { return serve_script(res, pwa.PUSH_SW_JS) }
             if path == "_web/reload" {
                 let id = build_id(d)
@@ -199,7 +214,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
             }
             let wanted = if path.len == 0 { opts.index } else { path }
             if d.entry(wanted) is Some(e) {
-                if wanted == opts.index { return serve_index(req, res, &e, Self.HEAD) }
+                if wanted == opts.index { return serve_index(req, res, &e, Self.HEAD, opts.head) }
                 let policy = if fingerprinted(wanted, opts.assets_dir) {
                     IMMUTABLE
                 } else {
@@ -213,7 +228,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
                 return Ok()
             }
             match d.entry(opts.index) {
-                Some(e) => serve_index(req, res, &e, Self.HEAD),
+                Some(e) => serve_index(req, res, &e, Self.HEAD, opts.head),
                 None => {
                     res.file(req, None)  // no index page in the tree
                     Ok()
@@ -230,6 +245,17 @@ fn site_path(req: &http.Request) []u8 {
     if p.len > 0 and p[0] == b'/' { p.slice(1, p.len) ?? "" } else { p }
 }
 
+// Whether a page of the tree takes no head tags (no `</head>`) although there are some to add.
+fn drops_head(comptime d: embed.Dir, comptime index: []u8, comptime head: []u8) bool {
+    comptime {
+        if head.len == 0 { return false }
+        match d.entry(index) {
+            Some(e) => injection_point(e.bytes).is_none(),
+            None => false,
+        }
+    }
+}
+
 // Where the client's tags go: before the head's first script (so the page's own scripts, deferred or not, find
 // `charmi` defined), else before `</head>`; None without a `</head>`.
 fn injection_point(page: []u8) ?usize {
@@ -242,7 +268,8 @@ fn injection_point(page: []u8) ?usize {
 
 // Whether the page already loads the client itself (`src="/_web/client.js"`, quotes either kind, a query allowed):
 // a page precached by its own service worker is served without our injection, so its source carries the tag, and
-// injecting a second one would run two clients.
+// injecting a second one would run two clients.  The extensions' tags are still injected (the client also loads
+// those a cached shell lacks, heads.js).
 fn references_client(page: []u8) bool {
     for q in ["src=\"/_web/client.js", "src='/_web/client.js"] {
         var rest = page
@@ -318,9 +345,29 @@ fn head_digest(head: []u8) [8]u8 {
     out
 }
 
-fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, head: []u8) !void {
+// `"<64 hex>-web<8 hex of head>"`: the quotes stay.
+fn index_etag(e: &embed.Entry, head: []u8) [ETAG_LEN]u8 {
+    let hex = e.hash_hex()
+    var tag: [ETAG_LEN]u8 = [34u8] ** ETAG_LEN
+    for i in 0usize..64 { tag[i + 1] = hex[i] }
+    for k in 0usize..INJECTED_SUFFIX.len { tag[HEX_END + k] = INJECTED_SUFFIX[k] }
+    let digest = head_digest(head)
+    for k in 0usize..HEAD_DIGITS { tag[HEX_END + INJECTED_SUFFIX.len + k] = digest[k] }
+    tag
+}
+
+// A page that already loads the client (a PWA's shell, cached by its service worker) gets only `ext_head`, the
+// extensions' tags: `head` also holds the client's own.
+fn serve_index(
+    req: &http.Request,
+    res: &mut http.Response,
+    e: &embed.Entry,
+    full_head: []u8,
+    ext_head: []u8,
+) !void {
     _ = res.header("Cache-Control", REVALIDATE)
-    let at = if head.len > 0 and not references_client(e.bytes) {
+    let head = if references_client(e.bytes) { ext_head } else { full_head }
+    let at = if head.len > 0 {
         injection_point(e.bytes)
     } else {
         None
@@ -329,12 +376,7 @@ fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, hea
         res.file(req, Some(*e))
         return Ok()
     }
-    let hex = e.hash_hex()
-    var tag: [ETAG_LEN]u8 = [34u8] ** ETAG_LEN  // `"<64 hex>-web<8 hex of head>"`: the quotes stay
-    for i in 0usize..64 { tag[i + 1] = hex[i] }
-    for k in 0usize..INJECTED_SUFFIX.len { tag[HEX_END + k] = INJECTED_SUFFIX[k] }
-    let digest = head_digest(head)
-    for k in 0usize..HEAD_DIGITS { tag[HEX_END + INJECTED_SUFFIX.len + k] = digest[k] }
+    let tag = index_etag(e, head)
     let etag: []u8 = &tag
     _ = res.header("ETag", etag)
     if req.header("if-none-match") is Some(want) and param.tag_listed(want, etag) {
@@ -361,9 +403,12 @@ pub fn pwa_client_tag(comptime policy: pwa.Update) []u8 {
     )
 }
 
-fn serve_client(req: &http.Request, res: &mut http.Response) !void {
-    serve_script(res, CLIENT_JS)
+/// The extension tags' loader (pkg/web/web/heads.js), for the page's `head` HTML: it adds the tags the page lacks.
+fn heads_loader(comptime head: []u8) []u8 {
+    comptime text.fmt("(function () {{\n{}ensureHeads(document, \"{}\");\n}})();\n", (HEADS_JS, pwa.escaped(head)))
 }
+
+const HEADS_JS: []u8 = @embed_file("../web/heads.js")
 
 // A script of web's own (`/_web/..`): revalidated, as the client is.
 fn serve_script(res: &mut http.Response, js: []u8) !void {
@@ -667,6 +712,26 @@ test "a build id is 16 hex digits and depends on the tree" {
 }
 
 const TREE: embed.Dir = @embed_dir("testdata/site")
+
+test "the page's ETag follows the injected head, also for a page that carries the client" {
+    const SHELL: embed.Dir = @embed_dir("testdata/shell")
+    let e = SHELL.entry("index.html") ?? return Err(testing.fail("no shell"))
+    let a = index_etag(&e, "<script src=\"/a.js\"></script>")
+    let b = index_etag(&e, "<script src=\"/b.js\"></script>")
+    testing.expect(not (&a == &b))?
+    testing.expect(&a == &index_etag(&e, "<script src=\"/a.js\"></script>"))?
+    testing.expect(a[0] == b'"' and a[ETAG_LEN - 1] == b'"')?
+}
+
+test "the client carries the loader of the extension tags, and only then" {
+    const LOADER = heads_loader("<script src=\"/_e.js\" data-release=\"b1\"></script>\n")
+    testing.expect(mem.starts_with(u8, LOADER, "(function () {\n// charmi: adds the app's extension tags"))?
+    const WITH = Spa(TREE, SpaOptions.default().with_head("<script src=\"/_e.js\"></script>")).CLIENT_BODY
+    const WITHOUT = Spa(TREE, SpaOptions.default()).CLIENT_BODY
+    testing.expect(mem.starts_with(u8, WITH, CLIENT_JS) and mem.ends_with(u8, WITH, "</script>\");\n})();\n"))?
+    testing.expect(WITHOUT.len == CLIENT_JS.len)?
+    testing.expect(mem.index_of_slice(u8, LOADER, "ensureHeads(document, \"<script src=\\\"/_e.js\\\" data-release=\\\"b1\\\"></script>\\n\");").is_some())?
+}
 
 test "a package's snippet is added to the options' head, and the page's ETag follows it" {
     const OPTS = SpaOptions

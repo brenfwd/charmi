@@ -47,6 +47,22 @@ Before (`errors` today, five edits): a `charmi.toml` dependency, `pub errors: er
 * **Guards and authority** stay the extension's: its routes say `web.public(..)` or `web.Needing(web.OPERATOR, ..)`
   themselves, so `web.secure` neither opens nor closes them, and `web.route_table(ROUTES)` lists them.
 
+## An installable app (PWA): the cached shell
+
+A PWA's `index.html` names the client itself (`<script src="/_web/client.js" data-sw="/sw.js"></script>`, the
+recommended pattern), and its service worker serves that shell from the cache, so the server never sees the page.
+Two things keep the extensions loaded:
+
+* **Online.**  When the page already references `/_web/client.js`, `web.spa` still adds the extensions' tags; it only
+  leaves out the client's own.  The index's ETag includes a digest of what it adds.
+* **From the cache.**  `/_web/client.js` ends with a loader carrying the extensions' tags (compiled from the app's
+  state).  It adds each `<script src>` / `<link href>` the document lacks, with its attributes (`data-release`), in
+  order, and does nothing for one that is already there, so a page that got the tags from the server loads nothing
+  twice.  The client is revalidated, so a new extension reaches a shell cached before it.
+
+Nothing to write in `index.html` for an extension.  If the page has no `</head>` the tags cannot be injected, and
+the build warns (`C0006`); the loader still adds them in the browser.
+
 ## Writing an extension
 
 An extension is a struct type that declares `pub const WEB_EXT: bool = true`.  A state field of such a type is
