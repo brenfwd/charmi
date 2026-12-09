@@ -1,0 +1,189 @@
+// daemon.sched: the build daemon's run queue (docs/design/agent-lsp-cli.md "Concurrency: many clients, one
+// scheduler"; specs/tla/daemon/Scheduler.tla).  Interactive jobs (`charmi code` verbs) always start before batch
+// jobs (builds, test runs); within a class the client that has been served least goes first, oldest job first, so
+// one long test run never starves another worktree.  A job is started only within the free slots (admission by the
+// memory budget); the daemon drops a queued job whose client has gone before it starts.
+
+import diagnostics.Abort
+import std.collections.List
+import std.heap
+import std.mem
+import std.testing
+
+pub const Class = enum { Interactive, Batch }
+
+/// The class of a request's argv: builds and test runs are batch work, everything else answers a person or an agent.
+pub fn class_of(argv: [][]u8) Class {
+    let first = *(argv.get(0) ?? return Class.Interactive)
+    if first is "build" | "test" | "check" | "run" | "bench" { Class.Batch } else { Class.Interactive }
+}
+
+/// One queued job: `slot` is the caller's handle (an index into its own table of connections).
+pub const Job = struct {
+    pub slot: usize,
+    pub class: Class,
+    /// The fair-share key: the client process, or its workspace.
+    pub client: u64,
+    /// Arrival order.
+    pub seq: u64,
+}
+
+const Served = struct {
+    pub client: u64,
+    pub mut count: u64,
+}
+
+pub const Queue = struct {
+    pub mut jobs: List(Job),
+    served: List(Served),
+    next_seq: u64,
+    /// Jobs running now and the most that may (the memory slots).
+    pub mut running: usize,
+    pub mut slots: usize,
+
+    pub fn init(alloc: mem.Allocator, slots: usize) Queue {
+        Queue {
+            jobs: List(Job).init(alloc),
+            served: List(Served).init(alloc),
+            next_seq: 0,
+            running: 0,
+            slots: if slots == 0 { 1 } else { slots },
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Queue { jobs, served, next_seq, running, slots } = self
+        jobs.deinit()
+        served.deinit()
+    }
+
+    pub fn push(self: &mut Self, slot: usize, class: Class, client: u64) Abort!void {
+        self.jobs.push(Job { slot: slot, class: class, client: client, seq: self.next_seq })?
+        self.next_seq +%= 1
+        Ok()
+    }
+
+    fn served_of(self: &Self, client: u64) u64 {
+        for s in self.served.as_slice() {
+            if s.client == client { return s.count }
+        }
+        0
+    }
+
+    fn note_served(self: &mut Self, client: u64) Abort!void {
+        let all = self.served.as_mut_slice()
+        for i in 0..all.len {
+            if all[i].client == client {
+                all[i].count +%= 1
+                return Ok()
+            }
+        }
+        self.served.push(Served { client: client, count: 1 })?
+        Ok()
+    }
+
+    /// Whether `a` goes before `b`: interactive first, then the less-served client, then the older job.
+    fn before(self: &Self, a: &Job, b: &Job) bool {
+        if a.class != b.class { return a.class == Class.Interactive }
+        let sa = self.served_of(a.client)
+        let sb = self.served_of(b.client)
+        if sa != sb { return sa < sb }
+        a.seq < b.seq
+    }
+
+    /// The next job to start, removed from the queue and counted as running; None when the queue is empty or
+    /// every slot is taken.
+    pub fn start_next(self: &mut Self) Abort!?Job {
+        if self.running >= self.slots or self.jobs.len() == 0 { return Ok(None) }
+        let all = self.jobs.as_slice()
+        var best: usize = 0
+        var job = all[0]
+        for i in 1..all.len {
+            if self.before(&all[i], &job) {
+                best = i
+                job = all[i]
+            }
+        }
+        _ = self.jobs.remove(best)
+        self.note_served(job.client)?
+        self.running += 1
+        Ok(Some(job))
+    }
+
+    /// A started job finished (or was cancelled): its slot is free.
+    pub fn finish(self: &mut Self) void {
+        if self.running > 0 { self.running -= 1 }
+    }
+
+    /// Removes the queued job of `slot` (its client disconnected before it started).
+    pub fn drop_slot(self: &mut Self, slot: usize) void {
+        var i: usize = 0
+        while i < self.jobs.len() {
+            if self.jobs.as_slice()[i].slot == slot {
+                _ = self.jobs.remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+fn order(q: &mut Queue, out: &mut List(usize)) Abort!void {
+    loop {
+        let j = q.start_next()? ?? break
+        out.push(j.slot)?
+        q.finish()
+    }
+    Ok()
+}
+
+test "interactive jobs start before batch jobs" {
+    var q = Queue.init(heap.page(), 1)
+    defer q.deinit()
+    q.push(0, Class.Batch, 1)?
+    q.push(1, Class.Interactive, 2)?
+    q.push(2, Class.Batch, 2)?
+    q.push(3, Class.Interactive, 1)?
+    defer var got = List(usize).init(heap.page())
+    order(&mut q, &mut got)?
+    let want: [_]usize = [1, 3, 0, 2]
+    let w: []usize = &want
+    testing.expect(got.as_slice() == w)?
+}
+
+test "within a class the least-served client goes first" {
+    var q = Queue.init(heap.page(), 1)
+    defer q.deinit()
+    // Client 1 queues three test runs, then client 2 one: client 2 is served second, not last.
+    q.push(0, Class.Batch, 1)?
+    q.push(1, Class.Batch, 1)?
+    q.push(2, Class.Batch, 1)?
+    q.push(3, Class.Batch, 2)?
+    defer var got = List(usize).init(heap.page())
+    order(&mut q, &mut got)?
+    let want: [_]usize = [0, 3, 1, 2]
+    let w: []usize = &want
+    testing.expect(got.as_slice() == w)?
+}
+
+test "no job starts beyond the slots, and a dropped job never starts" {
+    var q = Queue.init(heap.page(), 2)
+    defer q.deinit()
+    q.push(0, Class.Interactive, 1)?
+    q.push(1, Class.Interactive, 2)?
+    q.push(2, Class.Interactive, 3)?
+    q.drop_slot(1)
+    let a = q.start_next()?
+    let b = q.start_next()?
+    let c = q.start_next()?
+    testing.expect(a.is_some() and b.is_some() and c.is_none() and q.running == 2)?
+    q.finish()
+    let d = q.start_next()?
+    testing.expect(d.is_none() and q.jobs.len() == 0)?
+}
+
+test "builds and test runs are batch work" {
+    let b: [_][]u8 = ["test", "."]
+    let i: [_][]u8 = ["hover", "x"]
+    testing.expect(class_of(&b) == Class.Batch and class_of(&i) == Class.Interactive)?
+}

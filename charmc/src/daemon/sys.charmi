@@ -1,0 +1,164 @@
+// daemon.sys: the C calls the build daemon needs that std does not wrap: the peer's uid on a Unix socket, `poll`
+// on one descriptor, and detaching from the starting client (fork, new session, output to the log).  Linux and
+// macOS only: elsewhere (WASI, Windows) every call reports "unsupported" and `charmi code` stays one-shot.
+
+import std.target
+
+extern "c" {
+    @stack_hint(4096)
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) i32
+    @stack_hint(4096)
+    fn poll(fds: *mut u8, n: usize, timeout: i32) i32
+    @stack_hint(16384)
+    fn fork() i32
+    @stack_hint(1024)
+    fn pipe(fds: *mut i32) i32
+    @stack_hint(1024)
+    fn read(fd: i32, buf: *mut u8, n: usize) isize
+    @stack_hint(1024)
+    fn write(fd: i32, buf: *u8, n: usize) isize
+    @stack_hint(1024)
+    fn close(fd: i32) i32
+    @stack_hint(1024)
+    fn dup2(from: i32, to: i32) i32
+    @stack_hint(16384)
+    fn open(path: *u8, flags: i32, ...) i32
+    @stack_hint(2048)
+    fn syscall(n: i64, ...) i64
+}
+
+/// Whether this platform has the daemon at all.
+pub fn supported() bool { target.is_linux() or target.is_macos() }
+
+const SOL_SOCKET_LINUX: i32 = 1
+const SO_PEERCRED_LINUX: i32 = 17
+/// macOS: `getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED)` gives a `struct xucred` (version u32, uid u32, ...).
+const SOL_LOCAL_MACOS: i32 = 0
+const LOCAL_PEERCRED_MACOS: i32 = 1
+const POLLIN: i16 = 1
+const POLLHUP: i16 = 0x10
+const POLLERR: i16 = 0x8
+
+/// The uid of the process at the other end of Unix stream `fd`; None when it cannot be told.
+pub fn peer_uid(fd: i32) ?u32 {
+    comptime if not (target.is_linux() or target.is_macos()) { return None }
+    // Linux `struct ucred` {pid i32, uid u32, gid u32}; macOS `struct xucred` {version u32, uid u32, ...}: the uid
+    // is the second word of both.
+    var buf: [76]u8 = [0u8] ** 76
+    var len: u32 = if target.is_macos() { 76 } else { 12 }
+    let level = if target.is_macos() { SOL_LOCAL_MACOS } else { SOL_SOCKET_LINUX }
+    let name = if target.is_macos() { LOCAL_PEERCRED_MACOS } else { SO_PEERCRED_LINUX }
+    let view: []mut u8 = &mut buf
+    // SAFETY: `buf` holds `len` writable bytes; getsockopt writes at most `len` and updates it.
+    let r = unsafe { getsockopt(fd, level, name, view.ptr, &mut len as *mut u32) }
+    if r != 0 or len < 8 { return None }
+    Some((buf[4] as u32) | ((buf[5] as u32) << 8) | ((buf[6] as u32) << 16) | ((buf[7] as u32) << 24))
+}
+
+/// `poll` of one descriptor for input: the returned events (0 on a timeout or an error).
+fn poll_in(fd: i32, timeout_ms: i32) i16 {
+    comptime if not (target.is_linux() or target.is_macos()) { return 0 }
+    // `struct pollfd` {fd i32, events i16, revents i16}.
+    var p: [8]u8 = [0u8] ** 8
+    p[0] = (fd & 0xff).truncate(u8)
+    p[1] = ((fd >> 8) & 0xff).truncate(u8)
+    p[2] = ((fd >> 16) & 0xff).truncate(u8)
+    p[3] = ((fd >> 24) & 0xff).truncate(u8)
+    p[4] = 1  // POLLIN
+    let view: []mut u8 = &mut p
+    // SAFETY: `p` is one writable `struct pollfd`.
+    let r = unsafe { poll(view.ptr, 1, timeout_ms) }
+    if r <= 0 { return 0 }
+    (p[6] as i16) | ((p[7] as i16) << 8)
+}
+
+/// Whether `fd` has input (a connection to accept) within `timeout_ms` (-1: wait for ever).
+pub fn readable(fd: i32, timeout_ms: i32) bool { poll_in(fd, timeout_ms) != 0 }
+
+/// Whether the client on `fd` has gone: it sends nothing after its request, so input, a hang-up or an error all
+/// mean the end of the stream.
+pub fn client_gone(fd: i32) bool { poll_in(fd, 0) & (POLLIN | POLLHUP | POLLERR) != 0 }
+
+/// What `detach` returns to each side of the fork.
+pub const Detached = enum {
+    /// The starting process: true when the daemon reported ready.
+    Parent(bool),
+    /// The daemon: the descriptor to write the ready byte to (`ready`).
+    Child(i32),
+    /// The fork failed.
+    Failed,
+}
+
+/// Forks the daemon off the process that starts it.  The child becomes a session leader (no controlling terminal,
+/// out of the client's process group); the parent waits for its ready byte, or for the end of the pipe when the
+/// child exits first.  Event-driven: no sleep, no timeout.
+pub fn detach() Detached {
+    comptime if not (target.is_linux() or target.is_macos()) { return Detached.Failed }
+    var fds: [_]i32 = [0i32, 0i32]
+    // SAFETY: `fds` holds two writable ints.
+    if unsafe { pipe(@bit_cast(*mut i32, &mut fds as *mut [2]i32)) } != 0 { return Detached.Failed }
+    // SAFETY: the starting process runs no other thread at this point (`charmc daemon serve` forks first).
+    let pid = unsafe { fork() }
+    if pid < 0 { return Detached.Failed }
+    if pid == 0 {
+        // SAFETY: closing our copy of the read end.
+        let _ = unsafe { close(fds[0]) }
+        new_session()
+        return Detached.Child(fds[1])
+    }
+    // SAFETY: closing our copy of the write end, so the read sees the end when the child exits.
+    let _ = unsafe { close(fds[1]) }
+    var b: [_]u8 = [0u8]
+    let view: []mut u8 = &mut b
+    // SAFETY: `b` holds one writable byte.
+    let n = unsafe { read(fds[0], view.ptr, 1) }
+    // SAFETY: the read end is ours.
+    let _ = unsafe { close(fds[0]) }
+    Detached.Parent(n == 1)
+}
+
+fn new_session() void {
+    comptime if target.is_linux() {
+        let nr: i64 = if target.is_aarch64() { 157 } else { 112 }
+        // SAFETY: setsid takes no arguments.
+        let _ = unsafe { syscall(nr) }
+        return
+    }
+    comptime if target.is_macos() {
+        // SAFETY: as above (SYS_setsid is 147 on macOS).
+        let _ = unsafe { syscall(147) }
+    }
+}
+
+/// The daemon is listening: tells the starting process (`detach`'s parent) and closes the pipe.
+pub fn ready(fd: i32) void {
+    let b: [_]u8 = [b'1']
+    let view: []u8 = &b
+    // SAFETY: `b` holds one readable byte; `fd` is the pipe's write end, closed once here.
+    let _ = unsafe { write(fd, view.ptr, 1) }
+    let _ = unsafe { close(fd) }
+}
+
+/// Points stdin at /dev/null and stdout and stderr at `log` (NUL-terminated; created 0600 and truncated, so each
+/// start begins a new log).
+pub fn redirect_output(log: []u8) bool {
+    comptime if not (target.is_linux() or target.is_macos()) { return false }
+    let wronly_creat_trunc: i32 = if target.is_macos() { 0x1 | 0x200 | 0x400 } else { 0x1 | 0x40 | 0x200 }
+    // SAFETY: `log` is NUL-terminated (the caller's contract).
+    let fd = unsafe { open(log.ptr, wronly_creat_trunc, 0o600) }
+    if fd < 0 { return false }
+    let dev_null: []u8 = "/dev/null\x00"
+    // SAFETY: as above; O_RDONLY is 0.
+    let nfd = unsafe { open(dev_null.ptr, 0) }
+    // SAFETY: plain descriptor operations on descriptors this process owns.
+    unsafe {
+        if nfd >= 0 {
+            let _ = dup2(nfd, 0)
+            let _ = close(nfd)
+        }
+        let _ = dup2(fd, 1)
+        let _ = dup2(fd, 2)
+        let _ = close(fd)
+    }
+    true
+}
