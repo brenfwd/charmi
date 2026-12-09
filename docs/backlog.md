@@ -7,6 +7,12 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
+- **Formatter not idempotent on a last-argument hug** (M, Opus; fmt-tuff): `tests/backlog/fmt_hug_not_idempotent.charmi`:
+  pass 1 explodes the call, pass 2 hugs it (a source-forced break in the struct literal ends the `fits` check of the
+  hug's conditional group, which passes no break to its parents; pass 1 measures the flat literal).  Make both passes
+  choose the same layout (measure a conditional group up to its first possible break in `doc.charmi`), then move the file
+  into `tests/fmt` as a golden.  Tuff's 31 files show it as a second-run diff.
+
 - **A lone `closed()` arm for a cancel signal** (S-M, Opus; std-serve-live, ergonomics): `select { .., c.closed()
   => break }` on a `sync.Cancel` (a channel that is only sealed) is T0807 (`sema/select.charmi` `missing_closed`),
   so it needs a dead `let _ = c.recv() => {}` arm beside it.  Allow a `closed()` arm alone (lower it as a receive

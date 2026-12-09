@@ -661,6 +661,50 @@ fn unified(
     diff.unified(ds.alloc(), old, new, from, to, out)
 }
 
+/// `--fix` rewrites and formats at most this many times per file.
+const FIX_ROUNDS: u32 = 8
+
+/// `--fix`: the formatted text `first` can offer fixes the source did not (a loop in its new layout, the
+/// parens another fix left), so fix and format again until nothing more is rewritten.  On an error
+/// `r` is released.
+fn fix_rounds(
+    ds: &mut Diagnostics,
+    run: &mut Run,
+    ps: &mut plugins.Set,
+    path: []u8,
+    notes: &mut List(u8),
+    first: FormatResult,
+    rewrote: &mut bool,
+) Abort!FormatResult {
+    var r = first
+    var round: u32 = 1
+    while round < FIX_ROUNDS and r.status.is(Status.Ok) {
+        round +%= 1
+        defer var again = List(u8).init(ds.alloc())
+        notes.clear()
+        let oc = match plugins_edits.run(ds.alloc(), ps, path, &r.text, &mut again, notes) {
+            Ok(oc) => oc,
+            Err(e) => {
+                r.deinit()
+                return Err(e)
+            },
+        }
+        if oc.failed { bump(run, 1) }
+        if not oc.rewrote { break }
+        *rewrote = true
+        let next = match fmt.format_source(ds.alloc(), again.as_slice(), path) {
+            Ok(next) => next,
+            Err(e) => {
+                r.deinit()
+                return Err(e)
+            },
+        }
+        r.deinit()
+        r = next
+    }
+    Ok(r)
+}
+
 fn file(
     env: &Env,
     ds: &mut Diagnostics,
@@ -691,14 +735,17 @@ fn file(
         return Ok()
     }
     defer var rewritten = List(u8).init(ds.alloc())
+    // The last round's findings: an earlier round's would describe text the formatter then changed.
+    defer var notes = List(u8).init(ds.alloc())
     var rewrote = false
     // `// fmt: ignore-file` keeps the file from the plugins too.
     if ps.active() and not fmt.has_ignore_directive(ds.alloc(), &data)? {
-        let oc = plugins_edits.run(ds.alloc(), ps, path, &data, &mut rewritten, stderr)?
+        let oc = plugins_edits.run(ds.alloc(), ps, path, &data, &mut rewritten, &mut notes)?
         if oc.failed { bump(run, 1) }
         rewrote = oc.rewrote
     }
     if ps.only {
+        add(stderr, &notes)?
         if rewrote {
             emit_change(
                 env,
@@ -716,6 +763,11 @@ fn file(
     }
     let src = if rewrote { rewritten.as_slice() } else { data.as_slice() }
     var r = fmt.format_source(ds.alloc(), src, path)?
+    if o.fix and ps.active() { r = fix_rounds(ds, run, ps, path, &mut notes, r, &mut rewrote)? }
+    if add(stderr, &notes).is_err() {
+        r.deinit()
+        return Err(Abort.Internal)
+    }
     // A rewrite the formatter undid changes nothing.
     let changed = if rewrote { r.text.as_slice() != data.as_slice() } else { r.changed }
     let res = file_result(env, ds, run, o, path, &data, &r, changed, stdout, stderr)
