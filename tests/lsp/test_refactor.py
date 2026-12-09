@@ -473,6 +473,63 @@ class RefactorTest(unittest.TestCase):
                          "// Points.\n\npub const Point = struct {\n    pub x: i32,\n    pub y: i32,\n}\n")
         self.assertIn("import fresh.Point\n", self.read("src/main.charmi"))
 
+    def write_sections(self):
+        # Two sections of enough code each, and a test block that stays and imports what moved.
+        body = "\n".join(f"    let v{i} = n +% {i}" for i in range(45))
+        self.write("src/big.charmi",
+                   "// Big.\n\nimport util\n\n// -- the reading part --------\n\n"
+                   f"/// Reads.\npub fn read_it(n: i32) i32 {{\n{body}\n    util.helper(v44)\n}}\n\n"
+                   "// -- Writing (wire form) --\n\n"
+                   f"fn write_it(n: i32) i32 {{\n{body}\n    read_it(v44)\n}}\n\n"
+                   "pub fn tiny() i32 { write_it(1) }\n")
+
+    def test_split_proposes_a_batch_by_section(self):
+        self.write_sections()
+        before = self.snapshot()
+        r = self.run_charmc("move", "--split", "src/big.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("src/big.charmi:read_it\tsrc/reading_part.charmi\n", r.stdout)
+        self.assertIn("src/big.charmi:write_it\tsrc/writing.charmi\n", r.stdout)
+        self.assertIn("src/big.charmi:tiny\tsrc/writing.charmi\n", r.stdout)
+        self.assertIn("# Edit", r.stdout)
+        self.assertEqual(self.snapshot(), before)  # a proposal writes nothing
+
+    def test_split_apply_moves_each_section(self):
+        self.write_sections()
+        r = self.run_charmc("move", "--split", "src/big.charmi", "--apply")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("move 3 declarations: ", r.stderr)
+        self.assertIn("the edited modules check as before", r.stderr)
+        self.assertIn("pub fn read_it(n: i32) i32", self.read("src/reading_part.charmi"))
+        writing = self.read("src/writing.charmi")
+        self.assertIn("import reading_part.read_it\n", writing)
+        self.assertIn("pub fn tiny() i32 { write_it(1) }", writing)
+        self.assertNotIn("fn ", self.read("src/big.charmi"))
+
+    def test_split_of_a_file_without_groups_is_refused(self):
+        r = self.run_charmc("move", "--split", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("has no group to split off", r.stderr)
+
+    def test_a_refactor_analysis_serves_generators_from_the_cache(self):
+        # Without the `gen` cache every analysis ran every `[[build.generate]]` generator again (minutes on Tuff).
+        with open(os.path.join(self.tmp, "charmi.toml"), "a", encoding="utf-8") as f:
+            f.write('\n[[build.generate]]\nname = "tables"\nmodule = "tools.tables"\ninputs = ["data/*.csv"]\n')
+        self.write("data/nums.csv", "a,1\n")
+        self.write("src/tools/tables.charmi",
+                   "import std.build.gen\npub fn generate(comptime input: gen.GenInput) void {\n"
+                   "    let _ = input.read(\"data/nums.csv\")\n"
+                   "    gen.write(\"tables.charmi\", \"pub const ANSWER: i32 = 42\\n\")\n}\n")
+        cache = os.path.join(self.tmp, "xdg-cache")
+        env = dict(os.environ, XDG_CACHE_HOME=cache)
+        env.pop("CHARMI_NO_CACHE", None)
+        env.pop("CHARMI_CACHE_ONLY", None)
+        r = subprocess.run([compiler.charmc_binary(), "move", "--dry-run", "util.Point", "src/shapes.charmi"],
+                           cwd=self.tmp, capture_output=True, text=True, timeout=600, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stored = [d for d, _, names in os.walk(cache) if names and os.sep + "gen" in d]
+        self.assertTrue(stored, f"no `gen` cache entry under {cache}")
+
     def test_a_batch_with_a_bad_line_changes_nothing(self):
         self.write("moves.tsv", "util.Point\tsrc/shapes.charmi\nutil.nothing\tsrc/shapes.charmi\nutil.Point\n")
         before = self.snapshot()
