@@ -58,6 +58,9 @@ pub const Options = struct {
     /// Whether cross-origin writes are refused for every route (`cross_origin()` turns it off; a route of its own:
     /// `http.post(..).cross_origin()`).
     pub check_origin: bool,
+    /// Other sites' origins (`https://admin.example.com`, exact, no path) whose pages may send writes: set with
+    /// `trust_origins(..)`.  Go's `CrossOriginProtection.AddTrustedOrigin`.
+    pub trusted_origins: [][]u8,
     // For tests: past this many open connections a connection's `fiber.spawn` is taken as failed (None: never).
     pub(package) spawn_limit: ?usize,
 
@@ -76,6 +79,7 @@ pub const Options = struct {
             host_lists_full: false,
             check_host: true,
             check_origin: true,
+            trusted_origins: &[],
             spawn_limit: None
         }
     }
@@ -110,6 +114,15 @@ pub const Options = struct {
     pub fn any_host(self: Self) Options {
         var o = self
         o.check_host = false
+        o
+    }
+
+    /// These options letting the pages of `origins` (exact origins such as `https://admin.example.com`, ASCII case
+    /// ignored) send writes to every route, as a same-site page does: a front end on another name that calls this
+    /// app with its cookies.  Replaces an earlier list.
+    pub fn trust_origins(self: Self, origins: [][]u8) Options {
+        var o = self
+        o.trusted_origins = origins
         o
     }
 
@@ -203,17 +216,31 @@ pub(package) fn cross_origin_refusal(opts: &Options, head: &Head) ?[]u8 {
         return Some("duplicate Sec-Fetch-Site or Origin header")
     }
     if is_bearer_only(head) { return None }
+    if head.header("origin") is Some(o) {
+        for t in opts.trusted_origins {
+            if ascii.eq_ignore_case(t, o) { return None }
+        }
+    }
     if head.header("sec-fetch-site") is Some(site) {
         if site == "same-origin" or site == "none" { return None }
         return Some("Sec-Fetch-Site says another site's page sent it")
     }
-    let origin = head.header("origin") ?? return None
+    // Without Sec-Fetch-Site and Origin, an older browser's Referer says where the page is.
+    let (origin, from_referer) = match head.header("origin") {
+        Some(o) => (o, false),
+        None => (referer_origin(head.header("referer") ?? return None), true),
+    }
     let (insecure, authority) = if mem.starts_with(u8, origin, "https://") {
         (false, origin.slice(8, origin.len) ?? "")
     } else if mem.starts_with(u8, origin, "http://") {
         (true, origin.slice(7, origin.len) ?? "")
     } else {
         return Some("Origin is not an http(s) origin")  // `null` (sandboxed/file page) or non-HTTP scheme
+    }
+    if from_referer {
+        for t in opts.trusted_origins {
+            if ascii.eq_ignore_case(t, origin) { return None }
+        }
     }
     if insecure {
         let name = host_name(authority)
@@ -222,7 +249,15 @@ pub(package) fn cross_origin_refusal(opts: &Options, head: &Head) ?[]u8 {
         }
     }
     if ascii.eq_ignore_case(authority, head.header("host") ?? "") { return None }
-    Some("Origin does not match Host")
+    Some(if from_referer { "Referer does not match Host" } else { "Origin does not match Host" })
+}
+
+// `scheme://authority` of a Referer URL (its path, query and fragment dropped).
+fn referer_origin(url: []u8) []u8 {
+    let scheme_end = mem.index_of_slice(u8, url, "://") ?? return url
+    var end = scheme_end + 3
+    while end < url.len and url[end] != b'/' and url[end] != b'?' and url[end] != b'#' { end += 1 }
+    url.slice(0, end) ?? url
 }
 
 /// Whether the request's only credential is a bearer token: `Authorization: Bearer ...` and no `Cookie`.
@@ -485,5 +520,32 @@ pub(package) const StreamSlots = struct {
     pub fn deinit(self: Self) void {
         let StreamSlots { open, max } = self
         open.deinit()
+    }
+}
+
+test "cross_origin_refusal: Referer is the fallback, trusted origins pass" {
+    testing.expect_eq(
+        ?[]u8,
+        Some("Referer does not match Host"),
+        refusal_of(
+            "POST /api HTTP/1.1\r\nHost: app.example\r\nReferer: https://evil.example/page?x=1\r\n\r\n",
+        ),
+    )?
+    testing.expect_eq(
+        ?[]u8,
+        None,
+        refusal_of("POST /api HTTP/1.1\r\nHost: app.example\r\nReferer: https://app.example/form\r\n\r\n"),
+    )?
+    let opts = Options.default().trust_origins(&["https://admin.example"])
+    let lim = opts.limits
+    let trusted = "POST /api HTTP/1.1\r\nHost: app.example\r\nOrigin: https://admin.example\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+    match parse.parse_head(trusted, &lim) {
+        parse.Parsed.Done(h) => testing.expect(cross_origin_refusal(&opts, &h) is None)?,
+        _ => testing.expect(false)?,
+    }
+    let other = "POST /api HTTP/1.1\r\nHost: app.example\r\nOrigin: https://other.example\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+    match parse.parse_head(other, &lim) {
+        parse.Parsed.Done(h) => testing.expect(cross_origin_refusal(&opts, &h) is Some(_))?,
+        _ => testing.expect(false)?,
     }
 }

@@ -31,6 +31,31 @@ import std.time.Duration
 import std.time.Instant
 import std.time.SystemTime
 
+/// The form field `SessionCookie.csrf_field` names its token by, and the header that may carry it.
+pub const CSRF_FIELD: []u8 = "csrf_token"
+pub const CSRF_HEADER: []u8 = "x-csrf-token"
+
+// The bytes the token is the HMAC of: a domain tag, then the session cookie's value.
+fn csrf_input(alloc: Allocator, raw: []u8) ?List(u8) {
+    var out = List(u8).init(alloc)
+    if out.extend_from_slice("csrf-v1:").is_err() or out.extend_from_slice(raw).is_err() {
+        out.deinit()
+        return None
+    }
+    Some(out)
+}
+
+// `bytes` (UTF-8 by construction) as a String; None when out of memory.
+fn string_of(bytes: List(u8)) ?String {
+    match String.from_list(bytes) {
+        Ok(s) => Some(s),
+        Err((_, b)) => {
+            b.deinit()
+            None
+        },
+    }
+}
+
 /// Minimum HMAC key length in bytes (256 bits).
 pub const MIN_KEY_LEN: usize = 32
 
@@ -377,6 +402,59 @@ pub const SessionCookie = linear struct {
     pub fn verify(self: &Self, req: &http.Request, now: SystemTime) ?Session {
         let raw = req.cookie(self.name) ?? return None
         self.verify_token(req.allocator(), raw, now)
+    }
+
+    /// The anti-CSRF token of `req`'s session: `base64url(hmac_sha256(key, "csrf-v1:" + the cookie's value))`, so it
+    /// changes with every login and no other session's page can know it.  None without a session cookie.  Most
+    /// apps need none (std.http refuses cross-site writes); a form that must work when the browser sends neither
+    /// `Sec-Fetch-Site` nor `Origin` puts `csrf_field` in it.
+    pub fn csrf_token(self: &Self, req: &http.Request) ?String {
+        self.csrf_token_of(req.allocator(), req.cookie(self.name)?)
+    }
+
+    /// The token of the session cookie value `raw` (what `csrf_token` computes from the request's cookie).
+    pub fn csrf_token_of(self: &Self, alloc: Allocator, raw: []u8) ?String {
+        defer let input = csrf_input(alloc, raw)?
+        let tag = match crypto.hmac(.Sha256, self.key.expose(), input.as_slice()) {
+            Ok(t) => t,
+            Err(_) => return None,
+        }
+        var out = List(u8).init(alloc)
+        let bytes = tag.declassify()
+        if base64.encode(&bytes, &mut out, Alphabet.UrlNoPad).is_err() {
+            out.deinit()
+            return None
+        }
+        string_of(out)
+    }
+
+    /// The hidden form field `<input type="hidden" name="csrf_token" value="...">` for a template; None without
+    /// a session cookie.
+    pub fn csrf_field(self: &Self, req: &http.Request) ?String {
+        defer let tok = self.csrf_token(req)?
+        var out = List(u8).init(req.allocator())
+        let parts = ["<input type=\"hidden\" name=\"", CSRF_FIELD, "\" value=\"", tok.as_bytes(), "\">"]
+        for p in parts {
+            if out.extend_from_slice(p).is_err() {
+                out.deinit()
+                return None
+            }
+        }
+        string_of(out)
+    }
+
+    /// Whether `submitted` (the form's `csrf_token` field, or the `X-CSRF-Token` header) is `req`'s token, compared
+    /// in constant time.
+    pub fn csrf_valid(self: &Self, req: &http.Request, submitted: []u8) bool {
+        let raw = req.cookie(self.name) ?? return false
+        defer let input = csrf_input(req.allocator(), raw) ?? return false
+        defer var sig = List(u8).init(req.allocator())
+        if base64.decode(submitted, &mut sig, Alphabet.UrlNoPad).is_err() { return false }
+        let expected = match crypto.hmac(.Sha256, self.key.expose(), input.as_slice()) {
+            Ok(t) => t,
+            Err(_) => return false,
+        }
+        expected.verify(sig.as_slice()).is_ok()
     }
 
     /// Verifies a raw signed cookie value at wall time `now` (signature, expiry, revocation).
