@@ -3,12 +3,12 @@
 // exits 1 when edits are pending.  Never refuses a dirty tree.
 
 import backend.llvm as backend
+import code.txn
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import lsp.fixcmd
 import lsp.movedecl
 import lsp.rename
-import code.txn
 import std.collections.List
 import std.env.Env
 
@@ -16,7 +16,12 @@ fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 
 /// Whether `verb` is a write verb.
 pub fn is_write(verb: []u8) bool {
-    verb == "fix" or verb == "imports" or verb == "rename" or verb == "move" or verb == "apply" or verb == "undo"
+    verb == "fix" or
+        verb == "imports" or
+        verb == "rename" or
+        verb == "move" or
+        verb == "apply" or
+        verb == "undo"
 }
 
 fn has(argv: [][]u8, flag: []u8) bool {
@@ -46,7 +51,10 @@ pub fn run(
         },
         "rename" => {
             if has(argv, "--map") {
-                add(stderr, "error: `--map` was removed: `charmi code apply -` takes `rename TARGET NEW` lines\n")?
+                add(
+                    stderr,
+                    "error: `--map` was removed: `charmi code apply -` takes `rename TARGET NEW` lines\n",
+                )?
                 return Ok(2)
             }
             rename.main(env, argv, ds, stdout, stderr)
@@ -67,6 +75,70 @@ const Run = struct {
     end: usize,
 }
 
+// All of standard input into `data`.
+fn read_stdin(env: &Env, data: &mut List(u8)) Abort!void {
+    var inp = env.stdin()
+    var buf: [65536]u8 = [0u8] ** 65536
+    loop {
+        match inp.read(&mut buf) {
+            Ok(n) => {
+                if n == 0 { break }
+                let part: []u8 = &buf
+                add(data, part.slice(0, n) ?? "")?
+            },
+            Err(_) => break,
+        }
+    }
+    Ok()
+}
+
+// The lines of `data` that are not blank or comments, trimmed.
+fn command_lines(data: []u8, lines: &mut List([]u8)) Abort!void {
+    var at: usize = 0
+    while txn.next_line(data, &mut at) is Some(line) {
+        let t = trimmed(line)
+        if t.len > 0 and t[0] != b'#' { lines.push(t)? }
+    }
+    Ok()
+}
+
+// The runs of consecutive lines of one verb; false (a message in `stderr`) for a line of another verb.
+fn split_runs(lines: [][]u8, runs: &mut List(Run), stderr: &mut List(u8)) Abort!bool {
+    for (i, line) in lines.enumerate() {
+        let v = word(line, 0)
+        if v != "rename" and v != "move" {
+            add(stderr, "error: apply: unknown verb in `")?
+            add(stderr, line)?
+            add(stderr, "` (rename TARGET NEW | move DECL DEST)\n")?
+            return Ok(false)
+        }
+        if runs.len() > 0 and runs.get_mut(runs.len() -% 1) is Some(r) and r.verb == v {
+            r.end = i +% 1
+        } else {
+            runs.push(Run { verb: v, start: i, end: i +% 1 })?
+        }
+    }
+    Ok(true)
+}
+
+// The `TARGET\tNEW` (or `DECL\tDEST`) table of one run's `lines` into the file `table`; false when it cannot be written.
+fn write_table(env: &Env, lines: [][]u8, table: []u8, stderr: &mut List(u8)) Abort!bool {
+    defer var tsv = List(u8).init(stderr.alloc)
+    for line in lines {
+        add(&mut tsv, word(line, 1))?
+        add(&mut tsv, "\t")?
+        add(&mut tsv, word(line, 2))?
+        add(&mut tsv, "\n")?
+    }
+    if env.fs().write_file(table, tsv.as_slice()).is_err() {
+        add(stderr, "error: cannot write `")?
+        add(stderr, table)?
+        add(stderr, "`\n")?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
 // `charmi code apply - [flags]`: stdin's lines are `rename TARGET NEW` or `move DECL DEST`; consecutive lines of
 // one verb are planned together (one analysis per package) and committed as one transaction, the runs in order;
 // the first run that fails stops the rest.
@@ -83,39 +155,11 @@ fn apply(
         return Ok(2)
     }
     defer var data = List(u8).init(alloc)
-    var inp = env.stdin()
-    var buf: [65536]u8 = [0u8] ** 65536
-    loop {
-        match inp.read(&mut buf) {
-            Ok(n) => {
-                if n == 0 { break }
-                let part: []u8 = &buf
-                add(&mut data, part.slice(0, n) ?? "")?
-            },
-            Err(_) => break,
-        }
-    }
+    read_stdin(env, &mut data)?
     defer var lines = List([]u8).init(alloc)
-    var at: usize = 0
-    while txn.next_line(data.as_slice(), &mut at) is Some(line) {
-        let t = trimmed(line)
-        if t.len > 0 and t[0] != b'#' { lines.push(t)? }
-    }
+    command_lines(data.as_slice(), &mut lines)?
     defer var runs = List(Run).init(alloc)
-    for (i, line) in lines.as_slice().enumerate() {
-        let v = word(line, 0)
-        if v != "rename" and v != "move" {
-            add(stderr, "error: apply: unknown verb in `")?
-            add(stderr, line)?
-            add(stderr, "` (rename TARGET NEW | move DECL DEST)\n")?
-            return Ok(2)
-        }
-        if runs.len() > 0 and runs.get_mut(runs.len() -% 1) is Some(r) and r.verb == v {
-            r.end = i +% 1
-        } else {
-            runs.push(Run { verb: v, start: i, end: i +% 1 })?
-        }
-    }
+    if not split_runs(lines.as_slice(), &mut runs, stderr)? { return Ok(2) }
     defer var root = List(u8).init(alloc)
     txn.root_of(env, &mut root)?
     let _ = env.fs().create_dir_all(root.as_slice())
@@ -124,17 +168,12 @@ fn apply(
     add(&mut table, "/apply.tsv")?
     var status: u8 = 0
     for r in runs.as_slice() {
-        defer var tsv = List(u8).init(alloc)
-        for line in lines.as_slice().slice(r.start, r.end) ?? &[] {
-            add(&mut tsv, word(line, 1))?
-            add(&mut tsv, "\t")?
-            add(&mut tsv, word(line, 2))?
-            add(&mut tsv, "\n")?
-        }
-        if env.fs().write_file(table.as_slice(), tsv.as_slice()).is_err() {
-            add(stderr, "error: cannot write `")?
-            add(stderr, table.as_slice())?
-            add(stderr, "`\n")?
+        if not write_table(
+            env,
+            lines.as_slice().slice(r.start, r.end) ?? &[],
+            table.as_slice(),
+            stderr,
+        )? {
             return Ok(2)
         }
         defer var args = List([]u8).init(alloc)
@@ -160,7 +199,9 @@ fn trimmed(line: []u8) []u8 {
     var a: usize = 0
     var e = line.len
     while a < e and (line[a] == b' ' or line[a] == b'\t' or line[a] == b'\r') { a +%= 1 }
-    while e > a and (line[e -% 1] == b' ' or line[e -% 1] == b'\t' or line[e -% 1] == b'\r') { e -%= 1 }
+    while e > a and (line[e -% 1] == b' ' or line[e -% 1] == b'\t' or line[e -% 1] == b'\r') {
+        e -%= 1
+    }
     line.slice(a, e) ?? ""
 }
 
