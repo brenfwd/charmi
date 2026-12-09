@@ -2,7 +2,7 @@
 `@satisfies(I)` but lacks members gets "Add the missing members of `I`": each missing
 method with the signature as the interface declares it and a placeholder body (the zero of
 its return type, `loop {}` where it has none), each missing constant with a zero.  The
-placeholders mean the action is never `isPreferred` and `charmc fix` leaves it.  Like every
+placeholders mean the action is never `isPreferred` and `charmi code fix` leaves it.  Like every
 action, the edited document is re-checked."""
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ class InterfaceStubTest(unittest.TestCase):
             path = os.path.join(d, "iface.charmi")
             with open(path, "w") as f:
                 f.write(PROGRAM)
-            r = subprocess.run([compiler.charmc_binary(), "fix", "--dry-run", path], capture_output=True, text=True,
+            r = subprocess.run([compiler.charmc_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("+    fn write", r.stdout)

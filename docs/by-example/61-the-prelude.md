@@ -46,7 +46,7 @@ demo
 - The prelude comes last: a declaration of the file (`const List = ...`), an `import` or an `import a.b.*` of the
   same name shadows it, with no warning, so existing code keeps its meaning.
 - A file that never spells a prelude name loads nothing for it, and the program pays nothing for one it names.
-- Any other std name still needs its import; the error says which, and `charmi fix --imports` adds every import
+- Any other std name still needs its import; the error says which, and `charmi code fix --imports` adds every import
   that has one answer:
 
 ```text

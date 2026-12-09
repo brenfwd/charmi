@@ -18,7 +18,6 @@ DIFF_LINES = 120
 EXAMPLE = '''  ./x py -c <<'EOF'
   sub("charmc/src/sema/calls.charmi", "check_args(ck, call)", "check_args(ck, call, site)")
   insert_after_decl("charmc/src/sema/calls.charmi", "check_args", NEW_HELPER_TEXT)
-  rename("charmc/src/sema/types.charmi", 2114, "is_integer", "is_int")
   EOF'''
 
 

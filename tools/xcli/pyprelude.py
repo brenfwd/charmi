@@ -24,7 +24,6 @@ from xcli.edit import EditError
 ROOT = os.path.realpath(_ROOT)
 IDENT = re.compile(r"[A-Za-z_]\w*")
 SH_SECONDS = 600
-PARTIAL_RESULT = "partial result"
 API: list[tuple[str, str, object]] = []  # (signature, one line, function) in the order of the --help listing
 
 
@@ -391,45 +390,6 @@ def path_of_uri(uri: str) -> str:
     return os.path.realpath(urllib.parse.unquote(uri.removeprefix("file://")))
 
 
-def apply_workspace_edit(workspace_edit: dict) -> None:
-    """Stage a WorkspaceEdit: every file's new text is computed first, so a bad edit stages nothing."""
-    per_uri = {u: list(e) for u, e in (workspace_edit.get("changes") or {}).items()}
-    for change in workspace_edit.get("documentChanges") or []:
-        per_uri.setdefault(change["textDocument"]["uri"], []).extend(change["edits"])
-    new_texts = {}
-    for uri, edits in per_uri.items():
-        path = path_of_uri(uri)
-        try:
-            new_texts[path] = lspq.apply_text_edits(staged_text(path), edits)
-        except ValueError as e:
-            raise EditError(f"{display(path)}: {e}")
-    for path, text in new_texts.items():
-        stage(path, text)
-
-
-@api("fix(p, line, title=None)", "apply the quick fix on a line whose title contains `title` (the only one if None)")
-def fix(p: str, line: int, title: str | None = None) -> str:
-    server, path = synced(p)
-    try:
-        published = server.diagnostics([path])[path]
-        text = lines(p)[line - 1]
-        span = {"start": {"line": line - 1, "character": 0}, "end": {"line": line - 1, "character": len(text.encode("utf-16-le")) // 2}}
-        here = [d for d in published if d["range"]["start"]["line"] == line - 1]
-        actions = server.request("textDocument/codeAction", {"textDocument": {"uri": "file://" + path}, "range": span,
-                                                              "context": {"diagnostics": here}}, raise_errors=True)
-    except (lspq.ServerError, lspq.NoAnswer) as e:
-        raise EditError(f"language server: {e}")
-    fixes = [a for a in actions or [] if a.get("edit") and a.get("kind", "quickfix").startswith("quickfix")]
-    if title is not None:
-        fixes = [a for a in fixes if title.lower() in a["title"].lower()]
-    if len(fixes) != 1:
-        titles = [a["title"] for a in actions or []]
-        raise EditError(f"{p}:{line}: {len(fixes)} quick fixes match" + (f" (offered: {'; '.join(titles)})" if titles else
-                                                                         " (the server offers none here)"))
-    apply_workspace_edit(fixes[0]["edit"])
-    return fixes[0]["title"]
-
-
 FMT_HANG_SECONDS = 120  # stops a hung formatter only
 
 
@@ -463,35 +423,6 @@ def fmt(*paths: str) -> None:
         result = formatted(compiler, text, p)
         if result != text:
             stage(path, result)
-
-
-@api("rename(p, line, old, new) -> {path: n}", "rename the symbol `old` on that line in every file that references it")
-def rename(p: str, line: int, old: str, new: str) -> dict[str, int]:
-    if not IDENT.fullmatch(new):
-        raise EditError(f"rename: `{new}` is not an identifier")
-    # prepareRename refuses what the server cannot rename (macro tokens, extern, another module's name)
-    if not ask(p, "textDocument/prepareRename", line, old):
-        raise EditError(f"{p}:{line}: `{old}` cannot be renamed here")
-    result = ask(p, "textDocument/references", line, old, {"context": {"includeDeclaration": True}})
-    partial = [m for m in SESSION.request_logs if PARTIAL_RESULT in m]
-    if partial:
-        raise EditError(f"rename `{old}` refused, the references are incomplete ({partial[0]})")
-    if not result:
-        raise EditError(f"{p}:{line}: no references to `{old}` found")
-    per_file: dict[str, list[dict]] = {}
-    for loc in result:
-        target = path_of_uri(loc["uri"])
-        text = staged_text(target)
-        span = loc["range"]
-        starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
-        begin, end = (lspq.text_offset(text, span[side], starts) for side in ("start", "end"))
-        if text[begin:end] != old:
-            raise EditError(f"rename `{old}` refused: {display(target)}:{span['start']['line'] + 1} holds "
-                            f"`{text[begin:end]}` there, a macro-generated name")
-        if not any(e["range"] == span for e in per_file.get(target, [])):  # a server may list a reference twice
-            per_file.setdefault(target, []).append({"range": span, "newText": new})
-    apply_workspace_edit({"changes": {"file://" + urllib.parse.quote(t): edits for t, edits in per_file.items()}})
-    return {display(t): len(edits) for t, edits in per_file.items()}
 
 
 # --- run and output ----------------------------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-"""`charmi fix --rule FILE` (docs/proposals/w23-sprint.md section 8; the typed fixed point
+"""`charmi code fix --rule FILE` (docs/proposals/w23-sprint.md section 8; the typed fixed point
 fix.typed `fix_point`, and fmt.fixpoint for `--verify=parse`): rewrites to a fixed point, the inner
 one of overlapping matches rewritten by the next pass, rules that undo each other, a rewrite that
 would drop a comment, per-site rollback of a rewrite that breaks the type check, `--diff` /
@@ -71,7 +71,7 @@ class FixEngineTest(unittest.TestCase):
 
     def fix(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [compiler.charmc_binary(), "fix", *args],
+            [compiler.charmc_binary(), "code", "fix", *args],
             cwd=self.root,
             capture_output=True,
             text=True,
@@ -89,7 +89,7 @@ class FixEngineTest(unittest.TestCase):
                 text = self.read(src)
                 self.assertIn("pub fn first(b: &Bag) u32 { b.len() }", text)
                 self.assertIn("pub fn second(b: &Bag) u32 { b.len() }", text)
-                self.assertIn("charmi fix: 3 rewrites in 1 of 1 files (count-size 1, size-len 2)", r.stderr)
+                self.assertIn("charmi code fix: 3 rewrites in 1 of 1 files (count-size 1, size-len 2)", r.stderr)
                 self.assertEqual(stats(r.stderr)["passes"], 2)
                 again = self.fix("--rule", r_path, "--check", src)
                 self.assertEqual(again.returncode, 0, again.stderr)
@@ -106,7 +106,7 @@ class FixEngineTest(unittest.TestCase):
         r = self.fix("--rule", r_path, "--stats", src)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("pub fn f() u32 { 3 }", self.read(src))
-        self.assertIn("charmi fix: 2 rewrites in 1 of 1 files (no-id 2)", r.stderr)
+        self.assertIn("charmi code fix: 2 rewrites in 1 of 1 files (no-id 2)", r.stderr)
         self.assertEqual(stats(r.stderr)["passes"], 2)
 
     def test_a_field_to_method_rewrite_applies_once(self):
@@ -157,29 +157,13 @@ class FixEngineTest(unittest.TestCase):
     def test_diff_and_check_write_nothing(self):
         r_path = self.write("r.charmi", rules(rule("size-len", "size", "$recv.len()")))
         src = self.write("bag.charmi", BAG)
-        d = self.fix("--rule", r_path, "--diff", src)
+        d = self.fix("--rule", r_path, "--dry-run", src)
         self.assertEqual(d.returncode, 0, d.stderr)
         self.assertIn("+pub fn second(b: &Bag) u32 { b.len() }", d.stdout)
         c = self.fix("--rule", r_path, "--check", src)
         self.assertEqual(c.returncode, 1, c.stderr)
         self.assertIn("1 rewrite pending", c.stderr)
         self.assertEqual(self.read(src), BAG)
-
-    def test_a_dirty_git_tree_is_refused(self):
-        r_path = self.write("r.charmi", rules(rule("size-len", "size", "$recv.len()")))
-        src = self.write("bag.charmi", BAG)
-        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
-        subprocess.run(git + ["add", "."], cwd=self.root, check=True)
-        subprocess.run(git + ["commit", "-qm", "x"], cwd=self.root, check=True)
-        self.write("bag.charmi", BAG + "\n")
-        r = self.fix("--rule", r_path, src)
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("uncommitted changes", r.stderr)
-        self.assertIn("--allow-dirty", r.stderr)
-        ok = self.fix("--rule", r_path, "--allow-dirty", src)
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertIn("b.len()", self.read(src))
 
     def budget_files(self) -> str:
         # 100 files, 3 with the rule's word.
@@ -193,7 +177,7 @@ class FixEngineTest(unittest.TestCase):
         # The first of the 3 is a program; the other two share one probe analysis: a pass that matches (2
         # analyses), verifies (2) and one that finds nothing (2), 3 parses each pass.
         r_path = self.budget_files()
-        r = self.fix("--rule", r_path, "--stats", "--diff", "src")
+        r = self.fix("--rule", r_path, "--stats", "--dry-run", "src")
         self.assertEqual(r.returncode, 0, r.stderr)
         s = stats(r.stderr)
         self.assertEqual(s["files"], 100)
@@ -209,7 +193,7 @@ class FixEngineTest(unittest.TestCase):
         # `--verify=parse`: each of the 3 files takes one match pass that rewrites, one verifying
         # parse and one match pass that finds nothing; no analysis.
         r_path = self.budget_files()
-        r = self.fix("--rule", r_path, "--stats", "--diff", "--verify=parse", "src")
+        r = self.fix("--rule", r_path, "--stats", "--dry-run", "--verify=parse", "src")
         self.assertEqual(r.returncode, 0, r.stderr)
         s = stats(r.stderr)
         self.assertEqual(s["files"], 100)

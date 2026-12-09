@@ -1,4 +1,4 @@
-"""Before/after pairs through `charmc fix`: a linear struct holding a
+"""Before/after pairs through `charmi code fix`: a linear struct holding a
 `Map` of linear values gets its `deinit` generated (drained) and its `defer` added in one fix, a
 value live at an early `?` return, at a `break` and in a loop body gets `defer`; the fixed file
 then passes `charmc check`."""
@@ -80,7 +80,7 @@ class FixPairsTest(unittest.TestCase):
         self.dir.cleanup()
 
     def test_dry_run_diff_shows_each_pair(self):
-        r = run("fix", "--dry-run", self.path)
+        r = run("code", "fix", "--dry-run", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("+    defer c.close()", r.stdout)
         self.assertEqual(r.stdout.count("defer c.close()"), 2, r.stdout)
@@ -89,7 +89,7 @@ class FixPairsTest(unittest.TestCase):
             self.assertEqual(f.read(), BEFORE)
 
     def test_fixed_file_checks_clean_for_the_applied_fixes(self):
-        r = run("fix", self.path)
+        r = run("code", "fix", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(self.path) as f:
             after = f.read()

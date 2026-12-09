@@ -31,7 +31,7 @@ The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
 3. **Diagnostics are part of the feature.** Each new error says what is wrong in the user's terms (types as written:
    `f64 in m/s`), points at the right span, and has a `help` with the fix. Tests assert the message text of the
    main errors (`tests/reject/`).  A lint or fmt rule (built-in or a plugin's) ships an automatic fix (a
-   replacement the editor and `charmc fmt --fix` apply) unless a fix makes no sense (a name, a doc comment, a
+   replacement the editor and `charmi code fix` apply) unless a fix makes no sense (a name, a doc comment, a
    function-length limit); then its `help` says exactly what to do (docs/tooling.md "Writing rules").  A style a
    feature wants is a lint, never docs only: charmc's built-in rules (`charmc/src/fmt/builtin.charmi`, clippy's
    groups: `correctness`, `style`, `complexity` on by default, `pedantic`, `restriction` opt-in; `charmc fmt

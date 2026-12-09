@@ -1,6 +1,6 @@
-"""The language-server client behind `./x py`'s helpers (hover, defn, refs, diagnostics, fix, rename): one session per
+"""The language-server client behind `./x py`'s helpers (hover, defn, refs, diagnostics): one session per
 package, fed the staged text.  The verbs `./x hover|def|sig|check` forward to `charmi code` (tools/xcli/code.py); this
-client goes when `charmi code` takes staged overlays and applies edits (docs/design/agent-lsp-cli.md, step 2).
+client goes when `charmi code` takes staged overlays (docs/design/agent-lsp-cli.md).  Edits are `charmi code fix|rename|move`.
 Standard library only (run with `python3 -I`)."""
 
 from __future__ import annotations
@@ -169,38 +169,6 @@ def package_root(path: str, top: str) -> str:
     return top
 
 
-def utf16_index(line: str, column: int) -> int:
-    """The index into `line` of the 0-based UTF-16 `column` (the inverse of `utf16_col`; clamped to the line's end)."""
-    units = 0
-    for index, char in enumerate(line):
-        if units >= column:
-            return index
-        units += 2 if ord(char) > 0xFFFF else 1
-    return len(line)
-
-
-def text_offset(text: str, position: dict, starts: list[int]) -> int:
-    """The index into `text` of a protocol position (0-based line, UTF-16 character); `starts` are the indices where
-    its lines start."""
-    line = position["line"]
-    if line >= len(starts):
-        return len(text)
-    end = starts[line + 1] - 1 if line + 1 < len(starts) else len(text)
-    return starts[line] + utf16_index(text[starts[line]:end].removesuffix("\r"), position["character"])
-
-
-def apply_text_edits(text: str, edits: list[dict]) -> str:
-    """`text` with LSP TextEdits applied (positions in UTF-16 units, all relative to the original text)."""
-    starts = [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
-    spans = sorted(((text_offset(text, e["range"]["start"], starts), text_offset(text, e["range"]["end"], starts),
-                     e["newText"]) for e in edits), key=lambda s: s[:2])  # stable: same-position inserts keep their order
-    out, last = [], 0
-    for begin, end, new in spans:
-        if end < begin or begin < last:
-            raise ValueError("overlapping text edits")
-        out += [text[last:begin], new]
-        last = end
-    return "".join(out) + text[last:]
 def hover_text(result, top: str = "") -> list[str]:
     """A hover result as plain lines: the code, then the notes, without Markdown fences and rules; paths under
     `top` are printed relative to it."""
