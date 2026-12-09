@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -101,6 +102,31 @@ class CacheEntryTest(unittest.TestCase):
         cache_entry.publish(stage, self.entry)
         self.assertFalse(os.path.exists(stage))
         self.assertTrue(os.path.isfile(os.path.join(self.entry, "marker")))
+
+    def test_replacing_a_complete_entry_never_makes_the_name_absent(self) -> None:
+        """A rebuild with `replace` (the LLVM-libc builders) swaps the entry in one step: at every rename and
+        removal it makes, the old entry is still there for a reader."""
+        fake_build(self.entry)
+        stage = cache_entry.stage_dir(self.entry)
+        with open(os.path.join(stage, cache_entry.COMPLETE), "w", encoding="utf-8") as f:
+            f.write("new\n")
+        seen: list[bool] = []
+        real_rename, real_rmtree = os.rename, shutil.rmtree
+
+        def rename(a: str, b: str, *args: object, **kw: object) -> None:
+            seen.append(os.path.isdir(self.entry))
+            real_rename(a, b, *args, **kw)
+
+        def rmtree(path: str, *args: object, **kw: object) -> None:
+            seen.append(os.path.isdir(self.entry))
+            real_rmtree(path, *args, **kw)
+
+        with mock.patch.object(os, "rename", rename), mock.patch.object(shutil, "rmtree", rmtree):
+            cache_entry.publish(stage, self.entry, replace=True)
+        self.assertTrue(all(seen), seen)
+        with open(os.path.join(self.entry, cache_entry.COMPLETE), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new\n")
+        self.assertEqual(sorted(n for n in os.listdir(self.cache) if not n.endswith(".lock")), [os.path.basename(self.entry)])
 
     def test_publish_replaces_an_incomplete_leftover(self) -> None:
         os.makedirs(os.path.join(self.entry, "lib"))

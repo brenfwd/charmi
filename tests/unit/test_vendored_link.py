@@ -9,6 +9,7 @@ A missing LLVM-libc or vendored archive is charmc's F0202 naming the build comma
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import shutil
@@ -124,6 +125,42 @@ class VendoredLinkTests(unittest.TestCase):
             out = self.build_in_cache(cache)
             self.assertIn("error[F0202]: no LLVM-libc for `x86_64-unknown-linux-llvm`", out)
             self.assertIn("uv run python tools/llvm_libc_build.py", out)
+
+    def blocked_on(self, lock_path: str) -> bool:
+        """Whether some process waits for the flock on `lock_path` (a `->` line of /proc/locks for its inode)."""
+        inode = os.stat(lock_path).st_ino
+        with open("/proc/locks", encoding="utf-8") as f:
+            return any("->" in line and f":{inode} " in line for line in f)
+
+    def test_a_reader_waits_for_an_entry_a_builder_is_publishing(self):
+        libc = real_libc("x86_64")
+        if libc is None:
+            self.skipTest("no LLVM-libc for x86_64")
+        root = os.path.dirname(libc)
+        late = [n for n in os.listdir(root) if n.startswith("blake2-") and "-x86_64-" in n
+                and os.path.isfile(os.path.join(root, n, "COMPLETE"))]
+        if not late:
+            self.skipTest("no blake2 entry for x86_64")
+        with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
+            for name in os.listdir(root):
+                if "-x86_64-" in name and not name.endswith(".lock") and name not in late:
+                    os.symlink(os.path.join(root, name), os.path.join(cache, name))
+            lock_path = os.path.join(cache, late[0] + ".lock")
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX)  # the builder is publishing
+            with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as tmp:
+                cmd = compiler.command() + ["build", PROGRAM, "--stdlib", os.path.join(ROOT, "std"), "-o",
+                                            os.path.join(tmp, "x")]
+                env = dict(os.environ, CHARMI_LLVM_LIBC_CACHE=cache)
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, cwd=ROOT, env=env)
+                while proc.poll() is None and not self.blocked_on(lock_path):
+                    pass  # the file barrier: charmc missed the entry and now waits on the builder's lock
+                for name in late:
+                    os.symlink(os.path.join(root, name), os.path.join(cache, name))
+                os.close(fd)  # published; the lock goes
+                out = proc.communicate(timeout=TIMEOUT)[0]
+            self.assertNotIn("no vendored", out)
 
     def test_a_missing_archive_names_the_arch_and_builder(self):
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
