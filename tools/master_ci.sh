@@ -655,9 +655,10 @@ elif [ "$TIER" = fast ]; then
     line=$($VERDICT judge "$sha" --record $(fast_run "$fast_base"))
     for f in "$O/$sha".fast-*.log; do sed -n '/^ci.sh stage/,/^$/p' "$f"; done > "$O/$sha.main.log" 2>/dev/null
 else
-    # The vendored libraries first (ci.sh does it too; here once, before its two concurrent runs).
+    # The vendored libraries first (ci.sh does it too; here once, before its two concurrent runs).  aarch64-linux
+    # (LLVM-libc cross build + C libs, cached per deps version) lets test_cross run the aarch64 std tests under qemu-user.
     # shellcheck disable=SC2086
-    for vt in host wasm32-wasi; do
+    for vt in host wasm32-wasi aarch64-linux; do
         nice -n 10 $SCOPE timeout 7200 uv run --group libcbuild python tools/vendored.py --targets "$vt" >> "$O/$sha.vendored.log" 2>&1 || true
     done
     # The heavy stages.  The tree passed preflight at its gate or fast-lane landing, so ci.sh skips it

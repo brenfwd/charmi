@@ -81,18 +81,19 @@ def cache_root(override: str = "") -> str:
 class Lib:
     """The `c-sources` entry ``name`` of third_party/deps.toml."""
 
-    def __init__(self, name: str, pin: dict) -> None:
+    def __init__(self, name: str, pin: dict, arch: str = "") -> None:
         if pin.get("build") != BUILD_KIND:
             die(f"[{name}] is not `build = \"{BUILD_KIND}\"`")
         self.name = name
         self.pin = pin
         self.version: str = pin["version"]
         self.lib: str = pin.get("lib", name)
-        self.sources: list[str] = list(pin.get("sources", []))
+        self.arch = arch
+        self.sources: list[str] = list(pin.get("sources", [])) + list(pin.get(arch + "_sources", []))
         self.local_sources: list[str] = list(pin.get("local_sources", []))
         self.include: list[str] = list(pin.get("include", ["."]))
         self.headers: list[str] = list(pin.get("headers", []))
-        self.defines: list[str] = list(pin.get("defines", []))
+        self.defines: list[str] = list(pin.get("defines", [])) + list(pin.get(arch + "_defines", []))
         self.cflags: list[str] = list(pin.get("cflags", []))
         self.prelude: str = pin.get("prelude", "")
         self.targets: list[str] = list(pin.get("targets", OS_TARGETS))
@@ -104,6 +105,10 @@ class Lib:
         for t in self.targets:
             if t not in OS_TARGETS:
                 die(f"[{name}] unknown target `{t}` (one of {', '.join(OS_TARGETS)})")
+
+    def at(self, target: str) -> "Lib":
+        """This entry for ``target``: the `<arch>_sources` and `<arch>_defines` of its architecture added."""
+        return Lib(self.name, self.pin, target if target in ob.TRIPLE else "")
 
     def flags(self, relative: bool = False) -> list[str]:
         """The compile options, in order (a recipe input); ``relative`` keeps the prelude's repo-relative path, so
@@ -155,6 +160,7 @@ def patches_text(lib: Lib) -> str:
 
 
 def recipe_hash(lib: Lib, target: str, libc_recipe: str, clang_version: str) -> str:
+    lib = lib.at(target)
     text = lib.version + "\n" + lib.pin["sha256"] + "\n" + target + "\n" + "\n".join(lib.flags()) + "\n"
     text += " ".join(size_words(target)) + "\n" + sources_text(lib)
     text += clang_version + "\nlibc " + libc_recipe + "\n" + patches_text(lib)
@@ -165,6 +171,7 @@ def inputs_digest(lib: Lib, target: str) -> str:
     """What deps.toml (and the files it names) decides of ``target``'s entry, without the compiler and the libc:
     the part charmc can check (``recipes.charmi``).  A host entry's size flags follow the builder's OS, so they
     are left out.  Nothing in it depends on the checkout's path."""
+    lib = lib.at(target)
     text = lib.version + "\n" + lib.pin["sha256"] + "\n" + target + "\n" + "\n".join(lib.flags(relative=True)) + "\n"
     text += ("" if target == HOST else " ".join(size_words(target)) + "\n") + sources_text(lib) + patches_text(lib)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
@@ -283,6 +290,7 @@ def build(name: str, target: str, cache: str, libc_dir: str) -> str:
 
 
 def build_locked(lib: Lib, target: str, libc_dir: str, clang: str, lrecipe: str, rhash: str, final: str) -> str:
+    lib = lib.at(target)
     src = deps.patched(lib.name, deps.manifest())
     build_dir = final + ".build"
     shutil.rmtree(build_dir, ignore_errors=True)

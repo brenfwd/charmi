@@ -4,6 +4,7 @@ functions are taken out of the script and run alone, with fakes for git, the que
 
 import contextlib
 import os
+import select
 import re
 import shutil
 import subprocess
@@ -177,14 +178,19 @@ class StepRunTest(TmpCase):
     its Nth look) and a stubbed systemctl: a stop kills the runner and its children, whatever the step is building."""
 
     def alive(self, path):
+        """Whether the pid in `path` is still running once a pending SIGTERM had its chance: step_run waits for the
+        runner only, so a killed grandchild may not have been scheduled to exit yet under load (master-ci).  A pidfd
+        becomes readable when the process exits (a zombie included); the timeout only stops a hung test."""
         with open(path, encoding="utf-8") as f:
             pid = int(f.read())
         try:
-            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-                # the state follows the last ")" (the name may hold one); an orphan nobody reaped stays Z (dead)
-                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
-        except FileNotFoundError:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
             return False
+        try:
+            return not select.select([fd], [], [], 30)[0]
+        finally:
+            os.close(fd)
 
     def test_a_stop_ends_a_step_in_progress_and_kills_its_process_group(self):
         script = (f'O="{self.verdicts}"\nBISECT_UNIT=u\nsha=aaaa\nc=""\nbisect_note=""\n'

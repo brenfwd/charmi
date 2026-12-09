@@ -8,6 +8,7 @@ server (no network access).
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -785,8 +786,8 @@ class FetchTest(CharmiTest):
         self.assertNotEqual(r_gen.returncode, 0)
         self.assertIn("error[K0203]:", r_gen.stderr)
 
-    def test_sweeps_stale_temp_files_on_fetch(self) -> None:
-        payload = b"sweep-ok\n"
+    def test_sweeps_stale_temp_files_by_flock_and_age(self) -> None:
+        payload = b"sweep-flock-ok\n"
         url, sha = self.serve("sweep.txt", payload)
         app = os.path.join(self.work, "app")
         self.write(
@@ -800,27 +801,36 @@ class FetchTest(CharmiTest):
         )
         fdir = self.fetch_cache_dir()
         os.makedirs(fdir, exist_ok=True)
-        # Obtain a guaranteed-dead PID by spawning and waiting a short-lived process.
         dead = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL)
         dead_pid = dead.pid
         dead.wait()
-        live_pid = os.getpid()
-        other_sha = "b" * 64
-        stale_dead = os.path.join(fdir, f".{other_sha}.tmp.{dead_pid}")
-        stale_old = os.path.join(fdir, f".{'c' * 64}.tmp.{live_pid}")
-        fresh_live = os.path.join(fdir, f".{'d' * 64}.tmp.{live_pid}")
+        held_old_dead = os.path.join(fdir, f".{'b' * 64}.tmp.{dead_pid}")
+        fresh_dead = os.path.join(fdir, f".{'c' * 64}.tmp.{dead_pid}")
+        old_unlocked = os.path.join(fdir, f".{'d' * 64}.tmp.{os.getpid()}")
         unrelated = os.path.join(fdir, ".keep_unrelated")
-        for p in (stale_dead, stale_old, fresh_live, unrelated):
+        for p in (held_old_dead, fresh_dead, old_unlocked, unrelated):
             with open(p, "wb") as f:
                 f.write(b"partial")
-        old_time = time.time() - 3700
-        os.utime(stale_old, (old_time, old_time))
+        old_time = time.time() - 1200
+        os.utime(held_old_dead, (old_time, old_time))
+        os.utime(old_unlocked, (old_time, old_time))
+        os.utime(unrelated, (old_time, old_time))
 
-        r = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertFalse(os.path.exists(stale_dead))
-        self.assertFalse(os.path.exists(stale_old))
-        self.assertTrue(os.path.exists(fresh_live))
+        lock_f = open(held_old_dead, "rb")
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r = self.charmi("build", "--allow-host", "127.0.0.1", cwd=app)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        finally:
+            lock_f.close()
+
+        # Held lock prevents deletion even with a dead pid and old mtime.
+        self.assertTrue(os.path.exists(held_old_dead))
+        # Dead pid with fresh mtime (< 10 min) is kept.
+        self.assertTrue(os.path.exists(fresh_dead))
+        # Old unlocked temp file is deleted even if its pid is alive.
+        self.assertFalse(os.path.exists(old_unlocked))
+        # Unrelated dotfile is never deleted.
         self.assertTrue(os.path.exists(unrelated))
 
     def test_hostname_resolving_to_private_and_allow_host_only_grants_resolved_ips(self) -> None:
@@ -890,7 +900,6 @@ class FetchTest(CharmiTest):
         run = subprocess.run([exe], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, "named-mirror-ok\n")
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -125,7 +125,8 @@ class PassBase(unittest.TestCase):
         self.master_ci = os.path.join(self.tmp.name, "latest")
         self.free_gb = 64.0
         self.env = ap.Env(home, self.main, self.master_ci, run=self.world.run, now=lambda: self.clock,
-                          free_gb=lambda: self.free_gb, known_good_dir=os.path.join(self.tmp.name, "known-good"))
+                          free_gb=lambda: self.free_gb, known_good_dir=os.path.join(self.tmp.name, "known-good"),
+                           bin_link=os.path.join(self.tmp.name, "bin-charmc"))
         self.trunk = "t" * 40
 
     def log_text(self) -> str:
@@ -485,6 +486,22 @@ class KnownGoodTests(PassBase):
         self.assertEqual(open(os.path.join(self.kg, "current", "INSTALL")).read(), f"charmc={ident} std={self.trunk}\n")
         self.assertTrue(os.path.isfile(os.path.join(self.kg, "README")))
         self.assertIn(f"KNOWN-GOOD {self.trunk[:9]} {ident}", self.log_text())
+
+    def test_bin_link_goes_through_current_and_a_flip_keeps_a_process_in_one_tree(self):
+        """~/.local/bin/charmc -> <base>/current/bin/charmc; charmc takes its std from its own real path, resolved once."""
+        self.install("one")
+        first = kg.current(self.kg)
+        self.assertEqual(os.readlink(self.env.bin_link), os.path.join(self.kg, "current", "bin", "charmc"))
+        exe = os.path.realpath(self.env.bin_link)  # what /proc/self/exe gives a process started now
+        self.install("two")  # flips `current` between the process's two lookups
+        self.assertNotEqual(kg.current(self.kg), first)
+        std_of = lambda exe_path: os.path.join(os.path.dirname(os.path.dirname(exe_path)), "std")
+        self.assertEqual(std_of(exe), os.path.join(self.kg, first, "std"))
+        self.assertEqual(open(exe).read(), "one")
+        self.assertTrue(os.path.isfile(os.path.join(std_of(exe), "mem.charmi")))
+        new_exe = os.path.realpath(self.env.bin_link)
+        self.assertEqual(open(new_exe).read(), "two")
+        self.assertEqual(os.path.dirname(os.path.dirname(new_exe)), os.path.join(self.kg, kg.current(self.kg)))
 
     def test_failed_smoke_publishes_nothing(self):
         self.world.when("diff --name-only", out="std/a.charmi\n")

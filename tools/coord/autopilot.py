@@ -169,7 +169,8 @@ class Env:
 
     def __init__(self, coord_home: str = COORD_HOME, main: str = MAIN_CHECKOUT, master_ci: str = MASTER_CI_LATEST,
                  run: Callable[..., Result] = run_cmd, now: Callable[[], datetime.datetime] | None = None,
-                 free_gb: Callable[[], float] = available_gb, known_good_dir: str = known_good.BASE):
+                 free_gb: Callable[[], float] = available_gb, known_good_dir: str = known_good.BASE,
+                 bin_link: str = known_good.BIN_LINK):
         self.coord_home, self.main, self.master_ci_file, self.run = coord_home, main, master_ci, run
         self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.scratch_root = os.path.dirname(main)
@@ -180,6 +181,7 @@ class Env:
         self.dry = False
         self.free_gb = free_gb
         self.known_good_dir = known_good_dir
+        self.bin_link = bin_link
 
     def heavy(self, cmd: list[str], cwd: str, timeout: int, stdin: str = "") -> Result:
         """`cmd` in its own memory-capped scope: a build must not run inside the service's 1G cgroup."""
@@ -345,6 +347,7 @@ def publish_known_good(env: Env, trunk_sha: str, charmc: str) -> None:
     """The install passed smoke and the canary: keep its charmc + std at the stable known-good path (known_good.py)."""
     try:
         ident = known_good.publish(env.main, charmc, trunk_sha, env.known_good_dir)
+        known_good.link_bin(env.bin_link, env.known_good_dir)
     except (OSError, ValueError) as e:
         return env.log("KNOWN-GOOD FAILED", f"{trunk_sha[:9]}: {e}")
     env.log("KNOWN-GOOD", f"{trunk_sha[:9]} {ident}")
