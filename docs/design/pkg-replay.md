@@ -2,6 +2,12 @@
 
 Status: design (2026-12-09 UTC), no code yet.  Lane `pkg-replay`.
 
+**Template note: install through a web extension.**  `pkg/replay` is a `web` extension (pkg/web/docs/extensions.md,
+docs/decisions/unassigned/web-app-extensions.md), not a set of calls the app wires: `pub mut replay: replay.Ext = replay.Ext {}`
+in the state is the whole install (the recorder script as its `HEAD`, the ingest and playback routes from `routes()`,
+`replay.db` opened in `open(env, dir)` beside the app's database, closed in `close()`; settings as
+`replay.ExtWith(replay.Config { .. })`).  Any app wiring described below is superseded by that field.
+
 **Decisions (approved 2026-12-09 UTC)**, which answer section 10:
 
 1. Vendor rrweb (MIT, one pinned 2.x tag), in a later slice (not with `pkg/errors`).
@@ -10,8 +16,7 @@ Status: design (2026-12-09 UTC), no code yet.  Lane `pkg-replay`.
 4. `DNT` and `Sec-GPC: 1` turn recording off by default.
 5. A generic `pkg/errors` comes first, as its own package, and replay depends on it instead of owning an error
    reporter.  Section 5 is therefore superseded: the browser script, ingest, grouping, storage, retention and the
-   operator page are `pkg/errors` (landed: `errors = "toolchain"`, `errors.routes()`, `errors.client(..)`,
-   `errors.Store`).  Replay links to it through the visit id: the browser script sets `X-Charmi-Session` on every
+   operator page are `pkg/errors` (landed: `errors = "toolchain"`, installed by the state field `pub mut errors: errors.Ext`, web.ext).  Replay links to it through the visit id: the browser script sets `X-Charmi-Session` on every
    same-origin fetch and sends the same id in each batch (`charmi.errors.session`); a server failure records the
    header, so a replay recorded under that id shows its errors and an error's page can link to the replay.  Replay
    reads errors by session from the errors database; it never writes them.

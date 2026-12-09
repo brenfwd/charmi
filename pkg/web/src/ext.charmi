@@ -1,0 +1,199 @@
+// web.ext: extensions, a package that installs into an app with one field of the app's state.
+//
+//     pub const App = struct {
+//         pub auth: web.Auth,
+//         pub errors: errors.Ext,                     // the whole install: its routes, page snippet, store and lifecycle
+//     }
+//
+//     const ROUTES = web.secure((my_routes..., web.extensions(App), web.spa(WEB)))
+//     ...
+//     web.open_extensions(&env, &mut app, web.data_dir(opts.db))?       // each opens its own file beside the app's
+//     defer web.close_extensions(&mut app)
+//
+// An extension is a type that declares `pub const WEB_EXT: bool = true`; a field of the state of that type is an
+// installed extension, found at compile time as std.http finds `HTTP_OBSERVER` and `HTTP_FAILURES` fields.  It may
+// declare, all optional:
+//
+//   * `pub fn routes() R`: its routes (a route or a tuple); `web.extensions(S)` is the tuple of every extension's
+//     (put it in the route tuple, before `web.spa`).  An extension's routes carry their own guards (`web.public`,
+//     `web.Needing`), so they are what they say whatever `web.secure` wraps.
+//   * `pub const HEAD: []u8`: HTML for the `<head>` of the app's page, added by `web.spa` (a `<script src=..>` of the
+//     extension's own route).
+//   * `pub fn open(self: &mut Self, env: &Env, dir: []u8) !void`: opens what it owns, a file named by the extension
+//     in `dir` unless the app set a path of its own.
+//   * `pub fn close(self: &mut Self) void`: releases it.
+//
+// Configuration is the type: an extension is `pkg.Ext` for the defaults and `pkg.ExtWith(pkg.Config { .. })` for
+// settings, decided at compile time, so the page snippet and the routes cost nothing at run time.  What the
+// extension owns lives in a `web.Slot(T)` (a linear `T` in a free handle, so the field has a default and the app
+// builds no value for it).
+import std.env.Env
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.meta.text
+
+/// Whether `T` is an extension: a struct that declares `WEB_EXT`.
+pub fn is_extension(comptime T: type) bool {
+    comptime T.kind_of == .Struct and T.has("WEB_EXT")
+}
+
+fn Pair(comptime A: type, comptime B: type) type { (A, B) }
+
+// The index of the first extension with routes among the fields of `S` from `i` on (`S.fields.len`: none).
+fn next_with_routes(comptime S: type, comptime i: usize) usize {
+    comptime if i >= S.fields.len { return S.fields.len }
+    const T = S.fields[i].ty
+    comptime if is_extension(T) and T.has("routes") { return i }
+    next_with_routes(S, i + 1)
+}
+
+// The type of the routes of the extensions of `S` from field `i` on: nested pairs, the last one alone.
+pub fn RoutesType(comptime S: type, comptime i: usize) type {
+    const j = next_with_routes(S, i)
+    comptime if j == S.fields.len {
+        @compile_error("web.extensions: the state has no field that is an extension with routes")
+    }
+    const T = S.fields[j].ty
+    comptime if next_with_routes(S, j + 1) == S.fields.len {
+        @type_of(T.routes())
+    } else {
+        Pair(@type_of(T.routes()), RoutesType(S, j + 1))
+    }
+}
+
+fn routes_from(comptime S: type, comptime i: usize) RoutesType(S, i) {
+    const j = next_with_routes(S, i)
+    const T = S.fields[j].ty
+    comptime if next_with_routes(S, j + 1) == S.fields.len {
+        T.routes()
+    } else {
+        (T.routes(), routes_from(S, j + 1))
+    }
+}
+
+/// The routes of every extension in the state `S`, for the app's route tuple: `web.extensions(App)`.
+pub fn extensions(comptime S: type) RoutesType(S, 0) {
+    routes_from(S, 0)
+}
+
+/// The `<head>` HTML of every extension in the state `S` (`web.spa` adds it to the page).
+pub fn heads(comptime S: type) []u8 {
+    comptime if S.kind_of != .Struct { return "" }
+    heads_from(S, 0)
+}
+
+fn heads_from(comptime S: type, comptime i: usize) []u8 {
+    comptime if i >= S.fields.len { return "" }
+    const T = S.fields[i].ty
+    comptime if is_extension(T) and T.has("HEAD") {
+        text.concat(T.HEAD, heads_from(S, i + 1))
+    } else {
+        heads_from(S, i + 1)
+    }
+}
+
+/// What `open_extensions` returns: dropping it (`defer let open = web.open_extensions(..)?`) closes every extension
+/// of the state.  It holds the state by address, not a loan, so the state is still served by `&app`.
+pub fn Opened(comptime S: type) type {
+    linear struct {
+        // The state's address, so the guard holds no loan on it.
+        at: usize,
+
+        pub const DISPOSABLE: bool = true
+
+        pub fn deinit(self: Self) void {
+            let Self { at } = self
+            // SAFETY: the state outlives this guard (declared before it) and the server has stopped by then.
+            unsafe { close_extensions(S, &mut *@bit_cast(*mut S, at)) }
+        }
+    }
+}
+
+/// Opens every extension of `state`, each in `dir` (`""`: the working directory; `web.data_dir(db_path)` is the
+/// app's own), and returns the guard that closes them.  One that fails to open closes those already open and
+/// returns its error.
+pub fn open_extensions(comptime S: type, env: &Env, state: &mut S, dir: []u8) !Opened(S) {
+    comptime for f in S.fields {
+        comptime if is_extension(f.ty) and f.ty.has("open") {
+            if @field(*state, f.name).open(env, dir) is Err(e) {
+                close_extensions(S, state)
+                return Err(e)
+            }
+        }
+    }
+    // SAFETY: only the guard's `deinit` reads it back, after the app was served.
+    Ok(Opened(S) { at: unsafe { @bit_cast(usize, state as *mut S) } })
+}
+
+fn close_extensions(comptime S: type, state: &mut S) void {
+    comptime for f in S.fields {
+        comptime if is_extension(f.ty) and f.ty.has("close") {
+            @field(*state, f.name).close()
+        }
+    }
+}
+
+/// The directory of the file at `path` (`"data/app.db"` is `"data"`, `"app.db"` is `""`): where an app's
+/// extensions keep their files by default.
+pub fn data_dir(path: []u8) []u8 {
+    if mem.last_index_of(u8, path, b'/') is Some(i) { path[0..i] } else { "" }
+}
+
+/// A free handle to one heap-held `T`, for what an extension owns: `fill` it when opening, `get` it in handlers,
+/// `close` it.  Free (not linear) and defaulted, so a state field of this type is built by the compiler; a `T`
+/// with a `deinit(self: Self) void` is released by `close`.
+pub fn Slot(comptime T: type) type {
+    struct {
+        pub ptr: ?*mut T = None,
+        pub alloc: ?Allocator = None,
+
+        const Self = @This()
+
+        /// Whether a value is held.
+        pub fn is_open(self: &Self) bool { self.ptr.is_some() }
+
+        /// Holds `x` (any value held is closed first).  On failure `x` is destroyed.
+        pub fn fill(self: &mut Self, alloc: Allocator, x: T) AllocError!void {
+            self.close()
+            match alloc.alloc_one(T) {
+                Ok(p) => {
+                    // SAFETY: `p` is a fresh block for one `T`.
+                    unsafe { p.write(x) }
+                    self.ptr = Some(p)
+                    self.alloc = Some(alloc)
+                    Ok()
+                },
+                Err(e) => {
+                    x.deinit()
+                    Err(e)
+                },
+            }
+        }
+
+        /// The held value, shared across fibers (`None` before `fill` and after `close`).
+        pub fn get(self: &Self) ?&T {
+            if self.ptr is Some(p) {
+                // SAFETY: the block holds a `T` from `fill` until `close`, which runs after the last handler.
+                return Some(unsafe { &*p })
+            }
+            None
+        }
+
+        /// Releases the held value, if any.
+        pub fn close(self: &mut Self) void {
+            if self.ptr is Some(p) {
+                if self.alloc is Some(alloc) {
+                    // SAFETY: the block holds a `T` from `alloc.alloc_one(T)`, read once, then freed.
+                    unsafe {
+                        let x = p.read()
+                        alloc.destroy(T, p)
+                        x.deinit()
+                    }
+                }
+            }
+            self.ptr = None
+            self.alloc = None
+        }
+    }
+}
