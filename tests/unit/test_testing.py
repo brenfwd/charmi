@@ -291,6 +291,29 @@ class CliTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, argv)
             self.assertIn("usage:", proc.stderr)
 
+    def test_check_tests_catches_a_type_error_only_a_test_file_has(self):
+        """`check --tests`: the package and its test files, front end only; same diagnostics as `test`, and JSON."""
+        root = os.path.join(self.tmp, "pkgchk")
+        os.makedirs(os.path.join(root, "src"))
+        for name, text in (("charmi.toml", "[package]\nname = \"pkgchk\"\nversion = \"0.1.0\"\n"),
+                           ("src/main.charmi", "pub fn add(a: i32, b: i32) i32 { a + b }\n\npub fn main() void {}\n"),
+                           ("src/x_tests.charmi", "import main.add\n\ntest \"t\" {\n    let x: bool = add(1, 2)\n}\n")):
+            with open(os.path.join(root, name), "w") as f:
+                f.write(text)
+        self.assertEqual(run_cli(["check"], cwd=root).returncode, 0)
+        bad = run_cli(["check", "--tests"], cwd=root)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("T0001", bad.stderr)
+        self.assertEqual(bad.stderr, run_cli(["test", "--no-run"], cwd=root).stderr)
+        js = run_cli(["check", "--tests", "--json"], cwd=root)
+        self.assertIn('"code":"T0001"', js.stdout)
+        self.assertIn('"type":"finished"', js.stdout)
+        with open(os.path.join(root, "src/x_tests.charmi"), "w") as f:
+            f.write("import main.add\n\ntest \"t\" {\n    let x: i32 = add(1, 2)\n}\n")
+        good = run_cli(["check", "--tests"], cwd=root)
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertIn("front end only", good.stdout)
+
     def test_build_without_main(self):
         """Review 5a #4: `build` / `run` of a module without `main` is T0501
         (at the first test, naming `charmc test`), not a linker error;
