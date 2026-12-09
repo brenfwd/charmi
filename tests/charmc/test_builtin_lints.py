@@ -1,8 +1,8 @@
 """The built-in lint rules of charmc (decision builtin-lints; docs/tooling.md "Built-in rules").
 
 Each rule has a fixture tests/fmt_builtin/NAME.charmi (matches, then `// Not:` cases) with two goldens:
-NAME.findings (`charmc fmt --rule builtin --check`: only NAME's findings) and NAME.fixed (after `--fix` until
-nothing changes; the fixture itself for a report-only rule).  A second `--fix` changes nothing and nothing
+NAME.findings (`charmc fmt --rule builtin --check`: only NAME's findings) and NAME.fixed (after `charmi code fix` until
+nothing changes; the fixture itself for a report-only rule).  A second `code fix` changes nothing and nothing
 fixable is left.  The other tests cover the package settings: on by default, `[lints]`, groups, "fix",
 `--list`, `charmc check` and suppression.
 
@@ -55,6 +55,24 @@ def rule_arg(rule: str) -> str:
     return "--rule=builtin:correctness,style,complexity" + ("," + OPT_IN[rule] if rule in OPT_IN else "")
 
 
+def run_fix(args: list[str], cwd: str) -> subprocess.CompletedProcess:
+    """`charmi code fix ARGS` (what `charmc fmt --fix` was)."""
+    p = subprocess.run([charmc(), "code", "fix"] + args, cwd=cwd, capture_output=True, text=True, timeout=300)
+    return p
+
+
+def fixes_left(stderr: str, rule: str) -> list[str]:
+    """The findings of `rule` that still offer a fix (other rules' fixes are not this fixture's business)."""
+    left, current = [], ""
+    for line in stderr.splitlines():
+        m = FINDING.match(line)
+        if m:
+            current = m.group(1)
+        elif line.startswith("  fix: ") and current == rule:
+            left.append(line)
+    return left
+
+
 def finding_rules(stderr: str) -> list[str]:
     return [m.group(1) for m in (FINDING.match(line) for line in stderr.splitlines()) if m]
 
@@ -92,14 +110,17 @@ class FixtureTests(Tmp):
         # Fixed until nothing changes (an outer fix leaves an inner one for the next run), then stable.
         for _ in range(3):
             before = read(f)
-            fixed = run([rule_arg(rule), "--fix", name], self.dir)
+            fixed = run_fix(["--rule", "builtin:" + rule, name], self.dir)
             self.assertEqual(fixed.returncode, 0, fixed.stderr)
             self.assertNotIn("does not parse", fixed.stderr)
+            run([rule_arg(rule), name], self.dir)  # the formatter, as `fmt --fix` was
             if read(f) == before:
                 break
-        self.assertNotIn("  rewrite: ", run([rule_arg(rule), "--fix", name], self.dir).stderr)
+        stable = read(f)
+        self.assertEqual(run_fix(["--rule", "builtin:" + rule, name], self.dir).returncode, 0)
+        self.assertEqual(read(f), stable)
         again = run([rule_arg(rule), "--check", name], self.dir)
-        self.assertNotIn("  fix: ", again.stderr)
+        self.assertEqual(fixes_left(again.stderr, rule), [], again.stderr)
         golden(base + ".fixed", read(f), self)
 
 
@@ -127,7 +148,7 @@ class SettingsTests(Tmp):
 
     def test_fix_applies_and_formats(self) -> None:
         pkg = self.package()
-        r = run(["--fix"], pkg)
+        r = run_fix([], pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(read(os.path.join(pkg, "src/main.charmi")),
                          "fn f(a: u32) u32 {\n    var b = a\n    b +%= 1\n    b\n}\n\npub fn main() void {}\n")
@@ -136,12 +157,11 @@ class SettingsTests(Tmp):
     def test_fix_twice_changes_nothing_the_second_time(self) -> None:
         pkg = self.package()
         path = os.path.join(pkg, "src/main.charmi")
-        self.assertEqual(run(["--fix"], pkg).returncode, 0)
+        self.assertEqual(run_fix([], pkg).returncode, 0)
         once = read(path)
-        second = run(["--fix"], pkg)
+        second = run_fix([], pkg)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(read(path), once)
-        self.assertNotIn("rewrite:", second.stderr)
 
     NESTED = ("pub fn main() void {\n"
               "    var a: i32 = 0\n"
@@ -159,17 +179,16 @@ class SettingsTests(Tmp):
               "}\n")
 
     def test_one_fix_run_fixes_nested_findings_to_a_fixpoint(self) -> None:
-        # The loops nest, so each round's fix leaves the inner loop for the next (one `--fix` run, no more).
+        # The loops nest, so each round's fix leaves the inner loop for the next (one `code fix` run, no more).
         pkg = self.package(src=self.NESTED)
-        r = run(["--fix"], pkg)
+        r = run_fix([], pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(finding_rules(run(["--check"], pkg).stderr), [])
         self.assertNotIn("while", read(os.path.join(pkg, "src/main.charmi")))
-        self.assertNotIn("rewrite:", run(["--fix"], pkg).stderr)
 
     def test_fix_with_one_rule_leaves_the_other_findings(self) -> None:
         pkg = self.package()
-        r = run(["--rule=builtin:compound-assign", "--fix"], pkg)
+        r = run_fix(["--rule", "builtin:compound-assign"], pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(read(os.path.join(pkg, "src/main.charmi")),
                          "fn f(a: u32) u32 {\n    var b = a\n    b +%= 1\n    return b\n}\n\npub fn main() void {}\n")

@@ -469,7 +469,7 @@ plugin rule with a built-in rule's name takes its place.
 | `missing-docs` | pedantic | a `pub` function or constant without `///` | - |
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
 | `naming-verbs` | style | a `pub fn new` / `of` / `create` (`File.create` aside) or a `pub` type named `*Failure` (std naming rule) | - |
-| `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
+| `allocator-first` | pedantic | an `Allocator` parameter after others (receiver or state handle, `comptime`, `&Env`/`&Fs`/`&Net` aside) | - |
 | `needless-ok` | pedantic | `Ok()` / `Ok({})` ending an `E!void` function or a test (kept after a call that would become the tail) | removes it |
 | `too-long-file` | restriction | no finding of its own: it names `[lints] max_file_lines` (next section) so that `// fmt-allow: too-long-file REASON` is a known name | - |
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |

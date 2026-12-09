@@ -382,7 +382,7 @@ The manifest's `[lints] max_file_lines` (X0103) and `[audit] deny_unsafe` are ch
 | `too-long-fn` (60 lines), `cognitive-complexity` (25) | complexity | -- | split into helpers |
 | `manual-let-else`, `if-not-else`, `needless-ok` | pedantic | fix | idioms O2 |
 | `missing-docs`, `throwaway-name` | pedantic | -- | idioms C1, C4 |
-| `allocator-first` | pedantic | -- | stricter than P1 below (flags capabilities and `comptime` parameters before the allocator); P1 governs |
+| `allocator-first` | pedantic | -- | P1 below (a receiver or state handle, `comptime` parameters and `&Env` / `&Fs` / `&Net` may precede the allocator) |
 | `undocumented-unsafe-deref` | restriction | fix | `// SAFETY:` above `unsafe` |
 | `too-long-file`, `heap-page`, `todo-owner`, `process-in-library` | restriction | -- | Modules below; idioms L6, A2 |
 
@@ -433,7 +433,7 @@ pair (`tls.types.release(handle)` decrements, it does not free); none is a destr
 
 | Rule | Spelling |
 |---|---|
-| P1 | order: `self`, then `comptime` type parameters (they precede capabilities), then capabilities (`&Fs`, `&Net`, `&Env`), then the allocator (a parameter whose type name ends in `Allocator`), then the rest: `resolve(net, a, host, port)`, `try_parse(T, a, argv)` |
+| P1 | order: `self` or a leading state handle (`app: &App`), then `comptime` type parameters (they precede capabilities), then capabilities (`&Fs`, `&Net`, `&Env`), then the allocator (a parameter whose type name ends in `Allocator`), then the rest: `resolve(net, a, host, port)`, `try_parse(T, a, argv)` |
 
 **Errors**
 
