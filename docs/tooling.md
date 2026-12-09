@@ -938,6 +938,15 @@ lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
 - `./x queue add`'s smoke runs the lane's `--tests` through `./x remote q test` (machost, local fallback) when machost
   is usable, then `./ci.sh --smoke --affected` locally (fmt, goldens, Linux-only stages) with no `GATE_TESTS`.
 
+## Checking the tests: `charmc check --tests`
+
+`charmc check` checks the program; test files that nothing imports (`*_tests` files, `tests/`) are not in it, so a
+rename that misses one passes.  `charmc check --tests` type-checks the whole package scope, tests included, in one
+front-end pass: no CIR checks, no code generation, no link, so it is a fraction of `charmc test --no-run`'s time and
+memory.  Its diagnostics are `test`'s (same codes and spans, `--error-format`, `--json`).  It does not report
+linearity, borrow or range errors inside test bodies; `charmc test --no-run` does.  A workspace library member's
+`charmc check` takes this path too.
+
 ## Model checking with TLA+
 
 Concurrency and protocol designs (std.sync channels and select, the landing queue's state machine) have TLA+ specs
