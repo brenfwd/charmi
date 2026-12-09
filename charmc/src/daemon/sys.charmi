@@ -25,6 +25,22 @@ extern "c" {
     fn open(path: *u8, flags: i32, ...) i32
     @stack_hint(2048)
     fn syscall(n: i64, ...) i64
+    @stack_hint(4096)
+    fn sendmsg(fd: i32, msg: *u8, flags: i32) isize
+    @stack_hint(4096)
+    fn recvmsg(fd: i32, msg: *mut u8, flags: i32) isize
+    @stack_hint(16384)
+    fn execve(path: *u8, argv: *u8, envp: *u8) i32
+    @stack_hint(1024)
+    fn chdir(path: *u8) i32
+    @stack_hint(1024)
+    fn setpgid(pid: i32, pgid: i32) i32
+    @stack_hint(1024)
+    fn waitpid(pid: i32, status: *mut i32, options: i32) i32
+    @stack_hint(1024)
+    fn kill(pid: i32, sig: i32) i32
+    @stack_hint(1024)
+    fn _exit(code: i32) never
 }
 
 /// Whether this platform has the daemon at all.
@@ -74,6 +90,190 @@ fn poll_in(fd: i32, timeout_ms: i32) i16 {
     let r = unsafe { poll(view.ptr, 1, timeout_ms) }
     if r <= 0 { return 0 }
     (p[PF_REVENTS] as i16) | ((p[PF_REVENTS + 1] as i16) << 8)
+}
+
+/// The most descriptors `poll_any` watches at once.
+pub const POLL_MAX: usize = 64
+
+/// `poll` of `fds` for input or hang-up, waiting up to `timeout_ms` (-1: for ever): bit `i` of the result is set when
+/// `fds[i]` is ready.  At most `POLL_MAX` descriptors; the rest are not watched.
+pub fn poll_any(fds: []i32, timeout_ms: i32) u64 {
+    comptime if not (target.is_linux() or target.is_macos()) { return 0 }
+    let n = if fds.len > POLL_MAX { POLL_MAX } else { fds.len }
+    // `struct pollfd` {fd i32, events i16, revents i16}: one u64 each, little-endian.
+    var p: [64]u64 = [0u64] ** 64
+    for i in 0..n {
+        let fd = *(fds.get(i) ?? break)
+        p[i] = fd_word(fd) | (1u64 << 32)  // events = POLLIN
+    }
+    // SAFETY: `p` holds `n` writable `struct pollfd`s.
+    let r = unsafe { poll(@bit_cast(*mut u8, &mut p as *mut [64]u64), n, timeout_ms) }
+    if r <= 0 { return 0 }
+    var ready: u64 = 0
+    for i in 0..n {
+        if (p[i] >> 48) & 0xffff != 0 { ready |= 1u64 << i.truncate(u64) }
+    }
+    ready
+}
+
+/// A descriptor that becomes readable when child `pid` exits (Linux `pidfd_open`), or -1 (macOS, old kernels):
+/// the caller then checks its children after each short poll.
+pub fn exit_fd(pid: i32) i32 {
+    comptime if target.is_linux() {
+        // SAFETY: pidfd_open(pid, 0) takes no pointers; 434 on x86_64 and aarch64.
+        let r = unsafe { syscall(434, pid as i64, 0i64) }
+        return if r < 0 { -1 } else { r.truncate(i32) }
+    }
+    -1
+}
+
+/// Closes `fd` (ignored when negative).
+pub fn close_fd(fd: i32) void {
+    if fd >= 0 {
+        // SAFETY: the caller owns `fd`.
+        let _ = unsafe { close(fd) }
+    }
+}
+
+const SOL_SOCKET_MACOS: i32 = 0xffff
+const SCM_RIGHTS: i32 = 1
+/// The slots of a `[3]i32` of standard descriptors.
+const STDIN_SLOT: usize = 0
+const STDOUT_SLOT: usize = 1
+const STDERR_SLOT: usize = 2
+/// The words of a received control buffer.
+const CTL_HEAD: usize = 0
+const CTL_WORD1: usize = 1
+const CTL_WORD2: usize = 2
+const CTL_WORD3: usize = 3
+/// recvmsg flag: the received descriptors are close-on-exec (Linux), so no other child inherits them.
+const MSG_CMSG_CLOEXEC_LINUX: i32 = 0x40000000
+
+/// Words of a `struct msghdr` with one data byte (`iov`) and the control buffer `ctl` (`ctl_len` bytes): the same
+/// word layout on Linux and macOS (little-endian; macOS's 32-bit lengths sit in the low half of their word).
+fn msghdr(iov: *mut [2]u64, ctl: *mut [4]u64, ctl_len: u64) [8]u64 {
+    // SAFETY: reading a pointer's bits is defined.
+    let iov_at = unsafe { @bit_cast(usize, iov) } as u64
+    // SAFETY: as above.
+    let ctl_at = unsafe { @bit_cast(usize, ctl) } as u64
+    [0u64, 0u64, iov_at, 1u64, ctl_at, ctl_len, 0u64, 0u64]
+}
+
+/// Sends the three descriptors `fds` (the client's stdin, stdout, stderr) over Unix socket `sock` with one data
+/// byte (`SCM_RIGHTS`); false when it could not.
+pub fn send_fds(sock: i32, fds: [3]i32) bool {
+    comptime if not (target.is_linux() or target.is_macos()) { return false }
+    var byte: [_]u8 = [b'F']
+    var iov: [_]u64 = [0u64, 1u64]
+    // SAFETY: reading a pointer's bits is defined.
+    iov[0] = unsafe { @bit_cast(usize, &mut byte as *mut [1]u8) } as u64
+    let a = fd_word(fds[STDIN_SLOT])
+    let b = fd_word(fds[STDOUT_SLOT])
+    let c = fd_word(fds[STDERR_SLOT])
+    // `struct cmsghdr` then the descriptors: Linux {len u64, level i32, type i32} (CMSG_SPACE 32), macOS {len u32,
+    // level i32, type i32} (CMSG_SPACE 24).
+    var ctl: [4]u64 = if target.is_macos() {
+        [
+            (12u64 + 12) | ((SOL_SOCKET_MACOS as u64) << 32),
+            (SCM_RIGHTS as u64) | (a << 32),
+            b | (c << 32),
+            0u64,
+        ]
+    } else {
+        [16u64 + 12, (SOL_SOCKET_LINUX as u64) | ((SCM_RIGHTS as u64) << 32), a | (b << 32), c]
+    }
+    let ctl_len: u64 = if target.is_macos() { 24 } else { 32 }
+    var mh = msghdr(&mut iov as *mut [2]u64, &mut ctl as *mut [4]u64, ctl_len)
+    // SAFETY: `mh` points at `iov` and `ctl`, which live until the call returns.
+    let r = unsafe { sendmsg(sock, @bit_cast(*u8, &mut mh as *mut [8]u64), 0) }
+    r == 1
+}
+
+/// Receives the three descriptors `send_fds` sent; None when the message carried none (a client that sent no
+/// descriptors is answered without running anything).
+pub fn recv_fds(sock: i32) ?[3]i32 {
+    comptime if not (target.is_linux() or target.is_macos()) { return None }
+    var byte: [_]u8 = [0u8]
+    var iov: [_]u64 = [0u64, 1u64]
+    // SAFETY: reading a pointer's bits is defined.
+    iov[0] = unsafe { @bit_cast(usize, &mut byte as *mut [1]u8) } as u64
+    var ctl: [4]u64 = [0u64] ** 4
+    var mh = msghdr(&mut iov as *mut [2]u64, &mut ctl as *mut [4]u64, 32)
+    let flags = if target.is_macos() { 0 } else { MSG_CMSG_CLOEXEC_LINUX }
+    // SAFETY: `mh` points at `iov` and `ctl`, writable and alive until the call returns.
+    let r = unsafe { recvmsg(sock, @bit_cast(*mut u8, &mut mh as *mut [8]u64), flags) }
+    if r != 1 { return None }
+    // The control words: the header (its length first), then the descriptors from byte 12 (macOS) or 16 (Linux).
+    let head = ctl[CTL_HEAD]
+    let second = ctl[CTL_WORD1]
+    let third = ctl[CTL_WORD2]
+    let fourth = ctl[CTL_WORD3]
+    if target.is_macos() {
+        if head & 0xffffffff != 24 { return None }
+        Some([hi(second), lo(third), hi(third)])
+    } else {
+        if head != 28 { return None }
+        Some([lo(third), hi(third), lo(fourth)])
+    }
+}
+
+/// A descriptor's bits as the low half of a word.
+fn fd_word(fd: i32) u64 {
+    // SAFETY: reinterpreting an int's bits is defined.
+    unsafe { @bit_cast(u32, fd) } as u64
+}
+
+/// The descriptor in the low half of `w`.
+fn lo(w: u64) i32 {
+    // SAFETY: as above.
+    unsafe { @bit_cast(i32, (w & 0xffffffff).truncate(u32)) }
+}
+
+/// The descriptor in the high half of `w`.
+fn hi(w: u64) i32 {
+    // SAFETY: as above.
+    unsafe { @bit_cast(i32, (w >> 32).truncate(u32)) }
+}
+
+/// Starts a job: forks, and the child leads a new process group, takes `fds` as its stdin, stdout and stderr,
+/// enters `cwd` and executes `exe` with `argv` and `envp`.  `exe` and `cwd` are NUL-terminated; `argv` and `envp`
+/// are the addresses of NUL-terminated strings, each list ending in 0.  The pid, or -1.  Only the child changes
+/// directory: the daemon's own working directory never moves.
+pub fn spawn_job(exe: []u8, argv: []u64, envp: []u64, cwd: []u8, fds: [3]i32) i32 {
+    comptime if not (target.is_linux() or target.is_macos()) { return -1 }
+    // SAFETY: the daemon runs no other thread; after the fork the child only makes async-signal-safe calls on
+    // memory prepared before it (the strings and pointer arrays of the caller).
+    let pid = unsafe { fork() }
+    if pid != 0 { return pid }
+    // SAFETY: as above; every pointer is the caller's NUL-terminated data, alive in the child's copy.
+    unsafe {
+        let _ = setpgid(0, 0)
+        for k in 0..3 {
+            let _ = dup2(fds[k], k.truncate(i32))
+        }
+        if chdir(cwd.ptr) != 0 { _exit(126) }
+        let _ = execve(exe.ptr, @bit_cast(*u8, argv.ptr), @bit_cast(*u8, envp.ptr))
+        _exit(127)
+    }
+}
+
+/// The exit code of child `pid` when it has ended (a signal `s` reads as 128 + s, as a shell shows it), else None.
+pub fn reap(pid: i32) ?u8 {
+    comptime if not (target.is_linux() or target.is_macos()) { return Some(1) }
+    var st: i32 = 0
+    // SAFETY: `st` is a writable int; WNOHANG is 1 on Linux and macOS.
+    let r = unsafe { waitpid(pid, &mut st as *mut i32, 1) }
+    if r == 0 { return None }
+    if r < 0 { return Some(1) }
+    let sig = st & 127
+    if sig == 0 { Some(((st >> 8) & 255).truncate(u8)) } else { Some((128 + sig).truncate(u8)) }
+}
+
+/// Ends job `pid` and everything it started (its process group): its client went away.
+pub fn kill_group(pid: i32) void {
+    comptime if not (target.is_linux() or target.is_macos()) { return }
+    // SAFETY: a negative pid names the process group our unreaped child leads; 9 is SIGKILL.
+    let _ = unsafe { kill(0 -% pid, 9) }
 }
 
 /// Whether `fd` has input (a connection to accept) within `timeout_ms` (-1: wait for ever).
