@@ -19,6 +19,8 @@ The compiler never runs this.  The entry's table says what to compile (paths rel
     targets   which of `linux`, `macos`, `wasm32` it builds for (default: all three)
     std       the raw bindings module `std.<std>` (`bind`); `confine`: the only paths that may import it
     patches   patch directories applied to the fetched tree first (tools/dep_patches.py; part of the recipe hash)
+    stack_hint  `"FUNCTION BYTES"` entries (FUNCTION may use `*`; the first match wins): `@stack_hint(BYTES)` on the
+              externs whose stack use is small and known (the default is 64 KiB, too much for a callback, P0202)
     noescape  `"FUNCTION PARAM..."` lines (FUNCTION may use `*`): pointer parameters the C never keeps past the
               call, marked `@noescape` in the bindings so a borrowed slice's `.ptr` may be passed (reviewed)
 
@@ -38,6 +40,7 @@ charmc/src/backend/staticlink.charmi) and adds its ``lib`` directory to a link o
 
 from __future__ import annotations
 
+import copy
 import glob
 import functools
 import hashlib
@@ -59,6 +62,7 @@ import cbuild as ob  # noqa: E402  (the shared helpers: clang, ar, libc recipe)
 import llvm_libc_wasm_build  # noqa: E402
 import staticlink  # noqa: E402
 import awslc_noescape  # noqa: E402  (marks the `noescape` parameters)
+import awslc_stack_hints  # noqa: E402  (adds the `stack_hint` entries)
 import dep_patches  # noqa: E402  (`patches`)
 
 BUILD_KIND = "c-sources"
@@ -100,6 +104,7 @@ class Lib:
         self.std: str = pin.get("std", "")
         self.confine: list[str] = list(pin.get("confine", []))
         self.noescape: list[str] = list(pin.get("noescape", []))
+        self.stack_hint: list[str] = list(pin.get("stack_hint", []))
         if not self.sources and not self.local_sources:
             die(f"[{name}] has no `sources`")
         for t in self.targets:
@@ -108,7 +113,15 @@ class Lib:
 
     def at(self, target: str) -> "Lib":
         """This entry for ``target``: the `<arch>_sources` and `<arch>_defines` of its architecture added."""
-        return Lib(self.name, self.pin, target if target in ob.TRIPLE else "")
+        arch = target if target in ob.TRIPLE else ""
+        if not arch or arch == self.arch:
+            return self
+        # a copy, not a fresh Lib from the pin: edits to this entry's lists stay in the recipe
+        lib = copy.copy(self)
+        lib.arch = arch
+        lib.sources = self.sources + list(self.pin.get(arch + "_sources", []))
+        lib.defines = self.defines + list(self.pin.get(arch + "_defines", []))
+        return lib
 
     def flags(self, relative: bool = False) -> list[str]:
         """The compile options, in order (a recipe input); ``relative`` keeps the prelude's repo-relative path, so
@@ -371,6 +384,8 @@ def bind(name: str, out: str = "") -> str:
             with open(allow, "w", encoding="utf-8") as f:
                 f.write("".join(line + "\n" for line in lib.noescape))
             awslc_noescape.main(allow, raw)
+        if lib.stack_hint:
+            awslc_stack_hints.apply(awslc_stack_hints.parse(lib.stack_hint), raw)
         with open(doc, encoding="utf-8") as f:
             text = f.read()
         with open(raw, encoding="utf-8") as f:

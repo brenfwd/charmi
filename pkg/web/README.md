@@ -73,7 +73,9 @@ and list it in `ROUTES`: `http.post("/api/todos/{id}/done", finish)`.
   `Authorization: Bearer` alone (no cookie) is never refused: another site's page cannot send one, so a bearer API
   needs nothing.  The 403 names its reason and the first one logs a hint on stderr.  WebSocket upgrades check
   `Origin` (cross-site WebSocket hijacking; `SocketOptions.origins` adds others).  Session cookies are
-  `HttpOnly`, `Secure` and `SameSite=Lax` by default.
+  `HttpOnly`, `Secure` and `SameSite=Lax` by default.  Referer is the fallback without both headers;
+  `Options.trust_origins(..)` admits another front end; `sessions.csrf_field(req)` and `csrf_valid` add a
+  session-bound token (pkg/web/docs/auth.md, "Cross-site requests", with a comparison to Rails, Django and Go 1.25).
 - **Logout revokes.**  `sessions.logout(req, res, now)` revokes the session server-side (a copied cookie gets 401)
   and clears it; `sessions.logout_everywhere(email)` ends every session of a user (a
   password change).  Revocations live in memory by

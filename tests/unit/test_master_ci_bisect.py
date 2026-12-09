@@ -195,9 +195,10 @@ class StepRunTest(TmpCase):
     def test_a_stop_ends_a_step_in_progress_and_kills_its_process_group(self):
         script = (f'O="{self.verdicts}"\nBISECT_UNIT=u\nsha=aaaa\nc=""\nbisect_note=""\n'
                   f"sleep() {{ :; }}\nsystemctl() {{ echo \"$*\" > \"$O/systemctl\"; }}\n"
-                  f'bisect_stop() {{ echo look >> "$O/looks"; [ "$(wc -l < "$O/looks")" -ge 3 ] && echo cap; }}\n'
+                  f'mkfifo "$O/ready"\n'
+                  f'bisect_stop() {{ echo look >> "$O/looks"; [ "$(wc -l < "$O/looks")" -ge 3 ] && {{ read -r _ < "$O/ready"; echo cap; }}; }}\n'
                   f"{source('step_run')}\nSTEP_TICK=1\nSTEP_CHECK_TICKS=2\n"
-                  f"step_run sh -c 'sh -c \"echo \\$\\$ > {self.tmp}/child; exec tail -f /dev/null\" & echo $$ > {self.tmp}/runner; wait'\n"
+                  f"step_run sh -c 'echo $$ > {self.tmp}/runner; sh -c \"echo \\$\\$ > {self.tmp}/child; echo > {self.verdicts}/ready; exec tail -f /dev/null\" & wait'\n"
                   f'echo "rc=$? note=$bisect_note"')
         out = sh(script)
         self.assertEqual(out.stdout.strip().splitlines()[-1], "rc=125 note=cap", out.stderr)

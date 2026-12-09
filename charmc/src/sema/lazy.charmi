@@ -1,0 +1,160 @@
+// sema.lazy: on-demand body checking for standard library and dependency modules.
+//
+// In default (lazy) mode, modules under `std` and external dependencies (other
+// than the entry module and test roots) defer checking their function bodies,
+// generic pre-checks and interface default checks until something reachable
+// from the root package uses them. `--all` (and `charmc test std` / `audit`)
+// checks every loaded module eagerly; off optional dependencies always stay
+// deferred because any use is K0002.
+
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.oom
+import frontend.resolve
+import sema.ct.value.ObjId
+import sema.ct.value.Value
+import sema.hir
+import sema.state
+import sema.state.Checker
+import std.collections.List
+import std.mem
+import support.ids
+import support.ids.ModId
+import support.ids.SymId
+import support.ids.TypeId
+
+/// True iff module `m` belongs to an optional dependency that is off in this compile.
+pub fn in_off_package(ck: &Checker, m: ModId) bool {
+    let ms = ck.res.module(m) ?? return false
+    if ms.root == ids.NONE { return false }
+    let r = ck.emb.embed_roots.get(ms.root as usize) ?? return false
+    let p = r.pkg ?? return false
+    let pk = ck.emb.embed_pkgs.get(p as usize) ?? return false
+    pk.off
+}
+
+/// True iff module `m`'s function bodies, generic pre-checks and interface
+/// defaults are deferred until reached.
+pub fn is_deferred_module(ck: &Checker, m: ModId) bool {
+    if in_off_package(ck, m) { return true }
+    if ck.v.check_all { return false }
+    if m == ck.v.entry { return false }
+    if ck.v.tests_on {
+        for r in ck.tests.test_roots.as_slice() {
+            if r == m { return false }
+        }
+    }
+    let ms = ck.res.module(m) ?? return false
+    ms.under_std or ms.in_dep
+}
+
+/// True iff function `sym` starts body-deferred (checked on demand when reached).
+pub fn is_deferred_fn(ck: &Checker, sym: SymId) bool {
+    let s = ck.res.sym(sym) ?? return false
+    if s.module is Some(m) and in_off_package(ck, m) { return true }
+    if ck.v.check_all { return false }
+    if s.kind is resolve.SymKind.Fn(f) and
+        f.hfn is Some(hfn) and
+        ck.hir.func(hfn) is Some(hf) and
+        hf.is_export {
+        return false
+    }
+    match s.module {
+        Some(m) => is_deferred_module(ck, m),
+        None => false,
+    }
+}
+
+/// `sym` is called, referenced as a value, or placed in a vtable/root: queue
+/// its body if it is a lazy member of a constructed type or a deferred
+/// std/dependency function.
+pub fn use_fn(ck: &mut Checker, sym: SymId, sp: ?Span) Abort!void {
+    if ck.v.prechecking > 0 { return Ok() }
+    var fs = state.fn_sema(ck, sym)
+    if fs.is_template { return Ok() }
+    if fs.lazy {
+        if fs.lazy_queued { return Ok() }
+        if owner_precheck_only(ck, sym) { return Ok() }
+        fs.lazy_queued = true
+        if sp is Some(x) { fs.first_use = x }
+        state.set_fn_sema(ck, sym, fs)?
+        return oom(ck.insts.lazy_fns.push(sym))
+    }
+    if ck.res.sym(sym) is Some(s) and s.module is Some(m) and in_off_package(ck, m) {
+        return Ok()
+    }
+    let need_mark = not fs.used
+    let need_queue = fs.body_deferred and not fs.deferred_queued
+    if not need_mark and not need_queue { return Ok() }
+    fs.used = true
+    if need_queue { fs.deferred_queued = true }
+    if sp is Some(x) and fs.first_use.file == ids.NONE { fs.first_use = x }
+    state.set_fn_sema(ck, sym, fs)?
+    if need_queue { return oom(ck.insts.deferred_fns.push(sym)) }
+    Ok()
+}
+
+/// Marks the symbol behind HIR function `hfn` used (no-op for synthetic/closure fns).
+pub fn use_hfn(ck: &mut Checker, hfn: hir.FnId, sp: ?Span) Abort!void {
+    let sym = ck.syms.hfn_syms.get(&hfn) ?? return Ok()
+    use_fn(ck, sym, sp)
+}
+
+/// Marks every `Value.Fn` reachable from comptime value `root` used.
+pub fn mark_value_fns_used(ck: &mut Checker, root: Value, sp: ?Span) Abort!void {
+    match root {
+        Value.Fn(f) => return use_hfn(ck, f, sp),
+        Value.Agg(_) | Value.Enum(_) | Value.Ref(_) | Value.Slice(_) | Value.Ptr(_) => {},
+        _ => return Ok(),
+    }
+    defer var work = List(Value).init(ck.alloc)
+    defer var seen = List(ObjId).init(ck.alloc)
+    oom(work.push(root))?
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        match cur {
+            Value.Fn(f) => use_hfn(ck, f, sp)?,
+            Value.Agg(a) => {
+                let r = ck.ct.values.agg_of(a)
+                var i: u32 = r.len
+                while i > 0 {
+                    i -%= 1
+                    oom(work.push(ck.ct.values.elem(a, i as i64)))?
+                }
+            },
+            Value.Enum(e) => oom(work.push(ck.ct.values.enum_of(e).payload))?,
+            Value.Ref(r) => push_obj(ck, r.obj, &mut work, &mut seen)?,
+            Value.Slice(r) => push_obj(ck, r.obj, &mut work, &mut seen)?,
+            Value.Ptr(r) => push_obj(ck, r.obj, &mut work, &mut seen)?,
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+fn push_obj(ck: &Checker, o: ?ObjId, work: &mut List(Value), seen: &mut List(ObjId)) Abort!void {
+    let Some(o) = o else { return Ok() }
+    let obj = ck.ct.values.obj(o)
+    if obj.has_data { return Ok() }
+    if mem.index_of(seen.as_slice(), o).is_some() { return Ok() }
+    oom(seen.push(o))?
+    oom(work.push(obj.value))
+}
+
+fn owner_precheck_only(ck: &Checker, sym: SymId) bool {
+    let owner: ?TypeId = match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.owner,
+            _ => None,
+        },
+        None => None,
+    }
+    let Some(own) = owner else { return false }
+    match ck.ts.struct_of(own) {
+        Some(st) => st.precheck_only,
+        None => match ck.ts.enum_of(own) {
+            Some(en) => en.precheck_only,
+            None => false,
+        },
+    }
+}

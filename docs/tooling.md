@@ -650,6 +650,19 @@ child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), 
 `tests/unit/test_fuzz_front.py` runs a fixed-seed campaign of 100 inputs; a regression it finds replays with
 `--seed 20261116 --print INDEX`.
 
+## Fuzzing the SQL parser
+
+The SQL parser and checker of `std.db.orm` run at compile time on macro tokens, so `tools/fuzz/sql.py` feeds them
+through the conformance runner (`tools/sqlconf`): a seeded grammar generator of valid SQLite (CTEs, windows, upsert,
+RETURNING, every join, CASE, collations, deep nesting), token soup, and mutations of the generated and
+`tests/sql` statements (delete, swap, duplicate, truncate, unbalanced quotes, huge literals).  Each statement is
+checked against Python's sqlite3: a false accept is a bug, a false reject a gap (`--gaps`); an internal error or a
+hung compile is a bug too.  Findings are minimized into `build/fuzz/sql/*.test`, ready for `tests/sql`.
+
+```
+./x run -- uv run python -u tools/fuzz/sql.py --seed 1 --count 200 --kind all     # input N of seed S replays
+```
+
 ## Build steps: making what the program embeds
 
 A program that embeds a directory another tool makes (a Vite or esbuild front end, generated assets) says how it
@@ -775,7 +788,7 @@ peaked at 8.3 GB on the 2026-11-28 compiler.
 
 ## `charmi.lock` and the toolchain
 
-`web = "toolchain"` means "follow the toolchain's copy".  Every first-party package under `pkg/` (`image`, `linalg`,
+`web = "toolchain"` means "follow the toolchain's copy".  Every first-party package under `pkg/` (`errors`, `image`, `linalg`,
 `pdf`, `wasm`, `web`) is shipped this way: `pdf = "toolchain"`, `charmi add pdf`.  The list is `project.FIRST_PARTY`, kept equal
 to `pkg/` by `tests/unit/test_first_party_table.py`; any other name is a path or a git dependency (`K0001`).
 Unlike Go's standard library (implicit imports with no manifest entry or lock) or Cargo (crates fetched from a registry),
@@ -1003,7 +1016,7 @@ default.
 - **Man page, default config, `[package.dist] etc`, and completions**: `@cli.app` programs automatically emit
   `share/man/man1/NAME.1` (flags, environment variables, config layering and instances; referenced by
   `Documentation=man:NAME(1)`), `etc/NAME/FILE.toml` (every config field with its doc comment and commented-out
-  default, installed as a conffile in `.deb`/`.rpm` and via `pkgetc.install` in Homebrew), and bash/zsh/fish
+  default, a `%config(noreplace)` file in `.rpm`, in `.deb` a default under `usr/share/NAME/etc-defaults/` that `postinst` copies to `/etc` only when absent (never a dpkg conffile: an upgrade over an edited file must not prompt; `purge` removes it), and via `pkgetc.install` in Homebrew), and bash/zsh/fish
   completions.  `[package.dist] etc = [...]` stages additional conffiles under `etc/NAME/`, staging each string
   entry by its basename (e.g. `"data/dist/app.toml"` -> `etc/NAME/app.toml`) and accepting `{ src = "...", dst = "..." }`
   for an explicit destination below `etc/NAME/` (overriding a generated file at the same path when desired),

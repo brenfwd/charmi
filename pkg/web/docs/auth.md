@@ -117,11 +117,44 @@ https://tailscale.com/kb/1537/grants-app-capabilities (the `app` section of a gr
 
 ## Cross-site requests (CSRF)
 
-Nothing to write: std.http refuses a POST, PUT, PATCH or DELETE that a browser says another site sent (403 with
-the reason) before the provider chain runs.  Cookie principals (`Provider.Session`, and the proxy and localhost
-ones a browser reaches) are covered by it; `Provider.Bearer` requests without a cookie are exempt, since no page
-can forge the header.  A webhook route opts out with `.cross_origin()`; sockets check `Origin` before the upgrade.
-README "Security" and docs/decisions/unassigned/csrf-default.md have the details.
+On by default, nothing to write.  std.http refuses a POST, PUT, PATCH or DELETE that a browser says another site
+sent (403 with the reason) before the provider chain runs, for every route:
+
+1. `Sec-Fetch-Site` when present: `same-origin` or `none` pass, anything else is refused.
+2. Else `Origin` must name the request's `Host` (`https://` always; `http://` only for localhost, IP literals or a
+   name in `Options.hosts`).
+3. Else `Referer`'s origin must (old browsers).
+4. None of them (curl, another server): passes, since a browser always sends one.
+
+Exempt: safe methods (GET, HEAD, OPTIONS), and a request with `Authorization: Bearer` and no `Cookie` (no page can
+forge it), so a bearer-token API needs nothing.  Session cookies are `HttpOnly`, `Secure` and `SameSite=Lax`.
+
+| Need | Write |
+|---|---|
+| a webhook with its own signature | `http.post("/hooks/x", hook).cross_origin()` (or `web.post(..).cross_origin()`) |
+| a front end on another origin that calls with cookies | `http.Options.default().trust_origins(&["https://admin.example.com"])` |
+| a public cross-site API | `Options.default().cross_origin()` |
+| defense in depth for a form | `sessions.csrf_field(req)` in the template, `sessions.csrf_valid(req, submitted)` in the handler |
+
+The token is session-bound: `base64url(HMAC-SHA256(session key, "csrf-v1:" + cookie value))` (aws-lc through
+`std.crypto`), compared in constant time (`Tag.verify`).  It changes with every login; the page puts it in the form
+(`csrf_field` yields `<input type="hidden" name="csrf_token" value="..">`) or in an `X-CSRF-Token` header
+(`web.CSRF_FIELD`, `web.CSRF_HEADER`), and the handler checks it.  Apps need it only for what the headers cannot
+cover; the default already stops a cross-site form post.
+
+Compared with other frameworks:
+
+| | Default | Mechanism | Per-route opt-out |
+|---|---|---|---|
+| Charmi web | on, zero config | `Sec-Fetch-Site`, `Origin`, `Referer` vs `Host`; optional session-bound token | `.cross_origin()` |
+| Go 1.25 `CrossOriginProtection` | opt in (wrap the mux) | `Sec-Fetch-Site`, then `Origin` vs `Host`; no token | `AddInsecureBypassPattern` |
+| Rails | on (`protect_from_forgery`) | per-session token in every form and header; `Sec-Fetch-Site` since 8 | `skip_forgery_protection` |
+| Django | on (`CsrfViewMiddleware`) | token cookie plus form field or header; `Origin`/`Referer` check on HTTPS | `@csrf_exempt` |
+
+Unlike Rails and Django, no token is needed in forms or `fetch` calls: the browser's own headers decide, and the
+token is an extra.  Unlike Go's, it is on without wrapping the server.  Sockets check `Origin` before the upgrade.
+README "Security" has a summary.
+
 ## Audit fields
 
 Pass `who.id` to the ORM (`actor = $who.id`, `created_by = $who.id`).

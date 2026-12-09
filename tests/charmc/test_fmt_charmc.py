@@ -329,6 +329,31 @@ class CliTests(Tmp):
         self.assertEqual((r2.returncode, r2.stdout, r2.stderr), (0, want, ""))
 
 
+class SweepTests(Tmp):
+    def test_tests_and_std_format_twice_without_internal_errors(self) -> None:
+        # Every repository .charmi file (tests/backlog holds the known fmt_hug_not_idempotent repro): no I0001 on the first or second pass, and the second pass changes nothing.
+        for top in ("tests", "std"):
+            shutil.copytree(os.path.join(ROOT, top), os.path.join(self.dir, top),
+                            ignore=shutil.ignore_patterns("*.in", "*.json", "*.so", "*.a", "backlog"))
+        first = run(["."], self.dir, timeout=900)
+        self.assertNotIn("I0001", first.stderr)
+        snapshot = self.read_tree()
+        second = run(["."], self.dir, timeout=900)
+        self.assertNotIn("I0001", second.stderr)
+        again = self.read_tree()
+        for path, text in snapshot.items():
+            with self.subTest(file=path):
+                self.assertEqual(again[path], text, "not idempotent")
+
+    def read_tree(self) -> dict[str, str]:
+        out = {}
+        for base, _, names in os.walk(self.dir):
+            for n in names:
+                if n.endswith(".charmi"):
+                    out[os.path.join(base, n)] = read(os.path.join(base, n))
+        return out
+
+
 class PerfTests(unittest.TestCase):
     def test_charmc_src_and_std_check_runs_clean(self) -> None:
         # The whole tree formats without an internal error.  (It had a 28 s wall-clock budget; speed

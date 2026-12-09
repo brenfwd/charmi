@@ -1,0 +1,247 @@
+// errors.scrub: what never reaches the database.  Query strings and fragments, credentials in a URL, cookies,
+// authorization headers, e-mail addresses and token-shaped words are removed before an event is stored.  The
+// browser sends what it captured; this is the server's backstop, applied to every field of an event.
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.testing
+
+/// What replaces a removed value.
+pub const REDACTED: []u8 = "[redacted]"
+
+/// The shortest run of token characters taken for a secret (a session id, an API key, a JWT).
+const TOKEN_MIN: usize = 32
+
+/// Appends the URL `u` without its query, fragment and `user:password@`: `https://u:p@h/a?x=1#f` becomes
+/// `https://h/a`.  A path or a relative URL is kept as it is, minus its query and fragment.
+pub fn url(u: []u8, out: &mut List(u8)) AllocError!void {
+    var end = u.len
+    for i in 0usize..u.len {
+        if u[i] == b'?' or u[i] == b'#' {
+            end = i
+            break
+        }
+    }
+    let head = u.slice(0, end) ?? ""
+    let after_scheme = match mem.index_of_slice(u8, head, "://") {
+        Some(i) => i + 3,
+        None => 0,
+    }
+    // Userinfo ends at the last `@` before the first `/` of the authority.
+    var path_at = head.len
+    for i in after_scheme..head.len {
+        if head[i] == b'/' {
+            path_at = i
+            break
+        }
+    }
+    var at_sign: ?usize = None
+    for i in after_scheme..path_at { if head[i] == b'@' { at_sign = Some(i) } }
+    out.extend_from_slice(head.slice(0, after_scheme) ?? "")?
+    let rest_from = match at_sign {
+        Some(i) => i + 1,
+        None => after_scheme,
+    }
+    out.extend_from_slice(head.slice(rest_from, head.len) ?? "")
+}
+
+/// Whether the request or response header `name` (any case) carries a secret: never stored, whoever asks.
+pub fn secret_header(name: []u8) bool {
+    for known in &SECRET_HEADERS {
+        if equal_fold(name, known) { return true }
+    }
+    ends_with_fold(name, "-token") or
+        ends_with_fold(name, "-secret") or
+        ends_with_fold(name, "-key")
+}
+
+/// Appends a stack trace as `text` does, and without the query of any URL in it (`app.js?v=3:1:2`).
+pub fn stack(s: []u8, out: &mut List(u8)) AllocError!void {
+    var start: usize = 0
+    var i: usize = 0
+    while i < s.len {
+        if s[i] == b'?' {
+            text(s.slice(start, i) ?? "", out)?
+            i = after_query(s, i)
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    text(s.slice(start, s.len) ?? "", out)
+}
+
+/// Where the query of a URL that starts at `from` (a `?`) ends: at the `)`, the space or the `:line` after the URL.
+pub fn after_query(t: []u8, from: usize) usize {
+    var i = from
+    while i < t.len and
+        t[i] != b')' and
+        t[i] != b' ' and
+        not (t[i] == b':' and is_digit(byte_at(t, i + 1))) {
+        i += 1
+    }
+    i
+}
+
+/// The byte at `i`, 0 past the end.
+pub fn byte_at(s: []u8, i: usize) u8 { *(s.get(i) ?? &0) }
+
+/// Whether `c` is an ASCII digit.
+pub fn is_digit(c: u8) bool { c >= b'0' and c <= b'9' }
+
+const SECRET_HEADERS: [_][]u8 = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-api-key",
+]
+
+/// Appends the value of header `name` as it may be stored: `[redacted]` for a secret header, the URL scrubbed for
+/// `Referer` and `Location`, else the value as it is.
+pub fn header_value(name: []u8, value: []u8, out: &mut List(u8)) AllocError!void {
+    if secret_header(name) {
+        return out.extend_from_slice(REDACTED)
+    }
+    if equal_fold(name, "referer") or equal_fold(name, "location") {
+        return url(value, out)
+    }
+    text(value, out)
+}
+
+/// Appends free text (a message, a breadcrumb) with e-mail addresses and token-shaped words replaced by `[email]`
+/// and `[token]`.  Words split on whitespace, quotes, brackets and commas; stack frames survive (a path with
+/// dots and slashes is short or has no run of 32 token characters).
+pub fn text(s: []u8, out: &mut List(u8)) AllocError!void {
+    var start: usize = 0
+    for i in 0usize..s.len {
+        let c = s[i]
+        if is_separator(c) {
+            word(s.slice(start, i) ?? "", out)?
+            out.push(c)?
+            start = i + 1
+        }
+    }
+    word(s.slice(start, s.len) ?? "", out)
+}
+
+fn word(w: []u8, out: &mut List(u8)) AllocError!void {
+    if looks_like_email(w) { return out.extend_from_slice("[email]") }
+    if looks_like_token(w) { return out.extend_from_slice("[token]") }
+    out.extend_from_slice(w)
+}
+
+fn is_separator(c: u8) bool {
+    c == b' ' or
+        c == b'\n' or
+        c == b'\t' or
+        c == b'\r' or
+        c == b'"' or
+        c == b'\'' or
+        c == b'(' or
+        c == b')' or
+        c == b'[' or
+        c == b']' or
+        c == b'<' or
+        c == b'>' or
+        c == b',' or
+        c == b';' or
+        c == b'{' or
+        c == b'}'
+}
+
+// `local@domain.tld`: an `@` with something before it and a dot after it, not at the end.
+fn looks_like_email(w: []u8) bool {
+    let at = mem.index_of(w, b'@') ?? return false
+    if at == 0 { return false }
+    let domain = w.slice(at + 1, w.len) ?? ""
+    match mem.index_of(domain, b'.') {
+        Some(d) => d > 0 and d + 1 < domain.len,
+        None => false,
+    }
+}
+
+// A run of token characters at least `TOKEN_MIN` long, with a digit in it (a long identifier is not a secret).
+fn looks_like_token(w: []u8) bool {
+    if w.len < TOKEN_MIN { return false }
+    var digits = false
+    for c in w {
+        let alnum = (c >= b'a' and c <= b'z') or
+            (c >= b'A' and c <= b'Z') or
+            (c >= b'0' and c <= b'9')
+        if not (alnum or c == b'-' or c == b'_' or c == b'+' or c == b'=') { return false }
+        if c >= b'0' and c <= b'9' { digits = true }
+    }
+    digits
+}
+
+fn lower(c: u8) u8 { if c >= b'A' and c <= b'Z' { c + 32 } else { c } }
+
+/// Whether `a` and `b` are the same ASCII text ignoring case.
+pub fn equal_fold(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if lower(a[i]) != lower(b[i]) { return false }
+    }
+    true
+}
+
+fn ends_with_fold(a: []u8, suffix: []u8) bool {
+    if a.len < suffix.len { return false }
+    equal_fold(a.slice(a.len - suffix.len, a.len) ?? "", suffix)
+}
+
+fn url_of(alloc: mem.Allocator, u: []u8) !List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    url(u, &mut out)?
+    Ok(out)
+}
+
+fn text_of(alloc: mem.Allocator, s: []u8) !List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    text(s, &mut out)?
+    Ok(out)
+}
+
+test "a URL loses its query, fragment and credentials" (alloc: mem.Allocator) {
+    defer let a = url_of(alloc, "https://u:pw@example.com/a/b?token=abc&x=1#frag")?
+    testing.expect_eq([]u8, "https://example.com/a/b", a.as_slice())?
+    defer let b = url_of(alloc, "/recipes/42?session=s3cret")?
+    testing.expect_eq([]u8, "/recipes/42", b.as_slice())?
+    defer let c = url_of(alloc, "https://example.com:8443/x")?
+    testing.expect_eq([]u8, "https://example.com:8443/x", c.as_slice())?
+    defer let d = url_of(alloc, "https://example.com?x=1")?
+    testing.expect_eq([]u8, "https://example.com", d.as_slice())?
+}
+
+test "headers with secrets are never stored" (alloc: mem.Allocator) {
+    testing.expect(secret_header("Authorization"))?
+    testing.expect(secret_header("COOKIE"))?
+    testing.expect(secret_header("Set-Cookie"))?
+    testing.expect(secret_header("X-Custom-Token"))?
+    testing.expect(not secret_header("User-Agent"))?
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    header_value("Cookie", "sid=abc", &mut out)?
+    testing.expect_eq([]u8, REDACTED, out.as_slice())?
+    var r = List(u8).init(alloc)
+    defer r.deinit()
+    header_value("Referer", "https://e.com/p?q=secret", &mut r)?
+    testing.expect_eq([]u8, "https://e.com/p", r.as_slice())?
+}
+
+test "text loses e-mail addresses and token-shaped words" (alloc: mem.Allocator) {
+    defer let a = text_of(
+        alloc,
+        "failed for ada@example.com with key 0123456789abcdef0123456789abcdef01",
+    )?
+    testing.expect_eq([]u8, "failed for [email] with key [token]", a.as_slice())?
+    defer let b = text_of(alloc, "TypeError: x is undefined (at https://e.com/app.js:1:2)")?
+    testing.expect_eq(
+        []u8,
+        "TypeError: x is undefined (at https://e.com/app.js:1:2)",
+        b.as_slice(),
+    )?
+}

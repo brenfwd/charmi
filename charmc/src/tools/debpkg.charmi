@@ -33,6 +33,17 @@ const KIB: u64 = 1024
 /// The tars of a .deb hold paths below `./`.
 const TAR_TOP: []u8 = "."
 const CONF_DIR: []u8 = "etc/"
+/// A config file `etc/R` of the package `N` is not a dpkg conffile (dpkg would prompt when the admin edited it and
+/// the package changes it): the .deb ships the pristine default as `usr/share/N/etc-defaults/R.default`, and
+/// `postinst` copies it to `/etc/R` only when that is absent.  `purge` removes the copy.
+const DEFAULTS_SUB: []u8 = "etc-defaults/"
+const DEFAULT_SUFFIX: []u8 = ".default"
+const SHARE_DIR: []u8 = "usr/share/"
+/// The first lines of every maintainer script.
+const SCRIPT_HEAD: []u8 =
+    \\#!/bin/sh
+    \\set -e
+    \\
 const UNIT_DIR: []u8 = "lib/systemd/system/"
 const UNIT_SUFFIXES: [_][]u8 = [".service", ".socket", ".timer", ".path", ".target"]
 const MAN_DIR: []u8 = "usr/share/man/"
@@ -449,26 +460,123 @@ fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.S
             push_quoted(&mut restart, *u)?
         }
     }
-    defer var conffiles = List(u8).init(alloc)
-    for p in conf_list.iter() { push_conffile(&mut conffiles, *p)? }
+    defer var conf = ConfScripts.init(alloc)
+    conf.build(c.name, conf_list.as_slice())?
     defer var text = List(u8).init(alloc)
     control_text(c, (bytes +% KIB -% 1) / KIB, &mut text)?
     let _ = control.put("control", text.as_slice(), false)?
-    if conffiles.len() > 0 { let _ = control.put("conffiles", conffiles.as_slice(), false)? }
     // a template with other units keeps the plain scripts (they enable those units; the template is skipped)
     if templates.len() > 0 and targets.len() == units.len() {
-        stage_instance_scripts(targets.as_slice(), templates.as_slice(), control)?
+        stage_instance_scripts(targets.as_slice(), templates.as_slice(), &conf, control)?
     } else if units.len() > 0 {
-        stage_unit_scripts(units.as_slice(), restart.as_slice(), sockets.as_slice(), control)?
+        stage_unit_scripts(
+            units.as_slice(),
+            restart.as_slice(),
+            sockets.as_slice(),
+            &conf,
+            control,
+        )?
+    } else if conf.postinst.len() > 0 {
+        put_script(control, "postinst", conf.postinst.as_slice(), "")?
+        put_script(control, "postrm", conf.postrm.as_slice(), "")?
     }
     Ok()
 }
 
-// One `conffiles` line: `path` made absolute.
-fn push_conffile(out: &mut List(u8), path: []u8) Abort!void {
+/// `usr/share/N/etc-defaults/`: where the .deb keeps the pristine config files.
+fn defaults_dir(name: []u8, out: &mut List(u8)) Abort!void {
+    out.extend_from_slice(SHARE_DIR)?
+    out.extend_from_slice(name)?
     out.push(b'/')?
-    out.extend_from_slice(path)?
-    out.push(b'\n')?
+    Ok(out.extend_from_slice(DEFAULTS_SUB)?)
+}
+
+// `text` in single quotes for sh, a quote inside as `'\\''`.
+fn sh_quote(out: &mut List(u8), text: []u8) Abort!void {
+    out.push(b'\'')?
+    for b in text {
+        if b == b'\'' { out.extend_from_slice("'\\''")? } else { out.push(b)? }
+    }
+    Ok(out.push(b'\'')?)
+}
+
+// `/` + `path`, shell-quoted; with `dir_only` the part before the last `/`.
+fn sh_abs(out: &mut List(u8), path: []u8, dir_only: bool) Abort!void {
+    var end = path.len
+    if dir_only {
+        end = 0
+        for i in 0..path.len {
+            if path[i] == b'/' { end = i }
+        }
+    }
+    defer var abs = List(u8).init(out.alloc)
+    abs.push(b'/')?
+    abs.extend_from_slice(path.slice(0, end) ?? "")?
+    sh_quote(out, abs.as_slice())
+}
+
+/// The `postinst` and `postrm` fragments for the config files: create each `/etc/R` from its default only when it
+/// is absent (never overwriting an edit), remove them on purge.  Both are "" without config files.
+const ConfScripts = struct {
+    postinst: List(u8),
+    postrm: List(u8),
+
+    fn init(alloc: mem.Allocator) ConfScripts {
+        ConfScripts { postinst: List(u8).init(alloc), postrm: List(u8).init(alloc) }
+    }
+
+    fn deinit(self: Self) void {
+        let ConfScripts { postinst, postrm } = self
+        postinst.deinit()
+        postrm.deinit()
+    }
+
+    fn build(self: &mut Self, name: []u8, conf_list: [][]u8) Abort!void {
+        if conf_list.len == 0 { return Ok() }
+        defer var defaults = List(u8).init(self.postinst.alloc)
+        defaults_dir(name, &mut defaults)?
+        self.postinst.extend_from_slice("if [ \"$1\" = configure ]; then\n")?
+        self.postrm.extend_from_slice("if [ \"$1\" = purge ]; then\n")?
+        for p in conf_list {
+            let rest = p.slice(CONF_DIR.len, p.len) ?? ""
+            defer var default = List(u8).init(self.postinst.alloc)
+            default.extend_from_slice(defaults.as_slice())?
+            default.extend_from_slice(rest)?
+            default.extend_from_slice(DEFAULT_SUFFIX)?
+            self.postinst.extend_from_slice("    [ -e ")?
+            sh_abs(&mut self.postinst, p, false)?
+            self.postinst.extend_from_slice(" ] || { mkdir -p ")?
+            sh_abs(&mut self.postinst, p, true)?
+            self.postinst.extend_from_slice(" && cp -p ")?
+            sh_abs(&mut self.postinst, default.as_slice(), false)?
+            self.postinst.push(b' ')?
+            sh_abs(&mut self.postinst, p, false)?
+            self.postinst.extend_from_slice("; }\n")?
+            self.postrm.extend_from_slice("    rm -f ")?
+            sh_abs(&mut self.postrm, p, false)?
+            self.postrm.extend_from_slice("\n    rmdir --ignore-fail-on-non-empty ")?
+            sh_abs(&mut self.postrm, p, true)?
+            self.postrm.extend_from_slice(" 2>/dev/null || true\n")?
+        }
+        self.postinst.extend_from_slice("fi\n")?
+        Ok(self.postrm.extend_from_slice("fi\n")?)
+    }
+}
+
+// The maintainer script `name`: the head, the config `block`, then `body` (a template that starts with the head, or "").
+fn put_script(control: &mut packager.Staging, name: []u8, block: []u8, body: []u8) Abort!void {
+    defer var text = List(u8).init(control.names.alloc)
+    text.extend_from_slice(SCRIPT_HEAD)?
+    text.extend_from_slice(block)?
+    text.extend_from_slice(
+        body.slice(
+            if mem.starts_with(body, SCRIPT_HEAD) { SCRIPT_HEAD.len } else { body.len },
+            body.len,
+        )
+            ?? "",
+    )?
+    let _ = control.put(name, text.as_slice(), true)?
+    Ok()
 }
 
 // The instance glob of every template unit staged in `files`, appended to `list`.
@@ -495,6 +603,7 @@ fn push_instance_glob(list: &mut List(u8), unit: []u8) Abort!void {
 fn stage_instance_scripts(
     targets: []u8,
     templates: []u8,
+    conf: &ConfScripts,
     control: &mut packager.Staging,
 ) Abort!void {
     let alloc = control.names.alloc
@@ -504,10 +613,7 @@ fn stage_instance_scripts(
     defer var prerm = List(u8).init(alloc)
     let pre_vals: [_][]u8 = [templates]
     packager.expand(PRERM_INSTANCES, &TEMPLATES_KEY, &pre_vals, &mut prerm)?
-    let _ = control.put("postinst", postinst.as_slice(), true)?
-    let _ = control.put("prerm", prerm.as_slice(), true)?
-    let _ = control.put("postrm", SYSTEMD_RELOAD, true)?
-    Ok()
+    put_unit_scripts(control, conf, postinst.as_slice(), prerm.as_slice())
 }
 
 fn contains(text: []u8, part: []u8) bool { mem.index_of_slice(u8, text, part).is_some() }
@@ -525,6 +631,7 @@ fn stage_unit_scripts(
     units: []u8,
     restart: []u8,
     sockets: []u8,
+    conf: &ConfScripts,
     control: &mut packager.Staging,
 ) Abort!void {
     let vals: [_][]u8 = [units]
@@ -533,10 +640,19 @@ fn stage_unit_scripts(
     packager.expand(POSTINST, &POSTINST_KEYS, &postinst_vals, &mut postinst)?
     defer var prerm = List(u8).init(control.names.alloc)
     packager.expand(PRERM, &UNITS_KEY, &vals, &mut prerm)?
-    let _ = control.put("postinst", postinst.as_slice(), true)?
-    let _ = control.put("prerm", prerm.as_slice(), true)?
-    let _ = control.put("postrm", SYSTEMD_RELOAD, true)?
-    Ok()
+    put_unit_scripts(control, conf, postinst.as_slice(), prerm.as_slice())
+}
+
+// `postinst`, `prerm`, `postrm` of a package with units: the config fragments come first.
+fn put_unit_scripts(
+    control: &mut packager.Staging,
+    conf: &ConfScripts,
+    postinst: []u8,
+    prerm: []u8,
+) Abort!void {
+    put_script(control, "postinst", conf.postinst.as_slice(), postinst)?
+    let _ = control.put("prerm", prerm, true)?
+    put_script(control, "postrm", conf.postrm.as_slice(), SYSTEMD_RELOAD)
 }
 
 // `text` left-justified in `width` bytes, space-padded (ar's header fields).  False: `text` overflows `width`.
@@ -605,8 +721,26 @@ pub fn stage_installed(
     files: &packager.Staging,
     data: &mut packager.Staging,
 ) Abort!bool {
+    stage_installed_in(alloc, files, data, "")
+}
+
+// `stage_installed`; with a non-empty `defaults` (`usr/share/N/etc-defaults/`) every `etc/R` file is staged there as
+// `R.default` instead of at `/etc/R` (see `DEFAULTS_SUB`).
+fn stage_installed_in(
+    alloc: mem.Allocator,
+    files: &packager.Staging,
+    data: &mut packager.Staging,
+    defaults: []u8,
+) Abort!bool {
     for it in files.items.iter() {
-        if it.is_symlink {
+        let rel = files.path_of(it)
+        if defaults.len > 0 and not it.is_symlink and mem.starts_with(rel, CONF_DIR) {
+            defer var path = List(u8).init(alloc)
+            path.extend_from_slice(defaults)?
+            path.extend_from_slice(rel.slice(CONF_DIR.len, rel.len) ?? "")?
+            path.extend_from_slice(DEFAULT_SUFFIX)?
+            if not data.put_mode(path.as_slice(), files.data_of(it), it.mode)? { return Ok(false) }
+        } else if it.is_symlink {
             defer var path = List(u8).init(alloc)
             installed_path(files.path_of(it), &mut path)?
             if not data.put_symlink(path.as_slice(), files.data_of(it))? { return Ok(false) }
@@ -629,7 +763,9 @@ pub fn write_deb(
 ) Abort!bool {
     if invalid_unit(files).is_some() { return Ok(false) }
     defer var data = packager.Staging.init(alloc)
-    if not stage_installed(alloc, files, &mut data)? { return Ok(false) }
+    defer var defaults = List(u8).init(alloc)
+    defaults_dir(c.name, &mut defaults)?
+    if not stage_installed_in(alloc, files, &mut data, defaults.as_slice())? { return Ok(false) }
     defer var doc = List(u8).init(alloc)
     doc.extend_from_slice("usr/share/doc/")?
     doc.extend_from_slice(c.name)?
@@ -746,12 +882,43 @@ test "conffiles for etc/, reload scripts for a unit" (alloc: mem.Allocator) {
     let _ = files.put("lib/systemd/system/greet.service", "[Unit]\n", false)?
     defer var control = packager.Staging.init(alloc)
     stage_control(&sample(), &files, &mut control)?
-    testing.expect(control.items.len() == 5)?  // control, conffiles, postinst, prerm, postrm
-    let conf = testing.expect_some(&packager.Item, control.items.get(1))?
-    testing.expect_eq([]u8, "conffiles", control.path_of(conf))?
-    testing.expect_eq([]u8, "/etc/greet/greet.toml\n", control.data_of(conf))?
-    let post = testing.expect_some(&packager.Item, control.items.get(2))?
+    testing.expect(control.items.len() == 4)?  // control, postinst, prerm, postrm: no conffiles
+    let post = testing.expect_some(&packager.Item, control.items.get(1))?
+    testing.expect_eq([]u8, "postinst", control.path_of(post))?
     testing.expect(post.mode == packager.MODE_EXEC)?
+    let text = control.data_of(post)
+    testing.expect(mem.starts_with(text, SCRIPT_HEAD))?
+    testing.expect(
+        contains(
+            text,
+            "[ -e '/etc/greet/greet.toml' ] || { mkdir -p '/etc/greet' && cp -p '/usr/share/greet/etc-defaults/greet/greet.toml.default' '/etc/greet/greet.toml'; }",
+        ),
+    )?
+    let rm = testing.expect_some(&packager.Item, control.items.get(3))?
+    testing.expect(
+        contains(control.data_of(rm), "\"$1\" = purge ]; then\n    rm -f '/etc/greet/greet.toml'"),
+    )?
+}
+
+test "config files without a unit get a postinst and postrm; the .deb ships defaults, not conffiles" (
+    alloc: mem.Allocator,
+) {
+    defer var files = packager.Staging.init(alloc)
+    let _ = files.put("bin/greet", "elf", true)?
+    let _ = files.put("etc/greet/it's.toml", "a = 1\n", false)?
+    defer var control = packager.Staging.init(alloc)
+    stage_control(&sample(), &files, &mut control)?
+    testing.expect_eq(3 as usize, control.items.len())?  // control, postinst, postrm
+    let post = testing.expect_some(&packager.Item, control.items.get(1))?
+    testing.expect(contains(control.data_of(post), "'/etc/greet/it'\\''s.toml'"))?
+    defer var data = packager.Staging.init(alloc)
+    testing.expect(stage_installed_in(alloc, &files, &mut data, "usr/share/greet/etc-defaults/")?)?
+    let conf = testing.expect_some(&packager.Item, data.items.get(1))?
+    testing.expect_eq(
+        []u8,
+        "usr/share/greet/etc-defaults/greet/it's.toml.default",
+        data.path_of(conf),
+    )?
 }
 
 test "the same files make the same .deb; paths install below /usr and /etc" (alloc: mem.Allocator) {
@@ -781,7 +948,7 @@ test "only bin, sbin, lib, libexec, share, include and etc have a place" (alloc:
     testing.expect(misplaced(&files) is Some("var/lib/greet/db"))?
     defer var control = packager.Staging.init(alloc)
     stage_control(&sample(), &files, &mut control)?
-    testing.expect(control.items.len() == 2)?  // control and conffiles; no unit, no scripts
+    testing.expect(control.items.len() == 3)?  // control, postinst, postrm (the config file's); no unit
 }
 
 test "man pages are gzip-compressed in data staging" (alloc: mem.Allocator) {

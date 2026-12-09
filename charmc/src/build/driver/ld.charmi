@@ -26,6 +26,7 @@ import build.driver.static_checks.SPAWN_CHDIR_UNRESOLVED
 import build.driver.static_checks.refused_static_libs
 import build.inputs
 import build.targets
+import build.vendored_embed
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -44,7 +45,202 @@ import std.process.Child
 import std.process.Command
 import std.process.ExitStatus
 import std.process.Stdio
+import std.target as host_target
 import std.testing
+import support.numfmt
+import support.sys
+
+/// Tracks Linux anonymous `memfd_create` descriptors created for one in-process `lld` invocation,
+/// closing them all on `deinit`.
+pub const MemFds = struct {
+    fds: List(i32),
+
+    pub fn init(alloc: Allocator) MemFds {
+        MemFds { fds: List(i32).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let MemFds { fds } = self
+        for fd in fds.as_slice() { sys.close_fd(fd) }
+        fds.deinit()
+    }
+
+    /// Creates a memfd holding `data`, appends `/proc/self/fd/<fd>` to `path_out`, and records it.
+    pub fn add(self: &mut Self, name_nul: []u8, data: []u8, path_out: &mut List(u8)) Abort!bool {
+        let fd = sys.memfd_from_bytes(name_nul, data)
+        if fd < 0 { return Ok(false) }
+        if self.fds.push(fd).is_err() {
+            sys.close_fd(fd)
+            return Err(Abort.OutOfMemory)
+        }
+        path_out.clear()
+        put(path_out, "/proc/self/fd/")?
+        match numfmt.fmt_i64(path_out, fd as i64, 10, false, 0, false) {
+            Ok(_) => Ok(true),
+            Err(_) => Err(Abort.OutOfMemory),
+        }
+    }
+}
+
+/// Decoded embedded vendored entries kept alive for the duration of `materialize_embedded_cmd`.
+const DecodedEntries = struct {
+    names: List(u8),
+    name_ends: List(usize),
+    streams: List(u8),
+    stream_ends: List(usize),
+
+    fn init(alloc: Allocator) DecodedEntries {
+        DecodedEntries {
+            names: List(u8).init(alloc),
+            name_ends: List(usize).init(alloc),
+            streams: List(u8).init(alloc),
+            stream_ends: List(usize).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let DecodedEntries { names, name_ends, streams, stream_ends } = self
+        names.deinit()
+        name_ends.deinit()
+        streams.deinit()
+        stream_ends.deinit()
+    }
+
+    fn find(self: &Self, name: []u8) ?[]u8 {
+        var n_start: usize = 0
+        var s_start: usize = 0
+        for i in 0..self.name_ends.len() {
+            let n_end = *(self.name_ends.get(i) ?? break)
+            let s_end = *(self.stream_ends.get(i) ?? break)
+            let n = self.names.as_slice().slice(n_start, n_end) ?? ""
+            if n == name { return self.streams.as_slice().slice(s_start, s_end) }
+            n_start = n_end
+            s_start = s_end
+        }
+        None
+    }
+
+    fn ensure(self: &mut Self, env: &Env, entry_name: []u8) Abort!bool {
+        if self.find(entry_name).is_some() { return Ok(true) }
+        defer var dec = List(u8).init(self.streams.alloc)
+        if not vendored_embed.decode_entry(env, entry_name, &mut dec)? { return Ok(false) }
+        put(&mut self.names, entry_name)?
+        self.name_ends.push(self.names.len())?
+        put(&mut self.streams, dec.as_slice())?
+        self.stream_ends.push(self.streams.len())?
+        Ok(true)
+    }
+
+    fn lookup_lib(self: &Self, lib_name: []u8) ?[]u8 {
+        defer var rel = List(u8).init(self.streams.alloc)
+        if rel.extend_from_slice("lib/lib").is_err() or
+            rel.extend_from_slice(lib_name).is_err() or
+            rel.extend_from_slice(".a").is_err() {
+            return None
+        }
+        var s_start: usize = 0
+        for i in 0..self.stream_ends.len() {
+            let s_end = *(self.stream_ends.get(i) ?? break)
+            let st = self.streams.as_slice().slice(s_start, s_end) ?? ""
+            if vendored_embed.find_file_in_stream(st, rel.as_slice()) is Some(bytes) {
+                return Some(bytes)
+            }
+            s_start = s_end
+        }
+        None
+    }
+}
+
+fn embedded_rel_of(path: []u8) []u8 {
+    if not vendored_embed.is_embedded(path) { return "" }
+    let rest = path.slice(vendored_embed.EMBED_PREFIX.len, path.len) ?? ""
+    let slash = mem.index_of(rest, b'/') ?? return ""
+    rest.slice(slash +% 1, rest.len) ?? ""
+}
+
+fn embedded_flag_entry(raw_cmd: []u8, idx: &mut usize, nw: usize) ?[]u8 {
+    let w = cheaders.word_at(raw_cmd, *idx)
+    *idx +%= 1
+    if mem.starts_with(w, "-L") and vendored_embed.is_embedded(w.slice(2, w.len) ?? "") {
+        return Some(vendored_embed.entry_name_of(w.slice(2, w.len) ?? ""))
+    }
+    if w == "-L" and *idx < nw and vendored_embed.is_embedded(cheaders.word_at(raw_cmd, *idx)) {
+        let e = vendored_embed.entry_name_of(cheaders.word_at(raw_cmd, *idx))
+        *idx +%= 1
+        return Some(e)
+    }
+    None
+}
+
+fn collect_embedded_entries(env: &Env, raw_cmd: []u8, decoded: &mut DecodedEntries) Abort!bool {
+    let nw = cheaders.word_count(raw_cmd)
+    var i: usize = 0
+    while i < nw {
+        let saved = i
+        if embedded_flag_entry(raw_cmd, &mut i, nw) is Some(e) {
+            if not decoded.ensure(env, e)? { return Ok(false) }
+            continue
+        }
+        let w = cheaders.word_at(raw_cmd, saved)
+        if vendored_embed.is_embedded(w) {
+            if not decoded.ensure(env, vendored_embed.entry_name_of(w))? { return Ok(false) }
+        }
+    }
+    Ok(true)
+}
+
+fn emit_rewritten_word(
+    w: []u8,
+    decoded: &DecodedEntries,
+    mfds: &mut MemFds,
+    fd_path: &mut List(u8),
+    out_cmd: &mut List(u8),
+) Abort!bool {
+    if vendored_embed.is_embedded(w) {
+        let st = decoded.find(vendored_embed.entry_name_of(w)) ?? return Ok(false)
+        let bytes = vendored_embed.find_file_in_stream(st, embedded_rel_of(w)) ?? return Ok(false)
+        if not mfds.add("embedded.a\x00", bytes, fd_path)? { return Ok(false) }
+        word(out_cmd, fd_path.as_slice())?
+        return Ok(true)
+    }
+    if mem.starts_with(w, "-l") and w.len > 2 {
+        if decoded.lookup_lib(w.slice(2, w.len) ?? "") is Some(bytes) {
+            if not mfds.add("embedded_lib.a\x00", bytes, fd_path)? { return Ok(false) }
+            word(out_cmd, fd_path.as_slice())?
+            return Ok(true)
+        }
+    }
+    word(out_cmd, w)?
+    Ok(true)
+}
+
+/// Rewrites an in-process `lld` argv (`raw_cmd`, NUL words) into `out_cmd`, turning any `embed:<entry>/...`
+/// inputs and `-l<lib>` resolved via `-Lembed:<entry>/lib` into Linux `/proc/self/fd/<memfd>` arguments.
+pub fn materialize_embedded_cmd(
+    env: &Env,
+    raw_cmd: []u8,
+    mfds: &mut MemFds,
+    out_cmd: &mut List(u8),
+) Abort!bool {
+    let alloc = out_cmd.alloc
+    defer var decoded = DecodedEntries.init(alloc)
+    if not collect_embedded_entries(env, raw_cmd, &mut decoded)? { return Ok(false) }
+    defer var fd_path = List(u8).init(alloc)
+    let nw = cheaders.word_count(raw_cmd)
+    var i: usize = 0
+    while i < nw {
+        let saved = i
+        if embedded_flag_entry(raw_cmd, &mut i, nw).is_some() { continue }
+        let w = cheaders.word_at(raw_cmd, saved)
+        if not emit_rewritten_word(w, &decoded, mfds, &mut fd_path, out_cmd)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn write_object_if_named(env: &Env, object: []u8, obj_path: []u8, ds: &mut Diagnostics) Abort!bool {
+    if obj_path.len == 0 { return Ok(true) }
+    write_object(env, object, obj_path, ds)
+}
 
 pub fn link_in(
     env: &Env,
@@ -61,13 +257,14 @@ pub fn link_in(
     stub: &mut List(u8),
     ds: &mut Diagnostics,
 ) Abort!bool {
-    if not write_object(env, object, obj_path, ds)? { return Ok(false) }
+    if not write_object_if_named(env, object, obj_path, ds)? { return Ok(false) }
     defer var cc = List(u8).init(ds.alloc())
     linker_words_for(env, triple, &mut cc)?
     if libc_dir.len > 0 {
-        let r = static_link(
+        return static_link(
             env,
             cc.as_slice(),
+            object,
             obj_path,
             bitcode,
             output,
@@ -80,7 +277,6 @@ pub fn link_in(
             tmpdir,
             stub,
         )
-        return r
     }
     defer var words = List(u8).init(ds.alloc())
     put(&mut words, &cc)?
@@ -385,12 +581,135 @@ pub fn strip(s: []u8) []u8 {
     s.slice(a, b) ?? ""
 }
 
+fn prepare_pie_stub(
+    env: &Env,
+    triple: []u8,
+    use_memfd: bool,
+    tmpdir: []u8,
+    stub: &mut List(u8),
+    mfds: &mut MemFds,
+    mem_stub: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if not use_memfd {
+        put(stub, tmpdir)?
+        put(stub, "/rstart.o")?
+        return write_rstart(env, triple, stub, ds)
+    }
+    defer var rbytes = List(u8).init(ds.alloc())
+    if not emit_rstart_bytes(triple, &mut rbytes, ds)? { return Ok(false) }
+    if not mfds.add("rstart.o\x00", rbytes.as_slice(), mem_stub)? {
+        return f0201(ds, "cannot create memfd for linking", "", "")
+    }
+    Ok(true)
+}
+
+fn prepare_lld_main_input(
+    env: &Env,
+    use_memfd: bool,
+    object: []u8,
+    obj_path: []u8,
+    bitcode: []u8,
+    mfds: &mut MemFds,
+    out_path: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if use_memfd {
+        let payload = if bitcode.len > 0 { bitcode } else { object }
+        let mname: []u8 = if bitcode.len > 0 { "main.bc\x00" } else { "main.o\x00" }
+        if not mfds.add(mname, payload, out_path)? {
+            return f0201(ds, "cannot create memfd for linking", "", "")
+        }
+        return Ok(true)
+    }
+    if bitcode.len > 0 {
+        put(out_path, obj_path)?
+        put(out_path, ".bc")?
+        return write_object(env, bitcode, out_path, ds)
+    }
+    put(out_path, obj_path)?
+    Ok(true)
+}
+
+fn run_in_process_static_link(
+    env: &Env,
+    use_memfd: bool,
+    libc_dir: []u8,
+    arch: []u8,
+    object: []u8,
+    obj_path: []u8,
+    bitcode: []u8,
+    output: []u8,
+    link_args: []u8,
+    libs: []u8,
+    stub_path: []u8,
+    mfds: &mut MemFds,
+    cmd: &mut List(u8),
+    text: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!?i64 {
+    defer var main_input = List(u8).init(ds.alloc())
+    if not prepare_lld_main_input(
+        env,
+        use_memfd,
+        object,
+        obj_path,
+        bitcode,
+        mfds,
+        &mut main_input,
+        ds,
+    )? {
+        return Ok(None)
+    }
+    defer var raw_cmd = List(u8).init(ds.alloc())
+    staticlink.lld_link_command(
+        libc_dir,
+        arch,
+        main_input.as_slice(),
+        output,
+        link_args,
+        libs,
+        stub_path,
+        if bitcode.len > 0 { LTO_LINK_ARGS } else { "" },
+        &mut raw_cmd,
+    )?
+    if comptime host_target.is_linux() {
+        if not materialize_embedded_cmd(env, raw_cmd.as_slice(), mfds, cmd)? {
+            let _ = f0201(ds, "cannot materialize embedded archives for linking", "", "")?
+            return Ok(None)
+        }
+    } else {
+        put(cmd, raw_cmd.as_slice())?
+    }
+    let code = lld.link(ds.alloc(), lld.ELF, cmd, text)?
+    if not use_memfd and bitcode.len > 0 { _ = env.fs().remove_file(&main_input) }
+    Ok(Some(code))
+}
+
+fn refuse_non_clang_static(cc: []u8, ds: &mut Diagnostics) Abort!bool {
+    errdefer var j = List(u8).init(ds.alloc())
+    cheaders.shlex_join(&mut j, cc)?
+    let m = ds.mark()
+    ds.push("static builds need clang, but the C compiler is `")?
+    ds.push(&j)?
+    ds.push("`")?
+    let msg = ds.since(m)
+    j.deinit()
+    let id = ds.error("F0202", msg, None, diagnostics.EMPTY)?
+    let n = ds.text(
+        "a static link passes clang's `-static -nostdlib -nostartfiles` and the crt files of LLVM-libc; set `CC` to clang (or `zig cc -target ...`) or unset it",
+    )?
+    ds.add_note(id, n)?
+    Ok(false)
+}
+
 /// The static link of `link`: a static-PIE with the
 /// self-relocation entry written next to the object, checked after the
 /// link, or with `pie` false a non-PIE `ET_EXEC`.
 pub fn static_link(
     env: &Env,
     cc: []u8,
+    object: []u8,
     obj_path: []u8,
     bitcode: []u8,
     output: []u8,
@@ -414,58 +733,44 @@ pub fn static_link(
     }
     let arch = arch_text(targets.arch_of_triple(&t))
     let in_process = in_process_lld(env)
-    if not in_process and not staticlink.is_clang(cc) {
-        errdefer var j = List(u8).init(ds.alloc())
-        cheaders.shlex_join(&mut j, cc)?
-        let m = ds.mark()
-        ds.push("static builds need clang, but the C compiler is `")?
-        ds.push(&j)?
-        ds.push("`")?
-        let msg = ds.since(m)
-        j.deinit()
-        t.deinit()
-        let id = ds.error("F0202", msg, None, diagnostics.EMPTY)?
-        let n = ds.text(
-            "a static link passes clang's `-static -nostdlib -nostartfiles` and the crt files of LLVM-libc; set `CC` to clang (or `zig cc -target ...`) or unset it",
-        )?
-        ds.add_note(id, n)?
-        return Ok(false)
+    let use_memfd = comptime if host_target.is_linux() {
+        in_process and tmpdir.len == 0
+    } else {
+        false
     }
+    if not in_process and not staticlink.is_clang(cc) { return refuse_non_clang_static(cc, ds) }
     if not refused_static_libs(libs, ds)? {
         return Ok(false)
     }
-    if pie {
-        put(stub, tmpdir)?
-        put(stub, "/rstart.o")?
-        if not write_rstart(env, &t, &stub, ds)? {
-            return Ok(false)
-        }
+    defer var mfds = MemFds.init(ds.alloc())
+    defer var mem_stub = List(u8).init(ds.alloc())
+    if pie and
+        not prepare_pie_stub(env, &t, use_memfd, tmpdir, stub, &mut mfds, &mut mem_stub, ds)? {
+        return Ok(false)
     }
     defer var cmd = List(u8).init(ds.alloc())
     defer var text = List(u8).init(ds.alloc())
     var code: i64 = 0
     if in_process {
-        // `--release`'s full LTO: the program's bitcode instead of its object, and the vendored archives' bitcode
-        // (fat LTO objects) instead of their machine code.
-        defer var bc_path = List(u8).init(ds.alloc())
-        if bitcode.len > 0 {
-            put(&mut bc_path, obj_path)?
-            put(&mut bc_path, ".bc")?
-            if not write_object(env, bitcode, &bc_path, ds)? { return Ok(false) }
-        }
-        staticlink.lld_link_command(
+        let sp: []u8 = if use_memfd { mem_stub.as_slice() } else { stub.as_slice() }
+        code = run_in_process_static_link(
+            env,
+            use_memfd,
             libc_dir,
             arch,
-            if bitcode.len > 0 { bc_path.as_slice() } else { obj_path },
+            object,
+            obj_path,
+            bitcode,
             output,
             link_args,
             libs,
-            stub.as_slice(),
-            if bitcode.len > 0 { LTO_LINK_ARGS } else { "" },
+            sp,
+            &mut mfds,
             &mut cmd,
+            &mut text,
+            ds,
         )?
-        code = lld.link(ds.alloc(), lld.ELF, &cmd, &mut text)?
-        if bitcode.len > 0 { _ = env.fs().remove_file(&bc_path) }
+            ?? return Ok(false)
     } else {
         staticlink.static_link_command(
             cc,
@@ -497,7 +802,7 @@ pub fn static_link(
         if dup.len > 0 {
             defer var defined = staticlink.Syms.init(env.allocator())
             defer var undefined = staticlink.Syms.init(env.allocator())
-            elf.file_symbols(env, obj_path, &mut defined, &mut undefined)?
+            elf.elf_symbols(object, &mut defined, &mut undefined)?
             defined.finish()?  // `contains` searches the sorted set
             dup_help = defined.contains(dup)
         }
@@ -556,6 +861,30 @@ pub fn static_link(
     Ok(true)
 }
 
+// The self-relocation entry's object bytes for `triple` appended to `obj_out` (in memory).
+pub fn emit_rstart_bytes(triple: []u8, obj_out: &mut List(u8), ds: &mut Diagnostics) Abort!bool {
+    defer var ir = List(u8).init(ds.alloc())
+    self_relocation_ir(triple, &mut ir)?
+    var out = backend.emit_out(ds.alloc())
+    let r = backend.self_relocation_object(ds.alloc(), &ir, triple, &mut out)
+    let ok = match r {
+        Ok(b) => b,
+        Err(e) => {
+            backend.emit_out_free(out)
+            return Err(e)
+        },
+    }
+    if not ok {
+        let err_res = f0201(ds, "LLVM failure: ", &out.err_text, LLVM_FAILURE_HELP)
+        backend.emit_out_free(out)
+        return err_res
+    }
+    let copied = put(obj_out, &out.object)
+    backend.emit_out_free(out)
+    copied?
+    Ok(true)
+}
+
 // The self-relocation entry's object for `triple` written to `path`.
 pub fn write_rstart(env: &Env, triple: []u8, path: []u8, ds: &mut Diagnostics) Abort!bool {
     defer var ir = List(u8).init(ds.alloc())
@@ -581,9 +910,9 @@ pub fn write_ir_object(
         },
     }
     if not ok {
-        let r2 = f0201(ds, "LLVM failure: ", &out.err_text, LLVM_FAILURE_HELP)
+        let err_res = f0201(ds, "LLVM failure: ", &out.err_text, LLVM_FAILURE_HELP)
         backend.emit_out_free(out)
-        return r2
+        return err_res
     }
     let w = write_object(env, &out.object, path, ds)
     backend.emit_out_free(out)

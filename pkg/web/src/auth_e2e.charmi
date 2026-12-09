@@ -9,6 +9,7 @@ import auth.Auth
 import auth.Principal
 import auth.Provider
 import harness
+import session
 import session.SessionCookie
 import session.User
 import sockets
@@ -25,7 +26,15 @@ import std.time
 // The longest summary a test reads back.
 const SUMMARY_MAX: usize = 512
 
-const App = struct { pub auth: Auth }
+const App = struct { pub auth: Auth, pub sessions: ?&SessionCookie = None }
+
+// A write that says "valid" when the `X-CSRF-Token` header is the session's token.
+fn token_form(app: &App, who: &Principal, req: &http.Request, res: &mut http.Response) !void {
+    let cookie = app.sessions ?? return Err(http.HttpError.Unauthorized)
+    let ok = cookie.csrf_valid(req, req.header(session.CSRF_HEADER) ?? "")
+    res.text(if ok { "valid" } else { "invalid" })?
+    Ok()
+}
 
 const Note = struct { pub n: i64 }
 
@@ -58,6 +67,8 @@ const ROUTES = auth.secure(
         auth.public(http.get("/healthz", health)),
         auth.get("/me", me),
         http.get("/plain", plain),
+        auth.public(http.post("/hook", plain).cross_origin()),
+        auth.post("/form", token_form),
         auth.require(auth.OPERATOR, http.get("/statusz", plain)),
         auth.require(is_ada, http.get("/ada", plain)),
         auth.require(
@@ -80,7 +91,7 @@ const TOKENS = [
 test "the route table shows what each route requires" {
     testing.expect_eq(
         []u8,
-        "GET /healthz  public\nGET /me  authenticated\nGET /plain  authenticated\nGET /statusz  operator\nGET /ada  check\nPOST /deploy  via(token) & any_of(ci)\nGET /ws  authenticated\nGET /fridge  cap(example.com/cap/fridgie)\nGET /fridge/admin  cap(example.com/cap/fridgie, role=admin)\n",
+        "GET /healthz  public\nGET /me  authenticated\nGET /plain  authenticated\nPOST /hook  public\nPOST /form  authenticated\nGET /statusz  operator\nGET /ada  check\nPOST /deploy  via(token) & any_of(ci)\nGET /ws  authenticated\nGET /fridge  cap(example.com/cap/fridgie)\nGET /fridge/admin  cap(example.com/cap/fridgie, role=admin)\n",
         auth.route_table(ROUTES).as_bytes(),
     )?
     testing.expect_eq(
@@ -333,4 +344,65 @@ test "a principal's caps from a list: web.cap matches any provider's grants" (en
     })?
     testing.expect_eq(u16, 200, got.0)?
     testing.expect_eq(u16, 403, got.1)?
+}
+
+test "CSRF: cross-site writes are refused, same-site and bearer ones pass, a route opts out, the token form works" (
+    env: Env,
+) {
+    defer env.finish()
+    let alloc = env.allocator()
+    defer let cookie = SessionCookie.init(alloc, "0123456789abcdef0123456789abcdef")?
+    let clock = env.clock()
+    defer let token = cookie.issue_token(alloc, User { email: "bob@example.com" }, clock.wall())?
+    defer let csrf = cookie.csrf_token_of(alloc, token.as_bytes()) ?? {
+        testing.expect(false)?
+        return Ok()
+    }
+    let app = App {
+        auth: Auth
+            .chain(&[Provider.Session, Provider.Bearer])
+            .sessions(&cookie, clock)
+            .tokens(&TOKENS),
+        sessions: Some(&cookie)
+    }
+    defer var sess = List(u8).init(alloc)
+    sess.extend_from_slice("Cookie: session=")?
+    sess.extend_from_slice(token.as_bytes())?
+    sess.extend_from_slice("\r\n")?
+    // `<method> <path>|<headers>`: the session cookie, then what the browser (or an attacker's page) adds.
+    defer var cross = List(u8).init(alloc)
+    cross.extend_from_slice("POST /form|Content-Length: 0\r\nSec-Fetch-Site: cross-site\r\n")?
+    cross.extend_from_slice(sess.as_slice())?
+    defer var same = List(u8).init(alloc)
+    same.extend_from_slice("POST /form|Content-Length: 0\r\nSec-Fetch-Site: same-origin\r\n")?
+    same.extend_from_slice(sess.as_slice())?
+    defer var origin = List(u8).init(alloc)
+    origin.extend_from_slice("POST /form|Content-Length: 0\r\nOrigin: https://evil.example\r\n")?
+    origin.extend_from_slice(sess.as_slice())?
+    defer var good = List(u8).init(alloc)
+    good.extend_from_slice(
+        "POST /form|Content-Length: 0\r\nSec-Fetch-Site: same-origin\r\nX-CSRF-Token: ",
+    )?
+    good.extend_from_slice(csrf.as_bytes())?
+    good.extend_from_slice("\r\n")?
+    good.extend_from_slice(sess.as_slice())?
+    defer var get = List(u8).init(alloc)
+    get.extend_from_slice("GET /me|Sec-Fetch-Site: cross-site\r\n")?
+    get.extend_from_slice(sess.as_slice())?
+    let reqs = [
+        cross.as_slice(),
+        origin.as_slice(),
+        same.as_slice(),
+        good.as_slice(),
+        get.as_slice(),
+        "POST /deploy|Content-Length: 0\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer ci-secret-0123456789\r\n",
+        "POST /hook|Content-Length: 0\r\nSec-Fetch-Site: cross-site\r\n",
+    ]
+    defer var got_list = List(u8).init(alloc)
+    summary(&env, &app, &reqs, &mut got_list)?
+    testing.expect_eq(
+        []u8,
+        "403 403 200:invalid 200:valid 200:bob@example.com 200:plain 200:plain ",
+        got_list.as_slice(),
+    )?
 }

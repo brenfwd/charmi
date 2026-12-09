@@ -67,6 +67,8 @@ pub const SpaOptions = struct {
     pub ops: health.OpsPaths,
     /// Whether they are (`without_ops()` turns them off).
     pub serve_ops: bool,
+    /// What packages add to the page's `<head>` (`with`), after the client's own tag.
+    pub head: []u8,
 
     /// `index.html`, `api/`, `assets/`, the client injected, `/healthz` and `/statusz`.
     pub fn default() SpaOptions {
@@ -77,7 +79,8 @@ pub const SpaOptions = struct {
             inject_client: true,
             manifest: None,
             ops: health.OpsPaths.default(),
-            serve_ops: true
+            serve_ops: true,
+            head: ""
         }
     }
 
@@ -95,12 +98,25 @@ pub const SpaOptions = struct {
         o
     }
 
+    /// These options with the `Snippet` of a package added to the page's `<head>`: `.with(errors.client())`.
+    pub fn with(self: Self, comptime snippet: Snippet) SpaOptions {
+        var o = self
+        o.head = text.concat(o.head, snippet.head)
+        o
+    }
+
     /// These options with a manifest (web.pwa).
     pub fn manifest(self: Self, m: pwa.Manifest) SpaOptions {
         var o = self
         o.manifest = Some(m)
         o
     }
+}
+
+/// Something a package adds to the app's page: `head` is HTML put before `</head>` (a `<script src=..>` of the
+/// package's own route, with its configuration in `data-*` attributes).  `SpaOptions.with(snippet)`.
+pub const Snippet = struct {
+    pub head: []u8,
 }
 
 /// The route that serves `d` as a single-page app (module doc): `http.get("/{*path}", ..)`, answering `/healthz`
@@ -143,13 +159,16 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
         const MANIFEST_JSON: []u8 = (opts.manifest ?? pwa.Manifest.named("")).json()
 
         // What `index` gets before `</head>`.
-        const HEAD: []u8 = comptime if not opts.inject_client {
-            ""
-        } else if opts.manifest.is_some() {
-            text.concat(pwa.MANIFEST_TAG, pwa_client_tag(Self.UPDATE))
-        } else {
-            CLIENT_TAG
-        }
+        const HEAD: []u8 = text.concat(
+            comptime if not opts.inject_client {
+                ""
+            } else if opts.manifest.is_some() {
+                text.concat(pwa.MANIFEST_TAG, pwa_client_tag(Self.UPDATE))
+            } else {
+                CLIENT_TAG
+            },
+            opts.head,
+        )
 
         /// Serves `req.param("path")` (or the whole path) from the tree, as the module doc says.
         pub fn serve(req: &http.Request, res: &mut http.Response) !void {
@@ -273,6 +292,24 @@ const HEX_END: usize = 65
 
 const INJECTED_SUFFIX: []u8 = "-web"
 
+// After the mark: a digest of `head`, so a build that adds or changes a snippet is not answered 304 for the page a
+// browser cached before; the closing quote follows.
+const HEAD_DIGITS: usize = 8
+const HEX_DIGITS: []u8 = "0123456789abcdef"
+const ETAG_LEN: usize = HEX_END + 4 + HEAD_DIGITS + 1
+
+// The first `HEAD_DIGITS` hex digits of the FNV-1a hash of `head`.
+fn head_digest(head: []u8) [8]u8 {
+    var h: u32 = 2166136261
+    for b in head { h = (h ^ b as u32) *% 16777619 }
+    var out: [8]u8 = [b'0'] ** 8
+    for i in 0usize..HEAD_DIGITS {
+        let shift = u32.try_from((7 - i) * 4) ?? 0
+        out[i] = *(HEX_DIGITS.get(((h >> shift) & 15) as usize) ?? &b'0')
+    }
+    out
+}
+
 fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, head: []u8) !void {
     _ = res.header("Cache-Control", REVALIDATE)
     let at = if head.len > 0 and not references_client(e.bytes) {
@@ -285,9 +322,11 @@ fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, hea
         return Ok()
     }
     let hex = e.hash_hex()
-    var tag: [70]u8 = [34u8] ** 70  // `"<64 hex>-web"`: the quotes stay
+    var tag: [ETAG_LEN]u8 = [34u8] ** ETAG_LEN  // `"<64 hex>-web<8 hex of head>"`: the quotes stay
     for i in 0usize..64 { tag[i + 1] = hex[i] }
     for k in 0usize..INJECTED_SUFFIX.len { tag[HEX_END + k] = INJECTED_SUFFIX[k] }
+    let digest = head_digest(head)
+    for k in 0usize..HEAD_DIGITS { tag[HEX_END + INJECTED_SUFFIX.len + k] = digest[k] }
     let etag: []u8 = &tag
     _ = res.header("ETag", etag)
     if req.header("if-none-match") is Some(want) and param.tag_listed(want, etag) {
@@ -620,3 +659,15 @@ test "a build id is 16 hex digits and depends on the tree" {
 }
 
 const TREE: embed.Dir = @embed_dir("testdata/site")
+
+test "a package's snippet is added to the options' head, and the page's ETag follows it" {
+    const OPTS = SpaOptions
+        .default()
+        .with(Snippet { head: "<script src=\"/a.js\"></script>\n" })
+        .with(Snippet { head: "<link rel=\"x\">\n" })
+    testing.expect_eq([]u8, "<script src=\"/a.js\"></script>\n<link rel=\"x\">\n", OPTS.head)?
+    const BASE = SpaOptions.default()
+    testing.expect_eq([]u8, "", BASE.head)?
+    testing.expect(not (&head_digest(OPTS.head) == &head_digest("")))?
+    testing.expect(&head_digest(OPTS.head) == &head_digest(OPTS.head))?
+}

@@ -1,0 +1,171 @@
+// End-to-end tests of the error routes: a real server on 127.0.0.1 and raw HTTP/1.1 clients (web.testing).
+// Ingest (same-origin only, limits, rate), scrubbing, grouping, the operator pages and their escaping, and the
+// capture of a failed request.
+import errors
+import std.collections.List
+import std.env.Env
+import std.http
+import std.mem
+import std.testing
+import std.time
+import store.Store
+import web
+
+const App = struct {
+    pub auth: web.Auth,
+    pub errors: Store,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let App { auth: _, errors } = self
+        errors.deinit()
+    }
+}
+
+fn boom(req: &http.Request, res: &mut http.Response) http.HttpError!void {
+    Err(http.HttpError.Internal)
+}
+
+const ROUTES = web.secure((errors.routes(), http.get("/boom", boom)))
+
+const TOKENS = [
+    web.ApiToken { token: "ci-secret-0123456789", id: "ci" },
+    web.ApiToken { token: "ops-secret-0123456789", id: "ops" },
+]
+
+const OPS: ([]u8, []u8) = ("Authorization", "Bearer ops-secret-0123456789")
+const CI: ([]u8, []u8) = ("Authorization", "Bearer ci-secret-0123456789")
+const SAME: ([]u8, []u8) = ("Sec-Fetch-Site", "same-origin")
+const CROSS: ([]u8, []u8) = ("Sec-Fetch-Site", "cross-site")
+
+const BUG: []u8 =
+    \\{"release": "build-1", "session": "visit-1", "reports": [{
+    \\  "kind": "error", "message": "Cannot read 12 of x for ada@example.com <script>alert(1)</script>",
+    \\  "stack": "TypeError\n    at render (https://e.com/app-3f9a1c2e.js?v=3:10:20)",
+    \\  "url": "https://e.com/p/7?token=s3cret#top",
+    \\  "crumbs": [{"t": 1, "kind": "nav", "message": "/p/7"}]}]}
+
+fn app_with(env: &Env, options: errors.Options, clock: &time.Clock) !App {
+    let store = errors.Store.open_with(env, ":memory:", options, clock).map_err(failed)?
+    Ok(App {
+        auth: web.Auth.chain(&[web.Provider.Bearer]).tokens(&TOKENS).operators(&["ops"]),
+        errors: store
+    })
+}
+
+fn failed(_: errors.StoreError) testing.TestError { testing.fail("the store did not open") }
+
+test "the route table: the script and ingest are public, the pages are for operators" {
+    testing.expect_eq(
+        []u8,
+        "GET /_errors/client.js  public\nPOST /_errors/report  public\nGET /_errors/groups  operator\nGET /_errors/groups/{id}  operator\nGET /boom  authenticated\n",
+        web.route_table(ROUTES).as_bytes(),
+    )?
+}
+
+test "ingest takes same-origin posts, refuses cross-site ones, and the pages are for operators" (
+    env: Env,
+) {
+    defer env.finish()
+    defer let clock = time.manual_clock()
+    defer var app = app_with(&env, errors.Options {}, &clock)?
+    let r = web.testing.serve(&env, &app, ROUTES, fn (c: &web.testing.Client) (
+        u16,
+        u16,
+        u16,
+        u16,
+        u16,
+        u16,
+        web.testing.Reply,
+        web.testing.Reply,
+    ) {
+        let plain: []([]u8, []u8) = &[SAME, ("Content-Type", "text/plain")]
+        (
+            c.post("/_errors/report", plain, BUG).status,
+            c.post("/_errors/report", &[CROSS], BUG).status,
+            c.post("/_errors/report", &[("Origin", "https://evil.example")], BUG).status,
+            c.get("/_errors/groups").status,
+            c.get_as("/_errors/groups", &[CI]).status,
+            c.get_as("/_errors/groups/999", &[OPS]).status,
+            c.get_as("/_errors/groups", &[OPS]),
+            c.get_as("/_errors/groups/1", &[OPS]),
+        )
+    })?
+    let (stored, cross, evil, anon, plain_user, missing, list, detail) = r
+    testing.expect_eq(u16, 204, stored)?
+    testing.expect_eq(u16, 403, cross)?
+    testing.expect_eq(u16, 403, evil)?
+    testing.expect_eq(u16, 401, anon)?
+    testing.expect_eq(u16, 403, plain_user)?
+    testing.expect_eq(u16, 404, missing)?
+    // The list and the detail show the error, scrubbed and escaped.
+    testing.expect_eq(u16, 200, list.status)?
+    testing.expect(has(list.text(), "Cannot read 12 of x for [email]"))?
+    testing.expect(has(list.text(), "&lt;script&gt;alert(1)&lt;/script&gt;"))?
+    testing.expect(not has(list.text(), "<script>"))?
+    testing.expect(not has(list.text(), "ada@example.com"))?
+    testing.expect(has(detail.text(), "https://e.com/p/7"))?
+    testing.expect(not has(detail.text(), "s3cret"))?
+    testing.expect(not has(detail.text(), "?v=3"))?
+    testing.expect(has(detail.text(), "visit-1"))?
+}
+
+test "ingest limits: body size, reports per batch, and the rate" (env: Env) {
+    defer env.finish()
+    defer let clock = time.manual_clock()
+    defer var app = app_with(&env, errors.Options { reports_per_sec: 1, burst: 3 }, &clock)?
+    defer var huge = List(u8).init(env.allocator())
+    for _ in 0usize..70000 { huge.push(b'x')? }
+    defer var many = List(u8).init(env.allocator())
+    many.extend_from_slice("{\"reports\": [")?
+    for i in 0usize..26 {
+        if i > 0 { many.push(b',')? }
+        many.extend_from_slice("{\"kind\": \"error\", \"message\": \"m\"}")?
+    }
+    many.extend_from_slice("]}")?
+    let big: []u8 = huge.as_slice()
+    let lots: []u8 = many.as_slice()
+    let r = web.testing.serve(&env, &app, ROUTES, fn |big, lots| (c: &web.testing.Client) [6]u16 {
+        let h: []([]u8, []u8) = &[SAME]
+        [
+            c.post("/_errors/report", h, big).status,
+            c.post("/_errors/report", h, lots).status,
+            c.post("/_errors/report", h, "not json").status,
+            c.post("/_errors/report", h, BUG).status,
+            c.post("/_errors/report", h, BUG).status,
+            c.post("/_errors/report", h, BUG).status,
+        ]
+    })?
+    // Too big a body is 413 before it is read (no token), too many reports or no JSON is 400 (a token each); the
+    // third and last token stores one batch, and the next two are 429.
+    testing.expect_eq([6]u16, [413, 400, 400, 204, 429, 429], r)?
+}
+
+test "a 5xx is stored with its request id and visit id, and grouped by route" (env: Env) {
+    defer env.finish()
+    defer let clock = time.manual_clock()
+    defer var app = app_with(&env, errors.Options {}, &clock)?
+    let r = web.testing.serve(&env, &app, ROUTES, fn (c: &web.testing.Client) (
+        u16,
+        u16,
+        web.testing.Reply,
+        web.testing.Reply,
+    ) {
+        let hdr: []([]u8, []u8) = &[CI, ("X-Request-Id", "req-42"), ("X-Charmi-Session", "visit-9")]
+        (
+            c.get_as("/boom", hdr).status,
+            c.get_as("/boom", &[CI]).status,
+            c.get_as("/_errors/groups", &[OPS]),
+            c.get_as("/_errors/groups/1", &[OPS]),
+        )
+    })?
+    testing.expect_eq(u16, 500, r.0)?
+    testing.expect_eq(u16, 500, r.1)?
+    testing.expect(has(r.2.text(), "GET /boom -&gt; 500"))?
+    testing.expect(has(r.2.text(), ">server<"))?
+    testing.expect(has(r.3.text(), "req-42"))?
+    testing.expect(has(r.3.text(), "visit-9"))?
+}
+
+fn has(hay: []u8, needle: []u8) bool { mem.index_of_slice(u8, hay, needle).is_some() }
