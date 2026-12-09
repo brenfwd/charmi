@@ -25,15 +25,10 @@ class StdManifestTests(unittest.TestCase):
                 f.write("")
             with open(os.path.join(pkg, "web", "charmi.toml"), "w") as f:
                 f.write('[package]\nname = "web"\n')
-            packed: list[str] = []
-
-            def capture(entry: str, _out: str) -> None:
-                for d, _, files in os.walk(entry):
-                    packed.extend(os.path.relpath(os.path.join(d, n), entry) for n in files)
-
-            with mock.patch.object(embed_vendored, "write_entry", capture):
-                embed_vendored.pack_std(out, src, pkg)
-            self.assertIn(os.path.join(".pkg", "web", "charmi.toml"), packed)
+            embed_vendored.pack_std(out, src, pkg)
+            data = embed_vendored.read_bytes(os.path.join(out, "std.cvp.000"))
+            packed = [name for name, _ in embed_vendored.decode_indexed(data)]
+            self.assertIn(".pkg/web/charmi.toml", packed)
             self.assertIn("mem.charmi", packed)
 
     def test_manifest_lists_every_std_chunk(self) -> None:

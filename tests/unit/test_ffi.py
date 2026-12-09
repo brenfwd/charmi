@@ -220,9 +220,19 @@ class LinkTests(unittest.TestCase):
             path = os.path.join(tmp, "p.charmi")
             with open(path, "w", encoding="utf-8") as f:
                 f.write("pub fn main() i32 { 0 }\n\ntest \"t\" { }\n")
+            # A plain build links from memory and needs no temporary directory; `[build] c_sources` does.
+            pkg = os.path.join(tmp, "pkg")
+            os.makedirs(os.path.join(pkg, "src"))
+            with open(os.path.join(pkg, "charmi.toml"), "w", encoding="utf-8") as f:
+                f.write('[package]\nname = "pkg"\n\n[build]\nc_sources = ["src/*.c"]\n')
+            with open(os.path.join(pkg, "src", "main.charmi"), "w", encoding="utf-8") as f:
+                f.write('extern "c" {\n    fn add_c(a: i32, b: i32) i32\n}\n\n'
+                        "pub fn main() i32 { unsafe { add_c(40, 2) } - 42 }\n")
+            with open(os.path.join(pkg, "src", "add.c"), "w", encoding="utf-8") as f:
+                f.write("int add_c(int a, int b) { return a + b; }\n")
             gone = os.path.join(tmp, "gone")
             env = dict(os.environ, TMPDIR=gone)
-            for cmd in (["build", path, "-o", os.path.join(tmp, "a.out")], ["run", path], ["test", path]):
+            for cmd in (["build", os.path.join(pkg, "src", "main.charmi"), "-o", os.path.join(tmp, "a.out")], ["run", path], ["test", path]):
                 r = subprocess.run([*compiler.command(), *cmd], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, env=env, timeout=300)
                 self.assertNotEqual(r.returncode, 0, cmd[0])
