@@ -17,6 +17,8 @@ import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import diagnostics.instances.drop_errors_since
+import diagnostics.instances.errors_since
 import diagnostics.oom
 import frontend.ast
 import frontend.ast.Ast
@@ -271,7 +273,8 @@ pub const Binding = struct {
 /// `MAX_INSTANCE_DEPTH`.  Without `body` (a pre-check call with a
 /// `ParamType` argument) only the signature is declared.
 /// `features`: the `,`-joined target features of a `@target_features`
-/// body it is made from ("" for none; spec 3.6).
+/// body it is made from ("" for none; spec 3.6).  `erased`: `FnSema.erased`
+/// of a new instance (0 but for `erased_dyn_instance`).
 fn new_inst_sym(x: resolve.Symbol, owner: ?TypeId, display: Text) resolve.Symbol {
     resolve.Symbol {
         name: x.name,
@@ -362,6 +365,7 @@ pub fn instantiate(
     short: Text,
     body: bool,
     features: []u8,
+    erased: u64,
 ) Abort!?SymId {
     // The key names the template by its symbol, not its link name: members of constructed types that spell
     // alike in link names (`Formatted(" {}", T)` and `Formatted(".{}", T)`) are different templates.
@@ -400,6 +404,7 @@ pub fn instantiate(
     fs.first_call = call_span
     fs.instance_text = display
     fs.short_text = short
+    fs.erased = erased
     errdefer var sfx = List(u8).init(ck.alloc)
     keys.link_suffix(&mut sfx, canon)?
     fs.link_suffix = text_of(ck, &sfx)?
@@ -533,7 +538,122 @@ fn type_arg_constraint(
 /// for the values `args` of its comptime parameters (in order; its run-time
 /// parameters take none), made and checked now if new, exactly as a call
 /// with those arguments would make it; None after an error (reported).
-pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Abort!?FnId {
+///
+/// `runtime` holds the values of the call's run-time parameters; when the instance is an erased one
+/// (`erased_dyn_instance`) it is replaced by the values of the instance's parameters, in order.
+pub fn dyn_instance(
+    ck: &mut Checker,
+    sym: SymId,
+    args: []DynArg,
+    span: Span,
+    runtime: &mut List(Value),
+) Abort!?FnId {
+    let decl = (ck.res.sym(sym) ?? return Err(Abort.Internal)).decl
+    let erasable = erasable_params(ck, sym, decl, args)?
+    if erasable != 0 {
+        if erased_dyn_instance(ck, sym, args, span, erasable)? is Some(inst) {
+            erased_call_args(ck, decl, args, erasable, runtime)?
+            return Ok(hfn_of(ck, inst))
+        }
+    }
+    if reusable_dyn_instance(ck, sym, decl, args)? is Some(found) {
+        let inst = ready_instance(ck, found, span, true)? ?? return Ok(None)
+        return Ok(hfn_of(ck, inst))
+    }
+    let inst = bound_dyn_instance(ck, sym, args, span, 0)? ?? return Ok(None)
+    Ok(hfn_of(ck, inst))
+}
+
+/// The comptime parameters of template `sym` that a call from comptime code with `args` can erase, as an
+/// `FnSema.erased` mask (decision comptime-value-params): every parameter is comptime and the body is one
+/// `comptime { .. }` block (`generics.comptime_block_only`), so the body only ever runs in the evaluator,
+/// and the argument is a value (not a type) of a run-time type.  Its instance then takes such a value as
+/// an ordinary parameter of comptime code, one instance for every value, instead of a constant per value:
+/// a generator that folds a growing table through `add(comptime t: Table, ..) Table` would otherwise
+/// freeze and key a copy of the table per call.  0 when none can.
+fn erasable_params(ck: &mut Checker, sym: SymId, decl: ast.NodeId, args: []DynArg) Abort!u64 {
+    if ck.insts.erase_failed.contains(&sym) or not generics.comptime_block_only(ck, sym) {
+        return Ok(0)
+    }
+    var params: usize = 0
+    for pn in decl_params(&ck.ast, decl) {
+        let p = param_at(ck, pn) ?? return Ok(0)
+        if p.rest { return Ok(0) }
+        params +%= 1
+    }
+    if params != args.len or params > state.ERASABLE_PARAMS { return Ok(0) }
+    var mask: u64 = 0
+    for k in 0..args.len {
+        let a = *(args.get(k) ?? return Ok(0))
+        if value_only_arg(ck, a)? { mask |= state.param_bit(k) }
+    }
+    Ok(mask)
+}
+
+/// `a` is a value of a run-time type: a parameter of comptime code can hold it.
+fn value_only_arg(ck: &mut Checker, a: DynArg) Abort!bool {
+    if a.v is Value.Type(_) or core.is_err(a.ty) or contains_param(&ck.ts, a.ty)? { return Ok(false) }
+    Ok(not core.contains_comptime_only(&ck.ts, a.ty)?)
+}
+
+/// The erased instance of `sym` for `args` (`erasable_params`): its other comptime parameters bound, the
+/// `erased` ones its parameters.  None when its declaration or body has an error only the erasure causes
+/// (a value used as a constant: `[n]u8`, a type it picks): the errors are dropped, with the instances
+/// made while checking it (so a later call reports their errors again), and `sym` binds every argument
+/// from then on.
+fn erased_dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span, erased: u64) Abort!?SymId {
+    let first_diag = ck.ds.len()
+    let first_inst = ck.insts.instance_order.len()
+    let inst = bound_dyn_instance(ck, sym, args, span, erased)?
+    if inst.is_some() and not errors_since(&ck.ds, first_diag) { return Ok(inst) }
+    drop_errors_since(&mut ck.ds, first_diag)
+    forget_instances_since(ck, first_inst)?
+    ck.insts.erase_failed.insert(sym)?
+    Ok(None)
+}
+
+/// Removes the instances made since `instance_order[first]` from the memo: the next request makes and
+/// checks them again.
+fn forget_instances_since(ck: &mut Checker, first: usize) Abort!void {
+    defer var made = Set(SymId).init(ck.alloc)
+    for s in ck.insts.instance_order.as_slice().slice(first, ck.insts.instance_order.len()) ?? &[] {
+        made.insert(s)?
+    }
+    if made.len() == 0 { return Ok() }
+    defer var stale = List(Sym).init(ck.alloc)
+    for (key, s) in ck.insts.instances.iter() {
+        if made.contains(&s) { stale.push(key)? }
+    }
+    for key in stale.as_slice() { let _ = ck.insts.instances.remove(&key) }
+    Ok()
+}
+
+/// `runtime` as the parameters of an erased instance: the erased comptime arguments and the run-time
+/// values, in declaration order.
+fn erased_call_args(ck: &mut Checker, decl: ast.NodeId, args: []DynArg, erased: u64, runtime: &mut List(Value)) Abort!void {
+    defer var params = List(Value).init(ck.alloc)
+    var k: usize = 0
+    var r: usize = 0
+    for pn in decl_params(&ck.ast, decl) {
+        let p = param_at(ck, pn) ?? return Err(Abort.Internal)
+        if not p.is_comptime {
+            params.push(*(runtime.get(r) ?? return Err(Abort.Internal)))?
+            r +%= 1
+            continue
+        }
+        if erased & state.param_bit(k) != 0 {
+            params.push((args.get(k) ?? return Err(Abort.Internal)).v)?
+        }
+        k +%= 1
+    }
+    runtime.clear()
+    runtime.extend_from_slice(&params)?
+    Ok()
+}
+
+/// The instance of `sym` whose comptime parameters are bound to `args`, but for the `erased` ones (an
+/// `FnSema.erased` mask): made, or found by its key.
+fn bound_dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span, erased: u64) Abort!?SymId {
     let rs = ck.res.sym(sym) ?? return Err(Abort.Internal)
     let (decl, module) = (rs.decl, rs.module)
     let owner = match fn_sym(ck, sym) {
@@ -543,10 +663,6 @@ pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Ab
     let qual = match fn_sym(ck, sym) {
         Some(f) => f.qual_name,
         None => return Err(Abort.Internal),
-    }
-    if reusable_dyn_instance(ck, sym, decl, args)? is Some(found) {
-        let inst = ready_instance(ck, found, span, true)? ?? return Ok(None)
-        return Ok(hfn_of(ck, inst))
     }
     defer var binds = List(Binding).init(ck.alloc)
     defer var canon = List(u8).init(ck.alloc)
@@ -558,11 +674,21 @@ pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Ab
     errdefer var params = List(ast.NodeId).init(ck.alloc)
     params.extend_from_slice(decl_params(&ck.ast, decl))?
     var ok = true
+    if erased != 0 {
+        // The erased instance's key: no value can spell this (canonical texts start with a value).
+        put(&mut canon, "<erased ")?
+        put_u(&mut canon, erased)?
+        put(&mut canon, ">")?
+    }
+    var bound: usize = 0
     for pn in params {
         let p = param_at(ck, pn)?
         if not p.is_comptime { continue }
         let a = *args.get(k)?
+        let index = k
         k +%= 1
+        if erased & state.param_bit(index) != 0 { continue }
+        bound +%= 1
         tmp.clear()
         put(&mut tmp, "the comptime argument `")?
         put(&mut tmp, ck.ast.names.get(p.name))?
@@ -596,7 +722,7 @@ pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Ab
         }
         let pname = sym_text(ck, p.name)?
         binds.push(Binding { name: pname, cv: cv, span: span, constraint: bcons })?
-        if k > 1 {
+        if bound > 1 {
             put(&mut canon, ",")?
             put(&mut shown, ", ")?
             put(&mut values, ", ")?
@@ -642,12 +768,12 @@ pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Ab
         short,
         true,
         "",
+        erased,
     )
     binds.deinit()
     canon.deinit()
     links.deinit()
-    let inst = r? ?? return Ok(None)
-    Ok(hfn_of(ck, inst))
+    r
 }
 
 // ---------------------------------------------------------------------------
