@@ -67,7 +67,7 @@ class LintTests(CharmiTest):
         self.refused(self.package(toml, "// fmt-allow: too-long-file\n" + LONG_MAIN), "X0103")
 
     def test_lints_table_errors(self) -> None:
-        for body, why in (("max_file_lines = 0\n", "whole number from 1"), ("max_lines = 5\n", "not a known key")):
+        for body, why in (("max_file_lines = 0\n", "whole number from 1"), ("max_lines = 5\n", "must be a level string")):
             with self.subTest(body=body):
                 r = self.charmi("check", cwd=self.package("\n[lints]\n" + body, LONG_MAIN))
                 self.assertNotEqual(r.returncode, 0, r.stderr)
