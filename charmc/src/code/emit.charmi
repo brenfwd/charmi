@@ -1,0 +1,198 @@
+// code.emit: the output of `charmi code`.  Compact text in `./x grep` shape (the path once, then
+// `  LINE [decl A-B] source`; no banner, no ANSI), or with `--json` versioned NDJSON: one record per line,
+// the last a summary.  Paths are workspace-relative and every printed `path` + `line` is a valid TARGET.
+
+import diagnostics.Abort
+import lsp.jsonrpc
+import std.collections.List
+import std.mem
+
+/// The version of the `--json` records (`"v"`).
+pub const JSON_VERSION: u64 = 1
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// One answer: `t` names its kind (`def`, `ref`, `hover`, `doc`, `member`, `outline`, `symbol`, `diag`, `action`).
+pub const Row = struct {
+    pub mut t: []u8,
+    pub mut path: []u8,
+    /// 1-based; 0: the row is not at a line.
+    pub mut line: u32,
+    /// The last line of a range; 0: none.
+    pub mut end: u32,
+    pub mut decl: []u8,
+    pub mut dstart: u32,
+    pub mut dend: u32,
+    /// The name at the place, the WORD of `path:line:WORD`.
+    pub mut word: []u8,
+    /// The answer, possibly several lines.
+    pub mut text: []u8,
+
+    pub fn init(t: []u8, path: []u8, line: u32) Row {
+        Row {
+            t: t,
+            path: path,
+            line: line,
+            end: 0,
+            decl: "",
+            dstart: 0,
+            dend: 0,
+            word: "",
+            text: ""
+        }
+    }
+}
+
+pub const Sink = linear struct {
+    pub out: List(u8),
+    json: bool,
+    last: List(u8),
+    pub records: u64,
+    pub truncated: u64,
+
+    pub fn init(alloc: mem.Allocator, json: bool) Sink {
+        Sink {
+            out: List(u8).init(alloc),
+            json: json,
+            last: List(u8).init(alloc),
+            records: 0,
+            truncated: 0
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Sink { out, json: _, last, records: _, truncated: _ } = self
+        out.deinit()
+        last.deinit()
+    }
+
+    fn put_u(self: &mut Self, n: u64) Abort!void { jsonrpc.put_u64(&mut self.out, n) }
+
+    /// The text of `r`: its first line after the position, the others indented below.
+    fn text_row(self: &mut Self, r: &Row) Abort!void {
+        if r.path.len > 0 and r.path != self.last.as_slice() {
+            add(&mut self.out, r.path)?
+            add(&mut self.out, "\n")?
+            self.last.clear()
+            add(&mut self.last, r.path)?
+        }
+        var first = true
+        var rest: []u8 = r.text
+        add(&mut self.out, "  ")?
+        if r.line > 0 {
+            self.put_u(r.line as u64)?
+            if r.end > r.line {
+                add(&mut self.out, "-")?
+                self.put_u(r.end as u64)?
+            }
+            if r.decl.len > 0 {
+                add(&mut self.out, " [")?
+                add(&mut self.out, r.decl)?
+                add(&mut self.out, " ")?
+                self.put_u(r.dstart as u64)?
+                add(&mut self.out, "-")?
+                self.put_u(r.dend as u64)?
+                add(&mut self.out, "]")?
+            }
+            if r.text.len > 0 { add(&mut self.out, " ")? }
+        }
+        loop {
+            let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
+            if not first { add(&mut self.out, "    ")? }
+            add(&mut self.out, rest.slice(0, nl) ?? "")?
+            add(&mut self.out, "\n")?
+            first = false
+            if nl >= rest.len { break }
+            rest = rest.slice(nl +% 1, rest.len) ?? ""
+        }
+    }
+
+    fn json_row(self: &mut Self, r: &Row) Abort!void {
+        add(&mut self.out, "{\"v\":1,\"t\":")?
+        jsonrpc.put_str(&mut self.out, r.t)?
+        if r.path.len > 0 {
+            add(&mut self.out, ",\"path\":")?
+            jsonrpc.put_str(&mut self.out, r.path)?
+        }
+        if r.line > 0 {
+            add(&mut self.out, ",\"line\":")?
+            self.put_u(r.line as u64)?
+        }
+        if r.end > 0 {
+            add(&mut self.out, ",\"end\":")?
+            self.put_u(r.end as u64)?
+        }
+        if r.decl.len > 0 {
+            add(&mut self.out, ",\"decl\":{\"name\":")?
+            jsonrpc.put_str(&mut self.out, r.decl)?
+            add(&mut self.out, ",\"start\":")?
+            self.put_u(r.dstart as u64)?
+            add(&mut self.out, ",\"end\":")?
+            self.put_u(r.dend as u64)?
+            add(&mut self.out, "}")?
+        }
+        if r.word.len > 0 { self.json_at(r)? }
+        if r.text.len > 0 {
+            add(&mut self.out, ",\"text\":")?
+            jsonrpc.put_str(&mut self.out, r.text)?
+        }
+        add(&mut self.out, "}\n")
+    }
+
+    /// `"word"` and `"at"`: the TARGET of the row.
+    fn json_at(self: &mut Self, r: &Row) Abort!void {
+        add(&mut self.out, ",\"word\":")?
+        jsonrpc.put_str(&mut self.out, r.word)?
+        defer var at = List(u8).init(self.out.alloc)
+        add(&mut at, r.path)?
+        add(&mut at, ":")?
+        jsonrpc.put_u64(&mut at, r.line as u64)?
+        add(&mut at, ":")?
+        add(&mut at, r.word)?
+        add(&mut self.out, ",\"at\":")?
+        jsonrpc.put_str(&mut self.out, at.as_slice())
+    }
+
+    pub fn row(self: &mut Self, r: Row) Abort!void {
+        self.records +%= 1
+        if self.json { self.json_row(&r) } else { self.text_row(&r) }
+    }
+
+    /// A free line: a count of what was left out and the command that shows it, or a note.
+    pub fn note(self: &mut Self, text: []u8) Abort!void {
+        if self.json {
+            self.records +%= 1
+            add(&mut self.out, "{\"v\":1,\"t\":\"note\",\"text\":")?
+            jsonrpc.put_str(&mut self.out, text)?
+            return add(&mut self.out, "}\n")
+        }
+        self.last.clear()
+        add(&mut self.out, text)?
+        add(&mut self.out, "\n")
+    }
+
+    /// `+N what: HOW`, counted as truncated.
+    pub fn more(self: &mut Self, n: u64, what: []u8, how: []u8) Abort!void {
+        self.truncated +%= n
+        defer var t = List(u8).init(self.out.alloc)
+        add(&mut t, "  +")?
+        jsonrpc.put_u64(&mut t, n)?
+        add(&mut t, " ")?
+        add(&mut t, what)?
+        if how.len > 0 {
+            add(&mut t, ": ")?
+            add(&mut t, how)?
+        }
+        self.note(t.as_slice())
+    }
+
+    /// The last record of `--json`.
+    pub fn finish(self: &mut Self) Abort!void {
+        if not self.json { return Ok() }
+        add(&mut self.out, "{\"v\":1,\"t\":\"summary\",\"records\":")?
+        self.put_u(self.records)?
+        add(&mut self.out, ",\"truncated\":")?
+        self.put_u(self.truncated)?
+        add(&mut self.out, "}\n")
+    }
+}

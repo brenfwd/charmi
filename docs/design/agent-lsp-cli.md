@@ -400,3 +400,43 @@ and re-read on manifest change; `diag` and `fix` both obey it.
 6. Windows and macOS: daemon support on day one (named pipe, `$TMPDIR`, `getpeereid`) or Linux first with one-shot
    elsewhere?
 7. Should `charmi check` itself ever use the daemon (kept daemon-free as the gate's truth in this design)?
+
+## Answers to the open questions (coordinator, 2026-12-09)
+
+1. The "Decided" items stand.
+2. The 1 GiB budget is decided by the step 0 numbers below: a held analysis of one charmc file is 2.2 GiB, so the
+   charmc program is answered and dropped (disk tiers only); every smaller program (150 MiB and less) fits the budget.
+3. The cap of 3 live daemons is per user.
+4. A removed command may print a plain usage error naming `charmi code <verb>` (an error message, not an alias).
+5. The editor server and the CLI stay separate for now.
+6. Daemon support: Linux and macOS first; Windows is one-shot only.
+7. `charmi check` does not use the daemon yet.
+
+## Step 0 results: baselines
+
+Measured 2026-12-09 on Linux x86_64 with the installed -O2 charmc (`charmc 0d4a0a576672`), on a busy shared host
+(load from other lanes: read the numbers as upper bounds), by `tools/code_baseline.py` (one `charmc lsp` session
+per target, `/proc/PID/status` `VmHWM` for RSS, `charmc check --timings --no-cache` for the phase split).
+
+| Target | `check` wall | `check` peak RSS | hover cold / warm | held-analysis RSS (lsp) |
+|---|---|---|---|---|
+| `examples/01_hello.charmi` | 1.3 s | 158 MiB | 1.00 s / 0.13 s | 151 MiB |
+| `std/compress/lz4.charmi` | 0.8 s | 158 MiB | 0.35 s / 0.04 s | 108 MiB |
+| `charmc/src/lsp/server.charmi` | 67.7 s | 2245 MiB | 14.8 s / 3.6 s | 2190 MiB |
+| small package (`pkg/errors`) | 0.004 s (a cache replay; the lsp session answered null, so no row) | - | - | - |
+
+- charmc start-up (`charmc --version`, median of 5): 8 ms.
+- Phase split of `check` (share of the total): hello: sema 41%, parse 17%, borrow 14.5%, ranges 11%, lower 7%,
+  linearity 5%, resolve 4%.  std file: sema 23%, borrow 21%, ranges 21%, parse 13%, linearity 12%.  charmc file:
+  borrow 28.4 s (58%), sema 7.8 s (16%), lower 3.4 s, ranges 2.8 s, resolve 2.6 s, parse 2.1 s, linearity 1.3 s.  The
+  read verbs stop at `Goal.Front` (parse, resolve, sema, index), which skips borrow, ranges, linearity and lower:
+  about 55% of the charmc time, and the 2.2 GiB analysis is held for what is left.
+- `charmi rename --dry-run std.fs.Fs.write_file write_file2` over the tree: 112 s wall at this load (16.1 s idle in
+  the w23 checklist), peak RSS 1.73 GiB, 50 analyses, 122 edits in 56 files.
+- Held-analysis RSS decides the budget: hello and std files are 100-150 MiB (many fit in 1 GiB); one charmc program is
+  2.2 GiB (over it).  Hence, as designed, the daemon keeps the disk tiers only for the charmc program.
+- `charmi code` one-shot at -O0 on a 3-file package: `hover` 1 analysis, `bytes_out` 78; `refs` and `find` analyze every
+  package file that spells the name (`maxReferenceFiles`), so over `charmc/src` they take minutes at -O0: the reason for
+  the disk tiers (step 5).
+- Not measured here: the stat-walk cost (needs the daemon's fingerprint code) and std support for unix sockets and
+  `flock` (`std/net.charmi` has sockets; AF_UNIX and `flock` are checked when the daemon step starts).

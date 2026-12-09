@@ -41,10 +41,10 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn(name, loaded)
 
     def test_st_does_not_load_the_language_server_or_other_areas(self):
-        self.check(["st"], ("xcli.lsp", "xcore.nav", "xcore.docs", "xcli.docs", "xcli.build", "xcli.coord", "json", "typing"))
+        self.check(["st"], ("xcli.code", "xcore.nav", "xcore.docs", "xcli.docs", "xcli.build", "xcli.coord", "json", "typing"))
 
     def test_sym_loads_only_the_nav_area(self):
-        self.check(["sym", "main"], ("xcli.lsp", "xcli.run", "xcli.docs", "xcli.build", "xcli.coord", "json"))
+        self.check(["sym", "main"], ("xcli.code", "xcli.run", "xcli.docs", "xcli.build", "xcli.coord", "json"))
 
 
 class StateFileTests(unittest.TestCase):

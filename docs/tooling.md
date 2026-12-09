@@ -511,6 +511,31 @@ decision (a name, a doc comment, a split, an owner); its `help` then says exactl
 matches only the shapes whose fix keeps the meaning, and runs twice to the same result (its fix is not matched
 again).
 
+## `charmi code`: semantic queries for agents
+
+`charmi code VERB TARGET...` answers from the language server's engine (the same code as the editor), one-shot and in
+process: `find`, `refs`, `hover`, `doc`, `members`, `outline`, `symbols`, `diag`, `actions`, `status`, and `q` (one verb
+per stdin line, one session).  `./x hover|def|sig|check FILE` forward to it (`code hover|find|doc|diag`).  The design
+and its next steps (transactions, fix ids, a daemon, disk tiers) are docs/design/agent-lsp-cli.md.
+
+```
+charmi code find std.fs.Fs.write_file             # MODULE.NAME[.MEMBER]: definition range, signature, doc, uses by file
+charmi code refs src/util.charmi:Point.x --in src # FILE:NAME[.MEMBER]: uses by file and declaration (20, then counts)
+charmi code hover src/main.charmi:12:helper#2     # FILE:LINE:WORD, #N: the second `helper` on the line
+charmi code hover src/main.charmi:12:'a + b'      # FILE:LINE:'text': a quoted expression, matched once on the line
+charmi code hover src/main.charmi:12              # FILE:LINE (FILE:A-B): every name on the line; FILE:LINE:COL: a byte column
+charmi code outline src/util.charmi --pub -k Pt   # declarations with start-end; symbols QUERY [--kind K] [PATH...]
+charmi code diag src --code T0001 --json          # compiler diagnostics; exit 1 when there are errors
+```
+
+A bare `NAME` names a declaration under the working directory; several candidates exit 2 and are listed
+(`path:line:name`).  Text output is `./x grep`-shaped: the path once, then `  LINE [decl A-B] source`; every printed
+`path` + `LINE` is a TARGET again.  `--json` prints versioned NDJSON (`{"v":1,"t":"ref","path":..,"line":..,"at":"path:line:word",...}`,
+the last record `{"t":"summary"}`).  A truncated answer ends with the flag that gives the rest (`+17 refs: --in DIR`).
+`--stats` prints the counted work on stderr (`analyses= docs= bytes_out=`).  Exit codes: 0 answered, 1 findings, 2 usage
+or an unknown or ambiguous target, 5 no semantic answer (the file does not analyze).  `refs` and `find` analyze every
+package file that spells the name, so over the compiler's own tree they take as long as a `charmi check`.
+
 ## Lints in charmi.toml: file size and `unsafe`
 
 Two package rules run on **every** `charmc check`, `build`, `run` and `test`, and in the language server, as errors

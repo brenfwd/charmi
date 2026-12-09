@@ -32,9 +32,10 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
 |---|---|---|
 | Everything about a few names | `./x find NAME... [paths]` | per name: definition range, signature and doc, uses by declaration (max 20) |
 | A definition's body | `./x sym NAME... [paths] [--sigs]` | the body; `--sigs`: also the signature of what it references |
-| A signature and doc only | `./x sig NAME... [paths]` | signature, kind, doc comment, `start-end` |
+| A signature and doc only | `./x sig NAME...` (`charmi code doc`) | signature, doc comment, definition range |
 | Who uses a name | `./x uses NAME... [paths]` | each use with its declaration and range |
-| The names on a line; where a call goes | `./x hover FILE:LINE[:WORD]`; `./x def FILE:LINE[:WORD]` | types and signatures; plus the definition's place |
+| The names on a line; where a call goes | `./x hover TARGET`; `./x def TARGET` (`charmi code hover\|find`) | types and signatures; `def`: the definition's range, signature, doc and use counts |
+| Typed uses; a file's declarations; who offers what | `charmi code refs TARGET [--in PATH]`; `charmi code outline FILE [-k PAT] [--pub]`; `charmi code symbols QUERY`; `charmi code members TARGET`; `charmi code actions TARGET`; `charmi code q` (several from stdin); `--json` for NDJSON | compact `./x grep`-shaped text; TARGET is `MODULE.NAME`, `FILE:NAME`, `FILE:LINE:WORD[#N]`, `FILE:LINE:'text'`, `FILE:LINE:COL` or `FILE:LINE`: every printed `path` + `LINE` is a TARGET; exit 2 unknown or ambiguous, 5 no semantic answer (docs/tooling.md "charmi code") |
 | The declaration around a line, or a range | `./x at FILE:LINE` or `FILE:A-B`, several per call | the declaration (<= 80 lines, else signature + 25 lines around); a range up to 200 lines, then the outline of the rest |
 | What is in a file / a directory | `./x outline FILE [A-B] [-k PAT]`; `./x map [DIR] [-k WORD]` | declarations with `start-end`; files with size and header line |
 | A pattern | `./x grep REGEX [paths]`, `-e A -e B`; flags `-i -F -w -l -c -m N -C N --rev REF --at [N] --include/--exclude GLOB -k PAT` | hits by file with declaration and range (Markdown: heading), max 60; `--at`: the first N declarations too; no match: closest names |
@@ -46,7 +47,7 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
 
 - `NAME` in `./x doc` is any `docs/**/NAME.md` or `.agents/**` file, or a path; with no file match it is searched as
   a heading (decisions.md excluded: `./x d -k`).
-- `sig`, `hover`, `def` and `find` ask the language server (~1 s; methods, `Self`, inferred types and imports are
+- `sig`, `hover`, `def` forward to `charmi code` (the language server's engine, one-shot, in process; ~1 s; methods, `Self`, inferred types and imports are
   resolved).  When the tree does not compile, or the compiler is older than the tree, they fall back to the
   declaration's text and say so.  Prefer `sig`/`find` to `sym` when you only need to call something.
 - Narrow with `-k`, a path or a range, never with `| grep` or `| head`.  A flag a command does not know is answered

@@ -1,0 +1,350 @@
+// code.reads: the verbs that read a place: `hover`, `find`, `refs`, `doc`.
+
+import code.ask
+import code.ask.EXIT_NO_ANSWER
+import code.ask.FileText
+import code.ask.add
+import code.client
+import code.emit.Row
+import code.emit.Sink
+import code.target.Place
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import lsp.documents.LineIndex
+import lsp.server.Server
+import std.collections.List
+import std.env.Env
+import std.json
+import std.mem
+
+/// `refs` prints this many references, then the counts of the rest by file.
+pub const MAX_REFS: usize = 20
+/// `find` names this many files with references.
+const MAX_REF_FILES: usize = 3
+const MAX_FIND_LINES: usize = 6
+const MAX_DOC_LINES: usize = 40
+const EXCLUDE_DECLARATION: []u8 = ",\"context\":{\"includeDeclaration\":false}"
+const INCLUDE_DECLARATION: []u8 = ",\"context\":{\"includeDeclaration\":true}"
+
+/// A `Row` of kind `t` at the line of byte offset `off` of `ft`.
+fn row_at(t: []u8, path: []u8, ft: &FileText, off: u32, text: []u8) Row {
+    let line = ft.li.line_of(off) +% 1
+    var r = Row.init(t, path, line)
+    r.text = text
+    r.word = ft.word_at(line -% 1, off -% ft.li.start_of(line -% 1))
+    ft.decorate(&mut r, line)
+    r
+}
+
+/// `hover TARGET...`: the type, signature and constant value of each name addressed.
+pub fn hover(
+    env: &Env,
+    ds: &mut Diagnostics,
+    srv: &mut Server,
+    std: []u8,
+    args: [][]u8,
+    sink: &mut Sink,
+    err: &mut List(u8),
+) Abort!u8 {
+    var status: u8 = 0
+    for spec in args {
+        let st = hover_one(env, ds, srv, std, spec, sink, err)?
+        if st > status { status = st }
+    }
+    Ok(status)
+}
+
+fn hover_one(
+    env: &Env,
+    ds: &mut Diagnostics,
+    srv: &mut Server,
+    std: []u8,
+    spec: []u8,
+    sink: &mut Sink,
+    err: &mut List(u8),
+) Abort!u8 {
+    defer var p = Place.init(srv.alloc)
+    defer var uri = List(u8).init(srv.alloc)
+    let st = ask.prepare(env, ds, srv, std, spec, &mut p, &mut uri, err)?
+    if st != 0 { return Ok(st) }
+    defer var ft = FileText.init(srv.alloc)
+    let _ = ft.load(env, p.path.as_slice())?
+    defer var reply = List(u8).init(srv.alloc)
+    defer var shown = List(u8).init(srv.alloc)
+    var answered = false
+    for off in p.offs.as_slice() {
+        if not ask.ask_at(env, srv, "textDocument/hover", &uri, &p.text, off, "", &mut reply)? {
+            continue
+        }
+        defer var doc = client.parse(srv.alloc, &reply)?
+        defer var text = List(u8).init(srv.alloc)
+        ask.hover_lines(doc.root().get("result") ?? continue, ask.MAX_HOVER_LINES, &mut text)?
+        if text.len() == 0 or text.as_slice() == shown.as_slice() { continue }
+        shown.clear()
+        add(&mut shown, &text)?
+        answered = true
+        sink.row(row_at("hover", p.path.as_slice(), &ft, off, &text))?
+    }
+    if answered { return Ok(0) }
+    defer var note = List(u8).init(srv.alloc)
+    add(&mut note, "no answer for `")?
+    add(&mut note, spec)?
+    add(&mut note, "`: the file does not analyze, or names nothing there (try ./x check FILE)")?
+    sink.note(&note)?
+    Ok(EXIT_NO_ANSWER)
+}
+
+/// Counts `path` in the files counted so far: `names` holds one path per line, `counts` its count.
+fn count_file(names: &mut List(u8), counts: &mut List(u32), path: []u8) Abort!void {
+    var rest = names.as_slice()
+    var k: usize = 0
+    while rest.len > 0 {
+        let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
+        if (rest.slice(0, nl) ?? "") == path {
+            if counts.get_mut(k) is Some(c) { *c +%= 1 }
+            return Ok()
+        }
+        rest = rest.slice(nl +% 1, rest.len) ?? ""
+        k +%= 1
+    }
+    add(names, path)?
+    add(names, "\n")?
+    counts.push(1)?
+}
+
+/// `N refs in M files: a 6, b 3 (+K files)`.
+fn put_ref_counts(names: []u8, counts: []u32, out: &mut List(u8)) Abort!void {
+    var total: u32 = 0
+    for c in counts { total +%= c }
+    lsp_num(out, total)?
+    add(out, " refs in ")?
+    lsp_num(out, counts.len.truncate(u32))?
+    add(out, " files")?
+    var rest = names
+    var k: usize = 0
+    while rest.len > 0 and k < MAX_REF_FILES {
+        let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
+        add(out, if k == 0 { ": " } else { ", " })?
+        add(out, rest.slice(0, nl) ?? "")?
+        add(out, " ")?
+        lsp_num(out, *(counts.get(k) ?? &0))?
+        rest = rest.slice(nl +% 1, rest.len) ?? ""
+        k +%= 1
+    }
+    if counts.len > MAX_REF_FILES {
+        add(out, " (+")?
+        lsp_num(out, (counts.len -% MAX_REF_FILES).truncate(u32))?
+        add(out, " files)")?
+    }
+    Ok()
+}
+
+pub fn lsp_num(out: &mut List(u8), n: u32) Abort!void { ask.number(out, n) }
+
+/// `find TARGET...`: the definition (range, signature, doc) and where the name is used.
+pub fn find(
+    env: &Env,
+    ds: &mut Diagnostics,
+    srv: &mut Server,
+    std: []u8,
+    args: [][]u8,
+    sink: &mut Sink,
+    err: &mut List(u8),
+) Abort!u8 {
+    var status: u8 = 0
+    for spec in args {
+        let st = find_one(env, ds, srv, std, spec, false, sink, err)?
+        if st > status { status = st }
+    }
+    Ok(status)
+}
+
+/// `full`: the whole doc comment and no reference counts (`doc`).
+pub fn find_one(
+    env: &Env,
+    ds: &mut Diagnostics,
+    srv: &mut Server,
+    std: []u8,
+    spec: []u8,
+    full: bool,
+    sink: &mut Sink,
+    err: &mut List(u8),
+) Abort!u8 {
+    defer var p = Place.init(srv.alloc)
+    defer var uri = List(u8).init(srv.alloc)
+    let st = ask.prepare(env, ds, srv, std, spec, &mut p, &mut uri, err)?
+    if st != 0 { return Ok(st) }
+    let off = *(p.offs.get(0) ?? return Ok(EXIT_NO_ANSWER))
+    defer var reply = List(u8).init(srv.alloc)
+    // The definition: where the name is declared (the place itself when it is the declaration).
+    defer var path = List(u8).init(srv.alloc)
+    var line: u32 = 0
+    var ch: u32 = 0
+    if ask.ask_at(env, srv, "textDocument/definition", &uri, &p.text, off, "", &mut reply)? {
+        defer var doc = client.parse(srv.alloc, &reply)?
+        let res = doc.root().get("result") ?? return Ok(EXIT_NO_ANSWER)
+        let first = if res.kind() is json.NodeKind.Array { res.at(0) } else { Some(res) }
+        if first is Some(loc) and ask.location(loc, &mut path)? is Some(lc) {
+            line = lc.0
+            ch = lc.1
+        }
+    }
+    if line == 0 { return Ok(EXIT_NO_ANSWER) }
+    defer var ft = FileText.init(srv.alloc)
+    if not ft.load(env, path.as_slice())? { return Ok(EXIT_NO_ANSWER) }
+    defer var duri = List(u8).init(srv.alloc)
+    let _ = client.open(env, srv, path.as_slice(), ft.text.as_slice(), &mut duri)?
+    let doff = ft.li.offset_at(ft.text.as_slice(), (line -% 1) as u64, ch as u64)
+    defer var text = List(u8).init(srv.alloc)
+    if ask.ask_at(
+        env,
+        srv,
+        "textDocument/hover",
+        &duri,
+        ft.text.as_slice(),
+        doff,
+        "",
+        &mut reply,
+    )? {
+        defer var doc = client.parse(srv.alloc, &reply)?
+        ask.hover_lines(
+            doc.root().get("result") ?? return Ok(EXIT_NO_ANSWER),
+            if full { MAX_DOC_LINES } else { MAX_FIND_LINES },
+            &mut text,
+        )?
+    }
+    var def = row_at("def", path.as_slice(), &ft, doff, &text)
+    def.end = def.dend
+    if def.dstart > 0 { def.line = def.dstart }
+    sink.row(def)?
+    if full { return Ok(0) }
+    ref_summary(env, srv, &duri, ft.text.as_slice(), doff, sink)
+}
+
+/// `N refs in M files: ...` for the name declared at byte offset `doff` of the document `duri`.
+fn ref_summary(
+    env: &Env,
+    srv: &mut Server,
+    duri: &List(u8),
+    text: []u8,
+    doff: u32,
+    sink: &mut Sink,
+) Abort!u8 {
+    defer var reply = List(u8).init(srv.alloc)
+    defer var names = List(u8).init(srv.alloc)
+    defer var counts = List(u32).init(srv.alloc)
+    if ask.ask_at(
+        env,
+        srv,
+        "textDocument/references",
+        duri,
+        text,
+        doff,
+        EXCLUDE_DECLARATION,
+        &mut reply,
+    )? {
+        defer var doc = client.parse(srv.alloc, &reply)?
+        defer var rp = List(u8).init(srv.alloc)
+        let res = doc.root().get("result") ?? return Ok(0)
+        var it = res.items()
+        loop {
+            let loc = it.next() ?? break
+            if ask.location(loc, &mut rp)? is Some(_) { count_file(&mut names, &mut counts, &rp)? }
+        }
+    }
+    if counts.len() > 0 {
+        defer var summary = List(u8).init(srv.alloc)
+        add(&mut summary, "  ")?
+        put_ref_counts(names.as_slice(), counts.as_slice(), &mut summary)?
+        sink.note(&summary)?
+    }
+    Ok(0)
+}
+
+/// `refs TARGET... [--in PATH]`: the uses of each name, grouped by file and enclosing declaration.
+pub fn refs(
+    env: &Env,
+    ds: &mut Diagnostics,
+    srv: &mut Server,
+    std: []u8,
+    args: [][]u8,
+    within: []u8,
+    sink: &mut Sink,
+    err: &mut List(u8),
+) Abort!u8 {
+    var status: u8 = 0
+    for spec in args {
+        let st = refs_one(env, ds, srv, std, spec, within, sink, err)?
+        if st > status { status = st }
+    }
+    Ok(status)
+}
+
+fn refs_one(
+    env: &Env,
+    ds: &mut Diagnostics,
+    srv: &mut Server,
+    std: []u8,
+    spec: []u8,
+    within: []u8,
+    sink: &mut Sink,
+    err: &mut List(u8),
+) Abort!u8 {
+    defer var p = Place.init(srv.alloc)
+    defer var uri = List(u8).init(srv.alloc)
+    let st = ask.prepare(env, ds, srv, std, spec, &mut p, &mut uri, err)?
+    if st != 0 { return Ok(st) }
+    let off = *(p.offs.get(0) ?? return Ok(EXIT_NO_ANSWER))
+    defer var reply = List(u8).init(srv.alloc)
+    if not ask.ask_at(
+        env,
+        srv,
+        "textDocument/references",
+        &uri,
+        &p.text,
+        off,
+        INCLUDE_DECLARATION,
+        &mut reply,
+    )? {
+        sink.note("no references: the file does not analyze (try ./x check FILE)")?
+        return Ok(EXIT_NO_ANSWER)
+    }
+    defer var doc = client.parse(srv.alloc, &reply)?
+    let res = doc.root().get("result") ?? return Ok(EXIT_NO_ANSWER)
+    defer var ft = FileText.init(srv.alloc)
+    defer var path = List(u8).init(srv.alloc)
+    defer var names = List(u8).init(srv.alloc)
+    defer var counts = List(u32).init(srv.alloc)
+    var shown: usize = 0
+    var it = res.items()
+    loop {
+        let loc = it.next() ?? break
+        let lc = ask.location(loc, &mut path)? ?? continue
+        if within.len > 0 and not mem.starts_with(path.as_slice(), within) { continue }
+        if shown >= MAX_REFS {
+            count_file(&mut names, &mut counts, path.as_slice())?
+            continue
+        }
+        if not ft.load(env, path.as_slice())? { continue }
+        let w = ft.word_at(lc.0 -% 1, lc.1)
+        var r = Row.init("ref", path.as_slice(), lc.0)
+        r.word = w
+        r.text = ft.line(lc.0)
+        ft.decorate(&mut r, lc.0)
+        sink.row(r)?
+        shown +%= 1
+    }
+    if counts.len() > 0 {
+        var left: u64 = 0
+        for c in counts.as_slice() { left +%= c as u64 }
+        defer var how = List(u8).init(srv.alloc)
+        add(&mut how, "--in ")?
+        add(
+            &mut how,
+            names.as_slice().slice(0, mem.index_of(u8, names.as_slice(), b'\n') ?? 0) ?? "",
+        )?
+        sink.more(left, "refs", how.as_slice())?
+    }
+    if shown == 0 and counts.len() == 0 { sink.note("no references")? }
+    Ok(0)
+}

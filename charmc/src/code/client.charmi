@@ -1,0 +1,117 @@
+// code.client: the language server's engine as an in-process client.  `charmi code` builds the server's state
+// (lsp.server), opens the documents it asks about and sends it the LSP requests the editor sends; the answers are
+// captured instead of written to stdout, so one-shot and editor answers come from the same code.
+
+import build.driver.path_ops
+import diagnostics.Abort
+import lsp.documents
+import lsp.documents.LineIndex
+import lsp.jsonrpc
+import lsp.server
+import lsp.server.Server
+import lsp.server_analysis
+import lsp.server_init
+import std.collections.List
+import std.env.Env
+import std.json
+import std.mem
+
+/// The id of every request: each is answered before the next is sent.
+const REQUEST_ID: []u8 = "7"
+/// `initialize`: hierarchical document symbols; `maxReferenceFiles` is the package files a references request may analyze.
+const INITIALIZE: []u8 =
+    \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,
+    \\"capabilities":{"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}}},
+    \\"initializationOptions":{"diagnosticsDelayMs":60000,"maxReferenceFiles":400}}}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// A server with no stdin, initialized, whose messages are captured (`Server.captured`).
+pub fn start(env: &Env, alloc: mem.Allocator) Abort!Server {
+    errdefer var srv = server_init.init_blank(env, alloc, -1)
+    srv.capturing = true
+    srv.eof = true
+    server.dispatch_body(env, &mut srv, INITIALIZE)?
+    srv.captured.clear()
+    Ok(srv)
+}
+
+/// The document `path` (text `text`) opened, not analyzed; its URI into `uri`.
+pub fn open(env: &Env, srv: &mut Server, path: []u8, text: []u8, uri: &mut List(u8)) Abort!usize {
+    defer var abs = List(u8).init(srv.alloc)
+    if not path_ops.abspath(path, &mut abs) { return Err(Abort.Internal) }
+    uri.clear()
+    documents.path_to_uri(abs.as_slice(), uri)?
+    if server.find_doc(srv, uri.as_slice()) is Some(i) { return Ok(i) }
+    server.add_doc(srv, uri.as_slice(), text, Some(1))
+}
+
+/// Parses `text` (a captured message).
+pub fn parse(alloc: mem.Allocator, text: []u8) Abort!json.Document {
+    match json.parse(alloc, text) {
+        Ok(d) => Ok(d),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// `{"textDocument":{"uri":URI},"position":{"line":L,"character":C}}` for byte offset `off` of `text`.
+pub fn put_position_params(
+    alloc: mem.Allocator,
+    uri: []u8,
+    text: []u8,
+    off: u32,
+    out: &mut List(u8),
+) Abort!void {
+    defer var li = LineIndex.init(alloc)
+    li.build(text)?
+    let pos = li.position_at(text, off)
+    add(out, "{\"textDocument\":{\"uri\":")?
+    jsonrpc_str(out, uri)?
+    add(out, "},\"position\":{\"line\":")?
+    documents.put_u64(out, pos.0 as u64)?
+    add(out, ",\"character\":")?
+    documents.put_u64(out, pos.1 as u64)?
+    add(out, "}")
+}
+
+fn jsonrpc_str(out: &mut List(u8), s: []u8) Abort!void { jsonrpc.put_str(out, s) }
+
+/// Sends `method` with `params` and puts the answer's message (`{"jsonrpc"...,"result":...}`) into `reply`;
+/// false, the error's message in `reply`, when the server answered with an error.
+pub fn request(
+    env: &Env,
+    srv: &mut Server,
+    method: []u8,
+    params: []u8,
+    reply: &mut List(u8),
+) Abort!bool {
+    defer var body = List(u8).init(srv.alloc)
+    add(&mut body, "{\"jsonrpc\":\"2.0\",\"id\":")?
+    add(&mut body, REQUEST_ID)?
+    add(&mut body, ",\"method\":")?
+    jsonrpc_str(&mut body, method)?
+    add(&mut body, ",\"params\":")?
+    add(&mut body, params)?
+    add(&mut body, "}")?
+    srv.captured.clear()
+    server.dispatch_body(env, srv, body.as_slice())?
+    reply.clear()
+    let all = srv.captured.as_slice()
+    var rest = all
+    while rest.len > 0 {
+        let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let line = rest.slice(0, nl) ?? ""
+        if mem.starts_with(line, "{\"jsonrpc\":\"2.0\",\"id\":7,") {
+            add(reply, line)?
+            return Ok(mem.index_of_slice(u8, line, ",\"error\":{") is None)
+        }
+        rest = rest.slice(nl +% 1, rest.len) ?? ""
+    }
+    Ok(false)
+}
+
+/// The document `i` analyzed to the end, its diagnostics published (into `srv.captured`).
+pub fn analyze_fully(env: &Env, srv: &mut Server, i: usize) Abort!void {
+    srv.captured.clear()
+    server_analysis.refresh(env, srv, i)
+}

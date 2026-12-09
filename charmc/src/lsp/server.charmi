@@ -46,6 +46,7 @@ import lsp.server_analysis.Goal
 import lsp.server_analysis.Outcome
 import lsp.server_analysis.advance
 import lsp.server_analysis.refresh
+import lsp.server_init
 import lsp.server_watch.dirname
 import lsp.server_watch.has_line
 import lsp.server_watch.on_watched_files
@@ -60,7 +61,7 @@ import std.time
 pub const SERVER_NAME: []u8 = "charmc-lsp"
 pub const SERVER_VERSION: []u8 = "0.1.0"
 
-const DEFAULT_DELAY_MS: u64 = 200
+pub const DEFAULT_DELAY_MS: u64 = 200
 const MAX_DELAY_MS: f64 = 60000.0
 const MAX_LOG_CHARS: usize = 20000
 /// `window/logMessage`'s `MessageType.Warning`.
@@ -236,7 +237,7 @@ pub const Item = struct {
 pub const Server = linear struct {
     pub alloc: mem.Allocator,
     pub inbuf: List(u8),
-    pub eof: bool,
+    pub mut eof: bool,
     /// Framed items not handled yet: bodies and framing errors (`qbytes`).
     pub queue: List(Item),
     pub qhead: usize,
@@ -293,7 +294,12 @@ pub const Server = linear struct {
     pub fmt_plugins: bool,
     /// The fmt plugins last loaded, their code's program running (lsp.fmtlint).
     pub mut fmt: fmtlint.Plugins,
+    /// `charmi code`'s in-process client: messages are appended to `captured` (one body per line) instead of
+    /// being written to stdout, and nothing is read from stdin.
+    pub mut capturing: bool,
+    pub mut captured: List(u8),
 
+    // fmt-allow: too-long-fn the destructure names every field
     pub fn deinit(self: Self) void {
         let Server {
             alloc: _,
@@ -338,7 +344,10 @@ pub const Server = linear struct {
             paused: _,
             fmt_plugins: _,
             fmt,
+            capturing: _,
+            captured,
         } = self
+        captured.deinit()
         fmt.deinit()
         current_req.deinit()
         refs.deinit()
@@ -380,6 +389,11 @@ pub fn now_ms(env: &Env, srv: &Server) u64 {
 /// Frames and writes one message.
 pub fn send(srv: &mut Server, body: []u8) Abort!void {
     if srv.out_closed { return Ok() }
+    if srv.capturing {
+        add(&mut srv.captured, body)?
+        add(&mut srv.captured, "\n")?
+        return Ok()
+    }
     defer var f = List(u8).init(srv.alloc)
     jsonrpc.frame(body, &mut f)?
     if not io.write_all(1, &f) { srv.out_closed = true }
@@ -702,7 +716,7 @@ fn run_due(env: &Env, srv: &mut Server) Abort!void {
     Ok()
 }
 
-fn dispatch_body(env: &Env, srv: &mut Server, body: []u8) Abort!void {
+pub fn dispatch_body(env: &Env, srv: &mut Server, body: []u8) Abort!void {
     defer var clean = List(u8).init(srv.alloc)
     let r = if jsonrpc.nonfinite_to_null(body, &mut clean)? {
         dispatch_json(env, srv, &clean)
@@ -1150,6 +1164,14 @@ fn on_did_open(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
         Some(t) => str_of(Some(t))
             ?? return params_error(srv, "didOpen textDocument.text must be a string"),
     }
+    let version = version_of(get(td, "version"))
+    let i = add_doc(srv, uri, text, version)?
+    note_toolchain(env, srv, i)?
+    refresh(env, srv, i)
+}
+
+/// Opens (or replaces) the document `uri` with `text`, not analyzed; its index.
+pub fn add_doc(srv: &mut Server, uri: []u8, text: []u8, version: ?i64) Abort!usize {
     errdefer var path = List(u8).init(srv.alloc)
     documents.uri_to_path(uri, &mut path)?
     var d = Doc {
@@ -1171,7 +1193,7 @@ fn on_did_open(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
     add(&mut d.uri, uri)?
     add(&mut d.text, text)?
     d.li.build(text)?
-    if version_of(get(td, "version")) is Some(v) {
+    if version is Some(v) {
         d.has_version = true
         d.version = v
     }
@@ -1182,9 +1204,7 @@ fn on_did_open(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
         back.deinit()
         return Err(Abort.Internal)
     }
-    let i = srv.docs.len() -% 1
-    note_toolchain(env, srv, i)?
-    refresh(env, srv, i)
+    Ok(srv.docs.len() -% 1)
 }
 
 /// Logs once per pin that the package of document `i` is in a workspace pinning another compiler build than this
@@ -1372,7 +1392,7 @@ fn on_did_save(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
 // ---------------------------------------------------------------------------
 // The command
 
-fn poll_ms(env: &Env) u64 {
+pub fn poll_ms(env: &Env) u64 {
     let t = env.vars().get("CHARMI_LSP_PARENT_POLL") ?? return 5000
     // A decimal number of seconds, at least 0.05.
     var whole: u64 = 0
@@ -1436,50 +1456,7 @@ pub fn main(env: &Env, args: [][]u8, alloc: mem.Allocator) u8 {
             let _ = io.write_all(2, "\n")
         }
     }
-    var srv = Server {
-        alloc: alloc,
-        inbuf: List(u8).init(alloc),
-        eof: false,
-        queue: List(Item).init(alloc),
-        qhead: 0,
-        qbytes: List(u8).init(alloc),
-        cancelled: List(u8).init(alloc),
-        docs: List(Doc).init(alloc),
-        initialized: false,
-        shutdown: false,
-        exit_code: -1,
-        delay_ms: DEFAULT_DELAY_MS,
-        max_reference_files: DEFAULT_MAX_REFERENCE_FILES,
-        hierarchical: true,
-        trace: List(u8).init(alloc),
-        client_name: List(u8).init(alloc),
-        has_client_name: false,
-        target: List(u8).init(alloc),
-        has_target: false,
-        parent_pid: 0,
-        parent_poll_ms: poll_ms(env),
-        next_parent_check: 0,
-        t0: env.clock().now(),
-        log_fd: log_fd,
-        out_closed: false,
-        analysis_runs: 0,
-        err_code: 0,
-        err_msg: List(u8).init(alloc),
-        watch_dynamic: false,
-        watch_relative: false,
-        watched: List(u8).init(alloc),
-        patterns: List(u8).init(alloc),
-        broad_dirs: List(u8).init(alloc),
-        broad_trees: List(u8).init(alloc),
-        registrations: 0,
-        verdicts: List(Verdict).init(alloc),
-        toolchain_noted: List(u8).init(alloc),
-        refs: RefCache.init(alloc),
-        current_req: List(u8).init(alloc),
-        paused: false,
-        fmt_plugins: true,
-        fmt: fmtlint.Plugins.init(alloc),
-    }
+    var srv = server_init.init_blank(env, alloc, log_fd)
     let _ = srv.trace.extend_from_slice("off")
     srv.next_parent_check = srv.parent_poll_ms
     let code = match serve(env, &mut srv) {

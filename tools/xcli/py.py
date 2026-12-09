@@ -135,10 +135,10 @@ def run_script(source: str, name: str, args: list[str], dry: bool, check: bool) 
         return 0
     print("\n".join(summary_lines(changes)))
     if check and changes:
-        from xcli import lsp
+        from xcli import code
 
         targets = [os.path.relpath(p, pyprelude.ROOT) for p in changes if p.endswith(".charmi") and os.path.exists(p)]
-        return lsp.check_files(targets) if targets else 0
+        return code.check_files(targets) if targets else 0
     return 0
 
 
