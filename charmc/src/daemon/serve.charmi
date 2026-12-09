@@ -523,6 +523,12 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
             return Err(e)
         },
     }
+    dispatch(env, st, c)
+}
+
+/// Answers status and stop at once and queues a query or a run (`c` holds a well-formed request).
+fn dispatch(env: &Env, st: &mut State, conn: Conn) Abort!void {
+    var c = conn
     // Decoded again here, not returned by `receive`: a request borrowing `c` would block replying on `c.stream`.
     var req = match proto.decode_request(st.alloc, c.body.as_slice()) {
         Ok(Some(r)) => r,
@@ -552,14 +558,11 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
         },
         Kind.Run => {
             // The client's stdio follows the frame; without it nothing runs (the client falls back to one-shot).
-            match sys.recv_fds(c.stream.raw_fd()) {
-                Some(fds) => {
-                    c.fds = fds
-                    c.key = run_key(&req)
-                    req.deinit()
-                    return enqueue(st, c, sched.Class.Batch)
-                },
-                None => {},
+            if sys.recv_fds(c.stream.raw_fd()) is Some(fds) {
+                c.fds = fds
+                c.key = run_key(&req)
+                req.deinit()
+                return enqueue(st, c, sched.Class.Batch)
             }
         },
     }
@@ -639,7 +642,11 @@ const CStrings = struct {
     pub const DISPOSABLE = true
 
     fn init(alloc: mem.Allocator) CStrings {
-        CStrings { text: List(u8).init(alloc), ends: List(usize).init(alloc), ptrs: List(u64).init(alloc) }
+        CStrings {
+            text: List(u8).init(alloc),
+            ends: List(usize).init(alloc),
+            ptrs: List(u64).init(alloc)
+        }
     }
 
     fn push(self: &mut Self, s: []u8) Abort!void {
@@ -696,12 +703,23 @@ fn start_run(env: &Env, st: &mut State, c: Conn) Abort!void {
         conn.deinit()
         return Err(e)
     }
-    let pid = sys.spawn_job(st.exe.as_slice(), argv.ptrs.as_slice(), envp.ptrs.as_slice(), cwd.as_slice(), conn.fds)
+    let pid = sys.spawn_job(
+        st.exe.as_slice(),
+        argv.ptrs.as_slice(),
+        envp.ptrs.as_slice(),
+        cwd.as_slice(),
+        conn.fds,
+    )
     // The child holds the client's descriptors now (or nothing runs): the daemon's copies are closed.
     for fd in conn.fds { sys.close_fd(fd) }
     conn.fds = [-1i32, -1i32, -1i32]
     if pid < 0 {
-        _ = reply(&mut conn.stream, 1, "", "charmi: the daemon could not start the build; run it with --no-daemon\n")
+        _ = reply(
+            &mut conn.stream,
+            1,
+            "",
+            "charmi: the daemon could not start the build; run it with --no-daemon\n",
+        )
         st.queue.finish()
         conn.deinit()
         return Ok()
@@ -820,6 +838,29 @@ fn parse_args(argv: [][]u8) (u64, bool) {
     (mib, foreground)
 }
 
+/// The daemon's state before its first request.
+fn new_state(env: &Env, exe: List(u8), budget: u64) State {
+    State {
+        alloc: env.allocator(),
+        workspaces: List(Workspace).init(env.allocator()),
+        conns: List(Conn).init(env.allocator()),
+        runs: List(Running).init(env.allocator()),
+        exe: exe,
+        started_runs: 0,
+        cancelled_runs: 0,
+        queue: Queue.init(env.allocator(), SLOTS),
+        next_conn: 0,
+        tick: 0,
+        served: 0,
+        dropped: 0,
+        fresh_states: 0,
+        stats_walked: 0,
+        budget: budget,
+        stopping: false,
+        exe_id: dclient.build_id(env),
+    }
+}
+
 /// This compiler's path, NUL-terminated: what a build's child process executes.  None when unknown.
 fn own_exe(alloc: mem.Allocator) ?List(u8) {
     var exe = List(u8).init(alloc)
@@ -876,25 +917,7 @@ pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
     // A cache dies first: if the cgroup must kill something, it is this.
     _ = env.fs().write_file("/proc/self/oom_score_adj", "1000")
     if ready_fd >= 0 { sys.ready(ready_fd) }
-    var st = State {
-        alloc: env.allocator(),
-        workspaces: List(Workspace).init(env.allocator()),
-        conns: List(Conn).init(env.allocator()),
-        runs: List(Running).init(env.allocator()),
-        exe: exe,
-        started_runs: 0,
-        cancelled_runs: 0,
-        queue: Queue.init(env.allocator(), SLOTS),
-        next_conn: 0,
-        tick: 0,
-        served: 0,
-        dropped: 0,
-        fresh_states: 0,
-        stats_walked: 0,
-        budget: budget,
-        stopping: false,
-        exe_id: dclient.build_id(env),
-    }
+    var st = new_state(env, exe, budget)
     let r = serve_loop(env, &mut st, &mut l)
     st.deinit()
     shut_down(env, &p, l)
