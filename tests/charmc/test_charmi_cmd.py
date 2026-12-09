@@ -36,6 +36,9 @@ from tests import gitrepo  # noqa: E402
 
 TIMEOUT = 300.0
 
+# What `charmi new` / `init` add to charmi.toml (decision manifest-lints).
+NEW_LINTS = "\n[lints]\nmax_file_lines = 1000\n\n[audit]\ndeny_unsafe = true\n"
+
 
 class CharmiTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -73,7 +76,7 @@ class NewTests(CharmiTest):
         self.assertEqual(r.stdout, "")
         self.assertEqual(r.stderr, "     Created program package `hello` in hello/\n"
                                    "        Next: cd hello && charmi run (and `charmi test`)\n")
-        self.assertEqual(self.read("hello", "charmi.toml"), '[package]\nname = "hello"\nversion = "0.1.0"\n')
+        self.assertEqual(self.read("hello", "charmi.toml"), '[package]\nname = "hello"\nversion = "0.1.0"\n' + NEW_LINTS)
         self.assertEqual(self.read("hello", ".gitignore"), "/target/\n")
         self.assertIn("pub fn main(env: &Env) !void", self.read("hello", "src", "main.charmi"))
         if shutil.which("git"):
@@ -162,7 +165,7 @@ class NewTests(CharmiTest):
         self.assertEqual(r.stderr, "     Created program package `tool`\n        Next: charmi run (and `charmi test`)\n")
         self.assertEqual(self.read("tool", "notes.txt"), "keep\n")
         self.assertEqual(self.read("tool", ".gitignore"), "*.log\n")  # an existing file is kept
-        self.assertEqual(self.read("tool", "charmi.toml"), '[package]\nname = "tool"\nversion = "0.1.0"\n')
+        self.assertEqual(self.read("tool", "charmi.toml"), '[package]\nname = "tool"\nversion = "0.1.0"\n' + NEW_LINTS)
         # twice: refused, nothing written
         r = self.charmi("init", cwd=d)
         self.assertEqual(r.returncode, 1)
@@ -171,7 +174,7 @@ class NewTests(CharmiTest):
         # init PATH with --name
         r = self.charmi("init", "other", "--name", "renamed", "--vcs", "none")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.read("other", "charmi.toml"), '[package]\nname = "renamed"\nversion = "0.1.0"\n')
+        self.assertEqual(self.read("other", "charmi.toml"), '[package]\nname = "renamed"\nversion = "0.1.0"\n' + NEW_LINTS)
 
     def test_refusals(self) -> None:
         os.makedirs(os.path.join(self.work, "taken"))
@@ -700,6 +703,11 @@ class ProfileTests(CharmiTest):
 
     def test_leak_check_order(self) -> None:
         pkg = self.package("\n[profile.dev]\nleak-check = true\n", main=LEAKS)
+        manifest = os.path.join(pkg, "charmi.toml")  # `charmi new` denies `unsafe`, which LEAKS uses
+        with open(manifest, encoding="utf-8") as f:
+            text = f.read()
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write(text.replace("deny_unsafe = true", "deny_unsafe = false"))
         r = self.charmi("run", cwd=pkg)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error: 1 allocations (4 bytes) still live at exit", r.stderr)
