@@ -74,6 +74,8 @@ const Entity = struct {
     seen: u32,  // pass 1: 1 + the last shard that reached it
     stamp: u32,  // pass 2: 1 + the shard that numbered, queued or declared it
     local: u32,  // pass 2: its number `K` in that shard
+    content: u64,  // a shared private constant: the hash of its definition after the name (`name_shared`)
+    dup: u32,  // a shared private constant: how many earlier ones have the same `content`
 }
 
 /// The program split into shards: `count` shards, `text(i)` writes shard
@@ -165,6 +167,8 @@ fn empty_entity() Entity {
         seen: 0,
         stamp: 0,
         local: 0,
+        content: 0,
+        dup: 0,
     }
 }
 
@@ -230,7 +234,52 @@ pub fn split(sp: &mut Split, ir: []u8) Abort!bool {
     collect_refs(sp, ir)?
     group_functions(sp)?
     count_users(sp)?
+    name_shared(sp, ir)?
     Ok(true)
+}
+
+/// Names each shared private constant (one the root shard defines for several shards) by its content, not by its
+/// program-wide `.str.N` / `.static.N`: an edit that adds or drops a constant anywhere renumbers those, and every
+/// shard naming a renumbered one would miss the cache.  Identical definitions are told apart by their order.
+fn name_shared(sp: &mut Split, ir: []u8) Abort!void {
+    defer var seen = List(u64).init(sp.alloc)
+    for i in 0..sp.ents.len() {
+        let e = sp.ent(i.truncate(u32))
+        if not (private_constant(e) and root_held(e)) { continue }
+        let line = sub(ir, e.start, e.end)
+        let body = sub(line, quoted_at(line, 1).len +% 3, line.len)
+        let h = fnv1a(body)
+        var dup: u32 = 0
+        for x in seen.as_slice() {
+            if x == h { dup +%= 1 }
+        }
+        seen.push(h)?
+        let p = sp.ent_mut(i.truncate(u32)) ?? return Err(Abort.Internal)
+        p.content = h
+        p.dup = dup
+    }
+    Ok()
+}
+
+fn fnv1a(s: []u8) u64 {
+    var h: u64 = 0xcbf29ce484222325
+    for c in s { h = (h ^ c as u64) *% 0x100000001b3 }
+    h
+}
+
+/// `charmi.shared:` and the content name of shared constant `e` (`name_shared`): `HASH` in hex, `.DUP` after the
+/// first.
+fn push_shared_name(out: &mut List(u8), e: Entity) Abort!void {
+    out.extend_from_slice("charmi.shared:")?
+    var b: [16]u8 = [0u8] ** 16
+    for k in 0..16 {
+        let nib = ((e.content >> (60 -% 4 *% k as u64)) & 15).truncate(u8)
+        b[k] = if nib < 10 { b'0' +% nib } else { b'a' +% nib -% 10 }
+    }
+    out.extend_from_slice(&b)?
+    if e.dup == 0 { return Ok() }
+    out.push(b'.')?
+    push_dec(out, e.dup)
 }
 
 /// Pass 0: the top-level entities and their names.
@@ -777,9 +826,7 @@ fn global_ref(sp: &mut Split, s: u32, x: u32, name: []u8, pt: &mut Parts, b: Buf
         p.stamp = mark
         pt.dq.push(x)?
     }
-    if e.kind == K_GLOBAL and (e.flags & F_PRIVATE) != 0 {
-        buf(pt, b).extend_from_slice("charmi.shared:")?
-    }
+    if private_constant(e) { return push_shared_name(buf(pt, b), e) }
     Ok(buf(pt, b).extend_from_slice(name)?)
 }
 
@@ -923,11 +970,14 @@ fn module_b_and_root(b: &mut List(u8), root: &mut List(u8)) Abort!bool {
             not has(t, "m.a.f\"(ptr %\"arg.p.0\") nounwind\n{") and
             has(t, "@\".shard.0\" = private unnamed_addr constant [2 x i8] c\"b\\00\"") and
             has(t, "%\"T.0\" = type {i32, %\"T.1\"}\n%\"T.1\" = type {i64}") and
-            has(t, "@\"charmi.shared:.static.0\" = external hidden constant [8 x i8]\n") and
+            has(t, "\" = external hidden constant [8 x i8]\n") and
+            has(t, "@\"charmi.shared:") and
+            not has(t, ".static.0") and
             has(t, "@\"charmi:depth\" = external hidden thread_local global i64\n") and
             has(t, "declare ptr @\"malloc\"") and
             not has(t, "c\"a\\00\"") and
-            has(rt, "@\"charmi.shared:.static.0\" = hidden constant [8 x i8] zeroinitializer") and
+            has(rt, "\" = hidden constant [8 x i8] zeroinitializer") and
+            has(rt, "@\"charmi.shared:") and
             has(rt, "@\"charmi:depth\" = hidden thread_local global i64 0") and
             has(rt, "define i32 @\"main\"") and
             has(rt, "declare hidden void @\"charmi.m.b:m.b.g\"()"),
@@ -1005,4 +1055,37 @@ test "shards: a function's name is found after a return type whose name holds `@
         "define internal %\"struct.{closure@m.charmi:1:2}.3\" @\"charmi.m:f\"() nounwind"
     let at = name_sigil(line) ?? 0
     testing.expect(quoted_at(line, at +% 1) == "charmi.m:f")?
+}
+
+test "shards: a shared constant renumbered by an edit elsewhere leaves the shards naming it as they were" {
+    var b1 = List(u8).init(heap.page())
+    var b2 = List(u8).init(heap.page())
+    var ir = List(u8).init(heap.page())
+    let r = renumbered(&mut ir, &mut b1, &mut b2)
+    let same = b1.as_slice() == b2.as_slice()
+    b1.deinit()
+    b2.deinit()
+    ir.deinit()
+    testing.expect(r? and same)?
+}
+
+// IR_V1 with `.static.0` renamed `.static.7` (another constant added before it): module m.b's shard before and after.
+fn renumbered(ir: &mut List(u8), before: &mut List(u8), after: &mut List(u8)) Abort!bool {
+    defer var v1 = List(u8).init(ir.alloc)
+    joined(&IR_V1, &mut v1)?
+    var rest = v1.as_slice()
+    var n: u32 = 0
+    while mem.index_of_slice(u8, rest, ".static.0") is Some(k) {
+        ir.extend_from_slice(sub(rest, 0, k))?
+        ir.extend_from_slice(".static.7")?
+        rest = sub(rest, k +% 9, rest.len)
+        n +%= 1
+    }
+    ir.extend_from_slice(rest)?
+    let _ = shard_named(&IR_V1, "m.b", before)?
+    var sp = Split.init(ir.alloc)
+    let r = shard_named_in(&mut sp, ir.as_slice(), "m.b", after)
+    sp.deinit()
+    let _ = r?
+    Ok(n > 0 and before.len() > 0)
 }
