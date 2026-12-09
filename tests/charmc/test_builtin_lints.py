@@ -36,6 +36,7 @@ OPT_IN = {
     "needless-ok": "pedantic",
     "manual-let-else": "pedantic",
     "heap-page": "restriction",
+    "too-long-file": "restriction",
     "todo-owner": "restriction",
     "process-in-library": "restriction",
     "undocumented-unsafe-deref": "restriction",

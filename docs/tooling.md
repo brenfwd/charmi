@@ -467,6 +467,7 @@ plugin rule with a built-in rule's name takes its place.
 | `naming-verbs` | style | a `pub fn new` / `of` / `create` (`File.create` aside) or a `pub` type named `*Failure` (std naming rule) | - |
 | `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
 | `needless-ok` | pedantic | `Ok()` / `Ok({})` ending an `E!void` function or a test (kept after a call that would become the tail) | removes it |
+| `too-long-file` | restriction | no finding of its own: it names `[lints] max_file_lines` (next section) so that `// fmt-allow: too-long-file REASON` is a known name | - |
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
 | `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
 | `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |
@@ -509,6 +510,32 @@ Every rule, built-in or a plugin's, ships a fix unless a fix makes no sense: a `
 decision (a name, a doc comment, a split, an owner); its `help` then says exactly what to write.  A rule
 matches only the shapes whose fix keeps the meaning, and runs twice to the same result (its fix is not matched
 again).
+
+## Lints in charmi.toml: file size and `unsafe`
+
+Two package rules run on **every** `charmc check`, `build`, `run` and `test`, and in the language server, as errors
+(decision manifest-lints).  Neither is on in a package that does not ask: `charmi new` / `charmi init` write both.
+Cargo's `[lints]` and `cargo deny` are the nearest tools; `go vet` has no such limit.
+
+```toml
+[lints]
+max_file_lines = 1000        # a source file of the package over 1000 lines is an error
+
+[audit]
+deny_unsafe = true           # an `unsafe` block or `unsafe fn` outside `allow_unsafe` is an error
+allow_unsafe = ["ffi", "net.http.*"]   # optional: dependencies and modules where it is fine (std always is)
+```
+
+`max_file_lines` (X0103) reports on the file's first line: "this file is 1,203 lines long; `[lints] max_file_lines`
+of charmi.toml is 1000", with the help to split it into modules.  A generated table that cannot shrink takes
+`// fmt-allow: too-long-file REASON` anywhere in the file; without the reason the comment silences nothing.  Only the
+root package's own files count (not dependencies, not std).
+
+`deny_unsafe` (F0002) names each site: "an `unsafe` block in module `main` is outside `[audit] allow_unsafe`", at the
+`unsafe` keyword.  It is `charmc audit --deny-unsafe` run on every compile, with the same detection and the same
+`allow_unsafe` entries (spec 7.6, "Audit policy"); std is always allowed, and so is a dependency or module listed.  A
+`[lints]` key other than `max_file_lines`, a value that is not a whole number from 1, or a `deny_unsafe` that is not
+`true` or `false` is `K0001`.
 
 ## Renames and moves
 
