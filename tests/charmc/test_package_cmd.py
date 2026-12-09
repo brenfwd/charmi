@@ -1087,7 +1087,7 @@ class SecurityHardeningTest(PackageCase):
             m = t.getmember(f"{TOP}/etc/greet/greet.env")
             self.assertEqual(m.mode, 0o600)
         with tar_of(ar_members(slurp(os.path.join(root, "target/package", DEB), "rb"))[2][1]) as t:
-            m = t.getmember("./etc/greet/greet.env")
+            m = t.getmember("./usr/share/greet/etc-defaults/greet/greet.env.default")
             self.assertEqual(m.mode, 0o600)
 
 
