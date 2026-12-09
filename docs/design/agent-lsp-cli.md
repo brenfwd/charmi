@@ -440,3 +440,110 @@ per target, `/proc/PID/status` `VmHWM` for RSS, `charmc check --timings --no-cac
   the disk tiers (step 5).
 - Not measured here: the stat-walk cost (needs the daemon's fingerprint code) and std support for unix sockets and
   `flock` (`std/net.charmi` has sockets; AF_UNIX and `flock` are checked when the daemon step starts).
+
+## Build daemon (addendum, 2026-12-09)
+
+**Decided (user + coordinator, 2026-12-09).**  This section supersedes the per-worktree identity, the 3-daemon cap
+and the one-compiler-thread concurrency of "Daemon: a cache with disk as the truth" above; the rest of that section
+(disk is the truth, byte-identical output, fallback) stands.  Steps 4 and 5 are delivered as the slices at the end.
+
+### One machine-wide daemon
+
+- **One opt-in daemon per (user, charmc build id)**: `charmi daemon start|stop|status`, or auto-started by the
+  first `charmi code` when `[daemon] enabled = true` in the user config (`~/.config/charmi/config.toml`).  It serves
+  `charmi code` queries **and** `charmc build|test|check` RPC: when a daemon of the same build id is running, those
+  commands forward their argv to it; otherwise they run one-shot with the same output, byte for byte.  CI and the
+  landing queue stay one-shot unless they opt in (`--daemon`).  `--no-daemon` forces one-shot.
+- **Per-workspace state inside one process**, keyed by the workspace root's real path; immutable std (keyed by
+  std real path + content fingerprint) is shared by every workspace.  A new compiler (another build id) never talks
+  to an old daemon: the socket name contains the build id, and the old daemon exits when idle or when its binary
+  is replaced.
+- **No new `CHARMI_*` environment variables**: flags and config only.
+
+### Transport and protocol
+
+- Socket `$XDG_RUNTIME_DIR/charmi/daemon-<build id>.sock` (macOS `$TMPDIR/charmi-<uid>/`); directory 0700, socket
+  0600, every accepted connection checked with `SO_PEERCRED` (`getpeereid`) against the daemon's uid.  Windows:
+  one-shot only.
+- One request per connection.  Frame: `u32 length` + body.  Request body: `CHD1` magic, build id, cwd, argv (count +
+  strings), the env values that change output (`NO_COLOR`, `TERM`, `CHARMI_*` read today), and stdin.  Reply: a
+  sequence of `{stream: out|err, bytes}` frames and a final `{exit: u8}` frame, so a long build streams its output.
+  A client that disconnects cancels its request (the daemon sees EOF/EPIPE on the socket at the next checkpoint).
+- **Start.**  Connect; on ENOENT/ECONNREFUSED take `flock` on `<sock>.lock`, connect again (another client may have
+  won), else remove a stale socket, spawn `charmc daemon serve` detached (new session, log capped at 1 MiB), and wait
+  for its ready line on a pipe (an event, never a sleep).  The daemon binds before writing the ready line; the lock
+  is released after the ready line or the child's exit.  **Stop.**  `charmi daemon stop` sends a stop request; the
+  daemon stops accepting, finishes or cancels in-flight work (`--now`), unlinks the socket **while holding the lock**,
+  and exits.  A client never unlinks a socket it did not find dead under the lock.
+- These races (two starters, a stopper against a starter, a client connecting during shutdown, swap-out against a
+  reader) are modelled in `specs/tla/daemon/` and checked by `./x tla check` before the code lands.
+
+### Concurrency: many clients, one scheduler
+
+The daemon serves several agents, worktrees and editors at once; concurrency is designed in from the transport
+slice on, not added later.
+
+- **Versioned, immutable module store.**  Every cached artifact (parsed `Ast`, resolved/checked module, lowered IR,
+  codegen object, `FileRefs`) is immutable once published and keyed by its **content key**: the hash of its source,
+  its transitive inputs' keys, the build id and the options that change it.  A request first **snapshots** its
+  inputs (stat + hash validation against the disk) into a set of keys; it then reads only those keys.  An edit does
+  not mutate anything: it produces new keys, so a request in flight sees a consistent old snapshot and the next one
+  sees the new state; no request sees a half-updated store.  Old versions are reclaimed by reference count when no
+  snapshot holds them (and by the LRU below).
+- **Single-flight.**  The store maps `key -> Ready(value) | Running(waiters) | Swapped(path)`.  The first request
+  that needs a missing key runs it; every other request needing the same key waits on that one computation.  If
+  the running computation is cancelled because all its waiters left, it stops at the next checkpoint; if one
+  waiter remains it continues.  A failed computation publishes its diagnostics as the value (failure is cached per
+  key, like success).
+- **One global scheduler.**  A machine-wide job pool: workers = CPUs (from `sched_getaffinity` and the cgroup's
+  `cpu.max`), and **admission by memory**: each job has an estimated peak (from the module's last measured RSS
+  delta, default by source size) and starts only when `held + running estimates <= budget`.  Over the budget a job
+  waits in the queue (never OOM); a query whose program cannot fit is **degraded**: answered from disk tiers only,
+  or run one-shot in a child process when it must.
+- **Priorities and fairness.**  Three classes: interactive (`code hover|find|refs|...`, single-file `check`), build
+  (`build`, `check`), test runs.  Interactive jobs always go first; within a class, **fair share** round-robins
+  between clients (one queue per connection), then workspaces, so one 384-file test run does not starve another
+  worktree's build.  Cancellation: a client disconnect, or a stat change of a job's input (a newer snapshot),
+  cancels jobs no other waiter needs.
+- **Parallel within a build.**  Module-level parallelism along the import DAG (a module's check job becomes ready
+  when its imports' jobs are published), parallel codegen of objects, and parallel test execution: a package's test
+  binaries run as scheduled jobs, each with its per-test timeout (`--timeout`, killed with its process group).
+- **Ownership.**  No shared mutable state without an owner: the store's index and the run queues are behind one
+  lock (short holds only); a computation owns its arena until it publishes; a published value is read-only and
+  shared by `Rc`/refcount.  The LSP engine's `Server` (mutable per-document state) stays per-workspace and is used by
+  one worker at a time (a workspace lock), until its analyses are moved onto the store in slice 3.
+
+### Memory
+
+- Budget: `min([daemon] memory, 1/2 of the cgroup's memory.max or of MemTotal)`, default `[daemon] memory = 4 GiB`;
+  above **70% of the cgroup's `memory.current / memory.max`** the daemon sheds: first swaps out, then drops cold
+  entries, and stops admitting batch jobs until below 60%.
+- LRU across workspaces (std's entries count once); `oom_score_adj = 1000` so a cache dies before an agent; idle
+  exit after `[daemon] idle-exit` (10 minutes), and when its binary is replaced.
+- **Swap tier (optional, `[daemon] swap-dir`)**: under pressure a cold module state is serialized to the scratch
+  dir instead of dropped, reusing charmc's own cache formats (`ct` comptime cache, `check` per-function cache,
+  objects) where they exist; it is reloaded on demand.  An entry is `Swapped(path)` in the store, so single-flight
+  covers the reload too.  The swap dir is per daemon and deleted at exit.
+
+### Build intermediates across roots
+
+Today every root re-checks its import closure: `charmc test .` over 384 test files re-parses and re-checks the same
+std and package modules 384 times (scratch/pkg-test-build.md).  In the daemon the closure's modules are store keys,
+so the second root finds them `Ready`: parsed, checked and lowered modules and codegen objects are reused across
+roots, workspaces and requests.  A package's tests are built and run in parallel from that shared store.
+
+### Measuring (counted work, never time, in tests)
+
+`--stats` adds `daemon= jobs= reused= waited= swapped=`.  Tests assert: a repeated query is `analyses=0`; two
+concurrent identical requests run one job (`waited=1`); the second root of a package test run has `reused>0`; a
+1-file edit re-runs only that module's dependents.  Wall time and peak RSS are benchmarks only: warm hover/refs/
+rename; Tuff `charmc test . --no-run` cold vs warm and after a 1-file edit; `charmc/src` check after a leaf edit;
+N concurrent clients (4 worktrees building + an agent querying) against N one-shot charmc (throughput, peak RSS).
+
+### Slices
+
+1. **Transport + scheduler + code queries**: `charmi daemon start|stop|status|serve`, socket, peer-uid, lock,
+   framing, the job pool with priorities and fair share, workspace `Server`s, `charmi code` forwarding, TLA+ spec.
+2. **Build/test/check RPC**: `charmc build|test|check` forward; streamed output; parallel test execution.
+3. **Cross-root reuse**: the versioned store and single-flight for parse/check/lower/codegen.
+4. **Swap tier.**
