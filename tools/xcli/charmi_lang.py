@@ -16,5 +16,5 @@ CHARMI_DECL = re.compile(
 CHARMI_CONST = re.compile(r"^(?P<indent> *)(?:pub )?const (?P<name>[A-Za-z_]\w*)")
 
 CHARMI = lang.Language("charmi", (".charmi",), decl=CHARMI_DECL, consts=CHARMI_CONST, definitions=("fn", "macro", "const"),
-                       default=True, describe="xcli.lsp:describe_definitions",
-                       body_signatures="xcli.lsp:print_signatures")
+                       default=True, describe="xcli.code:describe_definitions",
+                       body_signatures="xcli.code:print_signatures")

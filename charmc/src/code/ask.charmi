@@ -1,0 +1,185 @@
+// code.ask: what every verb of `charmi code` does: resolve a target, open its document, ask the engine at a place,
+// read a Location back, and the line of a file with its enclosing declaration.
+
+import code.client
+import code.decl
+import code.emit.Row
+import code.target
+import code.target.Found
+import code.target.Place
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import fmt.cli
+import lsp.documents
+import lsp.documents.LineIndex
+import lsp.jsonrpc
+import lsp.server.Server
+import std.collections.List
+import std.env.Env
+import std.json
+import std.json.JsonRef
+import std.mem
+
+pub const EXIT_FINDINGS: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_NO_ANSWER: u8 = 5
+/// Lines of a hover answer `hover` prints per target; `doc` and `find` print more.
+pub const MAX_HOVER_LINES: usize = 10
+
+pub fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+pub fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+/// A file read for its lines: text and line index, kept while the rows of one file are made.
+pub const FileText = linear struct {
+    pub path: List(u8),
+    pub text: List(u8),
+    pub li: LineIndex,
+
+    pub fn init(alloc: mem.Allocator) FileText {
+        FileText { path: List(u8).init(alloc), text: List(u8).init(alloc), li: LineIndex.init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let FileText { path, text, li } = self
+        path.deinit()
+        text.deinit()
+        li.deinit()
+    }
+
+    /// Makes `path` the file; false when it cannot be read.
+    pub fn load(self: &mut Self, env: &Env, path: []u8) Abort!bool {
+        if self.path.as_slice() == path and self.text.len() > 0 { return Ok(true) }
+        self.path.clear()
+        add(&mut self.path, path)?
+        self.text.clear()
+        if cli.read_file(env, path, &mut self.text)? != 0 {
+            self.text.clear()
+            return Ok(false)
+        }
+        mem.replace(&mut self.li, LineIndex.init(self.text.alloc)).deinit()
+        self.li.build(self.text.as_slice())?
+        Ok(true)
+    }
+
+    /// Line `n` (1-based), trimmed.
+    pub fn line(self: &Self, n: u32) []u8 {
+        let s = decl.line_text(self.text.as_slice(), &self.li, n -% 1)
+        s.slice(decl.indent_of(s), s.len) ?? ""
+    }
+
+    /// The identifier at 0-based LSP `line` and `ch`.
+    pub fn word_at(self: &Self, line: u32, ch: u32) []u8 {
+        let off = self.li.offset_at(self.text.as_slice(), line as u64, ch as u64) as usize
+        let t = self.text.as_slice()
+        var e = off
+        while e < t.len and decl.is_ident(byte(t, e)) { e +%= 1 }
+        t.slice(off, e) ?? ""
+    }
+
+    /// `row` with the declaration around line `n` (1-based) filled in.
+    pub fn decorate(self: &Self, row: &mut Row, n: u32) void {
+        match decl.decl_at(self.text.as_slice(), &self.li, n -% 1) {
+            Some(d) => {
+                row.decl = d.name
+                row.dstart = d.start
+                row.dend = d.end
+            },
+            None => {},
+        }
+    }
+}
+
+/// Resolves `spec` and opens its document; the status (0: ready) with the reason printed to `err` otherwise.
+pub fn prepare(
+    env: &Env,
+    ds: &mut Diagnostics,
+    srv: &mut Server,
+    std: []u8,
+    spec: []u8,
+    p: &mut Place,
+    uri: &mut List(u8),
+    err: &mut List(u8),
+) Abort!u8 {
+    defer var why = List(u8).init(srv.alloc)
+    let found = target.resolve(env, ds, std, spec, p, &mut why)?
+    if found is Found.Yes {
+        if p.offs.len() == 0 {
+            add(err, "error: no name at `")?
+            add(err, spec)?
+            add(err, "`\n")?
+            return Ok(EXIT_USAGE)
+        }
+        let _ = client.open(env, srv, p.path.as_slice(), p.text.as_slice(), uri)?
+        return Ok(0)
+    }
+    add(err, "error: ")?
+    add(err, why.as_slice())?
+    add(err, "\n")?
+    Ok(EXIT_USAGE)
+}
+
+/// Asks `method` at byte offset `off` of `p` (`extra`: more `params` members, as `,"key":value`); `reply` gets
+/// the answer's message.  False: no answer (an error, or the file does not analyze).
+pub fn ask_at(
+    env: &Env,
+    srv: &mut Server,
+    method: []u8,
+    uri: []u8,
+    text: []u8,
+    off: u32,
+    extra: []u8,
+    reply: &mut List(u8),
+) Abort!bool {
+    defer var params = List(u8).init(srv.alloc)
+    client.put_position_params(srv.alloc, uri, text, off, &mut params)?
+    add(&mut params, extra)?
+    add(&mut params, "}")?
+    client.request(env, srv, method, params.as_slice(), reply)
+}
+
+/// A `Location` node: its relative path into `path`, its 1-based line and 0-based character.
+pub fn location(loc: JsonRef, path: &mut List(u8)) Abort!?(u32, u32) {
+    let uri = loc.get("uri") ?? loc.get("targetUri") ?? return Ok(None)
+    let range = loc.get("range") ?? loc.get("targetSelectionRange") ?? return Ok(None)
+    let start = range.get("start") ?? return Ok(None)
+    var abs = List(u8).init(path.alloc)
+    defer abs.deinit()
+    documents.uri_to_path(uri.as_bytes() ?? return Ok(None), &mut abs)?
+    path.clear()
+    target.relative(abs.as_slice(), path)?
+    let line = start.get("line") ?? return Ok(None)
+    let ch = start.get("character") ?? return Ok(None)
+    Ok(Some(((line.as_u64() ?? 0).truncate(u32) +% 1, (ch.as_u64() ?? 0).truncate(u32))))
+}
+
+/// The locations of a definition/references answer: the `result` array, or the one location.
+pub fn locations(result: JsonRef) ?JsonRef {
+    if result.kind() is json.NodeKind.Null { return None }
+    Some(result)
+}
+
+/// The text of a hover answer: its markdown without the code fences, into `out`.
+pub fn hover_lines(result: JsonRef, max: usize, out: &mut List(u8)) Abort!void {
+    let value = (result.get("contents") ?? return Ok()).get("value") ?? return Ok()
+    let md = value.as_bytes() ?? return Ok()
+    var rest = md
+    var wrote: usize = 0
+    while rest.len > 0 {
+        let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
+        let line = rest.slice(0, nl) ?? ""
+        rest = rest.slice(nl +% 1, rest.len) ?? ""
+        if mem.starts_with(line, "```") { continue }
+        if line.len == 0 and (wrote == 0 or out.len() == 0) { continue }
+        if wrote == max {
+            add(out, "...")?
+            return Ok()
+        }
+        if wrote > 0 { add(out, "\n")? }
+        add(out, line)?
+        wrote +%= 1
+    }
+    Ok()
+}
+
+pub fn number(out: &mut List(u8), n: u32) Abort!void { documents.put_u64(out, n as u64) }

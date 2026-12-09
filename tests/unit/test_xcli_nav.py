@@ -472,7 +472,7 @@ class CtxTest(unittest.TestCase):
 
     def test_find_gives_definition_and_uses_per_name(self):
         self.calls_fixture()
-        with unittest.mock.patch("xcli.lsp.pick_compiler", return_value=("", False)):
+        with unittest.mock.patch("xcli.code.pick_compiler", return_value=("", False)):
             code, out = self.run_ctx("find", "alpha", "beta", "src")
         self.assertEqual(code, 0)
         self.assertLess(out.index("== alpha"), out.index("== beta"))

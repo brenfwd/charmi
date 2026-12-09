@@ -236,7 +236,7 @@ pub const Item = struct {
 pub const Server = linear struct {
     pub alloc: mem.Allocator,
     pub inbuf: List(u8),
-    pub eof: bool,
+    pub mut eof: bool,
     /// Framed items not handled yet: bodies and framing errors (`qbytes`).
     pub queue: List(Item),
     pub qhead: usize,
@@ -293,6 +293,10 @@ pub const Server = linear struct {
     pub fmt_plugins: bool,
     /// The fmt plugins last loaded, their code's program running (lsp.fmtlint).
     pub mut fmt: fmtlint.Plugins,
+    /// `charmi code`'s in-process client: messages are appended to `captured` (one body per line) instead of
+    /// being written to stdout, and nothing is read from stdin.
+    pub mut capturing: bool,
+    pub mut captured: List(u8),
 
     pub fn deinit(self: Self) void {
         let Server {
@@ -338,7 +342,10 @@ pub const Server = linear struct {
             paused: _,
             fmt_plugins: _,
             fmt,
+            capturing: _,
+            captured,
         } = self
+        captured.deinit()
         fmt.deinit()
         current_req.deinit()
         refs.deinit()
@@ -380,6 +387,11 @@ pub fn now_ms(env: &Env, srv: &Server) u64 {
 /// Frames and writes one message.
 pub fn send(srv: &mut Server, body: []u8) Abort!void {
     if srv.out_closed { return Ok() }
+    if srv.capturing {
+        add(&mut srv.captured, body)?
+        add(&mut srv.captured, "\n")?
+        return Ok()
+    }
     defer var f = List(u8).init(srv.alloc)
     jsonrpc.frame(body, &mut f)?
     if not io.write_all(1, &f) { srv.out_closed = true }
@@ -702,7 +714,7 @@ fn run_due(env: &Env, srv: &mut Server) Abort!void {
     Ok()
 }
 
-fn dispatch_body(env: &Env, srv: &mut Server, body: []u8) Abort!void {
+pub fn dispatch_body(env: &Env, srv: &mut Server, body: []u8) Abort!void {
     defer var clean = List(u8).init(srv.alloc)
     let r = if jsonrpc.nonfinite_to_null(body, &mut clean)? {
         dispatch_json(env, srv, &clean)
@@ -1150,6 +1162,14 @@ fn on_did_open(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
         Some(t) => str_of(Some(t))
             ?? return params_error(srv, "didOpen textDocument.text must be a string"),
     }
+    let version = version_of(get(td, "version"))
+    let i = add_doc(srv, uri, text, version)?
+    note_toolchain(env, srv, i)?
+    refresh(env, srv, i)
+}
+
+/// Opens (or replaces) the document `uri` with `text`, not analyzed; its index.
+pub fn add_doc(srv: &mut Server, uri: []u8, text: []u8, version: ?i64) Abort!usize {
     errdefer var path = List(u8).init(srv.alloc)
     documents.uri_to_path(uri, &mut path)?
     var d = Doc {
@@ -1171,7 +1191,7 @@ fn on_did_open(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
     add(&mut d.uri, uri)?
     add(&mut d.text, text)?
     d.li.build(text)?
-    if version_of(get(td, "version")) is Some(v) {
+    if version is Some(v) {
         d.has_version = true
         d.version = v
     }
@@ -1182,9 +1202,7 @@ fn on_did_open(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
         back.deinit()
         return Err(Abort.Internal)
     }
-    let i = srv.docs.len() -% 1
-    note_toolchain(env, srv, i)?
-    refresh(env, srv, i)
+    Ok(srv.docs.len() -% 1)
 }
 
 /// Logs once per pin that the package of document `i` is in a workspace pinning another compiler build than this
@@ -1436,7 +1454,23 @@ pub fn main(env: &Env, args: [][]u8, alloc: mem.Allocator) u8 {
             let _ = io.write_all(2, "\n")
         }
     }
-    var srv = Server {
+    var srv = new_server(env, alloc, log_fd)
+    let _ = srv.trace.extend_from_slice("off")
+    srv.next_parent_check = srv.parent_poll_ms
+    let code = match serve(env, &mut srv) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = log(&mut srv, "server loop failed: out of memory or an internal error", 1)
+            1
+        },
+    }
+    srv.deinit()
+    if code == 0 { 0 } else { 1 }
+}
+
+/// A server with no documents; `log_fd` < 0: no log file.
+pub fn new_server(env: &Env, alloc: mem.Allocator, log_fd: i32) Server {
+    Server {
         alloc: alloc,
         inbuf: List(u8).init(alloc),
         eof: false,
@@ -1479,16 +1513,7 @@ pub fn main(env: &Env, args: [][]u8, alloc: mem.Allocator) u8 {
         paused: false,
         fmt_plugins: true,
         fmt: fmtlint.Plugins.init(alloc),
+        capturing: false,
+        captured: List(u8).init(alloc),
     }
-    let _ = srv.trace.extend_from_slice("off")
-    srv.next_parent_check = srv.parent_poll_ms
-    let code = match serve(env, &mut srv) {
-        Ok(c) => c,
-        Err(_) => {
-            let _ = log(&mut srv, "server loop failed: out of memory or an internal error", 1)
-            1
-        },
-    }
-    srv.deinit()
-    if code == 0 { 0 } else { 1 }
 }

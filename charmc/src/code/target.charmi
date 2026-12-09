@@ -1,0 +1,346 @@
+// code.target: the target grammar of `charmi code` (docs/design/agent-lsp-cli.md):
+//   MODULE.NAME[.MEMBER]   FILE:NAME[.MEMBER]   FILE:LINE:WORD[#N]   FILE:LINE:'text'   FILE:LINE:COL
+//   FILE:LINE   FILE:A-B (every name on the line)   NAME (a declaration of that name under the working directory)
+// Every location the verbs print is `path` + `LINE`, so it is a target again.
+
+import build.driver.path_ops
+import code.decl
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import fmt.cli
+import lsp.documents.LineIndex
+import lsp.refactor
+import std.collections.List
+import std.env.Env
+import std.mem
+import support.sys
+
+const NONE: u32 = 0xffffffff
+/// Names on a `FILE:LINE` target, at most.
+const MAX_LINE_NAMES: usize = 12
+/// Candidates an ambiguous NAME lists.
+const MAX_CANDIDATES: usize = 5
+const SKIPPED_WORDS: [_][]u8 = [
+    "fn", "let", "var", "const", "pub", "if", "else", "match", "for", "while", "return", "in", "is", "and",
+    "or", "not", "as", "true", "false", "import", "mut", "loop", "break", "continue",
+]
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+/// The places a target names: the file, its text, and the byte offsets addressed (one, or each name of a line).
+pub const Place = linear struct {
+    pub path: List(u8),
+    pub text: List(u8),
+    pub offs: List(u32),
+    /// The line (1-based) the target names; 0: a declaration found by name.
+    pub mut line: u32,
+    /// The last line of a `FILE:A-B` range; 0: none.
+    pub mut end_line: u32,
+    /// The offset just after a quoted `'text'`; NONE otherwise.
+    pub mut after: u32,
+
+    pub fn init(alloc: mem.Allocator) Place {
+        Place {
+            path: List(u8).init(alloc),
+            text: List(u8).init(alloc),
+            offs: List(u32).init(alloc),
+            line: 0,
+            end_line: 0,
+            after: NONE,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Place { path, text, offs, line: _, end_line: _, after: _ } = self
+        path.deinit()
+        text.deinit()
+        offs.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.path.clear()
+        self.text.clear()
+        self.offs.clear()
+        self.line = 0
+        self.end_line = 0
+        self.after = NONE
+    }
+}
+
+pub const Found = enum { Yes, No, Ambiguous }
+
+fn is_digits(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s { if c < b'0' or c > b'9' { return false } }
+    true
+}
+
+fn skipped(w: []u8) bool {
+    for k in &SKIPPED_WORDS { if k == w { return true } }
+    false
+}
+
+/// `path` relative to the working directory when it is under it.
+pub fn relative(path: []u8, out: &mut List(u8)) Abort!void {
+    var cwd = out.init_like()
+    defer cwd.deinit()
+    if sys.cwd_into(&mut cwd) {
+        add(&mut cwd, "/")?
+        if mem.starts_with(path, cwd.as_slice()) {
+            return add(out, path.slice(cwd.len(), path.len) ?? path)
+        }
+    }
+    add(out, path)
+}
+
+/// The offsets of the names on line `n` (1-based) of `text`, into `offs`.
+pub fn names_on_line(text: []u8, li: &LineIndex, n: u32, offs: &mut List(u32)) Abort!void {
+    let s = decl.line_text(text, li, n -% 1)
+    let base = li.start_of(n -% 1)
+    var i: usize = 0
+    var in_str = false
+    while i < s.len and offs.len() < MAX_LINE_NAMES {
+        let c = byte(s, i)
+        if c == b'"' { in_str = not in_str }
+        if not in_str and c == b'/' and byte(s, i +% 1) == b'/' { break }
+        if not in_str and decl.is_ident(c) and not (c >= b'0' and c <= b'9') {
+            var j = i
+            while j < s.len and decl.is_ident(byte(s, j)) { j +%= 1 }
+            if not skipped(s.slice(i, j) ?? "") { offs.push(base +% i.truncate(u32))? }
+            i = j
+        } else if decl.is_ident(c) {
+            while i < s.len and decl.is_ident(byte(s, i)) { i +%= 1 }
+        } else {
+            i +%= 1
+        }
+    }
+    Ok()
+}
+
+/// The offsets of the identifier `word` on a line `s` that starts at `base`.
+fn word_offsets(s: []u8, base: u32, word: []u8, offs: &mut List(u32)) Abort!void {
+    var i: usize = 0
+    while i < s.len {
+        if decl.is_ident(byte(s, i)) {
+            var j = i
+            while j < s.len and decl.is_ident(byte(s, j)) { j +%= 1 }
+            if (s.slice(i, j) ?? "") == word { offs.push(base +% i.truncate(u32))? }
+            i = j
+        } else {
+            i +%= 1
+        }
+    }
+    Ok()
+}
+
+/// The offsets of `needle` in line `s` (which starts at `base`), into `offs`.
+fn text_offsets(s: []u8, base: u32, needle: []u8, offs: &mut List(u32)) Abort!void {
+    var from: usize = 0
+    while from < s.len {
+        let at = mem.index_of_slice(u8, s.slice(from, s.len) ?? "", needle) ?? break
+        offs.push(base +% (from +% at).truncate(u32))?
+        from = from +% at +% 1
+    }
+    Ok()
+}
+
+/// Where the answer for a quoted expression is asked: its callee (the identifier before the first `(`), else its
+/// last identifier (`util.helper(1)` -> `helper`, `a + b` -> `b`).
+fn anchor_in(key: []u8) usize {
+    var end = mem.index_of(u8, key, b'(') ?? key.len
+    while end > 0 and not decl.is_ident(byte(key, end -% 1)) { end -%= 1 }
+    var start = end
+    while start > 0 and decl.is_ident(byte(key, start -% 1)) { start -%= 1 }
+    start
+}
+
+/// `WORD`, `WORD#N`, `'text'` or `COL` of line `n` into `p.offs`; the reason in `why` (and No or Ambiguous) if
+/// the line has not exactly that one.
+fn pick_on_line(p: &mut Place, li: &LineIndex, n: u32, what: []u8, why: &mut List(u8)) Abort!Found {
+    let text = p.text.as_slice()
+    let s = decl.line_text(text, li, n -% 1)
+    let base = li.start_of(n -% 1)
+    if is_digits(what) {
+        p.offs.push(refactor.offset_of(text, n, refactor.parse_u32(what) ?? 1))?
+        return Ok(Found.Yes)
+    }
+    var nth: usize = 1
+    var key = what
+    var quoted = false
+    if what.len >= 2 and byte(what, 0) == b'\'' and byte(what, what.len -% 1) == b'\'' {
+        key = what.slice(1, what.len -% 1) ?? ""
+        quoted = true
+    } else if mem.index_of(u8, what, b'#') is Some(h) {
+        key = what.slice(0, h) ?? ""
+        nth = (refactor.parse_u32(what.slice(h +% 1, what.len) ?? "") ?? 1) as usize
+    }
+    defer var all = List(u32).init(p.path.alloc)
+    if quoted { text_offsets(s, base, key, &mut all)? } else { word_offsets(s, base, key, &mut all)? }
+    if all.len() == 0 or nth > all.len() or nth == 0 {
+        add(why, "no `")?
+        add(why, key)?
+        add(why, "` on that line")?
+        return Ok(Found.No)
+    }
+    if quoted and all.len() > 1 {
+        add(why, "`")?
+        add(why, key)?
+        add(why, "` occurs more than once on that line: use FILE:LINE:WORD#N or a longer text")?
+        return Ok(Found.Ambiguous)
+    }
+    let at = *(all.get(nth -% 1) ?? return Ok(Found.No))
+    p.offs.push(if quoted { at +% anchor_in(key).truncate(u32) } else { at })?
+    if quoted { p.after = at +% key.len.truncate(u32) }
+    Ok(Found.Yes)
+}
+
+/// `FILE:` followed by `LINE...`, `A-B` or a declaration name.
+fn resolve_file(
+    env: &Env,
+    std: []u8,
+    spec: []u8,
+    k: usize,
+    p: &mut Place,
+    why: &mut List(u8),
+) Abort!Found {
+    let alloc = p.path.alloc
+    add(&mut p.path, spec.slice(0, k +% 7) ?? "")?
+    let rest = spec.slice(k +% 8, spec.len) ?? ""
+    if cli.read_file(env, p.path.as_slice(), &mut p.text)? != 0 {
+        add(why, "cannot read `")?
+        add(why, p.path.as_slice())?
+        add(why, "`")?
+        return Ok(Found.No)
+    }
+    let colon = mem.index_of(u8, rest, b':') ?? rest.len
+    let head = rest.slice(0, colon) ?? ""
+    let dash = mem.index_of(u8, head, b'-') ?? head.len
+    let first = refactor.parse_u32(head.slice(0, dash) ?? "")
+    if first is None {
+        return resolve_name(env, std, spec, p, why)
+    }
+    let n = first ?? 0
+    if dash < head.len { p.end_line = refactor.parse_u32(head.slice(dash +% 1, head.len) ?? "") ?? 0 }
+    p.line = n
+    var li = LineIndex.init(alloc)
+    defer li.deinit()
+    li.build(p.text.as_slice())?
+    if n == 0 or n > li.line_count() {
+        add(why, "the file has no line ")?
+        add(why, head)?
+        return Ok(Found.No)
+    }
+    if colon >= rest.len {
+        names_on_line(p.text.as_slice(), &li, n, &mut p.offs)?
+        return Ok(Found.Yes)
+    }
+    pick_on_line(p, &li, n, rest.slice(colon +% 1, rest.len) ?? "", why)
+}
+
+/// A declaration by its name path, through `lsp.refactor.locate` (the grammar of `charmi rename`).
+fn resolve_name(env: &Env, std: []u8, spec: []u8, p: &mut Place, why: &mut List(u8)) Abort!Found {
+    defer var file = List(u8).init(p.path.alloc)
+    var off = NONE
+    if not refactor.locate(env, std, spec, &mut file, &mut off, why)? { return Ok(Found.No) }
+    p.clear()
+    relative(file.as_slice(), &mut p.path)?
+    if cli.read_file(env, p.path.as_slice(), &mut p.text)? != 0 {
+        add(why, "cannot read `")?
+        add(why, p.path.as_slice())?
+        add(why, "`")?
+        return Ok(Found.No)
+    }
+    p.offs.push(off)?
+    Ok(Found.Yes)
+}
+
+/// The declarations named `name` under the working directory: `path:line:col kind name`, at most MAX_CANDIDATES.
+fn scan_name(
+    env: &Env,
+    ds: &mut Diagnostics,
+    name: []u8,
+    found: &mut List(u8),
+    count: &mut usize,
+    first: &mut Place,
+) Abort!void {
+    defer var files = cli.Files.init(ds)
+    cli.walk_dir(env, ds, ".", &mut files)?
+    defer var text = List(u8).init(ds.alloc())
+    for i in 0..files.count() {
+        text.clear()
+        if cli.read_file(env, files.path(i), &mut text)? != 0 { continue }
+        if mem.index_of_slice(u8, text.as_slice(), name) is None { continue }
+        var li = LineIndex.init(ds.alloc())
+        defer li.deinit()
+        li.build(text.as_slice())?
+        for l in 0..li.line_count() {
+            let s = decl.line_text(text.as_slice(), &li, l)
+            if decl.head_name(s) is Some(nm) and nm == name {
+                *count +%= 1
+                if *count == 1 {
+                    first.clear()
+                    relative(files.path(i), &mut first.path)?
+                    add(&mut first.text, text.as_slice())?
+                    first.line = l +% 1
+                    first.offs.push(li.start_of(l) +% (mem.index_of_slice(u8, s, name) ?? 0).truncate(u32))?
+                }
+                if *count <= MAX_CANDIDATES {
+                    add(found, "  ")?
+                    relative(files.path(i), found)?
+                    add(found, ":")?
+                    lsp_u(found, l +% 1)?
+                    add(found, ":")?
+                    add(found, name)?
+                    add(found, "\n")?
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+fn lsp_u(out: &mut List(u8), n: u32) Abort!void {
+    var buf: [10]u8 = [0u8] ** 10
+    add(out, cli.dec(&mut buf, n))
+}
+
+/// Resolves `spec` into `p`.  No or Ambiguous: the reason (and the candidates) in `why`.
+pub fn resolve(
+    env: &Env,
+    ds: &mut Diagnostics,
+    std: []u8,
+    spec: []u8,
+    p: &mut Place,
+    why: &mut List(u8),
+) Abort!Found {
+    p.clear()
+    if mem.index_of_slice(u8, spec, ".charmi:") is Some(k) {
+        return resolve_file(env, std, spec, k, p, why)
+    }
+    if mem.index_of(u8, spec, b'.') is Some(_) {
+        let r = resolve_name(env, std, spec, p, why)?
+        if r is Found.Yes { return Ok(r) }
+        return Ok(r)
+    }
+    defer var found = List(u8).init(p.path.alloc)
+    var count: usize = 0
+    scan_name(env, ds, spec, &mut found, &mut count, p)?
+    if count == 0 {
+        add(why, "no declaration named `")?
+        add(why, spec)?
+        add(why, "` under the working directory")?
+        return Ok(Found.No)
+    }
+    if count > 1 {
+        add(why, "`")?
+        add(why, spec)?
+        add(why, "` names ")?
+        lsp_u(why, count.truncate(u32))?
+        add(why, " declarations; use FILE:NAME or FILE:LINE:WORD:\n")?
+        add(why, found.as_slice())?
+        return Ok(Found.Ambiguous)
+    }
+    Ok(Found.Yes)
+}

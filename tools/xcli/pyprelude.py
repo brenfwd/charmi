@@ -16,7 +16,7 @@ import re
 import subprocess
 import urllib.parse
 
-from xcli import edit, lsp as lspq, scope
+from xcli import edit, pylsp as lspq, scope
 from xcore import nav
 from xcli.common import ROOT as _ROOT, entries_of, pick_compiler
 from xcli.edit import EditError

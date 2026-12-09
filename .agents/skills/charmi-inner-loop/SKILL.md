@@ -10,7 +10,7 @@ description: >-
 
 | Step | Command | Time | Notes |
 |---|---|---|---|
-| Check one file | `./x check FILE.charmi [...]` | ~1 s (sema files ~10 s) | language server; **file-local**: it does not see other files' edits. Exit 3 = no answer in time, not checked |
+| Check one file | `./x check FILE.charmi [...]` | ~1 s (sema files ~10 s) | `charmi code diag FILE...` (the language server's engine); **file-local**: it does not see other files' edits. Exit 3 = no answer, not checked |
 | Check the compiler | `./x q check` | ~10 s | no link; once per batch of edits, and before committing |
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test test_x` / `tests.unit.test_x -k name` / `-k NAME` | varies | a module name, a module with a unittest filter, or a corpus filter; any mix of kinds in one call (std modules, `charmc/src/DIR/X.charmi`, unittest modules, `-k`) runs per kind with one summary line; uses `build/dev/charmc` when built |

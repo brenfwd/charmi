@@ -552,9 +552,9 @@ def cmd_check(argv: list[str]) -> int:
     argv = without_target_word(argv)
     files = check_files(argv)
     if files:
-        from xcli import lsp
+        from xcli import code
 
-        return lsp.check_files(files)
+        return code.check_files(files)
     compiler = find_fast_charmc()
     os.chdir(os.path.join(ROOT, "charmc"))
     return exec_or_report([compiler, "check", "src/main.charmi", "--stdlib", os.path.join(ROOT, "std"), *argv])
