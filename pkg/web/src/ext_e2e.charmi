@@ -1,0 +1,152 @@
+// Tests of web.ext: extensions in the state of a served app, found by their field types.  Their routes join the
+// route table, their head snippets reach the page, `open_extensions` opens each (and closes the ones already open
+// when a later one fails), and `close_extensions` releases what they own.
+import auth
+import auth.Auth
+import auth.Provider
+import site
+import std.embed
+import std.env.Env
+import std.http
+import std.mem
+import std.meta.text
+import std.testing
+import ext
+import harness
+
+const TREE: embed.Dir = @embed_dir("testdata/site")
+
+// What an extension owns: a linear value that remembers where it was opened.
+const Greeting = linear struct {
+    pub in_dir: bool,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Greeting { in_dir: _ } = self
+    }
+
+    pub fn open_in(dir: []u8) Greeting { Greeting { in_dir: dir.len > 0 } }
+}
+
+const OpenError = enum { Refused }
+
+// `GET /_<tag>`: the extension's page, public, which says where it was opened.
+fn Page(comptime tag: []u8) type {
+    struct {
+        pub const REQUIREMENT: []u8 = "public"
+
+        pub fn serve(
+            comptime S: type,
+            state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) http.HttpError!void {
+            let Some(g) = @field(*state, probe_field(S, tag)).greeting.get() else {
+                return Err(http.HttpError.Internal)
+            }
+            res.text(if g.in_dir { "in the data directory" } else { "here" })
+        }
+    }
+}
+
+// The name of the field of `S` that is the probe with this tag.
+fn probe_field(comptime S: type, comptime tag: []u8) []u8 {
+    comptime for f in S.fields {
+        comptime if f.ty.kind_of == .Struct and f.ty.has("TAG") and f.ty.TAG == tag { return f.name }
+    }
+    ""
+}
+
+// An extension with a page and a snippet; one that `refuses` fails to open.
+fn Probe(comptime tag: []u8, comptime refuses: bool) type {
+    struct {
+        pub const WEB_EXT: bool = true
+        pub const TAG: []u8 = tag
+        pub const HEAD: []u8 = text.concat("<script src=\"/_", text.concat(tag, ".js\"></script>\n"))
+
+        pub greeting: ext.Slot(Greeting) = ext.Slot(Greeting) {},
+
+        const Self = @This()
+
+        pub fn routes() http.server.Route(Page(tag)) {
+            http.server.route(Page(tag), "GET", text.concat("/_", tag), Page(tag) {})
+        }
+
+        pub fn open(self: &mut Self, env: &Env, dir: []u8) !void {
+            comptime if refuses { return Err(OpenError.Refused) }
+            self.greeting.fill(env.allocator(), Greeting.open_in(dir))?
+        }
+
+        pub fn close(self: &mut Self) void { self.greeting.close() }
+    }
+}
+
+const First = Probe("first", false)
+const Second = Probe("second", false)
+const Refusing = Probe("refusing", true)
+
+const App = struct {
+    pub auth: Auth,
+    pub first: First = First {},
+    pub second: Second = Second {},
+}
+
+const Broken = struct {
+    pub first: First = First {},
+    pub refusing: Refusing = Refusing {},
+}
+
+const ROUTES = auth.secure((ext.extensions(App), auth.public(site.spa(TREE))))
+
+fn has(hay: []u8, needle: []u8) bool { mem.index_of_slice(u8, hay, needle).is_some() }
+
+test "the routes of every extension in the state are in the route table" {
+    testing.expect_eq(
+        []u8,
+        "GET /_first  public\nGET /_second  public\nGET /{*path}  public\n",
+        auth.route_table(ROUTES).as_bytes(),
+    )?
+}
+
+test "open_extensions opens each one in the directory, and the page carries every snippet" (env: Env) {
+    defer env.finish()
+    var app = App { auth: Auth.chain(&[Provider.Localhost]) }
+    defer let _opened = ext.open_extensions(App, &env, &mut app, "data")?
+    let r = harness.serve(&env, &app, ROUTES, fn (c: &harness.Client) (
+        harness.Reply,
+        harness.Reply,
+        harness.Reply,
+    ) { (c.get("/_first"), c.get("/_second"), c.get("/")) })?
+    let (first, second, page) = r
+    testing.expect_eq([]u8, "in the data directory", first.text())?
+    testing.expect_eq([]u8, "in the data directory", second.text())?
+    testing.expect(has(page.text(), "<script src=\"/_first.js\"></script>"))?
+    testing.expect(has(page.text(), "<script src=\"/_second.js\"></script>"))?
+}
+
+test "close_extensions releases what each owns" (env: Env) {
+    defer env.finish()
+    var app = App { auth: Auth.chain(&[Provider.Localhost]) }
+    let opened = ext.open_extensions(App, &env, &mut app, "")?
+    let was_open = app.first.greeting.is_open() and app.second.greeting.is_open()
+    opened.deinit()
+    testing.expect(was_open)?
+    testing.expect(not app.first.greeting.is_open() and not app.second.greeting.is_open())?
+}
+
+test "an extension that fails to open closes the ones opened before it" (env: Env) {
+    defer env.finish()
+    var app = Broken {}
+    if ext.open_extensions(Broken, &env, &mut app, "") is Ok(opened) {
+        opened.deinit()
+        return Err(testing.fail("the refusing extension opened"))
+    }
+    testing.expect(not app.first.greeting.is_open())?
+}
+
+test "data_dir is the directory of a database path" {
+    testing.expect_eq([]u8, "data", ext.data_dir("data/app.db"))?
+    testing.expect_eq([]u8, "a/b", ext.data_dir("a/b/app.db"))?
+    testing.expect_eq([]u8, "", ext.data_dir("app.db"))?
+}

@@ -3,13 +3,12 @@
 Browser errors and server 5xx, grouped by a normalized-stack fingerprint, kept in SQLite (its own `errors.db`),
 read by operators.  Useful alone; a session recorder links to it by the visit id.
 
-```charmi
-import errors
+**Before** (five edits: `charmi.toml`, a field, an open call with a path setting, the routes, the page script):
 
+```charmi
 const App = struct {
     pub auth: web.Auth,
-    pub errors: errors.Store,        // errors.Store.open(&env, "errors.db", errors.Options {})?
-    ...
+    pub errors: errors.Store,        // errors.Store.open(&env, opts.errors_db, errors.Options {})?
 }
 
 const ROUTES = web.secure((
@@ -19,7 +18,20 @@ const ROUTES = web.secure((
 ))
 ```
 
-Two lines of the route tuple and one field (`errors.client_with(errors.Client { release: BUILD })` sets the build); `errors = "toolchain"` in `charmi.toml` (`charmi add errors`).
+**After** (`errors = "toolchain"` in `charmi.toml`, `charmi add errors`, and one field; a web extension, pkg/web/docs/extensions.md):
+
+```charmi
+const App = struct {
+    pub auth: web.Auth,
+    pub mut errors: errors.Ext = errors.Ext {},      // routes, page script, errors.db beside the app's database
+}
+
+const ROUTES = web.secure((..., web.extensions(App), web.spa(WEB)))      // once per app, whatever it installs
+// main: defer let _open = web.open_extensions(App, &env, &mut app, web.data_dir(opts.db))?   // once per app
+```
+
+Settings are the type: `errors.ExtWith(errors.Config { client: errors.Client { release: BUILD }, file: "e.db" })`; a
+flag's path is `app.errors.path = opts.errors_db`.  `pkg/replay` installs the same way.
 
 * **Routes**: `GET /_errors/client.js` and `POST /_errors/report` are public; `GET /_errors/groups` and
   `/_errors/groups/{id}` need `web.OPERATOR` (localhost, or `Auth.operators`).  `web.route_table` shows it.

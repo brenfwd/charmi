@@ -4,14 +4,12 @@
 //
 //     pub const App = struct {
 //         pub auth: web.Auth,
-//         pub errors: errors.Store,                 // the events: `errors.Store.open(&env, "errors.db", errors.Options {})?`
+//         pub mut errors: errors.Ext = errors.Ext {},   // the whole install (web.ext): routes, page script, store, lifecycle
 //     }
 //
-//     const ROUTES = web.secure((
-//         ...,
-//         errors.routes(),                          // /_errors/report, /_errors/client.js, /_errors/groups (operators)
-//         web.public(web.spa_with(WEB, web.SpaOptions.default().with(errors.client()))),
-//     ))
+// `web.extensions(App)` in the route tuple and `web.open_extensions` / `web.close_extensions` in `main` serve every
+// extension of the app at once (pkg/web/docs/extensions.md): this one adds /_errors/report, /_errors/client.js and
+// /_errors/groups (operators), the script in the page, and `errors.db` beside the app's database.
 //
 // * Browser: the script (pkg/errors/web/client.js) captures `window.onerror` and `unhandledrejection` with the stack,
 //   the page's URL, the build (`Client.release`) and the last navigations, failed `fetch`es and `console.error`s,
@@ -24,11 +22,14 @@
 //   line, column, query and content hashes removed), so two builds, users and tabs of one bug are one group.
 // * Server failures: a 5xx the app's handlers answer is stored too, with the request's `X-Request-Id` and
 //   `X-Charmi-Session` (the browser script sets the latter on its own fetches: the id of the visit, which a
-//   session recorder can share).  The `Store` field of the state is std.http's failure hook (`HTTP_FAILURES`).
+//   session recorder can share).  The `Ext` field of the state is std.http's failure hook (`HTTP_FAILURES`).
 // * Operators read the groups at /_errors/groups (`web.OPERATOR`: localhost or `Auth.operators`).
 // * Retention: `Options.retention`: days, total events, events per group.
 import serve
+import std.env.Env
 import std.http
+import std.mem.AllocError
+import std.str.fmt
 import std.meta.text
 import store
 import web
@@ -79,13 +80,76 @@ fn has_markup(comptime s: []u8) bool {
     false
 }
 
+/// What an installed `Ext` is configured with, at compile time: `errors.ExtWith(errors.Config { .. })`.
+pub const Config = struct {
+    /// The browser script's settings (the page snippet).
+    pub client: Client = Client {},
+    /// Retention and the rate limit of the store.
+    pub options: Options = Options {},
+    /// The database file, in the app's data directory (`web.open_extensions`) unless `Ext.path` is set.
+    pub file: []u8 = "errors.db",
+}
+
+/// The extension with the defaults: `pub mut errors: errors.Ext` in the app state installs the reporter (web.ext).
+pub const Ext = ExtWith(Config {})
+
+/// The extension with settings: `pub errors: errors.ExtWith(errors.Config { client: errors.Client { release: BUILD } })`.
+pub fn ExtWith(comptime c: Config) type {
+    struct {
+        pub const WEB_EXT: bool = true
+        pub const HEAD: []u8 = client_with(c.client).head
+        /// std.http reports every 5xx to `failed`.
+        pub const HTTP_FAILURES: bool = true
+        /// What `serve` looks for in the state.
+        pub const ERRORS_EXT: bool = true
+
+        pub slot: web.Slot(Store) = web.Slot(Store) {},
+        /// Where the database is, instead of `Config.file` in the data directory: a flag's value, or `":memory:"`.
+        pub path: ?[]u8 = None,
+
+        const Self = @This()
+
+        /// The routes (`web.extensions` collects them).
+        pub fn routes() (
+            http.server.Route(serve.Script),
+            http.server.Route(serve.Ingest),
+            http.server.Route(Groups),
+            http.server.Route(OneGroup),
+        ) {
+            errors_routes()
+        }
+
+        /// Opens the store: at `path`, or `Config.file` in `dir`.
+        pub fn open(self: &mut Self, env: &Env, dir: []u8) !void {
+            if self.path is Some(p) { return self.adopt(env, Store.open(env, p, c.options)?) }
+            if dir.len == 0 { return self.adopt(env, Store.open(env, c.file, c.options)?) }
+            defer let full = fmt("{}/{}", dir, c.file).to_string(env.allocator())?
+            self.adopt(env, Store.open(env, full.as_bytes(), c.options)?)
+        }
+
+        /// Keeps an already opened store (a test's, on a manual clock).
+        pub fn adopt(self: &mut Self, env: &Env, store: Store) AllocError!void {
+            self.slot.fill(env.allocator(), store)
+        }
+
+        /// The store, once opened.
+        pub fn store(self: &Self) ?&Store { self.slot.get() }
+
+        pub fn close(self: &mut Self) void { self.slot.close() }
+
+        pub fn failed(self: &Self, req: &http.Request, method: []u8, pattern: []u8, status: u16) void {
+            if self.slot.get() is Some(s) { s.failed(req, method, pattern, status) }
+        }
+    }
+}
+
 // The pages need an operator; the script and the ingest route need no one.
 const Groups = web.Needing(web.Need, web.OPERATOR, serve.GroupsPage)
 const OneGroup = web.Needing(web.Need, web.OPERATOR, serve.GroupPage)
 
-/// The routes, for the app's route tuple: `GET /_errors/client.js` and `POST /_errors/report` (public, whatever
-/// `web.secure` says), `GET /_errors/groups` and `GET /_errors/groups/{id}` (operators).
-pub fn routes() (
+// The routes: `GET /_errors/client.js` and `POST /_errors/report` (public, whatever `web.secure` says),
+// `GET /_errors/groups` and `GET /_errors/groups/{id}` (operators).
+fn errors_routes() (
     http.server.Route(serve.Script),
     http.server.Route(serve.Ingest),
     http.server.Route(Groups),
