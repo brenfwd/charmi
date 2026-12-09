@@ -1,0 +1,877 @@
+// code.txn: the one transaction every `charmi code` write verb commits through
+// (docs/design/agent-lsp-cli.md "Transactions").  A planner (fix, rename, move, apply) collects its edits as
+// `write`/`create`/`moved` entries, nothing touches the disk until `commit`:
+//
+//   1. compare-and-swap: every file still has the text the plan was made from (else exit 4, nothing written);
+//   2. the journal, `<root>/target/charmi-code/txn/ID/`: manifest, pre-images (`N.pre`), post-images (`N.post`),
+//      `state` (pending, committed, undone, rolled-back);
+//   3. each module move, then each file to a temporary beside it, fsync, rename (fmt.cli.write_atomic);
+//      a failure restores what was done.
+//
+// A journal still `pending` at the next invocation is a crash: it is rolled back first.  `undo` restores the
+// pre-images, refusing a file that changed since the transaction.  The tool never calls git or jj.
+
+import diagnostics.Abort
+import fmt.cli
+import fmt.diff
+import lsp.jsonrpc
+import lsp.refindex.real_of
+import std.collections.List
+import std.env.Env
+import std.fs.FileKind
+import std.mem
+import std.mem.Allocator
+import std.process
+import std.testing
+import support.sys
+
+/// Exit status: the plan's files changed on disk since it was made.
+pub const EXIT_CONFLICT: u8 = 4
+
+/// Bytes of a `--dry-run` diff printed without `--full`.
+pub const DIFF_BUDGET: usize = 12288
+
+const STATE: []u8 = "state"
+const MANIFEST: []u8 = "manifest"
+const PENDING: []u8 = "pending"
+const COMMITTED: []u8 = "committed"
+const UNDONE: []u8 = "undone"
+const ROLLED_BACK: []u8 = "rolled-back"
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn u32_of(n: usize) u32 { u32.try_from(n) ?? 0xffffffff }
+
+/// What one entry of a transaction does.
+pub const Kind = enum {
+    /// A file with new text.
+    Write,
+    /// A file that does not exist yet.
+    Create,
+    /// A module file moved (`path` to `to`).
+    Move,
+}
+
+const Entry = struct {
+    kind: Kind,
+    path_start: u32,
+    path_end: u32,
+    to_start: u32,
+    to_end: u32,
+    old_start: u32,
+    old_end: u32,
+    new_start: u32,
+    new_end: u32,
+}
+
+/// The plan of one write verb.
+pub const Txn = linear struct {
+    buf: List(u8),
+    entries: List(Entry),
+
+    pub fn init(alloc: Allocator) Txn {
+        Txn { buf: List(u8).init(alloc), entries: List(Entry).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Txn { buf, entries } = self
+        buf.deinit()
+        entries.deinit()
+    }
+
+    fn keep(self: &mut Self, s: []u8) Abort!(u32, u32) {
+        let a = u32_of(self.buf.len())
+        add(&mut self.buf, s)?
+        Ok((a, u32_of(self.buf.len())))
+    }
+
+    fn span(self: &Self, s: u32, e: u32) []u8 {
+        self.buf.as_slice().slice(s as usize, e as usize) ?? ""
+    }
+
+    pub fn count(self: &Self) usize { self.entries.len() }
+
+    fn push(self: &mut Self, kind: Kind, path: []u8, to: []u8, old: []u8, new: []u8) Abort!void {
+        let (ps, pe) = self.keep(path)?
+        let (ts, te) = self.keep(to)?
+        let (os, oe) = self.keep(old)?
+        let (ns, ne) = self.keep(new)?
+        self.entries.push(Entry {
+            kind,
+            path_start: ps,
+            path_end: pe,
+            to_start: ts,
+            to_end: te,
+            old_start: os,
+            old_end: oe,
+            new_start: ns,
+            new_end: ne
+        })?
+        Ok()
+    }
+
+    /// File `path`, whose text was `old` when planned, becomes `new` (nothing when they are equal).
+    pub fn write(self: &mut Self, path: []u8, old: []u8, new: []u8) Abort!void {
+        if old == new { return Ok() }
+        self.push(Kind.Write, path, "", old, new)
+    }
+
+    /// A new file `path` with text `new`.
+    pub fn create(self: &mut Self, path: []u8, new: []u8) Abort!void {
+        self.push(Kind.Create, path, "", "", new)
+    }
+
+    /// Module file `from` is moved to `to` (before the writes).
+    pub fn moved(self: &mut Self, from: []u8, to: []u8) Abort!void {
+        self.push(Kind.Move, from, to, "", "")
+    }
+
+    /// The unified diff of every entry into `out`, at most `DIFF_BUDGET` bytes unless `full`.
+    pub fn diff(self: &Self, full: bool, out: &mut List(u8)) Abort!void {
+        defer var all = List(u8).init(out.alloc)
+        for e in self.entries.as_slice() {
+            let path = self.span(e.path_start, e.path_end)
+            match e.kind {
+                Kind.Move => {
+                    add(&mut all, "rename ")?
+                    add(&mut all, path)?
+                    add(&mut all, " -> ")?
+                    add(&mut all, self.span(e.to_start, e.to_end))?
+                    add(&mut all, "\n")?
+                },
+                _ => diff.unified(
+                    out.alloc,
+                    self.span(e.old_start, e.old_end),
+                    self.span(e.new_start, e.new_end),
+                    path,
+                    path,
+                    &mut all,
+                )?,
+            }
+        }
+        let text = all.as_slice()
+        if full or text.len <= DIFF_BUDGET {
+            return add(out, text)
+        }
+        var cut = DIFF_BUDGET
+        while cut > 0 and text[cut -% 1] != b'\n' { cut -%= 1 }
+        add(out, text.slice(0, cut) ?? "")?
+        add(out, "... ")?
+        jsonrpc.put_u64(out, (text.len -% cut) as u64)?
+        add(out, " more bytes (--full)\n")
+    }
+
+    /// The commit: 0 written (`id` is the transaction), `EXIT_CONFLICT` when a file changed since the plan,
+    /// 1 when a write failed (everything is restored).  Messages to `stderr`.
+    pub fn commit(self: &Self, env: &Env, id: &mut List(u8), stderr: &mut List(u8)) Abort!u8 {
+        let alloc = id.alloc
+        defer var root = List(u8).init(alloc)
+        root_of(env, &mut root)?
+        recover(env, root.as_slice(), stderr)?
+        if not self.unchanged(env, stderr)? { return Ok(EXIT_CONFLICT) }
+        defer var dir = List(u8).init(alloc)
+        if not self.open_journal(env, root.as_slice(), id, &mut dir, stderr)? { return Ok(1) }
+        defer var err = List(u8).init(alloc)
+        var failed = false
+        for e in self.entries.as_slice() {
+            if not self.apply_one(env, &e, &mut err)? {
+                failed = true
+                break
+            }
+        }
+        if failed {
+            let _ = self.revert(env, false, stderr)?
+            set_state(env, dir.as_slice(), ROLLED_BACK)?
+            add(stderr, "error: ")?
+            add(stderr, err.as_slice())?
+            add(stderr, "\nnothing was changed (every file is restored)\n")?
+            return Ok(1)
+        }
+        set_state(env, dir.as_slice(), COMMITTED)?
+        Ok(0)
+    }
+
+    // Whether every file is as planned; the ones that are not into `stderr`.
+    fn unchanged(self: &Self, env: &Env, stderr: &mut List(u8)) Abort!bool {
+        defer var now = List(u8).init(stderr.alloc)
+        var ok = true
+        for e in self.entries.as_slice() {
+            let path = self.span(e.path_start, e.path_end)
+            let there = env.fs().exists(path)
+            var fine = true
+            match e.kind {
+                Kind.Write => {
+                    now.clear()
+                    fine = there and
+                        env.fs().read_into(path, &mut now).is_ok() and
+                        now.as_slice() == self.span(e.old_start, e.old_end)
+                },
+                Kind.Create => { fine = not there },
+                Kind.Move => {
+                    fine = there and not env.fs().exists(self.span(e.to_start, e.to_end))
+                },
+            }
+            if fine { continue }
+            if ok {
+                add(stderr, "error: changed since the plan was made (nothing was written):\n")?
+            }
+            ok = false
+            add(stderr, "  ")?
+            add(stderr, path)?
+            add(stderr, "\n")?
+        }
+        if not ok { add(stderr, "  help: run the command again\n")? }
+        Ok(ok)
+    }
+
+    // Creates the journal directory `root/ID` (`id`, `dir`) with the manifest and images, state pending.
+    fn open_journal(
+        self: &Self,
+        env: &Env,
+        root: []u8,
+        id: &mut List(u8),
+        dir: &mut List(u8),
+        stderr: &mut List(u8),
+    ) Abort!bool {
+        if not make_dir(env, root, id, dir)? {
+            add(stderr, "error: cannot create a journal under `")?
+            add(stderr, root)?
+            add(stderr, "`\n")?
+            return Ok(false)
+        }
+        set_state(env, dir.as_slice(), PENDING)?
+        write_pid(env, dir.as_slice())?
+        defer var manifest = List(u8).init(id.alloc)
+        defer var name = List(u8).init(id.alloc)
+        var k: u32 = 0
+        for e in self.entries.as_slice() {
+            let path = self.span(e.path_start, e.path_end)
+            defer var abs = List(u8).init(id.alloc)
+            absolute(path, &mut abs)?
+            add(
+                &mut manifest,
+                match e.kind {
+                    Kind.Write => "write\t",
+                    Kind.Create => "create\t",
+                    Kind.Move => "move\t",
+                },
+            )?
+            add(&mut manifest, abs.as_slice())?
+            if e.kind is Kind.Move {
+                defer var to = List(u8).init(id.alloc)
+                absolute(self.span(e.to_start, e.to_end), &mut to)?
+                add(&mut manifest, "\t")?
+                add(&mut manifest, to.as_slice())?
+            }
+            add(&mut manifest, "\n")?
+            if e.kind is Kind.Write {
+                image(dir.as_slice(), k, ".pre", &mut name)?
+                let _ = env.fs().write_file(name.as_slice(), self.span(e.old_start, e.old_end))
+            }
+            if e.kind is Kind.Write or e.kind is Kind.Create {
+                image(dir.as_slice(), k, ".post", &mut name)?
+                let _ = env.fs().write_file(name.as_slice(), self.span(e.new_start, e.new_end))
+            }
+            k +%= 1
+        }
+        name.clear()
+        add(&mut name, dir.as_slice())?
+        add(&mut name, "/")?
+        add(&mut name, MANIFEST)?
+        if env.fs().write_file(name.as_slice(), manifest.as_slice()).is_err() {
+            add(stderr, "error: cannot write the journal `")?
+            add(stderr, dir.as_slice())?
+            add(stderr, "`\n")?
+            return Ok(false)
+        }
+        Ok(true)
+    }
+
+    // One entry written; false after the reason in `err`.
+    fn apply_one(self: &Self, env: &Env, e: &Entry, err: &mut List(u8)) Abort!bool {
+        let path = self.span(e.path_start, e.path_end)
+        match e.kind {
+            Kind.Move => {
+                let to = self.span(e.to_start, e.to_end)
+                if mem.last_index_of(u8, to, b'/') is Some(k) {
+                    let _ = env.fs().create_dir_all(to.slice(0, k) ?? ".")
+                }
+                if env.fs().rename(path, to).is_err() {
+                    add(err, "cannot move `")?
+                    add(err, path)?
+                    add(err, "` to `")?
+                    add(err, to)?
+                    add(err, "`")?
+                    return Ok(false)
+                }
+                Ok(true)
+            },
+            _ => {
+                if e.kind is Kind.Create and mem.last_index_of(u8, path, b'/') is Some(k) {
+                    let _ = env.fs().create_dir_all(path.slice(0, k) ?? ".")
+                }
+                cli.write_atomic(env, path, self.span(e.new_start, e.new_end), err)
+            },
+        }
+    }
+
+    // Restores every entry, last first.  A file already as before is done; with `check`, one that is neither
+    // the post-image nor the pre-image changed since and is refused (listed in `stderr`).  The refused count.
+    fn revert(self: &Self, env: &Env, check: bool, stderr: &mut List(u8)) Abort!u32 {
+        defer var now = List(u8).init(stderr.alloc)
+        var refused: u32 = 0
+        var k = self.entries.len()
+        while k > 0 {
+            k -%= 1
+            let e = *(self.entries.get(k) ?? break)
+            if self.revert_one(env, &e, check, &mut now)? { continue }
+            refused +%= 1
+            add(stderr, "  not restored (changed since): ")?
+            add(stderr, self.span(e.path_start, e.path_end))?
+            add(stderr, "\n")?
+        }
+        Ok(refused)
+    }
+
+    // One entry restored (`now`: scratch); false when `check` and the file changed since.
+    fn revert_one(self: &Self, env: &Env, e: &Entry, check: bool, now: &mut List(u8)) Abort!bool {
+        let path = self.span(e.path_start, e.path_end)
+        let there = env.fs().exists(path)
+        if e.kind is Kind.Move {
+            let to = self.span(e.to_start, e.to_end)
+            if env.fs().exists(to) and not there { return Ok(env.fs().rename(to, path).is_ok()) }
+            return Ok(there)
+        }
+        now.clear()
+        if there { let _ = env.fs().read_into(path, now) }
+        let post = self.span(e.new_start, e.new_end)
+        if e.kind is Kind.Create {
+            if not there { return Ok(true) }
+            if check and now.as_slice() != post { return Ok(false) }
+            return Ok(env.fs().remove_file(path).is_ok())
+        }
+        let old = self.span(e.old_start, e.old_end)
+        if now.as_slice() == old { return Ok(true) }
+        if check and now.as_slice() != post { return Ok(false) }
+        defer var ignored = List(u8).init(now.alloc)
+        cli.write_atomic(env, path, old, &mut ignored)
+    }
+}
+
+// The absolute spelling of `path` (relative: under the working directory) into `out`.
+fn absolute(path: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    if path.len > 0 and path[0] == b'/' {
+        return add(out, path)
+    }
+    real_of(".", out)?
+    add(out, "/")?
+    add(out, if mem.starts_with(u8, path, "./") { path.slice(2, path.len) ?? path } else { path })
+}
+
+/// Journal root of the workspace around `env`'s working directory, found by the markers (`.jj`, `.git`).
+pub fn root_of(env: &Env, out: &mut List(u8)) Abort!void {
+    defer var cwd = List(u8).init(out.alloc)
+    real_of(".", &mut cwd)?
+    defer var probe = List(u8).init(out.alloc)
+    var top = cwd.as_slice()
+    var found = false
+    loop {
+        probe.clear()
+        add(&mut probe, top)?
+        add(&mut probe, "/.jj")?
+        let jj = env.fs().exists(probe.as_slice())
+        probe.clear()
+        add(&mut probe, top)?
+        add(&mut probe, "/.git")?
+        if jj or env.fs().exists(probe.as_slice()) {
+            found = true
+            break
+        }
+        let k = mem.last_index_of(u8, top, b'/') ?? break
+        if k == 0 { break }
+        top = top.slice(0, k) ?? break
+    }
+    out.clear()
+    add(out, if found { top } else { cwd.as_slice() })?
+    add(out, "/target/charmi-code/txn")
+}
+
+/// The line of `text` from `at` (its newline dropped); `at` moves past it.  None at the end.
+pub fn next_line(text: []u8, at: &mut usize) ?[]u8 {
+    if *at >= text.len { return None }
+    let rest = text.slice(*at, text.len) ?? return None
+    let n = mem.index_of(u8, rest, b'\n') ?? rest.len
+    *at +%= n +% 1
+    Some(rest.slice(0, n) ?? "")
+}
+
+// The last `/` segment of `p`.
+fn base_name(p: []u8) []u8 {
+    match mem.last_index_of(u8, p, b'/') {
+        Some(k) => p.slice(k +% 1, p.len) ?? p,
+        None => p,
+    }
+}
+
+// Creates the next numbered journal directory under `root` (`id` its name, `dir` its path); false when none could be.
+fn make_dir(env: &Env, root: []u8, id: &mut List(u8), dir: &mut List(u8)) Abort!bool {
+    if env.fs().create_dir_all(root).is_err() { return Ok(false) }
+    var n = newest(env, root)? +% 1
+    for _ in 0..64 {
+        id.clear()
+        id_text(n, id)?
+        dir.clear()
+        add(dir, root)?
+        add(dir, "/")?
+        add(dir, id.as_slice())?
+        if env.fs().create_dir(dir.as_slice()).is_ok() { return Ok(true) }
+        n +%= 1
+    }
+    Ok(false)
+}
+
+fn id_text(n: u32, out: &mut List(u8)) Abort!void {
+    var digits: u32 = 1
+    var m = n
+    while m >= 10 {
+        m = m / 10
+        digits +%= 1
+    }
+    for _ in digits..6 { out.push(b'0')? }
+    jsonrpc.put_u64(out, n as u64)
+}
+
+// The highest transaction number under `root` (0: none).
+fn newest(env: &Env, root: []u8) Abort!u32 {
+    var top: u32 = 0
+    var d = match env.fs().read_dir(root) {
+        Ok(d) => d,
+        Err(_) => return Ok(0),
+    }
+    loop {
+        let ent = match d.next() {
+            Ok(Some(ent)) => ent,
+            _ => break,
+        }
+        if ent.name() != "" and number(ent.name()) is Some(n) and n > top { top = n }
+    }
+    let _ = d.close()
+    Ok(top)
+}
+
+fn number(s: []u8) ?u32 {
+    var n: u32 = 0
+    if s.len == 0 { return None }
+    for c in s {
+        if c < b'0' or c > b'9' { return None }
+        n = n *% 10 +% (c -% b'0') as u32
+    }
+    Some(n)
+}
+
+// `dir/K` + `suffix` into `out`.
+fn image(dir: []u8, k: u32, suffix: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    add(out, dir)?
+    add(out, "/")?
+    jsonrpc.put_u64(out, k as u64)?
+    add(out, suffix)
+}
+
+// The running process's id into the journal `dir`: another invocation rolls back a pending journal only when its
+// writer is gone.
+fn write_pid(env: &Env, dir: []u8) Abort!void {
+    defer var name = List(u8).init(env.allocator())
+    add(&mut name, dir)?
+    add(&mut name, "/pid")?
+    defer var text = List(u8).init(env.allocator())
+    jsonrpc.put_u64(&mut text, process.id() as u64)?
+    let _ = env.fs().write_file(name.as_slice(), text.as_slice())
+    Ok()
+}
+
+// Whether the writer of the journal `dir` is still running.
+fn writer_alive(env: &Env, dir: []u8) Abort!bool {
+    defer var name = List(u8).init(env.allocator())
+    add(&mut name, dir)?
+    add(&mut name, "/pid")?
+    defer var text = List(u8).init(env.allocator())
+    if env.fs().read_into(name.as_slice(), &mut text).is_err() { return Ok(false) }
+    Ok(sys.pid_alive(i32.try_from(number(text.as_slice()) ?? 0) ?? 0))
+}
+
+fn set_state(env: &Env, dir: []u8, state: []u8) Abort!void {
+    defer var name = List(u8).init(env.allocator())
+    add(&mut name, dir)?
+    add(&mut name, "/")?
+    add(&mut name, STATE)?
+    let _ = env.fs().write_file(name.as_slice(), state)
+    Ok()
+}
+
+// The state word of the journal `dir` into `out`.
+fn state_of(env: &Env, dir: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    defer var name = List(u8).init(out.alloc)
+    add(&mut name, dir)?
+    add(&mut name, "/")?
+    add(&mut name, STATE)?
+    let _ = env.fs().read_into(name.as_slice(), out)
+    Ok()
+}
+
+// The journal `dir` as a Txn (paths absolute, pre and post images read).
+fn load(env: &Env, dir: []u8, tx: &mut Txn) Abort!bool {
+    defer var text = List(u8).init(tx.buf.alloc)
+    defer var name = List(u8).init(tx.buf.alloc)
+    add(&mut name, dir)?
+    add(&mut name, "/")?
+    add(&mut name, MANIFEST)?
+    if env.fs().read_into(name.as_slice(), &mut text).is_err() { return Ok(false) }
+    defer var pre = List(u8).init(tx.buf.alloc)
+    defer var post = List(u8).init(tx.buf.alloc)
+    var k: u32 = 0
+    var at: usize = 0
+    while next_line(text.as_slice(), &mut at) is Some(line) {
+        if line.len == 0 { continue }
+        let verb_end = mem.index_of(u8, line, b'\t') ?? continue
+        let verb = line.slice(0, verb_end) ?? continue
+        let rest = line.slice(verb_end +% 1, line.len) ?? continue
+        pre.clear()
+        post.clear()
+        image(dir, k, ".pre", &mut name)?
+        let _ = env.fs().read_into(name.as_slice(), &mut pre)
+        image(dir, k, ".post", &mut name)?
+        let _ = env.fs().read_into(name.as_slice(), &mut post)
+        k +%= 1
+        if verb == "move" {
+            let from_end = mem.index_of(u8, rest, b'\t') ?? continue
+            tx.push(
+                Kind.Move,
+                rest.slice(0, from_end) ?? "",
+                rest.slice(from_end +% 1, rest.len) ?? "",
+                "",
+                "",
+            )?
+        } else if verb == "write" {
+            tx.push(Kind.Write, rest, "", pre.as_slice(), post.as_slice())?
+        } else {
+            tx.push(Kind.Create, rest, "", "", post.as_slice())?
+        }
+    }
+    Ok(true)
+}
+
+// Rolls back every journal still pending (a crash before it finished).
+// -- placeholders --
+// A move plans against a new module that must exist on disk, so the planner writes it empty.  Each is noted in a
+// ledger `<root>/ph-PID` first, so a failed or killed move leaves no file behind: the command drops its ledger on
+// every exit, and the next invocation sweeps the ledger of a dead process.  Only a still-empty file is removed.
+
+const LEDGER: []u8 = "ph-"
+
+fn ledger_path(root: []u8, pid: u64, out: &mut List(u8)) Abort!void {
+    add(out, root)?
+    add(out, "/")?
+    add(out, LEDGER)?
+    jsonrpc.put_u64(out, pid)?
+}
+
+/// Notes `path`, about to be created empty, in this process's ledger under `root`.
+fn note_in(env: &Env, root: []u8, path: []u8) Abort!void {
+    let _ = env.fs().create_dir_all(root)
+    defer var ledger = List(u8).init(env.allocator())
+    ledger_path(root, process.id() as u64, &mut ledger)?
+    defer var text = List(u8).init(env.allocator())
+    let _ = env.fs().read_into(ledger.as_slice(), &mut text)
+    add(&mut text, path)?
+    add(&mut text, "\n")?
+    let _ = env.fs().write_file(ledger.as_slice(), text.as_slice())
+    Ok()
+}
+
+/// Removes the empty files `ledger` lists, then the ledger.
+fn sweep(env: &Env, ledger: []u8) Abort!void {
+    defer var text = List(u8).init(env.allocator())
+    if env.fs().read_into(ledger, &mut text).is_err() { return Ok() }
+    var at: usize = 0
+    defer var body = List(u8).init(env.allocator())
+    while next_line(text.as_slice(), &mut at) is Some(path) {
+        body.clear()
+        let _ = env.fs().read_into(path, &mut body)
+        if body.len() == 0 { let _ = env.fs().remove_file(path) }
+    }
+    let _ = env.fs().remove_file(ledger)
+    Ok()
+}
+
+/// Sweeps the ledgers of processes that are gone.
+fn sweep_dead(env: &Env, root: []u8) Abort!void {
+    defer var dead = List(u8).init(env.allocator())
+    var d = match env.fs().read_dir(root) {
+        Ok(d) => d,
+        Err(_) => return Ok(),
+    }
+    defer _ = d.close()
+    loop {
+        let ent = match d.next() {
+            Ok(Some(ent)) => ent,
+            _ => break,
+        }
+        let name = ent.name()
+        if not mem.starts_with(u8, name, LEDGER) { continue }
+        let pid = number(name.slice(LEDGER.len, name.len) ?? "") ?? 0
+        if sys.pid_alive(i32.try_from(pid) ?? 0) { continue }
+        add(&mut dead, name)?
+        add(&mut dead, "\n")?
+    }
+    var at: usize = 0
+    defer var ledger = List(u8).init(env.allocator())
+    while next_line(dead.as_slice(), &mut at) is Some(name) {
+        ledger.clear()
+        add(&mut ledger, root)?
+        add(&mut ledger, "/")?
+        add(&mut ledger, name)?
+        sweep(env, ledger.as_slice())?
+    }
+    Ok()
+}
+
+/// A placeholder module the planner is about to create empty.
+pub fn note_placeholder(env: &Env, path: []u8) Abort!void {
+    defer var root = List(u8).init(env.allocator())
+    root_of(env, &mut root)?
+    note_in(env, root.as_slice(), path)
+}
+
+/// Removes the empty placeholders of this process (a move that failed or planned only); call on every exit.
+pub fn drop_placeholders(env: &Env) Abort!void {
+    defer var root = List(u8).init(env.allocator())
+    root_of(env, &mut root)?
+    defer var ledger = List(u8).init(env.allocator())
+    ledger_path(root.as_slice(), process.id() as u64, &mut ledger)?
+    sweep(env, ledger.as_slice())
+}
+
+fn recover(env: &Env, root: []u8, stderr: &mut List(u8)) Abort!void {
+    sweep_dead(env, root)?
+    let top = newest(env, root)?
+    defer var dir = List(u8).init(stderr.alloc)
+    defer var state = List(u8).init(stderr.alloc)
+    var n: u32 = 1
+    while n <= top {
+        dir.clear()
+        add(&mut dir, root)?
+        add(&mut dir, "/")?
+        id_text(n, &mut dir)?
+        n +%= 1
+        state_of(env, dir.as_slice(), &mut state)?
+        if state.as_slice() != PENDING or writer_alive(env, dir.as_slice())? { continue }
+        defer var tx = Txn.init(stderr.alloc)
+        if load(env, dir.as_slice(), &mut tx)? {
+            add(stderr, "note: rolling back the unfinished transaction ")?
+            add(stderr, base_name(dir.as_slice()))?
+            add(stderr, "\n")?
+            let _ = tx.revert(env, true, stderr)?
+        }
+        set_state(env, dir.as_slice(), ROLLED_BACK)?
+    }
+    Ok()
+}
+
+/// `charmi code undo [ID]`: restores the pre-images of transaction `ID` (default: the last committed one);
+/// a file that changed since is left and listed.  0 restored, 2 no such transaction, 4 some file refused.
+pub fn undo(env: &Env, want: []u8, stdout: &mut List(u8), stderr: &mut List(u8)) Abort!u8 {
+    let alloc = stdout.alloc
+    defer var root = List(u8).init(alloc)
+    root_of(env, &mut root)?
+    recover(env, root.as_slice(), stderr)?
+    defer var dir = List(u8).init(alloc)
+    defer var state = List(u8).init(alloc)
+    var n = newest(env, root.as_slice())?
+    if want.len > 0 {
+        n = number(want) ?? {
+            add(stderr, "error: `")?
+            add(stderr, want)?
+            add(stderr, "` is not a transaction id (see target/charmi-code/txn)\n")?
+            return Ok(2)
+        }
+    }
+    while n > 0 {
+        dir.clear()
+        add(&mut dir, root.as_slice())?
+        add(&mut dir, "/")?
+        id_text(n, &mut dir)?
+        state_of(env, dir.as_slice(), &mut state)?
+        if state.as_slice() == COMMITTED { break }
+        if want.len > 0 {
+            n = 0
+            break
+        }
+        n -%= 1
+    }
+    if n == 0 {
+        add(stderr, "error: no transaction to undo")?
+        if want.len > 0 { add(stderr, " (it is not committed, or unknown)")? }
+        add(stderr, "\n")?
+        return Ok(2)
+    }
+    defer var tx = Txn.init(alloc)
+    if not load(env, dir.as_slice(), &mut tx)? {
+        add(stderr, "error: the journal of the transaction is unreadable\n")?
+        return Ok(2)
+    }
+    let refused = tx.revert(env, true, stderr)?
+    set_state(env, dir.as_slice(), UNDONE)?
+    add(stdout, "undid transaction ")?
+    add(stdout, base_name(dir.as_slice()))?
+    add(stdout, ": ")?
+    jsonrpc.put_u64(stdout, (tx.count() as u64) -% (refused as u64))?
+    add(stdout, " of ")?
+    jsonrpc.put_u64(stdout, tx.count() as u64)?
+    add(stdout, " entries restored\n")?
+    Ok(if refused > 0 { EXIT_CONFLICT } else { 0 })
+}
+
+/// Rolls back transaction `id` (a verification after the commit found it worse): silently, no checks.
+pub fn rollback(env: &Env, id: []u8, stderr: &mut List(u8)) Abort!void {
+    let alloc = stderr.alloc
+    defer var root = List(u8).init(alloc)
+    root_of(env, &mut root)?
+    defer var dir = List(u8).init(alloc)
+    add(&mut dir, root.as_slice())?
+    add(&mut dir, "/")?
+    add(&mut dir, id)?
+    defer var tx = Txn.init(alloc)
+    if load(env, dir.as_slice(), &mut tx)? {
+        let _ = tx.revert(env, false, stderr)?
+        set_state(env, dir.as_slice(), ROLLED_BACK)?
+    }
+    Ok()
+}
+
+// -- tests -------------------------------------------------------------------------
+
+fn scratch_dir(env: &Env, name: []u8, out: &mut List(u8)) Abort!void {
+    add(out, "/tmp/charmi-txn-test-")?
+    jsonrpc.put_u64(out, process.id() as u64)?
+    add(out, "-")?
+    add(out, name)?
+    let _ = env.fs().create_dir_all(out.as_slice())
+    Ok()
+}
+
+fn file_is(env: &Env, path: []u8, want: []u8) bool {
+    var got = List(u8).init(env.allocator())
+    let _ = env.fs().read_into(path, &mut got)
+    let same = got.as_slice() == want
+    got.deinit()
+    same
+}
+
+test "a placeholder is removed when its process ends, or its ledger is swept after a crash" (
+    env: Env,
+) {
+    defer env.finish()
+    defer var dir = List(u8).init(env.allocator())
+    scratch_dir(&env, "ph", &mut dir)?
+    defer var mine = List(u8).init(env.allocator())
+    add(&mut mine, dir.as_slice())?
+    add(&mut mine, "/mine.charmi")?
+    let _ = env.fs().write_file(mine.as_slice(), "")
+    note_in(&env, dir.as_slice(), mine.as_slice())?
+    // A killed process: a ledger of a pid that is gone lists an empty file and one that has since got content.
+    defer var empty = List(u8).init(env.allocator())
+    defer var kept = List(u8).init(env.allocator())
+    add(&mut empty, dir.as_slice())?
+    add(&mut empty, "/empty.charmi")?
+    add(&mut kept, dir.as_slice())?
+    add(&mut kept, "/kept.charmi")?
+    let _ = env.fs().write_file(empty.as_slice(), "")
+    let _ = env.fs().write_file(kept.as_slice(), "fn f() void {}\n")
+    defer var dead = List(u8).init(env.allocator())
+    ledger_path(dir.as_slice(), 2147483646, &mut dead)?
+    defer var lines = List(u8).init(env.allocator())
+    add(&mut lines, empty.as_slice())?
+    add(&mut lines, "\n")?
+    add(&mut lines, kept.as_slice())?
+    add(&mut lines, "\n")?
+    let _ = env.fs().write_file(dead.as_slice(), lines.as_slice())
+    sweep_dead(&env, dir.as_slice())?
+    testing.expect(not env.fs().exists(empty.as_slice()))?
+    testing.expect(file_is(&env, kept.as_slice(), "fn f() void {}\n"))?
+    testing.expect(not env.fs().exists(dead.as_slice()))?
+    testing.expect(env.fs().exists(mine.as_slice()))?
+    defer var ledger = List(u8).init(env.allocator())
+    ledger_path(dir.as_slice(), process.id() as u64, &mut ledger)?
+    sweep(&env, ledger.as_slice())?
+    testing.expect(not env.fs().exists(mine.as_slice()))?
+}
+
+test "a file changed since the plan refuses the commit and nothing is written" (env: Env) {
+    defer env.finish()
+    defer var dir = List(u8).init(env.allocator())
+    scratch_dir(&env, "cas", &mut dir)?
+    defer var a = List(u8).init(env.allocator())
+    defer var b = List(u8).init(env.allocator())
+    add(&mut a, dir.as_slice())?
+    add(&mut a, "/a.txt")?
+    add(&mut b, dir.as_slice())?
+    add(&mut b, "/b.txt")?
+    let _ = env.fs().write_file(a.as_slice(), "one\n")
+    let _ = env.fs().write_file(b.as_slice(), "uno\n")
+    defer var tx = Txn.init(env.allocator())
+    tx.write(a.as_slice(), "one\n", "two\n")?
+    tx.write(b.as_slice(), "uno\n", "dos\n")?
+    let _ = env.fs().write_file(b.as_slice(), "another\n")
+    defer var id = List(u8).init(env.allocator())
+    defer var err = List(u8).init(env.allocator())
+    testing.expect(tx.commit(&env, &mut id, &mut err)? == EXIT_CONFLICT)?
+    testing.expect(file_is(&env, a.as_slice(), "one\n"))?
+    testing.expect(file_is(&env, b.as_slice(), "another\n"))?
+}
+
+test "a commit is journaled, undo restores it and refuses a file changed since" (env: Env) {
+    defer env.finish()
+    defer var dir = List(u8).init(env.allocator())
+    scratch_dir(&env, "undo", &mut dir)?
+    defer var a = List(u8).init(env.allocator())
+    defer var b = List(u8).init(env.allocator())
+    add(&mut a, dir.as_slice())?
+    add(&mut a, "/a.txt")?
+    add(&mut b, dir.as_slice())?
+    add(&mut b, "/b.txt")?
+    let _ = env.fs().write_file(a.as_slice(), "one\n")
+    let _ = env.fs().write_file(b.as_slice(), "uno\n")
+    defer var tx = Txn.init(env.allocator())
+    tx.write(a.as_slice(), "one\n", "two\n")?
+    tx.write(b.as_slice(), "uno\n", "dos\n")?
+    defer var id = List(u8).init(env.allocator())
+    defer var err = List(u8).init(env.allocator())
+    testing.expect(tx.commit(&env, &mut id, &mut err)? == 0)?
+    testing.expect(file_is(&env, a.as_slice(), "two\n") and file_is(&env, b.as_slice(), "dos\n"))?
+    let _ = env.fs().write_file(b.as_slice(), "edited since\n")
+    defer var out = List(u8).init(env.allocator())
+    testing.expect(undo(&env, id.as_slice(), &mut out, &mut err)? == EXIT_CONFLICT)?
+    testing.expect(file_is(&env, a.as_slice(), "one\n"))?
+    testing.expect(file_is(&env, b.as_slice(), "edited since\n"))?
+}
+
+test "a module move whose source is gone refuses the whole commit" (env: Env) {
+    defer env.finish()
+    defer var dir = List(u8).init(env.allocator())
+    scratch_dir(&env, "fail", &mut dir)?
+    defer var a = List(u8).init(env.allocator())
+    add(&mut a, dir.as_slice())?
+    add(&mut a, "/a.txt")?
+    let _ = env.fs().write_file(a.as_slice(), "one\n")
+    defer var tx = Txn.init(env.allocator())
+    tx.write(a.as_slice(), "one\n", "two\n")?
+    // The move's source does not exist: the compare-and-swap refuses before `a.txt` is written.
+    tx.moved("/tmp/charmi-txn-test-no-such-file.charmi", "/tmp/charmi-txn-test-never.charmi")?
+    defer var id = List(u8).init(env.allocator())
+    defer var err = List(u8).init(env.allocator())
+    testing.expect(tx.commit(&env, &mut id, &mut err)? == EXIT_CONFLICT)?
+    testing.expect(file_is(&env, a.as_slice(), "one\n"))?
+}

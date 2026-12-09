@@ -1,4 +1,4 @@
-"""`charmi fix --rule - <<'EOF'` and `-e`: a one-off migration written inline, typed and verified, nothing checked in
+"""`charmi code fix --rule - <<'EOF'` and `-e`: a one-off migration written inline, typed and verified, nothing checked in
 (docs/tooling.md "One-off migrations").  The worked example is the old `std.fiber.Inbox` to `std.sync.Channel` rename."""
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ pub const rules = [
 
 
 def fix(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run([compiler.charmc_binary(), "fix", *args], input=stdin, capture_output=True, text=True,
+    return subprocess.run([compiler.charmc_binary(), "code", "fix", *args], input=stdin, capture_output=True, text=True,
                           timeout=300)
 
 
@@ -65,7 +65,7 @@ class InlineRuleTest(unittest.TestCase):
             return f.read()
 
     def test_rule_from_stdin_previews_with_diff_then_writes_and_is_idempotent(self):
-        r = fix("--rule", "-", "--diff", self.path, stdin=INBOX_TO_CHANNEL)
+        r = fix("--rule", "-", "--dry-run", self.path, stdin=INBOX_TO_CHANNEL)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("+import std.sync.Channel", r.stdout)
         self.assertEqual(self.text(), BEFORE)

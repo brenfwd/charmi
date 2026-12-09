@@ -51,7 +51,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration of 8+ lookups goes to a
   smallest-tier search agent that returns `file:line` conclusions.
 - **Small and short.**  Context budget: ~700k tokens (Sonnet), ~600k (Opus), ~300k (Fable; never used unless the
-  user explicitly allows it for a task).  One landable unit: 2 hours and about 100 turns, or for an XL lane (cross-cutting feature, compiler threading, `charmi fix` work, big codemod) 4 hours and about 200.  At the budget, or once the
+  user explicitly allows it for a task).  One landable unit: 2 hours and about 100 turns, or for an XL lane (cross-cutting feature, compiler threading, `charmi code fix` work, big codemod) 4 hours and about 200.  At the budget, or once the
   conversation has been summarized: finish any build/test already started, then queue (only if verified) or write
   `scratch/STATE.md` and hand off, report, end; never queue untested work.  A gate failure goes to a fresh agent with the failure and STATE.md.
 - **Reports**: 25 lines at most, per-checklist-item status with evidence; name log files, do not paste them.
@@ -76,7 +76,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   safe wrappers, key handling and APIs over the library are fine.  A primitive no vendored library has means
   vendoring one, not writing one.
 
-- **No backward compatibility before 1.0.**  No deprecated aliases, old-name wrappers, doc redirects or compat flags: rename or move, then update every caller in this repo.  Downstream apps (fridgie, agentio, the only users) migrate with an inline one-off `charmi fix` rule (`charmi fix --rule - <<'EOF'`, docs/tooling.md "One-off migrations") that the changelog gives each app to run; nothing is checked in.
+- **No backward compatibility before 1.0.**  No deprecated aliases, old-name wrappers, doc redirects or compat flags: rename or move, then update every caller in this repo.  Downstream apps (fridgie, agentio, the only users) migrate with an inline one-off `charmi code fix` rule (`charmi code fix --rule - <<'EOF'`, docs/tooling.md "One-off migrations") that the changelog gives each app to run; nothing is checked in.
 
 - **Compatible licenses only.**  Every vendored or third-party dependency is permissively licensed and compatible
   with Charmi's Apache-2.0 WITH LLVM-exception (release charmc embeds them and their texts): MIT, BSD-2/3-Clause,

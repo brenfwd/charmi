@@ -1,5 +1,5 @@
-"""`charmi fix` on a package, counted rather than timed (`--stats`): the built-in rules' fixes are applied
-file by file without types (`charmi fmt --fix`'s), file arguments and `--rule builtin:NAME` reach their files,
+"""`charmi code fix` on a package, counted rather than timed (`--stats`): the built-in rules' fixes are applied
+file by file without types (`charmi code fix`'s), file arguments and `--rule builtin:NAME` reach their files,
 the program is analyzed once (not once per file) to find the files with compiler diagnostics, and only those
 go through the compiler fixes; `--rule builtin:option-chain` rewrites T0909 from that one analysis."""
 
@@ -86,7 +86,7 @@ class FixPerfTest(unittest.TestCase):
 
     def fix(self, *args: str) -> subprocess.CompletedProcess:
         r = subprocess.run(
-            [compiler.charmc_binary(), "fix", "--stats", "--progress", *args],
+            [compiler.charmc_binary(), "code", "fix", "--stats", "--progress", *args],
             cwd=self.root,
             capture_output=True,
             text=True,
@@ -96,13 +96,13 @@ class FixPerfTest(unittest.TestCase):
         return r
 
     def test_builtin_rule_on_a_file_argument(self):
-        r = self.fix("--allow-dirty", "--rule", "builtin:compound-assign", "src/hits.charmi")
+        r = self.fix("--rule", "builtin:compound-assign", "src/hits.charmi")
         s = stats(r.stderr)
         self.assertEqual((s["files"], s["rewrites"], s["analyses"]), (1, 1, 0), r.stderr)
         self.assertIn("x +%= 1", self.read())
 
     def test_option_chain_rule_takes_one_analysis(self):
-        r = self.fix("--allow-dirty", "--rule", "builtin:option-chain", "src/hits.charmi")
+        r = self.fix("--rule", "builtin:option-chain", "src/hits.charmi")
         s = stats(r.stderr)
         self.assertEqual((s["rewrites"], s["analyses"]), (1, 1), r.stderr)
         self.assertIn("Some((u?).age)", self.read())
@@ -111,7 +111,7 @@ class FixPerfTest(unittest.TestCase):
     def test_package_run_analyzes_the_package_twice_and_fixes_only_diagnosed_files(self):
         for verify in ([], ["--verify=parse"]):
             with self.subTest(verify=verify):
-                r = self.fix("--diff", *verify)
+                r = self.fix("--dry-run", *verify)
                 s = stats(r.stderr)
                 self.assertEqual(s["files"], CLEAN + 2 + ORPHANS, r.stderr)
                 self.assertEqual(s["analyses"], 2, r.stderr)
@@ -120,8 +120,8 @@ class FixPerfTest(unittest.TestCase):
                 self.assertIn("+pub fn age(u: ?User) ?u32 { Some((u?).age) }", r.stdout)
                 # Progress as it goes, and the compiler fixes only for the two diagnosed files.
                 diagnosed = 1 + ORPHANS
-                self.assertIn(f"charmi fix: compiler fixes ({diagnosed}/{diagnosed}): ", r.stderr)
-                self.assertEqual(r.stderr.count("charmi fix: compiler fixes ("), diagnosed, r.stderr)
+                self.assertIn(f"charmi code fix: compiler fixes ({diagnosed}/{diagnosed}): ", r.stderr)
+                self.assertEqual(r.stderr.count("charmi code fix: compiler fixes ("), diagnosed, r.stderr)
                 self.assertIn("would apply 1 fix to src/hits.charmi", r.stderr)
                 self.assertIn("+pub fn x_of(p: ?Point) ?u32 { Some((p?).x) }", r.stdout)
                 for i in range(1, ORPHANS):
@@ -144,10 +144,10 @@ class FixPerfTest(unittest.TestCase):
         check = subprocess.run([compiler.charmc_binary(), "check"], cwd=self.root, capture_output=True,
                                text=True, timeout=600)
         self.assertEqual(check.stderr.count("cognitive complexity"), CLEAN, check.stderr)
-        r = self.fix("--diff")
+        r = self.fix("--dry-run")
         s = stats(r.stderr)
         self.assertEqual((s["analyses"], s["fix_analyses"]), (1, 0), r.stderr)
-        self.assertNotIn("charmi fix: compiler fixes (", r.stderr)
+        self.assertNotIn("charmi code fix: compiler fixes (", r.stderr)
         self.assertGreaterEqual(s["rewrites"], CLEAN, r.stderr)
 
     def test_a_nested_module_main_does_not_reach_gets_its_compiler_fix(self):

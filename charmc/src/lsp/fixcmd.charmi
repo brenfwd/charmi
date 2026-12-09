@@ -1,4 +1,4 @@
-// lsp.fixcmd: `charmi fix` (docs/proposals/w23-sprint.md section 8).
+// lsp.fixcmd: `charmi code fix` (docs/proposals/w23-sprint.md section 8).
 //
 // The files of the arguments (or of the package or workspace) get, in order:
 // * the rewrite rules (`--rule FILE` and `-e 'PATTERN => REPLACEMENT'`, else the project's
@@ -16,10 +16,10 @@ import backend.llvm as backend
 import build.driver
 import build.driver.path_ops
 import build.workspace
+import code.txn
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import fmt.cli
-import fmt.diff
 import fmt.fixpoint
 import fmt.fixpoint.FileFix
 import fmt.fixpoint.Input
@@ -35,22 +35,21 @@ import std.collections.List
 import std.env.Env
 import std.mem
 import std.mem.Allocator
-import std.process.Command
-import std.process.ExitStatus
-import std.process.Stdio
 import support.sys
 import tools.fix.typed
 
 const USAGE: []u8 =
-    "usage: charmi fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']... [--typed] [--imports] [--diff | --check] [-v] [--allow-dirty] [--verify=check|parse] [--stats] [--progress]\n  apply the project's fmt plugin rewrites (`[fmt] plugins`) to a fixed point, typed and verified: a rewrite that\n  would not type-check is skipped at that site and listed; then every machine-applicable compiler fix\n  (decisions D-1860), to each FILE, directory, package or workspace;\n  --rule FILE      only that plugin's rewrites (`-`: the plugin on standard input; repeatable; `builtin:NAME` for a built-in rule, `builtin:option-chain` for T0909's `(x?).f`), no compiler fixes\n  -e 'P => R'       a one-off rewrite: the code pattern P (`$x`, `$..xs`, `;`) replaced by R (repeatable), no\n                   compiler fixes\n  --imports        only add the imports the program is missing (each name with one exporter), no rewrites\n  --typed          stop when the program does not type-check (else its files are matched alone, as `charmi fmt` does)\n  --diff           (or --dry-run) print the unified diff instead of writing\n  --check          as --diff, and exit 1 when something is pending\n  -v, --verbose    also list the files without fixes\n  --allow-dirty    write into a git tree with uncommitted changes\n  --verify=parse   fix each file alone, only parsing the results (in parallel)\n  --stats          print the counted work\n  --progress       a line on standard error as each analysis and file starts (the default on a terminal)\n"
+    "usage: charmi code fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']... [--typed] [--dry-run [--full] | --check] [-v] [--verify=check|parse] [--stats] [--progress]\n       charmi code imports [FILE|DIR...] [--dry-run | --check]\n  applies, as one transaction (`charmi code undo` restores it; a dirty tree is fine), the project's fmt plugin\n  rewrites (`[fmt] plugins`) to a fixed point, typed and verified: a rewrite that would add an error is skipped at\n  that site and listed; then every machine-applicable compiler fix (decisions D-1860) and the built-in lint rules'\n  fixes, to each FILE, directory, package or workspace;\n  --rule FILE      only that plugin's rewrites (`-`: the plugin on standard input; repeatable; `builtin:NAME` for a built-in rule, `builtin:option-chain` for T0909's `(x?).f`), no compiler fixes\n  -e 'P => R'       a one-off rewrite: the code pattern P (`$x`, `$..xs`, `;`) replaced by R (repeatable), no\n                   compiler fixes\n  --typed          stop when the program does not type-check (else its files are matched alone, as `charmi fmt` does)\n  --dry-run        print the unified diff (the first bytes; `--full`: all), write nothing\n  --check          as --dry-run, and exit 1 when something is pending\n  -v, --verbose    also list the files without fixes\n  --verify=parse   rewrite each file alone, only parsing the results (in parallel)\n  --stats          print the counted work\n  --progress       a line on standard error as each analysis and file starts (the default on a terminal)\n  exit: 0 done, 1 pending (--check), 2 usage or unreadable file, 4 a file changed while planning\n"
 
 /// `--rule -` reads the plugin from standard input (a heredoc: the one-off migration form of docs/tooling.md).
 const STDIN_RULE: []u8 = "/dev/stdin"
 
 const Opts = linear struct {
-    diff: bool,
+    /// `--dry-run`: print the diff, write nothing; `--check`: the same, exit 1 when something is pending.
+    dry: bool,
     check: bool,
-    allow_dirty: bool,
+    /// `--full`: the whole diff, not its first bytes.
+    full: bool,
     /// `-v`: a line for each file, also one without fixes.
     verbose: bool,
     stats: bool,
@@ -70,9 +69,9 @@ const Opts = linear struct {
 
     fn init(alloc: Allocator) Self {
         Opts {
-            diff: false,
+            dry: false,
             check: false,
-            allow_dirty: false,
+            full: false,
             verbose: false,
             stats: false,
             parse_only: false,
@@ -87,9 +86,9 @@ const Opts = linear struct {
 
     fn deinit(self: Self) void {
         let Opts {
-            diff: _,
+            dry: _,
             check: _,
-            allow_dirty: _,
+            full: _,
             verbose: _,
             stats: _,
             parse_only: _,
@@ -115,12 +114,12 @@ const Parsed = enum { Fine, Help, Usage }
 
 // Sets the flag of the switch `a` (`--diff`, `--check`, ...) in `o`; false when `a` is none.
 fn switch(o: &mut Opts, a: []u8) bool {
-    if a == "--dry-run" or a == "--diff" {
-        o.diff = true
+    if a == "--dry-run" {
+        o.dry = true
     } else if a == "--check" {
         o.check = true
-    } else if a == "--allow-dirty" {
-        o.allow_dirty = true
+    } else if a == "--full" {
+        o.full = true
     } else if a == "-v" or a == "--verbose" {
         o.verbose = true
     } else if a == "--stats" {
@@ -216,24 +215,6 @@ fn gather(
     Ok(true)
 }
 
-// Whether git reports uncommitted changes to tracked files under `paths` (`.` when none), with
-// its lines into `out`.  Not a git tree, or no git: false.
-fn dirty(env: &Env, paths: [][]u8, out: &mut List(u8)) Abort!bool {
-    let alloc = env.allocator()
-    defer var argv = List([]u8).init(alloc)
-    for w in ["git", "status", "--porcelain", "--untracked-files=no", "--"] { argv.push(w)? }
-    if paths.len == 0 { argv.push(".")? }
-    for p in paths { argv.push(p)? }
-    var c = Command.init(argv.as_slice())
-    c.stdin = Stdio.Null
-    let Ok(got) = env.spawner().output(alloc, &c) else { return Ok(false) }
-    let found = got.status is ExitStatus.Exited(0) and got.stdout.len() > 0
-    let copied = if found { add(out, got.stdout.as_slice()) } else { Ok() }
-    got.deinit()
-    copied?
-    Ok(found)
-}
-
 // A file's rewrite outcome: its notes to `stderr`, a failure into `status`, its rule counts added to `per_rule`.
 fn take_outcome(
     f: &FileFix,
@@ -267,7 +248,7 @@ fn usage_exit(parsed: Parsed, msg: []u8, stdout: &mut List(u8), stderr: &mut Lis
     }
 }
 
-/// `charmi fix [FILE|DIR...] [--rule FILE]... [--diff | --check] [--allow-dirty]
+/// `charmi code fix [FILE|DIR...] [--rule FILE]... [--diff | --check] [--allow-dirty]
 /// [--verify=check|parse] [--stats]`: 0; 1 with `--check` when something is pending or for a
 /// rule that forbids what it found; 2 for a usage error, an unreadable or unwritable file or a
 /// dirty tree.
@@ -291,10 +272,7 @@ pub fn main(
     defer var rule_files = List([]u8).init(alloc)
     let option_chain = rule_values(argv, o.rules.as_slice(), &mut rule_files)?
     if not gather(env, ds, paths.as_slice(), &mut files, stderr)? { return Ok(2) }
-    let writes = not o.diff and not o.check
-    if writes and not o.allow_dirty and refuse_dirty(env, alloc, paths.as_slice(), stderr)? {
-        return Ok(2)
-    }
+    let writes = not o.dry and not o.check
     let rules_only = rule_files.len() > 0 or o.exprs.len() > 0 or option_chain
     // Temporary (lsp.fix_web_move): std.web's move to the package `web`; not beside `--rule`, `-e` or `--imports`.
     let moved = if rules_only or o.imports {
@@ -309,7 +287,7 @@ pub fn main(
     }
     if not add_exprs(&mut ps, argv, o.exprs.as_slice(), stderr)? { return Ok(2) }
     if not plugins_load.start(env, &mut ps, stderr)? { return Ok(2) }
-    // `charmi fix` applies the built-in rules' fixes at any level, as `charmi fmt --fix` does.
+    // `charmi code fix` applies the built-in rules' fixes at any level, as `charmi code fix` does.
     ps.fix_all = true
     var status: u8 = if o.check and moved > 0 { 1 } else { 0 }
     // The files' texts, end to end, and the inputs over them.
@@ -367,11 +345,10 @@ pub fn main(
     var to_compile: u32 = 0
     for d in scan.diagnosed { if d { to_compile +%= 1 } }
     var compiling: u32 = 0
-    var pending: u32 = 0
     var changed_files: u32 = 0
     var tally = CompilerTally { fixes: 0, files: 0 }
     defer var compiled = List(u8).init(alloc)
-    defer var err = List(u8).init(alloc)
+    defer var tx = txn.Txn.init(alloc)
     for (i, inp) in inputs.enumerate() {
         let path = inp.path
         var cur = inp.text
@@ -392,12 +369,7 @@ pub fn main(
         }
         if cur == inp.text { continue }
         changed_files +%= 1
-        if not writes {
-            pending +%= 1
-            diff.unified(alloc, inp.text, cur, path, path, stdout)?
-            continue
-        }
-        if not write(env, path, cur, &mut err, stderr)? { status = 2 }
+        tx.write(path, inp.text, cur)?
     }
     // The files the rules reached that are not among the inputs (a package's others).
     var f: usize = 0
@@ -409,12 +381,14 @@ pub fn main(
             continue
         }
         changed_files +%= 1
-        if not writes {
-            pending +%= 1
-            diff.unified(alloc, old, compiled.as_slice(), path, path, stdout)?
-        } else if not write(env, path, compiled.as_slice(), &mut err, stderr)? {
-            status = 2
-        }
+        tx.write(path, old, compiled.as_slice())?
+    }
+    defer var id = List(u8).init(alloc)
+    if not writes {
+        tx.diff(o.full, stdout)?
+    } else if tx.count() > 0 {
+        let st = tx.commit(env, &mut id, stderr)?
+        if st != 0 { return Ok(st) }
     }
     typed.notes(&plan, &ps, stderr)?
     ps.skipped_note(stderr)?
@@ -423,8 +397,16 @@ pub fn main(
     }
     tally.summary(writes, stderr)?
     if o.stats { stats_line(&st, stderr)? }
-    if o.check and pending > 0 and status == 0 { status = 1 }
+    if id.len() > 0 { transaction_line(id.as_slice(), stderr)? }
+    if o.check and tx.count() > 0 and status == 0 { status = 1 }
     Ok(status)
+}
+
+// `transaction ID` and how to undo it.
+fn transaction_line(id: []u8, out: &mut List(u8)) Abort!void {
+    add(out, "transaction ")?
+    add(out, id)?
+    add(out, " (charmi code undo)\n")
 }
 
 // The `--rule` values at argv indices `ks`, but `builtin:option-chain`: whether it is one of them.
@@ -480,28 +462,6 @@ fn add_exprs(ps: &mut plugins.Set, argv: [][]u8, ks: []u32, stderr: &mut List(u8
 }
 
 // Whether `paths` have uncommitted changes; then the error is in `stderr`.
-fn refuse_dirty(env: &Env, alloc: Allocator, paths: [][]u8, stderr: &mut List(u8)) Abort!bool {
-    defer var lines = List(u8).init(alloc)
-    if not dirty(env, paths, &mut lines)? { return Ok(false) }
-    add(stderr, "error: `charmi fix` rewrites files, and these have uncommitted changes:\n")?
-    add(stderr, lines.as_slice())?
-    add(
-        stderr,
-        "  help: commit or stash them first, look with `--diff`, or pass `--allow-dirty`\n",
-    )?
-    Ok(true)
-}
-
-// Writes `text` to `path`; false after the error in `stderr`.
-fn write(env: &Env, path: []u8, text: []u8, err: &mut List(u8), stderr: &mut List(u8)) Abort!bool {
-    err.clear()
-    if cli.write_atomic(env, path, text, err)? { return Ok(true) }
-    add(stderr, "error: ")?
-    add(stderr, err.as_slice())?
-    add(stderr, "\n")?
-    Ok(false)
-}
-
 // `plan`'s texts for `inputs` into `outs`, in the same order (an input it has not got: unchanged).
 fn outputs_of(plan: &typed.Plan, inputs: []Input, outs: &mut List(FileFix)) Abort!void {
     defer var real = List(u8).init(outs.alloc)
@@ -612,7 +572,7 @@ fn option_chain_fixes(
     Ok()
 }
 
-// `charmi fix: compiler fixes (3/12): PATH`.
+// `charmi code fix: compiler fixes (3/12): PATH`.
 fn compiler_progress(env: &Env, alloc: Allocator, nth: u32, count: u32, path: []u8) Abort!void {
     defer var counter = List(u8).init(alloc)
     add(&mut counter, "compiler fixes (")?
@@ -633,7 +593,7 @@ fn applied_line(n: u32, path: []u8, writes: bool, stderr: &mut List(u8)) Abort!v
     if n >= actions_json.MAX_FIXES {
         add(stderr, "warning: stopped at the limit of ")?
         add_dec(stderr, actions_json.MAX_FIXES)?
-        add(stderr, " fixes per file; fixes may remain: run `charmi fix` again on ")?
+        add(stderr, " fixes per file; fixes may remain: run `charmi code fix` again on ")?
         add(stderr, path)?
         add(stderr, "\n")?
     }
@@ -668,10 +628,10 @@ const CompilerTally = struct {
         if n > 0 { self.files +%= 1 }
     }
 
-    // `charmi fix: 5 compiler fixes in 2 files` (`pending in` without `writes`); nothing when there were none.
+    // `charmi code fix: 5 compiler fixes in 2 files` (`pending in` without `writes`); nothing when there were none.
     fn summary(self: &Self, writes: bool, out: &mut List(u8)) Abort!void {
         if self.fixes == 0 { return Ok() }
-        add(out, "charmi fix: ")?
+        add(out, "charmi code fix: ")?
         add_dec(out, self.fixes)?
         add(out, if self.fixes == 1 { " compiler fix" } else { " compiler fixes" })?
         add(out, if writes { " in " } else { " pending in " })?
@@ -680,7 +640,7 @@ const CompilerTally = struct {
     }
 }
 
-// The built-in rules' fixes, file by file and without types (`charmi fmt --fix`'s), over each input as
+// The built-in rules' fixes, file by file and without types (`charmi code fix`'s), over each input as
 // the typed rewrites left it (`outs`, else as read), merged into `outs`.
 fn builtin_fixes(
     alloc: Allocator,
@@ -720,7 +680,7 @@ fn paired(alloc: mem.Allocator, inputs: []Input, path: []u8) Abort!bool {
     Ok(false)
 }
 
-// `charmi fix: 12 rewrites in 3 of 40 files (size-to-len 10, unwrap-or 2); skipped 1 site`.
+// `charmi code fix: 12 rewrites in 3 of 40 files (size-to-len 10, unwrap-or 2); skipped 1 site`.
 fn summary(
     ps: &plugins.Set,
     per_rule: []u32,
@@ -729,7 +689,7 @@ fn summary(
     writes: bool,
     out: &mut List(u8),
 ) Abort!void {
-    add(out, "charmi fix: ")?
+    add(out, "charmi code fix: ")?
     add_dec(out, st.rewrites)?
     add(out, if st.rewrites == 1 { " rewrite" } else { " rewrites" })?
     add(out, if writes { " in " } else { " pending in " })?
