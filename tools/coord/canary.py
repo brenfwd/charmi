@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import NamedTuple
 
@@ -64,6 +65,13 @@ DEFAULT_PEAK_KB = 4 * 1024 * 1024  # assumed peak RSS of a check until one is me
 MARGIN_KB = 4 * 1024 * 1024  # MemAvailable that must remain beyond the peak when a heavy check starts
 ADMIT_POLL = 30  # seconds between MemAvailable looks while a check waits
 ADMIT_POLLS = 240  # looks (2 h) before a check is given up as not run
+# Every compiler checks with its caches off: the build, check, comptime and generator caches are keyed by the
+# compiler, so the installed (baseline) compiler would replay its warm entries while a new one runs everything; a
+# generator that runs out of memory then reads as the new compiler's error (the Tuff loot_table hold, 2026-12-09).
+COLD = ["env", "CHARMI_NO_CACHE=1"]
+# A generator child killed for memory (SIGKILL: rss-guard or the scope's MemoryMax): the host's, not the compiler's
+# error.  Retried once (the admission runs it when memory allows), then reported as INFRA and not counted.
+OOM_KILLED = re.compile(r"generator `[^`]*` failed \(exit status (9|137)\)")
 INCOMPLETE = "(incomplete)"  # the key of the pseudo-error for a compiler that died or ran out of time
 
 
@@ -238,9 +246,11 @@ def read(path: str) -> str:
 
 
 def write(path: str, text: str) -> None:
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
+    # A temporary name of this thread's own: the main check and the test pass write check-peak-kb at once.
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(text + "\n")
-    os.replace(path + ".tmp", path)
+    os.replace(tmp, path)
 
 
 def parse_errors(ndjson: str, tree: str) -> tuple[list[Err], bool]:
@@ -279,8 +289,22 @@ def check(compiler: str, stdlib: str, snap: str, timeout: int) -> tuple[list[Err
         work = os.path.join(tmp, "pkg")
         shutil.copytree(snap, work)
         argv = ["timeout", str(timeout), compiler, "check", "--json"] + (["--stdlib", stdlib] if stdlib else [])
-        done = heavy(SCOPE + argv, work, snap)
-        return parse_errors(done.stdout, work) if done else ([], False)
+        return checked(argv, work, snap)
+
+
+def oom_killed(errors: list[Err]) -> list[Err]:
+    """The errors that are a generator killed for memory."""
+    return [e for e in errors if e.code == "K0203" and OOM_KILLED.search(e.message)]
+
+
+def checked(argv: list[str], work: str, snap: str) -> tuple[list[Err], bool]:
+    """One heavy cold check of the scratch copy `work`, run again once when a generator in it was killed for memory."""
+    for _ in range(2):
+        done = heavy(SCOPE + COLD + argv, work, snap)
+        errors, finished = parse_errors(done.stdout, work) if done else ([], False)
+        if not oom_killed(errors):
+            break
+    return errors, finished
 
 
 def is_test_file(rel: str) -> bool:
@@ -318,8 +342,7 @@ def check_test_chunks(compiler: str, stdlib: str, snap: str, files: list[str], t
             work = os.path.join(tmp, "pkg")
             shutil.copytree(snap, work)
             argv = ["timeout", str(timeout), compiler, "check", "--json"] + (["--stdlib", stdlib] if stdlib else []) + chunk
-            done = heavy(SCOPE + argv, work, snap)
-            errors, finished = parse_errors(done.stdout, work) if done else ([], False)
+            errors, finished = checked(argv, work, snap)
             return chunk, (errors if finished else None)
 
     chunks = [files[i:i + CHUNK] for i in range(0, len(files), CHUNK)]
@@ -451,11 +474,13 @@ def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, r
     else:
         found, finished = check(compiler, stdlib, snap, timeout)
     secs = time.monotonic() - t0
-    fresh = new_errors(found, known)
+    infra = oom_killed(found)
+    fresh = [e for e in new_errors(found, known) if e not in infra]
     if not finished and base.get("finished", True):
         fresh.append(Err(INCOMPLETE, "", 0, "", f"{compiler} did not finish `check` within {timeout} s (crash, timeout, or no memory to start it)"))
     head = f"canary {app.name}: {len(found)} errors (baseline {base['count']}, tip {tip[:9]}), {len(fresh)} new, {secs:.0f} s"
     lines = [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else [])
+    lines += [f"  INFRA (not counted, killed for memory twice): {e.show()}" for e in infra]
     t_lines, t_new, t_done = tests_result()
     pool.shutdown()
     verdict = "ok" if not fresh and not t_new else f"{len(fresh) + t_new} new"

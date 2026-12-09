@@ -1037,6 +1037,28 @@ class TimingsTests(CacheCase):
         self.assertGreater(small, 0)
         self.assertLess(big, 3 * small, (small, big))
 
+    def test_comptime_loop_reuses_instance_of_large_value(self) -> None:
+        """Regression guard (lane comptime-mem): a comptime loop that passes the same large value to a `comptime`
+        parameter on every iteration reuses the instance the first iteration made: it neither freezes a copy of
+        the value nor keeps its instance key per iteration.  Each copy was ~10 MB for a 1 MB value (Tuff's
+        `loot_table` generator passes its 1.5 MB `Env` thousands of times and was killed at 8 GB).  The frozen
+        copies are value cells: their peak must not grow with the iterations."""
+        def peak_cells(calls: int) -> int:
+            src = os.path.join(self.tmp, f"loop{calls}.charmi")
+            write(src, "const Env = struct { pub big: [65536]u32, pub k: usize }\n"
+                  "fn look(comptime e: Env, i: usize) usize { (*(e.big.get(i) ?? &0)) as usize +% e.k }\n"
+                  "fn run(comptime n: usize) usize {\n    comptime {\n"
+                  "        let e = Env { big: [7u32] ** 65536, k: 1 }\n"
+                  "        var acc: usize = 0\n        var i: usize = 0\n"
+                  "        while i < n {\n            acc +%= look(e, i)\n            i +%= 1\n        }\n"
+                  "        acc\n    }\n}\n"
+                  f"const R: usize = run({calls})\npub fn main() void {{ _ = R }}\n")
+            return PhaseTimesTests.times(self, ["check", src, "--no-cache"])["counters"].get("ct_peak_cells", 0)
+        few, many = peak_cells(2), peak_cells(12)
+        self.assertGreater(few, 0)
+        # one copy of the value is 65,537 cells; ten more iterations made ten more copies
+        self.assertLess(many - few, 65_536, (few, many))
+
     def test_sql_query_memo_keys_stay_small(self) -> None:
         """Regression guard (lane sql-check-perf): the typed-SQL checker passes its `Parser` (whose tokens hold
         comptime-only `TokenTree`s, but no `type`) through many small helpers.  Those calls are not memoized, so no
