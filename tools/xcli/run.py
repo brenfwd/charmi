@@ -21,6 +21,8 @@ WHY_BLOCKS = 2  # `./x why`: failure blocks printed per failed log
 WHY_BLOCK_LINES = 20
 GATE_VERDICT = re.compile(r"^(VERIFY |GATE |PUSHED |BASE |HEAD |bootstrap: |bootstrap_corpus: )")
 STAGE_ROW = re.compile(r"^  \S.*\s(PASS|FAIL|SKIP|WARN)\b")
+# the bootstrap report's own failure lines (`stage2: FAIL (...)`, `bootstrap: FAIL (...)`), unindented
+BOOTSTRAP_FAIL = re.compile(r"^(bootstrap|bootstrap_corpus|stage\d): FAIL\b")
 
 
 STAGE_HEADER = re.compile(r"^==== ci\.sh: (.+) \((\d+) s, exit (\d+)\) ====$")
@@ -213,6 +215,7 @@ def cmd_why(args: argparse.Namespace) -> int:
         lines = read_lines(path)
         verdict = [line for line in lines if GATE_VERDICT.match(line)]
         bad_rows = [line for line in lines if STAGE_ROW.match(line) and " PASS" not in line and " SKIP" not in line]
+        bad_rows += [line for line in lines if BOOTSTRAP_FAIL.match(line)]
         gate_lines = [v for v in verdict if v.startswith(("VERIFY ", "GATE ", "PUSHED "))]
         if gate_lines:
             last_verdict = f"{name}: {gate_lines[-1]}"

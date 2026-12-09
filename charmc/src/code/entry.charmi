@@ -9,6 +9,8 @@ import code.emit.Sink
 import code.reads
 import code.syms
 import code.syms.Filter
+import daemon.client as dclient
+import daemon.proto.Kind
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import lsp.jsonrpc
@@ -215,24 +217,12 @@ fn run_script(
     srv: &mut Server,
     std: []u8,
     json: bool,
+    input: []u8,
     stdout: &mut List(u8),
     stderr: &mut List(u8),
 ) Abort!u8 {
-    defer var data = List(u8).init(srv.alloc)
-    var inp = env.stdin()
-    var buf: [65536]u8 = [0u8] ** 65536
-    loop {
-        match inp.read(&mut buf) {
-            Ok(n) => {
-                if n == 0 { break }
-                let part: []u8 = &buf
-                add(&mut data, part.slice(0, n) ?? "")?
-            },
-            Err(_) => break,
-        }
-    }
     var status: u8 = 0
-    var rest = data.as_slice()
+    var rest = input
     while rest.len > 0 {
         let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
         let line = rest.slice(0, nl) ?? ""
@@ -262,14 +252,31 @@ fn run_script(
     Ok(status)
 }
 
-fn stats_line(srv: &Server, bytes_out: usize, stderr: &mut List(u8)) Abort!void {
+fn stats_line(srv: &Server, analyses: u64, bytes_out: usize, stderr: &mut List(u8)) Abort!void {
     add(stderr, "stats: analyses=")?
-    jsonrpc.put_u64(stderr, srv.analysis_runs)?
+    jsonrpc.put_u64(stderr, analyses)?
     add(stderr, " docs=")?
     jsonrpc.put_u64(stderr, srv.docs.len() as u64)?
     add(stderr, " bytes_out=")?
     jsonrpc.put_u64(stderr, bytes_out as u64)?
     add(stderr, "\n")
+}
+
+/// All of stdin (the `q` script).
+fn read_stdin(env: &Env, data: &mut List(u8)) Abort!void {
+    var inp = env.stdin()
+    var buf: [65536]u8 = [0u8] ** 65536
+    loop {
+        match inp.read(&mut buf) {
+            Ok(n) => {
+                if n == 0 { break }
+                let part: []u8 = &buf
+                add(data, part.slice(0, n) ?? "")?
+            },
+            Err(_) => break,
+        }
+    }
+    Ok()
 }
 
 pub fn main(
@@ -285,6 +292,62 @@ pub fn main(
         add(if argv.len == 0 { stderr } else { stdout }, USAGE)?
         return Ok(if argv.len == 0 { 2 } else { 0 })
     }
+    // `--daemon` / `--no-daemon` choose where it runs (docs/design/agent-lsp-cli.md "Build daemon"); the rest of
+    // the line is the same either way.
+    var mode = if dclient.auto_start(env)? { dclient.Mode.Start } else { dclient.Mode.IfRunning }
+    defer var line = List([]u8).init(ds.alloc())
+    for a in argv {
+        if a == "--daemon" {
+            mode = dclient.Mode.Start
+        } else if a == "--no-daemon" {
+            mode = dclient.Mode.OneShot
+        } else {
+            line.push(a)?
+        }
+    }
+    defer var input = List(u8).init(ds.alloc())
+    if *(line.as_slice().get(0) ?? return Ok(2)) == "q" { read_stdin(env, &mut input)? }
+    if *(line.as_slice().get(0) ?? return Ok(2)) == "status" and mode != dclient.Mode.OneShot {
+        if dclient.forward(
+            env,
+            dclient.Mode.IfRunning,
+            Kind.Status,
+            line.as_slice(),
+            "",
+            stdout,
+            stderr,
+        )? is Some(st) {
+            return Ok(st)
+        }
+    } else if dclient.forward(
+        env,
+        mode,
+        Kind.Query,
+        line.as_slice(),
+        input.as_slice(),
+        stdout,
+        stderr,
+    )? is Some(st) {
+        return Ok(st)
+    }
+    defer var std = List(u8).init(ds.alloc())
+    let _ = driver.tree_stdlib(env, ".", &mut std)
+    defer var srv = client.start(env, ds.alloc())?
+    run(env, line.as_slice(), ds, &mut srv, std.as_slice(), input.as_slice(), stdout, stderr)
+}
+
+/// Runs one `charmi code` line against `srv` (fresh one-shot, or the daemon's warm one for this workspace);
+/// `input` is stdin's text for `q`.  `--stats` counts the analyses this line ran.
+pub fn run(
+    env: &Env,
+    argv: [][]u8,
+    ds: &mut Diagnostics,
+    srv: &mut Server,
+    std: []u8,
+    input: []u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
     let verb = *(argv.get(0) ?? return Ok(2))
     let rest = argv.slice(1, argv.len) ?? argv
     var json = false
@@ -293,21 +356,19 @@ pub fn main(
         if a == "--json" { json = true }
         if a == "--stats" { stats = true }
     }
-    defer var std = List(u8).init(ds.alloc())
-    let _ = driver.tree_stdlib(env, ".", &mut std)
-    defer var srv = client.start(env, ds.alloc())?
+    let runs_before = srv.analysis_runs
     var status: u8 = 0
     var bytes_out: usize = 0
     if verb == "q" {
-        status = run_script(env, ds, &mut srv, &std, json, stdout, stderr)?
+        status = run_script(env, ds, srv, std, json, input, stdout, stderr)?
         bytes_out = stdout.len()
     } else {
         defer var sink = Sink.init(ds.alloc(), json)
-        status = run_verb(env, ds, &mut srv, &std, verb, rest, &mut sink, stderr)?
+        status = run_verb(env, ds, srv, std, verb, rest, &mut sink, stderr)?
         sink.finish()?
         add(stdout, sink.out.as_slice())?
         bytes_out = sink.out.len()
     }
-    if stats { stats_line(&srv, bytes_out, stderr)? }
+    if stats { stats_line(srv, srv.analysis_runs -% runs_before, bytes_out, stderr)? }
     Ok(status)
 }

@@ -1,0 +1,3 @@
+---- MODULE MCLifecycle ----
+EXTENDS Lifecycle
+====

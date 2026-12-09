@@ -555,11 +555,12 @@ class CopyAtomicTests(unittest.TestCase):
             shutil.copy2(shutil.which("sleep"), busy)
             with open(src, "wb") as f:
                 f.write(b"new")
-            child = subprocess.Popen([busy, "60"])  # the old binary is mapped: an in-place write is ETXTBSY
+            old_inode = os.stat(busy).st_ino
+            child = subprocess.Popen([busy, "60"])
             try:
-                with self.assertRaises(OSError):
-                    open(busy, "r+b").close()
                 ap.copy_atomic(src, busy)
+                self.assertNotEqual(os.stat(busy).st_ino, old_inode)  # a new file: the child keeps the old one
+                self.assertIsNone(child.poll())
                 with open(busy, "rb") as f:
                     self.assertEqual(f.read(), b"new")
                 self.assertEqual(os.listdir(d).count("charmc.tmp%d" % os.getpid()), 0)
