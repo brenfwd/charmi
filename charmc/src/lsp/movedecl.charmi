@@ -370,7 +370,15 @@ const EMPTY_FILE: MoveFile = MoveFile {
 
 /// The analysis files are indexed from: a package's entry module (every module of the package), or one file alone.
 const Loaded = linear struct {
+    pub const DISPOSABLE = true
+
     an: Analysis,
+    /// `an` is the analysis of `root`; false once it is dropped (`shelve`), its modules kept.
+    live: bool,
+    /// A file was planned from `an` (`focus`): kept while other files are analyzed, never dropped.
+    used: bool,
+    /// The scope `root` was analyzed with.
+    scope: options.TestScope,
     /// The real path of its document ("": none yet).
     root: List(u8),
     /// The modules whose code its sema saw (`driver.test_roots`), and their real paths, one per line.
@@ -380,14 +388,17 @@ const Loaded = linear struct {
     fn init(alloc: mem.Allocator) Loaded {
         Loaded {
             an: Analysis.init(alloc),
+            live: false,
+            used: false,
+            scope: options.TestScope.File,
             root: List(u8).init(alloc),
             mids: List(ModId).init(alloc),
             reals: List(u8).init(alloc),
         }
     }
 
-    fn deinit(self: Self) void {
-        let Loaded { an, root, mids, reals } = self
+    pub fn deinit(self: Self) void {
+        let Loaded { an, live: _, used: _, scope: _, root, mids, reals } = self
         an.deinit()
         root.deinit()
         mids.deinit()
@@ -414,9 +425,11 @@ const Loaded = linear struct {
 /// The context every step of planning shares: the environment, the options, the analysis loaded and the plan.
 const Planner = linear struct {
     ld: Loaded,
-    /// The analysis loaded before `ld`: a destination outside the source's package (a new module no file imports
-    /// yet) is analyzed alone, and planning goes back and forth between the two.
-    alt: Loaded,
+    /// The analyses loaded before `ld`, each once: a destination outside the source's package (a new module no file
+    /// imports yet) is analyzed alone, and planning goes back and forth between them.  Kept, not dropped: a batch of
+    /// moves visits the same roots again and again, and analyzing a package again (its comptime, its checks) costs
+    /// far more than keeping it.
+    kept: List(Loaded),
     /// The roots loaded so far, one per line: each is a root of the plan once.
     seen: List(u8),
     p: Plan,
@@ -428,7 +441,7 @@ const Planner = linear struct {
     fn init(alloc: mem.Allocator) Planner {
         Planner {
             ld: Loaded.init(alloc),
-            alt: Loaded.init(alloc),
+            kept: List(Loaded).init(alloc),
             seen: List(u8).init(alloc),
             p: Plan.init(alloc),
             b: Batch.init(alloc),
@@ -438,10 +451,10 @@ const Planner = linear struct {
     }
 
     fn deinit(self: Self) void {
-        let Planner { ld, alt, seen, p, b, why, created } = self
+        let Planner { ld, kept, seen, p, b, why, created } = self
         created.deinit()
         ld.deinit()
-        alt.deinit()
+        kept.deinit()
         seen.deinit()
         p.deinit()
         b.deinit()
@@ -455,10 +468,11 @@ fn load(env: &Env, a: &Args, pl: &mut Planner, root: []u8, scope: options.TestSc
     let alloc = pl.why.alloc
     defer var abs = List(u8).init(alloc)
     real_of(root, &mut abs)?
-    if pl.ld.root.as_slice() == abs.as_slice() { return Ok() }
-    // The one before stays at hand (`Planner.alt`).
-    mem.swap(Loaded, &mut pl.ld, &mut pl.alt)
-    if pl.ld.root.as_slice() == abs.as_slice() { return Ok() }
+    if pl.ld.root.as_slice() != abs.as_slice() and kept_at(pl, abs.as_slice(), false) is Some(k) {
+        bring(pl, k)
+    }
+    let again = pl.ld.root.as_slice() == abs.as_slice()
+    if again and pl.ld.live { return Ok() }
     defer var text = List(u8).init(alloc)
     if cli.read_file(env, abs.as_slice(), &mut text)? != 0 { return Ok() }
     var an = analysis_in(alloc, a.std.as_slice())?
@@ -469,8 +483,19 @@ fn load(env: &Env, a: &Args, pl: &mut Planner, root: []u8, scope: options.TestSc
     }
     pl.p.analyses +%= 1
     refactor.progress(env, a.json, "analyzing", pl.p.analyses, 0)
+    // The one before stays at hand (`Planner.kept`); a dropped one is analyzed again in its place.
+    if not again and pl.ld.root.len() > 0 {
+        let before = mem.replace(&mut pl.ld, Loaded.init(alloc))
+        if pl.kept.try_push(before) is Err((_, back)) {
+            back.deinit()
+            an.deinit()
+            return Err(Abort.OutOfMemory)
+        }
+    }
     mem.replace(&mut pl.ld.an, an).deinit()
     let ld = &mut pl.ld
+    ld.live = true
+    ld.scope = scope
     ld.root.clear()
     add(&mut ld.root, abs.as_slice())?
     ld.mids.clear()
@@ -494,22 +519,71 @@ fn load(env: &Env, a: &Args, pl: &mut Planner, root: []u8, scope: options.TestSc
     pl.p.add_root(abs.as_slice(), "", scope, errors)
 }
 
+/// The first analysis of `pl.kept` whose root is real path `real`, or (`checks`) that checked its file.
+fn kept_at(pl: &Planner, real: []u8, checks: bool) ?usize {
+    var k: usize = 0
+    for l in pl.kept.as_slice() {
+        let hit = if checks { l.find(real).is_some() } else { l.root.as_slice() == real }
+        if hit { return Some(k) }
+        k +%= 1
+    }
+    None
+}
+
+/// Makes kept analysis `k` the loaded one, keeping the one loaded in its place.
+fn bring(pl: &mut Planner, k: usize) void {
+    if pl.kept.get_mut(k) is Some(l) { mem.swap(Loaded, &mut pl.ld, l) }
+}
+
+/// Drops the analysis loaded, keeping which modules it checked: a package whose analysis lacks the file looked for
+/// (a generator module, a new module no file imports yet) is not held while the file is analyzed alone, and is
+/// analyzed again only if a later move needs one of its modules.
+fn shelve(pl: &mut Planner) void {
+    if not pl.ld.live { return }
+    pl.ld.live = false
+    mem.replace(&mut pl.ld.an, Analysis.init(pl.why.alloc)).deinit()
+}
+
+/// Whether the analysis of `root` was dropped (`shelve`) and did not check file `real`: analyzing it again would not
+/// find the file either.
+fn dropped_without(pl: &Planner, root: []u8, real: []u8) Abort!bool {
+    defer var abs = List(u8).init(pl.why.alloc)
+    real_of(root, &mut abs)?
+    let l = if pl.ld.root.as_slice() == abs.as_slice() {
+        &pl.ld
+    } else {
+        pl.kept.get(kept_at(pl, abs.as_slice(), false) ?? return Ok(false)) ?? return Ok(false)
+    }
+    Ok(not l.live and l.find(real).is_none())
+}
+
 /// Indexes module file `path` in `pl.ld`, loading its package (or the file alone) when the loaded analysis did not
 /// check it.  False when no analysis has it.
 fn focus(env: &Env, a: &Args, pl: &mut Planner, path: []u8) Abort!bool {
     let alloc = pl.why.alloc
     defer var real = List(u8).init(alloc)
     real_of(path, &mut real)?
-    if pl.ld.find(real.as_slice()).is_none() and pl.alt.find(real.as_slice()).is_some() {
-        mem.swap(Loaded, &mut pl.ld, &mut pl.alt)
+    if pl.ld.find(real.as_slice()).is_none() and kept_at(pl, real.as_slice(), true) is Some(k) {
+        bring(pl, k)
     }
     if pl.ld.find(real.as_slice()).is_none() {
         defer var root = List(u8).init(alloc)
         let scope = root_of(env, path, &mut root)?
-        load(env, a, pl, root.as_slice(), scope)?
-        if pl.ld.find(real.as_slice()).is_none() { load(env, a, pl, path, options.TestScope.File)? }
+        if not dropped_without(pl, root.as_slice(), real.as_slice())? {
+            load(env, a, pl, root.as_slice(), scope)?
+        }
+        if pl.ld.find(real.as_slice()).is_none() {
+            if not pl.ld.used { shelve(pl) }
+            load(env, a, pl, path, options.TestScope.File)?
+        }
+    }
+    if not pl.ld.live and pl.ld.find(real.as_slice()).is_some() {
+        defer var root = List(u8).init(alloc)
+        add(&mut root, pl.ld.root.as_slice())?
+        load(env, a, pl, root.as_slice(), pl.ld.scope)?
     }
     let mid = pl.ld.find(real.as_slice()) ?? return Ok(false)
+    pl.ld.used = true
     analysis.index_module(&mut pl.ld.an, mid)
 }
 
@@ -1660,11 +1734,11 @@ fn write_plan(
     stdout: &mut List(u8),
     stderr: &mut List(u8),
 ) Abort!u8 {
-    let Planner { ld, alt, seen, p: plan, b: batch, why, created } = pl
+    let Planner { ld, kept, seen, p: plan, b: batch, why, created } = pl
     let alloc = why.alloc
     defer var made = created
     ld.deinit()
-    alt.deinit()
+    kept.deinit()
     seen.deinit()
     why.deinit()
     // The batch outlives the plan: the plan's edits are its texts.
