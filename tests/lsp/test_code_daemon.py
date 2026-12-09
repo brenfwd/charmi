@@ -1,0 +1,165 @@
+"""The build daemon behind ``charmi code`` (docs/design/agent-lsp-cli.md "Build daemon"): start, forward, warm
+answers, disk as the truth, concurrent clients, status and stop.  Each test class has a private
+``XDG_RUNTIME_DIR``, so its daemon is its own.  Counted work (``--stats``) and output bytes are asserted, never time;
+waiting for the daemon's exit is a pidfd event.
+
+    uv run python -m unittest tests.lsp.test_code_daemon
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import re
+import select
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+from tests.lsp.lsp_client import server_argv
+
+TIMEOUT = 240
+FILES = {
+    "charmi.toml": '[package]\nname = "codedaemon"\n',
+    "src/main.charmi": """\
+        import util
+
+        pub fn main() i32 {
+            util.helper(1) +% util.helper(2)
+        }
+        """,
+    "src/util.charmi": """\
+        /// Doubles `n`.
+        pub fn helper(n: i32) i32 { n *% 2 }
+        """,
+}
+
+
+def analyses(stderr: str) -> int:
+    m = re.search(r"stats: analyses=(\d+)", stderr)
+    assert m, stderr
+    return int(m.group(1))
+
+
+@unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux: the daemon's exit is awaited with a pidfd")
+class CodeDaemon(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp")  # short: a unix socket path holds ~104 bytes
+        self.work = os.path.join(self.tmp.name, "work")
+        os.makedirs(os.path.join(self.work, ".git"))  # the workspace root
+        for name, text in FILES.items():
+            self.write(name, textwrap.dedent(text))
+        self.runtime = os.path.join(self.tmp.name, "run")
+        os.makedirs(self.runtime, mode=0o700)
+        self.env = dict(os.environ, XDG_RUNTIME_DIR=self.runtime, HOME=os.path.join(self.tmp.name, "home"))
+        self.env.pop("XDG_CONFIG_HOME", None)
+
+    def tearDown(self):
+        self.stop()
+        self.tmp.cleanup()
+
+    def write(self, name: str, text: str) -> None:
+        path = os.path.join(self.work, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def charmi(self, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+        argv = server_argv()[:-1] + list(args)
+        return subprocess.run(argv, cwd=self.work, env=self.env, input=stdin, capture_output=True, text=True,
+                              timeout=TIMEOUT, check=False)
+
+    def daemon_pid(self) -> int | None:
+        r = self.charmi("daemon", "status")
+        m = re.search(r"daemon pid (\d+)", r.stdout)
+        return int(m.group(1)) if m else None
+
+    def stop(self) -> None:
+        """Stops the daemon and waits for its exit (a pidfd event, no sleep)."""
+        pid = self.daemon_pid()
+        if pid is None:
+            return
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return
+        try:
+            self.charmi("daemon", "stop")
+            p = select.poll()
+            p.register(fd, select.POLLIN)
+            self.assertTrue(p.poll(TIMEOUT * 1000), "the daemon did not exit after stop")
+        finally:
+            os.close(fd)
+
+    def test_status_says_not_running_until_started(self):
+        r = self.charmi("daemon", "status")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("not running", r.stdout)
+        r = self.charmi("daemon", "start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNotNone(self.daemon_pid())
+        sock = [n for n in os.listdir(os.path.join(self.runtime, "charmi")) if n.endswith(".sock")]
+        self.assertEqual(len(sock), 1)
+        self.assertEqual(os.stat(os.path.join(self.runtime, "charmi", sock[0])).st_mode & 0o777, 0o600)
+
+    def test_answers_are_byte_identical_and_warm(self):
+        one_shot = self.charmi("code", "--no-daemon", "hover", "src/util.charmi:2:helper")
+        self.assertEqual(one_shot.returncode, 0, one_shot.stderr)
+        first = self.charmi("code", "--daemon", "hover", "src/util.charmi:2:helper", "--stats")
+        self.assertEqual((first.returncode, first.stdout), (0, one_shot.stdout), first.stderr)
+        self.assertGreaterEqual(analyses(first.stderr), 1)
+        # Unchanged sources: answered from the warm state, no analysis.
+        again = self.charmi("code", "hover", "src/util.charmi:2:helper", "--stats")
+        self.assertEqual(again.stdout, one_shot.stdout)
+        self.assertEqual(analyses(again.stderr), 0)
+        for verb in (["refs", "src/util.charmi:helper"], ["outline", "src/util.charmi"]):
+            self.assertEqual(self.charmi("code", *verb).stdout, self.charmi("code", "--no-daemon", *verb).stdout,
+                             verb)
+
+    def test_an_edit_on_disk_is_seen(self):
+        self.charmi("code", "--daemon", "hover", "src/util.charmi:2:helper")
+        self.write("src/util.charmi", "/// Triples `n`.\npub fn helper(n: i32) i32 { n *% 3 }\n")
+        r = self.charmi("code", "doc", "src/util.charmi:helper", "--stats")
+        self.assertIn("Triples", r.stdout)
+        self.assertGreaterEqual(analyses(r.stderr), 1)
+        self.assertEqual(r.stdout, self.charmi("code", "--no-daemon", "doc", "src/util.charmi:helper").stdout)
+
+    def test_q_scripts_carry_their_stdin(self):
+        script = "hover src/util.charmi:2:helper\noutline src/util.charmi\n"
+        want = self.charmi("code", "--no-daemon", "q", stdin=script)
+        got = self.charmi("code", "--daemon", "q", stdin=script)
+        self.assertEqual((got.returncode, got.stdout), (want.returncode, want.stdout), got.stderr)
+
+    def test_concurrent_clients_are_all_answered(self):
+        self.charmi("daemon", "start")
+        want = self.charmi("code", "--no-daemon", "hover", "src/util.charmi:2:helper").stdout
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            outs = list(pool.map(lambda _: self.charmi("code", "hover", "src/util.charmi:2:helper"), range(6)))
+        self.assertEqual([o.stdout for o in outs], [want] * 6)
+        status = self.charmi("daemon", "status").stdout
+        self.assertIn("served: 6\n", status)
+        self.assertIn("fresh states: 1\n", status)
+
+    def test_stop_removes_the_socket(self):
+        self.charmi("daemon", "start")
+        self.stop()
+        self.assertEqual([n for n in os.listdir(os.path.join(self.runtime, "charmi")) if n.endswith(".sock")], [])
+        self.assertIn("not running", self.charmi("daemon", "status").stdout)
+
+    def test_a_stale_socket_file_is_replaced(self):
+        self.charmi("daemon", "start")
+        pid = self.daemon_pid()
+        fd = os.pidfd_open(pid)
+        os.kill(pid, 9)  # a crash: the socket file stays behind
+        p = select.poll()
+        p.register(fd, select.POLLIN)
+        p.poll(TIMEOUT * 1000)
+        os.close(fd)
+        r = self.charmi("code", "--daemon", "hover", "src/util.charmi:2:helper")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(self.daemon_pid(), pid)
+
+
+if __name__ == "__main__":
+    unittest.main()

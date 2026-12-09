@@ -5,7 +5,7 @@
 //   constant data: each field is a literal (a string, an integer, a bool, an
 //   enum shorthand), checked here with a message naming the field.  Nothing
 //   of the plugin runs: it cannot do I/O, loop or depend on the clock.
-// * `load_config` reads `[fmt] plugins` and `[fmt.rules]` of the charmi.toml
+// * `load_config` reads `[fmt] plugins` and `[lints]` of the charmi.toml
 //   around the current directory.
 // * `run` matches every rule over one file's syntax tree (syntactically,
 //   seeing through the file's imports), prints the findings sorted by
@@ -109,7 +109,7 @@ pub const Matcher = struct {
     pub count: u32,
 }
 
-/// What a finding does: the rule's action after `[fmt.rules]`.
+/// What a finding does: the rule's action after `[lints]`.
 pub const Level = enum { Allow, Lint, Forbid, Rewrite }
 
 /// A text of `Set.texts`.
@@ -174,6 +174,9 @@ pub const Set = linear struct {
     /// The typed holes of the `.Code` matchers.
     pub mut typed: List(TypedHole),
     pub mut only: bool,
+    /// `findings` also reports the `unformatted` rule (a whole file that `charmc fmt` would change): set by
+    /// `charmc check`/`build`/`test` and the language server; `charmc fmt` itself formats instead.
+    pub mut formatting: bool,
     /// `charmi code fix`: the built-in rules' fixes are applied at any level.
     pub mut fix_all: bool,
     /// Which rules rewrite: `charmi code fix` applies the plugins' with sema's types (fix.typed), the built-in
@@ -207,6 +210,7 @@ pub const Set = linear struct {
             texts: List(u8).init(alloc),
             typed: List(TypedHole).init(alloc),
             only: false,
+            formatting: false,
             fix_all: false,
             rewriters: Rewriters.All,
             limits: builtin.default_limits(),
@@ -231,6 +235,7 @@ pub const Set = linear struct {
             texts,
             typed,
             only: _,
+            formatting: _,
             fix_all: _,
             rewriters: _,
             code_paths,
@@ -527,7 +532,7 @@ fn owner_of(path: []u8) []u8 {
 /// the bytes `start..end` of the file.
 pub const Found = struct {
     pub rule: u32,
-    /// The rule's level, `[fmt.rules]` applied (never `Allow`).
+    /// The rule's level, `[lints]` applied (never `Allow`).
     pub level: Level,
     pub start: u32,
     pub end: u32,
@@ -1053,7 +1058,7 @@ fn found_of(
 
 /// The findings of `set`'s rules in file `path` (`text`) into `out`, for
 /// `charmc check` and the language server: in position order, without the
-/// rules `[fmt.rules]` turns off and the matches `// fmt-allow:` silences,
+/// rules `[lints]` turns off and the matches `// fmt-allow:` silences,
 /// each `Rewrite` with its replacement (nothing is printed or rewritten).
 /// With `facts` (`fmt.lint.collect`) `.Call`, `.MethodOn` and `.MatchOn` use
 /// sema's types and callees; without, the types the file declares.  Rules
@@ -1104,7 +1109,60 @@ pub fn findings(
         let x = found_of(&t, set, text, out, &fixes, &binds, &mut rep, f, r)?
         out.items.push(x)?
     }
+    if set.formatting { unformatted_finding(alloc, set, path, text, out)? }
     Ok(true)
+}
+
+/// The built-in rule that makes a file `charmc fmt` would change a finding.
+pub const UNFORMATTED: []u8 = "unformatted"
+
+fn to_u32(n: usize) u32 { u32.try_from(n) ?? 0 }
+
+// The `unformatted` finding of `text`, when that rule is on and the formatter changes the file: the whole file is
+// the match (`start..end`), reported at its first changed line (`at`), and the formatted text is the replacement (the editor's quick
+// fix, and the diff of `charmc check`).
+fn unformatted_finding(
+    alloc: mem.Allocator,
+    set: &Set,
+    path: []u8,
+    text: []u8,
+    out: &mut Findings,
+) Abort!void {
+    let ri = set.find(UNFORMATTED) ?? return Ok()
+    let r = set.rules.get(ri) ?? return Ok()
+    if r.level != Level.Lint and r.level != Level.Forbid { return Ok() }
+    defer var done = fmt.format_source(alloc, text, path)?
+    if not done.changed { return Ok() }
+    let formatted = done.text.as_slice()
+    var at: usize = 0
+    while at < text.len and at < formatted.len and text[at] == formatted[at] { at +%= 1 }
+    // The line the first difference is on.
+    var line: u32 = 1
+    var line_start: usize = 0
+    for i in 0..at.min(text.len) {
+        if text[i] == NEWLINE {
+            line +%= 1
+            line_start = i +% 1
+        }
+    }
+    out.items.push(Found {
+        rule: to_u32(ri),
+        level: r.level,
+        start: 0,
+        end: to_u32(text.len),
+        at: to_u32(line_start),
+        line: line,
+        col: 1,
+        rewritten: true,
+        drops_comment: false,
+        replacement: Str {
+            start: u32.try_from(out.texts.len()) ?? return Err(Abort.Internal),
+            len: u32.try_from(formatted.len) ?? return Err(Abort.Internal),
+        },
+        detail: Str { start: 0, len: 0 },
+    })?
+    out.texts.extend_from_slice(formatted)?
+    Ok()
 }
 
 // -- `where` and `fix` code: the trees sent to the plugins' program ------------------------

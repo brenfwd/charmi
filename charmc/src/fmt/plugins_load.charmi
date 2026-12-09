@@ -316,7 +316,7 @@ pub fn code_value(a: &Ast, v: NodeId) ?bool {
 /// `err`.  Called once the plugins are loaded.
 pub fn start(env: &Env, set: &mut Set, err: &mut List(u8)) Abort!bool {
     if set.host.running() { return Ok(true) }
-    // Not built when `[fmt.rules]` turned every rule with code off (`allow`).
+    // Not built when `[lints]` turned every rule with code off (`allow`).
     var needed = false
     for r in set.rules.iter() {
         if asks(r) != 0 { needed = true }
@@ -399,7 +399,7 @@ pub fn dirname(p: []u8) []u8 {
     ""
 }
 
-// A `[fmt.rules]` level; `warn` and `deny` are clippy's names for `lint`
+// A `[lints]` level; `warn` and `deny` are clippy's names for `lint`
 // and `forbid`.
 pub fn level_named(s: []u8) ?Level {
     if s == "allow" { return Some(Level.Allow) }
@@ -668,7 +668,7 @@ pub fn load_dep(
     Ok(ok)
 }
 
-/// Reads `[fmt] plugins` and `[fmt.rules]` of the charmi.toml around the
+/// Reads `[fmt] plugins` and `[lints]` of the charmi.toml around the
 /// current directory into `set` (nothing outside a package); false after
 /// messages in `err`.  `[fmt] export` lists the plugins this package offers
 /// its dependents (`dep:NAME` in theirs); it is read by them, not here.
@@ -730,6 +730,72 @@ fn read_limits(
     Ok(ok)
 }
 
+// No entry: the end of a table's list (and of a table that is not there).
+const NO_ENTRY: u32 = 4294967295
+
+// The keys of `[lints]` that are not rule or group names.
+const LINTS_LEVEL_KEY: []u8 = "level"
+const LINTS_MAX_FILE_LINES: []u8 = "max_file_lines"
+
+/// `[lints]` into `levels` (`NAME=LEVEL` lines of the rules and groups) and `all_level` (`level = ".."`, the
+/// level of every rule that is on); `max_file_lines` is the manifest reader's.  False after messages in `err`.
+fn read_lints(
+    doc: &Doc,
+    t: toml.Node,
+    ds: &mut Diagnostics,
+    mp: []u8,
+    text: []u8,
+    levels: &mut List(u8),
+    all_level: &mut List(u8),
+    err: &mut List(u8),
+) Abort!bool {
+    if t.kind != toml.Kind.Table {
+        toml_error(err, mp, key_line(text, "", "lints"))?
+        add(
+            err,
+            "`lints` must be a table\n  help: write `[lints]` and under it `level = \"forbid\"` or `NAME = \"allow\" | \"warn\" | \"forbid\"`\n",
+        )?
+        return Ok(false)
+    }
+    var ok = true
+    var k = t.first
+    while doc.entry(k) is Some(ke) {
+        k = ke.next
+        let name = ds.get_text(ke.key)
+        if name == LINTS_MAX_FILE_LINES { continue }
+        let x = doc.node(ke.val)
+        let lv = if x.kind == toml.Kind.Str { ds.get_text(x.text) } else { "" }
+        if name == LINTS_LEVEL_KEY {
+            let level = level_named(lv)
+            if level.is_none() or level == Some(Level.Allow) or level == Some(Level.Rewrite) {
+                toml_error(err, mp, key_line(text, "lints", name))?
+                add(
+                    err,
+                    "`lints.level` must be \"warn\" or \"forbid\"\n  help: `level = \"forbid\"` makes every lint that is on an error; `NAME = \"allow\"` below it turns one off\n",
+                )?
+                ok = false
+            } else {
+                add(all_level, lv)?
+            }
+            continue
+        }
+        add(levels, name)?
+        add(levels, "=")?
+        add(levels, lv)?
+        add(levels, "\n")?
+    }
+    Ok(ok)
+}
+
+// `[lints] level`: every rule that is on (a warning or an error) gets `level`; rules that are off stay off.
+fn raise_all(set: &mut Set, level: Level) void {
+    var j: usize = 0
+    while set.rules.get_mut(j) is Some(r) {
+        j +%= 1
+        if r.level == Level.Lint or r.level == Level.Forbid { r.level = level }
+    }
+}
+
 /// `load_config` of the charmi.toml in `start_dir` or above (the language
 /// server: the directory of the file it lints).
 pub fn load_config_in(
@@ -757,21 +823,23 @@ pub fn load_config_in(
         Ok(r) => r,
         Err(_) => return Ok(true),
     }
-    let fmt_t = toml.lookup(&doc, &ds.pool.bytes, root, "fmt") ?? return Ok(true)
+    let fmt_t = toml.lookup(&doc, &ds.pool.bytes, root, "fmt")
+    let lints_t = toml.lookup(&doc, &ds.pool.bytes, root, "lints")
+    if fmt_t.is_none() and lints_t.is_none() { return Ok(true) }
     // Copy the table out first: loading a plugin adds texts to `ds`.
     defer var plugins = List(u8).init(alloc)
     defer var levels = List(u8).init(alloc)
     defer var groups = List(u8).init(alloc)
     var ok = true
     let dir = dirname(mp)
-    let ft = doc.node(fmt_t)
-    if not (ft.kind == toml.Kind.Table) {
+    let ft = doc.node(fmt_t ?? root)
+    if fmt_t.is_some() and not (ft.kind == toml.Kind.Table) {
         toml_error(err, mp, key_line(text, "", "fmt"))?
         add(err, "`fmt` must be a table (`[fmt]`)\n")?
         return Ok(false)
     }
     let list_help = "  help: write `plugins = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`\n"
-    var e = ft.first
+    var e = if fmt_t.is_some() { ft.first } else { NO_ENTRY }
     while doc.entry(e) is Some(en) {
         e = en.next
         let key = ds.get_text(en.key)
@@ -797,39 +865,32 @@ pub fn load_config_in(
             }
         } else if key == "limits" {
             if not read_limits(&doc, val, ds, set, mp, text, err)? { ok = false }
-        } else if key == "rules" {
-            if val.kind != toml.Kind.Table {
-                toml_error(err, mp, at)?
-                add(
-                    err,
-                    "`fmt.rules` must be a table\n  help: write `[fmt.rules]` and under it `NAME = \"allow\" | \"lint\" | \"forbid\"`\n",
-                )?
-                ok = false
-                continue
-            }
-            var k = val.first
-            while doc.entry(k) is Some(ke) {
-                k = ke.next
-                let x = doc.node(ke.val)
-                add(&mut levels, ds.get_text(ke.key))?
-                add(&mut levels, "=")?
-                if x.kind == toml.Kind.Str { add(&mut levels, ds.get_text(x.text))? }
-                add(&mut levels, "\n")?
-            }
         } else {
             toml_error(err, mp, at)?
             add(err, "`fmt.")?
             add(err, key)?
             add(err, "` is not known\n")?
-            if features.closest(alloc, "plugins,rules,limits,export,groups", key)? is Some(near) {
+            if key == "rules" {
+                add(
+                    err,
+                    "  help: the rule levels moved to `[lints]`: write `[lints]` and under it `NAME = \"allow\" | \"warn\" | \"forbid\"`\n",
+                )?
+            }
+            if features.closest(alloc, "plugins,limits,export,groups", key)? is Some(near) {
                 add(err, "  help: did you mean `")?
                 add(err, near)?
                 add(err, "`?\n")?
             }
             add(
                 err,
-                "  help: `[fmt]` has `plugins = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`, `export = [..]` (the plugins dependents may use), `groups = [\"pedantic\", \"restriction\"]` (built-in groups to turn on) the table `[fmt.rules]` (`NAME = \"allow\" | \"lint\" | \"forbid\" | \"fix\"`) and the table `[fmt.limits]` (`fn-lines = 60`, `cognitive-complexity = 25`)\n",
+                "  help: `[fmt]` has `plugins = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`, `export = [..]` (the plugins dependents may use), `groups = [\"pedantic\", \"restriction\"]` (built-in groups to turn on) and the table `[fmt.limits]` (`fn-lines = 60`, `cognitive-complexity = 25`); the rule levels are the table `[lints]`\n",
             )?
+            ok = false
+        }
+    }
+    defer var all_level = List(u8).init(alloc)
+    if lints_t is Some(lt) {
+        if not read_lints(&doc, doc.node(lt), ds, mp, text, &mut levels, &mut all_level, err)? {
             ok = false
         }
     }
@@ -869,7 +930,11 @@ pub fn load_config_in(
             },
         }
     }
-    // Groups first, then single rules: the most specific setting wins.
+    // `[lints] level` first (it moves every rule that is on), then groups, then single rules: the most specific
+    // setting wins.
+    if all_level.len() > 0 {
+        raise_all(set, level_named(all_level.as_slice()) ?? Level.Lint)
+    }
     let ls = levels.as_slice()
     for rules_pass in [false, true] {
         start = 0
@@ -881,11 +946,10 @@ pub fn load_config_in(
             let lv = line.slice(eq +% 1, line.len) ?? ""
             let group = builtin.group_named(name)
             if group.is_some() == rules_pass { continue }
-            var at = key_line(text, "fmt.rules", name)
-            if at == 0 { at = key_line(text, "fmt", "rules") }
+            var at = key_line(text, "lints", name)
             let level = level_named(lv) ?? {
                 toml_error(err, mp, at)?
-                add(err, "`fmt.rules.")?
+                add(err, "`lints.")?
                 add(err, name)?
                 add(err, "` is ")?
                 if lv.len == 0 {
@@ -933,7 +997,7 @@ pub fn load_config_in(
             // After a plugin failed to load, its rules are unknown: say nothing.
             if not found and plugins_ok {
                 toml_error(err, mp, at)?
-                add(err, "`[fmt.rules]` names `")?
+                add(err, "`[lints]` names `")?
                 add(err, name)?
                 add(err, "`, which no built-in rule or fmt plugin defines\n")?
                 did_you_mean(set, name, err)?

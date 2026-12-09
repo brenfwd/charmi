@@ -9,7 +9,7 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   (`X0102`, `X0101` for a forbid) and the language server, with the same findings.
 - **Built-in rules** are grouped as in clippy: `correctness`, `style` and `complexity` are on by default in every package
   (a directory with a `charmi.toml`), each a warning; `pedantic` and `restriction` are opt-in (`[fmt] groups = [..]`).
-  A group name works where a rule name does in `[fmt.rules]`; a rule's own setting wins.  Code outside a package is not
+  A group name works where a rule name does in `[lints]`; a rule's own setting wins.  Code outside a package is not
   linted, so a probe is never noisy.
 - **Every rule ships a fix** (`charmc fmt --fix`, the editor's quick fix) unless the fix needs a person's decision (a
   name, a doc comment, a split, an owner); then `help` says what to write.  `too-long-fn` and `cognitive-complexity`
@@ -29,7 +29,7 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   In `charmc check` and the editor, sema's facts (each expression's type, each call's callee) decide `.Call`,
   `.MethodOn` and `.MatchOn` where they speak; `charmc fmt` stays syntactic, since it must work on code that does
   not compile.
-- **Configuration** is `[fmt] plugins = [..]` and `[fmt.rules] NAME = "allow" | "lint" | "forbid"`, overriding the
+- **Configuration** is `[fmt] plugins = [..]` and `[lints] NAME = "allow" | "lint" | "forbid"`, overriding the
   rule's own action; `[fmt.limits] fn-lines = N, cognitive-complexity = N` set the ceilings of the two size rules
   (60 and 25 by default).  A size rule's `// fmt-allow: RULE REASON` needs the reason: without one it
   silences nothing.  **Suppression** is `// fmt-allow: NAME` at the end of the line or alone above it (above an item,

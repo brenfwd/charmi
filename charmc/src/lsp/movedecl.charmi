@@ -26,6 +26,7 @@ import lsp.features_navigation
 import lsp.index
 import lsp.index.follow
 import lsp.jsonrpc
+import lsp.movesplit
 import lsp.movetext.add_import_lines
 import lsp.movetext.decl_lines
 import lsp.movetext.fn_decl_at
@@ -572,11 +573,9 @@ fn decl_place(
     refactor.locate(env, a.std.as_slice(), decl, file, off, &mut pl.why)
 }
 
-/// Resolves move `decl` to `dest` (batch line `line`, 0 for the command line's) into `pl.b.moves`: the source
-/// side from its file's index, then the destination's names.  False, the reason in `pl.why`, if it cannot move.
 /// A new module `dest`: created empty to plan against, removed again unless the move is written (`code.txn`
 /// sweeps it when this process is killed).
-fn create_placeholder(env: &Env, pl: &mut Planner, dest: []u8) Abort!void {
+fn create_dest(env: &Env, pl: &mut Planner, dest: []u8) Abort!void {
     if env.fs().exists(dest) or not mem.ends_with(u8, dest, ".charmi") { return Ok() }
     txn.note_placeholder(env, dest)?
     if env.fs().write_file(dest, "") is Ok(_) {
@@ -586,6 +585,8 @@ fn create_placeholder(env: &Env, pl: &mut Planner, dest: []u8) Abort!void {
     Ok()
 }
 
+/// Resolves move `decl` to `dest` (batch line `line`, 0 for the command line's) into `pl.b.moves`: the source
+/// side from its file's index, then the destination's names.  False, the reason in `pl.why`, if it cannot move.
 fn resolve_move(
     env: &Env,
     a: &Args,
@@ -600,7 +601,7 @@ fn resolve_move(
     var off: u32 = NONE
     if not decl_place(env, a, pl, decl, &mut file, &mut named, &mut off)? { return Ok(false) }
     defer var to_text = List(u8).init(alloc)
-    create_placeholder(env, pl, dest)?
+    create_dest(env, pl, dest)?
     if cli.read_file(env, dest, &mut to_text)? != 0 {
         add(&mut pl.why, "cannot read or create `")?
         add(&mut pl.why, dest)?
@@ -1472,15 +1473,31 @@ fn plan_files(env: &Env, a: &Args, pl: &mut Planner) Abort!bool {
 /// The rows of batch file `path` (DECL, a tab or spaces, DEST.charmi; `#` comments) resolved into `pl.b`; false
 /// with every bad line's reason in `pl.why`.
 fn resolve_batch(env: &Env, a: &Args, pl: &mut Planner, path: []u8) Abort!bool {
-    let alloc = pl.why.alloc
-    defer var text = List(u8).init(alloc)
+    defer var text = List(u8).init(pl.why.alloc)
     if not read_or_say(env, path, &mut text, &mut pl.why)? { return Ok(false) }
+    resolve_rows(env, a, pl, path, text.as_slice())
+}
+
+/// The rows of batch `text` (named `path` in reasons) resolved into `pl.b`, as `resolve_batch`.
+fn resolve_rows(env: &Env, a: &Args, pl: &mut Planner, path: []u8, text: []u8) Abort!bool {
+    let alloc = pl.why.alloc
     defer var why = List(u8).init(alloc)
     defer var decl = List(u8).init(alloc)
     defer var dest = List(u8).init(alloc)
+    // Every new destination first: the package's one analysis then has them all, instead of one more analysis
+    // (of the new file alone) per destination.
+    var rows = text
+    while rows.len > 0 {
+        let nl = mem.index_of(u8, rows, b'\n') ?? rows.len
+        let row = trimmed(rows.slice(0, nl) ?? "")
+        rows = rows.slice(nl +% 1, rows.len) ?? ""
+        if row.len == 0 or byte(row, 0) == b'#' { continue }
+        let gap = mem.index_of(u8, row, b'\t') ?? mem.index_of(u8, row, b' ') ?? continue
+        create_dest(env, pl, trimmed(row.slice(gap, row.len) ?? ""))?
+    }
     var line_no: u32 = 0
     var bad = false
-    var rest = text.as_slice()
+    var rest = text
     while rest.len > 0 {
         let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
         let row = trimmed(rest.slice(0, nl) ?? "")
@@ -1520,6 +1537,29 @@ fn resolve_batch(env: &Env, a: &Args, pl: &mut Planner, path: []u8) Abort!bool {
     Ok(not bad)
 }
 
+/// `--split FILE`'s proposal (`lsp.movesplit`) into `out`; false, the reason in `pl.why`, when FILE is not a module
+/// file or has nothing to split.
+fn propose_split(env: &Env, a: &Args, pl: &mut Planner, file: []u8, out: &mut List(u8)) Abort!bool {
+    defer var text = List(u8).init(pl.why.alloc)
+    if not read_or_say(env, file, &mut text, &mut pl.why)? { return Ok(false) }
+    if not focus(env, a, pl, file)? {
+        add(&mut pl.why, "`")?
+        add(&mut pl.why, file)?
+        add(&mut pl.why, "` is not a module file")?
+        return Ok(false)
+    }
+    if movesplit.propose(env, &pl.ld.an, file, text.as_slice(), out)? == 0 {
+        add(&mut pl.why, "`")?
+        add(&mut pl.why, file)?
+        add(
+            &mut pl.why,
+            "` has no group to split off: no section comments (`// -- NAME --`) and no type with enough code that uses it",
+        )?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
 /// A refused move: its reason in `pl.why`, the files it created removed, nothing else written.
 fn refuse(env: &Env, pl: &mut Planner, stderr: &mut List(u8)) Abort!u8 {
     remove_created(env, pl.created.as_slice())
@@ -1557,7 +1597,18 @@ fn move_planned(
     defer var pl = Planner.init(alloc)
     pl.p.noun = "move"
     pl.b.keep_fwd = a.keep_forwarders
-    var ok = if a.map != NONE {
+    var ok = if a.split {
+        let file = *(argv.get(a.map as usize) ?? return Ok(2))
+        defer var proposal = List(u8).init(alloc)
+        if not propose_split(env, a, &mut pl, file, &mut proposal)? {
+            return refuse(env, &mut pl, stderr)
+        }
+        if not a.apply {
+            add(stdout, proposal.as_slice())?
+            return Ok(0)
+        }
+        resolve_rows(env, a, &mut pl, file, proposal.as_slice())?
+    } else if a.map != NONE {
         resolve_batch(env, a, &mut pl, *(argv.get(a.map as usize) ?? return Ok(2)))?
     } else {
         let source = *(argv.get(*(a.pos.get(0) ?? return Ok(2)) as usize) ?? return Ok(2))

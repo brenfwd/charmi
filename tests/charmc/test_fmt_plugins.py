@@ -270,7 +270,7 @@ class ManifestTests(Tmp):
 
     def test_rule_levels_are_overridden(self) -> None:
         pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n'
-                           '[fmt.rules]\nno-page-alloc = "allow"\nunwrap = "forbid"\nprintln-method = "lint"\n')
+                           '[lints]\nno-page-alloc = "allow"\nunwrap = "forbid"\nprintln-method = "lint"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertNotIn("no-page-alloc", r.stderr)
@@ -286,31 +286,31 @@ class ManifestTests(Tmp):
                       "  help: add `other` to `[dependencies]`\n", r.stderr)
 
     def test_unknown_rule_level(self) -> None:
-        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nnope = "lint"\nunwrap = "loud"\n')
+        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[lints]\nnope = "lint"\nunwrap = "loud"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
-        self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `nope`, which no built-in rule or fmt plugin defines\n"
+        self.assertEqual(r.stderr, "charmi.toml:8: error: `[lints]` names `nope`, which no built-in rule or fmt plugin defines\n"
                                    "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
                                    "  help: `charmi fmt --list` lists the built-in rules too\n"
-                                   "charmi.toml:9: error: `fmt.rules.unwrap` is \"loud\"\n"
+                                   "charmi.toml:9: error: `lints.unwrap` is \"loud\"\n"
                                    "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") "
                                    "or \"fix\" (`charmi fmt` applies its fix)\n")
 
     def test_every_unknown_name_is_reported_with_the_known_ones(self) -> None:
-        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nunwrapp = "lint"\nnope = "loud"\nother = "lint"\n')
+        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[lints]\nunwrapp = "lint"\nnope = "loud"\nother = "lint"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         known = ("  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
                  "  help: `charmi fmt --list` lists the built-in rules too\n")
-        self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `unwrapp`, which no built-in rule or fmt plugin defines\n"
+        self.assertEqual(r.stderr, "charmi.toml:8: error: `[lints]` names `unwrapp`, which no built-in rule or fmt plugin defines\n"
                          "  help: did you mean `unwrap`?\n" + known +
-                         "charmi.toml:9: error: `fmt.rules.nope` is \"loud\"\n"
+                         "charmi.toml:9: error: `lints.nope` is \"loud\"\n"
                          "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") "
                                    "or \"fix\" (`charmi fmt` applies its fix)\n"
-                         "charmi.toml:10: error: `[fmt.rules]` names `other`, which no built-in rule or fmt plugin defines\n" + known)
+                         "charmi.toml:10: error: `[lints]` names `other`, which no built-in rule or fmt plugin defines\n" + known)
 
     def test_a_misspelt_allow_is_a_warning(self) -> None:
-        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nno-page-alloc = "allow"\n'
+        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[lints]\nno-page-alloc = "allow"\n'
                            'println-method = "allow"\n')
         self.write("pkg/src/main.charmi", "fn main() void {}\n\nfn f(x: ?i32) i32 {\n    x.unwrap()  // fmt-allow: unwrapp\n}\n")
         r = run(["--check", "src"], pkg)
@@ -322,7 +322,7 @@ class ManifestTests(Tmp):
     def test_allowed_code_rules_build_nothing(self) -> None:
         # Gap 4: with every rule with code `allow`ed, the program is not built (this one would not compile).
         self.write("pkg/charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["r.charmi"]\n\n'
-                   '[fmt.rules]\nbad = "allow"\n')
+                   '[lints]\nbad = "allow"\n')
         self.write("pkg/r.charmi", plugin('Rule { name: "bad", on: .Call("f"), where: fn (n) { n.nope }, '
                                           'action: .Lint, message: "m" }'))
         self.write("pkg/src/main.charmi", "fn f() void {}\n\nfn main() void {\n    f()\n}\n")
@@ -630,19 +630,23 @@ class ReviewTwoTests(Tmp):
         for bad, msg in [('plugins = "r.charmi"', "`fmt.plugins` must be a list of strings"),
                          ('plugins = ["r.charmi", 3]', "`fmt.plugins` must be a list of strings"),
                          ('export = "r.charmi"', "`fmt.export` must be a list of strings"),
-                         ('rules = 3', "`fmt.rules` must be a table")]:
+                         ('rules = 3', "`fmt.rules` is not known")]:
             self.write("charmi.toml", '[package]\nname = "p"\n\n[fmt]\n' + bad + "\n")
             r = run(["--check"], self.dir)
             self.assertEqual(r.returncode, 2, bad)
             self.assertIn("charmi.toml:5: error: " + msg + "\n", r.stderr)
-            self.assertNotIn("is not known", r.stderr)
+            if "rules" not in bad:
+                self.assertNotIn("is not known", r.stderr)
+        self.write("charmi.toml", 'lints = 3\n\n[package]\nname = "p"\n')
+        r = run(["--check"], self.dir)
+        self.assertIn("charmi.toml:1: error: `lints` must be a table", r.stderr)
         self.write("charmi.toml", 'fmt = 3\n\n[package]\nname = "p"\n')
         r = run(["--check"], self.dir)
         self.assertIn("charmi.toml:1: error: `fmt` must be a table", r.stderr)
 
     def test_warn_and_deny_are_levels(self) -> None:
         self.write("r.charmi", plugin(UNWRAP))
-        self.write("charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["r.charmi"]\n\n[fmt.rules]\nunwrap = "deny"\n')
+        self.write("charmi.toml", '[package]\nname = "p"\n\n[fmt]\nplugins = ["r.charmi"]\n\n[lints]\nunwrap = "deny"\n')
         self.write("src/main.charmi", "fn main() void {}\n\nfn f(x: ?i32) i32 {\n    x.unwrap()\n}\n")
         r = run(["--check", "src"], self.dir)
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -719,7 +723,7 @@ class SemaTests(Tmp):
         self.assertIn("fmt plugin rule `no-go`", r.stderr)
 
     def test_levels_and_allow_comments_apply(self) -> None:
-        pkg = self.package('\n[fmt.rules]\nno-go = "allow"\n')
+        pkg = self.package('\n[lints]\nno-go = "allow"\n')
         self.write("pkg/src/main.charmi", MAIN.replace("let b = t.v.is_some()", "let b = t.v.is_some()  // fmt-allow: opt-unwrap"))
         r = check(["src/main.charmi"], pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -760,7 +764,7 @@ class EditorParityTests(Tmp):
     def test_the_server_reports_the_findings_charmc_fmt_prints(self) -> None:
         sys.path.insert(0, os.path.join(ROOT, "tests", "lsp"))
         from lsp_client import LspClient  # noqa: E402
-        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nunwrap = "deny"\n')
+        pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[lints]\nunwrap = "deny"\n')
         r = run(["--check"], pkg)
         printed = [ln.split(": ", 2)[:2] for ln in r.stderr.splitlines() if ln.startswith("src/main.charmi:")]
         self.assertEqual(len(printed), 3, r.stderr)
