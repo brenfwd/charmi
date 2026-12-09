@@ -60,6 +60,17 @@ const N: u32 = if LIMIT > 3 { @compile_error("the table is too large") } else { 
 pub fn main() void { let _ = N }
 """
 
+# `table` calls `helper` before it exists: the instance's N0001 must not leave a cached value of `T` that the fixed
+# program (the same `table`, a new `helper`, which no record can name) would replay.
+BROKEN_PROGRAM = """fn table(comptime k: u32) u32 { k +% helper(k) }
+
+const T: u32 = table(3)
+
+HELPER
+pub fn main() void { let _ = T }
+"""
+
+
 
 class ComptimeResultCacheTest(CharmiTest):
     def write(self, text: str, data: str = "abc") -> str:
@@ -133,6 +144,13 @@ class ComptimeResultCacheTest(CharmiTest):
         self.assertGreaterEqual(warm["ct_hits"], 1, warm)
         self.maxDiff = None
         self.assertEqual(warm_out, cold_out)
+
+    def test_value_checked_with_errors_is_not_stored(self) -> None:
+        src = self.write(BROKEN_PROGRAM.replace("HELPER", ""))
+        self.check(src, ok=False)
+        self.write(BROKEN_PROGRAM.replace("HELPER", "fn helper(k: u32) u32 { k *% 10 }\n"))
+        fixed, out = self.check(src)
+        self.assertEqual(fixed["ct_evals"], 1, (fixed, out))  # `T` (std constants hit)
 
     def warm_std(self) -> None:
         """Stores the standard library's constants, so the next check's `ct_evals` counts the program's only."""
