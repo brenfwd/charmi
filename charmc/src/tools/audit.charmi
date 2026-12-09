@@ -415,6 +415,7 @@ pub fn target_options(args: &AuditArgs, scope: testrun.TargetScope) options.Opti
     opts
 }
 
+const UNSAFE_LEN: u32 = 6
 const FRONT: [_][]u8 = ["project", "parse", "resolve", "sema"]
 
 /// Audits target `t` (entry file `path`) into `rep`: 0, or the exit
@@ -436,6 +437,63 @@ pub fn audit_target(
     opts.entry_main = t.entry_main
     opts.front_only = true
     audit_in(env, args, t, path, is_std, ds, rep, &opts)
+}
+
+/// The `[audit] allow_unsafe` entries of the root manifest of `sp`, else `DEFAULT_ALLOW`, into `entries`;
+/// `with_std`: std is listed whatever the manifest says (the always-on `deny_unsafe` policy).
+pub fn allow_entries(
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    with_std: bool,
+    entries: &mut List(Text),
+) Abort!void {
+    var custom = false
+    if sp.the_manifest() is Some(m) and m.has_audit_allow {
+        custom = true
+        for e in m.audit_allow.as_slice() { entries.push(e)? }
+    }
+    if not custom or with_std {
+        for e in &DEFAULT_ALLOW {
+            let x = ds.text(e)?
+            entries.push(x)?
+        }
+    }
+    Ok()
+}
+
+/// `[audit] deny_unsafe = true`: every `unsafe` of the program `res` (sema done) outside `allow_unsafe` and std is
+/// an F0002 error at its keyword, on every check, build and test.  The same detection as `charmc audit`.
+pub fn enforce_deny_unsafe(res: &driver.Result, ds: &mut Diagnostics) Abort!void {
+    let sp = search_of(res)?
+    let denied = match sp.the_manifest() { Some(m) => m.deny_unsafe, None => false }
+    let typed = match &res.sema { Some(p) => p.hprog.is_some(), None => false }
+    if not denied or not typed { return Ok() }
+    errdefer var col = Collector.init(ds, false, false)?
+    collect(&mut col, res, ds, &[])?
+    errdefer var entries = List(Text).init(ds.alloc())
+    allow_entries(ds, sp, true, &mut entries)?
+    apply_policy(&mut col.report, ds, entries.as_slice(), true, false, false)?
+    entries.deinit()
+    let report = col.into_report()
+    defer report.deinit()
+    for v in report.violations.as_slice() {
+        let site = report.sites.get(v.site as usize) ?? continue
+        let at = Span {
+            file: site.keyword_file,
+            start: site.keyword_start,
+            end: site.keyword_start +% UNSAFE_LEN,
+            expansion: NONE,
+        }
+        let id = ds.open_error(
+            "F0002",
+            v.message,
+            Some(at),
+            ds.text("`unsafe` is denied in this package")?,
+        )?
+        ds.set_help(id, ds.text("move it into a dependency listed in `[audit] allow_unsafe`, or list this module there; `[audit] deny_unsafe = false` turns the check off")?)
+        ds.close(id)?
+    }
+    Ok()
 }
 
 fn audit_in(
@@ -474,17 +532,7 @@ fn audit_in(
     errdefer var col = Collector.init(ds, args.no_tests, is_std)?
     collect(&mut col, &res, ds, &args.link_args)?
     errdefer var entries = List(Text).init(ds.alloc())
-    var custom = false
-    if search_of(&res)?.the_manifest() is Some(m) and m.has_audit_allow {
-        custom = true
-        for e in m.audit_allow.as_slice() { entries.push(e)? }
-    }
-    if not custom {
-        for e in &DEFAULT_ALLOW {
-            let x = ds.text(e)?
-            entries.push(x)?
-        }
-    }
+    allow_entries(ds, search_of(&res)?, false, &mut entries)?
     col.report.listed_std = args.include_std or is_std
     let require = args.require_safety or is_std
     apply_policy(

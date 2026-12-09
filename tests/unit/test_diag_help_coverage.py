@@ -36,7 +36,6 @@ CALL = re.compile(r"\b(error|err|warning|warn|fail|report|diag)\w*\(", re.IGNORE
 # Codes whose diagnostics need no help line, with the reason.
 ALLOWED = {
     "K0107": "a feature notice whose message is the whole story (`--explain` covers it)",
-    "F0002": "a `charmi audit` violation line, not a diagnostic: the line names the `[audit] allow_unsafe` setting to edit",
     "F0003": "a `charmi audit` violation line, not a diagnostic: the line names the missing `// SAFETY:` comment to add",
 }
 
