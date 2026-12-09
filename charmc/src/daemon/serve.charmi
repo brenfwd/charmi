@@ -43,9 +43,14 @@ const DEFAULT_BUDGET_MIB: u64 = 4096
 const SHED_PERCENT: u64 = 70
 /// Connections accepted in a row before a queued job runs: a stream of new clients cannot starve the queue.
 const ACCEPT_BURST: u32 = 16
-/// Jobs that run at once.  One until the module store is shared between threads (the shared-store step); the scheduler already
-/// admits by slots.
-const SLOTS: usize = 1
+/// Jobs that may run at once: one `charmi code` query in process, the rest builds and test runs in child processes,
+/// which the memory budget admits (`RUN_ESTIMATE_MIB` each).
+const SLOTS: usize = 64
+/// The memory a `charmc build|check|test|run` child is assumed to need at its peak, MiB, until measured peaks
+/// replace the guess (the shared-store step).
+const RUN_ESTIMATE_MIB: u64 = 2048
+/// Without a pollable exit descriptor (macOS), running children are checked this often, milliseconds.
+const REAP_POLL_MS: i32 = 200
 /// Directories never walked for the fingerprint: VCS metadata and build output.
 const SKIP_DIRS: [_][]u8 = ["build", "target", "node_modules", "third_party", "scratch"]
 
@@ -74,13 +79,36 @@ const Conn = struct {
     pub id: usize,
     pub stream: UnixStream,
     pub body: List(u8),
+    /// A `Kind.Run` client's stdin, stdout and stderr (-1 when none were passed, or once a child holds them).
+    pub fds: [3]i32,
+    /// The single-flight key of a `Kind.Run` job (0 for queries).
+    pub key: u64,
 
     pub const DISPOSABLE = true
 
     pub fn deinit(self: Self) void {
-        let Conn { id, stream, body } = self
+        let Conn { id, stream, body, fds, key } = self
         stream.close()
         body.deinit()
+        for fd in fds { sys.close_fd(fd) }
+    }
+}
+
+/// A `Kind.Run` job running in a child process.
+const Running = struct {
+    pub conn: Conn,
+    pub pid: i32,
+    /// Readable when the child exits (`sys.exit_fd`), or -1.
+    pub exit_fd: i32,
+    /// Killed because its client went away: its connection is no longer watched.
+    pub killed: bool,
+
+    pub const DISPOSABLE = true
+
+    pub fn deinit(self: Self) void {
+        let Running { conn, pid, exit_fd, killed } = self
+        conn.deinit()
+        sys.close_fd(exit_fd)
     }
 }
 
@@ -89,6 +117,11 @@ const State = struct {
     pub alloc: mem.Allocator,
     pub workspaces: List(Workspace),
     pub conns: List(Conn),
+    pub runs: List(Running),
+    /// This compiler's path, NUL-terminated: what a `Kind.Run` child executes.
+    pub exe: List(u8),
+    pub started_runs: u64,
+    pub cancelled_runs: u64,
     pub queue: Queue,
     pub next_conn: usize,
     /// A logical clock: one tick per job (for the LRU).
@@ -106,6 +139,10 @@ const State = struct {
             alloc: _,
             workspaces,
             conns,
+            runs,
+            exe,
+            started_runs: _,
+            cancelled_runs: _,
             queue,
             next_conn: _,
             tick: _,
@@ -119,6 +156,8 @@ const State = struct {
         } = self
         workspaces.deinit()
         conns.deinit()
+        runs.deinit()
+        exe.deinit()
         queue.deinit()
     }
 }
@@ -392,6 +431,9 @@ fn status_text(env: &Env, st: &State, out: &mut List(u8)) Abort!void {
     put_line(out, "served: ", st.served)?
     put_line(out, "dropped (client gone): ", st.dropped)?
     put_line(out, "queued: ", st.queue.jobs.len() as u64)?
+    put_line(out, "builds running: ", st.runs.len() as u64)?
+    put_line(out, "builds started: ", st.started_runs)?
+    put_line(out, "builds cancelled (client gone): ", st.cancelled_runs)?
     put_line(out, "fresh states: ", st.fresh_states)?
     put_line(out, "files stat-ed: ", st.stats_walked)?
     put_line(out, "rss MiB: ", rss_bytes(env) / (1024 * 1024))?
@@ -439,7 +481,7 @@ fn receive(alloc: mem.Allocator, c: &mut Conn) Abort!bool {
 /// queue.
 fn enqueue(st: &mut State, c: Conn, class: sched.Class) Abort!void {
     st.next_conn +%= 1
-    if st.queue.push(c.id, class, c.id as u64) is Err(e) {
+    if st.queue.push_keyed(c.id, class, c.id as u64, c.key) is Err(e) {
         c.deinit()
         return Err(e)
     }
@@ -463,7 +505,13 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
         s.close()
         return Ok()
     }
-    var c = Conn { id: st.next_conn, stream: s, body: List(u8).init(st.alloc) }
+    var c = Conn {
+        id: st.next_conn,
+        stream: s,
+        body: List(u8).init(st.alloc),
+        fds: [-1i32, -1i32, -1i32],
+        key: 0,
+    }
     match receive(st.alloc, &mut c) {
         Ok(true) => {},
         Ok(false) => {
@@ -475,6 +523,12 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
             return Err(e)
         },
     }
+    dispatch(env, st, c)
+}
+
+/// Answers status and stop at once and queues a query or a run (`c` holds a well-formed request).
+fn dispatch(env: &Env, st: &mut State, conn: Conn) Abort!void {
+    var c = conn
     // Decoded again here, not returned by `receive`: a request borrowing `c` would block replying on `c.stream`.
     var req = match proto.decode_request(st.alloc, c.body.as_slice()) {
         Ok(Some(r)) => r,
@@ -502,15 +556,30 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
             req.deinit()
             return enqueue(st, c, class)
         },
+        Kind.Run => {
+            // The client's stdio follows the frame; without it nothing runs (the client falls back to one-shot).
+            if sys.recv_fds(c.stream.raw_fd()) is Some(fds) {
+                c.fds = fds
+                c.key = run_key(&req)
+                req.deinit()
+                return enqueue(st, c, sched.Class.Batch)
+            }
+        },
     }
     req.deinit()
     c.deinit()
     Ok()
 }
 
-/// Starts the next job the scheduler picks; false when none is queued.
+/// Starts the next job the scheduler picks; false when none can start.  A build waits while the memory its running
+/// siblings hold leaves no room for another (one always runs), and while an identical one runs (single-flight: it
+/// then starts warm, on the build cache the first one filled).
 fn run_next(env: &Env, st: &mut State) Abort!bool {
-    let job = st.queue.start_next()? ?? return Ok(false)
+    let est = RUN_ESTIMATE_MIB *% 1024 *% 1024
+    st.queue.batch_ok = st.runs.len() == 0 or (st.runs.len() as u64 +% 1) *% est <= st.budget
+    defer var busy = List(u64).init(st.alloc)
+    for r in st.runs.as_slice() { busy.push(r.conn.key)? }
+    let job = st.queue.start_next_except(busy.as_slice())? ?? return Ok(false)
     var at: ?usize = None
     let all = st.conns.as_slice()
     for i in 0..all.len {
@@ -521,6 +590,10 @@ fn run_next(env: &Env, st: &mut State) Abort!bool {
         return Ok(true)
     }
     var c = st.conns.remove(i) ?? return Err(Abort.Internal)
+    if c.key != 0 {
+        start_run(env, st, c)?
+        return Ok(true)
+    }
     let r = serve_conn(env, st, &mut c)
     st.queue.finish()
     c.deinit()
@@ -545,6 +618,189 @@ fn serve_conn(env: &Env, st: &mut State, c: &mut Conn) Abort!void {
     reply(&mut c.stream, status, out.as_slice(), err.as_slice())?
     st.served +%= 1
     enforce_memory(env, st)
+}
+
+// ---------------------------------------------------------------------------
+// Builds and test runs: `Kind.Run` jobs in child processes.
+
+/// The single-flight key of a run: its directory, command line and environment (never 0).
+fn run_key(req: &Request) u64 {
+    var h = mix_bytes(0xcbf29ce484222325, req.cwd)
+    for a in req.argv.as_slice() {
+        h = mix_bytes(mix(h, a.len as u64), a)
+    }
+    h = mix_bytes(h, req.stdin)
+    if h == 0 { 1 } else { h }
+}
+
+/// NUL-terminated strings and the array of their addresses (ending in 0) that `execve` takes.
+const CStrings = struct {
+    pub text: List(u8),
+    pub ends: List(usize),
+    pub ptrs: List(u64),
+
+    pub const DISPOSABLE = true
+
+    fn init(alloc: mem.Allocator) CStrings {
+        CStrings {
+            text: List(u8).init(alloc),
+            ends: List(usize).init(alloc),
+            ptrs: List(u64).init(alloc)
+        }
+    }
+
+    fn push(self: &mut Self, s: []u8) Abort!void {
+        self.text.extend_from_slice(s)?
+        self.text.push(0)?
+        self.ends.push(self.text.len())?
+        Ok()
+    }
+
+    /// The address array; valid while `text` is not changed.
+    fn seal(self: &mut Self) Abort!void {
+        // SAFETY: reading a pointer's bits is defined.
+        let base = unsafe { @bit_cast(usize, self.text.as_slice().ptr) } as u64
+        var start: usize = 0
+        for end in self.ends.as_slice() {
+            self.ptrs.push(base +% start as u64)?
+            start = end
+        }
+        self.ptrs.push(0)?
+        Ok()
+    }
+
+    pub fn deinit(self: Self) void {
+        let CStrings { text, ends, ptrs } = self
+        text.deinit()
+        ends.deinit()
+        ptrs.deinit()
+    }
+}
+
+/// Starts `c`'s run in a child process on the client's stdio, in its directory, with its environment.
+fn start_run(env: &Env, st: &mut State, c: Conn) Abort!void {
+    var conn = c
+    var req = match proto.decode_request(st.alloc, conn.body.as_slice()) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            st.queue.finish()
+            conn.deinit()
+            return Ok()
+        },
+        Err(e) => {
+            st.queue.finish()
+            conn.deinit()
+            return Err(e)
+        },
+    }
+    defer var argv = CStrings.init(st.alloc)
+    defer var envp = CStrings.init(st.alloc)
+    defer var cwd = List(u8).init(st.alloc)
+    let built = build_exec(st, &req, &mut argv, &mut envp, &mut cwd)
+    req.deinit()
+    if built is Err(e) {
+        st.queue.finish()
+        conn.deinit()
+        return Err(e)
+    }
+    let pid = sys.spawn_job(
+        st.exe.as_slice(),
+        argv.ptrs.as_slice(),
+        envp.ptrs.as_slice(),
+        cwd.as_slice(),
+        conn.fds,
+    )
+    // The child holds the client's descriptors now (or nothing runs): the daemon's copies are closed.
+    for fd in conn.fds { sys.close_fd(fd) }
+    conn.fds = [-1i32, -1i32, -1i32]
+    if pid < 0 {
+        _ = reply(
+            &mut conn.stream,
+            1,
+            "",
+            "charmi: the daemon could not start the build; run it with --no-daemon\n",
+        )
+        st.queue.finish()
+        conn.deinit()
+        return Ok()
+    }
+    st.started_runs +%= 1
+    let r = Running { conn: conn, pid: pid, exit_fd: sys.exit_fd(pid), killed: false }
+    match st.runs.try_push(r) {
+        Ok(_) => Ok(),
+        Err((_, r2)) => {
+            sys.kill_group(pid)
+            _ = sys.reap(pid)
+            st.queue.finish()
+            r2.deinit()
+            Err(Abort.OutOfMemory)
+        },
+    }
+}
+
+/// The child's argv (this compiler, then the client's words), environment and directory, NUL-terminated.
+fn build_exec(
+    st: &State,
+    req: &Request,
+    argv: &mut CStrings,
+    envp: &mut CStrings,
+    cwd: &mut List(u8),
+) Abort!void {
+    argv.push(st.exe.as_slice().slice(0, st.exe.len() -% 1) ?? "")?
+    for a in req.argv.as_slice() { argv.push(a)? }
+    argv.seal()?
+    var rest = req.stdin
+    while rest.len > 0 {
+        let z = mem.index_of(u8, rest, 0) ?? rest.len
+        envp.push(rest.slice(0, z) ?? "")?
+        rest = rest.slice(z +% 1, rest.len) ?? ""
+    }
+    envp.seal()?
+    add(cwd, req.cwd)?
+    cwd.push(0)?
+    Ok()
+}
+
+/// Reaps the runs that ended (their clients get the exit status) and kills those whose client went away.
+fn check_runs(st: &mut State) Abort!void {
+    var i: usize = 0
+    while i < st.runs.len() {
+        let r = st.runs.as_mut_slice().get_mut(i) ?? break
+        match sys.reap(r.pid) {
+            Some(code) => {
+                if not r.killed { _ = reply(&mut r.conn.stream, code, "", "") }
+                if st.runs.remove(i) is Some(done) { done.deinit() }
+                st.queue.finish()
+                continue
+            },
+            None => {
+                if not r.killed and sys.client_gone(r.conn.stream.raw_fd()) {
+                    sys.kill_group(r.pid)
+                    r.killed = true
+                    st.cancelled_runs +%= 1
+                }
+            },
+        }
+        i +%= 1
+    }
+    Ok()
+}
+
+/// What `serve_loop` polls: the listener first, then each run's exit descriptor and live connection.  The poll
+/// timeout: `idle_ms` with nothing running, else for ever, or `REAP_POLL_MS` when a run has no exit descriptor.
+fn watch_set(st: &State, listener: i32, idle_ms: i32, fds: &mut List(i32)) Abort!i32 {
+    fds.push(listener)?
+    var timeout = idle_ms
+    for r in st.runs.as_slice() {
+        if r.exit_fd >= 0 {
+            fds.push(r.exit_fd)?
+            if timeout == idle_ms { timeout = -1 }
+        } else {
+            timeout = REAP_POLL_MS
+        }
+        if not r.killed { fds.push(r.conn.stream.raw_fd())? }
+    }
+    Ok(timeout)
 }
 
 /// Unlinks the socket under the start lock (Lifecycle.tla `Shutdown`), so a client starting a new daemon never
@@ -582,6 +838,44 @@ fn parse_args(argv: [][]u8) (u64, bool) {
     (mib, foreground)
 }
 
+/// The daemon's state before its first request.
+fn new_state(env: &Env, exe: List(u8), budget: u64) State {
+    State {
+        alloc: env.allocator(),
+        workspaces: List(Workspace).init(env.allocator()),
+        conns: List(Conn).init(env.allocator()),
+        runs: List(Running).init(env.allocator()),
+        exe: exe,
+        started_runs: 0,
+        cancelled_runs: 0,
+        queue: Queue.init(env.allocator(), SLOTS),
+        next_conn: 0,
+        tick: 0,
+        served: 0,
+        dropped: 0,
+        fresh_states: 0,
+        stats_walked: 0,
+        budget: budget,
+        stopping: false,
+        exe_id: dclient.build_id(env),
+    }
+}
+
+/// This compiler's path, NUL-terminated: what a build's child process executes.  None when unknown.
+fn own_exe(alloc: mem.Allocator) ?List(u8) {
+    var exe = List(u8).init(alloc)
+    if not csys.exe_path_into(&mut exe) or exe.len() == 0 {
+        exe.deinit()
+        return None
+    }
+    if mem.ends_with(exe.as_slice(), " (deleted)") { exe.truncate(exe.len() -% 10) }
+    if exe.push(0) is Err(_) {
+        exe.deinit()
+        return None
+    }
+    Some(exe)
+}
+
 /// `charmc daemon serve [--memory MIB] [--foreground]`: forks the daemon (returning 0 once it listens) unless
 /// `--foreground`, then serves until idle, stopped or replaced.
 pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
@@ -610,30 +904,20 @@ pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
         log.push(0)?
         _ = sys.redirect_output(log.as_slice())
     }
+    var exe = own_exe(env.allocator()) ?? return Ok(1)
     var l = match UnixListener.bind(env.net(), p.sock.as_slice()) {
         Ok(l) => l,
         // Taken: another daemon won (its client held the lock), or a stale file the starter did not remove.
-        Err(_) => return Ok(1),
+        Err(_) => {
+            exe.deinit()
+            return Ok(1)
+        },
     }
     _ = csys.chmod_to(p.sock.as_slice(), 0o600)
     // A cache dies first: if the cgroup must kill something, it is this.
     _ = env.fs().write_file("/proc/self/oom_score_adj", "1000")
     if ready_fd >= 0 { sys.ready(ready_fd) }
-    var st = State {
-        alloc: env.allocator(),
-        workspaces: List(Workspace).init(env.allocator()),
-        conns: List(Conn).init(env.allocator()),
-        queue: Queue.init(env.allocator(), SLOTS),
-        next_conn: 0,
-        tick: 0,
-        served: 0,
-        dropped: 0,
-        fresh_states: 0,
-        stats_walked: 0,
-        budget: budget,
-        stopping: false,
-        exe_id: dclient.build_id(env),
-    }
+    var st = new_state(env, exe, budget)
     let r = serve_loop(env, &mut st, &mut l)
     st.deinit()
     shut_down(env, &p, l)
@@ -645,19 +929,25 @@ fn serve_loop(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
     var burst: u32 = 0
     loop {
         let waiting = st.queue.jobs.len() > 0
-        let wait_ms = if waiting or st.stopping { 0 } else { IDLE_MS }
-        if burst < ACCEPT_BURST and sys.readable(l.raw_fd(), wait_ms) {
+        let idle_ms = if waiting or st.stopping { 0 } else { IDLE_MS }
+        defer var fds = List(i32).init(st.alloc)
+        let timeout = watch_set(st, l.raw_fd(), idle_ms, &mut fds)?
+        let ready = if burst < ACCEPT_BURST { sys.poll_any(fds.as_slice(), timeout) } else { 0 }
+        if ready & 1 != 0 and not st.stopping {
             accept_one(env, st, l)?
-            burst += 1
+            burst +%= 1
             continue
         }
-        // Idle past the timeout: nothing was queued and the wait for a connection ran out.
-        let idle = burst < ACCEPT_BURST and not waiting and not st.stopping
+        // Idle past the timeout: nothing queued or running, and the wait for a connection ran out.
+        let idle = ready == 0 and timeout == IDLE_MS
         burst = 0
-        let ran = run_next(env, st)?
-        // A rebuilt compiler: finish what is queued, then exit (its clients start their own daemon).
+        check_runs(st)?
+        var ran = false
+        while run_next(env, st)? { ran = true }
+        // A rebuilt compiler: finish what is queued and running, then exit (its clients start their own daemon).
         if dclient.build_id(env) != st.exe_id { st.stopping = true }
-        if not ran and (idle or st.stopping) { return Ok() }
+        let drained = st.queue.jobs.len() == 0 and st.runs.len() == 0
+        if not ran and drained and (idle or st.stopping) { return Ok() }
     }
 }
 

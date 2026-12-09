@@ -544,6 +544,9 @@ N concurrent clients (4 worktrees building + an agent querying) against N one-sh
 
 1. **Transport + scheduler + code queries**: `charmi daemon start|stop|status|serve`, socket, peer-uid, lock,
    framing, the job pool with priorities and fair share, workspace `Server`s, `charmi code` forwarding, TLA+ spec.
-2. **Build/test/check RPC**: `charmc build|test|check` forward; streamed output; parallel test execution.
+2. **Build/test/check RPC**: `charmc build|test|check|run` forward; streamed output; parallel test execution.
+   Delivered as a child process per run on the client's own descriptors (`SCM_RIGHTS`), in its own process group
+   and directory, with the client's environment: byte-identical, streamed, a terminal stays a terminal, Ctrl-C
+   kills the run.  Admission by the memory budget, single-flight by (cwd, argv, environment).
 3. **Cross-root reuse**: the versioned store and single-flight for parse/check/lower/codegen.
 4. **Swap tier.**
