@@ -1,0 +1,107 @@
+// errors: a small error reporter for `web` apps, useful on its own.
+//
+//     import errors
+//
+//     pub const App = struct {
+//         pub auth: web.Auth,
+//         pub errors: errors.Store,                 // the events: `errors.Store.open(&env, "errors.db", errors.Options {})?`
+//     }
+//
+//     const ROUTES = web.secure((
+//         ...,
+//         errors.routes(),                          // /_errors/report, /_errors/client.js, /_errors/groups (operators)
+//         web.public(web.spa_with(WEB, web.SpaOptions.default().with(errors.client()))),
+//     ))
+//
+// * Browser: the script (pkg/errors/web/client.js) captures `window.onerror` and `unhandledrejection` with the stack,
+//   the page's URL, the build (`Client.release`) and the last navigations, failed `fetch`es and `console.error`s,
+//   and posts them in batches (a beacon when the page is hidden).  `charmi.errors.capture(e)` reports one by hand.
+// * Server: the ingest route takes same-origin posts only (std.http's cross-site refusal, plus the same check here),
+//   at most `serve.BODY_MAX` bytes and `store.MAX_REPORTS` reports, within a rate limit.  No token is needed: the
+//   browser sends `Origin` with a beacon as with a fetch.  Every text is scrubbed (errors.scrub): no query string,
+//   fragment, URL credential, e-mail address or token-shaped word is stored.
+// * Grouping: one group per fingerprint of the error's kind, message (numbers removed) and top frames (origin,
+//   line, column, query and content hashes removed), so two builds, users and tabs of one bug are one group.
+// * Server failures: a 5xx the app's handlers answer is stored too, with the request's `X-Request-Id` and
+//   `X-Charmi-Session` (the browser script sets the latter on its own fetches: the id of the visit, which a
+//   session recorder can share).  The `Store` field of the state is std.http's failure hook (`HTTP_FAILURES`).
+// * Operators read the groups at /_errors/groups (`web.OPERATOR`: localhost or `Auth.operators`).
+// * Retention: `Options.retention`: days, total events, events per group.
+import serve
+import std.http
+import std.meta.text
+import store
+import web
+
+pub const Store = store.Store
+pub const StoreError = store.StoreError
+pub const Options = store.Options
+pub const Retention = store.Retention
+pub const Group = store.Group
+pub const Event = store.Event
+pub const Detail = store.Detail
+pub const Source = store.Source
+
+/// The browser script's settings: `errors.client_with(errors.Client { release: BUILD })`.
+pub const Client = struct {
+    /// The app's build, stored with each error so a group says which build broke.
+    pub release: []u8 = "",
+    /// How many navigations, failed fetches and console errors are kept to go with an error.
+    pub breadcrumbs: u32 = 30,
+    /// The most errors one page load sends, so an error in a loop cannot flood the server.
+    pub per_page: u32 = 20,
+}
+
+/// The `<script>` the page gets, with the defaults of `Client` (`SpaOptions.with(errors.client())`).
+pub fn client() web.Snippet { client_with(Client {}) }
+
+/// `client`, with settings: `errors.client_with(errors.Client { release: BUILD })`.
+pub fn client_with(comptime c: Client) web.Snippet {
+    comptime if has_markup(c.release) {
+        comptime @compile_error_at(
+            @caller_span(),
+            "errors: `Client.release` is put in an HTML attribute and may not contain `\"`, `<`, `>` or `&`",
+            "use the build's id or version",
+        )
+    }
+    web.Snippet {
+        head: text.fmt(
+            "<script src=\"{}\" data-release=\"{}\" data-crumbs=\"{}\" data-max-page=\"{}\"></script>\n",
+            (serve.SCRIPT_PATH, c.release, c.breadcrumbs, c.per_page),
+        )
+    }
+}
+
+fn has_markup(comptime s: []u8) bool {
+    comptime for c in s {
+        if c == b'"' or c == b'<' or c == b'>' or c == b'&' { return true }
+    }
+    false
+}
+
+// The pages need an operator; the script and the ingest route need no one.
+const Groups = web.Needing(web.Need, web.OPERATOR, serve.GroupsPage)
+const OneGroup = web.Needing(web.Need, web.OPERATOR, serve.GroupPage)
+
+/// The routes, for the app's route tuple: `GET /_errors/client.js` and `POST /_errors/report` (public, whatever
+/// `web.secure` says), `GET /_errors/groups` and `GET /_errors/groups/{id}` (operators).
+pub fn routes() (
+    http.server.Route(serve.Script),
+    http.server.Route(serve.Ingest),
+    http.server.Route(Groups),
+    http.server.Route(OneGroup),
+) {
+    (
+        http.server.route(serve.Script, "GET", serve.SCRIPT_PATH, serve.Script.make()),
+        http.server
+            .route(serve.Ingest, "POST", serve.REPORT_PATH, serve.Ingest.make())
+            .max_body(serve.BODY_MAX),
+        http.server.route(Groups, "GET", serve.GROUPS_PATH, Groups.make()),
+        http.server.route(
+            OneGroup,
+            "GET",
+            text.concat(serve.GROUPS_PATH, "/{id}"),
+            OneGroup.make(),
+        ),
+    )
+}

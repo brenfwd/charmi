@@ -1,0 +1,544 @@
+// errors.store: events and their groups in SQLite (std.db.orm), the ingest rules and the retention.
+//
+//     defer let errors = errors.Store.open(&env, "errors.db", errors.Options {})?     // its own file by default
+//
+// One group per fingerprint (errors.fingerprint): its first message, how often and when it was seen, and the
+// build that last hit it.  One row per event, newest `per_group` of each group kept, and none older than
+// `Retention.days`.  Every text is scrubbed (errors.scrub) and clipped before it is stored.
+import fingerprint
+import scrub
+import std.collections.List
+import std.db.orm
+import std.db.sqlite
+import std.env.Env
+import std.http
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.FormatError
+import std.str.String
+import std.str.fmt
+import std.sync.Mutex
+import std.testing
+import std.time
+import wire
+
+/// The most reports a batch holds; a bigger batch is 400.
+pub const MAX_REPORTS: usize = 25
+
+/// The most bytes kept of each text of an event (a longer one is cut at a character).
+pub const MESSAGE_MAX: usize = 1024
+pub const STACK_MAX: usize = 8192
+pub const URL_MAX: usize = 2048
+pub const AGENT_MAX: usize = 512
+pub const ID_MAX: usize = 128
+
+/// The most crumbs kept of an event, and the most bytes of each.
+pub const CRUMBS_MAX: usize = 50
+pub const CRUMB_MAX: usize = 256
+const CRUMB_KIND_MAX: usize = 32
+
+/// A prune runs after this many stored events.
+const PRUNE_EVERY: u32 = 256
+
+const SECS_PER_DAY: i64 = 86400
+
+/// How long and how much is kept.
+pub const Retention = struct {
+    /// Events and groups last seen longer ago than this are deleted.
+    pub days: u32 = 30,
+    /// The newest this many events are kept, whatever their age.
+    pub max_events: u32 = 100000,
+    /// The newest this many events of one group are kept (a bug hit a million times keeps its latest).
+    pub per_group: u32 = 50,
+}
+
+/// What a store does, besides keeping events: `Store.open(&env, path, errors.Options { .. })`.
+pub const Options = struct {
+    pub retention: Retention = Retention {},
+    /// Reports accepted per second, all pages together, and how many at once after a quiet time.
+    pub reports_per_sec: u64 = 20,
+    pub burst: u64 = 100,
+}
+
+/// A group of events with one fingerprint.
+pub const Group = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique pub fingerprint: String,
+    /// `browser` or `server`.
+    pub kind: String,
+    pub message: String,
+    pub first_seen: i64,
+    @orm.index pub last_seen: i64,
+    pub occurrences: i64,
+    /// The build of the latest event.
+    pub release: String,
+    /// The page or route of the latest event.
+    pub url: String,
+}
+
+/// One occurrence.
+pub const Event = struct {
+    @orm.primary_key pub id: i64,
+    @orm.index @orm.references(table = "error_groups", on_delete = "CASCADE") pub group_id: i64,
+    @orm.index pub at: i64,
+    pub message: String,
+    pub stack: String,
+    pub url: String,
+    pub user_agent: String,
+    pub release: String,
+    /// The request that failed (a server event), or the request the page made when the error happened.
+    pub request_id: ?String,
+    /// The visit's id (`X-Charmi-Session`, or the batch's `session`): what links an event to a session recorder.
+    pub session: ?String,
+    /// `time kind message` lines, oldest first.
+    pub crumbs: String,
+}
+
+/// The tables.
+pub const Schema = struct {
+    pub error_groups: Group,
+    pub error_events: Event,
+}
+
+pub const Db = orm.Database(Schema, sqlite.Driver)
+
+/// Where a report came from: borrowed from the request.
+pub const Source = struct {
+    pub user_agent: []u8 = "",
+    pub request_id: ?[]u8 = None,
+    pub session: ?[]u8 = None,
+}
+
+/// Why a store call failed.
+pub const StoreError = enum { Db, Alloc, RateLimited }
+
+/// A group's events, newest first, with the group.
+pub const Detail = struct {
+    pub group: Group,
+    pub events: orm.Rows(Event),
+}
+
+fn db_failed(_: orm.DbError) StoreError { StoreError.Db }
+fn no_memory(_: AllocError) StoreError { StoreError.Alloc }
+fn format_failed(_: FormatError) StoreError { StoreError.Alloc }
+
+/// The error store of an app: a field of its server state (any name), `Store.open`.  It is also the failure
+/// reporter std.http calls after a handler ends in 5xx (`HTTP_FAILURES`).
+pub const Store = linear struct {
+    /// std.http reports every 5xx to `failed`.
+    pub const HTTP_FAILURES: bool = true
+
+    db: Db,
+    alloc: Allocator,
+    clock: &time.Clock,
+    limit: Mutex(time.TokenBucket),
+    // Events stored since the last prune, and in all (the generated request ids).
+    counts: Mutex(Counts),
+    options: Options,
+
+    /// Opens (and creates) the database at `path`.
+    pub fn open(env: &Env, path: []u8, options: Options) StoreError!Store {
+        Store.open_with(env, path, options, env.clock())
+    }
+
+    /// As `open`, timed by `clock` (a test's `time.manual_clock()`).
+    pub fn open_with(env: &Env, path: []u8, options: Options, clock: &time.Clock) StoreError!Store {
+        errdefer var db = Db.open(env.allocator(), path).map_err(db_failed)?
+        db
+            .exec_sql(
+                "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000",
+            )
+            .map_err(db_failed)?
+        db.create_tables().map_err(db_failed)?
+        let store = Store {
+            db: db,
+            alloc: env.allocator(),
+            clock: clock,
+            limit: Mutex(time.TokenBucket).init(
+                time.TokenBucket.init(clock, options.reports_per_sec, options.burst),
+            ),
+            counts: Mutex(Counts).init(Counts { since_prune: 0, total: 0 }),
+            options: options
+        }
+        match store.prune() {
+            Ok(_) => Ok(store),
+            Err(e) => {
+                store.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Now, in seconds since the epoch, by the store's clock.
+    pub fn now(self: &Self) i64 { self.clock.wall().unix_secs() }
+
+    /// Takes `n` reports from the rate limit; false when the budget is spent.
+    pub fn allow(self: &Self, n: usize) bool {
+        defer var g = self.limit.lock()
+        g.get_mut().try_take_n(self.clock, n as u64)
+    }
+
+    /// Stores every report of `batch` as an event of its group; returns how many.
+    pub fn ingest(self: &Self, batch: &wire.Batch, source: &Source) StoreError!usize {
+        var n: usize = 0
+        for r in batch.reports.as_slice() {
+            let release = match &batch.release {
+                Some(s) => s.as_bytes(),
+                None => "",
+            }
+            let session = match &batch.session {
+                Some(s) => Some(s.as_bytes()),
+                None => source.session,
+            }
+            let from = Source {
+                user_agent: source.user_agent,
+                request_id: source.request_id,
+                session: session
+            }
+            _ = self.record(r, release, &from)?
+            n += 1
+        }
+        Ok(n)
+    }
+
+    /// Stores one report; returns its group's id.
+    pub fn record(self: &Self, r: &wire.Report, release: []u8, source: &Source) StoreError!i64 {
+        let alloc = self.alloc
+        var message = List(u8).init(alloc)
+        defer message.deinit()
+        var stack = List(u8).init(alloc)
+        defer stack.deinit()
+        var url = List(u8).init(alloc)
+        defer url.deinit()
+        var crumbs = List(u8).init(alloc)
+        defer crumbs.deinit()
+        scrub.text(clip(r.message.as_bytes(), MESSAGE_MAX), &mut message).map_err(no_memory)?
+        if &r.stack is Some(s) {
+            scrub.stack(clip(s.as_bytes(), STACK_MAX), &mut stack).map_err(no_memory)?
+        }
+        if &r.url is Some(u) {
+            scrub.url(clip(u.as_bytes(), URL_MAX), &mut url).map_err(no_memory)?
+        }
+        if &r.crumbs is Some(list) { self.write_crumbs(list.as_slice(), &mut crumbs)? }
+        self.store(
+            r.kind.as_bytes(),
+            "browser",
+            message.as_slice(),
+            stack.as_slice(),
+            url.as_slice(),
+            crumbs.as_slice(),
+            release,
+            source,
+        )
+    }
+
+    /// Stores a server failure: `GET /items/{id} -> 500`, grouped by method, route and status.  `failed` calls it
+    /// for every 5xx; an app calls it for an error it handled (`store.record_server(req, "GET", "/x", 500)`).
+    pub fn record_server(
+        self: &Self,
+        req: &http.Request,
+        method: []u8,
+        pattern: []u8,
+        status: u16,
+    ) StoreError!void {
+        let alloc = self.alloc
+        var message = List(u8).init(alloc)
+        defer message.deinit()
+        message.extend_from_slice(method).map_err(no_memory)?
+        message.push(b' ').map_err(no_memory)?
+        message.extend_from_slice(pattern).map_err(no_memory)?
+        defer let code = fmt(" -> {}", status).to_string(alloc).map_err(format_failed)?
+        message.extend_from_slice(code.as_bytes()).map_err(no_memory)?
+        var path = List(u8).init(alloc)
+        defer path.deinit()
+        scrub.url(clip(req.path, URL_MAX), &mut path).map_err(no_memory)?
+        let agent = req.header("user-agent") ?? ""
+        let given = req.header(REQUEST_ID_HEADER)
+        defer let made = self.next_request_id(alloc)?
+        let request_id = match given {
+            Some(g) => clip(g, ID_MAX),
+            None => made.as_bytes(),
+        }
+        let source = Source {
+            user_agent: clip(agent, AGENT_MAX),
+            request_id: Some(request_id),
+            session: match req.header(SESSION_HEADER) {
+                Some(s) => Some(clip(s, ID_MAX)),
+                None => None,
+            }
+        }
+        _ = self.store(
+            "server",
+            "server",
+            message.as_slice(),
+            "",
+            path.as_slice(),
+            "",
+            "",
+            &source,
+        )?
+        Ok()
+    }
+
+    /// std.http's hook for a request that ended in 5xx.  The reply is already decided: a store that cannot
+    /// write loses the event, never the request.
+    pub fn failed(self: &Self, req: &http.Request, method: []u8, pattern: []u8, status: u16) void {
+        _ = self.record_server(req, method, pattern, status).is_ok()
+    }
+
+    /// Deletes what the retention no longer keeps; returns how many events went.
+    pub fn prune(self: &Self) StoreError!u64 {
+        let r = self.options.retention
+        let now = self.clock.wall().unix_secs()
+        let cutoff = now - (r.days as i64) * SECS_PER_DAY
+        let keep = r.max_events as i64
+        let old = self.db.exec { DELETE FROM error_events WHERE at < $cutoff }.map_err(db_failed)?
+        let extra = self.db.exec {
+            DELETE FROM error_events
+            WHERE id <= coalesce((SELECT max(id) FROM error_events), 0) - $keep
+        }.map_err(db_failed)?
+        _ = self.db.exec { DELETE FROM error_groups WHERE last_seen < $cutoff }.map_err(db_failed)?
+        Ok(old + extra)
+    }
+
+    /// The groups, most recently seen first.
+    pub fn groups(self: &Self, limit: i64) StoreError!orm.Rows(Group) {
+        self.db
+            .query_as(Group, { SELECT * FROM error_groups ORDER BY last_seen DESC LIMIT $limit })
+            .map_err(db_failed)
+    }
+
+    /// One group and its newest `limit` events; None for an id that is not (or no longer) there.
+    pub fn detail(self: &Self, id: i64, limit: i64) StoreError!?Detail {
+        var found = self.db
+            .first_as(Group, { SELECT * FROM error_groups WHERE id = $id })
+            .map_err(db_failed)?
+        let Some(group) = found.take() else { return Ok(None) }
+        let events = match self.db.query_as(
+            Event,
+            { SELECT * FROM error_events WHERE group_id = $id ORDER BY id DESC LIMIT $limit },
+        ) {
+            Ok(rows) => rows,
+            Err(e) => {
+                mem.dispose(Group, group)
+                return Err(db_failed(e))
+            },
+        }
+        Ok(Some(Detail { group: group, events: events }))
+    }
+
+    /// How many events are stored.
+    pub fn event_count(self: &Self) StoreError!i64 {
+        let n = self.db.first { SELECT count(*) AS n FROM error_events }.map_err(db_failed)?
+        Ok(
+            match n {
+                Some(row) => row.n,
+                None => 0,
+            },
+        )
+    }
+
+    // The group of the fingerprint (made or counted), then the event, then the group's old events trimmed.
+    fn store(
+        self: &Self,
+        fp_kind: []u8,
+        group_kind: []u8,
+        message: []u8,
+        stack: []u8,
+        url: []u8,
+        crumbs: []u8,
+        release: []u8,
+        source: &Source,
+    ) StoreError!i64 {
+        let key = fingerprint.key(fp_kind, message, stack, self.alloc).map_err(no_memory)?
+        let fp: []u8 = &key
+        let now = self.clock.wall().unix_secs()
+        let agent = clip(source.user_agent, AGENT_MAX)
+        let build = clip(release, ID_MAX)
+        let per_group = self.options.retention.per_group as i64
+        let made = self.db.first {
+            INSERT INTO error_groups (fingerprint, kind, message, first_seen, last_seen, occurrences, release, url)
+            VALUES ($fp, $group_kind, $message, $now, $now, 1, $build, $url)
+            ON CONFLICT (fingerprint) DO UPDATE
+                SET last_seen = excluded.last_seen, occurrences = occurrences + 1,
+                    release = excluded.release, url = excluded.url
+            RETURNING id
+        }.map_err(db_failed)?
+        let gid = match made {
+            Some(row) => row.id,
+            None => return Err(StoreError.Db),
+        }
+        _ = self.db.exec {
+            INSERT INTO error_events (group_id, at, message, stack, url, user_agent, release, request_id, session, crumbs)
+            VALUES ($gid, $now, $message, $stack, $url, $agent, $build, $source.request_id, $source.session, $crumbs)
+        }.map_err(db_failed)?
+        _ = self.db.exec {
+            DELETE FROM error_events
+            WHERE group_id = $gid AND id NOT IN (SELECT id FROM error_events WHERE group_id = $gid ORDER BY id DESC LIMIT $per_group)
+        }.map_err(db_failed)?
+        if self.counted() { _ = self.prune()? }
+        Ok(gid)
+    }
+
+    // Counts one stored event; true when it is time to prune.
+    fn counted(self: &Self) bool {
+        defer var g = self.counts.lock()
+        let c = g.get_mut()
+        c.total +%= 1
+        c.since_prune += 1
+        if c.since_prune < PRUNE_EVERY { return false }
+        c.since_prune = 0
+        true
+    }
+
+    fn next_request_id(self: &Self, alloc: Allocator) StoreError!String {
+        defer var g = self.counts.lock()
+        let total = g.get_mut().total
+        fmt("{}-{}", self.clock.wall().unix_secs(), total).to_string(alloc).map_err(format_failed)
+    }
+
+    // `time kind message` lines of the newest crumbs, each text scrubbed and clipped, a newline in one a space.
+    fn write_crumbs(self: &Self, list: []wire.Crumb, out: &mut List(u8)) StoreError!void {
+        let from = if list.len > CRUMBS_MAX { list.len - CRUMBS_MAX } else { 0 }
+        for i in from..list.len {
+            let c = &list[i]
+            defer let t = fmt("{} ", c.t).to_string(self.alloc).map_err(format_failed)?
+            out.extend_from_slice(t.as_bytes()).map_err(no_memory)?
+            var kind = List(u8).init(self.alloc)
+            defer kind.deinit()
+            scrub.text(clip(c.kind.as_bytes(), CRUMB_KIND_MAX), &mut kind).map_err(no_memory)?
+            out.extend_from_slice(kind.as_slice()).map_err(no_memory)?
+            out.push(b' ').map_err(no_memory)?
+            var message = List(u8).init(self.alloc)
+            defer message.deinit()
+            scrub.text(clip(c.message.as_bytes(), CRUMB_MAX), &mut message).map_err(no_memory)?
+            for b in message.as_slice() {
+                out.push(if b == b'\n' or b == b'\r' { b' ' } else { b }).map_err(no_memory)?
+            }
+            out.push(b'\n').map_err(no_memory)?
+        }
+        Ok()
+    }
+
+    pub fn deinit(self: Self) void {
+        let Store { db, alloc: _, clock: _, limit, counts, options: _ } = self
+        _ = limit.into_inner()
+        _ = counts.into_inner()
+        db.close()
+    }
+}
+
+/// The header a proxy or page sets to name a request; a failed request's event carries it.
+pub const REQUEST_ID_HEADER: []u8 = "x-request-id"
+
+/// The header the browser script sets on its own `fetch`es: the visit's id, which a server event and a session
+/// recording share.
+pub const SESSION_HEADER: []u8 = "x-charmi-session"
+
+const Counts = struct { since_prune: u32, total: u64 }
+
+// `s` cut to at most `max` bytes, at a character boundary.
+fn clip(s: []u8, max: usize) []u8 {
+    if s.len <= max { return s }
+    var end = max
+    while end > 0 and (*(s.get(end) ?? &0) & 0xC0) == 0x80 { end -= 1 }
+    s.slice(0, end) ?? ""
+}
+
+// ---- tests ---------------------------------------------------------------------------------------------------
+
+import std.json
+
+const BUG: []u8 =
+    \\{"release": "build-1", "session": "visit-1", "reports": [{
+    \\  "kind": "error", "message": "Cannot read 12 of x for ada@example.com",
+    \\  "stack": "TypeError\n    at render (https://e.com/app-3f9a1c2e.js?v=3:10:20)",
+    \\  "url": "https://e.com/p/7?token=s3cret#top",
+    \\  "crumbs": [{"t": 1, "kind": "nav", "message": "/p/7\nsecond line"}]}]}
+
+const BUG_AGAIN: []u8 =
+    \\{"release": "build-2", "reports": [{
+    \\  "kind": "error", "message": "Cannot read 99 of x for bob@example.com",
+    \\  "stack": "TypeError\n    at render (https://e.com/app-aaaa1111b.js:77:1)", "url": "https://e.com/p/9"}]}
+
+fn decoded(alloc: Allocator, text: []u8) !wire.Batch {
+    match json.decode_text(wire.Batch, alloc, text) {
+        Ok(b) => Ok(b),
+        Err(_) => Err(testing.fail("the batch does not decode")),
+    }
+}
+
+const FROM: Source = Source { user_agent: "agent/1" }
+
+test "one bug is one group, however often, wherever and for whomever" (env: Env) {
+    defer env.finish()
+    defer let clock = time.manual_clock()
+    defer let store = Store.open_with(&env, ":memory:", Options {}, &clock)?
+    defer let one = decoded(env.allocator(), BUG)?
+    defer let two = decoded(env.allocator(), BUG_AGAIN)?
+    testing.expect_eq(usize, 1, store.ingest(&one, &FROM)?)?
+    testing.expect_eq(usize, 1, store.ingest(&two, &FROM)?)?
+    defer let groups = store.groups(10)?
+    testing.expect_eq(usize, 1, groups.len())?
+    let g = groups.as_slice().get(0) ?? return Err(testing.fail("no group"))
+    testing.expect_eq(i64, 2, g.occurrences)?
+    testing.expect_eq([]u8, "build-2", g.release.as_bytes())?
+    testing.expect_eq(i64, 2, store.event_count()?)?
+}
+
+test "what is stored has no e-mail, query, fragment or credential" (env: Env) {
+    defer env.finish()
+    defer let clock = time.manual_clock()
+    defer let store = Store.open_with(&env, ":memory:", Options {}, &clock)?
+    defer let one = decoded(env.allocator(), BUG)?
+    _ = store.ingest(&one, &FROM)?
+    defer let groups = store.groups(10)?
+    let id = (groups.as_slice().get(0) ?? return Err(testing.fail("no group"))).id
+    let found = store.detail(id, 10)?
+    let Some(d) = found else { return Err(testing.fail("no detail")) }
+    defer mem.dispose(Detail, d)
+    let e = d.events.as_slice().get(0) ?? return Err(testing.fail("no event"))
+    testing.expect_eq([]u8, "Cannot read 12 of x for [email]", e.message.as_bytes())?
+    testing.expect_eq([]u8, "https://e.com/p/7", e.url.as_bytes())?
+    testing.expect(mem.index_of_slice(u8, e.stack.as_bytes(), "?v=3").is_none())?
+    testing.expect(mem.index_of_slice(u8, e.stack.as_bytes(), "app-3f9a1c2e.js:10:20").is_some())?
+    testing.expect_eq([]u8, "1 nav /p/7 second line\n", e.crumbs.as_bytes())?
+    testing.expect(e.session.is_some())?
+}
+
+test "the rate limit spends a budget and earns it back" (env: Env) {
+    defer env.finish()
+    defer let clock = time.manual_clock()
+    defer let store = Store.open_with(
+        &env,
+        ":memory:",
+        Options { reports_per_sec: 1, burst: 3 },
+        &clock,
+    )?
+    testing.expect(store.allow(2))?
+    testing.expect(not store.allow(2))?
+    clock.advance(time.Duration.from_secs(2))
+    testing.expect(store.allow(2))?
+}
+
+test "retention: by age, by count and per group" (env: Env) {
+    defer env.finish()
+    defer let clock = time.manual_clock()
+    let keep = Options { retention: Retention { days: 30, max_events: 3, per_group: 2 } }
+    defer let store = Store.open_with(&env, ":memory:", keep, &clock)?
+    defer let one = decoded(env.allocator(), BUG)?
+    for _ in 0usize..5 { _ = store.ingest(&one, &FROM)? }
+    testing.expect_eq(i64, 2, store.event_count()?)?   // per_group keeps the newest two
+    clock.advance(time.Duration.from_secs(31 * 86400))
+    testing.expect_eq(u64, 2, store.prune()?)?          // older than 30 days
+    testing.expect_eq(i64, 0, store.event_count()?)?
+    defer let groups = store.groups(10)?
+    testing.expect_eq(usize, 0, groups.len())?
+}
+
+test "a batch's texts are clipped at a character" {
+    let s: []u8 = "ab\u{e9}cd"
+    testing.expect_eq([]u8, "ab", clip(s, 3))?
+    testing.expect_eq([]u8, "ab\u{e9}", clip(s, 4))?
+}

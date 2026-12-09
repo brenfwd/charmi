@@ -761,7 +761,7 @@ peaked at 8.3 GB on the 2026-11-28 compiler.
 
 ## `charmi.lock` and the toolchain
 
-`web = "toolchain"` means "follow the toolchain's copy".  Every first-party package under `pkg/` (`image`, `linalg`,
+`web = "toolchain"` means "follow the toolchain's copy".  Every first-party package under `pkg/` (`errors`, `image`, `linalg`,
 `pdf`, `wasm`, `web`) is shipped this way: `pdf = "toolchain"`, `charmi add pdf`.  The list is `project.FIRST_PARTY`, kept equal
 to `pkg/` by `tests/unit/test_first_party_table.py`; any other name is a path or a git dependency (`K0001`).
 Unlike Go's standard library (implicit imports with no manifest entry or lock) or Cargo (crates fetched from a registry),

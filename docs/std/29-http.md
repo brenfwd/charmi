@@ -168,6 +168,10 @@ opts.max_streams = 16000
   corrupt header).  `res.clear_cookie("sid", secure)` sets `Max-Age=0`.
 * **Redirects.** `res.redirect("/app")` answers `303 See Other`; `res.redirect_with(302, loc)` accepts any 3xx
   status.  Both reject empty locations and CR/LF/control injection.
+* **Failure reporters.** A field of the server's state whose type declares `pub const HTTP_FAILURES: bool = true`
+  and `failed(self: &Self, req: &http.Request, method: []u8, pattern: []u8, status: u16) void` hears of every
+  request a route took that ended in 5xx, after its handler, with the request still readable (the package `errors`
+  records it with the request's id headers).  Any number of fields may be one.
 * **Route-group guards.** `http.guard(check, routes)` wraps a single `Route` or an arbitrarily nested tuple of
   routes (including nested guards and struct-dispatched routes such as `web.Live.stream`) at compile time without
   middleware trait boilerplate:
