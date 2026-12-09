@@ -16,6 +16,7 @@ from xcore.nav import definition_hits, definition_pattern
 
 REQUEST_SECONDS = 300  # an analysis of a file that imports the compiler is 10-60 s; a hung one is stopped
 NOT_CHECKED = 3  # exit code of `./x check FILE...` when the engine gave no answer: neither "errors" (1) nor "clean" (0)
+HANDLERS = ("hover", "def", "sig", "check")  # the subcommands this module serves (checked by test_xcli_registry)
 NO_ANSWER = 5  # `charmi code`'s exit code for "no semantic answer"
 VERBS = {"hover": "hover", "def": "find", "sig": "doc", "check": "diag"}
 
@@ -34,10 +35,13 @@ def run_code(args: list[str], top: str | None = None) -> int:
     if stale:
         print("note: compiler older than charmc/src (./x dev)", file=sys.stderr)
     try:
-        return subprocess.run([compiler, "code", *args], cwd=top, timeout=REQUEST_SECONDS, check=False).returncode
+        done = subprocess.run([compiler, "code", *args], cwd=top, timeout=REQUEST_SECONDS, check=False,
+                              stdout=subprocess.PIPE, text=True)
     except subprocess.TimeoutExpired:
         print(f"charmi code {' '.join(args)}: no answer in {REQUEST_SECONDS} s", file=sys.stderr)
         return NOT_CHECKED
+    sys.stdout.write(done.stdout)  # through sys.stdout (not inherited), so a caller can capture it
+    return done.returncode
 
 
 def check_files(files: list[str]) -> int:
@@ -97,6 +101,7 @@ def callee_definitions(top: str, names: list[str], near: str) -> dict[str, tuple
 
 
 MAX_DEFINITIONS = 5
+EVERY_SOURCE = "every tracked *.charmi and *.py file"
 
 
 def describe(top: str, path: str, line: int, name: str) -> str:
@@ -114,13 +119,14 @@ def describe_definitions(name: str, paths: list[str]) -> int:
     top = xtext.ROOT
     hits = definition_hits(top, definition_pattern(name), paths)
     if not hits:
-        print(f"no definition of `{name}`")
+        print(f"no definition of `{name}` under {' '.join(paths) or EVERY_SOURCE}")
         return 1
     if any(path.endswith(".charmi") for path, _, _ in hits) and pick_compiler(top)[0]:
         return run_code(["doc", name], top)
     for path, line, text in hits[:MAX_DEFINITIONS]:
         print(describe(top, os.path.join(top, path), line, name))
-        print(f"  {text.strip().rstrip('{').rstrip()}   (declaration text only)")
+        why = "" if path.endswith(".charmi") else ": not a Charmi file"
+        print(f"  {text.strip().rstrip('{').rstrip()}   (declaration text only{why})")
     return 0
 
 
