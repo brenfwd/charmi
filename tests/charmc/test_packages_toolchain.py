@@ -144,7 +144,7 @@ class ToolchainPackageTests(ToolchainCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("K0001", r.stderr)
         self.assertIn("which is not a first-party package", r.stderr)
-        self.assertIn("the toolchain ships the packages `image`, `linalg`, `pdf`, `wasm`, `web`;", r.stderr)
+        self.assertIn("the toolchain ships the packages `errors`, `image`, `linalg`, `pdf`, `wasm`, `web`;", r.stderr)
 
     def test_every_first_party_package_is_a_toolchain_dependency(self) -> None:
         for name in ("image", "linalg", "pdf", "wasm"):
@@ -417,7 +417,8 @@ class LockAndDisplayTests(ToolchainCase):
     def test_diagnostics_name_a_package_file_by_the_package(self) -> None:
         self.write(os.path.join(self.toolchain, "pkg", "web", "src", "web.charmi"),
                    WEB_SRC + 'pub fn broken() u32 { "no" }\n')
-        app = self.app('web = "toolchain"\n')
+        # A dependency's body is checked only when the program reaches it.
+        app = self.app('web = "toolchain"\n', main=MAIN_IMPORTING_WEB.replace("web.hello()", "web.broken()"))
         r = self.charmi("check", cwd=app)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(f"--> web@toolchain/src/web.charmi:{WEB_SRC.count(chr(10)) + 1}:", r.stderr)
@@ -495,7 +496,8 @@ class SubdirTests(ToolchainCase):
 
     def test_a_git_package_file_is_named_by_its_tag(self) -> None:
         repo = self.monorepo(Z_SRC + 'pub fn broken() u32 { "no" }\n')
-        app = self.app(f'z = {{ git = "{repo.url}", subdir = "pkg/z", tag = "v1.0.0" }}\n', main=MAIN_IMPORTING_Z)
+        main = MAIN_IMPORTING_Z.replace("z.hello()", "z.broken()")  # a dependency's body is checked once reached
+        app = self.app(f'z = {{ git = "{repo.url}", subdir = "pkg/z", tag = "v1.0.0" }}\n', main=main)
         self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
         r = self.charmi("check", cwd=app)
         self.assertNotEqual(r.returncode, 0)

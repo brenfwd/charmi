@@ -863,7 +863,9 @@ class SeedTests(unittest.TestCase):
 # locals (docs/decisions/unassigned/wasm-stack-comptime-chain.md).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
 # src/main_wasm.charmi` with tools/wasm_seed.py's flags (about 6 min) prints the bound, the deepest path with each
 # recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending.
-STACK_BUDGET = "310M"
+# It regrew to 310.8 MiB on c2f79998 (D-3625's grow-stack fields and the code-2 lint walkers), 0.8 MiB over 310M, so the
+# budget is 320M (the seed's 448M keeps 128 MiB of headroom); a lane that shrinks the bound lowers it again.
+STACK_BUDGET = "320M"
 
 
 class SeedStackTests(unittest.TestCase):

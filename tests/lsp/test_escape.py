@@ -251,7 +251,7 @@ class EscapeBehindTest(unittest.TestCase):
         text = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
         # `x` reaches the fiber through a raw anchor, so it also counts as returned (untracked).
         self.assertIn("`x` may be returned and kept (stored behind `q`)", text)
-        self.assertIn("`q` may be returned and kept;", text)
+        self.assertIn("`q` may be kept beyond the call;", text)
 
 
 if __name__ == "__main__":

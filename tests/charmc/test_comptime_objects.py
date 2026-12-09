@@ -151,7 +151,8 @@ class ComptimeObjectsTest(CharmiTest):
         self.assertGreater(few, 0)
         many = self.peak_objects(100)
         self.assertLess(many, 10_000)
-        self.assertLess(many, 2 * few)
+        # Each table still costs a few live objects (its embed's name and value); a leak is ~9,000 per table.
+        self.assertLess((many - few) / 80, 100)
 
 
 if __name__ == "__main__":
