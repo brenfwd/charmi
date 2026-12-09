@@ -16,8 +16,11 @@ taken again, with the installed charmc, whenever the app's tip moved.
 Test files (`*_tests.charmi`, and every .charmi under a `tests/` directory) are not reached from the main entry, and
 only `charmc test` compiled them, so a false error there (B0101 in Tuff's portals_tests) went unseen.  `charmc check
 FILE...` type- and borrow-checks the test blocks of the files it is given, so the canary also runs it over the test files
-(the snapshot holds the whole package), in chunks of CHUNK files, J chunks at a time, each in its own scratch copy and
-capped scope.  A chunk costs about one package compile (minutes on Tuff), so a run checks a window of at most N files
+(the snapshot holds the whole package), in chunks of CHUNK files (by default the whole window: one process, one package
+compile), each in its own scratch copy and capped scope.  Every heavy check (main and test chunks) goes through a
+memory admission: at most J at a time (--jobs, default 1), none started while MemAvailable is below the largest peak
+RSS measured (state/check-peak-kb; 4 GB until measured) plus 4 GB, at CPUWeight/IOWeight 20 in charmi.slice.  The
+baselines are cached by (baseline compiler sha, snapshot tip).  A check costs about one package compile (minutes on Tuff), so a run checks a window of at most N files
 (--test-files) that rotates by N on each run (the offset is kept in the state directory), starts no chunk after
 --test-budget seconds, and reports the coverage (`tests: 40/81 files checked`).  Their baselines are per file, taken
 lazily with the baseline compiler for the files a run checks, and dropped when the app's tip moves.
@@ -30,6 +33,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
+import hashlib
 import json
 import os
 import re
@@ -50,11 +55,15 @@ INSTALLED = os.path.expanduser("~/.local/bin/charmc")  # the last known good com
 TIMEOUT = 1500  # seconds per `charmc check` (an -O2 charmc needs minutes on Tuff); timeout(1)'s 124 when exceeded
 MAX_SHOWN = 10  # new errors printed
 SCOPE = ["systemd-run", "--user", "--scope", "-q", "--slice=charmi.slice", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=2G",
-         "-p", "OOMPolicy=continue", "-p", "CPUWeight=100", "-p", "IOWeight=100", "--"]
+         "-p", "OOMPolicy=continue", "-p", "CPUWeight=20", "-p", "IOWeight=20", "--"]  # low weight: lanes' builds come first
 TEST_FILES = 40  # test files checked per run (a rotating window)
 TEST_BUDGET = 1800  # seconds after which no new chunk of test files is started
-TEST_JOBS = 2  # chunks of test files checked at once
-CHUNK = 10  # test files per `charmc check` (each chunk pays one package compile)
+TEST_JOBS = 1  # heavy checks at once (each is a whole package compile, GBs): the admission limit
+CHUNK = TEST_FILES  # test files per `charmc check`: one package compile for the whole window
+DEFAULT_PEAK_KB = 4 * 1024 * 1024  # assumed peak RSS of a check until one is measured (observed 3.9 GB on Tuff)
+MARGIN_KB = 4 * 1024 * 1024  # MemAvailable that must remain beyond the peak when a heavy check starts
+ADMIT_POLL = 30  # seconds between MemAvailable looks while a check waits
+ADMIT_POLLS = 240  # looks (2 h) before a check is given up as not run
 INCOMPLETE = "(incomplete)"  # the key of the pseudo-error for a compiler that died or ran out of time
 
 
@@ -88,6 +97,89 @@ def state_dir() -> str:
 
 def run_out(argv: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, check=False, **kw)
+
+
+def run_measured(argv: list[str], cwd: str) -> tuple[subprocess.CompletedProcess, int]:
+    """(result, peak RSS in KB of that process tree); the runner of a heavy check, tests replace it."""
+    with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=err, text=True)
+        _, status, usage = os.wait4(proc.pid, 0)  # not proc.wait(): the rusage is only given here
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(argv, proc.returncode, out.read(), err.read()), usage.ru_maxrss
+
+
+def mem_available_kb() -> int:
+    """MemAvailable of /proc/meminfo; tests replace it."""
+    with open("/proc/meminfo", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1])
+    return 0
+
+
+class Admission:
+    """Memory admission of heavy checks: `limit` at a time, and none started while MemAvailable is below the measured
+    peak (the largest seen, kept in a file) plus MARGIN_KB.  `avail`, `sleep` and `runner` are injectable."""
+
+    def __init__(self, limit: int = TEST_JOBS, avail=None, sleep=None, runner=None):
+        import threading
+        self.slots = threading.BoundedSemaphore(max(1, limit))
+        self.avail = avail or mem_available_kb
+        self.sleep = sleep or time.sleep
+        self.runner = runner or run_measured
+
+    def set_limit(self, limit: int) -> None:
+        import threading
+        self.slots = threading.BoundedSemaphore(max(1, limit))
+
+    @staticmethod
+    def peak_kb(peak_path: str) -> int:
+        text = read(peak_path).strip()
+        return int(text) if text.isdigit() else 0
+
+    def run(self, argv: list[str], cwd: str, peak_path: str) -> subprocess.CompletedProcess | None:
+        """The finished process, or None when memory never allowed a start."""
+        with self.slots:
+            need = (self.peak_kb(peak_path) or DEFAULT_PEAK_KB) + MARGIN_KB
+            for _ in range(ADMIT_POLLS):
+                if self.avail() >= need:
+                    break
+                self.sleep(ADMIT_POLL)
+            else:
+                return None
+            done, peak = self.runner(argv, cwd)
+            if peak > self.peak_kb(peak_path):
+                write(peak_path, str(peak))
+            return done
+
+
+ADMISSION = Admission()
+
+
+def heavy(argv: list[str], cwd: str, snap: str) -> subprocess.CompletedProcess | None:
+    """Run one heavy compiler process of the snapshot `snap` (<state>/<app>/<snap>) under the admission."""
+    return ADMISSION.run(argv, cwd, os.path.join(state_of(snap), "check-peak-kb"))
+
+
+@functools.lru_cache(maxsize=None)
+def _sha_of(path: str, mtime: float, size: int) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def compiler_id(path: str) -> str:
+    """sha256 of the compiler binary (hashed once per file version): half of the baseline's cache key."""
+    st = os.stat(path)
+    return _sha_of(os.path.realpath(path), st.st_mtime, st.st_size)
+
+
+def state_of(snap: str) -> str:
+    return os.path.dirname(os.path.dirname(snap))
 
 
 def tip_id(app: App) -> str:
@@ -187,8 +279,8 @@ def check(compiler: str, stdlib: str, snap: str, timeout: int) -> tuple[list[Err
         work = os.path.join(tmp, "pkg")
         shutil.copytree(snap, work)
         argv = ["timeout", str(timeout), compiler, "check", "--json"] + (["--stdlib", stdlib] if stdlib else [])
-        done = run_out(SCOPE + argv, cwd=work)
-        return parse_errors(done.stdout, work)
+        done = heavy(SCOPE + argv, work, snap)
+        return parse_errors(done.stdout, work) if done else ([], False)
 
 
 def is_test_file(rel: str) -> bool:
@@ -226,7 +318,8 @@ def check_test_chunks(compiler: str, stdlib: str, snap: str, files: list[str], t
             work = os.path.join(tmp, "pkg")
             shutil.copytree(snap, work)
             argv = ["timeout", str(timeout), compiler, "check", "--json"] + (["--stdlib", stdlib] if stdlib else []) + chunk
-            errors, finished = parse_errors(run_out(SCOPE + argv, cwd=work).stdout, work)
+            done = heavy(SCOPE + argv, work, snap)
+            errors, finished = parse_errors(done.stdout, work) if done else ([], False)
             return chunk, (errors if finished else None)
 
     chunks = [files[i:i + CHUNK] for i in range(0, len(files), CHUNK)]
@@ -255,13 +348,14 @@ def test_baseline(root: str, tip: str, compiler: str, snap: str, files: list[str
             saved = json.load(f)
     except (OSError, ValueError):
         saved = {}
-    stored = {} if force or saved.get("tip") != tip else saved.get("files", {})
+    fresh = saved.get("tip") == tip and saved.get("compiler") == compiler_id(compiler)
+    stored = saved.get("files", {}) if fresh and not force else {}
     todo = [f for f in files if f not in stored]
     if todo:
         got, _ = check_test_chunks(compiler, "", snap, todo, timeout, jobs, deadline)
         stored.update({f: [e._asdict() for e in errs] for f, errs in got.items()})
         with open(path + ".tmp", "w", encoding="utf-8") as f:
-            json.dump({"tip": tip, "files": stored}, f, indent=1)
+            json.dump({"tip": tip, "compiler": compiler_id(compiler), "files": stored}, f, indent=1)
         os.replace(path + ".tmp", path)
     return {f: [Err(**e) for e in stored[f]] for f in files if f in stored}
 
@@ -307,10 +401,11 @@ def ensure_baseline(app: App, snap: str, tip: str, state: str, timeout: int, for
     """The last known good charmc's (the installed one, or `baseline_compiler`) errors on `snap`, taken again when the tip moved."""
     root = os.path.join(state, app.name)
     base = load_baseline(root)
-    if base.get("tip") == tip and not force:
-        return base
-    errors, finished = check(baseline_compiler or INSTALLED, "", snap, timeout)
-    base = {"tip": tip, "at": time.strftime("%FT%TZ", time.gmtime()), "finished": finished, "count": len(errors),
+    compiler = baseline_compiler or INSTALLED
+    if base.get("tip") == tip and base.get("compiler") == compiler_id(compiler) and not force:
+        return base  # cached by (compiler sha, snapshot tip)
+    errors, finished = check(compiler, "", snap, timeout)
+    base = {"tip": tip, "compiler": compiler_id(compiler), "at": time.strftime("%FT%TZ", time.gmtime()), "finished": finished, "count": len(errors),
             "errors": [e._asdict() for e in errors]}
     with open(os.path.join(root, "baseline.json.tmp"), "w", encoding="utf-8") as f:
         json.dump(base, f, indent=1)
@@ -358,7 +453,7 @@ def canary_app(app: App, compiler: str, stdlib: str, state: str, timeout: int, r
     secs = time.monotonic() - t0
     fresh = new_errors(found, known)
     if not finished and base.get("finished", True):
-        fresh.append(Err(INCOMPLETE, "", 0, "", f"{compiler} did not finish `check` within {timeout} s (crash or timeout)"))
+        fresh.append(Err(INCOMPLETE, "", 0, "", f"{compiler} did not finish `check` within {timeout} s (crash, timeout, or no memory to start it)"))
     head = f"canary {app.name}: {len(found)} errors (baseline {base['count']}, tip {tip[:9]}), {len(fresh)} new, {secs:.0f} s"
     lines = [head] + [f"  {e.show()}" for e in fresh[:MAX_SHOWN]] + ([f"  ... and {len(fresh) - MAX_SHOWN} more"] if len(fresh) > MAX_SHOWN else [])
     t_lines, t_new, t_done = tests_result()
@@ -376,6 +471,7 @@ def run(apps: tuple[App, ...], compiler: str, stdlib: str, state: str, timeout: 
         baseline_compiler: str = "", tests: tuple[int, int, int] = (0, 0, 1)) -> int:
     """Print each app's report; 1 when any has a new error."""
     os.makedirs(state, exist_ok=True)
+    ADMISSION.set_limit(tests[2])
     total = 0
     for app in apps:
         lines, n = canary_app(app, compiler, stdlib, state, timeout, rebaseline, baseline_compiler, tests)
@@ -420,7 +516,7 @@ def main(argv: list[str]) -> int:
         p.add_argument("--baseline-compiler", default="", help="the last known good charmc that takes the baselines (default: the installed one)")
         p.add_argument("--test-files", type=int, default=TEST_FILES, help="test files checked per run, a rotating window (0: none)")
         p.add_argument("--test-budget", type=int, default=TEST_BUDGET, help="seconds after which no new chunk of test files starts")
-        p.add_argument("--jobs", type=int, default=TEST_JOBS, help="chunks of test files checked at once")
+        p.add_argument("--jobs", type=int, default=TEST_JOBS, help="heavy checks at once (memory admission limit)")
         p.add_argument("--rebaseline", action="store_true", help="take the baselines again with the installed charmc")
     b = sub.add_parser("bug")
     b.add_argument("sha")
