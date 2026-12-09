@@ -89,7 +89,7 @@ pub const Split = linear struct {
     type_ent: List(u32),
     refs: List(u32),
     groups: Interner,  // module names; id = shard
-    by_shard: List(u32),  // function entities, grouped by shard, in text order
+    by_shard: List(u32),  // function entities, grouped by shard, in the order of their names (`order_functions`)
     shard_off: List(u32),  // shard `s`'s functions: by_shard[shard_off[s] .. shard_off[s + 1]]
     stack: List(u32),
     commons: List(u32),  // K_COMMON entities, in text order
@@ -233,9 +233,41 @@ pub fn split(sp: &mut Split, ir: []u8) Abort!bool {
     if not scan(sp, ir)? { return Ok(false) }
     collect_refs(sp, ir)?
     group_functions(sp)?
+    order_functions(sp, ir)?
     count_users(sp)?
     name_shared(sp, ir)?
     Ok(true)
+}
+
+/// A function and the hash of its name: a shard's functions are written in the order of these hashes.
+const Keyed = struct {
+    key: u64,
+    ent: u32,
+}
+
+/// Puts each shard's functions in an order of their names alone.  Codegen writes instances in the order they were
+/// requested, which an edit elsewhere changes (a re-checked module asks for its instances later), and a shard's
+/// text (its `T.K` and `.shard.K` numbering follows first use) then differs with the same functions.
+fn order_functions(sp: &mut Split, ir: []u8) Abort!void {
+    defer var keyed = List(Keyed).init(sp.alloc)
+    for s in 0..sp.count() as usize {
+        let lo = *(sp.shard_off.get(s) ?? return Err(Abort.Internal))
+        let hi = *(sp.shard_off.get(s +% 1) ?? return Err(Abort.Internal))
+        keyed.clear()
+        for k in lo..hi {
+            let x = *(sp.by_shard.get(k as usize) ?? return Err(Abort.Internal))
+            let e = sp.ent(x)
+            let line = sub(ir, e.start, e.end)
+            let at = name_sigil(line) ?? 0
+            keyed.push(Keyed { key: fnv1a(quoted_at(line, at +% 1)), ent: x })?
+        }
+        keyed.sort_with(fn (a: &Keyed, b: &Keyed) bool { a.key < b.key or (a.key == b.key and a.ent < b.ent) })
+        for k in lo..hi {
+            let slot = sp.by_shard.get_mut(k as usize) ?? return Err(Abort.Internal)
+            *slot = (keyed.get((k -% lo) as usize) ?? return Err(Abort.Internal)).ent
+        }
+    }
+    Ok()
 }
 
 /// Names each shared private constant (one the root shard defines for several shards) by its content, not by its
@@ -1088,4 +1120,69 @@ fn renumbered(ir: &mut List(u8), before: &mut List(u8), after: &mut List(u8)) Ab
     sp.deinit()
     let _ = r?
     Ok(n > 0 and before.len() > 0)
+}
+
+// A program whose module m.b has functions g and h (`both_orders` writes them in either order).
+const ORDER_HEAD: [5][]u8 = [
+    "; ModuleID = \"charmi\"",
+    "target triple = \"x86_64-unknown-linux-gnu\"",
+    "%\"struct.m.b.P.0\" = type {i64}",
+    "%\"struct.m.b.Q.1\" = type {i32}",
+    "@\".str\" = private unnamed_addr constant [2 x i8] c\"a\\00\", align 1",
+]
+const ORDER_G: [6][]u8 = [
+    "define internal void @\"charmi.m.b:m.b.g\"() nounwind",
+    "{",
+    "entry:",
+    "  %\"x\" = load %\"struct.m.b.P.0\", ptr @\".str\"",
+    "  ret void",
+    "}",
+]
+const ORDER_H: [6][]u8 = [
+    "define internal void @\"charmi.m.b:m.b.h\"() nounwind",
+    "{",
+    "entry:",
+    "  %\"x\" = load %\"struct.m.b.Q.1\", ptr null",
+    "  ret void",
+    "}",
+]
+const ORDER_TAIL: [5][]u8 = [
+    "define i32 @\"main\"(i32 %\".1\") nounwind",
+    "{",
+    "entry:",
+    "  ret i32 0",
+    "}",
+]
+
+test "shards: a module's functions requested in another order give the same shard" {
+    var gh = List(u8).init(heap.page())
+    var hg = List(u8).init(heap.page())
+    let r = both_orders(&mut gh, &mut hg)
+    let same = gh.as_slice() == hg.as_slice()
+    gh.deinit()
+    hg.deinit()
+    testing.expect(r? and same)?
+}
+
+fn both_orders(gh: &mut List(u8), hg: &mut List(u8)) Abort!bool {
+    defer var ir = List(u8).init(gh.alloc)
+    joined(&ORDER_HEAD, &mut ir)?
+    joined(&ORDER_G, &mut ir)?
+    joined(&ORDER_H, &mut ir)?
+    joined(&ORDER_TAIL, &mut ir)?
+    let n = shard_text_of(ir.as_slice(), "m.b", gh)?
+    ir.clear()
+    joined(&ORDER_HEAD, &mut ir)?
+    joined(&ORDER_H, &mut ir)?
+    joined(&ORDER_G, &mut ir)?
+    joined(&ORDER_TAIL, &mut ir)?
+    let _ = shard_text_of(ir.as_slice(), "m.b", hg)?
+    Ok(n == 2 and gh.len() > 0)
+}
+
+fn shard_text_of(ir: []u8, group: []u8, out: &mut List(u8)) Abort!u32 {
+    var sp = Split.init(out.alloc)
+    let r = shard_named_in(&mut sp, ir, group, out)
+    sp.deinit()
+    r
 }
