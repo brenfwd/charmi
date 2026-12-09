@@ -140,6 +140,7 @@ fn is_source(name: []u8) bool { mem.ends_with(u8, name, ".charmi") or name == "c
 
 /// Folds every `.charmi` file and `charmi.toml` under `dir` (path, size, mtime, inode) into `h`; `walked` counts
 /// the files stat-ed.  Hidden directories and build output are skipped.
+@recursive(max_depth = 64)
 fn walk(dir: &mut List(u8), h: u64, walked: &mut u64) Abort!u64 {
     defer var names = List(u8).init(dir.alloc)
     if csys.list_dir(dir.as_slice(), &mut names) != 0 { return Ok(h) }
@@ -355,12 +356,11 @@ fn run_query(env: &Env, st: &mut State, req: &Request, out: &mut List(u8), err: 
     let i = workspace_for(env, st, root.as_slice(), fp)?
     st.tick +%= 1
     let tick = st.tick
-    var ds = Diagnostics.init(st.alloc)
+    defer var ds = Diagnostics.init(st.alloc)
     let ws = st.workspaces.as_mut_slice().get_mut(i) ?? return Err(Abort.Internal)
     ws.last_used = tick
     ws.jobs +%= 1
     let status = entry.run(env, req.argv.as_slice(), &mut ds, &mut ws.srv, std.as_slice(), req.stdin, out, err)
-    ds.deinit()
     status
 }
 
@@ -373,7 +373,7 @@ fn put_line(out: &mut List(u8), key: []u8, v: u64) Abort!void {
 /// `charmi code status` with a daemon running.
 fn status_text(env: &Env, st: &State, out: &mut List(u8)) Abort!void {
     add(out, "charmi code: daemon pid ")?
-    put_u64(out, csys.pid() as u64)?
+    put_u64(out, csys.pid().truncate(u64))?
     add(out, "\n")?
     put_line(out, "served: ", st.served)?
     put_line(out, "dropped (client gone): ", st.dropped)?
@@ -412,50 +412,60 @@ fn accept_one(env: &Env, st: &mut State, l: &mut UnixListener) Abort!void {
         s.close()
         return Ok()
     }
-    var body = List(u8).init(st.alloc)
-    if not proto.read_frame(&mut s, &mut body)? {
-        body.deinit()
-        s.close()
-        return Ok()
-    }
-    var req = match proto.decode_request(st.alloc, body.as_slice())? {
-        Some(r) => r,
-        None => {
-            reply(&mut s, 2, "", "charmi: this daemon speaks another protocol; run with --no-daemon\n")?
-            body.deinit()
-            s.close()
+    var c = Conn { id: st.next_conn, stream: s, body: List(u8).init(st.alloc) }
+    match proto.read_frame(&mut c.stream, &mut c.body) {
+        Ok(true) => {},
+        Ok(false) => {
+            c.deinit()
             return Ok()
+        },
+        Err(e) => {
+            c.deinit()
+            return Err(e)
+        },
+    }
+    var req = match proto.decode_request(st.alloc, c.body.as_slice()) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            _ = reply(&mut c.stream, 2, "", "charmi: this daemon speaks another protocol; run with --no-daemon\n")
+            c.deinit()
+            return Ok()
+        },
+        Err(e) => {
+            c.deinit()
+            return Err(e)
         },
     }
     match req.kind {
         Kind.Status => {
             defer var t = List(u8).init(st.alloc)
-            status_text(env, st, &mut t)?
-            reply(&mut s, 0, t.as_slice(), "")?
+            _ = status_text(env, st, &mut t)
+            _ = reply(&mut c.stream, 0, t.as_slice(), "")
         },
         Kind.Stop => {
             st.stopping = true
-            reply(&mut s, 0, "charmi daemon: stopping\n", "")?
+            _ = reply(&mut c.stream, 0, "charmi daemon: stopping\n", "")
         },
         Kind.Query => {
             let class = sched.class_of(req.argv.as_slice())
             req.deinit()
-            let id = st.next_conn
             st.next_conn +%= 1
             // Fair share by client process: the peer's pid would do, its connection id is as good for one queue.
-            st.queue.push(id, class, id as u64)?
-            return match st.conns.try_push(Conn { id: id, stream: s, body: body }) {
+            if st.queue.push(c.id, class, c.id as u64) is Err(e) {
+                c.deinit()
+                return Err(e)
+            }
+            return match st.conns.try_push(c) {
                 Ok(_) => Ok(),
-                Err((_, c)) => {
-                    c.deinit()
+                Err((_, c2)) => {
+                    c2.deinit()
                     Err(Abort.OutOfMemory)
                 },
             }
         },
     }
     req.deinit()
-    body.deinit()
-    s.close()
+    c.deinit()
     Ok()
 }
 
@@ -472,25 +482,30 @@ fn run_next(env: &Env, st: &mut State) Abort!bool {
         return Ok(true)
     }
     var c = st.conns.remove(i) ?? return Err(Abort.Internal)
-    if sys.client_gone(c.stream.raw_fd()) {
-        st.dropped +%= 1
-    } else {
-        var req = proto.decode_request(st.alloc, c.body.as_slice())? ?? {
-            st.queue.finish()
-            c.deinit()
-            return Ok(true)
-        }
-        defer var out = List(u8).init(st.alloc)
-        defer var err = List(u8).init(st.alloc)
-        let status = run_query(env, st, &req, &mut out, &mut err)?
-        req.deinit()
-        reply(&mut c.stream, status, out.as_slice(), err.as_slice())?
-        st.served +%= 1
-        enforce_memory(env, st)?
-    }
+    let r = serve_conn(env, st, &mut c)
     st.queue.finish()
     c.deinit()
+    r?
     Ok(true)
+}
+
+/// Answers one dequeued connection (nothing when its client is gone).
+fn serve_conn(env: &Env, st: &mut State, c: &mut Conn) Abort!void {
+    if sys.client_gone(c.stream.raw_fd()) {
+        st.dropped +%= 1
+        return Ok()
+    }
+    var req = match proto.decode_request(st.alloc, c.body.as_slice())? {
+        Some(r) => r,
+        None => return Ok(),
+    }
+    defer req.deinit()
+    defer var out = List(u8).init(st.alloc)
+    defer var err = List(u8).init(st.alloc)
+    let status = run_query(env, st, &req, &mut out, &mut err)?
+    reply(&mut c.stream, status, out.as_slice(), err.as_slice())?
+    st.served +%= 1
+    enforce_memory(env, st)
 }
 
 /// Unlinks the socket under the start lock (Lifecycle.tla `Shutdown`), so a client starting a new daemon never
@@ -512,25 +527,26 @@ fn shut_down(env: &Env, p: &dclient.Paths, l: UnixListener) void {
 pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
     var mib = DEFAULT_BUDGET_MIB
     var foreground = false
-    var k: usize = 0
-    while k < argv.len {
-        let a = argv[k]
-        if a == "--foreground" {
-            foreground = true
-        } else if a == "--memory" and k + 1 < argv.len {
-            k += 1
+    var in_memory = false
+    for a in argv {
+        if in_memory {
+            in_memory = false
             mib = 0
-            for b in argv[k] {
+            for b in a {
                 if b >= b'0' and b <= b'9' { mib = mib *% 10 +% ((b - b'0') as u64) }
             }
+        } else if a == "--foreground" {
+            foreground = true
+        } else if a == "--memory" {
+            in_memory = true
         }
-        k += 1
     }
     var p = dclient.paths(env)? ?? {
         add(stderr, "charmi daemon: not supported here (no runtime directory or platform support)\n")?
         return Ok(1)
     }
     defer p.deinit()
+    let budget = budget_of(env, mib)?
     var ready_fd: i32 = -1
     if not foreground {
         match sys.detach() {
@@ -541,11 +557,10 @@ pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
                 return Ok(1)
             },
         }
-        var log = List(u8).init(env.allocator())
+        defer var log = List(u8).init(env.allocator())
         add(&mut log, p.log.as_slice())?
         log.push(0)?
         _ = sys.redirect_output(log.as_slice())
-        log.deinit()
     }
     var l = match UnixListener.bind(env.net(), p.sock.as_slice()) {
         Ok(l) => l,
@@ -567,7 +582,7 @@ pub fn main(env: &Env, argv: [][]u8, stderr: &mut List(u8)) Abort!u8 {
         dropped: 0,
         fresh_states: 0,
         stats_walked: 0,
-        budget: budget_of(env, mib)?,
+        budget: budget,
         stopping: false,
         exe_id: dclient.build_id(env),
     }

@@ -45,7 +45,7 @@ def analyses(stderr: str) -> int:
 @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux: the daemon's exit is awaited with a pidfd")
 class CodeDaemon(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp")  # short: a unix socket path holds ~104 bytes
         self.work = os.path.join(self.tmp.name, "work")
         os.makedirs(os.path.join(self.work, ".git"))  # the workspace root
         for name, text in FILES.items():
