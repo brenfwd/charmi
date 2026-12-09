@@ -40,6 +40,7 @@ import sema.hir.HProgram
 import sema.hir.Hir
 import sema.items
 import sema.layout_checks
+import sema.lazy
 import sema.macro_check
 import sema.nominal
 import sema.public_names
@@ -177,14 +178,15 @@ pub fn run_phases(ck: &mut Checker, tm: &mut Timer) Abort!void {
     // 4. the generic linear pre-check of the `pub` generics
     fnbody.run_prechecks(ck)?
     tm.step("generic pre-checks")?
-    // 5. bodies, the members of constructed types that were used, then
-    // the error sets left unresolved
+    finish_bodies(ck, tm)
+}
+
+fn finish_bodies(ck: &mut Checker, tm: &mut Timer) Abort!void {
+    // 5. bodies, the members of constructed types and deferred std/dep
+    // functions that were reached, then the error sets left unresolved
     check_bodies(ck, tm)?
+    _ = drain_worklist(ck, tm)?
     tm.step("bodies")?
-    lazy_fns(ck)?
-    defaults.check_interface_defaults(ck)?  // interfaces type constructors made since
-    lazy_fns(ck)?
-    fnbody.drain_satisfies(ck)?  // types the bodies made outside an evaluation
     send.check_counted_contents(ck)?  // no scoped thread's handle in a `Shared`
     error_sets.resolve_all_error_sets(ck)?
     signatures.check_recursive_results(ck)?
@@ -192,6 +194,12 @@ pub fn run_phases(ck: &mut Checker, tm: &mut Timer) Abort!void {
     tests.check_test_params(ck)?  // X0002
     tests.build_test_runner(ck)?  // `charmc test` only
     entry.build_env_start(ck)?  // a `main(env: Env)` program
+    mark_pub_const_fns_used(ck)?
+    if drain_worklist(ck, tm)? {
+        send.check_counted_contents(ck)?
+        error_sets.resolve_all_error_sets(ck)?
+        signatures.check_recursive_results(ck)?
+    }
     macro_check.check_unread_groups(ck)?  // 6. brace arguments no phase read
     // 7. what name resolution of untaken branches found
     var bc = BodyChecker.init(ck.alloc, None, None, None, 0)
@@ -204,22 +212,66 @@ pub fn run_phases(ck: &mut Checker, tm: &mut Timer) Abort!void {
     tm.step("used members, error sets, tests")
 }
 
-/// True iff function `f` is declared in an optional dependency that is off.
-fn in_off_dependency(ck: &Checker, f: SymId) bool {
-    match ck.res.sym(f) {
-        Some(s) => match s.module {
-            Some(m) => visibility.in_off_package(ck, m),
-            None => false,
-        },
-        None => false,
+fn drain_worklist(ck: &mut Checker, tm: &mut Timer) Abort!bool {
+    var any = false
+    loop {
+        var progressed = false
+        while (ck.v.lazy_next as usize) < ck.insts.lazy_fns.len() or
+            (ck.v.deferred_next as usize) < ck.insts.deferred_fns.len() {
+            while (ck.v.lazy_next as usize) < ck.insts.lazy_fns.len() {
+                let s = *ck.insts.lazy_fns.get(ck.v.lazy_next as usize)?
+                ck.v.lazy_next +%= 1
+                let start = tm.body_start()
+                fnbody.check_fn_body(ck, s, None, None)?
+                tm.body(s, start)?
+                progressed = true
+                any = true
+            }
+            while (ck.v.deferred_next as usize) < ck.insts.deferred_fns.len() {
+                let s = *ck.insts.deferred_fns.get(ck.v.deferred_next as usize)?
+                ck.v.deferred_next +%= 1
+                let start = tm.body_start()
+                fnbody.check_fn_body(ck, s, None, None)?
+                tm.body(s, start)?
+                progressed = true
+                any = true
+            }
+        }
+        defaults.check_interface_defaults(ck)?
+        fnbody.drain_satisfies(ck)?
+        mark_vtables_used(ck)?
+        if not progressed and
+            (ck.v.lazy_next as usize) >= ck.insts.lazy_fns.len() and
+            (ck.v.deferred_next as usize) >= ck.insts.deferred_fns.len() {
+            break
+        }
     }
+    Ok(any)
 }
 
-fn lazy_fns(ck: &mut Checker) Abort!void {
-    var bc = BodyChecker.init(ck.alloc, None, None, None, 0)
-    let r = calls.check_lazy_fns(ck)
-    bc.deinit()
-    r
+fn mark_vtables_used(ck: &mut Checker) Abort!void {
+    defer var fns = List(hir.FnId).init(ck.alloc)
+    while (ck.v.vtables_next as usize) < ck.ifs.vtable_list.len() {
+        let vt = *ck.ifs.vtable_list.get(ck.v.vtables_next as usize)?
+        ck.v.vtables_next +%= 1
+        let t = *(ck.hir.vtable(vt) ?? continue)
+        for hf in ck.hir.typed_ids(hir.FnId, t.methods) { fns.push(hf)? }
+        for hc in ck.hir.typed_ids(hir.FnId, t.consumers) { fns.push(hc)? }
+        for he in ck.hir.exprs_of(t.consts) {
+            if ck.hir.expr(he) is Some(ex) and ex.kind is hir.HExprKind.FnRef(r) {
+                fns.push(r.func)?
+            }
+        }
+    }
+    for f in fns.as_slice() { lazy.use_hfn(ck, f, None)? }
+    Ok()
+}
+
+fn mark_pub_const_fns_used(ck: &mut Checker) Abort!void {
+    defer var hfns = List(hir.FnId).init(ck.alloc)
+    pub_const_fns(ck, &mut hfns)?
+    for f in hfns.as_slice() { lazy.use_hfn(ck, f, None)? }
+    Ok()
 }
 
 fn comptime_items(ck: &mut Checker, m: ModId) Abort!void {
@@ -334,20 +386,32 @@ fn push_ct_fn(ck: &Checker, s: SymId, instance: bool, out: &mut List(hir.FnId)) 
 /// constants of the types the modules declare -- in order, each once.
 fn pub_const_fns(ck: &Checker, out: &mut List(hir.FnId)) Abort!void {
     defer var syms = List(SymId).init(ck.alloc)
-    var m: u32 = 0
-    while (m as usize) < ck.res.mods.len() {
-        ck.res.order_of(ModId.try_from(m)?, &mut syms)?
-        m +%= 1
+    collect_active_const_syms(ck, &mut syms)?
+    defer var work = List(sema.ct.value.Value).init(ck.alloc)
+    defer var seen_objs = List(sema.ct.value.ObjId).init(ck.alloc)
+    for s in syms.as_slice() {
+        let Some(v) = pub_const_val(ck, s) else { continue }
+        work.push(v)?
+        collect_value_fns(ck, &mut work, &mut seen_objs, out)?
+    }
+    Ok()
+}
+
+fn collect_active_const_syms(ck: &Checker, syms: &mut List(SymId)) Abort!void {
+    for m in 0..ck.res.mods.len() {
+        let mm = ModId.try_from(m.truncate(u32))?
+        if not lazy.is_deferred_module(ck, mm) { ck.res.order_of(mm, syms)? }
     }
     for t in ck.syms.nominals.as_slice() {
-        let skip = match ck.ts.struct_of(t) {
-            Some(st) => st.constructed,
+        let (skip, tmod) = match ck.ts.struct_of(t) {
+            Some(st) => (st.constructed, st.module),
             None => match ck.ts.enum_of(t) {
-                Some(en) => en.constructed,
-                None => true,
+                Some(en) => (en.constructed, en.module),
+                None => (true, None),
             },
         }
         if skip or contains_param(&ck.ts, t)? { continue }
+        if tmod is Some(tm_id) and lazy.is_deferred_module(ck, tm_id) { continue }
         var ai = assoc_first(ck, t)
         while ai != ids.NONE {
             let a = *(ck.syms.struct_assoc_order.get(ai as usize) ?? break)
@@ -355,38 +419,45 @@ fn pub_const_fns(ck: &Checker, out: &mut List(hir.FnId)) Abort!void {
             ai = assoc_next(ck, ai)
         }
     }
-    defer var work = List(sema.ct.value.Value).init(ck.alloc)
-    defer var seen_objs = List(sema.ct.value.ObjId).init(ck.alloc)
-    for s in syms.as_slice() {
-        let x = ck.res.sym(s) ?? continue
-        if not x.is_pub { continue }
-        let resolve.SymKind.Const(cs) = x.kind else { continue }
-        if cs.value == ids.NONE { continue }
-        let cv = consts.const_value_of(ck, cs.value)
-        match cv.value {
-            CtVal.V(v) => work.push(v)?,
-            _ => continue,
-        }
-        while work.len() > 0 {
-            let cur = work.pop() ?? break
-            match cur {
-                sema.ct.value.Value.Fn(f) => {
-                    if mem.index_of(out.as_slice(), f).is_none() { out.push(f)? }
-                },
-                sema.ct.value.Value.Agg(a) => {
-                    let r = ck.ct.values.agg_of(a)
-                    var i: u32 = r.len
-                    while i > 0 {
-                        i -%= 1
-                        work.push(ck.ct.values.elem(a, i as i64))?
-                    }
-                },
-                sema.ct.value.Value.Enum(e) => work.push(ck.ct.values.enum_of(e).payload)?,
-                sema.ct.value.Value.Ref(r) => push_obj(ck, r.obj, &mut work, &mut seen_objs)?,
-                sema.ct.value.Value.Slice(r) => push_obj(ck, r.obj, &mut work, &mut seen_objs)?,
-                sema.ct.value.Value.Ptr(r) => push_obj(ck, r.obj, &mut work, &mut seen_objs)?,
-                _ => {},
-            }
+    Ok()
+}
+
+fn pub_const_val(ck: &Checker, s: SymId) ?sema.ct.value.Value {
+    let x = ck.res.sym(s) ?? return None
+    if not x.is_pub { return None }
+    let resolve.SymKind.Const(cs) = x.kind else { return None }
+    if cs.value == ids.NONE { return None }
+    match consts.const_value_of(ck, cs.value).value {
+        CtVal.V(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn collect_value_fns(
+    ck: &Checker,
+    work: &mut List(sema.ct.value.Value),
+    seen_objs: &mut List(sema.ct.value.ObjId),
+    out: &mut List(hir.FnId),
+) Abort!void {
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        match cur {
+            sema.ct.value.Value.Fn(f) => {
+                if mem.index_of(out.as_slice(), f).is_none() { out.push(f)? }
+            },
+            sema.ct.value.Value.Agg(a) => {
+                let r = ck.ct.values.agg_of(a)
+                var i: u32 = r.len
+                while i > 0 {
+                    i -%= 1
+                    work.push(ck.ct.values.elem(a, i as i64))?
+                }
+            },
+            sema.ct.value.Value.Enum(e) => work.push(ck.ct.values.enum_of(e).payload)?,
+            sema.ct.value.Value.Ref(r) => push_obj(ck, r.obj, work, seen_objs)?,
+            sema.ct.value.Value.Slice(r) => push_obj(ck, r.obj, work, seen_objs)?,
+            sema.ct.value.Value.Ptr(r) => push_obj(ck, r.obj, work, seen_objs)?,
+            _ => {},
         }
     }
     Ok()
@@ -682,15 +753,31 @@ fn phase1_module(ck: &mut Checker, m: ModId) Abort!void {
 /// The bootstrap raises Python's recursion limit here; charmc's pipeline thread
 /// has its stack already (record ).
 // Step 5: every function's body, in declaration order, each timed by `tm`.
+fn body_unchecked(ck: &Checker, sym: SymId) bool {
+    match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.body_state == resolve.BODY_UNCHECKED,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
 fn check_bodies(ck: &mut Checker, tm: &mut Timer) Abort!void {
+    // Mark every deferred function before checking any eager body so calls
+    // from earlier eager bodies immediately queue later deferred targets.
     var k: usize = 0
     while k < ck.syms.fn_order.len() {
         let f = *ck.syms.fn_order.get(k)?
-        if in_off_dependency(ck, f) {
-            // No taken code can call it (a use is K0002), so its body is neither
-            // checked nor compiled unless something checks it on demand.
+        if lazy.is_deferred_fn(ck, f) and body_unchecked(ck, f) and not state.fn_sema(ck, f).used {
             defaults.set_body_deferred(ck, f)?
-        } else {
+        }
+        k +%= 1
+    }
+    k = 0
+    while k < ck.syms.fn_order.len() {
+        let f = *ck.syms.fn_order.get(k)?
+        if not state.fn_sema(ck, f).body_deferred {
             let start = tm.body_start()
             fnbody.check_fn_body(ck, f, None, None)?
             tm.body(f, start)?
@@ -919,6 +1006,7 @@ pub fn check_program(
 /// `leak_check` (0 off, 1 on, 2 "all").
 pub const SemaMode = struct {
     pub tests: bool,
+    pub check_all: bool,
     pub test_roots: []ModId,
     pub test_runner: bool,
     /// `charmi bench`: the `bench` blocks instead of the `test` blocks.
@@ -935,6 +1023,7 @@ pub const SemaMode = struct {
 
 fn apply_mode(ck: &mut Checker, mode: SemaMode) Abort!void {
     if mode.tests { state.set_test_mode(ck, mode.test_roots, mode.test_runner)? }
+    ck.v.check_all = mode.check_all
     ck.v.bench_mode = mode.bench
     ck.v.fuzz_mode = mode.fuzz
     ck.v.leak_check = mode.leak_check

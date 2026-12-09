@@ -285,12 +285,14 @@ class DependencyTests(FeatureTest):
         self.assertEqual(self.run_ok(pkg), "fast\napp\n")
 
     def test_off_dependency_bodies_are_not_checked(self) -> None:
-        """An off dependency's function bodies are neither checked nor compiled; turned on, they are."""
+        """An off dependency's function bodies are neither checked nor compiled (even under `--all`); turned on, they are."""
         pkg = self.optional_app(APP_MAIN)
         self.write("util/src/util.charmi", 'pub fn word() []u8 { "quiet" }\n\n'
                    'pub fn broken() u32 {\n    let n: u32 = "not a number"\n    n\n}\n')
         self.assertEqual(self.run_ok(pkg), "fast\napp\n")
-        r = self.charmi("check", "--features", "tls", cwd=pkg)
+        r_off_all = self.charmi("check", "--all", cwd=pkg)
+        self.assertEqual(r_off_all.returncode, 0, r_off_all.stderr)
+        r = self.charmi("check", "--all", "--features", "tls", cwd=pkg)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[T0001]", r.stderr)
 
