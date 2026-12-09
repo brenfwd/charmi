@@ -52,7 +52,7 @@ pub fn main() i32 {
 """
 
 FILES = {
-    "pkg/charmi.toml": '[package]\nname = "inc"\nversion = "0.1.0"\n',
+    "pkg/charmi.toml": '[package]\nname = "inc"\nversion = "0.1.0"\n[lints]\nstyle = "allow"\ncomplexity = "allow"\n',
     "pkg/src/main.charmi": MAIN,
     "pkg/src/util.charmi": "pub fn twice(x: i32) i32 { x *% 2 }\n",
     "pkg/src/gen.charmi": "pub fn pick(comptime T: type, x: T) T { x }\n",
