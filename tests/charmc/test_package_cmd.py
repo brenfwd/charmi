@@ -249,7 +249,7 @@ class DebTest(PackageCase):
         self.assertEqual(members[0][1], b"2.0\n")
         with tar_of(members[1][1]) as t:
             control = t.extractfile("./control").read().decode()
-            self.assertEqual(t.extractfile("./conffiles").read(), b"/etc/greet/greet.toml\n")
+            self.assertNotIn("./conffiles", t.getnames(), "config files are created by postinst, never dpkg conffiles")
         self.assertIn("Package: greet\nVersion: 1.2.0\nArchitecture: amd64\nMaintainer: Ada <ada@example.com>\n",
                       control)
         for line in ("Recommends: cups", "Homepage: https://example.com/greet", "Description: Say hello to people"):
@@ -262,13 +262,49 @@ class DebTest(PackageCase):
             self.assertEqual(t.extractfile("./usr/bin/greet").read(), static_elf())
             man_gz = t.extractfile("./usr/share/man/man1/greet.1.gz").read()
             self.assertEqual(gzip.decompress(man_gz), b".TH GREET 1\n")
-        for want in ("./usr/bin/greet", "./etc/greet/greet.toml", "./usr/share/man/man1/greet.1.gz",
+        for want in ("./usr/bin/greet", "./usr/share/greet/etc-defaults/greet/greet.toml.default",
+                     "./usr/share/man/man1/greet.1.gz",
                      "./usr/share/doc/greet/LICENSE"):
             self.assertIn(want, names)
         self.assertNotIn("./usr/share/man/man1/greet.1", names)
+        self.assertNotIn("./etc/greet/greet.toml", names)
         sums = slurp(os.path.join(root, "target/package/SHA256SUMS"))
         self.assertIn(f"{hashlib.sha256(data).hexdigest()}  {DEB}\n", sums)
         self.assertEqual(slurp(self.deb(root) + ".sha256"), f"{hashlib.sha256(data).hexdigest()}  {DEB}\n")
+
+    def test_scripts_create_config_only_when_absent_and_purge_removes_it(self) -> None:
+        """Upgrading over an edited config never prompts: postinst creates it only when absent (the scripts run
+        against a scratch root: every quoted absolute path is rebased, the real /etc is never touched)."""
+        root = self.project("conf", DEB_MANIFEST)
+        self.assertEqual(self.package(root).returncode, 0)
+        members = ar_members(slurp(self.deb(root), "rb"))
+        with tar_of(members[1][1]) as t:
+            scripts = {n: t.extractfile("./" + n).read().decode() for n in ("postinst", "postrm")}
+        with tar_of(members[2][1]) as t:
+            default = t.extractfile("./usr/share/greet/etc-defaults/greet/greet.toml.default").read()
+        jail = tempfile.mkdtemp(prefix="deb-conf-")
+        self.addCleanup(shutil.rmtree, jail, True)
+        os.makedirs(os.path.join(jail, "usr/share/greet/etc-defaults/greet"))
+        with open(os.path.join(jail, "usr/share/greet/etc-defaults/greet/greet.toml.default"), "wb") as f:
+            f.write(default)
+        conf = os.path.join(jail, "etc/greet/greet.toml")
+
+        def run(script: str, *args: str) -> None:
+            text = scripts[script].replace("'/", f"'{jail}/")
+            self.assertNotIn("'/etc", text)
+            r = subprocess.run(["sh", "-c", text, script, *args], capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        run("postinst", "configure")  # fresh install
+        self.assertEqual(slurp(conf, "rb"), default)
+        with open(conf, "w") as f:
+            f.write("edited = true\n")
+        run("postinst", "configure", "1.0.0")  # upgrade over an edit
+        self.assertEqual(slurp(conf), "edited = true\n")
+        run("postrm", "remove")
+        self.assertTrue(os.path.exists(conf))
+        run("postrm", "purge")
+        self.assertFalse(os.path.exists(conf))
 
     @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
     def test_dpkg_reads_the_deb(self) -> None:
@@ -520,7 +556,7 @@ class ServiceTest(PackageCase):
         self.assertNotIn("LoadCredential", unit)
         control, data = self.deb_members(root)[1][1], self.deb_members(root)[2][1]
         with tar_of(control) as t:
-            self.assertEqual(t.extractfile("./conffiles").read(), b"/etc/greet/greet.env\n/etc/greet/greet.toml\n")
+            self.assertNotIn("./conffiles", t.getnames())
             postinst = t.extractfile("./postinst").read().decode()
             prerm = t.extractfile("./prerm").read().decode()
             self.assertIn(b"daemon-reload", t.extractfile("./postrm").read())
@@ -530,7 +566,7 @@ class ServiceTest(PackageCase):
         self.assertIn("systemctl disable --now 'greet.service'", prerm)
         with tar_of(data) as t:
             self.assertEqual(t.extractfile("./usr/" + UNIT).read().decode(), unit)
-            self.assertEqual(t.getmember("./etc/greet/greet.env").mode, 0o600)
+            self.assertEqual(t.getmember("./usr/share/greet/etc-defaults/greet/greet.env.default").mode, 0o600)
 
     def test_before_systemd_254_credentials_are_loaded_by_name(self) -> None:
         unit = self.unit_of(SERVICE_MANIFEST + 'systemd = 252\ncredentials = ["gemini_api_key"]\n')

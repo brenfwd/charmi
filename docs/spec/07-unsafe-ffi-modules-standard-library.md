@@ -177,7 +177,7 @@ artifacts, `LICENSE*` and `[package.dist] include` files—including `../` works
 reproducible), a `.sha256` per file and `SHA256SUMS`.  An optional `[package.dist] name` overrides the archive, `.deb`
 and `share/doc/` name while keeping the binary at `bin/<package.name>`.  A binary that is not fully static is refused.
 `[package.dist] formats = ["deb"]` (or `--format deb`) also writes `NAME_VERSION_ARCH.deb` for each Linux target,
-natively (no dpkg): it installs below `/usr`, `etc/` stays at `/etc` as conffiles, there is no `Depends`.  Its control
+natively (no dpkg): it installs below `/usr`, `etc/` files ship as defaults under `usr/share/NAME/etc-defaults/` that `postinst` copies to `/etc` only when absent (not dpkg conffiles, so an upgrade never prompts; `purge` removes them), there is no `Depends`.  Its control
 fields come from `[package]` `description`, `authors` (the first is the Maintainer), `homepage`, and `[package.dist.deb]
 recommends` / `suggests`; every key is optional, and a default is named in a note.  `formats = ["oci"]` (or `--format
 oci`) writes a from-scratch OCI image of the Linux targets, natively (no Docker): the layout directory
