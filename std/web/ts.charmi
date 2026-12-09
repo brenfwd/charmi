@@ -13,16 +13,20 @@
 // * a payload-free enum: `export type Name = "A" | "B";`; one with payloads: `"A" | { B: number } | { C: [number,
 //   string] }`;
 // * integers up to 32 bits, `usize`, `isize` and floats: `number`; a 64-bit (or wider) integer is a compile
-//   error at its field, since `JSON.parse` rounds it past 2^53 (send it as text, or narrow it); `bool`: `boolean`; `[]u8`, `Str`, `String`: `string`; slices, arrays and
-//   `List(T)`: `T[]`; tuples: `[A, B]`; `Map(String, V)`: `Record<string, V>`; a type with its own `to_json`:
-//   `unknown` (its JSON is its own).
+//   error at its field, since `JSON.parse` rounds it past 2^53 (send it as text, or narrow it); `bool`: `boolean`;
+//   `[]u8`, `Str`, `String`: `string`; slices, arrays, `List(T)` and `orm.Rows(T)`: `T[]`; tuples: `[A, B]`;
+//   `Map(String, V)`: `Record<string, V>`.
 //
-// Anything std.json cannot encode is a compile error naming the type and the field path, as is a type whose name
-// is not one TypeScript can use (a generic instance: give it a named struct) and two types with the same name.
+// Anything whose TypeScript shape cannot be derived (types std.json cannot encode, custom `to_json` methods,
+// structs with no `pub` fields, non-text `Map`s, `orm.First`, error unions, generic instances with no named
+// declaration, and two types with the same name) is a compile error naming the type and the field path, never `unknown`.
 
+import std.collections.List
+import std.collections.Map
 import std.db.orm
 import std.env.Env
 import std.io
+import std.json
 import std.json.derive
 import std.mem
 import std.meta
@@ -44,7 +48,11 @@ pub fn typescript(comptime types: []type) []u8 { typescript_with("", types) }
 pub fn typescript_with(comptime prelude: []u8, comptime types: []type) []u8 {
     comptime {
         var seen = meta.TypeSet.EMPTY
-        for t in types { seen = collect(t, seen, text.name(t)) }
+        for t in types {
+            let prob = ts_problem(t, text.name(t))
+            if prob.len > 0 { @compile_error_at(t, prob) }
+            seen = collect(t, seen, text.name(t))
+        }
         check_names(seen)
         var out = text.concat(HEADER, prelude)
         for t in seen.types { out = text.concat(out, text.concat("\n", declaration(t))) }
@@ -68,6 +76,8 @@ pub fn typescript_with_wire(
             if wire.is_message(t) {
                 wired = add(wired, t)
             } else {
+                let prob = ts_problem(t, text.name(t))
+                if prob.len > 0 { @compile_error_at(t, prob) }
                 seen = collect(t, seen, text.name(t))
             }
         }
@@ -107,13 +117,13 @@ fn collect(comptime T: type, comptime seen: meta.TypeSet, comptime path: []u8) m
     } else if derive.is_option(T) {
         collect(T.variants[0].payload, seen, path)
     } else if T.kind_of == .Struct {
-        comptime if seen.has(T) or T.has("to_json") {
+        comptime if seen.has(T) or is_unemittable_struct(T) {
             seen
         } else {
             collect_fields(T, seen.with(T), path)
         }
     } else if T.kind_of == .Enum {
-        comptime if seen.has(T) or T.has("to_json") {
+        comptime if seen.has(T) or is_unemittable_enum(T) {
             seen
         } else {
             collect_variants(T, seen.with(T), path)
@@ -121,6 +131,19 @@ fn collect(comptime T: type, comptime seen: meta.TypeSet, comptime path: []u8) m
     } else {
         seen
     }
+}
+
+fn is_unemittable_struct(comptime T: type) bool {
+    comptime {
+        T.has("to_json") or
+            T.fields.len == 0 or
+            T.has("ORM_ONE_ROW") or
+            mem.starts_with(u8, T.name, "std.collections.Map(")
+    }
+}
+
+fn is_unemittable_enum(comptime T: type) bool {
+    comptime { T.has("to_json") or mem.index_of(T.name, b'!').is_some() }
 }
 
 fn collect_fields(comptime T: type, comptime seen: meta.TypeSet, comptime path: []u8) meta.TypeSet {
@@ -180,15 +203,51 @@ fn ts_type(comptime T: type, comptime path: []u8) []u8 {
     } else if derive.is_option(T) {
         text.concat(ts_type(T.variants[0].payload, path), " | null")
     } else if T.kind_of == .Struct or T.kind_of == .Enum {
-        comptime if T.has("to_json") { "unknown" } else { ts_name(T) }
+        ts_named_type(T, path)
     } else {
         comptime @compile_error_at(T, no_json(T, path))
+    }
+}
+
+fn ts_named_type(comptime T: type, comptime path: []u8) []u8 {
+    comptime if named_problem(T, path).len > 0 {
+        comptime @compile_error_at(T, named_problem(T, path))
+    } else {
+        ts_name(T)
     }
 }
 
 fn no_json(comptime T: type, comptime path: []u8) []u8 {
     text.fmt(
         "web.typescript: `{}` at `{}` has no JSON form (std.json cannot encode it), so no TypeScript type",
+        (T, path),
+    )
+}
+
+fn custom_to_json_err(comptime T: type, comptime path: []u8) []u8 {
+    text.fmt(
+        "web.typescript: `{}` at `{}` defines `to_json`, so its TypeScript shape cannot be derived (help: declare a struct or enum of fields whose shape std.json derives instead)",
+        (T, path),
+    )
+}
+
+fn no_pub_fields_err(comptime T: type, comptime path: []u8) []u8 {
+    text.fmt(
+        "web.typescript: `{}` at `{}` has no `pub` fields (std.json cannot encode it), so no TypeScript type (help: mark the fields JSON writes `pub`)",
+        (T, path),
+    )
+}
+
+fn non_text_map_err(comptime T: type, comptime path: []u8) []u8 {
+    text.fmt(
+        "web.typescript: `{}` at `{}` has non-text keys: only `Map(String, V)` and `Map(Str, V)` encode as JSON objects",
+        (T, path),
+    )
+}
+
+fn one_row_err(comptime T: type, comptime path: []u8) []u8 {
+    text.fmt(
+        "web.typescript: `{}` at `{}` is an `orm.First` query handle, not a wire value (help: unwrap it with `.get()` or `.take()` and emit `?R` or `R`)",
         (T, path),
     )
 }
@@ -206,63 +265,56 @@ fn wide_int(comptime T: type, comptime path: []u8) []u8 {
     )
 }
 
-// Whether a wide integer is in `T` itself (through references, slices, arrays, lists, maps, tuples and options;
-// a struct or enum is checked at its own fields).
-fn holds_wide_int(comptime T: type) bool {
-    comptime if is_wide_int(T) {
-        true
-    } else if T.kind_of == .Ref or T.kind_of == .Slice or T.kind_of == .Array {
-        holds_wide_int(T.child)
-    } else if (derive.is_list(T) or derive.is_row_list(T)) {
-        holds_wide_int(list_item(T))
-    } else if derive.is_text_map(T) {
-        holds_wide_int(map_value(T))
-    } else if T.kind_of == .Tuple {
-        comptime {
-            var wide = false
-            for f in T.fields { if holds_wide_int(f.ty) { wide = true } }
-            wide
-        }
-    } else if derive.is_option(T) {
-        holds_wide_int(T.variants[0].payload)
+fn named_problem(comptime T: type, comptime path: []u8) []u8 {
+    comptime if T.kind_of == .Struct and T.has("ORM_ONE_ROW") {
+        one_row_err(T, path)
+    } else if T.kind_of == .Struct and mem.starts_with(u8, T.name, "std.collections.Map(") {
+        non_text_map_err(T, path)
+    } else if T.kind_of == .Enum and mem.index_of(T.name, b'!').is_some() {
+        no_json(T, path)
+    } else if T.has("to_json") {
+        custom_to_json_err(T, path)
+    } else if T.kind_of == .Struct and T.fields.len == 0 {
+        no_pub_fields_err(T, path)
     } else {
-        false
+        ""
     }
 }
 
-// `T`, the type of the field `at`; a compile error at `at` when `T` has no TypeScript form or holds an integer
-// TypeScript's `number` would round.
-fn at_field(comptime T: type, comptime at: Field, comptime path: []u8) type {
-    comptime if not has_ts(T) { comptime @compile_error_at(at, no_json(T, path)) }
-    comptime if holds_wide_int(T) { comptime @compile_error_at(at, wide_int(T, path)) }
-    T
+fn tuple_problem(comptime T: type, comptime path: []u8) []u8 {
+    comptime {
+        var msg: []u8 = ""
+        for f in T.fields {
+            if msg.len == 0 { msg = ts_problem(f.ty, path) }
+        }
+        msg
+    }
 }
 
-// Whether `ts_type(T)` has an answer.
-fn has_ts(comptime T: type) bool {
-    comptime if T.kind_of == .Bool or
-        T.kind_of == .Int or
-        T.kind_of == .Float or
-        T.kind_of == .Range {
-        true
+// Empty when `T` (through containers) has a TypeScript form and no wide integer, else the diagnostic message.
+fn ts_problem(comptime T: type, comptime path: []u8) []u8 {
+    comptime if T.kind_of == .Bool or T.kind_of == .Float or T.kind_of == .Range {
+        ""
+    } else if is_wide_int(T) {
+        wide_int(T, path)
+    } else if T.kind_of == .Int {
+        ""
     } else if derive.is_bytes(T) or derive.is_text(T) {
-        true
+        ""
     } else if T.kind_of == .Ref or T.kind_of == .Slice or T.kind_of == .Array {
-        has_ts(T.child)
-    } else if (derive.is_list(T) or derive.is_row_list(T)) {
-        has_ts(list_item(T))
+        ts_problem(T.child, path)
+    } else if derive.is_list(T) or derive.is_row_list(T) {
+        ts_problem(list_item(T), path)
     } else if derive.is_text_map(T) {
-        has_ts(map_value(T))
+        ts_problem(map_value(T), path)
     } else if T.kind_of == .Tuple {
-        comptime {
-            var ok = true
-            for f in T.fields { if not has_ts(f.ty) { ok = false } }
-            ok
-        }
+        tuple_problem(T, path)
     } else if derive.is_option(T) {
-        has_ts(T.variants[0].payload)
+        ts_problem(T.variants[0].payload, path)
+    } else if T.kind_of == .Struct or T.kind_of == .Enum {
+        named_problem(T, path)
     } else {
-        T.kind_of == .Struct or T.kind_of == .Enum
+        no_json(T, path)
     }
 }
 
@@ -297,10 +349,10 @@ fn struct_declaration(comptime T: type) []u8 {
         var out = text.fmt("export interface {} {{\n", ts_name(T))
         for f in T.fields {
             if not derive.skipped(T, f.name) {
-                let ty = ts_type(
-                    at_field(f.ty, f, text.fmt("{}.{}", (T, f.name))),
-                    text.fmt("{}.{}", (T, f.name)),
-                )
+                let path = text.fmt("{}.{}", (T, f.name))
+                let prob = ts_problem(f.ty, path)
+                if prob.len > 0 { @compile_error_at(f, prob) }
+                let ty = ts_type(f.ty, path)
                 out = text.concat(out, text.fmt("  {}: {};\n", (derive.key_of(T, f.name), ty)))
             }
         }
@@ -317,7 +369,10 @@ fn enum_declaration(comptime T: type) []u8 {
             first = false
             let key = derive.key_of(T, v.name)
             if v.has_payload {
-                let payload = ts_type(v.payload, text.fmt("{}.{}", (T, v.name)))
+                let path = text.fmt("{}.{}", (T, v.name))
+                let prob = ts_problem(v.payload, path)
+                if prob.len > 0 { @compile_error_at(T, prob) }
+                let payload = ts_type(v.payload, path)
                 out = text.concat(out, text.fmt("{{ {}: {} }}", (key, payload)))
             } else {
                 out = text.concat(out, text.fmt("\"{}\"", key))
@@ -447,4 +502,80 @@ test "orm.Rows of a row that owns text is an array of its row type" {
     testing.expect(mem.index_of_slice(u8, TS, "  rows: Note[];").is_some())?
     testing.expect(mem.index_of_slice(u8, TS, "export interface Note {").is_some())?
     testing.expect(mem.index_of_slice(u8, TS, "unknown").is_none())?
+}
+
+const DocStatus = enum { Pending, Ready, Failed }
+
+const TagNote = struct { label: String, auto_tag: bool }
+
+const PageKind = enum { Scan, Photo(u32), Crop([2]u32), Note(TagNote) }
+
+const PageRow = struct {
+    id: i32,
+    url: String,
+    dims: [2]u32,
+    kind: PageKind,
+    note: ?TagNote,
+    @json.field(name = "blank") is_blank: bool,
+}
+
+const PlainTag = struct { id: u32, weight: f64 }
+
+const DocRow = struct {
+    id: i32,
+    title: String,
+    status: DocStatus,
+    summary: ?String,
+    pages: orm.Rows(PageRow),
+    opt_pages: ?orm.Rows(PageRow),
+    plain_tags: orm.Rows(PlainTag),
+    marks: List(PageKind),
+    props: Map(String, u32),
+    pair: (u32, String),
+    @json.field(skip = true) internal: i64,
+}
+
+test "DocRow-like nested rows, lists, arrays, optionals, and enums golden" {
+    const TS = typescript(&[DocRow])
+    let want = text.concat(
+        HEADER,
+        \\
+        \\export interface DocRow {
+        \\  id: number;
+        \\  title: string;
+        \\  status: DocStatus;
+        \\  summary: string | null;
+        \\  pages: PageRow[];
+        \\  opt_pages: PageRow[] | null;
+        \\  plain_tags: PlainTag[];
+        \\  marks: PageKind[];
+        \\  props: Record<string, number>;
+        \\  pair: [number, string];
+        \\}
+        \\
+        \\export type DocStatus = "Pending" | "Ready" | "Failed";
+        \\
+        \\export interface PageRow {
+        \\  id: number;
+        \\  url: string;
+        \\  dims: number[];
+        \\  kind: PageKind;
+        \\  note: TagNote | null;
+        \\  blank: boolean;
+        \\}
+        \\
+        \\export type PageKind = "Scan" | { Photo: number } | { Crop: number[] } | { Note: TagNote };
+        \\
+        \\export interface TagNote {
+        \\  label: string;
+        \\  auto_tag: boolean;
+        \\}
+        \\
+        \\export interface PlainTag {
+        \\  id: number;
+        \\  weight: number;
+        \\}
+        \\
+    )
+    testing.expect_eq([]u8, want, TS)?
 }
