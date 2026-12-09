@@ -105,6 +105,7 @@ import lane_class
 import master_ci_plan
 import merge_drivers
 import merge_queue
+import precheck_run
 import precheck_slots
 import preflight_incr
 import base_results
@@ -747,9 +748,17 @@ def timed_out(timeout: float) -> str:
     return f"timed out after {timeout} s"
 
 
-def precheck_timeout_why(step: str, timeout: int) -> str:
-    return (f"{PRECHECK_TIMED_OUT}: `{step}` was still running after {timeout} s (the host is loaded); this is not a "
-            f"failure of the lane, add again")
+def precheck_timeout_why(step: str, stall: int) -> str:
+    return (f"{PRECHECK_TIMED_OUT}: `{step}` made no progress (no output, no CPU) for {stall} s (the host is loaded); "
+            f"this is not a failure of the lane, add again")
+
+
+def run_precheck_step(tree: str, argv: list[str], stall: int, name: str) -> tuple[bool, str]:
+    """(green, output) of a precheck step: started when memory covers its measured peak, killed only on a stall;
+    a stall is `timed_out(stall)` as the output."""
+    ran = precheck_run.run_admitted(argv, tree, stall, os.path.join(precheck_dir(), f"{name}-peak-kb"),
+                                    master_ci_plan.mem_available_gib, note=lambda why: print(f"queue: {why}", flush=True))
+    return ran.ok, timed_out(stall) if ran.stalled else ran.output
 
 
 def run_in(tree: str, argv: list[str], timeout: int) -> tuple[bool, str]:
@@ -791,13 +800,14 @@ def merged_precheck(top: str, tip: str, tree: str) -> str:
     if why:
         return why
     timeout = precheck_timeout(tree, seed_step_changed(top, tree))
-    ok, out = run_in(tree, [os.path.join(tree, "x"), "preflight"], timeout)
+    ok, out = run_precheck_step(tree, [os.path.join(tree, "x"), "preflight"], timeout, "preflight")
     if out == timed_out(timeout):
         return precheck_timeout_why("./x preflight", timeout)
     if not ok:
         return (f"fails `./x preflight` (`./x ratchet --update`, `./x fmt`, split a long file):\n"
                 f"{last_lines(out, 12)}")
-    ok, out = run_in(tree, ["sh", os.path.join(tree, "tools", "coord", "regen.sh"), "--no-commit"], timeout)
+    ok, out = run_precheck_step(tree, ["sh", os.path.join(tree, "tools", "coord", "regen.sh"), "--no-commit"], timeout,
+                                "regen")
     if out == timed_out(timeout):
         return precheck_timeout_why("regen.sh", timeout)
     drift = [line[3:] for line in git(tree, "status", "--porcelain", "--", *GENERATED_OUTPUTS).stdout.splitlines()]

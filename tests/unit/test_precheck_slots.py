@@ -160,7 +160,7 @@ class WarmSlotTest(unittest.TestCase):
         self.assertIn("add again", why)
         with mock.patch.object(qr, "merged_tree", return_value=""), \
                 mock.patch.object(qr, "seed_step_changed", return_value=True), \
-                mock.patch.object(qr, "run_in", return_value=(False, qr.timed_out(900))), \
+                mock.patch.object(qr, "run_precheck_step", return_value=(False, qr.timed_out(900))), \
                 mock.patch.object(qr, "precheck_timeout", return_value=900):
             self.assertTrue(qr.merged_precheck("top", "tip", "tree").startswith(qr.PRECHECK_TIMED_OUT))
 
