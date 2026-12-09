@@ -1,0 +1,416 @@
+// lsp.movesplit: `charmc move --split FILE`'s proposal: the top-level declarations of a large module file grouped
+// into new modules, written as a `--batch` file the user edits (renames a module, moves a line, deletes one to keep
+// it) and then applies.
+//
+// The grouping is generic, from the file alone:
+//   - section comments (`// -- reading the wire --`, `// == Stats ==`): each section is a module, named after its
+//     title; an `// -- end NAME --` line ends one;
+//   - otherwise each type (struct, enum, union, interface) with the fns and consts that mention it most;
+// a group smaller than `MIN_GROUP_LINES` stays, and so does what no group takes (imports, tests, the module's
+// opening comment, the declarations above the first section).
+
+import diagnostics.Abort
+import lsp.analysis.Analysis
+import lsp.features_navigation.mentions_word
+import lsp.index
+import lsp.jsonrpc
+import lsp.movetext.decl_lines
+import std.collections.List
+import std.env.Env
+import std.mem
+import std.testing
+
+const NONE: u32 = 0xffffffff
+
+/// A group of fewer lines than this is not worth a module of its own: it stays.
+pub const MIN_GROUP_LINES: u32 = 40
+
+/// The most words of a section title a module name takes.
+const NAME_WORDS: u32 = 3
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+fn u32_of(n: usize) u32 { u32.try_from(n) ?? NONE }
+
+/// A top-level declaration that can move, and the group it goes to (NONE: it stays).
+const Item = struct {
+    def: u32,
+    start: u32,
+    end: u32,
+    group: u32,
+}
+
+/// A proposed module: its name (a piece of `Groups.names`) and its size.
+const Group = struct {
+    name_start: u32,
+    name_end: u32,
+    lines: u32,
+    items: u32,
+}
+
+const Groups = linear struct {
+    names: List(u8),
+    groups: List(Group),
+
+    fn init(alloc: mem.Allocator) Groups {
+        Groups { names: List(u8).init(alloc), groups: List(Group).init(alloc) }
+    }
+
+    fn deinit(self: Self) void {
+        let Groups { names, groups } = self
+        names.deinit()
+        groups.deinit()
+    }
+
+    fn name(self: &Self, g: u32) []u8 {
+        let x = *(self.groups.get(g as usize) ?? return "")
+        self.names.as_slice().slice(x.name_start as usize, x.name_end as usize) ?? ""
+    }
+
+    /// The group named `nm`, added when there is none.
+    fn named(self: &mut Self, nm: []u8) Abort!u32 {
+        for g in 0..self.groups.len() {
+            if self.name(u32_of(g)) == nm { return Ok(u32_of(g)) }
+        }
+        let start = u32_of(self.names.len())
+        add(&mut self.names, nm)?
+        self.groups.push(Group {
+            name_start: start,
+            name_end: u32_of(self.names.len()),
+            lines: 0,
+            items: 0
+        })?
+        Ok(u32_of(self.groups.len() -% 1))
+    }
+}
+
+/// Whether a def of kind `k` with no parent is a declaration `charmc move` can move.
+fn movable_kind(k: u8) bool {
+    k == index.K_FN or
+        k == index.K_STRUCT or
+        k == index.K_ENUM or
+        k == index.K_UNION or
+        k == index.K_INTERFACE or
+        k == index.K_CONST
+}
+
+fn is_type_kind(k: u8) bool {
+    k == index.K_STRUCT or k == index.K_ENUM or k == index.K_UNION or k == index.K_INTERFACE
+}
+
+fn lines_in(text: []u8, start: u32, end: u32) u32 {
+    var n: u32 = 0
+    for b in text.slice(start as usize, end as usize) ?? "" {
+        if b == b'\n' { n +%= 1 }
+    }
+    n
+}
+
+/// The title of section comment `line` (`// -- reading the wire --`, `// == Stats ==`, `// ---- x`), as a module
+/// name into `out` (lower case words joined by `_`, at most `NAME_WORDS`, a leading "the" dropped); false when the
+/// line is not one.  `*ends` is set for an `// -- end NAME --` line.
+pub fn section_name(line: []u8, out: &mut List(u8), ends: &mut bool) Abort!bool {
+    out.clear()
+    *ends = false
+    var k: usize = 0
+    while k < line.len and (byte(line, k) == b' ' or byte(line, k) == b'\t') { k +%= 1 }
+    if not mem.starts_with(u8, line.slice(k, line.len) ?? "", "// ") { return Ok(false) }
+    k +%= 3
+    let rule = byte(line, k)
+    if (rule != b'-' and rule != b'=') or byte(line, k +% 1) != rule { return Ok(false) }
+    while k < line.len and byte(line, k) == rule { k +%= 1 }
+    title_words(line, k, rule, out, ends)
+}
+
+/// Closes the word in `out` from `word_start`: a leading "the", "a" or "end" is dropped (`*ends` for "end"); true when
+/// the word stays.
+fn end_word(out: &mut List(u8), word_start: usize, first: bool, ends: &mut bool) bool {
+    let w = out.as_slice().slice(word_start, out.len()) ?? ""
+    if not (first and (w == "the" or w == "a" or w == "end")) { return true }
+    if w == "end" { *ends = true }
+    out.truncate(if word_start > 0 { word_start -% 1 } else { 0 })
+    false
+}
+
+fn is_alnum(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9')
+}
+
+fn title_ends(c: u8, rule: u8) bool { c == rule or c == b'(' or c == 0 }
+
+fn to_lower(c: u8) u8 {
+    if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
+}
+
+/// The words of a section title starting at `k` into `out` (see `section_name`); false when there are none.  The
+/// title runs to the next rule character (or a `(` aside) or the end of the line.
+fn title_words(line: []u8, start: usize, rule: u8, out: &mut List(u8), ends: &mut bool) Abort!bool {
+    var k = start
+    var words: u32 = 0
+    var in_word = false
+    var first = true
+    var word_start: usize = 0
+    while k <= line.len {
+        let c = byte(line, k)
+        if is_alnum(c) {
+            if not in_word {
+                if words == NAME_WORDS { break }
+                if out.len() > 0 { add(out, "_")? }
+                word_start = out.len()
+                in_word = true
+            }
+            out.push(to_lower(c))?
+        } else if in_word {
+            in_word = false
+            if end_word(out, word_start, first, ends) { words +%= 1 }
+            first = false
+        }
+        if title_ends(c, rule) { break }
+        k +%= 1
+    }
+    if in_word { words +%= 1 }
+    Ok(words > 0 or *ends)
+}
+
+/// The movable top-level declarations of the analysis' file, in order.
+fn items_of(an: &Analysis, items: &mut List(Item)) Abort!void {
+    let ix = &an.ix
+    for d in index.module_scope(ix) {
+        let x = *(ix.def(d) ?? continue)
+        if x.parent != NONE or not movable_kind(x.kind) { continue }
+        // `module_scope` is by name: kept in the file's order (an insertion; a file has hundreds at most).
+        var at = items.len()
+        while at > 0 {
+            if (items.get(at -% 1) ?? break).start < x.start { break }
+            at -%= 1
+        }
+        items.push(Item { def: d, start: x.start, end: x.end, group: NONE })?
+        var k = items.len() -% 1
+        while k > at {
+            items.swap(k, k -% 1)
+            k -%= 1
+        }
+    }
+}
+
+/// Groups by section comment; false when the file has fewer than two sections.
+fn by_sections(text: []u8, items: &mut List(Item), gs: &mut Groups) Abort!bool {
+    defer var title = List(u8).init(gs.names.alloc)
+    var section: u32 = NONE
+    var sections: u32 = 0
+    var at: usize = 0
+    var it: usize = 0
+    while at < text.len {
+        let nl = mem.index_of(u8, text.slice(at, text.len) ?? "", b'\n') ?? (text.len -% at)
+        let line = text.slice(at, at +% nl) ?? ""
+        // Every item starting before this line belongs to the section open above it.
+        while it < items.len() {
+            let x = items.get_mut(it) ?? break
+            if x.start >= u32_of(at) { break }
+            x.group = section
+            it +%= 1
+        }
+        var ends = false
+        if section_name(line, &mut title, &mut ends)? {
+            if ends {
+                section = NONE
+            } else {
+                section = gs.named(title.as_slice())?
+                sections +%= 1
+            }
+        }
+        at = at +% nl +% 1
+    }
+    while it < items.len() {
+        if items.get_mut(it) is Some(x) { x.group = section }
+        it +%= 1
+    }
+    Ok(sections >= 2)
+}
+
+/// A type's module name: `ItemStack` is `item_stack`.
+fn snake(name: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    for k in 0..name.len {
+        let c = byte(name, k)
+        if c >= b'A' and c <= b'Z' {
+            if k > 0 and byte(name, k -% 1) != b'_' { add(out, "_")? }
+            out.push(c +% 32)?
+        } else {
+            out.push(c)?
+        }
+    }
+}
+
+/// Groups by type: each type with the declarations that mention it more than any other type.
+fn by_types(an: &Analysis, text: []u8, items: &mut List(Item), gs: &mut Groups) Abort!void {
+    let ix = &an.ix
+    defer var name = List(u8).init(gs.names.alloc)
+    defer var type_group = List(u32).init(gs.names.alloc)
+    for x in items.as_slice() {
+        let kind = (ix.def(x.def) ?? continue).kind
+        if is_type_kind(kind) {
+            snake(ix.name(x.def), &mut name)?
+            type_group.push(gs.named(name.as_slice())?)?
+        } else {
+            type_group.push(NONE)?
+        }
+    }
+    for i in 0..items.len() {
+        let x = *(items.get(i) ?? continue)
+        let own = *(type_group.get(i) ?? &NONE)
+        if own != NONE {
+            if items.get_mut(i) is Some(y) { y.group = own }
+            continue
+        }
+        let body = text.slice(x.start as usize, x.end as usize) ?? ""
+        var best: u32 = NONE
+        var best_uses: u32 = 0
+        for t in 0..items.len() {
+            let g = *(type_group.get(t) ?? continue)
+            if g == NONE { continue }
+            let uses = word_count(body, ix.name((items.get(t) ?? continue).def))
+            if uses > best_uses {
+                best = g
+                best_uses = uses
+            }
+        }
+        if items.get_mut(i) is Some(y) { y.group = best }
+    }
+}
+
+/// How often `w` occurs in `text` as a whole identifier.
+fn word_count(text: []u8, w: []u8) u32 {
+    if w.len == 0 { return 0 }
+    var n: u32 = 0
+    var rest = text
+    while mem.index_of_slice(u8, rest, w) is Some(k) {
+        let end = k +% w.len
+        if mentions_word(
+            rest.slice(if k > 0 { k -% 1 } else { 0 }, if end < rest.len { end +% 1 } else { end })
+                ?? "",
+            w,
+        ) {
+            n +%= 1
+        }
+        rest = rest.slice(end, rest.len) ?? ""
+    }
+    n
+}
+
+/// `file` without its `.charmi` extension.
+fn stem_of(file: []u8) []u8 {
+    if mem.ends_with(u8, file, ".charmi") { return file.slice(0, file.len -% 7) ?? file }
+    file
+}
+
+/// The new module `dir/NAME.charmi` into `dest`; `dir/STEM_NAME.charmi` when `NAME` is taken (or is the file itself).
+fn dest_path(env: &Env, dir: []u8, stem: []u8, name: []u8, dest: &mut List(u8)) Abort!void {
+    dest.clear()
+    add(dest, dir)?
+    add(dest, name)?
+    add(dest, ".charmi")?
+    if env.fs().exists(dest.as_slice()) or name == stem {
+        dest.clear()
+        add(dest, dir)?
+        add(dest, stem)?
+        add(dest, "_")?
+        add(dest, name)?
+        add(dest, ".charmi")?
+    }
+}
+
+/// The proposal for module file `path` (indexed in `an`, its text `text`) as `--batch` lines into `out`: a module per
+/// group in `path`'s directory; the number of moves proposed.
+pub fn propose(env: &Env, an: &Analysis, path: []u8, text: []u8, out: &mut List(u8)) Abort!u32 {
+    let alloc = out.alloc
+    defer var items = List(Item).init(alloc)
+    items_of(an, &mut items)?
+    defer var gs = Groups.init(alloc)
+    let how = if by_sections(text, &mut items, &mut gs)? {
+        "section comments"
+    } else {
+        gs.groups.clear()
+        gs.names.clear()
+        by_types(an, text, &mut items, &mut gs)?
+        "types and the declarations that mention them"
+    }
+    for x in items.as_slice() {
+        let g = gs.groups.get_mut(x.group as usize) ?? continue
+        let (s, e) = decl_lines(text, x.start, x.end)
+        g.lines +%= lines_in(text, s, e)
+        g.items +%= 1
+    }
+    // The directory and the stem of `path`: the modules go beside it.
+    let slash = mem.last_index_of(u8, path, b'/')
+    let dir = if slash is Some(k) { path.slice(0, k +% 1) ?? "" } else { "" }
+    let stem = stem_of(path.slice(dir.len, path.len) ?? "")
+    add(out, "# charmi move --split ")?
+    add(out, path)?
+    add(out, ": grouped by ")?
+    add(out, how)?
+    add(
+        out,
+        ".\n# Edit (rename a module, move or delete a line: a deleted line stays), then apply with\n",
+    )?
+    add(
+        out,
+        "#   charmi move --batch THIS_FILE   (or `charmi move --split FILE --apply` for the proposal as is)\n",
+    )?
+    defer var dest = List(u8).init(alloc)
+    var moves: u32 = 0
+    for g in 0..gs.groups.len() {
+        let gr = *(gs.groups.get(g) ?? continue)
+        if gr.lines < MIN_GROUP_LINES or gr.items == 0 { continue }
+        // The new module, beside `path`; `STEM_NAME` when `NAME` is taken (or is the file itself).
+        dest_path(env, dir, stem, gs.name(u32_of(g)), &mut dest)?
+        add(out, "\n# ")?
+        add(out, dest.as_slice())?
+        add(out, ": ")?
+        jsonrpc.put_u64(out, gr.items as u64)?
+        add(out, " declarations, ")?
+        jsonrpc.put_u64(out, gr.lines as u64)?
+        add(out, " lines\n")?
+        for x in items.as_slice() {
+            if x.group != u32_of(g) { continue }
+            add(out, path)?
+            add(out, ":")?
+            add(out, an.ix.name(x.def))?
+            add(out, "\t")?
+            add(out, dest.as_slice())?
+            add(out, "\n")?
+            moves +%= 1
+        }
+    }
+    Ok(moves)
+}
+
+test "a section comment names a module" (alloc: mem.Allocator) {
+    defer var out = List(u8).init(alloc)
+    var ends = false
+    testing.expect(section_name("// -- reading the wire -------------", &mut out, &mut ends)?)?
+    testing.expect_eq([]u8, "reading_the_wire", &out)?
+    testing.expect(not ends)?
+    let _ = section_name(
+        "// -- linear Stack decode / encode (NonItemComps) --",
+        &mut out,
+        &mut ends,
+    )?
+    testing.expect_eq([]u8, "linear_stack_decode", &out)?
+    let _ = section_name("// -- the public forms --", &mut out, &mut ends)?
+    testing.expect_eq([]u8, "public_forms", &out)?
+    let _ = section_name("// == Stats ==", &mut out, &mut ends)?
+    testing.expect_eq([]u8, "stats", &out)?
+    let _ = section_name("// -- end living --", &mut out, &mut ends)?
+    testing.expect(ends)?
+    testing.expect(not section_name("// a plain comment", &mut out, &mut ends)?)?
+    testing.expect(not section_name("let x = 1 -- 2", &mut out, &mut ends)?)?
+}
+
+test "a type's module name is snake case" (alloc: mem.Allocator) {
+    defer var out = List(u8).init(alloc)
+    snake("ItemStack", &mut out)?
+    testing.expect_eq([]u8, "item_stack", &out)?
+}
