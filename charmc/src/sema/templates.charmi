@@ -301,6 +301,56 @@ fn new_inst_sym(x: resolve.Symbol, owner: ?TypeId, display: Text) resolve.Symbol
     }
 }
 
+/// The instance of key text `key` (`instantiate`'s `sym<N>(<canonical args>)`), if one was made.
+fn existing_instance(ck: &Checker, key: []u8) ?SymId {
+    let k = ck.ast.names.find(key) ?? return None
+    ck.insts.instances.get(&k)
+}
+
+/// An existing instance, made ready for a call at `call_span`: declared, its deferred body checked when `body`.
+/// None when its signature needs this call (T0002, reported).
+fn ready_instance(ck: &mut Checker, found: SymId, call_span: Span, body: bool) Abort!?SymId {
+    if hfn_of(ck, found).is_none() and not signatures.ensure_declared(ck, found, Some(call_span))? {
+        return Ok(None)
+    }
+    if state.fn_sema(ck, found).body_deferred and ck.v.prechecking == 0 and body {
+        check_deferred_instance(ck, found, call_span)?
+    }
+    Ok(Some(found))
+}
+
+/// `dyn_instance`'s instance when it already exists, found from the canonical text of the arguments as the
+/// evaluator holds them, before they are frozen: a comptime loop that passes the same large value on every
+/// iteration (`look(env, i)` with `comptime env: Env`) then neither freezes a copy of it nor interns its key
+/// per call (the Tuff `loot_table` generator, 1 MB of `Env` per call, ran out of memory).  Canonical texts
+/// read values, not their storage, so a frozen value and its source have the same key; when they differ
+/// (`?`, a value canon cannot read) the lookup only misses, and the frozen path decides.
+fn reusable_dyn_instance(
+    ck: &mut Checker,
+    sym: SymId,
+    decl: ast.NodeId,
+    args: []DynArg,
+) Abort!?SymId {
+    var comptime_params: usize = 0
+    for pn in decl_params(&ck.ast, decl) {
+        let p = param_at(ck, pn) ?? return Ok(None)
+        if p.is_comptime { comptime_params +%= 1 }
+    }
+    if comptime_params != args.len { return Ok(None) }
+    defer var b = List(u8).init(ck.alloc)
+    put(&mut b, "sym")?
+    put_u(&mut b, sym.raw() as u64)?
+    put(&mut b, "(")?
+    let key_start = b.len()
+    for a in args {
+        if b.len() > key_start { put(&mut b, ",")? }
+        canonical_text(ck, a.v, a.ty, &mut b)?
+    }
+    put(&mut b, ")")?
+    if mem.find_bytes(&b, "?") is Some(_) { return Ok(None) }
+    Ok(existing_instance(ck, &b))
+}
+
 pub fn instantiate(
     ck: &mut Checker,
     sym: SymId,
@@ -325,21 +375,16 @@ pub fn instantiate(
         put(&mut b, "+")?
         put(&mut b, features)?
     }
+    // A hit interns nothing: the key of a large comptime value is megabytes, and a comptime loop asks for the
+    // same instance once per iteration.
+    if existing_instance(ck, &b) is Some(found) {
+        b.deinit()
+        return ready_instance(ck, found, call_span, body)
+    }
     let key = intern(&mut ck.ast, &b)?
     b.clear()
     module_dump.link_name(&ck.res, &ck.ds, sym, &mut b)?
     let link_base = b.len()
-    if ck.insts.instances.get(&key) is Some(found) {
-        b.deinit()
-        if hfn_of(ck, found).is_none() and
-            not signatures.ensure_declared(ck, found, Some(call_span))? {
-            return Ok(None)  // T0002: its signature needs this call
-        }
-        if state.fn_sema(ck, found).body_deferred and ck.v.prechecking == 0 and body {
-            check_deferred_instance(ck, found, call_span)?
-        }
-        return Ok(Some(found))
-    }
     if ck.insts.instantiating.len() >= MAX_INSTANCE_DEPTH {
         b.deinit()
         depth_error(ck, display, call_span)?
@@ -489,21 +534,19 @@ fn type_arg_constraint(
 /// parameters take none), made and checked now if new, exactly as a call
 /// with those arguments would make it; None after an error (reported).
 pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Abort!?FnId {
-    let decl = match ck.res.sym(sym) {
-        Some(x) => x.decl,
-        None => return Err(Abort.Internal),
-    }
+    let rs = ck.res.sym(sym) ?? return Err(Abort.Internal)
+    let (decl, module) = (rs.decl, rs.module)
     let owner = match fn_sym(ck, sym) {
         Some(f) => f.owner,
-        None => return Err(Abort.Internal),
-    }
-    let module = match ck.res.sym(sym) {
-        Some(x) => x.module,
         None => return Err(Abort.Internal),
     }
     let qual = match fn_sym(ck, sym) {
         Some(f) => f.qual_name,
         None => return Err(Abort.Internal),
+    }
+    if reusable_dyn_instance(ck, sym, decl, args)? is Some(found) {
+        let inst = ready_instance(ck, found, span, true)? ?? return Ok(None)
+        return Ok(hfn_of(ck, inst))
     }
     defer var binds = List(Binding).init(ck.alloc)
     defer var canon = List(u8).init(ck.alloc)

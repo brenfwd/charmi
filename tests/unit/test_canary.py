@@ -88,6 +88,30 @@ class CanaryTest(unittest.TestCase):
         err = canary.Err("T1", "f", 1, "x", "m")
         self.assertEqual(canary.new_errors([err, err], [err]), [err])
 
+    def test_generator_killed_for_memory_is_infra_not_new(self):
+        """K0203 `exit status 9` is the host killing a generator child for memory: retried once, then reported as
+        INFRA and not counted (the Tuff loot_table hold, 2026-12-09)."""
+        runs = os.path.join(self.tmp.name, "runs")
+        killed = diag("K0203", 0, "generator `loot_table` failed (exit status 9)")
+        path = fake_compiler(os.path.join(self.tmp.name, "c"), [diag("T0001", 2), killed])
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"echo run >> {runs}\n")
+        code, out = self.run_canary(path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("INFRA (not counted, killed for memory twice)", out)
+        with open(runs, encoding="utf-8") as f:
+            self.assertEqual(len(f.read().splitlines()), 2)  # the first check and its one retry
+
+    def test_checks_run_with_caches_off(self):
+        """Both compilers check cold: the compiler-keyed caches would replay the baseline's warm entries only."""
+        seen = os.path.join(self.tmp.name, "env")
+        path = fake_compiler(os.path.join(self.tmp.name, "c"), [diag("T0001", 2)])
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"echo \"$CHARMI_NO_CACHE\" > {seen}\n")
+        self.run_canary(path)
+        with open(seen, encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "1")
+
     def test_compiler_that_does_not_finish_is_red(self):
         code, out = self.run_canary(fake_compiler(os.path.join(self.tmp.name, "c"), [diag("T0001", 2)], finish=False))
         self.assertEqual(code, 1)
