@@ -177,7 +177,13 @@ fn spawn_serve(env: &Env) bool {
 
 /// Whether the user's config asks for the daemon to start on the first `charmi code`: `[daemon]` with
 /// `enabled = true` in `$XDG_CONFIG_HOME/charmi/config.toml` (default `~/.config`).
-pub fn auto_start(env: &Env) Abort!bool {
+pub fn auto_start(env: &Env) Abort!bool { config_says(env, "enabled") }
+
+/// Whether the user's config sends `charmc build|check|test|run` to the daemon: `[daemon]` with `build = true`.
+pub fn builds_forwarded(env: &Env) Abort!bool { config_says(env, "build") }
+
+/// Whether `[daemon]` `key = true` in the user's config.
+fn config_says(env: &Env, key: []u8) Abort!bool {
     defer var path = List(u8).init(env.allocator())
     add(&mut path, env.vars().get("XDG_CONFIG_HOME") ?? "")?
     if path.len() == 0 {
@@ -189,11 +195,11 @@ pub fn auto_start(env: &Env) Abort!bool {
         Ok(t) => t,
         Err(_) => return Ok(false),
     }
-    Ok(daemon_enabled(text.as_slice()))
+    Ok(daemon_key(text.as_slice(), key))
 }
 
-/// `enabled = true` inside the `[daemon]` table of a config file's text.
-pub fn daemon_enabled(text: []u8) bool {
+/// `key = true` inside the `[daemon]` table of a config file's text.
+pub fn daemon_key(text: []u8, key: []u8) bool {
     var in_daemon = false
     var rest = text
     while rest.len > 0 {
@@ -204,8 +210,9 @@ pub fn daemon_enabled(text: []u8) bool {
             in_daemon = line == "[daemon]"
             continue
         }
-        if in_daemon and mem.starts_with(line, "enabled") {
+        if in_daemon and mem.starts_with(line, key) {
             let eq = mem.index_of(u8, line, b'=') ?? continue
+            if str.trim(line.slice(0, eq) ?? "") != key { continue }
             return str.trim(line.slice(eq + 1, line.len) ?? "") == "true"
         }
     }
@@ -245,8 +252,45 @@ pub fn forward(
     Ok(Some(r.status))
 }
 
+/// Runs `argv` (a `charmc build|check|test|run` line, without `--daemon`) in the daemon, on this process's own
+/// stdin, stdout and stderr, so its output is the one-shot output byte for byte (a terminal stays a terminal).  The
+/// exit status, or None when no daemon took it and the caller runs it one-shot.  Ctrl-C ends this process; the
+/// daemon then sees its connection close and kills the run.
+pub fn forward_run(env: &Env, mode: Mode, argv: [][]u8) Abort!?u8 {
+    if mode == Mode.OneShot { return Ok(None) }
+    defer var p = paths(env)? ?? return Ok(None)
+    let conn = if mode == Mode.Start { connect_or_start(env, &p)? } else { connect(env, &p) }
+    defer var s = conn ?? return Ok(None)
+    defer var cwd = List(u8).init(env.allocator())
+    _ = csys.cwd_into(&mut cwd)
+    // The environment travels whole: the run sees exactly what one-shot would.
+    defer var vars = List(u8).init(env.allocator())
+    var it = env.vars()
+    while it.next() is Some((k, v)) {
+        add(&mut vars, k)?
+        add(&mut vars, "=")?
+        add(&mut vars, v)?
+        vars.push(0)?
+    }
+    defer var req = List(u8).init(env.allocator())
+    proto.encode_request(Kind.Run, cwd.as_slice(), argv, vars.as_slice(), &mut req)?
+    if not proto.write_frame(&mut s, req.as_slice()) { return Ok(None) }
+    if not sys.send_fds(s.raw_fd(), [0i32, 1i32, 2i32]) { return Ok(None) }
+    defer var body = List(u8).init(env.allocator())
+    if not proto.read_frame(&mut s, &mut body)? { return Ok(None) }
+    let r = proto.decode_reply(body.as_slice()) ?? return Ok(None)
+    // Only a refusal carries text (the run itself wrote to our descriptors).
+    if r.stderr.len > 0 {
+        _ = env.stderr().write_all(r.stderr)
+        return Ok(None)
+    }
+    Ok(Some(r.status))
+}
+
 test "the config turns the daemon on only inside [daemon]" {
-    std.testing.expect(daemon_enabled("[daemon]\nenabled = true\n"))?
-    std.testing.expect(not daemon_enabled("[other]\nenabled = true\n[daemon]\nmemory = 4\n"))?
-    std.testing.expect(not daemon_enabled("[daemon]\nenabled = false\n"))?
+    std.testing.expect(daemon_key("[daemon]\nenabled = true\n", "enabled"))?
+    std.testing.expect(not daemon_key("[other]\nenabled = true\n[daemon]\nmemory = 4\n", "enabled"))?
+    std.testing.expect(not daemon_key("[daemon]\nenabled = false\n", "enabled"))?
+    std.testing.expect(daemon_key("[daemon]\nbuild = true\n", "build"))?
+    std.testing.expect(not daemon_key("[daemon]\nbuilder = true\n", "build"))?
 }

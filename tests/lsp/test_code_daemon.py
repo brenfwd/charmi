@@ -54,6 +54,8 @@ class CodeDaemon(unittest.TestCase):
         os.makedirs(self.runtime, mode=0o700)
         self.env = dict(os.environ, XDG_RUNTIME_DIR=self.runtime, HOME=os.path.join(self.tmp.name, "home"))
         self.env.pop("XDG_CONFIG_HOME", None)
+        # The real cache: `run` links against the LLVM-libc built there.
+        self.env["XDG_CACHE_HOME"] = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
 
     def tearDown(self):
         self.stop()
@@ -146,6 +148,41 @@ class CodeDaemon(unittest.TestCase):
         self.stop()
         self.assertEqual([n for n in os.listdir(os.path.join(self.runtime, "charmi")) if n.endswith(".sock")], [])
         self.assertIn("not running", self.charmi("daemon", "status").stdout)
+
+    def test_check_runs_in_the_daemon_with_one_shot_output(self):
+        self.write("src/bad.charmi", "pub fn main() i32 { nope }\n")
+        for target in ("src/main.charmi", "src/bad.charmi"):
+            want = self.charmi("check", "--no-daemon", target)
+            got = self.charmi("check", "--daemon", target)
+            self.assertEqual((got.returncode, got.stdout, got.stderr), (want.returncode, want.stdout, want.stderr))
+        self.assertNotEqual(want.returncode, 0)
+        self.assertIn("builds started: 2\n", self.charmi("daemon", "status").stdout)
+
+    def test_a_run_whose_client_dies_is_killed(self):
+        self.write("src/wait.charmi", textwrap.dedent("""\
+            pub fn main(env: Env) !void {
+                defer env.finish()
+                var out = env.stdout()
+                out.write_all("ready\\n")?
+                var buf: [16]u8 = [0u8] ** 16
+                _ = env.stdin().read(&mut buf)
+            }
+            """))
+        self.charmi("daemon", "start")
+        argv = server_argv()[:-1] + ["run", "--daemon", "src/wait.charmi"]
+        client = subprocess.Popen(argv, cwd=self.work, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL)
+        try:
+            self.assertEqual(client.stdout.readline(), b"ready\n")  # the program runs, on the client's stdout
+            client.kill()
+            client.wait(TIMEOUT)
+            # The program shares the pipe: end of file once the daemon has killed it.  Its stdin is still open on
+            # our side, so nothing but the kill ends it.
+            self.assertEqual(client.stdout.read(), b"")
+        finally:
+            client.stdin.close()
+            client.stdout.close()
+        self.assertIn("builds cancelled (client gone): 1\n", self.charmi("daemon", "status").stdout)
 
     def test_a_stale_socket_file_is_replaced(self):
         self.charmi("daemon", "start")

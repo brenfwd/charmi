@@ -30,6 +30,8 @@ pub const Job = struct {
     pub client: u64,
     /// Arrival order.
     pub seq: u64,
+    /// Single-flight: jobs with the same nonzero key never run at once (0: no key).
+    pub key: u64,
 }
 
 const Served = struct {
@@ -44,6 +46,8 @@ pub const Queue = struct {
     /// Jobs running now and the most that may (the memory slots).
     pub mut running: usize,
     pub mut slots: usize,
+    /// False while the memory budget admits no more batch work: only interactive jobs start.
+    pub mut batch_ok: bool,
 
     pub fn init(alloc: mem.Allocator, slots: usize) Queue {
         Queue {
@@ -52,17 +56,23 @@ pub const Queue = struct {
             next_seq: 0,
             running: 0,
             slots: if slots == 0 { 1 } else { slots },
+            batch_ok: true,
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Queue { jobs, served, next_seq, running, slots } = self
+        let Queue { jobs, served, next_seq, running, slots, batch_ok } = self
         jobs.deinit()
         served.deinit()
     }
 
     pub fn push(self: &mut Self, slot: usize, class: Class, client: u64) Abort!void {
-        self.jobs.push(Job { slot: slot, class: class, client: client, seq: self.next_seq })?
+        self.push_keyed(slot, class, client, 0)
+    }
+
+    /// `push` with a single-flight key: the job waits while another job with `key` runs.
+    pub fn push_keyed(self: &mut Self, slot: usize, class: Class, client: u64, key: u64) Abort!void {
+        self.jobs.push(Job { slot: slot, class: class, client: client, seq: self.next_seq, key: key })?
         self.next_seq +%= 1
         Ok()
     }
@@ -97,18 +107,25 @@ pub const Queue = struct {
 
     /// The next job to start, removed from the queue and counted as running; None when the queue is empty or
     /// every slot is taken.
-    pub fn start_next(self: &mut Self) Abort!?Job {
-        if self.running >= self.slots or self.jobs.len() == 0 { return Ok(None) }
+    pub fn start_next(self: &mut Self) Abort!?Job { self.start_next_except(&[]) }
+
+    /// `start_next`, skipping every job whose key is in `busy` (the keys running now: single-flight).
+    pub fn start_next_except(self: &mut Self, busy: []u64) Abort!?Job {
+        if self.running >= self.slots { return Ok(None) }
         let all = self.jobs.as_slice()
-        var best: usize = 0
-        var job = all[0]
-        for i in 1..all.len {
-            if self.before(&all[i], &job) {
-                best = i
-                job = all[i]
+        var best: ?usize = None
+        for i in 0..all.len {
+            if all[i].key != 0 and mem.index_of(u64, busy, all[i].key) != None { continue }
+            if all[i].class == Class.Batch and not self.batch_ok { continue }
+            let better = match best {
+                Some(b) => self.before(&all[i], all.get(b) ?? continue),
+                None => true,
             }
+            if better { best = Some(i) }
         }
-        _ = self.jobs.remove(best)
+        let at = best ?? return Ok(None)
+        let job = *(all.get(at) ?? return Ok(None))
+        _ = self.jobs.remove(at)
         self.note_served(job.client)?
         self.running +%= 1
         Ok(Some(job))
@@ -181,6 +198,19 @@ test "no job starts beyond the slots, and a dropped job never starts" {
     q.finish()
     let d = q.start_next()?
     testing.expect(d.is_none() and q.jobs.len() == 0)?
+}
+
+test "a job waits while another with its key runs" {
+    defer var q = Queue.init(heap.page(), 4)
+    q.push_keyed(0, Class.Batch, 1, 7)?
+    q.push_keyed(1, Class.Batch, 2, 7)?
+    q.push_keyed(2, Class.Batch, 3, 9)?
+    let a = q.start_next_except(&[])?
+    let busy: [_]u64 = [7]
+    let b = q.start_next_except(&busy)?
+    let c = q.start_next_except(&busy)?
+    let slot_b = match b { Some(j) => j.slot, None => 99 }
+    testing.expect(a.is_some() and slot_b == 2 and c.is_none() and q.jobs.len() == 1)?
 }
 
 test "builds and test runs are batch work" {
