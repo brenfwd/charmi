@@ -43,11 +43,16 @@
 #
 # Started by the queue runner at once after each push it makes to the trunk (a fast lane, a batch, a revert:
 # `systemctl --user start --no-block charmi-master-ci.service`), and by the user timer charmi-master-ci.timer
-# (every 10 minutes) for anything else; the service runs the installed copy
-# ~/.local/bin/charmi-master-ci, so a checkout never rewrites the running script):
+# (every 10 minutes) for anything else; the service runs ~/.local/bin/charmi-master-ci, a
+# two-line wrapper that execs this script in the main checkout (vcs.py and coord/ sit beside it there):
 #
-#     install -m 755 tools/master_ci.sh ~/.local/bin/charmi-master-ci
+#     tools/coord/systemd/charmi-master-ci.service       -> ~/.config/systemd/user/ (a copy; nothing writes it)
 #     systemctl --user start charmi-master-ci.timer        # (enable it to survive a reboot)
+#
+# Memory kills: stage2 of the bootstrap peaks at 4-5 GB, a shard's scope at 8 GB; the two run side by side only with
+# master_ci_verdict.PARALLEL_NEED_GIB free, else one after the other.  A part that dies by SIGKILL is retried once,
+# alone; a second kill is `RED <stage>(oom)` (the machine: never bisected).  A SIGTERM before the verdict (the unit's
+# timeout) writes `<sha> INFRA master-ci-stopped(T1|T2)` and the unit restarts the run.
 #
 # Output, in ~/.cache/charmi-tmp/master-ci:
 #     <sha>.out       the summary: both tiers' tables and results, the bisect, the last line as in `latest`
@@ -308,6 +313,16 @@ record_if_gated "$sha"
 skip_run "$sha" && exit 0
 echo "$sha $(date -u +%FT%TZ)" > "$O/running"
 echo "master-ci: $sha"
+# A stop by SIGTERM (the unit's TimeoutStartSec, a restart) before the tier's verdict is INFRA, not a silent end: the
+# unit's Restart=on-failure starts the tier again (no <sha>.out yet), see tools/coord/systemd/charmi-master-ci.service.
+phase=T1  # T1 | T2 | none (a verdict is written)
+on_term() {
+    verdict_file=latest
+    [ "$phase" != T2 ] || verdict_file=latest-t2
+    [ "$phase" = none ] || echo "$sha INFRA master-ci-stopped($phase)" > "$O/$verdict_file"
+    exit 143
+}
+trap on_term TERM
 
 if [ ! -d "$W/.git" ] && [ ! -f "$W/.git" ]; then
     vcs -C "$R" git-worktree-add "$W" "$sha" || exit 1
@@ -546,6 +561,13 @@ again_if_late() {
     T1_SCALE=1
     return $rc
 }
+# again_if_killed NAME RC LOG FN: RC, or FN's status when the part died by SIGKILL (a memory kill: INFRA, not code):
+# FN once more, alone (the caller has waited for the other parts).  A second kill stays RED, labelled `(oom)`.
+again_if_killed() {
+    $VERDICT oom "${1}:${2}:${3}" || return "$2"
+    echo "master-ci: $sha $1 was SIGKILLed (memory) at load $(cut -d' ' -f1 /proc/loadavg); once more, alone"
+    "$4" "$CHARMI_CI_JOBS"
+}
 # t2_due: T2 runs on this master unless a newer one waits for its T1 and the last T2 verdict is recent (coalescing:
 # the newest trunk is tested first, but T2 is never starved for more than MASTER_CI_T2_MAX_AGE seconds).
 t2_due() {
@@ -619,6 +641,19 @@ shard_run() {
     # shellcheck disable=SC2086
     wait $pids
     i=0
+    while [ "$i" -lt "$n" ]; do  # a shard that was SIGKILLed (memory) runs once more, alone: all the others are done
+        i=$((i + 1))
+        $VERDICT oom "ci:$(cat "$O/$sha.fast-$i.log.rc"):$O/$sha.fast-$i.log" || continue
+        echo "master-ci: $sha shard $i was SIGKILLed (memory); once more, alone" >&2
+        mem_wait || true
+        shard=$(cat "$O/$sha.fast-$i.stages")
+        shard_arg=""
+        case $shard in *@*) shard_arg="--shard=${shard#*@}"; shard=${shard%@*} ;; esac
+        # shellcheck disable=SC2086
+        $SCOPE timeout "$timeout_s" ./ci.sh --no-preflight $ci_arg "--only=$shard" $shard_arg > "$O/$sha.fast-$i.log" 2>&1
+        echo $? > "$O/$sha.fast-$i.log.rc"
+    done
+    i=0
     while [ "$i" -lt "$n" ]; do
         i=$((i + 1))
         echo "ci:$(cat "$O/$sha.fast-$i.log.rc"):$O/$sha.fast-$i.log:$(cat "$O/$sha.fast-$i.stages")"
@@ -668,8 +703,9 @@ else
     heavy_wait
     rm -f "$O/wanted"
     echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
-    if $VERDICT serial "$(cut -d' ' -f1 /proc/loadavg)" "$CHARMI_CI_JOBS"; then
-        echo "master-ci: $sha load above $CHARMI_CI_JOBS: bootstrap, then the corpus"
+    avail_gib=$(awk '/^MemAvailable:/ { printf "%.1f", $2 / 1048576 }' /proc/meminfo)
+    if $VERDICT serial "$(cut -d' ' -f1 /proc/loadavg)" "$CHARMI_CI_JOBS" "$avail_gib"; then
+        echo "master-ci: $sha load above $CHARMI_CI_JOBS or ${avail_gib} GiB free: bootstrap, then the corpus"
         bootstrap_run "$CHARMI_CI_JOBS"
         b=$?
         t1_parts=$(t1_shards)
@@ -681,6 +717,7 @@ else
         b=$?
     fi
     again_if_late bootstrap "$b" bootstrap_run; b=$?
+    again_if_killed bootstrap "$b" "$O/$sha.bs.log" bootstrap_run; b=$?
     audit=0
     interp_audit "$sha" || audit=1
     # shellcheck disable=SC2046
@@ -688,6 +725,7 @@ else
 fi
 [ -n "$line" ] || line="$sha RED master-ci-verdict"  # the judge itself failed: say so, never GREEN
 release_slots
+phase=none
 verdict=$(echo "$line" | cut -d' ' -f2)
 fail=""
 [ "$verdict" != RED ] || fail=$(echo "$line" | cut -d' ' -f3-)
@@ -714,6 +752,8 @@ culprit=""
 ci_note=""
 if [ "$verdict" = INFRA ]; then
     bisect_note="out of time twice (load $(cut -d' ' -f1 /proc/loadavg)): the machine, not the code; no bisect"
+elif [ "$verdict" = RED ] && $VERDICT oom-only "$fail"; then
+    bisect_note="SIGKILLed (memory) twice, the second time alone: the machine, not a culprit; no bisect"
 elif [ "$verdict" = GREEN ]; then
     # a fast GREEN covers the corpus and what changed: a fast bisect may start there, a full one may not
     echo "$sha" > "$O/fast-green"
@@ -725,7 +765,7 @@ else
     vcs -C "$R" fetch origin "+refs/tags/green:refs/tags/green" 2>/dev/null
     if [ "$TIER" = fast ]; then good=$(green_ancestor fast-green t1-green); else good=$(green_ancestor t1-green); fi
     case " $fail " in *" ci.sh("*) ci_note="ci.sh died before its table (see $sha.main.log)" ;; esac
-    ci_stages=$(echo " $fail " | sed 's/ bootstrap / /g; s/ charmc-build / /g; s/ interp-audit / /g; s/ ci\.sh([^ ]*) / /g' \
+    ci_stages=$(echo " $fail " | sed 's/ [^ ]*(oom) / /g; s/ bootstrap / /g; s/ charmc-build / /g; s/ interp-audit / /g; s/ ci\.sh([^ ]*) / /g' \
         | xargs)
     case " $fail " in *" bootstrap "*) bs=1 ;; *) bs="" ;; esac
     if [ -z "$good" ]; then
@@ -820,6 +860,7 @@ echo "$line"
 # T2, after a T1 GREEN.  `green` (checkpoint tags, seed refreshes) and the VS Code artifact need both tiers GREEN.
 if [ "$verdict" = GREEN ] && [ "$TIER" = full ] && t2_due; then
     echo "$sha T2 $(date -u +%FT%TZ)" > "$O/running"
+    phase=T2
     t2_run "$CHARMI_CI_JOBS"
     a2=$?
     again_if_late T2 "$a2" t2_run; a2=$?
@@ -844,6 +885,7 @@ if [ "$verdict" = GREEN ] && [ "$TIER" = full ] && t2_due; then
         echo "T2 $line2"
     } >> "$O/$sha.out"
     echo "$line2" > "$O/latest-t2"
+    phase=none
     echo "T2 $line2"
 elif [ "$verdict" = GREEN ] && [ "$TIER" = full ]; then
     echo "T2 skipped: a newer master waits for its T1" >> "$O/$sha.out"
