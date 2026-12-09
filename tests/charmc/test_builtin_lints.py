@@ -3,7 +3,7 @@
 Each rule has a fixture tests/fmt_builtin/NAME.charmi (matches, then `// Not:` cases) with two goldens:
 NAME.findings (`charmc fmt --rule builtin --check`: only NAME's findings) and NAME.fixed (after `--fix` until
 nothing changes; the fixture itself for a report-only rule).  A second `--fix` changes nothing and nothing
-fixable is left.  The other tests cover the package settings: on by default, `[fmt.rules]`, groups, "fix",
+fixable is left.  The other tests cover the package settings: on by default, `[lints]`, groups, "fix",
 `--list`, `charmc check` and suppression.
 
     uv run python -m unittest tests.charmc.test_builtin_lints   (CHARMC=path overrides the binary;
@@ -121,7 +121,7 @@ class SettingsTests(Tmp):
         self.assertEqual(finding_rules(r.stderr), ["compound-assign", "needless-return"])
         self.assertIn("src/main.charmi:3:5: warning[compound-assign]: `x = x OP y` is `x OP= y`\n"
                       "  help: write the compound assignment (`x += y`, `x +%= y`, ..)\n"
-                      "  fix: b +%= 1 (`charmi fmt --fix` applies it)\n", r.stderr)
+                      "  fix: b +%= 1 (`charmi code fix` applies it)\n", r.stderr)
         self.write("lone/a.charmi", self.SRC)
         self.assertEqual(finding_rules(run(["--check", "a.charmi"], os.path.join(self.dir, "lone")).stderr), [])
 
@@ -175,14 +175,14 @@ class SettingsTests(Tmp):
                          "fn f(a: u32) u32 {\n    var b = a\n    b +%= 1\n    return b\n}\n\npub fn main() void {}\n")
 
     def test_rule_and_group_levels(self) -> None:
-        pkg = self.package('[fmt.rules]\nstyle = "allow"\ncompound-assign = "forbid"\n')
+        pkg = self.package('[lints]\nstyle = "allow"\ncompound-assign = "forbid"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 1)
         self.assertEqual(finding_rules(r.stderr), ["compound-assign"])
         self.assertIn("error[compound-assign]", r.stderr)
 
     def test_fix_level_rewrites_with_the_formatter(self) -> None:
-        pkg = self.package('[fmt.rules]\ncompound-assign = "fix"\n')
+        pkg = self.package('[lints]\ncompound-assign = "fix"\n')
         r = run([], pkg)
         self.assertIn("note[compound-assign]", r.stderr)
         self.assertIn("    b +%= 1\n", read(os.path.join(pkg, "src/main.charmi")))
@@ -192,11 +192,11 @@ class SettingsTests(Tmp):
         self.assertEqual(finding_rules(run(["--check", "src"], self.package("", src)).stderr), [])
         pkg = self.package('[fmt]\ngroups = ["pedantic"]\n', src)
         self.assertEqual(finding_rules(run(["--check", "src"], pkg).stderr), ["missing-docs"])
-        pkg = self.package('[fmt]\ngroups = ["pedantic"]\n\n[fmt.rules]\nmissing-docs = "allow"\n', src)
+        pkg = self.package('[fmt]\ngroups = ["pedantic"]\n\n[lints]\nmissing-docs = "allow"\n', src)
         self.assertEqual(finding_rules(run(["--check", "src"], pkg).stderr), [])
 
     def test_mistakes(self) -> None:
-        pkg = self.package('[fmt]\ngroups = ["pedantc"]\n\n[fmt.rules]\ntoo-long-fn = "fix"\n')
+        pkg = self.package('[fmt]\ngroups = ["pedantc"]\n\n[lints]\ntoo-long-fn = "fix"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         self.assertIn("charmi.toml:5: error: `fmt.groups` names `pedantc`, which is no group of built-in rules\n"
@@ -209,7 +209,7 @@ class SettingsTests(Tmp):
         self.assertEqual(finding_rules(r.stderr), [])
 
     def test_list(self) -> None:
-        r = run(["--list"], self.package('[fmt]\ngroups = ["restriction"]\n\n[fmt.rules]\nneedless-return = "allow"\n'))
+        r = run(["--list"], self.package('[fmt]\ngroups = ["restriction"]\n\n[lints]\nneedless-return = "allow"\n'))
         self.assertEqual(r.returncode, 0)
         rows = {line.split()[0]: line.split()[1:4] for line in r.stdout.splitlines()[1:]}
         self.assertEqual(rows["self-assign"], ["lint", "correctness", "yes"])
@@ -255,7 +255,7 @@ class SettingsTests(Tmp):
         p = subprocess.run([charmc(), "check", "src/main.charmi"], cwd=pkg, capture_output=True, text=True,
                            timeout=300)
         self.assertIn("warning[X0102]: `x = x OP y` is `x OP= y`\n --> src/main.charmi:3:5\n", p.stderr)
-        self.assertIn("= note: built-in rule `compound-assign` (style), fixed by `charmi fmt --fix` or the "
+        self.assertIn("= note: built-in rule `compound-assign` (style), fixed by `charmi code fix` or the "
                       "editor's quick fix; `// fmt-allow: compound-assign` silences it here", p.stderr)
 
 

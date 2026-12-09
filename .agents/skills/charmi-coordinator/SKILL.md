@@ -25,7 +25,7 @@ which every agent uses; do not repeat them in briefs.
 - **Delegate; don't do it yourself.** The coordinator doesn't write code or run builds inline. New requests made
   mid-wave go to a worker. When the user says "don't look into it yourself", don't read those files, not even to
   write the brief.
-- **Time box:** 2 h and ~100 turns per lane; an XL lane (cross-cutting feature, compiler threading, `charmi fix`
+- **Time box:** 2 h and ~100 turns per lane; an XL lane (cross-cutting feature, compiler threading, `charmi code fix`
   work, big codemod) gets 4 h and ~200 turns, named "XL" in the brief (`charmi-delegate`).
 - **Models:** the tier table (Claude and Gemini names) is in `charmi-delegate`. In Claude Code: Sonnet for
   well-specified lanes, tooling lanes, merges and reviewers; Opus for language features and deep compiler bugs;

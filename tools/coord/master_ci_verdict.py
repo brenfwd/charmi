@@ -28,7 +28,10 @@ import base_results  # noqa: E402
 from queue_runner import bootstrap_failures  # noqa: E402
 
 TIMEOUT = 124  # timeout(1)'s exit status: the run ran out of time
-KILLED = (137, 143)  # SIGKILL (a memory kill), SIGTERM (systemd stopping the scope after one)
+SIGKILLED = 137  # a memory kill (the kernel's OOM killer, or tools/coord/charmi-rss-guard)
+# what a log says when a child of the part was SIGKILLed (the part's own exit status is then often just 1)
+KILL_TEXT = re.compile(r"\b(Killed|SIGKILL)\b|signal 9\b|exit(?:ed)?(?: status| code)? (?:137|-9)\b|: -9 != 0\b")
+OOM = "(oom)"  # suffix of a RED stage a memory kill failed twice: the machine, not a code culprit; never bisected
 # Tier 1 reverts its culprit (fast_lane.REVERT_STAGES); tier 2 is logged.  T1 is what a broken trunk shows first:
 # the HEAD build, the bootstrap fixpoint, the corpus.  T2 is everything else ci.sh runs.
 T1_CI_STAGES = ("corpus",)
@@ -55,6 +58,18 @@ class Judgement(NamedTuple):
         if self.infra:
             return f"{sha} INFRA {' '.join(self.infra)}"
         return f"{sha} GREEN"
+
+
+def oom_killed(kind: str, rc: int, log: str) -> bool:
+    """A part that died by SIGKILL.  A ci part only counts when it says so by its exit status or has no table
+    (a test that prints `Killed` is a failure); the others (bootstrap, build, audit) also by their log."""
+    if rc == 0 or rc == TIMEOUT:
+        return False
+    if rc == SIGKILLED:
+        return True
+    if kind == "ci":
+        return TABLE_HEAD not in log and bool(KILL_TEXT.search(log))
+    return bool(KILL_TEXT.search(log))
 
 
 def stage_labels() -> dict:
@@ -96,7 +111,11 @@ def judge_ci(part: Part, labels: dict) -> tuple[list[str], list[str], dict]:
     if part.rc == TIMEOUT:
         return failing, stopped or list(part.stages) or ["ci.sh"], finished
     if not rows:
+        if oom_killed("ci", part.rc, part.log):
+            return [s + OOM for s in part.stages or ("ci.sh",)], [], {}
         return [f"ci.sh(exit-{part.rc},no-table)"], [], {}
+    if part.rc == SIGKILLED:
+        return [s + OOM for s in failing or part.stages or ("ci.sh",)], stopped, finished
     return failing or [f"ci.sh(exit-{part.rc})"], stopped, finished
 
 
@@ -118,7 +137,7 @@ def judge(parts: list[Part]) -> Judgement:
         if part.rc == TIMEOUT:
             infra.append(stage)
         elif part.rc != 0:
-            red.append(stage)
+            red.append(stage + OOM if oom_killed(part.kind, part.rc, part.log) else stage)
             finished[stage] = (bootstrap_failures(part.log) if part.kind == "bootstrap" else []) or [base_results.WHOLE]
         else:
             finished[stage] = []
@@ -169,9 +188,21 @@ def budget(path: str, part: str, default: int) -> int:
     return max(default, min(BUDGET_FACTOR * median, BUDGET_CAP_FACTOR * default))
 
 
-def run_serially(load: float, jobs: int) -> bool:
-    """Bootstrap and the corpus run one after the other when the host is already busier than `jobs` workers."""
-    return load > jobs
+SCOPE_GIB = 8  # a shard's MemoryMax
+BOOTSTRAP_PEAK_GIB = 5  # stage2's measured peak is 4.0-4.7 GB
+PARALLEL_NEED_GIB = 2 * SCOPE_GIB + BOOTSTRAP_PEAK_GIB  # the bootstrap beside two shards
+
+
+def run_serially(load: float, jobs: int, avail_gib: float = float("inf")) -> bool:
+    """Bootstrap and the corpus run one after the other when the host is already busier than `jobs` workers, or
+    lacks the memory for the bootstrap's peak beside the shards (stage2 was OOM-killed that way on c55ad5928)."""
+    return load > jobs or avail_gib < PARALLEL_NEED_GIB
+
+
+def is_oom_only(red: str) -> bool:
+    """Every failed stage of a RED line's stage list is an `(oom)` one: no code culprit to bisect for."""
+    stages = red.split()
+    return bool(stages) and all(s.endswith(OOM) for s in stages)
 
 
 def main(argv: list[str]) -> int:
@@ -184,6 +215,8 @@ def main(argv: list[str]) -> int:
     it = sub.add_parser("items")
     it.add_argument("sha")
     it.add_argument("stage")
+    oq = sub.add_parser("oom-only", help="exit 0 when every stage of a RED line's STAGES is an (oom) one")
+    oq.add_argument("stages")
     sub.add_parser("tiers", help="print `t1 STAGES` and `t2 STAGES`: the ci.sh stages of each tier")
     bd = sub.add_parser("budget", help="print the timeout in seconds for PART from the recorded times")
     bd.add_argument("times_file")
@@ -196,6 +229,9 @@ def main(argv: list[str]) -> int:
     sr = sub.add_parser("serial", help="exit 0 when LOAD is above JOBS (run the T1 parts one after the other)")
     sr.add_argument("load", type=float)
     sr.add_argument("jobs", type=int)
+    sr.add_argument("avail_gib", type=float, nargs="?", default=float("inf"))
+    oo = sub.add_parser("oom", help="exit 0 when KIND:RC:LOG died by SIGKILL (retry it once, alone)")
+    oo.add_argument("part", metavar="KIND:RC:LOG")
     a = ap.parse_args(argv)
     if a.cmd == "budget":
         print(budget(a.times_file, a.part, a.default))
@@ -204,7 +240,12 @@ def main(argv: list[str]) -> int:
         append_time(a.times_file, a.part, a.seconds)
         return 0
     if a.cmd == "serial":
-        return 0 if run_serially(a.load, a.jobs) else 1
+        return 0 if run_serially(a.load, a.jobs, a.avail_gib) else 1
+    if a.cmd == "oom-only":
+        return 0 if is_oom_only(a.stages) else 1
+    if a.cmd == "oom":
+        part = parse_part(a.part)
+        return 0 if oom_killed(part.kind, part.rc, part.log) else 1
     if a.cmd == "tiers":
         print("t1 " + ",".join(T1_CI_STAGES))
         print("t2 " + ",".join(T2_CI_STAGES))

@@ -1,7 +1,7 @@
 """Protocol method skeletons: C0005 quick fixes and declaration-header
 generators for `format` (`Format`), `eq` (`HasEq`), `hash`+`eql` (`Hashable`), and `wire_decode` /
 `wire_encode` (`std.wire`), each with placeholder bodies (`placeholders: true`, never applied by
-`charmc fix`)."""
+`charmi code fix`)."""
 
 from __future__ import annotations
 
@@ -164,7 +164,7 @@ class SkeletonsTest(unittest.TestCase):
             path = os.path.join(d, "skel.charmi")
             with open(path, "w") as f:
                 f.write(PROGRAM)
-            r = subprocess.run([compiler.charmc_binary(), "fix", "--dry-run", path], capture_output=True, text=True,
+            r = subprocess.run([compiler.charmc_binary(), "code", "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("would apply", r.stderr)

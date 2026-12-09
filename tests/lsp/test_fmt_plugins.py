@@ -1,6 +1,6 @@
 """fmt plugin findings in the language server (docs/tooling.md "fmt plugins", "In the editor"):
 diagnostics with source `charmi-fmt`, the rule name as the code and the severity of the rule's action after
-`[fmt.rules]`; the quick fixes "Apply fmt rule" (a rewrite) and "Allow NAME here" (`// fmt-allow: NAME`); the
+`[lints]`; the quick fixes "Apply fmt rule" (a rewrite) and "Allow NAME here" (`// fmt-allow: NAME`); the
 findings cache in the build cache's `fmt` namespace; the `fmtPlugins: false` initialization option.
 
     uv run python -m unittest tests.lsp.test_fmt_plugins
@@ -169,8 +169,17 @@ class FmtPluginsLspTest(unittest.TestCase):
         self.assertEqual(rewrite["message"], "call `println` on the writer\nrewrite: out.println(x.unwrap())")
 
     def test_rule_levels_come_from_the_manifest(self) -> None:
-        self.manifest('[fmt]\nplugins = ["rules.charmi"]\n\n[fmt.rules]\nunwrap = "forbid"\nno-page-alloc = "allow"\n')
+        self.manifest('[fmt]\nplugins = ["rules.charmi"]\n\n[lints]\nunwrap = "forbid"\nno-page-alloc = "allow"\n')
         self.assertEqual(summary(self.open(self.server())), [("println-method", 3, 5, 4), ("unwrap", 1, 5, 22)])
+
+    def test_unformatted_is_an_error_under_forbid_and_a_warning_otherwise(self) -> None:
+        text = "pub fn   main() void {}\n"
+        self.manifest('[lints]\nunformatted = "forbid"\n')
+        diags = self.open(self.server(), text)
+        self.assertEqual(summary(diags), [("unformatted", 1, 0, 0)])
+        self.assertIn("this file is not formatted", plugin_diags(diags)[0]["message"])
+        self.manifest("")
+        self.assertEqual(summary(self.open(self.server(), text)), [("unformatted", 2, 0, 0)])
 
     def test_rewrite_quick_fix(self) -> None:
         c = self.server()
@@ -230,7 +239,7 @@ class FmtPluginsLspTest(unittest.TestCase):
         again = os.stat(first)
         self.assertEqual((again.st_ino, again.st_mtime_ns), (stored.st_ino, stored.st_mtime_ns))
         # Another level for a rule is another entry.
-        self.manifest('[fmt]\nplugins = ["rules.charmi"]\n\n[fmt.rules]\nunwrap = "forbid"\n')
+        self.manifest('[fmt]\nplugins = ["rules.charmi"]\n\n[lints]\nunwrap = "forbid"\n')
         self.assertEqual(summary(self.open(self.server()))[2], ("unwrap", 1, 5, 22))
         self.assertEqual(len(self.entries()), 2)
 

@@ -1,4 +1,4 @@
-"""`charmc rename` and `charmc move` (w23 sprint section 8 #4, charmc/src/lsp/refactor.charmi): renames and moves
+"""`charmi code rename` and `charmi code move` (w23 sprint section 8 #4, charmc/src/lsp/refactor.charmi): renames and moves
 across the files of a package over the language server's reference index, Markdown ```charmi blocks included,
 checked again after writing and undone when a module got worse; and the editor's rename, which now edits the
 package's other files with the same occurrences."""
@@ -69,9 +69,12 @@ class RefactorTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_charmc(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([compiler.charmc_binary(), *args], cwd=self.tmp, capture_output=True, text=True,
-                              timeout=600)
+    def run_charmc(self, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run([compiler.charmc_binary(), "code", *args], cwd=self.tmp, capture_output=True, text=True,
+                              timeout=600, input=stdin)
+
+    def apply(self, *lines: str) -> subprocess.CompletedProcess:
+        return self.run_charmc("apply", "-", stdin="".join(line + "\n" for line in lines))
 
     def read(self, rel: str) -> str:
         with open(os.path.join(self.tmp, rel), encoding="utf-8") as f:
@@ -79,7 +82,8 @@ class RefactorTest(unittest.TestCase):
 
     def snapshot(self) -> dict[str, str]:
         out = {}
-        for d, _, names in os.walk(self.tmp):
+        for d, dirs, names in os.walk(self.tmp):
+            dirs[:] = [x for x in dirs if x != "target"]  # the transaction journal is not the tree
             for n in names:
                 p = os.path.join(d, n)
                 with open(p, encoding="utf-8") as f:
@@ -158,18 +162,11 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("3 edits in 3 files (2 analyses)", r.stderr)
 
     def test_a_map_renames_many_names_at_once(self):
-        with open(os.path.join(self.tmp, "renames.tsv"), "w", encoding="utf-8") as f:
-            f.write("# target\tnew\n"
-                    "util.helper\tdouble\n"
-                    "src/shapes.charmi:area\tsquare\n"
-                    # tools/std-renames.tsv's form: MODULE, OLD, NEW, KIND; `keep` is not a rename.
-                    "util\tPoint.y\tPoint.why\trename\tnote\n"
-                    "util\tPoint.x\tPoint.x\tkeep\tnote\n")
-        r = self.run_charmc("rename", "--map", "renames.tsv")
+        r = self.apply("# target new", "rename util.helper double", "rename src/shapes.charmi:area square",
+                       "rename util.Point.y why")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("rename 3 names: ", r.stderr)
         self.assertIn("(2 analyses)", r.stderr)
-        self.assertIn("1 lines of `renames.tsv` are not renames", r.stderr)
         main = self.read("src/main.charmi")
         self.assertIn("Point { x, why: 2 }", main)
         self.assertIn("util.double(p.x) +% helper() +% square(p.why)", main)
@@ -244,8 +241,7 @@ class RefactorTest(unittest.TestCase):
 
     def test_a_method_of_a_forwarded_type_is_renamed_through_the_forwarders(self):
         self.write_forwarded_deque()
-        self.write("renames.tsv", "seq\tDeque.with_capacity\tDeque.init_capacity\trename\nseq\tRing.with_capacity\tRing.init_capacity\trename\n")
-        r = self.run_charmc("rename", "--map", "renames.tsv")
+        r = self.apply("rename seq.Deque.with_capacity init_capacity", "rename seq.Ring.with_capacity init_capacity")
         self.assertEqual(r.returncode, 0, r.stderr)
         user = self.read("src/user.charmi")
         self.assertIn("Deque(u8).init_capacity(4)", user)
@@ -255,8 +251,7 @@ class RefactorTest(unittest.TestCase):
 
     def test_a_forwarder_is_renamed_with_its_uses(self):
         self.write_forwarded_deque()
-        self.write("renames.tsv", "coll\tDeque\tDequeue\trename\ncoll\tRing\tLoop\trename\n")
-        r = self.run_charmc("rename", "--map", "renames.tsv")
+        r = self.apply("rename coll.Deque Dequeue", "rename coll.Ring Loop")
         self.assertEqual(r.returncode, 0, r.stderr)
         user = self.read("src/user.charmi")
         self.assertIn("import coll.Dequeue", user)
@@ -303,8 +298,7 @@ class RefactorTest(unittest.TestCase):
                 n
             }
             """)
-        self.write("renames.tsv", "bag\tBag.make\tBag.init\trename\nbag\tBag.size\tBag.count\trename\n")
-        r = self.run_charmc("rename", "--map", "renames.tsv")
+        r = self.apply("rename bag.Bag.make init", "rename bag.Bag.size count")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("{ Self.init(self.items.alloc) }", self.read("src/bag.charmi"))
         bagged = self.read("src/bagged.charmi")
@@ -323,13 +317,10 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("pub const Spot = util.Spot", self.read("src/alias.charmi"))
 
     def test_a_map_with_a_bad_line_changes_nothing(self):
-        with open(os.path.join(self.tmp, "renames.tsv"), "w", encoding="utf-8") as f:
-            f.write("util.helper\tdouble\nutil.nothing\tx\nutil\tPoint.x\tShape.x\trename\n")
         before = self.snapshot()
-        r = self.run_charmc("rename", "--map", "renames.tsv")
+        r = self.apply("rename util.helper double", "rename util.nothing x")
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("renames.tsv:2: ", r.stderr)
-        self.assertIn("renames.tsv:3: `Shape.x` is not beside `Point.x`", r.stderr)
+        self.assertIn("apply.tsv:2: ", r.stderr)
         self.assertEqual(self.snapshot(), before)
 
     def test_the_trees_own_std_is_renamed(self):
@@ -339,7 +330,7 @@ class RefactorTest(unittest.TestCase):
         with open(os.path.join(self.tmp, "src/letters.charmi"), "w", encoding="utf-8") as f:
             f.write("import std.ascii\n\npub fn first(b: u8) bool { ascii.is_alpha(b) }\n")
         env = {k: v for k, v in os.environ.items() if k != "CHARMI_STDLIB"}
-        r = subprocess.run([compiler.charmc_binary(), "rename", "--dry-run", "std.ascii.is_alpha", "is_letter",
+        r = subprocess.run([compiler.charmc_binary(), "code", "rename", "--dry-run", "std.ascii.is_alpha", "is_letter",
                             "src", "std/ascii.charmi"], cwd=self.tmp, env=env, capture_output=True, text=True,
                            timeout=600)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -432,7 +423,7 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("+import shapes.Point", r.stdout)
         r = self.run_charmc("move", "src/util.charmi:Point", "src/shapes.charmi")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("(2 analyses), the edited modules check as before", r.stderr)
+        self.assertIn("(2 analyses); errors ", r.stderr)
         self.assertEqual(self.read("other/far.charmi"), "pub const Point = 1\n")
 
     def test_a_batch_of_moves_is_one_analysis(self):
@@ -450,7 +441,7 @@ class RefactorTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("move 5 declarations: ", r.stderr)
         self.assertEqual(r.stderr.count("made `k` pub"), 1)
-        self.assertIn("(2 analyses), the edited modules check as before", r.stderr)
+        self.assertIn("(2 analyses); errors ", r.stderr)
         util = self.read("src/util.charmi")
         self.assertIn("import shapes.next\n", util)
         self.assertNotIn("base", util)
@@ -472,6 +463,63 @@ class RefactorTest(unittest.TestCase):
         self.assertEqual(self.read("src/fresh.charmi"),
                          "// Points.\n\npub const Point = struct {\n    pub x: i32,\n    pub y: i32,\n}\n")
         self.assertIn("import fresh.Point\n", self.read("src/main.charmi"))
+
+    def write_sections(self):
+        # Two sections of enough code each, and a test block that stays and imports what moved.
+        body = "\n".join(f"    let v{i} = n +% {i}" for i in range(45))
+        self.write("src/big.charmi",
+                   "// Big.\n\nimport util\n\n// -- the reading part --------\n\n"
+                   f"/// Reads.\npub fn read_it(n: i32) i32 {{\n{body}\n    util.helper(v44)\n}}\n\n"
+                   "// -- Writing (wire form) --\n\n"
+                   f"fn write_it(n: i32) i32 {{\n{body}\n    read_it(v44)\n}}\n\n"
+                   "pub fn tiny() i32 { write_it(1) }\n")
+
+    def test_split_proposes_a_batch_by_section(self):
+        self.write_sections()
+        before = self.snapshot()
+        r = self.run_charmc("move", "--split", "src/big.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("src/big.charmi:read_it\tsrc/reading_part.charmi\n", r.stdout)
+        self.assertIn("src/big.charmi:write_it\tsrc/writing.charmi\n", r.stdout)
+        self.assertIn("src/big.charmi:tiny\tsrc/writing.charmi\n", r.stdout)
+        self.assertIn("# Edit", r.stdout)
+        self.assertEqual(self.snapshot(), before)  # a proposal writes nothing
+
+    def test_split_apply_moves_each_section(self):
+        self.write_sections()
+        r = self.run_charmc("move", "--split", "src/big.charmi", "--apply")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("move 3 declarations: ", r.stderr)
+        self.assertIn("errors ", r.stderr)
+        self.assertIn("pub fn read_it(n: i32) i32", self.read("src/reading_part.charmi"))
+        writing = self.read("src/writing.charmi")
+        self.assertIn("import reading_part.read_it\n", writing)
+        self.assertIn("pub fn tiny() i32 { write_it(1) }", writing)
+        self.assertNotIn("fn ", self.read("src/big.charmi"))
+
+    def test_split_of_a_file_without_groups_is_refused(self):
+        r = self.run_charmc("move", "--split", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("has no group to split off", r.stderr)
+
+    def test_a_refactor_analysis_serves_generators_from_the_cache(self):
+        # Without the `gen` cache every analysis ran every `[[build.generate]]` generator again (minutes on Tuff).
+        with open(os.path.join(self.tmp, "charmi.toml"), "a", encoding="utf-8") as f:
+            f.write('\n[[build.generate]]\nname = "tables"\nmodule = "tools.tables"\ninputs = ["data/*.csv"]\n')
+        self.write("data/nums.csv", "a,1\n")
+        self.write("src/tools/tables.charmi",
+                   "import std.build.gen\npub fn generate(comptime input: gen.GenInput) void {\n"
+                   "    let _ = input.read(\"data/nums.csv\")\n"
+                   "    gen.write(\"tables.charmi\", \"pub const ANSWER: i32 = 42\\n\")\n}\n")
+        cache = os.path.join(self.tmp, "xdg-cache")
+        env = dict(os.environ, XDG_CACHE_HOME=cache)
+        env.pop("CHARMI_NO_CACHE", None)
+        env.pop("CHARMI_CACHE_ONLY", None)
+        r = subprocess.run([compiler.charmc_binary(), "code", "move", "--dry-run", "util.Point", "src/shapes.charmi"],
+                           cwd=self.tmp, capture_output=True, text=True, timeout=600, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stored = [d for d, _, names in os.walk(cache) if names and os.sep + "gen" in d]
+        self.assertTrue(stored, f"no `gen` cache entry under {cache}")
 
     def test_a_batch_with_a_bad_line_changes_nothing(self):
         self.write("moves.tsv", "util.Point\tsrc/shapes.charmi\nutil.nothing\tsrc/shapes.charmi\nutil.Point\n")
@@ -643,7 +691,7 @@ class RefactorTest(unittest.TestCase):
             f.write("\npub const Point = 1\n")
         r = self.run_charmc("move", "util.Point", "src/shapes.charmi")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("the destination already declares `Point`: rename one first (`charmi rename util.Point NEW_NAME`)",
+        self.assertIn("the destination already declares `Point`: rename one first (`charmi code rename util.Point NEW_NAME`)",
                       r.stderr)
 
     def test_editor_rename_edits_the_package(self):

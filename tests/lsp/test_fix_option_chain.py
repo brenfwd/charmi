@@ -1,4 +1,4 @@
-"""`charmi fix` rewrites `x?.f` / `x?[i]` / `x?.m()` on an option to `(x?).f` (T0909, the quick fix of the
+"""`charmi code fix` rewrites `x?.f` / `x?[i]` / `x?.m()` on an option to `(x?).f` (T0909, the quick fix of the
 optional-chaining plan): the meaning today, and still the meaning once `?.` short-circuits.  An `E!T` receiver,
 an already parenthesized `(x?)` and a `?` not followed by `.` or `[` are left alone."""
 
@@ -71,15 +71,15 @@ class FixOptionChainTest(unittest.TestCase):
         self.assertIn("write `(x?).f` to keep returning `None`", r.stderr)
 
     def test_fix_wraps_the_option_receiver(self):
-        r = run("fix", self.path)
+        r = run("code", "fix", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("applied 4 fixes to", r.stderr)
         self.assertEqual(self.text(), AFTER)
         self.assertNotIn("T0909", run("check", self.path).stderr)
 
     def test_fix_is_idempotent(self):
-        run("fix", self.path)
-        r = run("fix", "--dry-run", self.path)
+        run("code", "fix", self.path)
+        r = run("code", "fix", "--dry-run", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.text(), AFTER)
 

@@ -1,4 +1,4 @@
-"""One-off migrations: `charmi fix --rule -` on a package that no longer type-checks after an API rename
+"""One-off migrations: `charmi code fix --rule -` on a package that no longer type-checks after an API rename
 (docs/tooling.md "One-off migrations").  The rules match by syntax, each rewrite is kept when it adds no error,
 modules only tests reach are rewritten too, and the work is counted (`--stats`), not timed."""
 
@@ -108,7 +108,7 @@ class FixMigrateTest(unittest.TestCase):
                               capture_output=True, text=True, timeout=600)
 
     def fix(self, rules: str) -> subprocess.CompletedProcess:
-        r = self.run_charmc("fix", "--allow-dirty", "--stats", "--rule", "-", stdin=rules)
+        r = self.run_charmc("code", "fix", "--stats", "--rule", "-", stdin=rules)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 

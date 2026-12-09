@@ -100,7 +100,7 @@ class CheckedHereTests(unittest.TestCase):
         self.assertFalse(sl.in_scope(f))
 
     def test_a_pub_package_declaration_is_read_and_is_not_public_api(self) -> None:
-        # `charmc move` writes `pub(package) ` when it widens: the declaration reader must see the item (a
+        # `charmi code move` writes `pub(package) ` when it widens: the declaration reader must see the item (a
         # type's methods stay owned by it) and not count it as public API.
         src = "pub(package) const P = struct {\n    pub fn new_like(o: &Self) Self { *o }\n}\n"
         self.assertEqual(rules_of(STD, src), [])

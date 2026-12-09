@@ -6,11 +6,11 @@
 //   `.MethodOn("Option", "unwrap")` matches any receiver whose type is an
 //   `Option` and `.Call("std.heap.page")` sees through imports, aliases and
 //   other modules.  The language server calls it on its own analysis.
-// * `check_package` is `charmc check`'s pass: the front end (to sema) again
-//   on the entry file, then `plugins.findings` on every file of the root
-//   package, each `.Lint` finding a X0102 warning and each `.Forbid` a X0101
-//   error.
+// * `check_package` is the driver's pass after sema, for every command:
+//   `plugins.findings` on every file of the root package, each `.Lint`
+//   finding a X0102 warning and each `.Forbid` a X0101 error.
 
+import build.buildcache
 import build.driver
 import build.driver.options
 import diagnostics
@@ -18,6 +18,7 @@ import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Span
 import fmt.builtin
+import fmt.diff
 import fmt.plugins
 import fmt.plugins_load
 import sema.hir
@@ -162,87 +163,128 @@ fn fn_name(ds: &Diagnostics, f: &hir.HFunction, out: &mut List(u8)) Abort!bool {
     Ok(out.len() > 0)
 }
 
-/// `charmc check`'s plugin pass over entry file `path` (compiled with
-/// `given`), after a check with no errors: the project's `[fmt] plugins` (charmi.toml around the current
-/// directory) over every file of the root package, with sema's facts.  Its
-/// findings go to `ds` (X0102, X0101); a problem loading the plugins is a
-/// message in `err`, and false.
-pub fn check_package(
-    env: &Env,
-    path: []u8,
-    given: &options.Options,
-    ds: &mut Diagnostics,
-    err: &mut List(u8),
-) Abort!bool {
+/// A mistake in `[lints]` or `[fmt]` of charmi.toml, or a fmt plugin that does not load.
+pub const CONFIG_CODE: []u8 = "X0104"
+
+// The cache namespace shared with the language server's findings; the key's `clean` word keeps them apart.
+const NS: []u8 = "fmt"
+
+// A file that had no finding under these rules: the cache holds this one byte for it.
+const CLEAN: []u8 = "0"
+
+/// The package lints of a compile, run after sema without errors by every command (`check`, `build`, `run`,
+/// `test`, `package`'s builds): the built-in rules (`unformatted` too) and the `[fmt] plugins` of the root package's
+/// charmi.toml over each of its files, at the levels of its `[lints]`, with sema's facts.  Findings are warnings
+/// (X0102) or errors (X0101); a mistake in the configuration is X0104.  A file without findings is remembered by its
+/// content (the build cache), so only changed files are linted again.
+pub fn check_package(env: &Env, res: &driver.Result, ds: &mut Diagnostics) Abort!void {
     let alloc = ds.alloc()
-    defer var set = plugins.Set.init(alloc)
-    // The entry file's own package, as the language server's: not the working directory's.
-    if not plugins_load.load_config_in(env, ds, plugins_load.dirname(path), &mut set, err)? {
-        return Ok(false)
-    }
-    if not reports(&set) { return Ok(true) }
-    if not plugins_load.start(env, &mut set, err)? { return Ok(false) }
-    // The analysis has its own diagnostics: the check reported them already.
-    defer var ads = Diagnostics.init(alloc)
-    defer var res = driver.Result.init(alloc)
-    // The check's own options (features, target, search paths), stopped after sema.
-    var opts = *given
-    opts.check_only = true
-    opts.front_only = true
-    // Sema's types and callees only serve the plugins' rules; the built-in ones read the syntax.
-    opts.resolve_only = not plugin_reports(&set)
-    opts.tests = true
-    let file = driver.read_source(env, path, &mut ads)? ?? return Ok(true)
-    res.set_file(file)
-    // A program with MAX_ERRORS errors stops the analysis early (`TooManyErrors`): the check printed them; the
-    // rules still see the files that were parsed (sema's facts only if it finished).
-    match driver.compile_file_stages(env, path, &opts, &mut res, &mut ads) {
-        Ok(_) | Err(Abort.TooManyErrors) => {},
-        Err(e) => return Err(e),
-    }
     defer var files = List(u32).init(alloc)
     for (_, ms) in res.scope.mods {
         if ms.under_std or ms.in_dep { continue }
         let sp = res.ast.span(ms.module) ?? continue
         if mem.index_of(u32, &files, sp.file).is_none() { files.push(sp.file)? }
     }
+    let first = *(files.get(0) ?? return Ok())
+    defer var set = plugins.Set.init(alloc)
+    defer var err = List(u8).init(alloc)
+    set.formatting = true
+    defer var dir = List(u8).init(alloc)
+    add(&mut dir, plugins_load.dirname(ds.file_path(first)))?
+    if not plugins_load.load_config_in(env, ds, dir.as_slice(), &mut set, &mut err)? or
+        (reports(&set) and not plugins_load.start(env, &mut set, &mut err)?) {
+        return config_error(ds, &err)
+    }
+    if not reports(&set) { return Ok() }
     var all_facts = List(plugins.Facts).init(alloc)
-    let found = match collect_files(&res, &ads, &files, &mut all_facts) {
-        Ok(_) => lint_files(&mut set, &ads, &files, &all_facts, ds),
+    let with_facts = plugin_reports(&set)
+    let collected = if with_facts { collect_files(res, ds, &files, &mut all_facts) } else { Ok() }
+    let found = match collected {
+        Ok(_) => lint_files(env, &mut set, ds, &files, &all_facts, with_facts),
         Err(e) => Err(e),
     }
     let empty = for f in all_facts.drain() { f.deinit() }
     empty.free_empty()
-    found?
-    Ok(true)
+    found
 }
 
-// The plugins' findings in each file of `files` (source ids of `ads`, with sema's `facts` in the same order) as
-// diagnostics of `ds`.
+// The configuration problems in `err` (`charmi.toml:7: error: ..` lines) as one error.
+fn config_error(ds: &mut Diagnostics, err: &List(u8)) Abort!void {
+    let msg = ds.text(err.as_slice())?
+    let id = ds.open_error(CONFIG_CODE, msg, None, diagnostics.EMPTY)?
+    ds.close(id)
+}
+
+// The findings in each file of `files` (source ids of `ds`; `facts` in the same order when `with_facts`) as
+// diagnostics of `ds`; a file the cache knows to be clean is skipped.
 fn lint_files(
+    env: &Env,
     set: &mut plugins.Set,
-    ads: &Diagnostics,
+    ds: &mut Diagnostics,
     files: []u32,
     facts: []plugins.Facts,
-    ds: &mut Diagnostics,
+    with_facts: bool,
 ) Abort!void {
     let alloc = ds.alloc()
     defer var fs = plugins.Findings.init(alloc)
+    defer var fp = List(u8).init(alloc)
+    set.fingerprint(&mut fp)?
     var k: usize = 0
     for file in files {
-        let known = facts.get(k) ?? break
+        let known: ?&plugins.Facts = if with_facts { facts.get(k) } else { None }
         k +%= 1
+        if with_facts and known.is_none() { break }
         fs.clear()
-        let fpath = ads.file_path(file)
-        let text = ads.file_text(file)
+        let fpath = ds.file_path(file)
+        let text = ds.file_text(file)
+        defer var key = List(u8).init(alloc)
+        let cached = clean_key(env, &fp, text, known, &mut key)?
+        if cached and is_clean(env, &key) { continue }
         // The failures of the rules' code are `charmc fmt`'s to report: the check only lints.
         defer var failures = List(u8).init(alloc)
-        if not plugins.findings(alloc, set, fpath, text, Some(known), &mut fs, &mut failures)? {
+        if not plugins.findings(alloc, set, fpath, text, known, &mut fs, &mut failures)? {
             continue
         }
-        if fs.items.len() > 0 { report(ds, set, fpath, text, &fs)? }
+        if fs.items.len() > 0 {
+            report(ds, set, file, &fs)?
+        } else if cached and failures.len() == 0 {
+            let _ = buildcache.store_here(env, NS, &key, CLEAN)
+        }
     }
     Ok()
+}
+
+// The cache key of a clean file: its text, the rules' fingerprint `fp` and sema's facts about it; false when the
+// cache is off or the compiler cannot be told.
+fn clean_key(
+    env: &Env,
+    fp: []u8,
+    text: []u8,
+    facts: ?&plugins.Facts,
+    out: &mut List(u8),
+) Abort!bool {
+    if not buildcache.active(env, NS) { return Ok(false) }
+    let alloc = out.alloc
+    defer var compiler = List(u8).init(alloc)
+    if not buildcache.compiler_id(env, &mut compiler) { return Ok(false) }
+    defer var parts = List(u8).init(alloc)
+    defer var d = List(u8).init(alloc)
+    add(&mut parts, "clean ")?
+    if buildcache.digest(text, &mut d).is_err() { return Err(Abort.OutOfMemory) }
+    buildcache.push_word(&mut parts, &d)?
+    d.clear()
+    defer var rules = List(u8).init(alloc)
+    add(&mut rules, fp)?
+    if facts is Some(f) { f.fingerprint(&mut rules)? }
+    if buildcache.digest(&rules, &mut d).is_err() { return Err(Abort.OutOfMemory) }
+    buildcache.push_word(&mut parts, &d)?
+    buildcache.key_of(NS, &compiler, &parts, out)?
+    Ok(true)
+}
+
+fn is_clean(env: &Env, key: &List(u8)) bool {
+    defer var payload = List(u8).init(key.alloc)
+    buildcache.load_here(env, NS, key, &mut payload) and payload.as_slice() == CLEAN
 }
 
 // Whether some rule of `set` is a `.Lint` or a `.Forbid` (rewrites are
@@ -268,15 +310,44 @@ fn plugin_reports(set: &plugins.Set) bool {
     false
 }
 
-// The `.Lint` and `.Forbid` findings `fs` of file `path` (`text`) as diagnostics of `ds`.
-fn report(
-    ds: &mut Diagnostics,
-    set: &plugins.Set,
-    path: []u8,
-    text: []u8,
-    fs: &plugins.Findings,
-) Abort!void {
-    let file = ds.add_file_bytes(path, text)?
+// The end of the line of `text` that offset `at` is on.
+fn line_end(text: []u8, at: u32) u32 {
+    var i = at as usize
+    while i < text.len and text[i] != b'\n' { i +%= 1 }
+    u32.try_from(i) ?? 0
+}
+
+fn fpath_of(ds: &Diagnostics, file: u32) []u8 { ds.file_path(file) }
+
+// How many lines of `charmc fmt`'s diff the `unformatted` finding shows.
+const DIFF_LINES: u32 = 24
+
+// A note on `id` with the diff `charmc fmt --check` shows for `text` and its formatted form (cut after DIFF_LINES).
+fn add_diff_note(ds: &mut Diagnostics, id: u32, file: u32, text: []u8, formatted: []u8) Abort!void {
+    defer var path = List(u8).init(ds.alloc())
+    add(&mut path, ds.file_path(file))?
+    defer var full = List(u8).init(ds.alloc())
+    diff.unified(ds.alloc(), text, formatted, path.as_slice(), path.as_slice(), &mut full)?
+    var lines: u32 = 0
+    var end: usize = 0
+    while end < full.len() and lines < DIFF_LINES {
+        if full[end] == b'\n' { lines +%= 1 }
+        end +%= 1
+    }
+    let m = ds.mark()
+    ds.push("`charmi fmt` would change this file:\n")?
+    ds.push(full.as_slice().slice(0, end) ?? "")?
+    if end < full.len() { ds.push("...")? }
+    let note = ds.since(m)
+    ds.add_note(id, note)
+}
+
+// The `.Lint` and `.Forbid` findings `fs` of file `file` as diagnostics of `ds`.
+fn report(ds: &mut Diagnostics, set: &plugins.Set, file: u32, fs: &plugins.Findings) Abort!void {
+    // A copy: the diagnostics below grow `ds`.
+    defer var own_text = List(u8).init(ds.alloc())
+    add(&mut own_text, ds.file_text(file))?
+    let text = own_text.as_slice()
     for f in fs.items {
         let forbid = f.level == plugins.Level.Forbid
         if not forbid and f.level != plugins.Level.Lint { continue }
@@ -284,7 +355,9 @@ fn report(
         let name = set.text(r.name)
         let own = fs.detail_of(&f)
         let msg = ds.text(if own.len > 0 { own } else { set.text(r.message) })?
-        let sp = Span { file: file, start: f.at, end: f.end, expansion: diagnostics.NONE }
+        let unformatted = set.text(r.name) == plugins.UNFORMATTED
+        let end = if unformatted { line_end(text, f.at) } else { f.end }
+        let sp = Span { file: file, start: f.at, end: end, expansion: diagnostics.NONE }
         let id = if forbid {
             ds.open_error(FORBID_CODE, msg, Some(sp), diagnostics.EMPTY)?
         } else {
@@ -299,7 +372,7 @@ fn report(
                 ds.push(builtin.group_name(g))?
                 ds.push(")")?
                 if f.rewritten {
-                    ds.push(", fixed by `charmi fmt --fix` or the editor's quick fix")?
+                    ds.push(", fixed by `charmi code fix` or the editor's quick fix")?
                 }
             },
             None => {
@@ -311,11 +384,12 @@ fn report(
         ds.push("; `// fmt-allow: ")?
         ds.push(name)?
         if builtin.needs_reason(name) { ds.push(" REASON")? }
-        ds.push("` silences it here, `[fmt.rules] ")?
+        ds.push("` silences it here, `[lints] ")?
         ds.push(name)?
         ds.push(" = \"allow\"` everywhere")?
         let note = ds.since(m)
         ds.add_note(id, note)?
+        if unformatted { add_diff_note(ds, id, file, text, fs.rewrite_of(&f))? }
         let help = set.text(r.help)
         if help.len > 0 {
             let h = ds.text(help)?

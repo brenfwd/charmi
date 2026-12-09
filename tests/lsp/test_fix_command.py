@@ -1,4 +1,4 @@
-"""`charmc fix FILE... [--dry-run]`: applies every
+"""`charmi code fix FILE... [--dry-run]`: applies every
 machine-applicable fix of the language server's code actions (a quick fix that is the
 only one of its diagnostic and passes the check of the fix rules), one at a time, re-checking
 after each.  --dry-run prints the unified diff and leaves the file alone; a fix with a
@@ -111,16 +111,16 @@ class FixCommandTest(unittest.TestCase):
             return f.read()
 
     def test_dry_run_prints_the_diff_and_writes_nothing(self):
-        r = run("fix", "--dry-run", self.path)
+        r = run("code", "fix", "--dry-run", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("+    defer c.close()", r.stdout)
         self.assertIn("+    defer p.deinit()", r.stdout)
         self.assertIn("would apply 2 fixes to", r.stderr)
-        self.assertIn("charmi fix: 2 compiler fixes pending in 1 file", r.stderr)
+        self.assertIn("charmi code fix: 2 compiler fixes pending in 1 file", r.stderr)
         self.assertEqual(self.text(), PROGRAM)
 
     def test_check_exits_1_when_fixes_are_pending_and_writes_nothing(self):
-        r = run("fix", "--check", self.path)
+        r = run("code", "fix", "--check", self.path)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("+    defer c.close()", r.stdout)
         self.assertEqual(self.text(), PROGRAM)
@@ -129,7 +129,7 @@ class FixCommandTest(unittest.TestCase):
         src = "fn f(a: u32) u32 {\n    let b = (a + 1)\n    b\n}\n\npub fn main() void {}\n"
         with open(self.path, "w") as f:
             f.write(src)
-        r = run("fix", "--diff", "--rule", "builtin:needless-parens", self.path)
+        r = run("code", "fix", "--dry-run", "--rule", "builtin:needless-parens", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("+    let b = a + 1", r.stdout)
         self.assertEqual(self.text(), src)
@@ -138,7 +138,7 @@ class FixCommandTest(unittest.TestCase):
         src = "import std.web\n\nfn f(a: u32) u32 {\n    a\n}\n\npub fn main() void {}\n"
         with open(self.path, "w") as f:
             f.write(src)
-        r = run("fix", "--allow-dirty", "-e", "$x.zzz() => $x.yyy()", self.path)
+        r = run("code", "fix", "-e", "$x.zzz() => $x.yyy()", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.text(), src)
 
@@ -146,12 +146,12 @@ class FixCommandTest(unittest.TestCase):
         src = "fn f(a: u32) u32 {\n    var x = 0\n    x |= (if a > 1 { 1 } else { 2 })\n    x\n}\n\npub fn main() void {}\n"
         with open(self.path, "w") as f:
             f.write(src)
-        r = run("fix", "--rule", "builtin:needless-parens", "--allow-dirty", self.path)
+        r = run("code", "fix", "--rule", "builtin:needless-parens", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("x |= if a > 1 { 1 } else { 2 }", self.text())
 
     def test_fix_writes_and_leaves_only_the_ambiguous_error(self):
-        r = run("fix", self.path)
+        r = run("code", "fix", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("applied 2 fixes to", r.stderr)
         text = self.text()
@@ -163,10 +163,10 @@ class FixCommandTest(unittest.TestCase):
         self.assertIn("`t`", check.stderr)
 
     def test_usage(self):
-        r = run("fix")
+        r = run("code", "fix")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("usage: charmi fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']...", r.stderr)
-        r = run("fix", "--frobnicate", self.path)
+        self.assertIn("usage: charmi code fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']...", r.stderr)
+        r = run("code", "fix", "--frobnicate", self.path)
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown option `--frobnicate`", r.stderr)
 
@@ -174,7 +174,7 @@ class FixCommandTest(unittest.TestCase):
         """`--imports`: only the added imports (N0001's one answer), not the other fixes; prelude names need none."""
         with open(self.path, "w") as f:
             f.write(MISSING_IMPORTS)
-        r = run("fix", "--imports", self.path)
+        r = run("code", "fix", "--imports", self.path)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("applied 1 fix to", r.stderr)
         text = self.text()
@@ -191,7 +191,7 @@ class FixCommandTest(unittest.TestCase):
                 "const Tok = linear struct { id: u32, pub fn deinit(self: Self) void { let Tok { id: _ } = self } }\n"
                 "pub fn use_tok() void {\n    let t = Tok { id: 1 }\n}\n"
             )
-        r = run("fix", self.dir.name)
+        r = run("code", "fix", self.dir.name)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(second) as f:
             self.assertIn("defer t.deinit()", f.read())
@@ -219,16 +219,16 @@ class FixCommandTest(unittest.TestCase):
                     )
             # Single-package zero-arg dry-run inside pkg_a.
             pkg_a = os.path.join(ws, "pkg_a")
-            dry_pkg = run("fix", "--dry-run", cwd=pkg_a)
+            dry_pkg = run("code", "fix", "--dry-run", cwd=pkg_a)
             self.assertEqual(dry_pkg.returncode, 0, dry_pkg.stderr)
             self.assertIn("+    defer r.close()", dry_pkg.stdout)
             self.assertIn("+    defer h.deinit()", dry_pkg.stdout)
             # Workspace zero-arg dry-run at workspace root covers both members.
-            dry_ws = run("fix", "--dry-run", cwd=ws)
+            dry_ws = run("code", "fix", "--dry-run", cwd=ws)
             self.assertEqual(dry_ws.returncode, 0, dry_ws.stderr)
             self.assertEqual(dry_ws.stdout.count("+    defer r.close()"), 2)
             # Workspace zero-arg apply fixes both packages cleanly.
-            applied = run("fix", cwd=ws)
+            applied = run("code", "fix", cwd=ws)
             self.assertEqual(applied.returncode, 0, applied.stderr)
             chk = run("check", cwd=ws)
             self.assertEqual(chk.returncode, 0, chk.stderr)
@@ -278,16 +278,16 @@ class FixCommandTest(unittest.TestCase):
         """`fix` on `data` (one machine-applicable fix) equals its JSON fix and is idempotent."""
         self.write_bytes(data)
         via_json = self.json_applied()
-        first = run("fix", self.path)
+        first = run("code", "fix", self.path)
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("applied 1 fix to", first.stderr)
         fixed = self.read_bytes()
         self.assertEqual(via_json, fixed)
-        again = run("fix", self.path)
+        again = run("code", "fix", self.path)
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertNotIn("applied 0 fixes", again.stderr)
-        self.assertNotIn("charmi fix:", again.stderr)
-        self.assertIn("applied 0 fixes to", run("fix", "-v", self.path).stderr)
+        self.assertNotIn("charmi code fix:", again.stderr)
+        self.assertIn("applied 0 fixes to", run("code", "fix", "-v", self.path).stderr)
         self.assertEqual(self.read_bytes(), fixed)
         return fixed
 
@@ -296,9 +296,9 @@ class FixCommandTest(unittest.TestCase):
         self.assertIn(b"    defer t.deinit()\n", fixed)
         # The whole program: twice is the same as once.
         self.write_bytes(PROGRAM.encode())
-        self.assertEqual(run("fix", self.path).returncode, 0)
+        self.assertEqual(run("code", "fix", self.path).returncode, 0)
         once = self.read_bytes()
-        self.assertNotIn("applied 0 fixes", run("fix", self.path).stderr)
+        self.assertNotIn("applied 0 fixes", run("code", "fix", self.path).stderr)
         self.assertEqual(self.read_bytes(), once)
 
     def test_fix_keeps_a_bom(self):
