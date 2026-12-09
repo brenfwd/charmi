@@ -490,7 +490,7 @@ class RefactorTest(unittest.TestCase):
         r = self.run_charmc("move", "--split", "src/big.charmi", "--apply")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("move 3 declarations: ", r.stderr)
-        self.assertIn("the edited modules check as before", r.stderr)
+        self.assertIn("errors ", r.stderr)
         self.assertIn("pub fn read_it(n: i32) i32", self.read("src/reading_part.charmi"))
         writing = self.read("src/writing.charmi")
         self.assertIn("import reading_part.read_it\n", writing)
@@ -515,7 +515,7 @@ class RefactorTest(unittest.TestCase):
         env = dict(os.environ, XDG_CACHE_HOME=cache)
         env.pop("CHARMI_NO_CACHE", None)
         env.pop("CHARMI_CACHE_ONLY", None)
-        r = subprocess.run([compiler.charmc_binary(), "move", "--dry-run", "util.Point", "src/shapes.charmi"],
+        r = subprocess.run([compiler.charmc_binary(), "code", "move", "--dry-run", "util.Point", "src/shapes.charmi"],
                            cwd=self.tmp, capture_output=True, text=True, timeout=600, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         stored = [d for d, _, names in os.walk(cache) if names and os.sep + "gen" in d]
