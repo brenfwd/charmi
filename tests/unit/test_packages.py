@@ -202,7 +202,7 @@ class ReviewRegressionTests(PackageTestCase):
         # path: `import util.a` names `src/util/a.charmi` (the first root
         # wins), and N0205 says the entry is compiled, not that it is not.
         write_tree(self.root, {
-            "charmi.toml": '[source]\npath = ["vendor"]\n',
+            "charmi.toml": '[source]\npath = ["vendor"]\n[lints]\nunformatted = "allow"\n',
             "src/util/a.charmi": "package util\npub fn who() i32 { 1 }\n",
             "vendor/util/a.charmi": "package util\nimport util.b\nimport util.a as again\n"
                                     "pub fn who() i32 { 2 }\n"
