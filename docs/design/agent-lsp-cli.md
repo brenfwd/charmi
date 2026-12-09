@@ -30,7 +30,7 @@ are a front end shaped for agents and a warm cache behind it.
 | (B) | `./x hover charmc/src/lsp/server.charmi:100` 285-342 ms; `./x check std/compress/lz4.charmi` 971 ms; `./x check charmc/src/sema/ffi.charmi` 57.7 s; Tuff (722 files, 340k LOC) `charmc check` cold 295.8 s, warm disk cache 9.3 s.  charmc/src + std: 830 files, 570k LOC |
 | (C) | a file importing the compiler checks in 8-10 s; `rename std.fs.Fs.write_file` over the tree 16.1 s at -O2, 1.2 GB RSS (docs/checklists/w23-fx-rename.md) |
 
-The numbers differ by file, build (-O2 vs dev) and host load; slice 0 re-measures on one script and fixes the targets.
+The numbers differ by file, build (-O2 vs dev) and host load; step 0 re-measures on one script and fixes the targets.
 Not yet measured and needed: charmc start-up, RSS of one held charmc analysis, phase split (parse, sema, index), the
 stat-walk cost, std support for unix sockets and `flock`.
 
@@ -255,15 +255,15 @@ logic and lose argument parsing, writing, verifying and dirty checks.
   die in `charmi.slice` it is a cache.  The daemon inherits the caller's cgroup (under `./x`, `charmi.slice`).  At
   most **3 live daemons per user** via a registry directory of sockets; a fourth asks the longest-idle one to exit.
   Drop `Cir` arenas right after diagnostics are extracted; keep `Index` + `FileRefs` + compact diagnostics (B).
-  RSS of a held charmc analysis is unknown (a rename peaked at 1.2 GB): slice 0 measures; if over budget the daemon
+  RSS of a held charmc analysis is unknown (a rename peaked at 1.2 GB): step 0 measures; if over budget the daemon
   keeps the disk tiers only for that program.
-- **Lifetime.**  Exit after 10 minutes idle (`CHARMI_CODE_IDLE`), when the workspace root is gone (a pruned jj
+- **Lifetime.**  Exit after 10 minutes idle (the idle-timeout setting), when the workspace root is gone (a pruned jj
   worktree), the socket is unlinked, the binary is replaced, or after 8 hours.  A watchdog aborts a request past twice
   its deadline (docs/lsp.md "compiler bug that loops"); the client then answers one-shot.
 - **Concurrency.**  One compiler thread plus an accept thread; cached reads are served at the existing analysis
   checkpoints; writers serialize on the workspace lock.  The editor's `charmi lsp` stays a separate process; the two
-  share only the content-addressed disk tiers (written atomically).  One shared host is slice 7, only if measured.
-- **One-shot fallback.**  `--no-daemon`, `CHARMI_CODE_DAEMON=off`, CI, no runtime dir, a spawn failure, a daemon that
+  share only the content-addressed disk tiers (written atomically).  One shared host is step 7, only if measured.
+- **One-shot fallback.**  `--no-daemon`, the daemon-off setting, CI, no runtime dir, a spawn failure, a daemon that
   died mid-request (retried once), or over budget: same code, same output, disk tiers still apply.
 
 ## Speed: three tiers
@@ -355,17 +355,17 @@ and re-read on manifest change; `diag` and `fix` both obey it.
 | Risk | Answer |
 |---|---|
 | Stale daemon answer leads to a wrong edit | content validation per request; watcher is a hint; dual-mode golden suite; writes re-verify disk hashes (jj rewrites working copies, inotify lags: B) |
-| Memory: several worktrees, one 8G slice, an OOM kill ends every agent | budget, 70% shedding, high `oom_score_adj`, 3-daemon cap, idle exit; slice 0 measures first |
-| Post-edit gap stays 8-10 s in charmc until the disk tiers land | stated in the targets; slice 5 is gated on a real 1-file-edit benchmark (charmc and Tuff) |
+| Memory: several worktrees, one 8G slice, an OOM kill ends every agent | budget, 70% shedding, high `oom_score_adj`, 3-daemon cap, idle exit; step 0 measures first |
+| Post-edit gap stays 8-10 s in charmc until the disk tiers land | stated in the targets; step 5 is gated on a real 1-file-edit benchmark (charmc and Tuff) |
 | Closure-keyed facts wrong when a fact depends on more than the import closure | key includes the input log; programs with unlogged inputs are not stored |
 | "No new error identity" passes a behaviour change | type-level guarantee only; rename's shadowing/capture refusals stay; tests stay the agent's job |
 | Fix ids collide or shift | property tests (above) |
 | Macro `quote` templates not indexed, so rename refuses there | unchanged; the refusal names the template line |
 | Compiler older than the tree (this repo's daily case) | build-id keyed daemon; one note line; `./x` picks the binary |
-| charmc must stay in the seed's language (D-1953) | nothing needs a new language feature; sockets and `flock` from std or small `extern` shims, checked in slice 0 |
+| charmc must stay in the seed's language (the wasm seed rule in CLAUDE.md) | nothing needs a new language feature; sockets and `flock` from std or small `extern` shims, checked in step 0 |
 | Tree too wide | `extract`/`inline` are last and can slip without hurting the rest |
 
-## Slices
+## Steps
 
 **Decided (coordinator, 2026-12-09)**, C's order.  Each is Sonnet-sized with its tests; 3 and 4 run in parallel after 2.
 
@@ -391,7 +391,7 @@ and re-read on manifest change; `diag` and `fix` both obey it.
 
 1. Overturn any "Decided (coordinator)" item above?  The weightiest: never refusing a dirty tree, deleting
    `--allow-dirty` and the TSV batch formats outright, and `charmi fmt` staying top-level.
-2. Daemon memory budget `min(1 GiB, 1/8 cgroup)` may be below one held charmc analysis (unknown until slice 0): accept
+2. Daemon memory budget `min(1 GiB, 1/8 cgroup)` may be below one held charmc analysis (unknown until step 0): accept
    disk-tiers-only for charmc, or raise the budget for that program?
 3. Live-daemon cap of 3 per user: right for two work lanes plus one infra, or per-slice (charmi.slice) instead?
 4. Is a one-release usage-error message naming the replacement of a removed command acceptable under the no-compat
