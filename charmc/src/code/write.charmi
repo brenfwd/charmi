@@ -1,0 +1,180 @@
+// code.write: the write verbs of `charmi code`: fix, imports, rename, move, apply, undo.  Each plans in memory
+// and commits through `code.txn` (one transaction, journal, `undo`); `--dry-run` prints the diff, `--check`
+// exits 1 when edits are pending.  Never refuses a dirty tree.
+
+import backend.llvm as backend
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import lsp.fixcmd
+import lsp.movedecl
+import lsp.rename
+import code.txn
+import std.collections.List
+import std.env.Env
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// Whether `verb` is a write verb.
+pub fn is_write(verb: []u8) bool {
+    verb == "fix" or verb == "imports" or verb == "rename" or verb == "move" or verb == "apply" or verb == "undo"
+}
+
+fn has(argv: [][]u8, flag: []u8) bool {
+    for a in argv {
+        if a == flag { return true }
+    }
+    false
+}
+
+/// Runs write verb `verb` over `argv`; the exit status.
+pub fn run(
+    env: &Env,
+    ds: &mut Diagnostics,
+    verb: []u8,
+    argv: [][]u8,
+    workers: ?backend.Workers,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    match verb {
+        "fix" => fixcmd.main(env, argv, ds, stdout, stderr, workers),
+        "imports" => {
+            defer var all = List([]u8).init(ds.alloc())
+            all.push("--imports")?
+            for a in argv { all.push(a)? }
+            fixcmd.main(env, all.as_slice(), ds, stdout, stderr, workers)
+        },
+        "rename" => {
+            if has(argv, "--map") {
+                add(stderr, "error: `--map` was removed: `charmi code apply -` takes `rename TARGET NEW` lines\n")?
+                return Ok(2)
+            }
+            rename.main(env, argv, ds, stdout, stderr)
+        },
+        "move" => movedecl.main(env, argv, ds, stdout, stderr),
+        "undo" => {
+            let id: []u8 = if argv.len > 0 { argv[0] } else { "" }
+            txn.undo(env, id, stdout, stderr)
+        },
+        _ => apply(env, ds, argv, stdout, stderr),
+    }
+}
+
+/// One run of consecutive lines of one verb.
+const Run = struct {
+    verb: []u8,
+    start: usize,
+    end: usize,
+}
+
+// `charmi code apply - [flags]`: stdin's lines are `rename TARGET NEW` or `move DECL DEST`; consecutive lines of
+// one verb are planned together (one analysis per package) and committed as one transaction, the runs in order;
+// the first run that fails stops the rest.
+fn apply(
+    env: &Env,
+    ds: &mut Diagnostics,
+    argv: [][]u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    let alloc = ds.alloc()
+    if not has(argv, "-") {
+        add(stderr, "error: `charmi code apply` reads its lines from stdin: `apply -`\n")?
+        return Ok(2)
+    }
+    defer var data = List(u8).init(alloc)
+    var inp = env.stdin()
+    var buf: [65536]u8 = [0u8] ** 65536
+    loop {
+        match inp.read(&mut buf) {
+            Ok(n) => {
+                if n == 0 { break }
+                let part: []u8 = &buf
+                add(&mut data, part.slice(0, n) ?? "")?
+            },
+            Err(_) => break,
+        }
+    }
+    defer var lines = List([]u8).init(alloc)
+    var at: usize = 0
+    while txn.next_line(data.as_slice(), &mut at) is Some(line) {
+        let t = trimmed(line)
+        if t.len > 0 and t[0] != b'#' { lines.push(t)? }
+    }
+    defer var runs = List(Run).init(alloc)
+    for (i, line) in lines.as_slice().enumerate() {
+        let v = word(line, 0)
+        if v != "rename" and v != "move" {
+            add(stderr, "error: apply: unknown verb in `")?
+            add(stderr, line)?
+            add(stderr, "` (rename TARGET NEW | move DECL DEST)\n")?
+            return Ok(2)
+        }
+        if runs.len() > 0 and runs.get_mut(runs.len() -% 1) is Some(r) and r.verb == v {
+            r.end = i +% 1
+        } else {
+            runs.push(Run { verb: v, start: i, end: i +% 1 })?
+        }
+    }
+    defer var root = List(u8).init(alloc)
+    txn.root_of(env, &mut root)?
+    let _ = env.fs().create_dir_all(root.as_slice())
+    defer var table = List(u8).init(alloc)
+    add(&mut table, root.as_slice())?
+    add(&mut table, "/apply.tsv")?
+    var status: u8 = 0
+    for r in runs.as_slice() {
+        defer var tsv = List(u8).init(alloc)
+        for line in lines.as_slice().slice(r.start, r.end) ?? &[] {
+            add(&mut tsv, word(line, 1))?
+            add(&mut tsv, "\t")?
+            add(&mut tsv, word(line, 2))?
+            add(&mut tsv, "\n")?
+        }
+        if env.fs().write_file(table.as_slice(), tsv.as_slice()).is_err() {
+            add(stderr, "error: cannot write `")?
+            add(stderr, table.as_slice())?
+            add(stderr, "`\n")?
+            return Ok(2)
+        }
+        defer var args = List([]u8).init(alloc)
+        args.push(if r.verb == "rename" { "--map" } else { "--batch" })?
+        args.push(table.as_slice())?
+        for a in argv {
+            if a != "-" { args.push(a)? }
+        }
+        let st = if r.verb == "rename" {
+            rename.main(env, args.as_slice(), ds, stdout, stderr)?
+        } else {
+            movedecl.main(env, args.as_slice(), ds, stdout, stderr)?
+        }
+        if st > status { status = st }
+        if st >= 2 { break }
+    }
+    let _ = env.fs().remove_file(table.as_slice())
+    Ok(status)
+}
+
+// `line` without the whitespace around it.
+fn trimmed(line: []u8) []u8 {
+    var a: usize = 0
+    var e = line.len
+    while a < e and (line[a] == b' ' or line[a] == b'\t' or line[a] == b'\r') { a +%= 1 }
+    while e > a and (line[e -% 1] == b' ' or line[e -% 1] == b'\t' or line[e -% 1] == b'\r') { e -%= 1 }
+    line.slice(a, e) ?? ""
+}
+
+// The `n`th space- or tab-separated word of `line`.
+fn word(line: []u8, n: usize) []u8 {
+    var k: usize = 0
+    var at: usize = 0
+    while at < line.len {
+        while at < line.len and (line[at] == b' ' or line[at] == b'\t') { at +%= 1 }
+        var e = at
+        while e < line.len and line[e] != b' ' and line[e] != b'\t' { e +%= 1 }
+        if k == n { return line.slice(at, e) ?? "" }
+        k +%= 1
+        at = e
+    }
+    ""
+}

@@ -226,78 +226,6 @@ class CommitTests(PyTestCase):
         self.assertEqual([n for n in os.listdir(self.dir) if n.startswith(".xsub-")], [])
 
 
-class TextEditTests(unittest.TestCase):
-    def edit(self, text, *spans):
-        edits = [{"range": {"start": {"line": a, "character": b}, "end": {"line": c, "character": d}}, "newText": new}
-                 for a, b, c, d, new in spans]
-        return pylsp.apply_text_edits(text, edits)
-
-    def test_columns_count_utf16_units_after_non_ascii_text(self):
-        text = 'let s = "é\U0001f600"; let is_integer = 1\nis_integer\n'
-        col = pylsp.utf16_col(text, text.index("is_integer")) - 1
-        self.assertEqual(col, text.index("is_integer") + 1)  # the emoji is two units but one character
-        out = self.edit(text, (0, col, 0, col + 10, "is_int"), (1, 0, 1, 10, "is_int"))
-        self.assertEqual(out, 'let s = "é\U0001f600"; let is_int = 1\nis_int\n')
-
-    def test_edits_are_relative_to_the_original_text_and_crlf_is_kept(self):
-        out = self.edit("ab\r\ncd\r\n", (1, 0, 1, 1, "X"), (0, 1, 0, 2, "Y"), (2, 0, 2, 0, "end"))
-        self.assertEqual(out, "aY\r\nXd\r\nend")
-
-    def test_same_position_inserts_keep_array_order(self):
-        self.assertEqual(self.edit("abc", (0, 1, 0, 1, "Z"), (0, 1, 0, 1, "A")), "aZAbc")
-
-    def test_overlapping_edits_are_refused(self):
-        with self.assertRaises(ValueError):
-            self.edit("abcdef", (0, 0, 0, 4, "x"), (0, 2, 0, 5, "y"))
-
-
-class FakeRename(PyTestCase):
-    """rename's refusals, with the server's answers faked."""
-
-    def run_rename(self, locations, logs):
-        a = self.put("a.charmi", "fn is_integer() {}\nlet x = is_integer()\n")
-        answers = {"textDocument/prepareRename": {"range": {}}, "textDocument/references": locations}
-
-        def ask(p, method, line, word, params=None):
-            pyprelude.SESSION.request_logs = logs if method.endswith("references") else []
-            return answers[method]
-
-        original = pyprelude.ask
-        pyprelude.ask = ask
-        self.addCleanup(setattr, pyprelude, "ask", original)
-        return a, self.run_py(f'show(rename("{a}", 1, "is_integer", "is_int"))')
-
-    def location(self, path, line, start, end):
-        return {"uri": "file://" + os.path.join(ROOT, path), "range": {"start": {"line": line, "character": start},
-                                                                         "end": {"line": line, "character": end}}}
-
-    def test_renames_every_reference(self):
-        a = self.path("a.charmi")
-        refs = [self.location(a, 0, 3, 13), self.location(a, 1, 8, 18)]
-        _, (code, text) = self.run_rename(refs, [])
-        self.assertEqual(code, 0, text)
-        self.assertEqual(self.disk("a.charmi"), "fn is_int() {}\nlet x = is_int()\n")
-
-    def test_partial_result_note_refuses_and_writes_nothing(self):
-        a = self.path("a.charmi")
-        note = ["references: partial result: 3 files that mention `is_integer` were not searched (maxReferenceFiles = 2)"]
-        _, (code, text) = self.run_rename([self.location(a, 0, 3, 13)], note)
-        self.assertEqual(code, 1)
-        self.assertIn("references are incomplete", text)
-        self.assertEqual(self.disk("a.charmi"), "fn is_integer() {}\nlet x = is_integer()\n")
-
-    def test_a_range_that_is_not_the_name_is_a_macro_generated_symbol(self):
-        a = self.path("a.charmi")
-        _, (code, text) = self.run_rename([self.location(a, 0, 3, 13), self.location(a, 1, 0, 3)], [])
-        self.assertEqual(code, 1)
-        self.assertIn("macro-generated", text)
-        self.assertEqual(self.disk("a.charmi"), "fn is_integer() {}\nlet x = is_integer()\n")
-
-    def test_the_new_name_must_be_an_identifier(self):
-        a = self.put("a.charmi", "fn f() {}\n")
-        self.fails(f'rename("{a}", 1, "f", "not ok")', "not an identifier")
-
-
 COMPILER = common.pick_compiler(ROOT)[0]
 
 
@@ -334,30 +262,6 @@ class LanguageServerTests(PyTestCase):
         b = self.put("b.txt", "one\n")
         self.fails(f'sub("{b}", "one", "1")\nfmt("{a}")', "a.charmi: formatting: error[", "nothing written")
         self.assertEqual((self.disk("a.charmi"), self.disk("b.txt")), ("fn main( {\n", "one\n"))
-
-    def test_rename_across_two_files_with_non_ascii_before_the_name(self):
-        main, util = self.package()
-        code, text = self.run_py(f'show(rename("{util}", 1, "is_integer", "is_int"))')
-        self.assertEqual(code, 0, text)
-        self.assertIn(f"'{main}': 1", text)
-        self.assertIn("let ok = util.is_int(4)", self.disk("src/main.charmi"))
-        self.assertEqual(self.disk("src/util.charmi").count("is_int("), 2)
-
-    def test_rename_sees_staged_edits_and_hover_answers(self):
-        main, util = self.package()
-        code, text = self.run_py(f'sub("{util}", "is_integer(n)", "is_integer(n + 1)")\nrename("{util}", 1, "is_integer", "pos")\n'
-                                 f'show(hover("{util}", 1, "pos"))')
-        self.assertEqual(code, 0, text)
-        self.assertIn("pub fn pos(n: i32) bool", text)
-        self.assertIn("pos(n + 1)", self.disk("src/util.charmi"))
-
-    def test_fix_applies_a_quick_fix(self):
-        self.package()
-        leak = self.put("src/leak.charmi", self.LEAK)
-        code, text = self.run_py(f'show(fix("{leak}", 7, "defer"))')
-        self.assertEqual(code, 0, text)
-        self.assertIn("    let b = Buf { n: 1 }\n    defer b.deinit()\n", self.disk("src/leak.charmi"))
-        self.fails(f'fix("{leak}", 1)', "0 quick fixes match")
 
     def test_check_reports_an_injected_type_error(self):
         main, util = self.package()

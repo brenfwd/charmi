@@ -203,20 +203,22 @@ warning[X0102]: is_some on an option
 ```
 
 a `.Lint` is warning X0102, a `.Forbid` error X0101 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
-fmt`.  `.Rewrite` rules are left to `charmc fmt` and `charmi fix` (below).  Every file of the package is checked (not the standard library
+fmt`.  `.Rewrite` rules are left to `charmc fmt` and `charmi code fix` (below).  Every file of the package is checked (not the standard library
 or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration such as a
 slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
 
-### In `charmi fix`: typed rewrites, verified, to a fixed point
+### In `charmi code fix`: typed rewrites, verified, to a fixed point
 
-`charmi fix [FILE|DIR...]` applies the package's `.Rewrite` rules with the type checker's answers, as `charmc
+`charmi code fix [FILE|DIR...]` applies the package's `.Rewrite` rules with the type checker's answers, as `charmc
 check` matches its lints, then checks the result.  A rewrite that would not type-check is undone **at that site
 only** (the sites of every file are bisected together, one analysis per program and step) and listed:
 
 ```
 src/main.charmi:6:18: skipped `list-len`: the result would not type-check; rolled back: src/main.charmi:6:18: T0001 mismatched types: expected `i32`, found `u32`
-charmi fix: 411 rewrites in 12 of 40 files (list-len 411); skipped 1 site (listed above)
+charmi code fix: 411 rewrites in 12 of 40 files (list-len 411); skipped 1 site (listed above)
 ```
+
+Every write verb of `charmi code` is one transaction (`charmc/src/code/txn.charmi`): the plan is made on the files as read, each file is compared with that text right before writing (a file that changed since: exit 4, nothing written), the pre-images go to `target/charmi-code/txn/ID/`, then the files are written one by one through a temporary file and a rename; a failed write restores the others.  `charmi code undo [ID]` restores the pre-images of the last (or of that) transaction and leaves, and lists, a file that changed since.  A dirty git or jj tree is never refused: the journal is the protection.  A journal left `pending` by a killed process is rolled back at the next write.
 
 The passes repeat until one applies nothing (at most 8): overlapping matches keep the outer one, and the next pass
 rewrites the inner one.  A file that comes back to an earlier text is a cycle: the rules that undo each other are
@@ -226,11 +228,10 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 |---|---|
 | `--rule FILE` | that plugin alone (`builtin:NAME` a built-in rule, `builtin:option-chain` T0909's `x?.f` -> `(x?).f`); the compiler's own fixes are skipped |
 | `--progress` | a line on standard error as each analysis and file starts (the default when standard error is a terminal) |
-| `-e 'PATTERN => REPLACEMENT'` | a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt plugins, above): `charmi fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types; repeatable; alone (beside `--rule`'s plugins), no compiler fixes |
+| `-e 'PATTERN => REPLACEMENT'` | a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt plugins, above): `charmi code fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types; repeatable; alone (beside `--rule`'s plugins), no compiler fixes |
 | `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it |
-| `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing, for every mode (a package or workspace, `--rule`, `builtin:` rules, `-e`, compiler fixes; exit 0); `--check` is the same and exits 1 when something is pending |
-| `-v`, `--verbose` | also list the files without fixes (by default only files with fixes get an `applied N fixes to PATH` line, then one `charmi fix: ...` summary line per kind: rewrites by rule, compiler fixes) |
-| `--allow-dirty` | write into a git tree whose paths have uncommitted changes (refused otherwise) |
+| `--dry-run` (`--full`), `--check` | print the unified diff (its first 12 KiB; `--full`: all) instead of writing, for every mode (a package or workspace, `--rule`, `builtin:` rules, `-e`, compiler fixes; exit 0); `--check` is the same and exits 1 when something is pending |
+| `-v`, `--verbose` | also list the files without fixes (by default only files with fixes get an `applied N fixes to PATH` line, then one `charmi code fix: ...` summary line per kind: rewrites by rule, compiler fixes) |
 | `--verify=parse` | each file alone, its passes only parsed, files in parallel on the native workers (fmt.fixpoint) |
 | `--stats` | the counted work: `fix-stats: files= prefiltered= parses= passes= analyses= rewrites= rolled_back= cycles= parallel=` |
 
@@ -239,7 +240,7 @@ prefilter).  Decision `fx-typed`.
 
 The stages after the typed rewrites need no analysis per file:
 
-* the built-in rules' fixes (`charmi fmt --fix`'s, at any level) are applied file by file, parsed only, in parallel;
+* the built-in rules' fixes (`charmi code fix`'s, at any level) are applied file by file, parsed only, in parallel;
 * one analysis per program (its entry module first, the other inputs as overlays) finds the T0909 sites that
   `--rule builtin:option-chain` parenthesizes (the edit keeps today's meaning, so it is not re-checked) and which
   files have a compiler diagnostic: only those get the compiler fixes, each of which re-analyzes the program.
@@ -260,16 +261,16 @@ The engine is `charmc/src/tools/fix/typed.charmi`; the driver is `charmc/src/lsp
 | `notes(&plan, &set, &mut out)` | the rolled-back sites, refused finds, a cycle or the pass limit |
 | `plan.stats` | the counted work (`fmt.fixpoint.Stats`, for the budget test) |
 
-### One-off migrations: `charmi fix` with an inline rule
+### One-off migrations: `charmi code fix` with an inline rule
 
 A change that breaks downstream code (a rename, a moved module) is migrated by a rule written inline and run once:
 nothing is checked in, and the changelog entry of the change gives each downstream app the rule to run.  The rule is
-typed and verified as above, `--diff` previews it, and `--rule -` reads the plugin from standard input (as `./x try`
+typed and verified as above, `--dry-run` previews it, and `--rule -` reads the plugin from standard input (as `./x try`
 reads a program).  Copy-paste form; `on: .Code(..)` matches an expression, a type or an `import` line, `$t` is a
 hole, and a rule with no `fix`/`where` code needs no build:
 
 ```
-charmi fix --rule - --diff <<'EOF'
+charmi code fix --rule - --dry-run <<'EOF'
 import std.syntax.Rule
 
 pub const rules = [
@@ -283,17 +284,17 @@ pub const rules = [
 EOF
 ```
 
-Drop `--diff` to write.  For one pattern, no plugin: `charmi fix -e 'InboxSender($t) => Sender($t)' --diff`.  The
+Drop `--dry-run` to write.  For one pattern, no plugin: `charmi code fix -e 'InboxSender($t) => Sender($t)' --dry-run`.  The
 example is the `std.fiber.Inbox` to `std.sync.Channel` rename, run by `tests/lsp/test_fix_inline_rule.py`.
 
 After a rename the code no longer type-checks (`N0004 no associated function named `new``): that is the case these
-rules exist for.  `charmi fix` then matches the rules by syntax, without types, keeps each rewrite that adds no
+rules exist for.  `charmi code fix` then matches the rules by syntax, without types, keeps each rewrite that adds no
 error, and says whether the program type-checks afterwards; `--typed` refuses instead.  Every module of the package
 is matched, also those only tests reach (`*_test_support` files).  A rename of an associated function takes two
 rules per type, the bare and the qualified name:
 
 ```
-charmi fix --rule - --diff <<'EOF'
+charmi code fix --rule - --dry-run <<'EOF'
 import std.syntax.Rule
 
 pub const rules = [
@@ -310,14 +311,14 @@ note says so.  `tests/lsp/test_fix_migrate.py` runs this case.
 
 ### Migrating to a new charmc
 
-1. Commit or stash your work: `charmi fix` refuses a dirty tree unless `--allow-dirty`.
+1. Nothing to prepare: a dirty tree is fine, and `charmi code undo` restores the last write.
 2. Read the changelog entries between your charmc and the new one: a breaking change carries its inline rule (above).
-3. Run each rule with `--diff`, read it, then without `--diff`; a site that would not type-check is skipped and
+3. Run each rule with `--dry-run`, read it, then without `--dry-run`; a site that would not type-check is skipped and
    listed: fix those by hand.
-4. `charmi fix` (no options): the compiler's machine-applicable fixes and the package's `[fmt] plugins` rewrites,
+4. `charmi code fix` (no options): the compiler's machine-applicable fixes and the package's `[fmt] plugins` rewrites,
    among them T0909 (`x?.f` on an option becomes `(x?).f`; a `Result` receiver is left alone).
-5. `charmi fmt --fix`: the built-in lints' fixes, then the formatter, over the whole file; a second run changes
-   nothing.  `charmc fmt --rule FILE|builtin:NAME --fix` takes one rule's fixes only (the file is still formatted).
+5. `charmi code fix` also applies the built-in lints' fixes (`--rule builtin:NAME` takes one rule's alone); `charmi fmt`
+   then formats.  A second run changes nothing.
 6. `charmi check` and `charmi test`; commit.
 
 ### Plugins from dependencies
@@ -428,7 +429,7 @@ compound-assign = "fix"               # `charmc fmt` applies its fix every time
 
 A rule's own setting wins over its group's, whatever their order.  `"fix"` applies the rule's fix whenever
 `charmc fmt` runs (what the rule cannot fix it still reports); it is an error for a rule without fixes.
-`charmc fmt --fix` applies the fixes of every rule that is on, once; the editor offers each as the quick fix
+`charmi code fix` applies the fixes of every rule that is on, once; the editor offers each as the quick fix
 *Apply fmt rule `NAME`*, and `charmc fmt` prints a one-line fix under its finding (`  fix: x += 1`).
 `charmc fmt --list` lists every rule of the package (built-in and plugins) with its level, group, whether it
 fixes what it finds, and its message; `charmc fmt --rule builtin --check PATHS` runs the built-in rules alone
@@ -564,18 +565,21 @@ root package's own files count (not dependencies, not std).
 
 ## Renames and moves
 
-`charmi rename` and `charmi move` are the language server's rename and reference index behind a command, over every
+`charmi code rename` and `charmi code move` are the language server's rename and reference index behind a command, over every
 module file and Markdown ```` ```charmi ```` block under the given paths (default: the workspace or package here):
 
 ```
-charmi rename std.fs.Fs.write_file put_file      # MODULE.NAME[.MEMBER]: through an import
-charmi rename src/util.charmi:Point.x px         # FILE:NAME[.MEMBER]: a declaration of FILE's module
-charmi rename src/util.charmi:12:8 helper2       # FILE:LINE:COL: the symbol there
-charmi rename --map tools/std-renames.tsv        # many at once: TARGET<TAB>NEW, or MODULE<TAB>OLD<TAB>NEW<TAB>KIND
-charmi move src/lexer.charmi src/front/lexer.charmi
-charmi move src/util.charmi:next src/shapes.charmi   # a declaration to another module
-charmi move --batch moves.tsv                         # many at once: DECL<TAB>DEST.charmi per line
-charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preserving split: users untouched
+charmi code rename std.fs.Fs.write_file put_file      # MODULE.NAME[.MEMBER]: through an import
+charmi code rename src/util.charmi:Point.x px         # FILE:NAME[.MEMBER]: a declaration of FILE's module
+charmi code rename src/util.charmi:12:8 helper2       # FILE:LINE:COL: the symbol there
+charmi code apply - <<'EOF'                           # many at once, planned together (one analysis per package)
+rename std.fs.Fs.write_file put_file
+rename std.fs.Fs.read_file get_file
+EOF
+charmi code move src/lexer.charmi src/front/lexer.charmi
+charmi code move src/util.charmi:next src/shapes.charmi   # a declaration to another module
+charmi code move --batch moves.tsv                         # many at once: DECL<TAB>DEST.charmi per line (or `apply -`)
+charmi code move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preserving split: users untouched
 ```
 
 - **Exact.**  Each file that spells the name is analyzed, and only occurrences that refer to the def are edited: a
@@ -583,10 +587,11 @@ charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preservi
   analyzed as a module beside its file; a block that mentions the name but does not analyze is listed, not edited.
 - **Refused, nothing written**: the editor's checks (a keyword, a built-in type name, an extern function, a name in
   a macro's raw tokens), and a new name that is taken or would hide the def in any file that uses it.
+- **One transaction** (`charmc/src/code/txn.charmi`): `--dry-run` prints the diff (`--full`: all of it), `--check` exits 1 when edits are pending, a commit is compare-and-swap (a file that changed while planning: exit 4), and `charmi code undo` restores it.  The report counts the errors of the checked modules before and after (`errors 0 -> 0`) and names the transaction.
 - **Verified before writing** (a rename): each analysis the plan came from is repeated in memory with the new
   texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
   refuses the rename and names the first new error, exit 1, nothing written.  A declaration move is verified the
-  same way; a module move is checked after writing and undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
+  same way; a module move is checked after the commit and its transaction rolled back.  Verification is not optional.
 - **Members of a constructed type** are found by the constructor's name (`std.collections.List.init_like`,
   `mem.Box.try_init`) and linked through every instance (`List(u8).init(..)`, `xs.init_like()`, `mem.Box(T).init`).
   A variant written `.Name` or through an inferred error set (`Fs.read_file.Error.Short`, the source type's
@@ -595,21 +600,18 @@ charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preservi
 - **Not yet**: a name spelled in a macro's `quote` template (`fmt`'s `format.Formatted(..).init(args)`): the
   index does not link template tokens, so verification refuses the rename.  Edit the template by hand first,
   then rename: the expansions' errors that edit makes are gone after the rename, so the check passes.
-- **Batch** (`--map FILE.tsv`): every line is a rename (`TARGET<TAB>NEW_NAME`, or tools/std-renames.tsv's
-  `MODULE<TAB>OLD<TAB>NEW<TAB>KIND` with kinds `rename`, `variant`, `type`; other kinds are counted and skipped),
-  planned and verified together.  A line that names no def, or a NEW that is not beside OLD (a move), refuses the
-  whole batch with every such `MAP:LINE`.
+- **Batch** (`charmi code apply -`, `rename TARGET NEW` and `move DECL DEST` lines on standard input; consecutive lines of one verb are planned and verified together, each run is one transaction): a line that names no def, or a NEW that is not beside OLD (a move), refuses the whole run with every such line.
 - **`move`** rewrites each import of the module and of its items (`import lexer.Token` becomes `import
   front.lexer.Token`); when the last segment changes, the uses of the name a plain import binds are renamed too.
   A relative import of the module is refused.
-- **`move DECL DEST.charmi`** (DECL as `rename` takes it: `charmi move src/util.charmi:next src/shapes.charmi`) cuts
+- **`move DECL DEST.charmi`** (DECL as `rename` takes it: `charmi code move src/util.charmi:next src/shapes.charmi`) cuts
   the declaration with the comment (`///` and `//`) and `@attribute` lines right above it (not the file's leading
   comment), appends it to DEST (`pub(package)` added after its attributes when it was private; `pub` when DEST is in
   another package), and gives DEST the source's imports it uses and an `import` of each source item it uses (made
   `pub(package)` likewise, reported; a generic fn made visible gets the generic linear pre-check, and the report
   says so).  A fn of an `extern` block goes into an `extern` block of the same ABI at DEST (one per ABI and DEST);
   the source's block goes when its last fn does.  A name DEST declares already refuses the move and names the
-  `charmi rename` that clears it.  Each
+  `charmi code rename` that clears it.  Each
   reference elsewhere imports it from DEST: `import src.mod.next` is rewritten, a qualified `util.next` becomes
   `dest.next` (a full path `a.util.next` becomes `a.dest.next`) and the file gets `import a.dest`, so no bare
   name can clash; a bare use gets `import a.dest.next`.  A DEST that does not exist is created (and removed again
@@ -624,7 +626,7 @@ charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preservi
   move; a file outside the source's package is looked at only when it mentions the source module's name.
 - Not yet: `charmi.toml` paths, a file's `package` line, `workspace/willRenameFiles`.
 - In the editor, rename edits the package's other files with the same occurrences (`maxReferenceFiles` bounds it;
-  past the bound it refuses and names `charmi rename`).
+  past the bound it refuses and names `charmi code rename`).
 - Cost: one analysis per package that has a file spelling a name, from its entry module (every module whose `test`
   blocks it checks is indexed from it), one for the standard library's files (a document importing each), one per
   file no such analysis reached (a test file in no package), and as many again to verify; the summary counts

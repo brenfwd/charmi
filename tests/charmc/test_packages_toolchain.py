@@ -265,11 +265,11 @@ pub fn Live(comptime T: type) type {
 
 
 class FixTests(ToolchainCase):
-    """`charmi fix` moves code from std.web to the package `web` (temporary, lsp.fix_web_move)."""
+    """`charmi code fix` moves code from std.web to the package `web` (temporary, lsp.fix_web_move)."""
 
     def test_fix_rewrites_imports_adds_the_dependency_and_is_idempotent(self) -> None:
         app = self.app("", main=MAIN_BEFORE_THE_MOVE)
-        r = self.charmi("fix", "--allow-dirty", cwd=app)
+        r = self.charmi("code", "fix", cwd=app)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         main = self.read(os.path.join(app, "src", "main.charmi"))
         self.assertIn("\nimport web\n", main)
@@ -281,14 +281,14 @@ class FixTests(ToolchainCase):
         run = self.charmi("run", cwd=app)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.strip(), "hello from web 7")
-        again = self.charmi("fix", "--allow-dirty", cwd=app)
+        again = self.charmi("code", "fix", cwd=app)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertNotIn("moved to web", again.stdout)
         self.assertEqual(self.read(os.path.join(app, "src", "main.charmi")), main)
         self.assertEqual(self.read(os.path.join(app, "charmi.toml")).count("web ="), 1)
 
 
-MOVED_HELP = "(package `web`; run `charmi add web` / `charmi fix`)"
+MOVED_HELP = "(package `web`; run `charmi add web` / `charmi code fix`)"
 
 
 class MovedNameDiagnosticTests(ToolchainCase):
