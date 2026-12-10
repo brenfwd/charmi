@@ -529,6 +529,13 @@ def file_bug(sha: str, since: str, log: str, repo: str = ROOT, held: bool = Fals
                              + "; ".join(merges[:12])})
 
 
+def with_toolchain_path() -> None:
+    """Fridgie's `@embed_dir` build step runs bun; the autopilot's service PATH lacks ~/.bun/bin (gate.sh adds it)."""
+    bun = os.path.expanduser("~/.bun/bin")
+    if bun not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = bun + os.pathsep + os.environ.get("PATH", "")
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd")
@@ -548,6 +555,7 @@ def main(argv: list[str]) -> int:
     b.add_argument("--since", default="")
     b.add_argument("--log", default="")
     a = ap.parse_args(argv)
+    with_toolchain_path()
     if a.cmd == "bug":
         file_bug(a.sha, a.since, a.log)
         return 0

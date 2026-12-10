@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "tools", "coord"))
 import canary  # noqa: E402
@@ -343,6 +344,14 @@ class BaselineCacheTest(CanaryTest):
         fake_compiler(self.installed, [diag("T0001", 2), diag("T0002", 1)])  # a new baseline compiler
         self.run_canary(self.installed)
         self.assertEqual(len(calls), 1)
+
+
+class ToolchainPathTest(unittest.TestCase):
+    def test_bun_dir_is_first_on_path(self):
+        with unittest.mock.patch.dict(os.environ, {"PATH": "/usr/bin"}):
+            canary.with_toolchain_path()
+            canary.with_toolchain_path()
+            self.assertEqual(os.environ["PATH"], os.path.expanduser("~/.bun/bin") + os.pathsep + "/usr/bin")
 
 
 if __name__ == "__main__":
