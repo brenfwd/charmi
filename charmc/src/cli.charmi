@@ -52,9 +52,6 @@ import cli.flags.find_flag
 import cli.members.one_member
 import cli.members.run_members
 import cli.programs
-import code.entry
-import daemon.client as dclient
-import daemon.entry as daemon_cmd
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -795,10 +792,45 @@ pub const Extra = struct {
     pub workers: ?backend.Workers,
     /// HTTP fetcher for `[[build.fetch]]` (std.http.client, which WASI cannot back): main.charmi passes fetch_http.
     pub http_fetch: ?options.HttpFetchFn,
+    /// `charmi code` and `charmi daemon`, and forwarding builds to the daemon (std.net, which WASI cannot back):
+    /// main.charmi passes code.entry.main, daemon.entry.main and daemon.client.forward_build.
+    pub code: ?CodeCommand,
+    pub daemon: ?DaemonCommand,
+    pub forward_build: ?ForwardBuild,
 }
 
+/// `charmi code ...`: its arguments after `code`, the output lists, the code-generation threads.
+pub const CodeCommand = fn(
+    &Env,
+    [][]u8,
+    &mut Diagnostics,
+    &mut List(u8),
+    &mut List(u8),
+    ?backend.Workers,
+) Abort!u8
+
+/// `charmi daemon ...`: its arguments after `daemon`, the output lists.
+pub const DaemonCommand = fn(&Env, [][]u8, &mut List(u8), &mut List(u8)) Abort!u8
+
+/// Runs the build command `argv` in the daemon when it takes it (`--daemon`, `--no-daemon` and the config decide);
+/// its status, else None with the arguments to run here left in `line`.
+pub const ForwardBuild = fn(&Env, [][]u8, &mut List([]u8)) Abort!?u8
+
+/// Printed where the build has no `charmi code` / `charmi daemon` (the wasm seed).
+const DAEMON_UNAVAILABLE: []u8 =
+    \\error: `charmi code` and `charmi daemon` are not available in the wasm build
+    \\  = help: they need std.net, which WASI cannot back; run the native `charmi`
+    \\
+
 /// No extra commands: the wasm seed's entry point.
-pub const NO_EXTRA: Extra = Extra { watch: None, workers: None, http_fetch: None }
+pub const NO_EXTRA: Extra = Extra {
+    watch: None,
+    workers: None,
+    http_fetch: None,
+    code: None,
+    daemon: None,
+    forward_build: None,
+}
 
 /// `watch`: the extra's entry point, or a notice where the build has none.
 fn run_watch(
@@ -900,22 +932,12 @@ fn run_via_daemon(
     out: &mut Out,
     extra: Extra,
 ) Abort!u8 {
-    var mode = if dclient.builds_forwarded(env)? {
-        dclient.Mode.Start
-    } else {
-        dclient.Mode.OneShot
-    }
     defer var line = List([]u8).init(ds.alloc())
-    for a in argv.as_slice() {
-        if a == "--daemon" {
-            mode = dclient.Mode.Start
-        } else if a == "--no-daemon" {
-            mode = dclient.Mode.OneShot
-        } else {
-            line.push(a)?
-        }
+    if extra.forward_build is Some(forward) {
+        if forward(env, argv.as_slice(), &mut line)? is Some(status) { return Ok(status) }
+    } else {
+        line.extend_from_slice(argv.as_slice())?
     }
-    if dclient.forward_run(env, mode, line.as_slice())? is Some(status) { return Ok(status) }
     run_cmd(env, &line, ds, out, extra)
 }
 
@@ -962,6 +984,28 @@ fn removed(cmd: []u8, stderr: &mut List(u8)) Abort!u8 {
     Ok(2)
 }
 
+fn run_extra_code(
+    env: &Env,
+    rest: [][]u8,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+    extra: Extra,
+) Abort!u8 {
+    let code_main = extra.code ?? {
+        render.add(&mut out.stderr, DAEMON_UNAVAILABLE)?
+        return Ok(2)
+    }
+    code_main(env, rest, ds, &mut out.stdout, &mut out.stderr, extra.workers)
+}
+
+fn run_extra_daemon(env: &Env, rest: [][]u8, out: &mut Out, extra: Extra) Abort!u8 {
+    let daemon_main = extra.daemon ?? {
+        render.add(&mut out.stderr, DAEMON_UNAVAILABLE)?
+        return Ok(2)
+    }
+    daemon_main(env, rest, &mut out.stdout, &mut out.stderr)
+}
+
 fn run_cmd(
     env: &Env,
     argv: &List([]u8),
@@ -975,8 +1019,8 @@ fn run_cmd(
         let all = argv.as_slice()
         let rest = all.slice(1, all.len) ?? all
         match first {
-            "code" => return entry.main(env, rest, ds, &mut out.stdout, &mut out.stderr, workers),
-            "daemon" => return daemon_cmd.main(env, rest, &mut out.stdout, &mut out.stderr),
+            "code" => return run_extra_code(env, rest, ds, out, extra),
+            "daemon" => return run_extra_daemon(env, rest, out, extra),
             "fmt" => return fmt.cli.main(env, rest, ds, &mut out.stdout, &mut out.stderr),
             "audit" => return audit.main(env, rest, ds, &mut out.stdout, &mut out.stderr),
             // The language server: talks on stdin/stdout itself.
