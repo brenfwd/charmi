@@ -508,7 +508,7 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
   own root is chmod'ed, another user's is never used, a symlinked root only when its target is not group- or
   other-writable).  `--no-cache` / `CHARMI_NO_CACHE=1` clear `Options.use_cache`; `CHARMI_CACHE_ONLY=a,b` (tests)
   limits the namespaces (`active`).
-* **Limit** (`limit`, `evict`, `maybe_evict`).  `CHARMI_CACHE_MAX` (default 1 GiB, `0` none; a value that is not a
+* **Limit** (`limit`, `evict`, `maybe_evict`).  `CHARMI_CACHE_MAX` (default 10 GiB, `0` none; a value that is not a
   size is the default and `cache stats` says so).  After each store: when `.evict-stamp` is older than 30 s or holds
   this process's id, under `.evict-lock` (created exclusively; stale after 10 minutes), `evict` removes the oldest
   entries of `ast`..`build` to 75 %.
