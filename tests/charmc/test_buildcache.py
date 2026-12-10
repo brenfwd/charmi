@@ -1233,6 +1233,12 @@ class SwitchAndSizeTests(CacheCase):
         r = self.run_charmc(["cache", "stats"], extra_env={"CHARMI_CACHE_MAX": "1.5K"})
         self.assertIn(b"limit: 1536 bytes", r.stdout, r.show())
 
+    def test_default_limit(self) -> None:
+        # 1 GiB, shared by every build on a busy machine, evicted a large package's `check` pack between two of its
+        # own edits (module-store-3): the default is 10 GiB.
+        r = self.run_charmc(["cache", "stats"])
+        self.assertIn(b"limit: 10737418240 bytes (10 GiB)", r.stdout, r.show())
+
 
 class PackageRootKeyTests(CacheCase):
     """BC2 (6),: `build` with no FILE is one entry from the package
