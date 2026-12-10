@@ -1066,6 +1066,31 @@ class TimingsTests(CacheCase):
         # one copy of the value is 65,537 cells; ten more iterations made ten more copies
         self.assertLess(many - few, 65_536, (few, many))
 
+    def test_comptime_fold_of_distinct_values_keeps_no_copies(self) -> None:
+        """Regression guard (lane comptime-mem-2, decision comptime-value-params): a comptime fold that passes a
+        growing table through a helper (`add(comptime t: Table, comptime i: usize) Table`, its body one `comptime`
+        block) calls one erased instance that takes the table as a parameter of comptime code.  An instance per
+        call froze a copy of the table and keyed it by its canonical text each time (Tuff's split `loot_table`
+        generator, ~1,200 calls, past 8 GB).  The split fold peaks like the same fold written in one body, and its
+        key bytes do not grow with the calls."""
+        step = "        var u = t\n        u.cells[i % 4096] = i.truncate(u32)\n        u.n +%= 1\n"
+
+        def counters(calls: int, split: bool) -> dict:
+            src = os.path.join(self.tmp, f"fold{calls}{split}.charmi")
+            body = "            t = add(t, i)\n" if split else step.replace("        ", "            ") + "            t = u\n"
+            write(src, "const Table = struct { pub cells: [4096]u32, pub n: usize }\n"
+                  "fn add(comptime t: Table, comptime i: usize) Table {\n    comptime {\n" + step + "        u\n    }\n}\n"
+                  "fn run(comptime n: usize) usize {\n    comptime {\n"
+                  "        var t = Table { cells: [0u32] ** 4096, n: 0 }\n        var i: usize = 0\n"
+                  "        while i < n {\n" + body + "            i +%= 1\n        }\n"
+                  "        t.n\n    }\n}\n"
+                  f"const R: usize = run({calls})\npub fn main() void {{ _ = R }}\n")
+            return PhaseTimesTests.times(self, ["check", src, "--no-cache"])["counters"]
+        few, many, one_body = counters(100, True), counters(1000, True), counters(1000, False)
+        # one table is 4,097 cells; an instance per call kept a frozen copy of each
+        self.assertLess(many["ct_peak_cells"], one_body["ct_peak_cells"] + 10 * 4097, (many, one_body))
+        self.assertLess(many.get("ct_canon_bytes", 0), 2 * few.get("ct_canon_bytes", 0) + 4096, (few, many))
+
     def test_sql_query_memo_keys_stay_small(self) -> None:
         """Regression guard (lane sql-check-perf): the typed-SQL checker passes its `Parser` (whose tokens hold
         comptime-only `TokenTree`s, but no `type`) through many small helpers.  Those calls are not memoized, so no
