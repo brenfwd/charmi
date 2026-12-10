@@ -257,6 +257,7 @@ pub const World = linear struct {
     scratch: Out,
     report: Report,
 
+    // fmt-allow: too-long-fn builds every field of `World` in one literal
     pub fn init(alloc: Allocator, setup: Setup) AllocError!World {
         var w = World {
             alloc: alloc,
@@ -506,68 +507,85 @@ pub const World = linear struct {
     // -- safety ------------------------------------------------------------------------------------------------------
 
     // Election safety (one leader per term) and state machine safety (an index, once committed anywhere, holds the
-    // same entry on every node that has it; a new leader holds every committed entry).
+    // same entry on every node that has it; a new leader holds every committed entry).  Stops at a violation.
     fn check_safety(self: &mut Self) void {
         for i in 0..self.hosts.len() {
             let h = self.hosts.get(i) ?? continue
             if not h.up { continue }
-            let n = &h.node
-            if n.is_leader() {
-                var known = false
-                for l in self.leaders.iter() {
-                    if l.term == n.term() {
-                        if l.client != i as u64 {
-                            self.report.violation = Some(Unsafe.TwoLeaders)
-                            return
-                        }
-                        known = true
-                    }
+            if h.node.is_leader() { self.check_leader(i) }
+            if self.report.violation.is_some() { return }
+            self.check_committed(i)
+            if self.report.violation.is_some() { return }
+        }
+        self.prune_leaders()
+    }
+
+    // One leader per term, and leader completeness for the leader at host `i`.
+    fn check_leader(self: &mut Self, i: usize) void {
+        let h = self.hosts.get(i) ?? return
+        let n = &h.node
+        var known = false
+        for l in self.leaders.iter() {
+            if l.term == n.term() {
+                if l.client != i as u64 {
+                    self.report.violation = Some(Unsafe.TwoLeaders)
+                    return
                 }
-                if not known {
-                    self.report.elections +%= 1  // a term that elected a leader
-                    let fact = Fact { term: n.term(), client: i as u64, seq: 0, seen_term: 0 }
-                    if self.leaders.push(fact).is_err() { return }
-                }
-                // Leader completeness: an entry committed in an earlier term is in its log (or its snapshot).  A
-                // deposed leader that has not heard of its successor may lack later commits, hence `seen_term`.
-                var idx: u64 = n.snapshot_index() +% 1
-                while idx <= self.committed.len() as u64 {
-                    let want = self.committed.get((idx -% 1) as usize) ?? break
-                    if want.seen_term < n.term() and n.term_at(idx) != Some(want.term) {
-                        self.report.violation = Some(Unsafe.LeaderLacksCommitted)
-                        return
-                    }
-                    idx +%= 1
-                }
-            }
-            var idx: u64 = n.snapshot_index() +% 1
-            while idx <= n.commit_index() {
-                let e = n.entry(idx) ?? break
-                let fact = Fact {
-                    term: e.term,
-                    client: e.cmd.client,
-                    seq: e.cmd.seq,
-                    seen_term: n.term()
-                }
-                match self.committed.get((idx -% 1) as usize) {
-                    Some(want) => {
-                        if want.term != fact.term or
-                            want.client != fact.client or
-                            want.seq != fact.seq {
-                            self.report.violation = Some(Unsafe.CommittedChanged)
-                            return
-                        }
-                    },
-                    None => {
-                        if self.committed.len() as u64 == idx -% 1 {
-                            if self.committed.push(fact).is_err() { return }
-                        }
-                    },
-                }
-                idx +%= 1
+                known = true
             }
         }
-        // Prune leader facts of old terms: only the last few matter for the check.
+        if not known {
+            self.report.elections +%= 1      // a term that elected a leader
+            let fact = Fact { term: n.term(), client: i as u64, seq: 0, seen_term: 0 }
+            if self.leaders.push(fact).is_err() { return }
+        }
+        // Leader completeness: an entry committed in an earlier term is in its log (or its snapshot).  A
+        // deposed leader that has not heard of its successor may lack later commits, hence `seen_term`.
+        var idx: u64 = n.snapshot_index() +% 1
+        while idx <= self.committed.len() as u64 {
+            let want = self.committed.get((idx -% 1) as usize) ?? break
+            if want.seen_term < n.term() and n.term_at(idx) != Some(want.term) {
+                self.report.violation = Some(Unsafe.LeaderLacksCommitted)
+                return
+            }
+            idx +%= 1
+        }
+    }
+
+    // Every entry host `i` has committed matches what any node committed at that index before.
+    fn check_committed(self: &mut Self, i: usize) void {
+        let h = self.hosts.get(i) ?? return
+        let n = &h.node
+        var idx: u64 = n.snapshot_index() +% 1
+        while idx <= n.commit_index() {
+            let e = n.entry(idx) ?? break
+            let fact = Fact {
+                term: e.term,
+                client: e.cmd.client,
+                seq: e.cmd.seq,
+                seen_term: n.term()
+            }
+            match self.committed.get((idx -% 1) as usize) {
+                Some(want) => {
+                    if want.term != fact.term or
+                        want.client != fact.client or
+                        want.seq != fact.seq {
+                        self.report.violation = Some(Unsafe.CommittedChanged)
+                        return
+                    }
+                },
+                None => {
+                    if self.committed.len() as u64 == idx -% 1 {
+                        if self.committed.push(fact).is_err() { return }
+                    }
+                },
+            }
+            idx +%= 1
+        }
+    }
+
+    // Prune leader facts of old terms: only the last few matter for the check.
+    fn prune_leaders(self: &mut Self) void {
         if self.leaders.len() > 64 {
             let keep = self.leaders.len() -% 32
             var fresh = List(Fact).init(self.alloc)
@@ -716,7 +734,7 @@ fn number_blob(prefix: u8, n: u64) Blob {
     while at > 0 {
         at -= 1
         digits[at] = b'0' +% (x % 10).truncate(u8)
-        x = x / 10
+        x /= 10
         if x == 0 { break }
     }
     var text: [21]u8 = [0u8] ** 21
@@ -726,5 +744,5 @@ fn number_blob(prefix: u8, n: u64) Blob {
         if len < 21 { text[len] = d }
         len +%= 1
     }
-    Blob.of(text.slice(0, len) ?? "") ?? Blob.EMPTY
+    Blob.from(text.slice(0, len) ?? "") ?? Blob.EMPTY
 }

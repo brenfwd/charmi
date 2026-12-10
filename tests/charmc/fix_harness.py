@@ -59,16 +59,16 @@ DROPS_COMMENT = "the rewrite would drop a comment"  # charmc's note on a rewrite
 
 
 def rewrite_with_notes(rule_args: list[str], text: str, cwd: str) -> tuple[str, str]:
-    """One `charmc fmt RULE_ARGS --fix` over `text`: what the rules' rewrites make of it, and charmc's notes."""
+    """One `charmc code fix RULE_ARGS` over `text`: what the rules' rewrites make of it, and charmc's notes."""
     path = write(os.path.join(cwd, "ex.charmi"), text)
-    r = run([*rule_args, "--fix", path], cwd)
+    r = subprocess.run([charmc(), "code", "fix", *rule_args, path], cwd=cwd, capture_output=True, text=True, timeout=300)
     if r.returncode != 0 or "does not parse" in r.stderr:
-        raise AssertionError(f"charmc fmt {' '.join(rule_args)} --fix failed: {r.stderr}")
+        raise AssertionError(f"charmc code fix {' '.join(rule_args)} failed: {r.stderr}")
     return read(path), r.stderr
 
 
 def rewrite(rule_args: list[str], text: str, cwd: str) -> str:
-    """One `charmc fmt RULE_ARGS --fix` over `text` (what the rules' rewrites make of it)."""
+    """One `charmc code fix RULE_ARGS` over `text` (what the rules' rewrites make of it)."""
     return rewrite_with_notes(rule_args, text, cwd)[0]
 
 

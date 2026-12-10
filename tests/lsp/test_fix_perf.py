@@ -158,7 +158,7 @@ class FixPerfTest(unittest.TestCase):
             "const Tok = linear struct { id: u32, pub fn deinit(self: Self) void { let Tok { id: _ } = self } }\n"
             "pub fn use_tok() void {\n    let t = Tok { id: 1 }\n}\n",
         )
-        r = self.fix("--allow-dirty")
+        r = self.fix()
         self.assertEqual(stats(r.stderr)["analyses"], 2, r.stderr)
         with open(leak) as f:
             self.assertIn("defer t.deinit()", f.read())
