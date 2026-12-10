@@ -188,7 +188,7 @@ class TestBench(unittest.TestCase):
         # `measure`, `--json` failure events, `--save` with `--filter` keeping the other records.
         d = self.write_pkg("rv", 'const measure_t = struct { x: u32 }\n\n'
                            'bench "var named measure" {\n    let measure = true\n'
-                           '    if measure { }\n    measure { _ = bench.keep(u32, 1) }\n}\n\n'
+                           '    if measure {}\n    measure { _ = bench.keep(u32, 1) }\n}\n\n'
                            'bench "left early" {\n    measure { break }\n}\n\n'
                            'bench "in a loop" {\n    for _ in 0u32..2 {\n        measure { _ = bench.keep(u32, 1) }\n    }\n}\n')
         r = self.run_cmd("bench", *FAST, cwd=d)
