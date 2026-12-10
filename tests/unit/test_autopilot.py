@@ -126,7 +126,7 @@ class PassBase(unittest.TestCase):
         self.free_gb = 64.0
         self.env = ap.Env(home, self.main, self.master_ci, run=self.world.run, now=lambda: self.clock,
                           free_gb=lambda: self.free_gb, known_good_dir=os.path.join(self.tmp.name, "known-good"),
-                           bin_link=os.path.join(self.tmp.name, "bin-charmc"))
+                           bin_dir=os.path.join(self.tmp.name, "bin"))
         self.trunk = "t" * 40
 
     def log_text(self) -> str:
@@ -468,10 +468,15 @@ class KnownGoodTests(PassBase):
         os.makedirs(os.path.join(self.main, "std"))
         with open(os.path.join(self.main, "std", "mem.charmi"), "w") as f:
             f.write("std")
+        os.makedirs(os.path.join(self.main, "pkg", "web", "src"))
+        with open(os.path.join(self.main, "pkg", "web", "src", "web.charmi"), "w") as f:
+            f.write("pkg")
 
     def install(self, compiler: str = "new") -> None:
         with open(os.path.join(self.main, "build", "bin", "charmc"), "w") as f:
             f.write(compiler)
+        with open(os.path.join(self.main, "build", "bin", "charmi"), "w") as f:
+            f.write("charmi " + compiler)
         self.world.when("diff --name-only", out="charmc/src/a.charmi\n")
         self.world.when(f"{self.main} branch", out=ap.TRUNK + "\n")
         self.world.when("try run", 0, "smoke ok\n")
@@ -485,21 +490,25 @@ class KnownGoodTests(PassBase):
         self.assertTrue(os.path.isfile(os.path.join(self.kg, "current", "std", "mem.charmi")))
         self.assertEqual(open(os.path.join(self.kg, "current", "INSTALL")).read(), f"charmc={ident} std={self.trunk}\n")
         self.assertTrue(os.path.isfile(os.path.join(self.kg, "README")))
+        self.assertEqual(open(os.path.join(self.kg, "current", "bin", "charmi")).read(), "charmi new")
+        self.assertTrue(os.path.isfile(os.path.join(self.kg, "current", "pkg", "web", "src", "web.charmi")))
         self.assertIn(f"KNOWN-GOOD {self.trunk[:9]} {ident}", self.log_text())
 
     def test_bin_link_goes_through_current_and_a_flip_keeps_a_process_in_one_tree(self):
         """~/.local/bin/charmc -> <base>/current/bin/charmc; charmc takes its std from its own real path, resolved once."""
         self.install("one")
         first = kg.current(self.kg)
-        self.assertEqual(os.readlink(self.env.bin_link), os.path.join(self.kg, "current", "bin", "charmc"))
-        exe = os.path.realpath(self.env.bin_link)  # what /proc/self/exe gives a process started now
+        for name in ("charmc", "charmi"):
+            self.assertEqual(os.readlink(os.path.join(self.env.bin_dir, name)), os.path.join(self.kg, "current", "bin", name))
+        bin_link = os.path.join(self.env.bin_dir, "charmc")
+        exe = os.path.realpath(bin_link)  # what /proc/self/exe gives a process started now
         self.install("two")  # flips `current` between the process's two lookups
         self.assertNotEqual(kg.current(self.kg), first)
         std_of = lambda exe_path: os.path.join(os.path.dirname(os.path.dirname(exe_path)), "std")
         self.assertEqual(std_of(exe), os.path.join(self.kg, first, "std"))
         self.assertEqual(open(exe).read(), "one")
         self.assertTrue(os.path.isfile(os.path.join(std_of(exe), "mem.charmi")))
-        new_exe = os.path.realpath(self.env.bin_link)
+        new_exe = os.path.realpath(bin_link)
         self.assertEqual(open(new_exe).read(), "two")
         self.assertEqual(os.path.dirname(os.path.dirname(new_exe)), os.path.join(self.kg, kg.current(self.kg)))
 
