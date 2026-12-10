@@ -46,6 +46,7 @@ def write_peak_kb(peak_path: str, peak_kb: int) -> None:
     """Keep the largest peak seen (atomically)."""
     if peak_kb / (1024 * 1024) <= read_peak_gib(peak_path):
         return
+    os.makedirs(os.path.dirname(peak_path), exist_ok=True)
     tmp = f"{peak_path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(f"{peak_kb}\n")
