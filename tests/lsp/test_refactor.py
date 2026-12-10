@@ -327,6 +327,9 @@ class RefactorTest(unittest.TestCase):
         # A tree with its own standard library: the def is the tree's std file, not charmc's, with no
         # CHARMI_STDLIB set.
         shutil.copytree(os.path.join(compiler.ROOT, "std"), os.path.join(self.tmp, "std"))
+        # What makes the tree a Charmi source tree (driver.is_charmi_tree): charmc/src/main.charmi beside std/.
+        os.makedirs(os.path.join(self.tmp, "charmc/src"))
+        open(os.path.join(self.tmp, "charmc/src/main.charmi"), "w").close()
         with open(os.path.join(self.tmp, "src/letters.charmi"), "w", encoding="utf-8") as f:
             f.write("import std.ascii\n\npub fn first(b: u8) bool { ascii.is_alpha(b) }\n")
         env = {k: v for k, v in os.environ.items() if k != "CHARMI_STDLIB"}
@@ -463,6 +466,21 @@ class RefactorTest(unittest.TestCase):
         self.assertEqual(self.read("src/fresh.charmi"),
                          "// Points.\n\npub const Point = struct {\n    pub x: i32,\n    pub y: i32,\n}\n")
         self.assertIn("import fresh.Point\n", self.read("src/main.charmi"))
+
+    def test_a_batch_between_new_modules_analyzes_each_root_once(self):
+        # Each new module is analyzed alone.  Planning kept only the last two analyses, so a batch that went back
+        # and forth between three roots analyzed them again on every turn (126 analyses and an 8 GB peak on Tuff's
+        # 59-move batch); every root is analyzed once now.
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write("".join(f"\npub fn f{i}() i32 {{ {i} }}\n" for i in range(6)))
+        rows = []
+        for i in range(6):
+            self.write(f"src/n{i % 3}.charmi", "// N.\n")
+            rows.append(f"src/util.charmi:f{i}\tsrc/n{i % 3}.charmi\n")
+        self.write("moves.tsv", "".join(rows))
+        r = self.run_charmc("move", "--dry-run", "--batch", "moves.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr.count("charmi: analyzing "), 4, r.stderr)
 
     def write_sections(self):
         # Two sections of enough code each, and a test block that stays and imports what moved.
