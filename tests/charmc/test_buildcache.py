@@ -70,7 +70,14 @@ extern "c" {
 const DATA = @embed_file("../data.txt")
 
 pub fn main() i32 {
-    unsafe { printf("util %d helper %d embed %d\\n".ptr, util.value(), helper.value(), DATA.len.truncate(i32)) }
+    unsafe {
+        printf(
+            "util %d helper %d embed %d\\n".ptr,
+            util.value(),
+            helper.value(),
+            DATA.len.truncate(i32),
+        )
+    }
     0
 }
 """
