@@ -17,6 +17,8 @@ import diagnostics.EMPTY
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
+import diagnostics.instances.drop_errors_since
+import diagnostics.instances.errors_since
 import diagnostics.oom
 import frontend.ast
 import frontend.ast.Ast
@@ -106,6 +108,7 @@ import sema.untaken_hooks.definition_body_in
 import std.collections.List
 import std.collections.Set
 import std.mem
+import std.mem.Allocator
 import support.ids
 import support.ids.NONE
 import support.ids.SymId
@@ -271,7 +274,8 @@ pub const Binding = struct {
 /// `MAX_INSTANCE_DEPTH`.  Without `body` (a pre-check call with a
 /// `ParamType` argument) only the signature is declared.
 /// `features`: the `,`-joined target features of a `@target_features`
-/// body it is made from ("" for none; spec 3.6).
+/// body it is made from ("" for none; spec 3.6).  `erased`: `FnSema.erased`
+/// of a new instance (0 but for `erased_dyn_instance`).
 fn new_inst_sym(x: resolve.Symbol, owner: ?TypeId, display: Text) resolve.Symbol {
     resolve.Symbol {
         name: x.name,
@@ -362,6 +366,7 @@ pub fn instantiate(
     short: Text,
     body: bool,
     features: []u8,
+    erased: u64,
 ) Abort!?SymId {
     // The key names the template by its symbol, not its link name: members of constructed types that spell
     // alike in link names (`Formatted(" {}", T)` and `Formatted(".{}", T)`) are different templates.
@@ -400,6 +405,7 @@ pub fn instantiate(
     fs.first_call = call_span
     fs.instance_text = display
     fs.short_text = short
+    fs.erased = erased
     errdefer var sfx = List(u8).init(ck.alloc)
     keys.link_suffix(&mut sfx, canon)?
     fs.link_suffix = text_of(ck, &sfx)?
@@ -420,19 +426,7 @@ pub fn instantiate(
     put(&mut b, &sfx)?
     sfx.deinit()
     put(&mut b, ")")?
-    if features.len > 0 {
-        let ft = ck.ds.text(features)?
-        if ck.insts.inst_features.insert(inst, ft) is Err(_) {
-            return Err(Abort.Internal)
-        }
-        put(&mut b, ".tf.")?
-        var fi: usize = 0
-        while fi < features.len {
-            let c = features[fi]
-            b.push(if c == 44 { 43 } else { c })?  // "+".join(features)
-            fi +%= 1
-        }
-    }
+    put_target_features(ck, inst, features, &mut b)?
     let base_id = intern(&mut ck.ast, &b)?
     spelling_suffix(ck, false, base_id, key, &mut b)?
     fs.link_symbol = text_of(ck, &b)?
@@ -533,121 +527,306 @@ fn type_arg_constraint(
 /// for the values `args` of its comptime parameters (in order; its run-time
 /// parameters take none), made and checked now if new, exactly as a call
 /// with those arguments would make it; None after an error (reported).
-pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Abort!?FnId {
-    let rs = ck.res.sym(sym) ?? return Err(Abort.Internal)
-    let (decl, module) = (rs.decl, rs.module)
-    let owner = match fn_sym(ck, sym) {
-        Some(f) => f.owner,
-        None => return Err(Abort.Internal),
-    }
-    let qual = match fn_sym(ck, sym) {
-        Some(f) => f.qual_name,
-        None => return Err(Abort.Internal),
+///
+/// `runtime` holds the values of the call's run-time parameters; when the instance is an erased one
+/// (`erased_dyn_instance`) it is replaced by the values of the instance's parameters, in order.
+pub fn dyn_instance(
+    ck: &mut Checker,
+    sym: SymId,
+    args: []DynArg,
+    span: Span,
+    runtime: &mut List(Value),
+) Abort!?FnId {
+    let decl = (ck.res.sym(sym) ?? return Err(Abort.Internal)).decl
+    let erasable = erasable_params(ck, sym, decl, args)?
+    if erasable != 0 {
+        if erased_dyn_instance(ck, sym, args, span, erasable)? is Some(inst) {
+            erased_call_args(ck, decl, args, erasable, runtime)?
+            return Ok(hfn_of(ck, inst))
+        }
     }
     if reusable_dyn_instance(ck, sym, decl, args)? is Some(found) {
         let inst = ready_instance(ck, found, span, true)? ?? return Ok(None)
         return Ok(hfn_of(ck, inst))
     }
-    defer var binds = List(Binding).init(ck.alloc)
-    defer var canon = List(u8).init(ck.alloc)
-    defer var shown = List(u8).init(ck.alloc)
-    defer var values = List(u8).init(ck.alloc)
-    defer var links = List(u8).init(ck.alloc)
-    defer var tmp = List(u8).init(ck.alloc)
+    let inst = bound_dyn_instance(ck, sym, args, span, 0)? ?? return Ok(None)
+    Ok(hfn_of(ck, inst))
+}
+
+/// The comptime parameters of template `sym` that a call from comptime code with `args` can erase, as an
+/// `FnSema.erased` mask (decision comptime-value-params): every parameter is comptime and the body is one
+/// `comptime { .. }` block (`generics.comptime_block_only`), so the body only ever runs in the evaluator,
+/// and the argument is a value (not a type) of a run-time type.  Its instance then takes such a value as
+/// an ordinary parameter of comptime code, one instance for every value, instead of a constant per value:
+/// a generator that folds a growing table through `add(comptime t: Table, ..) Table` would otherwise
+/// freeze and key a copy of the table per call.  0 when none can.
+fn erasable_params(ck: &mut Checker, sym: SymId, decl: ast.NodeId, args: []DynArg) Abort!u64 {
+    if ck.insts.erase_failed.contains(&sym) or not generics.comptime_block_only(ck, sym) {
+        return Ok(0)
+    }
+    var params: usize = 0
+    for pn in decl_params(&ck.ast, decl) {
+        let p = param_at(ck, pn) ?? return Ok(0)
+        if p.rest { return Ok(0) }
+        params +%= 1
+    }
+    if params != args.len or params > state.ERASABLE_PARAMS { return Ok(0) }
+    var mask: u64 = 0
+    for k in 0..args.len {
+        let a = *(args.get(k) ?? return Ok(0))
+        if value_only_arg(ck, a)? { mask |= state.param_bit(k) }
+    }
+    Ok(mask)
+}
+
+/// `a` is a value of a run-time type: a parameter of comptime code can hold it.
+fn value_only_arg(ck: &mut Checker, a: DynArg) Abort!bool {
+    if a.v is Value.Type(_) or core.is_err(a.ty) or contains_param(&ck.ts, a.ty)? {
+        return Ok(false)
+    }
+    Ok(not core.contains_comptime_only(&ck.ts, a.ty)?)
+}
+
+/// The erased instance of `sym` for `args` (`erasable_params`): its other comptime parameters bound, the
+/// `erased` ones its parameters.  None when its declaration or body has an error only the erasure causes
+/// (a value used as a constant: `[n]u8`, a type it picks): the errors are dropped, with the instances
+/// made while checking it (so a later call reports their errors again), and `sym` binds every argument
+/// from then on.
+fn erased_dyn_instance(
+    ck: &mut Checker,
+    sym: SymId,
+    args: []DynArg,
+    span: Span,
+    erased: u64,
+) Abort!?SymId {
+    let first_diag = ck.ds.len()
+    let first_inst = ck.insts.instance_order.len()
+    let inst = bound_dyn_instance(ck, sym, args, span, erased)?
+    if inst.is_some() and not errors_since(&ck.ds, first_diag) { return Ok(inst) }
+    drop_errors_since(&mut ck.ds, first_diag)
+    forget_instances_since(ck, first_inst)?
+    ck.insts.erase_failed.insert(sym)?
+    Ok(None)
+}
+
+/// Removes the instances made since `instance_order[first]` from the memo: the next request makes and
+/// checks them again.
+fn forget_instances_since(ck: &mut Checker, first: usize) Abort!void {
+    defer var made = Set(SymId).init(ck.alloc)
+    for s in ck.insts.instance_order.as_slice().slice(first, ck.insts.instance_order.len()) ?? &[] {
+        made.insert(s)?
+    }
+    if made.len() == 0 { return Ok() }
+    defer var stale = List(Sym).init(ck.alloc)
+    for (key, s) in ck.insts.instances.iter() {
+        if made.contains(&s) { stale.push(key)? }
+    }
+    for key in stale.as_slice() { let _ = ck.insts.instances.remove(&key) }
+    Ok()
+}
+
+/// `runtime` as the parameters of an erased instance: the erased comptime arguments and the run-time
+/// values, in declaration order.
+fn erased_call_args(
+    ck: &mut Checker,
+    decl: ast.NodeId,
+    args: []DynArg,
+    erased: u64,
+    runtime: &mut List(Value),
+) Abort!void {
+    defer var params = List(Value).init(ck.alloc)
     var k: usize = 0
+    var r: usize = 0
+    for pn in decl_params(&ck.ast, decl) {
+        let p = param_at(ck, pn) ?? return Err(Abort.Internal)
+        if not p.is_comptime {
+            params.push(*(runtime.get(r) ?? return Err(Abort.Internal)))?
+            r +%= 1
+            continue
+        }
+        if erased & state.param_bit(k) != 0 {
+            params.push((args.get(k) ?? return Err(Abort.Internal)).v)?
+        }
+        k +%= 1
+    }
+    runtime.clear()
+    runtime.extend_from_slice(&params)?
+    Ok()
+}
+
+/// Records the `,`-joined target `features` of `inst` and appends them (`+`-joined) to its link name `b`.
+fn put_target_features(ck: &mut Checker, inst: SymId, features: []u8, b: &mut List(u8)) Abort!void {
+    if features.len == 0 { return Ok() }
+    let ft = ck.ds.text(features)?
+    if ck.insts.inst_features.insert(inst, ft) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    put(b, ".tf.")?
+    var fi: usize = 0
+    while fi < features.len {
+        let c = features[fi]
+        b.push(if c == 44 { 43 } else { c })?  // "+".join(features)
+        fi +%= 1
+    }
+    Ok()
+}
+
+/// The texts and bindings of one dynamic instance's key, shown name, clipped values and link suffix.
+const DynKey = struct {
+    binds: List(Binding),
+    canon: List(u8),
+    shown: List(u8),
+    values: List(u8),
+    links: List(u8),
+    tmp: List(u8),
+
+    fn init(alloc: Allocator) DynKey {
+        DynKey {
+            binds: List(Binding).init(alloc),
+            canon: List(u8).init(alloc),
+            shown: List(u8).init(alloc),
+            values: List(u8).init(alloc),
+            links: List(u8).init(alloc),
+            tmp: List(u8).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let DynKey { binds, canon, shown, values, links, tmp } = self
+        binds.deinit()
+        canon.deinit()
+        shown.deinit()
+        values.deinit()
+        links.deinit()
+        tmp.deinit()
+    }
+}
+
+/// The instance of `sym` whose comptime parameters are bound to `args`, but for the `erased` ones (an
+/// `FnSema.erased` mask): made, or found by its key.
+fn bound_dyn_instance(
+    ck: &mut Checker,
+    sym: SymId,
+    args: []DynArg,
+    span: Span,
+    erased: u64,
+) Abort!?SymId {
+    let rs = ck.res.sym(sym) ?? return Err(Abort.Internal)
+    let (decl, module) = (rs.decl, rs.module)
+    let f = fn_sym(ck, sym) ?? return Err(Abort.Internal)
+    let (owner, qual) = (f.owner, f.qual_name)
+    defer var key = DynKey.init(ck.alloc)
     errdefer var params = List(ast.NodeId).init(ck.alloc)
     params.extend_from_slice(decl_params(&ck.ast, decl))?
-    var ok = true
+    if erased != 0 {
+        // The erased instance's key: no value can spell this (canonical texts start with a value).
+        put(&mut key.canon, "<erased ")?
+        put_u(&mut key.canon, erased)?
+        put(&mut key.canon, ">")?
+    }
+    var k: usize = 0
+    var bound: usize = 0
     for pn in params {
         let p = param_at(ck, pn)?
         if not p.is_comptime { continue }
         let a = *args.get(k)?
+        let index = k
         k +%= 1
-        tmp.clear()
-        put(&mut tmp, "the comptime argument `")?
-        put(&mut tmp, ck.ast.names.get(p.name))?
-        put(&mut tmp, "`")?
-        let label = text_of(ck, &tmp)?
-        let frozen = freeze_value(ck, a.v, a.ty, span, label)? ?? {
-            ok = false
-            break
+        if erased & state.param_bit(index) != 0 { continue }
+        bound +%= 1
+        if not bind_dyn_arg(ck, &mut key, p, a, span, (module, owner), bound > 1)? {
+            params.deinit()
+            return Ok(None)
         }
-        let cv = result_const(a.ty, frozen)
-        if cv.value is CtVal.Type(t) and
-            type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
-            type_too_large(ck, t, span)?
-            ok = false
-            break
-        }
-        let cons = type_arg_constraint(ck, cv, p.ty, module, owner)?
-        var bcons: ?TypeId = None
-        if (cons, cv.value) is (Some(c), CtVal.Type(t)) {
-            bcons = Some(c)
-            // A constrained parameter of a call comptime code makes with
-            // a type it computes: T0301 at the call.
-            tmp.clear()
-            put(&mut tmp, "the argument of `")?
-            put(&mut tmp, ck.ast.names.get(p.name))?
-            put(&mut tmp, "`")?
-            if not interfaces.require_satisfies(ck, t, c, span, &tmp)? {
-                ok = false
-                break
-            }
-        }
-        let pname = sym_text(ck, p.name)?
-        binds.push(Binding { name: pname, cv: cv, span: span, constraint: bcons })?
-        if k > 1 {
-            put(&mut canon, ",")?
-            put(&mut shown, ", ")?
-            put(&mut values, ", ")?
-            put(&mut links, ",")?
-        }
-        canonical_text(ck, frozen, a.ty, &mut canon)?
-        tmp.clear()
-        display_text(ck, frozen, a.ty, &mut tmp)?
-        let mut_start = values.len()
-        clip_arg(&ck.ts, a.ty, &tmp, &mut values)?
-        put(&mut shown, ck.ast.names.get(p.name))?
-        put(&mut shown, " = ")?
-        shown.extend_from_slice(values.as_slice().slice(mut_start, values.len()) ?? "")?
-        link_arg_text(ck, frozen, a.ty, &mut links)?
     }
     params.deinit()
-    if not ok {
-        return Ok(None)
-    }
-    tmp.clear()
-    put_text(&ck.ds, &mut tmp, qual)?
-    put(&mut tmp, "(")?
-    put(&mut tmp, &shown)?
-    put(&mut tmp, ")")?
-    let display = text_of(ck, &tmp)?
-    tmp.clear()
-    put_text(&ck.ds, &mut tmp, qual)?
-    put(&mut tmp, "(")?
-    put(&mut tmp, &values)?
-    put(&mut tmp, ")")?
-    let short = text_of(ck, &tmp)?
-    tmp.deinit()
-    shown.deinit()
-    values.deinit()
-    let r = instantiate(
+    let (display, short) = dyn_key_names(ck, &mut key, qual)?
+    instantiate(
         ck,
         sym,
-        binds.as_slice(),
-        canon.as_slice(),
+        key.binds.as_slice(),
+        key.canon.as_slice(),
         display,
         span,
-        links.as_slice(),
+        key.links.as_slice(),
         short,
         true,
         "",
+        erased,
     )
-    binds.deinit()
-    canon.deinit()
-    links.deinit()
-    let inst = r? ?? return Ok(None)
-    Ok(hfn_of(ck, inst))
+}
+
+/// Binds comptime parameter `p` to `a` in `key` (`more`: not the first bound one); false after an error
+/// (reported).
+fn bind_dyn_arg(
+    ck: &mut Checker,
+    key: &mut DynKey,
+    p: ast.Param,
+    a: DynArg,
+    span: Span,
+    home: (?ids.ModId, ?TypeId),
+    more: bool,
+) Abort!bool {
+    let (module, owner) = home
+    key.tmp.clear()
+    put(&mut key.tmp, "the comptime argument `")?
+    put(&mut key.tmp, ck.ast.names.get(p.name))?
+    put(&mut key.tmp, "`")?
+    let label = text_of(ck, &key.tmp)?
+    let frozen = freeze_value(ck, a.v, a.ty, span, label)? ?? return Ok(false)
+    let cv = result_const(a.ty, frozen)
+    if cv.value is CtVal.Type(t) and
+        type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+        type_too_large(ck, t, span)?
+        return Ok(false)
+    }
+    let cons = type_arg_constraint(ck, cv, p.ty, module, owner)?
+    var bcons: ?TypeId = None
+    if (cons, cv.value) is (Some(c), CtVal.Type(t)) {
+        bcons = Some(c)
+        // A constrained parameter of a call comptime code makes with
+        // a type it computes: T0301 at the call.
+        key.tmp.clear()
+        put(&mut key.tmp, "the argument of `")?
+        put(&mut key.tmp, ck.ast.names.get(p.name))?
+        put(&mut key.tmp, "`")?
+        if not interfaces.require_satisfies(ck, t, c, span, &key.tmp)? { return Ok(false) }
+    }
+    let pname = sym_text(ck, p.name)?
+    key.binds.push(Binding { name: pname, cv: cv, span: span, constraint: bcons })?
+    if more {
+        put(&mut key.canon, ",")?
+        put(&mut key.shown, ", ")?
+        put(&mut key.values, ", ")?
+        put(&mut key.links, ",")?
+    }
+    canonical_text(ck, frozen, a.ty, &mut key.canon)?
+    key.tmp.clear()
+    display_text(ck, frozen, a.ty, &mut key.tmp)?
+    let clip_start = key.values.len()
+    clip_arg(&ck.ts, a.ty, &key.tmp, &mut key.values)?
+    put(&mut key.shown, ck.ast.names.get(p.name))?
+    put(&mut key.shown, " = ")?
+    key.shown.extend_from_slice(key.values.as_slice().slice(clip_start, key.values.len()) ?? "")?
+    link_arg_text(ck, frozen, a.ty, &mut key.links)?
+    Ok(true)
+}
+
+/// The full and the clipped display texts of the instance `qual(..)` of `key`.
+fn dyn_key_names(ck: &mut Checker, key: &mut DynKey, qual: Text) Abort!(Text, Text) {
+    key.tmp.clear()
+    put_text(&ck.ds, &mut key.tmp, qual)?
+    put(&mut key.tmp, "(")?
+    put(&mut key.tmp, &key.shown)?
+    put(&mut key.tmp, ")")?
+    let display = text_of(ck, &key.tmp)?
+    key.tmp.clear()
+    put_text(&ck.ds, &mut key.tmp, qual)?
+    put(&mut key.tmp, "(")?
+    put(&mut key.tmp, &key.values)?
+    put(&mut key.tmp, ")")?
+    let short = text_of(ck, &key.tmp)?
+    Ok((display, short))
 }
 
 // ---------------------------------------------------------------------------
