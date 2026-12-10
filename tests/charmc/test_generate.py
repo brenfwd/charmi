@@ -18,6 +18,8 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import embed_vendored  # noqa: E402
 from tests import compiler as _compiler  # noqa: E402
 from tests.charmc.test_charmi_cmd import CharmiTest, TIMEOUT  # noqa: E402
 
@@ -695,6 +697,34 @@ class ReviewRegressionTests(GenerateTest):
         )
         err = self.check_fails(pkg)
         self.assertIn("error[K0203]: `../app/secret.txt`", err)
+
+
+class RelocatedCompilerTests(GenerateTest):
+    """A charmc copied out of its build directory, below a tree that has an unrelated `std/` (a scratch directory,
+    an old snapshot), still uses its own standard library: the generator runs and reads its input."""
+
+    def relocated(self, *args: str, cwd: str) -> subprocess.CompletedProcess:
+        stale = os.path.join(self.tmp, "stale")
+        os.makedirs(os.path.join(stale, "std", "build"))
+        for rel in ("env.charmi", "build/gen.charmi"):
+            with open(os.path.join(stale, "std", rel), "w", encoding="utf-8") as f:
+                f.write("// stale\n")
+        exe = os.path.join(stale, "bin", "charmc")
+        os.makedirs(os.path.dirname(exe))
+        shutil.copy(_compiler.command()[0], exe)
+        env = dict(os.environ, HOME=self.home, XDG_CACHE_HOME=os.path.join(self.home, ".cache"))
+        env.pop("CHARMI_STDLIB", None)
+        # Stands for the std embedded in a release charmc (a dev build embeds none).
+        env["CHARMI_STD_PACK"] = os.path.join(self.tmp, "stdpack")
+        embed_vendored.pack_std(env["CHARMI_STD_PACK"])
+        return subprocess.run([exe, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=TIMEOUT)
+
+    def test_a_copied_charmc_ignores_a_stale_std_above_it(self) -> None:
+        pkg = self.app()
+        r = self.relocated("run", cwd=pkg)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "alpha\n")
 
 
 if __name__ == "__main__":
