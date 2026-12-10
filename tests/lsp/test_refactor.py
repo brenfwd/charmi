@@ -327,6 +327,9 @@ class RefactorTest(unittest.TestCase):
         # A tree with its own standard library: the def is the tree's std file, not charmc's, with no
         # CHARMI_STDLIB set.
         shutil.copytree(os.path.join(compiler.ROOT, "std"), os.path.join(self.tmp, "std"))
+        # What makes the tree a Charmi source tree (driver.is_charmi_tree): charmc/src/main.charmi beside std/.
+        os.makedirs(os.path.join(self.tmp, "charmc/src"))
+        open(os.path.join(self.tmp, "charmc/src/main.charmi"), "w").close()
         with open(os.path.join(self.tmp, "src/letters.charmi"), "w", encoding="utf-8") as f:
             f.write("import std.ascii\n\npub fn first(b: u8) bool { ascii.is_alpha(b) }\n")
         env = {k: v for k, v in os.environ.items() if k != "CHARMI_STDLIB"}
