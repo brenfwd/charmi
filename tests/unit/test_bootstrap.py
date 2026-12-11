@@ -281,6 +281,18 @@ class WasmRouteTests(unittest.TestCase):
     def test_charmc_override(self) -> None:
         self.assertEqual(self.compiler(CHARMC="/x/charmc"), "/x/charmc")
 
+    def test_stage0_source_has_the_lint_plugins(self) -> None:
+        # Stage 0 compiles charmc/ extracted from the seed's commit; charmc/charmi.toml's `[fmt] plugins` are read by
+        # every compile of it (a missing one is X0104), so the extraction names their directories too.
+        import tomllib
+        with open(os.path.join(ROOT, "charmc", "charmi.toml"), "rb") as f:
+            plugins = tomllib.load(f).get("fmt", {}).get("plugins", [])
+        with open(self.WASM) as f:
+            script = f.read()
+        for plugin in plugins:
+            rel = os.path.relpath(os.path.normpath(os.path.join(ROOT, "charmc", os.path.dirname(plugin))), ROOT)
+            self.assertIn(f'seed_paths="$seed_paths {rel}"', script, plugin)
+
     def test_the_wasm_key_names_the_seed_and_the_level(self) -> None:
         import sys
         sys.path.insert(0, os.path.join(ROOT, "tools"))

@@ -42,6 +42,7 @@ import build.driver.options.Options
 import build.driver.options.TestScope
 import build.driver.options.choose_leak_check
 import build.driver.options.choose_max_grow_stack
+import build.driver.options.entry_first_test
 import build.driver.options.report_no_main
 import build.driver.options.test_roots
 import build.driver.path_ops.dirname
@@ -841,6 +842,9 @@ pub const Result = linear struct {
     /// What `check_wasi_calls` knows of each source file, made before `release_front_end` frees the syntax trees
     /// it reads the files' spans from (`collect_wasi_files`).
     pub mut wasi_files: List(WasiFile),
+    /// The entry module's first `test` (its span and name span), kept for T0501's hint
+    /// (`report_no_main`) when `release_syntax` frees the syntax trees before `lower`.
+    pub mut entry_first_test: ?(Span, ?Span),
     /// The functions' escape summaries (`borrow`; the language server's hover).
     pub escapes: List(borrow_fn.FnEscape),
     /// Sema reported errors, so lowering skipped the erroneous bodies (G66: the borrow checker
@@ -946,6 +950,7 @@ pub const Result = linear struct {
             cprog: None,
             callgraph: callgraph.CallGraph.init(alloc),
             wasi_files: List(WasiFile).init(alloc),
+            entry_first_test: None,
             escapes: List(borrow_fn.FnEscape).init(alloc),
             sema_errors: false,
             checks: None,
@@ -1074,11 +1079,12 @@ pub fn compile_file_stages(
         }
         if hprog_of(res) is Some(h) { if not h.lowerable { return Ok(false) } }  // left to one of its P005s
     }
+    // `lower` reads the HIR, not the syntax trees: free them first, so they and the CIR are never
+    // alive together, unless a check-only compile (the language server) keeps them.
+    if not opts.check_only { release_syntax(res, ds) }
     if not run_stage(env, "lower", path, opts, res, ds)? { return Ok(false) }
-    // The CIR checkers and the back end read the CIR: free the front end's data before them,
-    // unless a check-only compile (the language server) keeps it, or T0501 will read the syntax
-    // trees.
-    if not opts.check_only and not lacks_main(opts, res) { release_front_end(res, ds) }
+    // The CIR checkers and the back end read the CIR: free the rest of the front end's data before them.
+    if not opts.check_only { release_front_end(res, ds) }
     check_and_finish(env, path, opts, res, ds, sema_ok)
 }
 
@@ -1423,19 +1429,28 @@ fn lacks_main(opts: &Options, res: &Result) bool {
     opts.output.is_some() and res.cprog.is_some() and program_entry(res).is_none()
 }
 
-/// Frees what only the front end reads -- the syntax trees, the tokens and the HIR's bodies --
-/// once the CIR is made: the CIR checkers and code generation read the CIR, the types and the
-/// comptime values, so the front end's data, the checkers' scratch and the LLVM module are never
-/// alive together.  What a later step reads stays: the HIR's tests (`collect_tests`) and
-/// embedded files (`build_inputs`), the module graph.  `report_no_main`, the last reader of the
-/// syntax trees, runs before this.  Done after `lower` (`compile_file_stages`), else before
-/// `codegen` (`finish_backend`: `--variants`, whose front end is check-only); freeing twice is a
-/// no-op.  Then `Cir.make_check_room`.
-fn release_front_end(res: &mut Result, ds: &Diagnostics) void {
+/// Frees the syntax trees and the tokens once sema has made the HIR: `lower` reads the HIR, so the
+/// trees and the CIR are never alive together (the wasm seed's 4 GiB holds both only barely).  What
+/// a later step reads of them is kept first: each file's WASI facts (`collect_wasi_files`) and the
+/// entry module's first test (T0501's hint, `report_no_main`).  Freeing twice is a no-op.
+fn release_syntax(res: &mut Result, ds: &Diagnostics) void {
     let alloc = ds.alloc()
     collect_wasi_files(res, ds)
+    if res.entry_first_test.is_none() { res.entry_first_test = entry_first_test(res) }
     mem.replace(&mut res.ast, Ast.init(alloc)).deinit()
     mem.replace(&mut res.tk, TokenArena.init(alloc)).deinit()
+}
+
+/// Frees what only the front end reads -- the syntax trees and tokens (`release_syntax`) and the
+/// HIR's bodies -- once the CIR is made: the CIR checkers and code generation read the CIR, the
+/// types and the comptime values, so the front end's data, the checkers' scratch and the LLVM
+/// module are never alive together.  What a later step reads stays: the HIR's tests
+/// (`collect_tests`) and embedded files (`build_inputs`), the module graph.  Done after `lower`
+/// (`compile_file_stages`), else before `codegen` (`finish_backend`: `--variants`, whose front end
+/// is check-only); freeing twice is a no-op.  Then `Cir.make_check_room`.
+fn release_front_end(res: &mut Result, ds: &Diagnostics) void {
+    let alloc = ds.alloc()
+    release_syntax(res, ds)
     if (&mut res.sema) is Some(sp) { sp.release_hir_bodies() }
     res.cir.make_check_room(alloc)
 }
