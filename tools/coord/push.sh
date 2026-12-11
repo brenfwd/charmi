@@ -10,8 +10,8 @@ export PATH
 . "$S/vcs.sh"  # git or jj checkouts (tools/vcs.py)
 
 out=${1:?gate output}
-if [ -n "${LANE:-}" ] && [ -d "${CHARMI_SOURCE_ROOT:-/home/user/source}/charmi-$LANE" ]; then
-    W="${CHARMI_SOURCE_ROOT:-/home/user/source}/charmi-$LANE"
+if [ -n "${LANE:-}" ] && [ -d "${CHARMI_SOURCE_ROOT:-$HOME/source}/charmi-$LANE" ]; then
+    W="${CHARMI_SOURCE_ROOT:-$HOME/source}/charmi-$LANE"
 else
     W=$(vcs root) || { echo "push.sh: set LANE or run inside a git worktree" >&2; exit 2; }
     LANE=${LANE:-$(basename "$W" | sed 's/^charmi-//')}

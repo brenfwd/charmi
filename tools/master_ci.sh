@@ -82,16 +82,16 @@
 # steps run at CPU/IO weight 1 with 2 jobs, each in a scope unit of its own (stopped as a whole by a mid-step stop).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
-# Environment: CHARMI_CI_REMOTE (default empty: every stage runs here), CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
-# CHARMI_MASTER_WORKTREE (default /home/user/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
+# Environment: CHARMI_CI_REMOTE (default empty: every stage runs here), CHARMI_MASTER_REPO (default $HOME/source/charmi: where origin is fetched),
+# CHARMI_MASTER_WORKTREE (default $HOME/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
 # no -e: a=$? and b=$? keep the stages' statuses; a failed stage is a verdict, not an abort
-R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
+R=${CHARMI_MASTER_REPO:-$HOME/source/charmi}
 ORIGIN_TRUNK=origin/$(cat "$R/tools/TRUNK")  # the trunk (tools/TRUNK)
 # tools/vcs.py: R may be a git or a colocated jj checkout.  Fetches and the worktree go through it; the reads below
 # are git plumbing on R's .git, and the `green` tag stays git (a tag, not a branch: vcs pushes branches only).
 VCS_PY=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/vcs.py  # beside this script: R may predate it
 vcs() { python3 "$VCS_PY" "$@"; }
-W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
+W=${CHARMI_MASTER_WORKTREE:-$HOME/source/charmi-masterci}
 T=$HOME/.cache/charmi-tmp
 O=$T/master-ci
 IR=${CHARMI_IRHASH_DIR:-$HOME/.cache/charmi-ci/irhash}
