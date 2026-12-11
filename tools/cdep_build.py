@@ -176,8 +176,13 @@ def recipe_hash(lib: Lib, target: str, libc_recipe: str, clang_version: str) -> 
     lib = lib.at(target)
     text = lib.version + "\n" + lib.pin["sha256"] + "\n" + target + "\n" + "\n".join(lib.flags()) + "\n"
     text += " ".join(size_words(target)) + "\n" + sources_text(lib)
-    text += clang_version + "\nlibc " + libc_recipe + "\n" + patches_text(lib)
+    text += clang_version + "\nlibc " + libc_recipe + "\n" + patches_text(lib) + ob.PATH_MAP_RECIPE + "\n"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def source_name(lib: Lib) -> str:
+    """The name the archive gives ``lib``'s source tree (``cbuild.path_map_flags``)."""
+    return lib.name + "-" + lib.version
 
 
 def inputs_digest(lib: Lib, target: str) -> str:
@@ -311,6 +316,7 @@ def build_locked(lib: Lib, target: str, libc_dir: str, clang: str, lrecipe: str,
     entry = cache_entry.stage_dir(final)
     env = dict(os.environ, SOURCE_DATE_EPOCH=ob.SOURCE_DATE_EPOCH, LC_ALL="C")
     flags = target_flags(target, clang, libc_dir) + ["-I" + os.path.join(src, d) for d in lib.include] + lib.flags() + list(size_words(target))
+    flags += ob.path_map_flags(src, source_name(lib))
     objs = []
     for c in source_files(lib, src):
         obj = os.path.join(build_dir, str(len(objs)) + "-" + os.path.basename(c) + ".o")

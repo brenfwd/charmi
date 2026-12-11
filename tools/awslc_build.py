@@ -154,7 +154,7 @@ def recipe_text(arch: str, libc_recipe: str, clang_version: str) -> str:
     text = AWSLC_VERSION + "\n" + TARBALL_SHA256 + "\n" + arch + " " + triple + "\n"
     text += "\n".join(k + "=" + v for k, v in OPTIONS) + "\n"
     text += "SOURCE_DATE_EPOCH=" + SOURCE_DATE_EPOCH + "\n" + clang_version + "\nlibc " + libc_recipe + "\n"
-    text += "size " + size_flags(arch) + "\n"
+    text += "size " + size_flags(arch) + "\n" + ob.PATH_MAP_RECIPE + "\n"
     text += "libc++ headers " + llvm_libc_build.LLVM_COMMIT + " " + CXX_ONLY_FLAGS + "\n"
     text += "\n".join(k + "=" + v for k, v in LIBCXX_OPTIONS) + "\n"
     return text
@@ -219,11 +219,21 @@ def option_args(arch: str) -> list[str]:
     return ["-D" + k + "=" + v for k, v in OPTIONS if not (native and k == "CMAKE_SYSTEM_NAME")]
 
 
-def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str, cxx_include: str) -> list[str]:
+def path_flags(src: str, build: str) -> str:
+    """The source tree as ``aws-lc-<version>`` and cmake's build directory (generated sources) as ``aws-lc-build``
+    in the archives (``cbuild.path_map_flags``)."""
+    return " ".join(ob.path_map_flags(src, "aws-lc-" + AWSLC_VERSION) + ob.path_map_flags(build, "aws-lc-build"))
+
+
+def cmake_args(arch: str, src: str, build: str, libc_dir: str, resource_dir: str, ninja: str,
+               cxx_include: str) -> list[str]:
+    """cmake's arguments for ``arch``, run in ``build`` (its build directory) on the source tree ``src``."""
     args = ["-S", src, "-B", ".", "-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + ninja]
+    paths = " " + path_flags(src, build)
     if arch == WASM32:
         flags = ("--target=" + WASM32_TRIPLE + " -nostdinc -isystem" + os.path.join(resource_dir, "include")
-                 + " -isystem" + os.path.join(libc_dir, "include") + " " + WASM32_C_FLAGS + " " + size_flags(arch))
+                 + " -isystem" + os.path.join(libc_dir, "include") + " " + WASM32_C_FLAGS + " " + size_flags(arch)
+                 + paths)
         ar = llvm_libc_wasm_build.find_archiver("llvm-ar")
         ranlib = llvm_libc_wasm_build.find_archiver("llvm-ranlib")
         args += option_args(arch)
@@ -235,14 +245,14 @@ def cmake_args(arch: str, src: str, libc_dir: str, resource_dir: str, ninja: str
     if not perl_available():
         args.append("-DDISABLE_PERL=ON")
     if arch == HOST:
-        flags = size_flags(arch)
+        flags = size_flags(arch) + paths
         return args + ["-DCMAKE_SYSTEM_PROCESSOR=" + platform.machine(), "-DCMAKE_C_FLAGS=" + flags,
                        "-DCMAKE_CXX_FLAGS=" + flags]
-    flags = c_flags(arch, libc_dir, resource_dir)
+    flags = c_flags(arch, libc_dir, resource_dir) + paths
     # libc++'s headers come before the C headers they wrap (<cstdlib> include_next's <stdlib.h>).
     cxx_flags = ("--target=" + TRIPLE[arch] + " -nostdinc -nostdinc++ -isystem" + cxx_include + " -isystem"
                  + os.path.join(resource_dir, "include") + " -isystem" + os.path.join(libc_dir, "include")
-                 + " " + CXX_ONLY_FLAGS)
+                 + " " + CXX_ONLY_FLAGS + paths)
     # the assembler gets the target too (aarch64 assembly on an x86-64 host); CMAKE_ASM_FLAGS is
     # not derived from CMAKE_C_FLAGS
     args += ["-DCMAKE_SYSTEM_PROCESSOR=" + PROCESSOR[arch], "-DCMAKE_C_FLAGS=" + flags,
@@ -311,7 +321,7 @@ def build_locked(arch: str, cache: str, jobs: int, keep: bool, libc_dir: str, cl
                                                                            cmake, ninja, env)
     awslc_dir = os.path.join(build_dir, "aws-lc")
     os.makedirs(awslc_dir)
-    ob.run([cmake] + cmake_args(arch, src, libc_dir, resource_dir, ninja, cxx_include), awslc_dir, env)
+    ob.run([cmake] + cmake_args(arch, src, awslc_dir, libc_dir, resource_dir, ninja, cxx_include), awslc_dir, env)
     ob.run([cmake, "--build", ".", "-j", str(jobs), "--target", "crypto"] + (["ssl"] if with_ssl else []),
            awslc_dir, env)
     lib = os.path.join(entry, "lib")
