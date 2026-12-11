@@ -39,6 +39,16 @@ SECTION_FLAGS = ("-ffunction-sections", "-fdata-sections")
 FAT_LTO_FLAGS = ("-flto=full", "-ffat-lto-objects")
 
 
+# A recipe line for `path_map_flags`: an entry built before them names the builder's directories, so its key differs.
+PATH_MAP_RECIPE = "file-prefix-map: source tree -> name-version"
+
+
+def path_map_flags(tree: str, name: str) -> list[str]:
+    """Map ``tree`` to ``name`` in what the compiler writes (``__FILE__`` in assertion messages, debug info), so an
+    archive names no builder's directory (``/home/<user>/.cache/...``) and is the same on every host."""
+    return ["-ffile-prefix-map=" + tree + "=" + name]
+
+
 def size_flags(elf: bool = True) -> tuple[str, ...]:
     """The size flags of an archive: ``SECTION_FLAGS``, and ``FAT_LTO_FLAGS`` for an ``elf`` target."""
     return SECTION_FLAGS + (FAT_LTO_FLAGS if elf else ())

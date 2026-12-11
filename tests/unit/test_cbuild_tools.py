@@ -15,6 +15,12 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import cbuild  # noqa: E402
 
 
+class PathMapTests(unittest.TestCase):
+    def test_a_source_tree_is_named_not_located(self) -> None:
+        self.assertEqual(cbuild.path_map_flags("/home/someone/.cache/charmi/deps/zlib-0/tree", "zlib-1.3"),
+                         ["-ffile-prefix-map=/home/someone/.cache/charmi/deps/zlib-0/tree=zlib-1.3"])
+
+
 class VenvToolTests(unittest.TestCase):
     def test_repo_venv_bin_is_searched_when_the_path_lacks_the_tool(self) -> None:
         with tempfile.TemporaryDirectory() as d:

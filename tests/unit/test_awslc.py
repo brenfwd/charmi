@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 for p in (ROOT, os.path.join(ROOT, "tools")):
@@ -49,6 +50,31 @@ class CmakeSystemTests(unittest.TestCase):
         self.assertTrue(cross)
         for arch in cross:
             self.assertEqual(self.system_names(arch), ["-DCMAKE_SYSTEM_NAME=Linux"])
+
+
+class PathMapTests(unittest.TestCase):
+    """The archives name no builder's directory: aws-lc's assertions keep ``__FILE__``, and the wasm seed held the
+    builder's home directory through them (2026-12-11)."""
+
+    SRC = "/home/someone/.cache/charmi/deps/aws-lc-0/tree/aws-lc"
+    BUILD = "/home/someone/.cache/llvm-libc/awslc.build/aws-lc"
+
+    def flag_args(self, arch: str) -> list[str]:
+        with mock.patch.object(awslc_build.llvm_libc_wasm_build, "find_archiver", lambda name: "/bin/" + name), \
+                mock.patch.object(awslc_build, "perl_available", lambda: True):
+            args = awslc_build.cmake_args(arch, self.SRC, self.BUILD, "/libc", "/rt", "/bin/ninja", "/cxx")
+        return [a for a in args if a.startswith("-DCMAKE_") and a.split("=")[0].endswith("_FLAGS")]
+
+    def test_every_compile_maps_the_source_and_build_trees(self):
+        for arch in list(awslc_build.TRIPLE) + [awslc_build.HOST, awslc_build.WASM32]:
+            flags = self.flag_args(arch)
+            self.assertTrue(flags, arch)
+            for a in flags:
+                self.assertIn("-ffile-prefix-map=" + self.SRC + "=aws-lc-" + awslc_build.AWSLC_VERSION, a)
+                self.assertIn("-ffile-prefix-map=" + self.BUILD + "=aws-lc-build", a)
+
+    def test_the_cache_key_changes_with_the_map(self):
+        self.assertIn(awslc_build.ob.PATH_MAP_RECIPE, awslc_build.recipe_text("x86_64", "a", "clang 21"))
 
 
 class PinTests(unittest.TestCase):
