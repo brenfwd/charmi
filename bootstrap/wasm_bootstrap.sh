@@ -191,7 +191,11 @@ if [ -z "$from_tree" ]; then
     if [ -n "$commit" ] && git cat-file -e "$commit^{commit}" 2> /dev/null; then
         src=$out/seed-src
         rm -rf "$src" && mkdir -p "$src" || die "cannot make $src"
-        git archive -o "$out/seed-src.tar" "$commit" charmc std && tar -x -C "$src" -f "$out/seed-src.tar" \
+        # charmc/charmi.toml names the lint plugin (`[fmt] plugins`), which every compile of charmc/ reads.
+        seed_paths="charmc std"
+        if git cat-file -e "$commit:tools/lint-plugin" 2> /dev/null; then seed_paths="$seed_paths tools/lint-plugin"; fi
+        # shellcheck disable=SC2086 # seed_paths is a list of paths without spaces
+        git archive -o "$out/seed-src.tar" "$commit" $seed_paths && tar -x -C "$src" -f "$out/seed-src.tar" \
             && [ -f "$src/charmc/src/main.charmi" ] || die "cannot extract charmc/ and std/ of $commit"
     elif [ -n "$seed_tree" ] && [ -n "$cur_tree" ] && [ "$seed_tree" = "$cur_tree" ]; then
         say "seed commit ${commit:-?} rewritten, but charmc/ + std/ tree ($seed_tree) matches: stage 0 uses this tree"
