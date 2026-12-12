@@ -4,12 +4,13 @@
 //
 // Subset: fixnums (i64), #t/#f (1/0; `if` treats 0 as false), define (values
 // and functions, `(define (f x) ..)` or `(define f (lambda (x) ..))`), if,
-// let, begin, +% -% *% quotient remainder < > <= >= =, calls and recursion.
+// let, begin, + - * quotient remainder < > <= >= =, calls and recursion,
+// display, and define-foreign (a function from a shared object).
 // No closures, no GC, no strings.
 //
 //   scmjit [--jit|--interp] [--ir] [FILE.scm]   (default: both modes on the demo program)
 //
-// Build: examples/scmjit/build.sh (it adds LLVM's link words).
+// Build: examples/scmjit/build.sh (it adds LLVM's link words); README.md says more.
 
 import dl
 import std.collections.List
@@ -52,6 +53,7 @@ extern "c" {
 // <dlfcn.h>'s prototypes): LLVM's calls reach these, which use the Charmi loader
 // in dl.charmi (dl/elf.charmi on Linux, where NULL is the executable's own
 // .symtab; dl/macho.charmi on macOS).
+/// C `dlopen`: only the process itself (`NULL`) can be opened.
 @export("dlopen", replace_libc)
 pub fn dl_open(file: ?*i8, mode: i32) ?*mut u8 {
     match file {
@@ -62,14 +64,17 @@ pub fn dl_open(file: ?*i8, mode: i32) ?*mut u8 {
         None => dl.open_self(),
     }
 }
+/// C `dlsym`: looks `name` up in the loaded image `handle`.
 @export("dlsym", replace_libc)
 pub fn dl_sym(handle: ?*mut u8, name: ?*i8) ?*mut u8 {
     let h = handle ?? return None
     let n = name ?? return None
     dl.sym(h, unsafe { @bit_cast(*u8, n) })
 }
+/// C `dlerror`: a fixed failure message.
 @export("dlerror", replace_libc)
 pub fn dl_error() ?*i8 { Some(cstr("dl: cannot load the image\x00")) }
+/// C `dlclose`: does nothing (images stay mapped).
 @export("dlclose", replace_libc)
 pub fn dl_close(handle: ?*mut u8) i32 { 0 }
 
@@ -105,7 +110,7 @@ fn monotonic() i32 {
 }
 
 fn now_ns() i64 {
-    var ts: [2]i64 = [0, 0]
+    var ts: [_]i64 = [0, 0]
     let _ = unsafe { clock_gettime(monotonic(), @bit_cast(*mut i64, &mut ts as *mut [2]i64)) }
     ts[0] *% 1000000000 +% ts[1]
 }
@@ -237,6 +242,64 @@ const Scm = struct {
         }
     }
 
+    /// A number node.
+    fn num_node(self: &mut Self, v: i64) u32 {
+        self.add(Node { kind: K_NUM, num: v, sym: 0, first: NIL, next: NIL })
+    }
+
+    /// The rest of a list, `(` already read.
+    unsafe fn read_list(self: &mut Self) u32 {
+        let list = self.add(Node { kind: K_LIST, num: 0, sym: 0, first: NIL, next: NIL })
+        var last = NIL
+        loop {
+            self.skip_ws()
+            if self.pos >= self.src.len {
+                die("unexpected end of input in a list")
+                return NIL
+            }
+            if byte(self.src, self.pos) == b')' {
+                self.pos +%= 1
+                return list
+            }
+            let item = self.read()
+            if last == NIL { self.set_first(list, item) } else { self.set_next(last, item) }
+            last = item
+        }
+    }
+
+    /// A string literal, opening `"` already read.
+    fn read_string(self: &mut Self) u32 {
+        let start = self.pos
+        while self.pos < self.src.len and byte(self.src, self.pos) != b'"' { self.pos +%= 1 }
+        let len = self.pos -% start
+        self.pos +%= 1
+        self.add(Node {
+            kind: K_STR,
+            num: 0,
+            sym: len.truncate(u32),
+            first: start.truncate(u32),
+            next: NIL
+        })
+    }
+
+    /// `#t`, `#f`, a number or a symbol.
+    fn read_atom(self: &mut Self) u32 {
+        let start = self.pos
+        while self.pos < self.src.len {
+            let d = byte(self.src, self.pos)
+            if d == b' ' or d == b'\n' or d == b'\t' or d == b'\r' or d == b'(' or d == b')' {
+                break
+            }
+            self.pos +%= 1
+        }
+        let text = sub(self.src, start, self.pos)
+        if text == "#t" { return self.num_node(1) }
+        if text == "#f" { return self.num_node(0) }
+        if parse_num(text) is Some(v) { return self.num_node(v) }
+        let s = self.intern(start, self.pos -% start)
+        self.add(Node { kind: K_SYM, num: 0, sym: s, first: NIL, next: NIL })
+    }
+
     /// The next datum, or NIL at the end of the input.
     unsafe fn read(self: &mut Self) u32 {
         self.skip_ws()
@@ -248,74 +311,13 @@ const Scm = struct {
         }
         if c == b'(' {
             self.pos +%= 1
-            let list = self.add(Node { kind: K_LIST, num: 0, sym: 0, first: NIL, next: NIL })
-            var last = NIL
-            loop {
-                self.skip_ws()
-                if self.pos >= self.src.len {
-                    die("unexpected end of input in a list")
-                    return NIL
-                }
-                if byte(self.src, self.pos) == b')' {
-                    self.pos +%= 1
-                    return list
-                }
-                let item = self.read()
-                if last == NIL { self.set_first(list, item) } else { self.set_next(last, item) }
-                last = item
-            }
+            return self.read_list()
         }
         if c == b'"' {
             self.pos +%= 1
-            let sstart = self.pos
-            while self.pos < self.src.len and byte(self.src, self.pos) != b'"' { self.pos +%= 1 }
-            let slen = self.pos -% sstart
-            self.pos +%= 1
-            return self.add(Node {
-                kind: K_STR,
-                num: 0,
-                sym: slen.truncate(u32),
-                first: sstart.truncate(u32),
-                next: NIL
-            })
+            return self.read_string()
         }
-        let start = self.pos
-        while self.pos < self.src.len {
-            let d = byte(self.src, self.pos)
-            if d == b' ' or d == b'\n' or d == b'\t' or d == b'\r' or d == b'(' or d == b')' {
-                break
-            }
-            self.pos +%= 1
-        }
-        let text = sub(self.src, start, self.pos)
-        if text == "#t" {
-            return self.add(Node { kind: K_NUM, num: 1, sym: 0, first: NIL, next: NIL })
-        }
-        if text == "#f" {
-            return self.add(Node { kind: K_NUM, num: 0, sym: 0, first: NIL, next: NIL })
-        }
-        var neg = false
-        var digits = text
-        if text.len > 1 and byte(text, 0) == b'-' {
-            neg = true
-            digits = sub(text, 1, text.len)
-        }
-        if byte(digits, 0) >= b'0' and byte(digits, 0) <= b'9' {
-            var v: i64 = 0
-            for ch in digits {
-                if ch < b'0' or ch > b'9' { die("bad number") }
-                v = v *% 10 +% ((ch -% b'0') as i64)
-            }
-            return self.add(Node {
-                kind: K_NUM,
-                num: if neg { 0 -% v } else { v },
-                sym: 0,
-                first: NIL,
-                next: NIL
-            })
-        }
-        let s = self.intern(start, self.pos -% start)
-        self.add(Node { kind: K_SYM, num: 0, sym: s, first: NIL, next: NIL })
+        self.read_atom()
     }
 
     // ------------------------------------------------------------ helpers
@@ -447,65 +449,38 @@ const Scm = struct {
 
     // ------------------------------------------------------- interpreter
 
-    unsafe fn eval(self: &mut Self, i: u32) i64 {
-        let n = self.node(i)
-        if n.kind == K_NUM { return n.num }
-        if n.kind == K_SYM {
-            match self.lookup(n.sym) {
-                Some(v) => return v,
-                None => {
-                    self.unbound(n.sym)
-                    return 0
-                },
-            }
+    /// `(let ((x e) ..) body..)`: all values are evaluated before any binding is visible.
+    unsafe fn eval_let(self: &mut Self, args: u32) i64 {
+        let base = self.env.len()
+        var b = self.node(args).first
+        var vals = List(Bind).init(self.env.alloc)
+        while b != NIL {
+            let pair = self.node(b)
+            let v = self.eval(self.node(pair.first).next)
+            ok(vals.push(Bind { sym: self.node(pair.first).sym, val: v }))
+            b = pair.next
         }
-        let head = self.head_op(n.first)
-        let args = if n.first == NIL { NIL } else { self.node(n.first).next }
-        if head == OP_IF {
-            let c = self.eval(args)
-            let th = self.node(args).next
-            if c != 0 { return self.eval(th) }
-            let el = self.node(th).next
-            return if el == NIL { 0 } else { self.eval(el) }
+        for v in vals.as_slice() { ok(self.env.push(v)) }
+        vals.deinit()
+        let r = self.eval_body(self.node(args).next)
+        self.env.truncate(base)
+        r
+    }
+
+    /// A primitive over all its operands, folded left; a lone operand of `-` is negated.
+    unsafe fn eval_prim_chain(self: &mut Self, head: u8, args: u32) i64 {
+        var acc = self.eval(args)
+        var a = self.node(args).next
+        if head == OP_SUB and a == NIL { return 0 -% acc }
+        while a != NIL {
+            acc = prim(head, acc, self.eval(a))
+            a = self.node(a).next
         }
-        if head == OP_LET {
-            let base = self.env.len()
-            var b = self.node(args).first
-            var vals = List(Bind).init(self.env.alloc)
-            while b != NIL {
-                let pair = self.node(b)
-                let v = self.eval(self.node(pair.first).next)
-                ok(vals.push(Bind { sym: self.node(pair.first).sym, val: v }))
-                b = pair.next
-            }
-            for v in vals.as_slice() { ok(self.env.push(v)) }
-            vals.deinit()
-            let r = self.eval_body(self.node(args).next)
-            self.env.truncate(base)
-            return r
-        }
-        if head == OP_BEGIN { return self.eval_body(args) }
-        if head == OP_DISPLAY { return scm_display(self.eval(args)) }
-        if is_prim(head) {
-            var acc = self.eval(args)
-            var a = self.node(args).next
-            if head == OP_SUB and a == NIL { return 0 -% acc }
-            while a != NIL {
-                acc = prim(head, acc, self.eval(a))
-                a = self.node(a).next
-            }
-            return acc
-        }
-        // a call
-        let fi = if self.node(n.first).kind == K_SYM {
-            self.fun_of(self.node(n.first).sym)
-        } else {
-            NIL
-        }
-        if fi == NIL {
-            die("call of something that is not a defined function")
-            return 0
-        }
+        acc
+    }
+
+    /// A call of function `fi` on the operand list `args` (at most 8 arguments).
+    unsafe fn eval_call(self: &mut Self, fi: u32, args: u32) i64 {
         let f = self.fun(fi)
         var vals: [8]i64 = [0i64] ** 8
         var k: usize = 0
@@ -528,6 +503,44 @@ const Scm = struct {
         let r = self.eval_body(f.body)
         self.env.truncate(base)
         r
+    }
+
+    unsafe fn eval(self: &mut Self, i: u32) i64 {
+        let n = self.node(i)
+        if n.kind == K_NUM { return n.num }
+        if n.kind == K_SYM {
+            match self.lookup(n.sym) {
+                Some(v) => return v,
+                None => {
+                    self.unbound(n.sym)
+                    return 0
+                },
+            }
+        }
+        let head = self.head_op(n.first)
+        let args = if n.first == NIL { NIL } else { self.node(n.first).next }
+        if head == OP_IF {
+            let c = self.eval(args)
+            let th = self.node(args).next
+            if c != 0 { return self.eval(th) }
+            let el = self.node(th).next
+            return if el == NIL { 0 } else { self.eval(el) }
+        }
+        if head == OP_LET { return self.eval_let(args) }
+        if head == OP_BEGIN { return self.eval_body(args) }
+        if head == OP_DISPLAY { return scm_display(self.eval(args)) }
+        if is_prim(head) { return self.eval_prim_chain(head, args) }
+        // a call
+        let fi = if self.node(n.first).kind == K_SYM {
+            self.fun_of(self.node(n.first).sym)
+        } else {
+            NIL
+        }
+        if fi == NIL {
+            die("call of something that is not a defined function")
+            return 0
+        }
+        self.eval_call(fi, args)
     }
 
     unsafe fn eval_body(self: &mut Self, first: u32) i64 {
@@ -601,79 +614,84 @@ const Scm = struct {
         self.emit("\n")
     }
 
-    /// Compiles expression `i`; the result is in the returned temp.
-    unsafe fn comp(self: &mut Self, i: u32) u32 {
-        let n = self.node(i)
-        if n.kind == K_NUM { return self.const_tmp(n.num) }
-        if n.kind == K_SYM {
-            var e = self.env.len()
-            while e > 0 {
-                e -%= 1
-                let b = *(self.env.get(e) ?? break)
-                if b.sym == n.sym { return b.val.truncate(u32) }
-            }
-            match self.global(n.sym) {
-                Some(v) => return self.const_tmp(v),
-                None => {
-                    self.unbound(n.sym)
-                    return 0
-                },
-            }
+    /// The temp of variable `sym`: a parameter or `let` binding, else a constant global.
+    fn comp_var(self: &mut Self, sym: u32) u32 {
+        var e = self.env.len()
+        while e > 0 {
+            e -%= 1
+            let b = *(self.env.get(e) ?? break)
+            if b.sym == sym { return b.val.truncate(u32) }
         }
-        let head = self.head_op(n.first)
-        let args = if n.first == NIL { NIL } else { self.node(n.first).next }
-        if head == OP_IF { return self.comp_if(args) }
-        if head == OP_LET {
-            let base = self.env.len()
-            var b = self.node(args).first
-            var vals = List(Bind).init(self.env.alloc)
-            while b != NIL {
-                let pair = self.node(b)
-                let t = self.comp(self.node(pair.first).next)
-                ok(vals.push(Bind { sym: self.node(pair.first).sym, val: t as i64 }))
-                b = pair.next
-            }
-            for v in vals.as_slice() { ok(self.env.push(v)) }
-            vals.deinit()
-            let r = self.comp_body(self.node(args).next)
-            self.env.truncate(base)
-            return r
+        match self.global(sym) {
+            Some(v) => self.const_tmp(v),
+            None => {
+                self.unbound(sym)
+                0
+            },
         }
-        if head == OP_BEGIN { return self.comp_body(args) }
-        if head == OP_DISPLAY {
-            let v = self.comp(args)
+    }
+
+    /// `(let ((x e) ..) body..)`: each binding is a temp, in scope for the body.
+    unsafe fn comp_let(self: &mut Self, args: u32) u32 {
+        let base = self.env.len()
+        var b = self.node(args).first
+        var vals = List(Bind).init(self.env.alloc)
+        while b != NIL {
+            let pair = self.node(b)
+            let t = self.comp(self.node(pair.first).next)
+            ok(vals.push(Bind { sym: self.node(pair.first).sym, val: t as i64 }))
+            b = pair.next
+        }
+        for v in vals.as_slice() { ok(self.env.push(v)) }
+        vals.deinit()
+        let r = self.comp_body(self.node(args).next)
+        self.env.truncate(base)
+        r
+    }
+
+    /// `(display e)`: a call of `scm_display`.
+    unsafe fn comp_display(self: &mut Self, args: u32) u32 {
+        let v = self.comp(args)
+        let r = self.assign()
+        self.emit("call i64 @scm_display(i64 ")
+        self.emit_tmp(v)
+        self.emit(")\n")
+        r
+    }
+
+    /// A primitive over all its operands, folded left; a lone operand of `-` is negated.
+    unsafe fn comp_prim_chain(self: &mut Self, head: u8, args: u32) u32 {
+        var acc = self.comp(args)
+        var a = self.node(args).next
+        if head == OP_SUB and a == NIL {
             let r = self.assign()
-            self.emit("call i64 @scm_display(i64 ")
-            self.emit_tmp(v)
-            self.emit(")\n")
+            self.emit("sub i64 0, ")
+            self.emit_tmp(acc)
+            self.emit("\n")
             return r
         }
-        if is_prim(head) {
-            var acc = self.comp(args)
-            var a = self.node(args).next
-            if head == OP_SUB and a == NIL {
-                let r = self.assign()
-                self.emit("sub i64 0, ")
-                self.emit_tmp(acc)
-                self.emit("\n")
-                return r
-            }
-            while a != NIL {
-                let rhs = self.comp(a)
-                acc = self.comp_prim(head, acc, rhs)
-                a = self.node(a).next
-            }
-            return acc
+        while a != NIL {
+            let rhs = self.comp(a)
+            acc = self.comp_prim(head, acc, rhs)
+            a = self.node(a).next
         }
-        let fi = if self.node(n.first).kind == K_SYM {
-            self.fun_of(self.node(n.first).sym)
+        acc
+    }
+
+    /// The callee of a `call`: a Scheme function's name, or a foreign function's address.
+    fn emit_callee(self: &mut Self, callee: Fun) void {
+        if callee.addr == 0 {
+            self.emit_fname(callee.sym)
         } else {
-            NIL
+            // a foreign function: its address is a constant of the code
+            self.emit("inttoptr (i64 ")
+            self.emit_num(unsafe { @bit_cast(i64, callee.addr) })
+            self.emit(" to ptr)")
         }
-        if fi == NIL {
-            die("call of something that is not a defined function")
-            return 0
-        }
+    }
+
+    /// A call of function `fi` on the operand list `args`.
+    unsafe fn comp_call(self: &mut Self, fi: u32, args: u32) u32 {
         var ts = List(u32).init(self.env.alloc)
         var a = args
         while a != NIL {
@@ -682,15 +700,7 @@ const Scm = struct {
         }
         let r = self.assign()
         self.emit("tail call i64 ")
-        let callee = self.fun(fi)
-        if callee.addr != 0 {
-            // a foreign function: its address is a constant of the code
-            self.emit("inttoptr (i64 ")
-            self.emit_num(unsafe { @bit_cast(i64, callee.addr) })
-            self.emit(" to ptr)")
-        } else {
-            self.emit_fname(callee.sym)
-        }
+        self.emit_callee(self.fun(fi))
         self.emit("(")
         var first = true
         for t in ts.as_slice() {
@@ -702,6 +712,30 @@ const Scm = struct {
         self.emit(")\n")
         ts.deinit()
         r
+    }
+
+    /// Compiles expression `i`; the result is in the returned temp.
+    unsafe fn comp(self: &mut Self, i: u32) u32 {
+        let n = self.node(i)
+        if n.kind == K_NUM { return self.const_tmp(n.num) }
+        if n.kind == K_SYM { return self.comp_var(n.sym) }
+        let head = self.head_op(n.first)
+        let args = if n.first == NIL { NIL } else { self.node(n.first).next }
+        if head == OP_IF { return self.comp_if(args) }
+        if head == OP_LET { return self.comp_let(args) }
+        if head == OP_BEGIN { return self.comp_body(args) }
+        if head == OP_DISPLAY { return self.comp_display(args) }
+        if is_prim(head) { return self.comp_prim_chain(head, args) }
+        let fi = if self.node(n.first).kind == K_SYM {
+            self.fun_of(self.node(n.first).sym)
+        } else {
+            NIL
+        }
+        if fi == NIL {
+            die("call of something that is not a defined function")
+            return 0
+        }
+        self.comp_call(fi, args)
     }
 
     /// `(if c a b)`: a branch on `c != 0` and a phi of the two arms.
@@ -786,11 +820,9 @@ const Scm = struct {
                 self.emit("declare i64 ")
                 self.emit_fname(f.sym)
                 self.emit("(")
-                var j: u32 = 0
-                while j < f.arity {
+                for j in 0..f.arity {
                     if j > 0 { self.emit(", ") }
                     self.emit("i64")
-                    j +%= 1
                 }
                 self.emit(")\n")
             }
@@ -846,6 +878,19 @@ const Scm = struct {
         self.emit("\n}\n")
         self.exprs
     }
+}
+
+/// `text` as a decimal number with an optional `-`, or None when it is not one.
+fn parse_num(text: []u8) ?i64 {
+    let neg = text.len > 1 and byte(text, 0) == b'-'
+    let digits = if neg { sub(text, 1, text.len) } else { text }
+    if byte(digits, 0) < b'0' or byte(digits, 0) > b'9' { return None }
+    var v: i64 = 0
+    for ch in digits {
+        if ch < b'0' or ch > b'9' { die("bad number") }
+        v = v *% 10 +% ((ch -% b'0') as i64)
+    }
+    Some(if neg { 0 -% v } else { v })
 }
 
 fn ok(r: mem.AllocError!void) void {
@@ -975,8 +1020,9 @@ fn print_ir(s: &Scm) void {
     unsafe { printf("%.*s".ptr, s.out.len().truncate(i32), s.out.as_slice().ptr) }
 }
 
-fn run(alloc: Allocator, src: []u8, use_jit: bool, show_ir: bool) void {
-    var s = Scm {
+/// A fresh interpreter/compiler state over `src`.
+fn new_scm(alloc: Allocator, src: []u8) Scm {
+    Scm {
         src: src,
         pos: 0,
         nodes: List(Node).init(alloc),
@@ -993,6 +1039,61 @@ fn run(alloc: Allocator, src: []u8, use_jit: bool, show_ir: bool) void {
         cur_label: 0,
         exprs: 0,
     }
+}
+
+/// Runs expression `expr`: interpreted, or (with a JIT) compiled, added and called.
+fn eval_expr(s: &mut Scm, jit: ?P, expr: u32, show_ir: bool) i64 {
+    match jit {
+        Some(j) => {
+            let e = unsafe { s.comp_expr(expr) }
+            if show_ir { print_ir(s) }
+            jit_add(j, s.out.as_slice())
+            jit_run(j, e)
+        },
+        None => unsafe { s.eval(expr) },
+    }
+}
+
+/// `(define-foreign name arity "lib.so")`: dlopen + dlsym through dl.
+fn run_foreign(s: &mut Scm, form: Node) void {
+    let name = s.node(form.first).next
+    let arity = s.node(name).next
+    let lib = s.node(arity).next
+    s.define_foreign(s.node(name).sym, s.node(arity).num, s.node(lib))
+}
+
+/// `(define ...)`: a function (compiled when there is a JIT) or a global value.
+fn run_define(s: &mut Scm, jit: ?P, form: u32, show_ir: bool) void {
+    let fi = s.define_fun(form)
+    if fi == NIL {
+        // (define x expr): evaluated now, then a constant for later code
+        let target = s.node(s.node(form).first).next
+        let expr = s.node(target).next
+        let value = eval_expr(s, jit, expr, false)
+        s.set_global(s.node(target).sym, value)
+    } else if jit is Some(j) {
+        unsafe { s.comp_fun(fi) }
+        if show_ir { print_ir(s) }
+        jit_add(j, s.out.as_slice())
+    }
+}
+
+/// Runs one top-level form; its value, or None for a definition.
+fn run_form(s: &mut Scm, jit: ?P, form: u32, show_ir: bool) ?i64 {
+    let n = s.node(form)
+    if n.kind == K_LIST and s.head_op(n.first) == OP_FOREIGN {
+        run_foreign(s, n)
+        return None
+    }
+    if n.kind == K_LIST and s.head_op(n.first) == OP_DEFINE {
+        run_define(s, jit, form, show_ir)
+        return None
+    }
+    Some(eval_expr(s, jit, form, show_ir))
+}
+
+fn run(alloc: Allocator, src: []u8, use_jit: bool, show_ir: bool) void {
+    var s = new_scm(alloc, src)
     defer s.deinit()
     var jit: ?P = None
     if use_jit {
@@ -1003,56 +1104,11 @@ fn run(alloc: Allocator, src: []u8, use_jit: bool, show_ir: bool) void {
     loop {
         let form = unsafe { s.read() }
         if form == NIL { break }
-        let t0 = now_ns()
-        var value: i64 = 0
-        var is_def = false
-        let n = s.node(form)
-        if n.kind == K_LIST and s.head_op(n.first) == OP_FOREIGN {
-            // (define-foreign name arity "lib.so"): dlopen + dlsym through dl.elf
-            is_def = true
-            let name = s.node(n.first).next
-            let arity = s.node(name).next
-            let lib = s.node(arity).next
-            s.define_foreign(s.node(name).sym, s.node(arity).num, s.node(lib))
-        } else if n.kind == K_LIST and s.head_op(n.first) == OP_DEFINE {
-            is_def = true
-            let fi = s.define_fun(form)
-            if fi != NIL {
-                if jit is Some(j) {
-                    unsafe { s.comp_fun(fi) }
-                    if show_ir { print_ir(&s) }
-                    jit_add(j, s.out.as_slice())
-                }
-            } else {
-                // (define x expr): evaluated now, then a constant for later code
-                let target = s.node(n.first).next
-                let expr = s.node(target).next
-                value = match jit {
-                    Some(j) => {
-                        let e = unsafe { s.comp_expr(expr) }
-                        jit_add(j, s.out.as_slice())
-                        jit_run(j, e)
-                    },
-                    None => unsafe { s.eval(expr) },
-                }
-                s.set_global(s.node(target).sym, value)
-            }
-        } else {
-            value = match jit {
-                Some(j) => {
-                    let e = unsafe { s.comp_expr(form) }
-                    if show_ir { print_ir(&s) }
-                    jit_add(j, s.out.as_slice())
-                    jit_run(j, e)
-                },
-                None => unsafe { s.eval(form) },
-            }
-        }
-        if not is_def {
-            let us = (now_ns() -% t0) / 1000
-            unsafe {
-                printf("%s  %ld    (%ld.%03ld ms)\n".ptr, mode.ptr, value, us / 1000, us % 1000)
-            }
+        let start_ns = now_ns()
+        let value = run_form(&mut s, jit, form, show_ir) ?? continue
+        let us = (now_ns() -% start_ns) / 1000
+        unsafe {
+            printf("%s  %ld    (%ld.%03ld ms)\n".ptr, mode.ptr, value, us / 1000, us % 1000)
         }
     }
 }
@@ -1079,10 +1135,7 @@ fn read_file(alloc: Allocator, path: []u8) List(u8) {
 
 pub fn main(env: Env) void {
     defer env.finish()
-    var gpa = match heap.Gpa.init(heap.page()) {
-        Ok(g) => g,
-        Err(_) => return,
-    }
+    var gpa = heap.Gpa.init(heap.page()) else { return }
     start(gpa.allocator(), &env)
     let _ = gpa.deinit()
 }
@@ -1093,8 +1146,7 @@ fn start(alloc: Allocator, env: &Env) void {
     var show_ir = false
     var path: []u8 = ""
     let args = env.args()
-    var i: usize = 1
-    while i < args.len() {
+    for i in 1..args.len() {
         let a = args.get(i) ?? ""
         if a == "--jit" {
             interp = false
@@ -1105,7 +1157,6 @@ fn start(alloc: Allocator, env: &Env) void {
         } else {
             path = a
         }
-        i +%= 1
     }
     let file = if path.len > 0 { read_file(alloc, path) } else { List(u8).init(alloc) }
     defer file.deinit()

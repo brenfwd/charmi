@@ -95,7 +95,6 @@ pub fn check(s: &mut Schema) Fail!void {
     name_fields(s)?
     resolve(s)?
     find_recursion(s)?
-    Ok()
 }
 
 fn scope_of(s: &Schema, file: u32, parent: ?u32) (Text, Text) {
@@ -138,7 +137,6 @@ fn name_types(s: &mut Schema) Fail!void {
             }
         }
     }
-    Ok()
 }
 
 fn type_at(s: &Schema, i: usize, nm: usize) (Text, Pos) {
@@ -151,77 +149,93 @@ fn type_at(s: &Schema, i: usize, nm: usize) (Text, Pos) {
 }
 
 fn name_values(s: &mut Schema) Fail!void {
-    var buf = BytePool(128).init()
     var prefix = BytePool(128).init()
     for e in 0..s.enums.len() {
         let en = *(s.enums.get(e) ?? return Err(.Invalid))
-        let id = e.truncate(u32)
-        let syntax = file_syntax(s, en.file)
         prefix.clear()
         screaming(s.get(en.name), &mut prefix)?
         prefix.push(b'_')?
-        var strip = true
-        var first: ?schema.Value = None
-        var count: u32 = 0
-        for v in s.values.as_slice() {
-            if v.en != id { continue }
-            count +%= 1
-            let name = s.get(v.name)
-            if not mem.starts_with(name, prefix.as_slice()) or name.len <= prefix.len() {
-                strip = false
-            }
-            if first is None { first = Some(v) }
-        }
-        if first is Some(v) and syntax is .Proto3 and v.number != 0 {
+        let id = e.truncate(u32)
+        let strip = check_enum_values(s, en, id, prefix.as_slice())?
+        name_variants(s, en, id, strip, prefix.as_slice())?
+    }
+}
+
+// Checks that enum `id` has values and (proto3) starts at 0; whether every value name
+// starts with `prefix` and continues, so the prefix is stripped from the variants.
+fn check_enum_values(s: &mut Schema, en: schema.Enum, id: u32, prefix: []u8) Fail!bool {
+    var strip = true
+    var first: ?schema.Value = None
+    var count: u32 = 0
+    for v in s.values.as_slice() {
+        if v.en != id { continue }
+        count +%= 1
+        let name = s.get(v.name)
+        if not mem.starts_with(name, prefix) or name.len <= prefix.len { strip = false }
+        if first is None { first = Some(v) }
+    }
+    if first is Some(v) and file_syntax(s, en.file) is .Proto3 and v.number != 0 {
+        return Err(
+            s.fail_text(
+                v.pos,
+                "the first value of a proto3 enum must be 0 (`",
+                "",
+                v.name,
+                " = 0`)",
+            ),
+        )
+    }
+    if count == 0 { return Err(s.fail_text(en.pos, "enum `", "", en.name, "` has no values")) }
+    Ok(strip)
+}
+
+// Sets the Charmi variant name and alias flag of every value of enum `id`.
+fn name_variants(s: &mut Schema, en: schema.Enum, id: u32, strip: bool, prefix: []u8) Fail!void {
+    var buf = BytePool(128).init()
+    for i in 0..s.values.len() {
+        let v = *(s.values.get(i) ?? return Err(.Invalid))
+        if v.en != id { continue }
+        let alias = repeats_number(s, id, i, v.number)
+        if alias and not en.allow_alias {
             return Err(
                 s.fail_text(
                     v.pos,
-                    "the first value of a proto3 enum must be 0 (`",
+                    "`",
                     "",
                     v.name,
-                    " = 0`)",
+                    "` repeats an earlier value's number; add `option allow_alias = true;`",
                 ),
             )
         }
-        if count == 0 { return Err(s.fail_text(en.pos, "enum `", "", en.name, "` has no values")) }
-        for i in 0..s.values.len() {
-            let v = *(s.values.get(i) ?? return Err(.Invalid))
-            if v.en != id { continue }
-            var alias = false
-            for j in 0..i {
-                if s.values.get(j) is Some(w) and w.en == id and w.number == v.number {
-                    alias = true
-                }
-            }
-            if alias and not en.allow_alias {
-                return Err(
-                    s.fail_text(
-                        v.pos,
-                        "`",
-                        "",
-                        v.name,
-                        "` repeats an earlier value's number; add `option allow_alias = true;`",
-                    ),
-                )
-            }
-            buf.clear()
-            let name = s.get(v.name)
-            let rest = if strip { name.slice(prefix.len(), name.len) ?? name } else { name }
-            if rest.len > 0 and rest[0] >= b'0' and rest[0] <= b'9' {
-                pascal(name, &mut buf)?
-            } else {
-                pascal(rest, &mut buf)?
-            }
-            if buf.as_slice() == "Unrecognized" { buf.push(b'_')? }
-            while variant_taken(s, id, i, buf.as_slice()) { buf.push(b'_')? }
-            let t = s.add(buf.as_slice())?
-            if s.values.get_mut(i) is Some(r) {
-                r.variant = t
-                r.alias = alias
-            }
+        spell_variant(s.get(v.name), strip, prefix, &mut buf)?
+        if buf.as_slice() == "Unrecognized" { buf.push(b'_')? }
+        while variant_taken(s, id, i, buf.as_slice()) { buf.push(b'_')? }
+        let t = s.add(buf.as_slice())?
+        if s.values.get_mut(i) is Some(r) {
+            r.variant = t
+            r.alias = alias
         }
     }
-    Ok()
+}
+
+// Whether a value of enum `en` before index `before` has `number`.
+fn repeats_number(s: &Schema, en: u32, before: usize, number: i32) bool {
+    for j in 0..before {
+        if s.values.get(j) is Some(w) and w.en == en and w.number == number { return true }
+    }
+    false
+}
+
+// The Pascal-case variant for value `name` into `buf`; a name that would start with a digit
+// keeps its prefix.
+fn spell_variant(name: []u8, strip: bool, prefix: []u8, buf: &mut BytePool(128)) Fail!void {
+    buf.clear()
+    let rest = if strip { name.slice(prefix.len, name.len) ?? name } else { name }
+    if rest.len > 0 and rest[0] >= b'0' and rest[0] <= b'9' {
+        pascal(name, buf)?
+    } else {
+        pascal(rest, buf)?
+    }
 }
 
 fn variant_taken(s: &Schema, en: u32, before: usize, name: []u8) bool {
@@ -250,7 +264,6 @@ pub fn screaming(name: []u8, out: &mut BytePool(128)) Fail!void {
         if upper and i > 0 { out.push(b'_')? }
         out.push(if c >= b'a' and c <= b'z' { c - 32 } else { c })?
     }
-    Ok()
 }
 
 /// `MOBILE_PHONE` -> `MobilePhone`; `mobilePhone` -> `MobilePhone`.
@@ -273,7 +286,6 @@ pub fn pascal(name: []u8, out: &mut BytePool(128)) Fail!void {
         start = false
     }
     if out.len() == 0 { out.push(b'V')? }
-    Ok()
 }
 
 fn name_fields(s: &mut Schema) Fail!void {
@@ -285,40 +297,50 @@ fn name_fields(s: &mut Schema) Fail!void {
         if taken(buf.as_slice()) { buf.push(b'_')? }
         let ident = s.add(buf.as_slice())?
         if s.fields.get_mut(i) is Some(r) { r.ident = ident }
-        for j in 0..i {
-            let g = *(s.fields.get(j) ?? return Err(.Invalid))
-            if g.msg != f.msg { continue }
-            if g.number == f.number {
-                return Err(
-                    s.fail_text(f.pos, "field `", "", f.name, "` reuses an earlier field's number"),
-                )
-            }
-            if mem.eql(s.get(g.name), s.get(f.name)) {
-                return Err(
-                    s.fail_text(
-                        f.pos,
-                        "field `",
-                        "",
-                        f.name,
-                        "` is already defined in this message",
-                    ),
-                )
-            }
+        check_earlier_fields(s, i, f)?
+        check_reserved(s, f)?
+    }
+    name_oneofs(s)
+}
+
+// Field `f`, at index `i`, must not reuse the number or name of an earlier field of its message.
+fn check_earlier_fields(s: &mut Schema, i: usize, f: schema.Field) Fail!void {
+    for j in 0..i {
+        let g = *(s.fields.get(j) ?? return Err(.Invalid))
+        if g.msg != f.msg { continue }
+        if g.number == f.number {
+            return Err(
+                s.fail_text(f.pos, "field `", "", f.name, "` reuses an earlier field's number"),
+            )
         }
-        for r in s.reserved.as_slice() {
-            if r.msg != f.msg { continue }
-            let hit = if r.name.is_empty() {
-                f.number >= r.lo and f.number <= r.hi
-            } else {
-                mem.eql(s.get(r.name), s.get(f.name))
-            }
-            if hit {
-                return Err(
-                    s.fail_text(f.pos, "field `", "", f.name, "` uses a reserved number or name"),
-                )
-            }
+        if mem.eql(s.get(g.name), s.get(f.name)) {
+            return Err(
+                s.fail_text(f.pos, "field `", "", f.name, "` is already defined in this message"),
+            )
         }
     }
+}
+
+// Field `f` must not use a number or name its message reserved.
+fn check_reserved(s: &mut Schema, f: schema.Field) Fail!void {
+    for r in s.reserved.as_slice() {
+        if r.msg != f.msg { continue }
+        let hit = if r.name.is_empty() {
+            f.number >= r.lo and f.number <= r.hi
+        } else {
+            mem.eql(s.get(r.name), s.get(f.name))
+        }
+        if hit {
+            return Err(
+                s.fail_text(f.pos, "field `", "", f.name, "` uses a reserved number or name"),
+            )
+        }
+    }
+}
+
+// Gives each oneof its Charmi enum name, avoiding the message's nested types.
+fn name_oneofs(s: &mut Schema) Fail!void {
+    var buf = BytePool(128).init()
     for i in 0..s.oneofs.len() {
         let o = *(s.oneofs.get(i) ?? return Err(.Invalid))
         buf.clear()
@@ -329,7 +351,6 @@ fn name_fields(s: &mut Schema) Fail!void {
         let ident = s.add(buf.as_slice())?
         if s.oneofs.get_mut(i) is Some(r) { r.ident = ident }
     }
-    Ok()
 }
 
 fn nested_name(s: &Schema, msg: u32, name: []u8) bool {
@@ -348,33 +369,43 @@ fn resolve(s: &mut Schema) Fail!void {
         let f = *(s.fields.get(i) ?? return Err(.Invalid))
         if not (f.ty is .Named) { continue }
         let m = *(s.messages.get(f.msg as usize) ?? return Err(.Invalid))
-        let name = s.get(f.type_name)
-        var found: ?Type = None
-        if mem.starts_with(name, ".") {
-            found = lookup(s, name.slice(1, name.len) ?? "")
-        } else {
-            var scope = s.get(m.full).len
-            loop {
-                cand.clear()
-                let full = s.get(m.full)
-                cand.extend_from_slice(full.slice(0, scope) ?? "")?
-                if scope > 0 { cand.push(b'.')? }
-                cand.extend_from_slice(s.get(f.type_name))?
-                found = lookup(s, cand.as_slice())
-                if found is Some(_) or scope == 0 { break }
-                let full2 = s.get(m.full)
-                var k = scope
-                while k > 0 {
-                    k -%= 1
-                    if full2.get(k) is Some(c) and *c == b'.' { break }
-                }
-                scope = k
-            }
-        }
+        let found = resolve_name(s, m.full, f.type_name, &mut cand)?
         let ty = found ?? return Err(s.fail_text(f.pos, "unknown type `", "", f.type_name, "`"))
         if s.fields.get_mut(i) is Some(r) { r.ty = ty }
     }
-    Ok()
+}
+
+// The type `type_name` names from inside message `scope_full`: a leading `.` is absolute;
+// otherwise the innermost enclosing scope that has it wins.
+fn resolve_name(
+    s: &Schema,
+    scope_full: Text,
+    type_name: Text,
+    cand: &mut BytePool(256),
+) Fail!?Type {
+    let name = s.get(type_name)
+    if mem.starts_with(name, ".") { return Ok(lookup(s, name.slice(1, name.len) ?? "")) }
+    let full = s.get(scope_full)
+    var scope = full.len
+    loop {
+        cand.clear()
+        cand.extend_from_slice(full.slice(0, scope) ?? "")?
+        if scope > 0 { cand.push(b'.')? }
+        cand.extend_from_slice(name)?
+        let found = lookup(s, cand.as_slice())
+        if found is Some(_) or scope == 0 { return Ok(found) }
+        scope = enclosing_scope(full, scope)
+    }
+}
+
+// The length of the scope enclosing the one `full[..scope]`: up to its last `.`, or 0.
+fn enclosing_scope(full: []u8, scope: usize) usize {
+    var k = scope
+    while k > 0 {
+        k -%= 1
+        if full.get(k) is Some(c) and *c == b'.' { break }
+    }
+    k
 }
 
 fn lookup(s: &Schema, full: []u8) ?Type {
@@ -407,7 +438,6 @@ fn find_recursion(s: &mut Schema) Fail!void {
         let back = t == f.msg or reaches(s, t, f.msg)?
         if s.fields.get_mut(i) is Some(r) { r.boxed = back }
     }
-    Ok()
 }
 
 fn reaches(s: &Schema, from: u32, to: u32) Fail!bool {

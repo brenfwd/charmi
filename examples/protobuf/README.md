@@ -57,7 +57,7 @@ examples/protobuf/
    // "tutorial.AddressBook.people.phones.number: invalid UTF-8 in a string field at byte 10"
    ```
 
-Run the demo with `cd examples/protobuf/demo && charmc run`; its expected output is at the end of
+Run the demo with `cd examples/protobuf/demo && charmi run`; its expected output is at the end of
 `src/main.charmi`.
 
 ## What `proto.schema` generates
@@ -84,9 +84,9 @@ MergeFrom) and `field_name(n)`.  `unknown: List(u8)` keeps the fields the schema
 
 ## The runtime
 
-`protobuf.wire` layers protobuf wire framing on `std.wire` (`std.wire.leb128_u64`, `zigzag_encode`/`zigzag_decode`,
-`U32Le`/`U64Le`, `I32Le`/`I64Le`): varints of up to 10 bytes (longer is `VarintTooLong`, a 10th byte above 1 is
-`VarintOverflow`), ZigZag, little-endian fixed widths, length-delimited fields, keys, packed and unpacked repeated
+`protobuf.wire` layers protobuf wire framing on `std.wire` (a `std.wire.Protocol` with little-endian fixed widths and
+lenient LEB128 varints, `std.wire.VarKind.LEB_LENIENT`; `std.wire.zigzag` / `std.wire.unzigzag`): varints of up to
+10 bytes (longer is `VarintTooLong`, a 10th byte above 1 is `VarintOverflow`), ZigZag, little-endian fixed widths, length-delimited fields, keys, packed and unpacked repeated
 numbers, unknown fields skipped and kept, groups rejected (`Group`).  The scalar types are *kinds*, small structs
 saying how a value maps to its 64 wire bits (`Int32`, `SInt64`, `Double`, `Enum(E)`), so `Reader.read(K, key)` and
 `Writer.put(K, field, v)` are one generic function each.  Decoding never panics, never allocates more than a constant
@@ -94,7 +94,7 @@ times the input, and always advances: every length is checked against the bytes 
 inputs over `Limits.max_size` (64 MiB) are `TooLarge`, nesting past `Limits.max_depth` (100) is `TooDeep`.  A
 `DecodeError` names the field path and the byte offset.
 
-## Not supported (yet)
+## Not supported
 
 Groups, extensions, editions and services are rejected or skipped with a message.  Simplifications: proto2 enums are
 treated as open (an unknown value is kept as `Unrecognized(n)` instead of going to the unknown fields); proto2
@@ -103,7 +103,7 @@ not merged; `json_name` and other options are parsed and ignored.
 
 ## Tests
 
-* `charmc test` in `runtime/` (wire format: the guide's examples, varint limits, ZigZag, errors; schema checker and
+* `charmi test` in `runtime/` (wire format: the guide's examples, varint limits, ZigZag, errors; schema checker and
   macro: names, resolution, recursion, error positions, `proto.schema` round trip) and `demo/` (golden encodings,
   round trips of every field shape, merging, unknown fields and values, malformed input, the depth limit);
   `examples/check.py` runs both and checks the demo's output at every optimisation level.

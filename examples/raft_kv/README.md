@@ -12,8 +12,11 @@ raft_kv client 7001,7002,7003 put a 1 get a cas a 1 2 get a
 
 Why Raft and not Multi-Paxos: Raft's single strong leader and its log-matching rules make the safety invariants
 easy to state and check in a simulation (one leader per term; a committed index never changes; a new leader holds
-every committed entry), and it is what the systems we compare with use (etcd/raft, tikv/raft-rs).  Decision note:
-`docs/decisions/unassigned/ergo-scan-3c.md`.
+every committed entry), and it is what widely used implementations build on (etcd/raft, tikv/raft-rs).
+
+Run it from this directory: `charmi run` runs the simulation; `charmi build -o raft_kv` builds the binary for the
+real cluster.  Read `src/main.charmi` first, then
+`raft.node` (the core, with no I/O) and `raft.sim` (how the same core is driven and checked).
 
 | Module | What it is |
 |---|---|
@@ -25,11 +28,15 @@ every committed entry), and it is what the systems we compare with use (etcd/raf
 | `raft.lin` | A linearizability checker (Wing and Gong's search, per key) for the clients' history. |
 | `raft.tcp` | Real processes: one `Poller` per node, framed messages, cached peer connections with send deadlines, a client with per-request deadlines, redirects and jittered backoff, and SIGINT / SIGTERM shutdown. |
 
-Tests: `charmc test` here runs the codec, WAL and checker tests and the simulation over 20 seeds, plus a run with a
+Tests: `charmi test` here runs the codec, WAL and checker tests and the simulation over 20 seeds, plus a run with a
 planted bug (a leader that commits without a quorum), which the simulation must catch.
 `tests/unit/test_raft_kv_example.py` runs three real processes, kills the leader, restarts it from its log and
 stops the cluster with SIGTERM.
 
-Not here yet (the follow-ups in the decision note): InstallSnapshot and log-file compaction (the in-memory log is
-compacted only past what every node holds), membership changes, ReadIndex reads (every read goes through the log),
-pipelining and batching of client requests, and a std simulation kit that would make `raft.sim` mostly disappear.
+What it shows about Charmi: `linear` types that the compiler makes you release or hand back (`Node`, `Ready`,
+`World`), `std.wire` packets with every bound checked on decode, a `Disk` interface with a file and an in-memory
+implementation, and `std.cli` subcommands.
+
+Not implemented: InstallSnapshot and log-file compaction (the in-memory log is compacted only past what every node
+holds), membership changes, ReadIndex reads (every read goes through the log), and pipelining and batching of client
+requests.

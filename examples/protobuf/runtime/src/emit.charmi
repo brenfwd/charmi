@@ -15,6 +15,7 @@ import schema.BytePool
 import schema.Fail
 import schema.Field
 import schema.Label
+import schema.Oneof
 import schema.Pool
 import schema.Scalar
 import schema.Schema
@@ -383,6 +384,9 @@ const ByNumber = struct {
     const EMPTY: ByNumber = ByNumber { number: 0, index: 0 }
 }
 
+// A message's fields, sorted by number.
+const Order = Pool(ByNumber, 64)
+
 const Ctx = struct {
     file: u32,
     id: u32,
@@ -433,124 +437,11 @@ fn first_member(s: &Schema, f: Field) bool {
 fn emit_message(s: &Schema, file: u32, id: u32) Fail!Tokens {
     let m = s.messages.get(id as usize) ?? return Err(.Invalid)
     let mname = meta.ident(s.get(m.name))
-    let path = s.get(m.path)
-    let full = s.get(m.full)
+    let struct_fields = emit_struct_fields(s, file, id)?
+    let nested_items = emit_nested_items(s, file, id)?
+    let order = sort_by_number(s, id)?
 
-    var struct_fields = quote {}
-    for f in s.fields.as_slice() {
-        if f.msg != id { continue }
-        if f.oneof is Some(o) {
-            if not first_member(s, f) { continue }
-            let ofield = oneof_field_tok(s, o)?
-            let opath = oneof_path(s, o)?
-            let odoc = doc_attr(s, (s.oneofs.get(o as usize) ?? return Err(.Invalid)).doc)
-            struct_fields = quote {
-                $struct_fields
-                $odoc pub $ofield: ?$opath,
-            }
-            continue
-        }
-        let fident = meta.ident(s.get(f.ident))
-        let fty = field_type(s, file, f)?
-        let fdoc = doc_attr(s, f.doc)
-        struct_fields = quote {
-            $struct_fields
-            $fdoc pub $fident: $fty,
-        }
-    }
-
-    var nested_items = quote {}
-    for (i, e) in s.enums.as_slice().enumerate() {
-        if e.parent is Some(p) and p == id {
-            let etoks = emit_enum(s, i.truncate(u32))?
-            nested_items = quote {
-                $nested_items
-                $etoks
-            }
-        }
-    }
-    for (i, n) in s.messages.as_slice().enumerate() {
-        if n.parent is Some(p) and p == id {
-            let ntoks = emit_message(s, file, i.truncate(u32))?
-            nested_items = quote {
-                $nested_items
-                $ntoks
-            }
-        }
-    }
-    for (i, one) in s.oneofs.as_slice().enumerate() {
-        if one.msg != id { continue }
-        let o = i.truncate(u32)
-        let oident = meta.ident(s.get(one.ident))
-        var ovariants = quote {}
-        var odrop_arms = quote {}
-        for f in s.fields.as_slice() {
-            if not member_of(f, o) { continue }
-            let vtok = variant_tok(s, f)?
-            let pty = payload_type(s, file, f)?
-            let vdoc = doc_attr(s, f.doc)
-            ovariants = quote {
-                $ovariants
-                $vdoc $vtok($pty),
-            }
-            if cat(f) is .Num {
-                odrop_arms = quote {
-                    $odrop_arms
-                    .$vtok(_) => {},
-                }
-            } else {
-                odrop_arms = quote {
-                    $odrop_arms
-                    .$vtok(v) => v.deinit(),
-                }
-            }
-        }
-        let oedoc = doc_attr(s, one.doc)
-        let oenum = if oneof_linear(s, o) {
-            quote {
-                $oedoc pub const $oident = enum {
-                    $ovariants
-
-                    pub const DISPOSABLE = true
-
-                    pub fn deinit(self: Self) void {
-                        match self {
-                            $odrop_arms
-                        }
-                    }
-                }
-            }
-        } else {
-            quote {
-                $oedoc pub const $oident = enum {
-                    $ovariants
-                }
-            }
-        }
-        nested_items = quote {
-            $nested_items
-            $oenum
-        }
-    }
-
-    // Sort fields by number ascending.
-    var order = Pool(ByNumber, 64).init(ByNumber.EMPTY)
-    for (i, f) in s.fields.as_slice().enumerate() {
-        if f.msg == id {
-            let item = ByNumber { number: f.number, index: i.truncate(u32) }
-            order.push(item)?
-            var k = order.len() -% 1
-            while k > 0 {
-                let prev = *(order.get(k -% 1) ?? break)
-                if prev.number <= item.number { break }
-                if order.get_mut(k) is Some(slot) { *slot = prev }
-                if order.get_mut(k -% 1) is Some(slot) { *slot = item }
-                k -%= 1
-            }
-        }
-    }
-
-    let ctx = Ctx { file, id, path, full, recursive: m.recursive }
+    let ctx = Ctx { file, id, path: s.get(m.path), full: s.get(m.full), recursive: m.recursive }
     let init_fn = emit_init(s, &ctx)?
     let deinit_fn = emit_deinit(s, &ctx)?
     let setters = emit_setters(s, &ctx)?
@@ -577,6 +468,137 @@ fn emit_message(s: &Schema, file: u32, id: u32) Fail!Tokens {
                 $fname_fn
             }
         })
+}
+
+// The struct fields of message `id`: one per proto field, one per oneof.
+fn emit_struct_fields(s: &Schema, file: u32, id: u32) Fail!Tokens {
+    var struct_fields = quote {}
+    for f in s.fields.as_slice() {
+        if f.msg != id { continue }
+        if f.oneof is Some(o) {
+            if not first_member(s, f) { continue }
+            let ofield = oneof_field_tok(s, o)?
+            let opath = oneof_path(s, o)?
+            let odoc = doc_attr(s, (s.oneofs.get(o as usize) ?? return Err(.Invalid)).doc)
+            struct_fields = quote {
+                $struct_fields
+                $odoc pub $ofield: ?$opath,
+            }
+            continue
+        }
+        let fident = meta.ident(s.get(f.ident))
+        let fty = field_type(s, file, f)?
+        let fdoc = doc_attr(s, f.doc)
+        struct_fields = quote {
+            $struct_fields
+            $fdoc pub $fident: $fty,
+        }
+    }
+    Ok(struct_fields)
+}
+
+// The enums, messages and oneof enums declared inside message `id`.
+@recursive(max_depth = 32)
+fn emit_nested_items(s: &Schema, file: u32, id: u32) Fail!Tokens {
+    var nested_items = quote {}
+    for (i, e) in s.enums.as_slice().enumerate() {
+        if e.parent is Some(p) and p == id {
+            let etoks = emit_enum(s, i.truncate(u32))?
+            nested_items = quote {
+                $nested_items
+                $etoks
+            }
+        }
+    }
+    for (i, n) in s.messages.as_slice().enumerate() {
+        if n.parent is Some(p) and p == id {
+            let ntoks = emit_message(s, file, i.truncate(u32))?
+            nested_items = quote {
+                $nested_items
+                $ntoks
+            }
+        }
+    }
+    for (i, one) in s.oneofs.as_slice().enumerate() {
+        if one.msg != id { continue }
+        let oenum = emit_oneof_enum(s, file, i.truncate(u32), one)?
+        nested_items = quote {
+            $nested_items
+            $oenum
+        }
+    }
+    Ok(nested_items)
+}
+
+// The enum of oneof `o`: a variant per member field.
+fn emit_oneof_enum(s: &Schema, file: u32, o: u32, one: Oneof) Fail!Tokens {
+    let oident = meta.ident(s.get(one.ident))
+    var ovariants = quote {}
+    var odrop_arms = quote {}
+    for f in s.fields.as_slice() {
+        if not member_of(f, o) { continue }
+        let vtok = variant_tok(s, f)?
+        let pty = payload_type(s, file, f)?
+        let vdoc = doc_attr(s, f.doc)
+        ovariants = quote {
+                $ovariants
+                $vdoc $vtok($pty),
+            }
+        if cat(f) is .Num {
+            odrop_arms = quote {
+                    $odrop_arms
+                    .$vtok(_) => {},
+                }
+        } else {
+            odrop_arms = quote {
+                    $odrop_arms
+                    .$vtok(v) => v.deinit(),
+                }
+        }
+    }
+    let oedoc = doc_attr(s, one.doc)
+    let oenum = if oneof_linear(s, o) {
+        quote {
+                $oedoc pub const $oident = enum {
+                    $ovariants
+
+                    pub const DISPOSABLE = true
+
+                    pub fn deinit(self: Self) void {
+                        match self {
+                            $odrop_arms
+                        }
+                    }
+                }
+            }
+    } else {
+        quote {
+                $oedoc pub const $oident = enum {
+                    $ovariants
+                }
+            }
+    }
+    Ok(oenum)
+}
+
+// The fields of message `id` (as indices), by number ascending.
+fn sort_by_number(s: &Schema, id: u32) Fail!Order {
+    var order = Order.init(ByNumber.EMPTY)
+    for (i, f) in s.fields.as_slice().enumerate() {
+        if f.msg == id {
+            let item = ByNumber { number: f.number, index: i.truncate(u32) }
+            order.push(item)?
+            var k = order.len() -% 1
+            while k > 0 {
+                let prev = *(order.get(k -% 1) ?? break)
+                if prev.number <= item.number { break }
+                if order.get_mut(k) is Some(slot) { *slot = prev }
+                if order.get_mut(k -% 1) is Some(slot) { *slot = item }
+                k -%= 1
+            }
+        }
+    }
+    Ok(order)
 }
 
 fn emit_init(s: &Schema, c: &Ctx) Fail!Tokens {
@@ -664,170 +686,193 @@ fn emit_deinit(s: &Schema, c: &Ctx) Fail!Tokens {
 
 fn emit_setters(s: &Schema, c: &Ctx) Fail!Tokens {
     var out = quote {}
-    let dot = quote { . }
     for f in s.fields.as_slice() {
         if f.msg != c.id { continue }
         let name = s.get(f.ident)
         let fname = meta.ident(name)
         let set_fn = prefixed_ident("set_", name)?
-        match shape(f) {
-            .Plain | .Opt => {
-                let opt = shape(f) is .Opt
-                let setter = match cat(f) {
-                    .Num => {
-                        let b = base(s, c.file, f)?
-                        if opt {
-                            quote {
+        let part = match shape(f) {
+            .Plain | .Opt => setters_plain(s, c, f, fname, set_fn)?,
+            .Msg | .Boxed => setters_msg(s, c, f, fname, set_fn)?,
+            .List | .Map => setters_list(s, c, f, name, fname)?,
+            .Member(o) => setters_member(s, c, f, o, set_fn)?,
+        }
+        out = quote {
+            $out
+            $part
+        }
+    }
+    Ok(out)
+}
+
+// The setter (and, for `optional`, the clearer) of a scalar, string or bytes field.
+fn setters_plain(s: &Schema, c: &Ctx, f: Field, fname: Token, set_fn: Token) Fail!Tokens {
+    let opt = shape(f) is .Opt
+    let setter = plain_setter(s, c, f, fname, set_fn, opt)?
+    if not opt { return Ok(setter) }
+    let clr = emit_clear(s, c, f)?
+    Ok(quote {
+            $setter
+            $clr
+        })
+}
+
+fn plain_setter(s: &Schema, c: &Ctx, f: Field, fname: Token, set_fn: Token, opt: bool) Fail!Tokens {
+    let dot = quote { . }
+    let setter = match cat(f) {
+        .Num => {
+            let b = base(s, c.file, f)?
+            if opt {
+                quote {
                                 pub fn $set_fn(self: &mut Self, v: $b) void {
                                     self.$fname = Some(v)
                                 }
                             }
-                        } else {
-                            quote {
+            } else {
+                quote {
                                 pub fn $set_fn(self: &mut Self, v: $b) void {
                                     self.$fname = v
                                 }
                             }
-                        }
-                    },
-                    .Text => {
-                        if opt {
-                            quote {
+            }
+        },
+        .Text => {
+            if opt {
+                quote {
                                 pub fn $set_fn(self: &mut Self, v: Str) AllocError!void {
                                     let str_val = String.from(self.unknown.alloc, v)?
                                     wire.set(String, &mut self.$fname, str_val)
                                     Ok()
                                 }
                             }
-                        } else {
-                            quote {
+            } else {
+                quote {
                                 pub fn $set_fn(self: &mut Self, v: Str) AllocError!void {
                                     self.$fname $dot clear()
                                     self.$fname $dot push_str(v)
                                 }
                             }
-                        }
-                    },
-                    .Bytes => {
-                        if opt {
-                            quote {
+            }
+        },
+        .Bytes => {
+            if opt {
+                quote {
                                 pub fn $set_fn(self: &mut Self, v: []u8) AllocError!void {
                                     let b = List(u8).from_slice(self.unknown.alloc, v)?
                                     wire.set(List(u8), &mut self.$fname, b)
                                     Ok()
                                 }
                             }
-                        } else {
-                            quote {
+            } else {
+                quote {
                                 pub fn $set_fn(self: &mut Self, v: []u8) AllocError!void {
                                     self.$fname $dot clear()
                                     self.$fname $dot extend_from_slice(v)
                                 }
                             }
-                        }
-                    },
-                    .Message => return Err(.Invalid),
-                }
-                out = quote {
-                    $out
-                    $setter
-                }
-                if opt {
-                    let clr = emit_clear(s, c, f)?
-                    out = quote {
-                        $out
-                        $clr
-                    }
-                }
-            },
-            .Msg | .Boxed => {
-                let b = base(s, c.file, f)?
-                let setter = if f.boxed {
-                    quote {
+            }
+        },
+        .Message => return Err(.Invalid),
+    }
+    Ok(setter)
+}
+
+// The setter and clearer of a message field (boxed when the message contains itself).
+fn setters_msg(s: &Schema, c: &Ctx, f: Field, fname: Token, set_fn: Token) Fail!Tokens {
+    var out = quote {}
+    let b = base(s, c.file, f)?
+    let setter = if f.boxed {
+        quote {
                         pub fn $set_fn(self: &mut Self, v: $b) AllocError!void {
                             let bx = Box($b).init(self.unknown.alloc, v)?
                             wire.set(Box($b), &mut self.$fname, bx)
                             Ok()
                         }
                     }
-                } else {
-                    quote {
+    } else {
+        quote {
                         pub fn $set_fn(self: &mut Self, v: $b) void {
                             wire.set($b, &mut self.$fname, v)
                         }
                     }
-                }
-                let clr = emit_clear(s, c, f)?
-                out = quote {
+    }
+    let clr = emit_clear(s, c, f)?
+    out = quote {
                     $out
                     $setter
                     $clr
                 }
-            },
-            .List | .Map => {
-                let mut_fn = suffixed_ident(name, "_mut")?
-                let fty = field_type(s, c.file, f)?
-                out = quote {
+    Ok(out)
+}
+
+// The `_mut` accessor of a list or map field.
+fn setters_list(s: &Schema, c: &Ctx, f: Field, name: []u8, fname: Token) Fail!Tokens {
+    var out = quote {}
+    let mut_fn = suffixed_ident(name, "_mut")?
+    let fty = field_type(s, c.file, f)?
+    out = quote {
                     $out
                     pub fn $mut_fn(self: &mut Self) &mut $fty { &mut self.$fname }
                 }
-            },
-            .Member(o) => {
-                let ofield = oneof_field_tok(s, o)?
-                let opath = oneof_path(s, o)?
-                let vtok = variant_tok(s, f)?
-                let vty = match cat(f) {
-                    .Text => quote { Str },
-                    .Bytes => quote { []u8 },
-                    _ => base(s, c.file, f)?,
-                }
-                let fails = not (cat(f) is .Num) and not (cat(f) is .Message and not f.boxed)
-                let x_expr = match cat(f) {
-                    .Text => quote { String.from(self.unknown.alloc, v)? },
-                    .Bytes => quote { List(u8).from_slice(self.unknown.alloc, v)? },
-                    .Message => if f.boxed {
-                        let b = base(s, c.file, f)?
-                        quote { Box($b).init(self.unknown.alloc, v)? }
-                    } else {
-                        quote { v }
-                    },
-                    .Num => quote { v },
-                }
-                let setter = if fails {
-                    quote {
+    Ok(out)
+}
+
+// The setter of a oneof member, and on the first member the clearer of the whole oneof.
+fn setters_member(s: &Schema, c: &Ctx, f: Field, o: u32, set_fn: Token) Fail!Tokens {
+    var out = quote {}
+    let dot = quote { . }
+    let ofield = oneof_field_tok(s, o)?
+    let opath = oneof_path(s, o)?
+    let vtok = variant_tok(s, f)?
+    let vty = match cat(f) {
+        .Text => quote { Str },
+        .Bytes => quote { []u8 },
+        _ => base(s, c.file, f)?,
+    }
+    let fails = not (cat(f) is .Num) and not (cat(f) is .Message and not f.boxed)
+    let x_expr = match cat(f) {
+        .Text => quote { String.from(self.unknown.alloc, v)? },
+        .Bytes => quote { List(u8).from_slice(self.unknown.alloc, v)? },
+        .Message => if f.boxed {
+            let b = base(s, c.file, f)?
+            quote { Box($b).init(self.unknown.alloc, v)? }
+        } else {
+            quote { v }
+        },
+        .Num => quote { v },
+    }
+    let setter = if fails {
+        quote {
                         pub fn $set_fn(self: &mut Self, v: $vty) AllocError!void {
                             let x = $x_expr
                             wire.set($opath, &mut self.$ofield, $opath $dot $vtok(x))
                             Ok()
                         }
                     }
-                } else {
-                    quote {
+    } else {
+        quote {
                         pub fn $set_fn(self: &mut Self, v: $vty) void {
                             let x = $x_expr
                             wire.set($opath, &mut self.$ofield, $opath $dot $vtok(x))
                         }
                     }
-                }
-                out = quote {
+    }
+    out = quote {
                     $out
                     $setter
                 }
-                if first_member(s, f) {
-                    let one = s.oneofs.get(o as usize) ?? return Err(.Invalid)
-                    var oname_buf = BytePool(128).init()
-                    oname_buf.extend_from_slice(s.get(one.name))?
-                    if check.taken(s.get(one.name)) { oname_buf.push(b'_')? }
-                    let clr_fn = prefixed_ident("clear_", oname_buf.as_slice())?
-                    out = quote {
+    if first_member(s, f) {
+        let one = s.oneofs.get(o as usize) ?? return Err(.Invalid)
+        var oname_buf = BytePool(128).init()
+        oname_buf.extend_from_slice(s.get(one.name))?
+        if check.taken(s.get(one.name)) { oname_buf.push(b'_')? }
+        let clr_fn = prefixed_ident("clear_", oname_buf.as_slice())?
+        out = quote {
                         $out
                         pub fn $clr_fn(self: &mut Self) void {
                             wire.clear($opath, &mut self.$ofield)
                         }
                     }
-                }
-            },
-        }
     }
     Ok(out)
 }
@@ -846,149 +891,21 @@ fn emit_clear(s: &Schema, c: &Ctx, f: Field) Fail!Tokens {
 
 fn emit_decode(s: &Schema, c: &Ctx) Fail!Tokens {
     let full_lit = meta.lit(c.full)
-    let dot = quote { . }
     var arms = quote {}
     for f in s.fields.as_slice() {
         if f.msg != c.id { continue }
-        let fname = meta.ident(s.get(f.ident))
         let fnum = meta.lit(f.number)
-        let arm_rhs = match shape(f) {
-            .Plain | .Opt => {
-                let opt = shape(f) is .Opt
-                match cat(f) {
-                    .Num => {
-                        let k = kind(s, c.file, f)?
-                        if opt {
-                            quote { { m.$fname = Some(r.read($k, key)?) } }
-                        } else {
-                            quote { { m.$fname = r.read($k, key)? } }
-                        }
-                    },
-                    .Text => {
-                        if opt {
-                            quote { wire.set_opt_string(&mut m.$fname, r.alloc, r.text(key)?)? }
-                        } else {
-                            quote { wire.set_string(&mut m.$fname, r.text(key)?)? }
-                        }
-                    },
-                    .Bytes => {
-                        if opt {
-                            quote { wire.set_opt_bytes(&mut m.$fname, r.alloc, r.bytes(key)?)? }
-                        } else {
-                            quote { wire.set_bytes(&mut m.$fname, r.bytes(key)?)? }
-                        }
-                    },
-                    .Message => return Err(.Invalid),
-                }
-            },
-            .Msg | .Boxed => {
-                let b = base(s, c.file, f)?
-                if f.boxed {
-                    quote { wire.merge_boxed($b, &mut m.$fname, $b $dot decode_from(r, key)?)? }
-                } else {
-                    quote { wire.merge_message($b, &mut m.$fname, $b $dot decode_from(r, key)?)? }
-                }
-            },
-            .List => match cat(f) {
-                .Num => {
-                    let k = kind(s, c.file, f)?
-                    quote {
-                        {
-                            var it = r.elements($k, key)?
-                            while it.next()? is Some(v) { m.$fname $dot push(v)? }
-                        }
-                    }
-                },
-                .Text => quote { wire.push_string(&mut m.$fname, r.text(key)?)? },
-                .Bytes => quote { wire.push_bytes(&mut m.$fname, r.bytes(key)?)? },
-                .Message => {
-                    let b = base(s, c.file, f)?
-                    quote { m.$fname $dot push($b $dot decode_from(r, key)?)? }
-                },
-            },
-            .Map => {
-                let kc = key_codec(f.key ?? .Int32)
-                let vc = value_codec(s, c.file, f)?
-                let kt = scalar_type(f.key ?? .Int32)
-                let b = base(s, c.file, f)?
-                quote {
-                    {
-                        let (k, v) = r.entry($kc, $vc, key)?
-                        wire.insert($kt, $b, &mut m.$fname, k, v)?
-                    }
-                }
-            },
-            .Member(o) => {
-                let ofield = oneof_field_tok(s, o)?
-                let opath = oneof_path(s, o)?
-                let vtok = variant_tok(s, f)?
-                let val_expr = match cat(f) {
-                    .Num => {
-                        let k = kind(s, c.file, f)?
-                        quote { r.read($k, key)? }
-                    },
-                    .Text => quote { wire.string_of(r.alloc, r.text(key)?)? },
-                    .Bytes => quote { wire.bytes_of(r.alloc, r.bytes(key)?)? },
-                    .Message => {
-                        let b = base(s, c.file, f)?
-                        if f.boxed {
-                            quote { wire.boxed($b, r.alloc, $b $dot decode_from(r, key)?)? }
-                        } else {
-                            quote { $b $dot decode_from(r, key)? }
-                        }
-                    },
-                }
-                quote { wire.set($opath, &mut m.$ofield, $opath $dot $vtok($val_expr)) }
-            },
-        }
+        let arm_rhs = decode_arm(s, c, f)?
         arms = quote {
             $arms
             $fnum => $arm_rhs,
         }
     }
-
-    let read_fn = if c.recursive {
-        quote {
-            @recursive(max_depth = 128)
-            fn read(r: &mut wire.Reader) DecodeError!Self {
-                var m = Self.init(r.alloc)
-                errdefer m.deinit()
-                var field: u32 = 0
-                errdefer r.blame(field, Self.field_name(field))
-                while r.next_key()? is Some(key) {
-                    field = key.field
-                    match key.field {
-                        $arms
-                        _ => m.unknown.extend_from_slice(r.skip(key)?)?,
-                    }
-                    field = 0
-                }
-                Ok(m)
-            }
-        }
-    } else {
-        quote {
-            fn read(r: &mut wire.Reader) DecodeError!Self {
-                var m = Self.init(r.alloc)
-                errdefer m.deinit()
-                var field: u32 = 0
-                errdefer r.blame(field, Self.field_name(field))
-                while r.next_key()? is Some(key) {
-                    field = key.field
-                    match key.field {
-                        $arms
-                        _ => m.unknown.extend_from_slice(r.skip(key)?)?,
-                    }
-                    field = 0
-                }
-                Ok(m)
-            }
-        }
-    }
+    let read_fn = emit_read(arms, c.recursive)
 
     Ok(quote {
             pub fn decode(input: wire.Input) DecodeError!Self {
-                var r = wire.Reader.of(input)?
+                var r = wire.Reader.init(input)?
                 match Self.read(&mut r) {
                     Ok(m) => Ok(m),
                     Err(e) => Err(r.locate(e, $full_lit)),
@@ -1006,114 +923,327 @@ fn emit_decode(s: &Schema, c: &Ctx) Fail!Tokens {
         })
 }
 
+// What the match arm of field `f` in `read` does with the field's value.
+fn decode_arm(s: &Schema, c: &Ctx, f: Field) Fail!Tokens {
+    match shape(f) {
+        .Plain | .Opt => decode_plain(s, c, f),
+        .Msg | .Boxed => decode_msg(s, c, f),
+        .List => decode_list(s, c, f),
+        .Map => decode_map(s, c, f),
+        .Member(o) => decode_member(s, c, f, o),
+    }
+}
+
+// A scalar, string or bytes field: read it into the message.
+fn decode_plain(s: &Schema, c: &Ctx, f: Field) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let opt = shape(f) is .Opt
+    let arm = match cat(f) {
+        .Num => {
+            let k = kind(s, c.file, f)?
+            if opt {
+                quote { { m.$fname = Some(r.read($k, key)?) } }
+            } else {
+                quote { { m.$fname = r.read($k, key)? } }
+            }
+        },
+        .Text => {
+            if opt {
+                quote { wire.set_opt_string(&mut m.$fname, r.alloc, r.text(key)?)? }
+            } else {
+                quote { wire.set_string(&mut m.$fname, r.text(key)?)? }
+            }
+        },
+        .Bytes => {
+            if opt {
+                quote { wire.set_opt_bytes(&mut m.$fname, r.alloc, r.bytes(key)?)? }
+            } else {
+                quote { wire.set_bytes(&mut m.$fname, r.bytes(key)?)? }
+            }
+        },
+        .Message => return Err(.Invalid),
+    }
+    Ok(arm)
+}
+
+// A message field: merge the decoded message into it.
+fn decode_msg(s: &Schema, c: &Ctx, f: Field) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let dot = quote { . }
+    let b = base(s, c.file, f)?
+    if f.boxed {
+        Ok(quote { wire.merge_boxed($b, &mut m.$fname, $b $dot decode_from(r, key)?)? })
+    } else {
+        Ok(quote { wire.merge_message($b, &mut m.$fname, $b $dot decode_from(r, key)?)? })
+    }
+}
+
+// A repeated field: append what is read.
+fn decode_list(s: &Schema, c: &Ctx, f: Field) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let dot = quote { . }
+    let arm = match cat(f) {
+        .Num => {
+            let k = kind(s, c.file, f)?
+            quote {
+                        {
+                            var it = r.elements($k, key)?
+                            while it.next()? is Some(v) { m.$fname $dot push(v)? }
+                        }
+                    }
+        },
+        .Text => quote { wire.push_string(&mut m.$fname, r.text(key)?)? },
+        .Bytes => quote { wire.push_bytes(&mut m.$fname, r.bytes(key)?)? },
+        .Message => {
+            let b = base(s, c.file, f)?
+            quote { m.$fname $dot push($b $dot decode_from(r, key)?)? }
+        },
+    }
+    Ok(arm)
+}
+
+// A map field: read an entry and insert it.
+fn decode_map(s: &Schema, c: &Ctx, f: Field) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let kc = key_codec(f.key ?? .Int32)
+    let vc = value_codec(s, c.file, f)?
+    let kt = scalar_type(f.key ?? .Int32)
+    let b = base(s, c.file, f)?
+    Ok(quote {
+            {
+                let (k, v) = r.entry($kc, $vc, key)?
+                wire.insert($kt, $b, &mut m.$fname, k, v)?
+            }
+        })
+}
+
+// A oneof member: set the oneof to this variant.
+fn decode_member(s: &Schema, c: &Ctx, f: Field, o: u32) Fail!Tokens {
+    let dot = quote { . }
+    let ofield = oneof_field_tok(s, o)?
+    let opath = oneof_path(s, o)?
+    let vtok = variant_tok(s, f)?
+    let val_expr = match cat(f) {
+        .Num => {
+            let k = kind(s, c.file, f)?
+            quote { r.read($k, key)? }
+        },
+        .Text => quote { wire.string_of(r.alloc, r.text(key)?)? },
+        .Bytes => quote { wire.bytes_of(r.alloc, r.bytes(key)?)? },
+        .Message => {
+            let b = base(s, c.file, f)?
+            if f.boxed {
+                quote { wire.boxed($b, r.alloc, $b $dot decode_from(r, key)?)? }
+            } else {
+                quote { $b $dot decode_from(r, key)? }
+            }
+        },
+    }
+    Ok(quote { wire.set($opath, &mut m.$ofield, $opath $dot $vtok($val_expr)) })
+}
+
+// The private `read`, which decodes fields until the input ends; `arms` is a match arm per field.
+fn emit_read(arms: Tokens, recursive: bool) Tokens {
+    if recursive {
+        quote {
+            @recursive(max_depth = 128)
+            fn read(r: &mut wire.Reader) DecodeError!Self {
+                var m = Self.init(r.alloc)
+                errdefer m.deinit()
+                var field: u32 = 0
+                errdefer r.blame(field, Self.field_name(field))
+                while r.next_key()? is Some(key) {
+                    field = key.field
+                    match key.field {
+                        $arms
+                        _ => m.unknown.extend_from_slice(r.skip(key)?)?,
+                    }
+                    field = 0
+                }
+                Ok(m)
+            }
+        }
+    } else {
+        quote {
+            fn read(r: &mut wire.Reader) DecodeError!Self {
+                var m = Self.init(r.alloc)
+                errdefer m.deinit()
+                var field: u32 = 0
+                errdefer r.blame(field, Self.field_name(field))
+                while r.next_key()? is Some(key) {
+                    field = key.field
+                    match key.field {
+                        $arms
+                        _ => m.unknown.extend_from_slice(r.skip(key)?)?,
+                    }
+                    field = 0
+                }
+                Ok(m)
+            }
+        }
+    }
+}
+
 fn emit_encode(s: &Schema, c: &Ctx, order: []ByNumber) Fail!Tokens {
     var stmts = quote {}
-    let dot = quote { . }
     for by in order {
         let f = *(s.fields.get(by.index as usize) ?? return Err(.Invalid))
-        let fname = meta.ident(s.get(f.ident))
-        let n = meta.lit(f.number)
-        let stmt = match shape(f) {
-            .Plain => {
-                let required = f.label is .Required
-                match cat(f) {
-                    .Num => {
-                        let k = kind(s, c.file, f)?
-                        if required {
-                            quote { w.put($k, $n, self.$fname)? }
-                        } else {
-                            quote { w.scalar($k, $n, self.$fname)? }
-                        }
-                    },
-                    .Text => {
-                        if required {
-                            quote { w.put_bytes($n, self.$fname $dot as_bytes())? }
-                        } else {
-                            quote { w.bytes($n, self.$fname $dot as_bytes())? }
-                        }
-                    },
-                    .Bytes => {
-                        if required {
-                            quote { w.put_bytes($n, self.$fname $dot as_slice())? }
-                        } else {
-                            quote { w.bytes($n, self.$fname $dot as_slice())? }
-                        }
-                    },
-                    .Message => return Err(.Invalid),
-                }
-            },
-            .Opt => match cat(f) {
-                .Num => {
-                    let k = kind(s, c.file, f)?
-                    quote { if self.$fname is Some(v) { w.put($k, $n, v)? } }
-                },
-                .Text => quote { if &self.$fname is Some(v) { w.put_bytes($n, v.as_bytes())? } },
-                .Bytes => quote { if &self.$fname is Some(v) { w.put_bytes($n, &v)? } },
-                .Message => return Err(.Invalid),
-            },
-            .Msg | .Boxed => {
-                let b = base(s, c.file, f)?
-                if f.boxed {
-                    quote { if &self.$fname is Some(v) { w.message($b, $n, v.get())? } }
-                } else {
-                    quote { if &self.$fname is Some(v) { w.message($b, $n, v)? } }
-                }
-            },
-            .List => match cat(f) {
-                .Num => {
-                    let k = kind(s, c.file, f)?
-                    if is_packed(s, f) {
-                        quote { w.packed($k, $n, self.$fname $dot as_slice())? }
-                    } else {
-                        quote { w.repeated($k, $n, self.$fname $dot as_slice())? }
-                    }
-                },
-                .Text => quote { for v in self.$fname $dot iter() { w.put_bytes($n, v.as_bytes())? } },
-                .Bytes => quote { for v in self.$fname $dot iter() { w.put_bytes($n, &v)? } },
-                .Message => {
-                    let b = base(s, c.file, f)?
-                    quote { for v in self.$fname $dot iter() { w.message($b, $n, v)? } }
-                },
-            },
-            .Map => {
-                let kc = key_codec(f.key ?? .Int32)
-                let vc = value_codec(s, c.file, f)?
-                quote { w.map($kc, $vc, $n, &self.$fname)? }
-            },
-            .Member(o) => {
-                let ofield = oneof_field_tok(s, o)?
-                let opath = oneof_path(s, o)?
-                let vtok = variant_tok(s, f)?
-                let write_v = match cat(f) {
-                    .Num => {
-                        let k = kind(s, c.file, f)?
-                        quote { w.put($k, $n, *v)? }
-                    },
-                    .Text => quote { w.put_bytes($n, v.as_bytes())? },
-                    .Bytes => quote { w.put_bytes($n, &v)? },
-                    .Message => {
-                        let b = base(s, c.file, f)?
-                        if f.boxed {
-                            quote { w.message($b, $n, v.get())? }
-                        } else {
-                            quote { w.message($b, $n, v)? }
-                        }
-                    },
-                }
-                quote {
-                    if &self.$ofield is Some($opath $dot $vtok(v)) {
-                        $write_v
-                    }
-                }
-            },
-        }
+        let stmt = encode_stmt(s, c, f)?
         stmts = quote {
             $stmts
             $stmt
         }
     }
+    let write_fn = emit_write(stmts, c.recursive)
 
-    let write_fn = if c.recursive {
+    Ok(quote {
+            pub fn encode(self: &Self) EncodeError!List(u8) {
+                var out = List(u8).init(self.unknown.alloc)
+                errdefer out.deinit()
+                var w = wire.Writer.init(&mut out)
+                self.write(&mut w)?
+                Ok(out)
+            }
+
+            $write_fn
+        })
+}
+
+// The statement of `write` that encodes field `f`.
+fn encode_stmt(s: &Schema, c: &Ctx, f: Field) Fail!Tokens {
+    let n = meta.lit(f.number)
+    match shape(f) {
+        .Plain => encode_plain(s, c, f, n),
+        .Opt => encode_opt(s, c, f, n),
+        .Msg | .Boxed => encode_msg(s, c, f, n),
+        .List => encode_list(s, c, f, n),
+        .Map => encode_map(s, c, f, n),
+        .Member(o) => encode_member(s, c, f, n, o),
+    }
+}
+
+// A singular scalar, string or bytes field with implicit presence (or `required`).
+fn encode_plain(s: &Schema, c: &Ctx, f: Field, n: Tokens) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let dot = quote { . }
+    let required = f.label is .Required
+    let stmt = match cat(f) {
+        .Num => {
+            let k = kind(s, c.file, f)?
+            if required {
+                quote { w.put($k, $n, self.$fname)? }
+            } else {
+                quote { w.scalar($k, $n, self.$fname)? }
+            }
+        },
+        .Text => {
+            if required {
+                quote { w.put_bytes($n, self.$fname $dot as_bytes())? }
+            } else {
+                quote { w.bytes($n, self.$fname $dot as_bytes())? }
+            }
+        },
+        .Bytes => {
+            if required {
+                quote { w.put_bytes($n, self.$fname $dot as_slice())? }
+            } else {
+                quote { w.bytes($n, self.$fname $dot as_slice())? }
+            }
+        },
+        .Message => return Err(.Invalid),
+    }
+    Ok(stmt)
+}
+
+// An `optional` scalar, string or bytes field.
+fn encode_opt(s: &Schema, c: &Ctx, f: Field, n: Tokens) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let stmt = match cat(f) {
+        .Num => {
+            let k = kind(s, c.file, f)?
+            quote { if self.$fname is Some(v) { w.put($k, $n, v)? } }
+        },
+        .Text => quote { if &self.$fname is Some(v) { w.put_bytes($n, v.as_bytes())? } },
+        .Bytes => quote { if &self.$fname is Some(v) { w.put_bytes($n, &v)? } },
+        .Message => return Err(.Invalid),
+    }
+    Ok(stmt)
+}
+
+// A singular message field (boxed when the message contains itself).
+fn encode_msg(s: &Schema, c: &Ctx, f: Field, n: Tokens) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let b = base(s, c.file, f)?
+    if f.boxed {
+        Ok(quote { if &self.$fname is Some(v) { w.message($b, $n, v.get())? } })
+    } else {
+        Ok(quote { if &self.$fname is Some(v) { w.message($b, $n, v)? } })
+    }
+}
+
+// A repeated field: packed or one element at a time.
+fn encode_list(s: &Schema, c: &Ctx, f: Field, n: Tokens) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let dot = quote { . }
+    let stmt = match cat(f) {
+        .Num => {
+            let k = kind(s, c.file, f)?
+            if is_packed(s, f) {
+                quote { w.packed($k, $n, self.$fname $dot as_slice())? }
+            } else {
+                quote { w.repeated($k, $n, self.$fname $dot as_slice())? }
+            }
+        },
+        .Text => quote { for v in self.$fname $dot iter() { w.put_bytes($n, v.as_bytes())? } },
+        .Bytes => quote { for v in self.$fname $dot iter() { w.put_bytes($n, &v)? } },
+        .Message => {
+            let b = base(s, c.file, f)?
+            quote { for v in self.$fname $dot iter() { w.message($b, $n, v)? } }
+        },
+    }
+    Ok(stmt)
+}
+
+// A map field: its entries in key order.
+fn encode_map(s: &Schema, c: &Ctx, f: Field, n: Tokens) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    let kc = key_codec(f.key ?? .Int32)
+    let vc = value_codec(s, c.file, f)?
+    Ok(quote { w.map($kc, $vc, $n, &self.$fname)? })
+}
+
+// A oneof member: encoded when the oneof holds its variant.
+fn encode_member(s: &Schema, c: &Ctx, f: Field, n: Tokens, o: u32) Fail!Tokens {
+    let dot = quote { . }
+    let ofield = oneof_field_tok(s, o)?
+    let opath = oneof_path(s, o)?
+    let vtok = variant_tok(s, f)?
+    let write_v = match cat(f) {
+        .Num => {
+            let k = kind(s, c.file, f)?
+            quote { w.put($k, $n, *v)? }
+        },
+        .Text => quote { w.put_bytes($n, v.as_bytes())? },
+        .Bytes => quote { w.put_bytes($n, &v)? },
+        .Message => {
+            let b = base(s, c.file, f)?
+            if f.boxed {
+                quote { w.message($b, $n, v.get())? }
+            } else {
+                quote { w.message($b, $n, v)? }
+            }
+        },
+    }
+    Ok(quote {
+            if &self.$ofield is Some($opath $dot $vtok(v)) {
+                $write_v
+            }
+        })
+}
+
+// The `write` method: `stmts` encode the fields in number order, then the unknown bytes.
+fn emit_write(stmts: Tokens, recursive: bool) Tokens {
+    if recursive {
         quote {
             @recursive(max_depth = 128)
             pub fn write(self: &Self, w: &mut wire.Writer) EncodeError!void {
@@ -1129,18 +1259,6 @@ fn emit_encode(s: &Schema, c: &Ctx, order: []ByNumber) Fail!Tokens {
             }
         }
     }
-
-    Ok(quote {
-            pub fn encode(self: &Self) EncodeError!List(u8) {
-                var out = List(u8).init(self.unknown.alloc)
-                errdefer out.deinit()
-                var w = wire.Writer.of(&mut out)
-                self.write(&mut w)?
-                Ok(out)
-            }
-
-            $write_fn
-        })
 }
 
 fn is_packed(s: &Schema, f: Field) bool {
@@ -1153,11 +1271,38 @@ fn is_packed(s: &Schema, f: Field) bool {
 }
 
 fn emit_merge(s: &Schema, c: &Ctx) Fail!Tokens {
+    let (pat, errdefers) = merge_bindings(s, c)?
+    let merges = merge_steps(s, c)?
+
+    let merge_body = if c.recursive {
+        // SAFETY: merging a message that contains itself recurses over `other`'s nesting depth,
+        // which the decoder bounds by its depth limit (wire.Limits).
+        quote {
+            unsafe {
+                $merges
+            }
+        }
+    } else {
+        merges
+    }
+
+    Ok(quote {
+            pub fn merge_from(self: &mut Self, other: Self) DecodeError!void {
+                let Self { $pat unknown: unk } = other
+                $errdefers
+                defer unk.deinit()
+                $merge_body
+                self.unknown.extend_from_slice(&unk)?
+                Ok()
+            }
+        })
+}
+
+// The pattern that takes `other` apart, and the `errdefer`s that release its parts on failure.
+fn merge_bindings(s: &Schema, c: &Ctx) Fail!(Tokens, Tokens) {
     var pat = quote {}
     var errdefers = quote {}
-    var merges = quote {}
     let dot = quote { . }
-
     for f in s.fields.as_slice() {
         if f.msg != c.id { continue }
         if f.oneof is Some(_) and not first_member(s, f) { continue }
@@ -1183,80 +1328,73 @@ fn emit_merge(s: &Schema, c: &Ctx) Fail!Tokens {
             },
         }
     }
+    Ok((pat, errdefers))
+}
 
+// The statements that merge each field of `other` into `self`.
+fn merge_steps(s: &Schema, c: &Ctx) Fail!Tokens {
+    var merges = quote {}
     for f in s.fields.as_slice() {
         if f.msg != c.id { continue }
-        let fname = meta.ident(s.get(f.ident))
-        let step = match shape(f) {
-            .Plain => match cat(f) {
-                .Num => {
-                    if f.label is .Required {
-                        quote { self.$fname = $fname }
-                    } else {
-                        let k = kind(s, c.file, f)?
-                        quote { if not $k $dot is_zero($fname) { self.$fname = $fname } }
-                    }
-                },
-                .Text => quote { wire.merge_string(&mut self.$fname, $fname) },
-                .Bytes => quote { wire.merge_bytes(&mut self.$fname, $fname) },
-                .Message => return Err(.Invalid),
-            },
-            .Opt => {
-                let b = base(s, c.file, f)?
-                quote { wire.merge_opt($b, &mut self.$fname, $fname) }
-            },
-            .Msg => {
-                let b = base(s, c.file, f)?
-                quote { if $fname is Some(v) { wire.merge_message($b, &mut self.$fname, v)? } }
-            },
-            .Boxed => {
-                let b = base(s, c.file, f)?
-                quote { if $fname is Some(v) { wire.merge_boxed($b, &mut self.$fname, v.unbox())? } }
-            },
-            .List => {
-                let b = base(s, c.file, f)?
-                quote { wire.append($b, &mut self.$fname, $fname)? }
-            },
-            .Map => {
-                let kt = scalar_type(f.key ?? .Int32)
-                let b = base(s, c.file, f)?
-                quote { wire.merge_map($kt, $b, &mut self.$fname, $fname)? }
-            },
-            .Member(o) => {
-                if not first_member(s, f) { continue }
-                let ofield = oneof_field_tok(s, o)?
-                let opath = oneof_path(s, o)?
-                quote { if $ofield is Some(v) { wire.set($opath, &mut self.$ofield, v) } }
-            },
-        }
+        if f.oneof is Some(_) and not first_member(s, f) { continue }
+        let step = merge_step(s, c, f)?
         merges = quote {
             $merges
             $step
         }
     }
+    Ok(merges)
+}
 
-    let merge_body = if c.recursive {
-        // SAFETY: merging a message that contains itself recurses over `other`'s nesting depth,
-        // which the decoder bounds by its depth limit (wire.Limits).
-        quote {
-            unsafe {
-                $merges
-            }
-        }
-    } else {
-        merges
+// The statement that merges field `f` (bound by name in the pattern) into `self`.
+fn merge_step(s: &Schema, c: &Ctx, f: Field) Fail!Tokens {
+    let fname = meta.ident(s.get(f.ident))
+    match shape(f) {
+        .Plain => merge_plain(s, c, f, fname),
+        .Opt => {
+            let b = base(s, c.file, f)?
+            Ok(quote { wire.merge_opt($b, &mut self.$fname, $fname) })
+        },
+        .Msg => {
+            let b = base(s, c.file, f)?
+            Ok(quote { if $fname is Some(v) { wire.merge_message($b, &mut self.$fname, v)? } })
+        },
+        .Boxed => {
+            let b = base(s, c.file, f)?
+            Ok(
+                quote { if $fname is Some(v) { wire.merge_boxed($b, &mut self.$fname, v.unbox())? } },
+            )
+        },
+        .List => {
+            let b = base(s, c.file, f)?
+            Ok(quote { wire.append($b, &mut self.$fname, $fname)? })
+        },
+        .Map => {
+            let kt = scalar_type(f.key ?? .Int32)
+            let b = base(s, c.file, f)?
+            Ok(quote { wire.merge_map($kt, $b, &mut self.$fname, $fname)? })
+        },
+        .Member(o) => {
+            let ofield = oneof_field_tok(s, o)?
+            let opath = oneof_path(s, o)?
+            Ok(quote { if $ofield is Some(v) { wire.set($opath, &mut self.$ofield, v) } })
+        },
     }
+}
 
-    Ok(quote {
-            pub fn merge_from(self: &mut Self, other: Self) DecodeError!void {
-                let Self { $pat unknown: unk } = other
-                $errdefers
-                defer unk.deinit()
-                $merge_body
-                self.unknown.extend_from_slice(&unk)?
-                Ok()
-            }
-        })
+// A scalar, string or bytes field: a non-default value replaces `self`'s.
+fn merge_plain(s: &Schema, c: &Ctx, f: Field, fname: Token) Fail!Tokens {
+    let dot = quote { . }
+    match cat(f) {
+        .Num => {
+            if f.label is .Required { return Ok(quote { self.$fname = $fname }) }
+            let k = kind(s, c.file, f)?
+            Ok(quote { if not $k $dot is_zero($fname) { self.$fname = $fname } })
+        },
+        .Text => Ok(quote { wire.merge_string(&mut self.$fname, $fname) }),
+        .Bytes => Ok(quote { wire.merge_bytes(&mut self.$fname, $fname) }),
+        .Message => Err(.Invalid),
+    }
 }
 
 fn emit_field_name(s: &Schema, order: []ByNumber) Fail!Tokens {

@@ -4,5 +4,5 @@
 (let ((a -3) (b 10)) (begin (quotient b a)))
 (remainder 17 5)
 (define (loop n acc) (if (= n 0) acc (loop (- n 1) (+ acc 1))))
-(loop 10000000 0)
+(loop 100000 0)
 (>= 3 3)

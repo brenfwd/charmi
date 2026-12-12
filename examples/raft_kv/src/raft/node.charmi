@@ -24,10 +24,8 @@ import raft.msg.Status
 import raft.msg.Vote
 import raft.msg.VoteReply
 import raft.wal.Durable
-import std.collections.List
 import std.math
 import std.mem
-import std.mem.Allocator
 import std.rand.Rng
 import std.wire
 import std.wire.Ctx
@@ -39,6 +37,7 @@ pub const MAX_NODES: usize = 5
 /// No node (no vote cast, no leader known).
 pub const NONE: u8 = 255
 
+/// A node's part in the current term.
 pub const Role = enum { Follower, Candidate, Leader }
 
 /// Timing, in ticks of the driver's clock.  The election timeout of each term is drawn from
@@ -51,6 +50,7 @@ pub const Config = struct {
     /// A deliberate bug for testing the simulation's checks: a leader commits without a quorum.
     pub bug_commit_alone: bool,
 
+    /// The timing the simulation and the TCP cluster use.
     pub const DEFAULT: Config = Config {
         election_ticks: 10,
         heartbeat_ticks: 2,
@@ -100,6 +100,7 @@ pub const Stats = struct {
     pub compacted: u64,
 }
 
+/// One Raft node: its persistent state, its log, and the outbox of messages to send.
 pub const Node = linear struct {
     alloc: Allocator,
     pub id: u8,
@@ -127,12 +128,13 @@ pub const Node = linear struct {
     pub kv: Kv,
     pub stats: Stats,
 
+    /// Node `id` of a cluster of `n`, with no log yet; `seed` drives its election timeouts.
     pub fn init(alloc: Allocator, id: u8, n: u8, cfg: Config, seed: u64) Node {
         var node = Node {
-            alloc: alloc,
-            id: id,
-            n: n,
-            cfg: cfg,
+            alloc,
+            id,
+            n,
+            cfg,
             term: 0,
             vote: NONE,
             log: List(Entry).init(alloc),
@@ -159,6 +161,7 @@ pub const Node = linear struct {
         node
     }
 
+    /// Releases the log, the state machine and the outbox.
     pub fn deinit(self: Self) void {
         let Node { log, out, sends, kv, .. } = self
         log.deinit()
@@ -168,28 +171,34 @@ pub const Node = linear struct {
     }
 
     /// Restores what a write-ahead log recovered (before the first `step` or `tick`).
-    pub fn restore(self: &mut Self, hard: HardState, entries: []Entry) mem.AllocError!void {
+    pub fn restore(self: &mut Self, hard: HardState, entries: []Entry) AllocError!void {
         self.term = hard.term
         self.vote = hard.vote
         self.log.clear()
         for e in entries { self.log.push(e)? }
-        self.unstable_from = self.last_index() +% 1
-        Ok()
+        self.unstable_from = self.last_index() + 1
     }
 
     // -- reading the state ---------------------------------------------------------------------------------------
 
+    /// The node's role in its current term.
     pub fn role(self: &Self) Role { self.role }
+    /// The latest term the node has seen.
     pub fn term(self: &Self) u64 { self.term }
+    /// The highest log index known to be committed.
     pub fn commit_index(self: &Self) u64 { self.commit }
+    /// The highest log index applied to the state machine.
     pub fn applied_index(self: &Self) u64 { self.applied }
+    /// The last index the in-memory log has compacted away.
     pub fn snapshot_index(self: &Self) u64 { self.snap_index }
+    /// Whether the node is the leader of its current term.
     pub fn is_leader(self: &Self) bool { self.role == Role.Leader }
 
     /// The leader this node knows of, if any.
     pub fn leader(self: &Self) ?u8 { if self.leader == NONE { None } else { Some(self.leader) } }
 
-    pub fn last_index(self: &Self) u64 { self.snap_index +% (self.log.len() as u64) }
+    /// The index of the last entry in the log.
+    pub fn last_index(self: &Self) u64 { self.snap_index + (self.log.len() as u64) }
 
     fn last_term(self: &Self) u64 { self.term_at(self.last_index()) ?? 0 }
 
@@ -203,7 +212,7 @@ pub const Node = linear struct {
     /// Entry `i`, if the in-memory log holds it.
     pub fn entry(self: &Self, i: u64) ?&Entry {
         if i <= self.snap_index { return None }
-        let k = usize.try_from(i -% self.snap_index -% 1) ?? return None
+        let k = usize.try_from(i - self.snap_index - 1) ?? return None
         self.log.get(k)
     }
 
@@ -212,8 +221,10 @@ pub const Node = linear struct {
     /// The messages queued since `clear_outbox`, each a slice of `outbox_bytes()`.
     pub fn outbox(self: &Self) []Send { self.sends.as_slice() }
 
+    /// The bytes the messages of `outbox()` point into.
     pub fn outbox_bytes(self: &Self) []u8 { self.out.as_slice() }
 
+    /// Forgets the queued messages once they are sent.
     pub fn clear_outbox(self: &mut Self) void {
         self.sends.clear()
         self.out.clear()
@@ -232,7 +243,7 @@ pub const Node = linear struct {
         } else {
             None
         }
-        Ready { hard: hard, first: self.unstable_from, last: self.last_index() }
+        Ready { hard, first: self.unstable_from, last: self.last_index() }
     }
 
     /// Takes the proof that the last `Ready` is durable: the leader counts its own entries only now, commits what a
@@ -240,7 +251,7 @@ pub const Node = linear struct {
     pub fn advance(self: &mut Self, d: Durable) wire.Error!void {
         let last = d.last_index()
         self.hard_dirty = false
-        if self.unstable_from <= last { self.unstable_from = last +% 1 }
+        if self.unstable_from <= last { self.unstable_from = last + 1 }
         if self.role == Role.Leader {
             let me = self.id as usize
             if me < MAX_NODES { self.matched[me] = last }
@@ -256,7 +267,7 @@ pub const Node = linear struct {
     /// One tick of the driver's clock: a leader sends heartbeats; anyone else starts an election when it heard
     /// nothing from a leader for its election timeout.
     pub fn tick(self: &mut Self) wire.Error!void {
-        self.elapsed +%= 1
+        self.elapsed += 1
         if self.role == Role.Leader {
             if self.elapsed >= self.cfg.heartbeat_ticks {
                 self.elapsed = 0
@@ -271,12 +282,12 @@ pub const Node = linear struct {
     fn reset_timer(self: &mut Self) void {
         self.elapsed = 0
         let base = self.cfg.election_ticks
-        self.timeout = base +% (self.rng.below(base as u64).truncate(u32))
+        self.timeout = base + (self.rng.below(base as u64).truncate(u32))
     }
 
     // -- roles -----------------------------------------------------------------------------------------------------
 
-    fn quorum(self: &Self) u32 { (self.n as u32) / 2 +% 1 }
+    fn quorum(self: &Self) u32 { (self.n as u32) / 2 + 1 }
 
     fn commit_quorum(self: &Self) u32 { if self.cfg.bug_commit_alone { 1 } else { self.quorum() } }
 
@@ -297,13 +308,13 @@ pub const Node = linear struct {
     }
 
     fn campaign(self: &mut Self) wire.Error!void {
-        self.set_term(self.term +% 1)
+        self.set_term(self.term + 1)
         self.role = Role.Candidate
         self.leader = NONE
         self.vote = self.id
         self.hard_dirty = true
         self.votes = (1u32) << (self.id as u32 & 31)
-        self.stats.elections +%= 1
+        self.stats.elections += 1
         self.reset_timer()
         if self.quorum() <= 1 { return self.become_leader() }
         let v = Vote {
@@ -315,16 +326,15 @@ pub const Node = linear struct {
         for peer in 0..(self.n as usize) {
             if peer != self.id as usize { self.send(Vote, peer as u64, &v)? }
         }
-        Ok()
     }
 
     fn become_leader(self: &mut Self) wire.Error!void {
         self.role = Role.Leader
         self.leader = self.id
         self.elapsed = 0
-        self.stats.terms_led +%= 1
+        self.stats.terms_led += 1
         for peer in 0..MAX_NODES {
-            self.next[peer] = self.last_index() +% 1
+            self.next[peer] = self.last_index() + 1
             self.matched[peer] = 0
         }
         // A leader commits entries of earlier terms only through one of its own (Raft section 5.4.2).
@@ -333,7 +343,7 @@ pub const Node = linear struct {
     }
 
     fn append_local(self: &mut Self, cmd: Cmd) wire.Error!void {
-        self.log.push(Entry { term: self.term, cmd: cmd })?
+        self.log.push(Entry { term: self.term, cmd })?
         Ok()
     }
 
@@ -362,11 +372,7 @@ pub const Node = linear struct {
             self.hard_dirty = true
             self.reset_timer()
         }
-        self.send(
-            VoteReply,
-            m.from as u64,
-            &VoteReply { term: self.term, from: self.id, granted: granted },
-        )
+        self.send(VoteReply, m.from as u64, &VoteReply { term: self.term, from: self.id, granted })
     }
 
     fn on_vote_reply(self: &mut Self, m: &VoteReply) wire.Error!void {
@@ -377,7 +383,6 @@ pub const Node = linear struct {
         if self.role != Role.Candidate or m.term != self.term or not m.granted { return Ok() }
         self.votes |= (1u32) << (m.from as u32 & 31)
         if math.count_ones(u32, self.votes) >= self.quorum() { return self.become_leader() }
-        Ok()
     }
 
     fn on_append(self: &mut Self, m: &Append) wire.Error!void {
@@ -399,7 +404,7 @@ pub const Node = linear struct {
             let hint = if m.prev_index > self.last_index() {
                 self.last_index()
             } else {
-                m.prev_index -% 1
+                m.prev_index - 1
             }
             let r = AppendReply { term: self.term, from: self.id, ok: false, match_index: hint }
             return self.send(AppendReply, m.from as u64, &r)
@@ -407,7 +412,7 @@ pub const Node = linear struct {
         var index = m.prev_index
         var it = m.entries.iter()
         while it.next() is Some(e) {
-            index +%= 1
+            index += 1
             if index <= self.snap_index { continue }
             match self.term_at(index) {
                 Some(t) => {
@@ -428,7 +433,7 @@ pub const Node = linear struct {
     }
 
     fn truncate_from(self: &mut Self, index: u64) void {
-        let keep = usize.try_from(index -% self.snap_index -% 1) ?? return
+        let keep = usize.try_from(index - self.snap_index - 1) ?? return
         self.log.truncate(keep)
         if index < self.unstable_from { self.unstable_from = index }
     }
@@ -443,12 +448,12 @@ pub const Node = linear struct {
         if peer >= MAX_NODES { return Ok() }
         if m.ok {
             if m.match_index > self.matched[peer] { self.matched[peer] = m.match_index }
-            self.next[peer] = self.matched[peer] +% 1
+            self.next[peer] = self.matched[peer] + 1
             self.advance_commit()
             if self.next[peer] <= self.last_index() { self.send_append(peer)? }
         } else {
-            let back = m.match_index +% 1
-            let next = if back < self.next[peer] { back } else { self.next[peer] -% 1 }
+            let back = m.match_index + 1
+            let next = if back < self.next[peer] { back } else { self.next[peer] - 1 }
             self.next[peer] = if next < 1 { 1 } else { next }
             self.send_append(peer)?
         }
@@ -490,17 +495,16 @@ pub const Node = linear struct {
         for peer in 0..(self.n as usize) {
             if peer != self.id as usize { self.send_append(peer)? }
         }
-        Ok()
     }
 
     fn send_append(self: &mut Self, peer: usize) wire.Error!void {
         if peer >= MAX_NODES { return Ok() }
         var next = self.next[peer]
-        if next <= self.snap_index { next = self.snap_index +% 1 }  // see `maybe_compact`: never below a peer's match
-        let prev = next -% 1
-        let first = usize.try_from(next -% self.snap_index -% 1) ?? 0
+        if next <= self.snap_index { next = self.snap_index + 1 }  // see `maybe_compact`: never below a peer's match
+        let prev = next - 1
+        let first = usize.try_from(next - self.snap_index - 1) ?? 0
         var stop = self.log.len()
-        if stop > first +% msg.MAX_BATCH { stop = first +% msg.MAX_BATCH }
+        if stop > first + msg.MAX_BATCH { stop = first + msg.MAX_BATCH }
         let entries = self.log.as_slice().slice(first, stop) ?? &[]
         let m = AppendOut {
             term: self.term,
@@ -508,7 +512,7 @@ pub const Node = linear struct {
             prev_index: prev,
             prev_term: self.term_at(prev) ?? 0,
             commit: self.commit,
-            entries: entries,
+            entries,
         }
         enqueue(&mut self.out, &mut self.sends, AppendOut, peer as u64, &m)
     }
@@ -519,27 +523,26 @@ pub const Node = linear struct {
             if self.term_at(n) == Some(self.term) {
                 var count: u32 = 0
                 for peer in 0..MAX_NODES {
-                    if peer < self.n as usize and self.matched[peer] >= n { count +%= 1 }
+                    if peer < self.n as usize and self.matched[peer] >= n { count += 1 }
                 }
                 if count >= self.commit_quorum() {
                     self.commit = n
                     return
                 }
             }
-            n -%= 1
+            n -= 1
         }
     }
 
     fn apply_committed(self: &mut Self) wire.Error!void {
         while self.applied < self.commit {
-            let i = self.applied +% 1
+            let i = self.applied + 1
             let cmd = (self.entry(i) ?? return Ok()).cmd
             let o = self.kv.apply(&cmd)?
             self.applied = i
-            self.stats.applied +%= 1
+            self.stats.applied += 1
             if self.role == Role.Leader and cmd.op != Op.Noop { self.reply(&cmd, o)? }
         }
-        Ok()
     }
 
     // The compaction stub: a leader drops the applied prefix of its in-memory log once every node holds it, so no
@@ -551,9 +554,9 @@ pub const Node = linear struct {
         for peer in 0..MAX_NODES {
             if peer < self.n as usize and self.matched[peer] < upto { upto = self.matched[peer] }
         }
-        if upto < self.snap_index +% self.cfg.compact_after { return }
+        if upto < self.snap_index + self.cfg.compact_after { return }
         let term = self.term_at(upto) ?? return
-        let drop = usize.try_from(upto -% self.snap_index) ?? return
+        let drop = usize.try_from(upto - self.snap_index) ?? return
         var kept = List(Entry).init(self.alloc)
         for e in self.log.as_slice().slice(drop, self.log.len()) ?? &[] {
             if kept.push(e).is_err() {
@@ -565,7 +568,7 @@ pub const Node = linear struct {
         old.deinit()
         self.snap_index = upto
         self.snap_term = term
-        self.stats.compacted +%= drop as u64
+        self.stats.compacted += drop as u64
     }
 }
 
@@ -580,7 +583,7 @@ fn enqueue(
 ) wire.Error!void {
     let start = out.mark()
     wire.encode_packet(P, T, m, out, Ctx.LATEST)?
-    let len = out.mark() -% start
-    sends.push(Send { to: to, start: start, len: len })?
+    let len = out.mark() - start
+    sends.push(Send { to, start, len })?
     Ok()
 }

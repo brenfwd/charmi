@@ -61,15 +61,12 @@ pub fn open_self() ?*mut u8 {
     let shnum = r16(f +% 60) as u64
     // load bias: where the kernel put the program headers minus where the file says they are
     var link_phdr: u64 = phoff
-    var i: u64 = 0
-    while i < phnum {
+    for i in 0..phnum {
         let ph = f +% phoff +% i *% 56
         if r32(ph) == PT_PHDR { link_phdr = r64(ph +% 16) }
-        i +%= 1
     }
     let bias = phdr_address() -% link_phdr
-    var j: u64 = 0
-    while j < shnum {
+    for j in 0..shnum {
         let sh = f +% shoff +% j *% 64
         if r32(sh +% 4) == SHT_SYMTAB {
             let strsh = f +% shoff +% (r32(sh +% 40) as u64) *% 64
@@ -81,7 +78,6 @@ pub fn open_self() ?*mut u8 {
                 parent: 0,
             })
         }
-        j +%= 1
     }
     None
 }
@@ -89,8 +85,7 @@ pub fn open_self() ?*mut u8 {
 /// The address of the defined symbol `name` in image `h`.
 pub fn sym(h: *mut u8, name: *u8) ?*mut u8 {
     let img = image(h)
-    var i: u64 = 1
-    while i < img.nsyms {
+    for i in 1..img.nsyms {
         let s = img.symtab +% i *% SYM_SIZE
         if r16(s +% 6) != SHN_UNDEF and r64(s +% 8) != 0 {
             let n = img.strtab +% (r32(s) as u64)
@@ -98,7 +93,6 @@ pub fn sym(h: *mut u8, name: *u8) ?*mut u8 {
                 return unsafe { Some(@bit_cast(*mut u8, img.bias +% r64(s +% 8))) }
             }
         }
-        i +%= 1
     }
     None
 }
@@ -151,40 +145,36 @@ fn relocate(img: &Image, rk: Relocs, table: u64, size: u64) bool {
 
 fn prot_of(flags: u32) i32 {
     var p: i32 = 0
-    if flags & 4 != 0 { p = p | PROT_READ }
-    if flags & 2 != 0 { p = p | PROT_WRITE }
-    if flags & 1 != 0 { p = p | PROT_EXEC }
+    if flags & 4 != 0 { p |= PROT_READ }
+    if flags & 2 != 0 { p |= PROT_WRITE }
+    if flags & 1 != 0 { p |= PROT_EXEC }
     p
 }
 
-/// Loads the shared object at `path` (a NUL-terminated string).
-pub fn open_path(path: *u8) ?*mut u8 {
-    let (f, flen) = map_file(path) ?? return None
-    let rk = relocs_of(r16(f +% 18)) ?? return None
-    let phoff = r64(f +% 32)
-    let phnum = r16(f +% 56) as u64
-    // the address span of the PT_LOADs
+/// The link-time address span of the PT_LOADs of the `phnum` program headers at `ph_table`,
+/// as (page-aligned low address, length), or None when there are none.
+fn load_span(ph_table: u64, phnum: u64) ?(u64, u64) {
     var lo: u64 = 0xffffffffffffffff
     var hi: u64 = 0
-    var i: u64 = 0
-    while i < phnum {
-        let ph = f +% phoff +% i *% 56
+    for i in 0..phnum {
+        let ph = ph_table +% i *% 56
         if r32(ph) == PT_LOAD {
             let v = r64(ph +% 16)
             if v < lo { lo = v }
             if v +% r64(ph +% 40) > hi { hi = v +% r64(ph +% 40) }
         }
-        i +%= 1
     }
     if hi <= lo { return None }
-    lo = page_down(lo)
-    let span = page_up(hi) -% lo
-    let m = map_rw(span) ?? return None
-    let bias = m -% lo
+    let low = page_down(lo)
+    Some((low, page_up(hi) -% low))
+}
+
+/// Copies each PT_LOAD of the file at `f` (`flen` bytes) to its place under `bias`;
+/// returns the address of the dynamic section, or None when the file is bad.
+fn copy_segments(f: u64, flen: u64, ph_table: u64, phnum: u64, bias: u64) ?u64 {
     var dynamic: u64 = 0
-    i = 0
-    while i < phnum {
-        let ph = f +% phoff +% i *% 56
+    for i in 0..phnum {
+        let ph = ph_table +% i *% 56
         let t = r32(ph)
         if t == PT_LOAD {
             let off = r64(ph +% 8)
@@ -194,54 +184,80 @@ pub fn open_path(path: *u8) ?*mut u8 {
         } else if t == PT_DYNAMIC {
             dynamic = bias +% r64(ph +% 16)
         }
-        i +%= 1
     }
-    if dynamic == 0 { return None }
-    var img = Image { bias: bias, symtab: 0, nsyms: 0, strtab: 0, parent: 0 }
-    var hash: u64 = 0
-    var rela: u64 = 0
-    var relasz: u64 = 0
-    var jmprel: u64 = 0
-    var pltrelsz: u64 = 0
-    var init: u64 = 0
-    var initsz: u64 = 0
+    if dynamic == 0 { None } else { Some(dynamic) }
+}
+
+/// The dynamic-section entries that are not part of the `Image`.
+const Dyn = struct {
+    hash: u64,
+    rela: u64,
+    relasz: u64,
+    jmprel: u64,
+    pltrelsz: u64,
+    init: u64,
+    initsz: u64,
+}
+
+/// Reads the dynamic section at `dynamic`: fills `img`'s tables, returns the rest.
+fn read_dynamic(img: &mut Image, dynamic: u64) Dyn {
+    let bias = img.bias
+    var dy = Dyn { hash: 0, rela: 0, relasz: 0, jmprel: 0, pltrelsz: 0, init: 0, initsz: 0 }
     var d = dynamic
     loop {
         let tag = r64(d)
         let val = r64(d +% 8)
         if tag == DT_NULL { break }
-        if tag == DT_HASH { hash = bias +% val }
+        if tag == DT_HASH { dy.hash = bias +% val }
         if tag == DT_STRTAB { img.strtab = bias +% val }
         if tag == DT_SYMTAB { img.symtab = bias +% val }
-        if tag == DT_RELA { rela = bias +% val }
-        if tag == DT_RELASZ { relasz = val }
-        if tag == DT_JMPREL { jmprel = bias +% val }
-        if tag == DT_PLTRELSZ { pltrelsz = val }
-        if tag == DT_INIT_ARRAY { init = bias +% val }
-        if tag == DT_INIT_ARRAYSZ { initsz = val }
+        if tag == DT_RELA { dy.rela = bias +% val }
+        if tag == DT_RELASZ { dy.relasz = val }
+        if tag == DT_JMPREL { dy.jmprel = bias +% val }
+        if tag == DT_PLTRELSZ { dy.pltrelsz = val }
+        if tag == DT_INIT_ARRAY { dy.init = bias +% val }
+        if tag == DT_INIT_ARRAYSZ { dy.initsz = val }
         d +%= 16
     }
-    // DT_HASH's nchain is the symbol count; with only DT_GNU_HASH, the
-    // linkers' layout (.dynsym right before .dynstr) gives it.
-    img.nsyms = if hash != 0 {
-        r32(hash +% 4) as u64
-    } else {
-        (img.strtab -% img.symtab) / SYM_SIZE
-    }
-    img.parent = addr(open_self() ?? return None)
-    if rela != 0 and not relocate(&img, rk, rela, relasz) { return None }
-    if jmprel != 0 and not relocate(&img, rk, jmprel, pltrelsz) { return None }
-    i = 0
-    while i < phnum {
-        let ph = f +% phoff +% i *% 56
+    dy
+}
+
+/// Sets each loaded PT_LOAD's final protection (the load mapped everything read-write).
+fn protect_segments(ph_table: u64, phnum: u64, bias: u64) void {
+    for i in 0..phnum {
+        let ph = ph_table +% i *% 56
         if r32(ph) == PT_LOAD {
             let start = page_down(bias +% r64(ph +% 16))
             let end = page_up(bias +% r64(ph +% 16) +% r64(ph +% 40))
             protect(start, end -% start, prot_of(r32(ph +% 4)))
         }
-        i +%= 1
     }
+}
+
+/// Loads the shared object at `path` (a NUL-terminated string).
+pub fn open_path(path: *u8) ?*mut u8 {
+    let (f, flen) = map_file(path) ?? return None
+    let rk = relocs_of(r16(f +% 18)) ?? return None
+    let ph_table = f +% r64(f +% 32)
+    let phnum = r16(f +% 56) as u64
+    let (lo, span) = load_span(ph_table, phnum) ?? return None
+    let m = map_rw(span) ?? return None
+    let bias = m -% lo
+    let dynamic = copy_segments(f, flen, ph_table, phnum, bias) ?? return None
+    var img = Image { bias: bias, symtab: 0, nsyms: 0, strtab: 0, parent: 0 }
+    let dy = read_dynamic(&mut img, dynamic)
+    // DT_HASH's nchain is the symbol count; with only DT_GNU_HASH, the
+    // linkers' layout (.dynsym right before .dynstr) gives it.
+    img.nsyms = if dy.hash == 0 {
+        (img.strtab -% img.symtab) / SYM_SIZE
+    } else {
+        r32(dy.hash +% 4) as u64
+    }
+    img.parent = addr(open_self() ?? return None)
+    if dy.rela != 0 and not relocate(&img, rk, dy.rela, dy.relasz) { return None }
+    if dy.jmprel != 0 and not relocate(&img, rk, dy.jmprel, dy.pltrelsz) { return None }
+    protect_segments(ph_table, phnum, bias)
     unmap(f, flen)
-    run_initializers(init, initsz / 8)
+    run_initializers(dy.init, dy.initsz / 8)
     new_image(img)
 }

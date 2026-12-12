@@ -6,7 +6,6 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 charmc="${CHARMC:-$root/build/bin/charmc}"
-[ -x "$charmc" ] || charmc="$HOME/source/charmi/build/bin/charmc"
 [ -x "$charmc" ] || charmc="$(command -v charmc)"
 # bash 3 (macOS) has no mapfile
 words=()
