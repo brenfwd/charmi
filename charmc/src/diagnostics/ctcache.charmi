@@ -13,9 +13,11 @@
 
 import std.collections.List
 import std.collections.Map
+import std.heap
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
+import std.testing
 import support.numfmt
 
 /// The first bytes of a pack's payload (bumped with the record layout).
@@ -63,6 +65,59 @@ pub fn imports_digest(
     numfmt.sha256_hex(out, lines.as_slice(), hex)
 }
 
+/// The column of byte `at` of `text` (bytes since its line's start).
+pub fn column(text: []u8, at: usize) u32 {
+    let line = match mem.last_index_of(u8, text.slice(0, at) ?? "", 10) {
+        Some(i) => i +% 1,
+        None => 0,
+    }
+    u32.try_from(at -% line) ?? 0
+}
+
+/// The offsets of the starts of the lines of `text`, in order.
+pub fn line_starts(text: []u8, out: &mut List(u32)) AllocError!void {
+    out.push(0)?
+    for i in 0..text.len {
+        if text[i] == 10 { out.push(u32.try_from(i +% 1) ?? return Ok())? }
+    }
+    Ok()
+}
+
+/// How many times `text[start..end]` occurs earlier in `text` at the same column (`lines`: `line_starts(text)`):
+/// with the column, it tells apart constants whose initializers read the same, without their offsets (which any
+/// edit above moves).
+pub fn occurrence(text: []u8, lines: []u32, start: usize, end: usize) u32 {
+    let part = text.slice(start, end) ?? return 0
+    if part.len == 0 { return 0 }
+    // Only the byte at the same column of each earlier line can start one: test those, not every byte.
+    let col = column(text, start) as usize
+    var n: u32 = 0
+    for k in 0..lines.len {
+        let line = lines[k] as usize
+        if line >= start { break }
+        let line_end = match lines.get(k +% 1) {
+            Some(next) => (*next as usize) -% 1,
+            None => text.len,
+        }
+        let at = line +% col
+        if at <= line_end and at < start and mem.starts_with(text.slice(at, text.len) ?? "", part) {
+            n +%= 1
+        }
+    }
+    n
+}
+
+test "occurrence counts earlier copies at the same column only" {
+    let text = "  x = 1\n  x = 1\n x = 1\n  x = 1"
+    var lines = List(u32).init(heap.page())
+    defer lines.deinit()
+    line_starts(text, &mut lines)?
+    testing.expect(occurrence(text, lines.as_slice(), 2, 7) == 0)?
+    testing.expect(occurrence(text, lines.as_slice(), 10, 15) == 1)?
+    testing.expect(occurrence(text, lines.as_slice(), 17, 22) == 0)?
+    testing.expect(occurrence(text, lines.as_slice(), 25, 30) == 2)?
+}
+
 pub const CtCache = linear struct {
     /// False: no `ct` cache in this compile (`--no-cache`, the namespace off, or a compile the driver does not
     /// serve); nothing is looked up or recorded.
@@ -101,6 +156,11 @@ pub const CtCache = linear struct {
     /// key holds its file's, and a file has many constants.  Ids are per compile, so `reset` forgets them.
     import_digests: List(u8),
     import_at: Map(u32, u32),
+    /// sema.ct_cache.occurrence by (file, start, end): a generic's constant is keyed once per instance.
+    occurrences: Map((u32, u32, u32), u32),
+    /// `line_starts` of each file `occurrence` searched, by file id: a range of `line_pool`.
+    line_pool: List(u32),
+    lines_at: Map(u32, (u32, u32)),
     /// Bumped by whatever a cached result could not replay (a build artifact, a `@embed_dir` with a build step):
     /// an evaluation during which it changed is not stored.
     pub taint: u32,
@@ -132,6 +192,9 @@ pub const CtCache = linear struct {
             saved_items: List(u32).init(alloc),
             import_digests: List(u8).init(alloc),
             import_at: Map(u32, u32).init(alloc),
+            occurrences: Map((u32, u32, u32), u32).init(alloc),
+            line_pool: List(u32).init(alloc),
+            lines_at: Map(u32, (u32, u32)).init(alloc),
             taint: 0,
             inner_reports: 0,
         }
@@ -162,6 +225,9 @@ pub const CtCache = linear struct {
             saved_items,
             import_digests,
             import_at,
+            occurrences,
+            line_pool,
+            lines_at,
             taint: _,
             inner_reports: _,
         } = self
@@ -169,6 +235,9 @@ pub const CtCache = linear struct {
         saved_items.deinit()
         import_digests.deinit()
         import_at.deinit()
+        occurrences.deinit()
+        line_pool.deinit()
+        lines_at.deinit()
         blob.deinit()
         old.deinit()
         out.deinit()
@@ -211,7 +280,46 @@ pub const CtCache = linear struct {
         self.saved_items.clear()
         self.import_digests.clear()
         self.import_at.clear()
+        self.occurrences.clear()
+        self.line_pool.clear()
+        self.lines_at.clear()
         self.taint = 0
+    }
+
+    /// `occurrence` of a span of file `file`, kept by `add_occurrence`: a generic's constant is keyed once per
+    /// instance.
+    pub fn known_occurrence(self: &Self, file: u32, start: u32, end: u32) ?u32 {
+        Some(*self.occurrences.get(&(file, start, end))?)
+    }
+
+    /// File `file`'s lines are indexed (`add_lines`).
+    pub fn has_lines(self: &Self, file: u32) bool { self.lines_at.contains(&file) }
+
+    /// Keeps `lines` (`line_starts` of file `file`'s text) for `occurrence_in`.
+    pub fn add_lines(self: &mut Self, file: u32, lines: []u32) AllocError!void {
+        let from = u32.try_from(self.line_pool.len()) ?? return Ok()
+        self.line_pool.extend_from_slice(lines)?
+        let _ = self.lines_at.insert(file, (from, u32.try_from(lines.len) ?? 0))?
+        Ok()
+    }
+
+    /// `occurrence` of `text[start..end]`, `text` being file `file`'s, over the lines `add_lines` kept.
+    pub fn occurrence_in(self: &Self, text: []u8, file: u32, start: u32, end: u32) u32 {
+        let (from, len) = *(self.lines_at.get(&file) ?? return 0)
+        let lines = self.line_pool.as_slice().slice(from as usize, (from +% len) as usize)
+            ?? return 0
+        occurrence(text, lines, start as usize, end as usize)
+    }
+
+    pub fn add_occurrence(
+        self: &mut Self,
+        file: u32,
+        start: u32,
+        end: u32,
+        n: u32,
+    ) AllocError!void {
+        let _ = self.occurrences.insert((file, start, end), n)?
+        Ok()
     }
 
     /// The import-lines digest `add_import_digest` kept for `file`.

@@ -28,29 +28,55 @@ from .diagnostics import clip
 # (``test_lower.CallTests``); a shard missing here (a new module) counts as
 # long and starts early -- add it with its time.
 UNIT_WEIGHTS: dict[str, float] = {
-    "test_harness": 329, "test_incremental.InvalidationTests": 40, "test_incremental.InteractionTests": 40,
-    "test_incremental.StoreTests": 15, "test_incremental.FuzzTests": 45, "test_incremental.WarmTests": 8,
-    "test_incremental.CheckCacheTests": 40, "test_incremental.CheckCacheBuildTests": 12, "test_cross.StdTests": 62,
-    "test_std_perf": 52, "test_cross.IrTests": 50, "test_testing": 39, "test_cross.InteractionTests": 39,
-    "test_std_compress": 25, "test_std_str": 23, "test_embed": 17, "test_std_json": 17,
-    "test_fiber.SwitchTests": 17, "test_std_fmt.DeterminismTests": 12, "test_cross.DeterminismTests": 12,
-    "test_std_fmt.MessageTests": 12, "test_variants.VariantsCliTests": 12, "test_cross.HeaderTests": 12,
+    "test_harness": 329, "test_trap_audit.TrapAuditTests.test_every_program": 153,
+    "test_trap_audit.TrapAuditTests.test_every_test_executable": 122, "test_cross.StdTests": 62,
+    "test_satisfies.StdAdoptionTests": 58, "test_std_perf": 52, "test_cross.IrTests": 50,
+    "test_incremental.FuzzTests": 45, "test_incremental.InvalidationTests": 40, "test_incremental.InteractionTests":
+    40, "test_incremental.CheckCacheTests": 40, "test_testing": 39, "test_cross.InteractionTests": 39,
+    "test_std_compress": 25, "test_std_str": 23, "test_simd.CrossTests": 22, "test_embed": 17, "test_std_json": 17,
+    "test_fiber.SwitchTests": 17, "test_simd.IrTests": 16, "test_incremental.StoreTests": 15,
+    "test_incremental.CheckCacheBuildTests": 12, "test_std_fmt.DeterminismTests": 12, "test_cross.DeterminismTests":
+    12, "test_std_fmt.MessageTests": 12, "test_variants.VariantsCliTests": 12, "test_cross.HeaderTests": 12,
     "test_macros.DeterminismTests": 12, "test_fiber.StackTests": 11, "test_codegen": 10, "test_std_hash": 8.8,
-    "test_std_fmt.BoundTests": 8.4, "test_std_math": 8.3, "test_std": 7.8, "test_cross.TripleTests": 6.3,
-    "test_callgraph": 5.4, "test_packages.ReviewRegressionTests": 3.4, "test_packages.CliTests": 2.7,
-    "test_cross.ProbeTests": 2.6, "test_ffi": 2.3, "test_comptime": 2.1, "test_std_tests": 1.3,
-    "test_modules": 0.9, "test_trap_audit.AuditRuleTests": 0.9, "test_diagnostic_messages": 0.6,
-    "test_macros.SpanTests": 0.4, "test_cross.CorpusTests": 0.3, "test_macros.PerformanceTests": 0.3,
-    "test_fiber.StressTests": 0.2, "test_fmt_perf": 0.2,
+    "test_std_fmt.BoundTests": 8.4, "test_std_fmt.ReviewFixTests": 8.4, "test_std_math": 8.3,
+    "test_incremental.WarmTests": 8, "test_std": 7.8, "test_satisfies.ScaleTests": 6.6, "test_cross.TripleTests":
+    6.3, "test_std_fmt.ExpansionTests": 5.5, "test_callgraph": 5.4, "test_simd.TargetTests": 4.8,
+    "test_packages.ReviewRegressionTests": 3.4, "test_packages.CliTests": 2.7, "test_cross.ProbeTests": 2.6,
+    "test_ffi": 2.3, "test_comptime": 2.1, "test_satisfies.ParseTests": 1.7, "test_macros.HygieneTests": 1.5,
+    "test_std_tests": 1.3, "test_macros.ArgumentErrorTests": 0.9, "test_modules": 0.9,
+    "test_trap_audit.AuditRuleTests": 0.9, "test_simd.FoldTests": 0.7, "test_diagnostic_messages": 0.6,
+    "test_trap_audit.TrapAuditHookTests": 0.6, "test_variants.FrontDigestHookTests": 0.5, "test_macros.SpanTests":
+    0.4, "test_satisfies.NoDotTupleTests": 0.4, "test_cross.CorpusTests": 0.3, "test_macros.PerformanceTests": 0.3,
+    "test_macros.UnsafeSiteTests": 0.3, "test_packages.WarningTests": 0.3, "test_simd.LayoutTests": 0.3,
+    "test_fiber.StressTests": 0.2, "test_fmt_perf": 0.2, "test_macros.ConversionTests": 0.2,
+    "test_packages.AnalysisOptionsTests": 0.2, "test_packages.ConflictTests": 0.2, "test_packages.ImportFormTests":
+    0.2, "test_packages.PackageVisibilityTests": 0.1, "test_variants.CodegenUnchangedTests": 0.1,
 }
+# Re-measured 2026-12-12 (CHARMI_SHARD_TIMES, a whole --unit run, the host shared with other agents): the shards
+# the table above lacks or puts near the end.  test_cross.CorpusTests (0.3 above: zig was missing then) took 770 s
+# and, started last, was the stage's tail.  Slicing it 4 ways (SLICED_SHARDS) was tried: each slice took 450 s and
+# 1,150 CPU-s on the saturated host, more CPU in total, so it runs whole and early instead.
+UNIT_WEIGHTS.update({
+    "test_cross.CorpusTests": 770, "test_wasm.WasmCorpusTests": 427, "test_wasm.SeedTests": 168,
+    "test_wasm.SeedStackTests": 542,
+    "test_discarded_error_union": 341, "test_fuzz_front": 261, "test_by_example": 253,
+    "test_cross.CharmcTests": 212, "test_orm_example": 186, "test_codegen_split": 170,
+    "test_std_crypto_awslc": 119, "test_doc_programs": 108, "test_cross.StdTests": 103, "test_check_threads": 100,
+    "test_incremental.InvalidationTests": 99, "test_incremental.FuzzTests": 97, "test_service_lifecycle": 89,
+    "test_diagnostic_messages": 87, "test_testing": 85, "test_vendored_link": 78, "test_c_malloc": 74,
+    "test_incremental.InteractionTests": 69, "test_incremental.CheckCacheBuildTests": 63, "test_compiler_perf": 63,
+    "test_fmt_perf": 62, "test_std": 49, "test_static": 48, "test_protobuf_example": 46, "test_check_memory": 39,
+    "test_notes_example": 38,
+})
 UNKNOWN_WEIGHT = 1000.0
 
 # Long modules (of tests/unit or tests/lsp) run as one process per TestCase
 # class, and the classes listed here as one process per test method (each
 # process repeats only the module's import and the class's setUpClass).
-SPLIT_MODULES = {"test_trap_audit", "test_units", "test_variants", "test_cross", "test_simd", "test_satisfies",
-                 "test_features", "test_macros", "test_math_hash", "test_packages", "test_std_fmt", "test_fiber",
-                 "test_incremental"}
+SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants",
+                 "test_cross", "test_phase5_1b", "test_phase5i", "test_simd", "test_satisfies", "test_features",
+                 "test_macros", "test_math_hash", "test_packages", "test_std_fmt",
+                 "test_phase5h", "test_fiber", "test_incremental", "test_wasm"}
 SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests", "SweepTests"}
 
 # Corpus-wide shards run as N shards each (``name#K/N``), shard K with
@@ -355,7 +381,7 @@ def run_perf_tests(verbose: bool) -> int:
     os.environ.pop("CHARMI_PERF", None)
     os.environ.pop("CHARMI_QUICK", None)
     # The budgets time the compiler, not a replay of a compile from the build
-    # cache: only the parsed files (as when they were calibrated).
+    # cache (D-440): only the parsed files (as when they were calibrated, D-287).
     os.environ["CHARMI_CACHE_ONLY"] = "ast"
     t0 = time.monotonic()
     proc = subprocess.run([sys.executable, "-c", LIST_PERF_TESTS, os.path.join(TESTS_DIR, "unit")],
