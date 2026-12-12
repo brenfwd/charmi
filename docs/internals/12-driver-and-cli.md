@@ -102,7 +102,7 @@ and is a usage error with `run`.  `driver.Options.embed_cache` (an
 `embed.FileCache`) is passed to the sema stage's `embed.EmbedSession`
 (`Result.embeds`).
 
-Several FILEs (`run tests/run/*.charmi`, spec 10) are processed one after
+Several FILEs (`run tests/run/*.charmi`) are processed one after
 another, each under a `==> FILE <==` line on stdout.
 
 Exit status: 0 success; 1 compile errors (diagnostics on stderr); 2 usage /

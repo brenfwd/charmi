@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Renumber every diagnostic code by tools/codes/mapping.tsv (w23 lane r-codes).
+"""Renumber every diagnostic code by tools/codes/mapping.tsv (a one-off migration).
 
     uv run tools/codemods/renumber_codes.py            # rewrite the working tree (re-runnable)
     uv run tools/codemods/renumber_codes.py --check    # list old-style codes left; exit 1 if any
@@ -34,7 +34,7 @@ EXEMPT_PREFIXES = (
     # A TOML parser corpus: its expected errors give columns, which a longer code would shift.
     "charmc/testdata/toml/",
 )
-# Registry order of the letters (docs/proposals/w23-error-codes.md section 3).
+# Registry order of the letters (`LETTER_ORDER`).
 LETTER_ORDER = "SNTLBPCMFKXI"
 # A code that two old codes merge into: their rows' summaries differ, so the registry names one here.
 MERGED_SUMMARY = {

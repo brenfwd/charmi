@@ -331,7 +331,7 @@ class CliTests(Tmp):
 
 class SweepTests(Tmp):
     def test_tests_and_std_format_twice_without_internal_errors(self) -> None:
-        # Every repository .charmi file (tests/backlog holds the known fmt_hug_not_idempotent repro): no I0001 on the first or second pass, and the second pass changes nothing.
+        # Every repository .charmi file (tests/backlog holds known-bug repros): no I0001 on the first or second pass, and the second pass changes nothing.
         for top in ("tests", "std"):
             shutil.copytree(os.path.join(ROOT, top), os.path.join(self.dir, top),
                             ignore=shutil.ignore_patterns("*.in", "*.json", "*.so", "*.a", "backlog"))

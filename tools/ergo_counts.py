@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Ergonomics counts: the `grep -E` rows of
-docs/ergonomics-charmc.md appendix B and docs/ergonomics-minecraft.md's
-appendix, one named row each, over charmc/src, std and examples/minecraft
+"""Ergonomics counts: `grep -E` rows, one named row each,
+over charmc/src, std and examples/minecraft
 (src and bot/src).  A row counts the lines of the `.charmi` files below a
 target that match its pattern, as `cat FILES | grep -cE PATTERN` does (the
 rows marked "runs" count runs of consecutive matching lines instead).
@@ -11,7 +10,6 @@ rows marked "runs" count runs of consecutive matching lines instead).
     python tools/ergo_counts.py --json          {"row": {"charmc": n, ..}} for diffs
     python tools/ergo_counts.py --list          row names and patterns
 
-Every ergonomics slice records its rows before and after in its decision entry.
 Standard library only; no compiler is run.
 """
 

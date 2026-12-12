@@ -1,4 +1,4 @@
-# A Minecraft server in Charmi (spec 11)
+# A Minecraft server in Charmi
 
 A Minecraft Java Edition **1.21.1** (protocol 767) server written with std
 only (no `extern` of its own).  It tests the language at application scale:
