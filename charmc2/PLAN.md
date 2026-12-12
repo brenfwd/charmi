@@ -38,7 +38,12 @@ may not change) stay in force.
   that directory, and never changes another directory's contract or invents a cross-directory interface.
 - A contract that turns out wrong, incomplete or ambiguous is a question, not a judgement call.  Stop, ask, and
   work on another part of the directory until the contract is amended.
-- No directory imports from a layer above its own (section 4).  `charmc2/tests/layers` fails on a violation.
+- A directory imports only the directories its contract names under "Depends on".  Those are in lower layers,
+  or in its own layer where the contract says so; there are no cycles between directories.  The allowed edges are
+  one table, `charmc2/tests/layers.tsv`, and `charmc2/tests/layers` fails on an import outside it.  Changing the
+  table is a design decision.  Inside `sema/`, directories that need each other in both directions meet through
+  queries: a query's key and result types are declared in `sema/query`, its implementation is registered by its
+  owner, and a caller imports only the declaration.
 - No adapter to, import from, or data format shared with `charmc/`.
 
 ### Code
@@ -60,6 +65,10 @@ may not change) stay in force.
   alone from files and a failure is reported as a small input.
 - Tests are part of the directory: `test` blocks for units, fixture files beside the code for stage tests.  A
   directory is done when its acceptance list passes, not when its code compiles.
+- Until the compiler is complete, a construct that is not implemented yet is reported, never mis-compiled:
+  `base.unimplemented(what)` stops the compile, and the driver prints `charmc: not implemented: WHAT` and exits
+  with status 70.  The corpus runner counts such a case as not yet supported and any other wrong result as a
+  failure.  No call of it may remain at milestone 8 (a test counts them).
 
 ## 2. Process
 
@@ -127,7 +136,8 @@ may not change) stay in force.
   does not disturb it and two runs with different thread counts produce the same bytes.
 
 Budgets for the compiler checking itself on 16 cores, to be measured at every milestone: cold check 6 s, check
-after editing one body 1 s, peak memory 1 GB; a debug build of a 20,000-line program in under 1 s.
+after editing one body 1 s, peak memory 1 GB; a debug build of a 20,000-line program in under 1 s.  Section 6 has
+the budgets of the development loop.
 
 ## 4. Directory map
 
@@ -187,7 +197,43 @@ tested from fixture files before the earlier stage exists.
 | 7 | Tools: lints and fixes, `charmi code`, MCP, the language server, the daemon, doc, bindgen, audit | the tool suites |
 | 8 | Self-hosting: the new compiler builds itself to a fixed point with both back ends, meets the budgets, becomes the seed; `charmc/` is deleted; chapter 8 and `docs/internals/` are rewritten | the full CI on the new compiler alone |
 
-## 6. Oracles
+## 6. Development speed is a requirement
+
+The compiler is developed with itself, so its own edit-build-test loop is the first user of everything above, and
+it has budgets like any other feature.  On 16 cores, for the compiler's own sources:
+
+| Step | Budget |
+|---|---|
+| re-check after editing one function body | 1 s |
+| rebuild the compiler (native back end) after that edit, linked and runnable | 3 s |
+| run the unit and fixture tests the edit can affect | 5 s |
+| the corpus, all of it, warm | 60 s |
+| the quick CI tier for a typical change | 3 min |
+| the full CI | 15 min |
+
+What makes these reachable is designed in, not added later:
+
+- **Incremental by construction.**  Function-level fingerprints and summaries mean an edit re-checks one body,
+  re-analyzes it and the callers whose summaries changed, re-emits its code, and relinks.  The native back end
+  emits a function in microseconds and writes objects itself.
+- **Tests know what they depend on.**  A `test` block's result is a function of the code it can reach and the
+  files it reads.  The compiler knows both (the call graph and the input log), so `charmc test` keeps results by
+  that fingerprint and re-runs only tests whose reachable code changed (`driver/test`).  This is a feature of the
+  language's tooling for every project; the compiler's own suite is its largest user.
+- **Stage tests run in process.**  Fixtures (syntax dumps, CIR text, LIR text) are read and checked by `test`
+  blocks: thousands per second, no process per case.
+- **The corpus runs in one session per worker.**  `charmc corpus` (`driver/test`) reads the expectation headers
+  itself and checks every case in a long-lived session, so the standard library is parsed, checked and compiled
+  once, not once per case.  A case's result is cached by the fingerprint of what it reached.
+- **One job budget.**  Everything the CI runs asks the same pool for its slots (`driver/jobs`), with a separate
+  limit for memory-heavy work; no stage brings its own pool.
+- **No stage waits for another that it does not need.**  The CI's stages are jobs with declared inputs; a change
+  that cannot affect a stage (decided from fingerprints, not from file paths) skips it.
+
+Each milestone records the measured numbers against this table; a regression beyond a budget is a failure of
+the milestone's acceptance.
+
+## 7. Oracles
 
 1. The corpus: `tests/run`, `tests/reject`, `tests/test`, `tests/fmt` and the command-line suites, run against the
    new binary.
