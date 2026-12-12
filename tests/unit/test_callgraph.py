@@ -449,8 +449,8 @@ class GrowFrontEndTests(unittest.TestCase):
             self.assertIn("error[P0202]: a grown segment of `big_frame`", r2.stderr)
             self.assertIn("max-grow-stack", r2.stderr)
 
-    def test_p0202_help_suggests_grow_only_on_recursion(self):
-        # Recursive P0202 suggests `@recursive(grow)`.
+    def test_p0202_help_suggests_max_depth_only_on_recursion(self):
+        # Recursive P0202 suggests `@recursive(max_depth = N)`.
         rec_path = os.path.join(ROOT, "tests", "reject", "p0202_recursion_depth.charmi")
         with tempfile.TemporaryDirectory() as tmp:
             r = subprocess.run(
@@ -459,9 +459,9 @@ class GrowFrontEndTests(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[P0202]", r.stderr)
-            self.assertIn("@recursive(grow)", r.stderr)
+            self.assertIn("@recursive(max_depth = N)", r.stderr)
 
-            # Non-recursive big-local P0202 names the largest frame, NOT `@recursive(grow)`.
+            # Non-recursive big-local P0202 names the largest frame, NOT `@recursive(max_depth = N)`.
             big_src = """
             fn huge() u8 {
                 var a = [0u8] ** 32768
@@ -479,9 +479,9 @@ class GrowFrontEndTests(unittest.TestCase):
             self.assertEqual(r2.returncode, 1, r2.stderr)
             self.assertIn("error[P0202]", r2.stderr)
             self.assertIn("largest frame is `huge`", r2.stderr)
-            self.assertNotIn("@recursive(grow)", r2.stderr)
+            self.assertNotIn("@recursive(max_depth = N)", r2.stderr)
 
-    def test_p0201_help_mentions_grow(self):
+    def test_p0201_help_mentions_max_depth(self):
         src = """
         fn f(n: u32) u32 { if n == 0 { 0 } else { f(n - 1) } }
         pub fn main() i32 {
@@ -497,7 +497,7 @@ class GrowFrontEndTests(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[P0201]", r.stderr)
-            self.assertIn("@recursive(grow)", r.stderr)
+            self.assertIn("@recursive(max_depth = N)", r.stderr)
 
     def test_wasm32_rejects_recursive_grow(self):
         src = """
