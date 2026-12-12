@@ -158,14 +158,14 @@ Each has its own README unless noted; `check.py` builds and runs them as its hea
 | --- | --- |
 | `cli_app/` | `doorbell`: a daemon's settings from flags, `DOORBELL_*` variables and `doorbell.toml` (`@cli.app`) |
 | `dns/` | a DNS server for a static zone on `std.wire` and `std.pipe`: compressed names, UDP and TCP, a fuzz loop |
-| `http/` | an HTTP/1.1 server core: allocation-free parser with hard limits, chunked bodies, keep-alive, a fuzz loop |
-| `websocket/` | a WebSocket (RFC 6455) echo server on the `http/` parser: frames, fragments, the close handshake |
+| `http/` | an HTTP/1.1 server core: a session over `std.http.parse` with hard limits, chunked bodies, keep-alive, a fuzz loop |
+| `websocket/` | a WebSocket chat room on pkg/web (`web.socket`, `web.Rooms`): std.wire frames beside JSON, the close handshake |
 | `protobuf/` | Protocol Buffers: a wire library and a comptime `.proto` schema macro, with a demo package |
 | `orm/` | `std.db.orm`: SQL written inline and checked against plain structs at compile time, on SQLite |
-| `notes/` | `notesd`, a notes service over mTLS on `std.rpc` and SQLite, and its command-line client `notes` |
+| `notes/` | `notesd`, a notes service over mTLS on `std.rpc` and SQLite, its command-line client `notes`, a shared contract |
 | `raft_kv/` | a replicated key-value store on Raft: a deterministic simulation, or a real cluster over TCP |
 | `minecraft/` | a Minecraft Java Edition 1.21.1 server (fibers, a tick thread, Anvil world files, linear connections) and its load bots in `bot/`; [PROTOCOL.md](minecraft/PROTOCOL.md) describes the protocol it speaks |
-| `web_spa/` | an installable single-page app with a live channel, served from one static binary (no README) |
+| `web_spa/` | an installable single-page app with a live channel and generated TypeScript types, from one static binary |
 | `scmjit/` | a tiny Scheme with an interpreter and an LLVM ORC JIT; `build.sh` builds it (no README) |
 | `site/` | the static files `45_static_site.charmi` embeds |
 

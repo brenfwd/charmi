@@ -1,21 +1,18 @@
-// A WebSocket chat room on `web.socket` and `web.Rooms` (README.md; pkg/web/docs/sockets.md).  The server is the
-// app section; the run below is one process: the server on 127.0.0.1 and two raw clients on the same fibers, each
-// step waiting on the frame it expects.
-import std.collections.List
-import std.env.Env
+// A WebSocket chat room on pkg/web's `web.socket` and `web.Rooms`.  The first half is the app; the second runs it
+// in one process: the server on 127.0.0.1 and two raw clients on the same scheduler, each step waiting on the frame
+// it expects.
+//
+//     cd examples/websocket && charmi run
 import std.fiber
 import std.fiber.Scheduler
 import std.http
 import std.http.websocket as ws
 import std.io
 import std.mem
-import std.mem.Allocator
 import std.meta.text
 import std.net.SocketAddr
 import std.os.signal.Signal
-import std.str.String
 import std.sync.Channel
-import std.testing
 import std.wire
 import web
 
@@ -41,6 +38,7 @@ const Heard = enum {
     Joined(Joined),
     Line(Line),
 
+    /// Frees the text of a `Line`.
     pub fn deinit(self: Self) void {
         match self {
             Heard.Joined(_) => {},
@@ -49,7 +47,15 @@ const Heard = enum {
     }
 }
 
-const App = struct { rooms: web.Rooms(Heard, i64) }
+/// The server's state: the rooms, each counting the lines said in it.
+const App = struct {
+    rooms: web.Rooms(Heard, i64),
+
+    fn deinit(self: Self) void {
+        let App { rooms } = self
+        rooms.deinit()
+    }
+}
 
 fn no_lines() i64 { 0 }
 
@@ -58,16 +64,10 @@ fn chat(app: &App, req: &http.Request, sock: &mut web.Socket(Say, Heard)) !void 
     defer let joined = Heard.Joined(Joined { members: seat.members().truncate(i64) })
     seat.broadcast(&joined)?
     while seat.recv()? is Some(Say { text }) {
-        seat.with_state(fn (lines) { *lines +%= 1 })
-        defer let line = Heard.Line(Line { text: text })
+        seat.with_state(fn (lines) { *lines += 1 })
+        defer let line = Heard.Line(Line { text })
         seat.broadcast(&line)?
     }
-    Ok()
-}
-
-fn deinit_app(app: App) void {
-    let App { rooms } = app
-    rooms.deinit()
 }
 
 const ROUTES = (web.socket("/chat/{room}", chat),)
@@ -107,7 +107,7 @@ const Client = struct {
     buf: List(u8),
 
     // `extra`: more request headers (a subprotocol offer).
-    fn open(env: &Env, addr: SocketAddr, extra: []u8, alloc: Allocator) !Client {
+    fn open(alloc: Allocator, env: &Env, addr: SocketAddr, extra: []u8) !Client {
         errdefer var c = Client { conn: fiber.connect(env.net(), addr)?, buf: List(u8).init(alloc) }
         c.conn.write_all(
             "GET /chat/demo HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
@@ -131,7 +131,7 @@ const Client = struct {
                 let line = mem.index_of(self.buf.as_slice(), b'\r') ?? end
                 w.write_all(self.buf.as_slice().slice(0, line) ?? "")?
                 w.print("\n")?
-                http.parse.drop_front(&mut self.buf, end +% 4)
+                http.parse.drop_front(&mut self.buf, end + 4)
                 return Ok()
             }
             if not self.fill()? { return Ok() }
@@ -139,7 +139,7 @@ const Client = struct {
     }
 
     // Prints the next frame: its text, a binary frame as the `Heard` it decodes to, or `close CODE`.
-    fn show(self: &mut Self, who: []u8, w: dyn io.Writer, alloc: Allocator) !void {
+    fn show(self: &mut Self, alloc: Allocator, who: []u8, w: dyn io.Writer) !void {
         loop {
             var r = wire.In { pos: 0 }
             match wire.read(ws.WS, ws.Frame, self.buf.as_slice(), &mut r) {
@@ -172,11 +172,10 @@ const Client = struct {
         }
     }
 
-    fn send(self: &mut Self, opcode: u8, payload: []u8, alloc: Allocator) !void {
+    fn send(self: &mut Self, alloc: Allocator, opcode: u8, payload: []u8) !void {
         defer var out = wire.Out.init(alloc)
         ws.client_frame(&mut out, true, opcode, KEY, payload)?
         self.conn.write_all(out.as_slice())?
-        Ok()
     }
 
     fn deinit(self: Self) void {
@@ -189,28 +188,28 @@ const Client = struct {
 // Ann speaks std.wire (binary frames, as the page does), Bob JSON; both hear every line.
 fn talk(env: &Env, addr: SocketAddr, w: dyn io.Writer) !void {
     let alloc = env.allocator()
-    defer var ann = Client.open(env, addr, "Sec-WebSocket-Protocol: charmi.wire\r\n", alloc)?
+    defer var ann = Client.open(alloc, env, addr, "Sec-WebSocket-Protocol: charmi.wire\r\n")?
     ann.status(w)?
-    ann.show("ann", w, alloc)?
-    defer var bob = Client.open(env, addr, "", alloc)?
+    ann.show(alloc, "ann", w)?
+    defer var bob = Client.open(alloc, env, addr, "")?
     bob.status(w)?
-    bob.show("bob", w, alloc)?
-    ann.show("ann", w, alloc)?
+    bob.show(alloc, "bob", w)?
+    ann.show(alloc, "ann", w)?
     defer var say = wire.Out.init(alloc)
     defer let hi = Say { text: String.from(alloc, "hi bob")? }
     wire.encode_packet(web.WIRE, Say, &hi, &mut say, wire.Ctx.LATEST)?
-    ann.send(ws.OP_BINARY, say.as_slice(), alloc)?
-    ann.show("ann", w, alloc)?
-    bob.show("bob", w, alloc)?
-    bob.send(ws.OP_TEXT, "{\"text\":\"hi ann\"}", alloc)?
-    ann.show("ann", w, alloc)?
-    bob.show("bob", w, alloc)?
-    bob.send(ws.OP_CLOSE, &[0x03u8, 0xe8], alloc)?
-    bob.show("bob", w, alloc)?
+    ann.send(alloc, ws.OP_BINARY, say.as_slice())?
+    ann.show(alloc, "ann", w)?
+    bob.show(alloc, "bob", w)?
+    bob.send(alloc, ws.OP_TEXT, "{\"text\":\"hi ann\"}")?
+    ann.show(alloc, "ann", w)?
+    bob.show(alloc, "bob", w)?
+    // close code 1000, normal closure, big-endian
+    bob.send(alloc, ws.OP_CLOSE, &[0x03u8, 0xe8])?
+    bob.show(alloc, "bob", w)?
     // a packet id that is not a `Say`
-    ann.send(ws.OP_BINARY, &[0x09u8], alloc)?
-    ann.show("ann", w, alloc)?
-    Ok()
+    ann.send(alloc, ws.OP_BINARY, &[0x09u8])?
+    ann.show(alloc, "ann", w)?
 }
 
 /// Serves on 127.0.0.1 and runs the two clients against it.
@@ -220,7 +219,7 @@ pub fn run(env: &Env, w: dyn io.Writer) !void {
     defer srv.deinit()
     let addr = srv.local_addr()?
     let app = App { rooms: web.Rooms(Heard, i64).init(alloc, no_lines)? }
-    defer deinit_app(app)
+    defer app.deinit()
     defer var stops = Channel(Signal).init(alloc, 1)?
     let (stop, rx) = stops.split()
     var rx = rx
@@ -231,19 +230,17 @@ pub fn run(env: &Env, w: dyn io.Writer) !void {
         srv.run(&app, ROUTES, &mut rx)
     })
     let client = sched.spawn_or_defer(STACK, fn |env, addr, w, stop| () {
-        if talk(env, addr, w).is_err() { let _ = w.print("a client failed\n") }
+        // the fiber has nowhere to return an error: report it on the output, which the expected output catches
+        if talk(env, addr, w).is_err() { _ = w.print("a client failed\n") }
         _ = stop.try_send(Signal.Terminate)
     })
     client.join()
     server.join()
-    Ok()
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
+pub fn main(env: &Env) !void {
     var out = env.stdout()
-    run(&env, &mut out)?
-    Ok({})
+    run(env, &mut out)?
 }
 
 // expect-output:

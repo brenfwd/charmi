@@ -9,13 +9,15 @@ package dns
 
 import dns.name
 import dns.name.Name
-import std.collections.List
-import std.env.Env
-import std.io
-import std.mem
+import std.ascii
 import std.wire
-import std.wire.*
+import std.wire.Error
+import std.wire.In
+import std.wire.Out
+import std.wire.Protocol
+import std.wire.VarKind
 
+/// DNS on std.wire: big-endian, a 16-bit length prefix, messages up to 65535 bytes.
 pub const DNS = Protocol {
     endian: .Big,
     varint: VarKind.LEB,
@@ -27,19 +29,32 @@ pub const DNS = Protocol {
 /// A UDP response over this many bytes is cut (TC set, no answers): RFC 1035 section 4.2.1.
 pub const UDP_MAX: usize = 512
 
+/// An IPv4 address record.
 pub const TYPE_A: u16 = 1
+/// A name server record (not served).
 pub const TYPE_NS: u16 = 2
+/// An IPv6 address record.
 pub const TYPE_AAAA: u16 = 28
+/// A query for every type.
 pub const TYPE_ANY: u16 = 255
+/// An incremental zone transfer (refused).
 pub const TYPE_IXFR: u16 = 251
+/// A full zone transfer (refused).
 pub const TYPE_AXFR: u16 = 252
+/// The Internet class.
 pub const CLASS_IN: u16 = 1
+/// A query for any class.
 pub const CLASS_ANY: u16 = 255
 
+/// No error.
 pub const RCODE_OK: u8 = 0
+/// The query does not decode.
 pub const RCODE_FORMERR: u8 = 1
+/// The name does not exist in the zone.
 pub const RCODE_NXDOMAIN: u8 = 3
+/// The opcode is not implemented.
 pub const RCODE_NOTIMP: u8 = 4
+/// The server will not answer: not its zone, or a zone transfer.
 pub const RCODE_REFUSED: u8 = 5
 
 /// The second header word, bit by bit: `QR opcode(4) AA TC RD RA Z(3) RCODE(4)`.  The reserved bits `z` (the AD / CD
@@ -54,11 +69,13 @@ pub const Flags = struct {
     @wire.bits(3) pub z: u8,
     @wire.bits(4) pub rcode: u8,
 
+    /// The flags of a standard query; `rd` asks for recursion.
     pub fn query(rd: bool) Flags {
-        Flags { qr: false, opcode: 0, aa: false, tc: false, rd: rd, ra: false, z: 0, rcode: 0 }
+        Flags { qr: false, opcode: 0, aa: false, tc: false, rd, ra: false, z: 0, rcode: 0 }
     }
 }
 
+/// The fixed 12-byte message header.
 pub const Header = struct {
     pub id: u16,
     pub flags: Flags,
@@ -69,6 +86,7 @@ pub const Header = struct {
     pub ar: u16,
 }
 
+/// A question: the name and the type and class asked for.
 pub const Question = struct {
     pub name: Name,
     pub qtype: u16,
@@ -90,7 +108,7 @@ fn same(a: []u8, b: []u8) bool {
     for k in 0..a.len {
         let x = *(a.get(k) ?? return false)
         let y = *(b.get(k) ?? return false)
-        if dns.name.lower(x) != dns.name.lower(y) { return false }
+        if ascii.to_lower(x) != ascii.to_lower(y) { return false }
     }
     true
 }
@@ -106,6 +124,7 @@ pub const ZoneRec = struct {
     pub dlen: usize,
 }
 
+/// The records the server is authoritative for.
 pub const Zone = struct {
     pub origin: Name,
     pub recs: List(ZoneRec),
@@ -114,18 +133,19 @@ pub const Zone = struct {
     /// any other name (RFC 1035 section 4.3.2: a server that is not authoritative and does no recursion).
     /// `None` when `origin` is not a valid name (an empty label, a label over 63 bytes, a name over 255): a zone
     /// must not fall back to the root, which would make the server answer for every name.
-    pub fn init(alloc: mem.Allocator, origin: []u8) ?Zone {
+    pub fn init(alloc: Allocator, origin: []u8) ?Zone {
         let name = Name.parse(origin) ?? return None
         Some(Zone { origin: name, recs: List(ZoneRec).init(alloc) })
     }
 
+    /// Frees the records.
     pub fn deinit(self: Zone) void {
         let Zone { origin, recs } = self
         recs.deinit()
     }
 
-    /// Add an A record; None when `name` is not a valid name.
-    pub fn add_a(self: &mut Self, name: []u8, ip: [4]u8) mem.AllocError!bool {
+    /// Adds an A record; `false` when `name` is not a valid name.
+    pub fn add_a(self: &mut Self, name: []u8, ip: [4]u8) AllocError!bool {
         let n = Name.parse(name) ?? return Ok(false)
         var d: [16]u8 = [0u8] ** 16
         for k in 0..4 { d[k] = ip[k] }
@@ -133,7 +153,8 @@ pub const Zone = struct {
         Ok(true)
     }
 
-    pub fn add_aaaa(self: &mut Self, name: []u8, ip: [16]u8) mem.AllocError!bool {
+    /// Adds an AAAA record; `false` when `name` is not a valid name.
+    pub fn add_aaaa(self: &mut Self, name: []u8, ip: [16]u8) AllocError!bool {
         let n = Name.parse(name) ?? return Ok(false)
         self.recs.push(ZoneRec { name: n, rtype: TYPE_AAAA, ttl: 300, data: ip, dlen: 16 })?
         Ok(true)
@@ -158,7 +179,7 @@ pub fn is_suffix(suffix: &Name, whole: &Name) bool {
     while k < whole.len {
         let tail = whole.wire.slice(k, whole.len) ?? return false
         if same(tail, suffix.bytes()) { return true }
-        k = k +% 1 +% whole.at(k) as usize
+        k = k + 1 + whole.at(k) as usize
     }
     false
 }
@@ -178,7 +199,7 @@ pub const Outcome = enum {
 pub fn answer(zone: &Zone, query: []u8, udp: bool, out: &mut Out) Error!Outcome {
     out.clear()
     var r = In { pos: 0 }
-    let h = read(DNS, Header, query, &mut r)?
+    let h = wire.read(DNS, Header, query, &mut r)?
     if h.flags.qr { return Ok(Outcome.Ignored) }
     var flags = Flags {
         qr: true,
@@ -193,11 +214,8 @@ pub fn answer(zone: &Zone, query: []u8, udp: bool, out: &mut Out) Error!Outcome 
     if h.flags.opcode != 0 {
         return reject(out, h.id, &mut flags, RCODE_NOTIMP)
     }
-    let q = match read(DNS, Question, query, &mut r) {
-        Ok(q) => q,
-        Err(_) => {
-            return reject(out, h.id, &mut flags, RCODE_FORMERR)
-        },
+    let Ok(q) = wire.read(DNS, Question, query, &mut r) else {
+        return reject(out, h.id, &mut flags, RCODE_FORMERR)
     }
     if h.qd != 1 {
         return reject(out, h.id, &mut flags, RCODE_FORMERR)
@@ -214,7 +232,7 @@ pub fn answer(zone: &Zone, query: []u8, udp: bool, out: &mut Out) Error!Outcome 
     var matches: u16 = 0
     for rec in zone.recs.iter() {
         if rec.name.eq(&q.name) and (q.qtype == TYPE_ANY or q.qtype == rec.rtype) {
-            matches +%= 1
+            matches += 1
         }
     }
     if matches == 0 and not zone.has_name(&q.name) { flags.rcode = RCODE_NXDOMAIN }
@@ -236,7 +254,7 @@ fn reject(out: &mut Out, id: u16, flags: &mut Flags, rcode: u8) Error!Outcome {
 }
 
 fn write_header(out: &mut Out, id: u16, flags: &Flags, qd: u16, an: u16) Error!void {
-    encode(DNS, &Header { id: id, flags: *flags, qd: qd, an: an, ns: 0, ar: 0 }, out)
+    wire.encode(DNS, &Header { id, flags: *flags, qd, an, ns: 0, ar: 0 }, out)
 }
 
 // The header, the question and (with `answers`) the matching records, names compressed.
@@ -250,7 +268,7 @@ fn write_response(
     answers: bool,
 ) Error!void {
     write_header(out, id, flags, 1, an)?
-    encode(DNS, Question, q, out)?
+    wire.encode(DNS, Question, q, out)?
     if not answers { return Ok() }
     for rec in zone.recs.iter() {
         if not (rec.name.eq(&q.name) and (q.qtype == TYPE_ANY or q.qtype == rec.rtype)) { continue }
@@ -261,13 +279,12 @@ fn write_response(
             ttl: rec.ttl,
             rdata: rec.data.slice(0, rec.dlen) ?? ""
         }
-        encode(DNS, Record, &wire_rec, out)?
+        wire.encode(DNS, Record, &wire_rec, out)?
     }
-    Ok()
 }
 
 /// Encode a query for `name` and `qtype` (a client; tests).
 pub fn write_query(out: &mut Out, id: u16, name: &Name, qtype: u16) Error!void {
     write_header(out, id, &Flags.query(true), 1, 0)?
-    encode(DNS, &Question { name: *name, qtype: qtype, qclass: CLASS_IN }, out)
+    wire.encode(DNS, &Question { name: *name, qtype, qclass: CLASS_IN }, out)
 }
