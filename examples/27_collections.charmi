@@ -1,29 +1,19 @@
-// std.collections (spec 7.5): a small connection registry in the
-// style of a server.  A `Slab` holds linear `Conn` tokens, a `Map`
-// finds a connection's slab key by its id, a `Deque` queues events, a
-// `PriorityQueue` orders timer ticks and a `List(u8)` collects a log.
-// Every container stores the allocator it was made with (`init(alloc)` /
-// `init_capacity(alloc, n)`), so no later call takes one.
-//
-// `main` creates the containers and releases them; each has an `errdefer`
-// right after it is made, so `main` may use `?`: an
-// error exit releases what exists so far, a normal exit releases each
-// container explicitly, which disarms its `errdefer`.  Containers of disposable
-// elements are released with one `deinit()`; the slab of linear `Conn`s is
-// drained -- each connection closed exactly once -- and its `Empty` marker
-// freed.  Output goes to `env.stdout()` through `fmt`.
+// std.collections in a small connection registry: a `Slab` of linear `Conn`
+// tokens, a `Map` from ids to slab keys, a `Deque` of events, a
+// `PriorityQueue` of timer ticks and a `List(u8)` log.  Each container keeps
+// the allocator it was made with; `defer var` releases the disposable ones,
+// and the slab of linear connections is drained, closing each exactly once.
 // Run it with `charmi run examples/27_collections.charmi`.
 
-import std.collections.*
+import std.collections.Deque
+import std.collections.PriorityQueue
+import std.collections.Slab
 import std.heap
 import std.io
-import std.mem
-import std.str.fmt
 
 /// A connection: linear, it must be closed exactly once.
 const Conn = linear struct {
     id: u32,
-    fn open(id: u32) Conn { Conn { id: id } }
     fn close(self: Conn) u32 {
         let Conn { id } = self
         id
@@ -34,127 +24,110 @@ const Event = struct { conn: u32, kind: u8 }
 
 fn by_kind(a: &Event, b: &Event) bool { a.kind < b.kind }
 
-fn close_conn(c: Conn) void { let _ = c.close() }
+fn close_conn(c: Conn) void { _ = c.close() }
 
-// The connections a drain closes, each exactly once (an `errdefer` cleanup).
+// Closes every connection still in the slab (the error-path cleanup).
 fn close_all(conns: Slab(Conn)) void {
-    let empty = for c in conns.drain() {
-        let (_, conn) = c
-        let _ = conn.close()
-    }
-    empty.free_empty()
+    conns.drain_each(close_conn).free_empty()
 }
 
-fn fill(a: mem.Allocator) mem.AllocError!List(u32) {
+fn fill(a: Allocator) AllocError!List(u32) {
     errdefer var xs = List(u32).init(a)
     xs.push(1)?
     xs.push(2)?
     Ok(xs)
 }
 
-fn count(counts: &mut Map(u8, u32), events: &Deque(Event)) mem.AllocError!void {
-    for e in events.iter() {
-        let n = counts.entry(e.kind, 0)?
-        *n += 1
-    }
-}
-
-// Sorting: the remaining ids with `sort_unstable`, the events by kind
-// with the stable `sort_with` (events of one kind keep their order).
-fn sorting(a: Allocator, w: dyn io.Writer, events: &mut Deque(Event)) !void {
-    let seed: [_]u32 = [3, 1]
-    defer var order = List(u32).from_slice(a, &seed)?
-    order.sort_unstable()
-    w.print("ids: {} {}\n", *(order.get(0) ?? &0), *(order.get(1) ?? &0))?
+// Sorting: ids with `sort_unstable`, events by kind with the stable
+// `sort_with` (events of one kind keep their order).
+fn sorting(a: Allocator, out: &mut io.Stdout, events: &mut Deque(Event)) !void {
+    defer var ids = List(u32).from_slice(a, &[3, 1])?
+    ids.sort_unstable()
+    out.print("ids:")?
+    for id in ids.iter() { out.print(" {}", id)? }
+    out.println("")?
     defer var evs = List(Event).init(a)
     loop {
-        let e = events.pop_front() ?? break
-        evs.push(e)?
+        evs.push(events.pop_front() ?? break)?
     }
     evs.sort_with(by_kind)?
-    w.print("events:")?
-    for e in evs.iter() { w.print(" {}/{}", e.conn, e.kind)? }
-    w.print("\n")?
+    out.print("events:")?
+    for e in evs.iter() { out.print(" {}/{}", e.conn, e.kind)? }
+    out.println("")?
 }
 
 // A tiny fixed buffer: storing a `Conn` fails and hands it back.
-fn fixed_buffer(w: dyn io.Writer) !void {
+fn fixed_buffer(out: &mut io.Stdout) !void {
     var room: [8]u8 = [0u8] ** 8
     var fb = heap.FixedBuffer.init(&mut room)
     var tiny = List(Conn).init(fb.allocator())
-    let refused = if tiny.try_push(Conn.open(9)) is Err((_, c)) { Some(c.close()) } else { None }
+    let refused = if tiny.try_push(Conn { id: 9 }) is Err((_, c)) { Some(c.close()) } else { None }
     tiny.drain_each(close_conn).free_empty()
-    if refused is Some(id) { w.print("closed {}\nrefused: conn {} came back\n", id, id)? }
-    // A plain `push(x)?` of a `u32` there propagates the error; the
-    // function's `errdefer` releases its list.
+    if refused is Some(id) { out.println("closed {}\nrefused: conn {} came back", id, id)? }
+    // A plain `push(x)?` of a `u32` propagates the error; `fill`'s
+    // `errdefer` releases its list.
     match fill(fb.allocator()) {
         Ok(words) => words.deinit(),
-        Err(mem.AllocError.OutOfMemory) => w.print("worker: OutOfMemory\n")?,
+        Err(.OutOfMemory) => out.println("worker: OutOfMemory")?,
     }
 }
 
-pub fn main(env: &Env) !void {
-    var out = env.stdout()
-    let w = dyn io.Writer(&mut out)
-    errdefer let gpa = heap.Gpa.init(heap.page())?
-    let a = gpa.allocator()
+fn run(a: Allocator, out: &mut io.Stdout) !void {
     var conns = Slab(Conn).init(a)
     errdefer close_all(conns)
-    errdefer var ids = Map(u32, Slab(Conn).Key).init(a)
-    errdefer var events = Deque(Event).init(a)
-    errdefer var timers = PriorityQueue(u64).init(a)
-    errdefer var log = List(u8).init_capacity(a, 16)?
+    defer var ids = Map(u32, Slab(Conn).Key).init(a)
+    defer var events = Deque(Event).init(a)
+    defer var timers = PriorityQueue(u64).init(a)
+    defer var log = List(u8).init_capacity(a, 16)?
 
-    var id: u32 = 1
-    while id <= 3 {
-        let k = match conns.try_insert(Conn.open(id)) {
-            Ok(k) => k,
+    for id in 1u32..4 {
+        let key = match conns.try_insert(Conn { id }) {
+            Ok(key) => key,
             Err((e, c)) => {               // the connection comes back
-                let _ = c.close()
-                return Err(e)              // an error exit: the errdefers run
+                _ = c.close()
+                return Err(e)
             },
         }
-        let _ = ids.insert(id, k)?
+        _ = ids.insert(id, key)?
         events.push_back(Event { conn: id, kind: (id % 2).truncate(u8) })?
         timers.push(100 - (id as u64) * 10)?
-        id += 1
     }
     events.push_front(Event { conn: 2, kind: 1 })?
     log.extend_from_slice("ok")?
 
-    // Count the events of each kind.
-    errdefer var counts = Map(u8, u32).init(events.alloc)
-    count(&mut counts, &events)?
-    w.print("kind 0: {}, kind 1: {}\n", *(counts.get(&0) ?? &0), *(counts.get(&1) ?? &0))?
-    counts.deinit()
-
-    // Close connection 2 early: its key comes out of the map, its token
-    // out of the slab.
-    if ids.remove(&2) is Some((_, closed_key)) {
-        if conns.remove(closed_key) is Some(c) { w.print("closed {}\n", c.close())? }
-        let stale: []u8 = if conns.get(closed_key).is_none() { "none" } else { "some" }
-        w.print("stale key: {}\n", stale)?
+    {
+        defer var counts = Map(u8, u32).init(a)
+        for e in events.iter() {
+            let n = counts.entry(e.kind, 0)?
+            *n += 1
+        }
+        out.println("kind 0: {}, kind 1: {}", *(counts.get(&0) ?? &0), *(counts.get(&1) ?? &0))?
     }
-    w.print("next timer: {}\n", *(timers.peek() ?? &0))?
 
-    sorting(a, w, &mut events)?
-    fixed_buffer(w)?
+    // Close connection 2 early: its key leaves the map, its token the slab.
+    if ids.remove(&2) is Some((_, key)) {
+        if conns.remove(key) is Some(c) { out.println("closed {}", c.close())? }
+        let stale: []u8 = if conns.get(key).is_none() { "none" } else { "some" }
+        out.println("stale key: {}", stale)?
+    }
+    out.println("next timer: {}", *(timers.peek() ?? &0))?
 
-    // Release: one `deinit()` for disposable elements, a drain for the
-    // linear connections.
-    ids.deinit()
-    events.deinit()
-    var ticks: u32 = 0
-    for _ in timers.drain() { ticks += 1 } |> _.free_empty()
-    let _ = w.print("timers fired: {}, log {} bytes\n", ticks, log.len())
-    log.deinit()
-    let empty = for c in conns.drain() {
-        let (_, conn) = c
-        let _ = w.print("closed {}\n", conn.close())
+    sorting(a, out, &mut events)?
+    fixed_buffer(out)?
+
+    out.println("timers pending: {}, log {} bytes", timers.len(), log.len())?
+    let empty = for (_, conn) in conns.drain() {
+        _ = out.println("closed {}", conn.close())      // a drain cannot stop at `?`
     }
     empty.free_empty()
-    let done: []u8 = match gpa.deinit() { Ok(_) => "live allocations: 0\n", Err(_) => "leaked\n" }
-    let _ = env.stdout().print(done)
+}
+
+pub fn main(env: &Env) !void {
+    var out = env.stdout()
+    errdefer var gpa = heap.Gpa.init(heap.page())?   // the leak check below consumes it
+    run(gpa.allocator(), &mut out)?
+    let leaked = gpa.deinit().is_err()
+    out.println("live allocations: {}", if leaked { "some" } else { "0" })?
 }
 
 // expect-output:
@@ -167,7 +140,7 @@ pub fn main(env: &Env) !void {
 // closed 9
 // refused: conn 9 came back
 // worker: OutOfMemory
-// timers fired: 3, log 2 bytes
+// timers pending: 3, log 2 bytes
 // closed 1
 // closed 3
 // live allocations: 0

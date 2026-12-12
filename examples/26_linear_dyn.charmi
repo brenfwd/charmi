@@ -1,18 +1,13 @@
-// `linear dyn I` (spec 3.5): boxes of different job types erased
-// to one interface and kept in an array -- one holds a linear `Ticket`,
-// one is zero-sized, one uses the interface's default consuming method --
-// each consumed exactly once by a `for` loop; and a boxed in-memory writer
-// erased to `linear dyn io.WriteCloser`, written through `write_all`, lent
-// to spec 3.5's `log_all` as a `dyn io.Writer` view, then closed.  Every box
-// is freed by the consuming call, through the allocator it came from: the
-// Gpa reports no live allocations at the end.  Output goes to
-// `env.stdout()` through `fmt`.
+// `linear dyn I`: boxes of different job types erased to one interface and
+// each consumed exactly once by a `for` loop (one job holds a linear ticket,
+// one is zero-sized, one uses a default consuming method), and a boxed writer
+// erased to `linear dyn io.WriteCloser`, lent as a `dyn io.Writer` view, then
+// closed on every path.  Each consuming call frees its box.
 // Run it with `charmi run examples/26_linear_dyn.charmi`.
 
 import std.heap
 import std.io
 import std.mem
-import std.str.fmt
 
 const Job = interface {
     fn name(self: &Self) []u8
@@ -51,18 +46,18 @@ const Count = struct {
     fn run_twice(self: Count) u32 { self.n + self.n }
 }
 
-fn jobs(a: mem.Allocator) ?[3]linear dyn Job {
+fn jobs(a: Allocator) ?[3]linear dyn Job {
     let r = mem.Box(Redeem).try_init(a, Redeem { t: Ticket { id: 40 } }) else |failed| {
         let (_, job) = failed
-        let _ = job.run()
+        _ = job.run()      // nothing to report: the caller sees `None`
         return None
     }
     let p = mem.Box(Ping).init(a, Ping {}) else |_| {
-        let _ = r.unbox().run()
+        _ = r.unbox().run()
         return None
     }
     let c = mem.Box(Count).init(a, Count { n: 5 }) else |_| {
-        let _ = r.unbox().run()
+        _ = r.unbox().run()
         p.deinit()
         return None
     }
@@ -74,7 +69,7 @@ const Memo = linear struct {
     buf: [32]u8,
     len: usize,
 
-    fn write(self: &mut Memo, b: []u8) io.IoError!usize {
+    fn write(self: &mut Memo, b: []u8) IoError!usize {
         var n: usize = 0
         for c in b {
             let k = self.len
@@ -85,8 +80,8 @@ const Memo = linear struct {
         }
         Ok(n)
     }
-    fn flush(self: &mut Memo) io.IoError!void {}
-    fn close(self: Memo) io.IoError!void {
+    fn flush(self: &mut Memo) IoError!void {}
+    fn close(self: Memo) IoError!void {
         let Memo { buf: _, len: _ } = self
     }
     fn text(self: &Memo) []u8 { self.buf.slice(0, self.len) ?? "" }
@@ -99,13 +94,13 @@ const Notes = interface {
     fn text(self: &Self) []u8
 }
 
-// Spec 3.5's `log_all`: works with any writer through a view.
-fn log_all(w: dyn io.Writer, lines: [][]u8) io.IoError!void {
+// Works with any writer through a view.
+fn log_all(w: dyn io.Writer, lines: [][]u8) IoError!void {
     for l in lines { w.write_all(l)? }
     w.flush()
 }
 
-fn memo(a: mem.Allocator, o: dyn io.Writer) io.IoError!void {
+fn memo(a: Allocator, o: &mut io.Stdout) IoError!void {
     let b = match mem.Box(Memo).try_init(a, Memo { buf: [0u8] ** 32, len: 0 }) {
         Ok(b) => b,
         Err((_, m)) => return m.close(),
@@ -116,7 +111,7 @@ fn memo(a: mem.Allocator, o: dyn io.Writer) io.IoError!void {
         Ok(_) => log_all(dyn io.Writer(&mut out), &lines),
         Err(e) => Err(e),
     }
-    let shown = o.print("closed after: {}\n", out.text())
+    let shown = o.println("closed after: {}", out.text())
     out.close()?      // consumed on every path, error or not
     wrote?
     shown
@@ -124,27 +119,21 @@ fn memo(a: mem.Allocator, o: dyn io.Writer) io.IoError!void {
 
 pub fn main(env: &Env) !void {
     var out = env.stdout()
-    let w = dyn io.Writer(&mut out)
-    var gpa = heap.Gpa.init(heap.page())?
-    match jobs(gpa.allocator()) {
-        Some(all) => {
-            var k: u32 = 0
-            for j in all {
-                let n = j.name()   // borrows `j`: used up before `j` is consumed
-                let _ = w.print("{}: ", n)
-                let r = if k == 1 { j.run() } else { j.run_twice() }
-                let _ = w.print("{}\n", r)
-                k += 1
-            }
-        },
-        None => { let _ = w.print("out of memory\n") },
+    errdefer var gpa = heap.Gpa.init(heap.page())?   // the leak check below consumes it
+    let all = jobs(gpa.allocator()) ?? return Err(AllocError.OutOfMemory)
+    for (i, job) in all.enumerate() {
+        // A by-value loop must take every job, so it cannot leave with `?`:
+        // a write error is dropped here.
+        _ = out.print("{}: ", job.name())       // borrows `job` before it is consumed
+        let result = if i == 1 { job.run() } else { job.run_twice() }
+        _ = out.println("{}", result)
     }
-    if memo(gpa.allocator(), w) is Err(_) { let _ = w.print("io error\n") }
+    memo(gpa.allocator(), &mut out)?
     let live = match gpa.deinit() {
         Ok(_) => 0,
         Err(heap.GpaError.Leaked(l)) => l.allocations,
     }
-    env.stdout().println("live allocations: {}", live)
+    out.println("live allocations: {}", live)?
 }
 
 // expect-output:

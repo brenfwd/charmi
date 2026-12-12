@@ -1,112 +1,90 @@
-// std.heap and std.mem (spec 5.4): a general-purpose allocator
-// over the page allocator, boxes of a free value (`new`, with `?` in a
-// worker), a box of a box freed with one `deinit()`, a linear ticket (`try_init`, unboxed and redeemed), an arena
-// reused for per-iteration scratch with `reset`, a FixedBuffer over a stack
-// array filled until a refused `try_init` hands the ticket back, bytes
-// copied into a mutable slice with `std.mem.copy`, and a Gpa that reports
-// no live allocations at the end.  Allocation failure is always a value.
-// Output goes to `env.stdout()` through `fmt`.
+// Allocators and boxes: a `Gpa` over the page allocator, `Box` values freed
+// by `defer`, a linear value boxed with `try_init` (handed back on failure),
+// an `Arena` reset between rounds of scratch work, a `FixedBuffer` over a
+// stack array, and a `Gpa` that reports no live allocations at the end.
+// Allocation failure is always a value.
 // Run it with `charmi run examples/25_heap.charmi`.
 
 import std.heap
 import std.io
 import std.mem
-import std.str.fmt
 
 const Ticket = linear struct {
     id: u32,
-    fn new(id: u32) Ticket { Ticket { id: id } }
     fn redeem(self: Ticket) u32 {
         let Ticket { id } = self
         id
     }
 }
 
-// `?` carries `OutOfMemory` to the caller; the box is released first.
-fn boxed_sum(a: mem.Allocator) mem.AllocError!u32 {
-    let b = mem.Box(u32).init(a, 7)?
-    let v = *b.get()
-    b.deinit()
-    Ok(v + 1)
+// `?` carries `OutOfMemory` to the caller; `defer` frees the box either way.
+fn boxed_sum(a: Allocator) AllocError!u32 {
+    defer let b = mem.Box(u32).init(a, 7)?
+    Ok(*b.get() + 1)
 }
 
-// A box of a box: one `deinit()` frees both blocks (a disposable value).
-fn nested(a: mem.Allocator) mem.AllocError!u32 {
+// A box of a box: one release frees both blocks.
+fn nested(a: Allocator) AllocError!u32 {
     let inner = mem.Box(u32).init(a, 3)?
-    let outer = mem.Box(mem.Box(u32)).init(a, inner)?
-    let v = *outer.get().get()
-    outer.deinit()
-    Ok(v)
+    defer let outer = mem.Box(mem.Box(u32)).init(a, inner)?
+    Ok(*outer.get().get())
 }
 
-fn ticket(a: mem.Allocator) u32 {
-    match mem.Box(Ticket).try_init(a, Ticket.new(41)) {
+// `try_init` hands a linear value back when its box cannot be allocated.
+fn boxed_ticket(a: Allocator, t: Ticket) u32 {
+    match mem.Box(Ticket).try_init(a, t) {
         Ok(b) => b.unbox().redeem(),
-        Err((_, t)) => t.redeem(),      // handed back: still ours to redeem
+        Err((_, t)) => t.redeem(),     // handed back: still ours to redeem
     }
 }
 
-// Scratch memory for one iteration: everything comes back at `reset`.
-fn scratch(ar: &heap.Arena, n: usize) mem.AllocError!usize {
-    let a = ar.allocator()
-    for i in 0..n {
-        let _ = a.alloc(u64, 8)?
+// Scratch memory for one round: everything comes back at `reset`.
+fn scratch(arena: &mut heap.Arena, n: usize) AllocError!usize {
+    let a = arena.allocator()
+    for _ in 0..n {
+        _ = a.alloc(u64, 8)?
     }
-    Ok(ar.used())
+    let used = arena.used()
+    arena.reset()
+    Ok(used)
+}
+
+// Fills a 64-byte buffer, then a box no longer fits.
+fn fixed_buffer(out: &mut io.Stdout) IoError!void {
+    var buf: [64]u8 = [0u8] ** 64
+    let fa = heap.FixedBuffer.init(&mut buf).allocator()
+    while fa.alloc(u8, 1) is Ok(_) {}      // raw bytes need no release
+    match mem.Box(Ticket).try_init(fa, Ticket { id: 5 }) {
+        Ok(b) => out.println("boxed ticket {}", b.unbox().redeem()),
+        Err((_, t)) => out.println("fixed buffer full: ticket {} came back", t.redeem()),
+    }
 }
 
 pub fn main(env: &Env) !void {
-    var stdout = env.stdout()
-    let w = dyn io.Writer(&mut stdout)
-    var gpa = heap.Gpa.init(heap.page())?  // on failure `main` prints `error: OutOfMemory` and exits 1
-    match boxed_sum(gpa.allocator()) {
-        Ok(v) => { let _ = w.print("boxed: {}\n", v) },
-        Err(_) => { let _ = w.print("boxed: OutOfMemory\n") },
-    }
-    match nested(gpa.allocator()) {
-        Ok(v) => { let _ = w.print("nested: {}\n", v) },
-        Err(_) => { let _ = w.print("nested: OutOfMemory\n") },
-    }
-    let _ = w.print("ticket: {}\n", ticket(gpa.allocator()))
+    var out = env.stdout()
+    errdefer var gpa = heap.Gpa.init(heap.page())?   // the leak check below consumes it
+    let a = gpa.allocator()
+    out.println("boxed: {}", boxed_sum(a)?)?
+    out.println("nested: {}", nested(a)?)?
+    out.println("ticket: {}", boxed_ticket(a, Ticket { id: 41 }))?
 
-    if heap.Arena.init(gpa.allocator()) is Ok(ar) {
-        var arena = ar
-        var round: usize = 1
-        while round <= 3 {
-            let used = match scratch(&arena, round * 10) { Ok(u) => u, Err(_) => 0 }
-            let _ = w.print("round {}: {} bytes\n", round, used)
-            arena.reset()
-            round += 1
+    {
+        defer var arena = heap.Arena.init(a)?
+        for round in 1usize..4 {
+            out.println("round {}: {} bytes", round, scratch(&mut arena, round * 10)?)?
         }
-        arena.deinit()
     }
+    fixed_buffer(&mut out)?
 
-    var buf: [64]u8 = [0u8] ** 64
-    let fb = heap.FixedBuffer.init(&mut buf)
-    let fa = fb.allocator()
-    var cells: u32 = 0
-    loop {                                 // fill it: raw cells need no release
-        match fa.alloc(u8, 1) { Ok(_) => { cells += 1 }, Err(_) => break }
-        if cells >= 1000 { break }
-    }
-    let back = match mem.Box(Ticket).try_init(fa, Ticket.new(5)) {
-        Ok(b) => b.unbox().redeem() + 100,
-        Err((_, t)) => t.redeem(),
-    }
-    let _ = w.print("fixed buffer full: ticket {} came back\n", back)
-
-    var out: [8]u8 = [b'.'] ** 8
-    if mem.copy(&mut out, "heap") is Ok(_) {
-        let _ = w.print("copied: ")
-        let _ = w.write_all(&out)
-        let _ = w.print("\n")
-    }
+    var copied: [8]u8 = [b'.'] ** 8
+    mem.copy(&mut copied, "heap")?
+    out.println("copied: {}", copied[..])?
 
     let live = match gpa.deinit() {
         Ok(_) => 0,
         Err(heap.GpaError.Leaked(l)) => l.allocations,
     }
-    let _ = w.print("live allocations: {}\n", live)
+    out.println("live allocations: {}", live)?
 }
 
 // expect-output:
