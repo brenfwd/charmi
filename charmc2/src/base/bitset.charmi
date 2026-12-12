@@ -1,0 +1,288 @@
+// base.bitset: a dense set of small numbers, the dataflow solver's workhorse.
+//
+// Exports, each imported by name (`import base.bitset.BitSet`): `BitSet`, `BitIter`.
+//
+// One bit per element of a fixed universe `0..universe`, 64 to a word.  The set operations work a
+// word at a time and say whether they changed the receiver, which is what a fixed-point loop asks.
+
+import std.math
+import std.testing.expect
+
+const WORD_BITS: usize = 64
+
+/// A set of numbers below a fixed `universe`, one bit each.
+///
+/// The in-place operations (`union_with`, `intersect_with`, `subtract`, `assign`) return true when
+/// they changed the receiver.  Two sets of one solver have one universe; when they differ, only the
+/// numbers below both take part, and a number at or past a set's universe is never in it.
+pub const BitSet = linear struct {
+    words: List(u64),
+    universe: usize,
+
+    /// The empty set over `0..universe`.
+    pub fn init(alloc: Allocator, universe: usize) AllocError!BitSet {
+        let count = universe / WORD_BITS + (if universe % WORD_BITS == 0 { 0 } else { 1 })
+        var words = List(u64).init_capacity(alloc, count)?
+        errdefer words.deinit()
+        for _ in 0..count { words.push(0)? }
+        Ok(BitSet { words, universe })
+    }
+
+    /// Frees the words.
+    pub fn deinit(self: BitSet) void {
+        let BitSet { words, universe: _ } = self
+        words.deinit()
+    }
+
+    /// A second set with the same universe and members.
+    pub fn clone(self: &BitSet, alloc: Allocator) AllocError!BitSet {
+        var copy = BitSet.init(alloc, self.universe)?
+        _ = copy.assign(self)
+        Ok(copy)
+    }
+
+    /// The size of the universe: every member is below it.
+    pub fn universe(self: &BitSet) usize { self.universe }
+
+    /// The number of members.
+    pub fn len(self: &BitSet) usize {
+        var total: usize = 0
+        for word in &self.words { total += math.count_ones(u64, word) as usize }
+        total
+    }
+
+    /// True when no number is a member.
+    pub fn is_empty(self: &BitSet) bool {
+        for word in &self.words { if word != 0 { return false } }
+        true
+    }
+
+    /// True when `n` is a member.
+    pub fn contains(self: &BitSet, n: usize) bool {
+        if n >= self.universe { return false }
+        let word = self.words.get(n / WORD_BITS) ?? return false
+        *word & bit(n) != 0
+    }
+
+    /// Adds `n`; true when it was not a member.  A number outside the universe is not added.
+    pub fn insert(self: &mut BitSet, n: usize) bool {
+        if n >= self.universe { return false }
+        let word = self.words.get_mut(n / WORD_BITS) ?? return false
+        let before = *word
+        *word = before | bit(n)
+        *word != before
+    }
+
+    /// Takes `n` out; true when it was a member.
+    pub fn remove(self: &mut BitSet, n: usize) bool {
+        let word = self.words.get_mut(n / WORD_BITS) ?? return false
+        let before = *word
+        *word = before & ~bit(n)
+        *word != before
+    }
+
+    /// Takes every member out.
+    pub fn clear(self: &mut BitSet) void {
+        for word in &mut self.words { *word = 0 }
+    }
+
+    /// Makes every number of the universe a member.
+    pub fn fill(self: &mut BitSet) void {
+        let tail = self.tail_mask()
+        let count = self.words.len()
+        for (i, word) in self.words.iter_mut().enumerate() {
+            *word = if i + 1 == count { tail } else { u64.MAX }
+        }
+    }
+
+    /// Adds the members of `other`; true when the receiver grew.
+    pub fn union_with(self: &mut BitSet, other: &BitSet) bool {
+        self.combine(other, fn (mine, theirs) { mine | theirs })
+    }
+
+    /// Keeps only the members that `other` has too; true when the receiver shrank.  The numbers
+    /// past `other`'s universe go.
+    pub fn intersect_with(self: &mut BitSet, other: &BitSet) bool {
+        let changed = self.combine(other, fn (mine, theirs) { mine & theirs })
+        self.drop_from(other.words.len()) or changed
+    }
+
+    /// Takes out the members of `other` (set difference); true when the receiver shrank.
+    pub fn subtract(self: &mut BitSet, other: &BitSet) bool {
+        self.combine(other, fn (mine, theirs) { mine & ~theirs })
+    }
+
+    /// Makes the receiver's members those of `other`; true when that changed it.
+    pub fn assign(self: &mut BitSet, other: &BitSet) bool {
+        let changed = self.combine(other, fn (_, theirs) { theirs })
+        self.drop_from(other.words.len()) or changed
+    }
+
+    /// True when both sets have the same members.
+    pub fn eql(self: &BitSet, other: &BitSet) bool {
+        let longer = if self.words.len() > other.words.len() {
+            self.words.len()
+        } else {
+            other.words.len()
+        }
+        for i in 0..longer {
+            if *(self.words.get(i) ?? &0) != *(other.words.get(i) ?? &0) { return false }
+        }
+        true
+    }
+
+    /// The members in increasing order: `for n in set.iter() { .. }`.
+    pub fn iter(self: &BitSet) BitIter { BitIter { words: self.words.as_slice(), at: 0, rest: 0 } }
+
+    // Replaces each word that both sets have by `op(mine, theirs)`, less the bits past the
+    // receiver's universe; true when a word changed.
+    fn combine(self: &mut BitSet, other: &BitSet, comptime Op: fn(u64, u64) u64, op: Op) bool {
+        let tail = self.tail_mask()
+        let count = self.words.len()
+        var changed = false
+        for (i, word) in self.words.iter_mut().enumerate() {
+            let theirs = other.words.get(i) ?? break
+            let before = *word
+            *word = op(before, *theirs) & (if i + 1 == count { tail } else { u64.MAX })
+            if *word != before { changed = true }
+        }
+        changed
+    }
+
+    // Clears the words from `first` on; true when one had a member.
+    fn drop_from(self: &mut BitSet, first: usize) bool {
+        var changed = false
+        for (i, word) in self.words.iter_mut().enumerate() {
+            if i >= first and *word != 0 {
+                *word = 0
+                changed = true
+            }
+        }
+        changed
+    }
+
+    // The bits of the last word that lie inside the universe.
+    fn tail_mask(self: &BitSet) u64 {
+        let used = self.universe % WORD_BITS
+        if used == 0 { u64.MAX } else { bit(used) - 1 }
+    }
+}
+
+/// The iterator of `BitSet.iter()`; it borrows the set.
+pub const BitIter = struct {
+    words: []u64,
+    // The index of the word after the one `rest` came from.
+    at: usize,
+    // The members of the current word not yet given.
+    rest: u64,
+
+    /// The next member, `None` after the largest.
+    pub fn next(self: &mut BitIter) ?usize {
+        while self.rest == 0 {
+            self.rest = *(self.words.get(self.at)?)
+            self.at += 1
+        }
+        let lowest = math.trailing_zeros(u64, self.rest) as usize
+        self.rest &= self.rest - 1
+        Some((self.at - 1) * WORD_BITS + lowest)
+    }
+}
+
+// The bit of `n` in its word.
+fn bit(n: usize) u64 { 1u64 << (n % WORD_BITS) }
+
+// The set over `0..universe` with `members`.
+fn set_of(alloc: Allocator, universe: usize, members: []usize) AllocError!BitSet {
+    var set = BitSet.init(alloc, universe)?
+    for n in members { _ = set.insert(n) }
+    Ok(set)
+}
+
+// True when iterating `set` gives exactly `members`, in that order.
+fn yields(set: &BitSet, members: []usize) bool {
+    var given: usize = 0
+    for n in set.iter() {
+        if *(members.get(given) ?? return false) != n { return false }
+        given += 1
+    }
+    given == members.len
+}
+
+test "insert, contains, remove and the universe's edge" (alloc: Allocator) {
+    defer var set = BitSet.init(alloc, 130)?
+    expect set.is_empty() and set.len() == 0 and set.universe() == 130
+    expect set.insert(0) and set.insert(63) and set.insert(64) and set.insert(129)
+    expect not set.insert(64)
+    expect not set.insert(130) and not set.insert(5000)
+    expect set.contains(0) and set.contains(63) and set.contains(64) and set.contains(129)
+    expect not set.contains(1) and not set.contains(130) and not set.contains(5000)
+    expect set.len() == 4
+    expect set.remove(63) and not set.remove(63) and not set.remove(5000)
+    expect set.len() == 3
+    set.clear()
+    expect set.is_empty()
+}
+
+test "iteration is in increasing order" (alloc: Allocator) {
+    defer let set = set_of(alloc, 200, &[199, 3, 64, 0, 127, 128, 65])?
+    expect yields(&set, &[0, 3, 64, 65, 127, 128, 199])
+    defer let empty = BitSet.init(alloc, 200)?
+    expect yields(&empty, &[])
+    defer let nothing = BitSet.init(alloc, 0)?
+    expect yields(&nothing, &[]) and nothing.is_empty()
+}
+
+test "fill stays inside the universe" (alloc: Allocator) {
+    defer var set = BitSet.init(alloc, 70)?
+    set.fill()
+    expect set.len() == 70
+    expect set.contains(69) and not set.contains(70)
+    defer var whole = BitSet.init(alloc, 128)?
+    whole.fill()
+    expect whole.len() == 128
+}
+
+test "union says whether the receiver grew" (alloc: Allocator) {
+    defer var set = set_of(alloc, 100, &[1, 70])?
+    defer let more = set_of(alloc, 100, &[1, 2, 99])?
+    expect set.union_with(&more)
+    expect yields(&set, &[1, 2, 70, 99])
+    expect not set.union_with(&more)
+    defer let empty = BitSet.init(alloc, 100)?
+    expect not set.union_with(&empty)
+}
+
+test "intersection and difference" (alloc: Allocator) {
+    defer var set = set_of(alloc, 100, &[1, 2, 70, 99])?
+    defer let other = set_of(alloc, 100, &[2, 3, 99])?
+    expect set.intersect_with(&other)
+    expect yields(&set, &[2, 99])
+    expect not set.intersect_with(&other)
+    defer var rest = set_of(alloc, 100, &[1, 2, 70, 99])?
+    expect rest.subtract(&other)
+    expect yields(&rest, &[1, 70])
+    expect not rest.subtract(&other)
+}
+
+test "assign, clone and eql" (alloc: Allocator) {
+    defer var set = set_of(alloc, 100, &[5, 80])?
+    defer let other = set_of(alloc, 100, &[6])?
+    expect not set.eql(&other)
+    expect set.assign(&other)
+    expect set.eql(&other) and not set.assign(&other)
+    defer let copy = set.clone(alloc)?
+    expect copy.eql(&set) and yields(&copy, &[6])
+}
+
+test "sets of different universes: only the numbers below both take part" (alloc: Allocator) {
+    defer var small = set_of(alloc, 10, &[1, 9])?
+    defer var large = set_of(alloc, 300, &[1, 9, 10, 299])?
+    expect not small.union_with(&large)
+    expect yields(&small, &[1, 9])
+    expect not small.eql(&large)
+    expect large.intersect_with(&small)
+    expect yields(&large, &[1, 9])
+    expect large.eql(&small)
+    expect large.insert(200) and large.assign(&small)
+    expect yields(&large, &[1, 9])
+}

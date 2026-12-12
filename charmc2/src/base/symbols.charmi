@@ -1,0 +1,287 @@
+// base.symbols: the session's table of interned byte strings.
+//
+// Exports, each imported by name (`import base.symbols.Symbols`): `Symbols`.
+//
+// An `AppendTable` of byte slices whose bytes live in a bump store over page blocks.  Neither a
+// slice nor its bytes ever move, so `text` hands out a slice without a lock or a copy.  std's
+// `Interner` and `heap.Arena` hold an allocator view, which keeps a type from being shared between
+// workers; hence the small store here.
+
+import base.stop.Stop
+import base.sym.KW_FN
+import base.sym.STD
+import base.sym.Sym
+import base.sym.WELL_KNOWN
+import base.table.AppendTable
+import std.bench
+import std.hash.SipHash13
+import std.heap
+import std.mem
+import std.str
+import std.sync.Atomic
+import std.sync.Mutex
+import std.testing
+import std.thread
+
+// A chunk begins with two words: the address of the chunk before it (0: none) and its own size.
+const CHUNK_PREVIOUS: usize = 0
+const CHUNK_SIZE: usize = 1
+const CHUNK_HEADER_BYTES: usize = 16
+// A text longer than a chunk gets a chunk of its own.
+const CHUNK_BYTES: usize = 64 * 1024
+
+// Where the bytes of the symbols are kept: a chain of chunks, filled front to back.
+const ByteStore = struct {
+    // Address of the chunk being filled, 0 before the first.
+    chunk: usize,
+    // Bytes of it in use, header included.
+    used: usize,
+    // Its size.
+    size: usize,
+    // Bytes mapped in all chunks.
+    held: usize,
+
+    fn empty() ByteStore { ByteStore { chunk: 0, used: 0, size: 0, held: 0 } }
+
+    // Copies `bytes` into the store; the address of the copy.
+    fn keep(self: &mut ByteStore, bytes: []u8) Stop!usize {
+        if self.chunk == 0 or bytes.len > self.size - self.used { self.map_chunk(bytes.len)? }
+        let at = self.chunk + self.used
+        // SAFETY: the chunk has `bytes.len` free bytes from `at` on, and nothing else names them
+        // yet.
+        let copy = unsafe { mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, at), bytes.len) }
+        // `copy` is exactly as long as `bytes`, so this cannot be `TooShort`.
+        _ = mem.copy(u8, copy, bytes)
+        self.used += bytes.len
+        Ok(at)
+    }
+
+    // Starts a chunk with room for `need` bytes.
+    fn map_chunk(self: &mut ByteStore, need: usize) Stop!void {
+        let wanted = need.checked_add(CHUNK_HEADER_BYTES) ?? return Err(.OutOfMemory)
+        let size = if wanted > CHUNK_BYTES { wanted } else { CHUNK_BYTES }
+        let block = heap.page().alloc(u8, size)?
+        // SAFETY: a page block is aligned for a `usize` and larger than the two header words.
+        unsafe {
+            let header = @bit_cast(*mut usize, block)
+            *header.add(CHUNK_PREVIOUS) = self.chunk
+            *header.add(CHUNK_SIZE) = size
+        }
+        // SAFETY: a pointer and a `usize` have the same representation.
+        self.chunk = unsafe { @bit_cast(usize, block) }
+        self.used = CHUNK_HEADER_BYTES
+        self.size = size
+        self.held += size
+    }
+
+    // Unmaps every chunk.
+    fn unmap(self: ByteStore) void {
+        var chunk = self.chunk
+        while chunk != 0 {
+            // SAFETY: `map_chunk` wrote the header and allocated the chunk with the size it
+            // records; nothing reads the chunk again.
+            unsafe {
+                let header = @bit_cast(*mut usize, chunk)
+                let previous = *header.add(CHUNK_PREVIOUS)
+                heap.page().free(u8, @bit_cast(*mut u8, chunk), *header.add(CHUNK_SIZE))
+                chunk = previous
+            }
+        }
+    }
+}
+
+/// The session's symbols: every name the compiler handles, each stored once.
+///
+/// Safe to share between workers (`&Symbols`); `intern` of a text that is already there and `text`
+/// take no lock.  Append-only: a symbol stays valid, and its text stays where it is, for the
+/// table's life. The well-known symbols (`base.sym`) are there from the start, with the ids of
+/// their constants; the ids of all others depend on the order of arrival, which differs from run to
+/// run.
+pub const Symbols = linear struct {
+    table: AppendTable([]u8, Sym),
+    store: Mutex(ByteStore),
+
+    /// The table with the well-known symbols in it.
+    pub fn init() Stop!Symbols {
+        let symbols = Symbols {
+            table: AppendTable([]u8, Sym).init()?,
+            store: Mutex(ByteStore).init(ByteStore.empty())
+        }
+        errdefer symbols.deinit()
+        for text in WELL_KNOWN { _ = symbols.intern(text)? }
+        Ok(symbols)
+    }
+
+    /// Unmaps the table and every text; the borrow of the table says that no text is still in use.
+    pub fn deinit(self: Symbols) void {
+        let Symbols { table, store } = self
+        table.deinit()
+        store.into_inner().unmap()
+    }
+
+    /// The symbol of `bytes`, which are copied when they are new; the caller's slice is not kept.
+    pub fn intern(self: &Symbols, bytes: []u8) Stop!Sym {
+        self.table.intern_with(
+            hash_of(bytes),
+            fn |bytes| (have) { *have == bytes },
+            fn |self, bytes| () Stop![]u8 { self.keep(bytes) },
+        )
+    }
+
+    /// The bytes of `sym`.  A symbol of another table is a fatal invariant (the process ends).
+    pub fn text(self: &Symbols, sym: Sym) []u8 { *self.table.get(sym) }
+
+    /// The number of symbols, the well-known ones included.
+    pub fn len(self: &Symbols) usize { self.table.len() }
+
+    /// The bytes of memory mapped for the table and the texts, for the session's budget.
+    pub fn bytes(self: &Symbols) usize {
+        var store = self.store.lock()
+        defer store.unlock()
+        self.table.bytes() + store.get().held
+    }
+
+    // A copy of `bytes` that lives as long as the table.
+    fn keep(self: &Symbols, bytes: []u8) Stop![]u8 {
+        var store = self.store.lock()
+        defer store.unlock()
+        let at = store.get_mut().keep(bytes)?
+        // SAFETY: `keep` copied `bytes.len` bytes to `at`; they are never written again and stay
+        // mapped until `deinit`.
+        Ok(unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, at), bytes.len) })
+    }
+}
+
+// The table's hash of a text.  Unkeyed: the table is not exposed to chosen input across a trust
+// boundary.
+fn hash_of(bytes: []u8) u64 {
+    var hasher = SipHash13.init(0, 0)
+    hasher.update(bytes)
+    hasher.finish()
+}
+
+test "the well-known symbols are there from the start, with the ids of their constants" {
+    defer let symbols = Symbols.init()?
+    testing.expect_eq(WELL_KNOWN.len, symbols.len())?
+    for (i, text) in WELL_KNOWN.enumerate() {
+        let sym = symbols.intern(text)?
+        expect sym.raw() as usize == i
+        expect symbols.text(sym) == text
+    }
+    expect symbols.intern("fn")? == KW_FN
+    expect symbols.text(STD) == "std"
+    testing.expect_eq(WELL_KNOWN.len, symbols.len())?
+}
+
+test "one symbol per text; the text is a copy" {
+    defer let symbols = Symbols.init()?
+    var buffer = [b'a', b'b', b'c']
+    let abc = symbols.intern(&buffer)?
+    buffer[0] = b'x'
+    expect symbols.text(abc) == "abc"
+    expect symbols.intern("abc")? == abc
+    let xbc = symbols.intern(&buffer)?
+    expect xbc != abc
+    expect symbols.text(xbc) == "xbc"
+    expect symbols.len() == WELL_KNOWN.len + 2
+}
+
+test "the empty text, a text with a zero byte, and a text longer than a chunk" (alloc: Allocator) {
+    defer let symbols = Symbols.init()?
+    let empty = symbols.intern("")?
+    expect symbols.text(empty).len == 0
+    expect symbols.intern("")? == empty
+    let zero = symbols.intern("a\0b")?
+    expect symbols.text(zero) == "a\0b"
+    expect symbols.intern("a")? != zero
+    defer var long = List(u8).init(alloc)
+    for i in 0usize..(CHUNK_BYTES + 100) { long.push((i % 251).truncate(u8))? }
+    let before = symbols.bytes()
+    let big = symbols.intern(&long)?
+    expect symbols.text(big) == long.as_slice()
+    expect symbols.bytes() >= before + CHUNK_BYTES
+    expect symbols.intern("after")? != big
+    expect symbols.text(big) == long.as_slice()
+}
+
+// The `n`-th test name, written into `digits`.
+fn name_of(digits: &mut [20]u8, n: u32) []u8 { str.fmt_u64(digits, (n as u64) * 1000003) }
+
+test "texts across many chunks stay where they are" {
+    defer let symbols = Symbols.init()?
+    var digits = [0u8] ** 20
+    let first = symbols.intern(name_of(&mut digits, 0))?
+    let home = symbols.text(first).ptr
+    for n in 1u32..20000 { _ = symbols.intern(name_of(&mut digits, n))? }
+    expect symbols.len() == WELL_KNOWN.len + 20000
+    expect symbols.text(first).ptr == home
+    for n in 0u32..20000 {
+        let name = name_of(&mut digits, n)
+        let sym = symbols.intern(name)?
+        expect sym.raw() as usize == WELL_KNOWN.len + (n as usize)
+        expect symbols.text(sym) == name
+    }
+}
+
+const WORKERS: u32 = 8
+const SHARED_NAMES: u32 = 4000
+// Each worker walks the names with its own stride (coprime with their number) from its own start.
+const STRIDES: [8]u32 = [1, 3, 7, 9, 11, 13, 17, 19]
+
+// One worker of the concurrent test: interns every shared name and counts the texts that read back
+// wrong.
+fn intern_names(symbols: &Symbols, worker: u32, wrong: &Atomic(u32)) void {
+    let stride = STRIDES.get(worker as usize) ?? &1
+    var digits = [0u8] ** 20
+    for step in 0u32..SHARED_NAMES {
+        let name = name_of(&mut digits, (step * *stride + worker * 499) % SHARED_NAMES)
+        let sym = symbols.intern(name) else |_| {
+            _ = wrong.fetch_add(1, .Relaxed)
+            continue
+        }
+        if symbols.text(sym) != name { _ = wrong.fetch_add(1, .Relaxed) }
+    }
+}
+
+test "many workers interning overlapping names: one symbol per name, every text reads back" (
+    alloc: Allocator,
+) {
+    defer let symbols = Symbols.init()?
+    defer let wrong = Atomic(u32).init(0)
+    thread.scope(alloc, fn |&symbols, &wrong| (g) {
+        for worker in 0u32..WORKERS {
+            g.spawn(fn |&symbols, &wrong, worker| () { intern_names(&symbols, worker, &wrong) })
+        }
+    })
+    expect wrong.load(.Relaxed) == 0
+    testing.expect_eq(WELL_KNOWN.len + (SHARED_NAMES as usize), symbols.len())?
+    var digits = [0u8] ** 20
+    for n in 0u32..SHARED_NAMES {
+        let name = name_of(&mut digits, n)
+        let sym = symbols.intern(name)?
+        expect symbols.text(sym) == name
+    }
+    testing.expect_eq(WELL_KNOWN.len + (SHARED_NAMES as usize), symbols.len())?
+}
+
+const BENCH_NAMES: u32 = 100000
+
+bench "intern 100,000 new names" {
+    var digits = [0u8] ** 20
+    measure {
+        defer let symbols = Symbols.init()?
+        for n in 0u32..BENCH_NAMES { _ = bench.keep(symbols.intern(name_of(&mut digits, n))?) }
+    }
+}
+
+bench "intern 100,000 names that are there, and read each back" {
+    var digits = [0u8] ** 20
+    defer let symbols = Symbols.init()?
+    for n in 0u32..BENCH_NAMES { _ = symbols.intern(name_of(&mut digits, n))? }
+    measure {
+        for n in 0u32..BENCH_NAMES {
+            let sym = symbols.intern(name_of(&mut digits, n))?
+            _ = bench.keep(symbols.text(sym).len)
+        }
+    }
+}
