@@ -40,5 +40,5 @@ docs/spec/03-type-system.md, 3.4 Type equality and coercion
 - `## Fix` holds one `charmi` block that `charmi check` accepts with no diagnostic.
 - `## Spec` names a file under docs/spec/ and the section.
 
-tests/unit/test_explain.py checks every file: the heading against the registry, and both examples with charmc, so
+tests/charmc/test_explain.py checks every file: the heading against the registry, and both examples with charmc, so
 the explanations cannot rot.  Lines stay under 100 columns; this README is not embedded.

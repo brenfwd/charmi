@@ -22,7 +22,7 @@ nothing changes (Cargo's union), written to `PackageInfo.features_on` / `feature
 call's file (module -> root -> package, as `@embed_file` does) and folds to a `bool` literal or reports K0002.
 buildstore.build_key adds the canonical selection (features.canonical: sorted, deduplicated) and the two flags.
 
-`charmi watch` is tools/watch.charmi, dispatched from cli.run before the compiler's commands.  It
+`charmi watch` is charmc/src/tools/watch.charmi, dispatched from cli.run before the compiler's commands.  It
 spawns this executable again (sys.exe_path_into) with CMD and its arguments, and polls the root (the manifest's
 directory made absolute, so a removed package is a failed `stat`): watch.fingerprint walks it with sys.list_dir and
 sys.stat_ids (lstat) and folds path, inode, size and mtime into an order-independent sum (`ignored` names the
