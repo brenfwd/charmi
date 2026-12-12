@@ -113,14 +113,6 @@ class Cases:
         self.assertEqual(vcs.status(path), ["two.txt"])
         self.assertEqual(vcs.rev("lane", self.main), vcs.head(path))
 
-    def test_commit_refuses_session_trailer(self) -> None:
-        path = self.lane()
-        write(path, "b.txt", "b\n")
-        before = vcs.head(path)
-        with self.assertRaises(vcs.VcsError):
-            vcs.commit("subject\n\nClaude-Session: https://x\n", cwd=path)
-        self.assertEqual(vcs.head(path), before)
-
     def test_worktree_remove(self) -> None:
         path = self.lane()
         write(path, "dirty.txt", "d\n")

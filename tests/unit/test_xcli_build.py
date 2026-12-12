@@ -265,7 +265,7 @@ class MixedTargetsTests(unittest.TestCase):
         self.assertEqual(build.split_test_targets(["std.db.sqlite"]), {"std": ["std.db.sqlite"]})
 
     def test_a_corpus_filter_does_not_narrow_a_named_module(self):
-        # charmi-units-2c's GATE_TESTS: `units_convert` matches a corpus test AND a test of test_distinct; the module
+        # `units_convert` matches a corpus test AND a test of test_distinct; the module
         # must still run whole (it ran 1 of its 29 tests while the filter went to unittest too)
         corpus = ("run/units_convert.charmi", "run/units_scale_generic.charmi")
         ids = ["tests.lsp.test_distinct.DistinctTest.test_units_convert_hover",
@@ -277,8 +277,8 @@ class MixedTargetsTests(unittest.TestCase):
         self.assertEqual(groups, {"unittest": ["tests.lsp.test_distinct"],
                                   "corpus": ["-k", "units_convert", "-k", "units_scale_generic"]})
 
-    def test_a_lanes_gate_tests_split_per_runner(self):
-        # charmi-method-macros-b's GATE_TESTS: the corpus has iface_method_macro and method_macro tests, so both
+    def test_mixed_test_targets_split_per_runner(self):
+        # the corpus has iface_method_macro and method_macro tests, so both
         # patterns are corpus filters, not unittest name filters that select nothing (unittest's "NO TESTS RAN")
         corpus = ("run/iface_method_macro.charmi", "reject/method_macro_arity.charmi", "run/pipe_chain.charmi",
                   "test/doc_examples.charmi")

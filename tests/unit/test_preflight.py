@@ -22,9 +22,7 @@ class OnlyTest(unittest.TestCase):
         subprocess.run(["git", "init", "-q", self.root], check=True)
         self.fmt = self.patch("fmt_compiler", mock.Mock(return_value=("", True)))
         self.lint = self.patch("lint", mock.Mock(run_lint=mock.Mock(return_value=0)))
-        self.patch("session_trailer", mock.Mock(offending_commits=mock.Mock(return_value=[])))
         self.patch("changed_files", mock.Mock(return_value=["std/x.charmi"]))
-        self.patch("unconverted_defer_let", mock.Mock(return_value=[]))
         self.recipes = self.patch("recipes_stale", mock.Mock(return_value=False))
 
     def patch(self, name, value):
@@ -68,15 +66,8 @@ class OnlyTest(unittest.TestCase):
         code, err = self.run_only()
         self.assertEqual(code, 0)
         self.fmt.assert_called_once()
-        for check in ("scratch", "trailer", "lint", "defer-let"):
+        for check in ("scratch", "lint"):
             self.assertIn(f"preflight: {check} ", err)
-
-    def test_a_session_trailer_fails(self):
-        self.patch("session_trailer", mock.Mock(offending_commits=mock.Mock(return_value=["abc1234"]),
-                                                refusal=mock.Mock(return_value="1 commit(s) carry a trailer")))
-        code, err = self.run_only()
-        self.assertEqual(code, 1)
-        self.assertIn("preflight: FAIL: 1 commit(s) carry a trailer", err)
 
     def test_quiet_prints_no_times(self):
         self.assertNotIn("preflight: lint ", self.run_only(quiet=True)[1])

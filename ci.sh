@@ -115,7 +115,7 @@ export PATH
 # --affected [BASE], --no-preflight, --cache-smoke) are taken from any
 # position; every other argument passes through, in order, to tests/run_tests.py
 # (or, under --bootstrap, to bootstrap/verify.sh).
-quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; smoke=""; only=""
+quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; only=""
 no_preflight=""; cache_smoke=""; sample_seed=""; cache_rotate=""; no_variants=""
 n=$#
 while [ "$n" -gt 0 ]; do
@@ -134,7 +134,6 @@ while [ "$n" -gt 0 ]; do
         --sample) sample_seed=$(git rev-parse 'HEAD^{tree}') ;;
         --sample=*) sample_seed=${a#--sample=} ;;
         --affected=*) affected=1; affected_base=${a#--affected=} ;;
-        --smoke) smoke=1; quick=1 ;;
         --only=*) only=$(echo "${a#--only=}" | tr ',' ' ') ;;
         --affected)
             affected=1
@@ -170,11 +169,7 @@ done
 # about a third as much; SEED defaults to HEAD's tree hash, so a RED reproduces with the same tree or
 # `--sample=SEED` (printed below).  Unsampled runs (a plain ./ci.sh) cover every case and variant: what the
 # sample skipped is found there.
-# `--smoke`: the quick tier plus fmt --check, charmc's dump and tools
-# goldens, the VS Code tests and the branch's own tests (GATE_TESTS="tests.unit.test_x
-# NAME std.x ...": `./x test` targets, split per runner); with
-# --affected, each only when the change can affect it.  `--only=STAGE,...`
-# (a bisect) runs just those stages.
+# `--only=STAGE,...` (a bisect) runs just those stages.
 affected_stages=""
 if [ -n "$only" ]; then
     affected=1
@@ -183,7 +178,7 @@ if [ -n "$only" ]; then
     echo "ci.sh: ONLY the stages $only"
 elif [ -n "$affected" ]; then
     if [ -n "$charmc_only" ]; then
-        echo "ci.sh: --affected goes with the full, quick or smoke tier or --bootstrap, not --charmc-only" >&2
+        echo "ci.sh: --affected goes with the full or quick tier or --bootstrap, not --charmc-only" >&2
         exit 2
     fi
     if [ -z "$affected_base" ]; then
@@ -221,8 +216,8 @@ want() {
 # (bootstrap/verify.sh: stage 1 is the wasm route's HEAD charmc,
 # built from the wasm seed's cached stage 1; stages 2 and 3 built
 # by charmc, which must be byte-identical, binaries and IR), then the corpus
-# (tests/run, tests/reject, tests/test) under the stage-2 charmc, whose
-# failures must be exactly tests/known_failures.txt.  A tier of
+# (tests/run, tests/reject, tests/test) under the stage-2 charmc, which
+# must pass every case.  A tier of
 # its own: it runs nothing else.  Every stage of bootstrap.sh is memory-capped
 # and has a timeout; the corpus run uses the job server like the full tier.
 # `--bootstrap --charmc-full` (the nightly's second half) adds the -O0
@@ -328,19 +323,12 @@ fi
 charmc_stages=""
 if [ -n "$charmc_only" ]; then
     charmc_stages=1
-elif [ -n "$smoke" ]; then
-    :  # its own `charmc goldens` stage
 elif [ -n "$quick" ]; then
     [ "${CHARMI_CI_CHARMC:-}" = "1" ] && charmc_stages=1
 else
     [ "${CHARMI_CI_CHARMC:-}" = "0" ] || charmc_stages=1
 fi
-if [ -n "$smoke" ]; then
-    echo "ci.sh: SMOKE TIER (--smoke): the quick tier, fmt --check, charmc's goldens, vscode and GATE_TESTS" \
-        "; run the full tier before landing a change it can affect"
-    CHARMI_QUICK=1
-    export CHARMI_QUICK
-elif [ -n "$quick" ]; then
+if [ -n "$quick" ]; then
     echo "ci.sh: QUICK TIER (--quick): corpus at -O0, tests/unit without the corpus-wide and performance tests," \
         "std at -O0; run the full ./ci.sh before every commit"
     CHARMI_QUICK=1
@@ -491,14 +479,6 @@ fmt_check() {
     fi
     # shellcheck disable=SC2086
     "$CHARMC" fmt --check $FMT_TREES
-}
-
-# lane_tests: GATE_TESTS with `./x test`'s splitter (tools/xcli/build.py split_test_targets): charmc in-file test
-# files, std modules, unittest modules and corpus names (tests/run_tests.py -k NAME) each with their runner, against
-# this run's $CHARMC; a target that selects no test fails the stage.
-lane_tests() {
-    # shellcheck disable=SC2086
-    ./x test $GATE_TESTS
 }
 
 stages=""
@@ -652,18 +632,6 @@ elif [ -n "$quick" ]; then
     maybe_start pkg "pkg -O0" "$CHARMC" test pkg/web
     # Only whether the pinned LLVM is there (a skip passes).
     maybe_start llvm "llvm --check" sh tools/ci_llvm.sh --quick
-    if [ -n "$smoke" ]; then
-        # The checks CI runs failed on most: stale generated files.
-        maybe_start fmt "fmt --check" fmt_check
-        maybe_start charmc "charmc goldens" sh -c 'uv run python tests/charmc/golden.py && uv run python tests/charmc/tooling.py'
-        if command -v bun >/dev/null 2>&1; then
-            maybe_start vscode "vscode" env XDG_CACHE_HOME="$caller_xdg_cache" \
-                sh -c '[ -n "$XDG_CACHE_HOME" ] || unset XDG_CACHE_HOME; uv run python editors/vscode/scripts/bundle_server.py --from-seed && cd editors/vscode && bun install --frozen-lockfile && bun run test'
-        fi
-        if [ -n "${GATE_TESTS:-}" ]; then
-            start lane_tests "the lane's tests (GATE_TESTS)" lane_tests
-        fi
-    fi
 else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
@@ -808,7 +776,7 @@ if [ -n "$charmc_stages" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.s
         echo "ci.sh: WARN: the charmc stages ended ${over} s after the corpus stage (over budget)"
     fi
 fi
-if [ -n "$quick" ] && [ -z "$smoke" ]; then
+if [ -n "$quick" ]; then
     echo "ci.sh: that was the QUICK tier; the full ./ci.sh (variants, corpus-wide and performance tests, examples," \
         "tooling) runs before every commit"
 fi

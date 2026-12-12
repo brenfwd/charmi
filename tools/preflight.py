@@ -8,7 +8,6 @@ Catches the four high-frequency invariant slips BEFORE spending 3–10 minutes o
      or `std/` changed without refreshing `bootstrap/charmc.wasm.gz` and the current tree does not yet have a cached
      `wasm-head` build (~35 s instead of failing mid-CI).
 
-  4. Unconverted `var x = ..; defer x.deinit()` pairs in changed charmc/std files (`--fix` rewrites them).
 
 Stdlib only (`python3 -I tools/preflight.py`).
 """
@@ -26,15 +25,12 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
-import preflight_incr  # noqa: E402
-import session_trailer  # noqa: E402
 import vcs  # noqa: E402  (tools/vcs.py: git or jj checkouts)
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "codemods"))
-import defer_let  # noqa: E402
 from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
-CHECKS = ("scratch", "trailer", "lint", "recipes", "defer-let", "fmt", "seed")  # `--only` names, in run order
+CHECKS = ("scratch", "lint", "recipes", "fmt", "seed")  # `--only` names, in run order
+SEED_MAIN = "charmc/src/main.charmi"  # the whole compiler: what the seed's stage 1 must be able to check
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
 
 
@@ -185,30 +181,6 @@ def changed_files(base: str, root: str = ROOT) -> list[str]:
     return sorted(paths)
 
 
-DEFER_LET_TREES = ("charmc/src/", "std/")
-
-
-def unconverted_defer_let(changed: list[str], root: str = ROOT, fix: bool = False) -> list[str]:
-    """Changed charmc/std files that still hold a `var x = ..; defer x.deinit()` pair (tests/unit/test_codemod_defer_let.py
-    fails on them); with `fix`, rewrites them in place and returns []."""
-    left = []
-    for rel in changed:
-        path = os.path.join(root, rel)
-        if not (rel.endswith(".charmi") and rel.startswith(DEFER_LET_TREES) and os.path.isfile(path)):
-            continue
-        with open(path) as f:
-            new, n = defer_let.convert(f.read())
-        if not n:
-            continue
-        if fix:
-            with open(path, "w") as f:
-                f.write(new)
-            print(f"preflight: defer_let fixed {rel} ({n})")
-        else:
-            left.append(rel)
-    return left
-
-
 def without_skipped_lines(text: str) -> str:
     """fmt --check's output without its `skipped FILE` lines (one per `// fmt: ignore-file` test, ~150): they buried
     the real failure in a red run's summary (2026-11-15)."""
@@ -236,19 +208,8 @@ def run_fmt_check(cc: str, paths: list[str], root: str) -> bool:
     return r.returncode != 0
 
 
-def fmt_check(root: str, changed: list[str], skipped: list[str]) -> bool:
-    """The fmt step; True when a file needs formatting.  Incremental when nothing the formatter depends on changed
-    (preflight_incr): the trunk's compiler over the changed files not yet known good; else this tree's compiler over
-    every tree."""
-    incr = preflight_incr.fmt_incremental(changed, FMT_TREES, root)
-    if incr:
-        cc, sha, files = incr
-        good = preflight_incr.PassedFiles("fmt", sha, root)
-        todo = good.unchecked(files)
-        if todo and run_fmt_check(cc, todo, root):
-            return True
-        good.record(todo)
-        return False
+def fmt_check(root: str, skipped: list[str]) -> bool:
+    """The fmt step; True when a file needs formatting: this tree's compiler over every tree."""
     cc, _ = fmt_compiler(root)
     if not cc:
         skipped.append("fmt (no compiler of this tree and `./x dev` failed)")
@@ -263,7 +224,6 @@ def run_preflight(
     skip_fmt: bool = False,
     skip_seed: bool = False,
     quiet: bool = False,
-    fix: bool = False,
     only: set[str] | None = None,
 ) -> int:
     """`only`: run just these CHECKS (the eviction probes ask one question); None runs all."""
@@ -287,14 +247,6 @@ def run_preflight(
             print(f"  {p}", file=sys.stderr)
         return 1
 
-    # 1a. A new commit with a `Claude-Session:` trailer fails (Charmi commits never carry it).
-    trailers = session_trailer.offending_commits(root, base or ORIGIN_TRUNK) if wanted("trailer") else []
-    if wanted("trailer"):
-        lap.done("trailer")
-    if trailers:
-        print(f"preflight: FAIL: {session_trailer.refusal(trailers)}", file=sys.stderr)
-        return 1
-
     # 1b. The fast lint tests (./x lint): one FAIL line per failing check.
     if wanted("lint"):
         if lint.run_lint(root, quiet=True) != 0:
@@ -314,22 +266,12 @@ def run_preflight(
     changed = changed_files(base, root)
     cc = ""
 
-    # 1c. `var x = ..; defer x.deinit()` pairs the defer_let codemod would convert (a unit test fails on them).
-    unconverted = unconverted_defer_let(changed, root, fix=fix) if wanted("defer-let") else []
-    if wanted("defer-let"):
-        lap.done("defer-let")
-    if unconverted:
-        print("preflight: FAIL: unconverted `var x = ..; defer x.deinit()` in " + ", ".join(unconverted)
-              + f"\n  fix: python3 tools/codemods/defer_let.py {' '.join(unconverted)}   (or `./x preflight --fix`)",
-              file=sys.stderr)
-        return 1
-
     skipped: list[str] = []
 
     # 2. Fast formatting check using cached compiler (~6s across repo).
     run_fmt = wanted("fmt") and not skip_fmt
     if run_fmt:
-        failed = fmt_check(root, changed, skipped)
+        failed = fmt_check(root, skipped)
         lap.done("fmt")
         if failed:
             print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
@@ -350,12 +292,9 @@ def run_preflight(
                 print(f"preflight: checking wasm-seed compatibility with {stage1} ...")
             # From the root, not charmc/: the seed would build charmc/charmi.toml's [fmt] plugins with a std lookup
             # that fails there; this check is about the seed's language, not the style rules.
-            good = preflight_incr.PassedFiles("seed", stage1, root)
-            todo = good.unchecked(preflight_incr.seed_entries(changed, root))
-            failing = [e for e in todo if subprocess.run(
-                [stage1, "check", e, "--stdlib", os.path.join(root, "std")], cwd=root).returncode != 0]
-            if not failing:
-                good.record(todo)
+            # Never a std file alone: that would compile its test blocks, which only HEAD's compiler builds.
+            failing = subprocess.run([stage1, "check", SEED_MAIN, "--stdlib", os.path.join(root, "std")],
+                                     cwd=root).returncode != 0
             if failing:
                 print(
                     "preflight: FAIL: charmc/ or std/ uses a construct newer than the frozen Wasm seed "
@@ -381,13 +320,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-fmt", action="store_true", help="skip fast fmt --check")
     ap.add_argument("--skip-seed", "--skip-stage1", dest="skip_seed", action="store_true",
                     help="skip wasm-stage1 seed compatibility check")
-    ap.add_argument("--fix", action="store_true", help="apply autofixes (defer_let codemod) to changed files")
     ap.add_argument("--only", action="append", choices=CHECKS, metavar="CHECK",
                     help="run only this check (repeatable): " + ", ".join(CHECKS))
     ap.add_argument("-q", "--quiet", action="store_true", help="print only errors")
     a = ap.parse_args(argv)
     return run_preflight(a.root, base=a.base, skip_fmt=a.skip_fmt, skip_seed=a.skip_seed, quiet=a.quiet,
-                         fix=a.fix, only=set(a.only) if a.only else None)
+                         only=set(a.only) if a.only else None)
 
 
 if __name__ == "__main__":

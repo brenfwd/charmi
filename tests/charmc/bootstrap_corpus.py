@@ -1,8 +1,6 @@
 """The corpus under a bootstrap stage's charmc (ci.sh
 --bootstrap): tests/run, tests/reject and tests/test through
-`tests/run_tests.py --compiler CHARMC`, which counts the cases of
-tests/known_failures.txt as known failures and fails on any other
-failure, and on a listed case that passes.
+`tests/run_tests.py --compiler CHARMC`, which fails on any failure.
 
     uv run python tests/charmc/bootstrap_corpus.py CHARMC
 """

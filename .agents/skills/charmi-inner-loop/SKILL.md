@@ -38,8 +38,7 @@ pub fn main(env: &Env) !void {
 EOF
 ```
 
-Machine load: every checkout shares one job budget (`tests/slots.py`); `CHARMC_JOB_SLOTS=N` and `CHARMI_CI_JOBS=N`
-lower it (docs/tooling.md "Machine-wide job budget").  `./x test` uses wide timeout margins
+Machine load: `CHARMI_CI_JOBS=N` lowers the job count (docs/tooling.md "Job budget").  `./x test` uses wide timeout margins
 (`CHARMI_TIMEOUT_SCALE=3` unless set).
 
 ## Editing
@@ -62,7 +61,7 @@ lower it (docs/tooling.md "Machine-wide job budget").  `./x test` uses wide time
   `rename` follows references across the package and refuses when the language server's answer is partial or the
   name is macro-generated; `replace_lines(p, a, b, text)` splices a range; `fix(p, line, "title")` applies a quick
   fix; `sh(cmd)` sees the files on disk, not the staged text.
-- **A larger rewrite of a block:** your harness's edit tool.  **Many files:** a script in `tools/codemods/`.
+- **A larger rewrite of a block:** your harness's edit tool.  **Many files:** a `charmi code fix` rule or a script.
 - Never `sed -i` or an unchecked inline `python` replace on a repository file: a miss is silent.
 
 ## What the Claude Code hooks refuse

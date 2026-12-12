@@ -39,7 +39,7 @@ INTERNAL = (
     ("a decision number", re.compile(r"\bD-[0-9]{3,4}\b")),
     ("a decision name", re.compile(r"\bdecisions? [a-z0-9]+(?:-[a-z0-9]+)+\b")),
     ("a planning document", re.compile(r"\bdocs/(?:checklists|decisions)\b")),
-    ("the old trunk", re.compile(r"\borigin/master\b|\bmaster-ci\b")),  # trunk-ok: the names this check forbids
+    ("the old trunk", re.compile(r"\borigin/master\b|\bmaster-ci\b")),  # the names this check forbids
     ("a planning round", re.compile(r"\b[Pp]hase [0-9]+(?:\.[0-9]+)?[a-z]{0,2}\b|\b[Ss]lices? [0-9]+[a-z]\b"
                                     r"|\b(?:wave|sprint) ?[0-9]+\b|\bw2[0-9]\b")),
     ("a task name", re.compile(r"\blanes? [a-z0-9]+(?:-[a-z0-9]+)+\b")),

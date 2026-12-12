@@ -26,10 +26,6 @@ FAIL = "FAIL"
 TEST_BUG = "TEST BUG"
 # A case that is not run (counted apart, never as a pass).
 SKIP = "SKIP"
-# A case tests/known_failures.txt lists that fails under charmc (D-1374):
-# counted apart, never as a pass; one that passes fails until it is removed.
-XFAIL = "XFAIL"
-KNOWN_FAILURES = os.path.join(TESTS_DIR, "known_failures.txt")
 # The default compiler: HEAD's charmc from the bootstrap chain.
 
 # Error codes reported only after code generation (`charmc check` stops

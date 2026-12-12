@@ -1,4 +1,4 @@
-"""The ported codemods, tools/fix/rules.charmi: every rule declares an example, and the harness
+"""The `charmi code fix` rules, tools/fix/rules.charmi: every rule declares an example, and the harness
 (tests/charmc/fix_harness.py) checks each one: the rewrite, idempotence, comments kept, `before` and `after` type-check.
 
     uv run python -m unittest tests.charmc.test_fix_port   (CHARMC=path overrides the binary)

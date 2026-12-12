@@ -23,7 +23,6 @@ class Options:
         self.run_timeout = DEFAULT_RUN_TIMEOUT
         self.verbose = False
         self.lint_only = False
-        self.known: dict[str, str] = {}  # tests/known_failures.txt under charmc (D-1374)
         # Extra `build` flags per build of a run test (``--variants``).
         self.variants: list[list[str]] = [[]]
         # ``--also-variants``: flag sets each run/test case is also built

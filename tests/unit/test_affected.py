@@ -29,7 +29,7 @@ class MapTests(unittest.TestCase):
         with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
             text = f.read()
         started = set(re.findall(r"^\s*(?:start|maybe_start) ([a-z_]+) \"", text, re.MULTILINE))
-        started -= set(affected.EXTRA_STAGES)  # charmc's build; the charmc-only tier's unit tests; GATE_TESTS
+        started -= set(affected.EXTRA_STAGES)  # charmc's build; the charmc-only tier's unit tests
         for q in ("corpus", "std", "llvm"):  # the quick tier's names are the full tier's
             self.assertIn(q, started)
         self.assertEqual(started, set(affected.CI_STAGES))
@@ -120,7 +120,7 @@ class MapTests(unittest.TestCase):
 
     def test_bootstrap_full_only_by_its_inputs(self) -> None:
         self.assertNotIn("bootstrap_full", self.stages("charmc/src/sema/expr.charmi", "std/fs.charmi"))
-        self.assertIn("bootstrap_full", self.stages("tests/known_failures.txt"))
+        self.assertIn("bootstrap_full", self.stages("tests/charmc/bootstrap_corpus.py"))
 
     def test_first_match_wins(self) -> None:
         # the specific tests/unit rules come before the general ones
@@ -155,7 +155,6 @@ class MapTests(unittest.TestCase):
         self.assertEqual(self.loop("--affected=abc123", "--bootstrap"), "a=1 base=abc123 rest=")
         self.assertEqual(self.loop("--affected", "not-a-commit-xyz"), "a=1 base= rest=not-a-commit-xyz")
         self.assertEqual(self.loop("-k", "x"), "a= base= rest=-k x")
-        self.assertEqual(self.loop("--smoke", "--affected"), "a=1 base= rest=")
         self.assertEqual(self.loop("--sample=abc", "-k", "x"), "a= base= rest=-k x")
 
     def test_cli_paths(self) -> None:

@@ -85,7 +85,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("std/*",), EVERY_CI, "the standard library (not the bootstrap: charmc/ and the seed decide it)"),
     (("pkg/*",), ("pkg", "corpus", "examples", "fmt", "lsp"), "a first-party package: its tests, its users"),
     # The charmc stage's own scripts and goldens (tools/ci_charmc.sh; build.py is above).
-    (("tests/charmc/bootstrap_corpus.py", "tests/known_failures.txt"), ("bootstrap_full",), "the stage-2 corpus"),
+    (("tests/charmc/bootstrap_corpus.py",), ("bootstrap_full",), "the stage-2 corpus"),
     (("tests/charmc/*",), ("charmc",), "the charmc stage's goldens and tools tests"),
     # The Minecraft server's protocol tests (tools/ci_static.sh runs them --static too).
     (("tests/minecraft/*",), ("game_server", "game_server_load", "static"), "examples/minecraft's tests"),
@@ -132,7 +132,7 @@ def needs_cache_full(paths: list[str]) -> list[str]:
     return [p for p in paths if irhash.matches(p, CACHE_FULL_ONLY)]
 
 
-EXTRA_STAGES = ("charmc_build", "charmc_unit", "lane_tests")
+EXTRA_STAGES = ("charmc_build", "charmc_unit")
 STAGE_LINE = re.compile(r'^\s*(?:start|maybe_start) ([a-z_]+) "([^"]+)"', re.MULTILINE)
 
 

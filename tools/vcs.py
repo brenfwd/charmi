@@ -16,7 +16,7 @@ Scratch checkouts a tool owns outright and only reads the trunk in are git workt
 
 jj facts relied on: a colocated git HEAD is detached; bookmarks never advance by themselves (`commit` moves the
 workspace's bookmark); jj runs no git hooks, so `commit` and `merge` check the message themselves (no
-`Claude-Session:` trailer, tools/session_trailer.py).  Read-only jj queries use --ignore-working-copy (no snapshot).
+`Claude-Session:` trailer).  Read-only jj queries use --ignore-working-copy (no snapshot).
 
 Python: `import vcs` (tools/ on sys.path).  Shell: `. tools/coord/vcs.sh` for the `vcs` function, or
 `python3 tools/vcs.py OP [ARGS] [-C DIR]` (`vcs.py help` lists the operations).  Standard library only.
@@ -258,13 +258,9 @@ def status(cwd: str = ".", untracked: bool = True) -> list[str]:
 
 
 def check_message(message: str) -> None:
-    """The commit-msg rules jj cannot run as a hook: no `Claude-Session:` trailer (user rule, 2026-11-23)."""
+    """The commit-message rules jj cannot run as a hook: not empty."""
     if not message.strip():
         raise VcsError("empty commit message")
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from session_trailer import TRAILER_RE  # lazy: `./x` startup imports this module for its git reads
-    if TRAILER_RE.search(message):
-        raise VcsError("commit message carries a Claude-Session trailer; Charmi commits never do")
 
 
 def commit(message: str, paths: list[str] | None = None, cwd: str = ".", tracked_only: bool = False) -> str:

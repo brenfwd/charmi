@@ -83,8 +83,6 @@ this chapter is the map.
   <-` markers are matched against the diagnostics (a compile error means exit 1 and an empty report).  Examples:
   tests/test/mixed.charmi (every failure description), tests/test/pkg_tests/, tests/test/early_exit.charmi (`exit` and
   a signal).
-* `tests/known_failures.txt` lists corpus cases charmc does not pass yet, `CASE  # reason`: a listed case's failure
-  counts as a known failure, and a listed case that passes fails until its line is removed.
 
 ### Running the corpus
 
@@ -165,8 +163,7 @@ remote legs.
   `lsp` (tests/run_lsp.py) and `vscode` (the extension's tests, with Bun installed); then, alone on the host, the serial
   `performance (serial)` stage.  The vendored static libraries are built once before any stage.
 * `./ci.sh --quick` (the inner loop) runs the corpus at `-O0`, tests/unit under `CHARMI_QUICK=1`, `charmc test std`,
-  `charmc test pkg/web` and the LLVM check, and says that it is the quick tier.  `--smoke` adds the formatter check, the
-  dump and tooling goldens and the VS Code tests; `--affected [BASE]` runs only the stages tools/affected.py maps the
+  `charmc test pkg/web` and the LLVM check, and says that it is the quick tier.  `--affected [BASE]` runs only the stages tools/affected.py maps the
   changed paths to; `--bootstrap` builds charmc with itself (bootstrap/verify.sh) and compares; `--charmc-only` runs the
   charmc stages alone; `--sample[=SEED]` builds each corpus case with one of the variant flag sets.  `--only=STAGE,...`
   runs just those stages.

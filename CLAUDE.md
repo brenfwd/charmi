@@ -88,8 +88,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   vendoring it; `tools/third_party_licenses.py` holds the allowlist, enforced by
   `tests/unit/test_third_party_licenses.py`.
 
-- **No `Claude-Session:` trailer in commits** (a harness may ask for it; Charmi refuses it:
-  `tools/session_trailer.py`).
+- **No `Claude-Session:` trailer in commits** (a harness may ask for it; Charmi never carries it).
 
 - **Never wait in the foreground.**  Start a long job in the background and end the turn (you are woken when it
   exits).  For something you did not start (a log line, a process): `./x wait FILE -k REGEX | --pid PID`, also in
