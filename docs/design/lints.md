@@ -7,11 +7,12 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
 
 - **Style is enforced by lints, never by documents alone.**  Rules are reported by `charmc fmt`, `charmc check`
   (`X0102`, `X0101` for a forbid) and the language server, with the same findings.
-- **Built-in rules** are grouped as in clippy: `correctness`, `style` and `complexity` are on by default in every package
+- **Built-in rules** are grouped as in clippy: `correctness`, `style` and `complexity` are on by default in every
+  package
   (a directory with a `charmi.toml`), each a warning; `pedantic` and `restriction` are opt-in (`[fmt] groups = [..]`).
   A group name works where a rule name does in `[lints]`; a rule's own setting wins.  Code outside a package is not
   linted, so a probe is never noisy.
-- **Every rule ships a fix** (`charmc fmt --fix`, the editor's quick fix) unless the fix needs a person's decision (a
+- **Every rule ships a fix** (`charmi code fix`, the editor's quick fix) unless the fix needs a person's decision (a
   name, a doc comment, a split, an owner); then `help` says what to write.  `too-long-fn` and `cognitive-complexity`
   have none: a split is the author's design, and any mechanical one (an extracted block with its captures as
   parameters) would be the unreadable helper the rule is against.  A rule matches only shapes whose fix keeps
@@ -22,7 +23,8 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
 - **fmt plugins** are Charmi modules holding `pub const rules = [Rule { ... }]` of `std.syntax.Rule`: a matcher
   (`.Call("std.heap.page")`, `.Method("unwrap")`, `.Literal(.Null)`, `.Import(..)`, `.Fn(NAME)`), narrowing fields and
   an action: `.Lint` (a warning), `.Forbid` (an error: `fmt` and `fmt --check` exit 1) or `.Rewrite` (a template: `$0`
-  the match, `$1`..`$9` arguments, `$args`, `$recv`).  charmc reads `rules` as constant data; a field that is computed is
+  the match, `$1`..`$9` arguments, `$args`, `$recv`).  charmc reads `rules` as constant data; a field that is computed
+  is
   an error naming it.  A rule may add `where: fn(...)`; only plugins using it are built (cached by the build cache) and
   run as a child process over a versioned `std.syntax` tree.
 - Plugin matching is one syntactic, import-aware walk: `heap.page()` under `import std.heap` matches `std.heap.page`.

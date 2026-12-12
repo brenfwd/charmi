@@ -10,15 +10,17 @@ only libSystem on macOS.  There is no dynamic linking: no `-l` of a system share
   executable gets address-space randomization without a program interpreter.  `--no-pie` produces the older fixed
   address static executable; macOS executables are always PIE.  RELRO is applied before `.init_array` runs.
 - **The libc is LLVM-libc**, built from one pinned llvm-project commit and cached by commit and recipe.  A small
-  patch series adds what upstream lacks for std (`posix_spawn` family pieces, `getaddrinfo`, `stat` detection from
-  the kernel headers, `clock_nanosleep`).  Patches follow LLVM-libc's own standards-first goal; one that upstream
+  patch series (`third_party/patches/llvm-libc/`) adds what upstream lacks for std (the `posix_spawn` family,
+  `getaddrinfo`, `stat` detection from the kernel headers, `erf`).  Patches follow LLVM-libc's own standards-first goal;
+  one that upstream
   makes unnecessary is dropped at the next bump.
 - **std calls C and POSIX interfaces first.**  A Linux-only extension is used only where it buys correctness or
   atomicity, and only inside `std/sys/linux.charmi`.  So no `syscall` from std's ordinary calls, no glibc-only `_np`
   functions, and a portable parking lot built from `pthread` mutexes and condition variables stands in for futexes.
-- **System libraries are refused.**  `@link("dl")`, `dlopen` and `dlsym` are error `F0202` on every target.  So is
-  `@link` of a library outside libc and the vendored ones (`zlib`, `sqlite3`, aws-lc, ...).  Vendored C libraries
-  are built from source against LLVM-libc and linked as archives.
+- **System libraries are refused.**  `@link("dl")` is error `F0202` (a static executable has no dynamic loader), and
+  `@link` of a library that is not libc or a vendored one (`zlib`, `sqlite3`, aws-lc, ...) fails at the link
+  (`F0201`, "unable to find library").  The old `[build] system_libs` key is an error.  Vendored C libraries are
+  built from source against LLVM-libc and linked as archives.
 - **Facts come from the target's headers, not from std.**  Struct layouts (`struct stat`, `pthread_mutex_t`),
   `errno` values and similar are probed by compiling a tiny C file for the target, never linking or running it, so
   cross targets work.  If the headers are missing the error is `F0103`, with the fixes named.
@@ -63,7 +65,8 @@ returns, so there pthread owns the allocation and std only asks for a size.
 
 - **Dynamic by default, static as an option.**  Two link modes let a program work on one machine and fail on
   another.  The dynamic Linux link, its cross fallback and the `system_libs` build option were removed.
-- **musl as the libc.**  Works, but is a second C ecosystem to patch and track beside the LLVM one the toolchain already uses.
+- **musl as the libc.**  Works, but is a second C ecosystem to patch and track beside the LLVM one the toolchain already
+  uses.
 - **glibc static.**  Is not designed for it: NSS and `dlopen` need the loader at run time.
 - **A custom in-process loader, or a `dlopen` that returns NULL.**  The first is the cost above.  The second
   turns a compile-time error into a run-time surprise.  The only use of a NULL-returning stub is link compatibility

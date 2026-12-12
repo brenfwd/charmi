@@ -1,6 +1,18 @@
 # C interoperability
 
-Charmi talks to C directly from source through `@c_import(...)`, evaluated at compile time by charmc's statically linked libclang and cached by header content hash. Library metadata lives once in a checked-in TOML sidecar next to `third_party/deps.toml` (or `[c]` in `charmi.toml`), never repeated at call sites. Packages with C sources declare them under `[c]` in `charmi.toml`, compiled in-process by charmc's embedded clang against LLVM-libc and linked statically through embedded lld. No offline bindgen step, no external C compiler, no dynamic libraries, no musl or glibc.
+> **Status: proposal.** Nothing in this document is implemented.
+
+What exists today is `extern "c"` declarations, `@repr(c)` types, `@link`, `@export`, the vendored C libraries of
+`third_party/deps.toml` and the `charmi bindgen` tool that writes declarations from a header: see
+[spec chapter 7](../spec/07-unsafe-ffi-modules-standard-library.md) and [Calling C](../by-example/36-c-interop.md).
+`@c_import` is not a builtin (N0001).  This proposal adds the rest.
+
+Charmi would talk to C directly from source through `@c_import(...)`, evaluated at compile time by charmc's statically
+linked libclang and cached by header content hash. Library metadata would live once in a checked-in TOML sidecar next to
+`third_party/deps.toml` (or `[c]` in `charmi.toml`), never repeated at call sites. Packages with C sources would declare
+them under `[c]` in `charmi.toml`, compiled in-process by charmc's embedded clang against LLVM-libc and linked
+statically through embedded lld. No offline bindgen step (it would replace `charmi bindgen`'s output), no external C
+compiler, no dynamic libraries, no musl or glibc.
 
 The bar is **MAGICAL**:
 
@@ -14,7 +26,9 @@ pub fn main(env: &Env) !void {
 }
 ```
 
-One line to import a C library, automatic static linking inferred from the dependency that owns the header, compile-time linear handles that cannot leak, automatic `const char *` string conversion, safe pure getters with no `unsafe` ceremony, full LSP autocomplete and go-to-definition into `.h` files, and pay-only-for-what-you-use static binaries.
+One line to import a C library, automatic static linking inferred from the dependency that owns the header, compile-time
+linear handles that cannot leak, automatic `const char *` string conversion, safe pure getters with no `unsafe`
+ceremony, full LSP autocomplete and go-to-definition into `.h` files, and pay-only-for-what-you-use static binaries.
 
 ## 1. User surface and library sidecars
 
@@ -30,25 +44,35 @@ const sql = @c_import("sqlite3.h")
 const lz4 = @c_import(["lz4.h", "lz4hc.h", "lz4frame.h"])
 ```
 
-- **Module-level only**: `@c_import(...)` is valid only as the initializer of a top-level `const NAME = @c_import(...)` with no type annotation (using it elsewhere, or with a type annotation, is `F0107` with a `help` showing the module-level form).
-- **One consistent parse per header**: Build facts (`define`, `include`, `flags`, `link`) live **only** in `[c]` in `charmi.toml` or the dependency's sidecar TOML — **never** at `@c_import` call sites (passing build flags at a call site is `F0107` with a `help` directing the user to `[c]` or the sidecar). A header therefore parses identically in every module of a build and shares one cached translation unit.
-- **Namespace visibility**: `NAME` binds a synthetic module namespace (`SymKind.Import`), private by default (`pub const NAME = ...` re-exports it). Keeping raw C imports private inside a wrapper module replaces checked-in `std/*_raw.charmi` files.
-- **Local overrides**: Call sites may pass only non-ABI declaration filters (`allow`, `block`) that never change how clang preprocesses or parses the header.
+- **Module-level only**: `@c_import(...)` is valid only as the initializer of a top-level `const NAME = @c_import(...)`
+  with no type annotation (using it elsewhere, or with a type annotation, is an error (a new F-series code) with a
+  `help` showing the module-level form).
+- **One consistent parse per header**: Build facts (`define`, `include`, `flags`, `link`) live **only** in `[c]` in
+  `charmi.toml` or the dependency's sidecar TOML — **never** at `@c_import` call sites (passing build flags at a call
+  site is the same error with a `help` directing the user to `[c]` or the sidecar). A header therefore parses
+  identically in every module of a build and shares one cached translation unit.
+- **Namespace visibility**: `NAME` binds a synthetic module namespace (`SymKind.Import`), private by default (`pub const
+  NAME = ...` re-exports it). Keeping raw C imports private inside a wrapper module replaces checked-in
+  `std/*_raw.charmi` files.
+- **Local overrides**: Call sites may pass only non-ABI declaration filters (`allow`, `block`) that never change how
+  clang preprocesses or parses the header.
 
 ### Checked-in sidecar schema (Swift API Notes model)
 
 All library-specific knowledge lives once in a checked-in TOML sidecar:
-- For vendored dependencies: `third_party/cinterop/<dep>.toml` (beside `third_party/deps.toml`, copied into `<vendored-entry>/cinterop.toml` and embedded in release packs by `vendored_embed`).
+- For vendored dependencies: `third_party/cinterop/<dep>.toml` (beside `third_party/deps.toml`, copied into the vendored
+  entry and embedded in the compiler).
 - For user packages: `[c]` in `charmi.toml` with `cinterop = "lib.cinterop.toml"` (path inside the package).
 
-No stringly DSL — every rule is a typed TOML table validated with `K0001` spans, formatted cleanly, and understood by LSP hover and completion:
+No stringly DSL — every rule is a typed TOML table validated with `K0001` spans, formatted cleanly, and understood by
+LSP hover and completion:
 
 | Table / Key | Type | Meaning |
 |---|---|---|
 | `[library] link` | string or `[string]` | Static archive(s) to emit as `@link(...)` when any header in `headers` is imported (`F0202` for non-libc, non-vendored system libs). |
 | `[library] headers` | `[string]` | Public headers owned by this library; `@c_import("h.h")` matches this sidecar automatically. |
 | `[library] defines` / `include` / `flags` | `[string]` | Preprocessor defines, package-relative include dirs, and allowlisted clang flags. |
-| `[library] bootstrap_emit` | path (optional) | Checked-in `charmc cimport --emit` file for modules `charmc` itself imports during stage 0 bootstrap (Section 8). |
+| `[library] bootstrap_emit` | path (optional) | Checked-in `charmc cimport --emit` file for modules `charmc` itself imports during stage 0 bootstrap (Section 9). |
 | `[functions.<name>] safe` | bool | Marks an audited pure/total C function safe to call without `unsafe` (Rust 2024 `unsafe extern { safe fn }` model). |
 | `[functions.<name>] alias` | string | Short Charmi name in the imported namespace (e.g. `sqlite3_libversion` -> `libversion`). |
 | `[functions.<name>] return_cstr` | bool | Converts a returned `const char *` to `[]u8` (or `?[]u8` if nullable) via `strlen`. |
@@ -64,7 +88,7 @@ No stringly DSL — every rule is a typed TOML table validated with `K0001` span
 
 ### Full sidecar examples
 
-#### 1. LZ4 (`third_party/cinterop/lz4.toml`)
+#### 1. LZ4 (the lz4 sidecar)
 
 ```toml
 [library]
@@ -135,7 +159,7 @@ error = { kind = "pred", fn = "LZ4F_isError", msg = "LZ4F_getErrorName" }
 c_fn = "LZ4F_freeDecompressionContext"
 ```
 
-#### 2. SQLite (`third_party/cinterop/sqlite.toml`)
+#### 2. SQLite (the sqlite sidecar)
 
 ```toml
 [library]
@@ -194,7 +218,7 @@ callback = { fn_param = "callback", ctx_param = "arg", scoped = true }
 error = { kind = "ne", ok = "SQLITE_OK" }
 ```
 
-#### 3. zlib (`third_party/cinterop/zlib.toml`)
+#### 3. zlib (the zlib sidecar)
 
 ```toml
 [library]
@@ -251,14 +275,14 @@ self_param = "strm"
 error = { kind = "ne", ok = "Z_OK" }
 ```
 
-#### 4. aws-lc digest header (`third_party/cinterop/aws-lc.toml`, excerpt for `openssl/digest.h`)
+#### 4. aws-lc digest header (the aws-lc sidecar, excerpt for `openssl/digest.h`)
 
 ```toml
 [library]
 link = ["crypto"]
 headers = ["openssl/digest.h"]
 # charmc itself imports std.crypto -> std.awslc during stage 0 bootstrap (wasm seed has no libclang),
-# so aws-lc uses checked-in `charmc cimport --emit` output verified by `./x preflight`.
+# so aws-lc uses checked-in `charmc cimport --emit` output, checked against the sidecar for drift.
 bootstrap_emit = "std/awslc.charmi"
 
 [functions.EVP_sha256]
@@ -333,9 +357,10 @@ Host `/usr/include` is **never** added on Linux static builds, guaranteeing cros
 
 ### Integer and character mapping per target
 
-Widths and signedness are queried directly from libclang for the active `--target` triple (`LP64` on Linux/macOS x86_64 & aarch64, `ILP32` on `wasm32-wasi`):
+Widths and signedness are queried directly from libclang for the active `--target` triple (`LP64` on Linux/macOS x86_64
+& aarch64, `ILP32` on `wasm32-wasi`):
 
-| C type | x86_64-linux | aarch64-linux / aarch64-macos | wasm32-wasi | `std.ffi.c` alias |
+| C type | x86_64-linux | aarch64-linux / aarch64-macos | wasm32-wasi | `ffi.c` alias |
 |---|---|---|---|---|
 | `char` | `i8` | `u8` (Linux) / `i8` (macOS) | `i8` | `c_char` |
 | `signed char` / `unsigned char` | `i8` / `u8` | `i8` / `u8` | `i8` / `u8` | `c_schar` / `c_uchar` |
@@ -349,19 +374,29 @@ Widths and signedness are queried directly from libclang for the active `--targe
 
 ### Pointers, `const`, nullability, strings, and slice pairing
 
-- **Const & nullability**: `const T *` -> `?*T`, `T *` -> `?*mut T`, `const void *` -> `?*u8`, `void *` -> `?*mut u8`. Clang `_Nonnull` or `__attribute__((nonnull(i)))` narrows to `*T` / `*mut T`.
-- **Arrays**: `[N]T` in structs; decays to `?*mut T` / `?*T` in parameters (`T a[static N]` -> non-null `*mut T` / `*T`).
-- **Slice pairing (`[*]T + len`)**: Sidecar `slices = [{ ptr = "src", len = "srcSize" }]` projects `(ptr, len)` pairs onto Charmi `[]T` / `[]mut T` parameters in generated wrappers with checked length conversion (`i32.try_from(s.len)`).
+- **Const & nullability**: `const T *` -> `?*T`, `T *` -> `?*mut T`, `const void *` -> `?*u8`, `void *` -> `?*mut u8`.
+  Clang `_Nonnull` or `__attribute__((nonnull(i)))` narrows to `*T` / `*mut T`.
+- **Arrays**: `[N]T` in structs; decays to `?*mut T` / `?*T` in parameters (`T a[static N]` -> non-null `*mut T` /
+  `*T`).
+- **Slice pairing (`[*]T + len`)**: Sidecar `slices = [{ ptr = "src", len = "srcSize" }]` projects `(ptr, len)` pairs
+  onto Charmi `[]T` / `[]mut T` parameters in generated wrappers with checked length conversion (`i32.try_from(s.len)`).
 - **C strings (`const char *`)**:
-  - Sidecar `cstr_params` accept Charmi string literals / `[:0]u8` zero-copy or `[]u8` (stack-copied with trailing NUL for short strings, rejecting interior NUL bytes).
-  - Sidecar `return_cstr = true` converts returned `const char *` to `[]u8` (or `?[]u8` if nullable) via `strlen`, so `io.println("{}", sql.libversion())` requires zero `unsafe`.
+  - Sidecar `cstr_params` accept Charmi string literals / `[:0]u8` zero-copy or `[]u8` (stack-copied with trailing NUL
+    for short strings, rejecting interior NUL bytes).
+  - Sidecar `return_cstr = true` converts returned `const char *` to `[]u8` (or `?[]u8` if nullable) via `strlen`, so
+    `io.println("{}", sql.libversion())` requires zero `unsafe`.
 
 ### Unsafe boundary and `safe` externs
 
-- Raw C functions default to `unsafe` and require `// SAFETY:` comments under `charmc audit --require-safety` (mandatory in `std`).
-- Sidecar `safe = true` functions and pure Tier 1 macro-derived functions emit safe `pub fn` wrappers so pure getters (`LZ4_compressBound`, `LZ4F_isError`, `LZ4_versionNumber`, `sqlite3_libversion`) need no `unsafe` or `// SAFETY:` ceremony at call sites.
-- `charmc audit` attributes every `@c_import` extern, `@link`, and sidecar `safe = true` promise to the importing module and its sidecar, keeping the trusted computing base explicit and auditable.
-- Sidecar `noescape = [...]` emits `@noescape` on the named pointer parameters so Charmi's borrow checker allows passing borrowed slice `.ptr` values safely.
+- Raw C functions default to `unsafe` and require `// SAFETY:` comments under `charmc audit --require-safety` (mandatory
+  in `std`).
+- Sidecar `safe = true` functions and pure Tier 1 macro-derived functions emit safe `pub fn` wrappers so pure getters
+  (`LZ4_compressBound`, `LZ4F_isError`, `LZ4_versionNumber`, `sqlite3_libversion`) need no `unsafe` or `// SAFETY:`
+  ceremony at call sites.
+- `charmc audit` attributes every `@c_import` extern, `@link`, and sidecar `safe = true` promise to the importing module
+  and its sidecar, keeping the trusted computing base explicit and auditable.
+- Sidecar `noescape = [...]` emits `@noescape` on the named pointer parameters so Charmi's borrow checker allows passing
+  borrowed slice `.ptr` values safely.
 
 ## 3. Linear handles and error-union sugar
 
@@ -369,15 +404,20 @@ Two handle shapes cover every real C library without hand-written wrappers:
 
 ### Shape A: Pointer-backed heap handles (`kind = "ptr"`, e.g. `sqlite3`, `LZ4F_dctx`, `EVP_MD_CTX`)
 
-- Emits `pub const Db = @sealed @not_send @not_sync linear struct { raw: *mut sqlite3 }` (`send`/`sync` set from sidecar).
-- **Never byte-moved**: the C object stays at its heap address behind `raw: *mut T`. Moving `Db` moves only the pointer; forgetting `db.close()` on any path is `L0001`; double-closing is `L0002`.
+- Emits `pub const Db = @sealed @not_send @not_sync linear struct { raw: *mut sqlite3 }` (`send`/`sync` set from
+  sidecar).
+- **Never byte-moved**: the C object stays at its heap address behind `raw: *mut T`. Moving `Db` moves only the pointer;
+  forgetting `db.close()` on any path is `L0001`; double-closing is `L0002`.
 - **Error-path handle semantics (`sqlite3_open_v2`)**:
-  - `on_error = "free"`: when `sqlite3_open_v2` fails but populates `*ppDb`, the generated wrapper copies `sqlite3_errmsg(*ppDb)` into the error value, calls `sqlite3_close_v2(*ppDb)` immediately, and returns `Err(err)`.
-  - `on_error = "keep"`: returns `Err(OpenError { code, db: ?Db })` where `OpenError` is itself **linear**, forcing the caller to inspect and `close()` the failed handle (discarding it is `L0001`).
+  - `on_error = "free"`: when `sqlite3_open_v2` fails but populates `*ppDb`, the generated wrapper copies
+    `sqlite3_errmsg(*ppDb)` into the error value, calls `sqlite3_close_v2(*ppDb)` immediately, and returns `Err(err)`.
+  - `on_error = "keep"`: returns `Err(OpenError { code, db: ?Db })` where `OpenError` is itself **linear**, forcing the
+    caller to inspect and `close()` the failed handle (discarding it is `L0001`).
 
 ### Shape B: Caller-owned in-place pinned handles (`kind = "pinned"`, e.g. `z_stream`)
 
-Libraries like zlib (`z_stream`) store internal self-pointers (`state->strm == strm`) into caller-allocated storage: moving the struct while live is silent memory corruption.
+Libraries like zlib (`z_stream`) store internal self-pointers (`state->strm == strm`) into caller-allocated storage:
+moving the struct while live is silent memory corruption.
 
 ```charmi
 var place = z.z_stream.zeroed()
@@ -386,17 +426,24 @@ defer strm.end()   // consumes linear view `strm`, releasing the borrow on `plac
 ```
 
 - `DeflateStream` is a **linear view** holding `raw: &mut z_stream`.
-- While `strm` is live, Charmi's borrow checker forbids moving, overwriting, aliasing, or returning `place` (`B0001`/`B0101`), and linearity forbids skipping `strm.end()` (`L0001`).
-- Zero heap allocation, zero relocation bugs, and the exact same invariant needed for non-trivially-relocatable C++ types.
+- While `strm` is live, Charmi's borrow checker forbids moving, overwriting, aliasing, or returning `place`
+  (`B0001`/`B0101`), and linearity forbids skipping `strm.end()` (`L0001`).
+- Zero heap allocation, zero relocation bugs, and the exact same invariant needed for non-trivially-relocatable C++
+  types.
 
 ### `errno` and return-code to error-union mapping
 
-- **`errno` (no-yield rule)**: `error = { kind = "errno", fail = "neg1" | "null" }` reads target `errno` **immediately** after the C call with **no yield point** in between. Because Charmi fibers can migrate across OS threads at yield points, any suspension between a C call and reading `errno` would read the wrong thread's `errno` (normative rule in spec 7.2; a wrapper yielding before reading `errno` is rejected).
-- **Return codes and predicates**: `{ kind = "ne", ok = ... }`, `{ kind = "nonzero" }`, `{ kind = "negative" }`, and `{ kind = "pred", fn = "LZ4F_isError", msg = "LZ4F_getErrorName" }` map C status codes to typed error unions (`CError!T`) with `Format` support.
+- **`errno` (no-yield rule)**: `error = { kind = "errno", fail = "neg1" | "null" }` reads target `errno` **immediately**
+  after the C call with **no yield point** in between. Because Charmi fibers can migrate across OS threads at yield
+  points, any suspension between a C call and reading `errno` would read the wrong thread's `errno` (normative rule in
+  spec 7.2; a wrapper yielding before reading `errno` is rejected).
+- **Return codes and predicates**: `{ kind = "ne", ok = ... }`, `{ kind = "nonzero" }`, `{ kind = "negative" }`, and `{
+  kind = "pred", fn = "LZ4F_isError", msg = "LZ4F_getErrorName" }` map C status codes to typed error unions (`CError!T`)
+  with `Format` support.
 
 ### Before / after on real code (`std/compress/lz4.charmi`)
 
-**Before** (938-line generated `std/lz4_raw.charmi` + `third_party/patches/lz4/lz4_all.h` + `unsafe` on pure functions + manual `LZ4F_dctx` free):
+**Before** (a generated `std/lz4_raw.charmi` of declarations, `unsafe` on pure functions, a manual `LZ4F_dctx` free):
 
 ```charmi
 import std.lz4_raw as raw
@@ -410,7 +457,7 @@ pub fn compress_bound(n: usize) ?usize {
 }
 ```
 
-**After** (0 lines of `std/lz4_raw.charmi`, 1-line import, safe pure getters, linear `DecompCtx`):
+**After** (no generated declarations file, a one-line import, safe pure getters, linear `DecompCtx`):
 
 ```charmi
 const raw = @c_import(["lz4.h", "lz4hc.h", "lz4frame.h"])
@@ -433,7 +480,7 @@ pub fn decompress_frame(src: []u8, limit: usize, out: &mut List(u8)) Lz4Error!vo
 
 ## 4. Building C sources and `charmi cc`
 
-Packages with C sources declare a `[c]` table in `charmi.toml` (replacing `[build] c_sources`, `c_include`, `c_flags`; all in-repo manifests migrate when `[c]` lands):
+Packages with C sources declare a `[c]` table in `charmi.toml` (replacing `[build] c_sources`, `c_include`, `c_flags`):
 
 ```toml
 [c]
@@ -452,48 +499,81 @@ defines = ["ARCH_ARM64=1"]
 
 charmc already statically links `libclang*.a`, LLVM codegen, and `lld`.
 
-1. **In-process compilation**: A thin C++ shim (`charmc/native/clang_cc_shim.cpp`, modeled on `charmc/native/lld_shim.cpp`) invokes clang's `CompilerInstance` / `EmitObjAction` in-process for the target triple — no shelling out to a host `cc`/`clang`.
-2. **Headers and libc**: Always `-nostdinc -isystem <clang-resource>/include -isystem <llvm-libc>/include` (macOS: libSystem SDK + LLVM-libc overlay; wasm32: `llvm-libc-wasm/include`). Zero host libc leakage, zero external cross-toolchain needed.
-3. **Incremental caching**: `buildcache`'s `obj` namespace caches compiled `.o` files keyed by `(source_sha256, flags, target, opt_level, clang_commit)` + SHA-256 of every transitively included header (`DependencyOutputOptions`).
-4. **Companion generated shims**: Any `.c` (or future `.cc`) shim generated by charmc — for `static inline` C functions, Tier 2 macros, or C++ `extern "C"` bridges — flows through this exact same compile + cache + static-`lld` link pipeline.
-5. **`charmi cc` (zig-cc-style drop-in)**: Exposing the embedded clang + LLVM-libc + embedded `lld` driver as `charmi cc [--target TRIPLE] ...` gives build scripts, vendored C deps (`tools/cdep_build.py`), and external projects a zero-dependency static C cross-compiler out of the box.
+1. **In-process compilation**: A thin C++ shim (a new file beside `charmc/native/lld_shim.cpp`, which it is modeled on)
+   invokes clang's `CompilerInstance` / `EmitObjAction` in-process for the target triple — no shelling out to a host
+   `cc`/`clang`.
+2. **Headers and libc**: Always `-nostdinc -isystem <clang-resource>/include -isystem <llvm-libc>/include` (macOS:
+   libSystem SDK + LLVM-libc overlay; wasm32: `llvm-libc-wasm/include`). Zero host libc leakage, zero external
+   cross-toolchain needed.
+3. **Incremental caching**: `buildcache`'s `obj` namespace caches compiled `.o` files keyed by `(source_sha256, flags,
+   target, opt_level, clang_commit)` + SHA-256 of every transitively included header (`DependencyOutputOptions`).
+4. **Companion generated shims**: Any `.c` (or future `.cc`) shim generated by charmc — for `static inline` C functions,
+   Tier 2 macros, or C++ `extern "C"` bridges — flows through this exact same compile + cache + static-`lld` link
+   pipeline.
+5. **`charmi cc` (zig-cc-style drop-in)**: Exposing the embedded clang + LLVM-libc + embedded `lld` driver as `charmi cc
+   [--target TRIPLE] ...` gives build scripts, vendored C deps (built today by `tools/vendored.py`), and external
+   projects a zero-dependency static C cross-compiler out of the box.
 
 ## 5. Callbacks, exports, and C header generation
 
 ### Exporting Charmi functions and generating `.h` headers
 
-- `@export("sym_name") pub fn f(...)` exports C-ABI functions; C enum inputs must take the tag integer and convert via `TryFrom` (preventing invalid-discriminant UB).
-- `charmi build --emit-header=out.h` emits a clean C11 header declaring every `@export` function and reachable `@repr(c)` struct/union/enum in the package so C callers get exact prototypes without hand-maintaining a `.h` file.
+- `@export("sym_name") pub fn f(...)` exports C-ABI functions; C enum inputs must take the tag integer and convert via
+  `TryFrom` (preventing invalid-discriminant UB).
+- `charmi build --emit-header=out.h` emits a clean C11 header declaring every `@export` function and reachable
+  `@repr(c)` struct/union/enum in the package so C callers get exact prototypes without hand-maintaining a `.h` file.
 
-### Closures via context pointer (`std.ffi.trampoline`)
+### Closures via context pointer (`ffi.trampoline`)
 
-C callback APIs (`sqlite3_exec`, `qsort_r`, `SSL_CTX_set_verify`) take `(fn_ptr, void *ctx)`. `std.ffi` provides safe, zero-cost trampolines:
+C callback APIs (`sqlite3_exec`, `qsort_r`, `SSL_CTX_set_verify`) take `(fn_ptr, void *ctx)`. A new std module `ffi`
+would provide safe, zero-cost trampolines:
 
-- **Panic / unwind safety**: Exported callbacks and trampolines are `nounwind` — an unrecoverable panic aborts at the C boundary and **never unwinds across C frames**.
-- **Re-entrancy protection**: A synchronous trampoline `ffi.trampoline(&mut state, cb)` borrows `&mut state` for the duration of the C call. If a callback attempts to borrow `&mut db` while `db` is already mutably borrowed by the enclosing `db.exec(...)`, Charmi's borrow checker rejects the re-entrant `&mut` aliasing at compile time (`B0002`).
-- **Retained callbacks**: `ffi.BoxedCallback(Sig).init(alloc, closure)` produces a **linear** handle holding `(fn_ptr, ctx, destroy_fn)`. Handing it to a C registration function consumes the handle (transferring ownership to C's destroy hook); forgetting to hand it off or free it is `L0001`.
+- **Panic / unwind safety**: Exported callbacks and trampolines are `nounwind` — an unrecoverable panic aborts at the C
+  boundary and **never unwinds across C frames**.
+- **Re-entrancy protection**: A synchronous trampoline `ffi.trampoline(&mut state, cb)` borrows `&mut state` for the
+  duration of the C call. If a callback attempts to borrow `&mut db` while `db` is already mutably borrowed by the
+  enclosing `db.exec(...)`, Charmi's borrow checker rejects the re-entrant `&mut` aliasing at compile time (`B0002`).
+- **Retained callbacks**: `ffi.BoxedCallback(Sig).init(alloc, closure)` produces a **linear** handle holding `(fn_ptr,
+  ctx, destroy_fn)`. Handing it to a C registration function consumes the handle (transferring ownership to C's destroy
+  hook); forgetting to hand it off or free it is `L0001`.
 
 ## 6. Tooling, caching, and `charmc cimport --emit`
 
 ### Caching and lazy translation (shared between `build` and `lsp`)
 
-- **Cache namespace**: `buildcache` gains a `cimport` namespace shared by `charmc build`, `charmc check`, `charmc test`, and `charmc lsp`.
-- **Cache key**: `(TRANSLATOR_VERSION, clang_commit, target_triple, header_list, sidecar_sha256, [c]_defines_flags_includes)`.
-- **Dependency validation**: Each entry stores the translated Charmi source, the `COrigin` location table (`symbol -> header_path:line:col`), and every transitively included header (from `clang_getInclusions`) with its SHA-256. Warm builds and LSP re-analyses hit cache in <2 ms without invoking libclang.
-- **Lazy translation**: Headers are translated only when a module containing `@c_import` is actually loaded and referenced; unused declarations are dead-code eliminated by LLVM and `--gc-sections`.
-- **Targets for LSP and `charmc doc`**: Both default to the host target triple (or the configured `--target` / workspace target in LSP settings) so hover sizes, integer types, and `#ifdef` branches match what `charmc build` compiles.
+- **Cache namespace**: `buildcache` gains a `cimport` namespace shared by `charmc build`, `charmc check`, `charmc test`,
+  and `charmc lsp`.
+- **Cache key**: `(TRANSLATOR_VERSION, clang_commit, target_triple, header_list, sidecar_sha256,
+  [c]_defines_flags_includes)`.
+- **Dependency validation**: Each entry stores the translated Charmi source, the `COrigin` location table (`symbol ->
+  header_path:line:col`), and every transitively included header (from `clang_getInclusions`) with its SHA-256. Warm
+  builds and LSP re-analyses hit cache in <2 ms without invoking libclang.
+- **Lazy translation**: Headers are translated only when a module containing `@c_import` is actually loaded and
+  referenced; unused declarations are dead-code eliminated by LLVM and `--gc-sections`.
+- **Targets for LSP and `charmc doc`**: Both default to the host target triple (or the configured `--target` / workspace
+  target in LSP settings) so hover sizes, integer types, and `#ifdef` branches match what `charmc build` compiles.
 
 ### Editor, formatter, docs, and diagnostics
 
 - **LSP**:
-  - **Autocomplete**: `c.` lists every imported C function, struct, union, open enum constant, Tier 1 macro fn, and linear handle with Charmi signatures and C docs.
-  - **Hover**: hovering `c.LZ4_compressBound` shows the Charmi signature, original C spelling, doc comment, and `from lz4.h:158`. Hovering `@c_import("lz4.h")` shows resolved header paths, sidecar path, target, and declaration count.
-  - **Go-to-definition**: jumping on `c.LZ4_compressBound` opens `lz4.h` at the exact `line:col` reported by libclang (`clang_getExpansionLocation`). Jumping on `"lz4.h"` inside `@c_import` opens the header file directly.
-- **Formatter (`charmc fmt`)**: `@c_import(...)` uses standard builtin-call syntax — formatted idempotently with zero special grammar rules.
-- **Inspecting generated bindings (`charmc cimport --emit`)**: `charmc cimport --emit HEADER [--target TRIPLE] [-o OUT.charmi]` prints the exact Charmi module `@c_import` synthesizes (sidecar wrappers, layout asserts, C origins). This doubles as a `translate-c` inspection tool **and** produces checked-in bootstrap bindings for `charmc`-imported std modules (Section 8).
+  - **Autocomplete**: `c.` lists every imported C function, struct, union, open enum constant, Tier 1 macro fn, and
+    linear handle with Charmi signatures and C docs.
+  - **Hover**: hovering `c.LZ4_compressBound` shows the Charmi signature, original C spelling, doc comment, and `from
+    lz4.h:158`. Hovering `@c_import("lz4.h")` shows resolved header paths, sidecar path, target, and declaration count.
+  - **Go-to-definition**: jumping on `c.LZ4_compressBound` opens `lz4.h` at the exact `line:col` reported by libclang
+    (`clang_getExpansionLocation`). Jumping on `"lz4.h"` inside `@c_import` opens the header file directly.
+- **Formatter (`charmc fmt`)**: `@c_import(...)` uses standard builtin-call syntax — formatted idempotently with zero
+  special grammar rules.
+- **Inspecting generated bindings (`charmc cimport --emit`)**: `charmc cimport --emit HEADER [--target TRIPLE] [-o
+  OUT.charmi]` prints the exact Charmi module `@c_import` synthesizes (sidecar wrappers, layout asserts, C origins).
+  This doubles as a `translate-c` inspection tool **and** produces checked-in bootstrap bindings for `charmc`-imported
+  std modules (Section 9).
 - **Diagnostics**:
-  - `F0101`: C header parse error — primary span at the exact `file:line:col` inside the `.h` file, secondary label at `@c_import(...)`, and `help` pointing to `[c]` in `charmi.toml` or the sidecar.
-  - `F0107`: invalid `@c_import` usage (not a top-level `const`, type annotation present, missing header, or build flags like `define`/`include`/`flags` passed at the call site instead of `[c]`/sidecar) with exact span and `help`.
+  - A header parse error — primary span at the exact `file:line:col` inside the `.h` file, secondary label at
+    `@c_import(...)`, and `help` pointing to `[c]` in `charmi.toml` or the sidecar.
+  - An invalid `@c_import` usage (a new F-series code) (not a top-level `const`, type annotation present, missing
+    header, or build flags like `define`/`include`/`flags` passed at the call site instead of `[c]`/sidecar) with exact
+    span and `help`.
   - `F0202`: non-libc, non-vendored system library refused.
 
 ## 7. Soundness rules and rejection matrix
@@ -509,7 +589,7 @@ Every soundness hazard at the C boundary is enforced at compile time and require
 | C varargs promotions & format strings | Narrow ints promote to `c_int`/`c_uint`, `f32` promotes to `f64`; `printf`-style format strings checked against argument types. | Unpromoted vararg or format-string / type mismatch rejected (`tests/reject/`). |
 | Re-entrant `&mut` callback | Synchronous trampoline holds `&mut` borrow across the C call; callbacks are `nounwind` (abort on panic). | Re-borrowing `&mut db` inside `db.exec` callback is `B0002` (`tests/reject/`). |
 | Retained callback leak | `BoxedCallback` is linear until handed to C's destroy hook or freed. | Dropping a `BoxedCallback` without registering/freeing is `L0001` (`tests/reject/`). |
-| Divergent header parses | Build flags (`define`, `include`, `flags`) forbidden at `@c_import` call sites. | Call-site build flag is `F0107` (`tests/reject/`). |
+| Divergent header parses | Build flags (`define`, `include`, `flags`) forbidden at `@c_import` call sites. | A call-site build flag is that error (`tests/reject/`). |
 | Opaque value construction / move | Incomplete C structs (`struct sqlite3;`) are pointer-only. | Constructing or taking size/value of opaque C type rejected (`tests/reject/`). |
 | Host shared libraries & libc leakage | Static-only linking (`F0202`), `-nostdinc` on Linux (LLVM-libc only). | Non-vendored `@link` is `F0202` (`tests/reject/`). |
 
@@ -526,44 +606,64 @@ Every soundness hazard at the C boundary is enforced at compile time and require
 | Unsafe & auditability | Explicit `unsafe` + `// SAFETY:` + `charmc audit` + `@noescape` | None | Explicit `unsafe`, no built-in audit | Implicit | Implicit | Implicit |
 | IDE jump to C header | Built-in LSP go-to-def to `.h:line` | Partial (zls generated file) | Generated `.rs` only | Full (SourceKit) | Manual | Manual |
 
-**Where Charmi is nicer:** (1) Zero-cost linear C handles — both heap pointer handles (including `sqlite3_open_v2` error-path handles) and caller-owned in-place pinned handles (`z_stream`), (2) Swift API Notes-style sidecars keeping call sites to one line while guaranteeing one consistent parse per header, (3) single-binary embedded clang + LLVM-libc + lld (`charmi cc`) with zero host toolchain dependencies, (4) explicit `unsafe` + `charmc audit` + `@noescape`.
+**Where Charmi is nicer:** (1) Zero-cost linear C handles — both heap pointer handles (including `sqlite3_open_v2`
+error-path handles) and caller-owned in-place pinned handles (`z_stream`), (2) Swift API Notes-style sidecars keeping
+call sites to one line while guaranteeing one consistent parse per header, (3) single-binary embedded clang + LLVM-libc
++ lld (`charmi cc`) with zero host toolchain dependencies, (4) explicit `unsafe` + `charmc audit` + `@noescape`.
 
-## 9. Migration plan, seed policy, and C++ later
+## 9. Adoption order, the bootstrap constraint, and C++ later
 
-### Dogfood order across vendored dependencies
+### Adoption order across vendored dependencies
 
-1. **`lz4`** (`std/compress/lz4.charmi`) — leaf dep, not imported by `charmc`. Migrated in Unit 1 (Phase A) with `third_party/cinterop/lz4.toml`; deletes `std/lz4_raw.charmi` and `tools/lz4_raw_doc.txt`.
-2. **`xxhash` / `zlib`** — exercises Tier 1 forwarding macros (`deflateInit` -> `deflateInit_`) and caller-owned in-place pinned handles (`z_stream`).
-3. **`libjpeg-turbo`** (`pkg/image`) and **`wamr`** (`pkg/wasm`) — deletes `std/turbojpeg_raw.charmi` and `std/wamr_raw.charmi`.
-4. **`sqlite`** (`std/sqlite3.charmi`, ~13k-line header) — validates cache speed, `sqlite3_open_v2` `on_error` handle semantics, `sqlite3_exec` re-entrancy-checked trampolines, and the hello-world bar (`sql.Db.open`, `sql.libversion()`).
-5. **`blake2`** and **`aws-lc`** (imported by `charmc` itself via `std.crypto`) — **last**, using checked-in `charmc cimport --emit` output (below).
+1. **`lz4`** (`std/compress/lz4.charmi`) — leaf dep, not imported by `charmc`. Migrated first with its sidecar; deletes
+   `std/lz4_raw.charmi` and `tools/lz4_raw_doc.txt`.
+2. **`xxhash` / `zlib`** — exercises Tier 1 forwarding macros (`deflateInit` -> `deflateInit_`) and caller-owned
+   in-place pinned handles (`z_stream`).
+3. **`libjpeg-turbo`** (`pkg/image`) and **`wamr`** (`pkg/wasm`) — deletes `std/turbojpeg_raw.charmi` and
+   `std/wamr_raw.charmi`.
+4. **`sqlite`** (`std/sqlite3.charmi`, ~13k-line header) — validates cache speed, `sqlite3_open_v2` `on_error` handle
+   semantics, `sqlite3_exec` re-entrancy-checked trampolines, and the hello-world bar (`sql.Db.open`,
+   `sql.libversion()`).
+5. **`blake2`** and **`aws-lc`** (imported by `charmc` itself via `std.crypto`) — last, using checked-in `charmc cimport
+   --emit` output (below).
 
-### Seed policy (plain statement)
+### The bootstrap constraint
 
-`charmc.wasm` (the wasm32 bootstrap seed) does **not** link libclang (`--unresolved-symbols=ignore-all`). Modules that `charmc` itself imports during stage 0 (`std.awslc`, `std.blake2_raw`) therefore **cannot** run libclang inside `charmc.wasm`. They stay **checked-in bindings generated by `charmc cimport --emit`** from their headers and sidecars, with a `./x preflight` drift check verifying the committed file matches `charmc cimport --emit` byte-for-byte. Every other module (user code, `pkg/*`, leaf `std` modules like `std.compress.lz4` and `std.sqlite3`) uses live `@c_import(...)` directly.
-
-### Delivery units
-
-- **Unit 1 (Phase A)**: Core `@c_import(headers)` (headers-only at call site; build facts rejected with `F0107`); checked-in sidecar TOML (`third_party/cinterop/<dep>.toml`: `link`, `headers`, `noescape`, `safe`, `return_cstr`); functions, structs (with layout asserts), unions, **open integer enums**, typedefs, constants, simple object-like macros, and Tier 1 function-like macros (pure exprs safe by default + function-forwarding macros); shared `buildcache` `cimport` cache keyed by `TRANSLATOR_VERSION`, clang commit, target, sidecar, and `clang_getInclusions` header hashes; `F0101` pointing at `.h:line:col`; LSP hover, completion, and go-to-def into `.h` files; `std/compress/lz4.charmi` migrated off `std/lz4_raw.charmi`.
-- **Unit 2**: Bitfields, flexible array members, `extern`/TLS globals, `_Alignas`, special C type policy (`_Atomic`, `__int128`, `long double`, `_Complex`), C default vararg promotions + `printf` format checking, `std.ffi.c` aliases, `charmc cimport --emit` (translate-c + bootstrap emitter), companion `.c` shim for `static inline` functions, `xxhash` dogfooding.
-- **Unit 3** *(design gates G1–G4 first)*: Pointer-backed linear handles (`on_error = free | keep`), caller-owned in-place pinned handles (`z_stream`), `errno` (no-yield) and return-code error unions, `[*]T + len` slice pairing, `cstr_params`, `std.ffi.trampoline` (abort-on-panic, no re-entrant `&mut`, linear retained callbacks). Dogfood on `lz4`, `zlib`, `sqlite`, `wamr`, `libjpeg-turbo`.
-- **Unit 4**: `[c]` table in `charmi.toml`, in-process embedded clang compilation (`clang_cc_shim.cpp`) against LLVM-libc for `[c] sources` and companion shims, `charmi cc` drop-in driver, `--emit-header` C header generation for `@export`.
-- **Seed refresh + Unit 5 (Phase B)**: Refresh wasm seed on green trunk; switch `blake2` and `aws-lc` to `charmc cimport --emit` + preflight drift check; retire offline `./x deps bind`.
+The wasm32 bootstrap seed (see [Bootstrap](../design/bootstrap.md)) does **not** link libclang
+(`--unresolved-symbols=ignore-all`). Modules that `charmc` itself imports during stage 0 (`std.awslc`, `std.blake2_raw`)
+therefore **cannot** run libclang inside `charmc.wasm`. They stay **checked-in bindings generated by `charmc cimport
+--emit`** from their headers and sidecars, with a drift check that the committed file matches `charmc cimport --emit`
+byte-for-byte. Every other module (user code, `pkg/*`, leaf `std` modules like `std.compress.lz4` and `std.sqlite3`)
+uses live `@c_import(...)` directly.
 
 ### C++ later
 
-C++ interoperability (coordinator's C++ research) is intentionally out of scope for the units above, but this design preserves clean extension seams for C++ stage (a) — auto-generated `extern "C"` `.cc` shims fed through `@c_import`:
+C++ interoperability is out of scope here, but this design preserves clean extension seams for C++ stage (a) —
+auto-generated `extern "C"` `.cc` shims fed through `@c_import`:
 
-- **Companion shim compilation**: Unit 4's in-process clang pipeline compiles generated `.cc` shims against Charmi's existing static `libc++` / `libc++abi` / `libunwind` over LLVM-libc (`tools/libcxx_build.py`).
-- **Linear & pinned handles as RAII destructors**: Both `kind = "ptr"` and `kind = "pinned"` handles never byte-move the underlying foreign object; C++ non-trivially-relocatable classes map directly onto pinned/boxed linear handles whose consuming `deinit`/`close` calls the generated `~T()` shim.
-- **Exception boundary**: Unit 3's error-union return mapping extends to C++ shims that wrap throwing calls in `try { ... } catch (...)` and return a Charmi `!T` error union (C++ exceptions never unwind across Charmi frames).
+- **Companion shim compilation**: The in-process clang pipeline compiles generated `.cc` shims against Charmi's existing
+  static `libc++` / `libc++abi` / `libunwind` over LLVM-libc (built by `tools/vendored.py`).
+- **Linear & pinned handles as RAII destructors**: Both `kind = "ptr"` and `kind = "pinned"` handles never byte-move the
+  underlying foreign object; C++ non-trivially-relocatable classes map directly onto pinned/boxed linear handles whose
+  consuming `deinit`/`close` calls the generated `~T()` shim.
+- **Exception boundary**: The error-union return mapping extends to C++ shims that wrap throwing calls in `try { ... }
+  catch (...)` and return a Charmi `!T` error union (C++ exceptions never unwind across Charmi frames).
 
 ## 10. Risks and mitigations
 
-- **LLVM / Clang tip-of-tree API churn**: `[llvm]` tracks `main`. *Mitigation*: Header translation uses **libclang's stable C API** (`clang-c/Index.h`), already wrapped in `charmc/src/tools/bindgen/clang.charmi`; in-process C compilation isolates C++ API usage inside a tiny `charmc/native/clang_cc_shim.cpp`.
-- **Compile-time cost on large headers**: Parsing `sqlite3.h` or `aws-lc` takes 150–500 ms uncached. *Mitigation*: Shared `cimport` cache in `buildcache` keyed by `TRANSLATOR_VERSION`, clang commit, target, sidecar hash, and `clang_getInclusions` header hashes; warm hits take <2 ms.
+- **LLVM / Clang tip-of-tree API churn**: `[llvm]` tracks `main`. *Mitigation*: Header translation uses **libclang's
+  stable C API** (`clang-c/Index.h`), already wrapped in `charmc/src/tools/bindgen/clang.charmi`; in-process C
+  compilation isolates C++ API usage inside a tiny new C++ shim beside `charmc/native/lld_shim.cpp`.
+- **Compile-time cost on large headers**: Parsing `sqlite3.h` or `aws-lc` takes 150–500 ms uncached. *Mitigation*:
+  Shared `cimport` cache in `buildcache` keyed by `TRANSLATOR_VERSION`, clang commit, target, sidecar hash, and
+  `clang_getInclusions` header hashes; warm hits take <2 ms.
 - **wasm32 target vs wasm32 bootstrap seed**:
-  - Cross-compiling *to* `--target wasm32-wasi` from native `charmc` works natively (`-target wasm32-unknown-wasip1 -nostdinc -isystem <llvm-libc-wasm>/include`).
-  - Running inside `charmc.wasm` (stage 0 bootstrap) has no libclang (`comptime if std.target.is_wasm32()` returns `F0101`); `charmc`-imported std modules use checked-in `charmc cimport --emit` output with preflight drift checks.
-- **Host header leakage**: *Mitigation*: Linux static builds always pass `-nostdinc` plus only clang resource headers, LLVM-libc `include/`, and package/vendored includes — never `/usr/include`.
-- **Soundness traps at the C boundary**: Each hazard in Section 7 is prevented structurally by the type system and gated by a dedicated `tests/reject/` test.
+  - Cross-compiling *to* `--target wasm32-wasi` from native `charmc` works natively (`-target wasm32-unknown-wasip1
+    -nostdinc -isystem <llvm-libc-wasm>/include`).
+  - Running inside `charmc.wasm` (stage 0 bootstrap) has no libclang (`comptime if std.target.is_wasm32()` reports a
+    header error); `charmc`-imported std modules use checked-in `charmc cimport --emit` output with preflight drift
+    checks.
+- **Host header leakage**: *Mitigation*: Linux static builds always pass `-nostdinc` plus only clang resource headers,
+  LLVM-libc `include/`, and package/vendored includes — never `/usr/include`.
+- **Soundness traps at the C boundary**: Each hazard in Section 7 is prevented structurally by the type system and gated
+  by a dedicated `tests/reject/` test.

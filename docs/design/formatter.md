@@ -1,12 +1,12 @@
 # Formatter
 
-Spec: 11 (formatter; fmt plugins).  Code: `charmc/src/fmt.charmi` (`format_source`) and `charmc/src/fmt/`
-(`doc`, `trivia`, `printer`, `equiv`, `cli`, `diff`, `plugins`, `pattern`, `runner`, `lint`, `builtin`, `fixpoint`).
+Code: `charmc/src/fmt.charmi` (`format_source`) and `charmc/src/fmt/` (`doc`, `trivia`, `printer`, `equiv`, `cli`,
+`diff`, `plugins`, `pattern`, `runner`, `lint`, `builtin`, `fixpoint`).
 Guides: `docs/style.md`, `docs/tooling.md` "fmt plugins".
 
 ## The rule
 
-`charmc fmt` (`./x fmt`) has **one canonical style and no configuration**, in the manner of `rustfmt` and `gofmt`.
+`charmc fmt` has **one canonical style and no configuration**, in the manner of `rustfmt` and `gofmt`.
 Lines are 100 columns wide.  The formatter guarantees four things:
 
 - **Every comment and doc comment is kept**, once and in order.  Raw brace-group macro arguments and `quote` bodies
@@ -29,14 +29,15 @@ all call it.  `--check` lists the files that would change and exits non-zero (`.
 - *Plugin rules* are `std.syntax.Rule` values in a Charmi module named by `[fmt] plugins` in `charmi.toml`, or by
   `--rule FILE`.  An action is `.Lint`, `.Forbid` (an error; `fmt --check` exits 1) or `.Rewrite` (a template).
   A dependency publishes rules with `[fmt] export`.  `// fmt-allow: NAME` silences one finding.
-- *The std/charmc style rules* are such plugin rules where a function's own declaration decides
+- *The std and charmc style rules* are such plugin rules where a function's own declaration decides
   (`tools/lint-plugin`), plus `tools/style_lint.py` for the rest, and `tools/ratchet.py` counters that may only fall.
 
-**Every rule ships an autofix** (`charmc fmt --fix`, the editor's quick fix), unless the fix needs a person's
+**Every rule ships an autofix** (`charmi code fix`, `charmc fmt --rule builtin` and the editor's quick fix), unless the
+fix needs a person's
 decision (a name, a doc comment, a split); then `help` says what to write.  This is a policy, not a mechanical
 guarantee: the engine accepts a lint-only rule.  A rule matches only shapes whose fix
 keeps the meaning and is idempotent.  Rules read the syntax tree only, so `fmt` and `check` agree and no sema is
-needed.  `charmi fix` runs the same `.Rewrite` rules with type facts and verifies them: a fix that makes the
+needed.  `charmi code fix` runs the same `.Rewrite` rules with type facts and verifies them: a fix that makes the
 program fail to type-check is rolled back per site.
 
 ## Why
@@ -63,8 +64,8 @@ program fail to type-check is rolled back per site.
   and writes files gives the editor, `check`, `fmt` and `fix` one rule set.  Plugin rules are constant data read by
   charmc itself (sandboxed, deterministic, cached by content, no build step), except `where` and `fix` code;
   rewrites are applied first and the formatter runs on the result, so a template needs no layout care.
-- **Tests are the specification.**  Golden pairs for every syntactic form (`tests/fmt`); recorded cases from the
-  former round-trip and whitespace-fuzz suites (`tests/charmc/goldens/fmt/cases.jsonl`); plugin tests; and
+- **Tests are the specification.**  Golden pairs for every syntactic form (`tests/fmt`); recorded round-trip and
+  whitespace-fuzz cases (`tests/charmc/goldens/fmt/cases.jsonl`); plugin tests; and
   `fmt --check` over the source trees in `./ci.sh`, which makes every checked-in file a fixed point.
 
 ## Alternatives rejected
@@ -83,7 +84,7 @@ program fail to type-check is rolled back per site.
 - **Style rules as prose in `docs/style.md`.**  A rule nobody checks drifts; each rule is a lint with a fix.
 - **A separate style-checking tool per rule.**  New matchers were avoided where a plugin naming a matcher an older
   charmc does not know fails to load, so the rules that need more than the existing matchers stay in
-  `tools/style_lint.py` for now, with a temporary baseline of known offenders.
+  `tools/style_lint.py`, with a baseline of known offenders.
 
 ## Consequences
 
@@ -106,5 +107,5 @@ program fail to type-check is rolled back per site.
   to running sema in `fmt`.
 - A need for comments attached to nodes (a doc-comment-aware refactoring tool): the trivia lists would be replaced
   by a CST.
-- Real pressure for a width or indent setting from a large downstream user: only then would a knob be considered,
+- Real pressure for a width or indent setting from a large project: only then would a knob be considered,
   and it would be a per-package setting, not per file.
