@@ -15,6 +15,9 @@ check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed import
   outputs for stage tests; a module's unit tests are `test` blocks at its end.
 - A directory's public surface is what its `TODO.md` lists under "Surface".  Everything else is private to the
   directory; another directory that needs more asks for the surface to grow.
+- There are no re-exporting root modules.  An item is imported from the module that defines it
+  (`import base.stop.Stop`); where a contract writes `base.Stop` it names the item.  Each module's doc comment
+  starts with the list of what it exports.
 - Error sets: a function that can fail because the *input program* is wrong reports a diagnostic and continues with
   a recovery value; it does not return an error.  A function returns an error only for failures of the compiler's
   own environment (out of memory, cancelled, an internal inconsistency, a construct not implemented yet).  The
