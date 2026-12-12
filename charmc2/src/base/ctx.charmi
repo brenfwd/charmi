@@ -1,0 +1,161 @@
+// base.ctx: what a job carries through the stages: its scratch memory, the session's symbols, the
+// cancellation flag, and the reason it stopped.
+
+import base.stop.Stop
+import base.symbols.Symbols
+import std.heap
+import std.sync.Atomic
+import std.sync.Mutex
+import std.testing
+
+/// One job's arena.  The job runner creates it, lends it to the stages through the job's `Ctx` and
+/// releases it when the job ends: nothing allocated from it outlives the job, so what a stage hands on
+/// is copied out or interned first.  Linear: it must be released with `deinit`.
+pub const Scratch = linear struct {
+    arena: heap.Arena,
+
+    /// An empty arena that takes its chunks from `backing`.
+    pub fn init(backing: Allocator) Stop!Scratch {
+        Ok(Scratch { arena: heap.Arena.init(backing)? })
+    }
+
+    /// Frees everything allocated from it.
+    pub fn deinit(self: Scratch) void {
+        let Scratch { arena } = self
+        arena.deinit()
+    }
+
+    /// The arena as an allocator; it borrows the scratch.  Freeing through it is optional.
+    pub fn allocator(self: &Scratch) Allocator { self.arena.allocator() }
+
+    /// The bytes allocated from it so far.
+    pub fn used(self: &Scratch) usize { self.arena.used() }
+
+    /// Frees everything but keeps the memory for the next job of the same worker.
+    pub fn reset(self: &mut Scratch) void { self.arena.reset() }
+}
+
+/// Why a job stopped with `Stop.Bug` or `Stop.Unimplemented`: the driver turns it into the
+/// internal-error diagnostic or the not-implemented line.
+pub const StopReason = struct {
+    /// `Bug` or `Unimplemented`.
+    pub stop: Stop,
+    /// The static description given where the job stopped.
+    pub what: []u8,
+}
+
+/// What every stage receives besides its inputs.  One per job, made by the job runner and passed down
+/// as `ctx: &Ctx`.
+pub const Ctx = linear struct {
+    /// The job's arena: `ctx.scratch.allocator()`, or `ctx.alloc()`.
+    pub scratch: &Scratch,
+    /// The session's symbols.
+    pub symbols: &Symbols,
+    cancelled: &Atomic(bool),
+    reason: Mutex(?StopReason),
+
+    /// The context of a job.  `cancelled` is the flag the driver sets to cancel it.
+    pub fn init(scratch: &Scratch, symbols: &Symbols, cancelled: &Atomic(bool)) Ctx {
+        Ctx { scratch, symbols, cancelled, reason: Mutex(?StopReason).init(None) }
+    }
+
+    /// Ends the job's context; the reason it stopped for, when a stage recorded one.
+    pub fn finish(self: Ctx) ?StopReason {
+        let Ctx { scratch: _, symbols: _, cancelled: _, reason } = self
+        reason.into_inner()
+    }
+
+    /// The job's scratch allocator.
+    pub fn alloc(self: &Ctx) Allocator { self.scratch.allocator() }
+
+    /// `Err(.Cancelled)` once the job is cancelled: one relaxed load.  Every loop over a
+    /// program-sized collection calls `ctx.check()?` at least once per declaration or basic block.
+    pub fn check(self: &Ctx) Stop!void {
+        if self.cancelled.load(.Relaxed) { return Err(.Cancelled) }
+        Ok()
+    }
+
+    /// An internal inconsistency: `return Err(ctx.bug("a block without a terminator"))`.  `what`
+    /// names the broken invariant; the first reason of a job is the one kept.
+    pub fn bug(self: &Ctx, comptime what: []u8) Stop {
+        self.record(StopReason { stop: .Bug, what })
+    }
+
+    /// A construct this compiler does not handle yet: `return Err(ctx.unimplemented("select"))`.
+    pub fn unimplemented(self: &Ctx, comptime what: []u8) Stop {
+        self.record(StopReason { stop: .Unimplemented, what })
+    }
+
+    // Keeps `reason` unless one is already kept; its `stop`, to return.
+    fn record(self: &Ctx, reason: StopReason) Stop {
+        var kept = self.reason.lock()
+        defer kept.unlock()
+        let slot = kept.get_mut()
+        if *slot is None { *slot = Some(reason) }
+        reason.stop
+    }
+}
+
+fn stage(ctx: &Ctx, fail: bool) Stop!u32 {
+    ctx.check()?
+    if fail { return Err(ctx.bug("the stage was asked to fail")) }
+    defer var xs = List(u32).init(ctx.alloc())
+    xs.push(41)?
+    Ok(*(xs.first() ?? &0) + 1)
+}
+
+test "a stage allocates from the scratch arena and returns" (alloc: Allocator) {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    let result = stage(&ctx, false)
+    let reason = ctx.finish()
+    expect result is Ok(42)
+    expect reason is None
+    _ = scratch.allocator().alloc(u64, 100)?
+    expect scratch.used() >= 800
+    scratch.reset()
+    expect scratch.used() == 0
+}
+
+test "the first reason of a job is kept" (alloc: Allocator) {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    let result = stage(&ctx, true)
+    let later = ctx.unimplemented("select")
+    let reason = ctx.finish() ?? return Err(testing.fail("no reason was kept"))
+    expect result is Err(Stop.Bug)
+    expect later == Stop.Unimplemented
+    expect reason.stop == Stop.Bug
+    expect reason.what == "the stage was asked to fail"
+}
+
+test "unimplemented is recorded with its own stop" (alloc: Allocator) {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    let stop = ctx.unimplemented("select")
+    let reason = ctx.finish() ?? return Err(testing.fail("no reason was kept"))
+    expect stop == Stop.Unimplemented
+    expect reason.stop == Stop.Unimplemented and reason.what == "select"
+}
+
+test "check stops a cancelled job" (alloc: Allocator) {
+    defer var scratch = Scratch.init(alloc)?
+    defer let symbols = Symbols.init()?
+    defer let cancelled = Atomic(bool).init(false)
+    let ctx = Ctx.init(&scratch, &symbols, &cancelled)
+    let before = ctx.check()
+    cancelled.store(true, .Relaxed)
+    let after = ctx.check()
+    let result = stage(&ctx, false)
+    let reason = ctx.finish()
+    expect before is Ok(_)
+    expect after is Err(Stop.Cancelled)
+    expect result is Err(Stop.Cancelled)
+    expect reason is None
+}
