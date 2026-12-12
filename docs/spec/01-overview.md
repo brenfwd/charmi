@@ -12,7 +12,7 @@ Charmi is a compiled systems language with **linear types**, **types as comptime
 
 ### Non-goals (v1)
 
-- Garbage collection, exceptions, inheritance (3.5 interfaces are structural method sets with no subtyping), implicit conversions, operator overloading beyond a fixed trait-free set, macros beyond comptime.
+- Garbage collection, exceptions, inheritance (3.5 interfaces are structural method sets with no subtyping), implicit conversions, operator overloading (operators apply to the built-in types, to a `distinct` type through the operator set it declares, and as the derived `==` of structs and enums (3), nowhere else: `+` on a struct is T0006 even when it has an `add` method), macros beyond comptime.
 - Full theorem proving. Safety proofs use range types and simple flow facts, not an SMT solver.
 - Currying and implicit partial application: write a closure with explicit captures (3.3) or a pipeline (section 2, Pipelines).
 
