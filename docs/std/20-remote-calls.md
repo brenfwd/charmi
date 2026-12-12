@@ -2,7 +2,7 @@
 
 A service is declared once, as a struct of function types; the server's dispatcher, the typed client call, the wire envelope and the access policy are derived from it by comptime reflection (as `std.wire` derives codecs).  The in-process transport still encodes every call to bytes and decodes it, so the codec, limits and policy are exercised exactly as a network would; the byte-stream transports (TCP, unix sockets) run under a pipe stack and the `Security` seam, mTLS with a generated per-user dev CA is the default, and deadlines and cancellation travel with the call.
 
-```
+```charmi
 import std.rpc
 
 pub const KvError = enum { NotFound }
@@ -36,7 +36,7 @@ match kv.get("zz") { Err(KvCallError.App(KvError.NotFound)) => .., .. }
 - **Errors.**  `kv.get(..)` returns `rpc.CallError(Role, E)!T`: `App(E)` is the service's own error enum (it crosses the wire as itself), `Transport(rpc.Error)` (too large, malformed, a wire error), `Unauthenticated`, `PermissionDenied(Role)`, `NoSuchMethod`.  Every variant lifts with `?` through `@from`; a method that returns no error enum has a `CallError` without `App`, so one function can `?` calls of different methods.
 - **Test identities.**  `rpc.local`'s in-process peer is `rpc.ClientOptions(KvRole) { identity: rpc.TestIdentity(KvRole) { name, roles }, anonymous: false }`; the default is an authenticated peer `local` with no role, which is enough for a service without roles.  `ServerOptions` holds `listen`, `security`, `max_frame`, `limits`, `clock`, `observer`, the error-log settings below, `max_conn_age` (the longest a connection keeps calling; its next call after that closes it, so the client reconnects and re-authenticates) and `peer_check` (`rpc.peer_check(T, &check)`: asked before every call whether the peer may still call; a no closes the connection, so a revocation reaches live connections).
 - **Network transports.**  A connection is a byte stream (`net.TcpStream`, `net.UnixStream`) under a pipe stack: the framing layer (4-byte big-endian length, `max_frame` enforced from the prefix before the body is read), with the layers of a sealing `Security` (mTLS) below it.  `listen:` is a string: `"local"` (default, in-process), `"127.0.0.1:7000"` / `"[::1]:0"` (an IP literal) or `"unix:/run/kv.sock"`; anything else is `Error.BadAddress`.
-  ```
+  ```charmi
   var lis = rpc.listen(env, options())?            // `options()` builds the `rpc.ServerOptions` (each call consumes one)
   defer lis.close()                                   // a unix socket's file is removed
   var server = rpc.serve(env, Kv.bind(&mut store), options())?
@@ -47,7 +47,7 @@ match kv.get("zz") { Err(KvCallError.App(KvError.NotFound)) => .., .. }
   **One client type.**  `rpc.Client(Svc)` is keyed by the service; the transport is chosen where it is made (`rpc.local(&mut server)` in-process, `rpc.dial(env, Kv, address)?` over a connection), so a function taking `kv: &mut rpc.Client(Kv)` runs unchanged against both, and a test against `rpc.local` covers what the network client sends.  It is linear: `deinit` closes the connection, if any.
   `rpc.serve_in(alloc, ..)`, `rpc.listen_with(&net_capability, ..)` and `rpc.dial_with(&net_capability, alloc, ..)` are the forms for code with no `Env` (tests); the last two are plaintext only.  `lis.local_addr()` gives the TCP address (the port of `"127.0.0.1:0"`).  A bad connection (an oversized frame, a reset) ends that connection only: `accept_one` returns its error, `run` drops it and accepts the next.  Connections are served one at a time (the handlers borrow the store mutably).
 - **The hobby rung: mTLS with a generated dev CA.**  On a network address the default `security:` is `rpc.mtls()`: TLS 1.3 only (aws-lc), no 0-RTT, ALPN `charmi-rpc/1` both ways, a client certificate required and verified.  With no files it uses the **per-user dev CA**: on first use std makes a P-256 CA at `$XDG_CONFIG_HOME/charmi/rpc/dev-ca.{key,pem}` (else `$HOME/.config/...`; directory 0700, key 0600, written to an `O_EXCL` temporary, fsync'ed and published with `link(2)`, so two processes agree on one key) and reuses it; each `listen`/`dial` issues a 24 h leaf from it (server: `localhost`, `127.0.0.1`, `::1`; client: `spiffe://dev.local/user/<uid>`), and each side trusts only that CA, so only the same user's programs connect.  Zero configuration:
-  ```
+  ```charmi
   var lis = rpc.listen(env, rpc.ServerOptions { listen: "127.0.0.1:7000" })?   // mTLS, dev CA
   defer lis.close()
   var server = rpc.serve(env, Kv.bind(&mut store), rpc.ServerOptions { listen: "127.0.0.1:7000" })?

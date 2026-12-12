@@ -5,7 +5,7 @@ A connection is a stack of layers, lowest first: **byte layers** (a stream ciphe
 frames.  Declare the stack once, as a struct whose `pub` fields are the layers; reading and writing both come from
 it:
 
-```
+```charmi
 import std.collections.List
 import std.io
 import std.pipe
@@ -35,7 +35,7 @@ loop {
 Every `pipe` example below elides the `main`; in a program it is this once (an `&Env` and a `dyn io.Writer` over its
 stdout), and text is written with `fmt(..).write_to(w)?` (`import std.str.fmt`):
 
-```
+```charmi
 pub fn main(env: &Env) !void {
     var stdout = env.stdout()
     run(dyn io.Writer(&mut stdout))              // run(w) holds the stacks; `?` inside it, the error comes back here
@@ -56,7 +56,7 @@ Server with different layers link up).  A frame is a view that lives until the n
 copies it before writing (`write_frame(f)` straight from `next` is B0001: the frame borrows the stack that `write_frame`
 needs mutably):
 
-```
+```charmi
 var copy = List(u8).init(heap.page())
 defer copy.deinit()
 while true {
@@ -92,7 +92,7 @@ the next frame written.
 bytes, and each is the stack's first layer (finding a boundary needs the bytes as the transport sent them, so a byte
 layer below one is a compile error):
 
-```
+```charmi
 const Http = pipe.Stack(struct { pub lines: pipe.Lines(8192) })               // LF or CRLF in, CRLF out
 const Rec  = pipe.Stack(struct { pub rec: pipe.Delimited("\0", 4096) })       // frames end with these bytes
 const Udp  = pipe.Stack(struct { pub dg: pipe.Datagrams(1200), pub codec: pipe.Codec(P) })
@@ -112,7 +112,7 @@ keeps message boundaries (UDP, a queue): `link.feed_datagram(bytes)?` takes one 
 The layers above (frame layers, `Codec`) are the same over every framer, so one message layer serves a datagram
 transport and a 2-byte length prefix (tests/run/pipe_datagram.charmi).  `pipe.Mqtt(max)` cuts MQTT packets (a type byte, a remaining length of 1..4 bytes, then the rest; the frame is the whole packet), and `pipe.WebSocket(max)` and `pipe.Http(max)` are scanning framers too.  A framer of your own declares `SCAN = true`; this is `pipe.Mqtt`'s `scan` written out:
 
-```
+```charmi
 pub const Mqtt = struct {                              // MQTT: a type byte, a varint length, then that many bytes
     pub const LEVEL: pipe.Level = .Framer
     pub const NAME: []u8 = "mqtt"                      // names the stack's errors ("mqtt: frame 0: ..")
@@ -181,7 +181,7 @@ moves the bytes the transport already delivered but `old` has not cut (the first
 in the same read as the request that asked for it) and the output not yet sent (the `101` response) into `new`, in
 order, and empties `old`.  `NotAtBoundary` while a byte layer has already decoded part of the next frame.
 
-```
+```charmi
 let head = lines.next()? ?? return Ok()            // "UPGRADE binary"
 lines.write_frame("OK")?                           // goes out first, from `bin.output()`
 lines.upgrade_to(Binary, &mut bin)?                // `bin` reads the rest, whole or half a frame in
@@ -206,7 +206,7 @@ inside frame 0: switch between frames, after `next` returns one".  `e.fault()` g
 methods of its level; std's layers are written the same way.  Give it `pub fn init() Self` if `Stack.init` should
 build it.
 
-```
+```charmi
 // A byte layer: a stream transform, in place (both directions).
 pub const Xor = struct {
     pub const LEVEL: pipe.Level = .Bytes
@@ -291,7 +291,7 @@ framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `
 `pipe.Switch` and switch them on with `link.enable_key(T, key)?`, which takes a `crypto.Secret` (consumed: the stack
 wipes it once both directions are made, so one key is not enabled twice by accident).
 
-```
+```charmi
 const Io = pipe.Stack(struct {
     pub crypt: pipe.Switch(cipher.Aes128Cfb8),                     // a legacy protocol: key = IV = the shared secret
     pub framing: pipe.Framed(MC, FRAME),
@@ -333,7 +333,7 @@ handshake (its secret is wiped; a second use is a use-after-move error); a hello
 small-order point `AuthFailed`.  The exchange is not authenticated by itself: sign the hellos (`auth.Signed`) or check
 the peer's key out of band.
 
-```
+```charmi
 let hs = cipher.Handshake(Seal).start(env)?
 let sent = link.write_frame(&hs.hello())           // `hs` is linear: `finish` consumes it on every path
 // .. `peer`: the peer's hello, the next frame read ..
@@ -351,7 +351,7 @@ wraps), the ratchet is one-way, and a reader refuses a frame past a bound that d
 expected 1`).  Both bounds are required: a zero bound is a compile error.  `link.rekey(T)` of a layer without `rekey`
 is a compile error too.
 
-```
+```charmi
 const Seal = cipher.Rekeyed(.ChaCha20Poly1305, .Client, cipher.Rekey { frames: 1 << 20, bytes: 1 << 30 })
 pub seal: pipe.Switch(Seal),
 link.enable_key(Seal, key)?
@@ -369,7 +369,7 @@ order.  Tags are compared in constant time.  `Mac` is keyed like the AEADs (`ena
 signs with your key pair and verifies with the peer's public key, so it goes on with `enable_each`.  Outside a
 `pipe.Switch` either is a compile error naming the fix.
 
-```
+```charmi
 const Sig = auth.Signed(sign.Ed25519, .Client)
 const Io = pipe.Stack(struct {
     pub sum: auth.Hash(.Sha256),

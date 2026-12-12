@@ -108,7 +108,7 @@ IP, MQTT).  Decode reads each field's bits unsigned (a signed field is sign-exte
 is outside 0..15 (4 bits, at byte 2)").  A run that does not fill whole bytes is a compile error naming its last field and the
 reserved field to add.  A reserved gap is a field of its own (encode writes what it holds):
 
-```
+```charmi
 pub const Flags = struct {                  // DNS: QR opcode(4) AA TC RD RA Z(3) RCODE(4)
     @wire.bits(1) pub qr: bool,   @wire.bits(4) pub opcode: u8,
     @wire.bits(1) pub aa: bool,   @wire.bits(1) pub tc: bool,
@@ -126,7 +126,7 @@ version).  The flag must be an earlier field of the same struct, or `"outer.flag
 struct field `outer` (a compile error says so; MQTT PUBLISH's `qos` lives in a fixed-header struct and the packet id
 is `@wire.present_if("header.qos") pub id: ?u16`, see tests/run/wire_bits.charmi `MqttPublish`):
 
-```
+```charmi
 pub const WsHead = struct {                 // WebSocket: FIN RSV(3) opcode(4) MASK len(7), then the masking key
     @wire.bits(1) pub fin: bool,  @wire.bits(3) pub rsv: u8,  @wire.bits(4) pub op: Opcode,
     @wire.bits(1) pub mask: bool, @wire.bits(7) pub len: u8,
@@ -141,7 +141,7 @@ same struct; decode reads the source first and uses it, encode **derives** it (a
 list, a size patched in once the field is written), so the struct's value never disagrees with its body.  Give the
 source a default (`= 0`) and a struct literal leaves it out:
 
-```
+```charmi
 pub const Backend = enum {                  // Postgres: the type byte picks the body
     @wire.when(b'Z' as i64) Ready(u8),
     @wire.when(b'C' as i64) @wire.field(.CStr, max = 64) Complete([]u8),
@@ -170,7 +170,7 @@ dotted `"header.kind"` field inside an earlier free struct (matching `@wire.pres
 its bit slot (or a copy of the nested header) and checks every `@wire.when(n)` fits the bit width at compile time
 (e.g. a Minecraft command node packing its 2-bit kind alongside flags in one byte, tests/run/wire_tagged_bits.charmi):
 
-```
+```charmi
 pub const NodeFlags = struct {
     @wire.bits(4) pub extra: u8 = 0,
     @wire.bits(1) pub has_redirect: bool = false,
@@ -259,7 +259,7 @@ rest of the input.
 **Custom codecs**.  A struct or enum that defines its own wire form has two methods, found by reflection
 (no interface to implement; a type may have only one, e.g. a decode-only inbound type):
 
-```
+```charmi
 pub const Position = struct {          // a game protocol: x 26 bits, z 26, y 12 in one big-endian u64
     pub x: i32, pub y: i32, pub z: i32,
 
@@ -306,7 +306,7 @@ Error!?E` gives `None` for those ids (their fields unread); `wire.skipped(E)` is
 asks one.  In the example, `MC` is the `Protocol` defined at the top of this section, `payload` is the packet's `[]u8`
 (a slice of the received bytes), and `Ctx.at(conn.version)` picks the version (`Ctx.LATEST` when the protocol has none):
 
-```
+```charmi
 import std.wire
 import std.wire.*
 
@@ -351,7 +351,7 @@ and at most `max`.  `next_frame(proto, f, data, &mut r)` returns the next frame'
 negative, over `max` or under `min` is an error as soon as the prefix is complete, before the body arrives.  To send,
 `let at = out.mark()`, write the message, then `end_frame(proto, f, &mut out, at)` puts the length in front:
 
-```
+```charmi
 const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
 
 var r = In { pos: 0 }
