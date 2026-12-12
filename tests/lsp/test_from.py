@@ -2,7 +2,7 @@
 reports no error; hover on a `?` whose error is lifted names the source and the variant ("lifts `IoError` into
 `ConnError.Io`"); hover on a `?` over an option whose `None` lifts says "`None` becomes
 `ConnError.Closed`"; hover on a `?` over a free hand-back `(IoError, u32)` says it drops the handed-back value
-(decisions question-lift); hover on a `?` without a lift explains the operator only; hover on `@from` explains the attribute;
+; hover on a `?` without a lift explains the operator only; hover on `@from` explains the attribute;
 completion after `@` in an enum body offers `from`."""
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ class FromFeatureTest(unittest.TestCase):
         self.assertIn("into `ConnError`: `Closed` by name", h)
 
     def test_hover_on_a_free_hand_back_try(self):
-        # A free hand-back `(IoError, u32)` propagates `IoError` alone (decisions question-lift).
+        # A free hand-back `(IoError, u32)` propagates `IoError` alone.
         h = self.hover("give(c)?", len("give(c)"))
         self.assertIn("drops the value the error hands back and propagates `IoError`", h)
         self.assertIn("lifts `IoError` into `ConnError.Io`", h)

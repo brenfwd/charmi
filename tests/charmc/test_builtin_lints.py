@@ -1,4 +1,4 @@
-"""The built-in lint rules of charmc (decision builtin-lints; docs/tooling.md "Built-in rules").
+"""The built-in lint rules of charmc (docs/tooling.md "Built-in rules").
 
 Each rule has a fixture tests/fmt_builtin/NAME.charmi (matches, then `// Not:` cases) with two goldens:
 NAME.findings (`charmc fmt --rule builtin --check`: only NAME's findings) and NAME.fixed (after `charmi code fix` until

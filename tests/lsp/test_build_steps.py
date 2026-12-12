@@ -1,4 +1,4 @@
-"""The language server and build steps (decision build-steps): it never runs a step; it notes, at the
+"""The language server and build steps: it never runs a step; it notes, at the
 `@embed_dir` call, a step that the next build would run."""
 
 from __future__ import annotations

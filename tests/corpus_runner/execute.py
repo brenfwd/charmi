@@ -42,12 +42,12 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
         return run_case_once(case, opts)
     if case.name == opts.cache_twice_debug:
         opts = copy.copy(opts)
-        opts.variants = opts.variants + [["-g"]]  # one case also with DWARF (D-440)
+        opts.variants = opts.variants + [["-g"]]  # one case also with DWARF
     first, first_more = run_case_once(case, opts)
     second, second_more = run_case_once(case, opts)
     # The third build runs the front end again with the `build` namespace off:
     # the object comes from `obj` (and the CIR checkers' results from `check`
-    # once phase 12b has it, D-446).
+    # once phase 12b has it).
     third_opts = copy.copy(opts)
     third_opts.compiler_env = dict(opts.compiler_env)
     third_opts.compiler_env["CHARMI_CACHE_ONLY"] = "ast,check,obj"
@@ -75,7 +75,7 @@ def remote_leg_selected(case: TestCase, opts: Options) -> bool:
 def remote_leg(case: TestCase, opts: Options, first: Result, first_more: Result | None) -> list:
     """The remote leg of ``--cache-twice`` (phase 12l): a writer, then a reader, of a ``file://`` remote in a
     temporary directory, each with its own empty local cache; their results join the comparison with the first
-    build's (a remote hit is byte for byte a local compile: spec 8.7, D-440)."""
+    build's (a remote hit is byte for byte a local compile: spec 8.7)."""
     out = []
     with tempfile.TemporaryDirectory(prefix="charmi-remote-leg-") as d:
         remote = os.path.join(d, "remote")
@@ -134,7 +134,7 @@ def run_case_once(case: TestCase, opts: Options) -> tuple[Result, Result | None]
         sets = opts.variants + opts.also_variants
         n = len(opts.variants)
         with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
-            builds = compile_variants(case, opts, sets, tmp, None)
+            builds = compile_variants(case, opts, sets, tmp)
             main = judge_variants(case, spec, opts, opts.variants, builds[:n])
             more = judge_variants(case, spec, opts, opts.also_variants, builds[n:])
         return with_messages(case, spec, opts, main), more

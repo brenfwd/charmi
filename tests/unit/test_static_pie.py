@@ -1,4 +1,4 @@
-"""Static-PIE executables (docs/checklists/phase7f-static-pie.md)
+"""Static-PIE executables
 .
 
 The tests without a libc (the readers, the post-link check on hand-made ELF
@@ -97,7 +97,7 @@ class PieLinkTests(unittest.TestCase):
         self.assertNotIn("-pthread", args)
         self.assertNotIn("-Wl,-z,now", args)
         self.assertIn("-Wl,-z,pack-relative-relocs", args)  # RELR
-        self.assertIn("-Wl,--gc-sections", args)  # output size (decision output-size)
+        self.assertIn("-Wl,--gc-sections", args)  # output size
         self.assertIn("-Wl,--strip-debug", args)  # no `-g`: the vendored archives' debug information goes
 
     def test_debug_build_keeps_debug_information(self):

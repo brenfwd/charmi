@@ -1,4 +1,4 @@
-"""std.awslc (decision awslc-vendor): the vendored aws-lc, built by tools/awslc_build.py.
+"""std.awslc: the vendored aws-lc, built by tools/awslc_build.py.
 
 * Always run: the pin (version, sha256, URL), the recipe hash and the entry name.
 * The package tests/awslc (known-answer tests of the raw bindings) is built ``--static`` with no

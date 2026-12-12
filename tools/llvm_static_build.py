@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds LLVM, clang and lld as static libraries against LLVM-libc and libc++: what a fully static charmc links
-(decision dlopen, slice 3; CLAUDE.md "Fully static").
+(slice 3; CLAUDE.md "Fully static").
 
     uv run python tools/llvm_static_build.py [--arch x86_64|aarch64] [--jobs N] [--cache DIR] [--lto] [--keep-build]
 

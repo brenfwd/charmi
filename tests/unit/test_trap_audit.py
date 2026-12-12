@@ -19,10 +19,6 @@ the ``charmc test std`` program, built in test mode (the generated runner
 ``charmi:test_main`` and its start-up included).  ``AuditRuleTests``
 checks the audit itself on hand-written IR.
 
-./ci.sh's full tier audits the single-file run programs during its corpus
-stage's own compiles (tests/run_tests.py ``--trap-audit``,
-tests/trap_audit_hook.py) and sets ``CHARMI_TRAP_AUDIT=corpus`` for its unit
-stage: ``test_every_program`` then audits only the other programs.
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Embedded std and vendored libraries (decision embed-vendored):
+"""Embedded std and vendored libraries:
 - `std` is packed into `std.cvp.000` (indexed per-file `CVP2`) and served straight from memory through the
   virtual `std:` root — zero files extracted for builds, checks, or tests; LSP go-to-definition lazily extracts
   into `$XDG_CACHE_HOME/charmi/std-<digest>` only on navigation to a stdlib symbol.

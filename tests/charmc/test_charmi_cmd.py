@@ -36,7 +36,7 @@ from tests import gitrepo  # noqa: E402
 
 TIMEOUT = 300.0
 
-# What `charmi new` / `init` add to charmi.toml (decision manifest-lints).
+# What `charmi new` / `init` add to charmi.toml.
 NEW_LINTS = "\n[lints]\nmax_file_lines = 1000\n\n[audit]\ndeny_unsafe = true\n"
 
 

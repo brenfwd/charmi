@@ -1,5 +1,5 @@
 """`--c-malloc=scudo|charmi`, Charmi's allocator for the C code of a
-static build (spec 8.3; docs/checklists/phase7g-c-allocator.md).
+static build (spec 8.3).
 
 Without a built LLVM-libc:
 

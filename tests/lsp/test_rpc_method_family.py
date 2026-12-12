@@ -1,4 +1,4 @@
-"""The language server on std.rpc's client method family (decision method-family): `kv.get` shows the real signature
+"""The language server on std.rpc's client method family: `kv.get` shows the real signature
 with parameter names and the field's doc, though the service struct is anonymous and inline in `rpc.Service`."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""`charmi test --sim [--seed N]` (decision deterministic-sim, std.sim), from the outside: a seeded fiber
+"""`charmi test --sim [--seed N]` (std.sim), from the outside: a seeded fiber
 scheduler per test, the seed printed, and a failure replayed exactly by the command printed under it.
 
     uv run python -m unittest tests.charmc.test_sim   (CHARMC=path overrides the binary)

@@ -1,4 +1,4 @@
-"""Patches of a vendored dependency (third_party/deps.toml ``patches``; docs/internals/index.md "Patching a vendored
+"""Patches of a vendored dependency (third_party/deps.toml ``patches``; docs/internals/14-standard-library.md "Patching a vendored
 library").  Stdlib only.
 
 An entry's ``patches`` names a directory of this repository, or a list of them, holding git-format patches

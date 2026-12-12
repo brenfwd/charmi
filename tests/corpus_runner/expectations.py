@@ -39,7 +39,7 @@ class Expectations:
         # expect-message (file or None for this file, code, line, text).
         self.messages: list[tuple[str | None, str, int, str]] = []
         self.problems: list[str] = []  # malformed headers (test bugs)
-        # Phase 5f (D-263): how a run test's program runs and what its
+        # Phase 5f: how a run test's program runs and what its
         # standard error must be.  ``stderr`` None: unchecked; ``stdin``
         # None: /dev/null.
         self.stderr: str | None = None
@@ -47,24 +47,24 @@ class Expectations:
         self.run_args: list[str] = []
         self.has_run_args = False
         self.run_env: list[tuple[str, str]] = []
-        self.run_timeout: float | None = None  # `// run-timeout: SECONDS`, unscaled (D-2779)
-        # Phase 6a (D-338): `// c-source: FILE.c` -- C files (relative to
+        self.run_timeout: float | None = None  # `// run-timeout: SECONDS`, unscaled
+        # Phase 6a: `// c-source: FILE.c` -- C files (relative to
         # the test) compiled with `cc -c` at each build's -O level and
         # linked through `--link-arg`.
         self.c_sources: list[str] = []
-        # Phase 6b (D-340): `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`
+        # Phase 6b: `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`
         # -- `charmc bindgen` run before the build (HEADER relative to the
         # test unless absolute), MODULE written to a directory added with
         # `-I`; skipped (reported as passing) under CHARMI_SKIP_BINDGEN=1.
         self.bindgens: list[list[str]] = []
-        # `// run-hosts: NAME...` (decisions D-518): the test is about these
+        # `// run-hosts: NAME...`: the test is about these
         # architectures or OSes (`x86_64`, `aarch64`, `linux`, `macos`,
         # `wasm32`, `wasi`) and is skipped (reported as passing, saying so) on
-        # a host that is none.  The wasm corpus (tests/unit/test_wasm.py, D-1947)
+        # a host that is none.  The wasm corpus (tests/unit/test_wasm.py)
         # runs a test whose list names neither `wasm32` nor `wasi` only when
         # it has no list: `// run-hosts: linux macos` keeps a test off wasm.
         self.hosts: list[str] = []
-        # `// expect-compiler: charmc` (phase 8za, D-1366): None for every
+        # `// expect-compiler: charmc` (phase 8za): None for every
         # compiler.
         self.compiler: str | None = None
 
@@ -266,7 +266,7 @@ def parse_expectations(text: str) -> Expectations:
 
 
 def location_fits(m: re.Match[str], file_group: int) -> bool:
-    """`at fn NAME` names a std function, so it needs `in <std>/FILE` (D-1482)."""
+    """`at fn NAME` names a std function, so it needs `in <std>/FILE`."""
     return m.group(3) is None or (m.group(file_group) or "").startswith(STD_PREFIX)
 
 
@@ -360,7 +360,7 @@ def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]
     for f, code, line in sorted(warned & expected, key=triple_key):
         problems.append(f"{describe_error(f, code, line, entry)} is expected both as an error and as a warning")
     if kind == "test":
-        # `tests/test` (D-217): errors (compile errors stop the run: exit 1,
+        # `tests/test`: errors (compile errors stop the run: exit 1,
         # no report) and warnings are expected with markers, next to the
         # report and the exit status.
         expected = expected | warned

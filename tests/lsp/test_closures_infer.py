@@ -143,7 +143,7 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertIn("half: u64", self.hover("let half", len("let ")))
         # the call hovers as its instance: the result is the closure's
         self.assertIn(") u64", self.hover("apply_any(6", 1))
-        # decision closure-try-infer: `?` in the body infers an error-union result, shown on the closure and the call
+        # `?` in the body infers an error-union result, shown on the closure and the call
         self.assertIn("{ Zero }!u32", self.hover("let fallible", len("let ")))
         self.assertIn("{ Zero }!u32", self.hover("let tried", len("let ")))
         self.assertIn("{ Zero }!u32", self.hover("apply_any(5", 1))
@@ -158,7 +158,7 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertNotIn("impl !", sig)
 
     def test_var_capture(self):
-        # decision closure-var-capture: a `|var c|` capture hovers with its type in the list and in the body, and
+        # a `|var c|` capture hovers with its type in the list and in the body, and
         # the returned closure's `var` binding has its type
         self.assertIn("c: u32", self.hover("fn |var c|", len("fn |var ")))
         self.assertIn("c: u32", self.hover("c +%= 1", 0))

@@ -1,5 +1,5 @@
 """Unit tests for: ``@embed_file`` (spec 6.1, 7.6;
-; docs/checklists/phase4d-embed-file.md).
+).
 
 Every program is written to a fresh temporary directory, so the file
 system cases (symbolic links, a FIFO, an unreadable file, a file over the

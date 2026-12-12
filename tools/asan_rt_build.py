@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds AddressSanitizer's runtime as a static archive against LLVM-libc: the runtime `charmc build --static
---sanitize=address` links (decision sanitizers).  No shared library, no dynamic loader, no `LD_PRELOAD`.
+--sanitize=address` links.  No shared library, no dynamic loader, no `LD_PRELOAD`.
 
     uv run python tools/asan_rt_build.py [--arch x86_64|aarch64|all] [--jobs N] [--cache DIR] [--libc DIR]
 

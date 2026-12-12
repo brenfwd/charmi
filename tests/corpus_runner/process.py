@@ -2,23 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
-import sys
-import time
 
-from .constants import DEFAULT_COMPILE_TIMEOUT, DEFAULT_RUN_TIMEOUT, ROOT, TESTS_DIR
+from .constants import DEFAULT_COMPILE_TIMEOUT, DEFAULT_RUN_TIMEOUT, ROOT
 from .cases import TestCase
 
 
 class Options:
     def __init__(self) -> None:
         self.compiler: list[str] = []
-        # Forked compiles (tests/forkserver.py) when ``compiler`` is the
-        # default; None: a ``compiler`` process per compile.
-        self.server: object = None
-        self.server_tmp = ""  # where the forked compiles' output files go
         self.compile_timeout = DEFAULT_COMPILE_TIMEOUT
         self.run_timeout = DEFAULT_RUN_TIMEOUT
         self.verbose = False
@@ -33,13 +26,7 @@ class Options:
         self.sample_seed = ""
         # ``--no-shared-front-end``: a compile per flag set, as before.
         self.share_front_end = True
-        # ``--check-front-unchanged``: each shared front end is digested
-        # before and after every back end (tests/front_digest.py).
-        self.check_front = False
-        # ``--trap-audit``: the -O0 IR of the run programs
-        # ``trap_audit_hook.corpus_audits`` names is trap-audited.
-        self.trap_audit = False
-        # ``--cache-twice`` (phase 7c, D-440): every run/reject/test case is
+        # ``--cache-twice`` (phase 7c): every run/reject/test case is
         # judged twice, the second time from the build cache; the two results
         # must be the same.  ``cache_twice_debug`` names the one run case
         # that is also built with ``-g`` both times.
@@ -48,7 +35,7 @@ class Options:
         # Variables added to each compiler run's environment (``--cache-twice``'s
         # third build: ``CHARMI_CACHE_ONLY=ast,check,obj``).
         self.compiler_env: dict[str, str] = {}
-        # ``--cache-twice``'s remote leg (phase 12l, D-2090): every Nth case
+        # ``--cache-twice``'s remote leg (phase 12l): every Nth case
         # (by a stable hash of its name; 0: none, 1: all) is also built by a
         # writer and then by a reader of a ``file://`` remote, each with an
         # empty local cache of its own; the results must be the same.
@@ -84,7 +71,7 @@ class ProcResult:
 
 def compiler_env() -> dict[str, str]:
     """The environment for compiler runs: ``ROOT`` on ``PYTHONPATH``, so
-    ``charmc`` works from a package test's directory (D-108)."""
+    ``charmc`` works from a package test's directory."""
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = ROOT if old == "" else ROOT + os.pathsep + old
@@ -98,41 +85,19 @@ COMPILER_ENV = compiler_env()
 REMOTE_EVERY = 16
 
 
-def run_compiler(opts: Options, args: list[str], timeout: float, cwd: str,
-                 hooks: dict | None = None) -> ProcResult:
-    """``opts.compiler ARGS`` in ``cwd``: forked from the compile server
-    when there is one (the same output and exit status), else a process.
-    With ``hooks`` (the default compiler only), the compile process first
-    installs them (tests/corpus_hooks.py)."""
+def run_compiler(opts: Options, args: list[str], timeout: float, cwd: str) -> ProcResult:
+    """``opts.compiler ARGS`` in ``cwd`` as a process."""
     env = None
     if len(opts.compiler_env) > 0:
         env = dict(COMPILER_ENV)
         env.update(opts.compiler_env)
-    if opts.server is None:
-        if hooks is not None:
-            return run_process([sys.executable, os.path.join(TESTS_DIR, "corpus_hooks.py"), json.dumps(hooks)] + args,
-                               timeout, cwd, env=env)
-        return run_process(opts.compiler + args, timeout, cwd, env=env)
-    t0 = time.monotonic()
-    extra = opts.compiler_env if len(opts.compiler_env) > 0 else None
-    out = opts.server.run(args, cwd, timeout, opts.server_tmp, hooks, extra)  # type: ignore[attr-defined]
-    times = os.environ.get("CHARMI_SHARD_TIMES", "")
-    if times != "":
-        with open(times, "a", encoding="utf-8") as f:
-            f.write(f"{time.monotonic() - t0:.1f}\tcompile {' '.join(args[:2])}\t\t{out.cpu:.1f}\n")
-    res = ProcResult()
-    res.returncode = out.returncode
-    res.timed_out = out.timed_out
-    res.start_error = out.start_error
-    res.stdout = out.stdout
-    res.stderr = out.stderr
-    return res
+    return run_process(opts.compiler + args, timeout, cwd, env=env)
 
 
 def run_process(argv: list[str], timeout: float, cwd: str, stdin: str | None = None,
                 env: dict[str, str] | None = None) -> ProcResult:
     """Run ``argv``; ``stdin`` is fed to it (None: /dev/null, so nothing
-    can wait for input), ``env`` replaces the environment (D-263)."""
+    can wait for input), ``env`` replaces the environment."""
     res = ProcResult()
     try:
         if stdin is None:

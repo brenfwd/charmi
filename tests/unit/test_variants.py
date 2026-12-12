@@ -2,15 +2,7 @@
 ``driver.compile_front`` / ``driver.compile_variant``).
 
 tests/run_tests.py builds every run and test case at -O0 and with the
-variant flag sets of ./ci.sh from ONE front end.  That is only sound if the
-back end never changes what the front end produced: ``CodegenUnchangedTests``
-digests the program's CIR, its HIR and its call graph before codegen and
-after the back end of every flag set, over every run/test case of the
-corpus, and wants them unchanged (tests/front_digest.py says how).
-./ci.sh's full tier checks the same during its corpus stage's own
-``--variants`` compiles (``tests/run_tests.py --check-front-unchanged``)
-and runs its unit stage with ``CHARMI_FRONT_DIGESTS=corpus``, which skips
-``CodegenUnchangedTests``.  ``VariantsCliTests`` checks that what
+variant flag sets of ./ci.sh from ONE front end.  ``VariantsCliTests`` checks that what
 each set of ``--variants`` prints and exits with is what a compile with
 only its flags prints and exits with.
 """

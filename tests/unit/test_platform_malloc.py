@@ -1,5 +1,5 @@
 """The platform's malloc as the default process allocator, std's
-Gpa as the correctness allocator behind `--leak-check` (docs/checklists/phase7h-platform-malloc.md)
+Gpa as the correctness allocator behind `--leak-check`
 .
 
 * MallocFactTests: the Python cheaders module's "malloc" fact (`free_sized` when

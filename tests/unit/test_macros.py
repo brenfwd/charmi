@@ -79,7 +79,7 @@ class DeterminismTests(unittest.TestCase):
 
 @performance
 class PerformanceTests(unittest.TestCase):
-    """Bounds recorded in docs/decisions.md (CPU time, the fastest of up to
+    """Bounds recorded in.md (CPU time, the fastest of up to
     three runs, robust on a loaded machine)."""
 
     def best(self, fn: object, limit: float) -> float:

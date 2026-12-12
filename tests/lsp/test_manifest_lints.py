@@ -1,4 +1,4 @@
-"""Manifest lints in the language server (decision manifest-lints): `[lints] max_file_lines` (X0103) and
+"""Manifest lints in the language server: `[lints] max_file_lines` (X0103) and
 `[audit] deny_unsafe` (F0002) are diagnostics of the open file, with their help.
 
     uv run python -m unittest tests.lsp.test_manifest_lints

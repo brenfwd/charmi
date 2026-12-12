@@ -40,8 +40,8 @@ def main(argv: list[str]) -> int:
     if args.perf:
         return run_perf_tests(args.verbose)
     if args.compiler in ("", "charmc") and not args.lint:
-        # charmc, the compiler (D-1374): HEAD's charmc as the wasm route builds
-        # it (D-1951), against the expectations.
+        # charmc, the compiler: HEAD's charmc as the wasm route builds
+        # it, against the expectations.
         import compiler as charmc_compiler
         binary = charmc_compiler.charmc_binary()
         if not os.path.isfile(binary):
@@ -62,30 +62,6 @@ def main(argv: list[str]) -> int:
         opts.also_variants = parse_flag_sets(args.also_variants)
     opts.sample_seed = args.sample_seed
     opts.share_front_end = not args.no_shared_front_end
-    # The unit tests these replace are skipped (CHARMI_FRONT_DIGESTS=corpus,
-    # CHARMI_TRAP_AUDIT=corpus) only when the corpus does their whole job:
-    # when it cannot (no shared front end, another compiler) or covers only
-    # some cases (-k), the variable is dropped and the unit test runs.
-    if args.check_front_unchanged:
-        if len(opts.also_variants) == 0 or not opts.share_front_end or args.compiler != "":
-            print("run_tests.py: note: --check-front-unchanged needs --also-variants, a shared front end and the "
-                  "default compiler; tests/unit/test_variants.py's CodegenUnchangedTests checks it instead",
-                  file=sys.stderr)
-            os.environ.pop("CHARMI_FRONT_DIGESTS", None)
-        else:
-            opts.check_front = True
-    if args.trap_audit:
-        if len(opts.also_variants) == 0 or opts.variants != [[]] or not opts.share_front_end or args.compiler != "":
-            print("run_tests.py: note: --trap-audit needs --also-variants (and no --variants), a shared front end "
-                  "and the default compiler; tests/unit/test_trap_audit.py's test_every_program audits every "
-                  "program instead", file=sys.stderr)
-            os.environ.pop("CHARMI_TRAP_AUDIT", None)
-        else:
-            opts.trap_audit = True
-    if len(args.filters) > 0:
-        os.environ.pop("CHARMI_FRONT_DIGESTS", None)
-        os.environ.pop("CHARMI_TRAP_AUDIT", None)
-
     cases = select(discover(TESTS_DIR), args.filters)
     if args.shard != "":
         shard = parse_shard(args.shard)
@@ -104,16 +80,9 @@ def main(argv: list[str]) -> int:
             if c.kind == "run" and not c.multi:
                 opts.cache_twice_debug = c.name
                 break
-    # CHARMI_TEST_JOBS: the default when -j is not given (a gate running beside another one lowers it, D-1478)
+    # CHARMI_TEST_JOBS: the default when -j is not given (a gate running beside another one lowers it)
     jobs = args.jobs if args.jobs > 0 else (int(os.environ.get("CHARMI_TEST_JOBS") or os.environ.get("CHARMI_CI_JOBS") or 0) or os.cpu_count() or 1)
-    server_tmp = None
-    try:
-        return run_main(args, opts, cases, jobs)
-    finally:
-        if opts.server is not None:
-            opts.server.close()  # type: ignore[attr-defined]
-        if server_tmp is not None:
-            server_tmp.cleanup()
+    return run_main(args, opts, cases, jobs)
 
 
 def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], jobs: int) -> int:
@@ -148,21 +117,6 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
         a_bugs = sum(1 for r in also if r.status == TEST_BUG)
         also_ok = a_failed == 0 and a_bugs == 0
         print(f"\nvariants: {a_passed} passed, {a_failed} failed, {a_bugs} test bugs (of {len(also)} tests)\n")
-        if opts.check_front:
-            # tests/unit/test_variants.py's CodegenUnchangedTests (skipped
-            # there under CHARMI_FRONT_DIGESTS=corpus) wants more than 100.
-            checked = sum(1 for r in also if getattr(r, "front_checked", False))
-            enough = checked > 100 or len(args.filters) > 0
-            print(f"{PASS if enough else FAIL:8} front end unchanged by every back end: {checked} cases checked"
-                  f"{'' if enough else ' (want more than 100)'}\n")
-            also_ok = also_ok and enough
-
-    if opts.trap_audit:
-        audited = sum(1 for r in results if getattr(r, "trap_audited", False))
-        enough = audited > 100 or len(args.filters) > 0
-        print(f"\n{PASS if enough else FAIL:8} trap audit of the run programs' -O0 IR (tests/trap_audit_hook.py): "
-              f"{audited} programs audited{'' if enough else ' (want more than 100)'}")
-        also_ok = also_ok and enough
 
     passed = sum(1 for r in results if r.status == PASS)
     failed = sum(1 for r in results if r.status == FAIL)

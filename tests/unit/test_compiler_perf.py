@@ -1,4 +1,4 @@
-"""Compiler performance (docs/checklists/phase5i-compiler-perf.md)
+"""Compiler performance
 Nothing here changes what charmc reports: the
 tests check that the faster algorithms reach the old results -- the
 worklists on the loop-heavy corpus (no internal error, no disagreement), the

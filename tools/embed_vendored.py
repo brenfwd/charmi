@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packs the vendored cache entries a release charmc carries (decision embed-vendored; docs/internals/index.md "Embedded vendored
+"""Packs the vendored cache entries a release charmc carries (docs/internals/14-standard-library.md "Embedded vendored
 libraries"), and stages them where charmc's `@embed_dir` reads them.
 
     uv run --group libcbuild python tools/embed_vendored.py pack OUT [--targets all|host|T,T...]

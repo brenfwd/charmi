@@ -54,7 +54,7 @@ def c_compiler() -> list[str]:
 
 
 def c_objects(case: TestCase, sets: list[list[str]], tmp: str) -> tuple[list[list[str]], str]:
-    """The `// c-source:` files of ``case`` (phase 6a, D-338) compiled with
+    """The `// c-source:` files of ``case`` (phase 6a) compiled with
     ``cc -c`` at each flag set's -O level (-g too): per set the
     ``--link-arg=OBJ`` words to add, and the compiler's output if a C file
     failed to compile ("" otherwise)."""
@@ -121,7 +121,7 @@ def host_skip(exp: Expectations, host: tuple[str, str] | None = None) -> str:
 
 def skip_bindgen() -> bool:
     """CHARMI_SKIP_BINDGEN=1: tests that need libclang are skipped (and say
-    so), never silently otherwise (phase 6b, D-340)."""
+    so), never silently otherwise (phase 6b)."""
     return os.environ.get("CHARMI_SKIP_BINDGEN", "") == "1"
 
 
@@ -129,7 +129,7 @@ def system_header(path: str, isfile=os.path.isfile, sdk_path=None) -> str:
     """``path`` (an absolute `// c-bindgen:` header such as
     ``/usr/include/zlib.h``), or on macOS -- whose system headers live in the
     SDK, not ``/usr/include`` -- the same header under ``xcrun
-    --show-sdk-path`` when only that exists (decisions D-516)."""
+    --show-sdk-path`` when only that exists."""
     if isfile(path) or not path.startswith("/usr/include/"):
         return path
     if sdk_path is None:
@@ -155,7 +155,7 @@ def macos_sdk_path() -> str:
 
 
 def bindgen_modules(case: TestCase, tmp: str, opts: Options) -> tuple[list[str], str]:
-    """Run the `// c-bindgen:` directives of ``case`` (phase 6b, D-340):
+    """Run the `// c-bindgen:` directives of ``case`` (phase 6b):
     the compiler flags that find the generated modules (``-I DIR``), and
     bindgen's output if one failed ("" otherwise)."""
     try:
@@ -184,13 +184,11 @@ def bindgen_modules(case: TestCase, tmp: str, opts: Options) -> tuple[list[str],
     return ["-I", out_dir], ""
 
 
-def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str,
-                     hooks: dict | None = None) -> list[Build]:
+def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str) -> list[Build]:
     """Compile ``case`` once per flag set into ``tmp``.  With several sets
     the front end runs once (``charmc build|test --variants``): every
     set's output and exit status are what its own compile prints and exits
-    with, which ``judge_variant`` checks as before (and, with ``hooks``,
-    that compile also runs those checks: tests/corpus_hooks.py).
+    with, which ``judge_variant`` checks as before.
     `// c-source:` objects join each set as `--link-arg=OBJ` (phase 6a,
     D-338)."""
     extra, c_error = c_objects(case, sets, tmp)
@@ -230,7 +228,7 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
                                                                               ";".join(" ".join(f) for f in sets),
                                                                               "-o", vdir] + case.compiler_flags()
     args += bind_flags
-    whole = run_compiler(opts, args, compile_timeout(case, opts) * len(sets), case.cwd, hooks)
+    whole = run_compiler(opts, args, compile_timeout(case, opts) * len(sets), case.cwd)
     for k, flags in enumerate(sets):
         base = os.path.join(vdir, str(k))
         exe = os.path.join(base, "a.out")

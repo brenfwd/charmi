@@ -23,7 +23,7 @@ class StaticServer(unittest.TestCase):
                 if shutil.which("file"):
                     out = subprocess.run(["file", exe], capture_output=True, text=True).stdout
                     self.assertIn("static-pie linked", out)  # static-PIE by default
-                # the size is recorded in docs/decisions.md (6.2 MB static against 0.37 MB dynamic at the probe)
+                # the size is recorded in.md (6.2 MB static against 0.37 MB dynamic at the probe)
                 sys.stderr.write(f"[tests/minecraft: {os.path.basename(exe)} is {os.path.getsize(exe)} bytes]\n")
                 self.assertLess(os.path.getsize(exe), 16 * 1024 * 1024)
 
