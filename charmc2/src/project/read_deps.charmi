@@ -1,0 +1,390 @@
+// project.read_deps: dependencies, patches, features and options.
+//
+// Exports: `read_dependencies`, `read_patches`, `read_features`, `read_options`, `check_features`,
+// `FIRST_PARTY`.
+//
+// `[dependencies]` and `[dev-dependencies]` take a string (`"toolchain"`, or `"host/user/repo@vX"`) or a table
+// (`path`, or `git` with `rev`/`tag`/`branch`/`subdir`, and `version`, `optional`, `features`,
+// `default-features`).  `check_features` reports `K0002` for what the feature graph gets wrong.
+
+import base.stop.Stop
+import project.fields
+import project.manifest.*
+import project.reader.Item
+import project.reader.Reader
+import project.reader.Tab
+import project.report.Range
+import project.report.Reporter
+import project.version
+import project.version.Requirement
+import std.io
+import std.mem
+import std.toml
+
+/// The packages the toolchain ships under `pkg/`; only these may be `"toolchain"` dependencies.
+pub const FIRST_PARTY: [6][]u8 = ["errors", "image", "linalg", "pdf", "wasm", "web"]
+
+const DEP_KEYS: []u8 =
+    "path, git, rev, tag, branch, subdir, version, optional, features, default-features"
+
+/// Reads the dependency table `t` (named `name` in messages); the entries it finds are the returned rows.
+pub fn read_dependencies(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
+    var items = List(Item).init(r.alloc)
+    defer items.deinit()
+    r.items(t, &mut items)?
+    let first = m.deps.len().truncate(u32)
+    for item in &items {
+        if read_dependency(r, m, t, item)? is Some(d) { m.deps.push(d)? }
+    }
+    Ok(Rows { first, len: m.deps.len().truncate(u32) - first })
+}
+
+fn read_dependency(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!?Dependency {
+    let range = r.item_range(item)
+    if item.kind == .Str {
+        let s = r.item_str(t, item) ?? return Ok(None)
+        return read_dependency_string(r, item, s, range)
+    }
+    let dt = r.item_table(t, item, "dependencies.NAME") ?? return Ok(None)
+    let source = read_source(r, dt, range)? ?? return Ok(None)
+    let version = read_version(r, dt)
+    let d = Dependency {
+        name: item.key,
+        source,
+        version,
+        optional: fields.flag(r, dt, "optional", false),
+        features: fields.text_rows(r, m, dt, "features")?,
+        default_features: fields.flag(r, dt, "default-features", true),
+        range,
+    }
+    r.finish(dt, "K0001", DEP_KEYS)
+    check_toolchain(r, d)
+    Ok(Some(d))
+}
+
+// The string form: "toolchain", or "host/user/repo@vX".
+fn read_dependency_string(r: &mut Reader, item: Item, s: toml.Text, range: Range) Stop!?Dependency {
+    let text = r.bytes(s)
+    if text == "toolchain" {
+        let d = Dependency {
+            name: item.key,
+            source: .Toolchain,
+            version: None,
+            optional: false,
+            features: Rows.NONE,
+            default_features: true,
+            range
+        }
+        check_toolchain(r, d)
+        return Ok(Some(d))
+    }
+    let at = last_at(text) ?? {
+        r.say_at(
+            range,
+            fmt("dependency `{}` must name a version: `host/user/repo@v1.2`", r.item_name(item)),
+        )
+        return Ok(None)
+    }
+    let repo = text.slice(0, at) ?? ""
+    let req = text.slice(at + 1, text.len) ?? ""
+    let wanted = version.parse_requirement(subtext(s, at + 1, text.len), req) ?? {
+        r.say_at(
+            range,
+            fmt("`{}` is not a version requirement; write `vX`, `vX.Y` or `vX.Y.Z`", req),
+        )
+        return Ok(None)
+    }
+    let url = subtext(s, 0, repo.len)
+    let git = Git { url, shorthand: not has_scheme(repo), reference: .Free, subdir: None }
+    Ok(Some(Dependency {
+        name: item.key,
+        source: .Git(git),
+        version: Some(wanted),
+        optional: false,
+        features: Rows.NONE,
+        default_features: true,
+        range
+    }))
+}
+
+// A URL with a scheme, or `host:path`, is kept as written.
+fn has_scheme(repo: []u8) bool { mem.index_of(repo, b':').is_some() }
+
+fn last_at(s: []u8) ?usize {
+    var i = s.len
+    while i > 0 {
+        i -= 1
+        if *(s.get(i) ?? &0) == b'@' { return Some(i) }
+    }
+    None
+}
+
+// The bytes `lo..hi` of text `t` as a text of their own.
+fn subtext(t: toml.Text, lo: usize, hi: usize) toml.Text {
+    toml.Text { start: t.start + lo.truncate(u32), len: (hi - lo).truncate(u32) }
+}
+
+// A dependency named "toolchain" must be a first-party package.
+fn check_toolchain(r: &mut Reader, d: Dependency) void {
+    if d.source != .Toolchain { return }
+    let name = r.bytes(d.name)
+    for p in &FIRST_PARTY { if p == name { return } }
+    r.say_at(
+        d.range,
+        fmt(
+            "`{}` is not a package the toolchain ships; the first-party packages are errors, image, linalg, pdf, wasm, web",
+            name,
+        ),
+    )
+}
+
+// `path`, or `git` with a pin: exactly one source.
+fn read_source(r: &mut Reader, dt: Tab, range: Range) Stop!?DepSource {
+    let path = r.str(dt, "path")
+    let url = r.str(dt, "git")
+    if path.is_some() and url.is_some() {
+        r.say_at(range, fmt("a dependency has `path` or `git`, not both"))
+        return Ok(None)
+    }
+    if path is Some(p) { return Ok(Some(.Path(p))) }
+    let u = url ?? {
+        r.say_at(range, fmt("a dependency table needs `path` or `git`"))
+        return Ok(None)
+    }
+    let rev = r.str(dt, "rev")
+    let tag = r.str(dt, "tag")
+    let branch = r.str(dt, "branch")
+    let pinned = [rev.is_some(), tag.is_some(), branch.is_some()]
+    var pins: u32 = 0
+    for p in pinned { if p { pins += 1 } }
+    if pins > 1 { r.say_at(range, fmt("a git dependency has one of `rev`, `tag` and `branch`")) }
+    let reference = if rev is Some(x) {
+        GitRef.Rev(x)
+    } else if tag is Some(x) {
+        GitRef.Tag(x)
+    } else if branch is Some(x) {
+        GitRef.Branch(x)
+    } else {
+        GitRef.Free
+    }
+    Ok(Some(.Git(Git { url: u, shorthand: false, reference, subdir: r.str(dt, "subdir") })))
+}
+
+// `version = "1.2"`: a caret requirement.
+fn read_version(r: &mut Reader, dt: Tab) ?Requirement {
+    let (t, at) = r.str_at(dt, "version") ?? return None
+    let req = version.parse_requirement(t, r.bytes(t))
+    if req.is_none() {
+        r.say_at(at, fmt("`version` is `{}`; write `1`, `1.2` or `1.2.3`", r.bytes(t)))
+    }
+    req
+}
+
+/// Reads `[patch]`: `NAME = { path = ".." }`.
+pub fn read_patches(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
+    var items = List(Item).init(r.alloc)
+    defer items.deinit()
+    r.items(t, &mut items)?
+    let first = m.patch_rows.len().truncate(u32)
+    for item in &items {
+        let pt = r.item_table(t, item, "patch.NAME") ?? continue
+        let path = r.str(pt, "path")
+        r.finish(pt, "K0001", "path")
+        match path {
+            Some(p) => m.patch_rows.push(Patch {
+                name: item.key,
+                path: p,
+                range: r.item_range(item)
+            })?,
+            None => r.say_at(r.item_range(item), fmt("a `[patch]` entry is `{{ path = \"..\" }}`")),
+        }
+    }
+    m.set_patches(Rows { first, len: m.patch_rows.len().truncate(u32) - first })
+}
+
+/// Reads `[features]`: `NAME = ["feature", "dep:NAME"]`.
+pub fn read_features(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
+    var items = List(Item).init(r.alloc)
+    defer items.deinit()
+    r.items(t, &mut items)?
+    let first = m.feature_rows.len().truncate(u32)
+    for item in &items {
+        if item.kind != .Array {
+            r.say_at(
+                r.item_range(item),
+                fmt("feature `{}` must be a list of names", r.item_name(item)),
+            )
+            continue
+        }
+        let list = read_feature_items(r, m, t, item)?
+        m.feature_rows.push(Feature { name: item.key, items: list, range: r.item_range(item) })?
+    }
+    m.set_features(Rows { first, len: m.feature_rows.len().truncate(u32) - first })
+}
+
+fn read_feature_items(r: &mut Reader, m: &mut Manifest, t: Tab, item: Item) Stop!Rows {
+    var texts = List(toml.Text).init(r.alloc)
+    defer texts.deinit()
+    _ = r.item_strings(t, item, &mut texts)?
+    let first = m.feature_items.len().truncate(u32)
+    for s in &texts {
+        let b = r.bytes(s)
+        if mem.starts_with(b, "dep:") {
+            m.feature_items.push(.Dep(subtext(s, 4, b.len)))?
+        } else {
+            m.feature_items.push(.Feature(s))?
+        }
+    }
+    Ok(Rows { first, len: m.feature_items.len().truncate(u32) - first })
+}
+
+/// Reads `[options]`: `NAME = default` with a boolean, whole number or one-line string.
+pub fn read_options(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
+    var items = List(Item).init(r.alloc)
+    defer items.deinit()
+    r.items(t, &mut items)?
+    let first = m.option_rows.len().truncate(u32)
+    for item in &items {
+        let value = match item.kind {
+            .Bool => r.item_bool(t, item).map(OptionValue.Bool),
+            .Int => r.item_int(t, item).map(OptionValue.Int),
+            .Str => r.item_str(t, item).map(OptionValue.Str),
+            _ => None,
+        }
+        match value {
+            Some(v) => m.option_rows.push(BuildOption {
+                name: item.key,
+                value: v,
+                range: r.item_range(item)
+            })?,
+            None => r.say_at(
+                r.item_range(item),
+                fmt(
+                    "option `{}` is a boolean, a whole number or a one-line string",
+                    r.item_name(item),
+                ),
+            ),
+        }
+    }
+    m.set_options(Rows { first, len: m.option_rows.len().truncate(u32) - first })
+}
+
+/// Checks the features against the dependencies: an unknown feature, `dep:` of a dependency that is
+/// not optional, a feature that turns itself on (`K0002`); an optional dependency no feature names (`K0107`).
+pub fn check_features(alloc: Allocator, rep: &mut Reporter, m: &Manifest) Stop!void {
+    let features = m.feature_list()
+    for f in features {
+        for item in m.items_of(&f) {
+            match item {
+                .Feature(name) => if feature_index(m, m.bytes(name)).is_none() {
+                    rep.reportf(
+                        "K0002",
+                        f.range,
+                        fmt(
+                            "feature `{}` turns on `{}`, which is not a feature",
+                            m.bytes(f.name),
+                            m.bytes(name),
+                        ),
+                    )?
+                    rep.add_help(fmt("the features are: {}", FeatureNames { m }))?
+                },
+                .Dep(name) => if optional_dependency(m, m.bytes(name)).is_none() {
+                    rep.reportf(
+                        "K0002",
+                        f.range,
+                        fmt(
+                            "feature `{}` turns on `dep:{}`, which is not an optional dependency",
+                            m.bytes(f.name),
+                            m.bytes(name),
+                        ),
+                    )?
+                },
+            }
+        }
+    }
+    check_cycles(alloc, rep, m)?
+    check_unused_optional(rep, m)
+}
+
+// The position of the feature `name`.
+fn feature_index(m: &Manifest, name: []u8) ?usize {
+    for (i, f) in m.feature_list().enumerate() { if m.bytes(f.name) == name { return Some(i) } }
+    None
+}
+
+fn optional_dependency(m: &Manifest, name: []u8) ?Dependency {
+    for d in m.dependency_list() { if d.optional and m.bytes(d.name) == name { return Some(d) } }
+    None
+}
+
+// A feature that reaches itself through the features it turns on.
+fn check_cycles(alloc: Allocator, rep: &mut Reporter, m: &Manifest) Stop!void {
+    let features = m.feature_list()
+    for (start, f) in features.enumerate() {
+        if reaches_itself(alloc, m, start)? {
+            rep.reportf(
+                "K0002",
+                f.range,
+                fmt("feature `{}` turns itself on through other features", m.bytes(f.name)),
+            )?
+        }
+    }
+}
+
+fn reaches_itself(alloc: Allocator, m: &Manifest, start: usize) Stop!bool {
+    var seen = List(bool).init(alloc)
+    var work = List(usize).init(alloc)
+    defer seen.deinit()
+    defer work.deinit()
+    for _ in m.feature_list() { seen.push(false)? }
+    work.push(start)?
+    while work.pop() is Some(i) {
+        let f = m.feature_list().get(i) ?? continue
+        for item in m.items_of(f) {
+            let next = match item {
+                .Feature(name) => feature_index(m, m.bytes(name)) ?? continue,
+                .Dep(_) => continue,
+            }
+            if next == start { return Ok(true) }
+            if *(seen.get(next) ?? &true) { continue }
+            if seen.get_mut(next) is Some(s) { *s = true }
+            work.push(next)?
+        }
+    }
+    Ok(false)
+}
+
+fn check_unused_optional(rep: &mut Reporter, m: &Manifest) Stop!void {
+    for d in m.dependency_list() {
+        if d.optional and not names_dep(m, m.bytes(d.name)) {
+            rep.reportf(
+                "K0107",
+                d.range,
+                fmt("optional dependency `{}` is turned on by no feature", m.bytes(d.name)),
+            )?
+            rep.add_help(fmt("add `\"dep:{}\"` to a feature", m.bytes(d.name)))?
+        }
+    }
+}
+
+fn names_dep(m: &Manifest, name: []u8) bool {
+    for f in m.feature_list() {
+        for item in m.items_of(&f) {
+            if item is .Dep(n) and m.bytes(n) == name { return true }
+        }
+    }
+    false
+}
+
+// The declared feature names, comma separated.
+const FeatureNames = struct {
+    m: &Manifest,
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        for (i, f) in self.m.feature_list().enumerate() {
+            if i > 0 { w.write_all(", ")? }
+            w.write_all(self.m.bytes(f.name))?
+        }
+        Ok()
+    }
+}

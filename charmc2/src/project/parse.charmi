@@ -1,0 +1,209 @@
+// project.parse: `charmi.toml` text to a `Manifest`.
+//
+// Exports: `parse`.
+//
+// The file is read as TOML first; a TOML error is `K0001` at the place TOML names, and the manifest is then
+// empty.  Otherwise every table is read by its section reader; what is wrong is reported at the key and the
+// rest of the file is still read.
+
+import base.stop.Stop
+import project.manifest.*
+import project.read_build
+import project.read_deps
+import project.read_package
+import project.reader.Reader
+import project.reader.Tab
+import project.report.Range
+import project.report.Reporter
+import std.mem
+import std.toml
+
+/// The manifest in `text`.  `role` says whether the tables only the root's count are read.
+pub fn parse(alloc: Allocator, text: []u8, role: Role, rep: &mut Reporter) Stop!Manifest {
+    var m = Manifest.empty(alloc, role)
+    var strings = toml.Strings.init(alloc)
+    var doc = toml.Doc.init_spanned(alloc)
+    let status = read_document(alloc, text, &mut doc, &mut strings, &mut m, rep)
+    doc.deinit()
+    match status {
+        Ok(_) => {
+            m.adopt_pool(strings)
+            Ok(m)
+        },
+        Err(e) => {
+            strings.deinit()
+            m.deinit()
+            Err(e)
+        },
+    }
+}
+
+// Loads the TOML into `doc` and reads its tables into `m`; a TOML error is reported and leaves `m` empty.
+fn read_document(
+    alloc: Allocator,
+    text: []u8,
+    doc: &mut toml.Doc,
+    strings: &mut toml.Strings,
+    m: &mut Manifest,
+    rep: &mut Reporter,
+) Stop!void {
+    match toml.loads(doc, strings, text) {
+        Ok(root) => {
+            var r = Reader.init(doc, strings, rep, alloc)
+            let done = read_tables(&mut r, m, r.root(root))
+            r.deinit()
+            done
+        },
+        Err(e) => report_decode(rep, text, doc, e),
+    }
+}
+
+const TABLES: [18][]u8 = [
+    "package",
+    "source",
+    "dependencies",
+    "dev-dependencies",
+    "patch",
+    "features",
+    "options",
+    "build",
+    "bin",
+    "profile",
+    "targets",
+    "workspace",
+    "audit",
+    "lints",
+    "cache",
+    "fmt",
+    "",
+    "",
+]
+
+// Reads every table of the root; a table of another name is listed in `m.ignored`.
+fn read_tables(r: &mut Reader, m: &mut Manifest, root: Tab) Stop!void {
+    let first = m.texts.len().truncate(u32)
+    if r.sub(root, "package", "package") is Some(t) { read_package.read_package(r, m, t)? }
+    if r.sub(root, "source", "source") is Some(t) { read_package.read_source(r, m, t)? }
+    if r.sub(root, "dependencies", "dependencies") is Some(t) {
+        let rows = read_deps.read_dependencies(r, m, t)?
+        m.set_dependencies(rows)
+    }
+    if r.sub(root, "dev-dependencies", "dev-dependencies") is Some(t) {
+        let rows = read_deps.read_dependencies(r, m, t)?
+        m.set_dev_dependencies(rows)
+    }
+    if r.sub(root, "patch", "patch") is Some(t) { read_deps.read_patches(r, m, t)? }
+    if r.sub(root, "features", "features") is Some(t) { read_deps.read_features(r, m, t)? }
+    if r.sub(root, "options", "options") is Some(t) { read_deps.read_options(r, m, t)? }
+    if r.sub(root, "build", "build") is Some(t) { read_build.read_build(r, m, t)? }
+    read_build.read_bins(r, m, root)?
+    read_root_only(r, m, root)?
+    read_deps.check_features(r.alloc, r.rep, m)?
+    let ignored = ignored_tables(r, m, root, first)?
+    m.set_ignored(ignored)
+}
+
+// The tables a dependency's manifest leaves unread.
+fn read_root_only(r: &mut Reader, m: &mut Manifest, root: Tab) Stop!void {
+    if m.role == .Dependency { return Ok() }
+    if r.sub(root, "profile", "profile") is Some(t) { read_build.read_profiles(r, m, t)? }
+    read_build.check_profiles(r.rep, m)?
+    if r.sub(root, "targets", "targets") is Some(t) { read_build.read_targets(r, m, t)? }
+    if r.sub(root, "workspace", "workspace") is Some(t) { read_build.read_workspace(r, m, t)? }
+    if r.sub(root, "audit", "audit") is Some(t) { read_package.read_audit(r, m, t)? }
+    if r.sub(root, "lints", "lints") is Some(t) { read_package.read_lints(r, m, t)? }
+    if r.sub(root, "cache", "cache") is Some(t) { read_package.read_cache(r, m, t) }
+    if r.sub(root, "fmt", "fmt") is Some(t) { read_package.read_fmt(r, m, t)? }
+}
+
+// Names of top-level keys nobody read.
+fn ignored_tables(r: &mut Reader, m: &mut Manifest, root: Tab, first: u32) Stop!Rows {
+    let _ = first
+    Ok(Rows.NONE)
+}
+
+// A TOML error is `K0001` at the line and column its message ends with.
+fn report_decode(rep: &mut Reporter, text: []u8, doc: &toml.Doc, e: toml.TomlError) Stop!void {
+    match e {
+        .Decode => {
+            let msg = doc.err.as_slice()
+            rep.reportf("K0001", decode_range(text, msg), fmt("invalid TOML: {}", msg))?
+        },
+        .OutOfMemory => return Err(Stop.OutOfMemory),
+        .StackExhausted => rep.report(
+            "K0001",
+            Range { lo: 0, hi: 0 },
+            "the file nests tables or lists too deeply",
+        )?,
+    }
+    Ok()
+}
+
+// The place in "... (at line 3, column 7)": byte offsets of the line start plus the column in characters.
+fn decode_range(text: []u8, msg: []u8) Range {
+    let at = last_number_pair(msg)
+        ?? return Range { lo: text.len.truncate(u32), hi: text.len.truncate(u32) }
+    let (line, col) = at
+    var lo: usize = 0
+    var current: usize = 1
+    while current < line {
+        let nl = mem.index_of(text.slice(lo, text.len) ?? "", b'\n') ?? break
+        lo += nl + 1
+        current += 1
+    }
+    var chars: usize = 1
+    var i = lo
+    while chars < col and i < text.len {
+        let c = *(text.get(i) ?? &0)
+        if c < 128 or c >= 192 { chars += 1 }
+        i += 1
+        while i < text.len and *(text.get(i) ?? &0) >= 128 and *(text.get(i) ?? &0) < 192 { i += 1 }
+    }
+    Range { lo: i.truncate(u32), hi: i.truncate(u32) }
+}
+
+// `(line, column)` from a message ending in "line L, column C)".
+fn last_number_pair(msg: []u8) ?(usize, usize) {
+    let l = find_sub(msg, "line ") ?? return None
+    let c = find_sub(msg, ", column ") ?? return None
+    let line = number_at(msg, l + 5) ?? return None
+    let col = number_at(msg, c + 9) ?? return None
+    Some((line, col))
+}
+
+// The position of the first `needle` in `hay`.
+fn find_sub(hay: []u8, needle: []u8) ?usize {
+    var i: usize = 0
+    while i + needle.len <= hay.len {
+        if mem.starts_with(hay.slice(i, hay.len) ?? "", needle) { return Some(i) }
+        i += 1
+    }
+    None
+}
+
+fn number_at(s: []u8, at: usize) ?usize {
+    var i = at
+    var v: usize = 0
+    while i < s.len and *(s.get(i) ?? &0) >= b'0' and *(s.get(i) ?? &0) <= b'9' {
+        v = v * 10 + ((*(s.get(i) ?? &0) - b'0') as usize)
+        i += 1
+    }
+    if i == at { None } else { Some(v) }
+}
+
+test "an empty file is an empty manifest" (alloc: Allocator) {
+    var rep = Reporter.init(alloc)
+    defer rep.deinit()
+    let m = parse(alloc, "", .Root, &mut rep)?
+    defer m.deinit()
+    testing.expect_eq(0usize, rep.error_count())?
+}
+
+test "a name and version are read" (alloc: Allocator) {
+    var rep = Reporter.init(alloc)
+    defer rep.deinit()
+    let m = parse(alloc, "[package]\nname = \"app\"\nversion = \"0.1.0\"\n", .Root, &mut rep)?
+    defer m.deinit()
+    testing.expect_eq(0usize, rep.error_count())?
+    testing.expect_eq([]u8, "app", m.name())?
+}

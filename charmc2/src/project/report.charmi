@@ -1,0 +1,150 @@
+// project.report: where the package model's diagnostics go.
+//
+// Exports: `Reporter`, `Problem`, `Range`, `Severity`.
+//
+// This is the one place the directory touches diagnostics.  Until `diag` and `source` exist it holds a
+// stand-in shaped like their contract (a code spelled as in `charmc2/data/codes.tsv`, a byte range, a
+// message, an optional help line); `Reporter` is then replaced by `diag.Buf` and `Range` by
+// `source.Span`, and nothing else in the directory changes.
+
+import std.str.FormatError
+
+/// A byte range of one file: `lo` to `hi`, exclusive.  8 bytes.
+pub const Range = struct {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+/// How serious a problem is.
+pub const Severity = enum { Error, Warning }
+
+/// Codes that are warnings; every other code the directory reports is an error.
+const WARNINGS: [5][]u8 = ["K0005", "K0106", "K0107", "K0204", "N0205"]
+
+fn is_warning(code: []u8) bool {
+    for w in &WARNINGS { if w == code { return true } }
+    false
+}
+
+// A run of the reporter's pool.
+const Text = struct { start: u32, len: u32 }
+
+/// One reported problem.  Its texts live in the reporter's pool.
+pub const Problem = struct {
+    /// The code, as the table spells it (`K0001`).
+    pub code: []u8,
+    pub severity: Severity,
+    pub range: Range,
+    message: Text,
+    help: Text,
+}
+
+/// A job's problems, in the order found.
+pub const Reporter = linear struct {
+    pool: List(u8),
+    problems: List(Problem),
+
+    /// An empty reporter.
+    pub fn init(alloc: Allocator) Reporter {
+        Reporter { pool: List(u8).init(alloc), problems: List(Problem).init(alloc) }
+    }
+
+    /// Releases the reporter.
+    pub fn deinit(self: Reporter) void {
+        let Reporter { pool, problems } = self
+        pool.deinit()
+        problems.deinit()
+    }
+
+    /// Records a problem; `message` is copied.
+    pub fn report(self: &mut Reporter, code: []u8, range: Range, message: []u8) AllocError!void {
+        let m = self.keep(message)?
+        self.push(code, range, m)
+    }
+
+    /// Records a problem whose message is the formatted `message` (`fmt("..", args)`).
+    pub fn reportf(
+        self: &mut Reporter,
+        code: []u8,
+        range: Range,
+        comptime M: type,
+        message: M,
+    ) AllocError!void {
+        let m = self.keep_fmt(M, message)?
+        self.push(code, range, m)
+    }
+
+    /// Gives the last problem reported its help line (formatted like a message).
+    pub fn add_help(self: &mut Reporter, comptime H: type, help: H) AllocError!void {
+        let h = self.keep_fmt(H, help)?
+        if self.problems.last_mut() is Some(p) { p.help = h }
+    }
+
+    /// The message of `p`.
+    pub fn message_of(self: &Reporter, p: &Problem) []u8 { self.text(p.message) }
+
+    /// The help line of `p`, if it has one.
+    pub fn help_of(self: &Reporter, p: &Problem) ?[]u8 {
+        if p.help.len == 0 { None } else { Some(self.text(p.help)) }
+    }
+
+    /// The number of problems that are errors.
+    pub fn error_count(self: &Reporter) usize {
+        var n: usize = 0
+        for p in &self.problems { if p.severity == .Error { n += 1 } }
+        n
+    }
+
+    /// The number of problems with this code.
+    pub fn count_of(self: &Reporter, code: []u8) usize {
+        var n: usize = 0
+        for p in &self.problems { if p.code == code { n += 1 } }
+        n
+    }
+
+    fn push(self: &mut Reporter, code: []u8, range: Range, message: Text) AllocError!void {
+        let severity = if is_warning(code) { Severity.Warning } else { Severity.Error }
+        self.problems.push(Problem {
+            code,
+            severity,
+            range,
+            message,
+            help: Text { start: 0, len: 0 }
+        })
+    }
+
+    fn keep(self: &mut Reporter, s: []u8) AllocError!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(AllocError.OutOfMemory)
+        self.pool.extend_from_slice(s)?
+        Ok(Text { start, len: s.len.truncate(u32) })
+    }
+
+    fn keep_fmt(self: &mut Reporter, comptime F: type, f: F) AllocError!Text {
+        let start = u32.try_from(self.pool.len()) ?? return Err(AllocError.OutOfMemory)
+        f.append_to_bytes(&mut self.pool).map_err(fn (e: FormatError) { AllocError.OutOfMemory })?
+        let len = self.pool.len() - (start as usize)
+        Ok(Text { start, len: len.truncate(u32) })
+    }
+
+    fn text(self: &Reporter, t: Text) []u8 {
+        let a = t.start as usize
+        self.pool.as_slice().slice(a, a + (t.len as usize)) ?? ""
+    }
+}
+
+test "problems keep their code, range, message and help" (alloc: Allocator) {
+    var r = Reporter.init(alloc)
+    defer r.deinit()
+    r.report("K0001", Range { lo: 3, hi: 9 }, "bad")?
+    r.reportf("K0005", Range { lo: 0, hi: 1 }, fmt("id {}", 7))?
+    r.add_help(fmt("rename {}", "it"))?
+    testing.expect_eq(1usize, r.error_count())?
+    testing.expect_eq(1usize, r.count_of("K0005"))?
+    let a = r.problems.get(0) ?? return Err(testing.fail("missing"))
+    testing.expect_eq([]u8, "bad", r.message_of(a))?
+    testing.expect(r.help_of(a).is_none())?
+    let b = r.problems.get(1) ?? return Err(testing.fail("missing"))
+    testing.expect(b.severity == .Warning and b.range.hi == 1)?
+    testing.expect_eq([]u8, "id 7", r.message_of(b))?
+    testing.expect(r.help_of(b) == Some("rename it"))?
+}

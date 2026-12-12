@@ -1,0 +1,403 @@
+// project.read_build: the tables that say how the package is built.
+//
+// Exports: `read_build`, `read_bins`, `read_profiles`, `read_targets`, `read_workspace`, `check_profiles`.
+//
+// `[build]` (with its generators, fetches and steps), `[[bin]]`, `[profile.NAME]`, `[targets."TRIPLE"]` and
+// `[workspace]`.
+
+import base.stop.Stop
+import project.fields
+import project.manifest.*
+import project.read_package.read_service
+import project.read_package.read_toolchain
+import project.reader.Item
+import project.reader.Reader
+import project.reader.Tab
+import project.report.Reporter
+import std.mem
+import std.str
+import std.toml
+
+const BUILD_KEYS: []u8 =
+    "c_sources, c_include, c_flags, link_args, static, pie, c-malloc, llvm-libc, leak_check, fetch-limit, allow_dep_steps, generate, fetch, step"
+
+const MALLOC_NAMES: [2][]u8 = ["scudo", "charmi"]
+
+/// Reads `[build]` into `m.build`.
+pub fn read_build(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
+    var b = DEFAULT_BUILD
+    b.c_sources = c_paths(r, m, t, "c_sources")?
+    b.c_include = c_paths(r, m, t, "c_include")?
+    b.c_flags = c_flags(r, m, t)?
+    b.link_args = fields.text_rows(r, m, t, "link_args")?
+    reject_system_libs(r, t)
+    b.is_static = read_static(r, t)
+    b.pie = fields.flag(r, t, "pie", true)
+    b.c_malloc = if r.one_of(t, "c-malloc", &MALLOC_NAMES) == Some(1) {
+        CMalloc.Charmi
+    } else {
+        CMalloc.Scudo
+    }
+    b.llvm_libc = r.str(t, "llvm-libc")
+    b.leak_check = read_leak(r, t, "leak_check") ?? .Off
+    b.fetch_limit = fields.count(r, t, "fetch-limit")
+    b.allow_dep_steps = fields.text_rows(r, m, t, "allow_dep_steps")?
+    b.generates = read_generates(r, m, t)?
+    b.fetches = read_fetches(r, m, t)?
+    b.steps = read_steps(r, m, t)?
+    r.finish(t, "K0001", BUILD_KEYS)
+    m.set_build(b)
+}
+
+// `true`, `false` or `"all"`.
+fn read_leak(r: &mut Reader, t: Tab, key: []u8) ?LeakCheck {
+    let (e, v) = r.find(t, key) ?? return None
+    let n = r.doc.node(v.val)
+    match n.kind {
+        .Bool => Some(if n.b { LeakCheck.On } else { LeakCheck.Off }),
+        .Str => if r.bytes(n.text) == "all" { Some(LeakCheck.All) } else { bad_leak(r, t, key, e) },
+        _ => bad_leak(r, t, key, e),
+    }
+}
+
+fn bad_leak(r: &mut Reader, t: Tab, key: []u8, e: u32) ?LeakCheck {
+    r.say_at(r.key_range(e), fmt("`{}` in `{}` must be `true`, `false` or \"all\"", key, t.name))
+    None
+}
+
+// `static = false` asks for a dynamic Linux link, which does not exist.
+fn read_static(r: &mut Reader, t: Tab) bool {
+    let on = fields.flag(r, t, "static", true)
+    if not on {
+        let at = r.key_range_of(t, "static")
+        let _ = r.rep.report(
+            "F0204",
+            at,
+            "every Linux executable is static; `static = false` has no effect",
+        )
+        let _ = r.rep.add_help(fmt("drop the key"))
+    }
+    on
+}
+
+// `system_libs` (also under a target) is refused: Charmi links statically.
+fn reject_system_libs(r: &mut Reader, t: Tab) void {
+    if r.find(t, "system_libs") is Some((e, _)) {
+        r.say_at(r.key_range(e), fmt("`system_libs` is not supported: Charmi links statically"))
+        let _ = r.rep.add_help(
+            fmt(
+                "vendor the library (`third_party/deps.toml`) or link its static archive with `link_args`",
+            ),
+        )
+    }
+}
+
+// Paths that stay inside the package: not absolute, no `..`.
+fn c_paths(r: &mut Reader, m: &mut Manifest, t: Tab, key: []u8) Stop!Rows {
+    let rows = fields.text_rows(r, m, t, key)?
+    let at = r.key_range_of(t, key)
+    for s in m.strs(rows) {
+        let p = r.bytes(s)
+        if mem.starts_with(p, "/") or has_dotdot(p) {
+            r.rep.reportf(
+                "K0004",
+                at,
+                fmt("`{}` of `{}` leaves the package: `{}`", key, t.name, p),
+            )?
+        }
+    }
+    Ok(rows)
+}
+
+fn has_dotdot(p: []u8) bool {
+    for part in str.split(p, b'/') { if part == ".." { return true } }
+    false
+}
+
+const FLAG_PREFIXES: [6][]u8 = ["-D", "-U", "-std=", "-O", "-g", "-W"]
+const F_FLAGS: [7][]u8 = [
+    "-fPIC",
+    "-fno-pic",
+    "-fno-strict-aliasing",
+    "-fwrapv",
+    "-fno-omit-frame-pointer",
+    "-fno-common",
+    "-fvisibility=hidden",
+]
+
+// C flags: only the ones that cannot change what the link means.
+fn c_flags(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
+    let rows = fields.text_rows(r, m, t, "c_flags")?
+    let at = r.key_range_of(t, "c_flags")
+    for s in m.strs(rows) {
+        if not flag_allowed(r.bytes(s)) {
+            r.rep.reportf("K0001", at, fmt("`c_flags` may not hold `{}`", r.bytes(s)))?
+            r.rep.add_help(
+                fmt(
+                    "allowed: -D, -U, -std=, -O, -g, -W and -fPIC, -fno-strict-aliasing, -fwrapv, -fno-omit-frame-pointer, -fno-common, -fvisibility=hidden",
+                ),
+            )?
+        }
+    }
+    Ok(rows)
+}
+
+fn flag_allowed(f: []u8) bool {
+    for p in &FLAG_PREFIXES { if mem.starts_with(f, p) { return true } }
+    for p in &F_FLAGS { if f == p { return true } }
+    false
+}
+
+const GENERATE_KEYS: []u8 = "name, module, inputs, limit_steps"
+const DEFAULT_STEP_LIMIT: u64 = 100000000
+
+fn read_generates(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
+    var tabs = List(Tab).init(r.alloc)
+    defer tabs.deinit()
+    r.tables(t, "generate", "build.generate", &mut tabs)?
+    let first = m.generate_rows.len().truncate(u32)
+    for g in &tabs {
+        let name = r.str(g, "name")
+        let module = r.str(g, "module")
+        let inputs = fields.text_rows(r, m, g, "inputs")?
+        let limit = r.int(g, "limit_steps")
+        r.finish(g, "K0001", GENERATE_KEYS)
+        if name is Some(n) and module is Some(mo) {
+            let steps = if limit is Some(v) and v > 0 { v as u64 } else { DEFAULT_STEP_LIMIT }
+            m.generate_rows.push(Generate {
+                name: n,
+                module: mo,
+                inputs,
+                limit_steps: steps,
+                range: g.at
+            })?
+        } else {
+            r.say_at(g.at, fmt("a `[[build.generate]]` entry needs `name` and `module`"))
+        }
+    }
+    Ok(Rows { first, len: m.generate_rows.len().truncate(u32) - first })
+}
+
+fn read_fetches(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
+    var tabs = List(Tab).init(r.alloc)
+    defer tabs.deinit()
+    r.tables(t, "fetch", "build.fetch", &mut tabs)?
+    let first = m.fetch_rows.len().truncate(u32)
+    for f in &tabs {
+        let name = r.str(f, "name")
+        let url = r.str(f, "url")
+        let sha = r.str(f, "sha256")
+        r.finish(f, "K0001", "name, url, sha256")
+        if name is Some(n) and url is Some(u) and sha is Some(s) {
+            m.fetch_rows.push(Fetch { name: n, url: u, sha256: s, range: f.at })?
+        } else {
+            r.say_at(f.at, fmt("a `[[build.fetch]]` entry needs `name`, `url` and `sha256`"))
+        }
+    }
+    Ok(Rows { first, len: m.fetch_rows.len().truncate(u32) - first })
+}
+
+fn read_steps(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!Rows {
+    var tabs = List(Tab).init(r.alloc)
+    defer tabs.deinit()
+    r.tables(t, "step", "build.step", &mut tabs)?
+    let first = m.step_rows.len().truncate(u32)
+    for s in &tabs {
+        let run = r.str(s, "run")
+        let out = r.str(s, "out")
+        let inputs = fields.text_rows(r, m, s, "inputs")?
+        let env = fields.text_rows(r, m, s, "env")?
+        r.finish(s, "K0001", "run, out, inputs, env")
+        if run is Some(c) and out is Some(o) {
+            m.step_rows.push(Step { run: c, out: o, inputs, env, range: s.at })?
+        } else {
+            r.say_at(s.at, fmt("a `[[build.step]]` entry needs `run` and `out`"))
+        }
+    }
+    Ok(Rows { first, len: m.step_rows.len().truncate(u32) - first })
+}
+
+/// Reads `[[bin]]`.
+pub fn read_bins(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
+    var tabs = List(Tab).init(r.alloc)
+    defer tabs.deinit()
+    r.tables(t, "bin", "bin", &mut tabs)?
+    let first = m.bin_rows.len().truncate(u32)
+    for b in &tabs {
+        let name = r.str(b, "name")
+        let main = r.str(b, "main")
+        let service = if r.sub(b, "service", "bin.service") is Some(s) {
+            Some(read_service(r, m, s)?)
+        } else {
+            None
+        }
+        r.finish(b, "K0001", "name, main, service")
+        match name {
+            Some(n) => m.bin_rows.push(Bin { name: n, main, service, range: b.at })?,
+            None => r.say_at(b.at, fmt("a `[[bin]]` entry needs a `name`")),
+        }
+    }
+    m.set_bins(Rows { first, len: m.bin_rows.len().truncate(u32) - first })
+}
+
+const PROFILE_KEYS: []u8 = "opt-level, debug, static, leak-check, inherits"
+
+/// Reads `[profile.NAME]` tables.
+pub fn read_profiles(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
+    var items = List(Item).init(r.alloc)
+    defer items.deinit()
+    r.items(t, &mut items)?
+    let first = m.profile_rows.len().truncate(u32)
+    for item in &items {
+        let pt = r.item_table(t, item, "profile.NAME") ?? continue
+        if not valid_profile_name(r.item_name(item)) {
+            r.say_at(
+                r.item_range(item),
+                fmt("a profile name is letters, digits, `-` and `_`, not `{}`", r.item_name(item)),
+            )
+        }
+        let p = Profile {
+            name: item.key,
+            opt_level: read_opt_level(r, pt),
+            debug: r.boolean(pt, "debug"),
+            is_static: r.boolean(pt, "static"),
+            leak_check: read_leak(r, pt, "leak-check"),
+            inherits: r.str(pt, "inherits"),
+            range: r.item_range(item),
+        }
+        r.finish(pt, "K0001", PROFILE_KEYS)
+        m.profile_rows.push(p)?
+    }
+    m.set_profiles(Rows { first, len: m.profile_rows.len().truncate(u32) - first })
+}
+
+fn valid_profile_name(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s {
+        let ok = (c >= b'a' and c <= b'z') or
+            (c >= b'A' and c <= b'Z') or
+            (c >= b'0' and c <= b'9') or
+            c == b'-' or
+            c == b'_'
+        if not ok { return false }
+    }
+    true
+}
+
+// `opt-level`: 0, 1, 2, 3 or "s".
+fn read_opt_level(r: &mut Reader, t: Tab) ?OptLevel {
+    let (e, v) = r.find(t, "opt-level") ?? return None
+    let n = r.doc.node(v.val)
+    let level: ?OptLevel = match n.kind {
+        .Int => match n.int {
+            0 => Some(.O0),
+            1 => Some(.O1),
+            2 => Some(.O2),
+            3 => Some(.O3),
+            _ => None,
+        },
+        .Str => if r.bytes(n.text) == "s" { Some(OptLevel.Os) } else { None },
+        _ => None,
+    }
+    if level.is_none() { r.say_at(r.key_range(e), fmt("`opt-level` must be 0, 1, 2, 3 or \"s\"")) }
+    level
+}
+
+const BUILTIN_PROFILES: [3][]u8 = ["dev", "release", "small"]
+
+/// Checks `inherits`: not on a built-in profile, naming a profile, and without a cycle (`K0001`).
+pub fn check_profiles(rep: &mut Reporter, m: &Manifest) Stop!void {
+    for p in m.profile_list() {
+        let Some(parent) = p.inherits else { continue }
+        let name = m.bytes(p.name)
+        if is_builtin(name) {
+            rep.reportf(
+                "K0001",
+                p.range,
+                fmt("the built-in profile `{}` may not have `inherits`", name),
+            )?
+        } else if not is_profile(m, m.bytes(parent)) {
+            rep.reportf(
+                "K0001",
+                p.range,
+                fmt("profile `{}` inherits `{}`, which is not a profile", name, m.bytes(parent)),
+            )?
+        } else if inherits_loop(m, &p) {
+            rep.reportf("K0001", p.range, fmt("profile `{}` inherits itself", name))?
+        }
+    }
+}
+
+fn is_builtin(name: []u8) bool {
+    for b in &BUILTIN_PROFILES { if b == name { return true } }
+    false
+}
+
+fn is_profile(m: &Manifest, name: []u8) bool {
+    if is_builtin(name) { return true }
+    for p in m.profile_list() { if m.bytes(p.name) == name { return true } }
+    false
+}
+
+// Follows `inherits` from `start`; a chain longer than the number of profiles is a cycle.
+fn inherits_loop(m: &Manifest, start: &Profile) bool {
+    var at = start.inherits
+    var steps: usize = 0
+    while at is Some(name) {
+        steps += 1
+        if steps > m.profile_list().len { return true }
+        var next: ?toml.Text = None
+        for p in m.profile_list() { if m.bytes(p.name) == m.bytes(name) { next = p.inherits } }
+        at = next
+    }
+    false
+}
+
+const TARGET_KEYS: []u8 = "c_flags, link_args, static, runner"
+
+/// Reads `[targets."TRIPLE"]` tables.
+pub fn read_targets(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
+    var items = List(Item).init(r.alloc)
+    defer items.deinit()
+    r.items(t, &mut items)?
+    let first = m.target_rows.len().truncate(u32)
+    for item in &items {
+        let tt = r.item_table(t, item, "targets.TRIPLE") ?? continue
+        let g = Target {
+            triple: item.key,
+            c_flags: c_flags(r, m, tt)?,
+            link_args: fields.text_rows(r, m, tt, "link_args")?,
+            is_static: r.boolean(tt, "static"),
+            runner: r.str(tt, "runner"),
+            range: r.item_range(item),
+        }
+        reject_system_libs(r, tt)
+        r.finish(tt, "K0001", TARGET_KEYS)
+        m.target_rows.push(g)?
+    }
+    m.set_targets(Rows { first, len: m.target_rows.len().truncate(u32) - first })
+}
+
+/// Reads `[workspace]`.
+pub fn read_workspace(r: &mut Reader, m: &mut Manifest, t: Tab) Stop!void {
+    let steps = if r.sub(t, "build", "workspace.build") is Some(b) {
+        allow_steps(r, m, b)?
+    } else {
+        Rows.NONE
+    }
+    let w = Workspace {
+        members: fields.text_rows(r, m, t, "members")?,
+        exclude: fields.text_rows(r, m, t, "exclude")?,
+        toolchain: read_toolchain(r, t),
+        fetch_limit: fields.count(r, t, "fetch-limit"),
+        allow_dep_steps: steps,
+    }
+    r.finish(t, "K0001", "members, exclude, toolchain, fetch-limit, build")
+    m.set_workspace(Some(w))
+}
+
+fn allow_steps(r: &mut Reader, m: &mut Manifest, b: Tab) Stop!Rows {
+    let rows = fields.text_rows(r, m, b, "allow_dep_steps")?
+    r.finish(b, "K0001", "allow_dep_steps")
+    Ok(rows)
+}

@@ -1,0 +1,725 @@
+// project.manifest: the parsed `charmi.toml`.
+//
+// Exports: `Manifest` and the records of its tables (`Package`, `Dist`, `Service`, `Dependency`, `Feature`,
+// `BuildOption`, `Build`, `Bin`, `Profile`, `Target`, `Workspace`, `Audit`, `Lints`, `Fmt` and the small enums
+// they use), `Rows`, `Role`, `Edition`.
+//
+// A manifest is flat data.  Every text is a `Text`, a run of one pool (`m.bytes(t)`); every list of texts is a
+// `Rows` of `m.texts` (`m.strs(rows)`); every list of records is a `Rows` of the list that holds that record.
+// Each record that a diagnostic may need to point at later carries the `Range` of its entry in the file.
+// `parse` (in `parse.charmi`) fills it and reports what is wrong with the file; this module only defines it.
+
+import project.report.Range
+import project.version.Requirement
+import std.mem
+import std.toml.Text
+
+/// A run of `len` rows of one list, from row `first`.  8 bytes.
+pub const Rows = struct {
+    pub first: u32,
+    pub len: u32,
+
+    /// The run of no rows.
+    pub const NONE: Rows = Rows { first: 0, len: 0 }
+}
+
+/// Whose manifest this is: the root package's reads every table, a dependency's skips the tables that only
+/// the root's count (`[audit]`, `[profile.*]`, `[targets.*]`, `[cache]`, `[workspace]`).
+pub const Role = enum { Root, Dependency }
+
+/// The language edition (`edition` of `[package]`); there is one.
+pub const Edition = enum { E2026 }
+
+/// A package's identity and metadata.
+pub const Package = struct {
+    pub name: ?Text,
+    pub version: ?Text,
+    /// The entry module (`app.cli`); `main` when absent.
+    pub main: ?Text,
+    /// The declared reverse-DNS id.
+    pub id: ?Text,
+    /// A compiler pin: 8 to 64 lowercase hex digits.
+    pub toolchain: ?Text,
+    pub edition: Edition,
+    /// Defaults of `--main-stack` and `--max-grow-stack`, in bytes.
+    pub main_stack: ?u64,
+    pub max_grow_stack: ?u64,
+    pub description: ?Text,
+    pub license: ?Text,
+    pub homepage: ?Text,
+    pub authors: Rows,
+    pub dist: ?Dist,
+    pub service: ?Service,
+    /// Where `[package]` is written (the file's start when absent).
+    pub range: Range,
+}
+
+/// A package format `[package.dist] formats` may name (the `.tar.gz` is always made).
+pub const DistFormat = enum { Deb, Rpm, Oci, Zip, Brew }
+
+/// What `[package.dist] ca-roots` says.
+pub const CaRoots = enum {
+    /// The host's roots.
+    Host,
+    /// `false`: none.
+    None,
+    /// A bundle file, relative to the manifest.
+    File(Text),
+}
+
+/// One `[package.dist] etc` entry: a file and where it goes below `etc/NAME/`.
+pub const EtcFile = struct {
+    pub src: Text,
+    pub dst: ?Text,
+}
+
+/// One pair of a name table such as `[package.dist] links`.
+pub const Pair = struct {
+    pub key: Text,
+    pub value: Text,
+}
+
+/// The commands `[package.dist.hooks]` runs around linking and archiving.
+pub const Hooks = struct {
+    pub post_link: ?Text,
+    pub post_archive: ?Text,
+}
+
+/// The hooks of one target (`[package.dist.hooks."TARGET"]`).
+pub const TargetHooks = struct {
+    pub target: Text,
+    pub hooks: Hooks,
+}
+
+/// `[package.dist]`: what `charmi package` writes.
+pub const Dist = struct {
+    pub name: ?Text,
+    pub targets: Rows,
+    pub formats: Rows,
+    pub url: ?Text,
+    pub include: Rows,
+    pub links: Rows,
+    pub etc: Rows,
+    pub overview: ?Text,
+    pub entrypoint: ?Text,
+    pub ca_roots: CaRoots,
+    pub strip: bool,
+    pub sign_key: ?Text,
+    pub sign_passphrase_file: ?Text,
+    pub sign: ?Text,
+    pub hooks: Hooks,
+    pub target_hooks: Rows,
+    /// `[package.dist.deb]`.
+    pub deb_recommends: Rows,
+    pub deb_suggests: Rows,
+}
+
+/// The systemd unit type of a service.
+pub const ServiceKind = enum { Notify, Simple, Oneshot }
+
+/// Who a service runs as.
+pub const ServiceUser = enum {
+    /// A dynamic user (the default).
+    Dynamic,
+    Root,
+    Named(Text),
+}
+
+/// `protect_system`.
+pub const ProtectSystem = enum { Yes, Full, Strict, No }
+
+/// `protect_home`.
+pub const ProtectHome = enum { Yes, ReadOnly, Tmpfs, No }
+
+/// `[package.service]` (and a program's own service table): the unit `charmi package` writes.
+/// The `Option`-typed fields are absent when the file does not say; the flags default to the hardened value.
+pub const Service = struct {
+    pub kind: ServiceKind,
+    pub listen: ?Text,
+    pub ports: Rows,
+    pub watchdog: ?Text,
+    pub stop_timeout: ?Text,
+    pub restart_delay: ?Text,
+    pub hardening: bool,
+    pub state: bool,
+    pub logs: bool,
+    pub private_tmp: bool,
+    pub private_devices: bool,
+    pub no_new_privileges: bool,
+    pub socket: bool,
+    pub user: ServiceUser,
+    pub protect_system: ProtectSystem,
+    pub protect_home: ProtectHome,
+    pub capabilities: Rows,
+    pub read_write_paths: Rows,
+    pub open_files: ?u32,
+    /// The systemd version the unit may rely on (`252`).
+    pub systemd: ?u32,
+    pub credentials: Rows,
+    pub label: ?Text,
+    pub instances: bool,
+}
+
+/// How a git dependency pins its source.
+pub const GitRef = enum {
+    /// No pin: the version requirement chooses a tag.
+    Free,
+    Rev(Text),
+    Tag(Text),
+    Branch(Text),
+}
+
+/// A git dependency.
+pub const Git = struct {
+    /// The URL as written; for the string form (`host/user/repo@v1`) the repository without scheme.
+    pub url: Text,
+    /// The string form: the URL is `https://` followed by `url`.
+    pub shorthand: bool,
+    pub reference: GitRef,
+    /// A directory of the repository that holds the package.
+    pub subdir: ?Text,
+}
+
+/// Where a dependency comes from.
+pub const DepSource = enum {
+    /// A directory, relative to the file the entry is in.
+    Path(Text),
+    Git(Git),
+    /// The installed toolchain's own copy (a first-party package).
+    Toolchain,
+}
+
+/// One entry of `[dependencies]` or `[dev-dependencies]`.
+pub const Dependency = struct {
+    /// The key: the package's name with `-` written `_`.
+    pub name: Text,
+    pub source: DepSource,
+    pub version: ?Requirement,
+    pub optional: bool,
+    pub features: Rows,
+    pub default_features: bool,
+    pub range: Range,
+}
+
+/// `[patch]`: a dependency replaced by a local directory.
+pub const Patch = struct {
+    pub name: Text,
+    pub path: Text,
+    pub range: Range,
+}
+
+/// One item of a feature's list.
+pub const FeatureItem = enum {
+    /// Another feature of the package.
+    Feature(Text),
+    /// `dep:NAME`: turns on an optional dependency.
+    Dep(Text),
+}
+
+/// `[features] NAME = [..]`.
+pub const Feature = struct {
+    pub name: Text,
+    pub items: Rows,
+    pub range: Range,
+}
+
+/// The default of an option, which fixes its type.
+pub const OptionValue = enum {
+    Bool(bool),
+    Int(i64),
+    Str(Text),
+}
+
+/// `[options] NAME = default`.
+pub const BuildOption = struct {
+    pub name: Text,
+    pub value: OptionValue,
+    pub range: Range,
+}
+
+/// `leak_check` and `leak-check`.
+pub const LeakCheck = enum { Off, On, All }
+
+/// The allocator behind C's `malloc`.
+pub const CMalloc = enum { Scudo, Charmi }
+
+/// `[[build.generate]]`: a comptime generator that runs before the compile.
+pub const Generate = struct {
+    pub name: Text,
+    pub module: Text,
+    pub inputs: Rows,
+    /// The comptime step quota.
+    pub limit_steps: u64,
+    pub range: Range,
+}
+
+/// `[[build.fetch]]`: a download named by URL and SHA-256.
+pub const Fetch = struct {
+    pub name: Text,
+    pub url: Text,
+    pub sha256: Text,
+    pub range: Range,
+}
+
+/// `[[build.step]]`: a shell command that makes a file the compile reads.
+pub const Step = struct {
+    pub run: Text,
+    pub out: Text,
+    pub inputs: Rows,
+    pub env: Rows,
+    pub range: Range,
+}
+
+/// `[build]`.
+pub const Build = struct {
+    pub c_sources: Rows,
+    pub c_include: Rows,
+    pub c_flags: Rows,
+    pub link_args: Rows,
+    /// `static`: always true on Linux; `false` is reported.
+    pub is_static: bool,
+    pub pie: bool,
+    pub c_malloc: CMalloc,
+    pub llvm_libc: ?Text,
+    pub leak_check: LeakCheck,
+    /// MiB; 0 turns the limit off.
+    pub fetch_limit: ?u32,
+    pub allow_dep_steps: Rows,
+    pub generates: Rows,
+    pub fetches: Rows,
+    pub steps: Rows,
+}
+
+/// `[[bin]]`: one program of a package.
+pub const Bin = struct {
+    pub name: Text,
+    /// The entry module; `bin.NAME` when absent.
+    pub main: ?Text,
+    pub service: ?Service,
+    pub range: Range,
+}
+
+/// `opt-level`.
+pub const OptLevel = enum { O0, O1, O2, O3, Os }
+
+/// `[profile.NAME]`.
+pub const Profile = struct {
+    pub name: Text,
+    pub opt_level: ?OptLevel,
+    pub debug: ?bool,
+    pub is_static: ?bool,
+    pub leak_check: ?LeakCheck,
+    pub inherits: ?Text,
+    pub range: Range,
+}
+
+/// `[targets."TRIPLE"]`.
+pub const Target = struct {
+    /// The triple or alias as written.
+    pub triple: Text,
+    pub c_flags: Rows,
+    pub link_args: Rows,
+    pub is_static: ?bool,
+    /// The command prefix that runs the program.
+    pub runner: ?Text,
+    pub range: Range,
+}
+
+/// `[workspace]`.
+pub const Workspace = struct {
+    pub members: Rows,
+    pub exclude: Rows,
+    pub toolchain: ?Text,
+    pub fetch_limit: ?u32,
+    pub allow_dep_steps: Rows,
+}
+
+/// `[audit]`.
+pub const Audit = struct {
+    /// Dependencies and modules where `unsafe` is fine; `None` when the key is absent (`["std"]`).
+    pub allow_unsafe: ?Rows,
+    pub deny_unsafe: bool,
+}
+
+/// What a lint rule or group is set to.
+pub const LintLevel = enum { Allow, Warn, Forbid, Fix }
+
+/// `RULE = "level"` of `[lints]`.
+pub const LintSetting = struct {
+    pub name: Text,
+    pub level: LintLevel,
+    pub range: Range,
+}
+
+/// `[lints]`.
+pub const Lints = struct {
+    pub max_file_lines: ?u32,
+    /// `level`: warn or forbid, for every rule that is on.
+    pub level: ?LintLevel,
+    pub rules: Rows,
+}
+
+/// `name = number` of `[fmt.limits]`.
+pub const Limit = struct {
+    pub name: Text,
+    pub value: u32,
+}
+
+/// `[fmt]`.
+pub const Fmt = struct {
+    pub plugins: Rows,
+    pub exports: Rows,
+    pub groups: Rows,
+    pub limits: Rows,
+}
+
+/// The parsed `charmi.toml`.  Linear: `deinit` releases it.
+pub const Manifest = linear struct {
+    pub(package) mut pool: List(u8),
+    pub(package) mut texts: List(Text),
+    pub(package) mut pairs: List(Pair),
+    pub(package) mut etc_files: List(EtcFile),
+    pub(package) mut dist_formats: List(DistFormat),
+    pub(package) mut target_hooks: List(TargetHooks),
+    pub(package) mut deps: List(Dependency),
+    pub(package) mut patch_rows: List(Patch),
+    pub(package) mut feature_rows: List(Feature),
+    pub(package) mut feature_items: List(FeatureItem),
+    pub(package) mut option_rows: List(BuildOption),
+    pub(package) mut generate_rows: List(Generate),
+    pub(package) mut fetch_rows: List(Fetch),
+    pub(package) mut step_rows: List(Step),
+    pub(package) mut bin_rows: List(Bin),
+    pub(package) mut profile_rows: List(Profile),
+    pub(package) mut target_rows: List(Target),
+    pub(package) mut lint_rows: List(LintSetting),
+    pub(package) mut limit_rows: List(Limit),
+    pub role: Role,
+    /// `[package]`.
+    pub pkg: Package,
+    /// `[source] roots`; None when absent (`src`).
+    pub source_roots: ?Rows,
+    pub source_path: Rows,
+    pub dependencies: Rows,
+    pub dev_dependencies: Rows,
+    pub patches: Rows,
+    pub features: Rows,
+    pub options: Rows,
+    pub build: Build,
+    pub bins: Rows,
+    pub profiles: Rows,
+    pub targets: Rows,
+    pub workspace: ?Workspace,
+    pub audit: ?Audit,
+    pub lints: ?Lints,
+    pub fmt: ?Fmt,
+    /// `[cache] remote`.
+    pub cache_remote: ?Text,
+    /// Names of top-level tables this compiler does not read (the driver prints a note for each).
+    pub ignored: Rows,
+
+    /// The empty manifest of `role`: no keys, every default.
+    pub fn empty(alloc: Allocator, role: Role) Manifest {
+        Manifest {
+            pool: List(u8).init(alloc),
+            texts: List(Text).init(alloc),
+            pairs: List(Pair).init(alloc),
+            etc_files: List(EtcFile).init(alloc),
+            dist_formats: List(DistFormat).init(alloc),
+            target_hooks: List(TargetHooks).init(alloc),
+            deps: List(Dependency).init(alloc),
+            patch_rows: List(Patch).init(alloc),
+            feature_rows: List(Feature).init(alloc),
+            feature_items: List(FeatureItem).init(alloc),
+            option_rows: List(BuildOption).init(alloc),
+            generate_rows: List(Generate).init(alloc),
+            fetch_rows: List(Fetch).init(alloc),
+            step_rows: List(Step).init(alloc),
+            bin_rows: List(Bin).init(alloc),
+            profile_rows: List(Profile).init(alloc),
+            target_rows: List(Target).init(alloc),
+            lint_rows: List(LintSetting).init(alloc),
+            limit_rows: List(Limit).init(alloc),
+            role,
+            pkg: DEFAULT_PACKAGE,
+            source_roots: None,
+            source_path: Rows.NONE,
+            dependencies: Rows.NONE,
+            dev_dependencies: Rows.NONE,
+            patches: Rows.NONE,
+            features: Rows.NONE,
+            options: Rows.NONE,
+            build: DEFAULT_BUILD,
+            bins: Rows.NONE,
+            profiles: Rows.NONE,
+            targets: Rows.NONE,
+            workspace: None,
+            audit: None,
+            lints: None,
+            fmt: None,
+            cache_remote: None,
+            ignored: Rows.NONE,
+        }
+    }
+
+    /// Sets `pkg`.
+    pub fn set_package(self: &mut Manifest, v: Package) void { self.pkg = v }
+
+    /// Sets `source_roots`.
+    pub fn set_source_roots(self: &mut Manifest, v: ?Rows) void { self.source_roots = v }
+
+    /// Sets `source_path`.
+    pub fn set_source_path(self: &mut Manifest, v: Rows) void { self.source_path = v }
+
+    /// Sets `dependencies`.
+    pub fn set_dependencies(self: &mut Manifest, v: Rows) void { self.dependencies = v }
+
+    /// Sets `dev_dependencies`.
+    pub fn set_dev_dependencies(self: &mut Manifest, v: Rows) void { self.dev_dependencies = v }
+
+    /// Sets `patches`.
+    pub fn set_patches(self: &mut Manifest, v: Rows) void { self.patches = v }
+
+    /// Sets `features`.
+    pub fn set_features(self: &mut Manifest, v: Rows) void { self.features = v }
+
+    /// Sets `options`.
+    pub fn set_options(self: &mut Manifest, v: Rows) void { self.options = v }
+
+    /// Sets `build`.
+    pub fn set_build(self: &mut Manifest, v: Build) void { self.build = v }
+
+    /// Sets `bins`.
+    pub fn set_bins(self: &mut Manifest, v: Rows) void { self.bins = v }
+
+    /// Sets `profiles`.
+    pub fn set_profiles(self: &mut Manifest, v: Rows) void { self.profiles = v }
+
+    /// Sets `targets`.
+    pub fn set_targets(self: &mut Manifest, v: Rows) void { self.targets = v }
+
+    /// Sets `workspace`.
+    pub fn set_workspace(self: &mut Manifest, v: ?Workspace) void { self.workspace = v }
+
+    /// Sets `audit`.
+    pub fn set_audit(self: &mut Manifest, v: ?Audit) void { self.audit = v }
+
+    /// Sets `lints`.
+    pub fn set_lints(self: &mut Manifest, v: ?Lints) void { self.lints = v }
+
+    /// Sets `fmt`.
+    pub fn set_fmt(self: &mut Manifest, v: ?Fmt) void { self.fmt = v }
+
+    /// Sets `cache_remote`.
+    pub fn set_cache_remote(self: &mut Manifest, v: ?Text) void { self.cache_remote = v }
+
+    /// Sets `ignored`.
+    pub fn set_ignored(self: &mut Manifest, v: Rows) void { self.ignored = v }
+
+    /// Takes the text pool the manifest's texts live in (the parser's last step).
+    pub fn adopt_pool(self: &mut Manifest, pool: List(u8)) void {
+        let old = mem.replace(List(u8), &mut self.pool, pool)
+        old.deinit()
+    }
+
+    /// Releases the manifest.
+    // fmt-allow: too-long-fn one release per list; the list is the field list
+    pub fn deinit(self: Manifest) void {
+        let Manifest {
+            pool,
+            texts,
+            pairs,
+            etc_files,
+            dist_formats,
+            target_hooks,
+            deps,
+            patch_rows,
+            feature_rows,
+            feature_items,
+            option_rows,
+            generate_rows,
+            fetch_rows,
+            step_rows,
+            bin_rows,
+            profile_rows,
+            target_rows,
+            lint_rows,
+            limit_rows,
+            role: _,
+            pkg: _,
+            source_roots: _,
+            source_path: _,
+            dependencies: _,
+            dev_dependencies: _,
+            patches: _,
+            features: _,
+            options: _,
+            build: _,
+            bins: _,
+            profiles: _,
+            targets: _,
+            workspace: _,
+            audit: _,
+            lints: _,
+            fmt: _,
+            cache_remote: _,
+            ignored: _,
+        } = self
+        pool.deinit()
+        texts.deinit()
+        pairs.deinit()
+        etc_files.deinit()
+        dist_formats.deinit()
+        target_hooks.deinit()
+        deps.deinit()
+        patch_rows.deinit()
+        feature_rows.deinit()
+        feature_items.deinit()
+        option_rows.deinit()
+        generate_rows.deinit()
+        fetch_rows.deinit()
+        step_rows.deinit()
+        bin_rows.deinit()
+        profile_rows.deinit()
+        target_rows.deinit()
+        lint_rows.deinit()
+        limit_rows.deinit()
+    }
+
+    /// The bytes of a text.
+    pub fn bytes(self: &Manifest, t: Text) []u8 {
+        let a = t.start as usize
+        self.pool.as_slice().slice(a, a + (t.len as usize)) ?? ""
+    }
+
+    /// The texts of a list of strings.
+    pub fn strs(self: &Manifest, r: Rows) []Text { rows_of(&self.texts, r) }
+
+    /// The entries of `[dependencies]`.
+    pub fn dependency_list(self: &Manifest) []Dependency { rows_of(&self.deps, self.dependencies) }
+
+    /// The entries of `[dev-dependencies]`.
+    pub fn dev_dependency_list(self: &Manifest) []Dependency {
+        rows_of(&self.deps, self.dev_dependencies)
+    }
+
+    /// The entries of `[patch]`.
+    pub fn patch_list(self: &Manifest) []Patch { rows_of(&self.patch_rows, self.patches) }
+
+    /// The features, in file order.
+    pub fn feature_list(self: &Manifest) []Feature { rows_of(&self.feature_rows, self.features) }
+
+    /// The items of one feature.
+    pub fn items_of(self: &Manifest, f: &Feature) []FeatureItem {
+        rows_of(&self.feature_items, f.items)
+    }
+
+    /// The options, in file order.
+    pub fn option_list(self: &Manifest) []BuildOption { rows_of(&self.option_rows, self.options) }
+
+    /// The `[[bin]]` entries.
+    pub fn bin_list(self: &Manifest) []Bin { rows_of(&self.bin_rows, self.bins) }
+
+    /// The `[profile.*]` tables, in file order.
+    pub fn profile_list(self: &Manifest) []Profile { rows_of(&self.profile_rows, self.profiles) }
+
+    /// The `[targets.*]` tables, in file order.
+    pub fn target_list(self: &Manifest) []Target { rows_of(&self.target_rows, self.targets) }
+
+    /// The `[[build.generate]]` entries.
+    pub fn generate_list(self: &Manifest) []Generate {
+        rows_of(&self.generate_rows, self.build.generates)
+    }
+
+    /// The `[[build.fetch]]` entries.
+    pub fn fetch_list(self: &Manifest) []Fetch { rows_of(&self.fetch_rows, self.build.fetches) }
+
+    /// The `[[build.step]]` entries.
+    pub fn step_list(self: &Manifest) []Step { rows_of(&self.step_rows, self.build.steps) }
+
+    /// The rule and group settings of `[lints]`.
+    pub fn lint_list(self: &Manifest, l: &Lints) []LintSetting { rows_of(&self.lint_rows, l.rules) }
+
+    /// The `[fmt.limits]`.
+    pub fn limit_list(self: &Manifest, f: &Fmt) []Limit { rows_of(&self.limit_rows, f.limits) }
+
+    /// The name pairs of `[package.dist] links`.
+    pub fn pair_list(self: &Manifest, r: Rows) []Pair { rows_of(&self.pairs, r) }
+
+    /// The `[package.dist] etc` entries.
+    pub fn etc_list(self: &Manifest, r: Rows) []EtcFile { rows_of(&self.etc_files, r) }
+
+    /// The `[package.dist] formats`.
+    pub fn format_list(self: &Manifest, r: Rows) []DistFormat { rows_of(&self.dist_formats, r) }
+
+    /// The `[package.dist.hooks."TARGET"]` tables.
+    pub fn target_hook_list(self: &Manifest, r: Rows) []TargetHooks {
+        rows_of(&self.target_hooks, r)
+    }
+
+    /// The entry module of the package: `[package] main`, else `main`.
+    pub fn entry_module(self: &Manifest) []u8 {
+        match self.pkg.main {
+            Some(t) => self.bytes(t),
+            None => "main",
+        }
+    }
+
+    /// The package name, or "" when the manifest has none.
+    pub fn name(self: &Manifest) []u8 {
+        match self.pkg.name {
+            Some(t) => self.bytes(t),
+            None => "",
+        }
+    }
+}
+
+/// The rows `r` of `list` (empty when `r` does not fit the list).
+fn rows_of(comptime T: type, list: &List(T), r: Rows) []T {
+    let a = r.first as usize
+    list.as_slice().slice(a, a + (r.len as usize)) ?? &[]
+}
+
+/// A `[package]` with no keys.
+pub const DEFAULT_PACKAGE: Package = Package {
+    name: None,
+    version: None,
+    main: None,
+    id: None,
+    toolchain: None,
+    edition: .E2026,
+    main_stack: None,
+    max_grow_stack: None,
+    description: None,
+    license: None,
+    homepage: None,
+    authors: Rows.NONE,
+    dist: None,
+    service: None,
+    range: Range { lo: 0, hi: 0 },
+}
+
+/// A `[build]` with no keys.
+pub const DEFAULT_BUILD: Build = Build {
+    c_sources: Rows.NONE,
+    c_include: Rows.NONE,
+    c_flags: Rows.NONE,
+    link_args: Rows.NONE,
+    is_static: true,
+    pie: true,
+    c_malloc: .Scudo,
+    llvm_libc: None,
+    leak_check: .Off,
+    fetch_limit: None,
+    allow_dep_steps: Rows.NONE,
+    generates: Rows.NONE,
+    fetches: Rows.NONE,
+    steps: Rows.NONE,
+}
+
+test "an empty manifest has the defaults" (alloc: Allocator) {
+    let m = Manifest.empty(alloc, .Root)
+    defer m.deinit()
+    testing.expect_eq([]u8, "main", m.entry_module())?
+    testing.expect(m.dependency_list().len == 0 and m.build.pie and m.pkg.edition == .E2026)?
+}

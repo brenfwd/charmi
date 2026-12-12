@@ -1,0 +1,387 @@
+// project.reader: typed reading of a TOML document, with diagnostics at the key.
+//
+// Exports: `Reader`, `Tab`, `NO_ENTRY`.
+//
+// A section reader asks for a key with the type it wants (`str`, `boolean`, `int`, `strings`, `sub`, `tables`).
+// A key of another type is `K0001` at the key; asking for a key marks it known, and `finish` reports every key of
+// the table nobody asked for.  Positions come from the document's spans (`std.toml.Doc.init_spanned`).
+
+import project.report.Range
+import project.report.Reporter
+import std.io
+import std.toml
+
+/// The end of an entry list in `std.toml.Doc`.
+pub const NO_ENTRY: u32 = 4294967295
+
+/// A member of a table or an array whose key is data: its place and what it holds.
+pub const Item = struct {
+    pub key: toml.Text,
+    pub entry: u32,
+    pub node: u32,
+    pub kind: toml.Kind,
+}
+
+/// A table being read: its node, its name for messages (`package`, and `dist` below it), and
+/// the code of the diagnostics about its keys.
+pub const Tab = struct {
+    pub node: u32,
+    /// What messages call the table: `package.dist`, `dependencies.http`, `[bin]`.
+    pub name: []u8,
+    /// Where the table is written: its header, or the key that holds it.
+    pub at: Range,
+}
+
+/// The reading state of one document.
+pub const Reader = linear struct {
+    pub doc: &toml.Doc,
+    /// The text pool of the document.
+    pub strings: &toml.Strings,
+    pub rep: &mut Reporter,
+    seen: List(bool),
+    /// The allocator for scratch lists.
+    pub alloc: Allocator,
+
+    /// A reader over a loaded document.
+    pub fn init(
+        doc: &toml.Doc,
+        strings: &toml.Strings,
+        rep: &mut Reporter,
+        alloc: Allocator,
+    ) Reader {
+        Reader { doc, strings, rep, seen: List(bool).init(alloc), alloc }
+    }
+
+    /// Ends the reading.
+    pub fn deinit(self: Reader) void {
+        let Reader { doc: _, strings: _, rep: _, seen, alloc: _ } = self
+        seen.deinit()
+    }
+
+    /// The bytes of a text of the document.
+    pub fn bytes(self: &Reader, t: toml.Text) []u8 { toml.bytes_of(self.strings, t) }
+
+    /// The table at the document's root.
+    pub fn root(self: &Reader, node: u32) Tab { Tab { node, name: "", at: Range { lo: 0, hi: 0 } } }
+
+    /// Where the key of entry `e` is written (the value, for an array item).
+    pub fn key_range(self: &Reader, e: u32) Range {
+        if self.doc.entry_span(e) is Some(s) { return Range { lo: s.lo, hi: s.hi } }
+        let m = self.doc.entry(e) ?? return Range { lo: 0, hi: 0 }
+        self.value_range(m.val)
+    }
+
+    /// Where the value of node `n` (or a table's header) is written.
+    pub fn value_range(self: &Reader, n: u32) Range {
+        let s = self.doc.node_span(n) ?? return Range { lo: 0, hi: 0 }
+        Range { lo: s.lo, hi: s.hi }
+    }
+
+    /// Where the key of `key` in `tab` is written (the table's own place when it is absent).
+    pub fn key_range_of(self: &mut Reader, tab: Tab, key: []u8) Range {
+        match self.find(tab, key) {
+            Some((e, _)) => self.key_range(e),
+            None => tab.at,
+        }
+    }
+
+    /// Finds `key` in `tab`: its entry and member; marks it known.
+    pub fn find(self: &mut Reader, tab: Tab, key: []u8) ?(u32, toml.Member) {
+        var e = self.doc.node(tab.node).first
+        while e != NO_ENTRY {
+            let m = self.doc.entry(e) ?? return None
+            if self.bytes(m.key) == key {
+                self.mark(e)
+                return Some((e, m))
+            }
+            e = m.next
+        }
+        None
+    }
+
+    /// The string at `key`; a value of another type is `K0001`.
+    pub fn str(self: &mut Reader, tab: Tab, key: []u8) ?toml.Text {
+        let (e, m) = self.find(tab, key) ?? return None
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Str, "a string") { return None }
+        Some(n.text)
+    }
+
+    /// The string at `key` and where its value is written.
+    pub fn str_at(self: &mut Reader, tab: Tab, key: []u8) ?(toml.Text, Range) {
+        let t = self.str(tab, key) ?? return None
+        let (_, m) = self.find(tab, key) ?? return None
+        Some((t, self.value_range(m.val)))
+    }
+
+    /// Which of `names` the string at `key` is; another value is `K0001` listing the names.
+    pub fn one_of(self: &mut Reader, tab: Tab, key: []u8, names: []([]u8)) ?usize {
+        let (t, at) = self.str_at(tab, key) ?? return None
+        let s = self.bytes(t)
+        for (i, name) in names.enumerate() { if name == s { return Some(i) } }
+        self.say_at(at, fmt("`{}` in `{}` is `{}`, not one of: {}", key, tab.name, s, Joined {
+            names
+        }))
+        None
+    }
+
+    /// The boolean at `key`.
+    pub fn boolean(self: &mut Reader, tab: Tab, key: []u8) ?bool {
+        let (e, m) = self.find(tab, key) ?? return None
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Bool, "`true` or `false`") { return None }
+        Some(n.b)
+    }
+
+    /// The whole number at `key` that fits an `i64`.
+    pub fn int(self: &mut Reader, tab: Tab, key: []u8) ?i64 {
+        let (e, m) = self.find(tab, key) ?? return None
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Int, "a whole number") { return None }
+        let v: ?i64 = if n.big { None } else { i64.try_from(n.int) }
+        if v.is_none() {
+            self.say_at(self.key_range(e), fmt("`{}` of `{}` is out of range", key, tab.name))
+        }
+        v
+    }
+
+    /// The table at `key`, named `name` in messages.
+    pub fn sub(self: &mut Reader, tab: Tab, key: []u8, name: []u8) ?Tab {
+        let (e, m) = self.find(tab, key) ?? return None
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Table, "a table") { return None }
+        Some(Tab { node: m.val, name, at: self.table_at(e, m.val) })
+    }
+
+    /// Appends every member of `tab` to `out`, marking them known: for tables whose keys are data
+    /// (dependencies, features, lint rules).
+    pub fn items(self: &mut Reader, tab: Tab, out: &mut List(Item)) AllocError!void {
+        var e = self.doc.node(tab.node).first
+        while e != NO_ENTRY {
+            let m = self.doc.entry(e) ?? return Ok()
+            self.mark(e)
+            out.push(Item { key: m.key, entry: e, node: m.val, kind: self.doc.node(m.val).kind })?
+            e = m.next
+        }
+        Ok()
+    }
+
+    /// Appends the items of the list at `key` to `out` (their `key` is empty); false when `key` is
+    /// absent or not a list (`K0001`).
+    pub fn list_items(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        what: []u8,
+        out: &mut List(Item),
+    ) AllocError!bool {
+        let (e, m) = self.find(tab, key) ?? return Ok(false)
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Array, what) { return Ok(false) }
+        var i = n.first
+        while i != NO_ENTRY {
+            let item = self.doc.entry(i) ?? break
+            out.push(Item {
+                key: item.key,
+                entry: i,
+                node: item.val,
+                kind: self.doc.node(item.val).kind
+            })?
+            i = item.next
+        }
+        Ok(true)
+    }
+
+    /// The string of `item`, a member of `tab`; another kind is `K0001`.
+    pub fn item_str(self: &mut Reader, tab: Tab, item: Item) ?toml.Text {
+        if not self.expect_item(tab, item, .Str, "a string") { return None }
+        Some(self.doc.node(item.node).text)
+    }
+
+    /// The boolean of `item`.
+    pub fn item_bool(self: &mut Reader, tab: Tab, item: Item) ?bool {
+        if not self.expect_item(tab, item, .Bool, "`true` or `false`") { return None }
+        Some(self.doc.node(item.node).b)
+    }
+
+    /// The whole number of `item`, which must fit an `i64`.
+    pub fn item_int(self: &mut Reader, tab: Tab, item: Item) ?i64 {
+        if not self.expect_item(tab, item, .Int, "a whole number") { return None }
+        let n = self.doc.node(item.node)
+        if n.big { None } else { i64.try_from(n.int) }
+    }
+
+    /// The table of `item`, named `name` in messages.
+    pub fn item_table(self: &mut Reader, tab: Tab, item: Item, name: []u8) ?Tab {
+        if not self.expect_item(tab, item, .Table, "a table") { return None }
+        Some(Tab { node: item.node, name, at: self.table_at(item.entry, item.node) })
+    }
+
+    /// The key text of `item`.
+    pub fn item_name(self: &Reader, item: Item) []u8 { self.bytes(item.key) }
+
+    /// Where the key of `item` is written.
+    pub fn item_range(self: &Reader, item: Item) Range { self.key_range(item.entry) }
+
+    fn expect_item(self: &mut Reader, tab: Tab, item: Item, want: toml.Kind, what: []u8) bool {
+        let pool = self.strings
+        self.expect(tab, toml.bytes_of(pool, item.key), item.entry, item.kind, want, what)
+    }
+
+    /// Appends the strings of the list at `key` to `out`; true when the key is there and is a list of
+    /// strings.  An item of another type is `K0001` at the item.
+    pub fn strings(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        out: &mut List(toml.Text),
+    ) AllocError!bool {
+        let (e, m) = self.find(tab, key) ?? return Ok(false)
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Array, "a list of strings") { return Ok(false) }
+        self.push_strings(tab, key, m.val, out)
+    }
+
+    /// Appends the strings of the list that `item` holds to `out`.
+    pub fn item_strings(
+        self: &mut Reader,
+        tab: Tab,
+        item: Item,
+        out: &mut List(toml.Text),
+    ) AllocError!bool {
+        if not self.expect_item(tab, item, .Array, "a list of strings") { return Ok(false) }
+        let pool = self.strings
+        self.push_strings(tab, toml.bytes_of(pool, item.key), item.node, out)
+    }
+
+    fn push_strings(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        list: u32,
+        out: &mut List(toml.Text),
+    ) AllocError!bool {
+        var ok = true
+        var i = self.doc.node(list).first
+        while i != NO_ENTRY {
+            let item = self.doc.entry(i) ?? break
+            let v = self.doc.node(item.val)
+            if v.kind == .Str {
+                out.push(v.text)?
+            } else {
+                ok = false
+                self.say_at(
+                    self.value_range(item.val),
+                    fmt("an item of `{}` in `{}` must be a string", key, tab.name),
+                )
+            }
+            i = item.next
+        }
+        Ok(ok)
+    }
+
+    /// Appends the tables of the array of tables at `key` to `out` (each named `name`).
+    pub fn tables(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        name: []u8,
+        out: &mut List(Tab),
+    ) AllocError!void {
+        let (e, m) = self.find(tab, key) ?? return Ok()
+        let n = self.doc.node(m.val)
+        if not self.expect(tab, key, e, n.kind, .Array, "an array of tables") { return Ok() }
+        var i = n.first
+        while i != NO_ENTRY {
+            let item = self.doc.entry(i) ?? break
+            if self.doc.node(item.val).kind == .Table {
+                out.push(Tab { node: item.val, name, at: self.table_at(e, item.val) })?
+            } else {
+                self.say_at(self.value_range(item.val), fmt("`{}` must hold tables", key))
+            }
+            i = item.next
+        }
+        Ok()
+    }
+
+    /// Reports every key of `tab` that was not asked for with `code`; `known` lists the keys it has.
+    pub fn finish(self: &mut Reader, tab: Tab, code: []u8, known: []u8) void {
+        var e = self.doc.node(tab.node).first
+        while e != NO_ENTRY {
+            let m = self.doc.entry(e) ?? return
+            if not self.is_seen(e) {
+                let range = self.key_range(e)
+                let name = toml.bytes_of(self.strings, m.key)
+                let _ = self.rep.reportf(
+                    code,
+                    range,
+                    fmt("unknown key `{}` in `{}`", name, tab.name),
+                )
+                let _ = self.rep.add_help(fmt("the keys of `{}` are: {}", tab.name, known))
+            }
+            e = m.next
+        }
+    }
+
+    /// True when the value of `key` (entry `e`) has kind `want`; else reports `K0001` at the key.
+    pub fn expect(
+        self: &mut Reader,
+        tab: Tab,
+        key: []u8,
+        e: u32,
+        got: toml.Kind,
+        want: toml.Kind,
+        what: []u8,
+    ) bool {
+        if got == want { return true }
+        let range = self.key_range(e)
+        self.say_at(
+            range,
+            fmt("`{}` in `{}` must be {}, not {}", key, tab.name, what, kind_name(got)),
+        )
+        false
+    }
+
+    /// Reports `K0001` with a formatted message at `range`.
+    pub fn say_at(self: &mut Reader, range: Range, comptime M: type, message: M) void {
+        let _ = self.rep.reportf("K0001", range, message)
+    }
+
+    fn table_at(self: &Reader, e: u32, node: u32) Range {
+        if self.doc.node_span(node).is_some() { self.value_range(node) } else { self.key_range(e) }
+    }
+
+    fn mark(self: &mut Reader, e: u32) void {
+        while self.seen.len() <= (e as usize) {
+            let _ = self.seen.push(false)
+        }
+        if self.seen.get_mut(e as usize) is Some(s) { *s = true }
+    }
+
+    fn is_seen(self: &Reader, e: u32) bool { *(self.seen.get(e as usize) ?? &false) }
+}
+
+// `a, b, c`: a list of names as text.
+const Joined = struct {
+    names: []([]u8),
+
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        for (i, n) in self.names.enumerate() {
+            if i > 0 { w.write_all(", ")? }
+            w.write_all(n)?
+        }
+        Ok()
+    }
+}
+
+fn kind_name(k: toml.Kind) []u8 {
+    match k {
+        .Str => "a string",
+        .Int => "a whole number",
+        .Float => "a float",
+        .Bool => "a boolean",
+        .Datetime | .Date | .Time => "a date or time",
+        .Array => "a list",
+        .Table => "a table",
+    }
+}
