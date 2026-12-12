@@ -46,6 +46,7 @@ import diagnostics.Abort
 import middle.cir
 import middle.cir.Cir
 import sema.ct.value
+import sema.hir.BinOp
 import sema.types
 import sema.types.Ty
 import sema.types_layout.size_of
@@ -464,51 +465,37 @@ pub fn binop(
 ) Abort!records.Val {
     let lhs = operand(g, c, ts, fg, rv.lhs)?
     let rhs = operand(g, c, ts, fg, rv.rhs)?
-    let op = c.bytes(rv.op)
+    let op = rv.op
     let ty = if ts.kind(rv.ty) is Ty.Range(r) { r.base } else { rv.ty }
     if ts.kind(ty) is Ty.Float(_) {
         return float_binop(g, fg, op, lhs, rhs)
     }
-    if is_int_arith(op) and not proven and rv.site is Some(site) {
+    if op.is_checked_arith() and not proven and rv.site is Some(site) {
         return trapping_arith(g, c, ts, fg, op, ty, lhs, rhs, site)
     }
     let flags = no_wrap_flags(ts, ty, op, proven)
-    let b = &mut fg.b
+    let sg = is_signed(ts, ty)
     match op {
-        "ptr_add" | "ptr_sub" => {
+        .PtrAdd | .PtrSub => {
             let pointee = match ts.kind(ty) {
                 Ty.RawPtr(r) => r.pointee,
                 _ => return Err(Abort.Internal),
             }
             var count = rhs
-            if op == "ptr_sub" {
+            if op == .PtrSub {
                 let z = g.m.const_int(g.m.type_of(rhs), 0)?
                 count = g.m.binop(&mut fg.b, "sub", z, rhs, "", "")?
             }
             let pt = mem_type(g, ts, pointee)?
             let idx: [_]records.Val = [count]
-            return elem_gep(g, fg, lhs, pt, &idx, false)
+            elem_gep(g, fg, lhs, pt, &idx, false)
         },
-        "add" | "add_wrap" => {
-            return g.m.binop(&mut fg.b, "add", lhs, rhs, flags, "")
-        },
-        "sub" | "sub_wrap" => {
-            return g.m.binop(&mut fg.b, "sub", lhs, rhs, flags, "")
-        },
-        "mul" | "mul_wrap" => {
-            return g.m.binop(&mut fg.b, "mul", lhs, rhs, flags, "")
-        },
-        _ => {},
-    }
-    let sg = is_signed(ts, ty)
-    match op {
-        "div" => {
-            return g.m.binop(&mut fg.b, if sg { "sdiv" } else { "udiv" }, lhs, rhs, "", "")
-        },
-        "rem" => {
-            return g.m.binop(&mut fg.b, if sg { "srem" } else { "urem" }, lhs, rhs, "", "")
-        },
-        "shl" | "shr" => {
+        .Add | .AddWrap => g.m.binop(&mut fg.b, "add", lhs, rhs, flags, ""),
+        .Sub | .SubWrap => g.m.binop(&mut fg.b, "sub", lhs, rhs, flags, ""),
+        .Mul | .MulWrap => g.m.binop(&mut fg.b, "mul", lhs, rhs, flags, ""),
+        .Div => g.m.binop(&mut fg.b, if sg { "sdiv" } else { "udiv" }, lhs, rhs, "", ""),
+        .Rem => g.m.binop(&mut fg.b, if sg { "srem" } else { "urem" }, lhs, rhs, "", ""),
+        .Shl | .Shr => {
             let bits = int_bits(ts, ty)?
             var amount = rhs
             let rt = operand_ty(c, ts, fg, rv.rhs)?
@@ -523,46 +510,27 @@ pub fn binop(
                 let m1 = g.m.const_int(lt, (bits -% 1) as i64)?
                 amount = g.m.binop(&mut fg.b, "and", amount, m1, "", "")?
             }
-            if op == "shl" { return g.m.binop(&mut fg.b, "shl", lhs, amount, "", "") }
-            return g.m.binop(&mut fg.b, if sg { "ashr" } else { "lshr" }, lhs, amount, "", "")
+            if op == .Shl { return g.m.binop(&mut fg.b, "shl", lhs, amount, "", "") }
+            g.m.binop(&mut fg.b, if sg { "ashr" } else { "lshr" }, lhs, amount, "", "")
         },
-        "and" => return g.m.binop(&mut fg.b, "and", lhs, rhs, "", ""),
-        "or" => return g.m.binop(&mut fg.b, "or", lhs, rhs, "", ""),
-        "xor" => return g.m.binop(&mut fg.b, "xor", lhs, rhs, "", ""),
-        "eq" => return g.m.icmp_unsigned(&mut fg.b, "==", lhs, rhs, ""),
-        "ne" => return g.m.icmp_unsigned(&mut fg.b, "!=", lhs, rhs, ""),
-        _ => {},
+        .BitAnd => g.m.binop(&mut fg.b, "and", lhs, rhs, "", ""),
+        .BitOr => g.m.binop(&mut fg.b, "or", lhs, rhs, "", ""),
+        .BitXor => g.m.binop(&mut fg.b, "xor", lhs, rhs, "", ""),
+        .Eq | .Ne => g.m.icmp_unsigned(&mut fg.b, op.symbol(), lhs, rhs, ""),
+        .Lt | .Le | .Gt | .Ge => {
+            if sg { return g.m.icmp_signed(&mut fg.b, op.symbol(), lhs, rhs, "") }
+            g.m.icmp_unsigned(&mut fg.b, op.symbol(), lhs, rhs, "")
+        },
+        // Float operators have float operands (above); lowering makes `and` / `or` branches.
+        .FAdd | .FSub | .FMul | .FDiv | .LAnd | .LOr => Err(Abort.Internal),
     }
-    let pred: []u8 = match op {
-        "lt" => {
-            "<"
-        },
-        "le" => {
-            "<="
-        },
-        "gt" => {
-            ">"
-        },
-        "ge" => {
-            ">="
-        },
-        _ => {
-            ""
-        },
-    }
-    if pred.len == 0 { return Err(Abort.Internal) }
-    if sg { return g.m.icmp_signed(&mut fg.b, pred, lhs, rhs, "") }
-    g.m.icmp_unsigned(&mut fg.b, pred, lhs, rhs, "")
 }
-
-// `+`, `-` or `*`: the operators that can overflow and trap (spec 5.2).
-fn is_int_arith(op: []u8) bool { op == "add" or op == "sub" or op == "mul" }
 
 // The LLVM no-wrap flag of a `+`, `-` or `*` on `t` the range analysis proved
 // cannot overflow (`nsw` signed, `nuw` unsigned); none for another `op` or
 // when it is unproven.
-fn no_wrap_flags(ts: &types.Types, t: TypeId, op: []u8, proven: bool) []u8 {
-    if not proven or not is_int_arith(op) { return "" }
+fn no_wrap_flags(ts: &types.Types, t: TypeId, op: BinOp, proven: bool) []u8 {
+    if not proven or not op.is_checked_arith() { return "" }
     if is_signed(ts, t) { "nsw" } else { "nuw" }
 }
 
@@ -570,23 +538,19 @@ fn no_wrap_flags(ts: &types.Types, t: TypeId, op: []u8, proven: bool) []u8 {
 fn float_binop(
     g: &mut Gen,
     fg: &mut Fg,
-    op: []u8,
+    op: BinOp,
     lhs: records.Val,
     rhs: records.Val,
 ) Abort!records.Val {
     match op {
-        "fadd" | "fsub" | "fmul" | "fdiv" => {
-            return g.m.binop(&mut fg.b, op, lhs, rhs, "", "")
-        },
-        "eq" => return g.m.fcmp_ordered(&mut fg.b, "==", lhs, rhs, ""),
-        "ne" => return g.m.fcmp_unordered(&mut fg.b, "!=", lhs, rhs, ""),
-        "lt" => return g.m.fcmp_ordered(&mut fg.b, "<", lhs, rhs, ""),
-        "le" => return g.m.fcmp_ordered(&mut fg.b, "<=", lhs, rhs, ""),
-        "gt" => return g.m.fcmp_ordered(&mut fg.b, ">", lhs, rhs, ""),
-        "ge" => return g.m.fcmp_ordered(&mut fg.b, ">=", lhs, rhs, ""),
-        _ => {},
+        .FAdd => g.m.binop(&mut fg.b, "fadd", lhs, rhs, "", ""),
+        .FSub => g.m.binop(&mut fg.b, "fsub", lhs, rhs, "", ""),
+        .FMul => g.m.binop(&mut fg.b, "fmul", lhs, rhs, "", ""),
+        .FDiv => g.m.binop(&mut fg.b, "fdiv", lhs, rhs, "", ""),
+        .Ne => g.m.fcmp_unordered(&mut fg.b, "!=", lhs, rhs, ""),
+        .Eq | .Lt | .Le | .Gt | .Ge => g.m.fcmp_ordered(&mut fg.b, op.symbol(), lhs, rhs, ""),
+        _ => Err(Abort.Internal),  // no integer, bitwise or pointer operator on floats
     }
-    Err(Abort.Internal)
 }
 
 pub fn unop(
@@ -599,28 +563,25 @@ pub fn unop(
 ) Abort!records.Val {
     let v = operand(g, c, ts, fg, rv.operand)?
     let vt = g.m.type_of(v)
-    let op = c.bytes(rv.op)
-    match op {
-        "fneg" => return g.m.fneg(&mut fg.b, v, ""),
-        "not" => {
+    match rv.op {
+        .FNeg => g.m.fneg(&mut fg.b, v, ""),
+        .Not => {
             let one = g.m.const_int(vt, 1)?
-            return g.m.binop(&mut fg.b, "xor", v, one, "", "")
+            g.m.binop(&mut fg.b, "xor", v, one, "", "")
         },
-        "bitnot" => {
+        .BitNot => {
             let bits = int_bits(ts, rv.ty)?
             let m1 = int_const_i128(g, vt, normalize_int(-1, bits))?
-            return g.m.binop(&mut fg.b, "xor", v, m1, "", "")
+            g.m.binop(&mut fg.b, "xor", v, m1, "", "")
         },
-        "neg" => {
+        .Neg => {
             let z = g.m.const_int(vt, 0)?
             if not proven and rv.site is Some(site) {
-                return trapping_arith(g, c, ts, fg, "sub", rv.ty, z, v, site)
+                return trapping_arith(g, c, ts, fg, .Sub, rv.ty, z, v, site)
             }
-            return g.m.binop(&mut fg.b, "sub", z, v, no_wrap_flags(ts, rv.ty, "sub", proven), "")
+            g.m.binop(&mut fg.b, "sub", z, v, no_wrap_flags(ts, rv.ty, .Sub, proven), "")
         },
-        _ => {},
     }
-    Err(Abort.Internal)
 }
 
 fn int_like(ts: &types.Types, t: TypeId) bool {

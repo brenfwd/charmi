@@ -56,13 +56,11 @@ import support.ids.TypeId
 // Operators
 
 pub fn ev_binary(cx: &mut Cx, x: &HExpr, b: hir.HBinary) Abort!Value {
-    let op = cx.ds.get_text(b.op)
-    let land = op == "land"
-    if land or op == "lor" {
+    if b.op.is_short_circuit() {
         let a = eval(cx, b.lhs)?
         if flowing(cx) { return Ok(Value.Void) }
-        if land and not bool_of(a) { return Ok(Value.Bool(false)) }
-        if not land and bool_of(a) { return Ok(Value.Bool(true)) }
+        // `false and _` and `true or _` decide without the right operand.
+        if bool_of(a) == (b.op == .LOr) { return Ok(Value.Bool(bool_of(a))) }
         return eval(cx, b.rhs)
     }
     let a = eval(cx, b.lhs)?
@@ -129,48 +127,43 @@ fn push_src(cx: &mut Cx, sp: Span, sym: []u8) Abort!void {
     Ok()
 }
 
-// BINOP_TABLE
 pub fn binop(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let op = cx.ds.get_text(b.op)
-    match op {
-        "add" | "sub" | "mul" => return op_arith(cx, x, b, a, c),
-        "add_wrap" | "sub_wrap" | "mul_wrap" => {
-            return op_wrap(cx, x, b, a, c)
-        },
-        "div" | "rem" => return op_div(cx, x, b, a, c),
-        "shl" | "shr" => return op_shift(cx, x, b, a, c),
-        "and" | "or" | "xor" => return op_bits(cx, b, a, c),
-        "eq" | "ne" => {
-            let is_eq = op == "eq"
+    match b.op {
+        .Add | .Sub | .Mul => op_arith(cx, x, b, a, c),
+        .AddWrap | .SubWrap | .MulWrap => op_wrap(cx, x, b, a, c),
+        .Div | .Rem => op_div(cx, x, b, a, c),
+        .Shl | .Shr => op_shift(cx, x, b, a, c),
+        .BitAnd | .BitOr | .BitXor => op_bits(cx, b, a, c),
+        .Eq | .Ne => {
             let lt = expr(cx, b.lhs)?.ty
             let same = values_equal(cx, a, c, lt)?
-            return Ok(Value.Bool(if is_eq { same } else { not same }))
+            Ok(Value.Bool(same == (b.op == .Eq)))
         },
-        "lt" | "le" | "gt" | "ge" => return op_cmp(cx, b, a, c),
-        "fadd" | "fsub" | "fmul" | "fdiv" => {
-            return op_float(cx, x, b, a, c)
+        .Lt | .Le | .Gt | .Ge => op_cmp(cx, b, a, c),
+        .FAdd | .FSub | .FMul | .FDiv => op_float(cx, x, b, a, c),
+        .PtrAdd | .PtrSub => op_ptr(cx, b, a, c),
+        .LAnd | .LOr => {
+            // `ev_binary` evaluates them; a compound assignment has no `and=`.
+            let m = cx.ds.mark()
+            cx.ds.push("operator `")?
+            cx.ds.push(b.op.spelling())?
+            cx.ds.push("` cannot be evaluated at compile time")?
+            let message = cx.ds.since(m)
+            fail1(cx, "C0003", message, Some(x.span), "not evaluable", None)
         },
-        "ptr_add" | "ptr_sub" => return op_ptr(cx, b, a, c),
-        _ => {},
     }
-    let m = cx.ds.mark()
-    cx.ds.push("operator `")?
-    cx.ds.push_text(b.op)?
-    cx.ds.push("` cannot be evaluated at compile time")?
-    let message = cx.ds.since(m)
-    fail1(cx, "C0003", message, Some(x.span), "not evaluable", None)
 }
 
 fn op_arith(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
     let ia = int_of(a)
     let ic = int_of(c)
     let ty = int_base_of(cx, x.ty)
-    let op = cx.ds.get_text(b.op)
-    let (v, sym) = match op {
-        "add" => (cx.ev.vals.ints.add(ia, ic)?, "+"),
-        "sub" => (cx.ev.vals.ints.sub(ia, ic)?, "-"),
-        _ => (cx.ev.vals.ints.mul(ia, ic)?, "*"),
+    let v = match b.op {
+        .Sub => cx.ev.vals.ints.sub(ia, ic)?,
+        .Mul => cx.ev.vals.ints.mul(ia, ic)?,
+        _ => cx.ev.vals.ints.add(ia, ic)?,
     }
+    let sym = b.op.symbol()
     if is_integer(cx.ts, ty) {
         if not int_contains(cx, ty, v)? { return overflow(cx, x, b, ty, ia, ic, sym) }
     } else if not big_int(cx, v, Some(x.span))? {
@@ -182,11 +175,10 @@ fn op_arith(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Va
 fn op_wrap(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
     let ia = int_of(a)
     let ic = int_of(c)
-    let op = cx.ds.get_text(b.op)
-    let v = match op {
-        "add_wrap" => cx.ev.vals.ints.add(ia, ic)?,
-        "sub_wrap" => cx.ev.vals.ints.sub(ia, ic)?,
-        _ => cx.ev.vals.ints.mul(ia, ic)?,
+    let v = match b.op {
+        .SubWrap => cx.ev.vals.ints.sub(ia, ic)?,
+        .MulWrap => cx.ev.vals.ints.mul(ia, ic)?,
+        _ => cx.ev.vals.ints.add(ia, ic)?,
     }
     Ok(Value.Int(wrap_int(cx, v, x.ty)?))
 }
@@ -195,8 +187,8 @@ fn op_div(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Valu
     let ia = int_of(a)
     let ic = int_of(c)
     let ty = x.ty
-    let is_div = cx.ds.get_text(b.op) == "div"
-    let sym: []u8 = if is_div { "/" } else { "%" }
+    let is_div = b.op == .Div
+    let sym = b.op.symbol()
     let sp = b.op_span ?? x.span
     if cx.ev.vals.ints.sign(ic) == 0 {
         let m = cx.ds.mark()
@@ -232,8 +224,8 @@ fn op_div(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Valu
 fn op_shift(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
     let ia = int_of(a)
     let ic = int_of(c)
-    let shl = cx.ds.get_text(b.op) == "shl"
-    let sym: []u8 = if shl { "<<" } else { ">>" }
+    let shl = b.op == .Shl
+    let sym = b.op.symbol()
     let sp = b.op_span ?? x.span
     let ty = x.ty
     if int_info(cx.ts, ty) is Some((bits, _)) {
@@ -288,14 +280,13 @@ fn op_shift(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Va
 }
 
 fn op_bits(cx: &mut Cx, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let op = cx.ds.get_text(b.op)
     if a is Value.Bool(x) {
         let y = bool_of(c)
         return Ok(
             Value.Bool(
-                match op {
-                    "and" => x and y,
-                    "or" => x or y,
+                match b.op {
+                    .BitAnd => x and y,
+                    .BitOr => x or y,
                     _ => x != y,
                 },
             ),
@@ -303,42 +294,30 @@ fn op_bits(cx: &mut Cx, b: hir.HBinary, a: Value, c: Value) Abort!Value {
     }
     let ia = int_of(a)
     let ic = int_of(c)
-    match op {
-        "and" => Ok(Value.Int(cx.ev.vals.ints.bit_and(ia, ic)?)),
-        "or" => Ok(Value.Int(cx.ev.vals.ints.bit_or(ia, ic)?)),
+    match b.op {
+        .BitAnd => Ok(Value.Int(cx.ev.vals.ints.bit_and(ia, ic)?)),
+        .BitOr => Ok(Value.Int(cx.ev.vals.ints.bit_or(ia, ic)?)),
         _ => Ok(Value.Int(cx.ev.vals.ints.bit_xor(ia, ic)?)),
     }
 }
 
 fn op_cmp(cx: &mut Cx, b: hir.HBinary, a: Value, c: Value) Abort!Value {
-    let o = cx.ds.get_text(b.op)
-    let op: []u8 = match o {
-        "lt" => {
-            "lt"
-        },
-        "le" => {
-            "le"
-        },
-        "gt" => {
-            "gt"
-        },
-        _ => {
-            "ge"
-        },
-    }
     let r: i32 = match a {
         Value.Float(x) => {
             let y = match c {
                 Value.Float(y) => y,
                 _ => 0.0,
             }
-            match op {
-                "lt" => return Ok(Value.Bool(x < y)),
-                "le" => return Ok(Value.Bool(x <= y)),
-                "gt" => return Ok(Value.Bool(x > y)),
-                _ => {},
-            }
-            return Ok(Value.Bool(x >= y))
+            return Ok(
+                Value.Bool(
+                    match b.op {
+                        .Lt => x < y,
+                        .Le => x <= y,
+                        .Gt => x > y,
+                        _ => x >= y,
+                    },
+                ),
+            )
         },
         Value.Bool(x) => {
             let xi: i32 = if x { 1 } else { 0 }
@@ -350,13 +329,16 @@ fn op_cmp(cx: &mut Cx, b: hir.HBinary, a: Value, c: Value) Abort!Value {
         },
         _ => icmp(cx, int_of(a), int_of(c)),
     }
-    match op {
-        "lt" => return Ok(Value.Bool(r < 0)),
-        "le" => return Ok(Value.Bool(r <= 0)),
-        "gt" => return Ok(Value.Bool(r > 0)),
-        _ => {},
-    }
-    Ok(Value.Bool(r >= 0))
+    Ok(
+        Value.Bool(
+            match b.op {
+                .Lt => r < 0,
+                .Le => r <= 0,
+                .Gt => r > 0,
+                _ => r >= 0,
+            },
+        ),
+    )
 }
 
 fn op_float(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Value {
@@ -368,20 +350,11 @@ fn op_float(cx: &mut Cx, x: &HExpr, b: hir.HBinary, a: Value, c: Value) Abort!Va
         Value.Float(f) => f,
         _ => 0.0,
     }
-    let op = cx.ds.get_text(b.op)
-    let v = match op {
-        "fadd" => {
-            fa + fc
-        },
-        "fsub" => {
-            fa - fc
-        },
-        "fmul" => {
-            fa * fc
-        },
-        _ => {
-            fa / fc
-        },
+    let v = match b.op {
+        .FSub => fa - fc,
+        .FMul => fa * fc,
+        .FDiv => fa / fc,
+        _ => fa + fc,
     }
     Ok(Value.Float(round_float(cx, v, x.ty)))
 }
@@ -397,7 +370,7 @@ pub fn round_float(cx: &Cx, v: f64, ty: TypeId) f64 {
 fn op_ptr(cx: &mut Cx, b: hir.HBinary, a: Value, c: Value) Abort!Value {
     let Value.Ptr(p) = a else { return Err(Abort.Internal) }
     let k = int_of(c).to_i64() ?? 0
-    let add = cx.ds.get_text(b.op) == "ptr_add"
+    let add = b.op == .PtrAdd
     let idx = if add { p.index +% k } else { p.index -% k }
     Ok(Value.Ptr(VPtr { obj: p.obj, path: p.path, index: idx, single: p.single }))
 }
@@ -514,22 +487,25 @@ fn seq_elem_at(cx: &mut Cx, v: Value, i: i64) Abort!Value {
 pub fn ev_unary(cx: &mut Cx, x: &HExpr, u: hir.HUnary) Abort!Value {
     let v = eval(cx, u.operand)?
     if flowing(cx) { return Ok(Value.Void) }
-    let op = cx.ds.get_text(u.op)
-    if op == "not" { return Ok(Value.Bool(not bool_of(v))) }
-    if op == "fneg" {
-        return Ok(
+    match u.op {
+        .Not => Ok(Value.Bool(not bool_of(v))),
+        .FNeg => Ok(
             match v {
                 Value.Float(f) => Value.Float(-f),
                 _ => v,
             },
-        )
+        ),
+        .BitNot => {
+            let inv = cx.ev.vals.ints.invert(int_of(v))?
+            Ok(Value.Int(wrap_int(cx, inv, int_base_of(cx, x.ty))?))
+        },
+        .Neg => ev_neg(cx, x, int_of(v)),
     }
-    let iv = int_of(v)
+}
+
+/// `-v` on an integer: C0004 when the negation leaves the type.
+fn ev_neg(cx: &mut Cx, x: &HExpr, iv: Int) Abort!Value {
     let ty = int_base_of(cx, x.ty)
-    if op == "bitnot" {
-        let inv = cx.ev.vals.ints.invert(iv)?
-        return Ok(Value.Int(wrap_int(cx, inv, ty)?))
-    }
     let r = cx.ev.vals.ints.neg(iv)?
     if is_integer(cx.ts, ty) and not int_contains(cx, ty, r)? {
         let m = cx.ds.mark()
@@ -785,21 +761,20 @@ pub fn ev_checked_arith(cx: &mut Cx, x: &HExpr, c: hir.HCheckedArith) Abort!Valu
     let ib = int_of(b)
     let opt = x.ty
     let ty = int_base_of(cx, cx.ts.enum_payload(opt, types.SOME_VARIANT) ?? types.VOID)
-    let op = cx.ds.get_text(c.op)
     let none = types.NONE_VARIANT as i64
     var v = Int.of(0)
-    match op {
-        "add" => {
+    match c.op {
+        .Add => {
             v = cx.ev.vals.ints.add(ia, ib)?
         },
-        "sub" => {
+        .Sub => {
             v = cx.ev.vals.ints.sub(ia, ib)?
         },
-        "mul" => {
+        .Mul => {
             v = cx.ev.vals.ints.mul(ia, ib)?
         },
         _ => {
-            let is_div = op == "div"
+            let is_div = c.op == .Div
             if cx.ev.vals.ints.sign(ib) == 0 { return cx.ev.vals.enum_(opt, none, Value.Uninit) }
             if int_info(cx.ts, ty) is Some((_, true)) {
                 let (lo, _) = int_limits(cx, ty)?
