@@ -1,6 +1,6 @@
 # backend/llvm/: the optimizing back end
 
-Layer 7.  Depends on: `base`, `source`, `target`, `types`, `cir`, `backend/abi`.  Milestone 4.  The lowering rules
+Layer 7.  Depends on: `base`, `source`, `targets`, `types`, `cir`, `backend/abi`.  Milestone 4.  The lowering rules
 are section 8.3 of the specification.
 
 ## Design
@@ -25,7 +25,7 @@ are section 8.3 of the specification.
 - `bc/`: the bitcode writer (abbreviations, the bitstream, the module, type, constant, function, metadata and
   summary blocks).
 - `lower/`: CIR function plus tables to `ir`, one function at a time, in parallel.
-- `run/`: the C API bindings, target machine set-up from `target/`, pipelines per profile, object emission.
+- `run/`: the C API bindings, target machine set-up from `targets/`, pipelines per profile, object emission.
 - Debug information as LLVM metadata, equivalent in content to what `dwarf/` writes for the native back end.
 
 ## Invariants
@@ -43,3 +43,7 @@ are section 8.3 of the specification.
 - The specification's lowering rules each have a fixture that checks the emitted IR for the flag or its absence.
 - Build time recorded for the compiler itself at the release profile on 16 cores, with the share spent in LLVM
   and the number of cores it used on average.
+- `targets/`'s CPU and feature tables were written from documents, not from LLVM: a test asks LLVM for each
+  table CPU's feature set and for every feature's implications and fails on any difference, on every target.
+- A function built with a target feature given on the command line (`--target-features=+crc32`) selects the
+  instructions that feature gives (the installed compiler fails in instruction selection there).

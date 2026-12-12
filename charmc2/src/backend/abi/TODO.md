@@ -1,6 +1,6 @@
 # backend/abi/: calling conventions
 
-Layer 7.  Depends on: `base`, `target`, `types`.  Milestone 1 (System V x86-64), 4 (WebAssembly C ABI, through
+Layer 7.  Depends on: `base`, `targets`, `types`.  Milestone 1 (System V x86-64), 4 (WebAssembly C ABI, through
 LLVM), 5 (AAPCS64 and Apple's arm64 variant).  Shared by both back ends, so that a native-built function and an
 LLVM-built function, or C code, can call each other.
 

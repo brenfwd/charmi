@@ -1,6 +1,6 @@
 # backend/lir/: the low-level IR of the native back end
 
-Layer 7.  Depends on: `base`, `target`, `types`, `cir`, `backend/abi`.  Milestone 1.  Surface frozen before
+Layer 7.  Depends on: `base`, `targets`, `types`, `cir`, `backend/abi`.  Milestone 1.  Surface frozen before
 `backend/native`, `backend/x86_64` and `backend/arm64` start.
 
 LIR is a portable assembly language: what a simple register machine would execute, with no machine named.  A

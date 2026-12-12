@@ -1,0 +1,187 @@
+// targets.triple: reading and writing target names.
+//
+// Exports, each imported by name (`import targets.triple.classify`): `classify`, `TripleClass`,
+// `canonical`, `alias`, `ALIASES`.
+//
+// `--target` takes a canonical triple (`x86_64-unknown-linux-llvm`), a short alias
+// (`aarch64-linux`) or another spelling LLVM would accept for the same platform: `arm64` for
+// `aarch64`, `amd64` for `x86_64`, `darwin` or `macos` (with or without a version) for the Apple
+// system, `wasip1` or `unknown-wasi` for WASI.  Linux has one C library environment, `llvm`; a
+// triple with another one is a different, rejected kind of wrong, so that the driver can say why.
+
+import std.mem
+import std.str
+import std.testing
+import targets.arch.Platform
+
+/// What a target name is.
+pub const TripleClass = enum {
+    /// A platform the compiler builds for.
+    Supported(Platform),
+    /// A Linux triple whose C library environment is not LLVM-libc (`-gnu`, `-musl`, ...).
+    ForeignLibc,
+    /// A real platform the compiler does not support (x86-64 macOS, Windows, `wasm32-wasip2`).
+    Unsupported,
+    /// Not a platform name.
+    Unknown,
+}
+
+/// The short names, in `Platform.ALL` order, as `charmi target list` and diagnostics show them.
+pub const ALIASES: [4][]u8 = ["x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi"]
+
+const MAX_PARTS: usize = 5
+
+/// The canonical triple of a platform.
+pub fn canonical(platform: Platform) []u8 {
+    match platform {
+        .X86_64Linux => "x86_64-unknown-linux-llvm",
+        .Aarch64Linux => "aarch64-unknown-linux-llvm",
+        .Aarch64Macos => "aarch64-apple-darwin",
+        .Wasm32Wasi => "wasm32-wasi",
+    }
+}
+
+/// The short alias of a platform.
+pub fn alias(platform: Platform) []u8 {
+    match platform {
+        .X86_64Linux => ALIASES[0],
+        .Aarch64Linux => ALIASES[1],
+        .Aarch64Macos => ALIASES[2],
+        .Wasm32Wasi => ALIASES[3],
+    }
+}
+
+/// What `text` names.  Pure text: no CPU or feature is part of a name.
+pub fn classify(text: []u8) TripleClass {
+    var parts: [MAX_PARTS][]u8 = [""] ** MAX_PARTS
+    var count: usize = 0
+    for part in str.split(text, b'-') {
+        if count == MAX_PARTS { return .Unknown }
+        parts[count] = part
+        count += 1
+    }
+    let words = parts.slice(1, count) ?? return .Unknown
+    match parts[0] {
+        "x86_64" | "amd64" => classify_unix(.X86_64Linux, None, words),
+        "aarch64" | "arm64" => classify_unix(.Aarch64Linux, Some(.Aarch64Macos), words),
+        "wasm32" => classify_wasm(words),
+        _ => .Unknown,
+    }
+}
+
+// The words after the architecture of a Linux or Apple triple: an optional vendor, the system, an
+// optional environment.  `apple` is the architecture's Apple platform, if it has one.
+fn classify_unix(linux: Platform, apple: ?Platform, words: [][]u8) TripleClass {
+    let rest = if words.len > 0 and is_vendor(words[0]) {
+        words.slice(1, words.len) ?? return .Unknown
+    } else {
+        words
+    }
+    if rest.len == 0 or rest.len > 2 { return .Unknown }
+    let system = rest[0]
+    let env = rest.get(1)
+    if system == "linux" {
+        return match env {
+            None => .Supported(linux),
+            Some(e) => if *e == "llvm" { .Supported(linux) } else { .ForeignLibc },
+        }
+    }
+    if system == "windows" { return .Unsupported }
+    if mem.starts_with(system, "darwin") or mem.starts_with(system, "macos") {
+        return match (apple, env) {
+            (Some(p), None) => .Supported(p),
+            _ => .Unsupported,
+        }
+    }
+    TripleClass.Unknown
+}
+
+// `wasm32` alone, and every WASI or bare-metal spelling but preview 1, name no supported platform.
+fn classify_wasm(words: [][]u8) TripleClass {
+    let rest = if words.len > 0 and words[0] == "unknown" {
+        words.slice(1, words.len) ?? return .Unknown
+    } else {
+        words
+    }
+    if rest.len == 1 and (rest[0] == "wasi" or rest[0] == "wasip1") {
+        .Supported(.Wasm32Wasi)
+    } else {
+        .Unsupported
+    }
+}
+
+fn is_vendor(word: []u8) bool { word == "unknown" or word == "pc" or word == "apple" }
+
+fn expect_platform(text: []u8, want: Platform) testing.TestError!void {
+    let TripleClass.Supported(got) = classify(text) else {
+        return Err(testing.failf("not a platform: {}", text))
+    }
+    testing.expect_eq(Platform, want, got)?
+}
+
+fn expect_class(text: []u8, want: TripleClass) testing.TestError!void {
+    let got = classify(text)
+    let same = match (got, want) {
+        (.ForeignLibc, .ForeignLibc) | (.Unsupported, .Unsupported) | (.Unknown, .Unknown) => true,
+        _ => false,
+    }
+    if not same { return Err(testing.failf("`{}` is classified wrongly", text)) }
+}
+
+test "the canonical triples and the aliases of section 8.3 name their platforms" {
+    expect_platform("x86_64-unknown-linux-llvm", .X86_64Linux)?
+    expect_platform("aarch64-unknown-linux-llvm", .Aarch64Linux)?
+    expect_platform("aarch64-apple-darwin", .Aarch64Macos)?
+    expect_platform("wasm32-wasi", .Wasm32Wasi)?
+    expect_platform("x86_64-linux", .X86_64Linux)?
+    expect_platform("aarch64-linux", .Aarch64Linux)?
+    expect_platform("aarch64-macos", .Aarch64Macos)?
+    expect_platform("wasm32-wasip1", .Wasm32Wasi)?
+    expect_platform("wasm32-unknown-wasi", .Wasm32Wasi)?
+}
+
+test "the other spellings of a platform are accepted" {
+    expect_platform("amd64-linux", .X86_64Linux)?
+    expect_platform("x86_64-pc-linux-llvm", .X86_64Linux)?
+    expect_platform("x86_64-linux-llvm", .X86_64Linux)?
+    expect_platform("x86_64-unknown-linux", .X86_64Linux)?
+    expect_platform("arm64-apple-darwin", .Aarch64Macos)?
+    expect_platform("arm64-macos", .Aarch64Macos)?
+    expect_platform("aarch64-apple-macos", .Aarch64Macos)?
+    expect_platform("aarch64-apple-macosx", .Aarch64Macos)?
+    expect_platform("aarch64-apple-darwin23", .Aarch64Macos)?
+    expect_platform("wasm32-unknown-wasip1", .Wasm32Wasi)?
+}
+
+test "a Linux triple with another C library is rejected for that reason" {
+    expect_class("x86_64-unknown-linux-gnu", .ForeignLibc)?
+    expect_class("aarch64-unknown-linux-gnu", .ForeignLibc)?
+    expect_class("x86_64-linux-gnu", .ForeignLibc)?
+    expect_class("x86_64-unknown-linux-musl", .ForeignLibc)?
+    expect_class("x86_64-unknown-linux-gnueabi", .ForeignLibc)?
+    expect_class("aarch64-unknown-linux-llvm.2", .ForeignLibc)?
+}
+
+test "real platforms without a target, and names that are none" {
+    expect_class("x86_64-apple-darwin", .Unsupported)?
+    expect_class("x86_64-windows", .Unsupported)?
+    expect_class("wasm32", .Unsupported)?
+    expect_class("wasm32-wasip2", .Unsupported)?
+    expect_class("wasm32-unknown-unknown", .Unsupported)?
+    expect_class("wasm32-wasi-preview1", .Unsupported)?
+    expect_class("riscv64-linux", .Unknown)?
+    expect_class("arm-linux", .Unknown)?
+    expect_class("x86_64-unknown-none", .Unknown)?
+    expect_class("X86_64-LINUX", .Unknown)?
+    expect_class("x86_64-", .Unknown)?
+    expect_class("x86_64", .Unknown)?
+    expect_class("a-b-c-d-e-f", .Unknown)?
+    expect_class("", .Unknown)?
+}
+
+test "every platform's canonical triple and alias read back as itself" {
+    for p in Platform.ALL {
+        expect_platform(canonical(p), p)?
+        expect_platform(alias(p), p)?
+    }
+}

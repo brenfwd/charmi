@@ -1,6 +1,6 @@
 # analysis/: what the compiler proves about a function
 
-Layer 6.  Depends on: `base`, `source`, `diag`, `target`, `types`, `cir`.  Milestone 2.  The rules are chapters 4
+Layer 6.  Depends on: `base`, `source`, `diag`, `targets`, `types`, `cir`.  Milestone 2.  The rules are chapters 4
 and 5 of the specification; this file fixes how the analyses are organized.  Subdirectories: `flow/`, `linear/`,
 `borrow/`, `ranges/`, `callgraph/`.
 

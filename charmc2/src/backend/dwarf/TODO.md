@@ -1,6 +1,6 @@
 # backend/dwarf/: debug and unwind information for the native back end
 
-Layer 7.  Depends on: `base`, `source`, `target`, `types`, `backend/obj`.  Milestone 5 (line tables and frame
+Layer 7.  Depends on: `base`, `source`, `targets`, `types`, `backend/obj`.  Milestone 5 (line tables and frame
 information are needed from milestone 1 for stack traces in tools; variables and types follow).
 
 ## What is produced (DWARF version 5)

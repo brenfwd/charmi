@@ -1,0 +1,210 @@
+// source.memloader: a loader over an in-memory set of files.
+//
+// Exports, each imported by name (`import source.memloader.MemLoader`): `MemLoader`.
+//
+// For tests and the text forms' fixtures.  A path is stored as given (the caller writes normalized
+// paths); a directory exists when a file lies below it.  The directory `.` holds the relative paths.
+
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.Names
+import source.loader.list_error
+import source.loader.normalize
+import source.loader.read_error
+import std.mem
+import std.testing
+
+// One file.
+const MemFile = linear struct {
+    path: List(u8),
+    bytes: List(u8),
+}
+
+/// Files held in memory.
+pub const MemLoader = @satisfies(Loader) linear struct {
+    files: List(MemFile),
+    alloc: Allocator,
+
+    /// No files.
+    pub fn init(alloc: Allocator) MemLoader {
+        MemLoader { files: List(MemFile).init(alloc), alloc }
+    }
+
+    /// Frees the files.
+    pub fn deinit(self: MemLoader) void {
+        let MemLoader { files, alloc: _ } = self
+        files.deinit()
+    }
+
+    /// Creates the file `path`, or replaces its bytes; both are copied.
+    pub fn put(self: &mut MemLoader, path: []u8, bytes: []u8) AllocError!void {
+        var content = List(u8).from_slice(self.alloc, bytes)?
+        errdefer content.deinit()
+        if self.index_of(path) is Some(i) {
+            if self.files.get_mut(i) is Some(slot) {
+                let old = mem.replace(List(u8), &mut slot.bytes, content)
+                old.deinit()
+                return Ok()
+            }
+        }
+        var kept = List(u8).from_slice(self.alloc, path)?
+        errdefer kept.deinit()
+        self.files.push(MemFile { path: kept, bytes: content })?
+    }
+
+    /// Deletes the file `path`; false when there was none.
+    pub fn remove(self: &mut MemLoader, path: []u8) bool {
+        let at = self.index_of(path) ?? return false
+        if self.files.remove(at) is Some(file) { file.deinit() }
+        true
+    }
+
+    // The file `path`.
+    fn find(self: &MemLoader, path: []u8) ?&MemFile {
+        for file in &self.files {
+            if file.path.as_slice() == path { return Some(file) }
+        }
+        None
+    }
+
+    // The index of the file `path`.
+    fn index_of(self: &MemLoader, path: []u8) ?usize {
+        for i in 0..self.files.len() {
+            if self.files[i].path.as_slice() == path { return Some(i) }
+        }
+        None
+    }
+
+    /// The bytes of the file `path`, in a new list.
+    pub fn read(self: &MemLoader, alloc: Allocator, path: []u8) LoadError!List(u8) {
+        match self.find(path) {
+            Some(file) => Ok(List(u8).from_slice(alloc, file.bytes.as_slice())?),
+            None => Err(if self.is_dir(path) { LoadError.WrongKind } else { LoadError.NotFound }),
+        }
+    }
+
+    /// True when `path` is a file or a directory.
+    pub fn exists(self: &MemLoader, path: []u8) bool {
+        self.find(path) is Some(_) or self.is_dir(path)
+    }
+
+    /// The names in directory `dir`, in byte order.
+    pub fn list(self: &MemLoader, alloc: Allocator, dir: []u8) LoadError!Names {
+        if not self.is_dir(dir) {
+            return Err(
+                if self.find(dir) is Some(_) { LoadError.WrongKind } else { LoadError.NotFound },
+            )
+        }
+        errdefer var found = Names.init(alloc)
+        for file in &self.files {
+            let name = child_of(dir, file.path.as_slice()) ?? continue
+            if not found.contains(name) { found.push(name)? }
+        }
+        Ok(found.sorted()?)
+    }
+
+    /// `path` normalized lexically; there are no links here.
+    pub fn canonical(self: &MemLoader, alloc: Allocator, path: []u8) LoadError!List(u8) {
+        Ok(normalize(alloc, path)?)
+    }
+
+    // True when some file lies below `dir`.
+    fn is_dir(self: &MemLoader, dir: []u8) bool {
+        for file in &self.files {
+            if child_of(dir, file.path.as_slice()) is Some(_) { return true }
+        }
+        false
+    }
+}
+
+// The first component of `path` below directory `dir`, when `path` lies below it.
+fn child_of(dir: []u8, path: []u8) ?[]u8 {
+    var rest = path
+    if dir == "." {
+        if path.len == 0 or path[0] == b'/' { return None }
+    } else {
+        var end = dir.len
+        while end > 0 and dir[end - 1] == b'/' { end -= 1 }
+        let prefix = dir.slice(0, end)?
+        if path.len <= end or path.slice(0, end)? != prefix or path[end] != b'/' { return None }
+        rest = path.slice(end + 1, path.len)?
+    }
+    let at = mem.index_of(u8, rest, b'/') ?? rest.len
+    let name = rest.slice(0, at)?
+    if name.len == 0 { None } else { Some(name) }
+}
+
+fn sample(alloc: Allocator) AllocError!MemLoader {
+    var files = MemLoader.init(alloc)
+    errdefer files.deinit()
+    files.put("/p/src/b.charmi", "b")?
+    files.put("/p/src/a.charmi", "a")?
+    files.put("/p/src/sub/c.charmi", "c")?
+    files.put("/p/charmi.toml", "")?
+    files.put("rel/x", "x")?
+    Ok(files)
+}
+
+fn names_of(names: &Names, alloc: Allocator) AllocError!List(u8) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    for i in 0..names.len() {
+        out.extend_from_slice(names.get(i) ?? "")?
+        out.push(b' ')?
+    }
+    Ok(out)
+}
+
+test "read, exists and list, in byte order" (alloc: Allocator) {
+    let files = sample(alloc)?
+    defer files.deinit()
+    let bytes = files.read(alloc, "/p/src/a.charmi")?
+    defer bytes.deinit()
+    testing.expect_eq([]u8, "a", bytes.as_slice())?
+    testing.expect(
+        files.exists("/p/src") and
+            files.exists("/p/src/sub/c.charmi") and
+            not files.exists("/p/nope"),
+    )?
+    let names = files.list(alloc, "/p/src")?
+    defer names.deinit()
+    let seen = names_of(&names, alloc)?
+    defer seen.deinit()
+    testing.expect_eq([]u8, "a.charmi b.charmi sub ", seen.as_slice())?
+    let root = files.list(alloc, "/p/")?
+    defer root.deinit()
+    testing.expect_eq(usize, 2, root.len())?
+    let here = files.list(alloc, ".")?
+    defer here.deinit()
+    testing.expect_eq(usize, 1, here.len())?
+}
+
+test "errors name the kind" (alloc: Allocator) {
+    let files = sample(alloc)?
+    defer files.deinit()
+    testing.expect(read_error(files.read(alloc, "/p/src")) == Some(LoadError.WrongKind))?
+    testing.expect(read_error(files.read(alloc, "/p/zzz")) == Some(LoadError.NotFound))?
+    testing.expect(list_error(files.list(alloc, "/p/charmi.toml")) == Some(LoadError.WrongKind))?
+    testing.expect(list_error(files.list(alloc, "/p/zzz")) == Some(LoadError.NotFound))?
+}
+
+test "put replaces and remove deletes" (alloc: Allocator) {
+    var files = sample(alloc)?
+    defer files.deinit()
+    files.put("/p/src/a.charmi", "A2")?
+    let bytes = files.read(alloc, "/p/src/a.charmi")?
+    defer bytes.deinit()
+    testing.expect_eq([]u8, "A2", bytes.as_slice())?
+    testing.expect(files.remove("/p/src/a.charmi") and not files.remove("/p/src/a.charmi"))?
+    testing.expect(not files.exists("/p/src/a.charmi"))?
+}
+
+test "it is a Loader" (alloc: Allocator) {
+    let files = sample(alloc)?
+    defer files.deinit()
+    let loader = dyn Loader(&files)
+    testing.expect(loader.exists("/p/charmi.toml"))?
+    let bytes = loader.read(alloc, "/p/src/b.charmi")?
+    defer bytes.deinit()
+    testing.expect_eq([]u8, "b", bytes.as_slice())?
+}
