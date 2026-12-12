@@ -1,0 +1,192 @@
+// source.fsloader: a loader over the file-system capability.
+//
+// Exports, each imported by name (`import source.fsloader.FsLoader`): `FsLoader`.
+//
+// With `driver/`, this is the only code that touches the file system, and only through the `Fs` it
+// is lent.  Listings are sorted here, so the order is the same on every platform.
+
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.Names
+import source.loader.list_error
+import source.loader.next_part
+import source.loader.normalize
+import source.loader.read_error
+import std.env.Env
+import std.fs.File
+import std.fs.Fs
+import std.fs.TempDir
+import std.io.IoError
+import std.testing
+
+// The most symbolic links `canonical` follows before it gives up.
+const MAX_LINK_HOPS: u32 = 40
+// Bytes asked of the system per read.
+const READ_CHUNK: usize = 65536
+
+/// The file system as a loader.
+pub const FsLoader = @satisfies(Loader) struct {
+    fs: &Fs,
+
+    /// A loader over `fs`.
+    pub fn init(fs: &Fs) FsLoader { FsLoader { fs } }
+
+    /// The bytes of the file `path`, in a new list.
+    pub fn read(self: &FsLoader, alloc: Allocator, path: []u8) LoadError!List(u8) {
+        var file = File.open(self.fs, path).map_err(classify)?
+        var out = List(u8).init(alloc)
+        errdefer out.deinit()
+        errdefer file.close()
+        var chunk: [READ_CHUNK]u8 = [0u8] ** READ_CHUNK
+        loop {
+            let n = file.read(&mut chunk).map_err(classify)?
+            if n == 0 { break }
+            out.extend_from_slice(chunk.slice(0, n) ?? "")?
+        }
+        file.close().map_err(classify)?
+        Ok(out)
+    }
+
+    /// True when `path` names a file or a directory.
+    pub fn exists(self: &FsLoader, path: []u8) bool { self.fs.stat(path).is_ok() }
+
+    /// The names in directory `dir`, in byte order.
+    pub fn list(self: &FsLoader, alloc: Allocator, dir: []u8) LoadError!Names {
+        var open = self.fs.read_dir(dir).map_err(classify)?
+        errdefer open.close()
+        var found = Names.init(alloc)
+        errdefer found.deinit()
+        loop {
+            let entry = open.next().map_err(classify)? ?? break
+            found.push(entry.name())?
+        }
+        open.close().map_err(classify)?
+        Ok(found.sorted()?)
+    }
+
+    /// `path` normalized, with the symbolic links of an absolute path followed.  A relative path
+    /// is only normalized: the working directory is not this loader's to know.
+    pub fn canonical(self: &FsLoader, alloc: Allocator, path: []u8) LoadError!List(u8) {
+        var current = normalize(alloc, path)?
+        if current.len() == 0 or current[0] != b'/' { return Ok(current) }
+        var hops: u32 = 0
+        loop {
+            let expanded = self.expand_first_link(alloc, current.as_slice())
+            match expanded {
+                Ok(Some(next)) => {
+                    current.deinit()
+                    current = next
+                },
+                Ok(None) => return Ok(current),
+                Err(e) => {
+                    current.deinit()
+                    return Err(e)
+                },
+            }
+            hops += 1
+            if hops > MAX_LINK_HOPS {
+                current.deinit()
+                return Err(.Io)
+            }
+        }
+    }
+
+    // `path` with its first symbolic link replaced by its target (and normalized); `None` when no
+    // component of it is a link.
+    fn expand_first_link(self: &FsLoader, alloc: Allocator, path: []u8) AllocError!?List(u8) {
+        var prefix = List(u8).init(alloc)
+        defer prefix.deinit()
+        var rest = path
+        loop {
+            let Some((part, after)) = next_part(rest) else { return Ok(None) }
+            rest = after
+            if part.len == 0 { continue }
+            let at = prefix.len()
+            prefix.push(b'/')?
+            prefix.extend_from_slice(part)?
+            let target = self.fs.read_link(alloc, prefix.as_slice()) else |_| { continue }
+            defer target.deinit()
+            prefix.truncate(at)
+            return Ok(Some(joined(alloc, &prefix, target.as_slice(), after)?))
+        }
+    }
+}
+
+// `target` (made absolute under `directory` when it is relative), then `/` and `rest`, normalized.
+fn joined(alloc: Allocator, directory: &List(u8), target: []u8, rest: []u8) AllocError!List(u8) {
+    var raw = List(u8).init(alloc)
+    defer raw.deinit()
+    if target.len == 0 or target[0] != b'/' {
+        raw.extend_from_slice(directory.as_slice())?
+        raw.push(b'/')?
+    }
+    raw.extend_from_slice(target)?
+    raw.push(b'/')?
+    raw.extend_from_slice(rest)?
+    normalize(alloc, raw.as_slice())
+}
+
+// The loader's name for what the system said.
+fn classify(e: IoError) LoadError {
+    match e.kind() {
+        .NotFound => .NotFound,
+        .PermissionDenied => .Denied,
+        .IsDirectory => .WrongKind,
+        .NotDirectory => .WrongKind,
+        _ => .Io,
+    }
+}
+
+test "read, exists, list and canonical over a real directory" (
+    env: &Env,
+    alloc: Allocator,
+    dir: TempDir,
+) {
+    let fs = env.fs()
+    let root = dir.join(alloc, "")?
+    defer root.deinit()
+    let sub = dir.join(alloc, "sub")?
+    defer sub.deinit()
+    let a = dir.join(alloc, "sub/a.txt")?
+    defer a.deinit()
+    let z = dir.join(alloc, "z.txt")?
+    defer z.deinit()
+    let b = dir.join(alloc, "sub/B.txt")?
+    defer b.deinit()
+    fs.create_dir(sub.as_slice())?
+    fs.write_file(a.as_slice(), "alpha")?
+    fs.write_file(b.as_slice(), "")?
+    fs.write_file(z.as_slice(), "zed")?
+    let loader = FsLoader.init(fs)
+    let bytes = loader.read(alloc, a.as_slice())?
+    defer bytes.deinit()
+    testing.expect_eq([]u8, "alpha", bytes.as_slice())?
+    testing.expect(loader.exists(sub.as_slice()) and not loader.exists("/nonexistent/charmi/x"))?
+    let names = loader.list(alloc, sub.as_slice())?
+    defer names.deinit()
+    testing.expect_eq(usize, 2, names.len())?
+    testing.expect_eq([]u8, "B.txt", names.get(0) ?? "")?
+    testing.expect_eq([]u8, "a.txt", names.get(1) ?? "")?
+    testing.expect(
+        read_error(loader.read(alloc, "/nonexistent/charmi/x")) == Some(LoadError.NotFound),
+    )?
+    testing.expect(read_error(loader.read(alloc, sub.as_slice())) == Some(LoadError.WrongKind))?
+    testing.expect(list_error(loader.list(alloc, a.as_slice())) == Some(LoadError.WrongKind))?
+}
+
+test "canonical normalizes paths that follow no link" (env: &Env, alloc: Allocator, dir: TempDir) {
+    let loader = FsLoader.init(env.fs())
+    let sub = dir.join(alloc, "sub")?
+    defer sub.deinit()
+    env.fs().create_dir(sub.as_slice())?
+    let odd = dir.join(alloc, "sub/../sub/./")?
+    defer odd.deinit()
+    let got = loader.canonical(alloc, odd.as_slice())?
+    defer got.deinit()
+    let whole = loader.canonical(alloc, sub.as_slice())?
+    defer whole.deinit()
+    testing.expect_eq([]u8, whole.as_slice(), got.as_slice())?
+    let relative = loader.canonical(alloc, "a/../b")?
+    defer relative.deinit()
+    testing.expect_eq([]u8, "b", relative.as_slice())?
+}

@@ -1,0 +1,122 @@
+// source.overlay: unsaved editor buffers on top of another loader.
+//
+// Exports, each imported by name (`import source.overlay.Overlay`): `Overlay`.
+//
+// A buffer shadows the file of the same path below it, or adds one; a path with no buffer is
+// answered by the loader below.  The language server keeps one overlay per workspace.
+
+import source.loader.LoadError
+import source.loader.Loader
+import source.loader.Names
+import source.memloader.MemLoader
+import std.testing
+
+/// Editor buffers over a loader.
+pub const Overlay = @satisfies(Loader) linear struct {
+    below: dyn &Loader,
+    buffers: MemLoader,
+
+    /// An overlay with no buffers over `below`.
+    pub fn init(alloc: Allocator, below: dyn &Loader) Overlay {
+        Overlay { below, buffers: MemLoader.init(alloc) }
+    }
+
+    /// Frees the buffers.
+    pub fn deinit(self: Overlay) void {
+        let Overlay { below: _, buffers } = self
+        buffers.deinit()
+    }
+
+    /// Opens or changes the buffer of `path`; the bytes are copied.
+    pub fn put_buffer(self: &mut Overlay, path: []u8, bytes: []u8) AllocError!void {
+        self.buffers.put(path, bytes)
+    }
+
+    /// Closes the buffer of `path`; false when none was open.
+    pub fn close_buffer(self: &mut Overlay, path: []u8) bool { self.buffers.remove(path) }
+
+    /// The buffer of `path`, else the file below.
+    pub fn read(self: &Overlay, alloc: Allocator, path: []u8) LoadError!List(u8) {
+        if self.buffers.exists(path) { return self.buffers.read(alloc, path) }
+        self.below.read(alloc, path)
+    }
+
+    /// True when a buffer or the loader below has `path`.
+    pub fn exists(self: &Overlay, path: []u8) bool {
+        self.buffers.exists(path) or self.below.exists(path)
+    }
+
+    /// The names of both, each once, in byte order; an error only when neither has the directory.
+    pub fn list(self: &Overlay, alloc: Allocator, dir: []u8) LoadError!Names {
+        let mine = self.buffers.list(alloc, dir)
+        let theirs = self.below.list(alloc, dir)
+        merge(alloc, mine, theirs)
+    }
+
+    /// Resolved by the loader below: buffers are not links.
+    pub fn canonical(self: &Overlay, alloc: Allocator, path: []u8) LoadError!List(u8) {
+        self.below.canonical(alloc, path)
+    }
+}
+
+// The union of the two listings; the error of `theirs` when both failed.
+fn merge(alloc: Allocator, mine: LoadError!Names, theirs: LoadError!Names) LoadError!Names {
+    match mine {
+        Err(_) => theirs,
+        Ok(first) => match theirs {
+            Err(_) => Ok(first),
+            Ok(second) => {
+                defer first.deinit()
+                defer second.deinit()
+                var all = Names.init(alloc)
+                errdefer all.deinit()
+                for i in 0..first.len() { all.push(first.get(i) ?? "")? }
+                for i in 0..second.len() {
+                    let name = second.get(i) ?? ""
+                    if not all.contains(name) { all.push(name)? }
+                }
+                Ok(all.sorted()?)
+            },
+        },
+    }
+}
+
+fn base(alloc: Allocator) AllocError!MemLoader {
+    var files = MemLoader.init(alloc)
+    errdefer files.deinit()
+    files.put("/p/a", "disk a")?
+    files.put("/p/b", "disk b")?
+    Ok(files)
+}
+
+test "a buffer shadows the file below and adds new ones" (alloc: Allocator) {
+    let disk = base(alloc)?
+    defer disk.deinit()
+    var overlay = Overlay.init(alloc, dyn Loader(&disk))
+    defer overlay.deinit()
+    overlay.put_buffer("/p/a", "buffer a")?
+    overlay.put_buffer("/p/c", "buffer c")?
+    let a = overlay.read(alloc, "/p/a")?
+    defer a.deinit()
+    let b = overlay.read(alloc, "/p/b")?
+    defer b.deinit()
+    testing.expect_eq([]u8, "buffer a", a.as_slice())?
+    testing.expect_eq([]u8, "disk b", b.as_slice())?
+    let names = overlay.list(alloc, "/p")?
+    defer names.deinit()
+    testing.expect_eq(usize, 3, names.len())?
+    testing.expect_eq([]u8, "c", names.get(2) ?? "")?
+    testing.expect(overlay.exists("/p/c") and not disk.exists("/p/c"))?
+}
+
+test "closing a buffer shows the file below again" (alloc: Allocator) {
+    let disk = base(alloc)?
+    defer disk.deinit()
+    var overlay = Overlay.init(alloc, dyn Loader(&disk))
+    defer overlay.deinit()
+    overlay.put_buffer("/p/a", "buffer a")?
+    testing.expect(overlay.close_buffer("/p/a") and not overlay.close_buffer("/p/a"))?
+    let a = overlay.read(alloc, "/p/a")?
+    defer a.deinit()
+    testing.expect_eq([]u8, "disk a", a.as_slice())?
+}
