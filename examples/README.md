@@ -164,7 +164,7 @@ Each has its own README unless noted; `check.py` builds and runs them as its hea
 | `orm/` | `std.db.orm`: SQL written inline and checked against plain structs at compile time, on SQLite |
 | `notes/` | `notesd`, a notes service over mTLS on `std.rpc` and SQLite, and its command-line client `notes` |
 | `raft_kv/` | a replicated key-value store on Raft: a deterministic simulation, or a real cluster over TCP |
-| `minecraft/` | a Minecraft Java Edition 1.21.1 server (spec 11), its load bots in `bot/` |
+| `minecraft/` | a Minecraft Java Edition 1.21.1 server, its load bots in `bot/` |
 | `web_spa/` | an installable single-page app with a live channel, served from one static binary (no README) |
 | `scmjit/` | a tiny Scheme with an interpreter and an LLVM ORC JIT; `build.sh` builds it (no README) |
 | `site/` | the static files `45_static_site.charmi` embeds |

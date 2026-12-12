@@ -20,7 +20,7 @@ newline, and `fmt(..).write_to(w)` takes a writer reference or a `dyn io.Writer`
 tuples, arrays and options; `Str` and `String` share one method name per operation.  `x.len` on a struct with no visible `len` field and a `len(self)` method is `x.len()`, so `xs.len` is the length of
 slices, arrays and std's containers alike.
 
-Checkpoint 1 uses a reduced form with no std: `extern "c" { fn puts(s: *u8) i32 }` and `pub fn main() i32`.
+A program with no std uses a reduced form: `extern "c" { fn puts(s: *u8) i32 }` and `pub fn main() i32`.
 
 ### 9.2 Linearity: accepted and rejected
 

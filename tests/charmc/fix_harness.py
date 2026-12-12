@@ -1,4 +1,4 @@
-"""The test harness of `charmc fmt` rewrite rules (docs/proposals/w23-sprint.md section 8), for built-in rules and
+"""The test harness of `charmc fmt` rewrite rules, for built-in rules and
 plugins alike.
 
 A rule declares `examples: &[(before, after)]` (whole programs; `std.syntax.Rule.examples`, `builtin.Spec.examples`);

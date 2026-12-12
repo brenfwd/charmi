@@ -1,4 +1,4 @@
-"""`charmi code fix --rule FILE` (docs/proposals/w23-sprint.md section 8; the typed fixed point
+"""`charmi code fix --rule FILE` (the typed fixed point
 fix.typed `fix_point`, and fmt.fixpoint for `--verify=parse`): rewrites to a fixed point, the inner
 one of overlapping matches rewritten by the next pass, rules that undo each other, a rewrite that
 would drop a comment, per-site rollback of a rewrite that breaks the type check, `--diff` /

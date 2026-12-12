@@ -1,8 +1,6 @@
 # Charmi Language Specification
 
-Brenden Forward · started Oct 27, 2026
-
-> This file is the source of truth for the Charmi language. Edit it directly; implementation choices that fill gaps live in `docs/decisions.md`.
+> This file is the source of truth for the Charmi language. The reasons behind its choices are in `docs/design`.
 
 <!-- split-docs:toc -->
 ## Chapters
@@ -16,6 +14,4 @@ Brenden Forward · started Oct 27, 2026
 - [7. Unsafe, FFI, modules, standard library](07-unsafe-ffi-modules-standard-library.md)
 - [8. Compiler architecture and LLVM lowering](08-compiler-architecture-and-llvm-lowering.md)
 - [9. Example programs](09-example-programs.md)
-- [10. Checkpoint 1: a linear-checked native binary](10-checkpoint-1.md)
-- [11. Roadmap after Checkpoint 1](11-roadmap-after-checkpoint-1.md)
 <!-- /split-docs:toc -->

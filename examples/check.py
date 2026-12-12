@@ -25,7 +25,7 @@ Usage (from the repo root):  uv run python examples/check.py
   compile errors.
 * NETWORK_DEMOS (examples/dns, ...: std.wire / std.pipe protocol servers) are packages like those of
   examples/packages/*, and `charmc test` must pass in each.
-* APPLICATIONS (examples/minecraft and its bots, spec 11; examples/web_spa) are
+* APPLICATIONS (examples/minecraft and its bots; examples/web_spa) are
   packages too large for every variant: each is built at -O0 only (no
   cross builds), run from its directory with its arguments (`--port 0`;
   `--bots 0`) and stdin /dev/null (so it stops at once), must exit 0 with

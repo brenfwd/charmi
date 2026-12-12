@@ -1,4 +1,4 @@
-"""`charmi code fix`'s typed rewriting (fix.typed; docs/proposals/w23-sprint.md section 8 #1, #2; decision fx-typed): the
+"""`charmi code fix`'s typed rewriting (fix.typed): the
 project's fmt plugin rewrites are matched with sema's types, applied, and checked again; a rewrite that would
 not type-check is rolled back at that site alone and listed with the compiler's message."""
 

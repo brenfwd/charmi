@@ -86,7 +86,7 @@ class CodeTableTests(unittest.TestCase):
 
 
 class CodeMappingTests(unittest.TestCase):
-    """tools/codes/mapping.tsv (docs/proposals/w23-error-codes.md): columns old, new, name, block, severity, kind,
+    """tools/codes/mapping.tsv (the renumbering table): columns old, new, name, block, severity, kind,
     summary.  `move` and `merge` rows rename an existing code (several `merge` rows share their new code);
     `split` rows are codes a later lane carves out of their `old` code."""
 
