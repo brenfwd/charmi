@@ -17,7 +17,7 @@ one another.
 
 | | |
 |---|---|
-| [Language specification](spec/index.md) | The source of truth for the language: grammar, types, linearity and borrowing, the no-panic rules, comptime, unsafe and FFI, modules and packages, the compiler's architecture. |
+| [Language specification](spec/index.md) | The source of truth for the language: grammar, types, linearity and borrowing, the no-panic rules, comptime, unsafe and FFI, modules and packages, the compiler's architecture, and [the contract between the compiler and `std`](spec/10-compiler-and-standard-library.md) (intrinsics, start-up, runners, layouts). |
 | [Standard library guide](std/index.md) | `std` module by module; [the module map](std/04-modules.md) lists every module.  `charmi doc` renders the API reference from the `///` comments. |
 | First-party packages | [`web`](../pkg/web/README.md), [`image`](../pkg/image/README.md), [`pdf`](../pkg/pdf/README.md), [`linalg`](../pkg/linalg/README.md), [`errors`](../pkg/errors/README.md): libraries that live in `pkg/` and are added with `charmi add`. |
 | [Tooling](tooling.md) | The formatter and its plugins, the built-in lints, `charmi code` (semantic queries, fixes, renames), build steps and generators, packaging, profiling. |
