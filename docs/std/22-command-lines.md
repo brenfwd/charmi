@@ -1,7 +1,7 @@
 ## Command lines: `std.cli`
 
 A program's options are a plain struct; `cli.parse` reads them from the command line, prints `--help`, and reports
-errors in the user's terms.  It returns a `cli.Parsed(T)`: linear, `deinit` frees what the options hold (a list's slice, the `--config` text), read it with `.get()`, a borrow of the `Parsed` (a view read from it cannot outlive `deinit`); options that hold none are `cli.parse(T, &env).into_plain()` (a compile error otherwise).  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation) adds what the field's name
+errors in the user's terms.  It returns a `cli.Parsed(T)`: linear, `deinit` frees what the options hold (a list's slice, the `--config` text), read it with `.get()`, a borrow of the `Parsed` (a view read from it cannot outlive `deinit`); options that hold none are `cli.parse(T, env).into_plain()` (a compile error otherwise).  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation) adds what the field's name
 and type cannot say:
 
 ```charmi
@@ -19,13 +19,13 @@ const Config = struct {
 }
 
 pub fn main(env: &Env) !void {
-    let cfg = cli.parse(Config, &env).into_plain()   // `--help` prints the help and exits 0; an error exits 2
-    if cfg.root.len == 0 { cli.fail(Config, &env, "`--root` is empty") }
+    let cfg = cli.parse(Config, env).into_plain()   // `--help` prints the help and exits 0; an error exits 2
+    if cfg.root.len == 0 { cli.fail(Config, env, "`--root` is empty") }
     ..
 }
 ```
 
-A value whose type cannot say what is valid is checked after `parse`; `cli.fail(T, &env, why)` rejects it the
+A value whose type cannot say what is valid is checked after `parse`; `cli.fail(T, env, why)` rejects it the
 way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint on stderr, exit 2).
 
 * **Options.**  Each field is `--field-name` (`_` in the field is `-` on the command line; both are accepted).
@@ -35,7 +35,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   case, any case (`--level warn`, `DryRun` is `dry-run`).  `--` ends the options.  The last occurrence wins, except
   for lists and counts (below).  Short switches bundle: `-vx` is `-v -x`, and the last letter may take a value
   (`-vp 80`, `-vp80`); an unknown letter says which (`error: unknown option `-q` in `-vq``).
-* **Lists** (backlog 39, 41): a field `[]T` of any value type above (`[]u8` itself is text, one value) collects every
+* **Lists**: a field `[]T` of any value type above (`[]u8` itself is text, one value) collects every
   value, in order, and is empty when none is given.  As an option it may be repeated (`--tag a --tag b`, `-t a -t
   b`); with `env` or `default` and no flag it holds that one value.  As a positional it takes the rest of the
   positional words (operands), and must be the last positional:
@@ -67,7 +67,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
 * **`@cli.arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
   `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C0005 at the field), `missing = "default"` (the value of an option given
   bare, as the last word or before another option: argparse's `nargs="?"`; `--next` is `--next default`, `--next cur` and `--next=cur` give a value; the help
-  shows `--next [<NEXT>]`; a single-valued option only, else C0005; std-gaps-2), `value_name = "N"` (the help's
+  shows `--next [<NEXT>]`; a single-valued option only, else C0005), `value_name = "N"` (the help's
   `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional` means the same), `flatten = true` with an optional `prefix = "log"` (a
   library's option group, below), `subcommand = true` (below), `count` (above).  `@cli.arg("..")` on the struct type is the program's (or
   subcommand's) description in `--help`.
@@ -81,7 +81,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   @cli.arg("Convert a file") const Convert = struct { @cli.arg("Input", positional) pub input: []u8 }
   const Command = enum { Serve(Serve), Convert(Convert), Status }
 
-  match cli.parse(Command, &env).into_plain() {
+  match cli.parse(Command, env).into_plain() {
       .Serve(s) => serve(s.port),
       .Convert(c) => convert(c.input),
       .Status => status(),
@@ -90,14 +90,14 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   `tool serve --help` prints `Serve`'s help; an error prints the usage line of the command it is in.  Global
   options go before the command word (`tool -v serve`); after it they are an error that says so.  A command is
   required unless the field is optional: `@cli.arg(subcommand) pub cmd: ?Command` is `None` when no command word is
-  given (backlog 40), and the usage shows `[COMMAND]`:
+  given, and the usage shows `[COMMAND]`:
 
   ```charmi
   const Opts = struct {
       @cli.arg(subcommand) pub cmd: ?Command,
   }
 
-  let parsed = cli.parse(Opts, &env)   // `Client` has a list: `parsed` owns it
+  let parsed = cli.parse(Opts, env)   // `Client` has a list: `parsed` owns it
   defer parsed.deinit()
   match parsed.get().cmd {
       None => simulate(),          // `raft_kv` alone
@@ -126,7 +126,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   (a struct that is not flattened, `?[]T`, ..) is C0005 naming `Struct.field: Type` and the supported types.
 * **Errors** are values: `cli.try_parse(T, &argv, alloc)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
   name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!cli.Parsed(T)`.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
-  `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`, `PrintConfig`, `Ambiguous`, `OutOfMemory`), `e.write_to(w)` prints one line in the
+  `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`, `PrintConfig`, `Ambiguous`, `OutOfMemory`, and for `@cli.app` structs `InvalidFlag`, `UnknownKey`, `PerInstance`), `e.write_to(w)` prints one line in the
   user's terms, `e.exit_code()` is 0 for `Help`, else 2:
 
   ```charmi
@@ -148,7 +148,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   `cli.write_completions(T, prog, cli.Shell.Fish, w)` (also `.Bash`, `.Zsh`) a completion script: options with their
   help, short forms and enum values, subcommands (nested ones too) and their options, and `--no-x` for a switch that is on by default; a program name that needs it is quoted.  A program offers it as it likes, e.g. a
   `Completions(CompletionsArgs)` command whose struct has `@cli.arg(positional) pub shell: cli.Shell`.
-  `cli.write_man(T, prog, w)` writes a troff man page (section 1: NAME, SYNOPSIS, OPTIONS by group, COMMANDS).
+  `cli.write_man(T, prog, w)` writes a troff man page (section 1: NAME, SYNOPSIS, OPTIONS by group, COMMANDS).  `cli.man_text(T, prog)` and `cli.completions_text(T, prog, shell)` give the same texts as compile-time constants; inside a package, `charmi package` emits the man page and the bash, zsh and fish completions of the program's struct itself.  `cli.default_config(T)` / `cli.write_default_config(T, w)` render the documented default TOML file of an `@cli.app` struct.
 * A duration that is well formed but longer than `time.Duration` holds (`99999999999999999999d`) says so.
 * Small print: a `Range(T, lo, hi)` excludes `hi` (`Range(u16, 1, 65536)` is `1..65535` in messages); a word
   starting with `-` is an option (a negative positional number needs `--` first; an option's value may be `-5`);
@@ -172,7 +172,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   top-level one (`[table]` keys for groups and commands are not read).  An unreadable
   file is "error: cannot read the config file `x`", status 2.
 * **`parse_all`**: `@cli.arg("..", all = true)` on a struct makes each field of a group type an option group
-  without `@cli.arg(flatten = true)`; `cli.parse_all(App, &env)` is `parse` for it.  The groups are listed as fields: Charmi
+  without `@cli.arg(flatten = true)`; `cli.parse_all(App, env)` is `parse` for it.  The groups are listed as fields: Charmi
   has no whole-program reflection to find every library's `Flags`, and a list in `App` is explicit.
 * A list option in `--print-config` is `tag = [a, b]  (flag)`, a count `verbose = 2  (flag)`.
 
@@ -201,7 +201,7 @@ const Doorbell = struct {
 }
 
 pub fn main(env: &Env) !void {
-    let app = cli.parse(Doorbell, &env)                    // errors at the file's line or the variable
+    let app = cli.parse(Doorbell, env)                    // errors at the file's line or the variable
     defer app.deinit()
     let s = app.get()                                      // &Doorbell
     if s.token is Some(t) { use_token(t.expose()) }
@@ -245,10 +245,10 @@ pub fn main(env: &Env) !void {
   directly into a `SecretBytes` wiped on release without calling `expose()`; `s.expose()` borrows the bytes directly
   and `s.len()` gives the length.  A secret with a variable is read from a **systemd credential** first
   (flag > credential > variable > file > default): `$CREDENTIALS_DIRECTORY/NAME`, NAME the variable in lower case
-  (`env = "GEMINI_API_KEY"` is `gemini_api_key`), else `APP.NAME` with the variable's `PREFIX_` left out
-  (`FRIDGIE_TOKEN` is `fridgie.token`; `ImportCredential=fridgie.*` keeps the prefix).  One trailing newline is not
+  (`env = "UPSTREAM_API_KEY"` is `upstream_api_key`), else `APP.NAME` with the variable's `PREFIX_` left out
+  (`PANTRY_TOKEN` is `pantry.token`; `ImportCredential=pantry.*` keeps the prefix).  One trailing newline is not
   part of it.  A credential that is not there falls through to the variable quietly; an empty or unreadable one is
-  an error naming it (status 78).  `--print-config` says `credential fridgie.gemini_api_key`.  Never a `.env` the
+  an error naming it (status 78).  `--print-config` says `credential pantry.token`.  Never a `.env` the
   program reads.
 * **Unknown names.**  A key no field reads is an error at its line with the nearest known key; `@cli.app(open)` makes
   it a warning (a file shared with a newer version).  A key of a `no_file` field says so.  An unknown `NAME_*`
@@ -258,7 +258,7 @@ pub fn main(env: &Env) !void {
   program with status 78 (`cli.CONFIG_EXIT`, sysexits' `EX_CONFIG`).
 
 ```
-error: `--keep a week`: must be a duration such as 90s, 5m, 1h30m or 250ms (..) (from the config file, key `keep`)
+error: `--keep a week`: must be a duration such as 90s, 5m, 1h30m or 250ms (units d, h, m, s, ms, us or µs, ns) (from the config file, key `keep`)
  --> /etc/doorbell/doorbell.toml:4:8
   |
 4 | keep = "a week"
@@ -298,7 +298,7 @@ pub const Doorbell = struct {
     pub token: ?cli.Secret,
 }
 
-let app = cli.parse(Doorbell, &env)     // unchanged call
+let app = cli.parse(Doorbell, env)     // unchanged call
 defer app.deinit()
 if app.instance() is Some(i) { env.println("{} from {}", i.name, i.file) }
 ```
@@ -322,9 +322,9 @@ if app.instance() is Some(i) { env.println("{} from {}", i.name, i.file) }
   `~/Library/Application Support/NAME` (macOS), `%APPDATA%\NAME` (Windows); then `<exe>/../etc/NAME`; then
   `/etc/NAME` (`%ProgramData%\NAME` on Windows).  Nothing assumes systemd.
 * `app.instance()` is `?cli.Instance { name, file, shared: ?[]u8 }` (None on a plain run), `app.instance_name()`
-  the name.  `cli.parse_files(T, &env, &[instance, shared])` takes the layers from the caller (a fleet agent, a
+  the name.  `cli.parse_files(T, env, &[instance, shared])` takes the layers from the caller (a fleet agent, a
   test); `cli.ConfigArgv.shared` gives `try_with_config` a shared layer's text.
-* `app.dirs(&env)` is `service.dirs(&env, arena, NAME, instance)`: `service.Dirs { state, logs, cache }`, each
+* `app.dirs(env)` is `service.dirs(env, arena, NAME, instance)`: `service.Dirs { state, logs, cache }`, each
   `?[]u8`.  systemd's `$STATE_DIRECTORY`/`$LOGS_DIRECTORY`/`$CACHE_DIRECTORY` (first `:` entry) win; else, for
   an instance, `$XDG_STATE_HOME/NAME/I` (`~/.local/state`) and `$XDG_CACHE_HOME/NAME/I` (no log root on Linux),
   `~/Library/{Application Support,Logs,Caches}/NAME/I` on macOS (`/Library` as root), `%ProgramData%\NAME\I` on
@@ -352,20 +352,26 @@ const Config = struct {
     @cli.arg("Allowed emails") pub allow_emails: [][]u8,
 }
 
-const App = struct {
+const App = linear struct {
     pub cfg: cli.Live(Config),
+
+    pub fn deinit(self: Self) void {
+        let App { cfg } = self                              // a field cannot be released in place
+        cfg.deinit()
+    }
 }
 
 pub fn main(env: &Env) !void {
-    let app = App { cfg: cli.watch(Config, &env, env.allocator()) }
-    defer app.cfg.deinit()
+    let app = App { cfg: cli.watch(Config, env, env.allocator()) }
+    defer app.deinit()
 
-    let addr = {
+    let port = {
         let g = app.cfg.read()
         defer g.deinit()
         g.get().port
     }
-    http.serve_with_task(&env, addr, &app, ROUTES, app.cfg.follow(App, &env))?
+    env.println("starting on port {}", port)
+    http.serve_with_task(env, "127.0.0.1:8080", &app, ROUTES, app.cfg.follow(App, env))?
 }
 ```
 
@@ -379,9 +385,9 @@ pub fn main(env: &Env) !void {
 * **Atomic saves & late creation**: built on `std.fs`'s parent-directory watcher, so `vim`/`sed -i` temp+`rename()`
   saves and config files created *after* startup are picked up automatically.
 * **Notifications & server tasks**: `cfg.changes()` returns `&sync.Notify` (bumped on every valid reload).  Run the
-  watcher directly with `cfg.run(&env, stop)` (or `cfg.run_debounced(&env, stop, quiet)`), or plug it into
-  `http.tasks((http.every(..), app.cfg.follow(App, &env)))` (or `cli.follow(App, &app.cfg, &env)`).  Call
-  `cfg.reload(&env)` to trigger a one-shot reload manually (e.g. on `SIGHUP`).
+  watcher directly with `cfg.run(env, stop)` (or `cfg.run_debounced(env, stop, quiet)`), or plug it into
+  `http.tasks((http.every(..), app.cfg.follow(App, env)))` (or `cli.follow(App, &app.cfg, env)`).  Call
+  `cfg.reload(env)` to trigger a one-shot reload manually (e.g. on `SIGHUP`).
 * **Tests**: `cli.try_watch(T, env.fs(), alloc, argv, config_path)` and `cli.try_watch_validated(...)` return
   `cli.WatchError!cli.Live(T)` without exiting the process.
 
@@ -398,11 +404,11 @@ listen = "127.0.0.1:8737"  # socket activation (refused with instances = true)
 
 `http.serve` (and `serve_with`, `serve_with_task`, `serve_with_options`) sends `READY=1` after binding, pings `WATCHDOG=1` when `WatchdogSec=` is set, and sends `STOPPING=1` on `SIGTERM`/`SIGINT` automatically, so an HTTP server needs no `std.service` calls.
 
-Custom servers (TCP/UDP, game servers, RPC daemons) use the linear `std.service.Lifecycle` via `app.service(&env)` (or `service.start(&env)`):
+Custom servers (TCP/UDP, game servers, RPC daemons) use the linear `std.service.Lifecycle` via `app.service(env)` (or `service.start(env)`):
 
 ```charmi
-defer var app = cli.parse(Config, &env)
-defer var svc = app.service(&env)?              // SIGTERM/SIGINT handler + automatic WATCHDOG=1
+defer var app = cli.parse(Config, env)
+defer var svc = app.service(env)?              // SIGTERM/SIGINT handler + automatic WATCHDOG=1
 defer var tcp = svc.listen_tcp(app.get().listen)?  // inherits LISTEN_FDS/launchd socket, else binds
 svc.ready()                                     // READY=1 once all listeners are bound
 while not svc.is_stopping() {                   // or `svc.wait()`, `svc.poll()`, `svc.cancel()`
@@ -420,27 +426,25 @@ A Linux target gets `lib/systemd/system/NAME.service` (`Documentation=man:NAME(1
 **Secrets** go into systemd's credential store, encrypted at rest; one line per secret, then a restart:
 
 ```
-echo -n "$KEY" | sudo systemd-creds encrypt --name=fridgie.gemini_api_key - /etc/credstore.encrypted/fridgie.gemini_api_key
+echo -n "$KEY" | sudo systemd-creds encrypt --name=pantry.token - /etc/credstore.encrypted/pantry.token
 ```
 
-(or a plain 0600 file `/etc/credstore/fridgie.gemini_api_key`; or `GEMINI_API_KEY=..` in `/etc/fridgie/fridgie.env`).
+(or a plain 0600 file `/etc/credstore/pantry.token`; or `PANTRY_TOKEN=..` in `/etc/pantry/pantry.env`).
 The package creates nothing in `/etc/credstore`.  `ImportCredential=` needs systemd 254 (Debian 13, Ubuntu 24.04);
-for Debian 12 write `systemd = 252` and `credentials = ["gemini_api_key"]`: each becomes
-`LoadCredential=fridgie.gemini_api_key:/etc/credstore/fridgie.gemini_api_key`, which systemd requires to exist (keep
+for Debian 12 write `systemd = 252` and `credentials = ["token"]`: each becomes
+`LoadCredential=pantry.token:/etc/credstore/pantry.token`, which systemd requires to exist (keep
 optional secrets in the `.env` file there).
 
-**Moving from a `systemd --user` install** (fridgie's before its .deb), once:
+**Moving from a `systemd --user` install** to the packaged service, once:
 
 ```
-systemctl --user disable --now fridgie                    # the old unit
-sudo apt install ./fridgie_*.deb                          # starts fridgie.service with an empty /var/lib/fridgie
-sudo systemctl stop fridgie
-sudo cp ~/fridgie.db /var/lib/fridgie/fridgie.db           # wherever --db pointed (`fridgie --print-config`)
-sudo chown -R --reference=/var/lib/private/fridgie /var/lib/private/fridgie   # the service's dynamic user
-sudo mv ~/.config/fridgie/fridgie.toml /etc/fridgie/fridgie.toml   # drop a `db =` key: the default is right now
-sudo systemctl start fridgie
+systemctl --user disable --now pantry                    # the old unit
+sudo apt install ./pantry_*.deb                          # starts pantry.service with an empty /var/lib/pantry
+sudo systemctl stop pantry
+sudo cp ~/pantry.db /var/lib/pantry/pantry.db           # wherever --db pointed (`pantry --print-config`)
+sudo chown -R --reference=/var/lib/private/pantry /var/lib/private/pantry   # the service's dynamic user
+sudo mv ~/.config/pantry/pantry.toml /etc/pantry/pantry.toml   # drop a `db =` key: the default is right now
+sudo systemctl start pantry
 ```
 
-With `DynamicUser=yes`, `/var/lib/fridgie` is a link into `/var/lib/private/`, owned by the service's user.  Secrets that were in the user unit's environment move to the credential store as above.
-
-Not yet (later slices of docs/proposals/app-packager.md): the `NAME.toml(5)` page, completions of the file's keys, a cross-field `check` method, `cli.reload`, `charmi run --env-file`; arrays of tables (`[]Rule`); per-option `[file: key]` notes in `--help`.
+With `DynamicUser=yes`, `/var/lib/pantry` is a link into `/var/lib/private/`, owned by the service's user.  Secrets that were in the user unit's environment move to the credential store as above.
