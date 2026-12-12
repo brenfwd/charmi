@@ -22,7 +22,6 @@ import middle.lower.deep_eq.result_operand
 import middle.lower.discard_if_value
 import middle.lower.emit
 import middle.lower.goto
-import middle.lower.heq
 import middle.lower.hx
 import middle.lower.loop_context
 import middle.lower.new_temp
@@ -32,9 +31,7 @@ import middle.lower.nothing
 import middle.lower.op_place
 import middle.lower.op_ty
 import middle.lower.operand_to_temp_local
-import middle.lower.patterns.Mode
 import middle.lower.patterns.bind_pattern
-import middle.lower.patterns.mode_of
 import middle.lower.patterns.pat_of
 import middle.lower.places.lower_operand
 import middle.lower.purity.no_value
@@ -50,6 +47,7 @@ import middle.lower.stabilize
 import middle.lower.use_of
 import sema.hir
 import sema.hir.BinOp
+import sema.hir.BindMode
 import sema.hir.HExprKind
 import sema.hir.Hir
 import sema.types
@@ -65,10 +63,6 @@ import support.ids.TypeId
 pub fn open_scope(fl: &mut Fl) u32 {
     fl.scope_count +%= 1
     fl.scope_count -% 1
-}
-
-fn is_range_kind(kind: []u8) bool {
-    kind == "range" or kind == "range_incl"
 }
 
 /// The header test: `cur < hi`, or `cur <= hi` for `lo..=hi`.
@@ -123,8 +117,8 @@ pub fn lower_for(
 ) Abort!Operand {
     let x = hx(h, e)?
     let HExprKind.For(fr) = x.kind else { return Err(LOWER_ERROR) }
-    let kind = hp.get(fr.kind)
-    if kind == "iter" or kind == "drain" {
+    let kind = fr.kind
+    if kind == .Iter or kind == .Drain {
         return lower_for_protocol(fl, h, hp, ts, c, e)
     }
     let kw = Some(fr.kw_span)
@@ -134,8 +128,8 @@ pub fn lower_for(
     var src = NONE
     var length = c.int_op(0, types.USIZE)?
     var cur = NONE
-    let inclusive = kind == "range_incl"
-    if is_range_kind(kind) {
+    let inclusive = kind == .RangeIncl
+    if kind.is_range() {
         let lo_e = fr.lo?
         let hi_e = fr.hi?
         ctr_ty = fr.elem
@@ -160,7 +154,7 @@ pub fn lower_for(
             return nothing(c, types.NEVER)
         }
         match kind {
-            "array" => {
+            .Array => {
                 let alen = match ts.kind(ity) {
                     Ty.Array(a) => a.length,
                     _ => return Err(LOWER_ERROR),
@@ -172,15 +166,15 @@ pub fn lower_for(
                 }
                 length = c.int_op(alen as i128, types.USIZE)?
             },
-            "tokens" => {
+            .Tokens => {
                 if not fl.ctx.check_only { return Err(LOWER_ERROR) }
                 discard_if_value(fl, c, ts, op, Some(ix.span))?
                 length = nothing(c, types.USIZE)?
             },
-            "view" | "mut" => {
+            .View | .Mut => {
                 src = operand_to_temp_local(fl, c, ts, op, Some(ix.span))?
                 name_referent(fl, c, src)?
-                let mut_kind = kind == "mut"
+                let mut_kind = kind == .Mut
                 match ts.kind(ity) {
                     Ty.Slice(_) => if not mut_kind {
                         let n = new_temp(fl, c, types.USIZE, Some(ix.span))?
@@ -203,9 +197,8 @@ pub fn lower_for(
                     _ => return Err(LOWER_ERROR),
                 }
             },
-            _ => {
-                return Err(LOWER_ERROR)
-            },
+            // Ranges and protocol loops are handled above.
+            .Range | .RangeIncl | .Iter | .Drain => return Err(LOWER_ERROR),
         }
         cur = new_temp(fl, c, types.USIZE, kw)?
         let z = c.int_op(0, types.USIZE)?
@@ -296,7 +289,7 @@ pub fn lower_for_protocol(
     let isp = (hx(h, it)?).span
     bind_local(fl, h, hp, ts, c, hidden, use_of(op), Some(isp), Some(isp))?
     let lid = local_id(fl, hidden)?
-    let drain = heq(hp, fr.kind, "drain")
+    let drain = fr.kind == .Drain
     let nm = c.add_text(if drain { "the drain" } else { cir.FOR_ITERATOR_NAME })?
     var note: ?Text = None
     if drain {
@@ -461,7 +454,7 @@ pub fn bind_for_value(
         c,
         pid,
         cir.local_place(cir.LocalId.try_from(t)?),
-        Mode.Value,
+        BindMode.Value,
         true,
         None,
     )
@@ -481,9 +474,8 @@ pub fn bind_for_element(
 ) Abort!void {
     let pid = fr.pattern
     let idx = Operand.Copy(cir.local_place(cir.LocalId.try_from(cur)?))
-    let kind = hp.get(fr.kind)
-    match kind {
-        "range" | "range_incl" => {
+    match fr.kind {
+        .Range | .RangeIncl => {
             if fr.var_ty is Some(vt) and vt != fr.elem {
                 return bind_for_value(
                     fl,
@@ -498,19 +490,19 @@ pub fn bind_for_element(
             }
             return bind_for_value(fl, h, hp, ts, c, pid, use_of(idx), fr.elem)
         },
-        "array" => {
+        .Array => {
             return bind_for_value(fl, h, hp, ts, c, pid, Rvalue.TakeElem(cir.TakeElem {
                     place: cir.local_place(cir.LocalId.try_from(holder)?),
                     index: idx
                 }), fr.elem)
         },
-        "tokens" => {
+        .Tokens => {
             let k = nothing(c, fr.elem)?
             return bind_for_value(fl, h, hp, ts, c, pid, use_of(k), fr.elem)
         },
-        _ => {},
+        .View | .Mut | .Iter | .Drain => {},
     }
-    let is_mut = kind == "mut"
+    let is_mut = fr.kind == .Mut
     let pspan = (pat_of(h, pid)?).span
     let ref_ty = ts.ref_to(fr.elem, is_mut)?
     var ptr = Operand.Copy(cir.local_place(cir.LocalId.try_from(src)?))
@@ -527,7 +519,7 @@ pub fn bind_for_element(
         Some(pspan),
     )?
     let d = c.deref(cir.local_place(cir.LocalId.try_from(r)?))?
-    bind_pattern(fl, h, hp, ts, c, pid, d, mode_of(hp, fr.mode), true, None)
+    bind_pattern(fl, h, hp, ts, c, pid, d, fr.mode, true, None)
 }
 
 /// An unrolled `comptime for`.
