@@ -409,7 +409,7 @@ class DebTest(PackageCase):
         root = self.project("zip", MANIFEST + '[package.dist]\nformats = ["tar.zst"]\n')
         r = self.package(root)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("the package format `tar.zst` is not written yet", r.stderr)
+        self.assertIn("the package format `tar.zst` is not supported yet", r.stderr)
         self.assertFalse(os.path.exists(self.archive(root)), "nothing is built before the formats are known")
 
     def test_a_real_build_packages_and_runs(self) -> None:

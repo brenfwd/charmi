@@ -379,7 +379,7 @@ class ErrorTests(WorkspaceTest):
         self.write("charmi.toml", '[workspace]\nmembers = "crates"\n')
         r = self.charmi("build")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("`workspace.members` in `charmi.toml` must be a list of directory names", r.stderr)
+        self.assertIn("`workspace.members` in `charmi.toml` must be a list of strings", r.stderr)
         self.assertIn('write e.g. `members = ["crates/*"]`', r.stderr)
 
 

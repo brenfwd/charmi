@@ -100,7 +100,7 @@ class ZipTest(HooksCase):
         root = self.project("p", MANIFEST)
         r = self.package(root, "--format", "tar.zst")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("`tar.zst` is not written yet", r.stderr)
+        self.assertIn("`tar.zst` is not supported yet", r.stderr)
 
 
 class UnsignedSumsTest(HooksCase):
