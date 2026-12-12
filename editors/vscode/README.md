@@ -1,7 +1,7 @@
 # Charmi for Visual Studio Code
 
 Language support for Charmi (`docs/spec/index.md`), the linear-typed systems
-language of this repository:
+language of this repository.  Features:
 
 * **Syntax highlighting** (TextMate grammar `syntaxes/charmi.tmLanguage.json`)
   for every token class of spec §2: `//` and `///` doc comments, all keywords
@@ -87,7 +87,7 @@ language of this repository:
 * **Snippets**: `fn`, `pubfn`, `method`, `linear struct`, `struct`, `enum`,
   `extern "c"`, `main`, `hello`, `if`, `ifelse`, `while`, `for`, `loop`,
   `match`, `unsafe`, `comptime`, `comptimeif`, `comptimefor`, `quote` (a
-  macro function: code in, code out), `defer`, `test`, `expecteq`
+  macro function: code in, code out), `defer`, `test`, `interface`, `fmt`, `expecteq`
   (`testing.expect_eq(u32, expected, actual)?`).
 
 ## Install
@@ -97,7 +97,7 @@ repository (with the bundled WebAssembly language server included, so it works
 on a machine with no `charmi` installed; see "To build and install a `.vsix`"
 below), with `code --install-extension charmi-0.1.0.vsix` or *Extensions:
 Install from VSIX...* in the command palette. Building one needs this
-repository (Bun, uv, and the charmc this checkout builds).
+repository, Bun, uv and the vendored libraries for `wasm32-wasi` that `make vscode` builds.
 
 The server is chosen in this order:
 
@@ -108,8 +108,10 @@ The server is chosen in this order:
 4. the bundled WebAssembly server, unless `charmi.server.bundled` is `never` or `charmi.server.args` is not the
    default `["lsp"]` (custom args are meant for a native server).
 
-To build and install a `.vsix`: Packaging needs [Bun](https://bun.sh) (there is no Node.js
-requirement):
+To build and install a `.vsix`, from the repository root, `make vscode` builds the vendored `wasm32-wasi`
+libraries and then runs the steps below, and `make install-vscode` also runs `code --install-extension` on the result
+(it only prints a note when `code` is not on `PATH`).  Packaging needs [Bun](https://bun.sh) (there is no Node.js
+requirement); by hand:
 
 ```sh
 cd editors/vscode
@@ -126,9 +128,8 @@ extension still works: it runs the bundled server (below).
 `bun run package` builds the bundled server with `bun run bundle-server`
 (`scripts/bundle_server.py`: charmc compiled for WebAssembly from this checkout,
 exactly as `tools/wasm_seed.py` builds the wasm seed, plus a copy of `std/`;
-about 3-6 minutes, it needs this checkout's charmc and the pinned WASI SDK,
-`uv run python tools/wasi_sdk.py`). For a quick package that reuses the checked-in
-seed instead (master's charmc as of `bootstrap/charmc.wasm.txt`'s commit):
+it needs this checkout's charmc and the vendored `wasm32-wasi` libraries). For a quick package that reuses the wasm
+seed (the release asset named by `third_party/deps.toml`) instead:
 `cd ../.. && uv run python editors/vscode/scripts/bundle_server.py --from-seed`
 (or `bun run bundle-server:seed`), then `bun run build && bunx @vscode/vsce package --no-dependencies --skip-license --allow-missing-repository`.
 (The script warns when the seed is older than the tree.)
@@ -189,6 +190,7 @@ and no charmi found, you get a notification and nothing is launched.
 | `charmi.server.cwd` | `"${workspaceFolder}"` | its working directory |
 | `charmi.server.env` | `{}` | extra environment variables |
 | `charmi.trace.server` | `"off"` | `messages` / `verbose` log the JSON-RPC traffic to the *Charmi Language Server Trace* output |
+| `charmi.target` | `""` | target triple (or an alias such as `aarch64-linux` or `wasm32-wasi`) the server checks for, passed as `initializationOptions.target`; empty means the host |
 | `charmi.audit.command` | `"charmc audit"` | the command line the *N unsafe* code lens types into the *Charmi Audit* terminal, followed by the file (same `${...}` variables) |
 | `charmi.fmtPlugins.enable` | `true` | show the findings of the package's fmt plugins (`[fmt] plugins` in charmi.toml) as diagnostics with quick fixes (docs/tooling.md "fmt plugins"); off: the server is started with `fmtPlugins: false` |
 | `charmi.test.command` | `"charmc test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
@@ -251,14 +253,13 @@ errors is not formatted (its diagnostics already show why), and a file with
   an argument the active file) — what the unsafe code lens runs, through
   `charmi.audit.command`.
 
-If the server cannot be started (no charmi checkout for the default settings,
-uv not found, missing working directory, unresolved `${workspaceFolder}`), a
+If the server cannot be started (no charmi found for the default settings,
+missing working directory, unresolved `${workspaceFolder}`), a
 notification says why and offers to open the settings; nothing is spawned. A
 server that exits during startup is not restarted (fix the problem, then run
 *Restart Language Server*); one that crashes later is restarted up to 4 times
 within 3 minutes. Activation does not wait for the server's handshake, and a
-server that never answers `initialize` (uv waiting on a lock, a hung import)
-does not block anything: *Restart Language Server*, a settings change or
+server that never answers `initialize` does not block anything: *Restart Language Server*, a settings change or
 closing the window wait 2 seconds for it, then kill it.
 
 ## Development
