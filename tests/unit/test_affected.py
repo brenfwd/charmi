@@ -120,7 +120,7 @@ class MapTests(unittest.TestCase):
 
     def test_bootstrap_full_only_by_its_inputs(self) -> None:
         self.assertNotIn("bootstrap_full", self.stages("charmc/src/sema/expr.charmi", "std/fs.charmi"))
-        self.assertIn("bootstrap_full", self.stages("tests/known_failures.txt"))
+        self.assertIn("bootstrap_full", self.stages("tests/charmc/bootstrap_corpus.py"))
 
     def test_first_match_wins(self) -> None:
         # the specific tests/unit rules come before the general ones
