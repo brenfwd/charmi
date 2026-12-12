@@ -9,54 +9,53 @@ dependencies. `charmc` is the same program under the compiler's name.
 
 ## 1. Build the toolchain
 
-There are no binary releases yet. You build `charmi` from this repository. The compiler is written in Charmi, so
-the build starts from a seed (a WebAssembly build of an earlier compiler, a GitHub release asset pinned by sha256 in
-`third_party/deps.toml`, downloaded once and cached) and uses it to build the current one.
+There are no binary releases yet: you build `charmi` from this repository. You need:
 
-You need:
-
-- a git checkout of this repository, and network access for the first build (the seed and the vendored libraries'
-  sources are downloaded once, checked and cached under `~/.cache/charmi/`),
-- Linux x86-64, or arm64 macOS (see below),
-- Python 3.12 and [uv](https://docs.astral.sh/uv/),
-- LLVM 22.1 with its static libraries. `tools/llvm_config.py` finds it through `CHARMI_LLVM_CONFIG`,
-  `llvm-config-22` on `PATH`, or `~/.local/opt/llvm-22`,
-- a C compiler for linking (`$CC`, else `clang`, else `cc`),
-- about 8 GB of free memory (each build step peaks near 3 GB; the first link of the macOS route near 6 GB).
+- x86-64 Linux, or arm64 macOS;
+- [uv](https://docs.astral.sh/uv/), which provides Python 3.12 and the pinned cmake and ninja;
+- LLVM 22 with clang and lld, found as `llvm-config-22` on `PATH`, in `~/.local/opt/llvm-22`, as Homebrew's
+  `llvm@22`, or through `CHARMI_LLVM_CONFIG=/path/to/llvm-config`;
+- a C compiler (`clang`, else `cc`), and on Linux [zig](https://ziglang.org) 0.14 (LLVM-libc is built with its
+  kernel headers and linker);
+- git, and network access for the first build: the pinned sources and the seed are downloaded once, checked against
+  their sha256 and cached under `~/.cache/charmi/`;
+- about 8 GB of free memory (each build step peaks near 3 GB).
 
 Then, in the checkout:
 
 ```sh
-./x doctor        # checks the prerequisites above
-make install      # builds the compiler and the vendored libraries; installs `charmi` and `charmc` in ~/.local/bin
+./x doctor        # checks the prerequisites above and says what is missing
+make install      # builds the vendored libraries and the compiler; installs `charmi` and `charmc` in ~/.local/bin
 charmi --version
 ```
 
-This is the one install path, the same as the README's (`make install PREFIX=/usr/local` installs elsewhere; make
-sure `~/.local/bin` is on your `PATH`). The first build takes 3-4 minutes with `wasmtime` and `lld` installed (about
-12 without); later builds of a changed tree take 2-3 minutes, and an unchanged tree costs
-nothing, because results are cached in `~/.cache/charmi-chain/`. The last command prints something like:
+`make install` has two parts. `make vendored` builds the libraries that Charmi links statically, from pinned
+sources: LLVM-libc, libc++, aws-lc, SQLite and others, and LLVM itself for the compiler. That is the long step,
+about 25 minutes on a 16-core machine, and it runs once. `make compiler` then builds `charmc`: the compiler is
+written in Charmi, so the build starts from a seed (a WebAssembly build of an earlier compiler, pinned by sha256
+in `third_party/deps.toml`), which compiles a native stage 1, which compiles the current tree. That takes about 6
+minutes the first time with [wasmtime](https://wasmtime.dev) installed (several more without it), 2 to 3 minutes
+for a changed tree, and nothing for an unchanged one: results are cached in `~/.cache/charmi-chain/`.
+[bootstrap.md](bootstrap.md) explains the seed and how to check that the compiler reproduces itself.
+
+The last command prints something like:
 
 ```text
-charmi 0.1.0 (edition 2026; charmc 38f065994710)
+charmi 0.1.0 (edition 2026; charmc 22a6ddcb68a0)
 ```
 
-The same command works on macOS. [bootstrap.md](bootstrap.md) explains the wasm seed and how to check that the
-compiler reproduces itself.
-
-`charmi` finds the standard library through its own location (`std/` in the checkout). If you copy the binary
-somewhere else, point it at the library with `CHARMI_STDLIB=/path/to/charmi/std` or `--stdlib DIR`.
+Make sure `~/.local/bin` is on your `PATH` (`make install PREFIX=/usr/local` installs elsewhere). The install is
+a copy, not a link into the checkout: the compiler and a snapshot of `std/` go to `~/.local/share/charmi/<build>/`
+(the three latest builds are kept), and `charmi` and `charmc` in `~/.local/bin` link to it. `charmi` finds the
+standard library beside itself; `CHARMI_STDLIB=/path/to/std` or `--stdlib DIR` names another.
 
 ## 2. Set up your editor
 
-The VS Code extension is in `editors/vscode`. There is no Marketplace release; build a `.vsix` with
-[Bun](https://bun.sh) (and the `code` command on `PATH`):
+The VS Code extension is in `editors/vscode`. There is no Marketplace release; `make install-vscode` builds the
+`.vsix` with [Bun](https://bun.sh) and installs it with the `code` command:
 
 ```sh
-cd editors/vscode
-bun install
-bun run package
-code --install-extension charmi-0.1.0.vsix
+make install-vscode     # builds the WebAssembly server the extension bundles, the .vsix, and installs it
 ```
 
 It gives highlighting, snippets, and the language server `charmi lsp`: errors as you type, hover with types,
@@ -82,7 +81,7 @@ charmi run
 
 ```text
      Created program package `hello` in hello/
-        Next: cd hello && charmi run
+        Next: cd hello && charmi run (and `charmi test`)
 Hello, world!
 ```
 
@@ -96,11 +95,19 @@ hello/
     └── main.charmi
 ```
 
-`charmi.toml` is the package manifest. A new one holds only the name:
+`charmi.toml` is the package manifest. A new one names the package and turns on two checks that every compile
+makes: a limit on file length, and a refusal of `unsafe` code that is not explicitly allowed:
 
 ```toml
 [package]
 name = "hello"
+version = "0.1.0"
+
+[lints]
+max_file_lines = 1000
+
+[audit]
+deny_unsafe = true
 ```
 
 `src/main.charmi` is the program, with a test beside it:
@@ -122,15 +129,16 @@ test "greeting" {
 ```
 
 `main` takes `env: &Env`, the handle for all I/O. `!void` means it returns nothing or an error; the last
-expression is the result, so `main` returns what `print` returns (`IoError!void`, which fits `!void`); in the
-middle of a body, `?` passes an error up, and a `!void` body that ends in a statement returns `Ok()`. The runtime owns
-the `Env` and finishes it after `main` returns (see [Charmi by Example](by-example/01-hello-world.md)).
+expression is the result, so `main` returns what `print` returns (an `IoError!void`, which fits `!void`). In the
+middle of a body, `?` passes an error up, and a `!void` body that ends in a statement returns `Ok()`. The runtime
+owns the `Env` and finishes it after `main` returns (see [Hello world](by-example/01-hello-world.md)).
 
 Every file under `src/` is a module named by its path: `src/geo/point.charmi` is imported as
 `import geo.point`, and can start with `package geo` (its directory). Items are private to their module unless
 marked `pub`; `pub(package)` makes them visible in the same directory. `import geo.point.Point` imports one item,
 `import geo.util as u` renames. `charmi new NAME --lib` makes a library instead (`src/NAME.charmi`, imported as
-`import NAME`), and `charmi init` makes a package in an existing directory.
+`import NAME`), `charmi new NAME --template web` a small web application, and `charmi init` makes a package in an
+existing directory.
 
 A single file needs no package: `charmi run file.charmi` builds and runs it.
 
@@ -140,7 +148,7 @@ Run these inside the package (any directory below its `charmi.toml`).
 
 | Command | What it does |
 | --- | --- |
-| `charmi check` | Reports errors without generating code. The fastest feedback. |
+| `charmi check` | Reports errors and lints without generating code. The fastest feedback. |
 | `charmi run [-- ARGS]` | Builds and runs the program with ARGS. |
 | `charmi build` | Builds `target/dev/hello` (no optimization). |
 | `charmi build --release` | Builds `target/release/hello` with `-O2`. |
@@ -149,6 +157,7 @@ Run these inside the package (any directory below its `charmi.toml`).
 | `charmi fmt` | Formats the package. There is one style and no options. `--check` only reports. |
 | `charmi doc` | Writes HTML docs for the package and std into `target/doc/` (`--open` opens them). |
 | `charmi watch [CMD]` | Runs `check` (or CMD: `test`, `run`, `build`, ...) again on every save. |
+| `charmi explain CODE` | Says what a diagnostic code means, with an example and the fix. |
 | `charmi lldb target/dev/hello` | Debugs it with Charmi's printers loaded (`charmi gdb` too; [Debugging](debugging.md)). |
 | `charmi clean` | Removes `target/`. |
 | `charmi help CMD` | Shows one command's options. |
@@ -163,10 +172,11 @@ test result: ok. 1 passed; 0 failed; 0 filtered out
 ```
 
 `charmi test --filter NAME` runs the tests whose name contains NAME, and `--list` lists them. A failing test
-prints what was expected and what it got, and the command exits with status 1.  Tests run in the package root (`fixtures/x.txt` opens as written), and `testing.skip("reason")?` marks a test `SKIPPED` without failing the run.  `charmi test --sim` runs each
-test as a deterministic simulation: fiber schedulers pick the next fiber from a seeded generator, the seed is
-printed, and a failure prints the `charmi test --sim --seed 0xN ...` command that replays it exactly
-([by example 59](by-example/59-deterministic-simulation.md)).
+prints what was expected and what it got, and the command exits with status 1. Tests run in the package root
+(`fixtures/x.txt` opens as written), and `testing.skip("reason")?` marks a test `SKIPPED` without failing the run.
+`charmi test --sim` runs each test as a deterministic simulation: fiber schedulers pick the next fiber from a
+seeded generator, the seed is printed, and a failure prints the `charmi test --sim --seed 0xN ...` command that
+replays it exactly ([by example 59](by-example/59-deterministic-simulation.md)).
 
 Builds are cached (in `~/.cache/charmi`): rebuilding an unchanged package replays the result at once.
 
@@ -184,8 +194,8 @@ charmi tree
 
 ```text
       Adding textutil (path ../textutil) to [dependencies]
-hello
-└── textutil v0.0.0 (path ../textutil)
+hello v0.1.0
+└── textutil v0.1.0 (path ../textutil)
 ```
 
 `charmi add` writes the entry into `charmi.toml` and records it in `charmi.lock` (commit both):
@@ -198,24 +208,24 @@ textutil = { path = "../textutil" }
 The new library has one function, `pub fn add(a: u32, b: u32) ?u32`. Use it from `src/main.charmi`:
 
 ```charmi
-import std.io
 import std.testing
 import textutil
 
 pub fn main(env: &Env) !void {
     let sum = textutil.add(2, 3) ?? 0
-    env.stdout().println("Hello, world! 2 + 3 = {}", sum)
+    env.stdout().println("Hello, world! 2 + 3 = {}", sum)?
 }
 
 test "add" {
-    testing.expect(textutil.add(2, 3) == Some(5))?
+    expect textutil.add(2, 3) == Some(5)
 }
 ```
 
 `charmi run` now prints `Hello, world! 2 + 3 = 5`.
 
 A dependency's modules are named by the dependency, then their path under its `src/`: `src/http/parse.charmi` of
-dependency `http` is `import http.http.parse`. A library that wants shorter names re-exports them from its root file.
+dependency `http` is `import http.http.parse`. A library that wants shorter names re-exports them from its root
+file.
 
 A git dependency works the same way: `charmi add github.com/foo/http` picks the highest version tag, and
 `charmi add github.com/foo/http@v1.4.1` (or `--tag`, `--branch`, `--rev`) a given one. `charmi update` moves
@@ -239,7 +249,7 @@ bench "add small numbers" {
 
 ```text
 $ charmi bench
-bench main: "add small numbers" ... 3.84 ns/iter (+- 2.6%, min 3.61 ns, wall 3.85 ns, 0 allocs, 21 samples)
+bench main: "add small numbers" ... 1.69 ns/iter (+- 1.5%, min 1.52 ns, wall 1.69 ns, 0 allocs, 199 samples)
 ```
 
 `charmi bench --save base` stores the results, and a later `charmi bench --compare base` says what got faster or
@@ -262,8 +272,8 @@ opt-level = 3           # 0, 1, 2, 3 or "s"; also debug, static, leak-check
 
 ```text
 $ charmi build --profile fast -v
-   Compiling hello
-    Finished fast [-O3 -g] target/fast/hello in 0.58s
+   Compiling hello v0.1.0
+    Finished fast [-O3 -g] target/fast/hello in 3.57s
 ```
 
 A command-line flag wins over the profile: `charmi build --release -O3`.
@@ -308,12 +318,11 @@ charmi audit --deny-unsafe --require-safety   # every `unsafe` must be allowed a
 [Unsafe code and audit](by-example/37-unsafe.md) shows what `charmi audit` reports, and
 [Audited functions](by-example/49-audited.md) adds `@audited("reason")`.
 
-`--json` on `build`, `check`, `run` and `test` prints one JSON object per line for tools. `charmi toolchain pin`
-records which compiler build a workspace expects ([spec.md](spec/07-unsafe-ffi-modules-standard-library.md#76-packages-directories-and-imports) / `charmi toolchain --help`).
+`--json` on `build`, `check`, `run` and `test` prints one JSON object per line for tools (`diagnostic`,
+`artifact`, `test`, `finished`). `charmi toolchain pin` records in `charmi.toml` which compiler build a workspace
+expects, and every command then warns when another one runs (`charmi help toolchain`).
 
 ## 10. Charmi for Rust developers
-
-`main(env: &Env)` (used below) is since 2026-11-24; the installed e02de03 wants `env: Env` (then `env.finish()`).
 
 Charmi has Rust-like ownership (no GC, explicit errors, exhaustive `match`) with Zig-like explicit allocation and
 compile-time safety proofs instead of panics or lifetime parameters.
@@ -323,18 +332,18 @@ compile-time safety proofs instead of panics or lifetime parameters.
 | `if let Some(x) = e` / `while let` | `if e is Some(x)` / `while it.next() is Some(x)` | `is` binds in `if` / `while` and `and` chains (`if a is Some(x) and x > 0`); `e is P` is also a boolean test |
 | `let P(x) = e else { return .. }` | `let P(x) = e else { return .. }` | Linear non-matching value: `else \|other\| { other.deinit()  return .. }` |
 | `?` with `impl From<E1> for E2` | `@from` on enum variant, or `.map_err(E.V)?` | `@from(AllocError, None) Internal` also lifts `?T` (`None` -> `Internal`); `opt.ok_or(e)?` for explicit errors |
-| `Drop` (implicit) | `defer var x = T.init(a)` (explicit, linear-checked; `errdefer var` for rollbacks) | Linear values are never released implicitly: an unreleased one is `L0001`.  The deferred release runs on every exit unless `x` was consumed/returned; `defer x.deinit()` after a plain binding is the same |
+| `Drop` (implicit) | `defer var x = T.init(a)` (explicit, linear-checked; `errdefer var` for rollbacks) | Linear values are never released implicitly: an unreleased one is `L0001`.  The deferred release runs on every exit unless `x` was consumed or returned; `defer x.deinit()` after a plain binding is the same |
 | `==` / `matches!(e, P)` | `==` / `e is P` | `==` works on payload-free enums, `?T`, slices, `Str`, `String`, and arrays |
 | `struct Id(u32);` (newtype) | `const Id = distinct u32` | `distinct(.niche = u32.MAX) u32` packs `?Id` into 4 bytes; `.additive` / `.all` opt into arithmetic |
 | `IndexVec<Id, T>` | `std.collections.TypedArena(T, Id)` | `arena.push(x)?` mints `Id`; `arena.get(id)?` borrows `&T` |
 | `&str` / `String` / `&[u8]` | `Str` / `String` / `[]u8` | String literals coerce to `Str` (UTF-8 checked at compile time) or `[]u8` |
-| `println!("x = {}", x)` | `env.stdout().println("x = {}", x)?` | `io.println(&mut w, ..)` prints to any writer; also `fmt(..).write_to(&mut out)?` |
+| `println!("x = {}", x)` | `env.stdout().println("x = {}", x)?` | `out.println(..)` on any writer; also `fmt(..).write_to(&mut out)?` |
 | `Vec<T>`, `HashMap<K, V>`, `Arc<T>` | `List(T)`, `Map(K, V)`, `Shared(T)` | Constructed with an explicit `Allocator` (`List(T).init(alloc)` or `xs.init_like()`); `&xs` passes a `List(T)` as `[]T` (and a `String` as `[]u8`), as `&v` derefs to `&[T]` |
 | `#[derive(..)]` / traits | `std.meta` + interfaces (`dyn I`, `@satisfies(I)`) | Comptime reflection and inferred escape analysis; no lifetime annotations |
 | `f(&mut w)` for `w: &mut dyn Write` | `f(&mut w)` for `w: dyn io.Writer` | A call makes the view `dyn io.Writer(&mut w)`; elsewhere write it out |
-| `panic!` / bounds panic | No panics; compile-time proofs | Bounds and overflow proved via `for i in 0..xs.len`, `if i < xs.len`, `Range`, `xs.get(i)`, `+%` |
+| `panic!` / bounds panic | No panics; compile-time proofs | Bounds, division and shifts are proved via `for i in 0..xs.len`, `if i < xs.len`, `Range`, `xs.get(i)`; an overflowing `+` stops the program instead of wrapping, and `+%` wraps on purpose |
 | `io::Error` + anyhow `.context(path)` / Go `*PathError` | `std.io.IoError`, context built in | `fs.File.open(fs, "app.toml")?` fails as `open "app.toml": no such file or directory (ENOENT)`, through `?` and `main`; test it with `e.is(.NotFound)` |
-| `#[must_use]` / `let _ =` | `T0905` on linear, `!T`, and `?T` results | Plain integer returns (e.g. `atomic.fetch_add`) are not `T0905`, so `let _ =` is not needed |
+| `#[must_use]` / `let _ =` | `T0905` on an unused `E!T` result | Plain integer returns (e.g. `atomic.fetch_add`) are not `T0905`, so `let _ =` is not needed |
 
 Std already provides `std.str.trim` / `Str.trim()`, `std.mem.eql` (prefer `==` on `[]u8`, `Str`, `String`),
 `std.math.to_be_bytes`, byte literals (`b'x'`, `u8`) and Unicode scalar literals (`'x'`, `u32`).
@@ -342,9 +351,6 @@ Std already provides `std.str.trim` / `Str.trim()`, `std.mem.eql` (prefer `==` o
 ```charmi
 import std.collections.TypedArena
 import std.io
-import std.mem.AllocError
-import std.mem.Allocator
-import std.str.Str
 import std.sync.Atomic
 import std.testing
 
@@ -352,7 +358,7 @@ const ItemId = distinct(.niche = u32.MAX) u32
 
 const ParseError = enum {
     @from(AllocError, None) Internal,
-    @from Io(io.IoError),
+    @from Io(IoError),
     Empty,
 }
 
@@ -379,7 +385,7 @@ fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
     }
 
     defer var hits = Atomic(u32).init(0)
-    hits.fetch_add(1, .Relaxed) // plain u32 result: no T0905, no `let _ =`
+    hits.fetch_add(1, .Relaxed)  // a plain u32 result: no T0905, no `let _ =`
     Ok()
 }
 
@@ -393,7 +399,7 @@ test "rust mapping demo" (alloc: Allocator) {
     let (name, count) = parse_line("widgets = 7")?
     let id = items.push(Entry { name, count })?
     let got = testing.expect_some(&Entry, items.get(id))?
-    testing.expect(got.name == "widgets")?
+    expect got.name == "widgets"
     testing.expect_eq(u32, 7, got.count)?
 }
 ```
@@ -403,10 +409,11 @@ test "rust mapping demo" (alloc: Allocator) {
 - [Charmi by Example](by-example/README.md): one short, runnable program per feature, from values to
   networking, and on to time, hashing, crypto, compression, SIMD, line and datagram framing, protocol upgrades,
   `@audited`, property tests, build options, workspaces, embedded files and WebAssembly.
-- [docs/debugging.md](debugging.md): lldb and gdb on a Charmi program: printers, what to type.
-- [docs/idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.
-- [docs/spec/index.md](spec/index.md): the language specification, the source of truth.
-- [docs/std/index.md](std/index.md): the standard library, module by module.
+- [debugging.md](debugging.md): lldb and gdb on a Charmi program: printers, what to type.
+- [idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.
+- [spec/index.md](spec/index.md): the language specification, the source of truth.
+- [std/index.md](std/index.md): the standard library, module by module.
+- [llms.md](llms.md): a compact reference to hand to a coding agent that writes Charmi.
 - [examples/](../examples/README.md): longer programs (an HTTP static site, a fiber echo server, compression,
-  crypto, a Minecraft server in `examples/minecraft`).  Cryptography, RSA and TLS are `std.crypto` (aws-lc, built in): `import std.crypto.sign.rsa`,
-  `import std.crypto.tls`; nothing to install.
+  crypto, a Minecraft server in `examples/minecraft`). Cryptography, RSA and TLS are `std.crypto` (aws-lc, built
+  in): `import std.crypto.sign.rsa`, `import std.crypto.tls`; nothing to install.

@@ -2,15 +2,21 @@
 
 **A systems language that won't crash and won't leak, and you don't write lifetimes to get that.**
 
-Charmi compiles ahead of time through LLVM. It reads like Zig and has Rust's semantics, and it goes further in three ways:
+Charmi compiles ahead of time through LLVM to fully static binaries. It reads like Zig and has Rust's ownership
+model, and it goes further in three ways:
 
-- **No panics, ever.** There is no `unwrap`, no `panic` and no hidden bounds check. The compiler proves that
-  arithmetic, indexing and recursion are safe, or you say what should happen instead.
-- **Linear types.** A file, socket or lock must be consumed exactly once on every path. Forgetting to close one
-  is a _compile error_, not a bug you find in production.
+- **No panics.** There is no `unwrap`, no `panic` and no hidden bounds check. Indexing, division and recursion are
+  proven safe at compile time, or you say what should happen instead. Integer overflow never wraps silently: where
+  the compiler cannot rule it out, the program stops at that line, and `+%` wraps when wrapping is what you mean.
+- **Linear types.** A file, socket or lock must be consumed exactly once on every path. Forgetting to close one is
+  a _compile error_, not a bug you find in production.
 - **No lifetimes.** A returned reference comes from a parameter. That's the whole rule.
 
 The compiler (`charmc`) is written in Charmi and compiles itself.
+
+> Charmi is pre-1.0: the language and the standard library still change, and nothing is kept for backward
+> compatibility yet. It builds from source on x86-64 Linux and arm64 macOS; there are no binary releases and no
+> package registry yet.
 
 ---
 
@@ -22,10 +28,10 @@ The compiler (`charmc`) is written in Charmi and compiles itself.
 const Meters  = distinct(.additive) f64
 const Seconds = distinct(.additive) f64
 
-fn speed(d: Meters, t: Seconds) f64 { d.raw() / t.raw() }
+fn speed(d: Meters, t: Seconds) Meters / Seconds { d / t }
 
-speed(Meters.from(150.0), Seconds.from(60.0))   // ok
-speed(Seconds.from(60.0), Meters.from(150.0))   // compile error: the units are swapped
+speed(Meters.from(150.0), Seconds.from(60.0))   // 2.5, a Meters/Seconds
+speed(Seconds.from(60.0), Meters.from(150.0))   // compile error: expected `Meters`, found `Seconds`
 ```
 
 ### Leaks are compile errors
@@ -33,17 +39,20 @@ speed(Seconds.from(60.0), Meters.from(150.0))   // compile error: the units are 
 ```rs
 const Conn = linear struct {
     id: u32,
-    pub fn close(self: Self) void { ... }   // takes `self` by value, so it consumes the Conn
+
+    pub fn open(id: u32) Conn { Conn { id } }
+    pub fn close(self: Self) void { let Conn { id: _ } = self }   // takes `self` by value: consumes the Conn
 }
 
-fn talk(ok: bool) !void {
+fn talk(ok: bool) Fail!void {
     let a = Conn.open(1)
     defer a.close()           // runs on every exit: the end, `return`, and each `?`
     let b = Conn.open(2)
-    errdefer b.close()        // runs only when an error leaves the function
-    if not ok { return Err(Fail.Refused) }
-    b.close()                 // delete this line and `talk` doesn't compile
-    Ok()
+    if not ok {
+        b.close()
+        return Err(.Refused)
+    }
+    b.close()                 // delete this line and `talk` does not compile: `b` would leak (L0001)
 }
 ```
 
@@ -62,139 +71,148 @@ fn last(xs: []u8) ?u8 {
 }
 
 @recursive(max_depth = 32)                   // recursion has a bound: going deeper is an error value, not a crash
-fn depth(n: u32) !u32 { if n == 0 { return Ok(0) }  Ok(depth(n - 1)? +% 1) }
+fn depth(n: u32) !u32 { if n == 0 { Ok(0) } else { Ok(depth(n - 1)? + 1) } }
+```
+
+### Errors are values, and `?` knows how to convert them
+
+```rs
+const LoadError = enum {
+    @from Io(IoError),               // `?` on an IoError wraps it here
+    @from(AllocError) OutOfMemory,
+    @from(None) Missing,             // `?` on a `None` becomes `Missing`
+}
+
+fn port(fs: &Fs, alloc: Allocator) LoadError!u16 {
+    defer let bytes = fs.read_file(alloc, "port.txt")?   // freed on every path; an IoError becomes `Io`
+    let text = Str.from_utf8(&bytes).ok()?               // not UTF-8: `Missing`
+    let n = text.trim().parse_int(10)?                   // not a number: `Missing`
+    Ok(u16.try_from(n)?)                                 // out of range: `Missing`
+}
 ```
 
 ### All I/O goes through one value
 
 ```rs
-import std.io
-
-pub fn main(env: &Env) !void {      // `Env` is linear: the only door to the outside world
-    var out = env.stdout()
-    io.println(&mut out, "Hello, {}!", "world")?
-    Ok()
+pub fn main(env: &Env) !void {      // `Env` is the only door to the outside world
+    env.stdout().println("Hello, {}!", "world")?
 }
 ```
 
-More: [Charmi by Example](docs/by-example/README.md) (from hello world to fibers, macros and reflection),
-[examples/](examples/) (JSON, crypto, SIMD, DNS over UDP, threads, and a **Minecraft server** in
-[examples/minecraft](examples/minecraft)).
+More: [Charmi by Example](docs/by-example/README.md) (one short, runnable program per feature, from hello world to
+fibers, macros and reflection) and [examples/](examples/README.md) (JSON, crypto, SIMD, DNS over UDP, threads, an
+HTTP server, a Raft key-value store, and a **Minecraft server** in [examples/minecraft](examples/minecraft)).
 
 ---
 
 ## Quick start
 
 ```sh
-./x doctor       # check LLVM 22, lld/wasmtime accelerators, optional tools, and disk space
-make install     # build the compiler and the vendored libraries; put `charmi` and `charmc` in ~/.local/bin
+./x doctor       # check the prerequisites below, optional accelerators, and disk space
+make install     # build the vendored libraries and the compiler; install `charmi` and `charmc` in ~/.local/bin
 charmi new hello && cd hello && charmi run
 ```
 
-This is the one install path; [docs/getting-started.md](docs/getting-started.md) walks through the same steps.
-
-`make help` lists every Make target (`make vscode` and `make install-vscode` package and install the VS Code extension),
-and `./x help` lists the developer workflow commands.
+This is the one install path; [docs/getting-started.md](docs/getting-started.md) walks through the same steps and
+on to tests, dependencies and release builds.
 
 ### Prerequisites
 
-| Need                                           | Notes                                                                                                 |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Linux x86-64 or arm64 macOS                    |                                                                                                       |
-| Python 3.12 + [uv](https://docs.astral.sh/uv/) | `uv sync` is run for you                                                                              |
-| LLVM 22.1 with its static libraries            | found through `CHARMI_LLVM_CONFIG`, `llvm-config-22`, `~/.local/opt/llvm-22`, or Homebrew's `llvm@22` |
-| A C compiler                                   | `$CC`, `clang` or `cc`                                                                                |
-| [zig](https://ziglang.org) 0.14 (Linux)        | LLVM-libc's kernel headers and linker (`make vendored`); cmake and ninja come from `uv`              |
-| [Bun](https://bun.sh) + `code` on PATH         | only for the VS Code extension                                                                        |
-| ~8 GB of free memory                           | each build step peaks near 3 GB                                                                       |
+| Need | Notes |
+| --- | --- |
+| x86-64 Linux, or arm64 macOS | |
+| [uv](https://docs.astral.sh/uv/) | it provides Python 3.12 and the pinned cmake and ninja |
+| LLVM 22 with clang and lld | found as `llvm-config-22` on `PATH`, in `~/.local/opt/llvm-22`, as Homebrew's `llvm@22`, or through `CHARMI_LLVM_CONFIG` |
+| A C compiler | `clang`, else `cc` |
+| [zig](https://ziglang.org) 0.14 (Linux only) | LLVM-libc is built with its Linux kernel headers and linker |
+| git, and the network once | the pinned sources and the seed are downloaded, checked against their sha256 and cached |
+| About 8 GB of free memory | each build step peaks near 3 GB |
+| Optional: [wasmtime](https://wasmtime.dev) | runs the seed in about a minute; without it a bundled C interpreter takes several |
+| Optional: [Bun](https://bun.sh) and `code` on `PATH` | only for the VS Code extension |
 
----
+### What `make install` builds
 
-## Playbook
+Charmi links nothing from the host: every program it builds, the compiler included, is fully static.
 
-### 1. What `make install` builds
+1. **The vendored libraries** (`make vendored`): the pinned sources of `third_party/deps.toml` are fetched and
+   built for this host: LLVM-libc, libc++, aws-lc, SQLite, zlib, zstd and others, and LLVM, clang and lld as static
+   libraries for `charmc` itself. This is the long step, about 25 minutes on a 16-core machine, and it runs once:
+   the results are cached under `~/.cache/charmc` and `~/.cache/charmi`.
+2. **The compiler** (`make compiler`, the same as `./x bootstrap`): the build starts from a seed, a WebAssembly
+   build of an earlier `charmc` that is pinned by sha256 in `third_party/deps.toml` and downloaded from this
+   repository's releases. The seed compiles a native stage 1, and stage 1 compiles the current tree. About 6
+   minutes the first time, 2 to 3 for a changed tree, nothing for an unchanged one (`~/.cache/charmi-chain`).
+3. **The install**: a copy of the compiler and a snapshot of `std/` in `~/.local/share/charmi/<build>/` (the three
+   latest builds are kept), with `charmi` and `charmc` (one program under two names) linked from `~/.local/bin`.
+   `make install PREFIX=/usr/local` installs elsewhere. `charmi` finds the standard library beside itself;
+   `CHARMI_STDLIB=/path/to/std` names another.
 
-`make install` bootstraps the compiler (`make compiler`, the same as `uv sync && ./x bootstrap`; `./x bootstrap
---verify` adds stages 2 and 3 and their comparison), builds the vendored libraries, then installs.
+`./x bootstrap --verify` also builds stages 2 and 3 and checks that they are byte-identical: the compiler
+reproduces itself. [docs/bootstrap.md](docs/bootstrap.md) explains the seed and the stages.
 
-The build starts from a WebAssembly build of an earlier charmc (the seed). It is not in git: each seed is a
-GitHub release asset pinned by url and sha256 in `third_party/deps.toml` (`[seed]`), downloaded and checked once
-into `~/.cache/charmi/deps/` (`./x deps fetch seed`; `make vendored` fetches it too; `$CHARMI_SEED_GZ` names an
-offline copy). The build runs the seed to compile a native stage 1, then uses stage 1 to compile the current tree, and links the
-result to `build/bin/charmi` and `build/bin/charmc`.
+Cross-compiling (`charmi build --target aarch64-linux`, `--target wasm32-wasi`) needs that target's libraries:
+`make vendored TARGETS="aarch64-linux wasm32-wasi"`, or `make vendored-all` for every target this host can build.
 
-| Run                                   | Time                                         |
-| ------------------------------------- | -------------------------------------------- |
-| First build (with `wasmtime` + `lld`) | ~3-4 min (~12 min with C Wasm interpreter)   |
-| Changed tree                          | ~2 min                                       |
-| Unchanged tree                        | instant (cached in `~/.cache/charmi-chain/`) |
-
-See [docs/bootstrap.md](docs/bootstrap.md) for the stages and the seed.
-
-### 2. Install somewhere else
-
-```sh
-make install PREFIX=/usr/local   # instead of ~/.local
-```
-
-`make install` first runs `make vendored`: it fetches the pinned sources of `third_party/deps.toml` (sha256-checked)
-and builds the C libraries charmc links for this host: LLVM-libc (static Linux executables), aws-lc (`std.awslc`)
-and SQLite (`std.sqlite3`).  They are cached under `~/.cache/charmi/deps` and `~/.cache/charmc`, so a second run is a
-no-op; the first takes a few minutes and needs the network once.  `make vendored-all` builds them for every target
-this host can build (on Linux: x86_64-linux, aarch64-linux and wasm32-wasi; on a Mac: aarch64-macos and
-wasm32-wasi), and `make vendored TARGETS="aarch64-linux wasm32-wasi"` for the ones named.  `./x doctor` lists what
-is missing.
-
-Release builds for every target are made by the manual GitHub Actions workflow `release` (`.github/workflows/release.yml`).
-A release charmc is self-contained, like Go's toolchain: it embeds the vendored libraries of every target (LLVM-libc
-with compiler-rt's builtins, aws-lc, SQLite, libc++, zlib/zstd) and extracts the ones a build needs into
-`~/.cache/charmc` on first use, so building static programs or cross-compiling (`--target aarch64-linux`) needs no
-`make vendored`, no clang and no network.  `wasm32-wasi` still links through the wasi-sdk.  Dev builds embed nothing.
-
-The links point into the checkout, so `charmi` finds `std/` next to itself. If you copy the binary somewhere
-else, set `CHARMI_STDLIB=/path/to/charmi/std`.
-
-### 3. VS Code
-
-```sh
-make install-vscode
-# same as: cd editors/vscode && bun install && bun run package && code --install-extension charmi-0.1.0.vsix
-```
-
-The extension gives you highlighting, diagnostics as you type, hover with types, go to definition, rename,
-completion, format on save, and quick fixes. It uses `charmi lsp` from your PATH. Any other LSP editor can run
-`charmi lsp` over stdio ([docs/lsp.md](docs/lsp.md)).
-
-### 4. Go
+### Everyday commands
 
 ```sh
 charmi new hello && cd hello
-charmi run            # build and run
-charmi test           # run the `test` blocks
-charmi build -O2      # optimized build
-charmi fmt            # format
+charmi run              # build and run
+charmi test             # run the `test` blocks, each in its own process, with a leak check
+charmi check            # errors only, no code generation: the fastest feedback
+charmi build --release  # optimized, into target/release/
+charmi fmt              # the one style
+charmi explain L0001    # what a diagnostic means, with an example and the fix
 ```
 
-Next steps: [Getting started](docs/getting-started.md) · [By example](docs/by-example/README.md) ·
-[Spec](docs/spec/index.md) · [Standard library](docs/std/index.md) · [Idioms](docs/idioms.md)
+### Editors
+
+```sh
+make install-vscode     # builds and installs the VS Code extension (needs Bun and `code`)
+```
+
+The extension gives you highlighting, diagnostics as you type, hover with types, go to definition, rename,
+completion, format on save and quick fixes. Any other LSP editor can run `charmi lsp` over stdio
+([docs/lsp.md](docs/lsp.md)).
+
+---
+
+## Documentation
+
+| | |
+| --- | --- |
+| [Getting started](docs/getting-started.md) | install, a first project, tests, dependencies, profiles, workspaces, a Rust mapping |
+| [Charmi by Example](docs/by-example/README.md) | one runnable program per feature |
+| [Effective Charmi](docs/idioms.md) · [Style](docs/style.md) | what idiomatic code looks like, and the lints that check it |
+| [Language specification](docs/spec/index.md) | the source of truth for the language |
+| [Standard library guide](docs/std/index.md) | `std`, module by module; the first-party packages are in [pkg/](pkg/) |
+| [Tooling](docs/tooling.md) · [Debugging](docs/debugging.md) · [Language server](docs/lsp.md) | lints and fixes, `charmi code`, packaging, lldb and gdb |
+| [For coding agents](docs/llms.md) | a compact, compiled reference for writing and debugging Charmi; it is also the `charmi` skill in [.agents/skills](.agents/skills/README.md) |
+| [Design notes](docs/design/README.md) · [Compiler internals](docs/internals/index.md) · [Bootstrap](docs/bootstrap.md) | why things are the way they are, and how the compiler works |
+
+The full map is [docs/README.md](docs/README.md).
 
 ---
 
 ## Hacking on Charmi
 
-Use `./x` for day-to-day compiler and stdlib development (automatically configures `PATH` and enters the `charmi.slice`
-8 GB memory cap on Linux):
+`./x` is the developer command line (`./x help`); on Linux it runs every build inside a memory-capped systemd
+scope.
 
 ```sh
-./x check                        # ~8s type-check of charmc/src/main.charmi
-./x dev                          # ~90s -O0 build into build/dev/charmc (lld + charmc-slot)
-./x test tests.unit.test_std     # run targeted unit or corpus tests (-k SUBSTR)
-./x fmt --check                  # check canonical Charmi formatting
-./x preflight                    # ~10s check: tracked scratch/*, fmt --check, $STAGE1 compatibility
-./ci.sh --quick                  # quick tier before pushing a compiler change
-make check                       # quick tier, about a minute
-make test                        # full tier, about 14 min
+./x check                        # type-check the compiler (~10 s, no link)
+./x dev                          # an -O0 build of the compiler into build/dev/charmc (~90 s)
+./x test tests.unit.test_std     # targeted tests: unit modules, std modules, corpus names (-k SUBSTR)
+./x fmt --check                  # formatting
+./x preflight                    # the fast checks to run before every push
+./ci.sh --quick                  # the quick test tier, before pushing a compiler change
+make test                        # the full tier
 ```
 
-Read [CLAUDE.md](CLAUDE.md) for the test tiers and the branch workflow, and
-[docs/bootstrap.md](docs/bootstrap.md) for how self-hosting and seeds work.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the workflow and the project's rules; [AGENTS.md](AGENTS.md) is the same
+ground for coding agents, with task-specific skills in [.agents/skills](.agents/skills/README.md).
+
+## License
+
+Apache-2.0 with LLVM exceptions ([LICENSE](LICENSE), [NOTICE](NOTICE)). The vendored dependencies keep their own
+permissive licenses ([third_party/licenses](third_party/licenses)).

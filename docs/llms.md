@@ -395,8 +395,9 @@ import std.fs.File        import std.str as text        import mylib.util.*
   `error: MESSAGE` and exits with status 1.
 - `?` on a `?T` returns `None` from a function that returns an option.  In an `E!T` function write
   `opt.ok_or(.Missing)?` or `opt ?? return Err(.Missing)`, or mark one variant `@from(None)`.
-- `??` takes an option only: `opt ?? default`, `opt ?? return`, `opt ?? continue`.  For a result use `?`, `match`,
-  or `r.ok() ?? default` (which drops the error on purpose).
+- `??` takes an option only: `opt ?? default`, `opt ?? continue`, `opt ?? return RESULT` (a bare `return` only in a
+  `void` function; `return Ok()` in an `E!void` one).  For a result use `?`, `match`, or `r.ok() ?? default` (which
+  drops the error on purpose).
 - `Err(.Variant)`, `.Variant(x)`: the enum's name is inferred where the type is known.  In a `!T` function,
   `Err(error.Name)` adds a variant to the inferred set.
 - `{}` prints an error by its variant's `///` doc, or by its `format` method; `{:?}` prints `Enum.Variant`.
@@ -443,9 +444,9 @@ import std.fs.File        import std.str as text        import mylib.util.*
 
 ## 8. Standard library quick reference
 
-- **Prelude** (no import): `List`, `Map`, `Set`, `String`, `Str`, `Allocator`, `AllocError`, `IoError`, and
-  `testing` in a file with a `test` block.  Everything else is `import std.MODULE` or `import std.MODULE.Item`; the
-  error for a missing import names it.
+- **Prelude** (no import): `List`, `Map`, `Set`, `String`, `Str`, `Allocator`, `AllocError`, `IoError`, and the
+  name `testing` in a file with a `test` block (`expect` and `fuzz` blocks still need `import std.testing`).
+  Everything else is `import std.MODULE` or `import std.MODULE.Item`; the error for a missing import names it.
 - **`Env`** (`env: &Env`): `stdout()`, `stderr()`, `stdin()`, `allocator()`, `fs()`, `net()`, `clock()`, `args()`
   (the program's name first), `vars()`, `random()`, `spawner()`, `signals()`; `env.println(..)` and
   `env.eprintln(..)` are best effort and return `void`.  Keep `Env` in `main` and pass capabilities down: an
@@ -670,7 +671,8 @@ come from other languages:
 
 The full list with reasons is [idioms.md](idioms.md); the lints enforce many of them.
 
-- `pub fn main(env: &Env) !void`; an `E!void` body that ends in a statement returns `Ok()` by itself.
+- `pub fn main(env: &Env) !void`; an `E!void` body that ends in a statement returns `Ok()` by itself (a final
+  expression with a value is the result: end with `Ok()`, or discard it with `_ = f()`).
 - One error enum per API boundary, with `@from` variants, so call sites are just `?`.  `?T` for "not there", `E!T`
   for "went wrong".  Never drop an error silently.
 - `opt ?? default`, `opt ?? return`, `let P = e else { .. }`, `if e is P { .. }` instead of two-arm matches.
