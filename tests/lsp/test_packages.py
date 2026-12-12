@@ -672,7 +672,7 @@ class DependencyPackageTest(unittest.TestCase):
         diags = self.c.open(uri, text)
         self.assertEqual(diags, [])  # `import helper` resolves in the dependency's own view
         # A dependency module that imports a module of the root package is an error.
-        self.c.change(uri, 2, [{"text": text.replace("import helper\n", "import helper\nimport main\n")}])
+        self.c.change(uri, 2, [{"text": text.replace("import helper\n", "import helper\n// fmt-allow: unused-import\nimport main\n")}])
         diags = self.c.diagnostics_for(uri, 2)
         self.assertEqual([d["code"] for d in diags], ["N0201"])
 
