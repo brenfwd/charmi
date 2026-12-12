@@ -25,6 +25,12 @@ check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed import
 - Sizes: a record that exists once per token, node, type or instruction states its size in bytes in its doc
   comment, and a test asserts it.
 
+## After the flip (changes of behaviour that wait until the old compiler is gone, because the corpus must pass
+on both until then)
+
+- Report `;`, `&&` and `||` with the foreign-syntax code and a help that names the Charmi form, instead of the
+  unexpected-token code.
+
 ## Acceptance for the package as a whole (milestone 8)
 
 The full CI passes with the new compiler alone; stage 2 equals stage 3 with either back end building the other;

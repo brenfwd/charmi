@@ -372,7 +372,7 @@ Semantic token legend types: namespace, type, struct, enum, parameter, variable,
 
 
 ## 5. Project model
-Sources: S7.6 = docs/spec/07-unsafe-ffi-modules-standard-library.md 7.6; S8.7 = docs/spec/08-...md 8.7 (build cache); S8.6 = same, 8.6; T = docs/tooling.md; GS = docs/getting-started.md; APK = docs/design/app-packager.md; HB = `charmi help build`; HP = `charmi help package`. "(obs)" = observed by running build/bin/charmi.
+Sources: S7.6 = docs/spec/07-unsafe-ffi-modules-standard-library.md 7.6; S8.7 = docs/spec/08-compiler-architecture-and-llvm-lowering.md 8.7 (build cache); S8.6 = same, 8.6; T = docs/tooling.md; GS = docs/getting-started.md; APK = docs/design/app-packager.md; HB = `charmi help build`; HP = `charmi help package`. "(obs)" = observed by running build/bin/charmi.
 General: a table of unknown name is ignored with a note; known name with non-table value is K0001 (S7.6 Manifest). Dependency manifests' `[audit] [profile.*] [targets.*] [cache] [workspace]` are not read. Edition: `"2026"` only.
 ### 5.1 charmi.toml tables and keys
 | Table.key | Type / default | Meaning | Source |
