@@ -40,12 +40,15 @@ pub fn open(alloc: Allocator, path: []u8) !sqlite.Conn {
 - **Re-runs are free.**  Up to date, `run` writes nothing.
 
 `run` returns a `migrate.Report`: `from` and `to` (the versions before and after), `objects_changed` (the views and
-triggers were re-created differently), `marked` (the database was given the plan's `application_id`, below) and
-`changed()` (any of them); `{}` prints it as a sentence.  It fails with a `migrate.MigrateError` (`{}` prints a
-sentence for the operator): `TooNew`, `Step` (the version, the step's name and the database's error), `ForeignKey`
-(the table), `InTransaction` (`run` was called inside one), `Drift` (`check_upgrades`), `Foreign` (another
-program's database), `Db`.  Each payload has the same `{}` sentence, so an error set a function infers from
-`MigrateError` and other errors (`!Report` with an allocation in it) prints exactly as `MigrateError` does.
+triggers were re-created differently), `marked` (the database was given the plan's `application_id`, below),
+`changed_steps` (how many shipped steps differ from what was applied, below) and `changed()` (the first three); `{}`
+prints it as a sentence.  It fails with a `migrate.MigrateError` (`{}` prints a sentence for the operator): `TooNew`,
+`Step` (the version, the step's name and the database's error), `ForeignKey` (the table), `InTransaction` (`run` was
+called inside one), `Drift` (`check_upgrades`), `Foreign` (another program's database), `Backup` (the backup failed),
+`ChangedStep` (a shipped step was edited), `RebuildForeignKeys` (a step switched foreign keys on inside a rebuild),
+`TooLarge` (`preview` of a database over `Plan.preview_max_bytes`, 256 MiB by default) and `Db`.  Each payload has the
+same `{}` sentence, so an error set a function infers from `MigrateError` and other errors (`!Report` with an
+allocation in it) prints exactly as `MigrateError` does.
 
 ### Marking the database as the program's
 
@@ -56,7 +59,7 @@ database header; `file` and other tools read it), inside `run`'s transaction:
 pub const SCHEMA = migrate.Plan {
     steps: &[Step.sql("tables", orm.tables_sql(db.Schema))],
     objects: orm.views_sql(db.Schema),
-    application_id: 0x46524447,   // "FRDG"
+    application_id: 0x41505031,   // "APP1"
 }
 ```
 
@@ -80,8 +83,8 @@ pub const SCHEMA = migrate.Plan {
 ```
 
 - The copy is SQLite's online backup (a consistent snapshot, also while others write), written as `.partial`
-  and renamed, so a backup file is always whole.  `fridge.db` upgraded from version 7 makes
-  `backups/fridge.db-20261125T101500Z-v7.db`, which opens as a version-7 database.
+  and renamed, so a backup file is always whole.  `app.db` upgraded from version 7 makes
+  `backups/app.db-20261125T101500Z-v7.db`, which opens as a version-7 database.
 - The path is relative to the database file's directory (absolute paths are used as they are): the state
   directory under systemd, the unpacked directory of a tarball, the working directory of a dev run.
 - Nothing is written, and no directory made, when no step applies: up to date, only `objects` changed, a new
@@ -112,7 +115,7 @@ compile error at the field; so is an `add_field` of a field `ALTER TABLE` cannot
 the table; not `?T` and no `@orm.default`: the rows already there would have no value), and `add_field` with a
 name the struct does not have is one at the call:
 
-```
+```text
 error[C0005]: a column is an integer, `bool`, `f64`, `[]u8`, `String` or `List(u8)` (a blob), or `?` of one, not `[]i32`
   --> src/schema.charmi:12:5
    |
@@ -163,7 +166,7 @@ if opts.print_migrations {
 }
 ```
 
-```
+```text
 -- step 3: add column
 ALTER TABLE "items" ADD COLUMN receipt_id INTEGER REFERENCES receipts (id) ON DELETE SET NULL;
 CREATE VIEW item_view AS ...
@@ -176,7 +179,8 @@ PRAGMA user_version = 3;
 with steps 1 to `v` (and the `seeds` of those versions), migrates it, and checks that it has the schema a fresh
 database has (columns in any order, as `ADD COLUMN` appends them; foreign keys; indexes; views; triggers; `CHECK`
 constraints and column defaults, compared without whitespace, keyword case or redundant outer parentheses), that
-each invariant query is true (from every version, the empty one too), that `PRAGMA integrity_check` passes, and that a second `run` changes nothing:
+each invariant query is true (from every version, the empty one too), that `PRAGMA integrity_check` passes, and that a
+second `run` changes nothing:
 
 ```charmi
 import std.db.migrate
@@ -200,31 +204,14 @@ A failure names the version and the first difference:
 update NO ACTION on delete SET NULL`.  `migrate.compare_schemas(&mut a, &mut b)` compares two databases the same
 way (a copy of production with a fresh one).
 
-## Before and after: fridgie
+## Adopting migrations in a program that has databases
 
-Fridgie re-ran its whole `schema.sql` (every statement `IF NOT EXISTS`, every view and trigger dropped and
-re-created) at each start, and probed for the one column it had added since its first release:
-
-```charmi
-// sql.charmi
-// Databases made before receipts existed get the column the schema now declares (SQLite has no
-// ADD COLUMN IF NOT EXISTS).  Run before SCHEMA, whose views read the column: 1 when it is missing.
-pub const NEEDS_RECEIPT_COLUMN =
-    \\SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'items')
-    \\   AND NOT EXISTS (SELECT 1 FROM pragma_table_info('items') WHERE name = 'receipt_id')
-pub const ADD_RECEIPT_COLUMN = "ALTER TABLE items ADD COLUMN receipt_id INTEGER REFERENCES receipts (id) ON DELETE SET NULL"
-
-// main.charmi
-if conn.scalar(i64, sql.NEEDS_RECEIPT_COLUMN, &[])? == 1 { conn.exec(sql.ADD_RECEIPT_COLUMN)? }
-conn.exec(sql.SCHEMA)?
-```
-
-Every later column would add a probe; a stricter `CHECK` had no path at all; nothing stopped an old binary from
-running on a newer database.  With `std.db.migrate`, schema.sql splits into the first release's tables, the
-receipts table and the views and triggers, and the probe becomes a step:
+A program that re-ran its whole `schema.sql` at each start (every statement `IF NOT EXISTS`, every view and trigger
+dropped and re-created) and probed for each column added since the first release needs a probe per column, has no path
+for a stricter `CHECK`, and cannot stop an old binary running on a newer database.  With `std.db.migrate`, schema.sql
+splits into the first release's tables, the later tables and the views and triggers, and each probe becomes a step:
 
 ```charmi
-// sql.charmi
 pub const SCHEMA = migrate.Plan {
     steps: &[
         Step.sql("tables", @embed_file("schema/tables.sql")),
@@ -234,70 +221,60 @@ pub const SCHEMA = migrate.Plan {
     objects: @embed_file("schema/views_and_triggers.sql"),
 }
 
-// main.charmi
-conn.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON")?
-env.println("fridgie: database {}", &sql.SCHEMA.run(&mut conn)?)
+pub fn open(env: &Env, path: []u8) !sqlite.Conn {
+    var conn = sqlite.Conn.open(env.allocator(), path)?
+    errdefer conn.close()
+    conn.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON")?
+    env.stdout().println("database {}", &SCHEMA.run(&mut conn)?)?
+    Ok(conn)
+}
 ```
 
-Fridgie's existing databases have `user_version` 0 and some or all of the tables: step 1 and 2 are
-`IF NOT EXISTS`, and `add_column` skips a column that is there, so both releases' databases are adopted as they are
-(tests/sqlite/src/db_migrate.charmi checks both, and every version against today's schema.sql).
+The existing databases have `user_version` 0 and some or all of the tables: step 1 and 2 are `IF NOT EXISTS`, and
+`add_column` skips a column that is there, so databases of both releases are adopted as they are.  A test that runs
+`check_upgrades_with` (above) covers every version against today's schema.sql.
 
 ### With std.db.orm
 
-When the program's tables are ORM structs, the plan takes their DDL from the schema instead of a copy of it.
-Fridgie wrote the loops itself, and set its mark after `run`:
+When the program's tables are ORM structs, the plan takes their DDL from the schema instead of a copy of it
+(`orm.tables_sql`, `orm.table_ddl`, `orm.views_sql`), and the program's mark is set in the migration's transaction.
+Applied steps are fingerprinted in `_charmi_migrations` (existing databases without fingerprints are backfilled
+silently): in production `PLAN.run(conn)` warns via `Report.changed_steps` (and `preview` logs a warning) and continues,
+while `PLAN.verify(conn)` (also called by `check_upgrades`) fails with `MigrateError.ChangedStep` if an applied step was
+edited.  Keep shipped steps immutable: freeze their DDL by passing a versioned struct such as `SchemaV1`, rather than a
+live schema struct that later steps will modify:
 
 ```charmi
-// db.charmi
-pub const TABLES: []u8 = tables_sql()
-fn tables_sql() []u8 {
-    comptime {
-        var out: []u8 = ""
-        for t in 0..Db.SCHEMA.tables.len {
-            if not Db.SCHEMA.tables[t].view { out = text.concat(out, text.concat(orm.table_sql(Schema, Db.SCHEMA, t), "\n")) }
-        }
-        out
-    }
-}
-pub fn table_ddl(comptime name: []u8) []u8 { /* the same loop, by name */ }
-pub const VIEWS: []u8 = views_sql()   // the same loop again, for the views
+const ItemV1 = struct { @orm.primary_key pub id: i64, pub name: []u8, pub price: f64 }
+const ItemV2 = struct { @orm.primary_key pub id: i64, pub name: []u8, pub price_cents: i64 }
+const SchemaV1 = struct { pub items: ItemV1 }
+const SchemaV2 = struct { pub items: ItemV2 }
 
-// schema.charmi
-pub const PLAN = migrate.Plan { steps: &[Step.sql("tables", db.TABLES)], objects: text.concat(db.VIEWS, TRIGGERS) }
-pub fn bring_up_to_date(conn: &mut sqlite.Conn) migrate.MigrateError!migrate.Report {
-    if foreign(conn)? { return Err(migrate.MigrateError.Db(sdb.Error.Mismatch)) }
-    let ours = conn.scalar(i64, "PRAGMA application_id", &[])? == APP_ID
-    let done = PLAN.run(conn)?
-    if not ours { conn.exec("PRAGMA application_id = 1179796551")? }   // a crash here: refused forever
-    Ok(done)
-}
-```
+const TRIGGERS = "CREATE TRIGGER items_touch AFTER UPDATE ON items BEGIN SELECT 1; END;"
 
-After, the loops and the mark are the library's, and the mark is set in the migration's transaction.  Applied steps
-are fingerprinted in `_charmi_migrations` (existing databases without fingerprints are backfilled silently): in
-production `PLAN.run(conn)` warns via `Report.changed_steps` (and `preview` logs a warning) and continues, while
-`PLAN.verify(conn)` (also called by `check_upgrades`) fails with `MigrateError.ChangedStep` if an applied step was
-edited.  Keep shipped steps immutable (freeze their DDL or pass a versioned struct such as `SchemaV1`, rather than
-a live `db.Schema` struct that later steps will modify):
-
-```charmi
-// schema.charmi
+/// Every version of the schema, oldest first: shipped steps never change.
 pub const PLAN = migrate.Plan {
     steps: &[
-        Step.sql("tables", orm.tables_sql(db.SchemaV1)),
-        // later: Step.rebuild("items", orm.table_ddl(db.SchemaV2, "items")),
-        // or:    Step.rebuild_with("items", orm.table_ddl(db.SchemaV2, "items"), "id, name, price_cents", "SELECT id, name, round(price * 100) FROM items_old"),
+        Step.sql("tables", orm.tables_sql(SchemaV1)),
+        Step.rebuild_with(
+            "items",
+            orm.table_ddl(SchemaV2, "items"),
+            "id, name, price_cents",
+            "SELECT id, name, round(price * 100) FROM items_old",
+        ),
     ],
-    objects: text.concat(orm.views_sql(db.Schema), TRIGGERS),
-    application_id: 0x46524447,   // "FRDG"
+    objects: text.concat(orm.views_sql(SchemaV2), TRIGGERS),
+    application_id: 0x41505031,   // "APP1"
 }
-// main.charmi: `PLAN.run(conn)` refuses a foreign database itself (`MigrateError.Foreign`)
+
+test "every old database migrates to today's schema" {
+    PLAN.check_upgrades(heap.page())?
+}
 ```
 
 A struct-derived step and the ORM produce the same DDL, and an ORM table compares equal to the same table written
-by hand (`migrate.compare_schemas`; `NOT NULL` on an `INTEGER PRIMARY KEY` is not a difference, since databases
-an earlier std.db.orm made have it).  Decisions: std-db-migrate, orm-friction.
+by hand (`migrate.compare_schemas`; `NOT NULL` on an `INTEGER PRIMARY KEY` is not a difference: the rowid is never NULL,
+and hand-written DDL leaves it out).
 
 ### Migrate, then open the typed database
 
