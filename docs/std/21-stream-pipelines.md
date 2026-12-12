@@ -32,19 +32,35 @@ loop {
 }
 ```
 
-Every `pipe` example below elides the `main`; in a program it is this once (an `&Env` and a `dyn io.Writer` over its
-stdout), and text is written with `fmt(..).write_to(w)?` (`import std.str.fmt`):
+Every `pipe` example below elides the imports, the declarations above and the `main`.  A whole program is this
+(an `&Env` and a `dyn io.Writer` over its stdout; text is written with `fmt(..).write_to(w)?`):
 
 ```charmi
+import std.heap
+import std.io
+import std.pipe
+import std.str.fmt
+import std.wire.Framing
+import std.wire.Protocol
+import std.wire.VarKind
+
+const MC = Protocol { endian: .Big, varint: VarKind.LEB_LENIENT, bools: .Strict, prefix: .Varint, max_len: 32767 }
+const FRAME = Framing { prefix: .Varint, max_bytes: Some(3), min: 1, max: 2097151 }
+
+const Io = pipe.Stack(struct {
+    pub framing: pipe.Framed(MC, FRAME),  // the framer: std.wire's Framing
+})
+
 pub fn main(env: &Env) !void {
     var stdout = env.stdout()
-    run(dyn io.Writer(&mut stdout))              // run(w) holds the stacks; `?` inside it, the error comes back here
+    run(dyn io.Writer(&mut stdout))  // `run` holds the stacks; an error inside it comes back here
 }
+
 fn run(w: dyn io.Writer) !void {
     var link = Io.init(heap.page())
     defer link.deinit()
     link.write_frame("hi")?
-    fmt("{} bytes out\n", link.output().len).write_to(w)?
+    fmt("{} bytes out\n", link.output().len).write_to(w)?  // 3 bytes out: a one-byte length and "hi"
 }
 ```
 

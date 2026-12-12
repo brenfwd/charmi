@@ -337,7 +337,7 @@ else
 fi
 if [ -n "$smoke" ]; then
     echo "ci.sh: SMOKE TIER (--smoke): the quick tier, fmt --check, charmc's goldens, vscode and GATE_TESTS" \
-        "(D-1480); run the full tier before landing a change it can affect"
+        "; run the full tier before landing a change it can affect"
     CHARMI_QUICK=1
     export CHARMI_QUICK
 elif [ -n "$quick" ]; then
@@ -805,7 +805,7 @@ if [ -n "$charmc_stages" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.s
     # the later of them ends after the corpus stage.
     over=$(($(cat "$logs/charmc.secs") - $(cat "$logs/corpus.secs")))
     if [ "$over" -gt 0 ]; then
-        echo "ci.sh: WARN: the charmc stages ended ${over} s after the corpus stage (budget D-487)"
+        echo "ci.sh: WARN: the charmc stages ended ${over} s after the corpus stage (over budget)"
     fi
 fi
 if [ -n "$quick" ] && [ -z "$smoke" ]; then

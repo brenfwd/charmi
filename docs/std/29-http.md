@@ -8,6 +8,8 @@ self-signed device is trusted by a pin; a fetch reaches public addresses only, r
 `Fetch.redirects`, `Fetch.pin`).
 
 ```charmi
+import std.http
+
 fn hello(req: &http.Request, res: &mut http.Response) !void {
     res.text("hello\n")
 }
@@ -79,6 +81,10 @@ statement takes the connection's lock while it runs (a transaction holds it from
 so concurrent requests take turns on one SQLite connection:
 
 ```charmi
+import std.db.orm
+import std.db.sqlite
+import std.http
+
 const Todo = struct { pub id: i64, pub title: String }
 const Db = orm.Database(struct { pub todos: Todo }, sqlite.Driver)
 const App = struct { db: Db }

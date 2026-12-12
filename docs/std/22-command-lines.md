@@ -21,7 +21,7 @@ const Config = struct {
 pub fn main(env: &Env) !void {
     let cfg = cli.parse(Config, env).into_plain()   // `--help` prints the help and exits 0; an error exits 2
     if cfg.root.len == 0 { cli.fail(Config, env, "`--root` is empty") }
-    ..
+    env.stdout().println("serving {} on port {}", cfg.root, cfg.port)?
 }
 ```
 
@@ -183,6 +183,9 @@ a flag, an environment variable and a key of a config file; the program never as
 (examples/cli_app).
 
 ```charmi
+import std.cli
+import std.time.Duration
+
 const Tls = struct {
     /// PEM certificate chain.
     pub cert: ?cli.Path,
@@ -204,8 +207,8 @@ pub fn main(env: &Env) !void {
     let app = cli.parse(Doorbell, env)                    // errors at the file's line or the variable
     defer app.deinit()
     let s = app.get()                                      // &Doorbell
-    if s.token is Some(t) { use_token(t.expose()) }
-    ..
+    if s.token is Some(t) { env.println("token: {} bytes", t.expose().len) }
+    env.println("listening on {}", s.listen)
 }
 ```
 
@@ -346,6 +349,9 @@ For long-running services, replace `cli.parse` with `cli.watch` (or `cli.watch_v
 thread-safe `cli.Live(T)` handle backed by `std.fs` file watching:
 
 ```charmi
+import std.cli
+import std.http
+
 @cli.app("My service")
 const Config = struct {
     @cli.arg("Port", default = "8080") pub port: u16,
@@ -360,6 +366,12 @@ const App = linear struct {
         cfg.deinit()
     }
 }
+
+fn index(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    res.text("ok\n")
+}
+
+const ROUTES = (http.get("/", index),)
 
 pub fn main(env: &Env) !void {
     let app = App { cfg: cli.watch(Config, env, env.allocator()) }
