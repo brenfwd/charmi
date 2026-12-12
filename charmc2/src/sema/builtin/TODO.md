@@ -41,3 +41,8 @@ name against a string.
 - The completeness test above.
 - A fixture per builtin and per built-in method: typing, the diagnostics for wrong arity or argument kinds.
 - Every row has a one-line doc; `charmi doc` for the compiler's own package lists them.
+- `std.target`'s enums are the standard library's (they name systems the compiler does not build for, such as
+  Windows); the table maps `targets.Platform` to them by variant name and the completeness test covers it.
+- The intrinsic table is checked one to one against section 10.1 of the specification: every name std declares
+  with `@intrinsic` has a row, with the signature check, the compile-time rule and the edge behaviour written
+  there.

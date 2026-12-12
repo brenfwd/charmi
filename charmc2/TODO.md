@@ -43,6 +43,11 @@ that reports it; if a corpus case turns out to pin the old behaviour, move the i
 - A `select` evaluated at compile time is reported at the `select` keyword, not inside the standard library.
 - An unknown key in any table of `charmi.toml`, `[package.dist.hooks]` included, is a diagnostic.
 - A `closed()` arm alone in a `select` is accepted (the table's summary is corrected to match).
+- An atomic ordering that is not valid for the operation is a compile error at the call, not a back-end failure.
+- Reading a `mem.uninit` value at compile time is the uninitialized-read diagnostic, not 0.
+- `gen_write` and `gen_read` outside a generator, and `c_layout` of a type that does not fit the target, are
+  compile errors (today: nothing, a run-time stop, and zeros).
+- `charmi help build` says the leak check applies to every form of `main` that takes the environment.
 
 ## After the flip (changes of behaviour that wait until the old compiler is gone, because the corpus must pass
 on both until then)
