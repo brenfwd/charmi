@@ -35,20 +35,20 @@ Numbers 32, 34, 40 and 53 and up are not used.
 | --- | --- |
 | `01_hello.charmi` | hello world: `main` takes the `Env` capability and prints a checked format string |
 | `02_structs_methods.charmi` | structs, associated functions, `Self` / `&Self` / `&mut Self`, auto-borrow |
-| `03_linear_handle.charmi` | a linear resource the compiler forces every path to close; C `printf` for its log |
+| `03_linear_handle.charmi` | a linear resource the compiler forces every path to close; one `defer` closes it on every exit |
 | `04_tickets.charmi` | linear tokens consumed exactly once, in branches and loops |
-| `05_shapes.charmi` | enums with payloads, exhaustive `match`, `enumerate()` |
+| `05_shapes.charmi` | enums with payloads, exhaustive `match`, nested struct patterns, `enumerate()` |
 | `06_no_panic_math.charmi` | range-proven divisions and indexes, `Range` types, `checked_*`, `+%`, `saturating_*` |
 | `07_arrays_slices.charmi` | arrays, slices, `[x] ** N`, `for` over ranges, slices and `&mut` arrays |
-| `08_defer.charmi` | `defer` on normal exit, loop iterations and early `return`; C `printf` for its log |
-| `09_calculator.charmi` | byte literals, a checked-arithmetic evaluator, `?` chains |
+| `08_defer.charmi` | `defer` on normal exit, loop iterations and early `return` |
+| `09_calculator.charmi` | byte-range `match` patterns, a checked-arithmetic evaluator, `?` on options |
 | `10_errors_linear.charmi` | error paths hand linear values back inside the error |
 | `11_raw_pointers.charmi` | `malloc` / `free` through FFI, `?*mut u8` unwrapped with `??`, pointer writes in `unsafe` |
 | `12_closures.charmi` | `fn` values, closures with explicit captures, a linear closure called once, `map` / `map_err` |
-| `13_views.charmi` | view types: a word iterator over a text, a struct of two slices, `opt ?? alt` |
+| `13_views.charmi` | view types: a word iterator used by `for`, a struct of two slices, `opt ?? alt` |
 | `14_error_sets.charmi` | inferred error sets (`!T`) over three layers, matched exhaustively by name |
 | `15_recursion.charmi` | `@recursive(max_depth = N)`: deeper input returns `error.StackExhausted` |
-| `16_pipelines.charmi` | `lhs \|> rhs` with `_`, `?` in a stage, a linear report threaded through the stages |
+| `16_pipelines.charmi` | `lhs \|> rhs` with `_`, `?` in a stage, `std.str.trim`, a linear report threaded through the stages |
 | `17_comptime.charmi` | a CRC-32 table computed at compile time, comptime-only functions, `comptime` parameters |
 | `18_generics.charmi` | `comptime T: type` generics, a type constructor `Pair(A, B)`, a fixed-capacity `Stack(T, N)` |
 | `19_reflection.charmi` | `T.fields`, `T.variants`, `T.kind_of`, `T.has`, `comptime for` / `if`, `@compile_error` |
