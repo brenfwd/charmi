@@ -179,10 +179,11 @@ class FixCommandTest(unittest.TestCase):
     def test_usage(self):
         r = run("code", "fix")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("usage: charmi code fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']...", r.stderr)
+        self.assertIn("no charmi.toml here or above: name the FILE or DIR to fix", r.stderr)
         r = run("code", "fix", "--frobnicate", self.path)
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown option `--frobnicate`", r.stderr)
+        self.assertIn("usage: charmi code fix [FILE|DIR...] [--rule FILE|-]... [-e 'PATTERN => REPLACEMENT']...", r.stderr)
 
     def test_imports_adds_each_missing_import_with_one_answer(self):
         """`--imports`: only the added imports (N0001's one answer), not the other fixes; prelude names need none."""
