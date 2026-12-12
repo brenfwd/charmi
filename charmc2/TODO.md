@@ -3,25 +3,11 @@
 Read `PLAN.md` first.  This file is the contract for the package itself; it is deleted when the scaffolding below
 exists and the last directory contract is gone.
 
-## Scaffolding (milestone 0, before any directory)
+## Scaffolding (milestone 0)
 
-- `charmc2/charmi.toml`: a package named `charmc-next` with one binary, built by the installed compiler.  Lints
-  at the levels `charmc/charmi.toml` uses, plus `unused-import = "forbid"`.  No dependency on the `charmc` package.
-- `charmc2/src/main.charmi`: calls `cli.main`; nothing else.
-- Commands (through `./x`, so the memory cap applies): `./x next check`, `./x next build` (binary at
-  `build/next/charmc`), `./x next test [DIR...]` (the `test` blocks of the named source directories, default all),
-  `./x next corpus [-k PATTERN]` (the corpus runner with `--compiler build/next/charmc`; it prints pass, fail and
-  not-yet-supported counts and stores them under `build/next/` so a later run can show what changed).
-- `charmc2/tests/layers`: a fast test (no compiler) that reads the import lines of every file under
-  `charmc2/src/` and fails when a directory imports from a higher layer of the table in `PLAN.md` section 4, from
-  `charmc`, or from a directory that table does not list.
-- `charmc2/tests/clean`: a test that fails when a file under `charmc2/` names a path under `charmc/src/` or
-  `docs/internals/`.
-- A CI stage `next` that runs `./x next check`, `./x next test` and the two tests above; it joins the quick tier.
-- `charmc2/explain/`: the texts `charmi explain CODE` prints, one file per code, copied once from
-  `charmc/explain/` (they are user documentation); from then on this copy is the one that is edited.
-- `charmc2/data/codes.tsv`: the diagnostic codes (code, name, family, default severity), written once from the
-  installed compiler's table; `diag/` generates its code table from it.
+Done.  Commands: `./x next check | build | test [DIR...] | corpus [-k PATTERN] | lint`; the CI stage `next` runs
+check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed imports; `charmc2/data/codes.tsv` and
+`charmc2/explain/` hold the diagnostic codes and their texts.
 
 ## Conventions every directory follows
 

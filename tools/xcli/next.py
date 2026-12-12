@@ -1,0 +1,192 @@
+"""./x next: the new compiler's package (charmc2/): check, build, test, corpus and its own lint.
+
+The package is built by the installed compiler (`$CHARMC`, build/dev/charmc or the cached HEAD one: the same lookup
+as `./x check`).  Its binary is build/next/charmc.  `corpus` runs tests/run_tests.py with that binary and counts a
+case as not yet supported when the compiler says so (`charmc: not implemented: WHAT`, exit status 70: charmc2/PLAN.md
+section 1) or does not exist, as a failure for any other wrong result.  Results are kept in build/next/corpus.json so
+the next run can name the cases that started or stopped passing."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+from xcli.build import find_fast_charmc
+from xcli.common import ROOT
+
+PACKAGE = os.path.join(ROOT, "charmc2")
+SOURCES = os.path.join(PACKAGE, "src")
+OUT_DIR = os.path.join(ROOT, "build", "next")
+BINARY = os.path.join(OUT_DIR, "charmc")
+RESULTS = os.path.join(OUT_DIR, "corpus.json")
+CHECKS = ("layers.py", "clean.py")
+USAGE = "usage: ./x next check | build | test [DIR...] | corpus [-k PATTERN]... [-j N] | lint"
+
+TEST_BLOCK = re.compile(r'^\s*test\s+"', re.MULTILINE)
+CASE_LINE = re.compile(r"^(PASS|FAIL|TEST BUG|SKIP)\s+(\S.*)$")
+UNSUPPORTED = re.compile(r"^\s*charmc: not implemented:", re.MULTILINE)
+STATUS_70 = re.compile(r"(?:exit|status)[^\n]*\b70\b")
+
+PASS, FAIL, NOT_YET = "pass", "fail", "not yet supported"
+
+
+def run(argv: list[str], cwd: str = ROOT, env: dict[str, str] | None = None) -> int:
+    return subprocess.run(argv, cwd=cwd, env=env, check=False).returncode
+
+
+def cmd_check(argv: list[str]) -> int:
+    return run([find_fast_charmc(), "check", *argv], cwd=PACKAGE)
+
+
+def cmd_build(argv: list[str]) -> int:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    return run([find_fast_charmc(), "build", "--bin", "charmc", "-o", BINARY, *argv], cwd=PACKAGE)
+
+
+def source_dir(arg: str) -> str:
+    """The directory a `test` argument names: `base`, `src/base` or `charmc2/src/base`."""
+    for base in (SOURCES, PACKAGE, ROOT):
+        path = os.path.join(base, arg)
+        if os.path.isdir(path):
+            return path
+    sys.exit(f"x next: no source directory {arg!r} (try one under charmc2/src)")
+
+
+def test_files(directory: str) -> list[str]:
+    """The modules below `directory` that hold `test` blocks (fixture directories hold inputs, not tests)."""
+    found = []
+    for folder, dirs, names in os.walk(directory):
+        dirs[:] = sorted(d for d in dirs if d != "fixtures")
+        for name in sorted(names):
+            path = os.path.join(folder, name)
+            if name.endswith(".charmi") and TEST_BLOCK.search(read_text(path)):
+                found.append(path)
+    return found
+
+
+def read_text(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def cmd_test(argv: list[str]) -> int:
+    charmc = find_fast_charmc()
+    if not argv:
+        return run([charmc, "test"], cwd=PACKAGE)
+    files = [f for d in argv for f in test_files(source_dir(d))]
+    if not files:
+        print("0 tests (no `test` block in " + ", ".join(argv) + ")")
+        return 0
+    return run([charmc, "test", *files], cwd=PACKAGE)
+
+
+def cmd_lint(argv: list[str]) -> int:
+    """The two tests that need no compiler: layering and clean room."""
+    return max(run([sys.executable, os.path.join(PACKAGE, "tests", name), *argv]) for name in CHECKS)
+
+
+def parse_corpus_args(argv: list[str]) -> tuple[list[str], list[str]]:
+    """(the runner's `-k` and `-j` words, the rest): only those two options are forwarded."""
+    forwarded: list[str] = []
+    rest = list(argv)
+    while rest and rest[0] in ("-k", "-j"):
+        if len(rest) < 2:
+            sys.exit(f"x next corpus: {rest[0]} needs a value")
+        forwarded += rest[:2]
+        rest = rest[2:]
+    return forwarded, rest
+
+
+def runner_command(extra: list[str]) -> list[str]:
+    return ["uv", "run", "python", os.path.join(ROOT, "tests", "run_tests.py"), *extra]
+
+
+def runner_lines(extra: list[str], env: dict[str, str]) -> list[str]:
+    done = subprocess.run(runner_command(extra), cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, check=False)
+    return done.stdout.splitlines()
+
+
+def classify(lines: list[str]) -> dict[str, str]:
+    """case name -> pass | fail | not yet supported, from the runner's output (a case line, then its indented detail)."""
+    detail: dict[str, list[str]] = {}
+    status: dict[str, str] = {}
+    current = ""
+    for line in lines:
+        m = CASE_LINE.match(line)
+        if m and not line.startswith("    "):
+            current = m.group(2)
+            status[current] = m.group(1)
+            detail[current] = []
+        elif current and line.startswith("    "):
+            detail[current].append(line)
+    return {name: verdict(status[name], "\n".join(detail[name])) for name in sorted(status)}
+
+
+def verdict(runner_status: str, detail: str) -> str:
+    if runner_status in ("PASS", "SKIP"):
+        return PASS
+    if UNSUPPORTED.search(detail) and STATUS_70.search(detail):
+        return NOT_YET
+    return FAIL
+
+
+def load_results() -> dict[str, str]:
+    try:
+        with open(RESULTS, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def store_results(results: dict[str, str]) -> None:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    with open(RESULTS, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=0, sort_keys=True)
+        f.write("\n")
+
+
+def show_changes(before: dict[str, str], now: dict[str, str]) -> None:
+    gained = [n for n, v in now.items() if v == PASS and before.get(n, NOT_YET) != PASS]
+    lost = [n for n, v in now.items() if v != PASS and before.get(n) == PASS]
+    for label, names in (("newly passing", gained), ("no longer passing", lost)):
+        if names:
+            print(f"{label}: {len(names)}")
+            for n in names[:20]:
+                print("  " + n)
+            if len(names) > 20:
+                print(f"  ... and {len(names) - 20} more")
+
+
+def cmd_corpus(argv: list[str]) -> int:
+    forwarded, rest = parse_corpus_args(argv)
+    if rest:
+        sys.exit(f"x next corpus: unexpected {rest[0]!r}\n{USAGE}")
+    env = {**os.environ, "CHARMI_STDLIB": os.path.join(ROOT, "std")}
+    if os.access(BINARY, os.X_OK):
+        results = classify(runner_lines(["--compiler", shlex.quote(BINARY), *forwarded], env))
+    else:
+        print(f"x next corpus: no {os.path.relpath(BINARY, ROOT)} (run `./x next build`): every case is not yet supported")
+        results = {n: NOT_YET for n in classify(runner_lines(["--lint", *forwarded], env))}
+    before = load_results()
+    counts = {v: sum(1 for r in results.values() if r == v) for v in (PASS, FAIL, NOT_YET)}
+    show_changes(before, results)
+    for name in (n for n, v in results.items() if v == FAIL):
+        print(f"FAIL {name}")
+    print(f"{counts[PASS]} passed, {counts[FAIL]} failed, {counts[NOT_YET]} not yet supported (of {len(results)})")
+    store_results({**before, **results})
+    return 0 if counts[FAIL] == 0 else 1
+
+
+COMMANDS = {"check": cmd_check, "build": cmd_build, "test": cmd_test, "corpus": cmd_corpus, "lint": cmd_lint}
+
+
+def main(cmd: str, argv: list[str]) -> int:
+    if not argv or argv[0] not in COMMANDS:
+        print(USAGE, file=sys.stderr)
+        return 2
+    return COMMANDS[argv[0]](argv[1:])

@@ -16,7 +16,7 @@ from xcli import __main__ as xmain  # noqa: E402
 from xcli import coord  # noqa: E402
 from xcli import registry  # noqa: E402
 
-NEEDS_SLICE = {"check", "dev", "fmt", "test", "preflight", "regen", "run", "seed-step", "bootstrap", "sig", "hover", "def", "py", "tla", "golden"}
+NEEDS_SLICE = {"check", "dev", "next", "fmt", "test", "preflight", "regen", "run", "seed-step", "bootstrap", "sig", "hover", "def", "py", "tla", "golden"}
 
 
 def x(*args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
