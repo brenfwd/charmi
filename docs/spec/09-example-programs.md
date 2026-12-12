@@ -159,7 +159,7 @@ import std.crypto.unauthenticated
 // VarInt decoding without panics: bounded loop, checked shifts
 pub fn read_varint(r: &mut Reader) ProtoError!i32 {
     var value: u32 = 0
-    for i in 0..5 {                            // i: Range(u32, 0, 5)
+    for i in 0..5 {                            // i: i32 (5.3), proven in 0..5
         let byte = r.read_u8()?
         value |= ((byte & 0x7f) as u32) << (i * 7)   // shift amount proven < 32
         if byte & 0x80 == 0 { return Ok(value.bit_cast(i32)) }
