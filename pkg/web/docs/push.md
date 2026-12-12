@@ -6,7 +6,7 @@ device of an *audience* (`A`: who a device belongs to: a login, a user id, a str
 service says are gone.  Underneath is `std.web.push`: RFC 8030 delivery, RFC 8291 payload encryption and an RFC
 8292 VAPID token, every primitive aws-lc's through `std.crypto`.
 
-```
+```charmi
 import std.http
 import std.io
 import web
@@ -27,7 +27,6 @@ fn audience(who: &web.Principal) ?[]u8 { Some(who.id) }
 
 fn hello(req: &http.Request, res: &mut http.Response) !void {
     res.text("hello")
-    Ok()
 }
 
 const ROUTES = (
@@ -42,11 +41,10 @@ fn ready(app: &App, env: &Env, who: []u8) !void {
     Ok()
 }
 
-pub fn main(env: Env) !void {
-    defer env.finish()
-    let app = App { push: web.Push([]u8).open(&env, "app.db", "mailto:push@example.com", web.PushOptions { create_tables: true })? }
+pub fn main(env: &Env) !void {
+    let app = App { push: web.Push([]u8).open(env, "app.db", "mailto:push@example.com", web.PushOptions { create_tables: true })? }
     defer app.deinit()
-    http.serve_with(&env, "127.0.0.1:8080", &app, ROUTES)
+    http.serve_with(env, "127.0.0.1:8080", &app, ROUTES)
 }
 ```
 
@@ -65,7 +63,8 @@ pub fn main(env: Env) !void {
 `audience_of` returning None is 401.  It may take the server's state first, `fn login(app: &App, req:
 &http.Request) ?[]u8`, to apply the app's own request checks (an allowed `Host`, a session).  The routes that change
 or ask about a subscription answer 403 to a cross-site request: `Sec-Fetch-Site: cross-site` or `same-site`, or,
-without that field, an `Origin` that is not the request's `Host` (no page of another site subscribes for a user).  A subscription whose endpoint no push may go to (plain `http`, loopback, the
+without that field, an `Origin` that is not the request's `Host` (no page of another site subscribes for a user).  A
+subscription whose endpoint no push may go to (plain `http`, loopback, the
 private network, a metadata address: see "The endpoint is attacker-supplied" below) or whose keys are not a P-256
 point and a 16-byte secret is 400, refused before it is stored.  The routes go in the route tuple as they are (a
 route tuple may hold route tuples); they find the hub as the server state's field of type `web.Push(A)`, and a
@@ -73,7 +72,9 @@ state without one is a compile error that names the field to add.
 
 **Audiences.**  An integer audience is stored as an SQLite INTEGER, `[]u8`, `String` or `Str` as TEXT, any other
 type as its std.json text.  `hub.devices(&who)` counts a person's devices (a settings page); `hub.subscribe(&who,
-&sub)` and `hub.unsubscribe(&who, endpoint)` are what the routes call, for a test or an import.
+&sub)` and `hub.unsubscribe(&who, endpoint)` are what the routes call, for a test or an import.  An audience keeps at
+most
+`PushOptions.max_devices_per_audience` devices (32); the oldest is evicted for a new one.
 
 **Sending.**  `hub.notify(who, note)` sends to the audience's devices, `hub.notify_all(note)` to every device.
 Eight devices are sent to at once (`PushOptions.concurrency`), each on a fiber of its own and within
@@ -113,7 +114,7 @@ message's `ttl_secs`, `urgency` and `topic`.
 endpoint UNIQUE, p256dh, auth, created_at, last_ok_at)`, in the app's database file, so the app can join on them.
 An app with a std.db.migrate plan owns its schema: list the hub's one step, and run the plan before `open`:
 
-```
+```charmi
 const SCHEMA = migrate.Plan {
     steps: &[Step.sql("tables", @embed_file("tables.sql")), web.PUSH_STEP],
     ..
@@ -140,7 +141,7 @@ subscriptions stay valid across restarts.  To keep it out of the database, pass 
 `web.PushOptions { vapid_key: s.vapid_key }` with a `?cli.Secret` setting holding the base64url scalar (what
 `web-push generate-vapid-keys` prints) or a PEM.
 
-**Tests** need no network.  `web.PushTestService.run(&env, body)` serves an https push service on 127.0.0.1 on one
+**Tests** need no network.  `web.PushTestService.run(env, body)` serves an https push service on 127.0.0.1 on one
 fiber and runs `body(&svc)` on another; `svc.options(true)` are hub options that trust its test root and allow
 loopback (nothing else does).  `svc.device()` is a fresh browser: POST its `subscription` to the subscribe route;
 `svc.received(&dev)` counts what reached it, `svc.last(alloc, &dev)` is the last decrypted payload, and
@@ -149,9 +150,9 @@ loopback (nothing else does).  `svc.device()` is a fresh browser: POST its `subs
 dev.subscription.as_bytes())` keeps a device in a test (it checks the endpoint with the hub's own policy, which
 `svc.options(true)` opens to loopback; `push.Subscription.from_json` never allows it):
 
-```
-let done = web.PushTestService.run(&env, fn |&env| (svc: &web.PushTestService) !void {
-    var app = App { push: web.Push([]u8).open(&env, ":memory:", "mailto:push@example.com", svc.options(true))? }
+```charmi
+let done = web.PushTestService.run(env, fn |env| (svc: &web.PushTestService) !void {
+    var app = App { push: web.Push([]u8).open(env, ":memory:", "mailto:push@example.com", svc.options(true))? }
     defer app.deinit()
     let phone = svc.device()?
     defer phone.deinit()
@@ -164,13 +165,12 @@ let done = web.PushTestService.run(&env, fn |&env| (svc: &web.PushTestService) !
 done?
 ```
 
-tests/run/web_push_hub.charmi is the whole round trip: subscribe through the routes, notify, prune on 410,
+tests/run/web_push_hub/ is the whole round trip: subscribe through the routes, notify, prune on 410,
 unsubscribe, 401.
 
-**Before and after** (agentio's `push/webpush.charmi`, 482 lines, and fridgie's forecast push, about 150): a key
-file or row made on first use, a subscriptions file or table with its lock, subscribe / unsubscribe / key handlers
-that decode and re-validate the subscription, a send loop matching every `Outcome`, and a second pass deleting the
-gone devices.  After: the field, `open`, the routes line and `notify`; the app keeps only what is its own (muted
+Without the hub an app writes the key store, the subscription table with its lock, the subscribe / unsubscribe / key
+handlers that decode and re-validate a subscription, a send loop matching every `Outcome`, and a second pass deleting
+the gone devices.  With it: the field, `open`, the routes line and `notify`; the app keeps only what is its own (muted
 projects, a presence check, the message text).
 
 ## Under the hood: `std.web.push`
@@ -180,8 +180,9 @@ projects, a presence check, the message text).
 **Keys, once.**  The server has one VAPID key pair.  Its public half is the page's `applicationServerKey`; its
 private half is a linear `VapidKeys` that is never printed and leaves only as `SecretBytes`.
 
-```
+```charmi
 let keys = push.VapidKeys.generate(env.random())?
+errdefer keys.deinit()                                 // until a `Sender` takes them
 defer let private_key = keys.private_key(alloc)?      // base64url scalar, the `web-push` CLI's format; keep it secret
 defer let public_key = keys.public_key(alloc)?        // String: hand it to the page
 ```
@@ -214,8 +215,8 @@ service on this machine widens the policy: `push.Options { allow: http.Policy.pu
 
 **Sending.**
 
-```
-let sender = push.Sender.init(&env, keys, "mailto:push@example.com")?   // takes the keys; system TLS roots
+```charmi
+let sender = push.Sender.init(env, keys, "mailto:push@example.com")?   // takes the keys; system TLS roots
 defer sender.deinit()
 match sender.send(&sub, "{\"title\":\"Build green\"}")? {
     push.Outcome.Gone(_) => store.forget(sub.endpoint.as_bytes()),      // 404 / 410: unsubscribed, delete it
@@ -229,25 +230,17 @@ dropped, but a `push.Outcome` must be used"), whose help says what `Gone` and `R
 outcomes are how dead subscriptions pile up and a bad key fails every send unseen.  `_ = sender.send(..)?` drops one
 on purpose.  Any type opts in with `pub const MUST_USE: []u8 = "what dropping it loses"`, as Rust's `#[must_use]`.
 
-Before (agentio's `push.webpush`, which keeps the status for its report, and a broadcast that forgets nothing):
-
-```
-for sub in subs.iter() { sender.send(sub, data)? }          // compiled: every Gone and Rejected lost
-match sender.send_to(sub.endpoint.as_bytes(), &sub.keys, data, opts) {
-    Ok(outcome) => outcome.status(),
-    Err(_) => 0,                                            // also a metadata-address endpoint: a scan result
-}
-```
-
-After: the loop is T0908 until it handles `Gone`; agentio's `send_to` is unchanged (it uses the outcome), and an
-endpoint off the public internet is now `Err(InvalidEndpoint)` before any connection, so the `0` reveals nothing.
-Its test push service on 127.0.0.1 passes `allow: http.Policy.public_only().allow_loopback()` in its `Options`.
+A loop that sends and drops each result (`for sub in subs.iter() { sender.send(sub, data)? }`) is T0908 until it
+handles `Gone`, so no dead subscription goes unseen.  An endpoint off the public internet is `Err(InvalidEndpoint)`
+before any connection, so a failed send reveals nothing about the server's network.  A test against a push service on
+127.0.0.1 passes `allow: http.Policy.public_only().allow_loopback()` in its `Options`.
 
 **Notifications for web.pwa's service worker** are `push.Notification { title, body, url, tag, icon }` (all
 optional, absent fields left out of the JSON): `sender.notify(&sub, &push.Notification { title: Some("Build 7"),
 url: Some("/builds/7") })?`.  `url` is a path on the app's origin: another origin (`https://evil.example/`,
 `//evil.example`, `/\evil.example`) is `PushError.InvalidUrl`, and the service worker opens the app's `/` for one
-anyway, so a notification never opens a page it does not seem to come from.  `send` takes any payload bytes for a service worker of your own.
+anyway, so a notification never opens a page it does not seem to come from.  `send` takes any payload bytes for a
+service worker of your own.
 
 `Options` sets the headers: `ttl_secs` (default 4 weeks, as the npm and Rust libraries), `urgency`
 (`.VeryLow`, `.Low`, `.Normal`, `.High`), `topic` (a later message with the same topic replaces an undelivered
@@ -255,26 +248,31 @@ one; at most 32 base64url characters), `timeout` (the whole send) and `allow` (w
 `sender.send(&sub, payload, push.Options { urgency: .High, topic: Some("build") })`.
 
 A subscription kept in a type of your own (with extra fields) is sent with
-`sender.send_to(endpoint, &keys, payload, opts)`.  Another TLS root store: `Sender.init_client(&env, keys,
-subject, http.Client.init_tls(&env, cfg))`.
+`sender.send_to(endpoint, &keys, payload, opts)`.  Another TLS root store: `Sender.init_client(env, keys,
+subject, http.Client.init_tls(env, cfg))`.
 
 **Layers.**  `push.request(alloc, rng, &keys, subject, now_secs, endpoint, &sub_keys, payload, opts)` builds the
 encrypted body and the header values without sending (`Request.header(name)`, `Request.send(&client, endpoint,
-opts)`, which checks the endpoint too), for a queue or an HTTP client of your own; `push.encrypt(alloc, rng, &p256dh, &auth, payload)` is the
+opts)`, which checks the endpoint too), for a queue or an HTTP client of your own; `push.encrypt(alloc, rng, &p256dh,
+&auth, payload)` is the
 RFC 8291 body alone (at most `MAX_PAYLOAD` = 3,993 bytes); `keys.authorization(alloc, endpoint, subject, expires)`
 the `vapid t=..., k=...` header alone.
 
 Errors are `PushError`: `PayloadTooLarge`, `InvalidSubscriptionKey`, `InvalidEndpoint` (not `https`, or off the
 public internet), `InvalidUrl` (a notification `url` of another origin), `InvalidVapidKey`, `InvalidSubject` (the
 subject must be `mailto:push@example.com` or `https://example.com` on a domain with a dot, not localhost or `.local`:
-Apple's push service answers 403 BadJwtToken otherwise; `push.check_subject` is the check), `InvalidTopic`, `Fetch(..)` (the push service was not reached),
-`Crypto(..)`, `Rng(..)`, `OutOfMemory`.  A push service's answer is never an error: it is the `Outcome` (`Sender.send_answer` adds the `FailureReason`).
+Apple's push service answers 403 BadJwtToken otherwise; `push.check_subject` is the check), `InvalidTopic`,
+`Fetch(..)` (the push service was not reached),
+`Crypto(..)`, `Rng(..)`, `OutOfMemory`.  A push service's answer is never an error: it is the `Outcome`
+(`Sender.send_answer` adds the `FailureReason`).
 
 **In the browser.**  An app with a bundler imports an ES module that web writes, as it writes `web.typescript`
-(`web.write_types(&env, "web/src/lib/api.ts", API_TS)?` writes the types and the client, `charmi.ts`, beside them;
-`web.write_client(&env, path)?` writes only the client; keep it current with `testing.expect(web.CLIENT_TS ==
-@embed_file("../web/src/lib/charmi.ts"))?`): `import { live, push, type PushState } from "./lib/charmi"` (`live(url, onMessage, onResync)` is `charmi.live` as a module function, for a `web.Live` stream).  A web.spa app gets
-the same code as `window.charmi.push` from `/_web/client.js`, declared by `web.typescript(..)`.  The routes are the ones `web.Push(A).routes(prefix, ..)`
+(`web.write_types(env, "web/src/lib/api.ts", API_TS)?` writes the types and the client, `charmi.ts`, beside them;
+`web.write_client(env, path)?` writes only the client; keep it current with `testing.expect(web.CLIENT_TS ==
+@embed_file("../web/src/lib/charmi.ts"))?`): `import { live, push, type PushState } from "./lib/charmi"` (`live(url,
+onMessage, onResync)` is `charmi.live` as a module function, for a `web.Live` stream).  A web.spa app gets
+the same code as `window.charmi.push` from `/_web/client.js`, declared by `web.typescript(..)`.  The routes are the
+ones `web.Push(A).routes(prefix, ..)`
 mounts (default `/api/push`: `GET /key`, `POST` and `DELETE /subscribe`, `POST /status`); every call takes an
 optional `prefix`.
 
@@ -286,9 +284,11 @@ button.onclick = async () => setS(on ? await push.disable() : await push.enable(
 
 `enable` is idempotent: a subscription made with another server key is dropped and made again.  `state` is `"on"` only
 when the server holds this browser's endpoint for the user asking (`POST /status`) and the subscription uses the
-server's current key; a missing or failing status route is `"off"`.  On iPhone and iPad, Safari allows Push only from a Home Screen
+server's current key; a missing or failing status route is `"off"`.  On iPhone and iPad, Safari allows Push only from
+a Home Screen
 app: outside one `state()` is `"needs-install"` and `push.installHint()` is the text to show ("tap Share, then Add to
-Home Screen"; `null` when not needed).  Keep the button hidden for `"unsupported"` and explain `"denied"` (the browser's settings).
+Home Screen"; `null` when not needed).  Keep the button hidden for `"unsupported"` and explain `"denied"` (the
+browser's settings).
 
 **In your own service worker** (workbox, vite-plugin-pwa: `workbox: { importScripts: ["/_web/push-sw.js"] }`, and
 `/^\/_web\//` in `navigateFallbackDenylist`), `importScripts("/_web/push-sw.js")` adds, with no fetch or precache

@@ -8,12 +8,12 @@ Dense f64 linear algebra and nonlinear least squares, as a first-party package. 
 - Decompositions, each a method returning an owned result: `solve` / `lu` (partial pivoting, `determinant`),
   `cholesky`, `qr` (Householder; `q`, `r`, `solve_least_squares`), `svd` (one-sided Jacobi; `values`,
   `right_vector`), `symmetric_eigen` (cyclic Jacobi, ascending).
-- `linalg.optimize.least_squares`: Levenberg-Marquardt with forward-difference or analytic Jacobians,
+- `linalg.optimize.least_squares` / `least_squares_with_jacobian`: Levenberg-Marquardt with forward-difference or
+  analytic Jacobians,
   per-parameter bounds, and Huber or Cauchy robust losses.
 
 ```charmi
-import linalg.Matrix
-import linalg.optimize
+import linalg
 import std.math.float
 import std.mem.Allocator
 
@@ -24,7 +24,7 @@ fn fit_decay(alloc: Allocator, ts: []f64, ys: []f64) !(f64, f64) {
             if i < ts.len and i < ys.len { out[i] = p[0] * float.exp(p[1] * ts[i]) - ys[i] }
         }
     }
-    defer let fit = optimize.least_squares(alloc, model, &[1.0, 0.0], ts.len, optimize.Options {
+    defer let fit = linalg.optimize.least_squares(alloc, model, &[1.0, 0.0], ts.len, linalg.optimize.Options {
         loss: .Huber,               // outliers count linearly, not quadratically
         f_scale: 0.05,              // the inlier residual size
         upper: &[10.0, 0.0],        // a decay: rate <= 0
@@ -39,7 +39,7 @@ fn fit_decay(alloc: Allocator, ts: []f64, ys: []f64) !(f64, f64) {
 Small fixed sizes read like their maths:
 
 ```charmi
-defer let a = Matrix.from_rows(alloc, &[[4.0f64, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0]])?
+defer let a = linalg.Matrix.from_rows(alloc, &[[4.0f64, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0]])?
 var x = [0.0f64] ** 3
 a.solve(&[1.0, 2.0, 3.0], &mut x)?      // Err(.Singular) when the answer would be noise
 defer let e = a.symmetric_eigen()?      // e.values ascending, e.vectors in the columns
@@ -63,9 +63,7 @@ solves `(JᵀWJ + λD) δ = -JᵀWr` by Cholesky, falling back to Householder QR
 `[√W J; √(λD)] δ ≈ [-√W r; 0]` when Cholesky fails or the reciprocal condition estimate is below 1e-10. `D` is the
 running maximum of `diag(JᵀWJ)` (Marquardt scaling); `λ` follows Nielsen's update. Bounds project each step onto
 the box, and a parameter held at a bound by the gradient is pinned for that solve. It stops on `gtol` (projected
-gradient), `xtol` (step), `ftol` (relative cost decrease) or `max_iter`. All buffers are allocated once per call;
-a 200-parameter, 10 000-residual problem with a forward-difference Jacobian takes about 55 ms per iteration
-(`charmi bench`, `-O2`, x86-64).
+gradient), `xtol` (step), `ftol` (relative cost decrease) or `max_iter`. All buffers are allocated once per call.
 
 ## Compared with nalgebra + argmin and scipy.optimize.least_squares
 

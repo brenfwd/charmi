@@ -1,8 +1,10 @@
 # Web apps in Charmi: a 5-minute quickstart
 
 A Charmi web app is `std.http` (routes and handlers), `std.db.orm` (a database checked at compile time) and a
-page.  The package `web` (this directory) adds the larger pieces on top: a front-end site with live reload, PWA
-and push notifications, WebSockets, OIDC and Tailscale login.
+page.  The package `web` (this directory; `charmi add web`, `web = "toolchain"`) adds the larger pieces on top: a
+front-end site with live reload, PWA and push notifications, WebSockets, sessions, OIDC login, and an optional
+Tailscale identity integration.  It uses `unsafe` internally, so a project with `[audit] deny_unsafe = true` (the
+`charmi new` default) lists it: `allow_unsafe = ["web"]`.  The app below needs only std.
 
 ## 1. Make the app (1 minute)
 
@@ -37,7 +39,7 @@ fn show(db: &Db, req: &http.Request, res: &mut http.Response) !void {
 
 - **The table is the struct.**  `db.create_tables()` makes `todos` from `Todo`; the SQL inside `{ }` is checked
   against it when the app compiles (a misspelled column is a compile error at that token).
-- **Handlers share the database through `&Db`.**  `http.serve_with(&env, addr, &db, ROUTES)` hands the state to
+- **Handlers share the database through `&Db`.**  `http.serve_with(env, addr, &db, ROUTES)` hands the state to
   every handler; statements on a shared `&Db` take the connection's lock while they run, so concurrent requests
   take turns and nothing needs a `Mutex` of yours.  More state: a struct with a `db: Db` field.
 - **Responses.**  `res.text(s)`, `res.html(s)`, `res.bytes(type, data)` and `res.json(&v)` return `HttpError!void`:

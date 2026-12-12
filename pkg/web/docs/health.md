@@ -18,7 +18,7 @@ const App = struct {
     pub fn status(self: &App, s: &mut web.Status) void { _ = s.section("Printer").number("queue", self.queued()) }
 }
 
-var app = App { auth: .., db: .., ops: web.Ops.init(&env) }
+defer var app = App { auth: .., db: .., ops: web.Ops.init(env) }
 ```
 
 Nothing is registered: the endpoints find their parts in the server's state by type.
@@ -66,10 +66,9 @@ The metrics are std.http's request observer (`http.server.observer_field`): a st
 finds the route's slot by a hash without a lock (a lock only the first time a route is seen, up to 64 routes) and
 bumps relaxed atomic counters.  Requests a guard refuses (401/403) or no route takes (404) are not counted.
 
-## Not yet
+## Not covered
 
-- Readiness: `std.service.ready(env)` (sd_notify `READY=1`) is the app's call after it binds; tying it to the first
-  green `/healthz` is left for later.
-- Memory: std has no portable resident-size query yet; `/statusz` leaves it out.
-- Jobs: std has no jobs queue yet; when it does, its depth and failures join `/statusz` and its liveness `/healthz`
-  the way `orm.Database` does.
+- Readiness: `http.serve` tells systemd `READY=1` once it listens (deploying.md); it does not wait for a green
+  `/healthz`.
+- Memory: `/statusz` shows no resident size (std has no portable query for it).
+- Jobs: std has no job queue, so none is shown.

@@ -74,5 +74,5 @@ claims.  `Info` and XMP sanitize control characters and invalid UTF-8 identicall
 
 ## Not here yet
 
-- Reading and parsing PDFs (a later slice).
+- Reading and parsing PDFs.
 - JBIG2 images, embedded visible fonts, vector drawing, annotations and links, encryption.
