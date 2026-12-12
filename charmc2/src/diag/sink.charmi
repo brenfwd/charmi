@@ -1,0 +1,272 @@
+// diag.sink: the session's diagnostics.
+//
+// Exports, each imported by name (`import diag.sink.Sink`): `Sink`, `Finished`, `Levels`, `Level`,
+// `ERROR_LIMIT`.
+//
+// Jobs build `Buf`s and hand them to `Sink.merge` from any worker, in any order.  `finish` puts
+// what was merged in the reporting order (`diag.order`), drops exact duplicates and applies the
+// error limit; the result is the same for every thread count and every merge order.
+//
+// Lint levels apply at merge.  A level is set on a rule's name (a lint rule's findings share one
+// code and are told apart by rule) or, for diagnostics without a rule, on a code: `Allow` drops
+// the diagnostic, `Warn` makes it a warning and `Forbid` an error.  Without a level the code's
+// default severity stands.
+
+import base.stop.Stop
+import diag.buf.Buf
+import diag.codes.Code
+import diag.diagnostic.Diagnostic
+import diag.diagnostic.Placed
+import diag.keep.keep_text
+import diag.order.Order
+import diag.place.Anchor
+import diag.place.place
+import diag.severity.Severity
+import source.files.FileId
+import source.files.Files
+import std.heap
+import std.sync.Mutex
+
+/// A compile reports at most this many errors, whatever stage finds them.
+pub const ERROR_LIMIT: usize = 50
+
+/// What the project's settings say about a lint rule or a code.
+pub const Level = enum {
+    /// the diagnostic is dropped
+    Allow,
+    /// the diagnostic is a warning
+    Warn,
+    /// the diagnostic is an error
+    Forbid,
+}
+
+const RuleLevel = struct { rule: []u8, level: Level }
+const CodeLevel = struct { code: Code, level: Level }
+
+/// The levels of a project, set from `[lints]` in `charmi.toml`.  Linear: owned by the `Sink`.
+pub const Levels = linear struct {
+    rules: List(RuleLevel),
+    codes: List(CodeLevel),
+    names: heap.Arena,
+
+    /// No levels set: every code keeps its default severity.
+    pub fn init() Stop!Levels {
+        Ok(Levels {
+            rules: List(RuleLevel).init(heap.page()),
+            codes: List(CodeLevel).init(heap.page()),
+            names: heap.Arena.init(heap.page())?,
+        })
+    }
+
+    /// Frees the levels.
+    pub fn deinit(self: Levels) void {
+        let Levels { rules, codes, names } = self
+        rules.deinit()
+        codes.deinit()
+        names.deinit()
+    }
+
+    /// Sets the level of the lint rule `name`; the name is copied.  A later call replaces it.
+    pub fn set_rule(self: &mut Levels, name: []u8, level: Level) Stop!void {
+        for entry in self.rules.iter_mut() {
+            if entry.rule == name {
+                entry.level = level
+                return Ok()
+            }
+        }
+        let own = keep_text(self.names.allocator(), name)?
+        self.rules.push(RuleLevel { rule: own, level })?
+        Ok()
+    }
+
+    /// Sets the level of a code (for diagnostics that have no rule).  A later call replaces it.
+    pub fn set_code(self: &mut Levels, code: Code, level: Level) Stop!void {
+        for entry in self.codes.iter_mut() {
+            if entry.code == code {
+                entry.level = level
+                return Ok()
+            }
+        }
+        self.codes.push(CodeLevel { code, level })?
+        Ok()
+    }
+
+    /// The severity `d` gets, or `None` when its level is `Allow`.
+    pub fn severity_of(self: &Levels, d: &Diagnostic) ?Severity {
+        let level = self.level_of(d) ?? return Some(d.severity)
+        match level {
+            .Allow => None,
+            .Warn => Some(Severity.Warning),
+            .Forbid => Some(Severity.Error),
+        }
+    }
+
+    fn level_of(self: &Levels, d: &Diagnostic) ?Level {
+        match d.rule {
+            Some(name) => {
+                for entry in self.rules.as_slice() {
+                    if entry.rule == name { return Some(entry.level) }
+                }
+                None
+            },
+            None => {
+                for entry in self.codes.as_slice() {
+                    if entry.code == d.code { return Some(entry.level) }
+                }
+                None
+            },
+        }
+    }
+}
+
+// What the lock guards: the levels and the diagnostics.  The list uses the page allocator.
+const State = linear struct {
+    levels: Levels,
+    items: List(Placed),
+}
+
+/// The session's collection of diagnostics.  Linear: ended by `finish` or `deinit`.
+pub const Sink = linear struct {
+    state: Mutex(State),
+    // The memory the merged diagnostics live in, one block from the page allocator; only used while
+    // `state` is locked.  Behind a pointer so that an allocator made from it is not a borrow of
+    // the sink itself, which holds what is allocated there.
+    arena: *mut heap.Arena,
+
+    /// An empty sink that applies `levels`.
+    pub fn init(levels: Levels) Stop!Sink {
+        let arena = match heap.page().alloc(heap.Arena, 1) {
+            Ok(block) => block,
+            Err(e) => {
+                levels.deinit()
+                return Err(e)
+            },
+        }
+        // SAFETY: `arena` is a block for one `Arena`; nothing else names it yet.
+        unsafe { arena.write(heap.Arena.init(heap.page())?) }
+        let state = State { levels, items: List(Placed).init(heap.page()) }
+        Ok(Sink { state: Mutex(State).init(state), arena })
+    }
+
+    /// Frees the sink and everything merged into it.
+    pub fn deinit(self: Sink) void {
+        let Sink { state, arena } = self
+        let State { levels, items } = state.into_inner()
+        levels.deinit()
+        items.deinit()
+        release(arena)
+    }
+
+    /// Takes the diagnostics of `buf`, which is consumed.  `anchor` is where the buffer's
+    /// declaration is now; it is needed when the buffer holds relative positions.  The sink copies
+    /// what it keeps, so the job's memory may be freed right after.  Callable from any worker.
+    pub fn merge(self: &Sink, buf: Buf, anchor: ?Anchor) Stop!void {
+        var guard = self.state.lock()
+        defer guard.unlock()
+        // SAFETY: the arena block lives until `finish` or `deinit`, which consume the sink.
+        let arena = unsafe { &*self.arena }
+        let result = merge_into(guard.get_mut(), arena.allocator(), buf.as_slice(), anchor)
+        buf.deinit()
+        result
+    }
+
+    /// Ends collection: the diagnostics in reporting order, duplicates removed, cut after the
+    /// `ERROR_LIMIT`th error.  `rank` lists the files in module-graph order.
+    pub fn finish(self: Sink, files: &Files, rank: []FileId) Stop!Finished {
+        let Sink { state, arena } = self
+        let State { levels, items: found } = state.into_inner()
+        levels.deinit()
+        var items = found
+        let order = Order.init(files, rank)
+        items.sort_with(fn |&order| (a, b) { order.precedes(a, b) })?
+        let (errors, warnings) = limit(&order, &mut items)
+        // SAFETY: the block holds the arena `init` wrote; it is read once and freed below.
+        let memory = unsafe { arena.read() }
+        // SAFETY: the block came from the page allocator with room for one `Arena`.
+        unsafe { heap.page().free(heap.Arena, arena, 1) }
+        Ok(Finished { arena: memory, items, errors, warnings })
+    }
+}
+
+// Frees the arena block of a sink and the arena in it.
+fn release(block: *mut heap.Arena) void {
+    // SAFETY: the block holds the arena `Sink.init` wrote; it is read once and freed here.
+    unsafe {
+        block.read().deinit()
+        heap.page().free(heap.Arena, block, 1)
+    }
+}
+
+fn merge_into(
+    state: &mut State,
+    alloc: Allocator,
+    @noescape diagnostics: []Diagnostic,
+    anchor: ?Anchor,
+) Stop!void {
+    for d in diagnostics {
+        let severity = state.levels.severity_of(&d) ?? continue
+        state.items.push(place(alloc, &d, anchor, severity)?)?
+    }
+    Ok()
+}
+
+// What `limit` does with the diagnostic at one position.
+const Verdict = enum { Duplicate, Cut, Error, Warning }
+
+// The verdict on `items[at]`, given that `items[kept - 1]` is the last one kept.
+fn judge(order: &Order, items: &List(Placed), kept: usize, at: usize, errors: u32) Verdict {
+    let d = items.get(at) ?? return .Cut
+    if kept > 0 and items.get(kept - 1) is Some(previous) and order.same(previous, d) {
+        return .Duplicate
+    }
+    if d.severity == Severity.Warning { return .Warning }
+    if errors as usize == ERROR_LIMIT { .Cut } else { .Error }
+}
+
+// Removes exact duplicates from the sorted `items`, and everything after the `ERROR_LIMIT`th error.
+// Returns the number of errors and of warnings left.
+fn limit(order: &Order, items: &mut List(Placed)) (u32, u32) {
+    var kept: usize = 0
+    var errors: u32 = 0
+    var warnings: u32 = 0
+    for at in 0..items.len() {
+        match judge(order, items, kept, at, errors) {
+            .Duplicate => continue,
+            .Cut => break,
+            .Error => { errors += 1 },
+            .Warning => { warnings += 1 },
+        }
+        _ = items.swap(kept, at)
+        kept += 1
+    }
+    items.truncate(kept)
+    (errors, warnings)
+}
+
+/// The diagnostics of a finished compile, in reporting order.  Linear: holds the memory their
+/// texts are in.
+pub const Finished = linear struct {
+    arena: heap.Arena,
+    items: List(Placed),
+    errors: u32,
+    warnings: u32,
+
+    /// The diagnostics, in reporting order.
+    pub fn as_slice(self: &Finished) []Placed { self.items.as_slice() }
+
+    /// The number of errors among them (at most `ERROR_LIMIT`).
+    pub fn error_count(self: &Finished) u32 { self.errors }
+
+    /// The number of warnings among them.
+    pub fn warning_count(self: &Finished) u32 { self.warnings }
+
+    /// Whether the compile failed: it has an error.
+    pub fn failed(self: &Finished) bool { self.errors > 0 }
+
+    /// Frees the diagnostics.
+    pub fn deinit(self: Finished) void {
+        let Finished { arena, items, errors: _, warnings: _ } = self
+        items.deinit()
+        arena.deinit()
+    }
+}
