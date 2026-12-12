@@ -62,9 +62,23 @@ cp -f "$prev" "$run/charmc.prev"
 
 charmi_scope
 
-# shellcheck disable=SC2086
-(cd "$W/charmc" && "$S/charmc-slot" $SCOPE timeout 1800 "$run/charmc.prev" build src/main.charmi -O0 \
-    --stdlib "$W/std" -o "$run/charmc.new" $link) || { echo "devbuild: FAILED" >&2; exit 1; }
+# compile_with: the one -O0 compile of this tree's charmc with $run/charmc.prev.
+compile_with() {
+    # shellcheck disable=SC2086
+    (cd "$W/charmc" && "$S/charmc-slot" $SCOPE timeout 1800 "$run/charmc.prev" build src/main.charmi -O0 \
+        --stdlib "$W/std" -o "$run/charmc.new" $link)
+}
+if ! compile_with; then
+    # A cached compiler picked above can be older than this tree's charmc/ (a lint name in charmc/charmi.toml or a
+    # language change it does not know: X0104 on `unused-import`, 2026-12-12).  The wasm route's HEAD charmc is
+    # built from this tree by the seed, so it always accepts it: retry once with that one.
+    [ -z "${1:-}" ] || { echo "devbuild: FAILED with $1" >&2; exit 1; }
+    echo "devbuild: the cached charmc $prev failed; retrying with the wasm route's HEAD charmc" >&2
+    (cd "$W" && uv run python tests/charmc/wasm_build.py) >&2 || { echo "devbuild: FAILED" >&2; exit 1; }
+    prev=$(cd "$W" && python3 -I tests/compiler.py)
+    cp -f "$prev" "$run/charmc.prev"
+    compile_with || { echo "devbuild: FAILED (also with $prev)" >&2; exit 1; }
+fi
 printf 'src %s\nbase %s\nhead %s\n' "$src_key" "$mb" "$head" > "$run/charmc.src"
 touch -r "$run/start" "$run/charmc.new"
 mv -f "$run/charmc.new" "$W/build/dev/charmc"
