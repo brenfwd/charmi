@@ -377,7 +377,7 @@ rule marked "fix"; a rule set to `"fix"` is applied by every `charmc fmt`.  The 
 | Rule | Group | Fix | Rule it enforces |
 |---|---|---|---|
 | `self-assign`, `option-release`, `sort-with` | correctness | fix | idioms E5, I5 |
-| `compound-assign`, `bool-compare`, `needless-return`, `collapsible-else-if`, `empty-else`, `needless-parens`, `explicit-array-length`, `let-and-return`, `ok-unit`, `errdefer-discard`, `abort-for-fatal`, `lent-env` | style | fix | idioms N1, A2, E5 |
+| `compound-assign`, `bool-compare`, `needless-return`, `collapsible-else-if`, `empty-else`, `unused-import`, `needless-parens`, `explicit-array-length`, `let-and-return`, `ok-unit`, `errdefer-discard`, `abort-for-fatal`, `lent-env` | style | fix | idioms N1, A2, E5 |
 | `unformatted` | style | -- (`charmc fmt` rewrites the file) | this page |
 | `naming-verbs` | style | -- | C1-C3, D1-D2 below |
 | `needless-bool`, `manual-unwrap-or`, `single-arm-match`, `manual-try`, `manual-range-loop` | complexity | fix | idioms O1, O5, E3, I2 |
