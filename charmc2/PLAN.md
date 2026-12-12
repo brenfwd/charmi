@@ -187,7 +187,7 @@ tested from fixture files before the earlier stage exists.
 
 | M | Result | Acceptance |
 |---|---|---|
-| 0 | Foundations: `base`, `source`, `diag`, `target`, `syntax`, and `fmt` as the parser's first client | every `.charmi` file in the repository parses with no diagnostic and round-trips; the formatter corpus (`tests/fmt`) passes; the syntax-error reject cases report the expected code and line |
+| 0 | Foundations: `base`, `source`, `diag`, `targets`, `syntax`, and `fmt` as the parser's first client | every `.charmi` file in the repository parses with no diagnostic and round-trips; the formatter corpus (`tests/fmt`) passes; the syntax-error reject cases report the expected code and line |
 | 1 | A program without std runs: index, queries, core types, bodies without generics, CIR, LIR, x86-64, ELF, link | the run and reject cases that import nothing pass under the native back end |
 | 2 | The safety analyses: linearity, borrows, ranges and proofs, recursion and stack bounds | every reject case of those families that needs no std; CIR fixture suites written from chapters 4 and 5 |
 | 3 | Compile time: the interpreter, generics, interfaces, macros, reflection; std compiles | the whole corpus under the native back end; std's own tests |
