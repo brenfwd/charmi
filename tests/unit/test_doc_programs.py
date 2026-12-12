@@ -1,4 +1,4 @@
-"""The programs shown in README.md, docs/getting-started.md and docs/llms.md compile and behave as the page says.
+"""The programs shown in the documentation compile, and docs/llms.md's behave as the page says.
 
 docs/llms.md is the reference handed to coding agents (it is also the skill `.agents/skills/charmi`), so it is held
 to the strictest rule: every ```` ```charmi ```` block is a whole file.  A file with `pub fn main` is built and run
@@ -6,9 +6,13 @@ in an empty directory and must exit 0; when a ```` ```console ```` block follows
 output), the program must print exactly that.  A file of `test` / `fuzz` / `bench` blocks must pass `charmi test`.
 The file stays under 40 000 bytes, because agents load it whole.
 
-In README.md and docs/getting-started.md a block (```` ```charmi ````, or ```` ```rs ```` in the README, which
-GitHub highlights) is checked with `charmi check` when it is a whole program: it defines `pub fn main` and imports
-only std (a program of a package walkthrough imports its dependency).  The other blocks are fragments.
+In every other document a block (```` ```charmi ````, or ```` ```rs ```` in the top-level README, which GitHub
+highlights) is checked with `charmi check` when it is a whole program: it defines `pub fn main` and imports only std
+(a program of a package walkthrough imports its dependency).  The other blocks are fragments; a fragment that
+leaves code out does not define `main`, so that nobody copies a program that cannot compile.  Not checked here:
+docs/by-example (tests/unit/test_by_example.py runs its programs), docs/spec (its examples are in plain fences, and
+some are rejected on purpose), docs/proposals (designs of what does not exist yet) and charmc/explain (an `Example`
+there must be rejected).
 
 After editing a program of docs/llms.md, refresh its console block with
 ``uv run python -m tests.unit.test_doc_programs --update`` and read the diff.
@@ -30,7 +34,9 @@ import compiler  # noqa: E402
 
 LLMS = os.path.join("docs", "llms.md")
 LLMS_MAX_BYTES = 40_000
-CHECKED = ("README.md", os.path.join("docs", "getting-started.md"))
+MUST_SHOW_A_PROGRAM = ("README.md", os.path.join("docs", "getting-started.md"))
+UNCHECKED = ("third_party/", "tests/", "docs/by-example/", "docs/spec/", "docs/proposals/", "charmc/explain/",
+             "editors/vscode/node_modules/")
 # A fenced block and, when one follows it directly, the console block that shows its output.
 BLOCK = re.compile(r"^(```+)(\w+)\n(.*?)^\1\n(?:\n```console\n\$ charmi run\n(.*?)```\n)?", re.S | re.M)
 MAIN = re.compile(r"^pub fn main\(", re.M)
@@ -102,12 +108,23 @@ class LlmsReference(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, f"{LLMS}:{line}: tests failed\n{proc.stdout}{proc.stderr}")
 
 
+def checked_docs() -> list[str]:
+    """Every tracked Markdown file whose whole programs must compile (a link is checked as its target)."""
+    out = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    return [f for f in out.split("\n") if f and f != LLMS and not f.startswith(UNCHECKED)
+            and os.path.isfile(os.path.join(ROOT, f)) and not os.path.islink(os.path.join(ROOT, f))]
+
+
 class ShownPrograms(unittest.TestCase):
     def test_whole_programs_compile(self):
-        for rel in CHECKED:
-            programs = [(line, code) for line, code, _ in blocks(rel, ("charmi", "rs"))
+        docs = checked_docs()
+        self.assertGreater(len(docs), 50)
+        for rel in docs:
+            langs = ("charmi", "rs") if rel == "README.md" else ("charmi",)
+            programs = [(line, code) for line, code, _ in blocks(rel, langs)
                         if MAIN.search(code) and not OWN_IMPORT.search(code)]
-            self.assertGreater(len(programs), 0, f"{rel} shows no whole program")
+            if rel in MUST_SHOW_A_PROGRAM:
+                self.assertGreater(len(programs), 0, f"{rel} shows no whole program")
             for line, code in programs:
                 with self.subTest(file=rel, line=line):
                     proc = charmi(["check"], code)

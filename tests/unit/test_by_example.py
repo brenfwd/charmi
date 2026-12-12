@@ -8,8 +8,9 @@ fence is the file's path in backticks, e.g. `` `src/main.charmi` ``; the blocks 
 Each ```` ```console ```` block starts with the command, which is run on a copy of the program in a fresh directory:
 ``$ charmi run NN-topic.charmi`` (optionally ``--target wasm32-wasi``, ``-- ARGS``), ``$ charmi test NN-topic.charmi`` or
 ``$ charmi bench NN-topic.charmi --list`` (benchmark times vary, so only the list is checked); for a package page
-``$ charmi run`` or ``$ charmi test``.  The rest of the block is stdout.  A ``wasm32-wasi`` command needs the WASI SDK
-(the page is skipped without it) and runs under wasmtime, or under bootstrap/wasm.c when there is none.
+``$ charmi run`` or ``$ charmi test``.  The rest of the block is stdout.  A ``wasm32-wasi`` command needs LLVM-libc
+built for wasm32 (``make vendored TARGETS=wasm32-wasi``; the page is skipped without it) and runs under wasmtime, or
+under bootstrap/wasm.c when there is none.
 
 After editing a program, refresh its page with
 ``uv run python -m tests.unit.test_by_example --update [NN-topic ...]`` and read the diff.
