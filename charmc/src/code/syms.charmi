@@ -7,6 +7,7 @@ import code.ask.EXIT_NO_ANSWER
 import code.ask.FileText
 import code.ask.add
 import code.client
+import code.decl
 import code.emit.Row
 import code.emit.Sink
 import code.target.Place
@@ -172,24 +173,42 @@ pub fn expand_paths(
     Ok()
 }
 
-/// `symbols QUERY [--kind K] [PATH...]`.
-pub fn symbols(
-    env: &Env,
-    ds: &mut Diagnostics,
-    srv: &mut Server,
-    paths: [][]u8,
-    f: &Filter,
-    sink: &mut Sink,
-) Abort!u8 {
+/// `symbols QUERY [--kind K] [PATH...]`: the declaration lines of every file under `paths` whose name holds the
+/// query's letters in order.  Read from the text alone (`code.decl`: formatted code), so a search over the compiler's
+/// own tree costs a read of each file, not an analysis of each (which held every file's program in memory).
+pub fn symbols(env: &Env, ds: &mut Diagnostics, paths: [][]u8, f: &Filter, sink: &mut Sink) Abort!u8 {
     defer var files = cli.Files.init(ds)
     var more: usize = 0
     expand_paths(env, ds, paths, MAX_SYMBOL_FILES, &mut files, &mut more)?
-    let n = if files.count() > MAX_SYMBOL_FILES { MAX_SYMBOL_FILES } else { files.count() }
-    for i in 0..n {
-        let _ = outline_file(env, srv, files.path(i), f, sink)?
+    defer var ft = FileText.init(ds.alloc())
+    for i in 0..files.count() {
+        let path = files.path(i)
+        if not mem.ends_with(path, ".charmi") or not ft.load(env, path)? { continue }
+        symbols_in(&ft, if mem.starts_with(path, "./") { path.slice(2, path.len) ?? path } else { path }, f, sink)?
     }
-    if more > 0 { sink.more(more as u64, "files not searched", "name a narrower PATH")? }
     Ok(0)
+}
+
+/// `symbols`' rows of one file.
+fn symbols_in(ft: &FileText, path: []u8, f: &Filter, sink: &mut Sink) Abort!void {
+    let text = ft.text.as_slice()
+    for l in 0..ft.li.line_count() {
+        let line = decl.line_text(text, &ft.li, l)
+        let name = decl.head_name(line) ?? continue
+        let kind = decl.kind_of(line)
+        if not contains_ci(name, f.query) or (f.kind.len > 0 and f.kind != kind) { continue }
+        let end = decl.end_line(text, &ft.li, l)
+        var r = Row.init("outline", path, l +% 1)
+        r.end = if end > l { end +% 1 } else { 0 }
+        r.word = name
+        defer var t = List(u8).init(ft.text.alloc)
+        add(&mut t, kind)?
+        add(&mut t, " ")?
+        add(&mut t, name)?
+        r.text = &t
+        sink.row(r)?
+    }
+    Ok()
 }
 
 /// `members TARGET`: the members of a type (its declaration's children), or, for a delimd `'value.'`, what can
@@ -288,6 +307,7 @@ fn diag_file(
     severity: []u8,
     shown: &mut usize,
     errors: &mut usize,
+    hidden: &mut usize,
     left: &mut List(u8),
     sink: &mut Sink,
 ) Abort!bool {
@@ -310,8 +330,11 @@ fn diag_file(
         if (code.len > 0 and c != code) or (severity.len > 0 and sev != severity) { continue }
         if sev == "error" { *errors +%= 1 }
         if *shown >= MAX_DIAGS {
-            add(left, if left.len() > 0 { " " } else { "" })?
-            add(left, c)?
+            *hidden +%= 1
+            if not has_word(left.as_slice(), c) {
+                add(left, if left.len() > 0 { " " } else { "" })?
+                add(left, c)?
+            }
             continue
         }
         let start = (d.get("range") ?? continue).get("start") ?? continue
@@ -330,6 +353,17 @@ fn diag_file(
         *shown +%= 1
     }
     Ok(true)
+}
+
+/// Whether the space-separated `words` hold `w`.
+fn has_word(words: []u8, w: []u8) bool {
+    var rest = words
+    while rest.len > 0 {
+        let sp = mem.index_of(u8, rest, b' ') ?? rest.len
+        if (rest.slice(0, sp) ?? "") == w { return true }
+        rest = rest.slice(sp +% 1, rest.len) ?? ""
+    }
+    false
 }
 
 fn diag_code(d: JsonRef) []u8 {
@@ -355,6 +389,7 @@ pub fn diag(
     expand_paths(env, ds, paths, MAX_SYMBOL_FILES, &mut files, &mut more)?
     var shown: usize = 0
     var errors: usize = 0
+    var hidden: usize = 0
     defer var left = List(u8).init(srv.alloc)
     var status: u8 = 0
     let n = if files.count() > MAX_SYMBOL_FILES { MAX_SYMBOL_FILES } else { files.count() }
@@ -367,6 +402,7 @@ pub fn diag(
             severity,
             &mut shown,
             &mut errors,
+            &mut hidden,
             &mut left,
             sink,
         )? {
@@ -374,7 +410,7 @@ pub fn diag(
             status = EXIT_NO_ANSWER
         }
     }
-    if left.len() > 0 { sink.more(0, "more diagnostics", left.as_slice())? }
+    if hidden > 0 { sink.more(hidden as u64, "more diagnostics", left.as_slice())? }
     if more > 0 { sink.more(more as u64, "files not checked", "name a narrower PATH")? }
     defer var sum = List(u8).init(srv.alloc)
     ask.number(&mut sum, errors.truncate(u32))?

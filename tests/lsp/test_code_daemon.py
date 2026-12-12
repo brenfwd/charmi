@@ -127,6 +127,36 @@ class CodeDaemon(unittest.TestCase):
         self.assertGreaterEqual(analyses(r.stderr), 1)
         self.assertEqual(r.stdout, self.charmi("code", "--no-daemon", "doc", "src/util.charmi:helper").stdout)
 
+    def test_an_edit_keeps_the_warm_state_and_a_new_file_does_not(self):
+        self.charmi("code", "--daemon", "hover", "src/util.charmi:2:helper")
+        self.charmi("code", "diag", "src/main.charmi")
+        self.write("src/util.charmi", "/// Triples `n`.\npub fn helper(n: i32) i32 { n *% 3 }\n")
+        for verb in (["doc", "src/util.charmi:helper"], ["diag", "src/main.charmi"], ["refs", "src/util.charmi:helper"]):
+            self.assertEqual(self.charmi("code", *verb).stdout, self.charmi("code", "--no-daemon", *verb).stdout, verb)
+        status = self.charmi("daemon", "status").stdout
+        self.assertIn("fresh states: 1\n", status)
+        self.assertIn("states kept across an edit: 1\n", status)
+        self.write("src/extra.charmi", "pub fn extra() i32 { 1 }\n")  # a new file: the package changed shape
+        self.charmi("code", "hover", "src/util.charmi:2:helper")
+        self.assertIn("fresh states: 2\n", self.charmi("daemon", "status").stdout)
+
+    def test_a_warm_diag_answers_again(self):
+        self.write("src/bad.charmi", "pub fn broken() i32 { \"text\" }\n")
+        want = self.charmi("code", "--no-daemon", "diag", "src/bad.charmi")
+        for _ in range(2):
+            got = self.charmi("code", "--daemon", "diag", "src/bad.charmi")
+            self.assertEqual((got.returncode, got.stdout), (want.returncode, want.stdout), got.stderr)
+
+    def test_a_client_in_another_directory_gets_its_own_paths(self):
+        argv = server_argv()[:-1] + ["code", "hover", "util.charmi:2:helper"]
+        src = os.path.join(self.work, "src")
+        run = lambda *flag: subprocess.run(argv + list(flag), cwd=src, env=self.env, capture_output=True, text=True,
+                                           timeout=TIMEOUT, check=False)
+        self.charmi("code", "--daemon", "hover", "src/util.charmi:2:helper")  # the daemon's state is warm already
+        want, got = run("--no-daemon"), run("--daemon")
+        self.assertEqual((got.returncode, got.stdout), (0, want.stdout), got.stderr)
+        self.assertTrue(got.stdout.startswith("util.charmi\n"), got.stdout)
+
     def test_q_scripts_carry_their_stdin(self):
         script = "hover src/util.charmi:2:helper\noutline src/util.charmi\n"
         want = self.charmi("code", "--no-daemon", "q", stdin=script)

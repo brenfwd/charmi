@@ -38,6 +38,8 @@ FILES = {
     "src/bad.charmi": """\
         pub fn broken() i32 { "text" }
         """,
+    # Not Charmi: `symbols` must not list it.
+    "src/native.c": "fn helper_c(void) {}\n",
 }
 # Bytes a verb may print per answered name (the table in the design: tokens x 4 bytes).
 HOVER_BUDGET = 60 * 4 * 3
@@ -118,6 +120,49 @@ class CodeCli(unittest.TestCase):
         self.assertIn("== hover src/util.charmi:2:helper", r.stdout)
         self.assertIn("== outline src/util.charmi", r.stdout)
         self.assertIn("analyses=1", r.stderr)  # one document, analyzed once for both answers
+
+    def test_a_second_diag_in_one_session_still_answers(self):
+        # The second `diag` finds the analysis current: it must still print the diagnostics (it printed "no semantic
+        # answer" when only a fresh analysis published them).
+        r = self.code("q", stdin="diag src/bad.charmi\ndiag src/bad.charmi --severity error\n")
+        first, second = r.stdout.split("== diag src/bad.charmi --severity error\n")
+        self.assertIn("error T0001", first)
+        self.assertIn("error T0001", second)
+        self.assertNotIn("no semantic answer", r.stdout)
+
+    def test_diag_counts_what_it_does_not_print(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "many.charmi"), "w", encoding="utf-8") as f:
+                f.write("".join(f'pub fn f{i}() i32 {{ "text" }}\n' for i in range(25)))
+            argv = server_argv()[:-1] + ["code", "diag", "many.charmi"]
+            r = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, timeout=TIMEOUT, check=False)
+        self.assertIn("  +5 more diagnostics: T0001\n", r.stdout)  # 20 printed, the rest counted, codes once
+
+    def test_symbols_reads_text_only_and_prints_targets(self):
+        r = self.code("symbols", "help", "--stats")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "src/util.charmi\n  2 fn helper\n")
+        self.assertIn("analyses=0", r.stderr)
+        r = self.code("symbols", "point", "--kind", "struct")
+        self.assertEqual(r.stdout, "src/util.charmi\n  4-7 struct Point\n")
+
+    def test_fix_outside_a_package_says_what_to_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = server_argv()[:-1] + ["code", "fix", "--dry-run"]
+            r = subprocess.run(argv, cwd=tmp, capture_output=True, text=True, timeout=TIMEOUT, check=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(r.stderr.startswith("error: no charmi.toml here or above"), r.stderr)
+
+    def test_status_names_the_standard_library(self):
+        r = self.code("status")
+        std = r.stdout.split("std: ", 1)[1].strip()
+        self.assertTrue(os.path.isfile(os.path.join(std, "env.charmi")), r.stdout)
+
+    def test_write_verbs_take_the_daemon_flags(self):
+        for flag in ("--no-daemon", "--daemon"):
+            r = self.code("fix", "--dry-run", flag)
+            self.assertNotIn("usage", r.stderr, flag)
+            self.assertIn(r.returncode, (0, 1), (flag, r.stderr))
 
 
 if __name__ == "__main__":

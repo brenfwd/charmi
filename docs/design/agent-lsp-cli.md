@@ -110,14 +110,18 @@ without it, byte for byte.
   and receives the exit status, stdout and stderr.  The daemon runs the same code as one-shot with warm state behind
   it.  A build, check, test or run is a child process on the client's own descriptors (`SCM_RIGHTS`), so a terminal
   stays a terminal and Ctrl-C kills the run.
-- **Transport.**  A Unix socket in `$XDG_RUNTIME_DIR/charmi/` (else `/tmp/charmi-UID/`); the peer's uid is checked on
+- **Transport.**  A Unix socket in `$XDG_RUNTIME_DIR/charmi/` (else, or when that path is too long for a socket,
+  `/tmp/charmi-UID/`, the uid in 16 hex digits); the peer's uid is checked on
   every connection.  A client that finds no daemon takes a `flock` on `<sock>.lock`, connects again (another client may
   have won), removes a stale socket, and spawns the daemon; the daemon unlinks its socket while holding the lock when
   it stops, so a starting client never races it.  The races (two starters, a stopper against a starter, a client
   connecting during shutdown) are modelled in `specs/tla/daemon/` and checked with `./x tla check`.
 - **Truth is the disk, validated on every job.**  Before a job runs, the workspace's sources are stat-ed and their
-  fingerprint compared with the one the cached state was built from; any difference starts a fresh state.  A lost
-  file-change event costs latency, never correctness.
+  fingerprint compared with the one the cached state was built from.  Only file contents changed: the state is kept,
+  its open documents re-read from disk and every analysis marked stale (the reference indexes check file texts
+  themselves); a file added, removed or renamed, or a changed `charmi.toml`: a fresh state.  A lost file-change event
+  costs latency, never correctness.  The first query after an edit still re-runs one whole front analysis of the
+  program (sema has no per-module reuse yet), so on the compiler's own tree it costs a cold analysis.
 - **Memory.**  The cached states are held under a budget (`charmc daemon serve --memory MIB`, default 4096); after each
   job the least recently used workspace states are dropped, and everything is shed above 70% of the cgroup's limit.
   `oom_score_adj` is 1000, so a cache dies before an agent does.  The daemon exits after ten idle minutes, when asked,

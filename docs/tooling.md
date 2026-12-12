@@ -526,9 +526,9 @@ again).
 
 ## `charmi code`: semantic queries
 
-`charmi code --help` lists the verbs and targets (`charmi help code` does not).  `charmi code VERB TARGET...` answers
-from the language server's engine (the same code as the editor), one-shot and in
-process: `find`, `refs`, `hover`, `doc`, `members`, `outline`, `symbols`, `diag`, `actions`, `status`, and `q` (one verb
+`charmi code --help` (or `charmi help code`) lists the verbs and targets.  `charmi code VERB TARGET...` answers
+from the language server's engine (the same code as the editor), one-shot and in process, or through the build
+daemon (`charmi daemon start`, below and docs/design/agent-lsp-cli.md "Build daemon") with the same output: `find`, `refs`, `hover`, `doc`, `members`, `outline`, `symbols`, `diag`, `actions`, `status`, and `q` (one verb
 per stdin line, one session); the write verbs are `fix`, `imports`, `rename`, `move`, `apply` and `undo` (below).  In
 the Charmi repository, `./x hover|def|sig|check FILE` forward to it (`code hover|find|doc|diag`).
 
@@ -550,7 +550,18 @@ the last record `{"t":"summary"}`).  A truncated answer ends with the flag that 
 `--stats` (after the verb) prints the counted work on stderr (`analyses= docs= bytes_out=`).  Exit codes: 0 answered, 1
 findings, 2 usage
 or an unknown or ambiguous target, 5 no semantic answer (the file does not analyze).  `refs` and `find` analyze every
-package file that spells the name, so over the compiler's own tree they take as long as a `charmi check`.
+package file that spells the name (in the std tree: every std file), so a first one over the compiler's own tree
+takes about as long as a `charmi check`; through the daemon the next ones reuse the indexes.  `symbols` reads
+declaration lines from the text alone (formatted code), every `.charmi` file under the PATHs, no analysis.  `status`
+prints the standard library that answers.  The write verbs always run in process (`--daemon` is accepted and
+ignored); `fix` with no PATH needs a `charmi.toml` here or above.
+
+The daemon (opt in with `[daemon] enabled = true` in `$XDG_CONFIG_HOME/charmi/config.toml`, or `--daemon` on one
+command) keeps each workspace's analyses and reference indexes warm.  An edited file keeps that state (its open
+documents are re-read, the analyses that read it are redone); an added, removed or renamed `.charmi` file or a changed
+`charmi.toml` starts the workspace afresh.  `charmi daemon status` counts both (`fresh states`, `states kept across an
+edit`).  Its socket is in `$XDG_RUNTIME_DIR/charmi/` when that path is short enough for a unix socket (about 60
+bytes), else in `/tmp/charmi-<uid as 16 hex digits>/`.
 
 ## Lint levels: `[lints]`
 
