@@ -1,6 +1,6 @@
 # backend/link/: from objects to an executable
 
-Layer 7.  Depends on: `base`, `source`, `diag`, `target`, `backend/obj`.  Milestone 1.  The requirements are
+Layer 7.  Depends on: `base`, `source`, `diag`, `targets`, `backend/obj`.  Milestone 1.  The requirements are
 section 8.3 of the specification: static position-independent executables on Linux against the pinned C library,
 the start-up entry, the main-thread stack, the WebAssembly module, macOS against the system library.
 

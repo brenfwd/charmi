@@ -1,6 +1,6 @@
 # bindgen/: bindings from C headers
 
-Layer 10.  Depends on: `base`, `source`, `diag`, `target`, `fmt`.  Milestone 7.
+Layer 10.  Depends on: `base`, `source`, `diag`, `targets`, `fmt`.  Milestone 7.
 Behaviour: the `charmc bindgen` section of the documentation, its golden suite (`tests/bindgen`), and the FFI
 rules of chapter 7 of the specification.
 

@@ -148,7 +148,7 @@ A directory may import from directories in lower layers and from `std`.  `M` is 
 | 0 | `base/` | typed ids, flat arrays, bit sets, stable hashing, interned symbols, small utilities std lacks | 0 |
 | 1 | `source/` | files, bytes, line tables, positions and spans, the overlay for unsaved editor text | 0 |
 | 1 | `diag/` | diagnostics as values, the code table, per-job buffers, ordering, renderers (human, short, JSON) | 0 |
-| 1 | `target/` | target triples, CPU features, data layout facts, object format and C ABI selection | 0 |
+| 1 | `targets/` | target triples, CPU features, data layout facts, object format and C ABI selection | 0 |
 | 2 | `syntax/` | tokens, lexer, tree, parser, tree text form, token-level queries | 0 |
 | 2 | `project/` | `charmi.toml`, packages, source roots, features and options, the lock file (data only) | 1 |
 | 3 | `index/` | per-file declaration index, lexical scopes, imports, the module graph | 1 |
@@ -187,7 +187,7 @@ tested from fixture files before the earlier stage exists.
 
 | M | Result | Acceptance |
 |---|---|---|
-| 0 | Foundations: `base`, `source`, `diag`, `target`, `syntax`, and `fmt` as the parser's first client | every `.charmi` file in the repository parses with no diagnostic and round-trips; the formatter corpus (`tests/fmt`) passes; the syntax-error reject cases report the expected code and line |
+| 0 | Foundations: `base`, `source`, `diag`, `targets`, `syntax`, and `fmt` as the parser's first client | every `.charmi` file in the repository parses with no diagnostic and round-trips; the formatter corpus (`tests/fmt`) passes; the syntax-error reject cases report the expected code and line |
 | 1 | A program without std runs: index, queries, core types, bodies without generics, CIR, LIR, x86-64, ELF, link | the run and reject cases that import nothing pass under the native back end |
 | 2 | The safety analyses: linearity, borrows, ranges and proofs, recursion and stack bounds | every reject case of those families that needs no std; CIR fixture suites written from chapters 4 and 5 |
 | 3 | Compile time: the interpreter, generics, interfaces, macros, reflection; std compiles | the whole corpus under the native back end; std's own tests |

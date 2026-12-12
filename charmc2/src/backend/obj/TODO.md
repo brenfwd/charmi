@@ -1,6 +1,6 @@
 # backend/obj/: relocatable object files
 
-Layer 7.  Depends on: `base`, `target`.  Milestone 1 (ELF), 5 (Mach-O).
+Layer 7.  Depends on: `base`, `targets`.  Milestone 1 (ELF), 5 (Mach-O).
 
 Writes the objects the native back end produces.  (The LLVM back end gets its objects from LLVM.)  No LLVM, no
 external tool.

@@ -1,6 +1,6 @@
 # analysis/callgraph/: checks over the whole program
 
-Layer 6.  Depends on: `base`, `source`, `diag`, `target`, `types`, `cir`.  Milestone 2.
+Layer 6.  Depends on: `base`, `source`, `diag`, `targets`, `types`, `cir`.  Milestone 2.
 The rules are section 5.5 of the specification (recursion and stack bounds), the `@no_trap` rule of chapter 5,
 and the target rule of section 8.3 (a call that reaches a module the target cannot support).
 
