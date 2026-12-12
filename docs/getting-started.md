@@ -19,7 +19,7 @@ There are no binary releases yet: you build `charmi` from this repository. You n
   kernel headers and linker);
 - git, and network access for the first build: the pinned sources and the seed are downloaded once, checked against
   their sha256 and cached under `~/.cache/charmi/`;
-- about 8 GB of free memory (each build step peaks near 3 GB).
+- about 8 GB of free memory (each build step peaks near 3 GB) and 10 GB of disk (the caches take about 7.5 GB).
 
 Then, in the checkout:
 
@@ -34,7 +34,7 @@ sources: LLVM-libc, libc++, aws-lc, SQLite and others, and LLVM itself for the c
 about 25 minutes on a 16-core machine, and it runs once. `make compiler` then builds `charmc`: the compiler is
 written in Charmi, so the build starts from a seed (a WebAssembly build of an earlier compiler, pinned by sha256
 in `third_party/deps.toml`), which compiles a native stage 1, which compiles the current tree. That takes about 6
-minutes the first time with [wasmtime](https://wasmtime.dev) installed (several more without it), 2 to 3 minutes
+minutes the first time with [wasmtime](https://wasmtime.dev) installed (about 16 without it), 2 to 3 minutes
 for a changed tree, and nothing for an unchanged one: results are cached in `~/.cache/charmi-chain/`.
 [bootstrap.md](bootstrap.md) explains the seed and how to check that the compiler reproduces itself.
 

@@ -126,8 +126,8 @@ on to tests, dependencies and release builds.
 | A C compiler | `clang`, else `cc` |
 | [zig](https://ziglang.org) 0.14 (Linux only) | LLVM-libc is built with its Linux kernel headers and linker |
 | git, and the network once | the pinned sources and the seed are downloaded, checked against their sha256 and cached |
-| About 8 GB of free memory | each build step peaks near 3 GB |
-| Optional: [wasmtime](https://wasmtime.dev) | runs the seed in about a minute; without it a bundled C interpreter takes several |
+| About 8 GB of free memory, 10 GB of disk | each build step peaks near 3 GB; the caches take about 7.5 GB |
+| Optional: [wasmtime](https://wasmtime.dev) | runs the seed in about a minute; the bundled C interpreter needs about ten |
 | Optional: [Bun](https://bun.sh) and `code` on `PATH` | only for the VS Code extension |
 
 ### What `make install` builds
@@ -141,7 +141,8 @@ Charmi links nothing from the host: every program it builds, the compiler includ
 2. **The compiler** (`make compiler`, the same as `./x bootstrap`): the build starts from a seed, a WebAssembly
    build of an earlier `charmc` that is pinned by sha256 in `third_party/deps.toml` and downloaded from this
    repository's releases. The seed compiles a native stage 1, and stage 1 compiles the current tree. About 6
-   minutes the first time, 2 to 3 for a changed tree, nothing for an unchanged one (`~/.cache/charmi-chain`).
+   minutes the first time with wasmtime (16 without), 2 to 3 for a changed tree, nothing for an unchanged one
+   (`~/.cache/charmi-chain`).
 3. **The install**: a copy of the compiler and a snapshot of `std/` in `~/.local/share/charmi/<build>/` (the three
    latest builds are kept), with `charmi` and `charmc` (one program under two names) linked from `~/.local/bin`.
    `make install PREFIX=/usr/local` installs elsewhere. `charmi` finds the standard library beside itself;
