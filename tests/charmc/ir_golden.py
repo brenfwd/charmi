@@ -57,7 +57,11 @@ FAST_PARTS = (
 
 
 # Inputs `check` cannot compile alone: they need a module a build step generates.
-SKIP = ("tests/test/bindgen_tests.charmi",)
+SKIP = (
+    "tests/test/bindgen_tests.charmi", "tests/run/bindgen_clib.charmi", "tests/run/bindgen_regress.charmi",  # `clib` is generated
+    "examples/notes/api/",  # a package without an entry module
+    "tests/run/std_linear_dyn_box_ref_ok.charmi",  # does not compile on its own: `assert` is not in scope (N0001)
+)
 
 
 class Input:
