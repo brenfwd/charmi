@@ -25,6 +25,22 @@ check, test and lint.  `charmc2/tests/layers.tsv` is the table of allowed import
 - Sizes: a record that exists once per token, node, type or instruction states its size in bytes in its doc
   comment, and a test asserts it.
 
+## Deliberate differences from the installed compiler
+
+The corpus is the oracle, with one refinement: where a test pins a code or a text, the new compiler reproduces
+it until the old one is gone; where nothing pins it and the specification or the code table has the better
+answer, the new compiler does the better thing from the start.  Decided so far (each belongs to the directory
+that reports it; if a corpus case turns out to pin the old behaviour, move the item to the list below):
+
+- `break` with a value in a `while` or `for` reports the code the table has for exactly that, not the general
+  type-mismatch code.
+- The help of the not-implemented-method diagnostic on floats names `bit_cast`; the help that writes an error
+  union writes it as `E!T`; the help of the compile-time side-effect diagnostic says what section 6.1 says
+  (compile-time code may create and consume linear values; its result may not be one).
+- A `select` evaluated at compile time is reported at the `select` keyword, not inside the standard library.
+- An unknown key in any table of `charmi.toml`, `[package.dist.hooks]` included, is a diagnostic.
+- A `closed()` arm alone in a `select` is accepted (the table's summary is corrected to match).
+
 ## After the flip (changes of behaviour that wait until the old compiler is gone, because the corpus must pass
 on both until then)
 
