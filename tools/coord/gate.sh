@@ -189,7 +189,6 @@ export CHARMI_REQUIRE_CHARMC=1
 # and a full quota failed a train's builds with EDQUOT "cannot write main.o" (080eb0a0b, 2026-11-16).
 export TMPDIR=${CHARMI_CI_TMPDIR:-$HOME/.cache/charmi-tmp/ci}
 mkdir -p "$TMPDIR"
-export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
 t0=$(date +%s)
 
 charmi_scope
@@ -234,18 +233,13 @@ if [ "$a" -ne 0 ] && [ "$tag" = full ]; then
     others=$(sed -n '/^ci.sh stage/,$p' "$L/g-main.log" | grep -E ' FAIL ' | grep -vc 'performance (serial)' || true)
     if [ "$others" -eq 0 ] && sed -n '/^ci.sh stage/,$p' "$L/g-main.log" | grep -q 'performance (serial) *FAIL'; then
         echo "PERF RETRY 1 at load $(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo ?)"
-        if grep -q -e '--remote=' ci.sh && echo ",${CHARMI_CI_REMOTE#*:}," | grep -q ',performance,'; then
-            # shellcheck disable=SC2086
-            $SCOPE timeout 1800 ./ci.sh --only=performance > "$L/g-perf1.log" 2>&1
-        else
-            # A budget failure is checked on a quiet machine (CLAUDE.md): wait up to 10 min for the 1-min load to
-            # drop below 6, as master-ci does.  A retry at load 11 failed std.json parse (43 MB/s of 50) on load
-            # alone (8c22beb8d, 2026-11-16).
-            w=0; while [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 600 ]; do sleep 30; w=$((w+30)); done
-            echo "PERF RETRY 1 runs at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s"
-            # shellcheck disable=SC2086
-            ( flock 7; $SCOPE timeout 1200 uv run python tests/run_tests.py --perf ) 7>"$HOME/.cache/charmi-tmp/perf.lock" > "$L/g-perf1.log" 2>&1
-        fi
+        # A budget failure is checked on a quiet machine (CLAUDE.md): wait up to 10 min for the 1-min load to
+        # drop below 6, as master-ci does.  A retry at load 11 failed std.json parse (43 MB/s of 50) on load
+        # alone (8c22beb8d, 2026-11-16).
+        w=0; while [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 600 ]; do sleep 30; w=$((w+30)); done
+        echo "PERF RETRY 1 runs at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s"
+        # shellcheck disable=SC2086
+        ( flock 7; $SCOPE timeout 1200 uv run python tests/run_tests.py --perf ) 7>"$HOME/.cache/charmi-tmp/perf.lock" > "$L/g-perf1.log" 2>&1
         if [ $? -eq 0 ]; then
             a=0
             echo "PERF RETRY 1 PASS (only the performance stage had failed)"

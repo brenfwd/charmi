@@ -23,7 +23,7 @@ The user-facing CLI is `charmi` (build, check, test, run, fuzz, vendor, tree, ta
 - `docs/` — `spec/` (chapter 11 = phase/slice tracker), `decisions.md` (D-NNNN log, ~24k lines), `backlog.md`, `std/`,
   `internals/`, `idioms.md`, `bootstrap.md`, `lsp.md`, `checklists/` (~150 slice checklists), ergonomics write-ups.
 - `tools/` — `affected.py` (path → CI stages, `--gate`), `irhash.py` (IR-hash oracle for cross/static),
-  `wasm_seed.py`, `master_ci.sh`, `ci_remote*.sh`, `llvm_config.py`, and `coord/` (`./x` helpers: `gate.sh`,
+  `wasm_seed.py`, `master_ci.sh`, `llvm_config.py`, and `coord/` (`./x` helpers: `gate.sh`,
   `gatepush.sh`, `merge_queue.py`, `clean_wave.py`, `seed_step.py`, `rebase_auto.sh`, `regen.sh`, `decisions.py`,
   `publish_o2.sh`, `charmc-slot`).
 
@@ -43,7 +43,6 @@ The user-facing CLI is `charmi` (build, check, test, run, fuzz, vendor, tree, ta
 - Gates: `./x gate [smoke|full]` (`tools/coord/gate.sh`); `./x land [auto|smoke|full]` (`tools/coord/gatepush.sh`);
   `./x queue add|edit|list|stats|run|rm|restart|status` (the hybrid landing queue, `tools/coord/queue_runner.py`). master-ci (`charmi-master-ci.timer`) runs the full tier on
   every new trunk, bisects a red one to `master-ci/culprit`, and moves the `green` tag on a green one.
-- Remote: `machost` (M4 Mac) can take stages via `--remote=` (check `machost-health`).
 
 ## Phases
 - **Phase 11 — ergonomics** (`docs/checklists/phase11-ergonomics.md`, slices 11a–11ab): language and std features

@@ -187,7 +187,7 @@ class FakeSteps:
         if self.rerun_always_red:
             return False, self.spot_red_output(["master"])
         if self.rerun_times_out_without_a_red_file and not red:
-            return False, "x test --local: no result in 1800 s"
+            return False, "x test: no result in 1800 s"
         return not red, self.spot_red_output(red)
 
     def quick(self):
@@ -1177,23 +1177,17 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual((code, self.entry_data("b")["clashes"]), (0, {}))
         self.assertNotIn("WARNING", out)
 
-    def run_add_smoke(self, exit_code, flags=(), machost=False):
-        """`add --smoke` in a checkout of lane a, ci.sh replaced by a stand-in that exits with exit_code; machost
-        usable or not (never probed), its `./x remote` run answering remote_code."""
+    def run_add_smoke(self, exit_code, flags=()):
+        """`add --smoke` in a checkout of lane a, ci.sh replaced by a stand-in that exits with exit_code."""
         real_run = subprocess.run
-        self.remote_cmd = None
 
         def run(cmd, *rest, **kw):
-            if cmd[0].endswith("/x") and cmd[1:2] == ["remote"]:
-                self.remote_cmd = cmd
-                return mock.Mock(returncode=self.remote_code)
             if cmd[0] == "./x":
                 self.smoke_cmd = cmd
                 return mock.Mock(returncode=exit_code)
             return real_run(cmd, *rest, **kw)
         out = io.StringIO()
-        with mock.patch.object(qr.subprocess, "run", run), mock.patch.object(qr, "machost_usable", lambda: machost), \
-                contextlib.chdir(self.main), \
+        with mock.patch.object(qr.subprocess, "run", run), contextlib.chdir(self.main), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             return qr.main(["add", "a", "--no-start", *flags, "--tests", "std.x"])
 
@@ -1207,20 +1201,6 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual(self.lanes("pending"), ["a"])
         self.assertIn("GATE_TESTS=std.x", self.smoke_cmd)
         self.assertTrue(self.entry_data("a")["smoke"])
-
-    remote_code = 0
-
-    def test_smoke_runs_the_lane_tests_on_machost_when_usable(self):
-        self.commit("a", "a.txt", "a\n")
-        git(self.main, "checkout", "-q", "a")
-        self.addCleanup(git, self.main, "checkout", "-q", "master")
-        self.remote_code = 1
-        self.assertEqual(self.run_add_smoke(0, ["--smoke"], machost=True), 1)  # red there: not queued, ci.sh not run
-        self.assertEqual(self.remote_cmd[1:], ["remote", "q", "test", "std.x"])
-        self.remote_code = 0
-        self.assertEqual(self.run_add_smoke(0, ["--smoke"], machost=True), 0)
-        self.assertIn("GATE_TESTS=", self.smoke_cmd)  # the local smoke no longer runs them
-        self.assertNotIn("GATE_TESTS=std.x", self.smoke_cmd)
 
     def test_smoke_is_opt_in(self):
         self.commit("a", "a.txt", "a\n")
@@ -1719,15 +1699,6 @@ class RobustnessTest(unittest.TestCase):
         self.assertNotIn("--no-fork", rt.build_arg_parser().format_help())
 
 
-class SmokeRoutingTests(unittest.TestCase):
-    def test_lane_tests_go_to_machost_when_usable(self) -> None:
-        self.assertEqual(qr.smoke_plan("std.json tests.unit.test_x", True), (True, ""))
-
-    def test_everything_local_when_machost_is_down_or_no_tests(self) -> None:
-        self.assertEqual(qr.smoke_plan("std.json", False), (False, "std.json"))
-        self.assertEqual(qr.smoke_plan("  ", True), (False, "  "))
-
-
 class FormattableTests(unittest.TestCase):
     def test_only_the_trees_preflight_formats(self) -> None:
         paths = ["std/json.charmi", "charmc/src/cli.charmi", "editors/vscode/test/grammar/spec/3.5-interfaces.charmi",
@@ -1933,7 +1904,7 @@ class SpotFailuresTest(unittest.TestCase):
 
 class RerunInconclusiveTest(unittest.TestCase):
     def test_a_timeout_and_a_failed_dev_build_say_nothing_about_the_tests(self):
-        self.assertTrue(qr.rerun_inconclusive("x test --local: no result in 1800 s"))
+        self.assertTrue(qr.rerun_inconclusive("x test: no result in 1800 s"))
         self.assertTrue(qr.rerun_inconclusive("dev build failed\nerror"))
         self.assertFalse(qr.rerun_inconclusive("FAIL     run/x.charmi"))
 
@@ -2010,7 +1981,7 @@ class DevRerunTest(unittest.TestCase):
         self.steps.dev_rerun(["run/a.charmi"])
         self.assertEqual([s for s, _, _ in self.ran], ["dev build", "dev re-run"])
         argv, env = self.ran[1][1], self.ran[1][2]
-        self.assertEqual(argv[1:], ("test", "--local", "-k", "run/a.charmi"))
+        self.assertEqual(argv[1:], ("test", "-k", "run/a.charmi"))
         self.assertEqual(env, {"CHARMC": os.path.join(self.worktree, "build", "dev", "charmc")})
         self.ran.clear()
         self.steps.dev_rerun(["run/a.charmi"])
@@ -2023,7 +1994,7 @@ class DevRerunTest(unittest.TestCase):
     def test_names_absent_from_the_tree_are_dropped_and_none_left_is_green(self):
         self.unmatched = ["run/new.charmi"]
         self.steps.dev_rerun(["run/new.charmi", "run/a.charmi"])
-        self.assertEqual(self.ran[-1][1][1:], ("test", "--local", "-k", "run/a.charmi"))
+        self.assertEqual(self.ran[-1][1][1:], ("test", "-k", "run/a.charmi"))
         self.ran.clear()
         ok, out = self.steps.dev_rerun(["run/new.charmi"])
         self.assertEqual((ok, self.ran), (True, []))
@@ -2048,7 +2019,7 @@ class DevRerunTest(unittest.TestCase):
         self.ran.clear()
         ok, out = self.steps.spot_rerun([["-k", "run/a.charmi"], ["-k", "run/b.charmi"]])
         self.assertEqual([s for s, _, _ in self.ran], ["spot re-run", "spot re-run"])  # no second build
-        self.assertEqual(self.ran[0][1][1:], ("test", "--local", "-k", "run/a.charmi"))
+        self.assertEqual(self.ran[0][1][1:], ("test", "-k", "run/a.charmi"))
         self.assertEqual(self.ran[0][2], {"CHARMC": os.path.join(self.worktree, "build", "dev", "charmc")})
         self.assertIn("$ ./x test -k run/b.charmi\nok", out)
         self.ran.clear()

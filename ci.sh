@@ -99,16 +99,6 @@
 # At the default on 16 cores the full tier peaks at about 5.5 GB of anonymous
 # memory (the cgroup's memory.stat, sampled every 10 s, 2026-11-03), inside
 # CLAUDE.md's 8 GB cap; it took 14 minutes on an idle host.
-# `--remote=HOST:STAGE,...` (or CHARMI_CI_REMOTE=HOST:STAGE,...; the full tier
-# only) runs those stages on another machine, beside the local ones
-# (tools/ci_remote.sh: HEAD is pushed over ssh to HOST:charmi-ci/repo.git and
-# tools/ci_remote_host.sh builds charmc there and runs `./ci.sh --only=...`);
-# their logs and rows come back into this run's, the row marked @HOST.  Only
-# host-independent stages go (REMOTE_OK below); a stage the remote does not
-# run (no connection, the host refused -- on battery, busy for
-# CHARMI_CI_REMOTE_WAIT s --, its chain build failed, the timeout) runs here
-# afterwards, with a WARN in its log: never a silent skip.  A tree with
-# uncommitted changes runs everything here (the remote gets the commit).
 # CHARMI_SHARD_TIMES=FILE records every shard's, corpus case's, compile's,
 # cross build's and example's seconds (the source of tests/run_tests.py's
 # UNIT_WEIGHTS and tests/run_lsp.py's LSP_WEIGHTS).
@@ -121,7 +111,6 @@ cd "$(dirname "$0")" || exit 2
 ORIGIN_TRUNK=origin/$(cat tools/TRUNK)  # the trunk (tools/TRUNK)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
-export CHARMI_OFFLOAD=0  # the gate runs its tests here (tools/xcli/remote.py maybe_offload)
 
 # The tier options (--quick, --charmc-only, --charmc-full, --bootstrap,
 # --affected [BASE], --no-preflight, --cache-smoke) are taken from any
@@ -129,7 +118,6 @@ export CHARMI_OFFLOAD=0  # the gate runs its tests here (tools/xcli/remote.py ma
 # (or, under --bootstrap, to bootstrap/verify.sh).
 quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; smoke=""; only=""
 no_preflight=""; cache_smoke=""; sample_seed=""; cache_rotate=""; no_variants=""
-remote=${CHARMI_CI_REMOTE:-}
 n=$#
 while [ "$n" -gt 0 ]; do
     a=$1
@@ -149,7 +137,6 @@ while [ "$n" -gt 0 ]; do
         --affected=*) affected=1; affected_base=${a#--affected=} ;;
         --smoke) smoke=1; quick=1 ;;
         --only=*) only=$(echo "${a#--only=}" | tr ',' ' ') ;;
-        --remote=*) remote=${a#--remote=} ;;
         --affected)
             affected=1
             # an optional BASE: the next argument when it names a commit
@@ -373,9 +360,7 @@ shards=$half; [ "$shards" -le 8 ] || shards=8
 export CHARMI_UNIT_JOBS CHARMI_LSP_JOBS CHARMI_EXAMPLES_JOBS
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/charmi-ci.XXXXXX") || exit 2
-remote_pid=""
-# (an early exit stops the remote run's driver and its ssh, which ends the remote side's output)
-trap '[ -z "$remote_pid" ] || kill $(descendants "$remote_pid") "$remote_pid" 2>/dev/null; rm -rf "$logs"' EXIT
+trap 'rm -rf "$logs"' EXIT
 # The stages' temporary files go below the logs too, so that none stays
 # behind when a stage is interrupted before it cleans up.
 mkdir "$logs/tmp" || exit 2
@@ -533,7 +518,6 @@ start() {
         "$@" > "$logs/$name.log" 2>&1
         echo $? > "$logs/$name.rc"
         secs=$(($(date +%s) - t0))
-        [ ! -s "$logs/$name.rsecs" ] || secs=$(cat "$logs/$name.rsecs")  # a remote stage's own (remote_stage)
         echo "$secs" > "$logs/$name.secs"
     ) &
     eval "pid_$name=$!"
@@ -545,9 +529,6 @@ start() {
 # maybe_start NAME LABEL COMMAND...: `start`, or, when --affected leaves the
 # stage out, a row `SKIP (not affected)` in the table.
 maybe_start() {
-    case " $remote_stages " in
-        *" $1 "*) start "$1" "$2" remote_stage "$@"; return ;;
-    esac
     if want "$1"; then
         start "$@"
         return
@@ -558,57 +539,6 @@ maybe_start() {
     echo "SKIP (not affected by the change against $affected_base)" > "$logs/$1.log"
     echo 0 > "$logs/$1.rc"
     echo 0 > "$logs/$1.secs"
-}
-
-# The remote stages (--remote, above): started first, so the remote's own chain
-# build overlaps this one.
-REMOTE_OK="corpus cache_twice std std_opt examples game_server game_server_load fmt lsp vscode performance"
-remote_host=""; remote_stages=""
-if [ -n "$remote" ] && [ -z "$quick" ] && [ -z "$charmc_only" ]; then
-    remote_host=${remote%%:*}
-    for s in $(echo "${remote#*:}" | tr ',' ' '); do
-        case " $REMOTE_OK " in
-            *" $s "*) want "$s" && remote_stages="$remote_stages $s" ;;
-            *) echo "ci.sh: --remote: $s is not offloaded (only $REMOTE_OK run remotely)" ;;
-        esac
-    done
-    if [ -n "$remote_stages" ] && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-        echo "ci.sh: --remote: uncommitted changes; every stage runs here (the remote gets HEAD's commit)"
-        remote_stages=""
-    fi
-    if [ -n "$remote_stages" ]; then
-        CHARMI_CI_REMOTE_TIMEOUT=${CHARMI_CI_REMOTE_TIMEOUT:-$(( $(scaled 3600) + 600 ))}
-        export CHARMI_CI_REMOTE_TIMEOUT
-        echo "ci.sh: REMOTE:$remote_stages on $remote_host (tools/ci_remote.sh)"
-        sh tools/ci_remote.sh "$remote_host" "$(echo $remote_stages | tr ' ' ',')" "$logs/remote" &
-        remote_pid=$!
-    fi
-fi
-# remote_stage NAME LABEL COMMAND...: stage NAME's log and status from the remote run; COMMAND (here) when the
-# remote did not run it.
-remote_stage() {
-    waited=0
-    # (the driver writes done in every case; this bound only covers a driver that died: its connect, push and run)
-    while [ ! -e "$logs/remote/done" ] && [ "$waited" -lt "$((CHARMI_CI_REMOTE_TIMEOUT + 1200))" ]; do
-        sleep 5; waited=$((waited + 5))
-    done
-    hdr=$(grep -m1 -F "==== ci.sh: $2 (" "$logs/remote/out" 2>/dev/null)
-    awk -v h="==== ci.sh: $2 (" 'index($0, h) == 1 { on = 1; next }
-        on && (/^==== ci.sh: / || /^ci.sh stage /) { exit } on' "$logs/remote/out" > "$logs/$1.rlog" 2>/dev/null
-    # (a stage the remote's --only left out has a SKIP row of its own: not run there)
-    if [ -n "$hdr" ] && ! grep -q '^SKIP (not affected' "$logs/$1.rlog"; then
-        echo "ci-remote: run on $remote_host"
-        cat "$logs/$1.rlog"
-        echo "$hdr" | sed -n 's/.*(\([0-9]*\) s, exit [0-9]*) ====$/\1/p' > "$logs/$1.rsecs"
-        echo "@$remote_host" > "$logs/$1.where"
-        return "$(echo "$hdr" | sed -n 's/.* s, exit \([0-9]*\)) ====$/\1/p')"
-    fi
-    echo "ci-remote: WARN: $remote_host did not run this stage" \
-        "($(cat "$logs/remote/status" 2>/dev/null || echo "no answer after $waited s")); running it here"
-    sed 's/^/ci-remote: | /' "$logs/remote/out" 2>/dev/null | tail -15
-    echo "(here: $remote_host did not run it)" > "$logs/$1.where"
-    shift 2
-    "$@"
 }
 
 # Fail-fast preflight (tools/preflight.py, D-2481): tracked scratch/* files,
@@ -867,14 +797,12 @@ for name in $stages; do
         continue
     fi
     why=$(sed -n 's/^CI-SKIP: //p' "$logs/$name.log" 2>/dev/null | head -1)
-    where=$(cat "$logs/$name.where" 2>/dev/null)
-    where=${where:+ $where}  # a remote stage's host (--remote)
     if [ "$rc" -eq 0 ] && [ -n "$why" ]; then
-        printf '  %-24s SKIP (%s) %s%s\n' "$label" "$why" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)" "$where"
+        printf '  %-24s SKIP (%s) %s\n' "$label" "$why" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
         continue
     fi
     if [ "$rc" -eq 0 ]; then result=PASS; else result=FAIL; fi
-    printf '  %-24s %-7s %s%s\n' "$label" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)" "$where"
+    printf '  %-24s %-7s %s\n' "$label" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
 done
 if [ -n "$charmc_stages" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.secs" ] && \
         [ ! -e "$logs/corpus.skip" ] && [ ! -e "$logs/charmc.skip" ]; then

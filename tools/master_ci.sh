@@ -82,7 +82,7 @@
 # steps run at CPU/IO weight 1 with 2 jobs, each in a scope unit of its own (stopped as a whole by a mid-step stop).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
-# Environment: CHARMI_CI_REMOTE (default empty: every stage runs here), CHARMI_MASTER_REPO (default $HOME/source/charmi: where origin is fetched),
+# Environment: CHARMI_MASTER_REPO (default $HOME/source/charmi: where origin is fetched),
 # CHARMI_MASTER_WORKTREE (default $HOME/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
 # no -e: a=$? and b=$? keep the stages' statuses; a failed stage is a verdict, not an abort
 R=${CHARMI_MASTER_REPO:-$HOME/source/charmi}
@@ -342,9 +342,6 @@ export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
 # ci.sh's work files go to disk, not the /tmp tmpfs (per-user quota; EDQUOT on 080eb0a0b): as in gate.sh.
 export TMPDIR=${CHARMI_CI_TMPDIR:-$HOME/.cache/charmi-tmp/ci}
 mkdir -p "$TMPDIR"
-# Every stage runs here by default (no Mac offload); CHARMI_CI_REMOTE=HOST:STAGE,... opts back in.
-# The performance stage waits for load < 6 below instead.
-export CHARMI_CI_REMOTE=${CHARMI_CI_REMOTE-}
 # ci.sh's wall-clock cap (a hang stopper, not a budget): the full ci.sh plus a parallel --bootstrap took 7206 s at
 # load ~90 on d182ff04a with every stage still passing, so 2 h was too tight under load.
 MASTER_CI_CI_TIMEOUT=${MASTER_CI_CI_TIMEOUT:-14400}
@@ -451,7 +448,7 @@ bisect_check() {
     : > "$4"
     if [ "$2" = corpus ] && [ -n "$bisect_items" ]; then
         # shellcheck disable=SC2046,SC2086
-        step_run env $BISECT_ENV $BISECT_SCOPE timeout 3600 ./x test --local $(for t in $bisect_items; do echo "-k $t"; done) >> "$4" 2>&1
+        step_run env $BISECT_ENV $BISECT_SCOPE timeout 3600 ./x test $(for t in $bisect_items; do echo "-k $t"; done) >> "$4" 2>&1
         rc=$?
         [ "$rc" -ne 125 ] || return 2
         [ "$rc" -eq 0 ] || return 1
@@ -584,8 +581,8 @@ perf_retry() {
         && echo "$table" | grep -q 'performance (serial) *FAIL' || return 1
     for try in 1 2; do
         # CLAUDE.md: a budget failure is checked on an idle machine; wait (up to 30 min) for the 1-min load to
-        # drop below 6, as gate.sh does (not when the stage runs on the remote: ./ci.sh --only below sends it there)
-        w=0; while [ -z "$CHARMI_CI_REMOTE" ] && [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
+        # drop below 6, as gate.sh does
+        w=0; while [ "$(cut -d' ' -f1 /proc/loadavg | cut -d. -f1)" -ge 6 ] && [ $w -lt 1800 ]; do sleep 30; w=$((w+30)); done
         echo "PERF RETRY $try at load $(cut -d' ' -f1 /proc/loadavg) after waiting $w s" >> "$O/$sha.t2.log"
         # shellcheck disable=SC2086
         ( flock 7; $SCOPE timeout 1800 ./ci.sh --only=performance ) 7>"$T/perf.lock" \

@@ -40,9 +40,6 @@ COMMANDS = (
     Command("test", "test [targets...]", "Run any mix of std modules, charmc/*.charmi files, unittest modules, -k/corpus names (one summary), or quick tier", INNER,
             "build",
             needs_slice=True),
-    Command("remote", "remote [-t SECS] q test <targets...>",
-            "Opt-in: run a test command on machost (macOS arm64) from an rsynced copy; falls back to local when it is\n"
-            "unreachable or under 20% battery; only q test|test|try (never the gate)", INNER, "remote"),
     Command("preflight", "preflight [args...]", "10s fail-fast check: scratch/*, lint, fmt --check, and $STAGE1 check", INNER,
             "coord",
             needs_slice=True),
