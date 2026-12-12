@@ -18,9 +18,11 @@ file's contents.  It is computed per file, in parallel, and cached by the file's
   - **lexical scopes** of each body: for every name use, the local it refers to, or "not a local" (to be
     resolved by `sema/resolve`).  Hygiene marks (which macro expansion introduced a name) are part of a name's
     identity here.
-- `DeclPath`: the stable identity of a declaration: package, module path, the chain of nested item names (and a
-  disambiguator for unnamed items such as tests and closures, by order within the parent).  `DeclId` is its
-  interned 32-bit form for the session.  `stable_hash(DeclPath)`.
+- A declaration's stable identity is its path: package, module path, the chain of nested item names (and a
+  disambiguator for unnamed items such as tests and closures, by order within the parent).  The path table lives
+  below this directory, in `base.decl` (`DeclId`, `Segment`, `Decls` with `intern`, `parent`, `segment`,
+  `fingerprint`, `write_path`, `parse_path`), because `diag` and `types` name declarations too.  This directory
+  fills it and owns everything about what a declaration is.
 - `ModuleGraph`: from the project's source roots and every file's imports, which file each import path names
   (per the lookup rules of chapter 7), in which package; the diagnostics for an import that names nothing or is
   ambiguous or shadowed.  Built by following imports from the roots through a `source.Loader`, so only the
