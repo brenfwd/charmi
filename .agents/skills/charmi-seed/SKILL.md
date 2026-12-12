@@ -63,4 +63,7 @@ The steps by hand, and the reason for each: `./x doc bootstrap "Refreshing the s
   so `./ci.sh --quick` finds this before the refresh does.
 - `P0202`, or a stack overflow in stage 0: charmc's static stack bound outgrew `--main-stack` in
   `tools/wasm_seed.py`.  Raise the limit there, or shrink the frames that grew.
+- `seed-step` pushes a branch named like the release tag before `gh release create` (the release targets the seed's
+  commit).  Where pushing is not allowed, run it with `--no-upload` and create the release by hand with `--target`
+  a commit that is already on the remote; the asset is what deps.toml pins.
 - Cut the seed only from a green commit: a red trunk is fixed first.

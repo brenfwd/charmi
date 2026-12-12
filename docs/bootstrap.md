@@ -56,13 +56,15 @@ Measured on a 16-core x86-64 Linux host, from a fresh clone, with wasmtime:
 | Step | Time |
 |---|---|
 | `make vendored` (cold; later runs are cached) | 24 min |
-| stage 0: the seed compiles its own commit's source to LLVM IR | 62 s |
-| stage 1: clang compiles that IR and links it (the seed's commit as a native compiler) | 157 s |
-| head: stage 1 compiles this tree | 156 s |
-| `./x bootstrap` in all | 6 min 17 s |
+| stage 0: the seed compiles its own commit's source to LLVM IR | 50 s |
+| stage 1: clang compiles that IR and links it (the seed's commit as a native compiler) | 142 s |
+| head: stage 1 compiles this tree | 127 s |
+| `./x bootstrap` in all | 5 min 20 s |
 
 Stage 1 and the head compiler are cached in `~/.cache/charmi-chain`.  Without wasmtime, stage 0 under the bundled C
-interpreter took 605 s on the same machine (with other work running).
+interpreter took 605 s on the same machine (with other work running).  Stages 2 and 3 (`--verify`) take about
+130 s each.  The seed's own peak while it checks its own commit (`CHARMI_MEM_STATS=1`): 2.3 GiB of its 4 GiB, with
+the syntax trees freed before `lower` (also for `charmc check`).
 
 ## Checking the fixed point
 
