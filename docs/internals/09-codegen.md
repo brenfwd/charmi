@@ -1,294 +1,135 @@
-## Codegen (CIR -> LLVM IR via llvmlite)
+## Codegen (CIR -> LLVM IR text -> object)
 
-* What is emitted: `generate` takes
-  `emitted_program(prog)`, the functions and function tables the call graph
-  marked reachable at run time (`Function.reachable`, `VTable.reachable`;
-  both default to True for a program the call graph never saw, such as a
-  hand-built one), so a function only comptime code calls, or that no
-  root reaches, has no symbol in `--emit-llvm` or the object, and the trap
-  audit covers exactly what is emitted.  `--dump-cir` still prints every
-  lowered function and function table, an unreachable one after a `; not
-  reachable at run time` line (`cir.format_program`).
-* Every local is an `alloca` in the entry block; run `mem2reg`/`sroa` (new
-  pass manager) at all levels but `-O0 -g`, which runs no pass so every
-  statement keeps its line-table row; `-O2` runs the full O2 pipeline, `-Os` the
-  O2 pipeline on `optsize` functions with a smaller inline threshold and
-  no unrolling or vectorization; every run test and example is
-  verified at each level, with and without `-g`.
-* All functions `nounwind`; never `mustprogress`; no landing pads.
-* Frame sizes: every defined function carries
-  `"warn-stack-size"="0"` (`FrameSizeAttributes`), so LLVM's
-  prologue/epilogue inserter reports each non-empty frame through the
-  default diagnostic handler on standard error; `emit_object` emits in a
-  child process (`emit_capturing_stderr`, `os.fork`) whose file descriptor
-  2 is a temporary file, collects the sizes (`parse_frame_sizes`,
-  `FRAME_SIZE_RE`) into its `frames` argument and writes anything else LLVM
-  printed back to standard error; a child that LLVM ended (a fatal error
-  aborts, an error diagnostic exits) is a `CodegenError` with what it
-  printed (F0201).  `init_llvm` turns off x86's call-frame optimization
-  (`-no-x86-call-frame-opt`), whose `push`ed arguments would lie outside
-  the reported frames.
-* `@recursive` functions: `EnterRecursion` loads the
-  function's thread-local count `@"charmi:depth:<symbol>"`, stores it plus 1
-  and is `count < N and stacksave() >= @"charmi:stack_limit"` (both
-  thread-local `i64`s, `ModuleGen.thread_local_i64`); every `ret` of the
-  function stores the count minus 1 (`leave_recursion`); the start-up's
-  thread entry sets the limit to its stack pointer minus
-  `Options.main_stack` when the program has an `@recursive` function
-  (nothing of this is emitted otherwise).
-* The start-up (`StartupGen`): the Charmi `main` is the
-  internal, `noinline` `@"charmi:main"` (`MAIN_SYMBOL`, `llvm_symbol`);
-  the C `@main` maps a stack of `thread_stack_size(Options.main_stack)`
-  (the main thread's stack + `STACK_RESERVE` + `THREAD_SLACK`) above a
-  `STACK_ROUND` `PROT_NONE` guard (`mmap`, `mprotect`, on every
-  target), gives it to a POSIX thread with `pthread_attr_setstack`, joins
-  it and returns its result; the thread starts at `@"charmi:start"`
-  (`START_SYMBOL`), which takes the stack's lowest address from context
-  slot 7, measures the room below its stack pointer and either reports the
-  deficit (`main` unmaps the stack and maps a larger one, `START_TRIES` in
-  all) or sets the limit and calls `@"charmi:main"`.  With no thread: a line on standard
-  error, exit status `START_FAILED` (71).  With `-g` both get an artificial
-  `DISubprogram` (`DebugInfo.startup_subprogram`).  The driver links with
-  `-pthread`.
-* The test start-up (`StartupGen(.., tests)` when
-  `Program.test_main` is set): the C `@main(i32, ptr)` takes exactly one
-  decimal argument below `Program.test_count` (`parse_test_index`; else a
-  usage line on standard error and status `TEST_USAGE`, 2), stores it in
-  the context's fourth slot, and the thread calls the internal, `noinline`
-  `@"charmi:test_main"(i32 index)` instead of the Charmi `main` (which is
-  then an ordinary internal function nothing calls).  P0202's entry is
-  `charmi:test_main` (`driver.program_entry`).
-* Integer `add`/`sub`/`mul` and negation get `nsw` (signed) / `nuw`
-  (unsigned) exactly when the range analysis proved them
-  (`cir.Assign.proven`), else they are plain; a shift amount is brought to
-  the shifted value's width and masked to `bits - 1` unless proven in
-  range; divisions never get `exact`; no `llvm.assume`.
-  GEPs are `inbounds` for constant array elements and
-  for `IndexRef` / `TakeElem` / `MakeSlice` the range analysis proved
-  (`elem_gep(..., inbounds)`); loads of a `Range(T, lo, hi)` place carry
-  `!range !{T lo, T hi}` (`load_place`, `ModuleGen.range_metadata`; none
-  for a range covering all of `T`).  A `RangeType` is its base integer
-  everywhere else (`mem_type`, constants, casts, comparisons, DWARF); a
-  `MakeSlice` whose `ptr` is a slice uses its data pointer.  No index or
-  slicing ever emits a runtime check or a trap.
-* Integers: `iN`; `bool`: `i1`; `f32`/`f64`: `float`/`double` (plain IEEE
-  ops, ordered compares except `!=` = `une`, no fast-math flags);
-  `void`: `{}` in memory, no value in signatures (void functions return
-  `void`); `never` returns are followed by `unreachable`, and every call
-  whose result type is `never` is a `noreturn` call site (also an indirect
-  one, whose callee is a value).
-* `emit_object` parses each module into a fresh LLVM
-  context (`parse_and_verify(text, context)`), so identified struct types
-  are never renamed by what the process compiled before; struct and
-  function names of instances and constructed types (`Pair(i32, u8)`,
-  `charmi.max(i32)`) are quoted LLVM names; an instance's `DISubprogram`
-  name is `cir.Function.debug_name` (`max(i32)`).
-* Static data: a `cir.Const` whose value is a
-  `comptime.MemObject` is a pointer to `ModuleGen.static_global(obj)` --
-  `.static.N` in order of first use, private, constant, *not*
-  `unnamed_addr` (each has its own address at every optimization level),
-  aligned like `obj.ty`, its initializer `comptime.static_image(obj)`: the
-  bytes of the value in the type's layout (little endian, zero padding) as
-  `[size x i8]`, or a packed struct of byte runs and `ptr` relocations (to
-  other static objects or string literals); a `[]T` constant is `{ptr,
-  len}` over the object's whole array.
-* Views: a `DynType` is the literal struct `{ ptr, ptr
-  }` (reference, table).  `ModuleGen.declare_vtables` emits every
-  `cir.VTable` as a `private unnamed_addr constant` global named after it
-  (`vtable.File.Writer`, `.k` for a repeated spelling) in
-  `Program.vtables` order, typed `vtable_type(I)` -- the literal struct of
-  `I.view_layout`: a `ptr` per method slot, the constant slots, a `ptr`
-  per embedded interface -- its initializer the functions' addresses, the
-  constants (`ModuleGen.const_value`, shared with operands) and the
-  embedded tables' addresses.  `MakeView` is two `insertvalue`s; a view
-  call (`FunctionGen.view_call`) extracts the table, loads the slot
-  (`table_slot`, an `inbounds` GEP) as a pointer to `charmi_fn_type` of the
-  member's signature with an opaque `ptr` receiver, and calls it with the
-  extracted reference first (the concrete method itself: no thunk);
-  `ViewConst` loads a constant slot, `Upcast` one embedded-table pointer
-  per level; `Ref(*w)` is the view value itself (`view_of_deref`); a
-  `Cast` between views is no code.  `debuginfo.py`: a struct with `data`
-  and `vtable` pointer members.
-* References and raw pointers (also `?*T`, null = `ptr null`): opaque `ptr`.
-  String literals (`&[N]u8`): private constant arrays of N bytes plus
-  a NUL; the operand value is a pointer to the first byte.
-* Tuples: literal structs in declaration order; arrays: `[N x T]`;
-  `ProjIndex(i)` is a GEP `[0, i]` (`inbounds`); slices: `{ptr, i64}` (`ProjField` 0/1).
-  `MakeAggregate` is an `insertvalue` chain; `RepeatArray` a store loop into
-  the destination (no code for a zero-sized element); `MakeSlice` a GEP by
-  `start` elements plus two `insertvalue`s; `BitCast` stores the source
-  bits into the destination's memory at the destination's alignment
- ; `ptr_add`/`ptr_sub` are GEPs by elements, never `inbounds`
-  (spec 8.3: flags only for proven facts). `TakeElem` loads
-  (or, for an element over 64 bytes, copies) the element at a GEP
-  `[0, index]` into its destination; `IterEnd` emits nothing. Layout
-  (`types.align_of` / `size_of` / `struct_field_order`) is shared with sema.
-* Aggregates (arrays, structs, tuples, enums) larger than `codegen.INDIRECT_BYTES` (64) are never
-  first-class values: copies are `llvm.memmove`, literals are
-  stored per element, parameters are passed as a `ptr` the callee copies
-  from on entry, results go through a leading `sret` pointer argument.
-* Enums: the literal struct `{ iTAG, [n x iUNIT] }` of
-  `types.enum_layout` (`{ iTAG }` without payload bytes); niche enums
-  (`?&T`, `?&mut T`) and `?*T` are one `ptr`, null = `None`.  `MakeEnum`
-  stores the tag and the payload into the destination (a scratch slot if
-  the destination is behind a reference), `Discriminant` loads the tag (for
-  a niche: `zext (icmp eq p, null)`), `ProjVariant` is a GEP to the payload
-  area (the pointer itself for a niche).  `IndexRef` is a GEP into the
-  array / slice data; `OverflowOp` calls `llvm.{s,u}{add,sub,mul}.with.
-  overflow.iN`, whose `{iN, i1}` result is the `(T, bool)` tuple.
-  A payload that is itself a pointer (`E!&T`, `??&T`, `P(*u8)`) is stored
-  through the payload area addressed as `i8**` (`FunctionGen.typed_ptr`):
-  llvmlite cannot spell a typed pointer to the opaque `ptr`.
-* Structs: LLVM identified struct types named `struct.<Name>.<N>` (`N`: position in `Program.structs`, so the IR does not depend on what else the process compiled), fields
-  reordered by descending alignment (stable) unless `repr_c`;
-  `ProjField(i)` maps through the reordering.
-* Layout (`types.layout_of`: size and alignment in one pass) is cached on
-  each struct (`StructType.layout_info`: field order, size, alignment) and
-  enum (`EnumType.layout_cache`) the first time it is asked for, which sema
-  does only once every type is complete (`layout_ready`, after T0502), so
-  layouts cost linear time even for `?`^80 `T` or struct chains whose
-  fields share a type at every level.  The kind queries (`is_linear`,
-  `contains_ref`, `contains_mut_ref`) visit each nominal type once per
-  query for the same reason.
-* Function values: `FnType` is an opaque `ptr`; a function constant
-  is the opaque constant `ptr @f` (`ir.values.FormattedConstant`, so it
-  stores into any pointer slot); one LLVM function type per `(params, ret)`
-  (`ModuleGen.charmi_fn_type`, also used by `declare_function`); an
-  indirect call loads the callee as a typed function pointer
-  (`FunctionGen.indirect_callee`; a constant callee is a direct call) and
-  passes arguments exactly like a direct Charmi call (`sret`, large
-  parameters by pointer).  Closure structs are ordinary identified structs
-  (`%"struct.{closure@f.charmi:3:9}.N"`), their call functions ordinary
-  internal functions (`@"charmi.main.{closure#1}"`).
-* Symbols: `main` and `is_export` functions have external linkage; all other
-  Charmi functions are `internal` with the `symbol` given by lowering
-  (`charmi.<qualified name>` in the entry module, `charmi.<module>:<module>.<qualified
-  name>` in another one, e.g. `@"charmi.util:util.Point.new"`).
-  Externs are declared with their C name, once per name across modules
-  (sema guarantees identical signatures up to raw pointers' pointees, which
-  are all one `ptr`, F0105; a mismatch here is a
-  `CodegenInternalError`).
-* Variadic extern calls: integer arguments narrower than 32 bits are
-  sign/zero-extended to `i32`, `f32` to `double` (C default promotions).
-* `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
-  (default host; only little-endian targets with 64-bit pointers, else
-  F0201), `emit_llvm_path`, `debug` (`-g`),
-  `main_stack` (bytes), `target` (the
-  build's `targets.TargetInfo`; `create_target_machine` passes its
-  `llvm_cpu` / `llvm_features`; None is the generic CPU).
-* Float constants: a NaN is written as the hex of the double that holds it
-  (`ir.FormattedConstant`), so an f32 signalling NaN (its payload at the
-  top of the double's mantissa, `comptime.f32_from_bits`) keeps its bits
-  (llvmlite's own formatting would quiet it).
-* Debug information (`-g`; `charmi0/debuginfo.py`, an
-  extra module beside codegen): `ModuleGen.dbg` is a `debuginfo.DebugInfo`
-  (None without `-g`) holding the compile unit, the `DIFile`s and the type
-  nodes; `FunctionGen.run` creates the function's `DISubprogram`
-  (`debuginfo.Subprogram`), gives the entry block the function's line,
-  emits `llvm.dbg.declare` for parameters and named user locals after the
-  allocas, and sets `IRBuilder.debug_metadata` from every CIR
-  instruction's and terminator's span before generating it
-  (`FunctionGen.set_location`; no span keeps the current location), so
-  every LLVM instruction has a `!dbg` location (an `unreachable` is a
-  `codegen.LocatedUnreachable`, which prints it; llvmlite's does not).
-  Metadata nodes are uniqued by `DebugInfo.node` / `tuple` (child nodes by
-  identity), not by llvmlite's recursive hashing; `DILocalVariable`s are
-  distinct.  The compile unit has `nameTableKind: None` (no
-  `.debug_names`), `fn` types name their signature's types through the
-  forward-declaration guard of pointees, and sizes / offsets beyond 64 bits
-  are left out.
+Code generation is charmc/src/backend/.  `codegen.charmi` and `codegen/` turn the checked CIR into LLVM IR **text**
+through the writer in `llvmir.charmi` (types, values, instructions and globals in an arena, printed once).  Only
+`llvm.charmi` uses LLVM itself (through `std.llvm`): it parses the text, runs the pass pipeline and writes the
+object; `lld.charmi` links in process.  The wasm32 build of charmc (the seed) has no LLVM: it writes IR text only
+(`NO_LLVM` in `llvm.charmi` is its message), so codegen must not need LLVM.  `--emit-llvm=PATH` writes the text;
+`charmc debug llvm-raw PATH FILE` writes it unverified.
 
-### Intrinsics
+| File | Job |
+| --- | --- |
+| `codegen.charmi` | `generate`, `emitted_program`, constants (`INDIRECT_BYTES`, `MAIN_SYMBOL`, `START_SYMBOL`) |
+| `codegen/bodies.charmi`, `places.charmi`, `views.charmi` | function bodies, places and operands, operators, casts, views |
+| `codegen/decls.charmi`, `types.charmi`, `static_data.charmi` | declarations and symbols, LLVM types and layouts, vtables, static objects |
+| `codegen/startup.charmi`, `rstart.charmi` | the program entry, the static-PIE self-relocation entry, CPU probes |
+| `codegen/vectors.charmi`, `atomics.charmi` | vector operations, atomics, `std.hint`, `std.arch` and math intrinsics |
+| `codegen/traps.charmi`, `forward.charmi`, `lifetimes.charmi` | overflow traps, move forwarding, lifetime markers |
+| `codegen/c_entries.charmi`, `fibers.charmi`, `valgrind.charmi` | C entry wrappers, fiber switches and C facts, valgrind requests |
+| `cabi.charmi`, `debuginfo.charmi` | the C calling convention, DWARF metadata |
+| `shards.charmi`, `modules.charmi`, `codegen/parallel.charmi`, `workers.charmi` | splitting the work across modules and threads |
 
-`FnCodegen.intrinsic` emits a `cir.Intrinsic` per name: `mem.leak` /
-`mem.uninit` no code; `mem.copy` `llvm.memcpy(dst, src, n * T.size)`;
-`mem.set` `llvm.memset`; `heap.process_state` stores the address of the
-module's `.charmi.process_state` global (`PROCESS_STATE_SIZE` = 1024 bytes,
-zero-initialized, internal, aligned to 16).  A slice reborrow `Ref(*s)` is a
-copy of the slice (`view_of_deref`).  `crypto.secure_zero`
-(operand a `[]mut u8` slice) is `llvm.memset(ptr, 0, len,
-isvolatile = true)`, which dead-store elimination keeps.
+### What is emitted
 
-### Math intrinsics
+* `emitted_program` keeps the functions and function tables the call graph marked reachable at run time
+  (`Function.reachable`, `VTable.reachable`) and drops functions for a foreign target, so a function only comptime
+  code calls has no symbol in the IR or the object, and the trap audit covers exactly what is emitted.
+  `charmc debug cir` prints the lowered functions.
+* Every CIR local is an `alloca` in the entry block; LLVM's passes promote them (`llvm.charmi` `optimize`: `-O0` runs
+  SROA only, or nothing with `-g` so each statement keeps its line-table row; `-O1` to `-O3` the default pipeline;
+  `-Os` the `-O2` pipeline with the size options).  Code generation may split the pipeline's two halves across
+  threads (`EmitIn.parts`).
+* All functions are `nounwind` (there are no landing pads).  Defined functions carry `"warn-stack-size"="0"`, so LLVM
+  reports every non-empty frame; `emit_object` collects the sizes (`parse_frame_sizes`) for the stack checker
+  (P0202).  A failure inside LLVM is F0201.
+* **Shards.**  At `-O0` the text is split into one LLVM module per Charmi module (`shards.split`), each an object
+  keyed by its text in the build cache, so a one-file edit runs LLVM on the changed modules only: functions are
+  `hidden` rather than `internal`, a private constant goes into each shard that reaches it, and internal globals live
+  in the root shard.  `codegen/parallel.charmi` makes function bodies on worker threads and merges them in program
+  order, so the module is the serial build's byte for byte.
+* `codegen/forward.charmi` (at `-O0` only) lets a call write its result straight into the destination of a move,
+  and passes a moved value by the address of its source, so large by-pointer values do not keep a copy per temporary.
+* `codegen/lifetimes.charmi` turns `StorageLive` / `StorageDead` of a block-scoped local into `llvm.lifetime.*`
+  markers at `-O2`, only for a local that the CIR shows is live on every path where it is named and whose address
+  does not escape; the others keep their slot for the whole function.
 
-`FnCodegen.math_intrinsic` emits the LLVM intrinsic named after the
-operation at the operand's width (`ModuleGen.llvm_intrinsic` declares it
-once): `math.count_ones` `llvm.ctpop.iN`, `leading_zeros` / `trailing_zeros`
-`llvm.ctlz.iN` / `llvm.cttz.iN` with `i1 false` (defined for 0), `byte_swap`
-`llvm.bswap.iN` (the identity for 8 bits), `reverse_bits`
-`llvm.bitreverse.iN`; the counts are widened or truncated to the `u32`
-result.  `float.*` map to `llvm.sqrt`, `floor`, `ceil`, `trunc`, `round`,
-`roundeven`, `fabs`, `copysign`, `minimum`, `maximum`, `fma` at `.f32` /
-`.f64`, with no fast-math flags.  `cast` also emits `fptosi` / `fptoui` for
-a float-to-integer `Cast` (only lowered after a range test).
+### Arithmetic, memory and types
+
+* Integer `+`, `-`, `*` and negation get `nsw` / `nuw` when the range analysis proved them (`cir.Assign.proven`).
+  An unproven one calls `llvm.*.with.overflow` and branches to the module's cold, `noreturn` `charmi.overflow_trap`
+  with the source location (`codegen/traps.charmi`; exit status 101).  A shift amount is masked to `bits - 1` unless
+  proven; divisions are never `exact`; no `llvm.assume`.  Index and slice operations never emit a check: the range
+  analysis has proven them, and a GEP is `inbounds` only then (or for a constant element of an array).  Loads of a
+  `Range(T, lo, hi)` place carry `!range`.
+* `iN`, `i1` for `bool`, `float` / `double` (IEEE operations, ordered comparisons except `!=`, no fast-math flags).
+  `void` has no value in signatures; a `never` call is a `noreturn` call site followed by `unreachable`.
+* References and raw pointers, also `?*T`, `?&T` and `?&mut T` (null is `None`), are the opaque `ptr`.  A slice is
+  `{ ptr, i64 }`, a tuple a literal struct, an array `[N x T]`.  A string literal is a private constant of its
+  bytes plus a NUL.
+* Structs are identified types `struct.<Name>.<N>` (`N`: position in `Program.structs`, so the text does not depend
+  on what else was compiled), their fields ordered by descending alignment (stable) unless `repr_c`; `packed` and
+  union layouts are in `codegen/types.charmi` (`struct_layout`).  Layout (`size_of`, `align_of`, `enum_layout`,
+  `struct_field_order`) is shared with sema (`sema/types_layout.charmi`).
+* Enums are `{ iTAG, [n x iUNIT] }` (`{ iTAG }` without payload); niche enums are one `ptr` (or the payload's
+  integer for a `distinct(.niche = N)` id).
+* Aggregates larger than `INDIRECT_BYTES` (64) are not first-class values: copies are `llvm.memmove` / `memcpy`,
+  parameters are passed as a pointer the callee copies from, results come back through a leading `sret` pointer
+  (`by_pointer`, which also covers a vector wider than 16 bytes).
+* Function values are `ptr`; an indirect call passes arguments exactly like a direct one.  Functions are internal
+  `charmi.<qualified name>` (`charmi.<module>:<module>.<name>` outside the entry module) except `main` and exports;
+  externs are declared once per C name.
+* Variadic extern calls apply the C default promotions (integers narrower than 32 bits to `i32`, `f32` to `double`).
+* Static data: a constant whose value is a frozen comptime object is a private, constant, **not** `unnamed_addr`
+  global (`.static.N`, in order of first use): the bytes of the value in its layout, with `ptr` relocations to other
+  static objects or string literals (`codegen/static_data.charmi`).  String constants are `.str.N`.
+* Float constants write a NaN as the hex of the double that holds it, so an `f32` signalling NaN keeps its payload.
+
+### Views and `linear dyn`
+
+A view (`dyn`) is `{ ptr, ptr }` (reference, table).  Every function table is a private `unnamed_addr` constant named
+after the table (`.k` added for a repeated spelling) in `Program.vtables` order: a `ptr` per method slot, the
+constant slots, a `ptr` per embedded interface.  `MakeView` builds the pair; a view call loads the slot from the table
+and calls the concrete method with the data pointer first (no thunk); `ViewConst` loads a constant slot, `Upcast`
+follows one embedded-table pointer per level, a `Cast` between views is no code.  A `linear dyn` is
+`{ ptr, Allocator, ptr }`; a table with consuming entries has one more `ptr` per consumer, and a consuming call passes
+the data pointer and the allocator.
+
+### `@recursive`
+
+`EnterRecursion` loads the function's thread-local count `charmi:depth:<symbol>`, stores it plus 1, and succeeds when
+the count is below `N` and the stack pointer is above the thread-local `charmi:stack_limit`; every `ret` stores the
+count minus 1.  Nothing is emitted for a program without an `@recursive` function.  Fibers and C entries keep and
+restore the count and limit (`codegen/fibers.charmi`, `charmi:foreign_limit`).
+
+### The start-up
+
+The Charmi `main` is the internal, `noinline` `charmi:main`.  The C `main` (`codegen/startup.charmi`) maps a stack of
+the main thread's size (`--main-stack`) plus a reserve behind a `PROT_NONE` guard, starts a POSIX thread on it, and
+returns its result; the thread starts at `charmi:start`, which measures the room it has, sets `charmi:stack_limit`
+and calls `charmi:main`, or reports the deficit so that `main` maps a larger stack (at most `START_TRIES` times).  A
+failure to start a thread writes a line to standard error and exits with status 71.  On WASI the entry runs `start`
+on the module's one stack.  A test build (`Program.test_main`) takes exactly one decimal argument below
+`Program.test_count` (else status 2) and calls `charmi:test_main(index)` instead.  A static-PIE executable starts in
+`__charmi_rstart` (`codegen/rstart.charmi`), which relocates the image and makes the `PT_GNU_RELRO` segment
+read-only before constructors run.  `cpu_has` reads `.charmi.cpu_features`, filled once by `charmi:cpu_detect` (x86
+`cpuid` / `xgetbv`; AArch64 `getauxval` or `sysctlbyname`).
 
 ### The C ABI, exports and callbacks
 
-* charmi0/cabi.py: `classify(params, ret, triple) -> FnABI` over `CType` trees (built by
-  `ModuleGen.c_type` from Charmi types) with x86-64 SysV and AAPCS64 classifiers; `ArgABI.kind` is `ignore`,
-  `direct`, `pair`, `byval`, `ref` or `sret`, plus `ext` (`zeroext` / `signext`) and `alignstack` (an AAPCS64
-  Linux HFA argument; none on Apple arm64, whose stack arguments are packed).  `FnABI.text()`
-  prints the clang-style signature tests/unit/test_cabi.py compares.  `cabi.flat` lists an aggregate's scalars
-  with an explicit work list (no recursion: any nesting depth is fine).
-* `ModuleGen.c_sig(params, ret, variadic) -> CSig` (memoized) gives the LLVM function type and `CArgAttributes`
-  (raw `byval(T)`, `sret(T)`, `align N`, `alignstack(8)`; `apply_c_attrs`).  Extern declarations
-  (`declare_extern`), calls to externs and through C pointers (`FunctionGen.c_call`: arguments and results coerced
-  through scratch slots, `bytes_slot`, `value_address`) use it.  A slot is `coerce_bytes(size, abi)` bytes: the
-  value's size or its ABI parts', at least 16, rounded to 16 (an AArch64 HFA of four `f64` needs 32).
-* C entries: `ModuleGen.c_entry(fn)` declares the wrapper -- `@sym` (external) for an export, internal
-  `@"charmi:c:<name>"` for a callback -- and `CEntryGen` fills it: `charmi:foreign_limit` when the program has
-  `@recursive` functions, rebuild the Charmi arguments, call the internal Charmi function, return the C way.  A
-  C-ABI function's Charmi body is always internal.  A constant `Function` / `ExternFn` of C fn type is its C entry
-  / declaration.
-* Layout: `struct_layout` builds packed LLVM structs for `packed`, an array of alignment-sized integer units
-  (`[size/align x iN]`) for a union; `FunctionGen.builder` is an `AlignBuilder`, which gives loads and stores through a pointer
-  it marked (a packed field's address) `align 1`.  debuginfo describes packed and union members at their C offsets.
+`cabi.charmi` `classify(ts, params, ret, triple)` says how each parameter and result of a C-ABI function crosses the
+boundary, as clang lowers the same C signature (x86-64 System V and AAPCS64, Linux and macOS).  An `ArgABI` kind is
+ignore, direct, pair, byval, ref or sret, with `zeroext` / `signext` and `alignstack` where the ABI wants them.
+`codegen/decls.charmi` turns it into the LLVM function type and attributes (`c_sig`); calls to externs and through C
+pointers coerce arguments and results through scratch slots (`codegen/places.charmi`).  An `export` or a callback is
+a C entry (`c_entry`, `codegen/c_entries.charmi`): a wrapper `@sym` (export) or internal `charmi:c:<symbol>` that
+rebuilds the Charmi arguments, calls the internal Charmi function (a C-ABI function's Charmi body is always internal)
+and returns the C way.
 
 ### Vectors and target features
 
-* `mem_type(VectorType)` is `ir.VectorType` (`<N x i1>` for masks).
-  `FnCodegen.vector_op` emits every `VectorOp`: lane-wise instructions,
-  `vec_reduction` (`llvm.vector.reduce.*`; float add / mul start at `-0.0` /
-  `1.0`, no `reassoc`), `vec_saturating_mul`, `vec_convert` /
-  `vec_convert_ok`, `shufflevector` with constant masks, loads and stores
-  through `vec_elem_ptr` / `byte_gep` with the element's alignment.  The
-  lifted math uses `VEC_FLOAT_INTRINSICS` / `vector_suffix` (`.v4f32`).
-  `vector_constant` writes a `Const` whose value is a lane tuple.
-* `FeatureAttributes` (a subclass of the frame-size attributes) adds
-  `"target-features"="+a,+b,..."` (`targets.fn_features_attr`) to a function
-  with `target_features`; `emitted_program` skips `foreign_target` functions
-  (a function-table slot for one is null: sema allows such a table only in
-  code that is not lowered).
-* `by_pointer(ty)`: a parameter or result holding a vector wider
-  than 16 bytes (a mask of more than 16 lanes), directly or in a struct /
-  tuple / array field (`holds_wide_vector`), crosses a Charmi call through a
-  pointer like a large aggregate (`arg_address` spills a first-class value),
-  because its register convention depends on the CPU features.  An enum's
-  payload unit past `i128` is `<k x i64>` (LLVM aligns it to its size, as
-  `layout_of` does).  With `-g` a mask is an unsigned integer of its bytes.
-* The driver links libm (`needs_libm`) when the IR declares an intrinsic
-  LLVM may expand into libm calls (`llvm.round.*`, `llvm.fma.*`, ...).
-* `arch_intrinsic` emits std.arch's intrinsics (`llvm.x86.ssse3.pshuf.b.128`,
-  `llvm.x86.sse42.crc32.*`, `llvm.aarch64.neon.tbl1`, `llvm.aarch64.crc32*`).
-* `cpu_has`: `cpu_features_global` (`.charmi.cpu_features`, an `i64`),
-  `cpu_detect` (`charmi:cpu_detect`: x86 `cpuid` / `xgetbv` as `ir.InlineAsm`
-  mapped by `X86_CPUID_BITS`, AArch64 `getauxval(AT_HWCAP)` by
-  `AARCH64_HWCAP`), called from the start-up's `main` or registered with
-  `add_constructor` (`llvm.global_ctors`) in a library build.  `init_llvm`
-  calls `initialize_native_asmparser` (only the host's parser exists).
-* `hint.unreachable` is a `LocatedUnreachable` with `!charmi.hint` metadata
-  (the trap audit's tag).  debuginfo.py: a vector is `DW_TAG_array_type` with
-  `DIFlagVector`.
+A vector is an LLVM vector (`<N x i1>` for masks).  `codegen/vectors.charmi` emits lane-wise instructions,
+`llvm.vector.reduce.*` (ordered float sum and product from `-0.0` and `1.0`), saturating multiplies,
+conversions, `shufflevector` with constant masks, and loads and stores at the element's alignment.  A function with
+`target_features` carries `"target-features"` (`targets.fn_features_attr`).  The driver links libm when the IR
+declares an intrinsic LLVM may expand into libm calls (`llvm.round.*`, `llvm.fma.*`).  `codegen/atomics.charmi` emits
+std.sync's atomics, `std.hint`, the `std.arch` instructions and the math intrinsics: `llvm.ctpop`, `ctlz` / `cttz`
+(defined at 0), `bswap`, `bitreverse`, and `sqrt`, `floor`, `ceil`, `trunc`, `round`, `fabs`, `copysign`, `fma` ... at
+`.f32` / `.f64`.
 
-### `linear dyn`
+### Debug information
 
-* `mem_type(LinearDynType)` is `{ ptr, Allocator, ptr }`.
-  `make_view` builds it from a `MakeLinearDyn` (the box's `ptr` / `alloc`
-  fields by their LLVM indices, then the table) and reads `{ data, vtable
-  }` through the reference of a `LinearDynView`.  A table with consuming
-  entries is `ldyn_table_type(iface)`: 4h's `vtable_type` plus one `ptr`
-  per consumer.  `consumer_callee` loads slot `consumer_field(k)` typed
-  `charmi_fn_type((*mut u8, Allocator, params..), ret)`; `view_call` then
-  passes the data pointer and the allocator (by pointer when it is
-  indirect).  DWARF: a struct with `data`, `alloc` and `vtable`.
-
+With `-g`, `debuginfo.charmi` writes DWARF metadata beside the IR: the compile unit, one `DISubprogram` per function
+(an artificial one for the start-up), `llvm.dbg.declare` for parameters and named locals, and a `!dbg` location on
+every instruction from the CIR span.  Nodes are uniqued by their operands.  A vector is a `DW_TAG_array_type` with
+`DIFlagVector`; a view a struct with `data` and `vtable` members; packed and union members are described at their C
+offsets.
