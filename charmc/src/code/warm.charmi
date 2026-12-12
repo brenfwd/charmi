@@ -1,0 +1,219 @@
+// code.warm: warm analysis state for the fronts that outlive one command: the build daemon (many workspaces) and
+// `charmi code mcp` (one process).  Disk is the truth: before a job runs, a workspace's sources are stat-ed and their
+// fingerprint compared with the one its state was built from: edited files keep the state, their open documents
+// re-read (`client.resync`); a file added, removed or renamed, or a changed `charmi.toml`, starts a fresh state.
+
+import build.driver
+import code.client
+import diagnostics.Abort
+import lsp.server.Server
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.testing
+import support.sys as csys
+
+/// Directories never walked for the fingerprint: VCS metadata and build output.
+const SKIP_DIRS: [_][]u8 = ["build", "target", "node_modules", "third_party", "scratch"]
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// What a workspace's sources looked like: `shape` hashes which source files there are (and each `charmi.toml`'s
+/// stat), `full` also every file's size, mtime and inode.  Only `full` changed: some files were edited, and the warm
+/// state is kept with its open documents re-read (`client.resync`); `shape` changed: a fresh state.
+pub const Fingerprint = struct {
+    pub shape: u64,
+    pub full: u64,
+}
+
+/// One workspace's warm state.
+pub const Workspace = struct {
+    pub root: List(u8),
+    pub mut srv: Server,
+    /// The fingerprint of the sources `srv` has seen.
+    pub mut fp: Fingerprint,
+    pub mut last_used: u64,
+    pub mut jobs: u64,
+
+    pub const DISPOSABLE = true
+
+    pub fn deinit(self: Self) void {
+        let Workspace { root, srv, fp, last_used, jobs } = self
+        root.deinit()
+        srv.deinit()
+    }
+}
+
+/// What the states cost so far.
+pub const Counts = struct {
+    pub mut fresh_states: u64,
+    /// States kept across an edit, their open documents re-read.
+    pub mut resynced_states: u64,
+    /// Source files stat-ed for fingerprints.
+    pub mut walked: u64,
+
+    pub fn init() Counts { Counts { fresh_states: 0, resynced_states: 0, walked: 0 } }
+}
+
+/// FNV-1a style mixing of one value / of bytes into a hash.
+pub fn mix(h: u64, v: u64) u64 { (h ^ v) *% 0x100000001b3 }
+
+pub fn mix_bytes(h: u64, s: []u8) u64 {
+    var x = h
+    for b in s {
+        x = mix(x, b as u64)
+    }
+    x
+}
+
+fn is_source(name: []u8) bool { mem.ends_with(u8, name, ".charmi") or name == "charmi.toml" }
+
+const FNV_BASIS: u64 = 0xcbf29ce484222325
+
+/// Folds every `.charmi` file and `charmi.toml` under `dir` into `fp`; `walked` counts the files stat-ed.  Hidden
+/// directories and build output are skipped.
+@recursive(max_depth = 64)
+fn walk(dir: &mut List(u8), fp: &mut Fingerprint, walked: &mut u64) Abort!void {
+    defer var names = List(u8).init(dir.alloc)
+    if csys.list_dir(dir.as_slice(), &mut names) != 0 { return Ok() }
+    var rest = names.as_slice()
+    while rest.len > 0 {
+        let z = mem.index_of(u8, rest, 0) ?? rest.len
+        let name = rest.slice(0, z) ?? ""
+        rest = rest.slice(z +% 1, rest.len) ?? ""
+        if name.len == 0 or name[0] == b'.' { continue }
+        let keep = dir.len()
+        add(dir, "/")?
+        add(dir, name)?
+        match csys.stat_ids(dir.as_slice(), true) {
+            Some(st) => {
+                let is_dir = st.mode & 0o170000 == 0o040000
+                if is_dir and not skipped(name) {
+                    walk(dir, fp, walked)?
+                } else if not is_dir and is_source(name) {
+                    *walked +%= 1
+                    let stat = mix(mix(mix(FNV_BASIS, st.size), st.mtime_ns.truncate(u64)), st.ino)
+                    fp.shape = mix_bytes(fp.shape, dir.as_slice())
+                    if name == "charmi.toml" { fp.shape = mix(fp.shape, stat) }
+                    fp.full = mix(mix_bytes(fp.full, dir.as_slice()), stat)
+                }
+            },
+            None => {},
+        }
+        dir.truncate(keep)
+    }
+    Ok()
+}
+
+fn skipped(name: []u8) bool {
+    for s in SKIP_DIRS {
+        if name == s { return true }
+    }
+    false
+}
+
+/// The fingerprint of `root` and of the std tree (when it lies outside `root`).  `readdir` order is stable while a
+/// directory is unchanged, and any change to it changes the fingerprint anyway.
+pub fn fingerprint(
+    alloc: mem.Allocator,
+    root: []u8,
+    std: []u8,
+    walked: &mut u64,
+) Abort!Fingerprint {
+    defer var dir = List(u8).init(alloc)
+    add(&mut dir, root)?
+    var fp = Fingerprint { shape: FNV_BASIS, full: FNV_BASIS }
+    walk(&mut dir, &mut fp, walked)?
+    if std.len > 0 and not mem.starts_with(std, root) {
+        dir.clear()
+        add(&mut dir, std)?
+        walk(&mut dir, &mut fp, walked)?
+    }
+    Ok(fp)
+}
+
+/// The workspace `cwd` belongs to: the nearest ancestor holding `.git` or `.jj` (one state per checkout or
+/// worktree), else `cwd` itself.
+pub fn workspace_root(cwd: []u8, out: &mut List(u8)) Abort!void {
+    var end = cwd.len
+    defer var probe = List(u8).init(out.alloc)
+    loop {
+        let dir = cwd.slice(0, end) ?? break
+        for marker in ["/.git", "/.jj"] {
+            probe.clear()
+            add(&mut probe, dir)?
+            add(&mut probe, marker)?
+            if csys.stat_ids(probe.as_slice(), false).is_some() {
+                return add(out, if dir.len == 0 { "/" } else { dir })
+            }
+        }
+        let slash = mem.last_index_of(u8, dir, b'/') ?? break
+        if slash == 0 { break }
+        end = slash
+    }
+    add(out, cwd)
+}
+
+/// The warm state for `root` matching fingerprint `fp`: the cached one (its open documents re-read when only file
+/// contents changed), or a fresh one in its place.  Its index in `held`.
+pub fn workspace_for(
+    env: &Env,
+    alloc: mem.Allocator,
+    held: &mut List(Workspace),
+    root: []u8,
+    fp: Fingerprint,
+    counts: &mut Counts,
+) Abort!usize {
+    for i in 0..held.len() {
+        let ws = held.as_mut_slice().get_mut(i) ?? break
+        if ws.root.as_slice() != root { continue }
+        if ws.fp.full == fp.full { return Ok(i) }
+        if ws.fp.shape == fp.shape {
+            counts.resynced_states +%= 1
+            client.resync(env, &mut ws.srv)?
+            ws.fp = fp
+            return Ok(i)
+        }
+        if held.remove(i) is Some(old) { old.deinit() }
+        break
+    }
+    counts.fresh_states +%= 1
+    errdefer var r = List(u8).init(alloc)
+    add(&mut r, root)?
+    let srv = client.start(env, alloc)?
+    match held.try_push(Workspace { root: r, srv: srv, fp: fp, last_used: 0, jobs: 0 }) {
+        Ok(_) => Ok(held.len() -% 1),
+        Err((_, w)) => {
+            w.deinit()
+            Err(Abort.OutOfMemory)
+        },
+    }
+}
+
+/// The warm state of the workspace of `cwd`, brought up to date with the disk: its index in `held`.  `std` gets the
+/// standard library of the tree under the working directory.
+pub fn attach(
+    env: &Env,
+    alloc: mem.Allocator,
+    held: &mut List(Workspace),
+    cwd: []u8,
+    std: &mut List(u8),
+    counts: &mut Counts,
+) Abort!usize {
+    defer var root = List(u8).init(alloc)
+    workspace_root(cwd, &mut root)?
+    let _ = driver.tree_stdlib(env, ".", std)
+    let fp = fingerprint(alloc, root.as_slice(), std.as_slice(), &mut counts.walked)?
+    workspace_for(env, alloc, held, root.as_slice(), fp, counts)
+}
+
+test "a workspace root is the nearest checkout" {
+    defer var out = List(u8).init(heap.page())
+    workspace_root("/nonexistent-charmi-root/a/b", &mut out)?
+    testing.expect(out.as_slice() == "/nonexistent-charmi-root/a/b")?
+}
+
+test "sources are .charmi files and manifests" {
+    testing.expect(is_source("a.charmi") and is_source("charmi.toml") and not is_source("a.py"))?
+}

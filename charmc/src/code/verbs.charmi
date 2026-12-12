@@ -1,0 +1,392 @@
+// code.verbs: the one table of `charmi code`'s verbs.  Each entry names a verb, says in a line what it does, whether
+// it edits files and what it takes (`Param`: name, spelling, whether it is required, help).  The read verbs' command-line
+// parsing (`code.entry`), `charmi code --help`, the MCP tools' schemas (`code.mcp`) and the table in docs/tooling.md
+// (`charmi code verbs`, compared by tests/lsp/test_code_mcp.py) all come from it.  A new verb is one entry here
+// plus its implementation.
+
+import diagnostics.Abort
+import lsp.jsonrpc
+import std.collections.List
+
+/// How a parameter is spelled on the command line and in a tool call.
+pub const Kind = enum {
+    /// One positional word (a string).
+    Word,
+    /// Positional words (an array of strings; one string is taken as one).
+    Words,
+    /// `--flag VALUE` (a string).
+    Value,
+    /// `--flag VALUE`, given as often as needed (an array of strings).
+    Values,
+    /// `--flag` (a boolean).
+    Flag,
+}
+
+pub const Param = struct {
+    /// The tool argument's name.
+    pub name: []u8,
+    /// `--in`, `-k`; empty for a positional.
+    pub flag: []u8,
+    pub kind: Kind,
+    /// A positional that must be given (a `Words` at least once).
+    pub required: bool,
+    /// The placeholder of usage lines: TARGET, PATH.
+    pub meta: []u8,
+    pub help: []u8,
+}
+
+pub const Verb = struct {
+    pub name: []u8,
+    /// What it does, one line.
+    pub summary: []u8,
+    /// Edits files (one transaction; `undo` restores it).
+    pub writes: bool,
+    /// Has the `--json` NDJSON form (and so structured tool results).
+    pub json: bool,
+    /// Offered as an MCP tool: it needs no stdin and starts no server.
+    pub tool: bool,
+    pub params: []Param,
+}
+
+/// `--json` (NDJSON, versioned), which every verb with a `json` form takes besides its parameters.  A tool call gets the
+/// records as structured content instead.
+pub const JSON_FLAG: []u8 = "--json"
+
+const TARGET_HELP: []u8 =
+    "a name or place: MODULE.NAME[.MEMBER], FILE:NAME[.MEMBER], FILE:LINE:WORD[#N], FILE:LINE:'text', FILE:LINE:COL, FILE:LINE, FILE:A-B, or a bare NAME; every path and line a verb prints is a target"
+const PATHS_HELP: []u8 = "files or directories (default: the package, or the working directory)"
+const ROOTS_HELP: []u8 = "more roots to look for uses in"
+const DRY_HELP: []u8 = "print the diff of what would change and write nothing"
+const CHECK_HELP: []u8 = "write nothing; exit status 1 when edits are pending"
+const FULL_HELP: []u8 = "with dry_run: print the whole diff, not its head"
+
+/// Appended to a write verb's tool description.
+pub const WRITES_NOTE: []u8 =
+    " Edits files in the working tree as one transaction (all or nothing); `undo` restores the last one, and dry_run previews."
+
+// Constructors of parameters: `word` and `words` are positional, `value` and `values` take `FLAG VALUE`, `flag` is a switch.
+fn word(name: []u8, meta: []u8, required: bool, help: []u8) Param {
+    Param { name: name, flag: "", kind: Kind.Word, required: required, meta: meta, help: help }
+}
+
+fn words(name: []u8, meta: []u8, required: bool, help: []u8) Param {
+    Param { name: name, flag: "", kind: Kind.Words, required: required, meta: meta, help: help }
+}
+
+fn value(name: []u8, flag: []u8, meta: []u8, help: []u8) Param {
+    Param { name: name, flag: flag, kind: Kind.Value, required: false, meta: meta, help: help }
+}
+
+fn values(name: []u8, flag: []u8, meta: []u8, help: []u8) Param {
+    Param { name: name, flag: flag, kind: Kind.Values, required: false, meta: meta, help: help }
+}
+
+fn flag(name: []u8, flag: []u8, help: []u8) Param {
+    Param { name: name, flag: flag, kind: Kind.Flag, required: false, meta: "", help: help }
+}
+
+const TARGETS: [_]Param = [words("targets", "TARGET", true, TARGET_HELP)]
+const TARGET: [_]Param = [word("target", "TARGET", true, TARGET_HELP)]
+const REFS: [_]Param = [
+    words("targets", "TARGET", true, TARGET_HELP),
+    value("in", "--in", "PATH", "only the uses under this file or directory"),
+]
+const OUTLINE: [_]Param = [
+    words("files", "FILE", true, "the .charmi files to list"),
+    value("pattern", "-k", "PAT", "only declarations whose name contains PAT"),
+    flag("public", "--pub", "only public declarations"),
+]
+const SYMBOLS: [_]Param = [
+    word("query", "QUERY", true, "declarations whose name contains these letters in order"),
+    words("paths", "PATH", false, PATHS_HELP),
+    value("kind", "--kind", "K", "only this kind: fn, struct, enum, const, ..."),
+]
+const DIAG: [_]Param = [
+    words("paths", "PATH", false, PATHS_HELP),
+    value("code", "--code", "C", "only this diagnostic code, such as T0905"),
+    value("severity", "--severity", "S", "only this severity: error, warning, ..."),
+]
+const NONE: [0]Param = []
+const FIX: [_]Param = [
+    words("paths", "PATH", false, PATHS_HELP),
+    values("rule", "--rule", "R", "a fmt plugin file, or builtin:NAME for one built-in rule"),
+    values("expr", "-e", "'P => R'", "a one-off rewrite: PATTERN => REPLACEMENT"),
+    flag("dry_run", "--dry-run", DRY_HELP),
+    flag("check", "--check", CHECK_HELP),
+    flag("full", "--full", FULL_HELP),
+]
+const IMPORTS: [_]Param = [
+    words("paths", "PATH", false, PATHS_HELP),
+    flag("dry_run", "--dry-run", DRY_HELP),
+    flag("check", "--check", CHECK_HELP),
+    flag("full", "--full", FULL_HELP),
+]
+const RENAME: [_]Param = [
+    word("target", "TARGET", true, TARGET_HELP),
+    word("new_name", "NEW", true, "the new name"),
+    words("paths", "PATH", false, ROOTS_HELP),
+    flag("dry_run", "--dry-run", DRY_HELP),
+    flag("check", "--check", CHECK_HELP),
+    flag("full", "--full", FULL_HELP),
+]
+const MOVE: [_]Param = [
+    word(
+        "from",
+        "FROM",
+        false,
+        "a declaration (FILE:NAME or MODULE.NAME) or a module file OLD.charmi; not with batch",
+    ),
+    word(
+        "to",
+        "TO",
+        false,
+        "the module file DEST.charmi the declaration goes to, or the new path NEW.charmi of the module file",
+    ),
+    words("paths", "PATH", false, ROOTS_HELP),
+    value("batch", "--batch", "FILE", "many moves at once: a file of DECL<TAB>DEST.charmi lines"),
+    flag(
+        "keep_forwarders",
+        "--keep-forwarders",
+        "leave the users of a moved declaration untouched (a forwarding const stays)",
+    ),
+    flag("dry_run", "--dry-run", DRY_HELP),
+    flag("check", "--check", CHECK_HELP),
+    flag("full", "--full", FULL_HELP),
+]
+const UNDO: [_]Param = [word("id", "ID", false, "the transaction (default: the last)")]
+
+/// The parameter every verb with a `json` form takes besides its own.
+const STATS: Param = flag("stats", "--stats", "also print the counted work: analyses run, documents held, bytes out")
+
+fn read(name: []u8, summary: []u8, params: []Param) Verb {
+    Verb { name: name, summary: summary, writes: false, json: true, tool: true, params: params }
+}
+
+fn write(name: []u8, summary: []u8, params: []Param) Verb {
+    Verb { name: name, summary: summary, writes: true, json: false, tool: true, params: params }
+}
+
+/// A verb of the command line alone: it reads stdin, or is not a query (`q`, `apply`, `mcp`, `verbs`).
+fn cli(name: []u8, summary: []u8, writes: bool, json: bool) Verb {
+    Verb { name: name, summary: summary, writes: writes, json: json, tool: false, params: &NONE }
+}
+
+/// Every verb, in the order of `--help`, of the docs table and of `tools/list`.
+pub const VERBS: [_]Verb = [
+    read("find", "definition range, signature, doc and where it is used", &TARGETS),
+    read("refs", "uses grouped by file and declaration", &REFS),
+    read("hover", "type, signature and value of the names", &TARGETS),
+    read("doc", "the full doc comment and signature", &TARGETS),
+    read(
+        "members",
+        "what a type has, or (FILE:LINE:'value.') what can be called on a value",
+        &TARGET,
+    ),
+    read("outline", "declarations with start-end", &OUTLINE),
+    read(
+        "symbols",
+        "declarations whose name contains QUERY's letters in order (reads text, no analysis)",
+        &SYMBOLS,
+    ),
+    read("diag", "compiler diagnostics (exit status 1 when there are errors)", &DIAG),
+    read("actions", "refactors and fixes offered at the place", &TARGET),
+    read(
+        "status",
+        "what answers: one-shot in process, or the daemon, and the standard library",
+        &NONE,
+    ),
+    cli("q", "one verb per stdin line, one session", false, true),
+    write("fix", "compiler fixes and built-in lint fixes, per-site rollback", &FIX),
+    write("imports", "add the imports the program is missing", &IMPORTS),
+    write("rename", "a symbol and every reference (all or nothing)", &RENAME),
+    write("move", "a declaration to another module, or a module file to a new path", &MOVE),
+    cli(
+        "apply",
+        "`rename TARGET NEW` / `move DECL DEST` lines from stdin, planned together",
+        true,
+        false,
+    ),
+    write("undo", "restore a transaction's pre-images (default: the last)", &UNDO),
+    cli("mcp", "serve these verbs as Model Context Protocol tools on stdio", false, false),
+    cli("verbs", "print this table as Markdown", false, false),
+]
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// The verb called `name`.
+pub fn find(name: []u8) ?Verb {
+    for v in VERBS {
+        if v.name == name { return Some(v) }
+    }
+    None
+}
+
+/// Whether `name` is a verb that edits files.
+pub fn is_write(name: []u8) bool { (find(name) ?? return false).writes }
+
+/// The `i`th parameter of `v`: its own, then `--stats` for a verb with a `json` form.
+pub fn param_at(v: Verb, i: usize) ?Param {
+    if i < v.params.len { return Some(v.params[i]) }
+    if i == v.params.len and v.json { return Some(STATS) }
+    None
+}
+
+/// The parameter of `v` spelled `flag` (`--in`, `-k`).
+pub fn by_flag(v: Verb, flag: []u8) ?Param {
+    var i: usize = 0
+    while param_at(v, i) is Some(p) {
+        if p.flag.len > 0 and p.flag == flag { return Some(p) }
+        i +%= 1
+    }
+    None
+}
+
+/// The first positional parameter of `v` that is required.
+pub fn first_required(v: Verb) ?Param {
+    for p in v.params {
+        if p.flag.len == 0 and p.required { return Some(p) }
+    }
+    None
+}
+
+/// How the parameter shows in a usage line: `TARGET...`, `[PATH...]`, `[--in PATH]`, `[--pub]`.
+fn put_spelling(out: &mut List(u8), p: Param) Abort!void {
+    let opt = not p.required
+    if opt { add(out, "[")? }
+    if p.flag.len > 0 {
+        add(out, p.flag)?
+        if p.kind != Kind.Flag {
+            add(out, " ")?
+            add(out, p.meta)?
+        }
+    } else {
+        add(out, p.meta)?
+        if p.kind == Kind.Words { add(out, "...")? }
+    }
+    if opt { add(out, "]")? }
+    Ok()
+}
+
+/// What follows the verb's name in a usage line.
+pub fn put_arguments(out: &mut List(u8), v: Verb) Abort!void {
+    var first = true
+    for p in v.params {
+        if not first { add(out, " ")? }
+        first = false
+        put_spelling(out, p)?
+    }
+    Ok()
+}
+
+const USAGE_COLUMN: usize = 40
+
+/// The lines of `charmi code --help` that name the verbs.
+pub fn put_usage(out: &mut List(u8)) Abort!void {
+    for v in VERBS {
+        let start = out.len()
+        add(out, "  ")?
+        add(out, v.name)?
+        if v.params.len > 0 {
+            add(out, " ")?
+            put_arguments(out, v)?
+        }
+        while out.len() -% start < USAGE_COLUMN {
+            add(out, " ")?
+        }
+        add(out, " ")?
+        add(out, v.summary)?
+        add(out, "\n")?
+    }
+    Ok()
+}
+
+/// What the table's Kind column says of `v`.
+fn kind_label(v: Verb) []u8 { if v.writes { "write" } else if v.tool { "read" } else { "cli" } }
+
+/// The Markdown table of the verbs (docs/tooling.md "`charmi code`: semantic queries").
+pub fn put_table(out: &mut List(u8)) Abort!void {
+    add(out, "| Verb | Kind | Arguments | What it does |\n| --- | --- | --- | --- |\n")?
+    for v in VERBS {
+        add(out, "| `")?
+        add(out, v.name)?
+        add(out, "` | ")?
+        add(out, kind_label(v))?
+        add(out, " | ")?
+        if v.params.len > 0 {
+            add(out, "`")?
+            put_arguments(out, v)?
+            add(out, "`")?
+        }
+        add(out, " | ")?
+        add(out, v.summary)?
+        add(out, " |\n")?
+    }
+    Ok()
+}
+
+fn put_type(out: &mut List(u8), p: Param) Abort!void {
+    match p.kind {
+        Kind.Word | Kind.Value => add(out, "{\"type\":\"string\"")?,
+        Kind.Flag => add(out, "{\"type\":\"boolean\"")?,
+        Kind.Words | Kind.Values => add(
+            out,
+            "{\"type\":\"array\",\"items\":{\"type\":\"string\"}",
+        )?,
+    }
+    add(out, ",\"description\":")?
+    jsonrpc.put_str(out, p.help)?
+    add(out, "}")
+}
+
+/// The JSON Schema of the arguments of tool `v`.
+pub fn put_input_schema(out: &mut List(u8), v: Verb) Abort!void {
+    add(out, "{\"type\":\"object\",\"properties\":{")?
+    var first = true
+    var i: usize = 0
+    while param_at(v, i) is Some(p) {
+        if not first { add(out, ",")? }
+        first = false
+        i +%= 1
+        jsonrpc.put_str(out, p.name)?
+        add(out, ":")?
+        put_type(out, p)?
+    }
+    add(out, "},\"required\":[")?
+    first = true
+    for p in v.params {
+        if not p.required { continue }
+        if not first { add(out, ",")? }
+        first = false
+        jsonrpc.put_str(out, p.name)?
+    }
+    add(out, "],\"additionalProperties\":false}")
+}
+
+/// The tool definition of `v` (`tools/list`): its schema, and annotations that say whether it edits files.
+pub fn put_tool(out: &mut List(u8), v: Verb) Abort!void {
+    add(out, "{\"name\":")?
+    jsonrpc.put_str(out, v.name)?
+    add(out, ",\"description\":")?
+    defer var text = List(u8).init(out.alloc)
+    add(&mut text, v.summary)?
+    if v.writes { add(&mut text, WRITES_NOTE)? }
+    jsonrpc.put_str(out, text.as_slice())?
+    add(out, ",\"inputSchema\":")?
+    put_input_schema(out, v)?
+    add(out, ",\"annotations\":{\"readOnlyHint\":")?
+    add(out, if v.writes { "false,\"destructiveHint\":true" } else { "true" })?
+    add(out, ",\"openWorldHint\":false}}")
+}
+
+/// `[tool, ...]`: the verbs offered as tools.
+pub fn put_tools(out: &mut List(u8)) Abort!void {
+    add(out, "[")?
+    var first = true
+    for v in VERBS {
+        if not v.tool { continue }
+        if not first { add(out, ",")? }
+        first = false
+        put_tool(out, v)?
+    }
+    add(out, "]")
+}

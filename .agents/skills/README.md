@@ -15,6 +15,9 @@ of task, loaded only when the task calls for it.  Each skill is a directory with
 | [charmi-seed](charmi-seed/SKILL.md) | see "stage 1 cannot compile charmc/ or std/", or must refresh the bootstrap seed |
 | [charmi-tla](charmi-tla/SKILL.md) | change concurrent code in std.sync, the fiber scheduler or another multi-step protocol |
 
+Agents that work on Charmi code can also call the `charmi code` verbs (find, refs, hover, members, diag, fix, rename, ...)
+as Model Context Protocol tools: register `charmi code mcp` with the harness ([docs/tooling.md](../../docs/tooling.md)).
+
 ## Using them
 
 - **Claude Code** finds them by itself: `.claude/skills` is a link to this directory.

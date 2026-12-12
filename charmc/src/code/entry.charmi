@@ -3,14 +3,17 @@
 // The read verbs: find, refs, hover, doc, members, outline, symbols, diag, actions, status; `q` runs several
 // from stdin.  Output is compact text, or with `--json` versioned NDJSON (code.emit).
 
-import backend.llvm as backend
 import build.driver
 import code.client
 import code.emit.Sink
 import code.reads
 import code.syms
 import code.syms.Filter
-import code.write
+import code.verbs
+import code.verbs.Verb
+import code.warm
+import code.warm.Counts
+import code.warm.Workspace
 import daemon.client as dclient
 import daemon.proto.Kind
 import diagnostics.Abort
@@ -22,89 +25,114 @@ import std.env.Env
 import std.mem
 import usage
 
-pub const USAGE: []u8 =
+/// The head of `charmi code --help`, before the verbs (`code.verbs`).
+const HELP_HEAD: []u8 =
     \\usage: charmi code VERB [TARGET...] [flags]
     \\
-    \\  find TARGET...        definition range, signature, doc and where it is used
-    \\  refs TARGET... [--in PATH]   uses grouped by file and declaration
-    \\  hover TARGET...       type, signature and value of the names
-    \\  doc TARGET...         the full doc comment and signature
-    \\  members TARGET        what a type has, or (FILE:LINE:'value.') what can be called on a value
-    \\  outline FILE... [-k PAT] [--pub]   declarations with start-end
-    \\  symbols QUERY [--kind K] [PATH...] declarations whose name contains QUERY's letters in order
-    \\  diag [PATH...] [--code C] [--severity S]   compiler diagnostics
-    \\  actions TARGET        refactors and fixes offered there
-    \\  status                what answers (one-shot, in process)
-    \\  q                     one verb per stdin line, one session
-    \\  fix [PATH...] [--rule R] [-e 'P => R']   compiler fixes + built-in lint fixes (per-site rollback)
-    \\  imports [PATH...]     add the imports the program is missing
-    \\  rename TARGET NEW [PATH...]   a symbol and every reference (all or nothing)
-    \\  move DECL DEST.charmi | OLD.charmi NEW.charmi [--batch FILE] [PATH...]   a declaration or a module file
-    \\  apply -               `rename TARGET NEW` / `move DECL DEST` lines from stdin
-    \\  undo [ID]             restore a transaction's pre-images (default: the last)
+    \\
+
+/// The rest of `charmi code --help`, after the verbs.
+const HELP_TAIL: []u8 =
     \\write verbs: one transaction each, a dirty tree is fine; --dry-run [--full] prints the diff, --check exits 1 if pending
     \\
     \\TARGET: MODULE.NAME[.MEMBER]  FILE:NAME[.MEMBER]  FILE:LINE:WORD[#N]  FILE:LINE:'text'  FILE:LINE:COL
     \\        FILE:LINE  FILE:A-B  NAME     (every printed `path` + `LINE` is a TARGET)
-    \\flags: --json (NDJSON, versioned)  --stats (counted work on stderr)
+    \\flags: --json (NDJSON, versioned)  --stats (counted work on stderr)  --daemon | --no-daemon (where it runs)
     \\exit: 0 answered, 1 findings, 2 usage or unknown/ambiguous target, 5 no semantic answer
     \\
 
-/// The flags and words of one verb line.
-const Words = struct {
-    pub mut json: bool,
-    pub mut stats: bool,
-    pub mut public: bool,
-    pub mut within: []u8,
-    pub mut kind: []u8,
-    pub mut pattern: []u8,
-    pub mut code: []u8,
-    pub mut severity: []u8,
+/// `charmi code --help`: the head, the verbs of the table, the tail.
+pub fn put_help(out: &mut List(u8)) Abort!void {
+    add(out, HELP_HEAD)?
+    verbs.put_usage(out)?
+    add(out, HELP_TAIL)
 }
 
 fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 
-/// Splits `argv` into flags (`w`) and positional words (`pos`); a flag with a missing value is a usage error.
-fn parse_flags(argv: [][]u8, w: &mut Words, pos: &mut List([]u8), err: &mut List(u8)) Abort!bool {
+/// The flags and words of one read-verb line: a flag's value by its parameter's name, and the positional words.
+const Line = struct {
+    pub mut json: bool,
+    names: List([]u8),
+    values: List([]u8),
+    pub pos: List([]u8),
+
+    fn init(alloc: mem.Allocator) Line {
+        Line {
+            json: false,
+            names: List([]u8).init(alloc),
+            values: List([]u8).init(alloc),
+            pos: List([]u8).init(alloc)
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Line { json: _, names, values, pos } = self
+        names.deinit()
+        values.deinit()
+        pos.deinit()
+    }
+
+    fn set(self: &mut Self, name: []u8, value: []u8) Abort!void {
+        self.names.push(name)?
+        self.values.push(value)?
+        Ok()
+    }
+
+    /// The value of the flag whose parameter is `name` ("" when not given; a switch is "true").
+    fn value(self: &Self, name: []u8) []u8 {
+        for i in 0..self.names.len() {
+            if *(self.names.get(i) ?? continue) == name { return *(self.values.get(i) ?? continue) }
+        }
+        ""
+    }
+
+    fn has(self: &Self, name: []u8) bool { self.value(name).len > 0 }
+}
+
+/// Splits `argv` into the flags `v` takes (`line`) and positional words (`line.pos`); a flag with a missing value
+/// or one the verb does not take is a usage error (`err`).
+fn parse_line(v: Verb, argv: [][]u8, line: &mut Line, err: &mut List(u8)) Abort!bool {
     var k: usize = 0
     while k < argv.len {
         let a = *(argv.get(k) ?? break)
         k +%= 1
-        match a {
-            "--json" => { w.json = true },
-            "--stats" => { w.stats = true },
-            "--pub" => { w.public = true },
-            "--in" | "--kind" | "-k" | "--code" | "--severity" => {
-                let v = *(argv.get(k) ?? {
-                    add(err, "error: `")?
-                    add(err, a)?
-                    add(err, "` needs a value\n")?
-                    return Ok(false)
-                })
-                k +%= 1
-                match a {
-                    "--in" => { w.within = v },
-                    "--kind" => { w.kind = v },
-                    "-k" => { w.pattern = v },
-                    "--code" => { w.code = v },
-                    _ => { w.severity = v },
-                }
-            },
-            _ => {
-                if a.len > 1 and a[0] == '-' {
-                    add(err, "error: unknown flag `")?
-                    add(err, a)?
-                    add(err, "` (charmi code --help)\n")?
-                    return Ok(false)
-                }
-                pos.push(a)?
-            },
+        if a == verbs.JSON_FLAG and v.json {
+            line.json = true
+        } else if verbs.by_flag(v, a) is Some(p) {
+            if p.kind == verbs.Kind.Flag {
+                line.set(p.name, "true")?
+                continue
+            }
+            let value = *(argv.get(k) ?? {
+                add(err, "error: `")?
+                add(err, a)?
+                add(err, "` needs a value\n")?
+                return Ok(false)
+            })
+            k +%= 1
+            line.set(p.name, value)?
+        } else if a.len > 1 and a[0] == '-' {
+            add(err, "error: unknown flag `")?
+            add(err, a)?
+            add(err, "` (charmi code --help)\n")?
+            return Ok(false)
+        } else {
+            line.pos.push(a)?
         }
+    }
+    if verbs.first_required(v) is Some(p) and line.pos.len() == 0 {
+        add(err, "error: `charmi code ")?
+        add(err, v.name)?
+        add(err, "` needs a ")?
+        add(err, p.meta)?
+        add(err, " (charmi code --help)\n")?
+        return Ok(false)
     }
     Ok(true)
 }
 
-/// Runs one verb with its words; the exit status.
+/// Runs one read verb with its words; the exit status.
 fn run_verb(
     env: &Env,
     ds: &mut Diagnostics,
@@ -115,42 +143,37 @@ fn run_verb(
     sink: &mut Sink,
     err: &mut List(u8),
 ) Abort!u8 {
-    var w = Words {
-        json: false,
-        stats: false,
-        public: false,
-        within: "",
-        kind: "",
-        pattern: "",
-        code: "",
-        severity: ""
-    }
-    defer var pos = List([]u8).init(srv.alloc)
-    if not parse_flags(argv, &mut w, &mut pos, err)? { return Ok(2) }
-    let args = pos.as_slice()
-    let need = verb != "diag" and verb != "status" and verb != "symbols" and verb != "outline"
-    if need and args.len == 0 {
-        add(err, "error: `charmi code ")?
+    let v = verbs.find(verb) ?? {
+        add(err, "error: unknown verb `")?
         add(err, verb)?
-        add(err, "` needs a TARGET (charmi code --help)\n")?
+        add(err, "` (charmi code --help)\n")?
         return Ok(2)
     }
-    let f = Filter { query: "", kind: w.kind, public: w.public, parent_line: 0 }
+    if v.writes or not v.tool {
+        add(err, "error: `")?
+        add(err, verb)?
+        add(err, "` is not a read verb (charmi code --help)\n")?
+        return Ok(2)
+    }
+    defer var w = Line.init(srv.alloc)
+    if not parse_line(v, argv, &mut w, err)? { return Ok(2) }
+    let args = w.pos.as_slice()
+    let public = w.has("public")
     match verb {
         "hover" => reads.hover(env, ds, srv, std, args, sink, err),
         "find" => reads.find(env, ds, srv, std, args, sink, err),
-        "refs" => reads.refs(env, ds, srv, std, args, w.within, sink, err),
+        "refs" => reads.refs(env, ds, srv, std, args, w.value("in"), sink, err),
         "doc" => run_doc(env, ds, srv, std, args, sink, err),
         "members" => syms.members(env, ds, srv, std, *(args.get(0) ?? return Ok(2)), sink, err),
         "actions" => syms.actions(env, ds, srv, std, *(args.get(0) ?? return Ok(2)), sink, err),
         "outline" => {
-            let g = Filter { query: w.pattern, kind: w.kind, public: w.public, parent_line: 0 }
+            let g = Filter { query: w.value("pattern"), kind: "", public: public, parent_line: 0 }
             syms.outline(env, srv, args, &g, sink)
         },
         "symbols" => {
             let g = Filter {
                 query: *(args.get(0) ?? return Ok(2)),
-                kind: w.kind,
+                kind: w.value("kind"),
                 public: false,
                 parent_line: 0
             }
@@ -160,15 +183,9 @@ fn run_verb(
         },
         "diag" => {
             let paths: [][]u8 = if args.len == 0 { &["."] } else { args }
-            syms.diag(env, ds, srv, paths, w.code, w.severity, sink)
+            syms.diag(env, ds, srv, paths, w.value("code"), w.value("severity"), sink)
         },
-        "status" => run_status(env, srv, std, sink),
-        _ => {
-            add(err, "error: unknown verb `")?
-            add(err, verb)?
-            add(err, "` (charmi code --help)\n")?
-            Ok(2)
-        },
+        _ => run_status(env, srv, std, sink),
     }
 }
 
@@ -287,7 +304,7 @@ fn stats_line(srv: &Server, analyses: u64, bytes_out: usize, stderr: &mut List(u
 }
 
 /// All of stdin (the `q` script).
-fn read_stdin(env: &Env, data: &mut List(u8)) Abort!void {
+pub fn read_stdin(env: &Env, data: &mut List(u8)) Abort!void {
     var inp = env.stdin()
     var buf: [65536]u8 = [0u8] ** 65536
     loop {
@@ -303,69 +320,65 @@ fn read_stdin(env: &Env, data: &mut List(u8)) Abort!void {
     Ok()
 }
 
-pub fn main(
-    env: &Env,
-    argv: [][]u8,
-    ds: &mut Diagnostics,
-    stdout: &mut List(u8),
-    stderr: &mut List(u8),
-    workers: ?backend.Workers,
-) Abort!u8 {
-    if argv.len == 0 or
-        *(argv.get(0) ?? return Ok(2)) == "--help" or
-        *(argv.get(0) ?? return Ok(2)) == "-h" {
-        add(if argv.len == 0 { stderr } else { stdout }, USAGE)?
-        return Ok(if argv.len == 0 { 2 } else { 0 })
-    }
-    // The write verbs run here, in this process: they commit to the working tree (`code.txn`), which the daemon's warm
-    // read-only servers never do.  `--daemon` / `--no-daemon` are accepted (and mean nothing) there too, so that an
-    // alias or a script that always passes one works for every verb.
-    let first = *(argv.get(0) ?? return Ok(2))
-    if write.is_write(first) {
-        defer var words = List([]u8).init(ds.alloc())
-        for a in argv.slice(1, argv.len) ?? argv {
-            if a != "--daemon" and a != "--no-daemon" { words.push(a)? }
-        }
-        return write.run(env, ds, first, words.as_slice(), workers, stdout, stderr)
-    }
-    // `--daemon` / `--no-daemon` choose where it runs (docs/design/agent-lsp-cli.md "Build daemon"); the rest of
-    // the line is the same either way.
-    var mode = if dclient.auto_start(env)? { dclient.Mode.Start } else { dclient.Mode.IfRunning }
-    defer var line = List([]u8).init(ds.alloc())
-    for a in argv {
-        if a == "--daemon" {
-            mode = dclient.Mode.Start
-        } else if a == "--no-daemon" {
-            mode = dclient.Mode.OneShot
-        } else {
-            line.push(a)?
-        }
-    }
-    defer var input = List(u8).init(ds.alloc())
-    if *(line.as_slice().get(0) ?? return Ok(2)) == "q" { read_stdin(env, &mut input)? }
-    if *(line.as_slice().get(0) ?? return Ok(2)) == "status" and mode != dclient.Mode.OneShot {
-        if daemon_status(env, stdout)? { return Ok(0) }
-    } else if dclient.forward(
-        env,
-        mode,
-        Kind.Query,
-        line.as_slice(),
-        input.as_slice(),
-        stdout,
-        stderr,
-    )? is Some(st) {
-        return Ok(st)
-    }
-    defer var std = List(u8).init(ds.alloc())
-    let _ = driver.tree_stdlib(env, ".", &mut std)
-    defer var srv = client.start(env, ds.alloc())?
-    run(env, line.as_slice(), ds, &mut srv, std.as_slice(), input.as_slice(), stdout, stderr)
-}
-
 /// The running daemon's status into `stdout`; false when none runs (`dclient.status`).
 fn daemon_status(env: &Env, stdout: &mut List(u8)) Abort!bool {
     defer var paths = dclient.paths(env)? ?? return Ok(false)
     dclient.status(env, &paths, stdout)
+}
+
+/// Gives the read line to the daemon, as `mode` allows (`--daemon` / `--no-daemon`, docs/design/agent-lsp-cli.md "Build
+/// daemon"); its status when one answered, None when it ran nowhere and the caller runs it in process.
+pub fn forward(
+    env: &Env,
+    mode: dclient.Mode,
+    line: [][]u8,
+    input: []u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!?u8 {
+    if *(line.get(0) ?? return Ok(None)) == "status" and mode != dclient.Mode.OneShot {
+        return Ok(if daemon_status(env, stdout)? { Some(0) } else { None })
+    }
+    dclient.forward(env, mode, Kind.Query, line, input, stdout, stderr)
+}
+
+/// Answers a read line with a fresh state that is dropped after it: the one-shot CLI.
+pub fn answer_once(
+    env: &Env,
+    ds: &mut Diagnostics,
+    mode: dclient.Mode,
+    line: [][]u8,
+    input: []u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    if forward(env, mode, line, input, stdout, stderr)? is Some(st) { return Ok(st) }
+    defer var std = List(u8).init(ds.alloc())
+    let _ = driver.tree_stdlib(env, ".", &mut std)
+    defer var srv = client.start(env, ds.alloc())?
+    run(env, line, ds, &mut srv, std.as_slice(), input, stdout, stderr)
+}
+
+/// Answers a read line from the warm state of the working directory's workspace in `held`, brought up to date with
+/// the disk first (the daemon's rule, `code.warm`); the daemon answers instead when it is enabled and running.
+pub fn answer(
+    env: &Env,
+    ds: &mut Diagnostics,
+    mode: dclient.Mode,
+    line: [][]u8,
+    input: []u8,
+    held: &mut List(Workspace),
+    counts: &mut Counts,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    if forward(env, mode, line, input, stdout, stderr)? is Some(st) { return Ok(st) }
+    defer var std = List(u8).init(ds.alloc())
+    defer var cwd = env.current_dir(ds.alloc()).ok() ?? return Err(Abort.Internal)
+    let i = warm.attach(env, ds.alloc(), held, cwd.as_slice(), &mut std, counts)?
+    let ws = held.as_mut_slice().get_mut(i) ?? return Err(Abort.Internal)
+    ws.jobs +%= 1
+    run(env, line, ds, &mut ws.srv, std.as_slice(), input, stdout, stderr)
 }
 
 /// Runs one `charmi code` line against `srv` (fresh one-shot, or the daemon's warm one for this workspace);

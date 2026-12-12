@@ -528,9 +528,38 @@ again).
 
 `charmi code --help` (or `charmi help code`) lists the verbs and targets.  `charmi code VERB TARGET...` answers
 from the language server's engine (the same code as the editor), one-shot and in process, or through the build
-daemon (`charmi daemon start`, below and docs/design/agent-lsp-cli.md "Build daemon") with the same output: `find`, `refs`, `hover`, `doc`, `members`, `outline`, `symbols`, `diag`, `actions`, `status`, and `q` (one verb
-per stdin line, one session); the write verbs are `fix`, `imports`, `rename`, `move`, `apply` and `undo` (below).  In
-the Charmi repository, `./x hover|def|sig|check FILE` forward to it (`code hover|find|doc|diag`).
+daemon (`charmi daemon start`, below and docs/design/agent-lsp-cli.md "Build daemon") with the same output.  The
+verbs (the write verbs are described below; `charmi code mcp` serves them all as tools, last section):
+
+<!-- code-verbs -->
+| Verb | Kind | Arguments | What it does |
+| --- | --- | --- | --- |
+| `find` | read | `TARGET...` | definition range, signature, doc and where it is used |
+| `refs` | read | `TARGET... [--in PATH]` | uses grouped by file and declaration |
+| `hover` | read | `TARGET...` | type, signature and value of the names |
+| `doc` | read | `TARGET...` | the full doc comment and signature |
+| `members` | read | `TARGET` | what a type has, or (FILE:LINE:'value.') what can be called on a value |
+| `outline` | read | `FILE... [-k PAT] [--pub]` | declarations with start-end |
+| `symbols` | read | `QUERY [PATH...] [--kind K]` | declarations whose name contains QUERY's letters in order (reads text, no analysis) |
+| `diag` | read | `[PATH...] [--code C] [--severity S]` | compiler diagnostics (exit status 1 when there are errors) |
+| `actions` | read | `TARGET` | refactors and fixes offered at the place |
+| `status` | read |  | what answers: one-shot in process, or the daemon, and the standard library |
+| `q` | cli |  | one verb per stdin line, one session |
+| `fix` | write | `[PATH...] [--rule R] [-e 'P => R'] [--dry-run] [--check] [--full]` | compiler fixes and built-in lint fixes, per-site rollback |
+| `imports` | write | `[PATH...] [--dry-run] [--check] [--full]` | add the imports the program is missing |
+| `rename` | write | `TARGET NEW [PATH...] [--dry-run] [--check] [--full]` | a symbol and every reference (all or nothing) |
+| `move` | write | `[FROM] [TO] [PATH...] [--batch FILE] [--keep-forwarders] [--dry-run] [--check] [--full]` | a declaration to another module, or a module file to a new path |
+| `apply` | write |  | `rename TARGET NEW` / `move DECL DEST` lines from stdin, planned together |
+| `undo` | write | `[ID]` | restore a transaction's pre-images (default: the last) |
+| `mcp` | cli |  | serve these verbs as Model Context Protocol tools on stdio |
+| `verbs` | cli |  | print this table as Markdown |
+<!-- /code-verbs -->
+
+The table is `charmi code verbs`: one list in `charmc/src/code/verbs.charmi` (a verb's name, one line, its
+parameters, whether it edits files) gives `charmi code --help`, the argument parsing of the read verbs, the MCP tools'
+schemas and this table (`tests/lsp/test_code_mcp.py` compares them); a new verb is one entry there plus its
+implementation.  In the Charmi repository, `./x hover|def|sig|check FILE` forward to the verbs (`code
+hover|find|doc|diag`).
 
 ```
 charmi code find std.fs.Fs.write_file             # MODULE.NAME[.MEMBER]: definition range, signature, doc, uses by file
@@ -562,6 +591,39 @@ documents are re-read, the analyses that read it are redone); an added, removed 
 `charmi.toml` starts the workspace afresh.  `charmi daemon status` counts both (`fresh states`, `states kept across an
 edit`).  Its socket is in `$XDG_RUNTIME_DIR/charmi/` when that path is short enough for a unix socket (about 60
 bytes), else in `/tmp/charmi-<uid as 16 hex digits>/`.
+
+### `charmi code mcp`: the verbs as MCP tools
+
+`charmi code mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdio, so an agent harness
+can call `find`, `refs`, `hover`, `doc`, `members`, `outline`, `symbols`, `diag`, `actions`, `status` and the write
+verbs `fix`, `imports`, `rename`, `move` and `undo` without shelling out.  Register it in the project's directory
+(paths are relative to the server's working directory), either with the harness's command (Claude Code):
+
+```
+claude mcp add --scope project charmi -- charmi code mcp
+```
+
+or with a `.mcp.json` entry:
+
+```json
+{"mcpServers": {"charmi": {"command": "charmi", "args": ["code", "mcp"]}}}
+```
+
+It speaks protocol revision 2026-07-28 (stateless: every request names the revision in `_meta`; `server/discover`
+lists the versions) and, after an `initialize`, the earlier revisions 2025-11-25, 2025-06-18, 2025-03-26 and
+2024-11-05.  A call runs the verb exactly as the command line does: the text content is the CLI's stdout (its stderr
+follows as a second block), and a read verb also returns its `--json` records as `structuredContent`
+(`{"status": 0, "records": [...]}`).  What the CLI exits 2 or more for (usage, unknown or ambiguous target, no
+semantic answer) is a tool error with the CLI's message; a malformed call or an unknown tool is a JSON-RPC error.  A
+tool's arguments are its table's parameters by name (`targets`, `in`, `dry_run`, ...; a `Words` parameter takes a
+string or an array of strings); `stats: true` adds the counted work.  The write verbs edit files, as the CLI's do:
+one transaction each, `dry_run` previews, `undo` restores; they say so in their description, and a harness should ask
+before calling them.  `apply` and `q` read a script from stdin, which carries the protocol here, so they are not
+tools.
+
+The process keeps its analyses between calls and checks the disk before each: an edited file keeps the state (the
+daemon's rule above), an added or removed `.charmi` file starts it afresh.  When the daemon is enabled and running the
+calls go to it, as the command line's do.  The server exits when stdin closes.
 
 ## Lint levels: `[lints]`
 
