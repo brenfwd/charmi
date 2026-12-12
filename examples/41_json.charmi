@@ -1,25 +1,7 @@
-// std.json (spec 7.5): RFC 8259 JSON as a flat document you read
-// by reference, a streaming writer, and reflection-derived encoding and
-// decoding.
-//
-// * `json.parse` reads a game-style status ping into a `Document` (one
-//   pass, no recursion, nesting bounded by `max_depth`); `JsonRef` views
-//   read it (`get`, `at`, `as_i64`, `as_str`) and `doc.deinit()` frees it
-//   -- a `JsonRef` borrows the document, so freeing it early is a
-//   compile-time `L0104`.
-// * `json.encode(&ping, &mut w)` writes a struct with a `?String`
-//   (`None` is `null`), an enum (`Away(5)` is `{"Away":5}`) and a
-//   `List(String)` by reflection over the type; the writer's `Pretty`
-//   option indents it.
-// * `json.decode(Ping, alloc, doc.root())` builds the struct back (strings
-//   and lists from `alloc`); a missing key, an out-of-range integer or a
-//   wrong kind is a `DecodeError` value, and a failure half way frees what
-//   was already made.
-// * A `ParseError` carries the byte offset; `line_col` turns it into a
-//   position.
-//
-// Every failure is a value: no panic, and the leak check at the end shows
-// that everything was freed.
+// std.json: parse text into a `Document` read through `JsonRef` views, encode a
+// struct by reflection with a pretty-printing writer, and decode it back.  A bad
+// input is a value: a `DecodeError` names what is wrong, a `ParseError` carries
+// the byte offset that `line_col` turns into a position.
 //
 // Run it with `charmi run examples/41_json.charmi`.
 // expect-output:
@@ -41,14 +23,9 @@
 // bad text at line 3, column 5: UnexpectedByte
 // live allocations: 0
 
-import std.collections.List
 import std.io
 import std.json
-import std.json.write.ListWriter
-import std.mem
 import std.meta
-import std.str.String
-import std.str.fmt
 
 const Status = enum { Online, Away(u32), Offline }
 
@@ -60,156 +37,108 @@ const Ping = struct {
 
     const DISPOSABLE: bool = true
 
-    // Releases `players`, then `motd` (every owning field, last to first).
+    // Releases every owning field, last to first.
     fn deinit(self: Self) void { meta.release_fields(self) }
 }
 
 const STATUS_PING: []u8 =
     "{\"version\": {\"name\": \"1.20\", \"protocol\": 763}, \"players\": {\"online\": 2, \"max\": 20, \"sample\": [{\"name\": \"Ada\"}, {\"name\": \"Bo\"}]}, \"description\": \"A Charmi server\"}"
 
-// Reads the sample names of a status ping into one line.
-fn describe(doc: &json.Document, line: &mut String) bool {
+// The text at `path` under `root`, or "?" when it is missing or not a string.
+fn text_at(root: json.JsonRef, path: []u8) Str {
+    (root.path(path) ?? return "?").as_str() ?? "?"
+}
+
+// The integer at `path` under `root`, or -1.
+fn int_at(root: json.JsonRef, path: []u8) i64 {
+    (root.path(path) ?? return -1).as_i64() ?? -1
+}
+
+// Reads a status ping by reference: no copies, the views borrow `doc`.
+fn show_ping(out: &mut io.Stdout, alloc: Allocator) !void {
+    defer let doc = json.parse(alloc, STATUS_PING)?
     let root = doc.root()
-    let name = (root.path("version.name") ?? return false).as_str() ?? return false
-    let protocol = (root.path("version.protocol") ?? return false).as_i64() ?? return false
-    let online = (root.path("players.online") ?? return false).as_i64() ?? return false
-    let max = (root.path("players.max") ?? return false).as_i64() ?? return false
-    let ok = fmt("{} (protocol {}), {} of {} players: ", name, protocol, online, max)
-        .append_to(line)
-        .is_ok()
-    var first = true
-    var sample = (root.path("players.sample") ?? return false).items()
-    loop {
-        let p = sample.next() ?? break
-        let n = (p.get("name") ?? return false).as_str() ?? return false
-        if not first and line.push_str(", ").is_err() { return false }
-        first = false
-        if line.push_str(n).is_err() { return false }
+    out.print(
+        "server: {} (protocol {}), {} of {} players: ",
+        text_at(root, "version.name"),
+        int_at(root, "version.protocol"),
+        int_at(root, "players.online"),
+        int_at(root, "players.max"),
+    )?
+    for (i, player) in (root.path("players.sample") ?? return Ok()).items().enumerate() {
+        if i > 0 { out.print(", ")? }
+        out.print("{}", text_at(player, "name"))?
     }
-    ok
+    out.print("\n")
 }
 
-fn show_ping(o: &io.Stdout, a: mem.Allocator) io.IoError!void {
-    match json.parse(a, STATUS_PING) {
-        Err(_) => o.print("parse failed\n"),
-        Ok(doc) => {
-            var line = String.init(a)
-            let ok = describe(&doc, &mut line)
-            doc.deinit()
-            let r = print_line(o, "server: ", ok, &line)
-            line.deinit()
-            r
+fn make_ping(alloc: Allocator) AllocError!Ping {
+    errdefer var players = List(String).init(alloc)
+    players.push(String.from(alloc, "Ada")?)?
+    players.push(String.from(alloc, "Bo")?)?
+    Ok(Ping { id: 7, status: .Away(5), motd: None, players })
+}
+
+// Decodes `text` as a `Ping` and prints a summary line, or the error's name.
+fn show_decode(out: &mut io.Stdout, alloc: Allocator, label: []u8, text: []u8) !void {
+    match json.decode_text(Ping, alloc, text) {
+        Ok(ping) => {
+            defer let p = ping
+            let away: u32 = if p.status is .Away(n) { n } else { 0 }
+            let motd: []u8 = if p.motd.is_some() { "some" } else { "none" }
+            let first: []u8 = if p.players.get(0) is Some(s) { s.as_bytes() } else { "nobody" }
+            out.println(
+                "{}id {}, away {}, motd {}, {} players, first {}",
+                label,
+                p.id,
+                away,
+                motd,
+                p.players.len(),
+                first,
+            )
         },
+        Err(e) => out.println("{}{}", label, meta.tag_name(&e)),
     }
 }
 
-fn print_line(o: &io.Stdout, label: []u8, ok: bool, line: &String) io.IoError!void {
-    o.print(label)?
-    if ok { o.print(line.as_bytes())? } else { o.print("(unreadable)")? }
-    o.print("\n")
-}
-
-// Writes `*p` pretty-printed into `lw`.
-fn encode_ping(p: &Ping, lw: &mut ListWriter) bool {
-    var w = json.Writer.init(dyn io.Writer(lw), json.Pretty { indent: 2 })
-    json.encode(p, &mut w).is_ok() and w.finish().is_ok()
-}
-
-fn make_ping(a: mem.Allocator) mem.AllocError!Ping {
-    errdefer var players = List(String).init(a)
-    errdefer var ada = String.init(a)
-    ada.push_str("Ada")?
-    players.push(ada)?
-    errdefer var bo = String.init(a)
-    bo.push_str("Bo")?
-    players.push(bo)?
-    Ok(Ping { id: 7, status: Status.Away(5), motd: None, players: players })
-}
-
-// Decodes `text` as a `Ping`: a summary line, or the error's name.
-fn decode_line(a: mem.Allocator, text: []u8, line: &mut String) bool {
-    match json.parse(a, text) {
-        Err(_) => false,
-        Ok(doc) => {
-            let ok = match json.decode(Ping, a, doc.root()) {
-                Ok(p) => {
-                    let away: u32 = if p.status is .Away(n) { n } else { 0 }
-                    let who: []u8 = if p.players.get(0) is Some(s) {
-                        s.as_bytes()
-                    } else {
-                        "nobody"
-                    }
-                    let motd: []u8 = if p.motd.is_some() { "some" } else { "none" }
-                    let r = fmt(
-                        "id {}, away {}, motd {}, {} players, first {}",
-                        p.id,
-                        away,
-                        motd,
-                        p.players.len(),
-                        who,
-                    )
-                        .append_to(line)
-                        .is_ok()
-                    p.deinit()
-                    r
-                },
-                Err(e) => line.push_bytes(meta.tag_name(&e)).is_ok(),
-            }
-            doc.deinit()
-            ok
-        },
-    }
-}
-
-fn show_decode(o: &io.Stdout, a: mem.Allocator, label: []u8, text: []u8) io.IoError!void {
-    var line = String.init(a)
-    let ok = decode_line(a, text, &mut line)
-    let r = print_line(o, label, ok, &line)
-    line.deinit()
-    r
-}
-
-fn parse_error(o: &io.Stdout, a: mem.Allocator) io.IoError!void {
+fn show_parse_error(out: &mut io.Stdout, alloc: Allocator) !void {
     let bad = "{\n  \"a\": [1, 2,\n  3,]\n}"
-    match json.parse(a, bad) {
+    let e = match json.parse(alloc, bad) {
         Ok(doc) => {
             doc.deinit()
-            o.print("bad text parsed?\n")
+            return out.println("bad text parsed?")
         },
-        Err(e) => {
-            let (l, c) = e.line_col(bad) ?? (0, 0)
-            let name: []u8 = if e is .UnexpectedByte(_) { "UnexpectedByte" } else { "other" }
-            var line = String.init(a)
-            let ok = fmt("{}, column {}: {}", l, c, name).append_to(&mut line).is_ok()
-            let r = print_line(o, "bad text at line ", ok, &line)
-            line.deinit()
-            r
-        },
+        Err(e) => e,
     }
+    let (line, col) = e.line_col(bad) ?? (0, 0)
+    out.println("bad text at line {}, column {}: {}", line, col, meta.tag_name(&e))
+}
+
+// Encodes a `Ping` pretty-printed to `out`, then decodes its compact form and two bad ones.
+fn round_trip(out: &mut io.Stdout, alloc: Allocator) !void {
+    defer var ping = make_ping(alloc)?
+    var w = json.Writer.init(out, json.Pretty { indent: 2 })
+    json.encode(&ping, &mut w)?
+    w.finish()?
+    out.print("\n")?
+
+    defer let text = json.to_bytes(alloc, &ping)?
+    show_decode(out, alloc, "decoded: ", &text)?
+    show_decode(
+        out,
+        alloc,
+        "missing key: ",
+        "{\"id\": 1, \"status\": \"Online\", \"motd\": \"hi\"}",
+    )?
+    let too_big = "{\"id\": 4294967296, \"status\": \"Online\", \"motd\": null, \"players\": []}"
+    show_decode(out, alloc, "out of range: ", too_big)
 }
 
 pub fn main(env: &Env) !void {
-    var o = env.stdout()
-    let a = env.allocator()
-    show_ping(&o, a)?
-
-    errdefer var p = make_ping(a)?
-    var lw = ListWriter.init(a)
-    let encoded = encode_ping(&p, &mut lw)
-    p.deinit()
-    errdefer var text = lw.into_list()
-    if encoded { o.print(&text)? }
-    o.print("\n")?
-    show_decode(&o, a, "decoded: ", &text)?
-    text.deinit()
-
-    show_decode(&o, a, "missing key: ", "{\"id\": 1, \"status\": \"Online\", \"motd\": \"hi\"}")?
-    show_decode(
-        &o,
-        a,
-        "out of range: ",
-        "{\"id\": 4294967296, \"status\": \"Online\", \"motd\": null, \"players\": []}",
-    )?
-    parse_error(&o, a)?
-    o.println("live allocations: {}", env.alloc_stats().live_allocations)?
+    var out = env.stdout()
+    let alloc = env.allocator()
+    show_ping(&mut out, alloc)?
+    round_trip(&mut out, alloc)?
+    show_parse_error(&mut out, alloc)?
+    out.println("live allocations: {}", env.alloc_stats().live_allocations)?
 }

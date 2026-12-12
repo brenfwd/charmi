@@ -70,7 +70,7 @@ Numbers 32, 34, 40 and 53 and up are not used.
 | `37_threads.charmi` | scoped threads borrowing the stack, `Atomic`, `thread.spawn`, `join` |
 | `38_sync_channel.charmi` | `RwLock`, `Mutex`, a bounded channel, sealing it by dropping the last sender |
 | `39_compress.charmi` | zlib and gzip with `std.compress`, a compile-time Adler-32, a streaming `Inflater` |
-| `41_json.charmi` | `std.json`: parse and read a document, encode and decode a struct by reflection |
+| `41_json.charmi` | `std.json`: read a document through views, encode and decode a struct by reflection, errors as values |
 | `42_targets.charmi` | `target.os` / `target.arch` at compile time; one program for Linux and macOS |
 | `43_simd.charmi` | `Vector(N, T)`, masks, `shuffle`, `std.simd`, AVX2 dispatch |
 | `44_fibers.charmi` | an echo server and its clients as fibers on one thread |
