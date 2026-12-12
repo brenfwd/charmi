@@ -22,4 +22,5 @@ blocks; tests/unit/test_charmc_support.py keeps them small).
 | `unicode_width` | sorted ranges of the code points whose terminal width is not 1, for diagnostics |
 | `testhooks` | seams that tests use to force an outcome without timing, behind the `CHARMI_TEST_HOOKS` environment variable |
 | `golden` | test helper: reading the goldens |
+| `bigint_golden`, `numfmt_golden` | the differential tests of `bigint` and `numfmt` against charmc/testdata/support (own modules: importing `bigint` or `numfmt` from a `-I charmc/src` build embeds no file outside that root) |
 | `toml_golden` | the differential test of std.toml against recorded parses (charmc/testdata/toml/cases.txt) |
