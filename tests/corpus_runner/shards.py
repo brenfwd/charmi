@@ -73,10 +73,9 @@ UNKNOWN_WEIGHT = 1000.0
 # Long modules (of tests/unit or tests/lsp) run as one process per TestCase
 # class, and the classes listed here as one process per test method (each
 # process repeats only the module's import and the class's setUpClass).
-SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants",
-                 "test_cross", "test_phase5_1b", "test_phase5i", "test_simd", "test_satisfies", "test_features",
-                 "test_macros", "test_math_hash", "test_packages", "test_std_fmt",
-                 "test_phase5h", "test_fiber", "test_incremental", "test_wasm"}
+SPLIT_MODULES = {"test_trap_audit", "test_units", "test_variants", "test_cross", "test_simd", "test_satisfies",
+                 "test_features", "test_macros", "test_math_hash", "test_packages", "test_std_fmt", "test_fiber",
+                 "test_incremental", "test_wasm"}
 SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests", "SweepTests"}
 
 # Corpus-wide shards run as N shards each (``name#K/N``), shard K with
@@ -381,7 +380,7 @@ def run_perf_tests(verbose: bool) -> int:
     os.environ.pop("CHARMI_PERF", None)
     os.environ.pop("CHARMI_QUICK", None)
     # The budgets time the compiler, not a replay of a compile from the build
-    # cache (D-440): only the parsed files (as when they were calibrated, D-287).
+    # cache: only the parsed files (as when they were calibrated).
     os.environ["CHARMI_CACHE_ONLY"] = "ast"
     t0 = time.monotonic()
     proc = subprocess.run([sys.executable, "-c", LIST_PERF_TESTS, os.path.join(TESTS_DIR, "unit")],
