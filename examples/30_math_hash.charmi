@@ -1,27 +1,14 @@
-// std.math and std.hash (spec 7.5), printed through
-// `dyn io.Writer(&mut out)` over `env.stdout()` with `fmt`:
-//
-// * integer helpers that return a value instead of panicking: `checked_pow`
-//   overflowing to `None`, `isqrt`, `ilog2`, `gcd`;
-// * a range-preserving `clamp`: its `Range` result indexes a table with no
-//   test;
-// * the float functions: `float.sqrt` and `floor` (IEEE-exact, the same at
-//   comptime), `float.sin` (libm), and `i32.try_from(float.floor(x))` for a
-//   block coordinate (`None` for NaN, infinities and values out of range);
-// * the SHA-256, SHA-1, MD5 (std.crypto, aws-lc), CRC-32 and SipHash-2-4 of known inputs, and a
-//   `const` CRC-32 computed at compile time that equals the run-time one;
-// *.1's use as example code, not std: a game server-hash hex
-//   digest (SHA-1 read as a two's-complement number).  The offline-mode UUID
-//   v3 (`md5("OfflinePlayer:" + name)`) that was here moved to the server,
-//   examples/minecraft/src/mc/auth/offline.charmi.
-//
+// std.math, std.hash and the digests of std.crypto: integer helpers that
+// return an option instead of trapping, a range-preserving `clamp`, the float
+// functions, SHA-256 / SHA-1 / MD5 / CRC-32 / SipHash-2-4 of known inputs, a
+// CRC-32 computed at compile time, and a game server's signed SHA-1 hex digest.
 // Run it with `charmi run examples/30_math_hash.charmi`.
 // expect-output:
-// 2^7 as u8: 128; 2^8 as u8: none
+// 2^7 as u8: Some(128); 2^8 as u8: None
 // isqrt(1000000) = 1000, ilog2(1000) = 9, gcd(84, 36) = 12
 // clamp: 5 -> 15, 99 -> 29
 // sqrt(2) = 1.414214, floor(-2.5) = -3, sin(1) = 0.841471
-// block of x = -2.5: -3; of NaN: none; of 1e30: none
+// block of x = -2.5: Some(-3); of NaN: None; of 1e30: None
 // sha256(abc) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 // sha1(abc)   = a9993e364706816aba3e25717850c26c9cd0d89d
 // md5(abc)    = 900150983cd24fb0d6963f7d28e17f72
@@ -38,154 +25,108 @@ import std.hash
 import std.io
 import std.math
 import std.math.float
-import std.str.fmt
 
-// Computed while the program is compiled (CRC-32 is pure, safe Charmi; aws-lc's digests are run-time only).
+// Computed while the program is compiled (CRC-32 is pure Charmi; aws-lc's digests are run-time only).
 const ABC_CRC32 = hash.crc32.crc32("abc")
 
-const TABLE: [20]u8 = [
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-    17,
-    18,
-    19,
-    20,
-    21,
-    22,
-    23,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-]
+// 10, 11, .., 29, built at compile time.
+const TABLE = build_table()
 
-// A `clamp` result is a `Range(usize, 0, 20)`: `TABLE[k]` needs no bounds
-// test.
+fn build_table() [20]u8 {
+    var t: [20]u8 = [0u8] ** 20
+    for i in 0usize..20 { t[i] = 10 + i.truncate(u8) }
+    t
+}
+
+// A `clamp` result is a `Range(usize, 0, 20)`: `TABLE[k]` needs no bounds test.
 fn pick(i: usize) u8 {
     let k = math.clamp(i, 0, 19)
     TABLE[k]
 }
 
-fn hex_digit(n: u8) u8 {
-    "0123456789abcdef"[(n & 15) as usize]
-}
+// The block a coordinate falls in: `None` for NaN, infinities and values out of range.
+fn block(x: f64) ?i32 { i32.try_from(float.floor(x)) }
 
-// A length within a 64-byte buffer: the type proves `out[0..n]`.
-const Len = Range(usize, 0, 65)
-
-// Appends `c` to `out` when there is room; the new length.
-fn put(out: &mut [64]u8, n: Len, c: u8) Len {
-    if n < 64 {
-        out[n] = c
-        return n + 1
+// Two's-complement negation of a big-endian number.
+fn negate(d: &mut [20]u8) {
+    var carry = true
+    for k in 0usize..20 {
+        let i = 19 - k
+        d[i] = ~d[i]
+        if carry {
+            d[i] +%= 1  // wraps on purpose: the carry moves on
+            carry = d[i] == 0
+        }
     }
-    n
 }
 
-// The a legacy protocol server hash: SHA-1 of the input as a signed big-endian
-// number in hex, without leading zeros (`-` for a negative one).
-fn server_hash(data: []u8, out: &mut [64]u8) Len {
+// A game server's hash: SHA-1 of the input read as a signed big-endian number,
+// in hex without leading zeros.
+fn server_hash(a: Allocator, data: []u8) !String {
     var d = *legacy.sha1(data).as_bytes()
-    let neg = d[0] & 0x80 != 0
-    if neg {
-        var carry = true
-        var i: usize = 20
-        while i > 0 {
-            i -= 1
-            let inv = ~d[i]
-            if carry {
-                d[i] = inv +% 1
-                carry = d[i] == 0
-            } else {
-                d[i] = inv
-            }
-        }
-    }
-    var n: Len = 0
-    if neg { n = put(out, n, 45) }
+    let negative = d[0] & 0x80 != 0
+    if negative { negate(&mut d) }
+    var s = String.init(a)
+    errdefer s.deinit()
+    if negative { s.push_char('-')? }
     var started = false
-    for i in 0..20 {
-        let hi = d[i] >> 4
-        let lo = d[i] & 15
-        if started or hi != 0 {
-            n = put(out, n, hex_digit(hi))
-            started = true
-        }
-        if started or lo != 0 {
-            n = put(out, n, hex_digit(lo))
-            started = true
+    for byte in d {
+        for nibble in [byte >> 4, byte & 15] {
+            started = started or nibble != 0
+            if started { s.push_char("0123456789abcdef"[nibble as usize] as u32)? }
         }
     }
-    if not started { n = put(out, n, 48) }
-    n
+    Ok(s)
 }
 
-fn show(w: dyn io.Writer) io.IoError!void {
-    let pow7 = math.checked_pow(u8, 2, 7) ?? 0
-    w.print("2^7 as u8: {}; 2^8 as u8: ", pow7)?
-    match math.checked_pow(u8, 2, 8) {
-        Some(v) => w.print("{}\n", v)?,
-        None => w.print("none\n")?,
-    }
-    let g = math.gcd(u32, 84, 36)
-    w.print(
-        "isqrt(1000000) = {}, ilog2(1000) = {}, gcd(84, 36) = {}\n",
+fn show_math(out: &mut io.Stdout) IoError!void {
+    out.println(
+        "2^7 as u8: {:?}; 2^8 as u8: {:?}",
+        math.checked_pow(u8, 2, 7),
+        math.checked_pow(u8, 2, 8),
+    )?
+    out.println(
+        "isqrt(1000000) = {}, ilog2(1000) = {}, gcd(84, 36) = {}",
         math.isqrt(u64, 1000000),
         math.ilog2(u32, 1000) ?? 0,
-        g,
+        math.gcd(u32, 84, 36),
     )?
-    w.print("clamp: 5 -> {}, 99 -> {}\n", pick(5), pick(99))?
-
+    out.println("clamp: 5 -> {}, 99 -> {}", pick(5), pick(99))?
     let x: f64 = -2.5
-    w.print(
-        "sqrt(2) = {:.6}, floor(-2.5) = {}, sin(1) = {:.6}\n",
+    out.println(
+        "sqrt(2) = {:.6}, floor(-2.5) = {}, sin(1) = {:.6}",
         float.sqrt(2.0),
-        i32.try_from(float.floor(x)) ?? 0,
+        block(x) ?? 0,
         float.sin(1.0),
     )?
-    let nan = f64.NAN
-    var big: f64 = 1.0e30
-    let block = i32.try_from(float.floor(x)) ?? 0
-    w.print("block of x = -2.5: {}; of NaN: ", block)?
-    match i32.try_from(float.floor(nan)) {
-        Some(v) => w.print("{}", v)?,
-        None => w.print("none")?,
-    }
-    w.print("; of 1e30: ")?
-    match i32.try_from(float.floor(big)) {
-        Some(v) => w.print("{}\n", v)?,
-        None => w.print("none\n")?,
-    }
+    out.println(
+        "block of x = -2.5: {:?}; of NaN: {:?}; of 1e30: {:?}",
+        block(x),
+        block(f64.NAN),
+        block(1.0e30),
+    )?
+}
 
-    w.print("sha256(abc) = {}\n", crypto.hash.sha256("abc").hex())?
-    w.print("sha1(abc)   = {}\n", legacy.sha1("abc").hex())?
-    w.print("md5(abc)    = {}\n", legacy.md5("abc").hex())?
+fn show_hashes(out: &mut io.Stdout) IoError!void {
+    out.println("sha256(abc) = {}", crypto.hash.sha256("abc").hex())?
+    out.println("sha1(abc)   = {}", legacy.sha1("abc").hex())?
+    out.println("md5(abc)    = {}", legacy.md5("abc").hex())?
     var crc = hash.Crc32.init()
     crc.update("12345")
     crc.update("6789")
-    w.print("crc32       = {:x}\n", crc.finish())?
+    out.println("crc32       = {:x}", crc.finish())?
     let key: [_]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     let msg: [_]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
-    w.print("siphash24   = {:x}\n", hash.siphash.siphash24(&key, &msg))?
-    w.print("const digest equals the run-time one: {}\n", ABC_CRC32 == hash.crc32.crc32("abc"))?
-
-    var hexbuf: [64]u8 = [0u8] ** 64
-    let names: [_][]u8 = ["Notch", "jeb_", "simon"]
-    for name in names {
-        let n = server_hash(name, &mut hexbuf)
-        let text = hexbuf[0..n]
-        w.print("{} -> {}\n", name, text)?
-    }
+    out.println("siphash24   = {:x}", hash.siphash.siphash24(&key, &msg))?
+    out.println("const digest equals the run-time one: {}", ABC_CRC32 == hash.crc32.crc32("abc"))?
 }
 
 pub fn main(env: &Env) !void {
     var out = env.stdout()
-    show(&mut out)?
+    show_math(&mut out)?
+    show_hashes(&mut out)?
+    for name in ["Notch", "jeb_", "simon"] {
+        defer let digest = server_hash(env.allocator(), name)?
+        out.println("{} -> {}", name, digest.as_str())?
+    }
 }
