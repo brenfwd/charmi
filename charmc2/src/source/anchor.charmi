@@ -1,0 +1,217 @@
+// source.anchor: paths stored relative to one of the compile's anchors.
+//
+// Exports, each imported by name (`import source.anchor.Anchors`): `Anchor`, `Anchors`,
+// `AnchoredPath`, `Under`.
+//
+// A cache entry made in one checkout must be valid in another, so no absolute path may enter a
+// fingerprint, a cache key, a dump or the input log: a path under an anchor is stored as the anchor
+// and the rest.  An anchor may have several roots (as found and as its real path); the longest
+// root that holds a path wins, on component boundaries.  Paths are bytes, `/` separates components;
+// they are expected to be normalized already (`Loader.canonical`).
+
+import std.testing
+
+/// The directories a compile's paths are relative to.
+pub const Anchor = enum {
+    /// the directory of the nearest `charmi.toml` at or above the entry file
+    Package,
+    /// the repository around the package (the nearest directory with a `.git`)
+    Repo,
+    /// the standard library's directory
+    Std,
+    /// the package cache of fetched dependencies
+    PackageCache,
+    /// the cache of the LLVM-libc and the vendored libraries
+    VendorCache,
+    /// the user's home directory
+    Home,
+}
+
+/// A path under an anchor: the anchor and the path below it, without a leading `/`.
+pub const Under = struct {
+    pub anchor: Anchor,
+    pub rel: []u8,
+}
+
+/// A path as it may be stored.  The slices borrow the path it was made from.
+pub const AnchoredPath = enum {
+    /// below an anchor: the same in every checkout
+    Under(Under),
+    /// not absolute (`../mylib`): relative to the working directory, kept as written
+    Relative([]u8),
+    /// absolute and below no anchor: it names this machine, so nothing keyed on it is portable
+    Absolute([]u8),
+
+    /// True unless the path is `Absolute`: only a portable path may enter a fingerprint or a dump.
+    pub fn is_portable(self: &AnchoredPath) bool {
+        match *self {
+            .Absolute(_) => false,
+            .Under(_) => true,
+            .Relative(_) => true,
+        }
+    }
+
+    /// True when both name the same place in the same way.
+    pub fn eql(self: &AnchoredPath, other: &AnchoredPath) bool {
+        match *self {
+            .Under(a) => match *other {
+                .Under(b) => a.anchor == b.anchor and a.rel == b.rel,
+                _ => false,
+            },
+            .Relative(a) => match *other {
+                .Relative(b) => a == b,
+                _ => false,
+            },
+            .Absolute(a) => match *other {
+                .Absolute(b) => a == b,
+                _ => false,
+            },
+        }
+    }
+}
+
+// One root of an anchor.
+const Root = linear struct {
+    anchor: Anchor,
+    path: List(u8),
+}
+
+/// The roots of the anchors of one compile.
+pub const Anchors = linear struct {
+    roots: List(Root),
+    alloc: Allocator,
+
+    /// No anchors: every absolute path is `Absolute`.
+    pub fn init(alloc: Allocator) Anchors { Anchors { roots: List(Root).init(alloc), alloc } }
+
+    /// Frees the roots.
+    pub fn deinit(self: Anchors) void {
+        let Anchors { roots, alloc: _ } = self
+        roots.deinit()
+    }
+
+    /// Adds `root` (trailing `/` dropped) as a root of `anchor`; the first root added for an anchor
+    /// is the one `resolve` uses.
+    pub fn put_root(self: &mut Anchors, anchor: Anchor, root: []u8) AllocError!void {
+        var path = List(u8).from_slice(self.alloc, trim_slashes(root))?
+        errdefer path.deinit()
+        self.roots.push(Root { anchor, path })?
+    }
+
+    /// `path` relative to the anchor whose root holds it with the most components; a relative
+    /// path stays relative.
+    pub fn anchor(self: &Anchors, path: []u8) AnchoredPath {
+        if path.len == 0 or path[0] != b'/' { return .Relative(path) }
+        var best: ?Under = None
+        var best_len: usize = 0
+        for root in &self.roots {
+            let held = under(root.path.as_slice(), path) ?? continue
+            if best is None or root.path.len() > best_len {
+                best = Some(Under { anchor: root.anchor, rel: held })
+                best_len = root.path.len()
+            }
+        }
+        match best {
+            Some(found) => .Under(found),
+            None => .Absolute(path),
+        }
+    }
+
+    /// The path `path` names under these anchors, in a new list; `None` when its anchor has no root.
+    pub fn resolve(self: &Anchors, alloc: Allocator, path: &AnchoredPath) AllocError!?List(u8) {
+        match *path {
+            .Relative(text) => Ok(Some(List(u8).from_slice(alloc, text)?)),
+            .Absolute(text) => Ok(Some(List(u8).from_slice(alloc, text)?)),
+            .Under(held) => {
+                let root = self.root_of(held.anchor) ?? return Ok(None)
+                var out = List(u8).from_slice(alloc, root)?
+                errdefer out.deinit()
+                if held.rel.len > 0 {
+                    out.push(b'/')?
+                    out.extend_from_slice(held.rel)?
+                }
+                Ok(Some(out))
+            },
+        }
+    }
+
+    /// The first root added for `anchor`.
+    pub fn root_of(self: &Anchors, anchor: Anchor) ?[]u8 {
+        for root in &self.roots {
+            if root.anchor == anchor { return Some(root.path.as_slice()) }
+        }
+        None
+    }
+}
+
+fn trim_slashes(path: []u8) []u8 {
+    var end = path.len
+    while end > 0 and path[end - 1] == b'/' { end -= 1 }
+    path.slice(0, end) ?? path
+}
+
+// What follows `root` in `path`, when `root` holds it: whole components only.
+fn under(root: []u8, path: []u8) ?[]u8 {
+    if path.len < root.len or path.slice(0, root.len)? != root { return None }
+    let rest = path.slice(root.len, path.len)?
+    if rest.len == 0 { return Some(rest) }
+    if rest[0] != b'/' { return None }
+    rest.slice(1, rest.len)
+}
+
+fn sample(alloc: Allocator) AllocError!Anchors {
+    var anchors = Anchors.init(alloc)
+    errdefer anchors.deinit()
+    anchors.put_root(.Repo, "/work/repo/")?
+    anchors.put_root(.Package, "/work/repo/pkg")?
+    anchors.put_root(.Home, "/home/u")?
+    Ok(anchors)
+}
+
+test "the longest root wins, on component boundaries" (alloc: Allocator) {
+    let anchors = sample(alloc)?
+    defer anchors.deinit()
+    let a = anchors.anchor("/work/repo/pkg/src/a.charmi")
+    testing.expect(a.eql(&AnchoredPath.Under(Under { anchor: .Package, rel: "src/a.charmi" })))?
+    let b = anchors.anchor("/work/repo/other/b.charmi")
+    testing.expect(b.eql(&AnchoredPath.Under(Under { anchor: .Repo, rel: "other/b.charmi" })))?
+    let c = anchors.anchor("/work/repo/pkgx/c.charmi")
+    testing.expect(c.eql(&AnchoredPath.Under(Under { anchor: .Repo, rel: "pkgx/c.charmi" })))?
+    let d = anchors.anchor("/work/repo/pkg")
+    testing.expect(d.eql(&AnchoredPath.Under(Under { anchor: .Package, rel: "" })))?
+}
+
+test "relative and unanchored paths" (alloc: Allocator) {
+    let anchors = sample(alloc)?
+    defer anchors.deinit()
+    let rel = anchors.anchor("../mylib/x.charmi")
+    testing.expect(rel.eql(&AnchoredPath.Relative("../mylib/x.charmi")) and rel.is_portable())?
+    let abs = anchors.anchor("/etc/hosts")
+    testing.expect(abs.eql(&AnchoredPath.Absolute("/etc/hosts")) and not abs.is_portable())?
+}
+
+test "resolve is the inverse of anchor" (alloc: Allocator) {
+    let anchors = sample(alloc)?
+    defer anchors.deinit()
+    for text in &["/work/repo/pkg/src/a.charmi", "/home/u", "/etc/hosts", "rel/x"] {
+        let held = anchors.anchor(text)
+        var back = anchors.resolve(alloc, &held)? ?? return Err(.OutOfMemory)
+        defer back.deinit()
+        testing.expect_eq([]u8, text, back.as_slice())?
+    }
+}
+
+test "an anchor without a root does not resolve" (alloc: Allocator) {
+    let anchors = sample(alloc)?
+    defer anchors.deinit()
+    let held = AnchoredPath.Under(Under { anchor: .Std, rel: "io.charmi" })
+    let none = anchors.resolve(alloc, &held)?
+    let unresolved = match none {
+        Some(list) => {
+            list.deinit()
+            false
+        },
+        None => true,
+    }
+    testing.expect(unresolved)?
+}

@@ -1,0 +1,241 @@
+// source.files: the session's table of source files.
+//
+// Exports, each imported by name (`import source.files.Files`): `Files`, `FileId`, and the
+// positions' types re-stated here for the callers that only read: use `source.lines.ColUnit` and
+// `source.lines.LineCol` (they are defined there).
+//
+// A file is its path as given (for messages), its bytes and its line table; its anchored path is
+// computed from the path and the table's anchors.  Bytes are immutable.  A changed file (a new
+// revision of an editor buffer) is a new `FileId` made by `revise`: the old id keeps its bytes, and
+// `latest` follows the chain, so a holder of an old revision keeps reading what it read.
+//
+// Adding takes `&mut Files` (the load stage is the writer); everything else takes `&Files`, so
+// workers read it freely.  The line table is built when the file is added, not on first use: the
+// readers' functions cannot fail, and a table costs a pass over the bytes at memory speed.
+
+import base.hash.ContentKey
+import base.hash.Hasher
+import base.id.Run
+import base.stop.Stop
+import base.stop.fatal_bug
+import source.anchor.AnchoredPath
+import source.anchor.Anchors
+import source.lines.ColUnit
+import source.lines.LineCol
+import source.lines.LineTable
+import source.lines.byte_of
+import source.lines.column_of
+import std.testing
+
+/// A source file of the session.  4 bytes; `?FileId` is also 4.
+pub const FileId = distinct(.niche) u32
+
+// One file.
+const Entry = linear struct {
+    path: List(u8),
+    bytes: List(u8),
+    lines: LineTable,
+    // The revision that replaced this one.
+    newer: ?FileId,
+    revision: u32,
+}
+
+/// The table of files.
+pub const Files = linear struct {
+    entries: List(Entry),
+    anchors: Anchors,
+    alloc: Allocator,
+    // The number of revisions made so far; 0 until `revise` is first called.
+    revision: u32,
+
+    /// An empty table whose paths are anchored by `anchors`.
+    pub fn init(alloc: Allocator, anchors: Anchors) Files {
+        Files { entries: List(Entry).init(alloc), anchors, alloc, revision: 0 }
+    }
+
+    /// Frees every file.
+    pub fn deinit(self: Files) void {
+        let Files { entries, anchors, alloc: _, revision: _ } = self
+        entries.deinit()
+        anchors.deinit()
+    }
+
+    /// The number of files.
+    pub fn len(self: &Files) usize { self.entries.len() }
+
+    /// Every id in the order the files were added.
+    pub fn ids(self: &Files) Run(FileId) {
+        Run(FileId).init(FileId.MIN, u32.try_from(self.entries.len()) ?? u32.MAX)
+    }
+
+    /// The anchors paths are stored under.
+    pub fn anchors(self: &Files) &Anchors { &self.anchors }
+
+    /// Adds a file; `path` and `bytes` are copied.  A file of 4 GiB or more is `OutOfMemory`.
+    // fmt-allow: a4-add-operand
+    pub fn add(self: &mut Files, path: []u8, bytes: []u8) Stop!FileId {
+        var copy = List(u8).from_slice(self.alloc, bytes)?
+        errdefer copy.deinit()
+        self.add_owned(path, copy)
+    }
+
+    /// Adds a file that takes `bytes` over, which a loader's `read` just made: no copy.
+    pub fn add_owned(self: &mut Files, path: []u8, bytes: List(u8)) Stop!FileId {
+        errdefer bytes.deinit()
+        let id = FileId.try_from(u32.try_from(self.entries.len()) ?? return Err(.OutOfMemory))
+            ?? return Err(.OutOfMemory)
+        let lines = LineTable.build(self.alloc, bytes.as_slice())?
+        errdefer lines.deinit()
+        var kept = List(u8).from_slice(self.alloc, path)?
+        errdefer kept.deinit()
+        self.entries.push(Entry { path: kept, bytes, lines, newer: None, revision: self.revision })?
+        Ok(id)
+    }
+
+    /// A new revision of `file`: same path, other bytes (copied).  `file` keeps its own bytes and
+    /// `latest(file)` becomes the new id.
+    pub fn revise(self: &mut Files, file: FileId, bytes: []u8) Stop!FileId {
+        let path = self.path(file)
+        var kept = List(u8).from_slice(self.alloc, path)?
+        defer kept.deinit()
+        self.revision += 1
+        let id = self.add(kept.as_slice(), bytes)?
+        let old = self.entries.get_mut(file.raw() as usize) ?? return Err(.Bug)
+        old.newer = Some(id)
+        Ok(id)
+    }
+
+    /// The newest revision of `file` (itself when it was never revised).
+    pub fn latest(self: &Files, file: FileId) FileId {
+        var at = file
+        loop {
+            let next = self.entry(at).newer ?? return at
+            at = next
+        }
+    }
+
+    /// The revision number `file` was added at: 0 for a file that is not a revision.
+    pub fn revision_of(self: &Files, file: FileId) u32 { self.entry(file).revision }
+
+    /// The bytes of `file`.
+    pub fn bytes(self: &Files, file: FileId) []u8 { self.entry(file).bytes.as_slice() }
+
+    /// The path of `file` as it was given, for messages.
+    pub fn path(self: &Files, file: FileId) []u8 { self.entry(file).path.as_slice() }
+
+    /// The path of `file` relative to its anchor: what fingerprints and caches may hold.
+    pub fn anchored(self: &Files, file: FileId) AnchoredPath {
+        self.anchors.anchor(self.entry(file).path.as_slice())
+    }
+
+    /// The hash of the bytes of `file`, for the input log and the cache.
+    pub fn content_key(self: &Files, file: FileId) ContentKey {
+        var hasher = Hasher.init()
+        hasher.update_bytes(self.bytes(file))
+        hasher.finish_key()
+    }
+
+    /// The number of lines (1 for an empty file; a final newline starts one more).
+    pub fn line_count(self: &Files, file: FileId) u32 { self.entry(file).lines.line_count() }
+
+    /// Line `line` (1-based) without its terminator; empty for a line past the last.
+    pub fn line_text(self: &Files, file: FileId, line: u32) []u8 {
+        let e = self.entry(file)
+        let (lo, hi) = e.lines.range(e.bytes.as_slice(), (line as usize).saturating_sub(1))
+            ?? return ""
+        e.bytes.as_slice().slice(lo as usize, hi as usize) ?? ""
+    }
+
+    /// The 1-based line and column of byte `offset`, the column counted in `unit`.  An offset past
+    /// the end is the end of the last line.
+    pub fn line_col(self: &Files, file: FileId, offset: u32, unit: ColUnit) LineCol {
+        let e = self.entry(file)
+        let line = e.lines.line_of(offset)
+        let (lo, hi) = e.lines.range(e.bytes.as_slice(), line) ?? (0, 0)
+        let text = e.bytes.as_slice().slice(lo as usize, hi as usize) ?? ""
+        let into_line = if offset > lo { (offset - lo) as usize } else { 0 }
+        let col = column_of(text, into_line, unit)
+        LineCol { line: u32.try_from(line + 1) ?? u32.MAX, col: col + 1 }
+    }
+
+    /// The byte offset of 1-based `line` and `col` (counted in `unit`), `None` when the line does
+    /// not exist, or the column is past its end or inside a character.  The column just after the
+    /// last character is the end of the line.
+    pub fn offset(self: &Files, file: FileId, line: u32, col: u32, unit: ColUnit) ?u32 {
+        if line == 0 or col == 0 { return None }
+        let e = self.entry(file)
+        let (lo, hi) = e.lines.range(e.bytes.as_slice(), line as usize - 1)?
+        let text = e.bytes.as_slice().slice(lo as usize, hi as usize)?
+        let within = byte_of(text, col - 1, unit)?
+        Some(lo + u32.try_from(within)?)
+    }
+
+    // The entry of `file`; an id of another table is a fatal invariant.
+    fn entry(self: &Files, file: FileId) &Entry {
+        self.entries.get(file.raw() as usize) ?? fatal_bug("a file id that this table did not issue")
+    }
+}
+
+fn files(alloc: Allocator) Files { Files.init(alloc, Anchors.init(alloc)) }
+
+test "an id and its option are 4 bytes" {
+    testing.expect_eq(usize, 4, FileId.size)?
+    testing.expect_eq(usize, 4, (?FileId).size)?
+}
+
+test "files are kept as given and in order" (alloc: Allocator) {
+    var table = files(alloc)
+    defer table.deinit()
+    let a = table.add("a.charmi", "fn a() {}\n")?
+    let b = table.add("dir/b.charmi", "")?
+    testing.expect(a != b and table.len() == 2)?
+    testing.expect_eq([]u8, "a.charmi", table.path(a))?
+    testing.expect_eq([]u8, "fn a() {}\n", table.bytes(a))?
+    testing.expect_eq([]u8, "dir/b.charmi", table.path(b))?
+    testing.expect(not table.content_key(a).eql(&table.content_key(b)))?
+}
+
+test "line and column in each unit, 1-based" (alloc: Allocator) {
+    var table = files(alloc)
+    defer table.deinit()
+    // line 1: "ab"; line 2: tab, e-acute, emoji, x; line 3 (CRLF before it): "z"
+    let text = x"61 62 0a 09 c3 a9 f0 9f 98 80 78 0d 0a 7a"
+    let f = table.add("t", text)?
+    testing.expect_eq(u32, 3, table.line_count(f))?
+    testing.expect_eq([]u8, x"09 c3 a9 f0 9f 98 80 78", table.line_text(f, 2))?
+    testing.expect_eq([]u8, "z", table.line_text(f, 3))?
+    testing.expect_eq([]u8, "", table.line_text(f, 4))?
+    // the `x` is at byte 10 of the file, byte 7 of line 2
+    let bytes = table.line_col(f, 10, .Bytes)
+    let chars = table.line_col(f, 10, .Chars)
+    let utf16 = table.line_col(f, 10, .Utf16)
+    testing.expect(bytes.line == 2 and bytes.col == 8)?
+    testing.expect(chars.line == 2 and chars.col == 4)?
+    testing.expect(utf16.line == 2 and utf16.col == 5)?
+    testing.expect(table.offset(f, 2, 4, .Chars) == Some(10))?
+    testing.expect(table.offset(f, 2, 5, .Utf16) == Some(10))?
+    testing.expect(table.offset(f, 2, 4, .Utf16) is None)?
+    testing.expect(table.offset(f, 2, 9, .Bytes) == Some(11))?
+    testing.expect(table.offset(f, 2, 10, .Bytes) is None)?
+    testing.expect(table.offset(f, 9, 1, .Bytes) is None)?
+}
+
+test "an offset past the end is the end of the last line" (alloc: Allocator) {
+    var table = files(alloc)
+    defer table.deinit()
+    let f = table.add("t", "ab")?
+    let past = table.line_col(f, 99, .Chars)
+    testing.expect(past.line == 1 and past.col == 3)?
+}
+
+test "a revision leaves the old bytes in place" (alloc: Allocator) {
+    var table = files(alloc)
+    defer table.deinit()
+    let old = table.add("buf", "one")?
+    let new = table.revise(old, "two")?
+    testing.expect_eq([]u8, "one", table.bytes(old))?
+    testing.expect_eq([]u8, "two", table.bytes(new))?
+    testing.expect_eq([]u8, "buf", table.path(new))?
+    testing.expect(table.latest(old) == new and table.latest(new) == new)?
+    testing.expect(table.revision_of(old) == 0 and table.revision_of(new) == 1)?
+}
