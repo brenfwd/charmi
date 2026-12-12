@@ -2,8 +2,9 @@
 
 ## The rule
 
-Safe code cannot panic, trap or invoke undefined behavior.  An operation that can fail returns a value describing
-the failure or needs a static proof; there is no unwinding, no `unwrap`, no `assert` in safe code.  See spec 5.1.
+Safe code cannot panic or invoke undefined behavior.  An operation that can fail returns a value describing the
+failure or needs a static proof (the one exception: plain `+ - *` that overflow trap, spec 5.2); there is no
+unwinding, no `unwrap`, no `assert` in safe code.  See spec 5.1.
 
 - **Errors are ordinary enums.**  `E!T` is `Result(T, E)`.  Variants may carry payloads, linear ones included.
 - **Inferred sets.**  `!T` in a return type asks the compiler to infer `E` as the union of every error enum the body

@@ -15,9 +15,10 @@ an interpreter that evaluates comptime code on the typed HIR before lowering.
   position that needs a type or a length *must* be comptime (`C0003` "not evaluable at compile time").
 - `comptime if`, `comptime for` and `comptime match T { A | B => .., _ => .. }` unroll at compile time.  Only the
   taken branch is type-checked.
-- Comptime code cannot do I/O, call `extern` functions or create linear values (`C0001`).  It may allocate through a
-  comptime-only allocator; the memory is discarded after compilation.  A slice over comptime memory that reaches
-  run time is frozen into static data.
+- Comptime code cannot do I/O or call `extern` functions (`C0001`).  It may create and consume linear values, but
+  the result of an evaluation may not be linear (`C0001`).  It allocates through an ordinary `Allocator` (at compile
+  time `std.heap.page()` is the comptime heap); the memory is discarded after the evaluation.  A slice over comptime
+  memory that reaches run time is frozen into static data.
 - There is no step quota: an evaluation runs until it finishes.  What stops a runaway one is a memory cap per
   top-level evaluation and a call depth of 1,000 frames, both `C0002`.
 - `@compile_error` has type `never` and fails only when evaluated.  `@compile_error_at` and `@caller_span()` report

@@ -358,7 +358,8 @@ bytes); `[1, 2, 3]`, `[0u8] ** 16` (repeat); `(a, b)`.
   `let Point { x, .. } = p`.
 - `let Some(x) = opt else { return .. }`: any pattern; the `else` block must leave.  `let v = result else |e| { .. }`
   names the error.
-- `for x in xs`, `for (i, x) in xs.enumerate()`, `for i in 0..n` (an `i32` unless typed: `0usize..n`),
+- `for x in xs`, `for (i, x) in xs.enumerate()`, `for i in 0..n` (`i` has the bounds' type; two bare literals give an `i32`, or a `usize` when the body indexes
+  with `i`; else type a bound: `0u8..5`),
   `for x in &mut xs` (each `x` is a `&mut T`), `for try e in &mut it` (a `next` that can fail), `while c { }`,
   `while it.next() is Some(x) { }`, `loop { }` (the only loop that can `break value`).
 - `match v { PATTERN => expr, .. }` is exhaustive.  Patterns: `_`, a name, literals, strings, `a..b`, `a..=b`,
@@ -445,15 +446,15 @@ import std.fs.File        import std.str as text        import mylib.util.*
 
 ## 8. Standard library quick reference
 
-- **Prelude** (no import): `List`, `Map`, `Set`, `String`, `Str`, `Allocator`, `AllocError`, `IoError`, and the
-  name `testing` in a file with a `test` block (`expect` and `fuzz` blocks still need `import std.testing`).
+- **Prelude** (no import): `List`, `Map`, `Set`, `String`, `Str`, `fmt`, `Allocator`, `AllocError`, `IoError`,
+  `Env`, and the name `testing` in a file with a `test` block (`expect` and `fuzz` blocks still need `import std.testing`).
   Everything else is `import std.MODULE` or `import std.MODULE.Item`; the error for a missing import names it.
 - **`Env`** (`env: &Env`): `stdout()`, `stderr()`, `stdin()`, `allocator()`, `fs()`, `net()`, `clock()`, `vars()`,
   `random()`, `spawner()`, `signals()`, and `args()`: the program's name first, `args().len()`, and `args().get(1)`
   is a `?[]u8` (`Str.from_utf8(a)?` before parsing it).  `env.println(..)` and `env.eprintln(..)` are best effort
   and return `void`.  Keep `Env` in `main` and pass capabilities down: an `Allocator`, `&mut out`, the `fs`.
 - **Printing**: `out.println("{} {:?}", a, b)?`, `out.print(..)?`, on any writer.  Build text with
-  `fmt("{}-{}", a, b).to_string(alloc)?` (`import std.str.fmt`).  Specs: `{}`, `{:?}` (debug), `{:x}` `{:b}` `{:o}`,
+  `fmt("{}-{}", a, b).to_string(alloc)?` (`fmt` is in the prelude).  Specs: `{}`, `{:?}` (debug), `{:x}` `{:b}` `{:o}`,
   `{:>6}` `{:<6}` `{:^6}`, `{:08.3}`, `{:+}`, `{:c}`, `{{`.  The format string is checked at compile time.  A type
   prints with `{}` when it has `pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void`; an option needs
   `{:?}`.
@@ -649,7 +650,8 @@ come from other languages:
 
 | You wrote | Diagnostic | Write instead |
 |---|---|---|
-| `a && b`, `!a`, `x;`, `let mut x`, `fn f() -> T` | `S0001` | `a and b`, `not a`, no `;`, `var x`, `fn f() T` |
+| `a && b`, `x;`, `let mut x`, `fn f() -> T` | `S0001` | `a and b`, no `;`, `var x`, `fn f() T` |
+| `!a` | `N0006` | `not a` |
 | `x as u8` from a wider type | `T0402` | `u8.try_from(x) ?? ..` or `x.truncate(u8)` |
 | `a + b` with `u32` and `u64` | `T0006` | widen one side: `(a as u64) + b` |
 | `xs[i]` with `i: u32` | `T0001` | `xs[i as usize]`, or make `i` a `usize` |
@@ -660,7 +662,7 @@ come from other languages:
 | `result ?? x` | `T0901` | `result?`, `match`, or `result.ok() ?? x` |
 | `opt?` in an `E!T` function | `T0001` | `opt.ok_or(.Missing)?`, or a `@from(None)` variant |
 | a call whose `E!T` result is ignored | `T0905` (warning) | `f()?`, `match`, or `_ = f()` |
-| `io.x` or `fmt(..)` without the import | `N0001` | the `import std.io` its help names |
+| `io.x` without the import | `N0001` | the `import std.io` its help names |
 | a `match` that misses a variant | `T0202` | the missing arm, or `_ =>` |
 | assigning to a `let` | `T0601` | declare it with `var` |
 | a `List` or `String` that is never released | `L0001` | `defer var x = ..`, or return it, or pass it on |

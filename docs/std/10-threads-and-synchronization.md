@@ -73,8 +73,8 @@
   An explicit `DISPOSABLE = false` in `T` still refuses; take the value with `into_inner()`.
 
 `Send` and `Sync` are not written on a type: the compiler computes them
-from its fields (raw pointers and `dyn` views are neither, a linear type is
-not `Sync`), and `T.send` / `T.sync` read them at compile time.  A type that
+from its fields (raw pointers and `dyn` views are neither; a linear type of
+yours is `Sync` when its fields are, a linear std type only by its declaration), and `T.send` / `T.sync` read them at compile time.  A type that
 must stay on one thread is marked `@not_send`.  std types document theirs:
 `String`, `List(T)` (if `T` is), `Box(T)`, the sockets and files are
 `Send`; `Env` and `mem.Allocator` are `Sync`, so threads can share
@@ -182,8 +182,8 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
 * `Cancel`: a free, copyable "stop now" signal for any number of fibers and
   threads, a view of a `Channel(u8)` that is only sealed: `Cancel.from(&ch)`,
   `c.cancel()`, `c.is_cancelled()`, `c.wait()`, `while c.sleep(d) { .. }`
-  (false at once on cancel), `c.closed() => ..` as a `select` arm (T0807
-  wants its receive arm beside it: `let _ = c.recv() => {}`, never chosen), and
+  (false at once on cancel), a lone `c.closed() => ..` arm in a `select` (it
+  waits for the cancel and takes no value), and
   `c.wait_change(&mut sub)` (a watch's next value, or `WaitError.Cancelled`).
   std.http's shutdown signal (`req.stop()`, `http.Stop`) is one.
 
