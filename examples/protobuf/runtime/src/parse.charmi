@@ -80,28 +80,16 @@ const Parser = struct {
         loop {
             let c = self.peek_byte(s, 0)
             if self.pos >= self.end { break }
-            if c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' {
+            if is_space(c) {
                 self.bump(s)
             } else if c == b'/' and self.peek_byte(s, 1) == b'/' {
-                let start = self.pos
                 let line = self.line
-                while self.pos < self.end and self.peek_byte(s, 0) != b'\n' { self.bump(s) }
+                let (start, end) = self.skip_line_comment(s)
                 if doc_end == 0 or line != doc_line +% 1 { doc_start = start }
-                doc_end = self.pos
+                doc_end = end
                 doc_line = line
             } else if c == b'/' and self.peek_byte(s, 1) == b'*' {
-                let p = self.here()
-                self.bump(s)
-                self.bump(s)
-                loop {
-                    if self.pos >= self.end { return Err(s.fail(p, "unterminated comment")) }
-                    if self.peek_byte(s, 0) == b'*' and self.peek_byte(s, 1) == b'/' {
-                        self.bump(s)
-                        self.bump(s)
-                        break
-                    }
-                    self.bump(s)
-                }
+                self.skip_block_comment(s)?
                 doc_end = 0
             } else {
                 break
@@ -111,60 +99,92 @@ const Parser = struct {
         Ok((doc_start, doc_end))
     }
 
+    // Skips a `//` comment up to its line end; the offsets of its text.
+    fn skip_line_comment(self: &mut Self, s: &mut Schema) (usize, usize) {
+        let start = self.pos
+        while self.pos < self.end and self.peek_byte(s, 0) != b'\n' { self.bump(s) }
+        (start, self.pos)
+    }
+
+    // Skips a `/* .. */` comment.
+    fn skip_block_comment(self: &mut Self, s: &mut Schema) Fail!void {
+        let p = self.here()
+        self.bump(s)
+        self.bump(s)
+        loop {
+            if self.pos >= self.end { return Err(s.fail(p, "unterminated comment")) }
+            if self.peek_byte(s, 0) == b'*' and self.peek_byte(s, 1) == b'/' {
+                self.bump(s)
+                self.bump(s)
+                return Ok()
+            }
+            self.bump(s)
+        }
+    }
+
     /// Reads the next token into `tok`.
     fn advance(self: &mut Self, s: &mut Schema) Fail!void {
         let doc = self.skip_space(s)?
         let start = self.pos
         let line = self.line
         let col = self.col
-        let c = self.peek_byte(s, 0)
-        var kind = Kind.End
-        if self.pos >= self.end {
-            kind = .End
-        } else if is_alpha(c) or c == b'_' {
-            while is_alpha(self.peek_byte(s, 0)) or
-                is_digit(self.peek_byte(s, 0)) or
-                self.peek_byte(s, 0) == b'_' { self.bump(s) }
-            kind = .Ident
-        } else if is_digit(c) or (c == b'.' and is_digit(self.peek_byte(s, 1))) {
-            let hex = c == b'0' and (self.peek_byte(s, 1) == b'x' or self.peek_byte(s, 1) == b'X')
-            var float = false
-            while is_alpha(self.peek_byte(s, 0)) or
-                is_digit(self.peek_byte(s, 0)) or
-                self.peek_byte(s, 0) == b'.' {
-                let d = self.peek_byte(s, 0)
-                if d == b'.' { float = true }
-                if (d == b'e' or d == b'E') and not hex {
-                    float = true
-                    self.bump(s)
-                    if self.peek_byte(s, 0) == b'-' or self.peek_byte(s, 0) == b'+' { self.bump(s) }
-                } else {
-                    self.bump(s)
-                }
-            }
-            kind = if float { Kind.Float } else { Kind.Int }
-        } else if c == b'"' or c == b'\'' {
-            let p = self.here()
-            self.bump(s)
-            loop {
-                if self.pos >= self.end or self.peek_byte(s, 0) == b'\n' {
-                    return Err(s.fail(p, "unterminated string"))
-                }
-                let d = self.peek_byte(s, 0)
-                self.bump(s)
-                if d == b'\\' {
-                    self.bump(s)
-                } else if d == c {
-                    break
-                }
-            }
-            kind = .Str
-        } else {
-            self.bump(s)
-            kind = .Punct(c)
-        }
+        let kind = self.scan_kind(s, self.peek_byte(s, 0))?
         self.tok = Token { kind, start, end: self.pos, line, col, doc_start: doc.0, doc_end: doc.1 }
-        Ok()
+    }
+
+    // Consumes one token, which starts with the byte `c`; its kind.
+    fn scan_kind(self: &mut Self, s: &mut Schema, c: u8) Fail!Kind {
+        if self.pos >= self.end { return Ok(Kind.End) }
+        if is_alpha(c) or c == b'_' {
+            while is_word_byte(self.peek_byte(s, 0), b'_') { self.bump(s) }
+            return Ok(Kind.Ident)
+        }
+        if is_digit(c) or (c == b'.' and is_digit(self.peek_byte(s, 1))) {
+            return Ok(self.scan_number(s))
+        }
+        if c == b'"' or c == b'\'' {
+            self.scan_string(s, c)?
+            return Ok(Kind.Str)
+        }
+        self.bump(s)
+        Ok(Kind.Punct(c))
+    }
+
+    // Consumes a number token (`0x1F`, `1.5e-3`): `Float` when it has a `.` or an exponent.
+    fn scan_number(self: &mut Self, s: &mut Schema) Kind {
+        let hex = self.peek_byte(s, 0) == b'0' and
+            (self.peek_byte(s, 1) == b'x' or self.peek_byte(s, 1) == b'X')
+        var float = false
+        while is_word_byte(self.peek_byte(s, 0), b'.') {
+            let d = self.peek_byte(s, 0)
+            if d == b'.' { float = true }
+            if (d == b'e' or d == b'E') and not hex {
+                float = true
+                self.bump(s)
+                if self.peek_byte(s, 0) == b'-' or self.peek_byte(s, 0) == b'+' { self.bump(s) }
+            } else {
+                self.bump(s)
+            }
+        }
+        if float { Kind.Float } else { Kind.Int }
+    }
+
+    // Consumes a string token that opens with the quote character `delim`.
+    fn scan_string(self: &mut Self, s: &mut Schema, delim: u8) Fail!void {
+        let p = self.here()
+        self.bump(s)
+        loop {
+            if self.pos >= self.end or self.peek_byte(s, 0) == b'\n' {
+                return Err(s.fail(p, "unterminated string"))
+            }
+            let d = self.peek_byte(s, 0)
+            self.bump(s)
+            if d == b'\\' {
+                self.bump(s)
+            } else if d == delim {
+                return Ok()
+            }
+        }
     }
 
     fn is_punct(self: &Self, p: u8) bool {
@@ -322,68 +342,88 @@ const Parser = struct {
         if self.is_word(s, "edition") {
             return Err(s.fail(self.at(), "editions are not supported; use `syntax = \"proto3\";`"))
         }
-        if self.is_word(s, "syntax") {
-            self.advance(s)?
-            self.expect_punct(s, b'=', "expected `=`")?
-            let p = self.at()
-            let t = self.string(s, "expected \"proto2\" or \"proto3\"")?
-            let v = s.get(t)
-            if v == "proto3" {
-                self.syntax = .Proto3
-            } else if v == "proto2" {
-                self.syntax = .Proto2
-            } else {
-                return Err(
-                    s.fail_text(
-                        p,
-                        "unknown syntax \"",
-                        "",
-                        t,
-                        "\"; expected \"proto2\" or \"proto3\"",
-                    ),
-                )
-            }
-            self.expect_punct(s, b';', "expected `;`")?
-        }
+        if self.is_word(s, "syntax") { self.syntax_statement(s)? }
         s.set_syntax(self.file, self.syntax)
         loop {
             if self.tok.kind is .End { return Ok() }
-            if self.is_punct(b';') {
-                self.advance(s)?
-            } else if self.is_word(s, "import") {
-                let pos = self.at()
-                self.advance(s)?
-                if self.is_word(s, "public") or self.is_word(s, "weak") { self.advance(s)? }
-                let path = self.string(s, "expected the imported file's name")?
-                self.expect_punct(s, b';', "expected `;`")?
-                s.add_import(schema.Import { from: self.file, path, pos, target: None })?
-            } else if self.is_word(s, "package") {
-                self.advance(s)?
-                let p = self.dotted(s, "expected a package name")?
-                self.expect_punct(s, b';', "expected `;`")?
-                s.set_package(self.file, p)
-            } else if self.is_word(s, "option") {
-                self.advance(s)?
-                let _ = self.option(s)?
-            } else if self.is_word(s, "message") {
-                self.message(s, None)?
-            } else if self.is_word(s, "enum") {
-                self.enumeration(s, None)?
-            } else if self.is_word(s, "service") {
-                self.skip_block(s)?
-            } else if self.is_word(s, "extend") {
-                return Err(
-                    s.fail(self.at(), "`extend` is not supported (extensions are proto2-only)"),
-                )
-            } else {
-                return Err(
-                    self.unexpected(
-                        s,
-                        "expected `message`, `enum`, `import`, `package`, `option` or `service`",
-                    ),
-                )
-            }
+            self.top_level_item(s)?
         }
+    }
+
+    // `syntax = "proto3";` (the current token is `syntax`).
+    fn syntax_statement(self: &mut Self, s: &mut Schema) Fail!void {
+        self.advance(s)?
+        self.expect_punct(s, b'=', "expected `=`")?
+        let p = self.at()
+        let t = self.string(s, "expected \"proto2\" or \"proto3\"")?
+        let v = s.get(t)
+        if v == "proto3" {
+            self.syntax = .Proto3
+        } else if v == "proto2" {
+            self.syntax = .Proto2
+        } else {
+            return Err(
+                s.fail_text(p, "unknown syntax \"", "", t, "\"; expected \"proto2\" or \"proto3\""),
+            )
+        }
+        self.expect_punct(s, b';', "expected `;`")
+    }
+
+    // One statement at file level.
+    fn top_level_item(self: &mut Self, s: &mut Schema) Fail!void {
+        if self.is_punct(b';') {
+            self.advance(s)?
+        } else if self.is_word(s, "import") {
+            self.import_statement(s)?
+        } else if self.is_word(s, "package") {
+            self.advance(s)?
+            let p = self.dotted(s, "expected a package name")?
+            self.expect_punct(s, b';', "expected `;`")?
+            s.set_package(self.file, p)
+        } else if self.is_word(s, "option") {
+            self.advance(s)?
+            let _ = self.option(s)?
+        } else if self.is_word(s, "message") {
+            self.message(s, None)?
+        } else if self.is_word(s, "enum") {
+            self.enumeration(s, None)?
+        } else if self.is_word(s, "service") {
+            self.skip_block(s)?
+        } else if self.is_word(s, "extend") {
+            return Err(self.extend_unsupported(s))
+        } else {
+            return Err(
+                self.unexpected(
+                    s,
+                    "expected `message`, `enum`, `import`, `package`, `option` or `service`",
+                ),
+            )
+        }
+        Ok()
+    }
+
+    // `import [public | weak] "path";` (the current token is `import`).
+    fn import_statement(self: &mut Self, s: &mut Schema) Fail!void {
+        let pos = self.at()
+        self.advance(s)?
+        if self.is_word(s, "public") or self.is_word(s, "weak") { self.advance(s)? }
+        let path = self.string(s, "expected the imported file's name")?
+        self.expect_punct(s, b';', "expected `;`")?
+        s.add_import(schema.Import { from: self.file, path, pos, target: None })?
+        Ok()
+    }
+
+    fn extend_unsupported(self: &mut Self, s: &mut Schema) Fail {
+        s.fail(self.at(), "`extend` is not supported (extensions are proto2-only)")
+    }
+
+    // Skips the rest of a statement, through its `;`.
+    fn skip_statement(self: &mut Self, s: &mut Schema) Fail!void {
+        while not self.is_punct(b';') {
+            if self.tok.kind is .End { return Err(self.unexpected(s, "expected `;`")) }
+            self.advance(s)?
+        }
+        self.advance(s)
     }
 
     fn skip_block(self: &mut Self, s: &mut Schema) Fail!void {
@@ -427,15 +467,9 @@ const Parser = struct {
             } else if self.is_word(s, "reserved") {
                 self.reserved(s, id)?
             } else if self.is_word(s, "extensions") {
-                while not self.is_punct(b';') {
-                    if self.tok.kind is .End { return Err(self.unexpected(s, "expected `;`")) }
-                    self.advance(s)?
-                }
-                self.advance(s)?
+                self.skip_statement(s)?
             } else if self.is_word(s, "extend") {
-                return Err(
-                    s.fail(self.at(), "`extend` is not supported (extensions are proto2-only)"),
-                )
+                return Err(self.extend_unsupported(s))
             } else if self.is_word(s, "oneof") {
                 self.oneof(s, id)?
             } else {
@@ -475,24 +509,7 @@ const Parser = struct {
     fn field(self: &mut Self, s: &mut Schema, msg: u32, oneof: ?u32) Fail!void {
         let doc = self.doc(s)?
         let pos = self.at()
-        var label = Label.Implicit
-        if self.is_word(s, "repeated") {
-            label = .Repeated
-            self.advance(s)?
-        } else if self.is_word(s, "optional") {
-            label = .Optional
-            self.advance(s)?
-        } else if self.is_word(s, "required") {
-            if self.syntax is .Proto3 {
-                return Err(s.fail(pos, "`required` is not allowed in proto3"))
-            }
-            label = .Required
-            self.advance(s)?
-        } else if self.syntax is .Proto2 and oneof is None and not self.is_word(s, "map") {
-            return Err(
-                s.fail(pos, "a proto2 field needs a label: `optional`, `required` or `repeated`"),
-            )
-        }
+        var label = self.field_label(s, pos, oneof)?
         if self.is_word(s, "group") {
             return Err(
                 s.fail(
@@ -502,59 +519,24 @@ const Parser = struct {
             )
         }
         var key: ?schema.Scalar = None
-        var ty = Type.Named
         var type_name = Text.EMPTY
         if self.is_word(s, "map") and label is .Implicit {
-            self.advance(s)?
-            self.expect_punct(s, b'<', "expected `<` after `map`")?
-            let kp = self.at()
-            let kt = self.dotted(s, "expected the map's key type")?
-            let k = schema.scalar_named(s.get(kt))
-                ?? return Err(s.fail(kp, "a map key must be an integer, `bool` or `string`"))
-            if not k.is_key() {
-                return Err(s.fail(kp, "a map key must be an integer, `bool` or `string`"))
-            }
-            key = Some(k)
-            self.expect_punct(s, b',', "expected `,`")?
-            type_name = self.dotted(s, "expected the map's value type")?
-            self.expect_punct(s, b'>', "expected `>`")?
+            let (key_type, value_type) = self.map_types(s)?
+            key = Some(key_type)
+            type_name = value_type
             label = .Repeated
         } else {
             type_name = self.dotted(s, "expected a type")?
         }
-        if schema.scalar_named(s.get(type_name)) is Some(sc) { ty = .Scalar(sc) }
+        let ty = if schema.scalar_named(s.get(type_name)) is Some(sc) {
+            Type.Scalar(sc)
+        } else {
+            Type.Named
+        }
         let name = self.ident(s, "expected the field's name")?
         self.expect_punct(s, b'=', "expected `=`")?
-        let np = self.at()
-        let number = self.integer(s, "expected the field number")?
-        if number == 0 or number > 536870911 {
-            return Err(s.fail(np, "a field number must be between 1 and 536870911"))
-        }
-        if number >= 19000 and number <= 19999 {
-            return Err(
-                s.fail(
-                    np,
-                    "field numbers 19000 to 19999 are reserved for the protobuf implementation",
-                ),
-            )
-        }
-        var packed: ?bool = None
-        if self.is_punct(b'[') {
-            self.advance(s)?
-            loop {
-                let is_packed = self.is_word(s, "packed")
-                while not self.is_punct(b'=') {
-                    if self.tok.kind is .End { return Err(self.unexpected(s, "expected `=`")) }
-                    self.advance(s)?
-                }
-                self.advance(s)?
-                if is_packed { packed = Some(self.is_word(s, "true")) }
-                self.skip_constant(s)?
-                if self.is_punct(b']') { break }
-                self.expect_punct(s, b',', "expected `,` or `]`")?
-            }
-            self.advance(s)?
-        }
+        let number = self.field_number(s)?
+        let packed = self.field_options(s)?
         self.expect_punct(s, b';', "expected `;`")?
         s.add_field(Field {
             msg,
@@ -572,6 +554,84 @@ const Parser = struct {
             boxed: false,
         })?
         Ok()
+    }
+
+    // A field's optional label; a proto2 field outside a oneof needs one (a `map` has none).
+    fn field_label(self: &mut Self, s: &mut Schema, pos: Pos, oneof: ?u32) Fail!Label {
+        let label = if self.is_word(s, "repeated") {
+            Label.Repeated
+        } else if self.is_word(s, "optional") {
+            Label.Optional
+        } else if self.is_word(s, "required") {
+            if self.syntax is .Proto3 {
+                return Err(s.fail(pos, "`required` is not allowed in proto3"))
+            }
+            Label.Required
+        } else if self.syntax is .Proto2 and oneof is None and not self.is_word(s, "map") {
+            return Err(
+                s.fail(pos, "a proto2 field needs a label: `optional`, `required` or `repeated`"),
+            )
+        } else {
+            return Ok(Label.Implicit)
+        }
+        self.advance(s)?
+        Ok(label)
+    }
+
+    // `map<K, V>` (at `map`): the key scalar and the value type's name.
+    fn map_types(self: &mut Self, s: &mut Schema) Fail!(schema.Scalar, Text) {
+        self.advance(s)?
+        self.expect_punct(s, b'<', "expected `<` after `map`")?
+        let key_pos = self.at()
+        let key_name = self.dotted(s, "expected the map's key type")?
+        let key = schema.scalar_named(s.get(key_name))
+            ?? return Err(s.fail(key_pos, "a map key must be an integer, `bool` or `string`"))
+        if not key.is_key() {
+            return Err(s.fail(key_pos, "a map key must be an integer, `bool` or `string`"))
+        }
+        self.expect_punct(s, b',', "expected `,`")?
+        let value_type = self.dotted(s, "expected the map's value type")?
+        self.expect_punct(s, b'>', "expected `>`")?
+        Ok((key, value_type))
+    }
+
+    // A field number, which protobuf bounds and reserves a range of.
+    fn field_number(self: &mut Self, s: &mut Schema) Fail!u64 {
+        let pos = self.at()
+        let number = self.integer(s, "expected the field number")?
+        if number == 0 or number > 536870911 {
+            return Err(s.fail(pos, "a field number must be between 1 and 536870911"))
+        }
+        if number >= 19000 and number <= 19999 {
+            return Err(
+                s.fail(
+                    pos,
+                    "field numbers 19000 to 19999 are reserved for the protobuf implementation",
+                ),
+            )
+        }
+        Ok(number)
+    }
+
+    // A field's `[option = value, ..]` list, if any; its `packed` setting when written.
+    fn field_options(self: &mut Self, s: &mut Schema) Fail!?bool {
+        var packed: ?bool = None
+        if not self.is_punct(b'[') { return Ok(packed) }
+        self.advance(s)?
+        loop {
+            let is_packed = self.is_word(s, "packed")
+            while not self.is_punct(b'=') {
+                if self.tok.kind is .End { return Err(self.unexpected(s, "expected `=`")) }
+                self.advance(s)?
+            }
+            self.advance(s)?
+            if is_packed { packed = Some(self.is_word(s, "true")) }
+            self.skip_constant(s)?
+            if self.is_punct(b']') { break }
+            self.expect_punct(s, b',', "expected `,` or `]`")?
+        }
+        self.advance(s)?
+        Ok(packed)
     }
 
     /// `reserved 2, 15, 9 to 11, 40 to max;` or `reserved "foo", "bar";`.
@@ -635,54 +695,61 @@ const Parser = struct {
                 self.advance(s)?
                 if self.option(s)? { allow_alias = true }
             } else if self.is_word(s, "reserved") {
-                while not self.is_punct(b';') {
-                    if self.tok.kind is .End { return Err(self.unexpected(s, "expected `;`")) }
-                    self.advance(s)?
-                }
-                self.advance(s)?
+                self.skip_statement(s)?
             } else {
-                let vdoc = self.doc(s)?
-                let vpos = self.at()
-                let vname = self.ident(s, "expected an enum value's name")?
-                self.expect_punct(s, b'=', "expected `=`")?
-                var neg = false
-                if self.is_punct(b'-') {
-                    neg = true
-                    self.advance(s)?
-                }
-                let np = self.at()
-                let n = self.integer(s, "expected the value's number")?
-                if (neg and n > 2147483648) or (not neg and n > 2147483647) {
-                    return Err(s.fail(np, "an enum value must fit in int32"))
-                }
-                let number = if neg {
-                    (0 -% n).truncate(u32).bit_cast(i32)
-                } else {
-                    n.truncate(u32).bit_cast(i32)
-                }
-                if self.is_punct(b'[') {
-                    self.advance(s)?
-                    while not self.is_punct(b']') {
-                        if self.tok.kind is .End { return Err(self.unexpected(s, "expected `]`")) }
-                        self.advance(s)?
-                    }
-                    self.advance(s)?
-                }
-                self.expect_punct(s, b';', "expected `;`")?
-                s.add_value(Value {
-                    en: id,
-                    name: vname,
-                    variant: Text.EMPTY,
-                    number,
-                    doc: vdoc,
-                    pos: vpos,
-                    alias: false,
-                })?
+                self.enum_value(s, id)?
             }
         }
         self.advance(s)?
         s.set_allow_alias(id, allow_alias)
         Ok()
+    }
+
+    // `NAME = number [options];` of enum `en`.
+    fn enum_value(self: &mut Self, s: &mut Schema, en: u32) Fail!void {
+        let doc = self.doc(s)?
+        let pos = self.at()
+        let name = self.ident(s, "expected an enum value's name")?
+        self.expect_punct(s, b'=', "expected `=`")?
+        let number = self.enum_number(s)?
+        if self.is_punct(b'[') {
+            self.advance(s)?
+            while not self.is_punct(b']') {
+                if self.tok.kind is .End { return Err(self.unexpected(s, "expected `]`")) }
+                self.advance(s)?
+            }
+            self.advance(s)?
+        }
+        self.expect_punct(s, b';', "expected `;`")?
+        s.add_value(Value {
+            en,
+            name,
+            variant: Text.EMPTY,
+            number,
+            doc,
+            pos,
+            alias: false,
+        })?
+        Ok()
+    }
+
+    // An enum value's number, optionally negative, which must fit in `int32`.
+    fn enum_number(self: &mut Self, s: &mut Schema) Fail!i32 {
+        var neg = false
+        if self.is_punct(b'-') {
+            neg = true
+            self.advance(s)?
+        }
+        let pos = self.at()
+        let n = self.integer(s, "expected the value's number")?
+        if (neg and n > 2147483648) or (not neg and n > 2147483647) {
+            return Err(s.fail(pos, "an enum value must fit in int32"))
+        }
+        if neg {
+            Ok((0 -% n).truncate(u32).bit_cast(i32))
+        } else {
+            Ok(n.truncate(u32).bit_cast(i32))
+        }
     }
 }
 
@@ -693,6 +760,11 @@ fn span(start: usize, end: usize) Text {
 fn is_alpha(c: u8) bool { (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') }
 
 fn is_digit(c: u8) bool { c >= b'0' and c <= b'9' }
+
+fn is_space(c: u8) bool { c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' }
+
+// Whether `c` is a letter, a digit or `extra`.
+fn is_word_byte(c: u8, extra: u8) bool { is_alpha(c) or is_digit(c) or c == extra }
 
 fn parse_int(b: []u8) ?u64 {
     if mem.starts_with(b, "0x") or mem.starts_with(b, "0X") {
