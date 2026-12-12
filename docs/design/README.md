@@ -16,12 +16,11 @@ when a rule changes; it is not appended to.  Notes describe what is built; desig
 | Errors | [errors.md](errors.md) | Safe code cannot panic; failure is a value or needs a proof. |
 | Interfaces | [interfaces.md](interfaces.md) | Interfaces, constraints and `dyn`. |
 | Patterns | [patterns.md](patterns.md) | Pattern matrices, exhaustiveness, `is` tests. |
-| Declarative linear sugar | [linear-sugar.md](linear-sugar.md) | Typestate and linear-handle declarations on top of true linearity. |
+| Linear and typestate sugar | [linear-sugar.md](linear-sugar.md) | `@sealed` tokens, typestates and the helps that name a linear value's consumers. |
 | Allocators | [allocators.md](allocators.md) | `RawAllocator` and `Allocator`, the heap, arena and fixed-buffer allocators. |
 | Channels and select | [channels-and-select.md](channels-and-select.md) | `std.sync` channels and the `select` statement. |
 | Fibers | [fibers.md](fibers.md) | Fibers, threads and the stack switch as the only compiler piece. |
 | Testing | [testing.md](testing.md) | `charmi test`, `std.testing`, simulated time. |
-| C interoperability | [c-interop.md](c-interop.md) | `@c_import`, the `[c]` sidecar and linear handles. |
 
 ## Tooling and build
 
@@ -34,7 +33,7 @@ when a rule changes; it is not appended to.  Notes describe what is built; desig
 | Diagnostics | [diagnostics.md](diagnostics.md) | Codes, spans, labels and help; `charmi explain`. |
 | Formatter | [formatter.md](formatter.md) | One canonical style; fmt plugins. |
 | Lints and fmt plugins | [lints.md](lints.md) | Built-in and plugin lint rules. |
-| Fixes and `charmi fix` | [fixes.md](fixes.md) | Compiler fixes and typed rewrites that are verified before they are written. |
+| Fixes and `charmi code fix` | [fixes.md](fixes.md) | Compiler fixes and typed rewrites that are verified before they are written. |
 | Language server | [language-server.md](language-server.md) | The editor protocol server and its extension. |
 | `charmi code` | [agent-lsp-cli.md](agent-lsp-cli.md) | Semantic queries and verified edits from the command line. |
 | App packager | [app-packager.md](app-packager.md) | `charmi package`: reproducible archives, man pages, units, deb, rpm, OCI, signatures. |
