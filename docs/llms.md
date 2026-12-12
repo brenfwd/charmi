@@ -472,6 +472,9 @@ import std.fs.File        import std.str as text        import mylib.util.*
   `TypedArena(T, Id)`, `Interner`.
 - **Memory**: `env.allocator()`; `heap.Arena.init(heap.page())?` and `arena.allocator()` (many allocations, one
   free); `mem.Box(T)` (one heap value); `sync.Shared(T)` (reference counted).
+- **Standard input**: `var input = env.stdin()`, a `defer var line = String.init(alloc)`, then
+  `while input.read_line(&mut line)? { use(line.as_str())  line.clear() }`: `read_line` appends the next line without
+  its newline and returns `false` at the end of the input.  `io.BufReader` buffers a large input.
 - **JSON** (`import std.json`): `json.decode_text(T, alloc, text)?` fills the `pub` fields of a struct
   (`@json.field("name")` renames one); `json.parse(alloc, bytes)?` gives a `Document` to read by reference
   (`doc.root().path("a.b[1]")`, then `.as_u64()`).  Writing: [by example 32](by-example/32-json.md).

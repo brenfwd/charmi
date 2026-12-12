@@ -63,5 +63,8 @@ missing.txt: not found
   with `f.close()?` and add `errdefer f.close()` for the early exits; `defer _ = f.close()` drops the error on purpose.
 - Test what went wrong with `e.kind().is(ErrorKind.NotFound)`.
 - `io.BufWriter` and `io.BufReader` add buffering; `fs.path` joins and splits paths; `Dir` lists a directory.
+- Standard input is `env.stdin()`.  `stdin.read_line(&mut line)?` appends the next line to a `String` without its
+  newline and returns `false` at the end of the input, so a loop over the lines is
+  `while stdin.read_line(&mut line)? { use(line.as_str())  line.clear() }`.
 
 Previous: [Fibers](28-fibers.md) | [Index](README.md) | Next: [Arguments, environment and processes](30-processes.md)
