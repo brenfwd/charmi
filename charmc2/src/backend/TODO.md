@@ -1,6 +1,6 @@
 # backend/: from CIR to an executable
 
-Layer 7.  Depends on: `base`, `source`, `diag`, `target`, `types`, `cir`.  Milestones 1 (native x86-64), 4 (LLVM),
+Layer 7.  Depends on: `base`, `source`, `diag`, `targets`, `types`, `cir`.  Milestones 1 (native x86-64), 4 (LLVM),
 5 (arm64, Mach-O, debug information).  This file is the contract between the back ends and the rest of the
 compiler; each subdirectory has its own.
 

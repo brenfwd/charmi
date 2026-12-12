@@ -1,6 +1,6 @@
 # backend/llvm/: the optimizing back end
 
-Layer 7.  Depends on: `base`, `source`, `target`, `types`, `cir`, `backend/abi`.  Milestone 4.  The lowering rules
+Layer 7.  Depends on: `base`, `source`, `targets`, `types`, `cir`, `backend/abi`.  Milestone 4.  The lowering rules
 are section 8.3 of the specification.
 
 ## Design
@@ -25,7 +25,7 @@ are section 8.3 of the specification.
 - `bc/`: the bitcode writer (abbreviations, the bitstream, the module, type, constant, function, metadata and
   summary blocks).
 - `lower/`: CIR function plus tables to `ir`, one function at a time, in parallel.
-- `run/`: the C API bindings, target machine set-up from `target/`, pipelines per profile, object emission.
+- `run/`: the C API bindings, target machine set-up from `targets/`, pipelines per profile, object emission.
 - Debug information as LLVM metadata, equivalent in content to what `dwarf/` writes for the native back end.
 
 ## Invariants

@@ -1,6 +1,6 @@
 # types/: the intern pool, type kinds and layout
 
-Layer 4.  Depends on: `base`, `source`, `diag`, `target`.  Milestone 1.  The language rules are chapter 3 of the
+Layer 4.  Depends on: `base`, `source`, `diag`, `targets`.  Milestone 1.  The language rules are chapter 3 of the
 specification (and 6.1-6.3 for compile-time values); this contract fixes how types and values are represented.
 
 ## The pool

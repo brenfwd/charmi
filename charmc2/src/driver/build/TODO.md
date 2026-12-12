@@ -25,7 +25,7 @@ Behaviour: section 7.6 and 8.3 of the specification, the tooling documentation, 
 
 ## Invariants
 
-- What gets built depends on the settings and the sources only; the layout under `target/` is a function of
+- What gets built depends on the settings and the sources only; the layout under `targets/` is a function of
   them.
 - Every external program this directory runs (a C compiler, a build step) is recorded with its inputs in the
   input log.
